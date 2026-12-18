@@ -1604,19 +1604,23 @@ All symbols use `pion_` prefix and C calling convention (`arm64_apple` / `amd64_
   `meta = tag | drop_mask << 4 | rc_mask << 9`: `tag` (bits 0..3) is the header `type_tag` (`4` struct / tuple / `dyn Trait` box, `5` enum / `Option` / `Result`, `6` closure);
   `drop_mask` (bits 4..8) is the `PION_FLAG_DROP_MASK` slot bitmask stored in `drop_fn` (`0`: no flag, `drop_fn = 0`), on Wasm32 `drop_fn` is `0` for no mask and the slot-mask drop word `-1 - drop_mask` otherwise;
   `rc_mask` (bits 9..13) selects the slots retained after the stores, as `pion_rc_inc_mask` does (NULL and immortal slots are skipped), and may differ from `drop_mask`: a slot moved in is dropped but not retained.
-  The compiler emits `call $pion_box<n>(w <meta>, l v0, …)` (Wasm32: `$__pion_rtw2_box<n>`) for every heap struct literal without `..base`, boxed tuple, tagged or niche enum constructor whose payload is all 8-byte slots, concrete `Option::Some` / `Result::Ok` / `Result::Err` box, concrete `dyn Trait` box and escaping heap closure (slot 0 the code pointer, slots 1.. the captures, retained captures in `rc_mask`) of 1..5 slots whose drop is no mask or a constant mask;
+  The compiler emits `call $pion_box1(w <meta>, l v0)`, for `n = 2..5` on native targets `call $pion_box<n>_r(l v0, …, w <meta>)` (below), and on Wasm32 `call $__pion_rtw2_box<n>(w <meta>, l v0, …)` for every heap struct literal without `..base`, boxed tuple, tagged or niche enum constructor whose payload is all 8-byte slots, concrete `Option::Some` / `Result::Ok` / `Result::Err` box, concrete `dyn Trait` box and escaping heap closure (slot 0 the code pointer, slots 1.. the captures, retained captures in `rc_mask`) of 1..5 slots whose drop is no mask or a constant mask;
   generic sites whose mask depends on `%tp_*`, wide drop ops and native `--profile` sites (which attribute each allocation and retain to its site) keep `pion_alloc_uninit` and per-slot stores.
   Wasm32 has no per-site profiling: its `--profile` builds call `__pion_rtw2_box<n>` too, a `runtime_mem` frame whose allocations and retains are charged to the caller.
   On Wasm32, generic `Option` / `Result` boxes keep `w_box2..4`, and enum payloads with inline multi-word `val struct` fields keep `pion_alloc_uninit` and per-slot stores.
   On Wasm32 the slot mask of the constructed variant replaces the drop function such a site named before (`$pion_drop_slots_*`, `$pion_drop_enum_*`, `$pion_drop_opt_obj`, `$pion_drop_res_*`, `$pion_drop_dyn`), as on native targets.
   `meta` is a constant below `2^14` (one `mov` on ARM64).
+- `void* pion_box<n>_r(uint64_t v0, …, uint32_t meta);` (`n = 2..5`, native only, hidden on ELF and Mach-O): the fast path of the compact constructor with `meta` last, what the compiler calls for `n = 2..5` slots without a constant-meta entry below.
+  It pops a slot of its size class in place when `meta < 512`, the program is single-threaded and the class has a free slot, and otherwise tail-calls the one cold slow path shared by every width, the slots still in their argument registers;
+  `pion_box1` is the same fast path for one slot.
+  `pion_box2..5` (meta first) stay as C ABI and older-compiler entries (the Stage 0 seed calls them) and only forward to `pion_box<n>_r`.
 - `void* pion_box<n>_m<hex>(uint64_t v0, …);` (native only, hidden on ELF and Mach-O): constant-meta entries, each equal to `pion_box<n>(0x<hex>, v0, …)`, for the 16 most frequent `(n, meta)` pairs: `n = 2` with `0x0004`, `0x0005`, `0x0006`, `0x0014`, `0x0025`, `0x0034`, `0x0426`;
   `n = 3` with `0x0045`, `0x0065`, `0x0074`, `0x0c66`;
   `n = 4` with `0x0004`, `0x00e5`, `0x1ce6`;
   `n = 5` with `0x01e5`, `0x3de6` (4 lowercase hex digits).
-  The compiler emits `call $pion_box<n>_m<hex>(l v0, …)` in place of `call $pion_box<n>(w <meta>, l v0, …)` for these pairs, which saves the `meta` load and one argument register (Win64 `n = 4, 5`: a stack argument) at each site;
+  The compiler emits `call $pion_box<n>_m<hex>(l v0, …)` in place of `call $pion_box<n>_r(l v0, …, w <meta>)` for these pairs, which saves the `meta` load and one argument register (Win64 `n = 4, 5`: a stack argument) at each site;
   other pairs, Wasm32 and `--profile` sites are unchanged.
-  Each entry loads `meta` into the register after the slots and branches to the runtime-internal `pion_box<n>_r(v0, …, meta)` (the fast path of `pion_box<n>` with `meta` last, sharing its cold slow path), or straight to its slow path `pion_box<n>_slow_r` when `meta >= 512` (a borrowed slot);
+  Each entry loads `meta` into the register after the slots and branches to `pion_box<n>_r(v0, …, meta)`, whose first test sends `meta >= 512` (a borrowed slot) to the slow path;
   on Win64 `n = 4, 5` and on targets without an asm entry it is a small C function.
   Each is its own section (ELF, COFF) or atom (Mach-O), so a program links only the entries it calls.
 - `void  pion_rc_dec_mask(void *base, uint64_t mask);` (native only — never emitted on Wasm32: batched bitmask RC decrement over 8-byte pointer slots `((void **)base)[i]` for each set bit `i` in `mask`, hoisting thread ID lookup once across the batch;

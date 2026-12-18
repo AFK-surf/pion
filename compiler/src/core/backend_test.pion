@@ -24426,7 +24426,9 @@ test "native compact constructors: pion_box<n> sites, retain masks, fallbacks an
   assert_true(t_has_alloc(f("mk_p3"), 24, 4100, 2), f("mk_p3"))
   // A tuple returned by value stays in the caller's sret buffer.
   assert_true(!f("mk_tup").contains("$pion_box") && !f("mk_tup").contains("$pion_alloc_uninit"), f("mk_tup"))
-  assert_true(f("mk_rect").contains("call $pion_box3(w 5, l "), f("mk_rect"))
+  // 2..5 slots without a constant-meta entry call the meta-last fast path `$pion_box<n>_r` directly.
+  assert_true(f("mk_rect").contains("call $pion_box3_r(l ") && f("mk_rect").contains(", w 5)"), f("mk_rect"))
+  assert_true(!ssa.contains("$pion_box2(") && !ssa.contains("$pion_box3(") && !ssa.contains("$pion_box4(") && !ssa.contains("$pion_box5("), ssa)
   assert_true(t_has_alloc(f("mk_named"), 16, 4101, 2), f("mk_named"))
   // meta 20 (tag 4, drop mask 1) has a constant-meta entry: no `w <meta>` argument.
   assert_true(f("mk_dyn").contains("call $pion_box2_m0014(l ") && f("mk_dyn").contains("$pion_vtable_Area__P1"), f("mk_dyn"))
@@ -24435,7 +24437,7 @@ test "native compact constructors: pion_box<n> sites, retain masks, fallbacks an
   let clo = f("mk_clo")
   assert_true(t_has_alloc(clo, 40, 4102, 26) && t_has_clo_box(clo), clo)
   // 6 | 26 << 4 | 26 << 9: the three borrowed String captures are retained by the call.
-  assert_true(clo.contains("call $pion_box5(w 13734, "), clo)
+  assert_true(clo.contains("call $pion_box5_r(l $") && clo.contains(", w 13734)"), clo)
   assert_true(t_box_retains(clo) + clo.split("call $pion_rc_inc(").length() - 1 == 3, clo)
   // A 6-slot struct keeps the allocation and stores.
   assert_true(f("mk_p6").contains("call $pion_alloc_uninit(w 48, w 4, l 0)") && !f("mk_p6").contains("$pion_box"), f("mk_p6"))
@@ -24515,7 +24517,7 @@ fn e162_clo2(s : String, t : String) -> () -> Int {
 
 ///|
 test "e162: constant-meta box entries pion_box<n>_m<hex>, fallbacks, Wasm32, --profile and runtime" {
-  // ① The table: 16 (n, meta) pairs, everything else keeps `$pion_box<n>(w <meta>, ...)`.
+  // ① The table: 16 (n, meta) pairs, everything else calls `$pion_box<n>_r(..., w <meta>)`.
   let table = [
     (2, 4, "pion_box2_m0004"), (2, 5, "pion_box2_m0005"), (2, 6, "pion_box2_m0006"),
     (2, 20, "pion_box2_m0014"), (2, 37, "pion_box2_m0025"), (2, 52, "pion_box2_m0034"),
@@ -24551,8 +24553,8 @@ test "e162: constant-meta box entries pion_box<n>_m<hex>, fallbacks, Wasm32, --p
   assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
   let ssa = emit_qbe_package_with_tc(cr.pkg, cr.tc, false).ssa
   let f = fn(name : String) -> String { qso_extract_fn(ssa, "$pion_fn_" + name) }
-  assert_true(f("mk_pair").contains("call $pion_box2_m0004(l ") && !f("mk_pair").contains("$pion_box2("), f("mk_pair"))
-  assert_true(f("mk_two").contains("call $pion_box2_m0034(l ") && !f("mk_two").contains("$pion_box2("), f("mk_two"))
+  assert_true(f("mk_pair").contains("call $pion_box2_m0004(l ") && !f("mk_pair").contains("$pion_box2(") && !f("mk_pair").contains("$pion_box2_r("), f("mk_pair"))
+  assert_true(f("mk_two").contains("call $pion_box2_m0034(l ") && !f("mk_two").contains("$pion_box2(") && !f("mk_two").contains("$pion_box2_r("), f("mk_two"))
   assert_true(f("mk_dyn").contains("call $pion_box2_m0014(l "), f("mk_dyn"))
   // Borrowed captures: meta >= 512, the entry branches straight to the slow path.
   assert_true(f("mk_clo1").contains("call $pion_box2_m0426(l $"), f("mk_clo1"))
@@ -24560,8 +24562,8 @@ test "e162: constant-meta box entries pion_box<n>_m<hex>, fallbacks, Wasm32, --p
   assert_true(t_has_clo_box(f("mk_clo1")) && t_has_clo_box(f("mk_clo2")), ssa)
   assert_eq(t_box_retains(f("mk_clo1")), 1)
   assert_eq(t_box_retains(f("mk_clo2")), 2)
-  // A pair outside the table keeps the generic constructor and its meta argument.
-  assert_true(f("mk_tri").contains("call $pion_box3(w 4, l "), f("mk_tri"))
+  // A pair outside the table calls the meta-last fast path with meta as its last argument.
+  assert_true(f("mk_tri").contains("call $pion_box3_r(l ") && f("mk_tri").contains(", w 4)") && !f("mk_tri").contains("$pion_box3("), f("mk_tri"))
   // ② Wasm32 keeps the module's own `__pion_rtw2_box<n>` and never names a native entry.
   let wssa = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, false, "wasm32").ssa
   assert_true(!wssa.contains("$pion_box") && qso_extract_fn(wssa, "$pion_fn_mk_pair").contains("call $__pion_rtw2_box2(w 4, l "), wssa)
