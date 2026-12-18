@@ -115,10 +115,15 @@ pub struct Reader {
   priv mut pos : Int
   priv mut depth : Int
   priv max_depth : Int
-  /// One entry per open object / array: no element read yet.
-  priv firsts : Array[Bool]
-  /// One entry per open container: `true` for an object, `false` for an array.
-  priv kinds : Array[Bool]
+  /// The innermost open container: `0` none (top level), `1` array before
+  /// its first element, `2` array after one, `3` object before its first
+  /// key, `4` object after one.
+  priv mut state : Int
+  /// The states of the enclosing containers, 3 bits per level, innermost in
+  /// the low bits: levels `1..21` need no allocation; deeper ones spill to
+  /// `stack_hi`.
+  priv mut stack_lo : UInt64
+  priv stack_hi : Array[Int]
   /// Current object key: raw span `src[kstart..kend)` when it had no escapes,
   /// otherwise decoded into `kbuf`.
   priv mut kstart : Int
@@ -150,8 +155,9 @@ pub fn reader_with_depth(text : String, max_depth : Int) -> Reader {
     pos: 0,
     depth: 0,
     max_depth,
-    firsts: [],
-    kinds: [],
+    state: 0,
+    stack_lo: 0UL,
+    stack_hi: [],
     kstart: 0,
     kend: 0,
     kesc: false,
@@ -171,19 +177,33 @@ fn rd_err(r : Reader, kind : DecodeErrorKind, reason : String) -> DecodeError {
 /// Scanning loops keep the position in a local and store `r.pos` once: a store
 /// to the field on every byte also makes the backend reload `r.src` and its
 /// length on every byte.
-fn rd_skip_ws(r : Reader) -> Unit {
+/// Skips whitespace and returns the byte there (-1 at the end of the input).
+/// Compact JSON has none: the first byte is returned without a store.
+fn rd_next(r : Reader) -> Int {
   let src = r.src
   let n = src.length()
   let mut i = r.pos
+  if i < n {
+    let c = src.code_unit_at(i)
+    if c > 32 {
+      return c
+    }
+  }
   while i < n {
     let c = src.code_unit_at(i)
     if c == 32 || c == 9 || c == 10 || c == 13 {
       i = i + 1
     } else {
-      break
+      r.pos = i
+      return c
     }
   }
   r.pos = i
+  -1
+}
+
+fn rd_skip_ws(r : Reader) -> Unit {
+  let _ = rd_next(r)
 }
 
 fn rd_peek(r : Reader) -> Int {
@@ -247,24 +267,26 @@ fn rd_enter(r : Reader, object : Bool) -> Result[Unit, DecodeError] {
   if r.depth >= r.max_depth {
     return Err(rd_err(r, Depth, "nesting deeper than " + r.max_depth.to_string() + " levels"))
   }
+  if r.depth < 21 {
+    r.stack_lo = (r.stack_lo << 3UL) | r.state.to_int64().to_uint64()
+  } else {
+    r.stack_hi.push(r.state)
+  }
   r.depth = r.depth + 1
   r.pos = r.pos + 1
-  r.firsts.push(true)
-  r.kinds.push(object)
+  r.state = if object { 3 } else { 1 }
   Ok(())
 }
 
 fn rd_leave(r : Reader) -> Unit {
   r.pos = r.pos + 1
   r.depth = r.depth - 1
-  r.firsts.pop()
-  let _ = r.kinds.pop()
-}
-
-/// Index of the requested container, or -1 for an out-of-order call.
-fn rd_top(r : Reader, object : Bool) -> Int {
-  let top = r.kinds.length() - 1
-  if top >= 0 && r.kinds[top] == object { top } else { -1 }
+  if r.depth < 21 {
+    r.state = (r.stack_lo & 7UL).to_int()
+    r.stack_lo = r.stack_lo >> 3UL
+  } else {
+    r.state = r.stack_hi.pop().unwrap_or(0)
+  }
 }
 
 /// The value of the four hex digits at `i`; -1 when fewer than four bytes
@@ -307,6 +329,16 @@ fn rd_scan_string(r : Reader) -> Option[DecodeError] {
   let mut escaped = false
   let mut utf8 = false
   let mut msg = "unterminated string"
+  // Short strings end before the SIMD search pays off: look at up to 16
+  // bytes here first (the search then starts at the byte that stopped this).
+  let lim = if n - start > 16 { start + 16 } else { n }
+  while i < lim {
+    let c = src.code_unit_at(i)
+    if c == 34 || c == 92 || c < 32 || c >= 0x80 {
+      break
+    }
+    i = i + 1
+  }
   while true {
     i = simd_find_ascii_special2_str(src, i, n, 34, 92)
     if i < 0 {
@@ -429,9 +461,32 @@ fn rd_unescape(src : String, start : Int, end : Int) -> String {
 
 /// Reads a JSON string value.
 pub fn Reader::read_string(self : Reader) -> Result[String, DecodeError] {
-  rd_skip_ws(self)
-  if rd_peek(self) != 34 {
+  let src = self.src
+  let n = src.length()
+  let p = self.pos
+  let c = if p < n && src.code_unit_at(p) > 32 { src.code_unit_at(p) } else { rd_next(self) }
+  if c != 34 {
     return Err(self.type_error("string"))
+  }
+  // A short string of printable ASCII without escapes: closed within 24
+  // bytes, no further checks. Anything else (and every error) takes
+  // `rd_scan_string` from the opening quote.
+  let start = self.pos + 1
+  let lim = if n - start > 24 { start + 24 } else { n }
+  let mut j = start
+  while j < lim {
+    let b = src.code_unit_at(j)
+    if b == 34 || b == 92 || b < 32 || b >= 0x80 {
+      break
+    }
+    j = j + 1
+  }
+  if j < lim && src.code_unit_at(j) == 34 {
+    self.sstart = start
+    self.send = j
+    self.sesc = false
+    self.pos = j + 1
+    return Ok(src.slice(start, j))
   }
   match rd_scan_string(self) {
     Some(e) => return Err(e)
@@ -446,8 +501,7 @@ pub fn Reader::read_string(self : Reader) -> Result[String, DecodeError] {
 
 /// Consumes `{`.
 pub fn Reader::begin_object(self : Reader) -> Result[Unit, DecodeError] {
-  rd_skip_ws(self)
-  if rd_peek(self) != 123 {
+  if rd_next(self) != 123 {
     return Err(self.type_error("object"))
   }
   rd_enter(self, true)
@@ -456,41 +510,66 @@ pub fn Reader::begin_object(self : Reader) -> Result[Unit, DecodeError] {
 /// Advances to the next key of the current object and consumes its `:`;
 /// `false` (after consuming `}`) when the object ends.
 pub fn Reader::next_key(self : Reader) -> Result[Bool, DecodeError] {
-  let top = rd_top(self, true)
-  if top < 0 {
+  let st = self.state
+  if st != 3 && st != 4 {
     return Err(rd_err(self, Syntax, "next_key outside an object (call begin_object first)"))
   }
-  rd_skip_ws(self)
-  let c = rd_peek(self)
+  let src = self.src
+  let n = src.length()
+  let p = self.pos
+  let mut c = if p < n && src.code_unit_at(p) > 32 { src.code_unit_at(p) } else { rd_next(self) }
   if c == 125 {
     rd_leave(self)
     return Ok(false)
   }
-  if !self.firsts[top] {
+  if st == 4 {
     if c != 44 {
       return Err(rd_err(self, Syntax, "expected ',' or '}' in object"))
     }
     self.pos = self.pos + 1
-    rd_skip_ws(self)
+    c = rd_next(self)
   }
-  self.firsts[top] = false
-  if rd_peek(self) != 34 {
+  self.state = 4
+  if c != 34 {
     return Err(rd_err(self, Syntax, "expected string key in object"))
   }
-  match rd_scan_string(self) {
-    Some(e) => return Err(e)
-    None => ()
+  // A short key of printable ASCII without escapes: closed within 24 bytes.
+  // Anything else (and every error) takes `rd_scan_string` from the quote.
+  let start = self.pos + 1
+  let lim = if n - start > 24 { start + 24 } else { n }
+  let mut j = start
+  while j < lim {
+    let b = src.code_unit_at(j)
+    if b == 34 || b == 92 || b < 32 || b >= 0x80 {
+      break
+    }
+    j = j + 1
+  }
+  if j < lim && src.code_unit_at(j) == 34 {
+    self.sstart = start
+    self.send = j
+    self.sesc = false
+    self.pos = j + 1
+  } else {
+    match rd_scan_string(self) {
+      Some(e) => return Err(e)
+      None => ()
+    }
   }
   self.kstart = self.sstart
   self.kend = self.send
   if self.sesc {
-    self.kbuf = rd_unescape(self.src, self.sstart, self.send)
+    self.kbuf = rd_unescape(src, self.sstart, self.send)
   } else if self.kesc {
     self.kbuf = ""
   }
   self.kesc = self.sesc
-  rd_skip_ws(self)
-  if rd_peek(self) != 58 {
+  let q = self.pos
+  if q < n && src.code_unit_at(q) == 58 {
+    self.pos = q + 1
+    return Ok(true)
+  }
+  if rd_next(self) != 58 {
     return Err(rd_err(self, Syntax, "expected ':' after object key"))
   }
   self.pos = self.pos + 1
@@ -529,8 +608,7 @@ pub fn Reader::key(self : Reader) -> String {
 
 /// Consumes `[`.
 pub fn Reader::begin_array(self : Reader) -> Result[Unit, DecodeError] {
-  rd_skip_ws(self)
-  if rd_peek(self) != 91 {
+  if rd_next(self) != 91 {
     return Err(self.type_error("array"))
   }
   rd_enter(self, false)
@@ -539,27 +617,27 @@ pub fn Reader::begin_array(self : Reader) -> Result[Unit, DecodeError] {
 /// Advances to the next element of the current array; `false` (after
 /// consuming `]`) when the array ends.
 pub fn Reader::next_element(self : Reader) -> Result[Bool, DecodeError] {
-  let top = rd_top(self, false)
-  if top < 0 {
+  let st = self.state
+  if st != 1 && st != 2 {
     return Err(rd_err(self, Syntax, "next_element outside an array (call begin_array first)"))
   }
-  rd_skip_ws(self)
-  let c = rd_peek(self)
+  let src = self.src
+  let p = self.pos
+  let c = if p < src.length() && src.code_unit_at(p) > 32 { src.code_unit_at(p) } else { rd_next(self) }
   if c == 93 {
     rd_leave(self)
     return Ok(false)
   }
-  if !self.firsts[top] {
+  if st == 2 {
     if c != 44 {
       return Err(rd_err(self, Syntax, "expected ',' or ']' in array"))
     }
     self.pos = self.pos + 1
-    rd_skip_ws(self)
-    if rd_peek(self) == 93 {
+    if rd_next(self) == 93 {
       return Err(rd_err(self, Syntax, "trailing comma in array"))
     }
   }
-  self.firsts[top] = false
+  self.state = 2
   Ok(true)
 }
 
@@ -599,8 +677,7 @@ pub enum ValueKind {
 /// same) and the value itself is not validated. `Syntax` error at the end of
 /// the input or at a byte no JSON value starts with.
 pub fn Reader::peek(self : Reader) -> Result[ValueKind, DecodeError] {
-  rd_skip_ws(self)
-  let c = rd_peek(self)
+  let c = rd_next(self)
   if c == 34 {
     Ok(ValueKind::String)
   } else if c == 45 || (c >= 48 && c <= 57) {
@@ -622,15 +699,13 @@ pub fn Reader::peek(self : Reader) -> Result[ValueKind, DecodeError] {
 
 /// Whether the next value is a string (nothing consumed).
 pub fn Reader::peek_string(self : Reader) -> Bool {
-  rd_skip_ws(self)
-  rd_peek(self) == 34
+  rd_next(self) == 34
 }
 
 /// Whether the next value is the string `lit` (nothing consumed; `false` when
 /// it is not a string or is malformed).
 pub fn Reader::string_is(self : Reader, lit : String) -> Bool {
-  rd_skip_ws(self)
-  if rd_peek(self) != 34 {
+  if rd_next(self) != 34 {
     return false
   }
   let save = self.pos
@@ -652,8 +727,7 @@ pub fn Reader::string_is(self : Reader, lit : String) -> Bool {
 
 /// Consumes `null` and returns `true` when the next value is `null`.
 pub fn Reader::take_null(self : Reader) -> Bool {
-  rd_skip_ws(self)
-  rd_peek(self) == 110 && rd_word_after_first(self, "null")
+  rd_next(self) == 110 && rd_word_after_first(self, "null")
 }
 
 /// Consumes a `null` that must be there.
@@ -667,8 +741,7 @@ pub fn Reader::expect_null(self : Reader) -> Result[Unit, DecodeError] {
 
 /// Skips one complete, valid value (nesting counts against the limit).
 pub fn Reader::skip_value(self : Reader) -> Result[Unit, DecodeError] {
-  rd_skip_ws(self)
-  let c = rd_peek(self)
+  let c = rd_next(self)
   if c == 123 {
     self.begin_object()?
     while self.next_key()? {
@@ -695,7 +768,7 @@ pub fn Reader::skip_value(self : Reader) -> Result[Unit, DecodeError] {
   } else if c == 45 || (c >= 48 && c <= 57) {
     let ns = num_scan(self.ns, self.src, self.pos)
     self.pos = ns.end
-    if ns.err != "" {
+    if ns.err.length() != 0 {
       return Err(rd_err(self, Syntax, ns.err))
     }
     Ok(())
@@ -717,7 +790,9 @@ pub fn Reader::peek_object_tag(self : Reader, tag_key : String) -> Result[String
   rd_skip_ws(self)
   let start = self.pos
   let depth = self.depth
-  let open = self.kinds.length()
+  let saved_state = self.state
+  let saved_lo = self.stack_lo
+  let open = self.stack_hi.length()
   // The enclosing object's current key (`key` / `key_is` / `duplicate_key`
   // of a caller in the middle of one) survives the scan.
   let ks = self.kstart
@@ -758,10 +833,11 @@ pub fn Reader::peek_object_tag(self : Reader, tag_key : String) -> Result[String
   match err {
     Some(e) => {
       // Back to the container stack the call started with.
-      while self.kinds.length() > open {
-        self.firsts.pop()
-        let _ = self.kinds.pop()
+      while self.stack_hi.length() > open {
+        let _ = self.stack_hi.pop()
       }
+      self.state = saved_state
+      self.stack_lo = saved_lo
       self.depth = depth
       self.kstart = ks
       self.kend = ke
@@ -799,7 +875,7 @@ pub fn Reader::missing_key(self : Reader, key : String) -> DecodeError {
 
 /// `UnknownVariant` error at the current position; `names` lists the accepted tags.
 pub fn Reader::unknown_variant(self : Reader, names : String) -> DecodeError {
-  let found = if self.firsts.length() > 0 && !self.firsts[self.firsts.length() - 1] {
+  let found = if self.state == 2 || self.state == 4 {
     self.key()
   } else {
     let save = self.pos
@@ -848,14 +924,15 @@ pub fn Reader::read_int_in(self : Reader, min : Int64, max : Int64, ty : String)
 /// Keep the value on the reader and return only the optional error (a null
 /// pointer on success). Narrowing callers then box just their final result.
 fn rd_read_int_in_raw(self : Reader, min : Int64, max : Int64, ty : String) -> Option[DecodeError] {
-  rd_skip_ws(self)
-  let c = rd_peek(self)
+  let src = self.src
+  let p = self.pos
+  let c = if p < src.length() && src.code_unit_at(p) > 32 { src.code_unit_at(p) } else { rd_next(self) }
   if c != 45 && !(c >= 48 && c <= 57) {
     return Some(self.type_error("integer (" + ty + ")"))
   }
   let start = self.pos
   let ns = num_scan(self.ns, self.src, start)
-  if ns.err != "" {
+  if ns.err.length() != 0 {
     self.pos = ns.end
     return Some(rd_err(self, Syntax, ns.err))
   }
@@ -882,14 +959,13 @@ fn rd_read_int_in_raw(self : Reader, min : Int64, max : Int64, ty : String) -> O
 
 /// Reads a non-negative integer up to `UInt64` max.
 pub fn Reader::read_uint64(self : Reader) -> Result[UInt64, DecodeError] {
-  rd_skip_ws(self)
-  let c = rd_peek(self)
+  let c = rd_next(self)
   if c != 45 && !(c >= 48 && c <= 57) {
     return Err(self.type_error("integer (UInt64)"))
   }
   let start = self.pos
   let ns = num_scan(self.ns, self.src, start)
-  if ns.err != "" {
+  if ns.err.length() != 0 {
     self.pos = ns.end
     return Err(rd_err(self, Syntax, ns.err))
   }
@@ -905,16 +981,28 @@ pub fn Reader::read_uint64(self : Reader) -> Result[UInt64, DecodeError] {
 
 /// Reads any JSON number as a correctly rounded `Double`.
 pub fn Reader::read_double(self : Reader) -> Result[Double, DecodeError] {
-  rd_skip_ws(self)
-  let c = rd_peek(self)
+  let src = self.src
+  let p = self.pos
+  let c = if p < src.length() && src.code_unit_at(p) > 32 { src.code_unit_at(p) } else { rd_next(self) }
   if c != 45 && !(c >= 48 && c <= 57) {
     return Err(self.type_error("number"))
   }
   let start = self.pos
-  let ns = num_scan(self.ns, self.src, start)
-  if ns.err != "" {
+  let ns = num_scan(self.ns, src, start)
+  if ns.err.length() != 0 {
     self.pos = ns.end
     return Err(rd_err(self, Syntax, ns.err))
+  }
+  // Clinger's fast path (`num_fast_double`) inline: no `Result` round trip.
+  if !ns.mag_overflow && ns.mag <= 9007199254740992UL {
+    let q = ns.exp - (if ns.mend > ns.dot { ns.mend - ns.dot - 1 } else { 0 }).to_int64()
+    if q >= -22L && q <= 22L {
+      let w = ns.mag.reinterpret_as_int64().to_double()
+      let qi = q.to_int()
+      let d = if qi >= 0 { w * num_pow10[qi] } else { w / num_pow10[0 - qi] }
+      self.pos = ns.end
+      return Ok(if ns.neg { -d } else { d })
+    }
   }
   let d = rd_double_at(self, start, ns.end)?
   self.pos = ns.end
@@ -927,7 +1015,7 @@ pub fn Reader::read_double(self : Reader) -> Result[Double, DecodeError] {
 /// literals), or `Range` when it overflows. `num_scan` has already checked the
 /// JSON grammar.
 fn rd_double_at(r : Reader, start : Int, end : Int) -> Result[Double, DecodeError] {
-  let fast = num_fast_double(r.ns, r.src)
+  let fast = num_fast_double(r.ns)
   if fast == fast {
     return Ok(fast)
   }
@@ -952,8 +1040,7 @@ fn rd_double_at(r : Reader, start : Int, end : Int) -> Result[Double, DecodeErro
 
 /// Reads `true` / `false`.
 pub fn Reader::read_bool(self : Reader) -> Result[Bool, DecodeError] {
-  rd_skip_ws(self)
-  let c = rd_peek(self)
+  let c = rd_next(self)
   if c == 116 && rd_word_after_first(self, "true") {
     Ok(true)
   } else if c == 102 && rd_word_after_first(self, "false") {
@@ -1044,15 +1131,23 @@ pub fn write_array[T : WriteJson](sb : StringBuilder, xs : Array[T]) -> Unit {
 /// Reads a JSON array.
 pub fn read_array[T : FromJson](r : Reader) -> Result[Array[T], DecodeError] {
   r.begin_array()?
-  let out : Array[T] = []
+  if !r.next_element()? {
+    return Ok([])
+  }
+  // Non-empty: room for 4 up front (growing from empty reallocates twice
+  // before the fourth element).
+  let out : Array[T] = Array::with_capacity(4)
   let mut i = 0
-  while r.next_element()? {
+  while true {
     let v : T = match T::read_json(r) {
       Ok(x) => x
       Err(e) => return Err(index_error(e, i))
     }
     out.push(v)
     i = i + 1
+    if !r.next_element()? {
+      break
+    }
   }
   Ok(out)
 }
@@ -1350,8 +1445,7 @@ impl WriteJson for JsonValue {
 
 impl FromJson for JsonValue {
   fn read_json(r : Reader) -> Result[JsonValue, DecodeError] {
-    rd_skip_ws(r)
-    let c = rd_peek(r)
+    let c = rd_next(r)
     if c == 123 {
       r.begin_object()?
       if !r.next_key()? {
@@ -1402,7 +1496,7 @@ impl FromJson for JsonValue {
       let start = r.pos
       let ns = num_scan(r.ns, r.src, start)
       r.pos = ns.end
-      if ns.err != "" {
+      if ns.err.length() != 0 {
         return Err(rd_err(r, Syntax, ns.err))
       }
       if ns.is_int && !ns.mag_overflow {

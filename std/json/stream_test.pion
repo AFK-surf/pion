@@ -456,7 +456,7 @@ test "map_to_string / map_from_str: symmetric with the array pair" {
 fn st_fast_slow(text : String) -> (Double, Double) {
   let ns = num_scan(num_scan_new(), text, 0)
   debug_assert(ns.err == "" && ns.end == text.length(), "not a JSON number: " + text)
-  (num_fast_double(ns, text), num_plain(ns, text).to_double().unwrap_or(0.0))
+  (num_fast_double(ns), num_plain(ns, text).to_double().unwrap_or(0.0))
 }
 
 struct FastTally {
@@ -565,7 +565,7 @@ test "num_scan exponent Int64 saturation does not cancel with long fractions" {
   //    general path clamps to e400 and reports Range (never Ok(1.0)).
   let syn = "0.0000000001e1000000000"
   let nss = num_scan(num_scan_new(), syn, 0)
-  let fd = num_fast_double(nss, syn)
+  let fd = num_fast_double(nss)
   debug_assert(fd != fd, "huge exp must bypass fast path")
   debug_assert(num_plain(nss, syn) == "0.1e400", "num_plain=" + num_plain(nss, syn))
   match reader(syn).read_double() {
@@ -974,5 +974,263 @@ test "bounded integer errors retain their kind, offset and text" {
       Ok(_) => panic(text)
       Err(e) => assert_true(e.kind == kind && e.offset == offset && e.reason == reason, text)
     }
+  }
+}
+
+/// A document nested `depth` levels deep, objects and arrays alternating
+/// (object at odd levels), each level holding values before and after its
+/// child: leaving a level must bring back the parent's kind and its
+/// "after the first entry" state, or the `,` that follows fails.
+fn st_nested(depth : Int, level : Int) -> String {
+  if level > depth {
+    return "7"
+  }
+  let inner = st_nested(depth, level + 1)
+  if level % 2 == 1 {
+    "{\"a\":" + level.to_string() + ",\"k\":" + inner + ",\"z\":[]}"
+  } else {
+    "[" + level.to_string() + "," + inner + ",{}]"
+  }
+}
+
+test "container state across the packed / spilled stack boundary" {
+  for depth in [1, 2, 20, 21, 22, 25, 64, 127] {
+    let doc = st_nested(depth, 1)
+    // Walked through `peek` / `next_key` / `next_element` alone.
+    let walked = st_walk_str(doc)
+    assert_true(!walked.starts_with("err"), depth.to_string() + ": " + walked)
+    let v : Result[JsonValue, DecodeError] = from_str(doc)
+    match v {
+      Ok(j) => assert_true(to_string(j) == doc, depth.to_string() + ": round trip")
+      Err(e) => assert_true(false, depth.to_string() + ": " + e.to_string())
+    }
+    // The same with whitespace everywhere a token may be followed by it.
+    let sb = StringBuilder()
+    let mut i = 0
+    while i < doc.length() {
+      sb.write_substring(doc, i, i + 1)
+      let c = doc.code_unit_at(i)
+      if c == 123 || c == 91 || c == 44 || c == 58 {
+        sb.write_string("\n\t \r")
+      }
+      i = i + 1
+    }
+    let spaced = st_walk_str(" " + sb.to_string() + " \n")
+    assert_true(spaced == walked, depth.to_string() + ": spaced " + spaced)
+  }
+  // Each level's `[]` / `{}` sits one deeper: 127 levels reach the limit of
+  // 128 exactly, 128 levels pass it.
+  let over = st_nested(128, 1)
+  match st_value(over) {
+    Ok(_) => assert_true(false, "128 levels accepted")
+    Err(e) => assert_true(e.kind is Depth, e.to_string())
+  }
+  // Walk down by hand and check every level's state on the way in and out.
+  let depth = 64
+  let r = reader(st_nested(depth, 1))
+  let mut level = 1
+  while level <= depth {
+    if level % 2 == 1 {
+      assert_true(r.begin_object().is_ok() && r.next_key().unwrap_or(false) && r.key_is("a"), "open " + level.to_string())
+      assert_true(r.state == 4 && r.depth == level, "obj state " + level.to_string())
+      let _ = r.skip_value()
+      assert_true(r.next_key().unwrap_or(false) && r.key_is("k"), "k " + level.to_string())
+    } else {
+      assert_true(r.begin_array().is_ok() && r.state == 1, "arr first " + level.to_string())
+      assert_true(r.next_element().unwrap_or(false) && r.state == 2, "arr rest " + level.to_string())
+      let _ = r.skip_value()
+      assert_true(r.next_element().unwrap_or(false), "child " + level.to_string())
+    }
+    assert_true(r.stack_hi.length() == (if level > 21 { level - 21 } else { 0 }), "spill " + level.to_string())
+    level = level + 1
+  }
+  assert_true(Int::read_json(r).unwrap_or(0) == 7, "leaf")
+  level = depth
+  while level >= 1 {
+    if level % 2 == 1 {
+      assert_true(r.state == 4 && r.next_key().unwrap_or(false) && r.key_is("z"), "z " + level.to_string())
+      // `unknown_variant` names the current key after one has been read.
+      assert_true(r.unknown_variant("`q`").reason.contains("unknown variant `z`"), "variant " + level.to_string())
+      let _ = r.skip_value()
+      assert_true(!r.next_key().unwrap_or(true), "close obj " + level.to_string())
+    } else {
+      assert_true(r.state == 2 && r.next_element().unwrap_or(false), "last " + level.to_string())
+      let _ = r.skip_value()
+      assert_true(!r.next_element().unwrap_or(true), "close arr " + level.to_string())
+    }
+    assert_true(r.depth == level - 1, "depth " + level.to_string())
+    level = level - 1
+  }
+  assert_true(r.state == 0 && r.stack_lo == 0UL && r.stack_hi.length() == 0, "back at the top")
+  assert_true(finish(r, Ok(())).is_ok(), "nothing left")
+  // Out-of-order calls are still refused.
+  let r2 = reader("{\"a\":[]}")
+  assert_true(r2.next_key().is_err() && r2.next_element().is_err(), "top level")
+  assert_true(r2.begin_object().is_ok() && r2.next_element().is_err(), "next_element in an object")
+  let r3 = reader("[{}]")
+  assert_true(r3.begin_array().is_ok() && r3.next_key().is_err(), "next_key in an array")
+}
+
+test "peek_object_tag error rollback below the packed stack" {
+  for depth in [20, 21, 22, 23, 30] {
+    let sb = StringBuilder()
+    let mut i = 0
+    while i < depth {
+      sb.write_string(if i % 2 == 0 { "[0," } else { "{\"p\":0,\"q\":" })
+      i = i + 1
+    }
+    // The tagged object opens 3 more levels before the error.
+    sb.write_string("{\"x\":{\"y\":[1,}]},\"t\":\"A\"}")
+    let r = reader(sb.to_string())
+    i = 0
+    while i < depth {
+      if i % 2 == 0 {
+        assert_true(r.begin_array().is_ok() && r.next_element().unwrap_or(false), "arr")
+        let _ = r.skip_value()
+        assert_true(r.next_element().unwrap_or(false), "arr 2")
+      } else {
+        assert_true(r.begin_object().is_ok() && r.next_key().unwrap_or(false), "obj")
+        let _ = r.skip_value()
+        assert_true(r.next_key().unwrap_or(false) && r.key_is("q"), "obj 2")
+      }
+      i = i + 1
+    }
+    let st = r.state
+    let lo = r.stack_lo
+    let hi = r.stack_hi.length()
+    let key_q = r.key_is("q")
+    match r.peek_object_tag("t") {
+      Ok(_) => assert_true(false, "malformed object accepted")
+      Err(e) => assert_true(e.kind is Syntax && e.reason.contains("'}'"), e.to_string())
+    }
+    let d = depth.to_string()
+    assert_true(r.depth == depth && r.state == st && r.stack_lo == lo && r.stack_hi.length() == hi, "rollback " + d)
+    assert_true(r.stack_hi.length() == (if depth > 21 { depth - 21 } else { 0 }), "spill " + d)
+    assert_true(r.key_is("q") == key_q, "key " + d)
+  }
+}
+
+test "single-pass Clinger scan: the 2^53 edge, zeros and reuse" {
+  let ns = num_scan_new()
+  // 9007199254740992 = 2^53 is the largest exact `w`; one more digit unit is not.
+  let edge = num_scan(ns, "900719925474099.2", 0)
+  assert_true(!edge.mag_overflow && edge.mag == 9007199254740992UL && !edge.is_int, "2^53 kept")
+  let (f1, s1) = st_fast_slow("900719925474099.2")
+  assert_true(f1.to_bits() == s1.to_bits(), "2^53 fast " + st_bits(f1) + " slow " + st_bits(s1))
+  let past = num_scan(ns, "900719925474099.3", 0)
+  assert_true(past.mag_overflow, "2^53 + 1 overflows")
+  let f2 = num_fast_double(past)
+  assert_true(f2 != f2, "2^53 + 1 takes the general path")
+  let cases = [
+    "900719925474099.2", "900719925474099.3", "9007199254740992", "9007199254740993", "0.000000000123",
+    "0.0000000000000000000001", "0.00000000000000000000001", "0.500000000000000000000", "-0.0", "0.0", "-0",
+    "1234567890123456789.5", "12345678901234567890.25", "184467440737095516150.5", "1.7976931348623157e308",
+    "4.9e-324", "123456789012345.678e-3", "0.1e22", "0.1e23", "1e-22", "-2.5e-23", "99999999999999999",
+  ]
+  for text in cases {
+    let general = text.to_double().unwrap_or(0.0)
+    let (fast, slow) = st_fast_slow(text)
+    assert_true(slow.to_bits() == general.to_bits(), text + ": plain form")
+    assert_true(fast != fast || fast.to_bits() == general.to_bits(), text + ": fast " + st_bits(fast))
+    match reader(" " + text + " ").read_double() {
+      Ok(d) => assert_true(d.to_bits() == general.to_bits(), text + ": read_double " + st_bits(d))
+      Err(e) => assert_true(false, text + ": " + e.to_string())
+    }
+    match parse("[" + text + "]") {
+      Ok(JArr(xs)) => {
+        let want = if text.contains(".") || text.contains("e") { JFloat(general) } else { xs[0] }
+        assert_true(json_equal(xs[0], want), text + ": parse")
+      }
+      _ => assert_true(false, text + ": parse")
+    }
+  }
+  let mz = num_scan(ns, "-0.0", 0)
+  assert_true(num_fast_double(mz).to_bits() == -9223372036854775807L - 1L, "-0.0 keeps its sign")
+  let tz = num_scan(ns, "0.500000000000000000000", 0)
+  let tzf = num_fast_double(tz)
+  assert_true(tz.mag_overflow && tzf != tzf, "trailing zeros past 2^53 take the general path")
+  let big = num_scan(ns, "1234567890123456789.5", 0)
+  assert_true(big.mag_overflow && !big.is_int, "19 integer digits then a fraction")
+  let big_int = num_scan(ns, "1234567890123456789", 0)
+  assert_true(big_int.is_int && !big_int.mag_overflow && big_int.mag == 1234567890123456789UL, "19 digits exact")
+  // A failed scan, then a good one on the same scratch: the error is cleared.
+  let bad = num_scan(ns, "1.", 0)
+  assert_true(bad.err.length() != 0, "1. fails")
+  let good = num_scan(ns, "2.5", 0)
+  assert_true(good.err == "" && num_fast_double(good) == 2.5, "reuse after an error")
+  let r = reader("1. 2.5 -7")
+  match r.read_double() {
+    Ok(_) => assert_true(false, "1. accepted")
+    Err(e) => assert_true(e.kind is Syntax && e.offset == 2, e.to_string())
+  }
+  assert_true(r.read_double().unwrap_or(0.0) == 2.5 && r.ns.err == "", "reader reuse")
+  assert_true(Int::read_json(r).unwrap_or(0) == -7, "then an integer")
+}
+
+fn st_key(text : String) -> String {
+  let r = reader(text)
+  match r.begin_object() {
+    Err(e) => return "err " + e.to_string()
+    Ok(_) => ()
+  }
+  match r.next_key() {
+    Ok(true) => {
+      let k = r.key()
+      let v = Int::read_json(r)
+      let closed = r.next_key()
+      match finish(r, v) {
+        Ok(x) => if closed is Ok(false) { "ok " + k + "=" + x.to_string() } else { "err close" }
+        Err(e) => "err value " + e.to_string()
+      }
+    }
+    Ok(false) => "empty"
+    Err(e) => "err " + (if e.kind is Utf8 { "utf8" } else if e.kind is Syntax { "syntax" } else { "other" }) + " " + e.offset.to_string()
+  }
+}
+
+test "short-key and short-string fast paths: errors at the 16 / 24 byte edges" {
+  for len in [0, 1, 15, 16, 17, 23, 24, 25, 26, 40] {
+    let body = st_run(len)
+    let l = len.to_string()
+    assert_true(st_key("{\"" + body + "\":1}") == "ok " + body + "=1", "plain key " + l)
+    assert_true(st_key("{ \"" + body + "\" :\n2 }") == "ok " + body + "=2", "spaced key " + l)
+    assert_true(st_key("{\"" + body) == "err syntax " + (len + 2).to_string(), "unterminated key " + l)
+    assert_true(st_key("{\"" + body + "\"") == "err syntax " + (len + 3).to_string(), "key at the end " + l)
+    assert_true(st_key("{\"" + body + "\" 1}") == "err syntax " + (len + 4).to_string(), "no colon " + l)
+    assert_true(st_str(" \"" + body + "\" ") == "ok " + body, "spaced string " + l)
+    let mut k = 0
+    while k <= len {
+      let a = body.slice(0, k)
+      let b = body.slice(k, len)
+      let at = (k + 2).to_string()
+      let lk = l + "/" + k.to_string()
+      assert_true(st_key("{\"" + a + "\x01" + b + "\":1}") == "err syntax " + at, "ctrl key " + lk)
+      assert_true(st_key("{\"" + a + "\xff" + b + "\":1}") == "err utf8 " + at, "0xff key " + lk)
+      assert_true(st_key("{\"" + a + "\xed\xa0\x80" + b + "\":1}") == "err utf8 " + at, "surrogate key " + lk)
+      assert_true(st_key("{\"" + a + "\\q" + b + "\":1}") == "err syntax " + (k + 3).to_string(), "bad esc key " + lk)
+      assert_true(st_key("{\"" + a + "\\n" + b + "\":1}") == "ok " + a + "\n" + b + "=1", "esc key " + lk)
+      assert_true(st_key("{\"" + a + "\u{e9}" + b + "\":1}") == "ok " + a + "\u{e9}" + b + "=1", "utf8 key " + lk)
+      assert_true(st_key("{\"" + a + "\x7f" + b + "\":1}") == "ok " + a + "\x7f" + b + "=1", "DEL key " + lk)
+      assert_true(st_key("{\"" + a + "\"" + b + "\":1}") == "err syntax " + (k + 3).to_string(), "quote key " + lk)
+      assert_true(st_str("[\"" + a + "\x01" + b + "\"]").starts_with("err"), "array guard " + lk)
+      k = k + 1
+    }
+  }
+  // Strings inside containers, with and without whitespace, decode the same.
+  let compact = "{\"name\":\"item-12\",\"tags\":[\"red\",\"t12\",\"x\",\"0123456789abcdefghijklmnopqrstuvwxyz\",\"\\u00e9\"],\"n\":[1,2.5,-3e2,{\"k\":null}]}"
+  let pretty = "{\n  \"name\" : \"item-12\",\n\t\"tags\" :\r\n [ \"red\" , \"t12\", \"x\" ,\n \"0123456789abcdefghijklmnopqrstuvwxyz\", \"\\u00e9\" ] ,\n  \"n\": [ 1 , 2.5 ,\t-3e2 , { \"k\" : null } ]\n}\n"
+  assert_true(st_walk_str(pretty) == st_walk_str(compact), st_walk_str(pretty))
+  match (parse(pretty), parse(compact)) {
+    (Ok(a), Ok(b)) => assert_true(json_equal(a, b), "parse")
+    _ => assert_true(false, "parse")
+  }
+  let a1 : Result[Array[String], DecodeError] = array_from_str(" [ \"x\" ,\n\t\"yy\" , \"\" ] ")
+  let a2 : Result[Array[String], DecodeError] = array_from_str("[\"x\",\"yy\",\"\"]")
+  assert_true(array_to_string(a1.unwrap_or([])) == array_to_string(a2.unwrap_or(["?"])) && a2.unwrap_or([]).length() == 3, "arrays")
+  let m1 : Result[Map[String, Double], DecodeError] = map_from_str("{ \"a\" : 1.5 ,\r\n \"bb\" :-2 }")
+  let m2 : Result[Map[String, Double], DecodeError] = map_from_str("{\"a\":1.5,\"bb\":-2}")
+  match (m1, m2) {
+    (Ok(x), Ok(y)) => assert_true(map_to_string(x) == map_to_string(y), "maps")
+    _ => assert_true(false, "maps")
   }
 }
