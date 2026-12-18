@@ -37,10 +37,12 @@ if [ "${1:-}" = "--group" ]; then
       echo "[SUMMARY] strict_stub (PION_STRICT_STUB=1 multi-package check + --jobs 1/2 E_INTERNAL_STUB injection): OK"
       ;;
     std_tests)
-      TEST_JSON="$(PION_STRICT_STUB=1 "$PIONC" test --deps --json "$ROOT_DIR/examples/text_stats")"
+      # PION_VERIFY_MONO_CANON=1: each test binary's units (package, std and
+      # dependency SSA) must agree on every shared function's ABI (SPEC.md).
+      TEST_JSON="$(PION_STRICT_STUB=1 PION_VERIFY_MONO_CANON=1 "$PIONC" test --deps --json "$ROOT_DIR/examples/text_stats")"
       echo "pionc_linux test --deps --json examples/text_stats -> $TEST_JSON"
       printf '%s' "$TEST_JSON" | grep -q '"failed":0'
-      STD_JSON="$(PION_STRICT_STUB=1 "$PIONC" test --json "$ROOT_DIR/examples/http_event_server")"
+      STD_JSON="$(PION_STRICT_STUB=1 PION_VERIFY_MONO_CANON=1 "$PIONC" test --json "$ROOT_DIR/examples/http_event_server")"
       echo "pionc_linux test --json examples/http_event_server -> $STD_JSON"
       printf '%s' "$STD_JSON" | grep -q '"ok":true'
       printf '%s' "$STD_JSON" | grep -q '"failed":0'
@@ -211,7 +213,8 @@ if [ "${1:-}" = "--group" ]; then
       echo "[SUMMARY] https_server (examples/https_server unit + run_server_e2e): OK"
       ;;
     pion_station)
-      STATION_JSON="$(PATH="$ORIG_PATH" LIBRARY_PATH="${STATION_LIB_PATH:-}" "$PIONC" test --deps --json "$ROOT_DIR/examples/pion_station")"
+      # Cross-unit ABI check of the flagship multi-package build (see std_tests).
+      STATION_JSON="$(PATH="$ORIG_PATH" LIBRARY_PATH="${STATION_LIB_PATH:-}" PION_VERIFY_MONO_CANON=1 "$PIONC" test --deps --json "$ROOT_DIR/examples/pion_station")"
       echo "pionc_linux test --deps --json examples/pion_station -> $STATION_JSON"
       printf '%s' "$STATION_JSON" | grep -q '"ok":true'
       printf '%s' "$STATION_JSON" | grep -q '"failed":0'
