@@ -166,6 +166,14 @@ rname(int r, int k)
 	return buf;
 }
 
+static char *
+pair_rname(int r, int cls)
+{
+	if (r < 0)
+		return cls == Kl ? "xzr" : "wzr";
+	return rname(r, cls);
+}
+
 static uint64_t
 slot(Ref r, E *e)
 {
@@ -1803,11 +1811,11 @@ Body:
 			}
 			ArmSlotPair pair;
 			if (i+1 < b->ins+b->nins && i+1 != cbz_ins && i+1 != flag_ins
-			&& arm64_slotpair(i, e->padding, fn->firstspill, &pair)) {
+			&& arm64_slotpair(i, e->padding, &pair)) {
 				char lo[8], hi[8];
 				assert(pair.offset == slot(pair.slot, e));
-				strcpy(lo, rname(pair.lo, pair.cls));
-				strcpy(hi, rname(pair.hi, pair.cls));
+				strcpy(lo, pair_rname(pair.lo, pair.cls));
+				strcpy(hi, pair_rname(pair.hi, pair.cls));
 				fprintf(e->f, "\t%s\t%s, %s, [x29, #%u]\n",
 					pair.load ? "ldp" : "stp", lo, hi, pair.offset);
 				last_w32 = -1;
@@ -1819,58 +1827,80 @@ Body:
 				Ins *i1 = i + 1;
 				int b0, b1;
 				int64_t o0, o1;
-				if ((i->op == Oload || i->op == Oloaduw) && i1->op == i->op
-				&& i->cls == i1->cls
-				&& ((i->op == Oload && (i->cls == Kl || i->cls == Kd || i->cls == Kw || i->cls == Ks))
-				 || (i->op == Oloaduw && i->cls == Kw))
+				int c0 = i->op == Oloaduw ? Kw : (i->op == Oload ? i->cls : -1);
+				int c1 = i1->op == Oloaduw ? Kw : (i1->op == Oload ? i1->cls : -1);
+				if (c0 >= 0 && c0 == c1
+				&& (c0 == Kl || c0 == Kd || c0 == Kw || c0 == Ks)
 				&& isreg(i->to) && isreg(i1->to)
 				&& i->to.val != SP && i1->to.val != SP
 				&& i->to.val != i1->to.val
 				&& arm64_mem_base_off(i->arg[0], fn, &b0, &o0)
 				&& arm64_mem_base_off(i1->arg[0], fn, &b1, &o1)
 				&& b0 == b1 && i->to.val != b0) {
-					int64_t step = (i->cls == Kl || i->cls == Kd) ? 8 : 4;
+					int64_t step = (c0 == Kl || c0 == Kd) ? 8 : 4;
 					int64_t mino = (step == 8) ? -512 : -256;
 					int64_t maxo = (step == 8) ? 504 : 252;
-					if (o1 == o0 + step && (o0 & (step - 1)) == 0
-					&& o0 >= mino && o0 <= maxo) {
-						char r1[4], r2[4], rb[4];
-						strcpy(r1, rname(i->to.val, i->cls));
-						strcpy(r2, rname(i1->to.val, i1->cls));
-						strcpy(rb, rname(b0, Kl));
-						if (o0 == 0)
-							fprintf(e->f, "\tldp\t%s, %s, [%s]\n", r1, r2, rb);
-						else
-							fprintf(e->f, "\tldp\t%s, %s, [%s, #%"PRIi64"]\n", r1, r2, rb, o0);
-						if (last_w32 == i->to.val || last_w32 == i1->to.val)
-							last_w32 = -1;
-						i++;
-						continue;
+					int asc = (o0 >= mino && o0 <= maxo && o1 == o0 + step);
+					int desc = (o1 >= mino && o1 <= maxo && o0 == o1 + step);
+					if (asc || desc) {
+						int64_t lo_off = desc ? o1 : o0;
+						if ((lo_off & (step - 1)) == 0) {
+							int r_lo = desc ? i1->to.val : i->to.val;
+							int r_hi = desc ? i->to.val : i1->to.val;
+							char r1[8], r2[8], rb[8];
+							strcpy(r1, rname(r_lo, c0));
+							strcpy(r2, rname(r_hi, c0));
+							strcpy(rb, rname(b0, Kl));
+							if (lo_off == 0)
+								fprintf(e->f, "\tldp\t%s, %s, [%s]\n", r1, r2, rb);
+							else
+								fprintf(e->f, "\tldp\t%s, %s, [%s, #%"PRIi64"]\n", r1, r2, rb, lo_off);
+							if (last_w32 == i->to.val || last_w32 == i1->to.val)
+								last_w32 = -1;
+							i++;
+							continue;
+						}
 					}
 				}
 				if ((i->op == Ostorel || i->op == Ostored || i->op == Ostorew || i->op == Ostores)
 				&& i1->op == i->op
-				&& isreg(i->arg[0]) && isreg(i1->arg[0])
-				&& i->arg[0].val != SP && i1->arg[0].val != SP
 				&& arm64_mem_base_off(i->arg[1], fn, &b0, &o0)
 				&& arm64_mem_base_off(i1->arg[1], fn, &b1, &o1)
 				&& b0 == b1) {
-					int64_t step = (i->op == Ostorel || i->op == Ostored) ? 8 : 4;
-					int64_t mino = (step == 8) ? -512 : -256;
-					int64_t maxo = (step == 8) ? 504 : 252;
-					if (o1 == o0 + step && (o0 & (step - 1)) == 0
-					&& o0 >= mino && o0 <= maxo) {
-						int sc = (i->op == Ostored) ? Kd : (i->op == Ostorel ? Kl : (i->op == Ostores ? Ks : Kw));
-						char r1[4], r2[4], rb[4];
-						strcpy(r1, rname(i->arg[0].val, sc));
-						strcpy(r2, rname(i1->arg[0].val, sc));
-						strcpy(rb, rname(b0, Kl));
-						if (o0 == 0)
-							fprintf(e->f, "\tstp\t%s, %s, [%s]\n", r1, r2, rb);
-						else
-							fprintf(e->f, "\tstp\t%s, %s, [%s, #%"PRIi64"]\n", r1, r2, rb, o0);
-						i++;
-						continue;
+					int is_int = (i->op == Ostorel || i->op == Ostorew);
+					int v0 = -2, v1 = -2;
+					if (isreg(i->arg[0]) && i->arg[0].val != SP)
+						v0 = i->arg[0].val;
+					else if (is_int && rtype(i->arg[0]) == RCon && req(i->arg[0], CON_Z))
+						v0 = -1;
+					if (isreg(i1->arg[0]) && i1->arg[0].val != SP)
+						v1 = i1->arg[0].val;
+					else if (is_int && rtype(i1->arg[0]) == RCon && req(i1->arg[0], CON_Z))
+						v1 = -1;
+					if (v0 != -2 && v1 != -2) {
+						int64_t step = (i->op == Ostorel || i->op == Ostored) ? 8 : 4;
+						int64_t mino = (step == 8) ? -512 : -256;
+						int64_t maxo = (step == 8) ? 504 : 252;
+						int asc = (o0 >= mino && o0 <= maxo && o1 == o0 + step);
+						int desc = (o1 >= mino && o1 <= maxo && o0 == o1 + step);
+						if (asc || desc) {
+							int64_t lo_off = desc ? o1 : o0;
+							if ((lo_off & (step - 1)) == 0) {
+								int sc = (i->op == Ostored) ? Kd : (i->op == Ostorel ? Kl : (i->op == Ostores ? Ks : Kw));
+								int r_lo = desc ? v1 : v0;
+								int r_hi = desc ? v0 : v1;
+								char r1[8], r2[8], rb[8];
+								strcpy(r1, pair_rname(r_lo, sc));
+								strcpy(r2, pair_rname(r_hi, sc));
+								strcpy(rb, rname(b0, Kl));
+								if (lo_off == 0)
+									fprintf(e->f, "\tstp\t%s, %s, [%s]\n", r1, r2, rb);
+								else
+									fprintf(e->f, "\tstp\t%s, %s, [%s, #%"PRIi64"]\n", r1, r2, rb, lo_off);
+								i++;
+								continue;
+							}
+						}
 					}
 				}
 			}

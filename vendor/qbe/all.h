@@ -917,6 +917,7 @@ void filllive(Fn *);
 void fillcost(Fn *);
 void spill(Fn *);
 void compact_spill_slots(Fn *);
+void sort_slot_runs(Fn *);
 
 /* rega.c */
 void rega(Fn *);
