@@ -22,6 +22,8 @@ set -eu
 #     tests/lean/pr3_soundness/neg_raw_byte) and the borrow certificate
 #     case generator tests/lean/borrow_cert/gen_cases.py with its templates
 #     native_cases.pion.in and Eval.lean.in;
+#   - tests/soundness/verify/** (the base kernels and Spec.lean of the Lean
+#     tier of tests/soundness/run_mutations.sh, which test-lean.sh runs);
 #   - scripts/test-lean.sh (its AENEAS_REV pins the Aeneas library).
 #
 #   --check   (default, CI) fail when the fingerprint differs from the lock;
@@ -97,7 +99,8 @@ for sub, keep in (("lean/PionLean.lean", every), ("lean/PionLean", every),
                    or rel.startswith("tests/lean/pr3_soundness/neg_raw_byte/src/")),
                   ("tests/lean/borrow_cert/gen_cases.py", every),
                   ("tests/lean/borrow_cert/native_cases.pion.in", every),
-                  ("tests/lean/borrow_cert/Eval.lean.in", every)):
+                  ("tests/lean/borrow_cert/Eval.lean.in", every),
+                  ("tests/soundness/verify", every)):
     found = walk(root, sub, keep)
     if not found:
         sys.exit("FAIL: Lean input %s missing" % sub)

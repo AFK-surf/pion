@@ -1415,6 +1415,7 @@ Types are classified as **Forbidden** (`World`, `Ptr`, `Scope`, `Channel`, `Mute
   every file it writes together with `lean/PionLean.lean`, `lean/PionLean/**`, `lean/lakefile.lean`, `lean/lean-toolchain`, `lean/lake-manifest.json`, `tests/lean/**/*.lean`,
   `tests/lean/extract-pkgs.txt`, `pion.toml` and `src/**` of the differential runners and negative extraction packages (`tests/lean/diff/native_runner`, `tests/lean/pr3_soundness/native_runner`,
   `tests/lean/pr3_soundness/neg_sb_write_char`, `tests/lean/pr3_soundness/neg_raw_byte`), the borrow certificate case generator `tests/lean/borrow_cert/gen_cases.py` with its templates `native_cases.pion.in` and `Eval.lean.in`,
+  `tests/soundness/verify/**` (the base kernels and `Spec.lean` of the Lean tier of `tests/soundness/run_mutations.sh`, which `scripts/test-lean.sh` runs),
   and `scripts/test-lean.sh` (its `AENEAS_REV`).
   `test-linux.sh` fails when the fingerprint differs from `tests/lean/inputs.lock`; `--update` rewrites the lock with `status pending`.
   A new lock only records the inputs: it says nothing about whether they build or prove.

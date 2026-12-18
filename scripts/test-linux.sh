@@ -743,7 +743,7 @@ fi
 FMT_JSON="$("$PIONC" fmt --check --json "$ROOT_DIR/examples/text_stats" "$ROOT_DIR/benchmarks/pion" "$ROOT_DIR/std" \
   "$ROOT_DIR/examples/http_event_server" "$ROOT_DIR/tests/e2e/p17a_ergonomics_mt.pion" \
   "$ROOT_DIR/examples/https_server" "$ROOT_DIR/tests/e2e/dyn_trait.pion" \
-  "$ROOT_DIR/tests/e2e/p22a_systems_io.pion" "$ROOT_DIR/tests/e2e/p25a_c_varargs.pion" "$ROOT_DIR/examples/pion_station")"
+  "$ROOT_DIR/tests/e2e/p22a_systems_io.pion" "$ROOT_DIR/tests/e2e/p25a_c_varargs.pion" "$ROOT_DIR/examples/pion_station" "$ROOT_DIR/tests/soundness/verify")"
 echo "pionc_linux fmt --check --json -> $FMT_JSON"
 if [ "$FMT_JSON" != '{"ok":true,"unformatted":[]}' ]; then
   echo "FAIL: fmt --check failed on Linux: $FMT_JSON" >&2
@@ -1024,6 +1024,8 @@ PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/wave_l1a_soundness/run_e2e.sh" "$PIONC
 # Constant initialization order through callables stored in constants (`(C.f)()`, nested fields, struct spreads, tuple / array closures, fields passed as arguments, methods calling a field of `self`, `for` over constant arrays; one file and multi-file, cold / incremental / PION_SIG_VERIFY_DEMAND=1, native dev + --release and Wasm32; cycles are E_CONST_CYCLE).
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/cfdef_closure_const_init/run_e2e.sh" "$PIONC"  # shard 1
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/pionc_check_server/run_e2e.sh" "$PIONC"  # shard 1
+# Seeded single-edit differential oracle: warm `check --server` vs cold `check --json`, warm vs empty CAS native + wasm32 builds (8 edit classes).
+PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/cas_incremental_oracle/run_e2e.sh" "$PIONC"  # shard 0
 E2E
 # Every std/<pkg>/e2e/run_e2e.sh except the tls_client / fetch groups' own
 # (scripts/std-pkgs.sh): std/fs, std/os, std/proc, std/term today. Their
@@ -1065,6 +1067,8 @@ PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p159_sroa_rc_sret_result/run_e2e.sh" "
 # Real `as`: its [5/5] builds the tests/tv/qbe_bugs reproducers through QBE text
 # assembly (and cc compiles their C driver) besides `--obj`.
 PATH="$ORIG_PATH" sh "$ROOT_DIR/scripts/test-tv.sh" "$PIONC" "$OUT_DIR/qbe"  # shard 0
+# Negative mutation gate of the trusted checkers (qbe_tv, qbe -K + check_abi.py, borrow_cert_core, #verify + extract-lean): each accepts its control and rejects every single-edit mutant for the stated reason (docs/soundness-record.md).
+PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/soundness/run_mutations.sh" "$PIONC" "$OUT_DIR/qbe"  # shard 1
 # Concrete enums storing 2..=8-word 0-RC `val struct` fields inline (SSA layout, 0 key boxes under --profile=alloc, ASan/LSan + Wasm32).
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/inline_pod_enum_payload/run_e2e.sh" "$PIONC"  # shard 0
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/diag_compile/run_e2e.sh" "$PIONC"  # shard 0

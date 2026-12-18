@@ -24,6 +24,9 @@ set -eu
 #      (tests/lean/borrow_cert/gen_cases.py, generated into the work directory)
 #      run natively (appended to the kernel) and in Lean, and each output must
 #      equal the verdicts written in the table;
+#   6b. tests/soundness/run_mutations.sh with PION_SOUNDNESS_LEAN_PROJ set to
+#      this project: the Lean contracts of tests/soundness/verify hold, and
+#      every Lean mutant of them is rejected in the theorem it names;
 #   7. the fingerprint of these inputs (scripts/lean-lock.sh) against
 #      tests/lean/inputs.lock; PION_LEAN_STAMP=1 marks a matching lock verified.
 #
@@ -298,6 +301,15 @@ if ! diff -u "$BC_OUT/expected.out" "$BC_OUT/lean.out"; then
   exit 1
 fi
 echo "borrow_cert: $(wc -l < "$BC_OUT/expected.out" | tr -d ' ') cases, native and Lean equal the expected verdicts"
+
+echo "=== [7d/7] soundness mutation gate with its Lean tier ==="
+# tests/soundness/run_mutations.sh against this Lake project: Spec.lean proves
+# the base kernels of tests/soundness/verify, and each Lean mutant must fail in
+# the theorem it names (the other chains run too; test-linux.sh runs them
+# without Lean).
+QBE_BIN="$(dirname -- "$PIONC")/qbe"
+[ -x "$QBE_BIN" ] || QBE_BIN="$ROOT_DIR/out/qbe"
+PION_SOUNDNESS_LEAN_PROJ="$PROJ" sh "$ROOT_DIR/tests/soundness/run_mutations.sh" "$PIONC" "$QBE_BIN"
 # The inputs just built and proved, against tests/lean/inputs.lock: with
 # PION_LEAN_STAMP=1 a matching lock becomes `status verified` (commit it).
 if [ "${PION_LEAN_STAMP:-0}" = 1 ]; then
