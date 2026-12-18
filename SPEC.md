@@ -687,7 +687,7 @@ bench "bench name" {
   - Top-level `let` constants used by a bench are initialized once and (except mutable `!Send` globals, §1) immortalized (`pion_rc_immortalize`), so RC operations on them are not real RC traffic;
     build per-iteration fixtures in setup instead (see `BEST_PRACTICES.md` §6).
 - Files named `*_test.pion` (in the package root, `src/`, or `tests/` when `tests/` does not contain its own `pion.toml`) belong to their package only under `pionc test` (the root package of a workspace, or a directory target);
-  `check`, `build` and `run` skip them.
+  `check`, `build`, `run` and `bench` skip them, so `bench` blocks belong in non-`*_test.pion` package files (e.g. `*_bench.pion`).
   Only these files may `import` the package's `[dev-dependencies]` (§6).
 - A struct field may be written `pub name : Type` (MoonBit compatibility); the fields of a `pub struct` are always visible to importers.
 - **Built-in method parameters**. A direct call to a built-in method must supply exactly the declared number of arguments, excluding the receiver.
@@ -2816,6 +2816,10 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
     When at least one `--filter` is given and no bench matches, `pionc bench` exits non-zero with `0 of <N> benchmarks in <package> matched --filter ...; pass --allow-empty to allow zero matches` (plus a hint that `--filter` is not a regex when a filter contains `|`);
     `--allow-empty` turns that into the empty result (`"benchmarks":[]`, text `no benchmarks matched`) with exit code `0`.
     Without `--filter`, a package with no bench blocks still yields the empty result with exit code `0`.
+  - `pionc bench` compiles only the non-`*_test.pion` source files of a package or directory target (§3.2);
+    an explicit file target is compiled as given.
+    When no bench is discovered and the package or directory target has `*_test.pion` files, the zero-match `--filter` error appends `(<N> *_test.pion file(s) skipped by pionc bench; place bench blocks in non-*_test.pion package files (e.g. *_bench.pion), which compile to 0 bytes in build/run/test)`, and the text-mode empty result prints that sentence to stderr prefixed with `note: `;
+    `--json` empty results stay unchanged on stdout with nothing on stderr.
     Under `--profile`, several matches are narrowed to the one whose name equals a `--filter` exactly; otherwise the run fails.
   - `--iters <N>` fixes the iteration count per sample (otherwise auto-calibrated so one sample takes at least `max(10 ms, time_ms / K)`);
     `--samples <K>` sets the number of measured samples (default `7`);
