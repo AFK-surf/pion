@@ -129,23 +129,24 @@ int main(void) { return probe(); }
 CEOF
 if "$CC_BIN" "$TMP_DIR/wrap_probe.c" -Wl,--wrap=probe -o "$TMP_DIR/wrap_probe" >/dev/null 2>&1 &&
   "$TMP_DIR/wrap_probe"; then
-  # ARM64 and x86_64 ELF calls also enter through the runtime's register stubs
+  # ARM64 and x86_64 calls also enter through the runtime's register stubs
   # (pion_rc_{inc,dec}_xN: mov x0, xN; b pion_rc_{inc,dec}), whose branch is
   # internal to the runtime object and may bypass GNU ld --wrap (an
   # intra-object branch): wrap every stub the
   # object calls too, with the same move ahead of the counting wrapper.
   STUB_WRAPS=""
+  arg=rdi
+  case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) arg=rcx ;; esac
   for STUB in $(nm -u "$TMP_DIR/imm.o" | awk '{print $NF}' | grep -E '^pion_rc_(inc|dec)_x[0-9]+$' | sort -u); do
     STUB_WRAPS="$STUB_WRAPS -Wl,--wrap=$STUB"
-    printf '__asm__(".pushsection .text\\n.p2align 2\\n.globl __wrap_%s\\n__wrap_%s:\\nmov x0, x%s\\nb __wrap_%s\\n.popsection\\n");\n' \
+    printf '__asm__(".text\\n.p2align 2\\n.globl __wrap_%s\\n__wrap_%s:\\nmov x0, x%s\\nb __wrap_%s\\n");\n' \
       "$STUB" "$STUB" "${STUB##*_x}" "${STUB%_x*}" >> "$TMP_DIR/rc_count.c"
   done
-  # x86_64 ELF the same (pion_rc_{inc,dec}_<reg>: movq %<reg>, %rdi;
-  # jmp pion_rc_{inc,dec}).
-  for STUB in $(nm -u "$TMP_DIR/imm.o" | awk '{print $NF}' | grep -E '^pion_rc_(inc|dec)_(rax|rbx|rcx|rdx|rsi|r8|r9|r10|r11|r12|r13|r14|r15)$' | sort -u); do
+  # x86_64 passes the first argument in rdi on ELF, rcx on Win64.
+  for STUB in $(nm -u "$TMP_DIR/imm.o" | awk '{print $NF}' | grep -E '^pion_rc_(inc|dec)_(rax|rbx|rcx|rdx|rsi|rdi|r8|r9|r10|r11|r12|r13|r14|r15)$' | sort -u); do
     STUB_WRAPS="$STUB_WRAPS -Wl,--wrap=$STUB"
-    printf '__asm__(".pushsection .text\\n.p2align 4\\n.globl __wrap_%s\\n__wrap_%s:\\nmovq %%%s, %%rdi\\njmp __wrap_%s\\n.popsection\\n");\n' \
-      "$STUB" "$STUB" "${STUB##*_}" "${STUB%_*}" >> "$TMP_DIR/rc_count.c"
+    printf '__asm__(".text\\n.p2align 4\\n.globl __wrap_%s\\n__wrap_%s:\\nmovq %%%s, %%%s\\njmp __wrap_%s\\n");\n' \
+      "$STUB" "$STUB" "${STUB##*_}" "$arg" "${STUB%_*}" >> "$TMP_DIR/rc_count.c"
   done
   # shellcheck disable=SC2086
   "$CC_BIN" -I"$ROOT_DIR/runtime" "$TMP_DIR/imm.o" "$TMP_DIR/rc_count.c" "$RT_NATIVE" \

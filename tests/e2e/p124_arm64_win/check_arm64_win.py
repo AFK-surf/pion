@@ -454,7 +454,7 @@ class Coff:
         0xAF, 0x20, 0xFA, 0xF6, 0x6A, 0xA4, 0xDC, 0xB8,
     ])
 
-    def __init__(self, data):
+    def __init__(self, data, machine=0xAA64):
         self.d = data
         sig1, sig2 = struct.unpack_from("<HH", data, 0)
         self.bigobj = (sig1 == 0 and sig2 == 0xFFFF)
@@ -468,8 +468,8 @@ class Coff:
         else:
             (self.machine, nsec, _, symoff, nsym, opt, _) = struct.unpack_from("<HHIIIHH", data, 0)
             sec_base, sym_sz = 20 + opt, 18
-        if self.machine != 0xAA64:
-            fail("COFF machine 0x%04x, want 0xAA64" % self.machine)
+        if self.machine != machine:
+            fail("COFF machine 0x%04x, want 0x%04x" % (self.machine, machine))
         self.secs = []
         for i in range(nsec):
             o = sec_base + 40 * i

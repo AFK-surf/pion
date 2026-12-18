@@ -2773,6 +2773,7 @@ arm64_macho_fn1(Fn *fn, int far, uint64_t *gpr_out, uchar *tbzp, const TailPlan 
 			if (i == rccall) {
 				/* the call whose argument move went: its register's stub */
 				me_branch_sym(rcstub, 0x94000000u,
+					M.obj_fmt == OBJ_COFF ? IMAGE_REL_ARM64_BRANCH26 :
 					M.obj_fmt == OBJ_ELF ? R_AARCH64_CALL26 : ARM64_RELOC_BRANCH26);
 				last_w32 = -1;
 				rccall = 0;
@@ -2782,7 +2783,7 @@ arm64_macho_fn1(Fn *fn, int far, uint64_t *gpr_out, uchar *tbzp, const TailPlan 
 				last_w32 = me_w32_def_reg(i, last_w32);
 				continue;
 			}
-			if (M.obj_fmt != OBJ_COFF) {
+			{
 				Ins *rc = arm64_rcstub(fn, i, &b->ins[b->nins], tail,
 					e.frameless, rcstub);
 				if (rc) {
