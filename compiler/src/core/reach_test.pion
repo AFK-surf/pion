@@ -1154,3 +1154,196 @@ test "reach: weak content-named rodata literals (W data nodes, h<32 hex> noline,
   assert_eq(fp_of([units[0], units[1], bound("lib2", lit)]), fp_two)
   assert_true(fp_of([units[0], units[1], bound("lib2", lit_other)]) != fp_two, "a differing weak copy must change the fp")
 }
+
+///|
+test "reach: testres purity allowlist is exact and fail-closed" {
+  for s in [
+    "pion_alloc", "pion_rc_inc", "pion_rc_dec_x12", "pion_box2_m0025", "pion_box4_r", "pion_box1",
+    "pion_str_eq", "pion_strbuf_to_str", "pion_arr_push", "pion_map_set", "pion_bytes_slice",
+    "pion_panic", "pion_debug_assert", "pion_simd_find_str", "pion_math_sqrt", "pion_once_call",
+    "pion_mt_flag", "memcpy", "sqrt",
+  ] {
+    assert_true(reach_is_pure_ext_sym(s), "pure: " + s)
+  }
+  for s in [
+    "pion_clock_monotonic_us", "pion_world_println", "pion_world_fs_read", "pion_fs_mmap_ro",
+    "pion_fs_write_atomic_bytes", "pion_tcp_connect", "pion_poll_wait", "pion_sleep_ms",
+    "pion_scope_spawn", "pion_enter_mt", "pion_mutex_lock", "pion_chan_send", "pion_atomic_fetch_add",
+    "pion_tl_get", "pion_rc_mg_load", "pion_ptr_read_i64", "pion_bytes_from_ptr", "pion_bytes_copy_to_ptr",
+    "pion_rt_allocator_stats", "pion_set_panic_hook", "pion_cur_tid", "puts", "printf", "write",
+    "abs", "my_c_fn", "pion_rc_inc_x", "pion_rc_inc_xa", "pion_box6", "pion_box2_m00", "pion_box2_q",
+    "pion_str_eq_evil", "", "pion_print",
+  ] {
+    assert_true(!reach_is_pure_ext_sym(s), "impure: " + s)
+  }
+}
+
+///|
+fn reach_tp_units(test_ssa : String, dep_ssa : String) -> Array[ReachBoundUnit] {
+  [
+    ReachBoundUnit::{ stable_pkg_id: "dep", logical_unit_id: "pkg", chunk_idx: 0, unit: reach_scan_ssa(dep_ssa, "kd") },
+    ReachBoundUnit::{ stable_pkg_id: "app", logical_unit_id: "testobj", chunk_idx: 0, unit: reach_scan_ssa(test_ssa, "kt") },
+  ]
+}
+
+///|
+test "reach: test_pure separates pure, clock, World, extern C, print and mutable-global tests" {
+  let dep =
+    #|export function l $pion_dep_fn_sq(l %x) {
+    #|@start
+    #|    %r =l mul %x, %x
+    #|    ret %r
+    #|}
+    #|export function l $pion_dep_fn_now() {
+    #|@start
+    #|    %t =l call $pion_clock_monotonic_us()
+    #|    ret %t
+    #|}
+    #|export function $pion_dep_fn_rec(l %n) {
+    #|@start
+    #|    call $pion_dep_fn_rec2(l %n)
+    #|    ret
+    #|}
+    #|export function $pion_dep_fn_rec2(l %n) {
+    #|@start
+    #|    call $pion_dep_fn_rec(l %n)
+    #|    call $pion_world_println(l %n, l 0)
+    #|    ret
+    #|}
+    #|data $pion_dep_const_LOG = align 8 { z 16 }
+    #|export function l $pion_dep_fn_log() {
+    #|@start
+    #|    %a =l call $pion_rc_mg_load(l $pion_dep_const_LOG)
+    #|    call $pion_arr_push(l %a, l 1)
+    #|    ret 0
+    #|}
+    #|
+  let tests =
+    #|function $pion_test_fn_0(l %w) {
+    #|@start
+    #|    %v =l call $pion_dep_fn_sq(l 4)
+    #|    call $pion_str_eq(l 0, l 0)
+    #|    ret
+    #|}
+    #|function $pion_test_fn_1(l %w) {
+    #|@start
+    #|    %v =l call $pion_dep_fn_now()
+    #|    ret
+    #|}
+    #|function $pion_test_fn_2(l %w) {
+    #|@start
+    #|    call $pion_world_println(l %w, l 0)
+    #|    ret
+    #|}
+    #|function $pion_test_fn_3(l %w) {
+    #|@start
+    #|    %v =l call $abs(l -3)
+    #|    ret
+    #|}
+    #|function $pion_test_fn_4(l %w) {
+    #|@start
+    #|    call $pion_dep_fn_rec(l 1)
+    #|    ret
+    #|}
+    #|function $pion_test_fn_5(l %w) {
+    #|@start
+    #|    %v =l call $pion_dep_fn_log()
+    #|    ret
+    #|}
+    #|function $pion_test_fn_6(l %w) {
+    #|@start
+    #|    call $puts(l 0)
+    #|    ret
+    #|}
+    #|export function w $main(w %argc, l %argv) {
+    #|@start
+    #|    ret 0
+    #|}
+    #|
+  let names = ["pure", "clock", "world", "extern_c", "scc_print", "mut_global", "puts"]
+  let r = match reach_compute_pkg_fingerprints(reach_tp_units(tests, dep), 1, names, false, [], false) {
+    Ok(v) => v
+    Err(e) => panic(e)
+  }
+  assert_eq(r.test_pure.length(), 7)
+  assert_true(r.test_pure[0], "pure test")
+  let mut i = 1
+  while i < 7 {
+    assert_true(!r.test_pure[i], "impure test " + names[i])
+    i = i + 1
+  }
+  // Opaque native code linked into the package makes every test impure.
+  let ro = match reach_compute_pkg_fingerprints(reach_tp_units(tests, dep), 1, names, true, [], false) {
+    Ok(v) => v
+    Err(e) => panic(e)
+  }
+  assert_true(!ro.test_pure[0], "opaque native package is never pure")
+}
+
+///|
+test "reach: an impure init_consts root makes every test impure, a pure once-guarded one does not" {
+  let dep_pure =
+    #|data $pion_dep_g = align 4 { z 4 }
+    #|function $pion_dep_init_body() {
+    #|@start
+    #|    %a =l call $pion_arr_new(l 0, w 0)
+    #|    ret
+    #|}
+    #|export function $pion_dep_init_consts() {
+    #|@start
+    #|    call $pion_once_call(l $pion_dep_g, l $pion_dep_init_body)
+    #|    ret
+    #|}
+    #|
+  let dep_impure =
+    #|data $pion_dep_g = align 4 { z 4 }
+    #|function $pion_dep_init_body() {
+    #|@start
+    #|    %t =l call $pion_clock_monotonic_us()
+    #|    ret
+    #|}
+    #|export function $pion_dep_init_consts() {
+    #|@start
+    #|    call $pion_once_call(l $pion_dep_g, l $pion_dep_init_body)
+    #|    ret
+    #|}
+    #|
+  let tests =
+    #|function $pion_test_fn_0() {
+    #|@start
+    #|    ret
+    #|}
+    #|export function w $main(w %argc, l %argv) {
+    #|@start
+    #|    call $pion_dep_init_consts()
+    #|    ret 0
+    #|}
+    #|
+  let rp = match reach_compute_pkg_fingerprints(reach_tp_units(tests, dep_pure), 1, ["t"], false, [], false) {
+    Ok(v) => v
+    Err(e) => panic(e)
+  }
+  assert_true(rp.test_pure[0], "pure once-guarded initializer")
+  let ri = match reach_compute_pkg_fingerprints(reach_tp_units(tests, dep_impure), 1, ["t"], false, [], false) {
+    Ok(v) => v
+    Err(e) => panic(e)
+  }
+  assert_true(!ri.test_pure[0], "impure initializer taints every test")
+  // An init root defined nowhere (external) is impure too.
+  let tests_x =
+    #|function $pion_test_fn_0() {
+    #|@start
+    #|    ret
+    #|}
+    #|export function w $main(w %argc, l %argv) {
+    #|@start
+    #|    call $pion_other_init_consts()
+    #|    ret 0
+    #|}
+    #|
+  let rx = match reach_compute_pkg_fingerprints(reach_tp_units(tests_x, dep_pure), 1, ["t"], false, [], false) {
+    Ok(v) => v
+    Err(e) => panic(e)
+  }
+  assert_true(!rx.test_pure[0], "an unresolved init root is impure")
+}

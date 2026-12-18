@@ -16,6 +16,12 @@ struct DrvTestJob {
   test_src_key : String
   names : Array[String]
   run_idx : Array[Int]
+  /// Indices served from `testres/` (cached pure-test passes): never linked or
+  /// run, reported as passes in test order among `run_idx`.
+  cached_idx : Array[Int]
+  /// Per test index: its `testres_key` when it is pure and its package is
+  /// eligible (a pass is recorded under it), `""` otherwise (or `[]`).
+  testres_keys : Array[String]
   dep_objs : Array[String]
   dep_obj_keys : Array[String]
   link_opts : DrvLinkOpts
@@ -75,6 +81,8 @@ fn drv_test_job(
     test_src_key: test_src_key,
     names: names,
     run_idx: run_idx,
+    cached_idx: [],
+    testres_keys: [],
     dep_objs: job_objs,
     dep_obj_keys: job_keys,
     link_opts: deps.link_opts,
@@ -2601,7 +2609,22 @@ fn drv_exec_test_jobs(
   out_iso_ms~ : Array[Int64] = [],
   out_dur_us~ : Array[Int64] = [],
   out_phase_ms~ : Array[Int64] = [],
+  testres_done~ : Array[DrvTestresDone] = [],
 ) -> Result[Bool, String] {
+  let emit_cached = fn(label : String, tname : String) {
+    drv_testres_emit(world, as_json, timings, label, tname, out_pkgs, out_names, out_oks, out_outputs, out_dur_us, out_iso_kind, out_iso_prior, out_iso_prior_names, out_iso_err, out_iso_ms)
+  }
+  let emit_done_before = fn(j_lim : Int, from : Int) -> Int {
+    let mut k = from
+    while k < testres_done.length() && testres_done[k].before_job <= j_lim {
+      let d = testres_done[k]
+      for ti in d.idx {
+        emit_cached(d.label, d.names[ti])
+      }
+      k = k + 1
+    }
+    k
+  }
   let job_env_a : Array[String] = []
   for jb in jobs_list {
     job_env_a.push(match test_env.get(jb.pkg_dir) { Some(e) => e; None => drv_test_env_default() })
@@ -2609,6 +2632,8 @@ fn drv_exec_test_jobs(
   let job_env = ImmArray::from_array(job_env_a)
   let streaming = events_path.length() > 0
   if jobs_list.length() == 0 {
+    let _ = emit_done_before(0, 0)
+    drv_testres_record(world, pin, [], testres_done)
     if timings && out_phase_ms.length() >= 2 {
       let bms = clock_now_ms(world) - build_start
       out_phase_ms[0] = if bms > 0L { bms } else { 0L }
@@ -4988,18 +5013,37 @@ fn drv_exec_test_jobs(
     }
   }
   let mut gi = 0
+  let mut done_k = 0
+  let tr_new_keys : Array[String] = []
   j = 0
   while j < jobs_list.length() {
     let job = jobs_list[j]
+    done_k = emit_done_before(j, done_k)
+    let cidx = job.cached_idx
+    let mut ci = 0
     if build_failed[j] {
+      for cti in cidx {
+        emit_cached(job.label, job.names[cti])
+      }
       gi = gi + job.run_idx.length()
       j = j + 1
       continue
     }
     let mut ri = 0
     while ri < job.run_idx.length() {
+      while ci < cidx.length() && cidx[ci] < job.run_idx[ri] {
+        emit_cached(job.label, job.names[cidx[ci]])
+        ci = ci + 1
+      }
       let tname = job.names[job.run_idx[ri]]
       let ok = rcs[gi] == 0
+      // Record a pure test's clean pass (never one recovered by an isolated rerun).
+      if ok && batch_fail_kind[gi] == 0 && !use_priv_tb && job.testres_keys.length() == job.names.length() {
+        let trk = job.testres_keys[job.run_idx[ri]]
+        if trk.length() > 0 {
+          tr_new_keys.push(trk)
+        }
+      }
       let fail_out = if ok { "" } else { drv_test_captured_output(child_outputs[gi]) }
       out_pkgs.push(job.label)
       out_names.push(tname)
@@ -5034,7 +5078,27 @@ fn drv_exec_test_jobs(
       gi = gi + 1
       ri = ri + 1
     }
+    while ci < cidx.length() {
+      emit_cached(job.label, job.names[cidx[ci]])
+      ci = ci + 1
+    }
     j = j + 1
+  }
+  let _ = emit_done_before(jobs_list.length() + 1, done_k)
+  if !use_priv_tb {
+    drv_testres_write_passes(world, cache_dir, tr_new_keys)
+    let hit_keys : Array[String] = []
+    for hj in jobs_list {
+      for hti in hj.cached_idx {
+        if hti < hj.testres_keys.length() {
+          hit_keys.push(hj.testres_keys[hti])
+        }
+      }
+    }
+    for hk in tr_new_keys {
+      hit_keys.push(hk)
+    }
+    drv_testres_record(world, pin, hit_keys, testres_done)
   }
   drv_remove_temp_files(world, ephemeral_bins)
   match events {
@@ -10071,6 +10135,9 @@ fn drv_prepare_ws_tests_loaded(
         opaque_exports_incomplete: false,
         env_fp_base: env_base,
         link_input_incomplete: link_inc,
+        host_fp: fps.host,
+        qbe_target: qbe_target,
+        release: release,
       })
     }
     si = si + 1
@@ -10512,6 +10579,16 @@ fn drv_run_tests_cmd(
 ) -> Int {
   let active_target = drv_pick_target(world, target_override)
   let want_reach = drv_reach_active(reach_opts)
+  let streaming0 = events_path.length() > 0
+  // `testres/` (cached pure-test passes): native package/workspace runs that
+  // execute tests and report them directly (`--events` streams live results).
+  let want_testres = !reach_opts.no_test_cache &&
+    !no_run &&
+    !streaming0 &&
+    !drv_target_is_wasm(drv_pick_target(world, target_override))
+  let want_collect = want_reach || want_testres
+  let tr_trace = drv_env_str(world, "PION_CAS_TRACE") == "1"
+  let testres_done : Array[DrvTestresDone] = []
   let streaming = events_path.length() > 0
   let build_start = if streaming || timings { clock_now_ms(world) } else { 0L }
   let mut has_filter = false
@@ -10884,7 +10961,7 @@ fn drv_run_tests_cmd(
     let counts = DrvTestCounts::{ discovered: 0, matched: 0 }
     let prepared_keys : Map[String, Bool] = Map([])
     let shared_cc_ver_cache : Map[String, String] = Map([])
-    let multi_reach_root = if want_reach && groups.length() > 1 {
+    let multi_reach_root = if want_collect && groups.length() > 1 {
       let groots : Array[String] = []
       let mut gri = 0
       while gri < groups.length() {
@@ -10924,7 +11001,7 @@ fn drv_run_tests_cmd(
             trace_ms,
             stub_fallbacks,
             defines=defines,
-            want_reach=want_reach,
+            want_reach=want_collect,
             out_reach_infos=prep_reach_infos,
             shared_cc_ver_cache=Some(shared_cc_ver_cache),
             reach_root=multi_reach_root,
@@ -11061,7 +11138,7 @@ fn drv_run_tests_cmd(
       while bi < bucket.length() {
         let idx = bucket[bi]
         all_tested.push(prep_tested[idx])
-        if want_reach && idx < prep_reach_infos.length() {
+        if want_collect && idx < prep_reach_infos.length() {
           ordered_reach_infos.push(prep_reach_infos[idx])
           ordered_job_slots.push(prep_native_jobs[idx])
         } else {
@@ -11089,7 +11166,7 @@ fn drv_run_tests_cmd(
     let mut write_path = reach_opts.write_path
     let mut base_verified = false
     let mut skipped = 0
-    if want_reach {
+    if want_collect {
       if ordered_reach_infos.length() > 1 {
         drv_reach_disambiguate_stable_ids(ordered_reach_infos)
       }
@@ -11137,8 +11214,29 @@ fn drv_run_tests_cmd(
         )
         // Selection alone can bypass the sidecars and SCCs on fallback.
         // A writer needs the complete current package even on a cold start.
-        let skip_eval = !writing && (
-          !info.has_tests ||
+        // `testres/`: a pure test's pass is cached by its fingerprint. Any
+        // incomplete or opaque input keeps the whole package uncached.
+        let tr_skip = if !want_testres || !info.has_tests {
+          "-"
+        } else if info.reach_err.length() > 0 {
+          info.reach_err
+        } else if info.link_input_incomplete {
+          "link_input_incomplete"
+        } else if env_err.length() > 0 || env_fp.length() == 0 {
+          if env_err.length() > 0 { env_err } else { "env_unavailable" }
+        } else if info.has_opaque_native {
+          "opaque_native"
+        } else if test_bins.length() > 0 {
+          "test_build_bin"
+        } else if stub_fallbacks.length() > 0 {
+          "stub_fallbacks"
+        } else if pin.lock_handle < 0L {
+          "no_cas_pins"
+        } else {
+          ""
+        }
+        let tr_pkg = tr_skip.length() == 0
+        let sel_skip = !info.has_tests ||
           info.candidate_indices.length() == 0 ||
           base_err.length() > 0 ||
           (!base_verified && !reach_opts.allow_unverified) ||
@@ -11148,11 +11246,19 @@ fn drv_run_tests_cmd(
             Some(bp) => bp.has_dup_test_name || bp.env_fp != env_fp
             None => true
           })
-        )
+        let skip_eval = !writing && !tr_pkg && (!selecting || sel_skip)
+        let empty_fps : Result[ReachPkgFingerprints, String] = Ok(ReachPkgFingerprints::{
+          test_names: [],
+          test_fps: [],
+          test_pure: [],
+          init_order_fp: "",
+          opaque_exports_fp: "",
+        })
         let cur_fps_res = if skip_eval {
           Ok(ReachPkgFingerprints::{
             test_names: [],
             test_fps: [],
+            test_pure: [],
             init_order_fp: "",
             opaque_exports_fp: "",
           })
@@ -11167,7 +11273,7 @@ fn drv_run_tests_cmd(
             env_err,
             info.all_test_names,
             info.candidate_indices,
-            cur_fps_res,
+            if sel_skip && !writing { empty_fps } else { cur_fps_res },
             base_err,
             base_verified,
             reach_opts.allow_unverified,
@@ -11183,13 +11289,13 @@ fn drv_run_tests_cmd(
                   let _ = fs_remove(world, job.ssa_path)
                 }
               } else {
-                ordered_native_jobs.push(DrvTestJob::{ ..job, run_idx: d.selected_indices })
+                drv_testres_place_job(world, cache_dir, DrvTestJob::{ ..job, run_idx: d.selected_indices }, tr_skip, info, env_fp, cur_fps_res, tr_trace, ordered_native_jobs, testres_done)
               }
             None => ()
           }
         } else {
           match ordered_job_slots[ri] {
-            Some(job) => ordered_native_jobs.push(job)
+            Some(job) => drv_testres_place_job(world, cache_dir, job, tr_skip, info, env_fp, cur_fps_res, tr_trace, ordered_native_jobs, testres_done)
             None => ()
           }
         }
@@ -11339,6 +11445,7 @@ fn drv_run_tests_cmd(
         out_iso_err=iso_err,
         out_iso_ms=iso_ms,
         out_phase_ms=ws_phase_ms,
+        testres_done=testres_done,
       ) {
         Err(e) => {
           drv_remove_temp_files(world, ws_ephemeral_bins)
@@ -11749,6 +11856,8 @@ fn drv_run_tests_cmd(
         test_src_key: "",
         names: tnames,
         run_idx: run_idx,
+        cached_idx: [],
+        testres_keys: [],
         dep_objs: blob_objs,
         dep_obj_keys: blob_keys,
         link_opts: job_opts,

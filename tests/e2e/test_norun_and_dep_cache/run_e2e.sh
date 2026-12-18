@@ -2,6 +2,9 @@
 # E2E: `pionc test --no-run [-o <out>]` and decoupled dependency cache env vars
 # (`PION_DEP_CACHE_DIR`, `PION_GIT_CACHE_DIR`, `PION_REGISTRY_CACHE_DIR`).
 set -eu
+# This suite counts links, test-binary runs, batches and CAS files: run every
+# test (the `testres/` cache would serve unchanged pure passes without them).
+export PION_NO_TEST_CACHE=1
 . "$(dirname -- "$0")/../lib.sh"
 unset LIBRARY_PATH
 
