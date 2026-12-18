@@ -20,20 +20,21 @@
 #      linked with `--gc-sections`: each linked program holds the runtime's
 #      host I/O path gate, map, channel, scope and SHA-256 functions exactly
 #      when it uses them (hello none of them; uses.pion all but the I/O one).
-#   3. ELF64 writer (Linux x86_64): the `--emit-obj` object of literals.pion
-#      (dev and --release) shares every section name with the tail of its
-#      `.rela` name in `.shstrtab` and refers to the `pion_str_<n>_hdr` /
-#      `pion_cstr_<n>` literals through local section symbols (no named
-#      literal symbol, none in `.strtab`). Each build below starts from its own
-#      empty PION_CACHE_DIR: two direct-object builds are byte-identical; the
-#      direct object and the `--emit-asm` build (assembled by `cc -c`) have
-#      byte-identical allocated sections other than `.text` (the literals
-#      included) with the same relocation targets, every `.text` section
-#      refers to the same literals in the same order with the same relocation
-#      types, and both link to
-#      executables printing the reference output. `.text` bytes are not
-#      compared: the direct encoder picks shorter forms than GAS (`test` for
-#      `cmp $0`).
+#   3. Direct object writers (Linux x86_64 ELF64 + macOS arm64 Mach-O):
+#      On Linux x86_64, the `--emit-obj` object of literals.pion (dev and
+#      --release) shares every section name with the tail of its `.rela` name
+#      in `.shstrtab` and refers to the `pion_str_<n>_hdr` / `pion_cstr_<n>`
+#      literals through local section symbols (no named literal symbol, none
+#      in `.strtab`). Each build below starts from its own empty
+#      PION_CACHE_DIR: two direct-object builds are byte-identical; the direct
+#      object and the `--emit-asm` build (assembled by `cc -c`) agree on
+#      non-`.text` allocated sections and their relocations, match
+#      instruction-by-instruction across every `.text` function after
+#      normalizing only encoder/relocation representation details, reject a
+#      1-instruction tamper in `.text`, and both link to executables printing
+#      the reference output. The same direct-vs-`--emit-asm` `.text`
+#      instruction-by-instruction check and 1-instruction tamper negative test
+#      also run on macOS arm64 Mach-O.
 #      lit_*.il (QBE IL) are partially linked with `ld -r` so their
 #      `.data.pion_cstr_0` literals move to non-zero offsets: literals reached
 #      only by S + A relocations use the section symbol, one also loaded via
@@ -67,6 +68,10 @@ fi
 LINUX_X64=0
 if [ "$(uname -s)" = "Linux" ] && [ "$(uname -m)" = "x86_64" ]; then
   LINUX_X64=1
+fi
+DARWIN_ARM64=0
+if [ "$(uname -s)" = "Darwin" ] && [ "$(uname -m)" = "arm64" ]; then
+  DARWIN_ARM64=1
 fi
 
 fail() {
@@ -231,7 +236,7 @@ PY
   cmp -s "$DIR/uses.expected" "$TMP_DIR/uses.gc.out" || fail "uses.gc output"
 fi
 
-# 3. ELF64 objects (QBE amd64 direct-object writer).
+# 3. Direct objects (Linux x86_64 ELF64 and macOS arm64 Mach-O).
 if [ "$LINUX_X64" -eq 1 ]; then
   for MODE in dev release; do
     FLAG=""
@@ -248,6 +253,14 @@ if [ "$LINUX_X64" -eq 1 ]; then
     "$CC_BIN" "$B.o" "$RT_LIB" -lm -lpthread -Wl,--gc-sections -o "$B.direct"
     "$CC_BIN" "$B.gas.o" "$RT_LIB" -lm -lpthread -Wl,--gc-sections -o "$B.gas"
     python3 -E "$DIR/check.py" objcmp "$B.o" "$B.gas.o"
+    python3 -E "$DIR/check.py" tamper "$B.o" "$B.tampered.o"
+    if python3 -E "$DIR/check.py" objcmp "$B.tampered.o" "$B.gas.o" > "$B.tamper.out" 2> "$B.tamper.err"; then
+      fail "literals $MODE: objcmp failed to reject 1-instruction tamper"
+    fi
+    grep -q "instruction mismatch" "$B.tamper.err" || {
+      cat "$B.tamper.err" >&2
+      fail "literals $MODE: objcmp tamper failure did not report instruction mismatch"
+    }
     for EXE in "$B.direct" "$B.gas"; do
       "$EXE" > "$EXE.out"
       cmp -s "$DIR/literals.expected" "$EXE.out" || {
@@ -255,13 +268,45 @@ if [ "$LINUX_X64" -eq 1 ]; then
         fail "literals $MODE ${EXE##*.} output differs from the reference"
       }
     done
-    echo "p128 literals $MODE: direct object == --emit-asm object data and literal references, reference output"
+    echo "p128 literals $MODE: direct object == --emit-asm object (data + .text insns, tamper rejected), reference output"
+  done
+elif [ "$DARWIN_ARM64" -eq 1 ]; then
+  for MODE in dev release; do
+    FLAG=""
+    [ "$MODE" = "release" ] && FLAG="--release"
+    B="$TMP_DIR/lit_$MODE"
+    mkdir -p "$B.cas_obj" "$B.cas_obj2" "$B.cas_asm"
+    PION_CACHE_DIR="$B.cas_obj" "$PIONC" build $FLAG --emit-obj "$B.o" "$DIR/literals.pion"
+    PION_CACHE_DIR="$B.cas_obj2" "$PIONC" build $FLAG --emit-obj "$B.2.o" "$DIR/literals.pion"
+    cmp "$B.o" "$B.2.o" || fail "literals $MODE: direct Mach-O objects from two empty caches differ"
+    PION_CACHE_DIR="$B.cas_asm" "$PIONC" build $FLAG --emit-asm "$B.s" "$DIR/literals.pion"
+    [ -s "$B.s" ] || fail "literals $MODE: empty --emit-asm output"
+    "$CC_BIN" -c "$B.s" -o "$B.gas.o"
+    "$CC_BIN" "$B.o" "$RT_LIB" -lm -lpthread -o "$B.direct"
+    "$CC_BIN" "$B.gas.o" "$RT_LIB" -lm -lpthread -o "$B.gas"
+    python3 -E "$DIR/check.py" objcmp "$B.o" "$B.gas.o"
+    python3 -E "$DIR/check.py" tamper "$B.o" "$B.tampered.o"
+    if python3 -E "$DIR/check.py" objcmp "$B.tampered.o" "$B.gas.o" > "$B.tamper.out" 2> "$B.tamper.err"; then
+      fail "literals $MODE: Mach-O objcmp failed to reject 1-instruction tamper"
+    fi
+    grep -q "instruction mismatch" "$B.tamper.err" || {
+      cat "$B.tamper.err" >&2
+      fail "literals $MODE: Mach-O objcmp tamper failure did not report instruction mismatch"
+    }
+    for EXE in "$B.direct" "$B.gas"; do
+      "$EXE" > "$EXE.out"
+      cmp -s "$DIR/literals.expected" "$EXE.out" || {
+        diff -u "$DIR/literals.expected" "$EXE.out" >&2 || true
+        fail "literals $MODE ${EXE##*.} output differs from the reference"
+      }
+    done
+    echo "p128 literals $MODE (Mach-O arm64): direct object == --emit-asm object (data + .text insns, tamper rejected), reference output"
   done
 else
   "$PIONC" build --release -o "$TMP_DIR/literals" "$DIR/literals.pion"
   "$TMP_DIR/literals" > "$TMP_DIR/literals.out"
   cmp -s "$DIR/literals.expected" "$TMP_DIR/literals.out" || fail "literals output differs from the reference"
-  echo "p128 literals: reference output (ELF64 object checks run on Linux x86_64)"
+  echo "p128 literals: reference output (direct object checks run on Linux x86_64 and macOS arm64)"
 fi
 
 # 3b. Partial links (Linux x86_64): `ld -r` merges the three objects'
