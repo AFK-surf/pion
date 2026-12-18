@@ -326,9 +326,9 @@ for n in sorted(a):
 LOOPFREE = ['up4', 'down4', 'falseback5', 'wrap3', 'signcross2', 'udown4', 'extsw5', 'extuw3',
             'once1', 'eight8', 'long7', 'alias6', 'nested']
 need(not set(LOOPFREE) & set(rewritten), f"expanded functions differ: {sorted(set(LOOPFREE) & set(rewritten))}")
-# Only these retained loops need 32-byte JCC boundary padding before
+# Only this retained loop needs 32-byte JCC boundary padding before
 # the fused compare and branch. GNU as does not insert that padding.
-guards = {'divbody': 0x1d, 'multi': 0x5d, 'twophi': 0x1c}
+guards = {'multi': 0x5d}
 need(rewritten == sorted(guards), f"unexpected canonical-only set {rewritten}")
 for fn, pos in guards.items():
     direct, text = a['.text.' + fn][0], b['.text.' + fn][0]

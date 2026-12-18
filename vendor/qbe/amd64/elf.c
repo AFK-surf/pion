@@ -2838,12 +2838,6 @@ amd64_elf_fn(Fn *fn)
 		winabi_framesz(&e);
 		winabi_prologue(fn, &e);
 	} else {
-		/* endbr64 */
-		emit_u8(0xf3);
-		emit_u8(0x0f);
-		emit_u8(0x1e);
-		emit_u8(0xfa);
-
 		amd64_sysv_tailcost(fn, &tc);
 		qbe_tailplan(fn, &tp, &tc);
 		if (amd64_sysv_rbp(fn, &tp)) {

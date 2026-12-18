@@ -1119,7 +1119,6 @@ amd64_sysv_emitfn(Fn *fn, FILE *f)
 
 	e = &(E){.f = f, .fn = fn};
 	emitfnlnk(fn->name, &fn->lnk, f);
-	fputs("\tendbr64\n", f);
 	amd64_sysv_tailcost(fn, &tc);
 	qbe_tailplan(fn, &tp, &tc);
 	if (amd64_sysv_rbp(fn, &tp)) {
