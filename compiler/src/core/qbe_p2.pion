@@ -3851,13 +3851,7 @@ fn qbe_emit_flat_load_slots_rc(
     }
   }
   if adopt_arr != "" {
-    fi = 0
-    while fi < nfields {
-      if qbe_is_obj_ty(g, ftys[fi]) {
-        qbe_emit_adopt_if_frozen(g, adopt_arr, vals[fi], ftys[fi], false)
-      }
-      fi = fi + 1
-    }
+    qbe_emit_adopt_many_if_frozen(g, adopt_arr, vals, ftys)
   }
   vals
 }
@@ -6428,22 +6422,79 @@ fn qbe_emit_adopt_if_frozen(
   raw_elem : Ty,
   deep_only : Bool,
 ) -> Unit {
-  if g.target_wasm {
+  if g.target_wasm || qbe_adopt_val_is_static(g, val_l) {
     return
   }
-  let elem = subst_ty(raw_elem, g.cur_type_subst)
-  if !qbe_is_obj_ty(g, elem) {
-    return
-  }
-  let sym = qbe_ensure_freeze_fn(g, elem)
+  let sym = qbe_adopt_freeze_sym(g, raw_elem)
   if sym == "" || (deep_only && sym == "$pion_rc_freeze") {
     return
   }
-  if g.canon_mono_rep_tys.length() > 0 &&
+  qbe_emit_adopt_calls(g, container, [sym], [val_l])
+}
+
+///|
+/// Null and static immortal values (`owner_tid == 0`, `FROZEN | IMMORTAL`)
+/// are already frozen: adopting them is a no-op (as `qbe_rc_inc` skips them).
+fn qbe_adopt_val_is_static(g : QbeGen, val_l : String) -> Bool {
+  val_l == "0" || (g.immortal_regs.length() > 0 && g.immortal_regs.contains(val_l))
+}
+
+///|
+/// The freeze function adopting a `raw_elem` value into a frozen container,
+/// or `""` when the type holds no object.
+fn qbe_adopt_freeze_sym(g : QbeGen, raw_elem : Ty) -> String {
+  let elem = subst_ty(raw_elem, g.cur_type_subst)
+  if !qbe_is_obj_ty(g, elem) {
+    return ""
+  }
+  let sym = qbe_ensure_freeze_fn(g, elem)
+  if sym != "" &&
+    g.canon_mono_rep_tys.length() > 0 &&
     sym != "$pion_rc_freeze" &&
     qbe_ty_contains_any_ty(elem, g.canon_mono_rep_tys) {
     panic("ICE: canonicalized mono " + g.canon_mono_sym + " emitted concrete adopt_if_frozen " + sym)
   }
+  sym
+}
+
+///|
+/// Several owned values `vals` stored into one `container` (the RC slots of a
+/// flat struct element): one frozen-container check guards the freeze of
+/// every value that can need it. Emits nothing when none can.
+fn qbe_emit_adopt_many_if_frozen(
+  g : QbeGen,
+  container : String,
+  vals : Array[String],
+  tys : Array[Ty],
+) -> Unit {
+  if g.target_wasm {
+    return
+  }
+  let syms : Array[String] = []
+  let regs : Array[String] = []
+  let mut i = 0
+  while i < vals.length() {
+    if !qbe_adopt_val_is_static(g, vals[i]) {
+      let sym = qbe_adopt_freeze_sym(g, tys[i])
+      if sym != "" {
+        syms.push(sym)
+        regs.push(vals[i])
+      }
+    }
+    i = i + 1
+  }
+  if syms.length() > 0 {
+    qbe_emit_adopt_calls(g, container, syms, regs)
+  }
+}
+
+///|
+fn qbe_emit_adopt_calls(
+  g : QbeGen,
+  container : String,
+  syms : Array[String],
+  regs : Array[String],
+) -> Unit {
   let hp = qbe_tmp(g)
   let tid = qbe_tmp(g)
   let fz = qbe_tmp(g)
@@ -6454,9 +6505,28 @@ fn qbe_emit_adopt_if_frozen(
   qbe_emit(g, fz + " =w ceqw " + tid + ", 0")
   qbe_emit_term(g, "jnz " + fz + ", " + l_fz + ", " + l_go)
   qbe_emit_lbl(g, l_fz)
-  qbe_emit(g, "call " + sym + "(l " + val_l + ")")
+  let mut i = 0
+  while i < syms.length() {
+    qbe_emit(g, "call " + syms[i] + "(l " + regs[i] + ")")
+    i = i + 1
+  }
   qbe_emit_term(g, "jmp " + l_go)
   qbe_emit_lbl(g, l_go)
+}
+
+///|
+/// Native RC slot stores (`s.f = v`, a boxed `mut` cell) go through one
+/// `pion_rc_slot_set` call (adopt into a frozen container, store, release the
+/// old value) instead of an inline adopt branch + load + store + `pion_rc_dec`.
+/// Wasm32 and `--profile` site attribution keep the inline sequence; an erased
+/// generic `T` (not statically an object) keeps its `%tp_T`-guarded one.
+fn qbe_rc_slot_set_ok(g : QbeGen, ty : Ty) -> Bool {
+  !g.target_wasm && !g.prof_sites && qbe_is_obj_ty(g, ty)
+}
+
+///|
+fn qbe_emit_rc_slot_set(g : QbeGen, container : String, off : Int, val_l : String) -> Unit {
+  qbe_emit(g, "call $pion_rc_slot_set(l " + container + ", l " + off.to_string() + ", l " + val_l + ")")
 }
 
 ///|

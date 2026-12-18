@@ -770,8 +770,142 @@ test "p17a: storing into a possibly-frozen container deep-freezes the element" {
     #|  0
     #|}
   let ssa = emit_qbe_package(parse_package("test", ["adopt.pion"], [src]), false).ssa
-  assert_true(ssa.contains("adopt_fz"), ssa)
-  assert_true(ssa.contains("$pion_rc_freeze"), ssa)
+  // The pushed `body` is the static literal "x" (immortal, already frozen):
+  // nothing to adopt.
+  assert_true(!ssa.contains("adopt_fz"), ssa)
+  let src_dyn =
+    #|pub val struct Msg {
+    #|  id : Int
+    #|  body : String
+    #|}
+    #|pub fn main(world : World) -> Int {
+    #|  let q : Mutex[Array[Msg]] = Mutex::new([])
+    #|  scope(world, fn(s : Scope) -> Unit {
+    #|    spawn(s, fn() -> Unit {
+    #|      q.with_lock(fn(a : Array[Msg]) -> Unit {
+    #|        a.push(Msg::{ id: 1, body: a.length().to_string() })
+    #|      })
+    #|    })
+    #|  })
+    #|  0
+    #|}
+  let ssa_dyn = emit_qbe_package(parse_package("test", ["adopt.pion"], [src_dyn]), false).ssa
+  assert_true(ssa_dyn.contains("adopt_fz"), ssa_dyn)
+  assert_true(ssa_dyn.contains("$pion_rc_freeze"), ssa_dyn)
+}
+
+///|
+fn e161_fn(ssa : String, name : String) -> String {
+  let needle = " $pion_fn_" + name + "("
+  let mut from = 0
+  while from < ssa.length() {
+    let rest = slice_str(ssa, from, ssa.length())
+    let at = rest.index_of(needle)
+    if at < 0 {
+      return ""
+    }
+    let mut ls = at
+    while ls > 0 && rest.code_unit_at(ls - 1) != 10 {
+      ls = ls - 1
+    }
+    let line = slice_str(rest, ls, at)
+    if line.contains("function") {
+      let body = slice_str(rest, ls, rest.length())
+      let e = body.index_of("\n}")
+      return if e < 0 { body } else { slice_str(body, 0, e) }
+    }
+    from = from + at + needle.length()
+  }
+  ""
+}
+
+///|
+test "e161: RC field and boxed-cell stores call pion_rc_slot_set on native" {
+  let src =
+    #|pub struct Bx {
+    #|  mut s : String
+    #|  mut n : Int
+    #|}
+    #|pub fn set_s(b : Bx, n : Int) -> Unit {
+    #|  b.s = n.to_string()
+    #|  b.n = n
+    #|}
+    #|pub fn cell_set(n : Int) -> Int {
+    #|  let mut s = "a"
+    #|  let f = fn() -> Int { s.length() }
+    #|  s = n.to_string()
+    #|  black_box(f)()
+    #|}
+  let cr = check_source_files_full("e161_slot", ["e161_slot.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let ssa = emit_qbe_package_with_tc(cr.pkg, cr.tc, true).ssa
+  let fs = e161_fn(ssa, "set_s")
+  assert_true(fs.contains("call $pion_rc_slot_set(l ") && fs.contains(", l 0, l "), fs)
+  assert_true(!fs.contains("adopt_fz") && !fs.contains("$pion_rc_dec") && !fs.contains("$pion_rc_freeze"), fs)
+  let fc = e161_fn(ssa, "cell_set")
+  assert_true(fc.contains("call $pion_rc_slot_set(l ") && fc.contains(", l 0, l "), fc)
+  assert_true(!fc.contains("adopt_fz") && !fc.contains("$pion_rc_freeze"), fc)
+  // Wasm32 and `--profile` site attribution keep the inline sequence.
+  let wssa = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "wasm32").ssa
+  assert_true(!wssa.contains("pion_rc_slot_set"), wssa)
+  let pssa = emit_qbe_package_multi_entry_target_opts_syms(cr.pkg, cr.tc, false, false, [], false, "", "", true, 0, true, prof_sites=true).ssa
+  assert_true(!pssa.contains("pion_rc_slot_set"), pssa)
+  assert_true(e161_fn(pssa, "set_s").contains("adopt_fz"), pssa)
+}
+
+///|
+test "e161: flat element RC fields share one frozen-array check" {
+  let src =
+    #|pub val struct Pair {
+    #|  a : String
+    #|  b : String
+    #|  n : Int
+    #|}
+    #|pub fn push_dyn(xs : Array[Pair], n : Int) -> Unit {
+    #|  xs.push(Pair::{ a: n.to_string(), b: (n + 1).to_string(), n })
+    #|}
+    #|pub fn push_lit(xs : Array[Pair], n : Int) -> Unit {
+    #|  xs.push(Pair::{ a: "x", b: "y", n })
+    #|}
+  let cr = check_source_files_full("e161_flat", ["e161_flat.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let ssa = emit_qbe_package_with_tc(cr.pkg, cr.tc, true).ssa
+  let fd = e161_fn(ssa, "push_dyn")
+  assert_true(fd.length() > 0, ssa)
+  // One `jnz` to `@adopt_fz` + its label; both freezes inside the one block.
+  assert_true(qso_count_substr(fd, "@adopt_fz") == 2, fd)
+  assert_true(qso_count_substr(fd, "call $pion_rc_freeze(") == 2, fd)
+  let fl = e161_fn(ssa, "push_lit")
+  assert_true(fl.length() > 0 && !fl.contains("adopt_fz") && !fl.contains("$pion_rc_freeze"), fl)
+}
+
+///|
+test "e161: in-loop push folds the frozen check into the capacity branch" {
+  let src =
+    #|pub fn push_dyn(xs : Array[String], n : Int) -> Unit {
+    #|  let mut i = 0
+    #|  while i < n {
+    #|    xs.push(i.to_string())
+    #|    i = i + 1
+    #|  }
+    #|}
+    #|pub fn push_lit(xs : Array[String], n : Int) -> Unit {
+    #|  let mut i = 0
+    #|  while i < n {
+    #|    xs.push("x")
+    #|    i = i + 1
+    #|  }
+    #|}
+  let cr = check_source_files_full("e161_loop", ["e161_loop.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let ssa = emit_qbe_package_with_tc(cr.pkg, cr.tc, true).ssa
+  let fd = e161_fn(ssa, "push_dyn")
+  assert_true(fd.contains("@pir_ap_s") && fd.contains("call $pion_arr_push_owned("), fd)
+  assert_true(fd.contains(", 0\n") && fd.contains(" =w cnew "), fd)
+  assert_true(!fd.contains("adopt_fz") && !fd.contains("$pion_rc_freeze"), fd)
+  let fl = e161_fn(ssa, "push_lit")
+  assert_true(fl.contains("@pir_ap_s"), fl)
+  assert_true(!fl.contains(" =w cnew ") && !fl.contains("adopt_fz"), fl)
 }
 
 ///|
@@ -1043,11 +1177,15 @@ test "p19b: soundness fixes (arr_field UAF, loop unfrozen_local_arrs escape, lea
   let og_rc_before_eq = p18_find_from(ssa, "$pion_rc_inc", og_s)
   assert_true(og_s >= 0 && og_eq > og_s, ssa)
   assert_true(og_rc_before_eq < 0 || og_rc_before_eq > og_eq, ssa)
-  // 3. loop_escape_push MUST keep adopt_fz because Mutex(a) escapes a inside while
+  // 3. loop_escape_push MUST still adopt because Mutex(a) escapes a inside while:
+  // the in-loop fast path is taken only for an unfrozen array (`owner_tid != 0`),
+  // a frozen one goes to `pion_arr_push_owned`, which deep-freezes the element.
   let le_s = p18_find_from(ssa, "$pion_fn_loop_escape_push(", 0)
   let le_e = p18_find_from(ssa, "\n}", le_s)
-  let le_adopt = p18_find_from(ssa, "adopt_fz", le_s)
-  assert_true(le_s >= 0 && le_adopt > le_s && le_adopt < le_e, ssa)
+  let le_body = slice_str(ssa, le_s, le_e)
+  assert_true(le_s >= 0 && le_e > le_s, ssa)
+  assert_true(le_body.contains(" =w cnew ") && le_body.contains("call $pion_arr_push_owned("), le_body)
+  assert_true(!le_body.contains("adopt_fz"), le_body)
   // 4. leading_none_arr must emit element 0 directly as null-niche 0 (via #arr_elem) without boxed $pion_none_hdr
   let ln_s = p18_find_from(ssa, "$pion_fn_leading_none_arr(", 0)
   let ln_e = p18_find_from(ssa, "\n}", ln_s)

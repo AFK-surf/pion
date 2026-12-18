@@ -186,6 +186,7 @@ void     pion_rc_freeze(void *obj);
 void     pion_rc_immortalize(void *obj);
 uint64_t pion_rc_mg_load(const uint64_t *slot);
 void     pion_rc_param_owner(void *obj);
+void     pion_rc_slot_set(void *container, int64_t off, uint64_t val);
 void     pion_panic(const char *msg, const char *file, int32_t line) __attribute__((noreturn));
 void     pion_panic_oob(int64_t idx, int64_t len) __attribute__((noreturn));
 /* Called once on the first panic, after the stderr line and before abort();

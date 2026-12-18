@@ -3258,6 +3258,22 @@ static PION_SIZE_SHARED void pion_adopt(void *container, int64_t val) {
     }
 }
 
+/* Native RC field / boxed-cell store `*(container + off) = val` taking the
+ * owned `val`: adopts it into a frozen container (`owner_tid == 0`, e.g. a
+ * struct shared through a `Mutex`) and releases the slot's old value. One call
+ * replaces the compiler's inline adopt branch + load + store + `pion_rc_dec`. */
+PION_NOINLINE PION_HOT void pion_rc_slot_set(void *container, int64_t off, uint64_t val) {
+    if (__builtin_expect(pion_hdr(container)->owner_tid == 0u, 0)) {
+        pion_rc_freeze((void *)(uintptr_t)val);
+    }
+    uint64_t *slot = (uint64_t *)((char *)container + off);
+    uint64_t old = *slot;
+    *slot = val;
+    if (old) {
+        pion_rc_dec((void *)(uintptr_t)old);
+    }
+}
+
 
 /* ============================================================================
  * 2. String
