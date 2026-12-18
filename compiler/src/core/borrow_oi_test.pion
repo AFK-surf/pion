@@ -1484,13 +1484,22 @@ test "borrow_oi_unconstrained_generic_and_fresh_local_arr_soundness" {
   // 3. Work-budget truncation in an earlier exported fn must NOT pollute `g.own_rel`
   //    for a clean public callee exported later in the same package.
   let sb_trunc = StringBuilder::new()
-  sb_trunc.write_string("pub fn a_heavy(x : Int) -> Int {\n  let mut s = x\n")
-  let mut ti = 0
-  while ti < 60 {
-    sb_trunc.write_string("  if s > " + ti.to_string() + " { s = s + 1 } else { s = s + 2 }\n")
-    ti = ti + 1
+  let mut ph = 0
+  while ph < 6 {
+    sb_trunc.write_string("fn p_heavy_" + ph.to_string() + "(x : Int) -> Int {\n  let mut s = x\n")
+    let mut ti = 0
+    while ti < 260 {
+      sb_trunc.write_string("  if s > " + ti.to_string() + " { s = s + 1 } else { s = s + 2 }\n")
+      ti = ti + 1
+    }
+    if ph + 1 < 6 {
+      sb_trunc.write_string("  p_heavy_" + (ph + 1).to_string() + "(s)\n}\n")
+    } else {
+      sb_trunc.write_string("  z_mid(s)\n}\n")
+    }
+    ph = ph + 1
   }
-  sb_trunc.write_string("  z_mid(s)\n}\n")
+  sb_trunc.write_string("pub fn a_heavy(x : Int) -> Int { p_heavy_0(x) }\n")
   sb_trunc.write_string("pub fn z_mid(x : Int) -> Int {\n  let mut s = x\n")
   let mut tj = 0
   while tj < 25 {
@@ -1783,4 +1792,84 @@ test "borrow_oi_simd_find_readonly" {
   let ssa = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "amd64_sysv").ssa
   let body = borrow_oi_test_fn_ssa(ssa, "scan_all")
   assert_true(borrow_oi_test_rc_ops(body) == 0 && !body.contains("%_rci_nz_") && !body.contains("%_rcd_nz_"), body)
+}
+
+///|
+test "borrow_oi_xpkg_stub_tarjan_work_budget" {
+  // 1. Positive: a pure exported function with >80 PIR statements calling a same-package
+  //    helper must not hit premature stub Tarjan work truncation (`|FA|`), allowing
+  //    cross-package callers to borrow `arr[i]` without RC traffic.
+  let sb_dep = StringBuilder::new()
+  sb_dep.write_string("pub struct Item { pub v : Int, pub s : String }\n")
+  sb_dep.write_string("fn helper_pure(x : Int) -> Int { x + 1 }\n")
+  sb_dep.write_string("pub fn medium_pure(it : Item) -> Int {\n  let mut acc = it.v\n")
+  let mut k = 0
+  while k < 100 {
+    sb_dep.write_string("  acc = acc + 1\n")
+    k = k + 1
+  }
+  sb_dep.write_string("  helper_pure(acc)\n}\n")
+  let dep_cr = check_source_files_with_imports("boi_xwork", ["dep.pion"], [sb_dep.to_string()], [], true)
+  assert_true(dep_cr.diagnostics.length() == 0, check_result_to_json(dep_cr.diagnostics))
+  let dep_stub = emit_pion_stub_ex_tc(dep_cr.pkg, dep_cr.tc, "", "")
+  assert_true(dep_stub.contains("// @pion-feff @pir-v1\n"), "stub must carry @pir-v1:\n" + dep_stub)
+  assert_true(dep_stub.contains("// @pion-feff medium_pure|||"), "medium_pure must export empty effects:\n" + dep_stub)
+  assert_true(!dep_stub.contains("// @pion-feff medium_pure|FA|"), "medium_pure must not degrade to |FA|:\n" + dep_stub)
+
+  let dep_stub_cr = check_source_files_with_imports("boi_xwork", ["boi_xwork.pionstub"], [dep_stub], [], true)
+  assert_true(dep_stub_cr.diagnostics.length() == 0, check_result_to_json(dep_stub_cr.diagnostics))
+  assert_eq(borrow_oi_xpkg_eff(dep_stub_cr.tc, "medium_pure").length(), 0)
+
+  let app_src =
+    #|import "boi_xwork" as w
+    #|pub fn call_medium(arr : Array[w::Item]) -> Int {
+    #|  let mut acc = 0
+    #|  let mut i = 0
+    #|  while i < arr.length() {
+    #|    let it = arr[i]
+    #|    acc = acc + w::medium_pure(it) + it.s.length()
+    #|    i = i + 1
+    #|  }
+    #|  acc
+    #|}
+  let app_cr = check_source_files_with_imports("boi_xwork_app", ["app.pion"], [app_src], [ImportedPkg::{ name: "boi_xwork", tc: dep_stub_cr.tc }], true)
+  assert_true(app_cr.diagnostics.length() == 0, check_result_to_json(app_cr.diagnostics))
+  let ssa = emit_qbe_package_multi_entry(app_cr.pkg, app_cr.tc, true, false, [], true, "", false).ssa
+  let apfx = "$pion_" + qbe_pkg_prefix_for("boi_xwork_app", true) + "fn_"
+  let body = j2_extract_fn(ssa, "export function w " + apfx + "call_medium(")
+  assert_true(
+    body.length() > 0 && !body.contains("pion_rc_inc") && !body.contains("pion_rc_dec") && t_box_retains(body) == 0,
+    "call_medium must borrow arr[i] with zero RC ops:\n" + body,
+  )
+
+  // 2. Negative (fail-closed): a call graph whose cumulative PIR nodes exceed
+  //    `BORROW_OI_MAX_STUB_TARJAN_WORK` must conservatively collapse to TOP in `.pionstub`.
+  let sb_over = StringBuilder::new()
+  sb_over.write_string("pub struct Item { pub v : Int, pub s : String }\n")
+  let mut fn_i = 0
+  while fn_i < 10 {
+    sb_over.write_string("fn h" + fn_i.to_string() + "(x : Int) -> Int {\n  let mut a = x\n")
+    let mut s_i = 0
+    while s_i < 480 {
+      sb_over.write_string("  a = a + 1\n")
+      s_i = s_i + 1
+    }
+    if fn_i + 1 < 10 {
+      sb_over.write_string("  h" + (fn_i + 1).to_string() + "(a)\n}\n")
+    } else {
+      sb_over.write_string("  a\n}\n")
+    }
+    fn_i = fn_i + 1
+  }
+  sb_over.write_string("pub fn huge_pure(it : Item) -> Int { h0(it.v) }\n")
+  let over_cr = check_source_files_with_imports("boi_xover", ["over.pion"], [sb_over.to_string()], [], true)
+  assert_true(over_cr.diagnostics.length() == 0, check_result_to_json(over_cr.diagnostics))
+  let over_stub = emit_pion_stub_ex_tc(over_cr.pkg, over_cr.tc, "", "")
+  assert_true(!over_stub.contains("// @pion-feff huge_pure|||"), "over-budget huge_pure must fail closed:\n" + over_stub)
+  let over_stub_cr = check_source_files_with_imports("boi_xover", ["boi_xover.pionstub"], [over_stub], [], true)
+  assert_true(over_stub_cr.diagnostics.length() == 0, check_result_to_json(over_stub_cr.diagnostics))
+  assert_true(
+    borrow_oi_is_top(borrow_oi_xpkg_eff(over_stub_cr.tc, "huge_pure")),
+    "over-budget huge_pure must decode to TOP in borrow_oi_xpkg_eff",
+  )
 }
