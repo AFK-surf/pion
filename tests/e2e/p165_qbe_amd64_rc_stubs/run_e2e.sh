@@ -72,6 +72,11 @@ stub='^[[:space:]]*(callq|jmp)[[:space:]]+_?pion_rc_(inc|dec)_(r[a-z0-9]+)(@plt)
 plain='^[[:space:]]*(callq|jmp)[[:space:]]+_?pion_rc_(inc|dec)(@plt)?$'
 for t in amd64_sysv amd64_apple amd64_win; do
   s="$TMP_DIR/rs_$t.s"
+  # 0. No dead CET endbr64 prologue on any amd64 target.
+  for f in "$TMP_DIR/rs_$t.s" "$TMP_DIR/xb_$t.s"; do
+    n=$(grep -cE '^[[:space:]]*endbr64($|[[:space:]])' "$f" || true)
+    [ "$n" -eq 0 ] || fail "$t: unexpected $n endbr64 in $(basename "$f")"
+  done
   # A. the move back
   for f in mb mbx; do
     [ "$(pairs "$s" "$f" movq)" -eq 0 ] || { fn_lines "$s" "$f" >&2; fail "$t: $f keeps a move back"; }
@@ -105,8 +110,8 @@ for t in amd64_sysv amd64_apple amd64_win; do
     f=${fb%%:*}; op=${fb#*:}
     body=$(fn_lines "$s" "$f")
     echo "$body" | grep -qE "^[[:space:]]*jmp[[:space:]]+pion_rc_${op}_rsi(@plt)?\$" \
-      && [ "$(echo "$body" | grep -E '^[[:space:]]+[a-z]' | grep -cvE '^[[:space:]]*(endbr64|jmp)')" -eq 0 ] \
-      || { echo "$body" >&2; fail "$t: $f must be endbr64 + one jmp pion_rc_${op}_rsi"; }
+      && [ "$(echo "$body" | grep -E '^[[:space:]]+[a-z]' | grep -cvE '^[[:space:]]*jmp')" -eq 0 ] \
+      || { echo "$body" >&2; fail "$t: $f must be one jmp pion_rc_${op}_rsi (no endbr64)"; }
   done
   [ "$(count "$s" pion_init_const_rc "$stub")" -eq 0 ] && [ "$(count "$s" pion_init_const_rc "$plain")" -eq 2 ] \
     || { fn_lines "$s" pion_init_const_rc >&2; fail "$t: startup code (pion_init_const_rc) must keep its moves, no stub"; }
