@@ -1241,3 +1241,140 @@ EOF
 "$CC_BIN" -O2 "$TMP/csi_main.c" "$TMP/csi_host.o" -o "$TMP/csi_run_obj"
 "$TMP/csi_run_obj"
 echo "[PASS] compile_speed_invariants: 6 targets (-K, text + --obj + --obj-batch) + rematindex/foldload/elimsunk/nwords2 + host run"
+
+# E184 SSA / object-emitter / liveness speed invariants (ssa_obj_live_speed):
+# verify across all 6 targets (-K, text + --obj for 5 obj targets) plus host native execution:
+#   - ssa.c: same-block use-before-def (u->u.ins < v->def), self-ref (u->u.ins == v->def),
+#     cross-block non-dominating single-def, valid self-loop phi edge, mixed promote() multi-def + single-def
+#   - negative control: non-dominating phi edge rejected by ssacheck
+#   - arm64 me_compute_gpr_out: nested loops/back-edges reverse-RPO fixpoint
+#   - live.c: >64 live temps (bnt >= 2) contiguous BSet pool across blocks
+E184="$DIR/ssa_obj_live_speed.ssa"
+for t in amd64_sysv amd64_apple amd64_win arm64 arm64_apple arm64_win; do
+  "$QBE" -K -t "$t" -o "$TMP/e184_$t.s" "$E184"
+  if [ "$t" != amd64_apple ]; then
+    "$QBE" -K -t "$t" --obj -o "$TMP/e184_$t.o" "$E184"
+  fi
+done
+# Negative control: non-dominating phi edge must be rejected by ssacheck
+cat > "$TMP/e184_bad_phi.ssa" <<'EOF'
+export function w $e184_bad_phi(w %cond, w %a) {
+@start
+	jnz %cond, @left, @right
+@left
+	%x =w add %a, 5
+	jmp @join
+@right
+	jmp @join
+@join
+	%r =w phi @left %x, @right %x
+	ret %r
+}
+EOF
+set +e
+BAD_PHI_OUT=$("$QBE" -K -t amd64_sysv -o /dev/null "$TMP/e184_bad_phi.ssa" 2>&1)
+BAD_PHI_RC=$?
+set -e
+if [ "$BAD_PHI_RC" -eq 0 ] || ! printf '%s' "$BAD_PHI_OUT" | grep -q 'used undefined'; then
+  echo "FAIL: e184 non-dominating phi edge was not rejected (rc=$BAD_PHI_RC): $BAD_PHI_OUT" >&2
+  exit 1
+fi
+# Verify valid self-loop phi skips redundant renaming (no %next.1 or %i1.1 in -d N)
+"$QBE" -d N -t amd64_sysv -o /dev/null "$E184" 2> "$TMP/e184_ssa.ir"
+awk '/Function e184_ssa_selfloop_phi/{f=1;next} /Function /{f=0} f' "$TMP/e184_ssa.ir" | awk '/After SSA construction:/{g=1;next} g' > "$TMP/e184_selfloop.ir"
+if grep -qE '%(next|i1)\.[0-9]+' "$TMP/e184_selfloop.ir"; then
+  cat "$TMP/e184_selfloop.ir" >&2
+  echo "FAIL: e184 valid self-loop phi triggered unnecessary SSA renaming" >&2
+  exit 1
+fi
+cat > "$TMP/e184_main.c" <<'EOF'
+#include <stdint.h>
+#include <stdio.h>
+
+int64_t e184_helper(int64_t a, int64_t b) { return a * 3 + b; }
+
+extern int32_t e184_ssa_sameblk_ubd(int32_t n);
+extern int32_t e184_ssa_self_ref(int32_t flag);
+extern int32_t e184_ssa_crossblk_nondom(int32_t cond, int32_t v);
+extern int32_t e184_ssa_selfloop_phi(int32_t n, int32_t init);
+extern int32_t e184_ssa_mixed_promote(int32_t n, int32_t base);
+extern int64_t e184_arm64_rpo_liveness(int64_t outer_n, int64_t inner_n, int64_t a, int64_t b, int64_t c);
+extern int64_t e184_live_pool_gt64(const int64_t *arr, int32_t cond);
+
+static int64_t ref_rpo_liveness(int64_t outer_n, int64_t inner_n, int64_t a, int64_t b, int64_t c) {
+	int64_t acc = 0;
+	for (int64_t oi = 0; oi < outer_n; oi++) {
+		int64_t sub = acc;
+		for (int64_t ii = 0; ii < inner_n; ii++) {
+			if ((ii & 1) == 0)
+				sub = sub + a + oi;
+			else
+				sub = e184_helper(sub, b) ^ c;
+		}
+		acc = sub + c;
+	}
+	return acc;
+}
+
+int main(void) {
+	/* (a) same-block use-before-def: i=0 skips, i=1..3 add 7,8,9 -> 24 */
+	if (e184_ssa_sameblk_ubd(4) != 24 || e184_ssa_sameblk_ubd(1) != 0) {
+		fprintf(stderr, "e184_ssa_sameblk_ubd mismatch: got %d, %d\n",
+			e184_ssa_sameblk_ubd(4), e184_ssa_sameblk_ubd(1));
+		return 1;
+	}
+	/* (b) self-reference in loop */
+	if (e184_ssa_self_ref(3) != 42 || e184_ssa_self_ref(1) != 42) {
+		fprintf(stderr, "e184_ssa_self_ref mismatch\n");
+		return 1;
+	}
+	/* (c) cross-block non-dominating single-def */
+	if (e184_ssa_crossblk_nondom(1, 23) != 123 || e184_ssa_crossblk_nondom(0, 23) != 99) {
+		fprintf(stderr, "e184_ssa_crossblk_nondom mismatch\n");
+		return 1;
+	}
+	/* (d) valid self-loop phi */
+	if (e184_ssa_selfloop_phi(5, 10) != 20 || e184_ssa_selfloop_phi(1, 10) != 10) {
+		fprintf(stderr, "e184_ssa_selfloop_phi mismatch\n");
+		return 1;
+	}
+	/* (e) mixed promote() multi-def + single-def */
+	int32_t base = 10;
+	int32_t cur = base + 1;
+	for (int32_t i = 0; i < 6; i++)
+		cur += (i & 1) ? (base + 5) : ((base + 2) + (base + 3));
+	int32_t want_mix = cur + (base + 1);
+	if (e184_ssa_mixed_promote(6, base) != want_mix || e184_ssa_mixed_promote(0, base) != 2 * (base + 1)) {
+		fprintf(stderr, "e184_ssa_mixed_promote mismatch\n");
+		return 1;
+	}
+	/* (f) arm64 reverse-RPO nested loop liveness */
+	int64_t want_rpo = ref_rpo_liveness(4, 5, 13, 7, 0x55);
+	int64_t got_rpo = e184_arm64_rpo_liveness(4, 5, 13, 7, 0x55);
+	if (got_rpo != want_rpo) {
+		fprintf(stderr, "e184_arm64_rpo_liveness got=%lld want=%lld\n",
+			(long long)got_rpo, (long long)want_rpo);
+		return 1;
+	}
+	/* (g) >64 live temps contiguous BSet pool */
+	int64_t arr[70];
+	int64_t sum_all = 0;
+	for (int i = 0; i < 70; i++) {
+		arr[i] = 1000 + i * 19;
+		sum_all += arr[i];
+	}
+	int64_t sum_right = sum_all - 2 * arr[1];
+	if (e184_live_pool_gt64(arr, 1) != sum_all || e184_live_pool_gt64(arr, 0) != sum_right) {
+		fprintf(stderr, "e184_live_pool_gt64 mismatch\n");
+		return 1;
+	}
+	return 0;
+}
+EOF
+"$QBE" -K -o "$TMP/e184_host.s" "$E184"
+"$CC_BIN" -O2 "$TMP/e184_main.c" "$TMP/e184_host.s" -o "$TMP/e184_run"
+"$TMP/e184_run"
+"$QBE" -K --obj -o "$TMP/e184_host.o" "$E184"
+"$CC_BIN" -O2 "$TMP/e184_main.c" "$TMP/e184_host.o" -o "$TMP/e184_run_obj"
+"$TMP/e184_run_obj"
+echo "[PASS] ssa_obj_live_speed: 6 targets (-K, text + --obj) + ssa boundaries/neg-phi/selfloop + rpo-liveness + live-pool-gt64 + host run"

@@ -356,6 +356,7 @@ typedef struct {
 
 typedef struct {
 	char *name;
+	uint32_t hash;
 	int defined;
 	int is_export;
 	int is_weak;
@@ -448,18 +449,30 @@ typedef struct {
 static MachO M;
 
 static void
-buf_reserve(Buf *b, size_t extra)
+buf_reserve_slow(Buf *b, size_t extra)
 {
+	if (extra > SIZE_MAX - b->len)
+		die("out of memory");
 	size_t need = b->len + extra;
-	if (need <= b->cap)
-		return;
 	size_t ncap = b->cap ? b->cap * 2 : 256;
-	while (ncap < need)
+	while (ncap < need) {
+		if (ncap > SIZE_MAX / 2) {
+			ncap = need;
+			break;
+		}
 		ncap *= 2;
+	}
 	b->data = realloc(b->data, ncap);
 	if (!b->data)
 		die("out of memory");
 	b->cap = ncap;
+}
+
+static inline void
+buf_reserve(Buf *b, size_t extra)
+{
+	if (extra > b->cap - b->len)
+		buf_reserve_slow(b, extra);
 }
 
 static void
@@ -641,7 +654,7 @@ sym_ht_rehash(size_t ncap)
 		die("out of memory");
 	size_t mask = ncap - 1;
 	for (size_t i = 0; i < M.nsyms; i++) {
-		size_t slot = fnv1a(M.syms[i].name) & mask;
+		size_t slot = M.syms[i].hash & mask;
 		while (nt[slot] != 0)
 			slot = (slot + 1) & mask;
 		nt[slot] = (uint32_t)(i + 1);
@@ -655,21 +668,22 @@ static uint32_t
 sym_intern(const char *name)
 {
 	if (M.sym_ht_cap == 0)
-		sym_ht_rehash(256);
+		sym_ht_rehash(4096);
 	else if ((M.nsyms + 1) * 2 > M.sym_ht_cap)
 		sym_ht_rehash(M.sym_ht_cap * 2);
 
 	size_t mask = M.sym_ht_cap - 1;
-	size_t slot = fnv1a(name) & mask;
+	uint32_t h = fnv1a(name);
+	size_t slot = h & mask;
 	while (M.sym_ht[slot] != 0) {
 		uint32_t idx = M.sym_ht[slot] - 1;
-		if (strcmp(M.syms[idx].name, name) == 0)
+		if (M.syms[idx].hash == h && strcmp(M.syms[idx].name, name) == 0)
 			return idx;
 		slot = (slot + 1) & mask;
 	}
 
 	if (M.nsyms == M.cap_syms) {
-		M.cap_syms = M.cap_syms ? M.cap_syms * 2 : 128;
+		M.cap_syms = M.cap_syms ? M.cap_syms * 2 : 1024;
 		M.syms = realloc(M.syms, M.cap_syms * sizeof *M.syms);
 		if (!M.syms)
 			die("out of memory");
@@ -680,6 +694,7 @@ sym_intern(const char *name)
 	size_t nlen = strlen(name) + 1;
 	e->name = emalloc(nlen);
 	memcpy(e->name, name, nlen);
+	e->hash = h;
 	e->sec_idx = -1;
 	M.sym_ht[slot] = idx + 1;
 	return idx;
@@ -2077,7 +2092,8 @@ me_compute_gpr_out(Fn *fn)
 	int changed;
 	do {
 		changed = 0;
-		for (Blk *b = fn->start; b; b = b->link) {
+		for (int bi = (int)fn->nblk - 1; bi >= 0; bi--) {
+			Blk *b = fn->rpo[bi];
 			uint64_t live = 0;
 			if (b->jmp.type == Jret0) {
 				live = call_pres;

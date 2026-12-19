@@ -219,22 +219,32 @@ filllive(Fn *f)
 '''
 
 SSA_CHECK = r'''
-static int *
-p116_philive(Fn *f)
+static int
+p116_philive(Fn *f, int **out_index)
 {
 	extern long p116_phi_fns, p116_phi_general, p116_phi_bits, p116_phi_cands;
 	extern void p116_init(void);
-	int *ti;
+	int *ti, need;
 	BSet *in, *out;
 	Blk *b;
 	int t;
 
 	p116_init();
 	p116_phi_fns++;
-	ti = philive(f);
+	need = philive(f, &ti);
+	if (!need) {
+		if (getenv("P116_FALLBACK")) {
+			filllive(f);
+			*out_index = 0;
+			return 1;
+		}
+		*out_index = 0;
+		return 0;
+	}
 	if (!ti) {
 		p116_phi_general++;
-		return 0;
+		*out_index = 0;
+		return 1;
 	}
 	in = alloc(f->nblk * sizeof *in);
 	out = alloc(f->nblk * sizeof *out);
@@ -257,9 +267,11 @@ p116_philive(Fn *f)
 			p116_phi_bits += 2;
 		}
 	}
-	if (getenv("P116_FALLBACK"))
-		return 0;
-	return philive(f);
+	if (getenv("P116_FALLBACK")) {
+		*out_index = 0;
+		return 1;
+	}
+	return philive(f, out_index);
 }
 '''
 
@@ -390,9 +402,9 @@ def main():
     (out / 'live.c').write_text(live)
 
     ssa = (out / 'ssa.c').read_text()
-    ssa = once(ssa, '#include "all.h"\n', '#include "all.h"\n#include <stdlib.h>\nstatic int *p116_philive(Fn *);\n',
+    ssa = once(ssa, '#include "all.h"\n', '#include "all.h"\n#include <stdlib.h>\nstatic int p116_philive(Fn *, int **);\n',
                'ssa.c include')
-    ssa = once(ssa, 'phiins(fn, philive(fn));', 'phiins(fn, p116_philive(fn));', 'ssa() phi placement call')
+    ssa = once(ssa, 'if (!philive(fn, &ti)) {', 'if (!p116_philive(fn, &ti)) {', 'ssa() phi placement call')
     (out / 'ssa.c').write_text(ssa + SSA_CHECK)
 
     macho = (out / 'arm64' / 'macho.c').read_text()

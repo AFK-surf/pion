@@ -168,18 +168,6 @@ union_succ_in(Blk *b, Blk *s, BSet *scratch)
 	return chg;
 }
 
-static inline uint
-live_popcnt(bits b)
-{
-	b = (b & 0x5555555555555555ULL) + ((b >> 1) & 0x5555555555555555ULL);
-	b = (b & 0x3333333333333333ULL) + ((b >> 2) & 0x3333333333333333ULL);
-	b = (b & 0x0f0f0f0f0f0f0f0fULL) + ((b >> 4) & 0x0f0f0f0f0f0f0f0fULL);
-	b += b >> 8;
-	b += b >> 16;
-	b += b >> 32;
-	return (uint)(b & 0xff);
-}
-
 static void
 recompute_nlive(Fn *f, Blk *b, BSet *u, BSet *fp_mask)
 {
@@ -197,8 +185,8 @@ recompute_nlive(Fn *f, Blk *b, BSet *u, BSet *fp_mask)
 			if (!word)
 				continue;
 			bits fp = word & fp_mask->t[w];
-			nlv[0] += (int)live_popcnt(word ^ fp);
-			nlv[1] += (int)live_popcnt(fp);
+			nlv[0] += (int)bs_popcnt(word ^ fp);
+			nlv[1] += (int)bs_popcnt(fp);
 		}
 	}
 	if (rtype(b->jmp.arg) == RCall) {
@@ -270,13 +258,28 @@ filllive(Fn *f)
 	for (t=0; t<f->ntmp; t++)
 		if (KBASE(f->tmp[t].cls))
 			bsset(fp_mask, t);
+	uint bnt = (f->ntmp + NBit - 1) / NBit;
+	size_t pool_words = 0;
+	if (bnt > 0 && f->nblk > 0) {
+		if ((size_t)f->nblk > SIZE_MAX / 3 / (size_t)bnt / sizeof(bits))
+			die("filllive: bitset pool overflow");
+		pool_words = (size_t)f->nblk * 3 * (size_t)bnt;
+	}
+	bits *bpool = pool_words ? alloc(pool_words * sizeof *bpool) : 0;
+	bits *bp = bpool;
 	for (b=f->start; b; b=b->link) {
-		bsinit(b->in, f->ntmp);
-		bsinit(b->out, f->ntmp);
-		bsinit(b->gen, f->ntmp);
-		b->in_lo = b->in->nt;
+		b->in->nt = bnt;
+		b->in->t = bp;
+		bp += bnt;
+		b->out->nt = bnt;
+		b->out->t = bp;
+		bp += bnt;
+		b->gen->nt = bnt;
+		b->gen->t = bp;
+		bp += bnt;
+		b->in_lo = bnt;
 		b->in_hi = 0;
-		b->out_lo = b->out->nt;
+		b->out_lo = bnt;
 		b->out_hi = 0;
 		tot_ins += b->nins;
 	}
@@ -323,8 +326,8 @@ filllive(Fn *f)
 				if (!word)
 					continue;
 				bits fp = word & fp_mask->t[w];
-				nlv[0] += (int)live_popcnt(word ^ fp);
-				nlv[1] += (int)live_popcnt(fp);
+				nlv[0] += (int)bs_popcnt(word ^ fp);
+				nlv[1] += (int)bs_popcnt(fp);
 			}
 		}
 		if (rtype(b->jmp.arg) == RCall) {

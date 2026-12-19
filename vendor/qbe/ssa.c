@@ -192,8 +192,36 @@ flowedge(BSet *out, Blk *s, PhiFlow *flow)
 			out->t[k] |= s->in->t[k] & ~flow[s->id].phi->t[k];
 }
 
-static int *
-philive(Fn *f)
+/* Return 1 when the unique non-entry instruction definition of temp t
+ * dominates every use of t (so t is already valid SSA and needs no phi
+ * insertion or renaming). */
+static int
+single_def_dominates_uses(Fn *f, int t)
+{
+	Tmp *v = &f->tmp[t];
+	uint defb = v->bid;
+	Blk *db = f->rpo[defb];
+
+	for (uint i = 0; i < v->nuse; i++) {
+		Use *u = &v->use[i];
+		if (u->type == UPhi) {
+			Phi *p = u->u.phi;
+			for (uint a = 0; a < p->narg; a++)
+				if (req(p->arg[a], TMP(t)) && !dom(db, p->blk[a]))
+					return 0;
+		} else if (u->bid == defb) {
+			if (u->type == UIns && u->u.ins <= v->def)
+				return 0;
+		} else {
+			if (!dom(db, f->rpo[u->bid]))
+				return 0;
+		}
+	}
+	return 1;
+}
+
+static int
+philive(Fn *f, int **out_index)
 {
 	uint slots = 1;
 	int *index;
@@ -218,20 +246,14 @@ philive(Fn *f)
 		if (v->ndef == 1) {
 			if (!v->def || v->bid == f->start->id)
 				continue;
-			uint i;
-			for (i=0; i<v->nuse && v->use[i].bid == v->bid; i++)
-				;
-			if (i == v->nuse)
+			if (single_def_dominates_uses(f, t))
 				continue;
 		}
 		index[t] = slots++;
 	}
 	if (slots == 1) {
-		for (Blk *b=f->start; b; b=b->link) {
-			bsinit(b->in, 1);
-			bsinit(b->out, 1);
-		}
-		return index;
+		*out_index = 0;
+		return 0;
 	}
 	flow = alloc(f->nblk * sizeof *flow);
 	for (Blk *b=f->start; b; b=b->link) {
@@ -276,10 +298,12 @@ philive(Fn *f)
 			}
 		}
 	} while (changed);
-	return index;
+	*out_index = index;
+	return 1;
 General:
 	filllive(f);
-	return 0;
+	*out_index = 0;
+	return 1;
 }
 
 static int phiins_changed;
@@ -291,9 +315,8 @@ phiins(Fn *fn, int *ti)
 	Blk *a, *b, **blist, **be, **bp;
 	Ins *i;
 	Phi *p;
-	Use *use;
 	Ref r;
-	int t, nt, ok;
+	int t, nt;
 	uint n, defb;
 	short k;
 	DefBlocks *index;
@@ -332,13 +355,15 @@ phiins(Fn *fn, int *ti)
 		if (fn->tmp[t].phi != 0 || !fn->tmp[t].ndef)
 			continue;
 		if (fn->tmp[t].ndef == 1) {
-			ok = 1;
 			defb = fn->tmp[t].bid;
-			use = fn->tmp[t].use;
-			for (n=fn->tmp[t].nuse; n--; use++)
-				ok &= use->bid == defb;
-			if (ok || defb == fn->start->id || !fn->tmp[t].def)
+			if (defb == fn->start->id || !fn->tmp[t].def)
 				continue;
+			if (ti) {
+				if (!ti[t])
+					continue;
+			} else if (single_def_dominates_uses(fn, t)) {
+				continue;
+			}
 			single = fn->rpo[defb];
 			count = 1;
 		} else {
@@ -562,8 +587,15 @@ ssa(Fn *fn)
 			fprintf(stderr, "\n");
 		}
 	}
-	fillfron(fn);
-	phiins(fn, philive(fn));
+	int *ti;
+	if (!philive(fn, &ti)) {
+		for (int t = Tmp0; t < nt; t++)
+			fn->tmp[t].visit = 0;
+		phiins_changed = 0;
+	} else {
+		fillfron(fn);
+		phiins(fn, ti);
+	}
 	if (phiins_changed) {
 		stk = emalloc(nt * sizeof stk[0]);
 		renblk(fn->start, stk, fn);
