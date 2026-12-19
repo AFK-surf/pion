@@ -102,6 +102,13 @@ TV_MUTANTS = [
     ("wrong_return_value", "ret %r", "ret %a", "return values differ"),
 ]
 
+LOAD_TV_MUTANTS = [
+    # name, old, new, expected rejection
+    ("load_b10_missing_mask", "\t%t =w shr %v, 8\n\t%r =w and %t, 255", "\t%r =w shr %v, 8", "load forwarding not proved"),
+    ("load_b10_wrong_shift", "%t =w shr %v, 8", "%t =w shr %v, 16", "load forwarding not proved"),
+    ("load_b10_wrong_mask", "%r =w and %t, 255", "%r =w and %t, 65535", "load forwarding not proved"),
+]
+
 
 def chain_qbe_tv():
     tv = os.path.join(WORK, "qbe-tv")
@@ -120,6 +127,25 @@ def chain_qbe_tv():
         path = os.path.join(WORK, "tv_%s.after.ssa" % name)
         write(path, edit(after_text, old, new))
         rc, out = run([tv, "--pair", before, path])
+        m = re.search(r"^REJECTED f: (.*)$", out, re.M)
+        if rc == 1 and m and why in m.group(1):
+            row("qbe_tv", name, why, True, m.group(1))
+        elif rc == 0:
+            row("qbe_tv", name, why, False, ("FAIL (accepted!)", out.strip()))
+        else:
+            row("qbe_tv", name, why, False, ("FAIL (wrong reason)", "rc=%d %s" % (rc, out.strip())))
+    lbefore = os.path.join(ROOT, "tests", "tv", "load_good", "01_b10_load_shr_mask.before.ssa")
+    lafter = os.path.join(ROOT, "tests", "tv", "load_good", "01_b10_load_shr_mask.after.ssa")
+    lafter_text = open(lafter).read()
+    rc, out = run([tv, "--pair", lbefore, lafter, "--load", "--strict"])
+    if rc != 0 or "VALIDATED f" not in out:
+        row("qbe_tv", "control: load forwarding (B10)", "validated", False, ("FAIL (control rejected)", out.strip()))
+        return
+    row("qbe_tv", "control: load forwarding (B10)", "validated", True, "VALIDATED f", status="PASS (accepted)")
+    for name, old, new, why in LOAD_TV_MUTANTS:
+        path = os.path.join(WORK, "tv_%s.after.ssa" % name)
+        write(path, edit(lafter_text, old, new))
+        rc, out = run([tv, "--pair", lbefore, path, "--load"])
         m = re.search(r"^REJECTED f: (.*)$", out, re.M)
         if rc == 1 and m and why in m.group(1):
             row("qbe_tv", name, why, True, m.group(1))
@@ -312,6 +338,8 @@ VERIFY_LEAN = [
     ("out_of_bounds_index", "{ xs[0] }", "{ xs[1] }", "first_or_total"),
     ("violated_requires", "xs.length() >= 2", "xs.length() >= 1", "second_or_total"),
     ("wrong_comparison_boundary", "if x > 0 { 1 }", "if x >= 0 { 1 }", "sign_cases"),
+    ("load_missing_mask", "((v & 0xFFFF_FFFFUL) >> 8) & 255UL", "(v & 0xFFFF_FFFFUL) >> 8", "forward_b10_spec"),
+    ("load_wrong_shift", "((v & 0xFFFF_FFFFUL) >> 8) & 255UL", "((v & 0xFFFF_FFFFUL) >> 16) & 255UL", "forward_b10_spec"),
 ]
 
 
