@@ -24601,3 +24601,149 @@ test "init: overlapping return subgraphs activate every callback branch" {
     assert_true(cycle.has_cycle, "missing callback " + leaf)
   }
 }
+
+///|
+test "init: deep callback factories retain order and cycles across return hubs" {
+  let sb = StringBuilder()
+  let mut ty = "() -> Int"
+  let mut calls = "()"
+  let mut i = 1
+  while i < 66 {
+    sb.write_string("fn f" + i.to_string() + "() -> " + ty + " { f" + (i - 1).to_string() + " }\n")
+    ty = "() -> (" + ty + ")"
+    calls = calls + "()"
+    i = i + 1
+  }
+  sb.write_string("fn invoke(mk : " + ty + ") -> Int { mk" + calls + " }\n")
+  sb.write_string("let A : Int = invoke(f65)\nlet B : Int = 7\npub fn main() -> Int { A }\n")
+  for read in ["B", "A"] {
+    let src = "fn f0() -> Int { " + read + " }\n" + sb.to_string()
+    let c = check_source_files_full("deep_init", ["main.pion"], [src])
+    let plan = compute_const_init_plan_from_pkg_tc(c.pkg, c.tc)
+    let full = compute_const_init_plan_from_pkg_tc_full(c.pkg, c.tc)
+    assert_true(sig_const_init_plans_equal(plan, full), ott_plan_str(plan) + " vs " + ott_plan_str(full))
+    if read == "A" {
+      assert_true(plan.has_cycle, "missing back edge through factory")
+    } else {
+      assert_true(c.diagnostics.length() == 0, check_result_to_json(c.diagnostics))
+      assert_eq(join_strs(plan.order, ","), "B,A")
+    }
+  }
+  // A recursive return grows beyond the finite prefix bound. The alias
+  // resolves to a bare method whose returned closure activates another slot.
+  for param in ["$retp:", "$param:"] {
+    let rows = "#cdep A||entry\n#cdep B||\n#fdep entry||use_cb@1?0=alias,run@1?0=read\n" +
+      "#fcallp use_cb|f||\n#fret loop|$ret:$ret:loop," +
+      sig_repeat_ret_prefix(7, param + "use_cb~0") + "\n" +
+      "#falias alias|.m\n#fdep T::m||\n#fret T::m|cb\n#fdep cb||\n" +
+      "#fcbcall cb|run|0\n#fcallp run|f||\n#fdep read|B|\n"
+    let plan = compute_const_init_plan_from_sigs_full([rows])
+    assert_eq(join_strs(plan.order, ","), "B,A")
+  }
+}
+
+///|
+test "init: shared callback reachability spans bits 63 and 64 and carries ambiguity" {
+  let head = "#cdep Root||entry\n#fdep entry||use_cb@1?0=maker\n" +
+    "#fcallp use_cb|f||\n#fdep use_cb||" + sig_repeat_ret_prefix(64, "$retp:use_cb~0") +
+    "\n#fdep maker||\n#fret maker|left,right\n#fdep left|C63|\n#fdep right|C64|mth?:unknown\n"
+  for back in [0, 63, 64] {
+    let sb = StringBuilder()
+    sb.write_string(head)
+    let mut i = 1
+    while i < 70 {
+      sb.write_string("#cdep C" + i.to_string() + "|" + (if i == back { "Root" } else { "" }) + "|\n")
+      i = i + 1
+    }
+    let plan = compute_const_init_plan_from_sigs_full([sb.to_string()])
+    assert_true(plan.has_ambiguous_method, "ambiguity lost through callback")
+    assert_true(plan.has_cycle == (back != 0), "wrong back edge for bit " + back.to_string())
+    if back == 0 {
+      assert_eq(plan.order.length(), 70)
+      let mut seen = 0
+      for name in plan.order {
+        if name == "C63" || name == "C64" { seen = seen + 1 }
+        if name == "Root" { assert_eq(seen, 2) }
+      }
+    }
+  }
+}
+
+///|
+test "init: demand follows aliases and mutable slots and preserves interpolation reads" {
+  let src = "fn read() -> Int { I }\nfn make() -> () -> Int { read }\n" +
+    "fn invoke(mk : () -> (() -> Int)) -> Int { mk()() }\n" +
+    "let alias : (() -> (() -> Int)) -> Int = invoke\n" +
+    "fn run() -> Int { let mut f = invoke; f = alias; f(make) }\n" +
+    "let A : Int = run()\nlet Text : String = \"\\{I}\\{L}\\{S}\"\n" +
+    "let I : Int = 42\nlet L : Int64 = 7L\nlet S : String = \"ok\"\npub fn main() -> Int { A }\n"
+  let c = check_source_files_full("demand_init", ["main.pion"], [src])
+  assert_true(c.diagnostics.length() == 0, check_result_to_json(c.diagnostics))
+  let plan = compute_const_init_plan_from_pkg_tc(c.pkg, c.tc)
+  let full = compute_const_init_plan_from_pkg_tc_full(c.pkg, c.tc)
+  assert_true(sig_const_init_plans_equal(plan, full), ott_plan_str(plan) + " vs " + ott_plan_str(full))
+  let rows = emit_file_sig_entries_resolved(c.pkg.files[0], c.tc.resolved_method_calls)
+  for row in ["#cdep I||\n", "#cdep L||\n", "#cdep S||\n", "#cdep Text|I,L,S|", "#falias ", "#fslot "] {
+    assert_true(rows.contains(row), "missing " + row + " in " + rows)
+  }
+  let mut saw_i = false
+  for name in plan.order {
+    if name == "I" { saw_i = true }
+    if name == "A" { assert_true(saw_i, "callback read must precede A") }
+  }
+}
+
+///|
+test "init: demand upgrades auxiliary rows, defaults and transitive callback requests" {
+  let c = check_source_files_full("upgrade_init", ["main.pion"], [
+    "fn take(x : Int = I) -> Int { x }\nlet I : Int = 1\npub fn main() -> Int { take() }\n",
+  ])
+  assert_true(c.diagnostics.length() == 0, check_result_to_json(c.diagnostics))
+  let rs = sig_demand_ret_state_new(sig_fn_dep_scratch_new(c.tc.resolved_method_calls, true))
+  let keys : Array[String] = []
+  let decls : Array[FnDecl] = []
+  let by_key : Map[String, Array[Int]] = Map([])
+  let methods : Map[String, Array[Int]] = Map([])
+  for decl in c.pkg.files[0].decls {
+    match decl {
+      DFn(fd) if fd.name == "take" => {
+        let _ = sig_demand_register_local_fn(fd.name, fd, keys, decls, by_key, methods)
+      }
+      _ => ()
+    }
+  }
+  let aux : Map[String, Array[String]] = Map([])
+  aux.set("take", ["#falias take|other"])
+  let activated : Map[String, Bool] = Map([])
+  let defaults : Map[String, Bool] = Map([])
+  let slots : Map[String, Bool] = Map([])
+  let by_slot : Map[String, Array[String]] = Map([])
+  let lines : Array[String] = []
+  let scanned = [0]
+  let visited = [false]
+  let cache = [""]
+  let enqueue = fn(allow : Bool, all_defs : Bool) -> Unit {
+    sig_demand_enqueue_tok(
+      "take", allow, all_defs, aux, activated, by_key, methods, keys, decls, visited, cache,
+      c.tc.resolved_method_calls, lines, scanned, [""], defaults, slots, by_slot, Map([]), rs,
+    )
+  }
+  enqueue(false, false)
+  let n = lines.length()
+  assert_true(!activated.contains("take") && !defaults.contains("take"), "premature activation")
+  enqueue(true, false)
+  assert_eq(lines.length(), n + 1)
+  assert_true(!defaults.contains("take"), "premature default")
+  enqueue(true, true)
+  assert_true(slots.contains("take|0") && lines.length() > n + 1, "missing default")
+  let total = lines.length()
+  enqueue(true, true)
+  assert_eq(lines.length(), total)
+  assert_eq(scanned[0], 1)
+  rs.retp_by_fn.set("take", ["0"])
+  sig_demand_fire_retp_for_cb(rs, "take", "0", "maker", by_key, methods, keys, decls)
+  rs.retp_trans.set("take|0", true)
+  sig_demand_fire_retp_for_cb(rs, "take", "x", "maker", by_key, methods, keys, decls)
+  assert_eq(rs.pending_ret_keys.length(), 2)
+  assert_true(!rs.pending_ret_trans[0] && rs.pending_ret_trans[1], "callback upgrade lost")
+}

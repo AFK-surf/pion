@@ -443,15 +443,35 @@ fn sig_emit_const_decl_entries(
   cd : ConstDecl,
   resolved_methods : ResolvedMethodMap,
   has_tc : Bool,
+  sc : SigFnDepScratch,
 ) -> Unit {
   sb.write_string(format_const_sig(cd))
   sb.write_string("\n")
-  let bound : Map[String, Int] = Map([])
-  let idents : Map[String, Bool] = Map([])
-  let ident_list : Array[String] = []
-  let calls : Map[String, Bool] = Map([])
-  let call_list : Array[String] = []
-  let cctx = sig_dep_ctx_new(resolved_methods, has_tc, "ci_" + cd.name + "_", "@ci:" + cd.name, Map([]))
+  match cd.value {
+    EInt(_, _) | EInt64(_, _) | EFloat(_, _) | EBool(_, _) | EChar(_, _) | EString(_, _) | EUnit(_) => {
+      if cd.is_thread_local {
+        sb.write_string("#fdep tl:")
+      } else {
+        sb.write_string("#cdep ")
+      }
+      sb.write_string(cd.name)
+      sb.write_string("||\n")
+      return
+    }
+    _ => ()
+  }
+  if sc.bound.length() > 32 { sc.bound = Map([]) } else if sc.bound.length() > 0 { sc.bound.clear() }
+  if sc.idents.length() > 32 { sc.idents = Map([]) } else if sc.idents.length() > 0 { sc.idents.clear() }
+  if sc.ident_list.length() > 0 { sc.ident_list.clear() }
+  if sc.calls.length() > 32 { sc.calls = Map([]) } else if sc.calls.length() > 0 { sc.calls.clear() }
+  if sc.call_list.length() > 0 { sc.call_list.clear() }
+  let bound = sc.bound
+  let idents = sc.idents
+  let ident_list = sc.ident_list
+  let calls = sc.calls
+  let call_list = sc.call_list
+  let cctx = sc.ctx
+  sig_dep_ctx_reset(cctx, "ci_" + cd.name + "_", "@ci:" + cd.name)
   sig_collect_expr_deps(cd.value, bound, idents, ident_list, calls, call_list, cctx)
   let mut ei = 0
   while ei < cctx.extra_fdeps.length() {
@@ -4246,7 +4266,7 @@ fn emit_file_sig_entries_impl(
           mi = mi + 1
         }
       }
-      DConst(cd) => sig_emit_const_decl_entries(sb, cd, resolved_methods, has_tc)
+      DConst(cd) => sig_emit_const_decl_entries(sb, cd, resolved_methods, has_tc, fn_scratch)
       DTest(_) => ()
     }
     di = di + 1
@@ -4309,6 +4329,7 @@ pub fn emit_file_sig_entries_lite(f : SourceFile, generic_digest~ : Option[Strin
   let (file_enums, file_types) = sig_feff_file_decl_sets(f)
   let file_tl = sig_feff_file_tl_consts(f)
   let empty_rm = resolved_method_map_empty()
+  let lite_scratch = sig_fn_dep_scratch_new(empty_rm, false)
   let mut di = 0
   while di < f.decls.length() {
     match f.decls[di] {
@@ -4359,7 +4380,7 @@ pub fn emit_file_sig_entries_lite(f : SourceFile, generic_digest~ : Option[Strin
           mi = mi + 1
         }
       }
-      DConst(cd) => sig_emit_const_decl_entries(sb, cd, empty_rm, false)
+      DConst(cd) => sig_emit_const_decl_entries(sb, cd, empty_rm, false, lite_scratch)
       DTest(_) => ()
     }
     di = di + 1
@@ -8400,7 +8421,8 @@ fn sig_collect_transitive_ret_targets(
           starts_with_str(cur, "fp:") ||
           starts_with_str(cur, "$slot_") ||
           starts_with_str(cur, "$cslot_") ||
-          starts_with_str(cur, "$ret:") {
+          starts_with_str(cur, "$ret:") ||
+          starts_with_str(cur, "$ret_od:") {
           let cs = fn_calls[idx]
           let mut ci = 0
           while ci < cs.length() {
@@ -8548,7 +8570,8 @@ fn sig_mark_transitive_ret_targets_called(
           starts_with_str(cur, "fp:") ||
           starts_with_str(cur, "$slot_") ||
           starts_with_str(cur, "$cslot_") ||
-          starts_with_str(cur, "$ret:") {
+          starts_with_str(cur, "$ret:") ||
+          starts_with_str(cur, "$ret_od:") {
           let cs = fn_calls[idx]
           let mut ci = 0
           while ci < cs.length() {
