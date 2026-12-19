@@ -1669,6 +1669,74 @@ test "p26b_generic_method_option_mono_and_cross_pkg_export_internals" {
 }
 
 ///|
+test "stub: exported private helpers retain defaults but stop body traversal" {
+  let src =
+    #|fn priv_deep(n : Int) -> Int { n + 31 }
+    #|fn priv_def_helper() -> Int { 7 }
+    #|fn priv_mid(n : Int, extra~ : Int = priv_def_helper()) -> Int { priv_deep(n) + extra }
+    #|fn priv_gen[U](x : U) -> U { x }
+    #|fn priv_leaf(n : Int) -> Option[Int] { Some(n + 13) }
+    #|pub fn gen[T](x : T, n : Int) -> Option[Int] {
+    #|  let v = priv_gen(x)
+    #|  priv_leaf(priv_mid(if v == x { n } else { 0 }))
+    #|}
+  // Emitting a checked stub populates its type checker's effects. Keep the
+  // live importer independent so it must resolve the source view itself.
+  let live = check_source_files_with_imports("fold", ["lib.pion"], [src], [], true)
+  assert_true(live.diagnostics.length() == 0, check_result_to_json(live.diagnostics))
+  assert_true(pkg_exports_internals(live.pkg, true), src)
+  let producer = check_source_files_with_imports("fold", ["lib.pion"], [src], [], true)
+  let stub = emit_pion_stub_ex_tc(producer.pkg, producer.tc, "", "")
+  assert_true(stub.contains("fn priv_mid(n : Int, extra~ : Int = priv_def_helper()) -> Int { panic() }"), stub)
+  assert_true(stub.contains("fn priv_deep() -> Unit { panic() }"), stub)
+  assert_true(stub.contains("fn priv_def_helper() -> Int"), stub)
+  assert_true(stub.contains("fn priv_gen[U](x : U) -> U {\n"), stub)
+  assert_true(stub.contains("fn priv_leaf(n : Int) -> Option[Int] {\n"), stub)
+  let cached = check_source_files_with_imports("fold", ["fold.pionstub"], [stub], [], true)
+  assert_true(cached.diagnostics.length() == 0, check_result_to_json(cached.diagnostics))
+  let (a, _) = sig_resolve_xpkg_feff_from_tc(live.pkg, live.tc, true)
+  let (b, _) = sig_resolve_xpkg_feff_from_tc(cached.pkg, cached.tc, true)
+  assert_true(a.contains("priv_mid") && !a.contains("priv_deep"), stub)
+  assert_eq(a.length(), b.length())
+  for k in a.keys() {
+    match (a.get(k), b.get(k)) {
+      (Some(x), Some(y)) => assert_eq(format_feff_effect_line(k, x), format_feff_effect_line(k, y))
+      _ => assert_true(false, "missing stub effect for " + k)
+    }
+  }
+  let caller =
+    #|import "fold"
+    #|pub fn call_gen(n : Int) -> Option[Int] { fold::gen(n, n) }
+  let outputs : Array[String] = []
+  for tc in [live.tc, cached.tc] {
+    let app = check_source_files_with_imports("app", ["app.pion"], [caller], [imported_pkg_new("fold", tc)], true)
+    assert_true(app.diagnostics.length() == 0, check_result_to_json(app.diagnostics))
+    let ssa = emit_qbe_package_multi(app.pkg, app.tc, true, false, ["fold"]).ssa
+    assert_true(ssa.contains("$pion_pkg_fold_fn_priv_mid("), ssa)
+    outputs.push(ssa)
+  }
+  assert_eq(outputs[0], outputs[1])
+}
+
+///|
+test "stub: non-exporting inline table reader retains the private call chain" {
+  // A table fallback can be called from an inline public body even when
+  // it calls another private function and therefore is not a leaf.
+  let src =
+    #|let idx : ImmBytes = ImmBytes::from_string("xy")
+    #|fn priv_deep(n : Int) -> Int { n + 19 }
+    #|fn priv_chain(b : ImmBytes, i : Int) -> Option[Int] { Some(priv_deep(b[i].to_int())) }
+    #|pub fn lookup(i : Int) -> Option[Int] { priv_chain(idx, i) }
+  let lib = check_source_files_with_imports("chain", ["lib.pion"], [src], [], true)
+  assert_true(lib.diagnostics.length() == 0, check_result_to_json(lib.diagnostics))
+  assert_true(!pkg_exports_internals(lib.pkg, true), src)
+  let stub = emit_pion_stub_ex_tc(lib.pkg, lib.tc, "", "")
+  assert_true(stub.contains("pub fn lookup(i : Int) -> Option[Int] {\n"), stub)
+  assert_true(stub.contains("fn priv_chain(b : ImmBytes, i : Int) -> Option[Int] {\n"), stub)
+  assert_true(stub.contains("fn priv_deep(n : Int) -> Int {\n"), stub)
+}
+
+///|
 test "xpkg_priv_helper_dedup_export_internals_direct_transitive_stub_and_neg" {
   // 1. Upstream package with >= 4 non-generic fns + a pub generic fn:
   //    `exports_internals == true` AND emits a non-empty `.pionstub`.

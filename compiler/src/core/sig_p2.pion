@@ -3927,7 +3927,9 @@ fn sig_resolve_xpkg_feff_from_tc(
   }
   let pkg = source_view_pkg(checked_pkg)
   let syms = xpkg_pub_syms_from_pkg(pkg)
-  let (keep_priv_fns, _) = stub_collect_reachable_priv_deps(pkg, Some(syms))
+  let (keep_priv_fns, _) = stub_collect_reachable_priv_deps(
+    pkg, Some(syms), exports_internals=pkg_exports_internals(pkg, true),
+  )
   sig_resolve_xpkg_feff_with_priv(pkg, Some(tc), keep_priv_fns, include_borrow)
 }
 
@@ -6331,13 +6333,30 @@ fn stub_keep_impl_body(id : ImplDecl, m : FnDecl, syms : Option[XpkgPubSyms]) ->
 }
 
 ///|
-/// Compute the transitive closure of private functions and private constants
-/// reachable from generic fn/impl bodies or pub default-arg expressions so
-/// cross-package monomorphization/default expansion never calls a `{ panic() }`
-/// private stub.
+/// Importers link exported private functions directly. Only bodies needed for
+/// specialization, verification or cross-package inlining must travel with them.
+fn stub_priv_needs_body(
+  fd : FnDecl,
+  xpkg_syms : Option[XpkgPubSyms],
+  exports_internals : Bool,
+) -> Bool {
+  !exports_internals ||
+  fd.type_params.length() > 0 ||
+  fd.is_verify ||
+  fd.is_verify_opaque ||
+  match xpkg_syms {
+    Some(syms) => xpkg_fn_is_inlinable_priv_leaf(syms, fd)
+    None => false
+  }
+}
+
+///|
+/// Follow private references from retained bodies and default expressions.
+/// Defaults expand at the call site even when the callee links out of line.
 fn stub_collect_reachable_priv_deps(
   pkg : Package,
   xpkg_syms : Option[XpkgPubSyms],
+  exports_internals~ : Bool = false,
 ) -> (Map[String, Bool], Map[String, Bool]) {
   let priv_fns : Map[String, FnDecl] = Map([])
   let priv_methods_by_name : Map[String, Array[String]] = Map([])
@@ -6468,7 +6487,9 @@ fn stub_collect_reachable_priv_deps(
               }
               pi = pi + 1
             }
-            stub_collect_refs_stmts(fd.body, q_names, q_methods)
+            if stub_priv_needs_body(fd, xpkg_syms, exports_internals) {
+              stub_collect_refs_stmts(fd.body, q_names, q_methods)
+            }
           }
           None => ()
         }
@@ -6517,6 +6538,7 @@ fn emit_file_stub_with_syms(
   keep_priv_consts : Map[String, Bool],
   prune_priv : Bool,
   loc : StubLocCtx,
+  exports_internals~ : Bool = false,
 ) -> String {
   let sb = StringBuilder()
   let mut di = 0
@@ -6649,7 +6671,7 @@ fn emit_file_stub_with_syms(
           sb.write_string("#verify\n")
         }
         let emit_body = fd.type_params.length() > 0 ||
-          keep_priv_fns.contains(stub_fn_key(fd)) ||
+          (keep_priv_fns.contains(stub_fn_key(fd)) && stub_priv_needs_body(fd, xpkg_syms, exports_internals)) ||
           match xpkg_syms {
             Some(syms) =>
               xpkg_fn_is_inlinable(syms, fd) ||
@@ -7121,7 +7143,8 @@ fn emit_pion_stub_checked_impl(
     return Ok("")
   }
   let syms = xpkg_pub_syms_from_pkg(pkg)
-  let (keep_priv_fns, keep_priv_consts) = stub_collect_reachable_priv_deps(pkg, Some(syms))
+  let exp_int = pkg_exports_internals(pkg, true)
+  let (keep_priv_fns, keep_priv_consts) = stub_collect_reachable_priv_deps(pkg, Some(syms), exports_internals=exp_int)
   let (feff_map, feff_pir_trusted) = sig_resolve_xpkg_feff_with_priv(pkg, tc_opt, keep_priv_fns, true)
   match tc_opt {
     Some(tc) if !tc.from_stub => {
@@ -7300,7 +7323,7 @@ fn emit_pion_stub_checked_impl(
   fi = 0
   while fi < pkg.files.length() {
     let sf = rx_rewrite_file_aliases(pkg.files[fi], file_stub_renames[fi])
-    sb.write_string(emit_file_stub_with_syms(sf, Some(syms), keep_priv_fns, keep_priv_consts, true, loc))
+    sb.write_string(emit_file_stub_with_syms(sf, Some(syms), keep_priv_fns, keep_priv_consts, true, loc, exports_internals=exp_int))
     fi = fi + 1
   }
   let text = sb.to_string()
