@@ -256,6 +256,7 @@ K1X_PID=""
 CORE_PID=""
 SAN_BG_PID=""
 QBE_PID=""
+CONTRACT_PID=""
 RT_PROF_PID=""
 PROF_OBJ_PID=""
 MATH_PROF_PID=""
@@ -268,7 +269,7 @@ CC_HOOKS_AR_PID=""
 CC_SIMD_PID=""
 cleanup() {
   bg_kill "$P98_PID" "$FP_ASM_PID" "$K1X_PID" "$CORE_PID" "$SAN_BG_PID" \
-    "$QBE_PID" "$RT_PROF_PID" "$PROF_OBJ_PID" "$MATH_PROF_PID" \
+    "$QBE_PID" "$CONTRACT_PID" "$RT_PROF_PID" "$PROF_OBJ_PID" "$MATH_PROF_PID" \
     "$CC_PROF_PID" "$CC_RT_PID" "$CC_REAP_PID" "$CC_HOOKS_PID" "$CC_ADJ_PID" "$CC_HOOKS_AR_PID" "$CC_SIMD_PID"
   rm -rf "$TMP_DIR"
 }
@@ -539,9 +540,10 @@ if [ "$SMOKE_OUT" != "$EXPECTED_SMOKE" ]; then
 fi
 grep -n "$EXPECTED_SQRT_INSN" "$TMP_DIR/smoke_qbe.s"
 echo "[PASS] QBE ${LINUX_TARGET} ABI & hardware ${EXPECTED_SQRT_INSN} smoke"
-# K1: QBE backend contract (-K) and the frames of the text and object emitters
-# on amd64_sysv / arm64 / amd64_win / arm64_win (< 1 s, qbe only).
-PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/qbe_contract/run.sh" "$OUT_DIR/qbe"
+# The contract fixtures use their own temporary directory and the host
+# assembler. Run them alongside seed compilation, before using the compiler.
+bg_start "$TMP_DIR/contract.log" env PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/qbe_contract/run.sh" "$OUT_DIR/qbe"
+CONTRACT_PID="$BG_PID"
 
 echo "=== [5/6] Native Linux ${LINUX_ARCH_LABEL} pionc ELF Bootstrap & Self-Hosting Proof ==="
 if [ -z "${PION_LINUX_SSA:-}" ]; then
@@ -570,6 +572,7 @@ else
 fi
 "$CC" "$OUT_DIR/pionc_linux.o" "$OUT_DIR/libpionrt_simd.a" "$OUT_DIR/libpionrt_cli.a" -lm -lpthread -o "$OUT_DIR/pionc_linux"
 T_B1="$(now_ms)"
+build_join "$CONTRACT_PID" "$TMP_DIR/contract.log" CONTRACT_PID
 PIONC_O_FILE="$(file "$OUT_DIR/pionc_linux.o")"
 echo "$PIONC_O_FILE"
 printf '%s' "$PIONC_O_FILE" | grep -q "$EXPECTED_OBJ_FILE" || {
