@@ -289,20 +289,6 @@ slot(int t)
 	return SLOT(s);
 }
 
-/* Portable 64-bit population count (same SWAR form as util.c popcnt);
- * avoids compiler builtins so every gated host C compiler accepts it. */
-static inline uint
-fitcount(bits b)
-{
-	b = (b & 0x5555555555555555) + ((b>>1) & 0x5555555555555555);
-	b = (b & 0x3333333333333333) + ((b>>2) & 0x3333333333333333);
-	b = (b & 0x0f0f0f0f0f0f0f0f) + ((b>>4) & 0x0f0f0f0f0f0f0f0f);
-	b += (b>>8);
-	b += (b>>16);
-	b += (b>>32);
-	return b & 0xff;
-}
-
 static inline void
 v_clear(BSet *v)
 {
@@ -353,8 +339,8 @@ v_del(BSet *v, int t)
 static inline int
 v_fits(BSet *v, int kg, int kf)
 {
-	int gpr = (int)fitcount(v->t[0] & mask0_w0) + v_tcnt[0];
-	int fpr = (int)fitcount(v->t[0] & mask1_w0) + v_tcnt[1];
+	int gpr = (int)bs_popcnt(v->t[0] & mask0_w0) + v_tcnt[0];
+	int fpr = (int)bs_popcnt(v->t[0] & mask1_w0) + v_tcnt[1];
 	return gpr <= kg && fpr <= kf;
 }
 
@@ -419,8 +405,8 @@ limit_bs(BSet *b, int k)
 static void
 limit2_v(BSet *v, int k1, int k2, int use_fav, int *ev_out, int ev_cap, int *nev_out)
 {
-	int gpr_regs = (int)fitcount(v->t[0] & mask0_w0);
-	int fpr_regs = (int)fitcount(v->t[0] & mask1_w0);
+	int gpr_regs = (int)bs_popcnt(v->t[0] & mask0_w0);
+	int fpr_regs = (int)bs_popcnt(v->t[0] & mask1_w0);
 	int lim0 = (T.ngpr - k1) - gpr_regs;
 	int lim1 = (T.nfpr - k2) - fpr_regs;
 	int over0 = v_tcnt[0] > lim0;

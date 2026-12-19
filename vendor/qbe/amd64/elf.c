@@ -196,6 +196,7 @@ typedef struct {
 
 typedef struct {
 	char *name;
+	uint32_t hash;
 	int defined;
 	int is_export;
 	int is_weak;
@@ -278,18 +279,30 @@ typedef struct {
 static ElfObj E0;
 
 static void
-buf_reserve(Buf *b, size_t extra)
+buf_reserve_slow(Buf *b, size_t extra)
 {
+	if (extra > SIZE_MAX - b->len)
+		die("elf: buffer size overflow");
 	size_t need = b->len + extra;
-	if (need <= b->cap)
-		return;
 	size_t ncap = b->cap ? b->cap * 2 : 256;
-	while (ncap < need)
+	while (ncap < need) {
+		if (ncap > SIZE_MAX / 2) {
+			ncap = need;
+			break;
+		}
 		ncap *= 2;
+	}
 	b->data = realloc(b->data, ncap);
 	if (!b->data)
 		die("elf: out of memory");
 	b->cap = ncap;
+}
+
+static inline void
+buf_reserve(Buf *b, size_t extra)
+{
+	if (extra > b->cap - b->len)
+		buf_reserve_slow(b, extra);
 }
 
 static void
@@ -536,7 +549,7 @@ sym_ht_rehash(size_t ncap)
 	for (size_t i = 0; i < E0.nsyms; i++) {
 		if (E0.syms[i].is_priv)
 			continue;
-		size_t sl = fnv1a(E0.syms[i].name) & mask;
+		size_t sl = E0.syms[i].hash & mask;
 		while (nt[sl] != 0)
 			sl = (sl + 1) & mask;
 		nt[sl] = (uint32_t)(i + 1);
@@ -550,21 +563,22 @@ static uint32_t
 sym_intern(const char *name)
 {
 	if (E0.sym_ht_cap == 0)
-		sym_ht_rehash(256);
+		sym_ht_rehash(4096);
 	else if ((E0.nsyms + 1) * 2 > E0.sym_ht_cap)
 		sym_ht_rehash(E0.sym_ht_cap * 2);
 
 	size_t mask = E0.sym_ht_cap - 1;
-	size_t sl = fnv1a(name) & mask;
+	uint32_t h = fnv1a(name);
+	size_t sl = h & mask;
 	while (E0.sym_ht[sl] != 0) {
 		uint32_t idx = E0.sym_ht[sl] - 1;
-		if (strcmp(E0.syms[idx].name, name) == 0)
+		if (E0.syms[idx].hash == h && strcmp(E0.syms[idx].name, name) == 0)
 			return idx;
 		sl = (sl + 1) & mask;
 	}
 
 	if (E0.nsyms == E0.cap_syms) {
-		E0.cap_syms = E0.cap_syms ? E0.cap_syms * 2 : 128;
+		E0.cap_syms = E0.cap_syms ? E0.cap_syms * 2 : 1024;
 		E0.syms = realloc(E0.syms, E0.cap_syms * sizeof *E0.syms);
 		if (!E0.syms)
 			die("elf: out of memory");
@@ -575,6 +589,7 @@ sym_intern(const char *name)
 	size_t nlen = strlen(name) + 1;
 	e->name = emalloc(nlen);
 	memcpy(e->name, name, nlen);
+	e->hash = h;
 	e->sec_idx = -1;
 	e->st_type = STT_NOTYPE;
 	E0.sym_ht[sl] = idx + 1;
@@ -618,7 +633,7 @@ sym_priv_get(int hid, const char *raw)
 	char buf[1024];
 	const char *name = format_elf_sym(raw, buf, sizeof buf);
 	if (E0.nsyms == E0.cap_syms) {
-		E0.cap_syms = E0.cap_syms ? E0.cap_syms * 2 : 128;
+		E0.cap_syms = E0.cap_syms ? E0.cap_syms * 2 : 1024;
 		E0.syms = realloc(E0.syms, E0.cap_syms * sizeof *E0.syms);
 		if (!E0.syms)
 			die("elf: out of memory");
