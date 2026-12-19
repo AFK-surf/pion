@@ -894,93 +894,112 @@ fn timeouts(
   silent_closed : AtomicInt,
   garbage_closed : AtomicInt,
 ) -> Unit {
-  let r = direct("GET", base + "/stall")
-  r.read_timeout_ms = 200
-  let t0 = clock_monotonic_us()
-  let _ = fails(fetch::send(w, r), fetch::ErrorKind::ReadTimeout, "read idle timeout")
-  let dt = (clock_monotonic_us() - t0) / 1000L
-  check(dt >= 150L && dt < 5000L, "read timeout took " + dt.to_string() + " ms")
-  let t = direct("GET", base + "/stall-body")
-  t.timeout_ms = 300
-  t.read_timeout_ms = 10000
-  let _ = fails(fetch::send(w, t), fetch::ErrorKind::Timeout, "total timeout mid-body")
-  let s = direct("GET", base + "/stall-body")
-  fetch::set_body_string(s, "")
-  s.read_timeout_ms = 250
-  let _ = fails(fetch::send_stream(w, s, fn(b : Bytes) -> Result[Unit, String] { Ok(()) }), fetch::ErrorKind::ReadTimeout, "read timeout mid-body")
-  // std/dial directly: a connected socket, a refused port, a resolver failure.
-  match dial::tcp_connect_timeout(w, "localhost", port_of(base), 3000) {
-    Ok(fd) => {
-      check(tcp_write(w, fd, "GET /cl HTTP/1.1\r\nHost: x\r\n\r\n") > 0, "write on a dialed socket")
-      check(tcp_read(w, fd, 4096).contains("hello-cl"), "read on a dialed socket")
-      tcp_close(w, fd)
-    }
-    Err(e) => check(false, "dial localhost: " + e.message)
-  }
-  match dial::tcp_connect_timeout(w, "no-such-host.invalid", 80, 2000) {
-    Ok(_) => check(false, "dial unresolvable succeeded")
-    Err(e) => check(e.kind == ioerr::ErrorKind::HostNotFound || e.kind == ioerr::ErrorKind::HostLookupTemporary, "dial unresolvable: " + ioerr::kind_name(e.kind))
-  }
-  match dial::tcp_connect_timeout(w, "", 80, 0) {
-    Ok(_) => check(false, "dial empty host succeeded")
-    Err(e) => check(e.kind == ioerr::ErrorKind::InvalidInput, "dial empty host: " + ioerr::kind_name(e.kind))
-  }
   let full = env_port(w, "FETCH_E2E_FULL_PORT")
-  if full > 0 {
-    match dial::tcp_connect_timeout(w, "127.0.0.1", full, 200) {
-      Ok(_) => check(false, "dial to a full listener succeeded")
-      Err(e) => check(e.kind == ioerr::ErrorKind::TimedOut && e.message.contains("timed out after 200 ms"), "dial timeout: " + e.message)
-    }
-    let pc = direct("GET", "http://127.0.0.1:" + full.to_string() + "/")
-    pc.connect_timeout_ms = 300
-    let pe = fails_cause(fetch::send(w, pc), fetch::ErrorKind::ConnectTimeout, Some(ioerr::ErrorKind::TimedOut), "plain TCP connect timeout")
-    check(pe.contains("not connected within 300 ms"), pe)
-    let pt = direct("GET", "http://127.0.0.1:" + full.to_string() + "/")
-    pt.timeout_ms = 300
-    let _ = fails_cause(fetch::send(w, pt), fetch::ErrorKind::Timeout, Some(ioerr::ErrorKind::TimedOut), "total timeout during TCP connect")
-    let pp = fetch::request("GET", "http://example.invalid/")
-    fetch::allow_http(pp)
-    fetch::set_proxy(pp, "http://127.0.0.1:" + full.to_string())
-    pp.connect_timeout_ms = 300
-    let _ = fails_cause(fetch::send(w, pp), fetch::ErrorKind::ConnectTimeout, Some(ioerr::ErrorKind::TimedOut), "proxy connect timeout")
-    // HTTPS through a proxy: the TCP connect to the proxy is part of the
-    // CONNECT budget, and the rebuilt ConnectTimeout keeps the dial cause.
-    let tp = fetch::request("GET", "https://example.invalid/")
-    fetch::set_proxy(tp, "http://127.0.0.1:" + full.to_string())
-    tp.connect_timeout_ms = 300
-    let te = fails_cause(fetch::send(w, tp), fetch::ErrorKind::ConnectTimeout, Some(ioerr::ErrorKind::TimedOut), "HTTPS proxy connect timeout")
-    check(te.contains("proxy 127.0.0.1:" + full.to_string() + " not connected within 300 ms (CONNECT)"), te)
-    let tt = fetch::request("GET", "https://example.invalid/")
-    fetch::set_proxy(tt, "http://127.0.0.1:" + full.to_string())
-    tt.timeout_ms = 300
-    let _ = fails_cause(fetch::send(w, tt), fetch::ErrorKind::Timeout, Some(ioerr::ErrorKind::TimedOut), "HTTPS proxy connect under the total timeout")
-  }
   let silent_before = silent_closed.load()
-  let c = direct("GET", "https://localhost:" + silent_port.to_string() + "/")
-  c.connect_timeout_ms = 300
-  let ce = fails(fetch::send(w, c), fetch::ErrorKind::ConnectTimeout, "TLS handshake connect timeout")
-  check(ce.contains("300 ms"), ce)
-  // A host std/tls refuses is an invalid URL, refused before any connection
-  // (`127.1` would resolve to 127.0.0.1 but be verified as a DNS name).
-  let t0 = clock_monotonic_us()
-  let he = fails_cause(get(w, "https://127.1/"), fetch::ErrorKind::InvalidUrl, None, "ambiguous numeric HTTPS host")
-  check(he.contains("ambiguous numeric host name `127.1`"), he)
-  check((clock_monotonic_us() - t0) / 1000L < 1000L, "refused without connecting")
-  match get(w, "https://no-such-host.invalid/") {
-    Ok(_) => check(false, "HTTPS unresolvable host resolved")
-    Err(e) => {
-      check(e.kind == fetch::ErrorKind::Connect, "HTTPS unresolvable: " + e.to_string())
-      let ck = fetch::cause_kind(e)
-      check(
-        ck == Some(ioerr::ErrorKind::HostNotFound) || ck == Some(ioerr::ErrorKind::HostLookupTemporary),
-        "HTTPS unresolvable cause: " + e.to_string(),
-      )
+  // Overlap independent timeout groups (origin server, SYN-dropping full
+  // listener, silent TLS server, and DNS/URL checks) before the FD-leak check.
+  scope(w, fn(sc : Scope) -> Unit {
+    spawn(sc, fn() -> Unit {
+      let r = direct("GET", base + "/stall")
+      r.read_timeout_ms = 200
+      let t0 = clock_monotonic_us()
+      let _ = fails(fetch::send(w, r), fetch::ErrorKind::ReadTimeout, "read idle timeout")
+      let dt = (clock_monotonic_us() - t0) / 1000L
+      check(dt >= 150L && dt < 5000L, "read timeout took " + dt.to_string() + " ms")
+      let t = direct("GET", base + "/stall-body")
+      t.timeout_ms = 300
+      t.read_timeout_ms = 10000
+      let _ = fails(fetch::send(w, t), fetch::ErrorKind::Timeout, "total timeout mid-body")
+      let s = direct("GET", base + "/stall-body")
+      fetch::set_body_string(s, "")
+      s.read_timeout_ms = 250
+      let _ = fails(fetch::send_stream(w, s, fn(b : Bytes) -> Result[Unit, String] { Ok(()) }), fetch::ErrorKind::ReadTimeout, "read timeout mid-body")
+      match dial::tcp_connect_timeout(w, "localhost", port_of(base), 3000) {
+        Ok(fd) => {
+          check(tcp_write(w, fd, "GET /cl HTTP/1.1\r\nHost: x\r\n\r\n") > 0, "write on a dialed socket")
+          check(tcp_read(w, fd, 4096).contains("hello-cl"), "read on a dialed socket")
+          tcp_close(w, fd)
+        }
+        Err(e) => check(false, "dial localhost: " + e.message)
+      }
+    })
+    spawn(sc, fn() -> Unit {
+      match dial::tcp_connect_timeout(w, "no-such-host.invalid", 80, 2000) {
+        Ok(_) => check(false, "dial unresolvable succeeded")
+        Err(e) => check(e.kind == ioerr::ErrorKind::HostNotFound || e.kind == ioerr::ErrorKind::HostLookupTemporary, "dial unresolvable: " + ioerr::kind_name(e.kind))
+      }
+      match dial::tcp_connect_timeout(w, "", 80, 0) {
+        Ok(_) => check(false, "dial empty host succeeded")
+        Err(e) => check(e.kind == ioerr::ErrorKind::InvalidInput, "dial empty host: " + ioerr::kind_name(e.kind))
+      }
+      // A host std/tls refuses is an invalid URL, refused before any connection
+      // (`127.1` would resolve to 127.0.0.1 but be verified as a DNS name).
+      let t0 = clock_monotonic_us()
+      let he = fails_cause(get(w, "https://127.1/"), fetch::ErrorKind::InvalidUrl, None, "ambiguous numeric HTTPS host")
+      check(he.contains("ambiguous numeric host name `127.1`"), he)
+      check((clock_monotonic_us() - t0) / 1000L < 1000L, "refused without connecting")
+      match get(w, "https://no-such-host.invalid/") {
+        Ok(_) => check(false, "HTTPS unresolvable host resolved")
+        Err(e) => {
+          check(e.kind == fetch::ErrorKind::Connect, "HTTPS unresolvable: " + e.to_string())
+          let ck = fetch::cause_kind(e)
+          check(
+            ck == Some(ioerr::ErrorKind::HostNotFound) || ck == Some(ioerr::ErrorKind::HostLookupTemporary),
+            "HTTPS unresolvable cause: " + e.to_string(),
+          )
+        }
+      }
+    })
+    if full > 0 {
+      spawn(sc, fn() -> Unit {
+        match dial::tcp_connect_timeout(w, "127.0.0.1", full, 200) {
+          Ok(_) => check(false, "dial to a full listener succeeded")
+          Err(e) => check(e.kind == ioerr::ErrorKind::TimedOut && e.message.contains("timed out after 200 ms"), "dial timeout: " + e.message)
+        }
+      })
+      spawn(sc, fn() -> Unit {
+        let pc = direct("GET", "http://127.0.0.1:" + full.to_string() + "/")
+        pc.connect_timeout_ms = 300
+        let pe = fails_cause(fetch::send(w, pc), fetch::ErrorKind::ConnectTimeout, Some(ioerr::ErrorKind::TimedOut), "plain TCP connect timeout")
+        check(pe.contains("not connected within 300 ms"), pe)
+      })
+      spawn(sc, fn() -> Unit {
+        let pt = direct("GET", "http://127.0.0.1:" + full.to_string() + "/")
+        pt.timeout_ms = 300
+        let _ = fails_cause(fetch::send(w, pt), fetch::ErrorKind::Timeout, Some(ioerr::ErrorKind::TimedOut), "total timeout during TCP connect")
+      })
+      spawn(sc, fn() -> Unit {
+        let pp = fetch::request("GET", "http://example.invalid/")
+        fetch::allow_http(pp)
+        fetch::set_proxy(pp, "http://127.0.0.1:" + full.to_string())
+        pp.connect_timeout_ms = 300
+        let _ = fails_cause(fetch::send(w, pp), fetch::ErrorKind::ConnectTimeout, Some(ioerr::ErrorKind::TimedOut), "proxy connect timeout")
+      })
+      spawn(sc, fn() -> Unit {
+        // HTTPS through a proxy: the TCP connect to the proxy is part of the
+        // CONNECT budget, and the rebuilt ConnectTimeout keeps the dial cause.
+        let tp = fetch::request("GET", "https://example.invalid/")
+        fetch::set_proxy(tp, "http://127.0.0.1:" + full.to_string())
+        tp.connect_timeout_ms = 300
+        let te = fails_cause(fetch::send(w, tp), fetch::ErrorKind::ConnectTimeout, Some(ioerr::ErrorKind::TimedOut), "HTTPS proxy connect timeout")
+        check(te.contains("proxy 127.0.0.1:" + full.to_string() + " not connected within 300 ms (CONNECT)"), te)
+      })
+      spawn(sc, fn() -> Unit {
+        let tt = fetch::request("GET", "https://example.invalid/")
+        fetch::set_proxy(tt, "http://127.0.0.1:" + full.to_string())
+        tt.timeout_ms = 300
+        let _ = fails_cause(fetch::send(w, tt), fetch::ErrorKind::Timeout, Some(ioerr::ErrorKind::TimedOut), "HTTPS proxy connect under the total timeout")
+      })
     }
-  }
-  // A TLS handshake past the connect budget has no cause.
-  let c3 = direct("GET", "https://localhost:" + silent_port.to_string() + "/")
-  c3.connect_timeout_ms = 300
-  let _ = fails_cause(fetch::send(w, c3), fetch::ErrorKind::ConnectTimeout, None, "handshake timeout has no cause")
+    let c = direct("GET", "https://localhost:" + silent_port.to_string() + "/")
+    c.connect_timeout_ms = 300
+    let ce = fails(fetch::send(w, c), fetch::ErrorKind::ConnectTimeout, "TLS handshake connect timeout")
+    check(ce.contains("300 ms"), ce)
+    // A TLS handshake past the connect budget has no cause.
+    let c3 = direct("GET", "https://localhost:" + silent_port.to_string() + "/")
+    c3.connect_timeout_ms = 300
+    let _ = fails_cause(fetch::send(w, c3), fetch::ErrorKind::ConnectTimeout, None, "handshake timeout has no cause")
+  })
   // A plain HTTP server answering the ClientHello with garbage: Tls, and the
   // socket is closed every time (no descriptor leak, POSIX).
   wait_closed(w, silent_closed, silent_before + 2, "silent server before fd baseline")

@@ -68,7 +68,17 @@ fi
 echo "[PASS] std/proc checks exits only through exited_peek / exit_waitid_block"
 CC_BIN="${CC:-cc}"
 TMP_DIR=$(mktemp -d)
-trap 'rm -rf "$TMP_DIR"' EXIT
+PROC_BG_PIDS=""
+cleanup() {
+  for _p in $PROC_BG_PIDS; do
+    kill "$_p" 2>/dev/null || true
+    wait "$_p" 2>/dev/null || true
+  done
+  rm -rf "$TMP_DIR"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 # err_buf holds an ioerr record (kind, code, then the text): std/proc's Pion
 # side reads it only through take_err / take_msg, never as a C string.
@@ -77,35 +87,44 @@ if grep -n 'cstr_to_str(err_buf' "$ROOT_DIR/std/proc/proc.pion"; then
   exit 1
 fi
 
-APP_START=$(date +%s)
-APP="$TMP_DIR/proc_app_e2e.exe"
-"$PIONC" build -o "$APP" "$ROOT_DIR/std/proc/e2e/app"
-mkdir -p "$TMP_DIR/app"
-"$APP" drive "$TMP_DIR/app" </dev/null >"$TMP_DIR/app_stdout.txt" 2>"$TMP_DIR/app_stderr.txt" || {
-  rc=$?
-  echo "FAIL: std/proc app e2e driver exited non-zero" >&2
-  cat "$TMP_DIR/app_stdout.txt" "$TMP_DIR/app_stderr.txt" >&2
-  exit "$rc"
+run_proc_app() {
+  APP_START=$(date +%s)
+  APP="$TMP_DIR/proc_app_e2e.exe"
+  "$PIONC" build -o "$APP" "$ROOT_DIR/std/proc/e2e/app"
+  mkdir -p "$TMP_DIR/app"
+  "$APP" drive "$TMP_DIR/app" </dev/null >"$TMP_DIR/app_stdout.txt" 2>"$TMP_DIR/app_stderr.txt" || {
+    rc=$?
+    echo "FAIL: std/proc app e2e driver exited non-zero" >&2
+    cat "$TMP_DIR/app_stdout.txt" "$TMP_DIR/app_stderr.txt" >&2
+    exit "$rc"
+  }
+  APP_OUT=$(tr -d '\r' <"$TMP_DIR/app_stdout.txt")
+  if [ "$APP_OUT" != "std_proc_app_e2e ok" ] || [ -s "$TMP_DIR/app_stderr.txt" ]; then
+    echo "FAIL: std/proc app e2e output mismatch (stdout / stderr must hold only the ok line)" >&2
+    printf 'stdout:\n%s\nstderr:\n' "$APP_OUT" >&2
+    cat "$TMP_DIR/app_stderr.txt" >&2
+    exit 1
+  fi
+  case "$(uname -s)" in
+    MINGW* | MSYS* | CYGWIN*) GROUPS_DONE="" ;;
+    *) GROUPS_DONE=" $GROUPS_N child_spawn groups + setpgid failure," ;;
+  esac
+  echo "[PASS] std/proc app e2e (exec_replace, spawn_detached, Stdio redirection, new_process_group,$GROUPS_DONE pid_*, look_path; output, signals in children, shell 127 / 126, child_wait_event races x${PION_PROC_E2E_REPEAT:-1}) in $(( $(date +%s) - APP_START ))s"
 }
-APP_OUT=$(tr -d '\r' <"$TMP_DIR/app_stdout.txt")
-if [ "$APP_OUT" != "std_proc_app_e2e ok" ] || [ -s "$TMP_DIR/app_stderr.txt" ]; then
-  echo "FAIL: std/proc app e2e output mismatch (stdout / stderr must hold only the ok line)" >&2
-  printf 'stdout:\n%s\nstderr:\n' "$APP_OUT" >&2
-  cat "$TMP_DIR/app_stderr.txt" >&2
-  exit 1
-fi
-case "$(uname -s)" in
-  MINGW* | MSYS* | CYGWIN*) GROUPS_DONE="" ;;
-  *) GROUPS_DONE=" $GROUPS_N child_spawn groups + setpgid failure," ;;
-esac
-echo "[PASS] std/proc app e2e (exec_replace, spawn_detached, Stdio redirection, new_process_group,$GROUPS_DONE pid_*, look_path; output, signals in children, shell 127 / 126, child_wait_event races x${PION_PROC_E2E_REPEAT:-1}) in $(( $(date +%s) - APP_START ))s"
 
 case "$(uname -s)" in
   MINGW*|MSYS*|CYGWIN*)
+    run_proc_app
     echo "PASS: std/proc E2E (Windows: app e2e only)"
     exit 0
     ;;
 esac
+
+# Overlap the independent POSIX sub-suites (app driver, ASan/LSan, and native
+# release + C tests + job control) so I/O and process-wait latencies hide each other.
+run_proc_app > "$TMP_DIR/group_app.log" 2>&1 &
+PID_APP=$!
+PROC_BG_PIDS="$PROC_BG_PIDS $PID_APP"
 
 APP_DIR="$TMP_DIR/proc_e2e_app"
 mkdir -p "$APP_DIR/src"
@@ -600,6 +619,36 @@ pub fn main(world : World) -> Int {
 }
 EOF
 
+cp -R "$APP_DIR" "$TMP_DIR/proc_e2e_app_asan"
+(
+echo "=== std/proc E2E: ASan/LSan (0 leak / 0 UAF / fd conservation) ==="
+if "$CC_BIN" -fsanitize=address -x c - -o "$TMP_DIR/asan_probe" >/dev/null 2>&1 <<'CEOF'
+int main(void) { return 0; }
+CEOF
+then
+  CC="$CC_BIN" sh "$ROOT_DIR/scripts/san-rt.sh" address "$TMP_DIR/libpionrt_asan.a"
+  cat > "$TMP_DIR/asan-cc" <<CEOF
+#!/bin/sh
+exec "$CC_BIN" -fsanitize=address -fno-omit-frame-pointer "\$@"
+CEOF
+  chmod +x "$TMP_DIR/asan-cc"
+  CC="$TMP_DIR/asan-cc" PION_RT_LIB="$TMP_DIR/libpionrt_asan.a" PION_CACHE_DIR="$TMP_DIR/cas_asan" \
+    "$PIONC" build --release -o "$TMP_DIR/proc_e2e_asan" "$TMP_DIR/proc_e2e_app_asan"
+  ASAN_OPTS="halt_on_error=1"
+  if [ "$(uname -s)" = "Linux" ]; then
+    ASAN_OPTS="detect_leaks=1:halt_on_error=1"
+  fi
+  ASAN_OUT=$(ASAN_OPTIONS="$ASAN_OPTS" "$TMP_DIR/proc_e2e_asan")
+  echo "std/proc ASan/LSan -> $ASAN_OUT"
+  echo "$ASAN_OUT" | grep -q "^std_proc_e2e ok "
+else
+  echo "NOTE: ASan unavailable on this toolchain; skipping ASan/LSan step"
+fi
+) > "$TMP_DIR/group_asan.log" 2>&1 &
+PID_ASAN=$!
+PROC_BG_PIDS="$PROC_BG_PIDS $PID_ASAN"
+
+(
 echo "=== std/proc E2E: Native Release ==="
 "$PIONC" build --release -o "$TMP_DIR/proc_e2e_rel" "$APP_DIR"
 REL_OUT=$("$TMP_DIR/proc_e2e_rel")
@@ -893,29 +942,19 @@ JC_OUT=$(run_last_line "$TMP_DIR/proc_jobctl" "$TMP_DIR/jobctl_run")
 echo "std/proc job control -> $JC_OUT"
 [ "$JC_OUT" = "std_proc_jobctl ok" ]
 echo "[PASS] std/proc job control (the parent's group reads the terminal; a group of its own stops on SIGTTIN and ends once orphaned; a stopped kill_group_on_reap child stays alive and runs on after SIGCONT)"
+) > "$TMP_DIR/group_main.log" 2>&1 &
+PID_MAIN=$!
+PROC_BG_PIDS="$PROC_BG_PIDS $PID_MAIN"
 
-echo "=== std/proc E2E: ASan/LSan (0 leak / 0 UAF / fd conservation) ==="
-if "$CC_BIN" -fsanitize=address -x c - -o "$TMP_DIR/asan_probe" >/dev/null 2>&1 <<'CEOF'
-int main(void) { return 0; }
-CEOF
-then
-  CC="$CC_BIN" sh "$ROOT_DIR/scripts/san-rt.sh" address "$TMP_DIR/libpionrt_asan.a"
-  cat > "$TMP_DIR/asan-cc" <<CEOF
-#!/bin/sh
-exec "$CC_BIN" -fsanitize=address -fno-omit-frame-pointer "\$@"
-CEOF
-  chmod +x "$TMP_DIR/asan-cc"
-  CC="$TMP_DIR/asan-cc" PION_RT_LIB="$TMP_DIR/libpionrt_asan.a" PION_CACHE_DIR="$TMP_DIR/cas_asan" \
-    "$PIONC" build --release -o "$TMP_DIR/proc_e2e_asan" "$APP_DIR"
-  ASAN_OPTS="halt_on_error=1"
-  if [ "$(uname -s)" = "Linux" ]; then
-    ASAN_OPTS="detect_leaks=1:halt_on_error=1"
-  fi
-  ASAN_OUT=$(ASAN_OPTIONS="$ASAN_OPTS" "$TMP_DIR/proc_e2e_asan")
-  echo "std/proc ASan/LSan -> $ASAN_OUT"
-  echo "$ASAN_OUT" | grep -q "^std_proc_e2e ok "
-else
-  echo "NOTE: ASan unavailable on this toolchain; skipping ASan/LSan step"
-fi
+RC_APP=0; wait "$PID_APP" || RC_APP=$?
+RC_MAIN=0; wait "$PID_MAIN" || RC_MAIN=$?
+RC_ASAN=0; wait "$PID_ASAN" || RC_ASAN=$?
+PROC_BG_PIDS=""
+cat "$TMP_DIR/group_app.log"
+cat "$TMP_DIR/group_main.log"
+cat "$TMP_DIR/group_asan.log"
+[ "$RC_APP" -eq 0 ] || exit "$RC_APP"
+[ "$RC_MAIN" -eq 0 ] || exit "$RC_MAIN"
+[ "$RC_ASAN" -eq 0 ] || exit "$RC_ASAN"
 
 echo "PASS: std/proc E2E (Child + PtyChild + kill_tree + MT Channel + ASan/LSan + fd conservation)"

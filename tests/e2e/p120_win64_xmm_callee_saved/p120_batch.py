@@ -330,13 +330,15 @@ SAN_ROUTES = [
 ]
 
 
-def san_one(qbe, san_qbe, tmp_dir, env, item):
+def san_one(qbe, san_qbe, tmp_dir, env, pre_refs, item):
     i, inp, opts = item
-    ref_out = os.path.join(tmp_dir, f"ref_{i}.out")
     san_out = os.path.join(tmp_dir, f"san_{i}.out")
-    r1 = subprocess.run([qbe, *opts, "-o", ref_out, inp])
-    if r1.returncode != 0:
-        raise SystemExit(f"FAIL: p120 out/qbe {' '.join(opts)} {inp}")
+    ref_out = pre_refs.get((inp, tuple(opts)))
+    if ref_out is None:
+        ref_out = os.path.join(tmp_dir, f"ref_{i}.out")
+        r1 = subprocess.run([qbe, *opts, "-o", ref_out, inp])
+        if r1.returncode != 0:
+            raise SystemExit(f"FAIL: p120 out/qbe {' '.join(opts)} {inp}")
     r2 = subprocess.run([san_qbe, *opts, "-o", san_out, inp], capture_output=True, text=True, env=env)
     if r2.returncode != 0:
         sys.stderr.write(r2.stderr)
@@ -402,7 +404,18 @@ def _static(pool, p120_dir, tmp, qbe, pionc, root, clang, skip_seed, san_qbe, ru
     os.makedirs(j('dumpmachine', 'pkg'), exist_ok=True)
     write(j('seh_main.pion'), b'pub fn main(world : World) -> Int {\n  io_println(world, "seh")\n  0\n}\n')
 
-    # The QBE runs of every section, the benchmarks and the seed start now.
+    # 3. Real programs and the other backends. The 3 release benchmarks always
+    # run (and give section 4 its inputs); the 54 MB seed is skipped on
+    # Windows PE unless PION_P120_ALL=1 (run_e2e.sh decides).
+    run_seed = skip_seed != '1'
+    if run_seed:
+        seed_ssa = j('seed.ssa')
+        with gzip.open(os.path.join(root, 'bootstrap', 'pionc-seed.ssa.gz'), 'rb') as fin, open(seed_ssa, 'wb') as fout:
+            shutil.copyfileobj(fin, fout)
+        f_seed_seh = pool.submit(proc, [qbe, '--seh', '-t', 'amd64_win', '-o', j('seed.winseh.s'), seed_ssa], 'qbe --seh seed')
+        f_seed = pool.submit(proc, [qbe, '-t', 'amd64_win', '-o', j('seed.win.s'), seed_ssa], 'qbe seed')
+
+    # The QBE runs of every section and the benchmarks start now.
     f_win = q(['-t', 'amd64_win', '-o', j('win.s'), fixture], 'qbe amd64_win fixture')
     f_winseh = q(['--seh', '-t', 'amd64_win', '-o', j('winseh.s'), fixture], 'qbe --seh amd64_win fixture')
     f_dir_seh = q(['--seh', '-t', 'amd64_win', '--obj', '-o', j('winseh_dir.obj'), fixture], 'qbe direct --seh --obj fixture')
@@ -411,25 +424,14 @@ def _static(pool, p120_dir, tmp, qbe, pionc, root, clang, skip_seed, san_qbe, ru
     f_mix = [q(['-t', t, '-o', j(f'mix_{t}.s'), j('mix_alloc.ssa')], f'qbe {t} mix_alloc')
              for t in ('amd64_sysv', 'amd64_apple', 'amd64_win', 'arm64', 'arm64_apple', 'rv64')]
 
-    # 3. Real programs and the other backends. The 3 release benchmarks always
-    # run (and give section 4 its inputs); the 54 MB seed is skipped on
-    # Windows PE unless PION_P120_ALL=1 (run_e2e.sh decides).
-    run_seed = skip_seed != '1'
-
     def bench(name):
         ssa = j(f'{name}.ssa')
         win_s = j(f'{name}.win.s')
         src = os.path.join(root, 'benchmarks', 'pion', f'{name}.pion')
-        proc([pionc, 'build', '--release', '--emit-ssa', ssa, '-o', j(f'{name}.bin'), src], f'build {name}')
+        proc([pionc, 'build', '--release', '--emit-ssa', ssa, src], f'build {name}')
         proc([qbe, '-t', 'amd64_win', '-o', win_s, ssa], f'qbe {name}')
         return win_s
     f_benches = [pool.submit(bench, b) for b in ('nbody', 'spectralnorm', 'mandelbrot_mt')]
-    if run_seed:
-        seed_ssa = j('seed.ssa')
-        with gzip.open(os.path.join(root, 'bootstrap', 'pionc-seed.ssa.gz'), 'rb') as fin, open(seed_ssa, 'wb') as fout:
-            shutil.copyfileobj(fin, fout)
-        f_seed_seh = pool.submit(proc, [qbe, '--seh', '-t', 'amd64_win', '-o', j('seed.winseh.s'), seed_ssa], 'qbe --seh seed')
-        f_seed = pool.submit(proc, [qbe, '-t', 'amd64_win', '-o', j('seed.win.s'), seed_ssa], 'qbe seed')
 
     # pionc passes --seh exactly for MSVC builds (PION_WIN_ABI=msvc)
     def abi_build(abi, out):
@@ -555,15 +557,36 @@ def _static(pool, p120_dir, tmp, qbe, pionc, root, clang, skip_seed, san_qbe, ru
         fail('rega hint / win64 endbr64 regression')
 
     # 3. joined: every amd64_win function of the benchmarks and the seed passes
-    # check_frames.py, and pionc's MSVC / MinGW text.
+    # check_frames.py, and pionc's MSVC / MinGW text. Start section 4's
+    # sanitized QBE replay as soon as its 4 inputs are ready so it overlaps
+    # with seed check_frames and clang assembly.
+    f_san = []
     try:
-        bench_s = [f.result() for f in f_benches]
         f_clang = None
         if run_seed:
             f_seed_seh.result()
             if clang:
                 f_clang = pool.submit(proc, [clang, '-target', 'x86_64-pc-windows-msvc', '-c', j('seed.winseh.s'),
                                              '-o', j('seed.winseh.obj')], 'clang assemble seed.winseh.s')
+        bench_s = [f.result() for f in f_benches]
+        if san_qbe:
+            san_env = dict(os.environ,
+                           ASAN_OPTIONS='detect_leaks=0:halt_on_error=1:detect_stack_use_after_return=0:fast_unwind_on_malloc=0:quarantine_size_mb=16',
+                           UBSAN_OPTIONS='halt_on_error=1:print_stacktrace=1')
+            pre_refs = {
+                (fixture, ('-t', 'amd64_win')): j('win.s'),
+                (fixture, ('--seh', '-t', 'amd64_win')): j('winseh.s'),
+                (fixture, ('-t', 'amd64_win', '--obj')): j('win_dir.obj'),
+                (fixture, ('--seh', '-t', 'amd64_win', '--obj')): j('winseh_dir.obj'),
+                (fixture, ('-t', 'amd64_sysv')): j('sysv.s'),
+                (j('nbody.ssa'), ('-t', 'amd64_win')): j('nbody.win.s'),
+                (j('spectralnorm.ssa'), ('-t', 'amd64_win')): j('spectralnorm.win.s'),
+                (j('mandelbrot_mt.ssa'), ('-t', 'amd64_win')): j('mandelbrot_mt.win.s'),
+            }
+            inputs = [fixture, j('nbody.ssa'), j('spectralnorm.ssa'), j('mandelbrot_mt.ssa')]
+            tasks = [(i, inp, opts) for i, (inp, opts) in enumerate((inp, opts) for inp in inputs for opts in SAN_ROUTES)]
+            assert len(tasks) == 32, f'expected 32 replay tasks, got {len(tasks)}'
+            f_san = [pool.submit(san_one, qbe, san_qbe, tmp, san_env, pre_refs, t) for t in tasks]
         for ws in bench_s:
             check_frames.run_args([ws, os.devnull])
         if run_seed:
@@ -590,13 +613,8 @@ def _static(pool, p120_dir, tmp, qbe, pionc, root, clang, skip_seed, san_qbe, ru
 
     # 4. An ASan + UBSan QBE replays every input above with output equal to out/qbe.
     if san_qbe:
-        env = dict(os.environ,
-                   ASAN_OPTIONS='detect_leaks=0:halt_on_error=1:detect_stack_use_after_return=0:fast_unwind_on_malloc=0:quarantine_size_mb=16',
-                   UBSAN_OPTIONS='halt_on_error=1:print_stacktrace=1')
-        inputs = [fixture, j('nbody.ssa'), j('spectralnorm.ssa'), j('mandelbrot_mt.ssa')]
-        tasks = [(i, inp, opts) for i, (inp, opts) in enumerate((inp, opts) for inp in inputs for opts in SAN_ROUTES)]
-        assert len(tasks) == 32, f'expected 32 replay tasks, got {len(tasks)}'
-        list(pool.map(lambda t: san_one(qbe, san_qbe, tmp, env, t), tasks))
+        for f in f_san:
+            f.result()
         print('p120 ASan+UBSan QBE: 32 outputs (4 inputs x amd64_win text/--seh/--obj/--seh+--obj / amd64_sysv text+--obj / arm64 / arm64_apple) clean and equal to out/qbe')
 
 

@@ -59,6 +59,7 @@ MACOS_OUTSIDE_POOL = 3.0
 BUDGETS = {"macos-arm64": MACOS_TEST_STEP_BUDGET - MACOS_OUTSIDE_POOL, "linux-x86_64": 112.0}
 BUDGET = BUDGETS["linux-x86_64"]
 MAX_SPREAD = 25.0
+REBALANCE_SPREAD = 2.0
 # With one package's stress loops on (STRESS_EXTRA; only that package's own changes),
 # no shard may be predicted over this (job ~154 s, 85 % of the 3-minute cap).
 STRESS_BUDGET = 140.0
@@ -218,11 +219,11 @@ def predict(rows, n, j, assign=None):
     return [pool_wall(x, j) for x in per]
 
 
-def ok_walls(walls, budget=BUDGET):
-    return max(walls) <= budget and max(walls) - min(walls) <= MAX_SPREAD
+def ok_walls(walls, budget=BUDGET, max_spread=MAX_SPREAD):
+    return max(walls) <= budget and max(walls) - min(walls) <= max_spread
 
 
-def plan(rows, n, j, budget=BUDGET):
+def plan(rows, n, j, budget=BUDGET, max_spread=MAX_SPREAD):
     """Fewest `# shard K` changes that make the job pass: unmarked or out-of-range
     static lines first go where the predicted wall grows least; then, while the
     slowest shard is over budget or the spread too wide, the single move of a
@@ -234,7 +235,7 @@ def plan(rows, n, j, budget=BUDGET):
         assign[i] = min(range(n), key=lambda s: (predict(rows, n, j, {**assign, i: s})[s], s))
     for _ in range(len(rows)):
         walls = predict(rows, n, j, assign)
-        if ok_walls(walls, budget):
+        if ok_walls(walls, budget, max_spread):
             break
         cur = (max(walls), max(walls) - min(walls))
         best = None
@@ -449,7 +450,7 @@ def rebalance(sort=False):
         if sort:
             sort_script(script, table)
         rows = job_view(job, script, n, j, env, table)
-        moves = plan(rows, n, j, BUDGETS[job])
+        moves = plan(rows, n, j, BUDGETS[job], REBALANCE_SPREAD)
         if moves:
             rewrite_marks(script, {strip_mark(rows[i][0]): s for i, s in moves.items()})
         print("%s: %d `# shard K` comment(s) changed%s" % (script, len(moves), ", lines sorted slowest first" if sort else ""))
