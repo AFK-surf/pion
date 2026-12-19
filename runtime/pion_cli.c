@@ -1228,6 +1228,9 @@ int32_t pion_cli_pipe_put(int64_t fd, int32_t v) { (void)fd; (void)v; return -1;
 int32_t pion_cli_pipe_get(int64_t fd) { (void)fd; return -1; }
 void    pion_cli_fork_live_clear(void) {}
 void    pion_cli_fork_live_add(int64_t fd) { (void)fd; }
+int32_t pion_cli_pipe_get_watched_timeout(int64_t fd, int32_t timeout_ms) {
+    (void)fd; (void)timeout_ms; return -1;
+}
 int32_t pion_cli_pipe_get_watched(int64_t fd) { (void)fd; return -1; }
 void    pion_cli_fd_close(int64_t fd) { (void)fd; }
 
@@ -3053,8 +3056,9 @@ void pion_cli_fork_live_add(int64_t fd) {
 /* Waits for either a 4-byte record on `events_rd` or any registered worker
  * liveness pipe closing (POLLHUP/POLLERR). Returns: >= 0 event value, -1 on
  * events_rd EOF/error, -2 when a worker liveness pipe closed while events_rd
- * has no remaining readable data. */
-int32_t pion_cli_pipe_get_watched(int64_t events_rd) {
+ * has no remaining readable data, -3 on timeout or interrupted timed wait. */
+int32_t pion_cli_pipe_get_watched_timeout(int64_t events_rd, int32_t timeout_ms) {
+    int to = timeout_ms < 0 ? -1 : (int)timeout_ms;
     struct pollfd pfds[65];
     for (;;) {
         int nfds = 0;
@@ -3068,11 +3072,15 @@ int32_t pion_cli_pipe_get_watched(int64_t events_rd) {
             pfds[nfds].revents = 0;
             nfds++;
         }
-        int r = poll(pfds, (nfds_t)nfds, -1);
+        int r = poll(pfds, (nfds_t)nfds, to);
         if (r < 0) {
-            if (errno == EINTR) continue;
+            if (errno == EINTR) {
+                if (to >= 0) return -3;
+                continue;
+            }
             return -1;
         }
+        if (r == 0) return -3;
         if (pfds[0].revents & POLLIN) {
             return pion_cli_pipe_get(events_rd);
         }
@@ -3085,6 +3093,10 @@ int32_t pion_cli_pipe_get_watched(int64_t events_rd) {
             }
         }
     }
+}
+
+int32_t pion_cli_pipe_get_watched(int64_t events_rd) {
+    return pion_cli_pipe_get_watched_timeout(events_rd, -1);
 }
 
 void pion_cli_fd_close(int64_t fd) {
