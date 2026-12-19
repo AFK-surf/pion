@@ -334,7 +334,14 @@ fn rd_scan_string(r : Reader) -> Option[DecodeError] {
   let lim = if n - start > 16 { start + 16 } else { n }
   while i < lim {
     let c = src.code_unit_at(i)
-    if c == 34 || c == 92 || c < 32 || c >= 0x80 {
+    if c == 34 {
+      r.sstart = start
+      r.send = i
+      r.pos = i + 1
+      r.sesc = false
+      return None
+    }
+    if c == 92 || c < 32 || c >= 0x80 {
       break
     }
     i = i + 1
@@ -526,8 +533,9 @@ pub fn Reader::next_key(self : Reader) -> Result[Bool, DecodeError] {
     if c != 44 {
       return Err(rd_err(self, Syntax, "expected ',' or '}' in object"))
     }
-    self.pos = self.pos + 1
-    c = rd_next(self)
+    let p2 = self.pos + 1
+    self.pos = p2
+    c = if p2 < n && src.code_unit_at(p2) > 32 { src.code_unit_at(p2) } else { rd_next(self) }
   }
   self.state = 4
   if c != 34 {
@@ -622,8 +630,9 @@ pub fn Reader::next_element(self : Reader) -> Result[Bool, DecodeError] {
     return Err(rd_err(self, Syntax, "next_element outside an array (call begin_array first)"))
   }
   let src = self.src
+  let n = src.length()
   let p = self.pos
-  let c = if p < src.length() && src.code_unit_at(p) > 32 { src.code_unit_at(p) } else { rd_next(self) }
+  let c = if p < n && src.code_unit_at(p) > 32 { src.code_unit_at(p) } else { rd_next(self) }
   if c == 93 {
     rd_leave(self)
     return Ok(false)
@@ -632,8 +641,10 @@ pub fn Reader::next_element(self : Reader) -> Result[Bool, DecodeError] {
     if c != 44 {
       return Err(rd_err(self, Syntax, "expected ',' or ']' in array"))
     }
-    self.pos = self.pos + 1
-    if rd_next(self) == 93 {
+    let p2 = self.pos + 1
+    self.pos = p2
+    let c2 = if p2 < n && src.code_unit_at(p2) > 32 { src.code_unit_at(p2) } else { rd_next(self) }
+    if c2 == 93 {
       return Err(rd_err(self, Syntax, "trailing comma in array"))
     }
   }
@@ -1004,21 +1015,26 @@ pub fn Reader::read_double(self : Reader) -> Result[Double, DecodeError] {
       return Ok(if ns.neg { -d } else { d })
     }
   }
-  let d = rd_double_at(self, start, ns.end)?
+  let d = rd_double_slow(self, start, ns.end)?
   self.pos = ns.end
   Ok(d)
 }
 
 /// The one way text becomes a `Double`: Clinger's exact fast path
-/// (`num_fast_double`) when it applies, otherwise `StrView::to_double` directly
-/// on `src[start..end)` for literals `<= 64` bytes (or `num_plain` for longer
-/// literals), or `Range` when it overflows. `num_scan` has already checked the
-/// JSON grammar.
+/// (`num_fast_double`) when it applies, otherwise `rd_double_slow`.
 fn rd_double_at(r : Reader, start : Int, end : Int) -> Result[Double, DecodeError] {
   let fast = num_fast_double(r.ns)
   if fast == fast {
     return Ok(fast)
   }
+  rd_double_slow(r, start, end)
+}
+
+/// General fallback after Clinger's fast path: `StrView::to_double` directly
+/// on `src[start..end)` for literals `<= 64` bytes (or `num_plain` for longer
+/// literals), or `Range` when it overflows. `num_scan` has already checked the
+/// JSON grammar.
+fn rd_double_slow(r : Reader, start : Int, end : Int) -> Result[Double, DecodeError] {
   let parsed = if end - start <= 64 {
     r.src.view(start, end).to_double()
   } else {
@@ -1088,7 +1104,9 @@ pub fn from_str[T : FromJson](text : String) -> Result[T, DecodeError] {
 
 /// `xs` as a JSON array text.
 pub fn array_to_string[T : WriteJson](xs : Array[T]) -> String {
-  let sb = StringBuilder()
+  let n = xs.length()
+  let cap = if n > 1048576 { 16777216 } else { n * 16 + 2 }
+  let sb = StringBuilder::with_capacity(cap)
   write_array(sb, xs)
   sb.to_string()
 }
@@ -1116,16 +1134,18 @@ pub fn map_from_str[V : FromJson](text : String) -> Result[Map[String, V], Decod
 
 /// Writes `xs` as a JSON array.
 pub fn write_array[T : WriteJson](sb : StringBuilder, xs : Array[T]) -> Unit {
-  sb.write_char('[')
-  let mut i = 0
-  while i < xs.length() {
-    if i > 0 {
-      sb.write_char(',')
+  sb.write_byte(b'[')
+  let n = xs.length()
+  if n > 0 {
+    xs[0].write_json(sb)
+    let mut i = 1
+    while i < n {
+      sb.write_byte(b',')
+      xs[i].write_json(sb)
+      i = i + 1
     }
-    xs[i].write_json(sb)
-    i = i + 1
   }
-  sb.write_char(']')
+  sb.write_byte(b']')
 }
 
 /// Reads a JSON array.

@@ -3924,12 +3924,13 @@ static PION_NOINLINE PION_MINSIZE int pion_fmt_double_buf(double v, char *buf) {
     int32_t exp10 = k;
     int decided = 0;
     if (s >= 10ULL) {
-        uint64_t vp = (s / 10ULL) * 10ULL;
+        uint64_t q10 = s / 10ULL;
+        uint64_t vp = q10 * 10ULL;
         uint64_t wp = vp + 10ULL;
         int u_in = (vp << 2) >= lower;
         int w_in = (wp << 2) <= upper;
         if (u_in != w_in) {
-            digits = (u_in ? vp : wp) / 10ULL;
+            digits = u_in ? q10 : (q10 + 1ULL);
             exp10 = k + 1;
             decided = 1;
         }
@@ -3947,18 +3948,13 @@ static PION_NOINLINE PION_MINSIZE int pion_fmt_double_buf(double v, char *buf) {
     }
 
     char dig[20];
-    int ndig = 0;
-    while (digits > 0) {
-        uint64_t next = digits / 10ULL;
-        uint32_t rem = (uint32_t)(digits - next * 10ULL);
-        digits = next;
-        if (ndig == 0 && rem == 0) {
-            exp10++;
-        } else {
-            dig[19 - ndig++] = (char)('0' + rem);
-        }
+    char *dend = dig + 20;
+    char *dptr = pion_fmt_i64_end((int64_t)digits, dend);
+    while (dend > dptr + 1 && dend[-1] == '0') {
+        dend--;
+        exp10++;
     }
-    const char *dptr = dig + (20 - ndig);
+    int ndig = (int)(dend - dptr);
     int32_t dec_exp = exp10 + ndig - 1;
 
     char *out = buf;
@@ -4072,20 +4068,15 @@ static PION_NOINLINE PION_MINSIZE double pion_parse_double_span(const char *p, s
     else if (p[i] == '+') { i++; }
     if (i >= len) return 0.0;
 
-    int saw_digit = 0;
+    size_t dstart = i;
     uint64_t w = 0;
-    int sig_digits = 0;
     int truncated = 0;
     int64_t exp_adj = 0;
 
     while (i < len && (unsigned char)(p[i] - '0') <= 9u) {
-        saw_digit = 1;
         uint32_t d = (uint32_t)(p[i] - '0');
-        if (sig_digits == 0) {
-            if (d != 0) { w = d; sig_digits = 1; }
-        } else if (sig_digits < 19) {
+        if (w < 1000000000000000000ULL) {
             w = w * 10ULL + d;
-            sig_digits++;
         } else {
             if (d != 0) truncated = 1;
             if (exp_adj < 1000000LL) exp_adj++;
@@ -4093,25 +4084,23 @@ static PION_NOINLINE PION_MINSIZE double pion_parse_double_span(const char *p, s
         }
         i++;
     }
+    int saw_digit = (i > dstart);
 
     if (i < len && p[i] == '.') {
         i++;
+        size_t fstart = i;
         while (i < len && (unsigned char)(p[i] - '0') <= 9u) {
-            saw_digit = 1;
             uint32_t d = (uint32_t)(p[i] - '0');
-            if (sig_digits == 0) {
-                if (d != 0) { w = d; sig_digits = 1; exp_adj--; }
-                else if (exp_adj > -1000000LL) { exp_adj--; }
-                else { truncated = 1; }
-            } else if (sig_digits < 19) {
+            if (w < 1000000000000000000ULL) {
                 w = w * 10ULL + d;
-                sig_digits++;
-                exp_adj--;
+                if (exp_adj > -1000000LL) exp_adj--;
+                else if (w != 0) truncated = 1;
             } else {
                 if (d != 0) truncated = 1;
             }
             i++;
         }
+        saw_digit |= (i > fstart);
     }
 
     if (!saw_digit) return 0.0;
@@ -4135,7 +4124,7 @@ static PION_NOINLINE PION_MINSIZE double pion_parse_double_span(const char *p, s
 
     if (i != len) return 0.0;
 
-    if (sig_digits == 0) {
+    if (w == 0) {
         if (ok_out) *ok_out = 1;
         return neg ? -0.0 : 0.0;
     }
