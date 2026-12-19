@@ -11,7 +11,9 @@ The before/after pairs below are **executable tests**.
 
 ### E_TYPE_MISMATCH
 
-A value's type does not match the expected type (for example, a function body returning a different type than its declared return type, assigning to an immutable `let`, or passing the wrong argument type). Fix the expression or update the declared type.
+A value's type does not match the expected type; fix the expression or update the declared type.
+
+Common causes include a function body returning a different type than its declared return type, assigning to an immutable `let`, or passing the wrong argument type.
 
 `E_TYPE_MISMATCH` is also emitted for non-regular polymorphic recursion whose type arguments grow unboundedly inside a recursive generic call cycle (for example, passing `Array[T]` or `Option[T]` for `T` along a cycle). There is no automatic edit for this case; break the growth cycle by keeping type parameters unchanged or permuted across recursive calls, erasing/boxing the recursive representation with a non-growing type, or converting the recursion to an explicit loop.
 
@@ -168,7 +170,9 @@ pub fn main() -> String {
 
 ### E_INT_LITERAL_RANGE
 
-An integer literal does not fit its type: a decimal one must lie within the type's range (`Int` is `-2147483648..2147483647`; a unary `-` on the literal makes it negative, and an unsigned literal cannot be negative unless it is zero), a hex one under a `-` too (`-0x80000000` is the `Int` minimum, `-0x1U` is refused), and a hex one without a `-` is a bit pattern whose digits must fit the type's width (32 bits for `Int`). Use a wider type (`9999999999L` is an `Int64`) or a value in range; a decimal `Int` written up to `4294967295` stands for its 32-bit pattern, which the machine edit writes as hex.
+An integer literal does not fit its type's range or bit width; use a wider type or an in-range value.
+
+A decimal literal must lie within the type's range (`Int` is `-2147483648..2147483647`; a unary `-` on the literal makes it negative, and an unsigned literal cannot be negative unless it is zero), a hex one under a `-` too (`-0x80000000` is the `Int` minimum, `-0x1U` is refused), and a hex one without a `-` is a bit pattern whose digits must fit the type's width (32 bits for `Int`). Use a wider type (`9999999999L` is an `Int64`) or a value in range; a decimal `Int` written up to `4294967295` stands for its 32-bit pattern, which the machine edit writes as hex.
 
 ```pion before
 pub fn hash_seed() -> Int {
@@ -184,7 +188,9 @@ pub fn hash_seed() -> Int {
 
 ### E_TRAIT_METHOD_SIGNATURE
 
-A trait method or its `impl` breaks the trait's signature rules: the impl's parameter types, `mut`, labels or names differ from the trait's, a parameter has a default, or the receiver is wrong. The receiver is a plain first parameter `self` of type `Self` (in an impl, the target type), and the trait decides which methods have one: an impl names its first parameter `self` exactly when the trait does. An optional value is a later `p? : T` parameter, not `self : Option[Self]`. The fix is by hand (`check --fix` applies no edit for it): rename the impl's first parameter and its uses in the body.
+A trait method or its `impl` breaks signature rules (parameter types, `mut`, labels, names, defaults, or receiver).
+
+The receiver is a plain first parameter `self` of type `Self` (in an impl, the target type), and the trait decides which methods have one: an impl names its first parameter `self` exactly when the trait does. An optional value is a later `p? : T` parameter, not `self : Option[Self]`. The fix is by hand (`check --fix` applies no edit for it): rename the impl's first parameter and its uses in the body.
 
 ```pion before
 trait Take {
@@ -220,7 +226,9 @@ impl Take for S {
 
 ### E_AMBIGUOUS_TRAIT_METHOD
 
-A static trait method call `T::m(...)` matches a static method `m` declared by more than one trait bound of `T` (or, for `Type::m(...)`, by more than one `impl Trait for Type`), so the callee is ambiguous. Rename one of the methods, or call it from a helper generic over a single bound.
+A static trait method call `T::m(...)` or `Type::m(...)` matches `m` in more than one trait bound or `impl`.
+
+For a type parameter `T`, `T::m(...)` matches a static method `m` declared by more than one trait bound of `T` (or, for `Type::m(...)`, by more than one `impl Trait for Type`), so the callee is ambiguous. Rename one of the methods, or call it from a helper generic over a single bound.
 
 ```pion before
 trait Zero {
@@ -342,7 +350,9 @@ pub fn greet(world : World) -> Unit {
 
 ### E_NO_IO_VIOLATION
 
-A `#no_io` / `#render_thread` function (every function, method and `impl` method of a `#![no_io]` / `#![render_thread]` file or of a `[no_io] enabled = true` package counts as one), or a closure inside it, accepts `World` or calls a `World`-gated or filesystem IO operation (including `fs_mmap_ro` and `fs_write_atomic_bytes`). Keep render-thread functions pure and offload IO to a worker thread via `Channel`.
+A `#no_io` / `#render_thread` function or closure inside it accepts `World` or calls a `World`-gated or filesystem IO operation.
+
+Every function, method and `impl` method of a `#![no_io]` / `#![render_thread]` file or of a `[no_io] enabled = true` package counts as one, and forbidden operations include `fs_mmap_ro` and `fs_write_atomic_bytes`. Keep render-thread functions pure and offload IO to a worker thread via `Channel`.
 
 ```pion before
 #no_io
@@ -360,7 +370,9 @@ pub fn draw(width : Int) -> Int {
 
 ### E_RESERVED_RUNTIME_SYM
 
-An `extern "C" fn` (or `#wasm_import("pion_rt", ...)`) binds or exports a reserved `libpionrt.a` World/OS I/O, clock, RC, managed allocation, concurrency, TLS, or raw string symbol (`pion_world_*`, `pion_tcp_*`, `pion_poll_*`, `pion_rc_*`, `pion_alloc`, `pion_alloc_uninit`, `pion_str_from_cstr`, ...). Use `World` builtins, `std/*`, `ptr_alloc`/`ptr_free`, `cstr_to_str(ptr)` (for NUL-terminated C strings) or `bytes_from_ptr(ptr, len).to_string()` (for length-delimited buffers), or native concurrency instead (`pion_rt_trim`, `pion_ptr_alloc`, and `pion_ptr_free` stay allowed).
+An `extern "C" fn` or `#wasm_import("pion_rt", ...)` binds or exports a reserved `libpionrt.a` runtime symbol.
+
+Reserved symbols cover World/OS I/O, clock, RC, managed allocation, concurrency, TLS, and raw string helpers (`pion_world_*`, `pion_tcp_*`, `pion_poll_*`, `pion_rc_*`, `pion_alloc`, `pion_alloc_uninit`, `pion_str_from_cstr`, ...). Use `World` builtins, `std/*`, `ptr_alloc`/`ptr_free`, `cstr_to_str(ptr)` (for NUL-terminated C strings) or `bytes_from_ptr(ptr, len).to_string()` (for length-delimited buffers), or native concurrency instead (`pion_rt_trim`, `pion_ptr_alloc`, and `pion_ptr_free` stay allowed).
 
 Reserved symbols include `pion_world_*`, `pion_tcp_*`, `pion_poll_*`, `pion_sleep_ms`, `pion_fs_mmap_ro`, `pion_fs_write_atomic_bytes`, `pion_clock_monotonic_us`, `pion_rc_*`, `pion_destroy_obj`, `pion_alloc`, `pion_alloc_uninit`, `pion_str_from_cstr`, `pion_tl_*`, `pion_enter_mt`, `pion_once_call`, `pion_scope_*`, `pion_spawn*`, `pion_mutex_*`, and `pion_chan_*`. Public runtime contracts (`pion_rt_trim`, `pion_ptr_alloc`, `pion_ptr_free`) and package C stub namespaces (`pion_cli_*`, `pion_fs_std_*`, `pion_os_*`, `pion_proc_*`, `pion_tls_*`, `pion_term_*`, `pion_dial_*`, `pion_udp_*`, `pion_ioerr_*`, `pion_fs_cpath`) remain allowed. Custom `#wasm_import("<host_mod>", ...)` namespaces outside `"pion_rt"` also remain allowed.
 
@@ -587,7 +599,9 @@ pub fn ok(x : Int) -> Int {
 
 ### E_DERIVE_UNKNOWN
 
-`#derive(...)` names something other than `Eq`, `Json` or `Show` (with a did-you-mean hint for a near miss), or `#derive(Json)` / `#derive(Show)` sits on something other than a `struct` or `enum`. Unknown derive names used to be ignored; they are errors now so a typo never compiles silently. `Clone`, `Copy` and `Debug`, and a name for a derive the list already has, are to be removed: the compiler ignored them before, so the program behaves as it did. Their fix-it says so and they carry no edit (in some layouts a removal glues the tokens around it, `true#derive(Clone)pub struct` becoming `truepub struct`). `Debug` is written out of habit and nothing reads it; to format the type, write `Show` (and import `fmt`). A name that most likely means one derive (a near miss such as `Jsn`, or `PartialEq` / `Display` / `Serialize`) carries a `"maybe"` edit writing it: the guess can be wrong (`Neq`, `Lt`), and the derive can fail to compile where the name was ignored (`#derive(Eq)` on a type with a field without `Eq`, or with a hand-written `impl Eq`). Other names (`Hash` below) carry none, and that edit is given only for an attribute written on one line with nothing but names, commas and blanks between its parentheses (none for one across lines, with a comment, or unclosed).
+`#derive(...)` names an unsupported derive (only `Eq`, `Json`, `Show`) or targets a non-`struct`/`enum`.
+
+A near miss carries a did-you-mean hint, and `#derive(Json)` / `#derive(Show)` only apply to `struct` or `enum`. Unknown derive names used to be ignored; they are errors now so a typo never compiles silently. `Clone`, `Copy` and `Debug`, and a name for a derive the list already has, are to be removed: the compiler ignored them before, so the program behaves as it did. Their fix-it says so and they carry no edit (in some layouts a removal glues the tokens around it, `true#derive(Clone)pub struct` becoming `truepub struct`). `Debug` is written out of habit and nothing reads it; to format the type, write `Show` (and import `fmt`). A name that most likely means one derive (a near miss such as `Jsn`, or `PartialEq` / `Display` / `Serialize`) carries a `"maybe"` edit writing it: the guess can be wrong (`Neq`, `Lt`), and the derive can fail to compile where the name was ignored (`#derive(Eq)` on a type with a field without `Eq`, or with a hand-written `impl Eq`). Other names (`Hash` below) carry none, and that edit is given only for an attribute written on one line with nothing but names, commas and blanks between its parentheses (none for one across lines, with a comment, or unclosed).
 
 ```pion before
 #derive(Eq, Hash)
@@ -605,7 +619,9 @@ pub struct Point {
 
 ### E_DERIVE_NO_PROVIDER
 
-`#derive(Json)` needs an import of a package exporting `pub trait WriteJson` and `pub trait FromJson` (the standard library's `json`), `#derive(Show)` one exporting `pub trait Show` (`fmt`), in the same file. Add `json = { std = true }` / `fmt = { std = true }` under `[dependencies]` in `pion.toml` and the `import`. The diagnostic's edit inserts the `import` on a line of its own after the file's last `import`, or with none after its shebang and file-level `#![...]` attributes, unless something else follows them on their line (`"machine"` when a dependency already in `pion.toml` provides the traits, `"maybe"` when the `pion.toml` line is still to add).
+`#derive(Json)` or `#derive(Show)` requires importing a package providing its traits (`json` or `fmt`) in the same file.
+
+`#derive(Json)` needs an import of a package exporting `pub trait WriteJson` and `pub trait FromJson` (the standard library's `json`), and `#derive(Show)` one exporting `pub trait Show` (`fmt`), in the same file. Add `json = { std = true }` / `fmt = { std = true }` under `[dependencies]` in `pion.toml` and the `import`. The diagnostic's edit inserts the `import` on a line of its own after the file's last `import`, or with none after its shebang and file-level `#![...]` attributes, unless something else follows them on their line (`"machine"` when a dependency already in `pion.toml` provides the traits, `"maybe"` when the `pion.toml` line is still to add).
 
 ```pion before
 #derive(Show)
@@ -659,7 +675,9 @@ pub struct Empty {}
 
 ### E_DERIVE_ATTR
 
-A `#json(...)` attribute on a struct field or enum variant is not applied as written: an unknown key (`rename`, `default` and `skip` are the only ones; a variant takes only `rename`), a repeated key, a missing `= value`, `skip` without a `default` on a non-`Option` field, two members serialized under the same JSON key, any other attribute on a member, or `#json` on a type without `#derive(Json)`.
+A `#json(...)` attribute on a type, struct field, or enum variant is invalid or misplaced for `#derive(Json)`.
+
+On a struct field or enum variant this covers an unknown key (`rename`, `default` and `skip` are the only ones; a variant takes only `rename`), a repeated key, a missing `= value`, `skip` without a `default` on a non-`Option` field, two members serialized under the same JSON key, any other attribute on a member, or `#json` on a type without `#derive(Json)`.
 Two members whose keys meet after the type's `rename_all` are the same error, and so is the container attribute above the type, `#json(rename_all = "...", tag = "...", content = "...")`: an unknown key or `rename_all` case (did-you-mean among serde's eight), a repeated key or a second `#json(...)`, an empty or non-literal value, `tag` / `content` on a struct, `content` without `tag`, `tag` equal to `content`, `#json(...)` above a function, `let`, `trait`, `impl` or method, and an internally tagged enum (`tag` without `content`) with a variant of two or more payloads (give it one struct payload, or add `content`).
 
 ```pion before
@@ -703,7 +721,9 @@ pub struct Point {
 
 ### E_DERIVE_UNSUPPORTED
 
-`#derive(Json)` cannot represent a field or payload type: `Float` (store a `Double`), `Bytes` and its views (store an `Array[Int]` or a base64 `String`), `FixedArray` / `ImmArray` (use `Array[T]`), a `Map` with non-`String` keys (JSON keys are strings), a function or a `dyn` value.
+`#derive(Json)` cannot represent a field or variant payload type (such as `Float`, `Bytes`, or non-`String` `Map`).
+
+Unsupported types include `Float` (store a `Double`), `Bytes` and its views (store an `Array[Int]` or a base64 `String`), `FixedArray` / `ImmArray` (use `Array[T]`), a `Map` with non-`String` keys (JSON keys are strings), a function or a `dyn` value.
 Under `#json(tag = "...")` without `content` (internally tagged), the single payload of a variant must encode as a JSON object the tag goes into: a primitive, `String`, `Option[_]`, an array or a tuple is rejected (wrap it in a `#derive(Json)` struct or a `Map[String, V]`, or add `content = "..."` for adjacent tagging).
 
 ```pion before
@@ -826,6 +846,8 @@ pub fn main() -> Int {
 
 ### E_HABIT_RUST_ATTR
 
+Unsupported Rust-style `#[...]` attribute; use Pion's `#...` / `#![...]` attributes or `test "name" { ... }`.
+
 Pion only supports `#derive(Eq)`, `#no_io`, `#render_thread`, `#any_thread`, `#into`, `#verify`, `#verify_opaque`, `#wasm_import(...)`, and `#thread_local` (plus the file-level `#![no_io]`, `#![render_thread]` and `#![verify]`, and `test "name" { ... }` for tests). Unsupported Rust-style `#[...]` attributes are rejected with a clear hint; an unknown attribute without brackets (`#foo`, `#foo(...)`, `#!foo`) is `E_PARSE`, so no attribute is ever silently ignored.
 
 ```pion before
@@ -947,7 +969,9 @@ pub fn main() -> Int {
 
 ### E_GUARD_ELSE_NOT_DIVERGE
 
-The `else` block of `guard cond else { ... }` must diverge on every reachable path (`return`, enclosing-loop `break`/`continue`, `panic`/`abort`, or an infinite `while true` without a reachable `break`).
+The `else` block of `guard cond else { ... }` must diverge on every reachable path.
+
+Diverging forms are `return`, enclosing-loop `break`/`continue`, `panic`/`abort`, or an infinite `while true` without a reachable `break`.
 
 ```pion before
 pub fn unwrap_pos(x : Int) -> Int {
@@ -1160,7 +1184,9 @@ pub fn double(x : Int) -> Int {
 
 ### L_UNREACHABLE_CODE
 
-A statement appears after a statically diverging statement (`return`, `break`, `continue`, a `Never`-returning call such as `panic`/`abort`, or an all-diverging `if`/`match`/block).
+A statement appears after a statically diverging statement (`return`, `break`, `continue`, `panic`, or diverging block).
+
+Any `Never`-returning call such as `panic`/`abort`, or an all-diverging `if`/`match`/block, also makes subsequent statements unreachable.
 
 ```pion before
 pub fn f(x : Int) -> Int {
@@ -1213,7 +1239,9 @@ pub fn ok() -> Int {
 
 ### L_RC_CLOSURE_CYCLE
 
-A closure that captures a lexical binding (directly or transitively through another local closure) is stored back into that same binding, built-in container (`Array::push`/`extend`, `FixedArray::fill`, `Map::set`, `Mutex::set`, `cell[i] = ...`), or single-cell / `Ref[T]` box (`cell.v = ...`). Because Pion uses acyclic reference counting with no cycle collector, the cycle keeps the closure and everything it captures alive until explicitly cleared (this check is conservative and flow-insensitive, so later-drained queues and self-clearing one-shot closures are also flagged — prefer a named helper, pass state explicitly, or own the state in a `Strong[T]` and capture its `Weak[T]`).
+A closure capturing a lexical binding is stored back into that same binding, container, or cell, forming an RC cycle.
+
+This covers direct capture or transitive capture through another local closure, stored into the same binding, built-in container (`Array::push`/`extend`, `FixedArray::fill`, `Map::set`, `Mutex::set`, `cell[i] = ...`), or single-cell / `Ref[T]` box (`cell.v = ...`). Because Pion uses acyclic reference counting with no cycle collector, the cycle keeps the closure and everything it captures alive until explicitly cleared (this check is conservative and flow-insensitive, so later-drained queues and self-clearing one-shot closures are also flagged — prefer a named helper, pass state explicitly, or own the state in a `Strong[T]` and capture its `Weak[T]`).
 
 ```pion before
 pub fn run_steps() -> Int {
@@ -1245,7 +1273,9 @@ pub fn run_steps() -> Int {
 
 ### L_REDUNDANT_DISCARD
 
-A `let _ = <call>` or `<expr> |> ignore` statement explicitly discards a value that an expression statement already drops: only must-check values must be discarded explicitly (`Result`, required by `E_UNHANDLED_RESULT`, and `Channel::send`, required by `L_IGNORED_MUST_CHECK`). `pionc lint --fix` deletes the `let _ = ` prefix or the ` |> ignore` suffix. `let _ = <ident>` / `<ident> |> ignore`, annotated `let _ : T = ...` (static type assertions), must-check values (`Result`, `Channel::send`), values whose type is unknown or diverging, dead values `L_UNUSED_RESULT` would report as bare statements (a pure call such as `let _ = xs.length()` keeps its discard), initializers that do not start with a plain name (literals, `(...)`, `if`, `match`, blocks), a locally bound `ignore` (including `if x is Some(ignore)`), and tail statements of blocks other than loop and `test` bodies (including `-> Unit` fn bodies, whose tail is checked against `Unit`) are never reported.
+A `let _ = <call>` or `<expr> |> ignore` explicitly discards a non-must-check value that a bare statement already drops.
+
+Only must-check values must be discarded explicitly (`Result`, required by `E_UNHANDLED_RESULT`, and `Channel::send`, required by `L_IGNORED_MUST_CHECK`). `pionc lint --fix` deletes the `let _ = ` prefix or the ` |> ignore` suffix. `let _ = <ident>` / `<ident> |> ignore`, annotated `let _ : T = ...` (static type assertions), must-check values (`Result`, `Channel::send`), values whose type is unknown or diverging, dead values `L_UNUSED_RESULT` would report as bare statements (a pure call such as `let _ = xs.length()` keeps its discard), initializers that do not start with a plain name (literals, `(...)`, `if`, `match`, blocks), a locally bound `ignore` (including `if x is Some(ignore)`), and tail statements of blocks other than loop and `test` bodies (including `-> Unit` fn bodies, whose tail is checked against `Unit`) are never reported.
 
 ```pion before
 fn tick(log : Array[Int], n : Int) -> Int {
@@ -1275,7 +1305,9 @@ pub fn run(log : Array[Int], n : Int) -> Int {
 
 ### L_MUTEX_LOCK_UNBALANCED
 
-A bare `m.lock()` (allowed on `Mutex[T]` when `T` is `Send`; non-`Send` payloads are rejected at typecheck with `E_NOT_SEND`) is not matched by `m.unlock()` / `m.unlock(v)` on every path: a `return`, `?`, `continue` or the end of the body is reached while the lock is held, `m` is locked again while already held on that path (including through `m.with_lock(...)` / `m.update(...)` or inside their callback — `Mutex` is not reentrant, so this deadlocks), or `m.unlock()` / `m.unlock(v)` is called without holding `m` via a bare `m.lock()` (including inside `m.with_lock(...)` / `m.update(...)`). Prefer `m.with_lock(fn(v) { ... })` or `m.update(fn(v) { ... })`, which release the lock on every path.
+A bare `m.lock()` is not matched by `m.unlock()` / `m.unlock(v)` on every path, is re-locked while held, or is unlocked without holding `m`.
+
+Bare `m.lock()` is allowed on `Mutex[T]` when `T` is `Send` (non-`Send` payloads are rejected at typecheck with `E_NOT_SEND`). This lint triggers when a `return`, `?`, `continue` or the end of the body is reached while the lock is held, when `m` is locked again while already held on that path (including through `m.with_lock(...)` / `m.update(...)` or inside their callback — `Mutex` is not reentrant, so this deadlocks), or when `m.unlock()` / `m.unlock(v)` is called without holding `m` via a bare `m.lock()` (including inside `m.with_lock(...)` / `m.update(...)`). Prefer `m.with_lock(fn(v) { ... })` or `m.update(fn(v) { ... })`, which release the lock on every path.
 
 ```pion before
 pub fn peek_nonzero(m : Mutex[Int]) -> Int {
@@ -1365,7 +1397,9 @@ pub fn adopt(sp : Strong[Parent]) -> Int {
 
 ### L_IGNORED_MUST_CHECK
 
-An expression statement drops a must-check value: the `Bool` of `Channel::send` (`false` means the channel was closed and the value was never delivered) or a `Result` in a position the checker's `E_UNHANDLED_RESULT` does not cover. Check it, or discard it explicitly with `let _ = ...` / `... |> ignore` when the outcome really does not matter. The same predicate exempts those explicit discards from `L_REDUNDANT_DISCARD`, so the two rules never disagree on one statement.
+An expression statement drops a must-check value (`Channel::send`'s `Bool` or an uncovered `Result`).
+
+`Channel::send` returns `false` when the channel was closed and the value was never delivered, and some `Result` positions are not covered by the checker's `E_UNHANDLED_RESULT`. Check it, or discard it explicitly with `let _ = ...` / `... |> ignore` when the outcome really does not matter. The same predicate exempts those explicit discards from `L_REDUNDANT_DISCARD`, so the two rules never disagree on one statement.
 
 ```pion before
 pub fn produce(ch : Channel[Int], n : Int) -> Unit {
@@ -1416,7 +1450,9 @@ pub fn consume(xs : Array[Int]) -> Unit {
 
 ### L_UNUSED_RESULT
 
-An expression statement, or a tail whose value is dropped, computes a value and has no other effect, so the statement does nothing: the value is not `Unit`, `Never` or must-check, and evaluating it is observationally pure (literals, locals, field reads, operators other than `/` and `%`, struct / array / variant literals, read-only built-in methods such as `length` or `copy`, and calls of functions that write nothing but objects they create themselves). The usual cause is a value-semantics builder whose result was meant to be kept: `cmd.with_about("x")` returns a new `Cmd` and leaves `cmd` unchanged. Assign the value, or discard it explicitly with `let _ = ...` when the statement is really meant to do nothing. Setters that write their receiver, `xs.pop()`, calls with IO or that may panic, and indexing (a bounds check) are never reported. There is no automatic fix: inserting `let _ = ` would hide the bug.
+An expression statement or dropped tail computes a pure value with no side effect, so the statement does nothing.
+
+The value is not `Unit`, `Never` or must-check, and evaluating it is observationally pure (literals, locals, field reads, operators other than `/` and `%`, struct / array / variant literals, read-only built-in methods such as `length` or `copy`, and calls of functions that write nothing but objects they create themselves). The usual cause is a value-semantics builder whose result was meant to be kept: `cmd.with_about("x")` returns a new `Cmd` and leaves `cmd` unchanged. Assign the value, or discard it explicitly with `let _ = ...` when the statement is really meant to do nothing. Setters that write their receiver, `xs.pop()`, calls with IO or that may panic, and indexing (a bounds check) are never reported. There is no automatic fix: inserting `let _ = ` would hide the bug.
 
 ```pion before
 struct Cmd {
@@ -1468,7 +1504,9 @@ pub fn count(m : Map[String, Int]) -> Int {
 
 ### L_BUILTIN_METHOD_SHADOW
 
-A `trait` implementation for a built-in type (`Int`, `Float`, `Double`, `String`, `Bytes`, etc.) defines a method whose name collides with a built-in method on that type (such as `min`, `max`, `clamp`, `compare`, `abs`, `to_string`, or `length`). Because built-in methods always take precedence on direct calls (`x.compare(y)`) while generic `[T : Trait]` calls dispatch to the trait `impl`, the two call forms can silently diverge or fail with unexpected arity/type errors. Pure single-expression forwarding impls (`self.<m>(params...)` in parameter order, or `self` for `String::to_string`) are exempt. Rename non-forwarding trait methods to avoid colliding with the built-in method name.
+A `trait` implementation for a built-in type defines a method whose name collides with a built-in method on that type.
+
+Applies to built-in types (`Int`, `Float`, `Double`, `String`, `Bytes`, etc.) and built-in method names such as `min`, `max`, `clamp`, `compare`, `abs`, `to_string`, or `length`. Because built-in methods always take precedence on direct calls (`x.compare(y)`) while generic `[T : Trait]` calls dispatch to the trait `impl`, the two call forms can silently diverge or fail with unexpected arity/type errors. Pure single-expression forwarding impls (`self.<m>(params...)` in parameter order, or `self` for `String::to_string`) are exempt. Rename non-forwarding trait methods to avoid colliding with the built-in method name.
 
 ```pion before
 trait CustomOrd {
