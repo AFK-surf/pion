@@ -7,6 +7,7 @@ import PionProofs.CodecProofs
 import PionProofs.AlgosProofs
 import PionProofs.CapTableProofs
 import PionProofs.QbeTvProofs
+import PionProofs.QbeTvLoadProofs
 import PionProofs.QbeArm64SlotPairs
 import PionProofs.Pr2Checks
 import PionProofs.QbeCodegenOpts
@@ -523,6 +524,7 @@ import PionProofs.BorrowCertProofs
 #print axioms PionProofs.QbeTvP.tgt_start
 #print axioms PionProofs.QbeTvP.verify_cert_sound
 #print axioms PionProofs.QbeTvP.validate_fn_sound
+#print axioms PionProofs.QbeTvLoad.validate_load_fn_sound
 #print axioms PionQbeArm64SlotPairs.adjacent_store
 #print axioms PionQbeArm64SlotPairs.storePair_frame
 #print axioms PionQbeArm64SlotPairs.adjacent_load

@@ -2152,4 +2152,40 @@ theorem indep_extends {vg G : ValGraph} (hp : vg_extends vg G) {blk : Std.I32} {
   rw [evalSym_extends hp env' j hj, evalSym_extends hp env j hj]
   exact h env env' ha
 
+/-! ## Byte-level little-endian memory coherence for `WorldOracle` -/
+
+/-- Width in bytes of a memory access (`width_bytes`). -/
+def widthBytes : MemWidth → Nat
+  | .B1 => 1
+  | .B2 => 2
+  | .B4 => 4
+  | .B8 => 8
+
+/-- Byte `j` (0 = least significant) of a 64-bit word. -/
+def byteAt (v : BitVec 64) (j : Nat) : BitVec 8 :=
+  (v >>> (8 * j)).setWidth 8
+
+/-- Sign-fill byte: `0xFF` when bit 7 of `b` is set, else `0x00`. -/
+def signFill (b : BitVec 8) : BitVec 8 :=
+  if b.msb then 0xFF#8 else 0x00#8
+
+/-- Little-endian byte-level memory coherence for a `WorldOracle W`.
+There exists a byte-addressed memory view `readByte : W → BitVec 64 → Option (BitVec 8)`
+such that:
+- every succeeding `o.load w wd sg addr = some v` reads the `widthBytes wd` consecutive
+  little-endian bytes at `addr + 0, ..., addr + widthBytes wd - 1`, zero- or sign-extended
+  to 64 bits;
+- every succeeding `o.store w wd val addr = some w'` writes the low `widthBytes wd`
+  little-endian bytes of `val` to `addr + 0, ..., addr + widthBytes wd - 1` and leaves
+  every other byte address `p` (`(p - addr).toNat ≥ widthBytes wd`) unchanged. -/
+def MemCoherentOracle {W : Type} (o : WorldOracle W) : Prop :=
+  ∃ readByte : W → BitVec 64 → Option (BitVec 8),
+    (∀ w wd sg addr v, o.load w wd sg addr = some v →
+      (∀ j, j < widthBytes wd → readByte w (addr + BitVec.ofNat 64 j) = some (byteAt v j)) ∧
+      (∀ j, widthBytes wd ≤ j → j < 8 →
+        byteAt v j = if sg then signFill (byteAt v (widthBytes wd - 1)) else 0#8)) ∧
+    (∀ w wd val addr w', o.store w wd val addr = some w' →
+      (∀ j, j < widthBytes wd → readByte w' (addr + BitVec.ofNat 64 j) = some (byteAt val j)) ∧
+      (∀ p, widthBytes wd ≤ (p - addr).toNat → readByte w' p = readByte w p))
+
 end PionProofs.QbeTvP

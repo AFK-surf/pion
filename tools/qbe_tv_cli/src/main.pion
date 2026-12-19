@@ -68,16 +68,79 @@ pub fn run_pair(
   t0 : Int,
   t1 : Int,
 ) -> PairResult {
+  run_pair_mode(world, sl, s0, s1, tl, t0, t1, false)
+}
+
+fn count_phis(f : tv::Func) -> Int {
+  let mut n = 0
+  for b in f.blocks {
+    n = n + b.phis.length()
+  }
+  n
+}
+
+fn count_loads(f : tv::Func) -> Int {
+  let mut n = 0
+  for b in f.blocks {
+    for i in b.insts {
+      match i {
+        .Load(_, _, _, _, _) => n = n + 1
+        _ => ()
+      }
+    }
+  }
+  n
+}
+
+///| `load` selects the load-elimination checker (`tv::validate_load_fn`,
+///| `After SSA construction` -> `After load elimination`): the source keeps
+///| as temporaries exactly the names it uses, every name only the target
+///| uses is target-only.
+pub fn run_pair_mode(
+  world : World,
+  sl : Array[String],
+  s0 : Int,
+  s1 : Int,
+  tl : Array[String],
+  t0 : Int,
+  t1 : Int,
+  load : Bool,
+) -> PairResult {
   let nm = names_new()
   let ps = match parse_fn(nm, sl, s0, s1) {
     Ok(p) => p
     Err(e) =>
     return PairResult::{ status: if is_unsupported(e) { 1 } else { 2 }, msg: "source: " + e }
   }
+  let nsrc = nm.temp_names.length()
   let pt = match parse_fn(nm, tl, t0, t1) {
     Ok(p) => p
     Err(e) =>
     return PairResult::{ status: if is_unsupported(e) { 1 } else { 2 }, msg: "target: " + e }
+  }
+  if load {
+    let src = tv::Func::{ nparams: ps.func.nparams, ntemps: nsrc, blocks: ps.func.blocks }
+    let tgt = finish(nm, pt.func)
+    // `load.c` inserts phis (and loads in their predecessors) when it
+    // forwards across a join: outside the checker, counted as skipped.
+    if count_phis(tgt) > count_phis(src) || count_loads(tgt) > count_loads(src) {
+      return PairResult::{ status: 1, msg: "phi insertion across a join (outside the load checker)" }
+    }
+    if tv::validate_load_fn(src, tgt) {
+      return PairResult::{ status: 0, msg: "ok" }
+    }
+    let c = tv::load_fail_code(src, tgt)
+    let msg = if c == 1 {
+      "malformed source"
+    } else if c == 2 {
+      "block counts differ"
+    } else if c < 65536 {
+      let r = c % 8
+      (if r == 3 { "terminators" } else { "phis" }) + " differ (block " + (c / 8).to_string() + ")"
+    } else {
+      "load forwarding not proved (block " + (c / 65536 / 8).to_string() + ", target instruction " + (c % 65536).to_string() + ")"
+    }
+    return PairResult::{ status: 2, msg: msg }
   }
   let src = finish(nm, ps.func)
   let tgt = finish(nm, pt.func)
@@ -234,11 +297,20 @@ fn run_trace(world : World, path : String, ty : Tally) -> Bool {
       worst = 1
       detail = "load->coalesce: skipped (slot coalescing killed or fused slots); "
     }
+    // `-d N`: the window starts at `After SSA construction` (`load.c`).
+    let sa = find_snap(snaps, f, "> After SSA construction:")
+    if sa >= 0 {
+      let r0 = run_pair_mode(world, lines, snaps[sa].start, snaps[sa].end, lines, snaps[le].start, snaps[le].end, true)
+      if r0.status > worst {
+        worst = r0.status
+      }
+      detail = detail + "ssa->load: " + r0.msg + "; "
+    }
     let r = run_pair(world, lines, snaps[src].start, snaps[src].end, lines, snaps[gc].start, snaps[gc].end)
     if r.status > worst {
       worst = r.status
     }
-    detail = detail + "->gcm: " + r.msg
+    detail = detail + "load->gcm: " + r.msg
     let rf = find_snap(snaps, f, "> After rotate fusion:")
     if rf >= 0 {
       // `main.c`: counted loops may be expanded (then GVN / GCM run again)
@@ -283,7 +355,7 @@ fn ssa_functions(lines : Array[String]) -> Array[Snap] {
   out
 }
 
-fn run_pairs(world : World, before : String, after : String, ty : Tally) -> Bool {
+fn run_pairs(world : World, before : String, after : String, ty : Tally, load : Bool) -> Bool {
   let bt = match fs_read(world, before) {
     Ok(t) => t
     Err(e) => {
@@ -315,25 +387,28 @@ fn run_pairs(world : World, before : String, after : String, ty : Tally) -> Bool
       report(world, ty, f.fname, 2, "missing in " + after)
       continue
     }
-    let r = run_pair(world, bl, f.start, f.end, al, af[j].start, af[j].end)
+    let r = run_pair_mode(world, bl, f.start, f.end, al, af[j].start, af[j].end, load)
     report(world, ty, f.fname, r.status, if r.status == 0 { "" } else { r.msg })
   }
   true
 }
 
 fn usage(world : World) -> Int {
-  io_eprintln(world, "usage: qbe-tv --trace <qbe -d MGK dump> [--strict]\n       qbe-tv --pair <before.ssa> <after.ssa> [--strict]")
+  io_eprintln(world, "usage: qbe-tv --trace <qbe -d NMGK dump> [--strict]\n       qbe-tv --pair <before.ssa> <after.ssa> [--strict] [--load]")
   64
 }
 
 pub fn main(world : World) -> Int {
   let args = world_args(world)
   let mut strict = false
+  let mut load = false
   let mut pos : Array[String] = []
   let mut i = 1
   while i < args.length() {
     if args[i] == "--strict" {
       strict = true
+    } else if args[i] == "--load" {
+      load = true
     } else {
       pos.push(args[i])
     }
@@ -346,7 +421,7 @@ pub fn main(world : World) -> Int {
   let ok = if pos[0] == "--trace" && pos.length() == 2 {
     run_trace(world, pos[1], ty)
   } else if pos[0] == "--pair" && pos.length() == 3 {
-    run_pairs(world, pos[1], pos[2], ty)
+    run_pairs(world, pos[1], pos[2], ty, load)
   } else {
     return usage(world)
   }

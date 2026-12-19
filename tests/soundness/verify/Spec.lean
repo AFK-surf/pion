@@ -87,4 +87,12 @@ theorem sign_cases (x : Std.I32) :
     · have h2' : ¬ x.val < 0 := by simpa using h2
       simp [h1, h2, h1', h2']
 
+/-- byte-forwarding contract (B10): extracting byte 1 of a 32-bit word masks the upper bytes. -/
+theorem forward_b10_spec (v : Std.U64) :
+    forward_b10 v = ok (Pion.U64.band ⟨(Pion.U64.band v 4294967295#u64).bv >>> 8⟩ 255#u64) := by
+  unfold forward_b10 Pion.U64.shr
+  have h2 : (8#u64 : Std.U64).val = 8 := by decide
+  rw [h2]
+  simp [-Pion.U64.band]
+
 end SoundSpec
