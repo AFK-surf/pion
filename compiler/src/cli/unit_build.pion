@@ -2676,6 +2676,7 @@ fn drv_finish_unit_usigs(
   new_keys : Array[String],
   new_sizes : Array[Int64],
 ) -> Unit {
+  let recorded : Array[String] = []
   let mut j = 0
   while j < usig_todo.length() {
     let (ui, digest) = usig_todo[j]
@@ -2692,9 +2693,12 @@ fn drv_finish_unit_usigs(
       let usig_key = "usig:" + usig_base
       drv_cas_pin_add(pin, usig_key)
       new_keys.push(usig_key)
-      new_sizes.push(drv_cas_key_disk_bytes(world, cache_dir, usig_key))
+      recorded.push(usig_key)
     }
     j = j + 1
+  }
+  for size in drv_cas_keys_disk_bytes_batch(world, cache_dir, recorded) {
+    new_sizes.push(size)
   }
 }
 
@@ -6156,6 +6160,10 @@ fn drv_build_targets_with_pin_pools(
       }
     }
 
+    let man_keys : Array[String] = []
+    let man_tmps : Array[String] = []
+    let man_paths : Array[String] = []
+    let side_sizes : Array[Int64] = []
     let mut rmi = 0
     while rmi < miss_indices.length() {
       let idx = miss_indices[rmi]
@@ -6177,27 +6185,37 @@ fn drv_build_targets_with_pin_pools(
       }
       unit_objs[idx] = objs
       unit_chunk_keys[idx] = keys
-      if !has_priv && drv_cas_pin_flush(world, pin) {
-        let man = match drv_write_unit_manifest(world, cache_dir, pin, ukey, keys, unit_sha_memo, unit_osha_updated) {
+      if !has_priv && pin.lock_handle >= 0L {
+        let (tmp, man, _) = match drv_prepare_unit_manifest_tmp(world, cache_dir, ukey, keys, unit_sha_memo, unit_osha_updated) {
           Err(e) => {
+            drv_remove_temp_files(world, man_tmps)
             drv_cas_pin_close(world, pin)
             return Err(e)
           }
-          Ok(p) => p
+          Ok(v) => v
         }
-        if man != "" {
-          let sz_m = fs_size(world, man)
-          let sz_s = if keep_unit_ssa { fs_size(world, unit_ssa_paths[idx]) } else { 0L }
-          let sz_y = if emit_syms { fs_size(world, cache_dir + "/ssa/" + ukey + ".syms") } else { 0L }
-          unit_new_keys.push(ukey)
-          unit_new_sizes.push(
-            (if sz_m > 0L { sz_m } else { 0L }) +
-            (if sz_s > 0L { sz_s } else { 0L }) +
-            (if sz_y > 0L { sz_y } else { 0L }),
-          )
-        }
+        let sz_s = if keep_unit_ssa { fs_size(world, unit_ssa_paths[idx]) } else { 0L }
+        let sz_y = if emit_syms { fs_size(world, cache_dir + "/ssa/" + ukey + ".syms") } else { 0L }
+        man_keys.push(ukey)
+        man_tmps.push(tmp)
+        man_paths.push(man)
+        side_sizes.push((if sz_s > 0L { sz_s } else { 0L }) + (if sz_y > 0L { sz_y } else { 0L }))
       }
       rmi = rmi + 1
+    }
+    let man_sizes : Array[Int64] = []
+    let published = drv_cas_publish_files_pinned_batch(world, cache_dir, pin, man_keys, man_tmps, man_paths, out_sizes=man_sizes)
+    let mut mi = 0
+    while mi < published.length() {
+      if published[mi] < 0 {
+        drv_cas_pin_close(world, pin)
+        return Err("failed to publish CAS unit manifest: " + man_paths[mi])
+      }
+      if published[mi] == 1 {
+        unit_new_keys.push(man_keys[mi])
+        unit_new_sizes.push(man_sizes[mi] + side_sizes[mi])
+      }
+      mi = mi + 1
     }
     // Chunk objects (new or reused by this run) under their own keys.
     let seen_chunk : Map[String, Bool] = Map::new()
@@ -6212,17 +6230,20 @@ fn drv_build_targets_with_pin_pools(
           unit_osha.push(pend)
         }
       }
+      let chunk_keys_batch : Array[String] = []
       let mut nc = 0
       while nc < new_chunk_keys.length() {
         let ck = new_chunk_keys[nc]
         let co = cache_dir + "/obj/" + ck + ".o"
         if !seen_chunk.contains(ck) && !unit_priv_objs.contains(co) {
           seen_chunk.set(ck, true)
-          let sz = drv_cas_key_disk_bytes(world, cache_dir, ck)
+          chunk_keys_batch.push(ck)
           unit_new_keys.push(ck)
-          unit_new_sizes.push(if sz > 0L { sz } else { 0L })
         }
         nc = nc + 1
+      }
+      for size in drv_cas_keys_disk_bytes_batch(world, cache_dir, chunk_keys_batch) {
+        unit_new_sizes.push(size)
       }
     }
     if (unit_new_keys.length() > 0 || unit_osha.length() > 0) && pin.lock_handle >= 0L {

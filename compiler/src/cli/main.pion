@@ -2875,6 +2875,8 @@ extern "C" fn c_cli_cas_unlink_in_bucket_nofollow(cache_dir : Ptr, bucket : Ptr,
 
 extern "C" fn c_cli_cas_unlink_regular_if_old(cache_dir : Ptr, bucket : Ptr, name : Ptr, now_ms : Int64, grace_ms : Int64) -> Int64 = "pion_cli_cas_unlink_regular_if_old"
 
+extern "C" fn c_cli_cas_bucket_sizes_nofollow(cache_dir : Ptr, bucket : Ptr, names_nl : Ptr) -> Ptr = "pion_cli_cas_bucket_sizes_nofollow"
+
 extern "C" fn c_cli_cas_file_size_nofollow(cache_dir : Ptr, bucket : Ptr, name : Ptr) -> Int64 = "pion_cli_cas_file_size_nofollow"
 
 extern "C" fn c_cli_cas_dir_stats_nofollow(root_dir : Ptr, subdir : Ptr) -> Ptr = "pion_cli_cas_dir_stats_nofollow"
@@ -3079,24 +3081,59 @@ fn drv_cas_key_files(ek : String) -> Array[(String, String)] {
 }
 
 ///|
-/// Sums the actual on-disk regular-file sizes (dirfd/handle-bound no-follow)
-/// of all CAS artifacts belonging to one index key `ek` using `drv_cas_key_files`.
-fn drv_cas_key_disk_bytes(_world : World, cache_dir : String, ek : String) -> Int64 {
-  let files = drv_cas_key_files(ek)
-  let c = cache_dir
-  let mut total = 0L
-  let mut i = 0
-  while i < files.length() {
-    let (bucket, rel) = files[i]
-    let bk = bucket
-    let rn = rel
-    let sz = c_cli_cas_file_size_nofollow(drv_cpath(c), drv_cpath(bk), drv_cpath(rn))
-    if sz > 0L {
-      total = total + sz
+struct DrvCasSizeBucket {
+  bucket : String
+  names : StringBuilder
+  owners : Array[Int]
+}
+
+///|
+/// One no-follow directory open per bucket. Safe CAS names cannot contain
+/// newlines. Keep the input slot for each row, including duplicate keys.
+fn drv_cas_keys_disk_bytes_batch(_world : World, cache_dir : String, keys : Array[String]) -> Array[Int64] {
+  let totals : Array[Int64] = []
+  let groups : Array[DrvCasSizeBucket] = []
+  let by_bucket : Map[String, DrvCasSizeBucket] = Map::new()
+  for key in keys {
+    let i = totals.length()
+    totals.push(0L)
+    for file in drv_cas_key_files(key) {
+      let (bucket, name) = file
+      let group = match by_bucket.get(bucket) {
+        Some(g) => g
+        None => {
+          let g = DrvCasSizeBucket::{ bucket: bucket, names: StringBuilder(), owners: [] }
+          groups.push(g)
+          by_bucket.set(bucket, g)
+          g
+        }
+      }
+      group.names.write_string(name)
+      group.names.write_char('\n')
+      group.owners.push(i)
     }
-    i = i + 1
   }
-  total
+  for group in groups {
+    let bucket = group.bucket
+    let names = group.names.to_string()
+    let ptr = c_cli_cas_bucket_sizes_nofollow(drv_cpath(cache_dir), drv_cpath(bucket), drv_cpath(names))
+    if !ptr_is_null(ptr) {
+      let rows = cstr_to_str(ptr)
+      ptr_free(ptr)
+      let mut j = 0
+      for row in drv_split_lines(rows) {
+        let i = group.owners[j]
+        totals[i] = totals[i] + drv_parse_pos_int64(row, 0L)
+        j = j + 1
+      }
+    }
+  }
+  totals
+}
+
+///|
+fn drv_cas_key_disk_bytes(world : World, cache_dir : String, ek : String) -> Int64 {
+  drv_cas_keys_disk_bytes_batch(world, cache_dir, [ek])[0]
 }
 
 ///|
@@ -5329,15 +5366,14 @@ fn drv_is_plausible_cached_obj(world : World, path : String) -> Bool {
 }
 
 ///|
-fn drv_write_unit_manifest(
+fn drv_prepare_unit_manifest_tmp(
   world : World,
   cache_dir : String,
-  pin : DrvCasPinSession,
   unit_key : String,
   keys : Array[String],
   sha_memo : Map[String, String],
   osha_updated_keys : Array[String],
-) -> Result[String, String] {
+) -> Result[(String, String, Int64), String] {
   if keys.length() == 0 {
     return Err("empty chunk key list for CAS unit manifest: " + unit_key)
   }
@@ -5378,6 +5414,23 @@ fn drv_write_unit_manifest(
       return Err("failed to write CAS unit manifest: " + man)
     }
     Ok(_) => ()
+  }
+  Ok((man_tmp, man, full.length().to_int64()))
+}
+
+///|
+fn drv_write_unit_manifest(
+  world : World,
+  cache_dir : String,
+  pin : DrvCasPinSession,
+  unit_key : String,
+  keys : Array[String],
+  sha_memo : Map[String, String],
+  osha_updated_keys : Array[String],
+) -> Result[String, String] {
+  let (man_tmp, man, _) = match drv_prepare_unit_manifest_tmp(world, cache_dir, unit_key, keys, sha_memo, osha_updated_keys) {
+    Err(e) => return Err(e)
+    Ok(v) => v
   }
   let pub_st = drv_cas_publish_file_pinned_status(
     world,
@@ -7143,6 +7196,81 @@ fn drv_cas_effective_exec_pin(pin : DrvCasPinSession) -> DrvCasPinSession {
 }
 
 ///|
+fn drv_cas_lock_for_publish(world : World, cache_dir : String, pin : DrvCasPinSession, keys : Array[String]) -> Int64 {
+  if pin.lock_handle < 0L {
+    return -1L
+  }
+  let mut ki = 0
+  while ki < keys.length() {
+    drv_cas_pin_add(pin, keys[ki])
+    ki = ki + 1
+  }
+  if !drv_cas_pin_flush(world, pin) {
+    return -1L
+  }
+  drv_cas_index_lock(world, cache_dir)
+}
+
+///|
+/// Return the verified destination size, including when a peer won the race.
+fn drv_cas_publish_locked(world : World, src_tmp : String, dst_cas : String) -> Int64 {
+  if drv_lstat_regular_size(world, src_tmp) is None {
+    return -1L
+  }
+  let renamed = fs_rename(world, src_tmp, dst_cas)
+  match drv_lstat_regular_size(world, dst_cas) {
+    None => -1L
+    Some(size) => {
+      if !renamed {
+        let _ = fs_remove(world, src_tmp)
+      }
+      size
+    }
+  }
+}
+
+///|
+/// Takes ownership of all staged manifests. Stop on the first failed rename;
+/// zeros denote skipped entries, including when the pin or lock is unavailable.
+fn drv_cas_publish_files_pinned_batch(
+  world : World,
+  cache_dir : String,
+  pin : DrvCasPinSession,
+  keys : Array[String],
+  src_tmps : Array[String],
+  dst_cass : Array[String],
+  out_sizes~ : Array[Int64] = [],
+) -> Array[Int] {
+  let statuses : Array[Int] = []
+  if keys.length() == 0 {
+    return statuses
+  }
+  while statuses.length() < keys.length() {
+    statuses.push(0)
+  }
+  let lk = drv_cas_lock_for_publish(world, cache_dir, pin, keys)
+  let mut i = 0
+  if lk >= 0L {
+    while i < keys.length() {
+      let size = drv_cas_publish_locked(world, src_tmps[i], dst_cass[i])
+      if size < 0L {
+        statuses[i] = -1
+        break
+      }
+      statuses[i] = 1
+      out_sizes.push(size)
+      i = i + 1
+    }
+    c_fs_unlock(lk)
+  }
+  while i < src_tmps.length() {
+    let _ = fs_remove(world, src_tmps[i])
+    i = i + 1
+  }
+  statuses
+}
+
+///|
 /// Strict locked CAS publication returning a 3-state status:
 /// - `1`: pinned, flushed, locked, verified non-empty, and published at `dst_cas`
 /// - `0`: pinning or `index.tsv.lock` unavailable (`src_tmp` left intact)
@@ -7156,41 +7284,13 @@ fn drv_cas_publish_file_pinned_status(
   src_tmp : String,
   dst_cas : String,
 ) -> Int {
-  if pin.lock_handle < 0L {
-    return 0
-  }
-  let mut ki = 0
-  while ki < keys.length() {
-    drv_cas_pin_add(pin, keys[ki])
-    ki = ki + 1
-  }
-  if !drv_cas_pin_flush(world, pin) {
-    return 0
-  }
-  let lk = drv_cas_index_lock(world, cache_dir)
+  let lk = drv_cas_lock_for_publish(world, cache_dir, pin, keys)
   if lk < 0L {
     return 0
   }
-  let ok = match drv_lstat_regular_size(world, src_tmp) {
-    None => false
-    Some(_) =>
-      if fs_rename(world, src_tmp, dst_cas) {
-        match drv_lstat_regular_size(world, dst_cas) {
-          Some(_) => true
-          None => false
-        }
-      } else {
-        match drv_lstat_regular_size(world, dst_cas) {
-          Some(_) => {
-            let _ = fs_remove(world, src_tmp)
-            true
-          }
-          None => false
-        }
-      }
-  }
+  let size = drv_cas_publish_locked(world, src_tmp, dst_cas)
   c_fs_unlock(lk)
-  if ok { 1 } else { -1 }
+  if size > 0L { 1 } else { -1 }
 }
 
 ///|

@@ -6451,6 +6451,28 @@ static void test_fs_mkdir_excl_status(void) {
     assert(pion_fs_mkdir_excl_status(file) == 1);
     assert(pion_fs_mkdir_excl_status(orphan) == -1); /* missing parent */
     assert(pion_fs_lstat_kind(orphan) == 0);
+    char *sizes = pion_cli_cas_bucket_sizes_nofollow(base, "missing", "");
+    assert(sizes && !*sizes);
+    free(sizes);
+    assert(!pion_cli_cas_bucket_sizes_nofollow(base, "missing", "file"));
+    char item[740];
+    snprintf(item, sizeof(item), "%s/item", sub);
+    f = fopen(item, "wb");
+    assert(f && fwrite("abc", 1, 3, f) == 3);
+    fclose(f);
+    sizes = pion_cli_cas_bucket_sizes_nofollow(base, "sub", "item\n\n..\n../file\nmissing\nitem");
+    assert(sizes && !strcmp(sizes, "3\n-1\n-1\n-1\n-1\n3\n"));
+    free(sizes);
+#ifndef _WIN32
+    char alias[740];
+    snprintf(alias, sizeof(alias), "%s/alias", sub);
+    assert(symlink("item", alias) == 0);
+    sizes = pion_cli_cas_bucket_sizes_nofollow(base, "sub", "alias\nitem\n");
+    assert(sizes && !strcmp(sizes, "-1\n3\n"));
+    free(sizes);
+    assert(unlink(alias) == 0);
+#endif
+    assert(remove(item) == 0);
 #ifndef _WIN32
     char ro[700], ro_child[700];
     snprintf(ro, sizeof(ro), "%s/ro", base);
