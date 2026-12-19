@@ -3235,6 +3235,10 @@ static void test_str_to_double(void) {
         { 18014398509481984.0, "1.8014398509481984e+16" },
         { 5e-324, "5e-324" },
         { 2.2250738585072014e-308, "2.2250738585072014e-308" },
+        { NAN, "nan" },
+        { -0.000012345678901234567, "-0.000012345678901234568" },
+        { -1.2345678901234567e-308, "-1.2345678901234567e-308" },
+        { -1.7976931348623157e+308, "-1.7976931348623157e+308" },
         { 1.7976931348623157e+308, "1.7976931348623157e+308" },
     };
     void *sb = pion_strbuf_new(64);
@@ -3248,11 +3252,15 @@ static void test_str_to_double(void) {
         assert(strcmp(((PionString *)s2)->data, fmt_cases[i].want) == 0);
         pion_rc_dec(s2);
     }
-    {
-        void *snan = pion_double_to_str(NAN);
-        assert(strcmp(((PionString *)snan)->data, "nan") == 0);
-        pion_rc_dec(snan);
+#if defined(__SIZEOF_INT128__)
+    /* Exercise quotient boundaries, including s values outside the range
+     * reachable from a binary64 significand. */
+    const uint64_t cases[] = {10, 19, 20, 99999999999999999ULL, UINT64_MAX};
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        uint64_t s = cases[i];
+        assert((uint64_t)(((__uint128_t)s * 0xcccccccccccccccdULL) >> 67) == s / 10);
     }
+#endif
     pion_rc_dec(sb);
 
     /* 100,000 pseudo-random finite IEEE-754 bit patterns: exact bit round-trip

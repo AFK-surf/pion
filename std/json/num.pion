@@ -29,15 +29,14 @@ fn num_scan_new() -> NumScan {
   NumScan::{ err: "", end: 0, neg: false, is_int: false, mag: 0UL, mag_overflow: false, digits: 0, dot: -1, mend: 0, exp: 0L }
 }
 
-fn num_fail(ns : NumScan, err : String, end : Int) -> NumScan {
+fn num_fail(ns : NumScan, err : String, end : Int) -> Unit {
   ns.err = err
   ns.end = end
   ns.is_int = false
-  ns
 }
 
 fn num_is_digit(c : Int) -> Bool {
-  c >= 48 && c <= 57
+  (c - 48).to_uint() <= 9U
 }
 
 fn num_code(src : String, i : Int, n : Int) -> Int {
@@ -54,7 +53,7 @@ fn num_code(src : String, i : Int, n : Int) -> Int {
 /// (the digits as written, without the point) until the value would pass
 /// `2^53`, where `mag_overflow` is set instead (that only happens with a
 /// fraction, so `is_int` numbers keep their exact `UInt64` magnitude).
-fn num_scan(ns : NumScan, src : String, start : Int) -> NumScan {
+fn num_scan(ns : NumScan, src : String, start : Int) -> Unit {
   let n = src.length()
   let mut i = start
   let mut c = num_code(src, i, n)
@@ -77,63 +76,68 @@ fn num_scan(ns : NumScan, src : String, start : Int) -> NumScan {
       return num_fail(ns, "leading zero in number", i)
     }
   } else {
-    // The first 19 digits always fit in a UInt64: no overflow check.
-    let fast_lim = if n - i > 19 { i + 19 } else { n }
+    // The first digit is already loaded. Another 18 always fit in UInt64.
+    mag = (c - 48).to_int64().to_uint64()
+    i = i + 1
+    let fast_lim = if n - i > 18 { i + 18 } else { n }
     while i < fast_lim {
-      let d = src.code_unit_at(i) - 48
-      if d < 0 || d > 9 {
+      c = src.code_unit_at(i)
+      let d = c - 48
+      if d.to_uint() > 9U {
         break
       }
       mag = mag * 10UL + d.to_int64().to_uint64()
       i = i + 1
     }
-    c = num_code(src, i, n)
-    while num_is_digit(c) {
-      let d = (c - 48).to_int64().to_uint64()
-      if mag > 1844674407370955161UL || (mag == 1844674407370955161UL && d > 5UL) {
-        // 1844674407370955161 * 10 + 5 is the largest value that still fits.
-        ovf = true
-      } else if !ovf {
-        mag = mag * 10UL + d
-      }
-      i = i + 1
+    if i == fast_lim {
       c = num_code(src, i, n)
+      while num_is_digit(c) {
+        let d = (c - 48).to_int64().to_uint64()
+        if mag > 1844674407370955161UL || (mag == 1844674407370955161UL && d > 5UL) {
+          ovf = true
+        } else if !ovf {
+          mag = mag * 10UL + d
+        }
+        i = i + 1
+        c = num_code(src, i, n)
+      }
     }
   }
-  // Reuse the terminating byte: plain integers need no further reads.
   let dot = i
   if c == 46 {
     i = i + 1
-    c = num_code(src, i, n)
-    if !num_is_digit(c) {
+    let d0 = num_code(src, i, n) - 48
+    if d0.to_uint() > 9U {
       return num_fail(ns, "expected digit after decimal point", i)
     }
-    if !ovf {
-      while i < n {
-        let d = src.code_unit_at(i) - 48
-        if d < 0 || d > 9 {
-          break
-        }
-        // 900719925474099 * 10 + 2 = 2^53, the largest exact Clinger `w`.
-        if mag > 900719925474099UL || (mag == 900719925474099UL && d > 2) {
-          ovf = true
-          i = i + 1
-          break
-        }
-        mag = mag * 10UL + d.to_int64().to_uint64()
+    // With mag <= 2^53, even the first rejected multiply-add fits in UInt64.
+    if !ovf && mag <= 9007199254740992UL {
+      let mut d = d0
+      while true {
+        let next = mag * 10UL + d.to_int64().to_uint64()
         i = i + 1
+        c = num_code(src, i, n)
+        if next > 9007199254740992UL {
+          ovf = true
+          break
+        }
+        mag = next
+        d = c - 48
+        if d.to_uint() > 9U {
+          break
+        }
       }
+    } else {
+      ovf = true
+      i = i + 1
+      c = num_code(src, i, n)
     }
     if ovf {
-      while i < n {
-        let d = src.code_unit_at(i) - 48
-        if d < 0 || d > 9 {
-          break
-        }
+      while num_is_digit(c) {
         i = i + 1
+        c = num_code(src, i, n)
       }
     }
-    c = num_code(src, i, n)
   }
   let mend = i
   if (c | 32) == 101 {
@@ -170,7 +174,6 @@ fn num_scan(ns : NumScan, src : String, start : Int) -> NumScan {
   ns.is_int = i == dot
   ns.mag = mag
   ns.mag_overflow = ovf
-  ns
 }
 
 /// The number `num_scan` just scanned into `ns`, rewritten without changing
