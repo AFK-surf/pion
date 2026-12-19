@@ -3136,19 +3136,101 @@ static void test_str_to_double(void) {
         assert(pion_str_to_double(kHugeExpNeg, &ok) == 0.0 && ok == 1);
     }
 
+    /* E185: pion_parse_double_span edge cases (leading zeros, 18/19/20 digits,
+     * trailing dot, long fractional zeros, invalid trailing chars). */
+    {
+        const char *exact_cases[] = {
+            "0", "-0", "-0.0", ".5", "5.", "0.", "-0.",
+            "00000000000000000000123",
+            "-00000000000000000000123.5",
+            "00000000000000000000.00000000000000000000",
+            "-00000000000000000000.00000000000000000000",
+            "0.0000000000000000000000000001",
+            "999999999999999999",
+            "9999999999999999999",
+            "10000000000000000000",
+            "12345678901234567895",
+            "18446744073709551616",
+            "99999999999999999999",
+            "1234567890123456789.5",
+            "123456789012345678.95",
+            "0.9999999999999999999",
+            "0.12345678901234567895",
+            "1234567890123456789000000",
+            "1234567890123456789000001",
+            "137000.00100000002",
+        };
+        for (size_t i = 0; i < sizeof(exact_cases) / sizeof(exact_cases[0]); i++) {
+            void *s = pion_str_from_cstr(exact_cases[i], -1);
+            ok = 7;
+            double got = pion_str_to_double(s, &ok);
+            double want = strtod(exact_cases[i], NULL);
+            uint64_t gb = 0, wb = 0;
+            memcpy(&gb, &got, 8);
+            memcpy(&wb, &want, 8);
+            assert(ok == 1 && gb == wb);
+            pion_rc_dec(s);
+        }
+
+        /* Long all-zero fraction & tiny exponent strtod fallback */
+        char zfrac[320];
+        zfrac[0] = '0';
+        zfrac[1] = '.';
+        memset(zfrac + 2, '0', 250);
+        zfrac[252] = '\0';
+        void *sz = pion_str_from_cstr(zfrac, 252);
+        ok = 7;
+        double dz = pion_str_to_double(sz, &ok);
+        uint64_t dzb = 0;
+        memcpy(&dzb, &dz, 8);
+        assert(ok == 1 && dzb == 0ULL);
+        pion_rc_dec(sz);
+
+        memcpy(zfrac + 252, "1e-60", 6);
+        void *szt = pion_str_from_cstr(zfrac, 257);
+        ok = 7;
+        double dzt = pion_str_to_double(szt, &ok);
+        double wzt = strtod(zfrac, NULL);
+        uint64_t dztb = 0, wztb = 0;
+        memcpy(&dztb, &dzt, 8);
+        memcpy(&wztb, &wzt, 8);
+        assert(ok == 1 && dztb == wztb);
+        pion_rc_dec(szt);
+
+        const char *extra_bads[] = { "+", "-", "+.", "-.", "1..2", "123a", "1.2e3x", "1e-" };
+        for (size_t i = 0; i < sizeof(extra_bads) / sizeof(extra_bads[0]); i++) {
+            void *s = pion_str_from_cstr(extra_bads[i], -1);
+            ok = 7;
+            assert(pion_str_to_double(s, &ok) == 0.0 && ok == 0);
+            pion_rc_dec(s);
+        }
+    }
+
     /* Formatting special values & boundary values */
     struct { double v; const char *want; } fmt_cases[] = {
         { 0.0, "0" },
         { -0.0, "-0" },
+        { 1.0, "1" },
+        { 10.0, "10" },
+        { 100.0, "100" },
+        { 1000.0, "1000" },
+        { 1e10, "10000000000" },
+        { 1e14, "100000000000000" },
         { INFINITY, "inf" },
         { -INFINITY, "-inf" },
         { 0.1, "0.1" },
         { 0.30000000000000004, "0.30000000000000004" },
+        { 137000.00100000002, "137000.00100000002" },
         { 1e-5, "0.00001" },
         { 1e-6, "1e-6" },
         { 1e-7, "1e-7" },
+        { 1e-20, "1e-20" },
         { 1e15, "1000000000000000" },
         { 1e16, "1e+16" },
+        { 1e17, "1e+17" },
+        { 1e20, "1e+20" },
+        { 1e22, "1e+22" },
+        { 1e100, "1e+100" },
         { 9007199254740992.0, "9007199254740992" },
         { 18014398509481984.0, "1.8014398509481984e+16" },
         { 5e-324, "5e-324" },

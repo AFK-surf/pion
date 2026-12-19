@@ -1234,3 +1234,116 @@ test "short-key and short-string fast paths: errors at the 16 / 24 byte edges" {
     _ => assert_true(false, "maps")
   }
 }
+
+test "E185: short string encode/decode boundaries, commas, array_to_string, 16-20 digit doubles" {
+  // 1) write_json_string + rd_scan_string boundaries: len 0, 1, 15, 16, 17, 23, 24, 25
+  for len in [0, 1, 15, 16, 17, 23, 24, 25] {
+    let body = st_run(len)
+    let enc = to_string(body)
+    assert_true(enc == "\"" + body + "\"", "plain encode " + len.to_string())
+    let dec : Result[String, DecodeError] = from_str(enc)
+    assert_true(dec.unwrap_or("!") == body, "plain decode " + len.to_string())
+  }
+  // Special bytes at positions 0, 15, 16, 23, 24 (escapes, ctrl, valid/invalid UTF-8)
+  let base25 = st_run(25)
+  for pos in [0, 15, 16, 23, 24] {
+    let pre = base25.slice(0, pos)
+    let suf_short = if pos < 23 { base25.slice(pos + 1, 23) } else { "" }
+    let suf_long = base25.slice(pos + 1, 25)
+    for suf in [suf_short, suf_long] {
+      let tag = pos.to_string() + "/" + suf.length().to_string()
+      // Backslash and quote
+      let s_bs = pre + "\\" + suf
+      let enc_bs = to_string(s_bs)
+      assert_true(enc_bs == "\"" + pre + "\\\\" + suf + "\"", "bs enc " + tag)
+      let dec_bs : Result[String, DecodeError] = from_str(enc_bs)
+      assert_true(dec_bs.unwrap_or("!") == s_bs, "bs dec " + tag)
+      // Raw unescaped quote inside rd_scan_string must split/fail at exact pos
+      let bad_raw = "\"" + pre + "\"" + suf + "\""
+      assert_true(st_str(bad_raw).starts_with("err"), "raw quote " + tag)
+      // Backslash escape inside rd_scan_string short loop
+      let esc_in = "\"" + pre + "\\\"" + suf + "\""
+      assert_true(st_str(esc_in) == "ok " + pre + "\"" + suf, "esc quote dec " + tag)
+      // Control char
+      let s_ctrl = pre + "\x01" + suf
+      let enc_ctrl = to_string(s_ctrl)
+      assert_true(enc_ctrl == "\"" + pre + "\\u0001" + suf + "\"", "ctrl enc " + tag)
+      let dec_ctrl : Result[String, DecodeError] = from_str(enc_ctrl)
+      assert_true(dec_ctrl.unwrap_or("!") == s_ctrl, "ctrl dec " + tag)
+      assert_true(st_str("\"" + s_ctrl + "\"").starts_with("err syntax "), "raw ctrl dec " + tag)
+      // Valid multi-byte UTF-8
+      let s_utf8 = pre + "\u{e9}" + suf
+      let enc_utf8 = to_string(s_utf8)
+      assert_true(enc_utf8 == "\"" + s_utf8 + "\"", "utf8 enc " + tag)
+      let dec_utf8 : Result[String, DecodeError] = from_str(enc_utf8)
+      assert_true(dec_utf8.unwrap_or("!") == s_utf8, "utf8 dec " + tag)
+      // Invalid UTF-8: write_json_string replaces with U+FFFD, rd_scan_string rejects
+      let s_bad_utf8 = pre + "\xff" + suf
+      assert_true(to_string(s_bad_utf8) == "\"" + pre + "\u{fffd}" + suf + "\"", "bad utf8 enc " + tag)
+      assert_true(st_str("\"" + s_bad_utf8 + "\"").starts_with("err utf8 "), "bad utf8 dec " + tag)
+    }
+  }
+
+  // 2) next_key / next_element: compact comma vs comma+whitespace vs trailing comma
+  let o_compact : Result[Map[String, Int], DecodeError] = map_from_str("{\"a\":1,\"b\":2,\"c\":3}")
+  let o_spaced : Result[Map[String, Int], DecodeError] = map_from_str("{\"a\":1,  \n\t\"b\":2,\r\n \"c\":3}")
+  assert_true(o_compact is Ok(_) && o_spaced is Ok(_), "next_key comma")
+  assert_true(map_to_string(o_compact.unwrap_or(Map::new())) == map_to_string(o_spaced.unwrap_or(Map::new())), "next_key eq")
+  let o_trail1 : Result[Map[String, Int], DecodeError] = map_from_str("{\"a\":1,}")
+  let o_trail2 : Result[Map[String, Int], DecodeError] = map_from_str("{\"a\":1, \n }")
+  assert_true(o_trail1 is Err(_) && o_trail2 is Err(_), "next_key trailing comma")
+
+  let a_compact : Result[Array[Int], DecodeError] = array_from_str("[1,2,3]")
+  let a_spaced : Result[Array[Int], DecodeError] = array_from_str("[1, \t\n2, \r\n3]")
+  assert_true(a_compact is Ok(_) && a_spaced is Ok(_), "next_element comma")
+  assert_true(array_to_string(a_compact.unwrap_or([])) == "[1,2,3]", "array_to_string compact")
+  assert_true(array_to_string(a_spaced.unwrap_or([])) == "[1,2,3]", "array_to_string spaced")
+  let a_trail1 : Result[Array[Int], DecodeError] = array_from_str("[1,]")
+  let a_trail2 : Result[Array[Int], DecodeError] = array_from_str("[1, \n ]")
+  assert_true(a_trail1 is Err(_) && a_trail2 is Err(_), "next_element trailing comma")
+
+  // 3) array_to_string: empty, single, multi
+  let empty_ints : Array[Int] = []
+  assert_true(array_to_string(empty_ints) == "[]", "array_to_string empty")
+  assert_true(array_to_string([42]) == "[42]", "array_to_string single")
+  assert_true(array_to_string([1, -2, 300, 0]) == "[1,-2,300,0]", "array_to_string multi")
+
+  // 4) 16-20 digit Double read_double round-trip (exercises num_scan overflow split + rd_double_slow)
+  let nums = [
+    "0.1234567890123456",
+    "0.12345678901234567",
+    "0.123456789012345678",
+    "0.1234567890123456789",
+    "0.12345678901234567895",
+    "12345678901234567.5",
+    "123456789012345678.5",
+    "1234567890123456789.5",
+    "12345678901234567895.25",
+    "137000.00100000002",
+    "9007199254740992.5",
+    "9007199254740993.0",
+    "1.7976931348623157e+308",
+    "2.2250738585072014e-308",
+    "5e-324",
+  ]
+  for s in nums {
+    let r = reader(s)
+    let d1 = match r.read_double() {
+      Ok(v) => v
+      Err(e) => {
+        assert_true(false, "read_double " + s + ": " + e.to_string())
+        0.0
+      }
+    }
+    let enc = to_string(d1)
+    let r2 = reader(enc)
+    let d2 = r2.read_double().unwrap_or(0.0 / 0.0)
+    assert_true(d1.reinterpret_as_int64() == d2.reinterpret_as_int64(), "roundtrip " + s + " -> " + enc)
+    let via_parse = parse(s)
+    match via_parse {
+      Ok(JFloat(dp)) => assert_true(dp.reinterpret_as_int64() == d1.reinterpret_as_int64(), "parse parity " + s)
+      Ok(JInt(ip)) => assert_true(ip.to_double().reinterpret_as_int64() == d1.reinterpret_as_int64(), "parse int parity " + s)
+      _ => assert_true(false, "parse failed " + s)
+    }
+  }
+}
