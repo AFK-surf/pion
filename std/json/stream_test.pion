@@ -1517,3 +1517,91 @@ test "integer range errors retain the full token and starting offset" {
   st_integer_error(UInt::read_json(reader(" -1")), Range, 1, "number `-1` is out of range for UInt")
   st_integer_error(reader("0").read_int_in(1L, 2L, "Small"), Range, 0, "number `0` is out of range for Small")
 }
+
+fn st_check_decimal(text : String) -> Unit {
+  let ns = num_scan_new()
+  num_scan(ns, text, 0)
+  let expected = num_plain(ns, text).to_double().unwrap_or(0.0 / 0.0)
+  let r = reader(" " + text + ",")
+  match r.read_double() {
+    Ok(d) => {
+      assert_true(d.to_bits() == expected.to_bits(), "bits " + text)
+      assert_true(r.pos == text.length() + 1, "position " + text)
+    }
+    Err(e) => assert_true(false, text + e.to_string())
+  }
+}
+
+test "read_double decimal midpoints, table bounds and fallback" {
+  for text in [
+    "9007199254740992.5", "9007199254740993.5", "-9007199254740992.5", "-0.0", "0.000000000000000000000001",
+    "12345678901234567890", "1.23456789012345678901", "9999999999999999999", "1e-12", "-2.5E+17",
+  ] {
+    st_check_decimal(text)
+  }
+  // (2^52 + k + 0.5) * 2^e for k = 0, 1 and e = 0..-9.
+  // Append the final digit of each midpoint or one decimal unit either side.
+  for prefix in [
+    "4503599627370496.", "4503599627370497.",
+    "2251799813685248.2", "2251799813685248.7",
+    "1125899906842624.12", "1125899906842624.37",
+    "562949953421312.062", "562949953421312.187",
+    "281474976710656.0312", "281474976710656.0937",
+    "140737488355328.01562", "140737488355328.04687",
+    "70368744177664.007812", "70368744177664.023437",
+    "35184372088832.0039062", "35184372088832.0117187",
+    "17592186044416.00195312", "17592186044416.00585937",
+    "8796093022208.000976562", "8796093022208.002929687",
+  ] {
+    for digit in ["4", "5", "6"] {
+      st_check_decimal(prefix + digit)
+      st_check_decimal("-" + prefix + digit)
+    }
+  }
+  for digits in ["9999999999999999", "12345678901234567", "999999999999999999", "9234567890123456789"] {
+    let padded = "00000000000000000000000" + digits
+    let mut frac = 0
+    while frac <= 22 {
+      let dot = padded.length() - frac
+      let first = if dot <= 23 { dot - 1 } else { 23 }
+      let text = if frac == 0 { digits } else { padded.slice(first, dot) + "." + padded.slice(dot, padded.length()) }
+      st_check_decimal(text)
+      st_check_decimal("-" + text)
+      frac = frac + 1
+    }
+  }
+  for text in ["01", "1.", "-.5", "1.e2", "00.5", "-", "1e", "1E+"] {
+    let ns = num_scan_new()
+    num_scan(ns, text, 0)
+    let r = reader(text)
+    match r.read_double() {
+      Err(e) => assert_true(e.kind is Syntax && e.offset == ns.end && r.pos == ns.end, text)
+      Ok(_) => assert_true(false, text)
+    }
+  }
+  let r = reader("1e400")
+  match r.read_double() {
+    Err(e) => assert_true(e.kind is Range && r.pos == 0, "overflow")
+    Ok(_) => assert_true(false, "overflow accepted")
+  }
+}
+
+test "write_json_string SIMD and scalar tails through 33 bytes" {
+  let mut n = 0
+  while n <= 33 {
+    let body = st_run(n)
+    assert_true(to_string(body) == "\"" + body + "\"", "plain")
+    for pos in [0, 15, 16, 17, n - 1] {
+      for pair in [("\"", "\\\""), ("\\", "\\\\"), ("\n", "\\n"), ("\u{e9}", "\u{e9}"), ("\xff", "\u{fffd}")] {
+        let end = pos + pair.0.length()
+        if pos >= 0 && end <= n {
+          let pre = body.slice(0, pos)
+          let suf = body.slice(end, n)
+          let expected = "\"" + pre + pair.1 + suf + "\""
+          assert_true(to_string(pre + pair.0 + suf) == expected, n.to_string() + "/" + pos.to_string())
+        }
+      }
+    }
+    n = n + 1
+  }
+}

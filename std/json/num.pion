@@ -263,3 +263,90 @@ pub fn write_json_double(sb : StringBuilder, d : Double) -> Unit {
     sb.write_string(".0")
   }
 }
+
+/// Normalized 128-bit powers of five, rounded up, for q = -22..22.
+/// The low half is zero for nonnegative q. Only read_double needs these.
+let num_pow5_hi : ImmArray[UInt64] = [
+  0xf1c90080baf72cb1UL, 0x971da05074da7beeUL, 0xbce5086492111aeaUL, 0xec1e4a7db69561a5UL,
+  0x9392ee8e921d5d07UL, 0xb877aa3236a4b449UL, 0xe69594bec44de15bUL, 0x901d7cf73ab0acd9UL,
+  0xb424dc35095cd80fUL, 0xe12e13424bb40e13UL, 0x8cbccc096f5088cbUL, 0xafebff0bcb24aafeUL,
+  0xdbe6fecebdedd5beUL, 0x89705f4136b4a597UL, 0xabcc77118461cefcUL, 0xd6bf94d5e57a42bcUL,
+  0x8637bd05af6c69b5UL, 0xa7c5ac471b478423UL, 0xd1b71758e219652bUL, 0x83126e978d4fdf3bUL,
+  0xa3d70a3d70a3d70aUL, 0xccccccccccccccccUL, 0x8000000000000000UL, 0xa000000000000000UL,
+  0xc800000000000000UL, 0xfa00000000000000UL, 0x9c40000000000000UL, 0xc350000000000000UL,
+  0xf424000000000000UL, 0x9896800000000000UL, 0xbebc200000000000UL, 0xee6b280000000000UL,
+  0x9502f90000000000UL, 0xba43b74000000000UL, 0xe8d4a51000000000UL, 0x9184e72a00000000UL,
+  0xb5e620f480000000UL, 0xe35fa931a0000000UL, 0x8e1bc9bf04000000UL, 0xb1a2bc2ec5000000UL,
+  0xde0b6b3a76400000UL, 0x8ac7230489e80000UL, 0xad78ebc5ac620000UL, 0xd8d726b7177a8000UL,
+  0x878678326eac9000UL,
+]
+
+let num_pow5_lo_neg : ImmArray[UInt64] = [
+  0x5324c68b12dd6339UL, 0xd3f6fc16ebca5e04UL, 0x88f4bb1ca6bcf585UL, 0x2b31e9e3d06c32e6UL,
+  0x3aff322e62439fd0UL, 0x09befeb9fad487c3UL, 0x4c2ebe687989a9b4UL, 0x0f9d37014bf60a11UL,
+  0x538484c19ef38c95UL, 0x2865a5f206b06fbaUL, 0xf93f87b7442e45d4UL, 0xf78f69a51539d749UL,
+  0xb573440e5a884d1cUL, 0x31680a88f8953031UL, 0xfdc20d2b36ba7c3eUL, 0x3d32907604691b4dUL,
+  0xa63f9a49c2c1b110UL, 0x0fcf80dc33721d54UL, 0xd3c36113404ea4a9UL, 0x645a1cac083126eaUL,
+  0x3d70a3d70a3d70a4UL, 0xcccccccccccccccdUL,
+]
+
+/// Full unsigned product, high word first. Each cross product plus
+/// the previous carry fits in one word.
+fn num_umul128(a : UInt64, b : UInt64) -> (UInt64, UInt64) {
+  let mask = 0xffffffffUL
+  let ah = a >> 32
+  let bh = b >> 32
+  let al = a & mask
+  let bl = b & mask
+  let p = al * bl
+  let t = ah * bl + (p >> 32)
+  let u = al * bh + (t & mask)
+  (ah * bh + (t >> 32) + (u >> 32), (u << 32) | (p & mask))
+}
+
+/// Eisel-Lemire for short decimals. NaN asks the caller to use the
+/// general conversion when the product cannot determine rounding.
+fn num_eisel_lemire(w0 : UInt64, q : Int, neg : Bool) -> Double {
+  if w0 == 0UL {
+    return if neg { -0.0 } else { 0.0 }
+  }
+  if q < -22 || q > 22 {
+    return 0.0 / 0.0
+  }
+  let lz = w0.reinterpret_as_int64().leading_zeros()
+  let w = w0 << lz
+  let idx = q + 22
+  let (hi, lo) = num_umul128(w, num_pow5_hi[idx])
+  let mut upper = hi
+  // Only a carry across all nine discarded bits can change the guard bit.
+  if (upper & 511UL) == 511UL && q < 0 {
+    let (extra, _) = num_umul128(w, num_pow5_lo_neg[idx])
+    let lower = lo + extra
+    if lower < lo {
+      upper = upper + 1UL
+    }
+    if (upper & 511UL) == 511UL && lower + 1UL == 0UL {
+      return 0.0 / 0.0
+    }
+  }
+  let upperbit = (upper >> 63).to_int()
+  let shift = upperbit + 9
+  let mut sig = upper >> shift
+  // Exact ties and upper bounds just across a midpoint need more precision.
+  if (sig & 1UL) == 1UL && (upper & ((1UL << shift) - 1UL)) == 0UL {
+    return 0.0 / 0.0
+  }
+  sig = (sig + 1UL) >> 1
+  // floor(log2(10^q)) is exact with this multiplier over the table range.
+  let mut exp2 = ((217706 * q) >> 16) + 63 - lz + upperbit + 1023
+  if sig >= 9007199254740992UL {
+    sig = 4503599627370496UL
+    exp2 = exp2 + 1
+  }
+  if exp2 <= 0 || exp2 >= 2047 {
+    return 0.0 / 0.0
+  }
+  let sign = if neg { 1UL << 63 } else { 0UL }
+  let bits = sign | (exp2.to_int64().to_uint64() << 52) | (sig - 4503599627370496UL)
+  Double::from_bits(bits.reinterpret_as_int64())
+}
