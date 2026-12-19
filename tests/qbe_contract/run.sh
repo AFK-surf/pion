@@ -859,3 +859,214 @@ EOF
 "$CC_BIN" -O2 "$TMP/ne32_main.c" "$TMP/ne32_host.o" -o "$TMP/ne32_run_obj"
 "$TMP/ne32_run_obj"
 echo "[PASS] narrow_ext32: amd64_sysv/amd64_win/arm64/arm64_apple/rv64 (-K, text + --obj) + sel0/chain/kl_dirty + shared-Kl & Kl-jtbl negative controls + host run"
+
+# Post-rega physical-register copy propagation, exact-liveness dead-copy removal,
+# and backward def-copy coalescing (post_rega_copy_opt):
+# verify across amd64_sysv, amd64_win, arm64, arm64_apple (text + --obj) and
+# rv64 (text, no-op) under -K, with tight reg-reg mov assertions and native
+# host execution (both text assembly and --obj) covering all 4 positive and
+# 6 negative controls.
+PRC="$DIR/post_rega_copy.ssa"
+for t in amd64_sysv amd64_win arm64 arm64_apple rv64; do
+  "$QBE" -K -t "$t" -o "$TMP/prc_$t.s" "$PRC"
+  if [ "$t" != rv64 ]; then
+    "$QBE" -K -t "$t" --obj -o "$TMP/prc_$t.o" "$PRC"
+  fi
+  if [ "$t" != rv64 ]; then
+    python3 - "$TMP/prc_$t.s" "$t" <<'PY'
+import re, sys
+path, targ = sys.argv[1], sys.argv[2]
+txt = open(path).read()
+fns = {}
+for m in re.finditer(r'^_?(prc_(?:pos|neg)_[a-z0-9_]+):\n(.*?)^/\* end function (\S+) \*/$', txt, re.M | re.S):
+    if m[1] == m[3]:
+        fns[m[1]] = m[2]
+
+def count(fn_name, pat):
+    body = fns.get(fn_name)
+    if body is None:
+        sys.stderr.write(f"FAIL: post_rega_copy ({targ}) missing {fn_name}\n")
+        sys.exit(1)
+    return len(re.findall(pat, body, re.M))
+
+if targ.startswith("amd64"):
+    movq_rr = r'^\tmovq\s+%(?!rsp|rbp)[a-z0-9]+,\s*%(?!rsp|rbp)[a-z0-9]+$'
+    movl_rr = r'^\tmovl\s+%[a-z0-9]+,\s*%[a-z0-9]+$'
+    bwd_cap = 8 if targ == "amd64_sysv" else 10
+    checks = [
+        ("prc_pos_fwd_dead",   movq_rr, lambda v: v == 1, f"== 1"),
+        ("prc_pos_cfg_fwd",    movq_rr, lambda v: v == 1, f"== 1"),
+        ("prc_pos_bwd_coal",   movq_rr, lambda v: v <= bwd_cap, f"<= {bwd_cap}"),
+        ("prc_neg_kw_zeroext", movl_rr, lambda v: v >= 2, ">= 2"),
+        ("prc_neg_kw_moveback", movl_rr, lambda v: v >= 4, ">= 4"),
+    ]
+else:
+    mov_a64 = r'^\tmov\t[xw]\d+,\s*[xw]\d+$'
+    mov_w32 = r'^\tmov\tw\d+,\s*w\d+$'
+    checks = [
+        ("prc_pos_fwd_dead",   mov_a64, lambda v: v == 1, "== 1"),
+        ("prc_pos_cfg_fwd",    mov_a64, lambda v: v == 1, "== 1"),
+        ("prc_pos_bwd_coal",   mov_a64, lambda v: v <= 13, "<= 13"),
+        ("prc_neg_kw_zeroext", mov_w32, lambda v: v >= 1, ">= 1"),
+        ("prc_neg_kw_moveback", mov_w32, lambda v: v >= 4, ">= 4"),
+    ]
+
+for fn_name, pat, pred, desc in checks:
+    got = count(fn_name, pat)
+    if not pred(got):
+        sys.stderr.write(f"FAIL: post_rega_copy ({targ}) {fn_name} /{pat}/ = {got}, want {desc}\n{fns.get(fn_name, '')}\n")
+        sys.exit(1)
+PY
+  fi
+done
+cat > "$TMP/prc_main.c" <<'EOF'
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+static volatile uint64_t prc_sink = 0;
+
+int64_t prc_id(int64_t x) { return x; }
+int32_t prc_idw(int32_t x) { return x + 1; }
+int32_t prc_sum2w(int32_t a, int32_t b) { return a * 3 + b * 5; }
+int64_t prc_sum2(int64_t a, int64_t b) { return a * 3 + b * 5; }
+int64_t prc_sum3(int64_t a, int64_t b, int64_t c) { return a + b * 2 + c * 3; }
+void prc_clobber(void) {
+	prc_sink = prc_sink * 6364136223846793005ULL + 1442695040888963407ULL;
+}
+
+extern int64_t prc_pos_fwd_dead(int64_t a, int64_t b, int64_t *out);
+extern int64_t prc_pos_cfg_fwd(int32_t cond, int64_t a, int64_t b, int64_t *out);
+extern int64_t prc_pos_bwd_coal(const int64_t *env, int32_t idx);
+extern int64_t prc_pos_unified_ret(int32_t sel, int64_t a, int64_t b, int64_t c);
+extern int64_t prc_neg_kw_zeroext(uint64_t raw, int64_t *out);
+extern int32_t prc_neg_kw_moveback(int32_t p);
+extern int64_t prc_neg_amd64_xsel(int32_t c1, int32_t c2, int64_t a, int64_t b, int64_t c);
+extern int64_t prc_neg_swap_cycle(int32_t n, int64_t a0, int64_t b0, int64_t c0, int64_t x0, int64_t y0);
+extern int64_t prc_neg_loop_backedge(int32_t n, int64_t init, int64_t step, int64_t *out);
+extern int64_t prc_neg_call_clobber(int64_t a, int64_t b, int64_t *out);
+extern int64_t prc_neg_div_rem_blit(int64_t a, int64_t b, const int64_t *src, int64_t *dst);
+
+int main(void) {
+	int64_t out[8];
+
+	/* Pos 1: prc_pos_fwd_dead */
+	memset(out, 0, sizeof(out));
+	if (prc_pos_fwd_dead(11, 23, out) != prc_sum2(11, 23) + 11 || out[0] != 23 || out[1] != 11) {
+		fprintf(stderr, "prc_pos_fwd_dead failed\n"); return 1;
+	}
+
+	/* Pos 2: prc_pos_cfg_fwd */
+	memset(out, 0, sizeof(out));
+	if (prc_pos_cfg_fwd(1, 17, 30, out) != prc_sum2(31, 17) + 17 || out[0] != 31) {
+		fprintf(stderr, "prc_pos_cfg_fwd(1) failed\n"); return 1;
+	}
+	memset(out, 0, sizeof(out));
+	if (prc_pos_cfg_fwd(0, 17, 30, out) != prc_sum2(32, 17) + 17 || out[0] != 32) {
+		fprintf(stderr, "prc_pos_cfg_fwd(0) failed\n"); return 1;
+	}
+
+	/* Pos 3: prc_pos_bwd_coal */
+	struct { int64_t len; uint8_t bytes[16]; } qobj = { 8, {10, 20, 30, 40, 50, 60, 70, 80} };
+	int64_t aobj[8];
+	memset(aobj, 0, sizeof(aobj));
+	aobj[4] = (int64_t)(uintptr_t)&qobj;
+	int64_t env[8] = {0, (int64_t)(uintptr_t)aobj, 100, 200, 300, 400, 500, 600};
+	int64_t a = env[1], b = env[2], c = env[3], d = env[4], e = env[5], f = env[6], g = env[7];
+	int64_t want_bwd = prc_sum3(a, b, c + 40) + prc_sum3(d, e, f) + prc_sum3(g, a, b) + d + e + f + g;
+	if (prc_pos_bwd_coal(env, 3) != want_bwd) {
+		fprintf(stderr, "prc_pos_bwd_coal failed\n"); return 1;
+	}
+
+	/* Pos 4: prc_pos_unified_ret */
+	if (prc_pos_unified_ret(0, 10, 20, 30) != 30 ||
+	    prc_pos_unified_ret(1, 10, 20, 30) != -10 ||
+	    prc_pos_unified_ret(2, 10, 20, 30) != (0xA ^ 30)) {
+		fprintf(stderr, "prc_pos_unified_ret failed\n"); return 1;
+	}
+
+	/* Neg 1: prc_neg_kw_zeroext (dirty upper 32 bits) */
+	memset(out, 0, sizeof(out));
+	if (prc_neg_kw_zeroext(0xdeadbeef0000002aULL, out) != 84 ||
+	    (uint64_t)out[0] != 0xdeadbeef0000002aULL || out[1] != 42) {
+		fprintf(stderr, "prc_neg_kw_zeroext(42) failed\n"); return 1;
+	}
+	memset(out, 0, sizeof(out));
+	if (prc_neg_kw_zeroext(0xffffffff00000000ULL, out) != 0 ||
+	    (uint64_t)out[0] != 0xffffffff00000000ULL || out[1] != 0) {
+		fprintf(stderr, "prc_neg_kw_zeroext(0) failed\n"); return 1;
+	}
+	if (prc_neg_kw_moveback(7) != prc_sum2w(7, 8)) {
+		fprintf(stderr, "prc_neg_kw_moveback failed\n"); return 1;
+	}
+
+	/* Neg 2: prc_neg_amd64_xsel (all 4 branch combinations) */
+	for (int c1 = 0; c1 < 2; c1++) {
+		for (int c2 = 0; c2 < 2; c2++) {
+			int64_t x = c1 ? 1000 : 2000;
+			int64_t y = c2 ? x : 3000;
+			int64_t got = prc_neg_amd64_xsel(c1, c2, 1000, 2000, 3000);
+			if (got != x + y) {
+				fprintf(stderr, "prc_neg_amd64_xsel(%d,%d)=%lld want %lld\n",
+					c1, c2, (long long)got, (long long)(x + y));
+				return 1;
+			}
+		}
+	}
+
+	/* Neg 3: prc_neg_swap_cycle (2-reg & 3-reg rotations) */
+	for (int n = 0; n <= 7; n++) {
+		int64_t sa = 1, sb = 2, sc = 3, sx = 10, sy = 20;
+		for (int i = 0; i < n; i++) {
+			int64_t na = sb, nb = sc, nc = sa;
+			int64_t nx = sy, ny = sx;
+			sa = na; sb = nb; sc = nc; sx = nx; sy = ny;
+		}
+		int64_t want = sa * 3 + sb * 5 + sc * 7 + sx * 11 + sy * 13;
+		int64_t got = prc_neg_swap_cycle(n, 1, 2, 3, 10, 20);
+		if (got != want) {
+			fprintf(stderr, "prc_neg_swap_cycle(%d)=%lld want %lld\n",
+				n, (long long)got, (long long)want);
+			return 1;
+		}
+	}
+
+	/* Neg 4: prc_neg_loop_backedge */
+	memset(out, 0, sizeof(out));
+	if (prc_neg_loop_backedge(4, 10, 5, out) != (10 + 15 + 20 + 25) ||
+	    out[0] != 10 || out[1] != 15 || out[2] != 20 || out[3] != 25) {
+		fprintf(stderr, "prc_neg_loop_backedge failed\n"); return 1;
+	}
+
+	/* Neg 5: prc_neg_call_clobber */
+	memset(out, 0, sizeof(out));
+	if (prc_neg_call_clobber(13, 29, out) != (42 + 13 + 29) ||
+	    out[0] != 42 || out[1] != 13 || out[2] != 29) {
+		fprintf(stderr, "prc_neg_call_clobber failed\n"); return 1;
+	}
+
+	/* Neg 6: prc_neg_div_rem_blit */
+	int64_t src[8] = {101, 202, 303, 404, 505, 606, 707, 808};
+	int64_t dst[8];
+	memset(dst, 0, sizeof(dst));
+	int64_t da = -100, db = 7;
+	int64_t want_dr = (da / db) + (da % db) +
+		(int64_t)((uint64_t)da / (uint64_t)db) +
+		(int64_t)((uint64_t)da % (uint64_t)db) +
+		src[0] + src[7];
+	int64_t got_dr = prc_neg_div_rem_blit(da, db, src, dst);
+	if (got_dr != want_dr || memcmp(src, dst, sizeof(src)) != 0) {
+		fprintf(stderr, "prc_neg_div_rem_blit failed: got %lld want %lld\n",
+			(long long)got_dr, (long long)want_dr);
+		return 1;
+	}
+	return 0;
+}
+EOF
+"$QBE" -K -o "$TMP/prc_host.s" "$PRC"
+"$CC_BIN" -O2 "$TMP/prc_main.c" "$TMP/prc_host.s" -o "$TMP/prc_run"
+"$TMP/prc_run"
+"$QBE" -K --obj -o "$TMP/prc_host.o" "$PRC"
+"$CC_BIN" -O2 "$TMP/prc_main.c" "$TMP/prc_host.o" -o "$TMP/prc_run_obj"
+"$TMP/prc_run_obj"
+echo "[PASS] post_rega_copy: amd64_sysv/amd64_win/arm64/arm64_apple/rv64 (-K, text + --obj) + fwd/cfg/bwd/unified-ret + 6 negative controls + host run"

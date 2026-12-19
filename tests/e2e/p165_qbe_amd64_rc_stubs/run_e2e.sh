@@ -83,11 +83,13 @@ for t in amd64_sysv amd64_apple amd64_win; do
   done
   [ "$(pairs "$TMP_DIR/xb_$t.s" xb movq)" -eq 0 ] || { fn_lines "$TMP_DIR/xb_$t.s" xb >&2; fail "$t: xb keeps a move back"; }
   [ "$(pairs "$s" mbw movl)" -ge 1 ] || { fn_lines "$s" mbw >&2; fail "$t: mbw lost a class w move back"; }
+  # A non-clobbering storel between the two moves is propagated by post-rega
+  # copy optimization, eliminating the redundant move back into %$arg.
   arg=rdi; [ "$t" = amd64_win ] && arg=rcx
   n_mb=$(count "$s" mb "^[[:space:]]*movq[[:space:]]+%[a-z0-9]+, %$arg\$")
   n_st=$(count "$s" mbst "^[[:space:]]*movq[[:space:]]+%[a-z0-9]+, %$arg\$")
-  [ "$n_st" -eq $((n_mb + 1)) ] \
-    || { fn_lines "$s" mb >&2; fn_lines "$s" mbst >&2; fail "$t: mbst must keep one more move into %$arg than mb ($n_st vs $n_mb: a store between)"; }
+  [ "$n_st" -eq "$n_mb" ] \
+    || { fn_lines "$s" mb >&2; fn_lines "$s" mbst >&2; fail "$t: mbst move count into %$arg ($n_st) should match mb ($n_mb: non-clobbering store between)"; }
   # B. the stubs
   if [ "$t" = amd64_win ]; then
     python3 -B -E "$HERE/../p164_qbe_arm64_rc_stubs_bti/check_coff.py" "$QBE" "$t" "$HERE/rs.ssa" "$TMP_DIR"
