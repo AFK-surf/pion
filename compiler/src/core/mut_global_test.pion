@@ -1634,3 +1634,38 @@ test "selective check of a body edit: the mutable-global rows show a new write a
   let full2 = check_source_files_full("cutmg", ["a.pion", "b.pion"], [a2, b])
   assert_true(mg_test_has_not_send(full2.diagnostics), check_result_to_json(full2.diagnostics))
 }
+
+///|
+test "stub PIR reuse preserves into and repeated method and path taint" {
+  let src =
+    #|let LOG : Array[Int] = []
+    #|struct Token { n : Int }
+    #|#into
+    #|fn Token::from_int(n : Int) -> Token { LOG.push(n); Token::{ n: n } }
+    #|fn Token::read(self : Token) -> Int { self.n }
+    #|fn Token::touch(self : Token) -> Int { LOG.push(self.n); self.n }
+    #|fn take(into t : Token) -> Int { t.read() }
+    #|pub fn converted() -> Int { take(1) }
+    #|pub fn methods() -> Int { let t = Token::{ n: 1 }; t.touch() + t.touch() }
+    #|pub fn paths() -> Int { Token::from_int(1).read() + Token::from_int(2).read() }
+    #|pub fn clean() -> Int { let t = Token::{ n: 1 }; t.read() + t.read() + take(t) }
+  let cr = check_source_files_with_imports("edges", ["a:b#c.pion"], [src], [], true)
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  assert_true(cr.tc.call_into_convs.length() > 0, "missing conversion")
+  for k in ["converted", "methods", "paths"] {
+    assert_true(cr.tc.mut_global_exports.contains("f:" + k), k)
+  }
+  assert_true(!cr.tc.mut_global_exports.contains("f:clean"), "spurious conversion")
+  assert_true(mg_into_lc("a:b#c:12:34#0") == Some(mg_line_col(12, 34)), "span suffix")
+  assert_true(mg_into_lc("bad#0") is None, "unknown format")
+  assert_true(mg_parse_nonneg_range("x2147483647:", 1, 11) == Some(2147483647), "maximum Int")
+  for bad in ["a::1#0", "a:1:x#0", "a:2147483648:2#0", "a:1:99999999999999#0"] {
+    assert_true(mg_into_lc(bad) is None, bad)
+  }
+  let spawn_src =
+    #|pub fn run(w : World) -> Unit {
+    #|  scope(w, fn(s : Scope) -> Unit { spawn(s, fn() -> Unit { let _ = converted() }) })
+    #|}
+  let (_, json, ds) = check_one(src + "\n" + spawn_src)
+  assert_true(mg_test_has_not_send(ds), json)
+}

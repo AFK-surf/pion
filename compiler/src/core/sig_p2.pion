@@ -2724,18 +2724,24 @@ fn sig_feff_pkg_noesc_masks(
   fn_decls : Map[String, (FnDecl, Int)],
   bt_shadow : Bool,
   blocked : Map[String, Bool],
+  export_seen : Map[String, Bool] = Map([]),
 ) -> Map[String, (Int64, Int64)] {
-  let keys = fn_decls.keys()
-  sig_sort_strs_fast(keys)
+  let keys : Array[String] = []
   let base : Map[String, (Int64, Int64)] = Map([])
   let free_cands : Map[String, Bool] = Map([])
-  for k in keys {
-    match fn_decls.get(k) {
-      Some((fd, _)) if fd.receiver_type.length() == 0 && fd.type_params.length() == 0 && !blocked.contains(k) =>
+  for k in fn_decls.keys() {
+    if fn_decls.get(k) is Some((fd, _)) {
+      // Private methods cannot be free-call candidates. Reachable small
+      // methods are summarized on demand by the typed PIR walk below.
+      if fd.receiver_type.length() > 0 && fd.body.length() <= BORROW_OI_MAX_SUMMARY_NODES &&
+        export_seen.length() > 0 && !export_seen.contains(k) { continue }
+      keys.push(k)
+      if fd.receiver_type.length() == 0 && fd.type_params.length() == 0 && !blocked.contains(k) {
         free_cands.set(k, true)
-      _ => ()
+      }
     }
   }
+  sig_sort_strs_fast(keys)
   let callers : Map[String, Array[String]] = Map([])
   for k in keys {
     match fn_decls.get(k) {
@@ -3728,12 +3734,19 @@ fn sig_resolve_xpkg_feff_with_priv(
     Some(tc) => !tc.from_stub
     None => false
   }
+  // Rebuilding a stub must populate the new LG even for previous hits.
+  // Emit reads the seed without copying those entries into its local cache.
+  if can_pir && tc_opt is Some(tc) && tc.stub_pir_fn_cache.length() > 0 {
+    tc.stub_pir_fn_cache = Map([])
+    tc.stub_def_clo_sites = Map([])
+    tc.stub_enum_by_global = Map([])
+  }
   if export_keys.length() == 0 {
     return (Map([]), can_pir)
   }
   let out : Map[String, SigFnEffect] = Map([])
   sig_sort_strs_fast(export_keys)
-  let noesc = sig_feff_pkg_noesc_masks(fn_decls, bt_shadow, imported)
+  let noesc = sig_feff_pkg_noesc_masks(fn_decls, bt_shadow, imported, export_seen=export_seen)
   let mut qbe_opt : Option[(QbeGen, LG)] = None
   let effs : Array[SigFnEffect] = []
   let mut ei = 0
@@ -3852,6 +3865,129 @@ fn sig_feff_block_callees(blk : LBlock, out : Array[String]) -> Unit {
 }
 
 ///|
+/// A diverging condition can erase the assertion from dev PIR before
+/// LSAssert is emitted. Check the source as well as the lowered body.
+fn sig_stub_debug_expr(e : Expr) -> Bool {
+  if e is ECall(EIdent("debug_assert", _), _, _) { return true }
+  match e {
+    EDotVariant(_, xs, _) | EArrayLit(xs, _) | ETuple(xs, _) | EInterp(xs, _) => {
+      for x in xs { if sig_stub_debug_expr(x) { return true } }
+    }
+    EUnary(_, x, _) | EField(x, _, _) | EMove(x, _) | EAs(x, _, _) | ETry(x, _)
+    | ENamedArg(_, _, x, _) | EMutArg(x, _) | EIs(x, _, _) => if sig_stub_debug_expr(x) { return true }
+    EBinary(_, l, r, _) | EIndex(l, r, _) | EScope(l, r, _) | ESpawn(l, r, _) => {
+      if sig_stub_debug_expr(l) { return true }
+      if sig_stub_debug_expr(r) { return true }
+    }
+    ECall(c, args, _) | EMethodCall(c, _, args, _) => {
+      if sig_stub_debug_expr(c) { return true }
+      for a in args { if sig_stub_debug_expr(a) { return true } }
+    }
+    EStructLit(_, base, fields, _) => {
+      if base is Some(b) { if sig_stub_debug_expr(b) { return true } }
+      for f in fields { if sig_stub_debug_expr(f.value) { return true } }
+    }
+    EIf(c, t, el, _) => {
+      if sig_stub_debug_expr(c) { return true }
+      if el is Some(x) { if sig_stub_debug_expr(x) { return true } }
+      if sig_stub_debug_stmts(t) { return true }
+    }
+    EMatch(sc, arms, _) => {
+      if sig_stub_debug_expr(sc) { return true }
+      for a in arms {
+        if a.guard_expr is Some(g) { if sig_stub_debug_expr(g) { return true } }
+        if sig_stub_debug_expr(a.body) { return true }
+      }
+    }
+    EBlock(b, _) | EClosure(_, _, b, _) => if sig_stub_debug_stmts(b) { return true }
+    _ => ()
+  }
+  false
+}
+
+///|
+fn sig_stub_debug_stmts(xs : Array[Stmt]) -> Bool {
+  for s in xs {
+    match s {
+      SDebugAssert(_, _, _) => return true
+      SLet(_, _, _, x, _) | SLetTuple(_, _, x, _) | SExpr(x, _) | SReturn(Some(x), _) =>
+        if sig_stub_debug_expr(x) { return true }
+      SAssign(a, b, _) | SCompoundAssign(_, a, b, _) =>
+        if sig_stub_debug_expr(a) || sig_stub_debug_expr(b) { return true }
+      SGuard(c, b, _) | SWhile(c, b, _) | SForIn(_, _, c, b, _) =>
+        if sig_stub_debug_expr(c) || sig_stub_debug_stmts(b) { return true }
+      SForRange(_, a, z, _, b, _) =>
+        if sig_stub_debug_expr(a) || sig_stub_debug_expr(z) || sig_stub_debug_stmts(b) { return true }
+      SFor(i, c, step, b, _) =>
+        if sig_stub_debug_stmts([i, step]) || sig_stub_debug_expr(c) || sig_stub_debug_stmts(b) { return true }
+      SBenchLoop(b, _) => if sig_stub_debug_stmts(b) { return true }
+      SReturn(None, _) | SBreak(_) | SContinue(_) => ()
+    }
+  }
+  false
+}
+
+///|
+fn sig_stub_debug_value(v : LExpr) -> Bool {
+  match v {
+    LClosure(_, _, _, b, _, _) => sig_stub_debug_block(b)
+    LBin(_, l, r, _) => sig_stub_debug_value(l) || sig_stub_debug_value(r)
+    LUn(_, x, _) | LField(x, _, _, _) | LTupleGet(x, _, _) => sig_stub_debug_value(x)
+    LIte(c, t, f, _) => sig_stub_debug_value(c) || sig_stub_debug_value(t) || sig_stub_debug_value(f)
+    LCtor(_, _, xs, _) | LStruct(_, xs, _) | LTuple(xs, _) | LArrayLit(xs, _) | LPure(_, xs, _) => {
+      for x in xs { if sig_stub_debug_value(x) { return true } }
+      false
+    }
+    LVar(_, _) | LLit(_, _, _) | LConstRef(_, _) | LFnRef(_, _, _) => false
+  }
+}
+
+///|
+fn sig_stub_debug_block(b : LBlock) -> Bool {
+  for s in b.stmts {
+    match s {
+      LSAssert(_, _, _) => return true
+      LSLet(_, _, x) | LSLetTuple(_, _, x) | LSAssign(_, x) | LSSetField(_, _, _, _, x) | LSReturn(x) =>
+        if sig_stub_debug_value(x) { return true }
+      LSCall(_, _, callee, args, _, _, _) => {
+        if callee is CBuiltin("Pion.DebugAssert") { return true }
+        if callee is CClosure(x) && sig_stub_debug_value(x) { return true }
+        for a in args {
+          match a { AVal(x) | AMut(x) => if sig_stub_debug_value(x) { return true } }
+        }
+      }
+      LSIf(c, t, f, _, _) =>
+        if sig_stub_debug_value(c) || sig_stub_debug_block(t) || sig_stub_debug_block(f) { return true }
+      LSMatch(x, _, arms, _, _) => {
+        if sig_stub_debug_value(x) { return true }
+        for a in arms { if sig_stub_debug_block(a.body) { return true } }
+      }
+      LSLoop(body) => if sig_stub_debug_block(body) { return true }
+      LSBreak | LSContinue | LSPanic(_, _) => ()
+    }
+  }
+  if b.tail is Some(x) { return sig_stub_debug_value(x) }
+  false
+}
+
+///|
+fn sig_stub_save_pir(tc : TypeChecker, lg : LG, decls : Map[String, (FnDecl, Int)]) -> Unit {
+  tc.stub_pir_fn_cache = Map([])
+  let prefix = sig_feff_auth_key(tc, "")
+  for ck in lg.pir_fn_cache.keys() {
+    if !starts_with_str(ck, prefix) { continue }
+    if lg.pir_fn_cache.get(ck) is Some(Some(lfn)) {
+      let k = slice_str(ck, prefix.length(), ck.length())
+      if decls.get(k) is Some((fd, _)) && !sig_stub_debug_stmts(fd.body) && !sig_stub_debug_block(lfn.body) {
+        tc.stub_pir_fn_cache.set(ck, Some(lfn))
+      }
+    }
+  }
+  tc.stub_def_clo_sites = lg.def_clo_sites
+  tc.stub_enum_by_global = lg.enum_by_global_name
+}
+
+///|
 /// Typed `#feff` agg noescape masks: the PIR analysis the package's own calls use
 /// (`pir_get_agg_noescape_mask`), on top of the syntactic masks `ast`, for the exported
 /// (or kept) functions `export_keys` with a stack aggregate parameter the syntactic mask
@@ -3885,6 +4021,7 @@ fn sig_feff_pir_agg_masks(
     if lowerable(k) is Some(_) { any = true; break }
   }
   if !any {
+    if qbe_opt is Some((_, lg0)) { sig_stub_save_pir(tc, lg0, fn_decls) }
     return Map([])
   }
   let (g, lg) = match qbe_opt {
@@ -3942,6 +4079,7 @@ fn sig_feff_pir_agg_masks(
     depth = depth + 1
   }
   if cands.length() == 0 {
+    sig_stub_save_pir(tc, lg, fn_decls)
     return masks
   }
   // Deepest first, each depth in key order: a 3-call chain settles in one round.
@@ -3991,6 +4129,7 @@ fn sig_feff_pir_agg_masks(
   }
   g.unit_fn_effects = saved
   lg.pir_agg_noescape_cache.clear()
+  sig_stub_save_pir(tc, lg, fn_decls)
   masks
 }
 

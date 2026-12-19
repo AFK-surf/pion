@@ -318,14 +318,14 @@ fn pur_analyze_fn(tc : TypeChecker, fi : FnInfo, depth : Int) -> Int {
   if fd.body.length() == 0 {
     return 0
   }
+  for p in fd.params {
+    if p.is_mut || pur_te_is_world(p.ty) { return 0 }
+  }
   let ctx = pur_ctx_new(tc, depth, [], true)
   let counts : Map[String, Int] = Map([])
   let nonfresh : Map[String, Bool] = Map([])
   let mut pi = 0
   for p in fd.params {
-    if p.is_mut || pur_te_is_world(p.ty) {
-      return 0
-    }
     pur_bind(ctx, p.name, 1)
     pur_count(ctx, counts, nonfresh, p.name)
     if pi < fi.param_tys.length() {
@@ -401,7 +401,7 @@ fn pur_count_pat(ctx : PurCtx, counts : Map[String, Int], nonfresh : Map[String,
 }
 
 ///|
-/// Direct sub-expressions of `e` (statement blocks come from `pur_sub_blocks`).
+/// Direct sub-expressions of `e` (excluding statement blocks).
 fn pur_sub_exprs(e : Expr) -> Array[Expr] {
   match e {
     EInt(_, _)
@@ -465,17 +465,6 @@ fn pur_sub_exprs(e : Expr) -> Array[Expr] {
       }
       out
     }
-  }
-}
-
-///|
-/// Statement blocks directly inside `e` (closure bodies only with `closures`).
-fn pur_sub_blocks(e : Expr, closures : Bool) -> Array[Array[Stmt]] {
-  match e {
-    EBlock(stmts, _) => [stmts]
-    EIf(_, t, _, _) => [t]
-    EClosure(_, _, body, _) => if closures { [body] } else { [] }
-    _ => []
   }
 }
 
@@ -604,11 +593,38 @@ fn pur_prescan_expr(
     }
     _ => ()
   }
-  for x in pur_sub_exprs(e) {
-    pur_prescan_expr(ctx, x, counts, cand, nonfresh)
-  }
-  for b in pur_sub_blocks(e, true) {
-    pur_prescan_stmts(ctx, b, counts, cand, nonfresh)
+  match e {
+    EDotVariant(_, xs, _) | EArrayLit(xs, _) | ETuple(xs, _) | EInterp(xs, _) => {
+      for x in xs { pur_prescan_expr(ctx, x, counts, cand, nonfresh) }
+    }
+    EUnary(_, x, _) | EField(x, _, _) | EMove(x, _) | EAs(x, _, _) | ETry(x, _)
+    | ENamedArg(_, _, x, _) | EMutArg(x, _) | EIs(x, _, _) => pur_prescan_expr(ctx, x, counts, cand, nonfresh)
+    EBinary(_, l, r, _) | EIndex(l, r, _) | EScope(l, r, _) | ESpawn(l, r, _) => {
+      pur_prescan_expr(ctx, l, counts, cand, nonfresh)
+      pur_prescan_expr(ctx, r, counts, cand, nonfresh)
+    }
+    ECall(c, args, _) | EMethodCall(c, _, args, _) => {
+      pur_prescan_expr(ctx, c, counts, cand, nonfresh)
+      for a in args { pur_prescan_expr(ctx, a, counts, cand, nonfresh) }
+    }
+    EStructLit(_, base, fields, _) => {
+      if base is Some(b) { pur_prescan_expr(ctx, b, counts, cand, nonfresh) }
+      for f in fields { pur_prescan_expr(ctx, f.value, counts, cand, nonfresh) }
+    }
+    EIf(c, t, el, _) => {
+      pur_prescan_expr(ctx, c, counts, cand, nonfresh)
+      if el is Some(x) { pur_prescan_expr(ctx, x, counts, cand, nonfresh) }
+      pur_prescan_stmts(ctx, t, counts, cand, nonfresh)
+    }
+    EMatch(sc, arms, _) => {
+      pur_prescan_expr(ctx, sc, counts, cand, nonfresh)
+      for a in arms {
+        if a.guard_expr is Some(g) { pur_prescan_expr(ctx, g, counts, cand, nonfresh) }
+        pur_prescan_expr(ctx, a.body, counts, cand, nonfresh)
+      }
+    }
+    EBlock(b, _) | EClosure(_, _, b, _) => pur_prescan_stmts(ctx, b, counts, cand, nonfresh)
+    _ => ()
   }
 }
 
@@ -742,15 +758,38 @@ fn pur_returns_fresh_expr(ctx : PurCtx, e : Expr) -> Bool {
     EClosure(_, _, _, _) => return true
     _ => ()
   }
-  for x in pur_sub_exprs(e) {
-    if !pur_returns_fresh_expr(ctx, x) {
-      return false
+  match e {
+    EDotVariant(_, xs, _) | EArrayLit(xs, _) | ETuple(xs, _) | EInterp(xs, _) => {
+      for x in xs { if !pur_returns_fresh_expr(ctx, x) { return false } }
     }
-  }
-  for b in pur_sub_blocks(e, false) {
-    if !pur_returns_fresh_stmts(ctx, b) {
-      return false
+    EUnary(_, x, _) | EField(x, _, _) | EMove(x, _) | EAs(x, _, _) | ETry(x, _)
+    | ENamedArg(_, _, x, _) | EMutArg(x, _) | EIs(x, _, _) => if !pur_returns_fresh_expr(ctx, x) { return false }
+    EBinary(_, l, r, _) | EIndex(l, r, _) | EScope(l, r, _) | ESpawn(l, r, _) => {
+      if !pur_returns_fresh_expr(ctx, l) { return false }
+      if !pur_returns_fresh_expr(ctx, r) { return false }
     }
+    ECall(c, args, _) | EMethodCall(c, _, args, _) => {
+      if !pur_returns_fresh_expr(ctx, c) { return false }
+      for a in args { if !pur_returns_fresh_expr(ctx, a) { return false } }
+    }
+    EStructLit(_, base, fields, _) => {
+      if base is Some(b) { if !pur_returns_fresh_expr(ctx, b) { return false } }
+      for f in fields { if !pur_returns_fresh_expr(ctx, f.value) { return false } }
+    }
+    EIf(c, t, el, _) => {
+      if !pur_returns_fresh_expr(ctx, c) { return false }
+      if el is Some(x) { if !pur_returns_fresh_expr(ctx, x) { return false } }
+      if !pur_returns_fresh_stmts(ctx, t) { return false }
+    }
+    EMatch(sc, arms, _) => {
+      if !pur_returns_fresh_expr(ctx, sc) { return false }
+      for a in arms {
+        if a.guard_expr is Some(g) { if !pur_returns_fresh_expr(ctx, g) { return false } }
+        if !pur_returns_fresh_expr(ctx, a.body) { return false }
+      }
+    }
+    EBlock(b, _) => if !pur_returns_fresh_stmts(ctx, b) { return false }
+    _ => ()
   }
   true
 }

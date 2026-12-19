@@ -24934,3 +24934,83 @@ test "pir noescape imported function and method agree for live and stub packages
     assert_eq(pir_get_noescape_mask(g, lg, "fn:lib::Box::apply"), 2L)
   }
 }
+
+///|
+test "stub PIR reuse keeps release assertions and default closure identity isolated" {
+  let src =
+    #|pub fn clean() -> Int { 7 }
+    #|pub fn literal() -> Int { debug_assert(false, "boom"); 0 }
+    #|pub fn dynamic(msg : String) -> Int { debug_assert(false, msg); 0 }
+    #|pub fn early() -> Int { debug_assert({ return 42; true }, "boom"); 0 }
+    #|pub fn first(cb~ : () -> Unit = fn() { () }) -> () -> Unit { cb }
+    #|pub fn one() -> () -> Unit { first() }
+    #|pub fn two() -> () -> Unit { first() }
+    #|pub fn same() -> Bool { physical_equal(one(), two()) }
+  let cr = qso_chk("seeded", src, [], [])
+  let tc = cr.tc
+  if emit_pion_stub_checked_tc(cr.pkg, tc, "", "") is Err(e) { assert_true(false, e) }
+  tc.stub_pir_fn_cache.set("stale", None)
+  if emit_pion_stub_checked_tc(cr.pkg, tc, "", "") is Err(e) { assert_true(false, e) }
+  assert_true(!tc.stub_pir_fn_cache.contains("stale"), "stale entry survived stub regeneration")
+  for k in ["clean", "one", "two"] {
+    assert_true(tc.stub_pir_fn_cache.get(sig_feff_auth_key(tc, k)) is Some(Some(_)), k)
+  }
+  for k in ["literal", "dynamic", "early"] {
+    assert_true(!tc.stub_pir_fn_cache.contains(sig_feff_auth_key(tc, k)), k)
+  }
+  let a = pir_lg_new(tc, false)
+  let b = pir_lg_new(tc, true)
+  assert_eq(tc.stub_def_clo_sites.length(), 1)
+  for k in tc.stub_def_clo_sites.keys() {
+    let xs = a.def_clo_sites.get(k).unwrap_or([])
+    let ys = b.def_clo_sites.get(k).unwrap_or([])
+    let orig = tc.stub_def_clo_sites.get(k).unwrap_or([])
+    assert_true(physical_equal(xs[0].0, ys[0].0), "preserve span identity")
+    let n = orig.length()
+    xs.push(xs[0])
+    assert_eq(ys.length(), n)
+    assert_eq(orig.length(), n)
+  }
+  let dev = emit_qbe_package_with_tc(cr.pkg, tc, false).ssa
+  let rel = emit_qbe_package_with_tc(cr.pkg, tc, true).ssa
+  assert_true(dev.contains("pion_debug_assert") && !rel.contains("pion_debug_assert"), dev + rel)
+  assert_true(j2_extract_fn(dev, "function w $pion_pkg_seeded_fn_early(").contains("ret 42"), dev)
+  for k in ["literal", "dynamic", "early"] {
+    assert_true(j2_extract_fn(rel, "function w $pion_pkg_seeded_fn_" + k + "(").contains("ret 0"), rel)
+  }
+  assert_eq(qso_count_substr(dev, "data $__pion_clo_env_"), 1)
+  assert_eq(qso_count_substr(rel, "data $__pion_clo_env_"), 1)
+}
+
+///|
+test "stub PIR reuse derives the noescape mask through a private method" {
+  let src =
+    #|pub struct Pair { pub n : Int, pub m : Int }
+    #|fn Pair::sum(self : Pair) -> Int { self.n + self.m }
+    #|pub fn total(p : Pair) -> Int { p.sum() }
+  let cr = qso_chk("private_method", src, [], [])
+  let (effects, trusted) = sig_resolve_xpkg_feff_from_tc(cr.pkg, cr.tc, true)
+  assert_true(trusted && !effects.contains("Pair::sum"), "private method leaked")
+  assert_eq(effects.get("total").unwrap_or(sig_feff_opaque()).agg_noescape_mask, 1L)
+}
+
+///|
+test "stub PIR reuse purity flags preserve fresh branches and early error returns" {
+  let src =
+    #|pub struct Box { pub n : Int }
+    #|pub fn change(mut x : Int) -> Unit { x = 1 }
+    #|pub fn io(w : World) -> Unit { io_println(w, "ok") }
+    #|pub fn fresh(x : Option[Int]) -> Box {
+    #|  match x {
+    #|    Some(n) => if n > 0 { Box::{ n: n } } else { Box::{ n: 0 } }
+    #|    None => Box::{ n: 1 }
+    #|  }
+    #|}
+    #|pub fn relay(x : Result[Int, String]) -> Result[Int, String] { let _ = x?; x }
+  let cr = qso_chk("purity", src, [], [])
+  assert_eq(pur_fn_flags(cr.tc, "change", 0), 0)
+  assert_eq(pur_fn_flags(cr.tc, "io", 0), 0)
+  assert_eq(pur_fn_flags(cr.tc, "fresh", 0), PUR_P | PUR_R)
+  assert_eq(pur_fn_flags(cr.tc, "relay", 0), PUR_P)
+  assert_eq(pure_mark_lines(cr.pkg, Some(cr.tc), Map([])), PURE_MARK + "fresh|PR\n" + PURE_MARK + "relay|P\n")
+}
