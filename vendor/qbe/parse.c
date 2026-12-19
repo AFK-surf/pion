@@ -722,10 +722,11 @@ parseref()
 	Con c;
 	int tok;
 
-	memset(&c, 0, sizeof c);
-	switch ((tok = next())) {
-	case Ttmp:
+	tok = next();
+	if (tok == Ttmp)
 		return tmpref();
+	memset(&c, 0, sizeof c);
+	switch (tok) {
 	case Tint:
 		c.type = CBits;
 		c.bits.i = tokval.num;
@@ -943,13 +944,17 @@ closeblk()
 static PState
 parseline(PState ps)
 {
-	Ref arg[NPred] = {R};
+	Ref arg[NPred];
 	Blk *blk[NPred];
 	Phi *phi;
 	Ref r;
 	Blk *b;
 	Con *c;
 	int t, op, i, k, ty;
+
+	arg[0] = R;
+	arg[1] = R;
+	arg[2] = R;
 
 	t = nextnl();
 	if (ps == PLbl && t != Tlbl && t != Trbrace)
@@ -1207,24 +1212,26 @@ typecheck(Fn *fn)
 			}
 	}
 	for (b=fn->start; b; b=b->link) {
-		bszero(pb);
-		for (n=0; n<b->npred; n++)
-			bsset(pb, b->pred[n]->id);
-		for (p=b->phi; p; p=p->link) {
-			bszero(ppb);
-			t = &fn->tmp[p->to.val];
-			for (n=0; n<p->narg; n++) {
-				k = t->cls;
-				if (bshas(ppb, p->blk[n]->id))
-					err("multiple entries for @%s in phi %%%s",
-						p->blk[n]->name, t->name);
-				if (!usecheck(p->arg[n], k, fn))
-					err("invalid type for operand %%%s in phi %%%s",
-						fn->tmp[p->arg[n].val].name, t->name);
-				bsset(ppb, p->blk[n]->id);
+		if (b->phi) {
+			bszero(pb);
+			for (n=0; n<b->npred; n++)
+				bsset(pb, b->pred[n]->id);
+			for (p=b->phi; p; p=p->link) {
+				bszero(ppb);
+				t = &fn->tmp[p->to.val];
+				for (n=0; n<p->narg; n++) {
+					k = t->cls;
+					if (bshas(ppb, p->blk[n]->id))
+						err("multiple entries for @%s in phi %%%s",
+							p->blk[n]->name, t->name);
+					if (!usecheck(p->arg[n], k, fn))
+						err("invalid type for operand %%%s in phi %%%s",
+							fn->tmp[p->arg[n].val].name, t->name);
+					bsset(ppb, p->blk[n]->id);
+				}
+				if (!bsequal(pb, ppb))
+					err("predecessors not matched in phi %%%s", t->name);
 			}
-			if (!bsequal(pb, ppb))
-				err("predecessors not matched in phi %%%s", t->name);
 		}
 		for (i=b->ins; i<&b->ins[b->nins]; i++)
 			for (n=0; n<2; n++) {
@@ -1311,7 +1318,7 @@ parsefn(Lnk *lnk)
 	curf = alloc(sizeof *curf);
 	curf->ntmp = 0;
 	curf->ncon = 2;
-	curf->tmp = vnew(curf->ntmp, sizeof curf->tmp[0], PFn);
+	curf->tmp = vnew(Tmp0 * 2, sizeof curf->tmp[0], PFn);
 	curf->con = vnew(curf->ncon, sizeof curf->con[0], PFn);
 	for (i=0; i<Tmp0; ++i)
 		if (T.fpr0 <= i && i < T.fpr0 + T.nfpr)

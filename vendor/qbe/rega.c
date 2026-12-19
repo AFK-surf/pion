@@ -832,17 +832,45 @@ rega(Fn *fn)
 	rsave_mask = 0;
 	for (r=0; T.rsave[r]>=0; r++)
 		rsave_mask |= BIT(T.rsave[r]);
+	static SnapMap *sc_end, *sc_beg;
+	static size_t sc_snap_cap;
+	static int8_t *sc_cur_reg, *sc_aux_reg;
+	static size_t sc_reg_cap;
+	size_t nreg;
+
 	blk = alloc(fn->nblk * sizeof blk[0]);
-	end = alloc(fn->nblk * sizeof end[0]);
-	beg = alloc(fn->nblk * sizeof beg[0]);
+	if ((size_t)fn->nblk > sc_snap_cap) {
+		size_t nc = sc_snap_cap ? sc_snap_cap : 64;
+		while (nc < (size_t)fn->nblk)
+			nc *= 2;
+		sc_end = realloc(sc_end, nc * sizeof *sc_end);
+		sc_beg = realloc(sc_beg, nc * sizeof *sc_beg);
+		if (!sc_end || !sc_beg)
+			die("rega, out of memory");
+		sc_snap_cap = nc;
+	}
+	end = sc_end;
+	beg = sc_beg;
 	allocd = alloc(fn->nblk * sizeof allocd[0]);
 	entryregs = alloc(fn->nblk * sizeof *entryregs);
 	livein_t = alloc(fn->nblk * sizeof *livein_t);
 	nlivein_t = alloc(fn->nblk * sizeof *nlivein_t);
-	cur_reg = alloc((size_t)(fn->ntmp ? fn->ntmp : 1));
-	aux_reg = alloc((size_t)(fn->ntmp ? fn->ntmp : 1));
-	memset(cur_reg, -1, (size_t)(fn->ntmp ? fn->ntmp : 1));
-	memset(aux_reg, -1, (size_t)(fn->ntmp ? fn->ntmp : 1));
+	nreg = fn->ntmp ? (size_t)fn->ntmp : 1;
+	if (nreg > sc_reg_cap) {
+		size_t old_cap = sc_reg_cap;
+		size_t nc = old_cap ? old_cap : 256;
+		while (nc < nreg)
+			nc *= 2;
+		sc_cur_reg = realloc(sc_cur_reg, nc * sizeof *sc_cur_reg);
+		sc_aux_reg = realloc(sc_aux_reg, nc * sizeof *sc_aux_reg);
+		if (!sc_cur_reg || !sc_aux_reg)
+			die("rega, out of memory");
+		memset(sc_cur_reg + old_cap, -1, (nc - old_cap) * sizeof *sc_cur_reg);
+		memset(sc_aux_reg + old_cap, -1, (nc - old_cap) * sizeof *sc_aux_reg);
+		sc_reg_cap = nc;
+	}
+	cur_reg = sc_cur_reg;
+	aux_reg = sc_aux_reg;
 
 	loop = 0;
 	hascall = 0;
@@ -1182,6 +1210,10 @@ rega(Fn *fn)
 		b->phi = 0;
 	fn->reg = regu;
 	sunk = sinktablehomes(fn, end);
+	if (qbe_check) {
+		for (t = 0; t < fn->ntmp; t++)
+			assert(cur_reg[t] == -1 && aux_reg[t] == -1);
+	}
 
 	if (debug['R']) {
 		fprintf(stderr, "\n> Register allocation statistics:\n");

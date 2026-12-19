@@ -1131,3 +1131,113 @@ EOF
 "$CC_BIN" -O2 "$TMP/prc_main.c" "$TMP/prc_host.o" -o "$TMP/prc_run_obj"
 "$TMP/prc_run_obj"
 echo "[PASS] post_rega_copy: amd64_sysv/amd64_win/arm64/arm64_apple/rv64 (-K, text + --obj) + fwd/cfg/bwd/unified-ret + 8 negative controls + host run"
+
+# E183: Compile-speed bit-identical invariants (chunk pool + oversized chunk,
+# rega scratch reuse, gcm elimsunk cascade, amd64 rematindex/foldoperandloads
+# hit & fast-skip, color_spill_slots nwords > 1, --obj-batch util_reset).
+CSI="$DIR/compile_speed_invariants.ssa"
+for t in amd64_sysv amd64_win arm64 arm64_apple arm64_win rv64; do
+  "$QBE" -t "$t" -o "$TMP/csi_$t.s" "$CSI"
+  "$QBE" -K -t "$t" -o "$TMP/csi_${t}_k.s" "$CSI"
+  cmp "$TMP/csi_$t.s" "$TMP/csi_${t}_k.s"
+  if [ "$t" != rv64 ]; then
+    "$QBE" -t "$t" --obj -o "$TMP/csi_$t.o" "$CSI"
+    "$QBE" -K -t "$t" --obj -o "$TMP/csi_${t}_k.o" "$CSI"
+    cmp "$TMP/csi_$t.o" "$TMP/csi_${t}_k.o"
+  fi
+done
+# Verify --obj-batch resets chunk pool cleanly and emits byte-identical .o
+"$QBE" -K -t amd64_sysv --obj-batch "$CSI" "$TMP/csi_b1.o" "$CSI" "$TMP/csi_b2.o"
+cmp "$TMP/csi_amd64_sysv.o" "$TMP/csi_b1.o"
+cmp "$TMP/csi_amd64_sysv.o" "$TMP/csi_b2.o"
+# Structural assertions on amd64_sysv assembly
+awk '/^e183_rematindex_hit:/,/\/\* end function/' "$TMP/csi_amd64_sysv.s" > "$TMP/csi_remat.s"
+grep -q ', 8)' "$TMP/csi_remat.s" || { cat "$TMP/csi_remat.s" >&2; echo "FAIL: E183 rematindex did not emit scaled SIB" >&2; exit 1; }
+if grep -q 'shlq' "$TMP/csi_remat.s"; then
+  cat "$TMP/csi_remat.s" >&2
+  echo "FAIL: E183 rematindex did not eliminate dead shlq" >&2
+  exit 1
+fi
+awk '/^e183_foldload_hit:/,/\/\* end function/' "$TMP/csi_amd64_sysv.s" > "$TMP/csi_fold.s"
+grep -q 'cmpq (' "$TMP/csi_fold.s" || { cat "$TMP/csi_fold.s" >&2; echo "FAIL: E183 foldoperandloads missed cmpq" >&2; exit 1; }
+grep -q 'subsd (' "$TMP/csi_fold.s" || { cat "$TMP/csi_fold.s" >&2; echo "FAIL: E183 foldoperandloads missed subsd" >&2; exit 1; }
+grep -q 'divsd (' "$TMP/csi_fold.s" || { cat "$TMP/csi_fold.s" >&2; echo "FAIL: E183 foldoperandloads missed divsd" >&2; exit 1; }
+"$QBE" -d G -t amd64_sysv -o /dev/null "$CSI" 2> "$TMP/csi_gcm.ir"
+awk '/Function e183_gcm_elimsunk/{f=1;next} /Function /{f=0} f' "$TMP/csi_gcm.ir" | awk '/After GCM:/{g=1;next} g' > "$TMP/csi_gcm_fn.ir"
+if grep -qE '%dead1|%dead2|%addr =l|%snk\.2|%snk\.3|%snk\.4' "$TMP/csi_gcm_fn.ir"; then
+  cat "$TMP/csi_gcm_fn.ir" >&2
+  echo "FAIL: E183 gcm elimsunk left dead cascading defs in IR" >&2
+  exit 1
+fi
+cat > "$TMP/csi_main.c" << 'EOF'
+#include <stdint.h>
+#include <stdio.h>
+
+int64_t e183_helper(int64_t a, int64_t b) { return a * 3 + b; }
+
+extern int64_t e183_oversize_alloc(int64_t x, int32_t c);
+extern int64_t e183_reuse_check(int64_t a, int64_t b, int32_t n);
+extern int64_t e183_gcm_elimsunk(int64_t x, int64_t y, const int64_t *p, int32_t c);
+extern int64_t e183_rematindex_hit(const int64_t *b1, const int64_t *b2, int64_t idx, int32_t c);
+extern int64_t e183_rematindex_skip(const int64_t *b, int64_t off);
+extern double  e183_foldload_hit(const int64_t *pi, const double *pd, int64_t x, double y);
+extern int64_t e183_foldload_skip(int64_t x, int64_t y);
+extern int64_t e183_spill_nwords2(const int64_t *arr, int64_t seed, int32_t branch);
+
+int main(void) {
+	if (e183_oversize_alloc(100, 0) != 100 + 279 + 10) { fprintf(stderr, "oversize_alloc(0) fail\n"); return 1; }
+	if (e183_oversize_alloc(100, 5) != 100 + 279 + 20) { fprintf(stderr, "oversize_alloc(5) fail\n"); return 1; }
+
+	int64_t acc = 7;
+	for (int i = 0; i < 4; i++) acc = e183_helper(acc, 5) + 3;
+	if (e183_reuse_check(7, 5, 4) != acc || e183_reuse_check(7, 5, 0) != 7) {
+		fprintf(stderr, "reuse_check fail\n"); return 1;
+	}
+
+	int64_t arr1[16], arr2[16];
+	for (int i = 0; i < 16; i++) { arr1[i] = 1000 + i * 17; arr2[i] = 2000 + i * 23; }
+	if (e183_gcm_elimsunk(2, 3, arr1, 1) != arr1[6] || e183_gcm_elimsunk(2, 3, arr1, 0) != arr1[6] + 5) {
+		fprintf(stderr, "gcm_elimsunk fail\n"); return 1;
+	}
+	if (e183_rematindex_hit(arr1, arr2, 5, 1) != arr1[5] || e183_rematindex_hit(arr1, arr2, 5, 0) != arr2[5]) {
+		fprintf(stderr, "rematindex_hit fail\n"); return 1;
+	}
+	if (e183_rematindex_skip(arr1, 24) != arr1[3]) {
+		fprintf(stderr, "rematindex_skip fail\n"); return 1;
+	}
+
+	int64_t cmpv = 50;
+	double dv = 4.0;
+	if (e183_foldload_hit(&cmpv, &dv, 10, 20.0) != 16.0 || e183_foldload_hit(&cmpv, &dv, 60, 20.0) != 5.0) {
+		fprintf(stderr, "foldload_hit fail\n"); return 1;
+	}
+	if (e183_foldload_skip(40, 50) != 1 || e183_foldload_skip(60, 50) != 0) {
+		fprintf(stderr, "foldload_skip fail\n"); return 1;
+	}
+
+	int64_t big[72];
+	for (int i = 0; i < 72; i++) big[i] = 10000 + i * 37;
+	for (int br = 0; br <= 1; br++) {
+		int64_t seed = 19;
+		int64_t c1 = e183_helper(seed, 7);
+		int64_t p1 = e183_helper(c1, br ? 11 : 13);
+		for (int i = 0; i < 12; i++) p1 += big[br ? i : (i + 12)];
+		for (int i = 0; i < 72; i++) p1 += big[i];
+		int64_t p2 = e183_helper(p1, 17);
+		for (int i = 0; i < 32; i++) p2 += big[i];
+		int64_t got = e183_spill_nwords2(big, seed, br);
+		if (got != p2) {
+			fprintf(stderr, "spill_nwords2(%d) got=%lld want=%lld\n", br, (long long)got, (long long)p2);
+			return 1;
+		}
+	}
+	return 0;
+}
+EOF
+"$QBE" -K -o "$TMP/csi_host.s" "$CSI"
+"$CC_BIN" -O2 "$TMP/csi_main.c" "$TMP/csi_host.s" -o "$TMP/csi_run"
+"$TMP/csi_run"
+"$QBE" -K --obj -o "$TMP/csi_host.o" "$CSI"
+"$CC_BIN" -O2 "$TMP/csi_main.c" "$TMP/csi_host.o" -o "$TMP/csi_run_obj"
+"$TMP/csi_run_obj"
+echo "[PASS] compile_speed_invariants: 6 targets (-K, text + --obj + --obj-batch) + rematindex/foldload/elimsunk/nwords2 + host run"

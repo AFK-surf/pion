@@ -688,11 +688,22 @@ color_spill_slots(Fn *fn)
 					}
 				} while (changed);
 			} else {
+				int *u_lo = alloc((size_t)nblk * sizeof *u_lo);
+				int *u_hi = alloc((size_t)nblk * sizeof *u_hi);
+				int *in_lo = alloc((size_t)nblk * sizeof *in_lo);
+				int *in_hi = alloc((size_t)nblk * sizeof *in_hi);
+				for (bi = 0; bi < nblk; bi++) {
+					u_lo[bi] = nwords;
+					u_hi[bi] = -1;
+					in_lo[bi] = nwords;
+					in_hi[bi] = -1;
+				}
 				for (bi = 0; bi < nblk; bi++) {
 					if (!(blk_touch[bi] & 1))
 						continue;
 					uint64_t *ub = use_bs + (size_t)bi * (size_t)nwords;
 					uint64_t *db = def_bs + (size_t)bi * (size_t)nwords;
+					int ulo = nwords, uhi = -1;
 					b = fn->rpo[bi];
 					for (k = 0; k < b->nins; k++) {
 						int d = -1;
@@ -704,13 +715,21 @@ color_spill_slots(Fn *fn)
 							continue;
 						if (r1 == RSlot && rsval(i->arg[0]) >= base) {
 							u = s2id[rsval(i->arg[0]) - base];
-							if (!(db[u / 64] & (1ULL << (u % 64))))
-								ub[u / 64] |= 1ULL << (u % 64);
+							int wd = u / 64;
+							if (!(db[wd] & (1ULL << (u % 64)))) {
+								ub[wd] |= 1ULL << (u % 64);
+								if (wd < ulo) ulo = wd;
+								if (wd > uhi) uhi = wd;
+							}
 						}
 						if (!isstore(i->op) && r2 == RSlot && rsval(i->arg[1]) >= base) {
 							u = s2id[rsval(i->arg[1]) - base];
-							if (!(db[u / 64] & (1ULL << (u % 64))))
-								ub[u / 64] |= 1ULL << (u % 64);
+							int wd = u / 64;
+							if (!(db[wd] & (1ULL << (u % 64)))) {
+								ub[wd] |= 1ULL << (u % 64);
+								if (wd < ulo) ulo = wd;
+								if (wd > uhi) uhi = wd;
+							}
 						}
 						if (isstore(i->op) && r2 == RSlot && rsval(i->arg[1]) >= base
 						&& !req(i->arg[0], i->arg[1])) {
@@ -728,41 +747,74 @@ color_spill_slots(Fn *fn)
 					}
 					if (rtype(b->jmp.arg) == RSlot && rsval(b->jmp.arg) >= base) {
 						u = s2id[rsval(b->jmp.arg) - base];
-						if (!(db[u / 64] & (1ULL << (u % 64))))
-							ub[u / 64] |= 1ULL << (u % 64);
+						int wd = u / 64;
+						if (!(db[wd] & (1ULL << (u % 64)))) {
+							ub[wd] |= 1ULL << (u % 64);
+							if (wd < ulo) ulo = wd;
+							if (wd > uhi) uhi = wd;
+						}
 					}
+					u_lo[bi] = ulo;
+					u_hi[bi] = uhi;
 				}
 				do {
 					changed = 0;
 					for (bi = nblk; bi > 0; ) {
 						uint64_t *ob, *ib, *ub, *db;
+						int lo, hi;
 						bi--;
 						b = fn->rpo[bi];
 						ob = out_bs + (size_t)bi * (size_t)nwords;
 						ib = in_bs + (size_t)bi * (size_t)nwords;
 						ub = use_bs + (size_t)bi * (size_t)nwords;
 						db = def_bs + (size_t)bi * (size_t)nwords;
-						memset(ob, 0, (size_t)nwords * sizeof *ob);
+						lo = u_lo[bi];
+						hi = u_hi[bi];
 						if (b->s1) {
-							const uint64_t *si = in_bs + (size_t)b->s1->id * (size_t)nwords;
-							for (w = 0; w < nwords; w++) ob[w] |= si[w];
+							uint sid = b->s1->id;
+							int slo = in_lo[sid], shi = in_hi[sid];
+							if (slo <= shi) {
+								const uint64_t *si = in_bs + (size_t)sid * (size_t)nwords;
+								for (w = slo; w <= shi; w++) ob[w] |= si[w];
+								if (slo < lo) lo = slo;
+								if (shi > hi) hi = shi;
+							}
 						}
 						if (b->s2) {
-							const uint64_t *si = in_bs + (size_t)b->s2->id * (size_t)nwords;
-							for (w = 0; w < nwords; w++) ob[w] |= si[w];
+							uint sid = b->s2->id;
+							int slo = in_lo[sid], shi = in_hi[sid];
+							if (slo <= shi) {
+								const uint64_t *si = in_bs + (size_t)sid * (size_t)nwords;
+								for (w = slo; w <= shi; w++) ob[w] |= si[w];
+								if (slo < lo) lo = slo;
+								if (shi > hi) hi = shi;
+							}
 						}
 						if (b->jmp.type == Jjtbl) {
 							for (uint32_t jk = 0; jk < b->njtbl; jk++) {
-								const uint64_t *si = in_bs + (size_t)b->jtbl[jk]->id * (size_t)nwords;
-								for (w = 0; w < nwords; w++) ob[w] |= si[w];
+								uint sid = b->jtbl[jk]->id;
+								int slo = in_lo[sid], shi = in_hi[sid];
+								if (slo <= shi) {
+									const uint64_t *si = in_bs + (size_t)sid * (size_t)nwords;
+									for (w = slo; w <= shi; w++) ob[w] |= si[w];
+									if (slo < lo) lo = slo;
+									if (shi > hi) hi = shi;
+								}
 							}
 						}
-						for (w = 0; w < nwords; w++) {
-							uint64_t ni = ub[w] | (ob[w] & ~db[w]);
-							if (ni != ib[w]) {
-								ib[w] = ni;
-								changed = 1;
+						if (lo <= hi) {
+							int ilo = in_lo[bi], ihi = in_hi[bi];
+							for (w = lo; w <= hi; w++) {
+								uint64_t ni = ub[w] | (ob[w] & ~db[w]);
+								if (ni != ib[w]) {
+									ib[w] = ni;
+									if (w < ilo) ilo = w;
+									if (w > ihi) ihi = w;
+									changed = 1;
+								}
 							}
+							in_lo[bi] = ilo;
+							in_hi[bi] = ihi;
 						}
 					}
 				} while (changed);

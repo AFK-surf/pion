@@ -283,31 +283,49 @@ lateblk(Fn *fn, uint bid)
 }
 
 static void
-addgcmins(Fn *fn, Ins *vins, uint nins)
+addgcmins(Fn *fn, Ins *vins, uint nins, int refresh_defs)
 {
 	Ins *i;
 	Tmp *t;
 	Blk *b;
 
+	if (nins == 0)
+		return;
+	if (refresh_defs)
+		for (b=fn->start; b; b=b->link)
+			b->visit = 0;
 	for (i=vins; i<&vins[nins]; i++) {
 		assert(rtype(i->to) == RTmp);
 		t = &fn->tmp[i->to.val];
 		b = fn->rpo[t->gcmbid];
 		addins(&b->ins, &b->nins, i);
+		if (refresh_defs)
+			b->visit = 1;
 	}
+	if (refresh_defs)
+		for (b=fn->start; b; b=b->link) {
+			if (!b->visit)
+				continue;
+			b->visit = 0;
+			for (i=b->ins; i<&b->ins[b->nins]; i++)
+				if (!req(i->to, R)) {
+					t = &fn->tmp[i->to.val];
+					t->def = i;
+					t->bid = b->id;
+				}
+		}
 }
 
 /* move live instructions to the
  * end of their target block; use-
  * before-def errors are fixed by
  * schedblk */
-static int
+static void
 gcmmove(Fn *fn)
 {
 	Tmp *t;
 	Ins *vins, *i;
 	uint nins;
-	int changed = 0;
 
 	nins = 0;
 	vins = vnew(nins, sizeof vins[0], PFn);
@@ -325,10 +343,9 @@ gcmmove(Fn *fn)
 		if (t->gcmbid != NOBID)
 			addins(&vins, &nins, i);
 		*i = (Ins){.op = Onop};
-		changed = 1;
+		t->def = 0;
 	}
-	addgcmins(fn, vins, nins);
-	return changed;
+	addgcmins(fn, vins, nins, 1);
 }
 
 /* dfs ordering */
@@ -538,31 +555,91 @@ sink(Fn *fn)
 				sinkref(fn, b, &i->arg[1]);
 		sinkref(fn, b, &b->jmp.arg);
 	}
-	addgcmins(fn, curi, &insb[NIns] - curi);
+	addgcmins(fn, curi, &insb[NIns] - curi, 0);
+}
+
+static void
+elimsunk_push(int **wl, size_t *cap, size_t *nw, int t)
+{
+	if (*nw == *cap) {
+		size_t nc = *cap ? *cap * 2 : 64;
+		if (nc < *cap || nc > SIZE_MAX / sizeof **wl)
+			die("elimsunk, worklist overflow");
+		*wl = realloc(*wl, nc * sizeof **wl);
+		if (!*wl)
+			die("elimsunk, out of memory");
+		*cap = nc;
+	}
+	(*wl)[(*nw)++] = t;
 }
 
 static void
 elimsunk(Fn *fn)
 {
+	static int *wl;
+	static size_t wl_cap;
 	Blk *b;
+	Phi *p;
 	Ins *i;
-	int changed;
+	Tmp *tmp = fn->tmp;
+	size_t nw = 0;
+	int t, m;
+	uint a;
 
-	do {
-		changed = 0;
-		for (b=fn->start; b; b=b->link)
-			for (i=b->ins; i<&b->ins[b->nins]; i++)
-				if (i->op != Onop
-				&& !pinned_fn(fn, i)
-				&& rtype(i->to) == RTmp
-				&& i->to.val >= Tmp0
-				&& fn->tmp[i->to.val].nuse == 0) {
-					*i = (Ins){.op = Onop};
-					changed = 1;
+	for (t=Tmp0; t<fn->ntmp; t++) {
+		tmp[t].def = 0;
+		tmp[t].bid = NOBID;
+		tmp[t].nuse = 0;
+	}
+	for (b=fn->start; b; b=b->link) {
+		for (p=b->phi; p; p=p->link) {
+			if (rtype(p->to) == RTmp && p->to.val >= Tmp0)
+				tmp[p->to.val].bid = b->id;
+			for (a=0; a<p->narg; a++)
+				if (rtype(p->arg[a]) == RTmp && p->arg[a].val >= Tmp0)
+					tmp[p->arg[a].val].nuse++;
+		}
+		for (i=b->ins; i<&b->ins[b->nins]; i++) {
+			if (i->op == Onop)
+				continue;
+			if (!req(i->to, R) && rtype(i->to) == RTmp && i->to.val >= Tmp0) {
+				tmp[i->to.val].def = i;
+				tmp[i->to.val].bid = b->id;
+			}
+			for (m=0; m<2; m++)
+				if (rtype(i->arg[m]) == RTmp && i->arg[m].val >= Tmp0)
+					tmp[i->arg[m].val].nuse++;
+		}
+		if (rtype(b->jmp.arg) == RTmp && b->jmp.arg.val >= Tmp0)
+			tmp[b->jmp.arg.val].nuse++;
+	}
+	for (t=Tmp0; t<fn->ntmp; t++) {
+		i = tmp[t].def;
+		if (i && i->op != Onop && !pinned_fn(fn, i) && tmp[t].nuse == 0)
+			elimsunk_push(&wl, &wl_cap, &nw, t);
+	}
+	while (nw > 0) {
+		Ref args[2];
+		t = wl[--nw];
+		i = tmp[t].def;
+		if (!i || i->op == Onop || pinned_fn(fn, i) || tmp[t].nuse != 0)
+			continue;
+		args[0] = i->arg[0];
+		args[1] = i->arg[1];
+		*i = (Ins){.op = Onop};
+		tmp[t].def = 0;
+		tmp[t].bid = NOBID;
+		for (m=0; m<2; m++) {
+			if (rtype(args[m]) == RTmp && args[m].val >= Tmp0) {
+				int tv = args[m].val;
+				if (tmp[tv].nuse > 0 && --tmp[tv].nuse == 0) {
+					Ins *di = tmp[tv].def;
+					if (di && di->op != Onop && !pinned_fn(fn, di))
+						elimsunk_push(&wl, &wl_cap, &nw, tv);
 				}
-		if (changed)
-			filluse(fn);
-	} while (changed);
+			}
+		}
+	}
 }
 
 /* requires use dom
@@ -584,17 +661,12 @@ gcm(Fn *fn)
 	}
 	for (bid=0; bid<fn->nblk; bid++)
 		earlyblk(fn, bid);
-	int chg = 0;
 	for (bid=0; bid<fn->nblk; bid++)
-		chg |= lateblk(fn, bid);
+		lateblk(fn, bid);
 
-	chg |= gcmmove(fn);
-	if (chg)
-		filluse(fn);
+	gcmmove(fn);
 	curi = &insb[NIns];
 	sink(fn);
-	if (curi != &insb[NIns])
-		filluse(fn);
 	elimsunk(fn);
 	schedblk(fn);
 	for (Blk *b = fn->start; b; b = b->link)
