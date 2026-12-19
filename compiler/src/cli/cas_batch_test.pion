@@ -1,0 +1,85 @@
+///|
+fn cas_batch_test_dir(w : World) -> String {
+  match drv_mktemp_dir_near(w, drv_temp_dir(w) + "/cas-batch") {
+    Ok(d) => d
+    Err(e) => panic(e)
+  }
+}
+
+///|
+test "CAS batch sizes match individual no-follow queries" (w : World) {
+  let d = cas_batch_test_dir(w)
+  let keys = ["abc", "usig:def", "../abc", "absent", "abc", "testbin:missing"]
+  for key in ["abc", "usig:def"] {
+    for file in drv_cas_key_files(key) {
+      let (bucket, name) = file
+      let dir = d + "/" + bucket
+      let _ = fs_mkdir_p(w, dir)
+      if fs_write(w, dir + "/" + name, name) is Err(_) {
+        panic("cannot write CAS fixture")
+      }
+    }
+  }
+  if c_cli_is_windows() == 0 && !fs_symlink(w, "abc.o", d + "/obj/absent.o") {
+    panic("cannot create CAS symlink")
+  }
+  let sizes = drv_cas_keys_disk_bytes_batch(w, d, keys)
+  let mut i = 0
+  for key in keys {
+    let mut expected = 0L
+    for file in drv_cas_key_files(key) {
+      let (bucket, name) = file
+      let n = c_cli_cas_file_size_nofollow(drv_cpath(d), drv_cpath(bucket), drv_cpath(name))
+      if n > 0L {
+        expected = expected + n
+      }
+    }
+    if sizes[i] != expected || drv_cas_key_disk_bytes(w, d, key) != expected {
+      panic("wrong CAS size for " + key)
+    }
+    i = i + 1
+  }
+  if sizes[0] == 0L || sizes[1] == 0L || sizes[2] + sizes[3] + sizes[5] != 0L {
+    panic("unexpected missing or unsafe CAS accounting")
+  }
+  drv_rm_rf(w, d)
+}
+
+///|
+test "CAS manifest batch pins peers and cleans failed and skipped files" (w : World) {
+  let d = cas_batch_test_dir(w)
+  let pin = drv_cas_pin_open(w, d)
+  let keys = ["first", "second", "third"]
+  let paths = [d + "/first.objs", d + "/second.objs", d + "/third.objs"]
+  let tmps = [d + "/first.tmp", d + "/second.tmp", d + "/third.tmp"]
+  for path in tmps {
+    let _ = fs_write(w, path, "manifest")
+  }
+  // A peer publishes the first entry after staging. The second cannot
+  // replace a directory. The third must never reach its destination.
+  let _ = fs_write(w, paths[0], "manifest")
+  let _ = fs_mkdir_p(w, paths[1])
+  let sizes : Array[Int64] = []
+  let status = drv_cas_publish_files_pinned_batch(w, d, pin, keys, tmps, paths, out_sizes=sizes)
+  if sizes.length() != 1 || sizes[0] != 8L {
+    panic("wrong published manifest size")
+  }
+  if status[0] != 1 || status[1] != -1 || status[2] != 0 || pin.flushed_len != 3 {
+    panic("unexpected CAS publication status")
+  }
+  if fs_size(w, paths[0]) != 8L || drv_lstat_kind(paths[1]) != 2 || drv_lstat_kind(paths[2]) != 0 {
+    panic("wrong CAS destinations")
+  }
+  for path in tmps {
+    if drv_lstat_kind(path) != 0 {
+      panic("leaked manifest " + path)
+    }
+  }
+  drv_cas_pin_close(w, pin)
+  let _ = fs_write(w, tmps[2], "manifest")
+  let skipped = drv_cas_publish_files_pinned_batch(w, d, pin, [keys[2]], [tmps[2]], [paths[2]])
+  if skipped[0] != 0 || drv_lstat_kind(tmps[2]) != 0 || drv_lstat_kind(paths[2]) != 0 {
+    panic("unavailable pin must discard the staged file")
+  }
+  drv_rm_rf(w, d)
+}

@@ -429,6 +429,7 @@ char    *pion_cli_cas_list_bucket_sizes_nofollow(const char *cache_dir, const ch
 char    *pion_cli_list_dir_exact(const char *path);
 int32_t  pion_cli_cas_unlink_in_bucket_nofollow(const char *cache_dir, const char *bucket, const char *name);
 int64_t  pion_cli_cas_unlink_regular_if_old(const char *cache_dir, const char *bucket, const char *name, int64_t now_ms, int64_t grace_ms);
+char    *pion_cli_cas_bucket_sizes_nofollow(const char *cache_dir, const char *bucket, const char *names_nl);
 int64_t  pion_cli_cas_file_size_nofollow(const char *cache_dir, const char *bucket, const char *name);
 char    *pion_cli_cas_dir_stats_nofollow(const char *root_dir, const char *subdir);
 char    *pion_fs_readlink(const char *path);
