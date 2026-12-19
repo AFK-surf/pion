@@ -391,6 +391,7 @@ char    *pion_cli_uname_sm(void);
 int32_t  pion_cli_linux_host_arch(void);
 int32_t  pion_cli_cpu_count(void);
 int32_t  pion_cli_pid_alive(int64_t pid);
+void     pion_cli_unwatch_parent(void);
 int32_t  pion_cli_watch_parent(int64_t expected_ppid);
 char*    pion_cli_self_exe_path(void);
 char*    pion_cli_self_image_id(void);

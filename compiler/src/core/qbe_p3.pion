@@ -4558,7 +4558,7 @@ fn qbe_write_const_data_decls(
   while kci < g.const_order.length() {
     let cname = g.const_order[kci]
     let sym = if unit { "$pion_const_" + cname } else { qbe_local_const_sym(g, cname) }
-    let shared = tc.const_pub.get(cname) == Some(true) || tc.exports_internals || (g.release && tc.xpkg_tables.get(cname) == Some(true))
+    let shared = tc.const_pub.get(cname) == Some(true) || tc.exports_internals || g.export_internals || (g.release && tc.xpkg_tables.get(cname) == Some(true))
     let export = unit || (pub_export && tc.multi_pkg && shared)
     qbe_emit_const_data_decl(out, g, tc, cname, sym, export, static_rhs.get(cname))
     kci = kci + 1
@@ -4651,6 +4651,8 @@ pub fn emit_qbe_package_multi_entry_target_opts_syms(
   prof_sites~ : Bool = false,
   init_symbol~ : String = "",
   embed~ : EmbedTable = embed_table_empty(),
+  slice_idx~ : Int = 0,
+  slice_cnt~ : Int = 1,
 ) -> QbeEmitResult {
   let g = qbe_new_for_target_name(tc, release, false, target_wasm, target_name)
   g.embed = embed
@@ -4665,7 +4667,9 @@ pub fn emit_qbe_package_multi_entry_target_opts_syms(
     g.init_symbol = init_symbol
   }
   g.j2_disable_mask = j2_disable_mask
-  let export_internals = tc.exports_internals
+  let slicing = slice_cnt > 1
+  let is_slice0 = !slicing || slice_idx == 0
+  let export_internals = tc.exports_internals || slicing
   g.export_internals = export_internals
   let const_decls : Array[ConstDecl] = []
   let tl_decls : Array[ConstDecl] = []
@@ -4678,22 +4682,31 @@ pub fn emit_qbe_package_multi_entry_target_opts_syms(
   let init_sym_matches_custom = is_entry &&
     init_symbol.length() > 0 &&
     "$" + init_symbol == init_sym
-  let (init_consts_code, const_static_rhs, has_runtime_consts, needs_guard) = if has_init {
+  let (init_consts_code, const_static_rhs, has_runtime_consts, needs_guard) = if is_slice0 && has_init {
     qbe_emit_init_consts_block(g, tc, const_decls, dep_pkg_names, init_sym, init_guard_sym, tc.multi_pkg || init_sym_matches_custom)
   } else {
+    // Only the owner allocates literal tables. Other slices can still elide
+    // extern init calls when the checker proved every constant static.
+    if !is_slice0 && tc.pkg_no_runtime_init {
+      for cd in const_decls {
+        g.const_static_syms.set("const:" + tc.pkg_name + "::" + cd.name, true)
+      }
+    }
     ("", Map([]), false, false)
   }
 
   let ext_init_sym = if has_init { init_sym } else { "" }
   let ext_guard_sym = if has_init { init_guard_sym } else { "" }
   let fns_buf = StringBuilder()
-  let mut fi = 0
+  let mut fi = if slicing { slice_idx } else { 0 }
   while fi < pkg.files.length() {
     g.cur_file_idx = fi
     qbe_emit_file_fns(g, pkg.files[fi], ext_init_sym, ext_guard_sym, [], "", fns_buf)
-    fi = fi + 1
+    fi = fi + (if slicing { slice_cnt } else { 1 })
   }
-  qbe_emit_tl_decls(g, tc, tl_decls, fns_buf, tc.multi_pkg || export_internals)
+  if is_slice0 {
+    qbe_emit_tl_decls(g, tc, tl_decls, fns_buf, tc.multi_pkg || export_internals)
+  }
   qbe_drain_mono_queue(g, fns_buf)
   if g.mono_error != "" {
     return QbeEmitResult::{ error_json: g.mono_error, ssa: "", has_main: false, syms_sidecar: "" }
@@ -4702,24 +4715,27 @@ pub fn emit_qbe_package_multi_entry_target_opts_syms(
   let out = StringBuilder()
   qbe_write_unit_header(out, g, pkg, -1, "QBE backend")
 
-  if has_init && needs_guard {
+  if is_slice0 && has_init && needs_guard {
+    if slicing { out.write_string("export ") }
     qbe_write_guard_data(out, init_guard_sym)
   }
 
-  qbe_write_const_data_decls(out, g, tc, const_static_rhs, false, true)
+  if is_slice0 {
+    qbe_write_const_data_decls(out, g, tc, const_static_rhs, false, true)
+  }
   out.write_string("\n")
 
   qbe_write_support_fns(g, out)
 
-  out.write_string(init_consts_code)
+  if is_slice0 { out.write_string(init_consts_code) }
   out.write_builder(fns_buf)
 
-  if is_entry && init_symbol.length() > 0 {
+  if is_slice0 && is_entry && init_symbol.length() > 0 {
     qbe_write_init_symbol(out, init_symbol, has_init, init_sym)
   }
 
   let mut has_main = false
-  if is_entry && !no_main {
+  if is_slice0 && is_entry && !no_main {
     match tc.fns.get("main") {
       Some(minfo) => {
         has_main = true

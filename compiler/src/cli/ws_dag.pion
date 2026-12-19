@@ -543,6 +543,330 @@ fn drv_ws_write_pkg_spec(
 }
 
 ///|
+let WS_PKG_SLICE_MIN_FILES : Int = 48
+
+///|
+let WS_PKG_SLICE_COUNT : Int = 4
+
+///|
+/// The partition determines object keys and link order. Only scheduling may
+/// depend on the host, available workers or whether fork succeeds.
+fn drv_ws_pkg_slice_count(
+  is_wasm : Bool, use_split : Bool, keep_native_ssa : Bool, emit_syms : Bool,
+  chunk_fp : String, file_count : Int,
+) -> Int {
+  if !is_wasm && use_split && !keep_native_ssa && !emit_syms &&
+    chunk_fp.length() > 0 && file_count >= WS_PKG_SLICE_MIN_FILES {
+    WS_PKG_SLICE_COUNT
+  } else {
+    1
+  }
+}
+
+///|
+fn drv_ws_chunk_lines(st : DrvUnitChunks) -> String {
+  let sb = StringBuilder()
+  sb.write_string("CHUNK_SPLIT\t" + st.keys.length().to_string() + "\t" + st.ssas.length().to_string() + "\nCHUNK_KEYS")
+  for key in st.keys {
+    sb.write_char('\t')
+    sb.write_string(key)
+  }
+  sb.write_char('\n')
+  let mut i = 0
+  while i < st.ssas.length() {
+    sb.write_string("CHUNK_MISS\t" + st.miss_idxs[i].to_string() + "\t" + st.miss_names[i] + "\t" + st.sizes[i].to_string() + "\n")
+    i = i + 1
+  }
+  sb.to_string()
+}
+
+///|
+fn drv_ws_empty_chunks() -> DrvUnitChunks {
+  DrvUnitChunks::{ keys: [], ssas: [], objs: [], sizes: [], miss_idxs: [], miss_names: [] }
+}
+
+///|
+/// A child publishes only chunk metadata. Reconstruct paths under the worker's
+/// staging directory before touching any file named by the record.
+fn drv_ws_read_slice(
+  text : String, base : String, cache : String, m : Array[Int64],
+) -> Result[DrvUnitChunks, String] {
+  if drv_starts_with(text, "DIAG\n") || drv_starts_with(text, "ERR\n") { return Err(text) }
+  let bad = "ERR\ninvalid slice result"
+  let lines = drv_split_lines(text)
+  if lines.length() < 3 { return Err(bad) }
+  let stats = drv_ws_split_tab(lines[0])
+  let counts = drv_ws_split_tab(lines[1])
+  let keys = drv_ws_split_tab(lines[2])
+  if stats.length() != m.length() + 1 || stats[0] != "OK" ||
+    counts.length() != 3 || counts[0] != "CHUNK_SPLIT" || keys[0] != "CHUNK_KEYS" ||
+    drv_parse_pos_int64(counts[1], -1L) != (keys.length() - 1).to_int64() ||
+    drv_parse_nonneg_int64(counts[2], -1L) != (lines.length() - 3).to_int64() {
+    return Err(bad)
+  }
+  let mut i = 0
+  while i < m.length() {
+    m[i] = drv_parse_nonneg_int64(stats[i + 1], 0L)
+    i = i + 1
+  }
+  let st = drv_ws_empty_chunks()
+  i = 1
+  while i < keys.length() {
+    if !drv_is_cas_hex_key(keys[i]) { return Err(bad) }
+    st.keys.push(keys[i])
+    i = i + 1
+  }
+  i = 3
+  let mut prev = -1
+  while i < lines.length() {
+    let cols = drv_ws_split_tab(lines[i])
+    if cols.length() != 4 || cols[0] != "CHUNK_MISS" { return Err(bad) }
+    let idx = drv_parse_nonneg_int64(cols[1], -1L).to_int()
+    let name = cols[2]
+    let size = drv_parse_pos_int64(cols[3], -1L).to_int()
+    if idx <= prev || idx >= st.keys.length() || size <= 0 ||
+      !drv_starts_with(name, st.keys[idx] + ".o.ssa.tmp.") || !drv_ends_with(name, "_" + idx.to_string()) ||
+      name.contains("/") || name.contains("\\") || name.contains("..") {
+      return Err(bad)
+    }
+    prev = idx
+    st.miss_idxs.push(idx)
+    st.miss_names.push(name)
+    st.ssas.push(base + name)
+    st.objs.push(cache + "/obj/" + st.keys[idx] + ".o")
+    st.sizes.push(size)
+    i = i + 1
+  }
+  Ok(st)
+}
+
+///|
+/// Append in file-stripe order. The outer worker protocol binds every staged
+/// basename to its index in the combined package manifest.
+fn drv_ws_append_slice(world : World, out : DrvUnitChunks, st : DrvUnitChunks, base : String) -> Bool {
+  let offset = out.keys.length()
+  for key in st.keys { out.keys.push(key) }
+  let mut i = 0
+  while i < st.ssas.length() {
+    let local = st.miss_idxs[i]
+    let idx = offset + local
+    let old = st.miss_names[i]
+    let name = slice_str(old, 0, old.length() - local.to_string().length()) + idx.to_string()
+    if offset > 0 && !fs_rename(world, st.ssas[i], base + name) {
+      drv_remove_files(world, st.ssas, i)
+      return false
+    }
+    out.miss_idxs.push(idx)
+    out.miss_names.push(name)
+    out.ssas.push(base + name)
+    out.objs.push(st.objs[i])
+    out.sizes.push(st.sizes[i])
+    i = i + 1
+  }
+  true
+}
+
+///|
+/// RC scans, inline lines, functions, max blocks, lines, and type checker
+/// deltas (cross-package, lowering, impl). Child counters are private after fork.
+fn drv_ws_slice_metrics(want : Bool) -> Array[Int64] {
+  if want { [0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L] } else { [] }
+}
+
+///|
+fn drv_ws_run_slices(
+  world : World, count : Int, concurrency : Int, cache : String, stage : String,
+  result_prefix : String, parent : Int64, tasks : Int64, events : Int64,
+  totals : Array[Int64], emit : (Int, Array[Int64]) -> Result[DrvUnitChunks, String],
+) -> Result[DrvUnitChunks, String] {
+  let base = if stage == "" { cache + "/ssa/" } else { stage + "/" }
+  let out = drv_ws_empty_chunks()
+  let worker = c_cli_getpid()
+  let mut width = concurrency
+  let mut first = 0
+  while first < count {
+    let pids : Array[Int64] = []
+    let parallel = width > 1 && first + 1 < count
+    if parallel { c_cli_unwatch_parent() }
+    let mut si = first + 1
+    while si < count && si < first + width {
+      let pid = c_cli_fork_worker()
+      if pid < 0L {
+        width = 1
+        break
+      }
+      if pid == 0L {
+        c_cli_fd_close(tasks)
+        c_cli_fd_close(events)
+        if c_cli_watch_parent(worker) < 0 { c_cli_exit_worker(86) }
+        let m = drv_ws_slice_metrics(totals.length() > 0)
+        let path = result_prefix + si.to_string() + ".txt"
+        let ok = match emit(si, m) {
+          Err(e) => drv_ws_write_worker_result(world, path, e)
+          Ok(st) => {
+            let sb = StringBuilder()
+            sb.write_string("OK")
+            for v in m { sb.write_string("\t" + v.to_string()) }
+            sb.write_string("\n" + drv_ws_chunk_lines(st))
+            let wrote = drv_ws_write_worker_result(world, path, sb.to_string())
+            if !wrote { drv_remove_files(world, st.ssas, 0) }
+            wrote
+          }
+        }
+        c_cli_exit_worker(if ok { 0 } else { 1 })
+      }
+      pids.push(pid)
+      si = si + 1
+    }
+    let mut err = ""
+    if parallel && c_cli_watch_parent(parent) < 0 { err = "ERR\nfailed to restore parent watch" }
+    // Even on error, reap and consume the whole wave, retaining its first error.
+    let mut j = 0
+    while j <= pids.length() {
+      let m = drv_ws_slice_metrics(totals.length() > 0)
+      let part = if j == 0 {
+        emit(first, m)
+      } else {
+        let path = result_prefix + (first + j).to_string() + ".txt"
+        let rc = c_cli_wait_worker(pids[j - 1])
+        let body = fs_read(world, path)
+        let _ = fs_remove(world, path)
+        match body {
+          Ok(t) if rc == 0 => drv_ws_read_slice(t, base, cache, m)
+          _ => Err("ERR\nslice worker failed")
+        }
+      }
+      match part {
+        Err(e) => if err == "" { err = e }
+        Ok(st) => {
+          if err != "" {
+            drv_remove_files(world, st.ssas, 0)
+          } else if !drv_ws_append_slice(world, out, st, base) {
+            err = "ERR\nfailed to rename staged slice chunk"
+          }
+          let mut k = 0
+          while k < m.length() {
+            if k == 3 {
+              if m[k] > totals[k] { totals[k] = m[k] }
+            } else {
+              totals[k] = totals[k] + m[k]
+            }
+            k = k + 1
+          }
+        }
+      }
+      j = j + 1
+    }
+    if err != "" {
+      drv_remove_files(world, out.ssas, 0)
+      return Err(err)
+    }
+    first = first + j
+  }
+  Ok(out)
+}
+
+///|
+/// A normal package returns its SSA. A sliced package stages each stripe
+/// immediately, so no copy of the whole package SSA is needed.
+fn drv_ws_emit_package(
+  world : World, cr : CheckedPackage, node : PkgNodeInput, deps : Array[String],
+  release : Bool, is_entry : Bool, is_wasm : Bool, target : String, entry : String,
+  no_main : Bool, init : String, mask : Int, syms : Bool, syms_path : String,
+  no_inline_rc : Bool, embed : EmbedTable, metrics : Array[Int64],
+  split : Bool, keep : Bool, cache : String, fp : String, stage : String,
+  bad : Map[String, Bool], reach : Bool, all : Bool,
+  concurrency~ : Int = 1, prefix~ : String = "", parent~ : Int64 = 0L,
+  tasks~ : Int64 = -1L, events~ : Int64 = -1L,
+) -> Result[(String, Option[DrvUnitChunks]), String] {
+  let count = drv_ws_pkg_slice_count(is_wasm, split, keep, syms, fp, cr.pkg.files.length())
+  let want = metrics.length() > 0
+  let emit = fn(si : Int, m : Array[Int64]) -> Result[String, String] {
+    let before = if want { drv_tc_xpkg_steps(cr.tc) } else { 0L }
+    let lower = cr.tc.scale_lower_steps
+    let impl_before = cr.tc.scale_impl_steps
+    let res = emit_qbe_package_multi_entry_target_opts_syms(
+      cr.pkg, cr.tc, release, is_entry, deps, is_wasm, if is_wasm { "wasm32" } else { target },
+      entry, no_main, mask, syms, prof_sites=syms && no_inline_rc && !is_wasm,
+      init_symbol=if is_entry { init } else { "" }, embed=embed, slice_idx=si, slice_cnt=count,
+    )
+    if res.error_json != "" { return Err("DIAG\n" + res.error_json) }
+    if want {
+      m[5] = drv_tc_xpkg_steps(cr.tc) - before
+      m[6] = cr.tc.scale_lower_steps - lower
+      m[7] = cr.tc.scale_impl_steps - impl_before
+    }
+    if is_wasm {
+      let (ssa, names) = wasm_namespace_local_ssa_with_syms(
+        cleanup_wasm32_rc_ssa_opts(res.ssa, mask), res.syms_sidecar, "p_" + drv_wasm_ns_ident(node.name) + "__",
+      )
+      if syms {
+        let rel = drv_relativize_syms_sidecar(world, names, node.dir, node.paths)
+        let _ = drv_write_cas_text_atomic(world, syms_path, rel)
+      }
+      return Ok(ssa)
+    }
+    if syms && res.syms_sidecar.length() > 0 {
+      let _ = drv_write_cas_text_atomic(world, syms_path, res.syms_sidecar)
+    }
+    let ssa = if release && !no_inline_rc {
+      inline_pion_native_rc_ssa_opts_metrics(res.ssa, mask, m)
+    } else {
+      // Keep the worker single-threaded for the next fork wave.
+      let cleaned = drv_cleanup_ssa(world, res.ssa, mask, 1)
+      if no_inline_rc { prof_rewrite_ssa_sites(cleaned) } else { cleaned }
+    }
+    if want {
+      let (fns, blocks, lines) = scale_scan_ssa_stats(ssa)
+      m[2] = fns.to_int64()
+      m[3] = blocks.to_int64()
+      m[4] = lines.to_int64()
+    }
+    Ok(ssa)
+  }
+  let lower = cr.tc.scale_lower_steps
+  let impl_before = cr.tc.scale_impl_steps
+  let result : Result[(String, Option[DrvUnitChunks]), String] = if count == 1 {
+    match emit(0, metrics) {
+      Err(e) => Err(e)
+      Ok(ssa) => Ok((ssa, None))
+    }
+  } else {
+    let stage_one = fn(si : Int, m : Array[Int64]) -> Result[DrvUnitChunks, String] {
+      let ssa = match emit(si, m) {
+        Err(e) => return Err(e)
+        Ok(t) => t
+      }
+      match drv_stage_unit_chunks(
+        world, cache, fp, drv_chunk_prefix(node.name, si), ssa, true, all,
+        stage_dir=stage, only_if_split=false, bad_chunks=bad, want_reach=reach,
+        exported_c_syms=cr.tc.exported_c_sym_names,
+      ) {
+        Err(e) => Err("ERR\n" + e)
+        Ok(st) => Ok(st)
+      }
+    }
+    match drv_ws_run_slices(world, count, concurrency, cache, stage, prefix, parent, tasks, events, metrics, stage_one) {
+      Err(e) => Err(e)
+      Ok(st) => Ok(("", Some(st)))
+    }
+  }
+  if want {
+    metrics[6] = metrics[6] + lower
+    metrics[7] = metrics[7] + impl_before
+  }
+  result
+}
+
+///|
+fn drv_ws_ok_header(m : Array[Int64]) -> String {
+  if m.length() == 0 { return "OK\n" }
+  "OK\nMETRICS\t" + m[7].to_string() + "\t" + m[5].to_string() + "\t" +
+  m[2].to_string() + "\t" + m[3].to_string() + "\t" + m[4].to_string() + "\t" +
+  m[0].to_string() + "\t" + m[1].to_string() + "\t" + m[6].to_string() + "\n"
+}
+
+///|
 fn drv_ws_write_worker_result(world : World, result_path : String, body : String) -> Bool {
   if result_path.length() == 0 {
     return false
@@ -930,58 +1254,24 @@ fn drv_run_ws_pkg_worker(world : World, args : Array[String]) -> Int {
     }
   }
   let want_scale = drv_scale_metrics_path(world).length() > 0
-  let xpkg_before = if want_scale { drv_tc_xpkg_steps(cr.tc) } else { 0L }
-  let pass_m : Array[Int64] = if want_scale { [0L, 0L] } else { [] }
-  let want_syms = syms_path.length() > 0
-  let res = emit_qbe_package_multi_entry_target_opts_syms(
-    cr.pkg,
-    cr.tc,
-    release,
-    is_entry,
-    topo_dep_names,
-    is_wasm,
-    if is_wasm { "wasm32" } else { qbe_target },
-    entry_symbol,
-    no_main,
-    j2_mask,
-    want_syms,
-    prof_sites=want_syms && no_inline_rc && !is_wasm,
-    init_symbol=if is_entry { init_symbol } else { "" },
-    embed=embed_tbl,
-  )
-  if res.error_json != "" {
-    let _ = drv_ws_write_worker_result(world, result_path, "DIAG\n" + res.error_json)
-    return 1
-  }
-  let final_ssa = if is_wasm {
-    let ns_prefix = "p_" + drv_wasm_ns_ident(node.name) + "__"
-    let (ns_ssa, ns_syms) = wasm_namespace_local_ssa_with_syms(
-      cleanup_wasm32_rc_ssa_opts(res.ssa, j2_mask),
-      res.syms_sidecar,
-      ns_prefix,
-    )
-    if want_syms {
-      let rel_syms = drv_relativize_syms_sidecar(world, ns_syms, node.dir, node.paths)
-      let _ = drv_write_cas_text_atomic(world, syms_path, rel_syms)
+  let pass_m = drv_ws_slice_metrics(want_scale)
+  let (final_ssa, slices) = match drv_ws_emit_package(
+    world, cr, node, topo_dep_names, release, is_entry, is_wasm, qbe_target, entry_symbol,
+    no_main, init_symbol, j2_mask, syms_path.length() > 0, syms_path, no_inline_rc, embed_tbl, pass_m,
+    true, keep_ssa, chunk_cache_dir, chunk_fp, chunk_stage_dir, bad_chunks, reach_key.length() > 0, false,
+  ) {
+    Err(e) => {
+      let _ = drv_ws_write_worker_result(world, result_path, e)
+      return if drv_starts_with(e, "DIAG\n") { 1 } else { 2 }
     }
-    ns_ssa
-  } else {
-    if want_syms && res.syms_sidecar.length() > 0 {
-      let _ = drv_write_cas_text_atomic(world, syms_path, res.syms_sidecar)
-    }
-    if release && !no_inline_rc {
-      inline_pion_native_rc_ssa_opts_metrics(res.ssa, j2_mask, pass_m)
-    } else {
-      // Worker always uses jobs = 1 to avoid N x 16 thread oversubscription.
-      let cleaned = drv_cleanup_ssa(world, res.ssa, j2_mask, 1)
-      if no_inline_rc { prof_rewrite_ssa_sites(cleaned) } else { cleaned }
-    }
+    Ok(pair) => pair
   }
 
   // Deterministic pre-publish barrier hook for parent-kill E2E tests (FIFO, zero sleep).
   drv_ws_test_barrier(world, "PION_TEST_WS_PRE_PUBLISH_BARRIER", "release.fifo")
 
   if parent_pid > 0L && c_cli_is_windows() == 0 && c_cli_getppid() != parent_pid {
+    if slices is Some(parts) { drv_remove_files(world, parts.ssas, 0) }
     return 1
   }
   let (w_sig_ok, w_stub_ok) = drv_publish_sig_stub(
@@ -995,6 +1285,7 @@ fn drv_run_ws_pkg_worker(world : World, args : Array[String]) -> Int {
     Some(pionstub),
   )
   if !w_sig_ok {
+    if slices is Some(parts) { drv_remove_files(world, parts.ssas, 0) }
     let _ = drv_ws_write_worker_result(
       world,
       result_path,
@@ -1003,6 +1294,7 @@ fn drv_run_ws_pkg_worker(world : World, args : Array[String]) -> Int {
     return 2
   }
   if !w_stub_ok {
+    if slices is Some(parts) { drv_remove_files(world, parts.ssas, 0) }
     let _ = drv_ws_write_worker_result(
       world,
       result_path,
@@ -1012,7 +1304,10 @@ fn drv_run_ws_pkg_worker(world : World, args : Array[String]) -> Int {
   }
   let mut chunk_lines = ""
   let mut staged_split = false
-  if !is_wasm && chunk_fp.length() > 0 && final_ssa.length() >= drv_chunk_min_bytes() {
+  if slices is Some(parts) {
+    staged_split = true
+    chunk_lines = drv_ws_chunk_lines(parts)
+  } else if !is_wasm && chunk_fp.length() > 0 && final_ssa.length() >= drv_chunk_min_bytes() {
     match drv_stage_unit_chunks(
       world,
       chunk_cache_dir,
@@ -1043,32 +1338,7 @@ fn drv_run_ws_pkg_worker(world : World, args : Array[String]) -> Int {
             )
             return 2
           }
-          let csb = StringBuilder()
-          csb.write_string("CHUNK_SPLIT\t")
-          csb.write_string(st.keys.length().to_string())
-          csb.write_char('\t')
-          csb.write_string(st.ssas.length().to_string())
-          csb.write_char('\n')
-          csb.write_string("CHUNK_KEYS")
-          let mut ci = 0
-          while ci < st.keys.length() {
-            csb.write_char('\t')
-            csb.write_string(st.keys[ci])
-            ci = ci + 1
-          }
-          csb.write_char('\n')
-          ci = 0
-          while ci < st.ssas.length() {
-            csb.write_string("CHUNK_MISS\t")
-            csb.write_string(st.miss_idxs[ci].to_string())
-            csb.write_char('\t')
-            csb.write_string(st.miss_names[ci])
-            csb.write_char('\t')
-            csb.write_string(st.sizes[ci].to_string())
-            csb.write_char('\n')
-            ci = ci + 1
-          }
-          chunk_lines = csb.to_string()
+          chunk_lines = drv_ws_chunk_lines(st)
         } else {
           drv_remove_files(world, st.ssas, 0)
         }
@@ -1091,36 +1361,9 @@ fn drv_run_ws_pkg_worker(world : World, args : Array[String]) -> Int {
       chunk_lines = "NATIVE_SINGLE\t" + final_ssa.length().to_string() + "\n"
     }
   }
-  let ok_payload = (if want_scale {
-    let xpkg_delta = drv_tc_xpkg_steps(cr.tc) - xpkg_before
-    let (s_fns, s_max_blk, s_lines) = if is_wasm {
-      (0, 0, 0)
-    } else {
-      scale_scan_ssa_stats(final_ssa)
-    }
-    let m_dedup = if pass_m.length() >= 1 { pass_m[0] } else { 0L }
-    let m_irc = if pass_m.length() >= 2 { pass_m[1] } else { 0L }
-    "OK\nMETRICS\t" +
-    cr.tc.scale_impl_steps.to_string() +
-    "\t" +
-    xpkg_delta.to_string() +
-    "\t" +
-    s_fns.to_string() +
-    "\t" +
-    s_max_blk.to_string() +
-    "\t" +
-    s_lines.to_string() +
-    "\t" +
-    m_dedup.to_string() +
-    "\t" +
-    m_irc.to_string() +
-    "\t" +
-    cr.tc.scale_lower_steps.to_string() +
-    "\n"
-  } else {
-    "OK\n"
-  }) + chunk_lines + "END\n"
+  let ok_payload = drv_ws_ok_header(pass_m) + chunk_lines + "END\n"
   if !drv_ws_write_worker_result(world, result_path, ok_payload) {
+    if slices is Some(parts) { drv_remove_files(world, parts.ssas, 0) }
     return 2
   }
   0
@@ -1830,6 +2073,7 @@ fn drv_ws_fork_worker_loop(
   keep_native_ssa : Bool,
   want_reach : Bool,
   want_scale : Bool,
+  slice_conc : Int,
   n : Int,
 ) -> Int {
   let mut barrier_done = false
@@ -2049,60 +2293,31 @@ fn drv_ws_fork_worker_loop(
         let _ = c_cli_pipe_put(events_wr, idx + WS_FORK_STUB_READY_TAG)
       }
     }
-    let xpkg_before = if want_scale { drv_tc_xpkg_steps(cr.tc) } else { 0L }
-    let pass_m : Array[Int64] = if want_scale { [0L, 0L] } else { [] }
-    let res = emit_qbe_package_multi_entry_target_opts_syms(
-      cr.pkg,
-      cr.tc,
-      release,
-      is_entry,
-      trans_topo_names[idx],
-      is_wasm,
-      if is_wasm { "wasm32" } else { qbe_target },
-      entry_symbol,
-      no_main,
-      j2_mask,
-      emit_syms,
-      prof_sites=emit_syms && no_inline_rc && !is_wasm,
-      init_symbol=if is_entry { init_symbol } else { "" },
-      embed=embed_tbl,
-    )
-    if res.error_json != "" {
-      if !finish_notify("DIAG\n" + res.error_json) {
-        return 1
+    let pass_m = drv_ws_slice_metrics(want_scale)
+    let (final_ssa, slices) = match drv_ws_emit_package(
+      world, cr, node, trans_topo_names[idx], release, is_entry, is_wasm, qbe_target, entry_symbol,
+      no_main, init_symbol, j2_mask, emit_syms, syms_path, no_inline_rc, embed_tbl, pass_m,
+      use_split, keep_native_ssa, cache_dir, chunk_fp, ssa_stage_dir, bad_chunks, want_reach, false,
+      concurrency=slice_conc, prefix=stage_dir + "/fork_sl_" + task_id + "_",
+      parent=parent_pid, tasks=tasks_rd, events=events_wr,
+    ) {
+      Err(e) => {
+        if !finish_notify(e) { return 1 }
+        continue
       }
-      continue
-    }
-    let final_ssa = if is_wasm {
-      let ns_prefix = "p_" + drv_wasm_ns_ident(node.name) + "__"
-      let (ns_ssa, ns_syms) = wasm_namespace_local_ssa_with_syms(
-        cleanup_wasm32_rc_ssa_opts(res.ssa, j2_mask),
-        res.syms_sidecar,
-        ns_prefix,
-      )
-      if emit_syms {
-        let rel_syms = drv_relativize_syms_sidecar(world, ns_syms, node.dir, node.paths)
-        let _ = drv_write_cas_text_atomic(world, syms_path, rel_syms)
-      }
-      ns_ssa
-    } else {
-      if emit_syms && res.syms_sidecar.length() > 0 {
-        let _ = drv_write_cas_text_atomic(world, syms_path, res.syms_sidecar)
-      }
-      if release && !no_inline_rc {
-        inline_pion_native_rc_ssa_opts_metrics(res.ssa, j2_mask, pass_m)
-      } else {
-        let cleaned = drv_cleanup_ssa(world, res.ssa, j2_mask, 1)
-        if no_inline_rc { prof_rewrite_ssa_sites(cleaned) } else { cleaned }
-      }
+      Ok(pair) => pair
     }
     if parent_pid > 0L && c_cli_is_windows() == 0 && c_cli_getppid() != parent_pid {
+      if slices is Some(parts) { drv_remove_files(world, parts.ssas, 0) }
       return 1
     }
     let mut chunk_lines = ""
     let mut staged_split = false
     let mut stage_err = ""
-    if !is_wasm && use_split && chunk_fp.length() > 0 && final_ssa.length() >= drv_chunk_min_bytes() {
+    if slices is Some(parts) {
+      staged_split = true
+      chunk_lines = drv_ws_chunk_lines(parts)
+    } else if !is_wasm && use_split && chunk_fp.length() > 0 && final_ssa.length() >= drv_chunk_min_bytes() {
       match drv_stage_unit_chunks(
         world,
         cache_dir,
@@ -2125,32 +2340,7 @@ fn drv_ws_fork_worker_loop(
               drv_remove_files(world, st.ssas, 0)
               stage_err = "failed to write CAS ssa: " + ssa_path
             } else {
-              let csb = StringBuilder()
-              csb.write_string("CHUNK_SPLIT\t")
-              csb.write_string(st.keys.length().to_string())
-              csb.write_char('\t')
-              csb.write_string(st.ssas.length().to_string())
-              csb.write_char('\n')
-              csb.write_string("CHUNK_KEYS")
-              let mut ci = 0
-              while ci < st.keys.length() {
-                csb.write_char('\t')
-                csb.write_string(st.keys[ci])
-                ci = ci + 1
-              }
-              csb.write_char('\n')
-              ci = 0
-              while ci < st.ssas.length() {
-                csb.write_string("CHUNK_MISS\t")
-                csb.write_string(st.miss_idxs[ci].to_string())
-                csb.write_char('\t')
-                csb.write_string(st.miss_names[ci])
-                csb.write_char('\t')
-                csb.write_string(st.sizes[ci].to_string())
-                csb.write_char('\n')
-                ci = ci + 1
-              }
-              chunk_lines = csb.to_string()
+              chunk_lines = drv_ws_chunk_lines(st)
             }
           } else {
             drv_remove_files(world, st.ssas, 0)
@@ -2178,36 +2368,9 @@ fn drv_ws_fork_worker_loop(
         chunk_lines = "NATIVE_SINGLE\t" + final_ssa.length().to_string() + "\n"
       }
     }
-    let ok_payload = (if want_scale {
-      let xpkg_delta = drv_tc_xpkg_steps(cr.tc) - xpkg_before
-      let (s_fns, s_max_blk, s_lines) = if is_wasm {
-        (0, 0, 0)
-      } else {
-        scale_scan_ssa_stats(final_ssa)
-      }
-      let m_dedup = if pass_m.length() >= 1 { pass_m[0] } else { 0L }
-      let m_irc = if pass_m.length() >= 2 { pass_m[1] } else { 0L }
-      "OK\nMETRICS\t" +
-      cr.tc.scale_impl_steps.to_string() +
-      "\t" +
-      xpkg_delta.to_string() +
-      "\t" +
-      s_fns.to_string() +
-      "\t" +
-      s_max_blk.to_string() +
-      "\t" +
-      s_lines.to_string() +
-      "\t" +
-      m_dedup.to_string() +
-      "\t" +
-      m_irc.to_string() +
-      "\t" +
-      cr.tc.scale_lower_steps.to_string() +
-      "\n"
-    } else {
-      "OK\n"
-    }) + embed_line + chunk_lines + "END\n"
+    let ok_payload = drv_ws_ok_header(pass_m) + embed_line + chunk_lines + "END\n"
     if parent_pid > 0L && c_cli_is_windows() == 0 && c_cli_getppid() != parent_pid {
+      if slices is Some(parts) { drv_remove_files(world, parts.ssas, 0) }
       return 1
     }
     // Cache this package's TypeChecker only after emit & CAS staging succeed.
@@ -3550,56 +3713,23 @@ fn drv_ws_run_dag_ex(
     }
     stub_hashes.set(node.name, drv_stub_hash(pionstub, node, !emit_syms))
     loaded_imported[idx] = Some(ImportedPkg::{ name: node.name, tc: cr.tc })
-    let xpkg_before = if want_scale { drv_tc_xpkg_steps(cr.tc) } else { 0L }
-    let pass_m : Array[Int64] = if want_scale { [0L, 0L] } else { [] }
-    let res = emit_qbe_package_multi_entry_target_opts_syms(
-      cr.pkg,
-      cr.tc,
-      release,
-      is_entry,
-      trans.topo_names[idx],
-      is_wasm,
-      if is_wasm { "wasm32" } else { qbe_target },
-      entry_symbol,
-      no_main,
-      j2_mask,
-      emit_syms,
-      prof_sites=emit_syms && no_inline_rc && !is_wasm,
-      init_symbol=if is_entry { init_symbol } else { "" },
-      embed=pkg_embed[idx].table,
-    )
-    if res.error_json != "" {
-      release_pkg_sf_lock(idx)
-      if idx < min_fail_idx {
-        min_fail_idx = idx
-      }
-      fail_diag[idx] = res.error_json
-      return
-    }
-    let final_ssa = if is_wasm {
-      let ns_prefix = "p_" + drv_wasm_ns_ident(node.name) + "__"
-      let (ns_ssa, ns_syms) = wasm_namespace_local_ssa_with_syms(
-        cleanup_wasm32_rc_ssa_opts(res.ssa, j2_mask),
-        res.syms_sidecar,
-        ns_prefix,
+    let pass_m = drv_ws_slice_metrics(want_scale)
+    let emit_pkg = fn(all : Bool, m : Array[Int64]) -> Result[(String, Option[DrvUnitChunks]), String] {
+      drv_ws_emit_package(
+        world, cr, node, trans.topo_names[idx], release, is_entry, is_wasm, qbe_target, entry_symbol,
+        no_main, init_symbol, j2_mask, emit_syms, cache_dir + "/ssa/" + key + ".syms", no_inline_rc,
+        pkg_embed[idx].table, m, allow_split, keep_native_ssa, cache_dir, chunk_fp, ssa_stage_dir,
+        dag_bad_chunks, want_reach, all,
       )
-      if emit_syms {
-        let rel_syms = drv_relativize_syms_sidecar(world, ns_syms, node.dir, node.paths)
-        let _ = drv_write_cas_text_atomic(world, cache_dir + "/ssa/" + key + ".syms", rel_syms)
+    }
+    let (final_ssa, slices) = match emit_pkg(pin.lock_handle < 0L, pass_m) {
+      Err(e) => {
+        release_pkg_sf_lock(idx)
+        if idx < min_fail_idx { min_fail_idx = idx }
+        fail_diag[idx] = slice_str(e, if drv_starts_with(e, "DIAG\n") { 5 } else { 4 }, e.length())
+        return
       }
-      ns_ssa
-    } else {
-      if emit_syms && res.syms_sidecar.length() > 0 {
-        let _ = drv_write_cas_text_atomic(world, cache_dir + "/ssa/" + key + ".syms", res.syms_sidecar)
-      }
-      if release && !no_inline_rc {
-        inline_pion_native_rc_ssa_opts_metrics(res.ssa, j2_mask, pass_m)
-      } else {
-        // Keep parent process in ST biased-RC mode (spawning threads here would
-        // permanently flip the parent into atomic RC for all remaining packages).
-        let cleaned = drv_cleanup_ssa(world, res.ssa, j2_mask, 1)
-        if no_inline_rc { prof_rewrite_ssa_sites(cleaned) } else { cleaned }
-      }
+      Ok(pair) => pair
     }
     dag_miss_pkgs = dag_miss_pkgs + 1
     dag_parent_compiled = dag_parent_compiled + 1
@@ -3619,29 +3749,18 @@ fn drv_ws_run_dag_ex(
           dag_parent_anc_fallback = dag_parent_anc_fallback + 1
         }
       }
-      m_impl_steps = m_impl_steps + cr.tc.scale_impl_steps
-      m_lower_steps = m_lower_steps + cr.tc.scale_lower_steps
-      let xd = drv_tc_xpkg_steps(cr.tc) - xpkg_before
-      if xd > 0L {
-        m_xpkg_steps = m_xpkg_steps + xd
-      }
-      if !is_wasm {
-        let (sf, sb, sl) = scale_scan_ssa_stats(final_ssa)
-        m_ssa_fns = m_ssa_fns + sf
-        if sb > m_max_fn_blocks {
-          m_max_fn_blocks = sb
-        }
-        m_ssa_lines = m_ssa_lines + sl
-      }
-      if pass_m.length() >= 1 {
-        m_dedup_scans = m_dedup_scans + pass_m[0]
-      }
-      if pass_m.length() >= 2 {
-        m_irc_lines = m_irc_lines + pass_m[1]
-      }
+      m_impl_steps = m_impl_steps + pass_m[7]
+      m_lower_steps = m_lower_steps + pass_m[6]
+      m_xpkg_steps = m_xpkg_steps + pass_m[5]
+      m_ssa_fns = m_ssa_fns + pass_m[2].to_int()
+      if pass_m[3].to_int() > m_max_fn_blocks { m_max_fn_blocks = pass_m[3].to_int() }
+      m_ssa_lines = m_ssa_lines + pass_m[4].to_int()
+      m_dedup_scans = m_dedup_scans + pass_m[0]
+      m_irc_lines = m_irc_lines + pass_m[1]
     }
     let (p_sig_ok, p_stub_ok) = drv_publish_sig_stub(world, pkg_k0[idx], key, cr.tc.embed_reqs.length() > 0, sig_path, pionsig, stub_path, Some(pionstub))
     if !p_sig_ok {
+      if slices is Some(parts) { drv_remove_files(world, parts.ssas, 0) }
       release_pkg_sf_lock(idx)
       if idx < min_fail_idx {
         min_fail_idx = idx
@@ -3650,6 +3769,7 @@ fn drv_ws_run_dag_ex(
       return
     }
     if !p_stub_ok {
+      if slices is Some(parts) { drv_remove_files(world, parts.ssas, 0) }
       release_pkg_sf_lock(idx)
       if idx < min_fail_idx {
         min_fail_idx = idx
@@ -3661,22 +3781,34 @@ fn drv_ws_run_dag_ex(
     let mut split_miss_ssas : Array[String] = []
     let mut split_miss_objs : Array[String] = []
     let mut split_miss_sizes : Array[Int] = []
-    if !is_wasm && allow_split && final_ssa.length() >= drv_chunk_min_bytes() {
-      let staged_res = drv_stage_unit_chunks(
-        world,
-        cache_dir,
-        chunk_fp,
-        drv_chunk_prefix(node.name, 0),
-        final_ssa,
-        true,
-        pin.lock_handle < 0L,
-        stage_dir=ssa_stage_dir,
-        bad_chunks=dag_bad_chunks,
-        sha_memo=dag_sha_memo,
-        osha_updated_keys=dag_osha_updated,
-        want_reach=want_reach,
-        exported_c_syms=cr.tc.exported_c_sym_names,
-      )
+    if slices is Some(_) || (!is_wasm && allow_split && final_ssa.length() >= drv_chunk_min_bytes()) {
+      let stage_chunks = fn(force : Bool) -> Result[DrvUnitChunks, String] {
+        if slices is Some(parts) {
+          if !force { return Ok(parts) }
+          // Eviction raced pinning. Re-emit the same stripes, staging all keys.
+          return match emit_pkg(true, []) {
+            Ok((_, Some(again))) => Ok(again)
+            Ok(_) => Err("missing package slices")
+            Err(e) => Err(e)
+          }
+        }
+        drv_stage_unit_chunks(
+          world,
+          cache_dir,
+          chunk_fp,
+          drv_chunk_prefix(node.name, 0),
+          final_ssa,
+          true,
+          force || pin.lock_handle < 0L,
+          stage_dir=ssa_stage_dir,
+          bad_chunks=dag_bad_chunks,
+          sha_memo=dag_sha_memo,
+          osha_updated_keys=dag_osha_updated,
+          want_reach=want_reach,
+          exported_c_syms=cr.tc.exported_c_sym_names,
+        )
+      }
+      let staged_res = stage_chunks(false)
       match staged_res {
         Err(e) => {
           release_pkg_sf_lock(idx)
@@ -3709,18 +3841,7 @@ fn drv_ws_run_dag_ex(
             if hit_keys.length() > 0 &&
               (pin.lock_handle < 0L || !drv_cas_pin_and_verify(world, cache_dir, pin, hit_keys, hit_objs)) {
               drv_remove_files(world, st.ssas, 0)
-              match drv_stage_unit_chunks(
-                world,
-                cache_dir,
-                chunk_fp,
-                drv_chunk_prefix(node.name, 0),
-                final_ssa,
-                true,
-                true,
-                stage_dir=ssa_stage_dir,
-                sha_memo=dag_sha_memo,
-                osha_updated_keys=dag_osha_updated,
-              ) {
+              match stage_chunks(true) {
                 Err(e) => {
                   release_pkg_sf_lock(idx)
                   if idx < min_fail_idx {
@@ -4621,6 +4742,7 @@ fn drv_ws_run_dag_ex(
           keep_native_ssa,
           want_reach,
           want_scale,
+          if max_workers >= 4 { 4 } else if max_workers >= 2 { 2 } else { 1 },
           n,
         )
         c_cli_exit_worker(rc)

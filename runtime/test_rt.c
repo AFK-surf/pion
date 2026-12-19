@@ -7331,37 +7331,54 @@ static void test_cli_parallel_helpers(void) {
     assert(waitpid(dead_pid, &st, 0) == dead_pid);
     assert(pion_cli_pid_alive((int64_t)dead_pid) == 0);
 
+#if defined(__APPLE__) || defined(__linux__)
     /* Verify pion_cli_watch_parent terminates a child when its parent dies. */
+    fflush(stdout);
     int pfd[2];
     assert(pipe(pfd) == 0);
     pid_t mid = fork();
     assert(mid >= 0);
     if (mid == 0) {
         close(pfd[0]);
+        int syncfd[2];
+        if (pipe(syncfd) != 0) _exit(2);
         pid_t mid_pid = getpid();
         pid_t gc = fork();
         if (gc == 0) {
-            /* Keep pfd[1] open so the test detects grandchild exit via EOF. */
-            if (pion_cli_watch_parent((int64_t)mid_pid) != 0) _exit(2);
-            char ready = 'R';
-            if (write(pfd[1], &ready, 1) != 1) _exit(3);
+            close(syncfd[0]);
+            if (pion_cli_watch_parent(mid_pid) != 0) _exit(3);
+            pion_cli_unwatch_parent();
+            int64_t nested = pion_cli_fork_worker();
+#if defined(__SANITIZE_THREAD__)
+#define PION_TEST_TSAN_WATCH
+#elif defined(__has_feature)
+#if __has_feature(thread_sanitizer)
+#define PION_TEST_TSAN_WATCH
+#endif
+#endif
+#ifdef PION_TEST_TSAN_WATCH
+            /* TSan keeps a helper thread even with the parent watch stopped. */
+            assert(nested == -1);
+#else
+            if (nested == 0) pion_cli_exit_worker(42);
+            if (nested < 0 || pion_cli_wait_worker(nested) != 42) _exit(4);
+#endif
+            if (pion_cli_watch_parent(mid_pid) != 0) _exit(5);
+            if (write(syncfd[1], "R", 1) != 1) _exit(6);
+            /* Keep pfd[1] open until the restored watch terminates us. */
             for (;;) pause();
         }
-        close(pfd[1]);
-        /* Wait briefly until grandchild signals ready via pipe, then exit mid. */
-        _exit(0);
+        close(syncfd[1]);
+        char ready;
+        _exit(read(syncfd[0], &ready, 1) == 1 && ready == 'R' ? 0 : 7);
     }
     close(pfd[1]);
-    char ch = 0;
-    ssize_t nread = read(pfd[0], &ch, 1);
-    /* Either grandchild exited before writing (mid already exited) or wrote 'R' and then exited on EOF. */
-    assert(nread == 0 || (nread == 1 && ch == 'R'));
-    if (nread == 1) {
-        char eof_buf = 0;
-        assert(read(pfd[0], &eof_buf, 1) == 0);
-    }
-    close(pfd[0]);
     assert(waitpid(mid, &st, 0) == mid);
+    assert(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    char eof_buf;
+    assert(read(pfd[0], &eof_buf, 1) == 0);
+    close(pfd[0]);
+#endif
 #endif
     printf("  cli parallel helpers (self_exe, image_id, cpu_count, pid_alive, watch_parent): OK\n");
 }

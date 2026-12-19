@@ -24662,3 +24662,42 @@ test "E186 parse Option loop reuse" {
   }
   assert_true(saved[0] == Some(42L) && saved[1] == None && saved[2] == Some(-7L), "saved parses")
 }
+
+///|
+test "package slices own disjoint functions and a single set of constants" {
+  let cr = check_source_files_with_imports("stripe",
+    ["a.pion", "b.pion", "c.pion", "d.pion", "e.pion"], [
+      "let S : String = \"stripe\"\nlet T : ImmArray[Int] = [11, 12]\nlet R : Array[Int] = [3]\nfn first() -> Int { second() }",
+      "fn second() -> Int { S.length() + T[0] + R[0] }",
+      "fn third() -> Int { first() }",
+      "pub fn main() -> Int { third() }",
+      "fn fifth() -> Int { 5 }",
+    ], [], true)
+  assert_eq(cr.diagnostics.length(), 0)
+  let emit = fn(i : Int, n : Int) -> QbeEmitResult {
+    emit_qbe_package_multi_entry_target_opts_syms(cr.pkg, cr.tc, true, true, [], false,
+      "amd64_sysv", "", false, 0, false, slice_idx=i, slice_cnt=n)
+  }
+  let normal = emit_qbe_package_multi_entry_target_opts_syms(cr.pkg, cr.tc, true, true, [], false,
+    "amd64_sysv", "", false, 0, false)
+  assert_eq(emit(0, 1).ssa, normal.ssa)
+  let names = ["first", "second", "third", "main", "fifth"]
+  let mut i = 0
+  while i < 4 {
+    let res = emit(i, 4)
+    assert_eq(res.error_json, "")
+    assert_eq(res.has_main, i == 0)
+    let mut j = 0
+    while j < names.length() {
+      assert_eq(res.ssa.contains("export function w $pion_pkg_stripe_fn_" + names[j] + "("), j % 4 == i)
+      j = j + 1
+    }
+    for decl in ["export data $pion_pkg_stripe_const_S", "export data $pion_pkg_stripe_const_T",
+      "export data $pion_pkg_stripe_const_R", "export function $pion_pkg_stripe_init_consts(",
+      "export data $pion_pkg_stripe_consts_inited", "export function w $main(",
+      "data $pion_str_", "data $__pion_imm_"] {
+      assert_true(res.ssa.contains(decl) == (i == 0), decl + "\n" + res.ssa)
+    }
+    i = i + 1
+  }
+}
