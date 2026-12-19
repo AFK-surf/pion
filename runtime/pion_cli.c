@@ -22,6 +22,7 @@
  * bytes, `*cap` allocated); a failed realloc frees `buf` and returns NULL. */
 static unsigned char *pion_cli_err_tail_append(unsigned char *buf, size_t *len, size_t *cap,
                                                const unsigned char *tail, size_t tn);
+static size_t pion_cli_err_tail_append_timeout(unsigned char *tail, size_t tn, long long timeout_ms);
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -34,6 +35,7 @@ static unsigned char *pion_cli_err_tail_append(unsigned char *buf, size_t *len, 
 #include <errno.h>
 #include <limits.h>
 #include <stddef.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -587,9 +589,30 @@ static DWORD WINAPI pion_cli_win_stdin_thread(LPVOID arg) {
     return 0;
 }
 
+typedef struct {
+    HANDLE done_ev;
+    HANDLE job;
+    HANDLE proc;
+    DWORD timeout_ms;
+    volatile LONG timed_out;
+} PionCliWinWatchdog;
+
+static DWORD WINAPI pion_cli_win_timeout_thread(LPVOID arg) {
+    PionCliWinWatchdog *wd = (PionCliWinWatchdog *)arg;
+    if (WaitForSingleObject(wd->done_ev, wd->timeout_ms) == WAIT_TIMEOUT) {
+        InterlockedExchange(&wd->timed_out, 1);
+        if (wd->job) {
+            (void)TerminateJobObject(wd->job, 124);
+        } else {
+            (void)TerminateProcess(wd->proc, 124);
+        }
+    }
+    return 0;
+}
+
 static uint8_t *pion_cli_exec_core_win(const char *argv_blob, int64_t argv_len, const char *env_blob, int64_t env_len,
                                        const char *stdin_data, int64_t stdin_len, int use_stdin_pipe,
-                                       int32_t capture, int32_t *exit_code_out, int64_t *out_len) {
+                                       int32_t capture, int64_t timeout_ms, int32_t *exit_code_out, int64_t *out_len) {
     if (exit_code_out) *exit_code_out = 127;
     if (out_len) *out_len = 0;
     if (!argv_blob || argv_len <= 0 || argv_blob[argv_len - 1] != '\0') return NULL;
@@ -682,6 +705,20 @@ static uint8_t *pion_cli_exec_core_win(const char *argv_blob, int64_t argv_len, 
     if (blen == 0) block[blen++] = L'\0';
     block[blen++] = L'\0';
 
+    HANDLE job = NULL;
+    if (timeout_ms > 0) {
+        job = CreateJobObjectW(NULL, NULL);
+        if (job) {
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION li;
+            memset(&li, 0, sizeof(li));
+            li.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            if (!SetInformationJobObject(job, JobObjectExtendedLimitInformation, &li, (DWORD)sizeof(li))) {
+                CloseHandle(job);
+                job = NULL;
+            }
+        }
+    }
+
     SECURITY_ATTRIBUTES sa = { (DWORD)sizeof(sa), NULL, TRUE };
     HANDLE rd = NULL, wr = NULL;
     HANDLE in_rd = NULL, in_wr = NULL;
@@ -747,6 +784,7 @@ static uint8_t *pion_cli_exec_core_win(const char *argv_blob, int64_t argv_len, 
             if (j == n) list[n++] = h;
         }
         DWORD flags = CREATE_UNICODE_ENVIRONMENT;
+        if (job) flags |= CREATE_SUSPENDED;
         LPPROC_THREAD_ATTRIBUTE_LIST al = NULL;
         BOOL inherit = FALSE;
         if (n > 0) {
@@ -787,10 +825,49 @@ static uint8_t *pion_cli_exec_core_win(const char *argv_blob, int64_t argv_len, 
     free(cmd);
     free(block);
     if (!ok) {
+        if (job) CloseHandle(job);
         if (in_wr) CloseHandle(in_wr);
         if (rd) CloseHandle(rd);
         if (err_file != INVALID_HANDLE_VALUE) CloseHandle(err_file);
         return NULL;
+    }
+    if (job) {
+        if (!AssignProcessToJobObject(job, pi.hProcess)) {
+            CloseHandle(job);
+            job = NULL;
+        }
+        if (ResumeThread(pi.hThread) == (DWORD)-1) {
+            if (job) {
+                (void)TerminateJobObject(job, 1);
+                CloseHandle(job);
+            } else {
+                (void)TerminateProcess(pi.hProcess, 1);
+            }
+            (void)WaitForSingleObject(pi.hProcess, INFINITE);
+            CloseHandle(pi.hProcess);
+            CloseHandle(pi.hThread);
+            if (in_wr) CloseHandle(in_wr);
+            if (rd) CloseHandle(rd);
+            if (err_file != INVALID_HANDLE_VALUE) CloseHandle(err_file);
+            return NULL;
+        }
+    }
+    HANDLE wd_th = NULL;
+    PionCliWinWatchdog wd;
+    memset(&wd, 0, sizeof(wd));
+    if (timeout_ms > 0) {
+        wd.done_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+        if (wd.done_ev) {
+            wd.job = job;
+            wd.proc = pi.hProcess;
+            wd.timeout_ms = timeout_ms > (int64_t)(INFINITE - 1) ? (DWORD)(INFINITE - 1) : (DWORD)timeout_ms;
+            wd.timed_out = 0;
+            wd_th = CreateThread(NULL, 0, pion_cli_win_timeout_thread, &wd, 0, NULL);
+            if (!wd_th) {
+                CloseHandle(wd.done_ev);
+                wd.done_ev = NULL;
+            }
+        }
     }
     HANDLE writer_th = NULL;
     PionCliWinStdinWriter wctx;
@@ -855,8 +932,17 @@ static uint8_t *pion_cli_exec_core_win(const char *argv_blob, int64_t argv_len, 
         CloseHandle(writer_th);
     }
     WaitForSingleObject(pi.hProcess, INFINITE);
+    if (wd_th) {
+        SetEvent(wd.done_ev);
+        WaitForSingleObject(wd_th, INFINITE);
+        CloseHandle(wd_th);
+        CloseHandle(wd.done_ev);
+    }
+    int timed_out = (timeout_ms > 0 && InterlockedCompareExchange(&wd.timed_out, 0, 0) != 0);
+    if (job) CloseHandle(job);
     DWORD code = 1;
     (void)GetExitCodeProcess(pi.hProcess, &code);
+    if (timed_out) code = 124;
     CloseHandle(pi.hProcess);
     CloseHandle(pi.hThread);
     if (capture == 5) {
@@ -875,6 +961,7 @@ static uint8_t *pion_cli_exec_core_win(const char *argv_blob, int64_t argv_len, 
                 }
             }
         }
+        if (timed_out) tn = pion_cli_err_tail_append_timeout(tail, tn, timeout_ms);
         size_t bcap = len;
         buf = pion_cli_err_tail_append(buf, &len, &bcap, tail, tn);
     }
@@ -886,13 +973,19 @@ static uint8_t *pion_cli_exec_core_win(const char *argv_blob, int64_t argv_len, 
 
 uint8_t *pion_cli_exec_env(const char *argv_blob, int64_t argv_len, const char *env_blob, int64_t env_len,
                            int32_t capture, int32_t *exit_code_out, int64_t *out_len) {
-    return pion_cli_exec_core_win(argv_blob, argv_len, env_blob, env_len, NULL, 0, 0, capture, exit_code_out, out_len);
+    return pion_cli_exec_core_win(argv_blob, argv_len, env_blob, env_len, NULL, 0, 0, capture, 0, exit_code_out, out_len);
+}
+
+uint8_t *pion_cli_exec_env_timeout(const char *argv_blob, int64_t argv_len, const char *env_blob, int64_t env_len,
+                                   int32_t capture, int64_t timeout_ms, int32_t *exit_code_out, int64_t *out_len) {
+    return pion_cli_exec_core_win(argv_blob, argv_len, env_blob, env_len, NULL, 0, 0, capture,
+                                  timeout_ms > 0 ? timeout_ms : 0, exit_code_out, out_len);
 }
 
 uint8_t *pion_cli_exec_stdin(const char *argv_blob, int64_t argv_len, const char *env_blob, int64_t env_len,
                              const char *stdin_data, int64_t stdin_len,
                              int32_t capture, int32_t *exit_code_out, int64_t *out_len) {
-    return pion_cli_exec_core_win(argv_blob, argv_len, env_blob, env_len, stdin_data, stdin_len, 1, capture, exit_code_out, out_len);
+    return pion_cli_exec_core_win(argv_blob, argv_len, env_blob, env_len, stdin_data, stdin_len, 1, capture, 0, exit_code_out, out_len);
 }
 
 /* The overlapped `c_sources` runner (`pionc --internal-cstub-runner`) runs
@@ -1878,6 +1971,7 @@ void pion_cli_close_locked_fd(int64_t handle) {
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
@@ -1892,6 +1986,7 @@ void pion_cli_close_locked_fd(int64_t handle) {
 #include <sys/stat.h>
 #include <sys/utsname.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 extern char **environ;
 #ifdef __linux__
@@ -3348,9 +3443,15 @@ static int pion_cli_err_tmpfile(void) {
     return fd;
 }
 
+static int64_t pion_cli_mono_ms(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+    return (int64_t)ts.tv_sec * 1000 + (int64_t)(ts.tv_nsec / 1000000);
+}
+
 static uint8_t *pion_cli_exec_core_posix(const char *argv_blob, int64_t argv_len, const char *env_blob, int64_t env_len,
                                          const char *stdin_data, int64_t stdin_len, int use_stdin_pipe,
-                                         int32_t capture, int32_t *exit_code_out, int64_t *out_len) {
+                                         int32_t capture, int64_t timeout_ms, int32_t *exit_code_out, int64_t *out_len) {
     if (exit_code_out) *exit_code_out = 127;
     if (out_len) *out_len = 0;
     if (!argv_blob || argv_len <= 0 || argv_blob[argv_len - 1] != '\0') return NULL;
@@ -3443,15 +3544,21 @@ static uint8_t *pion_cli_exec_core_posix(const char *argv_blob, int64_t argv_len
         int frc = use_stdin_pipe
             ? posix_spawn_file_actions_adddup2(&fa, in_pfd[0], STDIN_FILENO)
             : posix_spawn_file_actions_addopen(&fa, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
+        short sflags = 0;
 #ifdef __APPLE__
         /* Lock-free: only the stdio slots reach the child (no other thread's pipe). */
-        if (frc == 0) frc = posix_spawnattr_setflags(&attr, POSIX_SPAWN_CLOEXEC_DEFAULT);
+        sflags |= POSIX_SPAWN_CLOEXEC_DEFAULT;
         for (int fd = 1; fd <= 2 && frc == 0; fd++) {
             if (capture && (fd == STDOUT_FILENO || capture >= 2)) continue;
             int fl = fcntl(fd, F_GETFD);
             if (fl >= 0 && !(fl & FD_CLOEXEC)) frc = posix_spawn_file_actions_addinherit_np(&fa, fd);
         }
 #endif
+        if (timeout_ms > 0) {
+            sflags |= POSIX_SPAWN_SETPGROUP;
+            if (frc == 0) frc = posix_spawnattr_setpgroup(&attr, 0);
+        }
+        if (frc == 0 && sflags != 0) frc = posix_spawnattr_setflags(&attr, sflags);
         if (frc == 0 && capture) frc = posix_spawn_file_actions_adddup2(&fa, pfd[1], STDOUT_FILENO);
         if (frc == 0 && (capture == 2 || capture == 4)) frc = posix_spawn_file_actions_adddup2(&fa, pfd[1], STDERR_FILENO);
         if (frc == 0 && (capture == 3 || (capture == 5 && err_fd < 0))) {
@@ -3476,6 +3583,9 @@ static uint8_t *pion_cli_exec_core_posix(const char *argv_blob, int64_t argv_len
         if (err_fd >= 0) close(err_fd);
         return NULL;
     }
+    int has_timeout = (timeout_ms > 0);
+    int64_t deadline_ms = has_timeout ? (pion_cli_mono_ms() + timeout_ms) : 0;
+    int timed_out = 0;
     uint8_t *buf = NULL;
     size_t len = 0;
     if (use_stdin_pipe && in_pfd[1] >= 0 && stdin_len > 0) {
@@ -3517,10 +3627,26 @@ static uint8_t *pion_cli_exec_core_posix(const char *argv_blob, int64_t argv_len
                 pfds[nf].revents = 0;
                 nf++;
             }
-            int pr = poll(pfds, nf, -1);
+            int poll_ms = -1;
+            if (has_timeout) {
+                int64_t rem = deadline_ms - pion_cli_mono_ms();
+                if (rem <= 0) {
+                    timed_out = 1;
+                    break;
+                }
+                poll_ms = rem > INT_MAX ? INT_MAX : (int)rem;
+            }
+            int pr = poll(pfds, nf, poll_ms);
             if (pr < 0) {
                 if (errno == EINTR) continue;
                 break;
+            }
+            if (pr == 0 && has_timeout) {
+                if (pion_cli_mono_ms() >= deadline_ms) {
+                    timed_out = 1;
+                    break;
+                }
+                continue;
             }
             if (in_idx >= 0 && (pfds[in_idx].revents & (POLLOUT | POLLERR | POLLHUP | POLLNVAL))) {
                 if (pfds[in_idx].revents & (POLLERR | POLLHUP | POLLNVAL)) {
@@ -3578,14 +3704,32 @@ static uint8_t *pion_cli_exec_core_posix(const char *argv_blob, int64_t argv_len
         }
     } else {
         if (in_pfd[1] >= 0) close(in_pfd[1]);
+        if (capture && has_timeout) (void)pion_cli_set_nonblock(pfd[0]);
         if (capture == 4) {
             PionCliCap4 c4;
             memset(&c4, 0, sizeof(c4));
             int ok4 = 1;
             while (ok4) {
+                if (has_timeout) {
+                    int64_t rem = deadline_ms - pion_cli_mono_ms();
+                    if (rem <= 0) { timed_out = 1; break; }
+                    struct pollfd pf;
+                    pf.fd = pfd[0];
+                    pf.events = POLLIN;
+                    pf.revents = 0;
+                    int pr = poll(&pf, 1, rem > INT_MAX ? INT_MAX : (int)rem);
+                    if (pr < 0) {
+                        if (errno == EINTR) continue;
+                        break;
+                    }
+                    if (pr == 0) {
+                        if (pion_cli_mono_ms() >= deadline_ms) { timed_out = 1; break; }
+                        continue;
+                    }
+                }
                 uint8_t chunk[4096];
                 ssize_t got = read(pfd[0], chunk, sizeof(chunk));
-                if (got < 0 && errno == EINTR) continue;
+                if (got < 0 && (errno == EINTR || (has_timeout && (errno == EAGAIN || errno == EWOULDBLOCK)))) continue;
                 if (got <= 0) break;
                 ok4 = pion_cli_cap4_feed(&c4, chunk, (size_t)got);
             }
@@ -3597,11 +3741,28 @@ static uint8_t *pion_cli_exec_core_posix(const char *argv_blob, int64_t argv_len
             size_t keep = capture == 2 ? (size_t)PION_CLI_CAPTURE2_MAX + 1 : (size_t)-1;
             buf = (uint8_t *)malloc(cap);
             while (buf) {
+                if (has_timeout) {
+                    int64_t rem = deadline_ms - pion_cli_mono_ms();
+                    if (rem <= 0) { timed_out = 1; break; }
+                    struct pollfd pf;
+                    pf.fd = pfd[0];
+                    pf.events = POLLIN;
+                    pf.revents = 0;
+                    int pr = poll(&pf, 1, rem > INT_MAX ? INT_MAX : (int)rem);
+                    if (pr < 0) {
+                        if (errno == EINTR) continue;
+                        break;
+                    }
+                    if (pr == 0) {
+                        if (pion_cli_mono_ms() >= deadline_ms) { timed_out = 1; break; }
+                        continue;
+                    }
+                }
                 if (len >= keep) {
                     /* Drain to EOF so the child never blocks on a full pipe. */
                     uint8_t sink[4096];
                     ssize_t got = read(pfd[0], sink, sizeof(sink));
-                    if (got < 0 && errno == EINTR) continue;
+                    if (got < 0 && (errno == EINTR || (has_timeout && (errno == EAGAIN || errno == EWOULDBLOCK)))) continue;
                     if (got <= 0) break;
                     continue;
                 }
@@ -3613,7 +3774,7 @@ static uint8_t *pion_cli_exec_core_posix(const char *argv_blob, int64_t argv_len
                 }
                 size_t want = cap - len < keep - len ? cap - len : keep - len;
                 ssize_t got = read(pfd[0], buf + len, want);
-                if (got < 0 && errno == EINTR) continue;
+                if (got < 0 && (errno == EINTR || (has_timeout && (errno == EAGAIN || errno == EWOULDBLOCK)))) continue;
                 if (got <= 0) break;
                 len += (size_t)got;
             }
@@ -3623,10 +3784,41 @@ static uint8_t *pion_cli_exec_core_posix(const char *argv_blob, int64_t argv_len
     int status = 0;
     int32_t code = -1;
     int waited = 0;
-    while (!(waited = waitpid(pid, &status, 0) >= 0)) {
-        if (errno != EINTR) break;
+    if (timed_out) {
+        if (pid > 1) (void)kill(-pid, SIGKILL);
+        while (!(waited = waitpid(pid, &status, 0) >= 0)) {
+            if (errno != EINTR) break;
+        }
+    } else if (has_timeout) {
+        for (;;) {
+            pid_t wr = waitpid(pid, &status, WNOHANG);
+            if (wr > 0) { waited = 1; break; }
+            if (wr < 0) {
+                if (errno == EINTR) continue;
+                break;
+            }
+            int64_t rem = deadline_ms - pion_cli_mono_ms();
+            if (rem <= 0) {
+                timed_out = 1;
+                if (pid > 1) (void)kill(-pid, SIGKILL);
+                while (!(waited = waitpid(pid, &status, 0) >= 0)) {
+                    if (errno != EINTR) break;
+                }
+                break;
+            }
+            struct timespec sl;
+            int64_t step = rem < 5 ? rem : 5;
+            sl.tv_sec = 0;
+            sl.tv_nsec = (long)(step * 1000000);
+            (void)nanosleep(&sl, NULL);
+        }
+    } else {
+        while (!(waited = waitpid(pid, &status, 0) >= 0)) {
+            if (errno != EINTR) break;
+        }
     }
-    if (waited && WIFEXITED(status)) code = WEXITSTATUS(status);
+    if (timed_out) code = 124;
+    else if (waited && WIFEXITED(status)) code = WEXITSTATUS(status);
     else if (waited && WIFSIGNALED(status)) code = 128 + WTERMSIG(status);
     if (capture == 5) {
         unsigned char tail[PION_CLI_ERR_TAIL];
@@ -3641,6 +3833,7 @@ static uint8_t *pion_cli_exec_core_posix(const char *argv_blob, int64_t argv_len
                 tn += (size_t)got;
             }
         }
+        if (timed_out) tn = pion_cli_err_tail_append_timeout(tail, tn, timeout_ms);
         size_t bcap = len;
         buf = pion_cli_err_tail_append(buf, &len, &bcap, tail, tn);
     }
@@ -3652,13 +3845,19 @@ static uint8_t *pion_cli_exec_core_posix(const char *argv_blob, int64_t argv_len
 
 uint8_t *pion_cli_exec_env(const char *argv_blob, int64_t argv_len, const char *env_blob, int64_t env_len,
                            int32_t capture, int32_t *exit_code_out, int64_t *out_len) {
-    return pion_cli_exec_core_posix(argv_blob, argv_len, env_blob, env_len, NULL, 0, 0, capture, exit_code_out, out_len);
+    return pion_cli_exec_core_posix(argv_blob, argv_len, env_blob, env_len, NULL, 0, 0, capture, 0, exit_code_out, out_len);
+}
+
+uint8_t *pion_cli_exec_env_timeout(const char *argv_blob, int64_t argv_len, const char *env_blob, int64_t env_len,
+                                   int32_t capture, int64_t timeout_ms, int32_t *exit_code_out, int64_t *out_len) {
+    return pion_cli_exec_core_posix(argv_blob, argv_len, env_blob, env_len, NULL, 0, 0, capture,
+                                    timeout_ms > 0 ? timeout_ms : 0, exit_code_out, out_len);
 }
 
 uint8_t *pion_cli_exec_stdin(const char *argv_blob, int64_t argv_len, const char *env_blob, int64_t env_len,
                              const char *stdin_data, int64_t stdin_len,
                              int32_t capture, int32_t *exit_code_out, int64_t *out_len) {
-    return pion_cli_exec_core_posix(argv_blob, argv_len, env_blob, env_len, stdin_data, stdin_len, 1, capture, exit_code_out, out_len);
+    return pion_cli_exec_core_posix(argv_blob, argv_len, env_blob, env_len, stdin_data, stdin_len, 1, capture, 0, exit_code_out, out_len);
 }
 
 #endif /* _WIN32 */
@@ -5953,4 +6152,23 @@ static unsigned char *pion_cli_err_tail_append(unsigned char *buf, size_t *len, 
     buf[(*len)++] = (unsigned char)('0' + (tn / 10) % 10);
     buf[(*len)++] = (unsigned char)('0' + tn % 10);
     return buf;
+}
+
+static size_t pion_cli_err_tail_append_timeout(unsigned char *tail, size_t tn, long long timeout_ms) {
+    char msg[64];
+    int n = snprintf(msg, sizeof(msg), "timed out after %lldms\n", timeout_ms);
+    if (n <= 0) return tn;
+    size_t mn = (size_t)n;
+    if (mn >= sizeof(msg)) mn = sizeof(msg) - 1;
+    if (mn >= PION_CLI_ERR_TAIL) {
+        memcpy(tail, msg + (mn - PION_CLI_ERR_TAIL), PION_CLI_ERR_TAIL);
+        return PION_CLI_ERR_TAIL;
+    }
+    if (tn + mn > PION_CLI_ERR_TAIL) {
+        size_t keep = PION_CLI_ERR_TAIL - mn;
+        memmove(tail, tail + (tn - keep), keep);
+        tn = keep;
+    }
+    memcpy(tail + tn, msg, mn);
+    return tn + mn;
 }

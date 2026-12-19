@@ -319,6 +319,27 @@ case "${FAKE_GIT_MODE:-pass}" in
     printf 'fatal: unable to access: Operation too slow. Less than 1000 bytes/sec transferred the last 30 seconds\n' >&2
     exit 128
     ;;
+  hang_always)
+    sleep 60 &
+    child_pid=$!
+    if [ -n "${FAKE_GIT_CHILD_PIDS:-}" ]; then
+      printf '%s\n' "$child_pid" >> "$FAKE_GIT_CHILD_PIDS"
+    fi
+    wait
+    exit 128
+    ;;
+  hang_once_then_ok)
+    if [ "$count" -eq 1 ]; then
+      sleep 60 &
+      child_pid=$!
+      if [ -n "${FAKE_GIT_CHILD_PIDS:-}" ]; then
+        printf '%s\n' "$child_pid" >> "$FAKE_GIT_CHILD_PIDS"
+      fi
+      wait
+      exit 128
+    fi
+    exec "$REAL_GIT" "$@"
+    ;;
   *)
     exec "$REAL_GIT" "$@"
     ;;
@@ -490,5 +511,140 @@ set -e
 cnt="$(cat "$S7/count_exhaust")"
 [ "$cnt" = "3" ] || fail "git_resilience_exhaust: expected fetch count 3 (no fallback avalanche), got '$cnt'"
 echo "  [git_resilience] transient exhaustion capped at 3 attempts: OK"
+
+# 7f. Hard wall-clock timeout: hung git + descendant process group killed cleanly
+#     across all 3 attempts within < 5s, with zero orphan child processes left.
+write_app "$S7/app_hang_all" "a = { git = \"file://$S7/lib_repo\", rev = \"$S7_REV\" }"
+t0="$(date +%s)"
+set +e
+err="$(
+  unset GIT_HTTP_LOW_SPEED_LIMIT GIT_HTTP_LOW_SPEED_TIME
+  export PION_CACHE_DIR="$S7/cas_hang_all"
+  export PION_GIT_TIMEOUT_MS=400
+  export PION_GIT_RETRY_BACKOFF_MS=0
+  export REAL_GIT="$REAL_GIT"
+  export FAKE_GIT_MODE=hang_always
+  export FAKE_GIT_COUNT_FILE="$S7/count_hang_all"
+  export FAKE_GIT_CHILD_PIDS="$S7/pids_hang_all"
+  export PATH="$S7/fakebin:$PATH"
+  cd "$S7/app_hang_all" && "$PIONC" check 2>&1
+)"
+rc=$?
+set -e
+t1="$(date +%s)"
+elapsed=$((t1 - t0))
+[ "$rc" -ne 0 ] || fail "git_timeout_hang_all: expected failure, got rc=0: $err"
+[ "$elapsed" -lt 5 ] || fail "git_timeout_hang_all: took ${elapsed}s (>= 5s): $err"
+printf '%s' "$err" | grep -q 'timed out after 400ms' ||
+  fail "git_timeout_hang_all: expected 'timed out after 400ms' in error: $err"
+cnt="$(cat "$S7/count_hang_all")"
+[ "$cnt" = "3" ] || fail "git_timeout_hang_all: expected fetch count 3, got '$cnt'"
+[ -s "$S7/pids_hang_all" ] || fail "git_timeout_hang_all: child pid file missing/empty"
+while IFS= read -r cpid; do
+  [ -n "$cpid" ] || continue
+  if kill -0 "$cpid" 2>/dev/null; then
+    kill -9 "$cpid" 2>/dev/null || true
+    fail "git_timeout_hang_all: orphan descendant pid $cpid still alive after timeout"
+  fi
+done < "$S7/pids_hang_all"
+echo "  [git_resilience] hard wall-clock timeout fail-fast + process-group cleanup (${elapsed}s, 3 attempts): OK"
+
+# 7g. Hard wall-clock timeout recovery: attempt 1 hangs and is killed, attempt 2 succeeds.
+write_app "$S7/app_hang_recover" "a = { git = \"file://$S7/lib_repo\", rev = \"$S7_REV\" }"
+t0="$(date +%s)"
+out="$(
+  unset GIT_HTTP_LOW_SPEED_LIMIT GIT_HTTP_LOW_SPEED_TIME
+  export PION_CACHE_DIR="$S7/cas_hang_recover"
+  export PION_GIT_TIMEOUT_MS=400
+  export PION_GIT_RETRY_BACKOFF_MS=0
+  export REAL_GIT="$REAL_GIT"
+  export FAKE_GIT_MODE=hang_once_then_ok
+  export FAKE_GIT_COUNT_FILE="$S7/count_hang_recover"
+  export FAKE_GIT_CHILD_PIDS="$S7/pids_hang_recover"
+  export PATH="$S7/fakebin:$PATH"
+  cd "$S7/app_hang_recover" && "$PIONC" check --json
+)" || fail "git_timeout_hang_recover: pionc check failed: $out"
+t1="$(date +%s)"
+elapsed=$((t1 - t0))
+[ "$elapsed" -lt 5 ] || fail "git_timeout_hang_recover: took ${elapsed}s (>= 5s)"
+printf '%s' "$out" | grep -q '"ok":true' || fail "git_timeout_hang_recover: not ok: $out"
+cnt="$(cat "$S7/count_hang_recover")"
+[ "$cnt" = "2" ] || fail "git_timeout_hang_recover: expected fetch count 2, got '$cnt'"
+[ -s "$S7/pids_hang_recover" ] || fail "git_timeout_hang_recover: child pid file missing/empty"
+while IFS= read -r cpid; do
+  [ -n "$cpid" ] || continue
+  if kill -0 "$cpid" 2>/dev/null; then
+    kill -9 "$cpid" 2>/dev/null || true
+    fail "git_timeout_hang_recover: orphan descendant pid $cpid still alive after retry"
+  fi
+done < "$S7/pids_hang_recover"
+echo "  [git_resilience] hard wall-clock timeout retry recovery (${elapsed}s, 2 attempts): OK"
+
+# 7h. Real git against a local TCP blackhole listener (accepts connection, never
+#     sends bytes): must abort via hard wall-clock timeout well before libcurl's
+#     30s low-speed timer.
+if command -v python3 >/dev/null 2>&1; then
+  BH_PORT_FILE="$S7/bh_port"
+  python3 - "$BH_PORT_FILE" <<'PYEOF' &
+import socket, sys, time
+srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+srv.bind(("127.0.0.1", 0))
+srv.listen(8)
+port = srv.getsockname()[1]
+with open(sys.argv[1], "w") as f:
+    f.write(str(port) + "\n")
+srv.settimeout(0.5)
+conns = []
+deadline = time.monotonic() + 15.0
+while time.monotonic() < deadline:
+    try:
+        c, _ = srv.accept()
+        conns.append(c)
+    except socket.timeout:
+        pass
+    except OSError:
+        break
+for c in conns:
+    try:
+        c.close()
+    except OSError:
+        pass
+srv.close()
+PYEOF
+  BH_PID=$!
+  bh_wait=0
+  while [ ! -s "$BH_PORT_FILE" ] && [ "$bh_wait" -lt 50 ]; do
+    sleep 0.05
+    bh_wait=$((bh_wait + 1))
+  done
+  BH_PORT="$(cat "$BH_PORT_FILE" 2>/dev/null || true)"
+  if [ -z "$BH_PORT" ]; then
+    kill "$BH_PID" 2>/dev/null || true
+    wait "$BH_PID" 2>/dev/null || true
+    fail "git_timeout_blackhole: failed to start local TCP blackhole"
+  fi
+  write_app "$S7/app_blackhole" "a = { git = \"http://127.0.0.1:$BH_PORT/repo.git\", rev = \"$S7_REV\" }"
+  t0="$(date +%s)"
+  set +e
+  err="$(
+    unset GIT_HTTP_LOW_SPEED_LIMIT GIT_HTTP_LOW_SPEED_TIME
+    export PION_CACHE_DIR="$S7/cas_blackhole"
+    export PION_GIT_TIMEOUT_MS=400
+    export PION_GIT_RETRY_BACKOFF_MS=0
+    cd "$S7/app_blackhole" && "$PIONC" check 2>&1
+  )"
+  rc=$?
+  set -e
+  t1="$(date +%s)"
+  elapsed=$((t1 - t0))
+  kill "$BH_PID" 2>/dev/null || true
+  wait "$BH_PID" 2>/dev/null || true
+  [ "$rc" -ne 0 ] || fail "git_timeout_blackhole: expected failure, got rc=0: $err"
+  [ "$elapsed" -lt 5 ] || fail "git_timeout_blackhole: took ${elapsed}s (>= 5s): $err"
+  printf '%s' "$err" | grep -q 'timed out after 400ms' ||
+    fail "git_timeout_blackhole: expected 'timed out after 400ms' in error: $err"
+  echo "  [git_resilience] real git TCP blackhole hard timeout (${elapsed}s): OK"
+fi
 
 echo "p32d_external_ws_dep: ALL PASSED (nested, sibling, single, orphan x2, git, symlinked member, check --server reload)"

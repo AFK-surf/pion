@@ -907,14 +907,45 @@ fn drv_git_retry_base_ms(world : World) -> Int {
 }
 
 ///|
-/// Runs a remote `git` command (`fetch`, `ls-remote`, etc.) with bounded retry
-/// (up to 2 retries = 3 attempts, 1000 ms / 2000 ms backoff by default) on
-/// transient network failures.
+/// Hard wall-clock timeout in milliseconds for a single remote `git` attempt
+/// (`drv_git_remote` / `drv_git_remote_clone`). Default 60000 ms;
+/// `PION_GIT_TIMEOUT_MS` in `100..=600000` overrides it.
+fn drv_git_timeout_ms(world : World) -> Int64 {
+  let raw = drv_trim_ws(drv_env_str(world, "PION_GIT_TIMEOUT_MS"))
+  if raw.length() == 0 {
+    return 60000L
+  }
+  let parsed = drv_parse_nonneg_int64(raw, -1L)
+  if parsed >= 100L && parsed <= 600000L {
+    parsed
+  } else {
+    60000L
+  }
+}
+
+///|
+fn drv_git_timeout(
+  world : World,
+  args : Array[String],
+  timeout_ms : Int64,
+) -> Result[String, String] {
+  match drv_git_raw_timeout(world, args, "", timeout_ms) {
+    Ok(out) => Ok(drv_trim_ws(out))
+    Err(e) => Err(e)
+  }
+}
+
+///|
+/// Runs a remote `git` command (`fetch`, `ls-remote`, etc.) with a per-attempt
+/// hard wall-clock timeout (`drv_git_timeout_ms`) and bounded retry (up to 2
+/// retries = 3 attempts, 1000 ms / 2000 ms backoff by default) on transient
+/// network failures.
 fn drv_git_remote(world : World, args : Array[String]) -> Result[String, String] {
   let base_ms = drv_git_retry_base_ms(world)
+  let timeout_ms = drv_git_timeout_ms(world)
   let mut attempt = 0
   while true {
-    match drv_git(world, args) {
+    match drv_git_timeout(world, args, timeout_ms) {
       Ok(out) => return Ok(out)
       Err(e) => {
         if attempt >= 2 || !drv_git_is_transient_net_err(e) {
@@ -942,12 +973,13 @@ fn drv_git_remote_clone(
   dest_dir : String,
 ) -> Result[String, String] {
   let base_ms = drv_git_retry_base_ms(world)
+  let timeout_ms = drv_git_timeout_ms(world)
   let mut attempt = 0
   while true {
     if attempt > 0 {
       drv_rm_rf(world, dest_dir)
     }
-    match drv_git(world, args) {
+    match drv_git_timeout(world, args, timeout_ms) {
       Ok(out) => return Ok(out)
       Err(e) => {
         if attempt >= 2 || !drv_git_is_transient_net_err(e) {
@@ -1057,28 +1089,34 @@ fn drv_git_raw(world : World, args : Array[String]) -> Result[String, String] {
 }
 
 ///|
-fn drv_git_raw_ex(
+fn drv_git_env_edits(
   world : World,
-  args : Array[String],
   index_file : String,
-) -> Result[String, String] {
-  let windows = c_cli_is_windows() != 0 || drv_env_str(world, "OS") == "Windows_NT"
-  let r = if windows {
-    let git_exe = drv_find_in_abs_path(world, "git.exe")
-    if git_exe.length() == 0 {
-      return Err("git.exe not found in absolute PATH entries")
-    }
+  windows : Bool,
+) -> Array[String] {
+  let prev_low_lim = env_get(world, "GIT_HTTP_LOW_SPEED_LIMIT")
+  let prev_low_time = env_get(world, "GIT_HTTP_LOW_SPEED_TIME")
+  let set_low_lim = match prev_low_lim {
+    Some(v) => v.length() == 0
+    None => true
+  }
+  let set_low_time = match prev_low_time {
+    Some(v) => v.length() == 0
+    None => true
+  }
+  // `--literal-pathspecs` conflicts with an inherited glob / icase mode
+  // (git exits 128): unset them in the child environment block without
+  // mutating this process's global environment.
+  let env_edits : Array[String] = [
+    "GIT_GLOB_PATHSPECS",
+    "GIT_NOGLOB_PATHSPECS",
+    "GIT_ICASE_PATHSPECS",
+    "GIT_LITERAL_PATHSPECS=1",
+    "GIT_TERMINAL_PROMPT=0",
+    "GIT_ALLOW_PROTOCOL=file:http:https:ssh",
+  ]
+  if windows {
     let prev_msys = env_get(world, "MSYS")
-    let prev_low_lim = env_get(world, "GIT_HTTP_LOW_SPEED_LIMIT")
-    let prev_low_time = env_get(world, "GIT_HTTP_LOW_SPEED_TIME")
-    let set_low_lim = match prev_low_lim {
-      Some(v) => v.length() == 0
-      None => true
-    }
-    let set_low_time = match prev_low_time {
-      Some(v) => v.length() == 0
-      None => true
-    }
     let msys_target = match prev_msys {
       Some(v) =>
         if v.length() == 0 {
@@ -1090,34 +1128,55 @@ fn drv_git_raw_ex(
         }
       None => "noglob"
     }
-    // `--literal-pathspecs` conflicts with an inherited glob / icase mode
-    // (git exits 128): unset them in the child environment block without
-    // mutating this process's global environment.
-    let env_edits : Array[String] = [
-      "GIT_GLOB_PATHSPECS",
-      "GIT_NOGLOB_PATHSPECS",
-      "GIT_ICASE_PATHSPECS",
-      "GIT_LITERAL_PATHSPECS=1",
-      "GIT_TERMINAL_PROMPT=0",
-      "GIT_ALLOW_PROTOCOL=file:http:https:ssh",
-      "MSYS=" + msys_target,
-    ]
-    if set_low_lim {
-      env_edits.push("GIT_HTTP_LOW_SPEED_LIMIT=1000")
+    env_edits.push("MSYS=" + msys_target)
+  }
+  if set_low_lim {
+    env_edits.push("GIT_HTTP_LOW_SPEED_LIMIT=1000")
+  }
+  if set_low_time {
+    env_edits.push("GIT_HTTP_LOW_SPEED_TIME=30")
+  }
+  if index_file.length() > 0 {
+    env_edits.push("GIT_INDEX_FILE=" + index_file)
+  }
+  env_edits
+}
+
+///|
+fn drv_git_raw_ex(
+  world : World,
+  args : Array[String],
+  index_file : String,
+) -> Result[String, String] {
+  drv_git_raw_timeout(world, args, index_file, 0L)
+}
+
+///|
+fn drv_git_raw_timeout(
+  world : World,
+  args : Array[String],
+  index_file : String,
+  timeout_ms : Int64,
+) -> Result[String, String] {
+  let windows = c_cli_is_windows() != 0 || drv_env_str(world, "OS") == "Windows_NT"
+  let r = if windows || timeout_ms > 0L {
+    let git_bin = if windows {
+      let ge = drv_find_in_abs_path(world, "git.exe")
+      if ge.length() == 0 {
+        return Err("git.exe not found in absolute PATH entries")
+      }
+      ge
+    } else {
+      "git"
     }
-    if set_low_time {
-      env_edits.push("GIT_HTTP_LOW_SPEED_TIME=30")
-    }
-    if index_file.length() > 0 {
-      env_edits.push("GIT_INDEX_FILE=" + index_file)
-    }
-    let argv : Array[String] = [git_exe, "--literal-pathspecs"]
+    let env_edits = drv_git_env_edits(world, index_file, windows)
+    let argv : Array[String] = [git_bin, "--literal-pathspecs"]
     let mut i = 0
     while i < args.length() {
       argv.push(args[i])
       i = i + 1
     }
-    let (code, raw) = drv_exec_env(argv, drv_nul_blob(env_edits), 5)
+    let (code, raw) = drv_exec_env_timeout(argv, drv_nul_blob(env_edits), 5, timeout_ms)
     let (out, err_tail) = drv_split_err_tail(raw)
     if code == 0 {
       Ok(out)
