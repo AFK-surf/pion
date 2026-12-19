@@ -1786,6 +1786,9 @@ fn drv_ws_test_barrier(world : World, key : String, release : String) -> Unit {
 /// fidelity and `ws_parallel_build` Contract A.6/A.7, alongside exact
 /// topological error arbitration and atomic CAS publishing.
 ///|
+let WS_FORK_STUB_READY_TAG : Int = 1073741824
+
+///|
 /// Persistent copy-on-write forked workspace DAG worker loop.
 /// Reads package indices from `tasks_rd` (EOF exits cleanly), parses the tiny
 /// per-task metadata file `stage_dir/fork_task_<idx>.txt`, incrementally loads
@@ -1810,6 +1813,9 @@ fn drv_ws_fork_worker_loop(
   pkg_cwd : String,
   cache_dir : String,
   ssa_stage_dir : String,
+  ssa_tmp_tag : String,
+  allow_early_stub : Bool,
+  has_dependents : Array[Bool],
   is_wasm : Bool,
   release : Bool,
   is_lib_only : Bool,
@@ -1911,8 +1917,9 @@ fn drv_ws_fork_worker_loop(
     }
     let node = nodes[topo_order[idx]]
     let is_entry = !is_lib_only && idx == n - 1
-    let stub_path = cache_dir + "/sig/" + key + ".pionstub"
-    let syms_path = if emit_syms {
+    let mut embed_k1 = ""
+    let mut stub_path = cache_dir + "/sig/" + key + ".pionstub"
+    let mut syms_path = if emit_syms {
       cache_dir + "/ssa/" + key + ".syms"
     } else {
       ""
@@ -1979,10 +1986,18 @@ fn drv_ws_fork_worker_loop(
               return 1
             }
           } else if k != key {
-            embed_failed = true
-            if !finish_notify("RETRY87\n") {
-              return 1
+            // Keep the checked package and stage every artifact under K1.
+            key = k
+            embed_k1 = k
+            sig_path = cache_dir + "/sig/" + k + ".pionsig"
+            stub_path = cache_dir + "/sig/" + k + ".pionstub"
+            syms_path = if emit_syms { cache_dir + "/ssa/" + k + ".syms" } else { "" }
+            ssa_path = if is_wasm || keep_native_ssa {
+              cache_dir + "/ssa/" + k + ".ssa"
+            } else {
+              drv_temp_ssa_path(cache_dir, ssa_stage_dir, k, ssa_tmp_tag, idx)
             }
+            embed_tbl = res.table
           } else {
             embed_tbl = res.table
           }
@@ -2000,6 +2015,38 @@ fn drv_ws_fork_worker_loop(
           return 1
         }
         continue
+      }
+    }
+    if parent_pid > 0L && c_cli_is_windows() == 0 && c_cli_getppid() != parent_pid {
+      return 1
+    }
+    let (w_sig_ok, w_stub_ok) = drv_publish_sig_stub(
+      world,
+      if k0.length() > 0 { k0 } else { key },
+      key,
+      cr.tc.embed_reqs.length() > 0,
+      sig_path,
+      pionsig,
+      stub_path,
+      Some(pionstub),
+    )
+    if !w_sig_ok {
+      if !finish_notify("ERR\nfailed to write CAS sig: " + sig_path) {
+        return 1
+      }
+      continue
+    }
+    if !w_stub_ok {
+      if !finish_notify("ERR\nfailed to write CAS stub: " + stub_path) {
+        return 1
+      }
+      continue
+    }
+    let embed_line = if embed_k1.length() > 0 { "EMBED_K1\t" + embed_k1 + "\n" } else { "" }
+    if allow_early_stub && !is_entry && has_dependents[idx] {
+      let path = stage_dir + "/fork_stub_" + task_id + ".txt"
+      if drv_ws_write_worker_result(world, path, "STUB_READY\n" + embed_line + "END\n") {
+        let _ = c_cli_pipe_put(events_wr, idx + WS_FORK_STUB_READY_TAG)
       }
     }
     let xpkg_before = if want_scale { drv_tc_xpkg_steps(cr.tc) } else { 0L }
@@ -2051,28 +2098,6 @@ fn drv_ws_fork_worker_loop(
     }
     if parent_pid > 0L && c_cli_is_windows() == 0 && c_cli_getppid() != parent_pid {
       return 1
-    }
-    let (w_sig_ok, w_stub_ok) = drv_publish_sig_stub(
-      world,
-      if k0.length() > 0 { k0 } else { key },
-      key,
-      cr.tc.embed_reqs.length() > 0,
-      sig_path,
-      pionsig,
-      stub_path,
-      Some(pionstub),
-    )
-    if !w_sig_ok {
-      if !finish_notify("ERR\nfailed to write CAS sig: " + sig_path) {
-        return 1
-      }
-      continue
-    }
-    if !w_stub_ok {
-      if !finish_notify("ERR\nfailed to write CAS stub: " + stub_path) {
-        return 1
-      }
-      continue
     }
     let mut chunk_lines = ""
     let mut staged_split = false
@@ -2181,7 +2206,7 @@ fn drv_ws_fork_worker_loop(
       "\n"
     } else {
       "OK\n"
-    }) + chunk_lines + "END\n"
+    }) + embed_line + chunk_lines + "END\n"
     if parent_pid > 0L && c_cli_is_windows() == 0 && c_cli_getppid() != parent_pid {
       return 1
     }
@@ -2386,6 +2411,8 @@ fn drv_ws_run_dag_ex(
   let fail_diag : Array[String] = []
   let fail_from_worker : Array[Bool] = []
   let pkg_done : Array[Bool] = []
+  let pkg_deps_unlocked : Array[Bool] = []
+  let pkg_stub_ready_key : Array[String] = []
   let pkg_src_bytes : Array[Int64] = []
   let crit_bytes : Array[Int64] = []
   let ready_queue : Array[Int] = []
@@ -2418,6 +2445,8 @@ fn drv_ws_run_dag_ex(
     fail_diag.push("")
     fail_from_worker.push(false)
     pkg_done.push(!is_needed(k))
+    pkg_deps_unlocked.push(!is_needed(k))
+    pkg_stub_ready_key.push("")
     pkg_src_bytes.push(drv_ws_pkg_source_bytes(nodes[topo_order[k]]))
     crit_bytes.push(0L)
     if is_needed(k) && in_deg[k] == 0 {
@@ -2815,11 +2844,13 @@ fn drv_ws_run_dag_ex(
     }
   }
 
-  let unlock_dependents = fn(idx : Int) -> Unit {
-    pkg_done[idx] = true
-    if diag_ws is Some(st) {
-      drv_ws_diag_mark(st.t_ssa, idx, false)
+  // A stub can unblock children before emission finishes. Retries and
+  // pool teardown must never consume an edge a second time.
+  let unlock_dependents_only = fn(idx : Int) -> Unit {
+    if pkg_deps_unlocked[idx] {
+      return
     }
+    pkg_deps_unlocked[idx] = true
     let deps_of = dependents[idx]
     let mut di = 0
     while di < deps_of.length() {
@@ -2830,6 +2861,14 @@ fn drv_ws_run_dag_ex(
       }
       di = di + 1
     }
+  }
+
+  let unlock_dependents = fn(idx : Int) -> Unit {
+    pkg_done[idx] = true
+    if diag_ws is Some(st) {
+      drv_ws_diag_mark(st.t_ssa, idx, false)
+    }
+    unlock_dependents_only(idx)
   }
 
   // A profiled build needs the unit's `.syms` sidecar: a `.o` that a plain
@@ -3796,6 +3835,60 @@ fn drv_ws_run_dag_ex(
     unlock_dependents(idx)
   }
 
+  // Both the early stub and the final result must name a key the parent
+  // can independently resolve. Never accept stale artifacts under K0.
+  let accept_worker_key = fn(idx : Int, txt : String) -> Bool {
+    if !txt.contains("\nEMBED_K1\t") {
+      return true
+    }
+    for ln in drv_split_lines(txt) {
+      if drv_starts_with(ln, "EMBED_K1\t") {
+        let ek1 = slice_str(ln, 9, ln.length())
+        if ek1.length() == 0 {
+          return false
+        }
+        if ek1 == pkg_keys[idx] {
+          return true
+        }
+        let node = nodes[topo_order[idx]]
+        match drv_embed_redirect(world, cache_dir, pkg_k0[idx], drv_embed_env_node(world, node), node.paths, pin=Some(pin)) {
+          Some((rk1, res)) if rk1 == ek1 && res.diags.length() == 0 => {
+            pkg_embed[idx] = res
+            point_pkg_at(idx, ek1)
+            return true
+          }
+          _ => return false
+        }
+      }
+    }
+    false
+  }
+
+  let load_worker_stub = fn(idx : Int) -> Bool {
+    let key = pkg_keys[idx]
+    let sig_path = pkg_sig_paths[idx]
+    let stub_path = cache_dir + "/sig/" + key + ".pionstub"
+    if pkg_stub_ready_key[idx] == key && pkg_deps_unlocked[idx] {
+      return drv_is_regular_file(sig_path) && drv_is_regular_file(stub_path)
+    }
+    match (fs_read(world, sig_path), fs_read(world, stub_path)) {
+      (Ok(sig_text), Ok(stub_text)) => {
+        let node = nodes[topo_order[idx]]
+        sig_hashes.set(
+          node.name,
+          drv_effective_sig_hash(sig_text, node, sig_hashes),
+        )
+        stub_hashes.set(node.name, drv_stub_hash(stub_text, node, !emit_syms))
+        stub_paths[idx] = stub_path
+        let use_stub = eff_stub_first && stub_text.length() > 0
+        stub_texts[idx] = if use_stub { Some(stub_text) } else { None }
+        was_preexisting_hit[idx] = use_stub
+        true
+      }
+      _ => false
+    }
+  }
+
   let handle_pkg_worker_result = fn(idx : Int, rc : Int, res_path : String) -> Unit {
     if rc == 87 {
       // The worker recorded the package's compile-time builtin requests
@@ -3835,11 +3928,6 @@ fn drv_ws_run_dag_ex(
       }
       return
     }
-    let node = nodes[topo_order[idx]]
-    let key = pkg_keys[idx]
-    let sig_path = pkg_sig_paths[idx]
-    let stub_path = cache_dir + "/sig/" + key + ".pionstub"
-    let ssa_path = pkg_ssa_paths[idx]
     if rc == 0 {
       let mut res_txt_ok = ""
       let res_ok = match fs_read(world, res_path) {
@@ -3854,282 +3942,264 @@ fn drv_ws_run_dag_ex(
       }
       let mut accepted = false
       let mut chunk_evicted = false
-      if res_ok {
-        match (fs_read(world, sig_path), fs_read(world, stub_path)) {
-          (Ok(sig_text), Ok(stub_text)) =>
-            if is_wasm {
-              match fs_read(world, ssa_path) {
-                Ok(ssa_text) => {
-                  pkg_ssa_mem[idx] = ssa_text
-                  let sig_sz = fs_size(world, sig_path)
-                  let stub_sz = fs_size(world, stub_path)
-                  let ssa_sz = fs_size(world, ssa_path)
-                  let syms_sz = if emit_syms {
-                    fs_size(world, cache_dir + "/ssa/" + key + ".syms")
-                  } else {
-                    0L
-                  }
-                  pkg_entry_sizes[idx] = (if sig_sz > 0L { sig_sz } else { 0L }) +
-                    (if stub_sz > 0L { stub_sz } else { 0L }) +
-                    (if ssa_sz > 0L { ssa_sz } else { 0L }) +
-                    (if syms_sz > 0L { syms_sz } else { 0L })
-                  sig_hashes.set(
-                    node.name,
-                    drv_effective_sig_hash(sig_text, node, sig_hashes),
-                  )
-                  stub_hashes.set(node.name, drv_stub_hash(stub_text, node, !emit_syms))
-                  stub_paths[idx] = stub_path
-                  let use_stub = eff_stub_first && stub_text.length() > 0
-                  stub_texts[idx] = if use_stub { Some(stub_text) } else { None }
-                  was_preexisting_hit[idx] = use_stub
-                  pkg_was_miss[idx] = true
-                  dag_miss_pkgs = dag_miss_pkgs + 1
-                  accepted = true
-                  release_pkg_sf_lock(idx)
-                  unlock_dependents(idx)
-                }
-                Err(_) => ()
-              }
-            } else {
-              let w_chunk_keys : Array[String] = []
-              let w_miss_ssas : Array[String] = []
-              let w_miss_objs : Array[String] = []
-              let w_miss_sizes : Array[Int64] = []
-              let trimmed_res = slice_str(res_txt_ok, 0, res_txt_ok.length() - 1)
-              let w_lines = drv_split_lines(trimmed_res)
-              let mut parse_ok = w_lines.length() >= 3 &&
-                w_lines[0] == "OK" &&
-                w_lines[w_lines.length() - 1] == "END"
-              let mut saw_single = false
-              let mut single_ssa_sz = 0L
-              let mut saw_split = false
-              let mut saw_keys = false
-              let mut expect_keys = 0
-              let mut expect_miss = 0
-              let seen_miss_idx : Map[Int, Bool] = Map::new()
-              let seen_bname : Map[String, Bool] = Map::new()
-              let stage_base = if ssa_stage_dir.length() > 0 {
-                ssa_stage_dir + "/"
+      if res_ok && accept_worker_key(idx, res_txt_ok) && load_worker_stub(idx) {
+        let key = pkg_keys[idx]
+        let sig_path = pkg_sig_paths[idx]
+        let stub_path = cache_dir + "/sig/" + key + ".pionstub"
+        let ssa_path = pkg_ssa_paths[idx]
+        if is_wasm {
+          match fs_read(world, ssa_path) {
+            Ok(ssa_text) => {
+              pkg_ssa_mem[idx] = ssa_text
+              let sig_sz = fs_size(world, sig_path)
+              let stub_sz = fs_size(world, stub_path)
+              let ssa_sz = fs_size(world, ssa_path)
+              let syms_sz = if emit_syms {
+                fs_size(world, cache_dir + "/ssa/" + key + ".syms")
               } else {
-                cache_dir + "/ssa/"
+                0L
               }
-              let mut wli = 1
-              while parse_ok && wli < w_lines.length() - 1 {
-                let ln = w_lines[wli]
-                if drv_starts_with(ln, "METRICS\t") {
-                  ()
-                } else if drv_starts_with(ln, "NATIVE_SINGLE\t") {
-                  let cols = drv_ws_split_tab(ln)
-                  let ssz = if cols.length() == 2 { drv_parse_pos_int64(cols[1], 0L) } else { 0L }
-                  if cols.length() != 2 || ssz <= 0L || saw_single || saw_split {
-                    parse_ok = false
-                  } else {
-                    saw_single = true
-                    single_ssa_sz = ssz
-                  }
-                } else if drv_starts_with(ln, "CHUNK_SPLIT\t") {
-                  let cols = drv_ws_split_tab(ln)
-                  if cols.length() != 3 || !allow_split || saw_single || saw_split {
-                    parse_ok = false
-                  } else {
-                    let nk = drv_parse_pos_int64(cols[1], -1L).to_int()
-                    let nm = drv_parse_nonneg_int64(cols[2], -1L).to_int()
-                    if nk < 2 || nm < 0 || nm > nk {
-                      parse_ok = false
-                    } else {
-                      saw_split = true
-                      expect_keys = nk
-                      expect_miss = nm
-                    }
-                  }
-                } else if drv_starts_with(ln, "CHUNK_KEYS\t") {
-                  let cols = drv_ws_split_tab(ln)
-                  if !saw_split || saw_keys || cols.length() != expect_keys + 1 {
-                    parse_ok = false
-                  } else {
-                    let mut ci = 1
-                    while ci < cols.length() {
-                      let ck = cols[ci]
-                      if !drv_is_cas_hex_key(ck) {
-                        parse_ok = false
-                        break
-                      }
-                      w_chunk_keys.push(ck)
-                      ci = ci + 1
-                    }
-                    saw_keys = true
-                  }
-                } else if drv_starts_with(ln, "CHUNK_MISS\t") {
-                  let cols = drv_ws_split_tab(ln)
-                  if !saw_split || !saw_keys || cols.length() != 4 {
-                    parse_ok = false
-                  } else {
-                    let cidx = drv_parse_nonneg_int64(cols[1], -1L).to_int()
-                    let bname = cols[2]
-                    let csz = drv_parse_pos_int64(cols[3], 0L)
-                    if cidx < 0 ||
-                      cidx >= expect_keys ||
-                      seen_miss_idx.contains(cidx) ||
-                      seen_bname.contains(bname) ||
-                      bname.length() == 0 ||
-                      bname == "." ||
-                      bname == ".." ||
-                      bname.contains("/") ||
-                      bname.contains("\\") ||
-                      bname.contains("..") ||
-                      csz <= 0L {
-                      parse_ok = false
-                    } else {
-                      let want_pref = w_chunk_keys[cidx] + ".o.ssa.tmp."
-                      let want_suf = "_" + cidx.to_string()
-                      let sp = stage_base + bname
-                      let size_ok = match drv_lstat_regular_size(world, sp) {
-                        Some(actual_sz) => actual_sz == csz
-                        None => false
-                      }
-                      if !drv_starts_with(bname, want_pref) ||
-                        !drv_ends_with(bname, want_suf) ||
-                        bname.length() <= want_pref.length() + want_suf.length() ||
-                        !size_ok {
-                        parse_ok = false
-                      } else {
-                        seen_miss_idx.set(cidx, true)
-                        seen_bname.set(bname, true)
-                        w_miss_ssas.push(sp)
-                        w_miss_objs.push(cache_dir + "/obj/" + w_chunk_keys[cidx] + ".o")
-                        w_miss_sizes.push(csz)
-                      }
-                    }
-                  }
-                } else {
+              pkg_entry_sizes[idx] = (if sig_sz > 0L { sig_sz } else { 0L }) +
+                (if stub_sz > 0L { stub_sz } else { 0L }) +
+                (if ssa_sz > 0L { ssa_sz } else { 0L }) +
+                (if syms_sz > 0L { syms_sz } else { 0L })
+              pkg_was_miss[idx] = true
+              dag_miss_pkgs = dag_miss_pkgs + 1
+              accepted = true
+              release_pkg_sf_lock(idx)
+              unlock_dependents(idx)
+            }
+            Err(_) => ()
+          }
+        } else {
+          let w_chunk_keys : Array[String] = []
+          let w_miss_ssas : Array[String] = []
+          let w_miss_objs : Array[String] = []
+          let w_miss_sizes : Array[Int64] = []
+          let trimmed_res = slice_str(res_txt_ok, 0, res_txt_ok.length() - 1)
+          let w_lines = drv_split_lines(trimmed_res)
+          let mut parse_ok = w_lines.length() >= 3 &&
+            w_lines[0] == "OK" &&
+            w_lines[w_lines.length() - 1] == "END"
+          let mut saw_single = false
+          let mut single_ssa_sz = 0L
+          let mut saw_split = false
+          let mut saw_keys = false
+          let mut expect_keys = 0
+          let mut expect_miss = 0
+          let seen_miss_idx : Map[Int, Bool] = Map::new()
+          let seen_bname : Map[String, Bool] = Map::new()
+          let stage_base = if ssa_stage_dir.length() > 0 {
+            ssa_stage_dir + "/"
+          } else {
+            cache_dir + "/ssa/"
+          }
+          let mut wli = 1
+          while parse_ok && wli < w_lines.length() - 1 {
+            let ln = w_lines[wli]
+            if drv_starts_with(ln, "METRICS\t") || drv_starts_with(ln, "EMBED_K1\t") {
+              ()
+            } else if drv_starts_with(ln, "NATIVE_SINGLE\t") {
+              let cols = drv_ws_split_tab(ln)
+              let ssz = if cols.length() == 2 { drv_parse_pos_int64(cols[1], 0L) } else { 0L }
+              if cols.length() != 2 || ssz <= 0L || saw_single || saw_split {
+                parse_ok = false
+              } else {
+                saw_single = true
+                single_ssa_sz = ssz
+              }
+            } else if drv_starts_with(ln, "CHUNK_SPLIT\t") {
+              let cols = drv_ws_split_tab(ln)
+              if cols.length() != 3 || !allow_split || saw_single || saw_split {
+                parse_ok = false
+              } else {
+                let nk = drv_parse_pos_int64(cols[1], -1L).to_int()
+                let nm = drv_parse_nonneg_int64(cols[2], -1L).to_int()
+                if nk < 2 || nm < 0 || nm > nk {
                   parse_ok = false
+                } else {
+                  saw_split = true
+                  expect_keys = nk
+                  expect_miss = nm
                 }
-                wli = wli + 1
               }
-              if parse_ok {
-                if saw_single {
-                  let s_ok = match drv_lstat_regular_size(world, ssa_path) {
-                    Some(asz) => asz == single_ssa_sz
+            } else if drv_starts_with(ln, "CHUNK_KEYS\t") {
+              let cols = drv_ws_split_tab(ln)
+              if !saw_split || saw_keys || cols.length() != expect_keys + 1 {
+                parse_ok = false
+              } else {
+                let mut ci = 1
+                while ci < cols.length() {
+                  let ck = cols[ci]
+                  if !drv_is_cas_hex_key(ck) {
+                    parse_ok = false
+                    break
+                  }
+                  w_chunk_keys.push(ck)
+                  ci = ci + 1
+                }
+                saw_keys = true
+              }
+            } else if drv_starts_with(ln, "CHUNK_MISS\t") {
+              let cols = drv_ws_split_tab(ln)
+              if !saw_split || !saw_keys || cols.length() != 4 {
+                parse_ok = false
+              } else {
+                let cidx = drv_parse_nonneg_int64(cols[1], -1L).to_int()
+                let bname = cols[2]
+                let csz = drv_parse_pos_int64(cols[3], 0L)
+                if cidx < 0 ||
+                  cidx >= expect_keys ||
+                  seen_miss_idx.contains(cidx) ||
+                  seen_bname.contains(bname) ||
+                  bname.length() == 0 ||
+                  bname == "." ||
+                  bname == ".." ||
+                  bname.contains("/") ||
+                  bname.contains("\\") ||
+                  bname.contains("..") ||
+                  csz <= 0L {
+                  parse_ok = false
+                } else {
+                  let want_pref = w_chunk_keys[cidx] + ".o.ssa.tmp."
+                  let want_suf = "_" + cidx.to_string()
+                  let sp = stage_base + bname
+                  let size_ok = match drv_lstat_regular_size(world, sp) {
+                    Some(actual_sz) => actual_sz == csz
                     None => false
                   }
-                  if w_chunk_keys.length() != 0 ||
-                    w_miss_ssas.length() != 0 ||
-                    !s_ok {
+                  if !drv_starts_with(bname, want_pref) ||
+                    !drv_ends_with(bname, want_suf) ||
+                    bname.length() <= want_pref.length() + want_suf.length() ||
+                    !size_ok {
                     parse_ok = false
+                  } else {
+                    seen_miss_idx.set(cidx, true)
+                    seen_bname.set(bname, true)
+                    w_miss_ssas.push(sp)
+                    w_miss_objs.push(cache_dir + "/obj/" + w_chunk_keys[cidx] + ".o")
+                    w_miss_sizes.push(csz)
                   }
-                } else if saw_split {
-                  if !saw_keys ||
-                    w_chunk_keys.length() != expect_keys ||
-                    w_miss_ssas.length() != expect_miss ||
-                    (keep_native_ssa && !drv_is_nonempty_regular_file(world, ssa_path)) {
-                    parse_ok = false
-                  }
-                } else {
-                  parse_ok = false
                 }
               }
-              if !parse_ok {
-                drv_remove_files(world, w_miss_ssas, 0)
-              } else {
-                let mut chunk_ok = true
-                if saw_split {
-                  let staged_objs : Map[String, Bool] = Map::new()
-                  let mut ci = 0
-                  while ci < w_miss_objs.length() {
-                    staged_objs.set(w_miss_objs[ci], true)
-                    ci = ci + 1
-                  }
-                  let hit_keys : Array[String] = []
-                  let hit_objs : Array[String] = []
-                  ci = 0
-                  while ci < w_chunk_keys.length() {
-                    let co = cache_dir + "/obj/" + w_chunk_keys[ci] + ".o"
-                    if !staged_objs.contains(co) {
-                      hit_keys.push(w_chunk_keys[ci])
-                      hit_objs.push(co)
+            } else {
+              parse_ok = false
+            }
+            wli = wli + 1
+          }
+          if parse_ok {
+            if saw_single {
+              let s_ok = match drv_lstat_regular_size(world, ssa_path) {
+                Some(asz) => asz == single_ssa_sz
+                None => false
+              }
+              if w_chunk_keys.length() != 0 ||
+                w_miss_ssas.length() != 0 ||
+                !s_ok {
+                parse_ok = false
+              }
+            } else if saw_split {
+              if !saw_keys ||
+                w_chunk_keys.length() != expect_keys ||
+                w_miss_ssas.length() != expect_miss ||
+                (keep_native_ssa && !drv_is_nonempty_regular_file(world, ssa_path)) {
+                parse_ok = false
+              }
+            } else {
+              parse_ok = false
+            }
+          }
+          if !parse_ok {
+            drv_remove_files(world, w_miss_ssas, 0)
+          } else {
+            let mut chunk_ok = true
+            if saw_split {
+              let staged_objs : Map[String, Bool] = Map::new()
+              let mut ci = 0
+              while ci < w_miss_objs.length() {
+                staged_objs.set(w_miss_objs[ci], true)
+                ci = ci + 1
+              }
+              let hit_keys : Array[String] = []
+              let hit_objs : Array[String] = []
+              ci = 0
+              while ci < w_chunk_keys.length() {
+                let co = cache_dir + "/obj/" + w_chunk_keys[ci] + ".o"
+                if !staged_objs.contains(co) {
+                  hit_keys.push(w_chunk_keys[ci])
+                  hit_objs.push(co)
+                }
+                ci = ci + 1
+              }
+              if hit_keys.length() > 0 {
+                let mut all_hits_ok = pin.lock_handle >= 0L &&
+                  drv_cas_pin_and_verify(world, cache_dir, pin, hit_keys, hit_objs)
+                if all_hits_ok {
+                  let mut hi = 0
+                  while hi < hit_keys.length() {
+                    if !drv_verify_cached_chunk_obj(world, cache_dir, hit_keys[hi], dag_sha_memo, dag_osha_updated) {
+                      dag_bad_chunks.set(hit_keys[hi], true)
+                      all_hits_ok = false
                     }
-                    ci = ci + 1
-                  }
-                  if hit_keys.length() > 0 {
-                    let mut all_hits_ok = pin.lock_handle >= 0L &&
-                      drv_cas_pin_and_verify(world, cache_dir, pin, hit_keys, hit_objs)
-                    if all_hits_ok {
-                      let mut hi = 0
-                      while hi < hit_keys.length() {
-                        if !drv_verify_cached_chunk_obj(world, cache_dir, hit_keys[hi], dag_sha_memo, dag_osha_updated) {
-                          dag_bad_chunks.set(hit_keys[hi], true)
-                          all_hits_ok = false
-                        }
-                        hi = hi + 1
-                      }
-                    }
-                    if !all_hits_ok {
-                      drv_remove_files(world, w_miss_ssas, 0)
-                      chunk_ok = false
-                      chunk_evicted = true
-                    }
+                    hi = hi + 1
                   }
                 }
-                if chunk_ok {
-                  sig_hashes.set(
-                    node.name,
-                    drv_effective_sig_hash(sig_text, node, sig_hashes),
-                  )
-                  stub_hashes.set(node.name, drv_stub_hash(stub_text, node, !emit_syms))
-                  stub_paths[idx] = stub_path
-                  let use_stub = eff_stub_first && stub_text.length() > 0
-                  stub_texts[idx] = if use_stub { Some(stub_text) } else { None }
-                  was_preexisting_hit[idx] = use_stub
-                  pkg_was_miss[idx] = true
-                  dag_miss_pkgs = dag_miss_pkgs + 1
-                  accepted = true
-                  if saw_split {
-                    let c_objs : Array[String] = []
-                    drv_cas_pin_add(pin, key)
-                    let mut ci = 0
-                    while ci < w_chunk_keys.length() {
-                      drv_cas_pin_add(pin, w_chunk_keys[ci])
-                      c_objs.push(cache_dir + "/obj/" + w_chunk_keys[ci] + ".o")
-                      ci = ci + 1
-                    }
-                    if !drv_cas_pin_flush(world, pin) {
-                      pkg_unpinned[idx] = true
-                    }
-                    pkg_chunk_keys[idx] = w_chunk_keys
-                    pkg_obj_lists[idx] = c_objs
-                    ci = 0
-                    while ci < w_miss_ssas.length() {
-                      all_chunk_ssas.push(w_miss_ssas[ci])
-                      ci = ci + 1
-                    }
-                    if w_miss_ssas.length() == 0 {
-                      let ferr = finish_pkg_qbe_if_done(idx)
-                      if ferr != "" && qbe_err.length() == 0 {
-                        qbe_err = ferr
-                      }
-                    } else {
-                      pkg_qbe_rem[idx] = w_miss_ssas.length()
-                      ci = 0
-                      while ci < w_miss_ssas.length() {
-                        enqueue_qbe_item(idx, w_miss_ssas[ci], w_miss_objs[ci], w_miss_sizes[ci], true)
-                        ci = ci + 1
-                      }
-                    }
-                  } else {
-                    drv_cas_pin_add(pin, key)
-                    if !drv_cas_pin_flush(world, pin) {
-                      pkg_unpinned[idx] = true
-                    }
-                    pkg_obj_lists[idx] = [pkg_obj_paths[idx]]
-                    pkg_chunk_keys[idx] = []
-                    pkg_qbe_rem[idx] = 1
-                    enqueue_qbe_item(idx, ssa_path, pkg_obj_paths[idx], fs_size(world, ssa_path), false)
-                  }
-                  unlock_dependents(idx)
+                if !all_hits_ok {
+                  drv_remove_files(world, w_miss_ssas, 0)
+                  chunk_ok = false
+                  chunk_evicted = true
                 }
               }
             }
-          _ => ()
+            if chunk_ok {
+              pkg_was_miss[idx] = true
+              dag_miss_pkgs = dag_miss_pkgs + 1
+              accepted = true
+              if saw_split {
+                let c_objs : Array[String] = []
+                drv_cas_pin_add(pin, key)
+                let mut ci = 0
+                while ci < w_chunk_keys.length() {
+                  drv_cas_pin_add(pin, w_chunk_keys[ci])
+                  c_objs.push(cache_dir + "/obj/" + w_chunk_keys[ci] + ".o")
+                  ci = ci + 1
+                }
+                if !drv_cas_pin_flush(world, pin) {
+                  pkg_unpinned[idx] = true
+                }
+                pkg_chunk_keys[idx] = w_chunk_keys
+                pkg_obj_lists[idx] = c_objs
+                ci = 0
+                while ci < w_miss_ssas.length() {
+                  all_chunk_ssas.push(w_miss_ssas[ci])
+                  ci = ci + 1
+                }
+                if w_miss_ssas.length() == 0 {
+                  let ferr = finish_pkg_qbe_if_done(idx)
+                  if ferr != "" && qbe_err.length() == 0 {
+                    qbe_err = ferr
+                  }
+                } else {
+                  pkg_qbe_rem[idx] = w_miss_ssas.length()
+                  ci = 0
+                  while ci < w_miss_ssas.length() {
+                    enqueue_qbe_item(idx, w_miss_ssas[ci], w_miss_objs[ci], w_miss_sizes[ci], true)
+                    ci = ci + 1
+                  }
+                }
+              } else {
+                drv_cas_pin_add(pin, key)
+                if !drv_cas_pin_flush(world, pin) {
+                  pkg_unpinned[idx] = true
+                }
+                pkg_obj_lists[idx] = [pkg_obj_paths[idx]]
+                pkg_chunk_keys[idx] = []
+                pkg_qbe_rem[idx] = 1
+                enqueue_qbe_item(idx, ssa_path, pkg_obj_paths[idx], fs_size(world, ssa_path), false)
+              }
+              unlock_dependents(idx)
+            }
+          }
         }
       }
       if accepted && want_scale {
@@ -4425,10 +4495,12 @@ fn drv_ws_run_dag_ex(
     if !use_fork_pool || !can_spawn {
       return false
     }
+    let has_dependents : Array[Bool] = []
     let mut rem_pkgs = 0
     let mut rem_bytes : Int64 = 0L
     let mut ri = 0
     while ri < n {
+      has_dependents.push(dependents[ri].length() > 0)
       if !pkg_done[ri] {
         rem_pkgs = rem_pkgs + 1
         rem_bytes = rem_bytes + pkg_src_bytes[ri]
@@ -4532,6 +4604,9 @@ fn drv_ws_run_dag_ex(
           pkg_cwd,
           cache_dir,
           ssa_stage_dir,
+          ssa_tmp_tag,
+          sf_barrier_dir.length() == 0,
+          has_dependents,
           is_wasm,
           release,
           is_lib_only,
@@ -4626,7 +4701,36 @@ fn drv_ws_run_dag_ex(
     if fork_in_flight <= 0 || fork_events_rd < 0L {
       return false
     }
-    let done_idx = c_cli_pipe_get_watched(fork_events_rd)
+    // QBE workers have no fork event pipe. Bound the wait while any run.
+    let wait_ms = if qbe_in_flight > 0 { 10 } else { -1 }
+    let done_idx = c_cli_pipe_get_watched_timeout(fork_events_rd, wait_ms)
+    if done_idx == -3 {
+      return true
+    }
+    if done_idx >= WS_FORK_STUB_READY_TAG {
+      let sidx = done_idx - WS_FORK_STUB_READY_TAG
+      if sidx >= 0 && sidx < n && !pkg_deps_unlocked[sidx] && sidx < min_fail_idx {
+        let path = stage_dir + "/fork_stub_" + sidx.to_string() + ".txt"
+        match fs_read(world, path) {
+          Ok(txt) if drv_starts_with(txt, "STUB_READY\n") &&
+            drv_ends_with(txt, "\nEND\n") &&
+            accept_worker_key(sidx, txt) &&
+            load_worker_stub(sidx) => {
+            let skey = pkg_keys[sidx]
+            drv_cas_pin_add(pin, skey)
+            if !drv_cas_pin_flush(world, pin) {
+              pkg_unpinned[sidx] = true
+            }
+            pkg_was_miss[sidx] = true
+            pkg_stub_ready_key[sidx] = skey
+            unlock_dependents_only(sidx)
+          }
+          _ => ()
+        }
+      }
+      // Still emitting. Keep the worker slot and its single-flight lock.
+      return true
+    }
     if done_idx < 0 || done_idx >= n {
       abort_fork_pool()
       note_worker_degrade(if done_idx == -2 { "fork_worker_died" } else { "fork_pool_eof" })

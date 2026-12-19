@@ -1,0 +1,143 @@
+///|
+test "fork events distinguish timeout, data and worker death" {
+  if c_cli_is_windows() == 0 {
+    let events = c_cli_pipe(0)
+    let live = c_cli_pipe(0)
+    if events < 0L || live < 0L {
+      panic("pipe creation failed")
+    }
+    let rd = events >> 32
+    let wr = events & 4294967295L
+    c_cli_fork_live_clear()
+    c_cli_fork_live_add(live >> 32)
+    let idle = c_cli_pipe_get_watched_timeout(rd, 20)
+    let put = c_cli_pipe_put(wr, WS_FORK_STUB_READY_TAG + 7)
+    c_cli_fd_close(live & 4294967295L)
+    // Queued events take priority over the simultaneous hangup.
+    let event = c_cli_pipe_get_watched_timeout(rd, 20)
+    let closed = c_cli_pipe_get_watched_timeout(rd, 20)
+    c_cli_fork_live_clear()
+    c_cli_fd_close(live >> 32)
+    c_cli_fd_close(rd)
+    c_cli_fd_close(wr)
+    if idle != -3 || put != 0 || event != WS_FORK_STUB_READY_TAG + 7 || closed != -2 {
+      panic("wrong fork event order")
+    }
+  }
+}
+
+///|
+fn ws_fixture_write(w : World, path : String, text : String) -> Unit {
+  if fs_write(w, path, text) is Err(e) {
+    panic(e)
+  }
+}
+
+///|
+test "fork pool compiles cold include_str once and invalidates changed data" (w : World) {
+  if c_cli_is_windows() != 0 || c_cli_cpu_count() < 2 {
+    return
+  }
+  let root = drv_env_str(w, "PION_SRC")
+  let out = if root == "" { "out" } else { root + "/out" }
+  let d = cas_batch_test_dir(w)
+  let pkg = fn(name : String, deps : Array[String], src : String) -> Unit {
+    let dir = d + "/" + name
+    let _ = fs_mkdir_p(w, dir + "/src")
+    let mut manifest = "[package]\nname = \"" + name + "\"\nversion = \"0.1.0\"\n[dependencies]\n"
+    for dep in deps {
+      manifest = manifest + dep + " = { path = \"../" + dep + "\" }\n"
+    }
+    ws_fixture_write(w, dir + "/pion.toml", manifest)
+    ws_fixture_write(w, dir + "/src/main.pion", src)
+  }
+  // Two independent leaves and at least 2 KiB of source start the pool.
+  let mut pad = "//"
+  while pad.length() < 2048 {
+    pad = pad + pad
+  }
+  pkg("banner", [], pad + "\nlet TEXT : String = include_str(\"text.txt\")\npub fn value() -> String { TEXT }\n")
+  pkg("suffix", [], "pub fn value() -> String { \"!\" }\n")
+  pkg("middle", ["banner"], "import \"banner\" as b\npub fn value() -> String { b::value() }\n")
+  pkg("app", ["middle", "suffix"],
+    "import \"middle\" as b\nimport \"suffix\" as s\nlet PREFIX : String = include_str(\"prefix.txt\")\npub fn main(w : World) -> Int { io_println(w, PREFIX + b::value() + s::value())\n 0 }\n")
+  let build = fn(jobs : String, expected : String) -> Unit {
+    let env = drv_nul_blob([
+      "PION_CACHE_DIR=" + d + "/cas" + jobs, "PION_SCALE_METRICS_OUT=" + d + "/metrics" + jobs,
+      "PION_RT_LIB=" + out + "/libpionrt.a", "PION_NO_FORK_EMIT", "PION_WS_PAR_MIN_PKG_BYTES",
+      "PION_WS_PAR_MAX_ANC_BYTES",
+    ])
+    let (rc, msg) = drv_exec_env([out + "/pionc2", "build", "--release", "--jobs", jobs, "-o", d + "/bin", d + "/app"], env, 2)
+    if rc != 0 {
+      panic("workspace build: " + msg)
+    }
+    let (status, text) = drv_exec_env([d + "/bin"], "", 2)
+    if status != 0 || text != expected {
+      panic("unexpected embedded text: " + text)
+    }
+  }
+  ws_fixture_write(w, d + "/app/src/prefix.txt", "msg=")
+  let data = d + "/banner/src/text.txt"
+  ws_fixture_write(w, data, "old")
+  build("1", "msg=old!\n")
+  build("4", "msg=old!\n")
+  let metrics = match fs_read(w, d + "/metrics4") {
+    Ok(t) => t
+    Err(e) => panic(e)
+  }
+  if !metrics.contains("\"dag_miss_pkgs\":4,\"dag_worker_dispatched\":4,\"dag_parent_compiled\":0,") {
+    panic(metrics)
+  }
+  ws_fixture_write(w, data, "changed")
+  build("4", "msg=changed!\n")
+  drv_rm_rf(w, d)
+}
+
+///|
+test "fork pool unlocks chain before upstream emit and preserves first diagnostic" (w : World) {
+  if c_cli_is_windows() != 0 || c_cli_cpu_count() < 4 || drv_env_str(w, "PION_NO_FORK_EMIT") == "1" {
+    return
+  }
+  // A finite chain passes type checking but exceeds specialization depth at emit.
+  let mut src = ""
+  let mut i = 0
+  while i < 66 {
+    src = src + "fn grow" + i.to_string() + "[T](x : T) -> Int { grow" + (i + 1).to_string() + "(Some(x)) }\n"
+    i = i + 1
+  }
+  src = src + "fn grow66[T](x : T) -> Int { 1 }\npub fn value() -> Int { grow0(1) }\n"
+  let nodes = [
+    pkg_node_input_new("a", ".", [], ["a.pion"], [src]),
+    pkg_node_input_new("b", ".", ["a"], ["b.pion"], ["import \"a\" as a\npub fn read() -> Int { a::missing() }"]),
+    pkg_node_input_new("side", ".", [], ["side.pion"], ["pub fn value() -> Int { 2 }"]),
+    pkg_node_input_new("c", ".", ["b", "side"], ["c.pion"], ["pub fn main() -> Int { 0 }"]),
+  ]
+  let order = [0, 1, 2, 3]
+  let run = fn(jobs : Int) -> String {
+    let d = cas_batch_test_dir(w)
+    let _ = fs_mkdir_p(w, d + "/sig")
+    let _ = fs_mkdir_p(w, d + "/ssa")
+    let pin = drv_cas_pin_open(w, d)
+    let diag = DrvWsDiagState::{
+      t_start: [0L, 0L, 0L, 0L], t_ssa: [0L, 0L, 0L, 0L], t_obj: [0L, 0L, 0L, 0L],
+      mode: "ws_serial", emitters: 0, workers: 1,
+    }
+    let result = drv_ws_run_dag(w, nodes, order, drv_trans_deps(nodes, order), d, true, true, true,
+      "wasm32", "", false, "test", jobs, false, pin, "", false, false, None, offline=true, diag_ws=Some(diag))
+    drv_cas_pin_close(w, pin)
+    drv_rm_rf(w, d)
+    // A never finishes SSA. Only its early stub can have dispatched B.
+    if jobs == 4 && (diag.mode != "ws_fork_pool" || diag.t_start[1] == 0L || diag.t_ssa[0] != 0L) {
+      panic("expected downstream dispatch before upstream failure")
+    }
+    match result {
+      Err(e) => e
+      Ok(_) => panic("expected specialization error")
+    }
+  }
+  let serial = run(1)
+  let parallel = run(4)
+  if !serial.contains("E_MONO_LIMIT") || serial != parallel {
+    panic(serial + "\n" + parallel)
+  }
+}
