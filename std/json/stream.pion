@@ -130,6 +130,7 @@ pub struct Reader {
   priv mut kend : Int
   priv mut kesc : Bool
   priv mut kbuf : String
+  priv ubuf : StringBuilder
   /// Content span of the string `rd_scan_string` stepped over last.
   priv mut sstart : Int
   priv mut send : Int
@@ -162,6 +163,7 @@ pub fn reader_with_depth(text : String, max_depth : Int) -> Reader {
     kend: 0,
     kesc: false,
     kbuf: "",
+    ubuf: StringBuilder(),
     sstart: 0,
     send: 0,
     sesc: false,
@@ -316,41 +318,38 @@ fn rd_hex4_at(src : String, i : Int, n : Int) -> Int {
 
 /// Validates the string starting at the opening quote and steps past it:
 /// the content span goes to `r.sstart..r.send`, `r.sesc` says whether it
-/// holds escapes. O(length), no allocation. Runs of printable ASCII are
-/// skipped by `simd_find_ascii_special2_str` (stops at `"`, `\`, a control
-/// character or a byte >= 0x80); only those bytes are looked at one by one.
-/// Every failure leaves the loop with its offset in `i` and its reason in
-/// `msg`: one error exit keeps the function small.
+/// holds escapes. O(length), no allocation.
 fn rd_scan_string(r : Reader) -> Option[DecodeError] {
+  rd_scan_string_from(r, r.pos + 1, r.pos + 1)
+}
+
+/// The caller has already checked [start, init_i) for plain ASCII.
+fn rd_scan_string_from(r : Reader, start : Int, init_i : Int) -> Option[DecodeError] {
   let src = r.src
   let n = src.length()
-  let start = r.pos + 1
-  let mut i = start
+  let mut i = init_i
   let mut escaped = false
   let mut utf8 = false
   let mut msg = "unterminated string"
-  // Short strings end before the SIMD search pays off: look at up to 16
-  // bytes here first (the search then starts at the byte that stopped this).
-  let lim = if n - start > 16 { start + 16 } else { n }
-  while i < lim {
-    let c = src.code_unit_at(i)
-    if c == 34 {
-      r.sstart = start
-      r.send = i
-      r.pos = i + 1
-      r.sesc = false
-      return None
+  while i < n {
+    // Most runs between escapes end before a SIMD search pays off.
+    let lim = if n - i > 16 { i + 16 } else { n }
+    while i < lim {
+      let b = src.code_unit_at(i)
+      if b == 34 || b == 92 || b < 32 || b >= 0x80 {
+        break
+      }
+      i = i + 1
     }
-    if c == 92 || c < 32 || c >= 0x80 {
-      break
-    }
-    i = i + 1
-  }
-  while true {
-    i = simd_find_ascii_special2_str(src, i, n, 34, 92)
-    if i < 0 {
-      i = n
-      break
+    if i == lim {
+      if i == n {
+        break
+      }
+      i = simd_find_ascii_special2_str(src, i, n, 34, 92)
+      if i < 0 {
+        i = n
+        break
+      }
     }
     let c = src.code_unit_at(i)
     if c == 34 {
@@ -435,8 +434,8 @@ fn rd_scan_string(r : Reader) -> Option[DecodeError] {
 }
 
 /// Decodes the escapes of the already validated content `src[start..end)`.
-fn rd_unescape(src : String, start : Int, end : Int) -> String {
-  let sb = StringBuilder::with_capacity(end - start)
+fn rd_unescape(sb : StringBuilder, src : String, start : Int, end : Int) -> String {
+  sb.reset()
   let mut run = start
   let mut i = start
   while i < end {
@@ -444,7 +443,9 @@ fn rd_unescape(src : String, start : Int, end : Int) -> String {
       i = i + 1
       continue
     }
-    sb.write_substring(src, run, i)
+    if i > run {
+      sb.write_substring(src, run, i)
+    }
     let e = src.code_unit_at(i + 1)
     i = i + 2
     if e == 117 {
@@ -458,11 +459,13 @@ fn rd_unescape(src : String, start : Int, end : Int) -> String {
       sb.write_char(cp.unsafe_to_char())
     } else {
       let ch = if e == 98 { 8 } else if e == 102 { 12 } else if e == 110 { 10 } else if e == 114 { 13 } else if e == 116 { 9 } else { e }
-      sb.write_char(ch.unsafe_to_char())
+      sb.write_byte(ch.to_byte())
     }
     run = i
   }
-  sb.write_substring(src, run, end)
+  if end > run {
+    sb.write_substring(src, run, end)
+  }
   sb.to_string()
 }
 
@@ -471,36 +474,38 @@ pub fn Reader::read_string(self : Reader) -> Result[String, DecodeError] {
   let src = self.src
   let n = src.length()
   let p = self.pos
-  let c = if p < n && src.code_unit_at(p) > 32 { src.code_unit_at(p) } else { rd_next(self) }
+  let c = if p < n {
+    let b0 = src.code_unit_at(p)
+    if b0 > 32 { b0 } else { rd_next(self) }
+  } else {
+    rd_next(self)
+  }
   if c != 34 {
     return Err(self.type_error("string"))
   }
-  // A short string of printable ASCII without escapes: closed within 24
-  // bytes, no further checks. Anything else (and every error) takes
-  // `rd_scan_string` from the opening quote.
   let start = self.pos + 1
   let lim = if n - start > 24 { start + 24 } else { n }
   let mut j = start
   while j < lim {
     let b = src.code_unit_at(j)
-    if b == 34 || b == 92 || b < 32 || b >= 0x80 {
+    if b == 34 {
+      self.sstart = start
+      self.send = j
+      self.sesc = false
+      self.pos = j + 1
+      return Ok(src.slice(start, j))
+    }
+    if b == 92 || b < 32 || b >= 0x80 {
       break
     }
     j = j + 1
   }
-  if j < lim && src.code_unit_at(j) == 34 {
-    self.sstart = start
-    self.send = j
-    self.sesc = false
-    self.pos = j + 1
-    return Ok(src.slice(start, j))
-  }
-  match rd_scan_string(self) {
+  match rd_scan_string_from(self, start, j) {
     Some(e) => return Err(e)
     None => ()
   }
   if self.sesc {
-    Ok(rd_unescape(self.src, self.sstart, self.send))
+    Ok(rd_unescape(self.ubuf, self.src, self.sstart, self.send))
   } else {
     Ok(self.src.slice(self.sstart, self.send))
   }
@@ -508,6 +513,15 @@ pub fn Reader::read_string(self : Reader) -> Result[String, DecodeError] {
 
 /// Consumes `{`.
 pub fn Reader::begin_object(self : Reader) -> Result[Unit, DecodeError] {
+  let p = self.pos
+  let src = self.src
+  if p < src.length() && src.code_unit_at(p) == 123 && self.depth < 21 && self.depth < self.max_depth {
+    self.stack_lo = (self.stack_lo << 3UL) | self.state.to_int64().to_uint64()
+    self.depth = self.depth + 1
+    self.pos = p + 1
+    self.state = 3
+    return Ok(())
+  }
   if rd_next(self) != 123 {
     return Err(self.type_error("object"))
   }
@@ -524,7 +538,12 @@ pub fn Reader::next_key(self : Reader) -> Result[Bool, DecodeError] {
   let src = self.src
   let n = src.length()
   let p = self.pos
-  let mut c = if p < n && src.code_unit_at(p) > 32 { src.code_unit_at(p) } else { rd_next(self) }
+  let mut c = if p < n {
+    let b0 = src.code_unit_at(p)
+    if b0 > 32 { b0 } else { rd_next(self) }
+  } else {
+    rd_next(self)
+  }
   if c == 125 {
     rd_leave(self)
     return Ok(false)
@@ -535,48 +554,58 @@ pub fn Reader::next_key(self : Reader) -> Result[Bool, DecodeError] {
     }
     let p2 = self.pos + 1
     self.pos = p2
-    c = if p2 < n && src.code_unit_at(p2) > 32 { src.code_unit_at(p2) } else { rd_next(self) }
+    c = if p2 < n {
+      let b0 = src.code_unit_at(p2)
+      if b0 > 32 { b0 } else { rd_next(self) }
+    } else {
+      rd_next(self)
+    }
   }
   self.state = 4
   if c != 34 {
     return Err(rd_err(self, Syntax, "expected string key in object"))
   }
-  // A short key of printable ASCII without escapes: closed within 24 bytes.
-  // Anything else (and every error) takes `rd_scan_string` from the quote.
   let start = self.pos + 1
   let lim = if n - start > 24 { start + 24 } else { n }
   let mut j = start
   while j < lim {
     let b = src.code_unit_at(j)
-    if b == 34 || b == 92 || b < 32 || b >= 0x80 {
+    if b == 34 {
+      self.kstart = start
+      self.kend = j
+      if self.kesc {
+        self.kbuf = ""
+        self.kesc = false
+      }
+      let q = j + 1
+      if q < n && src.code_unit_at(q) == 58 {
+        self.pos = q + 1
+        return Ok(true)
+      }
+      self.pos = q
+      return rd_key_colon(self)
+    }
+    if b == 92 || b < 32 || b >= 0x80 {
       break
     }
     j = j + 1
   }
-  if j < lim && src.code_unit_at(j) == 34 {
-    self.sstart = start
-    self.send = j
-    self.sesc = false
-    self.pos = j + 1
-  } else {
-    match rd_scan_string(self) {
-      Some(e) => return Err(e)
-      None => ()
-    }
+  match rd_scan_string_from(self, start, j) {
+    Some(e) => return Err(e)
+    None => ()
   }
   self.kstart = self.sstart
   self.kend = self.send
   if self.sesc {
-    self.kbuf = rd_unescape(src, self.sstart, self.send)
+    self.kbuf = rd_unescape(self.ubuf, src, self.sstart, self.send)
   } else if self.kesc {
     self.kbuf = ""
   }
   self.kesc = self.sesc
-  let q = self.pos
-  if q < n && src.code_unit_at(q) == 58 {
-    self.pos = q + 1
-    return Ok(true)
-  }
+  rd_key_colon(self)
+}
+
+fn rd_key_colon(self : Reader) -> Result[Bool, DecodeError] {
   if rd_next(self) != 58 {
     return Err(rd_err(self, Syntax, "expected ':' after object key"))
   }
@@ -616,6 +645,15 @@ pub fn Reader::key(self : Reader) -> String {
 
 /// Consumes `[`.
 pub fn Reader::begin_array(self : Reader) -> Result[Unit, DecodeError] {
+  let p = self.pos
+  let src = self.src
+  if p < src.length() && src.code_unit_at(p) == 91 && self.depth < 21 && self.depth < self.max_depth {
+    self.stack_lo = (self.stack_lo << 3UL) | self.state.to_int64().to_uint64()
+    self.depth = self.depth + 1
+    self.pos = p + 1
+    self.state = 1
+    return Ok(())
+  }
   if rd_next(self) != 91 {
     return Err(self.type_error("array"))
   }
@@ -727,7 +765,7 @@ pub fn Reader::string_is(self : Reader, lit : String) -> Bool {
       let s = self.sstart
       let e = self.send
       if self.sesc {
-        rd_unescape(self.src, s, e) == lit
+        rd_unescape(self.ubuf, self.src, s, e) == lit
       } else {
         e - s == lit.length() && self.src.slice(s, e) == lit
       }
@@ -738,7 +776,24 @@ pub fn Reader::string_is(self : Reader, lit : String) -> Bool {
 
 /// Consumes `null` and returns `true` when the next value is `null`.
 pub fn Reader::take_null(self : Reader) -> Bool {
-  rd_next(self) == 110 && rd_word_after_first(self, "null")
+  let src = self.src
+  let n = src.length()
+  let p = self.pos
+  let c = if p < n {
+    let b0 = src.code_unit_at(p)
+    if b0 > 32 { b0 } else { rd_next(self) }
+  } else {
+    rd_next(self)
+  }
+  if c != 110 {
+    return false
+  }
+  let i = self.pos
+  if n - i >= 4 && src.code_unit_at(i + 1) == 117 && src.code_unit_at(i + 2) == 108 && src.code_unit_at(i + 3) == 108 {
+    self.pos = i + 4
+    return true
+  }
+  false
 }
 
 /// Consumes a `null` that must be there.
@@ -937,12 +992,57 @@ pub fn Reader::read_int_in(self : Reader, min : Int64, max : Int64, ty : String)
 /// pointer on success). Narrowing callers then box just their final result.
 fn rd_read_int_in_raw(self : Reader, min : Int64, max : Int64, ty : String) -> Option[DecodeError] {
   let src = self.src
+  let n = src.length()
   let p = self.pos
-  let c = if p < src.length() && src.code_unit_at(p) > 32 { src.code_unit_at(p) } else { rd_next(self) }
+  let c = if p < n {
+    let b0 = src.code_unit_at(p)
+    if b0 > 32 { b0 } else { rd_next(self) }
+  } else {
+    rd_next(self)
+  }
   if c != 45 && !(c >= 48 && c <= 57) {
     return Some(self.type_error("integer (" + ty + ")"))
   }
   let start = self.pos
+  let neg = c == 45
+  let mut i = if neg { start + 1 } else { start }
+  if i < n {
+    let d0 = if neg { src.code_unit_at(i) } else { c }
+    if d0 >= 49 && d0 <= 57 {
+      // Every 18-digit magnitude fits in Int64. At the limit only EOF
+      // proves the token complete; num_scan handles all other suffixes.
+      let lim = if n - i > 18 { i + 18 } else { n }
+      let mut v = (d0 - 48).to_int64()
+      i = i + 1
+      let mut stop = -1
+      while i < lim {
+        let b = src.code_unit_at(i)
+        if b < 48 || b > 57 {
+          stop = b
+          break
+        }
+        v = v * 10L + (b - 48).to_int64()
+        i = i + 1
+      }
+      if (i < lim || i == n) && stop != 46 && stop != 101 && stop != 69 {
+        let sv = if neg { 0L - v } else { v }
+        if sv < min || sv > max {
+          return Some(rd_range_err(self, start, i, ty))
+        }
+        self.pos = i
+        self.integer = sv
+        return None
+      }
+    } else if d0 == 48 && !neg {
+      let j = i + 1
+      let b = if j < n { src.code_unit_at(j) } else { -1 }
+      if (b < 48 || b > 57) && b != 46 && b != 101 && b != 69 && min <= 0L && max >= 0L {
+        self.pos = j
+        self.integer = 0L
+        return None
+      }
+    }
+  }
   let ns = self.ns
   num_scan(ns, self.src, start)
   if ns.err.length() != 0 {
