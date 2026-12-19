@@ -180,11 +180,12 @@ fi
 
 # 4. Source classification (one decision point, table-driven): which kind a
 # source is shows in the error it reaches without network or a build.
-# GIT_ALLOW_PROTOCOL=file makes every non-file git URL fail at once.
+# `--offline` fails uncached git sources immediately instead of sleeping through
+# git fetch retry backoffs, while keeping the exact classification error codes.
 cls_case() {
   want="$1"
   shift
-  out="$(GIT_ALLOW_PROTOCOL=file "$PIONC" install --json --root "$PFX" "$@" 2>/dev/null || true)"
+  out="$(GIT_ALLOW_PROTOCOL=file "$PIONC" install --json --offline --root "$PFX" "$@" 2>/dev/null || true)"
   case "$want" in
     usage) printf '%s' "$out" | grep -q '"code":"E_INSTALL_USAGE"' ;;
     path) printf '%s' "$out" | grep -q '"code":"E_INSTALL_SOURCE","error":"no such path' ;;
