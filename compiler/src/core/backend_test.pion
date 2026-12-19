@@ -23712,6 +23712,72 @@ test "p1c_2c_tuple_proj_alias_dce_sroa" {
 }
 
 ///|
+test "feff noescape revisits callers when a later argument use becomes safe" {
+  let src =
+    #|pub val struct K { pub n : Int }
+    #|fn leaf(k : K) -> Int { k.n }
+    #|fn mid(k : K) -> Int { leaf(k) }
+    #|fn slow(k : K) -> Int { mid(k) }
+    #|pub fn both(k : K) -> Int { leaf(k) + slow(k) }
+    #|pub fn sibling(k : K) -> Int { k.n }
+    #|pub fn left(a : K, b : K) -> Int { if a.n == 0 { b.n } else { right(b, b) } }
+    #|pub fn right(a : K, b : K) -> Int { if a.n == 0 { b.n } else { left(b, b) } }
+  let cr = check_source_files_with_imports("edges", ["lib.pion"], [src], [], true)
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let (m, _) = sig_resolve_xpkg_feff_from_tc(cr.pkg, cr.tc, false)
+  for name in ["both", "sibling", "left", "right"] {
+    match m.get(name) {
+      Some(eff) => assert_true(eff.agg_noescape_mask == 1L, name)
+      None => assert_true(false, "missing " + name)
+    }
+  }
+}
+
+///|
+test "feff borrow_oi local opaque calls skip lowering with source and stub imports" {
+  let dep_src =
+    #|pub enum E { V(Int) }
+    #|pub fn f() -> Int { 7 }
+    #|pub fn pred() -> Bool { true }
+  let dep = check_source_files_full("dep", ["lib.pion"], [dep_src])
+  assert_true(dep.diagnostics.length() == 0, check_result_to_json(dep.diagnostics))
+  let stub = emit_pion_stub_ex_tc(dep.pkg, dep.tc, "", "")
+  let cached = check_source_files_full("dep", ["dep.pionstub"], [stub])
+  assert_true(cached.diagnostics.length() == 0, check_result_to_json(cached.diagnostics))
+  let src =
+    #|import "dep" as d
+    #|pub fn direct() -> Int { d::f() }
+    #|pub fn delayed() -> () -> Int { fn() { d::f() } }
+    #|pub fn checked() -> Unit { debug_assert(d::pred(), "ok") }
+    #|pub fn make(x : Int) -> d::E { d::E::V(x) }
+  let rows : Array[String] = []
+  for tc in [dep.tc, cached.tc] {
+    let cr = check_source_files_with_imports("client", ["lib.pion"], [src], [ImportedPkg::{ name: "dep", tc: tc }], true)
+    assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+    let g = qbe_new(cr.tc, true, false)
+    let lg = pir_lg_new(cr.tc, true)
+    let key = "fn:client::direct"
+    tfeff_expect(borrow_oi_rel_local(g, lg, key), [BORROW_OI_TOP], key)
+    assert_true(!lg.pir_fn_cache.contains(key), "opaque call was lowered")
+    for name in ["delayed", "checked", "make"] {
+      let k = "fn:client::" + name
+      tfeff_expect(borrow_oi_rel_local(g, lg, k), [], k)
+      assert_true(lg.pir_fn_cache.contains(k), "expected PIR for " + k)
+    }
+    sig_ensure_xpkg_borrow_feff(cr.tc)
+    let sb = StringBuilder()
+    for name in ["direct", "delayed", "checked", "make"] {
+      match cr.tc.xpkg_fn_effects.get(name) {
+        Some(eff) => write_feff_effect_line(sb, "#feff ", name, eff)
+        None => assert_true(name == "direct" || name == "checked", "missing " + name)
+      }
+    }
+    rows.push(sb.to_string())
+  }
+  assert_eq(rows[0], rows[1])
+}
+
+///|
 test "xpkg_feff_transitive_agg_noescape_and_flat_array_insert" {
   // 1. Package-wide `#feff` agg masks follow same-package free calls (at most 3 hops) and
   //    fail closed on escape, shadowing, closures, `mut` arguments, defaults, generics and cycles.

@@ -916,12 +916,104 @@ fn borrow_oi_heap_only(s : Array[String]) -> Array[String] {
 }
 
 ///|
+/// An early proof of !T for local summaries only. Concrete static trait calls
+/// can resolve to a local impl; only dictionary and dynamic dispatch are opaque.
+fn borrow_oi_ast_call_is_local_top(ctc : TypeChecker, sp : Span) -> Bool {
+  let base = span_idx_intern_base(ctc.span_idx, sp)
+  if ctc.dyn_method_calls.contains(base) || ctc.tparam_trait_calls.contains(base) { return true }
+  match ctc.call_targets.get(base) {
+    Some(target) => {
+      let (pkg, rest) = qual_pair(target)
+      if pkg == "closure" { return true }
+      if pkg == "" || pkg == ctc.pkg_name || pkg == "builtin" || l_is_pure_ctor_callee(ctc, sp) { return false }
+      match ctc.all_imported_pkgs.get(pkg) {
+        Some(ipkg) => ipkg.tc.fns.contains(rest) || ipkg.tc.methods.contains(rest) || ipkg.tc.extern_fns.contains(rest)
+        None => false
+      }
+    }
+    None => false
+  }
+}
+
+///|
+fn borrow_oi_ast_expr_is_local_top(ctc : TypeChecker, e : Expr, depth : Int) -> Bool {
+  if depth > 24 { return false }
+  let d = depth + 1
+  match e {
+    EScope(_, _, _) | ESpawn(_, _, _) => true
+    ECall(obj, args, sp) | EMethodCall(obj, _, args, sp) => {
+      if borrow_oi_ast_call_is_local_top(ctc, sp) || borrow_oi_ast_expr_is_local_top(ctc, obj, d) { return true }
+      for arg in args { if borrow_oi_ast_expr_is_local_top(ctc, arg, d) { return true } }
+      false
+    }
+    EUnary(_, x, _) | EField(x, _, _) | EIs(x, _, _) | ETry(x, _) | EMove(x, _) |
+    EAs(x, _, _) | ENamedArg(_, _, x, _) | EMutArg(x, _) => borrow_oi_ast_expr_is_local_top(ctc, x, d)
+    EBinary(_, x, y, _) | EIndex(x, y, _) =>
+      borrow_oi_ast_expr_is_local_top(ctc, x, d) || borrow_oi_ast_expr_is_local_top(ctc, y, d)
+    EArrayLit(es, _) | ETuple(es, _) | EDotVariant(_, es, _) | EInterp(es, _) => {
+      for x in es { if borrow_oi_ast_expr_is_local_top(ctc, x, d) { return true } }
+      false
+    }
+    EStructLit(_, base, fs, _) => {
+      if base is Some(x) && borrow_oi_ast_expr_is_local_top(ctc, x, d) { return true }
+      for f in fs { if borrow_oi_ast_expr_is_local_top(ctc, f.value, d) { return true } }
+      false
+    }
+    EBlock(body, _) => borrow_oi_ast_stmts_is_local_top(ctc, body, d)
+    EIf(cond, body, alt, _) => {
+      if borrow_oi_ast_expr_is_local_top(ctc, cond, d) || borrow_oi_ast_stmts_is_local_top(ctc, body, d) { return true }
+      match alt { Some(x) => borrow_oi_ast_expr_is_local_top(ctc, x, d); None => false }
+    }
+    EMatch(x, arms, _) => {
+      if borrow_oi_ast_expr_is_local_top(ctc, x, d) { return true }
+      for arm in arms {
+        if arm.guard_expr is Some(ge) && borrow_oi_ast_expr_is_local_top(ctc, ge, d) { return true }
+        if borrow_oi_ast_expr_is_local_top(ctc, arm.body, d) { return true }
+      }
+      false
+    }
+    // Constructing a closure does not execute its body.
+    EClosure(_, _, _, _) => false
+    _ => false
+  }
+}
+
+///|
+/// Follow only statements lowering can reach. Leave debug assertions to PIR,
+/// which omits them in release mode.
+fn borrow_oi_ast_stmts_is_local_top(ctc : TypeChecker, stmts : Array[Stmt], depth : Int) -> Bool {
+  if depth > 24 { return false }
+  let d = depth + 1
+  for s in stmts {
+    match s {
+      SLet(_, _, _, x, _) | SLetTuple(_, _, x, _) | SExpr(x, _) =>
+        if borrow_oi_ast_expr_is_local_top(ctc, x, d) { return true }
+      SAssign(x, y, _) | SCompoundAssign(_, x, y, _) =>
+        if borrow_oi_ast_expr_is_local_top(ctc, x, d) || borrow_oi_ast_expr_is_local_top(ctc, y, d) { return true }
+      SGuard(x, body, _) | SWhile(x, body, _) | SForIn(_, _, x, body, _) =>
+        if borrow_oi_ast_expr_is_local_top(ctc, x, d) || borrow_oi_ast_stmts_is_local_top(ctc, body, d) { return true }
+      SBenchLoop(body, _) => if borrow_oi_ast_stmts_is_local_top(ctc, body, d) { return true }
+      SFor(init, cond, step, body, _) =>
+        if borrow_oi_ast_stmts_is_local_top(ctc, [init, step], d) || borrow_oi_ast_expr_is_local_top(ctc, cond, d) ||
+          borrow_oi_ast_stmts_is_local_top(ctc, body, d) { return true }
+      SForRange(_, lo, hi, _, body, _) =>
+        if borrow_oi_ast_expr_is_local_top(ctc, lo, d) || borrow_oi_ast_expr_is_local_top(ctc, hi, d) ||
+          borrow_oi_ast_stmts_is_local_top(ctc, body, d) { return true }
+      SReturn(Some(x), _) => return borrow_oi_ast_expr_is_local_top(ctc, x, d)
+      SReturn(None, _) | SBreak(_) | SContinue(_) => return false
+      SDebugAssert(_, _, _) => ()
+    }
+  }
+  false
+}
+
+///|
 /// Only same-file bodies without trait bounds are lowered here (unconstrained
 /// generics lower with empty `type_subst`, so `TParam` writes conservatively
 /// emit `*`/`!T` and `TParam` `==` emits `!T`). On `None`, Tarjan consults
 /// typed sibling summaries or trusted cross-package `@pir-v1` facts, and uses
 /// `!T` otherwise.
-fn borrow_oi_lower(g : QbeGen, lg : LG, key : String) -> Option[LFnDef] {
+fn borrow_oi_lower(g : QbeGen, lg : LG, key : String, allow_xpkg : Bool, eff : Array[String]) -> Option[LFnDef] {
   match pir_lookup_citem_fn(g, lg, key) {
     Some((cpkg, item, ctc, cfi)) => {
       let cfd = cfi.decl
@@ -929,6 +1021,10 @@ fn borrow_oi_lower(g : QbeGen, lg : LG, key : String) -> Option[LFnDef] {
       !tc_pir_checked_fn_contains(ctc, cfd.span) ||
       cfd.type_bounds.length() != 0 ||
       cfd.body.length() > BORROW_OI_MAX_SUMMARY_NODES {
+        return None
+      }
+      if !allow_xpkg && borrow_oi_ast_stmts_is_local_top(ctc, cfd.body, 0) {
+        borrow_oi_set_top(eff)
         return None
       }
       if cfd.body.length() <= PIR_LOWER_CACHE_MAX_AST_STMTS {
@@ -970,7 +1066,8 @@ fn borrow_oi_tj(g : QbeGen, lg : LG, key : String, st : BorrowOiTarjan, tj_depth
   let eff_seen : Map[String, Bool] = Map([])
   let cs : Array[String] = []
   let cseen : Map[String, Bool] = Map([])
-  match borrow_oi_lower(g, lg, key) {
+  match borrow_oi_lower(g, lg, key, allow_xpkg, eff) {
+    None if borrow_oi_is_top(eff) => st.work[0] = st.work[0] - 1
     Some(lfn) => {
       let ctx = BorrowOiScanCtx::{
         callees: Some(cs),
