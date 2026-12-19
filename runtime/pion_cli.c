@@ -24,6 +24,10 @@ static unsigned char *pion_cli_err_tail_append(unsigned char *buf, size_t *len, 
                                                const unsigned char *tail, size_t tn);
 static size_t pion_cli_err_tail_append_timeout(unsigned char *tail, size_t tn, long long timeout_ms);
 
+#ifndef __APPLE__
+void pion_cli_unwatch_parent(void) {}
+#endif
+
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -2008,6 +2012,7 @@ extern char **environ;
 #include <mach-o/loader.h>
 #include <mach/mach.h>
 #include <pthread.h>
+#include <sched.h>
 #include <sys/event.h>
 #endif
 
@@ -2383,12 +2388,60 @@ int32_t pion_cli_pid_alive(int64_t pid) {
 }
 
 #ifdef __APPLE__
+/* Only the worker's main thread changes the watch, between fork waves. */
+static int g_watch_kq = -1;
+static pthread_t g_watch_th;
+static mach_port_t g_watch_mth = MACH_PORT_NULL;
+static int g_watch_active;
+
+static int pion_cli_mach_thread_draining(mach_port_t target) {
+    thread_act_array_t list = NULL;
+    mach_msg_type_number_t cnt = 0;
+    if (task_threads(mach_task_self(), &list, &cnt) != KERN_SUCCESS) return 0;
+    int draining = 0;
+    for (mach_msg_type_number_t i = 0; i < cnt; i++) {
+        /* XNU clears a terminating thread's port to MACH_PORT_NULL before unlinking it from task_threads(). */
+        if (list[i] == MACH_PORT_NULL || (target != MACH_PORT_NULL && list[i] == target)) {
+            draining = 1;
+        }
+        if (list[i] != MACH_PORT_NULL) {
+            mach_port_deallocate(mach_task_self(), list[i]);
+        }
+    }
+    if (list) vm_deallocate(mach_task_self(), (vm_address_t)list, cnt * sizeof(thread_act_t));
+    return draining;
+}
+
+void pion_cli_unwatch_parent(void) {
+    if (!g_watch_active) return;
+    struct kevent ev;
+    EV_SET(&ev, 1, EVFILT_USER, 0, NOTE_TRIGGER, 0, NULL);
+    while (kevent(g_watch_kq, &ev, 1, NULL, 0, NULL) < 0) {
+        if (errno != EINTR) _exit(1);
+    }
+    if (pthread_join(g_watch_th, NULL) != 0) _exit(1);
+    mach_port_t mth = g_watch_mth;
+    g_watch_mth = MACH_PORT_NULL;
+    g_watch_active = 0;
+    g_watch_kq = -1;
+    for (int spin = 0; spin < 400 && pion_cli_mach_thread_draining(mth); spin++) {
+        if (spin < 32) {
+            sched_yield();
+        } else {
+            struct timespec ts = {0, 50000};
+            nanosleep(&ts, NULL);
+        }
+    }
+    if (mth != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), mth);
+}
+
 struct pion_cli_kqueue_watch_arg {
     int kq;
     int64_t expected_ppid;
 };
 
 static void *pion_cli_macos_parent_watch_thread(void *raw) {
+    g_watch_mth = mach_thread_self();
     struct pion_cli_kqueue_watch_arg *arg = (struct pion_cli_kqueue_watch_arg *)raw;
     int kq = arg->kq;
     int64_t expected_ppid = arg->expected_ppid;
@@ -2400,19 +2453,12 @@ static void *pion_cli_macos_parent_watch_thread(void *raw) {
     struct kevent ev;
     for (;;) {
         int n = kevent(kq, NULL, 0, &ev, 1, NULL);
-        if (n > 0) {
-            close(kq);
-            _exit(1);
-        }
         if (n < 0 && errno == EINTR) continue;
-        if ((int64_t)getppid() != expected_ppid) {
-            close(kq);
-            _exit(1);
-        }
-        break;
+        close(kq);
+        if (n == 1 && ev.filter == EVFILT_USER && (int64_t)getppid() == expected_ppid)
+            return NULL;
+        _exit(1);
     }
-    close(kq);
-    return NULL;
 }
 #endif
 
@@ -2423,12 +2469,14 @@ int32_t pion_cli_watch_parent(int64_t expected_ppid) {
     if ((int64_t)getppid() != expected_ppid) _exit(1);
     return 0;
 #elif defined(__APPLE__)
+    pion_cli_unwatch_parent();
     int kq = kqueue();
     if (kq < 0) return -1;
     (void)fcntl(kq, F_SETFD, FD_CLOEXEC);
-    struct kevent kev;
-    EV_SET(&kev, (uintptr_t)expected_ppid, EVFILT_PROC, EV_ADD | EV_ONESHOT, NOTE_EXIT, 0, NULL);
-    if (kevent(kq, &kev, 1, NULL, 0, NULL) != 0) {
+    struct kevent kev[2];
+    EV_SET(&kev[0], (uintptr_t)expected_ppid, EVFILT_PROC, EV_ADD | EV_ONESHOT, NOTE_EXIT, 0, NULL);
+    EV_SET(&kev[1], 1, EVFILT_USER, EV_ADD | EV_CLEAR, 0, 0, NULL);
+    if (kevent(kq, kev, 2, NULL, 0, NULL) != 0) {
         close(kq);
         if ((int64_t)getppid() != expected_ppid) _exit(1);
         return -1;
@@ -2445,17 +2493,15 @@ int32_t pion_cli_watch_parent(int64_t expected_ppid) {
     }
     arg->kq = kq;
     arg->expected_ppid = expected_ppid;
-    pthread_t th;
-    pthread_attr_t attr;
-    pthread_attr_init(&attr);
-    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-    int rc = pthread_create(&th, &attr, pion_cli_macos_parent_watch_thread, arg);
-    pthread_attr_destroy(&attr);
+    g_watch_mth = MACH_PORT_NULL;
+    int rc = pthread_create(&g_watch_th, NULL, pion_cli_macos_parent_watch_thread, arg);
     if (rc != 0) {
         free(arg);
         close(kq);
         return -1;
     }
+    g_watch_kq = kq;
+    g_watch_active = 1;
     return 0;
 #else
     if ((int64_t)getppid() != expected_ppid) _exit(1);
