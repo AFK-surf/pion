@@ -1258,7 +1258,48 @@ indexuse(Ref r, Fn *fn, IndexInfo *info)
 static void
 rematindex(Fn *fn)
 {
-	IndexInfo *info = alloc(fn->ntmp * sizeof *info);
+	static IndexInfo *sc_info;
+	static size_t sc_info_cap;
+	int has_cand_mem = 0, has_shl = 0, any_rewritten = 0;
+
+	for (int m=0; m<fn->nmem; m++) {
+		Addr *a = &fn->mem[m];
+		if (a->scale == 1 && rtype(a->base) == RTmp && rtype(a->index) == RTmp
+		&& a->base.val >= Tmp0 && a->index.val >= Tmp0) {
+			has_cand_mem = 1;
+			break;
+		}
+	}
+	if (!has_cand_mem)
+		return;
+	for (Blk *b=fn->start; b && !has_shl; b=b->link) {
+		for (uint n=0; n<b->nins; n++) {
+			Ins *i = b->ins+n;
+			if (i->op == Oshl && i->cls == Kl
+			&& rtype(i->to) == RTmp && i->to.val >= Tmp0
+			&& rtype(i->arg[0]) == RTmp && i->arg[0].val >= Tmp0
+			&& rtype(i->arg[1]) == RCon) {
+				Con *c = &fn->con[i->arg[1].val];
+				if (c->type == CBits && c->bits.i >= 1 && c->bits.i <= 3) {
+					has_shl = 1;
+					break;
+				}
+			}
+		}
+	}
+	if (!has_shl)
+		return;
+	if ((size_t)fn->ntmp > sc_info_cap) {
+		size_t nc = sc_info_cap ? sc_info_cap : 256;
+		while (nc < (size_t)fn->ntmp)
+			nc *= 2;
+		sc_info = realloc(sc_info, nc * sizeof *sc_info);
+		if (!sc_info)
+			die("rematindex, out of memory");
+		sc_info_cap = nc;
+	}
+	IndexInfo *info = sc_info;
+	memset(info, 0, (size_t)fn->ntmp * sizeof *info);
 	for (Blk *b=fn->start; b; b=b->link) {
 		for (Phi *p=b->phi; p; p=p->link)
 			info[p->to.val].defs++;
@@ -1301,10 +1342,13 @@ rematindex(Fn *fn)
 				a->index = src;
 				a->scale = 1 << fn->con[t->shift->arg[1].val].bits.i;
 				t->rewritten = 1;
+				any_rewritten = 1;
 				break;
 			}
 		}
 	}
+	if (!any_rewritten)
+		return;
 	for (Blk *b=fn->start; b; b=b->link) {
 		for (Phi *p=b->phi; p; p=p->link)
 			for (uint j=0; j<p->narg; j++)
@@ -1359,7 +1403,45 @@ countselected(Ref r, Fn *fn, uint *uses)
 static void
 foldoperandloads(Fn *fn)
 {
-	uint *uses = alloc(fn->ntmp * sizeof *uses);
+	static uint *sc_uses;
+	static size_t sc_uses_cap;
+	int has_cand = 0;
+
+	for (Blk *b = fn->start; b && !has_cand; b = b->link) {
+		for (uint j = 1; j < b->nins; j++) {
+			Ins *cmp = &b->ins[j], *ld = cmp - 1;
+			int fp = KBASE(cmp->cls);
+			if (fp ? (cmp->op != Osub && cmp->op != Odiv) : cmp->op != Oxcmp)
+				continue;
+			if (ld->op != Oload
+			|| ld->cls != cmp->cls || rtype(ld->to) != RTmp
+			|| ld->to.val < Tmp0)
+				continue;
+			int side = req(cmp->arg[0], ld->to) ? 0 : 1;
+			if ((fp && side != 1) || !req(cmp->arg[side], ld->to))
+				continue;
+			Ref other = cmp->arg[1 - side];
+			if (rtype(other) != RTmp && !(!fp && side == 1 && rtype(other) == RCon))
+				continue;
+			if (rtype(ld->arg[0]) == RTmp || rtype(ld->arg[0]) == RMem) {
+				has_cand = 1;
+				break;
+			}
+		}
+	}
+	if (!has_cand)
+		return;
+	if ((size_t)fn->ntmp > sc_uses_cap) {
+		size_t nc = sc_uses_cap ? sc_uses_cap : 256;
+		while (nc < (size_t)fn->ntmp)
+			nc *= 2;
+		sc_uses = realloc(sc_uses, nc * sizeof *sc_uses);
+		if (!sc_uses)
+			die("foldoperandloads, out of memory");
+		sc_uses_cap = nc;
+	}
+	uint *uses = sc_uses;
+	memset(uses, 0, (size_t)fn->ntmp * sizeof *uses);
 	for (Blk *b = fn->start; b; b = b->link) {
 		for (Phi *p = b->phi; p; p = p->link)
 			for (uint j = 0; j < p->narg; j++)
@@ -1478,9 +1560,25 @@ amd64_isel(Fn *fn)
 		for (p=b->phi; p; p=p->link)
 			isel_total_nins += p->narg;
 	}
+	static Num *sc_num_v;
+	static int *sc_num_t;
+	static size_t sc_num_cap;
+
 	n = fn->ntmp;
-	num.v = emalloc(n * sizeof num.v[0]);
-	num.touched = emalloc(n * sizeof num.touched[0]);
+	if ((size_t)n > sc_num_cap) {
+		size_t old_cap = sc_num_cap;
+		size_t nc = old_cap ? old_cap : 256;
+		while (nc < (size_t)n)
+			nc *= 2;
+		sc_num_v = realloc(sc_num_v, nc * sizeof *sc_num_v);
+		sc_num_t = realloc(sc_num_t, nc * sizeof *sc_num_t);
+		if (!sc_num_v || !sc_num_t)
+			die("amd64_isel, out of memory");
+		memset(sc_num_v + old_cap, 0, (nc - old_cap) * sizeof *sc_num_v);
+		sc_num_cap = nc;
+	}
+	num.v = sc_num_v;
+	num.touched = sc_num_t;
 	num.count = 0;
 	for (b=fn->start; b; b=b->link) {
 		curi = &insb[NIns];
@@ -1522,8 +1620,8 @@ amd64_isel(Fn *fn)
 		}
 		idup(b, curi, &insb[NIns]-curi);
 	}
-	free(num.touched);
-	free(num.v);
+	while (num.count)
+		num.v[num.touched[--num.count]] = znum;
 	rematindex(fn);
 	foldoperandloads(fn);
 

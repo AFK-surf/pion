@@ -13,6 +13,7 @@ struct Bucket {
 enum {
 	VMin = 2,
 	ChunkBytes = 32 * 1024,
+	FreeChunkMax = 32,
 	IBits = 12,
 	IMask = (1<<IBits) - 1,
 };
@@ -26,11 +27,15 @@ typedef union { long double ld; bits u; void *p; } Align;
 typedef struct Chunk Chunk;
 struct Chunk {
 	Chunk *next;
+	size_t cap;
+	size_t used;
 	Align data[];
 };
 static Chunk *chunks;
 static Align *cursor;
 static size_t left;
+static Chunk *free_chunks;
+static int nfree_chunks;
 
 static Bucket itbl[IMask+1]; /* string interning table */
 static int newtmp_n;
@@ -39,8 +44,15 @@ void
 util_reset(void)
 {
 	uint i, j;
+	Chunk *c, *next;
 
 	freeall();
+	for (c = free_chunks; c; c = next) {
+		next = c->next;
+		free(c);
+	}
+	free_chunks = 0;
+	nfree_chunks = 0;
 	newtmp_n = 0;
 	for (i = 0; i <= IMask; i++) {
 		if (itbl[i].nstr > 0) {
@@ -91,25 +103,46 @@ void *
 alloc(size_t n)
 {
 	Chunk *c;
-	size_t units, cap;
+	size_t units, stdcap;
 	Align *p;
 
 	if (n == 0)
 		return 0;
 	units = 1 + (n-1) / sizeof(Align);
 	if (units > left) {
-		cap = ChunkBytes / sizeof(Align);
-		if (units > cap)
-			cap = units;
-		if (cap > (SIZE_MAX - sizeof *c) / sizeof(Align))
-			die("alloc, size overflow");
-		c = emalloc(sizeof *c + cap * sizeof(Align));
+		stdcap = ChunkBytes / sizeof(Align);
+		if (units > stdcap) {
+			if (units > (SIZE_MAX - sizeof *c) / sizeof(Align))
+				die("alloc, size overflow");
+			c = emalloc(sizeof *c + units * sizeof(Align));
+			c->cap = units;
+			c->used = units;
+			if (chunks) {
+				c->next = chunks->next;
+				chunks->next = c;
+			} else {
+				c->next = 0;
+				chunks = c;
+				cursor = c->data + units;
+				left = 0;
+			}
+			return c->data;
+		}
+		if (chunks)
+			chunks->used = (size_t)(cursor - chunks->data);
+		if (free_chunks) {
+			c = free_chunks;
+			free_chunks = c->next;
+			nfree_chunks--;
+		} else {
+			c = emalloc(sizeof *c + stdcap * sizeof(Align));
+			c->cap = stdcap;
+		}
+		c->used = 0;
 		c->next = chunks;
 		chunks = c;
-		if (units == cap)
-			return c->data;
 		cursor = c->data;
-		left = cap;
+		left = stdcap;
 	}
 	p = cursor;
 	cursor += units;
@@ -120,13 +153,25 @@ alloc(size_t n)
 void
 freeall()
 {
-	Chunk *next;
+	Chunk *c, *next;
+	size_t stdcap = ChunkBytes / sizeof(Align);
 
-	while (chunks) {
-		next = chunks->next;
-		free(chunks);
-		chunks = next;
+	if (chunks)
+		chunks->used = (size_t)(cursor - chunks->data);
+	for (c = chunks; c; c = next) {
+		next = c->next;
+		if (c->cap == stdcap && nfree_chunks < FreeChunkMax) {
+			if (c->used)
+				memset(c->data, 0, c->used * sizeof(Align));
+			c->used = 0;
+			c->next = free_chunks;
+			free_chunks = c;
+			nfree_chunks++;
+		} else {
+			free(c);
+		}
 	}
+	chunks = 0;
 	cursor = 0;
 	left = 0;
 }
