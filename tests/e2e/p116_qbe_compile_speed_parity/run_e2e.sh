@@ -458,7 +458,7 @@ if [ -n "$SAN_FLAGS" ] && [ -n "${PION_QBE_SAN_DIR:-}" ] && [ -d "$PION_QBE_SAN_
   CQ_PIDS=""
   for f in live.c ssa.c arm64/macho.c; do
     O="$TMP_DIR/cq/$(printf '%s' "$f" | tr / _).o"
-    "$CQ_CC" -std=c99 -O1 -g -w $SAN_FLAGS -I "$PION_QBE_SAN_DIR" -I "$TMP_DIR/cq" -c "$TMP_DIR/cq/$f" -o "$O" &
+    "$CQ_CC" -std=c99 -O0 -g -w $SAN_FLAGS -I "$PION_QBE_SAN_DIR" -I "$TMP_DIR/cq" -c "$TMP_DIR/cq/$f" -o "$O" &
     CQ_PIDS="$CQ_PIDS $!"
     CQ_OBJS="$CQ_OBJS $O"
   done
@@ -477,7 +477,7 @@ srcs = sorted(os.path.relpath(p, cq) for pat in ("*.c", "amd64/*.c", "arm64/*.c"
 jobs = min(os.cpu_count() or 1, 8)
 def build(f):
     o = os.path.join(cq, f.replace("/", "_") + ".o")
-    r = subprocess.run([cc, "-std=c99", "-O1", "-g", "-w", *san, "-I", cq, "-c", os.path.join(cq, f), "-o", o])
+    r = subprocess.run([cc, "-std=c99", "-O0", "-g", "-w", *san, "-I", cq, "-c", os.path.join(cq, f), "-o", o])
     if r.returncode != 0:
         raise SystemExit(1)
     return o

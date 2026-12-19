@@ -162,32 +162,89 @@ echo "2c. --emit-asm: amd64_sysv bswapl / bswapq, arm64 rev w / x -> OK"
 
 # --- 3. out-of-range offsets panic exactly --------------------------------------
 python3 -E "$DIR/ref.py" list > "$TMP_DIR/oob.txt"
-N=0; NW=0
-while read -r CASE IDX LEN M VIEW; do
-  [ "$M" = 0 ] || continue
-  for b in dev rel; do
-    # An inner shell waits for the aborting binary, so its "Aborted" notice
-    # goes to /dev/null while the panic message and exit status are captured.
-    ERR="$(sh -c '"$0" "$1" 2>&1; echo "rc=$?"' "$TMP_DIR/be_$b" "$CASE" 2>/dev/null)"
-    RC=${ERR##*rc=}
-    if [ "$RC" -eq 0 ] || ! printf '%s' "$ERR" | grep -qF "index ${IDX} out of bounds (len ${LEN})"; then
-      fail "native $b case $CASE (idx $IDX, len $LEN, view $VIEW): rc=$RC $ERR"
-    fi
-  done
-  N=$((N + 1))
-  # Wasm32: Bytes at lengths 0, 7 and 16.
-  if [ $HAVE_NODE = 1 ] && [ "$VIEW" = 0 ] && { [ "$LEN" = 0 ] || [ "$LEN" = 7 ] || [ "$LEN" = 16 ]; }; then
-    set +e
-    ERR="$(node "$ROOT_DIR/runtime/pion_wasm_rt.mjs" "$TMP_DIR/be.wasm" "$CASE" 2>&1)"
-    RC=$?
-    set -e
-    if [ "$RC" -eq 0 ] || ! printf '%s' "$ERR" | grep -qF "idx=${IDX}, len=${LEN}"; then
-      fail "wasm32 case $CASE (idx $IDX, len $LEN): rc=$RC $ERR"
-    fi
-    NW=$((NW + 1))
-  fi
-done < "$TMP_DIR/oob.txt"
+N="$(python3 -E - "$TMP_DIR/oob.txt" "$TMP_DIR/be_dev" "$TMP_DIR/be_rel" <<'PY'
+import os, subprocess, sys
+from concurrent.futures import ThreadPoolExecutor
+
+oob_path, be_dev, be_rel = sys.argv[1:4]
+cases = []
+with open(oob_path, "r", encoding="utf-8") as f:
+    for line in f:
+        parts = line.split()
+        if not parts:
+            continue
+        case, idx, length, m, view = parts[0], parts[1], parts[2], parts[3], parts[4]
+        if m != "0":
+            continue
+        cases.append((case, idx, length, view))
+
+try:
+    usable = len(os.sched_getaffinity(0))
+except AttributeError:
+    usable = os.cpu_count() or 1
+jobs = min(usable, 4)
+
+def check_one(item):
+    case, idx, length, view = item
+    needle = f"index {idx} out of bounds (len {length})"
+    for label, exe in (("dev", be_dev), ("rel", be_rel)):
+        r = subprocess.run([exe, case], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
+        if r.returncode == 0 or needle not in r.stdout:
+            raise SystemExit(f"FAIL: native {label} case {case} (idx {idx}, len {length}, view {view}): rc={r.returncode} {r.stdout}")
+
+with ThreadPoolExecutor(max_workers=jobs) as pool:
+    list(pool.map(check_one, cases))
+
+print(len(cases))
+PY
+)"
 [ "$N" -ge 250 ] || fail "only $N out-of-range cases ran"
+NW=0
+if [ "$HAVE_NODE" = 1 ]; then
+  NW="$(node --input-type=module - "$ROOT_DIR/runtime/pion_wasm_rt.mjs" "$TMP_DIR/be.wasm" "$TMP_DIR/oob.txt" <<'JS'
+import fs from "node:fs";
+import { pathToFileURL } from "node:url";
+
+const [rtPath, wasmPath, oobPath] = process.argv.slice(2);
+const { createPionRuntime } = await import(pathToFileURL(rtPath).href);
+const wasmBytes = fs.readFileSync(wasmPath);
+const mod = new WebAssembly.Module(wasmBytes);
+
+let nw = 0;
+for (const line of fs.readFileSync(oobPath, "utf8").split(/\r?\n/)) {
+  const parts = line.trim().split(/\s+/);
+  if (parts.length < 5) continue;
+  const [c, idx, len, m, view] = parts;
+  if (m !== "0" || view !== "0") continue;
+  if (len !== "0" && len !== "7" && len !== "16") continue;
+  let errOut = "";
+  const rt = createPionRuntime({
+    args: [wasmPath, c],
+    wasmBytes,
+    fs,
+    eprintln: (s) => { errOut += s + "\n"; },
+  });
+  const inst = new WebAssembly.Instance(mod, rt.imports);
+  rt.bindExports(inst.exports);
+  const mainFn = inst.exports.main || inst.exports._start || inst.exports.pion_main;
+  let threw = false;
+  try {
+    mainFn(2, 0n);
+  } catch (e) {
+    threw = true;
+    errOut += String(e && e.message ? e.message : e);
+  }
+  const needle = `idx=${idx}, len=${len}`;
+  if (!threw || !errOut.includes(needle)) {
+    console.error(`FAIL: wasm32 case ${c} (idx ${idx}, len ${len}): threw=${threw} ${errOut}`);
+    process.exit(1);
+  }
+  nw += 1;
+}
+console.log(nw);
+JS
+)"
+fi
 echo "3. $N out-of-range reads panic with exact index / length on native dev + release, $NW on Wasm32 -> OK"
 
 echo "=== qbe_bswap_bytes: ALL PASSED ==="
