@@ -162,21 +162,27 @@ def run(ijob):
     with open(p, "wb") as f:
         f.write(data)
     try:
-        r = subprocess.run([pionc, "diag", "deps", "--json", p], capture_output=True, timeout=10)
-        ref = subprocess.run([readelf, "-lWdV", p], capture_output=True, timeout=10)
-    except subprocess.TimeoutExpired:
-        return [(name, tag, "timeout")]
-    os.unlink(p)
-    if r.returncode not in (0, 1):
-        return [(name, tag, "pionc rc=%d" % r.returncode)]
-    try:
-        j = json.loads(r.stdout)
-    except Exception:
-        return [(name, tag, "pionc output is not JSON")]
-    if j.get("ok") is False:
-        if tag == "orig":
-            return [(name, tag, "a linker-made seed was rejected: %s" % j.get("error"))]
-        return [] if j.get("code") == "E_DIAG_DEPS_FORMAT" else [(name, tag, "code %r" % j.get("code"))]
+        try:
+            r = subprocess.run([pionc, "diag", "deps", "--json", p], capture_output=True, timeout=10)
+        except subprocess.TimeoutExpired:
+            return [(name, tag, "timeout")]
+        if r.returncode not in (0, 1):
+            return [(name, tag, "pionc rc=%d" % r.returncode)]
+        try:
+            j = json.loads(r.stdout)
+        except Exception:
+            return [(name, tag, "pionc output is not JSON")]
+        if j.get("ok") is False:
+            if tag == "orig":
+                return [(name, tag, "a linker-made seed was rejected: %s" % j.get("error"))]
+            return [] if j.get("code") == "E_DIAG_DEPS_FORMAT" else [(name, tag, "code %r" % j.get("code"))]
+        try:
+            ref = subprocess.run([readelf, "-lWdV", p], capture_output=True, timeout=10)
+        except subprocess.TimeoutExpired:
+            return [(name, tag, "timeout")]
+    finally:
+        if os.path.exists(p):
+            os.unlink(p)
     txt = ref.stdout.decode("utf-8", "replace")
     bad = []
     for lib in NEED.findall(txt):

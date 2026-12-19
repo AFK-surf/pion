@@ -1408,34 +1408,25 @@ pub fn main(world : World) -> Int {
 }
 PION
 
-# Build & run all 4 Native modes (PIR=0/1 x dev/release).
+# Build & run Native modes (dev/release); PION_PIR=0 is retired (tested in P5-4B).
 for MODE in dev release; do
   FLAG=""
   [ "$MODE" = "release" ] && FLAG="--release"
-  for PIR in 0 1; do
-    BIN="$TMP_DIR/pir_diff_${MODE}_${PIR}"
-    STATS="$TMP_DIR/stats_${MODE}_${PIR}.err"
-    if ! PION_CACHE_DIR="$TMP_DIR/cas_${MODE}_${PIR}" PION_PIR="$PIR" PION_PIR_STATS=1 \
-      "$PIONC" build $FLAG -o "$BIN" "$TMP_DIR/pir_diff.pion" 2> "$STATS"; then
-      cat "$STATS" >&2
-      echo "FAIL: p145_pir_diff build failed ($MODE PIR=$PIR)" >&2
-      exit 1
-    fi
-    if [ "$PIR" = "1" ]; then
-      HITS=$(sed -n 's/^\[pir\] hits=\([0-9]*\) fallbacks=.*/\1/p' "$STATS" | head -n 1)
-      if [ -z "$HITS" ] || [ "$HITS" -lt 60 ]; then
-        cat "$STATS" >&2
-        echo "FAIL: p145_pir_diff $MODE PIR=1 expected hits>=60, got '$HITS'" >&2
-        exit 1
-      fi
-    fi
-    "$BIN" | tr -d '\r' > "$TMP_DIR/out_${MODE}_${PIR}.txt"
-  done
-  if ! cmp -s "$TMP_DIR/out_${MODE}_0.txt" "$TMP_DIR/out_${MODE}_1.txt"; then
-    diff -u "$TMP_DIR/out_${MODE}_0.txt" "$TMP_DIR/out_${MODE}_1.txt" >&2 || true
-    echo "FAIL: p145_pir_diff native $MODE PIR=0 vs PIR=1 mismatch" >&2
+  BIN="$TMP_DIR/pir_diff_${MODE}_1"
+  STATS="$TMP_DIR/stats_${MODE}_1.err"
+  if ! PION_CACHE_DIR="$TMP_DIR/cas_${MODE}_1" PION_PIR_STATS=1 \
+    "$PIONC" build $FLAG -o "$BIN" "$TMP_DIR/pir_diff.pion" 2> "$STATS"; then
+    cat "$STATS" >&2
+    echo "FAIL: p145_pir_diff build failed ($MODE)" >&2
     exit 1
   fi
+  HITS=$(sed -n 's/^\[pir\] hits=\([0-9]*\) fallbacks=.*/\1/p' "$STATS" | head -n 1)
+  if [ -z "$HITS" ] || [ "$HITS" -lt 60 ]; then
+    cat "$STATS" >&2
+    echo "FAIL: p145_pir_diff $MODE expected hits>=60, got '$HITS'" >&2
+    exit 1
+  fi
+  "$BIN" | tr -d '\r' > "$TMP_DIR/out_${MODE}_1.txt"
   EXPECTED_P24_EVAL="p24_eval:orig_5|t_ok|mutated_5|5,5,88|5|50115|old_5/mid"
   ACTUAL_P24_EVAL=$(grep '^p24_eval:' "$TMP_DIR/out_${MODE}_1.txt" || true)
   if [ "$ACTUAL_P24_EVAL" != "$EXPECTED_P24_EVAL" ]; then
@@ -1444,24 +1435,21 @@ for MODE in dev release; do
   fi
 done
 
-if ! cmp -s "$TMP_DIR/out_dev_0.txt" "$TMP_DIR/out_release_1.txt"; then
-  diff -u "$TMP_DIR/out_dev_0.txt" "$TMP_DIR/out_release_1.txt" >&2 || true
-  echo "FAIL: p145_pir_diff dev PIR=0 vs release PIR=1 mismatch" >&2
+if ! cmp -s "$TMP_DIR/out_dev_1.txt" "$TMP_DIR/out_release_1.txt"; then
+  diff -u "$TMP_DIR/out_dev_1.txt" "$TMP_DIR/out_release_1.txt" >&2 || true
+  echo "FAIL: p145_pir_diff dev vs release mismatch" >&2
   exit 1
 fi
 
 # Wasm32 --release differential parity (when node is available).
 if [ "$RUN_WASM" = 1 ]; then
-  for PIR in 0 1; do
-    WASM="$TMP_DIR/pir_diff_${PIR}.wasm"
-    PION_CACHE_DIR="$TMP_DIR/cas_wasm_${PIR}" PION_PIR="$PIR" \
-      "$PIONC" build --release --target wasm32 -o "$WASM" "$TMP_DIR/pir_diff.pion"
-    node "$WASM_RT" "$WASM" | tr -d '\r' > "$TMP_DIR/out_wasm_${PIR}.txt"
-  done
-  if ! cmp -s "$TMP_DIR/out_dev_0.txt" "$TMP_DIR/out_wasm_1.txt" || \
-     ! cmp -s "$TMP_DIR/out_wasm_0.txt" "$TMP_DIR/out_wasm_1.txt"; then
-    diff -u "$TMP_DIR/out_dev_0.txt" "$TMP_DIR/out_wasm_1.txt" >&2 || true
-    echo "FAIL: p145_pir_diff Wasm32 PIR=0/1 vs native mismatch" >&2
+  WASM="$TMP_DIR/pir_diff_1.wasm"
+  PION_CACHE_DIR="$TMP_DIR/cas_wasm_1" \
+    "$PIONC" build --release --target wasm32 -o "$WASM" "$TMP_DIR/pir_diff.pion"
+  node "$WASM_RT" "$WASM" | tr -d '\r' > "$TMP_DIR/out_wasm_1.txt"
+  if ! cmp -s "$TMP_DIR/out_dev_1.txt" "$TMP_DIR/out_wasm_1.txt"; then
+    diff -u "$TMP_DIR/out_dev_1.txt" "$TMP_DIR/out_wasm_1.txt" >&2 || true
+    echo "FAIL: p145_pir_diff Wasm32 vs native mismatch" >&2
     exit 1
   fi
 fi
@@ -1579,67 +1567,56 @@ pub fn main(world : World) -> Int {
 }
 PION
 
-for PIR in 0 1; do
-  TSTATS="$TMP_DIR/trap_stats_${PIR}.err"
-  if ! PION_CACHE_DIR="$TMP_DIR/cas_trap_dev_${PIR}" PION_PIR="$PIR" PION_PIR_STATS=1 \
-    "$PIONC" build -o "$TMP_DIR/trap_dev_${PIR}" "$TMP_DIR/pir_traps.pion" 2> "$TSTATS"; then
-    cat "$TSTATS" >&2
-    echo "FAIL: p145_pir_diff traps dev build failed (PIR=$PIR)" >&2
-    exit 1
-  fi
-  if [ "$PIR" = "1" ]; then
-    THITS=$(sed -n 's/^\[pir\] hits=\([0-9]*\) fallbacks=.*/\1/p' "$TSTATS" | head -n 1)
-    if [ -z "$THITS" ] || [ "$THITS" -lt 4 ]; then
-      cat "$TSTATS" >&2
-      echo "FAIL: p145_pir_diff traps PIR=1 expected hits>=4, got '$THITS'" >&2
-      exit 1
-    fi
-  fi
-  PION_CACHE_DIR="$TMP_DIR/cas_trap_rel_${PIR}" PION_PIR="$PIR" \
-    "$PIONC" build --release -o "$TMP_DIR/trap_rel_${PIR}" "$TMP_DIR/pir_traps.pion"
-done
+TSTATS="$TMP_DIR/trap_stats_1.err"
+if ! PION_CACHE_DIR="$TMP_DIR/cas_trap_dev_1" PION_PIR_STATS=1 \
+  "$PIONC" build -o "$TMP_DIR/trap_dev_1" "$TMP_DIR/pir_traps.pion" 2> "$TSTATS"; then
+  cat "$TSTATS" >&2
+  echo "FAIL: p145_pir_diff traps dev build failed" >&2
+  exit 1
+fi
+THITS=$(sed -n 's/^\[pir\] hits=\([0-9]*\) fallbacks=.*/\1/p' "$TSTATS" | head -n 1)
+if [ -z "$THITS" ] || [ "$THITS" -lt 4 ]; then
+  cat "$TSTATS" >&2
+  echo "FAIL: p145_pir_diff traps expected hits>=4, got '$THITS'" >&2
+  exit 1
+fi
+PION_CACHE_DIR="$TMP_DIR/cas_trap_rel_1" \
+  "$PIONC" build --release -o "$TMP_DIR/trap_rel_1" "$TMP_DIR/pir_traps.pion"
 
 for CASE in div0 divovf shl panic assert bce_misalign bce_neg_iv0 bce_nested_oob pair_neg pair_a0_oob pair_a1_shorter; do
   set +e
-  "$TMP_DIR/trap_dev_0" "$CASE" > "$TMP_DIR/t_${CASE}_0.out" 2> "$TMP_DIR/t_${CASE}_0.err"
-  RC0=$?
   "$TMP_DIR/trap_dev_1" "$CASE" > "$TMP_DIR/t_${CASE}_1.out" 2> "$TMP_DIR/t_${CASE}_1.err"
   RC1=$?
   set -e
-  if [ "$RC0" -eq 0 ] || [ "$RC1" -eq 0 ]; then
-    echo "FAIL: p145_pir_diff trap case $CASE unexpectedly exited 0 (rc0=$RC0 rc1=$RC1)" >&2
+  if [ "$RC1" -eq 0 ]; then
+    echo "FAIL: p145_pir_diff trap case $CASE unexpectedly exited 0" >&2
     exit 1
   fi
-  if ! cmp -s "$TMP_DIR/t_${CASE}_0.err" "$TMP_DIR/t_${CASE}_1.err"; then
-    diff -u "$TMP_DIR/t_${CASE}_0.err" "$TMP_DIR/t_${CASE}_1.err" >&2 || true
-    echo "FAIL: p145_pir_diff trap stderr mismatch on $CASE" >&2
+  if [ ! -s "$TMP_DIR/t_${CASE}_1.err" ]; then
+    echo "FAIL: p145_pir_diff trap case $CASE produced empty stderr" >&2
     exit 1
   fi
 done
 
 for CASE in bce_misalign bce_neg_iv0 bce_nested_oob pair_neg pair_a0_oob pair_a1_shorter; do
   set +e
-  "$TMP_DIR/trap_rel_0" "$CASE" > "$TMP_DIR/tr_${CASE}_0.out" 2> "$TMP_DIR/tr_${CASE}_0.err"
-  RC0=$?
   "$TMP_DIR/trap_rel_1" "$CASE" > "$TMP_DIR/tr_${CASE}_1.out" 2> "$TMP_DIR/tr_${CASE}_1.err"
   RC1=$?
   set -e
-  if [ "$RC0" -eq 0 ] || [ "$RC1" -eq 0 ]; then
-    echo "FAIL: p145_pir_diff --release trap case $CASE unexpectedly exited 0 (rc0=$RC0 rc1=$RC1)" >&2
+  if [ "$RC1" -eq 0 ]; then
+    echo "FAIL: p145_pir_diff --release trap case $CASE unexpectedly exited 0" >&2
     exit 1
   fi
-  if ! cmp -s "$TMP_DIR/tr_${CASE}_0.err" "$TMP_DIR/tr_${CASE}_1.err"; then
-    diff -u "$TMP_DIR/tr_${CASE}_0.err" "$TMP_DIR/tr_${CASE}_1.err" >&2 || true
-    echo "FAIL: p145_pir_diff --release trap stderr mismatch on $CASE" >&2
+  if ! cmp -s "$TMP_DIR/t_${CASE}_1.err" "$TMP_DIR/tr_${CASE}_1.err"; then
+    diff -u "$TMP_DIR/t_${CASE}_1.err" "$TMP_DIR/tr_${CASE}_1.err" >&2 || true
+    echo "FAIL: p145_pir_diff dev vs --release trap stderr mismatch on $CASE" >&2
     exit 1
   fi
 done
 
 # Under --release, debug_assert(0 > 0, "must_pos") must be a no-op (prints "1", exit 0).
-"$TMP_DIR/trap_rel_0" assert | tr -d '\r' > "$TMP_DIR/t_rel_assert_0.out"
 "$TMP_DIR/trap_rel_1" assert | tr -d '\r' > "$TMP_DIR/t_rel_assert_1.out"
-if ! cmp -s "$TMP_DIR/t_rel_assert_0.out" "$TMP_DIR/t_rel_assert_1.out" || \
-   [ "$(cat "$TMP_DIR/t_rel_assert_1.out")" != "1" ]; then
+if [ "$(cat "$TMP_DIR/t_rel_assert_1.out")" != "1" ]; then
   echo "FAIL: p145_pir_diff --release debug_assert mismatch" >&2
   exit 1
 fi
@@ -1814,60 +1791,48 @@ for MODE in dev release; do
   if [ "$MODE" = "release" ]; then
     FLAG="--release"
   fi
-  for PIR in 0 1; do
-    BIN="$TMP_DIR/p33_${MODE}_${PIR}"
-    STATS="$TMP_DIR/p33_stats_${MODE}_${PIR}.err"
-    if ! PION_CACHE_DIR="$TMP_DIR/cas_p33_${MODE}_${PIR}" PION_PIR="$PIR" PION_PIR_STATS=1 \
-      "$PIONC" build $FLAG -o "$BIN" "$TMP_DIR/p33_ws/pkg_b" 2> "$STATS"; then
-      cat "$STATS" >&2
-      echo "FAIL: p145_pir_diff P3-3 ($MODE PIR=$PIR) build failed" >&2
-      exit 1
-    fi
-    if [ "$PIR" = "1" ]; then
-      # pkg_b has 5 non-generic functions (read_noesc_box, 3x run_p33_*, main) -> all must hit PIR!
-      P33_HITS=$(awk '/^\[pir\] hits=/ { split($2,a,"="); h+=a[2] } END { print h+0 }' "$STATS")
-      if [ "$P33_HITS" -lt 5 ]; then
-        cat "$STATS" >&2
-        echo "FAIL: p145_pir_diff P3-3 ($MODE) expected hits>=5, got $P33_HITS" >&2
-        exit 1
-      fi
-    fi
-    "$BIN" > "$TMP_DIR/p33_raw_${MODE}_${PIR}.txt"
-    tr -d '\r' < "$TMP_DIR/p33_raw_${MODE}_${PIR}.txt" > "$TMP_DIR/p33_out_${MODE}_${PIR}.txt"
-    if ! cmp -s "$TMP_DIR/p33_expected.txt" "$TMP_DIR/p33_out_${MODE}_${PIR}.txt"; then
-      diff -u "$TMP_DIR/p33_expected.txt" "$TMP_DIR/p33_out_${MODE}_${PIR}.txt" >&2 || true
-      echo "FAIL: p145_pir_diff P3-3 ($MODE PIR=$PIR) output mismatch vs expected" >&2
-      exit 1
-    fi
-  done
-  if ! cmp -s "$TMP_DIR/p33_out_${MODE}_0.txt" "$TMP_DIR/p33_out_${MODE}_1.txt"; then
-    diff -u "$TMP_DIR/p33_out_${MODE}_0.txt" "$TMP_DIR/p33_out_${MODE}_1.txt" >&2 || true
-    echo "FAIL: p145_pir_diff P3-3 ($MODE) PIR=0 vs PIR=1 mismatch" >&2
+  BIN="$TMP_DIR/p33_${MODE}_1"
+  STATS="$TMP_DIR/p33_stats_${MODE}_1.err"
+  if ! PION_CACHE_DIR="$TMP_DIR/cas_p33_${MODE}_1" PION_PIR_STATS=1 \
+    "$PIONC" build $FLAG -o "$BIN" "$TMP_DIR/p33_ws/pkg_b" 2> "$STATS"; then
+    cat "$STATS" >&2
+    echo "FAIL: p145_pir_diff P3-3 ($MODE) build failed" >&2
+    exit 1
+  fi
+  # pkg_b has 5 non-generic functions (read_noesc_box, 3x run_p33_*, main) -> all must hit PIR!
+  P33_HITS=$(awk '/^\[pir\] hits=/ { split($2,a,"="); h+=a[2] } END { print h+0 }' "$STATS")
+  if [ "$P33_HITS" -lt 5 ]; then
+    cat "$STATS" >&2
+    echo "FAIL: p145_pir_diff P3-3 ($MODE) expected hits>=5, got $P33_HITS" >&2
+    exit 1
+  fi
+  "$BIN" > "$TMP_DIR/p33_raw_${MODE}_1.txt"
+  tr -d '\r' < "$TMP_DIR/p33_raw_${MODE}_1.txt" > "$TMP_DIR/p33_out_${MODE}_1.txt"
+  if ! cmp -s "$TMP_DIR/p33_expected.txt" "$TMP_DIR/p33_out_${MODE}_1.txt"; then
+    diff -u "$TMP_DIR/p33_expected.txt" "$TMP_DIR/p33_out_${MODE}_1.txt" >&2 || true
+    echo "FAIL: p145_pir_diff P3-3 ($MODE) output mismatch vs expected" >&2
     exit 1
   fi
 done
-if ! cmp -s "$TMP_DIR/p33_out_dev_0.txt" "$TMP_DIR/p33_out_release_1.txt"; then
-  diff -u "$TMP_DIR/p33_out_dev_0.txt" "$TMP_DIR/p33_out_release_1.txt" >&2 || true
+if ! cmp -s "$TMP_DIR/p33_out_dev_1.txt" "$TMP_DIR/p33_out_release_1.txt"; then
+  diff -u "$TMP_DIR/p33_out_dev_1.txt" "$TMP_DIR/p33_out_release_1.txt" >&2 || true
   echo "FAIL: p145_pir_diff P3-3 dev vs release mismatch" >&2
   exit 1
 fi
 if [ "$RUN_WASM" = 1 ]; then
-  for PIR in 0 1; do
-    WASM="$TMP_DIR/p33_wasm_${PIR}.wasm"
-    PION_CACHE_DIR="$TMP_DIR/cas_p33_wasm_${PIR}" PION_PIR="$PIR" \
-      "$PIONC" build --release --target wasm32 -o "$WASM" "$TMP_DIR/p33_ws/pkg_b"
-    node "$WASM_RT" "$WASM" > "$TMP_DIR/p33_raw_wasm_${PIR}.txt"
-    tr -d '\r' < "$TMP_DIR/p33_raw_wasm_${PIR}.txt" > "$TMP_DIR/p33_out_wasm_${PIR}.txt"
-    if ! cmp -s "$TMP_DIR/p33_expected.txt" "$TMP_DIR/p33_out_wasm_${PIR}.txt"; then
-      diff -u "$TMP_DIR/p33_expected.txt" "$TMP_DIR/p33_out_wasm_${PIR}.txt" >&2 || true
-      echo "FAIL: p145_pir_diff P3-3 Wasm32 (PIR=$PIR) output mismatch vs expected" >&2
-      exit 1
-    fi
-  done
-  if ! cmp -s "$TMP_DIR/p33_out_dev_0.txt" "$TMP_DIR/p33_out_wasm_1.txt" || \
-     ! cmp -s "$TMP_DIR/p33_out_wasm_0.txt" "$TMP_DIR/p33_out_wasm_1.txt"; then
-    diff -u "$TMP_DIR/p33_out_dev_0.txt" "$TMP_DIR/p33_out_wasm_1.txt" >&2 || true
-    echo "FAIL: p145_pir_diff P3-3 Wasm32 PIR=0/1 vs native mismatch" >&2
+  WASM="$TMP_DIR/p33_wasm_1.wasm"
+  PION_CACHE_DIR="$TMP_DIR/cas_p33_wasm_1" \
+    "$PIONC" build --release --target wasm32 -o "$WASM" "$TMP_DIR/p33_ws/pkg_b"
+  node "$WASM_RT" "$WASM" > "$TMP_DIR/p33_raw_wasm_1.txt"
+  tr -d '\r' < "$TMP_DIR/p33_raw_wasm_1.txt" > "$TMP_DIR/p33_out_wasm_1.txt"
+  if ! cmp -s "$TMP_DIR/p33_expected.txt" "$TMP_DIR/p33_out_wasm_1.txt"; then
+    diff -u "$TMP_DIR/p33_expected.txt" "$TMP_DIR/p33_out_wasm_1.txt" >&2 || true
+    echo "FAIL: p145_pir_diff P3-3 Wasm32 output mismatch vs expected" >&2
+    exit 1
+  fi
+  if ! cmp -s "$TMP_DIR/p33_out_dev_1.txt" "$TMP_DIR/p33_out_wasm_1.txt"; then
+    diff -u "$TMP_DIR/p33_out_dev_1.txt" "$TMP_DIR/p33_out_wasm_1.txt" >&2 || true
+    echo "FAIL: p145_pir_diff P3-3 Wasm32 vs native mismatch" >&2
     exit 1
   fi
 fi
@@ -1986,45 +1951,39 @@ for MODE in dev release; do
   if [ "$MODE" = "release" ]; then
     FLAG="--release"
   fi
-  for PIR in 0 1; do
-    BIN="$TMP_DIR/p34_${MODE}_${PIR}"
-    STATS="$TMP_DIR/p34_stats_${MODE}_${PIR}.err"
-    if ! PION_CACHE_DIR="$TMP_DIR/cas_p34_${MODE}_${PIR}" PION_PIR="$PIR" PION_PIR_STATS=1 \
-      "$PIONC" build $FLAG -o "$BIN" "$TMP_DIR/p34_hot.pion" 2> "$STATS"; then
-      cat "$STATS" >&2
-      echo "FAIL: p145_pir_diff P3-4 ($MODE PIR=$PIR) build failed" >&2
-      exit 1
-    fi
-    if [ "$PIR" = "1" ]; then
-      P34_HITS=$(awk '/^\[pir\] hits=/ { split($2,a,"="); h+=a[2] } END { print h+0 }' "$STATS")
-      if [ "$P34_HITS" -lt 5 ]; then
-        cat "$STATS" >&2
-        echo "FAIL: p145_pir_diff P3-4 ($MODE) expected hits>=5, got $P34_HITS" >&2
-        exit 1
-      fi
-    fi
-    "$BIN" > "$TMP_DIR/p34_raw_${MODE}_${PIR}.txt"
-    tr -d '\r' < "$TMP_DIR/p34_raw_${MODE}_${PIR}.txt" > "$TMP_DIR/p34_out_${MODE}_${PIR}.txt"
-    if ! cmp -s "$TMP_DIR/p34_expected.txt" "$TMP_DIR/p34_out_${MODE}_${PIR}.txt"; then
-      diff -u "$TMP_DIR/p34_expected.txt" "$TMP_DIR/p34_out_${MODE}_${PIR}.txt" >&2 || true
-      echo "FAIL: p145_pir_diff P3-4 ($MODE PIR=$PIR) output mismatch vs expected" >&2
-      exit 1
-    fi
-  done
+  BIN="$TMP_DIR/p34_${MODE}_1"
+  STATS="$TMP_DIR/p34_stats_${MODE}_1.err"
+  if ! PION_CACHE_DIR="$TMP_DIR/cas_p34_${MODE}_1" PION_PIR_STATS=1 \
+    "$PIONC" build $FLAG -o "$BIN" "$TMP_DIR/p34_hot.pion" 2> "$STATS"; then
+    cat "$STATS" >&2
+    echo "FAIL: p145_pir_diff P3-4 ($MODE) build failed" >&2
+    exit 1
+  fi
+  P34_HITS=$(awk '/^\[pir\] hits=/ { split($2,a,"="); h+=a[2] } END { print h+0 }' "$STATS")
+  if [ "$P34_HITS" -lt 5 ]; then
+    cat "$STATS" >&2
+    echo "FAIL: p145_pir_diff P3-4 ($MODE) expected hits>=5, got $P34_HITS" >&2
+    exit 1
+  fi
+  "$BIN" > "$TMP_DIR/p34_raw_${MODE}_1.txt"
+  tr -d '\r' < "$TMP_DIR/p34_raw_${MODE}_1.txt" > "$TMP_DIR/p34_out_${MODE}_1.txt"
+  if ! cmp -s "$TMP_DIR/p34_expected.txt" "$TMP_DIR/p34_out_${MODE}_1.txt"; then
+    diff -u "$TMP_DIR/p34_expected.txt" "$TMP_DIR/p34_out_${MODE}_1.txt" >&2 || true
+    echo "FAIL: p145_pir_diff P3-4 ($MODE) output mismatch vs expected" >&2
+    exit 1
+  fi
 done
 if [ "$RUN_WASM" = 1 ]; then
-  for PIR in 0 1; do
-    WASM="$TMP_DIR/p34_wasm_${PIR}.wasm"
-    PION_CACHE_DIR="$TMP_DIR/cas_p34_wasm_${PIR}" PION_PIR="$PIR" \
-      "$PIONC" build --release --target wasm32 -o "$WASM" "$TMP_DIR/p34_hot.pion"
-    node "$WASM_RT" "$WASM" > "$TMP_DIR/p34_raw_wasm_${PIR}.txt"
-    tr -d '\r' < "$TMP_DIR/p34_raw_wasm_${PIR}.txt" > "$TMP_DIR/p34_out_wasm_${PIR}.txt"
-    if ! cmp -s "$TMP_DIR/p34_expected.txt" "$TMP_DIR/p34_out_wasm_${PIR}.txt"; then
-      diff -u "$TMP_DIR/p34_expected.txt" "$TMP_DIR/p34_out_wasm_${PIR}.txt" >&2 || true
-      echo "FAIL: p145_pir_diff P3-4 Wasm32 (PIR=$PIR) output mismatch vs expected" >&2
-      exit 1
-    fi
-  done
+  WASM="$TMP_DIR/p34_wasm_1.wasm"
+  PION_CACHE_DIR="$TMP_DIR/cas_p34_wasm_1" \
+    "$PIONC" build --release --target wasm32 -o "$WASM" "$TMP_DIR/p34_hot.pion"
+  node "$WASM_RT" "$WASM" > "$TMP_DIR/p34_raw_wasm_1.txt"
+  tr -d '\r' < "$TMP_DIR/p34_raw_wasm_1.txt" > "$TMP_DIR/p34_out_wasm_1.txt"
+  if ! cmp -s "$TMP_DIR/p34_expected.txt" "$TMP_DIR/p34_out_wasm_1.txt"; then
+    diff -u "$TMP_DIR/p34_expected.txt" "$TMP_DIR/p34_out_wasm_1.txt" >&2 || true
+    echo "FAIL: p145_pir_diff P3-4 Wasm32 output mismatch vs expected" >&2
+    exit 1
+  fi
 fi
 
 # Adversarial P3-4 trap parity:
@@ -2118,24 +2077,22 @@ for TSPEC in \
   "p34_trap_alias_call|pion panic: index 0 out of bounds (len 0)"; do
   TNAME="${TSPEC%%|*}"
   TEXPECT="${TSPEC#*|}"
-  for PIR in 0 1; do
-    TBIN="$TMP_DIR/${TNAME}_${PIR}"
-    PION_CACHE_DIR="$TMP_DIR/cas_${TNAME}_${PIR}" PION_PIR="$PIR" \
-      "$PIONC" build --release -o "$TBIN" "$TMP_DIR/${TNAME}.pion"
-    set +e
-    "$TBIN" >/dev/null 2>"$TMP_DIR/${TNAME}_${PIR}.err"
-    RC=$?
-    set -e
-    if [ "$RC" -eq 0 ]; then
-      echo "FAIL: p145_pir_diff $TNAME (PIR=$PIR) exited 0 instead of trapping OOB" >&2
-      exit 1
-    fi
-    if ! grep -Fq "$TEXPECT" "$TMP_DIR/${TNAME}_${PIR}.err"; then
-      echo "FAIL: p145_pir_diff $TNAME (PIR=$PIR) stderr mismatch: expected '$TEXPECT', got:" >&2
-      cat "$TMP_DIR/${TNAME}_${PIR}.err" >&2
-      exit 1
-    fi
-  done
+  TBIN="$TMP_DIR/${TNAME}_1"
+  PION_CACHE_DIR="$TMP_DIR/cas_${TNAME}_1" \
+    "$PIONC" build --release -o "$TBIN" "$TMP_DIR/${TNAME}.pion"
+  set +e
+  "$TBIN" >/dev/null 2>"$TMP_DIR/${TNAME}_1.err"
+  RC=$?
+  set -e
+  if [ "$RC" -eq 0 ]; then
+    echo "FAIL: p145_pir_diff $TNAME exited 0 instead of trapping OOB" >&2
+    exit 1
+  fi
+  if ! grep -Fq "$TEXPECT" "$TMP_DIR/${TNAME}_1.err"; then
+    echo "FAIL: p145_pir_diff $TNAME stderr mismatch: expected '$TEXPECT', got:" >&2
+    cat "$TMP_DIR/${TNAME}_1.err" >&2
+    exit 1
+  fi
 done
 
 }
@@ -2166,29 +2123,27 @@ pub fn main(world : World) -> Int {
 }
 PION
 
-for PIR in 0 1; do
-  for MODE in dev rel; do
-    FLAG=""
-    [ "$MODE" = "rel" ] && FLAG="--release"
-    PBIN="$TMP_DIR/p4_fcp_${PIR}_${MODE}"
-    PION_CACHE_DIR="$TMP_DIR/cas_fcp_${PIR}_${MODE}" PION_PIR="$PIR" \
-      "$PIONC" build $FLAG -o "$PBIN" "$TMP_DIR/p4_flat_copy_push.pion"
-    POUT="$("$PBIN")"
-    if [ "$POUT" != "7:3:1:10" ]; then
-      echo "FAIL: p4_flat_copy_push native PIR=$PIR $MODE got '$POUT', want '7:3:1:10'" >&2
+for MODE in dev rel; do
+  FLAG=""
+  [ "$MODE" = "rel" ] && FLAG="--release"
+  PBIN="$TMP_DIR/p4_fcp_1_${MODE}"
+  PION_CACHE_DIR="$TMP_DIR/cas_fcp_1_${MODE}" \
+    "$PIONC" build $FLAG -o "$PBIN" "$TMP_DIR/p4_flat_copy_push.pion"
+  POUT="$("$PBIN")"
+  if [ "$POUT" != "7:3:1:10" ]; then
+    echo "FAIL: p4_flat_copy_push native $MODE got '$POUT', want '7:3:1:10'" >&2
+    exit 1
+  fi
+  if [ "$RUN_WASM" = 1 ]; then
+    PWASM="$TMP_DIR/p4_fcp_1_${MODE}.wasm"
+    PION_CACHE_DIR="$TMP_DIR/cas_fcpw_1_${MODE}" \
+      "$PIONC" build $FLAG --target wasm32 -o "$PWASM" "$TMP_DIR/p4_flat_copy_push.pion"
+    WOUT="$(node "$ROOT_DIR/runtime/pion_wasm_rt.mjs" "$PWASM")"
+    if [ "$WOUT" != "7:3:1:10" ]; then
+      echo "FAIL: p4_flat_copy_push wasm32 $MODE got '$WOUT', want '7:3:1:10'" >&2
       exit 1
     fi
-    if [ "$RUN_WASM" = 1 ]; then
-      PWASM="$TMP_DIR/p4_fcp_${PIR}_${MODE}.wasm"
-      PION_CACHE_DIR="$TMP_DIR/cas_fcpw_${PIR}_${MODE}" PION_PIR="$PIR" \
-        "$PIONC" build $FLAG --target wasm32 -o "$PWASM" "$TMP_DIR/p4_flat_copy_push.pion"
-      WOUT="$(node "$ROOT_DIR/runtime/pion_wasm_rt.mjs" "$PWASM")"
-      if [ "$WOUT" != "7:3:1:10" ]; then
-        echo "FAIL: p4_flat_copy_push wasm32 PIR=$PIR $MODE got '$WOUT', want '7:3:1:10'" >&2
-        exit 1
-      fi
-    fi
-  done
+  fi
 done
 
 # P5-1 Astra R1/R2 regressions: mutable-field TRMA, structural/Array Eq TRMA,
@@ -2298,29 +2253,27 @@ pub fn main(world : World) -> Int {
 }
 PION
 
-for PIR in 0 1; do
-  for MODE in dev rel; do
-    FLAG=""
-    [ "$MODE" = "rel" ] && FLAG="--release"
-    PBIN="$TMP_DIR/p51_tco_${PIR}_${MODE}"
-    PION_CACHE_DIR="$TMP_DIR/cas_p51_${PIR}_${MODE}" PION_PIR="$PIR" \
-      "$PIONC" build $FLAG -o "$PBIN" "$TMP_DIR/p51_tco_trma_parity.pion"
-    POUT="$("$PBIN")"
-    if [ "$POUT" != "21:44:18:2:7:99:3:3" ]; then
-      echo "FAIL: p51_tco_trma_parity native PIR=$PIR $MODE got '$POUT', want '21:44:18:2:7:99:3:3'" >&2
+for MODE in dev rel; do
+  FLAG=""
+  [ "$MODE" = "rel" ] && FLAG="--release"
+  PBIN="$TMP_DIR/p51_tco_1_${MODE}"
+  PION_CACHE_DIR="$TMP_DIR/cas_p51_1_${MODE}" \
+    "$PIONC" build $FLAG -o "$PBIN" "$TMP_DIR/p51_tco_trma_parity.pion"
+  POUT="$("$PBIN")"
+  if [ "$POUT" != "21:44:18:2:7:99:3:3" ]; then
+    echo "FAIL: p51_tco_trma_parity native $MODE got '$POUT', want '21:44:18:2:7:99:3:3'" >&2
+    exit 1
+  fi
+  if [ "$RUN_WASM" = 1 ]; then
+    PWASM="$TMP_DIR/p51_tco_1_${MODE}.wasm"
+    PION_CACHE_DIR="$TMP_DIR/cas_p51w_1_${MODE}" \
+      "$PIONC" build $FLAG --target wasm32 -o "$PWASM" "$TMP_DIR/p51_tco_trma_parity.pion"
+    WOUT="$(node "$ROOT_DIR/runtime/pion_wasm_rt.mjs" "$PWASM")"
+    if [ "$WOUT" != "21:44:18:2:7:99:3:3" ]; then
+      echo "FAIL: p51_tco_trma_parity wasm32 $MODE got '$WOUT', want '21:44:18:2:7:99:3:3'" >&2
       exit 1
     fi
-    if [ "$RUN_WASM" = 1 ]; then
-      PWASM="$TMP_DIR/p51_tco_${PIR}_${MODE}.wasm"
-      PION_CACHE_DIR="$TMP_DIR/cas_p51w_${PIR}_${MODE}" PION_PIR="$PIR" \
-        "$PIONC" build $FLAG --target wasm32 -o "$PWASM" "$TMP_DIR/p51_tco_trma_parity.pion"
-      WOUT="$(node "$ROOT_DIR/runtime/pion_wasm_rt.mjs" "$PWASM")"
-      if [ "$WOUT" != "21:44:18:2:7:99:3:3" ]; then
-        echo "FAIL: p51_tco_trma_parity wasm32 PIR=$PIR $MODE got '$WOUT', want '21:44:18:2:7:99:3:3'" >&2
-        exit 1
-      fi
-    fi
-  done
+  fi
 done
 
 # P5-2A parity: World, RtPrim, Ptr, Math, sha256_hex, physical_equal, black_box,
@@ -2386,29 +2339,27 @@ pub fn main(w : World) -> Int {
 }
 PION
 
-for PIR in 0 1; do
-  for MODE in dev rel; do
-    FLAG=""
-    [ "$MODE" = "rel" ] && FLAG="--release"
-    PBIN="$TMP_DIR/p52a_ops_${PIR}_${MODE}"
-    PION_CACHE_DIR="$TMP_DIR/cas_p52a_${PIR}_${MODE}" PION_PIR="$PIR" \
-      "$PIONC" build $FLAG -o "$PBIN" "$TMP_DIR/p52a_runtime_ops_parity.pion"
-    POUT="$("$PBIN")"
-    if [ "$POUT" != "1:1:1:3:377" ]; then
-      echo "FAIL: p52a_runtime_ops_parity native PIR=$PIR $MODE got '$POUT', want '1:1:1:3:377'" >&2
+for MODE in dev rel; do
+  FLAG=""
+  [ "$MODE" = "rel" ] && FLAG="--release"
+  PBIN="$TMP_DIR/p52a_ops_1_${MODE}"
+  PION_CACHE_DIR="$TMP_DIR/cas_p52a_1_${MODE}" \
+    "$PIONC" build $FLAG -o "$PBIN" "$TMP_DIR/p52a_runtime_ops_parity.pion"
+  POUT="$("$PBIN")"
+  if [ "$POUT" != "1:1:1:3:377" ]; then
+    echo "FAIL: p52a_runtime_ops_parity native $MODE got '$POUT', want '1:1:1:3:377'" >&2
+    exit 1
+  fi
+  if [ "$RUN_WASM" = 1 ]; then
+    PWASM="$TMP_DIR/p52a_ops_1_${MODE}.wasm"
+    PION_CACHE_DIR="$TMP_DIR/cas_p52aw_1_${MODE}" \
+      "$PIONC" build $FLAG --target wasm32 -o "$PWASM" "$TMP_DIR/p52a_runtime_ops_parity.pion"
+    WOUT="$(node "$ROOT_DIR/runtime/pion_wasm_rt.mjs" "$PWASM")"
+    if [ "$WOUT" != "1:1:1:3:377" ]; then
+      echo "FAIL: p52a_runtime_ops_parity wasm32 $MODE got '$WOUT', want '1:1:1:3:377'" >&2
       exit 1
     fi
-    if [ "$RUN_WASM" = 1 ]; then
-      PWASM="$TMP_DIR/p52a_ops_${PIR}_${MODE}.wasm"
-      PION_CACHE_DIR="$TMP_DIR/cas_p52aw_${PIR}_${MODE}" PION_PIR="$PIR" \
-        "$PIONC" build $FLAG --target wasm32 -o "$PWASM" "$TMP_DIR/p52a_runtime_ops_parity.pion"
-      WOUT="$(node "$ROOT_DIR/runtime/pion_wasm_rt.mjs" "$PWASM")"
-      if [ "$WOUT" != "1:1:1:3:377" ]; then
-        echo "FAIL: p52a_runtime_ops_parity wasm32 PIR=$PIR $MODE got '$WOUT', want '1:1:1:3:377'" >&2
-        exit 1
-      fi
-    fi
-  done
+  fi
 done
 
 # Dynamic panic message parity (PIR=0 vs PIR=1)
@@ -2423,24 +2374,22 @@ pub fn main(w : World) -> Int {
 }
 PION
 
-for PIR in 0 1; do
-  PBIN="$TMP_DIR/p52a_dp_${PIR}"
-  PION_CACHE_DIR="$TMP_DIR/cas_p52a_dp_${PIR}" PION_PIR="$PIR" \
-    "$PIONC" build --release -o "$PBIN" "$TMP_DIR/p52a_dyn_panic.pion"
-  set +e
-  "$PBIN" >/dev/null 2>"$TMP_DIR/p52a_dp_${PIR}.err"
-  RC=$?
-  set -e
-  if [ "$RC" -eq 0 ]; then
-    echo "FAIL: p52a_dyn_panic PIR=$PIR exited 0 instead of panicking" >&2
-    exit 1
-  fi
-  if ! grep -Fq "dyn_p52a" "$TMP_DIR/p52a_dp_${PIR}.err"; then
-    echo "FAIL: p52a_dyn_panic PIR=$PIR missing 'dyn_p52a' in stderr:" >&2
-    cat "$TMP_DIR/p52a_dp_${PIR}.err" >&2
-    exit 1
-  fi
-done
+PBIN="$TMP_DIR/p52a_dp_1"
+PION_CACHE_DIR="$TMP_DIR/cas_p52a_dp_1" \
+  "$PIONC" build --release -o "$PBIN" "$TMP_DIR/p52a_dyn_panic.pion"
+set +e
+"$PBIN" >/dev/null 2>"$TMP_DIR/p52a_dp_1.err"
+RC=$?
+set -e
+if [ "$RC" -eq 0 ]; then
+  echo "FAIL: p52a_dyn_panic exited 0 instead of panicking" >&2
+  exit 1
+fi
+if ! grep -Fq "dyn_p52a" "$TMP_DIR/p52a_dp_1.err"; then
+  echo "FAIL: p52a_dyn_panic missing 'dyn_p52a' in stderr:" >&2
+  cat "$TMP_DIR/p52a_dp_1.err" >&2
+  exit 1
+fi
 
 # P5-2A R2 regression parity (PIR=0 vs PIR=1):
 #   1. Dynamic debug_assert left-to-right eval order (cond snapshot before msg mutates heap)
@@ -2526,17 +2475,10 @@ PION
 for MODE in dev rel; do
   FLAG=""
   [ "$MODE" = "rel" ] && FLAG="--release"
-  for PIR in 0 1; do
-    RBIN="$TMP_DIR/p52a_r2_${PIR}_${MODE}"
-    PION_CACHE_DIR="$TMP_DIR/cas_p52a_r2_${PIR}_${MODE}" PION_PIR="$PIR" \
-      "$PIONC" build $FLAG -o "$RBIN" "$TMP_DIR/p52a_r2_parity.pion"
-    "$RBIN" a b > "$TMP_DIR/p52a_r2_${PIR}_${MODE}.out"
-  done
-  if ! cmp -s "$TMP_DIR/p52a_r2_0_${MODE}.out" "$TMP_DIR/p52a_r2_1_${MODE}.out"; then
-    echo "FAIL: p52a_r2_parity $MODE PIR=0 vs PIR=1 mismatch:" >&2
-    diff -u "$TMP_DIR/p52a_r2_0_${MODE}.out" "$TMP_DIR/p52a_r2_1_${MODE}.out" >&2 || true
-    exit 1
-  fi
+  RBIN="$TMP_DIR/p52a_r2_1_${MODE}"
+  PION_CACHE_DIR="$TMP_DIR/cas_p52a_r2_1_${MODE}" \
+    "$PIONC" build $FLAG -o "$RBIN" "$TMP_DIR/p52a_r2_parity.pion"
+  "$RBIN" a b > "$TMP_DIR/p52a_r2_1_${MODE}.out"
   WANT_R2="$(if [ "$MODE" = "dev" ]; then echo "0:0:1|33|42:42:42:42:42"; else echo "1:1:1|33|42:42:42:42:42"; fi)"
   GOT_R2="$(cat "$TMP_DIR/p52a_r2_1_${MODE}.out")"
   if [ "$GOT_R2" != "$WANT_R2" ]; then
@@ -2627,24 +2569,20 @@ WANT_POP="1111|42:-2|7:-2|3:-2|1:9:1|5:1|1:2:1|ab:z|8:-2"
 for MODE in dev rel; do
   FLAG=""
   [ "$MODE" = "rel" ] && FLAG="--release"
-  for PIR in 0 1; do
-    PBIN="$TMP_DIR/p_pop_${PIR}_${MODE}"
-    PSSA="$TMP_DIR/p_pop_${PIR}_${MODE}.ssa"
-    PION_CACHE_DIR="$TMP_DIR/cas_pop_${PIR}_${MODE}" PION_PIR="$PIR" \
-      "$PIONC" build $FLAG --emit-ssa "$PSSA" -o "$PBIN" "$TMP_DIR/p_array_pop_boxed_none.pion"
-    if [ "$PIR" = "1" ]; then
-      PIR_POPS="$(grep -c '^@pir_pop_n_' "$PSSA" || true)"
-      if [ "$PIR_POPS" -lt 19 ]; then
-        echo "FAIL: p_array_pop_boxed_none $MODE expected >=19 PIR @pir_pop_n_ sites (run_pop + 18 in main), got $PIR_POPS" >&2
-        exit 1
-      fi
-    fi
-    GOT_POP="$("$PBIN")"
-    if [ "$GOT_POP" != "$WANT_POP" ]; then
-      echo "FAIL: p_array_pop_boxed_none native $MODE PIR=$PIR got '$GOT_POP', want '$WANT_POP'" >&2
-      exit 1
-    fi
-  done
+  PBIN="$TMP_DIR/p_pop_1_${MODE}"
+  PSSA="$TMP_DIR/p_pop_1_${MODE}.ssa"
+  PION_CACHE_DIR="$TMP_DIR/cas_pop_1_${MODE}" \
+    "$PIONC" build $FLAG --emit-ssa "$PSSA" -o "$PBIN" "$TMP_DIR/p_array_pop_boxed_none.pion"
+  PIR_POPS="$(grep -c '^@pir_pop_n_' "$PSSA" || true)"
+  if [ "$PIR_POPS" -lt 19 ]; then
+    echo "FAIL: p_array_pop_boxed_none $MODE expected >=19 PIR @pir_pop_n_ sites (run_pop + 18 in main), got $PIR_POPS" >&2
+    exit 1
+  fi
+  GOT_POP="$("$PBIN")"
+  if [ "$GOT_POP" != "$WANT_POP" ]; then
+    echo "FAIL: p_array_pop_boxed_none native $MODE got '$GOT_POP', want '$WANT_POP'" >&2
+    exit 1
+  fi
   if [ "$RUN_WASM" = 1 ]; then
     PWASM="$TMP_DIR/p_pop_1_${MODE}.wasm"
     PION_CACHE_DIR="$TMP_DIR/cas_popw_${MODE}" PION_PIR=1 \
@@ -2764,29 +2702,25 @@ WANT_P52B="1,1,5,alpha|2345:01:|1,25186,12344567|35,x,b,x,3,2||10,121,58|hello_m
 for MODE in dev rel; do
   FLAG=""
   [ "$MODE" = "rel" ] && FLAG="--release"
-  for PIR in 0 1; do
-    VBIN="$TMP_DIR/p52b_${PIR}_${MODE}"
-    VSTATS="$TMP_DIR/p52b_${PIR}_${MODE}.err"
-    if ! PION_CACHE_DIR="$TMP_DIR/cas_p52b_${PIR}_${MODE}" PION_PIR="$PIR" PION_PIR_STATS=1 \
-      "$PIONC" build $FLAG -o "$VBIN" "$TMP_DIR/p52b_vc.pion" 2> "$VSTATS"; then
-      cat "$VSTATS" >&2
-      echo "FAIL: p52b_vc build failed ($MODE PIR=$PIR)" >&2
-      exit 1
-    fi
-    if [ "$PIR" = "1" ]; then
-      VFALLS="$(sed -n 's/^\[pir\] hits=[0-9]* fallbacks=\([0-9]*\).*/\1/p' "$VSTATS" | head -n 1)"
-      if [ "$VFALLS" != "0" ]; then
-        cat "$VSTATS" >&2
-        echo "FAIL: p52b_vc $MODE PIR=1 expected fallbacks=0, got '$VFALLS'" >&2
-        exit 1
-      fi
-    fi
-    GOT_V="$("$VBIN")"
-    if [ "$GOT_V" != "$WANT_P52B" ]; then
-      echo "FAIL: p52b_vc native $MODE PIR=$PIR got '$GOT_V', want '$WANT_P52B'" >&2
-      exit 1
-    fi
-  done
+  VBIN="$TMP_DIR/p52b_1_${MODE}"
+  VSTATS="$TMP_DIR/p52b_1_${MODE}.err"
+  if ! PION_CACHE_DIR="$TMP_DIR/cas_p52b_1_${MODE}" PION_PIR_STATS=1 \
+    "$PIONC" build $FLAG -o "$VBIN" "$TMP_DIR/p52b_vc.pion" 2> "$VSTATS"; then
+    cat "$VSTATS" >&2
+    echo "FAIL: p52b_vc build failed ($MODE)" >&2
+    exit 1
+  fi
+  VFALLS="$(sed -n 's/^\[pir\] hits=[0-9]* fallbacks=\([0-9]*\).*/\1/p' "$VSTATS" | head -n 1)"
+  if [ "$VFALLS" != "0" ]; then
+    cat "$VSTATS" >&2
+    echo "FAIL: p52b_vc $MODE expected fallbacks=0, got '$VFALLS'" >&2
+    exit 1
+  fi
+  GOT_V="$("$VBIN")"
+  if [ "$GOT_V" != "$WANT_P52B" ]; then
+    echo "FAIL: p52b_vc native $MODE got '$GOT_V', want '$WANT_P52B'" >&2
+    exit 1
+  fi
   if [ "$RUN_WASM" = 1 ]; then
     VWASM="$TMP_DIR/p52b_1_${MODE}.wasm"
     PION_CACHE_DIR="$TMP_DIR/cas_p52bw_${MODE}" PION_PIR=1 \
@@ -3142,30 +3076,26 @@ WANT_P53A="15:101:1-9:1:apple/banana/pear|1:1:ff,-1f,101010,1.5,2.5,Q||15,seed_5
 for MODE in dev rel; do
   FLAG=""
   [ "$MODE" = "rel" ] && FLAG="--release"
-  for PIR in 0 1; do
-    P3BIN="$TMP_DIR/p53a_${PIR}_${MODE}"
-    P3STATS="$TMP_DIR/p53a_${PIR}_${MODE}.err"
-    if ! PION_CACHE_DIR="$TMP_DIR/cas_p53a_${PIR}_${MODE}" PION_PIR="$PIR" PION_PIR_STATS=1 \
-      "$PIONC" build $FLAG -o "$P3BIN" "$TMP_DIR/p53a_all.pion" 2> "$P3STATS"; then
-      cat "$P3STATS" >&2
-      echo "FAIL: p53a_all build failed ($MODE PIR=$PIR)" >&2
-      exit 1
-    fi
-    if [ "$PIR" = "1" ]; then
-      P3HITS="$(sed -n 's/^\[pir\] hits=\([0-9]*\) fallbacks=.*/\1/p' "$P3STATS" | head -n 1)"
-      P3FALLS="$(sed -n 's/^\[pir\] hits=[0-9]* fallbacks=\([0-9]*\).*/\1/p' "$P3STATS" | head -n 1)"
-      if [ -z "$P3HITS" ] || [ "$P3HITS" -lt 8 ] || [ "$P3FALLS" != "0" ]; then
-        cat "$P3STATS" >&2
-        echo "FAIL: p53a_all native $MODE PIR=1 expected hits>=8 fallbacks=0, got hits='$P3HITS' fallbacks='$P3FALLS'" >&2
-        exit 1
-      fi
-    fi
-    GOT_P3="$("$P3BIN")"
-    if [ "$GOT_P3" != "$WANT_P53A" ]; then
-      echo "FAIL: p53a_all native $MODE PIR=$PIR got '$GOT_P3', want '$WANT_P53A'" >&2
-      exit 1
-    fi
-  done
+  P3BIN="$TMP_DIR/p53a_1_${MODE}"
+  P3STATS="$TMP_DIR/p53a_1_${MODE}.err"
+  if ! PION_CACHE_DIR="$TMP_DIR/cas_p53a_1_${MODE}" PION_PIR_STATS=1 \
+    "$PIONC" build $FLAG -o "$P3BIN" "$TMP_DIR/p53a_all.pion" 2> "$P3STATS"; then
+    cat "$P3STATS" >&2
+    echo "FAIL: p53a_all build failed ($MODE)" >&2
+    exit 1
+  fi
+  P3HITS="$(sed -n 's/^\[pir\] hits=\([0-9]*\) fallbacks=.*/\1/p' "$P3STATS" | head -n 1)"
+  P3FALLS="$(sed -n 's/^\[pir\] hits=[0-9]* fallbacks=\([0-9]*\).*/\1/p' "$P3STATS" | head -n 1)"
+  if [ -z "$P3HITS" ] || [ "$P3HITS" -lt 8 ] || [ "$P3FALLS" != "0" ]; then
+    cat "$P3STATS" >&2
+    echo "FAIL: p53a_all native $MODE expected hits>=8 fallbacks=0, got hits='$P3HITS' fallbacks='$P3FALLS'" >&2
+    exit 1
+  fi
+  GOT_P3="$("$P3BIN")"
+  if [ "$GOT_P3" != "$WANT_P53A" ]; then
+    echo "FAIL: p53a_all native $MODE got '$GOT_P3', want '$WANT_P53A'" >&2
+    exit 1
+  fi
   if [ "$RUN_WASM" = 1 ]; then
     P3WASM="$TMP_DIR/p53a_1_${MODE}.wasm"
     P3WSTATS="$TMP_DIR/p53a_1_${MODE}.wasm.err"
@@ -3478,26 +3408,22 @@ WANT_P53B="110,35,3,14,16,6,9,12,30,57,110,23"
 for MODE in dev rel; do
   FLAG=""
   [ "$MODE" = "rel" ] && FLAG="--release"
-  for PIR in 0 1; do
-    B_BIN="$TMP_DIR/p53b_${PIR}_${MODE}"
-    B_ERR="$TMP_DIR/p53b_${PIR}_${MODE}.err"
-    PION_CACHE_DIR="$TMP_DIR/cas_p53b_${PIR}_${MODE}" PION_PIR="$PIR" PION_PIR_STATS=1 \
-      "$PIONC" build $FLAG -o "$B_BIN" "$TMP_DIR/p53b_emitters.pion" 2> "$B_ERR"
-    if [ "$PIR" = "1" ]; then
-      BH="$(sed -n 's/^\[pir\] hits=\([0-9]*\) fallbacks=.*/\1/p' "$B_ERR" | head -n 1)"
-      BF="$(sed -n 's/^\[pir\] hits=[0-9]* fallbacks=\([0-9]*\).*/\1/p' "$B_ERR" | head -n 1)"
-      if [ -z "$BH" ] || [ "$BH" -lt 10 ] || [ "$BF" != "0" ]; then
-        cat "$B_ERR" >&2
-        echo "FAIL: p53b_emitters native $MODE expected hits>=10 fallbacks=0, got hits='$BH' fallbacks='$BF'" >&2
-        exit 1
-      fi
-    fi
-    GOT_B="$("$B_BIN")"
-    if [ "$GOT_B" != "$WANT_P53B" ]; then
-      echo "FAIL: p53b_emitters native $MODE PIR=$PIR got '$GOT_B', want '$WANT_P53B'" >&2
-      exit 1
-    fi
-  done
+  B_BIN="$TMP_DIR/p53b_1_${MODE}"
+  B_ERR="$TMP_DIR/p53b_1_${MODE}.err"
+  PION_CACHE_DIR="$TMP_DIR/cas_p53b_1_${MODE}" PION_PIR_STATS=1 \
+    "$PIONC" build $FLAG -o "$B_BIN" "$TMP_DIR/p53b_emitters.pion" 2> "$B_ERR"
+  BH="$(sed -n 's/^\[pir\] hits=\([0-9]*\) fallbacks=.*/\1/p' "$B_ERR" | head -n 1)"
+  BF="$(sed -n 's/^\[pir\] hits=[0-9]* fallbacks=\([0-9]*\).*/\1/p' "$B_ERR" | head -n 1)"
+  if [ -z "$BH" ] || [ "$BH" -lt 10 ] || [ "$BF" != "0" ]; then
+    cat "$B_ERR" >&2
+    echo "FAIL: p53b_emitters native $MODE expected hits>=10 fallbacks=0, got hits='$BH' fallbacks='$BF'" >&2
+    exit 1
+  fi
+  GOT_B="$("$B_BIN")"
+  if [ "$GOT_B" != "$WANT_P53B" ]; then
+    echo "FAIL: p53b_emitters native $MODE got '$GOT_B', want '$WANT_P53B'" >&2
+    exit 1
+  fi
   if [ "$RUN_WASM" = 1 ]; then
     B_WASM="$TMP_DIR/p53b_${MODE}.wasm"
     B_WERR="$TMP_DIR/p53b_${MODE}.wasm.err"
@@ -3662,26 +3588,22 @@ WANT_P54A="fi=14,fb=9,fs=new_s,d=16:12,raw=3:128:255|np=2:25:done_1|poly=hello_a
 for MODE in dev rel; do
   FLAG=""
   [ "$MODE" = "rel" ] && FLAG="--release"
-  for PIR in 0 1; do
-    G_BIN="$TMP_DIR/p54a_${PIR}_${MODE}"
-    G_ERR="$TMP_DIR/p54a_${PIR}_${MODE}.err"
-    PION_CACHE_DIR="$TMP_DIR/cas_p54a_${PIR}_${MODE}" PION_PIR="$PIR" PION_PIR_STATS=1 \
-      "$PIONC" build $FLAG -o "$G_BIN" "$TMP_DIR/p54a_gaps.pion" 2> "$G_ERR"
-    if [ "$PIR" = "1" ]; then
-      GH="$(sed -n 's/^\[pir\] hits=\([0-9]*\) fallbacks=.*/\1/p' "$G_ERR" | head -n 1)"
-      GF="$(sed -n 's/^\[pir\] hits=[0-9]* fallbacks=\([0-9]*\).*/\1/p' "$G_ERR" | head -n 1)"
-      if [ -z "$GH" ] || [ "$GH" -lt 6 ] || [ "$GF" != "0" ]; then
-        cat "$G_ERR" >&2
-        echo "FAIL: p54a_gaps native $MODE expected hits>=6 fallbacks=0, got hits='$GH' fallbacks='$GF'" >&2
-        exit 1
-      fi
-    fi
-    GOT_G="$("$G_BIN" | tr -d '\r')"
-    if [ "$GOT_G" != "$WANT_P54A" ]; then
-      echo "FAIL: p54a_gaps native $MODE PIR=$PIR got '$GOT_G', want '$WANT_P54A'" >&2
-      exit 1
-    fi
-  done
+  G_BIN="$TMP_DIR/p54a_1_${MODE}"
+  G_ERR="$TMP_DIR/p54a_1_${MODE}.err"
+  PION_CACHE_DIR="$TMP_DIR/cas_p54a_1_${MODE}" PION_PIR_STATS=1 \
+    "$PIONC" build $FLAG -o "$G_BIN" "$TMP_DIR/p54a_gaps.pion" 2> "$G_ERR"
+  GH="$(sed -n 's/^\[pir\] hits=\([0-9]*\) fallbacks=.*/\1/p' "$G_ERR" | head -n 1)"
+  GF="$(sed -n 's/^\[pir\] hits=[0-9]* fallbacks=\([0-9]*\).*/\1/p' "$G_ERR" | head -n 1)"
+  if [ -z "$GH" ] || [ "$GH" -lt 6 ] || [ "$GF" != "0" ]; then
+    cat "$G_ERR" >&2
+    echo "FAIL: p54a_gaps native $MODE expected hits>=6 fallbacks=0, got hits='$GH' fallbacks='$GF'" >&2
+    exit 1
+  fi
+  GOT_G="$("$G_BIN" | tr -d '\r')"
+  if [ "$GOT_G" != "$WANT_P54A" ]; then
+    echo "FAIL: p54a_gaps native $MODE got '$GOT_G', want '$WANT_P54A'" >&2
+    exit 1
+  fi
   if [ "$RUN_WASM" = 1 ]; then
     G_WASM="$TMP_DIR/p54a_${MODE}.wasm"
     G_WERR="$TMP_DIR/p54a_${MODE}.wasm.err"
@@ -3901,17 +3823,15 @@ EOF
 for MODE in dev rel; do
   FLAG=""
   [ "$MODE" = "rel" ] && FLAG="--release"
-  for PIR in 0 1; do
-    TM_BIN="$TMP_DIR/pir_tm_${MODE}_p${PIR}"
-    PION_CACHE_DIR="$TMP_DIR/cas_pir_tm_${MODE}_p${PIR}" PION_PIR=$PIR \
-      "$PIONC" build $FLAG -o "$TM_BIN" "$TMP_DIR/pir_tuple_match_guarded.pion"
-    GOT_TM="$("$TM_BIN" | tr -d '\r')"
-    if [ "$GOT_TM" != "$WANT_TM" ]; then
-      echo "FAIL: pir_tuple_match_guarded native $MODE PIR=$PIR mismatch" >&2
-      printf 'got:\n%s\nwant:\n%s\n' "$GOT_TM" "$WANT_TM" >&2
-      exit 1
-    fi
-  done
+  TM_BIN="$TMP_DIR/pir_tm_${MODE}_p1"
+  PION_CACHE_DIR="$TMP_DIR/cas_pir_tm_${MODE}_p1" \
+    "$PIONC" build $FLAG -o "$TM_BIN" "$TMP_DIR/pir_tuple_match_guarded.pion"
+  GOT_TM="$("$TM_BIN" | tr -d '\r')"
+  if [ "$GOT_TM" != "$WANT_TM" ]; then
+    echo "FAIL: pir_tuple_match_guarded native $MODE mismatch" >&2
+    printf 'got:\n%s\nwant:\n%s\n' "$GOT_TM" "$WANT_TM" >&2
+    exit 1
+  fi
   if [ "$RUN_WASM" = 1 ]; then
     TM_WASM="$TMP_DIR/pir_tm_${MODE}.wasm"
     PION_CACHE_DIR="$TMP_DIR/cas_pir_tmw_${MODE}" PION_PIR=1 \

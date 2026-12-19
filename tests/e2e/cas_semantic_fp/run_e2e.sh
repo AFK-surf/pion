@@ -41,9 +41,11 @@ fi
 
 TMP_DIR="$(mktemp -d)"
 SELF_PID=""
-trap '[ -z "$SELF_PID" ] || wait "$SELF_PID" 2>/dev/null || :; rm -rf "$TMP_DIR"' EXIT
+NDK_PID=""
+trap '[ -z "$SELF_PID" ] || wait "$SELF_PID" 2>/dev/null || :; [ -z "$NDK_PID" ] || wait "$NDK_PID" 2>/dev/null || :; rm -rf "$TMP_DIR"' EXIT
 T="$TMP_DIR/tc"
 mkdir -p "$T"
+export PION_CACHE_DIR="$TMP_DIR/cas"
 
 "$PIONC" doctor --json > "$T/doctor.json"
 MODE="$($PATCH doctor "$T/doctor.json" mode)"
@@ -151,7 +153,6 @@ pub fn twice(x : Int) -> Int {
 }
 PION
 
-export PION_CACHE_DIR="$TMP_DIR/cas"
 # run <label> <pionc> <qbe> <rt>: check, native (workspace + multi-unit), Wasm32, test.
 run() {
   L="$1"
@@ -458,6 +459,36 @@ pub fn main(world : World) -> Int {
   0
 }
 PION
+# (11) A cross C compiler keys on the one actually resolved: two Android NDKs
+# (ANDROID_NDK_HOME) whose clang answer different versions never share a C object.
+# Independent of (10) (own CAS dir): overlap with (10) and join right after.
+for V in 1 2; do
+  NB="$T/ndk$V/toolchains/llvm/prebuilt/linux-x86_64/bin"
+  mkdir -p "$NB"
+  printf '#!/bin/sh\nif [ "${1:-}" = "--version" ]; then echo "e2e fake Android clang r%s"; exit 0; fi\nA=""\nfor a in "$@"; do case "$a" in --target=*|--sysroot=*) ;; *) A="$A $a" ;; esac; done\nexec "%s" $A\n' "$V" "$REAL_CC" > "$NB/x86_64-linux-android24-clang"
+  chmod +x "$NB/x86_64-linux-android24-clang"
+done
+ndkrun() {
+  L="$1"
+  O="$TMP_DIR/out_$L"
+  mkdir -p "$O"
+  (
+    cd "$WS"
+    unset CC PION_ANDROID_CC ANDROID_NDK_ROOT ANDROID_HOME ANDROID_SDK_ROOT
+    export ANDROID_NDK_HOME="$2" PION_QBE="$QBE" PION_RT_LIB="$RT" PION_CAS_TRACE=1 PION_CACHE_DIR="$TMP_DIR/cas_ndk"
+    "$PIONC" build --target android_x64 -o "$O/cpkg" cpkg 2>> "$O/trace" || true
+  )
+}
+(
+  ndkrun N1 "$T/ndk1"
+  need N1 '\[cas\] cstub=.*seven.c MISS'
+  ndkrun N2 "$T/ndk2"
+  need N2 '\[cas\] cstub=.*seven.c MISS'
+  ndkrun N1b "$T/ndk1"
+  need N1b '\[cas\] cstub=.*seven.c HIT'
+) > "$TMP_DIR/ndk.log" 2>&1 &
+NDK_PID=$!
+
 for V in 1 2; do
   printf '#!/bin/sh\nif [ "${1:-}" = "--version" ]; then echo "e2e fake cc %s"; exit 0; fi\nexec "%s" "$@"\n' "$V" "$REAL_CC" > "$T/cc$V/cc"
   chmod +x "$T/cc$V/cc"
@@ -488,31 +519,10 @@ NPROF="$(ls "$PION_CACHE_DIR/rt" 2>/dev/null | grep -c '^pion_rt_prof_.*\.a$' ||
 [ "$NPROF" = 2 ] || fail "profiling runtime: want one archive per compiler identity (2), got $NPROF: $(ls "$PION_CACHE_DIR/rt" 2>/dev/null)"
 echo "(10) same cc name, two compilers: C object, profiling runtime and executable miss; same compiler hits -> OK"
 
-# (11) A cross C compiler keys on the one actually resolved: two Android NDKs
-# (ANDROID_NDK_HOME) whose clang answer different versions never share a C object.
-for V in 1 2; do
-  NB="$T/ndk$V/toolchains/llvm/prebuilt/linux-x86_64/bin"
-  mkdir -p "$NB"
-  printf '#!/bin/sh\nif [ "${1:-}" = "--version" ]; then echo "e2e fake Android clang r%s"; exit 0; fi\nA=""\nfor a in "$@"; do case "$a" in --target=*|--sysroot=*) ;; *) A="$A $a" ;; esac; done\nexec "%s" $A\n' "$V" "$REAL_CC" > "$NB/x86_64-linux-android24-clang"
-  chmod +x "$NB/x86_64-linux-android24-clang"
-done
-ndkrun() {
-  L="$1"
-  O="$TMP_DIR/out_$L"
-  mkdir -p "$O"
-  (
-    cd "$WS"
-    unset CC PION_ANDROID_CC ANDROID_NDK_ROOT ANDROID_HOME ANDROID_SDK_ROOT
-    export ANDROID_NDK_HOME="$2" PION_QBE="$QBE" PION_RT_LIB="$RT" PION_CAS_TRACE=1
-    "$PIONC" build --target android_x64 -o "$O/cpkg" cpkg 2>> "$O/trace" || true
-  )
-}
-ndkrun N1 "$T/ndk1"
-need N1 '\[cas\] cstub=.*seven.c MISS'
-ndkrun N2 "$T/ndk2"
-need N2 '\[cas\] cstub=.*seven.c MISS'
-ndkrun N1b "$T/ndk1"
-need N1b '\[cas\] cstub=.*seven.c HIT'
+_ndk_rc=0
+wait "$NDK_PID" || _ndk_rc=$?
+NDK_PID=""
+[ "$_ndk_rc" = 0 ] || fail "(11) Android NDK check failed (exit $_ndk_rc): $(cat "$TMP_DIR/ndk.log")"
 echo "(11) two Android NDK clangs for one target: C objects keyed on the resolved compiler -> OK"
 
 # `doctor --json` `cache_fp`: one `front` across images (their `host` differs), another for another compiler.
