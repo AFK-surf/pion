@@ -248,4 +248,247 @@ ln -s ../../real_a "$S6/ext/packages/a"
 write_app "$S6/app" 'a = { path = "../ext/packages/a" }'
 expect_ok symlink "$S6/app" "$S6/app"
 
+# 7. Git remote fetch resilience: default low-speed timeout env injection,
+#    caller override passthrough, bounded retry on transient network errors,
+#    zero-retry fast-fail on permanent auth errors, and no full-fetch avalanche.
+S7="$(cd "$TMP_DIR" && pwd -P)/s7"
+unset PION_GIT_CACHE_DIR PION_DEP_CACHE_DIR
+REAL_GIT="$(command -v git)"
+mkdir -p "$S7/fakebin"
+cat > "$S7/fakebin/git" <<'FAKEGIT'
+#!/bin/sh
+set -eu
+is_fetch=0
+for arg in "$@"; do
+  if [ "$arg" = "fetch" ]; then
+    is_fetch=1
+    break
+  fi
+done
+if [ "$is_fetch" -eq 0 ]; then
+  exec "$REAL_GIT" "$@"
+fi
+if [ -n "${FAKE_GIT_ENV_LOG:-}" ]; then
+  printf 'LIMIT=%s TIME=%s PROMPT=%s\n' \
+    "${GIT_HTTP_LOW_SPEED_LIMIT-__UNSET__}" \
+    "${GIT_HTTP_LOW_SPEED_TIME-__UNSET__}" \
+    "${GIT_TERMINAL_PROMPT-__UNSET__}" >> "$FAKE_GIT_ENV_LOG"
+fi
+count=0
+if [ -f "$FAKE_GIT_COUNT_FILE" ]; then
+  count="$(cat "$FAKE_GIT_COUNT_FILE")"
+fi
+count=$((count + 1))
+printf '%s\n' "$count" > "$FAKE_GIT_COUNT_FILE"
+case "${FAKE_GIT_MODE:-pass}" in
+  pass)
+    exec "$REAL_GIT" "$@"
+    ;;
+  transient_then_ok)
+    if [ "$count" -eq 1 ]; then
+      printf 'fatal: unable to access: Operation too slow. Less than 1000 bytes/sec transferred the last 30 seconds\n' >&2
+      exit 128
+    elif [ "$count" -eq 2 ]; then
+      printf 'fatal: unable to access '\''https://example.invalid/repo.git/'\'': LibreSSL SSL_connect: SSL_ERROR_SYSCALL in connection to example.invalid:443\n' >&2
+      exit 128
+    fi
+    exec "$REAL_GIT" "$@"
+    ;;
+  perm_auth)
+    printf 'fatal: Authentication failed for https://example.invalid/repo.git/\n' >&2
+    exit 128
+    ;;
+  non_transient_url)
+    printf 'fatal: unable to update url base from redirection: https://example.invalid/rustls-openssl-gnutls-schannel-timeout.git/\n' >&2
+    exit 128
+    ;;
+  perm_cert)
+    printf 'fatal: unable to access '\''https://example.invalid/repo.git/'\'': SSL certificate problem: self-signed certificate\n' >&2
+    exit 128
+    ;;
+  shallow_rejected)
+    for arg in "$@"; do
+      if [ "$arg" = "--depth=1" ]; then
+        printf 'fatal: shallow fetch is not allowed\n' >&2
+        exit 128
+      fi
+    done
+    exec "$REAL_GIT" "$@"
+    ;;
+  transient_always)
+    printf 'fatal: unable to access: Operation too slow. Less than 1000 bytes/sec transferred the last 30 seconds\n' >&2
+    exit 128
+    ;;
+  *)
+    exec "$REAL_GIT" "$@"
+    ;;
+esac
+FAKEGIT
+chmod +x "$S7/fakebin/git"
+
+write_pkg "$S7/lib_repo" a 'pub fn get() -> Int {
+  42
+}'
+git -C "$S7/lib_repo" init -q
+git -C "$S7/lib_repo" config user.name "pion-test"
+git -C "$S7/lib_repo" config user.email "pion-test@example.com"
+git -C "$S7/lib_repo" add .
+git -C "$S7/lib_repo" commit -q -m "init lib"
+S7_REV="$(git -C "$S7/lib_repo" rev-parse HEAD)"
+
+# 7a. Default GIT_HTTP_LOW_SPEED_* env injection (LIMIT=1000, TIME=30, PROMPT=0).
+write_app "$S7/app_default" "a = { git = \"file://$S7/lib_repo\", rev = \"$S7_REV\" }"
+out="$(
+  unset GIT_HTTP_LOW_SPEED_LIMIT GIT_HTTP_LOW_SPEED_TIME
+  export PION_CACHE_DIR="$S7/cas_default"
+  export PION_GIT_RETRY_BACKOFF_MS=0
+  export REAL_GIT="$REAL_GIT"
+  export FAKE_GIT_MODE=pass
+  export FAKE_GIT_COUNT_FILE="$S7/count_default"
+  export FAKE_GIT_ENV_LOG="$S7/env_default"
+  export PATH="$S7/fakebin:$PATH"
+  cd "$S7/app_default" && "$PIONC" check --json
+)" || fail "git_resilience_default: pionc check failed: $out"
+printf '%s' "$out" | grep -q '"ok":true' || fail "git_resilience_default: not ok: $out"
+grep -q '^LIMIT=1000 TIME=30 PROMPT=0$' "$S7/env_default" ||
+  fail "git_resilience_default: unexpected env log: $(cat "$S7/env_default")"
+echo "  [git_resilience] default low-speed env injection: OK"
+
+# 7b. Caller override passthrough (LIMIT=4096, TIME=0 preserved verbatim).
+write_app "$S7/app_override" "a = { git = \"file://$S7/lib_repo\", rev = \"$S7_REV\" }"
+out="$(
+  export GIT_HTTP_LOW_SPEED_LIMIT=4096
+  export GIT_HTTP_LOW_SPEED_TIME=0
+  export PION_CACHE_DIR="$S7/cas_override"
+  export PION_GIT_RETRY_BACKOFF_MS=0
+  export REAL_GIT="$REAL_GIT"
+  export FAKE_GIT_MODE=pass
+  export FAKE_GIT_COUNT_FILE="$S7/count_override"
+  export FAKE_GIT_ENV_LOG="$S7/env_override"
+  export PATH="$S7/fakebin:$PATH"
+  cd "$S7/app_override" && "$PIONC" check --json
+)" || fail "git_resilience_override: pionc check failed: $out"
+printf '%s' "$out" | grep -q '"ok":true' || fail "git_resilience_override: not ok: $out"
+grep -q '^LIMIT=4096 TIME=0 PROMPT=0$' "$S7/env_override" ||
+  fail "git_resilience_override: unexpected env log: $(cat "$S7/env_override")"
+echo "  [git_resilience] explicit override passthrough: OK"
+
+# 7c. Transient network errors (Operation too slow, HTTP 502) auto-retry and succeed on attempt 3.
+write_app "$S7/app_retry_ok" "a = { git = \"file://$S7/lib_repo\", rev = \"$S7_REV\" }"
+out="$(
+  unset GIT_HTTP_LOW_SPEED_LIMIT GIT_HTTP_LOW_SPEED_TIME
+  export PION_CACHE_DIR="$S7/cas_retry_ok"
+  export PION_GIT_RETRY_BACKOFF_MS=0
+  export REAL_GIT="$REAL_GIT"
+  export FAKE_GIT_MODE=transient_then_ok
+  export FAKE_GIT_COUNT_FILE="$S7/count_retry_ok"
+  export PATH="$S7/fakebin:$PATH"
+  cd "$S7/app_retry_ok" && "$PIONC" check --json
+)" || fail "git_resilience_retry_ok: pionc check failed: $out"
+printf '%s' "$out" | grep -q '"ok":true' || fail "git_resilience_retry_ok: not ok: $out"
+cnt="$(cat "$S7/count_retry_ok")"
+[ "$cnt" = "3" ] || fail "git_resilience_retry_ok: expected fetch count 3, got '$cnt'"
+echo "  [git_resilience] transient retry recovery (3 attempts): OK"
+
+# 7d. Permanent auth error fails fast with zero retries (count == 1).
+write_app "$S7/app_perm" "a = { git = \"file://$S7/lib_repo\", rev = \"$S7_REV\" }"
+set +e
+err="$(
+  unset GIT_HTTP_LOW_SPEED_LIMIT GIT_HTTP_LOW_SPEED_TIME
+  export PION_CACHE_DIR="$S7/cas_perm"
+  export PION_GIT_RETRY_BACKOFF_MS=0
+  export REAL_GIT="$REAL_GIT"
+  export FAKE_GIT_MODE=perm_auth
+  export FAKE_GIT_COUNT_FILE="$S7/count_perm"
+  export PATH="$S7/fakebin:$PATH"
+  cd "$S7/app_perm" && "$PIONC" check 2>&1
+)"
+rc=$?
+set -e
+[ "$rc" -ne 0 ] || fail "git_resilience_perm: expected failure, got rc=0: $err"
+cnt="$(cat "$S7/count_perm")"
+[ "$cnt" = "1" ] || fail "git_resilience_perm: expected fetch count 1 (no retry), got '$cnt'"
+echo "  [git_resilience] permanent error zero-retry fast-fail (1 attempt): OK"
+
+# 7d2. Non-transient error whose URL contains vendor/timeout substrings
+#      ("rustls-openssl-gnutls-schannel-timeout") must not be misclassified as
+#      transient (short rev skips shallow -> 1 fetch).
+S7_SHORT_REV="$(printf '%s' "$S7_REV" | cut -c1-12)"
+write_app "$S7/app_url_substr" "a = { git = \"file://$S7/lib_repo\", rev = \"$S7_SHORT_REV\" }"
+set +e
+err="$(
+  unset GIT_HTTP_LOW_SPEED_LIMIT GIT_HTTP_LOW_SPEED_TIME
+  export PION_CACHE_DIR="$S7/cas_url_substr"
+  export PION_GIT_RETRY_BACKOFF_MS=0
+  export REAL_GIT="$REAL_GIT"
+  export FAKE_GIT_MODE=non_transient_url
+  export FAKE_GIT_COUNT_FILE="$S7/count_url_substr"
+  export PATH="$S7/fakebin:$PATH"
+  cd "$S7/app_url_substr" && "$PIONC" check 2>&1
+)"
+rc=$?
+set -e
+[ "$rc" -ne 0 ] || fail "git_resilience_url_substr: expected failure, got rc=0: $err"
+cnt="$(cat "$S7/count_url_substr")"
+[ "$cnt" = "1" ] || fail "git_resilience_url_substr: expected fetch count 1 (no false transient match), got '$cnt'"
+echo "  [git_resilience] vendor/timeout URL not misclassified as transient (1 attempt): OK"
+
+# 7d3. Permanent TLS certificate error fails fast with zero retries (count == 1).
+write_app "$S7/app_perm_cert" "a = { git = \"file://$S7/lib_repo\", rev = \"$S7_SHORT_REV\" }"
+set +e
+err="$(
+  unset GIT_HTTP_LOW_SPEED_LIMIT GIT_HTTP_LOW_SPEED_TIME
+  export PION_CACHE_DIR="$S7/cas_perm_cert"
+  export PION_GIT_RETRY_BACKOFF_MS=0
+  export REAL_GIT="$REAL_GIT"
+  export FAKE_GIT_MODE=perm_cert
+  export FAKE_GIT_COUNT_FILE="$S7/count_perm_cert"
+  export PATH="$S7/fakebin:$PATH"
+  cd "$S7/app_perm_cert" && "$PIONC" check 2>&1
+)"
+rc=$?
+set -e
+[ "$rc" -ne 0 ] || fail "git_resilience_perm_cert: expected failure, got rc=0: $err"
+cnt="$(cat "$S7/count_perm_cert")"
+[ "$cnt" = "1" ] || fail "git_resilience_perm_cert: expected fetch count 1 (no cert retry), got '$cnt'"
+echo "  [git_resilience] permanent cert error zero-retry fast-fail (1 attempt): OK"
+
+# 7d4. Server rejecting shallow fetch ("shallow fetch is not allowed") must not
+#      be misclassified as fatal and must still fall back to full-history fetch.
+write_app "$S7/app_shallow_fb" "a = { git = \"file://$S7/lib_repo\", rev = \"$S7_REV\" }"
+out="$(
+  unset GIT_HTTP_LOW_SPEED_LIMIT GIT_HTTP_LOW_SPEED_TIME
+  export PION_CACHE_DIR="$S7/cas_shallow_fb"
+  export PION_GIT_RETRY_BACKOFF_MS=0
+  export REAL_GIT="$REAL_GIT"
+  export FAKE_GIT_MODE=shallow_rejected
+  export FAKE_GIT_COUNT_FILE="$S7/count_shallow_fb"
+  export PATH="$S7/fakebin:$PATH"
+  cd "$S7/app_shallow_fb" && "$PIONC" check --json
+)" || fail "git_resilience_shallow_fb: pionc check failed: $out"
+printf '%s' "$out" | grep -q '"ok":true' || fail "git_resilience_shallow_fb: not ok: $out"
+cnt="$(cat "$S7/count_shallow_fb")"
+[ "$cnt" = "2" ] || fail "git_resilience_shallow_fb: expected fetch count 2 (shallow + full fallback), got '$cnt'"
+echo "  [git_resilience] shallow-rejected falls back to full fetch (2 attempts): OK"
+
+# 7e. Persistent transient error stops at exactly 3 attempts (no full-fetch avalanche).
+write_app "$S7/app_exhaust" "a = { git = \"file://$S7/lib_repo\", rev = \"$S7_REV\" }"
+set +e
+err="$(
+  unset GIT_HTTP_LOW_SPEED_LIMIT GIT_HTTP_LOW_SPEED_TIME
+  export PION_CACHE_DIR="$S7/cas_exhaust"
+  export PION_GIT_RETRY_BACKOFF_MS=0
+  export REAL_GIT="$REAL_GIT"
+  export FAKE_GIT_MODE=transient_always
+  export FAKE_GIT_COUNT_FILE="$S7/count_exhaust"
+  export PATH="$S7/fakebin:$PATH"
+  cd "$S7/app_exhaust" && "$PIONC" check 2>&1
+)"
+rc=$?
+set -e
+[ "$rc" -ne 0 ] || fail "git_resilience_exhaust: expected failure, got rc=0: $err"
+cnt="$(cat "$S7/count_exhaust")"
+[ "$cnt" = "3" ] || fail "git_resilience_exhaust: expected fetch count 3 (no fallback avalanche), got '$cnt'"
+echo "  [git_resilience] transient exhaustion capped at 3 attempts: OK"
+
 echo "p32d_external_ws_dep: ALL PASSED (nested, sibling, single, orphan x2, git, symlinked member, check --server reload)"
