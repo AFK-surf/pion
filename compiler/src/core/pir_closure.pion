@@ -237,54 +237,132 @@ fn pir_var_noescape_in_block(
   match blk.tail { Some(te) => !l_expr_mentions(te, v); None => true }
 }
 
-fn pir_add_noescape_cand(g : QbeGen, lg : LG, finfo : FnInfo, fn_keys : Array[String], fn_defs : Array[LFnDef], masks : Map[String, Int64]) -> Unit {
-  let fd = finfo.decl
-  let item = if fd.receiver_type.length() > 0 { fd.receiver_type + "::" + fd.name } else { fd.name }
-  let key = "fn:" + l_gq(g.tc.pkg_name, item)
-  if !pir_same_file_allowed(g, g.tc.pkg_name, item) {
-    match g.unit_fn_effects.get(item) {
-      Some(eff) => {
-        let m = sig_filter_feff_clo_mask(finfo, eff.clo_noescape_mask)
-        if m != 0L { masks.set(key, m); lg.pir_noescape_cache.set(key, m) }
-      }
-      None => ()
-    }
-    return
+///|
+fn pir_args_have_closure(args : Array[LArg]) -> Bool {
+  let mut i = 0
+  while i < args.length() && i < 62 {
+    if args[i] is AVal(LClosure(_, _, _, _, _, _)) { return true }
+    i = i + 1
   }
-  if !tc_pir_checked_fn_contains(g.tc, fd.span) { return }
-  let lfn_opt = if fd.type_params.length() > 0 { pir_lower_fn_subst(lg, g.tc, fd, finfo, Map([]), key) } else { pir_lower_fn_cached(lg, g.tc, fd, finfo, key) }
-  match lfn_opt {
-    Some(lfn) => {
-      let mut init_mask : Int64 = 0L
-      let mut pi = 0
-      while pi < lfn.params.length() && pi < 62 {
-        if !lfn.params[pi].is_mut && pir_ty_is_fn(lfn.params[pi].ty) { init_mask = init_mask | (1L << pi.to_int64()) }
-        pi = pi + 1
+  false
+}
+
+///|
+/// Mirror the mask-dependent cases of pir_var_noescape_in_block. A closure
+/// argument can capture a watched variable and forward it again in its body.
+fn pir_collect_clo_dep_callees(
+  blk : LBlock, watch : Map[String, Bool], out : Array[String], seen : Map[String, Bool],
+) -> Unit {
+  let work : Array[LBlock] = [blk]
+  let mut i = 0
+  while i < work.length() {
+    let cur = work[i]
+    i = i + 1
+    for stmt in cur.stmts {
+      match stmt {
+        LSLet(_, _, LClosure(_, _, _, cb, _, _)) => work.push(cb)
+        LSCall(_, _, callee, args, _, _, _) => {
+          let mut needs_mask = false
+          let mut ai = 0
+          while ai < args.length() {
+            match args[ai] {
+              AVal(LClosure(_, _, _, cb, _, _)) => {
+                work.push(cb)
+                if ai < 62 { needs_mask = true }
+              }
+              AVal(LVar(vn, _)) if ai < 62 && watch.contains(vn) => needs_mask = true
+              _ => ()
+            }
+            ai = ai + 1
+          }
+          match callee {
+            CItem(ckey, _, dicts) if needs_mask && dicts.length() == 0 &&
+              starts_with_str(ckey, "fn:") && !seen.contains(ckey) => {
+              seen.set(ckey, true)
+              out.push(ckey)
+            }
+            _ => ()
+          }
+        }
+        LSIf(_, tb, eb, _, _) => { work.push(tb); work.push(eb) }
+        LSMatch(_, _, arms, _, _) => { for arm in arms { work.push(arm.body) } }
+        LSLoop(body) => work.push(body)
+        _ => ()
       }
-      if init_mask != 0L { fn_keys.push(key); fn_defs.push(lfn); masks.set(key, init_mask) }
     }
-    None => ()
   }
 }
 
 ///|
-/// Lazily computes a sound greatest-fixed-point non-escaping parameter bitmask
-/// for all PIR-eligible functions in the current package that accept at least
-/// one `TFn` parameter. Converges in <= 4 linear passes (`< 1 ms` per pkg).
-fn pir_ensure_noescape_cache(g : QbeGen, lg : LG) -> Unit {
-  if lg.pir_noescape_ready { return }
-  lg.pir_noescape_ready = true
+/// Solve only the dependencies reachable from this call. Keep the original
+/// CItem key (including the package of a method) throughout. Publish recursive
+/// results together after convergence, including negative answers.
+fn pir_get_noescape_mask(g : QbeGen, lg : LG, callee_key : String) -> Int64 {
+  if !starts_with_str(callee_key, "fn:") { return 0L }
+  match lg.pir_noescape_cache.get(callee_key) { Some(m) => return m; None => () }
   let fn_keys : Array[String] = []
   let fn_defs : Array[LFnDef] = []
   let masks : Map[String, Int64] = Map([])
-  for pair in sig_xpkg_clo_noescape_masks(g.tc) {
-    masks.set(pair.0, pair.1)
-    lg.pir_noescape_cache.set(pair.0, pair.1)
+  let queue = [callee_key]
+  let queued : Map[String, Bool] = Map([(callee_key, true)])
+  let mut qi = 0
+  while qi < queue.length() {
+    let key = queue[qi]
+    qi = qi + 1
+    match lg.pir_noescape_cache.get(key) {
+      Some(m) => { masks.set(key, m); continue }
+      None => ()
+    }
+    let (cpkg, item, ctc, finfo) = match pir_lookup_citem_fn(g, lg, key) {
+      Some(found) => found
+      None => { lg.pir_noescape_cache.set(key, 0L); continue }
+    }
+    let fd = finfo.decl
+    let m = if cpkg != g.tc.pkg_name {
+      sig_xpkg_clo_noescape_mask(ctc, item, finfo)
+    } else if fd.type_bounds.length() != 0 || !fn_has_fn_param(finfo) {
+      0L
+    } else if !pir_same_file_allowed(g, cpkg, item) {
+      match g.unit_fn_effects.get(item) {
+        Some(eff) => sig_filter_feff_clo_mask(finfo, eff.clo_noescape_mask)
+        None => 0L
+      }
+    } else if !tc_pir_checked_fn_contains(g.tc, fd.span) {
+      0L
+    } else {
+      let lowered = if fd.type_params.length() > 0 {
+        pir_lower_fn_subst(lg, g.tc, fd, finfo, Map([]), key)
+      } else {
+        pir_lower_fn_cached(lg, g.tc, fd, finfo, key)
+      }
+      match lowered {
+        Some(lfn) => {
+          let watch : Map[String, Bool] = Map([])
+          let mut init_mask = 0L
+          let mut pi = 0
+          while pi < lfn.params.length() && pi < 62 {
+            let param = lfn.params[pi]
+            if !param.is_mut && pir_ty_is_fn(param.ty) {
+              init_mask = init_mask | (1L << pi.to_int64())
+              watch.set(param.name, true)
+            }
+            pi = pi + 1
+          }
+          if init_mask != 0L {
+            fn_keys.push(key)
+            fn_defs.push(lfn)
+            masks.set(key, init_mask)
+            pir_collect_clo_dep_callees(lfn.body, watch, queue, queued)
+            continue
+          }
+        }
+        None => ()
+      }
+      0L
+    }
+    lg.pir_noescape_cache.set(key, m)
+    masks.set(key, m)
   }
-  for finfo in g.tc.fn_param_cands {
-    pir_add_noescape_cand(g, lg, finfo, fn_keys, fn_defs, masks)
-  }
-  if fn_keys.length() == 0 { return }
   let empty_local : Map[String, Int64] = Map([])
   let mut changed = true
   while changed {
@@ -307,18 +385,9 @@ fn pir_ensure_noescape_cache(g : QbeGen, lg : LG) -> Unit {
       i = i + 1
     }
   }
-  let mut i = 0
-  while i < fn_keys.length() {
-    let k = fn_keys[i]
-    let m = masks.get(k).unwrap_or(0L)
-    if m != 0L { lg.pir_noescape_cache.set(k, m) }
-    i = i + 1
+  for k in fn_keys {
+    lg.pir_noescape_cache.set(k, masks.get(k).unwrap_or(0L))
   }
-}
-
-///|
-fn pir_get_noescape_mask(g : QbeGen, lg : LG, callee_key : String) -> Int64 {
-  pir_ensure_noescape_cache(g, lg)
   lg.pir_noescape_cache.get(callee_key).unwrap_or(0L)
 }
 
@@ -365,7 +434,19 @@ fn pir_collect_noescape_local_clos(
   while ci < cands.length() { cand_set.set(cands[ci].0, true); ci = ci + 1 }
   let def_counts : Map[String, Int] = Map([])
   pir_count_defs_block(blk, def_counts, cand_set, true)
-  pir_ensure_noescape_cache(g, lg)
+  // Local masks depend on both passing a closure by name and forwarding
+  // its function parameters from inside the closure.
+  let warm_watch : Map[String, Bool] = Map([])
+  for c0 in cands {
+    warm_watch.set(c0.0, true)
+    for param in c0.1 {
+      if pir_ty_is_fn(param.1) { warm_watch.set(param.0, true) }
+    }
+  }
+  let warm_keys : Array[String] = []
+  let warm_seen : Map[String, Bool] = Map([])
+  pir_collect_clo_dep_callees(blk, warm_watch, warm_keys, warm_seen)
+  for wk in warm_keys { let _ = pir_get_noescape_mask(g, lg, wk) }
   let local_masks : Map[String, Int64] = Map([])
   let unique_idxs : Array[Int] = []
   let mut i = 0
