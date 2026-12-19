@@ -24835,3 +24835,102 @@ test "package slices own disjoint functions and a single set of constants" {
     i = i + 1
   }
 }
+
+///|
+test "pir noescape named package method keeps a captured closure on the stack" {
+  let src =
+    #|pub struct Box { n : Int }
+    #|pub fn Box::apply(self : Box, f : (Int) -> Int) -> Int {
+    #|  let mut i = self.n
+    #|  while i > 0 { i = f(i) }
+    #|  i
+    #|}
+    #|pub fn caller(b : Box, step : Int) -> Int { b.apply(fn(x) { x - step }) }
+  let cr = check_source_files_full("p_named_clo_method", ["box.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let g = qbe_new(cr.tc, true, false)
+  let lg = pir_lg_new(cr.tc, true)
+  assert_eq(pir_get_noescape_mask(g, lg, "fn:p_named_clo_method::Box::apply"), 2L)
+  let ssa = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "").ssa
+  let body = pf_fn_body(ssa, "$pion_fn_caller")
+  assert_true(body.contains("storel 844450699935745,") && !body.contains("$pion_alloc"), body)
+}
+
+///|
+test "pir noescape lowers only reachable functions and solves recursive cycles" {
+  let src =
+    #|fn unused_hof(f : () -> Int) -> Int { f() }
+    #|fn used_hof(f : () -> Int) -> Int { f() }
+    #|fn ping(n : Int, f : () -> Int) -> Int { if n == 0 { f() } else { pong(n - 1, f) } }
+    #|fn pong(n : Int, f : () -> Int) -> Int { ping(n, f) }
+    #|fn leak_ping(n : Int, f : () -> Int) -> () -> Int { leak_pong(n, f) }
+    #|fn leak_pong(n : Int, f : () -> Int) -> () -> Int { if n == 0 { f } else { leak_ping(n - 1, f) } }
+    #|fn nested(f : () -> Int) -> Int { used_hof(fn() { ping(2, f) }) }
+  let cr = check_source_files_full("dep", ["dep.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let g = qbe_new(cr.tc, true, false)
+  let lg = pir_lg_new(cr.tc, true)
+  assert_eq(pir_get_noescape_mask(g, lg, "fn:dep::used_hof"), 1L)
+  assert_true(lg.pir_fn_cache.contains("fn:dep::used_hof"), "missing root")
+  assert_true(!lg.pir_fn_cache.contains("fn:dep::unused_hof"), "unrelated function lowered")
+  assert_true(!lg.pir_fn_cache.contains("fn:dep::ping"), "cycle lowered too early")
+  assert_eq(pir_get_noescape_mask(g, lg, "fn:dep::nested"), 1L)
+  assert_eq(lg.pir_noescape_cache.get("fn:dep::ping").unwrap_or(-1L), 2L)
+  assert_eq(lg.pir_noescape_cache.get("fn:dep::pong").unwrap_or(-1L), 2L)
+  assert_eq(pir_get_noescape_mask(g, lg, "fn:dep::leak_ping"), 0L)
+  assert_eq(lg.pir_noescape_cache.get("fn:dep::leak_ping").unwrap_or(-1L), 0L)
+  assert_eq(lg.pir_noescape_cache.get("fn:dep::leak_pong").unwrap_or(-1L), 0L)
+}
+
+///|
+test "pir noescape local closure and its forwarded parameter warm independent callees" {
+  let src =
+    #|fn apply(f : () -> Int) -> Int { f() }
+    #|fn forward(f : () -> Int) -> Int { f() }
+    #|fn caller(n : Int) -> Int {
+    #|  let lc = fn() { n }
+    #|  let wrap = fn(cb : () -> Int) -> Int { forward(cb) }
+    #|  apply(lc) + wrap(lc)
+    #|}
+  let cr = check_source_files_full("local", ["local.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let g = qbe_new(cr.tc, true, false)
+  let lg = pir_lg_new(cr.tc, true)
+  let key = "fn:local::caller"
+  match pir_lookup_citem_fn(g, lg, key) {
+    Some((_, _, tc, fi)) =>
+      match pir_lower_fn_cached(lg, tc, fi.decl, fi, key) {
+        Some(lfn) => {
+          let masks = pir_collect_noescape_local_clos(g, lg, lfn.body, Map([]), [])
+          assert_eq(masks.get("lc").unwrap_or(0L) & PIR_CLO_SELF_NOESC, PIR_CLO_SELF_NOESC)
+          assert_eq(masks.get("wrap").unwrap_or(0L) & 1L, 1L)
+        }
+        None => assert_true(false, "caller lowering failed")
+      }
+    None => assert_true(false, "caller missing")
+  }
+}
+
+///|
+test "pir noescape imported function and method agree for live and stub packages" {
+  let src =
+    #|pub struct Box { n : Int }
+    #|pub fn apply(f : (Int) -> Int) -> Int { f(1) }
+    #|pub fn Box::apply(self : Box, f : (Int) -> Int) -> Int { f(self.n) }
+  let lib = check_source_files_with_imports("lib", ["lib.pion"], [src], [], true)
+  assert_true(lib.diagnostics.length() == 0, check_result_to_json(lib.diagnostics))
+  let stub = emit_pion_stub_ex_tc(lib.pkg, lib.tc, "", "")
+  let parsed = check_source_files_with_imports("lib", ["lib.pionstub"], [stub], [], true)
+  assert_true(parsed.diagnostics.length() == 0, check_result_to_json(parsed.diagnostics))
+  // Stub emission installs its summaries on lib.tc. Check live lookup on a fresh package.
+  let live = check_source_files_with_imports("lib", ["lib.pion"], [src], [], true)
+  assert_true(live.diagnostics.length() == 0, check_result_to_json(live.diagnostics))
+  for tc in [live.tc, parsed.tc] {
+    let app = check_source_files_with_imports("app", ["app.pion"], ["import \"lib\"\n"], [imported_pkg_new("lib", tc)], false)
+    assert_true(app.diagnostics.length() == 0, check_result_to_json(app.diagnostics))
+    let g = qbe_new(app.tc, true, false)
+    let lg = pir_lg_new(app.tc, true)
+    assert_eq(pir_get_noescape_mask(g, lg, "fn:lib::apply"), 1L)
+    assert_eq(pir_get_noescape_mask(g, lg, "fn:lib::Box::apply"), 2L)
+  }
+}
