@@ -785,6 +785,187 @@ fn drv_git(world : World, args : Array[String]) -> Result[String, String] {
 }
 
 ///|
+/// Classifies a `git` error message as a fatal remote failure where neither
+/// retrying nor falling back from shallow fetch to full-history fetch can
+/// succeed (auth/permission denial, missing repository, disallowed protocol).
+fn drv_git_is_fatal_remote_err(err : String) -> Bool {
+  let lo = drv_ascii_lower(err)
+  lo.contains("authentication failed") ||
+  lo.contains("could not read username") ||
+  lo.contains("could not read password") ||
+  lo.contains("terminal prompts disabled") ||
+  lo.contains("permission denied") ||
+  lo.contains("access denied") ||
+  lo.contains("http 401") ||
+  lo.contains("http 403") ||
+  lo.contains("http 404") ||
+  lo.contains("returned error: 401") ||
+  lo.contains("returned error: 403") ||
+  lo.contains("returned error: 404") ||
+  lo.contains("returned error: 407") ||
+  lo.contains("401 unauthorized") ||
+  lo.contains("403 forbidden") ||
+  lo.contains("404 not found") ||
+  lo.contains("repository not found") ||
+  lo.contains("does not appear to be a git repository") ||
+  (lo.contains("transport '") && lo.contains("not allowed")) ||
+  (lo.contains("protocol '") && (lo.contains("not allowed") || lo.contains("not supported")))
+}
+
+///|
+/// Classifies a `git` error message as a transient network/transport failure
+/// safe to retry. Permanent errors (auth, permissions, missing repos/refs/
+/// objects, disallowed protocols, TLS certificate verification failures) are
+/// rejected first so they fail fast.
+fn drv_git_is_transient_net_err(err : String) -> Bool {
+  if drv_git_is_fatal_remote_err(err) {
+    return false
+  }
+  let lo = drv_ascii_lower(err)
+  if lo.contains("not found") ||
+    lo.contains("couldn't find remote ref") ||
+    lo.contains("no such remote ref") ||
+    lo.contains("not our ref") ||
+    lo.contains("bad object") ||
+    lo.contains("invalid refspec") ||
+    lo.contains("ssl certificate problem") ||
+    lo.contains("certificate verify failed") ||
+    lo.contains("sec_e_untrusted_root") ||
+    lo.contains("sec_e_cert_expired") ||
+    lo.contains("self-signed certificate") ||
+    lo.contains("self signed certificate") {
+    return false
+  }
+  lo.contains("operation too slow") ||
+  lo.contains("low speed") ||
+  lo.contains("timed out") ||
+  lo.contains("read timeout") ||
+  lo.contains("write timeout") ||
+  lo.contains("connect timeout") ||
+  lo.contains("request timeout") ||
+  lo.contains("gateway timeout") ||
+  lo.contains("operation timeout") ||
+  lo.contains("connection reset") ||
+  lo.contains("connection refused") ||
+  lo.contains("connection closed") ||
+  lo.contains("connection aborted") ||
+  lo.contains("broken pipe") ||
+  lo.contains("early eof") ||
+  lo.contains("unexpected disconnect") ||
+  lo.contains("the remote end hung up unexpectedly") ||
+  lo.contains("rpc failed") ||
+  lo.contains("could not resolve host") ||
+  lo.contains("temporary failure in name resolution") ||
+  lo.contains("failed to connect") ||
+  lo.contains("network is unreachable") ||
+  lo.contains("no route to host") ||
+  lo.contains("recv failure") ||
+  lo.contains("send failure") ||
+  lo.contains("empty reply from server") ||
+  lo.contains("transfer closed with") ||
+  lo.contains("http/2 stream") ||
+  lo.contains("http2 framing layer") ||
+  lo.contains("ssl_connect") ||
+  lo.contains("ssl_read") ||
+  lo.contains("ssl_error_syscall") ||
+  lo.contains("ssl connect error") ||
+  lo.contains("gnutls recv") ||
+  lo.contains("gnutls_handshake") ||
+  lo.contains("schannel: failed to receive") ||
+  lo.contains("tls connection") ||
+  lo.contains("tls handshake") ||
+  lo.contains("tls alert") ||
+  lo.contains("http 500") ||
+  lo.contains("http 502") ||
+  lo.contains("http 503") ||
+  lo.contains("http 504") ||
+  lo.contains("http code 502") ||
+  lo.contains("http code 503") ||
+  lo.contains("http code 504") ||
+  lo.contains("returned error: 500") ||
+  lo.contains("returned error: 502") ||
+  lo.contains("returned error: 503") ||
+  lo.contains("returned error: 504") ||
+  lo.contains("returned error: 429") ||
+  lo.contains("http 429")
+}
+
+///|
+/// Base backoff in milliseconds for `drv_git_remote` retries (default 1000 ms;
+/// `PION_GIT_RETRY_BACKOFF_MS` in `0..=5000` overrides it, e.g. `0` in tests).
+fn drv_git_retry_base_ms(world : World) -> Int {
+  let raw = drv_trim_ws(drv_env_str(world, "PION_GIT_RETRY_BACKOFF_MS"))
+  if raw.length() == 0 {
+    return 1000
+  }
+  let parsed = drv_parse_nonneg_int64(raw, -1L)
+  if parsed >= 0L && parsed <= 5000L {
+    parsed.to_int()
+  } else {
+    1000
+  }
+}
+
+///|
+/// Runs a remote `git` command (`fetch`, `ls-remote`, etc.) with bounded retry
+/// (up to 2 retries = 3 attempts, 1000 ms / 2000 ms backoff by default) on
+/// transient network failures.
+fn drv_git_remote(world : World, args : Array[String]) -> Result[String, String] {
+  let base_ms = drv_git_retry_base_ms(world)
+  let mut attempt = 0
+  while true {
+    match drv_git(world, args) {
+      Ok(out) => return Ok(out)
+      Err(e) => {
+        if attempt >= 2 || !drv_git_is_transient_net_err(e) {
+          return Err(e)
+        }
+        let delay_ms = base_ms * (attempt + 1)
+        if delay_ms > 0 {
+          let capped = if delay_ms > 5000 { 5000 } else { delay_ms }
+          sleep_ms(world, capped)
+        }
+        attempt = attempt + 1
+      }
+    }
+  }
+  Err("git remote command failed")
+}
+
+///|
+/// Like `drv_git_remote`, but clears any partial `dest_dir` left behind by a
+/// failed `git clone` before retrying so `git clone` never hits a spurious
+/// "destination path already exists" error.
+fn drv_git_remote_clone(
+  world : World,
+  args : Array[String],
+  dest_dir : String,
+) -> Result[String, String] {
+  let base_ms = drv_git_retry_base_ms(world)
+  let mut attempt = 0
+  while true {
+    if attempt > 0 {
+      drv_rm_rf(world, dest_dir)
+    }
+    match drv_git(world, args) {
+      Ok(out) => return Ok(out)
+      Err(e) => {
+        if attempt >= 2 || !drv_git_is_transient_net_err(e) {
+          return Err(e)
+        }
+        let delay_ms = base_ms * (attempt + 1)
+        if delay_ms > 0 {
+          let capped = if delay_ms > 5000 { 5000 } else { delay_ms }
+          sleep_ms(world, capped)
+        }
+        attempt = attempt + 1
+      }
+    }
+  }
+  Err("git clone failed")
+}
+
+///|
 /// Runs `git <args>` with `GIT_INDEX_FILE` isolated to `index_file` (never
 /// mutating a bare repo's index or inheriting an outer `GIT_INDEX_FILE`).
 fn drv_git_with_index(
@@ -807,12 +988,6 @@ fn drv_git_err_mark() -> String {
   sb.write_string("PION_GIT_STDERR")
   sb.write_char(rs.unsafe_to_char())
   sb.to_string()
-}
-
-fn drv_setenv_checked(name : String, value : String) -> Bool {
-  let n = name
-  let v = value
-  c_cli_setenv(drv_cpath(n), drv_cpath(v)) == 0
 }
 
 ///|
@@ -868,27 +1043,15 @@ fn drv_find_in_abs_path(world : World, bin_name : String) -> String {
 }
 
 ///|
-fn drv_restore_env(name : String, prev : Option[String]) -> Unit {
-  match prev {
-    Some(v) =>
-      if v.length() > 0 {
-        drv_setenv(name, v)
-      } else {
-        drv_unsetenv(name)
-      }
-    None => drv_unsetenv(name)
-  }
-}
-
-///|
 /// Runs `git <args>` like `drv_git` but returns stdout byte for byte (no
 /// trimming; NUL bytes kept). git's stderr never reaches the terminal raw: on
 /// POSIX it is captured and, on failure, appended to the error with every
 /// control character neutralized (`drv_term_safe`); on Windows `git.exe` is
 /// resolved strictly from absolute `PATH` entries (never CWD and never via MSYS
-/// `env.exe`, which otherwise globs `<rev>^{commit}` into `<rev>^commit`) with
-/// `GIT_TERMINAL_PROMPT=0`, `GIT_ALLOW_PROTOCOL=file:http:https:ssh`, and
-/// `MSYS=noglob` checked and restored immediately afterward.
+/// `env.exe`, which otherwise globs `<rev>^{commit}` into `<rev>^commit`) and
+/// executed with an isolated child environment block (`drv_exec_env` mode 5,
+/// capturing raw stdout and the stderr tail without mutating this process's
+/// global environment).
 fn drv_git_raw(world : World, args : Array[String]) -> Result[String, String] {
   drv_git_raw_ex(world, args, "")
 }
@@ -905,25 +1068,16 @@ fn drv_git_raw_ex(
     if git_exe.length() == 0 {
       return Err("git.exe not found in absolute PATH entries")
     }
-    let prev_prompt = env_get(world, "GIT_TERMINAL_PROMPT")
-    let prev_proto = env_get(world, "GIT_ALLOW_PROTOCOL")
     let prev_msys = env_get(world, "MSYS")
-    let has_idx = index_file.length() > 0
-    let prev_idx = if has_idx { env_get(world, "GIT_INDEX_FILE") } else { None }
-    // `--literal-pathspecs` conflicts with an inherited glob / icase mode
-    // (git exits 128): run git with literal pathspecs only.
-    let prev_lit = env_get(world, "GIT_LITERAL_PATHSPECS")
-    let prev_glob = env_get(world, "GIT_GLOB_PATHSPECS")
-    let prev_noglob = env_get(world, "GIT_NOGLOB_PATHSPECS")
-    let prev_icase = env_get(world, "GIT_ICASE_PATHSPECS")
-    drv_unsetenv("GIT_GLOB_PATHSPECS")
-    drv_unsetenv("GIT_NOGLOB_PATHSPECS")
-    drv_unsetenv("GIT_ICASE_PATHSPECS")
-    let restore_ps = fn() -> Unit {
-      drv_restore_env("GIT_LITERAL_PATHSPECS", prev_lit)
-      drv_restore_env("GIT_GLOB_PATHSPECS", prev_glob)
-      drv_restore_env("GIT_NOGLOB_PATHSPECS", prev_noglob)
-      drv_restore_env("GIT_ICASE_PATHSPECS", prev_icase)
+    let prev_low_lim = env_get(world, "GIT_HTTP_LOW_SPEED_LIMIT")
+    let prev_low_time = env_get(world, "GIT_HTTP_LOW_SPEED_TIME")
+    let set_low_lim = match prev_low_lim {
+      Some(v) => v.length() == 0
+      None => true
+    }
+    let set_low_time = match prev_low_time {
+      Some(v) => v.length() == 0
+      None => true
     }
     let msys_target = match prev_msys {
       Some(v) =>
@@ -936,19 +1090,26 @@ fn drv_git_raw_ex(
         }
       None => "noglob"
     }
-    if !drv_setenv_checked("GIT_TERMINAL_PROMPT", "0") ||
-      !drv_setenv_checked("GIT_ALLOW_PROTOCOL", "file:http:https:ssh") ||
-      !drv_setenv_checked("MSYS", msys_target) ||
-      !drv_setenv_checked("GIT_LITERAL_PATHSPECS", "1") ||
-      (has_idx && !drv_setenv_checked("GIT_INDEX_FILE", index_file)) {
-      restore_ps()
-      drv_restore_env("GIT_TERMINAL_PROMPT", prev_prompt)
-      drv_restore_env("GIT_ALLOW_PROTOCOL", prev_proto)
-      drv_restore_env("MSYS", prev_msys)
-      if has_idx {
-        drv_restore_env("GIT_INDEX_FILE", prev_idx)
-      }
-      return Err("failed to configure git child environment on Windows")
+    // `--literal-pathspecs` conflicts with an inherited glob / icase mode
+    // (git exits 128): unset them in the child environment block without
+    // mutating this process's global environment.
+    let env_edits : Array[String] = [
+      "GIT_GLOB_PATHSPECS",
+      "GIT_NOGLOB_PATHSPECS",
+      "GIT_ICASE_PATHSPECS",
+      "GIT_LITERAL_PATHSPECS=1",
+      "GIT_TERMINAL_PROMPT=0",
+      "GIT_ALLOW_PROTOCOL=file:http:https:ssh",
+      "MSYS=" + msys_target,
+    ]
+    if set_low_lim {
+      env_edits.push("GIT_HTTP_LOW_SPEED_LIMIT=1000")
+    }
+    if set_low_time {
+      env_edits.push("GIT_HTTP_LOW_SPEED_TIME=30")
+    }
+    if index_file.length() > 0 {
+      env_edits.push("GIT_INDEX_FILE=" + index_file)
     }
     let argv : Array[String] = [git_exe, "--literal-pathspecs"]
     let mut i = 0
@@ -956,18 +1117,14 @@ fn drv_git_raw_ex(
       argv.push(args[i])
       i = i + 1
     }
-    let res = match proc_exec_capture_bytes(world, argv) {
-      Ok(b) => Ok(b.to_string())
-      Err(e) => Err(e)
+    let (code, raw) = drv_exec_env(argv, drv_nul_blob(env_edits), 5)
+    let (out, err_tail) = drv_split_err_tail(raw)
+    if code == 0 {
+      Ok(out)
+    } else {
+      let suffix = if err_tail.length() > 0 { drv_git_err_mark() + err_tail } else { "" }
+      Err("exit " + code.to_string() + ": " + out + suffix)
     }
-    restore_ps()
-    drv_restore_env("GIT_TERMINAL_PROMPT", prev_prompt)
-    drv_restore_env("GIT_ALLOW_PROTOCOL", prev_proto)
-    drv_restore_env("MSYS", prev_msys)
-    if has_idx {
-      drv_restore_env("GIT_INDEX_FILE", prev_idx)
-    }
-    res
   } else {
     let has_idx = index_file.length() > 0
     let script = if has_idx {
@@ -1042,7 +1199,9 @@ fn drv_git_sh_run(
     "sh",
     "-c",
     "unset GIT_GLOB_PATHSPECS GIT_NOGLOB_PATHSPECS GIT_ICASE_PATHSPECS; " +
-    "export GIT_LITERAL_PATHSPECS=1 GIT_TERMINAL_PROMPT=0 GIT_ALLOW_PROTOCOL=file:http:https:ssh; " +
+    "export GIT_LITERAL_PATHSPECS=1 GIT_TERMINAL_PROMPT=0 GIT_ALLOW_PROTOCOL=file:http:https:ssh " +
+    "GIT_HTTP_LOW_SPEED_LIMIT=\"${GIT_HTTP_LOW_SPEED_LIMIT:-1000}\" " +
+    "GIT_HTTP_LOW_SPEED_TIME=\"${GIT_HTTP_LOW_SPEED_TIME:-30}\"; " +
     "{ e=$( { " +
     script +
     "\n} 2>&1 1>&3 3>&- ); } 3>&1; rc=$?; " +
@@ -4408,7 +4567,7 @@ fn drv_git_fetch_full_into(
 ) -> Result[Unit, String] {
   let is_shallow = fs_exists(world, target + "/shallow")
   if is_shallow {
-    match drv_git(world, [
+    match drv_git_remote(world, [
       "--git-dir",
       target,
       "fetch",
@@ -4422,10 +4581,13 @@ fn drv_git_fetch_full_into(
       "+refs/tags/*:refs/tags/*",
     ]) {
       Ok(_) => return Ok(())
-      Err(_) => ()
+      Err(e) =>
+        if drv_git_is_transient_net_err(e) || drv_git_is_fatal_remote_err(e) {
+          return Err("git fetch " + url + " failed: " + e)
+        }
     }
   }
-  match drv_git(world, [
+  match drv_git_remote(world, [
     "--git-dir",
     target,
     "fetch",
@@ -4448,7 +4610,7 @@ fn drv_git_sync_remote_head(
   target : String,
   url : String,
   shallow : Bool,
-) -> Bool {
+) -> Result[Bool, String] {
   let argv : Array[String] = ["--git-dir", target, "fetch", "--quiet", "--no-tags"]
   if shallow {
     argv.push("--depth=1")
@@ -4456,19 +4618,24 @@ fn drv_git_sync_remote_head(
   argv.push("--")
   argv.push(url)
   argv.push("HEAD")
-  match drv_git(world, argv) {
-    Err(_) => false
+  match drv_git_remote(world, argv) {
+    Err(e) =>
+      if drv_git_is_transient_net_err(e) || drv_git_is_fatal_remote_err(e) {
+        Err(e)
+      } else {
+        Ok(false)
+      }
     Ok(_) =>
       match drv_git(world, ["--git-dir", target, "rev-parse", "--verify", "--quiet", "FETCH_HEAD^0"]) {
-        Err(_) => false
+        Err(_) => Ok(false)
         Ok(sha) =>
           if lock_is_hex_oid(sha) {
             match drv_git(world, ["--git-dir", target, "update-ref", "--no-deref", "HEAD", sha]) {
-              Ok(_) => true
-              Err(_) => false
+              Ok(_) => Ok(true)
+              Err(_) => Ok(false)
             }
           } else {
-            false
+            Ok(false)
           }
       }
   }
@@ -4586,12 +4753,20 @@ fn drv_git_fetch_locked_revs(
     bi = bi + 1
   }
   let start = clock_monotonic_us()
-  let mut ok = match drv_git(world, argv) {
+  let mut ok = match drv_git_remote(world, argv) {
     Ok(_) => drv_git_has_commit(world, target, want_rev)
-    Err(_) => false
+    Err(e) => {
+      if drv_git_is_transient_net_err(e) || drv_git_is_fatal_remote_err(e) {
+        if is_tmp {
+          drv_rm_rf(world, target)
+        }
+        return Err(drv_git_dep_error(world, ctx, dep, want_rev, "fetch", drv_git_fetch_ms(start), "git fetch " + url + " failed: " + e))
+      }
+      false
+    }
   }
   if !ok && batch.length() > 1 {
-    ok = match drv_git(world, [
+    ok = match drv_git_remote(world, [
       "--git-dir",
       target,
       "fetch",
@@ -4603,7 +4778,15 @@ fn drv_git_fetch_locked_revs(
       "+" + want_rev + ":refs/pion/keep/" + want_rev,
     ]) {
       Ok(_) => drv_git_has_commit(world, target, want_rev)
-      Err(_) => false
+      Err(e) => {
+        if drv_git_is_transient_net_err(e) || drv_git_is_fatal_remote_err(e) {
+          if is_tmp {
+            drv_rm_rf(world, target)
+          }
+          return Err(drv_git_dep_error(world, ctx, dep, want_rev, "fetch", drv_git_fetch_ms(start), "git fetch " + url + " failed: " + e))
+        }
+        false
+      }
     }
   }
   if !ok && !ctx.fetched.contains(repo) {
@@ -4665,7 +4848,7 @@ fn drv_git_fetch_unlocked_dep(
   let mut shallow_sha = ""
   if dep.tag.length() > 0 {
     let refspec = "+refs/tags/" + dep.tag + ":refs/tags/" + dep.tag
-    match drv_git(world, ["--git-dir", target, "fetch", "--quiet", "--no-tags", "--depth=1", "--", url, refspec]) {
+    match drv_git_remote(world, ["--git-dir", target, "fetch", "--quiet", "--no-tags", "--depth=1", "--", url, refspec]) {
       Ok(_) =>
         match drv_git_resolve_rev(world, target, dep) {
           Ok(sha) => {
@@ -4674,11 +4857,17 @@ fn drv_git_fetch_unlocked_dep(
           }
           Err(_) => ()
         }
-      Err(_) => ()
+      Err(e) =>
+        if drv_git_is_transient_net_err(e) || drv_git_is_fatal_remote_err(e) {
+          if is_tmp {
+            drv_rm_rf(world, target)
+          }
+          return Err(drv_git_dep_error(world, ctx, dep, "", "fetch", drv_git_fetch_ms(start), "git fetch " + url + " failed: " + e))
+        }
     }
   } else if dep.branch.length() > 0 {
     let refspec = "+refs/heads/" + dep.branch + ":refs/heads/" + dep.branch
-    match drv_git(world, ["--git-dir", target, "fetch", "--quiet", "--no-tags", "--depth=1", "--", url, refspec]) {
+    match drv_git_remote(world, ["--git-dir", target, "fetch", "--quiet", "--no-tags", "--depth=1", "--", url, refspec]) {
       Ok(_) =>
         match drv_git_resolve_rev(world, target, dep) {
           Ok(sha) => {
@@ -4687,12 +4876,18 @@ fn drv_git_fetch_unlocked_dep(
           }
           Err(_) => ()
         }
-      Err(_) => ()
+      Err(e) =>
+        if drv_git_is_transient_net_err(e) || drv_git_is_fatal_remote_err(e) {
+          if is_tmp {
+            drv_rm_rf(world, target)
+          }
+          return Err(drv_git_dep_error(world, ctx, dep, "", "fetch", drv_git_fetch_ms(start), "git fetch " + url + " failed: " + e))
+        }
     }
   } else if dep.rev.length() > 0 {
     if lock_is_hex_oid(dep.rev) {
       let refspec = "+" + dep.rev + ":refs/pion/keep/" + dep.rev
-      match drv_git(world, ["--git-dir", target, "fetch", "--quiet", "--no-tags", "--depth=1", "--", url, refspec]) {
+      match drv_git_remote(world, ["--git-dir", target, "fetch", "--quiet", "--no-tags", "--depth=1", "--", url, refspec]) {
         Ok(_) =>
           match drv_git_resolve_rev(world, target, dep) {
             Ok(sha) => {
@@ -4701,11 +4896,25 @@ fn drv_git_fetch_unlocked_dep(
             }
             Err(_) => ()
           }
-        Err(_) => ()
+        Err(e) =>
+          if drv_git_is_transient_net_err(e) || drv_git_is_fatal_remote_err(e) {
+            if is_tmp {
+              drv_rm_rf(world, target)
+            }
+            return Err(drv_git_dep_error(world, ctx, dep, "", "fetch", drv_git_fetch_ms(start), "git fetch " + url + " failed: " + e))
+          }
       }
     }
   } else {
-    shallow_ok = drv_git_sync_remote_head(world, target, url, true)
+    match drv_git_sync_remote_head(world, target, url, true) {
+      Ok(v) => shallow_ok = v
+      Err(e) => {
+        if is_tmp {
+          drv_rm_rf(world, target)
+        }
+        return Err(drv_git_dep_error(world, ctx, dep, "", "fetch", drv_git_fetch_ms(start), "git fetch " + url + " failed: " + e))
+      }
+    }
   }
   if shallow_ok {
     match drv_git_commit_target_repo(world, target, repo, is_tmp) {
