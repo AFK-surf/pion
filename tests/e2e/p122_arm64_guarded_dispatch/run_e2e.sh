@@ -110,23 +110,29 @@ if not jt_m:
     raise SystemExit('FAIL: p122 no Ljt label in guarded')
 open(f'{out}/mut_e.s', 'w').write(text[:s] + body[:jt_m.start()] + jt_m.group(0) + 'Ljt999999:\n' + body[jt_m.end():] + text[e:])
 PYEOF
-rejects() { # $1 label, $2 text the report must contain, then the checker arguments
-  label=$1
-  want=$2
-  shift 2
-  if python3 -E "$DIR/check_sites.py" "$@" > "$TMP_DIR/mut.out" 2>&1; then
-    fail "checker accepts mutation $label"
-  fi
-  grep -q '^FAIL: p122 ' "$TMP_DIR/mut.out" && grep -qF "$want" "$TMP_DIR/mut.out" || {
-    cat "$TMP_DIR/mut.out" >&2
-    fail "mutation $label: rejected for another reason"
-  }
-}
-rejects dropped-br "guarded has 4 indirect branches, want 5" "$F/expect.txt" arm64_apple "$TMP_DIR/mut_a.s"
-rejects missing "function guarded_rev not found" "$F/expect.txt" arm64_apple "$TMP_DIR/mut_b.s"
-rejects obj-br "guarded has 4 br words, text has 5" "$F/expect.txt" arm64_apple "$TMP_DIR/d_arm64_apple.s" "$TMP_DIR/mut_c.o"
-rejects other-target "guarded has 5 indirect branches, want 1" "$F/expect.txt" rv64 "$TMP_DIR/mut_d.s"
-rejects dup-jtbl "guarded has 2 jump tables, want 1" "$F/expect.txt" arm64_apple "$TMP_DIR/mut_e.s"
+python3 -EB - "$DIR" "$F/expect.txt" "$TMP_DIR" <<'PYEOF'
+import sys
+directory, expect_path, tmp = sys.argv[1:4]
+sys.path.insert(0, directory)
+from check_sites import check
+
+cases = [
+    ("dropped-br", "guarded has 4 indirect branches, want 5", (expect_path, "arm64_apple", f"{tmp}/mut_a.s")),
+    ("missing", "function guarded_rev not found", (expect_path, "arm64_apple", f"{tmp}/mut_b.s")),
+    ("obj-br", "guarded has 4 br words, text has 5", (expect_path, "arm64_apple", f"{tmp}/d_arm64_apple.s", f"{tmp}/mut_c.o")),
+    ("other-target", "guarded has 5 indirect branches, want 1", (expect_path, "rv64", f"{tmp}/mut_d.s")),
+    ("dup-jtbl", "guarded has 2 jump tables, want 1", (expect_path, "arm64_apple", f"{tmp}/mut_e.s")),
+]
+for label, want, args in cases:
+    try:
+        check(*args)
+    except SystemExit as exc:
+        msg = str(exc)
+        if not msg.startswith("FAIL: p122 ") or want not in msg:
+            raise SystemExit(f"FAIL: p122 mutation {label}: rejected for another reason: {msg}")
+        continue
+    raise SystemExit(f"FAIL: p122 checker accepts mutation {label}")
+PYEOF
 echo "p122 site checker rejects 5 mutations"
 
 # Sanitized QBE objects (2 and 5); reuse prebuilt $PION_QBE_SAN_DIR when available.
@@ -169,7 +175,7 @@ srcs = [s for s in srcs if s != "main.c"]
 jobs = min(os.cpu_count() or 1, 8)
 def build(s):
     o = os.path.join(obj_dir, s.replace("/", "_") + ".o")
-    r = subprocess.run([cc, "-std=c99", "-O1", "-g", "-w", "-fno-omit-frame-pointer",
+    r = subprocess.run([cc, "-std=c99", "-O0", "-g", "-w", "-fno-omit-frame-pointer",
                         "-I", out_dir, "-I", qbe_dir, "-c", os.path.join(qbe_dir, s), "-o", o])
     if r.returncode != 0:
         raise SystemExit(1)
@@ -184,7 +190,7 @@ PYEOF
   fi
 fi
 qbe_with() { # $1 main.c source, $2 output binary
-  "$Q_CC" -std=c99 -O1 -g -w $SAN -fno-omit-frame-pointer -I "$Q_INC_DIR" -I "$ROOT_DIR/vendor/qbe" -c "$1" -o "$2.o"
+  "$Q_CC" -std=c99 -O0 -g -w $SAN -fno-omit-frame-pointer -I "$Q_INC_DIR" -I "$ROOT_DIR/vendor/qbe" -c "$1" -o "$2.o"
   binary=$2
   set --
   for o in "$Q_OBJ_DIR"/*.o; do
