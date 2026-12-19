@@ -83,3 +83,148 @@ test "CAS manifest batch pins peers and cleans failed and skipped files" (w : Wo
   }
   drv_rm_rf(w, d)
 }
+
+///|
+test "drv_format_chunk_meta matches drv_write_chunk_meta_at" (w : World) {
+  let d = cas_batch_test_dir(w)
+  let _ = fs_mkdir_p(w, d + "/obj")
+  let ck = sha256_hex("chunk-key-fixture")
+  let sha = sha256_hex("chunk-obj-fixture")
+  if drv_format_chunk_meta("bad-key", 128L, sha) is Some(_) {
+    panic("invalid chunk key must be rejected")
+  }
+  if drv_format_chunk_meta(ck, 63L, sha) is Some(_) {
+    panic("undersized object must be rejected")
+  }
+  if drv_format_chunk_meta(ck, 128L, "not-a-sha") is Some(_) {
+    panic("invalid sha must be rejected")
+  }
+  let formatted = match drv_format_chunk_meta(ck, 128L, sha) {
+    Some(s) => s
+    None => panic("valid chunk meta must format")
+  }
+  let cmeta_path = drv_chunk_meta_path(d, ck)
+  if !drv_write_chunk_meta_at(w, cmeta_path, ck, 128L, sha) {
+    panic("drv_write_chunk_meta_at failed")
+  }
+  match fs_read(w, cmeta_path) {
+    Ok(written) =>
+      if written != formatted {
+        panic("drv_write_chunk_meta_at output diverged from drv_format_chunk_meta")
+      }
+    Err(e) => panic("failed to read cmeta: " + e)
+  }
+  match drv_read_chunk_meta(w, d, ck) {
+    Some((sz, h)) =>
+      if sz != 128L || h != sha {
+        panic("drv_read_chunk_meta returned wrong values")
+      }
+    None => panic("drv_read_chunk_meta failed to verify written cmeta")
+  }
+  drv_rm_rf(w, d)
+}
+
+///|
+test "drv_link_objects_with_bg propagates bg_post errors and link errors" (w : World) {
+  if c_cli_is_windows() != 0 {
+    return
+  }
+  let true_bin = if fs_exists(w, "/bin/true") {
+    "/bin/true"
+  } else if fs_exists(w, "/usr/bin/true") {
+    "/usr/bin/true"
+  } else {
+    return
+  }
+  let d = cas_batch_test_dir(w)
+  let ok_tools = AppleTools::{
+    ok: true,
+    clang_bin: "",
+    ld_bin: true_bin,
+    sdk_path: d,
+    macos_ver: "15.0",
+  }
+  let opts = drv_link_opts_empty()
+  let ran_ok : Array[Bool] = [false]
+  match
+    drv_link_objects_with_bg(
+      w,
+      "arm64_apple",
+      ok_tools,
+      "15.0",
+      "",
+      [],
+      "",
+      opts,
+      "",
+      d + "/out-ok",
+      true,
+      bg_post=Some(fn() -> Result[Unit, String] {
+        ran_ok[0] = true
+        Ok(())
+      }),
+    )
+  {
+    Ok(_) =>
+      if !ran_ok[0] {
+        panic("bg_post did not run on Ok path")
+      }
+    Err(e) => panic("unexpected error on Ok path: " + e)
+  }
+  match
+    drv_link_objects_with_bg(
+      w,
+      "arm64_apple",
+      ok_tools,
+      "15.0",
+      "",
+      [],
+      "",
+      opts,
+      "",
+      d + "/out-bg-err",
+      true,
+      bg_post=Some(fn() -> Result[Unit, String] { Err("bg post sentinel") }),
+    )
+  {
+    Ok(_) => panic("bg_post error must propagate when link succeeds")
+    Err(e) =>
+      if e != "bg post sentinel" {
+        panic("unexpected bg_post error: " + e)
+      }
+  }
+  let bad_tools = AppleTools::{
+    ok: true,
+    clang_bin: "",
+    ld_bin: d + "/no-such-linker",
+    sdk_path: d,
+    macos_ver: "15.0",
+  }
+  let ran_err : Array[Bool] = [false]
+  match
+    drv_link_objects_with_bg(
+      w,
+      "arm64_apple",
+      bad_tools,
+      "15.0",
+      "",
+      [],
+      "",
+      opts,
+      "",
+      d + "/out-link-err",
+      true,
+      bg_post=Some(fn() -> Result[Unit, String] {
+        ran_err[0] = true
+        Err("bg post sentinel")
+      }),
+    )
+  {
+    Ok(_) => panic("link error must fail drv_link_objects_with_bg")
+    Err(e) =>
+      if !ran_err[0] || e == "bg post sentinel" {
+        panic("link error must take precedence after bg_post joins: " + e)
+      }
+  }
+  drv_rm_rf(w, d)
+}

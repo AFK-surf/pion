@@ -4519,7 +4519,9 @@ fn drv_publish_tmp(world : World, tmp : String, dst : String, shared : Bool) -> 
 fn drv_remove_files(world : World, paths : Array[String], start : Int) -> Unit {
   let mut j = start
   while j < paths.length() {
-    let _ = fs_remove(world, paths[j])
+    if paths[j].length() > 0 {
+      let _ = fs_remove(world, paths[j])
+    }
     j = j + 1
   }
 }
@@ -4558,6 +4560,24 @@ fn drv_chunk_meta_path(cache_dir : String, chunk_key : String) -> String {
 }
 
 ///|
+/// Formats `cmeta-v1\t<chunk_key>\t<bytes>\t<sha256>\t<checksum>\n` for a
+/// freshly compiled QBE `.o`, or `None` when any field fails validation.
+fn drv_format_chunk_meta(
+  chunk_key : String,
+  size : Int64,
+  sha : String,
+) -> Option[String] {
+  if !drv_is_cas_hex_key(chunk_key) ||
+    size < 64L ||
+    sha.length() != 64 ||
+    !drv_is_lower_hex_slice(sha, 0, 64) {
+    return None
+  }
+  let csum = sha256_hex("cmeta-v1|" + chunk_key + "|" + size.to_string() + "|" + sha)
+  Some("cmeta-v1\t" + chunk_key + "\t" + size.to_string() + "\t" + sha + "\t" + csum + "\n")
+}
+
+///|
 /// Atomically writes `cmeta-v1\t<chunk_key>\t<bytes>\t<sha256>\t<checksum>\n` at
 /// `cmeta_path`, binding the freshly compiled QBE `.o` size and SHA-256 to
 /// `chunk_key`.
@@ -4568,15 +4588,10 @@ fn drv_write_chunk_meta_at(
   size : Int64,
   sha : String,
 ) -> Bool {
-  if !drv_is_cas_hex_key(chunk_key) ||
-    size < 64L ||
-    sha.length() != 64 ||
-    !drv_is_lower_hex_slice(sha, 0, 64) {
-    return false
+  match drv_format_chunk_meta(chunk_key, size, sha) {
+    Some(line) => drv_write_cas_text_atomic(world, cmeta_path, line)
+    None => false
   }
-  let csum = sha256_hex("cmeta-v1|" + chunk_key + "|" + size.to_string() + "|" + sha)
-  let line = "cmeta-v1\t" + chunk_key + "\t" + size.to_string() + "\t" + sha + "\t" + csum + "\n"
-  drv_write_cas_text_atomic(world, cmeta_path, line)
 }
 
 ///|
@@ -4724,6 +4739,7 @@ fn drv_publish_unit_objs_pinned(
   priv_objs_out~ : Option[Map[String, String]] = None,
   pre_sizes~ : Option[Array[Int64]] = None,
   pre_shas~ : Option[Array[String]] = None,
+  pre_cmetas~ : Option[Array[String]] = None,
 ) -> Result[Bool, String] {
   let n = tmps.length()
   if n == 0 {
@@ -4737,7 +4753,12 @@ fn drv_publish_unit_objs_pinned(
     Some(a) => if a.length() == n { a } else { [] }
     None => []
   }
+  let pre_cm : Array[String] = match pre_cmetas {
+    Some(a) => if a.length() == n { a } else { [] }
+    None => []
+  }
   let use_pre = pre_sz.length() == n && pre_sh.length() == n
+  let use_pre_cm = pre_cm.length() == n
   let sizes : Array[Int64] = []
   let shas : Array[String] = []
   let mut j = 0
@@ -4755,10 +4776,16 @@ fn drv_publish_unit_objs_pinned(
           v
         } else {
           drv_remove_files(world, tmps, 0)
+          if use_pre_cm {
+            drv_remove_files(world, pre_cm, 0)
+          }
           return Err("truncated compiled object: " + tmp)
         }
       None => {
         drv_remove_files(world, tmps, 0)
+        if use_pre_cm {
+          drv_remove_files(world, pre_cm, 0)
+        }
         return Err("missing compiled object: " + tmp)
       }
     }
@@ -4766,6 +4793,9 @@ fn drv_publish_unit_objs_pinned(
       Some(h) => h
       None => {
         drv_remove_files(world, tmps, 0)
+        if use_pre_cm {
+          drv_remove_files(world, pre_cm, 0)
+        }
         return Err("failed to hash compiled object: " + tmp)
       }
     }
@@ -4803,6 +4833,9 @@ fn drv_publish_unit_objs_pinned(
   }
 
   if !can_publish {
+    if use_pre_cm {
+      drv_remove_files(world, pre_cm, 0)
+    }
     let p = match pin {
       Some(v) => v
       None => {
@@ -4859,17 +4892,36 @@ fn drv_publish_unit_objs_pinned(
     }
     if !pub_ok {
       drv_remove_files(world, tmps, j + 1)
+      if use_pre_cm {
+        drv_remove_files(world, pre_cm, j)
+      }
       pub_err = "failed to publish CAS object: " + obj
       break
     }
     let ck = drv_cas_obj_key_from_path(obj)
     if ck.length() > 0 {
       let cmeta_path = slice_str(obj, 0, obj.length() - 2) + ".cmeta"
-      if !drv_write_chunk_meta_at(world, cmeta_path, ck, sz, sha) {
+      let pre_c = if use_pre_cm { pre_cm[j] } else { "" }
+      let cmeta_ok = if pre_c.length() > 0 {
+        if fs_rename(world, pre_c, cmeta_path) {
+          true
+        } else {
+          let _ = fs_remove(world, pre_c)
+          drv_write_chunk_meta_at(world, cmeta_path, ck, sz, sha)
+        }
+      } else {
+        drv_write_chunk_meta_at(world, cmeta_path, ck, sz, sha)
+      }
+      if !cmeta_ok {
         drv_remove_files(world, tmps, j + 1)
+        if use_pre_cm {
+          drv_remove_files(world, pre_cm, j + 1)
+        }
         pub_err = "failed to write CAS chunk metadata: " + cmeta_path
         break
       }
+    } else if use_pre_cm && pre_cm[j].length() > 0 {
+      let _ = fs_remove(world, pre_cm[j])
     }
     match sha_memo {
       Some(m) => m.set(obj, sha)

@@ -6035,18 +6035,17 @@ fn drv_macos_resign_adhoc(
   if !fs_exists(world, "/usr/bin/codesign") {
     return Ok(())
   }
-  match
-    proc_exec_capture(world, [
-      "/bin/sh",
-      "-c",
-      "exec /usr/bin/codesign -f -s - -i \"$1\" \"$2\" 2>&1",
-      "_",
-      ident,
-      path,
-    ])
-  {
-    Ok(_) => Ok(())
-    Err(e) => Err("failed to ad-hoc codesign " + path + ": " + e)
+  let (rc, detail) = drv_exec_tool(
+    world,
+    ["/usr/bin/codesign", "-f", "-s", "-", "-i", ident, path],
+    true,
+  )
+  if rc == 0 {
+    Ok(())
+  } else if detail != "" {
+    Err("failed to ad-hoc codesign " + path + ": " + detail)
+  } else {
+    Err("failed to ad-hoc codesign " + path + ": exit status " + rc.to_string())
   }
 }
 
@@ -6210,6 +6209,7 @@ fn drv_try_hit_native_bin(
   cc_ver_cache : Map[String, String],
   file_hash_memo : Map[String, String],
   pin : DrvCasPinSession,
+  bg_post~ : Option[() -> Result[Unit, String]] = None,
 ) -> Option[Result[String, String]] {
   let out_dst = if out_bin_arg != "" {
     drv_linked_exe_path(qbe_target, out_bin_arg)
@@ -6248,6 +6248,17 @@ fn drv_try_hit_native_bin(
     drv_cas_pin_and_verify(world, cache_dir, pin, [bin_cas_key], [cached_bin])
   }
   if drv_is_exec_bin_file(world, cached_bin) && hit_ok {
+    match bg_post {
+      Some(bg_fn) =>
+        match bg_fn() {
+          Err(e) => {
+            drv_cas_pin_close(world, pin)
+            return Some(Err(e))
+          }
+          Ok(_) => ()
+        }
+      None => ()
+    }
     let trace_cas = drv_env_str(world, "PION_CAS_TRACE") == "1" ||
       drv_env_str(world, "PION_TRACE_CAS") == "1"
     if trace_cas {
@@ -6486,6 +6497,132 @@ fn drv_cas_write_osha_batch(
 }
 
 ///|
+fn drv_imm_to_arr(imm : ImmArray[String]) -> Array[String] {
+  let out : Array[String] = []
+  let mut i = 0
+  while i < imm.length() {
+    out.push(imm[i])
+    i = i + 1
+  }
+  out
+}
+
+///|
+/// Runs `drv_link_objects_to`, optionally overlapping it with a parent-thread
+/// `bg_post` callback (CAS post-processing) while a child thread runs the
+/// linker using purely `Send` frozen inputs (`ImmArray[String]`).
+fn drv_link_objects_with_bg(
+  world : World,
+  qbe_target : String,
+  apple_tools : AppleTools,
+  ld_ver : String,
+  sysroot : String,
+  obj_paths : Array[String],
+  rt_lib : String,
+  opts : DrvLinkOpts,
+  fast_ld_flag : String,
+  final_bin : String,
+  quiet : Bool,
+  obj_sha_memo~ : Map[String, String] = Map::new(),
+  bg_post~ : Option[() -> Result[Unit, String]] = None,
+) -> Result[Unit, String] {
+  match bg_post {
+    None =>
+      drv_link_objects_to(
+        world,
+        qbe_target,
+        apple_tools,
+        ld_ver,
+        sysroot,
+        obj_paths,
+        rt_lib,
+        opts,
+        fast_ld_flag,
+        final_bin,
+        quiet,
+        obj_sha_memo=obj_sha_memo,
+      )
+    Some(bg_fn) => {
+      let obj_paths_imm = obj_paths.to_imm()
+      let obj_shas : Array[String] = []
+      let mut i = 0
+      while i < obj_paths.length() {
+        let h = match obj_sha_memo.get(obj_paths[i]) {
+          Some(v) => v
+          None => ""
+        }
+        obj_shas.push(h)
+        i = i + 1
+      }
+      let obj_shas_imm = obj_shas.to_imm()
+      let libs_imm = opts.libs.to_imm()
+      let frameworks_imm = opts.frameworks.to_imm()
+      let search_paths_imm = opts.search_paths.to_imm()
+      let rpaths_imm = opts.rpaths.to_imm()
+      let objects_imm = opts.objects.to_imm()
+      let flags_imm = opts.flags.to_imm()
+      let has_cxx = opts.has_cxx
+      let autolink_unsafe = opts.autolink_unsafe
+      let link_ch : Channel[(Bool, String)] = Channel::new(1)
+      let bg_res : Array[Result[Unit, String]] = [Ok(())]
+      scope(world, fn(s : Scope) -> Unit {
+        spawn(s, fn() -> Unit {
+          let local_objs = drv_imm_to_arr(obj_paths_imm)
+          let local_memo : Map[String, String] = Map::new()
+          let mut mi = 0
+          while mi < local_objs.length() && mi < obj_shas_imm.length() {
+            if obj_shas_imm[mi].length() > 0 {
+              local_memo.set(local_objs[mi], obj_shas_imm[mi])
+            }
+            mi = mi + 1
+          }
+          let local_opts = DrvLinkOpts::{
+            libs: drv_imm_to_arr(libs_imm),
+            frameworks: drv_imm_to_arr(frameworks_imm),
+            search_paths: drv_imm_to_arr(search_paths_imm),
+            rpaths: drv_imm_to_arr(rpaths_imm),
+            objects: drv_imm_to_arr(objects_imm),
+            flags: drv_imm_to_arr(flags_imm),
+            has_cxx: has_cxx,
+            autolink_unsafe: autolink_unsafe,
+          }
+          match
+            drv_link_objects_to(
+              world,
+              qbe_target,
+              apple_tools,
+              ld_ver,
+              sysroot,
+              local_objs,
+              rt_lib,
+              local_opts,
+              fast_ld_flag,
+              final_bin,
+              quiet,
+              obj_sha_memo=local_memo,
+            )
+          {
+            Ok(_) => {
+              let _ = link_ch.send((true, ""))
+            }
+            Err(e) => {
+              let _ = link_ch.send((false, e))
+            }
+          }
+        })
+        bg_res[0] = bg_fn()
+      })
+      link_ch.close()
+      match link_ch.recv() {
+        Some((true, _)) => bg_res[0]
+        Some((false, e)) => Err(e)
+        None => Err("linker worker exited without reporting a result")
+      }
+    }
+  }
+}
+
+///|
 fn drv_link_native_bin_cached(
   world : World,
   cache_dir : String,
@@ -6504,6 +6641,7 @@ fn drv_link_native_bin_cached(
   cc_ver_cache : Map[String, String],
   file_hash_memo : Map[String, String],
   pin : DrvCasPinSession,
+  bg_post~ : Option[() -> Result[Unit, String]] = None,
 ) -> Result[String, String] {
   // Profiling builds keep input keys: their merged `.syms` sidecar lives next
   // to the cached executable and differs whenever a line moves.
@@ -6527,6 +6665,7 @@ fn drv_link_native_bin_cached(
       cc_ver_cache,
       file_hash_memo,
       pin,
+      bg_post=bg_post,
     )
   {
     Some(res) => return res
@@ -6586,7 +6725,7 @@ fn drv_link_native_bin_cached(
       }
       let linked_tmp = stage + "/" + dst_base
       match
-        drv_link_objects_to(
+        drv_link_objects_with_bg(
           world,
           qbe_target,
           apple_tools,
@@ -6599,6 +6738,7 @@ fn drv_link_native_bin_cached(
           linked_tmp,
           false,
           obj_sha_memo=file_hash_memo,
+          bg_post=bg_post,
         )
       {
         Err(e) => {
@@ -6660,7 +6800,7 @@ fn drv_link_native_bin_cached(
     }
     let linked_tmp = stage + "/" + bin_name
     match
-      drv_link_objects_to(
+      drv_link_objects_with_bg(
         world,
         qbe_target,
         apple_tools,
@@ -6673,6 +6813,7 @@ fn drv_link_native_bin_cached(
         linked_tmp,
         false,
         obj_sha_memo=file_hash_memo,
+        bg_post=bg_post,
       )
     {
       Err(e) => {
@@ -6740,6 +6881,17 @@ fn drv_link_native_bin_cached(
     let res = drv_staged_result(pub_res, drv_drop_out_stage(world, stage))
     drv_cas_post_run_evict(world, cache_dir, pin, [])
     return res
+  }
+  match bg_post {
+    Some(bg_fn) =>
+      match bg_fn() {
+        Err(e) => {
+          drv_cas_pin_close(world, pin)
+          return Err(e)
+        }
+        Ok(_) => ()
+      }
+    None => ()
   }
   let uncached_name = "uncached_" + drv_cas_safe_stem(root_pkg) + "_" + bin_key16
   let default_bin = cache_dir + "/bin/" + uncached_name
