@@ -31,83 +31,70 @@ python3 "$HERE/gen_bins.py" "$FIXTURES"
 format_cases() {
 TMP_DIR="$FIXTURES"
 
-# deps_case <expect_rc> <python assertion on d> <args...>
-deps_case() {
-  want_rc="$1"
-  check="$2"
-  shift 2
-  set +e
-  out="$("$PIONC" diag deps --json "$@" 2>/dev/null)"
-  rc=$?
-  set -e
-  [ "$rc" = "$want_rc" ] || fail "diag deps $* -> rc $rc (want $want_rc): $out"
-  printf '%s' "$out" | python3 -c "import json, sys; d = json.load(sys.stdin); assert $check, d" ||
-    fail "diag deps $*: $out"
-}
-
 E="$TMP_DIR/elf_dyn"
-deps_case 0 'd["ok"] and d["format"] == "elf64" and d["machine"] == "x86_64" and d["interp"] == "/lib64/ld-linux-x86-64.so.2" and d["needed"] == ["libc.so.6", "libm.so.6"] and d["glibc_max"] == "2.28" and "GLIBC_PRIVATE" in d["glibc_versions"] and not d["static"] and d["violations"] == []' "$E"
-deps_case 0 'd["ok"]' "$E" --max-glibc 2.28 --allow-system
-deps_case 1 'd["code"] == "E_DIAG_DEPS_GATE" and [v["kind"] for v in d["violations"]] == ["glibc_too_new"] and d["violations"][0]["subject"] == "GLIBC_2.28"' "$E" --max-glibc 2.27
-deps_case 0 'd["ok"]' "$E" --max-glibc 2.28.0
-deps_case 1 '[(v["kind"], v["subject"]) for v in d["violations"]] == [("not_allowed", "libm.so.6")]' "$E" --allow libc.so.6
-deps_case 0 'd["ok"]' "$E" --allow 'libc.so.*,libm.so.?'
-deps_case 1 '[v["kind"] for v in d["violations"]] == ["not_static"]' "$E" --static
-deps_case 0 'd["ok"] and d["static"] and d["machine"] == "aarch64" and d["needed"] == [] and d["interp"] is None' "$TMP_DIR/elf_static" --static --allow-system --max-glibc 2.17
-for p in pe_x64.exe:x86_64 pe_arm64.exe:arm64; do
-  f="${p%%:*}"
-  m="${p#*:}"
-  deps_case 0 "d['format'] == 'pe32+' and d['machine'] == '$m' and d['needed'] == ['KERNEL32.dll', 'WS2_32.dll', 'USER32.dll']" "$TMP_DIR/$f" --allow-system
-  deps_case 1 "[(v['kind'], v['subject']) for v in d['violations']] == [('not_allowed', 'WS2_32.dll'), ('not_allowed', 'USER32.dll')]" "$TMP_DIR/$f" --allow kernel32.DLL
-  deps_case 1 "[v['kind'] for v in d['violations']] == ['not_static']" "$TMP_DIR/$f" --static
-done
-deps_case 0 'd["format"] == "macho64" and d["machine"] == "arm64" and d["needed"] == ["/usr/lib/libSystem.B.dylib", "/usr/lib/libfoo.1.dylib"]' "$TMP_DIR/macho"
-deps_case 1 '[(v["kind"], v["subject"]) for v in d["violations"]] == [("not_allowed", "/usr/lib/libfoo.1.dylib")]' "$TMP_DIR/macho" --allow-system
-deps_case 0 'd["ok"]' "$TMP_DIR/macho" --allow-system --allow libfoo.1.dylib
+python3 - "$PIONC" "$TMP_DIR" <<'PYEOF' || fail "diag deps format/gate cases"
+import json, os, subprocess, sys
+
+pionc, tmp = sys.argv[1], sys.argv[2]
+E = os.path.join(tmp, "elf_dyn")
+
+def deps_case(want_rc, check, *args):
+    r = subprocess.run([pionc, "diag", "deps", "--json", *args], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+    if r.returncode != want_rc:
+        raise SystemExit(f"diag deps {' '.join(args)} -> rc {r.returncode} (want {want_rc}): {r.stdout}")
+    d = json.loads(r.stdout)
+    if not check(d):
+        raise SystemExit(f"diag deps {' '.join(args)}: {r.stdout}")
+
+V = lambda d: [(v["kind"], v["subject"]) for v in d["violations"]]
+deps_case(0, lambda d: d["ok"] and d["format"] == "elf64" and d["machine"] == "x86_64" and d["interp"] == "/lib64/ld-linux-x86-64.so.2" and d["needed"] == ["libc.so.6", "libm.so.6"] and d["glibc_max"] == "2.28" and "GLIBC_PRIVATE" in d["glibc_versions"] and not d["static"] and d["violations"] == [], E)
+deps_case(0, lambda d: d["ok"], E, "--max-glibc", "2.28", "--allow-system")
+deps_case(1, lambda d: d["code"] == "E_DIAG_DEPS_GATE" and [v["kind"] for v in d["violations"]] == ["glibc_too_new"] and d["violations"][0]["subject"] == "GLIBC_2.28", E, "--max-glibc", "2.27")
+deps_case(0, lambda d: d["ok"], E, "--max-glibc", "2.28.0")
+deps_case(1, lambda d: V(d) == [("not_allowed", "libm.so.6")], E, "--allow", "libc.so.6")
+deps_case(0, lambda d: d["ok"], E, "--allow", "libc.so.*,libm.so.?")
+deps_case(1, lambda d: [v["kind"] for v in d["violations"]] == ["not_static"], E, "--static")
+deps_case(0, lambda d: d["ok"] and d["static"] and d["machine"] == "aarch64" and d["needed"] == [] and d["interp"] is None, os.path.join(tmp, "elf_static"), "--static", "--allow-system", "--max-glibc", "2.17")
+for f, m in (("pe_x64.exe", "x86_64"), ("pe_arm64.exe", "arm64")):
+    p = os.path.join(tmp, f)
+    deps_case(0, lambda d, m=m: d["format"] == "pe32+" and d["machine"] == m and d["needed"] == ["KERNEL32.dll", "WS2_32.dll", "USER32.dll"], p, "--allow-system")
+    deps_case(1, lambda d: V(d) == [("not_allowed", "WS2_32.dll"), ("not_allowed", "USER32.dll")], p, "--allow", "kernel32.DLL")
+    deps_case(1, lambda d: [v["kind"] for v in d["violations"]] == ["not_static"], p, "--static")
+macho = os.path.join(tmp, "macho")
+deps_case(0, lambda d: d["format"] == "macho64" and d["machine"] == "arm64" and d["needed"] == ["/usr/lib/libSystem.B.dylib", "/usr/lib/libfoo.1.dylib"], macho)
+deps_case(1, lambda d: V(d) == [("not_allowed", "/usr/lib/libfoo.1.dylib")], macho, "--allow-system")
+deps_case(0, lambda d: d["ok"], macho, "--allow-system", "--allow", "libfoo.1.dylib")
 # kind, sorted glibc versions, minimum OS versions, the --max-macos gate.
-deps_case 0 'd["kind"] == "exe" and d["glibc_versions"] == ["GLIBC_2.3.4", "GLIBC_2.17", "GLIBC_2.28", "GLIBC_PRIVATE"] and d["min_os"] is None' "$E"
-deps_case 1 'd["kind"] == "shared" and not d["static"] and [v["kind"] for v in d["violations"]] == ["not_static"]' "$TMP_DIR/elf_shared" --static
-deps_case 0 'd["kind"] == "pie" and d["platform"] == "macos" and d["min_os"] == "11.0"' "$TMP_DIR/macho_minos11" --max-macos 11.0
-deps_case 1 '[(v["kind"], v["subject"]) for v in d["violations"]] == [("macos_too_new", "minos 11.0")]' "$TMP_DIR/macho_minos11" --max-macos 10.15
-deps_case 0 'd["kind"] == "exe" and d["platform"] == "console" and d["min_os"] == "6.0"' "$TMP_DIR/pe_x64.exe"
-# Every gate where its field cannot be read (SPEC.md §6.1): an unparsable
-# file is E_DIAG_DEPS_FORMAT, a format that does not record the field
-# rejects (`not_applicable`), a recorded-but-missing field rejects as
-# unknown; only a field the format records as empty passes.
-#   gate             ELF                     Mach-O                         PE
-#   --allow(-system) needed (static: [])     dylibs (none: [])              imports (no directory: [])
-#   --max-glibc      GLIBC_* (none: pass)    not_applicable                 not_applicable
-#   --max-macos      not_applicable          macos minos; none / only iOS   not_applicable
-#                                            / Catalyst: minos unknown
-#   --static         static ELF executable   not_static                     not_static
-V='[(v["kind"], v["subject"]) for v in d["violations"]]'
-for g in "--allow x" --allow-system "--max-glibc 2.17" "--max-macos 11.0" --static; do
-  # shellcheck disable=SC2086
-  deps_case 1 'd["code"] == "E_DIAG_DEPS_FORMAT"' "$TMP_DIR/truncated" $g
-done
-deps_case 0 'd["needed"] == [] and d["ok"]' "$TMP_DIR/elf_static" --allow x --allow-system
-deps_case 1 "d['needed'] == ['libc.so.6', 'libm.so.6'] and $V == [('not_allowed', 'libm.so.6')]" "$TMP_DIR/elf_filter" --allow libc.so.6
-deps_case 0 'd["needed"] == [] and d["ok"]' "$TMP_DIR/macho_noversion" --allow x --allow-system
-deps_case 0 'd["needed"] == [] and d["ok"]' "$TMP_DIR/pe_noimports.exe" --allow x --allow-system
-deps_case 0 'd["glibc_versions"] == [] and d["needed"] == ["libc.so.6", "libm.so.6"] and d["ok"]' "$TMP_DIR/elf_noverneed" --max-glibc 2.17
-deps_case 0 'd["ok"]' "$TMP_DIR/elf_static" --max-glibc 2.17
-deps_case 1 "$V == [('not_applicable', '--max-glibc')]" "$TMP_DIR/macho_minos11" --max-glibc 2.17
-deps_case 1 "$V == [('not_applicable', '--max-glibc')]" "$TMP_DIR/pe_x64.exe" --max-glibc 2.17
-deps_case 1 "$V == [('not_applicable', '--max-macos')]" "$E" --max-macos 10.15
-deps_case 1 "$V == [('not_applicable', '--max-macos')]" "$TMP_DIR/pe_x64.exe" --max-macos 10.15
-deps_case 0 'd["platform"] == "macos" and d["min_os"] == "10.13"' "$TMP_DIR/macho_vmin_macos" --max-macos 10.13
-deps_case 1 "$V == [('macos_too_new', 'minos 10.13')]" "$TMP_DIR/macho_vmin_macos" --max-macos 10.12
-# Zippered (macOS + Mac Catalyst): both listed, the macOS one gated.
-deps_case 0 'd["platform"] == "macos" and d["min_os"] == "11.0" and d["platforms"] == [{"platform": "macos", "min_os": "11.0"}, {"platform": "maccatalyst", "min_os": "14.0"}]' "$TMP_DIR/macho_zippered" --max-macos 11.0
-deps_case 1 "$V == [('macos_too_new', 'minos 11.0')]" "$TMP_DIR/macho_zippered" --max-macos 10.15
-for f in macho_catalyst macho_ios macho_noversion macho; do
-  deps_case 1 "$V == [('macos_too_new', 'minos unknown')]" "$TMP_DIR/$f" --max-macos 99.0
-done
-# (subject: the path as pionc prints it, a Windows path under MSYS2)
-deps_case 1 "[v['kind'] for v in d['violations']] == ['not_static'] and d['violations'][0]['subject'].endswith('macho_minos11')" "$TMP_DIR/macho_minos11" --static
-for f in bad_macho_two_macos bad_macho_build_and_min; do
-  deps_case 1 'd["code"] == "E_DIAG_DEPS_FORMAT"' "$TMP_DIR/$f"
-done
+deps_case(0, lambda d: d["kind"] == "exe" and d["glibc_versions"] == ["GLIBC_2.3.4", "GLIBC_2.17", "GLIBC_2.28", "GLIBC_PRIVATE"] and d["min_os"] is None, E)
+deps_case(1, lambda d: d["kind"] == "shared" and not d["static"] and [v["kind"] for v in d["violations"]] == ["not_static"], os.path.join(tmp, "elf_shared"), "--static")
+deps_case(0, lambda d: d["kind"] == "pie" and d["platform"] == "macos" and d["min_os"] == "11.0", os.path.join(tmp, "macho_minos11"), "--max-macos", "11.0")
+deps_case(1, lambda d: V(d) == [("macos_too_new", "minos 11.0")], os.path.join(tmp, "macho_minos11"), "--max-macos", "10.15")
+deps_case(0, lambda d: d["kind"] == "exe" and d["platform"] == "console" and d["min_os"] == "6.0", os.path.join(tmp, "pe_x64.exe"))
+# Every gate where its field cannot be read (SPEC.md §6.1).
+for g in (["--allow", "x"], ["--allow-system"], ["--max-glibc", "2.17"], ["--max-macos", "11.0"], ["--static"]):
+    deps_case(1, lambda d: d["code"] == "E_DIAG_DEPS_FORMAT", os.path.join(tmp, "truncated"), *g)
+deps_case(0, lambda d: d["needed"] == [] and d["ok"], os.path.join(tmp, "elf_static"), "--allow", "x", "--allow-system")
+deps_case(1, lambda d: d["needed"] == ["libc.so.6", "libm.so.6"] and V(d) == [("not_allowed", "libm.so.6")], os.path.join(tmp, "elf_filter"), "--allow", "libc.so.6")
+deps_case(0, lambda d: d["needed"] == [] and d["ok"], os.path.join(tmp, "macho_noversion"), "--allow", "x", "--allow-system")
+deps_case(0, lambda d: d["needed"] == [] and d["ok"], os.path.join(tmp, "pe_noimports.exe"), "--allow", "x", "--allow-system")
+deps_case(0, lambda d: d["glibc_versions"] == [] and d["needed"] == ["libc.so.6", "libm.so.6"] and d["ok"], os.path.join(tmp, "elf_noverneed"), "--max-glibc", "2.17")
+deps_case(0, lambda d: d["ok"], os.path.join(tmp, "elf_static"), "--max-glibc", "2.17")
+deps_case(1, lambda d: V(d) == [("not_applicable", "--max-glibc")], os.path.join(tmp, "macho_minos11"), "--max-glibc", "2.17")
+deps_case(1, lambda d: V(d) == [("not_applicable", "--max-glibc")], os.path.join(tmp, "pe_x64.exe"), "--max-glibc", "2.17")
+deps_case(1, lambda d: V(d) == [("not_applicable", "--max-macos")], E, "--max-macos", "10.15")
+deps_case(1, lambda d: V(d) == [("not_applicable", "--max-macos")], os.path.join(tmp, "pe_x64.exe"), "--max-macos", "10.15")
+deps_case(0, lambda d: d["platform"] == "macos" and d["min_os"] == "10.13", os.path.join(tmp, "macho_vmin_macos"), "--max-macos", "10.13")
+deps_case(1, lambda d: V(d) == [("macos_too_new", "minos 10.13")], os.path.join(tmp, "macho_vmin_macos"), "--max-macos", "10.12")
+deps_case(0, lambda d: d["platform"] == "macos" and d["min_os"] == "11.0" and d["platforms"] == [{"platform": "macos", "min_os": "11.0"}, {"platform": "maccatalyst", "min_os": "14.0"}], os.path.join(tmp, "macho_zippered"), "--max-macos", "11.0")
+deps_case(1, lambda d: V(d) == [("macos_too_new", "minos 11.0")], os.path.join(tmp, "macho_zippered"), "--max-macos", "10.15")
+for f in ("macho_catalyst", "macho_ios", "macho_noversion", "macho"):
+    deps_case(1, lambda d: V(d) == [("macos_too_new", "minos unknown")], os.path.join(tmp, f), "--max-macos", "99.0")
+deps_case(1, lambda d: [v["kind"] for v in d["violations"]] == ["not_static"] and d["violations"][0]["subject"].endswith("macho_minos11"), os.path.join(tmp, "macho_minos11"), "--static")
+for f in ("bad_macho_two_macos", "bad_macho_build_and_min"):
+    deps_case(1, lambda d: d["code"] == "E_DIAG_DEPS_FORMAT", os.path.join(tmp, f))
+# --allow-system compares the whole DT_NEEDED string: a path is not a system library.
+deps_case(1, lambda d: d["violations"] == [{"kind": "not_allowed", "subject": "/tmp/evil/libc.so.6", "detail": "not in --allow / --allow-system"}], os.path.join(tmp, "elf_needed_path"), "--allow-system")
+PYEOF
 set +e
 out="$("$PIONC" diag deps --json "$TMP_DIR/truncated")"
 rc=$?
@@ -137,8 +124,6 @@ for f in bad_pe_opt0.exe bad_pe_opt2.exe bad_pe_sec_eof.exe bad_pe_strtab.exe ba
   set -e
   [ "$RC" = 1 ] && printf '%s' "$OUT" | grep -q '"ok":false' || fail "native-size malformed $f: rc=$RC $OUT"
 done
-# --allow-system compares the whole DT_NEEDED string: a path is not a system library.
-deps_case 1 'd["violations"] == [{"kind": "not_allowed", "subject": "/tmp/evil/libc.so.6", "detail": "not in --allow / --allow-system"}]' "$TMP_DIR/elf_needed_path" --allow-system
 # The size gate only passes executables it can read; --diff needs symbols.
 for args in "--max-bytes 1000 $TMP_DIR/not_a_binary.txt" "--max-bytes 100000 --diff $TMP_DIR/no_such_old $TMP_DIR/elf_static" "--diff $TMP_DIR/no_such_old $TMP_DIR/pe_x64.exe"; do
   set +e

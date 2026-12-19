@@ -669,9 +669,11 @@ if command -v openssl >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; the
 fi
 
 if command -v python3 >/dev/null 2>&1; then
-  # Shards 2/4 and 3/4 are POSIX-only (IS_WIN=0). Launch the heavy workspace
-  # shard (1/4) in Wave 1 alongside WIN_CSTUB_PAR MSVC; shard 0/4 starts in Wave 2.
+  # Shards 2/4 and 3/4 are POSIX-only (IS_WIN=0). Launch both Windows shards
+  # (1/4 normal priority, 0/4 low priority) in Wave 1 so shard 0/4 does not wait
+  # behind the ~55 s foreground std unit tests and tail past bg_task_join_all.
   bg_task p144_1 "tests/e2e/p144_unit_chunk_action_cache/run_e2e.sh [1/4]" env PION_SHARD=1/4 sh "$ROOT_DIR/tests/e2e/p144_unit_chunk_action_cache/run_e2e.sh" "$PIONC"
+  bg_task_low p144_0 "tests/e2e/p144_unit_chunk_action_cache/run_e2e.sh [0/4]" env PION_SHARD=0/4 sh "$ROOT_DIR/tests/e2e/p144_unit_chunk_action_cache/run_e2e.sh" "$PIONC"
 fi
 
 seg_mark "[5/5] start the background steps"
@@ -748,18 +750,14 @@ if report["packages"] != expected or groups != expected:
 run_std_units
 
 seg_mark "[5/5] std unit tests"
-# Launch p144 [0/4] and the pionc CLI checks once the std unit tests are done
-# (WIN_CSTUB_PAR MSVC and p144 [1/4] already started in Wave 1).
-if command -v python3 >/dev/null 2>&1; then
-  bg_task p144_0 "tests/e2e/p144_unit_chunk_action_cache/run_e2e.sh [0/4]" env PION_SHARD=0/4 sh "$ROOT_DIR/tests/e2e/p144_unit_chunk_action_cache/run_e2e.sh" "$PIONC"
-fi
-# Wave 2: overlap the two MinGW cstub suites with the foreground smokes.
-# Keep them serial within one worker on the four-core runner.
+# Wave 2: overlap the two MinGW cstub suites and remaining CLI checks with the
+# foreground smokes (p144 [0/4] and [1/4] already started in Wave 1).
+# Keep the MinGW cstub suites serial within one worker on the four-core runner.
 bg_task cstub "Windows cstub CAS + parallel cstub CAS (MinGW)" \
   sh "$ROOT_DIR/scripts/test-windows-cstub.sh" "$PIONC" "$TMP_DIR/cstub"
 # The other pionc CLI lane (docs + wasm-size started in Wave 0).
 cli_checks cli_cache diag_compile/check.py cas_orphan_gc_and_quota/run_windows_e2e.py cache_pack_ci_and_key/run_e2e.py
-seg_mark "[5/5] start p144 [0/4] + CLI checks"
+seg_mark "[5/5] start cstub + CLI checks"
 P27A_OUT="$("$PIONC" run "$ROOT_DIR/tests/e2e/p27a_ergonomics_bug4.pion" | tr -d '\r')"
 echo "pionc_win run p27a_ergonomics_bug4 -> $P27A_OUT"
 if [ "$P27A_OUT" != "p27a_ergonomics_bug4 ok" ]; then
