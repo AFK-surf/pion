@@ -24543,3 +24543,61 @@ test "E170: Array/FixedArray/ImmArray::contains reject non-Eq element types" {
   let (ok_p, j_p, _) = check_one(good_eq)
   assert_true(ok_p, "derived/manual Eq enum contains should pass: " + j_p)
 }
+
+///|
+test "init: a late default parameter call reactivates an existing callback site" {
+  // The omitted argument forwards f to invoke, whose call is learned only
+  // after trigger runs. Reaching cb in turn enables the read through sink.
+  let rows = "#cdep A||entry\n#cdep B||\n" +
+    "#fdep entry||trigger,$retp:invoke~0,apply@1?0=cb,sink@1?0=read\n" +
+    "#fdep trigger||\n#fcbcall trigger|invoke|0\n#fcallp invoke|g||\n" +
+    "#fcallp apply|f,x||\n#fdef apply|1|x||invoke\n#fdeffwd apply|1|0>invoke>0\n" +
+    "#fdep cb||$retp:sink~0\n#fcbcall cb|sink|0\n#fcallp sink|f||\n" +
+    "#fdep read||\n#fret read|leaf\n#fdep leaf|B|\n"
+  let plan = compute_const_init_plan_from_sigs_full([rows])
+  assert_eq(join_strs(plan.order, ","), "B,A")
+}
+
+///|
+test "init: mutable writes reach callers through self and mutual forwarding" {
+  let rows = "#cdep A||$slot_run\n#cdep B||\n#fdep $slot_run||\n" +
+    "#fdep outer||\n#fdep left||\n#fdep right||\n#fdep install||\n" +
+    "#fmutlink $slot_run|outer|0\n#fmutfwd outer|0|left|0\n" +
+    "#fmutfwd left|0|left|0\n#fmutfwd left|0|right|0\n" +
+    "#fmutfwd right|0|left|0\n#fmutfwd right|0|install|0\n" +
+    "#fmutw install|0|read\n#fdep read|B|\n#fmutw install|1|unused\n#fdep unused|A|\n"
+  let plan = compute_const_init_plan_from_sigs_full([rows])
+  assert_eq(join_strs(plan.order, ","), "B,A")
+}
+
+///|
+test "init: recursive return expansion folds a parameter into all return depths" {
+  // Each return of loop refers two levels ahead. Following the chain eventually
+  // folds the parameter beyond the finite prefix bound, even without calling loop.
+  let rows = "#cdep A||entry\n#cdep B||\n#fdep entry||consume@1?0=maker\n" +
+    "#fcallp consume|f||\n#fret loop|$ret:$ret:loop," +
+    sig_repeat_ret_prefix(7, "$retp:consume~0") + "\n" +
+    "#fdep maker||\n#fret maker|middle\n#fdep middle||\n#fret middle|leaf\n"
+  let plan = compute_const_init_plan_from_sigs_full([rows + "#fdep leaf|B|\n"])
+  assert_eq(join_strs(plan.order, ","), "B,A")
+  let cycle = compute_const_init_plan_from_sigs_full([rows + "#fdep leaf|A|\n"])
+  assert_true(cycle.has_cycle, "the folded callback must retain its back edge")
+}
+
+///|
+test "init: overlapping return subgraphs activate every callback branch" {
+  // The reads require activation of both distinct leaves and the shared one.
+  let rows = "#cdep A||entry\n#cdep B||\n#cdep C||\n#cdep D||\n" +
+    "#fdep entry||use_cb@1?0=left,use_cb@1?0=right,run@3?0=b?1=c?2=d\n" +
+    "#fcallp use_cb|f||\n#fdep use_cb||" + sig_repeat_ret_prefix(64, "$retp:use_cb~0") + "\n" +
+    "#fdep left||\n#fdep right||\n#fret left|shared,l\n#fret right|shared,r\n" +
+    "#fdep shared||\n#fdep l||\n#fdep r||\n#fcallp run|x,y,z||\n" +
+    "#fcbcall l|run|0\n#fcbcall shared|run|1\n#fcbcall r|run|2\n" +
+    "#fdep b|B|\n#fdep c|C|\n#fdep d|D|\n"
+  let plan = compute_const_init_plan_from_sigs_full([rows])
+  assert_eq(join_strs(plan.order, ","), "B,C,D,A")
+  for leaf in ["b", "c", "d"] {
+    let cycle = compute_const_init_plan_from_sigs_full([rows + "#fdep " + leaf + "|A|\n"])
+    assert_true(cycle.has_cycle, "missing callback " + leaf)
+  }
+}
