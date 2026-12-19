@@ -57,6 +57,8 @@ MAX_PIR_QBE_LOC = 10000           # Single-file pir_qbe.pion ceiling
 MAX_QBE_LOC = 25000               # Shared ABI/drop/vtable/driver qbe.pion ceiling, summed over QBE_LEGACY_FILE_RE (post P5-4B retirement)
 QBE_LEGACY_FILE_RE = re.compile(r"^qbe(?:_p[0-9]+)?\.pion$")  # qbe.pion and the parts split out of it
 MAX_ALL_QBE_LOC = 30000           # Every non-test qbe*.pion summed, so code moved out of qbe.pion into qbe_mono.pion / qbe_*.pion stays budgeted
+MAX_QBE_TOTAL_LOC = 44000         # Bounded vendor/qbe/**/*.{c,h} total LOC ceiling
+MAX_QBE_SPILL_LOC = 2600          # Bounded vendor/qbe/spill.c LOC ceiling (post-rega passes live in postopt.c)
 MAX_LLBC_LOC = 7300               # Bounded llbc.pion growth during P5 retirement
 MAX_LLBC_PIR_MODE = 75            # Bounded pir_mode branches in llbc.pion
 MAX_PIREMIT_FIELDS = 41           # Do not grow PirEmit state machine during P5 retirement
@@ -1032,9 +1034,12 @@ def check_repo(repo_root: str, out_dir: str = "") -> list[str]:
                             f"{rel}:{idx} (fn `{cur_fn}`); use `qbe_needs_untyped_val_norm` instead"
                         )
 
-    # 2. vendor/qbe constitution guard: no auto-vectorization / wide vector regclass / LLVM.
+    # 2. vendor/qbe constitution guard: no auto-vectorization / wide vector regclass / LLVM,
+    # plus total vendor/qbe/**/*.{c,h} and vendor/qbe/spill.c LOC ceilings.
     qbe_dir = os.path.join(repo_root, "vendor", "qbe")
     if os.path.isdir(qbe_dir):
+        qbe_total_loc = 0
+        qbe_spill_loc = 0
         for dirpath, _dirnames, filenames in os.walk(qbe_dir):
             for fname in sorted(filenames):
                 if not (fname.endswith(".c") or fname.endswith(".h")):
@@ -1042,9 +1047,22 @@ def check_repo(repo_root: str, out_dir: str = "") -> list[str]:
                 full = os.path.join(dirpath, fname)
                 rel = os.path.relpath(full, repo_root).replace(os.sep, "/")
                 with open(full, "r", encoding="utf-8", errors="replace") as f:
+                    n_loc = 0
                     for idx, line in enumerate(f, start=1):
+                        n_loc = idx
                         if BANNED_QBE_RE.search(line):
                             errors.append(f"[qbe-simplicity] banned backend symbol at {rel}:{idx}: {line.strip()}")
+                qbe_total_loc += n_loc
+                if rel == "vendor/qbe/spill.c":
+                    qbe_spill_loc = n_loc
+        if qbe_total_loc > MAX_QBE_TOTAL_LOC:
+            errors.append(
+                f"[qbe-budget] total vendor/qbe/*.{{c,h}} LOC is {qbe_total_loc} (limit <= {MAX_QBE_TOTAL_LOC})"
+            )
+        if qbe_spill_loc > MAX_QBE_SPILL_LOC:
+            errors.append(
+                f"[qbe-budget] vendor/qbe/spill.c is {qbe_spill_loc} LOC (limit <= {MAX_QBE_SPILL_LOC})"
+            )
 
     # 3. Runtime layering guard: compiler-only helpers belong in runtime/pion_cli.c, never pion_rt.c.
     rt_c = os.path.join(repo_root, "runtime", "pion_rt.c")
@@ -1487,12 +1505,47 @@ def run_self_test() -> int:
             print("FAIL self-test: rejected an allowlisted artifact", file=sys.stderr)
             return 1
 
+        # Case 12: vendor/qbe/spill.c and total vendor/qbe/**/*.{c,h} LOC ceilings
+        # (exact limit pass, limit + 1 fail).
+        qbe_spill_f = os.path.join(tmp, "vendor", "qbe", "spill.c")
+        qbe_postopt_f = os.path.join(tmp, "vendor", "qbe", "postopt.c")
+        with open(os.path.join(tmp, "vendor", "qbe", "rega.c"), "r") as f:
+            rega_loc = sum(1 for _ in f)
+        with open(qbe_spill_f, "w") as f:
+            f.write("\n" * MAX_QBE_SPILL_LOC)
+        errs = check_repo(tmp)
+        if any("vendor/qbe/spill.c is" in e for e in errs):
+            print("FAIL self-test: rejected vendor/qbe/spill.c at exactly MAX_QBE_SPILL_LOC", file=sys.stderr)
+            return 1
+        with open(qbe_spill_f, "a") as f:
+            f.write("\n")
+        errs = check_repo(tmp)
+        if not any("[qbe-budget] vendor/qbe/spill.c is" in e for e in errs):
+            print("FAIL self-test: failed to catch vendor/qbe/spill.c LOC overflow", file=sys.stderr)
+            return 1
+        with open(qbe_spill_f, "w") as f:
+            f.write("\n" * MAX_QBE_SPILL_LOC)
+        with open(qbe_postopt_f, "w") as f:
+            f.write("\n" * (MAX_QBE_TOTAL_LOC - MAX_QBE_SPILL_LOC - rega_loc))
+        errs = check_repo(tmp)
+        if any("total vendor/qbe/" in e for e in errs):
+            print("FAIL self-test: rejected vendor/qbe total LOC at exactly MAX_QBE_TOTAL_LOC", file=sys.stderr)
+            return 1
+        with open(qbe_postopt_f, "a") as f:
+            f.write("\n")
+        errs = check_repo(tmp)
+        if not any("[qbe-budget] total vendor/qbe/" in e for e in errs):
+            print("FAIL self-test: failed to catch vendor/qbe total LOC overflow", file=sys.stderr)
+            return 1
+        os.remove(qbe_spill_f)
+        os.remove(qbe_postopt_f)
+
     seam_errs = cli_seams_self_test() + cas_class_self_test() + tmp_names_self_test() + pionc_build_self_test() + size_rows_self_test() + trap_exec_self_test() + sh_func_env_leak_self_test() + rc_stubs_self_test() + rc_stubs_x64_self_test()
     if seam_errs:
         for e in seam_errs:
             print("FAIL self-test: " + e, file=sys.stderr)
         return 1
-    print("[PASS] check-invariants.sh --self-test (clean + 11 violation gates + cli seams: 14 violations, 7 accepted forms + cas class: 12 violations + tmp names: 5 violations + pionc build: 4 violations + size rows: 7 violations + trap exec: 5 violations + sh func env leak: 22 violations + rc stubs: 7 violations + rc stubs x64: 12 violations)")
+    print("[PASS] check-invariants.sh --self-test (clean + 12 violation gates + cli seams: 14 violations, 7 accepted forms + cas class: 12 violations + tmp names: 5 violations + pionc build: 4 violations + size rows: 7 violations + trap exec: 5 violations + sh func env leak: 22 violations + rc stubs: 7 violations + rc stubs x64: 12 violations)")
     return 0
 
 

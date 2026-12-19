@@ -602,7 +602,7 @@ dec_ref_use(Ref r, uint *usecnt, int nt)
  * Kept strictly sequential so the two passes cannot mutually eliminate
  * redundant masks. */
 int
-bitopt(Fn *fn)
+bitopt(Fn *fn, int *has_ext32_out)
 {
 	uint64_t *zero, *one, *umax, *demand;
 	unsigned char *visited;
@@ -614,20 +614,69 @@ bitopt(Fn *fn)
 	Phi *p;
 	Ins *i;
 
+	int has_ext32 = 0, has_bit_cand = 0, has_surviving_bit = 0, has_ext_and = 0, has_small_ext = 0;
+	if (has_ext32_out)
+		*has_ext32_out = 0;
 	nt = fn->ntmp;
 	if (nt <= Tmp0 || fn->nblk == 0)
 		return 0;
 
-	changed = 0;
-	zero = emalloc((size_t)nt * sizeof *zero);
-	one = emalloc((size_t)nt * sizeof *one);
-	umax = emalloc((size_t)nt * sizeof *umax);
-	visited = emalloc((size_t)fn->nblk * sizeof *visited);
-	repl = emalloc((size_t)nt * sizeof *repl);
-	for (iter = 0; iter < nt; iter++) {
-		umax[iter] = ~0ULL;
-		repl[iter] = R;
+	/* Fast pre-scan: bitopt only ever modifies Oand/Oor/Oxor with a CBits constant operand. */
+	for (bi = 0; bi < fn->nblk; bi++) {
+		b = fn->rpo[bi];
+		for (i = b->ins; i < &b->ins[b->nins]; i++) {
+			int op = i->op;
+			if (op == Oextuw || op == Oextsw) {
+				if (rtype(i->to) == RTmp && i->to.val >= Tmp0
+				&& rtype(i->arg[0]) == RTmp && i->arg[0].val >= Tmp0)
+					has_ext32 = 1;
+			} else if ((op == Oand || op == Oor || op == Oxor)
+			&& KBASE(i->cls) == 0 && rtype(i->to) == RTmp && i->to.val >= Tmp0
+			&& ((rtype(i->arg[1]) == RCon && fn->con[i->arg[1].val].type == CBits)
+			 || (rtype(i->arg[0]) == RCon && fn->con[i->arg[0].val].type == CBits))) {
+				has_bit_cand = 1;
+			}
+		}
 	}
+	if (!has_bit_cand) {
+		if (has_ext32_out)
+			*has_ext32_out = has_ext32;
+		return 0;
+	}
+
+	static uint64_t *bo_zero, *bo_one, *bo_umax;
+	static unsigned char *bo_vis;
+	static Ref *bo_repl;
+	static uint *bo_uc, *bo_zt;
+	static int bo_tcap;
+	static uint bo_bcap;
+	if (nt > bo_tcap) {
+		int nc = bo_tcap ? bo_tcap : 256;
+		while (nc < nt) nc *= 2;
+		bo_zero = realloc(bo_zero, (size_t)nc * sizeof *bo_zero);
+		bo_one = realloc(bo_one, (size_t)nc * sizeof *bo_one);
+		bo_umax = realloc(bo_umax, (size_t)nc * sizeof *bo_umax);
+		bo_repl = realloc(bo_repl, (size_t)nc * sizeof *bo_repl);
+		bo_uc = realloc(bo_uc, (size_t)nc * sizeof *bo_uc);
+		bo_zt = realloc(bo_zt, (size_t)nc * sizeof *bo_zt);
+		if (!bo_zero || !bo_one || !bo_umax || !bo_repl || !bo_uc || !bo_zt)
+			die("bitopt, out of memory");
+		bo_tcap = nc;
+	}
+	if (fn->nblk > bo_bcap) {
+		uint nc = bo_bcap ? bo_bcap : 64;
+		while (nc < fn->nblk) nc *= 2;
+		bo_vis = realloc(bo_vis, (size_t)nc * sizeof *bo_vis);
+		if (!bo_vis) die("bitopt, out of memory");
+		bo_bcap = nc;
+	}
+	changed = 0;
+	zero = bo_zero; one = bo_one; umax = bo_umax; visited = bo_vis; repl = bo_repl;
+	memset(zero, 0, (size_t)nt * sizeof *zero);
+	memset(one, 0, (size_t)nt * sizeof *one);
+	memset(umax, 0xff, (size_t)nt * sizeof *umax);
+	memset(visited, 0, (size_t)fn->nblk * sizeof *visited);
+	memset(repl, 0, (size_t)nt * sizeof *repl);
 
 	/* Sub-pass 1: forward RPO Known-Bits + unsigned upper bound [0, umax]. */
 	for (bi = 0; bi < fn->nblk; bi++) {
@@ -726,6 +775,14 @@ bitopt(Fn *fn)
 						ro = xo;
 						ru = get_umax(fn, x, (int)k, zero, umax);
 						changed = 1;
+					} else {
+						has_surviving_bit = 1;
+						if (cv == 0xffULL || cv == 0xffffULL) {
+							has_ext_and = 1;
+							has_small_ext = 1;
+						} else if (k == Kl && cv == 0xffffffffULL) {
+							has_ext_and = 1;
+						}
 					}
 				}
 				break;
@@ -767,6 +824,8 @@ bitopt(Fn *fn)
 						ro = xo;
 						ru = get_umax(fn, x, (int)k, zero, umax);
 						changed = 1;
+					} else {
+						has_surviving_bit = 1;
 					}
 				}
 				break;
@@ -787,13 +846,17 @@ bitopt(Fn *fn)
 					x = i->arg[1];
 					has_c = 1;
 				}
-				if (has_c && cv == 0 && can_copy_ref(fn, (int)k, x)) {
-					i->op = Ocopy;
-					i->arg[0] = x;
-					i->arg[1] = R;
-					repl[i->to.val] = x;
-					ru = get_umax(fn, x, (int)k, zero, umax);
-					changed = 1;
+				if (has_c) {
+					if (cv == 0 && can_copy_ref(fn, (int)k, x)) {
+						i->op = Ocopy;
+						i->arg[0] = x;
+						i->arg[1] = R;
+						repl[i->to.val] = x;
+						ru = get_umax(fn, x, (int)k, zero, umax);
+						changed = 1;
+					} else {
+						has_surviving_bit = 1;
+					}
 				}
 				break;
 			}
@@ -988,14 +1051,12 @@ bitopt(Fn *fn)
 		visited[bi] = 1;
 	}
 
-	free(visited);
-	free(umax);
-	free(one);
 
 	/* Sub-pass 2: reverse-RPO Demanded-Bits fixpoint analysis and rewrite. */
 	demand = zero;
-	memset(demand, 0, (size_t)nt * sizeof *demand);
 	converged = 0;
+	if (has_surviving_bit) {
+	memset(demand, 0, (size_t)nt * sizeof *demand);
 	for (iter = 0; iter < 8; iter++) {
 		iter_changed = 0;
 		for (bi = fn->nblk; bi > 0; bi--) {
@@ -1186,7 +1247,7 @@ bitopt(Fn *fn)
 		}
 	}
 
-	free(demand);
+	}
 
 	if (changed) {
 		/* Substitute rewritten RTmp copies (repl[] never holds RCon);
@@ -1207,7 +1268,8 @@ bitopt(Fn *fn)
 		}
 
 		/* One-pass reverse DCE of zero-use pure integer ops. */
-		usecnt = emalloc((size_t)nt * sizeof *usecnt);
+		usecnt = bo_uc;
+	memset(usecnt, 0, (size_t)nt * sizeof *usecnt);
 		for (bi = 0; bi < fn->nblk; bi++) {
 			b = fn->rpo[bi];
 			for (p = b->phi; p; p = p->link)
@@ -1236,39 +1298,21 @@ bitopt(Fn *fn)
 				}
 			}
 		}
-		free(usecnt);
 	}
 
-	free(repl);
 
 	/* Normalize surviving Oand x, 0xff/0xffff/0xffffffff to Oextub/Oextuh/Oextuw.
 	 * Preserve Oand with 0xff/0xffff when its sole use is a zero-test (jnz, sel0,
 	 * or ceq/cne against 0) so backends can fuse it directly into test/tst. */
-	{
-		int has_small_ext = 0;
-		for (bi = 0; bi < fn->nblk && !has_small_ext; bi++) {
-			b = fn->rpo[bi];
-			for (i = b->ins; i < &b->ins[b->nins]; i++) {
-				uint64_t m, cv;
-				if (i->op != Oand || KBASE(i->cls) != 0
-				|| rtype(i->to) != RTmp || i->to.val < Tmp0)
-					continue;
-				m = cls_mask(i->cls);
-				if (ref_cbits(fn, i->arg[1], m, &cv)
-				|| ref_cbits(fn, i->arg[0], m, &cv)) {
-					if (cv == 0xffULL || cv == 0xffffULL) {
-						has_small_ext = 1;
-						break;
-					}
-				}
-			}
-		}
+	if (has_ext_and) {
 
 		uint *ztest_use = 0;
 		usecnt = 0;
 		if (has_small_ext) {
-			usecnt = emalloc((size_t)nt * sizeof *usecnt);
-			ztest_use = emalloc((size_t)nt * sizeof *ztest_use);
+			usecnt = bo_uc;
+			ztest_use = bo_zt;
+			memset(usecnt, 0, (size_t)nt * sizeof *usecnt);
+			memset(ztest_use, 0, (size_t)nt * sizeof *ztest_use);
 			for (bi = 0; bi < fn->nblk; bi++) {
 				b = fn->rpo[bi];
 				for (p = b->phi; p; p = p->link)
@@ -1344,13 +1388,15 @@ bitopt(Fn *fn)
 				i->op = new_op;
 				i->arg[0] = x;
 				i->arg[1] = R;
+				if (new_op == Oextuw && rtype(x) == RTmp && x.val >= Tmp0)
+					has_ext32 = 1;
 				changed = 1;
 			}
 		}
 
-		free(ztest_use);
-		free(usecnt);
 	}
 
+	if (has_ext32_out)
+		*has_ext32_out = has_ext32;
 	return changed;
 }

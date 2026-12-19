@@ -386,7 +386,17 @@ simpljmp(Fn *fn)
 	ret = newblk();
 	ret->id = fn->nblk++;
 	ret->jmp.type = Jret0;
-	uf = emalloc(fn->nblk * sizeof uf[0]);
+	static Blk **sj_uf;
+	static uint sj_cap;
+	if (fn->nblk > sj_cap) {
+		uint nc = sj_cap ? sj_cap : 64;
+		while (nc < fn->nblk) nc *= 2;
+		sj_uf = realloc(sj_uf, nc * sizeof sj_uf[0]);
+		if (!sj_uf) die("simpljmp, out of memory");
+		sj_cap = nc;
+	}
+	uf = sj_uf;
+	memset(uf, 0, fn->nblk * sizeof uf[0]);
 	for (b=fn->start; b; b=b->link) {
 		assert(!b->phi);
 		if (b->jmp.type == Jret0) {
@@ -427,7 +437,6 @@ simpljmp(Fn *fn)
 		}
 	}
 	*p = ret;
-	free(uf);
 }
 
 static int
@@ -595,8 +604,20 @@ simplcfg(Fn *fn)
 			b->phi = 0;
 		}
 
-	jmp = emalloc(fn->nblk * sizeof jmp[0]);
-	empty = emalloc(fn->nblk * sizeof empty[0]);
+	static Jmp *sc_jmp;
+	static int *sc_empty;
+	static uint sc_cap;
+	int cfg_changed = 0;
+	if (fn->nblk > sc_cap) {
+		uint nc = sc_cap ? sc_cap : 64;
+		while (nc < fn->nblk) nc *= 2;
+		sc_jmp = realloc(sc_jmp, nc * sizeof sc_jmp[0]);
+		sc_empty = realloc(sc_empty, nc * sizeof sc_empty[0]);
+		if (!sc_jmp || !sc_empty) die("simplcfg, out of memory");
+		sc_cap = nc;
+	}
+	jmp = sc_jmp;
+	empty = sc_empty;
 	for (b=fn->start; b; b=b->link) {
 		jmp[b->id].type = b->jmp.type;
 		jmp[b->id].arg = b->jmp.arg;
@@ -649,6 +670,7 @@ simplcfg(Fn *fn)
 				j->s1->id = -1u;
 				*j = *jj;
 				done = 0;
+				cfg_changed = 1;
 			}
 			else if (j->type == Jjnz
 			&& empty[j->s1->id] && empty[j->s2->id]
@@ -656,31 +678,31 @@ simplcfg(Fn *fn)
 			&& jmpnophi(&jmp[j->s1->id])) {
 				*j = jmp[j->s1->id];
 				done = 0;
+				cfg_changed = 1;
 			}
 		}
 	} while (!done);
 
-	for (b=fn->start; b; b=b->link)
-		if (b->id != -1u) {
-			j = &jmp[b->id];
-			b->jmp.type = j->type;
-			b->jmp.arg = j->arg;
-			b->s1 = j->s1;
-			b->s2 = j->s2;
-			b->jtbl = j->jtbl;
-			b->njtbl = j->njtbl;
-			assert(!j->s1 || j->s1->id != -1u);
-			assert(!j->s2 || j->s2->id != -1u);
-			if (j->type == Jjtbl) {
-				uint32_t jk;
-				for (jk = 0; jk < j->njtbl; jk++)
-					assert(j->jtbl[jk]->id != -1u);
+	if (cfg_changed) {
+		for (b=fn->start; b; b=b->link)
+			if (b->id != -1u) {
+				j = &jmp[b->id];
+				b->jmp.type = j->type;
+				b->jmp.arg = j->arg;
+				b->s1 = j->s1;
+				b->s2 = j->s2;
+				b->jtbl = j->jtbl;
+				b->njtbl = j->njtbl;
+				assert(!j->s1 || j->s1->id != -1u);
+				assert(!j->s2 || j->s2->id != -1u);
+				if (j->type == Jjtbl) {
+					uint32_t jk;
+					for (jk = 0; jk < j->njtbl; jk++)
+						assert(j->jtbl[jk]->id != -1u);
+				}
 			}
-		}
-
-	fillcfg(fn);
-	free(empty);
-	free(jmp);
+		fillcfg(fn);
+	}
 
 	if (debug['C']) {
 		fprintf(stderr, "\n> After CFG simplification:\n");
@@ -774,9 +796,32 @@ threadjmp_round(Fn *fn)
 	uint orig_nblk, bi, pi, nreal, nt, nu, k, m, ui;
 	int orig_ntmp, changed = 0;
 
+	static uchar *tjr_touched;
+	static uint tjr_tcap;
 	orig_nblk = fn->nblk;
 	orig_ntmp = fn->ntmp;
-	touched = emalloc(orig_nblk ? orig_nblk : 1);
+	{
+		int any_cand = 0;
+		for (bi = 0; bi < orig_nblk; bi++) {
+			Blk *b = fn->rpo[bi];
+			if (b != fn->start && b->npred > 0 && b->phi
+			&& ((b->jmp.type == Jjnz && b->s1 != b->s2) || b->jmp.type == Jjtbl)) {
+				any_cand = 1;
+				break;
+			}
+		}
+		if (!any_cand)
+			return 0;
+	}
+	if (orig_nblk > tjr_tcap) {
+		uint nc = tjr_tcap ? tjr_tcap : 64;
+		while (nc < orig_nblk) nc *= 2;
+		tjr_touched = realloc(tjr_touched, nc);
+		if (!tjr_touched) die("threadjmp, out of memory");
+		tjr_tcap = nc;
+	}
+	touched = tjr_touched;
+	memset(touched, 0, orig_nblk);
 	tp_pred = vnew(0, sizeof tp_pred[0], PHeap);
 	tp_tgt = vnew(0, sizeof tp_tgt[0], PHeap);
 	utgt = vnew(0, sizeof utgt[0], PHeap);
@@ -1091,7 +1136,6 @@ threadjmp_round(Fn *fn)
 		changed = 1;
 	}
 
-	free(touched);
 	vfree(tp_pred);
 	vfree(tp_tgt);
 	vfree(utgt);
@@ -1101,14 +1145,29 @@ threadjmp_round(Fn *fn)
 static int
 threadjmp_post_cleanup(Fn *fn)
 {
+	static Ref *tpc_cmap;
+	static uint *tpc_cgen;
+	static Con *tpc_cval;
+	static int tpc_cap;
+	static uint tpc_gen;
 	Ref *cmap;
 	uint *cgen;
 	Con *cval;
-	uint bi, n, gen = 0;
+	uint bi, n, gen;
 	int t, sub_changed = 0, fold_changed = 0, sweep_changed = 0;
 
+	if (fn->ntmp > tpc_cap) {
+		int nc = tpc_cap ? tpc_cap : 256;
+		while (nc < fn->ntmp) nc *= 2;
+		tpc_cmap = realloc(tpc_cmap, (size_t)nc * sizeof *tpc_cmap);
+		tpc_cgen = realloc(tpc_cgen, (size_t)nc * sizeof *tpc_cgen);
+		tpc_cval = realloc(tpc_cval, (size_t)nc * sizeof *tpc_cval);
+		if (!tpc_cmap || !tpc_cgen || !tpc_cval) die("threadjmp_post_cleanup, out of memory");
+		memset(tpc_cgen + tpc_cap, 0, (size_t)(nc - tpc_cap) * sizeof *tpc_cgen);
+		tpc_cap = nc;
+	}
 	/* Same-class Ocopy forward propagation (RTmp -> RTmp, single-def). */
-	cmap = emalloc(fn->ntmp * sizeof *cmap);
+	cmap = tpc_cmap;
 	for (t = 0; t < fn->ntmp; t++)
 		cmap[t] = TMP(t);
 
@@ -1153,11 +1212,14 @@ threadjmp_post_cleanup(Fn *fn)
 				b->jmp.arg = cmap[b->jmp.arg.val];
 		}
 	}
-	free(cmap);
-
 	/* Intra-block constant Ocopy branch folding (Jjnz / Jjtbl -> Jjmp). */
-	cgen = emalloc(fn->ntmp * sizeof *cgen);
-	cval = emalloc(fn->ntmp * sizeof *cval);
+	cgen = tpc_cgen;
+	cval = tpc_cval;
+	if (tpc_gen > UINT_MAX - fn->nblk - 1) {
+		memset(cgen, 0, (size_t)tpc_cap * sizeof *cgen);
+		tpc_gen = 0;
+	}
+	gen = tpc_gen;
 	for (bi = 0; bi < fn->nblk; bi++) {
 		Blk *b = fn->rpo[bi];
 		Con cjmp;
@@ -1228,38 +1290,102 @@ threadjmp_post_cleanup(Fn *fn)
 			}
 		}
 	}
-	free(cgen);
-	free(cval);
+	tpc_gen = gen;
 
-	if (sub_changed || fold_changed) {
+	if (fold_changed) {
 		fillcfg(fn);
 		simplcfg(fn);
 		filluse(fn);
 		filldom(fn);
-	}
-
-	/* Dead pure instruction sweep. */
-	for (bi = fn->nblk; bi > 0; bi--) {
-		Blk *b = fn->rpo[bi - 1];
-		for (n = b->nins; n > 0; n--) {
-			Ins *i = &b->ins[n - 1];
-			if (i->op == Onop || i->op == Odbgloc)
-				continue;
-			if (rtype(i->to) == RTmp && i->to.val >= Tmp0
-			&& fn->tmp[i->to.val].nuse == 0 && !optab[i->op].pinned) {
-				if (rtype(i->arg[0]) == RTmp && i->arg[0].val >= Tmp0
-				&& fn->tmp[i->arg[0].val].nuse > 0)
-					fn->tmp[i->arg[0].val].nuse--;
-				if (rtype(i->arg[1]) == RTmp && i->arg[1].val >= Tmp0
-				&& fn->tmp[i->arg[1].val].nuse > 0)
-					fn->tmp[i->arg[1].val].nuse--;
-				*i = (Ins){.op = Onop};
-				sweep_changed = 1;
+		for (bi = fn->nblk; bi > 0; bi--) {
+			Blk *b = fn->rpo[bi - 1];
+			for (n = b->nins; n > 0; n--) {
+				Ins *i = &b->ins[n - 1];
+				if (i->op == Onop || i->op == Odbgloc)
+					continue;
+				if (rtype(i->to) == RTmp && i->to.val >= Tmp0
+				&& fn->tmp[i->to.val].nuse == 0 && !optab[i->op].pinned) {
+					if (rtype(i->arg[0]) == RTmp && i->arg[0].val >= Tmp0
+					&& fn->tmp[i->arg[0].val].nuse > 0)
+						fn->tmp[i->arg[0].val].nuse--;
+					if (rtype(i->arg[1]) == RTmp && i->arg[1].val >= Tmp0
+					&& fn->tmp[i->arg[1].val].nuse > 0)
+						fn->tmp[i->arg[1].val].nuse--;
+					*i = (Ins){.op = Onop};
+					sweep_changed = 1;
+				}
 			}
 		}
+		if (sweep_changed)
+			filluse(fn);
+	} else {
+		static uint32_t *tpc_uc;
+		static int tpc_uc_cap;
+		if (fn->ntmp > tpc_uc_cap) {
+			int nc = tpc_uc_cap ? tpc_uc_cap : 256;
+			while (nc < fn->ntmp) nc *= 2;
+			tpc_uc = realloc(tpc_uc, (size_t)nc * sizeof *tpc_uc);
+			if (!tpc_uc) die("threadjmp_post_cleanup, out of memory");
+			tpc_uc_cap = nc;
+		}
+		if (sub_changed) {
+			memset(tpc_uc, 0, (size_t)fn->ntmp * sizeof *tpc_uc);
+			for (bi = 0; bi < fn->nblk; bi++) {
+				Blk *b = fn->rpo[bi];
+				Phi *p;
+				for (p = b->phi; p; p = p->link)
+					for (n = 0; n < p->narg; n++)
+						if (rtype(p->arg[n]) == RTmp && p->arg[n].val >= Tmp0)
+							tpc_uc[p->arg[n].val]++;
+				for (n = 0; n < b->nins; n++) {
+					Ins *i = &b->ins[n];
+					if (i->op == Onop || i->op == Odbgloc) continue;
+					if (rtype(i->arg[0]) == RTmp && i->arg[0].val >= Tmp0)
+						tpc_uc[i->arg[0].val]++;
+					if (rtype(i->arg[1]) == RTmp && i->arg[1].val >= Tmp0)
+						tpc_uc[i->arg[1].val]++;
+				}
+				if (rtype(b->jmp.arg) == RTmp && b->jmp.arg.val >= Tmp0)
+					tpc_uc[b->jmp.arg.val]++;
+			}
+			for (bi = fn->nblk; bi > 0; bi--) {
+				Blk *b = fn->rpo[bi - 1];
+				for (n = b->nins; n > 0; n--) {
+					Ins *i = &b->ins[n - 1];
+					if (i->op == Onop || i->op == Odbgloc) continue;
+					if (rtype(i->to) == RTmp && i->to.val >= Tmp0
+					&& tpc_uc[i->to.val] == 0 && !optab[i->op].pinned) {
+						if (rtype(i->arg[0]) == RTmp && i->arg[0].val >= Tmp0 && tpc_uc[i->arg[0].val] > 0)
+							tpc_uc[i->arg[0].val]--;
+						if (rtype(i->arg[1]) == RTmp && i->arg[1].val >= Tmp0 && tpc_uc[i->arg[1].val] > 0)
+							tpc_uc[i->arg[1].val]--;
+						*i = (Ins){.op = Onop};
+						sweep_changed = 1;
+					}
+				}
+			}
+			filluse(fn);
+		} else {
+			for (bi = fn->nblk; bi > 0; bi--) {
+				Blk *b = fn->rpo[bi - 1];
+				for (n = b->nins; n > 0; n--) {
+					Ins *i = &b->ins[n - 1];
+					if (i->op == Onop || i->op == Odbgloc) continue;
+					if (rtype(i->to) == RTmp && i->to.val >= Tmp0
+					&& fn->tmp[i->to.val].nuse == 0 && !optab[i->op].pinned) {
+						if (rtype(i->arg[0]) == RTmp && i->arg[0].val >= Tmp0 && fn->tmp[i->arg[0].val].nuse > 0)
+							fn->tmp[i->arg[0].val].nuse--;
+						if (rtype(i->arg[1]) == RTmp && i->arg[1].val >= Tmp0 && fn->tmp[i->arg[1].val].nuse > 0)
+							fn->tmp[i->arg[1].val].nuse--;
+						*i = (Ins){.op = Onop};
+						sweep_changed = 1;
+					}
+				}
+			}
+			if (sweep_changed)
+				filluse(fn);
+		}
 	}
-	if (sweep_changed)
-		filluse(fn);
 
 	return sub_changed || fold_changed;
 }

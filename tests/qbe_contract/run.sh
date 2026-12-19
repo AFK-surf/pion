@@ -82,7 +82,7 @@ else
     "$QBE_DIR/cfg.c" "$QBE_DIR/mem.c" "$QBE_DIR/ssa.c" "$QBE_DIR/alias.c" \
     "$QBE_DIR/load.c" "$QBE_DIR/copy.c" "$QBE_DIR/fold.c" "$QBE_DIR/gvn.c" \
     "$QBE_DIR/gcm.c" "$QBE_DIR/simpl.c" "$QBE_DIR/ifopt.c" "$QBE_DIR/live.c" \
-    "$QBE_DIR/spill.c" "$QBE_DIR/rega.c" "$QBE_DIR/emit.c" \
+    "$QBE_DIR/spill.c" "$QBE_DIR/postopt.c" "$QBE_DIR/rega.c" "$QBE_DIR/emit.c" \
     "$QBE_DIR/amd64/targ.c" "$QBE_DIR/amd64/sysv.c" "$QBE_DIR/amd64/isel.c" \
     "$QBE_DIR/amd64/emit.c" "$QBE_DIR/amd64/winabi.c" "$QBE_DIR/amd64/elf.c" \
     "$QBE_DIR/arm64/targ.c" "$QBE_DIR/arm64/abi.c" "$QBE_DIR/arm64/isel.c" \
@@ -744,6 +744,8 @@ extern uint64_t ne32_neg_kl_extuw_kept(uint64_t raw, int32_t *out);
 extern int64_t ne32_neg_kl_extsw_kept(uint64_t raw, int32_t *out);
 extern int32_t ne32_neg_cmp_shared_kl(int32_t a, int32_t b, int32_t *out, int64_t *out2);
 extern int32_t ne32_neg_kl_jtbl(uint64_t raw);
+extern int32_t ne32_neg_chain_live_kl(int32_t c1, int32_t c2, uint64_t raw, int64_t *out);
+extern uint64_t ne32_neg_bitopt_fuse_rotate_obj(uint64_t a);
 
 int main(void) {
 	int32_t out = -1;
@@ -849,6 +851,38 @@ int main(void) {
 	    ne32_neg_kl_jtbl(0x00000001ffffffffULL) != 999) {
 		fprintf(stderr, "ne32_neg_kl_jtbl failed\n"); return 1;
 	}
+
+	/* Neg 4 (P0): 3-level ext32 chain where %e0 has a live Kl use */
+	out2 = 0;
+	if (ne32_neg_chain_live_kl(1, 1, 0x0000000080000029ULL, &out2) != 1 ||
+	    out2 != (int64_t)0xffffffff80000029ULL) {
+		fprintf(stderr, "ne32_neg_chain_live_kl(1,1,neg32) failed (out2=%#llx)\n", (unsigned long long)out2); return 1;
+	}
+	out2 = 0;
+	if (ne32_neg_chain_live_kl(1, 1, 0xdeadbeef00000000ULL, &out2) != 0 ||
+	    out2 != 0LL) {
+		fprintf(stderr, "ne32_neg_chain_live_kl(1,1,zero) failed (out2=%#llx)\n", (unsigned long long)out2); return 1;
+	}
+
+	/* Neg 5 (P1): bitopt + fuse_rotate in --obj mode without ext32 */
+	{
+		const uint64_t inputs[4] = {
+			0x123456789abcdef0ULL, 0x8000000000000001ULL,
+			0xffffffffffffffffULL, 0x0000000000000080ULL
+		};
+		for (int i = 0; i < 4; i++) {
+			uint64_t a = inputs[i];
+			uint64_t x = a >> 7;
+			uint64_t r = x | (a << 57);
+			uint64_t want = r ^ (x + 1ULL);
+			uint64_t got = ne32_neg_bitopt_fuse_rotate_obj(a);
+			if (got != want) {
+				fprintf(stderr, "ne32_neg_bitopt_fuse_rotate_obj(%#llx)=%#llx want %#llx\n",
+					(unsigned long long)a, (unsigned long long)got, (unsigned long long)want);
+				return 1;
+			}
+		}
+	}
 	return 0;
 }
 EOF
@@ -858,7 +892,10 @@ EOF
 "$QBE" -K --obj -o "$TMP/ne32_host.o" "$NE32"
 "$CC_BIN" -O2 "$TMP/ne32_main.c" "$TMP/ne32_host.o" -o "$TMP/ne32_run_obj"
 "$TMP/ne32_run_obj"
-echo "[PASS] narrow_ext32: amd64_sysv/amd64_win/arm64/arm64_apple/rv64 (-K, text + --obj) + sel0/chain/kl_dirty + shared-Kl & Kl-jtbl negative controls + host run"
+"$QBE" --obj -o "$TMP/ne32_host_fast.o" "$NE32"
+"$CC_BIN" -O2 "$TMP/ne32_main.c" "$TMP/ne32_host_fast.o" -o "$TMP/ne32_run_obj_fast"
+"$TMP/ne32_run_obj_fast"
+echo "[PASS] narrow_ext32: amd64_sysv/amd64_win/arm64/arm64_apple/rv64 (-K, text + --obj + fast --obj) + sel0/chain/kl_dirty + shared-Kl, Kl-jtbl, 3-level-chain & bitopt-rotate negative controls + host run"
 
 # Post-rega physical-register copy propagation, exact-liveness dead-copy removal,
 # and backward def-copy coalescing (post_rega_copy_opt):
@@ -899,7 +936,10 @@ if targ.startswith("amd64"):
         ("prc_pos_bwd_coal",   movq_rr, lambda v: v <= bwd_cap, f"<= {bwd_cap}"),
         ("prc_neg_kw_zeroext", movl_rr, lambda v: v >= 2, ">= 2"),
         ("prc_neg_kw_moveback", movl_rr, lambda v: v >= 4, ">= 4"),
+        ("prc_neg_amd64_osub", r'^\tnegq\b', lambda v: v == 0, "== 0"),
     ]
+    if targ == "amd64_sysv":
+        checks.append(("prc_neg_bwd_rb", r'^\tmovslq\s+%eax,\s*%rsi\n\tmovq\s+%rsi,\s*%rax$', lambda v: v == 1, "== 1"))
 else:
     mov_a64 = r'^\tmov\t[xw]\d+,\s*[xw]\d+$'
     mov_w32 = r'^\tmov\tw\d+,\s*w\d+$'
@@ -946,6 +986,8 @@ extern int64_t prc_neg_swap_cycle(int32_t n, int64_t a0, int64_t b0, int64_t c0,
 extern int64_t prc_neg_loop_backedge(int32_t n, int64_t init, int64_t step, int64_t *out);
 extern int64_t prc_neg_call_clobber(int64_t a, int64_t b, int64_t *out);
 extern int64_t prc_neg_div_rem_blit(int64_t a, int64_t b, const int64_t *src, int64_t *dst);
+extern int64_t prc_neg_amd64_osub(int64_t a, int64_t b, int64_t *out);
+extern int64_t prc_neg_bwd_rb(const int64_t *env, int64_t idx, const int64_t *hdr);
 
 int main(void) {
 	int64_t out[8];
@@ -1060,6 +1102,25 @@ int main(void) {
 			(long long)got_dr, (long long)want_dr);
 		return 1;
 	}
+
+	/* Neg 7: prc_neg_amd64_osub */
+	memset(out, 0, sizeof(out));
+	if (prc_neg_amd64_osub(17, 100, out) != ((100 - 17) + 17) || out[0] != 83) {
+		fprintf(stderr, "prc_neg_amd64_osub failed\n"); return 1;
+	}
+
+	/* Neg 8: prc_neg_bwd_rb (fast & slow paths) */
+	int32_t rb_arr[4] = {10, -25, 30, -40};
+	int64_t rb_env[8] = {(int64_t)(uintptr_t)rb_arr, 1, 2, 3, 4, 5, 6, 7};
+	int64_t rb_hdr_fast[2] = {3, 10};
+	int64_t rb_hdr_slow[2] = {10, 3};
+	int64_t tail_sum = 1 + 2 + 3 + 4 + 5 + 6 + 7;
+	int64_t want_fast = prc_sum3((int64_t)(uintptr_t)rb_hdr_fast, 3, -25) + tail_sum;
+	int64_t want_slow = prc_sum3((int64_t)(uintptr_t)rb_hdr_slow, -25, 1) + (tail_sum - 1);
+	if (prc_neg_bwd_rb(rb_env, 1, rb_hdr_fast) != want_fast ||
+	    prc_neg_bwd_rb(rb_env, 1, rb_hdr_slow) != want_slow) {
+		fprintf(stderr, "prc_neg_bwd_rb failed\n"); return 1;
+	}
 	return 0;
 }
 EOF
@@ -1069,4 +1130,4 @@ EOF
 "$QBE" -K --obj -o "$TMP/prc_host.o" "$PRC"
 "$CC_BIN" -O2 "$TMP/prc_main.c" "$TMP/prc_host.o" -o "$TMP/prc_run_obj"
 "$TMP/prc_run_obj"
-echo "[PASS] post_rega_copy: amd64_sysv/amd64_win/arm64/arm64_apple/rv64 (-K, text + --obj) + fwd/cfg/bwd/unified-ret + 6 negative controls + host run"
+echo "[PASS] post_rega_copy: amd64_sysv/amd64_win/arm64/arm64_apple/rv64 (-K, text + --obj) + fwd/cfg/bwd/unified-ret + 8 negative controls + host run"

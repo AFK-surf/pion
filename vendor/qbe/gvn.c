@@ -64,7 +64,7 @@ gvndup(Fn *fn, Blk *b, Ins *i)
 	uint idx;
 	GvnEnt *e;
 
-	idx = ihash(i) % gvntbln;
+	idx = ihash(i) & (gvntbln - 1);
 	for (;;) {
 		e = &gvntbl[idx];
 		if (!e->ins) {
@@ -84,8 +84,7 @@ gvndup(Fn *fn, Blk *b, Ins *i)
 		}
 
 		idx++;
-		if (gvntbln <= idx)
-			idx = 0;
+		idx &= (gvntbln - 1);
 	}
 }
 
@@ -492,7 +491,7 @@ propjnz0(Fn *fn, Blk *bif, Blk *s0, Blk *snon0, Ref r, int cls)
 	}
 }
 
-static void
+static int
 dedupjmp(Fn *fn, Blk *b)
 {
 	Blk **ps;
@@ -509,11 +508,12 @@ dedupjmp(Fn *fn, Blk *b)
 			b->njtbl = 0;
 			b->jmp.type = Jjmp;
 			b->jmp.arg = R;
+			return 1;
 		}
-		return;
+		return 0;
 	}
 	if (b->jmp.type != Jjnz)
-		return;
+		return 0;
 
 	/* propagate jmp arg as 0 through s2 */
 	propjnz0(fn, b, b->s2, b->s1, b->jmp.arg, Kw);
@@ -545,7 +545,9 @@ dedupjmp(Fn *fn, Blk *b)
 		b->s2 = 0;
 		b->jmp.type = Jjmp;
 		b->jmp.arg = R;
+		return 1;
 	}
+	return 0;
 }
 
 static void
@@ -616,17 +618,33 @@ gvn(Fn *fn)
 		nins += b->nins;
 	}
 
-	gvntbln = nins + nins/2 + 1;
-	gvntbl = emalloc(gvntbln * sizeof gvntbl[0]);
-	for (n=0; n<fn->nblk; n++) {
-		b = fn->rpo[n];
-		dedupphi(fn, b);
-		for (i=b->ins; i<&b->ins[b->nins]; i++)
-			dedupins(fn, b, i);
-		dedupjmp(fn, b);
+	{
+		static GvnEnt *gvn_sc_tbl;
+		static uint gvn_sc_cap;
+		uint sz = 16;
+		while (sz < nins * 2 + 1)
+			sz <<= 1;
+		if (sz > gvn_sc_cap) {
+			gvn_sc_tbl = realloc(gvn_sc_tbl, sz * sizeof gvn_sc_tbl[0]);
+			if (!gvn_sc_tbl) die("gvn, out of memory");
+			gvn_sc_cap = sz;
+		}
+		gvntbln = sz;
+		gvntbl = gvn_sc_tbl;
+		memset(gvntbl, 0, sz * sizeof gvntbl[0]);
 	}
-	rebuildcfg(fn);
-	free(gvntbl);
+	{
+		int jmp_changed = 0;
+		for (n=0; n<fn->nblk; n++) {
+			b = fn->rpo[n];
+			dedupphi(fn, b);
+			for (i=b->ins; i<&b->ins[b->nins]; i++)
+				dedupins(fn, b, i);
+			jmp_changed |= dedupjmp(fn, b);
+		}
+		if (jmp_changed)
+			rebuildcfg(fn);
+	}
 	gvntbl = 0;
 
 	if (debug['G']) {

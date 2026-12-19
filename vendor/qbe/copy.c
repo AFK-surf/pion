@@ -623,61 +623,105 @@ unwrap_ext32(Fn *fn, Ref r, signed char *narrow_cache)
  * then drop now-dead 32-bit extensions so isel can fuse comparisons directly
  * into branches and conditional selects.
  *
- * needs use; preserves use */
+ * needs use; updates nuse only (callers needing use[] must call filluse) */
 int
 narrow_ext32_uses(Fn *fn)
 {
-	signed char *narrow_cache;
-	Blk *b;
-	Ins *i;
-	Ref nr;
-	uint bi, k;
-	int n, changed = 0;
+	signed char *narrow_cache = 0;
+	uint32_t *dead_dec = 0, *add_inc = 0;
+	int t, changed = 0;
 
-	narrow_cache = alloc((size_t)fn->ntmp * sizeof *narrow_cache);
-
-	for (bi = 0; bi < fn->nblk; bi++) {
-		b = fn->rpo[bi];
-		for (k = 0; k < b->nins; k++) {
-			i = &b->ins[k];
-			if (i->op == Onop || i->op == Odbgloc)
-				continue;
-			for (n = 0; n < 2; n++) {
-				if (rtype(i->arg[n]) == RTmp && argcls(i, n) == Kw) {
-					nr = unwrap_ext32(fn, i->arg[n], narrow_cache);
-					if (!req(nr, i->arg[n])) {
-						i->arg[n] = nr;
-						changed = 1;
+	/* Scan virtual tmps for Oextuw/Oextsw defs and inspect only their Use lists. */
+	for (t = Tmp0; t < fn->ntmp; t++) {
+		Tmp *tm = &fn->tmp[t];
+		Ins *d = tm->def;
+		if (!d || (d->op != Oextuw && d->op != Oextsw))
+			continue;
+		if (tm->nuse == 0)
+			continue;
+		Ref a = TMP(t);
+		uint nuse = tm->nuse;
+		Use *uses = tm->use;
+		int any_t = 0;
+		Ref nr = R;
+		for (uint ui = 0; ui < nuse; ui++) {
+			Use *u = &uses[ui];
+			if (u->type == UIns) {
+				Ins *i = u->u.ins;
+				if (i->op == Onop || i->op == Odbgloc)
+					continue;
+				for (int n = 0; n < 2; n++) {
+					if (!req(i->arg[n], a) || argcls(i, n) != Kw)
+						continue;
+					if (!any_t) {
+						if (!narrow_cache)
+							narrow_cache = alloc((size_t)fn->ntmp * sizeof *narrow_cache);
+						nr = unwrap_ext32(fn, a, narrow_cache);
+						any_t = 1;
+						if (req(nr, a))
+							goto next_tmp;
 					}
+					if (!dead_dec) {
+						dead_dec = alloc((size_t)fn->ntmp * sizeof *dead_dec);
+						add_inc = alloc((size_t)fn->ntmp * sizeof *add_inc);
+					}
+					dead_dec[t]++;
+					if (rtype(nr) == RTmp && nr.val >= Tmp0)
+						add_inc[nr.val]++;
+					i->arg[n] = nr;
+					changed = 1;
 				}
-			}
-		}
-		if (is_narrow_jmp(b->jmp.type) && rtype(b->jmp.arg) == RTmp) {
-			nr = unwrap_ext32(fn, b->jmp.arg, narrow_cache);
-			if (!req(nr, b->jmp.arg)
-			&& (b->jmp.type != Jjtbl || fn->tmp[nr.val].cls == Kw)) {
+			} else if (u->type == UJmp) {
+				Blk *b = fn->rpo[u->bid];
+				if (!is_narrow_jmp(b->jmp.type) || !req(b->jmp.arg, a))
+					continue;
+				if (!any_t) {
+					if (!narrow_cache)
+						narrow_cache = alloc((size_t)fn->ntmp * sizeof *narrow_cache);
+					nr = unwrap_ext32(fn, a, narrow_cache);
+					any_t = 1;
+					if (req(nr, a))
+						goto next_tmp;
+				}
+				if (b->jmp.type == Jjtbl && fn->tmp[nr.val].cls != Kw)
+					continue;
+				if (!dead_dec) {
+					dead_dec = alloc((size_t)fn->ntmp * sizeof *dead_dec);
+					add_inc = alloc((size_t)fn->ntmp * sizeof *add_inc);
+				}
+				dead_dec[t]++;
+				if (rtype(nr) == RTmp && nr.val >= Tmp0)
+					add_inc[nr.val]++;
 				b->jmp.arg = nr;
 				changed = 1;
 			}
 		}
+
+	next_tmp:;
 	}
 
 	if (!changed)
 		return 0;
 
-	filluse(fn);
-	for (bi = fn->nblk; bi-- > 0; ) {
-		b = fn->rpo[bi];
-		for (k = b->nins; k-- > 0; ) {
-			i = &b->ins[k];
+	/* Delete dead Oextuw/Oextsw in reverse RPO-safe worklist (ext_list + chain). */
+	for (uint bi = fn->nblk; bi-- > 0; ) {
+		Blk *b = fn->rpo[bi];
+		for (uint k = b->nins; k-- > 0; ) {
+			Ins *i = &b->ins[k];
 			if ((i->op == Oextuw || i->op == Oextsw)
 			&& rtype(i->to) == RTmp && i->to.val >= Tmp0
-			&& fn->tmp[i->to.val].nuse == 0) {
-				chuse(i->arg[0], -1, fn);
+			&& dead_dec[i->to.val] >= fn->tmp[i->to.val].nuse + add_inc[i->to.val]) {
+				if (rtype(i->arg[0]) == RTmp && i->arg[0].val >= Tmp0)
+					dead_dec[i->arg[0].val]++;
 				*i = (Ins){.op = Onop};
 			}
 		}
 	}
-	filluse(fn);
+	for (t = Tmp0; t < fn->ntmp; t++) {
+		if (add_inc[t] || dead_dec[t]) {
+			uint32_t tot = fn->tmp[t].nuse + add_inc[t];
+			fn->tmp[t].nuse = (tot > dead_dec[t]) ? (tot - dead_dec[t]) : 0;
+		}
+	}
 	return 1;
 }
