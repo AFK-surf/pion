@@ -192,8 +192,9 @@ make_fake() {
       fi
     done
   } > "$1/fake.c"
+  "$CC" -fPIC -c "$1/fake.c" -o "$1/fake.o"
   for so in libssl.so.4 libssl.so.3 libssl.so.1.1; do
-    "$CC" -shared -fPIC -o "$1/$so" -Wl,-soname,"$so" "$1/fake.c"
+    "$CC" -shared -fPIC -o "$1/$so" -Wl,-soname,"$so" "$1/fake.o"
   done
 }
 # a. Unloadable: each fake NEEDs a library that does not exist.
@@ -201,8 +202,9 @@ mkdir -p "$TMP/fake_a"
 echo 'int pion_absent_dep(void) { return 0; }' > "$TMP/fake_a/dep.c"
 "$CC" -shared -fPIC -o "$TMP/fake_a/libpion_absent_dep.so" "$TMP/fake_a/dep.c"
 echo 'int pion_absent_dep(void); int SSL_new(void) { return pion_absent_dep(); }' > "$TMP/fake_a/ssl.c"
+"$CC" -fPIC -c "$TMP/fake_a/ssl.c" -o "$TMP/fake_a/ssl.o"
 for so in libssl.so.4 libssl.so.3 libssl.so.1.1; do
-  "$CC" -shared -fPIC -o "$TMP/fake_a/$so" -Wl,-soname,"$so" "$TMP/fake_a/ssl.c" \
+  "$CC" -shared -fPIC -o "$TMP/fake_a/$so" -Wl,-soname,"$so" "$TMP/fake_a/ssl.o" \
     -L"$TMP/fake_a" -lpion_absent_dep
 done
 rm "$TMP/fake_a/libpion_absent_dep.so"
@@ -319,13 +321,20 @@ int main(int argc, char **argv) {
   return 2;
 }
 CEOF
-"$CC" -std=c11 -O1 -pthread -I"$TLS_DIR/csrc" -I"$TLS_DIR/../ioerr/csrc" -o "$TMP/harness" "$TMP/harness.c" "$TLS_DIR/csrc/tls_openssl.c" -ldl
+# Only the link mode varies. PIE objects work in all three executables.
+for src in "$TMP/harness.c" "$TLS_DIR/csrc/tls_openssl.c"; do
+  "$CC" -std=c11 -O1 -pthread -fPIE -I"$TLS_DIR/csrc" -I"$TLS_DIR/../ioerr/csrc" \
+    -c "$src" -o "$TMP/${src##*/}.o"
+done
+link_harness() {
+  "$CC" -pthread "$@" "$TMP/harness.c.o" "$TMP/tls_openssl.c.o" -ldl
+}
+link_harness -o "$TMP/harness"
 "$TMP/harness" available || fail "harness: SIGPIPE not ignored with OpenSSL available"
 LD_LIBRARY_PATH="$TMP/fake_a" "$TMP/harness" unavailable || fail "harness: SIGPIPE disposition changed without OpenSSL"
 echo "ok: SIGPIPE left alone while TLS is unavailable, ignored once it is; the backend refuses non-bare IPv6 hosts"
 for mode in -static -static-pie; do
-  if "$CC" -std=c11 -O1 -pthread "$mode" -I"$TLS_DIR/csrc" -I"$TLS_DIR/../ioerr/csrc" -o "$TMP/harness$mode" "$TMP/harness.c" \
-    "$TLS_DIR/csrc/tls_openssl.c" -ldl 2> "$TMP/static.err"; then
+  if link_harness "$mode" -o "$TMP/harness$mode" 2> "$TMP/static.err"; then
     readelf -l "$TMP/harness$mode" | grep -q INTERP && fail "harness$mode has an ELF interpreter"
     V="$("$TMP/harness$mode" version)"
     case "$V" in

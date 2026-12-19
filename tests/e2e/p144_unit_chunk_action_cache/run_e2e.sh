@@ -429,16 +429,22 @@ nobj() {
   ls -1 "$OBJ" | grep -c '\.o$' || true
 }
 
-# Unsplit reference: `--emit-ssa` compiles the package as one program.
-ref_out() {
-  "$PIONC" build --emit-ssa "$TMP_DIR/ref.ssa" -o "$TMP_DIR/ref" "$TMP_DIR/app" > /dev/null
-  "$TMP_DIR/ref" | strip_cr
+# Both builds read the same immutable sources. The unsplit reference has
+# its own CAS and output files. Join it before the next source edit.
+build_pair() {
+  PION_CACHE_DIR="$TMP_DIR/cas_ref" "$PIONC" build --emit-ssa "$TMP_DIR/ref.ssa" -o "$TMP_DIR/ref" "$TMP_DIR/app" > /dev/null &
+  ACTIVE_BG_PID=$!
+  "$PIONC" build -o "$1" "$TMP_DIR/app"
+  ref_rc=0
+  wait "$ACTIVE_BG_PID" || ref_rc=$?
+  ACTIVE_BG_PID=""
+  [ "$ref_rc" = 0 ] || fail "unsplit reference build failed ($ref_rc)"
 }
 
 # 1. Cold build: the big unit is split, the binary matches the reference.
-"$PIONC" build -o "$TMP_DIR/app1" "$TMP_DIR/app"
+build_pair "$TMP_DIR/app1"
 OUT1="$("$TMP_DIR/app1" | strip_cr)"
-REF1="$(PION_CACHE_DIR="$TMP_DIR/cas_ref" ref_out)"
+REF1="$("$TMP_DIR/ref" | strip_cr)"
 [ "$OUT1" = "$REF1" ] || fail "split build output ($OUT1) != unsplit reference ($REF1)"
 python3 - "$OBJ" "$TMP_DIR" <<'PY'
 import os, sys
@@ -504,9 +510,9 @@ print(max(len(keys_of(os.path.join(obj, m))) for m in os.listdir(obj) if m.endsw
 PY
 )"
 gen 12345 > "$TMP_DIR/app/gen.pion"
-"$PIONC" build -o "$TMP_DIR/app3" "$TMP_DIR/app"
+build_pair "$TMP_DIR/app3"
 OUT3="$("$TMP_DIR/app3" | strip_cr)"
-REF3="$(PION_CACHE_DIR="$TMP_DIR/cas_ref" ref_out)"
+REF3="$("$TMP_DIR/ref" | strip_cr)"
 [ "$OUT3" = "$REF3" ] || fail "edited split build output ($OUT3) != unsplit reference ($REF3)"
 [ "$OUT3" != "$OUT1" ] || fail "edit did not change the output"
 NEW3=$(( $(nobj) - N1 ))
@@ -518,9 +524,9 @@ echo "edit: $OUT3, $NEW3 new objects for a unit of $CHUNKS chunks"
 #     per-fn closure symbols keep later chunks byte-identical (1..2 new objects).
 N3="$(nobj)"
 gen 12345 77 > "$TMP_DIR/app/gen.pion"
-"$PIONC" build -o "$TMP_DIR/app3b" "$TMP_DIR/app"
+build_pair "$TMP_DIR/app3b"
 OUT3B="$("$TMP_DIR/app3b" | strip_cr)"
-REF3B="$(PION_CACHE_DIR="$TMP_DIR/cas_ref" ref_out)"
+REF3B="$("$TMP_DIR/ref" | strip_cr)"
 [ "$OUT3B" = "$REF3B" ] || fail "early-edited split build output ($OUT3B) != unsplit reference ($REF3B)"
 [ "$OUT3B" != "$OUT3" ] || fail "early edit did not change the output"
 NEW3B=$(( $(nobj) - N3 ))
