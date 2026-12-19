@@ -2331,6 +2331,589 @@ cr_find_reg(const CrVal *rv, int gpr0, bits gpr_mask, int exclude_reg,
 	return -1;
 }
 
+static int
+pr_is_barrier(const Fn *fn, const Ins *i, int is_amd64)
+{
+	switch (i->op) {
+	case Ocall:
+	case Oswap:
+	case Oblit0:
+	case Oblit1:
+	case Osalloc:
+		return 1;
+	case Osign:
+	case Oxmul:
+	case Oximul:
+	case Oxdiv:
+	case Oxidiv:
+	case Odiv:
+	case Orem:
+	case Oudiv:
+	case Ourem:
+		return is_amd64;
+	default:
+		break;
+	}
+	if (cr_ref_is_tls(fn, i->arg[0]) || cr_ref_is_tls(fn, i->arg[1]))
+		return 1;
+	return 0;
+}
+
+static bits
+pr_ins_reads(const Fn *fn, const Ins *i, int is_amd64, bits all_regs)
+{
+	bits m = 0;
+
+	for (int n = 0; n < 2; n++) {
+		Ref a = i->arg[n];
+		if (isreg(a))
+			m |= BIT(a.val);
+		else if (rtype(a) == RMem) {
+			const Mem *mem = &fn->mem[a.val];
+			if (isreg(mem->base))
+				m |= BIT(mem->base.val);
+			if (isreg(mem->index))
+				m |= BIT(mem->index.val);
+		}
+	}
+	if (i->op == Ocall) {
+		m |= (rtype(i->arg[1]) == RCall)
+			? T.argregs(i->arg[1], 0)
+			: all_regs;
+		return m;
+	}
+	if (i->op == Oswap)
+		return m;
+	if (i->op == Oblit0 || i->op == Oblit1)
+		return all_regs;
+	if (is_amd64) {
+		if (INRANGE(i->op, Oxsel, Oxsel1)) {
+			if (isreg(i->to))
+				m |= BIT(i->to.val);
+			return m;
+		}
+		if ((i->op == Oshl || i->op == Oshr || i->op == Osar || i->op == Oror)
+		&& rtype(i->arg[1]) != RCon)
+			return all_regs;
+		switch (i->op) {
+		case Osign:
+		case Oxmul:
+		case Oximul:
+		case Oxdiv:
+		case Oxidiv:
+		case Odiv:
+		case Orem:
+		case Oudiv:
+		case Ourem:
+		case Oreqz:
+		case Ornez:
+			return all_regs;
+		default:
+			break;
+		}
+	}
+	if (i->op == Onop || i->op == Odbgloc || i->op == Ocopy
+	|| i->op == Oaddr || i->op == Osalloc
+	|| INRANGE(i->op, Oadd, Obswap) || i->op == Osmulh
+	|| i->op == Oxcmp || i->op == Oxtest
+	|| i->op == Oxbsf || i->op == Oxbsr
+	|| i->op == Oacmp || i->op == Oacmn
+	|| i->op == Oatst || i->op == Oafcmp
+	|| isload(i->op) || isstore(i->op)
+	|| INRANGE(i->op, Oextsb, Ocast)
+	|| INRANGE(i->op, Oflag, Oflag1)
+	|| INRANGE(i->op, Oxsel, Oxsel1))
+		return m;
+	return all_regs;
+}
+
+static bits
+pr_ins_must_kill(const Ins *i, int is_amd64)
+{
+	if (!isreg(i->to))
+		return 0;
+	if (i->op == Oswap || i->op == Ocall || i->op == Oblit0 || i->op == Oblit1)
+		return 0;
+	if (is_amd64 && INRANGE(i->op, Oxsel, Oxsel1))
+		return 0;
+	if (i->op == Ocopy && req(i->to, i->arg[0]))
+		return 0;
+	return BIT(i->to.val);
+}
+
+static bits
+pr_ins_may_write(const Fn *fn, const Ins *i, int is_amd64, bits call_clob, bits all_regs)
+{
+	bits m;
+
+	if (i->op == Onop || i->op == Odbgloc)
+		return 0;
+	if (i->op == Ocall)
+		return (rtype(i->arg[1]) == RCall)
+			? (call_clob | T.retregs(i->arg[1], 0))
+			: all_regs;
+	if (i->op == Oswap) {
+		m = 0;
+		if (isreg(i->arg[0]))
+			m |= BIT(i->arg[0].val);
+		if (isreg(i->arg[1]))
+			m |= BIT(i->arg[1].val);
+		return m;
+	}
+	if (i->op == Oblit0 || i->op == Oblit1)
+		return all_regs;
+	if (is_amd64) {
+		switch (i->op) {
+		case Osign:
+		case Oxmul:
+		case Oximul:
+		case Oxdiv:
+		case Oxidiv:
+		case Odiv:
+		case Orem:
+		case Oudiv:
+		case Ourem:
+			return all_regs;
+		default:
+			break;
+		}
+	}
+	m = isreg(i->to) ? BIT(i->to.val) : 0;
+	if (i->op == Osalloc || cr_ref_is_tls(fn, i->arg[0]) || cr_ref_is_tls(fn, i->arg[1]))
+		m |= call_clob;
+	return m;
+}
+
+static int
+pr_bwd_op_ok(const Ins *p, int is_amd64, int is_arm64)
+{
+	if (is_amd64) {
+		if (req(p->arg[0], p->to) || req(p->arg[1], p->to))
+			return 0;
+		return isload(p->op)
+			|| p->op == Oaddr || p->op == Ocopy
+			|| INRANGE(p->op, Oextsb, Ocast)
+			|| INRANGE(p->op, Oflag, Oflag1);
+	}
+	if (is_arm64) {
+		return isload(p->op)
+			|| p->op == Oaddr || p->op == Ocopy
+			|| p->op == Oadd || p->op == Osub || p->op == Oneg
+			|| p->op == Omul || p->op == Osqrt || p->op == Obswap
+			|| p->op == Oand || p->op == Oor || p->op == Oxor
+			|| p->op == Oshl || p->op == Oshr || p->op == Osar || p->op == Oror
+			|| p->op == Odiv || p->op == Oudiv || p->op == Orem || p->op == Ourem
+			|| INRANGE(p->op, Oextsb, Ocast)
+			|| INRANGE(p->op, Oflag, Oflag1)
+			|| INRANGE(p->op, Oxsel, Oxsel1);
+	}
+	return 0;
+}
+
+static void
+post_rega_copy_opt(Fn *fn)
+{
+	int is_amd64 = strncmp(T.name, "amd64", 5) == 0;
+	int is_arm64 = strncmp(T.name, "arm64", 5) == 0;
+	bits forbidden, all_regs, call_clob;
+	bits stk_has[8];
+	int8_t stk_src[8 * 64];
+	uint8_t stk_cls[8 * 64];
+	bits *cfg_has;
+	int8_t *cfg_src;
+	uint8_t *cfg_cls;
+	bits stk_in[16], stk_out[16], stk_gen[16], stk_kill[16], stk_jmp[16];
+	uint8_t stk_nop[16];
+	bits *in, *out, *bgen, *bkill, *bjmp;
+	uint8_t *blk_nop;
+	int converged;
+
+	if ((!is_amd64 && !is_arm64) || fn->nblk == 0)
+		return;
+	if (T.gpr0 + T.ngpr > 64 || T.fpr0 + T.nfpr > 64)
+		return;
+
+	forbidden = T.rglob | T.jtblclob;
+	all_regs = 0;
+	for (int r = T.gpr0; r < T.gpr0 + T.ngpr; r++)
+		all_regs |= BIT(r);
+	for (int r = T.fpr0; r < T.fpr0 + T.nfpr; r++)
+		all_regs |= BIT(r);
+	call_clob = 0;
+	for (int ri = 0; T.rsave[ri] >= 0; ri++) {
+		if (T.rsave[ri] < 64)
+			call_clob |= BIT(T.rsave[ri]);
+	}
+
+	blk_nop = (fn->nblk <= 16) ? stk_nop : emalloc((size_t)fn->nblk);
+	memset(blk_nop, 0, (size_t)fn->nblk);
+
+	/* Phase 1: Forward-CFG physical-register copy propagation and redundant copy removal. */
+	if (fn->nblk <= 8) {
+		cfg_has = stk_has;
+		cfg_src = stk_src;
+		cfg_cls = stk_cls;
+	} else {
+		cfg_has = emalloc((size_t)fn->nblk * sizeof(*cfg_has));
+		cfg_src = emalloc((size_t)fn->nblk * 64 * sizeof(*cfg_src));
+		cfg_cls = emalloc((size_t)fn->nblk * 64 * sizeof(*cfg_cls));
+	}
+
+	for (uint bi = 0; bi < fn->nblk; bi++) {
+		Blk *b = fn->rpo[bi];
+		bits has_copy;
+		int8_t copy_src[64];
+		uint8_t copy_cls[64];
+		int all_fwd = (bi > 0 && b->npred > 0);
+
+		for (uint pi = 0; all_fwd && pi < b->npred; pi++) {
+			if (b->pred[pi]->id >= bi)
+				all_fwd = 0;
+		}
+		if (all_fwd) {
+			uint p0 = b->pred[0]->id;
+			has_copy = cfg_has[p0];
+			for (uint pi = 1; has_copy && pi < b->npred; pi++)
+				has_copy &= cfg_has[b->pred[pi]->id];
+			if (has_copy) {
+				const int8_t *s0 = cfg_src + (size_t)p0 * 64;
+				const uint8_t *c0 = cfg_cls + (size_t)p0 * 64;
+				bits m = has_copy;
+				while (m) {
+					int r = bs_firstbit(m);
+					int8_t sr = s0[r];
+					uint8_t cl = c0[r];
+					int ok = 1;
+					m &= m - 1;
+					for (uint pi = 1; pi < b->npred; pi++) {
+						uint pid = b->pred[pi]->id;
+						if (cfg_src[(size_t)pid * 64 + r] != sr
+						|| cfg_cls[(size_t)pid * 64 + r] != cl) {
+							ok = 0;
+							break;
+						}
+					}
+					if (ok) {
+						copy_src[r] = sr;
+						copy_cls[r] = cl;
+					} else {
+						has_copy &= ~BIT(r);
+					}
+				}
+			}
+		} else {
+			has_copy = 0;
+		}
+
+		for (uint k = 0; k < b->nins; k++) {
+			Ins *i = &b->ins[k];
+			bits wmask;
+
+			if (i->op == Onop || i->op == Odbgloc)
+				continue;
+
+			if (pr_is_barrier(fn, i, is_amd64)) {
+				if (has_copy) {
+					wmask = pr_ins_may_write(fn, i, is_amd64, call_clob, all_regs);
+					if (wmask) {
+						has_copy &= ~wmask;
+						bits m = has_copy;
+						while (m) {
+							int r = bs_firstbit(m);
+							m &= m - 1;
+							if (wmask & BIT(copy_src[r]))
+								has_copy &= ~BIT(r);
+						}
+					}
+				}
+				continue;
+			}
+
+			if (has_copy) {
+				for (int n = 0; n < 2; n++) {
+					Ref a = i->arg[n];
+					int ar, sr, acls, ccls;
+					if (!isreg(a))
+						continue;
+					ar = (int)a.val;
+					if (!(has_copy & BIT(ar)))
+						continue;
+					sr = copy_src[ar];
+					if (sr == ar || (forbidden & BIT(sr)))
+						continue;
+					acls = argcls(i, n);
+					ccls = copy_cls[ar];
+					if (acls < 0)
+						continue;
+					if (!((ccls == Kl && KBASE(acls) == 0)
+					|| (ccls == Kd && KBASE(acls) == 1)
+					|| ccls == acls))
+						continue;
+					if (is_amd64 && i->op != Ocopy && req(i->arg[n], i->to))
+						continue;
+					if (is_amd64 && n == 1
+					&& (i->op == Oshl || i->op == Oshr || i->op == Osar || i->op == Oror))
+						continue;
+					if (is_amd64 && INRANGE(i->op, Oxsel, Oxsel1)
+					&& i->cls == Kw && isreg(i->to) && sr == (int)i->to.val)
+						continue;
+					if (i->op == Ocopy && i->cls != Kl && i->cls != Kd
+					&& isreg(i->to) && sr == (int)i->to.val)
+						continue;
+					i->arg[n] = TMP(sr);
+				}
+			}
+
+			/* Redundant full-width copy elimination (never delete Kw self-copy zero-ext). */
+			if (i->op == Ocopy && (i->cls == Kl || i->cls == Kd)
+			&& isreg(i->to) && isreg(i->arg[0])) {
+				int d = (int)i->to.val;
+				int sr = (int)i->arg[0].val;
+				if (d == sr
+				|| ((has_copy & BIT(d)) && copy_src[d] == sr && copy_cls[d] == i->cls)
+				|| ((has_copy & BIT(sr)) && copy_src[sr] == d && copy_cls[sr] == i->cls)) {
+					*i = (Ins){.op = Onop};
+					blk_nop[b->id] = 1;
+					continue;
+				}
+			}
+
+			if (has_copy) {
+				wmask = pr_ins_may_write(fn, i, is_amd64, call_clob, all_regs);
+				if (wmask) {
+					has_copy &= ~wmask;
+					bits m = has_copy;
+					while (m) {
+						int r = bs_firstbit(m);
+						m &= m - 1;
+						if (wmask & BIT(copy_src[r]))
+							has_copy &= ~BIT(r);
+					}
+				}
+			}
+
+			if (i->op == Ocopy && isreg(i->to) && isreg(i->arg[0])) {
+				int d = (int)i->to.val;
+				int sr = (int)i->arg[0].val;
+				if (d != sr && !(forbidden & BIT(d)) && !(forbidden & BIT(sr))) {
+					copy_src[d] = (int8_t)sr;
+					copy_cls[d] = (uint8_t)i->cls;
+					has_copy |= BIT(d);
+				}
+			}
+		}
+
+		cfg_has[b->id] = has_copy;
+		if (has_copy) {
+			int8_t *ds = cfg_src + (size_t)b->id * 64;
+			uint8_t *dc = cfg_cls + (size_t)b->id * 64;
+			bits m = has_copy;
+			while (m) {
+				int r = bs_firstbit(m);
+				m &= m - 1;
+				ds[r] = copy_src[r];
+				dc[r] = copy_cls[r];
+			}
+		}
+	}
+
+	if (cfg_has != stk_has) {
+		free(cfg_has);
+		free(cfg_src);
+		free(cfg_cls);
+	}
+
+	/* Phase 2: Exact post-Phase-1 physical-register backward liveness via per-block (gen, kill). */
+	if (fn->nblk <= 16) {
+		in = stk_in;
+		out = stk_out;
+		bgen = stk_gen;
+		bkill = stk_kill;
+		bjmp = stk_jmp;
+	} else {
+		in = emalloc((size_t)fn->nblk * sizeof(*in));
+		out = emalloc((size_t)fn->nblk * sizeof(*out));
+		bgen = emalloc((size_t)fn->nblk * sizeof(*bgen));
+		bkill = emalloc((size_t)fn->nblk * sizeof(*bkill));
+		bjmp = emalloc((size_t)fn->nblk * sizeof(*bjmp));
+	}
+
+	for (uint bi = 0; bi < fn->nblk; bi++) {
+		Blk *b = fn->rpo[bi];
+		bits g = 0, kl = 0, ju = 0;
+
+		for (uint k = 0; k < b->nins; k++) {
+			const Ins *i = &b->ins[k];
+			bits rd, ki;
+			if (i->op == Onop || i->op == Odbgloc)
+				continue;
+			rd = pr_ins_reads(fn, i, is_amd64, all_regs);
+			if (i->op == Ocall) {
+				bits retm = (rtype(i->arg[1]) == RCall)
+					? T.retregs(i->arg[1], 0)
+					: 0;
+				ki = call_clob | retm;
+			} else {
+				ki = pr_ins_must_kill(i, is_amd64);
+			}
+			g |= rd & ~kl;
+			kl |= ki;
+		}
+		if (b->jmp.type == Jret0) {
+			if (rtype(b->jmp.arg) == RCall)
+				ju |= T.retregs(b->jmp.arg, 0);
+			else if (fn->retok == 1 && rtype(fn->retarg) == RCall)
+				ju |= T.retregs(fn->retarg, 0);
+			else
+				ju |= all_regs;
+		} else if (isret(b->jmp.type)) {
+			ju |= all_regs;
+		} else if (rtype(b->jmp.arg) == RCall) {
+			ju |= T.retregs(b->jmp.arg, 0);
+		} else if (isreg(b->jmp.arg)) {
+			ju |= BIT(b->jmp.arg.val);
+		}
+
+		bgen[b->id] = g;
+		bkill[b->id] = kl;
+		bjmp[b->id] = ju;
+		in[b->id] = 0;
+		out[b->id] = 0;
+	}
+
+	converged = 0;
+	for (int iter = 0; iter < 64; iter++) {
+		int changed = 0;
+
+		for (uint bi = fn->nblk; bi > 0; bi--) {
+			Blk *b = fn->rpo[bi - 1];
+			bits live = bjmp[b->id];
+
+			if (b->s1)
+				live |= in[b->s1->id];
+			if (b->s2)
+				live |= in[b->s2->id];
+			if (b->jmp.type == Jjtbl) {
+				for (uint32_t j = 0; j < b->njtbl; j++) {
+					if (b->jtbl[j])
+						live |= in[b->jtbl[j]->id];
+				}
+			}
+
+			out[b->id] = live;
+			live = bgen[b->id] | (live & ~bkill[b->id]);
+
+			if (live != in[b->id]) {
+				in[b->id] = live;
+				changed = 1;
+			}
+		}
+
+		if (!changed) {
+			converged = 1;
+			break;
+		}
+	}
+
+	/* Phase 3: Backward dead-copy elimination, def-copy coalescing, and Onop compaction. */
+	if (converged) {
+		for (uint bi = 0; bi < fn->nblk; bi++) {
+			Blk *b = fn->rpo[bi];
+			bits live = out[b->id];
+
+			for (uint k = b->nins; k > 0; k--) {
+				Ins *i = &b->ins[k - 1];
+				if (i->op == Onop || i->op == Odbgloc)
+					continue;
+
+				if (i->op == Ocopy && isreg(i->to)
+				&& !(forbidden & BIT(i->to.val))
+				&& !(live & BIT(i->to.val))) {
+					*i = (Ins){.op = Onop};
+					blk_nop[b->id] = 1;
+					continue;
+				}
+
+				if (i->op == Ocopy && isreg(i->to) && isreg(i->arg[0])) {
+					int rB = (int)i->to.val;
+					int rA = (int)i->arg[0].val;
+					if (rB != rA
+					&& !(forbidden & BIT(rB)) && !(forbidden & BIT(rA))
+					&& !(live & BIT(rA))) {
+						int steps = 0;
+						int coalesced = 0;
+						for (uint j = k - 1; j > 0 && steps < 6; j--) {
+							Ins *p = &b->ins[j - 1];
+							bits pread, pwrite;
+							if (p->op == Onop || p->op == Odbgloc)
+								continue;
+							steps++;
+							if (pr_is_barrier(fn, p, is_amd64))
+								break;
+							pread = pr_ins_reads(fn, p, is_amd64, all_regs);
+							pwrite = pr_ins_may_write(fn, p, is_amd64, call_clob, all_regs);
+							if (isreg(p->to) && (int)p->to.val == rA) {
+								if (p->cls == i->cls
+								&& pr_ins_must_kill(p, is_amd64) == BIT(rA)
+								&& !(pwrite & ~BIT(rA))
+								&& !(p->op == Ocopy && p->cls != Kl && p->cls != Kd && req(p->arg[0], TMP(rB)))
+								&& pr_bwd_op_ok(p, is_amd64, is_arm64)) {
+									p->to = TMP(rB);
+									*i = (Ins){.op = Onop};
+									blk_nop[b->id] = 1;
+									coalesced = 1;
+								}
+								break;
+							}
+							if ((pread | pwrite) & (BIT(rA) | BIT(rB)))
+								break;
+						}
+						if (coalesced)
+							continue;
+					}
+				}
+
+				if (i->op == Ocall) {
+					bits retm = (rtype(i->arg[1]) == RCall)
+						? T.retregs(i->arg[1], 0)
+						: 0;
+					live &= ~(call_clob | retm);
+					live |= pr_ins_reads(fn, i, is_amd64, all_regs);
+				} else {
+					live &= ~pr_ins_must_kill(i, is_amd64);
+					live |= pr_ins_reads(fn, i, is_amd64, all_regs);
+				}
+			}
+		}
+	}
+
+	if (in != stk_in) {
+		free(in);
+		free(out);
+		free(bgen);
+		free(bkill);
+		free(bjmp);
+	}
+
+	for (uint bi = 0; bi < fn->nblk; bi++) {
+		Blk *b = fn->rpo[bi];
+		uint w = 0;
+		if (!blk_nop[b->id])
+			continue;
+		for (uint k = 0; k < b->nins; k++) {
+			if (b->ins[k].op != Onop) {
+				if (w != k)
+					b->ins[w] = b->ins[k];
+				w++;
+			}
+		}
+		b->nins = w;
+	}
+
+	if (blk_nop != stk_nop)
+		free(blk_nop);
+}
+
 static void
 reuse_const_regs(Fn *fn)
 {
@@ -3599,6 +4182,7 @@ compact_spill_slots(Fn *fn)
 	fuse_dead_reloads(fn);
 	unified_reordered = color_spill_slots(fn);
 	batch_slot_rc_dec(fn, unified_reordered);
+	post_rega_copy_opt(fn);
 	reuse_const_regs(fn);
 	merged = merge_hlt_tails(fn);
 	merged |= merge_jmp_tails(fn, nrpo);

@@ -1,0 +1,244 @@
+# Regression fixture for post-rega physical-register copy propagation,
+# exact-liveness dead-copy elimination, and backward def-copy coalescing
+# (vendor/qbe/spill.c post_rega_copy_opt).
+
+# Positive control 1: intra-block copy propagation + redundant copy elimination.
+# %a is saved to a callee-saved reg for use after the call; Phase 1 propagates
+# the original arg register into the store and eliminates the redundant reg-reg
+# mov restoring arg0 before the call.
+export function l $prc_pos_fwd_dead(l %a, l %b, l %out) {
+@start
+	storel %b, %out
+	%p1 =l add %out, 8
+	storel %a, %p1
+	%r =l call $prc_sum2(l %a, l %b)
+	%res =l add %r, %a
+	ret %res
+}
+
+# Positive control 2: forward-CFG join where both predecessors preserve the
+# entry copy of %a into a callee-saved reg; at @join Phase 1 intersects both
+# predecessors and deletes the redundant Kl copy restoring arg1 before the call.
+export function l $prc_pos_cfg_fwd(w %cond, l %a, l %b, l %out) {
+@start
+	jnz %cond, @left, @right
+@left
+	%l1 =l add %b, 1
+	storel %l1, %out
+	jmp @join
+@right
+	%r1 =l add %b, 2
+	storel %r1, %out
+	jmp @join
+@join
+	%v =l phi @left %l1, @right %r1
+	%c =l call $prc_sum2(l %v, l %a)
+	%res =l add %c, %a
+	ret %res
+}
+
+# Positive control 3: Phase 3 backward dead-copy elimination and def-copy
+# coalescing across register reloads/bounds checks.
+export function l $prc_pos_bwd_coal(l %env, w %idx) {
+@start
+	%p8 =l add %env, 8
+	%a =l loadl %p8
+	%p16 =l add %env, 16
+	%b =l loadl %p16
+	%p24 =l add %env, 24
+	%c =l loadl %p24
+	%p32 =l add %env, 32
+	%d =l loadl %p32
+	%p40 =l add %env, 40
+	%e =l loadl %p40
+	%p48 =l add %env, 48
+	%f =l loadl %p48
+	%p56 =l add %env, 56
+	%g =l loadl %p56
+	%p64 =l add %a, 32
+	%q =l loadl %p64
+	%ix =l extsw %idx
+	%len =l loadl %q
+	%cmp =w cugel %ix, %len
+	jnz %cmp, @oob, @ok
+@oob
+	call $prc_sum2(l %ix, l %len)
+	hlt
+@ok
+	%p4 =l add %q, 8
+	%ptr =l add %p4, %ix
+	%v =w loadub %ptr
+	%v64 =l extuw %v
+	%z =l add %c, %v64
+	%r1 =l call $prc_sum3(l %a, l %b, l %z)
+	%r2 =l call $prc_sum3(l %d, l %e, l %f)
+	%r3 =l call $prc_sum3(l %g, l %a, l %b)
+	%s1 =l add %r1, %r2
+	%s2 =l add %s1, %r3
+	%s3 =l add %s2, %d
+	%s4 =l add %s3, %e
+	%s5 =l add %s4, %f
+	%s6 =l add %s5, %g
+	ret %s6
+}
+
+# Positive control 4: multiple return branches merged by simpljmp() into a
+# unified empty-arg Jret0 block. Phase 2 must consult fn->retok / fn->retarg
+# so the return register stays live and return movs are never deleted.
+export function l $prc_pos_unified_ret(w %sel, l %a, l %b, l %c) {
+@start
+	%c1 =w ceqw %sel, 0
+	jnz %c1, @r0, @c2
+@r0
+	%x0 =l add %a, %b
+	ret %x0
+@c2
+	%c3 =w ceqw %sel, 1
+	jnz %c3, @r1, @r2
+@r1
+	%x1 =l sub %b, %c
+	ret %x1
+@r2
+	%x2 =l xor %a, %c
+	ret %x2
+}
+
+# Negative control 1: Kw zero-extension and Kw copy must NEVER be deleted or
+# propagated into a Kl use when the upper 32 bits are dirty (including Kw
+# self-copy on return value from call).
+export function l $prc_neg_kw_zeroext(l %raw, l %out) {
+@start
+	%w =w copy %raw
+	%z =l extuw %w
+	storel %raw, %out
+	%p1 =l add %out, 8
+	storel %z, %p1
+	%r =l call $prc_id(l %raw)
+	%rw =w copy %r
+	%rz =l extuw %rw
+	%sum =l add %rz, %z
+	ret %sum
+}
+
+# Negative control 1b: Kw move-back (w19 <- w0; w0 <- w19) must NOT be folded
+# into a Kw self-copy (which emitters drop, losing upper-32 zero-extension).
+export function w $prc_neg_kw_moveback(w %p) {
+@start
+	%t =w call $prc_idw(w %p)
+	%r =w call $prc_sum2w(w %p, w %t)
+	ret %r
+}
+
+# Negative control 2: amd64 Oxsel (cmovcc) conditionally writes `to` and
+# implicitly reads `to` on the false path; Phase 2/3 must keep `to` live and
+# never drop or corrupt the false-path value.
+export function l $prc_neg_amd64_xsel(w %cond1, w %cond2, l %a, l %b, l %c) {
+@start
+	jnz %cond1, @t1, @f1
+@t1
+	jmp @m1
+@f1
+	jmp @m1
+@m1
+	%x =l phi @t1 %a, @f1 %b
+	jnz %cond2, @t2, @f2
+@t2
+	jmp @m2
+@f2
+	jmp @m2
+@m2
+	%y =l phi @t2 %x, @f2 %c
+	%z =l add %x, %y
+	ret %z
+}
+
+# Negative control 3: 2-register and 3-register cyclic swaps (triggers Oswap
+# in rega). Oswap must act as a barrier and invalidate both operands.
+export function l $prc_neg_swap_cycle(w %n, l %a0, l %b0, l %c0, l %x0, l %y0) {
+@start
+	jmp @loop
+@loop
+	%i =w phi @start 0, @body %i1
+	%a =l phi @start %a0, @body %b
+	%b =l phi @start %b0, @body %c
+	%c =l phi @start %c0, @body %a
+	%x =l phi @start %x0, @body %y
+	%y =l phi @start %y0, @body %x
+	%cmp =w csltw %i, %n
+	jnz %cmp, @body, @done
+@body
+	%i1 =w add %i, 1
+	jmp @loop
+@done
+	%s1 =l mul %a, 3
+	%s2 =l mul %b, 5
+	%s3 =l mul %c, 7
+	%s4 =l mul %x, 11
+	%s5 =l mul %y, 13
+	%t1 =l add %s1, %s2
+	%t2 =l add %s3, %s4
+	%t3 =l add %t1, %t2
+	%res =l add %t3, %s5
+	ret %res
+}
+
+# Negative control 4: loop back-edge modifies source register; Phase 1 forward
+# CFG copy propagation must NOT propagate across the back-edge into @loop.
+export function l $prc_neg_loop_backedge(w %n, l %init, l %step, l %out) {
+@start
+	%x0 =l copy %init
+	jmp @loop
+@loop
+	%i =w phi @start 0, @body %i1
+	%acc =l phi @start 0, @body %acc1
+	%cur =l phi @start %x0, @body %nxt
+	%cmp =w csltw %i, %n
+	jnz %cmp, @body, @done
+@body
+	%off =l extsw %i
+	%off8 =l shl %off, 3
+	%dst =l add %out, %off8
+	storel %cur, %dst
+	%acc1 =l add %acc, %cur
+	%nxt =l add %cur, %step
+	%i1 =w add %i, 1
+	jmp @loop
+@done
+	ret %acc
+}
+
+# Negative control 5: caller-saved register copied before a call must be
+# invalidated across Ocall so post-call uses do not read a clobbered register.
+export function l $prc_neg_call_clobber(l %a, l %b, l %out) {
+@start
+	%v1 =l add %a, %b
+	call $prc_clobber()
+	storel %v1, %out
+	%p1 =l add %out, 8
+	storel %a, %p1
+	%p2 =l add %out, 16
+	storel %b, %p2
+	%s =l add %v1, %a
+	%res =l add %s, %b
+	ret %res
+}
+
+# Negative control 6: signed/unsigned div/rem (amd64 implicit RAX/RDX) and
+# large struct blit (Oblit0/Oblit1 clobbering RDI/RSI/RCX on amd64).
+export function l $prc_neg_div_rem_blit(l %a, l %b, l %src, l %dst) {
+@start
+	%sd =l div %a, %b
+	%sr =l rem %a, %b
+	%ud =l udiv %a, %b
+	%ur =l urem %a, %b
+	blit %src, %dst, 64
+	%w0 =l loadl %dst
+	%p56 =l add %dst, 56
+	%w7 =l loadl %p56
+	%t1 =l add %sd, %sr
+	%t2 =l add %ud, %ur
+	%t3 =l add %t1, %t2
+	%t4 =l add %w0, %w7
+	%res =l add %t3, %t4
+	ret %res
+}
