@@ -269,7 +269,8 @@ case "$HOST" in
   *) HT="" ;;
 esac
 host_run() { # $1 label, $2 object or assembly file
-  "$CC_BIN" -O1 $DRV_SAN "$DIR/check.c" "$2" -o "$TMP_DIR/check_$1"
+  # shellcheck disable=SC2086
+  "$CC_BIN" -O1 $DRV_SAN "$TMP_DIR/check.o" "$2" -o "$TMP_DIR/check_$1"
   "$TMP_DIR/check_$1" > "$TMP_DIR/check_$1.out" || {
     cat "$TMP_DIR/check_$1.out" >&2
     fail "host $1: C driver reported failures"
@@ -278,6 +279,8 @@ host_run() { # $1 label, $2 object or assembly file
   echo "p122 host $HT $1: 243712 checks (14 functions x 512 x 34), bad 0"
 }
 if [ -n "$HT" ]; then
+  # shellcheck disable=SC2086
+  "$CC_BIN" -O1 $DRV_SAN -c "$DIR/check.c" -o "$TMP_DIR/check.o"
   host_run text "$TMP_DIR/d_$HT.s"
   if [ "$HT" = arm64_apple ]; then
     host_run obj "$TMP_DIR/d.o"

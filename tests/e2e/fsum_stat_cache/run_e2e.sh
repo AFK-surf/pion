@@ -46,6 +46,28 @@ sha256_of() {
   fi
 }
 
+# Read the index once per build. The last row for each key wins.
+check_usig_sizes() {
+  python3 -S - "$1" "$2" "$3" <<'PY'
+from pathlib import Path
+import sys
+
+root, mode, label = Path(sys.argv[1]), sys.argv[2], sys.argv[3]
+sizes = {}
+with (root / "index.tsv").open() as index:
+    for line in index:
+        key, size, *_ = line.split("\t")
+        sizes[key] = size
+for h in (root / "usig").glob("*.sigh"):
+    key = "usig:" + h.stem
+    want = sum(p.stat().st_size for p in (h, h.with_suffix(".sig"), h.with_suffix(".stub"),
+                                          h.with_suffix(".peff")) if p.exists())
+    actual = int(sizes.get(key, -1))
+    if actual < want or (mode == "exact" and actual != want):
+        raise SystemExit(f"FAIL: {label} index.tsv size for {key} ({actual}), disk ({want})")
+PY
+}
+
 # Sections 1-11 and 12-14 have separate fixtures. Keep 12 and 13
 # together: they share the checked-input and diagnostic helpers.
 summary_cases() {
@@ -188,20 +210,16 @@ for o in "$CAS2"/obj/*.osha; do
   # Verify index.tsv accounts for both .o and .osha sizes.
   ek=$(basename "$o" .osha)
   idx_sz=$(awk -F '\t' -v k="$ek" '$1 == k { print $2 }' "$CAS2/index.tsv" | tail -n 1)
-  want_sz=$(python3 -c 'import os,sys; print(os.path.getsize(sys.argv[1]) + os.path.getsize(sys.argv[2]))' "$obj" "$o")
+  obj_sz=$(wc -c < "$obj")
+  sidecar_sz=$(wc -c < "$o")
+  want_sz=$((obj_sz + sidecar_sz))
   [ -n "$idx_sz" ] && [ "$idx_sz" -ge "$want_sz" ] || fail "index.tsv size for $ek ($idx_sz) < .o+.osha ($want_sz)"
   # A sidecar whose fingerprint no longer matches is ignored.
   printf 'x:1:2:3:4\t%s\n' "$(printf '0%.0s' $(seq 64))" > "$o"
   n_osha=$((n_osha + 1))
 done
 [ "$n_osha" -gt 0 ] || fail "no obj/*.osha recorded"
-for h in "$CAS2"/usig/*.sigh; do
-  [ -e "$h" ] || continue
-  uk="usig:$(basename "$h" .sigh)"
-  idx_sz=$(awk -F '\t' -v k="$uk" '$1 == k { print $2 }' "$CAS2/index.tsv" | tail -n 1)
-  want_sz=$(python3 -c 'import os,sys; print(sum(os.path.getsize(p) for p in sys.argv[1:] if os.path.exists(p)))' "${h%.sigh}.sig" "${h%.sigh}.stub" "${h%.sigh}.peff" "$h")
-  [ -n "$idx_sz" ] && [ "$idx_sz" -ge "$want_sz" ] || fail "index.tsv size for $uk ($idx_sz) < .sig+.stub+.sigh ($want_sz)"
-done
+check_usig_sizes "$CAS2" minimum "stale osha"
 build "$CAS2" || fail "stale osha build failed"
 expect_run "v-24:147" "stale osha"
 same_as_cold "stale osha"
@@ -318,13 +336,7 @@ for cmode in before_ack after_sig; do
   n_stub=$(ls "$FCAS"/usig/*.stub 2>/dev/null | wc -l | tr -d ' ')
   [ "$n_sig" -eq 8 ] && [ "$n_sigh" -eq 8 ] && [ "$n_stub" -eq 8 ] \
     || fail "fork crash $cmode sidecar counts: sig=$n_sig sigh=$n_sigh stub=$n_stub (want 8/8/8)"
-  for h in "$FCAS"/usig/*.sigh; do
-    uk="usig:$(basename "$h" .sigh)"
-    idx_sz=$(awk -F '\t' -v k="$uk" '$1 == k { print $2 }' "$FCAS/index.tsv" | tail -n 1)
-    want_sz=$(python3 -c 'import os,sys; print(sum(os.path.getsize(p) for p in sys.argv[1:] if os.path.exists(p)))' "${h%.sigh}.sig" "${h%.sigh}.stub" "${h%.sigh}.peff" "$h")
-    [ -n "$idx_sz" ] && [ "$idx_sz" -eq "$want_sz" ] \
-      || fail "fork crash $cmode index.tsv size for $uk ($idx_sz) != disk ($want_sz)"
-  done
+  check_usig_sizes "$FCAS" exact "fork crash $cmode"
 done
 echo "  fork crash before_ack & after_sig: 8/8 sig/sigh/stub & index.tsv exact (OK)"
 
@@ -418,13 +430,7 @@ n_sigh4=$(ls "$FCAS4"/usig/*.sigh 2>/dev/null | wc -l | tr -d ' ')
 n_stub4=$(ls "$FCAS4"/usig/*.stub 2>/dev/null | wc -l | tr -d ' ')
 [ "$n_sig4" -eq 4 ] && [ "$n_sigh4" -eq 4 ] && [ "$n_stub4" -eq 4 ] \
   || fail "fork4 big sidecar counts: sig=$n_sig4 sigh=$n_sigh4 stub=$n_stub4 (want 4/4/4)"
-for h in "$FCAS4"/usig/*.sigh; do
-  uk="usig:$(basename "$h" .sigh)"
-  idx_sz=$(awk -F '\t' -v k="$uk" '$1 == k { print $2 }' "$FCAS4/index.tsv" | tail -n 1)
-  want_sz=$(python3 -c 'import os,sys; print(sum(os.path.getsize(p) for p in sys.argv[1:] if os.path.exists(p)))' "${h%.sigh}.sig" "${h%.sigh}.stub" "${h%.sigh}.peff" "$h")
-  [ -n "$idx_sz" ] && [ "$idx_sz" -eq "$want_sz" ] \
-    || fail "fork4 big index.tsv size for $uk ($idx_sz) != disk ($want_sz)"
-done
+check_usig_sizes "$FCAS4" exact "fork4 big"
 echo "  narrow --jobs 4: <16 KiB stays in-process & >=16 KiB forks + recovers 4/4 sidecars (OK)"
 
 echo "=== fsum/hstat/osha [9/14]: cold build pre-records .fsum for simple/builtin-ctor consts (warm #1 HIT) ==="

@@ -475,7 +475,7 @@ done
 cat >> "$E2E_CMDS" <<'E2E'
 # Each static command needs a trailing `# shard K`. e2e-shards.py rebalance adjusts these marks.
 # PR-3: multi-package workspace topological parallel build (hoisted to avoid 22s tail straggler).
-sh "$ROOT_DIR/tests/e2e/ws_parallel_build/run_e2e.sh" "$PIONC2"  # shard 1
+sh "$ROOT_DIR/tests/e2e/ws_parallel_build/run_e2e.sh" "$PIONC2"  # shard 2
 # fsum/hstat/osha: package signature summary CAS (fsum:<key>, .sigh per unit), stat-fingerprint source hash cache and object hash sidecars (cold -> MISS -> HIT, body edit HIT, signature edit MISS, truncated / tampered summaries, same-size same-mtime rewrite, stale sidecars; every incremental binary == cold).
 sh "$ROOT_DIR/tests/e2e/fsum_stat_cache/run_e2e.sh" "$PIONC2"  # shard 0
 # Compile-time builtins include_str / include_bytes / pkg_version / build_define + -D (Native + Wasm32, both blob paths, error codes, CAS keys, pipeline seams).
@@ -492,7 +492,7 @@ sh "$ROOT_DIR/std/tls/e2e/run_e2e.sh" "$PIONC2"  # shard 1
 # E2E: testmeta CAS fast path, streaming test SSA, and invalidation soundness.
 sh "$ROOT_DIR/tests/e2e/testmeta_cas/run_e2e.sh" "$PIONC2"  # shard 1
 # Folded [4/6] std/* + text_stats + regex 13/13 ReDoS + init + doc, strict .pionstub, dogfood release apps, [5/6] standalone e2e, and [6/6] TLS/flagship.
-sh "$ROOT_DIR/scripts/verify-all.sh" --group std_tests  # shard 1
+sh "$ROOT_DIR/scripts/verify-all.sh" --group std_tests  # shard 2
 sh "$ROOT_DIR/tests/e2e/cas_pin_and_cstub_deps/run_e2e.sh" "$PIONC2"  # shard 1
 # pionc install (path / git / registry).
 sh "$ROOT_DIR/tests/e2e/pkg_install/run_e2e.sh" "$PIONC2"  # shard 2

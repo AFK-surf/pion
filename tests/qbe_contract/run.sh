@@ -11,7 +11,7 @@
 #   (b) check_abi.py: the prologues / epilogues / stack probes QBE really emits
 #       for abi_frame.ssa, through the text emitter and the object writers, on
 #       amd64_sysv, arm64, amd64_win and arm64_win, plus its mutation self-test.
-# usage: run.sh <qbe>   (< 1 s; no pionc, no assembler, no Windows host needed)
+# usage: run.sh <qbe>   (needs a host C compiler and assembler, no pionc)
 set -eu
 
 QBE="${1:?usage: run.sh <qbe>}"
@@ -318,10 +318,11 @@ int main(void) {
 }
 EOF
 "$QBE" -K -o "$TMP/rsb_host.s" "$RSB"
-"$CC_BIN" -O2 "$TMP/rsb_main.c" "$TMP/rsb_host.s" -o "$TMP/rsb_run"
+"$CC_BIN" -O2 "$TMP/rsb_main.c" -c -o "$TMP/rsb_main.o"
+"$CC_BIN" -O2 "$TMP/rsb_main.o" "$TMP/rsb_host.s" -o "$TMP/rsb_run"
 "$TMP/rsb_run"
 "$QBE" -K --obj -o "$TMP/rsb_host.o" "$RSB"
-"$CC_BIN" -O2 "$TMP/rsb_main.c" "$TMP/rsb_host.o" -o "$TMP/rsb_run_obj"
+"$CC_BIN" -O2 "$TMP/rsb_main.o" "$TMP/rsb_host.o" -o "$TMP/rsb_run_obj"
 "$TMP/rsb_run_obj"
 echo "[PASS] rc_slot_batch: amd64_sysv/amd64_win/arm64/arm64_apple/rv64 (-K, text + --obj) + host run (exact counts incl. dup==2)"
 
@@ -469,10 +470,11 @@ int main(void) {
 }
 EOF
 "$QBE" -K -o "$TMP/crr_host.s" "$CRR"
-"$CC_BIN" -O2 "$TMP/crr_main.c" "$TMP/crr_host.s" -o "$TMP/crr_run"
+"$CC_BIN" -O2 "$TMP/crr_main.c" -c -o "$TMP/crr_main.o"
+"$CC_BIN" -O2 "$TMP/crr_main.o" "$TMP/crr_host.s" -o "$TMP/crr_run"
 "$TMP/crr_run"
 "$QBE" -K --obj -o "$TMP/crr_host.o" "$CRR"
-"$CC_BIN" -O2 "$TMP/crr_main.c" "$TMP/crr_host.o" -o "$TMP/crr_run_obj"
+"$CC_BIN" -O2 "$TMP/crr_main.o" "$TMP/crr_host.o" -o "$TMP/crr_run_obj"
 "$TMP/crr_run_obj"
 echo "[PASS] const_reg_reuse: amd64_sysv/amd64_win/arm64/arm64_apple (-K, text + --obj) + host run (sym/cfg/imm64/backedge/call-clobber)"
 
@@ -649,10 +651,11 @@ int main(void) {
 }
 EOF
 "$QBE" -K -o "$TMP/srd_host.s" "$SRD"
-"$CC_BIN" -O2 "$TMP/srd_main.c" "$TMP/srd_host.s" -o "$TMP/srd_run"
+"$CC_BIN" -O2 "$TMP/srd_main.c" -c -o "$TMP/srd_main.o"
+"$CC_BIN" -O2 "$TMP/srd_main.o" "$TMP/srd_host.s" -o "$TMP/srd_run"
 "$TMP/srd_run"
 "$QBE" -K --obj -o "$TMP/srd_host.o" "$SRD"
-"$CC_BIN" -O2 "$TMP/srd_main.c" "$TMP/srd_host.o" -o "$TMP/srd_run_obj"
+"$CC_BIN" -O2 "$TMP/srd_main.o" "$TMP/srd_host.o" -o "$TMP/srd_run_obj"
 "$TMP/srd_run_obj"
 echo "[PASS] shared_replicatedispatch: amd64_sysv/amd64_win/arm64/arm64_apple (-K, text + --obj) + dead-owner promotion + arm64 far=1 + host run"
 
@@ -887,13 +890,14 @@ int main(void) {
 }
 EOF
 "$QBE" -K -o "$TMP/ne32_host.s" "$NE32"
-"$CC_BIN" -O2 "$TMP/ne32_main.c" "$TMP/ne32_host.s" -o "$TMP/ne32_run"
+"$CC_BIN" -O2 "$TMP/ne32_main.c" -c -o "$TMP/ne32_main.o"
+"$CC_BIN" -O2 "$TMP/ne32_main.o" "$TMP/ne32_host.s" -o "$TMP/ne32_run"
 "$TMP/ne32_run"
 "$QBE" -K --obj -o "$TMP/ne32_host.o" "$NE32"
-"$CC_BIN" -O2 "$TMP/ne32_main.c" "$TMP/ne32_host.o" -o "$TMP/ne32_run_obj"
+"$CC_BIN" -O2 "$TMP/ne32_main.o" "$TMP/ne32_host.o" -o "$TMP/ne32_run_obj"
 "$TMP/ne32_run_obj"
 "$QBE" --obj -o "$TMP/ne32_host_fast.o" "$NE32"
-"$CC_BIN" -O2 "$TMP/ne32_main.c" "$TMP/ne32_host_fast.o" -o "$TMP/ne32_run_obj_fast"
+"$CC_BIN" -O2 "$TMP/ne32_main.o" "$TMP/ne32_host_fast.o" -o "$TMP/ne32_run_obj_fast"
 "$TMP/ne32_run_obj_fast"
 echo "[PASS] narrow_ext32: amd64_sysv/amd64_win/arm64/arm64_apple/rv64 (-K, text + --obj + fast --obj) + sel0/chain/kl_dirty + shared-Kl, Kl-jtbl, 3-level-chain & bitopt-rotate negative controls + host run"
 
@@ -1125,10 +1129,11 @@ int main(void) {
 }
 EOF
 "$QBE" -K -o "$TMP/prc_host.s" "$PRC"
-"$CC_BIN" -O2 "$TMP/prc_main.c" "$TMP/prc_host.s" -o "$TMP/prc_run"
+"$CC_BIN" -O2 "$TMP/prc_main.c" -c -o "$TMP/prc_main.o"
+"$CC_BIN" -O2 "$TMP/prc_main.o" "$TMP/prc_host.s" -o "$TMP/prc_run"
 "$TMP/prc_run"
 "$QBE" -K --obj -o "$TMP/prc_host.o" "$PRC"
-"$CC_BIN" -O2 "$TMP/prc_main.c" "$TMP/prc_host.o" -o "$TMP/prc_run_obj"
+"$CC_BIN" -O2 "$TMP/prc_main.o" "$TMP/prc_host.o" -o "$TMP/prc_run_obj"
 "$TMP/prc_run_obj"
 echo "[PASS] post_rega_copy: amd64_sysv/amd64_win/arm64/arm64_apple/rv64 (-K, text + --obj) + fwd/cfg/bwd/unified-ret + 8 negative controls + host run"
 
@@ -1235,10 +1240,11 @@ int main(void) {
 }
 EOF
 "$QBE" -K -o "$TMP/csi_host.s" "$CSI"
-"$CC_BIN" -O2 "$TMP/csi_main.c" "$TMP/csi_host.s" -o "$TMP/csi_run"
+"$CC_BIN" -O2 "$TMP/csi_main.c" -c -o "$TMP/csi_main.o"
+"$CC_BIN" -O2 "$TMP/csi_main.o" "$TMP/csi_host.s" -o "$TMP/csi_run"
 "$TMP/csi_run"
 "$QBE" -K --obj -o "$TMP/csi_host.o" "$CSI"
-"$CC_BIN" -O2 "$TMP/csi_main.c" "$TMP/csi_host.o" -o "$TMP/csi_run_obj"
+"$CC_BIN" -O2 "$TMP/csi_main.o" "$TMP/csi_host.o" -o "$TMP/csi_run_obj"
 "$TMP/csi_run_obj"
 echo "[PASS] compile_speed_invariants: 6 targets (-K, text + --obj + --obj-batch) + rematindex/foldload/elimsunk/nwords2 + host run"
 
@@ -1372,9 +1378,10 @@ int main(void) {
 }
 EOF
 "$QBE" -K -o "$TMP/e184_host.s" "$E184"
-"$CC_BIN" -O2 "$TMP/e184_main.c" "$TMP/e184_host.s" -o "$TMP/e184_run"
+"$CC_BIN" -O2 "$TMP/e184_main.c" -c -o "$TMP/e184_main.o"
+"$CC_BIN" -O2 "$TMP/e184_main.o" "$TMP/e184_host.s" -o "$TMP/e184_run"
 "$TMP/e184_run"
 "$QBE" -K --obj -o "$TMP/e184_host.o" "$E184"
-"$CC_BIN" -O2 "$TMP/e184_main.c" "$TMP/e184_host.o" -o "$TMP/e184_run_obj"
+"$CC_BIN" -O2 "$TMP/e184_main.o" "$TMP/e184_host.o" -o "$TMP/e184_run_obj"
 "$TMP/e184_run_obj"
 echo "[PASS] ssa_obj_live_speed: 6 targets (-K, text + --obj) + ssa boundaries/neg-phi/selfloop + rpo-liveness + live-pool-gt64 + host run"
