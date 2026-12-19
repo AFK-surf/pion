@@ -1684,7 +1684,18 @@ fn mg_build_top_defs(tc : TypeChecker) -> Map[String, MgTopDef] {
 }
 
 ///|
+struct MgRmCacheEntry {
+  edges : Array[String]
+  meta : Option[(String, String, FnInfo)]
+  needs_meta : Bool
+}
+
+///|
 struct MgShadowBuf {
+  call_into_lc : Map[Int64, Bool]
+  call_into_lc_all : Bool
+  rm_cache : Map[String, MgRmCacheEntry]
+  path_cache : Map[String, Array[String]]
   mut sh : Map[String, Int]
   stk : Array[String]
   mut oversized : Bool
@@ -1697,8 +1708,119 @@ struct MgShadowBuf {
 }
 
 ///|
-fn mg_shadow_buf_new(top_defs : Map[String, MgTopDef]) -> MgShadowBuf {
-  MgShadowBuf::{ sh: Map([]), stk: [], oversized: false, top_defs: top_defs, ltp: Map([]) }
+fn mg_line_col(ln : Int, col : Int) -> Int64 {
+  (ln.to_int64() << 24L) | (col.to_int64() & 0xffffffL)
+}
+
+///|
+fn mg_parse_nonneg_range(s : String, lo : Int, hi : Int) -> Option[Int] {
+  if lo < 0 || lo >= hi || hi > s.length() { return None }
+  let mut n = 0
+  for i in lo..<hi {
+    let d = s.code_unit_at(i) - 48
+    if d < 0 || d > 9 || n > (2147483647 - d) / 10 { return None }
+    n = n * 10 + d
+  }
+  Some(n)
+}
+
+///|
+/// Parse backwards so paths can contain ':' and '#'. Collisions only
+/// trigger an extra full span lookup. Unknown formats disable filtering.
+fn mg_into_lc(k : String) -> Option[Int64] {
+  let mut i = k.length() - 1
+  while i >= 0 && k.code_unit_at(i) != 35 { i = i - 1 }
+  if i < 0 { return None }
+  let hash = i
+  i = i - 1
+  while i >= 0 && k.code_unit_at(i) != 58 { i = i - 1 }
+  if i < 0 { return None }
+  let sep = i
+  i = i - 1
+  while i >= 0 && k.code_unit_at(i) != 58 { i = i - 1 }
+  if i < 0 { return None }
+  match (mg_parse_nonneg_range(k, i + 1, sep), mg_parse_nonneg_range(k, sep + 1, hash)) {
+    (Some(ln), Some(col)) => Some(mg_line_col(ln, col))
+    _ => None
+  }
+}
+
+///|
+fn mg_shadow_buf_new(tc : TypeChecker, top_defs : Map[String, MgTopDef]) -> MgShadowBuf {
+  let lc : Map[Int64, Bool] = Map([])
+  let mut all = false
+  for k in tc.call_into_convs.keys() {
+    match mg_into_lc(k) {
+      Some(n) => lc.set(n, true)
+      None => { all = true; break }
+    }
+  }
+  MgShadowBuf::{
+    sh: Map([]), stk: [], oversized: false, top_defs: top_defs, ltp: Map([]),
+    call_into_lc: lc, call_into_lc_all: all, rm_cache: Map([]), path_cache: Map([]),
+  }
+}
+
+///|
+fn mg_path_edges(tc : TypeChecker, sb : MgShadowBuf, qual : String, mem : String) -> Array[String] {
+  let key = qual + "\n" + mem
+  if sb.path_cache.get(key) is Some(hit) { return hit }
+  let edges : Array[String] = []
+  match mg_resolve_pkg_alias(tc, qual) {
+    Some(ip) => {
+      edges.push("ext:" + ip.name + ":c:" + mem)
+      edges.push("ext:" + ip.name + ":f:" + mem)
+    }
+    None => {
+      let (p1, ty_part) = mg_split_first_qual(qual)
+      if p1.length() > 0 && ty_part.length() > 0 {
+        match mg_resolve_pkg_alias(tc, p1) {
+          Some(ip) => {
+            edges.push("ext:" + ip.name + ":m:" + ty_part + "::" + mem)
+            edges.push("ext:" + ip.name + ":i:" + ty_part + "::" + mem)
+          }
+          None => ()
+        }
+      }
+      if tc.structs.contains(qual) || tc.enums.contains(qual) {
+        edges.push("m:" + qual + "::" + mem)
+        edges.push("i:" + qual + "::" + mem)
+      }
+    }
+  }
+  sb.path_cache.set(key, edges)
+  edges
+}
+
+///|
+fn mg_rm_entry(tc : TypeChecker, sb : MgShadowBuf, rm : String) -> MgRmCacheEntry {
+  if sb.rm_cache.get(rm) is Some(hit) { return hit }
+  let edges : Array[String] = []
+  edges.push("m:" + rm)
+  edges.push("i:" + rm)
+  mg_add_impl_trait_edges(tc, rm, edges)
+  let (p1, rest1) = mg_split_first_qual(rm)
+  if p1.length() > 0 && has_qual_sep(rest1) {
+    let ip_opt = match mg_resolve_pkg_alias(tc, p1) {
+      Some(ip) => Some(ip)
+      None => lookup_imported_pkg_transitive(tc, p1)
+    }
+    match ip_opt {
+      Some(ip) => {
+        edges.push("ext:" + ip.name + ":m:" + rest1)
+        edges.push("ext:" + ip.name + ":i:" + rest1)
+      }
+      None => ()
+    }
+  }
+  let meta = mg_resolve_method_key(tc, rm)
+  let needs = match meta {
+    Some((_, _, fi)) => fi.has_default || fi.decl.type_params.length() > 0
+    None => false
+  }
+  let entry = MgRmCacheEntry::{ edges: edges, meta: meta, needs_meta: needs }
+  sb.rm_cache.set(rm, entry)
+  entry
 }
 
 ///|
@@ -1789,28 +1911,8 @@ fn mg_collect_edges_expr(
         None => ()
       }
     }
-    EPath(qual, mem, _) =>
-    match mg_resolve_pkg_alias(tc, qual) {
-      Some(ip) => {
-        edges.push("ext:" + ip.name + ":c:" + mem)
-        edges.push("ext:" + ip.name + ":f:" + mem)
-      }
-      None => {
-        let (p1, ty_part) = mg_split_first_qual(qual)
-        if p1.length() > 0 && ty_part.length() > 0 {
-          match mg_resolve_pkg_alias(tc, p1) {
-            Some(ip) => {
-              edges.push("ext:" + ip.name + ":m:" + ty_part + "::" + mem)
-              edges.push("ext:" + ip.name + ":i:" + ty_part + "::" + mem)
-            }
-            None => ()
-          }
-        }
-        if tc.structs.contains(qual) || tc.enums.contains(qual) {
-          edges.push("m:" + qual + "::" + mem)
-          edges.push("i:" + qual + "::" + mem)
-        }
-      }
+    EPath(qual, mem, _) => {
+      for edge in mg_path_edges(tc, sb, qual, mem) { edges.push(edge) }
     }
     ECall(callee, args, sp) => {
       match callee {
@@ -1922,7 +2024,7 @@ fn mg_collect_edges_expr(
           }
         }
       }
-      if tc.call_into_convs.length() > 0 {
+      if sb.call_into_lc_all || sb.call_into_lc.contains(mg_line_col(sp.line, sp.col)) {
         mg_add_call_into_edges(tc, args, sp, edges)
       }
       let mut i = 0
@@ -1947,7 +2049,7 @@ fn mg_collect_edges_expr(
       if need_method_lookup || need_eq_here {
         let base = span_idx_lookup_base(tc.span_idx, sp)
         if need_method_lookup {
-          let mut resolved_rm = ""
+          let mut meta : Option[(String, String, FnInfo)] = None
           let mut handled_dyn_or_tp = false
           if base >= 0L {
             if tc.dyn_method_calls.length() > 0 {
@@ -1972,24 +2074,9 @@ fn mg_collect_edges_expr(
               match rm_get_base(tc.resolved_method_calls, base, RM_TAG_BARE) {
                 Some(rm) => {
                   if !starts_with_str(rm, "__builtin__::") && !starts_with_str(rm, "@field::") {
-                    resolved_rm = rm
-                    edges.push("m:" + rm)
-                    edges.push("i:" + rm)
-                    mg_add_impl_trait_edges(tc, rm, edges)
-                    let (p1, rest1) = mg_split_first_qual(rm)
-                    if p1.length() > 0 && has_qual_sep(rest1) {
-                      let ip_opt = match mg_resolve_pkg_alias(tc, p1) {
-                        Some(ip) => Some(ip)
-                        None => lookup_imported_pkg_transitive(tc, p1)
-                      }
-                      match ip_opt {
-                        Some(ip) => {
-                          edges.push("ext:" + ip.name + ":m:" + rest1)
-                          edges.push("ext:" + ip.name + ":i:" + rest1)
-                        }
-                        None => ()
-                      }
-                    }
+                    let entry = mg_rm_entry(tc, sb, rm)
+                    for edge in entry.edges { edges.push(edge) }
+                    if entry.needs_meta { meta = entry.meta }
                   }
                 }
                 None =>
@@ -2001,27 +2088,14 @@ fn mg_collect_edges_expr(
           } else if unchecked_file {
             edges.push("mname:" + m)
           }
-          if resolved_rm.length() > 0 {
-            let targs_opt = if tc.call_type_args.length() > 0 && base >= 0L { tc.call_type_args.get(base) } else { None }
-            let has_targs = targs_opt is Some(_)
-            if has_targs || tc.has_any_default_param {
-              match mg_resolve_method_key(tc, resolved_rm) {
-                Some((pkg_name, fn_key, fi)) => {
-                  match targs_opt {
-                    Some(targs) if fi.decl.type_params.length() > 0 => {
-                      let callee_full = if pkg_name.length() > 0 { "ext:" + pkg_name + ":" + fn_key } else { fn_key }
-                      if callee_full.length() > 0 {
-                        mg_add_slot_targ_edges_from_targs(tc, callee_full, targs, edges, true)
-                      }
-                    }
-                    _ => ()
-                  }
-                  if fi.has_default {
-                    mg_add_resolved_fn_default_edges(tc, pkg_name, fn_key, fi, args, sp, 1, edges, true)
-                  }
-                }
-                None => ()
-              }
+          // Argument types and omitted defaults belong to this call site.
+          if meta is Some((pkg_name, fn_key, fi)) {
+            if fi.decl.type_params.length() > 0 && tc.call_type_args.get(base) is Some(targs) {
+              let full = if pkg_name.length() > 0 { "ext:" + pkg_name + ":" + fn_key } else { fn_key }
+              if full.length() > 0 { mg_add_slot_targ_edges_from_targs(tc, full, targs, edges, true) }
+            }
+            if fi.has_default {
+              mg_add_resolved_fn_default_edges(tc, pkg_name, fn_key, fi, args, sp, 1, edges, true)
             }
           }
         }
@@ -2029,7 +2103,7 @@ fn mg_collect_edges_expr(
           mg_add_eq_op_edges_base(tc, base, edges, true)
         }
       }
-      if tc.call_into_convs.length() > 0 {
+      if sb.call_into_lc_all || sb.call_into_lc.contains(mg_line_col(sp.line, sp.col)) {
         mg_add_call_into_edges(tc, args, sp, edges)
       }
       let args_start = edges.length()
@@ -3412,7 +3486,7 @@ fn tc_check_mut_globals_concurrency(
   let method_by_key : Map[String, String] = Map([]) // key -> method_name
   let decl_tps_by_key : Map[String, Array[String]] = Map([])
 
-  let sb = mg_shadow_buf_new(mg_build_top_defs(tc))
+  let sb = mg_shadow_buf_new(tc, mg_build_top_defs(tc))
   let mut fi = 0
   while fi < pkg.files.length() {
     let f = pkg.files[fi]
