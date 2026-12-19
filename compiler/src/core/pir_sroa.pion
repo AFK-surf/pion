@@ -448,6 +448,57 @@ fn pir_flat_pod_is_zero_rc(g : QbeGen, ty : Ty) -> Bool {
 }
 
 ///|
+/// Int already uses a packed scalar Option.
+fn pir_parse_opt_builtin(name : String, ty : Ty) -> Bool {
+  match ty {
+    TOption(TDouble) => name == "Pion.String.to_double" || name == "Pion.StrView.to_double"
+    TOption(TInt64) => name == "Pion.String.to_int64"
+    _ => false
+  }
+}
+
+///|
+/// The runtime success flag is already the Option tag (None = 0, Some = 1).
+fn pir_try_emit_parse_opt_stack_agg(
+  pe : PirEmit,
+  callee : LCallee,
+  args : Array[LArg],
+  dest : String,
+  ty : Ty,
+) -> Bool {
+  let name = match callee {
+    CBuiltin(n) if args.length() == 1 && pir_parse_opt_builtin(n, ty) => n
+    _ => return false
+  }
+  let g = pe.g
+  let temps : Array[(String, Ty)] = []
+  let src = pir_emit_expr_borrowed(pe, pir_arg_expr(args[0]), temps).reg
+  let (okw, payload) = if name == "Pion.StrView.to_double" {
+    qbe_parse_view_bits(g, src)
+  } else {
+    let slot = qbe_alloc_slot4(g)
+    let ok = qbe_tmp(g)
+    let bits = qbe_tmp(g)
+    if name == "Pion.String.to_double" {
+      let d = qbe_tmp(g)
+      qbe_emit(g, d + " =d call $pion_str_to_double(l " + src + ", l " + slot + ")")
+      qbe_emit(g, bits + " =l cast " + d)
+    } else {
+      qbe_emit(g, bits + " =l call $pion_str_to_int(l " + src + ", l " + slot + ")")
+    }
+    qbe_emit(g, ok + " =w loadw " + slot)
+    (ok, bits)
+  }
+  let okl = qbe_tmp(g)
+  qbe_emit3(g, okl, " =l extuw ", okw)
+  let obj = pir_emit_stack_fields_obj(g, 5, 11, [okl, payload], [TInt64, TInt64])
+  g.immortal_regs.set(obj, true)
+  pir_drop_temps(pe, temps)
+  pir_bind_var(pe, dest, ty, qbe_coerce_val(g, qval(obj, ty), ty))
+  true
+}
+
+///|
 /// Emits `dest = arr[idx]` for a proven non-escaping 0-RC-field flat `val struct`
 /// directly into a headerless native (or 24 B immortal Wasm32) stack buffer (0 heap allocs).
 fn pir_try_emit_flat_get_stack_agg(
@@ -885,10 +936,11 @@ fn pir_collect_agg_cands_pass1(
           !mut_vars.contains(dest) &&
           !cand_set.contains(dest) {
           match callee {
-            CBuiltin(bname) if ((bname == "Pion.Array.get" ||
-              bname == "Pion.FixedArray.get" ||
-              bname == "Pion.ImmArray.get") &&
-              pir_flat_pod_is_zero_rc(g, ty)) ||
+            CBuiltin(bname) if (args.length() == 1 && pir_parse_opt_builtin(bname, ty)) ||
+              ((bname == "Pion.Array.get" ||
+                bname == "Pion.FixedArray.get" ||
+                bname == "Pion.ImmArray.get") &&
+                pir_flat_pod_is_zero_rc(g, ty)) ||
               ((bname == "Pion.String.as_view" ||
                 bname == "Pion.Bytes.as_view" ||
                 bname == "Pion.ImmBytes.as_view" ||

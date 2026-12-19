@@ -777,7 +777,8 @@ pub fn Reader::skip_value(self : Reader) -> Result[Unit, DecodeError] {
   } else if c == 110 {
     if rd_word_after_first(self, "null") { Ok(()) } else { Err(rd_err(self, Syntax, "invalid literal")) }
   } else if c == 45 || (c >= 48 && c <= 57) {
-    let ns = num_scan(self.ns, self.src, self.pos)
+    let ns = self.ns
+    num_scan(ns, self.src, self.pos)
     self.pos = ns.end
     if ns.err.length() != 0 {
       return Err(rd_err(self, Syntax, ns.err))
@@ -942,7 +943,8 @@ fn rd_read_int_in_raw(self : Reader, min : Int64, max : Int64, ty : String) -> O
     return Some(self.type_error("integer (" + ty + ")"))
   }
   let start = self.pos
-  let ns = num_scan(self.ns, self.src, start)
+  let ns = self.ns
+  num_scan(ns, self.src, start)
   if ns.err.length() != 0 {
     self.pos = ns.end
     return Some(rd_err(self, Syntax, ns.err))
@@ -975,7 +977,8 @@ pub fn Reader::read_uint64(self : Reader) -> Result[UInt64, DecodeError] {
     return Err(self.type_error("integer (UInt64)"))
   }
   let start = self.pos
-  let ns = num_scan(self.ns, self.src, start)
+  let ns = self.ns
+  num_scan(ns, self.src, start)
   if ns.err.length() != 0 {
     self.pos = ns.end
     return Err(rd_err(self, Syntax, ns.err))
@@ -999,7 +1002,8 @@ pub fn Reader::read_double(self : Reader) -> Result[Double, DecodeError] {
     return Err(self.type_error("number"))
   }
   let start = self.pos
-  let ns = num_scan(self.ns, src, start)
+  let ns = self.ns
+  num_scan(ns, src, start)
   if ns.err.length() != 0 {
     self.pos = ns.end
     return Err(rd_err(self, Syntax, ns.err))
@@ -1013,6 +1017,15 @@ pub fn Reader::read_double(self : Reader) -> Result[Double, DecodeError] {
       let d = if qi >= 0 { w * num_pow10[qi] } else { w / num_pow10[0 - qi] }
       self.pos = ns.end
       return Ok(if ns.neg { -d } else { d })
+    }
+  }
+  if ns.end - start <= 64 {
+    match src.view(start, ns.end).to_double() {
+      Some(d) => if num_is_finite(d) {
+        self.pos = ns.end
+        return Ok(d)
+      }
+      None => ()
     }
   }
   let d = rd_double_slow(self, start, ns.end)?
@@ -1105,9 +1118,31 @@ pub fn from_str[T : FromJson](text : String) -> Result[T, DecodeError] {
 /// `xs` as a JSON array text.
 pub fn array_to_string[T : WriteJson](xs : Array[T]) -> String {
   let n = xs.length()
-  let cap = if n > 1048576 { 16777216 } else { n * 16 + 2 }
+  if n == 0 {
+    return "[]"
+  }
+  if n <= 4 {
+    let sb = StringBuilder()
+    write_array(sb, xs)
+    return sb.to_string()
+  }
+  // Sample once and reuse the encoded element, even for custom writers.
+  let sb0 = StringBuilder()
+  xs[0].write_json(sb0)
+  let e0 = sb0.length().to_int64()
+  let est = if e0 < 14L { 16L } else if e0 > 16777216L { 16777216L } else { e0 + (e0 >> 2L) + 2L }
+  let total = n.to_int64() * est + 2L
+  let cap = if total > 16777216L { 16777216 } else { total.to_int() }
   let sb = StringBuilder::with_capacity(cap)
-  write_array(sb, xs)
+  sb.write_byte(b'[')
+  sb.write_string(sb0.to_string())
+  for i, x in xs {
+    if i > 0 {
+      sb.write_byte(b',')
+      x.write_json(sb)
+    }
+  }
+  sb.write_byte(b']')
   sb.to_string()
 }
 
@@ -1135,15 +1170,11 @@ pub fn map_from_str[V : FromJson](text : String) -> Result[Map[String, V], Decod
 /// Writes `xs` as a JSON array.
 pub fn write_array[T : WriteJson](sb : StringBuilder, xs : Array[T]) -> Unit {
   sb.write_byte(b'[')
-  let n = xs.length()
-  if n > 0 {
-    xs[0].write_json(sb)
-    let mut i = 1
-    while i < n {
+  for i, x in xs {
+    if i > 0 {
       sb.write_byte(b',')
-      xs[i].write_json(sb)
-      i = i + 1
     }
+    x.write_json(sb)
   }
   sb.write_byte(b']')
 }
@@ -1514,7 +1545,8 @@ impl FromJson for JsonValue {
       }
     } else if c == 45 || (c >= 48 && c <= 57) {
       let start = r.pos
-      let ns = num_scan(r.ns, r.src, start)
+      let ns = r.ns
+      num_scan(ns, r.src, start)
       r.pos = ns.end
       if ns.err.length() != 0 {
         return Err(rd_err(r, Syntax, ns.err))

@@ -24605,3 +24605,60 @@ test "e162: constant-meta box entries pion_box<n>_m<hex>, fallbacks, Wasm32, --p
   assert_eq(keep[4](), 4)
   assert_eq(keep[5](), 44)
 }
+
+///|
+test "E186 parse Option stack and escaping boxes" {
+  let src =
+    #|struct Holder { value : Option[Int64] }
+    #|pub fn slice_num(v : StrView) -> Double { match v.to_double() { Some(d) => d; None => -1.0 } }
+    #|pub fn parse_num(s : String) -> Double { s.to_double().unwrap_or(-1.0) }
+    #|pub fn valid_num(s : String) -> Bool { s.to_int64().is_some() }
+    #|pub fn equal_num(s : String, other : Option[Int64]) -> Bool { s.to_int64() == other }
+    #|pub fn keep_num(s : String) -> Option[Double] { s.to_double() }
+    #|pub fn keep_int(s : String) -> Option[Int64] { s.to_int64() }
+    #|pub fn return_num(s : String, clear : Bool) -> Option[Double] {
+    #|  let mut result = s.to_double()
+    #|  if clear { result = None }
+    #|  result
+    #|}
+    #|pub fn return_int(s : String, clear : Bool) -> Option[Int64] {
+    #|  let mut result = s.to_int64()
+    #|  if clear { result = None }
+    #|  result
+    #|}
+    #|pub fn keep_view(v : StrView) -> Array[Option[Double]] { [v.to_double()] }
+    #|pub fn keep_field(s : String) -> Holder { Holder::{ value: s.to_int64() } }
+    #|pub fn collect_num(s : String) -> Array[Option[Double]] { [s.to_double()] }
+  for target in ["", "wasm32"] {
+    let ssa = t_w1_ssa(src, true, target)
+    let heap = if target == "" { "call $pion_box2" } else { "call $__pion_rtw2_box2" }
+    let stack = if target == "" { "alloc8 16" } else { "call $__pion_rtw2_stk_box2" }
+    for name in ["slice_num", "parse_num", "valid_num", "equal_num"] {
+      let body = t_w1_fn(ssa, name)
+      assert_true(body.contains(stack) && !body.contains(heap) && !body.contains("call $pion_alloc"), body)
+    }
+    // Direct returns use the caller's two-word buffer. Only the words escape.
+    for name in ["keep_num", "keep_int"] {
+      let body = t_w1_fn(ssa, name)
+      assert_true(body.contains("%__sret") && body.contains("storel "), body)
+    }
+    for name in ["keep_view", "keep_field", "collect_num", "return_num", "return_int"] {
+      let body = t_w1_fn(ssa, name)
+      assert_true(body.contains(heap) && !body.contains(stack), body)
+    }
+  }
+}
+
+///|
+test "E186 parse Option loop reuse" {
+  let saved : Array[Option[Int64]] = []
+  for s in ["42", "oops", "-7"] {
+    let value = s.to_int64()
+    let expected = if s == "oops" { None } else if s == "42" { Some(42L) } else { Some(-7L) }
+    assert_true(value == expected && value.is_some() == (s != "oops"), s)
+    let d = match ("x" + s + "!").view(1, s.length() + 1).to_double() { Some(v) => v; None => -1.0 }
+    assert_true(d == s.to_double().unwrap_or(-1.0) && d == expected.unwrap_or(-1L).to_double(), s)
+    saved.push(s.to_int64())
+  }
+  assert_true(saved[0] == Some(42L) && saved[1] == None && saved[2] == Some(-7L), "saved parses")
+}
