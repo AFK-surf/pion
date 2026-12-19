@@ -548,7 +548,19 @@ rewrite_const_rem(Fn *fn)
 	Ref *cval;
 	DivKey stk_ht[64], *ht;
 	uint bi, n, extra, j, ndiv, nrem, cap, mask;
-	int t, changed = 0;
+	int t, changed = 0, has_rem = 0;
+
+	for (bi = 0; bi < fn->nblk && !has_rem; bi++) {
+		b = fn->rpo[bi];
+		for (n = 0; n < b->nins; n++) {
+			if (b->ins[n].op == Orem) {
+				has_rem = 1;
+				break;
+			}
+		}
+	}
+	if (!has_rem)
+		return;
 
 	/* Linear single-pass RPO Ocopy chain folding. */
 	cval = vnew(fn->ntmp, sizeof *cval, PFn);
@@ -803,7 +815,6 @@ func(Fn *fn)
 		ssacheck(fn);
 	rewrite_const_rem(fn);
 	gvn(fn);
-	fillcfg(fn);
 	simplcfg(fn);
 	filluse(fn);
 	filldom(fn);
@@ -819,7 +830,6 @@ func(Fn *fn)
 		filluse(fn);
 		filldom(fn);
 		gvn(fn);
-		fillcfg(fn);
 		simplcfg(fn);
 		filluse(fn);
 		filldom(fn);
@@ -836,14 +846,19 @@ func(Fn *fn)
 		if (qbe_check || !objmode)
 			ssacheck(fn);
 	}
-	if (bitopt(fn)) {
-		filluse(fn);
-		if (qbe_check || !objmode)
-			ssacheck(fn);
-	}
-	if (narrow_ext32_uses(fn)) {
-		if (qbe_check || !objmode)
-			ssacheck(fn);
+	{
+		int has_ext32 = 0;
+		if (bitopt(fn, &has_ext32)) {
+			filluse(fn);
+			if (qbe_check || !objmode)
+				ssacheck(fn);
+		}
+		if (has_ext32 && narrow_ext32_uses(fn)) {
+			if (qbe_check || !objmode) {
+				filluse(fn);
+				ssacheck(fn);
+			}
+		}
 	}
 	if (fuse_rotate(fn))
 		filluse(fn);

@@ -891,7 +891,7 @@ Ref phicopyref(Fn *, Blk *, Phi *);
 /* fold.c */
 int foldint(Con *, int, int, Con *, Con *);
 Ref foldref(Fn *, Ins *);
-int bitopt(Fn *);
+int bitopt(Fn *, int *);
 
 /* gvn.c */
 extern Ref con01[2];  /* 0 and 1 */
@@ -916,6 +916,8 @@ void filllive(Fn *);
 /* spill.c */
 void fillcost(Fn *);
 void spill(Fn *);
+
+/* postopt.c */
 void compact_spill_slots(Fn *);
 void sort_slot_runs(Fn *);
 
