@@ -1059,6 +1059,8 @@ fn compute_const_init_plan_from_sigs_full(file_sigs : Array[String]) -> ConstIni
     fdef_descs.push(sig_parse_call_list(fdef_calls[pdi]))
     pdi = pdi + 1
   }
+  // Descriptors are read-only. Share empty lists across the entire graph.
+  let empty_strs : Array[String] = []
   let fn_descs : Array[Array[SigCallDesc]] = []
   let has_fdef_cbs = fdef_cb_targets.length() > 0 || fdef_pcalls.length() > 0
   let eff_slots : Array[String] = []
@@ -1075,7 +1077,7 @@ fn compute_const_init_plan_from_sigs_full(file_sigs : Array[String]) -> ConstIni
   }
   qi = 0
   while qi < fn_calls.length() {
-    cfq_desc_lists.push(sig_get_fn_descs(fn_calls, fn_descs, qi))
+    cfq_desc_lists.push(sig_get_fn_descs(fn_calls, fn_descs, empty_strs, qi))
     qi = qi + 1
   }
   qi = 0
@@ -1244,7 +1246,7 @@ fn compute_const_init_plan_from_sigs_full(file_sigs : Array[String]) -> ConstIni
     let cs = ret_extra_lists[rsi]
     let mut cj = 0
     while cj < cs.length() {
-      let desc = sig_parse_call_desc(cs[cj])
+      let desc = sig_parse_call_desc_empty(cs[cj], empty_strs)
       let rk0 = desc.target
       if (starts_with_str(rk0, "$ret:") ||
         starts_with_str(rk0, "$retp:") ||
@@ -1571,7 +1573,22 @@ fn compute_const_init_plan_from_sigs_full(file_sigs : Array[String]) -> ConstIni
   }
 
   // Fixed-point propagation of `#fmutw` / `#fmutfwd` / conditional `#fcbw` / `#fcbfwd` and `#fmutlink` -> slot call edges
-  let called_fn_idxs : Map[Int, Bool] = Map([])
+  let called_fn_flag : Array[Bool] = Array::make(n_fns, false)
+  let called_fn_list : Array[Int] = []
+  let grown_fns : Array[Int] = []
+  let is_called_fn = fn(idx : Int) -> Bool {
+    idx >= 0 && idx < called_fn_flag.length() && called_fn_flag[idx]
+  }
+  let mark_called_fn = fn(idx : Int) -> Bool {
+    sig_mark_called_dense(called_fn_flag, called_fn_list, idx)
+  }
+  let get_scanned = fn(arr : Array[Int], idx : Int) -> Int {
+    if idx < arr.length() { arr[idx] } else { 0 }
+  }
+  let set_scanned = fn(arr : Array[Int], idx : Int, v : Int) -> Unit {
+    while arr.length() <= idx { arr.push(0) }
+    arr[idx] = v
+  }
   let mut rci = 0
   while rci < const_descs.length() {
     let ds = const_descs[rci]
@@ -1584,7 +1601,7 @@ fn compute_const_init_plan_from_sigs_full(file_sigs : Array[String]) -> ConstIni
           Some(tidxs) => {
             let mut ti = 0
             while ti < tidxs.length() {
-              called_fn_idxs.set(tidxs[ti], true)
+              let _ = mark_called_fn(tidxs[ti])
               ti = ti + 1
             }
           }
@@ -1592,7 +1609,7 @@ fn compute_const_init_plan_from_sigs_full(file_sigs : Array[String]) -> ConstIni
         }
       } else {
         match fn_key_idx.get(cname) {
-          Some(ti) => called_fn_idxs.set(ti, true)
+          Some(ti) => { let _ = mark_called_fn(ti) }
           None => ()
         }
       }
@@ -1629,7 +1646,7 @@ fn compute_const_init_plan_from_sigs_full(file_sigs : Array[String]) -> ConstIni
               fn_unknown_callp,
             ) {
             match fn_key_idx.get(btarget) {
-              Some(bi) => called_fn_idxs.set(bi, true)
+              Some(bi) => { let _ = mark_called_fn(bi) }
               None => ()
             }
           }
@@ -1669,6 +1686,14 @@ fn compute_const_init_plan_from_sigs_full(file_sigs : Array[String]) -> ConstIni
   let seen_slot_param_resolved : Map[String, Bool] = Map([])
   let mut ret_graph_gen = 0
   let fn_call_sets : Map[Int, Map[String, Bool]] = Map([])
+  let push_fn_call_u = fn(idx : Int, call_s : String) -> Bool {
+    if sig_push_fn_call_unique(fn_calls, fn_call_sets, idx, call_s) {
+      grown_fns.push(idx)
+      true
+    } else {
+      false
+    }
+  }
   let tr_cache_gen : Array[Int] = [-1]
   let tr_cache : Map[String, Array[Int]] = Map([])
   let tr_marked_called : Map[String, Int] = Map([])
@@ -1678,10 +1703,34 @@ fn compute_const_init_plan_from_sigs_full(file_sigs : Array[String]) -> ConstIni
   let mut rpf_idx_built = false
   let rpf_alias_by_dst : Map[String, Array[String]] = Map([])
   let rpf_slot_by_dst : Map[String, Array[String]] = Map([])
-  let rpf_fwd_by_tgt : Map[String, Array[Int]] = Map([])
-  let rpf_fe_tk : Array[String] = []
-  let rpf_fe_nk : Array[String] = []
-  let mut rpf_dirty = fn_called_ret_depths.length() > 0 || fn_any_ret_depth.length() > 0
+  let rpf_fwd_by_tk : Map[String, Array[String]] = Map([])
+  let rpf_rd_wl_k : Array[String] = []
+  let rpf_rd_wl_d : Array[Int] = []
+  let mut rpf_rd_head = 0
+  let rpf_ar_wl_k : Array[String] = []
+  let mut rpf_ar_head = 0
+  let rpf_add_rd = fn(k : String, d : Int) -> Bool {
+    if sig_add_ret_depth(fn_called_ret_depths, fn_any_ret_depth, k, d, fn_unknown_callp) {
+      if d > 64 {
+        rpf_ar_wl_k.push(k)
+      } else {
+        rpf_rd_wl_k.push(k)
+        rpf_rd_wl_d.push(d)
+      }
+      true
+    } else {
+      false
+    }
+  }
+  let rpf_add_ar = fn(k : String) -> Bool {
+    if !fn_any_ret_depth.contains(k) {
+      fn_any_ret_depth.set(k, true)
+      rpf_ar_wl_k.push(k)
+      true
+    } else {
+      false
+    }
+  }
   let mut mut_writes_dirty = fn_mut_writes.length() > 0
   // Calls only grow. A default acquiring a new parameter call is the one
   // change that can alter the effective callbacks of an old descriptor.
@@ -1690,25 +1739,40 @@ fn compute_const_init_plan_from_sigs_full(file_sigs : Array[String]) -> ConstIni
   let mut rdepth_gen = 0
   let mut rwl_fdef_pcalls_gen = 0
   let mut rwl_cb_last_gen = -1
-  let rwl_fn_scanned : Map[Int, Int] = Map([])
+  let mut rwl_fn_scanned : Array[Int] = Array::make(n_fns, 0)
+  let mut rwl_cf_cur = 0
+  let mut rwl_grown_cur = 0
   let rwl_cb_tgt : Array[String] = []
   let rwl_cb_slot : Array[String] = []
   let rwl_cb_bt : Array[String] = []
-  let rpf_fn_scanned : Map[Int, Int] = Map([])
+  let rpf_fn_scanned : Array[Int] = Array::make(n_fns, 0)
+  let mut rpf_cf_cur = 0
+  let mut rpf_grown_cur = 0
   let mut act_fdef_pcalls_gen = 0
   let mut act_const_done = false
   let act_fdef_done : Map[Int, Bool] = Map([])
-  let act_fn_scanned : Map[Int, Int] = Map([])
-  let act_cb_tgt : Array[String] = []
-  let act_cb_slot : Array[String] = []
-  let act_cb_bt : Array[String] = []
+  let mut act_fn_scanned : Array[Int] = Array::make(n_fns, 0)
+  let mut act_cf_cur = 0
+  let mut act_grown_cur = 0
+  let mut retex_grown_cur = 0
+  let act_ts_idx : Map[String, Int] = Map([])
+  let act_ts_tgt : Array[String] = []
+  let act_ts_slot : Array[String] = []
+  let act_ts_bts : Array[Array[String]] = []
+  let act_ts_bt_seen : Array[Map[String, Bool]] = []
+  let act_ts_depths_done : Array[Array[Int]] = []
+  let act_ts_rd_inited : Array[Bool] = []
+  let act_ts_rd_cur : Array[Int] = []
+  let act_ts_any_flag : Array[Bool] = []
+  let act_ts_any_cur : Array[Int] = []
+  let act_any_groups : Array[Int] = []
+  let mut act_ts_bt_total = 0
   let mut act_rdepth_last_gen = -1
   let mut act_rdepth_last_len = 0
-  let act_depth_cache : Map[String, Array[Int]] = Map([])
   let mut act_any_last_rgen = -1
   let mut act_any_last_dgen = -1
   let mut act_any_last_len = 0
-  let act_any_cache : Map[String, Bool] = Map([])
+  let mut act_any_checked_groups = 0
   let act_s3_visited : Map[String, Bool] = Map([])
   let mut ret_reg_cursor = 0
   let ret_by_inner : Map[Int, Array[Int]] = Map([])
@@ -1735,7 +1799,9 @@ fn compute_const_init_plan_from_sigs_full(file_sigs : Array[String]) -> ConstIni
   let od_hub_waiter_last_len : Map[Int, Int] = Map([])
   let od_param_done : Map[String, Bool] = Map([])
   let mut fdef_const_done = false
-  let fdef_fn_scanned : Map[Int, Int] = Map([])
+  let fdef_fn_scanned : Array[Int] = Array::make(n_fns, 0)
+  let mut fdef_cf_cur = 0
+  let mut fdef_grown_cur = 0
   let fdef_fdef_done : Map[Int, Bool] = Map([])
   let fw_entry_done : Array[Bool] = Array::make(fw_entry_fn.length(), false)
   let fp_entry_done : Array[Bool] = Array::make(fp_entry_fn.length(), false)
@@ -1808,7 +1874,7 @@ fn compute_const_init_plan_from_sigs_full(file_sigs : Array[String]) -> ConstIni
       }
       if tilde > 0 && tilde + 1 < rest.length() {
         let k = slice_str(rest, 0, tilde) + "|" + slice_str(rest, tilde + 1, rest.length())
-        return sig_add_ret_depth(fn_called_ret_depths, fn_any_ret_depth, k, 65, fn_unknown_callp)
+        return rpf_add_rd(k, 65)
       }
     }
     false
@@ -1824,7 +1890,6 @@ fn compute_const_init_plan_from_sigs_full(file_sigs : Array[String]) -> ConstIni
       if !od_hub_static_done.contains(hidx) {
         od_hub_static_done.set(hidx, true)
         if mark_od_param(cur) {
-          rpf_dirty = true
           rdepth_gen = rdepth_gen + 1
           rwl_cb_gen = rwl_cb_gen + 1
           outer_mw_changed = true
@@ -1834,7 +1899,7 @@ fn compute_const_init_plan_from_sigs_full(file_sigs : Array[String]) -> ConstIni
           Some(at) =>
             if at != "" && at != "?" && at != "$fp" {
               let nh = ensure_od_hub(at)
-              if sig_push_fn_call_unique(fn_calls, fn_call_sets, hidx, fn_keys[nh]) {
+              if push_fn_call_u(hidx, fn_keys[nh]) {
                 changed = true
               }
             }
@@ -1848,7 +1913,7 @@ fn compute_const_init_plan_from_sigs_full(file_sigs : Array[String]) -> ConstIni
                 let mk = fn_keys[midxs[mi]]
                 if mk != "" {
                   let nh = ensure_od_hub(mk)
-                  if sig_push_fn_call_unique(fn_calls, fn_call_sets, hidx, fn_keys[nh]) {
+                  if push_fn_call_u(hidx, fn_keys[nh]) {
                     changed = true
                   }
                 }
@@ -1863,7 +1928,7 @@ fn compute_const_init_plan_from_sigs_full(file_sigs : Array[String]) -> ConstIni
         Some(cidx) => {
           if !od_hub_c_found.contains(hidx) {
             od_hub_c_found.set(hidx, true)
-            if sig_push_fn_call_unique(fn_calls, fn_call_sets, hidx, cur) {
+            if push_fn_call_u(hidx, cur) {
               changed = true
             }
             if starts_with_str(cur, "cf:") ||
@@ -1891,7 +1956,7 @@ fn compute_const_init_plan_from_sigs_full(file_sigs : Array[String]) -> ConstIni
                 let nxt = sig_call_desc_target(cs[ci])
                 if nxt != "" && nxt != "?" && nxt != "$fp" {
                   let nh = ensure_od_hub(nxt)
-                  if sig_push_fn_call_unique(fn_calls, fn_call_sets, hidx, fn_keys[nh]) {
+                  if push_fn_call_u(hidx, fn_keys[nh]) {
                     changed = true
                   }
                 }
@@ -1910,7 +1975,7 @@ fn compute_const_init_plan_from_sigs_full(file_sigs : Array[String]) -> ConstIni
             let stripped = slice_str(cur, 5, cur.length())
             if stripped != "" {
               let nh = ensure_od_hub(stripped)
-              if sig_push_fn_call_unique(fn_calls, fn_call_sets, hidx, fn_keys[nh]) {
+              if push_fn_call_u(hidx, fn_keys[nh]) {
                 changed = true
               }
             }
@@ -1922,7 +1987,7 @@ fn compute_const_init_plan_from_sigs_full(file_sigs : Array[String]) -> ConstIni
         Some(ridx) => {
           if !od_hub_r_found.contains(hidx) {
             od_hub_r_found.set(hidx, true)
-            if sig_push_fn_call_unique(fn_calls, fn_call_sets, hidx, rkey) {
+            if push_fn_call_u(hidx, rkey) {
               changed = true
             }
             reg_od_waiter(ridx, hidx)
@@ -1935,7 +2000,7 @@ fn compute_const_init_plan_from_sigs_full(file_sigs : Array[String]) -> ConstIni
               let nxt = sig_call_desc_target(rcs[ri])
               if nxt != "" && nxt != "?" && nxt != "$fp" {
                 let nh = ensure_od_hub(nxt)
-                if sig_push_fn_call_unique(fn_calls, fn_call_sets, hidx, fn_keys[nh]) {
+                if push_fn_call_u(hidx, fn_keys[nh]) {
                   changed = true
                 }
               }
@@ -1959,12 +2024,11 @@ fn compute_const_init_plan_from_sigs_full(file_sigs : Array[String]) -> ConstIni
   let link_od = fn(rxi : Int, target : String) -> Bool {
     let h = ensure_od_hub(target)
     if mark_od_param(target) {
-      rpf_dirty = true
       rdepth_gen = rdepth_gen + 1
       rwl_cb_gen = rwl_cb_gen + 1
       outer_mw_changed = true
     }
-    if !sig_push_fn_call_unique(fn_calls, fn_call_sets, rxi, fn_keys[h]) { return false }
+    if !push_fn_call_u(rxi, fn_keys[h]) { return false }
     fn_unknown_callp.set(fn_keys[rxi], true)
     rwl_cb_gen = rwl_cb_gen + 1
     sig_wake_ret_waiters(rxi, fn_calls, ret_by_inner, ret_inner_last_len, ret_dirty_wl, ret_in_dirty)
@@ -1977,15 +2041,25 @@ fn compute_const_init_plan_from_sigs_full(file_sigs : Array[String]) -> ConstIni
     reach_wl.clear()
     if rwl_fdef_pcalls_gen != fdef_pcalls_gen {
       rwl_fdef_pcalls_gen = fdef_pcalls_gen
-      rwl_fn_scanned.clear()
+      rwl_fn_scanned = Array::make(fn_calls.length(), 0)
+      rwl_cf_cur = 0
+      rwl_grown_cur = grown_fns.length()
       rwl_cb_tgt.clear()
       rwl_cb_slot.clear()
       rwl_cb_bt.clear()
       rwl_cb_last_gen = -1
     }
-    for fni2 in called_fn_idxs.keys() {
-      let prev_n = match rwl_fn_scanned.get(fni2) { Some(n) => n; None => 0 }
-      if fn_calls[fni2].length() > prev_n {
+    while rwl_cf_cur < called_fn_list.length() {
+      let fni2 = called_fn_list[rwl_cf_cur]
+      rwl_cf_cur = rwl_cf_cur + 1
+      if fn_calls[fni2].length() > get_scanned(rwl_fn_scanned, fni2) {
+        reach_wl.push(fni2)
+      }
+    }
+    while rwl_grown_cur < grown_fns.length() {
+      let fni2 = grown_fns[rwl_grown_cur]
+      rwl_grown_cur = rwl_grown_cur + 1
+      if is_called_fn(fni2) && fn_calls[fni2].length() > get_scanned(rwl_fn_scanned, fni2) {
         reach_wl.push(fni2)
       }
     }
@@ -2009,8 +2083,7 @@ fn compute_const_init_plan_from_sigs_full(file_sigs : Array[String]) -> ConstIni
           ) {
           match fn_key_idx.get(btarget) {
             Some(bi) =>
-              if !called_fn_idxs.contains(bi) {
-                called_fn_idxs.set(bi, true)
+              if mark_called_fn(bi) {
                 reach_wl.push(bi)
               }
             None => ()
@@ -2022,9 +2095,11 @@ fn compute_const_init_plan_from_sigs_full(file_sigs : Array[String]) -> ConstIni
     while reach_wl.length() > 0 {
       let cur_fni = reach_wl[reach_wl.length() - 1]
       reach_wl.pop()
-      let ds = sig_get_fn_descs(fn_calls, fn_descs, cur_fni)
-      let mut cj = match rwl_fn_scanned.get(cur_fni) { Some(n) => n; None => 0 }
-      rwl_fn_scanned.set(cur_fni, ds.length())
+      let prev_rwl = get_scanned(rwl_fn_scanned, cur_fni)
+      if fn_calls[cur_fni].length() <= prev_rwl { continue }
+      let ds = sig_get_fn_descs(fn_calls, fn_descs, empty_strs, cur_fni)
+      let mut cj = prev_rwl
+      set_scanned(rwl_fn_scanned, cur_fni, ds.length())
       while cj < ds.length() {
         let desc = ds[cj]
         let cname = desc.target
@@ -2033,8 +2108,7 @@ fn compute_const_init_plan_from_sigs_full(file_sigs : Array[String]) -> ConstIni
             Some(tidxs) => {
               let mut ti = 0
               while ti < tidxs.length() {
-                if !called_fn_idxs.contains(tidxs[ti]) {
-                  called_fn_idxs.set(tidxs[ti], true)
+                if mark_called_fn(tidxs[ti]) {
                   reach_wl.push(tidxs[ti])
                 }
                 ti = ti + 1
@@ -2045,8 +2119,7 @@ fn compute_const_init_plan_from_sigs_full(file_sigs : Array[String]) -> ConstIni
         } else {
           match fn_key_idx.get(cname) {
             Some(ti) =>
-              if !called_fn_idxs.contains(ti) {
-                called_fn_idxs.set(ti, true)
+              if mark_called_fn(ti) {
                 reach_wl.push(ti)
               }
             None => ()
@@ -2089,8 +2162,7 @@ fn compute_const_init_plan_from_sigs_full(file_sigs : Array[String]) -> ConstIni
               ) {
               match fn_key_idx.get(btarget) {
                 Some(bi) =>
-                  if !called_fn_idxs.contains(bi) {
-                    called_fn_idxs.set(bi, true)
+                  if mark_called_fn(bi) {
                     reach_wl.push(bi)
                   }
                 None => ()
@@ -2139,12 +2211,26 @@ fn compute_const_init_plan_from_sigs_full(file_sigs : Array[String]) -> ConstIni
         fdef_const_done = true
         for ds in const_descs { scan_defaults(ds, 0) }
       }
-      for fsi in called_fn_idxs.keys() {
-        let prev = match fdef_fn_scanned.get(fsi) { Some(n) => n; None => 0 }
+      while fdef_cf_cur < called_fn_list.length() {
+        let fsi = called_fn_list[fdef_cf_cur]
+        fdef_cf_cur = fdef_cf_cur + 1
+        let prev = get_scanned(fdef_fn_scanned, fsi)
         if fn_calls[fsi].length() > prev {
-          let ds = sig_get_fn_descs(fn_calls, fn_descs, fsi)
+          let ds = sig_get_fn_descs(fn_calls, fn_descs, empty_strs, fsi)
           scan_defaults(ds, prev)
-          fdef_fn_scanned.set(fsi, ds.length())
+          set_scanned(fdef_fn_scanned, fsi, ds.length())
+        }
+      }
+      while fdef_grown_cur < grown_fns.length() {
+        let fsi = grown_fns[fdef_grown_cur]
+        fdef_grown_cur = fdef_grown_cur + 1
+        if is_called_fn(fsi) {
+          let prev = get_scanned(fdef_fn_scanned, fsi)
+          if fn_calls[fsi].length() > prev {
+            let ds = sig_get_fn_descs(fn_calls, fn_descs, empty_strs, fsi)
+            scan_defaults(ds, prev)
+            set_scanned(fdef_fn_scanned, fsi, ds.length())
+          }
         }
       }
       for fsi in active_fdef_idxs.keys() {
@@ -2170,8 +2256,7 @@ fn compute_const_init_plan_from_sigs_full(file_sigs : Array[String]) -> ConstIni
               Some(tidxs) => {
                 let mut ti = 0
                 while ti < tidxs.length() {
-                  if !called_fn_idxs.contains(tidxs[ti]) {
-                    called_fn_idxs.set(tidxs[ti], true)
+                  if mark_called_fn(tidxs[ti]) {
                     outer_mw_changed = true
                   }
                   ti = ti + 1
@@ -2182,8 +2267,7 @@ fn compute_const_init_plan_from_sigs_full(file_sigs : Array[String]) -> ConstIni
           } else {
             match fn_key_idx.get(dcname) {
               Some(ti) =>
-                if !called_fn_idxs.contains(ti) {
-                  called_fn_idxs.set(ti, true)
+                if mark_called_fn(ti) {
                   outer_mw_changed = true
                 }
               None => ()
@@ -2221,8 +2305,7 @@ fn compute_const_init_plan_from_sigs_full(file_sigs : Array[String]) -> ConstIni
                 ) {
                 match fn_key_idx.get(eff_targets[cbi]) {
                   Some(bi) =>
-                    if !called_fn_idxs.contains(bi) {
-                      called_fn_idxs.set(bi, true)
+                    if mark_called_fn(bi) {
                       outer_mw_changed = true
                     }
                   None => ()
@@ -2262,8 +2345,7 @@ fn compute_const_init_plan_from_sigs_full(file_sigs : Array[String]) -> ConstIni
                     idx
                   }
                 }
-                if !called_fn_idxs.contains(ridx) {
-                  called_fn_idxs.set(ridx, true)
+                if mark_called_fn(ridx) {
                   outer_mw_changed = true
                 }
                 ddi = ddi + 1
@@ -2297,8 +2379,7 @@ fn compute_const_init_plan_from_sigs_full(file_sigs : Array[String]) -> ConstIni
                   )
                   let mut tri = 0
                   while tri < tr_idxs.length() {
-                    if !called_fn_idxs.contains(tr_idxs[tri]) {
-                      called_fn_idxs.set(tr_idxs[tri], true)
+                    if mark_called_fn(tr_idxs[tri]) {
                       outer_mw_changed = true
                     }
                     tri = tri + 1
@@ -2335,7 +2416,7 @@ fn compute_const_init_plan_from_sigs_full(file_sigs : Array[String]) -> ConstIni
         }
       } else {
         match fn_key_idx.get(wfn) {
-          Some(wi) => called_fn_idxs.contains(wi)
+          Some(wi) => is_called_fn(wi)
           None => false
         }
       }
@@ -2348,7 +2429,7 @@ fn compute_const_init_plan_from_sigs_full(file_sigs : Array[String]) -> ConstIni
             let ts = fw_entry_targets[fwi2]
             let mut ti = 0
             while ti < ts.length() {
-              if sig_push_fn_call_unique(fn_calls, fn_call_sets, fw_idx, ts[ti]) {
+              if push_fn_call_u(fw_idx, ts[ti]) {
                 added = true
               }
               ti = ti + 1
@@ -2368,7 +2449,7 @@ fn compute_const_init_plan_from_sigs_full(file_sigs : Array[String]) -> ConstIni
             let ts = fw_entry_targets[fwi2]
             let mut ti = 0
             while ti < ts.length() {
-              if sig_push_fn_call_unique(fn_calls, fn_call_sets, fp_idx, ts[ti]) {
+              if push_fn_call_u(fp_idx, ts[ti]) {
                 added = true
               }
               ti = ti + 1
@@ -2401,7 +2482,7 @@ fn compute_const_init_plan_from_sigs_full(file_sigs : Array[String]) -> ConstIni
         }
       } else {
         match fn_key_idx.get(wfn) {
-          Some(wi) => called_fn_idxs.contains(wi)
+          Some(wi) => is_called_fn(wi)
           None => false
         }
       }
@@ -2414,7 +2495,7 @@ fn compute_const_init_plan_from_sigs_full(file_sigs : Array[String]) -> ConstIni
             let ts = fp_entry_targets[fpi2]
             let mut ti = 0
             while ti < ts.length() {
-              if sig_push_fn_call_unique(fn_calls, fn_call_sets, fp_idx, ts[ti]) {
+              if push_fn_call_u(fp_idx, ts[ti]) {
                 added = true
               }
               ti = ti + 1
@@ -2436,44 +2517,47 @@ fn compute_const_init_plan_from_sigs_full(file_sigs : Array[String]) -> ConstIni
     }
     // Discover context-sensitive `$retp:` return-call depths from reachable nodes
     // and propagate backwards along `fn_fwd_edges` (mirroring `#fcallp`).
-    for rdi2 in called_fn_idxs.keys() {
-      let rpf_prev = match rpf_fn_scanned.get(rdi2) { Some(n) => n; None => 0 }
-      if fn_calls[rdi2].length() > rpf_prev {
-        let ds = sig_get_fn_descs(fn_calls, fn_descs, rdi2)
-        rpf_fn_scanned.set(rdi2, ds.length())
+    let scan_rpf_fn = fn(rdi2 : Int) -> Unit {
+      let rpf_prev = get_scanned(rpf_fn_scanned, rdi2)
+      let raw_cs = fn_calls[rdi2]
+      if raw_cs.length() > rpf_prev {
+        set_scanned(rpf_fn_scanned, rdi2, raw_cs.length())
         let mut cj = rpf_prev
-        while cj < ds.length() {
-          let mut cur = ds[cj].target
-          let mut depth = 0
-          while starts_with_str(cur, "$ret:") {
-            depth = depth + 1
-            cur = slice_str(cur, 5, cur.length())
-          }
-          let is_retp = starts_with_str(cur, "$retp:")
-          let is_param = !is_retp && starts_with_str(cur, "$param:")
-          if is_retp || is_param {
-            let rest = if is_retp {
-              slice_str(cur, 6, cur.length())
-            } else {
-              slice_str(cur, 7, cur.length())
+        while cj < raw_cs.length() {
+          let raw_c = raw_cs[cj]
+          if raw_c.length() >= 6 && raw_c.code_unit_at(0) == 36 {
+            let at = sig_find_char(raw_c, 64, 0)
+            let mut cur = if at < 0 { raw_c } else { slice_str(raw_c, 0, at) }
+            let mut depth = 0
+            while starts_with_str(cur, "$ret:") {
+              depth = depth + 1
+              cur = slice_str(cur, 5, cur.length())
             }
-            let mut tilde = -1
-            let mut ti = rest.length() - 1
-            while ti >= 0 {
-              if rest.code_unit_at(ti) == 126 {
-                tilde = ti
-                break
+            let is_retp = starts_with_str(cur, "$retp:")
+            let is_param = !is_retp && starts_with_str(cur, "$param:")
+            if is_retp || is_param {
+              let rest = if is_retp {
+                slice_str(cur, 6, cur.length())
+              } else {
+                slice_str(cur, 7, cur.length())
               }
-              ti = ti - 1
-            }
-            if tilde > 0 && tilde + 1 < rest.length() {
-              let k = slice_str(rest, 0, tilde) + "|" + slice_str(rest, tilde + 1, rest.length())
-              let eff_d = if is_retp { depth + 1 } else { depth }
-              if sig_add_ret_depth(fn_called_ret_depths, fn_any_ret_depth, k, eff_d, fn_unknown_callp) {
-                rpf_dirty = true
-                rdepth_gen = rdepth_gen + 1
-                rwl_cb_gen = rwl_cb_gen + 1
-                outer_mw_changed = true
+              let mut tilde = -1
+              let mut ti = rest.length() - 1
+              while ti >= 0 {
+                if rest.code_unit_at(ti) == 126 {
+                  tilde = ti
+                  break
+                }
+                ti = ti - 1
+              }
+              if tilde > 0 && tilde + 1 < rest.length() {
+                let k = slice_str(rest, 0, tilde) + "|" + slice_str(rest, tilde + 1, rest.length())
+                let eff_d = if is_retp { depth + 1 } else { depth }
+                if rpf_add_rd(k, eff_d) {
+                  rdepth_gen = rdepth_gen + 1
+                  rwl_cb_gen = rwl_cb_gen + 1
+                  outer_mw_changed = true
+                }
               }
             }
           }
@@ -2481,9 +2565,19 @@ fn compute_const_init_plan_from_sigs_full(file_sigs : Array[String]) -> ConstIni
         }
       }
     }
-    let mut rpf_changed = rpf_dirty &&
-      (fn_called_ret_depths.length() > 0 || fn_any_ret_depth.length() > 0)
-    rpf_dirty = false
+    while rpf_cf_cur < called_fn_list.length() {
+      let rdi2 = called_fn_list[rpf_cf_cur]
+      rpf_cf_cur = rpf_cf_cur + 1
+      scan_rpf_fn(rdi2)
+    }
+    while rpf_grown_cur < grown_fns.length() {
+      let rdi2 = grown_fns[rpf_grown_cur]
+      rpf_grown_cur = rpf_grown_cur + 1
+      if is_called_fn(rdi2) {
+        scan_rpf_fn(rdi2)
+      }
+    }
+    let rpf_changed = rpf_rd_head < rpf_rd_wl_k.length() || rpf_ar_head < rpf_ar_wl_k.length()
     if rpf_changed && !rpf_idx_built {
       rpf_idx_built = true
       let mut ai_b = 0
@@ -2555,12 +2649,10 @@ fn compute_const_init_plan_from_sigs_full(file_sigs : Array[String]) -> ConstIni
                 )
                 let mut tpi = 0
                 while tpi < tgt_pidxs.length() {
-                  let fe_id = rpf_fe_tk.length()
-                  rpf_fe_tk.push(rtgt + "|" + tgt_pidxs[tpi].to_string())
-                  rpf_fe_nk.push(nk)
-                  match rpf_fwd_by_tgt.get(rtgt) {
-                    Some(arr) => arr.push(fe_id)
-                    None => rpf_fwd_by_tgt.set(rtgt, [fe_id])
+                  let tk = rtgt + "|" + tgt_pidxs[tpi].to_string()
+                  match rpf_fwd_by_tk.get(tk) {
+                    Some(arr) => arr.push(nk)
+                    None => rpf_fwd_by_tk.set(tk, [nk])
                   }
                   tpi = tpi + 1
                 }
@@ -2573,177 +2665,104 @@ fn compute_const_init_plan_from_sigs_full(file_sigs : Array[String]) -> ConstIni
         fei_b = fei_b + 1
       }
     }
-    while rpf_changed {
-      rpf_changed = false
-      let rd_keys = fn_called_ret_depths.keys()
-      let ar_keys = fn_any_ret_depth.keys()
-      let rd_by_fn : Map[String, Array[String]] = Map([])
-      let ar_by_fn : Map[String, Array[String]] = Map([])
-      let active_fns : Array[String] = []
-      let active_seen : Map[String, Bool] = Map([])
-      let mut rk_s = 0
-      while rk_s < rd_keys.length() {
-        let rk = rd_keys[rk_s]
+    if rpf_changed {
+      let mut rpf_progressed = false
+      // Finite depths only produce finite depths. Overflow enters the any-depth queue directly.
+      while rpf_rd_head < rpf_rd_wl_k.length() {
+        let rk = rpf_rd_wl_k[rpf_rd_head]
+        let rd = rpf_rd_wl_d[rpf_rd_head]
+        rpf_rd_head = rpf_rd_head + 1
         let sep = sig_find_char(rk, 124, 0)
         if sep > 0 {
-          let f_name = slice_str(rk, 0, sep)
-          if !active_seen.contains(f_name) {
-            active_seen.set(f_name, true)
-            active_fns.push(f_name)
-          }
-          match rd_by_fn.get(f_name) {
-            Some(arr) => arr.push(rk)
-            None => rd_by_fn.set(f_name, [rk])
-          }
-        }
-        rk_s = rk_s + 1
-      }
-      let mut ak_s = 0
-      while ak_s < ar_keys.length() {
-        let ak = ar_keys[ak_s]
-        let sep = sig_find_char(ak, 124, 0)
-        if sep > 0 {
-          let f_name = slice_str(ak, 0, sep)
-          if !active_seen.contains(f_name) {
-            active_seen.set(f_name, true)
-            active_fns.push(f_name)
-          }
-          match ar_by_fn.get(f_name) {
-            Some(arr) => arr.push(ak)
-            None => ar_by_fn.set(f_name, [ak])
-          }
-        }
-        ak_s = ak_s + 1
-      }
-      let mut afi = 0
-      while afi < active_fns.length() {
-        let dst_fn = active_fns[afi]
-        let dst_pref_len = dst_fn.length() + 1
-        let dst_rds = match rd_by_fn.get(dst_fn) {
-          Some(a) => a
-          None => []
-        }
-        let dst_ars = match ar_by_fn.get(dst_fn) {
-          Some(a) => a
-          None => []
-        }
-        match rpf_alias_by_dst.get(dst_fn) {
-          Some(srcs) => {
-            let mut si = 0
-            while si < srcs.length() {
-              let src_pref = srcs[si] + "|"
-              let mut rki = 0
-              while rki < dst_rds.length() {
-                let rk = dst_rds[rki]
-                let p_suf = slice_str(rk, dst_pref_len, rk.length())
-                match fn_called_ret_depths.get(rk) {
-                  Some(ds) => {
-                    let mut di = 0
-                    while di < ds.length() {
-                      if sig_add_ret_depth(fn_called_ret_depths, fn_any_ret_depth, src_pref + p_suf, ds[di], fn_unknown_callp) {
-                        rpf_changed = true
-                        outer_mw_changed = true
-                      }
-                      di = di + 1
-                    }
-                  }
-                  None => ()
+          let dst_fn = slice_str(rk, 0, sep)
+          let p_suf = slice_str(rk, sep + 1, rk.length())
+          match rpf_alias_by_dst.get(dst_fn) {
+            Some(srcs) => {
+              let mut si = 0
+              while si < srcs.length() {
+                if rpf_add_rd(srcs[si] + "|" + p_suf, rd) {
+                  rpf_progressed = true
                 }
-                rki = rki + 1
+                si = si + 1
               }
-              let mut aki = 0
-              while aki < dst_ars.length() {
-                let ak = dst_ars[aki]
-                let nk = src_pref + slice_str(ak, dst_pref_len, ak.length())
-                if !fn_any_ret_depth.contains(nk) {
-                  fn_any_ret_depth.set(nk, true)
-                  rpf_changed = true
-                  outer_mw_changed = true
-                }
-                aki = aki + 1
-              }
-              si = si + 1
             }
+            None => ()
           }
-          None => ()
-        }
-        match rpf_slot_by_dst.get(dst_fn) {
-          Some(srcs) => {
-            let mut si = 0
-            while si < srcs.length() {
-              let src_pref = srcs[si] + "|"
-              let mut rki = 0
-              while rki < dst_rds.length() {
-                let rk = dst_rds[rki]
-                let p_suf = slice_str(rk, dst_pref_len, rk.length())
-                match fn_called_ret_depths.get(rk) {
-                  Some(ds) => {
-                    let mut di = 0
-                    while di < ds.length() {
-                      if sig_add_ret_depth(fn_called_ret_depths, fn_any_ret_depth, src_pref + p_suf, ds[di], fn_unknown_callp) {
-                        rpf_changed = true
-                        outer_mw_changed = true
-                      }
-                      di = di + 1
-                    }
-                  }
-                  None => ()
+          match rpf_slot_by_dst.get(dst_fn) {
+            Some(srcs) => {
+              let mut si = 0
+              while si < srcs.length() {
+                if rpf_add_rd(srcs[si] + "|" + p_suf, rd) {
+                  rpf_progressed = true
                 }
-                rki = rki + 1
+                si = si + 1
               }
-              let mut aki = 0
-              while aki < dst_ars.length() {
-                let ak = dst_ars[aki]
-                let nk = src_pref + slice_str(ak, dst_pref_len, ak.length())
-                if !fn_any_ret_depth.contains(nk) {
-                  fn_any_ret_depth.set(nk, true)
-                  rpf_changed = true
-                  outer_mw_changed = true
-                }
-                aki = aki + 1
-              }
-              si = si + 1
             }
+            None => ()
           }
-          None => ()
         }
-        match rpf_fwd_by_tgt.get(dst_fn) {
-          Some(fe_ids) => {
+        match rpf_fwd_by_tk.get(rk) {
+          Some(nks) => {
             let mut fi3 = 0
-            while fi3 < fe_ids.length() {
-              let fe_id = fe_ids[fi3]
-              let tk = rpf_fe_tk[fe_id]
-              let nk = rpf_fe_nk[fe_id]
-              match fn_called_ret_depths.get(tk) {
-                Some(ds) => {
-                  let mut di = 0
-                  while di < ds.length() {
-                    if sig_add_ret_depth(fn_called_ret_depths, fn_any_ret_depth, nk, ds[di], fn_unknown_callp) {
-                      rpf_changed = true
-                      outer_mw_changed = true
-                    }
-                    di = di + 1
-                  }
-                }
-                None => ()
-              }
-              if fn_any_ret_depth.contains(tk) {
-                if !fn_any_ret_depth.contains(nk) {
-                  fn_any_ret_depth.set(nk, true)
-                  rpf_changed = true
-                  outer_mw_changed = true
-                }
+            while fi3 < nks.length() {
+              if rpf_add_rd(nks[fi3], rd) {
+                rpf_progressed = true
               }
               fi3 = fi3 + 1
             }
           }
           None => ()
         }
-        afi = afi + 1
       }
-      if rpf_changed {
+      while rpf_ar_head < rpf_ar_wl_k.length() {
+        let ak = rpf_ar_wl_k[rpf_ar_head]
+        rpf_ar_head = rpf_ar_head + 1
+        let sep = sig_find_char(ak, 124, 0)
+        if sep > 0 {
+          let dst_fn = slice_str(ak, 0, sep)
+          let p_suf = slice_str(ak, sep + 1, ak.length())
+          match rpf_alias_by_dst.get(dst_fn) {
+            Some(srcs) => {
+              let mut si = 0
+              while si < srcs.length() {
+                if rpf_add_ar(srcs[si] + "|" + p_suf) {
+                  rpf_progressed = true
+                }
+                si = si + 1
+              }
+            }
+            None => ()
+          }
+          match rpf_slot_by_dst.get(dst_fn) {
+            Some(srcs) => {
+              let mut si = 0
+              while si < srcs.length() {
+                if rpf_add_ar(srcs[si] + "|" + p_suf) {
+                  rpf_progressed = true
+                }
+                si = si + 1
+              }
+            }
+            None => ()
+          }
+        }
+        match rpf_fwd_by_tk.get(ak) {
+          Some(nks) => {
+            let mut fi3 = 0
+            while fi3 < nks.length() {
+              if rpf_add_ar(nks[fi3]) {
+                rpf_progressed = true
+              }
+              fi3 = fi3 + 1
+            }
+          }
+          None => ()
+        }
+      }
+      if rpf_progressed {
         rdepth_gen = rdepth_gen + 1
         rwl_cb_gen = rwl_cb_gen + 1
+        outer_mw_changed = true
       }
     }
     if field_wp_fn.length() > 0 ||
@@ -2756,12 +2775,24 @@ fn compute_const_init_plan_from_sigs_full(file_sigs : Array[String]) -> ConstIni
         act_fdef_pcalls_gen = fdef_pcalls_gen
         act_const_done = false
         act_fdef_done.clear()
-        act_fn_scanned.clear()
-        act_cb_tgt.clear()
-        act_cb_slot.clear()
-        act_cb_bt.clear()
+        act_fn_scanned = Array::make(fn_calls.length(), 0)
+        act_cf_cur = 0
+        act_grown_cur = grown_fns.length()
+        act_ts_idx.clear()
+        act_ts_tgt.clear()
+        act_ts_slot.clear()
+        act_ts_bts.clear()
+        act_ts_bt_seen.clear()
+        act_ts_depths_done.clear()
+        act_ts_rd_inited.clear()
+        act_ts_rd_cur.clear()
+        act_ts_any_flag.clear()
+        act_ts_any_cur.clear()
+        act_any_groups.clear()
+        act_ts_bt_total = 0
         act_rdepth_last_len = 0
         act_any_last_len = 0
+        act_any_checked_groups = 0
       }
       if !act_const_done {
         act_const_done = true
@@ -2777,13 +2808,28 @@ fn compute_const_init_plan_from_sigs_full(file_sigs : Array[String]) -> ConstIni
           act_starts.push(0)
         }
       }
-      for ai3 in called_fn_idxs.keys() {
-        let prev_n = match act_fn_scanned.get(ai3) { Some(n) => n; None => 0 }
+      while act_cf_cur < called_fn_list.length() {
+        let ai3 = called_fn_list[act_cf_cur]
+        act_cf_cur = act_cf_cur + 1
+        let prev_n = get_scanned(act_fn_scanned, ai3)
         if fn_calls[ai3].length() > prev_n {
-          let ds = sig_get_fn_descs(fn_calls, fn_descs, ai3)
+          let ds = sig_get_fn_descs(fn_calls, fn_descs, empty_strs, ai3)
           act_lists.push(ds)
           act_starts.push(prev_n)
-          act_fn_scanned.set(ai3, ds.length())
+          set_scanned(act_fn_scanned, ai3, ds.length())
+        }
+      }
+      while act_grown_cur < grown_fns.length() {
+        let ai3 = grown_fns[act_grown_cur]
+        act_grown_cur = act_grown_cur + 1
+        if is_called_fn(ai3) {
+          let prev_n = get_scanned(act_fn_scanned, ai3)
+          if fn_calls[ai3].length() > prev_n {
+            let ds = sig_get_fn_descs(fn_calls, fn_descs, empty_strs, ai3)
+            act_lists.push(ds)
+            act_starts.push(prev_n)
+            set_scanned(act_fn_scanned, ai3, ds.length())
+          }
         }
       }
       let mut li3_graph_changed = false
@@ -2831,7 +2877,7 @@ fn compute_const_init_plan_from_sigs_full(file_sigs : Array[String]) -> ConstIni
                         let bt = eff_targets[bi]
                         match fn_key_idx.get("fw:" + tfk) {
                           Some(fw_idx) =>
-                            if sig_push_fn_call_unique(fn_calls, fn_call_sets, fw_idx, bt) {
+                            if push_fn_call_u(fw_idx, bt) {
                               fn_unknown_callp.set("fw:" + tfk, true)
                               rwl_cb_gen = rwl_cb_gen + 1
                               li3_graph_changed = true
@@ -2841,7 +2887,7 @@ fn compute_const_init_plan_from_sigs_full(file_sigs : Array[String]) -> ConstIni
                         }
                         match fn_key_idx.get("fp:" + tfk) {
                           Some(fp_idx) =>
-                            if sig_push_fn_call_unique(fn_calls, fn_call_sets, fp_idx, bt) {
+                            if push_fn_call_u(fp_idx, bt) {
                               fn_unknown_callp.set("fp:" + tfk, true)
                               rwl_cb_gen = rwl_cb_gen + 1
                               li3_graph_changed = true
@@ -2876,7 +2922,7 @@ fn compute_const_init_plan_from_sigs_full(file_sigs : Array[String]) -> ConstIni
                         let bt = eff_targets[bi]
                         match fn_key_idx.get("fp:" + tfk) {
                           Some(fp_idx) =>
-                            if sig_push_fn_call_unique(fn_calls, fn_call_sets, fp_idx, bt) {
+                            if push_fn_call_u(fp_idx, bt) {
                               fn_unknown_callp.set("fp:" + tfk, true)
                               rwl_cb_gen = rwl_cb_gen + 1
                               li3_graph_changed = true
@@ -2894,9 +2940,30 @@ fn compute_const_init_plan_from_sigs_full(file_sigs : Array[String]) -> ConstIni
               }
               let mut bi = 0
               while bi < eff_slots.length() {
-                act_cb_tgt.push(desc.target)
-                act_cb_slot.push(eff_slots[bi])
-                act_cb_bt.push(eff_targets[bi])
+                let ts_k = desc.target + "|" + eff_slots[bi]
+                let gid = match act_ts_idx.get(ts_k) {
+                  Some(g) => g
+                  None => {
+                    let g = act_ts_tgt.length()
+                    act_ts_idx.set(ts_k, g)
+                    act_ts_tgt.push(desc.target)
+                    act_ts_slot.push(eff_slots[bi])
+                    act_ts_bts.push([])
+                    act_ts_bt_seen.push(Map([]))
+                    act_ts_depths_done.push([])
+                    act_ts_rd_inited.push(false)
+                    act_ts_rd_cur.push(0)
+                    act_ts_any_flag.push(false)
+                    act_ts_any_cur.push(0)
+                    g
+                  }
+                }
+                let bt = eff_targets[bi]
+                if !act_ts_bt_seen[gid].contains(bt) {
+                  act_ts_bt_seen[gid].set(bt, true)
+                  act_ts_bts[gid].push(bt)
+                  act_ts_bt_total = act_ts_bt_total + 1
+                }
                 bi = bi + 1
               }
             }
@@ -2905,66 +2972,96 @@ fn compute_const_init_plan_from_sigs_full(file_sigs : Array[String]) -> ConstIni
         }
         li3 = li3 + 1
       }
-      // Cache depths by callee and slot, but instantiate each argument separately.
+      // Group by unique (callee, slot); instantiate only new (bt, depth) pairs.
       if fn_called_ret_depths.length() > 0 &&
-        (act_rdepth_last_gen != rdepth_gen || act_rdepth_last_len < act_cb_tgt.length()) {
-        let mut bi = act_rdepth_last_len
-        if act_rdepth_last_gen != rdepth_gen {
-          act_depth_cache.clear()
-          bi = 0
-        }
+        (act_rdepth_last_gen != rdepth_gen || act_rdepth_last_len < act_ts_bt_total) {
+        let dgen_changed = act_rdepth_last_gen != rdepth_gen
         act_rdepth_last_gen = rdepth_gen
-        act_rdepth_last_len = act_cb_tgt.length()
-        while bi < act_cb_tgt.length() {
-          let k = act_cb_tgt[bi] + "|" + act_cb_slot[bi]
-          let depths = match act_depth_cache.get(k) {
-            Some(ds) => ds
+        act_rdepth_last_len = act_ts_bt_total
+        let inst_ret = fn(d : Int, bt : String) -> Unit {
+          let r_target = sig_repeat_ret_prefix(d, bt)
+          let ridx = match fn_key_idx.get(r_target) {
+            Some(idx) => idx
             None => {
-              let ds : Array[Int] = []
+              let idx = fn_keys.length()
+              fn_key_idx.set(r_target, idx)
+              fn_keys.push(r_target)
+              fn_idents.push([])
+              fn_calls.push([])
+              fn_pnames.push([])
+              fn_called_params.push(Map([]))
+              fn_fwd_edges.push([])
+              n_fns = fn_keys.length()
+              if starts_with_str(r_target, "$ret:") {
+                ret_fn_idxs.push(idx)
+              }
+              li3_graph_changed = true
+              outer_mw_changed = true
+              idx
+            }
+          }
+          if mark_called_fn(ridx) {
+            outer_mw_changed = true
+          }
+        }
+        let fresh_ds : Array[Int] = []
+        let mut gid = 0
+        while gid < act_ts_tgt.length() {
+          let bts = act_ts_bts[gid]
+          let cur = act_ts_rd_cur[gid]
+          let need_lookup = dgen_changed || !act_ts_rd_inited[gid]
+          if need_lookup || cur < bts.length() {
+            let done_ds = act_ts_depths_done[gid]
+            if need_lookup {
+              act_ts_rd_inited[gid] = true
+              fresh_ds.clear()
               sig_lookup_call_ret_depths(
-                act_cb_tgt[bi],
-                act_cb_slot[bi],
+                act_ts_tgt[gid],
+                act_ts_slot[gid],
                 fn_keys,
                 fn_key_idx,
                 method_name_to_idxs,
                 fn_pnames,
                 fn_called_ret_depths,
-                ds,
+                fresh_ds,
               )
-              act_depth_cache.set(k, ds)
-              ds
-            }
-          }
-          let mut di = 0
-          while di < depths.length() {
-            let r_target = sig_repeat_ret_prefix(depths[di], act_cb_bt[bi])
-            let ridx = match fn_key_idx.get(r_target) {
-              Some(idx) => idx
-              None => {
-                let idx = fn_keys.length()
-                fn_key_idx.set(r_target, idx)
-                fn_keys.push(r_target)
-                fn_idents.push([])
-                fn_calls.push([])
-                fn_pnames.push([])
-                fn_called_params.push(Map([]))
-                fn_fwd_edges.push([])
-                n_fns = fn_keys.length()
-                if starts_with_str(r_target, "$ret:") {
-                  ret_fn_idxs.push(idx)
+              let mut fi = 0
+              while fi < fresh_ds.length() {
+                let d = fresh_ds[fi]
+                let mut seen_d = false
+                let mut di0 = 0
+                while di0 < done_ds.length() {
+                  if done_ds[di0] == d {
+                    seen_d = true
+                    break
+                  }
+                  di0 = di0 + 1
                 }
-                li3_graph_changed = true
-                outer_mw_changed = true
-                idx
+                if !seen_d {
+                  done_ds.push(d)
+                  let mut bi0 = 0
+                  while bi0 < cur {
+                    inst_ret(d, bts[bi0])
+                    bi0 = bi0 + 1
+                  }
+                }
+                fi = fi + 1
               }
             }
-            if !called_fn_idxs.contains(ridx) {
-              called_fn_idxs.set(ridx, true)
-              outer_mw_changed = true
+            if cur < bts.length() {
+              let mut bi1 = cur
+              while bi1 < bts.length() {
+                let mut di1 = 0
+                while di1 < done_ds.length() {
+                  inst_ret(done_ds[di1], bts[bi1])
+                  di1 = di1 + 1
+                }
+                bi1 = bi1 + 1
+              }
+              act_ts_rd_cur[gid] = bts.length()
             }
-            di = di + 1
           }
-          bi = bi + 1
+          gid = gid + 1
         }
       }
       if li3_graph_changed {
@@ -2972,54 +3069,64 @@ fn compute_const_init_plan_from_sigs_full(file_sigs : Array[String]) -> ConstIni
         li3_graph_changed = false
       }
       if fn_any_ret_depth.length() > 0 && (act_any_last_rgen != ret_graph_gen ||
-        act_any_last_dgen != rdepth_gen || act_any_last_len < act_cb_tgt.length()) {
-        let mut bi = act_any_last_len
+        act_any_last_dgen != rdepth_gen || act_any_last_len < act_ts_bt_total) {
         if act_any_last_rgen != ret_graph_gen {
           act_s3_visited.clear()
-          bi = 0
+          let mut agi = 0
+          while agi < act_any_groups.length() {
+            act_ts_any_cur[act_any_groups[agi]] = 0
+            agi = agi + 1
+          }
         }
-        if act_any_last_dgen != rdepth_gen {
-          act_any_cache.clear()
-          bi = 0
+        let check_from = if act_any_last_dgen != rdepth_gen { 0 } else { act_any_checked_groups }
+        let mut gid = check_from
+        while gid < act_ts_tgt.length() {
+          if !act_ts_any_flag[gid] && sig_target_has_any_ret_depth(
+            act_ts_tgt[gid], act_ts_slot[gid], fn_keys, fn_key_idx, method_name_to_idxs,
+            fn_pnames, fn_any_ret_depth,
+          ) {
+            act_ts_any_flag[gid] = true
+            act_any_groups.push(gid)
+          }
+          gid = gid + 1
         }
+        act_any_checked_groups = act_ts_tgt.length()
         act_any_last_rgen = ret_graph_gen
         act_any_last_dgen = rdepth_gen
-        act_any_last_len = act_cb_tgt.length()
-        while bi < act_cb_tgt.length() {
-          let k = act_cb_tgt[bi] + "|" + act_cb_slot[bi]
-          let any_depth = match act_any_cache.get(k) {
-            Some(v) => v
-            None => {
-              let v = sig_target_has_any_ret_depth(
-                act_cb_tgt[bi], act_cb_slot[bi], fn_keys, fn_key_idx, method_name_to_idxs,
-                fn_pnames, fn_any_ret_depth,
-              )
-              act_any_cache.set(k, v)
-              v
+        act_any_last_len = act_ts_bt_total
+        let mut agi = 0
+        while agi < act_any_groups.length() {
+          let g2 = act_any_groups[agi]
+          let bts = act_ts_bts[g2]
+          let mut bi = act_ts_any_cur[g2]
+          while bi < bts.length() {
+            if sig_mark_transitive_ret_targets_called(
+              bts[bi], fn_keys, fn_key_idx, method_name_to_idxs, fn_calls,
+              fn_aliases, act_s3_visited, called_fn_flag, called_fn_list,
+            ) {
+              outer_mw_changed = true
             }
+            bi = bi + 1
           }
-          if any_depth && sig_mark_transitive_ret_targets_called(
-            act_cb_bt[bi], fn_keys, fn_key_idx, method_name_to_idxs, fn_calls,
-            fn_aliases, act_s3_visited, called_fn_idxs,
-          ) {
-            outer_mw_changed = true
-          }
-          bi = bi + 1
+          act_ts_any_cur[g2] = bts.length()
+          agi = agi + 1
         }
       }
     }
-    // Other passes can append calls to registered inner nodes.
-    for iidx_w in ret_by_inner.keys() {
-      let last = match ret_inner_last_len.get(iidx_w) { Some(n) => n; None => 0 }
-      if fn_calls[iidx_w].length() > last {
-        sig_wake_ret_waiters(iidx_w, fn_calls, ret_by_inner, ret_inner_last_len, ret_dirty_wl, ret_in_dirty)
+    // Other passes can append calls to registered inner/od-hub watched nodes.
+    while retex_grown_cur < grown_fns.length() {
+      let widx = grown_fns[retex_grown_cur]
+      retex_grown_cur = retex_grown_cur + 1
+      if ret_by_inner.contains(widx) {
+        let last = match ret_inner_last_len.get(widx) { Some(n) => n; None => 0 }
+        if fn_calls[widx].length() > last {
+          sig_wake_ret_waiters(widx, fn_calls, ret_by_inner, ret_inner_last_len, ret_dirty_wl, ret_in_dirty)
+        }
       }
-    }
-    // Writers outside Phase A can extend a watched call list or create
-    // a previously missing synthetic node between fixed-point rounds.
-    for src_w in od_hub_waiters.keys() {
-      let last = match od_hub_waiter_last_len.get(src_w) { Some(n) => n; None => 0 }
-      if fn_calls[src_w].length() > last { wake_od_hubs(src_w) }
+      if od_hub_waiters.contains(widx) {
+        let last = match od_hub_waiter_last_len.get(widx) { Some(n) => n; None => 0 }
+        if fn_calls[widx].length() > last { wake_od_hubs(widx) }
+      }
     }
     let queue_od = fn(h : Int) -> Unit {
       if !od_hub_in_wl.contains(h) {
@@ -3064,7 +3171,7 @@ fn compute_const_init_plan_from_sigs_full(file_sigs : Array[String]) -> ConstIni
                   ret_fn_idxs.push(idx)
                   phase_a_changed = true
                 }
-                if sig_push_fn_call_unique(fn_calls, fn_call_sets, rxi, nxt) {
+                if push_fn_call_u(rxi, nxt) {
                   fn_unknown_callp.set(rk, true)
                   rwl_cb_gen = rwl_cb_gen + 1
                   sig_wake_ret_waiters(rxi, fn_calls, ret_by_inner, ret_inner_last_len, ret_dirty_wl, ret_in_dirty)
@@ -3151,7 +3258,7 @@ fn compute_const_init_plan_from_sigs_full(file_sigs : Array[String]) -> ConstIni
                         ret_fn_idxs.push(idx)
                         phase_a_changed = true
                       }
-                      if sig_push_fn_call_unique(fn_calls, fn_call_sets, rxi, nxt) {
+                      if push_fn_call_u(rxi, nxt) {
                         fn_unknown_callp.set(rk, true)
                         rwl_cb_gen = rwl_cb_gen + 1
                         sig_wake_ret_waiters(rxi, fn_calls, ret_by_inner, ret_inner_last_len, ret_dirty_wl, ret_in_dirty)
@@ -3182,7 +3289,7 @@ fn compute_const_init_plan_from_sigs_full(file_sigs : Array[String]) -> ConstIni
                 while mi < midxs.length() {
                   let nxt = "$ret:" + fn_keys[midxs[mi]]
                   if fn_key_idx.contains(nxt) {
-                    if sig_push_fn_call_unique(fn_calls, fn_call_sets, rxi, nxt) {
+                    if push_fn_call_u(rxi, nxt) {
                       fn_unknown_callp.set(rk, true)
                       rwl_cb_gen = rwl_cb_gen + 1
                       sig_wake_ret_waiters(rxi, fn_calls, ret_by_inner, ret_inner_last_len, ret_dirty_wl, ret_in_dirty)
@@ -3215,7 +3322,7 @@ fn compute_const_init_plan_from_sigs_full(file_sigs : Array[String]) -> ConstIni
     while cwi2 < cb_mw_cb.length() {
       match fn_key_idx.get(cb_mw_cb[cwi2]) {
         Some(cb_idx) =>
-          if called_fn_idxs.contains(cb_idx) {
+          if is_called_fn(cb_idx) {
             let dst_key = cb_mw_owner[cwi2] + "|" + cb_mw_pidx[cwi2].to_string()
             let dst = match fn_mut_writes.get(dst_key) {
               Some(cur) => cur
@@ -3241,7 +3348,7 @@ fn compute_const_init_plan_from_sigs_full(file_sigs : Array[String]) -> ConstIni
       if !cb_mf_active[cfi2] {
         match fn_key_idx.get(cb_mf_cb[cfi2]) {
           Some(cb_idx) =>
-            if called_fn_idxs.contains(cb_idx) {
+            if is_called_fn(cb_idx) {
               cb_mf_active[cfi2] = true
               mut_fwd_fn.push(cb_mf_owner[cfi2])
               mut_fwd_pidx.push(cb_mf_pidx[cfi2])
@@ -3261,7 +3368,7 @@ fn compute_const_init_plan_from_sigs_full(file_sigs : Array[String]) -> ConstIni
     while cmci < cb_mc_cb.length() {
       match fn_key_idx.get(cb_mc_cb[cmci]) {
         Some(cb_idx) =>
-          if called_fn_idxs.contains(cb_idx) {
+          if is_called_fn(cb_idx) {
             match fn_key_idx.get(cb_mc_owner[cmci]) {
               Some(owner_idx) => {
                 let p = cb_mc_pidx[cmci]
@@ -3283,7 +3390,7 @@ fn compute_const_init_plan_from_sigs_full(file_sigs : Array[String]) -> ConstIni
     while cpfi2 < cb_pf_cb.length() {
       match fn_key_idx.get(cb_pf_cb[cpfi2]) {
         Some(cb_idx) =>
-          if called_fn_idxs.contains(cb_idx) &&
+          if is_called_fn(cb_idx) &&
             sig_target_calls_slot(
               cb_pf_callee[cpfi2],
               cb_pf_slot[cpfi2],
@@ -3496,8 +3603,7 @@ fn compute_const_init_plan_from_sigs_full(file_sigs : Array[String]) -> ConstIni
                 ) {
                 match fn_key_idx.get(btarget) {
                   Some(bi) =>
-                    if !called_fn_idxs.contains(bi) {
-                      called_fn_idxs.set(bi, true)
+                    if mark_called_fn(bi) {
                       outer_mw_changed = true
                     }
                   None => ()
@@ -3600,7 +3706,7 @@ fn compute_const_init_plan_from_sigs_full(file_sigs : Array[String]) -> ConstIni
                           seen_mf_param_resolved.set(mfp_k, true)
                           match fn_key_idx.get(fk) {
                             Some(fk_idx) => {
-                              let fk_descs = sig_get_fn_descs(fn_calls, fn_descs, fk_idx)
+                              let fk_descs = sig_get_fn_descs(fn_calls, fn_descs, empty_strs, fk_idx)
                               sig_collect_callsite_param_writes(
                                 fk_descs,
                                 callee,
@@ -3824,7 +3930,7 @@ fn compute_const_init_plan_from_sigs_full(file_sigs : Array[String]) -> ConstIni
                                   let mut fi_idx = 0
                                   while fi_idx < fidxs.length() {
                                     let f_idx = fidxs[fi_idx]
-                                    let fds = sig_get_fn_descs(fn_calls, fn_descs, f_idx)
+                                    let fds = sig_get_fn_descs(fn_calls, fn_descs, empty_strs, f_idx)
                                     if fds.length() > 0 {
                                       sig_collect_callsite_param_writes(
                                         fds,
@@ -3895,6 +4001,7 @@ fn compute_const_init_plan_from_sigs_full(file_sigs : Array[String]) -> ConstIni
                               if !seen_slot_calls.contains(edge_k) {
                                 seen_slot_calls.set(edge_k, true)
                                 fn_calls[sidx].push(cs_targets[cti] + "@0")
+                                grown_fns.push(sidx)
                                 ml_graph_changed = true
                                 outer_mw_changed = true
                               }
@@ -3906,6 +4013,7 @@ fn compute_const_init_plan_from_sigs_full(file_sigs : Array[String]) -> ConstIni
                           if !seen_slot_calls.contains(edge_k) {
                             seen_slot_calls.set(edge_k, true)
                             fn_calls[sidx].push(w + "@0")
+                            grown_fns.push(sidx)
                             ml_graph_changed = true
                             outer_mw_changed = true
                           }
@@ -3915,6 +4023,7 @@ fn compute_const_init_plan_from_sigs_full(file_sigs : Array[String]) -> ConstIni
                         if !seen_slot_calls.contains(edge_k) {
                           seen_slot_calls.set(edge_k, true)
                           fn_calls[sidx].push(w + "@0")
+                          grown_fns.push(sidx)
                           ml_graph_changed = true
                           outer_mw_changed = true
                         }
@@ -3980,7 +4089,29 @@ fn compute_const_init_plan_from_sigs_full(file_sigs : Array[String]) -> ConstIni
     let n_fns_orig = n_fns
     let mut si = 0
     while si < n_fns_orig {
-      seed_any_ret_descs(sig_get_fn_descs(fn_calls, fn_descs, si))
+      let raw_cs = fn_calls[si]
+      let mut may_need = false
+      let mut ri = 0
+      while ri < raw_cs.length() {
+        let rc = raw_cs[ri]
+        let at_p = sig_find_char(rc, 64, 0)
+        if at_p >= 0 && sig_find_char(rc, 63, at_p + 1) >= 0 {
+          may_need = true
+          break
+        }
+        if has_fdef_cbs {
+          let tgt = if at_p >= 0 { slice_str(rc, 0, at_p) } else { rc }
+          if (tgt.length() > 0 && tgt.code_unit_at(0) == 46 && fdef_by_method.contains(tgt)) ||
+            fdef_by_fn.contains(tgt) {
+            may_need = true
+            break
+          }
+        }
+        ri = ri + 1
+      }
+      if may_need {
+        seed_any_ret_descs(sig_get_fn_descs(fn_calls, fn_descs, empty_strs, si))
+      }
       si = si + 1
     }
     for ds in fdef_descs { seed_any_ret_descs(ds) }
@@ -4039,8 +4170,35 @@ fn compute_const_init_plan_from_sigs_full(file_sigs : Array[String]) -> ConstIni
   let rdepths_buf : Array[Int] = []
   let mut u = 0
   while u < n_nodes {
+    if u < n_fns && (u >= fn_descs.length() || fn_descs[u].length() == 0) {
+      let raw_cs = fn_calls[u]
+      let mut all_bare = true
+      let mut rci0 = 0
+      while rci0 < raw_cs.length() {
+        let rc = raw_cs[rci0]
+        if sig_find_char(rc, 64, 0) >= 0 ||
+          (rc.length() > 0 && (rc.code_unit_at(0) == 46 || rc.code_unit_at(0) == 99 || rc.code_unit_at(0) == 112 || rc.code_unit_at(0) == 109)) ||
+          (fdef_by_fn.length() > 0 && fdef_by_fn.contains(rc)) {
+          all_bare = false
+          break
+        }
+        rci0 = rci0 + 1
+      }
+      if all_bare {
+        let mut rci1 = 0
+        while rci1 < raw_cs.length() {
+          match fn_key_idx.get(raw_cs[rci1]) {
+            Some(tidx) => sig_push_rev_edge(rev_edges, edge_stamp, u, tidx)
+            None => ()
+          }
+          rci1 = rci1 + 1
+        }
+        u = u + 1
+        continue
+      }
+    }
     let ds = if u < n_fns {
-      sig_get_fn_descs(fn_calls, fn_descs, u)
+      sig_get_fn_descs(fn_calls, fn_descs, empty_strs, u)
     } else {
       fdef_descs[u - n_fns]
     }
