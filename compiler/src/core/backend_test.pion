@@ -24816,6 +24816,7 @@ test "package slices own disjoint functions and a single set of constants" {
     "amd64_sysv", "", false, 0, false)
   assert_eq(emit(0, 1).ssa, normal.ssa)
   let names = ["first", "second", "third", "main", "fifth"]
+  let owners = Array::make(names.length(), 0)
   let mut i = 0
   while i < 4 {
     let res = emit(i, 4)
@@ -24823,7 +24824,8 @@ test "package slices own disjoint functions and a single set of constants" {
     assert_eq(res.has_main, i == 0)
     let mut j = 0
     while j < names.length() {
-      assert_eq(res.ssa.contains("export function w $pion_pkg_stripe_fn_" + names[j] + "("), j % 4 == i)
+      let symbol = "export function w $pion_pkg_stripe_fn_" + names[j] + "("
+      owners[j] = owners[j] + res.ssa.split(symbol).length() - 1
       j = j + 1
     }
     for decl in ["export data $pion_pkg_stripe_const_S", "export data $pion_pkg_stripe_const_T",
@@ -24834,6 +24836,67 @@ test "package slices own disjoint functions and a single set of constants" {
     }
     i = i + 1
   }
+  for count in owners { assert_eq(count, 1) }
+}
+
+///| Count definitions, including duplicates within a slice, in source order.
+fn check_decl_slices(paths : Array[String], sources : Array[String], names : Array[String]) -> Array[Int] {
+  let cr = check_source_files_with_imports("bands", paths, sources, [], true)
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let owner = Array::make(names.length(), -1)
+  let mut i = 0
+  while i < 4 {
+    let res = emit_qbe_package_multi_entry_target_opts_syms(cr.pkg, cr.tc, true, false, [], false,
+      "amd64_sysv", "", false, 0, false, slice_idx=i, slice_cnt=4)
+    assert_eq(res.error_json, "")
+    let mut j = 0
+    while j < names.length() {
+      let symbol = "export function w $pion_pkg_bands_fn_" + names[j] + "("
+      let count = res.ssa.split(symbol).length() - 1
+      if count > 0 {
+        assert_eq(count, 1)
+        assert_eq(owner[j], -1)
+        owner[j] = i
+      }
+      j = j + 1
+    }
+    i = i + 1
+  }
+  let mut prev = 0
+  for idx in owner {
+    assert_true(idx >= prev, "missing or non-contiguous declaration")
+    prev = idx
+  }
+  owner
+}
+
+///|
+test "package slices split one large file into contiguous declaration bands" {
+  let names = ["aa", "bb", "cc", "dd", "ee", "ff", "gg", "hh", "tiny"]
+  let big = StringBuilder::with_capacity(8192)
+  let mut i = 0
+  while i < 8 {
+    big.write_string("pub fn " + names[i] + "() -> Int {\n")
+    let mut n = 16 * (i + 1)
+    while n > 0 {
+      big.write_string("  // padding\n")
+      n = n - 1
+    }
+    big.write_string("  1\n}\n")
+    i = i + 1
+  }
+  let owner = check_decl_slices(["big.pion", "tiny.pion"],
+    [big.to_string(), "pub fn tiny() -> Int { 2 }"], names)
+  assert_true(owner[0] < owner[7], "the large file must span multiple slices")
+}
+
+///|
+test "package slices handle constants only, same-line functions and empty impls" {
+  let _constants = check_decl_slices(["data.pion"], ["pub let Items : Array[Int] = [3]"], [])
+  let _same = check_decl_slices(["same.pion"],
+    ["pub fn left() -> Int { 1 } pub fn right() -> Int { 2 }"], ["left", "right"])
+  let _empty = check_decl_slices(["empty.pion"],
+    ["trait Marker {}\nstruct Item { n : Int }\nimpl Marker for Item {}"], [])
 }
 
 ///|

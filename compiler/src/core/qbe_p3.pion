@@ -4481,6 +4481,112 @@ fn qbe_scan_pkg_decls(
   qbe_record_pkg_scalar_consts(g, pkg, tc, -1)
 }
 
+///| O(1) source line for contiguous equal-weight declaration slicing.
+fn qbe_decl_line(d : Decl) -> Int {
+  match d {
+    DStruct(sd) => sd.span.line
+    DEnum(ed) => ed.span.line
+    DFn(fd) => fd.span.line
+    DExternFn(ed) => ed.span.line
+    DTrait(td) => td.span.line
+    DImpl(id) => id.span.line
+    DConst(cd) => cd.span.line
+    DTest(td) => td.span.line
+  }
+}
+
+///| O(1) line-span weight for an emitted declaration (0 for non-emitted decls).
+fn qbe_decl_span_lines(f : SourceFile, di : Int) -> Int {
+  let d = f.decls[di]
+  if di + 1 < f.decls.length() {
+    let diff = qbe_decl_line(f.decls[di + 1]) - qbe_decl_line(d)
+    if diff > 0 { return diff }
+    return 1
+  }
+  match d {
+    DFn(fd) => 1 + fd.body.length() * 3
+    DExternFn(ed) => 1 + ed.body.length() * 3
+    DImpl(id) => {
+      if id.methods.length() == 0 { return 1 }
+      let last = id.methods[id.methods.length() - 1]
+      let span_d = last.span.line - id.span.line
+      (if span_d > 0 { span_d } else { 1 }) + 1 + last.body.length() * 3
+    }
+    _ => 1
+  }
+}
+
+///| O(1) emit weight for a declaration (>0 for code decls, 0 otherwise).
+fn qbe_decl_emit_weight(f : SourceFile, di : Int) -> Int {
+  let emitted = match f.decls[di] {
+    DFn(_) => true
+    DExternFn(ed) => ed.has_body
+    DImpl(id) => id.methods.length() > 0
+    _ => false
+  }
+  if !emitted { 0 } else { qbe_decl_span_lines(f, di) }
+}
+
+///| Emit one contiguous equal-weight band of declarations across the package.
+fn qbe_emit_decl_slice(
+  g : QbeGen, pkg : Package, slice_idx : Int, slice_cnt : Int,
+  ext_init_sym : String, ext_guard_sym : String, fns_buf : StringBuilder,
+) -> Unit {
+  let mut const_w = 0L
+  let mut total = 0L
+  let mut fi = 0
+  while fi < pkg.files.length() {
+    let f = pkg.files[fi]
+    let mut di = 0
+    while di < f.decls.length() {
+      match f.decls[di] {
+        DConst(_) => const_w = const_w + qbe_decl_span_lines(f, di).to_int64()
+        _ => total = total + qbe_decl_emit_weight(f, di).to_int64()
+      }
+      di = di + 1
+    }
+    fi = fi + 1
+  }
+  // Slice 0 also emits init_consts_code and thread_local helpers; cap const credit at 1/slice_cnt of total
+  // so slice 0 never becomes empty, and scale const lines by 1/2 (data/init is ~0.5x fn codegen density).
+  let mut s0_credit = const_w / 2L
+  let max_credit = total / slice_cnt.to_int64()
+  if s0_credit > max_credit { s0_credit = max_credit }
+  total = total + s0_credit
+  if total <= 0L { total = 1L }
+  let sc = slice_cnt.to_int64()
+  let mut acc = s0_credit
+  fi = 0
+  while fi < pkg.files.length() {
+    let f = pkg.files[fi]
+    let mut di = 0
+    while di < f.decls.length() {
+      let w = qbe_decl_emit_weight(f, di)
+      if w > 0 {
+        let mut bucket = (acc * sc / total).to_int()
+        if bucket >= slice_cnt { bucket = slice_cnt - 1 }
+        acc = acc + w.to_int64()
+        if bucket == slice_idx {
+          g.cur_file_idx = fi
+          match f.decls[di] {
+            DFn(fd) => qbe_emit_fn_decl(g, fd, fns_buf)
+            DExternFn(ed) =>
+              if ed.has_body {
+                qbe_emit_extern_fn_decl(g, ed, ext_init_sym, ext_guard_sym, [], "", fns_buf)
+              }
+            DImpl(id) => {
+              for m in id.methods { qbe_emit_impl_method(g, id, m, fns_buf) }
+            }
+            _ => ()
+          }
+        }
+      }
+      di = di + 1
+    }
+    fi = fi + 1
+  }
+}
+
 ///|
 /// Emits every function, extern body and impl method of one source file into `fns_buf`.
 fn qbe_emit_file_fns(
@@ -4706,11 +4812,15 @@ pub fn emit_qbe_package_multi_entry_target_opts_syms(
   let ext_init_sym = if has_init { init_sym } else { "" }
   let ext_guard_sym = if has_init { init_guard_sym } else { "" }
   let fns_buf = StringBuilder::with_capacity(if pkg.files.length() > 16 { 524288 } else { 32768 })
-  let mut fi = if slicing { slice_idx } else { 0 }
-  while fi < pkg.files.length() {
-    g.cur_file_idx = fi
-    qbe_emit_file_fns(g, pkg.files[fi], ext_init_sym, ext_guard_sym, [], "", fns_buf)
-    fi = fi + (if slicing { slice_cnt } else { 1 })
+  if slicing {
+    qbe_emit_decl_slice(g, pkg, slice_idx, slice_cnt, ext_init_sym, ext_guard_sym, fns_buf)
+  } else {
+    let mut fi = 0
+    while fi < pkg.files.length() {
+      g.cur_file_idx = fi
+      qbe_emit_file_fns(g, pkg.files[fi], ext_init_sym, ext_guard_sym, [], "", fns_buf)
+      fi = fi + 1
+    }
   }
   if is_slice0 {
     qbe_emit_tl_decls(g, tc, tl_decls, fns_buf, tc.multi_pkg || export_internals)
