@@ -484,7 +484,7 @@ sh "$ROOT_DIR/tests/e2e/embed_build_info/run_e2e.sh" "$PIONC2"  # shard 2
 sh "$ROOT_DIR/tests/e2e/wave_j4b_pkg_alias/run_e2e.sh" "$PIONC2"  # shard 1
 sh "$ROOT_DIR/tests/e2e/p116_qbe_compile_speed_parity/run_e2e.sh" "$PIONC2"  # shard 1
 # P29-A/B: assembly for all 11 targets, host and Xcode links, Darwin AR and cross-runtime archives.
-sh "$ROOT_DIR/tests/e2e/p29a_multi_target/run_e2e.sh" "$PIONC2"  # shard 2
+sh "$ROOT_DIR/tests/e2e/p29a_multi_target/run_e2e.sh" "$PIONC2"  # shard 1
 PION_SHARD=1/4 sh "$ROOT_DIR/tests/e2e/p144_unit_chunk_action_cache/run_e2e.sh" "$PIONC2"  # shard 2
 # E2E: `pionc test --no-run [-o <out>]` and decoupled dependency cache (`PION_DEP_CACHE_DIR`/`PION_GIT_CACHE_DIR`/`PION_REGISTRY_CACHE_DIR`).
 sh "$ROOT_DIR/tests/e2e/test_norun_and_dep_cache/run_e2e.sh" "$PIONC2"  # shard 2

@@ -263,6 +263,7 @@ MATH_PROF_PID=""
 CC_PROF_PID=""
 CC_RT_PID=""
 CC_REAP_PID=""
+CC_REAP_TEST_PID=""
 CC_HOOKS_PID=""
 CC_ADJ_PID=""
 CC_HOOKS_AR_PID=""
@@ -270,7 +271,7 @@ CC_SIMD_PID=""
 cleanup() {
   bg_kill "$P98_PID" "$FP_ASM_PID" "$K1X_PID" "$CORE_PID" "$SAN_BG_PID" \
     "$QBE_PID" "$CONTRACT_PID" "$RT_PROF_PID" "$PROF_OBJ_PID" "$MATH_PROF_PID" \
-    "$CC_PROF_PID" "$CC_RT_PID" "$CC_REAP_PID" "$CC_HOOKS_PID" "$CC_ADJ_PID" "$CC_HOOKS_AR_PID" "$CC_SIMD_PID"
+    "$CC_PROF_PID" "$CC_RT_PID" "$CC_REAP_PID" "$CC_REAP_TEST_PID" "$CC_HOOKS_PID" "$CC_ADJ_PID" "$CC_HOOKS_AR_PID" "$CC_SIMD_PID"
   rm -rf "$TMP_DIR"
 }
 trap cleanup EXIT
@@ -353,7 +354,7 @@ export PION_RT_CLI_PROF_LIB="$OUT_DIR/libpionrt_cli_prof.a"
 build_join "$QBE_PID" "$TMP_DIR/qbe.log" QBE_PID
 
 echo "=== [3/6] Runtime Unit + MT + 4-Core Speedup + P6-A Stdlib (test_rt.c + test_prof.c) ==="
-# The seven test binaries are independent: build them all at once (bounded: 7
+# The seven test binaries are independent: build them all at once (bounded: 8
 # jobs), join every build, then run the tests in order.
 _T3_START="$(now_ms)"
 _EXTRA_HOOK_FLAGS='-DPION_RT_ALLOC_HEADER="test_alloc_hooks.h" -DPION_RT_MALLOC=pion_test_hook_malloc -DPION_RT_CALLOC=pion_test_hook_calloc -DPION_RT_REALLOC=pion_test_hook_realloc -DPION_RT_FREE=pion_test_hook_free'
@@ -365,8 +366,13 @@ bg_start "$TMP_DIR/cc_rt.log" "$CC" -std=c11 -O2 -Wall -Wextra -Werror -I"$RT_DI
   "$RT_DIR/test_rt.c" "$OUT_DIR/pion_cli.o" "$OUT_DIR/libpionrt.a" -lm -lpthread -o "$OUT_DIR/test_rt_linux"
 CC_RT_PID="$BG_PID"
 # Deterministic scope auto-reap gate (test-only hook; zero cost in production libpionrt.a).
+# Compile the large test and its hooked runtime independently. Keep the
+# same defines on every source and the same object order at link time.
+bg_start "$TMP_DIR/cc_reap_test.log" "$CC" -std=c11 -O2 -DPION_TEST_SCOPE_REAP_HOOK -Wall -Wextra -Werror -I"$RT_DIR" \
+  -c "$RT_DIR/test_rt.c" -o "$TMP_DIR/test_rt_reap.o"
+CC_REAP_TEST_PID="$BG_PID"
 bg_start "$TMP_DIR/cc_reap.log" "$CC" -std=c11 -O2 -DPION_TEST_SCOPE_REAP_HOOK -Wall -Wextra -Werror -I"$RT_DIR" \
-  "$RT_DIR/pion_rt.c" "$RT_DIR/pion_math.c" "$OUT_DIR/pion_cli.o" "$RT_DIR/test_rt.c" -lm -lpthread -o "$OUT_DIR/test_rt_reap_linux"
+  -c "$RT_DIR/pion_rt.c" -o "$TMP_DIR/rt_reap.o"
 CC_REAP_PID="$BG_PID"
 # Optional PION_RT_{MALLOC,CALLOC,REALLOC,FREE} custom allocator override + FFI boundary gate.
 bg_start "$TMP_DIR/cc_hooks.log" "$CC" -std=c11 -O2 -Wall -Wextra -Werror -I"$RT_DIR" \
@@ -400,6 +406,9 @@ CC_SIMD_PID="$BG_PID"
 build_join "$CC_PROF_PID" "$TMP_DIR/cc_prof.log" CC_PROF_PID
 build_join "$CC_RT_PID" "$TMP_DIR/cc_rt.log" CC_RT_PID
 build_join "$CC_REAP_PID" "$TMP_DIR/cc_reap.log" CC_REAP_PID
+build_join "$CC_REAP_TEST_PID" "$TMP_DIR/cc_reap_test.log" CC_REAP_TEST_PID
+"$CC" -std=c11 -O2 -DPION_TEST_SCOPE_REAP_HOOK -Wall -Wextra -Werror -I"$RT_DIR" \
+  "$TMP_DIR/rt_reap.o" "$RT_DIR/pion_math.c" "$OUT_DIR/pion_cli.o" "$TMP_DIR/test_rt_reap.o" -lm -lpthread -o "$OUT_DIR/test_rt_reap_linux"
 build_join "$CC_HOOKS_PID" "$TMP_DIR/cc_hooks.log" CC_HOOKS_PID
 build_join "$CC_ADJ_PID" "$TMP_DIR/cc_adj.log" CC_ADJ_PID
 build_join "$CC_HOOKS_AR_PID" "$TMP_DIR/cc_hooks_ar.log" CC_HOOKS_AR_PID

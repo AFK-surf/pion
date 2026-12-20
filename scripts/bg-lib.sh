@@ -14,6 +14,10 @@
 # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE (nested jobs are native on Win8+), so both
 # normal/failed exit and outer cancellation reap every native descendant even
 # after the wrapper exits.
+# Keep one platform decision for start, cancellation and join. On MSYS2
+# even a uname subprocess can stall behind the active compiler jobs.
+_bg_system="$(uname -s 2>/dev/null || true)"
+
 _bg_start_win_job() {
   _bg_wlog="$1"
   shift
@@ -179,7 +183,7 @@ sys.exit(rc)
 bg_start() {
   BG_LOG="$1"
   shift
-  case "$(uname -s 2>/dev/null || true)" in
+  case "$_bg_system" in
     MINGW*|MSYS*|CYGWIN*)
       if command -v python3 >/dev/null 2>&1; then
         _bg_start_win_job "$BG_LOG" "$@"
@@ -256,7 +260,7 @@ bg_kill() {
   done
   [ -n "$_bg_roots" ] || return 0
 
-  case "$(uname -s 2>/dev/null || true)" in
+  case "$_bg_system" in
     MINGW*|MSYS*|CYGWIN*)
       _bg_kill_win_trees $_bg_roots
       for BG_P in $_bg_roots; do
@@ -358,7 +362,7 @@ bg_join() {
   # Reap any reparented stragglers still alive in this isolated session before
   # returning (0-ms no-op on the normal path when the group is already empty).
   if [ "${PION_BG_INHERIT_PG:-0}" != "1" ]; then
-    case "$(uname -s 2>/dev/null || true)" in
+    case "$_bg_system" in
       MINGW*|MSYS*|CYGWIN*) ;;
       *)
         if kill -0 -"$1" 2>/dev/null; then

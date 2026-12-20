@@ -22,25 +22,40 @@
 TAB="$(printf '\t')"
 BG_TASKS=""
 
-# Wall clock in milliseconds (`date +%s%N` where it has %N, now_ms otherwise).
-gate_ms() {
-  _gm="$(date +%s%N 2>/dev/null || true)"
+# MSYS2 sh is Bash. Read its clock in the caller: forking date (and
+# command substitutions) while the runner is saturated delays every launch.
+gate_clock() {
+  _gm=${EPOCHREALTIME:-}
   case "$_gm" in
-    '' | *[!0-9]*) now_ms ;;
-    *) echo $((_gm / 1000000)) ;;
+    *[!0-9.,]*) ;;
+    [0-9]*[.,][0-9][0-9][0-9][0-9][0-9][0-9])
+      _gm_frac=${_gm#*[.,]}
+      GATE_MS=${_gm%[.,]*}${_gm_frac%???}
+      return ;;
+  esac
+  GATE_MS="$(date +%s%N 2>/dev/null || true)"
+  case "$GATE_MS" in
+    '' | *[!0-9]*) GATE_MS="$(now_ms)" ;;
+    *) GATE_MS=$((GATE_MS / 1000000)) ;;
   esac
 }
+gate_ms() {
+  gate_clock
+  echo "$GATE_MS"
+}
 # Seconds since the gate started, one decimal ("12.3").
-gate_s() {
+gate_seconds() {
   _gs=$(($1 - T_GATE_START))
-  echo "$((_gs / 1000)).$(((_gs % 1000) / 100))"
+  GATE_S="$((_gs / 1000)).$(((_gs % 1000) / 100))"
 }
 T_SEG_LAST=""
 seg_mark() {
-  _sm_now="$(gate_ms)"
+  gate_clock
+  _sm_now=$GATE_MS
   [ -n "$T_SEG_LAST" ] || T_SEG_LAST="$T_GATE_START"
   _sm_d=$((_sm_now - T_SEG_LAST))
-  echo "[SEG] $1: +$(gate_s "$_sm_now")s ($((_sm_d / 1000)).$(((_sm_d % 1000) / 100))s)"
+  gate_seconds "$_sm_now"
+  echo "[SEG] $1: +${GATE_S}s ($((_sm_d / 1000)).$(((_sm_d % 1000) / 100))s)"
   T_SEG_LAST="$_sm_now"
 }
 # bg_start_t <log> <cmd...>: bg_start that records when the step started and
@@ -66,14 +81,20 @@ bg_start_t() {
 # bg_time_report <label> <log>: the [BG_TIME] line of a joined step.
 bg_time_report() {
   [ -s "$2.t0" ] || return 0
-  _br_t0="$(cat "$2.t0")"
-  _br_t1="$(cat "$2.t1" 2>/dev/null || true)"
+  IFS= read -r _br_t0 < "$2.t0" || return 0
+  IFS= read -r _br_t1 2>/dev/null < "$2.t1" || _br_t1=""
   case "$_br_t1" in '' | *[!0-9]*) _br_t1="" ;; esac
-  _br_tj="$(gate_ms)"
+  gate_clock
+  _br_tj=$GATE_MS
+  gate_seconds "$_br_t0"
+  _br_start=$GATE_S
+  gate_seconds "$_br_tj"
+  _br_join=$GATE_S
   if [ -n "$_br_t1" ]; then
-    echo "[BG_TIME] $1: start=+$(gate_s "$_br_t0")s end=+$(gate_s "$_br_t1")s dur=$(((_br_t1 - _br_t0) / 1000))s joined=+$(gate_s "$_br_tj")s"
+    gate_seconds "$_br_t1"
+    echo "[BG_TIME] $1: start=+${_br_start}s end=+${GATE_S}s dur=$(((_br_t1 - _br_t0) / 1000))s joined=+${_br_join}s"
   else
-    echo "[BG_TIME] $1: start=+$(gate_s "$_br_t0")s end=? joined=+$(gate_s "$_br_tj")s"
+    echo "[BG_TIME] $1: start=+${_br_start}s end=? joined=+${_br_join}s"
   fi
 }
 # bg_finish <label> <pid> <log>: join an unregistered step (bg_start /

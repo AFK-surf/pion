@@ -531,7 +531,9 @@ fi
 # (typeperf) from here to the join, summarised as `[CPU_SAMPLE]` lines there.
 CPU_SAMPLER_PID=""
 if [ "${PION_WIN_CPU_SAMPLE:-0}" = 1 ] && command -v typeperf.exe >/dev/null 2>&1; then
-  CPU_SAMPLE_T0="$(gate_s "$(gate_ms)")"
+  gate_clock
+  gate_seconds "$GATE_MS"
+  CPU_SAMPLE_T0=$GATE_S
   MSYS_NO_PATHCONV=1 typeperf.exe '\Processor(*)\% Processor Time' -si 2 > "$TMP_DIR/cpu_sample.csv" 2>/dev/null &
   CPU_SAMPLER_PID="$!"
 fi
@@ -625,8 +627,8 @@ if command -v openssl >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; the
   bg_task_low tls "std/tls e2e" \
     sh "$ROOT_DIR/std/tls/e2e/run_e2e.sh" "$PIONC"
   # Certificate verification (untrusted, wrong host, expired) beside the client
-  # e2e, not after it, on its own CAS.
-  bg_task_low tls_verify "std/tls verify e2e" env PION_CACHE_DIR="$TMP_DIR/cas_tls_verify" \
+  # e2e. The probe can reuse the same std packages as the client.
+  bg_task_low tls_verify "std/tls verify e2e" \
     sh "$ROOT_DIR/std/tls/e2e/run_verify_e2e.sh" "$PIONC"
 fi
 # std/os + std/proc inherit mode: UTF-16 argv/env, binary stdin, ConPTY isatty,
