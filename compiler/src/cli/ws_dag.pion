@@ -940,6 +940,53 @@ fn drv_run_ws_qbe_worker(
 }
 
 ///|
+/// Both worker protocols stage identical artifacts. The caller retains ownership
+/// of pre-emitted slices and handles parent checks and result publication.
+fn drv_ws_stage_emitted_ssa(
+  world : World,
+  name : String,
+  final_ssa : String,
+  slices : Option[DrvUnitChunks],
+  ssa_path : String,
+  cache_dir : String,
+  stage_dir : String,
+  chunk_fp : String,
+  bad_chunks : Map[String, Bool],
+  exported_c_syms : Array[String],
+  reach_key : String,
+  is_wasm~ : Bool,
+  use_split~ : Bool,
+  keep_ssa~ : Bool,
+  want_reach~ : Bool,
+  write_sidecar~ : Bool,
+) -> Result[String, String] {
+  if slices is Some(parts) { return Ok(drv_ws_chunk_lines(parts)) }
+  if !is_wasm && use_split && chunk_fp.length() > 0 && final_ssa.length() >= drv_chunk_min_bytes() {
+    let st = drv_stage_unit_chunks(
+      world, cache_dir, chunk_fp, drv_chunk_prefix(name, 0), final_ssa, true, false,
+      stage_dir=stage_dir, only_if_split=true, bad_chunks=bad_chunks,
+      want_reach=want_reach, exported_c_syms=exported_c_syms,
+    )?
+    if st.keys.length() > 1 {
+      if keep_ssa && !drv_write_cas_text_atomic(world, ssa_path, final_ssa) {
+        drv_remove_files(world, st.ssas, 0)
+        return Err("failed to write CAS ssa: " + ssa_path)
+      }
+      return Ok(drv_ws_chunk_lines(st))
+    }
+    drv_remove_files(world, st.ssas, 0)
+  }
+  if !is_wasm && want_reach && write_sidecar {
+    let rpath = cache_dir + "/ssa/" + reach_key + ".reach"
+    let _ = drv_reach_write_unit_sidecar(world, rpath, final_ssa, reach_key, exported_c_syms)
+  }
+  if !drv_write_cas_text_atomic(world, ssa_path, final_ssa) {
+    return Err("failed to write CAS ssa: " + ssa_path)
+  }
+  Ok(if is_wasm { "" } else { "NATIVE_SINGLE\t" + final_ssa.length().to_string() + "\n" })
+}
+
+///|
 /// Internal worker entry (`pionc --internal-ws-pkg-worker ...`) compiling one
 /// workspace package from immutable stage snapshots with `jobs = 1`, verifying
 /// image content SHA-256 and parent liveness before publishing CAS artifacts.
@@ -1302,63 +1349,16 @@ fn drv_run_ws_pkg_worker(world : World, args : Array[String]) -> Int {
     )
     return 2
   }
-  let mut chunk_lines = ""
-  let mut staged_split = false
-  if slices is Some(parts) {
-    staged_split = true
-    chunk_lines = drv_ws_chunk_lines(parts)
-  } else if !is_wasm && chunk_fp.length() > 0 && final_ssa.length() >= drv_chunk_min_bytes() {
-    match drv_stage_unit_chunks(
-      world,
-      chunk_cache_dir,
-      chunk_fp,
-      drv_chunk_prefix(node.name, 0),
-      final_ssa,
-      true,
-      false,
-      stage_dir=chunk_stage_dir,
-      only_if_split=true,
-      bad_chunks=bad_chunks,
-      want_reach=reach_key.length() > 0,
-      exported_c_syms=cr.tc.exported_c_sym_names,
-    ) {
-      Err(e) => {
-        let _ = drv_ws_write_worker_result(world, result_path, "ERR\n" + e)
-        return 2
-      }
-      Ok(st) =>
-        if st.keys.length() > 1 {
-          staged_split = true
-          if keep_ssa && !drv_write_cas_text_atomic(world, ssa_path, final_ssa) {
-            drv_remove_files(world, st.ssas, 0)
-            let _ = drv_ws_write_worker_result(
-              world,
-              result_path,
-              "ERR\nfailed to write CAS ssa: " + ssa_path,
-            )
-            return 2
-          }
-          chunk_lines = drv_ws_chunk_lines(st)
-        } else {
-          drv_remove_files(world, st.ssas, 0)
-        }
-    }
-  }
-  if !staged_split {
-    if !is_wasm && reach_key.length() > 0 && chunk_cache_dir.length() > 0 {
-      let rpath = chunk_cache_dir + "/ssa/" + reach_key + ".reach"
-      let _ = drv_reach_write_unit_sidecar(world, rpath, final_ssa, reach_key, cr.tc.exported_c_sym_names)
-    }
-    if !drv_write_cas_text_atomic(world, ssa_path, final_ssa) {
-      let _ = drv_ws_write_worker_result(
-        world,
-        result_path,
-        "ERR\nfailed to write CAS ssa: " + ssa_path,
-      )
+  let chunk_lines = match drv_ws_stage_emitted_ssa(
+    world, node.name, final_ssa, slices, ssa_path, chunk_cache_dir, chunk_stage_dir,
+    chunk_fp, bad_chunks, cr.tc.exported_c_sym_names, reach_key,
+    is_wasm=is_wasm, use_split=true, keep_ssa=keep_ssa,
+    want_reach=reach_key.length() > 0, write_sidecar=chunk_cache_dir.length() > 0,
+  ) {
+    Ok(lines) => lines
+    Err(e) => {
+      let _ = drv_ws_write_worker_result(world, result_path, "ERR\n" + e)
       return 2
-    }
-    if !is_wasm {
-      chunk_lines = "NATIVE_SINGLE\t" + final_ssa.length().to_string() + "\n"
     }
   }
   let ok_payload = drv_ws_ok_header(pass_m) + chunk_lines + "END\n"
@@ -2506,61 +2506,16 @@ fn drv_ws_fork_worker_loop(
       if slices is Some(parts) { drv_remove_files(world, parts.ssas, 0) }
       return 1
     }
-    let mut chunk_lines = ""
-    let mut staged_split = false
-    let mut stage_err = ""
-    if slices is Some(parts) {
-      staged_split = true
-      chunk_lines = drv_ws_chunk_lines(parts)
-    } else if !is_wasm && use_split && chunk_fp.length() > 0 && final_ssa.length() >= drv_chunk_min_bytes() {
-      match drv_stage_unit_chunks(
-        world,
-        cache_dir,
-        chunk_fp,
-        drv_chunk_prefix(node.name, 0),
-        final_ssa,
-        true,
-        false,
-        stage_dir=ssa_stage_dir,
-        only_if_split=true,
-        bad_chunks=bad_chunks,
-        want_reach=want_reach,
-        exported_c_syms=cr.tc.exported_c_sym_names,
-      ) {
-        Err(e) => stage_err = e
-        Ok(st) =>
-          if st.keys.length() > 1 {
-            staged_split = true
-            if keep_native_ssa && !drv_write_cas_text_atomic(world, ssa_path, final_ssa) {
-              drv_remove_files(world, st.ssas, 0)
-              stage_err = "failed to write CAS ssa: " + ssa_path
-            } else {
-              chunk_lines = drv_ws_chunk_lines(st)
-            }
-          } else {
-            drv_remove_files(world, st.ssas, 0)
-          }
-      }
-    }
-    if stage_err.length() > 0 {
-      if !finish_notify("ERR\n" + stage_err) {
-        return 1
-      }
-      continue
-    }
-    if !staged_split {
-      if !is_wasm && want_reach {
-        let rpath = cache_dir + "/ssa/" + key + ".reach"
-        let _ = drv_reach_write_unit_sidecar(world, rpath, final_ssa, key, cr.tc.exported_c_sym_names)
-      }
-      if !drv_write_cas_text_atomic(world, ssa_path, final_ssa) {
-        if !finish_notify("ERR\nfailed to write CAS ssa: " + ssa_path) {
-          return 1
-        }
+    let chunk_lines = match drv_ws_stage_emitted_ssa(
+      world, node.name, final_ssa, slices, ssa_path, cache_dir, ssa_stage_dir,
+      chunk_fp, bad_chunks, cr.tc.exported_c_sym_names, key,
+      is_wasm=is_wasm, use_split=use_split, keep_ssa=keep_native_ssa,
+      want_reach=want_reach, write_sidecar=true,
+    ) {
+      Ok(lines) => lines
+      Err(e) => {
+        if !finish_notify("ERR\n" + e) { return 1 }
         continue
-      }
-      if !is_wasm {
-        chunk_lines = "NATIVE_SINGLE\t" + final_ssa.length().to_string() + "\n"
       }
     }
     let ok_payload = drv_ws_ok_header(pass_m) + embed_line + chunk_lines + "END\n"
@@ -2892,33 +2847,21 @@ fn drv_ws_run_dag_ex(
   } else {
     "none"
   }
-  if strict_par && eff_jobs > 1 && !can_spawn {
+  let mut m_sf_waits = 0
+  let mut m_sf_wait_ms : Int64 = 0L
+  let emit_scale_metrics = fn() -> Unit {
     if want_scale {
       drv_scale_append_metrics(
-        world,
-        scale_out,
-        "ws_dag",
-        0L,
-        0L,
-        0,
-        0,
-        0,
-        0L,
-        0L,
-        0L,
-        n,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        "spawn_unavailable",
-        0,
-        0L,
+        world, scale_out, "ws_dag", m_impl_steps, m_xpkg_steps, m_ssa_fns,
+        m_max_fn_blocks, m_ssa_lines, m_dedup_scans, m_irc_lines, m_lower_steps,
+        n, dag_miss_pkgs, dag_worker_dispatched, dag_parent_compiled,
+        dag_parent_anc_fallback, dag_parent_small, dag_qbe_overlapped,
+        dag_max_concurrent_workers, serial_fallback_reason, m_sf_waits, m_sf_wait_ms,
       )
     }
+  }
+  if strict_par && eff_jobs > 1 && !can_spawn {
+    emit_scale_metrics()
     return Err("PION_STRICT_PARALLEL=1: parallel workspace workers unavailable (spawn_unavailable)")
   }
   let note_worker_degrade = fn(reason : String) -> Unit {
@@ -2956,8 +2899,7 @@ fn drv_ws_run_dag_ex(
   let mut sf_dir_ready = false
   let pkg_sf_locks : Array[Int64] = Array::make(n, -1L)
   let mut sf_held_count = 0
-  let mut m_sf_waits = 0
-  let mut m_sf_wait_ms : Int64 = 0L
+
   let sf_barrier_dir = drv_env_str(world, "PION_TEST_CAS_SF_BARRIER")
   let sf_barrier_pkg = drv_env_str(world, "PION_TEST_CAS_SF_BARRIER_PKG")
   let sf_wait_fifo = drv_env_str(world, "PION_TEST_CAS_SF_WAIT_FIFO")
@@ -3361,6 +3303,12 @@ fn drv_ws_run_dag_ex(
     }
   }
 
+  let ensure_pkg_imports = fn(idx : Int) -> Array[ImportedPkg] {
+    drv_ensure_ws_imports_mode_ex(
+      world, nodes, topo_order, trans_dep_topo, stub_paths, stub_texts,
+      was_preexisting_hit, loaded_imported, idx, pkg_cwd, None, None,
+    )
+  }
   let drain_ready = fn() -> Unit {
     while ready_queue.length() > 0 {
       batch_pin_ready_wave()
@@ -3372,20 +3320,7 @@ fn drv_ws_run_dag_ex(
       let node = nodes[topo_order[idx]]
       let is_entry = !is_lib_only && idx == n - 1
       if !is_wasm && is_entry && !include_entry {
-        let k_imports = drv_ensure_ws_imports_mode_ex(
-          world,
-          nodes,
-          topo_order,
-          trans_dep_topo,
-          stub_paths,
-          stub_texts,
-          was_preexisting_hit,
-          loaded_imported,
-          idx,
-          pkg_cwd,
-          None,
-          None,
-        )
+        let k_imports = ensure_pkg_imports(idx)
         let (cr, r_res) = drv_tc(world, Some(fn() { drv_embed_env_node(world, node) }), None, fn() {
           check_source_files_with_imports_mapped(
             node.name,
@@ -3440,6 +3375,31 @@ fn drv_ws_run_dag_ex(
       pkg_sig_paths[idx] = sig_path
       let mut cas_hit = false
       let primary_path = if is_wasm { ssa_path } else { obj_path }
+      let record_cas_hit = fn(objs : Array[String], chunks : Array[String], reach_keys : Array[String]) -> Bool {
+        match (fs_read(world, sig_path), fs_read(world, stub_path)) {
+          (Ok(sig_text), Ok(stub_text)) => {
+            sig_hashes.set(node.name, drv_effective_sig_hash(sig_text, node, sig_hashes))
+            stub_hashes.set(node.name, drv_stub_hash(stub_text, node, !emit_syms))
+            stub_paths[idx] = stub_path
+            stub_texts[idx] = Some(stub_text)
+            pkg_obj_lists[idx] = objs
+            pkg_chunk_keys[idx] = chunks
+            pkg_obj_done[idx] = true
+            if want_reach && !is_wasm {
+              for rci in 0..<reach_keys.length() {
+                if !drv_is_nonempty_regular_file(world, cache_dir + "/ssa/" + reach_keys[rci] + ".reach") {
+                  pkg_reach_missing[idx] = true
+                  break
+                }
+              }
+            }
+            // `--profile` importers see sources (`drv_stub_hash`).
+            was_preexisting_hit[idx] = !emit_syms
+            true
+          }
+          _ => false
+        }
+      }
       let probe_cas_hit = fn() -> Bool {
         let already_pinned_ok = preverified_hit_key[idx] == key
         if already_pinned_ok {
@@ -3488,24 +3448,7 @@ fn drv_ws_run_dag_ex(
           } else {
             primary_path
           }
-          match (fs_read(world, sig_path), fs_read(world, stub_path)) {
-            (Ok(sig_text), Ok(stub_text)) => {
-              sig_hashes.set(node.name, drv_effective_sig_hash(sig_text, node, sig_hashes))
-              stub_hashes.set(node.name, drv_stub_hash(stub_text, node, !emit_syms))
-              stub_paths[idx] = stub_path
-              stub_texts[idx] = Some(stub_text)
-              pkg_obj_lists[idx] = [eff_primary]
-              pkg_chunk_keys[idx] = []
-              pkg_obj_done[idx] = true
-              if want_reach && !is_wasm && !drv_is_nonempty_regular_file(world, cache_dir + "/ssa/" + key + ".reach") {
-                pkg_reach_missing[idx] = true
-              }
-              // `--profile` importers see sources (`drv_stub_hash`).
-              was_preexisting_hit[idx] = !emit_syms
-              return true
-            }
-            _ => return false
-          }
+          return record_cas_hit([eff_primary], [], [key])
         }
         if !is_wasm && allow_split &&
           (k0_sig_present.contains(sig_path) || drv_is_regular_file(sig_path)) &&
@@ -3573,31 +3516,7 @@ fn drv_ws_run_dag_ex(
                   }
                 }
                 if hit_ready {
-                  match (fs_read(world, sig_path), fs_read(world, stub_path)) {
-                    (Ok(sig_text), Ok(stub_text)) => {
-                      sig_hashes.set(node.name, drv_effective_sig_hash(sig_text, node, sig_hashes))
-                      stub_hashes.set(node.name, drv_stub_hash(stub_text, node, !emit_syms))
-                      stub_paths[idx] = stub_path
-                      stub_texts[idx] = Some(stub_text)
-                      pkg_obj_lists[idx] = eff_objs
-                      pkg_chunk_keys[idx] = ckeys
-                      pkg_obj_done[idx] = true
-                      if want_reach && !is_wasm {
-                        let mut rci = 0
-                        while rci < ckeys.length() {
-                          if !drv_is_nonempty_regular_file(world, cache_dir + "/ssa/" + ckeys[rci] + ".reach") {
-                            pkg_reach_missing[idx] = true
-                            break
-                          }
-                          rci = rci + 1
-                        }
-                      }
-                      // `--profile` importers see sources (`drv_stub_hash`).
-                      was_preexisting_hit[idx] = !emit_syms
-                      return true
-                    }
-                    _ => return false
-                  }
+                  return record_cas_hit(eff_objs, ckeys, ckeys)
                 }
               }
             }
@@ -3788,6 +3707,18 @@ fn drv_ws_run_dag_ex(
     pkg_sig_paths[idx] = cache_dir + "/sig/" + k + ".pionsig"
   }
 
+  let wasm_entry_size = fn(key : String, sig_path : String, stub_path : String, ssa_path : String) -> Int64 {
+    let sig_sz = fs_size(world, sig_path)
+    let stub_sz = fs_size(world, stub_path)
+    let ssa_sz = fs_size(world, ssa_path)
+    let syms_sz = if emit_syms { fs_size(world, cache_dir + "/ssa/" + key + ".syms") } else { 0L }
+    (if sig_sz > 0L { sig_sz } else { 0L }) + (if stub_sz > 0L { stub_sz } else { 0L }) +
+      (if ssa_sz > 0L { ssa_sz } else { 0L }) + (if syms_sz > 0L { syms_sz } else { 0L })
+  }
+  let mark_pkg_failed = fn(idx : Int) -> Unit {
+    release_pkg_sf_lock(idx)
+    if idx < min_fail_idx { min_fail_idx = idx }
+  }
   let compile_in_proc = fn(idx : Int) -> Unit {
     if idx >= min_fail_idx {
       return
@@ -3801,20 +3732,7 @@ fn drv_ws_run_dag_ex(
     let mut ssa_path = pkg_ssa_paths[idx]
     let mut sig_path = pkg_sig_paths[idx]
     let mut stub_path = cache_dir + "/sig/" + key + ".pionstub"
-    let k_imports = drv_ensure_ws_imports_mode_ex(
-      world,
-      nodes,
-      topo_order,
-      trans_dep_topo,
-      stub_paths,
-      stub_texts,
-      was_preexisting_hit,
-      loaded_imported,
-      idx,
-      pkg_cwd,
-      None,
-      None,
-    )
+    let k_imports = ensure_pkg_imports(idx)
     let fork_post = drv_ws_want_post_p3_fork(world, node.paths.length(), max_workers)
     let close_fds : Array[Int64] = []
     if fork_post {
@@ -3829,20 +3747,14 @@ fn drv_ws_run_dag_ex(
     let (cr, c_res, post_stub) = drv_ws_check_for_emit(world, node, k_imports, pkg_cwd,
       pkg_embed[idx], if stage_dir == "" { cache_dir + "/ssa" } else { stage_dir }, 0L, close_fds, fork_post)
     if cr.diagnostics.length() > 0 {
-      release_pkg_sf_lock(idx)
-      if idx < min_fail_idx {
-        min_fail_idx = idx
-      }
+      mark_pkg_failed(idx)
       fail_diag[idx] = check_result_to_json(drv_annotate_split_pkg_diags(nodes, cr.diagnostics))
       return
     }
     if is_entry && init_symbol.length() > 0 {
       match tc_check_init_symbol_conflict(cr.tc, init_symbol) {
         Some(msg) => {
-          release_pkg_sf_lock(idx)
-          if idx < min_fail_idx {
-            min_fail_idx = idx
-          }
+          mark_pkg_failed(idx)
           fail_diag[idx] = msg
           return
         }
@@ -3853,19 +3765,13 @@ fn drv_ws_run_dag_ex(
     cr.tc.pkg_cwd = pkg_cwd
     match drv_embed_compile(world, cache_dir, pkg_k0[idx], key, c_res, pin=Some(pin)) {
       Err(e) => {
-        release_pkg_sf_lock(idx)
-        if idx < min_fail_idx {
-          min_fail_idx = idx
-        }
+        mark_pkg_failed(idx)
         fail_diag[idx] = e
         return
       }
       Ok((k, res)) => {
         if res.diags.length() > 0 {
-          release_pkg_sf_lock(idx)
-          if idx < min_fail_idx {
-            min_fail_idx = idx
-          }
+          mark_pkg_failed(idx)
           fail_diag[idx] = check_result_to_json(drv_annotate_split_pkg_diags(nodes, res.diags))
           return
         }
@@ -3886,10 +3792,7 @@ fn drv_ws_run_dag_ex(
     let pionstub = match stub_result {
       Ok(s) => s
       Err(msg) => {
-        release_pkg_sf_lock(idx)
-        if idx < min_fail_idx {
-          min_fail_idx = idx
-        }
+        mark_pkg_failed(idx)
         fail_diag[idx] = msg
         return
       }
@@ -3948,19 +3851,13 @@ fn drv_ws_run_dag_ex(
     let (p_sig_ok, p_stub_ok) = drv_publish_sig_stub(world, pkg_k0[idx], key, cr.tc.embed_reqs.length() > 0, sig_path, pionsig, stub_path, Some(pionstub))
     if !p_sig_ok {
       if slices is Some(parts) { drv_remove_files(world, parts.ssas, 0) }
-      release_pkg_sf_lock(idx)
-      if idx < min_fail_idx {
-        min_fail_idx = idx
-      }
+      mark_pkg_failed(idx)
       fail_diag[idx] = "failed to write CAS sig: " + sig_path
       return
     }
     if !p_stub_ok {
       if slices is Some(parts) { drv_remove_files(world, parts.ssas, 0) }
-      release_pkg_sf_lock(idx)
-      if idx < min_fail_idx {
-        min_fail_idx = idx
-      }
+      mark_pkg_failed(idx)
       fail_diag[idx] = "failed to write CAS stub: " + stub_path
       return
     }
@@ -3998,10 +3895,7 @@ fn drv_ws_run_dag_ex(
       let staged_res = stage_chunks(false)
       match staged_res {
         Err(e) => {
-          release_pkg_sf_lock(idx)
-          if idx < min_fail_idx {
-            min_fail_idx = idx
-          }
+          mark_pkg_failed(idx)
           fail_diag[idx] = e
           return
         }
@@ -4030,10 +3924,7 @@ fn drv_ws_run_dag_ex(
               drv_remove_files(world, st.ssas, 0)
               match stage_chunks(true) {
                 Err(e) => {
-                  release_pkg_sf_lock(idx)
-                  if idx < min_fail_idx {
-                    min_fail_idx = idx
-                  }
+                  mark_pkg_failed(idx)
                   fail_diag[idx] = e
                   return
                 }
@@ -4068,10 +3959,7 @@ fn drv_ws_run_dag_ex(
       }
     }
     if (!split_done || keep_native_ssa) && !drv_write_cas_text_atomic(world, ssa_path, final_ssa) {
-      release_pkg_sf_lock(idx)
-      if idx < min_fail_idx {
-        min_fail_idx = idx
-      }
+      mark_pkg_failed(idx)
       fail_diag[idx] = "failed to write CAS ssa: " + ssa_path
       return
     }
@@ -4083,27 +3971,13 @@ fn drv_ws_run_dag_ex(
     pkg_was_miss[idx] = true
     if is_wasm {
       pkg_ssa_mem[idx] = final_ssa
-      let sig_sz = fs_size(world, sig_path)
-      let stub_sz = fs_size(world, stub_path)
-      let ssa_sz = fs_size(world, ssa_path)
-      let syms_sz = if emit_syms {
-        fs_size(world, cache_dir + "/ssa/" + key + ".syms")
-      } else {
-        0L
-      }
-      pkg_entry_sizes[idx] = (if sig_sz > 0L { sig_sz } else { 0L }) +
-        (if stub_sz > 0L { stub_sz } else { 0L }) +
-        (if ssa_sz > 0L { ssa_sz } else { 0L }) +
-        (if syms_sz > 0L { syms_sz } else { 0L })
+      pkg_entry_sizes[idx] = wasm_entry_size(key, sig_path, stub_path, ssa_path)
       release_pkg_sf_lock(idx)
     } else if split_done {
       if split_miss_ssas.length() == 0 {
         let perr = finish_pkg_qbe_if_done(idx)
         if perr != "" {
-          release_pkg_sf_lock(idx)
-          if idx < min_fail_idx {
-            min_fail_idx = idx
-          }
+          mark_pkg_failed(idx)
           fail_diag[idx] = perr
           return
         }
@@ -4206,10 +4080,7 @@ fn drv_ws_run_dag_ex(
       match drv_embed_redirect(world, cache_dir, pkg_k0[idx], drv_embed_env_node(world, enode), enode.paths, pin=Some(pin)) {
         // A failed resolution never crosses to a worker: the package fails here.
         Some((_, res)) if res.diags.length() > 0 => {
-          release_pkg_sf_lock(idx)
-          if idx < min_fail_idx {
-            min_fail_idx = idx
-          }
+          mark_pkg_failed(idx)
           fail_diag[idx] = check_result_to_json(drv_annotate_split_pkg_diags(nodes, res.diags))
           return
         }
@@ -4259,18 +4130,7 @@ fn drv_ws_run_dag_ex(
           match fs_read(world, ssa_path) {
             Ok(ssa_text) => {
               pkg_ssa_mem[idx] = ssa_text
-              let sig_sz = fs_size(world, sig_path)
-              let stub_sz = fs_size(world, stub_path)
-              let ssa_sz = fs_size(world, ssa_path)
-              let syms_sz = if emit_syms {
-                fs_size(world, cache_dir + "/ssa/" + key + ".syms")
-              } else {
-                0L
-              }
-              pkg_entry_sizes[idx] = (if sig_sz > 0L { sig_sz } else { 0L }) +
-                (if stub_sz > 0L { stub_sz } else { 0L }) +
-                (if ssa_sz > 0L { ssa_sz } else { 0L }) +
-                (if syms_sz > 0L { syms_sz } else { 0L })
+              pkg_entry_sizes[idx] = wasm_entry_size(key, sig_path, stub_path, ssa_path)
               pkg_was_miss[idx] = true
               dag_miss_pkgs = dag_miss_pkgs + 1
               accepted = true
@@ -4561,18 +4421,12 @@ fn drv_ws_run_dag_ex(
       match fs_read(world, res_path) {
         Ok(res_txt) =>
           if drv_starts_with(res_txt, "DIAG\n") {
-            release_pkg_sf_lock(idx)
-            if idx < min_fail_idx {
-              min_fail_idx = idx
-            }
+            mark_pkg_failed(idx)
             fail_diag[idx] = slice_str(res_txt, 5, res_txt.length())
             fail_from_worker[idx] = true
             handled_diag_or_err = true
           } else if drv_starts_with(res_txt, "ERR\n") {
-            release_pkg_sf_lock(idx)
-            if idx < min_fail_idx {
-              min_fail_idx = idx
-            }
+            mark_pkg_failed(idx)
             fail_diag[idx] = slice_str(res_txt, 4, res_txt.length())
             handled_diag_or_err = true
           }
@@ -5141,6 +4995,16 @@ fn drv_ws_run_dag_ex(
     }
   }
 
+  let record_worker_peak = fn(active : Int) -> Unit {
+    if active > dag_max_concurrent_workers {
+      dag_max_concurrent_workers = active
+    }
+    if diag_ws is Some(st) {
+      if dag_max_concurrent_workers > st.workers {
+        st.workers = dag_max_concurrent_workers
+      }
+    }
+  }
   let maybe_spawn_qbe_workers = fn(slot_limit : Int, reserve_pkg_slot : Bool) -> Unit {
     reap_ready_qbe_workers()
     match qbe_overlap_opt {
@@ -5298,23 +5162,13 @@ fn drv_ws_run_dag_ex(
             sb.write_char('\n')
             bi = bi + 1
           }
-          if !drv_write_text_atomic(world, spec_path, sb.to_string()) {
-            can_spawn = false
-            let mut rbi = 0
-            while rbi < b_idxs.length() {
-              enqueue_qbe_item(b_idxs[rbi], b_ssas[rbi], b_objs[rbi], b_sizes[rbi], b_chunks[rbi])
-              rbi = rbi + 1
-            }
-            break
-          }
-          let h = drv_spawn_ws_worker(self_exe, spec_path, res_path, self_id, my_pid_str)
+          let wrote_spec = drv_write_text_atomic(world, spec_path, sb.to_string())
+          let h = if wrote_spec { drv_spawn_ws_worker(self_exe, spec_path, res_path, self_id, my_pid_str) } else { 0L }
           if h <= 0L {
             can_spawn = false
-            note_worker_degrade("qbe_worker_spawn_failed")
-            let mut rbi = 0
-            while rbi < b_idxs.length() {
+            if wrote_spec { note_worker_degrade("qbe_worker_spawn_failed") }
+            for rbi in 0..<b_idxs.length() {
               enqueue_qbe_item(b_idxs[rbi], b_ssas[rbi], b_objs[rbi], b_sizes[rbi], b_chunks[rbi])
-              rbi = rbi + 1
             }
             break
           }
@@ -5329,35 +5183,23 @@ fn drv_ws_run_dag_ex(
           inflight_idxs.push(-(bid + 1))
           qbe_in_flight = qbe_in_flight + 1
           dag_qbe_overlapped = dag_qbe_overlapped + b_idxs.length()
-          if pkg_in_flight + fork_in_flight + qbe_in_flight > dag_max_concurrent_workers {
-            dag_max_concurrent_workers = pkg_in_flight + fork_in_flight + qbe_in_flight
-          }
-          if diag_ws is Some(st) {
-            if dag_max_concurrent_workers > st.workers {
-              st.workers = dag_max_concurrent_workers
-            }
-          }
+          record_worker_peak(pkg_in_flight + fork_in_flight + qbe_in_flight)
         }
       }
     }
   }
 
+  let worth_worker = fn(idx : Int) -> Bool {
+    drv_ws_pkg_worth_worker(
+      world, nodes, topo_order, trans_dep_topo, was_preexisting_hit, min_pkg_bytes, idx, max_workers,
+    )
+  }
   let count_worth_ready = fn() -> Int {
     let mut cnt = 0
     let mut ri = 0
     while ri < ready_miss.length() {
       let ridx = ready_miss[ri]
-      if ridx < min_fail_idx &&
-        drv_ws_pkg_worth_worker(
-          world,
-          nodes,
-          topo_order,
-          trans_dep_topo,
-          was_preexisting_hit,
-          min_pkg_bytes,
-          ridx,
-          max_workers,
-        ) {
+      if ridx < min_fail_idx && worth_worker(ridx) {
         cnt = cnt + 1
       }
       ri = ri + 1
@@ -5479,14 +5321,7 @@ fn drv_ws_run_dag_ex(
           }
         }
         dag_worker_dispatched = dag_worker_dispatched + 1
-        if pkg_in_flight + fork_in_flight + qbe_in_flight > dag_max_concurrent_workers {
-          dag_max_concurrent_workers = pkg_in_flight + fork_in_flight + qbe_in_flight
-        }
-        if diag_ws is Some(st) {
-          if dag_max_concurrent_workers > st.workers {
-            st.workers = dag_max_concurrent_workers
-          }
-        }
+        record_worker_peak(pkg_in_flight + fork_in_flight + qbe_in_flight)
       }
       if fork_in_flight > 0 || fork_prewarm_in_flight > 0 {
         maybe_dispatch_prewarm()
@@ -5521,17 +5356,7 @@ fn drv_ws_run_dag_ex(
       let mut ri = 0
       while ri < ready_miss.length() {
         let cand = ready_miss[ri]
-        if cand < min_fail_idx &&
-          drv_ws_pkg_worth_worker(
-            world,
-            nodes,
-            topo_order,
-            trans_dep_topo,
-            was_preexisting_hit,
-            min_pkg_bytes,
-            cand,
-            max_workers,
-          ) {
+        if cand < min_fail_idx && worth_worker(cand) {
           let cb = crit_bytes[cand]
           let sz = pkg_src_bytes[cand]
           if cb > pick_crit || (cb == pick_crit && sz > pick_bytes) {
@@ -5624,14 +5449,7 @@ fn drv_ws_run_dag_ex(
             }
           }
           dag_worker_dispatched = dag_worker_dispatched + 1
-          if pkg_in_flight + qbe_in_flight > dag_max_concurrent_workers {
-            dag_max_concurrent_workers = pkg_in_flight + qbe_in_flight
-          }
-          if diag_ws is Some(st) {
-            if dag_max_concurrent_workers > st.workers {
-              st.workers = dag_max_concurrent_workers
-            }
-          }
+          record_worker_peak(pkg_in_flight + qbe_in_flight)
         }
       }
     }
@@ -5656,17 +5474,7 @@ fn drv_ws_run_dag_ex(
       let mut fi = 0
       while fi < ready_miss.length() {
         let cand = ready_miss[fi]
-        if cand < min_fail_idx &&
-          !drv_ws_pkg_worth_worker(
-            world,
-            nodes,
-            topo_order,
-            trans_dep_topo,
-            was_preexisting_hit,
-            min_pkg_bytes,
-            cand,
-            max_workers,
-          ) {
+        if cand < min_fail_idx && !worth_worker(cand) {
           let sz = pkg_src_bytes[cand]
           if sz > fb_bytes {
             fb_bytes = sz
@@ -5756,20 +5564,7 @@ fn drv_ws_run_dag_ex(
         fdi = fdi + 1
       }
       let fnode = nodes[topo_order[min_fail_idx]]
-      let f_imports = drv_ensure_ws_imports_mode_ex(
-        world,
-        nodes,
-        topo_order,
-        trans_dep_topo,
-        stub_paths,
-        stub_texts,
-        was_preexisting_hit,
-        loaded_imported,
-        min_fail_idx,
-        pkg_cwd,
-        None,
-        None,
-      )
+      let f_imports = ensure_pkg_imports(min_fail_idx)
       let (fcr, _) = drv_tc(world, Some(fn() { drv_embed_env_node(world, fnode) }), Some(pkg_embed[min_fail_idx]), fn() {
         check_source_files_with_imports_mapped(
           fnode.name,
@@ -5814,32 +5609,7 @@ fn drv_ws_run_dag_ex(
     return Err(qbe_err)
   }
   if strict_par_err.length() > 0 {
-    if want_scale {
-      drv_scale_append_metrics(
-        world,
-        scale_out,
-        "ws_dag",
-        m_impl_steps,
-        m_xpkg_steps,
-        m_ssa_fns,
-        m_max_fn_blocks,
-        m_ssa_lines,
-        m_dedup_scans,
-        m_irc_lines,
-        m_lower_steps,
-        n,
-        dag_miss_pkgs,
-        dag_worker_dispatched,
-        dag_parent_compiled,
-        dag_parent_anc_fallback,
-        dag_parent_small,
-        dag_qbe_overlapped,
-        dag_max_concurrent_workers,
-        serial_fallback_reason,
-        m_sf_waits,
-        m_sf_wait_ms,
-      )
-    }
+    emit_scale_metrics()
     release_all_sf_locks()
     drv_remove_files(world, qbe_all_tmps, 0)
     cleanup_stage_dir()
@@ -5847,32 +5617,7 @@ fn drv_ws_run_dag_ex(
     return Err(strict_par_err)
   }
   cleanup_stage_dir()
-  if want_scale {
-    drv_scale_append_metrics(
-      world,
-      scale_out,
-      "ws_dag",
-      m_impl_steps,
-      m_xpkg_steps,
-      m_ssa_fns,
-      m_max_fn_blocks,
-      m_ssa_lines,
-      m_dedup_scans,
-      m_irc_lines,
-      m_lower_steps,
-      n,
-      dag_miss_pkgs,
-      dag_worker_dispatched,
-      dag_parent_compiled,
-      dag_parent_anc_fallback,
-      dag_parent_small,
-      dag_qbe_overlapped,
-      dag_max_concurrent_workers,
-      serial_fallback_reason,
-      m_sf_waits,
-      m_sf_wait_ms,
-    )
-  }
+  emit_scale_metrics()
   if is_wasm {
     release_all_sf_locks()
   }
@@ -7827,11 +7572,54 @@ fn drv_build_wasm_targets(
 }
 
 ///|
+/// Keep spawn at the concrete call site for Send checking. Worker zero runs
+/// inline, then results are consumed in worker order after the scope joins.
+/// Only deterministic strides/ranges can be retried on a missing result.
+fn drv_wasm_fanout[T](
+  world : World,
+  eff : Int,
+  launch : (Scope, Int, Channel[T]) -> Unit,
+  work : (Int) -> T,
+  retry~ : Bool = false,
+  initial~ : Option[T] = None,
+  missing~ : Option[T] = None,
+) -> Array[T] {
+  let chans : Array[Channel[T]] = []
+  let mut first = initial
+  scope(world, fn(s : Scope) -> Unit {
+    let mut w = 1
+    while w < eff {
+      let ch : Channel[T] = Channel::new(1)
+      chans.push(ch)
+      launch(s, w, ch)
+      w = w + 1
+    }
+    first = Some(work(0))
+  })
+  let out : Array[T] = []
+  let mut w = 0
+  while w < eff {
+    let result = if w == 0 { first } else { chans[w - 1].recv() }
+    match result {
+      Some(c) => out.push(c)
+      None => if retry {
+        out.push(work(w))
+      } else if missing is Some(value) {
+        out.push(value)
+      }
+    }
+    w = w + 1
+  }
+  out
+}
+
+///|
 fn drv_wasm_par_hooks(world : World, jobs : Int) -> WasmParHooks {
   let nw = if jobs > 8 { 8 } else { jobs }
   if nw <= 1 {
     return wasm_par_hooks_serial()
   }
+  let stride_workers = fn(n : Int) -> Int { if n / 16 < nw { n / 16 } else { nw } }
   WasmParHooks::{
     parallel: true,
     run_p1_index: fn(inp : WasmP1IndexInput) -> Array[WasmP1IndexChunk] {
@@ -7841,184 +7629,51 @@ fn drv_wasm_par_hooks(world : World, jobs : Int) -> WasmParHooks {
       }
       let eff = if n < nw { n } else { nw }
       let cursor = AtomicInt::new(0)
-      let chans : Array[Channel[WasmP1IndexChunk]] = []
-      let mut c0_opt : Option[WasmP1IndexChunk] = None
-      scope(world, fn(s : Scope) -> Unit {
-        let mut w = 1
-        while w < eff {
-          let ch : Channel[WasmP1IndexChunk] = Channel::new(1)
-          chans.push(ch)
-          spawn(s, fn() -> Unit {
-            let _ = ch.send(wasm_p1_index_worksteal(inp, cursor))
-          })
-          w = w + 1
-        }
-        c0_opt = Some(wasm_p1_index_worksteal(inp, cursor))
-      })
-      let out : Array[WasmP1IndexChunk] = []
-      match c0_opt {
-        Some(c0) => out.push(c0)
-        None => ()
-      }
-      let mut w = 1
-      while w < eff {
-        match chans[w - 1].recv() {
-          Some(c) => out.push(c)
-          None => ()
-        }
-        w = w + 1
-      }
-      out
+      drv_wasm_fanout(world, eff, fn(s : Scope, w : Int, ch : Channel[WasmP1IndexChunk]) -> Unit {
+        spawn(s, fn() -> Unit { let _ = ch.send(wasm_p1_index_worksteal(inp, cursor)) })
+      }, fn(w : Int) -> WasmP1IndexChunk { wasm_p1_index_worksteal(inp, cursor) })
     },
     run_disambig_b: fn(inp : WasmDisambigBInput) -> Array[Bool] {
+      // A missing worker forces full disambiguation.
       let n = inp.units.length()
       if n < 2 {
         return [wasm_disambig_b_stride(inp, 0, 1)]
       }
       let eff = if n < nw { n } else { nw }
       let cursor = AtomicInt::new(0)
-      let chans : Array[Channel[Bool]] = []
-      let mut c0 = false
-      scope(world, fn(s : Scope) -> Unit {
-        let mut w = 1
-        while w < eff {
-          let ch : Channel[Bool] = Channel::new(1)
-          chans.push(ch)
-          spawn(s, fn() -> Unit {
-            let _ = ch.send(wasm_disambig_b_worksteal(inp, cursor))
-          })
-          w = w + 1
-        }
-        c0 = wasm_disambig_b_worksteal(inp, cursor)
-      })
-      let out : Array[Bool] = [c0]
-      let mut w = 1
-      while w < eff {
-        match chans[w - 1].recv() {
-          Some(c) => out.push(c)
-          // Fail-safe: if a worker did not return a result, force full disambiguation.
-          None => out.push(true)
-        }
-        w = w + 1
-      }
-      out
+      drv_wasm_fanout(world, eff, fn(s : Scope, w : Int, ch : Channel[Bool]) -> Unit {
+        spawn(s, fn() -> Unit { let _ = ch.send(wasm_disambig_b_worksteal(inp, cursor)) })
+      }, fn(w : Int) -> Bool { wasm_disambig_b_worksteal(inp, cursor) }, initial=Some(false), missing=Some(true))
     },
     run_dedup_dirty: fn(inp : WasmDedupDirtyInput) -> Array[ImmArray[Int]] {
       let n = inp.cand_lis.length()
       if n < 64 {
         return [wasm_dedup_dirty_stride(inp, 0, 1)]
       }
-      let eff = if n / 16 < nw { n / 16 } else { nw }
-      if eff <= 1 {
-        return [wasm_dedup_dirty_stride(inp, 0, 1)]
-      }
-      let chans : Array[Channel[ImmArray[Int]]] = []
-      let mut c0_opt : Option[ImmArray[Int]] = None
-      scope(world, fn(s : Scope) -> Unit {
-        let mut w = 1
-        while w < eff {
-          let ch : Channel[ImmArray[Int]] = Channel::new(1)
-          chans.push(ch)
-          let wid = w
-          spawn(s, fn() -> Unit {
-            let _ = ch.send(wasm_dedup_dirty_stride(inp, wid, eff))
-          })
-          w = w + 1
-        }
-        c0_opt = Some(wasm_dedup_dirty_stride(inp, 0, eff))
-      })
-      let out : Array[ImmArray[Int]] = []
-      match c0_opt {
-        Some(c0) => out.push(c0)
-        None => out.push(wasm_dedup_dirty_stride(inp, 0, eff))
-      }
-      let mut w = 1
-      while w < eff {
-        match chans[w - 1].recv() {
-          Some(c) => out.push(c)
-          None => out.push(wasm_dedup_dirty_stride(inp, w, eff))
-        }
-        w = w + 1
-      }
-      out
+      let eff = stride_workers(n)
+      drv_wasm_fanout(world, eff, fn(s : Scope, w : Int, ch : Channel[ImmArray[Int]]) -> Unit {
+        spawn(s, fn() -> Unit { let _ = ch.send(wasm_dedup_dirty_stride(inp, w, eff)) })
+      }, fn(w : Int) -> ImmArray[Int] { wasm_dedup_dirty_stride(inp, w, eff) }, retry=true)
     },
     run_r0: fn(inp : WasmDedupR0Input) -> Array[WasmDedupR0Chunk] {
       let n = inp.fidx.f_name.length()
       if n < 64 {
         return [wasm_dedup_r0_stride(inp, 0, 1)]
       }
-      let eff = if n / 16 < nw { n / 16 } else { nw }
-      if eff <= 1 {
-        return [wasm_dedup_r0_stride(inp, 0, 1)]
-      }
-      let chans : Array[Channel[WasmDedupR0Chunk]] = []
-      let mut c0_opt : Option[WasmDedupR0Chunk] = None
-      scope(world, fn(s : Scope) -> Unit {
-        let mut w = 1
-        while w < eff {
-          let ch : Channel[WasmDedupR0Chunk] = Channel::new(1)
-          chans.push(ch)
-          let wid = w
-          spawn(s, fn() -> Unit {
-            let _ = ch.send(wasm_dedup_r0_stride(inp, wid, eff))
-          })
-          w = w + 1
-        }
-        c0_opt = Some(wasm_dedup_r0_stride(inp, 0, eff))
-      })
-      let out : Array[WasmDedupR0Chunk] = []
-      match c0_opt {
-        Some(c0) => out.push(c0)
-        None => out.push(wasm_dedup_r0_stride(inp, 0, eff))
-      }
-      let mut w = 1
-      while w < eff {
-        match chans[w - 1].recv() {
-          Some(c) => out.push(c)
-          None => out.push(wasm_dedup_r0_stride(inp, w, eff))
-        }
-        w = w + 1
-      }
-      out
+      let eff = stride_workers(n)
+      drv_wasm_fanout(world, eff, fn(s : Scope, w : Int, ch : Channel[WasmDedupR0Chunk]) -> Unit {
+        spawn(s, fn() -> Unit { let _ = ch.send(wasm_dedup_r0_stride(inp, w, eff)) })
+      }, fn(w : Int) -> WasmDedupR0Chunk { wasm_dedup_r0_stride(inp, w, eff) }, retry=true)
     },
     run_fp: fn(inp : WasmDedupFpInput) -> Array[ImmArray[String]] {
       let n = inp.cand_lis.length()
       if n < 64 {
         return [wasm_dedup_fp_stride(inp, 0, 1)]
       }
-      let eff = if n / 16 < nw { n / 16 } else { nw }
-      if eff <= 1 {
-        return [wasm_dedup_fp_stride(inp, 0, 1)]
-      }
-      let chans : Array[Channel[ImmArray[String]]] = []
-      let mut c0_opt : Option[ImmArray[String]] = None
-      scope(world, fn(s : Scope) -> Unit {
-        let mut w = 1
-        while w < eff {
-          let ch : Channel[ImmArray[String]] = Channel::new(1)
-          chans.push(ch)
-          let wid = w
-          spawn(s, fn() -> Unit {
-            let _ = ch.send(wasm_dedup_fp_stride(inp, wid, eff))
-          })
-          w = w + 1
-        }
-        c0_opt = Some(wasm_dedup_fp_stride(inp, 0, eff))
-      })
-      let out : Array[ImmArray[String]] = []
-      match c0_opt {
-        Some(c0) => out.push(c0)
-        None => out.push(wasm_dedup_fp_stride(inp, 0, eff))
-      }
-      let mut w = 1
-      while w < eff {
-        match chans[w - 1].recv() {
-          Some(c) => out.push(c)
-          None => out.push(wasm_dedup_fp_stride(inp, w, eff))
-        }
-        w = w + 1
-      }
-      out
+      let eff = stride_workers(n)
+      drv_wasm_fanout(world, eff, fn(s : Scope, w : Int, ch : Channel[ImmArray[String]]) -> Unit {
+        spawn(s, fn() -> Unit { let _ = ch.send(wasm_dedup_fp_stride(inp, w, eff)) })
+      }, fn(w : Int) -> ImmArray[String] { wasm_dedup_fp_stride(inp, w, eff) }, retry=true)
     },
     run_outline: fn(inp : WasmOutlineInput) -> Array[WasmOutlineChunk] {
       let n = inp.cand_lis.length()
@@ -8026,159 +7681,43 @@ fn drv_wasm_par_hooks(world : World, jobs : Int) -> WasmParHooks {
         return [wasm_outline_stride(inp, 0, 1)]
       }
       let eff = if n / 4 < nw { n / 4 } else { nw }
-      if eff <= 1 {
-        return [wasm_outline_stride(inp, 0, 1)]
-      }
       let cursor = AtomicInt::new(0)
-      let chans : Array[Channel[WasmOutlineChunk]] = []
-      let mut c0_opt : Option[WasmOutlineChunk] = None
-      scope(world, fn(s : Scope) -> Unit {
-        let mut w = 1
-        while w < eff {
-          let ch : Channel[WasmOutlineChunk] = Channel::new(1)
-          chans.push(ch)
-          spawn(s, fn() -> Unit {
-            let _ = ch.send(wasm_outline_worksteal(inp, cursor))
-          })
-          w = w + 1
-        }
-        c0_opt = Some(wasm_outline_worksteal(inp, cursor))
-      })
-      let out : Array[WasmOutlineChunk] = []
-      match c0_opt {
-        Some(c0) => out.push(c0)
-        None => ()
-      }
-      let mut w = 1
-      while w < eff {
-        match chans[w - 1].recv() {
-          Some(c) => out.push(c)
-          None => ()
-        }
-        w = w + 1
-      }
-      out
+      drv_wasm_fanout(world, eff, fn(s : Scope, w : Int, ch : Channel[WasmOutlineChunk]) -> Unit {
+        spawn(s, fn() -> Unit { let _ = ch.send(wasm_outline_worksteal(inp, cursor)) })
+      }, fn(w : Int) -> WasmOutlineChunk { wasm_outline_worksteal(inp, cursor) })
     },
     run_direct_calls: fn(inp : WasmDirectCallInput) -> Array[ImmArray[String]] {
       let n = inp.scan_lis.length()
       if n < 64 {
         return [wasm_direct_calls_stride(inp, 0, 1)]
       }
-      let eff = if n / 16 < nw { n / 16 } else { nw }
-      if eff <= 1 {
-        return [wasm_direct_calls_stride(inp, 0, 1)]
-      }
-      let chans : Array[Channel[ImmArray[String]]] = []
-      let mut c0_opt : Option[ImmArray[String]] = None
-      scope(world, fn(s : Scope) -> Unit {
-        let mut w = 1
-        while w < eff {
-          let ch : Channel[ImmArray[String]] = Channel::new(1)
-          chans.push(ch)
-          let wid = w
-          spawn(s, fn() -> Unit {
-            let _ = ch.send(wasm_direct_calls_stride(inp, wid, eff))
-          })
-          w = w + 1
-        }
-        c0_opt = Some(wasm_direct_calls_stride(inp, 0, eff))
-      })
-      let out : Array[ImmArray[String]] = []
-      match c0_opt {
-        Some(c0) => out.push(c0)
-        None => out.push(wasm_direct_calls_stride(inp, 0, eff))
-      }
-      let mut w = 1
-      while w < eff {
-        match chans[w - 1].recv() {
-          Some(c) => out.push(c)
-          None => out.push(wasm_direct_calls_stride(inp, w, eff))
-        }
-        w = w + 1
-      }
-      out
+      let eff = stride_workers(n)
+      drv_wasm_fanout(world, eff, fn(s : Scope, w : Int, ch : Channel[ImmArray[String]]) -> Unit {
+        spawn(s, fn() -> Unit { let _ = ch.send(wasm_direct_calls_stride(inp, w, eff)) })
+      }, fn(w : Int) -> ImmArray[String] { wasm_direct_calls_stride(inp, w, eff) }, retry=true)
     },
     run_layout_scan: fn(inp : WasmLayoutScanInput) -> Array[WasmLayoutScanChunk] {
       let n = inp.slot_ref.length()
       if n < 64 {
         return [wasm_layout_scan_range(inp, 0, n)]
       }
-      let eff = if n / 16 < nw { n / 16 } else { nw }
-      if eff <= 1 {
-        return [wasm_layout_scan_range(inp, 0, n)]
-      }
-      let chans : Array[Channel[WasmLayoutScanChunk]] = []
-      let mut c0_opt : Option[WasmLayoutScanChunk] = None
-      scope(world, fn(s : Scope) -> Unit {
-        let mut w = 1
-        while w < eff {
-          let ch : Channel[WasmLayoutScanChunk] = Channel::new(1)
-          chans.push(ch)
-          let lo = (w * n) / eff
-          let hi = ((w + 1) * n) / eff
-          spawn(s, fn() -> Unit {
-            let _ = ch.send(wasm_layout_scan_range(inp, lo, hi))
-          })
-          w = w + 1
-        }
-        c0_opt = Some(wasm_layout_scan_range(inp, 0, n / eff))
-      })
-      let out : Array[WasmLayoutScanChunk] = []
-      match c0_opt {
-        Some(c0) => out.push(c0)
-        None => out.push(wasm_layout_scan_range(inp, 0, n / eff))
-      }
-      let mut w = 1
-      while w < eff {
-        let lo = (w * n) / eff
-        let hi = ((w + 1) * n) / eff
-        match chans[w - 1].recv() {
-          Some(c) => out.push(c)
-          None => out.push(wasm_layout_scan_range(inp, lo, hi))
-        }
-        w = w + 1
-      }
-      out
+      let eff = stride_workers(n)
+      drv_wasm_fanout(world, eff, fn(s : Scope, w : Int, ch : Channel[WasmLayoutScanChunk]) -> Unit {
+        spawn(s, fn() -> Unit { let _ = ch.send(wasm_layout_scan_range(inp, (w * n) / eff, ((w + 1) * n) / eff)) })
+      }, fn(w : Int) -> WasmLayoutScanChunk {
+        wasm_layout_scan_range(inp, (w * n) / eff, ((w + 1) * n) / eff)
+      }, retry=true)
     },
     run_compile: fn(inp : WasmCompileInput) -> Array[WasmCompileChunk] {
       let n = inp.par_fis.length()
       if n < 64 {
         return [wasm_compile_stride(inp, 0, 1)]
       }
-      let eff = if n / 16 < nw { n / 16 } else { nw }
-      if eff <= 1 {
-        return [wasm_compile_stride(inp, 0, 1)]
-      }
+      let eff = stride_workers(n)
       let cursor = AtomicInt::new(0)
-      let chans : Array[Channel[WasmCompileChunk]] = []
-      let mut c0_opt : Option[WasmCompileChunk] = None
-      scope(world, fn(s : Scope) -> Unit {
-        let mut w = 1
-        while w < eff {
-          let ch : Channel[WasmCompileChunk] = Channel::new(1)
-          chans.push(ch)
-          let wid = w
-          spawn(s, fn() -> Unit {
-            let _ = ch.send(wasm_compile_worksteal(inp, wid, cursor))
-          })
-          w = w + 1
-        }
-        c0_opt = Some(wasm_compile_worksteal(inp, 0, cursor))
-      })
-      let out : Array[WasmCompileChunk] = []
-      match c0_opt {
-        Some(c0) => out.push(c0)
-        None => ()
-      }
-      let mut w = 1
-      while w < eff {
-        match chans[w - 1].recv() {
-          Some(c) => out.push(c)
-          None => ()
-        }
-        w = w + 1
-      }
-      out
+      drv_wasm_fanout(world, eff, fn(s : Scope, w : Int, ch : Channel[WasmCompileChunk]) -> Unit {
+        spawn(s, fn() -> Unit { let _ = ch.send(wasm_compile_worksteal(inp, w, cursor)) })
+      }, fn(w : Int) -> WasmCompileChunk { wasm_compile_worksteal(inp, w, cursor) })
     },
   }
 }
