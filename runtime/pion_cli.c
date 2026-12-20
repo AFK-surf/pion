@@ -1803,13 +1803,23 @@ int32_t pion_cli_publish_file_excl(const char *src_tmp, const char *dst) {
         free(wdst);
         return -1;
     }
-    BOOL ok = MoveFileExW(wsrc, wdst, 0);
-    DWORD err = ok ? 0 : GetLastError();
+    int32_t result = -1;
+    for (int tries = 0; tries < 5; tries++) {
+        if (MoveFileExW(wsrc, wdst, 0)) {
+            result = 0;
+            break;
+        }
+        DWORD err = GetLastError();
+        if (err == ERROR_ALREADY_EXISTS || err == ERROR_FILE_EXISTS) {
+            result = 1;
+            break;
+        }
+        if (tries == 4 || (err != ERROR_SHARING_VIOLATION && err != ERROR_ACCESS_DENIED)) break;
+        Sleep(tries ? (DWORD)(tries * 5) : 1);
+    }
     free(wsrc);
     free(wdst);
-    if (ok) return 0;
-    if (err == ERROR_ALREADY_EXISTS || err == ERROR_FILE_EXISTS) return 1;
-    return -1;
+    return result;
 }
 
 /* Open an existing regular file at `path` (without following reparse points)
