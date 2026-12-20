@@ -7325,6 +7325,32 @@ fn emit_pion_stub_checked_impl(
   pkg_root : String,
   pkg_cwd : String,
 ) -> Result[String, String] {
+  stub_finish_mg(tc_opt, stub_pre_mg(checked_pkg, tc_opt, pkg_root, pkg_cwd))
+}
+
+///|
+pub struct StubPreMg {
+  pkg : Package
+  ng_count : Int
+  early_empty : Bool
+  syms : Option[XpkgPubSyms]
+  keep : Option[Map[String, Bool]]
+  before_mg : String
+  after_mg : String
+  nri_line : String
+}
+
+///|
+pub fn emit_pion_stub_pre_mg_tc(
+  checked_pkg : Package, tc : TypeChecker, pkg_root : String, pkg_cwd : String,
+) -> StubPreMg {
+  stub_pre_mg(checked_pkg, Some(tc), pkg_root, pkg_cwd)
+}
+
+///|
+fn stub_pre_mg(
+  checked_pkg : Package, tc_opt : Option[TypeChecker], pkg_root : String, pkg_cwd : String,
+) -> StubPreMg {
   let pkg = source_view_pkg(checked_pkg)
   // Emit real bodies for generic fns / generic impls and real default-arg
   // expressions while folding non-generic bodies to `{ panic() }`. For tiny
@@ -7332,7 +7358,7 @@ fn emit_pion_stub_checked_impl(
   // source loading, so keep returning "" (preserving empty-stub CAS behavior).
   let ng_count = pkg_non_generic_fn_count(pkg)
   if (pkg_has_pub_generic_fn(pkg) || pkg_has_generic_impl(pkg)) && ng_count < 4 {
-    return Ok("")
+    return StubPreMg::{ pkg: pkg, ng_count: ng_count, early_empty: true, syms: None, keep: None, before_mg: "", after_mg: "", nri_line: "" }
   }
   let syms = xpkg_pub_syms_from_pkg(pkg)
   let exp_int = pkg_exports_internals(pkg, true)
@@ -7348,31 +7374,28 @@ fn emit_pion_stub_checked_impl(
     }
     _ => ()
   }
-  let sb = StringBuilder()
-  sb.write_string(handle_mark_line(pkg_handle_mask(pkg)))
+  let header = StringBuilder()
+  header.write_string(handle_mark_line(pkg_handle_mask(pkg)))
   let feff_keys = feff_map.keys()
   sig_sort_strs_fast(feff_keys)
   if feff_pir_trusted && feff_keys.length() > 0 {
-    sb.write_string(FEFF_MARK)
-    sb.write_string(FEFF_XPKG_PIR_MARK)
-    sb.write_string("\n")
+    header.write_string(FEFF_MARK)
+    header.write_string(FEFF_XPKG_PIR_MARK)
+    header.write_string("\n")
   }
   let mut fki = 0
   while fki < feff_keys.length() {
     let fk = feff_keys[fki]
     match feff_map.get(fk) {
       Some(eff) => {
-        write_feff_effect_line(sb, FEFF_MARK, fk, eff)
-        sb.write_string("\n")
+        write_feff_effect_line(header, FEFF_MARK, fk, eff)
+        header.write_string("\n")
       }
       None => ()
     }
     fki = fki + 1
   }
-  let mg_marks = mut_global_mark_lines(pkg, tc_opt, syms=Some(syms), keep_priv_consts=Some(keep_priv_consts))
-  if mg_marks.length() > 0 {
-    sb.write_string(mg_marks)
-  }
+  let sb = StringBuilder()
   let pure_marks = pure_mark_lines(pkg, tc_opt, keep_priv_fns)
   if pure_marks.length() > 0 {
     sb.write_string(pure_marks)
@@ -7518,10 +7541,22 @@ fn emit_pion_stub_checked_impl(
     sb.write_string(emit_file_stub_with_syms(sf, Some(syms), keep_priv_fns, keep_priv_consts, true, loc, exports_internals=exp_int))
     fi = fi + 1
   }
-  let text = sb.to_string()
-  // A stub with nothing else stays empty (importers load the sources, which
-  // carry the verdict themselves).
-  stub_validate_roundtrip(pkg.name, if nri_line.length() > 0 && text == nri_line { "" } else { text }, ng_count)
+  StubPreMg::{ pkg: pkg, ng_count: ng_count, early_empty: false, syms: Some(syms),
+    keep: Some(keep_priv_consts), before_mg: header.to_string(), after_mg: sb.to_string(), nri_line: nri_line }
+}
+
+///|
+pub fn emit_pion_stub_finish_mg_tc(tc : TypeChecker, pre : StubPreMg) -> Result[String, String] {
+  stub_finish_mg(Some(tc), pre)
+}
+
+///|
+fn stub_finish_mg(tc : Option[TypeChecker], pre : StubPreMg) -> Result[String, String] {
+  if pre.early_empty { return Ok("") }
+  let mg = mut_global_mark_lines(pre.pkg, tc, syms=pre.syms, keep_priv_consts=pre.keep)
+  let text = pre.before_mg + mg + pre.after_mg
+  // A stub with only the init verdict stays empty; importers load sources.
+  stub_validate_roundtrip(pre.pkg.name, if text == pre.nri_line { "" } else { text }, pre.ng_count)
 }
 
 ///|

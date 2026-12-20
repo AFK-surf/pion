@@ -4729,6 +4729,8 @@ fn check_package_with_imports_mapped_plan(
   multi_pkg : Bool,
   record_analyze : Bool,
   plan_out : Option[Array[ConstInitPlan]],
+  defer_post_p3~ : Bool = false,
+  post_diag_cuts~ : Array[Int] = [],
 ) -> CheckedPackage {
   check_package_with_imports_mapped_plan_qt(
     pkg,
@@ -4743,6 +4745,7 @@ fn check_package_with_imports_mapped_plan(
     0,
     Map([]),
     false,
+    defer_post_p3=defer_post_p3, post_diag_cuts=post_diag_cuts,
   )
 }
 
@@ -5338,6 +5341,8 @@ fn check_package_with_imports_mapped_plan_qt(
   cached_peff~ : Array[Array[String]] = [],
   stop_before_pass3~ : Bool = false,
   generic_decls_only~ : Bool = false,
+  defer_post_p3~ : Bool = false,
+  post_diag_cuts~ : Array[Int] = [],
 ) -> CheckedPackage {
   let dep_map : Map[String, String] = Map([])
   // `[dev-dependencies]` edges (`pionc test` / `pionc lint` graphs only) carry a
@@ -7371,7 +7376,8 @@ fn check_package_with_imports_mapped_plan_qt(
   if stop_before_pass3 {
     return CheckedPackage::{ pkg: pkg, tc: tc, diagnostics: tc.diagnostics }
   }
-  tc_check_pass3_and_finish(pkg, tc, check_file, is_stub, skip_const_plan, plan_out, const_spans, cached_peff, generic_decls_only, false)
+  tc_check_pass3_and_finish(pkg, tc, check_file, is_stub, skip_const_plan, plan_out, const_spans, cached_peff, generic_decls_only, false,
+    defer_post_p3=defer_post_p3, post_diag_cuts=post_diag_cuts)
 }
 
 ///|
@@ -7410,6 +7416,102 @@ fn tc_default_val_mismatch_fix(p : Param, pty : Ty, dty : Ty) -> String {
 }
 
 ///|
+fn tc_empty_const_plan() -> ConstInitPlan {
+  ConstInitPlan::{
+    order: [],
+    has_cycle: false,
+    cycle_path: [],
+    plan_hash: "",
+    has_ambiguous_method: false,
+  }
+}
+
+///|
+fn tc_apply_const_plan(tc : TypeChecker, plan : ConstInitPlan, const_spans : Map[String, Span]) -> Unit {
+  let mut pi = 0
+  while pi < plan.order.length() {
+    tc.const_init_order.push(plan.order[pi])
+    pi = pi + 1
+  }
+  if plan.has_cycle && plan.cycle_path.length() >= 2 {
+    let cyc_str = join_strs(plan.cycle_path, " -> ")
+    let cyc_sp = match const_spans.get(plan.cycle_path[0]) {
+      Some(sp) => sp
+      None => Span::{ file: "", line: 1, col: 1 }
+    }
+    tc_err(
+      tc,
+      cyc_sp,
+      "E_CONST_CYCLE",
+      "cyclic top-level constant initialization: " + cyc_str,
+      "acyclic top-level constant initialization order",
+      cyc_str,
+      "break the dependency cycle between top-level constants (e.g. move computation into a function called at runtime)",
+    )
+  }
+}
+
+///|
+pub fn tc_run_const_init_plan(pkg : Package, tc : TypeChecker) -> ConstInitPlan {
+  for f in pkg.files {
+    for d in f.decls {
+      if d is DConst(_) { return compute_const_init_plan_from_pkg_tc(pkg, tc) }
+    }
+  }
+  tc_empty_const_plan()
+}
+
+///|
+pub fn tc_run_mut_globals(pkg : Package, tc : TypeChecker) -> Unit {
+  tc_check_mut_globals_concurrency(pkg, tc, [], [])
+}
+
+///| Reproduce the normal diagnostic pipeline, including parse-error filtering.
+pub fn tc_finish_post_p3_serial(
+  pkg : Package, tc : TypeChecker, sources : Array[String], imported : Array[ImportedPkg],
+  dep_aliases : Array[String], dep_targets : Array[String], parse_diags~ : Array[Diagnostic] = [],
+  post_diag_cuts~ : Array[Int] = [],
+) -> Array[Diagnostic] {
+  let plan = tc_run_const_init_plan(pkg, tc)
+  let spans : Map[String, Span] = Map([])
+  if plan.has_cycle {
+    for f in pkg.files {
+      for d in f.decls {
+        if d is DConst(c) {
+          if !spans.contains(c.name) { spans.set(c.name, c.span) }
+        }
+      }
+    }
+  }
+  // Resolution errors belong after a cycle, and impl Eq errors after the
+  // global check. Replay those suffixes at their original insertion points.
+  let late : Array[Diagnostic] = []
+  let mut eq_errors = 0
+  if post_diag_cuts.length() == 2 {
+    eq_errors = tc.diagnostics.length() - post_diag_cuts[1]
+    while tc.diagnostics.length() > post_diag_cuts[0] {
+      late.push(tc.diagnostics[tc.diagnostics.length() - 1])
+      let _ = tc.diagnostics.pop()
+    }
+  }
+  tc_apply_const_plan(tc, plan, spans)
+  let mut i = late.length()
+  while i > eq_errors {
+    i = i - 1
+    tc.diagnostics.push(late[i])
+  }
+  tc_run_mut_globals(pkg, tc)
+  while i > 0 {
+    i = i - 1
+    tc.diagnostics.push(late[i])
+  }
+  let cr = CheckedPackage::{ pkg: pkg, tc: tc, diagnostics: tc.diagnostics }
+  mf_attach(cr, sources, parse_diags, imported, dep_aliases, dep_targets)
+  tc_append_non_parse_diags(pkg, parse_diags, tc.diagnostics)
+  parse_diags
+}
+
+///|
 /// Pass 3 (function bodies, constant initializers, impls, tests and trait
 /// defaults of the files `check_file` selects) and the package-wide steps
 /// after it. With `generic_decls_only`, it also checks, of every other file,
@@ -7432,6 +7534,8 @@ fn tc_check_pass3_and_finish(
   cached_peff : Array[Array[String]],
   generic_decls_only : Bool,
   par_worker : Bool,
+  defer_post_p3~ : Bool = false,
+  post_diag_cuts~ : Array[Int] = [],
 ) -> CheckedPackage {
   // Pass 3: type-check function bodies and constant initializers
   tc.in_pass3 = true
@@ -7976,57 +8080,21 @@ fn tc_check_pass3_and_finish(
     fi = fi + 1
   }
 
-  if !skip_const_plan && check_file.length() == 0 && const_spans.length() > 0 {
-    let plan = compute_const_init_plan_from_pkg_tc(pkg, tc)
-    match plan_out {
-      Some(out) => out.push(plan)
-      None => ()
-    }
-    let mut pi = 0
-    while pi < plan.order.length() {
-      tc.const_init_order.push(plan.order[pi])
-      pi = pi + 1
-    }
-    if plan.has_cycle && plan.cycle_path.length() >= 2 {
-      let cyc_str = join_strs(plan.cycle_path, " -> ")
-      let cyc_sp = match const_spans.get(plan.cycle_path[0]) {
-        Some(sp) => sp
-        None => Span::{ file: "", line: 1, col: 1 }
-      }
-      tc_err(
-        tc,
-        cyc_sp,
-        "E_CONST_CYCLE",
-        "cyclic top-level constant initialization: " + cyc_str,
-        "acyclic top-level constant initialization order",
-        cyc_str,
-        "break the dependency cycle between top-level constants (e.g. move computation into a function called at runtime)",
-      )
-    }
-  } else if !skip_const_plan && check_file.length() == 0 {
-    // No top-level constant means no `#cdep` row, so the planner would return
-    // its empty plan (n_consts == 0); record that instead of emitting every
-    // resolved file summary again in `cli_prepare_qbe_units`.
-    match plan_out {
-      Some(out) =>
-        out.push(ConstInitPlan::{
-          order: [],
-          has_cycle: false,
-          cycle_path: [],
-          plan_hash: "",
-          has_ambiguous_method: false,
-        })
-      None => ()
-    }
+  if !defer_post_p3 && !skip_const_plan && check_file.length() == 0 {
+    let plan = if const_spans.length() == 0 { tc_empty_const_plan() } else { compute_const_init_plan_from_pkg_tc(pkg, tc) }
+    match plan_out { Some(out) => out.push(plan); None => () }
+    tc_apply_const_plan(tc, plan, const_spans)
   }
 
+  if defer_post_p3 { post_diag_cuts.push(tc.diagnostics.length()) }
   resolve_pending_gcalls(tc)
   resolve_unres_closures(tc)
   resolve_eq_uses(tc)
+  if defer_post_p3 { post_diag_cuts.push(tc.diagnostics.length()) }
   // A Pass 3 worker (`par_worker`) runs this package-wide check later, once
   // every worker's per-file mutable-global hits are known
   // (`cli_prepare_qbe_units_pass3_mg`).
-  if !is_stub && !par_worker {
+  if !is_stub && !par_worker && !defer_post_p3 {
     tc_check_mut_globals_concurrency(pkg, tc, check_file, cached_peff)
   }
   // Verify that generic built-in `impl Eq` bodies do not compare unbounded type parameters.
@@ -8220,6 +8288,7 @@ pub fn check_source_files_with_imports_mapped(
   dep_targets : Array[String],
   multi_pkg : Bool,
   record_analyze : Bool,
+  defer_post_p3~ : Bool = false,
 ) -> CheckedPackage {
   check_source_files_with_imports_mapped_plan(
     pkg_name,
@@ -8231,6 +8300,7 @@ pub fn check_source_files_with_imports_mapped(
     multi_pkg,
     record_analyze,
     None,
+    defer_post_p3=defer_post_p3,
   )
 }
 
@@ -8387,6 +8457,7 @@ fn check_source_files_with_imports_mapped_plan(
   record_analyze : Bool,
   plan_out : Option[Array[ConstInitPlan]],
   on_phase~ : Option[(String) -> Unit] = None,
+  defer_post_p3~ : Bool = false,
 ) -> CheckedPackage {
   let all_diags : Array[Diagnostic] = []
   let files : Array[SourceFile] = []
@@ -8406,6 +8477,7 @@ fn check_source_files_with_imports_mapped_plan(
     None => ()
   }
   let pkg = Package::{ name: pkg_name, files: files }
+  let post_diag_cuts : Array[Int] = []
   let cr = check_package_with_imports_mapped_plan(
     pkg,
     [],
@@ -8415,8 +8487,13 @@ fn check_source_files_with_imports_mapped_plan(
     multi_pkg,
     record_analyze,
     plan_out,
+    defer_post_p3=defer_post_p3, post_diag_cuts=post_diag_cuts,
   )
-  if cr.diagnostics.length() > 0 {
+  // Finish before drv_tc merges embed diagnostics. Only clean packages fork.
+  if defer_post_p3 && (all_diags.length() > 0 || cr.diagnostics.length() > 0) {
+    let _ = tc_finish_post_p3_serial(pkg, cr.tc, sources, imported, dep_aliases, dep_targets,
+      parse_diags=all_diags, post_diag_cuts=post_diag_cuts)
+  } else if cr.diagnostics.length() > 0 {
     mf_attach(cr, sources, all_diags, imported, dep_aliases, dep_targets)
     tc_append_non_parse_diags(pkg, all_diags, cr.diagnostics)
   }

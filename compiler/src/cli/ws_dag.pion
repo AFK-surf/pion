@@ -2032,6 +2032,114 @@ fn drv_ws_test_barrier(world : World, key : String, release : String) -> Unit {
 let WS_FORK_STUB_READY_TAG : Int = 1073741824
 
 ///|
+fn drv_ws_want_post_p3_fork(world : World, nfiles : Int, max_conc : Int) -> Bool {
+  c_cli_is_windows() == 0 && max_conc >= 2 &&
+    (nfiles >= 32 || drv_env_str(world, "PION_TEST_FORCE_POST_P3_FORK") == "1") &&
+    drv_env_str(world, "PION_NO_FORK_EMIT") != "1" && c_cli_can_reap_children() != 0 &&
+    drv_env_str(world, "PION_STRICT_STUB") != "1" && drv_env_str(world, "PION_SIG_TRACE_DEMAND") != "1"
+}
+
+///| Keep effect inference and its PIR cache in the emitting process. Only
+/// the order and exported mutable-global facts cross a process boundary.
+/// Only unit_build needs tc.mg_unit_hits. Workspace DAG emission never reads it.
+fn drv_ws_post_p3_fork_stub(
+  world : World, cr : CheckedPackage, node : PkgNodeInput, imports : Array[ImportedPkg],
+  dir : String, parent_pid : Int64, close_fds : Array[Int64],
+) -> Result[(String, Array[Diagnostic]), String] {
+  let tc = cr.tc
+  let worker = c_cli_getpid()
+  let base = dir + "/postp3_" + worker.to_string()
+  let paths = [base + "_ci", base + "_mg"]
+  let pids : Array[Int64] = []
+  if parent_pid > 0L { c_cli_unwatch_parent() }
+  for path in paths {
+    let pid = c_cli_fork_worker()
+    if pid == 0L {
+      for fd in close_fds { if fd >= 0L { c_cli_fd_close(fd) } }
+      if c_cli_watch_parent(worker) < 0 { c_cli_exit_worker(86) }
+      let sb = StringBuilder()
+      if pids.length() == 0 {
+        let plan = tc_run_const_init_plan(cr.pkg, tc)
+        sb.write_string(if plan.has_cycle { "CYCLE" } else { "OK" })
+        for name in plan.order { sb.write_string("\n" + name) }
+      } else {
+        tc_run_mut_globals(cr.pkg, tc)
+        sb.write_string(if tc.diagnostics.length() > 0 { "DIAG" } else { "OK" })
+        for k in tc.mut_global_exports.keys() {
+          let v = tc.mut_global_exports.get(k).unwrap_or("")
+          sb.write_string("\n" + drv_ws_spec_escape(k) + "\t" + drv_ws_spec_escape(v))
+        }
+      }
+      c_cli_exit_worker(if drv_ws_write_worker_result(world, path, sb.to_string()) { 0 } else { 1 })
+    }
+    pids.push(pid)
+  }
+  let lost_watch = parent_pid > 0L && c_cli_watch_parent(parent_pid) < 0
+  let pre = emit_pion_stub_pre_mg_tc(cr.pkg, tc, tc.pkg_root, tc.pkg_cwd)
+  // Reap both even on partial fork failure. Commit neither result until both validate.
+  let mut ok = true
+  let order : Array[String] = []
+  let marks : Map[String, String] = Map([])
+  let mut i = 0
+  while i < paths.length() {
+    if pids[i] <= 0L || c_cli_wait_worker(pids[i]) != 0 { ok = false }
+    let lines = match fs_read(world, paths[i]) { Ok(t) => drv_split_lines(t); Err(_) => [] }
+    let _ = fs_remove(world, paths[i])
+    if lines.length() == 0 || lines[0] != "OK" { ok = false }
+    let mut j = 1
+    while ok && j < lines.length() {
+      if i == 0 {
+        order.push(lines[j])
+      } else {
+        let kv = drv_ws_split_tab(lines[j])
+        if kv.length() != 2 { ok = false; break }
+        marks.set(drv_ws_spec_unescape(kv[0]), drv_ws_spec_unescape(kv[1]))
+      }
+      j = j + 1
+    }
+    i = i + 1
+  }
+  if lost_watch { return Err("failed to restore parent watch") }
+  if ok {
+    for name in order { tc.const_init_order.push(name) }
+    for k in marks.keys() { tc.mut_global_exports.set(k, marks.get(k).unwrap_or("")) }
+  } else {
+    let ds = tc_finish_post_p3_serial(cr.pkg, tc, node.sources, imports, node.dep_aliases, node.deps)
+    if ds.length() > 0 { return Ok(("", ds)) }
+  }
+  // Match emit_pion_stub_ex_tc on validation failure (strict mode never forks).
+  let stub = match emit_pion_stub_finish_mg_tc(tc, pre) { Ok(s) => s; Err(_) => "" }
+  Ok((stub, []))
+}
+
+///| Finish deferred checks before drv_tc merges embed diagnostics.
+fn drv_ws_check_for_emit(
+  world : World, node : PkgNodeInput, imports : Array[ImportedPkg], pkg_cwd : String,
+  pre : EmbedResolved, dir : String, parent_pid : Int64, close_fds : Array[Int64], fork_post : Bool,
+) -> (CheckedPackage, EmbedResolved, Result[String, String]) {
+  let mut stub : Result[String, String] = Ok("")
+  let (cr, res) = drv_tc(world, Some(fn() { drv_embed_env_node(world, node) }), Some(pre), fn() {
+    let checked = check_source_files_with_imports_mapped(
+      node.name, node.paths, node.sources, imports, node.dep_aliases, node.deps, true, false,
+      defer_post_p3=fork_post,
+    )
+    if fork_post && checked.diagnostics.length() == 0 {
+      checked.tc.pkg_root = drv_normalize_path(drv_abs_path(world, node.dir))
+      checked.tc.pkg_cwd = pkg_cwd
+      match drv_ws_post_p3_fork_stub(world, checked, node, imports, dir, parent_pid, close_fds) {
+        Err(e) => stub = Err(e)
+        Ok((s, ds)) => {
+          stub = Ok(s)
+          for d in ds { checked.diagnostics.push(d) }
+        }
+      }
+    }
+    checked
+  })
+  (cr, res, stub)
+}
+
+///|
 /// Persistent copy-on-write forked workspace DAG worker loop.
 /// Reads package indices from `tasks_rd` (EOF exits cleanly), parses the tiny
 /// per-task metadata file `stage_dir/fork_task_<idx>.txt`, incrementally loads
@@ -2182,18 +2290,9 @@ fn drv_ws_fork_worker_loop(
       None,
       None,
     )
-    let (cr, c_res) = drv_tc(world, Some(fn() { drv_embed_env_node(world, node) }), Some(embed_pre), fn() {
-      check_source_files_with_imports_mapped(
-        node.name,
-        node.paths,
-        node.sources,
-        k_imports,
-        node.dep_aliases,
-        node.deps,
-        true,
-        false,
-      )
-    })
+    let fork_post = drv_ws_want_post_p3_fork(world, node.paths.length(), slice_conc)
+    let (cr, c_res, post_stub) = drv_ws_check_for_emit(world, node, k_imports, pkg_cwd,
+      embed_pre, stage_dir, parent_pid, [tasks_rd, events_wr], fork_post)
     if cr.diagnostics.length() > 0 {
       if !finish_notify("DIAG\n" + check_result_to_json(drv_annotate_split_pkg_diags(nodes, cr.diagnostics))) {
         return 1
@@ -2252,7 +2351,8 @@ fn drv_ws_fork_worker_loop(
       continue
     }
     let pionsig = emit_pionsig_tc(cr.pkg, cr.tc)
-    let pionstub = match drv_emit_pion_stub(world, cr.pkg, cr.tc, cr.tc.pkg_root, cr.tc.pkg_cwd) {
+    let stub_result = if fork_post { post_stub } else { drv_emit_pion_stub(world, cr.pkg, cr.tc, cr.tc.pkg_root, cr.tc.pkg_cwd) }
+    let pionstub = match stub_result {
       Ok(s) => s
       Err(msg) => {
         if !finish_notify("ERR\n" + msg) {
@@ -3638,18 +3738,24 @@ fn drv_ws_run_dag_ex(
       None,
       None,
     )
-    let (cr, c_res) = drv_tc(world, Some(fn() { drv_embed_env_node(world, node) }), Some(pkg_embed[idx]), fn() {
-      check_source_files_with_imports_mapped(
-        node.name,
-        node.paths,
-        node.sources,
-        k_imports,
-        node.dep_aliases,
-        node.deps,
-        true,
-        false,
-      )
-    })
+    let fork_post = drv_ws_want_post_p3_fork(world, node.paths.length(), max_workers)
+    let close_fds : Array[Int64] = []
+    if fork_post {
+      close_fds.push(fork_tasks_wr)
+      close_fds.push(fork_events_rd)
+      close_fds.push(stage_lock_fd)
+      close_fds.push(ssa_stage_lock_fd)
+      for fd in fork_live_rds { close_fds.push(fd) }
+      for fd in pkg_sf_locks { if fd >= 0L { close_fds.push(fd) } }
+      let mut cur : Option[DrvCasPinSession] = Some(pin)
+      while cur is Some(cp) {
+        close_fds.push(cp.lock_handle)
+        close_fds.push(cp.priv_obj_stage.lock_fd)
+        cur = cp.handoff
+      }
+    }
+    let (cr, c_res, post_stub) = drv_ws_check_for_emit(world, node, k_imports, pkg_cwd,
+      pkg_embed[idx], if stage_dir == "" { cache_dir + "/ssa" } else { stage_dir }, 0L, close_fds, fork_post)
     if cr.diagnostics.length() > 0 {
       release_pkg_sf_lock(idx)
       if idx < min_fail_idx {
@@ -3704,7 +3810,8 @@ fn drv_ws_run_dag_ex(
     }
     let pionsig = emit_pionsig_tc(cr.pkg, cr.tc)
     sig_hashes.set(node.name, drv_effective_sig_hash(pionsig, node, sig_hashes))
-    let pionstub = match drv_emit_pion_stub(world, cr.pkg, cr.tc, cr.tc.pkg_root, cr.tc.pkg_cwd) {
+    let stub_result = if fork_post { post_stub } else { drv_emit_pion_stub(world, cr.pkg, cr.tc, cr.tc.pkg_root, cr.tc.pkg_cwd) }
+    let pionstub = match stub_result {
       Ok(s) => s
       Err(msg) => {
         release_pkg_sf_lock(idx)

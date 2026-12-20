@@ -2082,6 +2082,8 @@ Process `argv` and `env_get` are UTF-8 on Windows too (see `pion_world_init` / `
     while the workers check (before any unit is emitted or anything is published), any diagnostic, dead worker, constant cycle, or a thread boundary meeting a mutable global sends the build to the serial check, which reports exactly what it reports alone;
     once emission is handed to the workers, a unit a worker does not report is emitted by the build process from its own full check, as with the plain emit workers;
     disabled under `PION_NO_PAR_PASS3=1`)
+    For workspace packages with at least 32 files, the driver may run constant initialization planning and mutable-global checks in two copy-on-write children alongside stub emission after Pass 3.
+    This three-way split is disabled on Windows, with fewer than two workers, or when `PION_NO_FORK_EMIT=1`, `PION_STRICT_STUB=1`, `PION_SIG_TRACE_DEMAND=1` or `SIGCHLD=SIG_IGN` applies.
 - `void*   pion_world_fs_list_dir(void *w, void *path_str);` (MUST return entries sorted lexicographically for deterministic builds!)
 - `int32_t pion_world_fs_remove(void *w, void *path_str);` (for CAS LRU eviction; returns 1 on success)
 - `void*   pion_world_fs_remove_strict(void *w, void *path_str, int32_t *status_out);` (`fs_remove_if_exists(world, path) -> Result[Bool, String]`;
