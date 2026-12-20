@@ -156,7 +156,7 @@ test "workspace slice eligibility depends only on package and output options" {
 }
 
 ///|
-fn ws_slice_fixture(w : World) -> (String, String) {
+fn ws_three_packages(w : World) -> (String, String) {
   let root = drv_env_str(w, "PION_SRC")
   let out = if root == "" { "out" } else { root + "/out" }
   let d = cas_batch_test_dir(w)
@@ -170,6 +170,12 @@ fn ws_slice_fixture(w : World) -> (String, String) {
   ws_fixture_write(w, d + "/side/src/main.pion", "pub fn suffix() -> String { \"!\" }\n")
   ws_fixture_write(w, d + "/app/src/main.pion",
     "import \"stripe\" as s\nimport \"side\" as t\npub fn main(w : World) -> Int { io_println(w, s::value() + t::suffix())\n 0 }\n")
+  (d, out)
+}
+
+///|
+fn ws_slice_fixture(w : World) -> (String, String) {
+  let (d, out) = ws_three_packages(w)
   let src = d + "/stripe/src/"
   ws_fixture_write(w, src + "word.txt", "answer")
   ws_fixture_write(w, src + "f100.pion",
@@ -282,4 +288,96 @@ test "workspace slices report the lowest failing stripe" (w : World) {
     panic(serial + "\n" + parallel)
   }
   drv_rm_rf(w, d)
+}
+
+///|
+fn ws_post_p3_compare(w : World, extra : String, codes : Array[String]) -> Unit {
+  if c_cli_is_windows() != 0 || c_cli_cpu_count() < 2 { return }
+  let (d, out) = ws_three_packages(w)
+  ws_fixture_write(w, d + "/stripe/src/a.pion",
+    "pub let STATE : Array[Int] = [NEXT + 1]\npub fn value() -> String { STATE[0].to_string() }\n" + extra)
+  ws_fixture_write(w, d + "/stripe/src/b.pion", "let NEXT : Int = seed() + 1\nfn seed() -> Int { 40 }\n")
+  let mut serial = ""
+  let mut digest = ""
+  let artifacts : Map[String, String] = Map([])
+  for jobs in ["1", "4"] {
+    let cache = d + "/cas" + jobs
+    let env = drv_nul_blob([
+      "PION_CACHE_DIR=" + cache, "PION_RT_LIB=" + out + "/libpionrt.a",
+      "PION_TEST_FORCE_POST_P3_FORK=1", "PION_NO_FORK_EMIT", "PION_STRICT_STUB",
+      "PION_WS_PAR_MIN_PKG_BYTES", "PION_WS_PAR_MAX_ANC_BYTES",
+    ])
+    let (rc, msg) = drv_exec_env([out + "/pionc2", "build", "--jobs", jobs, "-o", d + "/bin", d + "/app"], env, 2)
+    let (status, leftovers) = drv_exec_env(["find", cache, "-name", "postp3_*"], "", 2)
+    if status != 0 || leftovers != "" { panic("post-Pass-3 files: " + leftovers) }
+    if codes.length() > 0 {
+      if rc == 0 { panic("expected diagnostics") }
+      for code in codes { if !msg.contains(code) { panic(msg) } }
+      if jobs == "4" && msg != serial { panic(serial + "\n" + msg) }
+      serial = msg
+      continue
+    }
+    if rc != 0 { panic(msg) }
+    let (exit_code, output) = drv_exec_env([d + "/bin"], "", 2)
+    if exit_code != 0 || output != "42!\n" { panic(output) }
+    let hash = drv_cas_sha256_file_uncached(d + "/bin").unwrap_or("")
+    if hash == "" || (jobs == "4" && hash != digest) { panic("binary mismatch") }
+    digest = hash
+    let mut count = 0
+    let mut marked_stub = false
+    let mut marked_sig = false
+    for name in drv_cas_list_bucket_nofollow(cache, "sig") {
+      if !drv_ends_with(name, ".pionstub") && !drv_ends_with(name, ".pionsig") { continue }
+      let body = match fs_read(w, cache + "/sig/" + name) { Ok(t) => t; Err(e) => panic(e) }
+      if body.contains("// @pion-mut-global ") {
+        if drv_ends_with(name, ".pionstub") { marked_stub = true } else { marked_sig = true }
+      }
+      if jobs == "1" { artifacts.set(name, body) } else if artifacts.get(name) != Some(body) { panic(name) }
+      count = count + 1
+    }
+    if count != artifacts.length() || !marked_sig || !marked_stub { panic("missing signature or mutable-global marks") }
+  }
+  drv_rm_rf(w, d)
+}
+
+///|
+test "post-Pass-3 fork preserves cross-file order, global exports and binary" (w : World) {
+  ws_post_p3_compare(w, "", [])
+}
+
+///|
+test "post-Pass-3 fork reports constant cycles like serial" (w : World) {
+  ws_post_p3_compare(w, "let X : Int = Y\nlet Y : Int = X\n", ["E_CONST_CYCLE"])
+}
+
+///|
+test "post-Pass-3 fork reports spawned global writes like serial" (w : World) {
+  ws_post_p3_compare(w,
+    "fn bad(w : World) -> Unit { scope(w, fn(s : Scope) -> Unit { spawn(s, fn() -> Unit { STATE.push(1) }) }) }\n",
+    ["E_NOT_SEND"])
+}
+
+///|
+test "post-Pass-3 fork preserves type errors alongside constant cycles" (w : World) {
+  ws_post_p3_compare(w,
+    "fn bad() -> Int { let x : Int = true\n x }\n" +
+    "fn late() -> Int { let m = Mutex::new([])\n m.with_lock(fn(v) { v.length() }) }\n" +
+    "let X : Int = Y\nlet Y : Int = X\n",
+    ["E_TYPE_MISMATCH", "E_CONST_CYCLE", "E_MISSING_TYPE"])
+}
+
+///|
+test "post-Pass-3 fork opt-out overrides forced and large packages" (w : World) {
+  let force = "PION_TEST_FORCE_POST_P3_FORK"
+  let saved = env_get(w, force)
+  drv_setenv(force, "1")
+  let mut enabled = false
+  for key in ["PION_NO_FORK_EMIT", "PION_SIG_TRACE_DEMAND", "PION_STRICT_STUB"] {
+    let old = env_get(w, key)
+    drv_setenv(key, "1")
+    if drv_ws_want_post_p3_fork(w, 1, 4) || drv_ws_want_post_p3_fork(w, 32, 4) { enabled = true }
+    match old { Some(v) => drv_setenv(key, v); None => drv_unsetenv(key) }
+  }
+  match saved { Some(v) => drv_setenv(force, v); None => drv_unsetenv(force) }
+  if enabled { panic("post-Pass-3 fork ignored opt-out") }
 }
