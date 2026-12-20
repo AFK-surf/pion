@@ -5647,6 +5647,7 @@ fn drv_build_needed_objects(
   release : Bool,
   pin : DrvCasPinSession,
   want_reach~ : Bool = false,
+  need_reach~ : Option[Array[Bool]] = None,
   offline~ : Bool = false,
 ) -> Result[DrvNeededObjs, String] {
   let n = order.length()
@@ -5849,7 +5850,11 @@ fn drv_build_needed_objects(
           obj_keys[k] = pk
         }
       }
-      if want_reach {
+      let pkg_want_reach = match need_reach {
+        Some(mask) => mask[k]
+        None => want_reach
+      }
+      if pkg_want_reach {
         pkg_keys[k] = dag.pkg_keys[k]
         let p_ckeys = if ckeys.length() > 1 { ckeys } else { [dag.pkg_keys[k]] }
         pkg_chunk_keys[k] = p_ckeys
@@ -8497,6 +8502,55 @@ fn drv_test_push_rt_inputs(world : World, qbe_target : String, rt_lib : String, 
 }
 
 ///|
+/// Only sources that produce objects for this target count. Test-only
+/// sections apply to the selected package, never its dependencies.
+fn drv_test_has_native_sources(node : PkgNodeInput, target : String, own : Bool) -> Bool {
+  let os = drv_target_os(target)
+  let win = drv_target_is_windows(target)
+  if drv_ws_node_c_sources(node, os, target).length() > 0 { return true }
+  if win {
+    if node.link_common.rc_sources.length() > 0 || node.link_windows.rc_sources.length() > 0 {
+      return true
+    }
+    match node.link_targets.get(target) {
+      Some(spec) => if spec.rc_sources.length() > 0 { return true }
+      None => ()
+    }
+  }
+  if !own { return false }
+  let has_sources = fn(spec : LinkSpec) -> Bool {
+    spec.c_sources.length() > 0 || (win && spec.rc_sources.length() > 0)
+  }
+  if has_sources(node.link_test_common) || has_sources(drv_ws_node_plat_test_link(node, os)) {
+    return true
+  }
+  match node.link_test_targets.get(target) {
+    Some(spec) => has_sources(spec)
+    None => false
+  }
+}
+
+///|
+/// Mirror drv_collect_test_job_deps for inputs known before compilation.
+/// CLI libraries and build_bin are run-wide exclusions. Unknown inputs
+/// still collect sidecars and go through the final testres checks.
+fn drv_test_pkg_static_testres_eligible(
+  world : World, nodes : Array[PkgNodeInput], order : Array[Int],
+  clos : Array[Int], node : PkgNodeInput, target : String,
+) -> Bool {
+  let opts = drv_link_opts_empty()
+  for tu in clos {
+    let dn = nodes[order[tu]]
+    if drv_test_has_native_sources(dn, target, false) { return false }
+    drv_collect_node_link_opts(dn, target, opts)
+  }
+  if drv_test_has_native_sources(node, target, true) { return false }
+  drv_collect_node_link_opts(node, target, opts)
+  drv_collect_node_test_link_opts(node, target, opts)
+  !drv_reach_has_opaque_native([], opts) && !drv_reach_link_inputs_incomplete(world, target, opts)
+}
+
+///|
 fn drv_prepare_ws_tests_loaded(
   world : World,
   ws : DrvWsLoad,
@@ -8522,6 +8576,8 @@ fn drv_prepare_ws_tests_loaded(
   out_stub_fallbacks : Array[String],
   defines~ : Map[String, String] = Map([]),
   want_reach~ : Bool = false,
+  want_testres~ : Bool = false,
+  testres_ineligible~ : Bool = false,
   out_reach_infos~ : Array[DrvReachPkgInfo] = [],
   shared_cc_ver_cache~ : Option[Map[String, String]] = None,
   reach_root~ : String = "",
@@ -8865,7 +8921,31 @@ fn drv_prepare_ws_tests_loaded(
       }
     }
   }
-  let built = match drv_build_needed_objects(world, nodes, topo_order, trans, need, jobs, as_json, active_target, release, pin, want_reach=want_reach, offline=offline) {
+  // Keep metadata slots aligned even when testres will report a skip.
+  // Only rebuild dependencies in the union of eligible test closures.
+  let collect_reach_info = want_reach || want_testres
+  let sel_need_reach : Array[Bool] = []
+  let need_reach : Array[Bool] = []
+  while need_reach.length() < n { need_reach.push(false) }
+  let mut any_need_reach = false
+  si = 0
+  while si < selected.length() {
+    let clos = sel_clos[si]
+    let collect = want_reach || (want_testres && !testres_ineligible &&
+      drv_test_pkg_static_testres_eligible(world, nodes, topo_order, clos, nodes[selected[si]], qbe_target))
+    sel_need_reach.push(collect)
+    if collect {
+      for tu in clos {
+        need_reach[tu] = true
+        any_need_reach = true
+      }
+    }
+    si = si + 1
+  }
+  let built = match drv_build_needed_objects(
+    world, nodes, topo_order, trans, need, jobs, as_json, active_target, release, pin,
+    want_reach=any_need_reach, need_reach=Some(need_reach), offline=offline,
+  ) {
     Err(msg) => {
       drv_test_cstub_overlap_abort(world, cstub_plan_opt, cstub_overlap)
       return Err(msg)
@@ -9273,7 +9353,7 @@ fn drv_prepare_ws_tests_loaded(
                 None => ()
               }
             }
-            if parsed_meta is Some(_) && want_reach {
+            if parsed_meta is Some(_) && sel_need_reach[si] {
               let rpath = tb_dir + "/" + meta.okey + ".reach"
               if drv_is_nonempty_regular_file(world, rpath) {
                 p_reach_idx = tm_pin_keys.length()
@@ -9349,11 +9429,11 @@ fn drv_prepare_ws_tests_loaded(
               }
               let run_idx = drv_filter_tests(meta.names, filters)
               drv_add_test_counts(counts, meta.names.length(), run_idx.length())
-              if want_reach {
+              if collect_reach_info {
                 sel_all_names[si] = meta.names
                 sel_cand_idxs[si] = run_idx
                 sel_okeys[si] = meta.okey
-                if run_idx.length() > 0 {
+                if sel_need_reach[si] && run_idx.length() > 0 {
                   let rpath = tb_dir + "/" + meta.okey + ".reach"
                   let r_ok = if pin.lock_handle < 0L {
                     drv_is_nonempty_regular_file(world, rpath)
@@ -9513,6 +9593,7 @@ fn drv_prepare_ws_tests_loaded(
           miss_src_keys[mi],
           drv_embed_env_pack(drv_embed_env_node(world, node)),
           embed_res_pack(sel_embed[cur_si]),
+          if sel_need_reach[cur_si] { "1" } else { "0" },
         ]),
       )
       moi = moi + 1
@@ -9553,7 +9634,6 @@ fn drv_prepare_ws_tests_loaded(
     let w_rel = release
     let w_j2_mask = nat_j2_mask
     let w_cache_dir = cache_dir
-    let w_want_reach = want_reach
     scope(world, fn(s : Scope) -> Unit {
       let mut wi = 0
       while wi < nw {
@@ -9619,6 +9699,7 @@ fn drv_prepare_ws_tests_loaded(
             let w_key = wf[16]
             let w_env = wf[17]
             let w_pre = embed_res_unpack(wf[18])
+            let w_want_reach = wf[19] == "1"
             let imports : Array[ImportedPkg] = []
             let mut stub_unloadable = false
             let mut di = 0
@@ -9885,10 +9966,12 @@ fn drv_prepare_ws_tests_loaded(
         let spath = rf[5]
         miss_src_keys[mi] = rf[6]
         created_ssas.push(spath)
-        if want_reach {
+        if collect_reach_info {
           sel_all_names[cur_si] = tnames
           sel_cand_idxs[cur_si] = run_idx
           sel_okeys[cur_si] = okey
+        }
+        if sel_need_reach[cur_si] {
           let rpath = tb_dir + "/" + okey + ".reach"
           if drv_is_nonempty_regular_file(world, rpath) {
             if pin.lock_handle >= 0L {
@@ -10055,10 +10138,12 @@ fn drv_prepare_ws_tests_loaded(
           drv_sha256_str(cleaned_ssa),
         )
         let spath = drv_tmp_path(tb_dir + "/" + okey + ".ssa", ssa_stamp + "_" + cur_si.to_string())
-        if want_reach {
+        if collect_reach_info {
           sel_all_names[cur_si] = tnames
           sel_cand_idxs[cur_si] = run_idx
           sel_okeys[cur_si] = okey
+        }
+        if sel_need_reach[cur_si] {
           let rpath = tb_dir + "/" + okey + ".reach"
           if drv_reach_write_unit_sidecar(world, rpath, cleaned_ssa, okey, cr.tc.exported_c_sym_names) {
             if pin.lock_handle >= 0L {
@@ -10133,7 +10218,7 @@ fn drv_prepare_ws_tests_loaded(
     out_tested_dirs.push(node.dir)
     out_native_jobs.push(job_slots[si])
     out_wasm_jobs.push(None)
-    if want_reach {
+    if collect_reach_info {
       let eff_reach_root = if reach_root.length() > 0 { reach_root } else { ws_root }
       let sid = drv_reach_stable_pkg_id(world, eff_reach_root, node)
       let deps = sel_deps[si]
@@ -10152,7 +10237,7 @@ fn drv_prepare_ws_tests_loaded(
         let tu = clos[ui]
         let dn = nodes[topo_order[tu]]
         let dsid = drv_reach_stable_pkg_id(world, eff_reach_root, dn)
-        if rerr.length() == 0 && built.pkg_reach_errs[tu].length() > 0 {
+        if sel_need_reach[si] && rerr.length() == 0 && built.pkg_reach_errs[tu].length() > 0 {
           rerr = built.pkg_reach_errs[tu]
         }
         let dkeys = built.pkg_chunk_keys[tu]
@@ -10988,6 +11073,7 @@ fn drv_run_tests_cmd(
     // graph) was already prepared by an earlier group is neither built nor run
     // again, and reports at the first CLI slot that reaches it. Different
     // lockfiles / sources give different identities, so both keep their run.
+    let mut testres_ineligible = pin.lock_handle < 0L || cli_libs.length() > 0
     let sels : Array[Option[DrvWsTestSel]] = []
     let key_min_slot : Map[String, Int] = Map([])
     let tested_canons : Map[String, Bool] = Map([])
@@ -11023,6 +11109,10 @@ fn drv_run_tests_cmd(
             Ok(sel) => {
               let mut ki = 0
               while ki < sel.keys.length() {
+                // drv_test_envs exports each selected binary to every group.
+                if want_testres && ws.nodes[sel.selected[ki]].test_build_bin {
+                  testres_ineligible = true
+                }
                 let slot = sel.selected_slots[ki]
                 match key_min_slot.get(sel.keys[ki]) {
                   Some(s0) => if slot < s0 { key_min_slot.set(sel.keys[ki], slot) }
@@ -11104,7 +11194,9 @@ fn drv_run_tests_cmd(
             trace_ms,
             stub_fallbacks,
             defines=defines,
-            want_reach=want_collect,
+            want_reach=want_reach,
+            want_testres=want_testres,
+            testres_ineligible=testres_ineligible,
             out_reach_infos=prep_reach_infos,
             shared_cc_ver_cache=Some(shared_cc_ver_cache),
             reach_root=multi_reach_root,

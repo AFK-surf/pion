@@ -149,7 +149,7 @@ test "m_extern" {
 }
 EOF
 
-echo "=== [1/7] cold -> warm: 100% testres HIT, zero links and starts ==="
+echo "=== [1/8] cold -> warm: 100% testres HIT, zero links and starts ==="
 run_trace "$TMP_DIR/c1.txt" "$WS/core" || { cat "$TMP_DIR/c1.txt" >&2; fail "cold run"; }
 expect_line "$TMP_DIR/c1.txt" "[cas] testres=core hit=0 miss=2 impure=0" "cold"
 [ "$(n_entries)" = "2" ] || fail "cold run wrote $(n_entries) testres entries, want 2"
@@ -160,7 +160,7 @@ expect_line "$TMP_DIR/c2.txt" "test core::core_fib ... ok" "warm text"
 expect_line "$TMP_DIR/c2.txt" "test result: ok. 2 passed; 0 failed" "warm summary"
 grep -E '^testres:[0-9a-f]{64}	8	' "$CAS/index.tsv" > /dev/null || fail "testres: rows missing from index.tsv"
 
-echo "=== [2/7] broken tested function: MISS and FAIL, never a stale pass ==="
+echo "=== [2/8] broken tested function: MISS and FAIL, never a stale pass ==="
 cp "$WS/core/lib.pion" "$TMP_DIR/core_lib.orig"
 sed 's/fib(n - 1) + fib(n - 2)/fib(n - 1) + fib(n - 2) + 1/' "$TMP_DIR/core_lib.orig" > "$WS/core/lib.pion"
 if run_trace "$TMP_DIR/b1.txt" "$WS/core"; then
@@ -194,7 +194,7 @@ expect_line "$TMP_DIR/b6.txt" "[cas] testres=core hit=1 miss=1 impure=0" "a syml
 [ "$(cat "$TMP_DIR/outside")" = "pass-v1" ] || fail "the symlink target was written"
 [ -L "$(ls -d "$CAS"/testres/* | head -1)" ] && fail "the symlinked entry was not replaced"
 
-echo "=== [3/7] one edited function MISSes only the tests reaching it ==="
+echo "=== [3/8] one edited function MISSes only the tests reaching it ==="
 run_trace "$TMP_DIR/u0.txt" "$WS/app" || { cat "$TMP_DIR/u0.txt" >&2; fail "app cold"; }
 expect_line "$TMP_DIR/u0.txt" "[cas] testres=app hit=0 miss=3 impure=0" "app cold"
 sed 's/x \* 3/x + x + x/' "$TMP_DIR/core_lib.orig" > "$WS/core/lib.pion"
@@ -210,7 +210,7 @@ expect_line "$TMP_DIR/u2.txt" "[cas] testres=app hit=1 miss=0 impure=0" "--affec
 expect_line "$TMP_DIR/u2.txt" "test result: ok. 1 passed; 0 failed" "--affected-from summary"
 cp "$TMP_DIR/core_lib.orig" "$WS/core/lib.pion"
 
-echo "=== [4/7] World, clock, mutable global, extern \"C\" and failing tests are never cached ==="
+echo "=== [4/8] World, clock, mutable global, extern \"C\" and failing tests are never cached ==="
 run_trace "$TMP_DIR/m1.txt" "$WS/mixed" || { cat "$TMP_DIR/m1.txt" >&2; fail "mixed cold"; }
 expect_line "$TMP_DIR/m1.txt" "[cas] testres=mixed hit=0 miss=1 impure=4" "mixed cold"
 run_trace "$TMP_DIR/m2.txt" "$WS/mixed" || { cat "$TMP_DIR/m2.txt" >&2; fail "mixed warm"; }
@@ -225,7 +225,7 @@ grep -E '^test mixed::' "$TMP_DIR/m2.txt" | sed 's/ \.\.\..*//' > "$TMP_DIR/m2.o
 printf 'test mixed::m_pure\ntest mixed::m_clock\ntest mixed::m_world\ntest mixed::m_mut_global\ntest mixed::m_extern\n' > "$TMP_DIR/want.order"
 cmp -s "$TMP_DIR/m2.order" "$TMP_DIR/want.order" || fail "mixed result order changed"
 
-echo "=== [5/7] --no-test-cache / PION_NO_TEST_CACHE=1 / --no-run / --events bypass testres ==="
+echo "=== [5/8] --no-test-cache / PION_NO_TEST_CACHE=1 / --no-run / --events bypass testres ==="
 before="$(n_entries)"
 run_trace "$TMP_DIR/n1.txt" --no-test-cache "$WS/core" || fail "--no-test-cache run"
 reject_line "$TMP_DIR/n1.txt" 'testres=' "--no-test-cache consulted testres"
@@ -243,7 +243,7 @@ run_trace "$TMP_DIR/n4.txt" --events "$TMP_DIR/ev.jsonl" "$WS/core" || fail "--e
 reject_line "$TMP_DIR/n4.txt" 'testres=' "--events consulted testres"
 [ "$(n_entries)" = "$before" ] || fail "a bypassed run wrote testres entries"
 
-echo "=== [6/7] multi-round differential: testres vs --no-test-cache ==="
+echo "=== [6/8] multi-round differential: testres vs --no-test-cache ==="
 cp "$WS/app/lib.pion" "$TMP_DIR/app_lib.orig"
 round=0
 for edit in \
@@ -273,7 +273,7 @@ for edit in \
 done
 cp "$TMP_DIR/core_lib.orig" "$WS/core/lib.pion"
 
-echo "=== [7/7] cache governance: pack-ci keeps testres unless --drop-testres, clear removes it ==="
+echo "=== [7/8] cache governance: pack-ci keeps testres unless --drop-testres, clear removes it ==="
 "$PIONC" test "$WS/core" > /dev/null 2>&1 || fail "rewarm core"
 [ "$(n_entries)" -ge 2 ] || fail "testres entries missing before pack-ci"
 "$PIONC" cache pack-ci --cache-dir "$CAS" > /dev/null 2>&1 || fail "pack-ci"
@@ -288,5 +288,119 @@ mkdir -p "$CAS/testres"
 printf 'junk\n' > "$CAS/testres/not-a-key"
 "$PIONC" cache clear > /dev/null 2>&1 || fail "cache clear"
 [ -z "$(find "$CAS/testres" -type f 2> /dev/null)" ] || fail "cache clear left testres files"
+
+
+echo "=== [8/8] sliced reach rebuilds and static testres exclusions ==="
+# A build populates object manifests but no reach sidecars. Exercise both
+# sides of the per-selection gate with disjoint dependency closures.
+R="$TMP_DIR/rebuild"
+mkdir -p "$R" "$R/shadow"
+printf '[workspace]\nmembers = ["bigdep", "bigapp", "cdep", "capp"]\n' > "$R/pion.toml"
+for pkg in bigdep bigapp cdep capp; do
+  mkdir "$R/$pkg"
+  printf '[package]\nname = "%s"\nversion = "0.1.0"\n' "$pkg" > "$R/$pkg/pion.toml"
+done
+for prefix in big c; do
+  dep=${prefix}dep
+  app=${prefix}app
+  printf '\n[dependencies]\n%s = { path = "../%s" }\n' "$dep" "$dep" >> "$R/$app/pion.toml"
+  wf > "$R/$app/main.pion" <<EOF
+import "$dep"
+pub fn main() -> Int { $dep::value0() }
+test "value" { if $dep::value0() != 0 { panic("value") } }
+EOF
+done
+printf 'pub fn value0() -> Int { 0 }\n' > "$R/cdep/lib.pion"
+printf '\n[link.test]\nc_sources = ["stub.c"]\n' >> "$R/capp/pion.toml"
+printf 'int stub(void) { return 42; }\n' > "$R/capp/stub.c"
+i=0
+while [ "$i" -lt 48 ]; do
+  printf 'pub fn value%s() -> Int { %s }\n' "$i" "$i" > "$R/bigdep/f$i.pion"
+  i=$((i + 1))
+done
+unset PION_KEEP_NATIVE_SSA PION_VERIFY_MONO_CANON
+log="$TMP_DIR/rebuild.log"
+no_sidecars() {
+  [ -z "$(find "$PION_CACHE_DIR" -name '*.reach' -print)" ] || fail "unexpected reach sidecars: $1"
+}
+trace_release() {
+  run_trace "$log" --release "$@" || { cat "$log" >&2; fail "test $*"; }
+  reject_line "$log" reach_mismatch "$*"
+}
+snapshot() {
+  trace_release --write-reach "$R/$1.json" "$R/$2"
+  python3 -I - "$R/$1.json" "$2" <<'PY'
+import json, sys
+snap = json.load(open(sys.argv[1]))
+assert snap["verified"] and any(p["package"] == sys.argv[2] and p["tests"] for p in snap["packages"]), snap
+PY
+}
+export PION_CACHE_DIR="$TMP_DIR/slices"
+"$PIONC" build --release -o "$R/program" "$R/bigapp"
+no_sidecars build
+trace_release "$R/bigapp"
+expect_line "$log" "pkg=bigdep REBUILD_REACH" slices
+expect_line "$log" "testres=bigapp hit=0 miss=1 impure=0" slices
+[ "$(find "$PION_CACHE_DIR/ssa" -name '*.reach' | wc -l)" -ge 4 ] || fail "missing sliced sidecars"
+trace_release "$R/bigapp"
+reject_line "$log" REBUILD_REACH warm
+expect_line "$log" "testres=bigapp hit=1 miss=0 impure=0" warm
+snapshot warm bigapp
+PION_CACHE_DIR="$TMP_DIR/cold"
+snapshot cold bigapp
+
+PION_CACHE_DIR="$TMP_DIR/native"
+for app in bigapp capp; do
+  "$PIONC" build --release -o "$R/program" "$R/$app"
+done
+no_sidecars native-build
+uncached() {
+  name="$1"
+  shift
+  trace_release "$R/$name" "$@"
+  reject_line "$log" REBUILD_REACH "$name"
+  grep -E "testres=$name hit=0 miss=0 impure=1 reason=(opaque_native|link_input_incomplete)" "$log" >/dev/null ||
+    { cat "$log" >&2; fail "missing native skip for $name"; }
+  no_sidecars "$name"
+}
+uncached capp
+uncached capp
+case "$(uname -s)" in
+  Linux|Darwin)
+    uncached bigapp -l m
+    # A safe, empty library search directory would still be cacheable.
+    : > "$R/shadow/unrelated.o"
+    (LIBRARY_PATH="$R/shadow"; export LIBRARY_PATH; uncached bigapp)
+    expect_line "$log" "reason=link_input_incomplete" LIBRARY_PATH
+    ;;
+esac
+# Force both test objects down the worker path while keeping the dependency hits.
+for app in bigapp capp; do
+  printf 'test "second" { if 1 != 1 { panic("second") } }\n' >> "$R/$app/main.pion"
+done
+trace_release --jobs 2 "$R/bigapp" "$R/capp"
+expect_line "$log" "pkg=bigdep REBUILD_REACH" mixed
+reject_line "$log" '(pkg=cdep|testmeta=capp) REBUILD_REACH' mixed
+trace_release "$R/bigapp" "$R/capp"
+expect_line "$log" "testres=bigapp hit=2 miss=0 impure=0" mixed
+reject_line "$log" REBUILD_REACH mixed-warm
+snapshot native capp
+expect_line "$log" "pkg=cdep REBUILD_REACH" explicit
+expect_line "$log" "testmeta=capp REBUILD_REACH" explicit
+PION_CAS_TRACE=1 "$PIONC" test --release --json --affected-from "$R/native.json" "$R/capp" > "$R/selected.json" 2> "$log"
+reject_line "$log" reach_mismatch affected
+python3 -I - "$R/selected.json" "$R/native.json" <<'PY'
+import json, sys
+result = json.load(open(sys.argv[1]))
+assert result["ok"] and result["selection"]["baseline"] == sys.argv[2], result
+PY
+
+# A selected executable is part of every test process's environment.
+PION_CACHE_DIR="$TMP_DIR/bins"
+printf '\n[test]\nbuild_bin = true\n' >> "$R/capp/pion.toml"
+trace_release "$R/bigapp" "$R/capp"
+expect_line "$log" "testres=bigapp hit=0 miss=0 impure=2 reason=test_build_bin" build-bin
+reject_line "$log" REBUILD_REACH build-bin
+no_sidecars build-bin
 
 echo "testres_cache: all checks passed"
