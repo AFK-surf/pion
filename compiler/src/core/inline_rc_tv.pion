@@ -330,18 +330,42 @@ fn irc_tv_tok_end(t : String, p : Int, hi : Int) -> Int {
 fn irc_tv_disqualify_mentions(t : String, lo : Int, hi : Int, cand : Map[String, Int]) -> Unit {
   let mut p = lo
   while p < hi {
-    if t.code_unit_at(p) == 37 {
-      let q = irc_tv_tok_end(t, p, hi)
-      if q > p + 1 {
-        let tok = t.slice(p, q)
-        if cand.contains(tok) {
-          cand.set(tok, 0)
-        }
-      }
-      p = q
-    } else {
-      p = p + 1
+    let off = t.view(p, hi).index_of_byte(b'%')
+    if off < 0 { break }
+    p = p + off
+    let q = irc_tv_tok_end(t, p, hi)
+    if q > p + 1 {
+      let tok = t.slice(p, q)
+      if cand.contains(tok) { cand.set(tok, 0) }
     }
+    p = q
+  }
+}
+
+///|
+fn irc_tv_build_cand_bloom(cand : Map[String, Int]) -> IrcSlotBloom {
+  irc_bloom_build(cand)
+}
+
+///|
+fn irc_tv_disqualify_mentions_bf(
+  t : String,
+  lo : Int,
+  hi : Int,
+  cand : Map[String, Int],
+  bf : IrcSlotBloom,
+) -> Unit {
+  let mut p = lo
+  while p < hi {
+    let off = t.view(p, hi).index_of_byte(b'%')
+    if off < 0 { break }
+    p = p + off
+    let q = irc_tv_tok_end(t, p, hi)
+    if q > p + 1 && irc_bloom_may_contain(bf, t, p, q) {
+      let tok = t.slice(p, q)
+      if cand.contains(tok) { cand.set(tok, 0) }
+    }
+    p = q
   }
 }
 
@@ -386,12 +410,13 @@ fn irc_tv_private_slots(
     i = i + 1
   }
   if cand.length() == 0 { return cand }
+  let cand_bf = irc_tv_build_cand_bloom(cand)
   for t in code {
     let tn = t.length()
     if irc_starts_with(t, "store") {
       match irc_parse_store_private(t) {
         Some((v, a)) => {
-          irc_tv_disqualify_mentions(v, 0, v.length(), cand)
+          irc_tv_disqualify_mentions_bf(v, 0, v.length(), cand, cand_bf)
           match cand.get(a) {
             Some(size) =>
             if irc_tv_store_width(t) > size {
@@ -399,24 +424,31 @@ fn irc_tv_private_slots(
             } else {
               single.set(a, !single.contains(a) && irc_starts_with(t, "storel "))
             }
-            None => irc_tv_disqualify_mentions(a, 0, a.length(), cand)
+            None => irc_tv_disqualify_mentions_bf(a, 0, a.length(), cand, cand_bf)
           }
         }
-        None => irc_tv_disqualify_mentions(t, 0, tn, cand)
+        None => irc_tv_disqualify_mentions_bf(t, 0, tn, cand, cand_bf)
       }
     } else {
-      match irc_parse_typed_def(t) {
-        Some((_, _, rhs)) => {
-          let op_end = irc_tv_op_end(rhs)
-          let width = irc_load_op_width(irc_slice(rhs, 0, op_end))
-          let addr = irc_trim_slice(rhs, op_end, rhs.length())
-          match cand.get(addr) {
-            Some(size) =>
-            if width == 0 || width > size { cand.set(addr, 0) }
-            None => irc_tv_disqualify_mentions(rhs, 0, rhs.length(), cand)
-          }
+      // Only loads can legally mention a slot on the RHS. Malformed
+      // definitions must also disqualify mentions on the apparent LHS.
+      let eq_pos = irc_typed_def_eq_pos(t)
+      let mut rlo = eq_pos + 4
+      while rlo < tn && irc_is_ws(t.code_unit_at(rlo)) { rlo = rlo + 1 }
+      if eq_pos < 2 || rlo >= tn {
+        irc_tv_disqualify_mentions_bf(t, 0, tn, cand, cand_bf)
+      } else if !irc_slice_starts_with(t, rlo, tn, "load") {
+        irc_tv_disqualify_mentions_bf(t, rlo, tn, cand, cand_bf)
+      } else {
+        let rhs = irc_trim_slice(t, rlo, tn)
+        let op_end = irc_tv_op_end(rhs)
+        let width = irc_load_op_width(irc_slice(rhs, 0, op_end))
+        let addr = irc_trim_slice(rhs, op_end, rhs.length())
+        match cand.get(addr) {
+          Some(size) =>
+          if width == 0 || width > size { cand.set(addr, 0) }
+          None => irc_tv_disqualify_mentions_bf(rhs, 0, rhs.length(), cand, cand_bf)
         }
-        None => irc_tv_disqualify_mentions(t, 0, tn, cand)
       }
     }
   }
@@ -445,7 +477,7 @@ fn irc_tv_copy_aliases(code : Array[String], safe : IrcSafeInfo) -> Map[String, 
   let mut i = 0
   while i < code.length() {
     let t = code[i]
-    if t.length() > 0 && t.code_unit_at(0) == 37 {
+    if t.length() >= 12 && t.code_unit_at(0) == 37 && t.contains("copy ") {
       match irc_parse_typed_def(t) {
         Some((lhs, ty_c, rhs)) =>
         if ty_c == 108 && irc_starts_with(rhs, "copy ") {
@@ -561,6 +593,7 @@ fn irc_tv_step(ctx : IrcTvCtx, t : String, i : Int, deleted : Bool, st : IrcTvSt
     // A jump inside a block means the CFG did not see an edge: never trusted.
     return if owing || irc_tv_is_jump_line(t) { irc_tv_fail(irc_tv_r_unproven_effect, i) } else { 0 }
   }
+  if !owing && st.slots.length() == 0 { return 0 }
   match irc_extract_def_lhs(t) {
     None => if owing { irc_tv_fail(irc_tv_r_unproven_effect, i) } else { 0 }
     Some(lhs) => {

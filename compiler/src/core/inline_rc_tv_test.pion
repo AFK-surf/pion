@@ -915,3 +915,52 @@ test "irc_tv_static_slot_entry_and_terminator" {
   bad[7] = "%v =l loadl %s!"
   irctv_expect(irc_tv_check_static_dels(hdr, bad, [8]), "TV_UNPROVEN_IMMORTAL")
 }
+
+///|
+test "irc_tv large private slot bloom rejects escaping and malformed mentions" {
+  let code = ["@start"]
+  let mut i = 0
+  while i < 32 {
+    code.push("%slot" + i.to_string() + " =l alloc8 8")
+    i = i + 1
+  }
+  code.push("%v =l add %slot31, 8")
+  code.push("%w =l loadl %slot30")
+  code.push("% =l copy %slot29")
+  code.push("%slot28 =l    ")
+  code.push("ret")
+  let safe = irc_collect_safe_load_info_code("function $f() {", code)
+  let ctx = irc_tv_new_ctx(code, code.length(), 0, safe)
+  assert_eq(ctx.priv.length(), 32)
+  assert_eq(irc_tv_build_cand_bloom(ctx.priv).big.length(), 64)
+  assert_eq(ctx.priv.get("%slot31"), Some(0))
+  assert_eq(ctx.priv.get("%slot30"), Some(8))
+  assert_eq(ctx.priv.get("%slot29"), Some(0))
+  assert_eq(ctx.priv.get("%slot28"), Some(0))
+  assert_eq(ctx.priv.get("%slot3"), Some(8))
+}
+
+///|
+test "irc_tv copy alias boundaries keep only unique long temporaries" {
+  let code = ["@start", "%a =l copy %b", "%c =w copy %b", "%d =l copy 0", "%e =l copy %", "%f =l copy", "ret"]
+  let safe = irc_collect_safe_load_info_code("function $f(l %b) {", code)
+  let aliases = irc_tv_copy_aliases(code, safe)
+  assert_eq(aliases.length(), 1)
+  assert_eq(aliases.get("%a"), Some("%b"))
+}
+
+///|
+test "irc_tv debt free steps track loads only with live slots" {
+  let code = ["@start", "%s =l alloc8 8", "storel %x, %s", "%v =l loadl %s", "ret"]
+  let safe = irc_collect_safe_load_info_code("function $f(l %x) {", code)
+  let ctx = irc_tv_new_ctx(code, code.length(), 0, safe)
+  let st = irc_tv_state_empty()
+  assert_eq(irc_tv_step(ctx, code[3], 3, false, st), 0)
+  assert_eq(ctx.alias.length(), 0)
+  assert_eq(irc_tv_step(ctx, code[2], 2, false, st), 0)
+  assert_eq(st.slots.length(), 1)
+  assert_eq(irc_tv_step(ctx, code[3], 3, false, st), 0)
+  assert_eq(ctx.alias.get("%v"), Some("%x"))
+  assert_eq(irc_tv_step(ctx, "%x =l copy 0", 4, false, st), 0)
+  assert_eq(st.slots.length(), 0)
+}

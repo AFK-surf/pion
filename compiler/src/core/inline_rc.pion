@@ -495,11 +495,11 @@ fn irc_load_op_width(op : String) -> Int {
 }
 
 ///|
-/// If `t` is `%lhs =<w|l|s|d> <rhs>`, returns `Some((lhs, ty_c, rhs))`.
-fn irc_parse_typed_def(t : String) -> Option[(String, Int, String)] {
+/// First space of a typed definition, or -1 if the prefix is invalid.
+fn irc_typed_def_eq_pos(t : String) -> Int {
   let n = t.length()
   if n < 7 || t.code_unit_at(0) != 37 {
-    return None
+    return -1
   }
   let mut eq_pos = -1
   let mut j = 1
@@ -519,6 +519,14 @@ fn irc_parse_typed_def(t : String) -> Option[(String, Int, String)] {
     }
     j = j + 1
   }
+  eq_pos
+}
+
+///|
+/// If `t` is `%lhs =<w|l|s|d> <rhs>`, returns `Some((lhs, ty_c, rhs))`.
+fn irc_parse_typed_def(t : String) -> Option[(String, Int, String)] {
+  let n = t.length()
+  let eq_pos = irc_typed_def_eq_pos(t)
   if eq_pos < 2 {
     return None
   }
@@ -4014,7 +4022,7 @@ fn irc_bloom_test_bit(bf : IrcSlotBloom, bit : Int) -> Bool {
 }
 
 ///|
-fn irc_bloom_build(slots : Map[String, Bool]) -> IrcSlotBloom {
+fn irc_bloom_build[T](slots : Map[String, T]) -> IrcSlotBloom {
   let use_big = slots.length() > 24
   let mask = if use_big { 4095 } else { 255 }
   let bf = IrcSlotBloom::{
@@ -5939,8 +5947,7 @@ struct IrcSpanCleanupResult {
   raw_starts : Array[Int]
   raw_ends : Array[Int]
   code : Array[String]
-  cfg : IrcCfg
-  has_cfg : Bool
+  cfg : Option[IrcCfg]
 }
 
 ///|
@@ -6243,20 +6250,8 @@ fn irc_compact_spans_idxs_in_place(
       bi = bi + 1
     }
   } else {
-    let mut k = 0
-    while k < n {
-      if di < dlen && del_idxs[di] == k {
-        di = di + 1
-      } else {
-        if w != k {
-          raw_starts[w] = raw_starts[k]
-          raw_ends[w] = raw_ends[k]
-          code[w] = code[k]
-        }
-        w = w + 1
-      }
-      k = k + 1
-    }
+    irc_compact_spans_idxs_linear(raw_starts, raw_ends, code, del_idxs)
+    return false
   }
   while code.length() > w {
     let _ = raw_starts.pop()
@@ -6264,6 +6259,49 @@ fn irc_compact_spans_idxs_in_place(
     let _ = code.pop()
   }
   cfg_ok
+}
+
+///|
+fn irc_compact_spans_idxs_linear(
+  raw_starts : Array[Int],
+  raw_ends : Array[Int],
+  code : Array[String],
+  del_idxs : Array[Int],
+) -> Unit {
+  let n = code.length()
+  let dlen = del_idxs.length()
+  let mut di = 0
+  let mut w = 0
+  let mut k = 0
+  while k < n {
+    if di < dlen && del_idxs[di] == k {
+      di = di + 1
+    } else {
+      if w != k {
+        raw_starts[w] = raw_starts[k]
+        raw_ends[w] = raw_ends[k]
+        code[w] = code[k]
+      }
+      w = w + 1
+    }
+    k = k + 1
+  }
+  while code.length() > w {
+    let _ = raw_starts.pop()
+    let _ = raw_ends.pop()
+    let _ = code.pop()
+  }
+}
+
+///|
+fn irc_empty_safe_info() -> IrcSafeInfo {
+  IrcSafeInfo::{
+    def_count: Map::new(),
+    names: irc_empty_lhs_names(),
+    valid_rc_objs: Map::new(),
+    safe_addrs: Map::new(),
+    dp_addr_of: Map::new(),
+  }
 }
 
 ///|
@@ -6280,28 +6318,22 @@ fn irc_cleanup_fn_body_spans(
   let cur_starts = raw_starts
   let cur_ends = raw_ends
   let cur_code = fn_code
-  let mut cur_cfg = irc_empty_cfg()
-  let mut has_cfg = false
-  let mut has_safe = false
-  let mut cur_safe = IrcSafeInfo::{
-    def_count: Map::new(),
-    names: irc_empty_lhs_names(),
-    valid_rc_objs: Map::new(),
-    safe_addrs: Map::new(),
-    dp_addr_of: Map::new(),
-  }
+  let mut cur_cfg_opt : Option[IrcCfg] = None
+  let mut cur_safe_opt : Option[IrcSafeInfo] = None
 
   let (has_inc, has_dec) = irc_scan_has_inc_dec(cur_code)
   let allow_safe_load = (disable_mask & 4) == 0
   if has_inc && has_dec {
     let mut same_del = false
     if irc_has_candidate_pair_code(cur_code) {
-      if allow_safe_load {
-        cur_safe = irc_collect_safe_load_info_code(fn_hdr, cur_code)
+      let cur_safe = if allow_safe_load {
+        irc_collect_safe_load_info_code(fn_hdr, cur_code)
+      } else {
+        irc_empty_safe_info()
       }
-      has_safe = true
-      cur_cfg = irc_build_cfg_code(cur_code)
-      has_cfg = true
+      cur_safe_opt = Some(cur_safe)
+      let cur_cfg = irc_build_cfg_code(cur_code)
+      cur_cfg_opt = Some(cur_cfg)
       let del_same = irc_cancel_same_block_rc_dels(cur_code, disable_mask, cur_safe, cur_cfg)
       if del_same.length() > 0 {
         // Translation validation (`inline_rc_tv.pion`): a rejected mask keeps every line.
@@ -6310,8 +6342,10 @@ fn irc_cleanup_fn_body_spans(
           irc_tv_record(metrics, 0, tv, irc_tv_mask_count(del_same))
         }
         if tv == 0 {
-          has_cfg = irc_compact_spans_mask_in_place(cur_starts, cur_ends, cur_code, del_same, has_cfg, cur_cfg)
-          has_safe = false
+          if !irc_compact_spans_mask_in_place(cur_starts, cur_ends, cur_code, del_same, true, cur_cfg) {
+            cur_cfg_opt = None
+          }
+          cur_safe_opt = None
           same_del = true
         }
       }
@@ -6323,25 +6357,21 @@ fn irc_cleanup_fn_body_spans(
         (true, true)
       }
       if x_has_inc && x_has_dec {
-        if !has_cfg {
-          cur_cfg = irc_build_cfg_code(cur_code)
-          has_cfg = true
+        let cur_cfg = match cur_cfg_opt {
+          Some(cfg) => cfg
+          None => irc_build_cfg_code(cur_code)
         }
+        cur_cfg_opt = Some(cur_cfg)
         if irc_has_xblock_candidate(cur_code, cur_cfg) {
-          if !has_safe {
-            if allow_safe_load {
-              cur_safe = irc_collect_safe_load_info_code(fn_hdr, cur_code)
+          let cur_safe = match cur_safe_opt {
+            Some(safe) => safe
+            None => if allow_safe_load {
+              irc_collect_safe_load_info_code(fn_hdr, cur_code)
             } else {
-              cur_safe = IrcSafeInfo::{
-                def_count: Map::new(),
-                names: irc_empty_lhs_names(),
-                valid_rc_objs: Map::new(),
-                safe_addrs: Map::new(),
-                dp_addr_of: Map::new(),
-              }
+              irc_empty_safe_info()
             }
-            has_safe = true
           }
+          cur_safe_opt = Some(cur_safe)
           let del_x = irc_cancel_xblock_candidates(cur_code, disable_mask, cur_safe, cur_cfg)
           if del_x.length() > 0 {
             let tv = irc_tv_check_pair_dels(cur_code, del_x, disable_mask, cur_safe, cur_cfg)
@@ -6349,8 +6379,10 @@ fn irc_cleanup_fn_body_spans(
               irc_tv_record(metrics, 1, tv, irc_tv_mask_count(del_x))
             }
             if tv == 0 {
-              has_cfg = irc_compact_spans_mask_in_place(cur_starts, cur_ends, cur_code, del_x, has_cfg, cur_cfg)
-              has_safe = false
+              if !irc_compact_spans_mask_in_place(cur_starts, cur_ends, cur_code, del_x, true, cur_cfg) {
+                cur_cfg_opt = None
+              }
+              cur_safe_opt = None
             }
           }
         }
@@ -6364,8 +6396,7 @@ fn irc_cleanup_fn_body_spans(
       raw_starts: cur_starts,
       raw_ends: cur_ends,
       code: cur_code,
-      cfg: cur_cfg,
-      has_cfg: has_cfg,
+      cfg: cur_cfg_opt,
     }
   }
 
@@ -6373,10 +6404,13 @@ fn irc_cleanup_fn_body_spans(
     irc_collect_rc_zero_dels_spans(ssa, cur_starts, cur_ends, cur_code, raw_has_hash)
   } else {
     // Compaction changes both the line indices and the bucket modulus.
-    let info = if has_safe && cur_safe.names.ids.length() > 0 {
-      irc_classify_lhs(cur_code, cur_safe.names)
-    } else {
-      irc_unique_lhs_info(cur_code, fn_hdr)
+    let info = match cur_safe_opt {
+      Some(safe) => if safe.names.ids.length() > 0 {
+        irc_classify_lhs(cur_code, safe.names)
+      } else {
+        irc_unique_lhs_info(cur_code, fn_hdr)
+      }
+      None => irc_unique_lhs_info(cur_code, fn_hdr)
     }
     if info.ends.length() != 0 {
       if !irc_fn_hdr_has_valid_params(fn_hdr) {
@@ -6430,17 +6464,21 @@ fn irc_cleanup_fn_body_spans(
       raw_starts: cur_starts,
       raw_ends: cur_ends,
       code: cur_code,
-      cfg: cur_cfg,
-      has_cfg: has_cfg,
+      cfg: cur_cfg_opt,
     }
   }
-  has_cfg = irc_compact_spans_idxs_in_place(cur_starts, cur_ends, cur_code, del_idxs, has_cfg, cur_cfg)
+  match cur_cfg_opt {
+    Some(cfg) =>
+    if !irc_compact_spans_idxs_in_place(cur_starts, cur_ends, cur_code, del_idxs, true, cfg) {
+      cur_cfg_opt = None
+    }
+    None => irc_compact_spans_idxs_linear(cur_starts, cur_ends, cur_code, del_idxs)
+  }
   IrcSpanCleanupResult::{
     raw_starts: cur_starts,
     raw_ends: cur_ends,
     code: cur_code,
-    cfg: cur_cfg,
-    has_cfg: has_cfg,
+    cfg: cur_cfg_opt,
   }
 }
 
@@ -8158,7 +8196,10 @@ fn irc_release_pass1(
         metrics,
       )
       let cleaned_code = clean.code
-      let cfg = if clean.has_cfg { clean.cfg } else { irc_build_cfg_code(cleaned_code) }
+      let cfg = match clean.cfg {
+        Some(cached) => cached
+        None => irc_build_cfg_code(cleaned_code)
+      }
       let loop_info = irc_compute_hot_loops_code(
         cleaned_code,
         cfg,
