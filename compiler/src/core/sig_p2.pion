@@ -1189,45 +1189,20 @@ fn sig_feff_builtin_method_ret_ty(raw_ty : String, mname : String) -> String {
     if mname == "to_int8" { return "Int8" }
     return sig_feff_int_bitop_ret_ty("UInt64", mname)
   }
-  if ty == "Double" {
+  if ty == "Double" || ty == "Float" {
     if mname == "to_string" { return "String" }
     if mname == "to_int" || mname == "compare" { return "Int" }
-    if mname == "to_int64" || mname == "to_bits" || mname == "reinterpret_as_int64" { return "Int64" }
-    if mname == "reinterpret_as_uint64" { return "UInt64" }
-    if mname == "to_float" { return "Float" }
-    if mname == "to_int8" { return "Int8" }
-    if mname == "is_nan" || mname == "is_inf" || mname == "is_finite" { return "Bool" }
-    if mname == "abs" ||
-      mname == "floor" ||
-      mname == "ceil" ||
-      mname == "round" ||
-      mname == "trunc" ||
-      mname == "sqrt" ||
-      mname == "cbrt" ||
-      mname == "exp" ||
-      mname == "ln" ||
-      mname == "sin" ||
-      mname == "cos" ||
-      mname == "tan" ||
-      mname == "asin" ||
-      mname == "acos" ||
-      mname == "atan" ||
-      mname == "pow" ||
-      mname == "atan2" ||
-      mname == "min" ||
-      mname == "max" ||
-      mname == "clamp" {
-      return "Double"
-    }
-    return ""
-  }
-  if ty == "Float" {
-    if mname == "to_string" { return "String" }
-    if mname == "to_double" { return "Double" }
-    if mname == "to_int" || mname == "to_bits" || mname == "reinterpret_as_int" || mname == "compare" { return "Int" }
     if mname == "to_int64" { return "Int64" }
     if mname == "to_int8" { return "Int8" }
-    if mname == "reinterpret_as_uint" { return "UInt" }
+    if ty == "Double" {
+      if mname == "to_bits" || mname == "reinterpret_as_int64" { return "Int64" }
+      if mname == "reinterpret_as_uint64" { return "UInt64" }
+      if mname == "to_float" { return "Float" }
+    } else {
+      if mname == "to_double" { return "Double" }
+      if mname == "to_bits" || mname == "reinterpret_as_int" { return "Int" }
+      if mname == "reinterpret_as_uint" { return "UInt" }
+    }
     if mname == "is_nan" || mname == "is_inf" || mname == "is_finite" { return "Bool" }
     if mname == "abs" ||
       mname == "floor" ||
@@ -1249,7 +1224,7 @@ fn sig_feff_builtin_method_ret_ty(raw_ty : String, mname : String) -> String {
       mname == "min" ||
       mname == "max" ||
       mname == "clamp" {
-      return "Float"
+      return ty
     }
     return ""
   }
@@ -1727,6 +1702,27 @@ fn sig_feff_scan_expr(
 }
 
 ///|
+fn sig_feff_scan_assignment(lhs : Expr, rhs : Expr, tparams : Array[String], acc : SigFeffAcc) -> Unit {
+  match lhs {
+    EIdent(_, _) => ()
+    EField(_, fname, _) => {
+      acc.written_fields.set(fname, true)
+      if sig_feff_place_has_index(lhs) {
+        acc.mutates_any_array = true
+      }
+    }
+    EIndex(_, _, _) => acc.mutates_any_array = true
+    _ => {
+      acc.writes_any = true
+      acc.mutates_any_array = true
+      return
+    }
+  }
+  sig_feff_scan_expr(lhs, tparams, acc)
+  sig_feff_scan_expr(rhs, tparams, acc)
+}
+
+///|
 fn sig_feff_scan_stmt(
   s : Stmt,
   tparams : Array[String],
@@ -1761,23 +1757,7 @@ fn sig_feff_scan_stmt(
       }
     }
     SAssign(lhs, rhs, _) => {
-      match lhs {
-        EIdent(_, _) => ()
-        EField(_, fname, _) => {
-          acc.written_fields.set(fname, true)
-          if sig_feff_place_has_index(lhs) {
-            acc.mutates_any_array = true
-          }
-        }
-        EIndex(_, _, _) => acc.mutates_any_array = true
-        _ => {
-          acc.writes_any = true
-          acc.mutates_any_array = true
-          return
-        }
-      }
-      sig_feff_scan_expr(lhs, tparams, acc)
-      sig_feff_scan_expr(rhs, tparams, acc)
+      sig_feff_scan_assignment(lhs, rhs, tparams, acc)
     }
     SCompoundAssign(_, lhs, rhs, _) => {
       if !sig_feff_is_known_prim_ty(sig_feff_infer_expr_ty(lhs, acc.local_tys, tparams)) ||
@@ -1786,23 +1766,7 @@ fn sig_feff_scan_stmt(
         acc.mutates_any_array = true
         return
       }
-      match lhs {
-        EIdent(_, _) => ()
-        EField(_, fname, _) => {
-          acc.written_fields.set(fname, true)
-          if sig_feff_place_has_index(lhs) {
-            acc.mutates_any_array = true
-          }
-        }
-        EIndex(_, _, _) => acc.mutates_any_array = true
-        _ => {
-          acc.writes_any = true
-          acc.mutates_any_array = true
-          return
-        }
-      }
-      sig_feff_scan_expr(lhs, tparams, acc)
-      sig_feff_scan_expr(rhs, tparams, acc)
+      sig_feff_scan_assignment(lhs, rhs, tparams, acc)
     }
     SGuard(cond, else_body, _) => {
       sig_feff_scan_expr(cond, tparams, acc)
@@ -6186,59 +6150,8 @@ fn stub_write_stmts_loc(sb : StringBuilder, loc : StubLocCtx, stmts : Array[Stmt
   while i < stmts.length() {
     sb.write_string("  ")
     match stmts[i] {
-      SLet(name, is_mut, ty, init, _) => {
-        sb.write_string("let ")
-        if is_mut {
-          sb.write_string("mut ")
-        }
-        sb.write_string(name)
-        match ty {
-          TyMissing(_) => ()
-          _ => {
-            sb.write_string(" : ")
-            sb.write_string(type_expr_to_string(ty))
-          }
-        }
-        sb.write_string(" = ")
-        stub_write_expr_loc(sb, loc, init)
-      }
-      SLetTuple(names, ty, init, _) => {
-        sb.write_string("let (")
-        let mut ni = 0
-        while ni < names.length() {
-          if ni > 0 {
-            sb.write_string(", ")
-          }
-          sb.write_string(names[ni])
-          ni = ni + 1
-        }
-        sb.write_string(")")
-        match ty {
-          TyMissing(_) => ()
-          _ => {
-            sb.write_string(" : ")
-            sb.write_string(type_expr_to_string(ty))
-          }
-        }
-        sb.write_string(" = ")
-        stub_write_expr_loc(sb, loc, init)
-      }
-      SAssign(lhs, rhs, _) => {
-        stub_write_expr_loc(sb, loc, lhs)
-        sb.write_string(" = ")
-        stub_write_expr_loc(sb, loc, rhs)
-      }
-      SCompoundAssign(op, lhs, rhs, sp) => {
-        if loc.verify && stub_verify_arith_needs_loc(op, rhs) {
-          stub_write_loc(sb, loc, sp)
-        }
-        stub_write_expr_loc(sb, loc, lhs)
-        sb.write_string(" ")
-        sb.write_string(op)
-        sb.write_string("= ")
-        stub_write_expr_loc(sb, loc, rhs)
-      }
-      SExpr(e, _) => stub_write_expr_loc(sb, loc, e)
+      SLet(_, _, _, _, _) | SLetTuple(_, _, _, _) | SAssign(_, _, _) |
+      SCompoundAssign(_, _, _, _) | SExpr(_, _) => stub_write_stmt_inline_loc(sb, loc, stmts[i])
       SGuard(cond, body, _) => {
         sb.write_string("guard ")
         stub_write_expr_loc(sb, loc, cond)

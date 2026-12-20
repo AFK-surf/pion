@@ -140,6 +140,51 @@ def _fn_at(spans: list, pos: int) -> str:
     return ""
 
 
+# Only the owning mutator can keep the map and its insertion-order index in sync.
+INDEXED_TABLES = {
+    "eq_tparams": "eq_keys",
+    "verify_eq_tparams": "verify_eq_keys",
+    "op_tparams": "op_keys",
+    "map_key_obligations": "map_key_ob_keys",
+    "eq_trait_obligations": "eq_trait_ob_keys",
+}
+INDEX_WRITES = re.compile(
+    r"\.\s*(?:(?P<table>" + "|".join(INDEXED_TABLES) + r")\s*\.\s*set"
+    r"|(?P<keys>" + "|".join(INDEXED_TABLES.values()) + r")\s*\.\s*push)\s*\("
+)
+
+
+def check_index_writes(fname: str, text: str) -> list:
+    if fname.endswith("_test.pion") or not INDEX_WRITES.search(text):
+        return []
+    code = _pion_code_only(text)
+    spans = _fn_spans(code)
+    errors = []
+    for m in INDEX_WRITES.finditer(code):
+        table = m["table"] or next(t for t, k in INDEXED_TABLES.items() if k == m["keys"])
+        owner = table + "_add"
+        if fname != "types.pion" or _fn_at(spans, m.start()) != owner:
+            line = code.count("\n", 0, m.start()) + 1
+            errors.append(f"[indexed-write] compiler/src/core/{fname}:{line}: use {owner}")
+    return errors
+
+
+def index_writes_self_test() -> list:
+    errors = []
+    for table, keys in INDEXED_TABLES.items():
+        body = f"tc.{table}.set(k, v)\n  tc.{keys}\n    .push(k)"
+        good = f"fn {table}_add() {{ {body} }}\n"
+        bad = f"fn other() {{ {body} }}\n"
+        if check_index_writes("types.pion", good) or check_index_writes("types_test.pion", bad):
+            errors.append(f"indexed writes: rejected owner or test for {table}")
+        if check_index_writes("other.pion", f'// tc.{table}.set(k,v)\n"tc.{keys}.push(k)"'):
+            errors.append(f"indexed writes: flagged comment or literal for {table}")
+        for fname, text in [("types.pion", good + bad), ("other.pion", good)]:
+            if len(check_index_writes(fname, text)) != 2:
+                errors.append(f"indexed writes: missed direct write for {table} in {fname}")
+    return errors
+
+
 def _inside_tc_wrapper(code: str, pos: int) -> bool:
     """Whether `pos` lies in a closure passed directly to one of
     CLI_TC_WRAPPERS: the innermost enclosing `fn(...) {` closure (blocks such
@@ -1011,6 +1056,8 @@ def check_repo(repo_root: str, out_dir: str = "") -> list[str]:
                         directory, glob = pattern.split("/")
                         if dirpath == os.path.join(comp_dir, directory) and fnmatchcase(fname, glob):
                             hotspot_loc[pattern] += len(lines)
+                if dirpath == os.path.join(comp_dir, "core"):
+                    errors.extend(check_index_writes(fname, "".join(lines)))
                 cur_fn = "<top>"
                 for idx, line in enumerate(lines, start=1):
                     m = FN_DECL_RE.match(line)
@@ -1615,12 +1662,12 @@ def run_self_test() -> int:
         os.remove(qbe_postopt_f)
         os.remove(qbe_other_f)
 
-    seam_errs = cli_seams_self_test() + cas_class_self_test() + tmp_names_self_test() + pionc_build_self_test() + size_rows_self_test() + trap_exec_self_test() + sh_func_env_leak_self_test() + rc_stubs_self_test() + rc_stubs_x64_self_test()
+    seam_errs = index_writes_self_test() + cli_seams_self_test() + cas_class_self_test() + tmp_names_self_test() + pionc_build_self_test() + size_rows_self_test() + trap_exec_self_test() + sh_func_env_leak_self_test() + rc_stubs_self_test() + rc_stubs_x64_self_test()
     if seam_errs:
         for e in seam_errs:
             print("FAIL self-test: " + e, file=sys.stderr)
         return 1
-    print("[PASS] check-invariants.sh --self-test (clean + 4 hotspot LOC boundaries + 13 violation gates + cli seams: 14 violations, 7 accepted forms + cas class: 12 violations + tmp names: 5 violations + pionc build: 4 violations + size rows: 7 violations + trap exec: 5 violations + sh func env leak: 22 violations + rc stubs: 7 violations + rc stubs x64: 12 violations)")
+    print("[PASS] check-invariants.sh --self-test (clean + 5 indexed tables + 4 hotspot LOC boundaries + 13 violation gates + cli seams: 14 violations, 7 accepted forms + cas class: 12 violations + tmp names: 5 violations + pionc build: 4 violations + size rows: 7 violations + trap exec: 5 violations + sh func env leak: 22 violations + rc stubs: 7 violations + rc stubs x64: 12 violations)")
     return 0
 
 

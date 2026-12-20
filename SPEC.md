@@ -38,6 +38,7 @@ This spec is the **single source of truth** shared by `runtime/`, `vendor/qbe/`,
      `extract-lean`) automatically disable PIR type-table recording for zero overhead.
    - **Monomorphization limits** (native and Wasm32): each package or per-file code generator admits up to 4,096 distinct specializations and 65,536 type argument nodes in total, excluding the optional canonicalization checks.
      Repeated requests for the same symbol count once per queue, including across successive drains for tests and benchmarks.
+     Weak specializations skipped because an eligible upstream package already emitted them consume neither specialization nor type argument node budget in the consuming package.
      The member checks of `PION_VERIFY_MONO_CANON=1` emit nothing that ships and spend none of these limits, so the check reaches every member of every class.
      They have a limit of their own, 100,000 checks per code generator, past which the build fails with `E_MONO_LIMIT` rather than pass unchecked.
      Native builds, tests and benchmarks that link several units (the packages of a workspace, the files of one package, a test or benchmarked package and its dependencies) also check the units of each binary against each other under `PION_VERIFY_MONO_CANON=1`, since a linker keeps one copy of a weak symbol by name and never compares ABIs.
