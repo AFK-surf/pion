@@ -2531,6 +2531,39 @@ fi
 cmp "$TMP_DIR/fmt_j1.json" "$TMP_DIR/fmt_j4.json"
 "$PIONC" fmt --jobs 4 "$FMT_DIR"
 "$PIONC" fmt --check --json --jobs 4 "$FMT_DIR" > "$TMP_DIR/fmt_clean.json"
+
+# Keep a clean CRLF checkout byte-identical, including under parallel checks.
+EOL_DIR="$TMP_DIR/fmt_eol"
+mkdir -p "$EOL_DIR"
+printf 'fn f() -> Int {\r\n  1\r\n}\r\n' > "$TMP_DIR/expected_crlf"
+printf 'fn f() -> Int {\n  1\n}\n' > "$TMP_DIR/expected_lf"
+for k in 1 2 3 4; do
+  cp "$TMP_DIR/expected_crlf" "$EOL_DIR/$k.pion"
+done
+for jobs in 1 4; do
+  "$PIONC" fmt --check --json --jobs "$jobs" "$EOL_DIR" > "$TMP_DIR/eol.json"
+  python3 -c 'import json, sys; assert json.load(sys.stdin)["ok"] is True' < "$TMP_DIR/eol.json"
+done
+"$PIONC" fmt "$EOL_DIR"
+for k in 1 2 3 4; do
+  cmp "$TMP_DIR/expected_crlf" "$EOL_DIR/$k.pion"
+done
+
+printf 'fn f() -> Int {\r\n1  \r\n}\r\n' > "$EOL_DIR/crlf.pion"
+printf 'fn f() -> Int {\r\n  1\n}\r\n' > "$EOL_DIR/lf.pion"
+for ending in crlf lf; do
+  file="$EOL_DIR/$ending.pion"
+  rc=0
+  "$PIONC" fmt --check "$file" || rc=$?
+  if [ "$rc" -ne 1 ]; then
+    echo "FAIL: fmt --check $file expected exit 1, got $rc" >&2
+    exit 1
+  fi
+  "$PIONC" fmt "$file"
+  cmp "$TMP_DIR/expected_$ending" "$file"
+  "$PIONC" fmt --check "$file"
+done
+
 python3 - "$TMP_DIR" "$FMT_DIR" "$PIONC" <<'PYEOF'
 import json, os, subprocess, sys
 td, fd, pionc = sys.argv[1:4]
