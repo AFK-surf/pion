@@ -4840,6 +4840,10 @@ each has `*_test.pion` tests and is `pionc fmt --check` clean.
     negative size `Err`). `sync(w, f)` (`fsync` / `FlushFileBuffers`). `file_metadata(w, f) -> Result[Metadata, IoError]` (`fstat` / `GetFileInformationByHandle`). `close(w, f) -> Result[Unit, IoError]` is idempotent across copies (`is_closed(f) -> Bool`);
     every other call on a closed `File` is `Err`. POSIX `close` is never retried after `EINTR` (the descriptor is already released);
     Windows first drops this handle's lock (`UnlockFileEx`) because the OS may release the locks of a closed handle lazily.
+  - `sync_full(w, f) -> Result[Unit, IoError]` requests a device-cache flush with `fcntl(F_FULLFSYNC)` on macOS and iOS.
+    On `ENOTSUP`, `EINVAL`, `ENODEV` or `ENOTTY` it falls back to `fsync`; other errors are propagated.
+    Other POSIX platforms use `fsync` and Windows uses `FlushFileBuffers`, as in `sync`.
+    POSIX calls retry `EINTR`, and a closed file returns `InvalidInput`.
   - `file_set_permissions(w, f : File, mode : Int) -> Result[Unit, IoError]` sets `mode & 0o7777` with POSIX `fchmod` on the handle.
     Windows leaves attributes unchanged.
     Both return `InvalidInput` for a closed handle.
@@ -5140,6 +5144,24 @@ each has `*_test.pion` tests and is `pionc fmt --check` clean.
     A process's own record locks never count as conflicts, so querying when only that process holds a lock returns `Unlocked`.
     On Windows, both functions return `Unsupported` for open handles.
     Closed handles return `InvalidInput` on all platforms.
+  - Byte-range locks use an absolute `offset : Int64` and `len : Int64` measured in bytes.
+    A positive length selects `[offset, offset + len)`, a negative length selects `[offset + len, offset)`, and zero selects from `offset` through EOF, including future growth.
+    Ranges may start beyond EOF and leave the file size and cursor alone.
+    A negative offset, an included byte outside the nonnegative `Int64` range, or a closed file returns `InvalidInput`.
+    `lock_range(w, f, offset, len)` and `lock_range_shared(w, f, offset, len)` return `Result[Unit, IoError]` and wait for exclusive or shared access, respectively.
+    `try_lock_range(w, f, offset, len)` and `try_lock_range_shared(w, f, offset, len)` return `Result[Bool, IoError]` with `Ok(true)` on acquisition and `Ok(false)` on contention.
+    POSIX uses advisory process-owned record locks (`fcntl(F_SETLKW)` for blocking, `F_SETLK` for nonblocking, retrying `EINTR` and treating `EACCES` / `EAGAIN` as contention on nonblocking acquisition).
+    On POSIX, a shared lock requires read access and an exclusive lock requires write access.
+    Closing **any** descriptor for the same inode in that process or exiting releases all of its record locks on that inode, including ones acquired through other descriptors.
+    A database using these locks must coordinate access and descriptor lifetime per inode, for example with a process-wide handle pool keyed by inode.
+    Windows uses `LockFileEx` with synchronous handles and `LOCKFILE_FAIL_IMMEDIATELY` for nonblocking requests.
+    Windows enforces byte-range locks on ordinary I/O through other handles, and handle closure releases that handle's locks, potentially lazily.
+    `unlock_range(w, f, offset, len) -> Result[Unit, IoError]` releases the process's record locks within a range on POSIX (`F_SETLK` with `F_UNLCK`).
+    On Windows `UnlockFileEx` requires the same normalized range and handle as the acquisition.
+    `unlock(w, f)` pairs with the `lock` and `lock_whole` families; use `unlock_range` with byte-range locks.
+    `lock_owner_range(w, f, offset, len, shared : Bool) -> Result[LockOwner, IoError]` queries a conflict with a hypothetical shared or exclusive lock without acquiring one (`F_GETLK` on POSIX, `Unsupported` on Windows).
+    It follows the same read-only and PID rules as `lock_owner`.
+    The range operations use the native locks that SQLite's default POSIX and Win32 VFS use for rollback-journal locking, including the pending and reserved bytes at `0x40000000` and `0x40000001`.
   - Error kinds (asserted by kind, never by text, in `std/fs/fs_test.pion` on macOS, Linux and Windows): `NotFound` — a missing path or parent for every path-taking API (`open*`, `create`, `stat`, `lstat`, `remove_*`, `read_dir`, `copy_file` source or destination directory, `create_temp*` directory, the walk root, `rename_exchange` sides, `set_permissions`, `read_link`, `read_file`, the directory of `write_file` / `write_atomic` / `atomic_create`, either side of `copy_all` / `move_path`;
     `try_exists` answers `Ok(false)` and `create_dir_all` creates);
     `AlreadyExists` — `create_new` (and `create_temp*` after 10,000 collisions) when anything exists there, `rename_noreplace` when another entry is at its target, `symlink` onto an existing name (Windows answers `ERROR_ACCESS_DENIED` onto a directory;
