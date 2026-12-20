@@ -244,6 +244,9 @@ while [ $# -gt 0 ]; do
 done
 
 now_ms() {
+  # GNU date on Linux. Keep the Python fallback for other date utilities.
+  _ms=$(date +%s%3N 2>/dev/null || true)
+  case "$_ms" in ''|*[!0-9]*) ;; *) echo "$_ms"; return ;; esac
   python3 -c 'import time; print(int(time.time()*1000))'
 }
 T_GATE_START="$(now_ms)"
@@ -457,21 +460,15 @@ if [ "$BENCH_RC" -ne 0 ]; then
 fi
 echo "[3/6] duration: $(($(now_ms) - _T3_START))ms"
 
-# One ASan/TSan build of the runtime + ASan+UBSan QBE for all E2E suites (see scripts/san-rt.sh),
-# while `as` is still reachable. In --bootstrap-only mode, overlap it with Stage 0/3/4!
-if [ "$MODE" = "bootstrap" ]; then
-  bg_start "$TMP_DIR/san_rt.log" env ROOT_DIR="$ROOT_DIR" OUT_DIR="$OUT_DIR" CC="$CC" PION_REQUIRE_SANITIZERS="${PION_REQUIRE_SANITIZERS:-0}" \
-    sh -euc '. "$ROOT_DIR/scripts/san-rt-env.sh"'
-  SAN_BG_PID="$BG_PID"
-else
-  . "$ROOT_DIR/scripts/san-rt-env.sh"
-  if [ -n "${PION_QBE_SAN:-}" ] && [ -x "$PION_QBE_SAN" ]; then
-    _tq0="$(now_ms)"
-    ASAN_OPTIONS="detect_leaks=0:halt_on_error=1:${PION_ASAN_FAST_OPTS}" "$PION_QBE_SAN" -h >/dev/null 2>&1 || true
-    _tq1="$(now_ms)"
-    echo "qbe-san probe (cc=$(cat "${PION_QBE_SAN}.cc" 2>/dev/null || echo unknown)): $((_tq1 - _tq0))ms"
-  fi
-fi
+# Build sanitizers with the real assembler while the seed bootstraps.
+# Record only this build's successful probes: an unsupported sanitizer
+# can leave an old archive in out/ from a previous run.
+bg_start "$TMP_DIR/san_rt.log" env ROOT_DIR="$ROOT_DIR" OUT_DIR="$OUT_DIR" CC="$CC" PION_REQUIRE_SANITIZERS="${PION_REQUIRE_SANITIZERS:-0}" \
+  sh -euc '
+    . "$ROOT_DIR/scripts/san-rt-env.sh"
+    printf "%s\n" "${PION_ASAN_RT_LIB:-}" "${PION_TSAN_RT_LIB:-}" "${PION_QBE_SAN:-}" > "$1"
+  ' san_rt "$TMP_DIR/san.paths"
+SAN_BG_PID="$BG_PID"
 
 # The KV load client is plain C: build it while `as` is still reachable.
 "$CC" -O2 -pthread -o "$OUT_DIR/bench_load" "$ROOT_DIR/examples/http_kv_service/bench_load.c"
@@ -693,6 +690,22 @@ cp "$TMP_DIR/pionc_linux_s4" "$OUT_DIR/pionc_linux"
 PIONC="$OUT_DIR/pionc_linux"
 # What the Lean gate builds on, extracted for real, against tests/lean/inputs.lock.
 sh "$ROOT_DIR/scripts/lean-lock.sh" "$PIONC" --check
+build_join "$SAN_BG_PID" "$TMP_DIR/san_rt.log" SAN_BG_PID
+unset PION_ASAN_RT_LIB PION_RT_ASAN_LIB PION_TSAN_RT_LIB PION_QBE_SAN_DIR PION_QBE_SAN
+{
+  IFS= read -r _asan
+  IFS= read -r _tsan
+  IFS= read -r _qbe
+} < "$TMP_DIR/san.paths"
+if [ -n "$_asan" ]; then export PION_ASAN_RT_LIB="$_asan" PION_RT_ASAN_LIB="$_asan"; fi
+if [ -n "$_tsan" ]; then export PION_TSAN_RT_LIB="$_tsan"; fi
+if [ -n "$_qbe" ]; then
+  export PION_QBE_SAN="$_qbe" PION_QBE_SAN_DIR="${_qbe%/*}"
+  _tq0="$(now_ms)"
+  ASAN_OPTIONS="detect_leaks=0:halt_on_error=1:${PION_ASAN_FAST_OPTS}" "$PION_QBE_SAN" -h >/dev/null 2>&1 || true
+  _tq1="$(now_ms)"
+  echo "qbe-san probe (cc=$(cat "${PION_QBE_SAN}.cc" 2>/dev/null || echo unknown)): $((_tq1 - _tq0))ms"
+fi
 if [ "$MODE" = "full" ]; then
   # Wave K1-A (p98) is the longest E2E suite (two >65,279-section COFF big-obj
   # assemblies when mingw-w64 is installed). It is independent of everything below
@@ -782,21 +795,6 @@ if [ "$FIXED_CHK" != '{"ok":true,"unformatted":[]}' ]; then
 fi
 
 if [ "$MODE" = "bootstrap" ]; then
-  if [ -n "$SAN_BG_PID" ]; then
-    if bg_join "$SAN_BG_PID" "$TMP_DIR/san_rt.log"; then
-      SAN_BG_PID=""
-    else
-      SAN_BG_PID=""
-      echo "FAIL: sanitizer runtime / QBE prebuild" >&2
-      exit 1
-    fi
-  fi
-  if [ -x "$OUT_DIR/qbe-san/qbe" ]; then
-    _tq0="$(now_ms)"
-    ASAN_OPTIONS="detect_leaks=0:halt_on_error=1:${PION_ASAN_FAST_OPTS}" "$OUT_DIR/qbe-san/qbe" -h >/dev/null 2>&1 || true
-    _tq1="$(now_ms)"
-    echo "qbe-san probe (cc=$(cat "$OUT_DIR/qbe-san/qbe.cc" 2>/dev/null || echo unknown)): $((_tq1 - _tq0))ms"
-  fi
   if [ -n "$K1X_PID" ]; then
     if bg_join "$K1X_PID" "$TMP_DIR/k1x.log"; then
       K1X_PID=""
@@ -883,7 +881,7 @@ cat >> "$E2E_CMDS" <<'E2E'
 # CAS keys follow the semantic compiler identity: same sources built by other host toolchains HIT every front key, another compiler / QBE / runtime misses exactly its keys.
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/cas_semantic_fp/run_e2e.sh" "$PIONC"  # shard 1
 # PR-3: multi-package workspace topological parallel build (Contract A parity & Contract B FIFO race / SIGKILL barrier).
-PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/ws_parallel_build/run_e2e.sh" "$PIONC"  # shard 0
+PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/ws_parallel_build/run_e2e.sh" "$PIONC"  # shard 1
 PION_SHARD=1/4 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p144_unit_chunk_action_cache/run_e2e.sh" "$PIONC"  # shard 1
 PION_P116_ALL=1 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p116_qbe_compile_speed_parity/run_e2e.sh" "$PIONC"  # shard 0
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p_reach_affected_tests/run_e2e.sh" "$PIONC"  # shard 1
@@ -907,7 +905,7 @@ fi
 cat >> "$E2E_CMDS" <<'E2E'
 # fsum/hstat/osha: package signature summary CAS (fsum:<key>, .sigh per unit), stat-fingerprint source hash cache and object hash sidecars (cold -> MISS -> HIT, body edit HIT, signature edit MISS, truncated / tampered summaries, same-size same-mtime rewrite, stale sidecars; every incremental binary == cold).
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/fsum_stat_cache/run_e2e.sh" "$PIONC"  # shard 1
-PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p71a_staticlib_android/run_e2e.sh" "$PIONC"  # shard 0
+PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p71a_staticlib_android/run_e2e.sh" "$PIONC"  # shard 1
 PION_SHARD=3/4 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p144_unit_chunk_action_cache/run_e2e.sh" "$PIONC"  # shard 1
 PATH="$ORIG_PATH" PION_SETUP_TEST_ONLY="$PION_SETUP_E2E_ONLY" PION_SETUP_TEST_SKIP="$PION_SETUP_E2E_SKIP" PION_TEST_REAL_PIONC="$PIONC" sh "$ROOT_DIR/scripts/test-setup-pion-ci.sh"  # shard 1
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p124_arm64_win/run_e2e.sh" "$PIONC"  # shard 1
