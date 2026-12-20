@@ -322,12 +322,12 @@ bg_task test_rt "test_rt (runtime unit + MT + TCP loopback)" sh -euc '
 ' test_rt "$CC" "$RT_DIR" "$OUT_DIR" "$TMP_DIR"
 
 echo "=== [3/5] Native Windows ${WIN_ARCH} pionc Bootstrap from bootstrap/pionc-seed.ssa.gz ==="
-T_B0="$(now_ms)"
+gate_clock; T_B0=$GATE_MS
 # Direct PE/COFF .obj from QBE for both arm64_win and amd64_win (bypasses external assembler).
 "$OUT_DIR/qbe.exe" -t "$WIN_QBE_T" --obj -o "$TMP_DIR/pionc_win.o" "$SEED_SSA"
-T_BQ="$(now_ms)"
+gate_clock; T_BQ=$GATE_MS
 "$CC" "$TMP_DIR/pionc_win.o" "$OUT_DIR/libpionrt_simd.a" "$OUT_DIR/libpionrt_cli.a" -lm -lws2_32 -Wl,--stack,16777216 -o "$OUT_DIR/pionc_win.exe"
-T_B1="$(now_ms)"
+gate_clock; T_B1=$GATE_MS
 PIONC_SIZE="$(wc -c < "$OUT_DIR/pionc_win.exe" | tr -d ' ')"
 echo "Native Windows ${WIN_ARCH} pionc_win.exe: qbe=$((T_BQ - T_B0))ms, assemble+link=$((T_B1 - T_BQ))ms, size=${PIONC_SIZE} bytes"
 "$OUT_DIR/pionc_win.exe" --version
@@ -344,13 +344,13 @@ echo "=== [3.5/5] Windows single-file smoke (check) before Stage 3 ==="
 echo
 
 echo "=== [4/5] Windows Native Self-Hosting Fixed-Point (Stage 3 == Stage 4) ==="
-T_S3_0="$(now_ms)"
+gate_clock; T_S3_0=$GATE_MS
 (cd "$ROOT_DIR" && PION_RT_LIB="$OUT_DIR/libpionrt_cli.a" PION_CACHE_DIR="$TMP_DIR/cas_win_s3" "$OUT_DIR/pionc_win.exe" build \
   --emit-ssa "$TMP_DIR/win_stage3.ssa" \
   -o "$TMP_DIR/pionc_win_s3.exe" \
   compiler/src/core \
   compiler/src/cli)
-T_S3_1="$(now_ms)"
+gate_clock; T_S3_1=$GATE_MS
 S3_SIZE="$(wc -c < "$TMP_DIR/pionc_win_s3.exe" | tr -d ' ')"
 seg_mark "[4/5] Stage 3"
 echo "Windows ${WIN_ARCH} native self-host Stage 3: build=$((T_S3_1 - T_S3_0))ms, binary=${S3_SIZE} bytes"
@@ -391,13 +391,13 @@ fi
 
 # Stage 4 runs with PION_TARGET unset to prove pionc_win_s3 auto-detects Windows -> amd64_win / arm64_win!
 unset PION_TARGET || true
-T_S4_0="$(now_ms)"
+gate_clock; T_S4_0=$GATE_MS
 (cd "$ROOT_DIR" && PION_RT_LIB="$OUT_DIR/libpionrt_cli.a" PION_CACHE_DIR="$TMP_DIR/cas_win_s4" "$TMP_DIR/pionc_win_s3.exe" build \
   --emit-ssa "$TMP_DIR/win_stage4.ssa" \
   -o "$TMP_DIR/pionc_win_s4.exe" \
   compiler/src/core \
   compiler/src/cli)
-T_S4_1="$(now_ms)"
+gate_clock; T_S4_1=$GATE_MS
 S4_SIZE="$(wc -c < "$TMP_DIR/pionc_win_s4.exe" | tr -d ' ')"
 echo "Windows ${WIN_ARCH} native self-host Stage 4: build=$((T_S4_1 - T_S4_0))ms, binary=${S4_SIZE} bytes"
 
@@ -493,7 +493,8 @@ if [ "$MODE" = "bootstrap" ]; then
 
   echo "[PASS] Windows ${WIN_ARCH} (${WIN_QBE_T}) Stage ${FP_A} == Stage ${FP_B} ASM BIT-FOR-BIT IDENTICAL"
   echo "ALL WINDOWS ${WIN_ARCH} (${WIN_QBE_T}) BOOTSTRAP GATES PASSED!"
-  GATE_ELAPSED_S=$(( ($(now_ms) - T_GATE_START) / 1000 ))
+  gate_clock
+  GATE_ELAPSED_S=$(( (GATE_MS - T_GATE_START) / 1000 ))
   echo "test-windows.sh --bootstrap-only duration: ${GATE_ELAPSED_S}s"
   if [ "$GATE_ELAPSED_S" -gt 60 ]; then
     if [ "${GITHUB_ACTIONS:-}" = "true" ]; then
@@ -673,7 +674,7 @@ fi
 if command -v python3 >/dev/null 2>&1; then
   # Shards 2/4 and 3/4 are POSIX-only (IS_WIN=0). Launch both Windows shards
   # (1/4 normal priority, 0/4 low priority) in Wave 1 so shard 0/4 does not wait
-  # behind the ~55 s foreground std unit tests and tail past bg_task_join_all.
+  # behind the ~55 s std unit tests and tail past bg_task_join_all.
   bg_task p144_1 "tests/e2e/p144_unit_chunk_action_cache/run_e2e.sh [1/4]" env PION_SHARD=1/4 sh "$ROOT_DIR/tests/e2e/p144_unit_chunk_action_cache/run_e2e.sh" "$PIONC"
   bg_task_low p144_0 "tests/e2e/p144_unit_chunk_action_cache/run_e2e.sh [0/4]" env PION_SHARD=0/4 sh "$ROOT_DIR/tests/e2e/p144_unit_chunk_action_cache/run_e2e.sh" "$PIONC"
 fi
@@ -719,39 +720,11 @@ bg_task dial_unit "std/dial unit tests" sh -euc '
   printf "%s" "$J" | grep -q "\"ok\":true"
   printf "%s" "$J" | grep -q "\"failed\":0"
 ' sh "$PIONC" "$ROOT_DIR"
-# Share the test worker pool across roots, keeping the CLI order in the report.
-run_std_units() {
-  _unit_roots=
-  for TPKG in examples/text_stats $STD_UNIT; do
-    set -- "$@" "$ROOT_DIR/$TPKG"
-    _unit_roots="$_unit_roots $TPKG"
-  done
-  _unit_rc=0
-  # Omit --events here so pionc overlaps building and running across the 12 roots.
-  printf 'Starting unit tests:%s\n' "$_unit_roots" >&2
-  PKG_JSON=$("$PIONC" test --json "$@") || _unit_rc=$?
-  printf 'pionc_win test --json%s -> %s\n' "$_unit_roots" "$PKG_JSON"
-  [ "$_unit_rc" -eq 0 ] || return "$_unit_rc"
-  printf '%s' "$PKG_JSON" | python3 -c '
-import json, sys
-from itertools import groupby
-
-report = json.load(sys.stdin.buffer)
-expected = [root.rsplit("/", 1)[-1] for root in sys.argv[1].split()]
-tests = report["tests"]
-if (report["ok"] is not True or type(tests) is not list
-        or any(type(report[k]) is not int for k in ("failed", "passed", "total"))
-        or report["failed"] != 0 or report["passed"] != len(tests) or report["total"] != len(tests)
-        or any(t["ok"] is not True or not isinstance(t["name"], str) for t in tests)):
-    sys.exit("FAIL: inconsistent or failed unit tests")
-groups = [pkg for pkg, _ in groupby(t["pkg"] for t in tests)]
-if report["packages"] != expected or groups != expected:
-    sys.exit("FAIL: unexpected unit test packages or order")
-' "$_unit_roots"
-}
-run_std_units
-
-seg_mark "[5/5] std unit tests"
+# The unit tests share the gate CAS, as do the other std workers. Nothing
+# below consumes their output. Keep the junction and git fixtures in the
+# foreground and let the registry collect the unit report and exit status.
+bg_task std_unit "std unit tests" sh "$ROOT_DIR/scripts/test-windows-std.sh" "$PIONC" "$ROOT_DIR" "$STD_UNIT"
+seg_mark "[5/5] start std unit tests"
 # Wave 2: overlap the two MinGW cstub suites and remaining CLI checks with the
 # foreground smokes (p144 [0/4] and [1/4] already started in Wave 1).
 # Keep the MinGW cstub suites serial within one worker on the four-core runner.
@@ -1094,7 +1067,8 @@ fi
 seg_mark "[5/5] join the background steps (incl. benchmark checksums)"
 
 echo "ALL WINDOWS X86_64 (amd64_win) NATIVE BUILD, SELF-HOST & BENCHMARK CHECKSUM GATES PASSED!"
-GATE_ELAPSED_S=$(( ($(now_ms) - T_GATE_START) / 1000 ))
+gate_clock
+GATE_ELAPSED_S=$(( (GATE_MS - T_GATE_START) / 1000 ))
 echo "test-windows.sh total duration: ${GATE_ELAPSED_S}s"
 if [ "$GATE_ELAPSED_S" -gt 60 ]; then
   if [ "${GITHUB_ACTIONS:-}" = "true" ]; then

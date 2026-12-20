@@ -82,13 +82,12 @@ def read(rel: str) -> str:
 
 
 def fn_body(src: str, name: str, rel: str) -> list[str]:
-    lines = src.split("\n")
-    for i, line in enumerate(lines):
-        if re.match(r"^(pub )?fn " + re.escape(name) + r"\b", line):
-            j = i + 1
-            while j < len(lines) and not lines[j].startswith("}"):
-                j += 1
-            return lines[i:j]
+    # Find the declaration and the next flush-left closing brace without
+    # splitting the entire compiler source for each extracted function.
+    m = re.search(r"^(pub )?fn " + re.escape(name) + r"\b", src, re.M)
+    if m:
+        end = src.find("\n}", m.start())
+        return src[m.start():end if end >= 0 else len(src)].split("\n")
     raise DocsError(f"{rel}: function `{name}` not found (the extractor needs updating)")
 
 
