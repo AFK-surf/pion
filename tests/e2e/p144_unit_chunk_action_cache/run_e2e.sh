@@ -365,9 +365,17 @@ for k in range(n):
   acc
 }}
 """)
+# Keep every call and reduction in order without making the dispatcher
+# itself a 2,400-call basic block on every cold compile.
+step = 100
+for start in range(0, n, step):
+    out.append(f"fn part_{start}(x : Int, initial : Int) -> Int {{\n  let mut t = initial\n")
+    for k in range(start, min(start + step, n)):
+        out.append(f"  t = (t + gen_{k}(x)) % 1000000007\n")
+    out.append("  t\n}\n")
 out.append("pub fn gen_all(x : Int) -> Int {\n  let mut t = 0\n")
-for k in range(n):
-    out.append(f"  t = (t + gen_{k}(x)) % 1000000007\n")
+for start in range(0, n, step):
+    out.append(f"  t = part_{start}(x, t)\n")
 out.append("  t\n}\n")
 sys.stdout.write("".join(out))
 PY
