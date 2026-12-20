@@ -4503,17 +4503,76 @@ fn drv_tmp_tag(world : World, salt : String) -> String {
 }
 
 ///|
-/// Atomically publishes the finished `tmp` as `dst` (rename), removing `tmp`
-/// when that fails. `shared` is only for content-addressed CAS paths that
-/// concurrent `pionc` processes publish with identical bytes: there a failed
-/// rename (e.g. Windows refusing to replace a file another process has open)
-/// still succeeds when the winner's complete `dst` exists (a non-empty regular
-/// file, never a directory, symlink or 0-byte file). Paths the user named
-/// (`-o`, `--emit-*`, sources, manifests, the CAS `index.tsv`) are never
-/// `shared`: a stale `dst` left from before must not pass for this run's
-/// output.
+/// Reuse a peer's file only if it is complete and usable in place of ours.
+fn drv_cas_dest_matches_src(
+  world : World,
+  src_tmp : String,
+  dst : String,
+  known_sz : Int64,
+  known_sha : String,
+) -> Bool {
+  let ssz = if known_sz > 0L {
+    known_sz
+  } else {
+    match drv_lstat_regular_size(world, src_tmp) {
+      Some(size) => size
+      None => return false
+    }
+  }
+  let dsz = match drv_lstat_regular_size(world, dst) {
+    Some(size) => size
+    None => return false
+  }
+  if dsz != ssz || (drv_is_exec_file(src_tmp) && !drv_is_exec_file(dst)) {
+    return false
+  }
+  let sh = if known_sha.length() == 64 {
+    known_sha
+  } else {
+    match drv_cas_sha256_file_uncached(src_tmp) {
+      Some(hash) => hash
+      None => return false
+    }
+  }
+  match drv_cas_sha256_file_uncached(dst) {
+    Some(hash) => hash == sh
+    None => false
+  }
+}
+
+///|
+/// Replacing a peer's object can prevent a Windows linker from reopening it.
+/// Publish cold entries without hashing. Repair damaged entries by replacement.
+fn drv_publish_cas_no_clobber(
+  world : World,
+  src_tmp : String,
+  dst : String,
+  known_sz~ : Int64 = -1L,
+  known_sha~ : String = "",
+) -> Bool {
+  let s_loc = src_tmp
+  let d_loc = dst
+  let rc = c_cli_publish_file_excl(drv_cpath(s_loc), drv_cpath(d_loc))
+  if rc == 0 {
+    true
+  } else if rc == 1 && drv_cas_dest_matches_src(world, src_tmp, dst, known_sz, known_sha) {
+    let _ = fs_remove(world, src_tmp)
+    true
+  } else {
+    fs_rename(world, src_tmp, dst)
+  }
+}
+
+///|
+/// Only shared, content-addressed paths can accept a peer's complete file.
+/// User outputs and mutable indexes must replace any stale destination.
 fn drv_publish_tmp(world : World, tmp : String, dst : String, shared : Bool) -> Bool {
-  if fs_rename(world, tmp, dst) {
+  let published = if shared {
+    drv_publish_cas_no_clobber(world, tmp, dst)
+  } else {
+    fs_rename(world, tmp, dst)
+  }
+  if published {
     true
   } else {
     let _ = fs_remove(world, tmp)
@@ -4883,7 +4942,7 @@ fn drv_publish_unit_objs_pinned(
     let obj = objs[j]
     let sz = sizes[j]
     let sha = shas[j]
-    let pub_ok = if fs_rename(world, tmp, obj) {
+    let pub_ok = if drv_publish_cas_no_clobber(world, tmp, obj, known_sz=sz, known_sha=sha) {
       true
     } else {
       let _ = fs_remove(world, tmp)
@@ -7272,11 +7331,20 @@ fn drv_cas_lock_for_publish(world : World, cache_dir : String, pin : DrvCasPinSe
 
 ///|
 /// Return the verified destination size, including when a peer won the race.
-fn drv_cas_publish_locked(world : World, src_tmp : String, dst_cas : String) -> Int64 {
+fn drv_cas_publish_locked(
+  world : World,
+  src_tmp : String,
+  dst_cas : String,
+  replace~ : Bool = false,
+) -> Int64 {
   if drv_lstat_regular_size(world, src_tmp) is None {
     return -1L
   }
-  let renamed = fs_rename(world, src_tmp, dst_cas)
+  let renamed = if replace {
+    fs_rename(world, src_tmp, dst_cas)
+  } else {
+    drv_publish_cas_no_clobber(world, src_tmp, dst_cas)
+  }
   match drv_lstat_regular_size(world, dst_cas) {
     None => -1L
     Some(size) => {
@@ -7342,12 +7410,13 @@ fn drv_cas_publish_file_pinned_status(
   keys : Array[String],
   src_tmp : String,
   dst_cas : String,
+  replace~ : Bool = false,
 ) -> Int {
   let lk = drv_cas_lock_for_publish(world, cache_dir, pin, keys)
   if lk < 0L {
     return 0
   }
-  let size = drv_cas_publish_locked(world, src_tmp, dst_cas)
+  let size = drv_cas_publish_locked(world, src_tmp, dst_cas, replace=replace)
   c_fs_unlock(lk)
   if size > 0L { 1 } else { -1 }
 }
@@ -7360,8 +7429,17 @@ fn drv_cas_publish_file_pinned(
   keys : Array[String],
   src_tmp : String,
   dst_cas : String,
+  replace~ : Bool = false,
 ) -> Bool {
-  drv_cas_publish_file_pinned_status(world, cache_dir, pin, keys, src_tmp, dst_cas) == 1
+  drv_cas_publish_file_pinned_status(
+    world,
+    cache_dir,
+    pin,
+    keys,
+    src_tmp,
+    dst_cas,
+    replace=replace,
+  ) == 1
 }
 
 ///|

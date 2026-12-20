@@ -228,3 +228,111 @@ test "drv_link_objects_with_bg propagates bg_post errors and link errors" (w : W
   }
   drv_rm_rf(w, d)
 }
+
+///|
+fn cas_test_check_publish(w : World, tmp : String, dst : String, expected : String) -> Unit {
+  if drv_lstat_kind(tmp) != 0 {
+    panic("leaked staged file " + tmp)
+  }
+  match fs_read(w, dst) {
+    Ok(content) =>
+      if content != expected {
+        panic("unexpected published content at " + dst)
+      }
+    Err(e) => panic(e)
+  }
+}
+
+///|
+fn cas_test_identity(path : String) -> String {
+  match drv_cli_lpath_identity(path) {
+    Some(id) => id
+    None => panic("missing identity for " + path)
+  }
+}
+
+///|
+test "cas binary publication preserves identical peers and repairs damaged files" (w : World) {
+  let d = cas_batch_test_dir(w)
+  let pin = drv_cas_pin_open(w, d)
+  let tmp = d + "/stage"
+  let dst = d + "/entry"
+  for pinned in [true, false] {
+    for old in ["ours", "peer", ""] {
+      if fs_write(w, dst, old) is Err(e) {
+        panic(e)
+      }
+      if fs_write(w, tmp, "ours") is Err(e) {
+        panic(e)
+      }
+      let before = cas_test_identity(dst)
+      let ok = if pinned {
+        drv_cas_publish_file_pinned(w, d, pin, ["entry"], tmp, dst)
+      } else {
+        drv_publish_tmp(w, tmp, dst, true)
+      }
+      if !ok {
+        panic("failed to publish shared file")
+      }
+      cas_test_check_publish(w, tmp, dst, "ours")
+      if old == "ours" && cas_test_identity(dst) != before {
+        panic("replaced an identical peer")
+      }
+    }
+  }
+  drv_cas_pin_close(w, pin)
+  drv_rm_rf(w, d)
+}
+
+///|
+test "cas mutable indexes and private outputs replace even identical files" (w : World) {
+  let d = cas_batch_test_dir(w)
+  let pin = drv_cas_pin_open(w, d)
+  let tmp = d + "/stage"
+  let dst = d + "/entry"
+  for pinned in [true, false] {
+    if fs_write(w, dst, "ours") is Err(e) {
+      panic(e)
+    }
+    if fs_write(w, tmp, "ours") is Err(e) {
+      panic(e)
+    }
+    let staged = cas_test_identity(tmp)
+    let ok = if pinned {
+      drv_cas_publish_file_pinned(w, d, pin, ["entry"], tmp, dst, replace=true)
+    } else {
+      drv_publish_tmp(w, tmp, dst, false)
+    }
+    if !ok || cas_test_identity(dst) != staged {
+      panic("failed to replace destination")
+    }
+    cas_test_check_publish(w, tmp, dst, "ours")
+  }
+  drv_cas_pin_close(w, pin)
+  drv_rm_rf(w, d)
+}
+
+///|
+test "cas pinned publication leaves staged file intact on directory conflict" (w : World) {
+  let d = cas_batch_test_dir(w)
+  let pin = drv_cas_pin_open(w, d)
+  let tmp = d + "/stage"
+  let dst = d + "/entry"
+  let _ = fs_mkdir_p(w, dst)
+  if fs_write(w, tmp, "ours") is Err(e) {
+    panic(e)
+  }
+  let status = drv_cas_publish_file_pinned_status(w, d, pin, ["entry"], tmp, dst)
+  if status != -1 || drv_lstat_kind(dst) != 2 {
+    panic("unexpected directory conflict status")
+  }
+  match fs_read(w, tmp) {
+    Ok(content) =>
+      if content != "ours" {
+        panic("staged content changed")
+      }
+    Err(e) => panic(e)
+  }
+  drv_cas_pin_close(w, pin)
+  drv_rm_rf(w, d)
+}
