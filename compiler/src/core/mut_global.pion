@@ -767,12 +767,49 @@ fn mg_pkg_has_potential_taint(pkg : Package, tc : TypeChecker) -> Bool {
 }
 
 ///|
+fn mg_send_cached(tc : TypeChecker, t : Ty, name : String, cache : Map[String, Bool]) -> Bool {
+  match cache.get(name) {
+    Some(res) => res
+    None => {
+      let res = is_send_ty(tc, t, [])
+      cache.set(name, res)
+      res
+    }
+  }
+}
+
+///|
 fn is_send_ty_quick(tc : TypeChecker, t : Ty) -> Bool {
   match t {
     TInt | TInt64 | TUInt | TUInt64 | TDouble | TFloat | TBool | TByte | TInt8 | TChar | TString | TStrView | TImmBytes | TImmBytesView | TUnit | TAtomicInt | TScope | TWorld | TNever | TError =>
     true
-    TPtr | TArray(_) | TFixedArray(_) | TBytes | TBytesView | TMap(_, _) | TStringBuilder | TDynTrait(_) | TStrong(_) | TWeak(_) | TFn(_, _) =>
+    TPtr | TArray(_) | TFixedArray(_) | TBytes | TBytesView | TMap(_, _) | TStringBuilder | TDynTrait(_) | TStrong(_) | TWeak(_) | TParam(_) | TFn(_, _) =>
     false
+    TImmArray(e) | TOption(e) | TChannel(e) => is_send_ty_quick(tc, e)
+    TResult(ok, err) => is_send_ty_quick(tc, ok) && is_send_ty_quick(tc, err)
+    TTuple(elems) => {
+      let mut i = 0
+      while i < elems.length() {
+        if !is_send_ty_quick(tc, elems[i]) { return false }
+        i = i + 1
+      }
+      true
+    }
+    TStruct(name, args) if args.length() == 0 && tc.in_pass3 =>
+      mg_send_cached(tc, t, name, tc.send_struct_cache)
+    TEnum(name, args) if args.length() == 0 && tc.in_pass3 =>
+      mg_send_cached(tc, t, name, tc.send_enum_cache)
+    TStruct(name, args) if args.length() == 1 && tc.in_pass3 && is_send_ty_quick(tc, args[0]) => {
+      // Preserve send_abstract_arg's three Send representatives. A key in
+      // Mutex[Map[T, V]] must still be hashable even when T is Send.
+      let bucket = match args[0] {
+        TString => 1
+        arg if tc_is_hashable_scalar_ty(tc, arg) => 0
+        arg if is_vmap_key_ty(tc, arg) => 1
+        _ => 2
+      }
+      mg_send_cached(tc, t, name, tc.send_struct1_send_cache[bucket])
+    }
     _ => is_send_ty(tc, t, [])
   }
 }

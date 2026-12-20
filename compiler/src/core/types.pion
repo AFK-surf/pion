@@ -1002,6 +1002,9 @@ pub struct TypeChecker {
   mg_tp_inst_tys : Array[Ty]
   /// Package-wide memo for non-generic `TStruct`/`TEnum` `is_send_ty` during Pass 3.
   send_cache : Map[String, Bool]
+  send_struct_cache : Map[String, Bool]
+  send_enum_cache : Map[String, Bool]
+  send_struct1_send_cache : Array[Map[String, Bool]]
   /// Package-wide memo for nominal `TStruct`/`TEnum` body `World` reachability.
   world_cache : Map[String, Bool]
   /// Reusable `Env` scope tables shared across Pass 3 declarations.
@@ -9506,6 +9509,123 @@ fn check_method_call(
       let key = sname + "::" + method_name
       match tc.methods.get(key) {
         Some(minfo) => {
+          let use_named = fn_need_named_resolution(minfo.last_named_or_default_idx >= 1, args)
+          if !use_named && minfo.decl.type_params.length() == 0 && sargs.length() == 0 {
+            let want_args = if minfo.param_tys.length() > 0 {
+              minfo.param_tys.length() - 1
+            } else {
+              0
+            }
+            if args.length() != want_args {
+              tc_err(
+                tc,
+                sp,
+                "E_TYPE_MISMATCH",
+                "method `" +
+                key +
+                "` expects " +
+                want_args.to_string() +
+                " argument(s), found " +
+                args.length().to_string(),
+                want_args.to_string() + " args",
+                args.length().to_string() + " args",
+                "pass " + want_args.to_string() + " argument(s)",
+              )
+            }
+            let mut i = 0
+            while i < args.length() {
+              let p_idx = i + 1
+              let p_is_into = param_is_into_at(minfo.decl.params, p_idx)
+              let has_p = p_idx < minfo.param_tys.length()
+              let exp_p : Option[Ty] = if has_p { Some(minfo.param_tys[p_idx]) } else { None }
+              let arg_exp = into_adjust_arg_expected(tc, env, args[i], exp_p, p_is_into)
+              let aty = check_call_arg(
+                tc,
+                env,
+                param_at(minfo.decl.params, p_idx),
+                args[i],
+                arg_exp,
+                key,
+              )
+              if has_p {
+                let pty = minfo.param_tys[p_idx]
+                let mut eff_aty = aty
+                let mut into_errored = false
+                let mut into_hint = ""
+                if p_is_into && !ty_compat(pty, aty) && !ty_has_unresolved(pty) {
+                  let ir = resolve_into_conversion(tc, env, aty, pty, expr_span(args[i]))
+                  match ir.conv {
+                    Some(conv) => {
+                      tc.call_into_convs.set(span_key(sp) + "#" + i.to_string(), conv)
+                      eff_aty = pty
+                    }
+                    None => {
+                      into_errored = ir.errored
+                      into_hint = ir.available_hint
+                    }
+                  }
+                }
+                if !into_errored &&
+                  (!ty_compat(pty, eff_aty) ||
+                  (param_is_mut_at(minfo.decl.params, p_idx) && !ty_compat(eff_aty, pty))) {
+                  tc_err(
+                    tc,
+                    expr_span(args[i]),
+                    "E_TYPE_MISMATCH",
+                    "argument type mismatch in method `" + key + "`",
+                    ty_to_string(pty),
+                    ty_to_string(eff_aty),
+                    tc_shadow_hint(env, args[i], pty, "pass a value of type `" + ty_to_string(pty) + "`" + into_hint),
+                  )
+                }
+              }
+              i = i + 1
+            }
+            if minfo.param_tys.length() > 0 {
+              let self_pty = minfo.param_tys[0]
+              if !ty_compat(self_pty, recv_ty) ||
+                (param_is_mut_at(minfo.decl.params, 0) && !ty_compat(recv_ty, self_pty)) {
+                tc_err(
+                  tc,
+                  sp,
+                  "E_TYPE_MISMATCH",
+                  "receiver type mismatch in method `" + key + "`",
+                  ty_to_string(self_pty),
+                  ty_to_string(recv_ty),
+                  "pass a receiver of type `" + ty_to_string(self_pty) + "`",
+                )
+              }
+            }
+            rm_set(tc.resolved_method_calls, sp, RM_TAG_BARE, key)
+            let mdiverges = fn_statically_diverges(minfo)
+            if mdiverges {
+              tc.never_calls.set(span_idx_intern_base(tc.span_idx, sp), true)
+            }
+            let mtarget = tc_qualify_local_name(tc, sname) + "::" + method_name
+            tc_check_verify_callee(tc, env, minfo.decl, mtarget, sp)
+            if env.in_verify || tc.record_analyze || env.record_pir_tys {
+              tc.call_targets.set(span_idx_intern_base(tc.span_idx, sp), mtarget)
+            }
+            if env.in_verify {
+              tc_record_arg_order(tc, env, sp, false, [], args.length())
+            }
+            if ty_has_unresolved(recv_ty) && minfo.param_tys.length() > 0 {
+              let refined_recv = minfo.param_tys[0]
+              if !ty_has_unresolved(refined_recv) && !ty_contains_never(refined_recv) {
+                tc.infer_hit.push(refined_recv)
+              }
+            }
+            if tc.record_types {
+              let ptys : Array[Ty] = []
+              let mut pi = 1
+              while pi < minfo.param_tys.length() {
+                ptys.push(minfo.param_tys[pi])
+                pi = pi + 1
+              }
+              qt_record_call(tc, env, sp, "EMethodCall", mtarget, "pkg_method", [], ptys, minfo.ret_ty)
+            }
+            return minfo.ret_ty
+          }
           let call_diag_mark = tc.diagnostics.length()
           let arg_unres_tparams : Array[String] = []
           let subst : Map[String, Ty] = Map([])
@@ -9518,7 +9638,6 @@ fn check_method_call(
             None => ()
           }
           // Skip `self` parameter (index 0)
-          let use_named = fn_need_named_resolution(minfo.last_named_or_default_idx >= 1, args)
           let mut resolved_args = args
           let mut missing_flags : Array[Bool] = []
           let mut default_flags : Array[Bool] = []

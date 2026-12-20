@@ -24747,3 +24747,113 @@ test "init: demand upgrades auxiliary rows, defaults and transitive callback req
   assert_eq(rs.pending_ret_keys.length(), 2)
   assert_true(!rs.pending_ret_trans[0] && rs.pending_ret_trans[1], "callback upgrade lost")
 }
+
+///|
+test "E200 init: forwarded factories, default callbacks and depth overflow" {
+  let sb = StringBuilder()
+  let mut ty = "() -> Int"
+  let mut calls = "()"
+  for i in 1..<66 {
+    sb.write_string("fn f" + i.to_string() + "() -> " + ty + " { f" + (i - 1).to_string() + " }\n")
+    ty = "() -> (" + ty + ")"
+    calls = calls + "()"
+  }
+  sb.write_string("fn deep(mk : " + ty + ") -> Int { mk" + calls + " }\n")
+  let src = sb.to_string() +
+    "fn f0() -> Int { B }\nfn read_c() -> Int { C }\nfn read_d() -> Int { D }\n" +
+    "fn make_c() -> () -> Int { read_c }\nfn make_d() -> () -> Int { read_d }\n" +
+    "fn invoke(mk : () -> (() -> Int)) -> Int { mk()() }\n" +
+    "fn relay(mk : () -> (() -> Int)) -> Int { invoke(mk) }\n" +
+    "fn outer(mk : () -> (() -> Int) = make_d) -> Int { relay(mk) }\n" +
+    "let A : Int = outer(make_c) + outer() + deep(f65)\n" +
+    "let B : Int = 1\nlet C : Int = 2\nlet D : Int = 3\npub fn main() -> Int { A }\n"
+  let c = check_source_files_full("forward_init", ["main.pion"], [src])
+  assert_true(c.diagnostics.length() == 0, check_result_to_json(c.diagnostics))
+  let rows = emit_file_sig_entries_resolved(c.pkg.files[0], c.tc.resolved_method_calls)
+  assert_true(rows.contains("#fdefcb outer|0|make_d"), rows)
+  let plan = compute_const_init_plan_from_pkg_tc(c.pkg, c.tc)
+  let full = compute_const_init_plan_from_pkg_tc_full(c.pkg, c.tc)
+  assert_true(sig_const_init_plans_equal(plan, full), ott_plan_str(plan) + " vs " + ott_plan_str(full))
+  assert_eq(join_strs(plan.order, ","), "B,C,D,A")
+
+  // The omitted argument learns a new call only when trigger becomes active.
+  let dynamic = "#cdep A||entry\n#cdep B||\n#fdep entry||trigger,apply@1?0=cb,sink@1?0=read\n" +
+    "#fdep trigger||\n#fcbcall trigger|invoke|0\n#fcallp invoke|g||\n" +
+    "#fcallp apply|f,x||\n#fdef apply|1|x||invoke\n#fdeffwd apply|1|0>invoke>0\n" +
+    "#fdep cb||$retp:sink~0\n#fcbcall cb|sink|0\n#fcallp sink|f||\n" +
+    "#fdep read||\n#fret read|leaf\n#fdep leaf|B|\n"
+  assert_eq(join_strs(compute_const_init_plan_from_sigs_full([dynamic]).order, ","), "B,A")
+}
+
+///|
+test "E200 init: late callback groups replay finite and unbounded returns" {
+  // All depths are known before the return of open's argument reaches late.
+  // Only calling the returned leaves activates the two independent sink slots.
+  let rows = "#cdep A||entry\n#cdep B||\n#cdep C||\n" +
+    "#fdep entry||open@1?0=make,sink@2?0=b?1=c,$retp:open~0,$retp:one~0," +
+    sig_repeat_ret_prefix(64, "$retp:many~0") + "\n" +
+    "#fcallp open|f||\n#fcallp one|f||\n#fcallp many|f||\n#fcallp sink|x,y||\n" +
+    "#fdep make||\n#fret make|late\n#fdep late||one@1?0=first,many@1?0=second\n" +
+    "#fdep first||\n#fret first|left\n#fdep second||\n#fret second|middle\n" +
+    "#fdep middle||\n#fret middle|right\n#fdep left||\n#fdep right||\n" +
+    "#fcbcall left|sink|0\n#fcbcall right|sink|1\n#fdep b|B|\n#fdep c|C|\n"
+  let plan = compute_const_init_plan_from_sigs_full([rows])
+  assert_eq(join_strs(plan.order, ","), "B,C,A")
+  for leaf in ["b", "c"] {
+    let cycle = compute_const_init_plan_from_sigs_full([rows + "#fdep " + leaf + "|A|\n"])
+    assert_true(cycle.has_cycle, leaf)
+  }
+}
+
+///|
+test "E200 mut_global: Send caches isolate generic arguments and recursive types" {
+  let defs =
+    #|struct Box1[T] { value : T }
+    #|struct Node { next : Option[Node] }
+    #|struct Bad { next : Link, xs : Array[Int] }
+    #|enum Link { End, More(Bad) }
+  let c = check_source_files_full("send_cache", ["main.pion"], [defs])
+  assert_true(c.diagnostics.length() == 0, check_result_to_json(c.diagnostics))
+  let good : Array[Ty] = [TStruct("Box1", [TInt]), TStruct("Node", [])]
+  let bad : Array[Ty] = [
+    TStruct("Box1", [TArray(TInt)]), TStruct("Box1", [TParam("T")]),
+    TOption(TTuple([TInt, TArray(TInt)])), TStruct("Bad", []), TEnum("Link", []),
+  ]
+  for i in 0..<2 {
+    for t in good {
+      assert_true(is_send_ty_quick(c.tc, t) && is_send_ty(c.tc, t, []), ty_to_string(t))
+    }
+    for t in bad {
+      assert_true(!is_send_ty_quick(c.tc, t) && !is_send_ty(c.tc, t, []), ty_to_string(t))
+    }
+  }
+  for ty in ["Box1[Int]", "Node", "Box1[Array[Int]]", "Option[(Int, Array[Int])]", "Bad", "Link"] {
+    let (ok, json, ds) = check_one(defs + "\nfn send_it(ch : Channel[" + ty + "], x : " + ty + ") -> Unit { ch.send(x) }")
+    if ty == "Box1[Int]" || ty == "Node" {
+      assert_true(ok, json)
+    } else {
+      assert_true(!ok && ds.length() == 1 && ds[0].code == "E_NOT_SEND", json)
+    }
+  }
+}
+
+///|
+test "E200 methods: positional, aliased, default, named and generic receivers" {
+  let defs = "pub struct S { n : Int }\n" +
+    "pub fn S::add(self : S, x : Int) -> Int { self.n + x }\n" +
+    "pub fn S::plus(self : S, x~ : Int = 2) -> Int { self.n + x }\n" +
+    "pub fn S::pick[T](self : S, x : T) -> T { x }\n"
+  let dep = check_source_files_full("math", ["math.pion"], [defs])
+  assert_true(dep.diagnostics.length() == 0, check_result_to_json(dep.diagnostics))
+  let body = "let a : Int = s.add(2); let b : Int = s.plus(); let c : Int = s.plus(x=2); let d : Int = s.pick(2); a + b + c + d }"
+  let (ok, json, _) = check_one(defs + "fn run(s : S) -> Int { " + body)
+  assert_true(ok, json)
+  let app = check_source_files_with_imports("app", ["app.pion"], [
+    "import \"math\" as m\nfn run(s : m::S) -> Int { " + body,
+  ], [imported_pkg_new("math", dep.tc)], true)
+  assert_true(app.diagnostics.length() == 0, check_result_to_json(app.diagnostics))
+  for call in ["add()", "add(1, 2)", "pick(1, 2)", "add(true)", "plus(x=true)"] {
+    let (valid, j, ds) = check_one(defs + "fn bad(s : S) -> Unit { let _ = s." + call + " }")
+    assert_true(!valid && ds.length() == 1 && ds[0].code == "E_TYPE_MISMATCH", call + j)
+  }
+}
