@@ -465,3 +465,95 @@ test "ws_dag parallel, strict and no-fork builds match serial bytes" (w : World)
   }
   drv_rm_rf(w, d)
 }
+
+///|
+test "ws_dag prefers matching preparse and protects other pending parses" {
+  let pick = fn(counts : Array[Int], owner : Int) -> Int {
+    drv_ws_pick_idle_worker([0], [0, 0, 1], [[true], [false], [true]], [4096L],
+      preparse_cnt=counts, preparsed_wi=owner, self_bytes=524288L)
+  }
+  if pick([0, 1, 0], 1) != 1 { panic("lost preparse affinity") }
+  if pick([1, 0, 0], -1) != 1 { panic("displaced pending parse") }
+  let wi = pick([1, 1, 0], -1)
+  if wi != 0 && wi != 1 { panic("no idle fallback with negative scores") }
+}
+
+///|
+test "ws_dag preparse matches direct checking across files and parse errors" (w : World) {
+  let paths = ["a.pion", "b.pion"]
+  for bad in [false, true] {
+    let sources = ["fn value() -> Int { 42 }\n",
+      if bad { "pub fn read( -> Int { value() }\n" } else { "pub fn read() -> Int { value() }\n" }]
+    let (direct, _) = drv_tc(w, None, None, fn() {
+      check_source_files_with_imports_mapped("lib", paths, sources, [], [], [], true, false)
+    })
+    let parsed = parse_package_sources("lib", paths, sources)
+    let (_, ds) = parsed
+    if (ds.length() > 0) != bad { panic("unexpected parser result") }
+    let (cached, _) = drv_tc(w, None, None, fn() {
+      check_source_files_with_imports_mapped("lib", paths, sources, [], [], [], true, false,
+        pre_parsed=Some(parsed))
+    })
+    if (direct.diagnostics.length() > 0) != bad ||
+      diagnostics_array_to_json(direct.diagnostics) != diagnostics_array_to_json(cached.diagnostics) {
+      panic("preparse changed diagnostics")
+    }
+    if !bad {
+      let sig = emit_pionsig_tc(direct.pkg, direct.tc)
+      if sig == "" || sig != emit_pionsig_tc(cached.pkg, cached.tc) { panic("preparse changed signature") }
+    }
+  }
+}
+
+///|
+test "ws_dag worker acknowledges duplicate and invalid preparses and compiles both packages" (w : World) {
+  if c_cli_is_windows() != 0 { return }
+  let root = cas_batch_test_dir(w)
+  let nodes = [
+    pkg_node_input_new("broken", root, [], ["bad.pion"], ["pub fn bad( -> Int { 0 }\n"]),
+    pkg_node_input_new("good", root, [], ["good.pion"], ["pub fn value() -> Int { 42 }\n"]),
+  ]
+  let read = fn(path : String) -> String {
+    match fs_read(w, path) { Ok(s) => s; Err(e) => panic(e) }
+  }
+  let run = fn(dir : String, requests : Array[Int]) -> Unit {
+    let _ = fs_mkdir_p(w, dir + "/sig")
+    let tasks = c_cli_pipe(0)
+    let events = c_cli_pipe(0)
+    if tasks < 0L || events < 0L { panic("pipe creation failed") }
+    let wr = tasks & 4294967295L
+    let er = events >> 32
+    let ew = events & 4294967295L
+    for ti in requests {
+      if c_cli_pipe_put(wr, WS_FORK_PREPARSE_TAG + ti) != 0 { panic("preparse enqueue failed") }
+    }
+    for ti in [0, 1] {
+      let key = "pkg" + ti.to_string()
+      ws_fixture_write(w, dir + "/fork_task_" + ti.to_string() + ".txt",
+        "KEY\t" + key + "\nSSA\t" + drv_ws_spec_escape(dir + "/" + key + ".ssa") +
+        "\nSIG\t" + drv_ws_spec_escape(dir + "/sig/" + key + ".pionsig") + "\n")
+      if c_cli_pipe_put(wr, ti) != 0 { panic("compile enqueue failed") }
+    }
+    c_cli_fd_close(wr)
+    let rc = drv_ws_fork_worker_loop(3, w, 0L, tasks >> 32, ew, dir, nodes, [1, 0], [[], []], [[], []],
+      ["", ""], [None, None], [false, false], [None, None], root, dir, "", "", false, [false, false],
+      true, false, true, "wasm32", "", true, "", 0, false, false, "", false, false, false, 1, 2)
+    drv_ws_close_fd_list([tasks >> 32, ew])
+    for ti in requests {
+      if c_cli_pipe_get(er) != WS_FORK_PREWARM_DONE_TAG + 3 { panic("missing ack for " + ti.to_string()) }
+    }
+    if rc != 0 || c_cli_pipe_get(er) != 0 || c_cli_pipe_get(er) != 1 || c_cli_pipe_get(er) >= 0 {
+      panic("wrong worker completion sequence")
+    }
+    c_cli_fd_close(er)
+  }
+  run(root + "/cold", [])
+  run(root + "/warm", [0, 0, 2, 1, 1])
+  for file in ["/fork_res_0.txt", "/fork_res_1.txt", "/pkg0.ssa", "/sig/pkg0.pionsig", "/sig/pkg0.pionstub"] {
+    let expected = read(root + "/cold" + file)
+    if expected == "" || expected != read(root + "/warm" + file) { panic("preparse mismatch " + file) }
+    if file == "/fork_res_0.txt" && !drv_starts_with(expected, "OK\n") { panic(expected) }
+    if file == "/fork_res_1.txt" && !drv_starts_with(expected, "DIAG\n") { panic(expected) }
+  }
+  drv_rm_rf(w, root)
+}
