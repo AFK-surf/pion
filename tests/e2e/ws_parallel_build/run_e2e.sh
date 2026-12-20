@@ -2739,7 +2739,7 @@ fi
 
 # E.5: Fault injection — SIGKILL 1 fork worker (no deadlock) & SIGKILL all fork workers (no SIGPIPE)
 python3 - "$PIONC" "$TMP_DIR" <<'PY'
-import os, platform, select, signal, subprocess, sys, time
+import json, os, platform, select, signal, subprocess, sys, time
 from contextlib import ExitStack
 
 pionc, tmp_dir = sys.argv[1:3]
@@ -2777,6 +2777,10 @@ write_pkg("fl_core", [], 40)
 mids = [f"fl_m{i}" for i in range(16)]
 for m in mids:
     write_pkg(m, ["fl_core"], 160)
+# One mid has exactly 48 files and is eligible for four-way slicing.
+for i in range(47):
+    with open(os.path.join(ws, mids[0], "src", f"stripe_{i}.pion"), "w") as f:
+        f.write(f"pub fn stripe_{i}(x : Int) -> Int {{ x + {i} }}\n")
 adir = os.path.join(ws, "fl_app")
 os.makedirs(os.path.join(adir, "src"), exist_ok=True)
 with open(os.path.join(adir, "pion.toml"), "w") as f:
@@ -2810,7 +2814,28 @@ def direct_children(ppid):
             res.append(int(parts[0]))
     return res
 
-for mode in ("kill_one", "kill_all"):
+direct = (platform.system(), platform.machine().lower()) in {
+    ("Linux", "x86_64"), ("Darwin", "arm64")
+} and base_env.get("PION_NO_DIRECT_OBJ") != "1"
+modes = ["kill_one", "kill_all"]
+if direct:
+    modes.append("kill_slice")
+    metrics = os.path.join(tmp_dir, "fl_slice.jsonl")
+    parallel = os.path.join(tmp_dir, "fl_slice")
+    os.mkdir(parallel)
+    binary = os.path.join(parallel, "app")
+    subprocess.run([pionc, "build", "--release", "--jobs", "4", "-o", binary, adir],
+                   env=dict(base_env, PION_CACHE_DIR=os.path.join(tmp_dir, "cas_fl_slice"),
+                            PION_WS_QBE_OVERLAP_MIN_BYTES="1", PION_SCALE_METRICS_OUT=metrics),
+                   timeout=30, check=True)
+    with open(metrics) as f:
+        rows = [json.loads(line) for line in f if line.strip()]
+    if not any(r.get("phase") == "ws_dag" and r.get("dag_qbe_overlapped", 0) > 0 for r in rows):
+        raise SystemExit("FAIL [E.5-slice]: missing QBE overlap")
+    if open(binary, "rb").read() != ref_bytes:
+        raise SystemExit("FAIL [E.5-slice]: --jobs 1/4 binary mismatch")
+
+for mode in modes:
     cas = os.path.join(tmp_dir, f"cas_fl_{mode}")
     out_dir = os.path.join(tmp_dir, f"fl_{mode}")
     os.makedirs(cas, exist_ok=True)
@@ -2828,22 +2853,39 @@ for mode in ("kill_one", "kill_all"):
             gates.enter_context(open(release, "r+b", buffering=0))
             # Unlink before close so late opens pass the barrier too.
             gates.callback(os.unlink, release)
+        env = dict(base_env, PION_CACHE_DIR=cas)
+        if mode == "kill_slice":
+            # Stop the emitting worker before final acceptance. Wait for the
+            # parent's first completed speculative object before killing it.
+            obj_fifo = os.path.join(out_dir, "object.fifo")
+            os.mkfifo(obj_fifo)
+            objects = gates.enter_context(open(obj_fifo, "r+b", buffering=0))
+            env.update(PION_TEST_SLICE_QBE_BARRIER=out_dir, PION_WS_QBE_OVERLAP_MIN_BYTES="1")
+        else:
+            env.update(PION_TEST_FORK_POOL_BARRIER=out_dir)
         proc = subprocess.Popen(
             [pionc, "build", "--release", "--jobs", str(expected), "-o", out_bin, adir],
-            env=dict(base_env, PION_CACHE_DIR=cas, PION_TEST_FORK_POOL_BARRIER=out_dir),
+            env=env,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
         )
         try:
             # The 16 ready mids fill every slot, even on hosts with >2 CPUs.
             deadline = time.monotonic() + 10
             data = b""
-            while data.count(b"\n") < expected:
+            count = 1 if mode == "kill_slice" else expected
+            while data.count(b"\n") < count:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0 or not select.select([events], [], [], remaining)[0]:
                     raise SystemExit(f"FAIL [E.5-{mode}]: worker barrier timeout: {data!r}")
                 data += events.read(4096)
+            if mode == "kill_slice":
+                if not select.select([objects], [], [], 10)[0]:
+                    raise SystemExit("FAIL [E.5-slice]: no QBE object before package acceptance")
+                obj = objects.readline().decode().strip()
+                if os.path.exists(obj):
+                    raise SystemExit(f"FAIL [E.5-slice]: premature publication of {obj}")
             workers = {int(line) for line in data.splitlines()}
-            if len(workers) != expected or min(workers) <= 0 or not workers.issubset(direct_children(proc.pid)):
+            if len(workers) != count or min(workers) <= 0 or not workers.issubset(direct_children(proc.pid)):
                 raise SystemExit(f"FAIL [E.5-{mode}]: invalid fork worker PIDs: {workers}")
             targets = {min(workers)} if mode == "kill_one" else workers
             for kpid in targets:
@@ -2860,6 +2902,17 @@ for mode in ("kill_one", "kill_all"):
         raise SystemExit(f"FAIL [E.5-{mode}]: rc={proc.returncode} (killed={killed})\n{out}\n{err}")
     if open(out_bin, "rb").read() != ref_bytes:
         raise SystemExit(f"FAIL [E.5-{mode}]: output binary differs from --jobs 1 reference after recovery")
+    if mode == "kill_slice":
+        for sub in ("ws_stage", "ssa_tmp"):
+            root = os.path.join(cas, sub)
+            if any(os.path.isdir(os.path.join(root, name)) for name in os.listdir(root)):
+                raise SystemExit(f"FAIL [E.5-slice]: leftover stage in {root}")
+        def objs(root):
+            d = os.path.join(root, "obj")
+            return {name: open(os.path.join(d, name), "rb").read()
+                    for name in os.listdir(d) if name.endswith(".o")}
+        if objs(cas) != objs(cas_ref):
+            raise SystemExit("FAIL [E.5-slice]: recovered CAS objects differ from serial build")
     # A surviving orphan would have a different PPID after the parent exits.
     leftover_kids = direct_children(proc.pid)
     for pid in workers:
