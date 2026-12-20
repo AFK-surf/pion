@@ -2484,6 +2484,7 @@ fn drv_test_pool_run_unit(
   abort_chunk : AtomicInt,
   job_env : ImmArray[String],
   timings : Bool,
+  history : Option[DrvTestHistory],
   res_ch : Channel[String],
   marks : Mutex[Array[Int64]],
 ) -> Unit {
@@ -2495,7 +2496,7 @@ fn drv_test_pool_run_unit(
     if timings {
       drv_test_pool_mark(marks, 0, clock_now_ms(world))
     }
-    let (rc, out, dcsv) = drv_exec_test_unit(world, uf[0], uf[1], uf[4] == "1", as_json, drv_job_env(job_env, uf[2]), timings=timings)
+    let (rc, out, dcsv) = drv_scheduled_unit(world, uf[0], uf[1], uf[4] == "1", as_json, drv_job_env(job_env, uf[2]), None, uf[2], uf[3], history, timings)
     let _ = res_ch.send(uf[2] + "\t" + uf[3] + "\t" + uf[4] + "\t" + rc.to_string() + "\t" + dcsv + "\t" + out)
   }
 }
@@ -2894,6 +2895,11 @@ fn drv_exec_test_jobs(
     Some(m) => m
     None => Map([])
   }
+  let history_dir = cache_dir + "/test-schedule"
+  let history_paths : Array[String] = []
+  let history_keys : Array[String] = []
+  let history_offsets : Array[Int] = []
+  let mut history_count = 0
   let mut gi_base = 0
   let mut j = 0
   while j < jobs_list.length() {
@@ -2918,7 +2924,27 @@ fn drv_exec_test_jobs(
       ri = ri + 1
     }
     gi_base = gi_base + job.run_idx.length()
-    let job_units = if no_run { [] } else { drv_plan_job_units(job, job_gi, isolate_eff, usep) }
+    let mut job_units = if no_run { [] } else { drv_plan_job_units(job, job_gi, isolate_eff, usep) }
+    let mut hint_path = ""
+    let mut hint_key = ""
+    let mut offset = -1
+    if !use_priv_tb && nw_max > 1 && !isolate_eff && job_units.length() >= 64 {
+      let _ = fs_mkdir_p(world, history_dir)
+      if drv_lstat_kind(history_dir) == 2 {
+        hint_path = history_dir + "/" + sha256_hex(if job.label == "" { job.pkg_dir } else { job.label })
+        hint_key = drv_test_history_key(job)
+        offset = history_count
+        history_count = history_count + job_units.length()
+        if drv_lstat_regular_size(world, hint_path) is Some(sz) && sz <= 66L + job_units.length().to_int64() * 20L {
+          if fs_read(world, hint_path) is Ok(raw) && drv_starts_with(raw, hint_key + "\n") {
+            job_units = drv_test_order_units(job_units, slice_str(raw, 65, raw.length()))
+          }
+        }
+      }
+    }
+    history_paths.push(hint_path)
+    history_keys.push(hint_key)
+    history_offsets.push(offset)
     all_units.push(job_units)
     let job_bin_cache_ok = !use_priv_tb &&
       !job.has_local_cstub &&
@@ -3560,6 +3586,9 @@ fn drv_exec_test_jobs(
     test_ssa_stage = WsStageHandle::{ dir: "", lock_fd: -1L }
   }
 
+  let history : Option[DrvTestHistory] = if history_count == 0 { None } else {
+    Some(DrvTestHistory::{ offsets: history_offsets.to_imm(), elapsed: Mutex::new(Array::make(history_count, -1L)) })
+  }
   // Phase 1 (+ unified Phase 2 overlap when `nb > 0 && nw_max > 1`): compile
   // and link missing test binaries in LPT (largest-first) order so heavy
   // packages start at t=0. Each worker enqueues a newly built binary's extra
@@ -3935,7 +3964,7 @@ fn drv_exec_test_jobs(
                 // channel closes.
                 match run_ch.try_recv() {
                   Ok(Some(uitem)) => {
-                    drv_test_pool_run_unit(world, uitem, as_json, abort_json, abort_chunk, job_env, timings, run_res_ch, tmarks)
+                    drv_test_pool_run_unit(world, uitem, as_json, abort_json, abort_chunk, job_env, timings, history, run_res_ch, tmarks)
                     continue
                   }
                   _ => ()
@@ -4043,7 +4072,7 @@ fn drv_exec_test_jobs(
                   if timings {
                     drv_test_pool_mark(tmarks, 0, clock_now_ms(world))
                   }
-                  let (rc, out, dcsv) = drv_exec_test_unit(world, f[2], f[6], f[15] == "1", as_json, drv_job_env(job_env, f[7]), timings=timings)
+                  let (rc, out, dcsv) = drv_scheduled_unit(world, f[2], f[6], f[15] == "1", as_json, drv_job_env(job_env, f[7]), None, f[7], f[14], history, timings)
                   let _ = first_ch.send(f[7] + "\t" + f[14] + "\t" + f[15] + "\t" + rc.to_string() + "\t" + dcsv + "\t" + out)
                 }
               }
@@ -4052,7 +4081,7 @@ fn drv_exec_test_jobs(
           if overlap {
             while true {
               match run_ch.recv() {
-                Some(uitem) => drv_test_pool_run_unit(world, uitem, as_json, abort_json, abort_chunk, job_env, timings, run_res_ch, tmarks)
+                Some(uitem) => drv_test_pool_run_unit(world, uitem, as_json, abort_json, abort_chunk, job_env, timings, history, run_res_ch, tmarks)
                 None => break
               }
             }
@@ -4597,7 +4626,7 @@ fn drv_exec_test_jobs(
       let ji = drv_msg_idx(f[2] + "\t")
       let ui = drv_msg_idx(f[3] + "\t")
       let is_b = f[4] == "1"
-      let (rc, out, dcsv) = drv_run_native_unit(world, f[0], f[1], is_b, as_json, drv_job_env(job_env, f[2]), events, f[2], "run", timings=timings)
+      let (rc, out, dcsv) = drv_scheduled_unit(world, f[0], f[1], is_b, as_json, drv_job_env(job_env, f[2]), events, f[2], f[3], history, timings)
       if ji >= 0 && ji < all_units.length() && ui >= 0 && ui < all_units[ji].length() {
         let ugis = all_units[ji][ui].gis
         if !is_b && ugis.length() == 1 {
@@ -4694,7 +4723,7 @@ fn drv_exec_test_jobs(
             }
             let f = drv_split_char(items[ri], 9)
             let is_b = f[4] == "1"
-            let (rc, out, dcsv) = drv_run_native_unit(world, f[0], f[1], is_b, as_json, drv_job_env(job_env, f[2]), events, f[2], "run", timings=timings)
+            let (rc, out, dcsv) = drv_scheduled_unit(world, f[0], f[1], is_b, as_json, drv_job_env(job_env, f[2]), events, f[2], f[3], history, timings)
             let _ = res_ch.send(f[2] + "\t" + f[3] + "\t" + f[4] + "\t" + rc.to_string() + "\t" + dcsv + "\t" + out)
           }
         })
@@ -5136,6 +5165,27 @@ fn drv_exec_test_jobs(
       ci = ci + 1
     }
     j = j + 1
+  }
+  if history is Some(h) && drv_lstat_kind(history_dir) == 2 {
+    h.elapsed.with_lock(fn(times : Array[Int64]) {
+      let mut hi = 0
+      while hi < all_units.length() {
+        let off = history_offsets[hi]
+        if off >= 0 {
+          let units = all_units[hi]
+          let values : Array[String] = Array::make(units.length(), "")
+          let mut ix = 0
+          while ix < units.length() && times[off + ix] >= 0L {
+            values[units[ix].gis[0] - job_gis[hi]] = times[off + ix].to_string()
+            ix = ix + 1
+          }
+          if ix == units.length() {
+            let _ = drv_write_text_atomic(world, history_paths[hi], history_keys[hi] + "\n" + drv_join_char(values, ","))
+          }
+        }
+        hi = hi + 1
+      }
+    })
   }
   let _ = emit_done_before(jobs_list.length() + 1, done_k)
   if !use_priv_tb {
