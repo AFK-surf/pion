@@ -12591,6 +12591,231 @@ static void subpage_mt_worker(void *arg) {
     free(objs);
 }
 
+/* pion_rt_trim() unmaps pages, releases granules and drains the large-block
+ * cache after it has released the slab lock. A trimmer that also churns large
+ * blocks runs against long-lived threads whose surviving objects sit next to
+ * granules being released (then wake those granules again) and against
+ * short-lived threads that exit while a trim may still be releasing granules
+ * of their pages: every object keeps its bytes, nothing is handed out twice. */
+enum { TRIM_UL_PINNERS = 2, TRIM_UL_ROUNDS = 24, TRIM_UL_N = 3000, TRIM_UL_KEEP = 7 };
+typedef struct {
+    _Atomic(int) stop;
+    _Atomic(int) ready;
+    _Atomic(int) trims;
+    atomic_uint next_id;
+} TrimUnlockedCtx;
+static TrimUnlockedCtx g_trim_ul;
+
+static uint32_t trim_ul_payload(int i) {
+    return g_subpage_slots[i % SUBPAGE_CLASSES] - (uint32_t)sizeof(PionHeader);
+}
+
+static uint64_t trim_ul_tag(uint64_t id, int i, int keep, int refilled) {
+    return (id << 32) | (uint64_t)i | (refilled && i % keep ? ((uint64_t)1 << 31) : 0u);
+}
+
+/* Checks objs[i] for i % keep == 0 (refilled == 0) or every object. */
+static void trim_ul_check(void **objs, int n, int keep, uint64_t id, int refilled) {
+    for (int i = 0; i < n; i += refilled ? 1 : keep) {
+        subpage_check(objs[i], trim_ul_payload(i), trim_ul_tag(id, i, keep, refilled));
+    }
+}
+
+/* Waits for `wait_trims` more trims (so one whole trim ran after the caller
+ * flushed), checking while it waits and once more after. */
+static void trim_ul_wait(void **objs, int n, int keep, uint64_t id, int refilled, int wait_trims) {
+    int t0 = atomic_load_explicit(&g_trim_ul.trims, memory_order_acquire);
+    while (atomic_load_explicit(&g_trim_ul.trims, memory_order_acquire) - t0 < wait_trims) {
+        trim_ul_check(objs, n, keep, id, refilled);
+    }
+    trim_ul_check(objs, n, keep, id, refilled);
+}
+
+/* Allocates n objects, frees all but every keep-th, waits for `wait_trims`
+ * more trims and checks the survivors, then refills (waking hidden slots)
+ * and checks everything before freeing it. */
+static void trim_ul_cycle(void **objs, int n, int keep, uint64_t id, int wait_trims) {
+    for (int i = 0; i < n; i++) {
+        objs[i] = pion_alloc_uninit(trim_ul_payload(i), PION_TAG_STRUCT, NULL);
+        subpage_fill(objs[i], trim_ul_payload(i), trim_ul_tag(id, i, keep, 0));
+    }
+    for (int i = 0; i < n; i++) {
+        if (i % keep) {
+            pion_rc_dec(objs[i]);
+            objs[i] = NULL;
+        }
+    }
+    pion_rt_trim_thread();
+    trim_ul_wait(objs, n, keep, id, 0, wait_trims);
+    for (int i = 0; i < n; i++) {
+        if (!objs[i]) {
+            objs[i] = pion_alloc_uninit(trim_ul_payload(i), PION_TAG_STRUCT, NULL);
+            subpage_fill(objs[i], trim_ul_payload(i), trim_ul_tag(id, i, keep, 1));
+        }
+    }
+    trim_ul_wait(objs, n, keep, id, 1, wait_trims);
+    for (int i = 0; i < n; i++) pion_rc_dec(objs[i]);
+}
+
+static void trim_ul_trimmer(void *arg) {
+    (void)arg;
+    while (atomic_load_explicit(&g_trim_ul.ready, memory_order_acquire) < TRIM_UL_PINNERS) {
+    }
+    for (uint32_t i = 0; !atomic_load_explicit(&g_trim_ul.stop, memory_order_acquire); i++) {
+        /* Two large blocks freed into the cache that this trim drains. */
+        uint32_t big = 300000u + (i & 7u) * 40000u;
+        unsigned char *a = pion_alloc_uninit(big, PION_TAG_STRUCT, NULL);
+        unsigned char *b = pion_alloc_uninit(big + 70000u, PION_TAG_STRUCT, NULL);
+        a[0] = a[big - 1u] = 0x5a;
+        b[0] = b[big + 69999u] = 0xa5;
+        assert(a[0] == 0x5a && b[big + 69999u] == 0xa5);
+        pion_rc_dec(a);
+        pion_rc_dec(b);
+        pion_rt_trim();
+        atomic_fetch_add_explicit(&g_trim_ul.trims, 1, memory_order_release);
+    }
+}
+
+#ifdef PION_TEST_SCOPE_REAP_HOOK
+extern void (*pion_test_vm_release_hook)(void *addr, size_t len);
+/* Slab pages the pinners watch, and how often a trim handed back a range
+ * of each (from the release itself, after the slab lock). */
+enum { TRIM_UL_WATCH = 32 };
+static _Atomic(uintptr_t) g_trim_ul_watch[TRIM_UL_WATCH];
+static atomic_int g_trim_ul_hits[TRIM_UL_WATCH];
+static atomic_int g_trim_ul_nwatch;
+
+static void trim_ul_release_hook(void *addr, size_t len) {
+    (void)len;
+    int n = atomic_load_explicit(&g_trim_ul_nwatch, memory_order_acquire);
+    for (int i = 0; i < n && i < TRIM_UL_WATCH; i++) {
+        if ((((uintptr_t)addr) & ~(uintptr_t)65535u) == atomic_load(&g_trim_ul_watch[i])) {
+            atomic_fetch_add(&g_trim_ul_hits[i], 1);
+        }
+    }
+}
+#endif
+
+/* Fills pages of the 1536 B class (no other thread of this test uses it), so
+ * every page but the last has all its slots issued, then keeps only the
+ * objects inside each page's first granule: once a whole trim ran after the
+ * flush, the concurrent trimmer has handed back every other granule of
+ * those pages outside the slab lock, while the kept objects stay intact. */
+static void trim_ul_advise_pages(void) {
+    enum { M = 6 * 41 + 1 };
+    void *objs[M];
+    const uint32_t payload = 1536u - (uint32_t)sizeof(PionHeader);
+    uint32_t gran = subpage_os_page();
+    if (gran < 4096u) gran = 4096u;
+    int64_t st[8] = {0};
+    pion_rt_allocator_stats(st, 8);
+    /* Only VM slab pages (64 KiB) with granules smaller than a page. */
+    if (st[1] != 65536 || gran >= 65536u) return;
+    size_t kept = 0;
+    for (int i = 0; i < M; i++) {
+        objs[i] = pion_alloc_uninit(payload, PION_TAG_STRUCT, NULL);
+        subpage_fill(objs[i], payload, 0xad0000u + (uint64_t)i);
+    }
+#ifdef PION_TEST_SCOPE_REAP_HOOK
+    /* 8 watch entries of this thread (its 7 pages at most). */
+    int w0 = atomic_fetch_add(&g_trim_ul_nwatch, 8), nw = 0;
+    assert(w0 + 8 <= TRIM_UL_WATCH);
+#endif
+    for (int i = 0; i < M; i++) {
+        uintptr_t slot = (uintptr_t)objs[i] - sizeof(PionHeader);
+        if ((slot & 65535u) + 1536u > gran) {
+            pion_rc_dec(objs[i]);
+            objs[i] = NULL;
+            continue;
+        }
+        kept++;
+#ifdef PION_TEST_SCOPE_REAP_HOOK
+        /* One entry per page (objects of a page are consecutive). */
+        uintptr_t pg = slot & ~(uintptr_t)65535u;
+        if (nw == 0 || atomic_load(&g_trim_ul_watch[w0 + nw - 1]) != pg) {
+            assert(nw < 8);
+            atomic_store(&g_trim_ul_hits[w0 + nw], 0);
+            atomic_store(&g_trim_ul_watch[w0 + nw], pg);
+            nw++;
+        }
+#endif
+    }
+    pion_rt_trim_thread();
+    int t0 = atomic_load_explicit(&g_trim_ul.trims, memory_order_acquire);
+    while (atomic_load_explicit(&g_trim_ul.trims, memory_order_acquire) - t0 < 2) {
+    }
+#ifdef PION_TEST_SCOPE_REAP_HOOK
+    /* At least the 5 full pages this thread owns alone went through the
+     * release of a trim (fails if that release is skipped). */
+    int hit_pages = 0;
+    for (int k = 0; k < nw; k++) hit_pages += atomic_load(&g_trim_ul_hits[w0 + k]) > 0;
+    assert(hit_pages >= 5);
+#endif
+    pion_rt_allocator_stats(st, 8);
+    assert(st[7] >= (int64_t)(5u * (65536u / gran - 1u) * gran));
+    assert(kept > 0);
+    for (int i = 0; i < M; i++) {
+        if (objs[i]) {
+            subpage_check(objs[i], payload, 0xad0000u + (uint64_t)i);
+            pion_rc_dec(objs[i]);
+        }
+    }
+}
+
+static void trim_ul_pinner(void *arg) {
+    (void)arg;
+    void **objs = (void **)malloc(TRIM_UL_N * sizeof(void *));
+    assert(objs);
+    atomic_fetch_add_explicit(&g_trim_ul.ready, 1, memory_order_release);
+    trim_ul_advise_pages();
+    for (int r = 0; r < TRIM_UL_ROUNDS; r++) {
+        uint64_t id = atomic_fetch_add(&g_trim_ul.next_id, 1u);
+        trim_ul_cycle(objs, TRIM_UL_N, TRIM_UL_KEEP, id, 2);
+    }
+    free(objs);
+}
+
+/* Exits right after its objects die, often while a trim still releases
+ * granules of its pages. */
+static void trim_ul_short(void *arg) {
+    (void)arg;
+    void *objs[600];
+    uint64_t id = atomic_fetch_add(&g_trim_ul.next_id, 1u);
+    trim_ul_cycle(objs, 600, 5, id, 1);
+}
+
+static void test_mt_trim_unlocked_syscalls_stress(void) {
+    atomic_store(&g_trim_ul.stop, 0);
+    atomic_store(&g_trim_ul.ready, 0);
+    atomic_store(&g_trim_ul.trims, 0);
+#ifdef PION_TEST_SCOPE_REAP_HOOK
+    atomic_store(&g_trim_ul_nwatch, 0);
+    for (int k = 0; k < TRIM_UL_WATCH; k++) atomic_store(&g_trim_ul_watch[k], 0);
+    pion_test_vm_release_hook = trim_ul_release_hook;
+#endif
+    void *trim_sc = pion_scope_begin();
+    pion_scope_spawn(trim_sc, trim_ul_trimmer, NULL);
+    void *pin_sc = pion_scope_begin();
+    for (int w = 0; w < TRIM_UL_PINNERS; w++) pion_scope_spawn(pin_sc, trim_ul_pinner, NULL);
+    for (int r = 0; r < 16; r++) {
+        void *sc = pion_scope_begin();
+        for (int w = 0; w < 3; w++) pion_scope_spawn(sc, trim_ul_short, NULL);
+        pion_scope_end(sc);
+    }
+    pion_scope_end(pin_sc);
+    atomic_store_explicit(&g_trim_ul.stop, 1, memory_order_release);
+    pion_scope_end(trim_sc);
+#ifdef PION_TEST_SCOPE_REAP_HOOK
+    pion_test_vm_release_hook = NULL;
+#endif
+    pion_rt_trim();
+    int64_t st[13] = {0};
+    pion_rt_allocator_stats(st, 13);
+    assert(st[12] == 0); /* the last trim drained the large-block cache */
+    printf("[PASS] mt_trim_unlocked_syscalls_stress (%d trims vs %d pinners + 48 exiting threads)\n",
+           atomic_load(&g_trim_ul.trims), TRIM_UL_PINNERS);
+}
+
 /* A retired 1 KiB-class page whose live slots all sit inside granule 0: trim
  * hides every free slot (no visible free slot left on the page). After the
  * hidden slots are handed out again and a few freed, the next trim must count
@@ -13472,6 +13697,9 @@ int main(int argc, char **argv) {
             test_slab_subpage_reclaim();
             test_slab_mtu_remote();
             return 0;
+        } else if (strcmp(argv[i], "--trim-unlocked") == 0) {
+            test_mt_trim_unlocked_syscalls_stress();
+            return 0;
         } else if (strcmp(argv[i], "--slab-thp") == 0) {
             test_slab_thp();
             return 0;
@@ -13604,6 +13832,7 @@ int main(int argc, char **argv) {
     test_auto_trim_live_heap_geometric_backoff();
     test_mt_main_thread_doorbell_flush();
     test_mt_doorbell_concurrent_trim_stress();
+    test_mt_trim_unlocked_syscalls_stress();
 #ifndef _WIN32
     test_panic_hook();
 #endif
