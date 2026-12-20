@@ -4,7 +4,7 @@ set -eu
 # std/fs cross-process E2E (Linux, macOS, Windows MSYS2). Steps 1-6 live in
 # std/fs/e2e/app/main_test.pion as `test "..." (w : World)` blocks that drive
 # the package's own executable (`[test] build_bin = true`) through std/cmdtest;
-# steps 7-14 are still shell below.
+# steps 7-15 are driven below.
 PIONC="${1:-}"
 if [ -z "$PIONC" ] || [ ! -x "$PIONC" ]; then
   echo "usage: $0 <path-to-pionc>" >&2
@@ -263,4 +263,8 @@ else
   echo "std/fs e2e: named pipe client SKIPPED (Windows only)"
 fi
 
-echo "[PASS] std/fs e2e (World tests: find / find -L loop-safe / -maxdepth / prune, cp -r incl. read-only + links, rm -rf without leaving the tree, streaming hash, cross-process locks incl. killed holder, IoError kinds + ? in Result[_, String] callers; shell: copy_all, mv via move_path (rename / copy + remove across devices), create_dir_all and write_atomic raced between processes, write_atomic past RLIMIT_FSIZE, read_file of a FIFO, a named pipe client on Windows)"
+# 15. SQLite in another process uses the same pending and reserved bytes.
+PYTHON=$(python3 -c 'import sys; sys.stdout.write(sys.executable)')
+"$APP" drive-sqlite-lock "$TMP_DIR/locks.db" "$PYTHON" "$ROOT_DIR/std/fs/e2e/sqlite_lock.py"
+
+echo "[PASS] std/fs e2e (World tests: find / find -L loop-safe / -maxdepth / prune, cp -r incl. read-only + links, rm -rf without leaving the tree, streaming hash, cross-process locks incl. killed holder, IoError kinds + ? in Result[_, String] callers; shell: copy_all, mv via move_path (rename / copy + remove across devices), create_dir_all and write_atomic raced between processes, write_atomic past RLIMIT_FSIZE, read_file of a FIFO, a named pipe client on Windows, SQLite byte-range lock interoperability)"

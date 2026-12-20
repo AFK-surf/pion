@@ -38,6 +38,7 @@
 #include "pion_ioerr.h"
 #include "fs_scratch.h"
 #include "fs_list.h"
+#include "fs_lock_range.h"
 
 #ifdef __APPLE__
 #include <copyfile.h>
@@ -224,6 +225,26 @@ int32_t pion_fs_std_sync(int64_t h, char *err_buf, int32_t err_cap) {
         return -1;
     }
     return 0;
+}
+
+int32_t pion_fs_std_sync_full(int64_t h, char *err_buf, int32_t err_cap) {
+#ifdef __APPLE__
+    if (h < 0) {
+        set_err(err_buf, err_cap, PION_IOERR_INVALID_INPUT, "sync_full: file is closed");
+        return -1;
+    }
+    int rc;
+    do {
+        rc = fcntl((int)h, F_FULLFSYNC, 0);
+    } while (rc != 0 && errno == EINTR);
+    if (rc == 0) return 0;
+    int e = errno;
+    if (e != ENOTSUP && e != EINVAL && e != ENODEV && e != ENOTTY) {
+        set_errno_err(err_buf, err_cap, "fcntl(F_FULLFSYNC) failed", e);
+        return -1;
+    }
+#endif
+    return pion_fs_std_sync(h, err_buf, err_cap);
 }
 
 int32_t pion_fs_std_fchmod(int64_t h, int32_t mode, char *err_buf, int32_t err_cap) {
@@ -1462,46 +1483,71 @@ int32_t pion_fs_std_unlock(int64_t h, int32_t ranges, char *err_buf, int32_t err
     return 0;
 }
 
+/* 0 success, 1 nonblocking contention (leaves errno), -1 error. */
+static int record_lock_range(int64_t h, int64_t offset, int64_t len, int type,
+                             int cmd, struct flock *fl, char *err_buf, int32_t err_cap) {
+    if (h < 0 || !fs_normalize_lock_range(&offset, &len)) {
+        set_err(err_buf, err_cap, PION_IOERR_INVALID_INPUT,
+                h < 0 ? "record lock: file is closed" : "invalid record lock range");
+        return -1;
+    }
+    *fl = (struct flock){ .l_type = type, .l_whence = SEEK_SET, .l_start = offset, .l_len = len };
+    int rc;
+    do {
+        rc = fcntl((int)h, cmd, fl);
+    } while (rc != 0 && errno == EINTR);
+    if (rc == 0) return 0;
+    int e = errno;
+    if (cmd == F_SETLK && type != F_UNLCK && (e == EACCES || e == EAGAIN)) return 1;
+    const char *step = cmd == F_GETLK ? "fcntl(F_GETLK) failed" :
+                       cmd == F_SETLKW ? "fcntl(F_SETLKW) failed" : "fcntl(F_SETLK) failed";
+    set_errno_err(err_buf, err_cap, step, e);
+    return -1;
+}
+
+int32_t pion_fs_std_lock_range(int64_t h, int64_t offset, int64_t len, int32_t shared,
+                               int32_t nonblock, char *err_buf, int32_t err_cap) {
+    struct flock fl;
+    return record_lock_range(h, offset, len, shared ? F_RDLCK : F_WRLCK,
+                             nonblock ? F_SETLK : F_SETLKW, &fl, err_buf, err_cap);
+}
+
+int32_t pion_fs_std_unlock_range(int64_t h, int64_t offset, int64_t len, char *err_buf, int32_t err_cap) {
+    struct flock fl;
+    return record_lock_range(h, offset, len, F_UNLCK, F_SETLK, &fl, err_buf, err_cap);
+}
+
 int32_t pion_fs_std_mark_lock_owner(int64_t h, char *err_buf, int32_t err_cap) {
     if (h < 0) {
         set_err(err_buf, err_cap, PION_IOERR_INVALID_INPUT, "mark_lock_owner: file is closed");
         return -1;
     }
-    struct flock fl = { .l_type = F_WRLCK, .l_whence = SEEK_SET, .l_start = 0, .l_len = 0 };
-    int rc;
-    do {
-        rc = fcntl((int)h, F_SETLK, &fl);
-    } while (rc != 0 && errno == EINTR);
-    if (rc == 0) return 0;
-    int e = errno;
-    if (e == EACCES || e == EAGAIN) {
-        set_errno_err_kind(err_buf, err_cap, PION_IOERR_WOULD_BLOCK, "fcntl(F_SETLK) failed", e);
-    } else {
-        set_errno_err(err_buf, err_cap, "fcntl(F_SETLK) failed", e);
-    }
+    struct flock fl;
+    int rc = record_lock_range(h, 0, 0, F_WRLCK, F_SETLK, &fl, err_buf, err_cap);
+    if (rc != 1) return rc;
+    set_errno_err_kind(err_buf, err_cap, PION_IOERR_WOULD_BLOCK, "fcntl(F_SETLK) failed", errno);
     return -1;
 }
 
 /* 0 unlocked, 1 conflicting lock with a PID, 2 conflicting lock with no PID,
- * -1 error. F_GETLK only inspects the conflict for a hypothetical write lock. */
+ * -1 error. F_GETLK inspects a hypothetical shared or exclusive lock. */
+int32_t pion_fs_std_lock_owner_range(int64_t h, int64_t offset, int64_t len, int32_t shared,
+                                    int64_t *out_pid, char *err_buf, int32_t err_cap) {
+    struct flock fl;
+    if (record_lock_range(h, offset, len, shared ? F_RDLCK : F_WRLCK,
+                          F_GETLK, &fl, err_buf, err_cap) < 0) return -1;
+    if (fl.l_type == F_UNLCK) return 0;
+    if (fl.l_pid <= 0) return 2;
+    *out_pid = (int64_t)fl.l_pid;
+    return 1;
+}
+
 int32_t pion_fs_std_lock_owner(int64_t h, int64_t *out_pid, char *err_buf, int32_t err_cap) {
     if (h < 0) {
         set_err(err_buf, err_cap, PION_IOERR_INVALID_INPUT, "lock_owner: file is closed");
         return -1;
     }
-    struct flock fl = { .l_type = F_WRLCK, .l_whence = SEEK_SET, .l_start = 0, .l_len = 0 };
-    int rc;
-    do {
-        rc = fcntl((int)h, F_GETLK, &fl);
-    } while (rc != 0 && errno == EINTR);
-    if (rc != 0) {
-        set_errno_err(err_buf, err_cap, "fcntl(F_GETLK) failed", errno);
-        return -1;
-    }
-    if (fl.l_type == F_UNLCK) return 0;
-    if (fl.l_pid <= 0) return 2;
-    *out_pid = (int64_t)fl.l_pid;
-    return 1;
+    return pion_fs_std_lock_owner_range(h, 0, 0, 0, out_pid, err_buf, err_cap);
 }
 
 /* ---- atomic exchange, symlinks ------------------------------------------ */

@@ -36,6 +36,7 @@
 #include "fs_scratch.h"
 #include "fs_list.h"
 #include "fs_path_ns.h"
+#include "fs_lock_range.h"
 
 #define FS_O_READ 1
 #define FS_O_WRITE 2
@@ -555,6 +556,10 @@ int32_t pion_fs_std_sync(int64_t h, char *err_buf, int32_t err_cap) {
         return -1;
     }
     return 0;
+}
+
+int32_t pion_fs_std_sync_full(int64_t h, char *err_buf, int32_t err_cap) {
+    return pion_fs_std_sync(h, err_buf, err_cap);
 }
 
 static DWORD unlock_ranges(int64_t h, int32_t ranges) {
@@ -1787,6 +1792,57 @@ int32_t pion_fs_std_unlock(int64_t h, int32_t ranges, char *err_buf, int32_t err
         return -1;
     }
     return 0;
+}
+
+static int win_lock_range(int64_t h, int64_t offset, int64_t len, OVERLAPPED *ov,
+                          uint64_t *span, char *err_buf, int32_t err_cap) {
+    if (h < 0 || !fs_normalize_lock_range(&offset, &len)) {
+        set_err(err_buf, err_cap, PION_IOERR_INVALID_INPUT,
+                h < 0 ? "range lock: file is closed" : "invalid lock range");
+        return 0;
+    }
+    *ov = (OVERLAPPED){ 0 };
+    ov->Offset = (DWORD)offset;
+    ov->OffsetHigh = (DWORD)((uint64_t)offset >> 32);
+    /* Like the whole-file lock, include any future growth past EOF. */
+    *span = len == 0 ? UINT64_MAX - (uint64_t)offset : (uint64_t)len;
+    return 1;
+}
+
+int32_t pion_fs_std_lock_range(int64_t h, int64_t offset, int64_t len, int32_t shared,
+                               int32_t nonblock, char *err_buf, int32_t err_cap) {
+    OVERLAPPED ov;
+    uint64_t span;
+    if (!win_lock_range(h, offset, len, &ov, &span, err_buf, err_cap)) return -1;
+    DWORD flags = (shared ? 0 : LOCKFILE_EXCLUSIVE_LOCK) | (nonblock ? LOCKFILE_FAIL_IMMEDIATELY : 0);
+    /* File uses synchronous handles, so a blocking request waits in LockFileEx. */
+    if (LockFileEx(to_handle(h), flags, 0, (DWORD)span, (DWORD)(span >> 32), &ov)) return 0;
+    DWORD e = GetLastError();
+    if (nonblock && (e == ERROR_LOCK_VIOLATION || e == ERROR_IO_PENDING)) return 1;
+    set_win_err(err_buf, err_cap, "LockFileEx failed", e);
+    return -1;
+}
+
+int32_t pion_fs_std_unlock_range(int64_t h, int64_t offset, int64_t len, char *err_buf, int32_t err_cap) {
+    OVERLAPPED ov;
+    uint64_t span;
+    if (!win_lock_range(h, offset, len, &ov, &span, err_buf, err_cap)) return -1;
+    if (UnlockFileEx(to_handle(h), 0, (DWORD)span, (DWORD)(span >> 32), &ov)) return 0;
+    set_win_err(err_buf, err_cap, "UnlockFileEx failed", GetLastError());
+    return -1;
+}
+
+int32_t pion_fs_std_lock_owner_range(int64_t h, int64_t offset, int64_t len, int32_t shared,
+                                    int64_t *out_pid, char *err_buf, int32_t err_cap) {
+    (void)shared;
+    (void)out_pid;
+    if (h < 0 || !fs_normalize_lock_range(&offset, &len)) {
+        set_err(err_buf, err_cap, PION_IOERR_INVALID_INPUT,
+                h < 0 ? "range lock: file is closed" : "invalid lock range");
+    } else {
+        set_err(err_buf, err_cap, PION_IOERR_UNSUPPORTED, "unsupported: lock_owner_range");
+    }
+    return -1;
 }
 
 int32_t pion_fs_std_mark_lock_owner(int64_t h, char *err_buf, int32_t err_cap) {

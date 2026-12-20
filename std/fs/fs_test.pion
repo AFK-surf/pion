@@ -3480,6 +3480,55 @@ test "record lock owner on writable, read-only and closed files" (w : World) {
   must(remove_all(w, root), "cleanup")
 }
 
+test "byte-range locks preserve file size and cursor" (w : World) {
+  let root = w_root(w, "range-lock")
+  let p = join(root, "lock")
+  let f = must(open(w, p, OpenOptions::{ ..open_options(), write: true, create: true }), "open")
+  let other = must(open(w, p, OpenOptions::{ ..open_options(), write: true }), "open second handle")
+  let far = 4294967300L
+  must(lock_range(w, f, far + 1L, -1L), "lock backwards past 4 GiB")
+  if is_windows() {
+    check(!must(try_lock_range(w, other, far, 1L), "try overlapping"), "high-offset lock conflicts")
+    let _ = must_kind(lock_owner_range(w, other, far, 1L, false), ioerr::ErrorKind::Unsupported, "query on Windows")
+  } else {
+    check(must(lock_owner_range(w, other, far, 1L, false), "query own lock") is LockOwner::Unlocked, "own lock is invisible")
+  }
+  check(must(try_lock_range(w, other, far - 1L, 1L), "try adjacent"), "adjacent range is available")
+  must(unlock_range(w, other, far - 1L, 1L), "unlock adjacent")
+  must(unlock_range(w, f, far, 1L), "unlock normalized range")
+  must(lock_range_shared(w, f, far, 0L), "lock through EOF")
+  check(must(try_lock_range_shared(w, other, far + far, 1L), "shared alongside"), "shared ranges can overlap")
+  if is_windows() {
+    check(!must(try_lock_range(w, other, far + 1L, 1L), "try exclusive"), "open-ended lock includes future growth")
+  }
+  must(unlock_range(w, other, far + far, 1L), "unlock shared subrange")
+  must(unlock_range(w, f, far, 0L), "unlock open-ended")
+  check(must(tell(w, f), "cursor") == 0L, "cursor is unchanged")
+  check(must(file_metadata(w, f), "metadata").size == 0L, "locking does not grow file")
+  let invalid = ioerr::ErrorKind::InvalidInput
+  let _ = must_kind(try_lock_range(w, f, -1L, 0L), invalid, "negative offset")
+  let _ = must_kind(try_lock_range_shared(w, f, 1L, -2L), invalid, "range before start")
+  let _ = must_kind(unlock_range(w, f, 9223372036854775807L, 2L), invalid, "range overflow")
+  must(close(w, other), "close second handle")
+  must(close(w, f), "close file")
+  let _ = must_kind(lock_range(w, f, 0L, 1L), invalid, "lock on closed file")
+  let _ = must_kind(unlock_range(w, f, 0L, 1L), invalid, "unlock on closed file")
+  let _ = must_kind(lock_owner_range(w, f, 0L, 1L, false), invalid, "query on closed file")
+  must(remove_all(w, root), "cleanup")
+}
+
+test "sync_full on an open and closed file" (w : World) {
+  let root = w_root(w, "sync-full")
+  let p = join(root, "file")
+  let f = must(create(w, p), "create")
+  must(write_str(w, f, "full sync"), "write")
+  must(sync_full(w, f), "sync")
+  must(close(w, f), "close")
+  check(must(read_file(w, p), "read synced file").to_string() == "full sync", "synced data")
+  let _ = must_kind(sync_full(w, f), ioerr::ErrorKind::InvalidInput, "sync on closed file")
+  must(remove_all(w, root), "cleanup")
+}
+
 test "Dir operations stay anchored and children outlive their parent" (w : World) {
   let root = w_root(w, "anchor")
   let d = must(open_dir(w, root), "root")

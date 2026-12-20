@@ -34,6 +34,8 @@ extern "C" fn c_fs_sync_dir(path : Ptr, len : Int, err_buf : Ptr, err_cap : Int)
 
 extern "C" fn c_fs_sync(h : Int64, err_buf : Ptr, err_cap : Int) -> Int = "pion_fs_std_sync"
 
+extern "C" fn c_fs_sync_full(h : Int64, err_buf : Ptr, err_cap : Int) -> Int = "pion_fs_std_sync_full"
+
 extern "C" fn c_fs_close(h : Int64, ranges : Int, err_buf : Ptr, err_cap : Int) -> Int = "pion_fs_std_close"
 
 extern "C" fn c_fs_set_len(h : Int64, size : Int64, err_buf : Ptr, err_cap : Int) -> Int = "pion_fs_std_set_len"
@@ -126,6 +128,28 @@ extern "C" fn c_fs_unlock(h : Int64, ranges : Int, err_buf : Ptr, err_cap : Int)
 extern "C" fn c_fs_mark_lock_owner(h : Int64, err_buf : Ptr, err_cap : Int) -> Int = "pion_fs_std_mark_lock_owner"
 
 extern "C" fn c_fs_lock_owner(h : Int64, out_pid : Ptr, err_buf : Ptr, err_cap : Int) -> Int = "pion_fs_std_lock_owner"
+
+extern "C" fn c_fs_lock_range(
+  h : Int64,
+  offset : Int64,
+  len : Int64,
+  shared : Int,
+  nonblock : Int,
+  err_buf : Ptr,
+  err_cap : Int,
+) -> Int = "pion_fs_std_lock_range"
+
+extern "C" fn c_fs_unlock_range(h : Int64, offset : Int64, len : Int64, err_buf : Ptr, err_cap : Int) -> Int = "pion_fs_std_unlock_range"
+
+extern "C" fn c_fs_lock_owner_range(
+  h : Int64,
+  offset : Int64,
+  len : Int64,
+  shared : Int,
+  out_pid : Ptr,
+  err_buf : Ptr,
+  err_cap : Int,
+) -> Int = "pion_fs_std_lock_owner_range"
 
 extern "C" fn c_fs_chmod(path : Ptr, len : Int, mode : Int, err_buf : Ptr, err_cap : Int) -> Int = "pion_fs_std_chmod"
 
@@ -829,6 +853,15 @@ pub fn sync(w : World, f : File) -> Result[Unit, ioerr::IoError] {
 fn sync_impl(f : File) -> Result[Unit, ioerr::IoError] {
   let err_buf = new_err_buf()
   ok_unit(c_fs_sync(f.handle, err_buf, ERR_BUF_CAP), err_buf)
+}
+
+/// Requests a device-cache flush on macOS / iOS (`F_FULLFSYNC`).
+/// Falls back to `fsync` there on `ENOTSUP`, `EINVAL`, `ENODEV` or `ENOTTY`.
+/// Other platforms use the same operation as `sync`.
+pub fn sync_full(w : World, f : File) -> Result[Unit, ioerr::IoError] {
+  let _ = w
+  let err_buf = new_err_buf()
+  ok_unit(c_fs_sync_full(f.handle, err_buf, ERR_BUF_CAP), err_buf)
 }
 
 /// Closes the handle (releasing any lock it holds). Idempotent: closing a
@@ -1655,10 +1688,10 @@ pub fn utimes_nofollow_now(w : World, path : String) -> Result[Unit, ioerr::IoEr
 // ---- locks ----------------------------------------------------------------
 
 fn lock_impl(f : File, shared : Bool, nonblock : Bool) -> Result[Bool, ioerr::IoError] {
-  lock_range(f, shared, nonblock, 1)
+  lock_file_impl(f, shared, nonblock, 1)
 }
 
-fn lock_range(f : File, shared : Bool, nonblock : Bool, span : Int) -> Result[Bool, ioerr::IoError] {
+fn lock_file_impl(f : File, shared : Bool, nonblock : Bool, span : Int) -> Result[Bool, ioerr::IoError] {
   let err_buf = new_err_buf()
   let rc = c_fs_lock(f.handle, span, if shared { 1 } else { 0 }, if nonblock { 1 } else { 0 }, err_buf, ERR_BUF_CAP)
   if rc == 0 {
@@ -1677,7 +1710,7 @@ fn lock_range(f : File, shared : Bool, nonblock : Bool, span : Int) -> Result[Bo
 /// read or write anywhere in the file. Release with `unlock` or `close`.
 pub fn lock_whole(w : World, f : File) -> Result[Unit, ioerr::IoError] {
   let _ = w
-  match lock_range(f, false, false, 2) {
+  match lock_file_impl(f, false, false, 2) {
     Ok(_) => Ok(())
     Err(e) => Err(e)
   }
@@ -1686,13 +1719,13 @@ pub fn lock_whole(w : World, f : File) -> Result[Unit, ioerr::IoError] {
 /// Non-blocking `lock_whole`: returns false on contention.
 pub fn try_lock_whole(w : World, f : File) -> Result[Bool, ioerr::IoError] {
   let _ = w
-  lock_range(f, false, true, 2)
+  lock_file_impl(f, false, true, 2)
 }
 
 /// Try a shared whole-file lock, returning false on contention.
 pub fn try_lock_shared_whole(w : World, f : File) -> Result[Bool, ioerr::IoError] {
   let _ = w
-  lock_range(f, true, true, 2)
+  lock_file_impl(f, true, true, 2)
 }
 
 /// Takes an exclusive lock on `f`, waiting while another handle holds any
@@ -1732,8 +1765,8 @@ pub fn try_lock_shared(w : World, f : File) -> Result[Bool, ioerr::IoError] {
   lock_impl(f, true, true)
 }
 
-/// Releases this handle's `flock` or `LockFileEx` locks (`Ok` when it holds
-/// none). POSIX record locks from `mark_lock_owner` have a separate lifetime.
+/// Releases locks acquired by the `lock` and `lock_whole` families.
+/// Range locks are released with `unlock_range` or `close`.
 pub fn unlock(w : World, f : File) -> Result[Unit, ioerr::IoError] {
   let _ = w
   unlock_impl(f)
@@ -1765,10 +1798,14 @@ pub fn lock_owner(w : World, f : File) -> Result[LockOwner, ioerr::IoError] {
   let err_buf = new_err_buf()
   let out = new_meta_buf()
   let rc = c_fs_lock_owner(f.handle, out, err_buf, ERR_BUF_CAP)
+  take_lock_owner(rc, out, err_buf, f.path)
+}
+
+fn take_lock_owner(rc : Int, out : Ptr, err_buf : Ptr, path : String) -> Result[LockOwner, ioerr::IoError] {
   let pid = if rc == 1 { ptr_read_i64(out, 0L).to_int() } else { 0 }
   free_meta_buf(out)
   if rc < 0 {
-    return Err(ctx(take_err(err_buf), ": " + f.path))
+    return Err(ctx(take_err(err_buf), ": " + path))
   }
   free_err_buf(err_buf)
   match rc {
@@ -1776,6 +1813,74 @@ pub fn lock_owner(w : World, f : File) -> Result[LockOwner, ioerr::IoError] {
     1 => Ok(LockOwner::Locked(pid))
     _ => Ok(LockOwner::LockedUnknownPid)
   }
+}
+
+fn lock_range_impl(f : File, offset : Int64, len : Int64, shared : Bool, nonblock : Bool) -> Result[Bool, ioerr::IoError] {
+  let err_buf = new_err_buf()
+  let rc = c_fs_lock_range(f.handle, offset, len, if shared { 1 } else { 0 }, if nonblock { 1 } else { 0 }, err_buf, ERR_BUF_CAP)
+  if rc < 0 {
+    return Err(ctx(take_err(err_buf), ": " + f.path))
+  }
+  free_err_buf(err_buf)
+  Ok(rc == 0)
+}
+
+/// Takes an exclusive byte-range lock, waiting if needed. A zero length
+/// extends through EOF and future growth. A negative length selects the
+/// bytes immediately preceding `offset`. POSIX record locks are owned by
+/// the process. Closing any descriptor for that inode releases them.
+pub fn lock_range(w : World, f : File, offset : Int64, len : Int64) -> Result[Unit, ioerr::IoError] {
+  let _ = w
+  match lock_range_impl(f, offset, len, false, false) {
+    Ok(_) => Ok(())
+    Err(e) => Err(e)
+  }
+}
+
+/// Takes a shared byte-range lock, waiting if needed. Range and lifetime
+/// rules are the same as for `lock_range`.
+pub fn lock_range_shared(w : World, f : File, offset : Int64, len : Int64) -> Result[Unit, ioerr::IoError] {
+  let _ = w
+  match lock_range_impl(f, offset, len, true, false) {
+    Ok(_) => Ok(())
+    Err(e) => Err(e)
+  }
+}
+
+/// Attempts an exclusive byte-range lock without waiting.
+/// Returns `Ok(false)` on contention.
+pub fn try_lock_range(w : World, f : File, offset : Int64, len : Int64) -> Result[Bool, ioerr::IoError] {
+  let _ = w
+  lock_range_impl(f, offset, len, false, true)
+}
+
+/// Attempts a shared byte-range lock without waiting.
+/// Returns `Ok(false)` on contention.
+pub fn try_lock_range_shared(w : World, f : File, offset : Int64, len : Int64) -> Result[Bool, ioerr::IoError] {
+  let _ = w
+  lock_range_impl(f, offset, len, true, true)
+}
+
+/// Releases record locks in the given range on POSIX. On Windows the
+/// normalized range must match one acquired through this handle exactly.
+pub fn unlock_range(w : World, f : File, offset : Int64, len : Int64) -> Result[Unit, ioerr::IoError] {
+  let _ = w
+  let err_buf = new_err_buf()
+  match ok_unit(c_fs_unlock_range(f.handle, offset, len, err_buf, ERR_BUF_CAP), err_buf) {
+    Ok(_) => Ok(())
+    Err(e) => Err(ctx(e, ": " + f.path))
+  }
+}
+
+/// Reports a conflict with a hypothetical shared or exclusive byte-range
+/// lock, without taking one. Same ownership rules as `lock_owner`.
+/// Returns `Unsupported` on Windows.
+pub fn lock_owner_range(w : World, f : File, offset : Int64, len : Int64, shared : Bool) -> Result[LockOwner, ioerr::IoError] {
+  let _ = w
+  let err_buf = new_err_buf()
+  let out = new_meta_buf()
+  let rc = c_fs_lock_owner_range(f.handle, offset, len, if shared { 1 } else { 0 }, out, err_buf, ERR_BUF_CAP)
+  take_lock_owner(rc, out, err_buf, f.path)
 }
 
 fn unlock_impl(f : File) -> Result[Unit, ioerr::IoError] {

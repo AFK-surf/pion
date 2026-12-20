@@ -385,6 +385,38 @@ fn drive_record_lock(w : World, tmp : String) -> Unit {
   io_println(w, "fs_e2e record lock owner ok")
 }
 
+fn drive_sqlite_lock(w : World, path : String, python : String, fixture : String) -> Unit {
+  let opts = proc::SpawnOptions::{ ..proc::spawn_options(), stdin: proc::Stdio::Pipe, stdout: proc::Stdio::Pipe }
+  let child = mustf(proc::start(w, [python, fixture, path], opts), "start SQLite")
+  let pipe = pipe_of(child)
+  check(read_line_of(w, pipe) == "ready", "SQLite created the database")
+  let f = lock_file(w, path)
+  let pending = 1073741824L
+  let reserved = pending + 1L
+  mustf(fs::lock_range(w, f, pending, 1L), "lock SQLite pending byte")
+  let _ = mustf(proc::child_write_stdin_str(w, child, "try\n"), "ask SQLite to begin")
+  check(read_line_of(w, pipe) == "SELECT SQLITE_BUSY", "SELECT saw Pion's pending lock")
+  check(read_line_of(w, pipe) == "BEGIN IMMEDIATE SQLITE_BUSY", "BEGIN IMMEDIATE saw Pion's lock")
+  mustf(fs::unlock_range(w, f, pending, 1L), "unlock SQLite pending byte")
+  let _ = mustf(proc::child_write_stdin_str(w, child, "retry\n"), "retry SQLite transaction")
+  check(read_line_of(w, pipe) == "committed; reserved", "SQLite committed and began a second write transaction")
+  check(!mustf(fs::try_lock_range(w, f, reserved, 1L), "try SQLite reserved byte"), "SQLite reserves the byte")
+  check(!mustf(fs::try_lock_range_shared(w, f, reserved, 1L), "try shared SQLite reserved byte"), "SQLite has an exclusive lock")
+  if !fs::is_windows() {
+    match mustf(fs::lock_owner_range(w, f, reserved, 1L, false), "query SQLite reserved byte") {
+      fs::LockOwner::Locked(pid) => check(pid == proc::child_pid(child), "SQLite owns the lock")
+      _ => panic("missing SQLite owner PID")
+    }
+  }
+  let _ = mustf(proc::child_write_stdin_str(w, child, "release\n"), "release SQLite transaction")
+  proc::child_close_stdin(w, child)
+  check(exit_code(w, child) == 0, "SQLite exited cleanly")
+  check(mustf(fs::try_lock_range(w, f, reserved, 1L), "try after SQLite commit"), "SQLite released the lock")
+  mustf(fs::unlock_range(w, f, reserved, 1L), "unlock reserved byte")
+  mustf(fs::close(w, f), "close database")
+  io_println(w, "fs_e2e SQLite locks ok: SELECT and BEGIN IMMEDIATE saw SQLITE_BUSY, commit after unlock, Pion contention and reacquisition")
+}
+
 // Keep fixture creation outside the allocation window. Each iteration
 // opens a fresh reader so the benchmark also works with multiple samples.
 bench "read_line" (w : World) {
@@ -772,6 +804,8 @@ pub fn main(w : World) -> Int {
     record_lock_holder(w, rest[0])
   } else if mode == "drive-record-lock" {
     drive_record_lock(w, rest[0])
+  } else if mode == "drive-sqlite-lock" {
+    drive_sqlite_lock(w, rest[0], rest[1], rest[2])
   } else if mode == "config" {
     return tool_config(w, rest[0])
   } else if mode == "upcase" {
@@ -806,7 +840,7 @@ pub fn main(w : World) -> Int {
   } else if mode == "readfile" {
     tool_readfile(w, rest[0])
   } else {
-    panic("usage: fs_e2e rmrf|cpr|cpa|mv|find|hash|mkfixture|hold|hold-shared|wait|drive|hold-record-lock|drive-record-lock|config|upcase|mkdirp-race|atomic-write|atomic-read|atomic-one|nofollow|readfile|mkdeep|fdlimit ...")
+    panic("usage: fs_e2e rmrf|cpr|cpa|mv|find|hash|mkfixture|hold|hold-shared|wait|drive|hold-record-lock|drive-record-lock|drive-sqlite-lock|config|upcase|mkdirp-race|atomic-write|atomic-read|atomic-one|nofollow|readfile|mkdeep|fdlimit ...")
   }
   0
 }
