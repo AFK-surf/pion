@@ -10,6 +10,7 @@ set -eu
 exec python3 - "$@" <<'PYEOF'
 from __future__ import annotations
 import os
+from fnmatch import fnmatchcase
 import re
 import subprocess
 import sys
@@ -52,6 +53,14 @@ TRACKED_ARTIFACT_RE = re.compile(r"\.(?:obj|o|a|lib|exe|dll|so|dylib|pdb)$", re.
 ALLOWED_TRACKED_ARTIFACTS: dict[str, str] = {}
 
 MAX_PIONC_BYTES = 10 * 1024 * 1024  # 10 MB runaway code-bloat ceiling
+# Match within one directory so splits stay charged to their family.
+HOTSPOT_LIMITS = {
+    "cli/ws_dag*.pion": 8210,
+    "core/sig_p2.pion": 9750,
+    "core/sig_p3.pion": 8640,
+    "core/sig*.pion": 26950,
+}
+
 MAX_PIR_TOTAL_LOC = 22000         # P5 bounded-retirement ceiling across all non-test pir_*.pion
 MAX_PIR_QBE_LOC = 10000           # Single-file pir_qbe.pion ceiling
 MAX_QBE_LOC = 25000               # Shared ABI/drop/vtable/driver qbe.pion ceiling, summed over QBE_LEGACY_FILE_RE (post P5-4B retirement)
@@ -983,6 +992,7 @@ def check_repo(repo_root: str, out_dir: str = "") -> list[str]:
 
     # 1. Pure-Pion compiler source tree: no MoonBit/Rust/LLVM files or refs.
     comp_dir = os.path.join(repo_root, "compiler", "src")
+    hotspot_loc = dict.fromkeys(HOTSPOT_LIMITS, 0)
     if os.path.isdir(comp_dir):
         for dirpath, _dirnames, filenames in os.walk(comp_dir):
             for fname in sorted(filenames):
@@ -996,6 +1006,11 @@ def check_repo(repo_root: str, out_dir: str = "") -> list[str]:
                 with open(full, "r", encoding="utf-8", errors="replace") as f:
                     lines = f.readlines()
                 is_test_file = fname.endswith("_test.pion")
+                if not is_test_file:
+                    for pattern in HOTSPOT_LIMITS:
+                        directory, glob = pattern.split("/")
+                        if dirpath == os.path.join(comp_dir, directory) and fnmatchcase(fname, glob):
+                            hotspot_loc[pattern] += len(lines)
                 cur_fn = "<top>"
                 for idx, line in enumerate(lines, start=1):
                     m = FN_DECL_RE.match(line)
@@ -1034,6 +1049,12 @@ def check_repo(repo_root: str, out_dir: str = "") -> list[str]:
                             f"[pir-untyped-norm] split untyped norm predicate in "
                             f"{rel}:{idx} (fn `{cur_fn}`); use `qbe_needs_untyped_val_norm` instead"
                         )
+
+    for pattern, limit in HOTSPOT_LIMITS.items():
+        if hotspot_loc[pattern] > limit:
+            errors.append(
+                f"[loc-budget] compiler/src/{pattern} is {hotspot_loc[pattern]} non-test LOC (limit <= {limit})"
+            )
 
     # 2. vendor/qbe constitution guard: no auto-vectorization / wide vector regclass / LLVM,
     # plus total vendor/qbe/**/*.{c,h}, vendor/qbe/spill.c and vendor/qbe/postopt.c LOC ceilings.
@@ -1355,6 +1376,33 @@ def run_self_test() -> int:
             print("FAIL self-test: clean repo had errors:", errs, file=sys.stderr)
             return 1
 
+        # Exercise both split files and test exclusions at the family limits.
+        os.makedirs(os.path.join(tmp, "compiler", "src", "cli"), exist_ok=True)
+        for pattern, files in (
+            ("cli/ws_dag*.pion", {"cli/ws_dag.pion": 8000, "cli/ws_dag_p2.pion": 210, "cli/ws_dag_test.pion": 1}),
+            ("core/sig_p2.pion", {"core/sig_p2.pion": 9750}),
+            ("core/sig_p3.pion", {"core/sig_p3.pion": 8640}),
+            ("core/sig*.pion", {"core/sig.pion": 8000, "core/sig_p2.pion": 9500, "core/sig_p3.pion": 8400,
+                                "core/sig_extra.pion": 1050, "core/sig_test.pion": 1}),
+        ):
+            paths = []
+            for name, count in files.items():
+                path = os.path.join(tmp, "compiler", "src", name)
+                paths.append(path)
+                with open(path, "w") as f:
+                    f.write("\n" * count)
+            for extra in (0, 1):
+                if extra:
+                    with open(paths[0], "a") as f:
+                        f.write("\n")
+                got = [e for e in check_repo(tmp) if e.startswith("[loc-budget]")]
+                expected = f"[loc-budget] compiler/src/{pattern} is "
+                if len(got) != extra or (extra and not got[0].startswith(expected)):
+                    print(f"FAIL self-test: {pattern} at limit + {extra}: {got}", file=sys.stderr)
+                    return 1
+            for path in paths:
+                os.remove(path)
+
         # Case 1: aliased `.impl_keys` access outside allowlist must fail.
         with open(os.path.join(tmp, "compiler", "src", "core", "qbe.pion"), "a") as f:
             f.write("fn bad_lookup(tc : TypeChecker) -> Unit {\n")
@@ -1572,7 +1620,7 @@ def run_self_test() -> int:
         for e in seam_errs:
             print("FAIL self-test: " + e, file=sys.stderr)
         return 1
-    print("[PASS] check-invariants.sh --self-test (clean + 13 violation gates + cli seams: 14 violations, 7 accepted forms + cas class: 12 violations + tmp names: 5 violations + pionc build: 4 violations + size rows: 7 violations + trap exec: 5 violations + sh func env leak: 22 violations + rc stubs: 7 violations + rc stubs x64: 12 violations)")
+    print("[PASS] check-invariants.sh --self-test (clean + 4 hotspot LOC boundaries + 13 violation gates + cli seams: 14 violations, 7 accepted forms + cas class: 12 violations + tmp names: 5 violations + pionc build: 4 violations + size rows: 7 violations + trap exec: 5 violations + sh func env leak: 22 violations + rc stubs: 7 violations + rc stubs x64: 12 violations)")
     return 0
 
 
