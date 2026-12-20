@@ -3441,30 +3441,17 @@ fn resolve_call_args_impl(
   } else {
     0
   }
-  let slots : Array[Option[Expr]] = []
-  let slot_raw_idx : Array[Int] = []
-  let slot_opt_wrapped : Array[Bool] = []
-  let pos_slots : Array[Int] = []
-  let named_candidates : Array[String] = []
+  let sentinel = EUnit(sp)
+  let out : Array[Expr] = Array::with_capacity(n)
+  let raw_idx : Array[Int] = Array::with_capacity(n)
   let mut k = 0
   while k < n {
-    slots.push(None)
-    slot_raw_idx.push(-1)
-    slot_opt_wrapped.push(false)
-    let p = params[param_offset + k]
-    if p.label_kind == 0 {
-      pos_slots.push(k)
-    }
-    let has_def = match p.default_expr {
-      Some(_) => true
-      None => false
-    }
-    if p.label_kind != 0 || has_def {
-      named_candidates.push(p.name)
-    }
+    out.push(sentinel)
+    raw_idx.push(-1)
     k = k + 1
   }
-  let mut pos_cursor = 0
+  let mut opt_wrapped : Array[Bool] = []
+  let mut pos_scan = 0
   let mut ai = 0
   while ai < raw_args.length() {
     let arg = raw_args[ai]
@@ -3474,11 +3461,7 @@ fn resolve_call_args_impl(
         let mut j = 0
         while j < n {
           let pj = params[param_offset + j]
-          let pj_has_def = match pj.default_expr {
-            Some(_) => true
-            None => false
-          }
-          if pj.name == label && (pj.label_kind != 0 || pj_has_def) {
+          if pj.name == label && (pj.label_kind != 0 || pj.default_expr is Some(_)) {
             found = j
             break
           }
@@ -3487,6 +3470,15 @@ fn resolve_call_args_impl(
         if found < 0 {
           match tc_opt {
             Some(tc) => {
+              let named_candidates : Array[String] = []
+              let mut ci = 0
+              while ci < n {
+                let pc = params[param_offset + ci]
+                if pc.label_kind != 0 || pc.default_expr is Some(_) {
+                  named_candidates.push(pc.name)
+                }
+                ci = ci + 1
+              }
               let fix = match find_closest_name(label, named_candidates, 2) {
                 Some(best) => "did you mean `" + best + "`?"
                 None => "check parameter name in call to `" + fn_name + "`"
@@ -3503,160 +3495,157 @@ fn resolve_call_args_impl(
             }
             None => ()
           }
+        } else if raw_idx[found] >= 0 {
+          match tc_opt {
+            Some(tc) =>
+              tc_err(
+                tc,
+                asp,
+                "E_TYPE_MISMATCH",
+                "duplicate argument `" + label + "` in call to `" + fn_name + "`",
+                "single argument for `" + label + "`",
+                "duplicate `" + label + "`",
+                "remove the duplicate `" + label + "` argument",
+              )
+            None => ()
+          }
         } else {
-          match slots[found] {
-            Some(_) =>
+          let pf = params[param_offset + found]
+          if opt_fwd {
+            if pf.label_kind != 2 {
               match tc_opt {
                 Some(tc) =>
                   tc_err(
                     tc,
                     asp,
                     "E_TYPE_MISMATCH",
-                    "duplicate argument `" + label + "` in call to `" + fn_name + "`",
-                    "single argument for `" + label + "`",
-                    "duplicate `" + label + "`",
-                    "remove the duplicate `" + label + "` argument",
+                    "`" + label + "?=` can only be used for optional `" + label + "?` parameters",
+                    "optional parameter `" + label + "?`",
+                    "non-optional parameter `" + label + "`",
+                    "use `" + label + "=...` instead",
                   )
                 None => ()
               }
-            None => {
-              let pf = params[param_offset + found]
-              if opt_fwd {
-                if pf.label_kind != 2 {
-                  match tc_opt {
-                    Some(tc) =>
-                      tc_err(
-                        tc,
-                        asp,
-                        "E_TYPE_MISMATCH",
-                        "`" + label + "?=` can only be used for optional `" + label + "?` parameters",
-                        "optional parameter `" + label + "?`",
-                        "non-optional parameter `" + label + "`",
-                        "use `" + label + "=...` instead",
-                      )
-                    None => ()
-                  }
-                }
-                slots[found] = Some(expr)
-                slot_raw_idx[found] = ai
-              } else if pf.label_kind == 2 {
-                let syn_sp = Span::{ file: asp.file, line: 0, col: 0 }
-                slots[found] = Some(ECall(EPath("Option", "Some", syn_sp), [expr], asp))
-                slot_raw_idx[found] = ai
-                slot_opt_wrapped[found] = true
-              } else {
-                slots[found] = Some(expr)
-                slot_raw_idx[found] = ai
-              }
             }
+            out[found] = expr
+            raw_idx[found] = ai
+          } else if pf.label_kind == 2 {
+            let syn_sp = Span::{ file: asp.file, line: 0, col: 0 }
+            out[found] = ECall(EPath("Option", "Some", syn_sp), [expr], asp)
+            raw_idx[found] = ai
+            if opt_wrapped.length() == 0 {
+              opt_wrapped = Array::with_capacity(n)
+              let mut oi = 0
+              while oi < n { opt_wrapped.push(false); oi = oi + 1 }
+            }
+            opt_wrapped[found] = true
+          } else {
+            out[found] = expr
+            raw_idx[found] = ai
           }
         }
       }
-      _ =>
-        if pos_cursor < pos_slots.length() {
-          let slot_idx = pos_slots[pos_cursor]
-          pos_cursor = pos_cursor + 1
-          match slots[slot_idx] {
-            Some(_) =>
-              match tc_opt {
-                Some(tc) =>
-                  tc_err(
-                    tc,
-                    expr_span(arg),
-                    "E_TYPE_MISMATCH",
-                    "duplicate argument `" +
-                    params[param_offset + slot_idx].name +
-                    "` in call to `" +
-                    fn_name +
-                    "`",
-                    "single argument",
-                    "duplicate argument",
-                    "pass this argument once",
-                  )
-                None => ()
-              }
-            None => {
-              slots[slot_idx] = Some(arg)
-              slot_raw_idx[slot_idx] = ai
+      _ => {
+        while pos_scan < n && params[param_offset + pos_scan].label_kind != 0 {
+          pos_scan = pos_scan + 1
+        }
+        if pos_scan < n {
+          let slot_idx = pos_scan
+          pos_scan = pos_scan + 1
+          if raw_idx[slot_idx] >= 0 {
+            match tc_opt {
+              Some(tc) =>
+                tc_err(
+                  tc,
+                  expr_span(arg),
+                  "E_TYPE_MISMATCH",
+                  "duplicate argument `" +
+                  params[param_offset + slot_idx].name +
+                  "` in call to `" +
+                  fn_name +
+                  "`",
+                  "single argument",
+                  "duplicate argument",
+                  "pass this argument once",
+                )
+              None => ()
             }
+          } else {
+            out[slot_idx] = arg
+            raw_idx[slot_idx] = ai
           }
         } else {
           match tc_opt {
-            Some(tc) =>
+            Some(tc) => {
+              let mut pos_cnt = 0
+              let mut pi = 0
+              while pi < n {
+                if params[param_offset + pi].label_kind == 0 { pos_cnt = pos_cnt + 1 }
+                pi = pi + 1
+              }
               tc_err(
                 tc,
                 expr_span(arg),
                 "E_TYPE_MISMATCH",
                 "too many positional arguments in call to `" + fn_name + "`",
-                pos_slots.length().to_string() + " positional arg(s)",
+                pos_cnt.to_string() + " positional arg(s)",
                 "extra positional arg",
                 "pass labeled parameters by name (`name=value`) or remove extra argument",
               )
+            }
             None => ()
           }
         }
+      }
     }
     ai = ai + 1
   }
-  let out : Array[Expr] = []
-  let missing : Array[Bool] = []
-  let from_default : Array[Bool] = []
-  let raw_idx : Array[Int] = []
-  let opt_wrapped : Array[Bool] = []
+  let mut missing : Array[Bool] = []
+  let mut from_default : Array[Bool] = []
   k = 0
   while k < n {
-    match slots[k] {
-      Some(e) => {
-        out.push(e)
-        missing.push(false)
-        from_default.push(false)
-        raw_idx.push(slot_raw_idx[k])
-        opt_wrapped.push(slot_opt_wrapped[k])
-      }
-      None => {
-        let pk = params[param_offset + k]
-        match pk.default_expr {
-          Some(def) => {
-            out.push(def)
-            missing.push(false)
-            from_default.push(true)
-            raw_idx.push(-1)
-            opt_wrapped.push(false)
+    if raw_idx[k] < 0 {
+      let pk = params[param_offset + k]
+      match pk.default_expr {
+        Some(def) => {
+          out[k] = def
+          if from_default.length() == 0 {
+            from_default = Array::with_capacity(n)
+            let mut di = 0
+            while di < n { from_default.push(false); di = di + 1 }
           }
-          None =>
-            if pk.label_kind == 2 {
-              out.push(EPath("Option", "None", Span::{ file: sp.file, line: 0, col: 0 }))
-              missing.push(false)
-              from_default.push(false)
-              raw_idx.push(-1)
-              opt_wrapped.push(false)
-            } else {
-              match tc_opt {
-                Some(tc) => {
-                  let hint = if pk.label_kind == 1 {
-                    "pass `" + pk.name + "=...`"
-                  } else {
-                    "provide required argument `" + pk.name + "`"
-                  }
-                  tc_err(
-                    tc,
-                    sp,
-                    "E_TYPE_MISMATCH",
-                    "missing required argument `" + pk.name + "` in call to `" + fn_name + "`",
-                    "argument `" + pk.name + "`",
-                    "missing",
-                    hint,
-                  )
-                }
-                None => ()
-              }
-              out.push(EUnit(sp))
-              missing.push(true)
-              from_default.push(false)
-              raw_idx.push(-1)
-              opt_wrapped.push(false)
-            }
+          from_default[k] = true
         }
+        None =>
+          if pk.label_kind == 2 {
+            out[k] = EPath("Option", "None", Span::{ file: sp.file, line: 0, col: 0 })
+          } else {
+            match tc_opt {
+              Some(tc) => {
+                let hint = if pk.label_kind == 1 {
+                  "pass `" + pk.name + "=...`"
+                } else {
+                  "provide required argument `" + pk.name + "`"
+                }
+                tc_err(
+                  tc,
+                  sp,
+                  "E_TYPE_MISMATCH",
+                  "missing required argument `" + pk.name + "` in call to `" + fn_name + "`",
+                  "argument `" + pk.name + "`",
+                  "missing",
+                  hint,
+                )
+              }
+              None => ()
+            }
+            if missing.length() == 0 {
+              missing = Array::with_capacity(n)
+              let mut mi = 0
+              while mi < n { missing.push(false); mi = mi + 1 }
+            }
+            missing[k] = true
+          }
       }
     }
     k = k + 1
@@ -3715,6 +3704,16 @@ pub fn resolve_call_args_qbe(
 }
 
 ///|
+fn expr_is_simple_default_lit(e : Expr) -> Bool {
+  match e {
+    EInt(_, _) | EInt64(_, _) | EUInt(_, _) | EUInt64(_, _) | EFloat(_, _) |
+    EBool(_, _) | EString(_, _) | EChar(_, _) | EByte(_, _) | EUnit(_) => true
+    EUnary("-", EInt(_, _), _) | EUnary("-", EInt64(_, _), _) | EUnary("-", EFloat(_, _), _) => true
+    _ => false
+  }
+}
+
+///|
 fn make_default_arg_env(
   tc : TypeChecker,
   env : Env,
@@ -3727,6 +3726,7 @@ fn make_default_arg_env(
 ) -> Env {
   let params = decl.params
   let def_scope = env_scopes_new()
+  let empty_sp = span_new("", 0, 0)
   let mut j = 0
   while j < up_to && j < params.length() && j < param_tys.length() {
     let pj = params[j]
@@ -3739,11 +3739,11 @@ fn make_default_arg_env(
         ty: pty,
         is_mut: pj.is_mut,
         is_param: true,
-        decl_span: span_new("", 0, 0),
+        decl_span: empty_sp,
         decl_line: pj.span.line,
-        ty_span: span_new("", 0, 0),
+        ty_span: empty_sp,
         ty_end_col: 0,
-        init_span: span_new("", 0, 0),
+        init_span: empty_sp,
         init_end_col: 0,
         is_unique: false,
         is_send_clo: false,
@@ -3753,44 +3753,54 @@ fn make_default_arg_env(
     )
     j = j + 1
   }
-  let merged_tparams : Array[String] = []
-  let mut ti = 0
-  while ti < env.type_params.length() {
-    merged_tparams.push(env.type_params[ti])
-    ti = ti + 1
-  }
-  ti = 0
-  while ti < extra_type_params.length() {
-    if !str_arr_contains(merged_tparams, extra_type_params[ti]) {
-      merged_tparams.push(extra_type_params[ti])
+  let merged_tparams : Array[String] = if extra_type_params.length() == 0 && decl.type_params.length() == 0 {
+    env.type_params
+  } else {
+    let mt : Array[String] = Array::with_capacity(env.type_params.length() + extra_type_params.length() + decl.type_params.length())
+    let mut ti = 0
+    while ti < env.type_params.length() {
+      mt.push(env.type_params[ti])
+      ti = ti + 1
     }
-    ti = ti + 1
-  }
-  ti = 0
-  while ti < decl.type_params.length() {
-    if !str_arr_contains(merged_tparams, decl.type_params[ti]) {
-      merged_tparams.push(decl.type_params[ti])
-    }
-    ti = ti + 1
-  }
-  let merged_bounds : Map[String, Array[String]] = env.type_bounds.copy()
-  let mut bi = 0
-  while bi < decl.type_bounds.length() {
-    let tb = decl.type_bounds[bi]
-    let ctrs : Array[String] = []
-    let mut ci = 0
-    while ci < tb.traits.length() {
-      let raw_tr = tb.traits[ci]
-      let tr_n = if starts_with_str(raw_tr, "@canon:") || !is_imported {
-        canon_trait_name(tc, raw_tr)
-      } else {
-        raw_tr
+    ti = 0
+    while ti < extra_type_params.length() {
+      if !str_arr_contains(mt, extra_type_params[ti]) {
+        mt.push(extra_type_params[ti])
       }
-      ctrs.push(tr_n)
-      ci = ci + 1
+      ti = ti + 1
     }
-    merged_bounds.set(tb.param, ctrs)
-    bi = bi + 1
+    ti = 0
+    while ti < decl.type_params.length() {
+      if !str_arr_contains(mt, decl.type_params[ti]) {
+        mt.push(decl.type_params[ti])
+      }
+      ti = ti + 1
+    }
+    mt
+  }
+  let merged_bounds : Map[String, Array[String]] = if decl.type_bounds.length() == 0 {
+    env.type_bounds
+  } else {
+    let mb = env.type_bounds.copy()
+    let mut bi = 0
+    while bi < decl.type_bounds.length() {
+      let tb = decl.type_bounds[bi]
+      let ctrs : Array[String] = []
+      let mut ci = 0
+      while ci < tb.traits.length() {
+        let raw_tr = tb.traits[ci]
+        let tr_n = if starts_with_str(raw_tr, "@canon:") || !is_imported {
+          canon_trait_name(tc, raw_tr)
+        } else {
+          raw_tr
+        }
+        ctrs.push(tr_n)
+        ci = ci + 1
+      }
+      mb.set(tb.param, ctrs)
+      bi = bi + 1
+    }
+    mb
   }
   Env::{
     sc: def_scope,
@@ -6803,12 +6813,22 @@ fn check_fn_call(
     return finfo.ret_ty
   }
   let call_diag_mark = tc.diagnostics.length()
+  let mut has_tp = finfo.decl.type_params.length() > 0 || ty_has_tparam(finfo.ret_ty)
+  if !has_tp {
+    let mut tpi = 0
+    while tpi < finfo.param_tys.length() {
+      if ty_has_tparam(finfo.param_tys[tpi]) { has_tp = true; break }
+      tpi = tpi + 1
+    }
+  }
   let arg_unres_tparams : Array[String] = []
-  let subst : Map[String, Ty] = Map([])
-  let subst_modes : Map[String, Int] = Map([])
-  match expected {
-    Some(exp_ty) => unify_tparams_m(finfo.ret_ty, exp_ty, subst, subst_modes, -1)
-    None => ()
+  let subst : Map[String, Ty] = if has_tp { Map([]) } else { tc.empty_ty_map }
+  let subst_modes : Map[String, Int] = if has_tp { Map([]) } else { tc.empty_int_map }
+  if has_tp {
+    match expected {
+      Some(exp_ty) => unify_tparams_m(finfo.ret_ty, exp_ty, subst, subst_modes, -1)
+      None => ()
+    }
   }
   let mut resolved_args = args
   let mut missing_flags : Array[Bool] = []
@@ -6847,30 +6867,32 @@ fn check_fn_call(
     add_arity_edit(tc, sp, args, finfo.param_tys)
   }
   let fnval_exp : Array[String] = []
-  let mut fi_init = 0
-  while fi_init < resolved_args.length() {
-    fnval_exp.push("")
-    fi_init = fi_init + 1
-  }
   let defer_flags : Array[Bool] = []
   let mut has_deferred = false
-  let mut di_init = 0
-  while di_init < resolved_args.length() {
-    let is_miss = di_init < missing_flags.length() && missing_flags[di_init]
-    let is_def = di_init < default_flags.length() && default_flags[di_init]
-    let is_opt_wrap = use_named && di_init < opt_wrapped_flags.length() && opt_wrapped_flags[di_init]
-    let p_has_tp = di_init < finfo.param_tys.length() &&
-      ty_has_tparam(subst_ty(finfo.param_tys[di_init], subst))
-    let dcl = !is_miss &&
-      !is_def &&
-      p_has_tp &&
-      (expr_is_unannotated_closure_arg(resolved_args[di_init], is_opt_wrap) ||
-        expr_is_pending_ident_arg(tc, env, resolved_args[di_init], is_opt_wrap))
-    defer_flags.push(dcl)
-    if dcl {
-      has_deferred = true
+  if has_tp {
+    let mut fi_init = 0
+    while fi_init < resolved_args.length() {
+      fnval_exp.push("")
+      fi_init = fi_init + 1
     }
-    di_init = di_init + 1
+    let mut di_init = 0
+    while di_init < resolved_args.length() {
+      let is_miss = di_init < missing_flags.length() && missing_flags[di_init]
+      let is_def = di_init < default_flags.length() && default_flags[di_init]
+      let is_opt_wrap = use_named && di_init < opt_wrapped_flags.length() && opt_wrapped_flags[di_init]
+      let p_has_tp = di_init < finfo.param_tys.length() &&
+        ty_has_tparam(subst_ty(finfo.param_tys[di_init], subst))
+      let dcl = !is_miss &&
+        !is_def &&
+        p_has_tp &&
+        (expr_is_unannotated_closure_arg(resolved_args[di_init], is_opt_wrap) ||
+          expr_is_pending_ident_arg(tc, env, resolved_args[di_init], is_opt_wrap))
+      defer_flags.push(dcl)
+      if dcl {
+        has_deferred = true
+      }
+      di_init = di_init + 1
+    }
   }
   // O(N) source-order traversal: explicit args (`raw_i = 0, 1, ...`), then defaults (`raw_i < 0`).
   let check_order : Array[Int] = []
@@ -6916,10 +6938,12 @@ fn check_fn_call(
     }
   }
   let checked_eff_tys : Array[Option[Ty]] = []
-  let mut cei = 0
-  while cei < resolved_args.length() {
-    checked_eff_tys.push(None)
-    cei = cei + 1
+  if has_tp {
+    let mut cei = 0
+    while cei < resolved_args.length() {
+      checked_eff_tys.push(None)
+      cei = cei + 1
+    }
   }
   let mut pass = 0
   while pass < 2 {
@@ -6930,7 +6954,7 @@ fn check_fn_call(
     while ci < check_order.length() {
       let i = check_order[ci]
       let is_def = i < default_flags.length() && default_flags[i]
-      let defer_cl = defer_flags[i]
+      let defer_cl = i < defer_flags.length() && defer_flags[i]
       if (pass == 0 && defer_cl) || (pass == 1 && !defer_cl) {
         ci = ci + 1
         continue
@@ -6943,11 +6967,11 @@ fn check_fn_call(
     }
     let is_opt_wrap = use_named && i < opt_wrapped_flags.length() && opt_wrapped_flags[i]
     let exp_p : Option[Ty] = if i < finfo.param_tys.length() {
-      Some(subst_ty_mask_unbound(finfo.param_tys[i], finfo.decl.type_params, subst))
+      Some(if has_tp { subst_ty_mask_unbound(finfo.param_tys[i], finfo.decl.type_params, subst) } else { finfo.param_tys[i] })
     } else {
       None
     }
-    let arg_env = if is_def {
+    let arg_env = if is_def && (!expr_is_simple_default_lit(resolved_args[i]) || tc.record_types) {
       make_default_arg_env(tc, env, finfo.decl, finfo.param_tys, subst, i, [], finfo.is_imported)
     } else {
       env
@@ -6978,7 +7002,7 @@ fn check_fn_call(
                   )
                   match inner_eff {
                     Some(eff) => {
-                      unify_tparams_m(finfo.param_tys[i], TOption(eff), subst, subst_modes, 1)
+                      if has_tp { unify_tparams_m(finfo.param_tys[i], TOption(eff), subst, subst_modes, 1) }
                       let opt_pty = subst_ty(finfo.param_tys[i], subst)
                       if !ty_compat(opt_pty, TOption(eff)) {
                         tc_err(
@@ -6991,7 +7015,7 @@ fn check_fn_call(
                           "pass a value of type `" + ty_to_string(opt_pty) + "`",
                         )
                       } else {
-                        checked_eff_tys[i] = Some(TOption(eff))
+                        if i < checked_eff_tys.length() { checked_eff_tys[i] = Some(TOption(eff)) }
                       }
                     }
                     None => ()
@@ -7060,7 +7084,7 @@ fn check_fn_call(
       tc.in_default_arg_expansion = saved_tc_def
       tc.in_imported_default_arg = saved_tc_imp_def
       if !is_def {
-        fnval_exp[i] = tc_fnval_exp_key(arg_exp)
+        if i < fnval_exp.length() { fnval_exp[i] = tc_fnval_exp_key(arg_exp) }
       }
       if i < finfo.param_tys.length() {
         let mut eff_aty = if is_def {
@@ -7093,7 +7117,7 @@ fn check_fn_call(
             }
           }
         }
-        unify_tparams_m(finfo.param_tys[i], eff_aty, subst, subst_modes, 1)
+        if has_tp { unify_tparams_m(finfo.param_tys[i], eff_aty, subst, subst_modes, 1) }
         if unbound_param_tps.length() > 0 && any_tparam_now_concrete(unbound_param_tps, subst) {
           qt_tx_rollback(tc, qt_mark)
           while tc.diagnostics.length() > diag_mark {
@@ -7136,7 +7160,7 @@ fn check_fn_call(
             arg_exp2,
             finfo.decl.name,
           )
-          fnval_exp[i] = tc_fnval_exp_key(arg_exp2)
+          if i < fnval_exp.length() { fnval_exp[i] = tc_fnval_exp_key(arg_exp2) }
           eff_aty = aty
           into_errored = false
           into_hint = ""
@@ -7163,7 +7187,7 @@ fn check_fn_call(
               }
             }
           }
-          unify_tparams_m(finfo.param_tys[i], eff_aty, subst, subst_modes, 1)
+          if has_tp { unify_tparams_m(finfo.param_tys[i], eff_aty, subst, subst_modes, 1) }
         }
         if track_cl_retry {
           tc.closure_retry_depth = tc.closure_retry_depth - 1
@@ -7185,6 +7209,7 @@ fn check_fn_call(
         let pty = subst_ty(finfo.param_tys[i], subst)
         let defer_fnval_err = !is_def &&
           into_hint == "" &&
+          i < fnval_exp.length() &&
           fnval_exp[i] != "" &&
           tc_expr_has_generic_fn_value(tc, env, resolved_args[i])
         if !into_errored &&
@@ -7200,7 +7225,7 @@ fn check_fn_call(
             ty_to_string(eff_aty),
             tc_shadow_hint(env, resolved_args[i], pty, "pass a value of type `" + ty_to_string(pty) + "`" + into_hint),
           )
-        } else if !into_errored && !is_def {
+        } else if !into_errored && !is_def && i < checked_eff_tys.length() {
           checked_eff_tys[i] = Some(eff_aty)
         }
       }
@@ -7217,20 +7242,22 @@ fn check_fn_call(
   pass = pass + 1
   }
   let recheck_mark = tc.diagnostics.length()
-  tc_recheck_fn_value_args(
-    tc,
-    env,
-    finfo.decl,
-    finfo.param_tys,
-    0,
-    resolved_args,
-    fnval_exp,
-    subst,
-    "in call to `" + finfo.decl.name + "`",
-    true,
-  )
+  if has_tp {
+    tc_recheck_fn_value_args(
+      tc,
+      env,
+      finfo.decl,
+      finfo.param_tys,
+      0,
+      resolved_args,
+      fnval_exp,
+      subst,
+      "in call to `" + finfo.decl.name + "`",
+      true,
+    )
+  }
   let mut rci = 0
-  while rci < resolved_args.length() && rci < finfo.param_tys.length() {
+  while has_tp && rci < resolved_args.length() && rci < finfo.param_tys.length() {
     match checked_eff_tys[rci] {
       Some(eff_ty) => {
         let asp = expr_span(resolved_args[rci])
@@ -10247,7 +10274,7 @@ fn check_path_expr(
               )
               return TError
             }
-            let qmi = qualify_fn_info(ipkg, mi)
+            let qmi = qualify_fn_info_cached(ipkg, "m:" + q_sub + "::" + mem, mi)
             tc_check_fn_value_no_mut(tc, mi.decl, q_sub + "::" + mem, sp)
             return tc_fn_value_ty(
               tc,
@@ -10288,7 +10315,7 @@ fn check_path_expr(
             emit_private_err_at(tc, sp, "fn", ipkg.name, mem, fi.decl.span, ipkg.tc.from_stub)
             return TError
           }
-          let qfi = qualify_fn_info(ipkg, fi)
+          let qfi = qualify_fn_info_cached(ipkg, "f:" + mem, fi)
           tc_check_fn_value_no_mut(tc, fi.decl, mem, sp)
           return tc_fn_value_ty(tc, env, qfi.decl, mem, qfi.param_tys, qfi.ret_ty, expected, sp)
         }

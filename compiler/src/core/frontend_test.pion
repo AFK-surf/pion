@@ -24857,3 +24857,48 @@ test "E200 methods: positional, aliased, default, named and generic receivers" {
     assert_true(!valid && ds.length() == 1 && ds[0].code == "E_TYPE_MISMATCH", call + j)
   }
 }
+
+///|
+test "E204: cached qualifications separate aliases and call slots retain raw indices" {
+  let src =
+    #|pub struct Item { value : Int }
+    #|pub fn item(x : Int, step~ : Int = -2, extra? : Int) -> Item {
+    #|  Item::{ value: x + step + extra.unwrap_or(0) }
+    #|}
+    #|pub fn use_item() -> Int { item(4, extra=3).value }
+  let cr = check_source_files_full("dep", ["dep.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let qt = check_source_files_with_imports_types("dep", ["dep.pion"], [src], [], [], [], false, 0, Map([]))
+  assert_true(qt.diagnostics.length() == 0, check_result_to_json(qt.diagnostics))
+  assert_true(qt.tc.record_types && !cr.tc.record_types, "exercise both default argument environments")
+  match cr.tc.fns.get("item") {
+    None => assert_true(false, "missing item")
+    Some(fi) => {
+      let dep = ImportedPkg::{ name: "dep", tc: cr.tc }
+      let alias = ImportedPkg::{ name: "other", tc: cr.tc }
+      let q = qualify_fn_info_cached(dep, "f:item", fi)
+      assert_true(physical_equal(q, qualify_fn_info_cached(dep, "f:item", fi)), "reuse qualified signature")
+      assert_eq(ty_to_string(q.ret_ty), "dep::Item")
+      assert_eq(ty_to_string(qualify_fn_info_cached(alias, "f:item", fi).ret_ty), "other::Item")
+      let sp = span_new("call.pion", 1, 1)
+      let x = EInt("4", sp)
+      let ps = fi.decl.params
+      let r = resolve_call_args_impl(Some(cr.tc), ps, 0, [x, ENamedArg("extra", false, x, sp)], "item", sp)
+      assert_eq(r.raw_idx[0], 0)
+      assert_eq(r.raw_idx[1], -1)
+      assert_eq(r.raw_idx[2], 1)
+      assert_true(r.opt_wrapped[2] && r.from_default[1] && expr_is_simple_default_lit(r.args[1]), "wrapped and default")
+      let fwd = resolve_call_args_impl(Some(cr.tc), ps, 0, [
+        x, ENamedArg("extra", true, x, sp), ENamedArg("step", false, x, sp),
+      ], "item", sp)
+      assert_eq(fwd.raw_idx[1], 2)
+      assert_eq(fwd.opt_wrapped.length(), 0)
+      assert_eq(fwd.from_default.length(), 0)
+      assert_eq(cr.tc.diagnostics.length(), 0)
+      let bad = resolve_call_args_impl(Some(cr.tc), ps, 0, [ENamedArg("stpe", false, x, sp)], "item", sp)
+      assert_true(bad.missing[0], "missing positional argument")
+      let errors = check_result_to_json(cr.tc.diagnostics)
+      assert_true(errors.contains("unknown named argument") && errors.contains("missing required argument"), errors)
+    }
+  }
+}

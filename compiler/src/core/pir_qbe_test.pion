@@ -6546,3 +6546,78 @@ test "flat tuple projections in a large loop stay unboxed" {
 fn pqt_has_box(s : String) -> Bool {
   s.contains("$pion_box") || s.contains("$__pion_rtw2_box")
 }
+
+///|
+test "E204: pooled emitters isolate nested sret slots and release generator references" {
+  let cr = check_source_files_full("pool", ["pool.pion"], ["pub fn id(x : Int) -> Int { x }"])
+  let g = qbe_new(cr.tc, false, false)
+  let lg = lg_new([])
+  let body = LBlock::{ stmts: [], tail: None }
+  let clos = pir_collect_noescape_local_clos(g, lg, body, Map([]), [])
+  let aggs = pir_collect_noescape_local_aggs(g, lg, body, Map([]), false)
+  assert_true(physical_equal(clos, g.empty_str_int64), "share empty closure masks")
+  assert_true(physical_equal(aggs, g.empty_str_bool), "share empty aggregate masks")
+  let start = fn(name : String) -> PirEmit {
+    let f = LFnDef::{
+      key: name, pkg: "pool", lean_name: name, type_params: [], bounds: [], eq_tparams: [],
+      params: [], ret_ty: TUnit, body: body, var_tys: Map([]), var_spans: Map([]), callees: [],
+    }
+    pir_new_emit(g, lg, f, false, false, clos, aggs, Map([]), Map([]), Map([]), EMPTY_SPAN, [])
+  }
+  let outer = start("outer")
+  let saved = g.sret_res_pool
+  let inner = start("inner")
+  g.sret_res_pool.push(("%inner", 1, 2, 3))
+  assert_eq(saved.length(), 0)
+  inner.ssa_vals.set("x", "%inner")
+  inner.rc_slot_zeros.write_string("inner only")
+  pir_recycle_emit(g, inner)
+  g.cur_pe = Some(outer)
+  g.sret_res_pool = saved
+  let sibling = start("sibling")
+  assert_true(physical_equal(inner, sibling), "reuse completed closure only")
+  assert_eq(sibling.lfn.key, "sibling")
+  assert_eq(sibling.ssa_vals.length(), 0)
+  assert_eq(sibling.rc_slot_zeros.length(), 0)
+  pir_recycle_emit(g, sibling)
+  g.cur_pe = Some(outer)
+  g.sret_res_pool = saved
+  outer.rc_slot_zeros.write_string("    # entry\n")
+  let out = StringBuilder()
+  pir_write_qbe_fn(g, out, false, "", "$outer", "", outer.rc_slot_zeros)
+  assert_true(out.to_string().contains("# entry"), "consume zeros before recycling")
+  assert_eq(g.pe_pool.length(), 2)
+  let next = start("next")
+  assert_true(physical_equal(next, outer), "reuse across functions")
+  let reused = StringBuilder()
+  pir_write_qbe_fn(g, reused, false, "", "$next", "", next.rc_slot_zeros)
+  qbe_release_pools(g)
+  let fresh = start("next")
+  let clean = StringBuilder()
+  pir_write_qbe_fn(g, clean, false, "", "$next", "", fresh.rc_slot_zeros)
+  assert_eq(reused.to_string(), clean.to_string())
+  qbe_release_pools(g)
+  assert_eq(g.pe_pool.length(), 0)
+  assert_true(g.cur_pe is None, "no active emitter")
+}
+
+///|
+test "E204: tuple fold shares untouched trees and rewrites nested aliases and projections" {
+  let cr = check_source_files_full("fold", ["fold.pion"], ["pub fn id(x : Int) -> Int { x }"])
+  let g = qbe_new(cr.tc, false, false)
+  let aliases : Map[String, (String, Ty)] = Map([])
+  let elems : Map[String, Array[Option[LExpr]]] = Map([])
+  let expr = LBin("+", LVar("x", TInt), LLit("int", "1", TInt), TInt)
+  assert_true(physical_equal(expr, pir_fold_tuple_expr(g, expr, elems, aliases)), "share unchanged root")
+  aliases.set("x", ("root", TInt))
+  match pir_fold_tuple_expr(g, expr, elems, aliases) {
+    LBin(_, LVar("root", _), _, _) => ()
+    _ => assert_true(false, "nested alias must fold")
+  }
+  let tty = TTuple([TInt, TInt])
+  elems.set("pair", [Some(LVar("x", TInt)), None])
+  match pir_fold_tuple_expr(g, LTupleGet(LVar("pair", tty), 0, tty), elems, aliases) {
+    LVar("root", _) => ()
+    _ => assert_true(false, "projection must follow alias")
+  }
+}
