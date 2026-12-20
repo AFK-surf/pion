@@ -1,0 +1,74 @@
+///|
+test "mono eligibility uses the longest path, independent of unrelated roots" {
+  let nodes = [
+    pkg_node_input_new("a", ".", [], [], ["abcd"]),
+    pkg_node_input_new("b", ".", ["a"], [], ["abc"]),
+    pkg_node_input_new("c", ".", ["a"], [], ["abcd"]),
+    pkg_node_input_new("d", ".", ["b", "c"], [], ["x"]),
+    pkg_node_input_new("x", ".", ["b"], [], ["unrelated"]),
+  ]
+  let order = [0, 1, 2, 3, 4]
+  if drv_monos_eligible(nodes, order, [0], 1).length() != 0 ||
+    drv_monos_eligible(nodes, order, [0, 1], 4).length() != 0 {
+    panic("direct or undersized path")
+  }
+  let diamond = drv_monos_eligible(nodes, order, [0, 1, 2], 3)
+  let sub = drv_monos_eligible(nodes, [0, 2, 3], [0, 1], 2)
+  if diamond.length() != 1 || diamond[0] != 0 || sub.length() != 1 || sub[0] != 0 {
+    panic("equal size must qualify on either graph")
+  }
+  nodes[2].sources[0] = "ab"
+  if drv_monos_eligible(nodes, order, [0, 1, 2], 3).length() != 0 {
+    panic("parallel paths must not be added")
+  }
+}
+
+///|
+test "a direct edge does not hide a qualifying longer mono path" {
+  let nodes = [
+    pkg_node_input_new("a", ".", [], [], ["abcd"]),
+    pkg_node_input_new("b", ".", ["a"], [], ["abcd"]),
+    pkg_node_input_new("c", ".", ["a", "b"], [], ["x"]),
+  ]
+  let order = [0, 1, 2]
+  let eligible = drv_monos_eligible(nodes, order, [0, 1], 2)
+  if eligible.length() != 1 || eligible[0] != 0 { panic("expected only a") }
+  nodes[1].sources[0] = "abc"
+  if drv_monos_eligible(nodes, order, [0, 1], 2).length() != 0 ||
+    drv_monos_eligible(nodes, order, [0], 1).length() != 0 {
+    panic("short or direct-only path qualified")
+  }
+}
+
+///|
+test "mono sidecar is canonical, validated, accounted and evicted" (w : World) {
+  let d = cas_batch_test_dir(w)
+  let _ = fs_mkdir_p(w, d + "/sig")
+  let key = sha256_hex("fixture")
+  let p = drv_monos_path(d, key)
+  let txt = "monos v1\na__mono_i\nz__mono_i\n"
+  let h = sha256_hex(txt)
+  if drv_monos_write(w, p, ["z__mono_i", "", "a__mono_i", "z__mono_i"]).unwrap_or("") != h ||
+    drv_monos_read_hash(w, p).unwrap_or("") != h ||
+    drv_cas_key_disk_bytes(w, d, key) != txt.length().to_int64() ||
+    !drv_cas_is_sweepable_orphan_name("sig", key + ".monos") ||
+    cas_adoptable_key("sig", key + ".monos").unwrap_or("") != key {
+    panic("wrong canonical bytes or accounting")
+  }
+  ws_fixture_write(w, p, txt + "\n")
+  let slice : Array[String] = []
+  ws_fixture_write(w, d + "/m0.txt", txt + "\n")
+  if !drv_monos_collect_slices(w, d + "/", 1, slice) || slice.length() != 2 ||
+    drv_is_regular_file(d + "/m0.txt") { panic("invalid slice collection") }
+  match drv_monos_load_paths(w, [p, p], Map([])) {
+    Ok(m) => if m.keys().length() != 2 || !m.contains("a__mono_i") { panic("wrong symbols") }
+    Err(e) => panic(e)
+  }
+  for bad in ["", "a__mono_i\n", "monos v2\n", "monos v1\ntruncated"] {
+    ws_fixture_write(w, p, bad)
+    if drv_monos_read_hash(w, p) is Some(_) { panic("hashed damaged list") }
+    if drv_monos_load_paths(w, [p], Map([])) is Ok(_) { panic("accepted damaged list") }
+  }
+  if !drv_cas_remove_entry(w, d, key) || drv_is_regular_file(p) { panic("leaked monos") }
+  drv_rm_rf(w, d)
+}

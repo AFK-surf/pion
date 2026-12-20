@@ -3757,6 +3757,8 @@ A self-contained, offline quick reference for agents writing Pion, compiled into
   - `PION_CAS_TRACE=1` emits `[cas-remote] GET HIT|MISS|ERR`, `PUT OK|ERR`, and `circuit-open` diagnostics without ever printing tokens.
 - Layout:
   - `sig/<sha256>.pionsig`, `sig/<sha256>.pionstub`
+  - Native workspace builds outside profiling and canonical verification store sorted, unique weak specializations in `sig/<sha256>.monos` (`monos v1` then one symbol per line). A consumer skips definitions from eligible ancestors and keys on their list hashes.
+    A dependency qualifies when the largest sum of intervening source bytes on a path to the consumer is positive and at least its own source size.
   - `ssa/<sha256>.ssa` (persisted for Wasm32 targets and when `--emit-ssa` / `--emit-asm` or `PION_KEEP_NATIVE_SSA=1` is active;
     Native builds otherwise stage temporary `.ssa` files in kernel-locked per-process directories under `ssa_tmp/` and delete them immediately after `.o` emission, with stale directories from crashed processes reaped automatically on subsequent runs)
   - `obj/<sha256>.o`, `obj/cstub_<sha256>.o`, `obj/cstub_dep_<sha256>.deps`, `obj/rc_<sha256>.res`

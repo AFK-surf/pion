@@ -562,6 +562,7 @@ sh "$ROOT_DIR/tests/e2e/cas_orphan_gc_and_quota/run_e2e.sh" "$PIONC2"  # shard 0
 sh "$ROOT_DIR/tests/e2e/diag_compile/run_e2e.sh" "$PIONC2"  # shard 1
 # Opt-in fail-open HTTP remote shared CAS (PION_REMOTE_CAS_URL).
 sh "$ROOT_DIR/tests/e2e/remote_cas/run_e2e.sh" "$PIONC2"  # shard 2
+sh "$ROOT_DIR/tests/e2e/upstream_monos/run_e2e.sh" "$PIONC2"  # shard 0
 sh "$ROOT_DIR/tests/e2e/p_threaded_jtbl/run_e2e.sh" "$PIONC2"  # shard 0
 PION_SHARD=4/5 sh "$ROOT_DIR/tests/e2e/p91_test_runner_cli/run_e2e.sh" "$PIONC2"  # shard 1
 # Wave I1 / p91_test_runner_cli (5 shards) + cas_orphan_gc_and_quota.

@@ -2,7 +2,7 @@
 # E2E verification for P50-C:
 #   - Cross-package small `pub` function / method inlining (Native --release & Wasm32 --release)
 #   - Sound `.pionstub` / codegen CAS invalidation:
-#     1. Cold build -> inlined SSA (0 `call $pion_pkg_geom_` in `hot_path`), correct output
+#     1. Cold build -> inlined SSA (no calls to `geom` in `hot_path`), correct output
 #     2. Warm app-only edit -> upstream `geom` CAS HIT, correct output
 #     3. Upstream small `pub` inline fn body edit -> downstream invalidated, immediate new output
 #     4. Upstream private/non-inlined fn body edit -> downstream CAS HIT, updated runtime output
@@ -132,12 +132,16 @@ OUT1="$("$BIN")"
 echo "Native step1: $OUT1"
 [ "$OUT1" = "v1:57:35" ]
 
-# Check app SSA in CAS has 0 `call $pion_pkg_geom_` inside `hot_path`
+# Check app SSA in CAS has no calls to `geom` inside `hot_path`
 APP_KEY1="$(grep '\[cas\] pkg=app MISS key=' "$TRACE1" | sed 's/.*key=//')"
 APP_SSA1="$(ls "$CAS"/ssa/"$APP_KEY1"*.ssa | head -n 1)"
-awk '/^export function .*\$pion_pkg_app_fn_hot_path\(/,/^}/' "$APP_SSA1" > "$TMP_DIR/hot1.ssa"
-grep -q 'pion_pkg_app_fn_hot_path' "$TMP_DIR/hot1.ssa"
-if grep -q 'call \$pion_pkg_geom_' "$TMP_DIR/hot1.ssa"; then
+# Workspace symbols include a length and a source-id hash. Check the
+# matcher against a known cold call before asserting no hot calls remain.
+awk '/^export function .*\$pion_pkg_0L[0-9]+_app_u_u[0-9a-f]+_fn_hot_path\(/,/^}/' "$APP_SSA1" > "$TMP_DIR/hot1.ssa"
+test -s "$TMP_DIR/hot1.ssa"
+geom_call='call \$pion_pkg_0L[0-9]+_geom_u_u[0-9a-f]+_'
+grep -Eq "${geom_call}fn_big_fn\\(" "$APP_SSA1"
+if grep -Eq "$geom_call" "$TMP_DIR/hot1.ssa"; then
   echo "FAIL: hot_path still calls geom in Native SSA:"
   cat "$TMP_DIR/hot1.ssa"
   exit 1
