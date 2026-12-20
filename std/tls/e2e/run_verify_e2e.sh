@@ -205,33 +205,36 @@ BAD_IPV6="fe80::1%lo [::1] ::1%1 ::ffff:127.1 localhost:443"
       shift
       "$@" || FAILED="$FAILED $label"
     }
+    # Avoid an extra env process for every trusted probe on MSYS2. The
+    # untrusted control still removes both trust overrides in its own child.
+    export SSL_CERT_FILE="$TRUSTED"
     if [ "$P_IP6" = 0 ]; then
       echo "SKIP: tls verify ::1 (no IPv6 loopback)"
       echo "ip6-san" > "$TMP/skipped"
     else
-      row ip6-san env SSL_CERT_FILE="$TRUSTED" "$TMP/probe" accept ::1 "$P_IP6"
+      row ip6-san "$TMP/probe" accept ::1 "$P_IP6"
     fi
     row untrusted env -u SSL_CERT_FILE -u SSL_CERT_DIR "$TMP/probe" reject localhost "$P_UNTRUSTED" untrusted
-    row wrong-host env SSL_CERT_FILE="$TRUSTED" "$TMP/probe" reject localhost "$P_OTHER" hostname
-    row expired env SSL_CERT_FILE="$TRUSTED" "$TMP/probe" reject localhost "$P_EXPIRED" expired
-    row valid env SSL_CERT_FILE="$TRUSTED" "$TMP/probe" accept localhost "$P_GOOD"
-    row ip-not-in-cert env SSL_CERT_FILE="$TRUSTED" "$TMP/probe" reject 127.0.0.1 "$P_GOOD" ip
-    row private-dns env SSL_CERT_FILE="$TRUSTED" "$TMP/probe" accept-wrap cache.42 "$P_PRIVATE" apple-may-reject \
+    row wrong-host "$TMP/probe" reject localhost "$P_OTHER" hostname
+    row expired "$TMP/probe" reject localhost "$P_EXPIRED" expired
+    row valid "$TMP/probe" accept localhost "$P_GOOD"
+    row ip-not-in-cert "$TMP/probe" reject 127.0.0.1 "$P_GOOD" ip
+    row private-dns "$TMP/probe" accept-wrap cache.42 "$P_PRIVATE" apple-may-reject \
       > "$TMP/cache42.out"
     cat "$TMP/cache42.out"
 
     # Split each list into arguments without expanding [::1] as a glob.
     set -f
-    row ambiguous env SSL_CERT_FILE="$TRUSTED" "$TMP/probe" refused-batch "$P_IP" "ambiguous numeric host name" $AMBIGUOUS
-    row bad-ipv6 env SSL_CERT_FILE="$TRUSTED" "$TMP/probe" refused-batch "$P_IP" "unsupported IPv6 host" $BAD_IPV6
-    row bad-char env SSL_CERT_FILE="$TRUSTED" "$TMP/probe" refused-batch "$P_IP" "host name contains" $BAD_CHAR
-    row empty-host env SSL_CERT_FILE="$TRUSTED" "$TMP/probe" refused "" "$P_IP" "empty host name"
-    row space-in-host env SSL_CERT_FILE="$TRUSTED" "$TMP/probe" refused "local host" "$P_IP" "host name contains a NUL, control character or space"
+    row ambiguous "$TMP/probe" refused-batch "$P_IP" "ambiguous numeric host name" $AMBIGUOUS
+    row bad-ipv6 "$TMP/probe" refused-batch "$P_IP" "unsupported IPv6 host" $BAD_IPV6
+    row bad-char "$TMP/probe" refused-batch "$P_IP" "host name contains" $BAD_CHAR
+    row empty-host "$TMP/probe" refused "" "$P_IP" "empty host name"
+    row space-in-host "$TMP/probe" refused "local host" "$P_IP" "host name contains a NUL, control character or space"
 
     # Keep both P_IP connections last. The listener serves exactly two, so
     # any refused host that reached it would cost one of these rows its slot.
-    row ip-san env SSL_CERT_FILE="$TRUSTED" "$TMP/probe" accept 127.0.0.1 "$P_IP"
-    row dns-vs-ip-san env SSL_CERT_FILE="$TRUSTED" "$TMP/probe" reject localhost "$P_IP" hostname
+    row ip-san "$TMP/probe" accept 127.0.0.1 "$P_IP"
+    row dns-vs-ip-san "$TMP/probe" reject localhost "$P_IP" hostname
     set -e
     echo "${FAILED:-ok}" > "$TMP/rc"
   else
