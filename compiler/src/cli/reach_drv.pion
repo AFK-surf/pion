@@ -600,55 +600,25 @@ fn drv_reach_rebuild_pkg_no_qbe(
   }
   cr.tc.pkg_root = drv_normalize_path(drv_abs_path(world, node.dir))
   cr.tc.pkg_cwd = drv_normalize_path(drv_abs_path(world, "."))
-  let res = emit_qbe_package_multi_entry_target_opts_syms(
-    cr.pkg,
-    cr.tc,
-    release,
-    false,
-    trans.topo_names[pkg_idx],
-    false,
-    qbe_target,
-    "main",
-    false,
-    j2_mask,
-    false,
-    embed=embed_res.table,
-  )
-  if res.error_json != "" {
-    return Err("reach_unavailable")
-  }
-  let final_ssa = if release {
-    inline_pion_native_rc_ssa_opts(res.ssa, j2_mask)
-  } else {
-    cleanup_native_rc_ssa_opts(res.ssa, j2_mask)
+  // Each emission gets a fresh QbeGen, sharing the checked package just as
+  // the workspace emitter does. A manifest flattens chunks in slice order.
+  let emit = fn(si : Int, sc : Int) -> Result[String, String] {
+    let res = emit_qbe_package_multi_entry_target_opts_syms(
+      cr.pkg, cr.tc, release, false, trans.topo_names[pkg_idx], false,
+      qbe_target, "main", false, j2_mask, false,
+      embed=embed_res.table, slice_idx=si, slice_cnt=sc,
+    )
+    if res.error_json != "" { return Err("reach_unavailable") }
+    Ok(if release {
+      inline_pion_native_rc_ssa_opts(res.ssa, j2_mask)
+    } else {
+      cleanup_native_rc_ssa_opts(res.ssa, j2_mask)
+    })
   }
   let rec_keys : Array[String] = []
   let rec_sizes : Array[Int64] = []
-  if chunk_keys.length() > 1 {
-    let plan = drv_ssa_chunk_plan(final_ssa)
-    if plan.n_chunks != chunk_keys.length() {
-      return Err("reach_mismatch")
-    }
-    let prefix = drv_chunk_prefix(node.name, 0)
-    let mut ci = 0
-    while ci < plan.n_chunks {
-      let ctext = drv_ssa_chunk_text(final_ssa, plan, ci, prefix)
-      let ckey = drv_chunk_key(chunk_fp, ctext)
-      if ckey != chunk_keys[ci] {
-        return Err("reach_mismatch")
-      }
-      let rpath = cache_dir + "/ssa/" + ckey + ".reach"
-      if !drv_is_nonempty_regular_file(world, rpath) {
-        if !drv_reach_write_unit_sidecar(world, rpath, ctext, ckey, cr.tc.exported_c_sym_names) {
-          return Err("reach_unavailable")
-        }
-        drv_cas_pin_add(pin, ckey)
-        rec_keys.push(ckey)
-        rec_sizes.push(drv_cas_key_disk_bytes(world, cache_dir, ckey))
-      }
-      ci = ci + 1
-    }
-  } else {
+  if chunk_keys.length() <= 1 {
+    let final_ssa = emit(0, 1)?
     let rpath = cache_dir + "/ssa/" + pkg_key + ".reach"
     if !drv_reach_write_unit_sidecar(world, rpath, final_ssa, pkg_key, cr.tc.exported_c_sym_names) {
       return Err("reach_unavailable")
@@ -656,6 +626,53 @@ fn drv_reach_rebuild_pkg_no_qbe(
     drv_cas_pin_add(pin, pkg_key)
     rec_keys.push(pkg_key)
     rec_sizes.push(drv_cas_key_disk_bytes(world, cache_dir, pkg_key))
+  } else {
+    let mut sc = drv_ws_pkg_slice_count(
+      false, true, drv_keep_native_ssa(world), false, chunk_fp, cr.pkg.files.length(),
+    )
+    // PION_KEEP_NATIVE_SSA builds can leave an unsliced multi-chunk manifest.
+    // Every slice contributes at least one chunk. Retry only before accepting
+    // any chunk, and require an exact match for the entire alternate layout.
+    if chunk_keys.length() < sc { sc = 1 }
+    let mut global_ci = 0
+    let mut si = 0
+    while si < sc {
+      let final_ssa = emit(si, sc)?
+      let plan = drv_ssa_chunk_plan(final_ssa)
+      let prefix = drv_chunk_prefix(node.name, si)
+      if global_ci + plan.n_chunks > chunk_keys.length() {
+        if sc > 1 && si == 0 {
+          sc = 1
+          continue
+        }
+        return Err("reach_mismatch")
+      }
+      let mut ci = 0
+      while ci < plan.n_chunks {
+        let ctext = drv_ssa_chunk_text(final_ssa, plan, ci, prefix)
+        let ckey = drv_chunk_key(chunk_fp, ctext)
+        if ckey != chunk_keys[global_ci] {
+          if sc > 1 && si == 0 && global_ci == 0 {
+            sc = 1
+            break
+          }
+          return Err("reach_mismatch")
+        }
+        let rpath = cache_dir + "/ssa/" + ckey + ".reach"
+        if !drv_is_nonempty_regular_file(world, rpath) {
+          if !drv_reach_write_unit_sidecar(world, rpath, ctext, ckey, cr.tc.exported_c_sym_names) {
+            return Err("reach_unavailable")
+          }
+          drv_cas_pin_add(pin, ckey)
+          rec_keys.push(ckey)
+          rec_sizes.push(drv_cas_key_disk_bytes(world, cache_dir, ckey))
+        }
+        global_ci = global_ci + 1
+        ci = ci + 1
+      }
+      if ci == plan.n_chunks { si = si + 1 }
+    }
+    if global_ci != chunk_keys.length() { return Err("reach_mismatch") }
   }
   if pin.lock_handle >= 0L && rec_keys.length() > 0 {
     let _ = drv_cas_pin_flush(world, pin)
