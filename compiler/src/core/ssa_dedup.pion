@@ -134,15 +134,29 @@ fn sd_fnv_sym(s : String) -> Int64 {
 }
 
 ///|
+/// Shared by the mutable symbol filter and the immutable Wasm worker view.
+let SD_BLOOM_WORDS : Int = 1024
+
+///|
+let SD_BLOOM_MASK : Int = 32767
+
+///|
+let SD_BLOOM_SHIFT : Int64 = 15L
+
+///|
 fn sd_bloom_new() -> Array[Int] {
-  Array::make(128, 0)
+  Array::make(SD_BLOOM_WORDS, 0)
 }
 
 ///|
 fn sd_bloom_add(bloom : Array[Int], sym : String) -> Unit {
-  let h = sd_fnv_sym(sym)
-  let b1 = h.to_int() & 4095
-  let b2 = (h >> 12).to_int() & 4095
+  sd_bloom_add_hash(bloom, sd_fnv_sym(sym))
+}
+
+///|
+fn sd_bloom_add_hash(bloom : Array[Int], h : Int64) -> Unit {
+  let b1 = h.to_int() & SD_BLOOM_MASK
+  let b2 = (h >> SD_BLOOM_SHIFT).to_int() & SD_BLOOM_MASK
   let w1 = b1 >> 5
   let w2 = b2 >> 5
   bloom[w1] = bloom[w1] | (1 << (b1 & 31))
@@ -151,11 +165,11 @@ fn sd_bloom_add(bloom : Array[Int], sym : String) -> Unit {
 
 ///|
 fn sd_bloom_may_contain(bloom : Array[Int], h : Int64) -> Bool {
-  let b1 = h.to_int() & 4095
+  let b1 = h.to_int() & SD_BLOOM_MASK
   if (bloom[b1 >> 5] & (1 << (b1 & 31))) == 0 {
     return false
   }
-  let b2 = (h >> 12).to_int() & 4095
+  let b2 = (h >> SD_BLOOM_SHIFT).to_int() & SD_BLOOM_MASK
   (bloom[b2 >> 5] & (1 << (b2 & 31))) != 0
 }
 
@@ -1561,6 +1575,29 @@ fn sd_scan_unsafe_addrs(
 }
 
 ///|
+fn sd_fn_ht_lookup(
+  text : String,
+  lo : Int,
+  hi : Int,
+  h : Int64,
+  fn_ht : Array[Int],
+  fn_ht_mask : Int,
+  fn_ht_names : Array[String],
+  fn_ht_hashes : Array[Int64],
+) -> Int {
+  let mut slot = h.to_int() & fn_ht_mask
+  while fn_ht[slot] >= 0 {
+    let idx = fn_ht[slot]
+    if fn_ht_hashes[idx] == h {
+      let name = fn_ht_names[idx]
+      if irc_ranges_eq(text, lo, hi, name, 0, name.length()) { return idx }
+    }
+    slot = (slot + 1) & fn_ht_mask
+  }
+  -1
+}
+
+///|
 /// Single-pass fast path of `sd_scan_unsafe_addrs` for plain function bodies
 /// (`!is_raw_seg`, `!body_has_qh`, `!has_unclean`: guaranteed zero `"`, `#`, `{`, `}`).
 /// Scans directly for `$` bytes without per-line splitting or eager
@@ -1573,6 +1610,10 @@ fn sd_scan_unsafe_addrs_plain_fn(
   allow_pion_internal_addrs : Bool,
   fn_names : Map[String, Int],
   fn_bloom : Array[Int],
+  fn_ht : Array[Int],
+  fn_ht_mask : Int,
+  fn_ht_names : Array[String],
+  fn_ht_hashes : Array[Int64],
   unsafe_addrs : Map[String, Bool],
   cur_idx : Int,
   refs : Map[String, Array[Int]],
@@ -1618,8 +1659,9 @@ fn sd_scan_unsafe_addrs_plain_fn(
       p = p + 1
     }
     if p > s0 + 1 && sd_bloom_may_contain(fn_bloom, h) {
-      let sym = text.slice(s0, p)
-      if fn_names.contains(sym) {
+      let hit_idx = sd_fn_ht_lookup(text, s0, p, h, fn_ht, fn_ht_mask, fn_ht_names, fn_ht_hashes)
+      if hit_idx >= 0 {
+        let sym = fn_ht_names[hit_idx]
         sd_ref_push(refs, sym, cur_idx)
         if !unsafe_addrs.contains(sym) {
           let mut ls = s0
@@ -2161,10 +2203,27 @@ fn dedup_native_ssa_impl(
   }
 
   let fn_bloom = sd_bloom_new()
-  let mut bfi = 0
-  while bfi < funcs.length() {
-    sd_bloom_add(fn_bloom, funcs[bfi].name)
-    bfi = bfi + 1
+  let mut cap = 1
+  while cap < 2 * funcs.length() + 1 { cap = cap * 2 }
+  let fn_ht = Array::make(cap, -1)
+  let fn_ht_mask = cap - 1
+  let fn_ht_names : Array[String] = []
+  let fn_ht_hashes : Array[Int64] = []
+  for f in funcs {
+    let nm = f.name
+    let h = sd_fnv_sym(nm)
+    sd_bloom_add_hash(fn_bloom, h)
+    let mut slot = h.to_int() & fn_ht_mask
+    while fn_ht[slot] >= 0 {
+      let prev = fn_ht[slot]
+      if fn_ht_hashes[prev] == h && fn_ht_names[prev] == nm { break }
+      slot = (slot + 1) & fn_ht_mask
+    }
+    if fn_ht[slot] < 0 {
+      fn_ht[slot] = fn_ht_names.length()
+      fn_ht_names.push(nm)
+      fn_ht_hashes.push(h)
+    }
   }
 
   // Protect any function whose address is observably taken or referenced via `$"..."`,
@@ -2186,6 +2245,10 @@ fn dedup_native_ssa_impl(
             allow_pion_internal_addrs,
             fn_name_count,
             fn_bloom,
+            fn_ht,
+            fn_ht_mask,
+            fn_ht_names,
+            fn_ht_hashes,
             unsafe_addrs,
             seg.fn_idx,
             ref_funcs,

@@ -5076,31 +5076,51 @@ fn drv_ssa_contains(s : String, pos : Int, end : Int, pat : String) -> Bool {
 }
 
 ///|
-/// Writes `s[start..end)` with every `$name` in `locals` renamed to
-/// `$<prefix>name` (outside string literals and `#` comments). Uses an
-/// 8192-bit 3-probe Bloom filter + `[min_len, max_len]` gate so non-local
-/// `$sym` occurrences perform zero allocations and zero map lookups.
+fn drv_ssa_eq_range(s : String, lo : Int, hi : Int, name : String) -> Bool {
+  hi - lo == name.length() && drv_ssa_starts_with(s, lo, hi, name)
+}
+
+///|
+fn drv_ssa_local_ht_has(s : String, lo : Int, hi : Int, h : Int64, plan : DrvSsaChunkPlan) -> Bool {
+  let mut slot = h.to_int() & plan.local_ht_mask
+  while plan.local_ht[slot] >= 0 {
+    let idx = plan.local_ht[slot]
+    if plan.local_hashes[idx] == h && drv_ssa_eq_range(s, lo, hi, plan.local_names[idx]) {
+      return true
+    }
+    slot = (slot + 1) & plan.local_ht_mask
+  }
+  false
+}
+
+///|
+/// Rename local symbols outside strings and comments. Confirm Bloom hits
+/// against the original byte range without allocating a substring.
 fn drv_ssa_write_renamed(
   sb : StringBuilder,
   s : String,
   start : Int,
   end : Int,
-  locals : Map[String, Bool],
-  bloom : Array[Int64],
-  min_len : Int,
-  max_len : Int,
+  plan : DrvSsaChunkPlan,
   prefix : String,
 ) -> Unit {
-  if locals.length() == 0 {
+  if plan.local_names.length() == 0 {
     if end > start {
       sb.write_substring(s, start, end)
     }
     return
   }
+  let bloom = plan.local_bloom
+  let plain = s.view(start, end).index_of_byte(b'"') < 0 && s.view(start, end).index_of_byte(b'#') < 0
   let mut run = start
   let mut i = start
   let mut in_q = false
   while i < end {
+    if plain {
+      let off = s.view(i, end).index_of_byte(b'$')
+      if off < 0 { break }
+      i = i + off
+    }
     let c = s.code_unit_at(i)
     if in_q {
       if c == 92 {
@@ -5126,14 +5146,14 @@ fn drv_ssa_write_renamed(
         }
       }
       let slen = j - (i + 1)
-      if slen >= min_len && slen <= max_len {
+      if slen >= plan.local_min_len && slen <= plan.local_max_len {
         let b1 = h.to_int() & 8191
         if (bloom[b1 >> 6] & (1L << (b1 & 63))) != 0L {
           let b2 = (h >> 13).to_int() & 8191
           if (bloom[b2 >> 6] & (1L << (b2 & 63))) != 0L {
             let b3 = (h >> 26).to_int() & 8191
             if (bloom[b3 >> 6] & (1L << (b3 & 63))) != 0L &&
-              locals.contains(s.slice(i + 1, j)) {
+              drv_ssa_local_ht_has(s, i + 1, j, h, plan) {
               sb.write_substring(s, run, i + 1)
               sb.write_string(prefix)
               run = i + 1
@@ -5147,9 +5167,8 @@ fn drv_ssa_write_renamed(
       i = i + 1
     } else {
       // QBE comment (`#`): skip to newline so quotes or `$sym` inside comments are untouched.
-      while i < end && s.code_unit_at(i) != 10 {
-        i = i + 1
-      }
+      let nl = s.view(i, end).index_of_byte(b'\n')
+      i = if nl < 0 { end } else { i + nl + 1 }
     }
   }
   if end > run {
@@ -5161,7 +5180,7 @@ fn drv_ssa_write_renamed(
 /// Line layout of one unit's QBE SSA and how `drv_ssa_chunk_text` cuts it
 /// into `n_chunks` chunks that QBE compiles in parallel into separate
 /// objects. `kinds`: 0 other, 1 `type`, 2 local data, 3 exported data,
-/// 4 local function, 5 exported function; `locals` names the local items.
+/// 4 local function, 5 exported function; `local_ht` indexes local names (-1 for an empty slot).
 struct DrvSsaChunkPlan {
   starts : Array[Int]
   ends : Array[Int]
@@ -5169,7 +5188,10 @@ struct DrvSsaChunkPlan {
   type_items : Array[Int]
   chunk_items : Array[Array[Int]]
   n_chunks : Int
-  locals : Map[String, Bool]
+  local_ht : Array[Int]
+  local_ht_mask : Int
+  local_names : Array[String]
+  local_hashes : Array[Int64]
   local_bloom : Array[Int64]
   local_min_len : Int
   local_max_len : Int
@@ -5183,7 +5205,10 @@ fn drv_ssa_empty_plan() -> DrvSsaChunkPlan {
     type_items: [],
     chunk_items: [],
     n_chunks: 1,
-    locals: Map::new(),
+    local_ht: [],
+    local_ht_mask: 0,
+    local_names: [],
+    local_hashes: [],
     local_bloom: [],
     local_min_len: 1,
     local_max_len: 0,
@@ -5208,21 +5233,15 @@ fn drv_ssa_chunk_plan(ssa : String) -> DrvSsaChunkPlan {
   let kinds : Array[Int] = []
   let fn_hashes : Array[Int] = []
   let type_items : Array[Int] = []
-  let locals : Map[String, Bool] = Map::new()
-  let bloom : Array[Int64] = []
-  let mut bi = 0
-  while bi < 128 {
-    bloom.push(0L)
-    bi = bi + 1
-  }
+  let local_names : Array[String] = []
+  let local_hashes : Array[Int64] = []
+  let bloom = Array::make(128, 0L)
   let mut local_min_len = 2147483647
   let mut local_max_len = 0
   let mut pos = 0
   while pos < n {
-    let mut le = pos
-    while le < n && ssa.code_unit_at(le) != 10 {
-      le = le + 1
-    }
+    let nl = ssa.view(pos, n).index_of_byte(b'\n')
+    let le = if nl < 0 { n } else { pos + nl }
     if le == pos {
       pos = pos + 1
       continue
@@ -5267,16 +5286,18 @@ fn drv_ssa_chunk_plan(ssa : String) -> DrvSsaChunkPlan {
           // The body runs to the first line that is exactly `}`.
           let mut p = end
           while p < n {
-            if ssa.code_unit_at(p) == 125 && (p + 1 == n || ssa.code_unit_at(p + 1) == 10) {
-              p = if p + 1 < n { p + 2 } else { n }
+            let off = ssa.view(p, n).index_of_byte(b'}')
+            if off < 0 {
+              p = n
               break
             }
-            while p < n && ssa.code_unit_at(p) != 10 {
-              p = p + 1
+            let cp = p + off
+            if (cp == end || ssa.code_unit_at(cp - 1) == 10) &&
+              (cp + 1 == n || ssa.code_unit_at(cp + 1) == 10) {
+              p = if cp + 1 < n { cp + 2 } else { n }
+              break
             }
-            if p < n {
-              p = p + 1
-            }
+            p = cp + 1
           }
           end = p
           kind = if exported || weak_lnk { 5 } else { 4 }
@@ -5298,7 +5319,8 @@ fn drv_ssa_chunk_plan(ssa : String) -> DrvSsaChunkPlan {
           }
           if kind == 2 || kind == 4 {
             let id_len = id_end - (dollar + 1)
-            locals.set(ssa.slice(dollar + 1, id_end), true)
+            local_names.push(ssa.slice(dollar + 1, id_end))
+            local_hashes.push(h64)
             if id_len < local_min_len {
               local_min_len = id_len
             }
@@ -5369,6 +5391,22 @@ fn drv_ssa_chunk_plan(ssa : String) -> DrvSsaChunkPlan {
     }
     i = i + 1
   }
+  let mut cap = 1
+  while cap < 2 * local_names.length() + 1 { cap = cap * 2 }
+  let local_ht_mask = cap - 1
+  let local_ht = Array::make(cap, -1)
+  i = 0
+  while i < local_names.length() {
+    let h = local_hashes[i]
+    let mut slot = h.to_int() & local_ht_mask
+    while local_ht[slot] >= 0 {
+      let prev = local_ht[slot]
+      if local_hashes[prev] == h && local_names[prev] == local_names[i] { break }
+      slot = (slot + 1) & local_ht_mask
+    }
+    local_ht[slot] = i
+    i = i + 1
+  }
   DrvSsaChunkPlan::{
     starts,
     ends,
@@ -5376,7 +5414,10 @@ fn drv_ssa_chunk_plan(ssa : String) -> DrvSsaChunkPlan {
     type_items,
     chunk_items,
     n_chunks: cur + 1,
-    locals,
+    local_ht,
+    local_ht_mask,
+    local_names,
+    local_hashes,
     local_bloom: bloom,
     local_min_len,
     local_max_len,
@@ -5394,7 +5435,17 @@ fn drv_ssa_chunk_text(ssa : String, plan : DrvSsaChunkPlan, c : Int, prefix : St
   if plan.n_chunks <= 1 {
     return ssa
   }
-  let sb = StringBuilder()
+  let items = plan.chunk_items[c]
+  let mut est = 0
+  if c > 0 {
+    for idx in plan.type_items {
+      est = est + (plan.ends[idx] - plan.starts[idx])
+    }
+  }
+  for idx in items {
+    est = est + (plan.ends[idx] - plan.starts[idx])
+  }
+  let sb = StringBuilder::with_capacity(est + est / 16)
   if c > 0 {
     let mut ti = 0
     while ti < plan.type_items.length() {
@@ -5403,7 +5454,6 @@ fn drv_ssa_chunk_text(ssa : String, plan : DrvSsaChunkPlan, c : Int, prefix : St
       ti = ti + 1
     }
   }
-  let items = plan.chunk_items[c]
   let mut ii = 0
   while ii < items.length() {
     let idx = items[ii]
@@ -5415,10 +5465,7 @@ fn drv_ssa_chunk_text(ssa : String, plan : DrvSsaChunkPlan, c : Int, prefix : St
       ssa,
       plan.starts[idx],
       plan.ends[idx],
-      plan.locals,
-      plan.local_bloom,
-      plan.local_min_len,
-      plan.local_max_len,
+      plan,
       prefix,
     )
     ii = ii + 1
