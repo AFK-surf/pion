@@ -2498,6 +2498,10 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
   `pionc` then replays each test's output and its `ok`/`FAIL` line strictly in test order, so text and `--json` output are identical for every `--jobs` value and to per-test execution (stdout is replayed only in text mode, stderr in both). A test whose batch process dies before its receipt is re-run alone as `node pion_wasm_rt.mjs <wasm> <idx>`, and the tests after it resume in a new batch process (after two consecutive deaths before any receipt, every remaining test is re-run alone);
   any other cross-platform target (whether requested by `--target` or `$PION_TARGET`) is explicitly refused with a non-zero exit code (and a single JSON document `{"ok":false,"error":"..."}` under `--json`). `pionc check`, `pionc query`, and `pionc doc` also accept `--target <t>` (defaulting to the host target) to evaluate `[targets]` file filters for that target;
   `pionc fmt [--check] [--json] [--jobs <n>]` always formats all `.pion` files regardless of `[targets]`, defaulting to `min(cpu_count, 16)` native worker threads with deterministic input-order reporting.
+  Both `pionc fmt` and `pionc fmt --check` preserve CRLF (`\r\n`) when every newline is CRLF, as in a Windows Git checkout with `core.autocrlf=true`.
+  Other files use LF (`\n`), so `--check` rejects mixed LF and CRLF endings and `fmt` normalizes them to LF.
+  The library function `format_source` always targets LF.
+  Formatting is idempotent and preserves decoded `#|` strings, retaining a CR before LF when needed to protect a trailing CR in the payload.
 - **Test name filtering**: `--filter <substr>` and `--filter=<substr>` match a case-sensitive literal substring of the test name.
   Repeat either form to select the union in the original order, running each matching test once even when several filters match.
   An empty substring matches every test.
