@@ -88,6 +88,43 @@ fn pir_get_lg(g : QbeGen) -> LG {
 }
 
 ///|
+fn pir_recycle_emit(g : QbeGen, pe : PirEmit) -> Unit {
+  if g.pe_pool.length() >= 4 || pe.pin_mut_fields {
+    return
+  }
+  if pe.ssa_vals.length() > 0 { pe.ssa_vals.clear() }
+  if pe.slots.length() > 0 { pe.slots.clear() }
+  if pe.slot_tys.length() > 0 { pe.slot_tys.clear() }
+  pe.rc_slot_zeros.reset()
+  if pe.rc_scopes.length() > 0 { pe.rc_scopes.clear() }
+  if pe.loops.length() > 0 { pe.loops.clear() }
+  if pe.rc_slot_registered.length() > 0 { pe.rc_slot_registered.clear() }
+  if pe.flat_elem_ptrs.length() > 0 { pe.flat_elem_ptrs.clear() }
+  if pe.flat_field_vals.length() > 0 { pe.flat_field_vals.clear() }
+  if pe.hoisted_arr_hdrs.length() > 0 { pe.hoisted_arr_hdrs.clear() }
+  if pe.checked_arr_oob.length() > 0 { pe.checked_arr_oob.clear() }
+  if pe.oob_lin_vars.length() > 0 { pe.oob_lin_vars.clear() }
+  if pe.borrow_anchors.length() > 0 { pe.borrow_anchors.clear() }
+  if pe.pinned_borrow_anchors.length() > 0 { pe.pinned_borrow_anchors.clear() }
+  if pe.ephemeral_borrows.length() > 0 { pe.ephemeral_borrows.clear() }
+  if pe.bce_proven.length() > 0 { pe.bce_proven.clear() }
+  if pe.bce_lin_env.length() > 0 { pe.bce_lin_env.clear() }
+  pe.bce_iv = ""
+  pe.bce_fn_cost = 0
+  if pe.str_spans.length() > 0 { pe.str_spans.clear() }
+  pe.hot_loop_depth = 0
+  pe.ret_slot = ""
+  if pe.ret_epis.length() > 0 { pe.ret_epis.clear() }
+  if pe.var_aliases.length() > 0 { pe.var_aliases.clear() }
+  pe.noescape_local_clos = g.empty_str_int64
+  pe.noescape_local_aggs = g.empty_str_bool
+  pe.mut_vars = g.empty_str_bool
+  pe.borrowed_mut_vars = g.empty_str_bool
+  pe.mut_param_set = g.empty_str_bool
+  pe.mut_params = []
+  g.pe_pool.push(pe)
+}
+
 fn pir_new_emit(
   g : QbeGen,
   lg : LG,
@@ -103,21 +140,38 @@ fn pir_new_emit(
   mut_params : Array[PirMutParam],
 ) -> PirEmit {
   g.sret_res_pool = []
-  let pe = PirEmit::{
-    g: g, lg: lg, lfn: lfn, is_sret: is_sret, is_clo_ret: is_clo_ret,
-    noescape_local_clos: noesc_clos, noescape_local_aggs: noesc_aggs,
-    mut_vars: mut_vars, borrowed_mut_vars: borrowed_mut_vars,
-    ssa_vals: Map([]), slots: Map([]), slot_tys: Map([]),
-    rc_slot_zeros: StringBuilder(), rc_scopes: [], loops: [],
-    rc_slot_registered: Map([]), mut_param_set: mut_param_set,
-    flat_elem_ptrs: Map([]), flat_field_vals: Map([]), pin_mut_fields: false,
-    hoisted_arr_hdrs: Map([]), checked_arr_oob: Map([]), oob_lin_vars: Map([]),
-    borrow_anchors: Map([]), pinned_borrow_anchors: Map([]), ephemeral_borrows: Map([]),
-    bce_proven: Map([]), bce_lin_env: Map([]), bce_iv: "", bce_fn_cost: 0,
-    str_spans: Map([]),
-    hot_loop_depth: 0,
-    ret_slot: "", ret_epis: [], fn_span: fn_span, var_aliases: Map([]),
-    mut_params: mut_params,
+  let pe = match g.pe_pool.pop() {
+    Some(p) => {
+      p.lg = lg
+      p.lfn = lfn
+      p.is_sret = is_sret
+      p.is_clo_ret = is_clo_ret
+      p.noescape_local_clos = noesc_clos
+      p.noescape_local_aggs = noesc_aggs
+      p.mut_vars = mut_vars
+      p.borrowed_mut_vars = borrowed_mut_vars
+      p.mut_param_set = mut_param_set
+      p.fn_span = fn_span
+      p.mut_params = mut_params
+      p
+    }
+    None =>
+      PirEmit::{
+        g: g, lg: lg, lfn: lfn, is_sret: is_sret, is_clo_ret: is_clo_ret,
+        noescape_local_clos: noesc_clos, noescape_local_aggs: noesc_aggs,
+        mut_vars: mut_vars, borrowed_mut_vars: borrowed_mut_vars,
+        ssa_vals: Map([]), slots: Map([]), slot_tys: Map([]),
+        rc_slot_zeros: StringBuilder(), rc_scopes: [], loops: [],
+        rc_slot_registered: Map([]), mut_param_set: mut_param_set,
+        flat_elem_ptrs: Map([]), flat_field_vals: Map([]), pin_mut_fields: false,
+        hoisted_arr_hdrs: Map([]), checked_arr_oob: Map([]), oob_lin_vars: Map([]),
+        borrow_anchors: Map([]), pinned_borrow_anchors: Map([]), ephemeral_borrows: Map([]),
+        bce_proven: Map([]), bce_lin_env: Map([]), bce_iv: "", bce_fn_cost: 0,
+        str_spans: Map([]),
+        hot_loop_depth: 0,
+        ret_slot: "", ret_epis: [], fn_span: fn_span, var_aliases: Map([]),
+        mut_params: mut_params,
+      }
   }
   g.cur_pe = Some(pe)
   pe
@@ -314,21 +368,29 @@ fn pir_emit_lfn_into_buffers(
   g.cur_lbl = "@start"
 
   let pre_mut_vars : Map[String, Bool] = Map([])
-  let pre_if_writes : Map[String, Int] = Map([])
-  let pre_clo_caps : Map[String, Bool] = Map([])
+  let pre_if_writes = g.pir_pre_if_writes
+  if pre_if_writes.length() > 0 { pre_if_writes.clear() }
+  let pre_clo_caps = g.pir_pre_clo_caps
+  if pre_clo_caps.length() > 0 { pre_clo_caps.clear() }
   pir_collect_mut_vars_block(lfn.body, pre_mut_vars, pre_if_writes, pre_clo_caps)
   let mut_params : Array[PirMutParam] = []
-  let mut_param_set : Map[String, Bool] = Map([])
+  let mut mut_param_set = g.empty_str_bool
   let mut pi = 0
   while pi < lfn.params.length() {
     if lfn.params[pi].is_mut {
       pre_mut_vars.set(lfn.params[pi].name, true)
+      if mut_params.length() == 0 {
+        mut_param_set = Map([])
+      }
       mut_param_set.set(lfn.params[pi].name, true)
       mut_params.push(PirMutParam::{ name: lfn.params[pi].name, preg: "%p" + pi.to_string(), ty: lfn.params[pi].ty })
     }
     pi = pi + 1
   }
-  let body_flags : Array[Bool] = [false, false, false]
+  let body_flags = g.pir_body_flags
+  body_flags[0] = false
+  body_flags[1] = false
+  body_flags[2] = false
   pir_scan_body_flags(lfn.body, body_flags)
   let mut did_inline_any = false
   let inlined_body = if body_flags[0] && self_key.length() > 0 {
@@ -339,11 +401,12 @@ fn pir_emit_lfn_into_buffers(
   } else {
     lfn.body
   }
-  let clo_caps : Map[String, Bool] = Map([])
+  let clo_caps = pre_clo_caps
   let mut_vars = if did_inline_any {
     let mv : Map[String, Bool] = Map([])
-    let iw : Map[String, Int] = Map([])
-    pir_collect_mut_vars_block(inlined_body, mv, iw, clo_caps)
+    if pre_if_writes.length() > 0 { pre_if_writes.clear() }
+    if pre_clo_caps.length() > 0 { pre_clo_caps.clear() }
+    pir_collect_mut_vars_block(inlined_body, mv, pre_if_writes, pre_clo_caps)
     let mut k = 0
     while k < mut_params.length() {
       mv.set(mut_params[k].name, true)
@@ -351,12 +414,6 @@ fn pir_emit_lfn_into_buffers(
     }
     mv
   } else {
-    let cks = pre_clo_caps.keys()
-    let mut k = 0
-    while k < cks.length() {
-      clo_caps.set(cks[k], true)
-      k = k + 1
-    }
     pre_mut_vars
   }
   let rot_body = if !is_verify && (body_flags[1] || did_inline_any) {
@@ -372,7 +429,7 @@ fn pir_emit_lfn_into_buffers(
   } else {
     rot_body
   }
-  g.boxed_mut_vars = ca_build_boxed_mut_vars(g, lg, tup_body, Map([]), mut_vars, clo_caps)
+  g.boxed_mut_vars = ca_build_boxed_mut_vars(g, lg, tup_body, g.empty_str_bool, mut_vars, clo_caps)
   let borrowed_mut_vars : Map[String, Bool] = Map([])
   let opt_body = if !is_verify && g.live_tparams.length() == 0 && self_key.length() > 0 && mut_params.length() == 0 && g.boxed_mut_vars.length() == 0 && pir_block_any_stmt(tup_body, PIR_BLK_CALLS_KEY, self_key) && !(lg_uses_handles(lg) && lg_block_binds_strong(lg, lfn.body)) {
     match pir_opt_tco_block(g, lfn, self_key, tup_body, mut_vars, borrowed_mut_vars) {
@@ -393,7 +450,7 @@ fn pir_emit_lfn_into_buffers(
   let noesc_aggs = if g.live_tparams.length() == 0 {
     pir_collect_noescape_local_aggs(g, lg, opt_body, mut_vars, is_sret && (qbe_sret_result_tys(g, lfn.ret_ty) is Some(_) || is_sret_val || qbe_sret_wide_tuple_elems(g, lfn.ret_ty) is Some(_)))
   } else {
-    Map([])
+    g.empty_str_bool
   }
   let pe = pir_new_emit(g, lg, lfn, is_sret, false, noesc_locals, noesc_aggs, mut_vars, borrowed_mut_vars, mut_param_set, fn_span, mut_params)
 
@@ -435,7 +492,7 @@ fn pir_emit_lfn_into_buffers(
   g.bench_loop_mode = 0
   pir_emit_ret_epis(pe, (is_sret && !is_sret_val) || is_void_ret, ret_abi_ty)
   let _ = pe.rc_scopes.pop()
-  g.boxed_mut_vars = Map([])
+  g.boxed_mut_vars = g.empty_str_bool
   g.in_verify = false
   g.cur_fn_void = false
   pe.rc_slot_zeros
@@ -452,6 +509,7 @@ fn pir_write_qbe_fn(
   rc_slot_zeros : StringBuilder,
   is_weak~ : Bool = false,
 ) -> Unit {
+  let prev_pe = g.cur_pe
   g.cur_pe = None
   if is_weak { out.write_string("weak ") } else if is_export { out.write_string("export ") }
   out.write_string("function ")
@@ -462,6 +520,10 @@ fn pir_write_qbe_fn(
   out.write_string(") {\n@start\n")
   out.write_builder(g.fn_allocs)
   out.write_builder(rc_slot_zeros)
+  match prev_pe {
+    Some(pe) => pir_recycle_emit(g, pe)
+    None => ()
+  }
   if g.target_wasm { out.write_string(qbe_wasm_fold_box_retains(g, g.fn_body.to_string())) } else { out.write_builder(g.fn_body) }
   out.write_string("}\n\n")
 }
@@ -773,6 +835,8 @@ fn pir_try_emit_const_init(g : QbeGen, tc : TypeChecker, cd : ConstDecl, cty : T
   g.boxed_mut_vars = saved_boxed
   g.fn_body = saved_body
   g.fn_body.write_builder(pe.rc_slot_zeros)
+  g.cur_pe = None
+  pir_recycle_emit(g, pe)
   g.fn_body.write_builder(cbody)
   let _ = QBE_PIR_HITS.fetch_add(1)
   true

@@ -3054,12 +3054,47 @@ fn pir_is_sdef_immut(v : String, def_counts : Map[String, Int], mut_vars : Map[S
 }
 
 ///|
+fn pir_expr_arr_needs_tuple_fold(
+  es : Array[LExpr],
+  tuple_elems : Map[String, Array[Option[LExpr]]],
+  var_alias : Map[String, (String, Ty)],
+) -> Bool {
+  let mut i = 0
+  while i < es.length() {
+    if pir_expr_needs_tuple_fold(es[i], tuple_elems, var_alias) { return true }
+    i = i + 1
+  }
+  false
+}
+
+///|
+fn pir_expr_needs_tuple_fold(
+  e : LExpr,
+  tuple_elems : Map[String, Array[Option[LExpr]]],
+  var_alias : Map[String, (String, Ty)],
+) -> Bool {
+  match e {
+    LVar(v, _) => var_alias.contains(v)
+    LTupleGet(_, _, _) => true
+    LLit(_, _, _) | LConstRef(_, _) | LFnRef(_, _, _) | LClosure(_, _, _, _, _, _) => false
+    LUn(_, x, _) | LField(x, _, _, _) => pir_expr_needs_tuple_fold(x, tuple_elems, var_alias)
+    LBin(_, l, r, _) => pir_expr_needs_tuple_fold(l, tuple_elems, var_alias) || pir_expr_needs_tuple_fold(r, tuple_elems, var_alias)
+    LIte(c, t, el, _) => pir_expr_needs_tuple_fold(c, tuple_elems, var_alias) || pir_expr_needs_tuple_fold(t, tuple_elems, var_alias) || pir_expr_needs_tuple_fold(el, tuple_elems, var_alias)
+    LCtor(_, _, es, _) | LStruct(_, es, _) | LTuple(es, _) | LArrayLit(es, _) | LPure(_, es, _) =>
+      pir_expr_arr_needs_tuple_fold(es, tuple_elems, var_alias)
+  }
+}
+
+///|
 fn pir_fold_tuple_expr(
   g : QbeGen,
   e : LExpr,
   tuple_elems : Map[String, Array[Option[LExpr]]],
   var_alias : Map[String, (String, Ty)],
 ) -> LExpr {
+  if !pir_expr_needs_tuple_fold(e, tuple_elems, var_alias) {
+    return e
+  }
   match e {
     LVar(v, vty) =>
       match var_alias.get(v) {
@@ -3243,18 +3278,40 @@ fn pir_fold_tuple_block(
       LSAssign(lhs, rhs) => out.push(LSAssign(lhs, pir_fold_tuple_expr(g, rhs, tuple_elems, var_alias)))
       LSSetField(root, rty, path, stys, vexpr) => out.push(LSSetField(root, rty, path, stys, pir_fold_tuple_expr(g, vexpr, tuple_elems, var_alias)))
       LSCall(dest, ty, callee, args, mut_outs, assign, sp) => {
-        let callee2 = match callee {
-          CClosure(ce) => CClosure(pir_fold_tuple_expr(g, ce, tuple_elems, var_alias))
-          _ => callee
+        let callee_needs = match callee {
+          CClosure(ce) => pir_expr_needs_tuple_fold(ce, tuple_elems, var_alias)
+          _ => false
         }
-        let args2 : Array[LArg] = []
-        for arg in args {
-          match arg {
-            AVal(ae) => args2.push(AVal(pir_fold_tuple_expr(g, ae, tuple_elems, var_alias)))
-            AMut(_) => args2.push(arg)
+        let mut any_arg = false
+        let mut ai = 0
+        while ai < args.length() {
+          match args[ai] {
+            AVal(ae) => if pir_expr_needs_tuple_fold(ae, tuple_elems, var_alias) { any_arg = true; break }
+            AMut(_) => ()
           }
+          ai = ai + 1
         }
-        out.push(LSCall(dest, ty, callee2, args2, mut_outs, assign, sp))
+        if !callee_needs && !any_arg {
+          out.push(st)
+        } else {
+          let callee2 = match callee {
+            CClosure(ce) if callee_needs => CClosure(pir_fold_tuple_expr(g, ce, tuple_elems, var_alias))
+            _ => callee
+          }
+          let args2 = if any_arg {
+            let na : Array[LArg] = Array::with_capacity(args.length())
+            for arg in args {
+              match arg {
+                AVal(ae) => na.push(AVal(pir_fold_tuple_expr(g, ae, tuple_elems, var_alias)))
+                AMut(_) => na.push(arg)
+              }
+            }
+            na
+          } else {
+            args
+          }
+          out.push(LSCall(dest, ty, callee2, args2, mut_outs, assign, sp))
+        }
       }
       LSIf(c, tb, eb, dest, ty) =>
         out.push(LSIf(

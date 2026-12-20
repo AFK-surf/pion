@@ -773,6 +773,9 @@ pub struct TypeChecker {
   /// `span_key` of the integer literal written right after a `-` (`-2147483648`)
   /// being checked: its range is that of the negative value.
   mut neg_lit_key : String
+  qual_fn_cache : Map[String, FnInfo]
+  empty_ty_map : Map[String, Ty]
+  empty_int_map : Map[String, Int]
   mut scale_xpkg_scan_steps : Int64
   /// Lowering work that must stay linear in the source (left-spine scans of
   /// `+` chains, bytes of folded string literals).
@@ -1733,32 +1736,42 @@ fn has_qual_sep(s : String) -> Bool {
 }
 
 ///|
-fn qualify_imported_ty_arr_mut(
-  pkg_name : String,
-  xs : Array[Ty],
-  mut changed : Bool,
-) -> Array[Ty] {
-  let n = xs.length()
-  if n == 0 {
-    return xs
+fn ty_arr_needs_qualify(xs : Array[Ty]) -> Bool {
+  let mut i = 0
+  while i < xs.length() {
+    if ty_needs_qualify(xs[i]) { return true }
+    i = i + 1
   }
+  false
+}
+
+///|
+fn ty_needs_qualify(t : Ty) -> Bool {
+  match t {
+    TStruct(name, args) | TEnum(name, args) => !has_qual_sep(name) || ty_arr_needs_qualify(args)
+    TDynTrait(name) => !has_qual_sep(name)
+    TArray(e) | TFixedArray(e) | TImmArray(e) | TOption(e) | TChannel(e) | TMutex(e) | TStrong(e) | TWeak(e) =>
+      ty_needs_qualify(e)
+    TResult(a, b) | TMap(a, b) => ty_needs_qualify(a) || ty_needs_qualify(b)
+    TFn(ps, r) => ty_arr_needs_qualify(ps) || ty_needs_qualify(r)
+    TTuple(es) => ty_arr_needs_qualify(es)
+    _ => false
+  }
+}
+
+///|
+fn qualify_imported_ty_arr_cow(pkg_name : String, xs : Array[Ty]) -> Array[Ty] {
+  let n = xs.length()
   let mut i = 0
   while i < n {
-    let mut item_changed = false
-    let q = qualify_imported_ty_mut(pkg_name, xs[i], mut item_changed)
-    if item_changed {
-      changed = true
+    if ty_needs_qualify(xs[i]) {
       let out : Array[Ty] = Array::with_capacity(n)
       let mut j = 0
-      while j < i {
-        out.push(xs[j])
-        j = j + 1
-      }
-      out.push(q)
+      while j < i { out.push(xs[j]); j = j + 1 }
+      out.push(qualify_imported_ty_rebuild(pkg_name, xs[i]))
       i = i + 1
       while i < n {
-        let mut ignored = false
-        out.push(qualify_imported_ty_mut(pkg_name, xs[i], mut ignored))
+        out.push(if ty_needs_qualify(xs[i]) { qualify_imported_ty_rebuild(pkg_name, xs[i]) } else { xs[i] })
         i = i + 1
       }
       return out
@@ -1769,177 +1782,48 @@ fn qualify_imported_ty_arr_mut(
 }
 
 ///|
-fn qualify_imported_ty_mut(
-  pkg_name : String,
-  t : Ty,
-  mut changed : Bool,
-) -> Ty {
+fn qualify_imported_ty_rebuild(pkg_name : String, t : Ty) -> Ty {
   match t {
-    TArray(e) => {
-      let mut c = false
-      let qe = qualify_imported_ty_mut(pkg_name, e, mut c)
-      if !c {
-        t
-      } else {
-        changed = true
-        TArray(qe)
-      }
-    }
-    TFixedArray(e) => {
-      let mut c = false
-      let qe = qualify_imported_ty_mut(pkg_name, e, mut c)
-      if !c {
-        t
-      } else {
-        changed = true
-        TFixedArray(qe)
-      }
-    }
-    TImmArray(e) => {
-      let mut c = false
-      let qe = qualify_imported_ty_mut(pkg_name, e, mut c)
-      if !c {
-        t
-      } else {
-        changed = true
-        TImmArray(qe)
-      }
-    }
-    TOption(e) => {
-      let mut c = false
-      let qe = qualify_imported_ty_mut(pkg_name, e, mut c)
-      if !c {
-        t
-      } else {
-        changed = true
-        TOption(qe)
-      }
-    }
-    TResult(ok, err) => {
-      let mut c1 = false
-      let mut c2 = false
-      let qok = qualify_imported_ty_mut(pkg_name, ok, mut c1)
-      let qerr = qualify_imported_ty_mut(pkg_name, err, mut c2)
-      if !c1 && !c2 {
-        t
-      } else {
-        changed = true
-        TResult(qok, qerr)
-      }
-    }
-    TMap(k, v) => {
-      let mut c1 = false
-      let mut c2 = false
-      let qk = qualify_imported_ty_mut(pkg_name, k, mut c1)
-      let qv = qualify_imported_ty_mut(pkg_name, v, mut c2)
-      if !c1 && !c2 {
-        t
-      } else {
-        changed = true
-        TMap(qk, qv)
-      }
-    }
-    TChannel(e) => {
-      let mut c = false
-      let qe = qualify_imported_ty_mut(pkg_name, e, mut c)
-      if !c {
-        t
-      } else {
-        changed = true
-        TChannel(qe)
-      }
-    }
-    TMutex(e) => {
-      let mut c = false
-      let qe = qualify_imported_ty_mut(pkg_name, e, mut c)
-      if !c {
-        t
-      } else {
-        changed = true
-        TMutex(qe)
-      }
-    }
-    TStrong(e) => {
-      let mut c = false
-      let qe = qualify_imported_ty_mut(pkg_name, e, mut c)
-      if !c {
-        t
-      } else {
-        changed = true
-        TStrong(qe)
-      }
-    }
-    TWeak(e) => {
-      let mut c = false
-      let qe = qualify_imported_ty_mut(pkg_name, e, mut c)
-      if !c {
-        t
-      } else {
-        changed = true
-        TWeak(qe)
-      }
-    }
-    TStruct(name, args) => {
-      let already_qual = has_qual_sep(name)
-      let mut c = false
-      let out = qualify_imported_ty_arr_mut(pkg_name, args, mut c)
-      if already_qual && !c {
-        t
-      } else {
-        changed = true
-        let qname = if already_qual { name } else { pkg_name + "::" + name }
-        TStruct(qname, out)
-      }
-    }
-    TEnum(name, args) => {
-      let already_qual = has_qual_sep(name)
-      let mut c = false
-      let out = qualify_imported_ty_arr_mut(pkg_name, args, mut c)
-      if already_qual && !c {
-        t
-      } else {
-        changed = true
-        let qname = if already_qual { name } else { pkg_name + "::" + name }
-        TEnum(qname, out)
-      }
-    }
-    TFn(params, ret) => {
-      let mut c1 = false
-      let mut c2 = false
-      let out = qualify_imported_ty_arr_mut(pkg_name, params, mut c1)
-      let qret = qualify_imported_ty_mut(pkg_name, ret, mut c2)
-      if !c1 && !c2 {
-        t
-      } else {
-        changed = true
-        TFn(out, qret)
-      }
-    }
-    TTuple(elems) => {
-      let mut c = false
-      let out = qualify_imported_ty_arr_mut(pkg_name, elems, mut c)
-      if !c {
-        t
-      } else {
-        changed = true
-        TTuple(out)
-      }
-    }
-    TDynTrait(name) =>
-      if has_qual_sep(name) {
-        t
-      } else {
-        changed = true
-        TDynTrait(pkg_name + "::" + name)
-      }
+    TArray(e) => TArray(qualify_imported_ty_rebuild(pkg_name, e))
+    TFixedArray(e) => TFixedArray(qualify_imported_ty_rebuild(pkg_name, e))
+    TImmArray(e) => TImmArray(qualify_imported_ty_rebuild(pkg_name, e))
+    TOption(e) => TOption(qualify_imported_ty_rebuild(pkg_name, e))
+    TResult(ok, err) => TResult(qualify_imported_ty(pkg_name, ok), qualify_imported_ty(pkg_name, err))
+    TMap(k, v) => TMap(qualify_imported_ty(pkg_name, k), qualify_imported_ty(pkg_name, v))
+    TChannel(e) => TChannel(qualify_imported_ty_rebuild(pkg_name, e))
+    TMutex(e) => TMutex(qualify_imported_ty_rebuild(pkg_name, e))
+    TStrong(e) => TStrong(qualify_imported_ty_rebuild(pkg_name, e))
+    TWeak(e) => TWeak(qualify_imported_ty_rebuild(pkg_name, e))
+    TStruct(name, args) =>
+      TStruct(if has_qual_sep(name) { name } else { pkg_name + "::" + name }, qualify_imported_ty_arr_cow(pkg_name, args))
+    TEnum(name, args) =>
+      TEnum(if has_qual_sep(name) { name } else { pkg_name + "::" + name }, qualify_imported_ty_arr_cow(pkg_name, args))
+    TFn(params, ret) => TFn(qualify_imported_ty_arr_cow(pkg_name, params), qualify_imported_ty(pkg_name, ret))
+    TTuple(elems) => TTuple(qualify_imported_ty_arr_cow(pkg_name, elems))
+    TDynTrait(name) => TDynTrait(pkg_name + "::" + name)
     _ => t
   }
 }
 
 ///|
+fn qualify_imported_ty_mut(
+  pkg_name : String,
+  t : Ty,
+  mut changed : Bool,
+) -> Ty {
+  if !ty_needs_qualify(t) {
+    return t
+  }
+  changed = true
+  qualify_imported_ty_rebuild(pkg_name, t)
+}
+
+///|
 pub fn qualify_imported_ty(pkg_name : String, t : Ty) -> Ty {
-  let mut changed = false
-  qualify_imported_ty_mut(pkg_name, t, mut changed)
+  if !ty_needs_qualify(t) {
+    return t
+  }
+  qualify_imported_ty_rebuild(pkg_name, t)
 }
 
 ///|
@@ -2646,6 +2530,19 @@ pub fn qualify_extern_fn_info(ipkg : ImportedPkg, ei : ExternFnInfo) -> ExternFn
     decl: ei.decl,
     param_tys: ptys,
     ret_ty: qualify_imported_ty(pkg_name, ei.ret_ty),
+  }
+}
+
+///|
+fn qualify_fn_info_cached(ipkg : ImportedPkg, cache_key : String, fi : FnInfo) -> FnInfo {
+  let ck = ipkg.name + "#" + cache_key
+  match ipkg.tc.qual_fn_cache.get(ck) {
+    Some(q) => q
+    None => {
+      let q = qualify_fn_info(ipkg, fi)
+      ipkg.tc.qual_fn_cache.set(ck, q)
+      q
+    }
   }
 }
 
@@ -9627,15 +9524,25 @@ fn check_method_call(
             return minfo.ret_ty
           }
           let call_diag_mark = tc.diagnostics.length()
-          let arg_unres_tparams : Array[String] = []
-          let subst : Map[String, Ty] = Map([])
-          let subst_modes : Map[String, Int] = Map([])
-          if minfo.param_tys.length() > 0 {
-            unify_tparams_m(minfo.param_tys[0], recv_ty, subst, subst_modes, 1)
+          let mut has_tp = minfo.decl.type_params.length() > 0 || ty_has_tparam(minfo.ret_ty)
+          if !has_tp {
+            let mut tpi = 0
+            while tpi < minfo.param_tys.length() {
+              if ty_has_tparam(minfo.param_tys[tpi]) { has_tp = true; break }
+              tpi = tpi + 1
+            }
           }
-          match expected {
-            Some(exp_ty) => unify_tparams_m(minfo.ret_ty, exp_ty, subst, subst_modes, -1)
-            None => ()
+          let arg_unres_tparams : Array[String] = []
+          let subst : Map[String, Ty] = if has_tp { Map([]) } else { tc.empty_ty_map }
+          let subst_modes : Map[String, Int] = if has_tp { Map([]) } else { tc.empty_int_map }
+          if has_tp {
+            if minfo.param_tys.length() > 0 {
+              unify_tparams_m(minfo.param_tys[0], recv_ty, subst, subst_modes, 1)
+            }
+            match expected {
+              Some(exp_ty) => unify_tparams_m(minfo.ret_ty, exp_ty, subst, subst_modes, -1)
+              None => ()
+            }
           }
           // Skip `self` parameter (index 0)
           let mut resolved_args = args
@@ -9681,31 +9588,33 @@ fn check_method_call(
             }
           }
           let fnval_exp : Array[String] = []
-          let mut fi_init = 0
-          while fi_init < resolved_args.length() {
-            fnval_exp.push("")
-            fi_init = fi_init + 1
-          }
           let defer_flags : Array[Bool] = []
           let mut has_deferred = false
-          let mut di_init = 0
-          while di_init < resolved_args.length() {
-            let is_miss = di_init < missing_flags.length() && missing_flags[di_init]
-            let is_def = di_init < default_flags.length() && default_flags[di_init]
-            let is_opt_wrap = use_named && di_init < opt_wrapped_flags.length() && opt_wrapped_flags[di_init]
-            let p_idx_i = di_init + 1
-            let p_has_tp = p_idx_i < minfo.param_tys.length() &&
-              ty_has_tparam(subst_ty(minfo.param_tys[p_idx_i], subst))
-            let dcl = !is_miss &&
-              !is_def &&
-              p_has_tp &&
-              (expr_is_unannotated_closure_arg(resolved_args[di_init], is_opt_wrap) ||
-                expr_is_pending_ident_arg(tc, env, resolved_args[di_init], is_opt_wrap))
-            defer_flags.push(dcl)
-            if dcl {
-              has_deferred = true
+          if has_tp {
+            let mut fi_init = 0
+            while fi_init < resolved_args.length() {
+              fnval_exp.push("")
+              fi_init = fi_init + 1
             }
-            di_init = di_init + 1
+            let mut di_init = 0
+            while di_init < resolved_args.length() {
+              let is_miss = di_init < missing_flags.length() && missing_flags[di_init]
+              let is_def = di_init < default_flags.length() && default_flags[di_init]
+              let is_opt_wrap = use_named && di_init < opt_wrapped_flags.length() && opt_wrapped_flags[di_init]
+              let p_idx_i = di_init + 1
+              let p_has_tp = p_idx_i < minfo.param_tys.length() &&
+                ty_has_tparam(subst_ty(minfo.param_tys[p_idx_i], subst))
+              let dcl = !is_miss &&
+                !is_def &&
+                p_has_tp &&
+                (expr_is_unannotated_closure_arg(resolved_args[di_init], is_opt_wrap) ||
+                  expr_is_pending_ident_arg(tc, env, resolved_args[di_init], is_opt_wrap))
+              defer_flags.push(dcl)
+              if dcl {
+                has_deferred = true
+              }
+              di_init = di_init + 1
+            }
           }
           let check_order : Array[Int] = []
           if !use_named {
@@ -9750,10 +9659,12 @@ fn check_method_call(
             }
           }
           let checked_eff_tys : Array[Option[Ty]] = []
-          let mut cei = 0
-          while cei < resolved_args.length() {
-            checked_eff_tys.push(None)
-            cei = cei + 1
+          if has_tp {
+            let mut cei = 0
+            while cei < resolved_args.length() {
+              checked_eff_tys.push(None)
+              cei = cei + 1
+            }
           }
           let mut pass = 0
           while pass < 2 {
@@ -9765,7 +9676,7 @@ fn check_method_call(
             let i = check_order[ci]
             let p_idx = i + 1
             let is_def = i < default_flags.length() && default_flags[i]
-            let defer_cl = defer_flags[i]
+            let defer_cl = i < defer_flags.length() && defer_flags[i]
             if (pass == 0 && defer_cl) || (pass == 1 && !defer_cl) {
               ci = ci + 1
               continue
@@ -9782,7 +9693,7 @@ fn check_method_call(
             } else {
               None
             }
-            let arg_env = if is_def {
+            let arg_env = if is_def && (!expr_is_simple_default_lit(resolved_args[i]) || tc.record_types) {
               let mtp : Array[String] = []
               match tc.structs.get(sname) {
                 Some(si) => {
@@ -9841,7 +9752,7 @@ fn check_method_call(
                           )
                           match inner_eff {
                             Some(eff) => {
-                              unify_tparams_m(minfo.param_tys[p_idx], TOption(eff), subst, subst_modes, 1)
+                              if has_tp { unify_tparams_m(minfo.param_tys[p_idx], TOption(eff), subst, subst_modes, 1) }
                               let opt_pty = subst_ty(minfo.param_tys[p_idx], subst)
                               if !ty_compat(opt_pty, TOption(eff)) {
                                 tc_err(
@@ -9854,7 +9765,7 @@ fn check_method_call(
                                   "pass a value of type `" + ty_to_string(opt_pty) + "`",
                                 )
                               } else {
-                                checked_eff_tys[i] = Some(TOption(eff))
+                                if i < checked_eff_tys.length() { checked_eff_tys[i] = Some(TOption(eff)) }
                               }
                             }
                             None => ()
@@ -9923,7 +9834,7 @@ fn check_method_call(
               tc.in_default_arg_expansion = saved_tc_def
               tc.in_imported_default_arg = saved_tc_imp_def
               if !is_def {
-                fnval_exp[i] = tc_fnval_exp_key(arg_exp)
+                if i < fnval_exp.length() { fnval_exp[i] = tc_fnval_exp_key(arg_exp) }
               }
               if p_idx < minfo.param_tys.length() {
                 let mut eff_aty = if is_def {
@@ -9956,7 +9867,7 @@ fn check_method_call(
                     }
                   }
                 }
-                unify_tparams_m(minfo.param_tys[p_idx], eff_aty, subst, subst_modes, 1)
+                if has_tp { unify_tparams_m(minfo.param_tys[p_idx], eff_aty, subst, subst_modes, 1) }
                 if unbound_param_tps.length() > 0 && any_tparam_now_concrete(unbound_param_tps, subst) {
                   qt_tx_rollback(tc, qt_mark)
                   while tc.diagnostics.length() > diag_mark {
@@ -9999,7 +9910,7 @@ fn check_method_call(
                     arg_exp2,
                     key,
                   )
-                  fnval_exp[i] = tc_fnval_exp_key(arg_exp2)
+                  if i < fnval_exp.length() { fnval_exp[i] = tc_fnval_exp_key(arg_exp2) }
                   eff_aty = aty
                   into_errored = false
                   into_hint = ""
@@ -10040,7 +9951,7 @@ fn check_method_call(
                       utk = utk + 1
                     }
                   }
-                  unify_tparams_m(minfo.param_tys[p_idx], eff_aty, subst, subst_modes, 1)
+                  if has_tp { unify_tparams_m(minfo.param_tys[p_idx], eff_aty, subst, subst_modes, 1) }
                 }
                 if track_cl_retry {
                   tc.closure_retry_depth = tc.closure_retry_depth - 1
@@ -10048,6 +9959,7 @@ fn check_method_call(
                 let pty = subst_ty(minfo.param_tys[p_idx], subst)
                 let defer_fnval_err = !is_def &&
                   into_hint == "" &&
+                  i < fnval_exp.length() &&
                   fnval_exp[i] != "" &&
                   tc_expr_has_generic_fn_value(tc, env, resolved_args[i])
                 if !into_errored &&
@@ -10063,7 +9975,7 @@ fn check_method_call(
                     ty_to_string(eff_aty),
                     tc_shadow_hint(env, resolved_args[i], pty, "pass a value of type `" + ty_to_string(pty) + "`" + into_hint),
                   )
-                } else if !into_errored && !is_def {
+                } else if !into_errored && !is_def && i < checked_eff_tys.length() {
                   checked_eff_tys[i] = Some(eff_aty)
                 }
               }
@@ -10080,20 +9992,22 @@ fn check_method_call(
           pass = pass + 1
           }
           let recheck_mark = tc.diagnostics.length()
-          tc_recheck_fn_value_args(
-            tc,
-            env,
-            minfo.decl,
-            minfo.param_tys,
-            1,
-            resolved_args,
-            fnval_exp,
-            subst,
-            "in method `" + key + "`",
-            false,
-          )
+          if has_tp {
+            tc_recheck_fn_value_args(
+              tc,
+              env,
+              minfo.decl,
+              minfo.param_tys,
+              1,
+              resolved_args,
+              fnval_exp,
+              subst,
+              "in method `" + key + "`",
+              false,
+            )
+          }
           let mut rci = 0
-          while rci < resolved_args.length() && rci + 1 < minfo.param_tys.length() {
+          while has_tp && rci < resolved_args.length() && rci + 1 < minfo.param_tys.length() {
             match checked_eff_tys[rci] {
               Some(eff_ty) => {
                 let asp = expr_span(resolved_args[rci])
