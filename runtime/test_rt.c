@@ -433,19 +433,86 @@ static void test_string_and_strbuf(void) {
     int32_t ok = 0;
     assert(pion_str_to_int(num_s, &ok) == -9876543210LL && ok == 1);
 
-    /* Fast int-to-str edge cases (0, small, 2-digit, 3-digit, INT64_MAX, INT64_MIN) */
+    /* Force repeated growth on both single-byte and string writes. */
+    void *empty = pion_str_from_cstr("", 0);
+    pion_strbuf_push_byte(NULL, 'x');
+    pion_strbuf_push_str(NULL, a);
+    pion_strbuf_push_int(NULL, 1);
+    for (int bytes = 0; bytes <= 1; bytes++) {
+        PionStrBuf *buf = pion_strbuf_new(64);
+        for (int i = 0; i < 512; i++) {
+            pion_strbuf_push_str(buf, empty);
+            pion_strbuf_push_str(buf, NULL);
+            if (bytes) pion_strbuf_push_byte(buf, 0x178);
+            else pion_strbuf_push_str(buf, a);
+            assert(buf->len == (i + 1) * (bytes ? 1 : 5));
+            assert(buf->data[buf->len] == '\0');
+        }
+        for (int i = 0; i < 512; i++) {
+            if (bytes) assert(buf->data[i] == 'x');
+            else assert(memcmp(buf->data + 5 * i, "hello", 5) == 0);
+        }
+        pion_rc_dec(buf);
+    }
+    pion_rc_dec(empty);
+
+    /* Include the NUL in the capacity check: exact fit, then one byte over. */
+    for (int extra = 0; extra <= 1; extra++) {
+        PionStrBuf *buf = pion_strbuf_new(64);
+        char *data = buf->data;
+        int prefix = 59 + extra;
+        for (int i = 0; i < prefix; i++) pion_strbuf_push_byte(buf, 'x');
+        pion_strbuf_push_int(buf, 1061);
+        if (extra == 0) {
+            assert(buf->cap == 64 && buf->data == data);
+        } else {
+            assert(buf->cap >= 65);
+        }
+        assert(buf->len == prefix + 4 && buf->data[buf->len] == '\0');
+        for (int i = 0; i < prefix; i++) assert(buf->data[i] == 'x');
+        assert(strcmp(buf->data + prefix, "1061") == 0);
+        pion_rc_dec(buf);
+    }
+
+    /* Native concat scratch has no PionObjHeader and must never grow. */
+    {
+        struct { unsigned char before; char stack_buf[24]; unsigned char after; } guard = { 0xa5, {0}, 0x5a };
+        PionStrBuf stack_sb = { 0, 24, guard.stack_buf };
+        const int64_t vals[] = { 0, 1061, -1, INT64_MIN, INT64_MAX };
+        for (size_t i = 0; i < sizeof(vals) / sizeof(vals[0]); i++) {
+            char want[24];
+            int n = snprintf(want, sizeof(want), "%" PRId64, vals[i]);
+            assert(n > 0 && n < (int)sizeof(want));
+            stack_sb.len = 0;
+            memset(guard.stack_buf, '!', sizeof(guard.stack_buf));
+            pion_strbuf_push_int(&stack_sb, vals[i]);
+            assert(stack_sb.data == guard.stack_buf && stack_sb.cap == 24);
+            assert(stack_sb.len == n && stack_sb.data[n] == '\0');
+            assert(memcmp(stack_sb.data, want, (size_t)n) == 0);
+            assert(guard.before == 0xa5 && guard.after == 0x5a);
+        }
+    }
+
+    /* Integer digit groups and signed limits, including consecutive writes. */
     const int64_t edge_vals[] = {
         0LL, 1LL, -1LL, 9LL, -9LL, 10LL, -10LL, 99LL, -99LL, 100LL, -100LL,
+        999, 1000, 9999, 10000, 99999999, 100000000,
         9223372036854775807LL, (-9223372036854775807LL - 1LL)
     };
     const char *edge_strs[] = {
         "0", "1", "-1", "9", "-9", "10", "-10", "99", "-99", "100", "-100",
+        "999", "1000", "9999", "10000", "99999999", "100000000",
         "9223372036854775807", "-9223372036854775808"
     };
+    PionStrBuf *ints = pion_strbuf_new(64);
     for (size_t i = 0; i < sizeof(edge_vals) / sizeof(edge_vals[0]); i++) {
         void *es = pion_int_to_str(edge_vals[i]);
         void *ex = pion_str_from_cstr(edge_strs[i], -1);
         assert(pion_str_eq(es, ex) == 1);
+        int64_t start = ints->len;
+        pion_strbuf_push_int(ints, edge_vals[i]);
+        assert(ints->len == start + (int64_t)strlen(edge_strs[i]));
+        assert(strcmp(ints->data + start, edge_strs[i]) == 0);
         void *esb = pion_strbuf_new(8);
         pion_strbuf_push_int(esb, edge_vals[i]);
         void *esb_s = pion_strbuf_to_str(esb);
@@ -455,6 +522,8 @@ static void test_string_and_strbuf(void) {
         pion_rc_dec(esb);
         pion_rc_dec(esb_s);
     }
+
+    pion_rc_dec(ints);
 
     /* C ABI math sqrt fallback */
     assert(pion_math_sqrt(1764.0) == 42.0);
@@ -3207,7 +3276,18 @@ static void test_str_to_double(void) {
     }
 
     /* Formatting special values & boundary values */
+    /* Exercise every pair of 1..8 integer and fractional digits, both signs. */
+#define SIGNED_CASE(x) { x, #x }, { -x, "-" #x }
+#define FRACTIONS(i) SIGNED_CASE(i ## .1), SIGNED_CASE(i ## .12), SIGNED_CASE(i ## .123), SIGNED_CASE(i ## .1234), \
+                     SIGNED_CASE(i ## .12345), SIGNED_CASE(i ## .123456), SIGNED_CASE(i ## .1234567), SIGNED_CASE(i ## .12345678)
     struct { double v; const char *want; } fmt_cases[] = {
+        FRACTIONS(1), FRACTIONS(12), FRACTIONS(123), FRACTIONS(1234),
+        FRACTIONS(12345), FRACTIONS(123456), FRACTIONS(1234567), FRACTIONS(12345678),
+        SIGNED_CASE(1.5), SIGNED_CASE(99999999.5),
+        SIGNED_CASE(123456789.1), SIGNED_CASE(1.123456789), SIGNED_CASE(0.5),
+#undef FRACTIONS
+#undef SIGNED_CASE
+        { 1e-10, "1e-10" },
         { 0.0, "0" },
         { -0.0, "-0" },
         { 1.0, "1" },
@@ -3244,10 +3324,15 @@ static void test_str_to_double(void) {
     void *sb = pion_strbuf_new(64);
     for (size_t i = 0; i < sizeof(fmt_cases) / sizeof(fmt_cases[0]); i++) {
         void *s = pion_double_to_str(fmt_cases[i].v);
+        int64_t len = (int64_t)strlen(fmt_cases[i].want);
+        assert(pion_str_len(s) == len);
         assert(strcmp(((PionString *)s)->data, fmt_cases[i].want) == 0);
         pion_rc_dec(s);
         pion_strbuf_reset(sb);
+        ((PionStrBuf *)sb)->data[len] = '!';
         pion_strbuf_push_double(sb, fmt_cases[i].v);
+        assert(((PionStrBuf *)sb)->len == len);
+        assert(((PionStrBuf *)sb)->data[len] == '\0');
         void *s2 = pion_strbuf_to_str(sb);
         assert(strcmp(((PionString *)s2)->data, fmt_cases[i].want) == 0);
         pion_rc_dec(s2);

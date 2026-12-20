@@ -96,6 +96,15 @@ extern char **environ;
 #endif
 #endif
 
+/* Compile at -Os on every toolchain: on Clang (-Os file default), omit minsize (-Oz)
+ * so hot formatting paths avoid -Oz outlining/spills; on GCC (-O2 on x86_64, -Os on arm64),
+ * keep optimize("Os") so -O2 does not bloat the formatter body past the size budget. */
+#if defined(__clang__)
+#define PION_MINSIZE_OS
+#else
+#define PION_MINSIZE_OS PION_MINSIZE
+#endif
+
 #if defined(__clang__)
 #define PION_NOINLINE __attribute__((noinline))
 #define PION_COLD __attribute__((cold))
@@ -3535,25 +3544,30 @@ static PION_NOINLINE char *pion_fmt_i64_end(int64_t v, char *end) {
     char *p = end;
     int neg = v < 0;
     uint64_t u = neg ? ((uint64_t)(-(v + 1)) + 1ULL) : (uint64_t)v;
-    while (u >= 100ULL) {
-        uint64_t q = u / 100ULL;
-        uint32_t r = (uint32_t)(u - q * 100ULL) * 2u;
+    while (u >= 10000ULL) {
+        uint64_t q = u / 10000ULL;
+        uint32_t r = (uint32_t)(u - q * 10000ULL);
+        uint32_t hi = (r / 100u) * 2u;
+        uint32_t lo = (r % 100u) * 2u;
+        p -= 4;
+        memcpy(p, pion_digits200 + hi, 2);
+        memcpy(p + 2, pion_digits200 + lo, 2);
         u = q;
-        p -= 2;
-        p[0] = pion_digits200[r];
-        p[1] = pion_digits200[r + 1];
     }
-    if (u >= 10ULL) {
-        uint32_t r = (uint32_t)u * 2u;
+    uint32_t u32 = (uint32_t)u;
+    if (u32 >= 100u) {
+        uint32_t q = u32 / 100u;
         p -= 2;
-        p[0] = pion_digits200[r];
-        p[1] = pion_digits200[r + 1];
+        memcpy(p, pion_digits200 + (u32 - q * 100u) * 2u, 2);
+        u32 = q;
+    }
+    if (u32 >= 10u) {
+        p -= 2;
+        memcpy(p, pion_digits200 + u32 * 2u, 2);
     } else {
-        *--p = (char)('0' + u);
+        *--p = (char)('0' + u32);
     }
-    if (neg) {
-        *--p = '-';
-    }
+    if (neg) *--p = '-';
     return p;
 }
 
@@ -3940,6 +3954,11 @@ static const uint8_t kPionPow5Corr[85] = {
 
 /* Exact floor(5^q * 2^s) normalized to [2^127, 2^128) for q in [-348, 324]. */
 static PION_NOINLINE PION_HOT PionU128 pion_pow5_128_floor(int32_t q) {
+    if (__builtin_expect((uint32_t)q < 16u, 0)) {
+        uint64_t f = kPionPow5Fine[q];
+        PionU128 r = { f << pion_clz64(f), 0ULL };
+        return r;
+    }
     int32_t idx = q + 352;
     int32_t ci = idx >> 4;
     int32_t fi = idx & 15;
@@ -3964,7 +3983,7 @@ static PION_NOINLINE PION_HOT PionU128 pion_pow5_128_floor(int32_t q) {
     return r;
 }
 
-static PION_NOINLINE PION_HOT uint64_t pion_schubfach_rop(PionU128 g, uint64_t cp) {
+static inline uint64_t pion_schubfach_rop(PionU128 g, uint64_t cp) {
     PionU128 hi = pion_umul128(g.hi, cp);
     PionU128 lo = pion_umul128(g.lo, cp);
     hi.lo += lo.hi;
@@ -3974,7 +3993,7 @@ static PION_NOINLINE PION_HOT uint64_t pion_schubfach_rop(PionU128 g, uint64_t c
 
 /* Shortest round-trip IEEE-754 double formatter (Schubfach).
  * Writes into `buf` (caller must provide >= 48 bytes), NUL-terminates, returns length. */
-static PION_NOINLINE PION_MINSIZE int pion_fmt_double_buf(double v, char *buf) {
+static PION_NOINLINE PION_MINSIZE_OS int pion_fmt_double_buf(double v, char *buf) {
     uint64_t bits;
     memcpy(&bits, &v, sizeof(bits));
     uint64_t neg = bits >> 63;
@@ -4804,15 +4823,27 @@ PION_MINSIZE void *pion_strbuf_new(int64_t cap) {
     return sb;
 }
 
+static PION_NOINLINE PION_MINSIZE_BULK void pion_strbuf_append_raw(PionStrBuf *sb, const char *p, int64_t n);
+
+static PION_NOINLINE PION_COLD PION_MINSIZE void pion_strbuf_push_str_slow(PionStrBuf *sb, PionString *s) {
+    pion_strbuf_append_raw(sb, s->data, s->len);
+}
+
 PION_HOT void pion_strbuf_push_str(void *sb_ptr, void *s_ptr) {
     PionStrBuf *sb = (PionStrBuf *)sb_ptr;
     PionString *s = (PionString *)s_ptr;
-    if (__builtin_expect(!sb || !s || s->len == 0, 0)) return;
+    if (__builtin_expect(!sb || !s, 0)) return;
     int64_t slen = s->len;
-    pion_strbuf_reserve(sb, slen);
-    pion_copy_short(sb->data + sb->len, s->data, (size_t)slen);
-    sb->len += slen;
-    sb->data[sb->len] = '\0';
+    if (__builtin_expect(slen == 0, 0)) return;
+    int64_t l = sb->len;
+    if (__builtin_expect(l + slen + 1 > sb->cap, 0)) {
+        pion_strbuf_push_str_slow(sb, s);
+        return;
+    }
+    char *d = sb->data;
+    pion_copy_short(d + l, s->data, (size_t)slen);
+    d[l + slen] = '\0';
+    sb->len = l + slen;
 }
 
 static PION_NOINLINE PION_MINSIZE_BULK void pion_strbuf_append_raw(PionStrBuf *sb, const char *p, int64_t n) {
@@ -4833,12 +4864,23 @@ PION_MINSIZE void pion_strbuf_push_slice(void *sb_ptr, void *s_ptr, int64_t star
     pion_strbuf_append_raw(sb, s->data + start, end - start);
 }
 
+static PION_NOINLINE PION_COLD PION_MINSIZE void pion_strbuf_push_byte_slow(PionStrBuf *sb, int32_t b) {
+    char c = (char)(b & 0xFF);
+    pion_strbuf_append_raw(sb, &c, 1);
+}
+
 PION_HOT void pion_strbuf_push_byte(void *sb_ptr, int32_t b) {
     PionStrBuf *sb = (PionStrBuf *)sb_ptr;
     if (__builtin_expect(!sb, 0)) return;
-    pion_strbuf_reserve(sb, 1);
-    sb->data[sb->len++] = (char)(b & 0xFF);
-    sb->data[sb->len] = '\0';
+    int64_t l = sb->len;
+    if (__builtin_expect(l + 2 > sb->cap, 0)) {
+        pion_strbuf_push_byte_slow(sb, b);
+        return;
+    }
+    char *d = sb->data;
+    d[l] = (char)(b & 0xFF);
+    d[l + 1] = '\0';
+    sb->len = l + 1;
 }
 
 PION_MINSIZE void pion_strbuf_push_char(void *sb_ptr, int32_t cp) {
@@ -4858,13 +4900,25 @@ PION_MINSIZE void pion_strbuf_push_char(void *sb_ptr, int32_t cp) {
     pion_strbuf_append_raw(sb, buf, n);
 }
 
-PION_MINSIZE void pion_strbuf_push_int(void *sb_ptr, int64_t v) {
+PION_MINSIZE_OS void pion_strbuf_push_int(void *sb_ptr, int64_t v) {
     PionStrBuf *sb = (PionStrBuf *)sb_ptr;
-    if (!sb) return;
-    char tmp[24];
-    char *end = tmp + sizeof(tmp);
+    if (__builtin_expect(!sb, 0)) return;
+    /* Format into 24 bytes of word-aligned scratch. Checking the actual
+     * length lets native concat's headerless 24-byte stack buffer take
+     * the fast path without ever growing. */
+    uint64_t tmp[3];
+    char *end = (char *)tmp + sizeof(tmp);
     char *p = pion_fmt_i64_end(v, end);
-    pion_strbuf_append_raw(sb, p, (int64_t)(end - p));
+    int64_t n = (int64_t)(end - p);
+    int64_t l = sb->len;
+    if (__builtin_expect(l + n + 1 > sb->cap, 0)) {
+        pion_strbuf_append_raw(sb, p, n);
+        return;
+    }
+    char *d = sb->data;
+    pion_copy_small(d + l, p, (size_t)n);
+    d[l + n] = '\0';
+    sb->len = l + n;
 }
 
 PION_MINSIZE void pion_strbuf_push_double(void *sb_ptr, double v) {
@@ -4873,7 +4927,6 @@ PION_MINSIZE void pion_strbuf_push_double(void *sb_ptr, double v) {
     pion_strbuf_reserve(sb, 48);
     int n = pion_fmt_double_buf(v, sb->data + sb->len);
     sb->len += n;
-    sb->data[sb->len] = '\0';
 }
 
 PION_MINSIZE void pion_strbuf_reset(void *sb_ptr) {
