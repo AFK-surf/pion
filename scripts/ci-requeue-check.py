@@ -48,6 +48,9 @@ PLATFORM = re.compile(
     r"|msys2/setup-msys2)@[\w./-]+|Set up job|setup-msys2|Checkout|Cache|"
     r"(?:Download|Upload) (?:artifact|prebuilt (?:Linux|Windows|macOS) (?:ARM64|x86_64) out/"
     r"|(?:macOS ARM64|Linux x86_64) fixed-point SSA|the Zig-cross-compiled (?:Windows executables?|amd64_win executable))"
+    r"|Upload Linux x86_64 fixed-point SSA for the cross-host parity check"
+    r"|Record job start(?: \(Defender, Python\))?|Restore (?:UCRT64|CLANGARM64) toolchain cache"
+    r"|Restore pinned Zig and its libraries \((?:prep|e2e, shard 1)\)|Restore cached Linux x86_64 pionc"
     r"|Restore Rust wasmi host cache \(shard 0\))", re.I)
 VERDICT = "Verdict (changes guard, allowed skips, no queue re-run)"
 
@@ -72,24 +75,32 @@ def classify(job, medians):
     if failed and result in ("failure", "cancelled"):
         return True, "platform failure: " + ", ".join(failed)
     duration = seconds(job)
-    # A platform step (e.g. setup-msys2 stuck downloading) that the 3-minute
-    # cap cut off. Every cut step must be a platform step, the job must have
-    # hit the cap, and the cut steps themselves must have used >= 60 s; a step
-    # without timestamps counts as 0 s, so it fails closed.
     cut_steps = [s for s in steps if s["conclusion"] in ("cancelled", "timed_out")]
-    cut_dur = sum(seconds(s) for s in cut_steps if s.get("started_at") and s.get("completed_at"))
-    if (not failed and result in ("cancelled", "timed_out") and cut_steps
-            and all(PLATFORM.fullmatch(s["name"]) for s in cut_steps)
-            and duration >= 175 and cut_dur >= 60):
+    if failed or result not in ("cancelled", "timed_out") or not cut_steps or duration < 175:
+        return False, "no qualifying timeout (%gs)" % duration
+    median = medians.get(job["name"])
+    # Only credit completed platform work before the first cut, never cleanup.
+    before = steps[:steps.index(cut_steps[0])]
+    platform = [s for s in before if s["conclusion"] == "success" and PLATFORM.fullmatch(s["name"])]
+    try:
+        cuts = [(s, seconds(s)) for s in cut_steps]
+        times = [(s, seconds(s)) for s in platform]
+    except (KeyError, AttributeError, TypeError, ValueError):
+        return False, "missing or invalid step timestamps"
+    if any(t < 0 for _, t in cuts + times):
+        return False, "negative step duration"
+    tests = [t for s, t in cuts if not PLATFORM.fullmatch(s["name"])]
+    cut_dur = sum(t for _, t in cuts)
+    if not tests and cut_dur >= 60:
         return True, "platform timeout: " + ", ".join(s["name"] for s in cut_steps) + \
             " (%gs of %gs)" % (cut_dur, duration)
-    setup = next((seconds(s) for s in steps if s["name"] == "Set up job"
-                  and s["conclusion"] == "success"), 0)
-    median = medians.get(job["name"])
-    cut = result in ("cancelled", "timed_out") and any(
-        s["conclusion"] in ("cancelled", "timed_out") for s in steps)
-    slow = (cut and duration >= 175 and setup > 20 and median is not None
-            and 0 < 1.5 * median < duration)
+    setup = next((t for s, t in times if s["name"] == "Set up job"), 0)
+    outlier = median is not None and 0 < 1.5 * median < duration
+    plat_dur = sum(t for _, t in times)
+    if outlier and tests and plat_dur >= 90 and sum(tests) < 30 and duration - plat_dur < median:
+        return True, "platform-starved: platform=%gs, cut=%gs, duration=%gs, median=%s" % (
+            plat_dur, sum(tests), duration, median)
+    slow = outlier and setup > 20
     return slow, "duration=%gs, failed tests=0, setup=%gs, median=%s" % (duration, setup, median)
 
 
@@ -304,12 +315,24 @@ def self_test():
 
     def slow(duration=180, setup=21, extra=()):
         return job(dict(step("Set up job", "success"), **timed(setup)),
-                   step("Run tests", "cancelled"), *extra, result="cancelled", duration=duration)
+                   dict(step("Run tests", "cancelled"), **timed(90)), *extra, result="cancelled", duration=duration)
 
     def msys2(duration=190, cut=159, extra=()):
         return job(dict(step("Set up job", "success"), **timed(1)),
                    dict(step("Run msys2/setup-msys2@3c51bf6", "cancelled"), **timed(cut)),
                    *extra, result="cancelled", duration=duration)
+
+    # Windows x86_64 bootstrap in merge_group run 50535292266.
+    def starved(checkout=59, cache=56, cut=23, post=20, duration=219, extra=()):
+        def ok(name, elapsed):
+            return dict(step(name, "success"), **timed(elapsed))
+
+        return job(ok("Set up job", 9), ok("Record job start", 20),
+                   ok("Run actions/checkout@v4", checkout), ok("Run msys2/setup-msys2@v2", 7),
+                   ok("Restore UCRT64 toolchain cache", cache),
+                   dict(step("test-windows", "cancelled"), **timed(cut)),
+                   ok("Post Run actions/checkout@v4", post), *extra,
+                   result="cancelled", duration=duration)
 
     head = commit("A", "p")
     rebased = commit("B", "p")
@@ -362,6 +385,29 @@ def self_test():
         matches = ["run" for entry in history if same_change(head, entry)]
         actual, why = decide(matches, jobs, {"lane": 118})
         if actual != expected:
+            sys.exit("[FAIL] %s: %s" % (name, why))
+
+    if decide(["run", "retry"], [starved()], {"lane": 117})[0]:
+        sys.exit("[FAIL] platform-starved second retry")
+    missing = starved()
+    del missing["steps"][5]["completed_at"]
+    starvation = [
+        ("Windows bootstrap", starved(), 117, True),
+        ("cut boundary", starved(cut=30), 117, False),
+        ("multiple cuts", starved(extra=[dict(step("E2E", "timed_out"), **timed(12))]), 117, False),
+        ("platform boundary", starved(checkout=10, cache=44, duration=190), 117, True),
+        ("short platform", starved(checkout=10, cache=43, post=0, duration=190), 117, False),
+        ("slow cleanup", starved(checkout=10, cache=20, post=85, duration=180), 117, False),
+        ("missing cut end", missing, 117, False),
+        ("missing second cut", starved(extra=[step("Checkout", "cancelled")]), 117, False),
+        ("no baseline", starved(), None, False),
+        ("remaining time equals median", starved(), 68, False),
+        ("failed test", starved(extra=[step("E2E")]), 117, False),
+        ("slow test", starved(cut=35), 117, False),
+    ]
+    for name, lane, median, expected in starvation:
+        actual, why = decide(["run"], [lane], {"lane": median})
+        if actual != expected or (expected and "platform-starved:" not in why):
             sys.exit("[FAIL] %s: %s" % (name, why))
 
     # --upstream-fix: a queue run failed on a job the base branch fixed later.
@@ -434,7 +480,7 @@ def self_test():
     _, why = decide_upstream_fix(fix, evidence(head_runs=head_runs("skipped")))
     if win not in why or "ci:windows" not in why:
         sys.exit("[FAIL] missing job named: " + why)
-    print("[PASS] ci-requeue-check: %d cases" % (len(cases) + len(upstream) + 1))
+    print("[PASS] ci-requeue-check: %d cases" % (len(cases) + len(starvation) + 1 + len(upstream) + 1))
 
 
 def main():
