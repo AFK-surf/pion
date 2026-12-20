@@ -24902,3 +24902,138 @@ test "E204: cached qualifications separate aliases and call slots retain raw ind
     }
   }
 }
+
+///|
+fn import_test_pkg(name : String, src : String, deps : Array[ImportedPkg]) -> ImportedPkg {
+  let cr = check_source_files_with_imports(name, ["a.pion"], [src], deps, true)
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  ImportedPkg::{ name: name, tc: cr.tc }
+}
+
+///|
+fn import_chain_ssa(deps : Array[ImportedPkg]) -> String {
+  let src =
+    #|import "c"
+    #|pub fn read() -> Int { c::make().p.v }
+  let cr = check_source_files_with_imports("d", ["d.pion"], [src], deps, true)
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let tc = cr.tc
+  assert_eq(tc.imported_pkg_names.length(), deps.length())
+  assert_eq(tc.all_imported_pkg_names.length(), 3)
+  assert_true(!tc.in_pkg_import, "finished importing")
+  assert_true(tc.structs.contains("a::Point") && tc.structs.contains("b::Boxed"), "inherited structs")
+  assert_true(tc.enums.contains("a::Kind"), "inherited enum")
+  assert_true(tc.methods.contains("a::Point::make"), "inherited method")
+  assert_true(tc.traits.contains("a::Value"), "inherited trait")
+  assert_true(tc.impls.contains("a::Value::a::Point"), "inherited implementation")
+  let ssa = emit_qbe_package_multi(cr.pkg, tc, false, false, ["c"]).ssa
+  assert_true(ssa.length() > 0, "expected code for read")
+  ssa
+}
+
+///|
+test "E211: transitive exports and SSA agree across import orders" {
+  let src =
+    #|pub struct Point { pub v : Int }
+    #|pub enum Kind { At(Point) }
+    #|pub fn Point::make() -> Point { Point::{ v: 42 } }
+    #|pub trait Value { fn value(self : Self) -> Int }
+    #|impl Value for Point { fn value(self : Point) -> Int { self.v } }
+  let a = import_test_pkg("a", src, [])
+  let b = import_test_pkg("b", "import \"a\"\npub struct Boxed { pub p : a::Point }\npub fn box_it() -> Boxed { Boxed::{ p: a::Point::make() } }\n", [a])
+  let c = import_test_pkg("c", "import \"b\"\npub fn make() -> b::Boxed { b::box_it() }\n", [b])
+  let full = import_chain_ssa([a, b, c])
+  assert_eq(import_chain_ssa([c]), full)
+  assert_eq(import_chain_ssa([c, b, a]), full)
+  assert_true(a.tc.own_exports_ready && b.tc.own_exports_ready && c.tc.own_exports_ready, "exports built")
+  let (_, qs) = a.tc.own_exp_structs[0]
+  let (_, qe) = a.tc.own_exp_enums[0]
+  match a.tc.structs.get("Point") {
+    Some(si) => assert_true(physical_equal(qs, qualify_struct_info_cached(a.tc, "a", "Point", si)), "reuse struct")
+    None => abort("missing Point")
+  }
+  match a.tc.enums.get("Kind") {
+    Some(ei) => assert_true(physical_equal(qe, qualify_enum_info_cached(a.tc, "a", "Kind", ei)), "reuse enum")
+    None => abort("missing Kind")
+  }
+  assert_eq(ty_to_string(qe.variants[0].field_tys[0]), "a::Point")
+}
+
+///|
+test "E211: diamond import still diagnoses sibling C and wasm conflicts" {
+  let base_src =
+    #|pub extern "C" fn origin() -> Int = "common_export" { 0 }
+    #|#wasm_import("env", "common")
+    #|pub extern "C" fn common() -> Int = "common_import"
+  let base = import_test_pkg("base", base_src, [])
+  let left_src =
+    #|pub extern "C" fn send() -> Int = "shared_export" { 1 }
+    #|#wasm_import("env", "left")
+    #|pub extern "C" fn recv() -> Int = "shared_import"
+  let right_src =
+    #|pub extern "C" fn send() -> Int = "shared_export" { 2 }
+    #|#wasm_import("env", "right")
+    #|pub extern "C" fn recv() -> Int = "shared_import"
+  let left = import_test_pkg("left", left_src, [base])
+  let right = import_test_pkg("right", right_src, [base])
+  assert_eq(right.tc.own_csym_start, 1)
+  assert_eq(right.tc.own_wsym_start, 1)
+  let cr = check_source_files_with_imports("app", ["d.pion"], [""], [base, left, right], true)
+  assert_true(cr.diagnostics.length() == 2, check_result_to_json(cr.diagnostics))
+  assert_eq(cr.diagnostics[0].code, "E_DUPLICATE_C_SYMBOL")
+  assert_eq(cr.diagnostics[1].code, "E_WASM_IMPORT_CONFLICT")
+}
+
+///|
+fn import_test_constraints(tc : TypeChecker, key : String, param : String) -> Unit {
+  let _ = eq_tparams_add(tc, key, param)
+  let _ = verify_eq_tparams_add(tc, key, param)
+  let _ = op_tparams_add(tc, key, param + ":+")
+  let _ = map_key_ob_add(tc, key, TParam(param))
+  let _ = eq_trait_ob_add(tc, key, TraitObligation::{ target_ty: TParam(param), trait_name: "@builtin:Eq" })
+}
+
+///|
+test "E211: local obligations can extend an imported relative span" {
+  let a = import_test_pkg("a", "pub fn f() -> Int { 1 }", [])
+  let key = span_key(span_new("a.pion", 1, 1))
+  import_test_constraints(a.tc, key, "T")
+  let b = import_test_pkg("b", "pub fn g() -> Int { 2 }", [a])
+  assert_true(!b.tc.own_ob_dirty, "import alone leaves prefix intact")
+  import_test_constraints(b.tc, key, "U")
+  assert_true(b.tc.own_ob_dirty, "local additions must replay the prefix")
+  let c = import_test_pkg("c", "", [a, b])
+  assert_eq(c.tc.eq_tparams.get(key).unwrap_or([]).length(), 2)
+  assert_eq(c.tc.verify_eq_tparams.get(key).unwrap_or([]).length(), 2)
+  assert_eq(c.tc.op_tparams.get(key).unwrap_or([]).length(), 2)
+  assert_eq(c.tc.map_key_obligations.get(key).unwrap_or([]).length(), 2)
+  assert_eq(c.tc.eq_trait_obligations.get(key).unwrap_or([]).length(), 2)
+}
+
+///|
+test "E211: closure cache replay extends inherited operator constraints once" {
+  let a = import_test_pkg("a", "pub fn f() -> Int { 1 }", [])
+  let key = span_key(span_new("a.pion", 1, 1))
+  let _ = op_tparams_add(a.tc, key, "add:T")
+  let b = import_test_pkg("b", "pub fn g() -> Int { 2 }", [a])
+  assert_eq(b.tc.own_op_start, 1)
+  assert_true(!b.tc.own_ob_dirty, "inherited operator constraints are intact")
+  let env = env_new(TInt, [])
+  env.fn_key = key
+  let sp = span_new("a.pion", 1, 21)
+  let entry = ClosureCheckCacheEntry::{
+    clo_ty: TFn([], TInt),
+    diags: [],
+    eq_uses: [],
+    op_tparams: ["ord:U"],
+  }
+  let _ = closure_replay_cache_entry(b.tc, env, sp, entry)
+  assert_true(b.tc.own_ob_dirty, "replay extended an inherited key")
+  let _ = closure_replay_cache_entry(b.tc, env, sp, entry)
+  assert_eq(b.tc.op_keys.length(), 1)
+  assert_eq(b.tc.op_tparams.get(key).unwrap_or([]).length(), 2)
+  let c = import_test_pkg("c", "", [a, b])
+  assert_eq(c.tc.op_tparams.get(key).unwrap_or([]).length(), 2)
+  assert_true(op_tparams_has(c.tc, key, "add:T"), "inherited tag")
+  assert_true(op_tparams_has(c.tc, key, "ord:U"), "replayed tag")
+}
