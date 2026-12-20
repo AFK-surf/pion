@@ -1446,6 +1446,7 @@ assert s["ok"] is True and s["total"] == 1024 and s["passed"] == 1024 and s["fai
 ts = open(sys.argv[6]).read()
 assert "units=64 fallbacks=0" in ts, ts[-2000:]
 PYEOF
+PION_CACHE_DIR="$CAS_BCAP" python3 "$(dirname -- "$0")/schedule.py" "$PIONC" "$BCAP" "$TMP_DIR"
 echo "(h3b) large-package batch cap (1100 -> 64 units, 1024 -> 64 units, --jobs 1 == --jobs 4) -> OK ($(( $(date +%s) - H3B_T0 ))s)"
 
 # (h4) Interleaved batch-scoped bisection + --jobs determinism with shared state (70 tests -> 5 batches of 14)

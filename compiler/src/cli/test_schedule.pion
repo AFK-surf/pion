@@ -1,0 +1,58 @@
+///|
+struct DrvTestHistory {
+  offsets : ImmArray[Int]
+  elapsed : Mutex[Array[Int64]]
+}
+
+///|
+/// Time original batches outside the child so argv, output and failure
+/// receipts are identical with and without scheduling history.
+fn drv_scheduled_unit(
+  world : World, bin : String, args : String, batch : Bool, as_json : Bool,
+  env : String, events : Option[DrvTestEvents], job : String, unit : String,
+  history : Option[DrvTestHistory], timings : Bool,
+) -> (Int, String, String) {
+  let slot = match history {
+    Some(h) => {
+      let off = h.offsets[drv_msg_idx(job + "\t")]
+      if off >= 0 { off + drv_msg_idx(unit + "\t") } else { -1 }
+    }
+    None => -1
+  }
+  let start = if slot >= 0 { clock_now_ms(world) } else { 0L }
+  let (rc, out, csv) = drv_run_native_unit(world, bin, args, batch, as_json, env, events, job, "run", timings=timings)
+  if slot >= 0 && rc == 0 {
+    let ms = clock_now_ms(world) - start
+    if history is Some(h) {
+      h.elapsed.with_lock(fn(a : Array[Int64]) { a[slot] = ms })
+    }
+  }
+  (rc, out, csv)
+}
+
+///|
+/// A profile supplies only weights. Neither the unit list nor any index used
+/// to access it comes from disk.
+fn drv_test_order_units(units : Array[DrvTestUnit], raw : String) -> Array[DrvTestUnit] {
+  let rows = drv_split_char(raw, 44)
+  if rows.length() != units.length() { return units }
+  let weights : Array[Int64] = []
+  for row in rows {
+    let ms = drv_parse_nonneg_int64(row, -1L)
+    if ms < 0L { return units }
+    weights.push(ms)
+  }
+  let sorted : Array[DrvTestUnit] = []
+  for ix in drv_sort_idx_desc_i64(weights) { sorted.push(units[ix]) }
+  sorted
+}
+
+///|
+fn drv_test_history_key(job : DrvTestJob) -> String {
+  let names = StringBuilder()
+  for ix in job.run_idx {
+    names.write_string(job.names[ix])
+    names.write_char((0).unsafe_to_char())
+  }
+  drv_sha256_str(names.to_string())
+}
