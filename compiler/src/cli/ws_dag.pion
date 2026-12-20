@@ -2029,7 +2029,82 @@ fn drv_ws_test_barrier(world : World, key : String, release : String) -> Unit {
 /// fidelity and `ws_parallel_build` Contract A.6/A.7, alongside exact
 /// topological error arbitration and atomic CAS publishing.
 ///|
+let WS_FORK_PREWARM_TAG : Int = 536870912
+///|
 let WS_FORK_STUB_READY_TAG : Int = 1073741824
+///|
+let WS_FORK_PREWARM_DONE_TAG : Int = 1610612736
+
+///|
+fn drv_ws_close_fd_list(fds : Array[Int64]) -> Unit {
+  for fd in fds { if fd >= 0L { c_cli_fd_close(fd) } }
+}
+
+///|
+fn drv_ws_close_pin_locks(pin : DrvCasPinSession, fds : Array[Int64]) -> Unit {
+  let mut cur : Option[DrvCasPinSession] = Some(pin)
+  while cur is Some(cp) {
+    fds.push(cp.lock_handle)
+    fds.push(cp.priv_obj_stage.lock_fd)
+    cur = cp.handoff
+  }
+}
+
+///|
+fn drv_ws_pick_idle_worker(deps : Array[Int], states : Array[Int], loaded : Array[Array[Bool]], sizes : Array[Int64]) -> Int {
+  let mut best = -1
+  let mut score = -1L
+  for wi, state in states {
+    if state != 0 { continue }
+    let mut bytes = 0L
+    for d in deps { if loaded[wi][d] { bytes = bytes + sizes[d] + 1L } }
+    if bytes > score { best = wi; score = bytes }
+  }
+  best
+}
+
+///|
+/// A loaded import is authoritative for the rest of this worker's lifetime.
+fn drv_ws_apply_fork_dep_parts(parts : Array[String], paths : Array[String], texts : Array[Option[String]],
+  hits : Array[Bool], loaded : Array[Option[ImportedPkg]]) -> Int {
+  if parts.length() < 4 || parts[0] != "DEP" { return -1 }
+  let u = drv_parse_nonneg_int64(parts[1], -1L).to_int()
+  if u < 0 || u >= loaded.length() || loaded[u] is Some(_) { return -1 }
+  let path = drv_ws_spec_unescape(parts[3])
+  hits[u] = parts[2] == "1"
+  if paths[u] != path { paths[u] = path; texts[u] = None }
+  u
+}
+
+///|
+/// Only commit successfully checked stubs. Never fall back to sources speculatively.
+fn drv_ws_prewarm(world : World, path : String, nodes : Array[PkgNodeInput], order : Array[Int],
+  deps : Array[Array[Int]], paths : Array[String], texts : Array[Option[String]], hits : Array[Bool],
+  loaded : Array[Option[ImportedPkg]], cwd : String) -> Unit {
+  guard fs_read(world, path) is Ok(body) else { return }
+  for line in drv_split_lines(body) {
+    if line == "" { continue }
+    let u = drv_ws_apply_fork_dep_parts(drv_ws_split_tab(line), paths, texts, hits, loaded)
+    if u < 0 { continue }
+    if !hits[u] || paths[u] == "" { return }
+    guard fs_read(world, paths[u]) is Ok(stub) else { return }
+    if stub == "" { return }
+    let imports : Array[ImportedPkg] = []
+    for d in deps[u] {
+      guard loaded[d] is Some(ip) else { return }
+      imports.push(ip)
+    }
+    let node = nodes[order[u]]
+    let scr = drv_tc_types(fn() {
+      check_source_files_with_imports_mapped_dep(node.name, [node.name + ".pionstub"], [stub],
+        imports, node.dep_aliases, node.deps, true, false)
+    })
+    if scr.diagnostics.length() > 0 { return }
+    scr.tc.pkg_root = drv_normalize_path(drv_abs_path(world, node.dir))
+    scr.tc.pkg_cwd = cwd
+    loaded[u] = Some(ImportedPkg::{ name: node.name, tc: scr.tc })
+  }
+}
 
 ///|
 fn drv_ws_want_post_p3_fork(world : World, nfiles : Int, max_conc : Int) -> Bool {
@@ -2055,7 +2130,7 @@ fn drv_ws_post_p3_fork_stub(
   for path in paths {
     let pid = c_cli_fork_worker()
     if pid == 0L {
-      for fd in close_fds { if fd >= 0L { c_cli_fd_close(fd) } }
+      drv_ws_close_fd_list(close_fds)
       if c_cli_watch_parent(worker) < 0 { c_cli_exit_worker(86) }
       let sb = StringBuilder()
       if pids.length() == 0 {
@@ -2148,6 +2223,7 @@ fn drv_ws_check_for_emit(
 /// full frontend + SSA emit + CAS `.pionsig`/`.pionstub`/`.ssa` staging, writes
 /// `stage_dir/fork_res_<idx>.txt`, and notifies the parent on `events_wr`.
 fn drv_ws_fork_worker_loop(
+  worker_id : Int,
   world : World,
   parent_pid : Int64,
   tasks_rd : Int64,
@@ -2187,6 +2263,13 @@ fn drv_ws_fork_worker_loop(
   let mut barrier_done = false
   while true {
     let idx = c_cli_pipe_get(tasks_rd)
+    if idx >= WS_FORK_PREWARM_TAG && idx < WS_FORK_STUB_READY_TAG {
+      let pu = idx - WS_FORK_PREWARM_TAG
+      drv_ws_prewarm(world, stage_dir + "/fork_prewarm_" + pu.to_string() + ".txt", nodes, topo_order,
+        trans_dep_topo, stub_paths, stub_texts, was_preexisting_hit, loaded_imported, pkg_cwd)
+      if c_cli_pipe_put(events_wr, WS_FORK_PREWARM_DONE_TAG + worker_id) != 0 { return 1 }
+      continue
+    }
     if idx < 0 || idx >= n {
       break
     }
@@ -2242,21 +2325,8 @@ fn drv_ws_fork_worker_loop(
           }
         } else if tag == "BAD_CHUNK" && parts.length() >= 2 {
           bad_chunks.set(parts[1], true)
-        } else if tag == "DEP" && parts.length() >= 4 {
-          let u = drv_parse_nonneg_int64(parts[1], -1L).to_int()
-          if u >= 0 && u < n {
-            match loaded_imported[u] {
-              Some(_) => ()
-              None => {
-                let new_sp = drv_ws_spec_unescape(parts[3])
-                was_preexisting_hit[u] = parts[2] == "1"
-                if stub_paths[u] != new_sp {
-                  stub_paths[u] = new_sp
-                  stub_texts[u] = None
-                }
-              }
-            }
-          }
+        } else if tag == "DEP" {
+          let _ = drv_ws_apply_fork_dep_parts(parts, stub_paths, stub_texts, was_preexisting_hit, loaded_imported)
         }
       }
       li = li + 1
@@ -2610,11 +2680,10 @@ fn drv_ws_run_dag_ex(
     name_to_topo.set(nodes[topo_order[k]].name, k)
     k = k + 1
   }
-  let in_deg : Array[Int] = []
+  let in_deg : Array[Int] = Array::make(n, 0)
   let dependents : Array[Array[Int]] = []
   k = 0
   while k < n {
-    in_deg.push(0)
     dependents.push([])
     k = k + 1
   }
@@ -2647,75 +2716,50 @@ fn drv_ws_run_dag_ex(
 
   let sig_hashes : Map[String, String] = Map([])
   let stub_hashes : Map[String, String] = Map([])
-  let stub_paths : Array[String] = []
-  let stub_texts : Array[Option[String]] = []
-  let preverified_hit_key : Array[String] = []
-  let batch_checked : Array[Bool] = []
-  let remote_checked : Array[Bool] = []
-  let was_preexisting_hit : Array[Bool] = []
-  let loaded_imported : Array[Option[ImportedPkg]] = []
-  let pkg_keys : Array[String] = []
+  let stub_paths : Array[String] = Array::make(n, "")
+  let stub_texts : Array[Option[String]] = Array::make(n, None)
+  let preverified_hit_key : Array[String] = Array::make(n, "")
+  let batch_checked : Array[Bool] = Array::make(n, false)
+  let remote_checked : Array[Bool] = Array::make(n, false)
+  let was_preexisting_hit : Array[Bool] = Array::make(n, false)
+  let loaded_imported : Array[Option[ImportedPkg]] = Array::make(n, None)
+  let pkg_keys : Array[String] = Array::make(n, "")
   // Compile-time builtins (`embed_drv.pion`): each package's `K0`, the
   // resolution its recorded requests (or its compilation) gave, and the `K0`
   // primaries a key computation already found present.
-  let pkg_k0 : Array[String] = []
+  let pkg_k0 : Array[String] = Array::make(n, "")
   let pkg_embed : Array[EmbedResolved] = []
   let k0_sig_present : Map[String, Bool] = Map([])
-  let pkg_was_miss : Array[Bool] = []
-  let pkg_syms_missing : Array[Bool] = []
-  let pkg_reach_missing : Array[Bool] = []
-  let pkg_obj_done : Array[Bool] = []
-  let pkg_unpinned : Array[Bool] = []
-  let pkg_chunk_retries : Array[Int] = []
-  let pkg_ssa_paths : Array[String] = []
-  let pkg_ssa_mem : Array[String] = []
-  let pkg_obj_paths : Array[String] = []
+  let pkg_was_miss : Array[Bool] = Array::make(n, false)
+  let pkg_syms_missing : Array[Bool] = Array::make(n, false)
+  let pkg_reach_missing : Array[Bool] = Array::make(n, false)
+  let pkg_obj_done : Array[Bool] = Array::make(n, false)
+  let pkg_unpinned : Array[Bool] = Array::make(n, false)
+  let pkg_chunk_retries : Array[Int] = Array::make(n, 0)
+  let pkg_ssa_paths : Array[String] = Array::make(n, "")
+  let pkg_ssa_mem : Array[String] = Array::make(n, "")
+  let pkg_obj_paths : Array[String] = Array::make(n, "")
   let pkg_obj_lists : Array[Array[String]] = []
   let pkg_chunk_keys : Array[Array[String]] = []
-  let pkg_qbe_rem : Array[Int] = []
-  let pkg_sig_paths : Array[String] = []
-  let pkg_entry_sizes : Array[Int64] = []
-  let fail_diag : Array[String] = []
-  let fail_from_worker : Array[Bool] = []
+  let pkg_qbe_rem : Array[Int] = Array::make(n, 0)
+  let pkg_sig_paths : Array[String] = Array::make(n, "")
+  let pkg_entry_sizes : Array[Int64] = Array::make(n, 0L)
+  let fail_diag : Array[String] = Array::make(n, "")
+  let fail_from_worker : Array[Bool] = Array::make(n, false)
   let pkg_done : Array[Bool] = []
   let pkg_deps_unlocked : Array[Bool] = []
-  let pkg_stub_ready_key : Array[String] = []
+  let pkg_stub_ready_key : Array[String] = Array::make(n, "")
   let pkg_src_bytes : Array[Int64] = []
-  let crit_bytes : Array[Int64] = []
+  let crit_bytes : Array[Int64] = Array::make(n, 0L)
   let ready_queue : Array[Int] = []
   k = 0
   while k < n {
-    stub_paths.push("")
-    stub_texts.push(None)
-    preverified_hit_key.push("")
-    batch_checked.push(false)
-    remote_checked.push(false)
-    was_preexisting_hit.push(false)
-    loaded_imported.push(None)
-    pkg_keys.push("")
-    pkg_k0.push("")
     pkg_embed.push(embed_resolved_empty())
-    pkg_was_miss.push(false)
-    pkg_syms_missing.push(false)
-    pkg_reach_missing.push(false)
-    pkg_obj_done.push(false)
-    pkg_unpinned.push(false)
-    pkg_chunk_retries.push(0)
-    pkg_ssa_paths.push("")
-    pkg_ssa_mem.push("")
-    pkg_obj_paths.push("")
     pkg_obj_lists.push([])
     pkg_chunk_keys.push([])
-    pkg_qbe_rem.push(0)
-    pkg_sig_paths.push("")
-    pkg_entry_sizes.push(0L)
-    fail_diag.push("")
-    fail_from_worker.push(false)
     pkg_done.push(!is_needed(k))
     pkg_deps_unlocked.push(!is_needed(k))
-    pkg_stub_ready_key.push("")
     pkg_src_bytes.push(drv_ws_pkg_source_bytes(nodes[topo_order[k]]))
-    crit_bytes.push(0L)
     if is_needed(k) && in_deg[k] == 0 {
       drv_ws_insert_sorted(ready_queue, k)
     }
@@ -2780,7 +2824,17 @@ fn drv_ws_run_dag_ex(
     drv_env_str(world, "PION_TEST_WS_PRE_PUBLISH_BARRIER").length() == 0
   let fork_pids : Array[Int64] = []
   let fork_live_rds : Array[Int64] = []
-  let mut fork_tasks_wr : Int64 = -1L
+  let fork_tasks_wrs : Array[Int64] = []
+  let fork_worker_state : Array[Int] = [] // 0 idle, 1 compiling, 2 prewarming
+  let fork_worker_loaded : Array[Array[Bool]] = []
+  let fork_worker_prewarm_u : Array[Int] = []
+  let fork_worker_prewarm_tgt : Array[Int] = []
+  let fork_worker_of_idx = Array::make(n, -1)
+  let fork_prewarm_written = Array::make(n, false)
+  let mut fork_prewarm_in_flight = 0
+  let pick_idle_worker = fn(deps : Array[Int]) -> Int {
+    drv_ws_pick_idle_worker(deps, fork_worker_state, fork_worker_loaded, pkg_src_bytes)
+  }
   let mut fork_events_rd : Int64 = -1L
   let fork_inflight_idxs : Array[Int] = []
   let mut fork_in_flight = 0
@@ -2872,7 +2926,7 @@ fn drv_ws_run_dag_ex(
     (is_wasm || (can_spawn && has_qbe_overlap))
   let sf_dir = cache_dir + "/inflight"
   let mut sf_dir_ready = false
-  let pkg_sf_locks : Array[Int64] = []
+  let pkg_sf_locks : Array[Int64] = Array::make(n, -1L)
   let mut sf_held_count = 0
   let mut m_sf_waits = 0
   let mut m_sf_wait_ms : Int64 = 0L
@@ -2884,11 +2938,6 @@ fn drv_ws_run_dag_ex(
   let mut sf_barrier_fired = false
   let mut sf_wait_fifo_fired = false
   let mut sf_miss_pause_fired = false
-  k = 0
-  while k < n {
-    pkg_sf_locks.push(-1L)
-    k = k + 1
-  }
   let release_pkg_sf_lock = fn(idx : Int) -> Unit {
     if idx >= 0 && idx < pkg_sf_locks.length() && pkg_sf_locks[idx] >= 0L {
       c_fs_unlock(pkg_sf_locks[idx])
@@ -3741,18 +3790,13 @@ fn drv_ws_run_dag_ex(
     let fork_post = drv_ws_want_post_p3_fork(world, node.paths.length(), max_workers)
     let close_fds : Array[Int64] = []
     if fork_post {
-      close_fds.push(fork_tasks_wr)
+      for fd in fork_tasks_wrs { close_fds.push(fd) }
       close_fds.push(fork_events_rd)
       close_fds.push(stage_lock_fd)
       close_fds.push(ssa_stage_lock_fd)
       for fd in fork_live_rds { close_fds.push(fd) }
       for fd in pkg_sf_locks { if fd >= 0L { close_fds.push(fd) } }
-      let mut cur : Option[DrvCasPinSession] = Some(pin)
-      while cur is Some(cp) {
-        close_fds.push(cp.lock_handle)
-        close_fds.push(cp.priv_obj_stage.lock_fd)
-        cur = cp.handoff
-      }
+      drv_ws_close_pin_locks(pin, close_fds)
     }
     let (cr, c_res, post_stub) = drv_ws_check_for_emit(world, node, k_imports, pkg_cwd,
       pkg_embed[idx], if stage_dir == "" { cache_dir + "/ssa" } else { stage_dir }, 0L, close_fds, fork_post)
@@ -4665,10 +4709,8 @@ fn drv_ws_run_dag_ex(
         }
         ri = ri + 1
       }
-      while inflight_handles.length() > 0 {
-        let _ = inflight_handles.pop()
-        let _ = inflight_idxs.pop()
-      }
+      inflight_handles.clear()
+      inflight_idxs.clear()
       pkg_in_flight = 0
       qbe_in_flight = 0
       return false
@@ -4679,48 +4721,28 @@ fn drv_ws_run_dag_ex(
 
   let shutdown_fork_pool = fn() -> Unit {
     c_cli_fork_live_clear()
-    let mut lri = 0
-    while lri < fork_live_rds.length() {
-      if fork_live_rds[lri] >= 0L {
-        c_cli_fd_close(fork_live_rds[lri])
-      }
-      lri = lri + 1
-    }
-    while fork_live_rds.length() > 0 {
-      let _ = fork_live_rds.pop()
-    }
-    if fork_tasks_wr >= 0L {
-      c_cli_fd_close(fork_tasks_wr)
-      fork_tasks_wr = -1L
-    }
-    if fork_events_rd >= 0L {
-      c_cli_fd_close(fork_events_rd)
-      fork_events_rd = -1L
-    }
-    let mut fi = 0
-    while fi < fork_pids.length() {
-      let _ = c_cli_wait_worker(fork_pids[fi])
-      fi = fi + 1
-    }
-    while fork_pids.length() > 0 {
-      let _ = fork_pids.pop()
-    }
+    drv_ws_close_fd_list(fork_live_rds)
+    drv_ws_close_fd_list(fork_tasks_wrs)
+    fork_live_rds.clear()
+    fork_tasks_wrs.clear()
+    if fork_events_rd >= 0L { c_cli_fd_close(fork_events_rd); fork_events_rd = -1L }
+    for pid in fork_pids { let _ = c_cli_wait_worker(pid) }
+    fork_pids.clear()
+    fork_worker_state.clear()
+    fork_worker_loaded.clear()
+    fork_worker_prewarm_u.clear()
+    fork_worker_prewarm_tgt.clear()
+    fork_prewarm_in_flight = 0
+    for i in 0..<n { fork_worker_of_idx[i] = -1 }
   }
 
   let abort_fork_pool = fn() -> Unit {
     shutdown_fork_pool()
     use_fork_pool = false
-    let mut ri = 0
-    while ri < fork_inflight_idxs.length() {
-      let ridx = fork_inflight_idxs[ri]
-      if ridx >= 0 && ridx < n && ridx < min_fail_idx {
-        drv_ws_insert_sorted(ready_miss, ridx)
-      }
-      ri = ri + 1
+    for ridx in fork_inflight_idxs {
+      if ridx >= 0 && ridx < min_fail_idx { drv_ws_insert_sorted(ready_miss, ridx) }
     }
-    while fork_inflight_idxs.length() > 0 {
-      let _ = fork_inflight_idxs.pop()
-    }
+    fork_inflight_idxs.clear()
     fork_in_flight = 0
   }
 
@@ -4755,18 +4777,8 @@ fn drv_ws_run_dag_ex(
       use_fork_pool = false
       return false
     }
-    let tp = c_cli_pipe(1)
-    let ep = if tp < 0L { -1L } else { c_cli_pipe(0) }
-    if ep < 0L {
-      if tp >= 0L {
-        c_cli_fd_close(tp >> 32)
-        c_cli_fd_close(tp & 4294967295L)
-      }
-      use_fork_pool = false
-      return false
-    }
-    let tasks_rd = tp >> 32
-    let tasks_wr = tp & 4294967295L
+    let ep = c_cli_pipe(0)
+    if ep < 0L { use_fork_pool = false; return false }
     let events_rd = ep >> 32
     let events_wr = ep & 4294967295L
     let parent = c_cli_getpid()
@@ -4778,52 +4790,24 @@ fn drv_ws_run_dag_ex(
       }
       let live_rd = lp >> 32
       let live_wr = lp & 4294967295L
+      let tp = c_cli_pipe(1)
+      if tp < 0L { drv_ws_close_fd_list([live_rd, live_wr]); break }
+      let tasks_rd = tp >> 32
+      let tasks_wr = tp & 4294967295L
       let pid = c_cli_fork_worker()
       if pid == 0L {
-        c_cli_fd_close(tasks_wr)
-        c_cli_fd_close(events_rd)
-        c_cli_fd_close(live_rd)
-        let mut pl = 0
-        while pl < fork_live_rds.length() {
-          if fork_live_rds[pl] >= 0L {
-            c_cli_fd_close(fork_live_rds[pl])
-          }
-          pl = pl + 1
-        }
-        // Drop every inherited flock lock fd so parent unlocks release immediately
-        // and no live worker holds any `.lock` fd in `/proc/<pid>/fd`.
-        if stage_lock_fd >= 0L {
-          c_cli_fd_close(stage_lock_fd)
-        }
-        if ssa_stage_lock_fd >= 0L {
-          c_cli_fd_close(ssa_stage_lock_fd)
-        }
-        let mut cur_pin_opt : Option[DrvCasPinSession] = Some(pin)
-        while true {
-          match cur_pin_opt {
-            None => break
-            Some(cp) => {
-              if cp.lock_handle >= 0L {
-                c_cli_fd_close(cp.lock_handle)
-              }
-              if cp.priv_obj_stage.lock_fd >= 0L {
-                c_cli_fd_close(cp.priv_obj_stage.lock_fd)
-              }
-              cur_pin_opt = cp.handoff
-            }
-          }
-        }
-        let mut li = 0
-        while li < pkg_sf_locks.length() {
-          if pkg_sf_locks[li] >= 0L {
-            c_cli_fd_close(pkg_sf_locks[li])
-          }
-          li = li + 1
-        }
+        // No sibling may keep a task pipe open after the parent closes it.
+        drv_ws_close_fd_list(fork_live_rds)
+        drv_ws_close_fd_list(fork_tasks_wrs)
+        let fds = [tasks_wr, events_rd, live_rd, stage_lock_fd, ssa_stage_lock_fd]
+        drv_ws_close_pin_locks(pin, fds)
+        drv_ws_close_fd_list(fds)
+        drv_ws_close_fd_list(pkg_sf_locks)
         if c_cli_watch_parent(parent) < 0 {
           c_cli_exit_worker(86)
         }
         let rc = drv_ws_fork_worker_loop(
+          fork_pids.length(),
           world,
           parent,
           tasks_rd,
@@ -4862,27 +4846,88 @@ fn drv_ws_run_dag_ex(
         )
         c_cli_exit_worker(rc)
       }
+      c_cli_fd_close(tasks_rd)
       c_cli_fd_close(live_wr)
       if pid < 0L {
+        c_cli_fd_close(tasks_wr)
         c_cli_fd_close(live_rd)
         break
       }
+      let wl : Array[Bool] = []
+      for ip in loaded_imported { wl.push(ip is Some(_)) }
+      fork_worker_loaded.push(wl)
+      fork_worker_state.push(0)
+      fork_worker_prewarm_u.push(-1)
+      fork_worker_prewarm_tgt.push(-1)
+      fork_tasks_wrs.push(tasks_wr)
       fork_pids.push(pid)
       fork_live_rds.push(live_rd)
       c_cli_fork_live_add(live_rd)
     }
-    c_cli_fd_close(tasks_rd)
     c_cli_fd_close(events_wr)
     if fork_pids.length() == 0 {
       c_cli_fork_live_clear()
-      c_cli_fd_close(tasks_wr)
       c_cli_fd_close(events_rd)
       use_fork_pool = false
       return false
     }
-    fork_tasks_wr = tasks_wr
     fork_events_rd = events_rd
     true
+  }
+
+  let write_fork_dep_line = fn(sb : StringBuilder, u : Int) -> Unit {
+    sb.write_string("DEP\t")
+    sb.write_string(u.to_string())
+    sb.write_char('\t')
+    sb.write_string(if was_preexisting_hit[u] { "1\t" } else { "0\t" })
+    sb.write_string(drv_ws_spec_escape(stub_paths[u]))
+    sb.write_char('\n')
+  }
+
+  let allow_prewarm = eff_stub_first && drv_env_str(world, "PION_STRICT_STUB") != "1" &&
+    sf_barrier_dir == "" && drv_env_str(world, "PION_TEST_FORK_POOL_BARRIER") == ""
+  let maybe_dispatch_prewarm = fn() -> Unit {
+    if !allow_prewarm || fork_pids.length() == 0 || fork_in_flight == 0 ||
+      ready_miss.length() > 0 || min_fail_idx < n { return }
+    while fork_prewarm_in_flight < 2 && fork_in_flight + fork_prewarm_in_flight < fork_pids.length() &&
+      fork_in_flight + fork_prewarm_in_flight + qbe_in_flight < max_workers {
+      let mut tgt = -1
+      let mut w = -1
+      let mut u = -1
+      for ti in 0..<min_fail_idx {
+        if pkg_done[ti] || in_deg[ti] <= 0 || (tgt >= 0 && crit_bytes[ti] <= crit_bytes[tgt]) ||
+          fork_worker_prewarm_tgt.index_of(ti) is Some(_) { continue }
+        let wi = pick_idle_worker(trans_dep_topo[ti])
+        for d in trans_dep_topo[ti] {
+          if !fork_worker_loaded[wi][d] && was_preexisting_hit[d] && stub_paths[d] != "" {
+            tgt = ti
+            w = wi
+            u = d
+            break
+          }
+        }
+      }
+      if tgt < 0 { break }
+      if !fork_prewarm_written[u] {
+        let sb = StringBuilder()
+        for d in trans_dep_topo[u] { write_fork_dep_line(sb, d) }
+        write_fork_dep_line(sb, u)
+        let path = stage_dir + "/fork_prewarm_" + u.to_string() + ".txt"
+        if !drv_write_text_atomic(world, path, sb.to_string()) { break }
+        fork_prewarm_written[u] = true
+      }
+      let put_rc = c_cli_pipe_put(fork_tasks_wrs[w], WS_FORK_PREWARM_TAG + u)
+      if put_rc < 0 {
+        abort_fork_pool()
+        note_worker_degrade("fork_pool_epipe")
+        break
+      }
+      if put_rc == 1 { break }
+      fork_worker_state[w] = 2
+      fork_worker_prewarm_u[w] = u
+      fork_worker_prewarm_tgt[w] = tgt
+      fork_prewarm_in_flight = fork_prewarm_in_flight + 1
+    }
   }
 
   let write_fork_task = fn(idx : Int) -> Bool {
@@ -4911,37 +4956,37 @@ fn drv_ws_run_dag_ex(
       sb.write_string(embed_hex_encode(embed_res_pack(pkg_embed[idx])))
       sb.write_char('\n')
     }
-    let bad_keys = dag_bad_chunks.keys()
-    let mut bi = 0
-    while bi < bad_keys.length() {
+    for key_bad in dag_bad_chunks.keys() {
       sb.write_string("BAD_CHUNK\t")
-      sb.write_string(bad_keys[bi])
+      sb.write_string(key_bad)
       sb.write_char('\n')
-      bi = bi + 1
     }
-    let deps = trans_dep_topo[idx]
-    let mut di = 0
-    while di < deps.length() {
-      let u = deps[di]
-      sb.write_string("DEP\t")
-      sb.write_string(u.to_string())
-      sb.write_char('\t')
-      sb.write_string(if was_preexisting_hit[u] { "1\t" } else { "0\t" })
-      sb.write_string(drv_ws_spec_escape(stub_paths[u]))
-      sb.write_char('\n')
-      di = di + 1
-    }
+    for u in trans_dep_topo[idx] { write_fork_dep_line(sb, u) }
     drv_write_text_atomic(world, task_path, sb.to_string())
   }
 
   let reap_one_fork_event = fn() -> Bool {
-    if fork_in_flight <= 0 || fork_events_rd < 0L {
+    if fork_in_flight + fork_prewarm_in_flight <= 0 || fork_events_rd < 0L {
       return false
     }
     // QBE workers have no fork event pipe. Bound the wait while any run.
     let wait_ms = if qbe_in_flight > 0 { 10 } else { -1 }
     let done_idx = c_cli_pipe_get_watched_timeout(fork_events_rd, wait_ms)
     if done_idx == -3 {
+      return true
+    }
+    if done_idx >= WS_FORK_PREWARM_DONE_TAG {
+      let wid = done_idx - WS_FORK_PREWARM_DONE_TAG
+      if wid < fork_worker_state.length() && fork_worker_state[wid] == 2 {
+        // Affinity is a hint. Actual imports are checked again on a cache miss.
+        let pu = fork_worker_prewarm_u[wid]
+        for d in trans_dep_topo[pu] { fork_worker_loaded[wid][d] = true }
+        fork_worker_loaded[wid][pu] = true
+        fork_worker_state[wid] = 0
+        fork_worker_prewarm_u[wid] = -1
+        fork_worker_prewarm_tgt[wid] = -1
+        fork_prewarm_in_flight = fork_prewarm_in_flight - 1
+      }
       return true
     }
     if done_idx >= WS_FORK_STUB_READY_TAG {
@@ -4988,6 +5033,8 @@ fn drv_ws_run_dag_ex(
     let last_pos = fork_inflight_idxs.length() - 1
     fork_inflight_idxs[found_pos] = fork_inflight_idxs[last_pos]
     let _ = fork_inflight_idxs.pop()
+    fork_worker_state[fork_worker_of_idx[done_idx]] = 0
+    fork_worker_of_idx[done_idx] = -1
     fork_in_flight = fork_in_flight - 1
     let res_path = stage_dir + "/fork_res_" + done_idx.to_string() + ".txt"
     let rc = match fs_read(world, res_path) {
@@ -5073,7 +5120,7 @@ fn drv_ws_run_dag_ex(
           } else {
             slot_limit
           }
-          if (pkg_in_flight + fork_in_flight + qbe_in_flight) >= eff_limit {
+          if (pkg_in_flight + fork_in_flight + fork_prewarm_in_flight + qbe_in_flight) >= eff_limit {
             break
           }
           // Avoid spawning a QBE wrapper worker (and creating ws_stage) for tiny workspaces:
@@ -5311,7 +5358,7 @@ fn drv_ws_run_dag_ex(
     while ready_miss.length() > 0 && ready_miss[ready_miss.length() - 1] >= min_fail_idx {
       let _ = ready_miss.pop()
     }
-    if pkg_in_flight == 0 && fork_in_flight == 0 && ready_miss.length() == 0 {
+    if pkg_in_flight == 0 && fork_in_flight == 0 && fork_prewarm_in_flight == 0 && ready_miss.length() == 0 {
       if qbe_in_flight > 0 && qbe_pend_idxs.length() > 0 {
         maybe_spawn_qbe_workers(max_workers, false)
       }
@@ -5323,7 +5370,7 @@ fn drv_ws_run_dag_ex(
     if fork_pids.length() > 0 {
       reap_ready_qbe_workers()
       while ready_miss.length() > 0 &&
-        fork_in_flight < fork_pids.length() &&
+        fork_in_flight + fork_prewarm_in_flight < fork_pids.length() &&
         (fork_in_flight + qbe_in_flight) < max_workers {
         let mut pick_pos = -1
         let mut pick_crit : Int64 = -1L
@@ -5351,18 +5398,22 @@ fn drv_ws_run_dag_ex(
           abort_fork_pool()
           break
         }
-        let put_rc = c_cli_pipe_put(fork_tasks_wr, idx)
+        let pick_w = pick_idle_worker(trans_dep_topo[idx])
+        let put_rc = c_cli_pipe_put(fork_tasks_wrs[pick_w], idx)
         if put_rc == 1 {
           // Non-blocking task pipe full (EAGAIN): re-queue and reap one event first.
           drv_ws_insert_sorted(ready_miss, idx)
           break
         } else if put_rc < 0 {
-          // EPIPE / fatal write error (all workers died): degrade deterministically.
+          // EPIPE / fatal write error: degrade deterministically.
           drv_ws_insert_sorted(ready_miss, idx)
           abort_fork_pool()
           note_worker_degrade("fork_pool_epipe")
           break
         }
+        fork_worker_state[pick_w] = 1
+        fork_worker_of_idx[idx] = pick_w
+        for d in trans_dep_topo[idx] { fork_worker_loaded[pick_w][d] = true }
         fork_inflight_idxs.push(idx)
         fork_in_flight = fork_in_flight + 1
         if diag_ws is Some(st) {
@@ -5382,7 +5433,8 @@ fn drv_ws_run_dag_ex(
           }
         }
       }
-      if fork_in_flight > 0 {
+      if fork_in_flight > 0 || fork_prewarm_in_flight > 0 {
+        maybe_dispatch_prewarm()
         maybe_spawn_qbe_workers(max_workers, true)
         let _ = reap_one_fork_event()
         continue

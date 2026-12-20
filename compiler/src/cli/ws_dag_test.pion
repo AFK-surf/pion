@@ -381,3 +381,87 @@ test "post-Pass-3 fork opt-out overrides forced and large packages" (w : World) 
   match saved { Some(v) => drv_setenv(force, v); None => drv_unsetenv(force) }
   if enabled { panic("post-Pass-3 fork ignored opt-out") }
 }
+
+///|
+test "ws_dag affinity weighs transitive dependencies and breaks ties by worker id" {
+  let states = [0, 0, 1, 2]
+  let loaded = [[true, true, false], [false, false, true], [true, true, true], [true, true, true]]
+  let deps = [0, 1, 2]
+  let pick = fn(bytes : Array[Int64]) -> Int { drv_ws_pick_idle_worker(deps, states, loaded, bytes) }
+  if pick([2L, 3L, 7L]) != 1 || pick([2L, 3L, 6L]) != 0 { panic("wrong dependency score") }
+  states[1] = 1
+  if pick([2L, 3L, 100L]) != 0 { panic("busy worker selected") }
+  states[0] = 2
+  if pick([2L, 3L, 100L]) != -1 { panic("no idle workers") }
+}
+
+///|
+test "ws_dag prewarm acknowledges a missing file and a transitive stub before EOF" (w : World) {
+  if c_cli_is_windows() != 0 { return }
+  let dir = cas_batch_test_dir(w)
+  let tasks = c_cli_pipe(0)
+  let events = c_cli_pipe(0)
+  if tasks < 0L || events < 0L { panic("pipe creation failed") }
+  let wr = tasks & 4294967295L
+  let er = events >> 32
+  let ew = events & 4294967295L
+  let a = dir + "/a.pionstub"
+  let b = dir + "/b.pionstub"
+  ws_fixture_write(w, a, "pub fn value() -> Int { 1 }\n")
+  ws_fixture_write(w, b, "import \"a\" as a\npub fn read() -> Int { a::value() }\n")
+  ws_fixture_write(w, dir + "/fork_prewarm_1.txt", "DEP\t0\t1\t" + drv_ws_spec_escape(a) +
+    "\nDEP\t1\t1\t" + drv_ws_spec_escape(b) + "\n")
+  let nodes = [pkg_node_input_new("a", dir, [], [], []), pkg_node_input_new("b", dir, ["a"], [], [])]
+  let paths = ["", ""]
+  let hits = [false, false]
+  let texts : Array[Option[String]] = [None, None]
+  let loaded : Array[Option[ImportedPkg]] = [None, None]
+  let apply = fn(id : String, path : String) -> Int {
+    drv_ws_apply_fork_dep_parts(["DEP", id, "0", path], paths, texts, hits, loaded)
+  }
+  if apply("2", "bad") != -1 || apply("-1", "bad") != -1 { panic("invalid DEP index") }
+  texts[0] = Some("old")
+  if apply("0", "new") != 0 || texts[0] is Some(_) { panic("stale stub text") }
+  if c_cli_pipe_put(wr, WS_FORK_PREWARM_TAG) != 0 || c_cli_pipe_put(wr, WS_FORK_PREWARM_TAG + 1) != 0 {
+    panic("could not enqueue prewarm")
+  }
+  c_cli_fd_close(wr)
+  let rc = drv_ws_fork_worker_loop(3, w, 0L, tasks >> 32, ew, dir, nodes, [0, 1], [[], [0]], [[], ["a"]],
+    paths, texts, hits, loaded, dir, dir, "", "", true, [true, false], false, false, false, "", "", false,
+    "", 0, false, false, "", false, false, false, 1, 2)
+  drv_ws_close_fd_list([tasks >> 32, ew])
+  let first = c_cli_pipe_get(er)
+  let second = c_cli_pipe_get(er)
+  c_cli_fd_close(er)
+  drv_rm_rf(w, dir)
+  if rc != 0 || first != WS_FORK_PREWARM_DONE_TAG + 3 || second != first { panic("missing completion") }
+  if loaded[0] is None || loaded[1] is None { panic("missing transitive import") }
+  if apply("1", "wrong") != -1 || paths[1] != b || !hits[1] { panic("loaded import overwritten") }
+}
+
+///|
+test "ws_dag parallel, strict and no-fork builds match serial bytes" (w : World) {
+  if c_cli_is_windows() != 0 || c_cli_cpu_count() < 2 { return }
+  let (d, out) = ws_three_packages(w)
+  let mut pad = "//"
+  while pad.length() < 4096 { pad = pad + pad }
+  ws_fixture_write(w, d + "/stripe/src/main.pion", pad + "\npub fn value() -> String { \"ok\" }\n")
+  let mut reference = ""
+  for mode in ["serial", "parallel", "strict", "spawn"] {
+    let jobs = if mode == "serial" { "1" } else { "4" }
+    let env = drv_nul_blob([
+      "PION_CACHE_DIR=" + d + "/cas-" + mode, "PION_RT_LIB=" + out + "/libpionrt.a",
+      if mode == "spawn" { "PION_NO_FORK_EMIT=1" } else { "PION_NO_FORK_EMIT" },
+      if mode == "strict" { "PION_STRICT_STUB=1" } else { "PION_STRICT_STUB" },
+      "PION_WS_PAR_MIN_PKG_BYTES", "PION_WS_PAR_MAX_ANC_BYTES",
+    ])
+    let bin = d + "/bin"
+    let _ = fs_remove(w, bin)
+    let (rc, msg) = drv_exec_env([out + "/pionc2", "build", "--jobs", jobs, "-o", bin, d + "/app"], env, 2)
+    if rc != 0 { panic(mode + msg) }
+    let digest = drv_cas_sha256_file_uncached(bin).unwrap_or("")
+    if digest == "" || (mode != "serial" && digest != reference) { panic(mode + " binary mismatch") }
+    reference = digest
+  }
+  drv_rm_rf(w, d)
+}
