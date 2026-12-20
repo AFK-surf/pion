@@ -1,4 +1,9 @@
 ///|
+fn drv_use_up_monos(world : World, is_wasm : Bool, emit_syms : Bool) -> Bool {
+  !is_wasm && !emit_syms && !drv_verify_mono_canon(world)
+}
+
+///|
 fn drv_monos_path(cache_dir : String, key : String) -> String {
   cache_dir + "/sig/" + key + ".monos"
 }
@@ -51,7 +56,7 @@ fn drv_monos_elig_paths(elig : Array[Int], paths : Array[String]) -> Array[Strin
 ///|
 fn drv_monos_read(world : World, path : String) -> Option[String] {
   match fs_read(world, path) {
-    Ok(txt) if drv_starts_with(txt, "monos v1\n") && drv_ends_with(txt, "\n") => Some(txt)
+    Ok(txt) if valid_monos_text(txt) => Some(txt)
     _ => None
   }
 }
@@ -88,7 +93,9 @@ fn drv_monos_load_paths(
 }
 
 ///|
-fn drv_monos_write(world : World, path : String, monos : Array[String]) -> Option[String] {
+fn drv_monos_write(world : World, path : String, monos : Array[String],
+  cache_map~ : Option[Map[String, Array[String]]] = None,
+) -> Option[String] {
   let seen : Map[String, Bool] = Map([])
   for sym in monos { if sym.length() > 0 { seen.set(sym, true) } }
   let names = seen.keys()
@@ -97,7 +104,13 @@ fn drv_monos_write(world : World, path : String, monos : Array[String]) -> Optio
   sb.write_string("monos v1\n")
   for sym in names { sb.write_string(sym + "\n") }
   let txt = sb.to_string()
-  if drv_write_cas_text_atomic(world, path, txt) { Some(sha256_hex(txt)) } else { None }
+  if !drv_write_cas_text_atomic(world, path, txt) { return None }
+  if cache_map is Some(cache) {
+    let lines = ["monos v1"]
+    for name in names { lines.push(name) }
+    cache.set(path, lines)
+  }
+  Some(sha256_hex(txt))
 }
 
 ///|
@@ -135,12 +148,19 @@ fn drv_monos_collect_slices(
 /// Record the exact bytes published by this process or observed on a hit.
 fn drv_monos_record(
   world : World, cache : String, key : String, idx : Int,
-  paths : Array[String], hashes : Array[String], emitted : Option[Array[String]],
+  paths : Array[String], hashes : Array[String], cache_map : Map[String, Array[String]],
+  emitted : Option[Array[String]],
 ) -> Bool {
   let path = drv_monos_path(cache, key)
   let hash = match emitted {
-    None => drv_monos_read_hash(world, path)
-    Some(xs) => drv_monos_write(world, path, xs)
+    None => match drv_monos_read(world, path) {
+      Some(txt) => {
+        cache_map.set(path, drv_split_lines(txt))
+        Some(sha256_hex(txt))
+      }
+      None => None
+    }
+    Some(xs) => drv_monos_write(world, path, xs, cache_map=Some(cache_map))
   }
   if hash is Some(h) {
     paths[idx] = path

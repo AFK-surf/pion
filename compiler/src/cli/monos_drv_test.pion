@@ -55,20 +55,56 @@ test "mono sidecar is canonical, validated, accounted and evicted" (w : World) {
     cas_adoptable_key("sig", key + ".monos").unwrap_or("") != key {
     panic("wrong canonical bytes or accounting")
   }
-  ws_fixture_write(w, p, txt + "\n")
+  ws_fixture_write(w, p, txt)
   let slice : Array[String] = []
-  ws_fixture_write(w, d + "/m0.txt", txt + "\n")
+  ws_fixture_write(w, d + "/m0.txt", txt)
   if !drv_monos_collect_slices(w, d + "/", 1, slice) || slice.length() != 2 ||
     drv_is_regular_file(d + "/m0.txt") { panic("invalid slice collection") }
   match drv_monos_load_paths(w, [p, p], Map([])) {
     Ok(m) => if m.keys().length() != 2 || !m.contains("a__mono_i") { panic("wrong symbols") }
     Err(e) => panic(e)
   }
-  for bad in ["", "a__mono_i\n", "monos v2\n", "monos v1\ntruncated"] {
+  ws_fixture_write(w, p, "monos v1\n")
+  if drv_monos_read(w, p) is None { panic("empty manifest rejected") }
+  for bad in [
+    "", "a__mono_i\n", "monos v2\n", "monos v1\ntruncated", "monos v1\n\n",
+    "monos v1\na\r\n", "monos v1\na b\n", "monos v1\na\tb\n", "monos v1\nb\na\n", "monos v1\na\na\n",
+  ] {
     ws_fixture_write(w, p, bad)
     if drv_monos_read_hash(w, p) is Some(_) { panic("hashed damaged list") }
     if drv_monos_load_paths(w, [p], Map([])) is Ok(_) { panic("accepted damaged list") }
   }
   if !drv_cas_remove_entry(w, d, key) || drv_is_regular_file(p) { panic("leaked monos") }
+  drv_rm_rf(w, d)
+}
+
+///|
+test "mono records survive eviction on both publication and hit" (w : World) {
+  let d = cas_batch_test_dir(w)
+  let _ = fs_mkdir_p(w, d + "/sig")
+  let paths = ["", ""]
+  let hashes = ["", ""]
+  let cache : Map[String, Array[String]] = Map([])
+  let a = sha256_hex("miss")
+  let b = sha256_hex("hit")
+  ws_fixture_write(w, drv_monos_path(d, b), "monos v1\nb\nd\n")
+  if !drv_monos_record(w, d, a, 0, paths, hashes, cache, Some(["c", "a", "", "a"])) ||
+    !drv_monos_record(w, d, b, 1, paths, hashes, cache, None) ||
+    hashes[0] != sha256_hex("monos v1\na\nc\n") || hashes[1] != sha256_hex("monos v1\nb\nd\n") {
+    panic("wrong recorded manifest")
+  }
+  for path in paths {
+    let _ = fs_remove(w, path)
+    if drv_is_regular_file(path) { panic("eviction failed") }
+  }
+  match drv_monos_load_paths(w, paths, cache) {
+    Err(e) => panic(e)
+    Ok(m) => {
+      if m.keys().length() != 4 { panic("wrong symbol count") }
+      for sym in ["a", "b", "c", "d"] {
+        if !m.contains(sym) { panic("missing " + sym) }
+      }
+    }
+  }
   drv_rm_rf(w, d)
 }
