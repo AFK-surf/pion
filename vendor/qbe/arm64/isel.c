@@ -974,6 +974,31 @@ sink_shifted_alu(Fn *fn)
 }
 
 /* Only duplicate an extension if hot users can consume a word index. */
+/* A shifted index must feed an add before the matching memory access. */
+static int
+addruses(Ref r, Fn *fn, int sz, int needadd)
+{
+	if (!iskltmp(r, fn) || !fn->tmp[r.val].nuse)
+		return 0;
+	Tmp *t = &fn->tmp[r.val];
+	for (uint n=0; n<t->nuse; n++) {
+		Use *u = &t->use[n];
+		if (u->type != UIns)
+			return 0;
+		Ins *i = u->u.ins;
+		if (needadd) {
+			if (i->op != Oadd || i->cls != Kl || !addruses(i->to, fn, sz, 0))
+				return 0;
+		} else if (isload(i->op) && req(i->arg[0], r)) {
+			if (sz && loadsz(i) != sz)
+				return 0;
+		} else if (!isstore(i->op) || !req(i->arg[1], r) || req(i->arg[0], r)
+		|| (sz && storesz(i) != sz))
+			return 0;
+	}
+	return 1;
+}
+
 static int
 hotuses(Tmp *t, Ref r, Fn *fn)
 {
@@ -989,13 +1014,20 @@ hotuses(Tmp *t, Ref r, Fn *fn)
 		/* sink_shifted_alu can have moved the original user. */
 		if (!req(i->arg[0], r) && !req(i->arg[1], r))
 			return 0;
-		if ((iscmp(i->op, &k, &cc) && k == Kl)
-		|| (i->op == Oadd && i->cls == Kl))
+		if (iscmp(i->op, &k, &cc) && k == Kl) {
+			Ref other = i->arg[req(i->arg[0], r)];
+			if (req(other, r) || (rtype(other) == RCon
+			&& imm(&fn->con[other.val], Kl, &(int64_t){0}) != Iother))
+				return 0;
+			continue;
+		}
+		if (i->op == Oadd && i->cls == Kl && addruses(i->to, fn, 0, 0))
 			continue;
 		if (i->op != Oshl || i->cls != Kl || rtype(i->arg[1]) != RCon)
 			return 0;
 		Con *c = &fn->con[i->arg[1].val];
-		if (c->type != CBits || c->bits.i < 0 || c->bits.i > 3)
+		if (c->type != CBits || c->bits.i < 0 || c->bits.i > 3
+		|| !addruses(i->to, fn, 1 << c->bits.i, 1))
 			return 0;
 	}
 	return 1;
@@ -1154,6 +1186,7 @@ arm64_isel(Fn *fn)
 			if (b->ins[j].op != Onop)
 				b->ins[n++] = b->ins[j];
 		b->nins = n;
+		refreshdefs(fn, b->ins, &b->ins[b->nins]);
 	}
 
 	if (debug['I']) {

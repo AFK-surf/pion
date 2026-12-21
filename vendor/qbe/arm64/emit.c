@@ -1331,10 +1331,8 @@ arm64_est_fn_bytes(Fn *fn)
 	return est;
 }
 
-/* A block whose conditional jump reads only a one-bit test of a register
- * (`tst rN, #(1 << k)` its last real instruction, a Jjfieq / Jjfine jump)
- * branches with a single tbz / tbnz instead of tst + b.cond. Returns the
- * test and its bit. */
+/* Fold a trailing one-bit tst (eq/ne) or cmp against zero (signed lt/ge)
+ * into tbz/tbnz. Return the instruction to omit and the bit to test. */
 Ins *
 arm64_tbz_ins(Blk *b, Fn *fn, uint *bit)
 {
@@ -1342,14 +1340,15 @@ arm64_tbz_ins(Blk *b, Fn *fn, uint *bit)
 	Con *c;
 	uint64_t v;
 	uint k;
+	int sign = b->jmp.type == Jjfislt || b->jmp.type == Jjfisge;
 
-	if (b->jmp.type != Jjfieq && b->jmp.type != Jjfine)
+	if (!sign && b->jmp.type != Jjfieq && b->jmp.type != Jjfine)
 		return 0;
 	for (p = &b->ins[b->nins]; p > b->ins;) {
 		--p;
 		if (p->op == Onop || p->op == Odbgloc)
 			continue;
-		if (p->op != Oatst || KBASE(p->cls) != 0
+		if (p->op != (sign ? Oacmp : Oatst) || KBASE(p->cls) != 0
 		|| !isreg(p->arg[0]) || p->arg[0].val == SP
 		|| rtype(p->arg[1]) != RCon)
 			return 0;
@@ -1359,6 +1358,12 @@ arm64_tbz_ins(Blk *b, Fn *fn, uint *bit)
 		v = (uint64_t)c->bits.i;
 		if (!KWIDE(p->cls))
 			v = (uint32_t)v;
+		if (sign) {
+			if (v != 0)
+				return 0;
+			*bit = KWIDE(p->cls) ? 63 : 31;
+			return p;
+		}
 		if (v == 0 || (v & (v - 1)) != 0)
 			return 0;
 		for (k = 0; !(v & 1); k++)
@@ -2146,7 +2151,7 @@ Body:
 			} else if (tbz) {
 				fprintf(e->f,
 					"\t%s\t%s, #%u, %s%d\n",
-					(c == Cine) ^ n ? "tbnz" : "tbz",
+					(c == Cine || c == Cislt) ^ n ? "tbnz" : "tbz",
 					rname(cbz_ins->arg[0].val, tbz_bit >= 32 ? Kl : Kw),
 					tbz_bit, T.asloc, id0+s2->id
 				);

@@ -1,4 +1,4 @@
-#include "all.h"
+#include "arm64/all.h"
 #include <string.h>
 
 /* K1(a) negative-control harness (tests/qbe_contract/run.sh).
@@ -77,6 +77,21 @@ main(int argc, char **argv)
 	x18 = T_arm64.gpr0 + 18;      /* R18 (platform reserved) */
 	sp  = T_arm64.gpr0 + 31;      /* SP */
 
+	if (strcmp(c, "sign_bit") == 0) {
+		Con con = {.type = CBits};
+		Fn fn = {.con = &con};
+		Ins ins[] = {{Oacmp, Kl, R, {TMP(SP), CON(0)}}, {.op = Odbgloc}, {.op = Onop}};
+		Blk b = {.ins = ins, .nins = 3, .jmp.type = Jjfislt};
+		uint bit;
+		if (arm64_tbz_ins(&b, &fn, &bit))
+			return 1;
+		ins[0].arg[0] = TMP(R0);
+		con.bits.i = (int64_t)1 << 32;
+		if (arm64_tbz_ins(&b, &fn, &bit))
+			return 1;
+		ins[0].cls = Kw;
+		return arm64_tbz_ins(&b, &fn, &bit) != ins || bit != 31;
+	}
 	if (strcmp(c, "pos_swap") == 0)
 		return run_one(&T_amd64_sysv, (Ins){Oswap, Kl, R, {TMP(r0), TMP(r1)}});
 	if (strcmp(c, "pos_amd64_div_kd") == 0)
