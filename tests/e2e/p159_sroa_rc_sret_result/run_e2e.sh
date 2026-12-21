@@ -3,9 +3,10 @@
 # immortal stack header (flags = 3) and its payload is released by tag on every
 # scope exit (fallthrough, break/continue, early return, `?`, closures, threads),
 # slots of closed scopes are recycled so recursive frames stay flat,
-# same-type sret functions copy-return such a local (`return r` / tail `r`),
+# same-type sret functions copy-return stack locals even through a tail match,
 # while escaping results (pushed, stored, captured, `==`, passed to an escaping
-# callee, returned from a non-sret generic fn, flowing out of a match arm) stay boxed.
+# callee, returned from a non-sret generic fn, flowing out of a non-tail match arm)
+# stay boxed.
 # Runs dev + release natively, under ASan/LSan and TSan, and on Wasm32.
 #
 # Usage: sh tests/e2e/p159_sroa_rc_sret_result/run_e2e.sh <pionc>
@@ -32,7 +33,7 @@ sres_e=8583"
 
 echo "=== E2E: p159_sroa_rc_sret_result ==="
 "$PIONC" build --emit-ssa "$TMP_DIR/dev.ssa" -o "$TMP_DIR/dev" "$SRC"
-for f in sum_loop early keep_bind chain chain2 lex_all try_loop with_mut reuse_mix fwd fwd_loop fwd_tail; do
+for f in sum_loop early keep_bind chain chain2 lex_all try_loop with_mut reuse_mix fwd fwd_loop fwd_tail fwd_two; do
   BODY="$(awk -v f="\$pion_fn_$f(" 'index($0, "function ") && index($0, f) { on = 1 } on { print } on && $0 == "}" { exit }' "$TMP_DIR/dev.ssa")"
   [ -n "$BODY" ] || { echo "FAIL: missing $f in dev SSA" >&2; exit 1; }
   if printf '%s\n' "$BODY" | grep -q 'sret_rok'; then
@@ -48,7 +49,7 @@ for f in tail_match tail_if; do
   N_HDR="$(awk -v f="\$pion_fn_$f(" 'index($0, "function ") && index($0, f) { on = 1 } on { print } on && $0 == "}" { exit }' "$TMP_DIR/dev.ssa" | grep -c 'storel 844446404968449, ')"
   [ "$N_HDR" = "1" ] || { echo "FAIL: tail arms of $f must share one stack Result header (got $N_HDR)" >&2; exit 1; }
 done
-for f in esc_arr esc_struct esc_clo esc_eq esc_pass esc_gen fwd_two; do
+for f in esc_arr esc_struct esc_clo esc_eq esc_pass esc_gen esc_match_mid; do
   awk -v f="\$pion_fn_$f(" 'index($0, "function ") && index($0, f) { on = 1 } on { print } on && $0 == "}" { exit }' "$TMP_DIR/dev.ssa" |
     grep -q 'sret_rok' || { echo "FAIL: escaping $f must box its Result" >&2; exit 1; }
 done

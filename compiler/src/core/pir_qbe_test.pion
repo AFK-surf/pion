@@ -7984,3 +7984,157 @@ test "pir zero-rc array shift, ro-citem hoist, and nested bce runtime semantics"
   assert_eq(acc, 2 * (10 + 7 + 20 + 6 + 10 + 7 + 30 + 7 + 40 + 7))
   assert_eq(sh_acc, 2 * (10 + 7 + 20 + 6))
 }
+
+///|
+test "wide sret branch payload forwarding and escaping values" {
+  let src =
+    #|val struct TailPod { a : Int64; b : Int64 }
+    #|val struct TailRef { a : Int64; b : String }
+    #|struct TailBox { p : TailPod }
+    #|pub fn tail_make(x : Int64) -> TailPod {
+    #|  while x < 0L { return TailPod::{ a: 0L, b: 0L } }
+    #|  TailPod::{ a: x, b: x + 2L }
+    #|}
+    #|pub fn tail_ok(x : Int64, k : Option[Int]) -> Result[TailPod, Int] {
+    #|  if x < 0L { Err(17) } else {
+    #|    match k { Some(_) => Ok(tail_make(x)); None => Err(19) }
+    #|  }
+    #|}
+    #|pub fn tail_some(x : Int64, k : Option[Int]) -> Option[TailPod] {
+    #|  match k { Some(_) => if x > 0L { Some(tail_make(x)) } else { None }; None => None }
+    #|}
+    #|pub fn tail_local(x : Int64) -> Result[TailPod, Int] {
+    #|  if x < 0L { Err(21) } else {
+    #|    let v = tail_make(x)
+    #|    let r : Result[TailPod, Int] = Ok(v)
+    #|    r
+    #|  }
+    #|}
+    #|pub fn tail_plain(x : Int64) -> TailPod {
+    #|  if x < 0L { tail_make(0L) } else {
+    #|    let v = tail_make(x)
+    #|    if v.a != x { return tail_make(0L) }
+    #|    v
+    #|  }
+    #|}
+    #|pub fn tail_err(x : Int64) -> Result[TailPod, TailPod] { Err(tail_make(x)) }
+    #|pub fn tail_ref(x : Int64) -> TailRef {
+    #|  while x < 0L { return TailRef::{ a: x, b: "neg" } }
+    #|  TailRef::{ a: x, b: x.to_string() }
+    #|}
+    #|pub fn tail_owned(x : Int64) -> Result[TailRef, Int] { Ok(tail_ref(x)) }
+    #|pub fn tail_keep(x : Int64, k : Option[Int], out : Array[TailBox]) -> Result[TailPod, Int] {
+    #|  let v = if x < 0L { tail_make(1L) } else {
+    #|    match k { Some(_) => tail_make(x); None => tail_make(2L) }
+    #|  }
+    #|  out.push(TailBox::{ p: v })
+    #|  Ok(v)
+    #|}
+    #|pub fn id_erased[T](v : T, x : Int64) -> T {
+    #|  while x < 0L { return v }
+    #|  v
+    #|}
+    #|pub fn tail_early(x : Int64, p : TailPod) -> TailPod {
+    #|  while x < 0L { return id_erased(p, x) }
+    #|  tail_make(x)
+    #|}
+    #|pub fn tail_mut(x : Int64) -> Result[TailPod, Int] {
+    #|  let mut v = tail_make(x)
+    #|  v = tail_make(v.b)
+    #|  Ok(v)
+    #|}
+    #|pub fn tail_read(x : Int64) -> Result[TailPod, Int] {
+    #|  let v = tail_make(x)
+    #|  if v.a > 0L { return Err(7) }
+    #|  Ok(v)
+    #|}
+    #|pub fn tail_change(mut x : Int64) -> TailPod {
+    #|  x = x + 1L
+    #|  tail_make(x)
+    #|}
+    #|pub fn tail_arg(mut x : Int64) -> Result[TailPod, Int] {
+    #|  Ok(tail_change(mut x))
+    #|}
+    #|val struct LargePod { a : Int64; b : Int64; c : Int64; d : Int64; e : Int64 }
+    #|pub fn tail_large(x : Int64) -> LargePod {
+    #|  while x < 0L { return LargePod::{ a: x, b: x, c: x, d: x, e: x } }
+    #|  LargePod::{ a: x, b: x, c: x, d: x, e: x + 1L }
+    #|}
+    #|pub fn tail_five(x : Int64) -> Result[LargePod, Int] { Ok(tail_large(x)) }
+  let cr = check_source_files_full("tail", ["tail.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let ssa = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "").ssa
+  let body = fn(name : String) -> String {
+    pir_test_extract_fn_ssa(ssa, "$pion_fn_tail_" + name + "(")
+  }
+  let call = "call $pion_fn_tail_make(l "
+  for name in ["ok", "some", "local", "plain"] {
+    let code = body(name)
+    assert_true(code.contains(call + "%") && !code.contains(call + "0,"), name + code)
+    if name == "ok" || name == "some" {
+      let ptr = code.split(call)[1].split(",")[0]
+      let tag = if name == "ok" { "0" } else { "1" }
+      assert_true(code.contains(ptr + " =l add %__sret, 8") &&
+        code.split(call)[1].contains("storel " + tag + ", %__sret"), code)
+    }
+  }
+  // The loop keeps the generic call visible on the explicit return path.
+  let early = body("early")
+  let generic = early.split("call $pion_fn_id_erased")
+  assert_eq(generic.length(), 2)
+  assert_true(generic[1].split(")")[0].contains("(l %p1, l %p0"), early)
+  for name in ["mut", "read", "arg"] {
+    let code = body(name)
+    let callee = if name == "arg" { "call $pion_fn_tail_change(l " } else { call }
+    let calls = code.split(callee)
+    assert_eq(calls.length(), if name == "mut" { 3 } else { 2 })
+    for i in 1..<calls.length() {
+      let dst = calls[i].split(",")[0]
+      assert_true(dst != "%__sret" && !code.contains(dst + " =l add %__sret, 8"), code)
+    }
+    if name == "read" {
+      let dst = calls[1].split(",")[0]
+      assert_true(calls[1].split("jnz ")[0].contains("loadl " + dst) && code.contains("storel 7,"), code)
+    }
+  }
+  assert_true(body("five").contains("call $pion_fn_tail_large(l 0,"), body("five"))
+  // Err carries a boxed payload even when the Ok payload is wide.
+  assert_true(body("err").contains(call + "0,"), body("err"))
+  assert_true(body("owned").contains("call $pion_fn_tail_ref(l 0,"), body("owned"))
+  assert_true(body("keep").split(call + "0,").length() == 4, body("keep"))
+}
+
+///|
+fn pir_tail_branch(x : Int64, k : Option[Int]) -> Result[PirSretScalar3, Int] {
+  if x < 0L { Err(17) } else {
+    match k {
+      Some(_) => Ok(pir_sret_tail_scalar(x, 1))
+      None => {
+        let v = pir_sret_tail_scalar(x, 2)
+        let r : Result[PirSretScalar3, Int] = Ok(v)
+        r
+      }
+    }
+  }
+}
+
+///|
+fn pir_tail_option(x : Int64) -> Option[PirSretScalar3] {
+  if x < 0L { None } else { Some(pir_sret_tail_scalar(x, 1)) }
+}
+
+///|
+test "wide sret branch tags and payload lifetimes" {
+  let saved : Array[Option[PirSretScalar3]] = []
+  for i in 0..<32 {
+    let x = i.to_int64()
+    saved.push(pir_tail_option(x))
+    assert_eq(match pir_tail_branch(x, Some(i)) { Ok(v) => v.a; Err(_) => -1L }, x + 1L)
+    assert_eq(match pir_tail_branch(x, None) { Ok(v) => v.b; Err(_) => -1L }, (x + 2L) * 2L + 1L)
+  }
+  for i in 0..<32 {
+    assert_eq(match saved[i] { Some(v) => v.c; None => -1L }, (i.to_int64() + 1L) * 3L - 1L)
+  }
+  assert_true(pir_tail_option(-1L) is None, "negative input")
+  assert_eq(match pir_tail_branch(-1L, None) { Err(e) => e; Ok(_) => 0 }, 17)
+}
