@@ -8138,3 +8138,123 @@ test "wide sret branch tags and payload lifetimes" {
   assert_true(pir_tail_option(-1L) is None, "negative input")
   assert_eq(match pir_tail_branch(-1L, None) { Err(e) => e; Ok(_) => 0 }, 17)
 }
+
+///|
+test "pir deferred RC joins and retained flat snapshots" {
+  let src =
+  #|struct Cell { mut text : String }
+  #|val struct V2 { x : Int64; y : Int64 }
+  #|enum Shape { Pt(V2); Box(V2, String) }
+  #|enum Choice { Left(String); Right(String); Missing }
+  let cr = check_source_files_full("join", ["join.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let cell = TStruct("Cell", [])
+  let flag = LVar("flag", TBool)
+  let a = LVar("a", TString)
+  let b = LVar("b", TString)
+  let field = LField(LVar("cell", cell), "text", cell, TString)
+  let opt = TOption(TString)
+  let leaf = fn(e : LExpr) -> LBlock { LBlock::{ stmts: [], tail: Some(e) } }
+  let nested = LBlock::{
+    stmts: [LSIf(flag, leaf(b), leaf(field), "inner", TString)],
+    tail: Some(LVar("inner", TString)),
+  }
+  let inc = "call $pion_rc_inc"
+  let dec = "call $pion_rc_dec"
+  for mode in ["two", "three", "match", "mutable", "literal", "none", "fresh", "local", "flat", "escape", "inline", "or", "arm_if"] {
+    let g = qbe_new(cr.tc, false, false)
+    let f = LFnDef::{
+      key: "pick", pkg: "join", lean_name: "pick", type_params: [], bounds: [], eq_tparams: [],
+      params: [], ret_ty: TInt, body: leaf(a), var_tys: Map([]), var_spans: Map([]), callees: [], has_debug_assert: false,
+    }
+    let pe = pir_new_emit(g, lg_new([]), f, false, false, Map([]), Map([]), Map([]), Map([]), Map([]), EMPTY_SPAN, [])
+    for n in ["flag", "a", "b", "cell", "o"] { pe.ssa_vals.set(n, "%" + n) }
+    pir_push_rc_scope(pe)
+    qbe_emit_lbl(g, "@start")
+    let fresh = LBin("+", a, b, TString)
+    if mode == "two" {
+      let mut chain = leaf(a)
+      let mut depth = 1
+      while depth <= 5 {
+        let d = "branch" + depth.to_string()
+        chain = LBlock::{ stmts: [LSIf(flag, leaf(b), chain, d, TString)], tail: Some(LVar(d, TString)) }
+        assert_true(pir_blk_can_defer_rc_inc(pe, chain, TString) == (depth <= 4), d)
+        depth = depth + 1
+      }
+    }
+    if mode == "flat" || mode == "escape" {
+      pe.flat_field_vals.set("cell.text", "%a")
+      assert_true(pir_borrowable_let_anchor(pe, field) is None, "no owned snapshot")
+      qbe_rc_inc(g, "%a", TString)
+      pir_register_rc_local(pe, "__ff_cell_text", TString, "%a")
+      pir_emit_stmt(pe, LSLet("result", TString, field))
+      assert_true(pe.borrow_anchors.get("result") == Some("__ff_cell_text"), "anchor")
+      pe.flat_field_vals.set("cell.text", "%b")
+      assert_true(pir_borrowable_let_anchor(pe, field) is None, "different register")
+      if mode == "escape" {
+        let owned = pir_emit_expr_moving(pe, LVar("result", TString), 0, [])
+        assert_eq(owned.reg, "%a")
+      }
+    } else if mode == "inline" {
+      let vt = TStruct("V2", [])
+      let st = TEnum("Shape", [])
+      pe.ssa_vals.set("s", "%s")
+      pe.ssa_vals.set("d", "%d")
+      let arms = [
+        LArm::{ pat: LPCtor("Shape", "Pt", [LPVar("v", vt)]), body: leaf(LVar("v", vt)) },
+        LArm::{ pat: LPCtor("Shape", "Box", [LPWild, LPWild]), body: leaf(LVar("d", vt)) },
+      ]
+      pir_emit_stmt(pe, LSMatch(LVar("s", st), st, arms, "result", vt))
+    } else if mode == "or" {
+      let st = TEnum("Choice", [])
+      pe.ssa_vals.set("s", "%s")
+      let x = LPVar("x", TString)
+      let pat = LPOr([LPCtor("Choice", "Left", [x]), LPCtor("Choice", "Right", [x])])
+      let arms = [LArm::{ pat: pat, body: leaf(LVar("x", TString)) }, LArm::{ pat: LPWild, body: leaf(b) }]
+      pir_emit_stmt(pe, LSMatch(LVar("s", st), st, arms, "result", TString))
+    } else if mode == "match" || mode == "mutable" || mode == "arm_if" {
+      if mode == "mutable" { pe.mut_vars.set("x", true) }
+      let arms = [
+        LArm::{ pat: LPCtor("Option", "Some", [LPVar("x", TString)]), body: if mode == "arm_if" { nested } else { leaf(LVar("x", TString)) } },
+        LArm::{ pat: LPWild, body: leaf(b) },
+      ]
+      pir_emit_stmt(pe, LSMatch(LCtor("Option", "Some", [fresh], opt), opt, arms, "result", TString))
+    } else if mode == "none" {
+      pir_emit_stmt(pe, LSIf(flag, leaf(LVar("o", opt)), leaf(LCtor("Option", "None", [], opt)), "result", opt))
+    } else {
+      let other = if mode == "three" { nested } else if mode == "literal" {
+        leaf(LLit("string", "", TString))
+      } else if mode == "fresh" { leaf(fresh) } else if mode == "local" {
+        LBlock::{ stmts: [LSLet("tmp", TString, fresh)], tail: Some(b) }
+      } else { leaf(field) }
+      pir_emit_stmt(pe, LSIf(flag, leaf(a), other, "result", TString))
+    }
+    let reg = pe.ssa_vals.get("result").unwrap_or("")
+    qbe_emit(g, "%read =l loadl " + reg)
+    pir_pop_rc_scope_skip(pe, [])
+    qbe_emit_term2(g, "ret ", "%read")
+    let raw = "function l $pick(l %flag, l %a, l %b, l %cell, l %o, l %s, l %d) {\n" + g.fn_body.to_string() + "}\n"
+    let phi = raw.index_of(" =l phi ")
+    let retain = raw.index_of(inc)
+    let drop = raw.index_of(dec)
+    if mode == "inline" {
+      assert_true(raw.contains("call $pion_alloc_uninit") && raw.contains(inc + "(l %d)") &&
+        irct_count(raw, inc) == 1 && retain < phi && drop > phi && irct_count(raw, dec) == 1, raw)
+    } else if mode == "flat" || mode == "escape" {
+      let expected = if mode == "escape" { 2 } else { 1 }
+      assert_true(irct_count(raw, inc) == expected && irct_count(raw, dec) == 1, raw)
+    } else if mode == "two" || mode == "three" || mode == "match" || mode == "arm_if" || mode == "or" {
+      let count = if mode == "three" || mode == "arm_if" || mode == "or" { 2 } else { 1 }
+      assert_true(irct_count(raw, " =l phi ") == count && phi >= 0 && retain > phi &&
+        raw.contains(inc + "(l " + reg + ")") && irct_count(raw, inc) == 1 && drop > retain, mode + raw)
+      if mode == "match" || mode == "arm_if" {
+        assert_true(irct_count(raw, dec) == 2 && raw.index_of(dec + "(l " + reg + ")") > drop, raw)
+      } else {
+        let clean = irc_process_ssa(raw, false, 0)
+        assert_true(!clean.contains(inc) && !clean.contains(dec), clean)
+      }
+    } else {
+      assert_true(retain >= 0 && retain < phi && !raw.slice(phi, raw.length()).contains(inc), mode + raw)
+    }
+  }
+}

@@ -4772,15 +4772,10 @@ fn pir_match_enter_scrutinee(
   pir_push_rc_scope(pe)
   let scrut_temps : Array[(String, Ty)] = []
   let mut match_binds_any = false
-  let mut mbi = 0
-  while mbi < arms.length() {
-    let pvs : Array[String] = []
-    pir_collect_pat_vars(arms[mbi].pat, pvs)
-    if pvs.length() > 0 {
-      match_binds_any = true
-      break
-    }
-    mbi = mbi + 1
+  let pvs : Array[String] = []
+  for arm in arms {
+    pir_collect_pat_vars(arm.pat, pvs)
+    if pvs.length() > 0 { match_binds_any = true; break }
   }
   let borrow_anchor = if match_binds_any { bo_match_anchor(pe, scrut, arms, dest) } else { None }
   let pin_scrut = match_binds_any &&
@@ -4966,11 +4961,7 @@ fn pir_match_bind_arm_vars(
 
 ///|
 fn pir_match_unbind_arm_anchors(pe : PirEmit, borrowed_names : Array[String]) -> Unit {
-  let mut rbi = 0
-  while rbi < borrowed_names.length() {
-    pe.borrow_anchors.remove(borrowed_names[rbi])
-    rbi = rbi + 1
-  }
+  for name in borrowed_names { pe.borrow_anchors.remove(name) }
 }
 
 ///|
@@ -4985,57 +4976,21 @@ fn pir_match_emit_arm_body(
   phi_regs : Array[String],
   stk_dst~ : String = "",
   stk_bytes~ : Int = 0,
+  defer_rc_inc~ : Bool = false,
 ) -> Bool {
   let g = pe.g
-  let arm_flat_cleanup : Array[String] = []
-  let arm_eph_cleanup : Array[String] = []
-  let tl_mark = g.tl_regs.length() // the arm's reads stay in it
-  let tail_flat_opt = pir_emit_stmts_seq(pe, body.stmts, body.tail, arm_flat_cleanup, arm_eph_cleanup)
-  if !g.block_term {
-    let arm_depth = pe.rc_scopes.length() - 1
-    let arm_moved : Array[(Int, Int)] = []
-    let arm_res : Option[QbeVal] = match body.tail {
-      Some(te) if stk_dst.length() > 0 => { qbe_match_emit_pod_tail(pe, te, ty, stk_dst, stk_bytes); None }
-      Some(te) =>
-        if dest.length() > 0 {
-          Some(pir_emit_expr_moving(pe, te, arm_depth, arm_moved))
-        } else {
-          let t : Array[(String, Ty)] = []
-          let _ = pir_emit_expr_borrowed(pe, te, t)
-          pir_drop_temps(pe, t)
-          None
-        }
-      None => None
-    }
-    pir_tl_trunc(g, tl_mark)
-    pir_end_block_borrows(pe, tail_flat_opt, arm_flat_cleanup, arm_eph_cleanup, true)
-    pir_pop_rc_scope_skip(pe, arm_moved)
-    if dest.length() > 0 && stk_dst.length() == 0 {
-      if use_phi {
-        let r = match arm_res { Some(v) => qbe_coerce_val(g, v, ty); None => qbe_zero_reg(ty) }
-        if !g.block_term { phi_preds.push(g.cur_lbl); phi_regs.push(r) }
-      } else {
-        match arm_res {
-          Some(v) =>
-            if g.boxed_mut_vars.contains(dest) {
-              pir_store_boxed_cell(pe, dest, ty, qbe_coerce_val(g, v, ty))
-            } else {
-              pir_store_slot(g, pir_get_slot(pe, dest, ty), ty, qbe_coerce_val(g, v, ty))
-            }
-          None => ()
-        }
-      }
-    }
-    if !g.block_term {
-      qbe_emit_term2(g, "jmp ", l_end)
-      return true
-    }
-  } else {
-    pir_tl_trunc(g, tl_mark)
-    pir_end_block_borrows(pe, tail_flat_opt, arm_flat_cleanup, arm_eph_cleanup, false)
-    pir_pop_rc_scope_skip(pe, [])
+  // Pattern binding has already opened this block's RC scope.
+  let v = pir_emit_block(pe, body, if use_phi { "" } else { dest }, ty, dest.length() > 0,
+    pod_stk=stk_dst, pod_bytes=stk_bytes, push_scope=false, defer_rc_inc=defer_rc_inc)
+  if g.block_term { return false }
+  if use_phi {
+    let r = match v { Some(v0) => qbe_coerce_val(g, v0, ty); None => qbe_zero_reg(ty) }
+    if g.block_term { return false }
+    phi_preds.push(g.cur_lbl)
+    phi_regs.push(r)
   }
-  false
+  qbe_emit_term2(g, "jmp ", l_end)
+  true
 }
 
 ///|
@@ -5050,11 +5005,14 @@ fn pir_match_finish_join(
   phi_preds : Array[String],
   phi_regs : Array[String],
   stk_dst~ : String = "",
+  defer_rc_inc~ : Bool = false,
 ) -> Unit {
   let g = pe.g
   if any_fell {
     qbe_emit_lbl(g, l_end)
     let phi_reg = if use_phi { pir_emit_multi_phi(g, ty, phi_preds, phi_regs) } else { "" }
+    // The selected payload may still be owned solely by __mscrut.
+    if defer_rc_inc && phi_reg.length() > 0 { qbe_rc_inc(g, phi_reg, ty) }
     pir_pop_rc_scope_skip(pe, [])
     if stk_dst.length() > 0 { if !qbe_is_mut_pod_var(pe, dest) { pir_bind_var(pe, dest, ty, stk_dst) } } else {
       pir_finish_match_dest(pe, dest, ty, immut_dest, use_phi, phi_reg)
@@ -5562,8 +5520,21 @@ fn pir_borrowable_let_anchor(pe : PirEmit, e : LExpr) -> Option[String] {
       }
     LField(obj, fname, sty, _) => {
       match obj {
-        LVar(vn, _) =>
-          if pe.flat_elem_ptrs.contains(vn) || pe.flat_field_vals.contains(vn + "." + fname) { return None }
+        LVar(vn, _) => {
+          if pe.flat_field_vals.get(vn + "." + fname) is Some(reg) {
+            // Only a retained snapshot survives a write to the array.
+            let anchor = "__ff_" + vn + "_" + fname
+            let mut d = pe.rc_scopes.length()
+            while d > 0 {
+              d = d - 1
+              for rv in pe.rc_scopes[d] {
+                if !rv.is_slot && rv.reg_or_slot == reg && rv.name == anchor { return Some(anchor) }
+              }
+            }
+            return None
+          }
+          if pe.flat_elem_ptrs.contains(vn) { return None }
+        }
         _ => ()
       }
       match pir_packed_val_info(g, sty) {
@@ -6148,6 +6119,52 @@ fn pir_emit_stmts_seq(
 }
 
 ///|
+// Only projections from live roots can reach the join without a temporary.
+// A boxed RC read itself pins a temporary, even when used as a receiver.
+fn pir_expr_can_defer_rc_inc(pe : PirEmit, e : LExpr, ty : Ty, pat : LPat, root~ : Bool = false) -> Bool {
+  let g = pe.g
+  let ety = l_expr_ty(e)
+  if !root && (pe.pin_mut_fields || !pir_needs_rc(g, ty) || qbe_ty_has_untyped_option(ty) ||
+    qbe_ty_has_untyped_result(ty) || !pir_needs_rc(g, ety) || qbe_ty_has_untyped_option(ety) ||
+    qbe_ty_has_untyped_result(ety) || qbe_needs_untyped_val_norm(g, ety, ty)) { return false }
+  match e {
+    LVar(n, _) => {
+      if pe.str_spans.contains(n) || pe.flat_elem_ptrs.contains(n) || g.boxed_mut_vars.contains(n) { return false }
+      match pe.ssa_vals.get(n) {
+        Some(r) => r != "0" && !g.immortal_regs.contains(r)
+        None => pe.slots.contains(n) || pir_pat_binds_var(pat, n)
+      }
+    }
+    LField(obj, _, st, _) | LTupleGet(obj, _, st) => {
+      if pir_packed_val_info(g, st) is Some(_) { return false }
+      if obj is LVar(n, _) {
+        if pe.str_spans.contains(n) { return false }
+        let key = match e { LField(_, f, _, _) => f; LTupleGet(_, i, _) => i.to_string(); _ => "" }
+        if pe.flat_field_vals.get(n + "." + key) is Some(r) { return r != "0" && !g.immortal_regs.contains(r) }
+      }
+      pir_expr_can_defer_rc_inc(pe, obj, st, pat, root=true)
+    }
+    _ => false
+  }
+}
+
+///|
+fn pir_blk_can_defer_rc_inc(pe : PirEmit, b : LBlock, ty : Ty, pat~ : LPat = LPWild, depth~ : Int = 0) -> Bool {
+  // Bound rescans and leave deep integer chains to switch lowering.
+  if depth > 4 { return false }
+  let g = pe.g
+  if b.stmts.length() == 0 { return match b.tail { Some(e) => pir_expr_can_defer_rc_inc(pe, e, ty, pat); None => false } }
+  if b.stmts.length() != 1 || !pir_needs_rc(g, ty) || qbe_ty_has_untyped_option(ty) || qbe_ty_has_untyped_result(ty) { return false }
+  match (b.stmts[0], b.tail) {
+    (LSIf(_, tb, eb, d, t), Some(LVar(n, _))) =>
+      d == n && !pe.mut_vars.contains(d) && !g.boxed_mut_vars.contains(d) &&
+      qbe_match_pod_stk_slot(pe, d, t, false).1 == 0 && !qbe_needs_untyped_val_norm(g, t, ty) &&
+      pir_blk_can_defer_rc_inc(pe, tb, t, pat=pat, depth=depth + 1) && pir_blk_can_defer_rc_inc(pe, eb, t, pat=pat, depth=depth + 1)
+    _ => false
+  }
+}
+
+///|
 fn pir_emit_block(
   pe : PirEmit,
   blk : LBlock,
@@ -6155,12 +6172,13 @@ fn pir_emit_block(
   dest_ty : Ty,
   want_owned : Bool,
   stack_enum_obj~ : String = "", pod_stk~ : String = "", pod_bytes~ : Int = 0,
+  push_scope~ : Bool = true, defer_rc_inc~ : Bool = false,
 ) -> Option[QbeVal] {
   let g = pe.g
   pir_clear_oob_cache(pe)
-  pir_push_rc_scope(pe)
+  if push_scope { pir_push_rc_scope(pe) }
   let stack_pod_enum = stack_enum_obj.length() > 0
-  let tail_is_stack_if = stack_pod_enum && blk.stmts.length() > 0 &&
+  let tail_is_shared_if = (stack_pod_enum || defer_rc_inc) && blk.stmts.length() > 0 &&
     (match (blk.tail, blk.stmts[blk.stmts.length() - 1]) {
       (Some(LVar(vn, _)), LSIf(_, _, _, d2, _)) => d2 == vn
       _ => false
@@ -6168,9 +6186,9 @@ fn pir_emit_block(
   let flat_cleanup : Array[String] = []
   let eph_cleanup : Array[String] = []
   let tl_mark = g.tl_regs.length()
-  let tail_flat_opt = pir_emit_stmts_seq(pe, blk.stmts, blk.tail, flat_cleanup, eph_cleanup, emit_limit=if tail_is_stack_if { blk.stmts.length() - 1 } else { -1 })
-  if tail_is_stack_if {
-    if !g.block_term { pir_emit_stmt(pe, blk.stmts[blk.stmts.length() - 1], stack_enum_obj=stack_enum_obj) }
+  let tail_flat_opt = pir_emit_stmts_seq(pe, blk.stmts, blk.tail, flat_cleanup, eph_cleanup, emit_limit=if tail_is_shared_if { blk.stmts.length() - 1 } else { -1 })
+  if tail_is_shared_if {
+    if !g.block_term { pir_emit_stmt(pe, blk.stmts[blk.stmts.length() - 1], stack_enum_obj=stack_enum_obj, defer_rc_inc=defer_rc_inc) }
     pir_tl_trunc(g, tl_mark)
   }
   if g.block_term {
@@ -6184,8 +6202,8 @@ fn pir_emit_block(
   let moved : Array[(Int, Int)] = []
   let res_opt : Option[QbeVal] = match blk.tail {
     Some(e) =>
-      if pod_stk.length() > 0 { qbe_emit_pod_slot_store(pe, pod_stk, pod_bytes, dest_ty, e); None } else if want_owned {
-        if stack_pod_enum && !tail_is_stack_if {
+      if pod_stk.length() > 0 { qbe_emit_pod_slot_store(pe, pod_stk, pod_bytes, dest_ty, e); None } else if want_owned && !defer_rc_inc {
+        if stack_pod_enum && !tail_is_shared_if {
           let so = if stack_enum_obj == "*" { "" } else { stack_enum_obj }
           Some(pir_emit_stack_agg_val(pe, e, false, [], shared_obj=so, in_branch=true))
         } else {
@@ -6193,9 +6211,9 @@ fn pir_emit_block(
         }
       } else {
         let t : Array[(String, Ty)] = []
-        let _ = pir_emit_expr_borrowed(pe, e, t)
+        let v = pir_emit_expr_borrowed(pe, e, t)
         pir_drop_temps(pe, t)
-        None
+        if defer_rc_inc { Some(v) } else { None }
       }
     None => None
   }
@@ -6220,7 +6238,7 @@ fn pir_emit_block(
 }
 
 ///|
-fn pir_emit_stmt(pe : PirEmit, s : LStmt, stack_enum_obj~ : String = "", mv~ : Option[(Int, Array[(Int, Int)], Int)] = None) -> Unit {
+fn pir_emit_stmt(pe : PirEmit, s : LStmt, stack_enum_obj~ : String = "", defer_rc_inc~ : Bool = false, mv~ : Option[(Int, Array[(Int, Int)], Int)] = None) -> Unit {
   let g = pe.g
   if g.block_term { return }
   match s {
@@ -6725,10 +6743,13 @@ fn pir_emit_stmt(pe : PirEmit, s : LStmt, stack_enum_obj~ : String = "", mv~ : O
         qbe_ty_is_stack_sum(g, ty) &&
         pir_can_stack_alloc_agg(g, LVar("", ty), pod_only=true, blk_opt=Some(tb), mut_vars_opt=Some(pe.mut_vars)) &&
         pir_can_stack_alloc_agg(g, LVar("", ty), pod_only=true, blk_opt=Some(eb), mut_vars_opt=Some(pe.mut_vars))
-      if !stack_pod_enum && !has_pod && pir_try_emit_int_switch_with_alias(pe, cond, tb, eb, dest, ty, "", "") {
+      if !defer_rc_inc && !stack_pod_enum && !has_pod && pir_try_emit_int_switch_with_alias(pe, cond, tb, eb, dest, ty, "", "") {
         pir_clear_oob_cache(pe)
         return
       }
+      let can_defer = !defer_rc_inc && use_phi && !stack_pod_enum && pir_needs_rc(g, ty) &&
+        pir_blk_can_defer_rc_inc(pe, tb, ty) && pir_blk_can_defer_rc_inc(pe, eb, ty)
+      let child_defer = defer_rc_inc || can_defer
       if dest.length() > 0 && !use_phi && !has_pod {
         pir_ensure_dest_slot(pe, dest, ty)
       }
@@ -6738,58 +6759,36 @@ fn pir_emit_stmt(pe : PirEmit, s : LStmt, stack_enum_obj~ : String = "", mv~ : O
       let l_end = qbe_lbl(g, "pir_endif")
       pir_emit_cond_branch(pe, cond, l_then, l_else)
       qbe_emit_lbl(g, l_then)
-      let tv_opt = pir_emit_block(pe, tb, if use_phi || has_pod { "" } else { dest }, ty, dest.length() > 0, stack_enum_obj=cur_stack_obj, pod_stk=if_stk, pod_bytes=if_bytes)
+      let tv_opt = pir_emit_block(pe, tb, if use_phi || has_pod { "" } else { dest }, ty, dest.length() > 0, stack_enum_obj=cur_stack_obj, pod_stk=if_stk, pod_bytes=if_bytes, defer_rc_inc=child_defer)
       let then_fell = !g.block_term
       let then_pred = g.cur_lbl
       let then_reg = if use_phi && then_fell {
-        match tv_opt {
-          Some(v) => qbe_coerce_val(g, v, ty)
-          None => qbe_zero_reg(ty)
-        }
-      } else {
-        ""
-      }
-      if then_fell {
-        qbe_emit_term2(g, "jmp ", l_end)
-      }
+        match tv_opt { Some(v) => qbe_coerce_val(g, v, ty); None => qbe_zero_reg(ty) }
+      } else { "" }
+      if then_fell { qbe_emit_term2(g, "jmp ", l_end) }
       qbe_emit_lbl(g, l_else)
-      let ev_opt = pir_emit_block(pe, eb, if use_phi || has_pod { "" } else { dest }, ty, dest.length() > 0, stack_enum_obj=cur_stack_obj, pod_stk=if_stk, pod_bytes=if_bytes)
+      let ev_opt = pir_emit_block(pe, eb, if use_phi || has_pod { "" } else { dest }, ty, dest.length() > 0, stack_enum_obj=cur_stack_obj, pod_stk=if_stk, pod_bytes=if_bytes, defer_rc_inc=child_defer)
       let else_fell = !g.block_term
       let else_pred = g.cur_lbl
       let else_reg = if use_phi && else_fell {
-        match ev_opt {
-          Some(v) => qbe_coerce_val(g, v, ty)
-          None => qbe_zero_reg(ty)
-        }
-      } else {
-        ""
-      }
-      if else_fell {
-        qbe_emit_term2(g, "jmp ", l_end)
-      }
+        match ev_opt { Some(v) => qbe_coerce_val(g, v, ty); None => qbe_zero_reg(ty) }
+      } else { "" }
+      if else_fell { qbe_emit_term2(g, "jmp ", l_end) }
       if then_fell || else_fell {
         qbe_emit_lbl(g, l_end)
         if has_pod { if !qbe_is_mut_pod_var(pe, dest) { pir_bind_var(pe, dest, ty, if_stk) } } else if use_phi {
-          if then_fell && else_fell {
-            let p = if stack_pod_enum && cur_stack_obj != "*" && then_reg == cur_stack_obj && else_reg == cur_stack_obj {
-              cur_stack_obj
-            } else {
-              let t = qbe_tmp(g)
-              pir_emit_phi(g, t, qbe_abi_ty(ty), then_pred, then_reg, else_pred, else_reg)
-              t
-            }
-            if stack_pod_enum { g.immortal_regs.set(p, true) }
-            pir_bind_var(pe, dest, ty, p)
-            if !stack_pod_enum { pir_register_rc_local(pe, dest, ty, p) }
-          } else if then_fell {
-            if stack_pod_enum { g.immortal_regs.set(then_reg, true) }
-            pir_bind_var(pe, dest, ty, then_reg)
-            if !stack_pod_enum { pir_register_rc_local(pe, dest, ty, then_reg) }
+          let p = if !then_fell { else_reg } else if !else_fell { then_reg } else if
+            stack_pod_enum && cur_stack_obj != "*" && then_reg == cur_stack_obj && else_reg == cur_stack_obj {
+            cur_stack_obj
           } else {
-            if stack_pod_enum { g.immortal_regs.set(else_reg, true) }
-            pir_bind_var(pe, dest, ty, else_reg)
-            if !stack_pod_enum { pir_register_rc_local(pe, dest, ty, else_reg) }
+            let t = qbe_tmp(g)
+            pir_emit_phi(g, t, qbe_abi_ty(ty), then_pred, then_reg, else_pred, else_reg)
+            t
           }
+          if stack_pod_enum { g.immortal_regs.set(p, true) }
+          if can_defer { qbe_rc_inc(g, p, ty) }
+          pir_bind_var(pe, dest, ty, p)
+          if !stack_pod_enum && !defer_rc_inc { pir_register_rc_local(pe, dest, ty, p) }
         } else if dest.length() > 0 {
           pir_register_rc_local(pe, dest, ty, "")
         }
@@ -6821,6 +6820,19 @@ fn pir_emit_stmt(pe : PirEmit, s : LStmt, stack_enum_obj~ : String = "", mv~ : O
       // Synthetic wrapper scope holds any temporary RC scrutinee so early
       // `return`/`break`/`continue` inside any arm drops it automatically.
       let (sreg, match_anchor, pin_match_anchor, match_anchor_was_pinned) = pir_match_enter_scrutinee(pe, scrut, sty, arms, dest)
+      let mut defer_match_inc = use_phi && arms.length() >= 2 && pir_needs_rc(g, ty)
+      if defer_match_inc {
+        let msty = subst_ty(sty, g.cur_type_subst)
+        for arm in arms {
+          // Inline fields are copied into arm-local boxes that die before the join.
+          let binds : Array[String] = []
+          qbe_pat_inline_pod_vars(g, arm.pat, msty, binds)
+          if binds.length() > 0 { defer_match_inc = false; break }
+          pir_collect_pat_vars(arm.pat, binds)
+          for n in binds { if match_anchor.length() == 0 || pe.mut_vars.contains(n) { defer_match_inc = false; break } }
+          if !defer_match_inc || !pir_blk_can_defer_rc_inc(pe, arm.body, ty, pat=arm.pat) { defer_match_inc = false; break }
+        }
+      }
       let l_end = qbe_lbl(g, "pir_mend")
       let phi_preds : Array[String] = []
       let phi_regs : Array[String] = []
@@ -6833,7 +6845,7 @@ fn pir_emit_stmt(pe : PirEmit, s : LStmt, stack_enum_obj~ : String = "", mv~ : O
         pir_emit_pat_test(pe, arms[i].pat, sreg, sty, next_lbl, arm_binds)
         let borrowed_names = pir_match_bind_arm_vars(pe, arm_binds, match_anchor, [])
         let none_mark = pir_none_arm_mark(g, arms[i].pat, sty, sreg)
-        if pir_match_emit_arm_body(pe, arms[i].body, dest, ty, use_phi, l_end, phi_preds, phi_regs, stk_dst=stk_dst, stk_bytes=stk_bytes) {
+        if pir_match_emit_arm_body(pe, arms[i].body, dest, ty, use_phi, l_end, phi_preds, phi_regs, stk_dst=stk_dst, stk_bytes=stk_bytes, defer_rc_inc=defer_match_inc) {
           any_fell = true
         }
         if none_mark { g.immortal_regs.remove(sreg) }
@@ -6849,7 +6861,7 @@ fn pir_emit_stmt(pe : PirEmit, s : LStmt, stack_enum_obj~ : String = "", mv~ : O
       if pin_match_anchor && !match_anchor_was_pinned {
         pe.pinned_borrow_anchors.remove(match_anchor)
       }
-      pir_match_finish_join(pe, any_fell, l_end, dest, ty, immut_dest, use_phi, phi_preds, phi_regs, stk_dst=stk_dst)
+      pir_match_finish_join(pe, any_fell, l_end, dest, ty, immut_dest, use_phi, phi_preds, phi_regs, stk_dst=stk_dst, defer_rc_inc=defer_match_inc)
     }
     LSLoop(body) => pir_emit_loop_stmt(pe, body, [], 0)
     LSBreak =>
