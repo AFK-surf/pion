@@ -1,0 +1,62 @@
+name: Prune Actions caches
+
+on:
+  schedule:
+    - cron: '37 5 * * *'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: List candidates without deleting caches
+        type: boolean
+        required: true
+        default: true
+      max_deletes:
+        description: Maximum cache IDs to delete (1 to 40)
+        type: number
+        required: true
+        default: 40
+
+permissions:
+  contents: read
+  actions: write
+
+concurrency:
+  group: cache-prune-main
+  cancel-in-progress: false
+
+jobs:
+  prune:
+    if: github.repository == 'AFK-surf/pion' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Record job start
+        run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Test cache protections offline
+        run: python3 -B scripts/test-ci-prune-caches.py
+
+      - name: Plan or prune superseded caches
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DRY_RUN: ${{ github.event.inputs.dry_run }}
+          LIMIT: ${{ github.event.inputs.max_deletes }}
+        run: |
+          mode=--dry-run
+          if [[ "$GITHUB_EVENT_NAME" == schedule || "$DRY_RUN" == false ]]; then
+            mode=--apply
+          fi
+          python3 scripts/ci-prune-caches.py "$mode" --max-deletes "${LIMIT:-40}"
+
+      - name: Check 60s duration target
+        if: always()
+        run: |
+          ELAPSED=$(( $(date +%s) - JOB_START_EPOCH ))
+          echo "Job prune duration: ${ELAPSED}s"
+          if [ "$ELAPSED" -gt 60 ]; then
+            echo "::warning title=CI duration > 60s::prune took ${ELAPSED}s (target <= 60s, hard timeout 180s)"
+          fi

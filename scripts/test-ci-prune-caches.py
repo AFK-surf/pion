@@ -1,0 +1,230 @@
+#!/usr/bin/env python3
+"""Offline tests. Optionally pass --replay cache.csv for a captured inventory."""
+import argparse
+import contextlib
+import csv
+import importlib.util
+import io
+import json
+from pathlib import Path
+import unittest
+from unittest.mock import patch
+
+spec = importlib.util.spec_from_file_location("prune", Path(__file__).with_name("ci-prune-caches.py"))
+p = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(p)
+NOW = p.timestamp("2026-12-21T04:08:00Z")
+CUTOFF = NOW - p.dt.timedelta(hours=72)
+OLD = "2026-12-01T00:00:00Z"
+NEW = "2026-12-20T00:00:00Z"
+LEGACY = "pion-site-tc-linux-x64-"
+HEAD = "1" * 40
+
+
+def entry(i, key, **updates):
+    return dict(dict(id=i, key=key, version="a" * 64, ref=p.MAIN, size_in_bytes=100,
+                     created_at=OLD, last_accessed_at=OLD), **updates)
+
+
+def listing(rows, field="actions_caches"):
+    return [{"total_count": len(rows), field: rows[i:i + 100]}
+            for i in range(0, max(len(rows), 1), 100)]
+
+
+class Fake:
+    def __init__(self, rows):
+        self.rows = rows
+        self.deleted = []
+        self.runs = []
+        self.head = HEAD
+        self.reads = 0
+        self.update = lambda: None
+
+    def __call__(self, path, delete=False):
+        if delete:
+            ident = int(path.split("/")[-1])
+            assert path == f"actions/caches/{ident}"
+            self.deleted.append(ident)
+            del self.rows[ident]
+        elif path.startswith("actions/caches?"):
+            self.reads += 1
+            self.update()
+            return listing([row.copy() for row in self.rows.values()])
+        elif path == "git/ref/heads/main":
+            return [dict(ref=p.MAIN, object=dict(sha=self.head))]
+        else:
+            assert path.startswith("actions/runs?")
+            return listing([r for r in self.runs if path.endswith("=" + r["status"])], "workflow_runs")
+
+
+class Protection(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.keys = p.production_keys()
+
+    def setUp(self):
+        zig, fixed, site = self.keys
+        keys = [prefix + "full-" + "f" * 16 for prefix in zig] + fixed
+        self.rows = {i: entry(i, k) for i, k in enumerate(keys, 1)}
+        self.rows[7] = entry(7, LEGACY + "1" * 64)
+        self.fake = Fake(self.rows)
+        self.args = argparse.Namespace(apply=True, snapshot_json=None, min_age_hours=72, max_deletes=40)
+
+    def execute(self):
+        with patch.object(p, "api", self.fake), patch.dict(p.os.environ, JOB_START_EPOCH=str(int(p.time.time()))), \
+                contextlib.redirect_stdout(io.StringIO()):
+            p.execute(self.args, HEAD, self.keys, NOW)
+
+    def test_missing_or_partial(self):
+        for i in range(1, 7):
+            row = self.rows.pop(i)
+            with self.assertRaises(ValueError):
+                self.execute()
+            self.rows[i] = row
+        self.rows[1]["key"] = self.rows[1]["key"].replace("-full-", "-part-")
+        with self.assertRaises(ValueError):
+            self.execute()
+        self.assertFalse(self.fake.deleted)
+
+    def test_pages(self):
+        rows = [entry(i, "unknown") for i in range(1, 103)]
+        data = listing(rows)
+        self.assertEqual(len(p.pages(data, "actions_caches")), 102)
+        for bad in ([], data[:1], data + data, [data[0], dict(data[1], total_count=101)],
+                    listing(rows + rows[:1]), listing([entry(True, "bad")])):
+            with self.assertRaises(ValueError):
+                p.pages(bad, "actions_caches")
+
+    def test_protection(self):
+        for i, key in enumerate(("new-tool", "msys2-clangarm64-v2-clang", p.SITE + "X",
+                                 p.ZIG + "x64-prep-v5-unknown", LEGACY + "e" * 65,
+                                 "msys2-pkgs-upd:false-malformed", "wasm-plugin-wasmi-new"), 8):
+            self.rows[i] = entry(i, key)
+        for i, change in enumerate((dict(ref="refs/pull/1/merge"), dict(created_at=NEW),
+                                    dict(last_accessed_at=NEW)), 20):
+            self.rows[i] = entry(i, LEGACY + str(i) * 32, **change)
+        self.execute()
+        self.assertEqual(self.fake.deleted, [7])
+
+    def test_generations(self):
+        prefix = p.ZIG + "x64-prep-v5-"
+        for i in range(8, 12):
+            key = prefix + f"{i:064x}" + "-full-" + "1" * 16
+            self.rows[i] = entry(i, key, created_at=f"2026-12-{i:02d}T00:00:00Z")
+            self.rows[i + 10] = entry(i + 10, p.SITE + f"{i:064x}")
+        self.rows[22] = entry(22, self.keys[2])
+        self.rows[23] = entry(23, prefix + "b" * 64 + "-part-" + "1" * 16)
+        self.rows[24] = entry(24, prefix + "c" * 64 + "-" + "1" * 16,
+                              created_at="2026-12-12T00:00:00Z")
+        self.rows[25] = entry(25, self.rows[8]["key"], version="b" * 64)
+        candidates, keep = p.plan(self.rows, self.keys, CUTOFF)
+        self.assertEqual(candidates[0], 7)
+        self.assertEqual(set(candidates), {7, 8, 9, 18, 19, 20})
+        self.assertTrue({1, 10, 11, 21, 22, 23, 24, 25} <= keep.keys())
+
+    def test_concurrent_change(self):
+        for read in (2, 3):
+            for change in (dict(last_accessed_at=NEW), dict(ref="refs/heads/other"),
+                           dict(version="b" * 64), dict(key=LEGACY + "2" * 64)):
+                self.rows[7] = entry(7, LEGACY + "1" * 64)
+                self.fake.reads = 0
+                self.fake.update = lambda: self.rows[7].update(change) if self.fake.reads == read else None
+                self.execute()
+                self.assertFalse(self.fake.deleted)
+
+    def test_busy_or_changed_head(self):
+        with patch.dict(p.os.environ, GITHUB_RUN_ID="12"):
+            for state in ("queued", "in_progress"):
+                self.fake.runs = [dict(id=13, status=state)]
+                self.execute()
+                self.assertFalse(self.fake.deleted)
+            self.fake.runs = [dict(id=12, status="in_progress")]
+            self.fake.head = "2" * 40
+            with self.assertRaises(ValueError):
+                self.execute()
+            self.assertFalse(self.fake.deleted)
+            self.fake.head = HEAD
+            self.execute()
+            self.assertEqual(self.fake.deleted, [7])
+
+    def test_move_before_delete(self):
+        def move():
+            if self.fake.reads == 3:
+                self.fake.head = "3" * 40
+        self.fake.update = move
+        with self.assertRaises(ValueError):
+            self.execute()
+        self.assertFalse(self.fake.deleted)
+
+    def test_offline(self):
+        with patch.object(p, "api", side_effect=AssertionError), contextlib.redirect_stdout(io.StringIO()):
+            with patch.object(Path, "read_text", return_value=json.dumps(listing(list(self.rows.values())))):
+                p.main(["--snapshot-json", "offline.json"])
+
+    def test_api_failure(self):
+        def fail():
+            if self.fake.reads == 2:
+                raise OSError("unavailable")
+        self.fake.update = fail
+        with self.assertRaises(OSError):
+            self.execute()
+        self.assertFalse(self.fake.deleted)
+
+    def test_postcondition(self):
+        def lose():
+            if self.fake.deleted:
+                self.rows.pop(1)
+        self.fake.update = lose
+        with self.assertRaises(ValueError):
+            self.execute()
+
+    def test_default_and_cap(self):
+        with patch.object(p, "api", self.fake), patch.object(p, "git", return_value=HEAD.encode()), \
+                patch.object(p, "production_keys", return_value=self.keys), contextlib.redirect_stdout(io.StringIO()):
+            p.main([])
+            p.main(["--dry-run"])
+            for args in (["--apply", "--snapshot-json", "unused"], ["--min-age-hours", "1"],
+                         ["--max-deletes", "0"], ["--max-deletes", "41"]):
+                with self.assertRaises(ValueError):
+                    p.main(args)
+        self.assertFalse(self.fake.deleted)
+        for i in range(8, 60):
+            self.rows[i] = entry(i, LEGACY + f"{i:064x}")
+        self.execute()
+        self.assertEqual(self.fake.deleted, list(range(7, 47)))
+
+
+def replay(path):
+    with path.open() as stream:
+        data = [dict(id=int(r["id"]), key=r["key"], ref=r["ref"], version=r["version"],
+                     size_in_bytes=int(r["bytes"]), created_at=r["created"], last_accessed_at=r["accessed"])
+                for r in csv.DictReader(stream)]
+    rows = p.pages(listing(data), "actions_caches")
+    keys = p.production_keys()
+    candidates, keep = p.plan(rows, keys, CUTOFF)
+    for i in candidates:
+        row = rows[i]
+        assert row["ref"] == p.MAIN
+        assert max(p.timestamp(row[k]) for k in ("created_at", "last_accessed_at")) < CUTOFF
+        assert not row["key"].startswith(tuple(keys[0] + keys[1] + [keys[2]]))
+    for prefix in [p.ZIG + lane + "-v5-" for lane in p.LANES] + [p.SITE]:
+        matching = [r for r in data if r["ref"] == p.MAIN and r["key"].startswith(prefix)]
+        matching.sort(key=lambda r: (r["created_at"], r["id"]), reverse=True)
+        complete = [r for r in matching if prefix == p.SITE or "-full-" in r["key"]]
+        if matching:
+            assert matching[0]["id"] in keep
+        assert all(r["id"] in keep for r in complete[:2])
+    print("total", len(rows), "protected", len(keep))
+    for label, ids in (("eligible", candidates), ("batch", candidates[:40])):
+        print(label, len(ids), "bytes", sum(rows[i]["size_in_bytes"] for i in ids))
+    print(json.dumps(candidates))
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--replay", type=Path)
+    args = parser.parse_args()
+    if args.replay:
+        replay(args.replay)
+    else:
+        unittest.main(argv=[__file__], verbosity=2)
