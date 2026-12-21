@@ -76,7 +76,21 @@ def classify(job, medians):
         return True, "platform failure: " + ", ".join(failed)
     duration = seconds(job)
     cut_steps = [s for s in steps if s["conclusion"] in ("cancelled", "timed_out")]
-    if failed or result not in ("cancelled", "timed_out") or not cut_steps or duration < 175:
+    if failed or result not in ("cancelled", "timed_out") or duration < 175:
+        return False, "no qualifying timeout (%gs)" % duration
+    if not cut_steps:
+        last = steps[-1]
+        if last["name"] == "Complete job" and last["conclusion"] == "success":
+            try:
+                last_dur = seconds(last)
+                before_end = seconds({"started_at": job["started_at"], "completed_at": last["completed_at"]})
+                stall = seconds({"started_at": last["completed_at"], "completed_at": job["completed_at"]})
+            except (KeyError, AttributeError, TypeError, ValueError):
+                return False, "missing or invalid step timestamps"
+            if last_dur < 0 or before_end < 0 or stall < 0:
+                return False, "negative step duration"
+            if stall >= 60:
+                return True, "runner lost after Complete job (%gs stall of %gs)" % (stall, duration)
         return False, "no qualifying timeout (%gs)" % duration
     median = medians.get(job["name"])
     # Only credit completed platform work before the first cut, never cleanup.
@@ -410,6 +424,50 @@ def self_test():
         if actual != expected or (expected and "platform-starved:" not in why):
             sys.exit("[FAIL] %s: %s" % (name, why))
 
+    # Run 50841217143: the runner disappeared after reporting success.
+    def completed(finish=120, duration=714, result="cancelled"):
+        last = dict(step("Complete job", "success"), **timed(finish))
+        last["started_at"] = timed(finish - 1)["completed_at"]
+        return job(step("E2E", "success"), step("Cleanup", "skipped"), last,
+                   result=result, duration=duration)
+
+    no_end = completed()
+    del no_end["steps"][-1]["completed_at"]
+    no_start = completed()
+    del no_start["steps"][-1]["started_at"]
+    backwards = completed()
+    backwards["steps"][-1]["started_at"] = timed(121)["completed_at"]
+    early = completed()
+    early["started_at"] = timed(121)["completed_at"]
+    extra = completed()
+    extra["steps"].append(step("Cleanup", "success"))
+    skipped = completed()
+    skipped["steps"][-1]["conclusion"] = "skipped"
+    failed_test = completed()
+    failed_test["steps"][0] = step("E2E")
+    post_complete = [
+        ("cancel after completion", completed(), True),
+        ("timeout after completion", completed(result="timed_out"), True),
+        ("60s stall", completed(120, 180), True),
+        ("59s stall", completed(121, 180), False),
+        ("short job despite stall", completed(114, 174), False),
+        ("missing completion end", no_end, False),
+        ("missing completion start", no_start, False),
+        ("negative completion duration", backwards, False),
+        ("negative stall", completed(715), False),
+        ("completion before job start", early, False),
+        ("step after completion", extra, False),
+        ("skipped completion", skipped, False),
+        ("failed test before completion", failed_test, False),
+    ]
+    for name, lane, expected in post_complete:
+        actual, why = decide(["run"], [lane], {})
+        if actual != expected or (expected and "runner lost after Complete job" not in why):
+            sys.exit("[FAIL] %s: %s" % (name, why))
+    actual, why = decide(["run", "retry"], [completed()], {})
+    if actual or "once per head" not in why:
+        sys.exit("[FAIL] repeated stall: " + why)
+
     # --upstream-fix: a queue run failed on a job the base branch fixed later.
     fix = "d" * 40
     win = "Windows ARM64 (native bootstrap)"
@@ -480,7 +538,8 @@ def self_test():
     _, why = decide_upstream_fix(fix, evidence(head_runs=head_runs("skipped")))
     if win not in why or "ci:windows" not in why:
         sys.exit("[FAIL] missing job named: " + why)
-    print("[PASS] ci-requeue-check: %d cases" % (len(cases) + len(starvation) + 1 + len(upstream) + 1))
+    print("[PASS] ci-requeue-check: %d cases" % (len(cases) + len(starvation) + 1 +
+                                                len(post_complete) + 1 + len(upstream) + 1))
 
 
 def main():
