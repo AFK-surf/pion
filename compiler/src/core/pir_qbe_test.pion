@@ -7570,3 +7570,411 @@ test "manual array swap, 2-arg flat pair compare, and same-array flat shift sema
   assert_eq(xs[0].id, 20L)
   assert_eq(xs[1].id, 10L)
 }
+
+///|
+struct PirP9Counter {
+  mut n : Int
+}
+
+///|
+fn pir_p9_bump(c : PirP9Counter) -> Int {
+  c.n = c.n + 1
+  c.n
+}
+
+///|
+fn pir_p9_ro_score(x : PirFlatRcItem) -> Int {
+  x.id.to_int() + x.tag.length()
+}
+
+///|
+fn pir_p9_take_byte(b : Bytes) -> Int {
+  let imm = b.take_imm()
+  imm.length()
+}
+
+///|
+test "pir zero-rc array shift, read-only citem loop hoist, early-return & nested bce codegen" {
+  let src =
+    #|val struct Item {
+    #|  id : Int64
+    #|  tag : String
+    #|}
+    #|struct Counter {
+    #|  mut n : Int
+    #|}
+    #|fn cmp_item(a : Item, b : Item) -> Int {
+    #|  if a.id < b.id { -1 } else if a.id > b.id { 1 } else { a.tag.length() - b.tag.length() }
+    #|}
+    #|fn ro_score(a : Item) -> Int {
+    #|  let mut k = 0
+    #|  let mut s = 0
+    #|  while k < 1 { s = s + a.id.to_int() + a.tag.length(); k = k + 1 }
+    #|  s
+    #|}
+    #|fn mut_arr_hop2(xs : Array[Item]) -> Int {
+    #|  let mut k = 0
+    #|  while k < 1 { xs.push(Item::{ id: 0L, tag: "" }); k = k + 1 }
+    #|  xs.length()
+    #|}
+    #|fn mut_arr_hop1(xs : Array[Item]) -> Int {
+    #|  let mut k = 0
+    #|  let mut r = 0
+    #|  while k < 1 { r = mut_arr_hop2(xs); k = k + 1 }
+    #|  r
+    #|}
+    #|fn mut_cmp(xs : Array[Item], a : Item, b : Item) -> Int {
+    #|  if a.id == 999L { xs.push(b) }
+    #|  cmp_item(a, b)
+    #|}
+    #|fn esc_cmp(a : Item, b : Item) -> Int {
+    #|  let tmp : Array[Item] = [b]
+    #|  cmp_item(a, tmp[0])
+    #|}
+    #|fn bump_ctr(c : Counter) -> Int {
+    #|  let mut k = 0
+    #|  while k < 1 { c.n = c.n + 1; k = k + 1 }
+    #|  c.n
+    #|}
+    #|fn take_b(b : Bytes) -> Int {
+    #|  let mut k = 0
+    #|  let mut r = 0
+    #|  while k < 1 { let imm = b.take_imm(); r = imm.length(); k = k + 1 }
+    #|  r
+    #|}
+    #|fn ro_b(b : Bytes) -> Int {
+    #|  let mut k = 0
+    #|  let mut r = 0
+    #|  while k < 1 { r = b.length(); k = k + 1 }
+    #|  r
+    #|}
+    #|pub fn ins_sort_flat(arr : Array[Item], l : Int, r : Int) -> Unit {
+    #|  let mut i = l + 1
+    #|  while i <= r {
+    #|    let key = arr[i]
+    #|    let mut j = i - 1
+    #|    while j >= l && cmp_item(arr[j], key) > 0 {
+    #|      arr[j + 1] = arr[j]
+    #|      j = j - 1
+    #|    }
+    #|    arr[j + 1] = key
+    #|    i = i + 1
+    #|  }
+    #|}
+    #|pub fn shift_up_flat(arr : Array[Item], l : Int, r : Int) -> Unit {
+    #|  let key = arr[l]
+    #|  let mut j = l + 1
+    #|  while j <= r && cmp_item(arr[j], key) < 0 {
+    #|    arr[j - 1] = arr[j]
+    #|    j = j + 1
+    #|  }
+    #|  arr[j - 1] = key
+    #|}
+    #|pub fn ins_sort_str(arr : Array[String], l : Int, r : Int) -> Unit {
+    #|  let mut i = l + 1
+    #|  while i <= r {
+    #|    let key = arr[i]
+    #|    let mut j = i - 1
+    #|    while j >= l && arr[j] > key {
+    #|      arr[j + 1] = arr[j]
+    #|      j = j - 1
+    #|    }
+    #|    arr[j + 1] = key
+    #|    i = i + 1
+    #|  }
+    #|}
+    #|pub fn ins_sort_fixed_str(arr : FixedArray[String], l : Int, r : Int) -> Unit {
+    #|  let mut i = l + 1
+    #|  while i <= r {
+    #|    let key = arr[i]
+    #|    let mut j = i - 1
+    #|    while j >= l && arr[j] > key {
+    #|      arr[j + 1] = arr[j]
+    #|      j = j - 1
+    #|    }
+    #|    arr[j + 1] = key
+    #|    i = i + 1
+    #|  }
+    #|}
+    #|pub fn shift_neg_mut_cond(arr : Array[Item], l : Int, r : Int) -> Unit {
+    #|  let key = arr[r]
+    #|  let mut j = r - 1
+    #|  while j >= l && mut_cmp(arr, arr[j], key) > 0 {
+    #|    arr[j + 1] = arr[j]
+    #|    j = j - 1
+    #|  }
+    #|  arr[j + 1] = key
+    #|}
+    #|pub fn shift_neg_esc_key(arr : Array[Item], l : Int, r : Int) -> Unit {
+    #|  let key = arr[r]
+    #|  let mut j = r - 1
+    #|  while j >= l && esc_cmp(arr[j], key) > 0 {
+    #|    arr[j + 1] = arr[j]
+    #|    j = j - 1
+    #|  }
+    #|  arr[j + 1] = key
+    #|}
+    #|pub fn shift_neg_live_key(arr : Array[Item], l : Int, r : Int) -> Int64 {
+    #|  let key = arr[r]
+    #|  let mut j = r - 1
+    #|  while j >= l && cmp_item(arr[j], key) > 0 {
+    #|    arr[j + 1] = arr[j]
+    #|    j = j - 1
+    #|  }
+    #|  arr[j + 1] = key
+    #|  key.id
+    #|}
+    #|pub fn early_ret_ro_bce(xs : Array[Item], tag : String) -> Int {
+    #|  let n = xs.length()
+    #|  if tag.length() == 0 { return 0 }
+    #|  let mut i = 0
+    #|  let mut acc = 0
+    #|  while i < n {
+    #|    acc = acc + ro_score(xs[i])
+    #|    i = i + 1
+    #|  }
+    #|  acc
+    #|}
+    #|pub fn nested_outer_len_bce(xs : Array[Item], reps : Int) -> Int {
+    #|  let vn = xs.length()
+    #|  let mut r = 0
+    #|  let mut acc = 0
+    #|  while r < reps {
+    #|    let mut vi = 0
+    #|    while vi < vn {
+    #|      acc = acc + ro_score(xs[vi])
+    #|      vi = vi + 1
+    #|    }
+    #|    r = r + 1
+    #|  }
+    #|  acc
+    #|}
+    #|pub fn neg_mut_scalar_field(c : Counter, n : Int) -> Int {
+    #|  let mut i = 0
+    #|  let mut acc = 0
+    #|  while i < n {
+    #|    let _ = bump_ctr(c)
+    #|    acc = acc + c.n + c.n + c.n + c.n
+    #|    i = i + 1
+    #|  }
+    #|  acc
+    #|}
+    #|pub fn neg_bytes_take_citem(b : Bytes, n : Int) -> Int {
+    #|  let mut i = 0
+    #|  let mut acc = 0
+    #|  while i < n {
+    #|    let _ = take_b(b)
+    #|    acc = acc + b[i].to_int()
+    #|    i = i + 1
+    #|  }
+    #|  acc
+    #|}
+    #|pub fn neg_bytes_ro_citem(b : Bytes, n : Int) -> Int {
+    #|  let mut i = 0
+    #|  let mut acc = 0
+    #|  while i < n {
+    #|    let _ = ro_b(b)
+    #|    acc = acc + b[i].to_int()
+    #|    i = i + 1
+    #|  }
+    #|  acc
+    #|}
+    #|pub fn neg_2hop_arr_mut(xs : Array[Item]) -> Int {
+    #|  let n = xs.length()
+    #|  let mut i = 0
+    #|  let mut acc = 0
+    #|  while i < n {
+    #|    acc = acc + mut_arr_hop1(xs) + ro_score(xs[i])
+    #|    i = i + 1
+    #|  }
+    #|  acc
+    #|}
+    #|pub fn neg_shadow_outer_len(xs : Array[Item], bad_n : Int) -> Int {
+    #|  let vn = xs.length()
+    #|  let mut r = 0
+    #|  let mut acc = 0
+    #|  while r < 2 {
+    #|    let vn = bad_n
+    #|    let mut vi = 0
+    #|    while vi < vn {
+    #|      acc = acc + ro_score(xs[vi])
+    #|      vi = vi + 1
+    #|    }
+    #|    r = r + 1
+    #|  }
+    #|  acc + vn
+    #|}
+    #|pub fn neg_nonexit_if_bce(xs : Array[Item], flag : Bool) -> Int {
+    #|  let n = xs.length()
+    #|  if flag { let _ = xs.pop() }
+    #|  let mut i = 0
+    #|  let mut acc = 0
+    #|  while i < n {
+    #|    acc = acc + ro_score(xs[i])
+    #|    i = i + 1
+    #|  }
+    #|  acc
+    #|}
+  let cr = check_source_files_full("p9_shift_bce", ["p9_shift_bce.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let ssa = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "").ssa
+  let body = fn(name : String) -> String {
+    pir_test_extract_fn_ssa(ssa, "$pion_fn_" + name + "(")
+  }
+  let b_fdown = body("ins_sort_flat")
+  assert_true(b_fdown.length() > 0 && !b_fdown.contains("$pion_rc_"), b_fdown)
+  let b_fup = body("shift_up_flat")
+  assert_true(b_fup.length() > 0 && !b_fup.contains("$pion_rc_"), b_fup)
+  let b_str = body("ins_sort_str")
+  assert_true(b_str.length() > 0 && !b_str.contains("$pion_rc_"), b_str)
+  let b_fstr = body("ins_sort_fixed_str")
+  assert_true(b_fstr.length() > 0 && !b_fstr.contains("$pion_rc_"), b_fstr)
+  let b_nmut = body("shift_neg_mut_cond")
+  assert_true(b_nmut.length() > 0 && b_nmut.contains("$pion_rc_inc"), b_nmut)
+  let b_nesc = body("shift_neg_esc_key")
+  assert_true(b_nesc.length() > 0 && b_nesc.contains("$pion_rc_inc"), b_nesc)
+  let b_nlive = body("shift_neg_live_key")
+  assert_true(b_nlive.length() > 0 && b_nlive.contains("$pion_rc_inc"), b_nlive)
+  let b_er = body("early_ret_ro_bce")
+  assert_true(b_er.length() > 0 && b_er.contains("call $pion_fn_ro_score(") && !b_er.contains("$pion_panic_oob") && !b_er.contains("@wh_slow"), b_er)
+  let b_nl = body("nested_outer_len_bce")
+  assert_true(b_nl.length() > 0 && b_nl.contains("call $pion_fn_ro_score(") && !b_nl.contains("$pion_panic_oob") && !b_nl.contains("@wh_slow"), b_nl)
+  let b_ms = body("neg_mut_scalar_field")
+  let bump_pos = b_ms.index_of("call $pion_fn_bump_ctr(")
+  assert_true(bump_pos > 0, b_ms)
+  let ms_tail = slice_str(b_ms, bump_pos, b_ms.length())
+  assert_true(ms_tail.contains("loadw ") || ms_tail.contains("loadsw "), ms_tail)
+  let b_bt = body("neg_bytes_take_citem")
+  assert_true(b_bt.length() > 0 && b_bt.contains("$pion_panic_oob"), b_bt)
+  let b_br = body("neg_bytes_ro_citem")
+  assert_true(b_br.length() > 0 && b_br.contains("call $pion_fn_ro_b(") && b_br.contains("$pion_panic_oob"), b_br)
+  let b_2h = body("neg_2hop_arr_mut")
+  assert_true(b_2h.length() > 0 && b_2h.contains("$pion_panic_oob"), b_2h)
+  let b_sh = body("neg_shadow_outer_len")
+  assert_true(b_sh.length() > 0 && b_sh.contains("$pion_panic_oob"), b_sh)
+  let b_ne = body("neg_nonexit_if_bce")
+  assert_true(b_ne.length() > 0 && b_ne.contains("$pion_panic_oob"), b_ne)
+  let wasm = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "wasm32")
+  match emit_wasm_from_ssa_units_prof_flags_checked([wasm.ssa], false, 0, 0, fn(_ : String) -> Unit { () }) {
+    Ok(bs) => assert_true(bs.length() > 8, "wasm32 shift + ro-hoist + nested bce")
+    Err(e) => assert_true(false, e)
+  }
+}
+
+///|
+test "pir zero-rc array shift, ro-citem hoist, and nested bce runtime semantics" {
+  let xs : Array[PirFlatRcItem] = [
+    PirFlatRcItem::{ id: 40L, tag: "delta" + "-4" },
+    PirFlatRcItem::{ id: 10L, tag: "alpha" + "-1" },
+    PirFlatRcItem::{ id: 30L, tag: "gamma" + "-3" },
+    PirFlatRcItem::{ id: 10L, tag: "alpha" + "-1" },
+    PirFlatRcItem::{ id: 20L, tag: "beta" + "-2" },
+  ]
+  let mut i = 1
+  while i < xs.length() {
+    let key = xs[i]
+    let mut j = i - 1
+    while j >= 0 && pir_flat_rc_cmp(xs[j], key) > 0 {
+      xs[j + 1] = xs[j]
+      j = j - 1
+    }
+    xs[j + 1] = key
+    i = i + 1
+  }
+  assert_eq(xs[0].id, 10L)
+  assert_eq(xs[1].id, 10L)
+  assert_eq(xs[2].id, 20L)
+  assert_eq(xs[2].tag, "beta-2")
+  assert_eq(xs[3].id, 30L)
+  assert_eq(xs[4].id, 40L)
+  assert_eq(xs[4].tag, "delta-4")
+  let ku = xs[0]
+  let mut ju = 1
+  while ju < xs.length() && pir_flat_rc_cmp(xs[ju], PirFlatRcItem::{ id: 25L, tag: "" }) < 0 {
+    xs[ju - 1] = xs[ju]
+    ju = ju + 1
+  }
+  xs[ju - 1] = ku
+  assert_eq(xs[0].id, 10L)
+  assert_eq(xs[1].id, 20L)
+  assert_eq(xs[2].id, 10L)
+  assert_eq(xs[2].tag, "alpha-1")
+  let ss : Array[String] = ["pear" + "-4", "apple" + "-1", "cherry" + "-3", "banana" + "-2"]
+  let mut si = 1
+  while si < ss.length() {
+    let skey = ss[si]
+    let mut sj = si - 1
+    while sj >= 0 && ss[sj] > skey {
+      ss[sj + 1] = ss[sj]
+      sj = sj - 1
+    }
+    ss[sj + 1] = skey
+    si = si + 1
+  }
+  assert_eq(ss[0], "apple-1")
+  assert_eq(ss[1], "banana-2")
+  assert_eq(ss[2], "cherry-3")
+  assert_eq(ss[3], "pear-4")
+  let fs : FixedArray[String] = FixedArray::make(3, "z" + "-3")
+  fs[1] = "a" + "-1"
+  fs[2] = "m" + "-2"
+  let mut fi = 1
+  while fi < fs.length() {
+    let fkey = fs[fi]
+    let mut fj = fi - 1
+    while fj >= 0 && fs[fj] > fkey {
+      fs[fj + 1] = fs[fj]
+      fj = fj - 1
+    }
+    fs[fj + 1] = fkey
+    fi = fi + 1
+  }
+  assert_eq(fs[0], "a-1")
+  assert_eq(fs[1], "m-2")
+  assert_eq(fs[2], "z-3")
+  let ctr = PirP9Counter::{ n: 0 }
+  let mut ci = 0
+  let mut csum = 0
+  while ci < 4 {
+    let _ = pir_p9_bump(ctr)
+    csum = csum + ctr.n + ctr.n + ctr.n + ctr.n
+    ci = ci + 1
+  }
+  assert_eq(ctr.n, 4)
+  assert_eq(csum, 40)
+  let buf = Bytes::new(5)
+  let mut bi = 0
+  let mut bsum = 0
+  while bi < 2 {
+    let got = pir_p9_take_byte(buf)
+    bsum = bsum + got + buf.length()
+    bi = bi + 1
+  }
+  assert_eq(buf.length(), 0)
+  assert_eq(bsum, 5)
+  let vn = xs.length()
+  if ss.length() == 0 { assert_true(false, "unreachable") }
+  let mut acc = 0
+  let mut r = 0
+  while r < 2 {
+    let mut vi = 0
+    while vi < vn {
+      acc = acc + pir_p9_ro_score(xs[vi])
+      vi = vi + 1
+    }
+    r = r + 1
+  }
+  let mut sh_acc = 0
+  let mut sr = 0
+  while sr < 2 {
+    let vn = 2
+    let mut vi = 0
+    while vi < vn {
+      sh_acc = sh_acc + pir_p9_ro_score(xs[vi])
+      vi = vi + 1
+    }
+    sr = sr + 1
+  }
+  assert_eq(acc, 2 * (10 + 7 + 20 + 6 + 10 + 7 + 30 + 7 + 40 + 7))
+  assert_eq(sh_acc, 2 * (10 + 7 + 20 + 6))
+}
