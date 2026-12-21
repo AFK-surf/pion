@@ -427,10 +427,10 @@ seladdr(Ref *pr, int sz, Blk *b, Ins *cur, Fn *fn, int *dead_xblk)
 	/* Mode A: unsigned scaled displacement, or a negative signed imm9. */
 	base = R;
 	c = 0;
-	if (iskltmp(a0, fn) && rtype(a1) == RCon) {
+	if ((iskltmp(a0, fn) || req(a0, TMP(SP))) && rtype(a1) == RCon) {
 		base = a0;
 		c = &fn->con[a1.val];
-	} else if (def->op == Oadd && iskltmp(a1, fn) && rtype(a0) == RCon) {
+	} else if (def->op == Oadd && (iskltmp(a1, fn) || req(a1, TMP(SP))) && rtype(a0) == RCon) {
 		base = a1;
 		c = &fn->con[a0.val];
 	}
@@ -443,6 +443,13 @@ seladdr(Ref *pr, int sz, Blk *b, Ins *cur, Fn *fn, int *dead_xblk)
 		}
 		if ((off >= 0 && off <= (int64_t)4095 * sz && off % sz == 0)
 		|| (off >= -256 && off < 0 && fn->tmp[addr.val].nuse == 1)) {
+			if (req(base, TMP(SP))) {
+				if (def->op != Oadd || off < 0)
+					return 0;
+				for (Ins *scan = def + 1; scan < cur; scan++)
+					if (req(scan->to, TMP(SP)) || scan->op == Ocall || scan->op == Osalloc)
+						return 0;
+			}
 			vgrow(&fn->mem, ++fn->nmem);
 			m = &fn->mem[fn->nmem - 1];
 			memset(m, 0, sizeof *m);
@@ -564,9 +571,7 @@ sel(Ins i, Blk *b, Ins *cur, Fn *fn, int *dead_xblk)
 			fixarg(&iarg[1], argcls(&i, 1), 0, fn);
 		if (!((i.op == Ostoreb || i.op == Ostoreh
 		    || i.op == Ostorew || i.op == Ostorel)
-		   && rtype(iarg[0]) == RCon
-		   && fn->con[iarg[0].val].type == CBits
-		   && fn->con[iarg[0].val].bits.i == 0))
+		   && arm64_is_zcon(fn, iarg[0])))
 			fixarg(&iarg[0], argcls(&i, 0), 0, fn);
 		return;
 	}
@@ -987,6 +992,8 @@ addruses(Ref r, Fn *fn, int sz, int needadd)
 			return 0;
 		Ins *i = u->u.ins;
 		if (needadd) {
+			if (!req(i->arg[0], r) && !req(i->arg[1], r))
+				return 0;
 			if (i->op != Oadd || i->cls != Kl || !addruses(i->to, fn, sz, 0))
 				return 0;
 		} else if (isload(i->op) && req(i->arg[0], r)) {

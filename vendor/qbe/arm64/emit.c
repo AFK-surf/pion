@@ -607,7 +607,8 @@ emitins(Ins *i, E *e)
 			break;
 		if (rtype(i->to) == RSlot) {
 			r = i->to;
-			if (!isreg(i->arg[0])) {
+			if (!isreg(i->arg[0])
+			&& !(KBASE(i->cls) == 0 && arm64_is_zcon(e->fn, i->arg[0]))) {
 				i->to = TMP(KBASE(i->cls) == 0 ? IP1 : V31);
 				emitins(i, e);
 				i->arg[0] = i->to;
@@ -1263,8 +1264,7 @@ arm64_pageoff_ls(Fn *fn, Ins *i, Ins *ls, Ins *end, uint64_t live_out, ArmPageof
 	if (!req(val, i->to) && !arm64_reg_dead_after(fn, ls+1, end, i->to, live_out))
 		return 0;
 	int fp = KBASE(a.cls);
-	int zero = store && !fp && rtype(val) == RCon
-		&& fn->con[val.val].type == CBits && fn->con[val.val].bits.i == 0;
+	int zero = store && !fp && arm64_is_zcon(fn, val);
 	if (!zero && (!isreg(val) || (fp ? val.val < V0 : val.val < R0 || val.val >= SP)))
 		return 0;
 	*out = (ArmPageoffLs){c, a.op, a.enc, store, a.sz, i->to.val, val.val, a.cls, fp, zero};
@@ -1983,11 +1983,11 @@ Body:
 					int v0 = -2, v1 = -2;
 					if (isreg(i->arg[0]) && i->arg[0].val != SP)
 						v0 = i->arg[0].val;
-					else if (is_int && rtype(i->arg[0]) == RCon && req(i->arg[0], CON_Z))
+					else if (is_int && arm64_is_zcon(fn, i->arg[0]))
 						v0 = -1;
 					if (isreg(i1->arg[0]) && i1->arg[0].val != SP)
 						v1 = i1->arg[0].val;
-					else if (is_int && rtype(i1->arg[0]) == RCon && req(i1->arg[0], CON_Z))
+					else if (is_int && arm64_is_zcon(fn, i1->arg[0]))
 						v1 = -1;
 					if (v0 != -2 && v1 != -2) {
 						int64_t step = (i->op == Ostorel || i->op == Ostored) ? 8 : 4;

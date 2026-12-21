@@ -11,7 +11,48 @@ char debug['Z'+1];
 
 extern Target T_amd64_sysv;
 extern Target T_arm64;
+extern Target T_arm64_apple, T_arm64_win;
 extern Target T_rv64;
+
+static int
+slot_copies(char *target, char *path)
+{
+	char *names[] = {"slot_w", "slot_l", "slot_far", "slot_fp", "slot_high"};
+	int classes[] = {Kw, Kl, Kl, Kd, Kw};
+	Con cons[4] = {[2] = {.type = CBits}, [3] = {.type = CBits, .bits.i = 1LL << 32}};
+	int obj = !strcmp(path + strlen(path) - 2, ".o");
+	FILE *out = fopen(path, "wb");
+	if (!out)
+		return 1;
+	T = !strcmp(target, "arm64_apple") ? T_arm64_apple : !strcmp(target, "arm64_win") ? T_arm64_win : T_arm64;
+	if (obj) {
+		if (T.apple) arm64_macho_begin(0, 0);
+		else if (T.windows) arm64_coff_begin();
+		else arm64_elf_begin();
+	}
+	for (int idx = 0; idx < 5; idx++) {
+		int cls = classes[idx], slot = idx == 2 ? 9000 : 0;
+		Ins ins[] = {
+			{KWIDE(cls) ? Ostorel : Ostorew, Kw, R, {TMP(R0), SLOT(slot)}},
+			{Ocopy, cls, SLOT(slot), {CON(idx == 4 ? 3 : 2), R}},
+			{Oload, KWIDE(cls) ? Kl : Kw, TMP(R0), {SLOT(slot), R}},
+		};
+		Blk blk = {.name = "start", .ins = ins, .nins = 3, .jmp = {Jret0, CALL(1)}};
+		Blk *entry = &blk;
+		Fn fn = {.name = names[idx], .lnk.export = 1, .start = entry, .rpo = &entry,
+			.nblk = 1, .slot = slot + 4, .con = cons, .ncon = 4, .reg = BIT(R0)};
+		if (!obj) T.emitfn(&fn, out);
+		else if (T.apple) arm64_macho_fn(&fn);
+		else if (T.windows) arm64_coff_fn(&fn);
+		else arm64_elf_fn(&fn);
+	}
+	if (obj) {
+		if (T.apple) arm64_macho_finish(out);
+		else if (T.windows) arm64_coff_finish(out);
+		else arm64_elf_finish(out);
+	}
+	return fclose(out) != 0;
+}
 
 static int
 run_one(Target *tgt, Ins ins)
@@ -59,6 +100,8 @@ main(int argc, char **argv)
 	const char *c;
 	int r0, r1, rbp, rsp, x18, sp;
 
+	if (argc == 4 && !strcmp(argv[1], "slots"))
+		return slot_copies(argv[2], argv[3]);
 	if (argc != 2) {
 		fprintf(stderr, "usage: check_neg <case>\n");
 		return 2;
@@ -90,7 +133,18 @@ main(int argc, char **argv)
 		if (arm64_tbz_ins(&b, &fn, &bit))
 			return 1;
 		ins[0].cls = Kw;
-		return arm64_tbz_ins(&b, &fn, &bit) != ins || bit != 31;
+		if (arm64_tbz_ins(&b, &fn, &bit) != ins || bit != 31)
+			return 1;
+		con.bits.i++;
+		if (arm64_tbz_ins(&b, &fn, &bit))
+			return 1;
+		con = (Con){.type = CAddr};
+		ins[0].cls = Kl;
+		if (arm64_tbz_ins(&b, &fn, &bit) || arm64_is_zcon(&fn, CON(0)))
+			return 1;
+		con.type = CBits;
+		ins[0] = (Ins){Oafcmp, Kd, R, {TMP(V0), CON(0)}};
+		return arm64_tbz_ins(&b, &fn, &bit) != 0;
 	}
 	if (strcmp(c, "pos_swap") == 0)
 		return run_one(&T_amd64_sysv, (Ins){Oswap, Kl, R, {TMP(r0), TMP(r1)}});
