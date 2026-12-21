@@ -112,6 +112,7 @@ static struct {
 	{ Ocall,   Kw, "blr %L0" },
 
 	{ Oacmp,   Ki, "cmp %0, %1" },
+	{ Oacmpsx, Kl, "cmp %L0, %W1, sxtw" },
 	{ Oacmn,   Ki, "cmn %0, %1" },
 	{ Oatst,   Ki, "tst %0, %1" },
 	{ Oafcmp,  Ka, "fcmpe %0, %1" },
@@ -964,8 +965,8 @@ winepilogue(E *e)
 	fputs("\tret\n", e->f);
 }
 
-static Ins *
-can_fuse_cbz(Blk *b, Fn *fn)
+Ins *
+arm64_can_fuse_cbz(Blk *b, Fn *fn)
 {
 	Ins *p;
 	Con *c;
@@ -988,8 +989,8 @@ can_fuse_cbz(Blk *b, Fn *fn)
 	return 0;
 }
 
-static Ins *
-can_fuse_flag_cbz(Blk *b, Ins *cbz_ins, uint64_t live_out)
+Ins *
+arm64_can_fuse_flag_cbz(Blk *b, Ins *cbz_ins, uint64_t live_out)
 {
 	Ins *p;
 
@@ -1008,7 +1009,7 @@ can_fuse_flag_cbz(Blk *b, Ins *cbz_ins, uint64_t live_out)
 	return 0;
 }
 
-static int
+int
 arm64_mem_base_off(Ref r, Fn *fn, int *base_out, int64_t *off_out)
 {
 	if (rtype(r) == RTmp && isreg(r)) {
@@ -1138,7 +1139,7 @@ arm64_compute_gpr_out(Fn *fn)
 	return out;
 }
 
-static int
+int
 arm64_reg_dead_after(Fn *fn, Ins *start, Ins *end, Ref reg, uint64_t live_out)
 {
 	Ins *ins;
@@ -1773,8 +1774,8 @@ arm64_emitfn(Fn *fn, FILE *out)
 Body:
 	for (lbl=0, b=e->fn->start; b; b=b->link) {
 		uint64_t live_out = gpr_out[b->id];
-		Ins *cbz_ins = can_fuse_cbz(b, e->fn);
-		Ins *flag_ins = can_fuse_flag_cbz(b, cbz_ins, live_out);
+		Ins *cbz_ins = arm64_can_fuse_cbz(b, e->fn);
+		Ins *flag_ins = arm64_can_fuse_flag_cbz(b, cbz_ins, live_out);
 		uint tbz_bit = 0;
 		int tbz = 0;
 		uint32_t w32_mask = 0;
@@ -2034,7 +2035,7 @@ Body:
 				if (is_inc1) {
 					Ins *i1 = i + 1;
 					Ins *i2 = i + 2;
-					if ((i1->op == Oacmp || i1->op == Oacmn || i1->op == Oatst || i1->op == Oafcmp)
+					if ((i1->op == Oacmp || i1->op == Oacmpsx || i1->op == Oacmn || i1->op == Oatst || i1->op == Oafcmp)
 					&& !req(i1->arg[0], i->to) && !req(i1->arg[1], i->to)
 					&& isxsel(i2->op) && i2->cls == i->cls && req(i2->to, ra)
 					&& arm64_reg_dead_after(fn, i2 + 1, &b->ins[b->nins], i->to, live_out)) {

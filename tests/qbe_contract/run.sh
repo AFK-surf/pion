@@ -1807,4 +1807,68 @@ if platform.system() == 'Linux' and platform.machine() == 'x86_64':
     subprocess.run([sys.argv[2], str(src), str(tmp / 'ext-amd64_sysv.o'), '-o', str(exe)], check=True)
     subprocess.run([str(exe)], check=True)
 print('[PASS] ext32 execution oracle')
+
+# Sign-extended compares, multi-block addressing and cold ABI copies.
+fixture = Path(sys.argv[4]).with_name('arm64_signed_idx.ssa')
+for target, triple in triples.items():
+    cmd = [sys.argv[3], '-K', '-t', target]
+    asm, obj = (tmp / ('sx-'+target+suffix) for suffix in ('.s', '.o'))
+    for flags, path in [([], asm), (['--obj'], obj)]:
+        subprocess.run(cmd + flags + ['-o', str(path), str(fixture)], check=True)
+    bodies = dict(re.findall(r'^_?sx_(\w+):\n(.*?)^/\* end function', asm.read_text(), re.M | re.S))
+    for name in ('left', 'right', 'twice', 'select', 'bounds'):
+        assert re.search(r'\bcmp\s+x\d+, w\d+, sxtw', bodies[name]), bodies[name]
+    for name in ('left', 'right', 'twice', 'select', 'shift', 'byte'):
+        assert not re.search(r'^\s*(sxtw|lsl)\s', bodies[name], re.M), bodies[name]
+    for name in ('bounds', 'shift'):
+        assert re.search(r'\[x\d+, w\d+, sxtw #2\]', bodies[name]), bodies[name]
+    assert re.search(r'\[x\d+, w\d+, sxtw\]', bodies['byte']), bodies['byte']
+    trace = subprocess.run(cmd + ['-d', 'I', str(fixture)], capture_output=True, text=True, check=True).stderr
+    ir = dict(re.findall(r'> After instruction selection:\s+function \$sx_(\w+)\(\) \{(.*?)\}', trace, re.S))
+    hot, cold = ir['bounds'].split('\n@panic\n')
+    assert 'extsw' not in hot and 'shl' not in hot and cold.count('extsw') == 1, ir['bounds']
+    loc, = re.findall(r'(%\S+) =l extsw', cold)
+    assert len(re.findall(r'R\d+ =l copy ' + re.escape(loc) + r'\b', cold)) == 2, cold
+    hot, cold = ir['keep'].split('\n@panic\n')
+    assert 'extsw' in hot and 'extsw' not in cold, ir['keep']
+    if clang:
+        ref = tmp / 'sx-ref.o'
+        subprocess.run([clang, '--target='+triple, '-c', str(asm), '-o', str(ref)], check=True)
+        assert code(obj) == code(ref), (target, 'signed index text/object mismatch')
+    print('[PASS]', target, 'signed index', len(code(obj)), 'bytes, assembler:', clang or 'SKIPPED')
+
+src.write_text(r'''
+#include <stdint.h>
+#include <setjmp.h>
+#include <stdlib.h>
+extern int sx_left(int, int64_t), sx_right(int, uint64_t), sx_twice(int);
+extern int sx_select(int, uint64_t, int, int), sx_bounds(int, uint64_t, int *);
+extern int sx_shift(int, int *, int), sx_byte(int, unsigned char *, int);
+extern int64_t sx_keep(int, int64_t);
+static jmp_buf env;
+void sx_panic(int64_t i, uint64_t len, int64_t again) {
+    if (i != -1 || len != 3 || again != i) abort();
+    longjmp(env, 1);
+}
+int main(void) {
+    int a[] = {11,22,33}, v[] = {INT32_MIN,-1,0,1,INT32_MAX};
+    unsigned char b[] = {51,52,53};
+    for (int j=0; j<5; ++j) {
+        int64_t i = v[j];
+        if (sx_twice(i) != (1234567 < i)) return 1;
+        for (int k=0; k<5; ++k) {
+            int64_t x = v[k];
+            if (sx_left(i,x) != (i < x)) return 2;
+            if (sx_right(i,x) != ((uint64_t)x < (uint64_t)i)) return 3;
+            if (sx_select(i,x,17,23) != ((uint64_t)i < (uint64_t)x ? 17 : 23)) return 4;
+        }
+    }
+    if (sx_bounds(2,3,a) != 33 || sx_keep(1,3) != 2) return 5;
+    if (sx_shift(-1,a+1,1) != 11 || sx_byte(-1,b+1,1) != 51) return 6;
+    if (!setjmp(env)) { sx_bounds(-1,3,a); return 7; }
+    return 0;
+}
+''')
+run_oracle(fixture, 'sx-')
+print('[PASS] signed index execution oracle')
 PY
