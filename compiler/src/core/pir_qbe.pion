@@ -1060,7 +1060,7 @@ fn pir_register_rc_local(
   if !pir_needs_rc(g, ty) ||
     pe.rc_scopes.length() == 0 ||
     pe.mut_param_set.contains(name) ||
-    g.boxed_mut_vars.contains(name) {
+    g.boxed_mut_vars.contains(name) || qbe_is_mut_pod_var(pe, name) {
     return
   }
   let top = pe.rc_scopes[pe.rc_scopes.length() - 1]
@@ -4649,7 +4649,7 @@ fn pir_emit_ret_epis(pe : PirEmit, is_void : Bool, ret_abi_ty : Ty) -> Unit {
 /// directly into per-branch `pir_emit_return_expr` so each branch moves locals
 /// from enclosing scopes (`Tree::live_node_at`: 0 redundant RC) and writes
 /// `%__sret` tuples directly without heap boxing.
-fn pir_emit_return_expr(pe : PirEmit, ret_e : Option[LExpr]) -> Unit {
+fn pir_emit_return_expr(pe : PirEmit, ret_e : Option[LExpr], copy_param~ : Bool = false) -> Unit {
   let g = pe.g
   match ret_e {
     Some(LIte(c, t, el, ty)) if pe.is_sret ||
@@ -4740,7 +4740,7 @@ fn pir_emit_return_expr(pe : PirEmit, ret_e : Option[LExpr]) -> Unit {
             let temps : Array[(String, Ty)] = []
             let rv = pir_emit_expr_borrowed(pe, e, temps)
             let is_stk = g.immortal_regs.contains(rv.reg) || (match e {
-              LVar(vn, _) => pe.noescape_local_aggs.contains(vn)
+              LVar(vn, _) => pe.noescape_local_aggs.contains(vn) || (copy_param && qbe_is_sret_val_copy_param(pe, vn))
               _ => false
             })
             let dst = if is_stk {
@@ -5220,7 +5220,7 @@ fn pir_match_finish_join(
     qbe_emit_lbl(g, l_end)
     let phi_reg = if use_phi { pir_emit_multi_phi(g, ty, phi_preds, phi_regs) } else { "" }
     pir_pop_rc_scope_skip(pe, [])
-    if stk_dst.length() > 0 { pir_bind_var(pe, dest, ty, stk_dst) } else {
+    if stk_dst.length() > 0 { if !qbe_is_mut_pod_var(pe, dest) { pir_bind_var(pe, dest, ty, stk_dst) } } else {
       pir_finish_match_dest(pe, dest, ty, immut_dest, use_phi, phi_reg)
     }
   } else {
@@ -6355,7 +6355,7 @@ fn pir_emit_block(
   dest_name : String,
   dest_ty : Ty,
   want_owned : Bool,
-  stack_enum_obj~ : String = "",
+  stack_enum_obj~ : String = "", pod_stk~ : String = "", pod_bytes~ : Int = 0,
 ) -> Option[QbeVal] {
   let g = pe.g
   pir_clear_oob_cache(pe)
@@ -6385,7 +6385,7 @@ fn pir_emit_block(
   let moved : Array[(Int, Int)] = []
   let res_opt : Option[QbeVal] = match blk.tail {
     Some(e) =>
-      if want_owned {
+      if pod_stk.length() > 0 { qbe_emit_pod_slot_store(pe, pod_stk, pod_bytes, dest_ty, e); None } else if want_owned {
         if stack_pod_enum && !tail_is_stack_if {
           let so = if stack_enum_obj == "*" { "" } else { stack_enum_obj }
           Some(pir_emit_stack_agg_val(pe, e, false, [], shared_obj=so, in_branch=true))
@@ -6434,6 +6434,7 @@ fn pir_emit_stmt(pe : PirEmit, s : LStmt, stack_enum_obj~ : String = "", mv~ : O
           None => ()
         }
       }
+      if qbe_is_mut_pod_var(pe, name) { qbe_emit_mut_pod_store(pe, name, ty, e); return }
       let mut borrowed_anchor = ""
       let is_immut = !pe.mut_vars.contains(name)
       let let_et = l_expr_ty(e)
@@ -6573,6 +6574,7 @@ fn pir_emit_stmt(pe : PirEmit, s : LStmt, stack_enum_obj~ : String = "", mv~ : O
       if g.boxed_mut_vars.contains(name) {
         let v = pir_emit_expr_owned(pe, e)
         pir_store_boxed_cell(pe, name, ty, qbe_coerce_val(g, v, ty))
+      } else if qbe_is_mut_pod_var(pe, name) { qbe_emit_mut_pod_store(pe, name, ty, e)
       } else if pe.borrowed_mut_vars.contains(name) {
         let btemps : Array[(String, Ty)] = []
         let v = pir_emit_expr_borrowed(pe, e, btemps)
@@ -6641,9 +6643,7 @@ fn pir_emit_stmt(pe : PirEmit, s : LStmt, stack_enum_obj~ : String = "", mv~ : O
       if g.prof_sites {
         qbe_prof_set_span(g, sp)
       }
-      if !is_assign &&
-        dest.length() > 0 &&
-        pe.noescape_local_aggs.contains(dest) &&
+      if !is_assign && dest.length() > 0 && !pe.mut_vars.contains(dest) && pe.noescape_local_aggs.contains(dest) &&
         (pir_try_emit_flat_get_stack_agg(pe, callee, args, dest, ty) ||
           pir_try_emit_parse_opt_stack_agg(pe, callee, args, dest, ty) ||
           pir_try_emit_view_stack_agg(pe, callee, args, dest, ty)) {
@@ -6684,7 +6684,7 @@ fn pir_emit_stmt(pe : PirEmit, s : LStmt, stack_enum_obj~ : String = "", mv~ : O
               let mut sret_is_result = false
               let mut sret_res_stack = false
               let mut sret_is_val_struct = false
-              let mut sret_val_stack = false
+              let mut sret_val_stack = false; let mut sret_mut_copy = ""; let mut sret_mut_bytes = 0
               let mut sret_discard_tuple = false
               let wide_buf = if spec.is_sret { qbe_sret_wide_call_buf(pe, spec.ret_ty, dest, is_assign) } else { "" }
               if wide_buf.length() > 0 {
@@ -6704,14 +6704,8 @@ fn pir_emit_stmt(pe : PirEmit, s : LStmt, stack_enum_obj~ : String = "", mv~ : O
                     match qbe_sret_val_struct_info(g, spec.ret_ty) {
                       Some(si) => {
                         sret_is_val_struct = true
-                        if !is_assign && dest.length() > 0 && pe.noescape_local_aggs.contains(dest) && pe.rc_scopes.length() > 0 {
-                          sret_target = qbe_alloc_sret_val_struct_stack_slot(g, si, pe.rc_scopes.length() - 1)
-                          sret_val_stack = true
-                        } else if dest.length() == 0 {
-                          sret_target = qbe_alloc_raw_stack_buf(g, si.field_names.length() * 8)
-                        } else {
-                          sret_target = "0"
-                        }
+                        let p = qbe_prepare_sret_val_call(pe, is_assign, dest, ty, si, callee, args)
+                        sret_target = p.0; sret_val_stack = p.1; sret_mut_copy = p.2; sret_mut_bytes = p.3
                       }
                       None => {
                         sret_is_result = true
@@ -6827,7 +6821,7 @@ fn pir_emit_stmt(pe : PirEmit, s : LStmt, stack_enum_obj~ : String = "", mv~ : O
                 if wide_buf.length() > 0 {
                   qbe_finish_sret_wide_call(pe, dest, wide_buf, spec.ret_ty)
                 } else if sret_is_val_struct {
-                  qbe_finish_sret_val_struct_call(pe, sret_val_stack, dest, sret_target, r, spec.ret_ty)
+                  qbe_finish_sret_val_call_mut(pe, sret_val_stack, dest, sret_target, r, spec.ret_ty, sret_mut_copy, sret_mut_bytes)
                 } else if sret_is_result {
                   match qbe_sret_result_tys(g, spec.ret_ty) {
                     Some((ok_ty, err_ty)) =>
@@ -6903,6 +6897,7 @@ fn pir_emit_stmt(pe : PirEmit, s : LStmt, stack_enum_obj~ : String = "", mv~ : O
           pir_clear_oob_cache(pe)
           pir_invalidate_bce_lin(pe, dest)
         }
+        if qbe_is_mut_pod_var(pe, dest) { qbe_store_mut_pod_val(pe, dest, ty, res) } else {
         let reg = qbe_coerce_val(g, res, ty)
         if g.boxed_mut_vars.contains(dest) {
           if is_assign {
@@ -6920,23 +6915,26 @@ fn pir_emit_stmt(pe : PirEmit, s : LStmt, stack_enum_obj~ : String = "", mv~ : O
           pir_bind_var(pe, dest, ty, reg)
           pir_register_rc_local(pe, dest, ty, reg)
         }
+        }
       } else if pir_needs_rc(g, res.ty) {
         qbe_rc_dec(g, res.reg, res.ty)
       }
     }
     LSIf(cond, tb, eb, dest, ty) => {
       pir_clear_oob_cache(pe)
-      let use_phi = dest.length() > 0 && !pe.mut_vars.contains(dest)
+      let (if_stk, if_bytes) = qbe_match_pod_stk_slot(pe, dest, ty, true)
+      let has_pod = if_stk.length() > 0
+      let use_phi = dest.length() > 0 && !pe.mut_vars.contains(dest) && !has_pod
       let stack_pod_enum = use_phi &&
         (stack_enum_obj.length() > 0 || pe.noescape_local_aggs.contains(dest)) &&
         qbe_ty_is_stack_sum(g, ty) &&
         pir_can_stack_alloc_agg(g, LVar("", ty), pod_only=true, blk_opt=Some(tb), mut_vars_opt=Some(pe.mut_vars)) &&
         pir_can_stack_alloc_agg(g, LVar("", ty), pod_only=true, blk_opt=Some(eb), mut_vars_opt=Some(pe.mut_vars))
-      if !stack_pod_enum && pir_try_emit_int_switch_with_alias(pe, cond, tb, eb, dest, ty, "", "") {
+      if !stack_pod_enum && !has_pod && pir_try_emit_int_switch_with_alias(pe, cond, tb, eb, dest, ty, "", "") {
         pir_clear_oob_cache(pe)
         return
       }
-      if dest.length() > 0 && !use_phi {
+      if dest.length() > 0 && !use_phi && !has_pod {
         pir_ensure_dest_slot(pe, dest, ty)
       }
       let cur_stack_obj = if !stack_pod_enum { "" } else if stack_enum_obj.length() > 0 { stack_enum_obj } else if g.target_wasm { "*" } else { qbe_alloc_shared_stack_enum_obj(g, ty) }
@@ -6945,7 +6943,7 @@ fn pir_emit_stmt(pe : PirEmit, s : LStmt, stack_enum_obj~ : String = "", mv~ : O
       let l_end = qbe_lbl(g, "pir_endif")
       pir_emit_cond_branch(pe, cond, l_then, l_else)
       qbe_emit_lbl(g, l_then)
-      let tv_opt = pir_emit_block(pe, tb, if use_phi { "" } else { dest }, ty, dest.length() > 0, stack_enum_obj=cur_stack_obj)
+      let tv_opt = pir_emit_block(pe, tb, if use_phi || has_pod { "" } else { dest }, ty, dest.length() > 0, stack_enum_obj=cur_stack_obj, pod_stk=if_stk, pod_bytes=if_bytes)
       let then_fell = !g.block_term
       let then_pred = g.cur_lbl
       let then_reg = if use_phi && then_fell {
@@ -6960,7 +6958,7 @@ fn pir_emit_stmt(pe : PirEmit, s : LStmt, stack_enum_obj~ : String = "", mv~ : O
         qbe_emit_term2(g, "jmp ", l_end)
       }
       qbe_emit_lbl(g, l_else)
-      let ev_opt = pir_emit_block(pe, eb, if use_phi { "" } else { dest }, ty, dest.length() > 0, stack_enum_obj=cur_stack_obj)
+      let ev_opt = pir_emit_block(pe, eb, if use_phi || has_pod { "" } else { dest }, ty, dest.length() > 0, stack_enum_obj=cur_stack_obj, pod_stk=if_stk, pod_bytes=if_bytes)
       let else_fell = !g.block_term
       let else_pred = g.cur_lbl
       let else_reg = if use_phi && else_fell {
@@ -6976,7 +6974,7 @@ fn pir_emit_stmt(pe : PirEmit, s : LStmt, stack_enum_obj~ : String = "", mv~ : O
       }
       if then_fell || else_fell {
         qbe_emit_lbl(g, l_end)
-        if use_phi {
+        if has_pod { if !qbe_is_mut_pod_var(pe, dest) { pir_bind_var(pe, dest, ty, if_stk) } } else if use_phi {
           if then_fell && else_fell {
             let p = if stack_pod_enum && cur_stack_obj != "*" && then_reg == cur_stack_obj && else_reg == cur_stack_obj {
               cur_stack_obj
@@ -7089,7 +7087,7 @@ fn pir_emit_stmt(pe : PirEmit, s : LStmt, stack_enum_obj~ : String = "", mv~ : O
           qbe_emit_term2(g, "jmp ", g.inline_ret_lbl)
         }
       } else {
-        pir_emit_return_expr(pe, Some(e))
+        pir_emit_return_expr(pe, Some(e), copy_param=true)
       }
     LSAssert(cond, msg, sp) =>
       if !g.release {

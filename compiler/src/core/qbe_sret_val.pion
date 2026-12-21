@@ -61,12 +61,283 @@ fn qbe_wide_ok_ctor_var(g : QbeGen, e : LExpr) -> String {
   }
 }
 
+///| Return copy mode for callee parameter noescape:
+///|   0 = none, 1 = wide Result/Option[POD val struct], 2 = sret val struct.
+fn qbe_ret_copy_mode(g : QbeGen, key : String, ret_ty : Ty) -> Int {
+  if !starts_with_str(key, "fn:") { return 0 }
+  if qbe_sret_wide_tuple_elems(g, ret_ty) is Some(_) { return 1 }
+  if qbe_sret_val_struct_info(g, ret_ty) is Some(_) { return 2 }
+  0
+}
+
+///| Returns the variable name if `e` copies it into `%__sret` without escaping under `mode`.
+fn qbe_ret_copy_var(g : QbeGen, e : LExpr, mode : Int) -> String {
+  if mode == 1 { qbe_wide_ok_ctor_var(g, e) }
+  else if mode == 2 { match e { LVar(vn, _) => vn; _ => "" } }
+  else { "" }
+}
+
+///| True iff `vn` is an immutable parameter of a concrete non-generic fn returning an sret val struct.
+fn qbe_is_sret_val_copy_param(pe : PirEmit, vn : String) -> Bool {
+  if pe.g.in_mono_body || pe.g.cur_tparams.length() > 0 { return false }
+  for p in pe.lfn.params { if p.name == vn { return !p.is_mut } }
+  false
+}
+
+///|
+fn qbe_is_mut_pod_var(pe : PirEmit, name : String) -> Bool {
+  name.length() > 0 && pe.mut_vars.contains(name) && pe.noescape_local_aggs.contains(name)
+}
+
+///|
+fn qbe_build_mut_pod_excl(
+  mut_vars : Map[String, Bool],
+  outer_params : Array[String],
+  mut_param_set : Map[String, Bool],
+  borrowed_mut_vars : Map[String, Bool],
+) -> Map[String, Bool] {
+  let excl : Map[String, Bool] = Map([])
+  if mut_vars.length() > 0 {
+    for pn in outer_params { excl.set(pn, true) }
+    for k in mut_param_set.keys() { excl.set(k, true) }
+    for k in borrowed_mut_vars.keys() { excl.set(k, true) }
+  }
+  excl
+}
+
+///| Allocate (once, at function entry) the immortal stack slot for a non-escaping `mut` POD val struct.
+fn qbe_mut_pod_slot(pe : PirEmit, name : String, ty : Ty) -> (String, Int) {
+  let g = pe.g
+  let si = match qbe_sret_val_struct_pod(g, ty) { Some(s) => s; None => return ("", 0) }
+  let bytes = si.field_names.length() * 8
+  match pe.ssa_vals.get(name) {
+    Some(obj) => (obj, bytes)
+    None => {
+      let body = g.fn_body
+      g.fn_body = g.fn_allocs
+      let obj = pir_alloc_stack_immortal_obj(g, bytes, 4, 11)
+      g.fn_body = body
+      g.immortal_regs.set(obj, true)
+      pe.ssa_vals.set(name, obj)
+      pe.slot_tys.set(name, ty)
+      (obj, bytes)
+    }
+  }
+}
+
+///| Store an expression into a POD val struct stack slot (field-wise for `LStruct`, else `blit`).
+fn qbe_emit_pod_slot_store(pe : PirEmit, obj : String, bytes : Int, ty : Ty, e : LExpr) -> Unit {
+  let g = pe.g
+  match e {
+    LStruct(_, fvals, _) => {
+      let si = match qbe_sret_val_struct_pod(g, ty) { Some(s) => s; None => return }
+      if fvals.length() != si.field_tys.length() { return }
+      let temps : Array[(String, Ty)] = []
+      let regs : Array[String] = []
+      let mut i = 0
+      while i < fvals.length() {
+        regs.push(qbe_coerce_val(g, pir_emit_expr_borrowed(pe, fvals[i], temps), si.field_tys[i]))
+        i = i + 1
+      }
+      i = 0
+      while i < regs.length() {
+        qbe_store_heap_slot(g, regs[i], pir_off_ptr(g, obj, i * 8), si.field_tys[i])
+        i = i + 1
+      }
+      pir_drop_temps(pe, temps)
+    }
+    _ => {
+      let temps : Array[(String, Ty)] = []
+      let reg = qbe_coerce_val(g, pir_emit_expr_borrowed(pe, e, temps), ty)
+      if reg != obj { qbe_emit(g, "blit " + reg + ", " + obj + ", " + bytes.to_string()) }
+      pir_drop_temps(pe, temps)
+    }
+  }
+}
+
+///| Store an expression into a `mut` POD val struct stack slot.
+fn qbe_emit_mut_pod_store(pe : PirEmit, name : String, ty : Ty, e : LExpr) -> Unit {
+  let (obj, bytes) = qbe_mut_pod_slot(pe, name, ty)
+  if obj.length() == 0 { return }
+  match e {
+    LVar(vn, _) if vn == name => ()
+    _ => qbe_emit_pod_slot_store(pe, obj, bytes, ty, e)
+  }
+}
+
+///| Store a call result into a `mut` POD val struct stack slot (no-op when sret already wrote `obj`).
+fn qbe_store_mut_pod_val(pe : PirEmit, name : String, ty : Ty, res : QbeVal) -> Unit {
+  let (obj, bytes) = qbe_mut_pod_slot(pe, name, ty)
+  if obj.length() == 0 { return }
+  let g = pe.g
+  let reg = qbe_coerce_val(g, res, ty)
+  if reg != obj {
+    qbe_emit(g, "blit " + reg + ", " + obj + ", " + bytes.to_string())
+    if pir_needs_rc(g, res.ty) && !g.immortal_regs.contains(reg) { qbe_rc_dec(g, reg, res.ty) }
+  }
+}
+
+///|
+fn qbe_call_mentions_var(callee : LCallee, args : Array[LArg], name : String) -> Bool {
+  match callee { CClosure(ce) if l_expr_mentions(ce, name) => return true; _ => () }
+  for a in args {
+    match a { AVal(e) | AMut(e) if l_expr_mentions(e, name) => return true; _ => () }
+  }
+  false
+}
+
+///| Choose `%__sret` target for a val struct call; self-aliased `mut` POD writes to a temp slot then blits.
+fn qbe_prepare_sret_val_call(
+  pe : PirEmit,
+  is_assign : Bool,
+  dest : String,
+  ty : Ty,
+  si : StructInfo,
+  callee : LCallee,
+  args : Array[LArg],
+) -> (String, Bool, String, Int) {
+  let g = pe.g
+  if qbe_is_mut_pod_var(pe, dest) && pe.rc_scopes.length() > 0 {
+    let (mobj, mbytes) = qbe_mut_pod_slot(pe, dest, ty)
+    if qbe_call_mentions_var(callee, args, dest) {
+      let tmp = qbe_alloc_sret_val_struct_stack_slot(g, si, pe.rc_scopes.length() - 1)
+      (tmp, true, mobj, mbytes)
+    } else {
+      (mobj, true, "", 0)
+    }
+  } else if !is_assign && dest.length() > 0 && pe.noescape_local_aggs.contains(dest) && pe.rc_scopes.length() > 0 {
+    (qbe_alloc_sret_val_struct_stack_slot(g, si, pe.rc_scopes.length() - 1), true, "", 0)
+  } else if dest.length() == 0 {
+    (qbe_alloc_raw_stack_buf(g, si.field_names.length() * 8), false, "", 0)
+  } else {
+    ("0", false, "", 0)
+  }
+}
+
+///|
+fn qbe_finish_sret_val_call_mut(
+  pe : PirEmit,
+  sret_val_stack : Bool,
+  dest : String,
+  sret_target : String,
+  r : String,
+  ret_ty : Ty,
+  sret_mut_copy : String,
+  sret_mut_bytes : Int,
+) -> QbeVal {
+  let sv = qbe_finish_sret_val_struct_call(pe, sret_val_stack, dest, sret_target, r, ret_ty)
+  if sret_mut_copy.length() > 0 {
+    let g = pe.g
+    qbe_emit(g, "blit " + sret_target + ", " + sret_mut_copy + ", " + sret_mut_bytes.to_string())
+    let pool = g.sret_res_pool
+    let mut i = 0
+    while i < pool.length() {
+      if pool[i].0 == sret_target { pool[i] = (pool[i].0, pool[i].1, pool[i].2, -1); break }
+      i = i + 1
+    }
+    qval(sret_mut_copy, ret_ty)
+  } else {
+    sv
+  }
+}
+
+///| Record an escape-propagation edge when a POD `LSIf`/`LSMatch` branch tail copies `LVar(tv)` into `mdest`.
+fn qbe_pod_branch_body(g : QbeGen, mdest : String, mty : Ty, br : LBlock, cands : Map[String, Bool]) -> LBlock {
+  if mdest.length() > 0 && cands.get(mdest).unwrap_or(false) && qbe_sret_val_struct_pod(g, mty) is Some(_) {
+    match br.tail {
+      Some(LVar(tv, _)) => {
+        if tv != mdest && cands.contains(tv) { cands.set(" " + mdest + " " + tv, true) }
+        return LBlock::{ stmts: br.stmts, tail: None }
+      }
+      _ => ()
+    }
+  }
+  br
+}
+
+///| Collect non-escaping `mut` POD val struct local candidates (single decl, uniform POD type, no `&mut`/capture/shadow).
+fn qbe_collect_mut_pod_cands(
+  g : QbeGen,
+  blk : LBlock,
+  mut_vars : Map[String, Bool],
+  excl : Map[String, Bool],
+  var_tys : Map[String, Ty],
+  cand_order : Array[String],
+  raw_cands : Map[String, Bool],
+) -> Unit {
+  if mut_vars.length() == 0 || var_tys.length() == 0 { return }
+  let seen_ty : Map[String, String] = Map([])
+  let decl_cnt : Map[String, Int] = Map([])
+  let bad : Map[String, Bool] = Map([])
+  let work : Array[LBlock] = [blk]
+  let check_w = fn(n : String, ty : Ty, is_decl : Bool) -> Unit {
+    if n.length() == 0 || !mut_vars.contains(n) || bad.contains(n) { return }
+    if excl.contains(n) || g.boxed_mut_vars.contains(n) { bad.set(n, true); return }
+    match qbe_sret_val_struct_pod(g, ty) {
+      Some(_) => {
+        let ts = ty_to_string(subst_ty(ty, g.cur_type_subst))
+        match seen_ty.get(n) {
+          Some(prev) => if prev != ts { bad.set(n, true) }
+          None => seen_ty.set(n, ts)
+        }
+        if is_decl { decl_cnt.set(n, decl_cnt.get(n).unwrap_or(0) + 1) }
+      }
+      None => bad.set(n, true)
+    }
+  }
+  while work.length() > 0 {
+    match work.pop() {
+      Some(cur) => {
+        for st in cur.stmts {
+          match st {
+            LSLet(n, ty, e) =>
+              if qbe_needs_untyped_val_norm(g, l_expr_ty(e), ty) { bad.set(n, true) } else { check_w(n, ty, true) }
+            LSAssign(n, e) => {
+              let ty = var_tys.get(n).unwrap_or(l_expr_ty(e))
+              if qbe_needs_untyped_val_norm(g, l_expr_ty(e), ty) { bad.set(n, true) } else { check_w(n, ty, false) }
+            }
+            LSLetTuple(ns, _, _) => { for nm in ns { bad.set(nm, true) } }
+            LSSetField(root, _, _, _, _) => bad.set(root, true)
+            LSCall(dest, ty, _, args, mut_outs, is_assign, _) => {
+              for mo in mut_outs { bad.set(mo, true) }
+              for a in args { match a { AMut(LVar(an, _)) => bad.set(an, true); _ => () } }
+              check_w(dest, ty, !is_assign)
+            }
+            LSIf(_, tb, eb, dest, ty) => { check_w(dest, ty, false); work.push(eb); work.push(tb) }
+            LSMatch(_, _, arms, dest, ty) => {
+              check_w(dest, ty, false)
+              for arm in arms {
+                let pvars : Array[String] = []
+                pir_collect_pat_vars(arm.pat, pvars)
+                for pv in pvars { bad.set(pv, true) }
+                work.push(arm.body)
+              }
+            }
+            LSLoop(body) => work.push(body)
+            _ => ()
+          }
+        }
+      }
+      None => ()
+    }
+  }
+  for n in seen_ty.keys() {
+    if !bad.contains(n) && decl_cnt.get(n).unwrap_or(0) <= 1 && !raw_cands.contains(n) {
+      raw_cands.set(n, true)
+      cand_order.push(n)
+    }
+  }
+}
+
 ///| Reserve in the enclosing scope, before entering the scrutinee and arm scopes.
 fn qbe_match_pod_stk_slot(pe : PirEmit, dest : String, ty : Ty, alloc : Bool) -> (String, Int) {
   let g = pe.g
-  if dest.length() == 0 || pe.mut_vars.contains(dest) || g.boxed_mut_vars.contains(dest) ||
+  if dest.length() == 0 || g.boxed_mut_vars.contains(dest) ||
     !pe.noescape_local_aggs.contains(dest) || pe.rc_scopes.length() == 0 {
     return ("", 0)
+  }
+  if pe.mut_vars.contains(dest) {
+    return if alloc { qbe_mut_pod_slot(pe, dest, ty) } else if qbe_sret_val_struct_pod(g, ty) is Some(_) { ("1", 1) } else { ("", 0) }
   }
   match qbe_sret_val_struct_pod(g, ty) {
     Some(si) => {
@@ -79,11 +350,7 @@ fn qbe_match_pod_stk_slot(pe : PirEmit, dest : String, ty : Ty, alloc : Bool) ->
 
 ///| Copy before releasing the arm's temporary owners.
 fn qbe_match_emit_pod_tail(pe : PirEmit, te : LExpr, ty : Ty, stk_dst : String, stk_bytes : Int) -> Unit {
-  let g = pe.g
-  let temps : Array[(String, Ty)] = []
-  let reg = qbe_coerce_val(g, pir_emit_expr_borrowed(pe, te, temps), ty)
-  qbe_emit(g, "blit " + reg + ", " + stk_dst + ", " + stk_bytes.to_string())
-  pir_drop_temps(pe, temps)
+  qbe_emit_pod_slot_store(pe, stk_dst, stk_bytes, ty, te)
 }
 
 ///|
@@ -1017,7 +1284,7 @@ fn qbe_wide_alias_escapes(cands : Map[String, Bool], escaped : Map[String, Bool]
       let mut sp = 1
       while sp < k.length() && k.code_unit_at(sp) != 32 { sp = sp + 1 }
       let alias = slice_str(k, 1, sp)
-      if escaped.contains(alias) || escaped.contains(" " + alias) || mut_vars.contains(alias) {
+      if escaped.contains(alias) || escaped.contains(" " + alias) || (mut_vars.contains(alias) && !cands.get(alias).unwrap_or(false)) {
         let src = slice_str(k, sp + 1, k.length())
         let mark = if cands.get(src).unwrap_or(false) { src } else { " " + src }
         if !escaped.contains(mark) {
