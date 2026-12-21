@@ -5940,6 +5940,53 @@ fn pir_seq_cache[T](mut cache : Option[Array[T]]) -> Array[T] {
 }
 
 ///|
+/// Load only non-owning scalars. The same block cleanup owns these keys
+/// whether the binding is a borrowed array element or an ordinary local.
+fn pir_preload_imm_scalar_flds(
+  pe : PirEmit,
+  tmp : String,
+  ty : Ty,
+  stmts : Array[LStmt],
+  next_i : Int,
+  tail : Option[LExpr],
+  flat_cleanup : Array[String],
+) -> Unit {
+  let g = pe.g
+  if g.target_wasm || tmp == "" || (next_i >= stmts.length() && (tail is None)) ||
+    pe.mut_vars.contains(tmp) || pe.mut_param_set.contains(tmp) ||
+    g.boxed_mut_vars.contains(tmp) || pe.flat_elem_ptrs.contains(tmp) { return }
+  let (sn, targs) = match ty { TStruct(n, ts) => (n, ts); _ => return }
+  if pir_is_packed_val_ty(g, ty) { return }
+  let reg = match pe.ssa_vals.get(tmp) { Some(r) => r; None => return }
+  let si = match pir_lookup_struct_layout(g, sn) { Some(info) if !info.decl.is_val => info; _ => return }
+  let mut fi = 0
+  while fi < si.field_muts.length() && si.field_muts[fi] { fi = fi + 1 }
+  if fi == si.field_muts.length() { return }
+  let counts : Map[String, Int] = Map([])
+  let bar = [false]
+  if !pir_count_imm_flds_blk(stmts, next_i, tail, tmp, counts, bar, [256]) || !bar[0] { return }
+  let mut loaded = 0
+  while fi < si.field_names.length() && loaded < 4 {
+    let f = si.field_names[fi]
+    if !si.field_muts[fi] && counts.get(f).unwrap_or(0) >= 2 {
+      // Instantiate in the struct's scope before applying the caller's substitution.
+      match pir_lookup_struct_field_inst(g, sn, targs, f) {
+        Some((idx, fty)) if pir_is_scalar_map_val_ty(g, fty) => {
+          let key = tmp + "." + f
+          if !pe.flat_field_vals.contains(key) {
+            pe.flat_field_vals.set(key, qbe_load_heap_slot(g, pir_off_ptr(g, reg, idx * 8), subst_ty(fty, g.cur_type_subst)))
+            flat_cleanup.push(key)
+            loaded = loaded + 1
+          }
+        }
+        _ => ()
+      }
+    }
+    fi = fi + 1
+  }
+}
+
+///|
 /// Emits statements in `blk` inside an existing RC scope (helper shared by
 /// `pir_emit_block`, `LSMatch` arms, and `pir_try_emit_fn_decl`).
 fn pir_emit_stmts_seq(
@@ -6163,6 +6210,7 @@ fn pir_emit_stmts_seq(
                           if pir_arr_borrow_scan_stmts(g, pe.lg, stmts, i + 1, scan_end, scan_tail, tmp, mut_root, akind, ety, mut_field, bvis, bst) {
                             if borrow_cert_pin_and_verify(pe, stmts, i, limit, tail, tmp, ae, ArrElemObj(0), Some(ety), mention_cache, pir_seq_cache(mut borrow_oi_defs), pir_seq_cache(mut borrow_oi_effs), eph_cleanup) == Approve {
                               pir_emit_borrowed_arr_get(pe, tmp, flat_ty, args)
+                              pir_preload_imm_scalar_flds(pe, tmp, flat_ty, stmts, i + 1, tail, flat_cleanup)
                               eph_cleanup.push(tmp)
                               did_flat_peep = true
                               i = i + 1
@@ -6181,6 +6229,7 @@ fn pir_emit_stmts_seq(
                           if borrow_oi_ptr_region(pe, stmts, i, limit, tail, tmp, ae, ety, mention_cache, pir_seq_cache(mut borrow_oi_defs), pir_seq_cache(mut borrow_oi_effs)) > i {
                             if borrow_cert_pin_and_verify(pe, stmts, i, limit, tail, tmp, ae, ArrElemObj(0), Some(ety), mention_cache, pir_seq_cache(mut borrow_oi_defs), pir_seq_cache(mut borrow_oi_effs), eph_cleanup) == Approve {
                               pir_emit_borrowed_arr_get(pe, tmp, flat_ty, args)
+                              pir_preload_imm_scalar_flds(pe, tmp, flat_ty, stmts, i + 1, tail, flat_cleanup)
                               eph_cleanup.push(tmp)
                               did_flat_peep = true
                               i = i + 1
@@ -6278,6 +6327,11 @@ fn pir_emit_stmts_seq(
         let mv = qbe_let_move_plan(pe, stmts[i], stmts, i + 1, tail, mention_cache)
         pir_emit_stmt(pe, stmts[i], mv=mv)
         qbe_prune_moved(pe, mv)
+        match stmts[i] {
+          LSLet(tmp, ty, _) | LSCall(tmp, ty, _, _, _, _, _) if ty is TStruct(_, _) =>
+            pir_preload_imm_scalar_flds(pe, tmp, ty, stmts, i + 1, tail, flat_cleanup)
+          _ => ()
+        }
       }
     }
     sret_pod_deaths = qbe_try_schedule_sret_pod_death(pe, stmts, i, limit, tail, mention_cache, sret_pod_deaths)
@@ -7932,6 +7986,25 @@ fn pir_emit_cond_branch(
 }
 
 ///|
+fn pir_sort_loop_uses(keys : Array[String], counts : Map[String, Int], prefix : String) -> Unit {
+  let mut si = 1
+  while si < keys.length() {
+    let cur = keys[si]
+    let cur_c = counts.get(prefix + cur).unwrap_or(0)
+    let mut sj = si - 1
+    while sj >= 0 {
+      let prev = keys[sj]
+      if counts.get(prefix + prev).unwrap_or(0) < cur_c {
+        keys[sj + 1] = prev
+        sj = sj - 1
+      } else { break }
+    }
+    keys[sj + 1] = cur
+    si = si + 1
+  }
+}
+
+///|
 /// Hoists loop-invariant `(len, data_ptr)` container headers into SSA registers
 /// before entering `LSLoop` on Native targets, eliminating repeated dependent
 /// header loads across store-containing loops (QBE has no alias analysis).
@@ -7949,26 +8022,13 @@ fn pir_hoist_loop_arr_hdrs(pe : PirEmit, body : LBlock) -> Array[String] {
   let loop_fresh : Map[String, Bool] = Map([])
   let resized_etys : Map[String, Bool] = Map([])
   let opaque_flag : Array[Bool] = [false]
-  pir_loop_scan_block(pe, body, used_arrs, used_counts, field_cands, disq_arrs, loop_fresh, resized_etys, opaque_flag, 16, true)
+  let mutated_flds : Map[String, Bool] = Map([])
+  let scalar_cands : Array[String] = []
+  let scalar_flds : Map[String, (String, String, Ty, Ty)] = Map([])
+  pir_loop_scan_block(pe, body, used_arrs, used_counts, field_cands, disq_arrs, loop_fresh, resized_etys, opaque_flag, mutated_flds, scalar_cands, scalar_flds, 16, true)
   // Prioritize most-frequently indexed containers (e.g. `stack`, `ops`, `args`
   // ahead of cold `frame_pc`) and cap at 3 to avoid x86-64 register spills.
-  if used_arrs.length() > 3 {
-    let mut si = 1
-    while si < used_arrs.length() {
-      let cur = used_arrs[si]
-      let cur_c = used_counts.get(cur).unwrap_or(0)
-      let mut sj = si - 1
-      while sj >= 0 {
-        let prev = used_arrs[sj]
-        if used_counts.get(prev).unwrap_or(0) < cur_c {
-          used_arrs[sj + 1] = prev
-          sj = sj - 1
-        } else { break }
-      }
-      used_arrs[sj + 1] = cur
-      si = si + 1
-    }
-  }
+  if used_arrs.length() > 3 { pir_sort_loop_uses(used_arrs, used_counts, "") }
   let mut i = 0
   let mut bytes_take_checked = false
   let mut bytes_may_take = false
@@ -8050,6 +8110,33 @@ fn pir_hoist_loop_arr_hdrs(pe : PirEmit, body : LBlock) -> Array[String] {
     }
     i = i + 1
   }
+  if scalar_cands.length() > 4 { pir_sort_loop_uses(scalar_cands, used_counts, "#f:") }
+  let may_write_any = opaque_flag[0] || mutated_flds.contains("*")
+  let mut loaded = 0
+  for k in scalar_cands {
+    if loaded == 4 { break }
+    if used_counts.get("#f:" + k).unwrap_or(0) < 4 || pe.flat_field_vals.contains(k) { continue }
+    match scalar_flds.get(k) {
+      Some((v, f, sty, fty)) => match sty {
+        TStruct(sn, _) if !pe.mut_vars.contains(v) && !pe.mut_param_set.contains(v) &&
+          !g.boxed_mut_vars.contains(v) && !disq_arrs.contains(v) && !pe.flat_elem_ptrs.contains(v) &&
+          !pir_is_packed_val_ty(g, sty) =>
+          match (pe.ssa_vals.get(v), pir_lookup_struct_layout(g, sn)) {
+            (Some(reg), Some(si)) => {
+              let idx = l_field_index(si, f)
+              if !si.decl.is_val && idx >= 0 && (!si.field_muts[idx] || (!may_write_any && !mutated_flds.contains(f))) {
+                pe.flat_field_vals.set(k, qbe_load_heap_slot(g, pir_off_ptr(g, reg, idx * 8), subst_ty(fty, g.cur_type_subst)))
+                hoisted.push("#f:" + k)
+                loaded = loaded + 1
+              }
+            }
+            _ => ()
+          }
+        _ => ()
+      }
+      None => ()
+    }
+  }
   hoisted
 }
 
@@ -8076,8 +8163,13 @@ fn pir_hoist_arr_hdr_pair(
 fn pir_unhoist_loop_arr_hdrs(pe : PirEmit, hoisted : Array[String]) -> Unit {
   let mut i = 0
   while i < hoisted.length() {
-    pe.hoisted_arr_hdrs.remove(hoisted[i])
-    pe.hoisted_arr_hdrs.remove(hoisted[i] + "#cap")
+    let h = hoisted[i]
+    if starts_with_str(h, "#f:") {
+      pe.flat_field_vals.remove(h.slice(3, h.length()))
+    } else {
+      pe.hoisted_arr_hdrs.remove(h)
+      pe.hoisted_arr_hdrs.remove(h + "#cap")
+    }
     i = i + 1
   }
 }
