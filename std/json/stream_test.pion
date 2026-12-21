@@ -189,6 +189,10 @@ test "broken \\u escapes" {
 test "number text is Double::to_string, plus .0 on integral text" {
   let cases : Array[(Double, String)] = [
     (0.0, "0.0"), (-0.0, "-0.0"), (1.0, "1.0"), (0.1, "0.1"), (100.0, "100.0"), (1.0e14, "100000000000000.0"),
+    (-1.0, "-1.0"), (0.5, "0.5"), (-0.5, "-0.5"), (4503599627370495.0, "4503599627370495.0"),
+    (4503599627370495.5, "4503599627370495.5"), (4503599627370496.0, "4503599627370496.0"),
+    (9999999999999998.0, "9999999999999998.0"), (-1.0e16, "-1e+16"),
+    (0.0 / 0.0, "null"), (1.0 / 0.0, "null"), (-1.0 / 0.0, "null"),
     (1.0e15, "1000000000000000.0"), (1.0e16, "1e+16"), (1.0e-5, "0.00001"), (1.0e-7, "1e-7"), (5.0e-324, "5e-324"),
     (1.7976931348623157e308, "1.7976931348623157e+308"), (-1.5e-300, "-1.5e-300"), (123.456, "123.456"),
   ]
@@ -1534,6 +1538,8 @@ fn st_check_decimal(text : String) -> Unit {
 
 test "read_double decimal midpoints, table bounds and fallback" {
   for text in [
+    "0", "-0", "0.0", "0.000000123456789", "1e5", "1.5e-20",
+    "1.234567890123456789", "-1.2345678901234567890", "9999999999999999999.1",
     "9007199254740992.5", "9007199254740993.5", "-9007199254740992.5", "-0.0", "0.000000000000000000000001",
     "12345678901234567890", "1.23456789012345678901", "9999999999999999999", "1e-12", "-2.5E+17",
   ] {
@@ -1570,7 +1576,7 @@ test "read_double decimal midpoints, table bounds and fallback" {
       frac = frac + 1
     }
   }
-  for text in ["01", "1.", "-.5", "1.e2", "00.5", "-", "1e", "1E+"] {
+  for text in ["01", "1.", "-.5", "1.e2", "00.5", "00.1", "-", "-x", "1e", "1E+"] {
     let ns = num_scan_new()
     num_scan(ns, text, 0)
     let r = reader(text)
@@ -1603,5 +1609,29 @@ test "write_json_string SIMD and scalar tails through 33 bytes" {
       }
     }
     n = n + 1
+  }
+}
+
+test "read_array compact separators and error paths" {
+  for text in ["[]", "[1]", "[1,2,3]", "[1, 2, 3]"] {
+    let result : Result[Array[Int], DecodeError] = array_from_str(text)
+    let want = if text == "[1, 2, 3]" { "[1,2,3]" } else { text }
+    assert_true(result.is_ok() && array_to_string(result.unwrap_or([])) == want, text)
+  }
+  let nested = "[[1,2],[3,4]]"
+  let rows : Result[Array[JsonValue], DecodeError] = array_from_str(nested)
+  assert_true(array_to_string(rows.unwrap_or([])) == nested, nested)
+  for text in ["[1,]", "[1, ]", "[1,", "[1,x]"] {
+    let result : Result[Array[Int], DecodeError] = array_from_str(text)
+    match result {
+      Ok(_) => assert_true(false, text)
+      Err(e) => if text == "[1,x]" {
+        assert_true(e.path() == "$[1]" && e.offset == 3, e.to_string())
+      } else if text != "[1," {
+        assert_true(e.kind is Syntax && e.reason == "trailing comma in array", e.to_string())
+      } else {
+        assert_true(e.offset == text.length(), e.to_string())
+      }
+    }
   }
 }

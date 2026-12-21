@@ -254,12 +254,16 @@ fn num_is_finite(d : Double) -> Bool {
 /// fixed-point value (neither `.` nor `e`), so the value reads back as a float.
 /// NaN and +/-Infinity have no JSON form: `null`.
 pub fn write_json_double(sb : StringBuilder, d : Double) -> Unit {
-  if !num_is_finite(d) {
+  let ab = d.to_bits() & 0x7FFFFFFFFFFFFFFFL
+  if ab >= 0x7FF0000000000000L {
     sb.write_string("null")
     return
   }
   sb.write_double(d)
-  if d == 0.0 || (d.abs() < 1.0e16 && d.to_int64().to_double() == d) {
+  // Fixed-point integers stop at 1e16. From 1 to 2^52, isolate the
+  // fractional bits by shifting out 12 + the unbiased exponent (12..63).
+  if ab == 0L || (ab >= 0x3FF0000000000000L && ab < 0x4341C37937E08000L &&
+    (ab >= 0x4330000000000000L || (ab.to_uint64() << ((ab >> 52).to_int() - 1011)) == 0UL)) {
     sb.write_string(".0")
   }
 }
@@ -316,10 +320,19 @@ fn num_eisel_lemire(w0 : UInt64, q : Int, neg : Bool) -> Double {
   let lz = w0.reinterpret_as_int64().leading_zeros()
   let w = w0 << lz
   let idx = q + 22
-  let (hi, lo) = num_umul128(w, num_pow5_hi[idx])
-  let mut upper = hi
+  let b = num_pow5_hi[idx]
+  let mask = 0xffffffffUL
+  let ah = w >> 32
+  let bh = b >> 32
+  let al = w & mask
+  let bl = b & mask
+  let p = al * bl
+  let t = ah * bl + (p >> 32)
+  let u = al * bh + (t & mask)
+  let mut upper = ah * bh + (t >> 32) + (u >> 32)
   // Only a carry across all nine discarded bits can change the guard bit.
   if (upper & 511UL) == 511UL && q < 0 {
+    let lo = (u << 32) | (p & mask)
     let (extra, _) = num_umul128(w, num_pow5_lo_neg[idx])
     let lower = lo + extra
     if lower < lo {
