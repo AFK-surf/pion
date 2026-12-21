@@ -6753,3 +6753,84 @@ test "pir callbacks invalidate mutable loop loads and block preloads respect lex
     assert_true(!pe.flat_field_vals.contains("p.second"), "shadowed root")
   }
 }
+
+///|
+test "pir_verify_boundary arithmetic and reverse calls" {
+  for row in [
+    ("Int", "Int", "x + y", true),
+    ("UInt", "UInt", "x >> 16U", true),
+    ("UInt", "UInt", "x >> SHIFT", true),
+    ("Int", "Int", "x / 10", true),
+    ("Int", "Int", "x / -2", true),
+    ("Double", "Double", "x / 2.0", true),
+    ("Int", "Int", "x / y", false),
+    ("Int", "Int", "x % y", false),
+    ("Int", "Int", "x << y", false),
+    ("Int", "Int", "x >> y", false),
+    ("UInt", "Int", "x >> y", false),
+    ("UInt", "UInt", "x >> 32U", false),
+    ("Byte", "Int", "x << 8", false),
+    ("Int", "Int", "x / 0", false),
+    ("Int", "Int", "x / -1", false),
+  ] {
+    let (ty, rhs, expr, safe) = row
+    let sig = "(x : " + ty + ", y : " + rhs + ") -> " + ty
+    let src = "let SHIFT : UInt = 16U\n" + (if ty == "Double" { "" } else { "#verify\n" }) +
+      "pub fn leaf" + sig + " { " + expr + " }\npub fn caller" + sig + " { leaf(x, y) }\n"
+    let cr = check_source_files_full("boundary", ["boundary.pion"], [src])
+    assert_true(cr.diagnostics.length() == 0, src + check_result_to_json(cr.diagnostics))
+    // The frontend forbids verified floating arithmetic. Exercise the backend
+    // independently by marking the checked declaration after type checking.
+    if ty == "Double" {
+      match cr.tc.fns.get("leaf") { Some(fi) => fi.decl.is_verify = true; None => panic() }
+    }
+    let ssa = emit_qbe_package_with_tc(cr.pkg, cr.tc, true).ssa
+    let w = if ty == "Byte" { "l" } else if ty == "Double" { "d" } else { "w" }
+    let caller = j2_extract_fn(ssa, "function " + w + " $pion_fn_caller(")
+    assert_true(caller != "", src + ssa)
+    if safe {
+      assert_true(!caller.contains("call $"), src + caller)
+    } else {
+      assert_true(caller.contains("call $pion_fn_leaf("), src + caller)
+      assert_true(j2_extract_fn(ssa, "function " + w + " $pion_fn_leaf(").contains("call $pion_panic("), src + ssa)
+    }
+  }
+  let src =
+    #|pub fn plain(x : Int) -> Int { x + 1 }
+    #|pub fn reverse(x : Int) -> Int { plain(x) }
+  let cr = check_source_files_full("reverse", ["reverse.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  match cr.tc.fns.get("reverse") { Some(fi) => fi.decl.is_verify = true; None => panic() }
+  let ssa = emit_qbe_package_with_tc(cr.pkg, cr.tc, true).ssa
+  assert_true(j2_extract_fn(ssa, "function w $pion_fn_reverse(").contains("call $pion_fn_plain("), ssa)
+}
+
+///|
+test "pir_verify_boundary generic cache and read-only loop" {
+  let src =
+    #|#verify
+    #|fn quotient[T](_tag : T, x : Int, d : Int) -> Int { x / d }
+    #|#verify
+    #|pub fn first(x : Int, d : Int) -> Int { quotient(x, x, d) }
+    #|pub fn second(x : Int, d : Int) -> Int { quotient(x, x, d) }
+    #|#verify
+    #|pub fn count(xs : Array[Int]) -> Int {
+    #|  let mut n = 0
+    #|  while n < xs.length() { n = n + 1 }
+    #|  n
+    #|}
+  let cr = check_source_files_full("boundary", ["boundary.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let g = qbe_new(cr.tc, true, false)
+  let lg = pir_get_lg(g)
+  let ctx = pir_new_inline_ctx_for_block(g, lg, LBlock::{ stmts: [], tail: None }, [], [])
+  let key = "fn:boundary::quotient"
+  g.in_verify = true
+  assert_true(pir_get_inline_cand_in(ctx, key, [TInt], Map([])) is Some(_), "warm verified cache")
+  g.in_verify = false
+  assert_true(pir_get_inline_cand_in(ctx, key, [TInt], Map([])) is None, "verified candidate escaped")
+  assert_true(pir_fn_no_arr_mut_vis(g, lg, "fn:boundary::count", 1, "", [], [0, 256, 0], 1, TInt), "read-only loop")
+  let ssa = emit_qbe_package_with_tc(cr.pkg, cr.tc, true).ssa
+  assert_true(j2_extract_fn(ssa, "function w $pion_fn_first(").contains("call $pion_panic("), ssa)
+  assert_true(j2_extract_fn(ssa, "function w $pion_fn_second(").contains("call $pion_fn_quotient"), ssa)
+}
