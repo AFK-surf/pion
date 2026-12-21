@@ -1766,7 +1766,7 @@ Body:
 				}
 			}
 			if (i + 1 < &b->ins[b->nins] && i + 1 != cbz_ins && i + 1 != flag_ins
-			&& (i->op == Oshl || i->op == Oshr || i->op == Osar) && KBASE(i->cls) == 0
+			&& (i->op == Oshl || i->op == Oshr || i->op == Osar || i->op == Oror) && KBASE(i->cls) == 0
 			&& isreg(i->to) && isreg(i->arg[0]) && i->arg[0].val != SP
 			&& rtype(i->arg[1]) == RCon) {
 				Con *sc = &fn->con[i->arg[1].val];
@@ -1774,32 +1774,25 @@ Body:
 					uint maxsh = (i->cls == Kl) ? 63u : 31u;
 					uint sh = (uint)sc->bits.i & maxsh;
 					const char *shname = (i->op == Oshl) ? "lsl"
-						: (i->op == Oshr ? "lsr" : "asr");
+						: (i->op == Oshr ? "lsr" : i->op == Osar ? "asr" : "ror");
 					Ins *i1 = i + 1;
 					if (sh >= 1 && i1->cls == i->cls && isreg(i1->to) && i1->to.val != SP
 					&& (req(i1->to, i->to) || arm64_reg_dead_after(fn, i1 + 1, &b->ins[b->nins], i->to, live_out))) {
-						if (i1->op == Oadd
-						&& ((isreg(i1->arg[0]) && i1->arg[0].val != SP && req(i1->arg[1], i->to) && !req(i1->arg[0], i->to))
-						 || (isreg(i1->arg[1]) && i1->arg[1].val != SP && req(i1->arg[0], i->to) && !req(i1->arg[1], i->to)))) {
-							Ref ra_ref = req(i1->arg[1], i->to) ? i1->arg[0] : i1->arg[1];
+						const char *opname =
+							i1->op == Oadd && i->op != Oror ? "add" :
+							i1->op == Osub && i->op != Oror ? "sub" :
+							i1->op == Oand ? "and" :
+							i1->op == Oor ? "orr" :
+							i1->op == Oxor ? "eor" : 0;
+						Ref ra_ref = req(i1->arg[1], i->to) ? i1->arg[0]
+							: i1->op != Osub && req(i1->arg[0], i->to) ? i1->arg[1] : R;
+						if (opname && isreg(ra_ref)
+						&& ra_ref.val != SP && !req(ra_ref, i->to)) {
 							char rd[4], rbase[4], rsh[4];
 							strcpy(rd, rname(i1->to.val, i1->cls));
 							strcpy(rbase, rname(ra_ref.val, i->cls));
 							strcpy(rsh, rname(i->arg[0].val, i->cls));
-							fprintf(e->f, "\tadd\t%s, %s, %s, %s #%u\n", rd, rbase, rsh, shname, sh);
-							if (last_w32 == i->to.val)
-								last_w32 = -1;
-							last_w32 = w32_def_reg(i1, last_w32);
-							i++;
-							continue;
-						}
-						if (i1->op == Osub && isreg(i1->arg[0]) && i1->arg[0].val != SP
-						&& req(i1->arg[1], i->to) && !req(i1->arg[0], i->to)) {
-							char rd[4], rbase[4], rsh[4];
-							strcpy(rd, rname(i1->to.val, i1->cls));
-							strcpy(rbase, rname(i1->arg[0].val, i->cls));
-							strcpy(rsh, rname(i->arg[0].val, i->cls));
-							fprintf(e->f, "\tsub\t%s, %s, %s, %s #%u\n", rd, rbase, rsh, shname, sh);
+							fprintf(e->f, "\t%s\t%s, %s, %s, %s #%u\n", opname, rd, rbase, rsh, shname, sh);
 							if (last_w32 == i->to.val)
 								last_w32 = -1;
 							last_w32 = w32_def_reg(i1, last_w32);
