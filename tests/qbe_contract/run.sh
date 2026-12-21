@@ -1385,3 +1385,116 @@ EOF
 "$CC_BIN" -O2 "$TMP/e184_main.o" "$TMP/e184_host.o" -o "$TMP/e184_run_obj"
 "$TMP/e184_run_obj"
 echo "[PASS] ssa_obj_live_speed: 6 targets (-K, text + --obj) + ssa boundaries/neg-phi/selfloop + rpo-liveness + live-pool-gt64 + host run"
+
+# Check both emitters, including each commutative order and the call barrier.
+for t in arm64 arm64_apple arm64_win; do
+    "$QBE" -K -t "$t" -o "$TMP/$t.s" "$DIR/arm64_shift_alu.ssa"
+    "$QBE" -K -t "$t" --obj -o "$TMP/$t.o" "$DIR/arm64_shift_alu.ssa"
+done
+python3 - "$TMP" "$CC_BIN" "$QBE" "$DIR/arm64_shift_alu.ssa" <<'PY'
+import platform, re, shutil, struct, subprocess, sys
+from pathlib import Path
+
+tmp = Path(sys.argv[1])
+shifts = dict(shl='lsl', shr='lsr', sar='asr', ror='ror')
+ops = {'add': 'add', 'sub': 'sub', 'and': 'and', 'or': 'orr', 'xor': 'eor'}
+cases = {}
+for cls in 'wl':
+    for shift, mnemonic in shifts.items():
+        for op, alu in ops.items():
+            for side in ('r' if op == 'sub' else 'rl'):
+                name = f'sa_{cls}_{shift}_{op}_{side}'
+                cases[name] = None if shift == 'ror' and op in ('add', 'sub') else (alu, mnemonic)
+    for guard in ('reverse', 'multi', 'same_add', 'same_or', 'same_xor', 'call', 'zero', 'wide'):
+        cases[f'sa_{cls}_{guard}'] = None
+
+def code(path):
+    # Concatenate executable sections in emission order (ELF uses one per function).
+    data = path.read_bytes()
+    if data.startswith(b'\x7fELF'):
+        off, = struct.unpack_from('<Q', data, 40)
+        stride, count = struct.unpack_from('<HH', data, 58)
+        sections = [struct.unpack_from('<IIQQQQ', data, off + i*stride) for i in range(count)]
+        return b''.join(data[p:p+n] for _, typ, flags, _, p, n in sections if typ == 1 and flags & 4)
+    if data.startswith(b'\xcf\xfa\xed\xfe'):
+        n, p = struct.unpack_from('<QI', data, data.index(b'__text\0') + 40)
+        return data[p:p+n]
+    assert data[:2] == b'\x64\xaa'  # ARM64 COFF
+    sections = [struct.unpack_from('<8s8xII', data, 20 + 40*i)
+                for i in range(struct.unpack_from('<H', data, 2)[0])]
+    return b''.join(data[p:p+n] for name, n, p in sections if name.startswith(b'.text'))
+
+assembler = None
+if shutil.which('aarch64-linux-gnu-as'):
+    assembler = ['aarch64-linux-gnu-as']
+elif platform.system() == 'Darwin' and shutil.which('as'):
+    assembler = ['as', '-arch', 'arm64']
+elif shutil.which('clang') and 'aarch64' in subprocess.check_output(['clang', '--print-targets'], text=True):
+    assembler = ['clang', '--target=aarch64-linux-gnu', '-c']
+
+for target in ('arm64', 'arm64_apple', 'arm64_win'):
+    asm = (tmp / (target + '.s')).read_text()
+    bodies = dict(re.findall(r'^_?(sa_\w+):\n(.*?)^/\* end function', asm, re.M | re.S))
+    assert bodies.keys() == cases.keys(), (target, bodies.keys() ^ cases.keys())
+    for name, body in bodies.items():
+        expected = cases[name]
+        fused = re.findall(r'^\s*(add|sub|and|orr|eor)\s+.*?, (lsl|lsr|asr|ror) #(\d+)', body, re.M)
+        assert fused == ([(*expected, '5')] if expected else []), (target, name, body)
+        standalone = re.findall(r'^\s*(lsl|lsr|asr|ror)\s', body, re.M)
+        if expected:
+            assert not standalone, (target, name, body)
+        elif '_ror_' in name:
+            assert standalone == ['ror'] and '\t' + name.split('_')[3] + '\t' in body, (target, name, body)
+        elif name.endswith('_call'):
+            assert body.index('\tlsl\t') < body.index('\tbl\t'), (target, name, body)
+        elif not name.endswith('_zero'):
+            assert standalone == ['lsl'], (target, name, body)
+    obj = code(tmp / (target + '.o'))
+    assert obj
+    if assembler:
+        # Only directives vary between formats. Assemble all instructions together
+        # with external calls left unresolved, matching the object relocation sites.
+        src = tmp / 'instructions.s'
+        src.write_text('.text\n' + ''.join(line for line in asm.splitlines(True) if line.startswith('\t')))
+        ref = tmp / 'reference.o'
+        subprocess.run(assembler + ['-o', str(ref), str(src)], check=True)
+        assert obj == code(ref), (target, 'shift ALU text/object mismatch')
+    print('[PASS]', target, 'shift ALU: 66 fusions, 22 guards,', len(obj), 'bytes, assembler:', assembler)
+
+# Independent integer oracle, including negative inputs to arithmetic right shift.
+driver = ['#include <stdint.h>', 'uint32_t sa_id_w(uint32_t y) { return y; }',
+          'uint64_t sa_id_l(uint64_t y) { return y; }', 'int main(void) {']
+for idx, name in enumerate(cases, 1):
+    _, cls, kind, *rest = name.split('_')
+    bits = 32 if cls == 'w' else 64
+    mask = (1 << bits) - 1
+    typ = f'uint{bits}_t'
+    driver.append(f'extern {typ} {name}({typ}, {typ});')
+    for x, y in [(0, mask), (mask, 0), (0x91234567abcdef01 & mask, 0xabcdef0187654321 & mask)]:
+        a, s = y + 3, (x << 5) & mask
+        if kind in shifts:
+            signed = x if x < 1 << (bits-1) else x - (1 << bits)
+            v = dict(shl=s, shr=x >> 5, sar=signed >> 5, ror=(x >> 5) | (x << (bits-5)))[kind]
+            want = {'add': a+v, 'sub': (a-v)^x, 'and': a&v, 'or': a|v, 'xor': a^v}[rest[0]]
+        else:
+            want = {'reverse': s-y, 'multi': s-(y^s), 'call': y^s, 'zero': a^x,
+                    'wide': a^(x<<1), 'same_add': s+s, 'same_or': s, 'same_xor': 0}[name.split('_', 2)[2]]
+        driver.append(f'if ({name}({x}ULL, {y}ULL) != {want & mask}ULL) return {idx};')
+driver.append('return 0; }')
+src, exe = tmp / 'shift.c', tmp / 'shift.exe'
+src.write_text('\n'.join(driver))
+host = platform.system()
+if platform.machine().lower() in ('arm64', 'aarch64'):
+    target = {'Darwin': 'arm64_apple', 'Windows': 'arm64_win'}.get(host, 'arm64')
+    subprocess.run([sys.argv[2], str(src), str(tmp / (target + '.o')), '-o', str(exe)], check=True)
+    subprocess.run([str(exe)], check=True)
+elif shutil.which('aarch64-linux-gnu-gcc') and shutil.which('qemu-aarch64'):
+    subprocess.run(['aarch64-linux-gnu-gcc', '-static', str(src), str(tmp / 'arm64.o'), '-o', str(exe)], check=True)
+    subprocess.run(['qemu-aarch64', str(exe)], check=True)
+else:
+    print('[SKIP] ARM64 execution unavailable, running oracle on host')
+    subprocess.run([sys.argv[3], '-K', '--obj', '-o', str(tmp / 'host.o'), sys.argv[4]], check=True)
+    subprocess.run([sys.argv[2], str(src), str(tmp / 'host.o'), '-o', str(exe)], check=True)
+    subprocess.run([str(exe)], check=True)
+print('[PASS] shift ALU: 264 return values')
+PY

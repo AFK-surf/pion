@@ -918,6 +918,74 @@ seljmp(Blk *b, Fn *fn)
 	}
 }
 
+static int
+is_shift_alu_pair(Fn *fn, Ins *d, Ins *u)
+{
+	Ref other;
+	Con *sc;
+	uint maxsh;
+
+	if (!d || (d->op != Oshl && d->op != Oshr && d->op != Osar && d->op != Oror)
+	|| KBASE(d->cls) || d->cls != u->cls
+	|| (d->op == Oror && (u->op == Oadd || u->op == Osub))
+	|| rtype(d->to) != RTmp || isreg(d->to) || fn->tmp[d->to.val].nuse != 1
+	|| rtype(d->arg[0]) != RTmp || isreg(d->arg[0]) || fn->tmp[d->arg[0].val].slot != -1
+	|| rtype(d->arg[1]) != RCon)
+		return 0;
+	sc = &fn->con[d->arg[1].val];
+	maxsh = d->cls == Kl ? 63u : 31u;
+	if (sc->type != CBits || (d->op == Oror ? !((uint)sc->bits.i & maxsh)
+		: sc->bits.i < 1 || sc->bits.i > (int64_t)maxsh))
+		return 0;
+	if (req(u->arg[1], d->to))
+		other = u->arg[0];
+	else if (u->op != Osub && req(u->arg[0], d->to))
+		other = u->arg[1];
+	else
+		return 0;
+	return !req(other, d->to) && rtype(other) == RTmp && !isreg(other)
+		&& fn->tmp[other.val].slot == -1;
+}
+
+static void
+sink_shifted_alu(Fn *fn)
+{
+	Blk *b;
+	Ins *u, *d, *p, shift;
+	int k, a;
+
+	for (b=fn->start; b; b=b->link)
+	for (k=(int)b->nins-1; k>=2; k--) {
+		u = &b->ins[k];
+		if (KBASE(u->cls) || (u->op != Oadd && u->op != Osub
+		&& u->op != Oand && u->op != Oor && u->op != Oxor))
+			continue;
+		/* Only the two local definitions can match. Pick the nearest
+		 * before walking back, so unrelated ALUs cost constant time. */
+		d = 0;
+		for (a=0; a<2; a++) {
+			p = blkdef(b, u, u->arg[a], fn);
+			if (is_shift_alu_pair(fn, p, u) && (!d || p > d))
+				d = p;
+		}
+		if (!d || d == u-1)
+			continue;
+		for (p=u-1; p>d; p--)
+			if (p->op == Ocall || req(p->to, d->arg[0])
+			|| req(p->arg[0], d->to) || req(p->arg[1], d->to))
+				break;
+		if (p != d)
+			continue;
+		shift = *d;
+		memmove(d, d+1, (size_t)(u-1-d) * sizeof *d);
+		u[-1] = shift;
+		/* blkdef and ssadef keep pointers into the instruction array. */
+		for (p=d; p<u; p++)
+			if (rtype(p->to) == RTmp && !isreg(p->to) && fn->tmp[p->to.val].ndef == 1)
+				fn->tmp[p->to.val].def = p;
+	}
+}
+
 void
 arm64_isel(Fn *fn)
 {
@@ -965,6 +1033,7 @@ arm64_isel(Fn *fn)
 		}
 	}
 
+	sink_shifted_alu(fn);
 	for (b=fn->start; b; b=b->link) {
 		curi = &insb[NIns];
 		for (sb=(Blk*[3]){b->s1, b->s2, 0}; *sb; sb++)

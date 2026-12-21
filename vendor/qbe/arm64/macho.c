@@ -2854,43 +2854,33 @@ arm64_macho_fn1(Fn *fn, int far, uint64_t *gpr_out, uchar *tbzp, const TailPlan 
 				}
 			}
 			if (i + 1 < &b->ins[b->nins] && i + 1 != cbz_ins && i + 1 != flag_ins
-			&& (i->op == Oshl || i->op == Oshr || i->op == Osar) && KBASE(i->cls) == 0
+			&& (i->op == Oshl || i->op == Oshr || i->op == Osar || i->op == Oror) && KBASE(i->cls) == 0
 			&& isreg(i->to) && isreg(i->arg[0]) && i->arg[0].val != SP
 			&& rtype(i->arg[1]) == RCon) {
 				Con *sc = &fn->con[i->arg[1].val];
 				if (sc->type == CBits) {
 					uint32_t maxsh = (i->cls == Kl) ? 63u : 31u;
 					uint32_t sh = (uint32_t)sc->bits.i & maxsh;
-					uint32_t sh_type = (i->op == Oshl) ? 0u : (i->op == Oshr ? 1u : 2u);
+					uint32_t sh_type = (i->op == Oshl) ? 0u : (i->op == Oshr ? 1u : i->op == Osar ? 2u : 3u);
 					Ins *i1 = i + 1;
 					if (sh >= 1 && i1->cls == i->cls && isreg(i1->to) && i1->to.val != SP
 					&& (req(i1->to, i->to) || me_reg_dead_after(fn, i1 + 1, &b->ins[b->nins], i->to, live_out))) {
 						uint32_t sf = (i->cls == Kl) ? 1u : 0u;
-						if (i1->op == Oadd
-						&& ((isreg(i1->arg[0]) && i1->arg[0].val != SP && req(i1->arg[1], i->to) && !req(i1->arg[0], i->to))
-						 || (isreg(i1->arg[1]) && i1->arg[1].val != SP && req(i1->arg[0], i->to) && !req(i1->arg[1], i->to)))) {
-							Ref ra = req(i1->arg[1], i->to) ? i1->arg[0] : i1->arg[1];
-							/* add rd, ra, rn, <lsl|lsr|asr> #sh */
-							emit_u32(0x0b000000u | (sf << 31)
+						uint32_t base =
+							i1->op == Oadd && i->op != Oror ? 0x0b000000u :
+							i1->op == Osub && i->op != Oror ? 0x4b000000u :
+							i1->op == Oand ? 0x0a000000u :
+							i1->op == Oor ? 0x2a000000u :
+							i1->op == Oxor ? 0x4a000000u : 0;
+						Ref ra_ref = req(i1->arg[1], i->to) ? i1->arg[0]
+							: i1->op != Osub && req(i1->arg[0], i->to) ? i1->arg[1] : R;
+						if (base && isreg(ra_ref)
+						&& ra_ref.val != SP && !req(ra_ref, i->to)) {
+							emit_u32(base | (sf << 31)
 								| (sh_type << 22)
 								| (greg(i->arg[0].val) << 16)
 								| (sh << 10)
-								| (greg(ra.val) << 5)
-								| greg(i1->to.val));
-							if (last_w32 == i->to.val)
-								last_w32 = -1;
-							last_w32 = me_w32_def_reg(i1, last_w32);
-							i++;
-							continue;
-						}
-						if (i1->op == Osub && isreg(i1->arg[0]) && i1->arg[0].val != SP
-						&& req(i1->arg[1], i->to) && !req(i1->arg[0], i->to)) {
-							/* sub rd, ra, rn, <lsl|lsr|asr> #sh */
-							emit_u32(0x4b000000u | (sf << 31)
-								| (sh_type << 22)
-								| (greg(i->arg[0].val) << 16)
-								| (sh << 10)
-								| (greg(i1->arg[0].val) << 5)
+								| (greg(ra_ref.val) << 5)
 								| greg(i1->to.val));
 							if (last_w32 == i->to.val)
 								last_w32 = -1;
