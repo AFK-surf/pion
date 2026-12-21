@@ -7229,3 +7229,130 @@ test "mono non-RC Array::push preserves values across capacity growth" {
     }
   }
 }
+
+
+///|
+val struct PirFlatRcItem {
+  id : Int64
+  tag : String
+}
+
+///|
+fn pir_flat_rc_score(x : PirFlatRcItem) -> Int64 {
+  x.id + x.tag.length().to_int64()
+}
+
+///|
+fn pir_flat_rc_evil(x : PirFlatRcItem, xs : Array[PirFlatRcItem]) -> Int64 {
+  let mut k = 0
+  while k < 32 {
+    xs.push(PirFlatRcItem::{ id: k.to_int64(), tag: "grow-" + k.to_string() })
+    k = k + 1
+  }
+  x.id + x.tag.length().to_int64()
+}
+
+///|
+fn pir_flat_rc_clone(xs : Array[PirFlatRcItem], i : Int) -> PirFlatRcItem {
+  let v = xs[i]
+  v
+}
+
+///|
+test "flat_elem_ptrs direct agg_noescape call and non-POD flat_get stack agg codegen" {
+  let src =
+    #|val struct Item { id : Int64, tag : String }
+    #|pub fn score(x : Item) -> Int64 {
+    #|  let mut acc = x.id
+    #|  let mut k = 0
+    #|  while k < x.tag.length() {
+    #|    acc = acc + x.tag.code_unit_at(k).to_int64()
+    #|    k = k + 1
+    #|  }
+    #|  acc
+    #|}
+    #|pub fn direct_call(xs : Array[Item], i : Int) -> Int64 { score(xs[i]) }
+    #|pub fn mut_callee(x : Item, xs : Array[Item]) -> Int64 {
+    #|  let mut k = 0
+    #|  while k < 16 {
+    #|    xs.push(Item::{ id: k.to_int64(), tag: "z" })
+    #|    k = k + 1
+    #|  }
+    #|  score(x)
+    #|}
+    #|pub fn mut_call_blocked(xs : Array[Item]) -> Int64 { mut_callee(xs[0], xs) }
+    #|pub fn escape_box(x : Item) -> Option[Item] { Some(x) }
+    #|pub fn escape_call_blocked(xs : Array[Item]) -> Option[Item] { escape_box(xs[0]) }
+    #|pub fn swap_and_pivot(xs : Array[Item], i : Int, j : Int) -> Int64 {
+    #|  let t = xs[i]
+    #|  xs[i] = xs[j]
+    #|  xs[j] = t
+    #|  let pivot = xs[i]
+    #|  let mut acc = 0L
+    #|  let mut k = 0
+    #|  while k < xs.length() {
+    #|    acc = acc + score(xs[k]) + score(pivot)
+    #|    k = k + 1
+    #|  }
+    #|  acc
+    #|}
+    #|pub fn copy_ret_item(xs : Array[Item], i : Int) -> Item {
+    #|  let v = xs[i]
+    #|  v
+    #|}
+  let cr = check_source_files_full("flat_noesc", ["flat_noesc.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let ssa = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "").ssa
+  let body = fn(name : String) -> String {
+    pir_test_extract_fn_ssa(ssa, "$pion_fn_" + name + "(")
+  }
+  // Part A positive: direct_call passes the flat element slot pointer directly (0 alloc, 0 RC).
+  let dc = body("direct_call")
+  assert_true(dc.length() > 0 && !dc.contains("$pion_alloc") && !pqt_has_box(dc) &&
+    !dc.contains("$pion_rc_") && dc.contains("call $pion_fn_score("), dc)
+  // Part A negative 1: mut_callee resizes xs, so borrow_cert_slot_ptr rejects raw slot pointer;
+  // Part B still materializes a stack copy with RC inc/dec so the element survives reallocation.
+  let mc = body("mut_call_blocked")
+  assert_true(mc.length() > 0 && mc.contains("alloc8 16") && mc.contains("$pion_rc_inc") &&
+    mc.contains("call $pion_fn_mut_callee("), mc)
+  // Part A & B negative 2: escaping callee must heap-box via flat_unbox / alloc.
+  let ec = body("escape_call_blocked")
+  assert_true(ec.length() > 0 && (ec.contains("$pion_alloc") || pqt_has_box(ec)), ec)
+  // Part B positive: swap + pivot + inner loop score(xs[k]) all have zero heap allocation.
+  let sp = body("swap_and_pivot")
+  assert_true(sp.length() > 0 && !sp.contains("$pion_alloc") && !pqt_has_box(sp) &&
+    sp.contains("alloc8 16") && sp.contains("$pion_rc_inc") && sp.contains("$pion_rc_dec"), sp)
+  // Part B + sret copy return: copy_ret_item stack-copies and returns via sret without flat_unbox.
+  let crf = body("copy_ret_item")
+  assert_true(crf.length() > 0 && !crf.contains("flat_unbox") && crf.contains("blit "), crf)
+  // Wasm32 target compiles cleanly (Part A gated off on wasm32; Part B uses immortal stack header).
+  let wasm = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "wasm32")
+  match emit_wasm_from_ssa_units_prof_flags_checked([wasm.ssa], false, 0, 0, fn(_ : String) -> Unit { () }) {
+    Ok(bs) => assert_true(bs.length() > 8, "wasm32 flat noesc + non-POD stack agg")
+    Err(e) => assert_true(false, e)
+  }
+}
+
+///|
+test "flat RC val struct direct call, swap, realloc safety, and sret return" {
+  let xs : Array[PirFlatRcItem] = [
+    PirFlatRcItem::{ id: 10L, tag: "alpha" + "-1" },
+    PirFlatRcItem::{ id: 20L, tag: "beta" + "-22" },
+    PirFlatRcItem::{ id: 30L, tag: "gamma" + "-333" },
+  ]
+  assert_eq(pir_flat_rc_score(xs[0]), 17L)
+  assert_eq(pir_flat_rc_score(xs[1]), 27L)
+  let t = xs[0]
+  xs[0] = xs[2]
+  xs[2] = t
+  assert_eq(xs[0].id, 30L)
+  assert_eq(xs[0].tag, "gamma-333")
+  assert_eq(xs[2].id, 10L)
+  assert_eq(xs[2].tag, "alpha-1")
+  let copied = pir_flat_rc_clone(xs, 1)
+  xs[1] = PirFlatRcItem::{ id: 99L, tag: "overwritten" }
+  assert_eq(copied.id, 20L)
+  assert_eq(copied.tag, "beta-22")
+  assert_eq(pir_flat_rc_evil(xs[0], xs), 39L)
+  assert_eq(xs.length(), 35)
+}
