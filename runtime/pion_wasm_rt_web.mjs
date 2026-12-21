@@ -1270,6 +1270,7 @@ export function createPionRuntime(opts = {}) {
       pion_poll_wakeup_signal: () => 0,
       pion_poll_wakeup_drain: () => -1,
       pion_poll_wakeup_close: () => {},
+      pion_net_last_errno: () => 0,
       pion_mutex_new, pion_mutex_lock, pion_mutex_set, pion_mutex_set_and_unlock, pion_mutex_unlock,
       pion_atomic_new, pion_atomic_load, pion_atomic_store, pion_atomic_fetch_add,
       pion_world_init: () => pion_alloc(16, TAG_WORLD, 0n),

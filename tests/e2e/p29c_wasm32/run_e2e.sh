@@ -6301,6 +6301,7 @@ pub fn main(world : World) -> Int {
   if poll_wakeup_signal(world, 0) { return 7 }
   if poll_wakeup_drain(world, 0) != -1 { return 8 }
   poll_wakeup_close(world, 0, 0)
+  if net_last_errno(world) != 0 { return 12 }
   let t0 = clock_monotonic_us()
   match ch.recv_timeout(80L) {
     Err(_) => ()

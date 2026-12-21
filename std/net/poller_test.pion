@@ -1,5 +1,48 @@
-///| std/net tests (pure: event masks, interest and the write queue's bookkeeping).
-///| Real kqueue/epoll IO runs in `examples/http_event_server --self-test`.
+///| std/net tests for readiness polling, socket errors and write queues.
+
+fn expect_os_error(result : Result[Unit, Int]) -> Int {
+  match result {
+    Ok(_) => panic("expected an OS error")
+    Err(e) => {
+      debug_assert(e > 0, "missing OS error")
+      e
+    }
+  }
+}
+
+test "socket and poller operations capture OS errors" (w : World) {
+  let e = expect_os_error(tcp_set_nonblock_result(w, -1, true))
+  let nonblock_error = last_os_error(w)
+  debug_assert(nonblock_error == e, "nonblock error")
+  let p = match poller_new(w) {
+    Ok(poller) => poller
+    Err(msg) => panic(msg)
+  }
+  let lfd = tcp_listen(w, "127.0.0.1", 0)
+  debug_assert(lfd >= 0, "listen")
+  let nonblock = tcp_set_nonblock_result(w, lfd, true)
+  debug_assert(nonblock.is_ok(), "nonblock")
+  let added = poller_add_result(w, p, lfd, EV_READ)
+  debug_assert(added.is_ok(), "add")
+  let modified = poller_mod_result(w, p, lfd, EV_READ | EV_WRITE)
+  debug_assert(modified.is_ok(), "mod")
+  let deleted = poller_del_result(w, p, lfd)
+  debug_assert(deleted.is_ok(), "del")
+  let _ = expect_os_error(poller_add_result(w, p, -1, EV_READ))
+  poller_close(w, p)
+  let _ = expect_os_error(poller_add_result(w, p, lfd, EV_READ))
+  let _ = expect_os_error(poller_mod_result(w, p, lfd, EV_READ))
+  let _ = expect_os_error(poller_del_result(w, p, lfd))
+  let closed_add = poller_add(w, p, lfd, EV_READ)
+  let add_error = last_os_error(w)
+  debug_assert(!closed_add, "closed add")
+  debug_assert(add_error > 0, "closed add error")
+  let closed_wait = poller_wait(w, p, 0)
+  let wait_error = last_os_error(w)
+  debug_assert(closed_wait == -1, "closed wait")
+  debug_assert(wait_error > 0, "closed wait error")
+  tcp_close(w, lfd)
+}
 
 test "event constants match the runtime ABI" {
   debug_assert(POLL_ADD == 1 && POLL_MOD == 2 && POLL_DEL == 3, "poll ops")

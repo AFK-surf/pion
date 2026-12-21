@@ -8377,9 +8377,20 @@ PION_IO_FN static int pion_fd_set_nonblock(int32_t fd, int enable) {
     return ioctlsocket(pion_to_sock(fd), FIONBIO, &mode) == 0;
 }
 
+static PION_NOINLINE PION_IO_FN int32_t pion_net_fail(int err, int32_t ret) {
+    WSASetLastError(err);
+    return ret;
+}
+
+PION_IO_FN int32_t pion_net_last_errno(void *w_ptr) {
+    (void)w_ptr;
+    return (int32_t)WSAGetLastError();
+}
+
 PION_IO_FN int32_t pion_tcp_set_nonblock(void *w_ptr, int32_t fd, int32_t enable) {
     (void)w_ptr;
-    return fd >= 0 && pion_fd_set_nonblock(fd, enable != 0);
+    if (fd < 0) return pion_net_fail(WSAENOTSOCK, 0);
+    return pion_fd_set_nonblock(fd, enable);
 }
 
 PION_IO_FN int32_t pion_tcp_accept_nb(void *w_ptr, int32_t listen_fd) {
@@ -8466,12 +8477,13 @@ PION_IO_FN int32_t pion_poll_create(void *w_ptr) {
         }
     }
     ReleaseSRWLockExclusive(&g_win_poll_mu);
-    return -1;
+    return pion_net_fail(WSAEMFILE, -1);
 }
 
 PION_IO_FN int32_t pion_poll_ctl(void *w_ptr, int32_t pfd, int32_t op, int32_t fd, int32_t events) {
     (void)w_ptr;
-    if (pfd < 0 || pfd >= PION_WIN_POLL_SLOTS || fd < 0 || op < 1 || op > 3) return 0;
+    if (pfd < 0 || pfd >= PION_WIN_POLL_SLOTS || fd < 0) return pion_net_fail(WSAENOTSOCK, 0);
+    if (op < 1 || op > 3) return pion_net_fail(WSAEINVAL, 0);
     SOCKET s = pion_to_sock(fd);
     SHORT wev = (SHORT)(((events & PION_EV_READ) ? POLLRDNORM : 0) |
                         ((events & PION_EV_WRITE) ? POLLWRNORM : 0));
@@ -8479,7 +8491,7 @@ PION_IO_FN int32_t pion_poll_ctl(void *w_ptr, int32_t pfd, int32_t op, int32_t f
     PionWinPoll *p = &g_win_polls[pfd];
     if (!p->in_use) {
         ReleaseSRWLockExclusive(&g_win_poll_mu);
-        return 0;
+        return pion_net_fail(WSAENOTSOCK, 0);
     }
     int idx = -1;
     for (int i = 0; i < p->count; i++) {
@@ -8488,7 +8500,7 @@ PION_IO_FN int32_t pion_poll_ctl(void *w_ptr, int32_t pfd, int32_t op, int32_t f
             break;
         }
     }
-    int ok = 1;
+    int err = 0;
     if (op == 1) {
         if (idx >= 0) {
             p->fds[idx].events = wev;
@@ -8498,13 +8510,13 @@ PION_IO_FN int32_t pion_poll_ctl(void *w_ptr, int32_t pfd, int32_t op, int32_t f
             p->fds[p->count].revents = 0;
             p->count++;
         } else {
-            ok = 0;
+            err = WSAENOBUFS;
         }
     } else if (op == 2) {
         if (idx >= 0) {
             p->fds[idx].events = wev;
         } else {
-            ok = 0;
+            err = WSAEINVAL;
         }
     } else {
         if (idx >= 0) {
@@ -8513,7 +8525,7 @@ PION_IO_FN int32_t pion_poll_ctl(void *w_ptr, int32_t pfd, int32_t op, int32_t f
         }
     }
     ReleaseSRWLockExclusive(&g_win_poll_mu);
-    return ok;
+    return err ? pion_net_fail(err, 0) : 1;
 }
 
 PION_IO_FN int32_t pion_poll_wait(void *w_ptr, int32_t pfd, void *out_fds, void *out_events,
@@ -8521,14 +8533,15 @@ PION_IO_FN int32_t pion_poll_wait(void *w_ptr, int32_t pfd, void *out_fds, void 
     (void)w_ptr;
     pion_arr_clear(out_fds);
     pion_arr_clear(out_events);
-    if (pfd < 0 || pfd >= PION_WIN_POLL_SLOTS || !out_fds || !out_events) return -1;
+    if (pfd < 0 || pfd >= PION_WIN_POLL_SLOTS) return pion_net_fail(WSAENOTSOCK, -1);
+    if (!out_fds || !out_events) return pion_net_fail(WSAEINVAL, -1);
     WSAPOLLFD local[PION_POLL_MAX];
     int count = 0;
     AcquireSRWLockExclusive(&g_win_poll_mu);
     PionWinPoll *p = &g_win_polls[pfd];
     if (!p->in_use) {
         ReleaseSRWLockExclusive(&g_win_poll_mu);
-        return -1;
+        return pion_net_fail(WSAENOTSOCK, -1);
     }
     count = p->count;
     if (count > 0) {
@@ -8843,9 +8856,20 @@ static PION_NOINLINE PION_IO_FN int pion_fd_set_nonblock(int fd, int enable) {
     return nfl == fl || fcntl(fd, F_SETFL, nfl) == 0;
 }
 
+static PION_NOINLINE PION_IO_FN int32_t pion_net_fail(int err, int32_t ret) {
+    errno = err;
+    return ret;
+}
+
+PION_IO_FN int32_t pion_net_last_errno(void *w_ptr) {
+    (void)w_ptr;
+    return (int32_t)pion_errno();
+}
+
 PION_IO_FN int32_t pion_tcp_set_nonblock(void *w_ptr, int32_t fd, int32_t enable) {
     (void)w_ptr;
-    return fd >= 0 && pion_fd_set_nonblock(fd, enable != 0);
+    if (fd < 0) return pion_net_fail(EBADF, 0);
+    return pion_fd_set_nonblock(fd, enable);
 }
 
 PION_IO_FN int32_t pion_tcp_accept_nb(void *w_ptr, int32_t listen_fd) {
@@ -8919,8 +8943,7 @@ PION_IO_FN int32_t pion_poll_create(void *w_ptr) {
     int pfd = kqueue();
     return pfd >= 0 ? (int32_t)pfd : -1;
 #elif defined(__linux__)
-    int pfd = epoll_create1(EPOLL_CLOEXEC);
-    return pfd >= 0 ? (int32_t)pfd : -1;
+    return epoll_create1(EPOLL_CLOEXEC);
 #else
     errno = ENOSYS;
     return -1;
@@ -8932,7 +8955,8 @@ PION_IO_FN int32_t pion_poll_create(void *w_ptr) {
  * MOD never deletes a filter that was not registered. */
 PION_IO_FN int32_t pion_poll_ctl(void *w_ptr, int32_t pfd, int32_t op, int32_t fd, int32_t events) {
     (void)w_ptr;
-    if (pfd < 0 || fd < 0 || op < 1 || op > 3) return 0;
+    if (pfd < 0 || fd < 0) return pion_net_fail(EBADF, 0);
+    if (op < 1 || op > 3) return pion_net_fail(EINVAL, 0);
 #if defined(__APPLE__)
     struct kevent ch[2];
     for (int i = 0; i < 2; i++) {
@@ -8975,7 +8999,10 @@ PION_IO_FN int32_t pion_poll_wait(void *w_ptr, int32_t pfd, void *out_fds, void 
     (void)w_ptr;
     pion_arr_clear(out_fds);
     pion_arr_clear(out_events);
-    if (pfd < 0 || !out_fds || !out_events) return -1;
+    if (pfd < 0 || !out_fds || !out_events) {
+        pion_net_fail(pfd < 0 ? EBADF : EINVAL, -1);
+        return -1;
+    }
     int cap = max_events <= 0 || max_events > PION_POLL_MAX ? PION_POLL_MAX : (int)max_events;
 #if defined(__APPLE__)
     struct kevent evs[PION_POLL_MAX];
@@ -9010,9 +9037,8 @@ PION_IO_FN int32_t pion_poll_wait(void *w_ptr, int32_t pfd, void *out_fds, void 
     struct epoll_event evs[PION_POLL_MAX];
     int n;
     do {
-        n = epoll_wait(pfd, evs, cap, timeout_ms < 0 ? -1 : (int)timeout_ms);
+        n = epoll_wait(pfd, evs, cap, timeout_ms);
     } while (pion_eintr(n));
-    if (n < 0) return -1;
     for (int i = 0; i < n; i++) {
         uint32_t e = evs[i].events;
         int mask = ((e & EPOLLIN) ? PION_EV_READ : 0) | ((e & EPOLLOUT) ? PION_EV_WRITE : 0) |

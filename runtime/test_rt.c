@@ -5168,9 +5168,17 @@ static void test_event_loop_nb(int argc, char **argv) {
     int32_t mask = 0;
 
     /* Error paths */
+#ifdef _WIN32
+    const int bad_fd = WSAENOTSOCK, invalid = WSAEINVAL;
+#else
+    const int bad_fd = EBADF, invalid = EINVAL;
+#endif
     assert(pion_poll_ctl(w, -1, 1, 0, 1) == 0);
+    assert(pion_net_last_errno(w) == bad_fd);
     assert(pion_poll_wait(w, -1, fds, evs, 8, 0) == -1);
+    assert(pion_net_last_errno(w) == bad_fd);
     assert(pion_tcp_set_nonblock(w, -1, 1) == 0);
+    assert(pion_net_last_errno(w) == bad_fd);
     assert(pion_tcp_accept_nb(w, -1) == -1);
     assert(pion_tcp_read_nb(w, -1, sb, 16) == -1);
     void *hello = pion_str_from_cstr("hello", 5);
@@ -5179,7 +5187,10 @@ static void test_event_loop_nb(int argc, char **argv) {
 
     int32_t pfd = pion_poll_create(w);
     assert(pfd >= 0);
-    assert(pion_poll_ctl(w, pfd, 9, 0, 1) == 0);
+    assert(pion_poll_ctl(w, pfd, 99, 0, 1) == 0);
+    assert(pion_net_last_errno(w) == invalid);
+    assert(pion_poll_wait(w, pfd, NULL, evs, 8, 0) == -1);
+    assert(pion_net_last_errno(w) == invalid);
 
     /* 1. connected pair: EAGAIN, readiness, read into StringBuilder */
 #ifdef _WIN32
@@ -5305,7 +5316,15 @@ static void test_event_loop_nb(int argc, char **argv) {
 #endif
     assert(pion_poll_ctl(w, pfd, 3, a, 0) == 1);
     assert(poll_one(w, pfd, fds, evs, 0, a, &mask) == 0);
+#ifdef _WIN32
+    assert(pion_poll_ctl(w, pfd, 2, a, 1) == 0);
+    assert(pion_net_last_errno(w) == WSAEINVAL);
+#endif
     pion_tcp_close(w, a);
+#ifndef _WIN32
+    assert(pion_poll_ctl(w, pfd, 2, a, 1) == 0);
+    assert(pion_net_last_errno(w) == EBADF);
+#endif
 
     /* 5. TCP: SO_REUSEPORT listeners, non-blocking accept, TCP_NODELAY */
     void *lo = pion_str_from_cstr("127.0.0.1", 9);
