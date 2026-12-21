@@ -3673,3 +3673,54 @@ test "sig: is_empty on Map, String, StringBuilder and FixedArray keeps #feff pur
   assert_true(app_cr2.diagnostics.length() == 0, check_result_to_json(app_cr2.diagnostics))
   assert_eq(emit_pion_stub_ex_tc(app_cr2.pkg, app_cr2.tc, "", ""), app_stub)
 }
+
+///|
+test "stub PIR excludes direct and nested debug assertions even after release lowering" {
+  let src =
+    #|pub fn plain(x : Int) -> Int { x }
+    #|pub fn direct(x : Int) -> Int { debug_assert(x > 0, "x"); x }
+    #|pub fn nested(x : Int) -> Int {
+    #|  let f = fn() -> Int { debug_assert(x > 0, "x"); x }
+    #|  f()
+    #|}
+  let cr = check_source_files_full("dbg", ["dbg.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  for release in [true, false] {
+    let lg = pir_lg_new(cr.tc, release)
+    let decls : Map[String, (FnDecl, Int)] = Map([])
+    for name in ["plain", "direct", "nested"] {
+      let fi = match cr.tc.fns.get(name) { Some(f) => f; None => panic(name) }
+      decls.set(name, (fi.decl, 0))
+      let key = sig_feff_auth_key(cr.tc, name)
+      let lowered = match pir_lower_fn_cached(lg, cr.tc, fi.decl, fi, key) {
+        Some(f) => f
+        None => panic(key)
+      }
+      assert_eq(lowered.has_debug_assert, name != "plain")
+    }
+    sig_stub_save_pir(cr.tc, lg, decls)
+    assert_eq(cr.tc.stub_pir_fn_cache.length(), 1)
+    assert_true(cr.tc.stub_pir_fn_cache.contains(sig_feff_auth_key(cr.tc, "plain")), src)
+    cr.tc.stub_pir_fn_cache.clear()
+  }
+}
+
+///|
+test "demand return hubs match eager activation through callback factories" {
+  let src =
+    #|fn read() -> Int { Base }
+    #|fn factory() -> () -> Int { read }
+    #|fn relay(f : () -> Int) -> () -> Int { f }
+    #|fn unused() -> () -> Int { read }
+    #|fn apply(f : () -> Int) -> Int { f() }
+    #|let ResultValue : Int = apply(relay(relay(factory())))
+    #|let Base : Int = 42
+  let cr = check_source_files_full("hubs", ["h.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let rows = [emit_file_sig_entries(cr.pkg.files[0])]
+  let eager = sig_plan_return_hubs(rows, true)
+  let demand = sig_plan_return_hubs(rows, false)
+  assert_true(sigt_order_before(demand.order, "Base", "ResultValue"), src)
+  assert_eq(sig_const_init_plan_debug_str(demand), sig_const_init_plan_debug_str(eager))
+  assert_true(sig_const_init_plans_equal(compute_const_init_plan_from_pkg_tc(cr.pkg, cr.tc), eager), src)
+}

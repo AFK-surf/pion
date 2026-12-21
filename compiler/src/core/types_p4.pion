@@ -2686,23 +2686,27 @@ fn check_method_call_expr(
   let mut pending_recv_name = ""
   let mut pending_recv_key = -1L
   let saved_allow = tc.allow_pending_ident_span
-  match obj {
-    EIdent(oname, osp) => {
-      tc.allow_pending_ident_span = span_idx_intern_base(tc.span_idx, osp)
-      match env_lookup(env, oname) {
-        Some(b) =>
-          if tc_is_infer_pending(tc, b.decl_span) {
-            pending_recv_name = oname
-            pending_recv_key = span_idx_intern_base(tc.span_idx, b.decl_span)
-          }
-        None => ()
+  if tc.infer_pending.length() > 0 {
+    match obj {
+      EIdent(oname, osp) => {
+        tc.allow_pending_ident_span = span_idx_intern_base(tc.span_idx, osp)
+        match env_lookup(env, oname) {
+          Some(b) =>
+            if tc_is_infer_pending(tc, b.decl_span) {
+              pending_recv_name = oname
+              pending_recv_key = span_idx_intern_base(tc.span_idx, b.decl_span)
+            }
+          None => ()
+        }
       }
+      _ => ()
     }
-    _ => ()
   }
   let oty = check_expr(tc, env, obj, None)
   tc.allow_pending_ident_span = saved_allow
-  tc.infer_hit.clear()
+  if tc.infer_hit.length() > 0 {
+    tc.infer_hit.clear()
+  }
   let m_err_mark = tc.diagnostics.length()
   let params : Option[Array[Ty]] = if tc.record_types { Some([]) } else { None }
   if tc.record_types {
@@ -3818,6 +3822,25 @@ fn check_match_expr(
 /// a call can write such a local through the closure, so lowering keeps
 /// snapshotting it before later call arguments (`l_lexpr_reads_mut_heap`).
 fn tc_note_mut_captures(tc : TypeChecker, env : Env, sp : Span, params : Array[Param], body : Array[Stmt]) -> Unit {
+  if env.sc.mut_let_cnt <= 0 {
+    return
+  }
+  let mut has_unmarked = false
+  let mut bi = 0
+  while bi < env.sc.binds.length() {
+    let b = env.sc.binds[bi]
+    if b.is_mut && b.decl_span.line > 0 {
+      let mk = span_idx_intern_base(tc.span_idx, b.decl_span)
+      if !tc.mut_captured_lets.get(mk).unwrap_or(false) {
+        has_unmarked = true
+        break
+      }
+    }
+    bi = bi + 1
+  }
+  if !has_unmarked {
+    return
+  }
   let names : Array[String] = if sp.line > 0 { closure_cached_capture_names(tc, sp, params, body) } else { [] }
   if sp.line <= 0 {
     let locals : Map[String, Bool] = Map([])
@@ -5393,6 +5416,7 @@ fn check_package_with_imports_mapped_plan_qt(
     impl_keys: [],
     impls_by_target: Map([]),
     scale_impl_steps: 0L,
+    emit_cache: emit_pkg_cache_new(),
     neg_lit_key: "",
     qual_fn_cache: Map([]),
     qual_struct_cache: Map([]),

@@ -25037,3 +25037,60 @@ test "E211: closure cache replay extends inherited operator constraints once" {
   assert_true(op_tparams_has(c.tc, key, "add:T"), "inherited tag")
   assert_true(op_tparams_has(c.tc, key, "ord:U"), "replayed tag")
 }
+
+///|
+test "literal types survive sparse PIR recording and contextual coercions" {
+  let src =
+    #|trait Score { score(self : Self) -> Int }
+    #|impl Score for Int { fn score(self : Int) -> Int { self } }
+    #|pub fn probe() -> Int {
+    #|  let x = 7 as dyn Score
+    #|  "abc".length() + 42.to_string().length() + 1.5.to_string().length() + x.score()
+    #|}
+  let cr = check_source_files_full("lit", ["lit.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  assert_true(emit_qbe_package_with_tc(cr.pkg, cr.tc, true).ssa.contains("probe"), src)
+  let env = env_new(TUnit, [])
+  env.record_pir_tys = true
+  let mut line = 10
+  for ty in [TInt, TUInt, TUInt64, TInt8, TDouble, TFloat] {
+    let sp = Span::{ file: "lit.pion", line: line, col: 1 }
+    let e = if ty is TDouble || ty is TFloat { EDouble("1.5", sp) } else { EInt("42", sp) }
+    assert_true(ty_exact_eq(check_expr(cr.tc, env, e, Some(ty)), ty), "literal inference")
+    assert_true(ty_exact_eq(tc_expr_ty_or_lit(cr.tc, e).unwrap_or(TError), ty), "literal recovery")
+    if ty is TInt || ty is TDouble { assert_true(tc_expr_ty_get(cr.tc, sp) is None, "sparse literals") }
+    line = line + 1
+  }
+  let bad = check_source_files_with_imports("t", ["t.pion"], ["fn bad() -> Int { 2147483648 }"], [], false)
+  let mut overflow = false
+  for d in bad.diagnostics {
+    if d.code == "E_INT_LITERAL_RANGE" { overflow = true }
+  }
+  assert_true(overflow, "Int overflow")
+}
+
+///|
+test "mutable capture counts track replacement and restore outer bindings on pop" {
+  let tc = check_source_files_full("cap", ["cap.pion"], ["fn f() -> Unit {}"]).tc
+  let env = env_new(TUnit, [])
+  let outer = Span::{ file: "cap.pion", line: 2, col: 1 }
+  let inner = Span::{ file: "cap.pion", line: 3, col: 1 }
+  let sp = span_empty()
+  let capture = fn() -> Unit { tc_note_mut_captures(tc, env, sp, [], [SExpr(EIdent("x", sp), sp)]) }
+  env_define_at(env, "x", TInt, true, outer)
+  env_push(env)
+  env_define_at(env, "x", TInt, true, inner)
+  assert_eq(env.sc.mut_let_cnt, 2)
+  env_define_at(env, "x", TInt, false, inner)
+  assert_eq(env.sc.mut_let_cnt, 1)
+  capture()
+  assert_eq(tc.mut_captured_lets.length(), 0)
+  env_define_at(env, "x", TInt, true, inner)
+  capture()
+  assert_eq(tc.mut_captured_lets.length(), 1)
+  assert_eq(tc.mut_captured_lets.get(span_idx_intern_base(tc.span_idx, inner)), Some(true))
+  env_pop(env)
+  assert_eq(env.sc.mut_let_cnt, 1)
+  capture()
+  assert_eq(tc.mut_captured_lets.get(span_idx_intern_base(tc.span_idx, outer)), Some(true))
+}

@@ -41,7 +41,7 @@ fn pir_fn_ref_target(g : QbeGen, lg : LG, key : String) -> Option[(FnInfo, Strin
   let fd = fi.decl
   let decl_pkg = if cpkg == g.tc.pkg_name { "" } else { cpkg }
   let qfi = if decl_pkg == "" { fi } else {
-    match g.tc.all_imported_pkgs.get(decl_pkg) { Some(ipkg) => qualify_fn_info(ipkg, fi); None => fi }
+    match g.tc.all_imported_pkgs.get(decl_pkg) { Some(ipkg) => qualify_fn_info_cached(ipkg, if fd.receiver_type.length() > 0 { fd.receiver_type + "::" + fd.name } else { fd.name }, fi); None => fi }
   }
   let (base_sym, wrap_kind, wrap_name) = if fd.receiver_type.length() > 0 {
     if decl_pkg == "" {
@@ -260,15 +260,20 @@ fn pir_collect_clo_dep_callees(
     i = i + 1
     for stmt in cur.stmts {
       match stmt {
-        LSLet(_, _, LClosure(_, _, _, cb, _, _)) => work.push(cb)
         LSCall(_, _, callee, args, _, _, _) => {
           let mut needs_mask = false
           let mut ai = 0
           while ai < args.length() {
             match args[ai] {
-              AVal(LClosure(_, _, _, cb, _, _)) => {
-                work.push(cb)
-                if ai < 62 { needs_mask = true }
+              AVal(LClosure(_, _, caps, cb, _, _)) => {
+                let mut cap_hit = false
+                for cap in caps {
+                  if watch.contains(cap.0) { cap_hit = true; break }
+                }
+                if cap_hit {
+                  work.push(cb)
+                  if ai < 62 { needs_mask = true }
+                }
               }
               AVal(LVar(vn, _)) if ai < 62 && watch.contains(vn) => needs_mask = true
               _ => ()
@@ -300,6 +305,13 @@ fn pir_collect_clo_dep_callees(
 fn pir_get_noescape_mask(g : QbeGen, lg : LG, callee_key : String) -> Int64 {
   if !starts_with_str(callee_key, "fn:") { return 0L }
   match lg.pir_noescape_cache.get(callee_key) { Some(m) => return m; None => () }
+  let use_ec = !g.unit_mode && !g.in_verify && g.release
+  if use_ec {
+    match g.tc.emit_cache.noescape_mask.get(callee_key) {
+      Some(m) => { lg.pir_noescape_cache.set(callee_key, m); return m }
+      None => ()
+    }
+  }
   let fn_keys : Array[String] = []
   let fn_defs : Array[LFnDef] = []
   let masks : Map[String, Int64] = Map([])
@@ -361,6 +373,7 @@ fn pir_get_noescape_mask(g : QbeGen, lg : LG, callee_key : String) -> Int64 {
       0L
     }
     lg.pir_noescape_cache.set(key, m)
+    if use_ec { g.tc.emit_cache.noescape_mask.set(key, m) }
     masks.set(key, m)
   }
   let empty_local : Map[String, Int64] = Map([])
@@ -386,7 +399,9 @@ fn pir_get_noescape_mask(g : QbeGen, lg : LG, callee_key : String) -> Int64 {
     }
   }
   for k in fn_keys {
-    lg.pir_noescape_cache.set(k, masks.get(k).unwrap_or(0L))
+    let mv = masks.get(k).unwrap_or(0L)
+    lg.pir_noescape_cache.set(k, mv)
+    if use_ec { g.tc.emit_cache.noescape_mask.set(k, mv) }
   }
   lg.pir_noescape_cache.get(callee_key).unwrap_or(0L)
 }
@@ -434,25 +449,14 @@ fn pir_collect_noescape_local_clos(
   while ci < cands.length() { cand_set.set(cands[ci].0, true); ci = ci + 1 }
   let def_counts : Map[String, Int] = Map([])
   pir_count_defs_block(blk, def_counts, cand_set, true)
-  // Local masks depend on both passing a closure by name and forwarding
-  // its function parameters from inside the closure.
-  let warm_watch : Map[String, Bool] = Map([])
-  for c0 in cands {
-    warm_watch.set(c0.0, true)
-    for param in c0.1 {
-      if pir_ty_is_fn(param.1) { warm_watch.set(param.0, true) }
-    }
-  }
-  let warm_keys : Array[String] = []
-  let warm_seen : Map[String, Bool] = Map([])
-  pir_collect_clo_dep_callees(blk, warm_watch, warm_keys, warm_seen)
-  for wk in warm_keys { let _ = pir_get_noescape_mask(g, lg, wk) }
   let local_masks : Map[String, Int64] = Map([])
   let unique_idxs : Array[Int] = []
+  let warm_watch : Map[String, Bool] = Map([])
   let mut i = 0
   while i < cands.length() {
     let (cname, cparams, _) = cands[i]
     if def_counts.get(cname).unwrap_or(0) == 1 && !str_arr_contains(outer_names, cname) {
+      warm_watch.set(cname, true)
       let mut init_m : Int64 = 0L
       let mut pi = 0
       while pi < cparams.length() && pi < 62 {
@@ -462,6 +466,24 @@ fn pir_collect_noescape_local_clos(
       if init_m != 0L { local_masks.set(cname, init_m); unique_idxs.push(i) }
     }
     i = i + 1
+  }
+  if warm_watch.length() > 0 {
+    let warm_keys : Array[String] = []
+    let warm_seen : Map[String, Bool] = Map([])
+    pir_collect_clo_dep_callees(blk, warm_watch, warm_keys, warm_seen)
+    for ui0 in unique_idxs {
+      let (_, cparams, cbody) = cands[ui0]
+      let pw : Map[String, Bool] = Map([])
+      let mut pi = 0
+      while pi < cparams.length() && pi < 62 {
+        if pir_ty_is_fn(cparams[pi].1) { pw.set(cparams[pi].0, true) }
+        pi = pi + 1
+      }
+      if pw.length() > 0 { pir_collect_clo_dep_callees(cbody, pw, warm_keys, warm_seen) }
+    }
+    for wk in warm_keys {
+      if !lg.pir_noescape_cache.contains(wk) { let _ = pir_get_noescape_mask(g, lg, wk) }
+    }
   }
   let mut changed = unique_idxs.length() > 0
   while changed {
@@ -1078,6 +1100,7 @@ fn pir_emit_closure_body(
     var_tys: pe.lfn.var_tys,
     var_spans: pe.lfn.var_spans,
     callees: [],
+    has_debug_assert: pe.lfn.has_debug_assert,
   }
   let saved_sres_pool = g.sret_res_pool
   let cpe = pir_new_emit(g, pe.lg, c_lfn, false, true, noesc_locals, noesc_aggs, mut_vars, Map([]), Map([]), sp, [])
