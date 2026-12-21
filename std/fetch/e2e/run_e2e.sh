@@ -95,19 +95,22 @@ try:
                 s, _ = v6.accept()
             except OSError:
                 return
-            data = b""
-            while b"\r\n\r\n" not in data:
-                d = s.recv(4096)
-                if not d:
-                    break
-                data += d
-            host = b""
-            for ln in data.split(b"\r\n"):
-                if ln.lower().startswith(b"host:"):
-                    host = ln[5:].strip()
-            body = b"ipv6-ok " + host
-            s.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\nConnection: close\r\n\r\n" % len(body) + body)
-            s.close()
+            try:
+                with s:
+                    data = b""
+                    while b"\r\n\r\n" not in data:
+                        d = s.recv(4096)
+                        if not d:
+                            break
+                        data += d
+                    host = b""
+                    for ln in data.split(b"\r\n"):
+                        if ln.lower().startswith(b"host:"):
+                            host = ln[5:].strip()
+                    body = b"ipv6-ok " + host
+                    s.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\nConnection: close\r\n\r\n" % len(body) + body)
+            except OSError:
+                pass  # A port probe can disconnect without sending a request.
     threading.Thread(target=serve, daemon=True).start()
 except OSError:
     v6_port = 0

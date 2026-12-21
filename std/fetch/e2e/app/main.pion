@@ -510,8 +510,73 @@ fn serve_garbage(w : World, lfd : Int, closed : AtomicInt) -> Unit {
   }
 }
 
+/// localhost may reach another test's [::1] listener before our IPv4 one.
+fn v6_port_busy(w : World, port : Int) -> Bool {
+  match dial::tcp_connect_timeout(w, "::1", port, 100) {
+    Ok(fd) => {
+      tcp_close(w, fd)
+      true
+    }
+    Err(_) => false
+  }
+}
+
+/// Hold rejected listeners so the kernel cannot immediately reissue a port.
+/// Keep the first working listener if we run out of attempts.
+fn listen_ipv4_free_v6(w : World) -> Int {
+  let listeners : Array[Int] = []
+  let mut keep = 0
+  while listeners.length() < 16 {
+    let fd = tcp_listen(w, "127.0.0.1", 0)
+    if fd < 0 {
+      if listeners.length() == 0 {
+        return fd
+      }
+      break
+    }
+    listeners.push(fd)
+    if !v6_port_busy(w, tcp_local_port(w, fd)) {
+      keep = listeners.length() - 1
+      break
+    }
+  }
+  for i in 0..listeners.length() {
+    if i != keep {
+      tcp_close(w, listeners[i])
+    }
+  }
+  listeners[keep]
+}
+
+fn tls_listen_ipv4_free_v6(w : World, cert : String, key : String) -> Result[tls::TlsListener, String] {
+  let listeners : Array[tls::TlsListener] = []
+  let mut keep = 0
+  while listeners.length() < 16 {
+    let l = match tls::tls_listen_with_alpn(w, "127.0.0.1", 0, cert, key, ["http/1.1"]) {
+      Ok(l) => l
+      Err(e) => {
+        if listeners.length() == 0 {
+          return Err(e)
+        }
+        break
+      }
+    }
+    listeners.push(l)
+    if !v6_port_busy(w, l.port) {
+      keep = listeners.length() - 1
+      break
+    }
+  }
+  for i in 0..listeners.length() {
+    if i != keep {
+      tls::tls_listener_close(w, listeners[i])
+    }
+  }
+  Ok(listeners[keep])
+}
+
 fn serve_tls(w : World, cert : String, key : String, ready : Channel[Int], piece : String, tls_closed : AtomicInt) -> Unit {
-  let l = match tls::tls_listen_with_alpn(w, "127.0.0.1", 0, cert, key, ["http/1.1"]) {
+  let l = match tls_listen_ipv4_free_v6(w, cert, key) {
     Ok(l) => l
     Err(e) => {
       io_eprintln(w, "fetch e2e: no TLS server on this platform (" + e + "), HTTPS cases skipped")
@@ -790,7 +855,7 @@ fn bodies_and_headers(w : World, base : String) -> Unit {
   let hd = ok(fetch::send(w, direct("HEAD", base + "/cl")), "HEAD")
   check(hd.status == 200 && hd.body.length() == 0 && fetch::content_length(hd) == 8L, "HEAD has no body")
   let lh = ok(get(w, base.replace("127.0.0.1", "localhost") + "/cl"), "localhost resolves (IPv6 then IPv4)")
-  check(fetch::text(lh) == "hello-cl", "localhost body")
+  check(fetch::text(lh) == "hello-cl", "localhost body: status=" + lh.status.to_string() + " body=" + fetch::text(lh))
   refused_cases(w)
   match get(w, "http://no-such-host.invalid/") {
     Ok(_) => check(false, "unresolvable host resolved")
@@ -804,6 +869,8 @@ fn bodies_and_headers(w : World, base : String) -> Unit {
   if v6 > 0 {
     let r6 = ok(get(w, "http://[::1]:" + v6.to_string() + "/x"), "IPv6 literal")
     check(fetch::text(r6) == "ipv6-ok [::1]:" + v6.to_string(), "IPv6 Host header: " + fetch::text(r6))
+    check(v6_port_busy(w, v6), "v6_port_busy detects active [::1] listener")
+    check(!v6_port_busy(w, port_of(base)), "origin port free on [::1]")
   }
   let n = ok(get(w, base + "/404"), "404 is a response")
   check(n.status == 404 && n.status_text == "Not Found" && fetch::text(n) == "nope", "404")
@@ -917,7 +984,8 @@ fn timeouts(
       match dial::tcp_connect_timeout(w, "localhost", port_of(base), 3000) {
         Ok(fd) => {
           check(tcp_write(w, fd, "GET /cl HTTP/1.1\r\nHost: x\r\n\r\n") > 0, "write on a dialed socket")
-          check(tcp_read(w, fd, 4096).contains("hello-cl"), "read on a dialed socket")
+          let dialed = tcp_read(w, fd, 4096)
+          check(dialed.contains("hello-cl"), "read on a dialed socket: " + dialed)
           tcp_close(w, fd)
         }
         Err(e) => check(false, "dial localhost: " + e.message)
@@ -1941,7 +2009,7 @@ fn abort_cases(w : World, base : String, base2 : String, tls_port : Int, dir : S
   // no cause. Its own counters: `hheld` moves only once this server holds
   // the ClientHello; `hdone` and a short connection wake an accept the
   // client never reached (it failed before connecting).
-  let lh = tcp_listen(w, "127.0.0.1", 0)
+  let lh = listen_ipv4_free_v6(w)
   let hport = tcp_local_port(w, lh)
   let ha = fetch::abort_new()
   let hheld = AtomicInt::new(0)
@@ -1993,7 +2061,7 @@ fn abort_cases(w : World, base : String, base2 : String, tls_port : Int, dir : S
     let ready : Channel[Int] = Channel::new(1)
     scope(w, fn(s : Scope) -> Unit {
       spawn(s, fn() -> Unit {
-        let tl = match tls::tls_listen_with_alpn(w, "127.0.0.1", 0, cert, key, ["http/1.1"]) {
+        let tl = match tls_listen_ipv4_free_v6(w, cert, key) {
           Ok(tl) => tl
           Err(_) => {
             let _ = ready.send(-1)
@@ -2243,10 +2311,10 @@ fn system_proxy_cases(w : World, base : String, proxy_port : Int, hits : AtomicI
 
 fn run_all(w : World, cert : String, key : String, dir : String) -> Unit {
   let piece = filler(65536)
-  let l1 = tcp_listen(w, "127.0.0.1", 0)
+  let l1 = listen_ipv4_free_v6(w)
   let l2 = tcp_listen(w, "127.0.0.1", 0)
   let lp = tcp_listen(w, "127.0.0.1", 0)
-  let ls = tcp_listen(w, "127.0.0.1", 0)
+  let ls = listen_ipv4_free_v6(w)
   let lg = tcp_listen(w, "127.0.0.1", 0)
   check(l1 >= 0 && l2 >= 0 && lp >= 0 && ls >= 0 && lg >= 0, "listen")
   let pg = tcp_local_port(w, lg)
