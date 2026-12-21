@@ -38,6 +38,14 @@ typedef struct { int load, cls, lo, hi; uint offset; Ref slot; } ArmSlotPair;
 int arm64_slotpair(Ins *, uint padding, ArmSlotPair *);
 
 /* emit.c */
+typedef struct ArmPageoffLs ArmPageoffLs;
+struct ArmPageoffLs {
+	const Con *con;
+	const char *op;
+	uint32_t enc;
+	int is_store, sz, base_r, val_r, val_cls, val_fp, val_zero;
+};
+int arm64_pageoff_ls(Fn *, Ins *, Ins *, Ins *, uint64_t, ArmPageoffLs *);
 void arm64_emitfn(Fn *, FILE *);
 uint64_t arm64_est_fn_bytes(Fn *);
 Ins *arm64_tbz_ins(Blk *, Fn *, uint *);

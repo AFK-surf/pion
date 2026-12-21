@@ -32,6 +32,7 @@
 #define IMAGE_REL_ARM64_BRANCH26         3u
 #define IMAGE_REL_ARM64_PAGEBASE_REL21   4u
 #define IMAGE_REL_ARM64_PAGEOFFSET_12A   6u
+#define IMAGE_REL_ARM64_PAGEOFFSET_12L   7u
 #define IMAGE_REL_ARM64_ADDR64           14u
 
 #define COFF_MAX_STD_SECTIONS            65279u
@@ -232,6 +233,10 @@ pack_reloc_info(uint32_t symnum, uint32_t pcrel, uint32_t len, uint32_t ext, uin
 #define R_AARCH64_ABS32                    258u
 #define R_AARCH64_ADR_PREL_PG_HI21         275u
 #define R_AARCH64_ADD_ABS_LO12_NC          277u
+#define R_AARCH64_LDST8_ABS_LO12_NC        278u
+#define R_AARCH64_LDST16_ABS_LO12_NC       284u
+#define R_AARCH64_LDST32_ABS_LO12_NC       285u
+#define R_AARCH64_LDST64_ABS_LO12_NC       286u
 #define R_AARCH64_JUMP26                   282u
 #define R_AARCH64_CALL26                   283u
 #define R_AARCH64_ADR_GOT_PAGE             311u
@@ -616,7 +621,9 @@ sec_add_reloc_ex(int sec_idx, int32_t offset, uint32_t sym_idx, uint8_t pcrel, u
 	 * from offset 0 of a merged section; GOT, PLT and TLS forms resolve the
 	 * symbol itself and keep its name. */
 	if (M.obj_fmt == OBJ_ELF && type != R_AARCH64_ABS64 && type != R_AARCH64_ABS32 &&
-	    type != R_AARCH64_ADR_PREL_PG_HI21 && type != R_AARCH64_ADD_ABS_LO12_NC)
+	    type != R_AARCH64_ADR_PREL_PG_HI21 && type != R_AARCH64_ADD_ABS_LO12_NC &&
+	    type != R_AARCH64_LDST8_ABS_LO12_NC && type != R_AARCH64_LDST16_ABS_LO12_NC &&
+	    type != R_AARCH64_LDST32_ABS_LO12_NC && type != R_AARCH64_LDST64_ABS_LO12_NC)
 		M.syms[sym_idx].keep_name = 1;
 	r->offset = offset;
 	r->sym_idx = sym_idx;
@@ -1137,7 +1144,7 @@ me_framelayout(ME *e)
 }
 
 static void
-me_loadaddr(Con *c, int rd_r)
+me_loadaddr(const Con *c, int rd_r, const ArmPageoffLs *pl)
 {
 	uint32_t rd = greg(rd_r);
 	const char *l = str(c->sym.id);
@@ -1152,19 +1159,35 @@ me_loadaddr(Con *c, int rd_r)
 	uint32_t sym = sym_ref_qbe(l, "");
 	int64_t off = c->bits.i;
 	uint32_t pc;
+	uint32_t lo = 0x91000000u | (rd << 5) | rd;
+	if (pl) {
+		uint32_t rt = pl->val_zero ? 31u : pl->val_fp ? freg(pl->val_r) : greg(pl->val_r);
+		lo = pl->enc | (rd << 5) | rt;
+	}
 
 	if (M.obj_fmt == OBJ_ELF) {
 		switch (c->sym.type) {
 		default:
 			die("elf: unreachable sym type");
-		case SGlo:
+		case SGlo: {
 			pc = text_pos();
 			emit_u32(0x90000000u | rd); /* adrp Xd, sym + off */
+			uint32_t type = R_AARCH64_ADD_ABS_LO12_NC;
+			if (pl) {
+				switch (pl->sz) {
+				case 1: type = R_AARCH64_LDST8_ABS_LO12_NC; break;
+				case 2: type = R_AARCH64_LDST16_ABS_LO12_NC; break;
+				case 4: type = R_AARCH64_LDST32_ABS_LO12_NC; break;
+				case 8: type = R_AARCH64_LDST64_ABS_LO12_NC; break;
+				default: die("invalid pageoff access size");
+				}
+			}
 			sec_add_reloc_ex(M.cur_text_sec, (int32_t)pc, sym, 1, 2, 1, R_AARCH64_ADR_PREL_PG_HI21, off);
 			pc = text_pos();
-			emit_u32(0x91000000u | (rd << 5) | rd); /* add Xd, Xd, #:lo12:sym + off */
-			sec_add_reloc_ex(M.cur_text_sec, (int32_t)pc, sym, 0, 2, 1, R_AARCH64_ADD_ABS_LO12_NC, off);
+			emit_u32(lo);
+			sec_add_reloc_ex(M.cur_text_sec, (int32_t)pc, sym, 0, 2, 1, type, off);
 			break;
+		}
 		case SExt:
 			pc = text_pos();
 			emit_u32(0x90000000u | rd); /* adrp Xd, :got:sym + off */
@@ -1195,8 +1218,9 @@ me_loadaddr(Con *c, int rd_r)
 		emit_u32(0x90000000u | rd); /* adrp Xd, sym */
 		sec_add_reloc(M.cur_text_sec, (int32_t)pc, sym, 0, 2, 1, IMAGE_REL_ARM64_PAGEBASE_REL21);
 		pc = text_pos();
-		emit_u32(0x91000000u | (rd << 5) | rd); /* add Xd, Xd, :lo12:sym */
-		sec_add_reloc(M.cur_text_sec, (int32_t)pc, sym, 0, 2, 1, IMAGE_REL_ARM64_PAGEOFFSET_12A);
+		emit_u32(lo);
+		sec_add_reloc(M.cur_text_sec, (int32_t)pc, sym, 0, 2, 1,
+			pl ? IMAGE_REL_ARM64_PAGEOFFSET_12L : IMAGE_REL_ARM64_PAGEOFFSET_12A);
 		if (off == 0)
 			return;
 		uint64_t a = off < 0 ? -(uint64_t)off : (uint64_t)off;
@@ -1245,7 +1269,7 @@ me_loadaddr(Con *c, int rd_r)
 		sec_add_reloc(M.cur_text_sec, (int32_t)pc, sym, 1, 2, 1, ARM64_RELOC_PAGE21);
 
 		pc = text_pos();
-		emit_u32(0x91000000u | (rd << 5) | rd); /* add Xd, Xd, sym@pageoff */
+		emit_u32(lo);
 		if (off != 0)
 			sec_add_reloc(M.cur_text_sec, (int32_t)pc, (uint32_t)off & 0x00ffffffu, 0, 2, 0, ARM64_RELOC_ADDEND);
 		sec_add_reloc(M.cur_text_sec, (int32_t)pc, sym, 0, 2, 1, ARM64_RELOC_PAGEOFF12);
@@ -1283,7 +1307,7 @@ me_loadcon(Con *c, int r, int k)
 	int w = KWIDE(k);
 
 	if (c->type == CAddr) {
-		me_loadaddr(c, r);
+		me_loadaddr(c, r, NULL);
 		return;
 	}
 	assert(c->type == CBits);
@@ -2099,7 +2123,11 @@ me_compute_gpr_out(Fn *fn)
 				live = call_pres;
 				if (rtype(b->jmp.arg) == RCall)
 					live |= arm64_retregs(b->jmp.arg, 0) & all_reg;
-				else
+				else if (fn->retok == 1) {
+					/* simpljmp saved the original return before merging. */
+					if (rtype(fn->retarg) == RCall)
+						live |= arm64_retregs(fn->retarg, 0) & all_reg;
+				} else
 					live |= BIT(R0) | BIT(R1) | BIT(V0) | BIT(V1) | BIT(V2) | BIT(V3);
 			} else if (b->jmp.type == Jhlt) {
 				live = 0;
@@ -2814,6 +2842,17 @@ arm64_macho_fn1(Fn *fn, int far, uint64_t *gpr_out, uchar *tbzp, const TailPlan 
 			if (i->op == Oextuw && req(i->to, i->arg[0])
 			&& isreg(i->to) && i->to.val == last_w32)
 				continue;
+			ArmPageoffLs pl;
+			if (i->op == Ocopy && i + 1 < &b->ins[b->nins]
+			&& i + 1 != cbz_ins && i + 1 != flag_ins && i + 1 != tail && i + 1 != rccall
+			&& arm64_pageoff_ls(fn, i, i+1, &b->ins[b->nins], live_out, &pl)) {
+				me_loadaddr(pl.con, pl.base_r, &pl);
+				if (last_w32 == i->to.val)
+					last_w32 = -1;
+				last_w32 = me_w32_def_reg(i+1, last_w32);
+				i++;
+				continue;
+			}
 			if (i + 1 < &b->ins[b->nins] && i + 1 != cbz_ins && i + 1 != flag_ins
 			&& i->op == Omul && KBASE(i->cls) == 0
 			&& isreg(i->to) && isreg(i->arg[0]) && isreg(i->arg[1])) {

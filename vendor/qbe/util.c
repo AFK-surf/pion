@@ -8,6 +8,7 @@ typedef struct Bucket Bucket;
 struct Bucket {
 	uint nstr;
 	char **str;
+	uchar *align;
 };
 
 enum {
@@ -59,6 +60,8 @@ util_reset(void)
 			for (j = 0; j < itbl[i].nstr; j++)
 				free(itbl[i].str[j]);
 			vfree(itbl[i].str);
+			vfree(itbl[i].align);
+			itbl[i].align = 0;
 			itbl[i].str = 0;
 			itbl[i].nstr = 0;
 		}
@@ -303,10 +306,14 @@ intern(char *s)
 
 	if (n == 1<<(32-IBits))
 		die("interning table overflow");
-	if (n == 0)
+	if (n == 0) {
 		b->str = vnew(1, sizeof b->str[0], PHeap);
-	else if ((n & (n-1)) == 0)
+		b->align = vnew(1, sizeof b->align[0], PHeap);
+	} else if ((n & (n-1)) == 0) {
 		vgrow(&b->str, n+n);
+		vgrow(&b->align, n+n);
+	}
+	b->align[n] = 0;
 
 	b->str[n] = emalloc(strlen(s)+1);
 	b->nstr = n + 1;
@@ -319,6 +326,26 @@ str(uint32_t id)
 {
 	assert(id>>IBits < itbl[id&IMask].nstr);
 	return itbl[id&IMask].str[id>>IBits];
+}
+
+void
+setalign(uint32_t id, uint a)
+{
+	Bucket *b = &itbl[id&IMask];
+	uint i = id>>IBits;
+
+	assert(i < b->nstr);
+	b->align[i] = a > 128 ? 128 : (uchar)a;
+}
+
+uint
+getalign(uint32_t id)
+{
+	Bucket *b = &itbl[id&IMask];
+	uint i = id>>IBits;
+
+	assert(i < b->nstr);
+	return b->align[i];
 }
 
 void

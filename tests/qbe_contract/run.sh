@@ -11,10 +11,10 @@
 #   (b) check_abi.py: the prologues / epilogues / stack probes QBE really emits
 #       for abi_frame.ssa, through the text emitter and the object writers, on
 #       amd64_sysv, arm64, amd64_win and arm64_win, plus its mutation self-test.
-# usage: run.sh <qbe>   (needs a host C compiler and assembler, no pionc)
+# usage: run.sh [qbe]   (needs a host C compiler and assembler, no pionc)
 set -eu
 
-QBE="${1:?usage: run.sh <qbe>}"
+QBE="${1:-$(dirname "$0")/../../out/qbe}"
 # CI may run everything under PION_QBE_CHECK=1: this script switches it itself.
 unset PION_QBE_CHECK PION_QBE_CHECK_ALL PION_QBE_CHECK_STATS
 DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
@@ -1408,21 +1408,52 @@ for cls in 'wl':
     for guard in ('reverse', 'multi', 'same_add', 'same_or', 'same_xor', 'call', 'zero', 'wide'):
         cases[f'sa_{cls}_{guard}'] = None
 
-def code(path):
-    # Concatenate executable sections in emission order (ELF uses one per function).
+def code(path, relocs=None):
+    # Concatenate executable sections in emission order. Rebase relocation
+    # sites to this stream so even one-section-per-function objects work.
     data = path.read_bytes()
+    text = bytearray()
+    def read(fmt, p):
+        return struct.unpack_from('<'+fmt, data, p)
     if data.startswith(b'\x7fELF'):
-        off, = struct.unpack_from('<Q', data, 40)
-        stride, count = struct.unpack_from('<HH', data, 58)
-        sections = [struct.unpack_from('<IIQQQQ', data, off + i*stride) for i in range(count)]
-        return b''.join(data[p:p+n] for _, typ, flags, _, p, n in sections if typ == 1 and flags & 4)
-    if data.startswith(b'\xcf\xfa\xed\xfe'):
-        n, p = struct.unpack_from('<QI', data, data.index(b'__text\0') + 40)
-        return data[p:p+n]
-    assert data[:2] == b'\x64\xaa'  # ARM64 COFF
-    sections = [struct.unpack_from('<8s8xII', data, 20 + 40*i)
-                for i in range(struct.unpack_from('<H', data, 2)[0])]
-    return b''.join(data[p:p+n] for name, n, p in sections if name.startswith(b'.text'))
+        off, = read('Q', 40)
+        stride, count = read('HH', 58)
+        sections = [read('IIQQQQII', off+i*stride) for i in range(count)]
+        bases = {}
+        for i, (_, typ, flags, _, p, n, _, _) in enumerate(sections):
+            if typ == 1 and flags & 4:
+                bases[i] = len(text)
+                text.extend(data[p:p+n])
+        if relocs is not None:
+            for _, typ, _, _, p, n, _, idx in sections:
+                if typ == 4 and idx in bases:  # SHT_RELA targeting executable code
+                    for pc, info, add in struct.iter_unpack('<QQq', data[p:p+n]):
+                        relocs.append((bases[idx]+pc, info & 0xffffffff, info >> 32, add))
+    elif data.startswith(b'\xcf\xfa\xed\xfe'):
+        p = 32
+        for _ in range(read('I', 16)[0]):
+            cmd, length = read('II', p)
+            if cmd == 0x19:  # LC_SEGMENT_64
+                for i in range(read('I', p+64)[0]):
+                    sec = p+72+80*i
+                    if read('16s', sec)[0].rstrip(b'\0') != b'__text':
+                        continue
+                    size, pos, _, rp, nr = read('QIIII', sec+40)
+                    if relocs is not None:
+                        for pc, word in struct.iter_unpack('<II', data[rp:rp+8*nr]):
+                            relocs.append((len(text)+pc, word >> 28, word & 0xffffff, 0))
+                    text.extend(data[pos:pos+size])
+            p += length
+    else:
+        assert data[:2] == b'\x64\xaa'  # ARM64 COFF
+        for i in range(read('H', 2)[0]):
+            size, pos, rp, nr, flags = read('III4xH2xI', 36+40*i)
+            if flags & 0x20:  # IMAGE_SCN_CNT_CODE, including long section names
+                if relocs is not None:
+                    for pc, sym, typ in struct.iter_unpack('<IIH', data[rp:rp+10*nr]):
+                        relocs.append((len(text)+pc, typ, sym, 0))
+                text.extend(data[pos:pos+size])
+    return bytes(text)
 
 assembler = None
 if shutil.which('aarch64-linux-gnu-as'):
@@ -1483,18 +1514,195 @@ for idx, name in enumerate(cases, 1):
 driver.append('return 0; }')
 src, exe = tmp / 'shift.c', tmp / 'shift.exe'
 src.write_text('\n'.join(driver))
-host = platform.system()
-if platform.machine().lower() in ('arm64', 'aarch64'):
-    target = {'Darwin': 'arm64_apple', 'Windows': 'arm64_win'}.get(host, 'arm64')
-    subprocess.run([sys.argv[2], str(src), str(tmp / (target + '.o')), '-o', str(exe)], check=True)
-    subprocess.run([str(exe)], check=True)
-elif shutil.which('aarch64-linux-gnu-gcc') and shutil.which('qemu-aarch64'):
-    subprocess.run(['aarch64-linux-gnu-gcc', '-static', str(src), str(tmp / 'arm64.o'), '-o', str(exe)], check=True)
-    subprocess.run(['qemu-aarch64', str(exe)], check=True)
-else:
-    print('[SKIP] ARM64 execution unavailable, running oracle on host')
-    subprocess.run([sys.argv[3], '-K', '--obj', '-o', str(tmp / 'host.o'), sys.argv[4]], check=True)
-    subprocess.run([sys.argv[2], str(src), str(tmp / 'host.o'), '-o', str(exe)], check=True)
-    subprocess.run([str(exe)], check=True)
+def run_oracle(ssa_file, prefix):
+    host = platform.system()
+    if platform.machine().lower() in ('arm64', 'aarch64'):
+        target = {'Darwin': 'arm64_apple', 'Windows': 'arm64_win'}.get(host, 'arm64')
+        subprocess.run([sys.argv[2], str(src), str(tmp / (prefix + target + '.o')), '-o', str(exe)], check=True)
+        subprocess.run([str(exe)], check=True)
+    elif shutil.which('aarch64-linux-gnu-gcc') and shutil.which('qemu-aarch64'):
+        subprocess.run(['aarch64-linux-gnu-gcc', '-static', str(src), str(tmp / (prefix + 'arm64.o')), '-o', str(exe)], check=True)
+        subprocess.run(['qemu-aarch64', str(exe)], check=True)
+    else:
+        print('[SKIP] ARM64 execution unavailable, running oracle on host')
+        subprocess.run([sys.argv[3], '-K', '--obj', '-o', str(tmp / 'host.o'), str(ssa_file)], check=True)
+        subprocess.run([sys.argv[2], str(src), str(tmp / 'host.o'), '-o', str(exe)], check=True)
+        subprocess.run([str(exe)], check=True)
+
+run_oracle(sys.argv[4], '')
 print('[PASS] shift ALU: 264 return values')
+
+# Keep functions and their symbol references in emission order to pair
+# relocation sites with independent expectations across all three formats.
+ssa = ['''type :pg_big = { l 3 }
+export data $g8 = align 8 { l -1, l 123 }
+data $g1 = align 1 { z 16 }
+data $g4 = align 4 { z 16 }
+weak data $wk = { l 1 }
+common data $cm = { z 8 }''']
+checks = {}
+def case(name, body, op=None, size=0, cls='l', arg='', off=0):
+    checks[name] = (op if isinstance(op, tuple) else (op,)), size, off
+    ssa.append(f'export function {cls} $pg_{name}({arg}) {{\n@start\n{body}\n}}')
+
+for op, cls, width, mnemonic in [
+        ('loadsb','w',1,'ldrsb'), ('loadsb','l',1,'ldrsb'), ('loadub','l',1,'ldrb'),
+        ('loadsh','w',2,'ldrsh'), ('loadsh','l',2,'ldrsh'), ('loaduh','l',2,'ldrh'),
+        ('loadsw','l',4,'ldrsw'), ('loaduw','l',4,'ldr'), ('loadw','w',4,'ldr'),
+        ('loadl','l',8,'ldr'), ('loads','s',4,'ldr'), ('loadd','d',8,'ldr')]:
+    case(op+cls, f'%p =l copy $g8\n%v ={cls} {op} %p\nret %v', mnemonic, width, cls)
+for suffix, cls, width, op in [('b','w',1,'strb'), ('h','w',2,'strh'), ('w','w',4,'str'),
+                               ('l','l',8,'str'), ('s','s',4,'str'), ('d','d',8,'str')]:
+    case('store'+suffix, f'store{suffix} %v, $g8\nret', op, width, '', cls+' %v')
+    if cls in 'wl':
+        case('zero'+suffix, f'store{suffix} 0, $g8\nret', op, width, '')
+case('imm', 'storel 42, $g8\nret', 'str', 8, '')
+case('fpimm', 'stored d_1.5, $g8\nret', 'str', 8, '')
+for cls in 'sd':
+    case('pool'+cls, f'%v ={cls} add %x, {cls}_123.25\nret %v', 'ldr', 4 if cls=='s' else 8, cls, cls+' %x')
+for name, off in [('plus',8), ('minus',-8), ('misaligned',2)]:
+    cls = 'w' if off == 2 else 'l'
+    case(name, f'%p =l add $g8, {off}\n%v ={cls} load{cls} %p\nret %v',
+         None if off == 2 else 'ldr', 4 if off == 2 else 8, cls, off=off)
+case('byte', '%v =w loadub $g1\nret %v', 'ldrb', 1, 'w')
+case('putbyte', 'storeb 0, $g1\nret', 'strb', 1, '')
+for sym in ['g1','g4','wk','cm','undefined_data','later']:
+    case(sym, f'%v =l loadl ${sym}\nret %v')
+case('half', '%v =w loaduh $g1\nret %v', cls='w')
+case('word', 'storew 0, $g1\nret', cls='')
+case('live', '%p =l copy $g8\nstorel 0, %p\nret %p')
+case('self', '%p =l copy $g8\nstorel %p, %p\nret', cls='')
+# simpljmp merges returns. Neither void (R) nor an indirect result (CALL(0),
+# caller storage in x8) needs x0 live at the shared return.
+case('retok_void', '''jnz %cond, @write, @skip
+@write
+storel 0, $g8
+ret
+@skip
+ret''', 'str', 8, '', 'w %cond')
+case('retok_cptr', '''%p =l alloc8 24
+%v =l loadl $g8
+storel %v, %p
+%q =l add %p, 8
+storel 22, %q
+%r =l add %p, 16
+storel 33, %r
+storel 0, $g8
+ret %p''', ('ldr', 'str'), 8, ':pg_big')
+ssa.append('data $later = { l 7 }')
+fixture = tmp / 'page.ssa'
+fixture.write_text('\n'.join(ssa)+'\n')
+
+# Compare the two instructions and both relocations at every reference.
+triples = dict(arm64='aarch64-linux-gnu', arm64_apple='arm64-apple-macos11',
+               arm64_win='aarch64-windows-gnu')
+clang = shutil.which('clang')
+if clang and 'aarch64' not in subprocess.check_output([clang, '--print-targets'], text=True):
+    clang = None
+for target, triple in triples.items():
+    apple, win = target == 'arm64_apple', target == 'arm64_win'
+    asm, obj = (tmp / ('page-'+target+ext) for ext in ('.s', '.o'))
+    for flags, path in [([], asm), (['--obj'], obj)]:
+        subprocess.run([sys.argv[3], '-K', '-t', target, *flags, '-o', str(path), str(fixture)], check=True)
+    bodies = dict(re.findall(r'^_?pg_(\w+):\n(.*?)^/\* end function', asm.read_text(), re.M | re.S))
+    assert list(bodies) == list(checks), target
+    relocs = []
+    raw = code(obj, relocs)
+    pairs = [r for r in relocs if not (apple and r[1] == 10)]
+    sites = []
+    for name, (ops, size, off) in checks.items():
+        body = bodies[name]
+        lows = [line for line in body.splitlines() if '@pageoff' in line or ':lo12:' in line]
+        assert len(lows) == len(ops), (target, name, body)
+        sites.extend((name, op, size, off, low) for op, low in zip(ops, lows))
+    assert len(pairs) == 2*len(sites), (target, pairs)
+    addends = []
+    for i, (name, op, size, off, low) in enumerate(sites):
+        body = bodies[name]
+        if win and off:
+            op, off = None, 0
+        assert low.split()[0] == (op or 'add'), (target, name, body)
+        if off:
+            assert body.count(f'{off:+d}') == 2 and '+-' not in body, body
+        if name.startswith('zero'):
+            assert ('xzr' if size == 8 else 'wzr') in low, low
+        if name.startswith('retok_') and op == 'str':
+            assert '[x0,' in low and not re.search(r'^\s*add\s', body, re.M), body
+        if name == 'loadll':
+            assert re.search(r'ldr\s+(x\d+), \[\1,', low), low
+        (pc, hi, sym, a), (pc2, lo, sym2, b) = pairs[2*i:2*i+2]
+        assert pc2 == pc+4 and sym == sym2, (target, name, pairs[2*i:2*i+2])
+        if apple:
+            assert (hi, lo) == (3, 4)
+            if off:
+                addends.extend([(site, 10, off & 0xffffff, 0) for site in (pc, pc2)])
+        elif win:
+            assert (hi, lo) == (4, 7 if op else 6)
+        else:
+            assert (hi, lo) == (275, {1:278, 2:284, 4:285, 8:286}[size] if op else 277)
+            assert a == b == off, (name, a, b, off)
+        page, word = struct.unpack_from('<II', raw, pc)
+        assert page & ~31 == 0x90000000 and (word >> 5) & 31 == page & 31
+        if op:
+            # Scaled unsigned immediate, zero imm12 before linking.
+            assert word & 0x3b3ffc00 == 0x39000000 and 1 << (word >> 30) == size, (name, hex(word))
+            assert bool(word & 0xc00000) == op.startswith('ld'), name
+            if name.startswith('zero'):
+                assert word & 31 == 31
+        else:
+            assert word == 0x91000000 | (page & 31)*33, (name, hex(word))
+    if apple:
+        assert [r for r in relocs if r[1] == 10] == addends
+    cross = [clang, '--target='+triple, '-c'] if clang else None
+    if not cross and target == 'arm64' and shutil.which('aarch64-linux-gnu-as'):
+        cross = ['aarch64-linux-gnu-as']
+    if cross:
+        ref = tmp / 'page-ref.o'
+        if win:
+            # Clang folds the section offset of temporary COFF labels into
+            # both instructions. Name pool symbols to match QBE's symbolic
+            # relocations with zero inline addends, leaving opcodes intact.
+            named = asm.read_text().replace('.Lfp', 'pg_const_')
+            asm = tmp / 'page-coff.s'
+            asm.write_text(re.sub(r'^(pg_const_\d+):', r'.globl \1\n\1:', named, flags=re.M))
+        subprocess.run(cross + ['-o', str(ref), str(asm)], check=True)
+        assert raw == code(ref), (target, 'pageoff text/object mismatch')
+    print('[PASS]', target, len(checks), 'pageoff cases,', len(raw), 'bytes, assembler:', cross if cross is not None else 'SKIPPED')
+
+src.write_text('''
+#include <stdint.h>
+uint64_t undefined_data = 99;
+extern uint64_t g8[], pg_loadll(void), pg_loadubl(void), pg_plus(void), pg_later(void);
+extern uint64_t pg_undefined_data(void), pg_loadsbl(void), pg_loadshl(void), pg_loadswl(void);
+extern uint64_t *pg_live(void);
+extern void pg_retok_void(unsigned);
+struct pg_big { uint64_t a, b, c; };
+extern struct pg_big pg_retok_cptr(void);
+extern void pg_imm(void), pg_fpimm(void), pg_zerol(void), pg_self(void);
+extern void pg_storel(uint64_t), pg_storeb(unsigned), pg_stored(double);
+extern float pg_pools(float);
+extern double pg_poold(double), pg_loaddd(void);
+int main(void) {
+    if (pg_loadll() != UINT64_MAX || pg_loadubl() != 255 || pg_plus() != 123) return 1;
+    if (pg_loadsbl() != UINT64_MAX || pg_loadshl() != UINT64_MAX || pg_loadswl() != UINT64_MAX) return 2;
+    if (pg_pools(1) != 124.25f || pg_poold(2) != 125.25) return 3;
+    if (pg_later() != 7 || pg_undefined_data() != 99) return 4;
+    pg_imm(); if (g8[0] != 42) return 5;
+    pg_storel(256); pg_storeb(3); if (g8[0] != 259) return 6;
+    pg_zerol(); if (g8[0]) return 7;
+    pg_stored(3.25); if (pg_loaddd() != 3.25) return 8;
+    pg_fpimm(); if (pg_loaddd() != 1.5) return 9;
+    if (pg_live() != g8 || g8[0]) return 10;
+    pg_self(); if (g8[0] != (uintptr_t)g8) return 11;
+    g8[0] = 17;
+    pg_retok_void(0); if (g8[0] != 17) return 12;
+    pg_retok_void(1); if (g8[0] != 0) return 13;
+    g8[0] = 41;
+    struct pg_big result = pg_retok_cptr();
+    if (result.a != 41 || result.b != 22 || result.c != 33 || g8[0] != 0) return 14;
+    return 0;
+}
+''')
+run_oracle(fixture, 'page-')
+print('[PASS] pageoff execution oracle')
 PY

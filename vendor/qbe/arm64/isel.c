@@ -144,6 +144,8 @@ fixarg(Ref *pr, int k, int phi, Fn *fn)
 			sprintf(buf, "\"%sfp%d\"", T.asloc, n);
 			*c = (Con){.type = CAddr};
 			c->sym.id = intern(buf);
+			/* stashbits only reuses slots at least this wide. */
+			setalign(c->sym.id, KWIDE(k) ? 8u : 4u);
 			r2 = newtmp("isel", Kl, fn);
 			emit(Oload, k, r1, r2, R);
 			emit(Ocopy, Kl, r2, CON(c-fn->con), R);
@@ -584,14 +586,15 @@ sel(Ins i, Blk *b, Ins *cur, Fn *fn)
 	if (isstore(i.op)) {
 		emiti(i);
 		iarg = curi->arg;
+		/* Selection runs backwards: keep the address next to the store. */
+		if (!seladdr(&iarg[1], storesz(&i), b, cur, fn))
+			fixarg(&iarg[1], argcls(&i, 1), 0, fn);
 		if (!((i.op == Ostoreb || i.op == Ostoreh
 		    || i.op == Ostorew || i.op == Ostorel)
 		   && rtype(iarg[0]) == RCon
 		   && fn->con[iarg[0].val].type == CBits
 		   && fn->con[iarg[0].val].bits.i == 0))
 			fixarg(&iarg[0], argcls(&i, 0), 0, fn);
-		if (!seladdr(&iarg[1], storesz(&i), b, cur, fn))
-			fixarg(&iarg[1], argcls(&i, 1), 0, fn);
 		return;
 	}
 	fix1 = 1;
@@ -968,7 +971,7 @@ sink_shifted_alu(Fn *fn)
 			if (is_shift_alu_pair(fn, p, u) && (!d || p > d))
 				d = p;
 		}
-		if (!d || d == u-1)
+		if (!d || d == u-1 || u - d > 64)
 			continue;
 		for (p=u-1; p>d; p--)
 			if (p->op == Ocall || req(p->to, d->arg[0])

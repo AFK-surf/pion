@@ -1534,6 +1534,9 @@ parsedat(void cb(Dat *), Lnk *lnk)
 		lnk->align = tokval.num;
 		t = nextnl();
 	}
+	/* Only a strong definition guarantees this alignment at link time. */
+	if (!lnk->weak && !lnk->thread && !lnk->common)
+		setalign(intern(name), (uint)lnk->align);
 	d.type = DStart;
 	d.name = name;
 	d.lnk = lnk;
