@@ -233,7 +233,7 @@ fn pir_unqual_shallow_local_ty(g : QbeGen, ty : Ty) -> Ty {
 /// Fast local-first `StructInfo` lookup that avoids `qbe_qualify_struct_info`
 /// deep-cloning for current-package structs (`llbc.pion` qualifies local types
 /// as `<pkg>::Name`, while `g.tc.structs` already stores them in local scope).
-fn pir_lookup_struct_info(g : QbeGen, name : String) -> Option[StructInfo] {
+fn pir_lookup_struct_info(g : QbeGen, name : String, layout~ : Bool = false) -> Option[StructInfo] {
   if g.mono_pkg == "" {
     let norm = if starts_with_str(name, "@canon:") {
       slice_str(name, 7, name.length())
@@ -245,26 +245,7 @@ fn pir_lookup_struct_info(g : QbeGen, name : String) -> Option[StructInfo] {
       Some(si) => return Some(si)
       None => ()
     }
-  }
-  qbe_lookup_struct_info(g, name)
-}
-
-///|
-/// Fast `StructInfo` layout lookup when callers only need `field_names` /
-/// `field_muts` / `is_val` (avoids `qbe_qualify_struct_info` for both local and
-/// imported structs).
-fn pir_lookup_struct_layout(g : QbeGen, name : String) -> Option[StructInfo] {
-  if g.mono_pkg == "" {
-    let norm = if starts_with_str(name, "@canon:") {
-      slice_str(name, 7, name.length())
-    } else {
-      name
-    }
-    let local_n = pir_strip_local_pkg_name(g, norm)
-    match g.tc.structs.get(local_n) {
-      Some(si) => return Some(si)
-      None => ()
-    }
+    if !layout { return qbe_lookup_struct_info(g, name) }
     let (q_prefix, q_name) = qual_pair(norm)
     if q_prefix != "" && q_prefix != g.tc.pkg_name {
       match lookup_imported_pkg_transitive(g.tc, q_prefix) {
@@ -281,28 +262,24 @@ fn pir_lookup_struct_layout(g : QbeGen, name : String) -> Option[StructInfo] {
 }
 
 ///|
-/// Fast local-first `EnumInfo` lookup that avoids `qbe_qualify_enum_info`
-/// deep-cloning for current-package enums.
-fn pir_lookup_enum_info(g : QbeGen, name : String) -> Option[EnumInfo] {
-  if g.mono_pkg == "" {
-    let local_n = pir_strip_local_pkg_name(g, name)
-    match g.tc.enums.get(local_n) {
-      Some(ei) => return Some(ei)
-      None => ()
-    }
-  }
-  qbe_lookup_enum_info(g, name)
+/// Fast `StructInfo` layout lookup when callers only need `field_names` /
+/// `field_muts` / `is_val` (avoids `qbe_qualify_struct_info` for both local and
+/// imported structs).
+fn pir_lookup_struct_layout(g : QbeGen, name : String) -> Option[StructInfo] {
+  pir_lookup_struct_info(g, name, layout=true)
 }
 
 ///|
-/// Fast `EnumInfo` variant-name lookup when callers only read variant names.
-fn pir_lookup_enum_layout(g : QbeGen, name : String) -> Option[EnumInfo] {
+/// Fast local-first `EnumInfo` lookup that avoids `qbe_qualify_enum_info`
+/// deep-cloning for current-package enums.
+fn pir_lookup_enum_info(g : QbeGen, name : String, layout~ : Bool = false) -> Option[EnumInfo] {
   if g.mono_pkg == "" {
     let local_n = pir_strip_local_pkg_name(g, name)
     match g.tc.enums.get(local_n) {
       Some(ei) => return Some(ei)
       None => ()
     }
+    if !layout { return qbe_lookup_enum_info(g, name) }
     let (q_prefix, q_name) = qual_pair(name)
     if q_prefix != "" && q_prefix != g.tc.pkg_name {
       match lookup_imported_pkg_transitive(g.tc, q_prefix) {
@@ -316,6 +293,12 @@ fn pir_lookup_enum_layout(g : QbeGen, name : String) -> Option[EnumInfo] {
     }
   }
   qbe_lookup_enum_info(g, name)
+}
+
+///|
+/// Fast `EnumInfo` variant-name lookup when callers only read variant names.
+fn pir_lookup_enum_layout(g : QbeGen, name : String) -> Option[EnumInfo] {
+  pir_lookup_enum_info(g, name, layout=true)
 }
 
 ///|
@@ -427,33 +410,9 @@ fn pir_needs_rc(g : QbeGen, ty : Ty) -> Bool {
 /// like `qbe_ensure_eq_fn` produce identical symbols to legacy `qbe.pion`.
 fn pir_unqual_local_ty(g : QbeGen, ty : Ty) -> Ty {
   match ty {
-    TStruct(n, args) => {
-      let mut i = 0
-      let out : Array[Ty] = []
-      while i < args.length() {
-        out.push(pir_unqual_local_ty(g, args[i]))
-        i = i + 1
-      }
-      TStruct(pir_strip_local_pkg_name(g, n), out)
-    }
-    TEnum(n, args) => {
-      let mut i = 0
-      let out : Array[Ty] = []
-      while i < args.length() {
-        out.push(pir_unqual_local_ty(g, args[i]))
-        i = i + 1
-      }
-      TEnum(pir_strip_local_pkg_name(g, n), out)
-    }
-    TTuple(es) => {
-      let mut i = 0
-      let out : Array[Ty] = []
-      while i < es.length() {
-        out.push(pir_unqual_local_ty(g, es[i]))
-        i = i + 1
-      }
-      TTuple(out)
-    }
+    TStruct(n, args) => TStruct(pir_strip_local_pkg_name(g, n), pir_unqual_targs(g, args))
+    TEnum(n, args) => TEnum(pir_strip_local_pkg_name(g, n), pir_unqual_targs(g, args))
+    TTuple(es) => TTuple(pir_unqual_targs(g, es))
     TOption(inner) => TOption(pir_unqual_local_ty(g, inner))
     TResult(ok_ty, err_ty) =>
       TResult(pir_unqual_local_ty(g, ok_ty), pir_unqual_local_ty(g, err_ty))
@@ -2988,6 +2947,8 @@ fn pir_emit_expr_borrowed(pe : PirEmit, e : LExpr, temps : Array[(String, Ty)]) 
       }
     }
     LConstRef(key, ty) => pir_emit_const_ref(pe, key, ty)
+    LIte(c, t, el, ty) if pir_expr_can_defer_rc_inc(pe, e, ty, LPWild) =>
+      pir_emit_lite(pe, c, t, el, ty, false)
     _ => {
       let ov = pir_emit_expr_owned(pe, e)
       pir_push_temp(pe, temps, ov.reg, ov.ty)
@@ -3159,41 +3120,48 @@ fn pir_emit_expr_moving(pe : PirEmit, e : LExpr, min_depth : Int, moved : Array[
           }
       }
     LPure(name, args, ty) => pir_emit_pure_builtin(pe, name, args, ty)
-    LIte(c, t, el, ty) => {
-      match pir_try_emit_lite_int_switch(pe, c, t, el, ty) {
-        Some(v) => return v
-        None => ()
-      }
-      let l_then = qbe_lbl(g, "pir_ite_t")
-      let l_else = qbe_lbl(g, "pir_ite_e")
-      let l_end = qbe_lbl(g, "pir_ite_end")
-      pir_emit_cond_branch(pe, c, l_then, l_else)
-      let tl_mark = g.tl_regs.length() // reads of one branch reach neither the other nor the join
-      qbe_emit_lbl(g, l_then)
-      pir_clear_oob_cache(pe)
-      let tv = pir_emit_expr_owned(pe, t)
-      let treg = qbe_coerce_val(g, tv, ty)
-      let t_pred = g.cur_lbl
-      pir_tl_trunc(g, tl_mark)
-      qbe_emit_term2(g, "jmp ", l_end)
-      qbe_emit_lbl(g, l_else)
-      pir_clear_oob_cache(pe)
-      let ev = pir_emit_expr_owned(pe, el)
-      let ereg = qbe_coerce_val(g, ev, ty)
-      let e_pred = g.cur_lbl
-      pir_tl_trunc(g, tl_mark)
-      qbe_emit_term2(g, "jmp ", l_end)
-      qbe_emit_lbl(g, l_end)
-      pir_clear_oob_cache(pe)
-      let res = qbe_tmp(g)
-      pir_emit_phi(g, res, qbe_abi_ty(ty), t_pred, treg, e_pred, ereg)
-      qval(res, ty)
-    }
+    LIte(c, t, el, ty) => pir_emit_lite(pe, c, t, el, ty, true)
     LArrayLit(elems, ty) => pir_emit_array_lit_owned(pe, elems, ty, min_depth, moved)
     LClosure(ps, rt, caps, body, sp, fty) =>
       pir_emit_closure_val(pe, ps, rt, caps, body, sp, fty, false)
     LFnRef(key, sp, fty) => pir_emit_fn_ref(pe, key, sp, fty)
   }
+}
+
+///|
+/// The integer switch writes owned slots. Borrowed chains must stay in SSA.
+fn pir_emit_lite(pe : PirEmit, c : LExpr, t : LExpr, el : LExpr, ty : Ty, owned : Bool) -> QbeVal {
+  let g = pe.g
+  if owned {
+    if pir_try_emit_lite_int_switch(pe, c, t, el, ty) is Some(v) { return v }
+  }
+  let borrow_arms = !owned || (!(t is LLit("string", _, _) && el is LLit("string", _, _)) &&
+    pir_expr_can_defer_rc_inc(pe, t, ty, LPWild) && pir_expr_can_defer_rc_inc(pe, el, ty, LPWild))
+  let l_then = qbe_lbl(g, "pir_ite_t")
+  let l_else = qbe_lbl(g, "pir_ite_e")
+  let l_end = qbe_lbl(g, "pir_ite_end")
+  pir_emit_cond_branch(pe, c, l_then, l_else)
+  let tl_mark = g.tl_regs.length() // reads of one branch reach neither the other nor the join
+  qbe_emit_lbl(g, l_then)
+  pir_clear_oob_cache(pe)
+  let tv = if borrow_arms { pir_emit_expr_borrowed(pe, t, []) } else { pir_emit_expr_owned(pe, t) }
+  let treg = qbe_coerce_val(g, tv, ty)
+  let t_pred = g.cur_lbl
+  pir_tl_trunc(g, tl_mark)
+  qbe_emit_term2(g, "jmp ", l_end)
+  qbe_emit_lbl(g, l_else)
+  pir_clear_oob_cache(pe)
+  let ev = if borrow_arms { pir_emit_expr_borrowed(pe, el, []) } else { pir_emit_expr_owned(pe, el) }
+  let ereg = qbe_coerce_val(g, ev, ty)
+  let e_pred = g.cur_lbl
+  pir_tl_trunc(g, tl_mark)
+  qbe_emit_term2(g, "jmp ", l_end)
+  qbe_emit_lbl(g, l_end)
+  pir_clear_oob_cache(pe)
+  let res = qbe_tmp(g)
+  pir_emit_phi(g, res, qbe_abi_ty(ty), t_pred, treg, e_pred, ereg)
+  if owned && borrow_arms { qbe_rc_inc(g, res, ty) }
+  qval(res, ty)
 }
 
 ///|
@@ -3670,7 +3638,7 @@ fn pir_emit_container_checked_dp(
 }
 
 ///|
-fn pir_emit_fallible_builtin(pe : PirEmit, bname : String, args : Array[LArg], ty : Ty, sp : Span) -> QbeVal {
+fn pir_emit_fallible_builtin(pe : PirEmit, bname : String, args : Array[LArg], ty : Ty, sp : Span, mv~ : Option[(Int, Array[(Int, Int)], Int)] = None) -> QbeVal {
   let g = pe.g
   if pir_is_runtime_op_builtin(bname, args.length()) { return pir_emit_runtime_op_builtin(pe, bname, args, ty, sp) }
   let e0 = pir_arg_expr(args[0])
@@ -4111,7 +4079,7 @@ fn pir_emit_fallible_builtin(pe : PirEmit, bname : String, args : Array[LArg], t
         let is_rc_elem = pir_needs_rc(g, elem)
         let in_loop_push = !g.target_wasm && (pe.hot_loop_depth > 0 || (g.release && !is_rc_elem && g.in_mono_body))
         let vl = if is_rc_elem {
-          let vv = pir_emit_expr_owned(pe, e1)
+          let vv = match mv { Some((d, m, _)) => pir_emit_expr_moving(pe, e1, d, m); None => pir_emit_expr_owned(pe, e1) }
           qbe_as_l(g, qval(qbe_coerce_val(g, vv, elem), elem))
         } else {
           let vv = pir_emit_expr_borrowed(pe, e1, temps)
@@ -4961,8 +4929,12 @@ fn pir_match_bind_arm_vars(
 }
 
 ///|
-fn pir_match_unbind_arm_anchors(pe : PirEmit, borrowed_names : Array[String]) -> Unit {
+fn pir_match_finish_arm(pe : PirEmit, borrowed_names : Array[String], next_lbl : String, is_last : Bool) -> Unit {
   for name in borrowed_names { pe.borrow_anchors.remove(name) }
+  if next_lbl.length() > 0 {
+    qbe_emit_lbl(pe.g, next_lbl)
+    if is_last { qbe_emit_non_exhaustive_trap(pe.g, pe.fn_span) }
+  }
 }
 
 ///|
@@ -5370,11 +5342,7 @@ fn pir_emit_branch_into_tuple_slots(pe : PirEmit, s : LStmt, etys : Array[Ty], e
         pir_emit_block_into_tuple_slots(pe, arms[i].body, etys, elem_slots, push_scope=false)
         if none_mark { g.immortal_regs.remove(sreg) }
         if !g.block_term { fell = true; qbe_emit_term2(g, "jmp ", l_end) }
-        pir_match_unbind_arm_anchors(pe, borrowed_names)
-        if next_lbl.length() > 0 {
-          qbe_emit_lbl(g, next_lbl)
-          if is_last { qbe_emit_non_exhaustive_trap(g, pe.fn_span) }
-        }
+        pir_match_finish_arm(pe, borrowed_names, next_lbl, is_last)
         i = i + 1
       }
       if pin && !was_pinned { pe.pinned_borrow_anchors.remove(anchor) }
@@ -5507,6 +5475,12 @@ fn pir_borrowable_let_anchor(pe : PirEmit, e : LExpr) -> Option[String] {
   match e {
     LConstRef(_, _) => Some("__const")
     LLit("string", _, _) => Some("__const")
+    LIte(_, t, el, ty) if pir_expr_can_defer_rc_inc(pe, e, ty, LPWild) =>
+      match (pir_borrowable_let_anchor(pe, t), pir_borrowable_let_anchor(pe, el)) {
+        (Some(a), Some(b)) if a == b || b == "__const" => Some(a)
+        (Some("__const"), other) => other
+        _ => None
+      }
     LVar(v, _) =>
       if pe.borrowed_mut_vars.contains(v) {
         Some("__const")
@@ -6122,13 +6096,17 @@ fn pir_emit_stmts_seq(
 ///|
 // Only projections from live roots can reach the join without a temporary.
 // A boxed RC read itself pins a temporary, even when used as a receiver.
-fn pir_expr_can_defer_rc_inc(pe : PirEmit, e : LExpr, ty : Ty, pat : LPat, root~ : Bool = false) -> Bool {
+fn pir_expr_can_defer_rc_inc(pe : PirEmit, e : LExpr, ty : Ty, pat : LPat, root~ : Bool = false, depth~ : Int = 0) -> Bool {
   let g = pe.g
   let ety = l_expr_ty(e)
   if !root && (pe.pin_mut_fields || !pir_needs_rc(g, ty) || qbe_ty_has_untyped_option(ty) ||
     qbe_ty_has_untyped_result(ty) || !pir_needs_rc(g, ety) || qbe_ty_has_untyped_option(ety) ||
     qbe_ty_has_untyped_result(ety) || qbe_needs_untyped_val_norm(g, ety, ty)) { return false }
   match e {
+    LLit("string", _, _) => true
+    LIte(_, t, el, inner) => !root && depth < 4 &&
+      pir_expr_can_defer_rc_inc(pe, t, inner, pat, depth=depth + 1) &&
+      pir_expr_can_defer_rc_inc(pe, el, inner, pat, depth=depth + 1)
     LVar(n, _) => {
       if pe.str_spans.contains(n) || pe.flat_elem_ptrs.contains(n) || g.boxed_mut_vars.contains(n) { return false }
       match pe.ssa_vals.get(n) {
@@ -6154,7 +6132,7 @@ fn pir_blk_can_defer_rc_inc(pe : PirEmit, b : LBlock, ty : Ty, pat~ : LPat = LPW
   // Bound rescans and leave deep integer chains to switch lowering.
   if depth > 4 { return false }
   let g = pe.g
-  if b.stmts.length() == 0 { return match b.tail { Some(e) => pir_expr_can_defer_rc_inc(pe, e, ty, pat); None => false } }
+  if b.stmts.length() == 0 { return match b.tail { Some(LLit(_, _, _)) => false; Some(e) => pir_expr_can_defer_rc_inc(pe, e, ty, pat); None => false } }
   if b.stmts.length() != 1 || !pir_needs_rc(g, ty) || qbe_ty_has_untyped_option(ty) || qbe_ty_has_untyped_result(ty) { return false }
   match (b.stmts[0], b.tail) {
     (LSIf(_, tb, eb, d, t), Some(LVar(n, _))) =>
@@ -6438,7 +6416,7 @@ fn pir_emit_stmt(pe : PirEmit, s : LStmt, stack_enum_obj~ : String = "", defer_r
         Some(pair) => pair
         None => panic("pir internal error: LSSetField unknown struct " + last_sn)
       }
-      let nv = pir_emit_expr_owned(pe, e)
+      let nv = match mv { Some((d, m, _)) => pir_emit_expr_moving(pe, e, d, m); None => pir_emit_expr_owned(pe, e) }
       let nreg = qbe_coerce_val(g, nv, fty)
       if qbe_rc_slot_set_ok(g, fty) {
         qbe_emit_rc_slot_set(g, cur, fidx * 8, qbe_as_l(g, qval(nreg, fty)))
@@ -6480,7 +6458,7 @@ fn pir_emit_stmt(pe : PirEmit, s : LStmt, stack_enum_obj~ : String = "", defer_r
           if pe.bce_proven.length() > 0 && bname == "Pion.I32.shl" && !is_assign {
             pir_bce_track_shift(dest, args, pe.bce_iv, pe.bce_lin_env, pe.mut_vars)
           }
-          let r = pir_emit_fallible_builtin(pe, bname, args, ty, sp)
+          let r = pir_emit_fallible_builtin(pe, bname, args, ty, sp, mv=mv)
           if (starts_with_str(bname, "Pion.Array.") && !pir_is_non_resizing_array_builtin(bname)) ||
             bname == "Pion.Bytes.take_imm" {
             pir_clear_oob_cache(pe)
@@ -6850,13 +6828,7 @@ fn pir_emit_stmt(pe : PirEmit, s : LStmt, stack_enum_obj~ : String = "", defer_r
           any_fell = true
         }
         if none_mark { g.immortal_regs.remove(sreg) }
-        pir_match_unbind_arm_anchors(pe, borrowed_names)
-        if next_lbl.length() > 0 {
-          qbe_emit_lbl(g, next_lbl)
-          if is_last {
-            qbe_emit_non_exhaustive_trap(g, pe.fn_span)
-          }
-        }
+        pir_match_finish_arm(pe, borrowed_names, next_lbl, is_last)
         i = i + 1
       }
       if pin_match_anchor && !match_anchor_was_pinned {

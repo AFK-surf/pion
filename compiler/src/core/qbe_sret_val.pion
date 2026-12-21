@@ -1622,7 +1622,7 @@ fn qbe_sret_wide_mut_sroa(g : QbeGen, lfn : LFnDef, body : LBlock, mut_vars : Ma
 }
 
 ///|
-/// Last-use moves for `let x = <aggregate>` (`LStruct` / `LCtor` / `LTuple` /
+/// Last-use moves for field stores, array pushes and aggregate lets (`LStruct` / `LCtor` / `LTuple` /
 /// `LArrayLit`, nested): an immutable RC local of the innermost scope stored
 /// exactly once in an owning slot, mentioned nowhere else in the statement and
 /// never again in the block, hands its reference to the aggregate (no
@@ -1636,14 +1636,44 @@ fn qbe_let_move_plan(
   tail : Option[LExpr],
   mc : Array[Map[String, Int]],
 ) -> Option[(Int, Array[(Int, Int)], Int)] {
-  let e = match s { LSLet(_, _, e) => e; _ => return None }
   let d = pe.rc_scopes.length() - 1
-  if d < 0 || pe.rc_scopes[d].length() == 0 ||
-    (match e { LStruct(_, _, _) | LCtor(_, _, _, _) | LTuple(_, _) | LArrayLit(_, _) => false; _ => true }) {
-    return None
+  if d < 0 || pe.rc_scopes[d].length() == 0 { return None }
+  let (e, receiver, target) = match s {
+    LSLet(_, _, rhs) => (rhs, None, TUnit)
+    LSSetField(root, rty, path, stys, rhs) => {
+      let last = path.length() - 1
+      if last < 0 || last >= stys.length() { return None }
+      let fty = match stys[last] {
+        TStruct(n, ta) => match pir_lookup_struct_field_inst(pe.g, n, ta, path[last]) {
+          Some((_, ty)) => ty
+          None => return None
+        }
+        _ => return None
+      }
+      (rhs, Some(LVar(root, rty)), fty)
+    }
+    LSCall("", _, CBuiltin("Pion.Array.push"), args, outs, false, _) if outs.length() == 0 && args.length() == 2 => {
+      let arr = pir_arg_expr(args[0])
+      let rhs = pir_arg_expr(args[1])
+      let elem = match l_expr_ty(arr) { TArray(t) => t; _ => l_expr_ty(rhs) }
+      if qbe_flat_elem_field_tys(pe.g, elem) is Some(_) { return None }
+      (rhs, Some(arr), elem)
+    }
+    _ => return None
+  }
+  match e {
+    LVar(_, _) if receiver is Some(_) => ()
+    LStruct(_, _, _) | LCtor(_, _, _, _) | LTuple(_, _) | LArrayLit(_, _) => ()
+    _ => return None
+  }
+  let other : Array[LExpr] = []
+  if receiver is Some(obj) {
+    if !pir_needs_rc(pe.g, target) || qbe_ty_has_untyped_option(target) ||
+      qbe_ty_has_untyped_result(target) || qbe_needs_untyped_val_norm(pe.g, l_expr_ty(e), target) { return None }
+    // The receiver stays live throughout the store, even inside a nested RHS.
+    other.push(obj)
   }
   let direct : Map[String, Int] = Map([])
-  let other : Array[LExpr] = []
   qbe_move_slots(e, direct, other)
   if direct.length() == 0 { return None }
   let anchors : Map[String, Bool] = Map([])

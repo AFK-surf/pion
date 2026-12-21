@@ -8315,3 +8315,96 @@ test "typed_oob repeated PIR reads preserve independent length cleanup" {
   assert_true(irct_count(clean, inc) == 1 && irct_count(clean, dec) == 1 &&
     clean.index_of(inc) < clean.index_of("@arr_oob_w8_"), clean)
 }
+
+///|
+test "waveg LIte anchors and last-use stores before inline_rc" {
+  let src =
+  #|struct Screen { main : String; alt : String; mut first : String; mut second : String }
+  #|struct Node { label : String }
+  #|struct Box { mut text : String; mut node : Node }
+  #|struct Link { mut next : Link }
+  #|struct Group { xs : Array[Group] }
+  let cr = check_source_files_full("waveg", ["waveg.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let screen = TStruct("Screen", [])
+  let node = TStruct("Node", [])
+  let box_ty = TStruct("Box", [])
+  let flag = LVar("flag", TBool)
+  let field = fn(n : String, k : String) -> LExpr { LField(LVar(n, screen), k, screen, TString) }
+  let lit = LLit("string", "", TString)
+  for mode in ["same", "mixed", "nested", "distinct", "mutable", "owned", "literals",
+    "store", "push", "wrap", "store_live", "push_live", "store_anchor", "push_anchor", "self", "cycle"] {
+    let g = qbe_new(cr.tc, false, false)
+    let f = LFnDef::{
+      key: "pick", pkg: "waveg", lean_name: "pick", type_params: [], bounds: [], eq_tparams: [],
+      params: [], ret_ty: TInt, body: LBlock::{ stmts: [], tail: None }, var_tys: Map([]), var_spans: Map([]), callees: [], has_debug_assert: false,
+    }
+    let pe = pir_new_emit(g, lg_new([]), f, false, false, Map([]), Map([]), Map([]), Map([]), Map([]), EMPTY_SPAN, [])
+    for n in ["flag", "a", "b", "box", "xs", "s"] { pe.ssa_vals.set(n, "%" + n) }
+    pir_push_rc_scope(pe)
+    qbe_emit_lbl(g, "@start")
+    let inc = "call $pion_rc_inc"
+    let dec = "call $pion_rc_dec"
+    if mode == "self" || mode == "cycle" {
+      let link = TStruct("Link", [])
+      let group = TStruct("Group", [])
+      let ty = if mode == "self" { link } else { TArray(group) }
+      let v = LVar("s", ty)
+      pir_register_rc_local(pe, "s", ty, "%s")
+      let st = if mode == "self" {
+        LSSetField("s", link, ["next"], [link], v)
+      } else {
+        LSCall("", TUnit, CBuiltin("Pion.Array.push"), [AVal(v), AVal(LStruct("Group", [v], group))], [], false, EMPTY_SPAN)
+      }
+      assert_true(qbe_let_move_plan(pe, st, [st], 1, None, []) is None, mode)
+      continue
+    }
+    if mode.contains("store") || mode.contains("push") || mode == "wrap" {
+      let anchored = mode.contains("anchor")
+      let ty = if anchored { node } else { TString }
+      let v = LVar("s", ty)
+      pir_register_rc_local(pe, "s", ty, "%s")
+      if anchored { pir_emit_stmt(pe, LSLet("r", TString, LField(v, "label", node, TString))) }
+      let rhs = if mode == "wrap" { LStruct("Node", [v], node) } else { v }
+      let st = if mode.contains("store") {
+        LSSetField("box", box_ty, [if anchored { "node" } else { "text" }], [box_ty], rhs)
+      } else {
+        LSCall("", TUnit, CBuiltin("Pion.Array.push"), [AVal(LVar("xs", TArray(l_expr_ty(rhs)))), AVal(rhs)], [], false, EMPTY_SPAN)
+      }
+      let live = mode.contains("live")
+      let tail = if live { Some(v) } else if anchored { Some(LVar("r", TString)) } else { None }
+      let _ = pir_emit_stmts_seq(pe, [st], tail, [], [])
+      pir_pop_rc_scope_skip(pe, [])
+      let code = g.fn_body.to_string()
+      assert_true(code.contains(inc + "(l %s)") == (live || anchored), mode + code)
+      assert_true(code.contains(dec + "(l %s)") == (live || anchored), mode + code)
+      continue
+    }
+    let x = field("a", "main")
+    let y = field("a", "alt")
+    let e = match mode {
+      "same" => LIte(flag, x, y, TString)
+      "mixed" => LIte(flag, x, lit, TString)
+      "nested" => LIte(flag, lit, LIte(flag, x, y, TString), TString)
+      "mutable" => LIte(flag, field("a", "first"), field("a", "second"), TString)
+      "literals" => LIte(flag, lit, LLit("string", "y", TString), TString)
+      _ => LIte(flag, x, field("b", "main"), TString)
+    }
+    if mode == "owned" || mode == "literals" {
+      let _ = pir_emit_expr_owned(pe, e)
+    } else {
+      pir_emit_stmt(pe, LSLet("result", TString, e))
+      let borrowed = mode != "distinct" && mode != "mutable"
+      assert_true((pe.borrow_anchors.get("result") == Some("a")) == borrowed, mode)
+    }
+    pir_pop_rc_scope_skip(pe, [])
+    let code = g.fn_body.to_string()
+    let phi = code.index_of(" =l phi ")
+    assert_true(phi >= 0, mode + code)
+    if mode == "owned" || mode == "distinct" || mode == "mutable" {
+      assert_true(irct_count(code, inc) == 1 && code.index_of(inc) > phi, mode + code)
+    } else {
+      assert_true(!code.contains(inc) && !code.contains(dec), mode + code)
+    }
+  }
+}
