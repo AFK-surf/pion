@@ -3505,6 +3505,82 @@ def logic_sections(tmp, ws, old_pionc, rt, empty_path):
         "restore_prefix": "pion-cas-linux-linux-x64-p1-c1-",
     }
 
+    def refresh_tests():
+        with open(os.path.join(os.path.dirname(SCRIPT), "action.yml"), encoding="utf-8") as f:
+            action = f.read()
+        inputs = action.partition("\ninputs:\n")[2].partition("\noutputs:")[0]
+        refresh = inputs.partition("\n  refresh-hours:\n")[2]
+        check("refresh.action.default", re.match(r'(?:    .*\n)*?    default: "24"\n', refresh))
+        step = action.partition("    - name: Compute Pion cache keys\n")[2].partition("\n    - name:")[0]
+        env_lines = step.partition("      env:\n")[2].partition("      run:")[0].splitlines()
+        check("refresh.action.env", "        PION_SETUP_IN_REFRESH_HOURS: ${{ inputs.refresh-hours }}" in env_lines)
+
+        midnight = 1796860800  # 2026-12-10 00:00:00 UTC
+        no_locks = tempfile.mkdtemp(dir=tmp)
+        new = mock_pionc(os.path.join(tmp, "tc-refresh"), key=json.dumps(key_doc))
+        builtin = {"pionc": old_pionc, "cc": "none"}
+
+        def at(inputs, seconds, hours=None, day=""):
+            if hours is not None:
+                inputs = dict(inputs, **{"refresh-hours": hours})
+            return restore(tmp, no_locks, inputs, PION_SETUP_UTC_DAY=day, PION_SETUP_NOW=str(midnight + seconds))
+
+        for source, inputs in (("builtin", builtin), ("pionc", {"pionc": new})):
+            daily = at(inputs, 0).out
+            prefix = daily.get("cas-lock-prefix", "")
+            check(f"refresh.{source}.daily", prefix and daily.get("cas-key") == prefix + DAY, daily)
+            for hours, seconds, suffix in (
+                ("24", 86399, ""), ("4", 14399, "-h00"), ("4", 14400, "-h04"),
+                ("4", 28799, "-h04"), ("4", 28800, "-h08"), ("4", 86399, "-h20"),
+                ("1", 14399, "-h03"), ("1", 14400, "-h04"), ("1", 86399, "-h23"),
+            ):
+                r = at(inputs, seconds, hours)
+                check(f"refresh.{source}.{hours}.{seconds}",
+                      r.proc.returncode == 0 and r.out.get("key-source") == source
+                      and r.out.get("cas-key") == prefix + DAY + suffix
+                      and all(r.out.get(k) == daily[k] for k in
+                              ("cas-lock-prefix", "cas-restore-prefix", "git-key", "git-restore-prefix")),
+                      (r.out, r.log))
+            override = at(inputs, 14400, "4", "2026-12-11")
+            check(f"refresh.{source}.override", override.out.get("cas-key") == prefix + "2026-12-11-h04", override.out)
+
+        for bad in ("0", "5", "25", "-4", "abc", "\uff14"):
+            r = at(builtin, 0, bad)
+            check(f"refresh.invalid.{bad}", r.proc.returncode == 1 and "Traceback" not in r.log
+                  and "::error title=setup-pion::refresh-hours must divide 24" in r.log, r.log)
+        for bad in ("abc", "\uff14", "99999999999999999999"):
+            r = restore(tmp, no_locks, builtin, PION_SETUP_NOW=bad)
+            check(f"refresh.invalid.now.{bad}", r.proc.returncode == 1 and "Traceback" not in r.log
+                  and "::error title=setup-pion::PION_SETUP_NOW" in r.log, r.log)
+
+        # Start a fresh interpreter so PYTHONIOENCODING applies even on the POSIX fork server.
+        base_env = at(builtin, 0).env
+        for var, value, message in (
+            ("PION_SETUP_IN_REFRESH_HOURS", "\uff14", "refresh-hours must divide 24"),
+            ("PION_SETUP_NOW", "\uff14", "PION_SETUP_NOW must be a Unix timestamp"),
+            ("PION_SETUP_IN_PIONC", "\uff14/missing-pionc", "pionc"),
+        ):
+            env = dict(base_env, PYTHONIOENCODING="cp1252:strict", PYTHONUTF8="0")
+            env[var] = value
+            proc = subprocess.run([PY, SCRIPT, "restore"], cwd=no_locks, env=env, capture_output=True,
+                                  encoding="cp1252", errors="strict", timeout=90)
+            log = proc.stdout + proc.stderr
+            check(f"refresh.cp1252.{var}", proc.returncode == 1 and "Traceback" not in log
+                  and f"::error title=setup-pion::{message}" in proc.stdout and r"\uff14" in proc.stdout, log)
+
+        previous = at(builtin, 14399, "4").out["cas-key"]
+        current = at(builtin, 14400, "4")
+        key = current.out["cas-key"]
+        check("refresh.warm", previous != key and previous.startswith(current.out["cas-lock-prefix"]), current.out)
+        write(os.path.join(current.out["cas-dir"], "ssa/unit.ssa"))
+        for hit, expected in (("false", "true"), ("true", "false")):
+            hits = Run(tmp, "record-hits", {"PION_SETUP_CAS_HIT_RAW": hit, "PION_SETUP_GIT_HIT_RAW": "true"})
+            env = save_env(current, JOB_START_EPOCH=str(midnight + 14400), PION_SETUP_NOW=str(midnight + 14460))
+            env.update(hits.genv_kv)
+            saved = Run(tmp, "save", env)
+            check(f"refresh.save.hit_{hit}", saved.proc.returncode == 0 and saved.out.get("save-cas") == expected
+                  and saved.out.get("cas-key") == key, (saved.out, saved.log))
+
     def sec_6():
         ws6 = make_ws("ws-6")
         # 6. Delegation to `pionc cache key --json` (pillar-1 contract)
@@ -3716,7 +3792,7 @@ def logic_sections(tmp, ws, old_pionc, rt, empty_path):
             s12c.log,
         )
 
-    return (sec_1_to_5, sec_6, sec_7_8_9, sec_10, sec_11, sec_12)
+    return (sec_1_to_5, sec_6, refresh_tests, sec_7_8_9, sec_10, sec_11, sec_12)
 
 
 def shim_section(tmp, ws, old_pionc, empty_path):
