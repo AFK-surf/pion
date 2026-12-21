@@ -15,16 +15,25 @@ fail() {
   echo "FAIL: test-bg-tasks.sh: $*" >&2
   exit 1
 }
+# Use the same clock in the parent and the three test harnesses.
+cat > "$WORK/clock.sh" <<'EOF'
+case "$(date +%s%3N 2>/dev/null)" in
+  ""|*[!0-9]*) now_ms() { python3 -c 'import time; print(int(time.time()*1000))'; } ;;
+  *) now_ms() { date +%s%3N; } ;;
+esac
+EOF
+. "$WORK/clock.sh"
+
 # wait_for <seconds> <command...>: poll a condition (a bounded wait for an
 # external process, not test synchronisation between our own steps).
 wait_for() {
-  _wf_n=$(($1 * 10))
+  _wf_end=$(( $(now_ms) + $1 * 1000 ))
   shift
-  while ! "$@"; do
-    _wf_n=$((_wf_n - 1))
-    [ "$_wf_n" -gt 0 ] || return 1
-    sleep 0.1
+  while [ "$(now_ms)" -lt "$_wf_end" ]; do
+    "$@" && return 0
+    sleep 0.25
   done
+  return 1
 }
 alive() {
   kill -0 "$1" 2>/dev/null
@@ -35,9 +44,7 @@ not_alive() {
 
 # The harness every case runs in: the same prelude as scripts/test-windows.sh.
 cat > "$WORK/prelude.sh" <<'EOF'
-now_ms() {
-  python3 -c 'import time; print(int(time.time()*1000))'
-}
+. "$WORK/clock.sh"
 T_GATE_START="$(now_ms)"
 . "$ROOT_DIR/scripts/bg-lib.sh"
 . "$ROOT_DIR/scripts/bg-tasks.sh"
@@ -149,14 +156,35 @@ echo "[PASS] bg-tasks: a hanging step stays registered while joined (watchdog du
 winpid() {
   if [ -r "/proc/$1/winpid" ]; then cat "/proc/$1/winpid"; else echo "$1"; fi
 }
-sleep 30 &
+sleep 60 &
 LIVE=$!
-trap 'kill "$LIVE" 2>/dev/null || true; rm -rf "$WORK"' EXIT
-sleep 30 &
-GONE=$!
-GONE_PID="$(winpid "$GONE")"
-kill "$GONE" 2>/dev/null || true
-wait "$GONE" 2>/dev/null || true
+JOINS=""
+cleanup_joins() {
+  for _pair in $JOINS; do
+    if [ ! -s "$WORK/pac_${_pair%:*}/rc" ]; then
+      kill "${_pair#*:}" 2>/dev/null || true
+    fi
+  done
+  kill "$LIVE" 2>/dev/null || true
+  wait || true
+  rm -rf "$WORK"
+}
+trap cleanup_joins EXIT
+LIVE_PID="$(winpid "$LIVE")"
+if command -v tasklist >/dev/null 2>&1; then
+  # Windows can reuse a just-reaped PID. Use an odd sentinel outside the
+  # aligned PIDs on Windows runners. Check the filter against a live process
+  # too: the one-second timeout fires before ci-join-pacman calls tasklist.
+  GONE_PID=9999999
+  MSYS2_ARG_CONV_EXCL='*' tasklist /FI "PID eq $LIVE_PID" /NH /FO CSV | grep -q "\"$LIVE_PID\"" ||
+    fail "case 4: tasklist did not find live PID $LIVE_PID"
+else
+  sleep 30 &
+  GONE=$!
+  GONE_PID="$(winpid "$GONE")"
+  kill "$GONE" 2>/dev/null || true
+  wait "$GONE" 2>/dev/null || true
+fi
 # <case> <pid or -> <rc or -> [env...]: a pacman dir for the case, then the join in the background.
 join_case() {
   _d="$WORK/pac_$1"
@@ -168,11 +196,15 @@ join_case() {
   shift 3
   (
     _rc=0
-    env PION_PACMAN_TOOLS=sh "$@" sh "$ROOT_DIR/scripts/ci-join-pacman.sh" "$_d" "in case $_c" > "$_d/out" 2>&1 || _rc=$?
+    env PION_PACMAN_TOOLS=sh "$@" sh "$ROOT_DIR/scripts/ci-join-pacman.sh" "$_d" "in case $_c" > "$_d/out" 2>&1 &
+    _join=$!
+    trap 'kill "$_join" 2>/dev/null || true; wait "$_join" || true; exit 143' TERM
+    wait "$_join" || _rc=$?
+    trap - TERM
     echo "$_rc" > "$_d/rc"
   ) &
+  JOINS="$JOINS $_c:$!"
 }
-LIVE_PID="$(winpid "$LIVE")"
 join_case ok "$LIVE_PID" 0
 join_case nonzero "$LIVE_PID" 1
 join_case vanished "$GONE_PID" -
@@ -180,11 +212,24 @@ join_case timeout "$LIVE_PID" - PION_PACMAN_JOIN_TIMEOUT_S=1
 join_case nopid - -
 join_case tool "$LIVE_PID" 0 PION_PACMAN_TOOLS="sh pion-no-such-tool"
 wait_join() {
-  for _c in ok nonzero vanished timeout nopid tool; do [ -f "$WORK/pac_$_c/rc" ] || return 1; done
+  for _pair in $JOINS; do [ -s "$WORK/pac_${_pair%:*}/rc" ] || return 1; done
 }
-wait_for 30 wait_join || fail "case 4: the joins did not finish in 30 s"
+if ! wait_for 30 wait_join; then
+  for _pair in $JOINS; do
+    _d="$WORK/pac_${_pair%:*}"
+    if [ -s "$_d/rc" ]; then
+      echo "case 4: $_d exited $(cat "$_d/rc")" >&2
+    else
+      echo "case 4: $_d unfinished (pid ${_pair#*:})" >&2
+      ls -la "$_d" >&2 || true
+      cat "$_d/out" >&2 || true
+    fi
+  done
+  fail "case 4: the joins did not finish in 30 s"
+fi
 kill "$LIVE" 2>/dev/null || true
-wait "$LIVE" 2>/dev/null || true
+wait || true
+trap 'rm -rf "$WORK"' EXIT
 # <case> <want rc: 0 or nonzero> <text the output must hold>...
 check_join() {
   _c=$1

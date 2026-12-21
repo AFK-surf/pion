@@ -15,10 +15,9 @@ e2e_done() {
 }
 state=part
 case "$1" in
-  x64-prep) if prep_done "$2" amd64_win; then state=full; fi ;;
   x64-e2e) if e2e_done "$2"; then state=full; fi ;;
   # ARM64 prep and E2E populate the same cache.
-  arm64-prep) if prep_done "$2" arm64_win && e2e_done "$3"; then state=full; fi ;;
+  arm64-prep) if prep_done "$2" arm64_win && prep_done "$2" amd64_win && e2e_done "$3"; then state=full; fi ;;
   *) exit 1 ;;
 esac
 cache="$HOME/.cache/pion-ci-zig-libs"

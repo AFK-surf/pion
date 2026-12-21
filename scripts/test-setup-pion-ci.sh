@@ -1691,14 +1691,14 @@ def reuse_tests(tmp, mock):
     check("tc.queue.no_publish", denied.returncode == 0 and "not publishing:" in denied.stdout
           and not children and not mock.requests, denied.stdout + denied.stderr)
 
-    prefixes = ["cross-zig-0.17.1-linux-" + lane + "-v5-" + "a"*64 + "-" for lane in ("x64-prep", "x64-e2e", "arm64-prep")]
+    prefixes = ["cross-zig-0.17.1-linux-" + lane + "-v5-" + "a"*64 + "-" for lane in ("x64-e2e", "arm64-prep")]
     wasmi = "wasm-plugin-wasmi-linux-x64-" + "b"*64
     prefixes.append(wasmi)
     msys2 = ["msys2-ucrt64-v1-gcc", "msys2-clangarm64-v1-clang"]
     prefixes.extend(msys2)
     exact = [wasmi] + msys2
     # Newest first. A partial entry and a longer exact key cannot hide the usable entries.
-    caches = {p: [p + "part-" + "0"*16, p + "full-" + "1"*16] for p in prefixes[:3]}
+    caches = {p: [p + "part-" + "0"*16, p + "full-" + "1"*16] for p in prefixes[:2]}
     caches.update({k: [k + "-newer", k] for k in exact})
     ids, files = {}, {}
     for plat in TARGETS:
@@ -1763,7 +1763,7 @@ def reuse_tests(tmp, mock):
     discover("complete", hit=True, PION_CACHE_PREFIXES=",".join(prefixes))
     queries = [urllib.parse.parse_qs(urllib.parse.urlparse(path).query)["key"][0]
                for _, path, _ in mock.requests if "/actions/caches?" in path]
-    check("tc.discover.preferred_keys", queries == [p + "full-" for p in prefixes[:3]] + exact, queries)
+    check("tc.discover.preferred_keys", queries == [p + "full-" for p in prefixes[:2]] + exact, queries)
     del runs[1:]
     listing[0]["expired"] = True  # the older copy must not rescue the missing-platform cases
     for plat, aid in ids.items():
@@ -1813,8 +1813,8 @@ def reuse_tests(tmp, mock):
         caches[key] = saved
     discover("empty_hash", PION_CACHE_PREFIXES=",".join(prefixes).replace("a"*64, ""))
     # The MSYS2 keys are required too (a main push must run the Windows bootstraps that save them).
-    discover("no_msys2", PION_CACHE_PREFIXES=",".join(prefixes[:4]))
-    discover("dup_msys2", PION_CACHE_PREFIXES=",".join(prefixes[:5] + ["msys2-ucrt64-v2-gcc"]))
+    discover("no_msys2", PION_CACHE_PREFIXES=",".join(prefixes[:-2]))
+    discover("dup_msys2", PION_CACHE_PREFIXES=",".join(prefixes[:-1] + ["msys2-ucrt64-v2-gcc"]))
     discover("queue_off", PION_MERGE_QUEUE="off")
     discover("other_branch", GITHUB_REF="refs/heads/dev")
     discover("pr", GITHUB_EVENT_NAME="pull_request")

@@ -18,7 +18,7 @@ MAIN = "refs/heads/main"
 REPO = "AFK-surf/pion"
 HEX = r"[0-9a-f]{64}"
 ZIG = "cross-zig-0.17.1-linux-"
-LANES = ("x64-prep", "x64-e2e", "arm64-prep")
+LANES = ("x64-e2e", "arm64-prep")
 SITE = "pion-site-tc-v2-linux-x64-"
 WASMI = "wasm-plugin-wasmi-linux-x64-"
 WINDOWS = ("msys2-ucrt64-v1-gcc", "msys2-clangarm64-v1-clang")
@@ -46,7 +46,7 @@ def production_keys():
     block = ci.split("PION_CACHE_PREFIXES: |\n")
     require(len(block) == 2, "missing or duplicate producer list")
     lines = re.findall(r"^            (\S.*)$", block[1].split("          REPO:", 1)[0], re.M)
-    require(len(lines) == 6 and tuple(lines[4:]) == WINDOWS, "unexpected producers")
+    require(len(lines) == len(LANES) + 1 + len(WINDOWS) and tuple(lines[-len(WINDOWS):]) == WINDOWS, "unexpected producers")
 
     def expand(match):
         # hashFiles folds raw SHA-256 digests in the producer's input order.
@@ -61,14 +61,14 @@ def production_keys():
     for lane, prefix in zip(LANES, keys):
         require(re.fullmatch(re.escape(ZIG + lane + "-v5-") + HEX + "-", prefix),
                 "unknown Zig producer")
-    require(re.fullmatch(WASMI + HEX, keys[3]), "unknown wasmi producer")
+    require(re.fullmatch(WASMI + HEX, keys[len(LANES)]), "unknown wasmi producer")
     paths = re.findall(r"paths=\(\s*([\w./\s-]+)\)\s*"
                        r'digest=\$\(git ls-tree -r -z --full-tree HEAD -- "\$\{paths\[@\]\}" \| sha256sum\)', site)
     require(len(paths) == 1 and paths[0].split() and
             'key=' + SITE + '${digest%% *}' in site, "unknown site producer")
     tree = git("ls-tree", "-r", "-z", "--full-tree", "HEAD", "--", *paths[0].split())
     require(tree, "empty site inputs")
-    return keys[:3], keys[3:], SITE + hashlib.sha256(tree).hexdigest()
+    return keys[:len(LANES)], keys[len(LANES):], SITE + hashlib.sha256(tree).hexdigest()
 
 
 def timestamp(value):

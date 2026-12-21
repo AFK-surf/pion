@@ -15,12 +15,8 @@
 # made); Zig's cache itself lives beside ($PION_CI_ZIG_DIR-global), per job.
 #   default runs the E2E (Linux x86_64 E2E shard 1; Linux ARM64 bootstrap).
 #   --prepare <dir> [--warm-linux] builds tests/e2e/cross_toolchain/app for
-#     this host's Windows target (amd64_win on x86_64, arm64_win on ARM64)
-#     into <dir> for tests/e2e/cross_toolchain/run_windows_artifacts.sh on a
-#     Windows host (CI: the Linux x86_64 and ARM64 bootstrap jobs; the
-#     Windows jobs run the executables); with --warm-linux it also builds, in
-#     the same parallel build, every libc the E2E needs on this host into
-#     Zig's cache.
+#     both Windows targets on Linux ARM64 for run_windows_artifacts.sh.
+#     --warm-linux also warms the Linux E2E libraries with the first build.
 # Time bounds (CI): a cold MinGW build is ~40 s (up to ~95 s on a slow
 # runner). PION_CI_ZIG_MISS=skip (pull requests) never builds a library: a
 # link whose libraries are cached under other linker flags (pionc changed its
@@ -151,33 +147,37 @@ skipped_or_fail() {
 }
 if [ -n "$PREP_OUT" ]; then
   mkdir -p "$PREP_OUT"
-  case "$HOST" in
-    amd64_sysv) WIN=amd64_win; OTHER=arm64 ;;
-    *) WIN=arm64_win; OTHER=amd64_sysv ;;
-  esac
-  HOST_GLIBC="$(getconf GNU_LIBC_VERSION 2>/dev/null | sed -n 's/^glibc \([0-9][0-9]*\.[0-9][0-9]*\).*/\1/p')"
-  TARGETS="$WIN"
+  WARM=""
   if [ "$PREP_WARM" = 1 ]; then
-    TARGETS="$TARGETS,$HOST-gnu.2.28,$HOST-gnu.2.31,$HOST-musl,$OTHER"
-    [ -z "$HOST_GLIBC" ] || TARGETS="$TARGETS,$HOST-gnu.$HOST_GLIBC"
+    case "$HOST" in
+      amd64_sysv) OTHER=arm64 ;;
+      *) OTHER=amd64_sysv ;;
+    esac
+    HOST_GLIBC="$(getconf GNU_LIBC_VERSION 2>/dev/null | sed -n 's/^glibc \([0-9][0-9]*\.[0-9][0-9]*\).*/\1/p')"
+    WARM=",$HOST-gnu.2.28,$HOST-gnu.2.31,$HOST-musl,$OTHER"
+    [ -z "$HOST_GLIBC" ] || WARM="$WARM,$HOST-gnu.$HOST_GLIBC"
   fi
-  # One parallel multi-target build: the Windows executable the Windows jobs
-  # run, plus (--warm-linux) every libc the Linux E2E links.
-  RC=0
-  bounded env PION_ZIG="$ZIG" "$PIONC" build --release --target "$TARGETS" --out-dir "$PREP_OUT/build" --json \
-    "$ROOT_DIR/tests/e2e/cross_toolchain/app" || RC=$?
-  if [ "$RC" != 0 ]; then
-    # A cache miss this run may not fill (pull request, or no time left):
-    # no executable; the Windows jobs skip running it.
+  # Separate links share the job deadline and cold-build budget. A cache
+  # miss for one target must never mask a failed link for the other.
+  for WIN in arm64_win amd64_win; do
+    rm -f "$PREP_OUT/SKIPPED-$WIN" "$PREP_OUT/xapp-$WIN.exe"
+    if [ -n "${PION_CI_ZIG_LIBCACHE:-}" ]; then
+      rm -f "$PION_CI_ZIG_LIBCACHE/.skipped"
+    fi
+    RC=0
+    bounded env PION_ZIG="$ZIG" "$PIONC" build --release --target "$WIN$WARM" --out-dir "$PREP_OUT/build" --json \
+      "$ROOT_DIR/tests/e2e/cross_toolchain/app" || RC=$?
+    if [ "$RC" != 0 ]; then
+      MSG="$(skipped_or_fail "zig cross prep" "$RC")" || exit "$RC"
+      echo "$MSG ($WIN)"
+      echo "$MSG" > "$PREP_OUT/SKIPPED-$WIN"
+    else
+      mv "$PREP_OUT/build/xapp-$WIN.exe" "$PREP_OUT/"
+    fi
     rm -rf "$PREP_OUT/build"
-    MSG="$(skipped_or_fail "zig cross prep" "$RC")" || exit "$RC"
-    echo "$MSG"
-    echo "$MSG" > "$PREP_OUT/SKIPPED-$WIN"
-    exit 0
-  fi
-  mv "$PREP_OUT/build/xapp-$WIN.exe" "$PREP_OUT/"
-  rm -rf "$PREP_OUT/build"
-  echo "[SUMMARY] ci-cross-zig --prepare: $TARGETS in $(( $(date +%s) - T0 ))s (setup $((T1 - T0))s)"
+    WARM=""
+  done
+  echo "[SUMMARY] ci-cross-zig --prepare: arm64_win amd64_win in $(( $(date +%s) - T0 ))s (setup $((T1 - T0))s)"
   exit 0
 fi
 RC=0
