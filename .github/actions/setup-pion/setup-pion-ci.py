@@ -327,22 +327,41 @@ def cc_abi(cc: str) -> str:
     return sha256_hex("\n".join(parts).encode())[:16]
 
 
-def utc_day() -> str:
+def parse_refresh_hours() -> int:
+    raw = inp("refresh-hours", "24")
+    if not re.fullmatch(r"[0-9]+", raw) or int(raw) not in (1, 2, 3, 4, 6, 8, 12, 24):
+        raise SetupError(f"refresh-hours must divide 24 (1, 2, 3, 4, 6, 8, 12 or 24), got {raw!a}")
+    return int(raw)
+
+
+def utc_bucket() -> str:
+    now_raw = env("PION_SETUP_NOW").strip()
+    if now_raw and not re.fullmatch(r"[0-9]+", now_raw):
+        raise SetupError(f"PION_SETUP_NOW must be a Unix timestamp, got {now_raw!a}")
+    try:
+        tm = time.gmtime(int(now_raw)) if now_raw else time.gmtime()
+    except (OverflowError, OSError, ValueError) as exc:
+        raise SetupError(f"PION_SETUP_NOW is out of range: {now_raw!a}") from exc
     day = env("PION_SETUP_UTC_DAY").strip()
     if day:
         if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", day):
-            raise SetupError(f"PION_SETUP_UTC_DAY must be YYYY-MM-DD, got {day!r}")
+            raise SetupError(f"PION_SETUP_UTC_DAY must be YYYY-MM-DD, got {day!a}")
+    else:
+        day = time.strftime("%Y-%m-%d", tm)
+    hours = parse_refresh_hours()
+    if hours == 24:
         return day
-    return time.strftime("%Y-%m-%d", time.gmtime())
+    bucket_h = (tm.tm_hour // hours) * hours
+    return f"{day}-h{bucket_h:02d}"
 
 
 def finish_keys(prefix: str, base: dict) -> dict:
-    """CAS: one snapshot per lock state per UTC day (`<key>-<day>`), restored by the exact lock
+    """CAS: one snapshot per lock state per UTC bucket (daily by default), restored by the exact lock
     prefix first, then by the toolchain prefix. Git: one snapshot per lock state."""
     git_prefix = f"{prefix}-git-{base['os_arch']}-"
     out = dict(base)
     out["cas_lock_prefix"] = f"{base['key']}-"
-    out["cas_key"] = f"{base['key']}-{utc_day()}"
+    out["cas_key"] = f"{base['key']}-{utc_bucket()}"
     out["cas_restore_prefix"] = base["restore_prefix"]
     out["git_key"] = f"{git_prefix}{base['locks_hash']}"
     out["git_restore_prefix"] = git_prefix
@@ -1970,6 +1989,13 @@ def cmd_status(argv) -> int:
 
 
 def main(argv) -> int:
+    # Preserve the runner's encoding even when a diagnostic contains unrepresentable input.
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(errors="backslashreplace")
+            except (OSError, ValueError):
+                pass
     if not argv:
         print(__doc__, file=sys.stderr)
         return 2
