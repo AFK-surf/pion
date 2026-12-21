@@ -964,3 +964,50 @@ test "irc_tv debt free steps track loads only with live slots" {
   assert_eq(irc_tv_step(ctx, "%x =l copy 0", 4, false, st), 0)
   assert_eq(st.slots.length(), 0)
 }
+
+///|
+fn irctv_checked_pair(ssa : String, accept : Bool) -> Unit {
+  let (hdr, code) = irctv_code(ssa)
+  let m = irctv_mask_of(code, ["call $pion_rc_inc(l %arr)", "call $pion_rc_dec(l %arr)"])
+  assert_eq(irc_tv_mask_count(m), 2)
+  assert_true((irctv_pair(hdr, code, m, 0) == 0) == accept, ssa)
+  if !accept {
+    assert_eq(irc_tv_mask_count(irctv_same_mask(hdr, code, 0)), 0)
+    assert_eq(irc_tv_mask_count(irctv_x_mask(hdr, code, 0)), 0)
+  }
+}
+
+///|
+test "typed_oob validation checks layout, scale and all prior field effects" {
+  let str = irct_string_read()
+  let pair = irct_flat_read(16, 0)
+  let triple = irct_flat_read(24, 16)
+  for ssa in [str, pair, irct_flat_read(24, 0), triple] { irctv_checked_pair(ssa, true) }
+  for bad in [
+    str.replace("%arr, 8", "%arr, 16"), str.replace("=w loadub", "=l loadl"),
+    irct_flat_read(24, 20), irct_flat_read(24, -8), irct_flat_read(24, 2147483647),
+    triple.replace("mul %idx, 24", "mul %idx, 32"), pair.replace("shl %idx, 4", "shl %idx, 5"),
+    triple.replace("s24_0", "s24_"), triple.replace("s24_0", "s24_0x"),
+  ] { irctv_checked_pair(bad, false) }
+  // Move the deleted retain after the effect. No debt exists at the mutation.
+  let inc = "call $pion_rc_inc(l %arr)"
+  let late = triple.replace(inc + "\n", "").replace("%ptr =", inc + "\n    %ptr =")
+  irctv_checked_pair(late, true)
+  for effect in [
+    "call $mut_fn(l %arr)", "storel 0, %arr", "%r =w call $mut_fn(l %arr)",
+    "call $pion_rc_dec(l %keep)", "blit %arr, %ep, 8", "vastart %ep",
+  ] {
+    irctv_checked_pair(late.replace(inc, effect + "\n    " + inc), false)
+  }
+  let moved = triple.replace("%ptr =l add %ep, 16\n", "").replace("@start\n", "@start\n    %ptr =l copy %keep\n")
+  for bad in [
+    moved, triple.replace("%ptr =", "%ptr =l copy %keep\n    %ptr ="),
+    triple.replace("mul %idx, 24", "shl %idx, 4"),
+    triple.replace("s24_", "s136_").replace("mul %idx, 24", "mul %idx, 136"),
+    triple.replace("s24_", "s12_").replace("mul %idx, 24", "mul %idx, 12"),
+  ] { irctv_checked_pair(bad, false) }
+  let mut pad = ""
+  for i in 0..<30 { pad = pad + "%pad" + i.to_string() + " =l copy %idx\n    " }
+  irctv_checked_pair(triple.replace("%ptr =", pad + "%ptr ="), true)
+  irctv_checked_pair(triple.replace("%ptr =", pad + "%extra =l copy %idx\n    %ptr ="), false)
+}
