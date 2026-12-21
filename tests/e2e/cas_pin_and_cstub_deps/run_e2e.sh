@@ -1931,6 +1931,44 @@ finally:
     os.close(rfd)
 PYEOF
 }
+# A zero-byte : > can lose the wakeup in macOS XNU's fifo_open if the
+# writer closes before the reader resumes. Retry until the reader closes.
+# Python ignores SIGPIPE by default if the reader closes during a retry.
+p_release_fifo() {
+  python3 - "$1" "$2" <<'PYEOF'
+import errno, os, sys, time
+fifo, pid = sys.argv[1], int(sys.argv[2])
+deadline = time.monotonic() + 30.0
+sent = False
+while True:
+    try:
+        wfd = os.open(fifo, os.O_WRONLY | os.O_NONBLOCK)
+    except OSError as e:
+        if e.errno != errno.ENXIO:
+            raise
+        if sent:
+            break
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            raise SystemExit(f"process {pid} exited before opening {fifo}")
+    else:
+        try:
+            try:
+                os.write(wfd, b"go\n")
+            except (BrokenPipeError, BlockingIOError):
+                pass
+            if sent:
+                # Keep a writer present while the woken reader enters read().
+                time.sleep(0.01)
+        finally:
+            os.close(wfd)
+        sent = True
+    if time.monotonic() >= deadline:
+        raise SystemExit(f"timed out releasing {fifo}")
+    time.sleep(0.005)
+PYEOF
+}
 P_BAR1="$TMP_DIR/p_bar1"
 mkdir -p "$P_BAR1"
 mkfifo "$P_BAR1/ready.fifo" "$P_BAR1/release.fifo"
@@ -1939,8 +1977,7 @@ PION_TEST_CAS_BATCH_PIN_BARRIER="$P_BAR1" PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_
 P_B3_PID=$!
 p_wait_fifo "$P_BAR1/ready.fifo" "$P_B3_PID" || fail "Scenario P build barrier wait failed"
 rm -f "$CAS_P/obj/${LB_PREFIX}"*.o
-# Open-and-close with 0 bytes so `pion_world_fs_read`'s `fopen` unblocks without SIGPIPE
-: > "$P_BAR1/release.fifo"
+p_release_fifo "$P_BAR1/release.fifo" "$P_B3_PID" || fail "Scenario P build barrier release failed"
 wait "$P_B3_PID" || fail "Scenario P concurrent-evict build failed"
 [ "$("$TMP_DIR/p_bin3")" = "41" ] || fail "Scenario P partial-evict build expected 41"
 grep -q "\[cas\] pkg=lb MISS key=" "$TMP_DIR/p_b3.trace" || fail "Scenario P expected lb MISS after mid-batch .o eviction"
@@ -1967,7 +2004,7 @@ PION_TEST_CAS_BATCH_PIN_BARRIER="$P_BAR2" PION_TEST_CAS_BATCH_PIN_PREFIX="testme
 P_T3_PID=$!
 p_wait_fifo "$P_BAR2/ready.fifo" "$P_T3_PID" || fail "Scenario P test barrier wait failed"
 rm -f "$ONE_TB"
-: > "$P_BAR2/release.fifo"
+p_release_fifo "$P_BAR2/release.fifo" "$P_T3_PID" || fail "Scenario P test barrier release failed"
 wait "$P_T3_PID" || fail "Scenario P concurrent-evict test failed"
 T3_HITS="$(grep -c "testmeta=.* HIT " "$TMP_DIR/p_t3.trace" || true)"
 T3_MISS="$(grep -c "testmeta=.* MISS " "$TMP_DIR/p_t3.trace" || true)"
