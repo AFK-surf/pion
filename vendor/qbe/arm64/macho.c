@@ -1832,6 +1832,9 @@ me_emitins(Ins *i, ME *e)
 		emit_u32(0x9e230000u | (ftype << 22) | (greg(i->arg[0].val) << 5) | freg(i->to.val));
 		break;
 
+	case Oacmpsx:
+		emit_u32(0xeb20c01fu | (greg(i->arg[1].val) << 16) | (greg(i->arg[0].val) << 5));
+		break;
 	case Oacmp:
 	case Oacmn: {
 		uint32_t rn = greg(i->arg[0].val);
@@ -1945,69 +1948,6 @@ me_emitins(Ins *i, ME *e)
 	}
 }
 
-static Ins *
-me_can_fuse_cbz(Blk *b, Fn *fn)
-{
-	Ins *p;
-	Con *c;
-
-	if (b->jmp.type != Jjfieq && b->jmp.type != Jjfine)
-		return 0;
-	for (p = &b->ins[b->nins]; p > b->ins;) {
-		--p;
-		if (p->op == Onop || p->op == Odbgloc)
-			continue;
-		if (p->op == Oacmp && KBASE(p->cls) == 0
-		&& isreg(p->arg[0]) && p->arg[0].val != SP
-		&& rtype(p->arg[1]) == RCon) {
-			c = &fn->con[p->arg[1].val];
-			if (c->type == CBits && c->bits.i == 0)
-				return p;
-		}
-		return 0;
-	}
-	return 0;
-}
-
-static Ins *
-me_can_fuse_flag_cbz(Blk *b, Ins *cbz_ins, uint64_t live_out)
-{
-	Ins *p;
-
-	if (!cbz_ins)
-		return 0;
-	for (p = cbz_ins; p > b->ins;) {
-		--p;
-		if (p->op == Onop || p->op == Odbgloc)
-			continue;
-		if (INRANGE(p->op, Oflag, Oflag1)
-		&& req(p->to, cbz_ins->arg[0])
-		&& (live_out & BIT(p->to.val)) == 0)
-			return p;
-		return 0;
-	}
-	return 0;
-}
-
-static int
-me_mem_base_off(Ref r, Fn *fn, int *base_out, int64_t *off_out)
-{
-	if (rtype(r) == RTmp && isreg(r)) {
-		*base_out = r.val;
-		*off_out = 0;
-		return 1;
-	}
-	if (rtype(r) == RMem) {
-		Mem *m = &fn->mem[r.val];
-		if (isreg(m->base) && req(m->index, R) && m->offset.type == CBits && m->offset.bits.i >= 0) {
-			*base_out = m->base.val;
-			*off_out = m->offset.bits.i;
-			return 1;
-		}
-	}
-	return 0;
-}
-
 static uint64_t *
 me_compute_gpr_out(Fn *fn)
 {
@@ -2105,28 +2045,6 @@ me_compute_gpr_out(Fn *fn)
 		}
 	} while (changed);
 	return out;
-}
-
-static int
-me_reg_dead_after(Fn *fn, Ins *start, Ins *end, Ref reg, uint64_t live_out)
-{
-	for (Ins *ins = start; ins < end; ins++) {
-		if (ins->op == Ocall)
-			return 0;
-		for (int j = 0; j < 2; j++) {
-			Ref a = ins->arg[j];
-			if (req(a, reg))
-				return 0;
-			if (rtype(a) == RMem) {
-				Mem *m = &fn->mem[a.val];
-				if (req(m->base, reg) || req(m->index, reg))
-					return 0;
-			}
-		}
-		if (req(ins->to, reg) && ins->op != Osel0 && !isxsel(ins->op))
-			return 1;
-	}
-	return (live_out & BIT(reg.val)) == 0;
 }
 
 static void
@@ -2742,8 +2660,8 @@ arm64_macho_fn1(Fn *fn, int far, uint64_t *gpr_out, uchar *tbzp, const TailPlan 
 	Ins *carry = 0;
 	for (Blk *b = fn->start; b; b = b->link) {
 		uint64_t live_out = gpr_out[b->id];
-		Ins *cbz_ins = me_can_fuse_cbz(b, fn);
-		Ins *flag_ins = me_can_fuse_flag_cbz(b, cbz_ins, live_out);
+		Ins *cbz_ins = arm64_can_fuse_cbz(b, fn);
+		Ins *flag_ins = arm64_can_fuse_flag_cbz(b, cbz_ins, live_out);
 		uint tbz_bit = 0;
 		int tbz = 0;
 		uint32_t w32_mask = 0;
@@ -2818,7 +2736,7 @@ arm64_macho_fn1(Fn *fn, int far, uint64_t *gpr_out, uchar *tbzp, const TailPlan 
 			&& isreg(i->to) && isreg(i->arg[0]) && isreg(i->arg[1])) {
 				Ins *i1 = i + 1;
 				if (i1->cls == i->cls && isreg(i1->to)
-				&& (req(i1->to, i->to) || me_reg_dead_after(fn, i1 + 1, &b->ins[b->nins], i->to, live_out))) {
+				&& (req(i1->to, i->to) || arm64_reg_dead_after(fn, i1 + 1, &b->ins[b->nins], i->to, live_out))) {
 					uint32_t sf = (i->cls == Kl) ? 1u : 0u;
 					if (i1->op == Osub && isreg(i1->arg[0])
 					&& req(i1->arg[1], i->to) && !req(i1->arg[0], i->to)) {
@@ -2859,7 +2777,7 @@ arm64_macho_fn1(Fn *fn, int far, uint64_t *gpr_out, uchar *tbzp, const TailPlan 
 					uint32_t sh_type = (i->op == Oshl) ? 0u : (i->op == Oshr ? 1u : i->op == Osar ? 2u : 3u);
 					Ins *i1 = i + 1;
 					if (sh >= 1 && i1->cls == i->cls && isreg(i1->to) && i1->to.val != SP
-					&& (req(i1->to, i->to) || me_reg_dead_after(fn, i1 + 1, &b->ins[b->nins], i->to, live_out))) {
+					&& (req(i1->to, i->to) || arm64_reg_dead_after(fn, i1 + 1, &b->ins[b->nins], i->to, live_out))) {
 						uint32_t sf = (i->cls == Kl) ? 1u : 0u;
 						uint32_t base =
 							i1->op == Oadd && i->op != Oror ? 0x0b000000u :
@@ -2915,8 +2833,8 @@ arm64_macho_fn1(Fn *fn, int far, uint64_t *gpr_out, uchar *tbzp, const TailPlan 
 				&& isreg(i->to) && isreg(i1->to)
 				&& i->to.val != SP && i1->to.val != SP
 				&& i->to.val != i1->to.val
-				&& me_mem_base_off(i->arg[0], fn, &b0, &o0)
-				&& me_mem_base_off(i1->arg[0], fn, &b1, &o1)
+				&& arm64_mem_base_off(i->arg[0], fn, &b0, &o0)
+				&& arm64_mem_base_off(i1->arg[0], fn, &b1, &o1)
 				&& b0 == b1 && i->to.val != b0) {
 					int64_t step = (c0 == Kl || c0 == Kd) ? 8 : 4;
 					int64_t mino = (step == 8) ? -512 : -256;
@@ -2957,8 +2875,8 @@ arm64_macho_fn1(Fn *fn, int far, uint64_t *gpr_out, uchar *tbzp, const TailPlan 
 				}
 				if ((i->op == Ostorel || i->op == Ostored || i->op == Ostorew || i->op == Ostores)
 				&& i1->op == i->op
-				&& me_mem_base_off(i->arg[1], fn, &b0, &o0)
-				&& me_mem_base_off(i1->arg[1], fn, &b1, &o1)
+				&& arm64_mem_base_off(i->arg[1], fn, &b0, &o0)
+				&& arm64_mem_base_off(i1->arg[1], fn, &b1, &o1)
 				&& b0 == b1) {
 					int is_int = (i->op == Ostorel || i->op == Ostorew);
 					int r0 = -2, r1 = -2;
@@ -3033,10 +2951,10 @@ arm64_macho_fn1(Fn *fn, int far, uint64_t *gpr_out, uchar *tbzp, const TailPlan 
 				if (is_inc1) {
 					Ins *i1 = i + 1;
 					Ins *i2 = i + 2;
-					if ((i1->op == Oacmp || i1->op == Oacmn || i1->op == Oatst || i1->op == Oafcmp)
+					if ((i1->op == Oacmp || i1->op == Oacmpsx || i1->op == Oacmn || i1->op == Oatst || i1->op == Oafcmp)
 					&& !req(i1->arg[0], i->to) && !req(i1->arg[1], i->to)
 					&& isxsel(i2->op) && i2->cls == i->cls && req(i2->to, ra)
-					&& me_reg_dead_after(fn, i2 + 1, &b->ins[b->nins], i->to, live_out)) {
+					&& arm64_reg_dead_after(fn, i2 + 1, &b->ins[b->nins], i->to, live_out)) {
 						int inv = -1;
 						if (req(i2->arg[0], i->to) && req(i2->arg[1], ra))
 							inv = 0;

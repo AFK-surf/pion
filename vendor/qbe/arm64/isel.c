@@ -165,8 +165,64 @@ fixarg(Ref *pr, int k, int phi, Fn *fn)
 
 static Ins *blkdef(Blk *, Ins *, Ref, Fn *);
 
+static Ins *
+ssadef(Ref r, Fn *fn)
+{
+	if (rtype(r) != RTmp || isreg(r))
+		return 0;
+	if (fn->tmp[r.val].slot != -1)
+		return 0;
+	if (fn->tmp[r.val].ndef != 1)
+		return 0;
+	return fn->tmp[r.val].def;
+}
+
 static int
-selcmp_ex(Ref arg[2], int k, int eqne, Blk *b, Ins *cur, Fn *fn)
+iskltmp(Ref r, Fn *fn)
+{
+	return rtype(r) == RTmp
+		&& !isreg(r)
+		&& fn->tmp[r.val].slot == -1
+		&& fn->tmp[r.val].cls == Kl;
+}
+
+static int
+iskwtmp(Ref r, Fn *fn)
+{
+	return rtype(r) == RTmp
+		&& !isreg(r)
+		&& fn->tmp[r.val].slot == -1
+		&& fn->tmp[r.val].cls == Kw;
+}
+
+static Ins *
+signedidx(Ref r, Blk *b, Ins *cur, Fn *fn)
+{
+	Ins *d = ssadef(r, fn);
+
+	if (!d || d->op != Oextsw || !iskwtmp(d->arg[0], fn))
+		return 0;
+	return b && fn->tmp[r.val].bid == b->id && cur && d >= cur ? 0 : d;
+}
+
+/* A different block may already have been selected and copied by idup. */
+static void
+dropdef(Ins *d, Blk *b, Fn *fn, int *dead_xblk)
+{
+	Tmp *t = &fn->tmp[d->to.val];
+	if (t->nuse)
+		return;
+	if (t->bid != b->id) {
+		*dead_xblk = 1;
+		return;
+	}
+	chuse(d->arg[0], -1, fn);
+	chuse(d->arg[1], -1, fn);
+	*d = (Ins){.op = Onop};
+}
+
+static int
+selcmp_ex(Ref arg[2], int k, int eqne, Blk *b, Ins *cur, Fn *fn, int *dead_xblk)
 {
 	Ref r, *iarg;
 	Con *c;
@@ -267,6 +323,20 @@ selcmp_ex(Ref arg[2], int k, int eqne, Blk *b, Ins *cur, Fn *fn)
 			break;
 		}
 	}
+	if (k == Kl && cmp == Oacmp && fix)
+	for (int j=1; j>=0; j--) {
+		Ins *d = signedidx(arg[j], b, cur, fn);
+		if (!d)
+			continue;
+		emit(Oacmpsx, Kl, R, arg[1-j], d->arg[0]);
+		iarg = curi->arg;
+		fixarg(&iarg[0], Kl, 0, fn);
+		fixarg(&iarg[1], Kw, 0, fn);
+		chuse(arg[j], -1, fn);
+		chuse(d->arg[0], +1, fn);
+		dropdef(d, b, fn, dead_xblk);
+		return j ? swap : !swap;
+	}
 	emit(cmp, k, R, arg[0], r);
 	iarg = curi->arg;
 	fixarg(&iarg[0], k, 0, fn);
@@ -308,38 +378,8 @@ blkdef(Blk *b, Ins *cur, Ref r, Fn *fn)
 	return d;
 }
 
-static Ins *
-ssadef(Ref r, Fn *fn)
-{
-	if (rtype(r) != RTmp || isreg(r))
-		return 0;
-	if (fn->tmp[r.val].slot != -1)
-		return 0;
-	if (fn->tmp[r.val].ndef != 1)
-		return 0;
-	return fn->tmp[r.val].def;
-}
-
 static int
-iskltmp(Ref r, Fn *fn)
-{
-	return rtype(r) == RTmp
-		&& !isreg(r)
-		&& fn->tmp[r.val].slot == -1
-		&& fn->tmp[r.val].cls == Kl;
-}
-
-static int
-iskwtmp(Ref r, Fn *fn)
-{
-	return rtype(r) == RTmp
-		&& !isreg(r)
-		&& fn->tmp[r.val].slot == -1
-		&& fn->tmp[r.val].cls == Kw;
-}
-
-static int
-seladdr(Ref *pr, int sz, Blk *b, Ins *cur, Fn *fn)
+seladdr(Ref *pr, int sz, Blk *b, Ins *cur, Fn *fn, int *dead_xblk)
 {
 	Ref addr, a0, a1, base, rhs, idx;
 	Ins *def, *shl, *ext;
@@ -444,109 +484,42 @@ seladdr(Ref *pr, int sz, Blk *b, Ins *cur, Fn *fn)
 		s = c->bits.i;
 		if (s < 0 || s > 3 || (1 << s) != sz)
 			continue;
-		ext = (fn->tmp[rhs.val].bid == b->id) ? blkdef(b, shl, idx, fn) : 0;
-		if (ext && ext->op == Oextsw && iskwtmp(ext->arg[0], fn)) {
-			vgrow(&fn->mem, ++fn->nmem);
-			m = &fn->mem[fn->nmem - 1];
-			memset(m, 0, sizeof *m);
-			m->offset.type = CBits;
-			m->offset.bits.i = 0;
-			m->base = base;
-			m->index = ext->arg[0];
-			m->scale = -sz;
-			fixarg(&m->base, Kl, 0, fn);
-			fixarg(&m->index, Kw, 0, fn);
-			chuse(addr, -1, fn);
-			chuse(m->base, +1, fn);
-			chuse(m->index, +1, fn);
-			if (fn->tmp[addr.val].nuse == 0) {
-				chuse(def->arg[0], -1, fn);
-				chuse(def->arg[1], -1, fn);
-				*def = (Ins){.op = Onop};
-				if (fn->tmp[rhs.val].nuse == 0) {
-					chuse(shl->arg[0], -1, fn);
-					chuse(shl->arg[1], -1, fn);
-					*shl = (Ins){.op = Onop};
-					if (fn->tmp[idx.val].nuse == 0) {
-						chuse(ext->arg[0], -1, fn);
-						*ext = (Ins){.op = Onop};
-					}
-				}
-			}
-			*pr = MEM(fn->nmem - 1);
-			return 1;
-		}
-		vgrow(&fn->mem, ++fn->nmem);
-		m = &fn->mem[fn->nmem - 1];
-		memset(m, 0, sizeof *m);
-		m->offset.type = CBits;
-		m->offset.bits.i = 0;
-		m->base = base;
-		m->index = idx;
-		m->scale = sz;
-		fixarg(&m->base, Kl, 0, fn);
-		fixarg(&m->index, Kl, 0, fn);
-		chuse(addr, -1, fn);
-		chuse(m->base, +1, fn);
-		chuse(m->index, +1, fn);
-		if (fn->tmp[addr.val].nuse == 0) {
-			chuse(def->arg[0], -1, fn);
-			chuse(def->arg[1], -1, fn);
-			*def = (Ins){.op = Onop};
-			if (fn->tmp[rhs.val].nuse == 0) {
-				chuse(shl->arg[0], -1, fn);
-				chuse(shl->arg[1], -1, fn);
-				*shl = (Ins){.op = Onop};
-			}
-		}
-		*pr = MEM(fn->nmem - 1);
-		return 1;
+		ext = signedidx(idx, b, cur, fn);
+		break;
 	}
-
-	if (fn->tmp[addr.val].nuse == 1) {
-		vgrow(&fn->mem, ++fn->nmem);
-		m = &fn->mem[fn->nmem - 1];
-		memset(m, 0, sizeof *m);
-		m->offset.type = CBits;
-		m->offset.bits.i = 0;
-		m->base = a0;
-		m->index = a1;
-		m->scale = 1;
-		ext = 0;
-		idx = R;
-		if ((ext = blkdef(b, def, a1, fn)) && ext->op == Oextsw && iskwtmp(ext->arg[0], fn)) {
-			m->base = a0;
-			m->index = ext->arg[0];
-			m->scale = -1;
-			idx = a1;
-		} else if ((ext = blkdef(b, def, a0, fn)) && ext->op == Oextsw && iskwtmp(ext->arg[0], fn)) {
-			m->base = a1;
-			m->index = ext->arg[0];
-			m->scale = -1;
+	if (side == 2) {
+		if (fn->tmp[addr.val].nuse != 1)
+			return 0;
+		shl = 0;
+		base = a0;
+		idx = a1;
+		ext = signedidx(a1, b, def, fn);
+		if (!ext && (ext = signedidx(a0, b, def, fn))) {
+			base = a1;
 			idx = a0;
-		} else {
-			ext = 0;
 		}
-		fixarg(&m->base, Kl, 0, fn);
-		fixarg(&m->index, m->scale < 0 ? Kw : Kl, 0, fn);
-		chuse(addr, -1, fn);
-		chuse(m->base, +1, fn);
-		chuse(m->index, +1, fn);
-		chuse(def->arg[0], -1, fn);
-		chuse(def->arg[1], -1, fn);
-		*def = (Ins){.op = Onop};
-		if (ext && fn->tmp[idx.val].nuse == 0) {
-			chuse(ext->arg[0], -1, fn);
-			*ext = (Ins){.op = Onop};
-		}
-		*pr = MEM(fn->nmem - 1);
-		return 1;
+		sz = 1;
 	}
-	return 0;
+	vgrow(&fn->mem, ++fn->nmem);
+	m = &fn->mem[fn->nmem - 1];
+	*m = (Mem){.offset.type = CBits, .base = base,
+		.index = ext ? ext->arg[0] : idx, .scale = ext ? -sz : sz};
+	fixarg(&m->base, Kl, 0, fn);
+	fixarg(&m->index, ext ? Kw : Kl, 0, fn);
+	chuse(addr, -1, fn);
+	chuse(m->base, +1, fn);
+	chuse(m->index, +1, fn);
+	dropdef(def, b, fn, dead_xblk);
+	if (shl)
+		dropdef(shl, b, fn, dead_xblk);
+	if (ext)
+		dropdef(ext, b, fn, dead_xblk);
+	*pr = MEM(fn->nmem - 1);
+	return 1;
 }
 
 static void
-sel(Ins i, Blk *b, Ins *cur, Fn *fn)
+sel(Ins i, Blk *b, Ins *cur, Fn *fn, int *dead_xblk)
 {
 	Ref *iarg, r;
 	Ins *i0;
@@ -565,7 +538,7 @@ sel(Ins i, Blk *b, Ins *cur, Fn *fn)
 	if (iscmp(i.op, &ck, &cc)) {
 		emit(Oflag, i.cls, i.to, R, R);
 		i0 = curi;
-		if (selcmp_ex(i.arg, ck, cc == Cieq || cc == Cine, b, cur, fn))
+		if (selcmp_ex(i.arg, ck, cc == Cieq || cc == Cine, b, cur, fn, dead_xblk))
 			i0->op += cmpop(cc);
 		else
 			i0->op += cc;
@@ -579,7 +552,7 @@ sel(Ins i, Blk *b, Ins *cur, Fn *fn)
 	if (isload(i.op)) {
 		emiti(i);
 		iarg = curi->arg;
-		if (!seladdr(&iarg[0], loadsz(&i), b, cur, fn))
+		if (!seladdr(&iarg[0], loadsz(&i), b, cur, fn, dead_xblk))
 			fixarg(&iarg[0], argcls(&i, 0), 0, fn);
 		return;
 	}
@@ -587,7 +560,7 @@ sel(Ins i, Blk *b, Ins *cur, Fn *fn)
 		emiti(i);
 		iarg = curi->arg;
 		/* Selection runs backwards: keep the address next to the store. */
-		if (!seladdr(&iarg[1], storesz(&i), b, cur, fn))
+		if (!seladdr(&iarg[1], storesz(&i), b, cur, fn, dead_xblk))
 			fixarg(&iarg[1], argcls(&i, 1), 0, fn);
 		if (!((i.op == Ostoreb || i.op == Ostoreh
 		    || i.op == Ostorew || i.op == Ostorel)
@@ -827,7 +800,7 @@ sel(Ins i, Blk *b, Ins *cur, Fn *fn)
 }
 
 static Ins *
-selsel(Fn *fn, Blk *b, Ins *i)
+selsel(Fn *fn, Blk *b, Ins *i, int *dead_xblk)
 {
 	Ref r, cr[2];
 	Ins *isel0, *isel1, *ir, *first_sel;
@@ -867,7 +840,7 @@ selsel(Fn *fn, Blk *b, Ins *i)
 		nsels++;
 	}
 	first_sel = curi;
-	swap = selcmp_ex(cr, ck, cc == Cieq || cc == Cine, b, isel0, fn);
+	swap = selcmp_ex(cr, ck, cc == Cieq || cc == Cine, b, isel0, fn, dead_xblk);
 	if (swap) {
 		int swcc = cmpop(cc);
 		for (k = 0; k < nsels; k++)
@@ -882,7 +855,7 @@ selsel(Fn *fn, Blk *b, Ins *i)
 }
 
 static void
-seljmp(Blk *b, Fn *fn)
+seljmp(Blk *b, Fn *fn, int *dead_xblk)
 {
 	Ref r;
 	Ins *i, *ir;
@@ -910,13 +883,13 @@ seljmp(Blk *b, Fn *fn)
 		}
 	if (ir && use == 1
 	&& iscmp(ir->op, &ck, &cc)) {
-		if (selcmp_ex(ir->arg, ck, cc == Cieq || cc == Cine, b, ir, fn))
+		if (selcmp_ex(ir->arg, ck, cc == Cieq || cc == Cine, b, ir, fn, dead_xblk))
 			cc = cmpop(cc);
 		b->jmp.type = Jjf + cc;
 		*ir = (Ins){.op = Onop};
 	}
 	else {
-		selcmp_ex((Ref[]){r, CON_Z}, Kw, 1, b, &b->ins[b->nins], fn);
+		selcmp_ex((Ref[]){r, CON_Z}, Kw, 1, b, &b->ins[b->nins], fn, dead_xblk);
 		b->jmp.type = Jjfine;
 	}
 }
@@ -955,6 +928,14 @@ is_shift_alu_pair(Fn *fn, Ins *d, Ins *u)
 }
 
 static void
+refreshdefs(Fn *fn, Ins *p, Ins *end)
+{
+	for (; p<end; p++)
+		if (rtype(p->to) == RTmp && !isreg(p->to) && fn->tmp[p->to.val].ndef == 1)
+			fn->tmp[p->to.val].def = p;
+}
+
+static void
 sink_shifted_alu(Fn *fn)
 {
 	Blk *b;
@@ -988,9 +969,84 @@ sink_shifted_alu(Fn *fn)
 		memmove(d, d+1, (size_t)(u-1-d) * sizeof *d);
 		u[-1] = shift;
 		/* blkdef and ssadef keep pointers into the instruction array. */
-		for (p=d; p<u; p++)
-			if (rtype(p->to) == RTmp && !isreg(p->to) && fn->tmp[p->to.val].ndef == 1)
-				fn->tmp[p->to.val].def = p;
+		refreshdefs(fn, d, u);
+	}
+}
+
+/* Only duplicate an extension if hot users can consume a word index. */
+static int
+hotuses(Tmp *t, Ref r, Fn *fn)
+{
+	int k, cc;
+
+	for (uint n=0; n<t->nuse; n++) {
+		Use *u = &t->use[n];
+		if (u->type != UIns)
+			return 0;
+		if (fn->rpo[u->bid]->jmp.type == Jhlt)
+			continue;
+		Ins *i = u->u.ins;
+		/* sink_shifted_alu can have moved the original user. */
+		if (!req(i->arg[0], r) && !req(i->arg[1], r))
+			return 0;
+		if ((iscmp(i->op, &k, &cc) && k == Kl)
+		|| (i->op == Oadd && i->cls == Kl))
+			continue;
+		if (i->op != Oshl || i->cls != Kl || rtype(i->arg[1]) != RCon)
+			return 0;
+		Con *c = &fn->con[i->arg[1].val];
+		if (c->type != CBits || c->bits.i < 0 || c->bits.i > 3)
+			return 0;
+	}
+	return 1;
+}
+
+static void
+sink_cold_extsw(Fn *fn, int *dead_xblk)
+{
+	uchar *eligible = 0;
+
+	for (Blk *b=fn->start; b; b=b->link) {
+		Ins head[4];
+		uint n = 0;
+		if (b->jmp.type != Jhlt || b->phi || !b->nins)
+			continue;
+		for (uint j=0; j<b->nins && n<4; j++)
+		for (int a=0; a<2 && n<4; a++) {
+			Ref r = b->ins[j].arg[a];
+			Ins *d = signedidx(r, b, 0, fn);
+			if (!d || fn->tmp[r.val].bid == b->id || !iskltmp(r, fn))
+				continue;
+			/* Check each original use list once, before changing nuse. */
+			if (!eligible)
+				eligible = alloc(fn->ntmp);
+			if (!eligible[r.val])
+				eligible[r.val] = hotuses(&fn->tmp[r.val], r, fn) ? 1 : 2;
+			if (eligible[r.val] != 1)
+				continue;
+			/* Keep register copies adjacent to the call for spill. */
+			Ref loc = newtmp("cx", Kl, fn);
+			head[n] = *d;
+			head[n++].to = loc;
+			fn->tmp[loc.val].bid = b->id;
+			fn->tmp[loc.val].nuse = 0;
+			chuse(d->arg[0], 1, fn);
+			for (uint l=0; l<b->nins; l++)
+			for (int x=0; x<2; x++)
+				if (req(b->ins[l].arg[x], r)) {
+					b->ins[l].arg[x] = loc;
+					chuse(r, -1, fn);
+					chuse(loc, 1, fn);
+				}
+			dropdef(d, b, fn, dead_xblk);
+		}
+		if (!n)
+			continue;
+		vgrow(&b->ins, b->nins+n);
+		memmove(b->ins+n, b->ins, b->nins * sizeof(Ins));
+		icpy(b->ins, head, n);
+		b->nins += n;
+		refreshdefs(fn, b->ins, &b->ins[b->nins]);
 	}
 }
 
@@ -1001,7 +1057,7 @@ arm64_isel(Fn *fn)
 	Ins *i;
 	Phi *p;
 	uint n;
-	int al, maxa = 1;
+	int al, maxa = 1, dead_xblk = 0;
 	int64_t sz;
 
 	/* assign slots to fast allocs */
@@ -1042,6 +1098,7 @@ arm64_isel(Fn *fn)
 	}
 
 	sink_shifted_alu(fn);
+	sink_cold_extsw(fn, &dead_xblk);
 	for (b=fn->start; b; b=b->link) {
 		curi = &insb[NIns];
 		for (sb=(Blk*[3]){b->s1, b->s2, 0}; *sb; sb++)
@@ -1068,21 +1125,35 @@ arm64_isel(Fn *fn)
 				}
 			}
 		}
-		seljmp(b, fn);
+		seljmp(b, fn, &dead_xblk);
 		for (i=&b->ins[b->nins]; i!=b->ins;) {
 			--i;
 			assert(i->op != Osel0);
 			if (i->op == Osel1)
-				i = selsel(fn, b, i);
+				i = selsel(fn, b, i, &dead_xblk);
 			else
-				sel(*i, b, i, fn);
+				sel(*i, b, i, fn, &dead_xblk);
 		}
 		idup(b, curi, &insb[NIns]-curi);
-		for (n=0; n<b->nins; n++) {
-			Ref to = b->ins[n].to;
-			if (rtype(to) == RTmp && !isreg(to) && fn->tmp[to.val].ndef == 1)
-				fn->tmp[to.val].def = &b->ins[n];
+		refreshdefs(fn, b->ins, &b->ins[b->nins]);
+	}
+
+	/* Visit consumers before producers, including shl -> extsw chains. */
+	if (dead_xblk)
+	for (int bi=(int)fn->nblk-1; bi>=0; bi--) {
+		b = fn->rpo[bi];
+		for (n=b->nins; n>0; n--) {
+			i = &b->ins[n-1];
+			if ((i->op == Oshl || i->op == Oextsw)
+			&& rtype(i->to) == RTmp && !isreg(i->to)
+			&& fn->tmp[i->to.val].slot == -1)
+				dropdef(i, b, fn, &dead_xblk);
 		}
+		n = 0;
+		for (uint j=0; j<b->nins; j++)
+			if (b->ins[j].op != Onop)
+				b->ins[n++] = b->ins[j];
+		b->nins = n;
 	}
 
 	if (debug['I']) {
@@ -1276,7 +1347,7 @@ arm64_hoist_consts(Fn *fn)
 						pos = d->nins;
 						while (pos > 0) {
 							int op = d->ins[pos - 1].op;
-							if (op == Oacmp || op == Oacmn || op == Oatst || op == Oafcmp
+							if (op == Oacmp || op == Oacmpsx || op == Oacmn || op == Oatst || op == Oafcmp
 							 || INRANGE(op, Oflag, Oflag1)
 							 || isxsel(op))
 								pos--;
@@ -1373,7 +1444,7 @@ arm64_hoist_consts(Fn *fn)
 			pos = d->nins;
 			while (pos > 0) {
 				int op = d->ins[pos - 1].op;
-				if (op == Oacmp || op == Oacmn || op == Oatst || op == Oafcmp
+				if (op == Oacmp || op == Oacmpsx || op == Oacmn || op == Oatst || op == Oafcmp
 				 || INRANGE(op, Oflag, Oflag1)
 				 || isxsel(op))
 					pos--;
