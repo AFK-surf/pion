@@ -1,0 +1,274 @@
+#!/usr/bin/env python3
+"""Plan main cache retirement. A snapshot is an Actions cache response or a
+list of paginated responses. Run from a clean main checkout. No PR checkout.
+"""
+import argparse
+import datetime as dt
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import time
+from urllib.parse import urlencode
+
+MAIN = "refs/heads/main"
+REPO = "AFK-surf/pion"
+HEX = r"[0-9a-f]{64}"
+ZIG = "cross-zig-0.17.1-linux-"
+LANES = ("x64-prep", "x64-e2e", "arm64-prep")
+SITE = "pion-site-tc-v2-linux-x64-"
+WASMI = "wasm-plugin-wasmi-linux-x64-"
+WINDOWS = ("msys2-ucrt64-v1-gcc", "msys2-clangarm64-v1-clang")
+RETIRED = re.compile(
+    r"msys2-pkgs-upd:(?:true|false)-conf:[0-9a-f]{8}-files:" + HEX
+    + r"|cross-zig-0\.17\.1-linux-(?:(?:x64|arm64)-dist-v4|(?:x64|x64-e2e|arm64)-v3)"
+    + r"|pion-site-tc-linux-x64-" + HEX)
+ROLLING = re.compile(re.escape(ZIG) + "(" + "|".join(LANES) + ")-v5-("
+                     + HEX + r")-(?:(full|part)-)?[0-9a-f]{16}")
+
+
+def require(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+def git(*args):
+    return subprocess.check_output(["git", *args], timeout=10)
+
+
+def production_keys():
+    # Use committed inputs only. Refuse new producer shapes until reviewed.
+    ci = git("show", "HEAD:.github/workflows/ci.yml").decode()
+    site = git("show", "HEAD:.github/workflows/site.yml").decode()
+    block = ci.split("PION_CACHE_PREFIXES: |\n")
+    require(len(block) == 2, "missing or duplicate producer list")
+    lines = re.findall(r"^            (\S.*)$", block[1].split("          REPO:", 1)[0], re.M)
+    require(len(lines) == 6 and tuple(lines[4:]) == WINDOWS, "unexpected producers")
+
+    def expand(match):
+        # hashFiles folds raw SHA-256 digests in the producer's input order.
+        files = match[1].split("', '")
+        digest = hashlib.sha256()
+        for path in files:
+            require(re.fullmatch(r"[a-zA-Z0-9_./-]+", path), "unsupported hash input")
+            digest.update(hashlib.sha256(git("show", "HEAD:" + path)).digest())
+        return digest.hexdigest()
+
+    keys = [re.sub(r"\$\{\{ hashFiles\('([^()]+)'\) \}\}", expand, line) for line in lines]
+    for lane, prefix in zip(LANES, keys):
+        require(re.fullmatch(re.escape(ZIG + lane + "-v5-") + HEX + "-", prefix),
+                "unknown Zig producer")
+    require(re.fullmatch(WASMI + HEX, keys[3]), "unknown wasmi producer")
+    paths = re.findall(r"paths=\(\s*([\w./\s-]+)\)\s*"
+                       r'digest=\$\(git ls-tree -r -z --full-tree HEAD -- "\$\{paths\[@\]\}" \| sha256sum\)', site)
+    require(len(paths) == 1 and paths[0].split() and
+            'key=' + SITE + '${digest%% *}' in site, "unknown site producer")
+    tree = git("ls-tree", "-r", "-z", "--full-tree", "HEAD", "--", *paths[0].split())
+    require(tree, "empty site inputs")
+    return keys[:3], keys[3:], SITE + hashlib.sha256(tree).hexdigest()
+
+
+def timestamp(value):
+    require(isinstance(value, str) and value.endswith("Z"), "expected UTC timestamp")
+    return dt.datetime.fromisoformat(value[:-1] + "+00:00")
+
+
+def pages(data, field):
+    if isinstance(data, dict):
+        # A file can also contain one already aggregated API response.
+        rows = data[field]
+        require(isinstance(rows, list), "invalid collection")
+        data = [{"total_count": data["total_count"], field: rows[i:i + 100]}
+                for i in range(0, max(len(rows), 1), 100)]
+    require(isinstance(data, list) and data, "no pages")
+    total = data[0]["total_count"]
+    require(type(total) is int and total >= 0, "invalid count")
+    result = {}
+    for page in data:
+        rows = page[field]
+        require(type(page["total_count"]) is int and page["total_count"] == total
+                and isinstance(rows, list) and len(rows) == min(100, total - len(result)),
+                "truncated or inconsistent page")
+        for row in rows:
+            ident = row["id"]
+            require(type(ident) is int and ident > 0 and ident not in result, "bad or duplicate ID")
+            result[ident] = row
+    require(len(result) == total and len(data) == max(1, (total + 99) // 100), "incomplete listing")
+    return result
+
+
+def plan(rows, producers, cutoff):
+    zig, fixed, site = producers
+    required = set(fixed + zig)
+    keep, groups, priority = {}, {}, {}
+    for ident, row in rows.items():
+        key, ref, version = row["key"], row["ref"], row["version"]
+        require(isinstance(key, str) and key and isinstance(ref, str) and ref
+                and re.fullmatch(HEX, version), "bad cache identity")
+        require(type(row["size_in_bytes"]) is int and row["size_in_bytes"] >= 0, "bad size")
+        created = timestamp(row["created_at"])
+        accessed = timestamp(row["last_accessed_at"])
+        if ref != MAIN:
+            keep[ident] = "other ref"
+            continue
+        if key in fixed:
+            required.discard(key)
+            keep[ident] = "current toolchain"
+            continue
+        match = ROLLING.fullmatch(key)
+        if match:
+            lane, generation, state = match.groups()
+            prefix = ZIG + lane + "-v5-" + generation + "-"
+            if prefix in zig:
+                keep[ident] = "current Zig input"
+                if state == "full":
+                    required.discard(prefix)
+        elif re.fullmatch(SITE + HEX, key):
+            lane, generation, state = "site", key, "full"
+            if key == site:
+                keep[ident] = "current site"
+        elif RETIRED.fullmatch(key):
+            priority[ident] = 0
+        else:
+            keep[ident] = "outside allowlist"
+            continue
+        if max(created, accessed) >= cutoff:
+            keep.setdefault(ident, "recent")
+        if ident not in priority:
+            priority[ident] = 1
+            groups.setdefault((lane, version), []).append((created, ident, generation, state))
+
+    require(not required, "missing current caches: " + ", ".join(sorted(required)))
+    for entries in groups.values():
+        entries.sort(reverse=True)
+        keep.setdefault(entries[0][1], "latest fallback")
+        complete = {}
+        for _, ident, generation, state in entries:
+            if state == "full":
+                complete.setdefault(generation, ident)
+        for ident in list(complete.values())[:2]:
+            keep.setdefault(ident, "recent complete generation")
+        # A partial fill for an input that never completed can still be resumed.
+        partial = set()
+        for _, ident, generation, state in entries:
+            if state == "part" and generation not in complete and generation not in partial:
+                keep.setdefault(ident, "incomplete fallback")
+                partial.add(generation)
+    candidates = sorted(priority.keys() - keep.keys(),
+                        key=lambda i: (priority[i], timestamp(rows[i]["created_at"]), i))
+    return candidates, keep
+
+
+def api(path, delete=False):
+    args = ["gh", "api", "--hostname", "github.com"]
+    args += ["--method", "DELETE", "--silent"] if delete else ["--paginate", "--slurp"]
+    raw = subprocess.check_output([*args, "repos/" + REPO + "/" + path], timeout=30)
+    if not delete:
+        return json.loads(raw)
+
+
+def inventory():
+    return pages(api("actions/caches?per_page=100&sort=created_at&direction=desc"), "actions_caches")
+
+
+def idle(head):
+    busy = False
+    for state in ("queued", "in_progress"):
+        runs = pages(api("actions/runs?per_page=100&status=" + state), "workflow_runs")
+        for ident, run in runs.items():
+            require(run["status"] == state, "run changed during listing")
+            if str(ident) != os.getenv("GITHUB_RUN_ID"):
+                busy = True
+    verify_head(head)
+    return not busy
+
+
+def verify_head(head):
+    branch = api("git/ref/heads/main")
+    require(len(branch) == 1 and branch[0]["ref"] == MAIN
+            and branch[0]["object"]["sha"] == head, "main moved")
+
+
+def execute(args, head, producers, now):
+    # Reserve time for the final listing within the job's three-minute limit.
+    stop = int(os.getenv("JOB_START_EPOCH", time.time())) + 125
+    cutoff = now - dt.timedelta(hours=args.min_age_hours)
+    if args.snapshot_json:
+        rows = pages(json.loads(args.snapshot_json.read_text()), "actions_caches")
+    else:
+        rows = inventory()
+    candidates, keep = plan(rows, producers, cutoff)
+    batch = candidates[:args.max_deletes]
+    for ident, reason in keep.items():
+        print("keep", ident, reason)
+    for ident in candidates:
+        print("candidate", ident, rows[ident]["size_in_bytes"], rows[ident]["key"])
+    for name, ids in (("eligible", candidates), ("batch", batch)):
+        print(name, len(ids), "bytes", sum(rows[i]["size_in_bytes"] for i in ids))
+    if not args.apply or not batch:
+        return
+    if not idle(head):
+        print("Deferred: another run is active")
+        return
+    # Re-plan the entire bounded batch before the first irreversible request.
+    fresh = inventory()
+    eligible, _ = plan(fresh, producers, cutoff)
+    selected = [i for i in batch if i in eligible and fresh[i] == rows[i]]
+    if not idle(head):
+        print("Deferred: another run started")
+        return
+    deleted = set()
+    for index, ident in enumerate(selected):
+        if time.time() >= stop:
+            print("Deferred remaining IDs to leave time for verification")
+            break
+        if index and index % 5 == 0 and not idle(head):
+            print("Deferred remaining IDs: another run started")
+            break
+        # Later IDs may have been accessed while earlier DELETEs ran.
+        query = urlencode(dict(ref=MAIN, key=rows[ident]["key"], per_page=100))
+        current = pages(api("actions/caches?" + query), "actions_caches")
+        if current.get(ident) != rows[ident]:
+            print("skipped changed ID", ident)
+            continue
+        verify_head(head)
+        if time.time() >= stop:
+            print("Deferred remaining IDs to leave time for verification")
+            break
+        api(f"actions/caches/{ident}", delete=True)
+        deleted.add(ident)
+        print("deleted", ident, flush=True)
+    after = inventory()
+    plan(after, producers, cutoff)
+    require(not deleted.intersection(after), "deleted IDs still present")
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--dry-run", action="store_true")
+    mode.add_argument("--apply", action="store_true")
+    parser.add_argument("--snapshot-json", type=Path)
+    parser.add_argument("--min-age-hours", type=int, default=72)
+    parser.add_argument("--max-deletes", type=int, default=40)
+    args = parser.parse_args(argv)
+    require(args.min_age_hours >= 72 and 1 <= args.max_deletes <= 40, "unsafe limits")
+    head = git("rev-parse", "HEAD").decode().strip()
+    if args.apply:
+        require(not args.snapshot_json and os.getenv("GITHUB_REPOSITORY") == REPO
+                and os.getenv("GITHUB_REF") == MAIN and os.getenv("GITHUB_SHA") == head
+                and os.getenv("GITHUB_EVENT_NAME") in ("schedule", "workflow_dispatch"),
+                "apply requires a live main maintenance run")
+    if not args.snapshot_json and not args.apply and not idle(head):
+        print("Preview only: an active run would defer deletion")
+    execute(args, head, production_keys(), dt.datetime.now(dt.timezone.utc))
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (ValueError, TypeError, KeyError, OSError, OverflowError, subprocess.SubprocessError) as exc:
+        sys.exit(f"Cache maintenance stopped: {exc}")
