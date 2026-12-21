@@ -1025,13 +1025,12 @@ fn irc_collect_safe_load_info(
 /// If `t` is a whitelisted pure-register SSA instruction, a verified read-only
 /// string comparison call (`$pion_str_eq` / `$pion_str_cmp`), or (when
 /// `allow_safe_load` is true) a load from a proven-safe non-RC-header address
-/// (unconditionally safe or dominated by a verified bounds check in this block),
+/// (checked container loads are proved separately at their use site),
 /// returns `Some(lhs)`. Otherwise returns `None` (which terminates all open
 /// `rc_inc` windows).
 fn irc_whitelist_def_lhs_ex(
   t : String,
   safe_load_addrs : Map[String, Bool],
-  blk_safe_loads : Map[String, Int],
   allow_safe_load : Bool,
   allow_trap_op : Bool,
 ) -> Option[String] {
@@ -1066,13 +1065,6 @@ fn irc_whitelist_def_lhs_ex(
         if irc_is_valid_qbe_tmp(addr) {
           if safe_load_addrs.contains(addr) {
             return Some(lhs)
-          }
-          match blk_safe_loads.get(addr) {
-            Some(req_w) =>
-              if irc_load_op_width(op) == req_w {
-                return Some(lhs)
-              }
-            None => ()
           }
         }
       }
@@ -1711,63 +1703,11 @@ fn irc_line_has_at_label(t : String, want : String) -> Bool {
 }
 
 ///|
-/// Classify a proven compiler-emitted bounds-check trap block into a packed
-/// `(kind << 4) | width` value:
-/// - `PionBytes` (`@bytes_oob*` or `@bri8_oob*`): `(1 << 4) | 1 = 17`
-/// - `PionArray` with exact proven element width:
-///   - `@arr_oob_w1*`: `(2 << 4) | 1 = 33`
-///   - `@arr_oob_w2*`: `(2 << 4) | 2 = 34`
-///   - `@arr_oob_w4*`: `(2 << 4) | 4 = 36`
-///   - `@arr_oob_w8*`: `(2 << 4) | 8 = 40`
-/// - Any other label (including unqualified `@arr_oob_<id>` / `@swp_oob*` or plain
-///   struct traps) or missing exact `call $pion_panic_oob(l <idx_reg>, l <len_reg>)`: `0`.
-fn irc_trap_oob_kind_code(
-  code : Array[String],
-  b_start : Int,
-  b_end : Int,
-  idx_reg : String,
-  len_reg : String,
-) -> Int {
-  let mut packed = 0
-  let mut saw_lbl = false
-  let want_call = "call $pion_panic_oob(l " + idx_reg + ", l " + len_reg + ")"
-  let mut saw_call = false
-  let mut i = b_start
-  while i < b_end {
-    let t = code[i]
-    if t.length() > 0 {
-      if !saw_lbl && t.code_unit_at(0) == 64 {
-        saw_lbl = true
-        let lbl = irc_extract_label_tok(t)
-        if irc_starts_with(lbl, "@bytes_oob") || irc_starts_with(lbl, "@bri8_oob") {
-          packed = 17
-        } else if irc_starts_with(lbl, "@arr_oob_w1") {
-          packed = 33
-        } else if irc_starts_with(lbl, "@arr_oob_w2") {
-          packed = 34
-        } else if irc_starts_with(lbl, "@arr_oob_w4") {
-          packed = 36
-        } else if irc_starts_with(lbl, "@arr_oob_w8") {
-          packed = 40
-        } else {
-          return 0
-        }
-      } else if t == want_call {
-        saw_call = true
-      }
-    }
-    i = i + 1
-  }
-  if saw_call { packed } else { 0 }
-}
-
-///|
 fn irc_is_trap_block_code(
   code : Array[String],
   b_start : Int,
   b_end : Int,
   safe_load_addrs : Map[String, Bool],
-  empty_blk : Map[String, Int],
   allow_safe_load : Bool,
 ) -> Bool {
   let mut last_idx = -1
@@ -1794,7 +1734,7 @@ fn irc_is_trap_block_code(
       i = i + 1
       continue
     }
-    match irc_whitelist_def_lhs_ex(t, safe_load_addrs, empty_blk, allow_safe_load, true) {
+    match irc_whitelist_def_lhs_ex(t, safe_load_addrs, allow_safe_load, true) {
       Some(_) => {
         i = i + 1
         continue
@@ -2745,6 +2685,130 @@ fn irc_has_candidate_pair(lines : Array[String]) -> Bool {
 }
 
 ///|
+/// Return the uniquely defined temporary for this exact operation, or an empty string.
+fn irc_checked_def(t : String, safe : IrcSafeInfo, ty : Int, rhs : String) -> String {
+  match irc_parse_typed_def(t) {
+    Some((lhs, tag, r)) =>
+      if tag == ty && r == rhs && irc_is_valid_qbe_tmp(lhs) && irc_safe_def_is_unique(safe, lhs) {
+        return lhs
+      }
+    None => ()
+  }
+  ""
+}
+
+///|
+/// Check the original instructions, including any effects before the first
+/// pending increment. A flat element can supply several separate field loads.
+fn irc_checked_load_at(code : Array[String], cfg : IrcCfg, safe : IrcSafeInfo, bi : Int, i : Int) -> Bool {
+  if cfg.disable_cfg || bi < 2 || cfg.pred_count[bi] != 1 || cfg.has_phi[bi] || i >= cfg.blk_ends[bi] {
+    return false
+  }
+  let pred = bi - 2
+  let trap = bi - 1
+  let ok = cfg.blk_starts[bi]
+  let panic = cfg.blk_starts[trap]
+  let j = cfg.term_idx[pred]
+  if i < ok + 3 || i > ok + 36 || cfg.term_kind[pred] != 2 ||
+    cfg.term_b1[pred] != trap || cfg.term_b2[pred] != bi ||
+    j < cfg.blk_starts[pred] + 2 || j + 1 != panic || panic + 3 != ok || code[panic + 2] != "hlt" {
+    return false
+  }
+  // Reject untyped traps before parsing definitions or building operand strings.
+  let label = code[panic]
+  let flat = "@farr_oob_s"
+  if !label.starts_with("@bytes_oob") && !label.starts_with("@arr_oob_w") &&
+    !label.starts_with("@str_oob_") && !label.starts_with(flat) { return false }
+  // Leading zeros in numeric tags only select a layout. Check the actual address chain below.
+  let (len, obj) = match irc_parse_typed_def(code[j - 2]) {
+    Some((lhs, kind, r)) => if kind == 108 && r.starts_with("loadl ") { (lhs, r.slice(6, r.length())) } else { return false }
+    _ => return false
+  }
+  if !safe.valid_rc_objs.contains(obj) || !irc_is_valid_qbe_tmp(len) || !irc_safe_def_is_unique(safe, len) {
+    return false
+  }
+  let call = code[panic + 1]
+  let prefix = "call $pion_panic_oob(l "
+  let comma = irc_find_char(call, prefix.length(), 44)
+  if comma <= prefix.length() || !call.starts_with(prefix) || call.slice(comma, call.length()) != ", l " + len + ")" {
+    return false
+  }
+  let idx = call.slice(prefix.length(), comma)
+  let cond = irc_checked_def(code[j - 1], safe, 119, "cugel " + idx + ", " + len)
+  if cond == "" || cond != cfg.term_cond[pred] || !irc_is_valid_qbe_tmp(idx) || !irc_safe_def_is_unique(safe, idx) {
+    return false
+  }
+  let (ty, rhs) = match irc_parse_typed_def(code[i]) {
+    Some((_, t, r)) => (t, r)
+    None => return false
+  }
+  let end = irc_find_char(rhs, 0, 32)
+  if end < 1 { return false }
+  let op = rhs.slice(0, end)
+  let addr = rhs.slice(end + 1, rhs.length())
+  let width = irc_load_op_width(op)
+  if width == 0 || !irc_is_valid_qbe_tmp(addr) ||
+    ty != (if op == "loadl" { 108 } else if op == "loadd" { 100 } else if op == "loads" { 115 } else { 119 }) {
+    return false
+  }
+  let mut sep = label.length() - 1
+  while sep >= 0 && label.code_unit_at(sep) >= 48 && label.code_unit_at(sep) <= 57 { sep = sep - 1 }
+  if sep < 0 || sep == label.length() - 1 { return false }
+  let tag = label.slice(0, sep + 1)
+  if tag == "@str_oob_" {
+    if width != 1 || i != ok + 3 { return false }
+    let base = irc_checked_def(code[ok + 1], safe, 108, "add " + obj + ", 8")
+    return base != "" && irc_checked_def(code[ok + 2], safe, 108, "add " + base + ", " + idx) == addr
+  }
+  let bytes = tag == "@bytes_oob" || tag == "@bytes_oob_"
+  let is_arr = !bytes && tag.starts_with("@arr_oob_w") && tag == "@arr_oob_w" + width.to_string() + "_"
+  let is_flat = !bytes && !is_arr && i >= ok + 5 && tag.starts_with(flat) && tag.code_unit_at(sep) == 95
+  if !bytes && !is_arr && !is_flat { return false }
+  let field = irc_checked_def(code[ok + 1], safe, 108, "add " + obj + (if bytes { ", 16" } else { ", 24" }))
+  let data = irc_checked_def(code[ok + 2], safe, 108, "loadl " + field)
+  if field == "" || data == "" { return false }
+  if bytes || is_arr {
+    if (bytes && width != 1) || i != ok + (if width == 1 { 4 } else { 5 }) { return false }
+    let off = if width == 1 { idx } else {
+      let shift = if width == 8 { "3" } else if width == 4 { "2" } else { "1" }
+      irc_checked_def(code[ok + 3], safe, 108, "shl " + idx + ", " + shift)
+    }
+    return off != "" && irc_checked_def(code[i - 1], safe, 108, "add " + data + ", " + off) == addr
+  }
+  let stride = match mg_parse_nonneg_range(tag, flat.length(), sep) { Some(s) => s; None => return false }
+  if stride < 16 || stride > 128 || stride % 8 != 0 { return false }
+  let scale = code[ok + 3]
+  let mut off = irc_checked_def(scale, safe, 108, "mul " + idx + ", " + stride.to_string())
+  if off == "" {
+    let bits = match stride { 16 => "4"; 32 => "5"; 64 => "6"; 128 => "7"; _ => return false }
+    off = irc_checked_def(scale, safe, 108, "shl " + idx + ", " + bits)
+  }
+  let ep = irc_checked_def(code[ok + 4], safe, 108, "add " + data + ", " + off)
+  if off == "" || ep == "" { return false }
+  let mut proven = addr == ep
+  let first = ok + 5
+  for k in first..<i {
+    let t = code[k]
+    if irc_match_rc_call(t) == 1 && irc_is_valid_qbe_tmp(irc_extract_rc_arg(t)) { continue }
+    let (lhs, kind, r) = match irc_parse_typed_def(t) { Some(d) => d; None => return false }
+    let space = irc_find_char(r, 0, 32)
+    if space <= 0 { return false }
+    let name = r.slice(0, space)
+    if !irc_is_pure_reg_op(name) && !irc_is_load_op(name) &&
+      !(kind == 119 && irc_ends_with(r, ")") && (r.starts_with("call $pion_str_eq(") || r.starts_with("call $pion_str_cmp("))) {
+      return false
+    }
+    if lhs == addr {
+      let add = "add " + ep + ", "
+      if kind != 108 || !irc_safe_def_is_unique(safe, lhs) || !r.starts_with(add) { return false }
+      let foff = match mg_parse_nonneg_range(r, add.length(), r.length()) { Some(n) => n; None => return false }
+      proven = foff <= stride - width
+    }
+  }
+  proven
+}
+
+///|
 /// Step 1: O(N) RC pair cancellation with:
 /// - strict pure-register + verified read-only call + safe non-RC-header load whitelist,
 /// - CFG single-predecessor trap-branch penetration across abort-only `$pion_panic*` + `hlt`
@@ -2767,7 +2831,6 @@ fn irc_cancel_same_block_rc_dels(
   let pred_count = cfg.pred_count
   let term_idx = cfg.term_idx
   let term_kind = cfg.term_kind
-  let term_cond = cfg.term_cond
   let term_b1 = cfg.term_b1
   let term_b2 = cfg.term_b2
   let disable_xblock = cfg.disable_cfg
@@ -2775,26 +2838,10 @@ fn irc_cancel_same_block_rc_dels(
   let mut bi = 0
 
   let deleted_idxs : Array[Int] = []
-  let empty_blk : Map[String, Int] = Map::new()
   let entry_open : Map[Int, Map[String, Array[Int]]] = Map::new()
-  let entry_checked_pairs : Map[Int, Array[String]] = Map::new()
 
-  // Hoisted per-block scratch maps (cleared only when non-empty; capped at 32 entries).
+  // Reuse small stacks across blocks unless ownership passed to a successor.
   let mut open_scratch : Map[String, Array[Int]] = Map::new()
-  let mut live_checked_pairs : Array[String] = []
-  let mut checked_pairs : Map[String, Int] = Map::new()
-  let mut checked_arr_kind : Map[String, Int] = Map::new()
-  let mut checked_idxs : Map[String, Bool] = Map::new()
-  let mut blk_dp_arr : Map[String, String] = Map::new()
-  let mut blk_dp_kind : Map[String, Int] = Map::new()
-  let mut blk_off_idx : Map[String, String] = Map::new()
-  let mut blk_off_stride : Map[String, Int] = Map::new()
-  let mut blk_safe_loads : Map[String, Int] = Map::new()
-  let mut blk_len_of : Map[String, String] = Map::new()
-  let mut blk_cugel_idx : Map[String, String] = Map::new()
-  let mut blk_cugel_len : Map[String, String] = Map::new()
-
-  bi = 0
   while bi < nblk {
     // Without an incoming window or a local inc, this block can neither
     // cancel an RC pair nor propagate facts across a trap branch.
@@ -2815,85 +2862,6 @@ fn irc_cancel_same_block_rc_dels(
         open_scratch
       }
     }
-    if live_checked_pairs.length() > 0 {
-      live_checked_pairs = []
-    }
-    if checked_pairs.length() > 0 {
-      if checked_pairs.length() <= 32 { checked_pairs.clear() } else { checked_pairs = Map::new() }
-    }
-    if checked_arr_kind.length() > 0 {
-      if checked_arr_kind.length() <= 32 { checked_arr_kind.clear() } else { checked_arr_kind = Map::new() }
-    }
-    if checked_idxs.length() > 0 {
-      if checked_idxs.length() <= 32 { checked_idxs.clear() } else { checked_idxs = Map::new() }
-    }
-    if blk_dp_arr.length() > 0 {
-      if blk_dp_arr.length() <= 32 { blk_dp_arr.clear() } else { blk_dp_arr = Map::new() }
-    }
-    if blk_dp_kind.length() > 0 {
-      if blk_dp_kind.length() <= 32 { blk_dp_kind.clear() } else { blk_dp_kind = Map::new() }
-    }
-    if blk_off_idx.length() > 0 {
-      if blk_off_idx.length() <= 32 { blk_off_idx.clear() } else { blk_off_idx = Map::new() }
-    }
-    if blk_off_stride.length() > 0 {
-      if blk_off_stride.length() <= 32 { blk_off_stride.clear() } else { blk_off_stride = Map::new() }
-    }
-    if blk_safe_loads.length() > 0 {
-      if blk_safe_loads.length() <= 32 { blk_safe_loads.clear() } else { blk_safe_loads = Map::new() }
-    }
-    if blk_len_of.length() > 0 {
-      if blk_len_of.length() <= 32 { blk_len_of.clear() } else { blk_len_of = Map::new() }
-    }
-    if blk_cugel_idx.length() > 0 {
-      if blk_cugel_idx.length() <= 32 { blk_cugel_idx.clear() } else { blk_cugel_idx = Map::new() }
-    }
-    if blk_cugel_len.length() > 0 {
-      if blk_cugel_len.length() <= 32 { blk_cugel_len.clear() } else { blk_cugel_len = Map::new() }
-    }
-    match entry_checked_pairs.get(bi) {
-      Some(pairs) => {
-        let mut pi = 0
-        while pi < pairs.length() {
-          let entry = pairs[pi]
-          let sep1 = irc_find_char(entry, 0, 124)
-          if sep1 > 0 && sep1 + 1 < entry.length() {
-            let sep2 = irc_find_char(entry, sep1 + 1, 124)
-            if sep2 > sep1 + 1 && sep2 + 1 < entry.length() {
-              let ar = irc_slice(entry, 0, sep1)
-              let ir = irc_slice(entry, sep1 + 1, sep2)
-              let ks = irc_slice(entry, sep2 + 1, entry.length())
-              let packed = if ks == "17" {
-                17
-              } else if ks == "33" {
-                33
-              } else if ks == "34" {
-                34
-              } else if ks == "36" {
-                36
-              } else if ks == "40" {
-                40
-              } else {
-                0
-              }
-              if packed > 0 {
-                let kind = packed >> 4
-                live_checked_pairs.push(entry)
-                checked_pairs.set(ar + "|" + ir, packed)
-                checked_arr_kind.set(ar, kind)
-                checked_idxs.set(ir, true)
-                blk_off_idx.set(ir, ir)
-                blk_off_stride.set(ir, 1)
-              }
-            }
-          }
-          pi = pi + 1
-        }
-      }
-      None => ()
-    }
-    let mut has_checked = live_checked_pairs.length() > 0
-
     let bs = blk_starts[bi]
     let be = blk_ends[bi]
     let ti = term_idx[bi]
@@ -2912,62 +2880,21 @@ fn irc_cancel_same_block_rc_dels(
           let b2 = term_b2[bi]
           if b1 >= 0 && b2 >= 0 {
             let mut next_blk = -1
-            let mut trap_blk = -1
-            let mut trap_is_true_branch = false
             if b2 > bi &&
               pred_count[b2] == 1 &&
               !has_phi[b2] &&
-              irc_is_trap_block_code(code, blk_starts[b1], blk_ends[b1], safe_load_addrs, empty_blk, allow_safe_load) {
+              irc_is_trap_block_code(code, blk_starts[b1], blk_ends[b1], safe_load_addrs, allow_safe_load) {
               next_blk = b2
-              trap_blk = b1
-              trap_is_true_branch = true
             } else if b1 > bi &&
               pred_count[b1] == 1 &&
               !has_phi[b1] &&
-              irc_is_trap_block_code(code, blk_starts[b2], blk_ends[b2], safe_load_addrs, empty_blk, allow_safe_load) {
+              irc_is_trap_block_code(code, blk_starts[b2], blk_ends[b2], safe_load_addrs, allow_safe_load) {
               next_blk = b1
-              trap_blk = b2
-              trap_is_true_branch = false
             }
             if next_blk >= 0 {
               entry_open.set(next_blk, open_stacks)
               if physical_equal(open_stacks, open_scratch) {
                 open_scratch = Map::new()
-              }
-              // Propagate ONLY surviving `live_checked_pairs` plus a live
-              // intra-block bounds check proven in THIS block with no intervening
-              // side effect (`blk_cugel_*` + `blk_len_of`) and exact container
-              // width tag (`@bytes_oob*` / `@arr_oob_w{1,2,4,8}_<id>`).
-              let next_pairs : Array[String] = []
-              let mut pi = 0
-              while pi < live_checked_pairs.length() {
-                next_pairs.push(live_checked_pairs[pi])
-                pi = pi + 1
-              }
-              if allow_safe_load && trap_is_true_branch && trap_blk >= 0 {
-                let cond = term_cond[bi]
-                match (blk_cugel_idx.get(cond), blk_cugel_len.get(cond)) {
-                  (Some(idx_reg), Some(len_reg)) =>
-                    match blk_len_of.get(len_reg) {
-                      Some(arr_reg) => {
-                        let packed = irc_trap_oob_kind_code(
-                          code,
-                          blk_starts[trap_blk],
-                          blk_ends[trap_blk],
-                          idx_reg,
-                          len_reg,
-                        )
-                        if packed > 0 {
-                          next_pairs.push(arr_reg + "|" + idx_reg + "|" + packed.to_string())
-                        }
-                      }
-                      None => ()
-                    }
-                  _ => ()
-                }
-              }
-              if next_pairs.length() > 0 {
-                entry_checked_pairs.set(next_blk, next_pairs)
               }
               open_stacks = open_scratch
             }
@@ -2988,252 +2915,10 @@ fn irc_cancel_same_block_rc_dels(
         continue
       }
       let has_open = open_stacks.length() > 0
-      let has_live_bounds = blk_len_of.length() > 0 || blk_cugel_idx.length() > 0
       let c0 = t.code_unit_at(0)
-      if !has_open && !has_checked && !has_live_bounds && c0 != 99 && !(allow_safe_load && c0 == 37) {
+      if !has_open && c0 != 99 {
         i = i + 1
         continue
-      }
-      // Track live intra-block `loadl %rc_obj` (container len) and `cugel %idx, %len`,
-      // plus safe data-buffer element addresses inside a bounds-checked `@ok` block.
-      if allow_safe_load && c0 == 37 {
-        let mut eq_pos = -1
-        let mut ty_c = 0
-        if tn >= 7 {
-          let mut j = 1
-          while j + 3 < tn {
-            let c = t.code_unit_at(j)
-            if c == 32 {
-              if t.code_unit_at(j + 1) == 61 && t.code_unit_at(j + 3) == 32 {
-                let kc = t.code_unit_at(j + 2)
-                if kc == 119 || kc == 108 || kc == 115 || kc == 100 {
-                  eq_pos = j
-                  ty_c = kc
-                }
-              }
-              break
-            }
-            if irc_is_ws(c) {
-              break
-            }
-            j = j + 1
-          }
-        }
-        if eq_pos >= 2 {
-          let mut op_start = eq_pos + 4
-          while op_start < tn && irc_is_ws(t.code_unit_at(op_start)) {
-            op_start = op_start + 1
-          }
-          if op_start < tn {
-            let mut op_end = op_start
-            while op_end < tn && !irc_is_ws(t.code_unit_at(op_end)) {
-              op_end = op_end + 1
-            }
-            let op_len = op_end - op_start
-            let is_loadl = ty_c == 108 &&
-              op_len == 5 &&
-              (safe_info.valid_rc_objs.length() > 0 || (has_checked && safe_info.dp_addr_of.length() > 0)) &&
-              irc_slice_starts_with(t, op_start, op_end, "loadl")
-            let is_shl = !is_loadl &&
-              has_checked &&
-              ty_c == 108 &&
-              op_len == 3 &&
-              checked_idxs.length() > 0 &&
-              irc_slice_starts_with(t, op_start, op_end, "shl")
-            let is_add = !is_loadl &&
-              !is_shl &&
-              has_checked &&
-              ty_c == 108 &&
-              op_len == 3 &&
-              blk_dp_arr.length() > 0 &&
-              irc_slice_starts_with(t, op_start, op_end, "add")
-            let is_cugel = !is_loadl &&
-              !is_shl &&
-              !is_add &&
-              ty_c == 119 &&
-              blk_len_of.length() > 0 &&
-              op_len == 5 &&
-              irc_slice_starts_with(t, op_start, op_end, "cugel")
-            let is_unique_fast = safe_info.names.ids.length() > 0
-            let need_dup_kill = has_live_bounds && !is_unique_fast
-            if is_loadl || is_shl || is_add || is_cugel || need_dup_kill {
-              if is_loadl && is_unique_fast {
-                let rest = irc_trim_slice(t, op_end, tn)
-                let in_rc = safe_info.valid_rc_objs.contains(rest)
-                let dp_opt = if has_checked { safe_info.dp_addr_of.get(rest) } else { None }
-                let has_dp = match dp_opt {
-                  Some(_) => true
-                  None => false
-                }
-                if in_rc || has_dp {
-                  let lhs = irc_slice(t, 0, eq_pos)
-                  if in_rc {
-                    blk_len_of.set(lhs, rest)
-                  }
-                  match dp_opt {
-                    Some(dp_val) => {
-                      let sep = irc_find_char(dp_val, 0, 124)
-                      if sep > 0 && sep + 1 < dp_val.length() {
-                        let arr_reg = irc_slice(dp_val, 0, sep)
-                        let ks = irc_slice(dp_val, sep + 1, dp_val.length())
-                        let dp_kind = if ks == "2" { 2 } else if ks == "1" { 1 } else { 0 }
-                        if dp_kind > 0 {
-                          match checked_arr_kind.get(arr_reg) {
-                            Some(ck) =>
-                              if ck == dp_kind {
-                                blk_dp_arr.set(lhs, arr_reg)
-                                blk_dp_kind.set(lhs, dp_kind)
-                              }
-                            None => ()
-                          }
-                        }
-                      }
-                    }
-                    None => ()
-                  }
-                }
-              } else {
-                let lhs = irc_slice(t, 0, eq_pos)
-                if !irc_safe_def_is_unique(safe_info, lhs) {
-                  if has_live_bounds {
-                    blk_len_of.remove(lhs)
-                    blk_cugel_idx.remove(lhs)
-                    blk_cugel_len.remove(lhs)
-                  }
-                } else if is_loadl {
-                  let rest = irc_trim_slice(t, op_end, tn)
-                  if safe_info.valid_rc_objs.contains(rest) {
-                    blk_len_of.set(lhs, rest)
-                  }
-                  if has_checked {
-                    match safe_info.dp_addr_of.get(rest) {
-                      Some(dp_val) => {
-                        let sep = irc_find_char(dp_val, 0, 124)
-                        if sep > 0 && sep + 1 < dp_val.length() {
-                          let arr_reg = irc_slice(dp_val, 0, sep)
-                          let ks = irc_slice(dp_val, sep + 1, dp_val.length())
-                          let dp_kind = if ks == "2" { 2 } else if ks == "1" { 1 } else { 0 }
-                          if dp_kind > 0 {
-                            match checked_arr_kind.get(arr_reg) {
-                              Some(ck) =>
-                                if ck == dp_kind {
-                                  blk_dp_arr.set(lhs, arr_reg)
-                                  blk_dp_kind.set(lhs, dp_kind)
-                                }
-                              None => ()
-                            }
-                          }
-                        }
-                      }
-                      None => ()
-                    }
-                  }
-                } else if is_shl {
-                  let comma = irc_find_char(t, op_end, 44)
-                  if comma > op_end {
-                    let a = irc_trim_slice(t, op_end, comma)
-                    if checked_idxs.contains(a) {
-                      let b = irc_trim_slice(t, comma + 1, tn)
-                      let stride = if b == "1" {
-                        2
-                      } else if b == "2" {
-                        4
-                      } else if b == "3" {
-                        8
-                      } else {
-                        0
-                      }
-                      if stride > 0 {
-                        blk_off_idx.set(lhs, a)
-                        blk_off_stride.set(lhs, stride)
-                      }
-                    }
-                  }
-                } else if is_add {
-                  let comma = irc_find_char(t, op_end, 44)
-                  if comma > op_end {
-                    let a = irc_trim_slice(t, op_end, comma)
-                    let b = irc_trim_slice(t, comma + 1, tn)
-                    match (blk_dp_arr.get(a), blk_dp_kind.get(a)) {
-                      (Some(arr_reg), Some(dp_kind)) =>
-                        if b == "0" {
-                          blk_safe_loads.set(lhs, 1)
-                        } else {
-                          match (blk_off_idx.get(b), blk_off_stride.get(b)) {
-                            (Some(idx_reg), Some(stride)) =>
-                              match checked_pairs.get(arr_reg + "|" + idx_reg) {
-                                Some(packed) => {
-                                  let pk = packed >> 4
-                                  let pw = packed & 15
-                                  if pk == dp_kind && stride == pw {
-                                    blk_safe_loads.set(lhs, pw)
-                                  }
-                                }
-                                None => ()
-                              }
-                            _ => ()
-                          }
-                        }
-                      _ =>
-                        match (blk_dp_arr.get(b), blk_dp_kind.get(b)) {
-                          (Some(arr_reg), Some(dp_kind)) =>
-                            if a == "0" {
-                              blk_safe_loads.set(lhs, 1)
-                            } else {
-                              match (blk_off_idx.get(a), blk_off_stride.get(a)) {
-                                (Some(idx_reg), Some(stride)) =>
-                                  match checked_pairs.get(arr_reg + "|" + idx_reg) {
-                                    Some(packed) => {
-                                      let pk = packed >> 4
-                                      let pw = packed & 15
-                                      if pk == dp_kind && stride == pw {
-                                        blk_safe_loads.set(lhs, pw)
-                                      }
-                                    }
-                                    None => ()
-                                  }
-                                _ => ()
-                              }
-                            }
-                          _ => ()
-                        }
-                    }
-                  }
-                } else if is_cugel {
-                  let comma = irc_find_char(t, op_end, 44)
-                  if comma > op_end {
-                    let b = irc_trim_slice(t, comma + 1, tn)
-                    if blk_len_of.contains(b) {
-                      let a = irc_trim_slice(t, op_end, comma)
-                      if irc_is_valid_qbe_tmp(a) && irc_safe_def_is_unique(safe_info, a) {
-                        blk_cugel_idx.set(lhs, a)
-                        blk_cugel_len.set(lhs, b)
-                      }
-                    }
-                  }
-                }
-              }
-            }
-          } else if has_live_bounds {
-            match irc_extract_def_lhs(t) {
-              Some(lhs) => {
-                blk_len_of.remove(lhs)
-                blk_cugel_idx.remove(lhs)
-                blk_cugel_len.remove(lhs)
-              }
-              None => ()
-            }
-          }
-        } else if has_live_bounds {
-          match irc_extract_def_lhs(t) {
-            Some(lhs) => {
-              blk_len_of.remove(lhs)
-              blk_cugel_idx.remove(lhs)
-              blk_cugel_len.remove(lhs)
-            }
-            None => ()
-          }
-        }
       }
       let kind = if c0 == 99 { irc_match_rc_call(t) } else { 0 }
       if kind == 1 {
@@ -3249,43 +2934,6 @@ fn irc_cancel_same_block_rc_dels(
         } else {
           if open_stacks.length() > 0 {
             if open_stacks.length() <= 32 { open_stacks.clear() } else { open_stacks = Map::new() }
-          }
-          if blk_len_of.length() > 0 {
-            if blk_len_of.length() <= 32 { blk_len_of.clear() } else { blk_len_of = Map::new() }
-          }
-          if blk_cugel_idx.length() > 0 {
-            if blk_cugel_idx.length() <= 32 { blk_cugel_idx.clear() } else { blk_cugel_idx = Map::new() }
-          }
-          if blk_cugel_len.length() > 0 {
-            if blk_cugel_len.length() <= 32 { blk_cugel_len.clear() } else { blk_cugel_len = Map::new() }
-          }
-          if has_checked {
-            live_checked_pairs = []
-            if checked_pairs.length() > 0 {
-              if checked_pairs.length() <= 32 { checked_pairs.clear() } else { checked_pairs = Map::new() }
-            }
-            if checked_arr_kind.length() > 0 {
-              if checked_arr_kind.length() <= 32 { checked_arr_kind.clear() } else { checked_arr_kind = Map::new() }
-            }
-            if checked_idxs.length() > 0 {
-              if checked_idxs.length() <= 32 { checked_idxs.clear() } else { checked_idxs = Map::new() }
-            }
-            if blk_dp_arr.length() > 0 {
-              if blk_dp_arr.length() <= 32 { blk_dp_arr.clear() } else { blk_dp_arr = Map::new() }
-            }
-            if blk_dp_kind.length() > 0 {
-              if blk_dp_kind.length() <= 32 { blk_dp_kind.clear() } else { blk_dp_kind = Map::new() }
-            }
-            if blk_off_idx.length() > 0 {
-              if blk_off_idx.length() <= 32 { blk_off_idx.clear() } else { blk_off_idx = Map::new() }
-            }
-            if blk_off_stride.length() > 0 {
-              if blk_off_stride.length() <= 32 { blk_off_stride.clear() } else { blk_off_stride = Map::new() }
-            }
-            if blk_safe_loads.length() > 0 {
-              if blk_safe_loads.length() <= 32 { blk_safe_loads.clear() } else { blk_safe_loads = Map::new() }
-            }
-            has_checked = false
           }
         }
       } else if kind == 2 {
@@ -3306,105 +2954,20 @@ fn irc_cancel_same_block_rc_dels(
           None => ()
         }
         if !matched {
-          // Unmatched rc_dec may trigger a destructor; terminate all open windows
-          // and invalidate all bounds-checked / live intra-block container facts.
+          // An unmatched release may run a destructor.
           if open_stacks.length() > 0 {
             if open_stacks.length() <= 32 { open_stacks.clear() } else { open_stacks = Map::new() }
           }
-          if blk_len_of.length() > 0 {
-            if blk_len_of.length() <= 32 { blk_len_of.clear() } else { blk_len_of = Map::new() }
-          }
-          if blk_cugel_idx.length() > 0 {
-            if blk_cugel_idx.length() <= 32 { blk_cugel_idx.clear() } else { blk_cugel_idx = Map::new() }
-          }
-          if blk_cugel_len.length() > 0 {
-            if blk_cugel_len.length() <= 32 { blk_cugel_len.clear() } else { blk_cugel_len = Map::new() }
-          }
-          if has_checked {
-            live_checked_pairs = []
-            if checked_pairs.length() > 0 {
-              if checked_pairs.length() <= 32 { checked_pairs.clear() } else { checked_pairs = Map::new() }
-            }
-            if checked_arr_kind.length() > 0 {
-              if checked_arr_kind.length() <= 32 { checked_arr_kind.clear() } else { checked_arr_kind = Map::new() }
-            }
-            if checked_idxs.length() > 0 {
-              if checked_idxs.length() <= 32 { checked_idxs.clear() } else { checked_idxs = Map::new() }
-            }
-            if blk_dp_arr.length() > 0 {
-              if blk_dp_arr.length() <= 32 { blk_dp_arr.clear() } else { blk_dp_arr = Map::new() }
-            }
-            if blk_dp_kind.length() > 0 {
-              if blk_dp_kind.length() <= 32 { blk_dp_kind.clear() } else { blk_dp_kind = Map::new() }
-            }
-            if blk_off_idx.length() > 0 {
-              if blk_off_idx.length() <= 32 { blk_off_idx.clear() } else { blk_off_idx = Map::new() }
-            }
-            if blk_off_stride.length() > 0 {
-              if blk_off_stride.length() <= 32 { blk_off_stride.clear() } else { blk_off_stride = Map::new() }
-            }
-            if blk_safe_loads.length() > 0 {
-              if blk_safe_loads.length() <= 32 { blk_safe_loads.clear() } else { blk_safe_loads = Map::new() }
-            }
-            has_checked = false
-          }
         }
-      } else if has_open || has_checked || has_live_bounds {
-        match irc_whitelist_def_lhs_ex(t, safe_load_addrs, blk_safe_loads, allow_safe_load, allow_trap_pen) {
-          Some(lhs) =>
-            if has_open {
-              match open_stacks.get(lhs) {
-                Some(stk) => {
-                  while stk.length() > 0 {
-                    let _ = stk.pop()
-                  }
-                }
-                None => ()
-              }
-            }
+      } else if has_open {
+        let allowed = irc_whitelist_def_lhs_ex(t, safe_load_addrs, allow_safe_load, allow_trap_pen)
+        let def = if allowed is None && allow_safe_load && allow_trap_pen && irc_is_load_tmp_line(t) &&
+          irc_checked_load_at(code, cfg, safe_info, bi, i) { irc_extract_def_lhs(t) } else { allowed }
+        match def {
+          Some(lhs) => open_stacks.remove(lhs)
           None => {
-            // Side effect (call, store, etc.): close open RC windows AND
-            // invalidate all bounds-checked container pairs, derived data
-            // pointers, and live intra-block len/cugel facts.
             if open_stacks.length() > 0 {
               if open_stacks.length() <= 32 { open_stacks.clear() } else { open_stacks = Map::new() }
-            }
-            if blk_len_of.length() > 0 {
-              if blk_len_of.length() <= 32 { blk_len_of.clear() } else { blk_len_of = Map::new() }
-            }
-            if blk_cugel_idx.length() > 0 {
-              if blk_cugel_idx.length() <= 32 { blk_cugel_idx.clear() } else { blk_cugel_idx = Map::new() }
-            }
-            if blk_cugel_len.length() > 0 {
-              if blk_cugel_len.length() <= 32 { blk_cugel_len.clear() } else { blk_cugel_len = Map::new() }
-            }
-            if has_checked {
-              live_checked_pairs = []
-              if checked_pairs.length() > 0 {
-                if checked_pairs.length() <= 32 { checked_pairs.clear() } else { checked_pairs = Map::new() }
-              }
-              if checked_arr_kind.length() > 0 {
-                if checked_arr_kind.length() <= 32 { checked_arr_kind.clear() } else { checked_arr_kind = Map::new() }
-              }
-              if checked_idxs.length() > 0 {
-                if checked_idxs.length() <= 32 { checked_idxs.clear() } else { checked_idxs = Map::new() }
-              }
-              if blk_dp_arr.length() > 0 {
-                if blk_dp_arr.length() <= 32 { blk_dp_arr.clear() } else { blk_dp_arr = Map::new() }
-              }
-              if blk_dp_kind.length() > 0 {
-                if blk_dp_kind.length() <= 32 { blk_dp_kind.clear() } else { blk_dp_kind = Map::new() }
-              }
-              if blk_off_idx.length() > 0 {
-                if blk_off_idx.length() <= 32 { blk_off_idx.clear() } else { blk_off_idx = Map::new() }
-              }
-              if blk_off_stride.length() > 0 {
-                if blk_off_stride.length() <= 32 { blk_off_stride.clear() } else { blk_off_stride = Map::new() }
-              }
-              if blk_safe_loads.length() > 0 {
-                if blk_safe_loads.length() <= 32 { blk_safe_loads.clear() } else { blk_safe_loads = Map::new() }
-              }
-              has_checked = false
             }
           }
         }
@@ -5534,7 +5097,6 @@ fn irc_cancel_xblock_candidates(
 
   let deleted : Array[Bool] = Array::make(n, false)
   let mut any_deleted = false
-  let empty_blk : Map[String, Int] = Map::new()
   // Lazy-cached trap-block classification (-1 = unknown, 0 = non-trap, 1 = trap)
   // and flat stamp-indexed BFS tables + reusable scratch arrays so each `inc`
   // allocates zero Maps and zero Arrays during CFG traversal.
@@ -5588,8 +5150,8 @@ fn irc_cancel_xblock_candidates(
                       } else {
                         ok = false
                       }
-                    } else if rc_k == 1 || irc_starts_with(t, "call $pion_rc_") {
-                      ok = false
+                    } else if irc_starts_with(t, "call $pion_rc_") {
+                      ok = rc_k == 1 && irc_is_valid_qbe_tmp(irc_extract_rc_arg(t))
                     } else {
                       match if t.code_unit_at(0) == 115 { irc_parse_store_private(t) } else { None } {
                         Some((sv, sa)) => {
@@ -5643,9 +5205,10 @@ fn irc_cancel_xblock_candidates(
                                 if irc_small_set_has(slot0, extra_slots, la) && irc_safe_def_is_unique(safe_info, lhs) {
                                   let _ = irc_small_set_add(alias0, extra_aliases, lhs)
                                 } else {
-                                  match irc_whitelist_def_lhs_ex(t, safe_load_addrs, empty_blk, allow_safe_load, allow_trap_pen) {
+                                  match irc_whitelist_def_lhs_ex(t, safe_load_addrs, allow_safe_load, allow_trap_pen) {
                                     Some(_) => ()
-                                    None => ok = false
+                                    None => ok = allow_safe_load && allow_trap_pen && irc_is_load_tmp_line(t) &&
+                                      irc_checked_load_at(code, cfg, safe_info, bi, k)
                                   }
                                 }
                               } else if ty_c == 108 && irc_starts_with(rhs, "copy ") {
@@ -5654,13 +5217,14 @@ fn irc_cancel_xblock_candidates(
                                   let _ = irc_small_set_add(alias0, extra_aliases, lhs)
                                 }
                               } else {
-                                match irc_whitelist_def_lhs_ex(t, safe_load_addrs, empty_blk, allow_safe_load, allow_trap_pen) {
+                                match irc_whitelist_def_lhs_ex(t, safe_load_addrs, allow_safe_load, allow_trap_pen) {
                                   Some(_) => ()
-                                  None => ok = false
+                                  None => ok = allow_safe_load && allow_trap_pen && irc_is_load_tmp_line(t) &&
+                                    irc_checked_load_at(code, cfg, safe_info, bi, k)
                                 }
                               }
                             None =>
-                              match irc_whitelist_def_lhs_ex(t, safe_load_addrs, empty_blk, allow_safe_load, allow_trap_pen) {
+                              match irc_whitelist_def_lhs_ex(t, safe_load_addrs, allow_safe_load, allow_trap_pen) {
                                 Some(_) => ()
                                 None => ok = false
                               }
@@ -5741,7 +5305,7 @@ fn irc_cancel_xblock_candidates(
                   let uti = cfg.term_idx[u]
                   if allow_trap_pen {
                     if trap_blk[u] < 0 {
-                      trap_blk[u] = if irc_is_trap_block_code(code, ubs, ube, safe_load_addrs, empty_blk, allow_safe_load) { 1 } else { 0 }
+                      trap_blk[u] = if irc_is_trap_block_code(code, ubs, ube, safe_load_addrs, allow_safe_load) { 1 } else { 0 }
                     }
                     if trap_blk[u] == 1 {
                       continue
@@ -5764,8 +5328,8 @@ fn irc_cancel_xblock_candidates(
                           } else {
                             ok = false
                           }
-                        } else if rc_k == 1 || irc_starts_with(t, "call $pion_rc_") {
-                          ok = false
+                        } else if irc_starts_with(t, "call $pion_rc_") {
+                          ok = rc_k == 1 && irc_is_valid_qbe_tmp(irc_extract_rc_arg(t))
                         } else {
                           match if t.code_unit_at(0) == 115 { irc_parse_store_private(t) } else { None } {
                             Some((sv, sa)) => {
@@ -5796,9 +5360,10 @@ fn irc_cancel_xblock_candidates(
                                     if irc_small_set_has(slot0, extra_slots, la) && irc_safe_def_is_unique(safe_info, lhs) {
                                       let _ = irc_small_set_add(alias0, extra_aliases, lhs)
                                     } else {
-                                      match irc_whitelist_def_lhs_ex(t, safe_load_addrs, empty_blk, allow_safe_load, allow_trap_pen) {
+                                      match irc_whitelist_def_lhs_ex(t, safe_load_addrs, allow_safe_load, allow_trap_pen) {
                                         Some(_) => ()
-                                        None => ok = false
+                                        None => ok = allow_safe_load && allow_trap_pen && irc_is_load_tmp_line(t) &&
+                                          irc_checked_load_at(code, cfg, safe_info, u, uk)
                                       }
                                     }
                                   } else if ty_c == 108 && irc_starts_with(rhs, "copy ") {
@@ -5809,13 +5374,14 @@ fn irc_cancel_xblock_candidates(
                                   } else if irc_has_kw_sep(rhs, "phi") {
                                     ()
                                   } else {
-                                    match irc_whitelist_def_lhs_ex(t, safe_load_addrs, empty_blk, allow_safe_load, allow_trap_pen) {
+                                    match irc_whitelist_def_lhs_ex(t, safe_load_addrs, allow_safe_load, allow_trap_pen) {
                                       Some(_) => ()
-                                      None => ok = false
+                                      None => ok = allow_safe_load && allow_trap_pen && irc_is_load_tmp_line(t) &&
+                                        irc_checked_load_at(code, cfg, safe_info, u, uk)
                                     }
                                   }
                                 None =>
-                                  match irc_whitelist_def_lhs_ex(t, safe_load_addrs, empty_blk, allow_safe_load, allow_trap_pen) {
+                                  match irc_whitelist_def_lhs_ex(t, safe_load_addrs, allow_safe_load, allow_trap_pen) {
                                     Some(_) => ()
                                     None => ok = false
                                   }

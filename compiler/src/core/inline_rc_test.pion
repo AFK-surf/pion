@@ -2047,3 +2047,138 @@ test "irc dense slot references respect token and scan boundaries" {
 test "irc dense slot scan skips an empty census" {
   assert_eq(irc_drop_slot_refs("%t0", 0, 3, [], [], true), 0)
 }
+
+///|
+fn irct_checked_read(tag : String, body : String) -> String {
+  let ssa =
+  #|export function l $read(l %arr, l %idx, l %keep) {
+  #|@start
+  #|    call $pion_rc_inc(l %arr)
+  #|    %len =l loadl %arr
+  #|    %bad =w cugel %idx, %len
+  #|    jnz %bad, @trap, @ok
+  #|@trap
+  #|    call $pion_panic_oob(l %idx, l %len)
+  #|    hlt
+  #|@ok
+  #|    BODY
+  #|    call $pion_rc_dec(l %arr)
+  #|    ret 0
+  #|}
+  ssa.replace("@trap", tag).replace("BODY", body)
+}
+
+///|
+fn irct_string_read() -> String {
+  irct_checked_read("@str_oob_0", "%base =l add %arr, 8\n    %ptr =l add %base, %idx\n    %v =w loadub %ptr")
+}
+
+///|
+fn irct_flat_read(stride : Int, offset : Int) -> String {
+  let scale = if stride == 16 { "shl %idx, 4" } else { "mul %idx, 24" }
+  let load = if offset == 0 { "%v =l loadl %ep" } else {
+    "%ptr =l add %ep, " + offset.to_string() + "\n    %v =l loadl %ptr"
+  }
+  let body =
+  #|%slot =l add %arr, 24
+  #|    %data =l loadl %slot
+  #|    %off =l SCALE
+  #|    %ep =l add %data, %off
+  #|    LOAD
+  irct_checked_read("@farr_oob_s" + stride.to_string() + "_0", body.replace("SCALE", scale).replace("LOAD", load))
+}
+
+///|
+test "typed_oob same-block trap penetration and cross-block cancellation" {
+  for ssa in [irct_string_read(), irct_flat_read(16, 0), irct_flat_read(24, 0), irct_flat_read(24, 8), irct_flat_read(24, 16)] {
+    irctv_accepts(ssa, 0, 0, 2)
+    let cross = ssa.replace("%len =", "call $pion_rc_inc(l %keep)\n    jmp @check\n@check\n    %len =")
+    let (hdr, code) = irctv_code(cross)
+    let mask = irctv_x_mask(hdr, code, 0)
+    assert_true(irc_tv_mask_count(mask) == 2 && !mask[irctv_index(code, "call $pion_rc_inc(l %keep)")], cross)
+    irctv_accepts(cross, 0, 1, 2)
+    for dm in [4, 8] {
+      assert_eq(irc_tv_mask_count(irctv_x_mask(hdr, code, dm)), 0)
+      assert_true(cleanup_native_rc_ssa_opts(ssa, dm).contains("call $pion_rc_dec(l %arr)"), ssa)
+    }
+  }
+}
+
+///|
+test "typed_oob cross-block bytes, scalar widths and late field windows" {
+  let bytes = irct_checked_read("@bytes_oob_7",
+    "%slot =l add %arr, 16\n    %data =l loadl %slot\n    %ptr =l add %data, %idx\n    %v =w loadub %ptr")
+  let arr = bytes.replace("@bytes_oob_7", "@arr_oob_w1_7").replace("%arr, 16", "%arr, 24")
+  for read in [bytes, bytes.replace("oob_7", "oob7"), arr,
+    arr.replace("w1_", "w4_").replace("%ptr =", "%off =l shl %idx, 2\n    %ptr =").replace("%data, %idx", "%data, %off").replace("loadub", "loadsw")] {
+    let cross = read.replace("%len =", "jmp @read\n@read\n    %len =")
+    irctv_accepts(cross, 0, 1, 2)
+  }
+  let inc = "call $pion_rc_inc(l %arr)"
+  let late = irct_flat_read(24, 8).replace(inc + "\n", "").replace("%ptr =", inc + "\n    %ptr =")
+  irctv_accepts(late, 0, 0, 2)
+  let tail = late.replace("call $pion_rc_dec", "jmp @done\n@done\n    call $pion_rc_dec")
+  irctv_accepts(tail, 0, 1, 2)
+  for dm in [4, 8] {
+    for ssa in [late, tail] { assert_true(cleanup_native_rc_ssa_opts(ssa, dm).contains(inc), ssa) }
+  }
+}
+
+///|
+test "typed_oob repeated element load cannot invalidate unrelated same-block deletions" {
+  let ssa =
+  #|export function l $two(l %xs, l %ys, l %t1) {
+  #|@start
+  #|    call $pion_rc_inc(l %ys)
+  #|    %n =l loadl %ys
+  #|    call $pion_rc_dec(l %ys)
+  #|    call $pion_rc_inc(l %xs)
+  #|    %len =l loadl %xs
+  #|    %bad =w cugel %t1, %len
+  #|    jnz %bad, @arr_oob_w8_0, @ok
+  #|@arr_oob_w8_0
+  #|    call $pion_panic_oob(l %t1, l %len)
+  #|    hlt
+  #|@ok
+  #|    %slot =l add %xs, 24
+  #|    %data =l loadl %slot
+  #|    %off =l shl %t1, 3
+  #|    %ep =l add %data, %off
+  #|    %a =l loadl %ep
+  #|    %off2 =l shl %t1, 3
+  #|    %ep2 =l add %data, %off2
+  #|    %b =l loadl %ep2
+  #|    call $pion_rc_dec(l %xs)
+  #|    %sum =l add %a, %b
+  #|    %r =l add %sum, %n
+  #|    ret %r
+  #|}
+  let m : Array[Int64] = Array::make(irc_tv_metrics_len, 0L)
+  let clean = irc_process_ssa_metrics(ssa, false, 0, m)
+  assert_true(m[3] == 0L && m[4] == 2L && m[7] == 0L, irctv_stats(m))
+  for op in ["inc", "dec"] {
+    let call = "call $pion_rc_" + op + "(l "
+    assert_true(!clean.contains(call + "%ys)") && clean.contains(call + "%xs)"), clean)
+  }
+}
+
+///|
+test "typed_oob rejects invalid widths, scales and non-temporary retained increments" {
+  let word = irct_checked_read("@arr_oob_w4_0",
+    "%slot =l add %arr, 24\n    %dp =l loadl %slot\n    %off =l shl %idx, 2\n    %ep =l add %dp, %off\n    %v =w loadsw %ep")
+  let bytes = irct_checked_read("@bytes_oob_0",
+    "%slot =l add %arr, 16\n    %dp =l loadl %slot\n    %ep =l add %dp, %idx\n    %v =w loadsw %ep")
+  for bad in [word.replace("=w loadsw", "=l loadl"), word.replace("shl %idx, 2", "shl %idx, 3"), bytes] {
+    irctv_checked_pair(bad, false)
+  }
+  for arg in ["$global", "0"] {
+    let call = "call $pion_rc_inc(l " + arg + ")\n    "
+    let jump = "jmp @check\n@check\n    "
+    for prefix in [call + jump, jump + call] {
+      let cross = word.replace("%len =", prefix + "%len =")
+      let (hdr, code) = irctv_code(cross)
+      assert_eq(irc_tv_mask_count(irctv_x_mask(hdr, code, 0)), 0)
+      assert_true(cleanup_native_rc_ssa(cross).contains("call $pion_rc_dec(l %arr)"), cross)
+    }
+  }
+}

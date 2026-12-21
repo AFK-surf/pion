@@ -8,6 +8,9 @@
 // reachability, private-slot access widths, bounds proofs and RC balances
 // independently. It never uses a cancellation decision as its proof. A
 // rejected phase keeps all of its lines.
+// Review both proofs when changing shared primitives or their allowlists:
+// irc_is_pure_reg_op, irc_is_load_op, irc_safe_def_is_unique,
+// irc_parse_typed_def and mg_parse_nonneg_range.
 // - Pair phases (same-block, cross-block): every deleted line must be an
 //   `rc_inc` / `rc_dec` of a temporary, inside code the dataflow walks.
 //   Deleted increments open a debt on their root object and deleted
@@ -288,7 +291,6 @@ struct IrcTvCtx {
   /// of single-store slots recorded during the walk.
   alias : Map[String, String]
   allow_trap : Bool
-  empty_blk : Map[String, Int]
   /// Deleted lines the walk has accepted.
   mut covered : Int
 }
@@ -509,7 +511,6 @@ fn irc_tv_new_ctx(code : Array[String], entry_end : Int, disable_mask : Int, saf
     safe_addrs: irc_tv_safe_addrs(safe, priv),
     alias: irc_tv_copy_aliases(code, safe),
     allow_trap: (disable_mask & 8) == 0,
-    empty_blk: Map::new(),
     covered: 0,
   }
 }
@@ -644,7 +645,7 @@ fn irc_tv_step(ctx : IrcTvCtx, t : String, i : Int, deleted : Bool, st : IrcTvSt
           if !owing || op == "phi" {
             return 0
           }
-          match irc_whitelist_def_lhs_ex(t, ctx.safe_addrs, ctx.empty_blk, ctx.allow_safe_load, ctx.allow_trap) {
+          match irc_whitelist_def_lhs_ex(t, ctx.safe_addrs, ctx.allow_safe_load, ctx.allow_trap) {
             Some(_) => 0
             None => irc_tv_fail(irc_tv_r_unproven_op, i)
           }
@@ -693,6 +694,7 @@ fn irc_tv_unique_def(t : String, safe : IrcSafeInfo, ty : Int) -> (String, Strin
 
 ///|
 /// Match only a compiler width tag followed by a numeric label id.
+/// Leading zeros only select a layout, whose arithmetic is independently validated.
 fn irc_tv_oob_label(label : String, prefix : String) -> Bool {
   irc_starts_with(label, prefix) && irc_is_nonneg_int_lit_range(label, prefix.length(), label.length())
 }
@@ -700,7 +702,7 @@ fn irc_tv_oob_label(label : String, prefix : String) -> Bool {
 ///|
 /// Cold path for a load not already justified in an open deletion window.
 /// Require the contiguous check / panic / success blocks and exact def-use
-/// chain. This fixed-size slice admits no intervening effects, and needs no
+/// chain. This bounded slice excludes mutations and needs no
 /// optimizer-local bounds facts, data-pointer map or unbounded predecessor scan.
 fn irc_tv_checked_load(code : Array[String], cfg : IrcCfg, safe : IrcSafeInfo, bi : Int, i : Int) -> Bool {
   if bi < 2 || cfg.disable_cfg || cfg.pred_count[bi] != 1 || cfg.has_phi[bi] {
@@ -743,6 +745,63 @@ fn irc_tv_checked_load(code : Array[String], cfg : IrcCfg, safe : IrcSafeInfo, b
     return false
   }
   let label = code[panic]
+  if irc_tv_oob_label(label, "@str_oob_") {
+    if width != 1 || ty != 119 || i != ok + 3 { return false }
+    let (base, start) = irc_tv_unique_def(code[ok + 1], safe, 108)
+    let (ptr, step) = irc_tv_unique_def(code[ok + 2], safe, 108)
+    return start == "add " + obj + ", 8" && step == "add " + base + ", " + idx && rhs == op + " " + ptr
+  }
+  let flat = "@farr_oob_s"
+  if label.starts_with(flat) {
+    if i < ok + 5 || i > ok + 36 || i >= cfg.blk_ends[bi] { return false }
+    let sep = irc_find_char(label, flat.length(), 95)
+    if sep < 0 || !irc_is_nonneg_int_lit_range(label, sep + 1, label.length()) { return false }
+    let stride = match mg_parse_nonneg_range(label, flat.length(), sep) { Some(n) => n; None => return false }
+    if stride < 16 || stride > 128 || stride % 8 != 0 { return false }
+    let (slot, slot_rhs) = irc_tv_unique_def(code[ok + 1], safe, 108)
+    let (dp, dp_rhs) = irc_tv_unique_def(code[ok + 2], safe, 108)
+    let (off, scale) = irc_tv_unique_def(code[ok + 3], safe, 108)
+    let (ep, elem) = irc_tv_unique_def(code[ok + 4], safe, 108)
+    if slot_rhs != "add " + obj + ", 24" || dp_rhs != "loadl " + slot || elem != "add " + dp + ", " + off {
+      return false
+    }
+    if scale != "mul " + idx + ", " + stride.to_string() {
+      let mut bits = 4
+      while bits < 7 && (1 << bits) < stride { bits = bits + 1 }
+      if (1 << bits) != stride || scale != "shl " + idx + ", " + bits.to_string() { return false }
+    }
+    // A debt may have opened after a write. Inspect the whole field window
+    // independently of which instructions the balance walk had to justify.
+    let mut found = rhs == op + " " + ep
+    let mut k = i - 1
+    while k > ok + 4 {
+      let t = code[k]
+      if irc_match_rc_call(t) == 1 {
+        if !irc_is_valid_qbe_tmp(irc_extract_rc_arg(t)) { return false }
+      } else {
+        let (v, kind, expr) = match irc_parse_typed_def(t) { Some(d) => d; None => return false }
+        let inst = irc_slice(expr, 0, irc_tv_op_end(expr))
+        if inst == "call" {
+          if kind != 119 || !irc_ends_with(expr, ")") ||
+            !(expr.starts_with("call $pion_str_eq(") || expr.starts_with("call $pion_str_cmp(")) { return false }
+        } else if !irc_is_load_op(inst) && !irc_is_pure_reg_op(inst) {
+          return false
+        }
+        if rhs == op + " " + v {
+          let prefix = "add " + ep + ", "
+          if kind != 108 || !irc_is_valid_qbe_tmp(v) || !irc_safe_def_is_unique(safe, v) || !expr.starts_with(prefix) {
+            return false
+          }
+          match mg_parse_nonneg_range(expr, prefix.length(), expr.length()) {
+            Some(n) => found = n <= stride - width
+            None => return false
+          }
+        }
+      }
+      k = k - 1
+    }
+    return found
+  }
   let bytes = irc_tv_oob_label(label, "@bytes_oob") || irc_tv_oob_label(label, "@bytes_oob_")
   if bytes {
     if width != 1 { return false }
@@ -862,7 +921,7 @@ fn irc_tv_check_pair_dels(
         st.slot_roots.pop()
       }
     }
-    if irc_is_trap_block_code(code, bs, be, ctx.safe_addrs, ctx.empty_blk, ctx.allow_safe_load) {
+    if irc_is_trap_block_code(code, bs, be, ctx.safe_addrs, ctx.allow_safe_load) {
       let d = irc_tv_first_del(deleted, bs, be)
       if d >= 0 {
         return irc_tv_fail(irc_tv_r_uncovered_del, d)

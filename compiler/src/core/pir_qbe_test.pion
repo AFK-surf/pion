@@ -8258,3 +8258,60 @@ test "pir deferred RC joins and retained flat snapshots" {
     }
   }
 }
+
+///|
+test "typed_oob PIR emits native layout tags and removes real snapshot retains" {
+  // Mutable fields force owned snapshots across both arms of the branch.
+  let src =
+  #|val struct Triple { a : Int64; b : Int64; c : Int64 }
+  #|struct Box { mut s : String; mut xs : Array[Triple] }
+  #|pub fn last(b : Box) -> Bool {
+  #|  let t = b.s
+  #|  if t.length() > 0 { t.code_unit_at(t.length() - 1) >= 128 } else { false }
+  #|}
+  #|pub fn field(b : Box, i : Int) -> Int64 {
+  #|  let xs = b.xs
+  #|  if i >= 0 { xs[i].c } else { 0L }
+  #|}
+  #|pub fn bytes(b : Bytes, i : Int) -> Byte { b[i] }
+  #|pub fn narrow(a : Array[Byte], i : Int) -> Byte { a[i] }
+  #|pub fn word(a : Array[Int], i : Int) -> Int { a[i] }
+  #|pub fn wide(a : Array[Int64], i : Int) -> Int64 { a[i] }
+  let cr = check_source_files_full("typed_oob", ["reads.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let raw = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, false, "amd64_sysv").ssa
+  for label in ["@str_oob_", "@bytes_oob_", "@arr_oob_w1_", "@arr_oob_w4_", "@arr_oob_w8_", "@farr_oob_s24_"] {
+    assert_true(raw.contains(label), label + raw)
+  }
+  assert_true(irct_count(raw, "call $pion_rc_inc") == 2 && irct_count(raw, "call $pion_rc_dec") == 4, raw)
+  let clean = cleanup_native_rc_ssa(raw)
+  assert_true(!clean.contains("call $pion_rc_"), clean)
+  irctv_accepts(raw, 0, 1, 6)
+}
+
+///|
+test "typed_oob repeated PIR reads preserve independent length cleanup" {
+  let src =
+  #|struct Box { mut xs : Array[Int64]; mut ys : Array[Int64] }
+  #|pub fn two(b : Box, i : Int) -> Int64 {
+  #|  let xs = b.xs
+  #|  let a = xs[i] + xs[i]
+  #|  let ys = b.ys
+  #|  a + ys.length().to_int64()
+  #|}
+  let cr = check_source_files_full("repeated_read", ["two.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  // Disable PIR borrowing so both mutable field snapshots reach RC cleanup.
+  let raw = emit_qbe_package_multi_entry_target_opts_syms(
+    cr.pkg, cr.tc, false, false, [], false, "amd64_sysv", "main", true, 512, false,
+  ).ssa
+  let inc = "call $pion_rc_inc(l "
+  let dec = "call $pion_rc_dec(l "
+  assert_true(irct_count(raw, inc) == 2 && irct_count(raw, dec) == 2, raw)
+  assert_true(irct_count(raw, "call $pion_panic_oob(") == 1 && raw.contains("@arr_oob_w8_"), raw)
+  let clean = cleanup_native_rc_ssa(raw)
+  irctv_accepts(raw, 0, 0, 2)
+  // The outer pair spans the repeated read. The inner pair only reads ys.length().
+  assert_true(irct_count(clean, inc) == 1 && irct_count(clean, dec) == 1 &&
+    clean.index_of(inc) < clean.index_of("@arr_oob_w8_"), clean)
+}
