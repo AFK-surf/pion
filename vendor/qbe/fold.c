@@ -621,7 +621,7 @@ bitopt(Fn *fn, int *has_ext32_out)
 	if (nt <= Tmp0 || fn->nblk == 0)
 		return 0;
 
-	/* Fast pre-scan: bitopt only ever modifies Oand/Oor/Oxor with a CBits constant operand. */
+	/* Fast pre-scan: skip known bits without constant bitwise operands. */
 	for (bi = 0; bi < fn->nblk; bi++) {
 		b = fn->rpo[bi];
 		for (i = b->ins; i < &b->ins[b->nins]; i++) {
@@ -981,9 +981,13 @@ bitopt(Fn *fn, int *has_ext32_out)
 				get_kb(fn, i->arg[0], Kw, zero, one, &az, &ao);
 				rz = az & 0xffffffffULL;
 				ro = ao & 0xffffffffULL;
-				if (az & 0x80000000ULL)
+				if (az & 0x80000000ULL) {
 					rz |= m & ~0xffffffffULL;
-				else if (ao & 0x80000000ULL)
+					if (i->cls == Kl) {
+						i->op = Oextuw;
+						has_ext32 = changed = 1;
+					}
+				} else if (ao & 0x80000000ULL)
 					ro |= m & ~0xffffffffULL;
 				break;
 			case Oadd: {

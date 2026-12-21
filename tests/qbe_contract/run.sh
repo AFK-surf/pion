@@ -1705,4 +1705,106 @@ int main(void) {
 ''')
 run_oracle(fixture, 'page-')
 print('[PASS] pageoff execution oracle')
+
+# Extension semantics and ARM64 bitfield extraction. Use the same C ABI
+# for every case so all boundary inputs exercise every generated function.
+ext = {}
+def add(name, body, want):
+    ext[name] = (f'export function l $ex_{name}(l %p, l %x) {{\n@start\n{body}\nret %r\n}}\n', want)
+
+for suffix, typ in [('w','int32_t'), ('uw','int32_t'), ('sb','int8_t'), ('sh','int16_t'),
+                    ('ub','uint8_t'), ('uh','uint16_t')]:
+    for sign in 'su':
+        add(suffix+sign, f'%v =w load{suffix} %p\n%r =l ext{sign}w %v',
+            ('(int64_t)' if sign == 's' else '(uint32_t)')+f'({typ})x')
+add('multi', '%v =w loadw %p\nstorew %v, %p\n%r =l extsw %v', '(int32_t)x')
+for name, op, want in [
+        ('byte','extub %x','(uint8_t)x'), ('half','extuh %x','(uint16_t)x'),
+        ('shr','shr %x, 1','(uint32_t)x >> 1'), ('mask','and %x, 2147483647','x & 2147483647'),
+        ('cmp','cnew %x, 0','(uint32_t)x != 0'),
+        ('sign','and %x, 2147483648','(int32_t)(x & 2147483648u)'),
+        ('sar','sar %x, 1','(int32_t)x >> 1')]:
+    add(name, f'%v =w {op}\n%r =l extsw %v', want)
+for cls in 'wl':
+    for op, width in [('extub',8), ('extuh',16), ('and',11)]:
+        mask = (1 << width)-1
+        arg = f'%s, {mask}' if op == 'and' else '%s'
+        body = f'%s ={cls} shr %x, 5\n%v ={cls} {op} {arg}'
+        add(cls+op, body+('\n%r =l extsw %v' if cls=='w' else '\n%r =l copy %v'), f'(x >> 5) & {mask}')
+add('cut', '%s =w shr %x, 28\n%r =l extub %s', '((uint32_t)x >> 28)')
+add('sink', '%s =w shr %x, 4\n%t =l add %x, 17\n%v =l extuh %s\n%r =l xor %t, %v',
+    '(x + 17) ^ ((x >> 4) & 65535)')
+add('live', '%s =l shr %x, 7\n%v =l extub %s\n%r =l xor %v, %s', '(x >> 7) ^ ((x >> 7) & 255)')
+add('bad', '%s =w shr %x, 3\n%v =w and %s, 85\n%r =l extuw %v', '(x >> 3) & 85')
+add('zero', '%s =w shr %x, 0\n%r =l extub %s', '(uint8_t)x')
+add('gap', '%a =w add %x, 1\n%b =w sub %x, 3\n%t =l xor %x, 255\nstorel %t, %p\n%u =l extuw %a\n%v =l extuw %b\n%r =l add %u, %v',
+    '(uint64_t)(uint32_t)(x+1) + (uint32_t)(x-3)')
+add('overwrite', '%a =w add %x, 1\n%b =l extuw %a\n%c =l add %b, %x\n%r =l extuw %c', '(uint32_t)(2*x+1)')
+add('dead', '%s =w shr %x, 6\n%r =l extub %s\nstorel %x, %p', '(x >> 6) & 255')
+add('call', '%a =w add %x, 1\n%b =w call $ex_id(w %a)\n%r =l extuw %b', '(uint32_t)(x+1)')
+fixture = tmp / 'ext.ssa'
+fixture.write_text(''.join(f for f, _ in ext.values()))
+for target in [*triples, 'amd64_sysv']:
+    cmd = [sys.argv[3], '-K', '-t', target]
+    trace = subprocess.run(cmd + ['-d', 'KI', str(fixture)], capture_output=True, text=True, check=True).stderr
+    validated = dict(re.findall(r'> After rotate fusion:\s+function \$ex_(\w+)\(\) \{(.*?)\}', trace, re.S))
+    ir = dict(re.findall(r'> After instruction selection:\s+function \$ex_(\w+)\(\) \{(.*?)\}', trace, re.S))
+    assert validated.keys() == ir.keys() == ext.keys(), target
+    for suffix in ('w','uw','sb','sh','ub','uh'):
+        for sign in 'su':
+            # Load class is part of the effect checked by qbe-tv through -d K.
+            assert '=w load' in validated[suffix+sign], validated[suffix+sign]
+            body = ir[suffix+sign]
+            if suffix in ('sb','sh') and sign == 'u':
+                assert f'=w load{suffix}' in body and '=l extuw' in body, body
+            else:
+                op = sign+'w' if suffix in ('w','uw') else suffix
+                assert f'=l load{op}' in body and '=l ext' not in body, body
+    assert '=w load' in ir['multi'] and '=l extsw' in ir['multi']
+    for name in ('byte','half','shr','mask','cmp'):
+        assert '=l extuw' in validated[name], validated[name]
+    asm, obj = (tmp / ('ext-'+target+extn) for extn in ('.s', '.o'))
+    for flags, path in [([],asm), (['--obj'],obj)]:
+        subprocess.run(cmd + flags + ['-o', str(path), str(fixture)], check=True)
+    if target == 'amd64_sysv':
+        continue
+    bodies = dict(re.findall(r'^_?ex_(\w+):\n(.*?)^/\* end function', asm.read_text(), re.M | re.S))
+    assert bodies.keys() == ext.keys()
+    for name in ('byte','half','shr','mask','cmp','gap','ubs','uhs','ubu','uhu','sbu','shu'):
+        assert not re.search(r'\bsxtw\b|\bmov\s+(w\d+), \1\b', bodies[name]), bodies[name]
+    for name in ('call','overwrite'):
+        assert re.search(r'\bmov\s+(w\d+), \1\b', bodies[name]), bodies[name]
+    for name in ('sign','sar','multi'):
+        assert 'sxtw' in bodies[name], bodies[name]
+    for cls, reg in [('w','w'), ('l','x')]:
+        for op, width in [('extub',8), ('extuh',16), ('and',11)]:
+            body = bodies[cls+op]
+            assert re.search(r'ubfx\s+'+reg+r'\d+, '+reg+r'\d+, #5, #'+str(width), body), body
+            assert not re.search(r'\b(lsr|sxtw)\b|\bmov\s+w', body), body
+    for name, args in [('cut','#28, #4'), ('sink','#4, #16'), ('dead','#6, #8')]:
+        assert 'ubfx' in bodies[name] and args in bodies[name], bodies[name]
+    for name in ('zero','bad','live'):
+        assert 'ubfx' not in bodies[name], bodies[name]
+    cross = [clang, '--target='+triples[target], '-c'] if clang else None
+    if not cross and target == 'arm64' and shutil.which('aarch64-linux-gnu-as'):
+        cross = ['aarch64-linux-gnu-as']
+    if cross:
+        ref = tmp / 'ext-ref.o'
+        subprocess.run(cross + ['-o', str(ref), str(asm)], check=True)
+        assert code(obj) == code(ref), (target, 'ext32 text/object mismatch')
+    print('[PASS]', target, len(ext), 'ext32 cases,', len(code(obj)), 'bytes, assembler:', cross or 'SKIPPED')
+
+driver = ['#include <stdint.h>', 'uint32_t ex_id(uint32_t v) { return v; }',
+          'int main(void) {', 'uint64_t p, x;', 'uint64_t inputs[] = {0, 1, 127, 32767, 0x7fffffff,',
+          '0x80000000u, -1, -128, -32768, 0xabcdef0192345678ULL};',
+          'for (unsigned i=0; i<sizeof inputs/sizeof *inputs; ++i) { x = inputs[i];']
+for idx, (name, (_, want)) in enumerate(ext.items(), 1):
+    driver.append(f'extern uint64_t ex_{name}(uint64_t *, uint64_t);')
+    driver.append(f'p=x; if (ex_{name}(&p,x) != (uint64_t)({want})) return {idx};')
+src.write_text('\n'.join(driver + ['} return 0; }']))
+run_oracle(fixture, 'ext-')
+if platform.system() == 'Linux' and platform.machine() == 'x86_64':
+    subprocess.run([sys.argv[2], str(src), str(tmp / 'ext-amd64_sysv.o'), '-o', str(exe)], check=True)
+    subprocess.run([str(exe)], check=True)
+print('[PASS] ext32 execution oracle')
 PY

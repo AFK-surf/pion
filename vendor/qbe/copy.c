@@ -621,7 +621,8 @@ unwrap_ext32(Fn *fn, Ref r, signed char *narrow_cache)
 /* Strip redundant extuw/extsw from 32-bit (Kw) operands and narrow jumps
  * (jnz/jtbl/retw/retsb/retub/retsh/retuh) after threadjmp/ifconvert/bitopt,
  * then drop now-dead 32-bit extensions so isel can fuse comparisons directly
- * into branches and conditional selects.
+ * into branches and conditional selects. Canonicalize surviving extsw
+ * to extuw when the source sign bit is known zero.
  *
  * needs use; updates nuse only (callers needing use[] must call filluse) */
 int
@@ -701,7 +702,7 @@ narrow_ext32_uses(Fn *fn)
 	}
 
 	if (!changed)
-		return 0;
+		goto canonicalize;
 
 	/* Delete dead Oextuw/Oextsw in reverse RPO-safe worklist (ext_list + chain). */
 	for (uint bi = fn->nblk; bi-- > 0; ) {
@@ -723,5 +724,67 @@ narrow_ext32_uses(Fn *fn)
 			fn->tmp[t].nuse = (tot > dead_dec[t]) ? (tot - dead_dec[t]) : 0;
 		}
 	}
-	return 1;
+canonicalize:
+	for (t = Tmp0; t < fn->ntmp; t++) {
+		Tmp *tm = &fn->tmp[t], *src;
+		Ins *d = tm->def, *sd;
+		int k, c;
+		if (!d || !tm->nuse || d->cls != Kl || d->op != Oextsw
+		|| rtype(d->arg[0]) != RTmp || isreg(d->arg[0]))
+			continue;
+		src = &fn->tmp[d->arg[0].val];
+		sd = src->def;
+		if (!sd || src->ndef != 1 || src->slot != -1)
+			continue;
+		int nonneg = sd->op == Oextub || sd->op == Oextuh
+			|| sd->op == Oloadub || sd->op == Oloaduh || iscmp(sd->op, &k, &c);
+		if (sd->cls == Kw && (sd->op == Oshr || sd->op == Oand))
+		for (int a = sd->op == Oshr; a < 2; a++) {
+			Ref r = sd->arg[a];
+			if (rtype(r) != RCon || fn->con[r.val].type != CBits)
+				continue;
+			int64_t v = fn->con[r.val].bits.i;
+			nonneg |= sd->op == Oshr ? v >= 1 && v <= 31 : !(v & 0x80000000u);
+		}
+		if (nonneg) {
+			d->op = Oextuw;
+			tm->width = Wuw;
+			changed = 1;
+		}
+	}
+	return changed;
+}
+
+/* Lower after SSA validation: preserve the memory access width, but
+ * select the load's extension and destination together before isel. */
+void
+widen_load_ext32(Fn *fn)
+{
+	for (int t = Tmp0; t < fn->ntmp; t++) {
+		Tmp *tm = &fn->tmp[t], *src;
+		Ins *d = tm->def, *sd;
+		if (!d || tm->ndef != 1 || !tm->nuse || d->cls != Kl
+		|| (d->op != Oextsw && d->op != Oextuw)
+		|| rtype(d->arg[0]) != RTmp || isreg(d->arg[0]))
+			continue;
+		src = &fn->tmp[d->arg[0].val];
+		sd = src->def;
+		if (!sd || src->ndef != 1 || src->slot != -1)
+			continue;
+		if (src->nuse == 1 && sd->cls == Kw && isload(sd->op)
+		&& !(d->op == Oextuw && (sd->op == Oloadsb || sd->op == Oloadsh))) {
+			/* Define the result at the load. Its existing uses (including
+			 * phi edges) need no edits, even after narrow-use rewrites. */
+			if (sd->op >= Oloadsw)
+				sd->op = d->op == Oextsw ? Oloadsw : Oloaduw;
+			sd->cls = Kl;
+			sd->to = d->to;
+			tm->def = sd;
+			tm->bid = src->bid;
+			tm->width = Wsb + sd->op - Oloadsb;
+			src->def = 0;
+			src->ndef = src->nuse = 0;
+			*d = (Ins){.op = Onop};
+		}
+	}
 }

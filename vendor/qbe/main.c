@@ -788,6 +788,7 @@ static void
 func(Fn *fn)
 {
 	uint n;
+	int has_ext32 = 0;
 
 	if (dbg)
 		fprintf(stderr, "**** Function %s ****", fn->name);
@@ -846,18 +847,15 @@ func(Fn *fn)
 		if (qbe_check || !objmode)
 			ssacheck(fn);
 	}
-	{
-		int has_ext32 = 0;
-		if (bitopt(fn, &has_ext32)) {
+	if (bitopt(fn, &has_ext32)) {
+		filluse(fn);
+		if (qbe_check || !objmode)
+			ssacheck(fn);
+	}
+	if (has_ext32 && narrow_ext32_uses(fn)) {
+		if (qbe_check || !objmode) {
 			filluse(fn);
-			if (qbe_check || !objmode)
-				ssacheck(fn);
-		}
-		if (has_ext32 && narrow_ext32_uses(fn)) {
-			if (qbe_check || !objmode) {
-				filluse(fn);
-				ssacheck(fn);
-			}
+			ssacheck(fn);
 		}
 	}
 	if (fuse_rotate(fn))
@@ -872,6 +870,8 @@ func(Fn *fn)
 	simpl(fn);
 	fillcfg(fn);
 	filluse(fn);
+	if (has_ext32)
+		widen_load_ext32(fn);
 	T.isel(fn);
 	fillcfg(fn);
 	if (fillloop(fn)) {
