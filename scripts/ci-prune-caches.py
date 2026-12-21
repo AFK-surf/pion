@@ -174,22 +174,65 @@ def inventory():
     return pages(api("actions/caches?per_page=100&sort=created_at&direction=desc"), "actions_caches")
 
 
-def idle(head):
+def list_runs(state):
+    # The status index and count can briefly disagree during a transition.
+    for attempt in range(2):
+        if attempt:
+            time.sleep(2)
+        data = api("actions/runs?per_page=100&status=" + state)
+        require(isinstance(data, list) and data, "invalid run listing")
+        if len(data) > 1:
+            continue
+        total, rows = data[0]["total_count"], data[0]["workflow_runs"]
+        require(type(total) is int and total >= 0 and isinstance(rows, list), "invalid run page")
+        if total > 100 or total != len(rows):
+            continue
+        runs = pages(data, "workflow_runs")
+        if all(run["status"] == state for run in runs.values()):
+            return runs
+    print("Deferred: inconsistent or oversized run listing", state)
+    return None
+
+
+def queued_time(value):
+    require(isinstance(value, str) and
+            re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?Z", value),
+            "invalid queued run timestamp")
+    return timestamp(value)
+
+
+def idle(head, now=None):
+    cutoff = (now or dt.datetime.now(dt.timezone.utc)) - dt.timedelta(hours=24)
     busy = False
     for state in ("queued", "in_progress"):
-        runs = pages(api("actions/runs?per_page=100&status=" + state), "workflow_runs")
+        runs = list_runs(state)
+        if runs is None:
+            return False
         for ident, run in runs.items():
-            require(run["status"] == state, "run changed during listing")
+            if state == "queued":
+                created = queued_time(run.get("created_at"))
+                updated = queued_time(run.get("updated_at"))
+                if max(created, updated) < cutoff:
+                    print("ignored stale queued run", ident)
+                    continue
             if str(ident) != os.getenv("GITHUB_RUN_ID"):
                 busy = True
-    verify_head(head)
-    return not busy
+    if busy:
+        print("Deferred: another run is active")
+    return verify_head(head) and not busy
 
 
 def verify_head(head):
     branch = api("git/ref/heads/main")
-    require(len(branch) == 1 and branch[0]["ref"] == MAIN
-            and branch[0]["object"]["sha"] == head, "main moved")
+    require(isinstance(branch, list) and len(branch) == 1 and isinstance(branch[0], dict)
+            and branch[0].get("ref") == MAIN and isinstance(branch[0].get("object"), dict),
+            "invalid main ref")
+    sha = branch[0]["object"].get("sha")
+    require(isinstance(sha, str) and re.fullmatch(r"[0-9a-f]{40}", sha), "invalid main SHA")
+    if sha != head:
+        print("Deferred: main moved")
+        return False
+    return True
 
 
 def execute(args, head, producers, now):
@@ -210,23 +253,20 @@ def execute(args, head, producers, now):
         print(name, len(ids), "bytes", sum(rows[i]["size_in_bytes"] for i in ids))
     if not args.apply or not batch:
         return
-    if not idle(head):
-        print("Deferred: another run is active")
+    if not idle(head, now):
         return
     # Re-plan the entire bounded batch before the first irreversible request.
     fresh = inventory()
     eligible, _ = plan(fresh, producers, cutoff)
     selected = [i for i in batch if i in eligible and fresh[i] == rows[i]]
-    if not idle(head):
-        print("Deferred: another run started")
+    if not idle(head, now):
         return
     deleted = set()
     for index, ident in enumerate(selected):
         if time.time() >= stop:
             print("Deferred remaining IDs to leave time for verification")
             break
-        if index and index % 5 == 0 and not idle(head):
-            print("Deferred remaining IDs: another run started")
+        if index and index % 5 == 0 and not idle(head, now):
             break
         # Later IDs may have been accessed while earlier DELETEs ran.
         query = urlencode(dict(ref=MAIN, key=rows[ident]["key"], per_page=100))
@@ -234,7 +274,8 @@ def execute(args, head, producers, now):
         if current.get(ident) != rows[ident]:
             print("skipped changed ID", ident)
             continue
-        verify_head(head)
+        if not verify_head(head):
+            break
         if time.time() >= stop:
             print("Deferred remaining IDs to leave time for verification")
             break
@@ -262,9 +303,10 @@ def main(argv=None):
                 and os.getenv("GITHUB_REF") == MAIN and os.getenv("GITHUB_SHA") == head
                 and os.getenv("GITHUB_EVENT_NAME") in ("schedule", "workflow_dispatch"),
                 "apply requires a live main maintenance run")
-    if not args.snapshot_json and not args.apply and not idle(head):
-        print("Preview only: an active run would defer deletion")
-    execute(args, head, production_keys(), dt.datetime.now(dt.timezone.utc))
+    now = dt.datetime.now(dt.timezone.utc)
+    if not args.snapshot_json and not args.apply and not idle(head, now):
+        print("Preview only: deletion would be deferred")
+    execute(args, head, production_keys(), now)
 
 
 if __name__ == "__main__":

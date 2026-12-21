@@ -36,6 +36,7 @@ class Fake:
         self.rows = rows
         self.deleted = []
         self.runs = []
+        self.queued_pages = []
         self.head = HEAD
         self.reads = 0
         self.update = lambda: None
@@ -54,6 +55,8 @@ class Fake:
             return [dict(ref=p.MAIN, object=dict(sha=self.head))]
         else:
             assert path.startswith("actions/runs?")
+            if path.endswith("=queued") and self.queued_pages:
+                return self.queued_pages.pop(0)
             return listing([r for r in self.runs if path.endswith("=" + r["status"])], "workflow_runs")
 
 
@@ -135,13 +138,12 @@ class Protection(unittest.TestCase):
     def test_busy_or_changed_head(self):
         with patch.dict(p.os.environ, GITHUB_RUN_ID="12"):
             for state in ("queued", "in_progress"):
-                self.fake.runs = [dict(id=13, status=state)]
+                self.fake.runs = [dict(id=13, status=state, created_at=OLD, updated_at="2026-12-21T04:00:00Z")]
                 self.execute()
                 self.assertFalse(self.fake.deleted)
             self.fake.runs = [dict(id=12, status="in_progress")]
             self.fake.head = "2" * 40
-            with self.assertRaises(ValueError):
-                self.execute()
+            self.execute()
             self.assertFalse(self.fake.deleted)
             self.fake.head = HEAD
             self.execute()
@@ -152,9 +154,76 @@ class Protection(unittest.TestCase):
             if self.fake.reads == 3:
                 self.fake.head = "3" * 40
         self.fake.update = move
-        with self.assertRaises(ValueError):
-            self.execute()
+        self.execute()
         self.assertFalse(self.fake.deleted)
+
+    def test_move_mid_batch(self):
+        for i in (8, 9):
+            self.rows[i] = entry(i, LEGACY + f"{i:064x}")
+
+        def move():
+            if self.fake.deleted:
+                self.fake.head = "a" * 40
+        self.fake.update = move
+        self.execute()
+        self.assertEqual(self.fake.deleted, [7])
+
+    def test_invalid_ref(self):
+        valid = dict(ref=p.MAIN, object=dict(sha=HEAD))
+        for bad in (None, [], [valid, valid], [None], [{}], [dict(valid, ref="other")],
+                    [dict(valid, object=None)], [dict(valid, object={})]):
+            with patch.object(p, "api", return_value=bad), self.assertRaises(ValueError):
+                p.verify_head(HEAD)
+        for sha in (None, 42, "a" * 39, "A" * 40, "z" * 40, "0" * 41):
+            self.fake.head = sha
+            with self.assertRaises(ValueError):
+                self.execute()
+        self.assertFalse(self.fake.deleted)
+
+    def test_retry_run_count(self):
+        self.fake.queued_pages = [[dict(total_count=1, workflow_runs=[])]]
+        with patch.object(p.time, "sleep") as sleep:
+            self.execute()
+            sleep.assert_called_once_with(2)
+        self.assertEqual(self.fake.deleted, [7])
+
+    def test_unstable_or_large_run_listing(self):
+        for response in ([dict(total_count=1, workflow_runs=[])],
+                         listing([dict(id=13, status="in_progress")], "workflow_runs"),
+                         [dict(total_count=101, workflow_runs=[])],
+                         listing([dict(id=i, status="queued", created_at=OLD, updated_at=OLD)
+                                  for i in range(1, 102)], "workflow_runs")):
+            self.fake.queued_pages = [response, response]
+            with patch.object(p.time, "sleep") as sleep:
+                self.execute()
+                sleep.assert_called_once_with(2)
+            self.assertFalse(self.fake.queued_pages)
+            self.assertFalse(self.fake.deleted)
+
+    def test_stale_queue(self):
+        self.fake.runs = [dict(id=13, status="queued", created_at=OLD, updated_at="2026-12-20T04:07:59Z")]
+        self.execute()
+        self.assertEqual(self.fake.deleted, [7])
+
+    def test_active_runs(self):
+        boundary = "2026-12-20T04:08:00Z"
+        recent = "2026-12-21T04:00:00Z"
+        with patch.dict(p.os.environ, GITHUB_RUN_ID="12"):
+            for state, created, updated in (("in_progress", OLD, OLD), ("queued", OLD, boundary),
+                                            ("queued", recent, OLD), ("queued", OLD, recent)):
+                self.fake.runs = [dict(id=13, status=state, created_at=created, updated_at=updated)]
+                self.execute()
+                self.assertFalse(self.fake.deleted)
+
+    def test_invalid_queue_time(self):
+        for field in ("created_at", "updated_at"):
+            for bad in (None, "badZ", "2026-12-01Z", "2026-12-01T00:00:00"):
+                run = dict(id=13, status="queued", created_at=OLD, updated_at=OLD)
+                run[field] = bad
+                self.fake.runs = [run]
+                with self.assertRaises(ValueError):
+                    self.execute()
+                self.assertFalse(self.fake.deleted)
 
     def test_offline(self):
         with patch.object(p, "api", side_effect=AssertionError), contextlib.redirect_stdout(io.StringIO()):
