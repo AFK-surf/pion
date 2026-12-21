@@ -23,6 +23,17 @@ fn sig_wake_ret_waiters(
 
 ///|
 fn compute_const_init_plan_from_sigs_full(file_sigs : Array[String]) -> ConstInitPlan {
+  let eager = SIG_DEMAND_FORCE_FULL.load() != 0
+  let plan = sig_plan_return_hubs(file_sigs, eager)
+  if !eager && SIG_DEMAND_VERIFY.load() != 0 &&
+    !sig_const_init_plans_equal(plan, sig_plan_return_hubs(file_sigs, true)) {
+    panic("PION_SIG_VERIFY_DEMAND mismatch in return hub activation")
+  }
+  plan
+}
+
+///|
+fn sig_plan_return_hubs(file_sigs : Array[String], all_returns : Bool) -> ConstInitPlan {
   let mut lci = 0
   while lci < file_sigs.length() {
     if starts_with_str(file_sigs[lci], "#sig-lite\n") {
@@ -1661,13 +1672,35 @@ fn compute_const_init_plan_from_sigs_full(file_sigs : Array[String]) -> ConstIni
   let seen_slot_calls : Map[String, Bool] = Map([])
   let mut max_ret_depth = 8
   let ret_fn_idxs : Array[Int] = []
+  let ret_activated : Map[Int, Bool] = Map([])
+  let mut ret_cf_cur = 0
+  let activate_ret_idx = fn(idx : Int) -> Unit {
+    if !ret_activated.contains(idx) && starts_with_str(fn_keys[idx], "$ret:") {
+      ret_activated.set(idx, true)
+      ret_fn_idxs.push(idx)
+    }
+  }
   let fwd_edge_fns : Array[Int] = []
   let mut rdi0 = 0
   while rdi0 < fn_keys.length() {
     let rk0 = fn_keys[rdi0]
     let rd = sig_count_ret_prefix(rk0)
     if rd > 0 {
-      ret_fn_idxs.push(rdi0)
+      let mut eager = all_returns || rd >= 2 || starts_with_str(rk0, "$ret:$retp:") || starts_with_str(rk0, "$ret:$param:")
+      if !eager {
+        let cs0 = fn_calls[rdi0]
+        let mut ci0 = 0
+        while ci0 < cs0.length() {
+          if starts_with_str(cs0[ci0], "$ret") {
+            eager = true
+            break
+          }
+          ci0 = ci0 + 1
+        }
+      }
+      if eager {
+        activate_ret_idx(rdi0)
+      }
     }
     if rd + 2 > max_ret_depth {
       max_ret_depth = rd + 2
@@ -1926,6 +1959,9 @@ fn compute_const_init_plan_from_sigs_full(file_sigs : Array[String]) -> ConstIni
       }
       match fn_key_idx.get(cur) {
         Some(cidx) => {
+          if starts_with_str(cur, "$ret:") {
+            activate_ret_idx(cidx)
+          }
           if !od_hub_c_found.contains(hidx) {
             od_hub_c_found.set(hidx, true)
             if push_fn_call_u(hidx, cur) {
@@ -1985,6 +2021,7 @@ fn compute_const_init_plan_from_sigs_full(file_sigs : Array[String]) -> ConstIni
       let rkey = "$ret:" + cur
       match fn_key_idx.get(rkey) {
         Some(ridx) => {
+          activate_ret_idx(ridx)
           if !od_hub_r_found.contains(hidx) {
             od_hub_r_found.set(hidx, true)
             if push_fn_call_u(hidx, rkey) {
@@ -2338,7 +2375,7 @@ fn compute_const_init_plan_from_sigs_full(file_sigs : Array[String]) -> ConstIni
                     fn_fwd_edges.push([])
                     n_fns = fn_keys.length()
                     if starts_with_str(rt, "$ret:") {
-                      ret_fn_idxs.push(idx)
+                      activate_ret_idx(idx)
                     }
                     ad_graph_changed = true
                     outer_mw_changed = true
@@ -2360,6 +2397,10 @@ fn compute_const_init_plan_from_sigs_full(file_sigs : Array[String]) -> ConstIni
                 fn_any_ret_depth,
               ) {
                 let tr_root = eff_targets[cbi]
+                match fn_key_idx.get("$ret:" + tr_root) {
+                  Some(ri) => activate_ret_idx(ri)
+                  None => ()
+                }
                 let already_marked = match tr_marked_called.get(tr_root) {
                   Some(g) => g == ret_graph_gen
                   None => false
@@ -2993,7 +3034,7 @@ fn compute_const_init_plan_from_sigs_full(file_sigs : Array[String]) -> ConstIni
               fn_fwd_edges.push([])
               n_fns = fn_keys.length()
               if starts_with_str(r_target, "$ret:") {
-                ret_fn_idxs.push(idx)
+                activate_ret_idx(idx)
               }
               li3_graph_changed = true
               outer_mw_changed = true
@@ -3100,6 +3141,10 @@ fn compute_const_init_plan_from_sigs_full(file_sigs : Array[String]) -> ConstIni
           let bts = act_ts_bts[g2]
           let mut bi = act_ts_any_cur[g2]
           while bi < bts.length() {
+            match fn_key_idx.get("$ret:" + bts[bi]) {
+              Some(ri) => activate_ret_idx(ri)
+              None => ()
+            }
             if sig_mark_transitive_ret_targets_called(
               bts[bi], fn_keys, fn_key_idx, method_name_to_idxs, fn_calls,
               fn_aliases, act_s3_visited, called_fn_flag, called_fn_list,
@@ -3112,6 +3157,11 @@ fn compute_const_init_plan_from_sigs_full(file_sigs : Array[String]) -> ConstIni
           agi = agi + 1
         }
       }
+    }
+    // Demand-activate `$ret:` nodes once reachable from constant initialization.
+    while ret_cf_cur < called_fn_list.length() {
+      activate_ret_idx(called_fn_list[ret_cf_cur])
+      ret_cf_cur = ret_cf_cur + 1
     }
     // Other passes can append calls to registered inner/od-hub watched nodes.
     while retex_grown_cur < grown_fns.length() {
@@ -3168,9 +3218,9 @@ fn compute_const_init_plan_from_sigs_full(file_sigs : Array[String]) -> ConstIni
                   fn_called_params.push(Map([]))
                   fn_fwd_edges.push([])
                   n_fns = fn_keys.length()
-                  ret_fn_idxs.push(idx)
                   phase_a_changed = true
                 }
+                match fn_key_idx.get(nxt) { Some(nidx) => activate_ret_idx(nidx); None => () }
                 if push_fn_call_u(rxi, nxt) {
                   fn_unknown_callp.set(rk, true)
                   rwl_cb_gen = rwl_cb_gen + 1
@@ -3203,12 +3253,12 @@ fn compute_const_init_plan_from_sigs_full(file_sigs : Array[String]) -> ConstIni
               fn_called_params.push(Map([]))
               fn_fwd_edges.push([])
               n_fns = fn_keys.length()
-              ret_fn_idxs.push(idx)
               phase_a_changed = true
               outer_mw_changed = true
             }
             match fn_key_idx.get(inner) {
               Some(iidx) => {
+                activate_ret_idx(iidx)
                 ret_inner_of_rxi.set(rxi, iidx)
                 match ret_by_inner.get(iidx) {
                   Some(ws) => ws.push(rxi)
@@ -3255,9 +3305,9 @@ fn compute_const_init_plan_from_sigs_full(file_sigs : Array[String]) -> ConstIni
                         fn_called_params.push(Map([]))
                         fn_fwd_edges.push([])
                         n_fns = fn_keys.length()
-                        ret_fn_idxs.push(idx)
                         phase_a_changed = true
                       }
+                      match fn_key_idx.get(nxt) { Some(nidx) => activate_ret_idx(nidx); None => () }
                       if push_fn_call_u(rxi, nxt) {
                         fn_unknown_callp.set(rk, true)
                         rwl_cb_gen = rwl_cb_gen + 1
@@ -3288,15 +3338,19 @@ fn compute_const_init_plan_from_sigs_full(file_sigs : Array[String]) -> ConstIni
                 let mut mi = 0
                 while mi < midxs.length() {
                   let nxt = "$ret:" + fn_keys[midxs[mi]]
-                  if fn_key_idx.contains(nxt) {
-                    if push_fn_call_u(rxi, nxt) {
-                      fn_unknown_callp.set(rk, true)
-                      rwl_cb_gen = rwl_cb_gen + 1
-                      sig_wake_ret_waiters(rxi, fn_calls, ret_by_inner, ret_inner_last_len, ret_dirty_wl, ret_in_dirty)
-                      wake_od_hubs(rxi)
-                      phase_a_changed = true
-                      outer_mw_changed = true
+                  match fn_key_idx.get(nxt) {
+                    Some(nidx) => {
+                      activate_ret_idx(nidx)
+                      if push_fn_call_u(rxi, nxt) {
+                        fn_unknown_callp.set(rk, true)
+                        rwl_cb_gen = rwl_cb_gen + 1
+                        sig_wake_ret_waiters(rxi, fn_calls, ret_by_inner, ret_inner_last_len, ret_dirty_wl, ret_in_dirty)
+                        wake_od_hubs(rxi)
+                        phase_a_changed = true
+                        outer_mw_changed = true
+                      }
                     }
+                    None => ()
                   }
                   mi = mi + 1
                 }
@@ -3314,6 +3368,9 @@ fn compute_const_init_plan_from_sigs_full(file_sigs : Array[String]) -> ConstIni
         ret_graph_gen = ret_graph_gen + 1
         rwl_cb_gen = rwl_cb_gen + 1
         outer_mw_changed = true
+        ret_outer = true
+      }
+      if ret_reg_cursor < ret_fn_idxs.length() {
         ret_outer = true
       }
     }

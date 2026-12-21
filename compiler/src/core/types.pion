@@ -563,6 +563,7 @@ pub struct EnvScopes {
   prev : Array[Int]
   marks : Array[Int]
   mut peak : Int
+  mut mut_let_cnt : Int
 }
 
 ///|
@@ -738,6 +739,34 @@ struct QtUndoEntry {
 }
 
 ///|
+///|
+/// Pure, order-independent per-declaring-package emit analysis caches.
+/// Safe to share across slices and downstream packages (Contract A invariant).
+pub struct EmitPkgCache {
+  /// Valid/result bit pairs for option, containers (with/without reads),
+  /// array layout, equality (also validates arithmetic at bit 11), and map usage.
+  fn_mono_flags : Map[String, Int]
+  canon_unsafe : Map[String, Bool]
+  canon_key_tps : Map[String, Map[String, Bool]]
+  canon_sites : Map[String, Option[Array[QbeCanonSite]]]
+  inline_cand : Map[String, Option[PirInlineCand]]
+  noescape_mask : Map[String, Int64]
+  no_arr_mut : Map[String, Bool]
+}
+
+///|
+fn emit_pkg_cache_new() -> EmitPkgCache {
+  EmitPkgCache::{
+    fn_mono_flags: Map([]),
+    canon_unsafe: Map([]),
+    canon_key_tps: Map([]),
+    canon_sites: Map([]),
+    inline_cand: Map([]),
+    noescape_mask: Map([]),
+    no_arr_mut: Map([]),
+  }
+}
+
 pub struct TypeChecker {
   /// Accepted compile-time builtin calls (`embed.pion`), resolved by the driver.
   embed_reqs : Array[EmbedReq]
@@ -770,6 +799,7 @@ pub struct TypeChecker {
   impls_by_target : Map[String, Array[String]]
   /// Deterministic complexity counters (read only when PION_SCALE_METRICS_OUT is set).
   mut scale_impl_steps : Int64
+  emit_cache : EmitPkgCache
   /// `span_key` of the integer literal written right after a `-` (`-2147483648`)
   /// being checked: its range is that of the negative value.
   mut neg_lit_key : String
@@ -1070,7 +1100,7 @@ fn str_arr_contains(arr : Array[String], target : String) -> Bool {
 
 ///|
 fn env_scopes_new() -> EnvScopes {
-  EnvScopes::{ vars: Map([]), binds: [], prev: [], marks: [0], peak: 0 }
+  EnvScopes::{ vars: Map([]), binds: [], prev: [], marks: [0], peak: 0, mut_let_cnt: 0 }
 }
 
 ///|
@@ -1178,6 +1208,7 @@ fn env_release(tc : TypeChecker, env : Env) -> Unit {
     }
     sc.marks.truncate(1)
     sc.peak = 0
+    sc.mut_let_cnt = 0
     tc.env_scope_pool.push(sc)
   }
   while env.moved_shadow_stack.length() > 0 {
@@ -1292,10 +1323,19 @@ fn env_scopes_bind_top(sc : EnvScopes, name : String, b : VarBinding) -> Bool {
     Some(s) => s
     None => -1
   }
+  let new_m = b.is_mut && b.decl_span.line > 0
   // Slots at or past the innermost mark belong to the innermost scope.
   if prev >= sc.marks[sc.marks.length() - 1] {
+    let old = sc.binds[prev]
+    let old_m = old.is_mut && old.decl_span.line > 0
+    if old_m != new_m {
+      sc.mut_let_cnt = sc.mut_let_cnt + (if new_m { 1 } else { -1 })
+    }
     sc.binds[prev] = b
     return true
+  }
+  if new_m {
+    sc.mut_let_cnt = sc.mut_let_cnt + 1
   }
   sc.vars.set(name, sc.binds.length())
   sc.binds.push(b)
@@ -1317,7 +1357,11 @@ fn env_pop(env : Env) -> Unit {
           let clear_moved = env.moved.length() > 0
           let mut i = n - 1
           while i >= m {
-            let name = sc.binds[i].name
+            let bi = sc.binds[i]
+            if bi.is_mut && bi.decl_span.line > 0 {
+              sc.mut_let_cnt = sc.mut_let_cnt - 1
+            }
+            let name = bi.name
             if clear_moved {
               env.moved.remove(name)
             }
@@ -3938,6 +3982,32 @@ pub fn tc_expr_ty_get(tc : TypeChecker, sp : Span) -> Option[Ty] {
   }
   let base = span_idx_lookup_base(tc.span_idx, sp)
   if base < 0L { None } else { tc.expr_tys.get(base) }
+}
+
+///|
+pub fn tc_expr_ty_or_lit(tc : TypeChecker, e : Expr) -> Option[Ty] {
+  match e {
+    EBool(_, _) => Some(TBool)
+    EByte(_, _) => Some(TByte)
+    EChar(_, _) => Some(TChar)
+    EString(_, _) => Some(TString)
+    EUnit(_) => Some(TUnit)
+    EFloat(_, _) => Some(TFloat)
+    EInt64(_, _) => Some(TInt64)
+    EUInt(_, _) => Some(TUInt)
+    EUInt64(_, _) => Some(TUInt64)
+    EInt(_, sp) =>
+      match tc_expr_ty_get(tc, sp) {
+        Some(t) => Some(t)
+        None => Some(TInt)
+      }
+    EDouble(_, sp) =>
+      match tc_expr_ty_get(tc, sp) {
+        Some(t) => Some(t)
+        None => Some(TDouble)
+      }
+    _ => tc_expr_ty_get(tc, expr_span(e))
+  }
 }
 
 ///|

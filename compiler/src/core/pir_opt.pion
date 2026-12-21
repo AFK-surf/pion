@@ -881,6 +881,12 @@ fn pir_get_inline_cand_in(
   if norm_active.contains(key) { return None }
   let is_gen = targs.length() > 0
   if (is_gen || starts_with_str(key, "implfn:")) && !ctx.g.release { return None }
+  if !is_gen && !ctx.g.unit_mode && !ctx.g.in_verify {
+    match ctx.lg.pir_inline_cand_cache.get(key) {
+      Some(cached) => return cached
+      None => ()
+    }
+  }
   match pir_lookup_citem_fn(ctx.g, ctx.lg, key) {
     Some((cpkg, item, ctc, cfi)) => {
       if !pir_same_file_allowed(ctx.g, cpkg, item) { return None }
@@ -889,7 +895,7 @@ fn pir_get_inline_cand_in(
       // The shared positive and negative caches outlive a mono request.
       let is_xpkg = cpkg != ctx.g.tc.pkg_name
       if is_gen && is_xpkg && !cfd.is_pub && cpkg != ctx.g.mono_pkg { return None }
-      let mut cache_key = key
+      let mut cache_key = if ctx.g.in_verify { "V|" + key } else { key }
       let no_key = if is_gen { key + "@M:NO" } else { "" }
       let qual_subst : Map[String, Ty] = Map([])
       if is_gen {
@@ -922,6 +928,22 @@ fn pir_get_inline_cand_in(
           return cached
         }
         None => ()
+      }
+      let ec_inl_key = if !is_gen && !ctx.g.unit_mode {
+        (if ctx.g.release { "R" } else { "D" }) +
+        (if ctx.g.target_wasm { "W" } else { "N" }) +
+        (if ctx.g.in_verify { "V" } else { "P" }) +
+        (if is_xpkg { "X|" } else { "S|" }) + key
+      } else { "" }
+      if ec_inl_key != "" {
+        match ctc.emit_cache.inline_cand.get(ec_inl_key) {
+          Some(cached) => {
+            ctx.lg.pir_inline_cand_cache.set(cache_key, cached)
+            if is_xpkg { ctc.scale_xpkg_scan_steps = ctc.scale_xpkg_scan_steps + 1L }
+            return cached
+          }
+          None => ()
+        }
       }
       if PIR_INLINE_CAND_EVALS_ON.load() != 0 { let _ = PIR_INLINE_CAND_EVALS.fetch_add(1) }
       if is_xpkg { ctc.scale_xpkg_scan_steps = ctc.scale_xpkg_scan_steps + 1L + cfd.body.length().to_int64() }
@@ -1026,6 +1048,7 @@ fn pir_get_inline_cand_in(
         }
       }
       ctx.lg.pir_inline_cand_cache.set(cache_key, res)
+      if ec_inl_key != "" { ctc.emit_cache.inline_cand.set(ec_inl_key, res) }
       res
     }
     None => None
@@ -2065,16 +2088,23 @@ fn pir_fn_no_arr_mut_vis(g : QbeGen, lg : LG, key : String, req_kind : Int, mut_
   // point): every body on the cycle is scanned in full, and the first violation fails the whole query.
   while vi < vis.length() { if vis[vi] == ckey { st[0] = st[0] | 1; return true }; vi = vi + 1 }
   match g.no_arr_mut_cache.get(ckey) { Some(v) => return v; None => () }
+  let use_ec_nam = !g.unit_mode && !g.in_verify && g.release
+  if use_ec_nam {
+    match g.tc.emit_cache.no_arr_mut.get(ckey) {
+      Some(v) => { g.no_arr_mut_cache.set(ckey, v); return v }
+      None => ()
+    }
+  }
   if g.no_arr_mut_tent.contains(ckey) { st[0] = st[0] | 1; return true }
   match pir_lookup_citem_fn(g, lg, key) {
     Some((cpkg, item, ctc, cfi)) => {
       let cfd = cfi.decl
       if cfd.type_params.length() != 0 || cfd.type_bounds.length() != 0 || cfd.is_verify != g.in_verify {
-        g.no_arr_mut_cache.set(ckey, false); return false
+        g.no_arr_mut_cache.set(ckey, false); if use_ec_nam { g.tc.emit_cache.no_arr_mut.set(ckey, false) }; return false
       }
       if cpkg != g.tc.pkg_name {
         let ok = sig_feff_xpkg_borrow_safe(ctc, item, req_kind, mut_field)
-        g.no_arr_mut_cache.set(ckey, ok); return ok
+        g.no_arr_mut_cache.set(ckey, ok); if use_ec_nam { g.tc.emit_cache.no_arr_mut.set(ckey, ok) }; return ok
       }
       if !pir_same_file_allowed(g, cpkg, item) {
         if !unit_typed_feff_borrow_safe_vis(g.unit_typed_fn_effects, g.tc, g.no_arr_mut_cache, item, req_kind, mut_field, vis, st) {
@@ -2082,7 +2112,7 @@ fn pir_fn_no_arr_mut_vis(g : QbeGen, lg : LG, key : String, req_kind : Int, mut_
         }
         return sig_feff_borrow_safe_vis(g.unit_fn_effects, g.tc, g.no_arr_mut_cache, item, req_kind, mut_field, vis, st)
       }
-      if cfd.body.length() > 64 || !tc_pir_checked_fn_contains(ctc, cfd.span) { g.no_arr_mut_cache.set(ckey, false); return false }
+      if cfd.body.length() > 64 || !tc_pir_checked_fn_contains(ctc, cfd.span) { g.no_arr_mut_cache.set(ckey, false); if use_ec_nam { g.tc.emit_cache.no_arr_mut.set(ckey, false) }; return false }
       match pir_lower_fn_cached(lg, ctc, cfd, cfi, key) {
         Some(clfn) => {
           let had_cyc = st[0]; let saved_b = st[1]; let saved_d = st[2]
@@ -2098,9 +2128,15 @@ fn pir_fn_no_arr_mut_vis(g : QbeGen, lg : LG, key : String, req_kind : Int, mut_
             g.no_arr_mut_tent.push(ckey)
           } else if ok || ((sub_cyc & 2) == 0 && (sub_cyc == 0 || vis.length() == 0)) {
             g.no_arr_mut_cache.set(ckey, ok)
+            if use_ec_nam { g.tc.emit_cache.no_arr_mut.set(ckey, ok) }
           }
           if vis.length() == 0 {
-            if ok { for k in g.no_arr_mut_tent { g.no_arr_mut_cache.set(k, true) } }
+            if ok {
+              for k in g.no_arr_mut_tent {
+                g.no_arr_mut_cache.set(k, true)
+                if use_ec_nam { g.tc.emit_cache.no_arr_mut.set(k, true) }
+              }
+            }
             g.no_arr_mut_tent.clear()
           }
           st[0] = had_cyc | sub_cyc; st[1] = saved_b; st[2] = saved_d

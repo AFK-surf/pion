@@ -9374,6 +9374,75 @@ fn check_expr(
   expr : Expr,
   expected : Option[Ty],
 ) -> Ty {
+  if env.track_unique || tc.record_types {
+    return check_expr_slow(tc, env, expr, expected)
+  }
+  if !(expected is Some(TDynTrait(_))) && !tc.record_analyze && !env.in_verify {
+    match expr {
+      EBool(_, _) => return TBool
+      EByte(_, _) => return TByte
+      EChar(_, _) => return TChar
+      EString(_, _) => return TString
+      EUnit(_) => return TUnit
+      EFloat(_, _) => return TFloat
+      EDouble(_, _) =>
+        match expected {
+          Some(TFloat) => ()
+          _ => return TDouble
+        }
+      EInt(raw, lsp) =>
+        match expected {
+          Some(TUInt) | Some(TUInt64) | Some(TInt8) => ()
+          _ => {
+            tc_check_int_literal(tc, raw, TInt, lsp)
+            return TInt
+          }
+        }
+      EInt64(raw, lsp) => {
+        tc_check_int_literal(tc, raw, TInt64, lsp)
+        return TInt64
+      }
+      EUInt(raw, lsp) => {
+        tc_check_int_literal(tc, raw, TUInt, lsp)
+        return TUInt
+      }
+      EUInt64(raw, lsp) => {
+        tc_check_int_literal(tc, raw, TUInt64, lsp)
+        return TUInt64
+      }
+      _ => ()
+    }
+  }
+  let ty0 = check_expr_inner(tc, env, expr, expected)
+  let ty = match expected {
+    Some(TDynTrait(_)) => check_expr_dyn_coerce(tc, env, expr, expected, ty0)
+    _ => ty0
+  }
+  if env.in_verify || tc.record_analyze || env.record_pir_tys {
+    let rec_ty = if tc.record_analyze { ty } else { ty0 }
+    let ek = span_idx_intern_base(tc.span_idx, expr_span(expr))
+    tc.expr_tys.set(ek, rec_ty)
+    match expr {
+      ECall(_, _, _) | EMethodCall(_, _, _, _) | EScope(_, _, _) | ESpawn(_, _, _) =>
+        tc_record_fallback_target_at(tc, env, expr, ek)
+      _ => ()
+    }
+    if tc.track_mg_non_send && !tc.record_analyze && ty is TDynTrait(_) {
+      tc_record_mg_non_send(tc, expr_span(expr))
+    }
+  } else if tc.track_mg_non_send && !is_send_ty_quick(tc, ty) {
+    tc_record_mg_non_send(tc, expr_span(expr))
+  }
+  ty
+}
+
+///|
+fn check_expr_slow(
+  tc : TypeChecker,
+  env : Env,
+  expr : Expr,
+  expected : Option[Ty],
+) -> Ty {
   let diag_before = if tc.record_types { tc.diagnostics.length() } else { 0 }
   if tc.record_types {
     match expr {
@@ -9708,14 +9777,17 @@ fn check_expr(
   }
   if env.in_verify || tc.record_analyze || env.record_pir_tys {
     let rec_ty = if tc.record_analyze { ty } else { ty0 }
-    tc.expr_tys.set(span_idx_intern_base(tc.span_idx, expr_span(expr)), rec_ty)
+    let ek = span_idx_intern_base(tc.span_idx, expr_span(expr))
+    tc.expr_tys.set(ek, rec_ty)
     match expr {
       ECall(_, _, _) | EMethodCall(_, _, _, _) | EScope(_, _, _) | ESpawn(_, _, _) =>
-        tc_record_fallback_target(tc, env, expr)
+        tc_record_fallback_target_at(tc, env, expr, ek)
       _ => ()
     }
-  }
-  if tc.track_mg_non_send && !is_send_ty_quick(tc, ty) {
+    if tc.track_mg_non_send && !tc.record_analyze && ty is TDynTrait(_) {
+      tc_record_mg_non_send(tc, expr_span(expr))
+    }
+  } else if tc.track_mg_non_send && !is_send_ty_quick(tc, ty) {
     tc_record_mg_non_send(tc, expr_span(expr))
   }
   if tc.record_types {
@@ -9835,10 +9907,9 @@ fn check_expr(
 ///|
 /// Inside `#verify` code, calls not resolved to a user function / method get
 /// a `builtin::...` / `closure::...` target.
-fn tc_record_fallback_target(tc : TypeChecker, env : Env, expr : Expr) -> Unit {
+fn tc_record_fallback_target_at(tc : TypeChecker, env : Env, expr : Expr, k : Int64) -> Unit {
   match expr {
-    ECall(callee, _, sp) => {
-      let k = span_idx_intern_base(tc.span_idx, sp)
+    ECall(callee, _, _) =>
       if !tc.call_targets.contains(k) {
         match callee {
           EIdent(n, _) =>
@@ -9850,24 +9921,21 @@ fn tc_record_fallback_target(tc : TypeChecker, env : Env, expr : Expr) -> Unit {
           _ => tc.call_targets.set(k, "closure::<expr>")
         }
       }
-    }
-    EMethodCall(obj, m, _, sp) => {
-      let k = span_idx_intern_base(tc.span_idx, sp)
+    EMethodCall(obj, m, _, _) =>
       if !tc.call_targets.contains(k) {
-        let base = match tc_expr_ty_get(tc, expr_span(obj)) {
+        let base = match tc_expr_ty_or_lit(tc, obj) {
           Some(t) => ty_base_name(t)
           None => "?"
         }
         tc.call_targets.set(k, "builtin::" + base + "::" + m)
       }
-    }
-    EScope(_, _, sp) =>
+    EScope(_, _, _) =>
       if tc.record_analyze {
-        tc.call_targets.set(span_idx_intern_base(tc.span_idx, sp), "builtin::scope")
+        tc.call_targets.set(k, "builtin::scope")
       }
-    ESpawn(_, _, sp) =>
+    ESpawn(_, _, _) =>
       if tc.record_analyze {
-        tc.call_targets.set(span_idx_intern_base(tc.span_idx, sp), "builtin::spawn")
+        tc.call_targets.set(k, "builtin::spawn")
       }
     _ => ()
   }

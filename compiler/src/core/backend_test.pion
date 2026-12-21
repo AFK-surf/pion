@@ -25099,3 +25099,57 @@ test "stub PIR reuse purity flags preserve fresh branches and early error return
   assert_eq(pur_fn_flags(cr.tc, "relay", 0), PUR_P)
   assert_eq(pure_mark_lines(cr.pkg, Some(cr.tc), Map([])), PURE_MARK + "fresh|PR\n" + PURE_MARK + "relay|P\n")
 }
+
+///|
+test "emit caches isolate declarations and reuse canonical classes across calls" {
+  let lib = check_source_files_with_imports("lib", ["lib.pion"], [
+    "pub fn pick[T](x : T) -> T { x }\npub fn wrap[T](x : T) -> T { pick(x) }",
+  ], [], true)
+  let src =
+    #|import "lib"
+    #|pub fn pick[T](x : T) -> Bool { x == x }
+    #|pub fn run(s : String) -> Bool { pick(lib::wrap(s)) }
+  let app = check_source_files_with_imports("app", ["app.pion"], [src], [imported_pkg_new("lib", lib.tc)], true)
+  assert_true(lib.diagnostics.length() == 0, check_result_to_json(lib.diagnostics))
+  assert_true(app.diagnostics.length() == 0, check_result_to_json(app.diagnostics))
+  let foreign = match lib.tc.fns.get("pick") { Some(f) => f; None => panic("lib") }
+  let local = match app.tc.fns.get("pick") { Some(f) => f; None => panic("app") }
+  let cold = emit_qbe_package_multi(app.pkg, app.tc, true, false, ["lib"]).ssa
+  for release in [false, true] {
+    let g = qbe_new(app.tc, release, false)
+    assert_eq(qbe_fn_body_has_eq(g, local, ""), true)
+    assert_eq(qbe_fn_body_has_eq(g, foreign, "lib"), false)
+    let subst : Map[String, Ty] = Map([])
+    subst.set("T", TString)
+    let first = qbe_mono_fn_sym_canon(g, "lib_pick", foreign, subst, "lib", [])
+    assert_eq(g.canon_class_memo.length(), 1)
+    assert_eq(qbe_mono_fn_sym_canon(g, "lib_pick", foreign, subst, "lib", []), first)
+  }
+  assert_true(cold.contains("run"), src)
+  assert_eq(emit_qbe_package_multi(app.pkg, app.tc, true, false, ["lib"]).ssa, cold)
+}
+
+///|
+test "closure dependency traversal only follows watched captures" {
+  let ft = TFn([], TUnit)
+  let call = fn(key : String, arg : LExpr) -> LStmt {
+    LSCall("", TUnit, CItem(key, [], []), [AVal(arg)], [], false, span_empty())
+  }
+  let nest = fn(name : String) -> LExpr {
+    let body = LBlock::{ stmts: [call("fn:inner", LVar(name, ft))], tail: None }
+    LClosure([], TUnit, [(name, ft)], body, span_empty(), ft)
+  }
+  let block = LBlock::{ stmts: [call("fn:skip", nest("y")), call("fn:take", nest("x"))], tail: None }
+  let watch : Map[String, Bool] = Map([])
+  watch.set("x", true)
+  let keys : Array[String] = []
+  let seen : Map[String, Bool] = Map([])
+  pir_collect_clo_dep_callees(block, watch, keys, seen)
+  pir_collect_clo_dep_callees(block, watch, keys, seen)
+  assert_eq(keys.join(","), "fn:take,fn:inner")
+  watch.clear()
+  watch.set("y", true)
+  keys.clear()
+  pir_collect_clo_dep_callees(block, watch, keys, Map([]))
+  assert_eq(keys.join(","), "fn:skip,fn:inner")
+}

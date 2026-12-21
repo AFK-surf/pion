@@ -209,11 +209,6 @@ pub struct QbeGen {
   mut mono_emitted : Int
   mut mono_pkg : String
   eq_modes : Map[String, Int]
-  generic_canon_unsafe : Map[String, Bool]
-  /// Type parameters a scanned generic needs concrete as a `Map` key (`qbe_generic_is_canon_unsafe`).
-  generic_canon_key_tps : Map[String, Map[String, Bool]]
-  /// Generic calls of each generic that depend on its type parameters (`qbe_canon_sites`).
-  canon_sites : Map[String, Option[Array[QbeCanonSite]]]
   /// Symbol, equality slots and call tree size of each instance, by concrete symbol (`qbe_mono_inst_sym_cost`).
   canon_sym_memo : Map[String, (String, Array[String], Int)]
   /// Instances whose classes are being computed, with their equality slots.
@@ -221,6 +216,9 @@ pub struct QbeGen {
   canon_busy_slots : Map[String, Array[String]]
   /// Roots whose computation aborted (`qbe_mono_inst_sym`): they keep their concrete symbols.
   canon_root_aborted : Map[String, Bool]
+  canon_class_memo : Map[String, (String, Int)]
+  mut canon_obs_concrete : Bool
+  pir_citem_nongen_cache : Map[String, Option[PirCalleeSpec]]
   /// Instances the current root may still reach (`qbe_canon_spend`), and whether
   /// it has aborted.
   mut canon_rem : Int
@@ -4119,14 +4117,28 @@ fn qbe_ensure_generic_eq_arith(g : QbeGen, finfo : FnInfo, mpkg : String) -> Str
 
 ///|
 fn qbe_fn_body_has_eq(g : QbeGen, finfo : FnInfo, mpkg : String) -> Bool {
-  let k = qbe_ensure_generic_eq_arith(g, finfo, mpkg)
-  g.generic_has_eq.get(k) == Some(true)
+  (qbe_eq_arith_flags(g, finfo, mpkg) & 512) != 0
 }
 
 ///|
 fn qbe_fn_body_has_arith(g : QbeGen, finfo : FnInfo, mpkg : String) -> Bool {
-  let k = qbe_ensure_generic_eq_arith(g, finfo, mpkg)
-  g.generic_has_arith.get(k) == Some(true)
+  (qbe_eq_arith_flags(g, finfo, mpkg) & 2048) != 0
+}
+
+///|
+fn qbe_eq_arith_flags(g : QbeGen, finfo : FnInfo, mpkg : String) -> Int {
+  let norm_pkg = qbe_norm_mono_pkg(g, mpkg)
+  let ctc = qbe_generic_tc_for_pkg(g, norm_pkg)
+  let k = qbe_generic_decl_key(g, finfo, norm_pkg)
+  let flags = ctc.emit_cache.fn_mono_flags.get(k).unwrap_or(0)
+  if (flags & 256) != 0 { return flags }
+  let rk = qbe_ensure_generic_eq_arith(g, finfo, mpkg)
+  let heq = g.generic_has_eq.get(rk) == Some(true)
+  let har = g.generic_has_arith.get(rk) == Some(true)
+  let cur = ctc.emit_cache.fn_mono_flags.get(k).unwrap_or(0)
+  let merged = cur | 256 | (if heq { 512 } else { 0 }) | (if har { 2048 } else { 0 })
+  ctc.emit_cache.fn_mono_flags.set(k, merged)
+  merged
 }
 
 ///|
@@ -5924,7 +5936,15 @@ fn qbe_fn_uses_option_depth(
 
 ///|
 fn qbe_fn_uses_option(g : QbeGen, finfo : FnInfo, mpkg : String) -> Bool {
-  qbe_fn_uses_option_depth(g, finfo, mpkg, 0)
+  let norm_pkg = qbe_norm_mono_pkg(g, mpkg)
+  let ctc = qbe_generic_tc_for_pkg(g, norm_pkg)
+  let k = qbe_generic_decl_key(g, finfo, norm_pkg)
+  let flags = ctc.emit_cache.fn_mono_flags.get(k).unwrap_or(0)
+  if (flags & 1) != 0 { return (flags & 2) != 0 }
+  let res = qbe_fn_uses_option_depth(g, finfo, mpkg, 0)
+  let cur = ctc.emit_cache.fn_mono_flags.get(k).unwrap_or(0)
+  ctc.emit_cache.fn_mono_flags.set(k, cur | 1 | (if res { 2 } else { 0 }))
+  res
 }
 
 ///|
@@ -6419,8 +6439,18 @@ fn qbe_fn_uses_sync_or_container(
   mpkg : String,
   include_read_arr : Bool,
 ) -> Bool {
+  let norm_pkg = qbe_norm_mono_pkg(g, mpkg)
+  let ctc = qbe_generic_tc_for_pkg(g, norm_pkg)
+  let k = qbe_generic_decl_key(g, finfo, norm_pkg)
+  let vbit = if include_read_arr { 4 } else { 16 }
+  let rbit = if include_read_arr { 8 } else { 32 }
+  let flags = ctc.emit_cache.fn_mono_flags.get(k).unwrap_or(0)
+  if (flags & vbit) != 0 { return (flags & rbit) != 0 }
   let visited : Map[String, Bool] = Map([])
-  qbe_fn_uses_sync_or_container_inner(g, finfo, mpkg, include_read_arr, 0, visited)
+  let res = qbe_fn_uses_sync_or_container_inner(g, finfo, mpkg, include_read_arr, 0, visited)
+  let cur = ctc.emit_cache.fn_mono_flags.get(k).unwrap_or(0)
+  ctc.emit_cache.fn_mono_flags.set(k, cur | vbit | (if res { rbit } else { 0 }))
+  res
 }
 
 ///|
@@ -6635,7 +6665,7 @@ fn qbe_stmts_have_array_layout(
         if !qbe_type_expr_has_array(g, ty) {
           0
         } else {
-          match tc_expr_ty_get(cur_tc, expr_span(init)) {
+          match tc_expr_ty_or_lit(cur_tc, init) {
             Some(t) if !qbe_ty_has_error(t) && !qbe_ty_has_tparam_array(g, t, Map([])) => 0
             _ => 1
           }
@@ -6645,7 +6675,7 @@ fn qbe_stmts_have_array_layout(
   }
   // Indexing or building an array depends on its immediate element layout.
   let fixed_layout = fn(x : Expr) -> Bool {
-    match tc_expr_ty_get(cur_tc, expr_span(x)) {
+    match tc_expr_ty_or_lit(cur_tc, x) {
       Some(t) =>
         match t {
           TArray(e) | TFixedArray(e) | TImmArray(e) => !qbe_array_elem_layout_depends_on_param(g, e)
@@ -6823,6 +6853,14 @@ fn qbe_fn_uses_array_layout_inner(
 
 ///|
 fn qbe_fn_uses_array_layout(g : QbeGen, finfo : FnInfo, mpkg : String) -> Bool {
+  let norm_pkg = qbe_norm_mono_pkg(g, mpkg)
+  let ctc = qbe_generic_tc_for_pkg(g, norm_pkg)
+  let k = qbe_generic_decl_key(g, finfo, norm_pkg)
+  let flags = ctc.emit_cache.fn_mono_flags.get(k).unwrap_or(0)
+  if (flags & 64) != 0 { return (flags & 128) != 0 }
   let visited : Map[String, Bool] = Map([])
-  qbe_fn_uses_array_layout_inner(g, finfo, mpkg, 0, visited)
+  let res = qbe_fn_uses_array_layout_inner(g, finfo, mpkg, 0, visited)
+  let cur = ctc.emit_cache.fn_mono_flags.get(k).unwrap_or(0)
+  ctc.emit_cache.fn_mono_flags.set(k, cur | 64 | (if res { 128 } else { 0 }))
+  res
 }

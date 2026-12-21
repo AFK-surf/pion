@@ -187,6 +187,7 @@ pub struct LFnDef {
   var_spans : Map[String, Span]
   /// Item keys this function calls (user functions, constants).
   callees : Array[String]
+  has_debug_assert : Bool
 }
 
 ///|
@@ -584,6 +585,7 @@ struct LB {
   callees : Array[String]
   mut ret_ty : Ty
   mut aborted : Bool
+  mut has_debug_assert : Bool
 }
 
 ///|
@@ -632,6 +634,7 @@ fn lb_new(g : LG, tc : TypeChecker, fn_name : String, type_params : Array[String
     callees: [],
     ret_ty: TUnit,
     aborted: false,
+    has_debug_assert: false,
   }
 }
 
@@ -658,7 +661,7 @@ fn lb_expr_ty(b : LB, e : Expr) -> Ty {
       match tc_let_infer_get(b.tc, esp, LI_TAG_FNVAL) { Some(t) => return lb_ty_of(b, t); None => () }
     _ => ()
   }
-  let base = match tc_expr_ty_get(b.tc, sp) { Some(t) => lb_ty_of(b, t); None => TError }
+  let base = match tc_expr_ty_or_lit(b.tc, e) { Some(t) => lb_ty_of(b, t); None => TError }
   if !ty_has_unresolved(base) { return base }
   match e {
     EArrayLit(_, asp) => match tc_let_infer_get(b.tc, asp, LI_TAG_ARR_ELEM) {
@@ -1312,7 +1315,7 @@ fn l_expr_writes_heap(tc : TypeChecker, e : Expr) -> Bool {
 /// aggregate whose elements may have one): anything but a builtin scalar or
 /// `String`, and an operand the checker has no type for.
 fn l_eq_may_call_user(tc : TypeChecker, x : Expr) -> Bool {
-  match tc_expr_ty_get(tc, expr_span(x)) {
+  match tc_expr_ty_or_lit(tc, x) {
     Some(TInt) | Some(TUInt) | Some(TInt64) | Some(TUInt64) | Some(TByte) | Some(TBool) | Some(TChar) |
     Some(TDouble) | Some(TFloat) | Some(TString) | Some(TUnit) => false
     _ => true
@@ -1907,6 +1910,7 @@ fn lb_lower_closure(b : LB, params : Array[Param], body : Array[Stmt], e : Expr,
     callees: b.callees,
     ret_ty: rty,
     aborted: false,
+    has_debug_assert: false,
   }
   ci = 0
   while ci < captures.length() {
@@ -1933,6 +1937,9 @@ fn lb_lower_closure(b : LB, params : Array[Param], body : Array[Stmt], e : Expr,
   if sub.aborted {
     b.aborted = true
     return l_unit()
+  }
+  if sub.has_debug_assert {
+    b.has_debug_assert = true
   }
   b.next_t = sub.next_t
   let cbody = lb_close(sub, tail)
@@ -3366,6 +3373,9 @@ fn lb_call(b : LB, e : Expr) -> LExpr {
           }
           return acc
         }
+        if n == "debug_assert" {
+          b.has_debug_assert = true
+        }
         let pir_user_callee = pir && lb_has_user_callee(b, n, target, is_nonlocal_call)
         if n == "debug_assert" && !pir_user_callee {
           if pir {
@@ -4029,7 +4039,7 @@ fn lb_method(b : LB, e : Expr) -> LExpr {
   }
   let ty = lb_expr_ty(b, e)
   let recv_mut = tc_mut_recv_contains(b.tc, sp)
-  let raw_rt0 = match tc_expr_ty_get(b.tc, expr_span(obj)) {
+  let raw_rt0 = match tc_expr_ty_or_lit(b.tc, obj) {
     Some(t) => t
     None => TError
   }
@@ -5608,6 +5618,7 @@ fn lb_stmt(b : LB, s : Stmt) -> Unit {
       }
     }
     SDebugAssert(cond, msg, sp) => {
+      b.has_debug_assert = true
       if pir {
         if b.g.pir_release {
           return
@@ -5657,6 +5668,7 @@ fn l_break_block() -> LBlock {
 ///|
 /// PIR `debug_assert(cond, msg)`: a literal message is static, any other is evaluated.
 fn lb_debug_assert(b : LB, cond : Expr, msg : Expr, sp : Span) -> Unit {
+  b.has_debug_assert = true
   match msg {
     EString(s, _) => lb_emit(b, LSAssert(lb_expr(b, cond), s, sp))
     _ => lb_ucall(b, "Pion.DebugAssert", l_avals(lb_exprs(b, [cond, msg])), sp)
@@ -5955,6 +5967,7 @@ fn lg_lower_fn(g : LG, tc : TypeChecker, key : String, lean_name : String, fi : 
     var_tys: b.var_tys,
     var_spans: b.var_spans,
     callees: b.callees,
+    has_debug_assert: b.has_debug_assert,
   }
 }
 
