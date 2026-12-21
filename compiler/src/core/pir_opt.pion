@@ -872,6 +872,91 @@ fn pir_guard_check_body(body : Array[Stmt], ctc : TypeChecker, cfd : FnDecl, xg 
 }
 
 ///|
+/// Inlining into an unchecked caller must preserve every panic emitted by
+/// qbe_emit_verify_arith_check. Only trust literals and local folded constants.
+fn pir_verify_arith_op_safe(g : QbeGen, bn : String, e0 : LExpr, e1 : LExpr) -> Bool {
+  let shift = bn.ends_with(".shl") || bn.ends_with(".shl_i32") || bn.ends_with(".shr") || bn.ends_with(".shr_i32")
+  if !shift && !bn.ends_with(".div") && !bn.ends_with(".rem") { return true }
+  let ty = l_expr_ty(e0)
+  if !l_is_int_ty(ty) { return true }
+  let mut rhs = pir_const_i64_of(e1)
+  match e1 {
+    LConstRef(key, ct) => match pir_const_sym(g, key) {
+      Some((pkg, name, _)) => if pkg == g.tc.pkg_name {
+        match ct {
+          TUInt64 => match g.const_u64_vals.get(name) { Some(v) => if v >= 0L { rhs = Some(v) }; None => () }
+          TInt64 => rhs = g.const_i64_vals.get(name)
+          TInt | TUInt | TByte | TInt8 => {
+            if ct is TUInt { rhs = g.const_u32_vals.get(name) }
+            if rhs is None {
+              match g.const_int_vals.get(name) { Some(v) => rhs = Some(v.to_int64()); None => () }
+            }
+          }
+          _ => ()
+        }
+      }
+      None => ()
+    }
+    _ => ()
+  }
+  let d = match rhs { Some(v) => v; None => return false }
+  let b = ty is TByte || ty is TInt8
+  let w = ty is TInt || ty is TUInt
+  let signed = ty is TInt || ty is TInt64 || ty is TInt8
+  if shift { return d >= 0L && d < (if b { 8L } else if w { 32L } else { 64L }) }
+  let pos = d > 0L && (if b { if signed { d < 128L } else { d < 256L } } else { !w || d < 2147483648L })
+  pos || (signed && d <= -2L && (if b { d >= -128L } else { !w || d >= -2147483648L }))
+}
+
+///|
+fn pir_expr_needs_verify_arith(g : QbeGen, e : LExpr) -> Bool {
+  match e {
+    LVar(_, _) | LLit(_, _, _) | LFnRef(_, _, _) | LConstRef(_, _) => false
+    LClosure(_, _, _, _, _, _) => true
+    LUn(_, x, _) | LField(x, _, _, _) | LTupleGet(x, _, _) => pir_expr_needs_verify_arith(g, x)
+    LBin(op, l, r, ty) =>
+      (l_is_fallible_op(op) && l_is_int_ty(ty)) ||
+      pir_expr_needs_verify_arith(g, l) || pir_expr_needs_verify_arith(g, r)
+    LIte(c, t, f, _) => pir_expr_needs_verify_arith(g, c) || pir_expr_needs_verify_arith(g, t) || pir_expr_needs_verify_arith(g, f)
+    LCtor(_, _, xs, _) | LStruct(_, xs, _) | LTuple(xs, _) | LArrayLit(xs, _) | LPure(_, xs, _) => {
+      match e {
+        LPure(bn, _, _) => if xs.length() >= 2 && !pir_verify_arith_op_safe(g, bn, xs[0], xs[1]) { return true }
+        _ => ()
+      }
+      for x in xs { if pir_expr_needs_verify_arith(g, x) { return true } }
+      false
+    }
+  }
+}
+
+///|
+fn pir_block_needs_verify_arith(g : QbeGen, blk : LBlock) -> Bool {
+  for st in blk.stmts {
+    match st {
+      LSLet(_, _, e) | LSLetTuple(_, _, e) | LSAssign(_, e) | LSSetField(_, _, _, _, e) | LSReturn(e) | LSAssert(e, _, _) =>
+        if pir_expr_needs_verify_arith(g, e) { return true }
+      LSCall(_, _, callee, args, _, _, _) => {
+        match callee {
+          CBuiltin(bn) => if args.length() >= 2 && !pir_verify_arith_op_safe(g, bn, pir_arg_expr(args[0]), pir_arg_expr(args[1])) { return true }
+          CClosure(e) => if pir_expr_needs_verify_arith(g, e) { return true }
+          _ => ()
+        }
+        for a in args { if pir_expr_needs_verify_arith(g, pir_arg_expr(a)) { return true } }
+      }
+      LSIf(c, t, f, _, _) =>
+        if pir_expr_needs_verify_arith(g, c) || pir_block_needs_verify_arith(g, t) || pir_block_needs_verify_arith(g, f) { return true }
+      LSMatch(e, _, arms, _, _) => {
+        if pir_expr_needs_verify_arith(g, e) { return true }
+        for arm in arms { if pir_block_needs_verify_arith(g, arm.body) { return true } }
+      }
+      LSLoop(body) => if pir_block_needs_verify_arith(g, body) { return true }
+      LSBreak | LSContinue | LSPanic(_, _) => ()
+    }
+  }
+  match blk.tail { Some(e) => pir_expr_needs_verify_arith(g, e); None => false }
+}
+
+///|
 fn pir_get_inline_cand_in(
   ctx : PirInlineCtx,
   key : String,
@@ -891,7 +976,7 @@ fn pir_get_inline_cand_in(
     Some((cpkg, item, ctc, cfi)) => {
       if !pir_same_file_allowed(ctx.g, cpkg, item) { return None }
       let cfd = cfi.decl
-      if cfd.is_verify != ctx.g.in_verify { return None }
+      if ctx.g.in_verify && !cfd.is_verify { return None }
       // The shared positive and negative caches outlive a mono request.
       let is_xpkg = cpkg != ctx.g.tc.pkg_name
       if is_gen && is_xpkg && !cfd.is_pub && cpkg != ctx.g.mono_pkg { return None }
@@ -907,6 +992,7 @@ fn pir_get_inline_cand_in(
           return None
         }
         let sb = StringBuilder::new()
+        if ctx.g.in_verify { sb.write_string("V|") }
         sb.write_string(key)
         sb.write_string("@M:")
         let mut msize = 0
@@ -999,7 +1085,9 @@ fn pir_get_inline_cand_in(
               None
             } else {
               match pir_elim_early_returns_from(clfn.body.stmts, 0, clfn.body.tail, clfn.ret_ty, [0]) {
-                Some(norm_body0) => {
+                Some(norm_body0) => if cfd.is_verify && !ctx.g.in_verify && pir_block_needs_verify_arith(ctx.g, norm_body0) {
+                  None
+                } else {
                   let cost0 = pir_block_cost(norm_body0)
                   // Pre-inline tiny same-pkg leaf helpers (`div255` -> `w16`,
                   // `lerp16` -> `mul16`/`inv255`/`div255`) using caller-independent
@@ -2099,7 +2187,7 @@ fn pir_fn_no_arr_mut_vis(g : QbeGen, lg : LG, key : String, req_kind : Int, mut_
   match pir_lookup_citem_fn(g, lg, key) {
     Some((cpkg, item, ctc, cfi)) => {
       let cfd = cfi.decl
-      if cfd.type_params.length() != 0 || cfd.type_bounds.length() != 0 || cfd.is_verify != g.in_verify {
+      if cfd.type_params.length() != 0 || cfd.type_bounds.length() != 0 || (g.in_verify && !cfd.is_verify) {
         g.no_arr_mut_cache.set(ckey, false); if use_ec_nam { g.tc.emit_cache.no_arr_mut.set(ckey, false) }; return false
       }
       if cpkg != g.tc.pkg_name {
