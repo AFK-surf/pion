@@ -77,40 +77,41 @@ fn pir_tail_if_is_int_switch_cand(pe : PirEmit, stmts : Array[LStmt], limit : In
   }
 }
 
-///|
-/// Emits `blk` in function-tail return position: every normal exit of `blk`
-/// emits `pir_emit_return_expr` directly (writing `%__sret` in place with zero
-/// intermediate tuple box and eliding RC retain/release via move from enclosing
-/// scopes). Recursively forwards through tail `LSIf` / `LSMatch` chains whose
-/// immutable destination is the block's tail variable.
-///
-/// Precondition: caller has pushed the RC scope for `blk`; on return
-/// `g.block_term` is `true` and every path has already dropped scopes `top..0`.
+///| Validate before emitting the prefix. Wide Ok/Some calls write past the tag.
 fn pir_try_emit_sret_tail_call(
   pe : PirEmit, key : String, targs : Array[Ty], dicts : Array[LDict], args : Array[LArg], sp : Span,
+  wide_tag~ : Int = -1, check_only~ : Bool = false,
 ) -> Bool {
   if !pe.is_sret || starts_with_str(key, "ext:") { return false }
   let g = pe.g
-  let spec = match pir_resolve_citem(g, pe.lg, key, targs, dicts, emit_mono=false) {
-    Some(s) =>
-      if s.is_sret &&
-        ty_compat_eq(pir_unqual_local_ty(g, s.ret_ty), pir_unqual_local_ty(g, pe.lfn.ret_ty)) {
-        match pir_resolve_citem(g, pe.lg, key, targs, dicts, emit_mono=true) {
-          Some(s2) => s2
-          None => return false
-        }
-      } else {
-        return false
-      }
+  let target = if wide_tag < 0 { pe.lfn.ret_ty } else {
+    if qbe_sret_wide_tuple_elems(g, pe.lfn.ret_ty) is None { return false }
+    match subst_ty(pe.lfn.ret_ty, g.cur_type_subst) {
+      TResult(ot, _) if wide_tag == 0 => ot
+      TOption(it) if wide_tag == 1 => it
+      _ => return false
+    }
+  }
+  for arg in args { if arg is AMut(_) { return false } }
+  // Explicit returns enter here without a separate tail-block preflight.
+  let s0 = match pir_resolve_citem(g, pe.lg, key, targs, dicts, emit_mono=false) {
+    Some(s) => s
     None => return false
   }
-  if g.prof_sites {
-    qbe_prof_set_span(g, sp)
+  if !s0.is_sret || (wide_tag >= 0 && qbe_sret_val_struct_pod(g, s0.ret_ty) is None) ||
+    !ty_compat_eq(pir_unqual_local_ty(g, s0.ret_ty), pir_unqual_local_ty(g, target)) {
+    return false
   }
-  let is_sret_val = qbe_ty_is_sret_val_struct(g, pe.lfn.ret_ty)
+  if check_only { return true }
+  let spec = match pir_resolve_citem(g, pe.lg, key, targs, dicts, emit_mono=true) {
+    Some(s) => s
+    None => return false
+  }
+  if g.prof_sites { qbe_prof_set_span(g, sp) }
+  let is_sret_val = wide_tag < 0 && qbe_ty_is_sret_val_struct(g, pe.lfn.ret_ty)
   let call_temps : Array[(String, Ty)] = []
   let arg_abis : Array[String] = ["l"]
-  let arg_regs : Array[String] = ["%__sret"]
+  let arg_regs : Array[String] = [if wide_tag < 0 { "%__sret" } else { pir_off_ptr(g, "%__sret", 8) }]
   let noesc_mask = if dicts.length() == 0 && pir_args_have_closure(args) {
     pir_get_noescape_mask(g, pe.lg, key)
   } else {
@@ -150,44 +151,41 @@ fn pir_try_emit_sret_tail_call(
     tpi = tpi + 1
   }
   pir_clear_oob_cache(pe)
+  let r = if is_sret_val || wide_tag >= 0 { qbe_tmp(g) } else { "" }
+  pir_emit_direct_call_insn(g, r, if r == "" { "" } else { "l" }, spec.sym, arg_abis, arg_regs)
+  if wide_tag >= 0 { qbe_emit3(g, "storel ", wide_tag.to_string(), ", %__sret") }
+  pir_drop_temps(pe, call_temps)
   if is_sret_val {
-    let r = qbe_tmp(g)
-    pir_emit_direct_call_insn(g, r, "l", spec.sym, arg_abis, arg_regs)
-    pir_drop_temps(pe, call_temps)
     pir_emit_ret_epilogue(pe, r, pe.lfn.ret_ty, [])
   } else {
-    pir_emit_direct_call_insn(g, "", "", spec.sym, arg_abis, arg_regs)
-    pir_drop_temps(pe, call_temps)
     pir_emit_ret_epilogue(pe, "", TUnit, [])
   }
   true
 }
 
-///|
+///| Return directly from each forwarded branch, writing into the caller's
+///| buffer for sret. The caller pushes the block scope, each exit drops
+///| scopes through the root and leaves g.block_term set.
 fn pir_emit_block_returning(pe : PirEmit, blk : LBlock, is_top~ : Bool = false) -> Unit {
   let g = pe.g
   let tl_mark = g.tl_regs.length() // `emit_limit` prefixes below keep their `#thread_local` reads
   let n = blk.stmts.length()
-  // Forwardable tail shape (`dest` returned as the block tail): 1 = sret tail
-  // call, 2 = `if`, 3 = `match`; 0 = none (generic path below).
-  let tail_kind = if n == 0 {
-    0
-  } else {
+  // 1 = sret call, 2 = if, 3 = match, 4 = let, 0 = normal emission.
+  let mut wide_tag : Int = -1
+  let tail_kind = if n == 0 { 0 } else {
     match (blk.stmts[n - 1], blk.tail) {
-      (LSCall(dest, _, CItem(key, targs, dicts), _, mut_outs, false, _), Some(LVar(tn, _))) if pe.is_sret &&
-        tn == dest &&
-        dest.length() > 0 &&
-        mut_outs.length() == 0 &&
-        !pe.mut_vars.contains(dest) &&
-        !starts_with_str(key, "ext:") &&
-        !pir_block_mentions_from(blk.stmts, 0, None, dest, limit=n - 1) => {
-        let can_fwd = match pir_resolve_citem(g, pe.lg, key, targs, dicts, emit_mono=false) {
-          Some(s) =>
-            s.is_sret &&
-            ty_compat_eq(pir_unqual_local_ty(g, s.ret_ty), pir_unqual_local_ty(g, pe.lfn.ret_ty))
-          None => false
+      (LSCall(dest, _, CItem(key, targs, dicts), args, outs, false, sp), Some(e)) if pe.is_sret &&
+        dest.length() > 0 && outs.length() == 0 && !pe.mut_vars.contains(dest) && !starts_with_str(key, "ext:") => {
+        let tn = match e {
+          LVar(v, _) => v
+          LCtor(_, vn, _, _) => {
+            wide_tag = if vn == "Ok" { 0 } else { 1 }
+            qbe_wide_ok_ctor_var(g, e)
+          }
+          _ => ""
         }
-        if can_fwd { 1 } else { 0 }
+        if tn == dest && !pir_block_mentions_from(blk.stmts, 0, None, dest, limit=n - 1) &&
+          pir_try_emit_sret_tail_call(pe, key, targs, dicts, args, sp, wide_tag=wide_tag, check_only=true) { 1 } else { 0 }
       }
       (LSIf(cond, _, eb, dest, ity), Some(LVar(tn, _))) if tn == dest &&
         dest.length() > 0 &&
@@ -224,7 +222,7 @@ fn pir_emit_block_returning(pe : PirEmit, blk : LBlock, is_top~ : Bool = false) 
     if !g.block_term {
       match blk.stmts[n - 1] {
         LSCall(_, _, CItem(key, targs, dicts), args, _, _, sp) => {
-          let _ = pir_try_emit_sret_tail_call(pe, key, targs, dicts, args, sp)
+          let _ = pir_try_emit_sret_tail_call(pe, key, targs, dicts, args, sp, wide_tag=wide_tag)
         }
         LSIf(cond, tb, eb, _, _) => {
           pir_clear_oob_cache(pe)
@@ -1026,10 +1024,22 @@ fn pir_mark_agg_escapes_block(
   cands : Map[String, Bool],
   escaped : Map[String, Bool],
   mut_vars : Map[String, Bool],
+  in_ret~ : Bool = false, ret_ty~ : Ty = TUnit,
 ) -> Unit {
+  let n = blk.stmts.length()
+  // Mirror the immutable tail destinations in pir_emit_block_returning.
+  let tn = if in_ret { match blk.tail { Some(LVar(v, _)) => v; _ => "" } } else { "" }
+  let forward = tn.length() > 0 && n > 0 && !mut_vars.contains(tn) && (match blk.stmts[n - 1] {
+    LSIf(_, _, _, d, t) | LSMatch(_, _, _, d, t) =>
+      d == tn && ty_compat_eq(t, ret_ty) && !pir_block_mentions_from(blk.stmts, 0, None, d, limit=n - 1)
+    LSLet(d, t, _) => d == tn && ty_compat_eq(t, ret_ty)
+    _ => false
+  })
   let mut i = 0
-  while i < blk.stmts.length() {
+  while i < n {
+    let tail = forward && i == n - 1
     match blk.stmts[i] {
+      LSLet(_, _, e) if tail && (e is LVar(_, _) || qbe_wide_ok_ctor_var(g, e).length() > 0) => ()
       LSReturn(LVar(_, _)) if cands.contains("") => ()
       LSReturn(e) if cands.contains("") && qbe_wide_ok_ctor_var(g, e).length() > 0 => ()
       LSLet(dest, _, LVar(tv, _)) | LSAssign(dest, LVar(tv, _)) if mut_vars.contains(dest) && cands.get(dest).unwrap_or(false) =>
@@ -1099,8 +1109,10 @@ fn pir_mark_agg_escapes_block(
       }
       LSIf(c, tb, eb, mdest, mty) => {
         pir_mark_agg_escapes_expr(g, c, cands, escaped)
-        pir_mark_agg_escapes_block(g, lg, qbe_pod_branch_body(g, mdest, mty, tb, cands), cands, escaped, mut_vars)
-        pir_mark_agg_escapes_block(g, lg, qbe_pod_branch_body(g, mdest, mty, eb, cands), cands, escaped, mut_vars)
+        let then_body = if tail { tb } else { qbe_pod_branch_body(g, mdest, mty, tb, cands) }
+        pir_mark_agg_escapes_block(g, lg, then_body, cands, escaped, mut_vars, in_ret=tail, ret_ty=ret_ty)
+        let else_body = if tail { eb } else { qbe_pod_branch_body(g, mdest, mty, eb, cands) }
+        pir_mark_agg_escapes_block(g, lg, else_body, cands, escaped, mut_vars, in_ret=tail, ret_ty=ret_ty)
       }
       LSMatch(sc, _, arms, mdest, mty) => {
         match sc {
@@ -1119,7 +1131,8 @@ fn pir_mark_agg_escapes_block(
           _ => pir_mark_agg_escapes_expr(g, sc, cands, escaped)
         }
         for arm in arms {
-          pir_mark_agg_escapes_block(g, lg, qbe_pod_branch_body(g, mdest, mty, arm.body, cands), cands, escaped, mut_vars)
+          let body = if tail { arm.body } else { qbe_pod_branch_body(g, mdest, mty, arm.body, cands) }
+          pir_mark_agg_escapes_block(g, lg, body, cands, escaped, mut_vars, in_ret=tail, ret_ty=ret_ty)
         }
       }
       LSLoop(body) => pir_mark_agg_escapes_block(g, lg, body, cands, escaped, mut_vars)
@@ -1128,6 +1141,7 @@ fn pir_mark_agg_escapes_block(
     i = i + 1
   }
   match blk.tail {
+    Some(te) if in_ret && (te is LVar(_, _) || qbe_wide_ok_ctor_var(g, te).length() > 0) => ()
     Some(te) => pir_mark_agg_escapes_expr(g, te, cands, escaped)
     None => ()
   }
@@ -1139,7 +1153,7 @@ fn pir_collect_noescape_local_aggs(
   lg : LG,
   blk : LBlock,
   mut_vars : Map[String, Bool],
-  copy_ret : Bool,
+  copy_ret : Bool, ret_ty~ : Ty = TUnit,
   excl_mut_pod~ : Map[String, Bool] = Map([]),
   mut_var_tys~ : Map[String, Ty] = Map([]),
 ) -> Map[String, Bool] {
@@ -1172,12 +1186,7 @@ fn pir_collect_noescape_local_aggs(
     // A sret `Result` function copies `return r` / tail `r` word-wise into `%__sret` (+1 payload).
     cands.set("", true)
   }
-  let copied = copy_ret && (match blk.tail {
-    Some(e) => e is LVar(_, _) || qbe_wide_ok_ctor_var(g, e).length() > 0
-    None => false
-  })
-  let body = if copied { LBlock::{ stmts: blk.stmts, tail: None } } else { blk }
-  pir_mark_agg_escapes_block(g, lg, body, cands, escaped, mut_vars)
+  pir_mark_agg_escapes_block(g, lg, blk, cands, escaped, mut_vars, in_ret=copy_ret, ret_ty=ret_ty)
   qbe_wide_alias_escapes(cands, escaped, mut_vars)
   i = 0
   while i < active_order.length() {
