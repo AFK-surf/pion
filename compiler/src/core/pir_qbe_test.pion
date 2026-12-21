@@ -7356,3 +7356,217 @@ test "flat RC val struct direct call, swap, realloc safety, and sret return" {
   assert_eq(pir_flat_rc_evil(xs[0], xs), 39L)
   assert_eq(xs.length(), 35)
 }
+
+///|
+fn[T] pir_generic_manual_swap(xs : Array[T], i : Int, j : Int) -> Unit {
+  let t = xs[i]
+  xs[i] = xs[j]
+  xs[j] = t
+}
+
+///|
+fn pir_flat_rc_cmp(a : PirFlatRcItem, b : PirFlatRcItem) -> Int {
+  if a.id != b.id {
+    if a.id < b.id { -1 } else { 1 }
+  } else {
+    a.tag.length() - b.tag.length()
+  }
+}
+
+///|
+test "manual array swap, 2-arg flat pair agg_noescape, and same-array flat copy codegen" {
+  let src =
+    #|val struct Item { id : Int64, tag : String }
+    #|pub fn cmp_items(a : Item, b : Item) -> Int {
+    #|  if a.id != b.id { if a.id < b.id { -1 } else { 1 } } else { a.tag.length() - b.tag.length() }
+    #|}
+    #|pub fn manual_swap_mut(xs : Array[Item], i0 : Int, j0 : Int) -> Unit {
+    #|  let mut i = i0
+    #|  let mut j = j0
+    #|  if i >= 0 && j >= 0 {
+    #|    let t = xs[i]
+    #|    xs[i] = xs[j]
+    #|    xs[j] = t
+    #|    i = i + 1
+    #|    j = j - 1
+    #|  }
+    #|}
+    #|pub fn manual_swap_str(xs : Array[String], i0 : Int, j0 : Int) -> Unit {
+    #|  let mut i = i0
+    #|  let mut j = j0
+    #|  let t = xs[i]
+    #|  xs[i] = xs[j]
+    #|  xs[j] = t
+    #|  i = i + 1
+    #|  j = j - 1
+    #|}
+    #|pub fn manual_swap_fixed(xs : FixedArray[Item], i : Int, j : Int) -> Unit {
+    #|  let t = xs[i]
+    #|  xs[i] = xs[j]
+    #|  xs[j] = t
+    #|}
+    #|pub fn swap_live_temp(xs : Array[Item], i : Int, j : Int) -> Int64 {
+    #|  let t = xs[i]
+    #|  xs[i] = xs[j]
+    #|  xs[j] = t
+    #|  t.id + t.tag.length().to_int64()
+    #|}
+    #|pub fn pair_cmp(xs : Array[Item], i : Int, j : Int) -> Int {
+    #|  cmp_items(xs[i], xs[j])
+    #|}
+    #|pub fn mut_pair(a : Item, b : Item, xs : Array[Item]) -> Int {
+    #|  let mut k = 0
+    #|  while k < 16 {
+    #|    xs.push(Item::{ id: k.to_int64(), tag: "g" })
+    #|    k = k + 1
+    #|  }
+    #|  cmp_items(a, b)
+    #|}
+    #|pub fn pair_cmp_mut_blocked(xs : Array[Item], i : Int, j : Int) -> Int {
+    #|  mut_pair(xs[i], xs[j], xs)
+    #|}
+    #|pub fn shift_same_arr(xs : Array[Item], j : Int) -> Unit {
+    #|  xs[j + 1] = xs[j]
+    #|}
+    #|pub fn pod_swap_bce(xs : Array[Int]) -> Unit {
+    #|  let n = xs.length()
+    #|  let mut i = 0
+    #|  while i < n {
+    #|    let j = i
+    #|    let t = xs[i]
+    #|    xs[i] = xs[j]
+    #|    xs[j] = t
+    #|    i = i + 1
+    #|  }
+    #|}
+  let cr = check_source_files_full("swap_pair", ["swap_pair.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let ssa = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "").ssa
+  let body = fn(name : String) -> String {
+    pir_test_extract_fn_ssa(ssa, "$pion_fn_" + name + "(")
+  }
+  // Manual swap on flat RC struct with mut-index LSLet snapshots: 0 RC, 0 freeze, 0 alloc.
+  let sw_m = body("manual_swap_mut")
+  assert_true(sw_m.length() > 0 && !sw_m.contains("$pion_rc_") && !sw_m.contains("$pion_alloc") && !pqt_has_box(sw_m), sw_m)
+  // Manual swap on Array[String] with mut indices: 0 RC, 0 pion_arr_set.
+  let sw_s = body("manual_swap_str")
+  assert_true(sw_s.length() > 0 && !sw_s.contains("$pion_rc_") && !sw_s.contains("$pion_arr_set"), sw_s)
+  // Manual swap on FixedArray[Item]: 0 RC, 0 alloc.
+  let sw_f = body("manual_swap_fixed")
+  assert_true(sw_f.length() > 0 && !sw_f.contains("$pion_rc_") && !sw_f.contains("$pion_alloc") && !pqt_has_box(sw_f), sw_f)
+  // Negative: temp `t` stays live after swap -> must NOT collapse to swap (keeps stack copy + RC).
+  let sw_l = body("swap_live_temp")
+  assert_true(sw_l.length() > 0 && sw_l.contains("$pion_rc_inc") && sw_l.contains("$pion_rc_dec"), sw_l)
+  // 2-arg flat pair agg_noescape call: 0 RC, 0 alloc, direct call.
+  let pc = body("pair_cmp")
+  assert_true(pc.length() > 0 && !pc.contains("$pion_rc_") && !pc.contains("$pion_alloc") && !pqt_has_box(pc) &&
+    pc.contains("call $pion_fn_cmp_items("), pc)
+  // Negative: callee resizes xs -> borrow_cert_slot_ptr rejects raw pointers, keeps safe copies.
+  let pcm = body("pair_cmp_mut_blocked")
+  assert_true(pcm.length() > 0 && pcm.contains("$pion_rc_inc") && pcm.contains("call $pion_fn_mut_pair("), pcm)
+  // Same-array flat_arr_copy skips adopt_arr (0 $pion_rc_freeze).
+  let sh = body("shift_same_arr")
+  assert_true(sh.length() > 0 && !sh.contains("$pion_rc_freeze") && sh.contains("$pion_rc_inc") && sh.contains("$pion_rc_dec"), sh)
+  // BCE-proven POD array manual swap reuses hoisted hdr & BCE (0 OOB traps in body).
+  let pb = body("pod_swap_bce")
+  assert_true(pb.length() > 0 && !pb.contains("$pion_panic_oob") && !pb.contains("$pion_rc_"), pb)
+  // Wasm32 target compiles cleanly (native-only peepholes safely gated off).
+  let wasm = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "wasm32")
+  match emit_wasm_from_ssa_units_prof_flags_checked([wasm.ssa], false, 0, 0, fn(_ : String) -> Unit { () }) {
+    Ok(bs) => assert_true(bs.length() > 8, "wasm32 swap + pair + same-arr copy")
+    Err(e) => assert_true(false, e)
+  }
+}
+
+///|
+test "manual array swap, 2-arg flat pair compare, and same-array flat shift semantics" {
+  let xs : Array[PirFlatRcItem] = [
+    PirFlatRcItem::{ id: 30L, tag: "gamma" + "-333" },
+    PirFlatRcItem::{ id: 10L, tag: "alpha" + "-1" },
+    PirFlatRcItem::{ id: 20L, tag: "beta" + "-22" },
+  ]
+  // 2-arg flat pair compare
+  assert_eq(pir_flat_rc_cmp(xs[0], xs[1]), 1)
+  assert_eq(pir_flat_rc_cmp(xs[1], xs[0]), -1)
+  assert_eq(pir_flat_rc_cmp(xs[2], xs[2]), 0)
+  // Manual swap with mut indices (LSLet snapshots) + self-swap
+  let mut i = 0
+  let mut j = 2
+  let t0 = xs[i]
+  xs[i] = xs[j]
+  xs[j] = t0
+  assert_eq(xs[0].id, 20L)
+  assert_eq(xs[0].tag, "beta-22")
+  assert_eq(xs[2].id, 30L)
+  assert_eq(xs[2].tag, "gamma-333")
+  i = 1
+  j = 1
+  let ts = xs[i]
+  xs[i] = xs[j]
+  xs[j] = ts
+  assert_eq(xs[1].id, 10L)
+  assert_eq(xs[1].tag, "alpha-1")
+  // Live temp after swap must still preserve original element value
+  let tlive = xs[0]
+  xs[0] = xs[1]
+  xs[1] = tlive
+  assert_eq(tlive.id, 20L)
+  assert_eq(tlive.tag, "beta-22")
+  assert_eq(xs[0].id, 10L)
+  assert_eq(xs[1].id, 20L)
+  // Same-array flat shift
+  xs[2] = xs[0]
+  assert_eq(xs[2].id, 10L)
+  assert_eq(xs[2].tag, "alpha-1")
+  // Array[String] manual swap with mut indices
+  let ss : Array[String] = ["first" + "-a", "second" + "-b"]
+  let mut a = 0
+  let mut b = 1
+  let st = ss[a]
+  ss[a] = ss[b]
+  ss[b] = st
+  a = a + 1
+  b = b - 1
+  assert_eq(ss[0], "second-b")
+  assert_eq(ss[1], "first-a")
+  assert_eq(a + b, 1)
+  // Cross-array 2-arg flat pair compare
+  let ys : Array[PirFlatRcItem] = [PirFlatRcItem::{ id: 15L, tag: "mid" + "-5" }]
+  assert_eq(pir_flat_rc_cmp(xs[0], ys[0]), -1)
+  assert_eq(pir_flat_rc_cmp(ys[0], xs[1]), -1)
+  // FixedArray[PirFlatRcItem] manual swap
+  let fx : FixedArray[PirFlatRcItem] = FixedArray::make(2, PirFlatRcItem::{ id: 1L, tag: "fa" + "-1" })
+  fx[1] = PirFlatRcItem::{ id: 2L, tag: "fb" + "-22" }
+  let ft = fx[0]
+  fx[0] = fx[1]
+  fx[1] = ft
+  assert_eq(fx[0].id, 2L)
+  assert_eq(fx[0].tag, "fb-22")
+  assert_eq(fx[1].id, 1L)
+  assert_eq(fx[1].tag, "fa-1")
+  // POD element widths (Byte u8, Int 4b, Double 8b) + generic monomorphized manual swap
+  let bs : Array[Byte] = [b'x', b'y']
+  let bt = bs[0]
+  bs[0] = bs[1]
+  bs[1] = bt
+  assert_eq(bs[0], b'y')
+  assert_eq(bs[1], b'x')
+  let ns : Array[Int] = [3, 1, 2]
+  let mut k = 0
+  while k + 1 < ns.length() {
+    let nt = ns[k]
+    ns[k] = ns[k + 1]
+    ns[k + 1] = nt
+    k = k + 1
+  }
+  assert_eq(ns[0], 1)
+  assert_eq(ns[1], 2)
+  assert_eq(ns[2], 3)
+  let ds : Array[Double] = [1.5, 2.5]
+  pir_generic_manual_swap(ds, 0, 1)
+  assert_eq(ds[0], 2.5)
+  assert_eq(ds[1], 1.5)
+  pir_generic_manual_swap(xs, 0, 1)
+  assert_eq(xs[0].id, 20L)
+  assert_eq(xs[1].id, 10L)
+}

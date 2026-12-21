@@ -743,6 +743,28 @@ fn borrow_cert_build_query(
   def_cache : Array[Map[String, Int]],
   eff_cache : Array[Map[Int, Array[String]]],
 ) -> BorrowCertQuery {
+  borrow_cert_build_query_span(
+    pe, stmts, i, limit, tail, tmp, path_expr, kind_base, elem_ty_opt,
+    mention_cache, def_cache, eff_cache, 1,
+  )
+}
+
+///|
+fn borrow_cert_build_query_span(
+  pe : PirEmit,
+  stmts : Array[LStmt],
+  i : Int,
+  limit : Int,
+  tail : Option[LExpr],
+  tmp : String,
+  path_expr : LExpr,
+  kind_base : BorrowCertKind,
+  elem_ty_opt : Option[Ty],
+  mention_cache : Array[Map[String, Int]],
+  def_cache : Array[Map[String, Int]],
+  eff_cache : Array[Map[Int, Array[String]]],
+  slot_span : Int,
+) -> BorrowCertQuery {
   let g = pe.g
   let ids = borrow_cert_ids_new()
   let kind = match (kind_base, elem_ty_opt) {
@@ -756,10 +778,11 @@ fn borrow_cert_build_query(
   let has_tail = match tail { Some(_) => true; None => false }
   let total_pts = if has_tail { stmts_len + 1 } else { stmts_len }
   let emit_end = if limit >= 0 && limit < stmts_len { limit } else { total_pts }
-  // A slot pin ends after the adjacent projection, even if a tail follows it.
-  // Keep the entire block and tail visible when finding uses and derived aliases.
+  // A slot pin ends after its certified slot_span (1 adjacent stmt, or 2 for a flat pair call),
+  // even if a tail follows it. Keep the entire block and tail visible for uses and aliases.
   let is_slot = kind is ArrSlotPtr(_)
-  let limit_excl = if is_slot && i + 2 < emit_end { i + 2 } else { emit_end }
+  let slot_end = i + 1 + slot_span
+  let limit_excl = if is_slot && slot_end < emit_end { slot_end } else { emit_end }
   let pin_end_excl = if is_slot { limit_excl } else { total_pts }
   let start_idx = i + 1
   let actual_last_use = pir_block_last_mention_cached(stmts, start_idx, tail, tmp, mention_cache)
@@ -953,21 +976,56 @@ fn borrow_cert_slot_ptr(
   eff_cache : Array[Map[Int, Array[String]]],
   eph_cleanup : Array[String],
 ) -> BorrowCertVerdict {
+  borrow_cert_slot_ptr_span(
+    pe, stmts, i, limit, tail, tmp, arg, flat_ty, mention_cache, def_cache, eff_cache, eph_cleanup, 1,
+  )
+}
+
+///|
+fn borrow_cert_slot_ptr_span(
+  pe : PirEmit,
+  stmts : Array[LStmt],
+  i : Int,
+  limit : Int,
+  tail : Option[LExpr],
+  tmp : String,
+  arg : LArg,
+  flat_ty : Ty,
+  mention_cache : Array[Map[String, Int]],
+  def_cache : Array[Map[String, Int]],
+  eff_cache : Array[Map[Int, Array[String]]],
+  eph_cleanup : Array[String],
+  slot_span : Int,
+) -> BorrowCertVerdict {
   let path_expr = match arg {
     AVal(ae) => ae
     AMut(_) => return Reject(UnknownEffect)
   }
-  let v = borrow_cert_check_current(
+  let v = borrow_cert_check(borrow_cert_build_query_span(
     pe, stmts, i, limit, tail, tmp, path_expr, ArrSlotPtr(0), Some(flat_ty),
-    mention_cache, def_cache, eff_cache,
-  )
+    mention_cache, def_cache, eff_cache, slot_span,
+  ))
   if v != Reject(RootNotLive) {
     return v
   }
-  borrow_cert_pin_and_verify(
+  let owner = borrow_cert_pin_owner(pe, path_expr)
+  let added = owner.length() > 0 && !pe.ephemeral_borrows.contains(owner) &&
+    !pe.pinned_borrow_anchors.contains(owner)
+  if added {
+    pe.pinned_borrow_anchors.set(owner, true)
+  }
+  let vp = borrow_cert_check(borrow_cert_build_query_span(
     pe, stmts, i, limit, tail, tmp, path_expr, ArrSlotPtr(0), Some(flat_ty),
-    mention_cache, def_cache, eff_cache, eph_cleanup,
-  )
+    mention_cache, def_cache, eff_cache, slot_span,
+  ))
+  if vp == Approve {
+    if added {
+      eph_cleanup.push("__pin:" + owner)
+    }
+  } else if added {
+    pe.pinned_borrow_anchors.remove(owner)
+  }
+  vp
 }
 
 ///|
@@ -1013,4 +1071,219 @@ fn borrow_cert_slot_call_noesc(pe : PirEmit, s : LStmt, tmp : String, flat_ty : 
     }
     _ => false
   }
+}
+
+///|
+fn borrow_cert_same_atom(e1 : LExpr, e2 : LExpr) -> Bool {
+  match (e1, e2) {
+    (LVar(a, _), LVar(b, _)) => a == b
+    (LLit(k1, v1, _), LLit(k2, v2, _)) => k1 == k2 && v1 == v2
+    _ => false
+  }
+}
+
+///|
+fn borrow_cert_atom_is_var(e : LExpr, v : String) -> Bool {
+  match e {
+    LVar(a, _) => a == v
+    _ => false
+  }
+}
+
+///|
+/// Recognizes a dead-temp manual array element swap (`let t = a[i]; a[i] = a[j]; a[j] = t`
+/// or `let t1 = a[i]; let t2 = a[j]; a[i] = t2; a[j] = t1`, including `lb_place` mut-index
+/// `LSLet` snapshots) and emits the inline zero-RC `Pion.Array.swap` / `Pion.FixedArray.swap`
+/// builtin, preserving OOB trap order (`i` then `j`) and self-swap (`i == j`) semantics.
+/// Returns the number of consumed statements (`0` if not matched).
+fn borrow_cert_try_emit_array_swap(
+  pe : PirEmit,
+  stmts : Array[LStmt],
+  i : Int,
+  limit : Int,
+  tail : Option[LExpr],
+  mention_cache : Array[Map[String, Int]],
+) -> Int {
+  let g = pe.g
+  if g.target_wasm || i + 3 >= limit { return 0 }
+  let (t1, g1, an1, aty, idx1, sp1) = match stmts[i] {
+    LSCall(t1, _, CBuiltin(g1), a1, outs, false, sp1) if
+      (g1 == "Pion.Array.get" || g1 == "Pion.FixedArray.get") &&
+      t1 != "" && !pe.mut_vars.contains(t1) && a1.length() == 2 && outs.length() == 0 =>
+      match (a1[0], a1[1]) {
+        (AVal(LVar(an1, aty)), AVal(idx1)) if an1 != t1 && !borrow_cert_atom_is_var(idx1, t1) =>
+          match idx1 {
+            LVar(_, _) | LLit(_, _, _) => (t1, g1, an1, aty, idx1, sp1)
+            _ => return 0
+          }
+        _ => return 0
+      }
+    _ => return 0
+  }
+  let sub_aty = subst_ty(aty, g.cur_type_subst)
+  let elem = match sub_aty {
+    TArray(e) | TFixedArray(e) => e
+    _ => return 0
+  }
+  if qbe_ty_has_param(elem) || elem is TError { return 0 }
+  let (set_bn, swap_bn) = if g1 == "Pion.Array.get" {
+    ("Pion.Array.set", "Pion.Array.swap")
+  } else {
+    ("Pion.FixedArray.set", "Pion.FixedArray.swap")
+  }
+  let mut k = i + 1
+  let mut snap1 = ""
+  let mut snap1_pos = -1
+  let mut idx1_set = idx1
+  if k < limit {
+    match stmts[k] {
+      LSLet(sn, sty, se) if sty is TInt && l_expr_ty(se) is TInt && sn != "" && sn != t1 && sn != an1 &&
+        !pe.mut_vars.contains(sn) && !borrow_cert_atom_is_var(idx1, sn) &&
+        borrow_cert_same_atom(se, idx1) => {
+        snap1 = sn
+        snap1_pos = k
+        idx1_set = LVar(sn, l_expr_ty(idx1))
+        k = k + 1
+      }
+      _ => ()
+    }
+  }
+  if k + 2 >= limit { return 0 }
+  let (t2, idx2) = match stmts[k] {
+    LSCall(t2, _, CBuiltin(g2), a2, outs, false, _) if
+      g2 == g1 && t2 != "" && t2 != t1 && t2 != an1 && t2 != snap1 &&
+      !pe.mut_vars.contains(t2) && a2.length() == 2 && outs.length() == 0 =>
+      match (a2[0], a2[1]) {
+        (AVal(LVar(an2, _)), AVal(idx2)) if an2 == an1 &&
+          !borrow_cert_atom_is_var(idx2, t1) && !borrow_cert_atom_is_var(idx2, t2) &&
+          !borrow_cert_atom_is_var(idx2, snap1) && !borrow_cert_atom_is_var(idx1, t2) =>
+          match idx2 {
+            LVar(_, _) | LLit(_, _, _) => (t2, idx2)
+            _ => return 0
+          }
+        _ => return 0
+      }
+    _ => return 0
+  }
+  k = k + 1
+  if snap1 == "" && k < limit {
+    match stmts[k] {
+      LSLet(sn, sty, se) if sty is TInt && l_expr_ty(se) is TInt && sn != "" && sn != t1 && sn != t2 && sn != an1 &&
+        !pe.mut_vars.contains(sn) && !borrow_cert_atom_is_var(idx1, sn) &&
+        !borrow_cert_atom_is_var(idx2, sn) && borrow_cert_same_atom(se, idx1) => {
+        snap1 = sn
+        snap1_pos = k
+        idx1_set = LVar(sn, l_expr_ty(idx1))
+        k = k + 1
+      }
+      _ => ()
+    }
+  }
+  if k + 1 >= limit { return 0 }
+  let pos_s1 = k
+  match stmts[k] {
+    LSCall("", _, CBuiltin(s1), a3, outs, false, _) if s1 == set_bn && a3.length() == 3 && outs.length() == 0 =>
+      match (a3[0], a3[1], a3[2]) {
+        (AVal(LVar(an3, _)), AVal(idx3), AVal(LVar(v2, _))) if
+          an3 == an1 && v2 == t2 && borrow_cert_same_atom(idx3, idx1_set) => ()
+        _ => return 0
+      }
+    _ => return 0
+  }
+  k = k + 1
+  let mut snap2 = ""
+  let mut idx2_set = idx2
+  if k < limit {
+    match stmts[k] {
+      LSLet(sn, sty, se) if sty is TInt && l_expr_ty(se) is TInt && sn != "" && sn != t1 && sn != t2 && sn != an1 && sn != snap1 &&
+        !pe.mut_vars.contains(sn) && !borrow_cert_atom_is_var(idx1, sn) &&
+        !borrow_cert_atom_is_var(idx2, sn) && borrow_cert_same_atom(se, idx2) => {
+        snap2 = sn
+        idx2_set = LVar(sn, l_expr_ty(idx2))
+        k = k + 1
+      }
+      _ => ()
+    }
+  }
+  if k >= limit { return 0 }
+  let pos_s2 = k
+  match stmts[k] {
+    LSCall("", _, CBuiltin(s2), a4, outs, false, _) if s2 == set_bn && a4.length() == 3 && outs.length() == 0 =>
+      match (a4[0], a4[1], a4[2]) {
+        (AVal(LVar(an4, _)), AVal(idx4), AVal(LVar(v1, _))) if
+          an4 == an1 && v1 == t1 && borrow_cert_same_atom(idx4, idx2_set) => ()
+        _ => return 0
+      }
+    _ => return 0
+  }
+  if pir_block_last_mention_cached(stmts, i + 1, tail, t1, mention_cache) != pos_s2 ||
+    pir_block_last_mention_cached(stmts, pos_s1, tail, t2, mention_cache) != pos_s1 {
+    return 0
+  }
+  if snap1 != "" && pir_block_last_mention_cached(stmts, snap1_pos + 1, tail, snap1, mention_cache) != pos_s1 {
+    return 0
+  }
+  if snap2 != "" && pir_block_last_mention_cached(stmts, pos_s2, tail, snap2, mention_cache) != pos_s2 {
+    return 0
+  }
+  let _ = pir_emit_fallible_builtin(pe, swap_bn, [AVal(LVar(an1, sub_aty)), AVal(idx1), AVal(idx2)], TUnit, sp1)
+  pos_s2 - i + 1
+}
+
+///|
+/// Emits a certified 2-argument flat array element pair `t1 = a1[i1]; t2 = a2[i2]; f(t1, t2)`
+/// by passing both flat element pointers directly into `agg_noescape` parameters of `stmts[i + 2]`.
+fn borrow_cert_try_emit_flat_pair_call(
+  pe : PirEmit,
+  stmts : Array[LStmt],
+  i : Int,
+  limit : Int,
+  tail : Option[LExpr],
+  tmp1 : String,
+  args1 : Array[LArg],
+  flat_ty1 : Ty,
+  stride1 : Int,
+  last_u1 : Int,
+  mention_cache : Array[Map[String, Int]],
+  def_cache : Array[Map[String, Int]],
+  eff_cache : Array[Map[Int, Array[String]]],
+) -> Bool {
+  let g = pe.g
+  if g.target_wasm || i + 2 >= limit || last_u1 != i + 2 || pe.flat_elem_ptrs.contains(tmp1) {
+    return false
+  }
+  if !borrow_cert_slot_call_noesc(pe, stmts[i + 2], tmp1, flat_ty1) {
+    return false
+  }
+  let (tmp2, args2, flat_ty2, stride2) = match stmts[i + 1] {
+    LSCall(tmp2, flat_ty2, CBuiltin(bn2), args2, outs2, false, _) if
+      (bn2 == "Pion.Array.get" || bn2 == "Pion.FixedArray.get" || bn2 == "Pion.ImmArray.get") &&
+      tmp2 != "" && tmp2 != tmp1 && !pe.mut_vars.contains(tmp2) && !pe.flat_elem_ptrs.contains(tmp2) &&
+      args2.length() == 2 && outs2.length() == 0 &&
+      !l_expr_mentions(pir_arg_expr(args2[0]), tmp1) && !l_expr_mentions(pir_arg_expr(args2[1]), tmp1) =>
+      match pir_flat_elem_tys(g, l_elem_ty(l_expr_ty(pir_arg_expr(args2[0])))) {
+        Some(ftys2) if borrow_cert_slot_call_noesc(pe, stmts[i + 2], tmp2, flat_ty2) &&
+          pir_block_last_mention_cached(stmts, i + 2, tail, tmp2, mention_cache) == i + 2 =>
+          (tmp2, args2, flat_ty2, ftys2.length() * 8)
+        _ => return false
+      }
+    _ => return false
+  }
+  let slot_pins : Array[String] = []
+  if borrow_cert_slot_ptr_span(pe, stmts, i, limit, tail, tmp1, args1[0], flat_ty1, mention_cache, def_cache, eff_cache, slot_pins, 2) != Approve ||
+    borrow_cert_slot_ptr(pe, stmts, i + 1, limit, tail, tmp2, args2[0], flat_ty2, mention_cache, def_cache, eff_cache, slot_pins) != Approve {
+    pir_clear_ephemeral_borrows(pe, slot_pins)
+    return false
+  }
+  let arr_temps : Array[(String, Ty)] = []
+  let ep1 = pir_emit_flat_arr_ep(pe, args1, flat_ty1, stride1, arr_temps)
+  let ep2 = pir_emit_flat_arr_ep(pe, args2, flat_ty2, stride2, arr_temps)
+  pe.flat_elem_ptrs.set(tmp1, ep1)
+  pe.flat_elem_ptrs.set(tmp2, ep2)
+  pir_emit_stmt(pe, stmts[i + 2])
+  pe.flat_elem_ptrs.remove(tmp2)
+  pe.flat_elem_ptrs.remove(tmp1)
+  pir_clear_ephemeral_borrows(pe, slot_pins)
+  if !g.block_term { pir_drop_temps(pe, arr_temps) }
+  true
 }
