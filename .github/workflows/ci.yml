@@ -664,9 +664,20 @@ jobs:
       - name: Cross toolchain E2E with Zig (ARM64 glibc floor / musl run here)
         id: zige2e
         timeout-minutes: 2
+        env:
+          PION_TOOLCHAIN_PUBLISH: ${{ vars.PION_TOOLCHAIN_PUBLISH }}
+          STAGE_TOOLCHAIN: >-
+            ${{ vars.PION_TOOLCHAIN_PUBLISH != 'off' &&
+                ((github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+                 (github.event_name == 'merge_group' && startsWith(github.ref, 'refs/heads/gh-readonly-queue/main/'))) }}
         run: |
           set -o pipefail
-          PION_CI_ZIG_LIBCACHE="$HOME/.cache/pion-ci-zig-libs" PION_CI_ZIG_MISS="${{ github.event_name != 'push' && 'skip' || 'allow' }}" PION_CI_ZIG_DEADLINE="$((JOB_START_EPOCH + 150))" sh scripts/ci-cross-zig.sh out/pionc_linux 2>&1 | tee zig-e2e.log
+          . scripts/ci-overlap-stage.sh
+          start_stage out/pionc_linux
+          rc=0
+          PION_CI_ZIG_LIBCACHE="$HOME/.cache/pion-ci-zig-libs" PION_CI_ZIG_MISS="${{ github.event_name != 'push' && 'skip' || 'allow' }}" PION_CI_ZIG_DEADLINE="$((JOB_START_EPOCH + 150))" sh scripts/ci-cross-zig.sh out/pionc_linux 2>&1 | tee zig-e2e.log || rc=$?
+          join_stage
+          exit "$rc"
 
       # The key names the entries it holds: a run that added entries (a cold
       # cache fills over one or two runs) saves them under a new key, which
@@ -697,7 +708,7 @@ jobs:
       # continue-on-error, a per-platform start gate and watchdog, and a hand-off only when the
       # upload and the rest of the job fit by measured bounds (see handoff_by in the script).
       # Repository variable PION_TOOLCHAIN_PUBLISH=off turns it off.
-      - name: Stage this commit's prebuilt toolchain (main or its queue, fail-open)
+      - name: Recheck staged toolchain before upload (fail-open)
         id: stage_toolchain
         if: >-
           vars.PION_TOOLCHAIN_PUBLISH != 'off' &&
@@ -707,7 +718,7 @@ jobs:
         timeout-minutes: 1
         env:
           PION_TOOLCHAIN_PUBLISH: ${{ vars.PION_TOOLCHAIN_PUBLISH }}
-        run: python3 scripts/ci-toolchain.py stage --pionc out/pionc_linux
+        run: python3 scripts/ci-stage-result.py
 
       - name: Hand the staged toolchain to toolchain-publish
         id: hand_toolchain
@@ -961,6 +972,8 @@ jobs:
 
       - name: test-windows (x86_64 --bootstrap-only)
         env:
+          # A main push with the queue on skips test-windows --e2e-only.
+          PION_WIN_BOOTSTRAP_E2E: ${{ github.event_name == 'push' && vars.PION_MERGE_QUEUE == 'on' && '1' || '0' }}
           PION_QBE_CHECK: "1"
         run: |
           PY_EXE="$(cygpath -u "$PION_WIN_PYTHON")"
@@ -989,15 +1002,16 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-      - name: diag deps / PE native-size and pionc install (local path) E2E + optional toolchain
+      - name: Stage this commit's prebuilt toolchain (main or its queue, fail-open)
         id: stage_toolchain
+        if: >-
+          vars.PION_TOOLCHAIN_PUBLISH != 'off' &&
+          ((github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+           (github.event_name == 'merge_group' && startsWith(github.ref, 'refs/heads/gh-readonly-queue/main/')))
+        continue-on-error: true
         timeout-minutes: 1
         env:
           PION_TOOLCHAIN_PUBLISH: ${{ vars.PION_TOOLCHAIN_PUBLISH }}
-          STAGE_TOOLCHAIN: >-
-            ${{ vars.PION_TOOLCHAIN_PUBLISH != 'off' &&
-                ((github.event_name == 'push' && github.ref == 'refs/heads/main') ||
-                 (github.event_name == 'merge_group' && startsWith(github.ref, 'refs/heads/gh-readonly-queue/main/'))) }}
         run: |
           PY_EXE="$(cygpath -u "$PION_WIN_PYTHON")"
           export PATH="$PATH:$(dirname "$PY_EXE")"
@@ -1007,58 +1021,7 @@ jobs:
             chmod +x "$PY_SHIM/python3"
             export PATH="$PATH:$PY_SHIM"
           fi
-          # The two required suites have private caches. Optional staging writes its own
-          # out/pionc_release.exe after the prebuilt tar upload. Bound it inside the step
-          # timeout and keep its outputs private until both suites and the stage have joined.
-          stage_pid=
-          if [ "$STAGE_TOOLCHAIN" = true ]; then
-            (
-              : > stage.outputs &&
-              GITHUB_OUTPUT=stage.outputs /usr/bin/timeout -k 3s 45s "$PY_EXE" scripts/ci-toolchain.py stage --pionc out/pionc_win.exe
-            ) > stage.log 2>&1 &
-            stage_pid=$!
-          fi
-          ( set -eu; sh tests/e2e/pkg_install/run_e2e.sh out/pionc_win.exe ) > pkg-install-e2e.log 2>&1 &
-          PKG_PID=$!
-          rc=0
-          sh tests/e2e/diag_deps/run_e2e.sh out/pionc_win.exe || rc=1
-          pkg_rc=0
-          wait "$PKG_PID" || pkg_rc=$?
-          echo "::group::pkg_install E2E"
-          cat pkg-install-e2e.log
-          echo "::endgroup::"
-          if [ "$pkg_rc" != 0 ]; then
-            echo "::error title=pkg_install E2E failed::exit $pkg_rc (its log is in the group above)"
-            rc=1
-          fi
-          if [ -n "$stage_pid" ]; then
-            stage_rc=0
-            wait "$stage_pid" || stage_rc=$?
-            echo "::group::Toolchain stage"
-            cat stage.log || true
-            echo "::endgroup::"
-            # The tests can finish later than stage. Recheck the upload budget at the join.
-            if [ "$rc" = 0 ]; then
-              /usr/bin/timeout 5s "$PY_EXE" - "$stage_rc" <<'PY' || echo "::warning::Skipping toolchain hand-off"
-          import pathlib, runpy, sys, time
-          tc = runpy.run_path("scripts/ci-toolchain.py")
-          lines = pathlib.Path("stage.outputs").read_text(encoding="utf-8").splitlines()
-          outputs = dict(line.split("=", 1) for line in lines)
-          reason = outputs.get("reason", "stage exit " + sys.argv[1])
-          if sys.argv[1] == "0" and outputs.get("handoff") == "true":
-              if tc["handoff_ok"](time.time() - tc["job_start"](), tc["host_platform"]()):
-                  tc["write_outputs"]({"reason": reason, "handoff": "true"})
-                  sys.exit(0)
-              reason = "not handed off: E2E finished past the upload deadline"
-          elif sys.argv[1] != "0" and outputs.get("handoff") == "true":
-              reason = "stage exit " + sys.argv[1]
-          tc["write_output"]("reason", reason)
-          PY
-            fi
-          else
-            echo "reason=skipped" >> "$GITHUB_OUTPUT"
-          fi
-          exit "$rc"
+          python3 scripts/ci-toolchain.py stage --pionc out/pionc_win.exe
 
       - name: Hand the staged toolchain to toolchain-publish
         id: hand_toolchain
@@ -1309,6 +1272,9 @@ jobs:
         run: |
           $epoch = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
           "JOB_START_EPOCH=$epoch" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          $py = (Get-Command python.exe -ErrorAction Stop).Source
+          & $py --version
+          "PION_WIN_PYTHON=$py" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           # No Defender changes here: windows-11-arm has Tamper Protection on, so the
           # cmdlets cost ~37 s and real-time scanning stays enabled.
 
@@ -1373,13 +1339,6 @@ jobs:
             printf '%s: %s\n' "$t" "$(printf '%s\n' "$v" | grep -m 1 -i version || printf '%s\n' "$v" | head -n 1)"
           done
 
-      - name: Locate the runner's Python
-        shell: pwsh
-        run: |
-          $py = (Get-Command python.exe -ErrorAction Stop).Source
-          & $py --version
-          "PION_WIN_PYTHON=$py" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-
       - name: test-windows (ARM64 --bootstrap-only, incl. p124 arm64_win)
         env:
           PION_QBE_CHECK: "1"
@@ -1412,10 +1371,24 @@ jobs:
           name: cross-win
           path: cross-win
 
-      - name: Cross-compiled arm64_win (and emulated amd64_win) executables run (output == native build)
-        if: needs.changes.outputs.reuse_run_id == '' && needs.linux-arm64-bootstrap.result == 'success'
+      - name: Run cross-compiled Windows executables alongside optional staging
         timeout-minutes: 1
-        run: sh tests/e2e/cross_toolchain/run_windows_artifacts.sh out/pionc_win.exe cross-win xapp-arm64_win.exe xapp-amd64_win.exe
+        env:
+          PION_TOOLCHAIN_PUBLISH: ${{ vars.PION_TOOLCHAIN_PUBLISH }}
+          STAGE_TOOLCHAIN: >-
+            ${{ vars.PION_TOOLCHAIN_PUBLISH != 'off' &&
+                ((github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+                 (github.event_name == 'merge_group' && startsWith(github.ref, 'refs/heads/gh-readonly-queue/main/'))) }}
+          RUN_CROSS: ${{ needs.changes.outputs.reuse_run_id == '' && needs.linux-arm64-bootstrap.result == 'success' }}
+        run: |
+          . scripts/ci-overlap-stage.sh
+          start_stage out/pionc_win.exe
+          rc=0
+          if [ "$RUN_CROSS" = true ]; then
+            sh tests/e2e/cross_toolchain/run_windows_artifacts.sh out/pionc_win.exe cross-win xapp-arm64_win.exe xapp-amd64_win.exe || rc=$?
+          fi
+          join_stage
+          exit "$rc"
 
       # This commit's prebuilt toolchain for downstream CI (`setup-pion` `mode: fetch`), built from
       # the compiler bootstrapped above, packaged, checked (it runs the compiler it just built) and
@@ -1425,7 +1398,7 @@ jobs:
       # continue-on-error, a per-platform start gate and watchdog, and a hand-off only when the
       # upload and the rest of the job fit by measured bounds (see handoff_by in the script).
       # Repository variable PION_TOOLCHAIN_PUBLISH=off turns it off.
-      - name: Stage this commit's prebuilt toolchain (main or its queue, fail-open)
+      - name: Recheck staged toolchain before upload (fail-open)
         id: stage_toolchain
         if: >-
           vars.PION_TOOLCHAIN_PUBLISH != 'off' &&
@@ -1435,16 +1408,7 @@ jobs:
         timeout-minutes: 1
         env:
           PION_TOOLCHAIN_PUBLISH: ${{ vars.PION_TOOLCHAIN_PUBLISH }}
-        run: |
-          PY_EXE="$(cygpath -u "$PION_WIN_PYTHON")"
-          export PATH="$PATH:$(dirname "$PY_EXE")"
-          if ! command -v python3 >/dev/null 2>&1; then
-            PY_SHIM="$(mktemp -d)"
-            printf '#!/bin/sh\nexec "%s" "$@"\n' "$PY_EXE" > "$PY_SHIM/python3"
-            chmod +x "$PY_SHIM/python3"
-            export PATH="$PATH:$PY_SHIM"
-          fi
-          python3 scripts/ci-toolchain.py stage --pionc out/pionc_win.exe
+        run: '"$(cygpath -u "$PION_WIN_PYTHON")" scripts/ci-stage-result.py'
 
       - name: Hand the staged toolchain to toolchain-publish
         id: hand_toolchain

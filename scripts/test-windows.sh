@@ -49,6 +49,17 @@ while [ $# -gt 0 ]; do
   esac
 done
 
+# Called only after the compiler, runtime and UCRT64 tools are ready.
+start_x64_package_tests() {
+  for suite in diag_deps pkg_install; do
+    # Both suites also create private caches below TMPDIR.
+    mkdir -p "$TMP_DIR/cas_$suite"
+    bg_task_low "$suite" "tests/e2e/$suite/run_e2e.sh" env CC="$CC" \
+      TMPDIR="$TMP_DIR/cas_$suite" PION_CACHE_DIR="$TMP_DIR/cas_$suite" \
+      sh "$ROOT_DIR/tests/e2e/$suite/run_e2e.sh" "$PIONC"
+  done
+}
+
 now_ms() {
   python3 -c 'import time; print(int(time.time()*1000))'
 }
@@ -490,6 +501,11 @@ seg_mark "[4.5/5] multi-unit parallel build"
 
 if [ "$MODE" = "bootstrap" ]; then
   bg_task_join fp_asm
+  if [ "${PION_WIN_BOOTSTRAP_E2E:-0}" = 1 ]; then
+    start_x64_package_tests
+    bg_task_join diag_deps
+    bg_task_join pkg_install
+  fi
 
   echo "[PASS] Windows ${WIN_ARCH} (${WIN_QBE_T}) Stage ${FP_A} == Stage ${FP_B} ASM BIT-FOR-BIT IDENTICAL"
   echo "ALL WINDOWS ${WIN_ARCH} (${WIN_QBE_T}) BOOTSTRAP GATES PASSED!"
@@ -581,6 +597,9 @@ seg_mark "[5/5] start Wave 0"
 if [ -n "${PION_WAIT_PACMAN_DIR:-}" ]; then
   sh "$ROOT_DIR/scripts/ci-join-pacman.sh" "$PION_WAIT_PACMAN_DIR" "after Wave 0 start"
   seg_mark "[5/5] join background pacman"
+fi
+if [ "$MODE" = e2e ] && [ "$WIN_QBE_T" = amd64_win ]; then
+  start_x64_package_tests
 fi
 # The rest of scripts/test-setup-pion-ci.sh, with the contract check against this pionc.
 bg_task setup_pion_rest "scripts/test-setup-pion-ci.sh (non-toolchain)" \

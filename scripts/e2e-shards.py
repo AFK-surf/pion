@@ -467,7 +467,7 @@ def table_from_runs(run_ids):
             if not job or jb.get("conclusion") != "success":
                 continue
             log = subprocess.run(["gh", "api", "--allow-escape-sequences", "repos/AFK-surf/pion/actions/jobs/%s/logs" % jb["id"]],
-                                 capture_output=True, text=True).stdout
+                                 capture_output=True, text=True, check=True).stdout
             for l in log.splitlines():
                 m = re.search(r"\[PASS\] (.+?) \(([0-9.]+)s", l)
                 if m and ".sh" in m.group(1):
