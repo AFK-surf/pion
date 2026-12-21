@@ -15,6 +15,27 @@
 # `[BG_TIME] <label>: start/end/dur/joined` (+ `[BG_CPU]`) for background steps.
 set -eu
 
+usage() {
+  echo "usage: test-windows.sh [--bootstrap-only [-- command [args...]] | --e2e-only]" >&2
+  exit 2
+}
+
+MODE="full"
+if [ "$#" -gt 0 ]; then
+  case "$1" in
+    --bootstrap-only)
+      MODE="bootstrap"
+      shift
+      if [ "$#" -gt 0 ]; then
+        [ "$1" = -- ] && [ "$#" -ge 2 ] && [ -n "$2" ] || usage
+        shift
+      fi
+      ;;
+    --e2e-only) [ "$#" -eq 1 ] || usage; MODE="e2e"; shift ;;
+    *) usage ;;
+  esac
+fi
+
 ROOT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 OUT_DIR="$ROOT_DIR/out"
 RT_DIR="$ROOT_DIR/runtime"
@@ -39,15 +60,6 @@ else
 fi
 
 mkdir -p "$OUT_DIR"
-
-MODE="full"
-while [ $# -gt 0 ]; do
-  case "$1" in
-    --bootstrap-only) MODE="bootstrap"; shift ;;
-    --e2e-only) MODE="e2e"; shift ;;
-    *) echo "usage: test-windows.sh [--bootstrap-only | --e2e-only]" >&2; exit 2 ;;
-  esac
-done
 
 # Called only after the compiler, runtime and UCRT64 tools are ready.
 start_x64_package_tests() {
@@ -87,6 +99,7 @@ if [ "$MODE" != "bootstrap" ]; then
   seg_mark "std package lists"
 fi
 DEADLINE_PID=""
+stage_pid=""
 cleanup() {
   _ec=$?
   if [ -n "${CPU_SAMPLER_PID:-}" ]; then
@@ -103,6 +116,10 @@ cleanup() {
   fi
   # shellcheck disable=SC2046
   bg_kill $(bg_task_pids)
+  if [ -n "${stage_pid:-}" ]; then
+    wait "$stage_pid" 2>/dev/null || true
+    stage_pid=""
+  fi
   rm -rf "$TMP_DIR"
 }
 trap cleanup EXIT
@@ -456,6 +473,14 @@ bg_task_join p124
 cp "$TMP_DIR/pionc_win_s4.exe" "$OUT_DIR/pionc_win.exe"
 PIONC="$OUT_DIR/pionc_win.exe"
 
+# The fixed-point compiler is final. Stage privately while required checks
+# and the post command run, leaving the upload decision to the workflow.
+if [ "$MODE" = "bootstrap" ] && [ "${STAGE_TOOLCHAIN:-}" = true ]; then
+  cd "$ROOT_DIR"
+  . "$ROOT_DIR/scripts/ci-overlap-stage.sh"
+  start_stage "$OUT_DIR/pionc_win.exe"
+fi
+
 echo "=== [4.5/5] Windows Multi-Unit Parallel direct_obj build --release (no --emit-ssa) ==="
 # Exercises the parallel `direct_obj && jobs > 1` `ssa_tmp/.pion_ws.*` write + concurrent
 # `qbe.exe --obj-batch` path on Windows (caught by monoid#10057 when `_wfopen` leaked
@@ -518,7 +543,15 @@ if [ "$MODE" = "bootstrap" ]; then
     fi
     echo "[WARN] test-windows.sh --bootstrap-only took ${GATE_ELAPSED_S}s (> 60s target)"
   fi
-  exit 0
+  post_rc=0
+  if [ "$#" -gt 0 ]; then
+    "$@" || post_rc=$?
+  fi
+  if [ -n "$stage_pid" ]; then
+    join_stage
+    stage_pid=""
+  fi
+  exit "$post_rc"
 fi
 else
   PIONC="$OUT_DIR/pionc_win.exe"
