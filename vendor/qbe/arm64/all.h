@@ -37,6 +37,12 @@ void arm64_isel(Fn *);
 typedef struct { int load, cls, lo, hi; uint offset; Ref slot; } ArmSlotPair;
 int arm64_slotpair(Ins *, uint padding, ArmSlotPair *);
 
+static inline int
+arm64_is_zcon(const Fn *fn, Ref r)
+{
+	return rtype(r) == RCon && fn->con[r.val].type == CBits && fn->con[r.val].bits.i == 0;
+}
+
 /* emit.c */
 typedef struct { uint lsb, width; } ArmUbfx;
 int arm64_ubfx(Fn *, Ins *, Ins *, Ins *, uint64_t, ArmUbfx *);

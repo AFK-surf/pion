@@ -1435,7 +1435,8 @@ me_emitins(Ins *i, ME *e)
 	if (isload(i->op))
 		me_fixarg(&i->arg[0], loadsz(i), IP1, e);
 	if (isstore(i->op)) {
-		if (me_fixarg(&i->arg[1], storesz(i), -1, e)) {
+		int t = (T.apple || T.windows) ? -1 : R18;
+		if (me_fixarg(&i->arg[1], storesz(i), t, e)) {
 			if (req(i->arg[0], TMP(IP1))) {
 				if (i->op == Ostorel) {
 					emit_u32(0x9e670000u | (17u << 5) | 31u); /* fmov d31, x17 */
@@ -1683,7 +1684,8 @@ me_emitins(Ins *i, ME *e)
 			break;
 		if (rtype(i->to) == RSlot) {
 			Ref r = i->to;
-			if (!isreg(i->arg[0])) {
+			if (!isreg(i->arg[0])
+			&& !(KBASE(i->cls) == 0 && arm64_is_zcon(e->fn, i->arg[0]))) {
 				i->to = TMP(KBASE(k) == 0 ? IP1 : V31);
 				me_emitins(i, e);
 				i->arg[0] = i->to;
@@ -2882,11 +2884,11 @@ arm64_macho_fn1(Fn *fn, int far, uint64_t *gpr_out, uchar *tbzp, const TailPlan 
 					int r0 = -2, r1 = -2;
 					if (isreg(i->arg[0]) && i->arg[0].val != SP)
 						r0 = i->arg[0].val;
-					else if (is_int && rtype(i->arg[0]) == RCon && req(i->arg[0], CON_Z))
+					else if (is_int && arm64_is_zcon(fn, i->arg[0]))
 						r0 = -1;
 					if (isreg(i1->arg[0]) && i1->arg[0].val != SP)
 						r1 = i1->arg[0].val;
-					else if (is_int && rtype(i1->arg[0]) == RCon && req(i1->arg[0], CON_Z))
+					else if (is_int && arm64_is_zcon(fn, i1->arg[0]))
 						r1 = -1;
 					if (r0 != -2 && r1 != -2) {
 						int64_t step = (i->op == Ostorel || i->op == Ostored) ? 8 : 4;

@@ -1967,4 +1967,113 @@ int main(void) {
 ''' + '\n'.join(checks) + '\n} return 0; }')
 run_oracle(fixture, 'sign-')
 print('[PASS] sign branch execution oracle')
+
+fixture = tmp / 'stack.ssa'
+args = ', '.join(['l %val'] * 8)
+functions = ['type :pair = { l, l }']
+for kind, tail in [('wide', 'l %val, l 0, w %val'), ('byte', 'ub %val'), ('half', 'uh %val')]:
+    functions.append(f'''export function l $stack_{kind}(l %val) {{
+@start
+    %ret =l call $check_{kind}({args}, {tail})
+    ret %ret
+}}''')
+functions.append(f'''export function l $stack_nested(l %val) {{
+@start
+    %buf =l alloc16 %val
+    %next =l add %buf, 8
+    storel %val, %buf
+    %inner =l call $stack_wide(l %val)
+    storel %inner, %next
+    %ret =l call $check_pair({args}, l %val, :pair %buf, l 0)
+    %kept =l loadl %buf
+    %sum =l add %kept, %ret
+    ret %sum
+}}''')
+for name, cls, cmp in [('low', 'l', 'csltw %val, 1'), ('addr', 'l', 'csltl %val, $anchor'),
+                       ('lt', 'd', 'cltd %val, d_0'), ('ge', 'd', 'cged %val, d_0')]:
+    functions.append(f'''export function w $stack_{name}({cls} %val) {{
+@start
+    %cond =w {cmp}
+    jnz %cond, @yes, @no
+@yes
+    call $mark()
+    ret 1
+@no
+    ret 0
+}}''')
+fixture.write_text('\n'.join(functions)+'\n')
+for target, triple in triples.items():
+    for prefix, cmd in [('stack', [sys.argv[3], '-K', '-t', target]),
+                        ('slot', [str(tmp / 'check_neg'), 'slots', target])]:
+        asm, obj = (tmp / (prefix+'-'+target+suffix) for suffix in ('.s', '.o'))
+        for path in (asm, obj):
+            opts = (['--obj'] if path == obj else []) + ['-o', str(path), str(fixture)]
+            subprocess.run(cmd + (opts if prefix == 'stack' else [str(path)]), check=True)
+        if clang:
+            ref = tmp / 'stack-ref.o'
+            subprocess.run([clang, '--target='+triple, '-c', str(asm), '-o', str(ref)], check=True)
+            assert code(obj) == code(ref), (target, prefix, 'text/object mismatch', asm.read_text())
+        print('[PASS]', target, prefix, len(code(obj)), 'bytes, assembler:', clang or 'SKIPPED')
+        parts = re.split(r'^_?'+prefix+r'_(\w+):\s*$', asm.read_text(), flags=re.M)
+        bodies = dict(zip(parts[1::2], parts[2::2]))
+        if prefix == 'stack':
+            for name, op in [('wide', 'str'), ('byte', 'strb'), ('half', 'strh')]:
+                body = bodies[name]
+                if target != 'arm64_apple':
+                    op = 'str'
+                assert re.search(r'\b'+op+r'\s+w\d+, \[sp', body), body
+                assert not re.search(r'\badd\s+x\d+, sp,', body), body
+            assert re.search(r'\bstp\s+x\d+, xzr, \[sp', bodies['wide']), bodies['wide']
+            for name in ('low', 'addr', 'lt', 'ge'):
+                assert not re.search(r'\btbn?z\b', bodies[name]), bodies[name]
+        else:
+            for name, reg in [('w', 'w'), ('l', 'x'), ('far', 'x')]:
+                body = bodies[name]
+                scratch = 'x18' if target == 'arm64' else 'x17'
+                base = scratch if name == 'far' else 'x29,'
+                assert re.search(r'\bstr\s+'+reg+r'zr, \['+base, body), body
+                assert not re.search(r'\bmov\s+[wx]17, #0\b|\bfmov\s+[ds]31', body), body
+            assert re.search(r'\bstr\s+d31,', bodies['fp']), bodies['fp']
+            assert re.search(r'\bstr\s+w17,', bodies['high']), bodies['high']
+
+src.write_text(r'''
+#include <stdint.h>
+#include <stdlib.h>
+#define FIRST uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f, uint64_t g, uint64_t h
+struct pair { uint64_t first, second; };
+char anchor;
+void mark(void) {}
+uint64_t check_wide(FIRST, uint64_t x, uint64_t zero, unsigned y) {
+    if (x != a || zero || y != (unsigned)a) abort();
+    return x + 1;
+}
+uint64_t check_byte(FIRST, unsigned char x) { return x; }
+uint64_t check_half(FIRST, unsigned short x) { return x; }
+uint64_t check_pair(FIRST, uint64_t x, struct pair pair, uint64_t zero) {
+    if (x != a || pair.first != x || pair.second != x+1 || zero) abort();
+    return pair.second;
+}
+extern uint64_t stack_wide(uint64_t), stack_byte(uint64_t), stack_half(uint64_t), stack_nested(uint64_t);
+extern int stack_low(uint64_t), stack_addr(uintptr_t), stack_lt(double), stack_ge(double);
+int main(void) {
+    if (stack_wide(0x100012345ULL) != 0x100012346ULL || stack_nested(64) != 129) return 1;
+    if (stack_byte(0x12345) != 0x45 || stack_half(0x12345) != 0x2345) return 2;
+    if (!stack_low(0) || stack_low(1) || !stack_addr((uintptr_t)&anchor-1) || stack_addr((uintptr_t)&anchor)) return 3;
+    if (!stack_lt(-1) || stack_lt(-0.) || stack_ge(-1) || !stack_ge(0.)) return 4;
+    return 0;
+}
+''')
+run_oracle(fixture, 'stack-')
+print('[PASS] stack arguments and sign exclusions execution oracle')
+if platform.machine().lower() in ('arm64', 'aarch64') or (shutil.which('aarch64-linux-gnu-gcc') and shutil.which('qemu-aarch64')):
+    src.write_text(r'''
+#include <stdint.h>
+extern unsigned slot_w(uint64_t), slot_high(uint64_t);
+extern uint64_t slot_l(uint64_t), slot_far(uint64_t), slot_fp(uint64_t);
+int main(void) {
+    return slot_w(-1) || slot_l(-1) || slot_far(-1) || slot_fp(-1) || slot_high(-1);
+}
+''')
+    run_oracle(None, 'slot-')
+    print('[PASS] slot copy execution oracle')
 PY
