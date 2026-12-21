@@ -3075,7 +3075,7 @@ arm64_macho_fn1(Fn *fn, int far, uint64_t *gpr_out, uchar *tbzp, const TailPlan 
 				me_condbr(&e, base, s2->id);
 			} else if (tbz) {
 				/* tbz / tbnz Rt, #bit: b5 011011 op b40 imm14 Rt */
-				uint32_t is_nz = (uint32_t)((c == Cine) ^ inv);
+				uint32_t is_nz = (uint32_t)((c == Cine || c == Cislt) ^ inv);
 				uint32_t base = 0x36000000u | ((tbz_bit >> 5) << 31) | (is_nz << 24)
 					| ((tbz_bit & 31u) << 19) | greg(cbz_ins->arg[0].val);
 				me_add_fixup(&e, text_pos(), s2->id, base, 14);

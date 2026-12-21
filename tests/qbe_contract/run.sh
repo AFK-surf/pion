@@ -90,6 +90,7 @@ else
     "$QBE_DIR/rv64/targ.c" "$QBE_DIR/rv64/abi.c" "$QBE_DIR/rv64/isel.c" \
     "$QBE_DIR/rv64/emit.c" -o "$NEG_BIN"
 fi
+"$NEG_BIN" sign_bit
 "$NEG_BIN" pos_swap
 "$NEG_BIN" pos_amd64_div_kd
 "$NEG_BIN" pos_arm64_div_kl
@@ -1831,6 +1832,13 @@ for target, triple in triples.items():
     assert len(re.findall(r'R\d+ =l copy ' + re.escape(loc) + r'\b', cold)) == 2, cold
     hot, cold = ir['keep'].split('\n@panic\n')
     assert 'extsw' in hot and 'extsw' not in cold, ir['keep']
+    for name in ('imm', 'add', 'mismatch'):
+        hot, cold = ir[name].split('\n@panic\n')
+        assert hot.count('extsw') == 1 and 'extsw' not in cold, ir[name]
+    assert ir['same'].count('extsw') == 1, ir['same']
+    assert 'extsw' not in ir['loop'] and 'shl' not in ir['loop'], ir['loop']
+    hot, cold = ir['many'].split('\n@panic\n')
+    assert cold.count('extsw') == 4 and hot.count('extsw') == 1, ir['many']
     if clang:
         ref = tmp / 'sx-ref.o'
         subprocess.run([clang, '--target='+triple, '-c', str(asm), '-o', str(ref)], check=True)
@@ -1844,8 +1852,14 @@ src.write_text(r'''
 extern int sx_left(int, int64_t), sx_right(int, uint64_t), sx_twice(int);
 extern int sx_select(int, uint64_t, int, int), sx_bounds(int, uint64_t, int *);
 extern int sx_shift(int, int *, int), sx_byte(int, unsigned char *, int);
+extern int sx_loop(int, int *, int), sx_same(int, int), sx_imm(int);
+extern int sx_many(int, int, int, int, int, int64_t, int);
 extern int64_t sx_keep(int, int64_t);
 static jmp_buf env;
+void sx_five(int64_t a, int64_t b, int64_t c, int64_t d, int64_t e) {
+    if (a != -1 || b != 0 || c != 1 || d != INT32_MIN || e != INT32_MAX) abort();
+    longjmp(env, 1);
+}
 void sx_panic(int64_t i, uint64_t len, int64_t again) {
     if (i != -1 || len != 3 || again != i) abort();
     longjmp(env, 1);
@@ -1865,10 +1879,92 @@ int main(void) {
     }
     if (sx_bounds(2,3,a) != 33 || sx_keep(1,3) != 2) return 5;
     if (sx_shift(-1,a+1,1) != 11 || sx_byte(-1,b+1,1) != 51) return 6;
+    if (sx_loop(-1,a+1,3) != 11 || sx_same(-1,1) || !sx_imm(9)) return 8;
+    if (sx_many(-1,0,1,INT32_MIN,INT32_MAX,0,1) != 2) return 9;
+    if (!setjmp(env)) { sx_many(-1,0,1,INT32_MIN,INT32_MAX,0,0); return 10; }
     if (!setjmp(env)) { sx_bounds(-1,3,a); return 7; }
     return 0;
 }
 ''')
 run_oracle(fixture, 'sx-')
 print('[PASS] signed index execution oracle')
+
+# Force either successor to fall through by putting hlt on the other edge.
+fixture = tmp / 'sign.ssa'
+functions, checks, expected = [], [], {}
+for cls, reg, bit in [('w', 'w', 31), ('l', 'x', 63)]:
+    for cond in ('lt', 'ge'):
+        for invert in (0, 1):
+            name = f'sign_{cls}_{cond}_{invert}'
+            edges = '@ok, @trap' if invert else '@trap, @ok'
+            nz = (cond == 'lt') ^ invert
+            expected[name] = ('tbnz' if nz else 'tbz', reg, str(bit))
+            functions.append(f'''export function w ${name}(l %x) {{
+@start
+    %c =w cs{cond}{cls} %x, 0
+    jnz %c, {edges}
+@ok
+    ret 0
+@trap
+    call $sign_trap()
+    hlt
+}}
+''')
+            checks.append(f'extern int {name}(uint64_t);')
+            checks.append(f'if (taken({name}, x) != (((x >> {bit}) & 1) == {int(nz)})) return {len(expected)};')
+
+# The calls fit the instruction-count estimate but their wide constants
+# expand to four moves each, pushing the actual target past imm14 range.
+functions.append('''export function w $sign_far(l %x) {
+@start
+    %c =w csltl %x, 0
+    jnz %c, @trap, @ok
+@ok
+''' + ''.join(f'    call $sign_pad(l {0x123456789abc1000+i})\n' for i in range(1800)) + '''
+    ret 0
+@trap
+    call $sign_trap()
+    hlt
+}
+''')
+fixture.write_text('\n'.join(functions))
+for target, triple in triples.items():
+    cmd = [sys.argv[3], '-K', '-t', target]
+    asm, obj = (tmp / ('sign-'+target+suffix) for suffix in ('.s', '.o'))
+    for flags, path in [([], asm), (['--obj'], obj)]:
+        subprocess.run(cmd + flags + ['-o', str(path), str(fixture)], check=True)
+    bodies = dict(re.findall(r'^_?(sign_\w+):\n(.*?)^/\* end function', asm.read_text(), re.M | re.S))
+    for name, want in expected.items():
+        body = bodies[name]
+        assert re.findall(r'\b(tbn?z)\s+([wx])\d+, #(\d+)', body) == [want], (target, name, body)
+        assert not re.search(r'\bcmp\b', body), body
+    far = bodies['sign_far']
+    assert re.search(r'\bcmp\s+x\d+, #0\s+b\.?lt\b', far), far[:400]
+    assert not re.search(r'\btbn?z\b', far) and len(code(obj)) > 32768
+    if clang:
+        ref = tmp / 'sign-ref.o'
+        subprocess.run([clang, '--target='+triple, '-c', str(asm), '-o', str(ref)], check=True)
+        assert code(obj) == code(ref), (target, 'sign branch text/object mismatch')
+    print('[PASS]', target, 'sign branches', len(code(obj)), 'bytes, assembler:', clang or 'SKIPPED')
+
+src.write_text(r'''
+#include <stdint.h>
+#include <setjmp.h>
+static jmp_buf env;
+void sign_pad(uint64_t x) { (void)x; }
+void sign_trap(void) { longjmp(env, 1); }
+static int taken(int (*fn)(uint64_t), uint64_t x) {
+    if (setjmp(env)) return 1;
+    return fn(x);
+}
+extern int sign_far(uint64_t);
+int main(void) {
+    uint64_t inputs[] = {INT32_MIN, -1, 0, 1, INT32_MAX, INT64_MIN, INT64_MAX,
+                         0xdeadbeef7fffffffULL, 0x0000000080000000ULL};
+    for (unsigned i=0; i<sizeof inputs/sizeof *inputs; ++i) {
+        uint64_t x = inputs[i];
+        if (taken(sign_far, x) != (x >> 63)) return 9;
+''' + '\n'.join(checks) + '\n} return 0; }')
+run_oracle(fixture, 'sign-')
+print('[PASS] sign branch execution oracle')
 PY
