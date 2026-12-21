@@ -972,6 +972,11 @@ jobs:
 
       - name: test-windows (x86_64 --bootstrap-only)
         env:
+          PION_TOOLCHAIN_PUBLISH: ${{ vars.PION_TOOLCHAIN_PUBLISH }}
+          STAGE_TOOLCHAIN: >-
+            ${{ vars.PION_TOOLCHAIN_PUBLISH != 'off' &&
+                ((github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+                 (github.event_name == 'merge_group' && startsWith(github.ref, 'refs/heads/gh-readonly-queue/main/'))) }}
           # A main push with the queue on skips test-windows --e2e-only.
           PION_WIN_BOOTSTRAP_E2E: ${{ github.event_name == 'push' && vars.PION_MERGE_QUEUE == 'on' && '1' || '0' }}
           PION_QBE_CHECK: "1"
@@ -984,8 +989,7 @@ jobs:
             chmod +x "$PY_SHIM/python3"
             export PATH="$PATH:$PY_SHIM"
           fi
-          sh scripts/test-windows.sh --bootstrap-only
-          sh scripts/ci-pack-out.sh windows out-win-x64.tar out
+          sh scripts/test-windows.sh --bootstrap-only -- sh scripts/ci-pack-out.sh windows out-win-x64.tar out
 
       - name: Save UCRT64 toolchain cache (main only)
         if: success() && github.ref == 'refs/heads/main' && steps.msys2_ucrt64.outputs.cache-hit != 'true'
@@ -1002,7 +1006,7 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-      - name: Stage this commit's prebuilt toolchain (main or its queue, fail-open)
+      - name: Recheck staged toolchain before upload (fail-open)
         id: stage_toolchain
         if: >-
           vars.PION_TOOLCHAIN_PUBLISH != 'off' &&
@@ -1012,16 +1016,7 @@ jobs:
         timeout-minutes: 1
         env:
           PION_TOOLCHAIN_PUBLISH: ${{ vars.PION_TOOLCHAIN_PUBLISH }}
-        run: |
-          PY_EXE="$(cygpath -u "$PION_WIN_PYTHON")"
-          export PATH="$PATH:$(dirname "$PY_EXE")"
-          if ! command -v python3 >/dev/null 2>&1; then
-            PY_SHIM="$(mktemp -d)"
-            printf '#!/bin/sh\nexec "%s" "$@"\n' "$PY_EXE" > "$PY_SHIM/python3"
-            chmod +x "$PY_SHIM/python3"
-            export PATH="$PATH:$PY_SHIM"
-          fi
-          python3 scripts/ci-toolchain.py stage --pionc out/pionc_win.exe
+        run: '"$(cygpath -u "$PION_WIN_PYTHON")" scripts/ci-stage-result.py'
 
       - name: Hand the staged toolchain to toolchain-publish
         id: hand_toolchain
@@ -1339,8 +1334,21 @@ jobs:
             printf '%s: %s\n' "$t" "$(printf '%s\n' "$v" | grep -m 1 -i version || printf '%s\n' "$v" | head -n 1)"
           done
 
+      - name: Download the Zig-cross-compiled Windows executables
+        if: needs.changes.outputs.reuse_run_id == '' && needs.linux-arm64-bootstrap.result == 'success'
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: cross-win
+          path: cross-win
+
       - name: test-windows (ARM64 --bootstrap-only, incl. p124 arm64_win)
         env:
+          PION_TOOLCHAIN_PUBLISH: ${{ vars.PION_TOOLCHAIN_PUBLISH }}
+          STAGE_TOOLCHAIN: >-
+            ${{ vars.PION_TOOLCHAIN_PUBLISH != 'off' &&
+                ((github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+                 (github.event_name == 'merge_group' && startsWith(github.ref, 'refs/heads/gh-readonly-queue/main/'))) }}
+          RUN_CROSS: ${{ needs.changes.outputs.reuse_run_id == '' && needs.linux-arm64-bootstrap.result == 'success' }}
           PION_QBE_CHECK: "1"
         run: |
           PY_EXE="$(cygpath -u "$PION_WIN_PYTHON")"
@@ -1355,7 +1363,11 @@ jobs:
           python3 --version
           clang --version | head -n 1
           # --bootstrap-only on ARM64 also runs p124 (overlapped with Stage 4)
-          sh scripts/test-windows.sh --bootstrap-only
+          if [ "$RUN_CROSS" = true ]; then
+            sh scripts/test-windows.sh --bootstrap-only -- sh tests/e2e/cross_toolchain/run_windows_artifacts.sh out/pionc_win.exe cross-win xapp-arm64_win.exe xapp-amd64_win.exe
+          else
+            sh scripts/test-windows.sh --bootstrap-only
+          fi
 
       - name: Save CLANGARM64 toolchain cache (main only)
         if: success() && github.ref == 'refs/heads/main' && steps.msys2_clangarm64.outputs.cache-hit != 'true'
@@ -1363,32 +1375,6 @@ jobs:
         with:
           path: C:\msys64\clangarm64
           key: msys2-clangarm64-v1-clang
-
-      - name: Download the Zig-cross-compiled Windows executables
-        if: needs.changes.outputs.reuse_run_id == '' && needs.linux-arm64-bootstrap.result == 'success'
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        with:
-          name: cross-win
-          path: cross-win
-
-      - name: Run cross-compiled Windows executables alongside optional staging
-        timeout-minutes: 1
-        env:
-          PION_TOOLCHAIN_PUBLISH: ${{ vars.PION_TOOLCHAIN_PUBLISH }}
-          STAGE_TOOLCHAIN: >-
-            ${{ vars.PION_TOOLCHAIN_PUBLISH != 'off' &&
-                ((github.event_name == 'push' && github.ref == 'refs/heads/main') ||
-                 (github.event_name == 'merge_group' && startsWith(github.ref, 'refs/heads/gh-readonly-queue/main/'))) }}
-          RUN_CROSS: ${{ needs.changes.outputs.reuse_run_id == '' && needs.linux-arm64-bootstrap.result == 'success' }}
-        run: |
-          . scripts/ci-overlap-stage.sh
-          start_stage out/pionc_win.exe
-          rc=0
-          if [ "$RUN_CROSS" = true ]; then
-            sh tests/e2e/cross_toolchain/run_windows_artifacts.sh out/pionc_win.exe cross-win xapp-arm64_win.exe xapp-amd64_win.exe || rc=$?
-          fi
-          join_stage
-          exit "$rc"
 
       # This commit's prebuilt toolchain for downstream CI (`setup-pion` `mode: fetch`), built from
       # the compiler bootstrapped above, packaged, checked (it runs the compiler it just built) and
