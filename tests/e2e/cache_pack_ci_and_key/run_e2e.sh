@@ -1321,14 +1321,18 @@ jassert "$OUT7D" 'd["ok"] is True and d["removed_files"] >= 1 and d["failed_evic
 [ ! -e "$CAS7/testbin/$UCTMP_NAME" ] || fail "7d: testbin/$UCTMP_NAME survived pack-ci --max-mb 100!"
 [ ! -e "$CAS7/inflight/.last_sweep" ] || fail "7d: inflight/.last_sweep survived pack-ci!"
 
-# (7e) Mid-sweep peer arrival: `pack-ci` starts with empty `pins/` (so Step 0
-#      takes `quiescent=true` and passes `grace_ms=0`), then a peer acquires a
-#      live pin lock (without pinning the orphan) AFTER `.last_orphan_sweep` is
-#      written (proving Step 0 already unlocked) and BEFORE Phase 2 reaches the
-#      `testbin/` batch (`obj/` precedes `testbin/` in 64-file batches).
+# (7e) Mid-sweep peer arrival: `pack-ci` starts with only a dead (unlocked)
+#      pin in `pins/` (so Step 0 reaps it, takes `quiescent=true` and passes
+#      `grace_ms=0`), then a peer acquires a live pin lock (without pinning the
+#      orphan) after Step 0 unlocks `index.tsv.lock` and before Phase 2 reaches
+#      the `testbin/` batch (`obj/` precedes `testbin/` in 64-file batches).
 #      Phase 2 must recompute `batch_grace=60000` under `index.tsv.lock` so the
 #      fresh (<60s) `testbin/uctmp_*` survives; releasing the peer lock lets the
 #      next `pack-ci` sweep it immediately.
+#      Synchronization, not timing: Step 0 removes `pins/stale_7e.pin.lock` only
+#      while it holds `index.tsv.lock`, so once that file is gone a blocking
+#      `flock` on `index.tsv.lock` can never be taken before Step 0 and is
+#      granted no later than Step 0's unlock, while Phase 2 waits for it.
 CAS7E="$TMP_DIR/cas7e"
 UCTMP_LIVE="uctmp_fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
 python3 - "$CAS7E" "$PIONC" "$UCTMP_LIVE" <<'PY'
@@ -1338,10 +1342,11 @@ env = os.environ.copy()
 env["PION_CACHE_DIR"] = cas
 
 intervened = False
-for n_old in (512, 1024, 2048):
+for n_old in (512, 2048, 8192):
     shutil.rmtree(cas, ignore_errors=True)
     os.makedirs(os.path.join(cas, "obj"), exist_ok=True)
     os.makedirs(os.path.join(cas, "testbin"), exist_ok=True)
+    os.makedirs(os.path.join(cas, "pins"), exist_ok=True)
     old_t = time.time() - 120
     for i in range(n_old):
         p = os.path.join(cas, "obj", f"old_7e_{i:04d}.o")
@@ -1350,31 +1355,43 @@ for n_old in (512, 1024, 2048):
     up = os.path.join(cas, "testbin", uctmp)
     with open(up, "wb") as f:
         f.write(b"x")
+    # A dead peer session: nobody holds its lock, so Step 0 reaps both files
+    # under `index.tsv.lock` and still counts zero live pins.
+    stale_pin_lock = os.path.join(cas, "pins", "stale_7e.pin.lock")
+    open(os.path.join(cas, "pins", "stale_7e.pin"), "wb").close()
+    open(stale_pin_lock, "wb").close()
     stamp = os.path.join(cas, ".last_orphan_sweep")
-    idx_lock = os.path.join(cas, "index.tsv.lock")
+    idx_fd = os.open(os.path.join(cas, "index.tsv.lock"), os.O_CREAT | os.O_RDWR, 0o600)
+    peer_fd = -1
     proc = subprocess.Popen(
         [pionc, "cache", "pack-ci", "--max-mb", "100", "--json"],
         env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
     )
     deadline = time.time() + 30
-    while not os.path.exists(stamp):
-        if proc.poll() is not None or time.time() > deadline:
-            break
-    # Step 0 has finished with `quiescent=true` and unlocked `index.tsv.lock`.
-    # Grab `index.tsv.lock`, install a live peer pin (unrelated key), confirm
-    # `uctmp` is still on disk before Phase 2 reaches `testbin/`, then release.
-    idx_fd = os.open(idx_lock, os.O_CREAT | os.O_RDWR, 0o600)
-    peer_fd = -1
     try:
-        fcntl.flock(idx_fd, fcntl.LOCK_EX)
-        still_before_testbin = os.path.isfile(up)
-        if still_before_testbin:
-            os.makedirs(os.path.join(cas, "pins"), exist_ok=True)
-            with open(os.path.join(cas, "pins", "peer_live_7e.pin"), "w") as f:
-                f.write("unrelated_peer_key\n")
-            peer_fd = os.open(os.path.join(cas, "pins", "peer_live_7e.pin.lock"), os.O_CREAT | os.O_RDWR, 0o600)
-            fcntl.flock(peer_fd, fcntl.LOCK_EX)
-            intervened = True
+        while os.path.exists(stale_pin_lock) and not os.path.exists(stamp):
+            if proc.poll() is not None or time.time() > deadline:
+                break
+            time.sleep(0.0005)
+        if not os.path.exists(stale_pin_lock) or os.path.exists(stamp):
+            # Step 0 holds (or held) `index.tsv.lock`: queue behind it; Phase 2
+            # then waits for us before its first batch.
+            fcntl.flock(idx_fd, fcntl.LOCK_EX)
+            # `.last_orphan_sweep` is written after Step 0 unlocks and before
+            # Phase 2 locks, without `index.tsv.lock`.
+            while not os.path.exists(stamp):
+                if proc.poll() is not None or time.time() > deadline:
+                    break
+                time.sleep(0.0005)
+            still_before_testbin = os.path.exists(stamp) and os.path.isfile(up)
+            if still_before_testbin:
+                # Step 0 removed the emptied `pins/`.
+                os.makedirs(os.path.join(cas, "pins"), exist_ok=True)
+                with open(os.path.join(cas, "pins", "peer_live_7e.pin"), "w") as f:
+                    f.write("unrelated_peer_key\n")
+                peer_fd = os.open(os.path.join(cas, "pins", "peer_live_7e.pin.lock"), os.O_CREAT | os.O_RDWR, 0o600)
+                fcntl.flock(peer_fd, fcntl.LOCK_EX)
+                intervened = True
     finally:
         fcntl.flock(idx_fd, fcntl.LOCK_UN)
         os.close(idx_fd)
@@ -1386,10 +1403,12 @@ for n_old in (512, 1024, 2048):
         try:
             assert os.path.isfile(up), f"7e: fresh uctmp was swept despite mid-sweep peer lock: {d1}"
             assert not os.path.exists(os.path.join(cas, "obj", "old_7e_0000.o")), f"7e: old obj orphan not swept: {d1}"
+            assert not os.path.exists(stale_pin_lock), f"7e: dead pin lock not reaped: {d1}"
         finally:
             fcntl.flock(peer_fd, fcntl.LOCK_UN)
             os.close(peer_fd)
         break
+    print(f"7e: no intervention with {n_old} old objects, retrying", file=sys.stderr)
 assert intervened, "7e: failed to intervene between Step 0 unlock and Phase 2 testbin batch"
 r2 = subprocess.run([pionc, "cache", "pack-ci", "--max-mb", "100", "--json"], env=env, capture_output=True, text=True, check=True)
 d2 = json.loads(r2.stdout)
