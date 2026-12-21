@@ -7127,3 +7127,105 @@ test "POD snapshots retain the selected value after reassignment" {
     assert_eq(c.a + d.a, expected)
   }
 }
+
+///|
+fn pir_t_mono_push_stride[T](
+  vals : Array[T],
+  ints : Array[Int],
+  bytes : Array[Byte],
+  units : Array[Unit],
+  v : T,
+  k : Int,
+) -> Unit {
+  vals.push(v)
+  ints.push(k)
+  bytes.push((k & 255).to_byte())
+  units.push(())
+}
+
+///|
+test "mono non-RC Array::push uses inline fast path in native release only" {
+  let src =
+    #|pub struct Bag[T] {
+    #|  vals : Array[T]
+    #|  ints : Array[Int]
+    #|  bytes : Array[Byte]
+    #|  units : Array[Unit]
+    #|}
+    #|pub fn Bag::push_all[T](self : Bag[T], v : T, k : Int, b : Byte) -> Int {
+    #|  if k == -999999 {
+    #|    return 1 + self.push_all(v, k + 1, b)
+    #|  }
+    #|  self.vals.push(v)
+    #|  self.ints.push(k)
+    #|  self.bytes.push(b)
+    #|  self.units.push(())
+    #|  self.vals.length()
+    #|}
+    #|pub fn cold_push(xs : Array[Int], x : Int) -> Int {
+    #|  xs.push(x)
+    #|  xs.length()
+    #|}
+    #|pub fn use_bags(bi : Bag[Int64], bs : Bag[String], xs : Array[Int]) -> Int {
+    #|  bi.push_all(7L, 3, b'a') + bs.push_all("hi", 4, b'b') + cold_push(xs, 5)
+    #|}
+  let cr = check_source_files_full("mono_push", ["mono_push.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let rel = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "").ssa
+  let mono_i64 = pir_test_extract_fn_ssa(rel, "function w $pion_m_Bag__push_all__mono_Int64(")
+  assert_true(mono_i64.length() > 0 && !mono_i64.contains("@wh_b_"), "bad Bag__push_all__mono_Int64")
+  assert_eq(mono_i64.split("\n@pir_ap_f_").length() - 1, 4)
+  assert_true(mono_i64.contains("storel ") && mono_i64.contains("storew ") && mono_i64.contains("storeb "), mono_i64)
+  let str_body = pir_test_extract_fn_ssa(rel, "function w $pion_m_Bag__push_all__mono__ZO")
+  assert_true(str_body.length() > 0 && !str_body.contains("@wh_b_"), "bad _ZO mono body")
+  // Non-RC fields (Int, Byte, Unit) inline fast path; RC field (String/_ZO) stays out-of-line.
+  assert_eq(str_body.split("\n@pir_ap_f_").length() - 1, 3)
+  assert_true(str_body.contains("call $pion_arr_push_owned("), str_body)
+  let erased = pir_test_extract_fn_ssa(rel, "export function w $pion_m_Bag__push_all(")
+  assert_true(erased.length() > 0 && !erased.contains("@pir_ap_f_"), erased)
+  let cold = pir_test_extract_fn_ssa(rel, "export function w $pion_fn_cold_push(")
+  assert_true(cold.length() > 0 && !cold.contains("@pir_ap_f_"), cold)
+  let dev = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, false, "").ssa
+  let dev_i64 = pir_test_extract_fn_ssa(dev, "function w $pion_m_Bag__push_all__mono_Int64(")
+  assert_true(dev_i64.length() > 0 && !dev_i64.contains("@pir_ap_f_"), dev_i64)
+  let wasm = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "wasm32")
+  let wasm_i64 = pir_test_extract_fn_ssa(wasm.ssa, "function w $pion_m_Bag__push_all__mono_Int64(")
+  assert_true(wasm_i64.length() > 0 && !wasm_i64.contains("@pir_ap_f_"), wasm_i64)
+  match emit_wasm_from_ssa_units_prof_flags_checked([wasm.ssa], false, 0, 0, fn(_ : String) -> Unit { () }) {
+    Ok(bs) => assert_true(bs.length() > 8, "wasm32 mono push")
+    Err(e) => assert_true(false, e)
+  }
+}
+
+///|
+test "mono non-RC Array::push preserves values across capacity growth" {
+  for prealloc in [false, true] {
+    let vals : Array[Int64] = if prealloc { Array::with_capacity(64) } else { Array::new() }
+    let ints : Array[Int] = if prealloc { Array::with_capacity(64) } else { Array::new() }
+    let bytes : Array[Byte] = if prealloc { Array::with_capacity(64) } else { Array::new() }
+    let units : Array[Unit] = if prealloc { Array::with_capacity(64) } else { Array::new() }
+    let strs : Array[String] = if prealloc { Array::with_capacity(64) } else { Array::new() }
+    let s_ints : Array[Int] = Array::new()
+    let s_bytes : Array[Byte] = Array::new()
+    let s_units : Array[Unit] = Array::new()
+    let mut i = 0
+    while i < 64 {
+      pir_t_mono_push_stride(vals, ints, bytes, units, i.to_int64() * 10000000000L + 7L, i * 3 - 50)
+      pir_t_mono_push_stride(strs, s_ints, s_bytes, s_units, "v" + i.to_string(), i)
+      i = i + 1
+    }
+    assert_eq(vals.length(), 64)
+    assert_eq(ints.length(), 64)
+    assert_eq(bytes.length(), 64)
+    assert_eq(units.length(), 64)
+    assert_eq(strs.length(), 64)
+    let mut j = 0
+    while j < 64 {
+      assert_eq(vals[j], j.to_int64() * 10000000000L + 7L)
+      assert_eq(ints[j], j * 3 - 50)
+      assert_eq(bytes[j], ((j * 3 - 50) & 255).to_byte())
+      assert_eq(strs[j], "v" + j.to_string())
+      j = j + 1
+    }
+  }
+}
