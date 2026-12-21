@@ -38,6 +38,10 @@ typedef struct { int load, cls, lo, hi; uint offset; Ref slot; } ArmSlotPair;
 int arm64_slotpair(Ins *, uint padding, ArmSlotPair *);
 
 /* emit.c */
+typedef struct { uint lsb, width; } ArmUbfx;
+int arm64_ubfx(Fn *, Ins *, Ins *, Ins *, uint64_t, ArmUbfx *);
+uint32_t arm64_w32_mask(const Ins *, uint32_t);
+#define W32BIT(r) (INRANGE((r), IP0, R18) ? 0u : 1u << ((r) - R0))
 typedef struct ArmPageoffLs ArmPageoffLs;
 struct ArmPageoffLs {
 	const Con *con;

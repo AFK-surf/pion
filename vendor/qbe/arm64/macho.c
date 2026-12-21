@@ -2008,54 +2008,6 @@ me_mem_base_off(Ref r, Fn *fn, int *base_out, int64_t *off_out)
 	return 0;
 }
 
-static int
-me_w32_def_reg(const Ins *i, int cur_reg)
-{
-	if (i->op == Onop || i->op == Odbgloc)
-		return cur_reg;
-	if (i->op == Ocopy && req(i->to, i->arg[0]))
-		return cur_reg;
-	if (!isreg(i->to) || i->to.val == SP || i->to.val < R0 || i->to.val > LR)
-		return -1;
-	switch (i->op) {
-	case Oloadub:
-	case Oloaduh:
-	case Oloaduw:
-	case Oextub:
-	case Oextuh:
-	case Oextuw:
-		return i->to.val;
-	case Oadd:
-	case Osub:
-	case Oneg:
-	case Oand:
-	case Oor:
-	case Oxor:
-	case Oshl:
-	case Oshr:
-	case Osar:
-	case Oror:
-	case Omul:
-	case Odiv:
-	case Oudiv:
-	case Orem:
-	case Ourem:
-	case Oload:
-	case Oloadsw:
-	case Ocast:
-	case Ostosi:
-	case Ostoui:
-	case Odtosi:
-	case Odtoui:
-	case Ocopy:
-		return i->cls == Kw ? i->to.val : -1;
-	default:
-		if (i->cls == Kw && (INRANGE(i->op, Oflag, Oflag1) || isxsel(i->op)))
-			return i->to.val;
-		return -1;
-	}
-}
-
 static uint64_t *
 me_compute_gpr_out(Fn *fn)
 {
@@ -2794,7 +2746,7 @@ arm64_macho_fn1(Fn *fn, int far, uint64_t *gpr_out, uchar *tbzp, const TailPlan 
 		Ins *flag_ins = me_can_fuse_flag_cbz(b, cbz_ins, live_out);
 		uint tbz_bit = 0;
 		int tbz = 0;
-		int last_w32 = -1;
+		uint32_t w32_mask = 0;
 		if (!cbz_ins && !far && tbzp && tbzp[b->id]) {
 			/* the bit test goes into the branch like cbz's compare */
 			cbz_ins = arm64_tbz_ins(b, fn, &tbz_bit);
@@ -2811,7 +2763,7 @@ arm64_macho_fn1(Fn *fn, int far, uint64_t *gpr_out, uchar *tbzp, const TailPlan 
 			continue; /* empty return block only tail calls led to */
 		for (Ins *i = b->ins; i != &b->ins[b->nins]; i++) {
 			if (i == cbz_ins || i == flag_ins || i == tail) {
-				last_w32 = -1;
+				w32_mask = 0;
 				continue;
 			}
 			if (i == rccall) {
@@ -2819,12 +2771,11 @@ arm64_macho_fn1(Fn *fn, int far, uint64_t *gpr_out, uchar *tbzp, const TailPlan 
 				me_branch_sym(rcstub, 0x94000000u,
 					M.obj_fmt == OBJ_COFF ? IMAGE_REL_ARM64_BRANCH26 :
 					M.obj_fmt == OBJ_ELF ? R_AARCH64_CALL26 : ARM64_RELOC_BRANCH26);
-				last_w32 = -1;
+				w32_mask = 0;
 				rccall = 0;
 				continue;
 			}
 			if (arm64_moveback(b->ins, i, mov64)) {
-				last_w32 = me_w32_def_reg(i, last_w32);
 				continue;
 			}
 			{
@@ -2835,21 +2786,30 @@ arm64_macho_fn1(Fn *fn, int far, uint64_t *gpr_out, uchar *tbzp, const TailPlan 
 						strcpy(tailstub, rcstub);
 					else
 						rccall = rc;
-					last_w32 = me_w32_def_reg(i, last_w32);
 					continue;
 				}
 			}
 			if (i->op == Oextuw && req(i->to, i->arg[0])
-			&& isreg(i->to) && i->to.val == last_w32)
+			&& isreg(i->to) && i->to.val >= R0 && i->to.val <= LR && (w32_mask & W32BIT(i->to.val)))
 				continue;
+			ArmUbfx ub;
+			if (i->op == Oshr && i+1 < b->ins+b->nins && i+1 != cbz_ins
+			&& i+1 != flag_ins && i+1 != tail && i+1 != rccall
+			&& arm64_ubfx(fn, i, i+1, b->ins+b->nins, live_out, &ub)) {
+				uint32_t bit = W32BIT(i[1].to.val);
+				emit_u32((KWIDE(i->cls) ? 0xd3400000u : 0x53000000u)
+					| (ub.lsb << 16) | ((ub.lsb + ub.width - 1) << 10)
+					| (greg(i->arg[0].val) << 5) | greg(i[1].to.val));
+				w32_mask = ub.width <= 32 ? w32_mask | bit : w32_mask & ~bit;
+				i++;
+				continue;
+			}
 			ArmPageoffLs pl;
 			if (i->op == Ocopy && i + 1 < &b->ins[b->nins]
 			&& i + 1 != cbz_ins && i + 1 != flag_ins && i + 1 != tail && i + 1 != rccall
 			&& arm64_pageoff_ls(fn, i, i+1, &b->ins[b->nins], live_out, &pl)) {
 				me_loadaddr(pl.con, pl.base_r, &pl);
-				if (last_w32 == i->to.val)
-					last_w32 = -1;
-				last_w32 = me_w32_def_reg(i+1, last_w32);
+				w32_mask = arm64_w32_mask(i+1, arm64_w32_mask(i, w32_mask));
 				i++;
 				continue;
 			}
@@ -2868,9 +2828,7 @@ arm64_macho_fn1(Fn *fn, int far, uint64_t *gpr_out, uchar *tbzp, const TailPlan 
 							| (greg(i1->arg[0].val) << 10)
 							| (greg(i->arg[0].val) << 5)
 							| greg(i1->to.val));
-						if (last_w32 == i->to.val)
-							last_w32 = -1;
-						last_w32 = me_w32_def_reg(i1, last_w32);
+						w32_mask = arm64_w32_mask(i1, w32_mask);
 						i++;
 						continue;
 					}
@@ -2884,9 +2842,7 @@ arm64_macho_fn1(Fn *fn, int far, uint64_t *gpr_out, uchar *tbzp, const TailPlan 
 							| (greg(ra.val) << 10)
 							| (greg(i->arg[0].val) << 5)
 							| greg(i1->to.val));
-						if (last_w32 == i->to.val)
-							last_w32 = -1;
-						last_w32 = me_w32_def_reg(i1, last_w32);
+						w32_mask = arm64_w32_mask(i1, w32_mask);
 						i++;
 						continue;
 					}
@@ -2921,9 +2877,7 @@ arm64_macho_fn1(Fn *fn, int far, uint64_t *gpr_out, uchar *tbzp, const TailPlan 
 								| (sh << 10)
 								| (greg(ra_ref.val) << 5)
 								| greg(i1->to.val));
-							if (last_w32 == i->to.val)
-								last_w32 = -1;
-							last_w32 = me_w32_def_reg(i1, last_w32);
+							w32_mask = arm64_w32_mask(i1, w32_mask);
 							i++;
 							continue;
 						}
@@ -2945,7 +2899,7 @@ arm64_macho_fn1(Fn *fn, int far, uint64_t *gpr_out, uchar *tbzp, const TailPlan 
 				assert(pair.offset == me_slot(pair.slot, &e));
 				emit_u32(op | ((uint32_t)pair.load << 22) | ((pair.offset/w) << 15)
 					| (rhi << 10) | (29u << 5) | rlo);
-				last_w32 = -1;
+				w32_mask = arm64_w32_mask(i+1, arm64_w32_mask(i, w32_mask));
 				i++;
 				continue;
 			}
@@ -2995,8 +2949,7 @@ arm64_macho_fn1(Fn *fn, int far, uint64_t *gpr_out, uchar *tbzp, const TailPlan 
 									| (freg(r_hi) << 10)
 									| (greg(b0) << 5)
 									| freg(r_lo));
-							if (last_w32 == i->to.val || last_w32 == i1->to.val)
-								last_w32 = -1;
+							w32_mask = arm64_w32_mask(i+1, arm64_w32_mask(i, w32_mask));
 							i++;
 							continue;
 						}
@@ -3098,19 +3051,17 @@ arm64_macho_fn1(Fn *fn, int far, uint64_t *gpr_out, uchar *tbzp, const TailPlan 
 							me_emitins(&tmp1, &e);
 							/* csinc rd, ra, ra, cond (alias: cinc rd, ra, inv(cond)) */
 							emit_u32(0x1a800400u | (sf << 31) | (r << 16) | (cond << 12) | (r << 5) | r);
-							if (last_w32 == i->to.val)
-								last_w32 = -1;
-							last_w32 = me_w32_def_reg(i2, last_w32);
+							w32_mask = arm64_w32_mask(i2, w32_mask);
 							i += 2;
 							continue;
 						}
 					}
 				}
 			}
-			int next_w32 = me_w32_def_reg(i, last_w32);
+			uint32_t next_w32 = arm64_w32_mask(i, w32_mask);
 			Ins tmp = *i;
 			me_emitins(&tmp, &e);
-			last_w32 = next_w32;
+			w32_mask = next_w32;
 			if (i->op != Onop && i->op != Odbgloc)
 				mov64 = arm64_gpcopy(i) ? i : 0;
 		}

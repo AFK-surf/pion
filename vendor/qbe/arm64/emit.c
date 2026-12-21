@@ -1027,52 +1027,23 @@ arm64_mem_base_off(Ref r, Fn *fn, int *base_out, int64_t *off_out)
 	return 0;
 }
 
-static int
-w32_def_reg(const Ins *i, int cur_reg)
+uint32_t
+arm64_w32_mask(const Ins *i, uint32_t mask)
 {
-	if (i->op == Onop || i->op == Odbgloc)
-		return cur_reg;
-	if (i->op == Ocopy && req(i->to, i->arg[0]))
-		return cur_reg;
-	if (!isreg(i->to) || i->to.val == SP || i->to.val < R0 || i->to.val > LR)
-		return -1;
-	switch (i->op) {
-	case Oloadub:
-	case Oloaduh:
-	case Oloaduw:
-	case Oextub:
-	case Oextuh:
-	case Oextuw:
-		return i->to.val;
-	case Oadd:
-	case Osub:
-	case Oneg:
-	case Oand:
-	case Oor:
-	case Oxor:
-	case Oshl:
-	case Oshr:
-	case Osar:
-	case Oror:
-	case Omul:
-	case Odiv:
-	case Oudiv:
-	case Orem:
-	case Ourem:
-	case Oload:
-	case Oloadsw:
-	case Ocast:
-	case Ostosi:
-	case Ostoui:
-	case Odtosi:
-	case Odtoui:
-	case Ocopy:
-		return i->cls == Kw ? i->to.val : -1;
-	default:
-		if (i->cls == Kw && (INRANGE(i->op, Oflag, Oflag1) || isxsel(i->op)))
-			return i->to.val;
-		return -1;
-	}
+	uint32_t bit;
+
+	if (i->op == Ocall || i->op == Oswap)
+		return 0;
+	if (!isreg(i->to) || i->to.val < R0 || i->to.val > LR
+	|| (i->op == Ocopy && req(i->to, i->arg[0])))
+		return mask;
+	bit = W32BIT(i->to.val);
+	if ((i->cls == Kw && i->op != Oaddr && i->op != Osalloc
+		&& !(i->op == Ocopy && rtype(i->arg[0]) == RCon))
+	|| i->op == Oloadub || i->op == Oloaduh || i->op == Oloaduw
+	|| i->op == Oextub || i->op == Oextuh || i->op == Oextuw)
+		return mask | bit;
+	return mask & ~bit;
 }
 
 static uint64_t *
@@ -1190,6 +1161,43 @@ arm64_reg_dead_after(Fn *fn, Ins *start, Ins *end, Ref reg, uint64_t live_out)
 			return 1;
 	}
 	return (live_out & BIT(reg.val)) == 0;
+}
+
+int
+arm64_ubfx(Fn *fn, Ins *i, Ins *u, Ins *end, uint64_t live_out, ArmUbfx *out)
+{
+	uint bits = KWIDE(i->cls) ? 64 : 32, width;
+	Con *c;
+	uint64_t m;
+
+	if (i->op != Oshr || KBASE(i->cls) || !isreg(i->to) || i->to.val == SP
+	|| !isreg(i->arg[0]) || i->arg[0].val == SP || rtype(i->arg[1]) != RCon
+	|| !req(u->arg[0], i->to) || !isreg(u->to) || u->to.val == SP)
+		return 0;
+	c = &fn->con[i->arg[1].val];
+	if (c->type != CBits || c->bits.i < 1 || c->bits.i >= bits)
+		return 0;
+	out->lsb = c->bits.i;
+	if (u->op == Oextub || u->op == Oextuh)
+		width = u->op == Oextub ? 8 : 16;
+	else if (u->op == Oand && u->cls == i->cls && rtype(u->arg[1]) == RCon) {
+		c = &fn->con[u->arg[1].val];
+		if (c->type != CBits)
+			return 0;
+		m = c->bits.i;
+		if (bits == 32)
+			m &= UINT32_MAX;
+		if (!m || (m & (m+1)) || (m >> (bits-1)))
+			return 0;
+		width = 0;
+		while (m) {
+			width++;
+			m >>= 1;
+		}
+	} else
+		return 0;
+	out->width = width > bits - out->lsb ? bits - out->lsb : width;
+	return req(u->to, i->to) || arm64_reg_dead_after(fn, u+1, end, i->to, live_out);
 }
 
 /* A scaled low-12 relocation needs both S and A aligned, even for
@@ -1769,7 +1777,7 @@ Body:
 		Ins *flag_ins = can_fuse_flag_cbz(b, cbz_ins, live_out);
 		uint tbz_bit = 0;
 		int tbz = 0;
-		int last_w32 = -1;
+		uint32_t w32_mask = 0;
 		if (!cbz_ins && tbzp && tbzp[b->id]) {
 			/* the bit test goes into the branch like cbz's compare */
 			cbz_ins = arm64_tbz_ins(b, e->fn, &tbz_bit);
@@ -1790,18 +1798,17 @@ Body:
 			fprintf(e->f, "%s%d:\n", T.asloc, id0+b->id);
 		for (i=b->ins; i!=&b->ins[b->nins]; i++) {
 			if (i == cbz_ins || i == flag_ins || i == tail) {
-				last_w32 = -1;
+				w32_mask = 0;
 				continue;
 			}
 			if (i == rccall) {
 				/* the call whose argument move went: its register's stub */
 				fprintf(e->f, "\tbl\t%s%s\n", T.assym, rcstub);
-				last_w32 = -1;
+				w32_mask = 0;
 				rccall = 0;
 				continue;
 			}
 			if (arm64_moveback(b->ins, i, mov64)) {
-				last_w32 = w32_def_reg(i, last_w32);
 				continue;
 			}
 			{
@@ -1812,21 +1819,31 @@ Body:
 						strcpy(tailstub, rcstub);
 					else
 						rccall = rc;
-					last_w32 = w32_def_reg(i, last_w32);
 					continue;
 				}
 			}
 			if (i->op == Oextuw && req(i->to, i->arg[0])
-			&& isreg(i->to) && i->to.val == last_w32)
+			&& isreg(i->to) && i->to.val >= R0 && i->to.val <= LR && (w32_mask & W32BIT(i->to.val)))
 				continue;
+			ArmUbfx ub;
+			if (i->op == Oshr && i+1 < b->ins+b->nins && i+1 != cbz_ins
+			&& i+1 != flag_ins && i+1 != tail && i+1 != rccall
+			&& arm64_ubfx(fn, i, i+1, b->ins+b->nins, live_out, &ub)) {
+				uint32_t bit = W32BIT(i[1].to.val);
+				char rd[4];
+				strcpy(rd, rname(i[1].to.val, i->cls));
+				fprintf(e->f, "\tubfx\t%s, %s, #%u, #%u\n", rd,
+					rname(i->arg[0].val, i->cls), ub.lsb, ub.width);
+				w32_mask = ub.width <= 32 ? w32_mask | bit : w32_mask & ~bit;
+				i++;
+				continue;
+			}
 			ArmPageoffLs pl;
 			if (i->op == Ocopy && i + 1 < &b->ins[b->nins]
 			&& i + 1 != cbz_ins && i + 1 != flag_ins && i + 1 != tail && i + 1 != rccall
 			&& arm64_pageoff_ls(fn, i, i+1, &b->ins[b->nins], live_out, &pl)) {
 				emit_pageoff_ls(e->f, &pl);
-				if (last_w32 == i->to.val)
-					last_w32 = -1;
-				last_w32 = w32_def_reg(i+1, last_w32);
+				w32_mask = arm64_w32_mask(i+1, arm64_w32_mask(i, w32_mask));
 				i++;
 				continue;
 			}
@@ -1844,9 +1861,7 @@ Body:
 						strcpy(rm, rname(i->arg[1].val, i->cls));
 						strcpy(ra, rname(i1->arg[0].val, i->cls));
 						fprintf(e->f, "\tmsub\t%s, %s, %s, %s\n", rd, rn, rm, ra);
-						if (last_w32 == i->to.val)
-							last_w32 = -1;
-						last_w32 = w32_def_reg(i1, last_w32);
+						w32_mask = arm64_w32_mask(i1, w32_mask);
 						i++;
 						continue;
 					}
@@ -1860,9 +1875,7 @@ Body:
 						strcpy(rm, rname(i->arg[1].val, i->cls));
 						strcpy(ra, rname(ra_ref.val, i->cls));
 						fprintf(e->f, "\tmadd\t%s, %s, %s, %s\n", rd, rn, rm, ra);
-						if (last_w32 == i->to.val)
-							last_w32 = -1;
-						last_w32 = w32_def_reg(i1, last_w32);
+						w32_mask = arm64_w32_mask(i1, w32_mask);
 						i++;
 						continue;
 					}
@@ -1896,9 +1909,7 @@ Body:
 							strcpy(rbase, rname(ra_ref.val, i->cls));
 							strcpy(rsh, rname(i->arg[0].val, i->cls));
 							fprintf(e->f, "\t%s\t%s, %s, %s, %s #%u\n", opname, rd, rbase, rsh, shname, sh);
-							if (last_w32 == i->to.val)
-								last_w32 = -1;
-							last_w32 = w32_def_reg(i1, last_w32);
+							w32_mask = arm64_w32_mask(i1, w32_mask);
 							i++;
 							continue;
 						}
@@ -1914,7 +1925,7 @@ Body:
 				strcpy(hi, pair_rname(pair.hi, pair.cls));
 				fprintf(e->f, "\t%s\t%s, %s, [x29, #%u]\n",
 					pair.load ? "ldp" : "stp", lo, hi, pair.offset);
-				last_w32 = -1;
+				w32_mask = arm64_w32_mask(i+1, arm64_w32_mask(i, w32_mask));
 				i++;
 				continue;
 			}
@@ -1951,8 +1962,7 @@ Body:
 								fprintf(e->f, "\tldp\t%s, %s, [%s]\n", r1, r2, rb);
 							else
 								fprintf(e->f, "\tldp\t%s, %s, [%s, #%"PRIi64"]\n", r1, r2, rb, lo_off);
-							if (last_w32 == i->to.val || last_w32 == i1->to.val)
-								last_w32 = -1;
+							w32_mask = arm64_w32_mask(i+1, arm64_w32_mask(i, w32_mask));
 							i++;
 							continue;
 						}
@@ -2039,19 +2049,17 @@ Body:
 							emitins(i1, e);
 							strcpy(rbuf, rname(ra.val, i2->cls));
 							fprintf(e->f, "\tcinc\t%s, %s, %s\n", rbuf, rbuf, ctoa[cc_idx][inv]);
-							if (last_w32 == i->to.val)
-								last_w32 = -1;
-							last_w32 = w32_def_reg(i2, last_w32);
+							w32_mask = arm64_w32_mask(i2, w32_mask);
 							i += 2;
 							continue;
 						}
 					}
 				}
 			}
-			int next_w32 = w32_def_reg(i, last_w32);
+			uint32_t next_w32 = arm64_w32_mask(i, w32_mask);
 			Ins tmp = *i;
 			emitins(&tmp, e);
-			last_w32 = next_w32;
+			w32_mask = next_w32;
 			if (i->op != Onop && i->op != Odbgloc)
 				mov64 = arm64_gpcopy(i) ? i : 0;
 		}

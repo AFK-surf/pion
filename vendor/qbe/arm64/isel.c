@@ -929,7 +929,7 @@ is_shift_alu_pair(Fn *fn, Ins *d, Ins *u)
 	uint maxsh;
 
 	if (!d || (d->op != Oshl && d->op != Oshr && d->op != Osar && d->op != Oror)
-	|| KBASE(d->cls) || d->cls != u->cls
+	|| KBASE(d->cls)
 	|| (d->op == Oror && (u->op == Oadd || u->op == Osub))
 	|| rtype(d->to) != RTmp || isreg(d->to) || fn->tmp[d->to.val].nuse != 1
 	|| rtype(d->arg[0]) != RTmp || isreg(d->arg[0]) || fn->tmp[d->arg[0].val].slot != -1
@@ -939,6 +939,10 @@ is_shift_alu_pair(Fn *fn, Ins *d, Ins *u)
 	maxsh = d->cls == Kl ? 63u : 31u;
 	if (sc->type != CBits || (d->op == Oror ? !((uint)sc->bits.i & maxsh)
 		: sc->bits.i < 1 || sc->bits.i > (int64_t)maxsh))
+		return 0;
+	if (u->op == Oextub || u->op == Oextuh)
+		return d->op == Oshr && req(u->arg[0], d->to);
+	if (d->cls != u->cls)
 		return 0;
 	if (req(u->arg[1], d->to))
 		other = u->arg[0];
@@ -961,7 +965,8 @@ sink_shifted_alu(Fn *fn)
 	for (k=(int)b->nins-1; k>=2; k--) {
 		u = &b->ins[k];
 		if (KBASE(u->cls) || (u->op != Oadd && u->op != Osub
-		&& u->op != Oand && u->op != Oor && u->op != Oxor))
+		&& u->op != Oand && u->op != Oor && u->op != Oxor
+		&& u->op != Oextub && u->op != Oextuh))
 			continue;
 		/* Only the two local definitions can match. Pick the nearest
 		 * before walking back, so unrelated ALUs cost constant time. */
