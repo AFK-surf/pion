@@ -969,3 +969,48 @@ fn borrow_cert_slot_ptr(
     mention_cache, def_cache, eff_cache, eph_cleanup,
   )
 }
+
+///|
+/// True iff `s` is a direct native non-generic, non-`mut`, non-extern call whose
+/// only uses of `tmp` are bare value arguments at `agg_noescape` parameters with
+/// a matching flat aggregate ABI (zero coercion, zero RC header reads).
+fn borrow_cert_slot_call_noesc(pe : PirEmit, s : LStmt, tmp : String, flat_ty : Ty) -> Bool {
+  let g = pe.g
+  if g.target_wasm { return false }
+  match s {
+    LSCall(dest, _, CItem(ckey, ctargs, cdicts), cargs, cmut_outs, false, _) if dest != tmp &&
+      ctargs.length() == 0 && cdicts.length() == 0 && cmut_outs.length() == 0 && !starts_with_str(ckey, "ext:") => {
+      let cmask = pir_get_agg_noescape_mask(g, pe.lg, ckey)
+      if cmask == 0L { return false }
+      let cspec = match pir_resolve_citem(g, pe.lg, ckey, ctargs, cdicts, emit_mono=false) {
+        Some(sp) => sp
+        None => return false
+      }
+      let mut saw_tmp = false
+      let mut ci = 0
+      while ci < cargs.length() {
+        match cargs[ci] {
+          AVal(LVar(vn, vty)) if vn == tmp => {
+            if ci >= 62 || ci >= cspec.param_abi_tys.length() || ((cmask >> ci.to_int64()) & 1L) == 0L {
+              return false
+            }
+            let pabi = cspec.param_abi_tys[ci]
+            let same_kind = match (subst_ty(vty, g.cur_type_subst), subst_ty(pabi, g.cur_type_subst)) {
+              (TStruct(_, _), TStruct(_, _)) | (TTuple(_), TTuple(_)) => true
+              _ => false
+            }
+            if !same_kind || qbe_abi_ty(pabi) != "l" || qbe_needs_untyped_val_norm(g, vty, pabi) || qbe_needs_untyped_val_norm(g, flat_ty, pabi) {
+              return false
+            }
+            saw_tmp = true
+          }
+          AVal(ce) => if l_expr_mentions(ce, tmp) { return false }
+          AMut(ce) => if l_expr_mentions(ce, tmp) { return false }
+        }
+        ci = ci + 1
+      }
+      saw_tmp
+    }
+    _ => false
+  }
+}

@@ -441,13 +441,6 @@ fn pir_call_arg_is_flat_copy(
 }
 
 ///|
-/// Returns true iff `ty` is a 0-RC-field immutable flat-inline `val struct`
-/// safe to materialize from `Array.get` directly into an immortal stack buffer.
-fn pir_flat_pod_is_zero_rc(g : QbeGen, ty : Ty) -> Bool {
-  pir_flat_pod_stride(g, ty) > 0 && qbe_flat_struct_obj_mask(g, ty) == 0
-}
-
-///|
 /// Int already uses a packed scalar Option.
 fn pir_parse_opt_builtin(name : String, ty : Ty) -> Bool {
   match ty {
@@ -528,11 +521,12 @@ fn pir_try_emit_flat_get_stack_agg(
     TArray(e) | TFixedArray(e) | TImmArray(e) => e
     _ => ty
   }
-  if !pir_flat_pod_is_zero_rc(g, elem) {
-    return false
-  }
-  let stride = pir_flat_pod_stride(g, elem)
-  let nfields = stride / 8
+  let ftys = match pir_flat_elem_tys(g, elem) { Some(fs) => fs; None => return false }
+  if qbe_needs_untyped_val_norm(g, elem, ty) { return false }
+  let mut has_rc = false
+  for ft in ftys { if qbe_is_obj_ty(g, ft) { has_rc = true } }
+  if has_rc && pe.rc_scopes.length() == 0 { return false }
+  let stride = ftys.length() * 8
   let temps : Array[(String, Ty)] = []
   let av = pir_emit_expr_borrowed(pe, e0, temps)
   let il = qbe_as_l(g, pir_emit_expr_borrowed(pe, e1, temps))
@@ -542,15 +536,19 @@ fn pir_try_emit_flat_get_stack_agg(
     let dp = pir_emit_container_checked_dp(pe, e0, av.reg, e1, il)
     qbe_emit_arr_elem_addr(g, dp, il, stride)
   }
-  let obj = pir_alloc_stack_headerless_obj(g, stride, 4, 11)
+  let obj = pir_alloc_stack_headerless_obj(g, stride, 4, if has_rc { 3 } else { 11 })
   g.immortal_regs.set(obj, true)
   let mut fi = 0
-  while fi < nfields {
+  while fi < ftys.length() {
     let off = fi * 8
     let sp = pir_off_ptr(g, ep, off)
     let dp = pir_off_ptr(g, obj, off)
     let v = qbe_tmp(g)
     qbe_emit3(g, v, " =l loadl ", sp)
+    if has_rc && qbe_is_obj_ty(g, ftys[fi]) {
+      qbe_rc_inc(g, v, ftys[fi])
+      pe.rc_scopes[pe.rc_scopes.length() - 1].push(PirRcVar::{ name: "__sagg_f", ty: ftys[fi], is_slot: false, reg_or_slot: v })
+    }
     qbe_emit4(g, "storel ", v, ", ", dp)
     fi = fi + 1
   }
@@ -947,7 +945,7 @@ fn pir_collect_agg_cands_pass1(
               ((bname == "Pion.Array.get" ||
                 bname == "Pion.FixedArray.get" ||
                 bname == "Pion.ImmArray.get") &&
-                pir_flat_pod_is_zero_rc(g, ty)) ||
+                pir_flat_pod_stride(g, ty) > 0) ||
               ((bname == "Pion.String.as_view" ||
                 bname == "Pion.Bytes.as_view" ||
                 bname == "Pion.ImmBytes.as_view" ||
