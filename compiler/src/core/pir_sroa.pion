@@ -711,10 +711,12 @@ fn pir_agg_var_noescape_in_block(
   depth : Int,
   visiting : Array[String],
   incomplete : Array[Bool],
+  wide_ret~ : Bool = false,
 ) -> Bool {
   let mut i = 0
   while i < blk.stmts.length() {
     let ok = match blk.stmts[i] {
+      LSReturn(e) if wide_ret && qbe_wide_ok_ctor_var(g, e) == v => true
       LSLet(_, _, e) | LSAssign(_, e) | LSReturn(e) | LSAssert(e, _, _) =>
         pir_agg_expr_noescape(g, e, v)
       LSLetTuple(_, _, e) =>
@@ -776,8 +778,8 @@ fn pir_agg_var_noescape_in_block(
       }
       LSIf(c, tb, eb, _, _) =>
         pir_agg_expr_noescape(g, c, v) &&
-        pir_agg_var_noescape_in_block(g, lg, tb, v, depth, visiting, incomplete) &&
-        pir_agg_var_noescape_in_block(g, lg, eb, v, depth, visiting, incomplete)
+        pir_agg_var_noescape_in_block(g, lg, tb, v, depth, visiting, incomplete, wide_ret=wide_ret) &&
+        pir_agg_var_noescape_in_block(g, lg, eb, v, depth, visiting, incomplete, wide_ret=wide_ret)
       LSMatch(sc, _, arms, _, _) => {
         let sc_is_v = match sc {
           LVar(sn, _) => sn == v
@@ -789,7 +791,7 @@ fn pir_agg_var_noescape_in_block(
           if sc_is_v && pir_pat_binds_top_var(arms[j].pat) {
             mok = false
           } else if !pir_pat_binds_var(arms[j].pat, v) {
-            if !pir_agg_var_noescape_in_block(g, lg, arms[j].body, v, depth, visiting, incomplete) {
+            if !pir_agg_var_noescape_in_block(g, lg, arms[j].body, v, depth, visiting, incomplete, wide_ret=wide_ret) {
               mok = false
             }
           }
@@ -797,7 +799,7 @@ fn pir_agg_var_noescape_in_block(
         }
         mok
       }
-      LSLoop(body) => pir_agg_var_noescape_in_block(g, lg, body, v, depth, visiting, incomplete)
+      LSLoop(body) => pir_agg_var_noescape_in_block(g, lg, body, v, depth, visiting, incomplete, wide_ret=wide_ret)
       LSBreak | LSContinue | LSPanic(_, _) => true
     }
     if !ok {
@@ -878,12 +880,17 @@ fn pir_get_agg_noescape_mask_in(
         Some(lfn) => {
           visiting.push(key)
           let local_inc : Array[Bool] = [false]
+          let wide_ret = starts_with_str(key, "fn:") && qbe_sret_wide_tuple_elems(g, lfn.ret_ty) is Some(_)
           let mut mask : Int64 = 0L
           let mut pi = 0
           while pi < lfn.params.length() && pi < 62 {
-            if !lfn.params[pi].is_mut && pir_ty_is_stack_agg_param(g, lfn.params[pi].ty) &&
-              pir_agg_var_noescape_in_block(g, lg, lfn.body, lfn.params[pi].name, depth, visiting, local_inc) {
-              mask = mask | (1L << pi.to_int64())
+            let p = lfn.params[pi]
+            if !p.is_mut && pir_ty_is_stack_agg_param(g, p.ty) {
+              let copied = wide_ret && (match lfn.body.tail { Some(te) => qbe_wide_ok_ctor_var(g, te) == p.name; None => false })
+              let body = if copied { LBlock::{ stmts: lfn.body.stmts, tail: None } } else { lfn.body }
+              if pir_agg_var_noescape_in_block(g, lg, body, p.name, depth, visiting, local_inc, wide_ret=wide_ret) {
+                mask = mask | (1L << pi.to_int64())
+              }
             }
             pi = pi + 1
           }
@@ -980,7 +987,10 @@ fn pir_collect_agg_cands_pass1(
         pir_collect_agg_cands_pass1(g, lg, tb, mut_vars, bv_cands, cand_order, cand_set)
         pir_collect_agg_cands_pass1(g, lg, eb, mut_vars, bv_cands, cand_order, cand_set)
       }
-      LSMatch(_, sty, arms, _, _) => {
+      LSMatch(_, sty, arms, mdest, mty) => {
+        if mdest.length() > 0 && !mut_vars.contains(mdest) && !cand_set.contains(mdest) && qbe_sret_val_struct_pod(g, mty) is Some(_) {
+          cand_set.set(mdest, true); cand_order.push(mdest)
+        }
         let mut j = 0
         while j < arms.length() {
           let pv : Array[String] = []
@@ -1103,6 +1113,7 @@ fn pir_mark_agg_escapes_block(
   while i < blk.stmts.length() {
     match blk.stmts[i] {
       LSReturn(LVar(_, _)) if cands.contains("") => ()
+      LSReturn(e) if cands.contains("") && qbe_wide_ok_ctor_var(g, e).length() > 0 => ()
       LSLet(_, _, e) | LSAssign(_, e) | LSReturn(e) | LSAssert(e, _, _) =>
         pir_mark_agg_escapes_expr(g, e, cands, escaped)
       LSLetTuple(_, _, e) =>
@@ -1171,7 +1182,7 @@ fn pir_mark_agg_escapes_block(
         pir_mark_agg_escapes_block(g, lg, tb, cands, escaped)
         pir_mark_agg_escapes_block(g, lg, eb, cands, escaped)
       }
-      LSMatch(sc, _, arms, mdest, _) => {
+      LSMatch(sc, _, arms, mdest, mty) => {
         match sc {
           LVar(sn, _) =>
             if cands.contains(sn) && !escaped.contains(sn) {
@@ -1187,10 +1198,15 @@ fn pir_mark_agg_escapes_block(
             }
           _ => pir_mark_agg_escapes_expr(g, sc, cands, escaped)
         }
-        let mut j = 0
-        while j < arms.length() {
-          pir_mark_agg_escapes_block(g, lg, arms[j].body, cands, escaped)
-          j = j + 1
+        let pod = mdest.length() > 0 && cands.get(mdest).unwrap_or(false) && qbe_sret_val_struct_pod(g, mty) is Some(_)
+        for arm in arms {
+          match (pod, arm.body.tail) {
+            (true, Some(LVar(tv, _))) => {
+              if cands.contains(tv) { cands.set(" " + mdest + " " + tv, true) }
+              pir_mark_agg_escapes_block(g, lg, LBlock::{ stmts: arm.body.stmts, tail: None }, cands, escaped)
+            }
+            _ => pir_mark_agg_escapes_block(g, lg, arm.body, cands, escaped)
+          }
         }
       }
       LSLoop(body) => pir_mark_agg_escapes_block(g, lg, body, cands, escaped)
@@ -1241,13 +1257,13 @@ fn pir_collect_noescape_local_aggs(
   if copy_ret {
     // A sret `Result` function copies `return r` / tail `r` word-wise into `%__sret` (+1 payload).
     cands.set("", true)
-    match blk.tail {
-      Some(LVar(_, _)) => pir_mark_agg_escapes_block(g, lg, LBlock::{ stmts: blk.stmts, tail: None }, cands, escaped)
-      _ => pir_mark_agg_escapes_block(g, lg, blk, cands, escaped)
-    }
-  } else {
-    pir_mark_agg_escapes_block(g, lg, blk, cands, escaped)
   }
+  let copied = copy_ret && (match blk.tail {
+    Some(e) => e is LVar(_, _) || qbe_wide_ok_ctor_var(g, e).length() > 0
+    None => false
+  })
+  let body = if copied { LBlock::{ stmts: blk.stmts, tail: None } } else { blk }
+  pir_mark_agg_escapes_block(g, lg, body, cands, escaped)
   qbe_wide_alias_escapes(cands, escaped, mut_vars)
   i = 0
   while i < active_order.length() {

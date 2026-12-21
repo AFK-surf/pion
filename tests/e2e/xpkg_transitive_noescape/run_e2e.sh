@@ -47,9 +47,10 @@ assert m, "main not found"
 body = m.group(1)
 fills = re.findall(r"call \$\S*Key__fill\((l [^,]+),", body)
 heap = [a for a in fills if a == "l 0"]
-# An sret `l 0` makes `Key::fill` heap-box its result: only the eleven negatives and the
-# key `Router::new` keeps may do that (not the one `Router::receive` gets).
-assert len(fills) >= 13 and len(heap) == 12, "Key::fill sret args %s:\n%s" % (fills, body)
+# Since pionc-v0.47, Router::maybe -> Option[Key] copies the four-field POD val struct
+# into wide %__sret. Key::fill uses a stack slot, but rs.push(r.maybe(...)) still boxes
+# eight returned keys. Only ten escaping cases and Router::new pass `l 0` to Key::fill.
+assert len(fills) >= 13 and len(heap) == 11, "Key::fill sret args %s:\n%s" % (fills, body)
 assert "_fn_address(" in body, "address call not found:\n" + body
 print("xpkg_transitive_noescape SSA: %d Key::fill calls, %d heap sret (negatives only)" % (len(fills), len(heap)))
 PY

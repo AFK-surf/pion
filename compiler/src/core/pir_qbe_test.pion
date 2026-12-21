@@ -6834,3 +6834,161 @@ test "pir_verify_boundary generic cache and read-only loop" {
   assert_true(j2_extract_fn(ssa, "function w $pion_fn_first(").contains("call $pion_panic("), ssa)
   assert_true(j2_extract_fn(ssa, "function w $pion_fn_second(").contains("call $pion_fn_quotient"), ssa)
 }
+
+///|
+/// Keep loop guards in the fixtures so inlining cannot erase the ABI boundary.
+fn pir_wide_result(x : Int64) -> Result[PirSretScalar3, Int] {
+  while x < 0L { return Err(17) }
+  Ok(PirSretScalar3::{ a: x, b: x + 1L, c: x + 2L })
+}
+
+///|
+fn pir_wide_wrap(d : PirSretScalar3) -> Result[PirSretScalar3, Int] {
+  return Ok(d)
+}
+
+///|
+fn pir_wide_fract(x : Int64) -> PirSretScalar3 {
+  match pir_wide_result(x) {
+    Ok(d) => d
+    Err(e) => PirSretScalar3::{ a: e.to_int64(), b: 0L, c: 0L }
+  }
+}
+
+///|
+fn pir_wide_option(x : Int64) -> Option[PirSretScalar3] {
+  while x < 0L { return None }
+  Some(PirSretScalar3::{ a: x, b: x + 1L, c: x + 2L })
+}
+
+///|
+fn pir_wide_saved(x : Int64) -> () -> Option[PirSretScalar3] {
+  let v = pir_wide_option(x)
+  fn() -> Option[PirSretScalar3] { v }
+}
+
+///|
+fn pir_wide_mut(x : Int64) -> Option[PirSretScalar3] {
+  let mut v = pir_wide_option(x)
+  if !v.is_some() { v = pir_wide_option(42L) }
+  v
+}
+
+///|
+trait PirWideWrap {
+  fn wrap(self : Self, d : PirSretScalar3) -> Result[PirSretScalar3, Int]
+}
+
+///|
+struct PirWideReceiver { k : Int64 }
+
+///|
+impl PirWideWrap for PirWideReceiver {
+  fn wrap(self : PirWideReceiver, d : PirSretScalar3) -> Result[PirSretScalar3, Int] {
+    while self.k < 0L { return Err(17) }
+    return Ok(d)
+  }
+}
+
+///|
+fn pir_wide_method(r : PirWideReceiver) -> Result[PirSretScalar3, Int] {
+  let d = PirSretScalar3::{ a: r.k, b: r.k + 1L, c: r.k + 2L }
+  r.wrap(d)
+}
+
+///|
+fn pir_wide_push(x : Int64, out : Array[PirSretScalar3]) -> Unit {
+  let r = pir_wide_result(x)
+  let v = match r { Ok(d) => d; Err(_) => pir_sret_mk_scalar(1L) }
+  out.push(v)
+}
+
+///|
+test "pir_wide_pod lifetimes" {
+  let a : Array[PirSretScalar3] = []
+  let opts : Array[Option[PirSretScalar3]] = []
+  let saved = pir_wide_saved(23L)
+  let method = pir_wide_method(PirWideReceiver::{ k: 31L })
+  for i in 0..<32 {
+    let x = i.to_int64()
+    a.push(pir_wide_fract(x))
+    pir_wide_push(x, a)
+    opts.push(pir_wide_option(x))
+  }
+  opts.push(pir_wide_option(-1L))
+  assert_true(!opts[32].is_some(), "None remains absent")
+  assert_eq(pir_wide_fract(-1L).a, 17L)
+  for i in 0..<32 {
+    let x = i.to_int64()
+    for d in [a[2 * i], a[2 * i + 1], opts[i].unwrap_or(pir_sret_mk_scalar(-1L))] {
+      assert_eq(d.a, x)
+      assert_eq(d.b, x + 1L)
+      assert_eq(d.c, x + 2L)
+    }
+    let v = match pir_wide_wrap(a[i]) { Ok(d) => d; Err(_) => a[0] }
+    assert_eq(v.c, a[i].c)
+  }
+  assert_eq(saved().unwrap_or(pir_sret_mk_scalar(-1L)).c, 25L)
+  assert_eq(pir_wide_mut(-1L).unwrap_or(pir_sret_mk_scalar(-1L)).b, 43L)
+  assert_eq(pir_wide_mut(9L).unwrap_or(pir_sret_mk_scalar(-1L)).c, 11L)
+  assert_eq(match method { Ok(d) => d.c; Err(_) => 0L }, 33L)
+}
+
+///|
+test "pir_wide_pod SSA and wasm32" {
+  let src =
+    #|val struct Pod { a : Int64; b : Int64; c : Int64; d : Int64 }
+    #|pub fn pod_result(x : Int64) -> Result[Pod, Int] {
+    #|  while x < 0L { return Err(17) }
+    #|  Ok(Pod::{ a: x, b: x + 1L, c: x + 2L, d: x + 3L })
+    #|}
+    #|pub fn pod_wrap(p : Pod) -> Result[Pod, Int] {
+    #|  while p.a < 0L { return Err(17) }
+    #|  Ok(p)
+    #|}
+    #|pub fn pod_use(x : Int64, fallback : Pod) -> Int64 {
+    #|  let p = Pod::{ a: x, b: x, c: x, d: x }
+    #|  let r = pod_wrap(p)
+    #|  let v = match r { Ok(d) => d; Err(_) => fallback }
+    #|  v.a + v.d
+    #|}
+    #|pub fn pod_fract(x : Int64) -> Pod {
+    #|  match pod_result(x) {
+    #|    Ok(d) => d
+    #|    Err(_) => Pod::{ a: 0L, b: 0L, c: 0L, d: 0L }
+    #|  }
+    #|}
+    #|pub fn pod_opt(x : Int64) -> Option[Pod] {
+    #|  while x < 0L { return None }
+    #|  Some(Pod::{ a: x, b: x, c: x, d: x })
+    #|}
+    #|pub fn pod_escape(x : Int64, out : Array[Option[Pod]]) -> Bool {
+    #|  let v = pod_opt(x)
+    #|  out.push(v)
+    #|  v.is_some()
+    #|}
+    #|pub fn pod_saved(x : Int64) -> () -> Option[Pod] {
+    #|  let v = pod_opt(x)
+    #|  fn() -> Option[Pod] { v }
+    #|}
+  let cr = check_source_files_full("wide_pod", ["wide_pod.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let ssa = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "").ssa
+  for name in ["pod_result", "pod_wrap", "pod_opt", "pod_use"] {
+    let body = pir_test_extract_fn_ssa(ssa, "$pion_fn_" + name + "(")
+    assert_true(body.length() > 0 && !body.contains("$pion_alloc_uninit") && !pqt_has_box(body), name + body)
+    if name == "pod_use" {
+      assert_true(body.contains("call $pion_fn_pod_wrap(") && body.contains("blit ") && !body.contains("wide_tup"), body)
+    } else {
+      assert_true(body.contains("%__sret"), body)
+    }
+  }
+  let fract = pir_test_extract_fn_ssa(ssa, "$pion_fn_pod_fract(")
+  assert_true(fract.contains("@sret_vs_alloc_") && !fract.contains("@sret_vs_pass_"), fract)
+  assert_true(ssa.contains("wide_opt4("), ssa)
+  let wasm = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "wasm32")
+  match emit_wasm_from_ssa_units_prof_flags_checked([wasm.ssa], false, 0, 0, fn(_ : String) -> Unit { () }) {
+    Ok(bs) => assert_true(bs.length() > 8, "wasm32 wide POD")
+    Err(e) => assert_true(false, e)
+  }
+}
