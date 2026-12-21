@@ -499,6 +499,7 @@ int64_t  pion_poll_wakeup_open(void *w_ptr);
 int32_t  pion_poll_wakeup_signal(void *w_ptr, int32_t write_fd);
 int32_t  pion_poll_wakeup_drain(void *w_ptr, int32_t read_fd);
 void     pion_poll_wakeup_close(void *w_ptr, int32_t read_fd, int32_t write_fd);
+int32_t  pion_net_last_errno(void *w_ptr);
 
 /* Portable SIMD Vector & Quantized INT8 Matvec Primitives (P75-B, 3-entrypoint ABI).
  * Provided by the optional libpionrt_simd.a archive (not libpionrt.a); when

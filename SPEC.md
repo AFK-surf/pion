@@ -2193,6 +2193,7 @@ Process `argv` and `env_get` are UTF-8 on Windows too (see `pion_world_init` / `
   returns `false` on Wasm32)
 - `int32_t pion_poll_wakeup_drain(void *w, int32_t read_fd);` (`poll_wakeup_drain(w, read_fd : Int) -> Int`; drains pending wakeups, returning `> 0` if woken, `0` if empty, `-1` on error/Wasm32)
 - `void    pion_poll_wakeup_close(void *w, int32_t read_fd, int32_t write_fd);` (`poll_wakeup_close(w, read_fd : Int, write_fd : Int) -> Unit`; no-op on Wasm32)
+- `int32_t pion_net_last_errno(void *w);` (`net_last_errno(w) -> Int`; calling thread's raw OS socket/poll error: `errno` on POSIX, `WSAGetLastError()` on Windows, `0` on Wasm32)
 
 ### 4.3 Profiler Runtime (`runtime/pion_prof.h`, `runtime/pion_prof.c` → `libpionrt_prof.a`)
 
