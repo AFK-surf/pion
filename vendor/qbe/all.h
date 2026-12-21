@@ -599,6 +599,8 @@ int qbe_noslot(Fn *, int);
 char *strf(Pool, char *, ...);
 uint32_t intern(char *);
 char *str(uint32_t);
+void setalign(uint32_t, uint);
+uint getalign(uint32_t);
 static inline int
 isreg(Ref r)
 {

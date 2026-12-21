@@ -302,7 +302,11 @@ p116_gpr_ref(Fn *fn)
 				live = call_pres;
 				if (rtype(b->jmp.arg) == RCall)
 					live |= arm64_retregs(b->jmp.arg, 0) & all_reg;
-				else
+				else if (fn->retok == 1) {
+					/* simpljmp saved the original return before merging. */
+					if (rtype(fn->retarg) == RCall)
+						live |= arm64_retregs(fn->retarg, 0) & all_reg;
+				} else
 					live |= BIT(R0) | BIT(R1) | BIT(V0) | BIT(V1) | BIT(V2) | BIT(V3);
 			} else if (b->jmp.type == Jhlt) {
 				live = 0;

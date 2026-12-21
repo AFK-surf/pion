@@ -1105,7 +1105,11 @@ arm64_compute_gpr_out(Fn *fn)
 				live = call_pres;
 				if (rtype(b->jmp.arg) == RCall)
 					live |= arm64_retregs(b->jmp.arg, 0) & all_reg;
-				else
+				else if (fn->retok == 1) {
+					/* simpljmp saved the original return before merging. */
+					if (rtype(fn->retarg) == RCall)
+						live |= arm64_retregs(fn->retarg, 0) & all_reg;
+				} else
 					live |= BIT(R0) | BIT(R1) | BIT(V0) | BIT(V1) | BIT(V2) | BIT(V3);
 			} else if (b->jmp.type == Jhlt) {
 				live = 0;
@@ -1186,6 +1190,94 @@ arm64_reg_dead_after(Fn *fn, Ins *start, Ins *end, Ref reg, uint64_t live_out)
 			return 1;
 	}
 	return (live_out & BIT(reg.val)) == 0;
+}
+
+/* A scaled low-12 relocation needs both S and A aligned, even for
+ * targets where an unaligned access itself would be valid. */
+int
+arm64_pageoff_ls(Fn *fn, Ins *i, Ins *ls, Ins *end, uint64_t live_out, ArmPageoffLs *out)
+{
+	const Con *c;
+	Ref val;
+	int store, k;
+	struct Access { const char *op; uint32_t enc; int sz, cls; };
+	static const struct Access access[] = {
+		[Ostoreb] = {"strb", 0x39000000u, 1, Kw},
+		[Ostoreh] = {"strh", 0x79000000u, 2, Kw},
+		[Ostorew] = {"str",  0xb9000000u, 4, Kw},
+		[Ostorel] = {"str",  0xf9000000u, 8, Kl},
+		[Ostores] = {"str",  0xbd000000u, 4, Ks},
+		[Ostored] = {"str",  0xfd000000u, 8, Kd},
+		[Oloadsb] = {"ldrsb", 0x39c00000u, 1, Kw},
+		[Oloadub] = {"ldrb",  0x39400000u, 1, Kw},
+		[Oloadsh] = {"ldrsh", 0x79c00000u, 2, Kw},
+		[Oloaduh] = {"ldrh",  0x79400000u, 2, Kw},
+		[Oloadsw] = {"ldr",   0xb9400000u, 4, Kw},
+		[Oloaduw] = {"ldr",   0xb9400000u, 4, Kw},
+	};
+	static const struct Access load[] = {
+		[Kw] = {"ldr", 0xb9400000u, 4, Kw},
+		[Kl] = {"ldr", 0xf9400000u, 8, Kl},
+		[Ks] = {"ldr", 0xbd400000u, 4, Ks},
+		[Kd] = {"ldr", 0xfd400000u, 8, Kd},
+	};
+	struct Access a;
+
+	if (i->op != Ocopy || i->cls != Kl || !isreg(i->to)
+	|| i->to.val < R0 || i->to.val >= SP || rtype(i->arg[0]) != RCon)
+		return 0;
+	c = &fn->con[i->arg[0].val];
+	if (c->type != CAddr || c->sym.type != SGlo
+	|| (T.windows && c->bits.i)
+	|| (T.apple && (c->bits.i < -(1LL<<23) || c->bits.i >= (1LL<<23))))
+		return 0;
+	store = isstore(ls->op);
+	if ((!store && !isload(ls->op)) || !req(ls->arg[store], i->to))
+		return 0;
+	k = ls->cls;
+	if (ls->op == Oload)
+		a = load[k];
+	else if (k == Kl && ls->op == Oloadsb)
+		a = (struct Access){"ldrsb", 0x39800000u, 1, Kl};
+	else if (k == Kl && ls->op == Oloadsh)
+		a = (struct Access){"ldrsh", 0x79800000u, 2, Kl};
+	else if (k == Kl && ls->op == Oloadsw)
+		a = (struct Access){"ldrsw", 0xb9800000u, 4, Kl};
+	else
+		a = access[ls->op];
+	if (a.sz > 1 && (getalign(c->sym.id) < (uint)a.sz
+	|| ((uint64_t)c->bits.i & (a.sz-1))))
+		return 0;
+	val = store ? ls->arg[0] : ls->to;
+	if (store && req(val, i->to))
+		return 0;
+	if (!req(val, i->to) && !arm64_reg_dead_after(fn, ls+1, end, i->to, live_out))
+		return 0;
+	int fp = KBASE(a.cls);
+	int zero = store && !fp && rtype(val) == RCon
+		&& fn->con[val.val].type == CBits && fn->con[val.val].bits.i == 0;
+	if (!zero && (!isreg(val) || (fp ? val.val < V0 : val.val < R0 || val.val >= SP)))
+		return 0;
+	*out = (ArmPageoffLs){c, a.op, a.enc, store, a.sz, i->to.val, val.val, a.cls, fp, zero};
+	return 1;
+}
+
+static void
+emit_pageoff_ls(FILE *f, ArmPageoffLs *pl)
+{
+	char base[4], off[32] = "";
+	const char *l = str(pl->con->sym.id);
+	const char *p = T.windows || *l == '"' ? "" : T.assym;
+	const char *lo = T.apple ? "" : T.windows ? ":lo12:" : "#:lo12:";
+	const char *val;
+
+	strcpy(base, rname(pl->base_r, Kl));
+	val = pl->val_zero ? (pl->val_cls == Kl ? "xzr" : "wzr") : rname(pl->val_r, pl->val_cls);
+	if (pl->con->bits.i)
+		snprintf(off, sizeof off, "%+" PRIi64, pl->con->bits.i);
+	fprintf(f, "\tadrp\t%s, %s%s%s%s\n", base, p, l, T.apple ? "@page" : "", off);
+	fprintf(f, "\t%s\t%s, [%s, %s%s%s%s%s]\n", pl->op, val, base, lo, p, l,
+		T.apple ? "@pageoff" : "", off);
 }
 
 static uint64_t
@@ -1727,6 +1819,17 @@ Body:
 			if (i->op == Oextuw && req(i->to, i->arg[0])
 			&& isreg(i->to) && i->to.val == last_w32)
 				continue;
+			ArmPageoffLs pl;
+			if (i->op == Ocopy && i + 1 < &b->ins[b->nins]
+			&& i + 1 != cbz_ins && i + 1 != flag_ins && i + 1 != tail && i + 1 != rccall
+			&& arm64_pageoff_ls(fn, i, i+1, &b->ins[b->nins], live_out, &pl)) {
+				emit_pageoff_ls(e->f, &pl);
+				if (last_w32 == i->to.val)
+					last_w32 = -1;
+				last_w32 = w32_def_reg(i+1, last_w32);
+				i++;
+				continue;
+			}
 			if (i + 1 < &b->ins[b->nins] && i + 1 != cbz_ins && i + 1 != flag_ins
 			&& i->op == Omul && KBASE(i->cls) == 0
 			&& isreg(i->to) && isreg(i->arg[0]) && isreg(i->arg[1])) {
