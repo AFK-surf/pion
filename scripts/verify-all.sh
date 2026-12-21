@@ -488,7 +488,7 @@ sh "$ROOT_DIR/tests/e2e/p29a_multi_target/run_e2e.sh" "$PIONC2"  # shard 1
 PION_SHARD=1/4 sh "$ROOT_DIR/tests/e2e/p144_unit_chunk_action_cache/run_e2e.sh" "$PIONC2"  # shard 2
 # E2E: `pionc test --no-run [-o <out>]` and decoupled dependency cache (`PION_DEP_CACHE_DIR`/`PION_GIT_CACHE_DIR`/`PION_REGISTRY_CACHE_DIR`).
 sh "$ROOT_DIR/tests/e2e/test_norun_and_dep_cache/run_e2e.sh" "$PIONC2"  # shard 2
-sh "$ROOT_DIR/std/tls/e2e/run_e2e.sh" "$PIONC2"  # shard 1
+sh "$ROOT_DIR/std/tls/e2e/run_e2e.sh" "$PIONC2"  # shard 2
 # E2E: testmeta CAS fast path, streaming test SSA, and invalidation soundness.
 sh "$ROOT_DIR/tests/e2e/testmeta_cas/run_e2e.sh" "$PIONC2"  # shard 1
 # Folded [4/6] std/* + text_stats + regex 13/13 ReDoS + init + doc, strict .pionstub, dogfood release apps, [5/6] standalone e2e, and [6/6] TLS/flagship.

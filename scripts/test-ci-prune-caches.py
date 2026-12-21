@@ -79,7 +79,7 @@ class Protection(unittest.TestCase):
             p.execute(self.args, HEAD, self.keys, NOW)
 
     def test_missing_or_partial(self):
-        for i in range(1, 7):
+        for i in range(1, 1 + len(self.keys[0]) + len(self.keys[1])):
             row = self.rows.pop(i)
             with self.assertRaises(ValueError):
                 self.execute()
@@ -100,7 +100,7 @@ class Protection(unittest.TestCase):
 
     def test_protection(self):
         for i, key in enumerate(("new-tool", "msys2-clangarm64-v2-clang", p.SITE + "X",
-                                 p.ZIG + "x64-prep-v5-unknown", LEGACY + "e" * 65,
+                                 p.ZIG + "x64-e2e-v5-unknown", LEGACY + "e" * 65,
                                  "msys2-pkgs-upd:false-malformed", "wasm-plugin-wasmi-new"), 8):
             self.rows[i] = entry(i, key)
         for i, change in enumerate((dict(ref="refs/pull/1/merge"), dict(created_at=NEW),
@@ -110,7 +110,7 @@ class Protection(unittest.TestCase):
         self.assertEqual(self.fake.deleted, [7])
 
     def test_generations(self):
-        prefix = p.ZIG + "x64-prep-v5-"
+        prefix = p.ZIG + "x64-e2e-v5-"
         for i in range(8, 12):
             key = prefix + f"{i:064x}" + "-full-" + "1" * 16
             self.rows[i] = entry(i, key, created_at=f"2026-12-{i:02d}T00:00:00Z")

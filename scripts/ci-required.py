@@ -268,6 +268,9 @@ def self_test():
     cases.extend([
         ("PR defer both win & arm64", pr_needs("false", "false", dict(mac_skip, **win_jobs, **arm64_jobs)), "pull_request", "on", 1, True),
         ("PR win_sensitive=true, arm64 deferred", pr_needs("true", "false", dict(mac_skip, **arm64_jobs)), "pull_request", "on", 1, True),
+        ("PR ARM deferred, Windows x64 E2E missing", pr_needs("true", "false", {**mac_skip, **arm64_jobs, "windows-x86_64-e2e": "skipped"}), "pull_request", "on", 1, False),
+        ("PR ARM deferred, Windows ARM missing", pr_needs("true", "false", {**mac_skip, **arm64_jobs, "windows-arm64": "skipped"}), "pull_request", "on", 1, False),
+        ("PR ARM deferred, bootstrap failed", pr_needs("true", "false", {**mac_skip, **arm64_jobs, "linux-arm64-bootstrap": "failure"}), "pull_request", "on", 1, False),
         ("PR win_sensitive=true, win skipped -> red", pr_needs("true", "false", dict(mac_skip, **win_jobs, **arm64_jobs)), "pull_request", "on", 1, False),
         ("PR arm64_sensitive=true, win deferred", pr_needs("false", "true", dict(mac_skip, **win_jobs)), "pull_request", "on", 1, True),
         ("PR arm64_sensitive=true, arm64 skipped -> red", pr_needs("false", "true", dict(mac_skip, **win_jobs, **arm64_jobs)), "pull_request", "on", 1, False),

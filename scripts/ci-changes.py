@@ -228,10 +228,10 @@ def cache_prefix_errors(text):
             producers.append(value[:-len(suffix)])
         elif value.startswith(("wasm-plugin-wasmi-", "msys2-")):
             producers.append(value)
-    if (len(producers) != 6 or len(set(producers)) != 6 or sorted(declared) != sorted(producers)
-            or sum(p.startswith("cross-zig-") for p in producers) != 3
+    if (len(producers) != 5 or len(set(producers)) != 5 or sorted(declared) != sorted(producers)
+            or sum(p.startswith("cross-zig-") for p in producers) != 2
             or sum(p.startswith("msys2-") for p in producers) != 2):
-        return ["changes.PION_CACHE_PREFIXES must match the three Zig, one wasmi and two MSYS2 producer keys "
+        return ["changes.PION_CACHE_PREFIXES must match the two Zig, one wasmi and two MSYS2 producer keys "
                 "(declared %r, produced %r)" % (declared, producers)]
     return zig_key_input_errors(text) + sparse_checkout_errors(changes[1], declared)
 
@@ -412,7 +412,7 @@ def self_test():
             print("FAIL: ci-changes self-test: step order (%s) -> %s" % (name, got))
     # A version or input change on just one side must not silently skip a cold producer.
     zig_in = ", ".join("'%s'" % p for p in ZIG_KEY_INPUTS)
-    zig = ["cross-zig-%s-${{ hashFiles(%s) }}-" % (group, zig_in) for group in ("x64-prep", "x64-e2e", "arm64-prep")]
+    zig = ["cross-zig-%s-${{ hashFiles(%s) }}-" % (group, zig_in) for group in ("x64-e2e", "arm64-prep")]
     wasmi = "wasm-plugin-wasmi-${{ hashFiles('lock') }}"
     sparse = "          sparse-checkout-cone-mode: false\n          sparse-checkout: |\n            /scripts/\n" \
         "            /compiler/src/cli/cross.pion\n            /compiler/src/cli/native_link.pion\n            /lock\n"

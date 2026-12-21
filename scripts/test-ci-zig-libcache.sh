@@ -213,6 +213,27 @@ EOF2
   [ "$rc" = 124 ] && grep -q 'still running at PION_CI_ZIG_DEADLINE without a cold' "$TMP/out" || fail "warm step at the deadline: exit $rc $(cat "$TMP/out")"
   [ ! -e "$TMP/dl2-prep/SKIPPED-$ZWIN" ] || fail "a failed step wrote SKIPPED-$ZWIN"
   [ $(( $(date +%s) - T0 )) -lt 20 ] || fail "the deadline did not stop the steps"
+
+  # One cache miss must leave the other executable intact in either order.
+  cat > "$TMP/fakepionc" <<'EOF2'
+#!/bin/sh
+set -eu
+if [ "$4" = "$MISS" ]; then
+  echo miss > "$PION_CI_ZIG_LIBCACHE/.skipped"
+  exit 1
+fi
+[ "${FAIL_OTHER:-0}" = 0 ] || exit 3
+mkdir -p "$6"
+echo exe > "$6/xapp-$4.exe"
+EOF2
+  for miss in arm64_win amd64_win; do
+    other=amd64_win
+    [ "$miss" = arm64_win ] || other=arm64_win
+    (export MISS="$miss"; deadline_run 0 "$TMP/dl1") || fail "mixed hit/miss: $miss"
+    [ -s "$TMP/dl1-prep/SKIPPED-$miss" ] && [ -s "$TMP/dl1-prep/xapp-$other.exe" ] &&
+      [ ! -e "$TMP/dl1-prep/SKIPPED-$other" ] && [ ! -e "$TMP/dl1-prep/xapp-$miss.exe" ] || fail "bad artifacts: $miss"
+  done
+  (export MISS=arm64_win FAIL_OTHER=1; deadline_run 0 "$TMP/dl1") && fail "miss masked a failed x64 link"
 fi
 # 8. A partial cache remains restorable but cannot suppress the next main build.
 (
@@ -226,20 +247,22 @@ fi
     sh "$ROOT_DIR/scripts/ci-zig-cache-digest.sh" "$@"
     grep -Eq "^d=$want-[0-9a-f]{16}$" "$GITHUB_OUTPUT" || fail "$* wanted $want, got $(cat "$GITHUB_OUTPUT")"
   }
-  digest_case part x64-prep success
-  echo exe > cross-prep/xapp-amd64_win.exe
   echo exe > cross-prep/xapp-arm64_win.exe
-  digest_case full x64-prep success
-  digest_case part x64-prep failure
   digest_case part arm64-prep success success
   digest_case part x64-e2e success
   echo '[SUMMARY] ci-cross-zig: host' > zig-e2e.log
   digest_case full x64-e2e success
+  digest_case part arm64-prep success success
+  echo exe > cross-prep/xapp-amd64_win.exe
   digest_case full arm64-prep success success
+  digest_case part arm64-prep failure success
+  rm cross-prep/xapp-arm64_win.exe
+  digest_case part arm64-prep success success
+  echo exe > cross-prep/xapp-arm64_win.exe
   digest_case part arm64-prep success failure
   digest_case part x64-e2e failure
   touch cross-prep/SKIPPED-amd64_win
-  digest_case part x64-prep success
+  digest_case part arm64-prep success success
   rm cross-prep/SKIPPED-amd64_win
   echo 'SKIPPED: link' >> zig-e2e.log
   digest_case part x64-e2e success
@@ -251,7 +274,7 @@ python3 - "$ROOT_DIR/.github/workflows/ci.yml" <<'PY'
 import re, sys
 text = open(sys.argv[1], encoding="utf-8").read()
 blocks = re.findall(r"^          restore-keys: \|\n((?:            cross-zig-.+\n)+)", text, re.M)
-assert len(blocks) == 3
+assert len(blocks) == 2
 for block in blocks:
     full, prefix, legacy = (s.strip() for s in block.splitlines())
     assert full == prefix + "full-" and prefix.startswith(legacy)
