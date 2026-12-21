@@ -2413,22 +2413,63 @@ fn pir_loop_scan_pat_binds(
 }
 
 ///|
-/// Scans a loop body to classify container variables eligible for loop-invariant
-/// `(len, data_ptr)` header hoisting (`Array`, `FixedArray`, `ImmArray`, `Bytes`,
-/// `String`).
-///
-/// Relies on the LLBC `lb_fresh` unique-local-name invariant: any variable
-/// bound inside the loop that shadows an outer `pe.ssa_vals` binding is added
-/// to `disq_arrs`, and a freshly allocated non-escaping loop-local array
-/// (`loop_fresh`) cannot alias an outer array, whereas any non-fresh resizing `Pion.Array.*` call invalidates all outer
-/// mutable `Array`s of the same normalized element type (`resized_etys`).
-/// Any opaque call, `mut_outs`, or `LSSetField` sets `opaque_flag[0] = true`
-/// (blocking mutable `TArray` hoisting) while continuing the scan so
-/// immutable-header containers (`FixedArray`, `ImmArray`, `Bytes`, `String`)
-/// can still be safely hoisted whenever their binding is not shadowed/reassigned.
+/// Array search and map lookup may also occur as LPure, nested in a RHS.
+/// Keep primitive searches transparent even when classified as runtime ops.
+fn pir_loop_key_builtin(name : String) -> Bool {
+  name == "Pion.Array.contains" || name == "Pion.FixedArray.contains" || name == "Pion.ImmArray.contains" ||
+  name == "Pion.Array.index_of" || name == "Pion.FixedArray.index_of" || name == "Pion.ImmArray.index_of" ||
+  starts_with_str(name, "Pion.Map.") || starts_with_str(name, "Pion.Set.")
+}
+
+///|
+fn pir_loop_key_callback(g : QbeGen, recv : LExpr) -> Bool {
+  match l_expr_ty(recv) {
+    TArray(t) | TFixedArray(t) | TImmArray(t) | TMap(t, _) =>
+      (t is TError) || qbe_ty_has_custom_eq_fast(g, pir_unqual_local_ty(g, t), 0)
+    _ => true
+  }
+}
+
+///|
+fn pir_loop_scan_expr_flds(
+  g : QbeGen,
+  e : LExpr,
+  scalar_cands : Array[String],
+  scalar_flds : Map[String, (String, String, Ty, Ty)],
+  used_counts : Map[String, Int],
+  weight : Int,
+) -> Unit {
+  match e {
+    LField(LVar(v, _), f, sty, fty) => {
+      if (sty is TStruct(_, _)) && pir_is_scalar_map_val_ty(g, fty) {
+        let k = v + "." + f
+        let ck = "#f:" + k
+        let prev = used_counts.get(ck).unwrap_or(0)
+        if prev == 0 { scalar_cands.push(k); scalar_flds.set(k, (v, f, sty, fty)) }
+        used_counts.set(ck, prev + weight)
+      }
+    }
+    LField(a, _, _, _) | LTupleGet(a, _, _) | LUn(_, a, _) =>
+      pir_loop_scan_expr_flds(g, a, scalar_cands, scalar_flds, used_counts, weight)
+    LBin(_, l, r, _) => {
+      pir_loop_scan_expr_flds(g, l, scalar_cands, scalar_flds, used_counts, weight)
+      pir_loop_scan_expr_flds(g, r, scalar_cands, scalar_flds, used_counts, weight)
+    }
+    LIte(c, t, eb, _) => {
+      pir_loop_scan_expr_flds(g, c, scalar_cands, scalar_flds, used_counts, weight)
+      pir_loop_scan_expr_flds(g, t, scalar_cands, scalar_flds, used_counts, 1)
+      pir_loop_scan_expr_flds(g, eb, scalar_cands, scalar_flds, used_counts, 1)
+    }
+    LCtor(_, _, xs, _) | LStruct(_, xs, _) | LTuple(xs, _) | LArrayLit(xs, _) | LPure(_, xs, _) =>
+      { for x in xs { pir_loop_scan_expr_flds(g, x, scalar_cands, scalar_flds, used_counts, weight) } }
+    _ => ()
+  }
+}
+
 ///|
 fn pir_expr_has_user_eq(g : QbeGen, e : LExpr) -> Bool {
   match e {
+    LPure(name, xs, _) if xs.length() > 0 && pir_loop_key_builtin(name) && pir_loop_key_callback(g, xs[0]) => true
     LBin(op, l, r, _) => {
       if op == "==" || op == "!=" {
         let lty = l_expr_ty(l)
@@ -2448,6 +2489,20 @@ fn pir_expr_has_user_eq(g : QbeGen, e : LExpr) -> Bool {
 }
 
 ///|
+/// Scans a loop body to classify container variables eligible for loop-invariant
+/// `(len, data_ptr)` header hoisting (`Array`, `FixedArray`, `ImmArray`, `Bytes`,
+/// `String`).
+///
+/// Relies on the LLBC `lb_fresh` unique-local-name invariant: any variable
+/// bound inside the loop that shadows an outer `pe.ssa_vals` binding is added
+/// to `disq_arrs`, and a freshly allocated non-escaping loop-local array
+/// (`loop_fresh`) cannot alias an outer array, whereas any non-fresh resizing `Pion.Array.*` call invalidates all outer
+/// mutable `Array`s of the same normalized element type (`resized_etys`).
+/// Any opaque call, mutable argument or user callback sets `opaque_flag[0] = true`
+/// (blocking mutable `TArray` hoisting) while continuing the scan so
+/// immutable-header containers (`FixedArray`, `ImmArray`, `Bytes`, `String`)
+/// can still be safely hoisted whenever their binding is not shadowed/reassigned.
+/// Field writes disqualify matching mutable fields through every alias.
 fn pir_loop_scan_block(
   pe : PirEmit,
   blk : LBlock,
@@ -2458,6 +2513,9 @@ fn pir_loop_scan_block(
   loop_fresh : Map[String, Bool],
   resized_etys : Map[String, Bool],
   opaque_flag : Array[Bool],
+  mutated_flds : Map[String, Bool],
+  scalar_cands : Array[String],
+  scalar_flds : Map[String, (String, String, Ty, Ty)],
   weight : Int,
   allow_exit : Bool,
 ) -> Unit {
@@ -2466,6 +2524,7 @@ fn pir_loop_scan_block(
     match st {
       LSLet(n, _, init) => {
         if !opaque_flag[0] && pir_expr_has_user_eq(pe.g, init) { opaque_flag[0] = true }
+        pir_loop_scan_expr_flds(pe.g, init, scalar_cands, scalar_flds, used_counts, weight)
         if pe.ssa_vals.contains(n) { disq_arrs.set(n, true) }
         let is_new_fresh = if !pe.mut_vars.contains(n) && !pe.ssa_vals.contains(n) {
           match init {
@@ -2478,6 +2537,7 @@ fn pir_loop_scan_block(
       }
       LSLetTuple(ns, _, init) => {
         if !opaque_flag[0] && pir_expr_has_user_eq(pe.g, init) { opaque_flag[0] = true }
+        pir_loop_scan_expr_flds(pe.g, init, scalar_cands, scalar_flds, used_counts, weight)
         for nm in ns {
           if pe.ssa_vals.contains(nm) { disq_arrs.set(nm, true) }
           if loop_fresh.length() > 0 { loop_fresh.remove(nm) }
@@ -2485,13 +2545,26 @@ fn pir_loop_scan_block(
       }
       LSAssign(n, rhs) => {
         if !opaque_flag[0] && pir_expr_has_user_eq(pe.g, rhs) { opaque_flag[0] = true }
+        pir_loop_scan_expr_flds(pe.g, rhs, scalar_cands, scalar_flds, used_counts, weight)
         if pe.ssa_vals.contains(n) { disq_arrs.set(n, true) }
         if loop_fresh.length() > 0 { loop_fresh.remove(n) }
       }
-      LSSetField(_, _, _, _, _) => opaque_flag[0] = true
+      LSSetField(_, _, path, _, e) => {
+        if !opaque_flag[0] && pir_expr_has_user_eq(pe.g, e) { opaque_flag[0] = true }
+        pir_loop_scan_expr_flds(pe.g, e, scalar_cands, scalar_flds, used_counts, weight)
+        // An alias may write through a different root. Reject names globally.
+        if path.length() == 0 { mutated_flds.set("*", true) }
+        for f in path { mutated_flds.set(f, true) }
+      }
       LSCall(dest, _, callee, args, mut_outs, _, _) => {
-        if !opaque_flag[0] {
-          for a in args { if pir_expr_has_user_eq(pe.g, pir_arg_expr(a)) { opaque_flag[0] = true; break } }
+        for a in args {
+          match a {
+            AMut(_) => opaque_flag[0] = true
+            AVal(ae) => {
+              if !opaque_flag[0] && pir_expr_has_user_eq(pe.g, ae) { opaque_flag[0] = true }
+              pir_loop_scan_expr_flds(pe.g, ae, scalar_cands, scalar_flds, used_counts, weight)
+            }
+          }
         }
         if dest.length() > 0 {
           if pe.ssa_vals.contains(dest) { disq_arrs.set(dest, true) }
@@ -2510,7 +2583,10 @@ fn pir_loop_scan_block(
             let writes = bname == "Pion.Bytes.set" || (args.length() == 3 && pir_bytes_write_builtin_width(bname) > 0)
             let is_hdr_use = writes || pir_is_bce_index_builtin(bname) || pir_is_container_len_builtin(bname) || (args.length() == 2 && pir_bytes_read_builtin_width(bname) > 0)
             let is_arr_resize = (starts_with_str(bname, "Pion.Array.") && !pir_is_non_resizing_array_builtin(bname)) || bname == "Pion.Bytes.take_imm"
-            if is_hdr_use && args.length() > 0 {
+            if bname == "Pion.Array.sort" || bname == "Pion.FixedArray.makei" { opaque_flag[0] = true }
+            if pir_loop_key_builtin(bname) {
+              if args.length() > 0 && pir_loop_key_callback(pe.g, pir_arg_expr(args[0])) { opaque_flag[0] = true }
+            } else if is_hdr_use && args.length() > 0 {
               match args[0] {
                 AVal(LVar(aname, _)) => {
                   let prev = used_counts.get(aname).unwrap_or(0)
@@ -2543,13 +2619,14 @@ fn pir_loop_scan_block(
                   _ => opaque_flag[0] = true
                 }
               }
-            } else if pir_is_runtime_op_builtin(bname, args.length()) { opaque_flag[0] = true }
+            } else if !starts_with_str(bname, "Pion.Math.") && pir_is_runtime_op_builtin(bname, args.length()) { opaque_flag[0] = true }
           }
           _ => opaque_flag[0] = true
         }
       }
       LSIf(cond, tb, eb, dest, _) => {
         if !opaque_flag[0] && pir_expr_has_user_eq(pe.g, cond) { opaque_flag[0] = true }
+        pir_loop_scan_expr_flds(pe.g, cond, scalar_cands, scalar_flds, used_counts, weight)
         if dest.length() > 0 {
           if pe.ssa_vals.contains(dest) { disq_arrs.set(dest, true) }
           if loop_fresh.length() > 0 { loop_fresh.remove(dest) }
@@ -2557,28 +2634,35 @@ fn pir_loop_scan_block(
         let is_while_guard = dest.length() == 0 && eb.stmts.length() == 1 && (eb.tail is None) && (eb.stmts[0] is LSBreak)
         let is_and_rhs = dest.length() > 0 && eb.stmts.length() == 0 && (match eb.tail { Some(LLit("bool", "false", _)) => true; _ => false })
         let tb_w = if is_while_guard || is_and_rhs { weight } else { 1 }
-        pir_loop_scan_block(pe, tb, used_arrs, used_counts, field_cands, disq_arrs, loop_fresh, resized_etys, opaque_flag, tb_w, allow_exit)
-        pir_loop_scan_block(pe, eb, used_arrs, used_counts, field_cands, disq_arrs, loop_fresh, resized_etys, opaque_flag, 1, allow_exit)
+        pir_loop_scan_block(pe, tb, used_arrs, used_counts, field_cands, disq_arrs, loop_fresh, resized_etys, opaque_flag, mutated_flds, scalar_cands, scalar_flds, tb_w, allow_exit)
+        pir_loop_scan_block(pe, eb, used_arrs, used_counts, field_cands, disq_arrs, loop_fresh, resized_etys, opaque_flag, mutated_flds, scalar_cands, scalar_flds, 1, allow_exit)
       }
       LSMatch(scrut, _, arms, dest, _) => {
         if !opaque_flag[0] && pir_expr_has_user_eq(pe.g, scrut) { opaque_flag[0] = true }
+        pir_loop_scan_expr_flds(pe.g, scrut, scalar_cands, scalar_flds, used_counts, weight)
         if dest.length() > 0 {
           if pe.ssa_vals.contains(dest) { disq_arrs.set(dest, true) }
           if loop_fresh.length() > 0 { loop_fresh.remove(dest) }
         }
         for arm in arms {
           pir_loop_scan_pat_binds(arm.pat, pe.ssa_vals, disq_arrs, loop_fresh)
-          pir_loop_scan_block(pe, arm.body, used_arrs, used_counts, field_cands, disq_arrs, loop_fresh, resized_etys, opaque_flag, 1, allow_exit)
+          pir_loop_scan_block(pe, arm.body, used_arrs, used_counts, field_cands, disq_arrs, loop_fresh, resized_etys, opaque_flag, mutated_flds, scalar_cands, scalar_flds, 1, allow_exit)
         }
       }
       LSLoop(inner) =>
-        pir_loop_scan_block(pe, inner, used_arrs, used_counts, field_cands, disq_arrs, loop_fresh, resized_etys, opaque_flag, 4, false)
-      LSReturn(e) | LSAssert(e, _, _) => if !opaque_flag[0] && pir_expr_has_user_eq(pe.g, e) { opaque_flag[0] = true }
+        pir_loop_scan_block(pe, inner, used_arrs, used_counts, field_cands, disq_arrs, loop_fresh, resized_etys, opaque_flag, mutated_flds, scalar_cands, scalar_flds, 4, false)
+      LSReturn(e) | LSAssert(e, _, _) => {
+        if !opaque_flag[0] && pir_expr_has_user_eq(pe.g, e) { opaque_flag[0] = true }
+        pir_loop_scan_expr_flds(pe.g, e, scalar_cands, scalar_flds, used_counts, weight)
+      }
       LSBreak | LSContinue | LSPanic(_, _) => ()
     }
   }
   match blk.tail {
-    Some(te) if !opaque_flag[0] && pir_expr_has_user_eq(pe.g, te) => opaque_flag[0] = true
+    Some(te) => {
+      if !opaque_flag[0] && pir_expr_has_user_eq(pe.g, te) { opaque_flag[0] = true }
+      pir_loop_scan_expr_flds(pe.g, te, scalar_cands, scalar_flds, used_counts, weight)
+    }
     _ => ()
   }
 }
@@ -3398,3 +3482,96 @@ fn pir_fold_tuple_block(
   { stmts: final_stmts, tail: new_tail }
 }
 
+
+///|
+/// Bound the work per definition, including large expressions and nested blocks.
+/// A partial scan cannot prove that a cached name keeps its binding.
+fn pir_count_imm_flds_expr(e : LExpr, v : String, counts : Map[String, Int], budget : Array[Int]) -> Bool {
+  if budget[0] <= 0 { return false }
+  budget[0] = budget[0] - 1
+  match e {
+    LField(LVar(n, _), f, _, _) => if n == v { counts.set(f, counts.get(f).unwrap_or(0) + 1) }
+    LField(a, _, _, _) | LUn(_, a, _) | LTupleGet(a, _, _) =>
+      return pir_count_imm_flds_expr(a, v, counts, budget)
+    LBin(_, l, r, _) =>
+      return pir_count_imm_flds_expr(l, v, counts, budget) && pir_count_imm_flds_expr(r, v, counts, budget)
+    LIte(c, t, eb, _) =>
+      return pir_count_imm_flds_expr(c, v, counts, budget) &&
+        pir_count_imm_flds_expr(t, v, counts, budget) && pir_count_imm_flds_expr(eb, v, counts, budget)
+    LCtor(_, _, xs, _) | LStruct(_, xs, _) | LTuple(xs, _) | LArrayLit(xs, _) | LPure(_, xs, _) =>
+      { for x in xs { if !pir_count_imm_flds_expr(x, v, counts, budget) { return false } } }
+    _ => ()
+  }
+  true
+}
+
+///|
+fn pir_count_imm_flds_blk(
+  stmts : Array[LStmt],
+  start : Int,
+  tail : Option[LExpr],
+  v : String,
+  counts : Map[String, Int],
+  has_bar : Array[Bool],
+  budget : Array[Int],
+) -> Bool {
+  let mut i = start
+  while i < stmts.length() {
+    if budget[0] <= 0 { return false }
+    budget[0] = budget[0] - 1
+    match stmts[i] {
+      LSLet(n, _, e) | LSAssign(n, e) => {
+        if n == v || !pir_count_imm_flds_expr(e, v, counts, budget) { return false }
+      }
+      LSLetTuple(ns, _, e) => {
+        for n in ns { if n == v { return false } }
+        if !pir_count_imm_flds_expr(e, v, counts, budget) { return false }
+      }
+      LSSetField(_, _, _, _, e) => {
+        has_bar[0] = true
+        if !pir_count_imm_flds_expr(e, v, counts, budget) { return false }
+      }
+      LSCall(dest, _, callee, args, outs, _, _) => {
+        if dest == v { return false }
+        for n in outs { if n == v { return false } }
+        match callee {
+          CBuiltin(b) => if b == "Pion.Array.set" || b == "Pion.FixedArray.set" || b == "Pion.Bytes.set" { has_bar[0] = true }
+          CClosure(e) => {
+            has_bar[0] = true
+            if !pir_count_imm_flds_expr(e, v, counts, budget) { return false }
+          }
+          _ => has_bar[0] = true
+        }
+        for a in args {
+          match a {
+            AMut(e) => {
+              has_bar[0] = true
+              if l_expr_mentions(e, v) { return false }
+            }
+            AVal(e) => if !pir_count_imm_flds_expr(e, v, counts, budget) { return false }
+          }
+        }
+      }
+      LSIf(c, tb, eb, dest, _) => {
+        if dest == v || !pir_count_imm_flds_expr(c, v, counts, budget) ||
+          !pir_count_imm_flds_blk(tb.stmts, 0, tb.tail, v, counts, has_bar, budget) ||
+          !pir_count_imm_flds_blk(eb.stmts, 0, eb.tail, v, counts, has_bar, budget) { return false }
+      }
+      LSMatch(e, _, arms, dest, _) => {
+        if dest == v || !pir_count_imm_flds_expr(e, v, counts, budget) { return false }
+        for arm in arms {
+          if pir_pat_binds_var(arm.pat, v) ||
+            !pir_count_imm_flds_blk(arm.body.stmts, 0, arm.body.tail, v, counts, has_bar, budget) { return false }
+        }
+      }
+      LSLoop(inner) => {
+        has_bar[0] = true
+        if !pir_count_imm_flds_blk(inner.stmts, 0, inner.tail, v, counts, has_bar, budget) { return false }
+      }
+      LSAssert(e, _, _) | LSReturn(e) => if !pir_count_imm_flds_expr(e, v, counts, budget) { return false }
+      LSBreak | LSContinue | LSPanic(_, _) => ()
+    }
+    i = i + 1
+  }
+  match tail { Some(e) => pir_count_imm_flds_expr(e, v, counts, budget); None => true }
+}

@@ -3950,7 +3950,7 @@ test "pir_step2_lb_fresh_matrix_and_noescape_parity" {
     tail: None,
   }
   let disq : Map[String, Bool] = Map([])
-  pir_loop_scan_block(pe, loop_blk, [], Map([]), Map([]), disq, Map([]), Map([]), [false], 16, true)
+  pir_loop_scan_block(pe, loop_blk, [], Map([]), Map([]), disq, Map([]), Map([]), [false], Map([]), [], Map([]), 16, true)
   assert_true(disq.contains("outer_arr"), "shadowed outer ssa_vals array must be disqualified")
   assert_true(!disq.contains("__t_local"), "loop-local temp absent from ssa_vals skipped")
 }
@@ -6638,5 +6638,118 @@ test "E204: tuple fold shares untouched trees and rewrites nested aliases and pr
   match pir_fold_tuple_expr(g, LTupleGet(LVar("pair", tty), 0, tty), elems, aliases) {
     LVar("root", _) => ()
     _ => assert_true(false, "projection must follow alias")
+  }
+}
+
+///|
+test "pir field writes through aliases preserve independent loop loads and BCE" {
+  let src =
+    #|struct Body { mass : Int; mut x : Int; mut vx : Int }
+    #|pub fn advance(b : Body, other : Body, a : Array[Int]) -> Int {
+    #|  let mut i = 0
+    #|  while i < a.length() {
+    #|    other.vx = b.vx + b.x + b.mass + math_sqrt(a[i].to_double()).to_int()
+    #|    i = i + 1
+    #|  }
+    #|  other.vx
+    #|}
+    #|pub fn across(a : Array[Body], dst : Body) -> Int {
+    #|  let b = a[0]
+    #|  dst.vx = b.mass
+    #|  b.mass
+    #|}
+  let cr = check_source_files_full("field_loop", ["field_loop.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let prev = qbe_pir_is_enabled()
+  qbe_set_pir_enabled(true)
+  let ssa = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "").ssa
+  qbe_set_pir_enabled(prev)
+  let body = pir_test_extract_fn_ssa(ssa, "fn_advance(")
+  let entry = body.index_of("\n@wh_fast_")
+  assert_true(entry > 0 && !body.contains("pion_panic_oob"), body)
+  let pre = body.slice(0, entry)
+  let loop_body = body.slice(entry, body.length())
+  assert_true(pre.contains("loadl %p2") && pre.contains("loadsw %p0") && pre.contains("add %p0, 8"), body)
+  assert_true(!pre.contains("add %p0, 16") && loop_body.contains("add %p0, 16"), body)
+  let across = pir_test_extract_fn_ssa(ssa, "fn_across(")
+  assert_true(qso_count_substr(across, " =w loadsw ") == 1 && across.contains("storel "), across)
+}
+
+///|
+test "pir callbacks invalidate mutable loop loads and block preloads respect lexical scope" {
+  let src =
+    #|struct Body { mass : Int; mut x : Int; mut hit : Bool }
+    #|struct Key { target : Body }
+    #|impl Eq for Key {
+    #|  fn equal(a : Key, b : Key) -> Bool {
+    #|    a.target.x = a.target.x + 1
+    #|    a.target.x == b.target.x
+    #|  }
+    #|}
+    #|struct Pair[A, B] { first : A; second : B }
+    #|pub fn foo[A](a : A, p : Pair[String, Int]) -> A { a }
+    #|pub fn use_pair(p : Pair[String, Int]) -> Int { foo(1, p) }
+  let cr = check_source_files_full("fields", ["fields.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let g = qbe_new(cr.tc, false, false)
+  let empty = LBlock::{ stmts: [], tail: None }
+  let f = LFnDef::{
+    key: "foo", pkg: "fields", lean_name: "foo", type_params: ["A"], bounds: [], eq_tparams: [],
+    params: [], ret_ty: TInt, body: empty, var_tys: Map([]), var_spans: Map([]), callees: [], has_debug_assert: false,
+  }
+  let pe = pir_new_emit(g, lg_new([]), f, false, false, Map([]), Map([]), Map([]), Map([]), Map([]), EMPTY_SPAN, [])
+  let bt = TStruct("Body", [])
+  let kt = TStruct("Key", [])
+  let k = LVar("key", kt)
+  let arr = LVar("a", TArray(TInt))
+  let keys = LVar("keys", TArray(kt))
+  pe.ssa_vals.set("b", "%b")
+  pe.ssa_vals.set("a", "%a")
+  pe.slot_tys.set("a", TArray(TInt))
+  let callbacks : Array[LStmt] = [
+    LSSetField("b", bt, ["hit"], [bt], LBin("==", k, k, kt)),
+    LSCall("", TUnit, CItem("touch", [], []), [], [], false, EMPTY_SPAN),
+    LSCall("hit", TBool, CBuiltin("Pion.Array.contains"), [AVal(keys), AVal(k)], [], false, EMPTY_SPAN),
+    LSSetField("b", bt, ["hit"], [bt], LPure("Pion.Array.contains", [keys, k], TBool)),
+    LSCall("", TUnit, CBuiltin("Pion.Array.sort"), [AVal(keys)], [], false, EMPTY_SPAN),
+  ]
+  for cb in callbacks {
+    let loop_blk = LBlock::{
+      stmts: [
+        LSCall("n", TInt, CBuiltin("Pion.Array.length"), [AVal(arr)], [], false, EMPTY_SPAN),
+        cb,
+        LSLet("x", TInt, LField(LVar("b", bt), "x", bt, TInt)),
+      ],
+      tail: Some(LField(LVar("b", bt), "mass", bt, TInt)),
+    }
+    let hs = pir_hoist_loop_arr_hdrs(pe, loop_blk)
+    assert_true(!pe.hoisted_arr_hdrs.contains("a"), "callback may resize array")
+    assert_true(!pe.flat_field_vals.contains("b.x"), "callback may mutate x")
+    assert_true(pe.flat_field_vals.contains("b.mass"), "mass remains invariant")
+    pir_unhoist_loop_arr_hdrs(pe, hs)
+    assert_true(!pe.flat_field_vals.contains("b.mass"), "loop cleanup")
+  }
+  assert_true(!pir_expr_has_user_eq(g, LPure("Pion.Array.contains", [arr, LLit("int", "1", TInt)], TBool)), "primitive Eq")
+  assert_true(!pir_loop_key_callback(g, LVar("m", TMap(TString, kt))), "only the map key matters")
+  g.cur_type_subst.set("A", TInt)
+  let pt = TStruct("Pair", [TString, TInt])
+  let p = LVar("p", pt)
+  pe.ssa_vals.set("p", "%p")
+  let first = LField(p, "first", pt, TString)
+  let second = LField(p, "second", pt, TInt)
+  let store = LSSetField("b", bt, ["x"], [bt], second)
+  let reads : Array[LStmt] = [LSLet("s1", TString, first), store, LSLet("s2", TString, first)]
+  let cleanup : Array[String] = []
+  pir_preload_imm_scalar_flds(pe, "p", pt, reads, 0, Some(second), cleanup)
+  assert_true(!pe.flat_field_vals.contains("p.first") && pe.flat_field_vals.contains("p.second"), "instantiate Pair before foo")
+  pir_clear_flat_field_vals(pe, cleanup)
+  let shadow = LBlock::{ stmts: [LSLet("p", pt, p)], tail: None }
+  let branches : Array[LStmt] = [
+    LSIf(LLit("bool", "true", TBool), empty, shadow, "", TUnit),
+    LSMatch(p, pt, [LArm::{ pat: LPVar("p", pt), body: empty }], "", TUnit),
+  ]
+  for branch in branches {
+    pir_preload_imm_scalar_flds(pe, "p", pt, [store, store, branch], 0, None, cleanup)
+    assert_true(!pe.flat_field_vals.contains("p.second"), "shadowed root")
   }
 }
