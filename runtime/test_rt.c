@@ -1784,6 +1784,13 @@ static void test_sha256(void) {
 
 static void test_world(int argc, char **argv) {
     void *w = pion_world_init(argc, argv);
+    PionHeader *wh = TEST_HDR(w);
+    assert((wh->flags & PION_FLAG_FROZEN) && wh->owner_tid == 0 && wh->local_rc == 0);
+    assert(atomic_load_explicit(&wh->shared_rc, memory_order_relaxed) == 1u);
+    pion_rc_inc(w);
+    assert(atomic_load_explicit(&wh->shared_rc, memory_order_relaxed) == 2u);
+    pion_rc_dec(w);
+    assert(atomic_load_explicit(&wh->shared_rc, memory_order_relaxed) == 1u);
     assert(pion_world_argc(w) == argc);
     if (argc > 0) {
         void *a0 = pion_world_argv(w, 0);
