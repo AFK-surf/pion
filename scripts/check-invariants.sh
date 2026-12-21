@@ -62,6 +62,10 @@ HOTSPOT_LIMITS = {
 }
 
 MAX_PIR_TOTAL_LOC = 22000         # P5 bounded-retirement ceiling across all non-test pir_*.pion
+MAX_BORROW_CERT_BRIDGE_LOC = 1100  # borrow_cert_bridge.pion stays a pure PIR -> `#verify` projection (no emitters)
+BORROW_CERT_BRIDGE_EMIT_FN_RE = re.compile(r"\b(?:pub\s+)?fn(?:\s*\[[^\]]*\])?\s+(?:[A-Za-z0-9_]+::)*\w*emit\w*\b")
+BORROW_CERT_BRIDGE_EMIT_CALL_RE = re.compile(r"\b(?:qbe_emit\w*|pir_(?:try_)?emit\w*)\s*\(")
+BORROW_CERT_BRIDGE_FEFF_RE = re.compile(r"\b(?:pir_fn_no_arr_mut_vis|pir_loop_citem_ro|no_arr_mut_cache)\b|\bsig_feff_")
 MAX_PIR_QBE_LOC = 10000           # Single-file pir_qbe.pion ceiling
 MAX_QBE_LOC = 25000               # Shared ABI/drop/vtable/driver qbe.pion ceiling, summed over QBE_LEGACY_FILE_RE (post P5-4B retirement)
 QBE_LEGACY_FILE_RE = re.compile(r"^qbe(?:_p[0-9]+)?\.pion$")  # qbe.pion and the parts split out of it
@@ -1219,6 +1223,26 @@ def check_repo(repo_root: str, out_dir: str = "") -> list[str]:
             errors.append(
                 f"[pir-budget] LBlock/LStmt/LExpr fns in pir_*.pion is {pir_tree_fns} (limit <= {MAX_PIR_TREE_FNS})"
             )
+        # The borrow certificate bridge only projects PIR into the `#verify` kernel: it never
+        # emits QBE and never consults the `#feff` permission verdicts (its trust boundary).
+        bridge_p = os.path.join(core_dir, "borrow_cert_bridge.pion")
+        if os.path.isfile(bridge_p):
+            with open(bridge_p, "r", encoding="utf-8", errors="replace") as f:
+                bridge_src = f.read()
+            bridge_loc = len(bridge_src.splitlines())
+            if bridge_loc > MAX_BORROW_CERT_BRIDGE_LOC:
+                errors.append(
+                    f"[borrow-cert-boundary] compiler/src/core/borrow_cert_bridge.pion is {bridge_loc} LOC (limit <= {MAX_BORROW_CERT_BRIDGE_LOC})"
+                )
+            # Comments, `#|` lines and string / char literals are blanked (line numbers kept).
+            bridge_code = _pion_code_only(bridge_src)
+            for rx, what in (
+                (BORROW_CERT_BRIDGE_EMIT_FN_RE, "emitter fn in the certificate bridge; move codegen to pir_*.pion"),
+                (BORROW_CERT_BRIDGE_EMIT_CALL_RE, "QBE/PIR emitter call in the certificate bridge; move codegen to pir_*.pion"),
+                (BORROW_CERT_BRIDGE_FEFF_RE, "`#feff` verdict (pir_fn_no_arr_mut_vis / pir_loop_citem_ro / sig_feff_* / no_arr_mut_cache) used in the certificate bridge"),
+            ):
+                for m in rx.finditer(bridge_code):
+                    errors.append(f"[borrow-cert-boundary] borrow_cert_bridge.pion:{bridge_code.count(chr(10), 0, m.start()) + 1}: {what}")
         pir_qbe_p = os.path.join(core_dir, "pir_qbe.pion")
         if os.path.isfile(pir_qbe_p):
             in_pe = False
@@ -1586,6 +1610,44 @@ def run_self_test() -> int:
             print("FAIL self-test: failed to catch split untyped norm predicate in pir_*.pion", file=sys.stderr)
             return 1
 
+        # Case 10b: the borrow certificate bridge must stay a pure `#verify` projection.
+        bridge_f = os.path.join(tmp, "compiler", "src", "core", "borrow_cert_bridge.pion")
+        ok_fn = "fn borrow_cert_ok(g : QbeGen) -> Bool {\n"
+        for label, body, want in (
+            ("emitter fn", "fn borrow_cert_emit_bad(pe : PirEmit) -> Unit {}\n", "emitter fn"),
+            ("generic emitter fn", "fn[T] borrow_cert_emit_bad(pe : PirEmit, x : T) -> Unit {}\n", "emitter fn"),
+            ("qualified emitter fn", "fn X::emit_bad(pe : PirEmit) -> Unit {}\n", "emitter fn"),
+            ("postfix-generic emitter fn", "fn X::emit[T](x : T) -> Unit {}\n", "emitter fn"),
+            ("multi-line emitter fn", "fn\n  borrow_cert_emit_bad(pe : PirEmit) -> Unit {}\n", "emitter fn"),
+            ("qbe_emit call", ok_fn + "  qbe_emit3(g, a, b, c)\n  true\n}\n", "emitter call"),
+            ("pir_emit call", ok_fn + "  pir_emit_stmt(pe, st)\n  true\n}\n", "emitter call"),
+            ("pir_try_emit call", ok_fn + "  pir_try_emit_array_swap(pe, stmts, 0, 1, None, [])\n  true\n}\n", "emitter call"),
+            ("pir_fn_no_arr_mut_vis", ok_fn + "  pir_fn_no_arr_mut_vis(g)\n}\n", "`#feff` verdict"),
+            ("pir_loop_citem_ro", ok_fn + "  pir_loop_citem_ro(pe, k, [], [])\n}\n", "`#feff` verdict"),
+            ("no_arr_mut_cache", ok_fn + "  g.no_arr_mut_cache.length() == 0\n}\n", "`#feff` verdict"),
+            ("sig_feff_ read", ok_fn + "  g.sig_feff_writes.length() == 0\n}\n", "`#feff` verdict"),
+            ("LOC ceiling", "\n" * (MAX_BORROW_CERT_BRIDGE_LOC + 1), "LOC (limit"),
+        ):
+            with open(bridge_f, "w") as f:
+                f.write(body)
+            got = [e for e in check_repo(tmp) if e.startswith("[borrow-cert-boundary]")]
+            if not any(want in e for e in got):
+                print(f"FAIL self-test: borrow cert bridge {label} not caught: {got}", file=sys.stderr)
+                return 1
+        for label, body in (
+            ("comments, #| and literals",
+             "// fn borrow_cert_emit_doc mentions pir_fn_no_arr_mut_vis / sig_feff_ in a comment\n"
+             + ok_fn + "  #| pir_fn_no_arr_mut_vis\n  let s = \"sig_feff_doc\"\n  true // no_arr_mut_cache\n}\n"),
+            ("LOC at the ceiling", "\n" * MAX_BORROW_CERT_BRIDGE_LOC),
+        ):
+            with open(bridge_f, "w") as f:
+                f.write(body)
+            got = [e for e in check_repo(tmp) if e.startswith("[borrow-cert-boundary]")]
+            if got:
+                print(f"FAIL self-test: borrow cert bridge false positive ({label}): {got}", file=sys.stderr)
+                return 1
+        os.remove(bridge_f)
+
         # Case 11: a committed build product must fail; an allowlisted one must not.
         try:
             subprocess.run(["git", "init", "-q", tmp], check=True, capture_output=True)
@@ -1667,7 +1729,7 @@ def run_self_test() -> int:
         for e in seam_errs:
             print("FAIL self-test: " + e, file=sys.stderr)
         return 1
-    print("[PASS] check-invariants.sh --self-test (clean + 5 indexed tables + 4 hotspot LOC boundaries + 13 violation gates + cli seams: 14 violations, 7 accepted forms + cas class: 12 violations + tmp names: 5 violations + pionc build: 4 violations + size rows: 7 violations + trap exec: 5 violations + sh func env leak: 22 violations + rc stubs: 7 violations + rc stubs x64: 12 violations)")
+    print("[PASS] check-invariants.sh --self-test (clean + 5 indexed tables + 4 hotspot LOC boundaries + 13 violation gates + borrow cert bridge: 13 violations, 2 accepted forms + cli seams: 14 violations, 7 accepted forms + cas class: 12 violations + tmp names: 5 violations + pionc build: 4 violations + size rows: 7 violations + trap exec: 5 violations + sh func env leak: 22 violations + rc stubs: 7 violations + rc stubs x64: 12 violations)")
     return 0
 
 
