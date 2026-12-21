@@ -301,14 +301,16 @@ PION_MINSIZE void pion_panic_oob(int64_t idx, int64_t len) {
     static const char fmt[] = "pion panic: index %" PRId64 " out of bounds (len %" PRId64 ")\n";
     char buf[96];
     int n = snprintf(buf, sizeof(buf), fmt, idx, len);
+    const char *msg;
     if (n > 12 && (size_t)n < sizeof(buf) && buf[n - 1] == '\n') {
         fputs(buf, stderr);
         buf[n - 1] = 0;
-        pion_finish_panic(buf + 12, PION_RT_FILE, __LINE__, 0);
+        msg = buf + 12;
     } else {
         fprintf(stderr, fmt, idx, len);
-        pion_finish_panic("index out of bounds", PION_RT_FILE, __LINE__, 0);
+        msg = "index out of bounds";
     }
+    pion_finish_panic(msg, PION_RT_FILE, __LINE__, 0);
     for (;;) __asm__ volatile("nop");
 }
 
@@ -975,18 +977,17 @@ PION_COLD PION_MINSIZE void pion_rt_enable_thp(void) {
         if (base == MAP_FAILED) continue;
         size_t prefix = (-(uintptr_t)base) & (huge - 1u);
         char *p = base + prefix;
+        size_t tail = huge - prefix;
         if (prefix && munmap(base, prefix) != 0) {
-            (void)munmap(base, n + huge);
-            return;
+            p = base;
+            n += huge;
+            goto fail_unmap;
         }
-        if (munmap(p + n, huge - prefix) != 0) {
-            (void)munmap(p, n + (huge - prefix));
-            return;
+        if (munmap(p + n, tail) != 0) {
+            n += tail;
+            goto fail_unmap;
         }
-        if (madvise(p, n, MADV_HUGEPAGE) != 0) {
-            (void)munmap(p, n);
-            return;
-        }
+        if (madvise(p, n, MADV_HUGEPAGE) != 0) goto fail_unmap;
         slab_pages_lock();
         int fresh = g_slab_vm.map_cur == g_slab_vm.map_end;
         if (fresh) {
@@ -994,14 +995,14 @@ PION_COLD PION_MINSIZE void pion_rt_enable_thp(void) {
             g_slab_vm.map_end = p + n;
         }
         slab_pages_unlock();
-        if (!fresh) {
-            (void)munmap(p, n);
-            return;
-        }
+        if (!fresh) goto fail_unmap;
 #ifdef PION_PROF
         pion_prof_init(); /* idempotent: the accounting must not depend on constructor order */
         pion_prof_on_reserved_add(n);
 #endif
+        return;
+fail_unmap:
+        (void)munmap(p, n);
         return;
     }
 }
@@ -1152,6 +1153,11 @@ static PION_COLD PION_MINSIZE void pion_slab_madvise(PionSlabPage *page, uint32_
     }
 }
 
+static PION_NOINLINE PION_COLD PION_MINSIZE uint32_t pion_slab_span(uint32_t o, uint32_t size) {
+    uint32_t sh = g_slab_vm.gran_shift;
+    return (1u << (o >> sh)) | (1u << ((o + size - 1u) >> sh));
+}
+
 /* Under slab_pages_lock(), by pion_rt_trim(): for a page with newly staged
  * free slots on page->head, hides the free slots of every granule but
  * granule 0 (which holds the header) whose slots are all issued and free
@@ -1165,7 +1171,6 @@ static PION_COLD PION_MINSIZE void pion_slab_madvise(PionSlabPage *page, uint32_
 static PION_NOINLINE PION_COLD PION_MINSIZE uint32_t pion_slab_advise_page(PionSlabPage *page) {
     uint64_t bits[PION_SLAB_CHUNK_BYTES / 32u / 64u];
     memset(bits, 0, sizeof(bits));
-    uint32_t sh = g_slab_vm.gran_shift;
     uint32_t size = pion_slab_sizes[pion_page_cls(page)];
     uint32_t lo = pion_slab_first(pion_page_cls(page));
     uint32_t old = page->advised_mask, busy = 1u, cover = 0;
@@ -1175,7 +1180,7 @@ static PION_NOINLINE PION_COLD PION_MINSIZE uint32_t pion_slab_advise_page(PionS
         bits[u >> 6] |= (uint64_t)1u << (u & 63u);
     }
     for (uint32_t i = 0; i < page->capacity; ++i, lo += size) {
-        uint32_t span = (1u << (lo >> sh)) | (1u << ((lo + size - 1u) >> sh));
+        uint32_t span = pion_slab_span(lo, size);
         cover |= span;
         if (!(span & old) && !((bits[lo >> 11] >> ((lo >> 5) & 63u)) & 1u)) {
             busy |= span;
@@ -1188,7 +1193,7 @@ static PION_NOINLINE PION_COLD PION_MINSIZE uint32_t pion_slab_advise_page(PionS
     for (char *p = page->head, *n; p; p = n) {
         n = pion_slab_get_next(p);
         uint32_t o = (uint32_t)(p - (char *)page);
-        if (!(((1u << (o >> sh)) | (1u << ((o + size - 1u) >> sh))) & mask)) {
+        if (!(pion_slab_span(o, size) & mask)) {
             pion_slab_set_next(p, keep);
             keep = p;
         }
@@ -1203,7 +1208,7 @@ static PION_NOINLINE PION_COLD PION_MINSIZE uint32_t pion_slab_advise_page(PionS
 static PION_NOINLINE PION_COLD PION_MINSIZE void pion_slab_unhide(PionSlabPage *page) {
     uint32_t old = page->advised_mask;
     if (!old) return;
-    uint32_t cls = pion_page_cls(page), sh = g_slab_vm.gran_shift, size = pion_slab_sizes[cls];
+    uint32_t cls = pion_page_cls(page), size = pion_slab_sizes[cls];
     page->advised_mask = 0;
 #if defined(__APPLE__) && defined(MADV_FREE_REUSABLE)
     pion_slab_madvise(page, old, MADV_FREE_REUSE);
@@ -1211,7 +1216,7 @@ static PION_NOINLINE PION_COLD PION_MINSIZE void pion_slab_unhide(PionSlabPage *
     uint32_t o = pion_slab_first(cls);
     void *head = page->head;
     for (uint32_t i = page->capacity; i; --i, o += size) {
-        if (((1u << (o >> sh)) | (1u << ((o + size - 1u) >> sh))) & old) {
+        if (pion_slab_span(o, size) & old) {
             pion_slab_set_next((char *)page + o, head);
             head = (char *)page + o;
         }
@@ -1219,11 +1224,23 @@ static PION_NOINLINE PION_COLD PION_MINSIZE void pion_slab_unhide(PionSlabPage *
     page->head = head;
 }
 
+/* Under slab_pages_lock(): list a page for its owner or for adoption. */
+static PION_NOINLINE PION_COLD PION_MINSIZE void pion_slab_list_advised(PionSlabPage *page) {
+    uint32_t cls = pion_page_cls(page);
+    PionSlabTLS *o = page->owner;
+    if (o) {
+        page->partial_next = o->advised[cls];
+        o->advised[cls] = page;
+    } else {
+        page->own_next = g_slab_vm.orphan[cls];
+        g_slab_vm.orphan[cls] = page;
+    }
+}
 
-/* Under slab_pages_lock(): puts s's own free lists back on their pages. With
- * retire, a bump page all of whose issued slots are free stops issuing (its
- * owner is the caller), so pion_rt_trim() can unmap it. */
-static PION_NOINLINE PION_COLD PION_MINSIZE void pion_slab_stage_tls(PionSlabTLS *s, int retire) {
+/* Under slab_pages_lock(): put s's free lists back on their pages.
+ * Mode 1 retires empty bump pages for trim. Mode 2 drops all page
+ * references on thread exit, leaving unissued slots for adoption. */
+static PION_NOINLINE PION_COLD PION_MINSIZE void pion_slab_stage_tls(PionSlabTLS *s, int mode) {
     for (uint32_t cls = 0; cls < PION_SLAB_CLASSES; ++cls) {
         pion_slab_stage(s->local_free[cls], 0);
         s->local_free[cls] = NULL;
@@ -1231,12 +1248,16 @@ static PION_NOINLINE PION_COLD PION_MINSIZE void pion_slab_stage_tls(PionSlabTLS
         s->remote_head[cls] = NULL;
         s->remote_count[cls] = 0;
         PionSlabPage *b = s->bump[cls];
-        if (b && retire) {
+        if (mode == 1 && b) {
             uint16_t issued = atomic_load_explicit(&b->issued, memory_order_relaxed);
             if (pion_page_free(b) == issued) {
                 b->capacity = issued;
                 s->bump[cls] = NULL;
             }
+        } else if (mode == 2) {
+            s->bump[cls] = NULL;
+            atomic_store_explicit(&s->reclaim[cls], NULL, memory_order_relaxed);
+            s->advised[cls] = NULL;
         }
     }
 }
@@ -1289,6 +1310,7 @@ static PION_NOINLINE PION_COLD PION_MINSIZE PionHeader *pion_slab_acquire_cold(P
         PionSlabPage *b = s->bump[cls];
         if (b && b->owner != s) s->bump[cls] = b = NULL;
         if (b) break;
+        int had_head = 0;
         p = s->advised[cls];
         if (p) {
             /* Cheapest refill first: the page with the fewest advised granules
@@ -1305,18 +1327,15 @@ static PION_NOINLINE PION_COLD PION_MINSIZE PionHeader *pion_slab_acquire_cold(P
             }
             p = *best;
             *best = p->partial_next;
-            int had_head = p->head != NULL;
-            pion_slab_unhide(p);
-            if (p->head) pion_slab_list_page(p, had_head);
-            continue;
-        }
-        p = g_slab_vm.orphan[cls];
-        if (p) {
+            had_head = p->head != NULL;
+        } else if ((p = g_slab_vm.orphan[cls]) != NULL) {
             g_slab_vm.orphan[cls] = p->own_next;
             p->owner = s;
-            pion_slab_unhide(p);
-            if (p->head) pion_slab_list_page(p, 0);
             if (atomic_load_explicit(&p->issued, memory_order_relaxed) < p->capacity) s->bump[cls] = p;
+        }
+        if (p) {
+            pion_slab_unhide(p);
+            if (p->head) pion_slab_list_page(p, had_head);
             continue;
         }
         size_t threshold = g_slab_vm.auto_trim_at ? g_slab_vm.auto_trim_at : PION_SLAB_AUTO_TRIM_MIN;
@@ -1479,12 +1498,7 @@ static PION_NOINLINE PION_COLD PION_MINSIZE PionSlabTLS *pion_slab_tls_op_cold(P
         slab_pages_lock();
 #ifdef PION_SLAB_VM
         atomic_store_explicit(&g_slab_vm.acquire_fn, pion_slab_acquire_cold, memory_order_release);
-        pion_slab_stage_tls(s, 0);
-        for (uint32_t cls = 0; cls < PION_SLAB_CLASSES; ++cls) {
-            s->bump[cls] = NULL;
-            atomic_store_explicit(&s->reclaim[cls], NULL, memory_order_relaxed);
-            s->advised[cls] = NULL;
-        }
+        pion_slab_stage_tls(s, 2);
         /* Orphan every page of s before s is freed, so no page points at a
          * dead thread, and list it for adoption if it has free, hidden or
          * unissued slots (the next trim unmaps it if it is all free, so live
@@ -1496,9 +1510,7 @@ static PION_NOINLINE PION_COLD PION_MINSIZE PionSlabTLS *pion_slab_tls_op_cold(P
             if (p->advised_mask & PION_SLAB_ADVISING) continue;
             if (p->head || p->advised_mask ||
                 atomic_load_explicit(&p->issued, memory_order_relaxed) < p->capacity) {
-                uint32_t cls = pion_page_cls(p);
-                p->own_next = g_slab_vm.orphan[cls];
-                g_slab_vm.orphan[cls] = p;
+                pion_slab_list_advised(p);
             }
         }
 #else
@@ -1800,13 +1812,9 @@ static PION_NOINLINE PION_COLD PION_MINSIZE int pion_slab_trim_run(PionSlabTLS *
                 page->own_next = atomic_load_explicit(&o->reclaim[cls], memory_order_relaxed);
                 atomic_store_explicit(&o->reclaim[cls], page, memory_order_relaxed);
             }
-            if (!adv && page->advised_mask) {
-                page->partial_next = o->advised[cls];
-                o->advised[cls] = page;
-            }
+            if (!adv && page->advised_mask) pion_slab_list_advised(page);
         } else if (!adv && (page->head || page->advised_mask || issued < page->capacity)) {
-            page->own_next = g_slab_vm.orphan[cls];
-            g_slab_vm.orphan[cls] = page;
+            pion_slab_list_advised(page);
         }
         link = &page->next;
     }
@@ -1868,16 +1876,8 @@ static PION_NOINLINE PION_COLD PION_MINSIZE int pion_slab_trim_run(PionSlabTLS *
         slab_pages_lock();
         for (PionSlabPage *page = advise_head, *n; page; page = n) {
             n = page->partial_next;
-            uint32_t cls = pion_page_cls(page);
-            PionSlabTLS *o = page->owner;
             page->advised_mask = (uint16_t)(page->advised_mask & ~PION_SLAB_ADVISING);
-            if (o) {
-                page->partial_next = o->advised[cls];
-                o->advised[cls] = page;
-            } else {
-                page->own_next = g_slab_vm.orphan[cls];
-                g_slab_vm.orphan[cls] = page;
-            }
+            pion_slab_list_advised(page);
         }
         slab_pages_unlock();
     }
@@ -6645,14 +6645,11 @@ static PION_NOINLINE PION_IO_FN void *pion_wide_to_str(const wchar_t *w) {
 
 static PION_NOINLINE PION_IO_FN void *pion_errno_str(int err);
 
-/* errno reads, EINTR retry tests and close() on cold I/O paths go through
- * one local call site each (see pion_rt_free): ELF/COFF keep one relocation
- * per errno-location / close call site. Mach-O relocates every call either
- * way, and a dead-stripped program would pay for the shared helpers, so
- * there they stay inline. */
+/* Share the EINTR retry test on POSIX. ELF/COFF also benefit from a
+ * single relocation for errno and close (see pion_rt_free). Mach-O
+ * relocates each call either way, so keep those two inline there. */
 #if defined(__APPLE__)
 #define pion_errno() (errno)
-#define pion_eintr(r) ((r) < 0 && errno == EINTR)
 #define pion_close(fd) close(fd)
 #else
 static PION_NOINLINE PION_IO_FN int pion_errno(void) {
@@ -6660,14 +6657,16 @@ static PION_NOINLINE PION_IO_FN int pion_errno(void) {
 }
 
 #ifndef _WIN32
-static PION_NOINLINE PION_IO_FN int pion_eintr(intptr_t r) {
-    return r < 0 && errno == EINTR;
-}
-
 static PION_NOINLINE PION_IO_FN int pion_close(int fd) {
     return close(fd);
 }
 #endif
+#endif
+
+#ifndef _WIN32
+static PION_NOINLINE PION_IO_FN int pion_eintr(intptr_t r) {
+    return r < 0 && errno == EINTR;
+}
 #endif
 
 #ifdef _WIN32
@@ -7746,29 +7745,32 @@ static PION_IO_FN int pion_darwin_spawnp(
     if (posix_spawnattr_init(&attr) != 0) return -1;
     int rc = posix_spawnattr_setflags(&attr, POSIX_SPAWN_CLOEXEC_DEFAULT);
     posix_spawn_file_actions_t actions;
-    if (rc == 0) rc = posix_spawn_file_actions_init(&actions);
-    if (rc == 0) {
-        for (int fd = 0; fd <= 2 && rc == 0; fd++) {
-            if ((fd == STDOUT_FILENO && out_fd >= 0) ||
-                (fd == STDERR_FILENO && silence_stderr)) continue;
-            int fl = fcntl(fd, F_GETFD);
-            if (fl >= 0 && !(fl & FD_CLOEXEC)) {
-                rc = posix_spawn_file_actions_addinherit_np(&actions, fd);
-            }
+    if (rc != 0) goto out_attr;
+    rc = posix_spawn_file_actions_init(&actions);
+    if (rc != 0) goto out_attr;
+    for (int fd = 0; fd <= 2; fd++) {
+        if ((fd == STDOUT_FILENO && out_fd >= 0) ||
+            (fd == STDERR_FILENO && silence_stderr)) continue;
+        int fl = fcntl(fd, F_GETFD);
+        if (fl >= 0 && !(fl & FD_CLOEXEC)) {
+            rc = posix_spawn_file_actions_addinherit_np(&actions, fd);
+            if (rc != 0) goto out_act;
         }
-        if (rc == 0 && out_fd >= 0) {
-            rc = out_fd == STDOUT_FILENO
-                     ? posix_spawn_file_actions_addinherit_np(&actions, out_fd)
-                     : posix_spawn_file_actions_adddup2(&actions, out_fd, STDOUT_FILENO);
-        }
-        if (rc == 0 && silence_stderr) {
-            rc = posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
-        }
-        if (rc == 0) {
-            rc = posix_spawnp(pid, argv[0], &actions, &attr, argv, environ);
-        }
-        posix_spawn_file_actions_destroy(&actions);
     }
+    if (out_fd >= 0) {
+        rc = out_fd == STDOUT_FILENO
+                 ? posix_spawn_file_actions_addinherit_np(&actions, out_fd)
+                 : posix_spawn_file_actions_adddup2(&actions, out_fd, STDOUT_FILENO);
+        if (rc != 0) goto out_act;
+    }
+    if (silence_stderr) {
+        rc = posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
+        if (rc != 0) goto out_act;
+    }
+    rc = posix_spawnp(pid, argv[0], &actions, &attr, argv, environ);
+out_act:
+    posix_spawn_file_actions_destroy(&actions);
+out_attr:
     posix_spawnattr_destroy(&attr);
     return rc;
 }
@@ -8985,26 +8987,23 @@ PION_IO_FN int32_t pion_poll_wait(void *w_ptr, int32_t pfd, void *out_fds, void 
         n = kevent(pfd, NULL, 0, evs, cap, timeout_ms < 0 ? NULL : &ts);
     } while (pion_eintr(n));
     if (n < 0) return -1;
-    int fds[PION_POLL_MAX];
-    int masks[PION_POLL_MAX];
-    int m = 0;
+    int64_t m = 0;
+    /* Aliased outputs interleave fd and mask. Either array may use compact slots. */
+    int step = out_fds == out_events ? 2 : 1;
     for (int i = 0; i < n; i++) {
-        int fd = (int)evs[i].ident;
-        int mask = evs[i].filter == EVFILT_READ ? PION_EV_READ : PION_EV_WRITE;
+        int64_t fd = (int64_t)(int)evs[i].ident;
+        int64_t mask = evs[i].filter == EVFILT_READ ? PION_EV_READ : PION_EV_WRITE;
         if (evs[i].flags & (EV_EOF | EV_ERROR)) mask |= PION_EV_ERR;
-        int j = 0;
-        while (j < m && fds[j] != fd) j++;
+        int64_t j = 0;
+        while (j < m && pion_arr_get(out_fds, j * step) != fd) j++;
         if (j == m) {
-            fds[m] = fd;
-            masks[m] = mask;
+            pion_arr_push(out_fds, fd);
+            pion_arr_push(out_events, mask);
             m++;
         } else {
-            masks[j] |= mask;
+            int64_t ei = j * step + (step - 1);
+            pion_arr_set(out_events, ei, pion_arr_get(out_events, ei) | mask);
         }
-    }
-    for (int i = 0; i < m; i++) {
-        pion_arr_push(out_fds, (int64_t)fds[i]);
-        pion_arr_push(out_events, (int64_t)masks[i]);
     }
     return (int32_t)m;
 #elif defined(__linux__)
@@ -9082,16 +9081,9 @@ PION_IO_FN int32_t pion_poll_wakeup_signal(void *w_ptr, int32_t write_fd) {
     } while (pion_eintr(n));
     return n == (ssize_t)sizeof(one) || (n < 0 && pion_io_would_block());
 #else
-    unsigned char b = 1;
-    int flags = 0;
-#ifdef MSG_NOSIGNAL
-    flags = MSG_NOSIGNAL;
-#endif
-    ssize_t n;
-    do {
-        n = send(write_fd, &b, 1, flags);
-    } while (pion_eintr(n));
-    return n == 1 || (n < 0 && pion_io_would_block());
+    char b = 1;
+    int32_t rc = pion_tcp_send_raw(write_fd, &b, 1, 0);
+    return rc == 1 || rc == PION_IO_AGAIN;
 #endif
 }
 

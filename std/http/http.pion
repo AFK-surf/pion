@@ -25,26 +25,14 @@ pub fn ascii_lower(s : String) -> String {
   while i < n {
     let c = s.code_unit_at(i)
     if c >= 65 && c <= 90 {
-      let sb = StringBuilder()
+      let sb = StringBuilder::with_capacity(n)
       if i > 0 {
-        sb.write_string(s.slice(0, i))
+        sb.write_substring(s, 0, i)
       }
-      sb.write_char((c + 32).unsafe_to_char())
-      let mut run_start = i + 1
-      i = i + 1
       while i < n {
-        let c2 = s.code_unit_at(i)
-        if c2 >= 65 && c2 <= 90 {
-          if i > run_start {
-            sb.write_string(s.slice(run_start, i))
-          }
-          sb.write_char((c2 + 32).unsafe_to_char())
-          run_start = i + 1
-        }
+        let b = s.code_unit_at(i)
+        sb.write_byte((if b >= 65 && b <= 90 { b + 32 } else { b }).to_byte())
         i = i + 1
-      }
-      if n > run_start {
-        sb.write_string(s.slice(run_start, n))
       }
       return sb.to_string()
     }
@@ -446,48 +434,43 @@ pub fn ok_json(body : String) -> HttpResponse {
 }
 
 // Keep RFC 8259 string escaping in sync with std/json/json.pion (write_json_string).
-fn http_hex_digit(n : Int) -> Char {
-  if n < 10 {
-    (48 + n).unsafe_to_char()
-  } else {
-    (87 + n).unsafe_to_char()
-  }
-}
-
 fn http_write_json_string(sb : StringBuilder, s : String) -> Unit {
-  sb.write_char('"')
+  sb.write_byte(b'"')
   let n = s.length()
-  let mut run_start = 0
   let mut i = 0
   while i < n {
     let c = s.code_unit_at(i)
     if c == 34 || c == 92 || c < 32 {
-      sb.write_string(s.slice(run_start, i))
-      if c == 34 {
-        sb.write_string("\\\"")
-      } else if c == 92 {
-        sb.write_string("\\\\")
+      sb.write_byte(b'\\')
+      let esc = if c == 34 || c == 92 {
+        c
       } else if c == 10 {
-        sb.write_string("\\n")
+        110
       } else if c == 13 {
-        sb.write_string("\\r")
+        114
       } else if c == 9 {
-        sb.write_string("\\t")
+        116
       } else if c == 8 {
-        sb.write_string("\\b")
+        98
       } else if c == 12 {
-        sb.write_string("\\f")
+        102
       } else {
-        sb.write_string("\\u00")
-        sb.write_char(http_hex_digit(c / 16))
-        sb.write_char(http_hex_digit(c % 16))
+        0
       }
-      run_start = i + 1
+      if esc != 0 {
+        sb.write_byte(esc.to_byte())
+      } else {
+        sb.write_string("u00")
+        let hex = "0123456789abcdef"
+        sb.write_byte(hex.code_unit_at(c >> 4).to_byte())
+        sb.write_byte(hex.code_unit_at(c & 15).to_byte())
+      }
+    } else {
+      sb.write_byte(c.to_byte())
     }
     i = i + 1
   }
-  sb.write_string(s.slice(run_start, n))
-  sb.write_char('"')
+  sb.write_byte(b'"')
 }
 
 /// Error status with body `{"error":"<msg>"}`.
@@ -519,40 +502,34 @@ fn hex_nibble(c : Int) -> Int {
 /// Percent-decodes `s` (`+` becomes a space); malformed escapes are kept as is.
 pub fn url_decode(s : String) -> String {
   let n = s.length()
-  let mut has_encoded = false
-  let mut scan = 0
-  while scan < n {
-    let c = s.code_unit_at(scan)
-    if c == 43 || c == 37 {
-      has_encoded = true
-      break
-    }
-    scan = scan + 1
-  }
-  if !has_encoded {
-    return s
-  }
-  let bytes = s.to_bytes()
-  let out = Bytes::new(n)
-  let mut o = 0
   let mut i = 0
   while i < n {
     let c = s.code_unit_at(i)
-    if c == 43 {
-      out[o] = b' '
-      i = i + 1
-    } else if c == 37 && i + 2 < n && hex_nibble(s.code_unit_at(i + 1)) >= 0 &&
-    hex_nibble(s.code_unit_at(i + 2)) >= 0 {
-      let v = hex_nibble(s.code_unit_at(i + 1)) * 16 + hex_nibble(s.code_unit_at(i + 2))
-      out[o] = v.to_byte()
-      i = i + 3
-    } else {
-      out[o] = bytes[i]
-      i = i + 1
+    if c == 43 || c == 37 {
+      let sb = StringBuilder::with_capacity(n)
+      if i > 0 {
+        sb.write_substring(s, 0, i)
+      }
+      while i < n {
+        let mut b = s.code_unit_at(i)
+        if b == 43 {
+          b = 32
+        } else if b == 37 && i + 2 < n {
+          let hi = hex_nibble(s.code_unit_at(i + 1))
+          let lo = hex_nibble(s.code_unit_at(i + 2))
+          if hi >= 0 && lo >= 0 {
+            b = hi * 16 + lo
+            i = i + 2
+          }
+        }
+        sb.write_byte(b.to_byte())
+        i = i + 1
+      }
+      return sb.to_string()
     }
-    o = o + 1
+    i = i + 1
   }
-  out.slice(0, o).to_string()
+  s
 }
 
 /// Splits `a=1&b=x%20y` into decoded pairs; later duplicates win.
