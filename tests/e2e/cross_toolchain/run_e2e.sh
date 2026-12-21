@@ -74,36 +74,54 @@ EOF
 # ---------------------------------------------------------------- 1. specs
 EMPTY_BIN="$TMP_DIR/empty_bin"
 mkdir -p "$EMPTY_BIN"
-spec_check() {
-  # spec_check <spec> <canonical> <base> <libc>
-  out="$(env -u CC -u CXX -u PION_ZIG PATH="$EMPTY_BIN" "$PIONC" doctor --target "$1" --json || true)"
-  got="$(printf '%s' "$out" | python3 -c 'import json,sys; t=json.load(sys.stdin)["targets"][0]; print(t["target"], t["base"], t["libc"] or "-")')"
-  [ "$got" = "$2 $3 ${4:--}" ] || fail "spec $1 -> '$got', want '$2 $3 ${4:--}'"
-}
-spec_check amd64_sysv amd64_sysv amd64_sysv ""
-spec_check amd64_sysv-gnu amd64_sysv amd64_sysv ""
-spec_check amd64_sysv-gnu.2.28 amd64_sysv-gnu.2.28 amd64_sysv gnu.2.28
-spec_check arm64-musl arm64-musl arm64 musl
-spec_check rv64-gnu.2.31.1 rv64-gnu.2.31.1 rv64 gnu.2.31.1
-spec_check x86_64-linux-gnu amd64_sysv amd64_sysv ""
-spec_check x86_64-linux-gnu.2.28 amd64_sysv-gnu.2.28 amd64_sysv gnu.2.28
-spec_check aarch64-linux-gnu.2.17 arm64-gnu.2.17 arm64 gnu.2.17
-spec_check x86_64-linux-musl amd64_sysv-musl amd64_sysv musl
-spec_check aarch64-linux-musl arm64-musl arm64 musl
-spec_check riscv64-linux-musl rv64-musl rv64 musl
-spec_check aarch64-macos arm64_apple arm64_apple ""
-spec_check x86_64-macos amd64_apple amd64_apple ""
-spec_check x86_64-windows-gnu amd64_win amd64_win ""
-spec_check aarch64-windows-gnu arm64_win arm64_win ""
-for bad in amd64_win-musl arm64_apple-gnu.2.28 arm64-gnu.x arm64-gnu.2 x86_64-linux-uclibc wasm32-musl; do
-  if out="$("$PIONC" doctor --target "$bad" --json 2>&1)"; then
-    fail "doctor accepted bad spec $bad"
-  fi
-  printf '%s' "$out" | grep -q '"code":"E_TARGET_UNKNOWN"' || fail "bad spec $bad: $out"
-  if "$PIONC" build --target "$bad" -o "$TMP_DIR/bad" "$PKG" >/dev/null 2>&1; then
-    fail "build accepted bad spec $bad"
-  fi
-done
+python3 - "$PIONC" "$EMPTY_BIN" "$PKG" "$TMP_DIR" <<'PYEOF' || fail "target specs and triple aliases"
+from concurrent.futures import ThreadPoolExecutor
+import json, os, subprocess, sys
+
+pionc, empty, pkg, tmp = sys.argv[1:]
+clean = dict(os.environ, PATH=empty)
+for key in ("CC", "CXX", "PION_ZIG"):
+    clean.pop(key, None)
+specs = """\
+amd64_sysv amd64_sysv amd64_sysv -
+amd64_sysv-gnu amd64_sysv amd64_sysv -
+amd64_sysv-gnu.2.28 amd64_sysv-gnu.2.28 amd64_sysv gnu.2.28
+arm64-musl arm64-musl arm64 musl
+rv64-gnu.2.31.1 rv64-gnu.2.31.1 rv64 gnu.2.31.1
+x86_64-linux-gnu amd64_sysv amd64_sysv -
+x86_64-linux-gnu.2.28 amd64_sysv-gnu.2.28 amd64_sysv gnu.2.28
+aarch64-linux-gnu.2.17 arm64-gnu.2.17 arm64 gnu.2.17
+x86_64-linux-musl amd64_sysv-musl amd64_sysv musl
+aarch64-linux-musl arm64-musl arm64 musl
+riscv64-linux-musl rv64-musl rv64 musl
+aarch64-macos arm64_apple arm64_apple -
+x86_64-macos amd64_apple amd64_apple -
+x86_64-windows-gnu amd64_win amd64_win -
+aarch64-windows-gnu arm64_win arm64_win -
+""".splitlines()
+invalid = "amd64_win-musl arm64_apple-gnu.2.28 arm64-gnu.x arm64-gnu.2 x86_64-linux-uclibc wasm32-musl".split()
+
+def check(row):
+    spec, *want = row.split()
+    doctor = [pionc, "doctor", "--target", spec, "--json"]
+    if want:
+        out = subprocess.run(doctor, env=clean, stdout=subprocess.PIPE).stdout
+        t = json.loads(out)["targets"][0]
+        got = [t["target"], t["base"], t["libc"] or "-"]
+        if got != want:
+            raise SystemExit(f"spec {spec}: got {got}, want {want}")
+        return
+    r = subprocess.run(doctor, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    if not r.returncode or b'"code":"E_TARGET_UNKNOWN"' not in r.stdout:
+        raise SystemExit(f"bad spec {spec}: {r.stdout!r}")
+    out = os.path.join(tmp, "bad-" + spec)
+    if not subprocess.run([pionc, "build", "--target", spec, "-o", out, pkg],
+                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode:
+        raise SystemExit(f"build accepted bad spec {spec}")
+
+with ThreadPoolExecutor(max_workers=4) as pool:
+    list(pool.map(check, specs + invalid))
+PYEOF
 echo "[PASS] target specs and triple aliases"
 
 # ------------------------------------------------------- 2. no toolchain
@@ -358,41 +376,44 @@ FCEOF
     chmod +x "$OL/drv/fakecc"
     python3 - "$PIONC" "$MX" "$OL/drv/fakecc" "$HOST_TARGET" <<'PYEOF' || fail "c_sources unwind-table matrix"
 import os, subprocess, sys
-pionc, mx, fake, host = sys.argv[1:5]
+pionc, template, fake, host = sys.argv[1:5]
 UNW = {"linux": ["-fno-unwind-tables", "-fno-asynchronous-unwind-tables"], "apple": ["-fno-asynchronous-unwind-tables"]}
 host_kind = "apple" if host.endswith("_apple") else "linux"
 targets = [("host", host_kind, []), ("amd64_sysv-gnu.2.28", "linux", ["--target", "amd64_sysv-gnu.2.28"]),
            ("arm64-musl", "linux", ["--target", "arm64-musl"]), ("amd64_win", "windows", ["--target", "amd64_win"])]
 modes = [("debug", [], []), ("release", ["--release"], []), ("release --profile", ["--release", "--profile"], []),
          ("own -funwind-tables", ["--release"], ["-funwind-tables"]), ("-fsanitize=address", ["--release"], ["-fsanitize=address"])]
-rows = 0
-for tname, tkind, targs in targets:
-    for mname, margs, own in modes:
-        if "--profile" in margs and tname != "host":
-            continue  # --profile builds for the host only
-        flags = ", ".join('"%s"' % f for f in own)
-        open(os.path.join(mx, "pion.toml"), "w").write(
-            '[package]\nname = "mx"\nversion = "0.1.0"\n\n[link]\nc_sources = ["csrc/g.c", "csrc/x.cc", "csrc/y.mm"]\n'
-            + ("cc_flags = [%s]\n" % flags if own else ""))
-        log = os.path.join(mx, "log")
-        if os.path.exists(log):
-            os.unlink(log)
-        env = dict(os.environ, MX_LOG=log, PION_ZIG=fake, PION_CACHE_DIR=os.path.join(mx, "cas"))
-        if tname == "host":
-            env.update(CC=fake, CXX=fake)
-        subprocess.run([pionc, "build"] + margs + targs + ["-o", os.path.join(mx, "o"), mx], env=env,
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        seen = {}
-        for line in open(log) if os.path.exists(log) else []:
-            t = line.split()
-            src = next((x for x in t if x.endswith(("g.c", "x.cc", "y.mm"))), None)
-            if src:
-                seen[os.path.basename(src)] = [x for x in t if "unwind-tables" in x and x not in own]
-        for src, lang in (("g.c", "C"), ("x.cc", "C++"), ("y.mm", "ObjC++")):
-            assert src in seen, (tname, mname, src, "not compiled")
-            want = UNW.get(tkind, []) if (lang == "C" and margs and not own and tkind != "windows") else []
-            assert seen[src] == want, (tname, mname, lang, seen[src], want)
-            rows += 1
+from concurrent.futures import ThreadPoolExecutor
+import shutil
+
+def check(row):
+    i, (tname, tkind, targs), (mname, margs, own) = row
+    mx = shutil.copytree(template, template + "-" + str(i))
+    flags = ", ".join('"%s"' % f for f in own)
+    open(os.path.join(mx, "pion.toml"), "w").write(
+        '[package]\nname = "mx"\nversion = "0.1.0"\n\n[link]\nc_sources = ["csrc/g.c", "csrc/x.cc", "csrc/y.mm"]\n'
+        + ("cc_flags = [%s]\n" % flags if own else ""))
+    log = os.path.join(mx, "log")
+    env = dict(os.environ, MX_LOG=log, PION_ZIG=fake, PION_CACHE_DIR=os.path.join(mx, "cas"))
+    if tname == "host":
+        env.update(CC=fake, CXX=fake)
+    subprocess.run([pionc, "build"] + margs + targs + ["-o", os.path.join(mx, "o"), mx], env=env,
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    seen = {}
+    for line in open(log) if os.path.exists(log) else []:
+        t = line.split()
+        src = next((x for x in t if x.endswith(("g.c", "x.cc", "y.mm"))), None)
+        if src:
+            seen[os.path.basename(src)] = [x for x in t if "unwind-tables" in x and x not in own]
+    for src, lang in (("g.c", "C"), ("x.cc", "C++"), ("y.mm", "ObjC++")):
+        assert src in seen, (tname, mname, src, "not compiled")
+        want = UNW.get(tkind, []) if (lang == "C" and margs and not own and tkind != "windows") else []
+        assert seen[src] == want, (tname, mname, lang, seen[src], want)
+    return len(seen)
+
+cases = [(t, m) for t in targets for m in modes if t[0] == "host" or "--profile" not in m[1]]
+with ThreadPoolExecutor(max_workers=4) as pool:
+    rows = sum(pool.map(check, [(i, t, m) for i, (t, m) in enumerate(cases)]))
 print("    unwind-table matrix: %d rows" % rows)
 PYEOF
     echo "[PASS] c_sources defaults: release -Os (/O1 for cl.exe / clang-cl) and no unwind tables, debug neither, the package's -O2 / -funwind-tables win, in the cache key"

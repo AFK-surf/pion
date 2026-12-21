@@ -74,11 +74,25 @@ jobs:
           PION_REQUIRE_SANITIZERS: "1"
         run: |
           sh scripts/verify-all.sh --bootstrap-only
-          sh scripts/test-macos-minos.sh
 
-      - name: Package prebuilt out/ for E2E shards
-        if: inputs.e2e
-        run: sh scripts/ci-pack-out.sh macos out-macos.tar out
+      - name: Check macOS deployment target and pack prebuilt out/ alongside optional staging
+        env:
+          PION_TOOLCHAIN_PUBLISH: ${{ vars.PION_TOOLCHAIN_PUBLISH }}
+          STAGE_TOOLCHAIN: >-
+            ${{ vars.PION_TOOLCHAIN_PUBLISH != 'off' &&
+                ((github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+                 (github.event_name == 'merge_group' && startsWith(github.ref, 'refs/heads/gh-readonly-queue/main/'))) }}
+          PACK_E2E: ${{ inputs.e2e }}
+        run: |
+          . scripts/ci-overlap-stage.sh
+          start_stage out/pionc2
+          rc=0
+          sh scripts/test-macos-minos.sh || rc=$?
+          if [ "$rc" = 0 ] && [ "$PACK_E2E" = true ]; then
+            sh scripts/ci-pack-out.sh macos out-macos.tar out || rc=$?
+          fi
+          join_stage
+          exit "$rc"
 
       - name: Upload prebuilt macOS ARM64 out/
         if: inputs.e2e
@@ -106,7 +120,7 @@ jobs:
       # continue-on-error, a per-platform start gate and watchdog, and a hand-off only when the
       # upload and the rest of the job fit by measured bounds (see handoff_by in the script).
       # Repository variable PION_TOOLCHAIN_PUBLISH=off turns it off.
-      - name: Stage this commit's prebuilt toolchain (main or its queue, fail-open)
+      - name: Recheck staged toolchain before upload (fail-open)
         id: stage_toolchain
         if: >-
           vars.PION_TOOLCHAIN_PUBLISH != 'off' &&
@@ -116,7 +130,7 @@ jobs:
         timeout-minutes: 1
         env:
           PION_TOOLCHAIN_PUBLISH: ${{ vars.PION_TOOLCHAIN_PUBLISH }}
-        run: python3 scripts/ci-toolchain.py stage --pionc out/pionc2
+        run: python3 scripts/ci-stage-result.py
 
       - name: Hand the staged toolchain to toolchain-publish
         id: hand_toolchain
