@@ -6992,3 +6992,138 @@ test "pir_wide_pod SSA and wasm32" {
     Err(e) => assert_true(false, e)
   }
 }
+
+///|
+test "mutable POD stack slots and sret parameter copies" {
+  let src =
+    #|val struct Pod3 { a : UInt64; b : UInt; c : UInt }
+    #|pub fn mk_pod(n : UInt) -> Pod3 {
+    #|  while n == 0U { return Pod3::{ a: 0UL, b: 1U, c: 2U } }
+    #|  Pod3::{ a: n.to_uint64(), b: n + 1U, c: n + 2U }
+    #|}
+    #|pub fn step(p : Pod3) -> Pod3 {
+    #|  while p.b == 0U { return mk_pod(0U) }
+    #|  Pod3::{ a: p.b.to_uint64(), b: p.c, c: p.a.to_uint() }
+    #|}
+    #|pub fn wide(n : UInt) -> Result[Pod3, Int] {
+    #|  while n == 0U { return Err(1) }
+    #|  Ok(mk_pod(n))
+    #|}
+    #|pub fn iterate(n : UInt) -> UInt64 {
+    #|  let mut x = mk_pod(n)
+    #|  for i in 0..<3 {
+    #|    x = Pod3::{ a: x.b.to_uint64(), b: x.c, c: x.a.to_uint() }
+    #|    x = step(x)
+    #|    x = if i == 1 { mk_pod(x.b) } else { mk_pod(x.c) }
+    #|    x = match wide(x.b) { Ok(d) => d; Err(_) => mk_pod(0U) }
+    #|  }
+    #|  x.a
+    #|}
+    #|pub fn twins(n : UInt) -> UInt64 {
+    #|  let mut x = mk_pod(n)
+    #|  let mut y = x
+    #|  x = mk_pod(n + 4U)
+    #|  y = step(y)
+    #|  x.a + y.a
+    #|}
+    #|pub fn snapshot(n : UInt) -> UInt64 {
+    #|  let mut x = mk_pod(n)
+    #|  let y = x
+    #|  x = mk_pod(n + 4U)
+    #|  x.a + y.a
+    #|}
+    #|pub fn if_snapshot(n : UInt, cond : Bool) -> UInt64 {
+    #|  let mut x = mk_pod(n)
+    #|  let y = if cond { x } else { mk_pod(n + 2U) }
+    #|  x = mk_pod(n + 9U)
+    #|  x.a + y.a
+    #|}
+    #|pub fn match_snapshot(n : UInt, opt : Option[Int]) -> UInt64 {
+    #|  let mut x = mk_pod(n)
+    #|  let y = match opt { Some(_) => x; None => mk_pod(n + 2U) }
+    #|  x = mk_pod(n + 9U)
+    #|  x.a + y.a
+    #|}
+    #|struct BoxPod { p : Pod3 }
+    #|pub fn propagate(n : UInt, out : Array[BoxPod]) -> Unit {
+    #|  let mut a = mk_pod(n)
+    #|  let mut b = mk_pod(n + 1U)
+    #|  b = a
+    #|  out.push(BoxPod::{ p: b })
+    #|}
+    #|pub fn captured(n : UInt) -> () -> UInt64 {
+    #|  let mut x = mk_pod(n)
+    #|  fn() -> UInt64 { x = step(x); x.a }
+    #|}
+    #|pub fn replace(mut x : Pod3) -> Unit { x = mk_pod(x.c) }
+    #|pub fn borrowed(n : UInt) -> UInt64 {
+    #|  let mut x = mk_pod(n)
+    #|  replace(mut x)
+    #|  x.a
+    #|}
+    #|pub fn clamp_pod(p : Pod3, lim : UInt64) -> Pod3 {
+    #|  while p.b == 999U { return mk_pod(0U) }
+    #|  if p.a <= lim { return p }
+    #|  Pod3::{ a: lim, b: p.b, c: p.c }
+    #|}
+    #|pub fn read_pod(n : UInt) -> UInt64 {
+    #|  let r = clamp_pod(mk_pod(n), 10UL)
+    #|  r.a
+    #|}
+    #|pub fn push_pod(n : UInt, out : Array[BoxPod]) -> Unit {
+    #|  out.push(BoxPod::{ p: clamp_pod(mk_pod(n), 10UL) })
+    #|}
+  let cr = check_source_files_full("mut_pod", ["mut_pod.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let ssa = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "").ssa
+  let body = fn(name : String) -> String {
+    pir_test_extract_fn_ssa(ssa, "$pion_fn_" + name + "(")
+  }
+  for name in ["iterate", "twins", "read_pod", "if_snapshot", "match_snapshot"] {
+    let code = body(name)
+    assert_true(code.length() > 0 && !code.contains("$pion_alloc") && !pqt_has_box(code) &&
+      !code.contains("$pion_rc_") && !code.contains("(l 0,"), name + code)
+  }
+  let loop_body = body("iterate")
+  let args = loop_body.split("call $pion_fn_step(l ")
+  assert_eq(args.length(), 2)
+  let pair = args[1].split(")")[0].split(", l ")
+  assert_true(pair.length() == 2 && pair[0] != pair[1] &&
+    loop_body.contains("blit " + pair[0] + ", " + pair[1] + ", 24"), loop_body)
+  let twins = body("twins")
+  assert_true(twins.contains("blit ") && twins.contains("call $pion_fn_step("), twins)
+  for name in ["snapshot", "propagate", "captured", "borrowed"] {
+    let code = body(name)
+    let calls = code.split("call $pion_fn_mk_pod(l 0,")
+    assert_true(calls.length() >= (if name == "propagate" { 3 } else { 2 }), name + code)
+  }
+  let clamp = body("clamp_pod")
+  assert_true(clamp.contains("@sret_vs_alloc_") && !clamp.contains("@sret_vs_pass_"), clamp)
+  assert_true(body("read_pod").contains("call $pion_fn_clamp_pod(l %"), body("read_pod"))
+  assert_true(body("push_pod").contains("call $pion_fn_clamp_pod(l 0,"), body("push_pod"))
+  let wasm = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "wasm32")
+  match emit_wasm_from_ssa_units_prof_flags_checked([wasm.ssa], false, 0, 0, fn(_ : String) -> Unit { () }) {
+    Ok(bs) => assert_true(bs.length() > 8, "wasm32 mutable POD")
+    Err(e) => assert_true(false, e)
+  }
+}
+
+///|
+test "POD snapshots retain the selected value after reassignment" {
+  for choose in [false, true] {
+    let mut x = pir_sret_mk_scalar(3L)
+    let y = x
+    x = pir_sret_mk_scalar(7L)
+    assert_eq(x.a + y.a, 10L)
+    let mut a = pir_sret_mk_scalar(3L)
+    let b = if choose { a } else { pir_sret_mk_scalar(5L) }
+    a = pir_sret_mk_scalar(12L)
+    let opt : Option[Int] = if choose { Some(1) } else { None }
+    let mut c = pir_sret_mk_scalar(3L)
+    let d = match opt { Some(_) => c; None => pir_sret_mk_scalar(5L) }
+    c = pir_sret_mk_scalar(12L)
+    let expected = if choose { 15L } else { 17L }
+    assert_eq(a.a + b.a, expected)
+    assert_eq(c.a + d.a, expected)
+  }
+}
