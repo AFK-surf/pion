@@ -93,9 +93,12 @@ extern SecIdentityRef SecIdentityCreate(
   X(NW, nw_framer_copy_remote_endpoint) \
   X(NW, nw_framer_create_definition) \
   X(NW, nw_framer_create_options) \
+  X(NW, nw_framer_deliver_input_no_copy) \
+  X(NW, nw_framer_message_create) \
+  X(NW, nw_framer_parse_input) \
   X(NW, nw_framer_parse_output) \
-  X(NW, nw_framer_pass_through_input) \
   X(NW, nw_framer_set_cleanup_handler) \
+  X(NW, nw_framer_set_input_handler) \
   X(NW, nw_framer_set_output_handler) \
   X(NW, nw_framer_write_output_no_copy) \
   X(NW, nw_listener_cancel) \
@@ -270,9 +273,12 @@ static int fw_ready(char *err_buf, int32_t err_cap) {
 #define nw_framer_copy_remote_endpoint (*p_nw_framer_copy_remote_endpoint)
 #define nw_framer_create_definition (*p_nw_framer_create_definition)
 #define nw_framer_create_options (*p_nw_framer_create_options)
+#define nw_framer_deliver_input_no_copy (*p_nw_framer_deliver_input_no_copy)
+#define nw_framer_message_create (*p_nw_framer_message_create)
+#define nw_framer_parse_input (*p_nw_framer_parse_input)
 #define nw_framer_parse_output (*p_nw_framer_parse_output)
-#define nw_framer_pass_through_input (*p_nw_framer_pass_through_input)
 #define nw_framer_set_cleanup_handler (*p_nw_framer_set_cleanup_handler)
+#define nw_framer_set_input_handler (*p_nw_framer_set_input_handler)
 #define nw_framer_set_output_handler (*p_nw_framer_set_output_handler)
 #define nw_framer_write_output_no_copy (*p_nw_framer_write_output_no_copy)
 #define nw_listener_cancel (*p_nw_listener_cancel)
@@ -2592,6 +2598,38 @@ static void mac_server_detach_framer(PionMacConn *c) {
   }
 }
 
+/* Forward inbound bytes explicitly instead of calling nw_framer_pass_through_input():
+ * under concurrent accept/start load on macOS Network.framework (reproduced on
+ * macOS 15.8.3 and 27.3), pass_through_input can silently stall an early
+ * ClientHello until the peer closes the connection. */
+static void mac_framer_forward_input(nw_framer_t fr) {
+  nw_framer_set_input_handler(fr, ^size_t(nw_framer_t f) {
+    for (;;) {
+      __block size_t got = 0;
+      __block bool ic_seen = false;
+      bool ok = nw_framer_parse_input(
+          f, 1, 65536, NULL, ^size_t(uint8_t *buf, size_t blen, bool is_complete) {
+            (void)buf;
+            got = blen;
+            ic_seen = is_complete;
+            return 0;
+          });
+      if (!ok || (got == 0 && !ic_seen)) {
+        return 1;
+      }
+      nw_framer_message_t msg = nw_framer_message_create(f);
+      bool delivered = nw_framer_deliver_input_no_copy(f, got, msg, ic_seen);
+      nw_release(msg);
+      if (!delivered) {
+        return 1;
+      }
+      if (ic_seen) {
+        return 0;
+      }
+    }
+  });
+}
+
 void *pion_tls_listen_ex(
     const char *host,
     int32_t port,
@@ -2689,7 +2727,7 @@ void *pion_tls_listen_ex(
       "pion.tls.drain",
       NW_FRAMER_CREATE_FLAGS_DEFAULT,
       ^nw_framer_start_result_t(nw_framer_t fr) {
-        nw_framer_pass_through_input(fr);
+        mac_framer_forward_input(fr);
         PionMacTuple tuple;
         PionMacFrState *fs = mac_tuple_from_framer(fr, &tuple)
                                  ? fr_map_claim(lid, &tuple)
