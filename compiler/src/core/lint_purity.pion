@@ -1427,17 +1427,45 @@ pub fn lint_is_dead_value(tc : TypeChecker, scopes : Array[Map[String, Int]], e 
 }
 
 ///|
-/// `stub` without its `// @pion-pure` header lines: what codegen CAS keys hash
-/// (`drv_stub_hash`), so a body edit that only flips a lint-only purity
-/// summary never invalidates downstream object files. Only the leading
-/// `// @pion-` header block is scanned; the rest is copied as is.
-pub fn stub_codegen_text(stub : String) -> String {
-  if !lex_eq_at(stub, 0, "// @pion-") {
-    return stub
+let STUB_DIAG_MARK : String = "// @pion-diagnostic-bytes "
+
+///|
+let STUB_DIAG_START : String = "// private diagnostics\n"
+
+///|
+/// Only the two name-only forms written by emit_file_stub_with_syms.
+/// Never search for panic bodies: retained declarations can look identical.
+fn stub_valid_diag_tail(s : String, start : Int) -> Bool {
+  let n = s.length()
+  let mut i = start
+  while i < n {
+    let is_fn = lex_eq_at(s, i, "fn ")
+    if is_fn {
+      i = i + 3
+    } else {
+      if lex_eq_at(s, i, "#thread_local\n") { i = i + "#thread_local\n".length() }
+      if !lex_eq_at(s, i, "let ") { return false }
+      i = i + 4
+    }
+    if i >= n || !is_ident_start(s.code_unit_at(i)) { return false }
+    while i < n && is_ident_part(s.code_unit_at(i)) { i = i + 1 }
+    let suffix = if is_fn { "() -> Unit { panic() }\n" } else { " : Unit = panic()\n" }
+    if !lex_eq_at(s, i, suffix) { return false }
+    i = i + suffix.length()
   }
+  i == n && i > start
+}
+
+///|
+/// Codegen ignores lint purity and a validated diagnostic suffix only.
+/// The final header line counts bytes after a separate line delimiter.
+/// Check both ends before dropping anything, including the header itself.
+pub fn stub_codegen_text(stub : String) -> String {
+  if !lex_eq_at(stub, 0, "// @pion-") { return stub }
   let sb = StringBuilder()
   let n = stub.length()
   let mut pos = 0
+  let mut end = n
   let mut dropped = false
   while pos < n && lex_eq_at(stub, pos, "// @pion-") {
     let mut eol = pos
@@ -1447,14 +1475,25 @@ pub fn stub_codegen_text(stub : String) -> String {
     let next = if eol < n { eol + 1 } else { n }
     if lex_eq_at(stub, pos, PURE_MARK) {
       dropped = true
+    } else if lex_eq_at(stub, pos, STUB_DIAG_MARK) {
+      let raw = slice_str(stub, pos + STUB_DIAG_MARK.length(), eol)
+      let size = match raw.to_int() {
+        Some(v) if v > 0 && v <= n && v.to_string() == raw => v
+        _ => return stub
+      }
+      end = n - size - STUB_DIAG_START.length()
+      if end < next || lex_eq_at(stub, next, "// @pion-") ||
+        stub.code_unit_at(end - 1) != 10 || !lex_eq_at(stub, end, STUB_DIAG_START) ||
+        !stub_valid_diag_tail(stub, n - size) {
+        return stub
+      }
+      dropped = true
     } else {
       sb.write_string(slice_str(stub, pos, next))
     }
     pos = next
   }
-  if !dropped {
-    return stub
-  }
-  sb.write_string(slice_str(stub, pos, n))
+  if !dropped { return stub }
+  sb.write_string(slice_str(stub, pos, end))
   sb.to_string()
 }

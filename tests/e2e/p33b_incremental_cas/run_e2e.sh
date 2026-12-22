@@ -22,6 +22,107 @@ trap 'rm -rf "$TMP_DIR"' EXIT
 export PION_CACHE_DIR="$TMP_DIR/cas"
 mkdir -p "$PION_CACHE_DIR"
 
+# A successful downstream check must not survive a new private declaration
+# which would win name lookup. Exercise each command in its own CAS.
+python3 - "$PIONC" "$TMP_DIR" <<'PY'
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+pionc, tmp = sys.argv[1:]
+root = Path(tmp) / "lookup"
+for pkg in ("dep", "client"):
+    (root / pkg / "src").mkdir(parents=True)
+    manifest = f'[package]\nname = "{pkg}"\nversion = "0.1.0"\n'
+    if pkg == "client":
+        manifest += '[dependencies]\ndep = { path = "../dep" }\n'
+    (root / pkg / "pion.toml").write_text(manifest)
+(root / "pion.toml").write_text('[workspace]\nmembers = ["dep", "client"]\n')
+dep = root / "dep/src/lib.pion"
+client = root / "client/src/main.pion"
+base = """pub struct Thing { priv tag : Int }
+pub enum Choice { Pick(Int) }
+pub trait Score { fn score(self : Self) -> Int }
+impl Score for Thing { fn score(self : Thing) -> Int { 3 } }
+fn small(x : Int) -> Int { x + 7 }
+pub fn wrapped(x : Int) -> Option[Int] { Some(small(x)) }
+"""
+app = """import "dep" as d
+pub fn choose() -> d::Choice { d::Pick(1) }
+pub fn points(r : d::Thing) -> Int { r.score() }
+pub fn main(w : World) -> Int { 0 }
+test "client" { debug_assert(true, "ok") }
+"""
+private = """let hidden_a : Int = 1
+let hidden_b : Int = 2
+fn helper(x : Int) -> Int { x + 1 }
+fn log_it(w : World) -> Unit { io_println(w, "hit") }
+#thread_local
+let hidden_tls : Int = 3
+"""
+runtime = """fn seed() -> Int { let a : Array[Int] = []; a.push(8); a[0] }
+let runtime_value : Int = seed()
+"""
+
+def run(command, cache, source, expected, extra=""):
+    dep.write_text(source)
+    client.write_text(app + extra)
+    args = ["--workspace", root]
+    if command == "build":
+        args = ["-o", root / "program", root / "client"]
+    env = dict(os.environ, PION_CACHE_DIR=str(root / cache), PION_CAS_TRACE="1")
+    result = subprocess.run([pionc, command, *args], env=env, text=True,
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    log = result.stdout
+    if expected == "E_PRIVATE_SYMBOL":
+        assert result.returncode != 0 and expected in log and "E_UNKNOWN_IDENT" not in log, log
+    else:
+        tag = {"test": "[cas] testmeta", "build": "[cas] pkg", "check": "[cas-check] pkg"}[command]
+        assert result.returncode == 0 and f"{tag}=client {expected} " in log, log
+
+# Value lookup prefers a binding, while a call prefers a function.
+# A private extern declaration with no body also participates in lookup.
+collisions = [
+    ("pub fn foo(x : Int) -> Int { x }", "pub fn value() -> (Int) -> Int { d::foo }",
+     "let foo : Int = 1"),
+    ("pub let cb : (Int) -> Int = fn(x : Int) -> Int { x + 1 }",
+     "pub fn call_cb() -> Int { d::cb(1) }", "fn cb(x : Int) -> Int { x }"),
+    ("", "", 'extern "C" fn Pick(x : Int) -> Int'),
+]
+
+for cmd in ("check", "build", "test"):
+    run(cmd, cmd, base, "MISS")
+    run(cmd, cmd, base + private, "HIT")
+    run(cmd, cmd, base, "HIT")
+    # Start with the extra names, so deletion cannot reuse an earlier base entry.
+    run(cmd, cmd + "-delete", base + private, "MISS")
+    run(cmd, cmd + "-delete", base, "HIT")
+    for edit in (base.replace("tag : Int", "tag : Int64"), base + "pub fn added() -> Int { 1 }\n"):
+        run(cmd, cmd, edit, "MISS")
+    for edit in (base.replace("x + 7", "x + 8"), base + runtime):
+        run(cmd, cmd, edit, "HIT" if cmd == "check" else "MISS")
+    for expr in ("d::helper(1)", "d::hidden_a"):
+        run(cmd, cmd, base + private, "E_PRIVATE_SYMBOL", f"pub fn misuse() -> Int {{ {expr} }}\n")
+    for i, edit in enumerate(("fn Pick(x : Int) -> Int { x }", "let Pick : Int = 1",
+                              "fn Thing::score(self : Thing) -> Int { 9 }")):
+        cold = f"{cmd}-shadow-{i}"
+        run(cmd, cmd, base + edit + "\n", "E_PRIVATE_SYMBOL")
+        run(cmd, cold, base + edit + "\n", "E_PRIVATE_SYMBOL")
+        run(cmd, cold, base, "MISS")
+        run(cmd, cmd, base, "HIT")
+    for i, (decl, use, shadow) in enumerate(collisions):
+        cache = f"{cmd}-collision-{i}"
+        src = base + decl + "\n"
+        changed = src + shadow + "\n"
+        run(cmd, cache, src, "MISS", use)
+        run(cmd, cache, changed, "E_PRIVATE_SYMBOL", use)
+        run(cmd, cache + "-cold", changed, "E_PRIVATE_SYMBOL", use)
+        run(cmd, cache + "-cold", src, "MISS", use)
+        run(cmd, cache, src, "HIT", use)
+    print(f"private lookup: {cmd} passed")
+PY
+
 # 6-package virtual workspace:
 #   diamond: base -> mid_a, mid_b -> ui -> app
 #   sibling: extra
