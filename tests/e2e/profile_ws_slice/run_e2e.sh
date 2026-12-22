@@ -196,6 +196,8 @@ pub fn main(_world : World) -> Int {{
         chunks1 = obj_chunks(c_serial, rows1["app"][1])
         assert len(chunks1) >= 4, (mode, len(chunks1), chunks1)
         syms1 = read_syms(c_serial, rows1["app"][1])
+        pb_syms1_p, = (c_serial / "ssa").glob(f"{rows1['pb'][1]}*.syms")
+        assert pb_syms1_p.is_file() and not pb_syms1_p.is_symlink() and pb_syms1_p.stat().st_size == 0, (mode, pb_syms1_p)
         subprocess.run([str(bin_path)], check=True)
 
         log_sp = run_cmd(
@@ -207,6 +209,8 @@ pub fn main(_world : World) -> Int {{
         assert len(chunks_sp) >= 4, (mode, "spawn", len(chunks_sp))
         syms_sp = read_syms(c_spawn, rows_sp["app"][1])
         assert syms_sp == syms1, f"{mode}: spawn .syms != serial .syms"
+        pb_syms_sp_p, = (c_spawn / "ssa").glob(f"{rows_sp['pb'][1]}*.syms")
+        assert pb_syms_sp_p.is_file() and not pb_syms_sp_p.is_symlink() and pb_syms_sp_p.stat().st_size == 0, (mode, pb_syms_sp_p)
 
         log_fk = run_cmd(c_fork, "build", "--release", "--jobs", "4", f"--profile={mode}", "-o", str(bin_path), str(d / "app"))
         rows_fk = pkg_rows(log_fk)
@@ -214,14 +218,12 @@ pub fn main(_world : World) -> Int {{
         assert len(chunks_fk) >= 4, (mode, "fork", len(chunks_fk))
         syms_fk = read_syms(c_fork, rows_fk["app"][1])
         assert syms_fk == syms1, f"{mode}: fork .syms != serial .syms"
+        pb_syms_fk_p, = (c_fork / "ssa").glob(f"{rows_fk['pb'][1]}*.syms")
+        assert pb_syms_fk_p.is_file() and not pb_syms_fk_p.is_symlink() and pb_syms_fk_p.stat().st_size == 0, (mode, pb_syms_fk_p)
 
         log_warm = run_cmd(c_fork, "build", "--release", "--jobs", "4", f"--profile={mode}", "-o", str(bin_path), str(d / "app"))
         rows_warm = pkg_rows(log_warm)
-        # Note: re-export-only package `pb` emits an empty `.syms` sidecar, which
-        # is currently not persisted on disk, so `cas_syms_ok` misses on warm
-        # `--profile` builds (pre-existing issue handled separately).
-        assert all(rows_warm[p] == ("HIT", rows_fk[p][1]) for p in ("pa", "side", "app")), (mode, rows_warm, rows_fk)
-        assert rows_warm["pb"][1] == rows_fk["pb"][1], (mode, rows_warm["pb"], rows_fk["pb"])
+        assert all(rows_warm[p] == ("HIT", rows_fk[p][1]) for p in ("pa", "pb", "side", "app")), (mode, rows_warm, rows_fk)
         syms_warm = read_syms(c_fork, rows_warm["app"][1])
         assert syms_warm == syms_fk, f"{mode}: warm .syms != cold .syms"
 
@@ -277,6 +279,21 @@ pub fn main(_world : World) -> Int {{
     assert cpu_data["cpu_stack_mode"] == "full", cpu_data
     assert cpu_data["total_cpu_samples"] >= 1, cpu_data
     print(f"OK cpu runtime attribution: samples={cpu_data['total_cpu_samples']}")
+
+    # 5. Missing or symlinked `.syms` for re-export-only `pb` stays fail-closed.
+    c_fc = d / "cas_alloc_fork"
+    pb_syms_fc = next((c_fc / "ssa").glob(f"{pkg_rows(run_cmd(c_fc, 'build', '--release', '--jobs', '4', '--profile=alloc', '-o', str(bin_path), str(d / 'app')))['pb'][1]}*.syms"))
+    pb_syms_fc.unlink()
+    log_missing = run_cmd(c_fc, "build", "--release", "--jobs", "4", "--profile=alloc", "-o", str(bin_path), str(d / "app"))
+    assert "pkg=pb MISS " in log_missing and "reason=profile_syms_missing" in log_missing, log_missing
+    assert pb_syms_fc.is_file() and not pb_syms_fc.is_symlink() and pb_syms_fc.stat().st_size == 0
+    pb_syms_fc.unlink()
+    dummy_target = d / "dummy_empty.syms"
+    dummy_target.write_bytes(b"")
+    pb_syms_fc.symlink_to(dummy_target)
+    log_sym = run_cmd(c_fc, "build", "--release", "--jobs", "4", "--profile=alloc", "-o", str(bin_path), str(d / "app"))
+    assert "pkg=pb MISS " in log_sym and "reason=profile_syms_missing" in log_sym, log_sym
+    print("OK pb empty .syms fail-closed on missing & symlink")
 
 print("PASS profile_ws_slice")
 PY
