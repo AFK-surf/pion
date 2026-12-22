@@ -8636,29 +8636,70 @@ test "stack_alloc_strbuf SSA and negative gates" {
   let ssa = emit_qbe_package_multi_for_target(cr.pkg, cr.tc, true, false, ["ssb_lib"], false).ssa
   for name in ["ok_new", "ok_cap64", "ok_cap79", "ok_cap80", "ok_self_and_dual", "ok_helper", "ok_xpkg", "ok_shared_epi", "ok_self_rec", "ok_self_rec_xpkg"] {
     let body = pir_test_extract_fn_ssa(ssa, "$pion_pkg_ssbapp_fn_" + name + "(")
-    assert_true(body.contains("alloc8 128") && body.contains("@pir_sbd_") && body.contains("storew 131083") && body.contains("storel 80"), name + "\n" + body)
+    assert_true(body.contains("alloc8 128") && body.contains("call $__pion_sb_stack_init(") && body.contains("call $__pion_sb_stack_drop("), name + "\n" + body)
     assert_true(!body.contains("$pion_strbuf_new") && !body.contains("$pion_rc_dec"), name + "\n" + body)
     if name == "ok_shared_epi" {
-      assert_true(irct_count(body, "jmp @pir_repi_") == 3 && irct_count(body, "\n@pir_repi_") == 1 && irct_count(body, "call %") == 1, name + "\n" + body)
+      assert_true(irct_count(body, "jmp @pir_repi_") == 3 && irct_count(body, "\n@pir_repi_") == 1 && irct_count(body, "call $__pion_sb_stack_drop(") == 1, name + "\n" + body)
     }
   }
   for name in ["ok_dyn", "ok_dyn_shared_epi"] {
     let body = pir_test_extract_fn_ssa(ssa, "$pion_pkg_ssbapp_fn_" + name + "(")
-    assert_true(body.contains("alloc8 128") && body.contains("cslel") && body.contains("$pion_strbuf_new") && body.contains(" phi ") && body.contains("loaduh") && body.contains("@pir_sbd_stk_") && body.contains("@pir_sbd_heap_") && body.contains("$pion_rc_dec"), name + "\n" + body)
+    assert_true(body.contains("alloc8 128") && body.contains("cslel") && body.contains("$pion_strbuf_new") && body.contains(" phi ") && body.contains("call $__pion_sb_stack_init(") && body.contains("call $__pion_sb_dyn_drop("), name + "\n" + body)
     if name == "ok_dyn_shared_epi" {
-      assert_true(irct_count(body, "jmp @pir_repi_") == 4 && irct_count(body, "\n@pir_repi_") == 1 && irct_count(body, "call %") == 1, name + "\n" + body)
+      assert_true(irct_count(body, "jmp @pir_repi_") == 4 && irct_count(body, "\n@pir_repi_") == 1 && irct_count(body, "call $__pion_sb_dyn_drop(") == 1, name + "\n" + body)
     }
   }
+  let h_init = pir_test_extract_fn_ssa(ssa, "weak function l $__pion_sb_stack_init(")
+  assert_true(h_init.contains("storew 131083") && h_init.contains("storel 80"), h_init)
+  let h_drop = pir_test_extract_fn_ssa(ssa, "weak function $__pion_sb_stack_drop(")
+  assert_true(h_drop.contains("cnel") && h_drop.contains("call %df(l %sb)"), h_drop)
+  let h_ddrop = pir_test_extract_fn_ssa(ssa, "weak function $__pion_sb_dyn_drop(")
+  assert_true(h_ddrop.contains("loaduh") && h_ddrop.contains("$pion_rc_dec"), h_ddrop)
   for name in ["neg_cap81", "neg_self_swap", "neg_self_dup", "neg_mutual_rec", "neg_self_rec_and_escape", "neg_take_bytes", "neg_take_imm", "neg_xpkg_take", "neg_ret", "neg_clo", "neg_struct", "neg_array", "neg_mut"] {
     let body = pir_test_extract_fn_ssa(ssa, "$pion_pkg_ssbapp_fn_" + name + "(")
-    assert_true(body.contains("$pion_strbuf_new") && !body.contains("alloc8 128") && !body.contains("@pir_sbd_"), name + "\n" + body)
+    assert_true(body.contains("$pion_strbuf_new") && !body.contains("alloc8 128") && !body.contains("$__pion_sb_"), name + "\n" + body)
   }
   let wasm = emit_qbe_package_multi_for_target(cr.pkg, cr.tc, true, false, ["ssb_lib"], true)
-  assert_true(!wasm.ssa.contains("alloc8 128") && !wasm.ssa.contains("@pir_sbd_"), "wasm32 must keep heap StringBuilder")
+  assert_true(!wasm.ssa.contains("alloc8 128") && !wasm.ssa.contains("$__pion_sb_"), "wasm32 must keep heap StringBuilder")
   match emit_wasm_from_ssa_units_prof_flags_checked([wasm.ssa], false, 0, 0, fn(_ : String) -> Unit { () }) {
     Ok(bs) => assert_true(bs.length() > 8, "wasm32 compile failed")
     Err(e) => assert_true(false, e)
   }
+  let single_src =
+    #|pub fn s_new(s : String) -> String {
+    #|  let sb = StringBuilder()
+    #|  sb.write_string(s)
+    #|  sb.to_string()
+    #|}
+    #|pub fn s_dyn(n : Int, s : String) -> String {
+    #|  let sb = StringBuilder::with_capacity(n)
+    #|  sb.write_string(s)
+    #|  sb.to_string()
+    #|}
+  let scr = check_source_files_full("ssbs", ["main.pion"], [single_src])
+  assert_true(scr.diagnostics.length() == 0, check_result_to_json(scr.diagnostics))
+  let single_ssa = emit_qbe_package_with_tc(scr.pkg, scr.tc, false).ssa
+  assert_true(single_ssa.contains("\nfunction l $__pion_sb_stack_init(") && single_ssa.contains("\nfunction $__pion_sb_stack_drop(") && single_ssa.contains("\nfunction $__pion_sb_dyn_drop(") && !single_ssa.contains("weak function "), single_ssa)
+  let prep = PreparedPackage::{
+    pkg: scr.pkg,
+    tc: scr.tc,
+    sig: "",
+    sigs_hash: "",
+    const_units: [0],
+    const_init_order: scr.tc.const_init_order,
+    has_main: false,
+    unit_fn_effects: parse_feff_lines(collect_pkg_feff_lines(scr.pkg)),
+    unit_typed_fn_effects: collect_pkg_typed_feff_map(scr.pkg, scr.tc),
+    unit_typed_feff_per_file: [],
+    pkg_fn_file: qbe_build_pkg_fn_files(scr.pkg),
+    embed_units: Map([]),
+  }
+  let unit_ssa = emit_qbe_unit(prep, 0, false)
+  assert_true(unit_ssa.contains("weak function l $__pion_sb_stack_init(") && unit_ssa.contains("weak function $__pion_sb_stack_drop(") && unit_ssa.contains("weak function $__pion_sb_dyn_drop("), unit_ssa)
+  let prof_ssa = emit_qbe_package_multi_entry_target_opts_syms(scr.pkg, scr.tc, false, false, [], false, "", "", true, 0, true, prof_sites=true).ssa
+  let p_dyn = pir_test_extract_fn_ssa(prof_ssa, "$pion_fn_s_dyn(")
+  assert_true(p_dyn.contains("@pir_sbd_heap_") && p_dyn.contains("@pir_sbd_stk_") && p_dyn.contains("$pion_rc_dec") && p_dyn.contains("call $__pion_sb_stack_drop(") && !p_dyn.contains("$__pion_sb_dyn_drop"), p_dyn)
+  assert_true(!prof_ssa.contains("weak function ") && !prof_ssa.contains("$__pion_sb_dyn_drop") && prof_ssa.contains("\nfunction l $__pion_sb_stack_init(") && prof_ssa.contains("\nfunction $__pion_sb_stack_drop("), prof_ssa)
 }
 
 ///|

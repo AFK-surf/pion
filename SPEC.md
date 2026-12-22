@@ -1865,6 +1865,8 @@ A runtime built as one object (`pionc`'s MSVC runtime object) compiles them into
   On scope exit, if `drop_fn != NULL`, the generated epilogue indirectly calls `drop_fn(sb)` to release any grown heap buffer.
   For an immutable, non-escaping `StringBuilder::with_capacity(expr)` with a non-constant capacity expression, the compiler branches at run time on signed `cap <= 80` between the same 128 B stack frame and `pion_strbuf_new(cap)` (merged by `phi`, without marking the merged register immortal).
   On scope exit, it loads the `flags` halfword at `sb - 10`, checks `PION_FLAG_IMMORTAL` (`& 2`), and runs the `drop_fn` check for a stack buffer or `pion_rc_dec(sb)` for a heap buffer.
+  The 128 B frame initialization and scope-exit drop checks are emitted through on-demand compiler-synthesized helpers (`$__pion_sb_stack_init`, `$__pion_sb_stack_drop`, and `$__pion_sb_dyn_drop`: `weak` in native multi-package/unit builds and local in single-package or `--profile=rc` builds, adding 0 B to `libpionrt.a`;
+  `--profile=rc` keeps the dynamic heap branch inline for call-site attribution).
   Accordingly, `pion_strbuf_grow` and `pion_strbuf_drop` must distinguish inline from separate buffers solely by `drop_fn`, never by assuming the object resides in a slab.
   Wasm32 targets always heap-allocate `StringBuilder`.
 - `void* pion_strbuf_new(int64_t cap);` (`StringBuilder()` / `StringBuilder::new()` requests `cap = 32`, and `StringBuilder::with_capacity(cap : Int) -> StringBuilder` passes `cap` directly)
