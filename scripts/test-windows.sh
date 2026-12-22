@@ -341,6 +341,7 @@ bg_task test_rt "test_rt (runtime unit + MT + TCP loopback)" sh -euc '
     echo "FAIL: tcp_loopback_mt did not run the real 127.0.0.1 TCP loopback on Windows" >&2
     exit 1
   }
+  python3 "$RT_DIR/../scripts/test-image-id.py" "$TMP_DIR/test_rt_win.exe"
   "$TMP_DIR/test_rt_win.exe" --slab-subpage
   "$TMP_DIR/test_rt_reap_win.exe" --scope-reap
   "$TMP_DIR/test_rt_reap_win.exe" --slab-subpage

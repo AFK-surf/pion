@@ -411,7 +411,7 @@ build_join "$CC_RT_PID" "$TMP_DIR/cc_rt.log" CC_RT_PID
 build_join "$CC_REAP_PID" "$TMP_DIR/cc_reap.log" CC_REAP_PID
 build_join "$CC_REAP_TEST_PID" "$TMP_DIR/cc_reap_test.log" CC_REAP_TEST_PID
 "$CC" -std=c11 -O2 -DPION_TEST_SCOPE_REAP_HOOK -Wall -Wextra -Werror -I"$RT_DIR" \
-  "$TMP_DIR/rt_reap.o" "$RT_DIR/pion_math.c" "$OUT_DIR/pion_cli.o" "$TMP_DIR/test_rt_reap.o" -lm -lpthread -o "$OUT_DIR/test_rt_reap_linux"
+  "$TMP_DIR/rt_reap.o" "$RT_DIR/pion_math.c" "$OUT_DIR/pion_cli.o" "$TMP_DIR/test_rt_reap.o" -lm -lpthread -Wl,--build-id=none -o "$OUT_DIR/test_rt_reap_linux"
 build_join "$CC_HOOKS_PID" "$TMP_DIR/cc_hooks.log" CC_HOOKS_PID
 build_join "$CC_ADJ_PID" "$TMP_DIR/cc_adj.log" CC_ADJ_PID
 build_join "$CC_HOOKS_AR_PID" "$TMP_DIR/cc_hooks_ar.log" CC_HOOKS_AR_PID
@@ -440,6 +440,7 @@ PION_NO_THP=1 "$OUT_DIR/test_rt_linux" --slab-subpage
 PION_NO_THP=0 "$OUT_DIR/test_rt_linux" --slab-thp
 PION_NO_THP=1 "$OUT_DIR/test_rt_linux" --slab-thp
 PION_NO_THP=1 "$OUT_DIR/test_rt_linux" --slab-thp-rlimit
+python3 "$ROOT_DIR/scripts/test-image-id.py" "$OUT_DIR/test_rt_reap_linux"
 PION_NO_THP=1 "$OUT_DIR/test_rt_reap_linux" --scope-reap
 PION_NO_THP=1 "$OUT_DIR/test_rt_reap_linux" --slab-subpage
 "$OUT_DIR/test_alloc_hooks_linux"

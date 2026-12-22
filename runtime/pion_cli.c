@@ -18,6 +18,8 @@
 
 #include <stddef.h>
 
+static char *pion_cli_sha256_stream(void *file, int (*read_chunk)(void *, unsigned char *, size_t *));
+
 /* Appends the mode-5 stderr tail and its 4-digit length to `buf` (`*len`
  * bytes, `*cap` allocated); a failed realloc frees `buf` and returns NULL. */
 static unsigned char *pion_cli_err_tail_append(unsigned char *buf, size_t *len, size_t *cap,
@@ -394,6 +396,13 @@ char *pion_cli_self_exe_path(void) {
     return out;
 }
 
+static int pion_cli_read_image(void *file, uint8_t *buf, size_t *n) {
+    DWORD got;
+    if (!ReadFile(file, buf, (DWORD)*n, &got, NULL)) return 0;
+    *n = got;
+    return 1;
+}
+
 static char *pion_cli_compute_image_id(void) {
     HMODULE mod = GetModuleHandleW(NULL);
     if (!mod) return NULL;
@@ -450,7 +459,24 @@ static char *pion_cli_compute_image_id(void) {
         wchar_t *wexe = pion_cli_win_self_exe_wide(&wlen);
         if (wexe) {
             WIN32_FILE_ATTRIBUTE_DATA fad;
-            if (GetFileAttributesExW(wexe, GetFileExInfoStandard, &fad)) {
+            HANDLE file = CreateFileW(wexe, GENERIC_READ,
+                                      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                      NULL, OPEN_EXISTING,
+                                      FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, NULL);
+            char *hash = NULL;
+            if (file != INVALID_HANDLE_VALUE) {
+                hash = pion_cli_sha256_stream(file, pion_cli_read_image);
+                CloseHandle(file);
+            }
+            if (hash) {
+                int extra = snprintf(buf + pos, sizeof(buf) - (size_t)pos, ":sha256:%s", hash);
+                free(hash);
+                if (extra <= 0 || (size_t)(pos + extra) >= sizeof(buf)) {
+                    free(wexe);
+                    return NULL;
+                }
+                pos += extra;
+            } else if (GetFileAttributesExW(wexe, GetFileExInfoStandard, &fad)) {
                 unsigned long long fsz =
                     (((unsigned long long)fad.nFileSizeHigh) << 32) |
                     (unsigned long long)fad.nFileSizeLow;
@@ -2628,6 +2654,13 @@ static void pion_cli_compute_image_id_posix(char out[160]) {
         memcpy(out, ctx.out, strlen(ctx.out) + 1);
         return;
     }
+    /* /proc/self/exe stays bound to the running image even after replacement. */
+    char *hash = pion_cli_sha256_file("/proc/self/exe");
+    if (hash) {
+        snprintf(out, 160, "proc-exe:sha256:%s", hash);
+        free(hash);
+        return;
+    }
     struct stat st;
     if (stat("/proc/self/exe", &st) == 0) {
         snprintf(out, 160, "proc-exe:%llx:%llx:%llx:%llx:%llx",
@@ -2652,7 +2685,7 @@ char *pion_cli_self_image_id(void) {
             atomic_store_explicit(&s_state, 2, memory_order_release);
         } else {
             while (atomic_load_explicit(&s_state, memory_order_acquire) != 2) {
-                /* spin briefly while initializing thread finishes (<0.05ms) */
+                /* Wait for the initializing thread to publish the identity. */
             }
         }
     }
@@ -4344,6 +4377,12 @@ char *pion_cli_sha256_bytes(const void *data, int64_t len) {
     return out;
 }
 
+static int pion_cli_read_file_chunk(void *file, uint8_t *buf, size_t *n) {
+    FILE *fp = (FILE *)file;
+    *n = fread(buf, 1, *n, fp);
+    return !ferror(fp);
+}
+
 char *pion_cli_sha256_file(const char *path) {
     if (!path || !*path) return NULL;
 #ifdef _WIN32
@@ -4371,11 +4410,15 @@ char *pion_cli_sha256_file(const char *path) {
         return NULL;
     }
 #endif
+    char *hash = pion_cli_sha256_stream(fp, pion_cli_read_file_chunk);
+    fclose(fp);
+    return hash;
+}
+
+/* Borrow the open file. A short read is data, only zero bytes means EOF. */
+static char *pion_cli_sha256_stream(void *file, int (*read_chunk)(void *, unsigned char *, size_t *)) {
     uint8_t *io_buf = (uint8_t *)malloc(65536);
-    if (!io_buf) {
-        fclose(fp);
-        return NULL;
-    }
+    if (!io_buf) return NULL;
     uint32_t state[8] = {
         0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
         0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u
@@ -4384,7 +4427,11 @@ char *pion_cli_sha256_file(const char *path) {
     size_t tail_len = 0;
     uint64_t total_bytes = 0;
     for (;;) {
-        size_t n = fread(io_buf, 1, 65536, fp);
+        size_t n = 65536;
+        if (!read_chunk(file, io_buf, &n)) {
+            free(io_buf);
+            return NULL;
+        }
         if (n > 0) {
             total_bytes += (uint64_t)n;
             size_t off = 0;
@@ -4408,18 +4455,11 @@ char *pion_cli_sha256_file(const char *path) {
                 tail_len = n - off;
                 memcpy(tail, io_buf + off, tail_len);
             }
-        }
-        if (n < 65536) {
-            if (ferror(fp)) {
-                free(io_buf);
-                fclose(fp);
-                return NULL;
-            }
+        } else {
             break;
         }
     }
     free(io_buf);
-    fclose(fp);
 
     uint64_t bit_len = total_bytes * 8ULL;
     tail[tail_len++] = 0x80u;

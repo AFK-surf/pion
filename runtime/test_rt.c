@@ -13815,7 +13815,13 @@ static void test_panic_hook(void) {
 int main(int argc, char **argv) {
     int run_bench = 0;
     for (int i = 1; i < argc; i++) {
-        if (strcmp(argv[i], "--bench") == 0) {
+        if (strcmp(argv[i], "--image-id") == 0) {
+            char *id = pion_cli_self_image_id();
+            if (!id) return 1;
+            puts(id);
+            free(id);
+            return 0;
+        } else if (strcmp(argv[i], "--bench") == 0) {
             run_bench = 1;
         } else if (strcmp(argv[i], "--bench-only") == 0) {
             /* Only the benchmarks, for a gate that has already run the
