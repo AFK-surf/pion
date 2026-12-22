@@ -1093,6 +1093,82 @@ fn refused(world : World) -> Result[Unit, String] {
   }
 }
 
+/// Server-side immediate `tls_close` after writing 8 MiB must deliver every
+/// byte to the peer without truncating queued TLS records, and closing against
+/// a silent peer that never closes must remain bounded (no hang).
+fn server_close(world : World, cert : String, key : String, count : Int) -> Result[Unit, String] {
+  let lh = match tls::tls_listen(world, "127.0.0.1", 0, cert, key) {
+    Ok(l) => l
+    Err(e) => {
+      if e.contains("unsupported:") || e.contains("not supported") {
+        io_println(world, "-1")
+        return Ok(())
+      }
+      return Err("tls_listen: " + e)
+    }
+  }
+  io_println(world, lh.port.to_string())
+  let pb = StringBuilder()
+  let mut k = 0
+  while k < 65536 {
+    pb.write_string("A")
+    k = k + 1
+  }
+  let piece = pb.to_string()
+  let mut i = 0
+  while i < count {
+    let c = tls::tls_accept(world, lh)?
+    let _ = tls::tls_read(world, c, 64)
+    let mut left = 8388608
+    while left > 0 {
+      let take = if left < piece.length() { left } else { piece.length() }
+      let chunk = if take == piece.length() { piece } else { piece.slice(0, take) }
+      let wrote = tls::tls_write(world, c, chunk)?
+      if wrote != take {
+        tls::tls_close(world, c)
+        tls::tls_listener_close(world, lh)
+        return Err("short server write: " + wrote.to_string() + " of " + take.to_string())
+      }
+      left = left - take
+    }
+    tls::tls_close(world, c)
+    i = i + 1
+  }
+  // Fast-close check: 16 small 16-byte responses must not stall on a close timer.
+  let t_small = clock_monotonic_us()
+  let mut j = 0
+  while j < 16 {
+    let sc0 = tls::tls_accept(world, lh)?
+    let _ = tls::tls_read(world, sc0, 64)
+    let wrote0 = tls::tls_write(world, sc0, "0123456789abcdef")?
+    if wrote0 != 16 {
+      tls::tls_close(world, sc0)
+      tls::tls_listener_close(world, lh)
+      return Err("short small server write: " + wrote0.to_string())
+    }
+    tls::tls_close(world, sc0)
+    j = j + 1
+  }
+  let small_ms = (clock_monotonic_us() - t_small) / 1000L
+  if small_ms >= 2000L {
+    tls::tls_listener_close(world, lh)
+    return Err("16 small server closes took " + small_ms.to_string() + " ms (expected no stall)")
+  }
+  // Silent peer: completes handshake and sends a request, then stops reading
+  // and never closes. Server close must still return promptly.
+  let sc = tls::tls_accept(world, lh)?
+  let _ = tls::tls_read(world, sc, 64)
+  let _ = tls::tls_write(world, sc, "hi")
+  let t0 = clock_monotonic_us()
+  tls::tls_close(world, sc)
+  let ms = (clock_monotonic_us() - t0) / 1000L
+  tls::tls_listener_close(world, lh)
+  if ms >= 2000L {
+    return Err("server tls_close against silent peer took " + ms.to_string() + " ms")
+  }
+  Ok(())
+}
+
 extern "C" fn c_tls_test_fail_load(sym : Ptr) -> Int = "pion_tls_test_fail_load"
 
 pub fn main(world : World) -> Int {
@@ -1145,6 +1221,15 @@ pub fn main(world : World) -> Int {
       }
       Err(e) => {
         io_eprintln(world, "tls loadfail FAILED: " + e)
+        return 1
+      }
+    }
+  }
+  if args.length() == 5 && args[1] == "serverclose" {
+    match server_close(world, args[2], args[3], parse_port(args[4])) {
+      Ok(_) => return 0
+      Err(e) => {
+        io_eprintln(world, "tls serverclose FAILED: " + e)
         return 1
       }
     }
