@@ -7701,6 +7701,32 @@ fn drv_ar_exec_batched(
 }
 
 ///|
+/// ar records basenames and replaces members with the same name. Assign
+/// one name per link position, independent of CAS keys and private paths.
+fn drv_emit_static_lib(
+  world : World,
+  qbe_target : String,
+  obj_paths : Array[String],
+  out_path : String,
+) -> Result[String, String] {
+  drv_ensure_parent_dir(world, out_path)
+  let (dir, _) = drv_split_dir_base(world, out_path)
+  let stage = drv_make_out_stage(world, dir)?
+  let archive = fn() -> Result[String, String] {
+    let members : Array[String] = []
+    for obj in obj_paths {
+      let path = stage + "/pion" + members.length().to_string() + ".o"
+      let bytes = fs_read_bytes(world, obj)?
+      fs_write_bytes(world, path, bytes)?
+      members.push(path)
+    }
+    drv_archive_static_lib(world, qbe_target, members, out_path, false)
+  }
+  let result = archive()
+  drv_staged_result(result, drv_drop_out_stage(world, stage))
+}
+
+///|
 fn drv_archive_static_lib(
   world : World,
   qbe_target : String,
@@ -7905,6 +7931,20 @@ fn drv_ar_zero_symdef_slack(world : World, path : String) -> Result[Unit, String
 }
 
 ///|
+/// Both direct driver options and linker arguments can set LC_ID_DYLIB.
+fn drv_has_install_name(flags : Array[String]) -> Bool {
+  for flag in flags {
+    let args = if drv_starts_with(flag, "-Wl,") { drv_split_char(flag, 44) } else { [flag] }
+    for arg in args {
+      if arg == "-install_name" || arg == "-dylib_install_name" || arg == "-dylib_id" {
+        return true
+      }
+    }
+  }
+  false
+}
+
+///|
 fn drv_link_shared_lib(
   world : World,
   cache_dir : String,
@@ -7961,6 +8001,11 @@ fn drv_link_shared_lib(
   drv_push_repro_link_flags(ld_argv, qbe_target, is_win_msvc, drv_is_zig_cc(world, driver))
   if drv_target_is_apple(qbe_target) {
     ld_argv.push("-dynamiclib")
+    if !drv_has_install_name(opts.flags) {
+      let (_, name) = drv_split_dir_base(world, out_path)
+      ld_argv.push("-install_name")
+      ld_argv.push("@rpath/" + name)
+    }
   } else {
     ld_argv.push("-shared")
     if !drv_target_is_windows(qbe_target) {

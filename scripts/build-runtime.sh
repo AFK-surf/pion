@@ -39,6 +39,53 @@
 #                           PION_RT_EXTRA_CFLAGS='-DPION_RT_ALLOC_HEADER="alloc.h" -DPION_RT_MALLOC=my_malloc ...'
 set -eu
 
+# cctools can leave uninitialized bytes after the last referenced symbol
+# even with ZERO_AR_DATE. Share one pass over the finished, private archives
+# with build-prof-rt.sh, before either builder publishes its outputs.
+zero_symdef_padding() {
+  python3 - "$@" <<'PY'
+import sys
+
+for path in sys.argv[1:]:
+    if not path:
+        continue
+    with open(path, "r+b") as f:
+        header = f.read(68)
+        name = header[8:24].rstrip()
+        if name == b"/":  # GNU index
+            continue
+        size = int(header[56:66])
+        if name.startswith(b"#1/"):
+            name = f.read(int(name[3:])).rstrip(b"\0")
+        if name not in (b"__.SYMDEF", b"__.SYMDEF SORTED", b"__.SYMDEF_64", b"__.SYMDEF_64 SORTED"):
+            continue
+        width = 8 if b"_64" in name else 4
+        start = f.tell()
+        index = f.read(68 + size - start)
+
+        def word(pos):
+            return int.from_bytes(index[pos:pos + width], "little")
+
+        table = width + word(0)
+        strings = table + width
+        end = strings + word(table)
+        if end > len(index) or (table - width) % (2 * width):
+            sys.exit(f"invalid archive index in {path}")
+        # ranlib entries are sorted by symbol, not by string offset.
+        last = max((word(i) for i in range(width, table, 2 * width)), default=None)
+        used = strings if last is None else index.index(b"\0", strings + last, end) + 1
+        if any(index[used:]):
+            f.seek(start + used)
+            f.write(bytes(len(index) - used))
+PY
+}
+
+if [ "${1:-}" = --zero-symdef-padding ]; then
+  shift
+  zero_symdef_padding "$@"
+  exit
+fi
+
 ROOT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 RT_DIR="$ROOT_DIR/runtime"
 
@@ -788,6 +835,10 @@ if [ "$BUILD_SIMD" -eq 1 ]; then
   for _simd_unit in pion_simd $SIMD_MEMBERS; do
     pion_ar "$SIMD_LIB_TMP" "$WORK_DIR/$_simd_unit.o"
   done
+fi
+
+if [ "$UNAME_S" = Darwin ]; then
+  zero_symdef_padding "$RT_LIB_TMP" "$CLI_LIB_TMP" "$SIMD_LIB_TMP"
 fi
 
 # Stage loose .o files for --out-dir callers before atomic publication.

@@ -76,3 +76,107 @@ with tempfile.TemporaryDirectory() as tmp:
             sys.exit("different cached signature")
     check_stub(Path(tmp), "a", 1)
     check_stub(Path(tmp), "b", 2)
+
+
+def check_libraries(root):
+    outputs = {}
+    failures = []
+    for salt in ("one", "different"):
+        work = root / salt
+        src = work / "pkg/src"
+        src.mkdir(parents=True)
+        env = dict(os.environ, PION_CACHE_DIR=str(work / "cache"), PION_CACHE_SALT=salt)
+        lib = src / "lib.pion"
+        lib.write_text('pub extern "C" fn answer() -> Int { 42 }\n')
+        toml = src.parent / "pion.toml"
+        toml.write_text('[package]\nname = "answer"\nversion = "0.1.0"\n')
+
+        def emit(name, source, install_name=None):
+            out = work / name
+            flag = "--emit-cdylib" if install_name else "--emit-staticlib"
+            subprocess.run([pionc, "build", "--release", flag, out, source],
+                           cwd=work, env=env, check=True)
+            if install_name:
+                actual = subprocess.check_output(["otool", "-D", out]).decode().splitlines()[1]
+                print(name, actual)
+                if actual != install_name:
+                    failures.append(actual)
+            digest = hashlib.sha256(out.read_bytes()).hexdigest()
+            print(salt, name, digest, flush=True)
+            if outputs.setdefault(name, digest) != digest:
+                failures.append(name)
+
+        emit("single.a", lib)
+        if sys.platform == "darwin":
+            emit("libanswer.dylib", lib, "@rpath/libanswer.dylib")
+            consumer = work / "consumer.c"
+            consumer.write_text("extern int answer(void); int main(void) { return answer() != 42; }\n")
+            subprocess.run(["cc", consumer, work / "libanswer.dylib", "-Wl,-rpath,@loader_path",
+                            "-o", work / "consumer"], check=True)
+            subprocess.run([work / "consumer"], check=True)
+            with toml.open("a") as f:
+                f.write('[link]\nflags = ["-Wl,-install_name,@rpath/custom.dylib"]\n')
+            emit("explicit.dylib", src.parent, "@rpath/custom.dylib")
+
+        dep = work / "dep"
+        (dep / "src").mkdir(parents=True)
+        (dep / "pion.toml").write_text('[package]\nname = "dep"\nversion = "0.1.0"\n')
+        (dep / "src/lib.pion").write_text('pub fn value() -> Int { 42 }\n')
+        with toml.open("a") as f:
+            f.write('[dependencies]\ndep = { path = "../dep" }\n')
+        lib.write_text('import "dep"\npub extern "C" fn answer() -> Int { dep::value() }\n')
+        emit("multi.a", src.parent)
+
+    probe = root / "env.pion"
+    probe.write_text('fn main(w : World) -> Unit {\n'
+                     '  io_println(w, match env_get(w, "PION_NO_PROVENANCE") { Some(v) => v; None => "unset" })\n}\n')
+    env.pop("PION_NO_PROVENANCE", None)
+    result = subprocess.check_output([pionc, "run", "--no-provenance", probe], env=env).strip()
+    if result != b"unset":
+        failures.append(f"child inherited PION_NO_PROVENANCE={result!r}")
+    if failures:
+        sys.exit(f"repro failures: {failures}")
+
+
+with tempfile.TemporaryDirectory() as tmp:
+    check_libraries(Path(tmp))
+
+
+def check_wasm_publish(root, workspace):
+    # Use an identity optimizer so a release build needs the pre-opt digest.
+    tool = root / "wasm-opt"
+    tool.write_text('#!/bin/sh\nif [ "$1" = --version ]; then echo test; exit; fi\n'
+                    'while [ "$2" != -o ]; do shift; done\ncp "$1" "$3"\n')
+    tool.chmod(0o755)
+    pkg = root / "pkg"
+    (pkg / "src").mkdir(parents=True)
+    (pkg / "pion.toml").write_text('[package]\nname = "probe"\nversion = "0.1.0"\n')
+    source = pkg / "src/main.pion"
+    source.write_bytes(hello.read_bytes())
+    env = dict(os.environ, PION_CACHE_DIR=str(root / "cache"), PION_WASM_OPT=str(tool),
+               PION_NO_WASM_OPT="", PION_CAS_TRACE="1")
+    dest = root / "out.wasm"
+
+    def compile_module():
+        return subprocess.run([pionc, "build", "--release", "--target", "wasm32",
+                               "-o", dest, pkg if workspace else source],
+                              env=env, check=True, stderr=subprocess.PIPE).stderr
+
+    compile_module()
+    expected = dest.read_bytes()
+    module, = (root / "cache/bin").glob("*.wasm")
+    sidecar = Path(str(module) + ".rawsha")
+    module.unlink()
+    sidecar.unlink()
+    sidecar.mkdir()  # Force publication of the digest to fail.
+    compile_module()
+    assert dest.read_bytes() == expected and not module.exists(), (module, workspace)
+    sidecar.rmdir()
+    compile_module()
+    assert sidecar.is_file() and b"[cas-wasm-bin] HIT" in compile_module()
+
+
+if os.name != "nt":
+    for workspace in (False, True):
+        with tempfile.TemporaryDirectory() as tmp:
+            check_wasm_publish(Path(tmp), workspace)

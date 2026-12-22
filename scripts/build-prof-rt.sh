@@ -102,6 +102,9 @@ archive_prof() {
     fi
     pion_ar "$WORK_DIR/libpionrt_cli_prof.a" "$@" "$OUT_DIR/pion_cli.o" || return 1
   fi
+  if [ "$UNAME_S" = Darwin ]; then
+    sh "$ROOT_DIR/scripts/build-runtime.sh" --zero-symdef-padding "$WORK_DIR"/*.a || return 1
+  fi
   mv "$WORK_DIR"/*.o "$WORK_DIR"/*.a "$OUT_DIR/"
 }
 if [ "$failed" -ne 0 ] || ! archive_prof; then
