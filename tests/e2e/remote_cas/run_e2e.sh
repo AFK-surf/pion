@@ -609,7 +609,8 @@ try:
         },
     )
     assert r10.returncode == 0, f"Test 10 build failed: {r10.stderr}"
-    assert len(state.gets) == 3, f"expected 3 literal requests (no globbing), got {len(state.gets)}: {state.gets}"
+    # 3 native packages x {K0, K_mode} = 6 literal requests (0 globbing amplification).
+    assert len(state.gets) == 6, f"expected 6 literal requests (no globbing), got {len(state.gets)}: {state.gets}"
     assert all(p.startswith("/[1-4]/v1/pkg/") for p, _, _ in state.gets), f"globbing expanded URL: {state.gets}"
 
     # -----------------------------------------------------------------------
