@@ -1484,9 +1484,34 @@ fn reach_fp_u32(sb : StringBuilder, v : Int) -> Unit {
 }
 
 ///|
+fn reach_node_canon(bu : ReachBoundUnit, nd : ReachNode) -> String {
+  if nd.is_export {
+    "E\t" + nd.kind + "\t" + nd.sym
+  } else if nd.is_weak {
+    "W\t" + nd.kind + "\t" + nd.sym
+  } else {
+    let canon_sym = if reach_is_test_fn_sym(nd.sym) {
+      "pion_test_fn_N"
+    } else {
+      nd.sym
+    }
+    "L\t" +
+    bu.stable_pkg_id +
+    "\t" +
+    bu.logical_unit_id +
+    "\t" +
+    bu.chunk_idx.to_string() +
+    "\t" +
+    nd.kind +
+    "\t" +
+    canon_sym
+  }
+}
+
+///|
 /// Merges bound units (already ordered canonically by topo pkg + logical_unit_id + chunk_idx),
-///| runs iterative Tarjan SCC, computes canonical `H_scc`, ordered `init_order_fp`,
-///| opaque native export roots, and per-test `test_fp`.
+///| runs lazy reachable-only iterative Tarjan SCC from exact roots, computes canonical `H_scc`,
+///| ordered `init_order_fp`, opaque native export roots, and per-test `test_fp`.
 pub fn reach_compute_pkg_fingerprints(
   units : Array[ReachBoundUnit],
   test_unit_idx : Int,
@@ -1516,107 +1541,160 @@ pub fn reach_compute_pkg_fingerprints(
   let export_map : Map[String, Int] = Map::new()
   let weak_map : Map[String, Array[Int]] = Map::new()
   let local_maps : Array[Map[String, Int]] = Array::with_capacity(units.length())
-  let node_kind : Array[String] = []
-  let node_export : Array[Bool] = []
-  let node_sym : Array[String] = []
-  let node_canon : Array[String] = []
-  let node_body_hash : Array[String] = []
   let node_unit : Array[Int] = []
   let node_orig_idx : Array[Int] = []
   let export_data_syms : Array[String] = []
   let c_export_seen : Map[String, Bool] = Map::new()
   let c_export_syms : Array[String] = []
 
+  // Validate symbol uniqueness across every unit (including unreachable ones)
+  // before lazy traversal so all error codes stay identical to full-graph scan.
   let mut ui = 0
   while ui < units.length() {
     let bu = units[ui]
     let lmap : Map[String, Int] = Map::new()
-    let unit_weak_seen : Map[String, Bool] = Map::new()
+    let mut unit_weak_seen : Option[Map[String, Bool]] = None
     let mut ni = 0
     while ni < bu.unit.nodes.length() {
       let nd = bu.unit.nodes[ni]
-      let nid = node_sym.length()
+      let nid = node_unit.length()
       if nd.is_export {
         if export_map.contains(nd.sym) {
           return Err("dup_export")
         }
         export_map.set(nd.sym, nid)
-        node_canon.push("E\t" + nd.kind + "\t" + nd.sym)
-        if nd.kind == "D" &&
+        if has_opaque_native &&
+          nd.kind == "D" &&
           !reach_is_test_framework_data(nd.sym) &&
           !reach_is_chunk_promoted_sym(nd.sym) {
           export_data_syms.push(nd.sym)
         }
       } else if nd.is_weak {
-        if unit_weak_seen.contains(nd.sym) {
-          return Err("reach_corrupt")
+        match unit_weak_seen {
+          Some(ws) => {
+            if ws.contains(nd.sym) {
+              return Err("reach_corrupt")
+            }
+            ws.set(nd.sym, true)
+          }
+          None => {
+            let ws : Map[String, Bool] = Map::new()
+            ws.set(nd.sym, true)
+            unit_weak_seen = Some(ws)
+          }
         }
-        unit_weak_seen.set(nd.sym, true)
         match weak_map.get(nd.sym) {
           Some(arr) => arr.push(nid)
           None => weak_map.set(nd.sym, [nid])
         }
-        node_canon.push("W\t" + nd.kind + "\t" + nd.sym)
       } else {
         if lmap.contains(nd.sym) {
           return Err("reach_corrupt")
         }
         lmap.set(nd.sym, nid)
-        let canon_sym = if reach_is_test_fn_sym(nd.sym) {
-          "pion_test_fn_N"
-        } else {
-          nd.sym
-        }
-        node_canon.push(
-          "L\t" +
-          bu.stable_pkg_id +
-          "\t" +
-          bu.logical_unit_id +
-          "\t" +
-          bu.chunk_idx.to_string() +
-          "\t" +
-          nd.kind +
-          "\t" +
-          canon_sym,
-        )
       }
-      node_kind.push(nd.kind)
-      node_export.push(nd.is_export)
-      node_sym.push(nd.sym)
-      node_body_hash.push(nd.body_hash)
       node_unit.push(ui)
       node_orig_idx.push(ni)
       ni = ni + 1
     }
     local_maps.push(lmap)
-    let mut xi = 0
-    while xi < bu.unit.exported_c_syms.length() {
-      let cs = bu.unit.exported_c_syms[xi]
+    if has_opaque_native {
+      let mut xi = 0
+      while xi < bu.unit.exported_c_syms.length() {
+        let cs = bu.unit.exported_c_syms[xi]
+        if cs.length() > 0 && !c_export_seen.contains(cs) {
+          c_export_seen.set(cs, true)
+          c_export_syms.push(cs)
+        }
+        xi = xi + 1
+      }
+    }
+    ui = ui + 1
+  }
+  if has_opaque_native {
+    let mut exi = 0
+    while exi < extra_exported_c_syms.length() {
+      let cs = extra_exported_c_syms[exi]
       if cs.length() > 0 && !c_export_seen.contains(cs) {
         c_export_seen.set(cs, true)
         c_export_syms.push(cs)
       }
-      xi = xi + 1
+      exi = exi + 1
     }
-    ui = ui + 1
-  }
-  let mut exi = 0
-  while exi < extra_exported_c_syms.length() {
-    let cs = extra_exported_c_syms[exi]
-    if cs.length() > 0 && !c_export_seen.contains(cs) {
-      c_export_seen.set(cs, true)
-      c_export_syms.push(cs)
-    }
-    exi = exi + 1
   }
 
-  let v_cnt = node_sym.length()
-  let adj : Array[Array[Int]] = Array::with_capacity(v_cnt)
-  let ext_leaves : Array[Array[String]] = Array::with_capacity(v_cnt)
-  let mut v = 0
-  while v < v_cnt {
-    let u = node_unit[v]
-    let nd = units[u].unit.nodes[node_orig_idx[v]]
+  let v_cnt = node_unit.length()
+  let test_unit = units[test_unit_idx].unit
+  let test_lmap = local_maps[test_unit_idx]
+
+  // Collect exact roots (`init_roots`, `pion_test_fn_*`, and opaque native roots).
+  // `init_roots` and `pion_test_fn_*` resolve strictly via `test_lmap` then `export_map`.
+  let roots : Array[Int] = []
+  let mut ii = 0
+  while ii < test_unit.init_roots.length() {
+    let ir = test_unit.init_roots[ii]
+    match test_lmap.get(ir) {
+      Some(nid) => roots.push(nid)
+      None =>
+        match export_map.get(ir) {
+          Some(nid) => roots.push(nid)
+          None => ()
+        }
+    }
+    ii = ii + 1
+  }
+  let test_nids : Array[Int] = Array::with_capacity(test_names.length())
+  ti = 0
+  while ti < test_names.length() {
+    let tsym = "pion_test_fn_" + ti.to_string()
+    let tnid_opt = match test_lmap.get(tsym) {
+      Some(nid) => Some(nid)
+      None => export_map.get(tsym)
+    }
+    let tnid = match tnid_opt {
+      Some(nid) => nid
+      None => return Err("reach_corrupt")
+    }
+    test_nids.push(tnid)
+    roots.push(tnid)
+    ti = ti + 1
+  }
+  if has_opaque_native {
+    let mut ci = 0
+    while ci < c_export_syms.length() {
+      match export_map.get(c_export_syms[ci]) {
+        Some(nid) => roots.push(nid)
+        None => ()
+      }
+      ci = ci + 1
+    }
+    let mut di = 0
+    while di < export_data_syms.length() {
+      match export_map.get(export_data_syms[di]) {
+        Some(nid) => roots.push(nid)
+        None => ()
+      }
+      di = di + 1
+    }
+  }
+
+  // Fused lazy edge resolution + iterative Tarjan SCC over root-reachable subgraph only.
+  // `adj` and `ext_leaves` are densely indexed by `index[nid]` (0..reach_v-1).
+  let index : Array[Int] = Array::make(v_cnt, -1)
+  let lowlink : Array[Int] = Array::make(v_cnt, 0)
+  let on_stack : Array[Bool] = Array::make(v_cnt, false)
+  let comp_id : Array[Int] = Array::make(v_cnt, -1)
+  let adj : Array[Array[Int]] = []
+  let ext_leaves : Array[Array[String]] = []
+  let scc_members : Array[Array[Int]] = []
+  let tstack : Array[Int] = []
+  let call_v : Array[Int] = []
+  let call_ei : Array[Int] = []
+  let mut cur_index = 0
+
+  let push_node = fn(nv : Int) {
+    let u = node_unit[nv]
+    let nd = units[u].unit.nodes[node_orig_idx[nv]]
     let lmap = local_maps[u]
     let v_adj : Array[Int] = []
     let v_ext : Array[String] = []
@@ -1631,10 +1709,10 @@ pub fn reach_compute_pkg_fingerprints(
             None =>
               match weak_map.get(esym) {
                 Some(targets) => {
-                  let mut ti = 0
-                  while ti < targets.length() {
-                    v_adj.push(targets[ti])
-                    ti = ti + 1
+                  let mut ti2 = 0
+                  while ti2 < targets.length() {
+                    v_adj.push(targets[ti2])
+                    ti2 = ti2 + 1
                   }
                 }
                 None => v_ext.push(esym)
@@ -1643,56 +1721,32 @@ pub fn reach_compute_pkg_fingerprints(
       }
       ei = ei + 1
     }
+    index[nv] = cur_index
+    lowlink[nv] = cur_index
+    cur_index = cur_index + 1
     adj.push(v_adj)
     ext_leaves.push(v_ext)
-    v = v + 1
+    tstack.push(nv)
+    on_stack[nv] = true
+    call_v.push(nv)
+    call_ei.push(0)
   }
 
-  // Iterative Tarjan SCC (O(V + E), outputs SCCs in reverse topological order).
-  let index : Array[Int] = Array::with_capacity(v_cnt)
-  let lowlink : Array[Int] = Array::with_capacity(v_cnt)
-  let on_stack : Array[Bool] = Array::with_capacity(v_cnt)
-  let comp_id : Array[Int] = Array::with_capacity(v_cnt)
-  v = 0
-  while v < v_cnt {
-    index.push(-1)
-    lowlink.push(0)
-    on_stack.push(false)
-    comp_id.push(-1)
-    v = v + 1
-  }
-  let scc_members : Array[Array[Int]] = []
-  let tstack : Array[Int] = []
-  let call_v : Array[Int] = []
-  let call_ei : Array[Int] = []
-  let mut cur_index = 0
-
-  v = 0
-  while v < v_cnt {
-    if index[v] < 0 {
-      index[v] = cur_index
-      lowlink[v] = cur_index
-      cur_index = cur_index + 1
-      tstack.push(v)
-      on_stack[v] = true
-      call_v.push(v)
-      call_ei.push(0)
+  let mut ri = 0
+  while ri < roots.length() {
+    let root = roots[ri]
+    if index[root] < 0 {
+      push_node(root)
       while call_v.length() > 0 {
         let top = call_v.length() - 1
         let u = call_v[top]
         let ei = call_ei[top]
-        let u_adj = adj[u]
+        let u_adj = adj[index[u]]
         if ei < u_adj.length() {
           call_ei[top] = ei + 1
           let w = u_adj[ei]
           if index[w] < 0 {
-            index[w] = cur_index
-            lowlink[w] = cur_index
-            cur_index = cur_index + 1
-            tstack.push(w)
-            on_stack[w] = true
-            call_v.push(w)
-            call_ei.push(0)
+            push_node(w)
           } else if on_stack[w] {
             if index[w] < lowlink[u] {
               lowlink[u] = index[w]
@@ -1727,7 +1781,7 @@ pub fn reach_compute_pkg_fingerprints(
         }
       }
     }
-    v = v + 1
+    ri = ri + 1
   }
 
   // Compute canonical H_scc[c] in reverse topological order (0..num_sccs-1).
@@ -1735,59 +1789,96 @@ pub fn reach_compute_pkg_fingerprints(
   let h_scc : Array[String] = Array::with_capacity(num_sccs)
   // Bottom-up static purity: successors precede `cid` in Tarjan order.
   let scc_pure : Array[Bool] = Array::with_capacity(num_sccs)
+  let succ_stamp : Array[Int] = Array::make(num_sccs, 0)
   // Each digest hashes one text record (`reach_fp_lp` / `reach_fp_u32` fields)
   // in a single `hash_str` call, so a native SHA-256 serves the whole package.
   let h = StringBuilder()
   let mut cid = 0
   while cid < num_sccs {
     let members = scc_members[cid]
-    reach_sort_idx_by_key(members, node_canon)
-    let succ_seen : Map[Int, Bool] = Map::new()
-    let succ_hashes : Array[String] = []
-    let m_succ_ids : Array[Int] = []
-    let ext_seen : Map[String, Bool] = Map::new()
-    let exts : Array[String] = []
+    let mlen = members.length()
+    let m_canons : Array[String] = Array::with_capacity(mlen)
+    if mlen == 1 {
+      let mv = members[0]
+      let u = node_unit[mv]
+      m_canons.push(reach_node_canon(units[u], units[u].unit.nodes[node_orig_idx[mv]]))
+    } else {
+      let raw_canons : Array[String] = Array::with_capacity(mlen)
+      let tmp_idx : Array[Int] = Array::with_capacity(mlen)
+      let mut k = 0
+      while k < mlen {
+        let mv = members[k]
+        let u = node_unit[mv]
+        raw_canons.push(reach_node_canon(units[u], units[u].unit.nodes[node_orig_idx[mv]]))
+        tmp_idx.push(k)
+        k = k + 1
+      }
+      reach_sort_idx_by_key(tmp_idx, raw_canons)
+      let old_m : Array[Int] = Array::with_capacity(mlen)
+      k = 0
+      while k < mlen {
+        old_m.push(members[k])
+        k = k + 1
+      }
+      k = 0
+      while k < mlen {
+        members[k] = old_m[tmp_idx[k]]
+        m_canons.push(raw_canons[tmp_idx[k]])
+        k = k + 1
+      }
+    }
 
+    let stamp = cid + 1
+    let succ_hashes : Array[String] = []
+    let mut pure = true
+    let exts : Array[String] = []
     let mut mi = 0
-    while mi < members.length() {
+    while mi < mlen {
       let mv = members[mi]
-      let m_adj = adj[mv]
+      let rid = index[mv]
+      let m_adj = adj[rid]
       let mut ai = 0
       while ai < m_adj.length() {
         let sc = comp_id[m_adj[ai]]
-        if sc != cid && !succ_seen.contains(sc) {
-          succ_seen.set(sc, true)
-          m_succ_ids.push(sc)
+        if sc != cid && succ_stamp[sc] != stamp {
+          succ_stamp[sc] = stamp
+          if pure {
+            pure = scc_pure[sc]
+          }
           succ_hashes.push(h_scc[sc])
         }
         ai = ai + 1
       }
-      let m_ext = ext_leaves[mv]
+      let m_ext = ext_leaves[rid]
       let mut xi = 0
       while xi < m_ext.length() {
-        let ex = m_ext[xi]
-        if !ext_seen.contains(ex) {
-          ext_seen.set(ex, true)
-          exts.push(ex)
-        }
+        exts.push(m_ext[xi])
         xi = xi + 1
       }
       mi = mi + 1
     }
-    let mut pure = true
-    let mut pk = 0
-    while pure && pk < m_succ_ids.length() {
-      pure = scc_pure[m_succ_ids[pk]]
-      pk = pk + 1
+    if exts.length() > 1 {
+      sig_sort_strs_fast(exts)
+      let mut eu = 0
+      let mut ei2 = 0
+      while ei2 < exts.length() {
+        if eu == 0 || exts[eu - 1] != exts[ei2] {
+          exts[eu] = exts[ei2]
+          eu = eu + 1
+        }
+        ei2 = ei2 + 1
+      }
+      while exts.length() > eu {
+        let _ = exts.pop()
+      }
     }
-    pk = 0
+    let mut pk = 0
     while pure && pk < exts.length() {
       pure = reach_is_pure_ext_sym(exts[pk])
       pk = pk + 1
     }
     scc_pure.push(pure)
     sig_sort_strs_fast(succ_hashes)
-    sig_sort_strs_fast(exts)
     // Identical copies of one weak symbol in several units (content-named
     // literals, weak monomorphs) hash alike: count each digest once, so adding
     // or removing an identical copy elsewhere never changes this SCC.
@@ -1806,14 +1897,15 @@ pub fn reach_compute_pkg_fingerprints(
 
     h.reset()
     reach_fp_lp(h, "scc-v1")
-    reach_fp_u32(h, members.length())
+    reach_fp_u32(h, mlen)
     mi = 0
-    while mi < members.length() {
+    while mi < mlen {
       let mv = members[mi]
-      reach_fp_lp(h, node_kind[mv])
-      reach_fp_lp(h, if node_export[mv] { "E" } else { "L" })
-      reach_fp_lp(h, node_canon[mv])
-      reach_fp_lp(h, node_body_hash[mv])
+      let nd = units[node_unit[mv]].unit.nodes[node_orig_idx[mv]]
+      reach_fp_lp(h, nd.kind)
+      reach_fp_lp(h, if nd.is_export { "E" } else { "L" })
+      reach_fp_lp(h, m_canons[mi])
+      reach_fp_lp(h, nd.body_hash)
       mi = mi + 1
     }
     reach_fp_u32(h, succ_hashes.length())
@@ -1833,13 +1925,11 @@ pub fn reach_compute_pkg_fingerprints(
   }
 
   // Ordered init_consts root digest (strictly order-preserving, never sorted).
-  let test_unit = units[test_unit_idx].unit
-  let test_lmap = local_maps[test_unit_idx]
   h.reset()
   reach_fp_lp(h, "init-order-v1")
   reach_fp_u32(h, test_unit.init_roots.length())
   let mut init_pure = true
-  let mut ii = 0
+  ii = 0
   while ii < test_unit.init_roots.length() {
     let ir = test_unit.init_roots[ii]
     match test_lmap.get(ir) {
@@ -1909,15 +1999,7 @@ pub fn reach_compute_pkg_fingerprints(
   let test_pure : Array[Bool] = Array::with_capacity(test_names.length())
   ti = 0
   while ti < test_names.length() {
-    let tsym = "pion_test_fn_" + ti.to_string()
-    let tnid_opt = match test_lmap.get(tsym) {
-      Some(nid) => Some(nid)
-      None => export_map.get(tsym)
-    }
-    let tnid = match tnid_opt {
-      Some(nid) => nid
-      None => return Err("reach_corrupt")
-    }
+    let tnid = test_nids[ti]
     h.reset()
     reach_fp_lp(h, "test-v1")
     reach_fp_lp(h, h_scc[comp_id[tnid]])
