@@ -200,13 +200,13 @@ fn qbe_prepare_sret_val_call(
   if qbe_is_mut_pod_var(pe, dest) && pe.rc_scopes.length() > 0 {
     let (mobj, mbytes) = qbe_mut_pod_slot(pe, dest, ty)
     if qbe_call_mentions_var(callee, args, dest) {
-      let tmp = qbe_alloc_sret_val_struct_stack_slot(g, si, pe.rc_scopes.length() - 1)
+      let tmp = qbe_alloc_sret_agg_stack_slot(g, si.field_tys, pe.rc_scopes.length() - 1)
       (tmp, true, mobj, mbytes)
     } else {
       (mobj, true, "", 0)
     }
   } else if !is_assign && dest.length() > 0 && pe.noescape_local_aggs.contains(dest) && pe.rc_scopes.length() > 0 {
-    (qbe_alloc_sret_val_struct_stack_slot(g, si, pe.rc_scopes.length() - 1), true, "", 0)
+    (qbe_alloc_sret_agg_stack_slot(g, si.field_tys, pe.rc_scopes.length() - 1), true, "", 0)
   } else if dest.length() == 0 {
     (qbe_alloc_raw_stack_buf(g, si.field_names.length() * 8), false, "", 0)
   } else {
@@ -341,7 +341,7 @@ fn qbe_match_pod_stk_slot(pe : PirEmit, dest : String, ty : Ty, alloc : Bool) ->
   }
   match qbe_sret_val_struct_pod(g, ty) {
     Some(si) => {
-      let dst = if alloc { qbe_alloc_sret_val_struct_stack_slot(g, si, pe.rc_scopes.length() - 1) } else { "1" }
+      let dst = if alloc { qbe_alloc_sret_agg_stack_slot(g, si.field_tys, pe.rc_scopes.length() - 1) } else { "1" }
       (dst, si.field_names.length() * 8)
     }
     None => ("", 0)
@@ -504,12 +504,12 @@ fn qbe_release_sret_pod_deaths(g : QbeGen, deaths : Map[Int, Array[Int]], from_i
 }
 
 ///|
-fn qbe_alloc_sret_val_struct_stack_slot(g : QbeGen, si : StructInfo, scope_depth : Int) -> String {
-  let words = si.field_names.length()
+fn qbe_alloc_sret_agg_stack_slot(g : QbeGen, ftys : Array[Ty], scope_depth : Int) -> String {
+  let words = ftys.length()
   let mut has_rc = false
   let mut rci = 0
-  while rci < si.field_tys.length() {
-    if pir_needs_rc(g, si.field_tys[rci]) { has_rc = true; break }
+  while rci < words {
+    if pir_needs_rc(g, ftys[rci]) { has_rc = true; break }
     rci = rci + 1
   }
   let flags = if has_rc { 3 } else { 11 }
@@ -578,6 +578,30 @@ fn qbe_try_schedule_sret_pod_death(
 }
 
 ///|
+fn qbe_finish_sret_agg_rc_fields(
+  pe : PirEmit,
+  sret_target : String,
+  ftys : Array[Ty],
+  is_stack : Bool,
+) -> Unit {
+  let g = pe.g
+  let mut ti = 0
+  while ti < ftys.length() {
+    if pir_needs_rc(g, ftys[ti]) {
+      let fp = pir_off_ptr(g, sret_target, ti * 8)
+      let v = qbe_tmp(g)
+      qbe_emit3(g, v, " =l loadl ", fp)
+      if is_stack {
+        pe.rc_scopes[pe.rc_scopes.length() - 1].push(PirRcVar::{ name: "__sres", ty: ftys[ti], is_slot: false, reg_or_slot: v })
+      } else {
+        qbe_rc_dec(g, v, ftys[ti])
+      }
+    }
+    ti = ti + 1
+  }
+}
+
+///|
 fn qbe_finish_sret_val_struct_call(
   pe : PirEmit,
   sret_val_stack : Bool,
@@ -589,22 +613,7 @@ fn qbe_finish_sret_val_struct_call(
   let g = pe.g
   if sret_val_stack || dest.length() == 0 {
     match qbe_sret_val_struct_info(g, ret_ty) {
-      Some(si) => {
-        let mut ti = 0
-        while ti < si.field_tys.length() {
-          if pir_needs_rc(g, si.field_tys[ti]) {
-            let fp = pir_off_ptr(g, sret_target, ti * 8)
-            let v = qbe_tmp(g)
-            qbe_emit3(g, v, " =l loadl ", fp)
-            if sret_val_stack {
-              pe.rc_scopes[pe.rc_scopes.length() - 1].push(PirRcVar::{ name: "__sres", ty: si.field_tys[ti], is_slot: false, reg_or_slot: v })
-            } else {
-              qbe_rc_dec(g, v, si.field_tys[ti])
-            }
-          }
-          ti = ti + 1
-        }
-      }
+      Some(si) => qbe_finish_sret_agg_rc_fields(pe, sret_target, si.field_tys, sret_val_stack)
       None => ()
     }
   }
