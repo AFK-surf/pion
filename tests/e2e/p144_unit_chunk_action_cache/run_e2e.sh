@@ -1158,6 +1158,29 @@ if os.path.isdir(pdir):
 PY
   echo "ws unpinnable pins private stage under low-quota eviction: PASS"
 
+  # 6b-noexec. POSIX-only: copy QBE to a non-executable path with the same content SHA-256;
+  # cold build primes CAS, then chmod 0444 proves warm rebuild NEVER execs QBE.
+  # Runs before 6j2b so SYM_CAS can clone the primed objects instead of cold-building twice.
+  NOEXEC_CAS=""
+  if [ -n "${PION_QBE:-}" ] && [ -f "$PION_QBE" ]; then
+    NOEXEC_QBE="$TMP_DIR/qbe_noexec"
+    cp "$PION_QBE" "$NOEXEC_QBE"
+    chmod 0755 "$NOEXEC_QBE"
+    NOEXEC_CAS="$TMP_DIR/cas_noexec"
+    PION_QBE="$NOEXEC_QBE" PION_CACHE_DIR="$NOEXEC_CAS" "$PIONC" build --jobs 4 -o "$TMP_DIR/ws_ne1" "$WS_DIR/app"
+    chmod 0444 "$NOEXEC_QBE"
+    PION_QBE="$NOEXEC_QBE" PION_CACHE_DIR="$NOEXEC_CAS" "$PIONC" build --jobs 4 -o "$TMP_DIR/ws_ne2" "$WS_DIR/app"
+    WS_NE1_OUT="$("$TMP_DIR/ws_ne1" | strip_cr)"
+    WS_NE2_OUT="$("$TMP_DIR/ws_ne2" | strip_cr)"
+    [ "$WS_NE1_OUT" = "$WS_EXPECTED_EARLY" ] || fail "warm zero-QBE cold seed ($WS_NE1_OUT) != expected ($WS_EXPECTED_EARLY)"
+    [ "$WS_NE2_OUT" = "$WS_NE1_OUT" ] || fail "warm zero-QBE rebuild output changed"
+    if [ -n "$WS_OUT_EARLY" ]; then
+      [ "$WS_NE2_OUT" = "$WS_OUT_EARLY" ] || fail "warm zero-QBE rebuild output mismatch"
+    fi
+    chmod 0755 "$NOEXEC_QBE"
+    echo "ws warm zero-QBE rebuild: PASS"
+  fi
+
   # 6j2b. Warm chunked workspace + symlinked `pins` dir + 2 modified large deps
   #       (`big_a` & `big_b` both MISS with warm chunk `.o` HITs under `--jobs 4`):
   #       MUST emit the symlink `pins` warning and terminate cleanly without
@@ -1165,7 +1188,12 @@ PY
   SYM_WS="$TMP_DIR/ws_sympins"
   SYM_CAS="$TMP_DIR/cas_sympins"
   cp -R "$WS_DIR" "$SYM_WS"
-  mkdir -p "$SYM_CAS"
+  if [ -n "$NOEXEC_CAS" ] && [ -d "$NOEXEC_CAS" ]; then
+    rm -rf "$SYM_CAS"
+    cp -R "$NOEXEC_CAS" "$SYM_CAS"
+  else
+    mkdir -p "$SYM_CAS"
+  fi
   PION_CACHE_DIR="$SYM_CAS" "$PIONC" build --jobs 4 -o "$TMP_DIR/ws_sym1" "$SYM_WS/app"
   SYM_OUT1="$("$TMP_DIR/ws_sym1" | strip_cr)"
   python3 - "$SYM_CAS/obj" <<'PY'
@@ -1200,27 +1228,6 @@ PY
   SYM_OUT2="$("$TMP_DIR/ws_sym2" | strip_cr)"
   [ -n "$SYM_OUT2" ] && [ "$SYM_OUT2" != "$SYM_OUT1" ] || fail "ws symlinked pins rebuild did not reflect edits ($SYM_OUT1 -> $SYM_OUT2)"
   echo "ws warm chunked rebuild with symlinked pins (no chunk_evicted loop): PASS"
-fi
-
-# 6b-noexec. POSIX-only: copy QBE to a non-executable path with the same content SHA-256;
-# cold build primes CAS, then chmod 0444 proves warm rebuild NEVER execs QBE.
-if [ "$IS_WIN" -eq 0 ] && [ -n "${PION_QBE:-}" ] && [ -f "$PION_QBE" ]; then
-  NOEXEC_QBE="$TMP_DIR/qbe_noexec"
-  cp "$PION_QBE" "$NOEXEC_QBE"
-  chmod 0755 "$NOEXEC_QBE"
-  NOEXEC_CAS="$TMP_DIR/cas_noexec"
-  PION_QBE="$NOEXEC_QBE" PION_CACHE_DIR="$NOEXEC_CAS" "$PIONC" build --jobs 4 -o "$TMP_DIR/ws_ne1" "$WS_DIR/app"
-  chmod 0444 "$NOEXEC_QBE"
-  PION_QBE="$NOEXEC_QBE" PION_CACHE_DIR="$NOEXEC_CAS" "$PIONC" build --jobs 4 -o "$TMP_DIR/ws_ne2" "$WS_DIR/app"
-  WS_NE1_OUT="$("$TMP_DIR/ws_ne1" | strip_cr)"
-  WS_NE2_OUT="$("$TMP_DIR/ws_ne2" | strip_cr)"
-  [ "$WS_NE1_OUT" = "$WS_EXPECTED_EARLY" ] || fail "warm zero-QBE cold seed ($WS_NE1_OUT) != expected ($WS_EXPECTED_EARLY)"
-  [ "$WS_NE2_OUT" = "$WS_NE1_OUT" ] || fail "warm zero-QBE rebuild output changed"
-  if [ -n "$WS_OUT_EARLY" ]; then
-    [ "$WS_NE2_OUT" = "$WS_OUT_EARLY" ] || fail "warm zero-QBE rebuild output mismatch"
-  fi
-  chmod 0755 "$NOEXEC_QBE"
-  echo "ws warm zero-QBE rebuild: PASS"
 fi
 
 # 6j4. POSIX-only: no-main multi-file library delivery contract:

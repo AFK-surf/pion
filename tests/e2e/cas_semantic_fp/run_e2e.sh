@@ -42,7 +42,8 @@ fi
 TMP_DIR="$(mktemp -d)"
 SELF_PID=""
 NDK_PID=""
-trap '[ -z "$SELF_PID" ] || wait "$SELF_PID" 2>/dev/null || :; [ -z "$NDK_PID" ] || wait "$NDK_PID" 2>/dev/null || :; rm -rf "$TMP_DIR"' EXIT
+PROF_PID=""
+trap '[ -z "$SELF_PID" ] || wait "$SELF_PID" 2>/dev/null || :; [ -z "$NDK_PID" ] || wait "$NDK_PID" 2>/dev/null || :; [ -z "$PROF_PID" ] || wait "$PROF_PID" 2>/dev/null || :; rm -rf "$TMP_DIR"' EXIT
 T="$TMP_DIR/tc"
 mkdir -p "$T"
 export PION_CACHE_DIR="$TMP_DIR/cas"
@@ -198,6 +199,31 @@ need B '\[cas\] bin=app MISS'
 units B hit
 cmp -s "$TMP_DIR/out_A/app.wasm" "$TMP_DIR/out_B/app.wasm" || fail "B: Wasm32 module differs"
 echo "(1) same sources, other images: check / package / unit / Wasm32 keys HIT, executables relink -> OK"
+
+# Start (10)'s two profiling runtime builds (cc1 then cc2, sequential so C2 hits
+# C1's --profile=alloc package entries cleanly) now, overlapping (2)..(8) and SELF_PID.
+REAL_CC="$(command -v cc)"
+mkdir -p "$T/cc1" "$T/cc2"
+for V in 1 2; do
+  printf '#!/bin/sh\nif [ "${1:-}" = "--version" ]; then echo "e2e fake cc %s"; exit 0; fi\nexec "%s" "$@"\n' "$V" "$REAL_CC" > "$T/cc$V/cc"
+  chmod +x "$T/cc$V/cc"
+done
+ccrun_prof() {
+  L="$1"
+  O="$TMP_DIR/out_$L"
+  mkdir -p "$O"
+  (
+    cd "$WS"
+    export PATH="$2:$PATH" CC=cc PION_SRC="$ROOT_DIR" PION_QBE="$QBE" PION_RT_LIB="$RT" PION_CAS_TRACE=1
+    # --profile builds its own runtime (`libpionrt_prof.a`) from PION_SRC with the driver.
+    env -u PION_RT_LIB -u PION_RT_PROF_LIB -u PION_RT_CLI_PROF_LIB "$T/pionc_b" build --profile=alloc -o "$O/app_prof" app 2>> "$O/trace_prof"
+  )
+}
+(
+  ccrun_prof C1 "$T/cc1" || exit 11
+  ccrun_prof C2 "$T/cc2" || exit 12
+) > "$TMP_DIR/prof.log" 2>&1 &
+PROF_PID=$!
 
 # (12) The same sources really relinked with another linker option (a different
 # `--build-id`, as a CI job with `cc -fuse-ld=gold` or a cache rebuilt by another
@@ -439,9 +465,7 @@ echo "(8) only libpionrt_simd.a changes: front and testmeta HIT, executables / t
 # (10) Host-toolchain entries key on the compiler's real identity, not its name:
 # the same `cc` in PATH answering two different `--version`s (a C source object,
 # the profiling runtime, the executable) never shares an entry.
-ROOT_DIR="$(CDPATH= cd -- "$HERE/../../.." && pwd)"
-REAL_CC="$(command -v cc)"
-mkdir -p "$WS/cpkg/src" "$WS/cpkg/csrc" "$T/cc1" "$T/cc2"
+mkdir -p "$WS/cpkg/src" "$WS/cpkg/csrc"
 cat > "$WS/cpkg/pion.toml" <<'TOML'
 [package]
 name = "cpkg"
@@ -489,11 +513,7 @@ ndkrun() {
 ) > "$TMP_DIR/ndk.log" 2>&1 &
 NDK_PID=$!
 
-for V in 1 2; do
-  printf '#!/bin/sh\nif [ "${1:-}" = "--version" ]; then echo "e2e fake cc %s"; exit 0; fi\nexec "%s" "$@"\n' "$V" "$REAL_CC" > "$T/cc$V/cc"
-  chmod +x "$T/cc$V/cc"
-done
-ccrun() {
+ccrun_cpkg() {
   L="$1"
   O="$TMP_DIR/out_$L"
   mkdir -p "$O"
@@ -501,20 +521,27 @@ ccrun() {
     cd "$WS"
     export PATH="$2:$PATH" CC=cc PION_SRC="$ROOT_DIR" PION_QBE="$QBE" PION_RT_LIB="$RT" PION_CAS_TRACE=1
     "$T/pionc_b" build -o "$O/cpkg" cpkg 2>> "$O/trace"
-    # --profile builds its own runtime (`libpionrt_prof.a`) from PION_SRC with the driver.
-    env -u PION_RT_LIB -u PION_RT_PROF_LIB -u PION_RT_CLI_PROF_LIB "$T/pionc_b" build --profile=alloc -o "$O/app_prof" app 2>> "$O/trace"
-  ) || fail "$L: build failed: $(cat "$O/trace")"
+  ) || fail "$L: cpkg build failed: $(cat "$O/trace")"
   [ "$("$O/cpkg")" = "seven=7" ] || fail "$L: cpkg output"
 }
-ccrun C1 "$T/cc1"
+ccrun_cpkg C1 "$T/cc1"
 need C1 '\[cas\] cstub=.*seven.c MISS'
-ccrun C2 "$T/cc2"
+ccrun_cpkg C2 "$T/cc2"
 need C2 '\[cas\] cstub=.*seven.c MISS'
 need C2 '\[cas\] bin=cpkg MISS'
 never C2 '\[cas\] pkg=.* MISS'
-ccrun C1b "$T/cc1"
+ccrun_cpkg C1b "$T/cc1"
 need C1b '\[cas\] cstub=.*seven.c HIT'
 need C1b '\[cas\] bin=cpkg HIT'
+_prof_rc=0
+wait "$PROF_PID" || _prof_rc=$?
+PROF_PID=""
+[ "$_prof_rc" = 0 ] || fail "profiling runtime builds failed (exit $_prof_rc): $(cat "$TMP_DIR/prof.log" "$TMP_DIR/out_C1/trace_prof" "$TMP_DIR/out_C2/trace_prof" 2>/dev/null || true)"
+cat "$TMP_DIR/out_C1/trace_prof" >> "$TMP_DIR/out_C1/trace"
+cat "$TMP_DIR/out_C2/trace_prof" >> "$TMP_DIR/out_C2/trace"
+never C2 '\[cas\] pkg=.* MISS'
+ccrun_prof C1b "$T/cc1" || fail "C1b: app_prof failed: $(cat "$TMP_DIR/out_C1b/trace_prof")"
+cat "$TMP_DIR/out_C1b/trace_prof" >> "$TMP_DIR/out_C1b/trace"
 NPROF="$(ls "$PION_CACHE_DIR/rt" 2>/dev/null | grep -c '^pion_rt_prof_.*\.a$' || true)"
 [ "$NPROF" = 2 ] || fail "profiling runtime: want one archive per compiler identity (2), got $NPROF: $(ls "$PION_CACHE_DIR/rt" 2>/dev/null)"
 echo "(10) same cc name, two compilers: C object, profiling runtime and executable miss; same compiler hits -> OK"
