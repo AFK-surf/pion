@@ -766,7 +766,7 @@ EOF
 cat > "$TMP/xclo/dep/src/lib.pion" <<'EOF'
 pub fn dep_make(n : Int) -> Array[String] {
   let out : Array[String] = []
-  let f = fn(i : Int) -> String { "dep_a_" + i.to_string() }
+  let f = fn(i : Int) -> String { let s = "dep_a_" + i.to_string(); if s.length() > 0 { s } else { "" } }
   let g = fn(i : Int) -> String { (i * 2).to_string() }
   let fns : Array[(Int) -> String] = [f, g]
   let mut i = 0
@@ -783,7 +783,7 @@ import "dep" as d
 
 fn app_make(n : Int) -> Array[String] {
   let out : Array[String] = []
-  let f = fn(i : Int) -> String { "app_a_" + i.to_string() }
+  let f = fn(i : Int) -> String { let s = "app_a_" + i.to_string(); if s.length() > 0 { s } else { "" } }
   let g = fn(i : Int) -> String { i.to_string() }
   let fns : Array[(Int) -> String] = [f, g]
   let mut i = 0
@@ -829,15 +829,15 @@ PY
 # The same closure body in two packages: one content-named `weak` function
 # under the plain --release objects (--profile=alloc reuses them), whose one
 # row names no single file:line; --profile=rc folds nothing, so each package's
-# site keeps its own row. (The body is no bare `i.to_string()`: that last call
-# would leave through a tail jump and the closure would not be on the stack.)
+# site keeps its own row. (Reading `s.length()` after concat prevents tail-call
+# optimization on ARM64 as well as x86_64, keeping the closure on the stack.)
 mkdir -p "$TMP/xsame/app/src" "$TMP/xsame/dep/src"
 cp "$TMP/xclo/dep/pion.toml" "$TMP/xsame/dep/pion.toml"
 cp "$TMP/xclo/app/pion.toml" "$TMP/xsame/app/pion.toml"
 cat > "$TMP/xsame/dep/src/lib.pion" <<'EOF'
 pub fn dep_make(n : Int) -> Array[String] {
   let out : Array[String] = []
-  let g = fn(i : Int) -> String { "n" + i.to_string() }
+  let g = fn(i : Int) -> String { let s = "n" + i.to_string(); if s.length() > 0 { s } else { "" } }
   let fns : Array[(Int) -> String] = [g]
   let mut i = 0
   while i < n {
@@ -852,7 +852,7 @@ import "dep" as d
 
 fn app_make(n : Int) -> Array[String] {
   let out : Array[String] = []
-  let g = fn(i : Int) -> String { "n" + i.to_string() }
+  let g = fn(i : Int) -> String { let s = "n" + i.to_string(); if s.length() > 0 { s } else { "" } }
   let fns : Array[(Int) -> String] = [g]
   let mut i = 0
   while i < n {

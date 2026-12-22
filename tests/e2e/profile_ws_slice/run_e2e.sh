@@ -102,7 +102,7 @@ fn private_value() -> Int { pick(1, 2) }
     )
     closure_fn = '''pub fn make_{idx}(n : Int) -> Array[String] {{
   let out : Array[String] = []
-  let g = fn(i : Int) -> String {{ "s" + i.to_string() }}
+  let g = fn(i : Int) -> String {{ let s = "s" + i.to_string(); if s.length() > 0 {{ s }} else {{ "" }} }}
   let fns : Array[(Int) -> String] = [g]
   let mut i = 0
   while i < n {{

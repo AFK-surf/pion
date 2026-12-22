@@ -1033,7 +1033,7 @@ test "p2_3a pir stringbuilder map concat_n return_move" {
   assert_eq(falls_nat, 0)
   assert_eq(hits_wasm, 4)
   assert_eq(falls_wasm, 0)
-  assert_true(res_nat.ssa.contains("call $pion_str_concat_n(l 6,"), "N-way string + must fold pre_+fix: and strip empty literal into 6 parts")
+  assert_true(res_nat.ssa.contains("call $__pion_str_c6(") && res_nat.ssa.contains("call $pion_str_concat_n(l 6, l %s)"), "N-way string + must fold pre_+fix: and strip empty literal into 6 parts")
   assert_true(res_nat.ssa.contains("$pion_strbuf_push_int("), "sb.write_string(n.to_string()) must use push_int")
   // Standalone N-way string `+` check: zero binary `$pion_str_concat(` calls.
   let src_cat =
@@ -1046,7 +1046,7 @@ test "p2_3a pir stringbuilder map concat_n return_move" {
   assert_true(cr_cat.diagnostics.length() == 0, check_result_to_json(cr_cat.diagnostics))
   let res_cat = emit_qbe_package_with_tc_target(cr_cat.pkg, cr_cat.tc, true, "")
   qbe_set_pir_enabled(prev_c)
-  assert_true(res_cat.ssa.contains("call $pion_str_concat_n(l 6,"), "standalone f_concat must emit 6-part concat_n")
+  assert_true(res_cat.ssa.contains("call $__pion_str_c6(") && res_cat.ssa.contains("call $pion_str_concat_n(l 6, l %s)"), "standalone f_concat must emit 6-part concat_n helper")
   assert_true(!res_cat.ssa.contains("$pion_str_concat("), "standalone f_concat must not emit binary $pion_str_concat")
   // Standalone return-move check: `f_ret_move` must emit 0 `$pion_rc_inc` and 0 `$pion_rc_dec`.
   let src_mv =
@@ -5376,20 +5376,117 @@ test "pir_string_add_int_parts_concat_mix" {
   let m2_i = pir_test_find_from(ssa, "pion_fn_mix2(", 0)
   assert_true(m2_i >= 0, ssa)
   let m2 = ssa.slice(m2_i, pir_test_find_from(ssa, "\n}\n", m2_i))
-  assert_true(m2.contains("call $pion_str_concat_mix(l 2, ") && m2.contains(", l 2)"), m2)
+  assert_true(m2.contains("call $__pion_str_m2(") && m2.contains(", l 2)"), m2)
   assert_true(m2.contains("extsw"), m2)
+  let hm2 = pir_test_extract_fn_ssa(ssa, "\nfunction l $__pion_str_m2(")
+  assert_true(hm2.contains("call $pion_str_concat_mix(l 2, l %s, l %m)"), hm2)
   let mf_i = pir_test_find_from(ssa, "pion_fn_mix_first(", 0)
   assert_true(mf_i >= 0, ssa)
   let mf = ssa.slice(mf_i, pir_test_find_from(ssa, "\n}\n", mf_i))
-  assert_true(mf.contains("call $pion_str_concat_mix(l 5, ") && mf.contains(", l 17)"), mf)
+  assert_true(mf.contains("call $__pion_str_m5(") && mf.contains(", l 17)"), mf)
+  assert_true(ssa.contains("\nfunction l $__pion_str_m5("), ssa)
   for bad in ["$pion_int_to_str(", "$pion_strbuf_push_int(", "$pion_str_concat_n(", "$pion_str_concat_spans("] {
     assert_true(!m2.contains(bad) && !mf.contains(bad), bad + "\n" + m2 + mf)
   }
   let ni_i = pir_test_find_from(ssa, "pion_fn_no_ints(", 0)
   let ni = ssa.slice(ni_i, pir_test_find_from(ssa, "\n}\n", ni_i))
-  assert_true(ni.contains("call $pion_str_concat_n(l 3, ") && !ni.contains("concat_mix"), ni)
+  assert_true(ni.contains("call $__pion_str_c3(") && !ni.contains("concat_mix") && !ni.contains("$__pion_str_m"), ni)
+  let hc3 = pir_test_extract_fn_ssa(ssa, "\nfunction l $__pion_str_c3(")
+  assert_true(hc3.contains("call $pion_str_concat_n(l 3, l %s)"), hc3)
   let wssa = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "wasm32").ssa
-  assert_true(!wssa.contains("pion_str_concat_mix") && wssa.contains("$pion_int_to_str("), wssa)
+  assert_true(!wssa.contains("pion_str_concat_mix") && !wssa.contains("$__pion_str_") && wssa.contains("$pion_int_to_str("), wssa)
+}
+
+///|
+test "pir_str_concat_helpers_linkage_and_bounds" {
+  let src =
+    #|pub fn c3(a : String, b : String) -> String { a + "-" + b }
+    #|pub fn c4(a : String, b : String) -> String { a + "-" + b + "!" }
+    #|pub fn c5(a : String, b : String, c : String) -> String { a + "-" + b + "-" + c }
+    #|pub fn c6(a : String, b : String, c : String) -> String { a + "-" + b + "-" + c + "!" }
+    #|pub fn c7(a : String, b : String, c : String, d : String) -> String { a + "-" + b + "-" + c + "-" + d }
+    #|pub fn m2(n : Int) -> String { "x=" + n.to_string() }
+    #|pub fn m3(a : String, n : Int) -> String { a + ":" + n.to_string() }
+    #|pub fn m4(a : String, n : Int) -> String { a + ":" + n.to_string() + "!" }
+    #|pub fn m5(a : String, b : String, n : Int) -> String { a + ":" + b + ":" + n.to_string() }
+    #|pub fn m6(a : String, b : String, n : Int) -> String { a + ":" + b + ":" + n.to_string() + "!" }
+  let cr = check_source_files_full("strch", ["main.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let mcr = check_source_files_with_imports("strch", ["main.pion"], [src], [], true)
+  assert_true(mcr.diagnostics.length() == 0, check_result_to_json(mcr.diagnostics))
+  let single = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "amd64_sysv").ssa
+  let multi = emit_qbe_package_multi_for_target(mcr.pkg, mcr.tc, true, false, ["sc_lib"], false).ssa
+  let prep = PreparedPackage::{
+    pkg: cr.pkg,
+    tc: cr.tc,
+    sig: "",
+    sigs_hash: "",
+    const_units: [0],
+    const_init_order: cr.tc.const_init_order,
+    has_main: false,
+    unit_fn_effects: parse_feff_lines(collect_pkg_feff_lines(cr.pkg)),
+    unit_typed_fn_effects: collect_pkg_typed_feff_map(cr.pkg, cr.tc),
+    unit_typed_feff_per_file: [],
+    pkg_fn_file: qbe_build_pkg_fn_files(cr.pkg),
+    embed_units: Map([]),
+  }
+  let unit = emit_qbe_unit(prep, 0, false)
+  let prof = emit_qbe_package_multi_entry_target_opts_syms(cr.pkg, cr.tc, false, false, [], false, "", "", true, 0, true, prof_sites=true).ssa
+  for h in ["c3", "c4", "c5", "c6", "m2", "m3", "m4", "m5"] {
+    let sym = "$__pion_str_" + h + "("
+    assert_true(single.contains("\nfunction l " + sym) && !single.contains("weak function "), h + " single")
+    assert_true(multi.contains("weak function l " + sym), h + " multi")
+    assert_true(unit.contains("weak function l " + sym), h + " unit")
+    assert_true(prof.contains("\nfunction l " + sym) && !prof.contains("weak function "), h + " prof")
+  }
+  let c7 = pir_test_extract_fn_ssa(single, "$pion_fn_c7(")
+  assert_true(c7.contains("call $pion_str_concat_n(l 7, ") && !single.contains("$__pion_str_c7"), c7)
+  let m6 = pir_test_extract_fn_ssa(single, "$pion_fn_m6(")
+  assert_true(m6.contains("call $pion_str_concat_mix(l 6, ") && !single.contains("$__pion_str_m6"), m6)
+  let wssa = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "wasm32").ssa
+  assert_true(!wssa.contains("$__pion_str_c") && !wssa.contains("$__pion_str_m"), "wasm32 must not outline str concat helpers")
+}
+
+///|
+fn pir_t_sc_step(log : Array[Int], tag : Int, s : String) -> String {
+  log.push(tag)
+  s
+}
+
+///|
+fn pir_t_sc_int(log : Array[Int], tag : Int, v : Int) -> Int {
+  log.push(tag)
+  v
+}
+
+///|
+fn pir_t_sc_i64(log : Array[Int], tag : Int, v : Int64) -> Int64 {
+  log.push(tag)
+  v
+}
+
+///|
+test "pir_str_concat_helpers_runtime_e2e" {
+  let log : Array[Int] = []
+  let s_a = "α"
+  let s_e = ""
+  let s_b = "中"
+  let s_c = "!"
+  let neg = -42
+  let min64 = -9223372036854775807L - 1L
+  assert_eq(pir_t_sc_step(log, 1, s_a) + pir_t_sc_step(log, 2, s_e) + pir_t_sc_step(log, 3, s_b), "α中")
+  assert_eq(pir_t_sc_step(log, 4, s_a) + "-" + pir_t_sc_step(log, 5, s_b) + s_c, "α-中!")
+  assert_eq(s_a + "-" + s_b + "-" + s_c, "α-中-!")
+  assert_eq(s_a + "-" + s_b + "-" + s_c + "+" + s_e, "α-中-!+")
+  assert_eq(s_a + "-" + s_b + "-" + s_c + "-" + s_a + "?", "α-中-!-α?")
+  assert_eq(":" + pir_t_sc_int(log, 6, neg).to_string(), ":-42")
+  assert_eq(pir_t_sc_i64(log, 7, min64).to_string() + ":" + pir_t_sc_step(log, 8, s_b), "-9223372036854775808:中")
+  assert_eq(s_a + ":" + pir_t_sc_int(log, 9, neg).to_string() + "!", "α:-42!")
+  assert_eq(pir_t_sc_int(log, 10, neg).to_string() + "|" + pir_t_sc_step(log, 11, s_a), "-42|α")
+  assert_eq(s_a + ":" + neg.to_string() + ":" + min64.to_string(), "α:-42:-9223372036854775808")
+  assert_eq(s_a + ":" + s_b + ":" + neg.to_string(), "α:中:-42")
+  assert_eq(s_a + ":" + s_b + ":" + min64.to_string() + "!", "α:中:-9223372036854775808!")
+  assert_eq(log, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11])
 }
 
 ///|
@@ -9330,7 +9427,7 @@ test "move_plan assigns, mut lets, boxed mut vars, flat stores, and data_ptr pin
     "dp_end_to_end", "dp_dbl_underscore", "dp_match_scrutinee_unpin", "dp_bce_loop_unpin",
   ] {
     let fssa = pir_t_extract_fn(raw, fn_name)
-    let owner_reg = pir_t_assign_lhs_reg(fssa, "call $pion_str_concat_mix")
+    let owner_reg = pir_t_assign_lhs_reg(fssa, "call $__pion_str_m2")
     assert_true(owner_reg.length() > 0, fn_name + ": missing owner concat reg\n" + fssa)
     assert_true(fssa.contains(inc + "(l " + owner_reg + ")"), fn_name + ": missing rc_inc on " + owner_reg + "\n" + fssa)
     assert_true(fssa.contains(dec + "(l " + owner_reg + ")"), fn_name + ": missing rc_dec on " + owner_reg + "\n" + fssa)
@@ -9359,11 +9456,11 @@ test "move_plan assigns, mut lets, boxed mut vars, flat stores, and data_ptr pin
   assert_true(box_reg.length() > 0 && ffa.contains(inc + "(l " + box_reg + ")") && ffa.contains(dec + "(l " + box_reg + ")"), "box pin:\n" + ffa)
   assert_true(fa_reg.length() > 0 && ffa.contains(inc + "(l " + fa_reg + ")") && ffa.contains(dec + "(l " + fa_reg + ")"), "fa pin:\n" + ffa)
   let ffb = pir_t_extract_fn(raw, "flat_push_fallback")
-  let fb_reg = pir_t_assign_lhs_reg(ffb, "call $pion_str_concat_mix")
+  let fb_reg = pir_t_assign_lhs_reg(ffb, "call $__pion_str_m2")
   assert_true(fb_reg.length() > 0 && ffb.contains(" =w add %p1, 1"), "flat_push_fallback:\n" + ffb)
   assert_true(!ffb.contains(inc + "(l " + fb_reg + ")") && !ffb.contains(dec + "(l " + fb_reg + ")"), "flat_push_fallback must move " + fb_reg + ":\n" + ffb)
   let fmp = pir_t_extract_fn(raw, "mut_param_assign_move")
-  let mp_reg = pir_t_assign_lhs_reg(fmp, "call $pion_str_concat_mix")
+  let mp_reg = pir_t_assign_lhs_reg(fmp, "call $__pion_str_m2")
   assert_true(mp_reg.length() > 0 && !fmp.contains(inc + "(l " + mp_reg + ")") && !fmp.contains(dec + "(l " + mp_reg + ")"), "mut_param_assign_move must move " + mp_reg + ":\n" + fmp)
 }
 

@@ -1746,6 +1746,8 @@ A runtime built as one object (`pionc`'s MSVC runtime object) compiles them into
   an `n` outside `0..64` dies with the over-long-string error before reading any slot;
   each integer is spelled in decimal exactly as `pion_int_to_str` would, once, into its own stack slot, and one fresh NUL-terminated string is allocated, without temporaries or reference count changes;
   longer chains take the span path (stack `PionStrBuf` scratch + `pion_strbuf_push_int`) and Wasm32 keeps `pion_str_concat_n` with `pion_int_to_str` temporaries)
+  On native targets, 3–6 part `pion_str_concat_n` calls and 2–5 part `pion_str_concat_mix` calls go through on-demand compiler-synthesized helpers (`$__pion_str_c3`..`$__pion_str_c6` and `$__pion_str_m2`..`$__pion_str_m5`: `weak` in native multi-package/unit builds and local in single-package or `--profile=rc` builds, adding 0 B to `libpionrt.a`).
+  Longer chains and Wasm32 keep inline `alloc8` calls.
 - `int32_t pion_str_eq(void *a, void *b);`
 - `int32_t pion_str_cmp(void *a, void *b);`
 - `void*   pion_str_slice(void *s, int64_t start, int64_t end);`
