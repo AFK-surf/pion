@@ -32,6 +32,7 @@
 #
 # Environment:
 #   CC                    C compiler override (default: clang on Darwin, gcc (else clang) on Windows, cc on Linux)
+#   PION_EMBED_GIT_REV    Set to 1 to embed a clean Git revision in the CLI for release packaging
 #   PION_RT_EXTRA_CFLAGS  Optional extra C compiler flags appended after canonical RT_FLAGS
 #                         (whitespace-split with globbing disabled; quotes inside the value do not
 #                         escape spaces). Example:
@@ -620,6 +621,18 @@ if [ "$BUILD_CLI" -eq 1 ]; then
       done | pion_sha256_stdin
     )"
   fi
+  # This identifies the checkout for --version only. Never fold it into
+  # CLI_SRC_ID, which tracks the runtime sources across unrelated commits.
+  git_rev=""
+  if [ "${PION_EMBED_GIT_REV:-}" = 1 ] && [ -e "$ROOT_DIR/.git" ] &&
+     dirty=$(git -C "$ROOT_DIR" status --porcelain 2>/dev/null) &&
+     [ -z "$dirty" ] &&
+     rev=$(git -C "$ROOT_DIR" rev-parse --verify HEAD 2>/dev/null); then
+    case "$rev" in
+      *[!0123456789abcdef]*) ;;
+      *) case ${#rev} in 40|64) git_rev=$rev ;; esac ;;
+    esac
+  fi
   CLI_ID_DEF=""
   case "$CLI_SRC_ID" in
     *[!0-9a-f]*|"") ;;
@@ -657,10 +670,14 @@ fi
 # Only compilation overlaps. Keep flags, diagnostics and archive order
 # deterministic regardless of which translation unit finishes first.
 compile_pids=""
+map_flag=-ffile-prefix-map
+if ! "$CC" -Werror "$map_flag=$ROOT_DIR=." -x c -c - -o "$WORK_DIR/map.o" </dev/null 2>/dev/null; then
+  map_flag=-fdebug-prefix-map
+fi
 compile_unit() {
   _unit=$1
   shift
-  "$CC" "$@" -Wall -Wextra -Werror -c "$RT_DIR/$_unit.c" -o "$WORK_DIR/$_unit.o" > "$WORK_DIR/$_unit.log" 2>&1 &
+  "$CC" "$@" -fno-ident "$map_flag=$ROOT_DIR=." -Wall -Wextra -Werror -c "$RT_DIR/$_unit.c" -o "$WORK_DIR/$_unit.o" > "$WORK_DIR/$_unit.log" 2>&1 &
   compile_pids="$compile_pids $!:$_unit"
 }
 
@@ -671,7 +688,10 @@ compile_unit pion_rt $RT_FLAGS $PION_RT_EXTRA_CFLAGS
 compile_unit pion_math $RT_FLAGS $PION_RT_EXTRA_CFLAGS
 if [ "$BUILD_CLI" -eq 1 ]; then
   # shellcheck disable=SC2086
-  compile_unit pion_cli $RT_FLAGS $PION_RT_EXTRA_CFLAGS $CLI_ID_DEF
+  case "$UNAME_S" in
+    MINGW*|MSYS*|CYGWIN*|*_NT-*) compile_unit pion_cli_link_id $RT_FLAGS ;;
+  esac
+  compile_unit pion_cli $RT_FLAGS $PION_RT_EXTRA_CFLAGS $CLI_ID_DEF "-DPION_GIT_REV=\"$git_rev\""
 fi
 if [ "$NEED_SIMD_OBJS" -eq 1 ]; then
   # shellcheck disable=SC2086
@@ -752,6 +772,9 @@ if [ "$BUILD_CLI" -eq 1 ]; then
   CLI_LIB_TMP="${CLI_LIB}.cli.tmp.$$"
   rm -f "$CLI_LIB_TMP"
   pion_ar "$CLI_LIB_TMP" "$RT_OBJ" "$MATH_OBJ" "$CLI_OBJ"
+  if [ -f "$WORK_DIR/pion_cli_link_id.o" ]; then
+    pion_ar "$CLI_LIB_TMP" "$WORK_DIR/pion_cli_link_id.o"
+  fi
   if [ "$NEED_SIMD_OBJS" -eq 1 ]; then
     for _simd_unit in pion_simd $SIMD_MEMBERS; do
       pion_ar "$CLI_LIB_TMP" "$WORK_DIR/$_simd_unit.o"

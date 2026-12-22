@@ -1391,7 +1391,7 @@ N1_WARM_CALLS="$(wc -l < "$N1_CC_LOG" | tr -d ' ')"
 [ "$("$TMP_DIR/n1_d2/n1_app_renamed")" = "n1=11" ] || fail "Scenario N1 warm out2 mismatch"
 if [ "$(uname -s)" = "Darwin" ]; then
   N1_CS_ID="$(codesign -dv "$TMP_DIR/n1_d2/n1_app_renamed" 2>&1 | sed -n 's/^Identifier=//p')"
-  [ "$N1_CS_ID" = "n1_app_renamed" ] || fail "Scenario N1 warm Darwin codesign Identifier mismatch: '$N1_CS_ID'"
+  [ "$N1_CS_ID" = "pion.bin.n1_app" ] || fail "Scenario N1 warm Darwin codesign Identifier mismatch: '$N1_CS_ID'"
 fi
 
 # 3) Source edit -> MISS

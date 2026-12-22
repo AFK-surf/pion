@@ -4331,6 +4331,10 @@ extern "C" fn c_cli_self_image_id() -> Ptr = "pion_cli_self_image_id"
 extern "C" fn c_cli_compiler_id() -> Ptr = "pion_cli_compiler_id"
 
 ///|
+/// Borrowed string literal, empty for source archives or dirty builds.
+extern "C" fn c_cli_git_rev() -> Ptr = "pion_cli_git_rev"
+
+///|
 /// The `PION-QBE-SRC-ID` marker `scripts/build-qbe.sh` compiles into `qbe`
 /// (NULL when absent; caller frees).
 extern "C" fn c_cli_qbe_src_id(path : Ptr) -> Ptr = "pion_cli_qbe_src_id"
@@ -8657,7 +8661,7 @@ fn drv_usage_text() -> String {
   "  pionc query analyze [--include-tests] [--locked] [--offline] [--target <target>] [--json] [input1 ...]\n" +
   "  pionc query types [--package <name>|-p <name>] [--include-tests] [--locked] [--offline] [--target <target>] [--json] [input]\n" +
   "  pionc emit-sig <input1> [input2 ...]\n" +
-  "  pionc build [--diag-compile=<path.json>] [--package <name>|-p <name>] [--release|--dev] [--profile[=cpu|alloc|rc|all|counters]] [--locked] [--offline] [--target arm64_apple|amd64_apple|amd64_sysv|amd64_win|arm64_win|arm64|rv64|ios_arm64|ios_sim_arm64|android_arm64|android_x64|wasm32|<linux>-gnu.X.Y|<linux>-musl|<triple>[,<spec>...] [--out-dir <dir>] [--json]] [--strip] [--wasm-names] [--wasm-trap-panic] [--wasm-plugin] [--emit-web-rt [path]] [--sysroot <dir>] [--entry-symbol <name>] [--init-symbol <name>] [--no-main] [--emit-ssa <path>] [--emit-asm <path>] [--emit-obj <path>] [--emit-staticlib <path.a>] [--emit-cdylib <path.so|.dylib>] [--jobs <n>] [-l <lib>|--link <lib>] [-D KEY=VALUE]... [-o <out>|--output <out>] [input1 ...]\n" +
+  "  pionc build [--diag-compile=<path.json>] [--package <name>|-p <name>] [--release|--dev] [--profile[=cpu|alloc|rc|all|counters]] [--locked] [--offline] [--target arm64_apple|amd64_apple|amd64_sysv|amd64_win|arm64_win|arm64|rv64|ios_arm64|ios_sim_arm64|android_arm64|android_x64|wasm32|<linux>-gnu.X.Y|<linux>-musl|<triple>[,<spec>...] [--out-dir <dir>] [--json]] [--strip] [--sign-id <id>] [--no-wasm-opt] [--wasm-names] [--wasm-trap-panic] [--wasm-plugin] [--emit-web-rt [path]] [--sysroot <dir>] [--entry-symbol <name>] [--init-symbol <name>] [--no-main] [--emit-ssa <path>] [--emit-asm <path>] [--emit-obj <path>] [--emit-staticlib <path.a>] [--emit-cdylib <path.so|.dylib>] [--jobs <n>] [-l <lib>|--link <lib>] [-D KEY=VALUE]... [-o <out>|--output <out>] [input1 ...]\n" +
   "  pionc run [--package <name>|-p <name>] [--release|--dev] [--profile[=cpu|alloc|rc|all|counters]] [--profile-out <path>] [--sample-rate <N>] [--profile-hz <Hz>] [--retained] [--json] [--locked] [--offline] [--target <target>] [--wasm-names] [-l <lib>|--link <lib>] [-D KEY=VALUE]... [-e <code>|--eval <code>|-|input] [-- args...]\n" +
   "  pionc diag wasm-size <file.wasm> [--diff <old.wasm>] [--what-if-cut <fn|#index>] [--json]\n" +
   "  pionc diag native-size <bin> [--diff <old>] [--top <N>] [--max-bytes <N>] [--json]\n" +
@@ -9355,6 +9359,9 @@ fn drv_main_dispatch(world : World, exit_keep : Array[PreparedPackage]) -> Int {
     }
     let host_target = drv_resolve_qbe_target(world)
     let abi_rev = pion_compiler_abi_rev()
+    let git_rev = cstr_to_str(c_cli_git_rev())
+    let compiler_id = drv_self_compiler_id()
+    let qbe_src_id = drv_qbe_src_id(drv_resolve_qbe_bin(world))
     if as_json {
       io_println(
         world,
@@ -9362,12 +9369,19 @@ fn drv_main_dispatch(world : World, exit_keep : Array[PreparedPackage]) -> Int {
         json_quote(host_target) +
         ",\"abi_rev\":" +
         json_quote(abi_rev) +
+        ",\"git_rev\":" +
+        json_quote(git_rev) +
+        ",\"compiler_id\":" +
+        json_quote(compiler_id) +
+        ",\"qbe_src_id\":" +
+        json_quote(qbe_src_id) +
         "}",
       )
     } else {
       io_println(
         world,
-        "pionc 0.1.0 (" + host_target + ", abi " + abi_rev + ", self-hosted)",
+        "pionc 0.1.0 (" + host_target + ", abi " + abi_rev +
+        ", self-hosted) git_rev=" + git_rev + " compiler_id=" + compiler_id + " qbe_src_id=" + qbe_src_id,
       )
     }
     return 0
@@ -10517,6 +10531,15 @@ fn drv_main_dispatch(world : World, exit_keep : Array[PreparedPackage]) -> Int {
         multi_out_dir = slice_str(a, 10, a.length())
       } else if a == "--json" {
         build_json = true
+      } else if a == "--no-wasm-opt" {
+        drv_setenv("PION_NO_WASM_OPT", "1")
+      } else if a == "--sign-id" {
+        if i + 1 >= args.length() || !drv_cache_key_safe_token(args[i + 1]) || drv_starts_with(args[i + 1], "-") {
+          io_eprintln(world, "error: --sign-id requires an identifier containing only letters, digits, '.', '_' or '-' (no leading '-')")
+          return 1
+        }
+        i = i + 1
+        drv_setenv("PION_LINK_SIGN_ID", args[i])
       } else if a == "--strip" {
         strip_opt = true
       } else if a == "--emit-obj" && i + 1 < args.length() {

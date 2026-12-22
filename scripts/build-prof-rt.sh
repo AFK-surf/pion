@@ -83,6 +83,9 @@ compile_unit() {
 compile_unit pion_rt pion_rt_prof -ffp-contract=off
 compile_unit pion_prof pion_prof
 compile_unit pion_math pion_math_prof -ffp-contract=off
+case "$UNAME_S" in
+  MINGW*|MSYS*|CYGWIN*|*_NT-*) compile_unit pion_cli_link_id pion_cli_link_id ;;
+esac
 
 failed=0
 for job in $JOBS; do
@@ -94,6 +97,9 @@ archive_prof() {
   set -- "$WORK_DIR/pion_rt_prof.o" "$WORK_DIR/pion_prof.o" "$WORK_DIR/pion_math_prof.o"
   pion_ar "$WORK_DIR/libpionrt_prof.a" "$@" || return 1
   if [ -f "$OUT_DIR/pion_cli.o" ]; then
+    if [ -f "$WORK_DIR/pion_cli_link_id.o" ]; then
+      set -- "$@" "$WORK_DIR/pion_cli_link_id.o"
+    fi
     pion_ar "$WORK_DIR/libpionrt_cli_prof.a" "$@" "$OUT_DIR/pion_cli.o" || return 1
   fi
   mv "$WORK_DIR"/*.o "$WORK_DIR"/*.a "$OUT_DIR/"

@@ -208,7 +208,7 @@ echo "(1) same sources, other images: check / package / unit / Wasm32 keys HIT, 
 self_relink_cases() {
 if [ "$SELF_OK" = 1 ]; then
   mkdir -p "$T/ccl" "$TMP_DIR/out_self"
-  printf '#!/bin/sh\nexec %s -Wl,--build-id=md5 "$@"\n' "$(command -v cc)" > "$T/ccl/cc"
+  printf '#!/bin/sh\nexec %s "$@" -Wl,--build-id=md5\n' "$(command -v cc)" > "$T/ccl/cc"
   chmod +x "$T/ccl/cc"
   # Two links of the same objects (the second build only relinks): `cc` (the cold
   # build started at the top), then `cc -Wl,--build-id=md5`.

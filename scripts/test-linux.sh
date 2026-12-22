@@ -689,6 +689,8 @@ cp "$TMP_DIR/linux_stage${FP_B}.ssa" "$OUT_DIR/linux_stage.ssa"
 # [6/6] must test the compiler built from this tree, not the (possibly older) seed.
 cp "$TMP_DIR/pionc_linux_s4" "$OUT_DIR/pionc_linux"
 PIONC="$OUT_DIR/pionc_linux"
+# The C fixture needs the host assembler when cc is GCC.
+PATH="$ORIG_PATH" python3 "$ROOT_DIR/scripts/test-repro.py" "$PIONC"
 # What the Lean gate builds on, extracted for real, against tests/lean/inputs.lock.
 sh "$ROOT_DIR/scripts/lean-lock.sh" "$PIONC" --check
 build_join "$SAN_BG_PID" "$TMP_DIR/san_rt.log" SAN_BG_PID

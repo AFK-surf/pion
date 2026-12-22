@@ -2645,6 +2645,13 @@ static void pion_cli_compute_image_id_posix(char out[160]) {
         }
         cmdp += lc->cmdsize;
     }
+    char *path = pion_cli_self_exe_path();
+    char *hash = path ? pion_cli_sha256_file(path) : NULL;
+    free(path);
+    if (hash) {
+        snprintf(out, 160, "macho:sha256:%s", hash);
+        free(hash);
+    }
 #elif defined(__linux__)
     struct pion_cli_elf_bid_ctx ctx;
     ctx.out[0] = '\0';
@@ -6207,15 +6214,22 @@ char *pion_cli_cas_bucket_sizes_nofollow(const char *cache_dir, const char *buck
  * the host C toolchain linked it: `pion_cli_link_id` is the SHA-256 over the
  * content of every Pion object `pionc` linked into itself (a strong definition
  * that `pionc build` adds when it links against `libpionrt_cli*.a`, overriding
- * the weak empty one below), and `PION_CLI_SRC_ID` the SHA-256 of the runtime
+ * the empty seed definition), and `PION_CLI_SRC_ID` the SHA-256 of the runtime
  * sources `scripts/build-runtime.sh` compiled into `libpionrt_cli.a`. Either
- * missing (a seed linked by hand, a hand-built archive, Windows) returns NULL
+ * missing (a seed linked by hand, a hand-built archive) returns NULL
  * and `pionc` falls back to `pion_cli_self_image_id`. */
 #ifndef PION_CLI_SRC_ID
 #define PION_CLI_SRC_ID ""
 #endif
 
-#if !defined(_WIN32)
+#ifndef PION_GIT_REV
+#define PION_GIT_REV ""
+#endif
+
+const char *pion_cli_git_rev(void) {
+    return PION_GIT_REV;
+}
+
 static int pion_cli_is_hex64(const volatile char *s) {
     for (int i = 0; i < 64; i++) {
         char c = s[i];
@@ -6224,13 +6238,15 @@ static int pion_cli_is_hex64(const volatile char *s) {
     return 1;
 }
 
+#if defined(_WIN32)
+/* COFF: the seed fallback is a separate archive member. A generated object
+ * before the archive satisfies this reference without pulling it in. */
+extern const char pion_cli_link_id[65];
+#else
 __attribute__((weak)) const char pion_cli_link_id[65] = {0};
 #endif
 
 char *pion_cli_compiler_id(void) {
-#if defined(_WIN32)
-    return NULL;
-#else
     static const char src[] = PION_CLI_SRC_ID;
     const volatile char *lid = pion_cli_link_id;
     if (sizeof(src) != 65 || !pion_cli_is_hex64(src) || !pion_cli_is_hex64(lid) || lid[64] != '\0') {
@@ -6244,7 +6260,6 @@ char *pion_cli_compiler_id(void) {
     memcpy(out + 68, src, 64);
     out[132] = '\0';
     return out;
-#endif
 }
 
 /* The source identity `scripts/build-qbe.sh` compiles into `qbe`
@@ -6252,14 +6267,17 @@ char *pion_cli_compiler_id(void) {
  * binary at `path`; NULL when absent, ambiguous or unreadable (`pionc` then
  * keys on the binary's content hash). */
 char *pion_cli_qbe_src_id(const char *path) {
-#if defined(_WIN32)
-    (void)path;
-    return NULL;
-#else
     static const char tag[] = "\nPION-QBE-SRC-ID:";
     const size_t tlen = sizeof(tag) - 1;
     if (!path || !*path) return NULL;
+#ifdef _WIN32
+    wchar_t *wp = pion_cli_utf8_to_wide(path, strlen(path));
+    if (!wp) return NULL;
+    FILE *f = _wfopen(wp, L"rbN");
+    free(wp);
+#else
     FILE *f = fopen(path, "rb");
+#endif
     if (!f) return NULL;
     size_t cap = 1u << 20, len = 0;
     char *buf = (char *)malloc(cap);
@@ -6300,7 +6318,6 @@ char *pion_cli_qbe_src_id(const char *path) {
     char *out = (char *)malloc(65);
     if (out) memcpy(out, found, 65);
     return out;
-#endif
 }
 
 static unsigned char *pion_cli_err_tail_append(unsigned char *buf, size_t *len, size_t *cap,
