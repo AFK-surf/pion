@@ -5231,6 +5231,78 @@ test "pir_struct_update_copy_slots" {
 }
 
 ///|
+test "pir_rc_inc_mask_closure_and_tuple_batch" {
+  let src =
+    #|pub fn make_clo6(a : String, b : String, c : String, k : Int) -> () -> Int {
+    #|  let mut mc = k
+    #|  let lit = "imm_lit"
+    #|  fn() -> Int {
+    #|    mc = mc + 1
+    #|    a.length() + b.length() + c.length() + lit.length() + k + mc
+    #|  }
+    #|}
+    #|pub fn make_gen_clo6[T](a : String, b : String, c : String, x : T, k : Int) -> () -> (T, Int) {
+    #|  let mut mc = k
+    #|  fn() -> (T, Int) {
+    #|    mc = mc + 1
+    #|    (x, a.length() + b.length() + c.length() + k + mc)
+    #|  }
+    #|}
+    #|pub fn tup_destr(t : (String, String, Int, String)) -> Int {
+    #|  let (a, b, n, c) = t
+    #|  a.length() + b.length() + n + c.length()
+    #|}
+    #|pub val struct FlatPair { a : String; b : String; n : Int }
+    #|pub fn flat_copy(xs : Array[FlatPair], i : Int, j : Int) -> Unit {
+    #|  xs[i] = xs[j]
+    #|}
+    #|pub fn make_sret_tup(a : String, b : String, k : Int) -> (String, String, Int) {
+    #|  let t = (a, b, k)
+    #|  if k > 0 { t } else { t }
+    #|}
+    #|pub fn branch_tup(cond : Bool, t1 : (String, String), t2 : (String, String)) -> Int {
+    #|  let (x, y) = if cond { t1 } else { t2 }
+    #|  x.length() + y.length()
+    #|}
+  let prev = qbe_pir_is_enabled()
+  qbe_set_pir_enabled(true)
+  let cr = check_source_files_full("pir_rcb", ["pir_rcb.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let nat = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "").ssa
+  let nat_opt = cleanup_native_rc_ssa(nat)
+  let wasm = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "wasm32").ssa
+  let prof_res = emit_qbe_package_multi_entry_target_opts_syms(cr.pkg, cr.tc, false, false, [], false, "", "", true, 0, true, prof_sites=true)
+  let prof = prof_res.ssa
+  qbe_set_pir_enabled(prev)
+  // Native escaping 6-cap closure: slot 1 (mc cell) + slots 2..4 (a, b, c) = 30; lit (slot 5, immortal) and k (slot 6, Int) skipped.
+  let c6 = pir_test_extract_fn_ssa(nat, "$pion_fn_make_clo6(")
+  assert_true(c6.contains("call $pion_rc_inc_mask(l %t") && c6.contains(", l 30)") && !c6.contains("call $pion_rc_inc("), c6)
+  // Wasm32 emits pure-Wasm mask helper and never native $pion_rc_inc_mask.
+  let wc6 = pir_test_extract_fn_ssa(wasm, "$pion_fn_make_clo6(")
+  assert_true(wc6.contains("call $__pion_rtw2_rc_inc_mask(l %t") && wc6.contains(", l 30)") && !wasm.contains("$pion_rc_inc_mask("), wc6)
+  // `--profile=rc` (`prof_sites=true`) keeps per-slot attribution.
+  let pc6 = pir_test_extract_fn_ssa(prof, "$pion_fn_make_clo6(")
+  assert_true(!pc6.contains("rc_inc_mask") && pc6.split("call $pion_rc_inc(").length() == 5 && prof_res.syms_sidecar.contains("\trc:closure_cap\t"), pc6 + "\n" + prof_res.syms_sidecar)
+  // Generic closure with TParam capture: concrete object slots batched; `x : T` keeps `%tp_T` guarded per-slot retain.
+  let gc6 = pir_test_extract_fn_ssa(nat, "$pion_fn_make_gen_clo6(")
+  assert_true(gc6.contains("call $pion_rc_inc_mask(l %t") && gc6.contains("%tp_T") && gc6.contains("call $pion_rc_inc("), gc6)
+  // Ownership-transfer sites: flat array copy (`qbe_emit_flat_load_slots_rc`, slots {0, 1} = 3),
+  // sret tuple return (`qbe_emit_store_sret_val`, slots {0, 1} = 3), and branch-into-tuple-slots (slots {0, 1} = 3).
+  let fc = pir_test_extract_fn_ssa(nat, "$pion_fn_flat_copy(")
+  assert_true(fc.contains("call $pion_rc_inc_mask(l %t") && fc.contains(", l 3)"), fc)
+  let st = pir_test_extract_fn_ssa(nat, "$pion_fn_make_sret_tup(")
+  assert_true(st.contains("call $pion_rc_inc_mask(l %__sret, l 3)"), st)
+  let bt = pir_test_extract_fn_ssa(nat, "$pion_fn_branch_tup(")
+  assert_true(bt.contains("call $pion_rc_inc_mask(l %") && bt.contains(", l 3)"), bt)
+  // Regression guard: local-drop tuple destructuring stays per-slot so `cleanup_native_rc_ssa` can eliminate pairs.
+  let td = pir_test_extract_fn_ssa(nat, "$pion_fn_tup_destr(")
+  assert_true(!td.contains("rc_inc_mask"), td)
+  let td_opt = pir_test_extract_fn_ssa(nat_opt, "$pion_fn_tup_destr(")
+  assert_true(!td_opt.contains("rc_inc_mask") && td_opt.split("call $pion_rc_inc(").length() < td.split("call $pion_rc_inc(").length(), td + "\n---OPT---\n" + td_opt)
+  assert_true(emit_wasm_from_ssa(wasm).length() > 8, "Wasm32 binary must build")
+}
+
+///|
 fn ptr_float_fn_body(ssa : String, name : String) -> String {
   let s = ssa.index_of("_" + name + "(")
   if s < 0 {

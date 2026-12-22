@@ -215,6 +215,38 @@ fn test_owned_chain_and_spread_last_use(seed : Int) -> Int {
   m.s.length() + m.t.length() + m.u.length() + sum_big25(c1)
 }
 
+fn make_clo6(seed : Int, a : String, b : String, c : String) -> () -> Int {
+  let mut mc = seed
+  let lit = "clo6_lit"
+  let sc = seed * 2
+  fn() -> Int {
+    mc = mc + 1
+    a.length() + b.length() + c.length() + lit.length() + sc + mc
+  }
+}
+
+fn test_clo6_batch(seed : Int) -> Int {
+  let p = "cl_" + seed.to_string()
+  let f = make_clo6(seed, p + "_a", p + "_bb", p + "_ccc")
+  let r1 = f()
+  let r2 = f()
+  if r2 != r1 + 1 { panic("clo6 mut cell mismatch") }
+  r1 + r2
+}
+
+fn make_sret_tup(a : String, b : String, k : Int) -> (String, String, Int) {
+  let t = (a, b, k)
+  if k >= 0 { t } else { t }
+}
+
+fn test_branch_and_sret_tup(seed : Int) -> Int {
+  let p = "tp_" + seed.to_string()
+  let t1 = make_sret_tup(p + "_1", p + "_22", seed)
+  let t2 = make_sret_tup(p + "_333", p + "_4444", seed + 1)
+  let (x, y, z) = if seed % 2 == 0 { t1 } else { t2 }
+  x.length() + y.length() + z
+}
+
 pub fn main(world : World) -> Int {
   let mut total = 0
   let mut i = 0
@@ -235,6 +267,8 @@ pub fn main(world : World) -> Int {
     total = total + test_mut_field_later_call(i)
     total = total + test_stack_view_field(i)
     total = total + test_owned_chain_and_spread_last_use(i)
+    total = total + test_clo6_batch(i)
+    total = total + test_branch_and_sret_tup(i)
     i = i + 1
   }
   let w0 = make_wide66(7)
@@ -284,12 +318,27 @@ ssa = open(sys.argv[1]).read()
 assert "$pion_rc_dec_mask(" in ssa, "expected $pion_rc_dec_mask in release SSA"
 assert "$pion_rc_inc_mask(" in ssa, "expected $pion_rc_inc_mask in release SSA"
 assert "=l add %p, 504" in ssa, "expected 63-slot chunk offset 504 for Wide66"
+i = ssa.find("function l $pion_fn_make_clo6(")
+assert i >= 0, "expected $pion_fn_make_clo6 in release SSA"
+j = ssa.find("\n}", i)
+clo_ssa = ssa[i:j if j >= 0 else len(ssa)]
+assert "$pion_rc_inc_mask(" in clo_ssa, f"expected $pion_rc_inc_mask in make_clo6:\n{clo_ssa}"
+for fn_name in ("make_sret_tup", "test_branch_and_sret_tup"):
+    fi = -1
+    for pref in (f"function $pion_fn_{fn_name}(", f"function l $pion_fn_{fn_name}(", f"function w $pion_fn_{fn_name}("):
+        fi = ssa.find(pref)
+        if fi >= 0:
+            break
+    assert fi >= 0, f"expected $pion_fn_{fn_name} in release SSA"
+    fj = ssa.find("\n}", fi)
+    fssa = ssa[fi:fj if fj >= 0 else len(ssa)]
+    assert "$pion_rc_inc_mask(" in fssa, f"expected $pion_rc_inc_mask in {fn_name}:\n{fssa}"
 PY
 
 DEV_OUT="$("$TMP_DIR/p136_dev")"
 REL_OUT="$("$TMP_DIR/p136_rel")"
 echo "p136_rc_batch_mask -> dev=$DEV_OUT release=$REL_OUT"
-[ "$DEV_OUT" = "p136_ok:14335" ] || { echo "FAIL: unexpected dev output ($DEV_OUT, expected p136_ok:14335)" >&2; exit 1; }
+[ "$DEV_OUT" = "p136_ok:15143" ] || { echo "FAIL: unexpected dev output ($DEV_OUT, expected p136_ok:15143)" >&2; exit 1; }
 [ "$DEV_OUT" = "$REL_OUT" ] || { echo "FAIL: dev/release mismatch ($DEV_OUT vs $REL_OUT)" >&2; exit 1; }
 
 # 2. ASan/LSan and TSan checks when sanitizer runtimes are available.

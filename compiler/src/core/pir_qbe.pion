@@ -5333,16 +5333,22 @@ fn pir_emit_expr_into_tuple_slots(pe : PirEmit, e : LExpr, etys : Array[Ty], ele
       if v.ty is TNever || v.ty is TUnit { pir_drop_temps(pe, t); qbe_emit_term(g, "hlt"); return } // a diverging arm (`Never` call)
       // Load at the source types: an untyped `Ok(..)` element is normalized to the slot's layout.
       let ses = match v.ty { TTuple(ses) if ses.length() == etys.length() => ses; _ => etys }
+      let rc_slots : Array[Int] = []; let rc_vals : Array[String] = []
       let mut k = 0
       while k < ses.length() {
         let fp = pir_off_ptr(g, v.reg, k * 8)
-        let (fv, owned) = qbe_coerce_val_ex(g, qval(qbe_load_heap_slot(g, fp, ses[k]), ses[k]), etys[k], false)
+        let loaded = qbe_load_heap_slot(g, fp, ses[k])
+        let (fv, owned) = qbe_coerce_val_ex(g, qval(loaded, ses[k]), etys[k], false)
+        rc_vals.push(fv)
         if !owned && pir_needs_rc(g, etys[k]) {
-          qbe_rc_inc(g, fv, etys[k])
+          if !g.prof_sites && fv == loaded && qbe_is_obj_ty(g, etys[k]) && qbe_is_obj_ty(g, ses[k]) {
+            if fv != "0" && !(g.immortal_regs.length() > 0 && g.immortal_regs.contains(fv)) { rc_slots.push(k) }
+          } else { qbe_rc_inc(g, fv, etys[k]) }
         }
         pir_store_slot(g, elem_slots[k], etys[k], fv)
         k = k + 1
       }
+      if rc_slots.length() > 0 { qbe_emit_rc_inc_mask_for_slots(g, v.reg, rc_slots, rc_vals, etys) }
       pir_drop_temps(pe, t)
     }
   }
