@@ -648,6 +648,498 @@ fn drv_cstub_path_has_prefix(path : String, prefix : String) -> Bool {
 }
 
 ///|
+fn drv_cstub_replace_backslash(s : String) -> String {
+  let sb = StringBuilder()
+  let n = s.length()
+  let mut run = 0
+  let mut i = 0
+  while i < n {
+    if str_code_at(s, i) == 92 {
+      if i > run {
+        sb.write_string(slice_str(s, run, i))
+      }
+      sb.write_char('/')
+      run = i + 1
+    }
+    i = i + 1
+  }
+  if run == 0 {
+    return s
+  }
+  if n > run {
+    sb.write_string(slice_str(s, run, n))
+  }
+  sb.to_string()
+}
+
+///|
+fn drv_cstub_norm_seps(p : String) -> String {
+  if c_cli_is_windows() != 0 || drv_is_drive_abs(p) {
+    drv_cstub_replace_backslash(p)
+  } else {
+    p
+  }
+}
+
+///|
+fn drv_cstub_prefix_slash(p : String) -> String {
+  if p.length() > 0 && str_code_at(p, p.length() - 1) == 47 {
+    p
+  } else {
+    p + "/"
+  }
+}
+
+///|
+fn drv_cstub_has_dotdot_any_sep(s : String) -> Bool {
+  let n = s.length()
+  let mut start = 0
+  let mut i = 0
+  while i <= n {
+    if i == n || str_code_at(s, i) == 47 || str_code_at(s, i) == 92 {
+      if i - start == 2 && str_code_at(s, start) == 46 && str_code_at(s, start + 1) == 46 {
+        return true
+      }
+      start = i + 1
+    }
+    i = i + 1
+  }
+  false
+}
+
+///|
+fn drv_cstub_rel_is_safe(rel : String) -> Bool {
+  if rel.length() == 0 {
+    return false
+  }
+  let c0 = str_code_at(rel, 0)
+  if c0 == 47 || c0 == 92 || drv_is_drive_abs(rel) {
+    return false
+  }
+  let norm = drv_cstub_replace_backslash(rel)
+  let n = norm.length()
+  let mut start = 0
+  let mut i = 0
+  while i <= n {
+    if i == n || str_code_at(norm, i) == 47 {
+      let len = i - start
+      if len == 0 {
+        return false
+      }
+      if len == 1 && str_code_at(norm, start) == 46 {
+        return false
+      }
+      if len == 2 && str_code_at(norm, start) == 46 && str_code_at(norm, start + 1) == 46 {
+        return false
+      }
+      start = i + 1
+    }
+    i = i + 1
+  }
+  true
+}
+
+///|
+fn drv_cstub_realpath_strict(p : String) -> Option[String] {
+  let raw = p
+  let ptr = c_fs_canon_path(drv_cpath(raw))
+  if ptr_is_null(ptr) {
+    return None
+  }
+  let res = cstr_to_str(ptr)
+  ptr_free(ptr)
+  Some(drv_strip_trailing_slash(drv_cstub_norm_seps(drv_normalize_path(res))))
+}
+
+///|
+/// Fail-closed canonical containment check for existing or absent paths under
+/// `root_lex`. Walks up to the nearest existing ancestor so absent shadow
+/// candidates cannot slip past a symlinked parent directory, and treats broken
+/// symlinks (where `c_fs_canon_path` fails) as escaping.
+fn drv_cstub_within_canon_root(
+  _world : World,
+  root_lex : String,
+  abs_path : String,
+) -> Bool {
+  if root_lex.length() == 0 || drv_lstat_kind(root_lex) == 0 {
+    return false
+  }
+  let rc = match drv_cstub_realpath_strict(root_lex) {
+    Some(v) => v
+    None => return false
+  }
+  let rc_pref = drv_cstub_prefix_slash(rc)
+  let mut cur = drv_strip_trailing_slash(drv_cstub_norm_seps(abs_path))
+  let mut steps = 0
+  while cur.length() > 0 && steps < 64 {
+    if drv_lstat_kind(cur) != 0 {
+      return match drv_cstub_realpath_strict(cur) {
+        Some(cn) => drv_cstub_path_eq(cn, rc) || drv_cstub_path_has_prefix(cn, rc_pref)
+        None => false
+      }
+    }
+    let next = drv_parent_dir(cur)
+    if next.length() == 0 || drv_cstub_path_eq(next, cur) {
+      return false
+    }
+    cur = drv_strip_trailing_slash(drv_cstub_norm_seps(next))
+    steps = steps + 1
+  }
+  false
+}
+
+///|
+fn drv_cstub_rt_dir_abs(world : World, rt_dir : String) -> String {
+  drv_strip_trailing_slash(drv_cstub_norm_seps(drv_cstub_abs_lexical_path(world, rt_dir)))
+}
+
+///|
+fn drv_cstub_rt_mappable(world : World, map_root : String, rt_dir : String) -> Bool {
+  if map_root == "" || rt_dir.length() == 0 {
+    return false
+  }
+  let lex = drv_cstub_rt_dir_abs(world, rt_dir)
+  if lex.length() == 0 || drv_cstub_has_dotdot_any_sep(lex) {
+    return false
+  }
+  fs_exists(world, drv_join_path(lex, "pion_rt.h"))
+}
+
+///|
+/// Matches `pn` against `root_lex` (lexically, or against its canonical path
+/// when e.g. macOS `/var` -> `/private/var` differs). Returns
+/// `(matched, mapped_or_orig, unsafe_escape)`: `unsafe_escape` is true when
+/// `pn` falls under the root yet contains `..`, an unsafe relative path, or
+/// escapes the root canonically through a symlink (or broken symlink).
+fn drv_cstub_try_match_root(
+  world : World,
+  pn : String,
+  root_lex : String,
+  token : String,
+) -> (Bool, String, Bool) {
+  if root_lex.length() == 0 {
+    return (false, pn, false)
+  }
+  let r_lex = drv_strip_trailing_slash(drv_cstub_norm_seps(root_lex))
+  let r_lex_pref = drv_cstub_prefix_slash(r_lex)
+  let lex_exact = drv_cstub_path_eq(pn, r_lex)
+  let lex_under = !lex_exact && drv_cstub_path_has_prefix(pn, r_lex_pref)
+  let r_canon_opt = drv_cstub_realpath_strict(r_lex)
+  let r_canon = match r_canon_opt {
+    Some(v) => v
+    None => ""
+  }
+  let mut matched_exact = lex_exact
+  let mut matched_under = lex_under
+  let mut base_pref = r_lex_pref
+  if !lex_exact && !lex_under {
+    if r_canon.length() == 0 {
+      return (false, pn, false)
+    }
+    let r_canon_pref = drv_cstub_prefix_slash(r_canon)
+    if drv_cstub_path_eq(pn, r_canon) {
+      matched_exact = true
+    } else if drv_cstub_path_has_prefix(pn, r_canon_pref) {
+      matched_under = true
+      base_pref = r_canon_pref
+    } else {
+      return (false, pn, false)
+    }
+  }
+  if drv_cstub_has_dotdot_any_sep(r_lex) || r_canon.length() == 0 {
+    return (true, pn, true)
+  }
+  if drv_cstub_has_dotdot_any_sep(pn) {
+    return (true, pn, true)
+  }
+  let rel = if matched_exact {
+    ""
+  } else {
+    slice_str(pn, base_pref.length(), pn.length())
+  }
+  if matched_under && !drv_cstub_rel_is_safe(rel) {
+    return (true, pn, true)
+  }
+  if !drv_cstub_within_canon_root(world, r_lex, pn) {
+    return (true, pn, true)
+  }
+  if rel.length() == 0 {
+    (true, token, false)
+  } else {
+    (true, token + "/" + rel, false)
+  }
+}
+
+///|
+/// Relativizes `p` against `map_root` (`./...`) or a mappable `rt_inc_dirs[i]`
+/// containing `pion_rt.h` (`__pion_rt_<i>__/...`). External/system paths stay
+/// absolute with `unsafe = false`. Paths under `map_root`/`rt_inc_dirs[i]` that
+/// contain `..` or escape via symlink return `(pn, true)` so the manifest is
+/// kept non-relocatable (`scope:<src_path>`).
+fn drv_cstub_key_path_checked(
+  world : World,
+  map_root : String,
+  rt_inc_dirs : Array[String],
+  p : String,
+) -> (String, Bool) {
+  let pn = drv_cstub_norm_seps(p)
+  if map_root == "" || pn.length() == 0 {
+    return (pn, false)
+  }
+  let (m_pkg, pkg_out, pkg_bad) = drv_cstub_try_match_root(world, pn, map_root, ".")
+  if m_pkg {
+    return (pkg_out, pkg_bad)
+  }
+  let mut ri = 0
+  while ri < rt_inc_dirs.length() {
+    if drv_cstub_rt_mappable(world, map_root, rt_inc_dirs[ri]) {
+      let rt_abs = drv_cstub_rt_dir_abs(world, rt_inc_dirs[ri])
+      let tok = "__pion_rt_" + ri.to_string() + "__"
+      let (m_rt, rt_out, rt_bad) = drv_cstub_try_match_root(world, pn, rt_abs, tok)
+      if m_rt {
+        return (rt_out, rt_bad)
+      }
+    }
+    ri = ri + 1
+  }
+  (pn, false)
+}
+
+///|
+fn drv_cstub_key_rt_inc_dirs_joined(
+  world : World,
+  map_root : String,
+  key_src : String,
+  rt_inc_dirs : Array[String],
+) -> String {
+  if map_root == "" || !drv_starts_with(key_src, "./") {
+    return drv_join_char(rt_inc_dirs, "\n")
+  }
+  let out : Array[String] = []
+  let mut ri = 0
+  while ri < rt_inc_dirs.length() {
+    if drv_cstub_rt_mappable(world, map_root, rt_inc_dirs[ri]) {
+      let rt_abs = drv_cstub_rt_dir_abs(world, rt_inc_dirs[ri])
+      let (m_pkg, pkg_out, pkg_bad) = drv_cstub_try_match_root(world, rt_abs, map_root, ".")
+      if m_pkg {
+        if !pkg_bad {
+          out.push(pkg_out)
+        } else {
+          out.push(rt_inc_dirs[ri])
+        }
+      } else {
+        out.push("__pion_rt_" + ri.to_string() + "__")
+      }
+    } else {
+      out.push(rt_inc_dirs[ri])
+    }
+    ri = ri + 1
+  }
+  drv_join_char(out, "\n")
+}
+
+///|
+fn drv_cstub_key_cc_flags(
+  world : World,
+  map_root : String,
+  key_src : String,
+  rt_inc_dirs : Array[String],
+  eff_cc_flags : Array[String],
+) -> Array[String] {
+  if map_root == "" || !drv_starts_with(key_src, "./") {
+    return eff_cc_flags
+  }
+  let map_dir = fn(d : String) -> String {
+    let (mapped, bad) = drv_cstub_key_path_checked(world, map_root, rt_inc_dirs, d)
+    if bad { d } else { mapped }
+  }
+  let out : Array[String] = []
+  let mut i = 0
+  while i < eff_cc_flags.length() {
+    let fl = eff_cc_flags[i]
+    if (fl == "-iquote" || fl == "-I" || fl == "/I" || fl == "-isystem") &&
+      i + 1 < eff_cc_flags.length() {
+      out.push(fl)
+      out.push(map_dir(eff_cc_flags[i + 1]))
+      i = i + 2
+      continue
+    }
+    if drv_starts_with(fl, "-iquote") && fl.length() > 7 {
+      out.push("-iquote" + map_dir(slice_str(fl, 7, fl.length())))
+    } else if drv_starts_with(fl, "-I") && fl.length() > 2 {
+      out.push("-I" + map_dir(slice_str(fl, 2, fl.length())))
+    } else if drv_starts_with(fl, "/I") && fl.length() > 2 {
+      out.push("/I" + map_dir(slice_str(fl, 2, fl.length())))
+    } else if drv_starts_with(fl, "-isystem") && fl.length() > 8 {
+      out.push("-isystem" + map_dir(slice_str(fl, 8, fl.length())))
+    } else {
+      out.push(fl)
+    }
+    i = i + 1
+  }
+  out
+}
+
+///|
+fn drv_cstub_append_rt_prefix_maps_and_incs(
+  world : World,
+  argv : Array[String],
+  compiler : String,
+  map_root : String,
+  rt_inc_dirs : Array[String],
+) -> Unit {
+  let prefix = if drv_is_clang_cl_driver(drv_cc_exe(world, compiler)) { "/clang:" } else { "" }
+  if map_root != "" {
+    argv.push(prefix + "-ffile-prefix-map=" + map_root + "=.")
+    let mr = drv_strip_trailing_slash(drv_cstub_norm_seps(map_root))
+    let mut ri = 0
+    while ri < rt_inc_dirs.length() {
+      if drv_cstub_rt_mappable(world, map_root, rt_inc_dirs[ri]) {
+        let rt_abs = drv_cstub_rt_dir_abs(world, rt_inc_dirs[ri])
+        let lex_under_mr = drv_cstub_path_eq(rt_abs, mr) ||
+          drv_cstub_path_has_prefix(rt_abs, drv_cstub_prefix_slash(mr))
+        if !lex_under_mr {
+          let (m_pkg, pkg_out, pkg_bad) = drv_cstub_try_match_root(world, rt_abs, map_root, ".")
+          let target = if m_pkg && !pkg_bad {
+            pkg_out
+          } else {
+            "__pion_rt_" + ri.to_string() + "__"
+          }
+          argv.push(prefix + "-ffile-prefix-map=" + rt_abs + "=" + target)
+        }
+      }
+      ri = ri + 1
+    }
+  }
+  let mut ri = 0
+  while ri < rt_inc_dirs.length() {
+    if drv_cstub_rt_mappable(world, map_root, rt_inc_dirs[ri]) {
+      argv.push("-I" + drv_cstub_rt_dir_abs(world, rt_inc_dirs[ri]))
+    } else {
+      argv.push("-I" + rt_inc_dirs[ri])
+    }
+    ri = ri + 1
+  }
+}
+
+///|
+/// Expands a single entry from a `scope:reloc` `v5` dependency manifest into
+/// an absolute path in the current worktree. Rejects `..` segments (across both
+/// `/` and `\`), invalid/unmappable `__pion_rt_<i>__` indices, non-absolute
+/// external tokens, and symlink escapes out of `map_root`/`rt_inc_dirs[i]`.
+fn drv_cstub_expand_dep_path(
+  world : World,
+  map_root : String,
+  rt_inc_dirs : Array[String],
+  raw : String,
+) -> Option[String] {
+  if raw.length() == 0 {
+    return None
+  }
+  let mr = if map_root != "" {
+    drv_strip_trailing_slash(drv_cstub_norm_seps(map_root))
+  } else {
+    ""
+  }
+  if raw == "." {
+    if mr == "" || drv_cstub_has_dotdot_any_sep(mr) || !drv_cstub_within_canon_root(world, mr, mr) {
+      return None
+    }
+    return Some(mr)
+  }
+  if drv_starts_with(raw, "./") || drv_starts_with(raw, ".\\") {
+    if mr == "" || drv_cstub_has_dotdot_any_sep(mr) {
+      return None
+    }
+    let ln = drv_cstub_replace_backslash(raw)
+    let rel = slice_str(ln, 2, ln.length())
+    if !drv_cstub_rel_is_safe(rel) {
+      return None
+    }
+    let abs = mr + "/" + rel
+    if !drv_cstub_within_canon_root(world, mr, abs) {
+      return None
+    }
+    return Some(abs)
+  }
+  if drv_starts_with(raw, "__pion_rt_") {
+    let ln = drv_cstub_replace_backslash(raw)
+    let end = drv_find_substr(ln, "__", 10)
+    if end <= 10 {
+      return None
+    }
+    let idx = drv_cstub_parse_nonneg_int(slice_str(ln, 10, end))
+    if idx < 0 || idx >= rt_inc_dirs.length() {
+      return None
+    }
+    if !drv_cstub_rt_mappable(world, map_root, rt_inc_dirs[idx]) {
+      return None
+    }
+    let rt_abs = drv_cstub_rt_dir_abs(world, rt_inc_dirs[idx])
+    let after = slice_str(ln, end + 2, ln.length())
+    if after.length() == 0 {
+      if !drv_cstub_within_canon_root(world, rt_abs, rt_abs) {
+        return None
+      }
+      return Some(rt_abs)
+    }
+    if !drv_starts_with(after, "/") {
+      return None
+    }
+    let rel = slice_str(after, 1, after.length())
+    if !drv_cstub_rel_is_safe(rel) {
+      return None
+    }
+    let abs = rt_abs + "/" + rel
+    if !drv_cstub_within_canon_root(world, rt_abs, abs) {
+      return None
+    }
+    return Some(abs)
+  }
+  let ln = drv_cstub_norm_seps(raw)
+  if !drv_starts_with(ln, "/") && !drv_is_drive_abs(ln) {
+    return None
+  }
+  if mr != "" && (drv_cstub_path_eq(ln, mr) || drv_cstub_path_has_prefix(ln, drv_cstub_prefix_slash(mr))) {
+    if drv_cstub_has_dotdot_any_sep(raw) || !drv_cstub_within_canon_root(world, mr, ln) {
+      return None
+    }
+  }
+  let mut ri = 0
+  while ri < rt_inc_dirs.length() {
+    if drv_cstub_rt_mappable(world, map_root, rt_inc_dirs[ri]) {
+      let rt_abs = drv_cstub_rt_dir_abs(world, rt_inc_dirs[ri])
+      if drv_cstub_path_eq(ln, rt_abs) || drv_cstub_path_has_prefix(ln, drv_cstub_prefix_slash(rt_abs)) {
+        if drv_cstub_has_dotdot_any_sep(raw) || !drv_cstub_within_canon_root(world, rt_abs, ln) {
+          return None
+        }
+      }
+    }
+    ri = ri + 1
+  }
+  Some(ln)
+}
+
+///|
+fn drv_cstub_sort_pairs_by_key(keys : Array[String], vals : Array[String]) -> Unit {
+  let n = keys.length()
+  let mut i = 1
+  while i < n {
+    let kk = keys[i]
+    let kv = vals[i]
+    let mut j = i - 1
+    while j >= 0 && keys[j] > kk {
+      keys[j + 1] = keys[j]
+      vals[j + 1] = vals[j]
+      j = j - 1
+    }
+    keys[j + 1] = kk
+    vals[j + 1] = kv
+    i = i + 1
+  }
+}
+
+///|
 fn drv_cstub_rt_inc_dirs(
   world : World,
   rt_lib : String,
@@ -836,16 +1328,23 @@ fn drv_cstub_path_map(
 /// Only the generated map is relocatable. Keep absolute keys for external
 /// sources, symlinks escaping the package and debug-only prefix mapping.
 fn drv_cstub_key_src(world : World, root : String, src : String, norm : String) -> String {
-  if root != "" && drv_cstub_path_has_prefix(norm, drv_cstub_canon_path(world, root) + "/") {
-    "." + slice_str(src, root.length(), src.length())
-  } else {
-    norm
+  if root != "" {
+    let (matched, mapped, bad) = drv_cstub_try_match_root(
+      world,
+      drv_cstub_norm_seps(src),
+      root,
+      ".",
+    )
+    if matched && !bad && drv_starts_with(mapped, "./") {
+      return mapped
+    }
   }
+  norm
 }
 
 ///|
-/// Dependency manifests contain absolute header and shadow paths. A relocated
-/// checkout must discover its own dependencies before sharing an object.
+/// Relocatable `v5` manifests key off `key_src` (`./...`) so distinct checkouts
+/// share one manifest; non-relocatable cases keep `norm_src` (absolute path).
 fn drv_cstub_dep_key(base : String, src : String) -> String {
   "cstub_dep_" + sha256_hex(base + "|" + src)
 }
@@ -877,20 +1376,21 @@ fn drv_cstub_base_key(
 
 ///|
 fn drv_cstub_final_key(base_key : String, hdrs_fp : String) -> String {
-  sha256_hex("cstub-v5-obj|" + base_key + "|" + hdrs_fp)
+  sha256_hex("cstub-v6-obj|" + base_key + "|" + hdrs_fp)
 }
 
 ///|
 fn drv_cstub_hash_dep_headers(
   world : World,
-  hdrs : Array[String],
-  sys_dirs : Array[String],
+  key_hdrs : Array[String],
+  abs_hdrs : Array[String],
+  key_sys_dirs : Array[String],
   file_hash_memo : Map[String, String],
 ) -> Option[String] {
   let sb = StringBuilder()
   let mut i = 0
-  while i < hdrs.length() {
-    let p = hdrs[i]
+  while i < abs_hdrs.length() {
+    let p = abs_hdrs[i]
     if p.length() == 0 || fs_is_dir(world, p) {
       return None
     }
@@ -898,16 +1398,16 @@ fn drv_cstub_hash_dep_headers(
       Some(v) => v
       None => return None
     }
-    sb.write_string(p)
+    sb.write_string(key_hdrs[i])
     sb.write_string(":")
     sb.write_string(h)
     sb.write_string("\n")
     i = i + 1
   }
   i = 0
-  while i < sys_dirs.length() {
+  while i < key_sys_dirs.length() {
     sb.write_string("sysdir:")
-    sb.write_string(sys_dirs[i])
+    sb.write_string(key_sys_dirs[i])
     sb.write_string("\n")
     i = i + 1
   }
@@ -920,13 +1420,14 @@ fn drv_cstub_hash_dep_headers(
 /// paired with a newly compiled `.o`).
 fn drv_cstub_hash_dep_headers_uncached(
   world : World,
-  hdrs : Array[String],
-  sys_dirs : Array[String],
+  key_hdrs : Array[String],
+  abs_hdrs : Array[String],
+  key_sys_dirs : Array[String],
 ) -> Option[String] {
   let sb = StringBuilder()
   let mut i = 0
-  while i < hdrs.length() {
-    let p = hdrs[i]
+  while i < abs_hdrs.length() {
+    let p = abs_hdrs[i]
     if p.length() == 0 || fs_is_dir(world, p) {
       return None
     }
@@ -934,16 +1435,16 @@ fn drv_cstub_hash_dep_headers_uncached(
       Some(v) => v
       None => return None
     }
-    sb.write_string(p)
+    sb.write_string(key_hdrs[i])
     sb.write_string(":")
     sb.write_string(h)
     sb.write_string("\n")
     i = i + 1
   }
   i = 0
-  while i < sys_dirs.length() {
+  while i < key_sys_dirs.length() {
     sb.write_string("sysdir:")
-    sb.write_string(sys_dirs[i])
+    sb.write_string(key_sys_dirs[i])
     sb.write_string("\n")
     i = i + 1
   }
@@ -1503,13 +2004,17 @@ fn drv_cstub_parse_nonneg_int(s : String) -> Int {
 }
 
 ///|
-/// Reads a `v4` `.deps` manifest (`v4\n<n>\n<hdrs...>\nsysdirs:<k>\n<sysdirs...>\nabsent:<m>\n<absent...>\nsha256:<hex>\n`),
-/// strictly validating format version, all section counts, trailing newline,
-/// and whole-body SHA-256 integrity digest. Rejects any `v1`/`v2`/`v3`/truncated/tampered file.
+/// Reads a `v5` `.deps` manifest (`v5\nscope:<reloc|abs_src>\n<n>\n<hdrs...>\nsysdirs:<k>\n<sysdirs...>\nabsent:<m>\n<absent...>\nsha256:<hex>\n`),
+/// strictly validating format version, scope, all section counts, trailing
+/// newline, path safety/containment for `scope:reloc`, and whole-body SHA-256
+/// integrity digest. Rejects any `v1`-`v4`, truncated, escaped, or tampered file.
 fn drv_cstub_read_dep_manifest(
   world : World,
   dep_manifest_path : String,
-) -> Option[(Array[String], Array[String], Array[String])] {
+  src_path : String,
+  map_root : String,
+  rt_inc_dirs : Array[String],
+) -> Option[(Array[String], Array[String], Array[String], Array[String], Array[String])] {
   match drv_lstat_regular_size(world, dep_manifest_path) {
     Some(_) => ()
     None => return None
@@ -1522,88 +2027,130 @@ fn drv_cstub_read_dep_manifest(
     return None
   }
   let lines = drv_split_lines(txt)
-  if lines.length() < 5 || lines[0] != "v4" {
+  if lines.length() < 6 || lines[0] != "v5" || !drv_starts_with(lines[1], "scope:") {
     return None
   }
-  let hcount = drv_cstub_parse_nonneg_int(lines[1])
-  if hcount < 0 || lines.length() < hcount + 5 {
+  let manifest_scope = slice_str(lines[1], 6, lines[1].length())
+  let is_reloc = manifest_scope == "reloc"
+  if is_reloc {
+    if map_root == "" {
+      return None
+    }
+  } else if !drv_cstub_path_eq(manifest_scope, src_path) {
     return None
   }
-  let sdir_hdr = lines[hcount + 2]
+  let hcount = drv_cstub_parse_nonneg_int(lines[2])
+  if hcount < 0 || lines.length() < hcount + 6 {
+    return None
+  }
+  let sdir_hdr = lines[hcount + 3]
   if !drv_starts_with(sdir_hdr, "sysdirs:") {
     return None
   }
   let scount = drv_cstub_parse_nonneg_int(slice_str(sdir_hdr, 8, sdir_hdr.length()))
-  if scount < 0 || lines.length() < hcount + scount + 5 {
+  if scount < 0 || lines.length() < hcount + scount + 6 {
     return None
   }
-  let abs_hdr = lines[hcount + scount + 3]
+  let abs_hdr = lines[hcount + scount + 4]
   if !drv_starts_with(abs_hdr, "absent:") {
     return None
   }
   let acount = drv_cstub_parse_nonneg_int(slice_str(abs_hdr, 7, abs_hdr.length()))
-  if acount < 0 || lines.length() != hcount + scount + acount + 5 {
+  if acount < 0 || lines.length() != hcount + scount + acount + 6 {
     return None
   }
   let body_sb = StringBuilder()
-  body_sb.write_string("v4\n")
+  body_sb.write_string("v5\n")
   body_sb.write_string(lines[1])
   body_sb.write_string("\n")
-  let hdrs : Array[String] = []
+  body_sb.write_string(lines[2])
+  body_sb.write_string("\n")
+  let key_hdrs : Array[String] = []
+  let abs_hdrs : Array[String] = []
   let mut i = 0
   while i < hcount {
-    let l = lines[i + 2]
+    let l = lines[i + 3]
     if l.length() == 0 {
       return None
     }
-    hdrs.push(l)
+    let exp = if is_reloc {
+      match drv_cstub_expand_dep_path(world, map_root, rt_inc_dirs, l) {
+        Some(v) => v
+        None => return None
+      }
+    } else {
+      l
+    }
+    key_hdrs.push(l)
+    abs_hdrs.push(exp)
     body_sb.write_string(l)
     body_sb.write_string("\n")
     i = i + 1
   }
   body_sb.write_string(sdir_hdr)
   body_sb.write_string("\n")
-  let sys_dirs : Array[String] = []
+  let key_sys_dirs : Array[String] = []
+  let abs_sys_dirs : Array[String] = []
   i = 0
   while i < scount {
-    let l = lines[hcount + 3 + i]
+    let l = lines[hcount + 4 + i]
     if l.length() == 0 {
       return None
     }
-    sys_dirs.push(l)
+    let exp = if is_reloc {
+      match drv_cstub_expand_dep_path(world, map_root, rt_inc_dirs, l) {
+        Some(v) => v
+        None => return None
+      }
+    } else {
+      l
+    }
+    key_sys_dirs.push(l)
+    abs_sys_dirs.push(exp)
     body_sb.write_string(l)
     body_sb.write_string("\n")
     i = i + 1
   }
   body_sb.write_string(abs_hdr)
   body_sb.write_string("\n")
-  let absent : Array[String] = []
+  let abs_absent : Array[String] = []
   i = 0
   while i < acount {
-    let l = lines[hcount + scount + 4 + i]
+    let l = lines[hcount + scount + 5 + i]
     if l.length() == 0 {
       return None
     }
-    absent.push(l)
+    let exp = if is_reloc {
+      match drv_cstub_expand_dep_path(world, map_root, rt_inc_dirs, l) {
+        Some(v) => v
+        None => return None
+      }
+    } else {
+      l
+    }
+    abs_absent.push(exp)
     body_sb.write_string(l)
     body_sb.write_string("\n")
     i = i + 1
   }
   let expected_tail = "sha256:" + sha256_hex(body_sb.to_string())
-  if lines[hcount + scount + acount + 4] != expected_tail {
+  if lines[hcount + scount + acount + 5] != expected_tail {
     return None
   }
-  Some((hdrs, sys_dirs, absent))
+  Some((key_hdrs, abs_hdrs, key_sys_dirs, abs_sys_dirs, abs_absent))
 }
 
 ///|
 fn drv_cstub_format_dep_manifest(
+  manifest_scope : String,
   hdrs : Array[String],
   sys_dirs : Array[String],
   absent : Array[String],
 ) -> String {
   let sb = StringBuilder()
-  sb.write_string("v4\n")
+  sb.write_string("v5\nscope:")
+  sb.write_string(manifest_scope)
+  sb.write_string("\n")
   sb.write_string(hdrs.length().to_string())
   sb.write_string("\n")
   let mut i = 0
@@ -1639,20 +2186,25 @@ fn drv_cstub_try_hit(
   world : World,
   cache_dir : String,
   src_path : String,
+  key_src : String,
+  map_root : String,
+  rt_inc_dirs : Array[String],
   base_key : String,
   trace_cas : Bool,
   file_hash_memo : Map[String, String],
   absent_memo : Map[String, Bool],
   out_consumed : Array[String],
 ) -> Option[String] {
-  let dep_manifest_path = cache_dir + "/obj/" + drv_cstub_dep_key(base_key, src_path) + ".deps"
-  let (hdrs, sys_dirs, absent) = match drv_cstub_read_dep_manifest(world, dep_manifest_path) {
+  let dep_manifest_path = cache_dir + "/obj/" + drv_cstub_dep_key(base_key, key_src) + ".deps"
+  let (key_hdrs, abs_hdrs, key_sys_dirs, abs_sys_dirs, absent) = match
+    drv_cstub_read_dep_manifest(world, dep_manifest_path, src_path, map_root, rt_inc_dirs)
+  {
     Some(v) => v
     None => return None
   }
   let mut sdi = 0
-  while sdi < sys_dirs.length() {
-    let sd = sys_dirs[sdi]
+  while sdi < abs_sys_dirs.length() {
+    let sd = abs_sys_dirs[sdi]
     let mk = "sysdir:" + sd
     let dir_ok = match absent_memo.get(mk) {
       Some(v) => v
@@ -1689,7 +2241,7 @@ fn drv_cstub_try_hit(
     }
     ai = ai + 1
   }
-  let hdrs_fp = match drv_cstub_hash_dep_headers(world, hdrs, sys_dirs, file_hash_memo) {
+  let hdrs_fp = match drv_cstub_hash_dep_headers(world, key_hdrs, abs_hdrs, key_sys_dirs, file_hash_memo) {
     Some(v) => v
     None => return None
   }
@@ -1698,8 +2250,8 @@ fn drv_cstub_try_hit(
   match drv_lstat_regular_size(world, obj_path) {
     Some(_) => {
       let mut hi = 0
-      while hi < hdrs.length() {
-        out_consumed.push(hdrs[hi])
+      while hi < abs_hdrs.length() {
+        out_consumed.push(abs_hdrs[hi])
         hi = hi + 1
       }
       Some(final_key)
@@ -1735,6 +2287,9 @@ fn drv_cstub_append_dep_args(
 fn drv_cstub_parse_and_hash_deps(
   world : World,
   src_path : String,
+  key_src : String,
+  map_root : String,
+  rt_inc_dirs : Array[String],
   norm_src : String,
   obj_tmp : String,
   is_cl_exe : Bool,
@@ -1744,7 +2299,7 @@ fn drv_cstub_parse_and_hash_deps(
   search_dirs : Array[String],
   hash_sys_hdrs : Bool,
   sys_drive : String,
-) -> Result[(Array[String], Array[String], Array[String], String), String] {
+) -> Result[(String, Array[String], Array[String], Array[String], String), String] {
   match drv_lstat_regular_size(world, dep_tmp) {
     Some(_) => ()
     None => return Err("depfile_missing")
@@ -1830,14 +2385,7 @@ fn drv_cstub_parse_and_hash_deps(
   if !saw_src {
     return Err("src_missing")
   }
-  // 1. Hash all tracked headers + skipped immutable SDK dirs uncached FIRST.
-  drv_sort_strings(hdrs)
-  drv_sort_strings(sys_dirs)
-  let hdrs_fp = match drv_cstub_hash_dep_headers_uncached(world, hdrs, sys_dirs) {
-    Some(v) => v
-    None => return Err("hdr_hash")
-  }
-  // 2. Sample negative-cache shadow candidates across ALL included headers
+  // 1. Sample negative-cache shadow candidates across ALL included headers
   //    (including skipped immutable OS/SDK headers) so newly added project
   //    shadow headers (e.g. `-Iinc/stdint.h`) always trigger MISS.
   let cands = drv_cstub_shadow_candidates(all_hdrs, search_dirs)
@@ -1853,7 +2401,73 @@ fn drv_cstub_parse_and_hash_deps(
     }
     ci = ci + 1
   }
-  // 3. Run unified post-hash, post-sample racy check across src, hdrs,
+  // 2. Relativize manifest paths if src, every header, sysdir, and absent
+  //    candidate stay safely inside `map_root` / mappable `rt_inc_dirs[i]`.
+  //    Any `..` segment or symlink escape under a mapped root falls back to
+  //    `scope:<src_path>` with unmapped absolute paths (fail-closed).
+  let mut reloc = map_root != "" && drv_starts_with(key_src, "./")
+  let out_hdrs : Array[String] = []
+  let hash_abs_hdrs : Array[String] = []
+  let out_sys_dirs : Array[String] = []
+  let out_absent : Array[String] = []
+  if reloc {
+    let mut hi = 0
+    while hi < hdrs.length() {
+      let (kp, bad) = drv_cstub_key_path_checked(world, map_root, rt_inc_dirs, hdrs[hi])
+      if bad {
+        reloc = false
+        break
+      }
+      out_hdrs.push(kp)
+      hash_abs_hdrs.push(hdrs[hi])
+      hi = hi + 1
+    }
+  }
+  if reloc {
+    let mut si = 0
+    while si < sys_dirs.length() {
+      let (kp, bad) = drv_cstub_key_path_checked(world, map_root, rt_inc_dirs, sys_dirs[si])
+      if bad {
+        reloc = false
+        break
+      }
+      out_sys_dirs.push(kp)
+      si = si + 1
+    }
+  }
+  if reloc {
+    let mut ai = 0
+    while ai < absent.length() {
+      let (kp, bad) = drv_cstub_key_path_checked(world, map_root, rt_inc_dirs, absent[ai])
+      if bad {
+        reloc = false
+        break
+      }
+      out_absent.push(kp)
+      ai = ai + 1
+    }
+  }
+  let manifest_scope = if reloc {
+    drv_cstub_sort_pairs_by_key(out_hdrs, hash_abs_hdrs)
+    drv_sort_strings(out_sys_dirs)
+    drv_sort_strings(out_absent)
+    "reloc"
+  } else {
+    drv_sort_strings(hdrs)
+    drv_sort_strings(sys_dirs)
+    drv_sort_strings(absent)
+    src_path
+  }
+  let key_hdrs_final = if reloc { out_hdrs } else { hdrs }
+  let abs_hdrs_final = if reloc { hash_abs_hdrs } else { hdrs }
+  let key_sdirs_final = if reloc { out_sys_dirs } else { sys_dirs }
+  let key_absent_final = if reloc { out_absent } else { absent }
+  // 3. Hash all tracked headers + skipped immutable SDK dirs uncached.
+  let hdrs_fp = match drv_cstub_hash_dep_headers_uncached(world, key_hdrs_final, abs_hdrs_final, key_sdirs_final) {
+    Some(v) => v
+    None => return Err("hdr_hash")
+  }
+  // 4. Run unified post-hash, post-sample racy check across src, hdrs,
   //    search_dirs, and existing shadow candidates (deduped via checked_paths).
   let checked_paths : Map[String, Bool] = Map([])
   if drv_cstub_racy_file(world, src_path, pre_hash_ms, pre_snap, checked_paths) {
@@ -1892,7 +2506,7 @@ fn drv_cstub_parse_and_hash_deps(
     }
     i = i + 1
   }
-  Ok((hdrs, sys_dirs, absent, hdrs_fp))
+  Ok((manifest_scope, key_hdrs_final, key_sdirs_final, key_absent_final, hdrs_fp))
 }
 
 ///|
@@ -1954,6 +2568,9 @@ fn drv_cstub_publish_one(
   cache_dir : String,
   stage_dir : String,
   src_path : String,
+  key_src : String,
+  map_root : String,
+  rt_inc_dirs : Array[String],
   norm_src : String,
   src_hash : String,
   base_key : String,
@@ -2016,10 +2633,13 @@ fn drv_cstub_publish_one(
     }
     return Ok((local_key, obj_tmp, true))
   }
-  let (hdrs, sys_dirs, absent, hdrs_fp) = match
+  let (manifest_scope, hdrs, sys_dirs, absent, hdrs_fp) = match
     drv_cstub_parse_and_hash_deps(
       world,
       src_path,
+      key_src,
+      map_root,
+      rt_inc_dirs,
       norm_src,
       obj_tmp,
       is_cl_exe,
@@ -2064,7 +2684,7 @@ fn drv_cstub_publish_one(
     )
   }
   let obj_cas_key = "cstub_" + final_key
-  let dep_cas_key = drv_cstub_dep_key(base_key, src_path)
+  let dep_cas_key = drv_cstub_dep_key(base_key, key_src)
   let dst_p = cache_dir + "/obj/cstub_" + final_key + ".o"
   if drv_lstat_kind(dst_p) == 2 {
     return Err("failed to publish c_source object " + dst_p)
@@ -2081,7 +2701,7 @@ fn drv_cstub_publish_one(
   out_new_sizes.push(pub_sz)
   let dep_manifest_path = cache_dir + "/obj/" + dep_cas_key + ".deps"
   let manifest_tmp = stage_dir + "/manifest_" + base_key + ".deps"
-  match fs_write(world, manifest_tmp, drv_cstub_format_dep_manifest(hdrs, sys_dirs, absent)) {
+  match fs_write(world, manifest_tmp, drv_cstub_format_dep_manifest(manifest_scope, hdrs, sys_dirs, absent)) {
     Ok(_) =>
       if drv_cas_publish_file_pinned(
         world,
@@ -2178,6 +2798,8 @@ struct DrvWsCstubMiss {
   src_size : Int64
   compiler : String
   src_path : String
+  compile_key_src : String
+  map_root : String
   compile_norm_src : String
   compile_src_hash : String
   compile_base_key : String
@@ -2205,6 +2827,7 @@ struct DrvWsCstubPlan {
   any_cxx : Bool
   hash_sys_hdrs : Bool
   sys_drive : String
+  rt_inc_dirs : Array[String]
 }
 
 ///|
@@ -2394,7 +3017,6 @@ fn drv_plan_ws_c_sources(
 ) -> Result[DrvWsCstubPlan, String] {
   let os = drv_target_os(qbe_target)
   let rt_inc_dirs = drv_cstub_rt_inc_dirs(world, rt_lib, cache_dir)
-  let rt_inc_dirs_joined = drv_join_char(rt_inc_dirs, "\n")
   let cc_bin = drv_resolve_cc_driver(world, qbe_target, false)
   let cxx_bin = drv_resolve_cc_driver(world, qbe_target, true)
   let base_target_flags = drv_target_cc_flags(world, qbe_target, sysroot)
@@ -2519,27 +3141,30 @@ fn drv_plan_ws_c_sources(
         eff_cc_flags,
         rt_inc_dirs,
       )
+      let key_src = drv_cstub_key_src(world, map_root, src_path, norm_src)
+      let key_eff_cc_flags = drv_cstub_key_cc_flags(world, map_root, key_src, rt_inc_dirs, eff_cc_flags)
+      let key_rt_inc_dirs_joined = drv_cstub_key_rt_inc_dirs_joined(world, map_root, key_src, rt_inc_dirs)
       let base_key = drv_cstub_base_key(
         qbe_target,
         node.name,
         drv_cc_identity(world, qbe_target, compiler, is_cxx),
         cc_ver_fp,
         sys_env_fp,
-        eff_cc_flags,
-        rt_inc_dirs_joined,
-        drv_cstub_key_src(world, map_root, src_path, norm_src),
+        key_eff_cc_flags,
+        key_rt_inc_dirs_joined,
+        key_src,
         src_hash,
       )
       let mut hit_final_key = ""
       let no_track : Array[String] = []
-      match drv_cstub_try_hit(world, cache_dir, src_path, base_key, trace_cas, file_hash_memo, absent_memo, no_track) {
+      match drv_cstub_try_hit(world, cache_dir, src_path, key_src, map_root, rt_inc_dirs, base_key, trace_cas, file_hash_memo, absent_memo, no_track) {
         Some(fk) => {
           let obj_path = cache_dir + "/obj/cstub_" + fk + ".o"
           if drv_cas_pin_and_verify(
             world,
             cache_dir,
             pin,
-            ["cstub_" + fk, drv_cstub_dep_key(base_key, src_path)],
+            ["cstub_" + fk, drv_cstub_dep_key(base_key, key_src)],
             [obj_path],
           ) {
             hit_final_key = fk
@@ -2575,15 +3200,7 @@ fn drv_plan_ws_c_sources(
           argv.push(eff_cc_flags[fi])
           fi = fi + 1
         }
-        if map_root != "" {
-          let prefix = if drv_is_clang_cl_driver(drv_cc_exe(world, compiler)) { "/clang:" } else { "" }
-          argv.push(prefix + "-ffile-prefix-map=" + map_root + "=.")
-        }
-        let mut ri = 0
-        while ri < rt_inc_dirs.length() {
-          argv.push("-I" + rt_inc_dirs[ri])
-          ri = ri + 1
-        }
+        drv_cstub_append_rt_prefix_maps_and_incs(world, argv, compiler, map_root, rt_inc_dirs)
         argv.push("-c")
         argv.push(src_path)
         let argv_head = argv.copy()
@@ -2599,15 +3216,18 @@ fn drv_plan_ws_c_sources(
           }
         }
         let compile_norm_src = drv_cstub_canon_path(world, src_path)
+        let compile_key_src = drv_cstub_key_src(world, map_root, src_path, compile_norm_src)
+        let compile_key_cc_flags = drv_cstub_key_cc_flags(world, map_root, compile_key_src, rt_inc_dirs, eff_cc_flags)
+        let compile_key_rt_joined = drv_cstub_key_rt_inc_dirs_joined(world, map_root, compile_key_src, rt_inc_dirs)
         let compile_base_key = drv_cstub_base_key(
           qbe_target,
           node.name,
           drv_cc_identity(world, qbe_target, compiler, is_cxx),
           cc_ver_fp,
           sys_env_fp,
-          eff_cc_flags,
-          rt_inc_dirs_joined,
-          drv_cstub_key_src(world, map_root, src_path, compile_norm_src),
+          compile_key_cc_flags,
+          compile_key_rt_joined,
+          compile_key_src,
           compile_src_hash,
         )
         let sz = fs_size(world, src_path)
@@ -2620,6 +3240,8 @@ fn drv_plan_ws_c_sources(
           src_size: if sz > 0L { sz } else { 1L },
           compiler: compiler,
           src_path: src_path,
+          compile_key_src: compile_key_src,
+          map_root: map_root,
           compile_norm_src: compile_norm_src,
           compile_src_hash: compile_src_hash,
           compile_base_key: compile_base_key,
@@ -2645,6 +3267,7 @@ fn drv_plan_ws_c_sources(
     any_cxx: any_cxx,
     hash_sys_hdrs: hash_sys_hdrs,
     sys_drive: sys_drive,
+    rt_inc_dirs: rt_inc_dirs,
   })
 }
 
@@ -2898,6 +3521,9 @@ fn drv_finish_ws_c_sources(
       cache_dir,
       stage_dir,
       m.src_path,
+      m.compile_key_src,
+      m.map_root,
+      plan.rt_inc_dirs,
       m.compile_norm_src,
       m.compile_src_hash,
       m.compile_base_key,
@@ -3233,6 +3859,8 @@ fn drv_ws_cstub_restage(world : World, plan : DrvWsCstubPlan, cache_dir : String
       src_size: m.src_size,
       compiler: m.compiler,
       src_path: m.src_path,
+      compile_key_src: m.compile_key_src,
+      map_root: m.map_root,
       compile_norm_src: m.compile_norm_src,
       compile_src_hash: m.compile_src_hash,
       compile_base_key: m.compile_base_key,
@@ -3255,6 +3883,7 @@ fn drv_ws_cstub_restage(world : World, plan : DrvWsCstubPlan, cache_dir : String
     any_cxx: plan.any_cxx,
     hash_sys_hdrs: plan.hash_sys_hdrs,
     sys_drive: plan.sys_drive,
+    rt_inc_dirs: plan.rt_inc_dirs,
   })
 }
 
