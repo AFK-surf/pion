@@ -17,9 +17,20 @@ fn drv_prov_std_root(world : World, builtin : String) -> String {
   })
 }
 
+struct DrvProvNode {
+  declared_name : String
+  source_id : String
+  dir : String
+}
+
+struct DrvProvResult {
+  idx : Int
+  res : Result[ProvPackage, String]
+}
+
 fn drv_prov_source(
   world : World,
-  node : PkgNodeInput,
+  node : DrvProvNode,
   root : String,
   builtin_std : String,
   compiler_rev : String,
@@ -204,14 +215,14 @@ fn drv_prov_finish_tree(sb : StringBuilder, embeds : Map[String, String]) -> Res
       None => return Err("missing provenance embed")
     }
   }
-  Ok(cas_sha256_hex(sb.to_string()))
+  Ok(drv_sha256_str(sb.to_string()))
 }
 
 ///| Pass active production nodes only. Even an unversioned or overridden
 ///| std package gets its own content digest.
 fn drv_prov_package(
   world : World,
-  node : PkgNodeInput,
+  node : DrvProvNode,
   root : String,
   builtin_std : String,
   compiler_rev : String,
@@ -249,7 +260,7 @@ fn drv_prov_no_flag(arg : String) -> Bool {
 ///| Never hide this salt in the fallback input key. Wasm caches the bare
 ///| module and appends on every delivery, including both warm return paths.
 fn drv_prov_bin_key(key : String, text : Option[String], sign_id : String) -> String {
-  cas_sha256_hex(cas_pack_str_list([key, prov_bin_salt(text, sign_id)]))
+  drv_sha256_str(cas_pack_str_list([key, prov_bin_salt(text, sign_id)]))
 }
 
 ///| Full argv, including argv[0]. Both commands accept an option terminator.
@@ -338,6 +349,7 @@ fn drv_prov_inputs(
   wasm_names~ : Bool = false,
   wasm_opt~ : String = "disabled",
   no_direct~ : Bool = false,
+  jobs~ : Int = 1,
 ) -> Result[Option[DrvProv], String] {
   if DRV_NO_PROVENANCE.load() != 0 || drv_env_str(world, "PION_NO_PROVENANCE") == "1" { return Ok(None) }
   if loaded is None && nodes.length() == 0 { return Err("no production package") }
@@ -351,16 +363,70 @@ fn drv_prov_inputs(
   if loaded is Some(src) {
     packages.push(drv_prov_loose(world, src, targets)?)
   } else {
+    let n = nodes.length()
     let builtin = drv_builtin_std_root(world)
     // Different external paths may project to the same public source and
     // tree. Emit that identity once. Layer 1 still includes both object sets.
     let seen : Map[String, Bool] = Map([])
-    for i in 0..<nodes.length() {
-      let p = drv_prov_package(world, nodes[i], root, builtin, rev, i == nodes.length() - 1)?
-      let id = prov_identity(p)
-      if p.role == "dep" && p.source.kind == "local" && seen.contains(id) { continue }
-      seen.set(id, true)
-      packages.push(p)
+    let items : Array[DrvProvNode] = []
+    for i in 0..<n {
+      items.push(DrvProvNode::{
+        declared_name: nodes[i].declared_name,
+        source_id: nodes[i].source_id,
+        dir: nodes[i].dir,
+      })
+    }
+    if jobs > 1 && n >= 4 {
+      let results : Array[Option[Result[ProvPackage, String]]] = []
+      for _ in 0..<n { results.push(None) }
+      let items_imm = items.to_imm()
+      let workers = if jobs < n { jobs } else { n }
+      let next = AtomicInt::new(0)
+      let ch : Channel[DrvProvResult] = Channel::new(n + 1)
+      let last = n - 1
+      scope(world, fn(s : Scope) -> Unit {
+        let mut wi = 0
+        while wi < workers {
+          spawn(s, fn() -> Unit {
+            while true {
+              let idx = next.fetch_add(1)
+              if idx >= n { break }
+              let res = drv_prov_package(world, items_imm[idx], root, builtin, rev, idx == last)
+              let _ = ch.send(DrvProvResult::{ idx, res })
+            }
+          })
+          wi = wi + 1
+        }
+      })
+      ch.close()
+      while true {
+        match ch.recv() {
+          Some(item) =>
+            if item.idx >= 0 && item.idx < n {
+              results[item.idx] = Some(item.res)
+            }
+          None => break
+        }
+      }
+      for i in 0..<n {
+        let p = match results[i] {
+          Some(Ok(v)) => v
+          Some(Err(e)) => return Err(e)
+          None => return Err("missing provenance package result")
+        }
+        let id = prov_identity(p)
+        if p.role == "dep" && p.source.kind == "local" && seen.contains(id) { continue }
+        seen.set(id, true)
+        packages.push(p)
+      }
+    } else {
+      for i in 0..<n {
+        let p = drv_prov_package(world, items[i], root, builtin, rev, i == n - 1)?
+        let id = prov_identity(p)
+        if p.role == "dep" && p.source.kind == "local" && seen.contains(id) { continue }
+        seen.set(id, true)
+        packages.push(p)
+      }
     }
   }
   let name = packages[packages.length() - 1].name
@@ -411,7 +477,7 @@ fn drv_prov_native(
         pos = pos + 1
       }
     }
-    layer = match prov_layer1(units) { Some(d) => d None => return Err("invalid Pion object list") }
+    layer = match prov_layer1_framed(units) { Some(raw) => drv_sha256_str(raw) None => return Err("invalid Pion object list") }
   }
   let hash = match drv_sha256_file(rt, memo) { Some(d) => d None => return Err("cannot hash runtime") }
   let driver = drv_resolve_cc_driver(world, target, opts.has_cxx)
@@ -481,7 +547,7 @@ fn drv_prov_wasm_output(
   let mut dest = output
   if inputs is Some(p) {
     let module = fs_read(world, bare)?
-    let layer = if raw_hash == "" { prov_wasm_layer1(module) } else { raw_hash }
+    let layer = if raw_hash == "" { drv_sha256_str(module) } else { raw_hash }
     let text = drv_prov_manifest(p, "wasm32", "", "", layer)?
     let bytes = match prov_wasm_append(module, text) {
       Some(b) => b

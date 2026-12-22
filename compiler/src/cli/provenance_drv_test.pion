@@ -1,0 +1,145 @@
+///|
+fn prov_drv_test_pad(seed : String, min_len : Int) -> String {
+  let sb = StringBuilder()
+  while sb.to_string().length() < min_len {
+    sb.write_string(seed)
+  }
+  sb.to_string()
+}
+
+///|
+fn prov_drv_test_write_pkg(w : World, dir : String, name : String, main_src : String) -> Unit {
+  let _ = fs_mkdir_p(w, dir)
+  if fs_write(w, dir + "/pion.toml", "[package]\nname = \"" + name + "\"\n") is Err(e) {
+    panic("cannot write pion.toml: " + e)
+  }
+  if fs_write(w, dir + "/main.pion", main_src) is Err(e) {
+    panic("cannot write main.pion: " + e)
+  }
+}
+
+///|
+fn prov_drv_test_unwrap_inputs(res : Result[Option[DrvProv], String], label : String) -> DrvProv {
+  match res {
+    Ok(Some(v)) => v
+    Ok(None) => panic(label + ": expected provenance inputs")
+    Err(e) => panic(label + ": " + e)
+  }
+}
+
+///|
+test "drv_sha256_str matches cas_sha256_hex on short, framed, and >=256-byte inputs" {
+  let long_ascii = prov_drv_test_pad("0123456789abcdef", 300)
+  let long_framed = prov_drv_test_pad("pkg\u{0}u\u{0}9\u{0}你好\u{0}\x80\xFF", 1025)
+  let boundary_255 = prov_drv_test_pad("a", 255)
+  let boundary_256 = prov_drv_test_pad("a", 256)
+  let boundary_257 = prov_drv_test_pad("a", 257)
+  assert_eq(boundary_255.length(), 255)
+  assert_eq(boundary_256.length(), 256)
+  assert_eq(boundary_257.length(), 257)
+  for s in ["", "abc", "a\u{0}x\u{0}3\u{0}a\u{0}baa\u{0}y\u{0}3\u{0}你", boundary_255, boundary_256, boundary_257, long_ascii, long_framed] {
+    assert_eq(drv_sha256_str(s), cas_sha256_hex(s))
+  }
+  let units = [
+    ProvUnit::{ pkg_id: "b", unit_name: "1", data: long_framed },
+    ProvUnit::{ pkg_id: "a", unit_name: "0", data: "short\u{0}data" },
+  ]
+  let framed = match prov_layer1_framed(units) {
+    Some(s) => s
+    None => panic("expected framed layer1")
+  }
+  let expected = match prov_layer1(units) {
+    Some(h) => h
+    None => panic("expected layer1 digest")
+  }
+  assert_eq(drv_sha256_str(framed), expected)
+}
+
+///|
+test "drv_prov_inputs parallel jobs=4 matches serial jobs=1 byte-for-byte" (w : World) {
+  let d = cas_batch_test_dir(w)
+  let app_dir = d + "/app"
+  let dep0_dir = d + "/dep0"
+  let ext1_dir = d + "/ext1"
+  let ext2_dir = d + "/ext2"
+  let dep3_dir = app_dir + "/deps/dep3"
+  let dep4_dir = app_dir + "/deps/dep4"
+  let body_small = prov_drv_test_pad("fn helper() -> Int { 1 }\n", 320)
+  let body_large = prov_drv_test_pad("fn helper_big() -> Int { 42 }\n", 640)
+  let body_embed = "pub const EMB : String = include_str(\"data.txt\")\n" + body_small
+  prov_drv_test_write_pkg(w, dep0_dir, "dep0", body_embed)
+  if fs_write(w, dep0_dir + "/data.txt", "embedded-provenance-payload\n") is Err(e) {
+    panic("cannot write embed fixture: " + e)
+  }
+  prov_drv_test_write_pkg(w, ext1_dir, "shared", body_small)
+  prov_drv_test_write_pkg(w, ext2_dir, "shared", body_small)
+  prov_drv_test_write_pkg(w, dep3_dir, "dep3", body_small)
+  let body_bin_embed = "pub const BIN : Bytes = include_bytes(\"bin.dat\")\n" + body_large
+  prov_drv_test_write_pkg(w, dep4_dir, "dep4", body_bin_embed)
+  if fs_write(w, dep4_dir + "/bin.dat", "\u{0}\x80\xFF" + prov_drv_test_pad("bin\u{0}\x80\xFF", 260)) is Err(e) {
+    panic("cannot write binary embed fixture: " + e)
+  }
+  prov_drv_test_write_pkg(w, app_dir, "app", body_small)
+  let nodes = [
+    pkg_node_input_new("dep0", dep0_dir, [], [], []),
+    pkg_node_input_new("shared", ext1_dir, [], [], []),
+    pkg_node_input_new("shared", ext2_dir, [], [], []),
+    pkg_node_input_new("dep3", dep3_dir, [], [], []),
+    pkg_node_input_new("dep4", dep4_dir, [], [], []),
+    pkg_node_input_new("app", app_dir, [], [], []),
+  ]
+  let p1 = prov_drv_test_unwrap_inputs(
+    drv_prov_inputs(w, "amd64_sysv", true, Map([]), nodes, None, [app_dir], jobs=1),
+    "jobs=1",
+  )
+  let p4 = prov_drv_test_unwrap_inputs(
+    drv_prov_inputs(w, "amd64_sysv", true, Map([]), nodes, None, [app_dir], jobs=4),
+    "jobs=4",
+  )
+  assert_eq(p1.packages.length(), 5)
+  assert_eq(p4.packages.length(), 5)
+  for i in 0..<p1.packages.length() {
+    let a = p1.packages[i]
+    let b = p4.packages[i]
+    assert_eq(a.name, b.name)
+    assert_eq(a.role, b.role)
+    assert_eq(a.source.kind, b.source.kind)
+    assert_eq(a.source.url, b.source.url)
+    assert_eq(a.source.rev, b.source.rev)
+    assert_eq(a.source.subdir, b.source.subdir)
+    assert_eq(a.tree_sha256, b.tree_sha256)
+  }
+  let digest = drv_sha256_str("fixture")
+  let j1 = match drv_prov_manifest(p1, "amd64_sysv", "lld", digest, digest) {
+    Ok(s) => s
+    Err(e) => panic("manifest jobs=1: " + e)
+  }
+  let j4 = match drv_prov_manifest(p4, "amd64_sysv", "lld", digest, digest) {
+    Ok(s) => s
+    Err(e) => panic("manifest jobs=4: " + e)
+  }
+  assert_eq(j1, j4)
+  // First error order must stay deterministic across parallel workers.
+  let bad1_dir = d + "/bad1"
+  let bad3_dir = d + "/bad3"
+  prov_drv_test_write_pkg(w, bad1_dir, "bad1", "pub const E : String = include_str(\"nope1.txt\")\n")
+  prov_drv_test_write_pkg(w, bad3_dir, "bad3", "pub const E : String = include_str(\"nope3.txt\")\n")
+  let bad_nodes = [
+    pkg_node_input_new("dep0", dep0_dir, [], [], []),
+    pkg_node_input_new("bad1", bad1_dir, [], [], []),
+    pkg_node_input_new("dep3", dep3_dir, [], [], []),
+    pkg_node_input_new("bad3", bad3_dir, [], [], []),
+    pkg_node_input_new("app", app_dir, [], [], []),
+  ]
+  let e1 = match drv_prov_inputs(w, "amd64_sysv", true, Map([]), bad_nodes, None, [app_dir], jobs=1) {
+    Err(e) => e
+    Ok(_) => panic("expected error for jobs=1")
+  }
+  let e4 = match drv_prov_inputs(w, "amd64_sysv", true, Map([]), bad_nodes, None, [app_dir], jobs=4) {
+    Err(e) => e
+    Ok(_) => panic("expected error for jobs=4")
+  }
+  assert_true(e1.contains("bad1"), "expected first error from bad1, got: " + e1)
+  assert_eq(e1, e4)
+  drv_rm_rf(w, d)
+}
