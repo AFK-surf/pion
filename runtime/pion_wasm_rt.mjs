@@ -2884,6 +2884,15 @@ export function createPionRuntime(options = {}) {
     dv.setBigInt64(p + 24, BigInt(cap), true);
     return obj;
   }
+  function pion_chan_try_send(ch, val) {
+    const p = pNum(ch);
+    if (!p) return 0;
+    syncViews();
+    if (dv.getInt32(p + 20, true) !== 0) return 0;
+    const limitCap = dv.getBigInt64(p + 24, true);
+    if (limitCap > 0n && BigInt(dv.getUint32(p, true)) >= limitCap) return -1;
+    return pion_chan_send(ch, val);
+  }
   function pion_chan_send(ch, val) {
     const p = pNum(ch);
     if (!p) return 0;
@@ -3529,7 +3538,7 @@ export function createPionRuntime(options = {}) {
 
       // Concurrency
       pion_scope_begin, pion_scope_spawn, pion_scope_end,
-      pion_chan_new, pion_chan_send, pion_chan_recv, pion_chan_recv_timeout, pion_chan_try_drain, pion_chan_close,
+      pion_chan_new, pion_chan_send, pion_chan_try_send, pion_chan_recv, pion_chan_recv_timeout, pion_chan_try_drain, pion_chan_close,
       pion_tcp_shutdown_write: () => -1,
       pion_tcp_write_buf_nb: () => -1,
       pion_poll_wakeup_open: () => -1n,

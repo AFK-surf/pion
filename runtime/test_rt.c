@@ -7612,6 +7612,68 @@ static void chan_timeout_worker(void *arg) {
     }
 }
 
+/* Channel::try_send: only successful sends retain a value and wake a receiver. */
+static void test_chan_try_send(void) {
+    int64_t v = 0;
+    void *ch = pion_chan_new(1, 0);
+    assert(pion_chan_try_send(ch, 11) == 1);
+    assert(pion_chan_try_send(ch, 22) == -1);
+    assert(pion_chan_recv(ch, &v) && v == 11);
+    assert(pion_chan_try_send(ch, 22) == 1);
+    pion_chan_close(ch);
+    assert(pion_chan_try_send(ch, 33) == 0);
+    assert(pion_chan_recv(ch, &v) && v == 22);
+    assert(pion_chan_try_send(ch, 33) == 0);
+    pion_rc_dec(ch);
+
+    ch = pion_chan_new(0, 0);
+    for (int i = 0; i < 256; i++) assert(pion_chan_try_send(ch, i) == 1);
+    for (int i = 0; i < 256; i++) assert(pion_chan_recv(ch, &v) && v == i);
+    pion_rc_dec(ch);
+
+    atomic_store(&g_drop_count, 0);
+    ch = pion_chan_new(1, 1);
+    void *obj = test_node_new(7, NULL);
+    PionHeader *hdr = TEST_HDR(obj);
+    v = (int64_t)(uintptr_t)obj;
+    assert(pion_chan_try_send(ch, v) == 1);
+    assert(atomic_load(&hdr->shared_rc) == 2);
+    assert(pion_chan_try_send(ch, v) == -1);
+    assert(atomic_load(&hdr->shared_rc) == 2);
+    pion_chan_close(ch);
+    assert(pion_chan_try_send(ch, v) == 0);
+    assert(atomic_load(&hdr->shared_rc) == 2);
+    pion_rc_dec(obj);
+    assert(atomic_load(&g_drop_count) == 0);
+    pion_rc_dec(ch);
+    assert(atomic_load(&g_drop_count) == 1);
+
+    ch = pion_chan_new(1, 0);
+    void *sum = pion_atomic_new(0), *cnt = pion_atomic_new(0);
+    void *sc = pion_scope_begin();
+    ChanEnv *e = (ChanEnv *)pion_alloc(sizeof(ChanEnv), PION_TAG_STRUCT, chan_env_drop);
+    pion_rc_inc(ch);
+    pion_rc_inc(sum);
+    pion_rc_inc(cnt);
+    e->ch = ch;
+    e->sum_atomic = sum;
+    e->cnt_atomic = cnt;
+    pion_scope_spawn(sc, chan_scalar_consumer, e);
+    pion_rc_dec(e);
+    for (int i = 1; i <= 4096; i++) {
+        int32_t rc;
+        do { rc = pion_chan_try_send(ch, i); } while (rc == -1);
+        assert(rc == 1);
+    }
+    pion_chan_close(ch);
+    pion_scope_end(sc);
+    assert(pion_atomic_load(cnt) == 4096);
+    assert(pion_atomic_load(sum) == 4096 * 4097 / 2);
+    pion_rc_dec(cnt);
+    pion_rc_dec(sum);
+    pion_rc_dec(ch);
+}
+
 /* Channel::try_drain: one lock, values (and their ring references) move onto dst. */
 static void test_chan_try_drain(void) {
     /* Scalars into a 4-byte-stride Array[Int]: empty, max <= 0, max < count,
@@ -13914,6 +13976,7 @@ int main(int argc, char **argv) {
     test_tcp_loopback_mt(argc, argv);
     test_event_loop_nb(argc, argv);
     test_mt_chan_try_and_timeout();
+    test_chan_try_send();
     test_chan_try_drain();
     test_mt_scope_auto_reap();
     test_mt_poll_wakeup_and_tcp_half_close(argc, argv);

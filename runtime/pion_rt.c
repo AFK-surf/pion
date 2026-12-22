@@ -6093,23 +6093,26 @@ PION_MINSIZE void *pion_chan_new(int64_t cap, int32_t elem_is_obj) {
     return c;
 }
 
-PION_MINSIZE int32_t pion_chan_send(void *ch_ptr, int64_t val) {
+static PION_NOINLINE PION_MINSIZE int32_t pion_chan_send_impl(
+    void *ch_ptr, int64_t val, int nonblock) {
     PionChannel *c = (PionChannel *)ch_ptr;
     int is_obj = c->elem_is_obj && val != 0;
-    if (is_obj) {
-        pion_rc_freeze((void *)(uintptr_t)val);
-        pion_rc_inc((void *)(uintptr_t)val);
-    }
+    if (is_obj) pion_rc_freeze((void *)(uintptr_t)val);
     pion_mu_lock(&c->mu);
-    while (c->bounded && c->count == c->cap && !c->closed) {
-        c->send_waiters++;
-        pion_cv_wait(&c->not_full, &c->mu);
-        c->send_waiters--;
+    if (!nonblock) {
+        while (c->bounded && c->count == c->cap && !c->closed) {
+            c->send_waiters++;
+            pion_cv_wait(&c->not_full, &c->mu);
+            c->send_waiters--;
+        }
     }
     if (__builtin_expect(c->closed, 0)) {
         pion_mu_unlock(&c->mu);
-        if (is_obj) pion_rc_dec((void *)(uintptr_t)val);
         return 0;
+    }
+    if (nonblock && __builtin_expect(c->bounded && c->count == c->cap, 0)) {
+        pion_mu_unlock(&c->mu);
+        return -1;
     }
     if (__builtin_expect(!c->bounded && c->count == c->cap, 0)) {
         int64_t ncap = c->cap * 2;
@@ -6127,6 +6130,7 @@ PION_MINSIZE int32_t pion_chan_send(void *ch_ptr, int64_t val) {
     }
     uint64_t tail = (uint64_t)c->head + (uint64_t)c->count;
     if (tail >= (uint64_t)c->cap) tail -= (uint64_t)c->cap;
+    if (is_obj) pion_rc_inc((void *)(uintptr_t)val);
     c->buf[tail] = val;
     c->count++;
     int32_t wake = c->recv_waiters > 0;
@@ -6136,6 +6140,14 @@ PION_MINSIZE int32_t pion_chan_send(void *ch_ptr, int64_t val) {
      * predicate in their loop; the caller's reference keeps `c` alive. */
     if (wake) pion_cv_signal(&c->not_empty);
     return 1;
+}
+
+PION_MINSIZE int32_t pion_chan_send(void *ch_ptr, int64_t val) {
+    return pion_chan_send_impl(ch_ptr, val, 0);
+}
+
+PION_MINSIZE int32_t pion_chan_try_send(void *ch_ptr, int64_t val) {
+    return pion_chan_send_impl(ch_ptr, val, 1);
 }
 
 static PION_NOINLINE PION_MINSIZE int32_t pion_chan_recv_impl(

@@ -942,13 +942,18 @@ bench "bench name" {
 - Concurrency (Pion native):
   - `scope(world, fn(s : Scope) -> Unit { spawn(s, fn() -> Unit { ... }) })`
   - `Channel::new(cap)`, `ch.send(v)`, `ch.recv() -> Option[T]`, `ch.close()`
+    - `Channel::try_send(v : T) -> Result[Bool, Unit]` never waits for space and follows the same Send and move rules as `send`.
+      It returns `Ok(true)` after enqueueing, `Ok(false)` if closed (even when full), and `Err(())` only for an open, full bounded channel.
+      `try_send(move x)` consumes `x` even on `Err(())` or `Ok(false)`, dropping the value without returning ownership to the caller.
+      This also applies on Wasm32, where `try_send` checks the requested capacity even though `send` can grow the buffer.
+      Unbounded channels (`cap <= 0`) grow as needed and never return `Err(())`.
     - `ch.try_recv() -> Result[Option[T], Unit]` and `ch.recv_timeout(ms : Int64)` are unchanged (`Ok(Some(v))`, `Ok(None)` closed & empty, `Err(())` open & empty / timed out). `ch.try_drain(dst : Array[T], max : Int) -> Result[Int, Unit]` is the non-blocking batch form for event loops: under a single channel lock it moves up to `max` buffered values, oldest first, onto the end of `dst` and returns `Ok(n)` (`1 <= n <= max`;
       buffered values are still drained after `close`);
       `Ok(0)` when the channel is open and empty, or when `max <= 0` (returns at once, without taking the lock or looking at `close`);
       `Err(())` only when the channel is closed **and** empty — so unlike `try_recv`, `Err` means "no value will ever arrive" and a drain loop reads `while ch.try_drain(buf, 64) is Ok(n) && n > 0`. Values keep the reference the channel held (no extra RC operations);
       a flat `val struct` array copies the fields out of the boxed value.
       When the drain frees space in a bounded channel, every blocked sender is woken.
-      Arity is checked (`E_ARITY_MISMATCH`): `send` takes exactly 1 argument and `try_drain` 2 (`dst` must be `Array[T]` of the channel's element type and `max` an `Int`, else `E_TYPE_MISMATCH`);
+      Arity is checked (`E_ARITY_MISMATCH`): `send` and `try_send` each take exactly 1 argument and `try_drain` 2 (`dst` must be `Array[T]` of the channel's element type and `max` an `Int`, else `E_TYPE_MISMATCH`);
       `recv` / `try_recv` / `close` take none (`E_TYPE_MISMATCH`, like other zero-argument built-ins).
   - `Mutex::new(v)`, `m.with_lock(fn(v : T) -> R { ... })` / `m.lock()` + `m.set(v)` + `m.unlock()` / `m.unlock(v)`, `m.update(fn(v : T) -> T { ... })`
     - `m.set(v)` stores `v` (deep-frozen): if the calling thread already holds `m` (via `m.lock()` or `m.with_lock(...)`), it updates the guarded value in place without re-locking;
@@ -1955,6 +1960,7 @@ A runtime built as one object (`pionc`'s MSVC runtime object) compiles them into
 - `void    pion_scope_end(void *scope);` (joins all spawned threads deterministically before returning!)
 - `void*   pion_chan_new(int64_t cap, int32_t elem_is_obj);`
 - `int32_t pion_chan_send(void *ch, int64_t val);` (returns 1 if sent, 0 if closed; freezes obj before enqueue)
+- `int32_t pion_chan_try_send(void *ch, int64_t val);` (1 sent, 0 closed, -1 open and full, retains objects only on success)
 - `int32_t pion_chan_recv(void *ch, int64_t *out_val);` (returns 1 if received, 0 if closed & empty)
 - `int32_t pion_chan_recv_timeout(void *ch, int64_t timeout_ms, int64_t *out_val);` (`Channel::try_recv() -> Result[Option[T], Unit]` passes `timeout_ms = 0`;
   `Channel::recv_timeout(ms : Int64) -> Result[Option[T], Unit]` waits with a monotonic clock — retaining exact millisecond remainder and chunking waits at `<= 2^31-1` ms so every positive `Int64` up to `INT64_MAX` never overflows or truncates on Linux, macOS, or Windows — and wakes immediately on `send` or `close`;

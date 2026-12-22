@@ -333,6 +333,7 @@ void     pion_scope_spawn(void *scope, void (*fn)(void *env), void *env);
 void     pion_scope_end(void *scope);
 void*    pion_chan_new(int64_t cap, int32_t elem_is_obj);
 int32_t  pion_chan_send(void *ch, int64_t val);
+int32_t  pion_chan_try_send(void *ch, int64_t val);
 int32_t  pion_chan_recv(void *ch, int64_t *out_val);
 int32_t  pion_chan_recv_timeout(void *ch, int64_t timeout_ms, int64_t *out_val);
 int32_t  pion_chan_try_drain(void *ch, void *dst_arr, int64_t max_n);
