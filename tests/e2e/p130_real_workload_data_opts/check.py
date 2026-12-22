@@ -121,8 +121,11 @@ def check_ssa(prog, path, gen):
                 fail('ints: dyn_array does not keep element evaluation')
         if prog == 'edges':
             small = fn_body(fns, 'edge_small')
-            if 'arr_copy' in small or 'i32_literal_' in small or small.count('storew ') < 15:
-                fail('edges: edge_small does not keep element stores')
+            w1 = fns.get('__pion_arr_w1', '')
+            if ('arr_copy' in small or 'i32_literal_' in small or small.count('storew ') < 14
+                    or 'call $__pion_arr_w1(' not in small
+                    or 'call $pion_arr_new(l 1, w 4)' not in w1 or 'storew ' not in w1):
+                fail('edges: edge_small does not keep element stores or $__pion_arr_w1 helper')
         if prog == 'collide':
             exports = re.findall(r'^export function w \$(pion_i32_literal_[0-9a-f]+(?:_words)?)\(', ssa, re.M)
             if len(exports) != 2:

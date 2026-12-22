@@ -1568,6 +1568,7 @@ fn qbe_new_for_target_name(
     used_ext_simd: false,
     isort_emitted: 0,
     pir_helpers_emitted: 0,
+    arr_f2_emitted: 0,
     mono_max_depth: 64,
     mono_max_size: 1024,
     mono_requests_left: QBE_MONO_REQUEST_LIMIT,
@@ -3912,6 +3913,14 @@ fn qbe_emit_flat_materialize(
     }
     fi = fi + 1
   }
+  let meta = qbe_slots_box_meta(g, 4, nfields, obj_slots)
+  if meta >= 0 {
+    let vals = qbe_emit_flat_load_slots_rc(g, ep, ftys, false, "")
+    let full_meta = if inc_rc { meta | (((meta >> 4) & 31) << 9) } else { meta }
+    let box_p = qbe_tmp(g)
+    qbe_emit_box_call(g, box_p, full_meta, vals)
+    return box_p
+  }
   let darg = qbe_slot_drop_arg(g, obj_slots)
   let box_p = qbe_tmp(g)
   qbe_emit(
@@ -3928,6 +3937,93 @@ fn qbe_emit_flat_materialize(
   )
   qbe_emit_flat_copy_slots_rc(g, box_p, ep, ftys, inc_rc, false, "")
   box_p
+}
+
+///| Outlined 2-slot flat array literal helper `$__pion_arr_f<0..3>_<1..6>`.
+fn qbe_ensure_arr_f2_helper(g : QbeGen, mask : Int, n : Int) -> String {
+  let bit = 1 << (mask * 6 + (n - 1))
+  let name = "$__pion_arr_f" + mask.to_string() + "_" + n.to_string()
+  if (g.arr_f2_emitted & bit) != 0 { return name }
+  g.arr_f2_emitted = g.arr_f2_emitted | bit
+  let eo = 16 | (mask << 8)
+  let sb = StringBuilder::new()
+  sb.write_string(qbe_synth_fn_kw(g) + "l " + name + "(")
+  let mut i = 0
+  while i < n {
+    if i > 0 { sb.write_string(", ") }
+    sb.write_string("l %a" + i.to_string())
+    i = i + 1
+  }
+  sb.write_string(") {\n@start\n    %r =l call $pion_arr_new(l " + n.to_string() + ", w " + eo.to_string() + ")\n    %dp =l add %r, 24\n    %d =l loadl %dp\n")
+  i = 0
+  while i < n {
+    let k = i.to_string()
+    let dst = if i == 0 { "%d" } else { sb.write_string("    %p" + k + " =l add %d, " + (i * 16).to_string() + "\n"); "%p" + k }
+    sb.write_string("    %u" + k + " =l loadl %a" + k + "\n    %vp" + k + " =l add %a" + k + ", 8\n    %v" + k + " =l loadl %vp" + k + "\n")
+    if (mask & 1) != 0 { sb.write_string("    call $pion_rc_inc(l %u" + k + ")\n") }
+    if (mask & 2) != 0 { sb.write_string("    call $pion_rc_inc(l %v" + k + ")\n") }
+    sb.write_string("    storel %u" + k + ", " + dst + "\n    %q" + k + " =l add %d, " + (i * 16 + 8).to_string() + "\n    storel %v" + k + ", %q" + k + "\n")
+    i = i + 1
+  }
+  sb.write_string("    storel " + n.to_string() + ", %r\n    ret %r\n}\n\n")
+  g.extra_fns.push(sb.to_string())
+  name
+}
+
+///| Outlined 1..6-element array literal helper `$__pion_arr_{l,o,w}<1..6>`.
+fn qbe_ensure_arr_lit_helper(g : QbeGen, kind : Int, n : Int) -> String {
+  let (kch, eo, step) = if kind == 0 { ("l", "0", 8) } else if kind == 1 { ("o", "1", 8) } else { ("w", "4", 4) }
+  let bit = 1 << (11 + kind * 6 + (n - 1))
+  let name = "$__pion_arr_" + kch + n.to_string()
+  if (g.pir_helpers_emitted & bit) != 0 { return name }
+  g.pir_helpers_emitted = g.pir_helpers_emitted | bit
+  let sb = StringBuilder::new()
+  sb.write_string(qbe_synth_fn_kw(g) + "l " + name + "(")
+  let mut i = 0
+  while i < n {
+    if i > 0 { sb.write_string(", ") }
+    sb.write_string("l %a" + i.to_string())
+    i = i + 1
+  }
+  sb.write_string(") {\n@start\n    %r =l call $pion_arr_new(l " + n.to_string() + ", w " + eo + ")\n    %dp =l add %r, 24\n    %d =l loadl %dp\n")
+  i = 0
+  while i < n {
+    let k = i.to_string()
+    let dst = if i == 0 { "%d" } else { sb.write_string("    %p" + k + " =l add %d, " + (i * step).to_string() + "\n"); "%p" + k }
+    if kind == 2 { sb.write_string("    %w" + k + " =w copy %a" + k + "\n    storew %w" + k + ", " + dst + "\n") } else { sb.write_string("    storel %a" + k + ", " + dst + "\n") }
+    i = i + 1
+  }
+  sb.write_string("    storel " + n.to_string() + ", %r\n    ret %r\n}\n\n")
+  g.extra_fns.push(sb.to_string())
+  name
+}
+
+///| Emits a call to an outlined native array-literal helper when eligible.
+fn qbe_try_emit_arr_lit_helper(g : QbeGen, arr : String, flat_opt : Option[Array[Ty]], is_u8 : Bool, eo : String, elem_ty : Ty, vals : Array[String]) -> Bool {
+  let n = vals.length()
+  if g.target_wasm || g.prof_sites || n < 1 || n > 6 { return false }
+  let (h, is_flat) = match flat_opt {
+    Some(ftys) => {
+      if ftys.length() != 2 { return false }
+      let mask = (if qbe_is_obj_ty(g, ftys[0]) { 1 } else { 0 }) | (if qbe_is_obj_ty(g, ftys[1]) { 2 } else { 0 })
+      (qbe_ensure_arr_f2_helper(g, mask, n), true)
+    }
+    None => {
+      if is_u8 || (eo != "0" && eo != "1" && eo != "4") { return false }
+      (qbe_ensure_arr_lit_helper(g, if eo == "0" { 0 } else if eo == "1" { 1 } else { 2 }, n), false)
+    }
+  }
+  let sb = StringBuilder::new()
+  sb.write_string(arr + " =l call " + h + "(")
+  let mut i = 0
+  while i < n {
+    if i > 0 { sb.write_string(", ") }
+    sb.write_string("l " + (if is_flat { vals[i] } else { qbe_as_l(g, qval(vals[i], elem_ty)) }))
+    i = i + 1
+  }
+  sb.write_string(")")
+  qbe_emit(g, sb.to_string())
+  true
 }
 
 ///|

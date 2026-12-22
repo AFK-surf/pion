@@ -8335,7 +8335,7 @@ test "pir deferred RC joins and retained flat snapshots" {
     let retain = raw.index_of(inc)
     let drop = raw.index_of(dec)
     if mode == "inline" {
-      assert_true(raw.contains("call $pion_alloc_uninit") && raw.contains(inc + "(l %d)") &&
+      assert_true(raw.contains("call $pion_box2_m0004(") && raw.contains(inc + "(l %d)") &&
         irct_count(raw, inc) == 1 && retain < phi && drop > phi && irct_count(raw, dec) == 1, raw)
     } else if mode == "flat" || mode == "escape" {
       let expected = if mode == "escape" { 2 } else { 1 }
@@ -9763,4 +9763,145 @@ test "pir_emit_expr_borrowed nested mut receiver pin elision and soundness" {
     let f = pir_t_extract_fn(raw, fn_name)
     assert_true(f.length() > 0 && borrow_oi_test_count(f, "$pion_rc_inc(") == 1, fn_name + " must keep 1 rc_inc pinning receiver:\n" + f)
   }
+}
+
+///|
+test "flat_materialize_and_inline_pod_use_pion_box" {
+  let src =
+    #|pub val struct P2 { a : Int64; b : Int64 }
+    #|pub val struct S2 { s : String; x : Int64 }
+    #|pub val struct R2 { a : String; b : String }
+    #|pub val struct P5 { a : Int64; b : Int64; c : Int64; d : Int64; e : Int64 }
+    #|pub val struct P6 { a : Int64; b : Int64; c : Int64; d : Int64; e : Int64; f : Int64 }
+    #|pub struct BoxP2 { v : P2 }
+    #|pub struct BoxS2 { v : S2 }
+    #|pub struct BoxR2 { v : R2 }
+    #|pub struct BoxP5 { v : P5 }
+    #|pub struct BoxP6 { v : P6 }
+    #|pub enum Wrap { W(P2); Empty }
+    #|pub enum Wrap6 { W6(P6); Empty6 }
+    #|pub fn mat_p2_get(a : Array[P2], i : Int) -> BoxP2 { BoxP2::{ v: a[i] } }
+    #|pub fn mat_p2_pop(a : Array[P2]) -> Option[P2] { a.pop() }
+    #|pub fn mat_s2_get(a : Array[S2], i : Int) -> BoxS2 { BoxS2::{ v: a[i] } }
+    #|pub fn mat_s2_pop(a : Array[S2]) -> Option[S2] { a.pop() }
+    #|pub fn mat_r2_get(a : Array[R2], i : Int) -> BoxR2 { BoxR2::{ v: a[i] } }
+    #|pub fn mat_r2_pop(a : Array[R2]) -> Option[R2] { a.pop() }
+    #|pub fn mat_p5_get(a : Array[P5], i : Int) -> BoxP5 { BoxP5::{ v: a[i] } }
+    #|pub fn mat_p6_get(a : Array[P6], i : Int) -> BoxP6 { BoxP6::{ v: a[i] } }
+    #|pub fn esc_pod(w : Wrap) -> BoxP2 { match w { W(p) => BoxP2::{ v: p }; Empty => BoxP2::{ v: P2::{ a: 0L, b: 0L } } } }
+    #|pub fn esc_pod6(w : Wrap6) -> BoxP6 { match w { W6(p) => BoxP6::{ v: p }; Empty6 => BoxP6::{ v: P6::{ a: 0L, b: 0L, c: 0L, d: 0L, e: 0L, f: 0L } } } }
+  let cr = check_source_files_full("fmbox", ["main.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let ssa = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "amd64_sysv").ssa
+  let p2g = pir_test_extract_fn_ssa(ssa, "$pion_fn_mat_p2_get(")
+  let p2p = pir_test_extract_fn_ssa(ssa, "$pion_fn_mat_p2_pop(")
+  let s2g = pir_test_extract_fn_ssa(ssa, "$pion_fn_mat_s2_get(")
+  let s2p = pir_test_extract_fn_ssa(ssa, "$pion_fn_mat_s2_pop(")
+  let r2g = pir_test_extract_fn_ssa(ssa, "$pion_fn_mat_r2_get(")
+  let r2p = pir_test_extract_fn_ssa(ssa, "$pion_fn_mat_r2_pop(")
+  let p5g = pir_test_extract_fn_ssa(ssa, "$pion_fn_mat_p5_get(")
+  let p6g = pir_test_extract_fn_ssa(ssa, "$pion_fn_mat_p6_get(")
+  let esc = pir_test_extract_fn_ssa(ssa, "$pion_fn_esc_pod(")
+  let esc6 = pir_test_extract_fn_ssa(ssa, "$pion_fn_esc_pod6(")
+  assert_true(p2g.contains("call $pion_box2_m0004(") && !p2g.contains("$pion_alloc_uninit("), p2g)
+  assert_true(p2p.contains("call $pion_box2_m0004(") && !p2p.contains("$pion_alloc_uninit("), p2p)
+  assert_true(s2g.contains("call $pion_box2_r(") && s2g.contains("w 532)") && !s2g.contains("$pion_alloc_uninit("), s2g)
+  assert_true(s2p.contains("call $pion_box2_m0014(") && !s2p.contains("$pion_alloc_uninit("), s2p)
+  assert_true(r2g.contains("call $pion_box2_r(") && r2g.contains("w 1588)") && !r2g.contains("$pion_alloc_uninit("), r2g)
+  assert_true(r2p.contains("call $pion_box2_m0034(") && !r2p.contains("$pion_alloc_uninit("), r2p)
+  assert_true(p5g.contains("call $pion_box5_r(") && p5g.contains("w 4)") && !p5g.contains("$pion_alloc_uninit("), p5g)
+  assert_true(p6g.contains("$pion_alloc_uninit(w 48, w 4, l 0)") && !p6g.contains("$pion_box6"), p6g)
+  assert_true(esc.contains("call $pion_box2_m0004(") && !esc.contains("$pion_alloc_uninit("), esc)
+  assert_true(esc6.contains("$pion_alloc_uninit(w 48, w 4, l 0)") && !esc6.contains("$pion_box6"), esc6)
+  let wssa = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "wasm32").ssa
+  for pair in [
+    ("$pion_fn_mat_p2_get(", "call $__pion_rtw2_box2(w 4,"),
+    ("$pion_fn_mat_s2_get(", "call $__pion_rtw2_box2(w 532,"),
+    ("$pion_fn_mat_r2_get(", "call $__pion_rtw2_box2(w 1588,"),
+    ("$pion_fn_esc_pod(", "call $__pion_rtw2_box2(w 4,"),
+  ] {
+    let wb = pir_test_extract_fn_ssa(wssa, pair.0)
+    assert_true(wb.contains(pair.1) && !wb.contains("$pion_alloc_uninit("), pair.0 + " wasm32:\n" + wb)
+  }
+  let wp6 = pir_test_extract_fn_ssa(wssa, "$pion_fn_mat_p6_get(")
+  assert_true(wp6.contains("$pion_alloc_uninit(w 48, w 4, l 0)") && !wp6.contains("$__pion_rtw2_box6"), wp6)
+  let prof = emit_qbe_package_multi_entry_target_opts_syms(cr.pkg, cr.tc, false, false, [], false, "", "", true, 0, true, prof_sites=true).ssa
+  for fn_sym in ["$pion_fn_mat_p2_get(", "$pion_fn_mat_s2_get(", "$pion_fn_mat_r2_pop(", "$pion_fn_esc_pod("] {
+    let b = pir_test_extract_fn_ssa(prof, fn_sym)
+    assert_true(b.contains("$pion_alloc_uninit(") && !b.contains("$pion_box"), fn_sym + " prof:\n" + b)
+  }
+}
+
+///|
+test "arr_lit_helpers_flat2_scalar_linkage_and_fallbacks" {
+  let src =
+    #|pub val struct F0 { a : Int64; b : Int64 }
+    #|pub val struct F1 { s : String; b : Int64 }
+    #|pub val struct F2 { a : Int64; s : String }
+    #|pub val struct F3 { a : String; b : String }
+    #|pub fn f0_1(x : F0) -> Array[F0] { [x] }
+    #|pub fn f0_6(x : F0) -> Array[F0] { [x, x, x, x, x, x] }
+    #|pub fn f1_2(x : F1) -> Array[F1] { [x, x] }
+    #|pub fn f2_6(x : F2) -> Array[F2] { [x, x, x, x, x, x] }
+    #|pub fn f3_1(x : F3) -> Array[F3] { [x] }
+    #|pub fn f3_6(x : F3) -> Array[F3] { [x, x, x, x, x, x] }
+    #|pub fn f3_7(x : F3) -> Array[F3] { [x, x, x, x, x, x, x] }
+    #|pub fn l1(a : Int64) -> Array[Int64] { [a] }
+    #|pub fn l6(a : Int64) -> Array[Int64] { [a, a, a, a, a, a] }
+    #|pub fn l7(a : Int64) -> Array[Int64] { [a, a, a, a, a, a, a] }
+    #|pub fn o1(a : String) -> Array[String] { [a] }
+    #|pub fn o6(a : String) -> Array[String] { [a, a, a, a, a, a] }
+    #|pub fn wi1(a : Int) -> Array[Int] { [a] }
+    #|pub fn wf6(a : Float) -> Array[Float] { [a, a, a, a, a, a] }
+    #|pub fn u8_2(a : Byte) -> Array[Byte] { [a, a] }
+    #|pub fn gen1[T](x : T) -> Array[T] { [x] }
+    #|pub fn use_gen(x : Int64) -> Array[Int64] { gen1(x) }
+  let cr = check_source_files_full("arrlh", ["main.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let mcr = check_source_files_with_imports("arrlh", ["main.pion"], [src], [], true)
+  assert_true(mcr.diagnostics.length() == 0, check_result_to_json(mcr.diagnostics))
+  let single = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "amd64_sysv").ssa
+  let multi = emit_qbe_package_multi_for_target(mcr.pkg, mcr.tc, true, false, ["al_lib"], false).ssa
+  let prep = PreparedPackage::{
+    pkg: cr.pkg,
+    tc: cr.tc,
+    sig: "",
+    sigs_hash: "",
+    const_units: [0],
+    const_init_order: cr.tc.const_init_order,
+    has_main: false,
+    unit_fn_effects: parse_feff_lines(collect_pkg_feff_lines(cr.pkg)),
+    unit_typed_fn_effects: collect_pkg_typed_feff_map(cr.pkg, cr.tc),
+    unit_typed_feff_per_file: [],
+    pkg_fn_file: qbe_build_pkg_fn_files(cr.pkg),
+    embed_units: Map([]),
+  }
+  let unit = emit_qbe_unit(prep, 0, false)
+  let prof = emit_qbe_package_multi_entry_target_opts_syms(cr.pkg, cr.tc, false, false, [], false, "", "", true, 0, true, prof_sites=true).ssa
+  let wssa = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "wasm32").ssa
+  for h in ["f0_1", "f0_6", "f1_2", "f2_6", "f3_1", "f3_6", "l1", "l6", "o1", "o6", "wi1", "wf6"] {
+    let sym = "$__pion_arr_" + (if h == "wi1" { "w1" } else if h == "wf6" { "w6" } else { h }) + "("
+    assert_true(single.contains("\nfunction l " + sym) && !single.contains("weak function "), h + " single")
+    assert_true(multi.contains("weak function l " + sym), h + " multi")
+    assert_true(unit.contains("weak function l " + sym), h + " unit")
+    assert_true(!prof.contains(sym), h + " prof must stay inline")
+    assert_true(!wssa.contains(sym), h + " wasm32 must stay inline")
+  }
+  let hf0 = pir_test_extract_fn_ssa(single, "\nfunction l $__pion_arr_f0_1(")
+  let hf1 = pir_test_extract_fn_ssa(single, "\nfunction l $__pion_arr_f1_2(")
+  let hf2 = pir_test_extract_fn_ssa(single, "\nfunction l $__pion_arr_f2_6(")
+  let hf3 = pir_test_extract_fn_ssa(single, "\nfunction l $__pion_arr_f3_6(")
+  assert_true(hf0.contains("call $pion_arr_new(l 1, w 16)") && !hf0.contains("$pion_rc_inc("), hf0)
+  assert_true(hf1.contains("call $pion_arr_new(l 2, w 272)") && borrow_oi_test_count(hf1, "$pion_rc_inc(") == 2 && hf1.contains("call $pion_rc_inc(l %u0)"), hf1)
+  assert_true(hf2.contains("call $pion_arr_new(l 6, w 528)") && borrow_oi_test_count(hf2, "$pion_rc_inc(") == 6 && hf2.contains("call $pion_rc_inc(l %v5)"), hf2)
+  assert_true(hf3.contains("call $pion_arr_new(l 6, w 784)") && borrow_oi_test_count(hf3, "$pion_rc_inc(") == 12, hf3)
+  let hw6 = pir_test_extract_fn_ssa(single, "\nfunction l $__pion_arr_w6(")
+  assert_true(hw6.contains("call $pion_arr_new(l 6, w 4)") && hw6.contains("storew %w5, %p5"), hw6)
+  for fn_sym in ["$pion_fn_f3_7(", "$pion_fn_l7(", "$pion_fn_u8_2("] {
+    let b = pir_test_extract_fn_ssa(single, fn_sym)
+    assert_true(b.contains("$pion_arr_new(") && !b.contains("$__pion_arr_"), fn_sym + " must stay inline:\n" + b)
+  }
+  assert_true(!single.contains("$__pion_arr_f3_7") && !single.contains("$__pion_arr_l7"), single)
+  let gb = pir_test_extract_fn_ssa(multi, "$pion_pkg_arrlh_fn_gen1(")
+  assert_true(gb.length() > 0 && gb.contains("$pion_arr_new(") && gb.contains("%tp_T") && !gb.contains("$__pion_arr_"), gb)
 }
