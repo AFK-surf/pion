@@ -3713,7 +3713,7 @@ fn pir_pin_data_ptr_arg(pe : PirEmit, arg : LExpr) -> Unit {
 }
 
 ///|
-fn pir_emit_fallible_builtin(pe : PirEmit, bname : String, args : Array[LArg], ty : Ty, sp : Span, mv~ : Option[(Int, Array[(Int, Int)], Int)] = None) -> QbeVal {
+fn pir_emit_fallible_builtin(pe : PirEmit, bname : String, args : Array[LArg], ty : Ty, sp : Span, mv~ : Option[(Int, Array[(Int, Int)], Int)] = None, discard~ : Bool = false) -> QbeVal {
   let g = pe.g
   if pir_is_runtime_op_builtin(bname, args.length()) {
     if pir_is_data_ptr_builtin(bname) {
@@ -4159,10 +4159,48 @@ fn pir_emit_fallible_builtin(pe : PirEmit, bname : String, args : Array[LArg], t
     let n = qbe_tmp(g)
     qbe_emit3(g, n, " =l loadl ", av.reg)
     let l_some = qbe_lbl(g, "pir_pop_s")
-    let l_none = qbe_lbl(g, "pir_pop_n")
     let l_end = qbe_lbl(g, "pir_pop_e")
     let n_nz = qbe_tmp(g)
     qbe_emit4(g, n_nz, " =w cnel ", n, ", 0")
+    if discard {
+      qbe_emit_term_jnz(g, n_nz, l_some, l_end)
+      qbe_emit_lbl(g, l_some)
+      let n1 = qbe_tmp(g)
+      qbe_emit4(g, n1, " =l sub ", n, ", 1")
+      qbe_emit4(g, "storel ", n1, ", ", av.reg)
+      let elem_s = subst_ty(elem, g.cur_type_subst)
+      match pir_flat_elem_tys(g, elem_s) {
+        Some(ftys) => {
+          let mut has_rc = false
+          for ft in ftys { if pir_needs_rc(g, ft) { has_rc = true } }
+          if has_rc {
+            let dpp = qbe_tmp(g); let dp = qbe_tmp(g)
+            qbe_emit4(g, dpp, " =l add ", av.reg, ", 24"); qbe_emit3(g, dp, " =l loadl ", dpp)
+            let ep = qbe_emit_arr_elem_addr(g, dp, n1, ftys.length() * 8)
+            let disc_rc : Array[(String, Ty)] = []
+            for fi, ft in ftys {
+              if pir_needs_rc(g, ft) {
+                let fv = qbe_tmp(g); qbe_emit3(g, fv, " =l loadl ", pir_off_ptr(g, ep, fi * 8))
+                disc_rc.push((fv, ft))
+              }
+            }
+            for p in disc_rc { qbe_rc_dec(g, p.0, p.1) }
+          }
+        }
+        None =>
+          if pir_needs_rc(g, elem_s) {
+            let dpp = qbe_tmp(g); let dp = qbe_tmp(g); let fv = qbe_tmp(g)
+            qbe_emit4(g, dpp, " =l add ", av.reg, ", 24"); qbe_emit3(g, dp, " =l loadl ", dpp)
+            qbe_emit3(g, fv, " =l loadl ", qbe_emit_arr_ep_ty(g, dp, n1, elem_s))
+            qbe_rc_dec(g, fv, elem_s)
+          }
+      }
+      qbe_emit_term2(g, "jmp ", l_end)
+      qbe_emit_lbl(g, l_end)
+      pir_drop_temps(pe, temps)
+      return qval("0", TUnit)
+    }
+    let l_none = qbe_lbl(g, "pir_pop_n")
     qbe_emit_term_jnz(g, n_nz, l_some, l_none)
     qbe_emit_lbl(g, l_some)
     let n1 = qbe_tmp(g)
@@ -4210,8 +4248,9 @@ fn pir_emit_fallible_builtin(pe : PirEmit, bname : String, args : Array[LArg], t
     let il = qbe_as_l(g, pir_emit_expr_borrowed(pe, match args[1] { AVal(x) | AMut(x) => x }, temps))
     if bname == "Pion.Array.remove" {
       let elem = match av.ty { TArray(e) => e; _ => ty }
-      let res = qbe_emit_arr_remove(g, av.reg, il, elem)
+      let res = qbe_emit_arr_remove(g, av.reg, il, elem, discard=discard)
       pir_drop_temps(pe, temps)
+      if discard { return res }
       return qval(qbe_coerce_val(g, res, ty), ty)
     }
     let e2 = match args[2] { AVal(x) | AMut(x) => x }
@@ -6093,11 +6132,25 @@ fn pir_emit_stmts_seq(
     match stmts[i] {
       LSLoop(body) => pir_emit_loop_stmt(pe, body, stmts, i)
       _ => {
-        let mv = qbe_let_move_plan(pe, stmts[i], stmts, i + 1, tail, mention_cache)
-        pir_emit_stmt(pe, stmts[i], mv=mv)
+        let st = match stmts[i] {
+          LSCall(dest, ty, callee, args, mut_outs, false, sp) if dest.length() > 0 &&
+            !pe.mut_vars.contains(dest) &&
+            !g.boxed_mut_vars.contains(dest) &&
+            !(lg_uses_handles(pe.lg) && lg_ty_holds_strong(pe.lg, l_gq_ty(g.tc.pkg_name, subst_ty(ty, g.cur_type_subst)))) &&
+            (match callee {
+              CBuiltin("Pion.Array.pop") | CBuiltin("Pion.Array.remove") => true
+              CItem(_, _, _) => pir_needs_rc(g, subst_ty(ty, g.cur_type_subst))
+              _ => !pe.noescape_local_aggs.contains(dest) && pir_needs_rc(g, subst_ty(ty, g.cur_type_subst))
+            }) &&
+            pir_block_last_mention_cached(stmts, i + 1, tail, dest, mention_cache) < 0 =>
+            LSCall("", ty, callee, args, mut_outs, false, sp)
+          s => s
+        }
+        let mv = qbe_let_move_plan(pe, st, stmts, i + 1, tail, mention_cache)
+        pir_emit_stmt(pe, st, mv=mv)
         qbe_prune_moved(pe, mv)
-        match stmts[i] {
-          LSLet(tmp, ty, _) | LSCall(tmp, ty, _, _, _, _, _) if ty is TStruct(_, _) =>
+        match st {
+          LSLet(tmp, ty, _) | LSCall(tmp, ty, _, _, _, _, _) if tmp.length() > 0 && ty is TStruct(_, _) =>
             pir_preload_imm_scalar_flds(pe, tmp, ty, stmts, i + 1, tail, flat_cleanup)
           _ => ()
         }
@@ -6462,6 +6515,7 @@ fn pir_emit_stmt(pe : PirEmit, s : LStmt, stack_enum_obj~ : String = "", defer_r
       if !is_assign && dest.length() > 0 && !pe.mut_vars.contains(dest) && pe.noescape_local_aggs.contains(dest) &&
         (pir_try_emit_flat_get_stack_agg(pe, callee, args, dest, ty) ||
           pir_try_emit_parse_opt_stack_agg(pe, callee, args, dest, ty) ||
+          pir_try_emit_pop_opt_stack_agg(pe, callee, args, dest, ty) ||
           pir_try_emit_view_stack_agg(pe, callee, args, dest, ty)) {
         return
       }
@@ -6480,7 +6534,7 @@ fn pir_emit_stmt(pe : PirEmit, s : LStmt, stack_enum_obj~ : String = "", defer_r
           if pe.bce_proven.length() > 0 && bname == "Pion.I32.shl" && !is_assign {
             pir_bce_track_shift(dest, args, pe.bce_iv, pe.bce_lin_env, pe.mut_vars)
           }
-          let r = pir_emit_fallible_builtin(pe, bname, args, ty, sp, mv=mv)
+          let r = pir_emit_fallible_builtin(pe, bname, args, ty, sp, mv=mv, discard=dest.length() == 0)
           if (starts_with_str(bname, "Pion.Array.") && !pir_is_non_resizing_array_builtin(bname)) ||
             bname == "Pion.Bytes.take_imm" {
             pir_clear_oob_cache(pe)

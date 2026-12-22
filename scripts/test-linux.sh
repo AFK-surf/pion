@@ -1091,6 +1091,7 @@ PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p85_compact_4b_arr/run_e2e.sh" "$PIONC
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/w1b_rgba8_kernels/run_e2e.sh" "$PIONC"  # shard 1
 PION_SHARD=3/5 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p91_test_runner_cli/run_e2e.sh" "$PIONC"  # shard 1
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p159_sroa_rc_sret_result/run_e2e.sh" "$PIONC"  # shard 0
+PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p166_dead_call_pop_remove/run_e2e.sh" "$PIONC"  # shard 0
 # Translation validation of QBE's SSA optimisations (tools/qbe_tv) on this target.
 # Real `as`: its [5/5] builds the tests/tv/qbe_bugs reproducers through QBE text
 # assembly (and cc compiles their C driver) besides `--obj`.

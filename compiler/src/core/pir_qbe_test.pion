@@ -9325,3 +9325,117 @@ test "move_plan assigns, mut lets, boxed mut vars, flat stores, and data_ptr pin
   let mp_reg = pir_t_assign_lhs_reg(fmp, "call $pion_str_concat_mix")
   assert_true(mp_reg.length() > 0 && !fmp.contains(inc + "(l " + mp_reg + ")") && !fmp.contains(dec + "(l " + mp_reg + ")"), "mut_param_assign_move must move " + mp_reg + ":\n" + fmp)
 }
+
+///|
+test "dead LSCall discard and Array.pop/remove fast paths" {
+  let src =
+  #|val struct FlatPod { a : Int; b : Double; c : Int64 }
+  #|val struct FlatRc { a : String; b : Int; c : String }
+  #|val struct BigPod { a : Int; b : Int; c : Int; d : Int }
+  #|val struct BigRc { a : String; b : Int; c : String; d : Int }
+  #|struct OptHolder { o : Option[Double] }
+  #|fn mk_big_pod(x : Int) -> BigPod { BigPod::{ a: x, b: x + 1, c: x + 2, d: x + 3 } }
+  #|fn mk_big_rc(x : Int) -> BigRc { BigRc::{ a: "a_" + x.to_string(), b: x, c: "c_" + x.to_string(), d: x + 1 } }
+  #|fn mk_res_pod(ok : Bool, x : Double) -> Result[Double, Int64] { if ok { Ok(x) } else { Err(7L) } }
+  #|fn mk_res_rc(ok : Bool, x : Int) -> Result[String, String] { if ok { Ok("ok_" + x.to_string()) } else { Err("er_" + x.to_string()) } }
+  #|fn mk_tup_pod(x : Int) -> (Int, Int, Int, Int) { (x, x + 1, x + 2, x + 3) }
+  #|fn mk_tup_rc(x : Int) -> (String, Int, String, Int) { ("t_" + x.to_string(), x, "u_" + x.to_string(), x) }
+  #|pub fn pop_disc_int(a : Array[Int]) -> Unit { ignore(a.pop()) }
+  #|pub fn pop_disc_double(a : Array[Double]) -> Unit { let _ = a.pop(); () }
+  #|pub fn pop_disc_flat_pod(a : Array[FlatPod]) -> Unit { ignore(a.pop()) }
+  #|pub fn pop_disc_str(a : Array[String]) -> Unit { ignore(a.pop()) }
+  #|pub fn pop_disc_flat_rc(a : Array[FlatRc]) -> Unit { ignore(a.pop()) }
+  #|pub fn rem_disc_flat_pod(a : Array[FlatPod], i : Int) -> Unit { ignore(a.remove(i)) }
+  #|pub fn rem_disc_flat_rc(a : Array[FlatRc], i : Int) -> Unit { ignore(a.remove(i)) }
+  #|pub fn pop_stack_double(a : Array[Double]) -> Double { match a.pop() { Some(x) => x; None => 0.0 } }
+  #|pub fn pop_stack_i64(a : Array[Int64]) -> Int64 { match a.pop() { Some(x) => x; None => 0L } }
+  #|pub fn disc_sret_val_pod(x : Int) -> Unit { ignore(mk_big_pod(x)) }
+  #|pub fn disc_sret_val_rc(x : Int) -> Unit { mk_big_rc(x); () }
+  #|pub fn disc_sret_res_pod(ok : Bool, x : Double) -> Unit { ignore(mk_res_pod(ok, x)) }
+  #|pub fn disc_sret_res_rc(ok : Bool, x : Int) -> Unit { let _ = mk_res_rc(ok, x); () }
+  #|pub fn disc_sret_tup_pod(x : Int) -> Unit { ignore(mk_tup_pod(x)) }
+  #|pub fn disc_sret_tup_rc(x : Int) -> Unit { mk_tup_rc(x); () }
+  #|pub fn pop_esc_ret(a : Array[Double]) -> Option[Double] { a.pop() }
+  #|pub fn pop_esc_struct(a : Array[Double]) -> Double {
+  #|  let h = OptHolder::{ o: a.pop() }
+  #|  match h.o { Some(x) => x; None => 0.0 }
+  #|}
+  #|pub fn pop_esc_arr(a : Array[Double], out : Array[Option[Double]]) -> Unit {
+  #|  out.push(a.pop())
+  #|}
+  #|pub fn flat_get_disc(a : Array[FlatPod], i : Int) -> Unit { ignore(a[i]) }
+  let cr = check_source_files_full("dead_call_pop_pr8", ["pr8.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let raw = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, false, "amd64_sysv").ssa
+  for fn_name in ["pop_disc_int", "pop_disc_double", "pop_disc_flat_pod"] {
+    let f = pir_t_extract_fn(raw, fn_name)
+    assert_true(f.length() > 0, "missing " + fn_name)
+    assert_true(!f.contains("$pion_box2_m0005") && !f.contains("$pion_alloc_uninit") && !f.contains("@pir_pop_n_") && !f.contains("$pion_rc_"), fn_name + ":\n" + f)
+  }
+  for fn_name in ["pop_disc_str", "pop_disc_flat_rc"] {
+    let f = pir_t_extract_fn(raw, fn_name)
+    assert_true(f.length() > 0, "missing " + fn_name)
+    assert_true(!f.contains("$pion_box2_m0005") && !f.contains("$pion_alloc_uninit") && f.contains("$pion_rc_dec"), fn_name + ":\n" + f)
+  }
+  let rpod = pir_t_extract_fn(raw, "rem_disc_flat_pod")
+  assert_true(rpod.length() > 0 && !rpod.contains("$pion_alloc_uninit") && !rpod.contains("$pion_rc_dec"), "rem_disc_flat_pod:\n" + rpod)
+  let rrc = pir_t_extract_fn(raw, "rem_disc_flat_rc")
+  assert_true(rrc.length() > 0 && !rrc.contains("$pion_alloc_uninit"), "rem_disc_flat_rc:\n" + rrc)
+  let st_pos = match t_str_find(rrc, "storel ") { Some(i) => i; None => -1 }
+  let dec_pos = match t_str_find(rrc, "$pion_rc_dec") { Some(i) => i; None => -1 }
+  assert_true(st_pos >= 0 && dec_pos > st_pos, "rem_disc_flat_rc rc_dec must follow storel:\n" + rrc)
+  for fn_name in ["pop_stack_double", "pop_stack_i64"] {
+    let f = pir_t_extract_fn(raw, fn_name)
+    assert_true(f.length() > 0 && !f.contains("$pion_box2_m0005") && f.contains("@pir_pops_s_"), fn_name + ":\n" + f)
+  }
+  for fn_name in ["disc_sret_val_pod", "disc_sret_res_pod", "disc_sret_tup_pod"] {
+    let f = pir_t_extract_fn(raw, fn_name)
+    assert_true(f.length() > 0 && !f.contains("$pion_box2_m0005") && !f.contains("$pion_alloc_uninit") && !f.contains("sret_rok"), fn_name + ":\n" + f)
+  }
+  for fn_name in ["disc_sret_val_rc", "disc_sret_res_rc", "disc_sret_tup_rc"] {
+    let f = pir_t_extract_fn(raw, fn_name)
+    assert_true(f.length() > 0 && !f.contains("$pion_box2_m0005") && !f.contains("$pion_alloc_uninit") && !f.contains("sret_rok") && f.contains("$pion_rc_dec"), fn_name + ":\n" + f)
+  }
+  for fn_name in ["pop_esc_struct", "pop_esc_arr"] {
+    let f = pir_t_extract_fn(raw, fn_name)
+    assert_true(f.length() > 0 && (f.contains("$pion_box2_m0005") || f.contains("call $pion_box2")), "escaping " + fn_name + ":\n" + f)
+  }
+  let eret = pir_t_extract_fn(raw, "pop_esc_ret")
+  assert_true(eret.length() > 0 && eret.contains("%__sret") && eret.contains("@pir_pops_s_"), "sret pop_esc_ret:\n" + eret)
+  let fg = pir_t_extract_fn(raw, "flat_get_disc")
+  assert_true(fg.length() > 0 && !fg.contains("$pion_alloc_uninit") && !fg.contains("$pion_box"), "flat_get_disc:\n" + fg)
+  let ssrc =
+  #|struct SBox { s : Strong[Int] }
+  #|fn mk_strong(out : Array[Weak[Int]]) -> Strong[Int] {
+  #|  let s = Strong::new(42)
+  #|  out.push(s.downgrade())
+  #|  s
+  #|}
+  #|fn mk_strong_box(out : Array[Weak[Int]]) -> SBox { SBox::{ s: mk_strong(out) } }
+  #|fn check_alive(out : Array[Weak[Int]]) -> Bool { out[out.length() - 1].is_alive() }
+  #|pub fn keep_strong(out : Array[Weak[Int]]) -> Bool {
+  #|  let keep = mk_strong(out)
+  #|  check_alive(out)
+  #|}
+  #|pub fn keep_strong_box(out : Array[Weak[Int]]) -> Bool {
+  #|  let keep = mk_strong_box(out)
+  #|  check_alive(out)
+  #|}
+  #|pub fn keep_strong_pop(xs : Array[Strong[Int]], out : Array[Weak[Int]]) -> Bool {
+  #|  let keep = xs.pop()
+  #|  check_alive(out)
+  #|}
+  #|pub fn keep_strong_rem(xs : Array[Strong[Int]], out : Array[Weak[Int]]) -> Bool {
+  #|  let keep = xs.remove(0)
+  #|  check_alive(out)
+  #|}
+  let scr = check_source_files_full("dead_call_strong_pr8", ["pr8s.pion"], [ssrc])
+  assert_true(scr.diagnostics.length() == 0, check_result_to_json(scr.diagnostics))
+  let sraw = emit_qbe_package_with_tc_target(scr.pkg, scr.tc, false, "amd64_sysv").ssa
+  for fn_name in ["keep_strong", "keep_strong_box", "keep_strong_pop", "keep_strong_rem"] {
+    let f = pir_t_extract_fn(sraw, fn_name)
+    let call_pos = match t_str_find(f, "call $pion_fn_check_alive") { Some(i) => i; None => -1 }
+    let dec_pos = match t_str_find(f, "$pion_rc_dec") { Some(i) => i; None => -1 }
+    assert_true(call_pos >= 0 && dec_pos > call_pos, fn_name + " must keep binding alive past check_alive:\n" + f)
+  }
+}

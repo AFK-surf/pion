@@ -3637,6 +3637,7 @@ fn qbe_emit_arr_remove(
   av_reg : String,
   il : String,
   raw_elem : Ty,
+  discard~ : Bool = false,
 ) -> QbeVal {
   let elem = subst_ty(raw_elem, g.cur_type_subst)
   let alen = qbe_tmp(g)
@@ -3658,15 +3659,27 @@ fn qbe_emit_arr_remove(
   qbe_emit(g, n1 + " =l sub " + alen + ", 1")
   let flat_info = qbe_flat_elem_field_tys(g, elem)
   let flat_stride = qbe_flat_pod_stride(g, elem)
+  let disc_rc : Array[(String, Ty)] = []
   let res_reg = match flat_info {
     Some(ftys) => {
       let ep = qbe_emit_arr_elem_addr(g, dp, il, flat_stride)
-      qbe_emit_flat_materialize(g, ep, ftys, false)
+      if discard {
+        for fi, ft in ftys {
+          if pir_needs_rc(g, ft) {
+            let fv = qbe_tmp(g)
+            qbe_emit3(g, fv, " =l loadl ", pir_off_ptr(g, ep, fi * 8))
+            disc_rc.push((fv, ft))
+          }
+        }
+        "0"
+      } else { qbe_emit_flat_materialize(g, ep, ftys, false) }
     }
-    None => {
-      let ep = qbe_emit_arr_ep_ty(g, dp, il, elem)
-      qbe_load_arr_elem(g, ep, elem)
-    }
+    None =>
+      if discard && !pir_needs_rc(g, elem) { "0" } else {
+        let ep = qbe_emit_arr_ep_ty(g, dp, il, elem)
+        let fv = qbe_load_arr_elem(g, ep, elem)
+        if discard { disc_rc.push((fv, elem)); "0" } else { fv }
+      }
   }
   let tail_cnt = qbe_tmp(g)
   let has_tail = qbe_tmp(g)
@@ -3702,6 +3715,10 @@ fn qbe_emit_arr_remove(
   qbe_emit_term(g, "jmp " + l_done)
   qbe_emit_lbl(g, l_done)
   qbe_emit(g, "storel " + n1 + ", " + av_reg)
+  if discard {
+    for p in disc_rc { qbe_rc_dec(g, p.0, p.1) }
+    return qval("0", TUnit)
+  }
   qval(res_reg, elem)
 }
 

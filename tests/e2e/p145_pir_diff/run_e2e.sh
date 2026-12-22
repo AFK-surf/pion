@@ -2573,9 +2573,9 @@ for MODE in dev rel; do
   PSSA="$TMP_DIR/p_pop_1_${MODE}.ssa"
   PION_CACHE_DIR="$TMP_DIR/cas_pop_1_${MODE}" \
     "$PIONC" build $FLAG --emit-ssa "$PSSA" -o "$PBIN" "$TMP_DIR/p_array_pop_boxed_none.pion"
-  PIR_POPS="$(grep -c '^@pir_pop_n_' "$PSSA" || true)"
+  PIR_POPS="$(grep -cE '^@pir_pops?_n_' "$PSSA" || true)"
   if [ "$PIR_POPS" -lt 19 ]; then
-    echo "FAIL: p_array_pop_boxed_none $MODE expected >=19 PIR @pir_pop_n_ sites (run_pop + 18 in main), got $PIR_POPS" >&2
+    echo "FAIL: p_array_pop_boxed_none $MODE expected >=19 PIR @pir_pop_n_/@pir_pops_n_ sites (run_pop + 18 in main), got $PIR_POPS" >&2
     exit 1
   fi
   GOT_POP="$("$PBIN")"
