@@ -390,6 +390,199 @@ fn drv_win_msvc_link_flags(
 }
 
 ///|
+fn drv_apple_ld_opt_arity(tok : String) -> Int {
+  if tok == "-rpath" ||
+    tok == "-oso_prefix" ||
+    tok == "-install_name" ||
+    tok == "-dylib_install_name" ||
+    tok == "-dylib_id" ||
+    tok == "-final_output" ||
+    tok == "-syslibroot" ||
+    tok == "-filelist" ||
+    tok == "-force_load" ||
+    tok == "-order_file" ||
+    tok == "-e" ||
+    tok == "-u" ||
+    tok == "-exported_symbol" ||
+    tok == "-unexported_symbol" ||
+    tok == "-exported_symbols_list" ||
+    tok == "-unexported_symbols_list" ||
+    tok == "-framework" ||
+    tok == "-weak_framework" ||
+    tok == "-reexport_framework" ||
+    tok == "-reexport_library" ||
+    tok == "-weak_library" ||
+    tok == "-compatibility_version" ||
+    tok == "-current_version" ||
+    tok == "-o" ||
+    tok == "-L" ||
+    tok == "-F" ||
+    tok == "-l" {
+    1
+  } else if tok == "-alias" || tok == "-segaddr" {
+    2
+  } else if tok == "-sectcreate" || tok == "-segprot" || tok == "-platform_version" {
+    3
+  } else {
+    0
+  }
+}
+
+///|
+/// Matches an exact Apple linker option token passed through `-Xlinker <tok>`
+/// or a comma-separated item of `-Wl,a,b`. Bare driver flags are ignored so
+/// they cannot impersonate linker overrides, and values consumed by a preceding
+/// option (e.g. `-Xlinker -rpath -Xlinker -oso_prefix` or
+/// `-Wl,-segaddr,__TEXT,-reproducible`) never match.
+fn drv_flags_has_apple_ld_opt(flags : Array[String], opt : String) -> Bool {
+  let mut skip = 0
+  let mut i = 0
+  while i < flags.length() {
+    let fl = flags[i]
+    if fl == "-Xlinker" && i + 1 < flags.length() {
+      i = i + 1
+      let tok = flags[i]
+      if skip > 0 {
+        skip = skip - 1
+      } else if tok == opt {
+        return true
+      } else {
+        skip = drv_apple_ld_opt_arity(tok)
+      }
+    } else if drv_starts_with(fl, "-Wl,") {
+      let body = slice_str(fl, 4, fl.length())
+      let n = body.length()
+      let mut start = 0
+      let mut j = 0
+      while j <= n {
+        if j == n || str_code_at(body, j) == 44 {
+          let tok = slice_str(body, start, j)
+          if skip > 0 {
+            skip = skip - 1
+          } else if tok == opt {
+            return true
+          } else {
+            skip = drv_apple_ld_opt_arity(tok)
+          }
+          start = j + 1
+        }
+        j = j + 1
+      }
+    } else if skip > 0 {
+      skip = skip - 1
+    } else {
+      skip = drv_apple_ld_opt_arity(fl)
+    }
+    i = i + 1
+  }
+  false
+}
+
+///|
+fn drv_flags_has_objc_stubs(flags : Array[String]) -> Bool {
+  drv_flags_has_apple_ld_opt(flags, "-objc_stubs_small") ||
+  drv_flags_has_apple_ld_opt(flags, "-objc_stubs_fast")
+}
+
+///|
+fn drv_flags_has_reproducible(flags : Array[String]) -> Bool {
+  drv_flags_has_apple_ld_opt(flags, "-reproducible")
+}
+
+///|
+fn drv_flags_has_oso_prefix(flags : Array[String]) -> Bool {
+  drv_flags_has_apple_ld_opt(flags, "-oso_prefix")
+}
+
+///|
+/// Returns the directory prefix (ending with `/`) of the first cached
+/// `cstub_*.o` object located under `<cache_dir>/obj/` in `obj_paths` or
+/// `extra_objs`, for Apple `ld` `-oso_prefix` so `N_OSO` entries drop the cache
+/// directory path. Matching uses normalized/canonical paths, but the returned
+/// prefix preserves the object path's exact spelling (Apple `ld` strips
+/// `-oso_prefix` verbatim): absolute paths return the literal prefix, and
+/// relative paths prepend the real cwd without normalizing the relative suffix.
+fn drv_cstub_oso_prefix(
+  world : World,
+  cache_dir : String,
+  obj_paths : Array[String],
+  extra_objs : Array[String],
+) -> String {
+  if cache_dir.length() == 0 {
+    return ""
+  }
+  let base_dir = drv_strip_trailing_slash(drv_normalize_path(cache_dir))
+  let cache_obj = if base_dir == "/" { "/obj" } else { base_dir + "/obj" }
+  let mut cache_obj_abs = ""
+  let lists = [obj_paths, extra_objs]
+  let mut li = 0
+  while li < lists.length() {
+    let paths = lists[li]
+    let mut i = 0
+    while i < paths.length() {
+      let (raw_dir, base) = drv_split_dir_base(world, paths[i])
+      if drv_starts_with(base, "cstub_") &&
+        drv_ends_with(base, ".o") &&
+        raw_dir.length() > 0 &&
+        raw_dir != "." {
+        let norm_dir = drv_strip_trailing_slash(drv_normalize_path(raw_dir))
+        let mut matched = norm_dir == cache_obj
+        if !matched {
+          if cache_obj_abs.length() == 0 {
+            cache_obj_abs = drv_strip_trailing_slash(drv_canon_dir(world, cache_obj))
+          }
+          matched = drv_strip_trailing_slash(drv_canon_dir(world, norm_dir)) == cache_obj_abs
+        }
+        if matched {
+          let raw_prefix = slice_str(paths[i], 0, paths[i].length() - base.length())
+          if drv_starts_with(raw_prefix, "/") {
+            return raw_prefix
+          }
+          let real_cwd = drv_strip_trailing_slash(drv_canon_dir(world, "."))
+          return (if real_cwd == "/" { "/" } else { real_cwd + "/" }) + raw_prefix
+        }
+      }
+      i = i + 1
+    }
+    li = li + 1
+  }
+  ""
+}
+
+///|
+/// Default reproducible link flags for native Apple `ld` invoked through a C
+/// driver. Uses `-Xlinker` for `-oso_prefix` so cache paths containing commas
+/// are passed intact instead of split by `-Wl,`.
+fn drv_apple_repro_cc_flags(
+  qbe_target : String,
+  is_zig : Bool,
+  opts : DrvLinkOpts,
+  has_objc_stubs_small : Bool,
+  has_reproducible : Bool,
+  oso_prefix : String,
+) -> Array[String] {
+  if !drv_target_is_apple(qbe_target) ||
+    is_zig ||
+    drv_flags_has_explicit_ld(opts.flags) {
+    return []
+  }
+  let out : Array[String] = []
+  if has_reproducible && !drv_flags_has_reproducible(opts.flags) {
+    out.push("-Wl,-reproducible")
+  }
+  if has_objc_stubs_small && !drv_flags_has_objc_stubs(opts.flags) {
+    out.push("-Wl,-objc_stubs_small")
+  }
+  if oso_prefix.length() > 0 && !drv_flags_has_oso_prefix(opts.flags) {
+    out.push("-Xlinker")
+    out.push("-oso_prefix")
+    out.push("-Xlinker")
+    out.push(oso_prefix)
+  }
+  out
+}
+
+///|
 /// Builds the C/C++ driver link argv (and optional response file path) for
 /// `drv_link_objects_to` when direct Apple `ld` is not used.
 fn drv_build_cc_link_argv(
@@ -405,6 +598,9 @@ fn drv_build_cc_link_argv(
   prov_path : String,
   final_bin : String,
   sign_id : String,
+  has_objc_stubs_small : Bool,
+  has_reproducible : Bool,
+  oso_prefix : String,
 ) -> (Array[String], String) {
   let ld_argv : Array[String] = drv_cc_head(world, qbe_target, driver, opts.has_cxx)
   let tflags = drv_target_cc_flags(world, qbe_target, sysroot)
@@ -458,6 +654,19 @@ fn drv_build_cc_link_argv(
   drv_push_repro_link_flags(ld_argv, qbe_target, is_win_msvc, drv_is_zig_cc(world, driver))
   if drv_target_is_apple(qbe_target) {
     ld_argv.push("-Wl,-dead_strip")
+    let repro_fl = drv_apple_repro_cc_flags(
+      qbe_target,
+      drv_is_zig_cc(world, driver),
+      opts,
+      has_objc_stubs_small,
+      has_reproducible,
+      oso_prefix,
+    )
+    let mut rfi = 0
+    while rfi < repro_fl.length() {
+      ld_argv.push(repro_fl[rfi])
+      rfi = rfi + 1
+    }
     if sign_id != "" {
       ld_argv.push("-Wl,-final_output," + sign_id)
     }
@@ -519,6 +728,9 @@ fn drv_build_shared_link_argv(
   fast_ld_flag : String,
   prov_path : String,
   out_path : String,
+  has_objc_stubs_small : Bool,
+  has_reproducible : Bool,
+  oso_prefix : String,
 ) -> (Array[String], String) {
   let ld_argv : Array[String] = drv_cc_head(world, qbe_target, driver, opts.has_cxx)
   if drv_is_zig_cc(world, driver) {
@@ -553,6 +765,19 @@ fn drv_build_shared_link_argv(
   drv_push_repro_link_flags(ld_argv, qbe_target, is_win_msvc, drv_is_zig_cc(world, driver))
   if drv_target_is_apple(qbe_target) {
     ld_argv.push("-dynamiclib")
+    let repro_fl = drv_apple_repro_cc_flags(
+      qbe_target,
+      drv_is_zig_cc(world, driver),
+      opts,
+      has_objc_stubs_small,
+      has_reproducible,
+      oso_prefix,
+    )
+    let mut rfi = 0
+    while rfi < repro_fl.length() {
+      ld_argv.push(repro_fl[rfi])
+      rfi = rfi + 1
+    }
     if !drv_has_install_name(opts.flags) {
       let (_, name) = drv_split_dir_base(world, out_path)
       ld_argv.push("-install_name")

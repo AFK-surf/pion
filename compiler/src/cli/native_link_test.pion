@@ -606,3 +606,737 @@ test "Windows MSVC /OPT:REF /OPT:SAFEICF defaults, guardrails, tail order, and C
     panic("user /OPT: overrides did not change MSVC link context key")
   }
 }
+
+///|
+test "apple reproducible linker flag helpers and argv ordering" (w : World) {
+  // Exact token matching for -Xlinker and -Wl, lists (bare flags and path substrings ignored).
+  if drv_flags_has_reproducible(["-reproducible"]) ||
+    !drv_flags_has_reproducible(["-Xlinker", "-reproducible"]) ||
+    !drv_flags_has_reproducible(["-Wl,-dead_strip,-reproducible"]) ||
+    drv_flags_has_reproducible(["-Wl,-rpath,/tmp/-reproducible/lib"]) ||
+    drv_flags_has_reproducible(["-Xlinker", "/tmp/-reproducible"]) ||
+    drv_flags_has_reproducible(["-Wl,"]) {
+    panic("unexpected drv_flags_has_reproducible result")
+  }
+  if drv_flags_has_objc_stubs(["-objc_stubs_small"]) ||
+    drv_flags_has_objc_stubs(["-objc_stubs_fast"]) ||
+    !drv_flags_has_objc_stubs(["-Xlinker", "-objc_stubs_fast"]) ||
+    !drv_flags_has_objc_stubs(["-Wl,-objc_stubs_small,-dead_strip"]) ||
+    drv_flags_has_objc_stubs(["-Wl,-rpath,/tmp/-objc_stubs_small/lib"]) {
+    panic("unexpected drv_flags_has_objc_stubs result")
+  }
+  if drv_flags_has_oso_prefix(["-oso_prefix", "/tmp/"]) ||
+    !drv_flags_has_oso_prefix(["-Xlinker", "-oso_prefix", "-Xlinker", "/tmp/"]) ||
+    !drv_flags_has_oso_prefix(["-Wl,-oso_prefix,/tmp/"]) ||
+    drv_flags_has_oso_prefix(["-Wl,-rpath,/tmp/-oso_prefix/lib"]) ||
+    drv_flags_has_oso_prefix(["-Xlinker", "-rpath", "-Xlinker", "-oso_prefix"]) ||
+    drv_flags_has_reproducible(["-Xlinker", "-oso_prefix", "-Xlinker", "-reproducible"]) ||
+    drv_flags_has_reproducible(["-Wl,-rpath,-reproducible,-objc_stubs_small"]) ||
+    !drv_flags_has_objc_stubs(["-Wl,-rpath,-reproducible,-objc_stubs_small"]) ||
+    drv_flags_has_reproducible(["-Wl,-sectcreate,__TEXT,-reproducible,/tmp/f"]) ||
+    drv_flags_has_reproducible(["-Wl,-force_load,-reproducible"]) ||
+    drv_flags_has_reproducible(["-Wl,-order_file,-reproducible"]) ||
+    drv_flags_has_reproducible(["-Wl,-e,-reproducible"]) ||
+    drv_flags_has_reproducible(["-Wl,-u,-reproducible"]) ||
+    drv_flags_has_reproducible(["-Wl,-exported_symbol,-reproducible"]) ||
+    drv_flags_has_reproducible(["-Wl,-unexported_symbol,-reproducible"]) ||
+    drv_flags_has_reproducible(["-Wl,-segaddr,__TEXT,-reproducible"]) ||
+    !drv_flags_has_reproducible(["-Wl,-segaddr,__TEXT,0x1000,-reproducible"]) ||
+    drv_flags_has_reproducible(["-Xlinker", "-alias", "-Xlinker", "_a", "-Xlinker", "-reproducible"]) ||
+    !drv_flags_has_reproducible(["-Xlinker", "-alias", "-Xlinker", "_a", "-Xlinker", "_b", "-Xlinker", "-reproducible"]) {
+    panic("unexpected drv_flags_has_oso_prefix result")
+  }
+
+  // cstub_*.o directory extraction scoped to <cache_dir>/obj/, preserving exact spelling.
+  let real_cwd = drv_strip_trailing_slash(drv_canon_dir(w, "."))
+  let cwd_prefix = if real_cwd == "/" { "/" } else { real_cwd + "/" }
+  let rel_cache = "tmp-repro-cache-rel"
+  let got_rel_oso = drv_cstub_oso_prefix(w, rel_cache, [rel_cache + "/obj/cstub_rel.o"], [])
+  let got_dot_oso = drv_cstub_oso_prefix(w, "./rel", ["./rel/obj/cstub_a.o"], [])
+  let got_dotdot_oso = drv_cstub_oso_prefix(w, "../rel", ["../rel/obj/cstub_a.o"], [])
+  if drv_cstub_oso_prefix(w, "", ["/tmp/obj/cstub_a.o"], []) != "" ||
+    drv_cstub_oso_prefix(w, "/tmp/cache", [], []) != "" ||
+    drv_cstub_oso_prefix(w, "/tmp/cache", ["/tmp/cache/obj/app.o", "cstub_local.o"], []) != "" ||
+    drv_cstub_oso_prefix(w, "/tmp/cache", ["vendor/cstub_x.o"], []) != "" ||
+    drv_cstub_oso_prefix(w, "/tmp/cache", ["/tmp/other/obj/cstub_x.o"], []) != "" ||
+    drv_cstub_oso_prefix(w, "/tmp/cache", ["/cstub_root.o"], []) != "" ||
+    drv_cstub_oso_prefix(w, "/tmp/cache", ["/tmp/cache/obj/cstub_a.o"], []) != "/tmp/cache/obj/" ||
+    drv_cstub_oso_prefix(w, "/x/cas/", ["/x/cas//obj/cstub_a.o"], []) != "/x/cas//obj/" ||
+    drv_cstub_oso_prefix(w, "/x/cas", ["/x//cas/obj/cstub_a.o"], []) != "/x//cas/obj/" ||
+    drv_cstub_oso_prefix(w, "/x/cas", ["/x/./cas/obj/cstub_a.o"], []) != "/x/./cas/obj/" ||
+    drv_cstub_oso_prefix(w, "/x/cas", ["/x/z/../cas/obj/cstub_a.o"], []) != "/x/z/../cas/obj/" ||
+    drv_cstub_oso_prefix(w, "/tmp/a,b", ["/tmp/a,b/obj/cstub_k.o"], []) != "/tmp/a,b/obj/" ||
+    drv_cstub_oso_prefix(w, "/tmp/cache", ["/tmp/cache/obj//cstub_slash.o"], []) != "/tmp/cache/obj//" ||
+    drv_cstub_oso_prefix(w, "/cache", ["/tmp/app.o"], ["/cache/obj/cstub_ext.o"]) != "/cache/obj/" ||
+    got_rel_oso != cwd_prefix + "tmp-repro-cache-rel/obj/" ||
+    got_dot_oso != cwd_prefix + "./rel/obj/" ||
+    got_dotdot_oso != cwd_prefix + "../rel/obj/" {
+    panic(
+      "unexpected drv_cstub_oso_prefix result: rel=" +
+      got_rel_oso +
+      " dot=" +
+      got_dot_oso +
+      " dotdot=" +
+      got_dotdot_oso +
+      " cwd=" +
+      cwd_prefix,
+    )
+  }
+
+  // Three-state Apple ld probe output classifier and cache parser.
+  if drv_apple_ld_probe_state(1, "ld: no object files specified\n") != 1 ||
+    drv_apple_ld_probe_state(1, "ld: no input files\n") != 1 ||
+    drv_apple_ld_probe_state(1, "ld: unknown options: -objc_stubs_small \n") != 0 ||
+    drv_apple_ld_probe_state(1, "ld: unknown option: -reproducible\nld: no object files specified\n") != 0 ||
+    drv_apple_ld_probe_state(1, "") != -1 ||
+    drv_apple_ld_probe_state(1, "Agreeing to the Xcode/iOS license requires admin privileges") != -1 ||
+    drv_apple_ld_probe_state(-1, "ld: no object files specified\n") != -1 ||
+    drv_apple_ld_probe_state(137, "ld: no object files specified\n") != -1 {
+    panic("unexpected drv_apple_ld_probe_state result")
+  }
+  match drv_parse_apple_ld_repro_cache("1,0") {
+    Some((o, r)) =>
+      if !o || r {
+        panic("drv_parse_apple_ld_repro_cache(1,0) returned wrong tuple")
+      }
+    None => panic("drv_parse_apple_ld_repro_cache(1,0) returned None")
+  }
+  match drv_parse_apple_ld_repro_cache("0,1") {
+    Some((o, r)) =>
+      if o || !r {
+        panic("drv_parse_apple_ld_repro_cache(0,1) returned wrong tuple")
+      }
+    None => panic("drv_parse_apple_ld_repro_cache(0,1) returned None")
+  }
+  if drv_parse_apple_ld_repro_cache("1,2") is Some(_) {
+    panic("drv_parse_apple_ld_repro_cache accepted invalid value")
+  }
+
+  // drv_apple_repro_cc_flags gating, order, user overrides, and -Xlinker comma safety.
+  let empty = drv_link_opts_empty()
+  let norm = drv_apple_repro_cc_flags("arm64_apple", false, empty, true, true, "/tmp/a,b/obj/")
+  let want_norm = [
+    "-Wl,-reproducible",
+    "-Wl,-objc_stubs_small",
+    "-Xlinker",
+    "-oso_prefix",
+    "-Xlinker",
+    "/tmp/a,b/obj/",
+  ]
+  if norm.length() != want_norm.length() {
+    panic("drv_apple_repro_cc_flags length mismatch")
+  }
+  let mut ni = 0
+  while ni < want_norm.length() {
+    if norm[ni] != want_norm[ni] {
+      panic("drv_apple_repro_cc_flags element mismatch at " + ni.to_string() + ": " + norm[ni])
+    }
+    ni = ni + 1
+  }
+  if drv_apple_repro_cc_flags("amd64_sysv", false, empty, true, true, "/tmp/obj/").length() != 0 ||
+    drv_apple_repro_cc_flags("arm64_apple", true, empty, true, true, "/tmp/obj/").length() != 0 {
+    panic("non-Apple or Zig link should not receive Apple repro flags")
+  }
+  let u_ld = drv_link_opts_empty()
+  u_ld.flags.push("-fuse-ld=lld")
+  let u_ld_path = drv_link_opts_empty()
+  u_ld_path.flags.push("--ld-path=/usr/bin/ld")
+  if drv_apple_repro_cc_flags("arm64_apple", false, u_ld, true, true, "/tmp/obj/").length() != 0 ||
+    drv_apple_repro_cc_flags("arm64_apple", false, u_ld_path, true, true, "/tmp/obj/").length() != 0 {
+    panic("explicit linker flag should suppress Apple repro flags")
+  }
+  let u_ovr = drv_link_opts_empty()
+  u_ovr.flags.push("-Wl,-objc_stubs_fast")
+  u_ovr.flags.push("-Xlinker")
+  u_ovr.flags.push("-reproducible")
+  u_ovr.flags.push("-Wl,-oso_prefix,/custom/")
+  if drv_apple_repro_cc_flags("arm64_apple", false, u_ovr, true, true, "/tmp/obj/").length() != 0 {
+    panic("user overrides should suppress matching Apple repro defaults")
+  }
+  // Bare flags must not suppress Apple repro defaults.
+  let u_bare = drv_link_opts_empty()
+  u_bare.flags.push("-objc_stubs_small")
+  u_bare.flags.push("-reproducible")
+  u_bare.flags.push("-oso_prefix")
+  if drv_apple_repro_cc_flags("arm64_apple", false, u_bare, true, true, "/tmp/obj/").length() != 6 {
+    panic("bare linker flags must not be treated as user overrides")
+  }
+
+  // drv_build_cc_link_argv and drv_build_shared_link_argv order on Apple target.
+  let user_opts = drv_link_opts_empty()
+  user_opts.flags.push("-Wl,-why_load")
+  let (cc_argv, cc_rsp) = drv_build_cc_link_argv(
+    w,
+    "arm64_apple",
+    "clang",
+    false,
+    "",
+    ["/tmp/a,b/obj/cstub_1.o"],
+    "/tmp/libpionrt.a",
+    user_opts,
+    "",
+    "",
+    "/tmp/out",
+    "",
+    true,
+    true,
+    "/tmp/a,b/obj/",
+  )
+  if cc_rsp != "" {
+    let _ = fs_remove(w, cc_rsp)
+  }
+  let i_dead = nl_test_arg_index(cc_argv, "-Wl,-dead_strip")
+  let i_repro = nl_test_arg_index(cc_argv, "-Wl,-reproducible")
+  let i_objc = nl_test_arg_index(cc_argv, "-Wl,-objc_stubs_small")
+  let i_oso = nl_test_arg_index(cc_argv, "-oso_prefix")
+  let i_user = nl_test_arg_index(cc_argv, "-Wl,-why_load")
+  if i_dead < 0 ||
+    !(i_dead < i_repro && i_repro < i_objc && i_objc < i_oso && i_oso + 2 < i_user) ||
+    cc_argv[i_oso - 1] != "-Xlinker" ||
+    cc_argv[i_oso + 1] != "-Xlinker" ||
+    cc_argv[i_oso + 2] != "/tmp/a,b/obj/" {
+    panic("drv_build_cc_link_argv Apple repro order mismatch")
+  }
+
+  let (sh_argv, sh_rsp) = drv_build_shared_link_argv(
+    w,
+    "arm64_apple",
+    "clang",
+    false,
+    "",
+    ["/tmp/a,b/obj/cstub_1.o"],
+    "/tmp/libpionrt.a",
+    user_opts,
+    "",
+    "",
+    "/tmp/libout.dylib",
+    true,
+    true,
+    "/tmp/a,b/obj/",
+  )
+  if sh_rsp != "" {
+    let _ = fs_remove(w, sh_rsp)
+  }
+  let s_dyn = nl_test_arg_index(sh_argv, "-dynamiclib")
+  let s_repro = nl_test_arg_index(sh_argv, "-Wl,-reproducible")
+  let s_objc = nl_test_arg_index(sh_argv, "-Wl,-objc_stubs_small")
+  let s_oso = nl_test_arg_index(sh_argv, "-oso_prefix")
+  let s_user = nl_test_arg_index(sh_argv, "-Wl,-why_load")
+  if s_dyn < 0 ||
+    !(s_dyn < s_repro && s_repro < s_objc && s_objc < s_oso && s_oso + 2 < s_user) ||
+    sh_argv[s_oso - 1] != "-Xlinker" ||
+    sh_argv[s_oso + 1] != "-Xlinker" ||
+    sh_argv[s_oso + 2] != "/tmp/a,b/obj/" {
+    panic("drv_build_shared_link_argv Apple repro order mismatch")
+  }
+
+  // Non-Apple link argv must stay free of Apple repro flags.
+  let (lin_argv, lin_rsp) = drv_build_cc_link_argv(
+    w,
+    "amd64_sysv",
+    "cc",
+    false,
+    "",
+    ["/tmp/obj/cstub_1.o"],
+    "/tmp/libpionrt.a",
+    empty,
+    "",
+    "",
+    "/tmp/out",
+    "",
+    true,
+    true,
+    "/tmp/obj/",
+  )
+  if lin_rsp != "" {
+    let _ = fs_remove(w, lin_rsp)
+  }
+  if nl_test_has_arg(lin_argv, "-Wl,-reproducible") ||
+    nl_test_has_arg(lin_argv, "-Wl,-objc_stubs_small") ||
+    nl_test_has_arg(lin_argv, "-oso_prefix") {
+    panic("Linux link argv unexpectedly received Apple repro flags")
+  }
+
+  // Link context key uses k1a-v6 and records apple_oso without duplicating apple_repro on cc branch.
+  let d = cas_batch_test_dir(w)
+  let saved_cc = env_get(w, "CC")
+  drv_setenv("CC", "clang")
+  let k_apple = drv_effective_link_context_key(w, d, "arm64_apple", "", empty, Map([]))
+  let k_apple_ld = drv_effective_link_context_key(w, d, "arm64_apple", "", u_ld, Map([]))
+  let k_apple_ovr = drv_effective_link_context_key(w, d, "arm64_apple", "", u_ovr, Map([]))
+  nl_test_restore_env("CC", saved_cc)
+  drv_rm_rf(w, d)
+  if drv_find_substr(k_apple, "|linkctx:k1a-v6|", 0) < 0 ||
+    drv_find_substr(k_apple, "|apple_repro:", 0) >= 0 ||
+    drv_find_substr(k_apple, "|apple_oso:1", 0) < 0 ||
+    drv_find_substr(k_apple, d, 0) >= 0 {
+    panic("unexpected Apple link context key: " + k_apple)
+  }
+  if drv_find_substr(k_apple_ld, "|apple_repro:", 0) >= 0 ||
+    drv_find_substr(k_apple_ld, "|apple_oso:0", 0) < 0 ||
+    drv_find_substr(k_apple_ovr, "|apple_repro:", 0) >= 0 ||
+    drv_find_substr(k_apple_ovr, "|apple_oso:0", 0) < 0 {
+    panic("explicit ld or user overrides did not clear Apple oso key")
+  }
+}
+
+///|
+fn nl_test_nonempty_line_count(txt : String) -> Int {
+  let lines = drv_split_lines(txt)
+  let mut n = 0
+  let mut i = 0
+  while i < lines.length() {
+    if drv_trim_ws(lines[i]).length() > 0 {
+      n = n + 1
+    }
+    i = i + 1
+  }
+  n
+}
+
+///|
+test "apple ld repro probe with fake cc and ld" (w : World) {
+  if c_cli_is_windows() != 0 {
+    return
+  }
+  let host_cc = drv_find_tool_path(w, "cc")
+  if host_cc.length() == 0 {
+    panic("host cc not found for fake ld probe test")
+  }
+  let d = cas_batch_test_dir(w)
+  let bin = d + "/bin"
+  let cache1 = d + "/cache1"
+  let cache2 = d + "/cache2"
+  let cache3 = d + "/cache3"
+  let cache4 = d + "/cache4"
+  let log_path = d + "/probe.log"
+  let cc_log_path = d + "/cc_probe.log"
+  fs_mkdir_p(w, bin)
+  fs_mkdir_p(w, cache1)
+  fs_mkdir_p(w, cache2)
+  fs_mkdir_p(w, cache3)
+  fs_mkdir_p(w, cache4)
+
+  let fake_ld_c = d + "/fake_ld.c"
+  let fake_ld = bin + "/fake-ld"
+  let fake_ld_src =
+    "#include <stdio.h>\n" +
+    "#include <stdlib.h>\n" +
+    "#include <string.h>\n" +
+    "int main(int argc, char **argv) {\n" +
+    "  const char *arg = argc > 1 ? argv[1] : \"\";\n" +
+    "  const char *log = getenv(\"FAKE_LD_LOG\");\n" +
+    "  if (log && log[0]) {\n" +
+    "    FILE *f = fopen(log, \"a\");\n" +
+    "    if (f) { fprintf(f, \"%s\\n\", arg); fclose(f); }\n" +
+    "  }\n" +
+    "  const char *mode = getenv(\"FAKE_LD_MODE\");\n" +
+    "  if (!mode) mode = \"err\";\n" +
+    "  if (strcmp(mode, \"both\") == 0) {\n" +
+    "    fprintf(stderr, \"ld: no object files specified\\n\");\n" +
+    "    return 1;\n" +
+    "  }\n" +
+    "  if (strcmp(mode, \"repro_only\") == 0) {\n" +
+    "    if (strcmp(arg, \"-objc_stubs_small\") == 0) {\n" +
+    "      fprintf(stderr, \"ld: unknown option: -objc_stubs_small\\n\");\n" +
+    "      return 1;\n" +
+    "    }\n" +
+    "    fprintf(stderr, \"ld: no object files specified\\n\");\n" +
+    "    return 1;\n" +
+    "  }\n" +
+    "  fprintf(stderr, \"You have not agreed to the Xcode license agreements.\\n\");\n" +
+    "  return 69;\n" +
+    "}\n"
+  match fs_write(w, fake_ld_c, fake_ld_src) {
+    Ok(_) => ()
+    Err(e) => {
+      drv_rm_rf(w, d)
+      panic("write fake_ld.c failed: " + e)
+    }
+  }
+  let (rc_ld_cc, ld_cc_out) = drv_exec_env([host_cc, "-O1", fake_ld_c, "-o", fake_ld], "", 2)
+  if rc_ld_cc != 0 {
+    drv_rm_rf(w, d)
+    panic("compile fake_ld failed: " + ld_cc_out)
+  }
+
+  let fake_cc_c = d + "/fake_cc.c"
+  let fake_cc = bin + "/fake-cc"
+  let fake_cc_src =
+    "#include <stdio.h>\n" +
+    "#include <stdlib.h>\n" +
+    "#include <string.h>\n" +
+    "int main(int argc, char **argv) {\n" +
+    "  int i;\n" +
+    "  const char *log = getenv(\"FAKE_CC_LOG\");\n" +
+    "  if (log && log[0]) {\n" +
+    "    FILE *f = fopen(log, \"a\");\n" +
+    "    if (f) { fprintf(f, \"cc\\n\"); fclose(f); }\n" +
+    "  }\n" +
+    "  for (i = 1; i < argc; i++) {\n" +
+    "    if (strcmp(argv[i], \"-print-prog-name=ld\") == 0) {\n" +
+    "      const char *p = getenv(\"FAKE_LD_PATH\");\n" +
+    "      if (p && p[0]) { printf(\"%s\\n\", p); return 0; }\n" +
+    "      return 1;\n" +
+    "    }\n" +
+    "  }\n" +
+    "  return 1;\n" +
+    "}\n"
+  match fs_write(w, fake_cc_c, fake_cc_src) {
+    Ok(_) => ()
+    Err(e) => {
+      drv_rm_rf(w, d)
+      panic("write fake_cc.c failed: " + e)
+    }
+  }
+  let (rc_cc_cc, cc_cc_out) = drv_exec_env([host_cc, "-O1", fake_cc_c, "-o", fake_cc], "", 2)
+  if rc_cc_cc != 0 {
+    drv_rm_rf(w, d)
+    panic("compile fake_cc failed: " + cc_cc_out)
+  }
+
+  let saved_cc = env_get(w, "CC")
+  let saved_tc = env_get(w, "TOOLCHAINS")
+  let saved_mode = env_get(w, "FAKE_LD_MODE")
+  let saved_ld = env_get(w, "FAKE_LD_PATH")
+  let saved_log = env_get(w, "FAKE_LD_LOG")
+  let saved_cc_log = env_get(w, "FAKE_CC_LOG")
+  drv_setenv("CC", fake_cc)
+  drv_setenv("TOOLCHAINS", "")
+  drv_setenv("FAKE_LD_PATH", fake_ld)
+  drv_setenv("FAKE_LD_LOG", log_path)
+  drv_setenv("FAKE_CC_LOG", cc_log_path)
+
+  let driver = drv_resolve_cc_driver(w, "arm64_apple", false)
+  let empty = drv_link_opts_empty()
+  let empty_at : AppleTools = { ok: false, clang_bin: "", ld_bin: "", sdk_path: "", macos_ver: "" }
+
+  // 1) Both flags supported via CC=<fake-cc>: returns (true, true) and hits mem + disk cache
+  //    with zero extra fake-cc or fake-ld invocations.
+  drv_setenv("FAKE_LD_MODE", "both")
+  let memo1 : Map[String, String] = Map()
+  let p1 = drv_probe_apple_ld_repro_flags(w, cache1, "arm64_apple", empty_at, driver, empty, memo1)
+  let log1 = match fs_read(w, log_path) {
+    Ok(t) => nl_test_nonempty_line_count(t)
+    Err(_) => 0
+  }
+  let cc_log1 = match fs_read(w, cc_log_path) {
+    Ok(t) => nl_test_nonempty_line_count(t)
+    Err(_) => 0
+  }
+  let p1_mem = drv_probe_apple_ld_repro_flags(w, cache1, "arm64_apple", empty_at, driver, empty, memo1)
+  let p1_disk = drv_probe_apple_ld_repro_flags(w, cache1, "arm64_apple", empty_at, driver, empty, Map([]))
+  let log1_after = match fs_read(w, log_path) {
+    Ok(t) => nl_test_nonempty_line_count(t)
+    Err(_) => 0
+  }
+  let cc_log1_after = match fs_read(w, cc_log_path) {
+    Ok(t) => nl_test_nonempty_line_count(t)
+    Err(_) => 0
+  }
+  let ccver1 = if fs_is_dir(w, cache1 + "/ccver") { fs_list_dir(w, cache1 + "/ccver") } else { [] }
+  let mut ccver1_has_11 = false
+  let mut ccver1_has_ld = false
+  let mut c1i = 0
+  while c1i < ccver1.length() {
+    match fs_read(w, cache1 + "/ccver/" + ccver1[c1i]) {
+      Ok(t) =>
+        if t == "1,1" {
+          ccver1_has_11 = true
+        } else if t == fake_ld {
+          ccver1_has_ld = true
+        }
+      Err(_) => ()
+    }
+    c1i = c1i + 1
+  }
+
+  // 2) Only -reproducible supported: returns (false, true) and writes "0,1" to disk cache.
+  drv_setenv("FAKE_LD_MODE", "repro_only")
+  let p2 = drv_probe_apple_ld_repro_flags(w, cache2, "arm64_apple", empty_at, driver, empty, Map([]))
+  let log2 = match fs_read(w, log_path) {
+    Ok(t) => nl_test_nonempty_line_count(t)
+    Err(_) => 0
+  }
+  let ccver2 = if fs_is_dir(w, cache2 + "/ccver") { fs_list_dir(w, cache2 + "/ccver") } else { [] }
+  let mut ccver2_has_01 = false
+  let mut c2i = 0
+  while c2i < ccver2.length() {
+    match fs_read(w, cache2 + "/ccver/" + ccver2[c2i]) {
+      Ok(t) => if t == "0,1" { ccver2_has_01 = true }
+      Err(_) => ()
+    }
+    c2i = c2i + 1
+  }
+
+  // 3) Indeterminate error output: returns (false, false) and writes neither repro disk nor mem cache.
+  drv_setenv("FAKE_LD_MODE", "err")
+  let memo3 : Map[String, String] = Map()
+  let p3 = drv_probe_apple_ld_repro_flags(w, cache3, "arm64_apple", empty_at, driver, empty, memo3)
+  let ccver3 = if fs_is_dir(w, cache3 + "/ccver") { fs_list_dir(w, cache3 + "/ccver") } else { [] }
+  let mut ccver3_has_repro = false
+  let mut c3i = 0
+  while c3i < ccver3.length() {
+    match fs_read(w, cache3 + "/ccver/" + ccver3[c3i]) {
+      Ok(t) => if drv_parse_apple_ld_repro_cache(t) is Some(_) { ccver3_has_repro = true }
+      Err(_) => ()
+    }
+    c3i = c3i + 1
+  }
+  let mem3 = memo3.get("__apple_ld_repro_v1__:" + fake_ld)
+
+  // 4) Failed driver -print-prog-name=ld resolution must not write disk cache.
+  drv_setenv("FAKE_LD_PATH", "")
+  let p4 = drv_probe_apple_ld_repro_flags(w, cache4, "arm64_apple", empty_at, driver, empty, Map([]))
+  let ccver4 = if fs_is_dir(w, cache4 + "/ccver") { fs_list_dir(w, cache4 + "/ccver") } else { [] }
+
+  nl_test_restore_env("FAKE_CC_LOG", saved_cc_log)
+  nl_test_restore_env("FAKE_LD_LOG", saved_log)
+  nl_test_restore_env("FAKE_LD_PATH", saved_ld)
+  nl_test_restore_env("FAKE_LD_MODE", saved_mode)
+  nl_test_restore_env("TOOLCHAINS", saved_tc)
+  nl_test_restore_env("CC", saved_cc)
+  drv_rm_rf(w, d)
+
+  if driver != fake_cc {
+    panic("expected drv_resolve_cc_driver to honor CC=" + fake_cc + ", got " + driver)
+  }
+  if p1 != (true, true) || p1_mem != (true, true) || p1_disk != (true, true) {
+    panic("expected (true, true) for fake ld mode=both")
+  }
+  if cc_log1 != 1 || cc_log1_after != 1 {
+    panic("expected 1 cold cc probe and 0 warm cc probes, got " + cc_log1.to_string() + " -> " + cc_log1_after.to_string())
+  }
+  if log1 != 2 || log1_after != 2 {
+    panic("expected 2 cold ld probes and 0 warm probes, got " + log1.to_string() + " -> " + log1_after.to_string())
+  }
+  if ccver1.length() != 2 || !ccver1_has_11 || !ccver1_has_ld {
+    panic("expected cache1/ccver entries for ld path and '1,1', got len=" + ccver1.length().to_string())
+  }
+  if p2 != (false, true) || log2 != 4 {
+    panic("expected (false, true) and 4 total probes for mode=repro_only, got log=" + log2.to_string())
+  }
+  if ccver2.length() != 2 || !ccver2_has_01 {
+    panic("expected cache2/ccver entries including '0,1', got len=" + ccver2.length().to_string())
+  }
+  if p3 != (false, false) {
+    panic("expected (false, false) for fake ld mode=err")
+  }
+  if ccver3.length() != 1 || ccver3_has_repro {
+    panic("indeterminate fake ld probe must not write repro disk cache, got len=" + ccver3.length().to_string())
+  }
+  if mem3 is Some(_) {
+    panic("indeterminate fake ld probe must not populate mem cache")
+  }
+  if p4 != (false, false) || ccver4.length() != 0 {
+    panic("failed -print-prog-name=ld must not write disk cache, got len=" + ccver4.length().to_string())
+  }
+}
+
+///|
+test "apple ld repro probe skips ccver disk cache for wrapper and TOOLCHAINS" (w : World) {
+  if c_cli_is_windows() != 0 {
+    return
+  }
+  let host_cc = drv_find_tool_path(w, "cc")
+  if host_cc.length() == 0 {
+    panic("host cc not found for wrapper/TOOLCHAINS ld cache test")
+  }
+  let d = cas_batch_test_dir(w)
+  let bin = d + "/bin"
+  let cache_w = d + "/cache_w"
+  let cache_tc = d + "/cache_tc"
+  let cache_k = d + "/cache_k"
+  let wrap_cc = bin + "/wrap_cc.sh"
+  let wrap_log = d + "/wrap.log"
+  let cc_log = d + "/cc.log"
+  let ld_log = d + "/ld.log"
+  fs_mkdir_p(w, bin)
+  fs_mkdir_p(w, cache_w)
+  fs_mkdir_p(w, cache_tc)
+  fs_mkdir_p(w, cache_k)
+
+  let fake_ld_c = d + "/fake_ld.c"
+  let fake_ld = bin + "/fake-ld"
+  let fake_ld_src =
+    "#include <stdio.h>\n" +
+    "#include <stdlib.h>\n" +
+    "int main(int argc, char **argv) {\n" +
+    "  const char *log = getenv(\"FAKE_LD_LOG\");\n" +
+    "  if (log && log[0]) {\n" +
+    "    FILE *f = fopen(log, \"a\");\n" +
+    "    if (f) { fprintf(f, \"%s\\n\", argc > 1 ? argv[1] : \"\"); fclose(f); }\n" +
+    "  }\n" +
+    "  fprintf(stderr, \"ld: no object files specified\\n\");\n" +
+    "  return 1;\n" +
+    "}\n"
+  match fs_write(w, fake_ld_c, fake_ld_src) {
+    Ok(_) => ()
+    Err(e) => {
+      drv_rm_rf(w, d)
+      panic("write fake_ld.c failed: " + e)
+    }
+  }
+  let (rc_ld_cc, ld_cc_out) = drv_exec_env([host_cc, "-O1", fake_ld_c, "-o", fake_ld], "", 2)
+  if rc_ld_cc != 0 {
+    drv_rm_rf(w, d)
+    panic("compile fake_ld failed: " + ld_cc_out)
+  }
+
+  let fake_cc_c = d + "/fake_cc.c"
+  let fake_cc = bin + "/fake-cc"
+  let fake_cc_src =
+    "#include <stdio.h>\n" +
+    "#include <stdlib.h>\n" +
+    "#include <string.h>\n" +
+    "int main(int argc, char **argv) {\n" +
+    "  int i;\n" +
+    "  const char *log = getenv(\"FAKE_CC_LOG\");\n" +
+    "  if (log && log[0]) {\n" +
+    "    FILE *f = fopen(log, \"a\");\n" +
+    "    if (f) { fprintf(f, \"cc\\n\"); fclose(f); }\n" +
+    "  }\n" +
+    "  for (i = 1; i < argc; i++) {\n" +
+    "    if (strcmp(argv[i], \"-print-prog-name=ld\") == 0) {\n" +
+    "      const char *p = getenv(\"FAKE_LD_PATH\");\n" +
+    "      if (p && p[0]) { printf(\"%s\\n\", p); return 0; }\n" +
+    "      return 1;\n" +
+    "    }\n" +
+    "  }\n" +
+    "  return 1;\n" +
+    "}\n"
+  match fs_write(w, fake_cc_c, fake_cc_src) {
+    Ok(_) => ()
+    Err(e) => {
+      drv_rm_rf(w, d)
+      panic("write fake_cc.c failed: " + e)
+    }
+  }
+  let (rc_cc_cc, cc_cc_out) = drv_exec_env([host_cc, "-O1", fake_cc_c, "-o", fake_cc], "", 2)
+  if rc_cc_cc != 0 {
+    drv_rm_rf(w, d)
+    panic("compile fake_cc failed: " + cc_cc_out)
+  }
+
+  let wrap_src =
+    "#!/bin/sh\n" +
+    "if [ \"$1\" = \"--version\" ]; then\n" +
+    "  printf 'mockcc 1.0\\n'\n" +
+    "  exit 0\n" +
+    "fi\n" +
+    "if [ \"$1\" = \"-print-prog-name=ld\" ]; then\n" +
+    "  printf '%s\\n' \"$1\" >> \"$WRAP_LOG\"\n" +
+    "  printf '%s\\n' \"$FAKE_LD_PATH\"\n" +
+    "  exit 0\n" +
+    "fi\n" +
+    "exit 1\n"
+  match fs_write(w, wrap_cc, wrap_src) {
+    Ok(_) => ()
+    Err(e) => {
+      drv_rm_rf(w, d)
+      panic("write wrap_cc.sh failed: " + e)
+    }
+  }
+  let (rc_chmod, chmod_out) = drv_exec_env(["chmod", "755", wrap_cc], "", 2)
+  if rc_chmod != 0 {
+    drv_rm_rf(w, d)
+    panic("chmod wrap_cc.sh failed: " + chmod_out)
+  }
+
+  let saved_cc = env_get(w, "CC")
+  let saved_tc = env_get(w, "TOOLCHAINS")
+  let saved_cp = env_get(w, "COMPILER_PATH")
+  let saved_wrap_log = env_get(w, "WRAP_LOG")
+  let saved_cc_log = env_get(w, "FAKE_CC_LOG")
+  let saved_ld_log = env_get(w, "FAKE_LD_LOG")
+  let saved_ld = env_get(w, "FAKE_LD_PATH")
+  drv_setenv("WRAP_LOG", wrap_log)
+  drv_setenv("FAKE_CC_LOG", cc_log)
+  drv_setenv("FAKE_LD_LOG", ld_log)
+  drv_setenv("FAKE_LD_PATH", fake_ld)
+  drv_setenv("TOOLCHAINS", "")
+  drv_setenv("COMPILER_PATH", "")
+
+  let empty = drv_link_opts_empty()
+  let empty_at : AppleTools = { ok: false, clang_bin: "", ld_bin: "", sdk_path: "", macos_ver: "" }
+
+  // 1) Shell wrapper: returns (true, true), hits in-process memo, writes 0 ccver files.
+  let memo_w : Map[String, String] = Map()
+  let pw1 = drv_probe_apple_ld_repro_flags(w, cache_w, "arm64_apple", empty_at, wrap_cc, empty, memo_w)
+  let pw2 = drv_probe_apple_ld_repro_flags(w, cache_w, "arm64_apple", empty_at, wrap_cc, empty, memo_w)
+  let cw = match fs_read(w, wrap_log) {
+    Ok(t) => nl_test_nonempty_line_count(t)
+    Err(_) => 0
+  }
+  let ccver_w = if fs_is_dir(w, cache_w + "/ccver") { fs_list_dir(w, cache_w + "/ccver") } else { [] }
+
+  // 2) TOOLCHAINS=foo with native fake_cc: returns (true, true), hits memo, writes 0 ccver files.
+  drv_setenv("TOOLCHAINS", "foo")
+  let memo_tc : Map[String, String] = Map()
+  let pt1 = drv_probe_apple_ld_repro_flags(w, cache_tc, "arm64_apple", empty_at, fake_cc, empty, memo_tc)
+  let pt2 = drv_probe_apple_ld_repro_flags(w, cache_tc, "arm64_apple", empty_at, fake_cc, empty, memo_tc)
+  let ctc = match fs_read(w, cc_log) {
+    Ok(t) => nl_test_nonempty_line_count(t)
+    Err(_) => 0
+  }
+  let ltc = match fs_read(w, ld_log) {
+    Ok(t) => nl_test_nonempty_line_count(t)
+    Err(_) => 0
+  }
+  let ccver_tc = if fs_is_dir(w, cache_tc + "/ccver") { fs_list_dir(w, cache_tc + "/ccver") } else { [] }
+
+  // 3) drv_effective_link_context_key must not invoke -print-prog-name=ld and must include COMPILER_PATH.
+  drv_setenv("TOOLCHAINS", "")
+  drv_setenv("CC", wrap_cc)
+  drv_setenv("COMPILER_PATH", "")
+  let k_cp_a = drv_effective_link_context_key(w, cache_k, "arm64_apple", "", empty, Map([]))
+  drv_setenv("COMPILER_PATH", d + "/cp_alt")
+  let k_cp_b = drv_effective_link_context_key(w, cache_k, "arm64_apple", "", empty, Map([]))
+  let cw_after_key = match fs_read(w, wrap_log) {
+    Ok(t) => nl_test_nonempty_line_count(t)
+    Err(_) => 0
+  }
+  let ccver_k = if fs_is_dir(w, cache_k + "/ccver") { fs_list_dir(w, cache_k + "/ccver") } else { [] }
+
+  nl_test_restore_env("FAKE_LD_PATH", saved_ld)
+  nl_test_restore_env("FAKE_LD_LOG", saved_ld_log)
+  nl_test_restore_env("FAKE_CC_LOG", saved_cc_log)
+  nl_test_restore_env("WRAP_LOG", saved_wrap_log)
+  nl_test_restore_env("COMPILER_PATH", saved_cp)
+  nl_test_restore_env("TOOLCHAINS", saved_tc)
+  nl_test_restore_env("CC", saved_cc)
+  drv_rm_rf(w, d)
+
+  if pw1 != (true, true) || pw2 != (true, true) || cw != 1 || ccver_w.length() != 0 {
+    panic(
+      "wrapper probe failed: cw=" +
+      cw.to_string() +
+      " ccver=" +
+      ccver_w.length().to_string(),
+    )
+  }
+  if pt1 != (true, true) ||
+    pt2 != (true, true) ||
+    ctc != 1 ||
+    ltc != 4 ||
+    ccver_tc.length() != 0 {
+    panic(
+      "TOOLCHAINS probe failed: ctc=" +
+      ctc.to_string() +
+      " ltc=" +
+      ltc.to_string() +
+      " ccver=" +
+      ccver_tc.length().to_string(),
+    )
+  }
+  if cw_after_key != cw || ccver_k.length() != 0 || k_cp_a == k_cp_b {
+    panic(
+      "link context key check failed: cw_after_key=" +
+      cw_after_key.to_string() +
+      " cw=" +
+      cw.to_string() +
+      " ccver_k=" +
+      ccver_k.length().to_string(),
+    )
+  }
+}

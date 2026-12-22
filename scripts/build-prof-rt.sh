@@ -76,7 +76,7 @@ compile_unit() {
   obj=$2
   shift 2
   # shellcheck disable=SC2086
-  "$CC_BIN" -std=c11 -O2 "$@" -DPION_PROF=1 $FLAGS -Wall -Wextra -Werror \
+  "$CC_BIN" -std=c11 -O2 -g0 "$@" -DPION_PROF=1 $FLAGS -Wall -Wextra -Werror \
     -c "$ROOT_DIR/runtime/$src.c" -o "$WORK_DIR/$obj.o" >"$WORK_DIR/$src.log" 2>&1 &
   JOBS="$JOBS $!:$src"
 }
