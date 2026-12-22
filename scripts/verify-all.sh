@@ -506,7 +506,7 @@ sh "$ROOT_DIR/tests/e2e/p122_arm64_guarded_dispatch/run_e2e.sh" "$PIONC2"  # sha
 # P32-B: multi-package virtual [workspace], [workspace.dependencies], { workspace = true }, shared pion.lock, CLI --package/-p.
 sh "$ROOT_DIR/tests/e2e/p32b_workspace/run_e2e.sh" "$PIONC2"  # shard 2
 # P97: per-process unique output staging directories (`test --jobs 4` race, same-pid leftovers, fail-fast mkdir errors).
-sh "$ROOT_DIR/tests/e2e/p97_stage_dir_race/run_e2e.sh" "$PIONC2"  # shard 0
+sh "$ROOT_DIR/tests/e2e/p97_stage_dir_race/run_e2e.sh" "$PIONC2"  # shard 2
 PION_SHARD=3/4 sh "$ROOT_DIR/tests/e2e/p144_unit_chunk_action_cache/run_e2e.sh" "$PIONC2"  # shard 0
 PION_SHARD=2/4 sh "$ROOT_DIR/tests/e2e/p144_unit_chunk_action_cache/run_e2e.sh" "$PIONC2"  # shard 1
 sh "$ROOT_DIR/tests/e2e/mut_global_mt_owned/run_e2e.sh" "$PIONC2"  # shard 0
@@ -588,7 +588,7 @@ sh "$ROOT_DIR/scripts/verify-all.sh" --group flagship_https_station  # shard 0
 # Cross-process CAS flock singleflight & large-ancestor parallel sibling dispatch.
 sh "$ROOT_DIR/tests/e2e/cas_singleflight/run_e2e.sh" "$PIONC2"  # shard 2
 # Wave K1-A: Windows COFF per-symbol section GC, same-section jump tables, Mach-O .subsections_via_symbols & c_sources sections.
-sh "$ROOT_DIR/tests/e2e/p98_section_gc/run_e2e.sh" "$PIONC2"  # shard 0
+sh "$ROOT_DIR/tests/e2e/p98_section_gc/run_e2e.sh" "$PIONC2"  # shard 1
 # Only what depends on this host (scripts/test-setup-pion-ci.sh host_sections: the unzip shim on its shell and
 # filesystem, a real pionc's cache contract); the logic sections run on Linux (test-linux.sh, CI lint step).
 PION_SETUP_TEST_ONLY=host PION_TEST_REAL_PIONC="$PIONC2" sh "$ROOT_DIR/scripts/test-setup-pion-ci.sh"  # shard 0
