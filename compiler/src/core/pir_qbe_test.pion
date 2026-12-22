@@ -2170,7 +2170,7 @@ test "p3_3 pir concrete generic structs enums mono and erased-poly calls" {
     #|impl GScore for GItem { fn gscore(self : GItem) -> Int { self.w * 3 } }
     #|fn g_id[T](x : T) -> T { x }
     #|fn g_swap[T](mut a : T, mut b : T) -> Unit { let t = a; a = b; b = t }
-    #|fn g_eq_count[T](xs : Array[T], target : T) -> Int {
+    #|fn g_eq_count[T : Eq](xs : Array[T], target : T) -> Int {
     #|  let mut c = 0
     #|  let mut i = 0
     #|  while i < xs.length() {
@@ -2244,8 +2244,9 @@ test "p3_3 pir concrete generic structs enums mono and erased-poly calls" {
   // Verify non-escaping GBox[String] inside use_generic_structs uses headerless stack slot (0 24B header store).
   let s_ugs = qso_extract_fn(res_nat.ssa, "$pion_fn_use_generic_structs")
   assert_true(s_ugs.length() > 0 && s_ugs.contains("=l alloc8 16") && !s_ugs.contains("storel 844442110001153,"), "non-escaping concrete generic struct must get headerless stack slot:\n" + s_ugs)
-  // Verify monomorphized symbols were requested by PIR (emit_mono=true).
-  assert_true(res_nat.ssa.contains("g_score_sum__mono"), "trait-bounded generic call must request monomorphization")
+  // The small trait wrapper folds into the caller. The counting loop stays out of line.
+  let mono = qso_extract_fn(res_nat.ssa, "$pion_fn_use_mono_calls")
+  assert_true(mono.length() > 0 && !mono.contains("g_score_sum__mono") && !mono.contains("call $pion_impl_"), mono)
   assert_true(res_nat.ssa.contains("g_eq_count__mono"), "eq generic call must request monomorphization")
   // Verify Wasm32 lowering compiles generic structs, generic enums (slot drop), mono & erased-poly calls cleanly.
   assert_true(emit_wasm_from_ssa(res_wasm.ssa).length() > 8, "Wasm32 P3-3 generics must compile")
@@ -3327,6 +3328,12 @@ test "pir_p53b_remaining_emitters_and_dyn_trait" {
     #|  fn label(self : Int) -> String { "int:" + self.to_string() }
     #|}
     #|let BASE_ITEMS : Array[Int] = [10, 20, 30]
+    #|fn repeat_score[T : Score](x : T, n : Int) -> Int {
+    #|  let mut i = 0
+    #|  let mut total = 0
+    #|  while i < n { total += x.score(i); i += 1 }
+    #|  total
+    #|}
     #|fn sum_scores[T : Score](a : T, b : T) -> Int { a.score(1) + b.score(2) }
     #|fn eval_dyn(x : dyn Score) -> String { x.label() + "=" + x.score(5).to_string() }
     #|extern "C" fn c_score_cb(a : Int, flag : Bool) -> Int = "pion_p53b_cb" {
@@ -3348,7 +3355,7 @@ test "pir_p53b_remaining_emitters_and_dyn_trait" {
     #|  let m = sum_scores(Item::{ tag: "m", w: k }, Item::{ tag: "n", w: k + 1 })
     #|  eval_dyn(d1) + "|" + eval_dyn(d2) + "|" + eval_dyn(Item::{ tag: "arg", w: 1 }) + "|" +
     #|    xs[2].label() + "|" + ov + "|" + clo(Item::{ tag: "cl", w: 5 }).to_string() + "|" +
-    #|    m.to_string() + "|" + c_score_cb(k, true).to_string()
+    #|    (m + repeat_score(k, 3)).to_string() + "|" + c_score_cb(k, true).to_string()
     #|}
     #|test "p53b_unit" {
     #|  let _ = run_all(3)
@@ -3375,7 +3382,9 @@ test "pir_p53b_remaining_emitters_and_dyn_trait" {
   let res_bench = emit_qbe_benches_target(cr.pkg, cr.tc, [], "", true, true, true)
   let (hits_bench, falls_bench) = qbe_pir_stats()
   qbe_set_pir_enabled(prev)
-  // Package: 4 DImpl + 1 DConst + 2 DExternFn + 2 DFn + 1 QbeMonoReq = 10 PIR hits, 0 fallbacks.
+  // Package: 4 DImpl + 1 DConst + 2 DExternFn + 2 DFn + 1 QbeMonoReq = 10 PIR hits.
+  assert_true(res_nat.ssa.contains("repeat_score__mono"), "bounded loop must request a monomorph")
+  assert_true(!res_nat.ssa.contains("sum_scores__mono"), "sum_scores should inline")
   assert_true(hits_pkg >= 10 && falls_pkg == 0, "P5-3B pkg expected hits>=10 falls==0, got hits=" + hits_pkg.to_string() + " falls=" + falls_pkg.to_string())
   assert_true(hits_test >= 11 && falls_test == 0, "P5-3B test expected hits>=11 falls==0, got hits=" + hits_test.to_string() + " falls=" + falls_test.to_string())
   assert_true(hits_bench >= 11 && falls_bench == 0, "P5-3B bench expected hits>=11 falls==0, got hits=" + hits_bench.to_string() + " falls=" + falls_bench.to_string())
@@ -6638,10 +6647,10 @@ test "pir_concrete_impl_and_private_mono_guard" {
       probe.contains("call $pion_pkg_keys_impl_MapKey_Int_key_eq("), probe)
     let local = emit_qbe_package_multi_for_target(lib.pkg, lib.tc, true, false, [], wasm).ssa
     let remote = emit_qbe_package_multi_for_target(app.pkg, app.tc, true, false, ["keys"], wasm).ssa
-    for ssa in [local, remote] {
-      let start = p18_find_from(ssa, "function w $pion_pkg_keys_fn_probe__mono_", 0)
-      assert_true(start >= 0, ssa)
-      let body = slice_str(ssa, start, p18_find_from(ssa, "\n}", start))
+    let caller = j2_extract_fn(local, "function w $pion_pkg_keys_fn_local(")
+    let remote_probe = j2_extract_fn(remote, "function w $pion_pkg_keys_fn_probe__mono_")
+    assert_true(!caller.contains("call $") && remote.contains("call $pion_pkg_keys_fn_probe__mono_"), caller)
+    for body in [caller, remote_probe] {
       assert_true(body.contains("mul ") && body.contains("ceqw ") && !body.contains("call $pion_pkg_keys_impl_"), body)
     }
     assert_true(!remote.contains("call $pion_pkg_keys_m_Deque__check_write") && remote.contains("pion_panic"), remote)
@@ -11699,4 +11708,176 @@ test "W2-1a: inline mut-param runtime semantics" {
   let (pos, acc) = w21a_sum_probe([3, 7, 11, 19, 23])
   assert_eq(pos, 5)
   assert_eq(acc, 63)
+}
+
+///|
+test "W2-1b: concrete trait calls fold on native and wasm32" {
+  let src =
+    #|trait WOrd { fn cmp(self : Self, other : Self) -> Int }
+    #|trait WAdd { fn add(self : Self, other : Self) -> Self }
+    #|trait WZero { fn zero() -> Self }
+    #|impl WOrd for Int { fn cmp(self : Int, other : Int) -> Int { self - other } }
+    #|impl WZero for Int { fn zero() -> Int { 0 } }
+    #|val struct Vec2 { x : Int, y : Int }
+    #|impl WAdd for Vec2 {
+    #|  fn add(self : Vec2, other : Vec2) -> Vec2 {
+    #|    Vec2::{ x: self.x + other.x, y: self.y + other.y }
+    #|  }
+    #|}
+    #|fn min_val[T : WOrd](a : T, b : T) -> T { if a.cmp(b) < 0 { a } else { b } }
+    #|pub fn add_twice[T : WAdd](a : T, b : T) -> T { a.add(b).add(b) }
+    #|fn eq_pair[T : Eq](a : T, b : T) -> Bool { a == b }
+    #|fn zero[T : WZero](x : T) -> T { T::zero() }
+    #|fn replace[T : Eq](mut x : T, y : T) -> T {
+    #|  let old = x
+    #|  if !(x == y) { x = y }
+    #|  old
+    #|}
+    #|pub fn w21b_min_probe(a : Int, b : Int) -> Int { min_val(a, b) }
+    #|pub fn w21b_add_probe(a : Int, b : Int) -> Int {
+    #|  let p = add_twice(Vec2::{ x: a, y: b }, Vec2::{ x: b, y: a })
+    #|  p.x * 10 + p.y
+    #|}
+    #|pub fn w21b_eq_probe(a : Int, b : Int) -> Bool { eq_pair(a, b) }
+    #|pub fn w21b_zero_probe(x : Int) -> Int { zero(x) }
+    #|pub fn w21b_rc_probe(a : String, b : String) -> String {
+    #|  let mut s = a
+    #|  let old = replace(mut s, b)
+    #|  old + ":" + s
+    #|}
+  for wasm in [false, true] {
+    match cli_compile_qbe_for_target("bounded", ["main.pion"], [src], true, wasm) {
+      Err(e) => assert_true(false, e)
+      Ok(out) => {
+        for name in ["min", "add", "eq", "zero", "rc"] {
+          let body = pir_test_extract_fn_ssa(out.ssa, "$pion_fn_w21b_" + name + "_probe(")
+          assert_true(body.length() > 0 && !body.contains("call $pion_fn_") && !body.contains("call $pion_impl"), name + ":\n" + body)
+        }
+      }
+    }
+  }
+  // An unresolved dictionary can survive in a nested block even after substitution.
+  let cr = check_source_files_full("bounded", ["main.pion"], [src])
+  let g = qbe_new(cr.tc, true, false)
+  let lg = pir_lg_new(cr.tc, true)
+  let d = LDParam("T", "@builtin:Eq")
+  let call = LSCall("r", TInt, CDictMethod(d, "cmp"), [], [], false, EMPTY_SPAN)
+  let inner = LBlock::{ stmts: [call], tail: None }
+  assert_true(pir_block_scan_flag(g, lg, LBlock::{ stmts: [LSLoop(inner)], tail: None }, false), "W2-1b: residual method")
+  let key = "fn:bounded::eq_pair"
+  let ctx = PirInlineCtx::{
+    g: g, lg: lg, caller_cost: 0, next_id: 0, budget_used: 0, stack: [], self_fn_key: "", used_init: false,
+    root_body: inner, root_params: [], root_extra: [], used_names: Map([]),
+  }
+  assert_true(pir_get_inline_cand_in(ctx, key, [TParam("U")], Map([])) is None, "unsubstituted type")
+  // Prime the cache with a concrete call first. A forwarded dictionary still blocks reuse.
+  for dict in [LDImpl("A", TInt), d, LDImpl("", TInt)] {
+    let args = [AVal(LVar("x", TInt)), AVal(LVar("y", TInt))]
+    let eq = LSCall("r", TBool, CItem(key, [TInt], [dict]), args, [], false, EMPTY_SPAN)
+    let block = LBlock::{ stmts: [eq], tail: Some(LVar("r", TBool)) }
+    let opt = pir_opt_inline_block_in(ctx, block, Map([]), 0, Map([]))
+    assert_eq(pir_block_any_stmt(opt, PIR_BLK_CALLS_KEY, key), !(dict is LDImpl("A", _)))
+  }
+}
+
+///|
+trait W21bOrd { fn cmp(self : Self, other : Self) -> Int }
+
+///|
+trait W21bAdd { fn add(self : Self, other : Self) -> Self }
+
+///|
+trait W21bZero { fn zero() -> Self }
+
+///|
+impl W21bOrd for Int { fn cmp(self : Int, other : Int) -> Int { self - other } }
+
+///|
+impl W21bZero for Int { fn zero() -> Int { 0 } }
+
+///|
+val struct W21bVec2 { x : Int, y : Int }
+
+///|
+impl W21bAdd for W21bVec2 {
+  fn add(self : W21bVec2, other : W21bVec2) -> W21bVec2 {
+    W21bVec2::{ x: self.x + other.x, y: self.y + other.y }
+  }
+}
+
+///|
+fn w21b_min_val[T : W21bOrd](a : T, b : T) -> T { if a.cmp(b) < 0 { a } else { b } }
+
+///|
+fn w21b_add_twice[T : W21bAdd](a : T, b : T) -> T { a.add(b).add(b) }
+
+///|
+fn w21b_eq_pair[T : Eq](a : T, b : T) -> Bool { a == b }
+
+///|
+fn w21b_zero[T : W21bZero](x : T) -> T { T::zero() }
+
+///|
+fn w21b_replace[T : Eq](mut x : T, y : T) -> T {
+  let old = x
+  if !(x == y) { x = y }
+  old
+}
+
+///|
+fn w21b_min_probe(a : Int, b : Int) -> Int { w21b_min_val(a, b) }
+
+///|
+fn w21b_add_probe(a : Int, b : Int) -> Int {
+  let p = w21b_add_twice(W21bVec2::{ x: a, y: b }, W21bVec2::{ x: b, y: a })
+  p.x * 10 + p.y
+}
+
+///|
+fn w21b_eq_probe(a : Int, b : Int) -> Bool { w21b_eq_pair(a, b) }
+
+///|
+fn w21b_zero_probe(x : Int) -> Int { w21b_zero(x) }
+
+///|
+fn w21b_rc_probe(a : String, b : String) -> String {
+  let mut s = a
+  let old = w21b_replace(mut s, b)
+  old + ":" + s
+}
+
+///|
+test "W2-1b: bounded generic runtime and mut writeback" {
+  assert_eq(w21b_min_probe(7, 3), 3)
+  assert_eq(w21b_min_probe(-2, 3), -2)
+  assert_eq(w21b_add_probe(2, 3), 87)
+  assert_eq(w21b_zero_probe(42), 0)
+  assert_true(w21b_eq_probe(4, 4), "W2-1b: equal integers")
+  assert_true(!w21b_eq_probe(4, 5), "W2-1b: unequal integers")
+  let x = "left" + 7.to_string()
+  assert_eq(w21b_rc_probe(x, "right"), "left7:right")
+  assert_eq(w21b_rc_probe(x, x), "left7:left7")
+}
+
+///|
+test "W2-1b: unit mode only folds trait implementations in the caller file" {
+  let a =
+    #|trait Score { fn score(self : Self) -> Int }
+    #|impl Score for Int { fn score(self : Int) -> Int { self * 7 } }
+    #|fn score_of[T : Score](x : T) -> Int { x.score() }
+    #|pub fn local_score(x : Int) -> Int { score_of(x) }
+    #|pub fn other_score(x : Bool) -> Int { score_of(x) }
+  let b =
+    #|impl Score for Bool { fn score(self : Bool) -> Int { if self { 7 } else { 3 } } }
+  let prep = match cli_prepare_qbe_units("scores", ["a.pion", "b.pion"], [a, b]) {
+    Ok(p) => p
+    Err(e) => abort(e)
+  }
+  for target in ["", "wasm32"] {
+    let ssa = emit_qbe_unit_entry_target(prep, 0, true, target, "main", false)
+    let local = j2_extract_fn(ssa, "fn_local_score(")
+    let other = j2_extract_fn(ssa, "fn_other_score(")
+    assert_true(local.contains("mul ") && !local.contains("call $"), local)
+    assert_true(other.contains("call $") && other.contains("score_of__mono_"), other)
+  }
 }
