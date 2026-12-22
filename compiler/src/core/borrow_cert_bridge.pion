@@ -590,6 +590,11 @@ fn borrow_cert_pin_owner(pe : PirEmit, e : LExpr) -> String {
         }
       }
     LField(x, _, _, _) | LTupleGet(x, _, _) => borrow_cert_pin_owner(pe, x)
+    LIte(_, t, el, _) => {
+      let ot = borrow_cert_pin_owner(pe, t)
+      let oe = borrow_cert_pin_owner(pe, el)
+      if ot == oe { ot } else if ot.length() == 0 { oe } else if oe.length() == 0 { ot } else { "" }
+    }
     _ => ""
   }
 }
@@ -714,6 +719,32 @@ fn borrow_cert_walk_path(
         pe, x, stmts, borrow_idx, pin_end_excl, tail, mention_cache, def_cache,
         ids, watched_fields, watched_field_names, wf_ovf, watched_roots, wr_ovf,
       )
+    }
+    LIte(_, t, el, ty) if pir_expr_can_defer_rc_inc(pe, e, ty, LPWild) => {
+      let rt = borrow_cert_walk_path(
+        pe, t, stmts, borrow_idx, pin_end_excl, tail, mention_cache, def_cache,
+        ids, watched_fields, watched_field_names, wf_ovf, watched_roots, wr_ovf,
+      )
+      let re = borrow_cert_walk_path(
+        pe, el, stmts, borrow_idx, pin_end_excl, tail, mention_cache, def_cache,
+        ids, watched_fields, watched_field_names, wf_ovf, watched_roots, wr_ovf,
+      )
+      match (rt, re) {
+        (Missing, _) | (_, Missing) => Missing
+        (Immortal, r) | (r, Immortal) => r
+        (OuterOwned(a), OuterOwned(b)) => {
+          if a != b { borrow_cert_push_watched(watched_roots, wr_ovf, b) }
+          OuterOwned(a)
+        }
+        (OuterOwned(a), LocalOwned(b, lb)) | (LocalOwned(b, lb), OuterOwned(a)) => {
+          if a != b { borrow_cert_push_watched(watched_roots, wr_ovf, a) }
+          LocalOwned(b, lb)
+        }
+        (LocalOwned(a, la), LocalOwned(b, lb)) => {
+          if a != b { borrow_cert_push_watched(watched_roots, wr_ovf, b) }
+          LocalOwned(a, if la < lb { la } else { lb })
+        }
+      }
     }
     LTupleGet(x, _, tty) =>
       if pe_flat_proj(pe, e) || pir_packed_val_info(pe.g, tty) is Some(_) {
