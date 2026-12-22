@@ -12,6 +12,7 @@ from __future__ import annotations
 import hashlib
 import http.server
 import os
+import re
 import socket
 import subprocess
 import sys
@@ -638,7 +639,98 @@ try:
     shared_objs = [f for f in os.listdir(os.path.join(cas11, "obj")) if f.endswith(".o")] if os.path.isdir(os.path.join(cas11, "obj")) else []
     assert len(shared_objs) == 0, f"unpinned session must not publish shared obj/*.o: {shared_objs}"
 
-    print("remote_cas E2E: ALL 11 SUITES PASSED")
+    # -----------------------------------------------------------------------
+    # Test 12: Empty `.syms` round-trip (re-export-only pkg) & 0-byte `.reach` rejected
+    # -----------------------------------------------------------------------
+    print("=== Test 12: Empty .syms remote CAS round-trip & 0-byte .reach rejected ===")
+    ws12 = os.path.join(TMP, "ws12")
+    write_file(os.path.join(ws12, "pa", "pion.toml"), '[package]\nname = "pa"\nversion = "0.1.0"\n')
+    write_file(os.path.join(ws12, "pa", "main.pion"), "pub fn add1(x : Int) -> Int { x + 1 }\n")
+    write_file(
+        os.path.join(ws12, "pb", "pion.toml"),
+        '[package]\nname = "pb"\nversion = "0.1.0"\n\n[dependencies]\npa = { path = "../pa" }\n',
+    )
+    write_file(os.path.join(ws12, "pb", "main.pion"), 'import "pa"\npub use pa::add1\n')
+    write_file(
+        os.path.join(ws12, "app", "pion.toml"),
+        '[package]\nname = "app"\nversion = "0.1.0"\n\n[dependencies]\npb = { path = "../pb" }\n',
+    )
+    write_file(
+        os.path.join(ws12, "app", "main.pion"),
+        'import "pb"\nfn main(w : World) -> Unit {\n  io_println(w, "res=" + pb::add1(41).to_string())\n}\n',
+    )
+    state.store.clear()
+    state.reset_counts()
+    cas12a = os.path.join(TMP, "cas12a")
+    bin12a = os.path.join(TMP, "bin12a")
+    r12a = run_pionc(
+        ["build", "--release", "--profile=alloc", "-o", bin12a, os.path.join(ws12, "app")],
+        {"PION_CACHE_DIR": cas12a, "PION_REMOTE_CAS_URL": base_url, "PION_CAS_TRACE": "1"},
+    )
+    assert r12a.returncode == 0, f"Test 12 upload failed: {r12a.stderr}"
+    assert subprocess.check_output([bin12a], text=True).strip() == "res=42"
+    pb_m = re.search(r"pkg=pb MISS key=([0-9a-z]+)", r12a.stderr)
+    assert pb_m, f"expected pb MISS trace: {r12a.stderr}"
+    pb_syms_a = [f for f in os.listdir(os.path.join(cas12a, "ssa")) if f.startswith(pb_m.group(1)) and f.endswith(".syms")]
+    assert len(pb_syms_a) == 1 and os.path.getsize(os.path.join(cas12a, "ssa", pb_syms_a[0])) == 0, pb_syms_a
+
+    state.reset_counts()
+    cas12b = os.path.join(TMP, "cas12b")
+    bin12b = os.path.join(TMP, "bin12b")
+    r12b = run_pionc(
+        ["build", "--release", "--profile=alloc", "-o", bin12b, os.path.join(ws12, "app")],
+        {"PION_CACHE_DIR": cas12b, "PION_REMOTE_CAS_URL": base_url, "PION_REMOTE_CAS_READONLY": "1", "PION_CAS_TRACE": "1"},
+    )
+    assert r12b.returncode == 0, f"Test 12 readonly download failed: {r12b.stderr}"
+    assert subprocess.check_output([bin12b], text=True).strip() == "res=42"
+    assert len(state.puts) == 0, f"READONLY=1 issued PUTs: {state.puts}"
+    pb_syms_b_path = os.path.join(cas12b, "ssa", pb_syms_a[0])
+    assert os.path.isfile(pb_syms_b_path) and not os.path.islink(pb_syms_b_path) and os.path.getsize(pb_syms_b_path) == 0, pb_syms_b_path
+    assert "pkg=pb MISS " not in r12b.stderr, f"expected pb remote HIT with empty .syms: {r12b.stderr}"
+
+    r12c = run_pionc(
+        ["build", "--release", "--profile=alloc", "-o", bin12b, os.path.join(ws12, "app")],
+        {"PION_CACHE_DIR": cas12b, "PION_REMOTE_CAS_URL": base_url, "PION_REMOTE_CAS_READONLY": "1", "PION_CAS_TRACE": "1"},
+    )
+    assert r12c.returncode == 0, f"Test 12 warm build failed: {r12c.stderr}"
+    misses12c = [ln for ln in r12c.stderr.splitlines() if ln.startswith("[cas] pkg=") and " MISS " in ln]
+    assert len(misses12c) == 0, f"expected 0 local misses on warm build with empty .syms: {r12c.stderr}"
+
+    # Negative check: 0-byte `.reach` member inside `.pcas` must be rejected fail-closed.
+    state.store.clear()
+    state.reset_counts()
+    cas12_neg0 = os.path.join(TMP, "cas12_neg0")
+    bin12_neg0 = os.path.join(TMP, "bin12_neg0")
+    r12n0 = run_pionc(["build", "-o", bin12_neg0, app1], {"PION_CACHE_DIR": cas12_neg0, "PION_REMOTE_CAS_URL": base_url})
+    assert r12n0.returncode == 0
+    neg_url_path = next(iter(state.store.keys()))
+    neg_key = os.path.basename(neg_url_path)[:-5]
+    orig_blob12 = state.store[neg_url_path]
+    nl1 = orig_blob12.index(b"\n")
+    nl2 = orig_blob12.index(b"\n", nl1 + 1)
+    nl3 = orig_blob12.index(b"\n", nl2 + 1)
+    orig_cnt12 = int(orig_blob12[nl2 + 1:nl3].decode("utf-8").split(" ")[1])
+    empty_sha = hashlib.sha256(b"").hexdigest()
+    bad_reach_hdr = f"ssa {neg_key}.reach 0 {empty_sha}\n".encode("utf-8")
+    state.store[neg_url_path] = (
+        orig_blob12[:nl2 + 1]
+        + f"count {orig_cnt12 + 1}\n".encode("utf-8")
+        + orig_blob12[nl3 + 1:]
+        + bad_reach_hdr
+        + b"\n"
+    )
+    cas12_neg = os.path.join(TMP, "cas12_neg")
+    bin12_neg = os.path.join(TMP, "bin12_neg")
+    r12n = run_pionc(
+        ["build", "-o", bin12_neg, app1],
+        {"PION_CACHE_DIR": cas12_neg, "PION_REMOTE_CAS_URL": base_url, "PION_REMOTE_CAS_READONLY": "1", "PION_CAS_TRACE": "1"},
+    )
+    assert r12n.returncode == 0, f"Test 12 negative build failed: {r12n.stderr}"
+    assert subprocess.check_output([bin12_neg], text=True).strip() == "res=19"
+    assert f"[cas-remote] GET ERR key={neg_key[:16]} reason=install_failed" in r12n.stderr, r12n.stderr
+    assert not os.path.exists(os.path.join(cas12_neg, "ssa", neg_key + ".reach")), "0-byte .reach must not be installed"
+
+    print("remote_cas E2E: ALL 12 SUITES PASSED")
 finally:
     srv.shutdown()
     srv.server_close()

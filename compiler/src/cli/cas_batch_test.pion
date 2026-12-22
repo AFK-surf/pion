@@ -338,6 +338,76 @@ test "cas pinned publication leaves staged file intact on directory conflict" (w
 }
 
 ///|
+test "cas pinned publication allow_empty accepts empty files only when requested and stays fail-closed" (w : World) {
+  let d = cas_batch_test_dir(w)
+  let pin = drv_cas_pin_open(w, d)
+  let tmp = d + "/stage"
+  // 1. Default allow_empty=false rejects 0-byte staged file.
+  let dst_reject = d + "/entry_reject"
+  if fs_write(w, tmp, "") is Err(e) {
+    panic(e)
+  }
+  if drv_cas_publish_file_pinned_status(w, d, pin, ["entry_reject"], tmp, dst_reject) != -1 {
+    panic("expected default publish to reject 0-byte file")
+  }
+  if fs_exists(w, dst_reject) {
+    panic("rejected 0-byte publish created destination")
+  }
+  // 2. allow_empty=true accepts 0-byte staged file as a regular 0-byte entry.
+  let dst_ok = d + "/entry_ok"
+  if fs_write(w, tmp, "") is Err(e) {
+    panic(e)
+  }
+  if drv_cas_publish_file_pinned_status(w, d, pin, ["entry_ok"], tmp, dst_ok, allow_empty=true) != 1 {
+    panic("expected allow_empty publish to accept 0-byte file")
+  }
+  match drv_lstat_regular_size_allow_empty(w, dst_ok) {
+    Some(0L) => ()
+    _ => panic("expected published 0-byte regular file")
+  }
+  // 3. allow_empty=true racing against an existing 0-byte regular file succeeds.
+  if fs_write(w, tmp, "") is Err(e) {
+    panic(e)
+  }
+  if drv_cas_publish_file_pinned_status(w, d, pin, ["entry_ok"], tmp, dst_ok, allow_empty=true) != 1 {
+    panic("expected allow_empty race against existing 0-byte file to succeed")
+  }
+  // 4. allow_empty=true still fails closed on directory conflict.
+  let dst_dir = d + "/entry_dir"
+  let _ = fs_mkdir_p(w, dst_dir)
+  if fs_write(w, tmp, "") is Err(e) {
+    panic(e)
+  }
+  if drv_cas_publish_file_pinned_status(w, d, pin, ["entry_dir"], tmp, dst_dir, allow_empty=true) != -1 ||
+    drv_lstat_kind(dst_dir) != 2 {
+    panic("expected allow_empty directory conflict to fail closed")
+  }
+  if !fs_exists(w, tmp) {
+    panic("staged file removed on allow_empty directory conflict")
+  }
+  // 5. allow_empty=true still fails closed when staged source is a symlink.
+  if c_cli_is_windows() == 0 {
+    let target = d + "/empty_target"
+    let link_src = d + "/stage_link"
+    let dst_link = d + "/entry_link"
+    if fs_write(w, target, "") is Err(e) {
+      panic(e)
+    }
+    if !fs_symlink(w, target, link_src) {
+      panic("cannot create symlink source")
+    }
+    if drv_cas_publish_file_pinned_status(w, d, pin, ["entry_link"], link_src, dst_link, allow_empty=true) != -1 {
+      panic("expected allow_empty symlink source to fail closed")
+    }
+    if fs_exists(w, dst_link) {
+      panic("symlink source created destination")
+    }
+  }
+  drv_cas_pin_close(w, pin)
+  drv_rm_rf(w, d)
+}
+
+///|
 test "drv_ssa_chunk preserves quoted and commented symbols and standalone braces" {
   // Force the first function into chunk 1 with one large comment.
   let mut pad = "aaaaaaaaaaaaaaaa"

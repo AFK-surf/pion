@@ -2428,9 +2428,7 @@ fn drv_ensure_syms_from_sources(
     fi = fi + 1
   }
   let txt = sb.to_string()
-  if txt.length() > 0 {
-    let _ = drv_write_cas_text_atomic(world, syms_path, txt)
-  }
+  let _ = drv_write_cas_text_atomic(world, syms_path, txt)
 }
 
 ///|
@@ -7383,8 +7381,14 @@ fn drv_cas_publish_locked(
   src_tmp : String,
   dst_cas : String,
   replace~ : Bool = false,
+  allow_empty~ : Bool = false,
 ) -> Int64 {
-  if drv_lstat_regular_size(world, src_tmp) is None {
+  let src_sz = if allow_empty {
+    drv_lstat_regular_size_allow_empty(world, src_tmp)
+  } else {
+    drv_lstat_regular_size(world, src_tmp)
+  }
+  if src_sz is None {
     return -1L
   }
   let renamed = if replace {
@@ -7392,7 +7396,12 @@ fn drv_cas_publish_locked(
   } else {
     drv_publish_cas_no_clobber(world, src_tmp, dst_cas)
   }
-  match drv_lstat_regular_size(world, dst_cas) {
+  let dst_sz = if allow_empty {
+    drv_lstat_regular_size_allow_empty(world, dst_cas)
+  } else {
+    drv_lstat_regular_size(world, dst_cas)
+  }
+  match dst_sz {
     None => -1L
     Some(size) => {
       if !renamed {
@@ -7446,7 +7455,8 @@ fn drv_cas_publish_files_pinned_batch(
 
 ///|
 /// Strict locked CAS publication returning a 3-state status:
-/// - `1`: pinned, flushed, locked, verified non-empty, and published at `dst_cas`
+/// - `1`: pinned, flushed, locked, verified (non-empty unless `allow_empty`),
+///        and published at `dst_cas`
 /// - `0`: pinning or `index.tsv.lock` unavailable (`src_tmp` left intact)
 /// - `-1`: `src_tmp` invalid or `fs_rename` failed despite holding pin + lock
 ///         (e.g. `dst_cas` is a directory; `src_tmp` left intact for callers)
@@ -7458,14 +7468,21 @@ fn drv_cas_publish_file_pinned_status(
   src_tmp : String,
   dst_cas : String,
   replace~ : Bool = false,
+  allow_empty~ : Bool = false,
 ) -> Int {
   let lk = drv_cas_lock_for_publish(world, cache_dir, pin, keys)
   if lk < 0L {
     return 0
   }
-  let size = drv_cas_publish_locked(world, src_tmp, dst_cas, replace=replace)
+  let size = drv_cas_publish_locked(
+    world,
+    src_tmp,
+    dst_cas,
+    replace=replace,
+    allow_empty=allow_empty,
+  )
   c_fs_unlock(lk)
-  if size > 0L { 1 } else { -1 }
+  if size > 0L || (allow_empty && size == 0L) { 1 } else { -1 }
 }
 
 ///|
@@ -7477,6 +7494,7 @@ fn drv_cas_publish_file_pinned(
   src_tmp : String,
   dst_cas : String,
   replace~ : Bool = false,
+  allow_empty~ : Bool = false,
 ) -> Bool {
   drv_cas_publish_file_pinned_status(
     world,
@@ -7486,6 +7504,7 @@ fn drv_cas_publish_file_pinned(
     src_tmp,
     dst_cas,
     replace=replace,
+    allow_empty=allow_empty,
   ) == 1
 }
 
