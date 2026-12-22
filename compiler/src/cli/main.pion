@@ -1267,7 +1267,7 @@ fn drv_ensure_cross_rt_lib(
   let ar_path = cache_dir + "/obj/" + cas_key + ".a"
   if drv_is_nonempty_regular_file(world, ar_path) &&
     drv_cas_pin_and_verify(world, cache_dir, pin, [cas_key], [ar_path]) &&
-    drv_ar_has_member(world, ar_path) {
+    drv_ar_has_member(world, ar_path, qbe_target) {
     return Ok(Some(ar_path))
   }
   let stamp = drv_tmp_tag(world, ar_path)
@@ -1332,7 +1332,7 @@ fn drv_ensure_cross_rt_lib(
   }
   if drv_cas_publish_file_pinned(world, cache_dir, pin, [cas_key], ar_tmp, ar_path) {
     // Publication can also adopt an existing file when the rename fails.
-    if !drv_ar_has_member(world, ar_path) {
+    if !drv_ar_has_member(world, ar_path, qbe_target) {
       return Err("E_CROSS_RUNTIME_BUILD: invalid cached archive for " + qbe_target + ": " + ar_path)
     }
     let sz = fs_size(world, ar_path)
@@ -1599,7 +1599,7 @@ fn drv_ar_member(b : Bytes, pos : Int, remaining : Int) -> Option[(Int, Int, Boo
 /// Generated archives must contain a nonempty ordinary member. Jump over
 /// indexes and name tables without reading their contents or any full object.
 /// An unknown object format is still a member (e.g. compiler bitcode).
-fn drv_ar_has_member(world : World, path : String) -> Bool {
+fn drv_ar_has_member(world : World, path : String, target : String) -> Bool {
   let n = fs_size(world, path)
   let mut off = 0L
   while off + 60L <= n {
@@ -1615,6 +1615,12 @@ fn drv_ar_has_member(world : World, path : String) -> Bool {
     let (pay, sz, meta) = match drv_ar_member(b, pos, (n - off).to_int() - pos) {
       None => return false
       Some(m) => m
+    }
+    // A host GNU ar without ARM64 COFF support succeeds but omits the
+    // symbol index. Both GNU and COFF archives start with a linker member.
+    if off == 0L && target == "arm64_win" &&
+      !(drv_ar_name_is(b, pos, 2, "/ ") || drv_ar_name_is(b, pos, 7, "/SYM64/")) {
+      return false
     }
     if !meta && sz > 0 {
       return true
@@ -8642,7 +8648,7 @@ fn drv_usage_text() -> String {
   "  pionc query types [--package <name>|-p <name>] [--include-tests] [--locked] [--offline] [--target <target>] [--json] [input]\n" +
   "  pionc emit-sig <input1> [input2 ...]\n" +
   "  pionc provenance --json -- <binary>\n  pionc tree-hash -- <directory>\n" +
-  "  pionc build [--no-provenance] [--diag-compile=<path.json>] [--package <name>|-p <name>] [--release|--dev] [--profile[=cpu|alloc|rc|all|counters]] [--locked] [--offline] [--target arm64_apple|amd64_apple|amd64_sysv|amd64_win|arm64_win|arm64|rv64|ios_arm64|ios_sim_arm64|android_arm64|android_x64|wasm32|<linux>-gnu.X.Y|<linux>-musl|<triple>[,<spec>...] [--out-dir <dir>] [--json]] [--strip] [--sign-id <id>] [--no-wasm-opt] [--wasm-names] [--wasm-trap-panic] [--wasm-plugin] [--emit-web-rt [path]] [--sysroot <dir>] [--entry-symbol <name>] [--init-symbol <name>] [--no-main] [--emit-ssa <path>] [--emit-asm <path>] [--emit-obj <path>] [--emit-staticlib <path.a>] [--emit-cdylib <path.so|.dylib>] [--jobs <n>] [-l <lib>|--link <lib>] [-D KEY=VALUE]... [-o <out>|--output <out>] [input1 ...]\n" +
+  "  pionc build [--no-provenance] [--diag-compile=<path.json>] [--package <name>|-p <name>] [--release|--dev] [--profile[=cpu|alloc|rc|all|counters]] [--locked] [--offline] [--target arm64_apple|amd64_apple|amd64_sysv|amd64_win|arm64_win|arm64|rv64|ios_arm64|ios_sim_arm64|android_arm64|android_x64|wasm32|<linux>-gnu.X.Y|<linux>-musl|<triple>[,<spec>...] [--out-dir <dir>] [--json]] [--strip] [--sign-id <id>] [--no-wasm-opt] [--wasm-names] [--wasm-trap-panic] [--wasm-plugin] [--emit-web-rt [path]] [--sysroot <dir>] [--entry-symbol <name>] [--init-symbol <name>] [--no-main] [--emit-ssa <path>] [--emit-asm <path>] [--emit-obj <path>] [--emit-staticlib <path.a> [--emit-provenance-input <path>]] [--emit-cdylib <path.so|.dylib>] [--jobs <n>] [-l <lib>|--link <lib>] [-D KEY=VALUE]... [-o <out>|--output <out>] [input1 ...]\n" +
   "  pionc run [--no-provenance] [--package <name>|-p <name>] [--release|--dev] [--profile[=cpu|alloc|rc|all|counters]] [--profile-out <path>] [--sample-rate <N>] [--profile-hz <Hz>] [--retained] [--json] [--locked] [--offline] [--target <target>] [--wasm-names] [-l <lib>|--link <lib>] [-D KEY=VALUE]... [-e <code>|--eval <code>|-|input] [-- args...]\n" +
   "  pionc diag wasm-size <file.wasm> [--diff <old.wasm>] [--what-if-cut <fn|#index>] [--json]\n" +
   "  pionc diag native-size <bin> [--diff <old>] [--top <N>] [--max-bytes <N>] [--json]\n" +
@@ -10396,6 +10402,7 @@ fn drv_main_dispatch(world : World, exit_keep : Array[PreparedPackage]) -> Int {
     let mut out_flag = "-o"
     let mut emit_obj = ""
     let mut emit_staticlib = ""
+    let mut prov_output = ""
     let mut emit_cdylib = ""
     let mut sysroot = ""
     let mut only_pkg = ""
@@ -10529,7 +10536,16 @@ fn drv_main_dispatch(world : World, exit_keep : Array[PreparedPackage]) -> Int {
       } else if a == "--emit-obj" && i + 1 < args.length() {
         emit_obj = args[i + 1]
         i = i + 1
-      } else if a == "--emit-staticlib" && i + 1 < args.length() {
+      } else if a == "--emit-provenance-input" {
+        if prov_output != "" || i + 1 >= args.length() || args[i + 1] == "" || drv_starts_with(args[i + 1], "-") {
+          return drv_cmd_fail(world, build_json, "--emit-provenance-input requires exactly one output path")
+        }
+        i = i + 1
+        prov_output = args[i]
+      } else if a == "--emit-staticlib" {
+        if i + 1 >= args.length() || args[i + 1] == "" || drv_starts_with(args[i + 1], "--") {
+          return drv_cmd_fail(world, build_json, "--emit-staticlib requires an archive path")
+        }
         emit_staticlib = args[i + 1]
         i = i + 1
       } else if a == "--emit-cdylib" && i + 1 < args.length() {
@@ -10655,6 +10671,18 @@ fn drv_main_dispatch(world : World, exit_keep : Array[PreparedPackage]) -> Int {
     } else {
       drv_resolve_qbe_target(world)
     }
+    if prov_output != "" {
+      if emit_staticlib == "" || out_bin != "" || emit_cdylib != "" || emit_obj != "" ||
+        emit_asm != "" || emit_ssa != "" || drv_target_is_wasm(build_resolve_target) || targets.contains("--emit-wasm") {
+        return drv_cmd_fail(world, false, "--emit-provenance-input requires --emit-staticlib as the only native output")
+      }
+      if DRV_NO_PROVENANCE.load() != 0 || drv_env_str(world, "PION_NO_PROVENANCE") == "1" {
+        return drv_cmd_fail(world, false, "--emit-provenance-input conflicts with --no-provenance or PION_NO_PROVENANCE=1")
+      }
+      if drv_ascii_lower(drv_cstub_canon_path(world, prov_output)) == drv_ascii_lower(drv_cstub_canon_path(world, emit_staticlib)) {
+        return drv_cmd_fail(world, false, "--emit-provenance-input must differ from --emit-staticlib")
+      }
+    }
     let linked_out_bin = if out_bin != "" {
       drv_linked_exe_path(build_resolve_target, out_bin)
     } else {
@@ -10666,6 +10694,7 @@ fn drv_main_dispatch(world : World, exit_keep : Array[PreparedPackage]) -> Int {
       ("--emit-asm", emit_asm),
       ("--emit-obj", emit_obj),
       ("--emit-staticlib", emit_staticlib),
+      ("--emit-provenance-input", prov_output),
       ("--emit-cdylib", emit_cdylib),
     ] {
       let (flag, path) = output
@@ -10921,6 +10950,7 @@ fn drv_main_dispatch(world : World, exit_keep : Array[PreparedPackage]) -> Int {
         emit_asm,
         emit_obj,
         emit_staticlib,
+        prov_output,
         emit_cdylib,
         web_rt_dst,
       ]
@@ -10984,6 +11014,7 @@ fn drv_main_dispatch(world : World, exit_keep : Array[PreparedPackage]) -> Int {
       init_symbol=init_symbol,
       defines=defines,
       exit_keep=Some(exit_keep),
+      prov_output=prov_output,
     )
     let mut final_ok = true
     let mut final_err = ""

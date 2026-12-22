@@ -12,10 +12,10 @@ pionc = Path(sys.argv[1]).resolve()
 hello = Path(__file__).resolve().parents[1] / "benchmarks/pion/hello.pion"
 
 
-def build(root, suffix, wasm, sign_id=""):
+def build(root, suffix, wasm, sign_id="", source=hello):
     work = root / suffix
     work.mkdir(exist_ok=True)
-    (work / "hello.pion").write_bytes(hello.read_bytes())
+    (work / "hello.pion").write_bytes(source.read_bytes())
     ext = ".wasm" if wasm else (".exe" if os.name == "nt" else "")
     output = work / ("hello_" + suffix + ext)
     args = ["--target", "wasm32", "--no-wasm-opt"] if wasm else []
@@ -63,10 +63,23 @@ if not (v["version"] == "0.1.0" and re.fullmatch(r"(?:[a-f0-9]{40}|[a-f0-9]{64})
         and re.fullmatch(r"[a-f0-9]{64}", v["qbe_src_id"])):
     sys.exit(f"invalid compiler identity: {v}")
 
+# A push may publish a merge queue artifact for the exact same commit.
+# PR bootstrap compilers keep their revision-independent cache identity.
+event = os.getenv("GITHUB_EVENT_NAME")
+publish = event == "merge_group" or (event == "push" and os.getenv("GITHUB_REF") == "refs/heads/main")
+if (publish or event == "pull_request") and "PION_EMBED_GIT_REV" in os.environ:
+    expected = os.environ["GITHUB_SHA"] if publish else ""
+    if v["git_rev"] != expected:
+        sys.exit(f"{event}: expected git_rev={expected!r}, got {v['git_rev']!r}")
+
 with tempfile.TemporaryDirectory() as tmp:
     for wasm in (False, True):
         if build(Path(tmp), "a", wasm) != build(Path(tmp), "b", wasm):
             sys.exit("different SHA-256 across worktrees")
+    # The implicit Wasm reentry panic must not embed the checkout path.
+    tls = hello.parents[2] / "tests/e2e/thread_local/cases/reentry_via_fn.pion"
+    if build(Path(tmp), "short", True, source=tls) != build(Path(tmp), "longer", True, source=tls):
+        sys.exit("different Wasm #thread_local panic locations across worktrees")
     if sys.platform == "darwin":
         root = Path(tmp)
         original = build(root, "a", False)
