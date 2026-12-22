@@ -297,6 +297,35 @@ fn drive_cli(w : World) -> Unit {
   check(exit_out == "p1;raw;bw;", "exit-flush output: " + exit_out)
   check(exit_code == 42, "exit-flush code " + exit_code.to_string())
 
+  // 13b. exit must not deadlock while another thread is blocked in stdin_read.
+  let sbc = spawn_self(w, ["stdin-exit-blocked"], proc::spawn_options())
+  match proc::child_wait_timeout(w, sbc, 5000) {
+    Ok(Some(proc::ExitStatus::Exited(n))) => {
+      proc::child_close_stdin(w, sbc)
+      proc::child_close(w, sbc)
+      check(n == 42, "stdin-exit-blocked exit " + n.to_string())
+    }
+    Ok(Some(proc::ExitStatus::Signaled(s))) => {
+      proc::child_close_stdin(w, sbc)
+      proc::child_close(w, sbc)
+      check(false, "stdin-exit-blocked signaled " + s.to_string())
+    }
+    Ok(None) => {
+      let _ = proc::child_kill_tree(w, sbc)
+      let _ = proc::child_wait(w, sbc)
+      proc::child_close_stdin(w, sbc)
+      proc::child_close(w, sbc)
+      check(false, "stdin-exit-blocked timed out")
+    }
+    Err(e) => {
+      let _ = proc::child_kill_tree(w, sbc)
+      let _ = proc::child_wait(w, sbc)
+      proc::child_close_stdin(w, sbc)
+      proc::child_close(w, sbc)
+      check(false, "stdin-exit-blocked wait: " + e.message)
+    }
+  }
+
   // 14. Known directories with the variables set and unset.
   let set_opts = proc::spawn_options()
   if win {
@@ -899,6 +928,21 @@ pub fn main(w : World) -> Int {
     let _ = os::bw_write_str(w, bw, "lost;")
     os::exit(w, 42)
     io_println(w, "NOT REACHED")
+    return 1
+  }
+  if mode == "stdin-exit-blocked" {
+    // Wait until the reader thread is about to block inside stdin_read (pipe
+    // stays open and silent), then call exit() without waiting for it.
+    let started : Channel[Int] = Channel::new(1)
+    scope(w, fn(s : Scope) -> Unit {
+      spawn(s, fn() -> Unit {
+        let _ = started.send(1)
+        let _ = os::stdin_read(w, 64)
+      })
+      let _ = started.recv()
+      sleep_ms(w, 80)
+      os::exit(w, 42)
+    })
     return 1
   }
   if mode == "dirs" {
