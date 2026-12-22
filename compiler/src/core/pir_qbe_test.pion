@@ -10623,3 +10623,335 @@ test "pir downward counted loop bce ssa, guards, wasm32, and runtime" {
   let bs = Bytes::new(6)
   assert_eq(down_bce_rt_bytes_rw(bs, 5, 0), 15)
 }
+
+///|
+fn w23_slice_sv(s : String, a : Int, b : Int) -> StrView {
+  s.view(a, b)
+}
+
+///|
+fn w23_slice_bv(b : Bytes, a : Int, e : Int) -> BytesView {
+  b.view(a, e)
+}
+
+///|
+fn w23_slice_ibv(b : ImmBytes, a : Int, e : Int) -> ImmBytesView {
+  b.view(a, e)
+}
+
+///|
+fn w23_dyn_sv(prefix : String, n : Int) -> StrView {
+  let s = prefix + ":" + n.to_string() + ":tail"
+  s.view(prefix.length() + 1, s.length() - 5)
+}
+
+///|
+fn w23_wrap_sv(s : String, a : Int, b : Int) -> StrView {
+  w23_slice_sv(s, a, b)
+}
+
+///|
+fn w23_branch_sv(s : String, flag : Bool) -> StrView {
+  if flag { s.view(0, 3) } else { s.view(3, 6) }
+}
+
+///|
+fn w23_match_sv(s : String, k : Int) -> StrView {
+  match k {
+    0 => s.view(0, 2)
+    1 => s.view(2, 5)
+    _ => s.view(1, 4)
+  }
+}
+
+///|
+fn w23_sub_sv(s : String) -> StrView {
+  let v = s.view(0, 6)
+  let w = v.subview(1, 5)
+  w
+}
+
+///|
+fn w23_id_sv(v : StrView) -> StrView {
+  v
+}
+
+///|
+fn w23_bv_mut_callee(b : Bytes) -> BytesView {
+  let v = b.view(0, 4)
+  let _ = b.take_imm()
+  v
+}
+
+///|
+fn w23_reg_is_heap_view_alloc(body : String, reg : String, target : String) -> Bool {
+  if reg.length() == 0 { return false }
+  let want = if target == "amd64_sysv" {
+    reg + " =l call $pion_alloc_uninit(w 24, w 4100, l 1)"
+  } else {
+    reg + " =l call $pion_alloc_uninit(w 24, w 4, l $pion_"
+  }
+  body.contains(want)
+}
+
+///|
+fn w23_first_call_arg_reg(body : String, call_marker : String) -> String {
+  let idx = body.index_of(call_marker)
+  if idx < 0 { return "" }
+  let open = idx + call_marker.length()
+  let rest = slice_str(body, open, body.length())
+  let comma = rest.index_of(",")
+  let close = rest.index_of(")")
+  let end_i = if comma >= 0 && (close < 0 || comma < close) { comma } else { close }
+  if end_i < 0 { return "" }
+  let arg = slice_str(rest, 0, end_i).trim()
+  let sp = arg.index_of(" ")
+  if sp < 0 { arg } else { slice_str(arg, sp + 1, arg.length()).trim() }
+}
+
+///|
+fn w23_early_exit_dyn(prefix : String, limit : Int) -> Int {
+  let mut acc = 0
+  let mut i = 0
+  while i < 16 {
+    let v = w23_dyn_sv(prefix, i)
+    let _ = w23_dyn_sv("drop", i)
+    if i == limit {
+      return acc + v.length()
+    }
+    if i == limit + 1 {
+      break
+    }
+    acc = acc + v.length()
+    i = i + 1
+  }
+  acc
+}
+
+///|
+fn w23_rec_sv(s : String, depth : Int) -> Int {
+  if depth <= 0 { return 0 }
+  let v = w23_slice_sv(s, 0, depth)
+  let w = v.subview(0, v.length())
+  w.length() + w23_rec_sv(s, depth - 1)
+}
+
+///|
+test "W2-3: non-escaping sret view returns stack-allocate on native and wasm32" {
+  let src =
+    #|pub fn slice_sv(s : String, a : Int, b : Int) -> StrView { s.view(a, b) }
+    #|pub fn slice_sv_big(s : String, a : Int, b : Int) -> StrView {
+    #|  let mut j = a; let mut k = b; let mut r = 0
+    #|  while r < 3 { if j < k && s.code_unit_at(j) == 32 { j = j + 1 }; r = r + 1 }
+    #|  s.view(j, k)
+    #|}
+    #|pub fn slice_bv(b : Bytes, a : Int, e : Int) -> BytesView { b.view(a, e) }
+    #|pub fn slice_ibv(b : ImmBytes, a : Int, e : Int) -> ImmBytesView { b.view(a, e) }
+    #|pub fn dyn_sv(s : String) -> StrView { let t = s + "!"; t.view(1, 4) }
+    #|pub fn wrap_sv(s : String, a : Int, b : Int) -> StrView { slice_sv(s, a, b) }
+    #|pub fn branch_sv(s : String, c : Bool) -> StrView { if c { s.view(0, 2) } else { s.view(2, 4) } }
+    #|pub fn match_sv(s : String, k : Int) -> StrView { match k { 0 => s.view(0, 1), _ => s.view(1, 3) } }
+    #|pub fn sub_sv(s : String) -> StrView { let v = s.view(0, 5); let w = v.subview(1, 4); w }
+    #|pub fn noesc_sv(s : String, n : Int) -> Int {
+    #|  let mut acc = 0; let mut i = 0
+    #|  while i < n { let v = slice_sv(s, 0, 2); acc = acc + v.length(); i = i + 1 }
+    #|  acc
+    #|}
+    #|pub fn noesc_sv_big(s : String, n : Int) -> Int {
+    #|  let mut acc = 0; let mut i = 0
+    #|  while i < n { let v = slice_sv_big(s, 0, 2); acc = acc + v.length(); i = i + 1 }
+    #|  acc
+    #|}
+    #|pub fn noesc_bv(b : Bytes, n : Int) -> Int {
+    #|  let mut acc = 0; let mut i = 0
+    #|  while i < n { let v = slice_bv(b, 0, 2); acc = acc + v.length(); i = i + 1 }
+    #|  acc
+    #|}
+    #|pub fn noesc_ibv(b : ImmBytes, n : Int) -> Int {
+    #|  let mut acc = 0; let mut i = 0
+    #|  while i < n { let v = slice_ibv(b, 0, 2); acc = acc + v.length(); i = i + 1 }
+    #|  acc
+    #|}
+    #|pub fn noesc_discard(s : String, b : Bytes, ib : ImmBytes) -> Int {
+    #|  let _ = slice_sv(s, 0, 2)
+    #|  let _ = slice_bv(b, 0, 2)
+    #|  let _ = slice_ibv(ib, 0, 2)
+    #|  0
+    #|}
+    #|pub fn noesc_chain(s : String) -> Int {
+    #|  let v = slice_sv(s, 0, 5)
+    #|  let w = v.subview(1, 4)
+    #|  w.length()
+    #|}
+    #|pub fn noesc_take_after(b : Bytes) -> Int {
+    #|  let v = slice_bv(b, 0, 2)
+    #|  let _ = b.take_imm()
+    #|  v.length()
+    #|}
+    #|pub fn bv_mut_callee(b : Bytes) -> BytesView {
+    #|  let v = b.view(0, 2)
+    #|  let _ = b.take_imm()
+    #|  v
+    #|}
+    #|pub fn esc_sv_id(v : StrView) -> StrView { v }
+    #|pub fn esc_sv_sink(v : StrView) -> Int { let a : Array[StrView] = []; a.push(v); a.length() }
+    #|pub fn esc_sv_arr(s : String) -> Array[StrView] { let v = slice_sv(s, 0, 2); [v] }
+    #|pub fn esc_bv_arr(b : Bytes) -> Array[BytesView] { let v = slice_bv(b, 0, 2); [v] }
+    #|pub fn esc_sv_clo(s : String) -> () -> Int { let v = slice_sv(s, 0, 2); fn() { v.length() } }
+    #|pub fn esc_sv_peq(s : String) -> Bool { let v1 = slice_sv(s, 0, 2); let v2 = slice_sv(s, 0, 2); physical_equal(v1, v2) }
+    #|pub fn esc_sv_pass(s : String) -> Int { let v = slice_sv(s, 0, 2); esc_sv_sink(v) }
+    #|pub fn esc_sv_opt(s : String) -> Option[StrView] { let v = slice_sv(s, 0, 2); Some(v) }
+    #|pub fn esc_sv_res(s : String) -> Result[StrView, String] { let v = slice_sv(s, 0, 2); Ok(v) }
+    #|pub fn esc_sv_fnval(s : String) -> Int { let f : (String, Int, Int) -> StrView = slice_sv; f(s, 1, 4).length() }
+  let cr = check_source_files_full("w23", ["w23.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  for target in ["amd64_sysv", "wasm32"] {
+    for release in [false, true] {
+      let ssa = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, release, target).ssa
+      for name in [
+        "slice_sv(", "slice_sv_big(", "slice_bv(", "slice_ibv(", "dyn_sv(", "wrap_sv(",
+        "branch_sv(", "match_sv(", "sub_sv(", "noesc_sv(", "noesc_sv_big(", "noesc_bv(",
+        "noesc_ibv(", "noesc_discard(", "noesc_chain(", "noesc_take_after(",
+      ] {
+        let body = pir_test_extract_fn_ssa(ssa, "pion_fn_" + name)
+        assert_true(body.length() > 0, target + " missing " + name)
+        assert_true(
+          !body.contains("$pion_alloc_uninit") && !pqt_has_box(body),
+          target + " " + name + " unexpectedly heap-allocated:\n" + body,
+        )
+        if target == "wasm32" && name == "noesc_sv_big(" {
+          let hdr_idx = qso_find_substr(body, "$__pion_rtw2_stk_hdr")
+          let loop_idx = qso_find_substr(body, "@wh_b")
+          assert_true(
+            hdr_idx >= 0 && (loop_idx < 0 || loop_idx > hdr_idx),
+            "wasm32 header must dominate loop in " + name + ":\n" + body,
+          )
+        }
+      }
+      if target == "amd64_sysv" {
+        let sv_body = pir_test_extract_fn_ssa(ssa, "pion_fn_noesc_sv_big(")
+        assert_true(sv_body.contains("844442110001153"), "view sret slot flags=3 tag=4:\n" + sv_body)
+        if !release {
+          let wrap_body = pir_test_extract_fn_ssa(ssa, "slice_sv(l %env")
+          assert_true(wrap_body.contains("$pion_alloc_uninit(w 24, w 4100, l 1)"), "wrapper box header (rel=" + release.to_string() + "):\n" + pir_test_extract_fn_ssa(ssa, "pion_fn_esc_sv_fnval(") + "\nALL:\n" + ssa)
+        }
+      } else if !release {
+        let wrap_body = pir_test_extract_fn_ssa(ssa, "slice_sv(l %env")
+        assert_true(wrap_body.contains("$pion_alloc_uninit(w 24, w 4, l $pion_"), "wasm32 wrapper box header:\n" + wrap_body)
+      }
+      for name in [
+        "bv_mut_callee(", "esc_sv_arr(", "esc_bv_arr(", "esc_sv_clo(",
+        "esc_sv_peq(", "esc_sv_pass(", "esc_sv_opt(", "esc_sv_res(",
+      ] {
+        let body = pir_test_extract_fn_ssa(ssa, "pion_fn_" + name)
+        assert_true(body.length() > 0, target + " missing " + name)
+        let view_reg = if name == "bv_mut_callee(" {
+          // Only the view itself allocates 24 B with tag=4/drop_mask=1 (or slot-0 drop fn on wasm32).
+          let marker = if target == "amd64_sysv" {
+            " =l call $pion_alloc_uninit(w 24, w 4100, l 1)"
+          } else {
+            " =l call $pion_alloc_uninit(w 24, w 4, l $pion_"
+          }
+          let mi = body.index_of(marker)
+          if mi < 0 { "" } else {
+            let before = slice_str(body, 0, mi)
+            let mut nl = -1
+            let mut bi = before.length() - 1
+            while bi >= 0 {
+              if before.code_unit_at(bi) == 10 { nl = bi; break }
+              bi = bi - 1
+            }
+            slice_str(before, nl + 1, before.length()).trim()
+          }
+        } else if name == "esc_bv_arr(" {
+          w23_first_call_arg_reg(body, "pion_fn_slice_bv(")
+        } else {
+          w23_first_call_arg_reg(body, "pion_fn_slice_sv(")
+        }
+        assert_true(
+          w23_reg_is_heap_view_alloc(body, view_reg, target),
+          target + " " + name + " view reg '" + view_reg + "' must come from 24B heap view alloc:\n" + body,
+        )
+        if name == "esc_sv_pass(" {
+          let sink_arg = w23_first_call_arg_reg(body, "pion_fn_esc_sv_sink(")
+          assert_true(sink_arg == view_reg, target + " esc_sv_pass must forward heap view reg " + view_reg + " to esc_sv_sink, got " + sink_arg + ":\n" + body)
+        }
+      }
+      let fv_body = pir_test_extract_fn_ssa(ssa, "pion_fn_esc_sv_fnval(")
+      assert_true(fv_body.length() > 0, target + " missing esc_sv_fnval")
+    }
+  }
+}
+
+///|
+test "W2-3: view sret runtime semantics across StrView, BytesView, ImmBytesView, escapes, recursion, and mutation" {
+  let s = "abcdefghij"
+  let b = Bytes::new(1024)
+  b.copy_from_string(0, "0123456789ABCDEF", 0, 16)
+  let ib = b.slice(0, 16).to_imm()
+  let mut sum = 0
+  let mut i = 0
+  while i < 32 {
+    let sv = w23_slice_sv(s, 1, 5)
+    let bv = w23_slice_bv(b, 2, 7)
+    let ibv = w23_slice_ibv(ib, 4, 9)
+    let dv = w23_dyn_sv("tok", i)
+    let _ = w23_slice_sv(s, 0, 3)
+    let _ = w23_slice_bv(b, 0, 3)
+    let _ = w23_slice_ibv(ib, 0, 3)
+    if i == 10 {
+      sum = sum + sv.length() + bv.length() + ibv.length() + dv.length()
+      i = i + 1
+      continue
+    }
+    sum = sum + sv.length() + bv.length() + ibv.length() + dv.length()
+    i = i + 1
+  }
+  assert_eq(sum, 502)
+  assert_eq(w23_early_exit_dyn("ex", 5), 6)
+  assert_eq(w23_early_exit_dyn("ex", 12), 16)
+  assert_eq(w23_dyn_sv("hdr", 12345).to_string(), "12345")
+  assert_eq(w23_wrap_sv(s, 2, 6).to_string(), "cdef")
+  assert_eq(w23_branch_sv(s, true).to_string(), "abc")
+  assert_eq(w23_branch_sv(s, false).to_string(), "def")
+  assert_eq(w23_match_sv(s, 0).to_string(), "ab")
+  assert_eq(w23_match_sv(s, 1).to_string(), "cde")
+  assert_eq(w23_match_sv(s, 9).to_string(), "bcd")
+  assert_eq(w23_sub_sv(s).to_string(), "bcde")
+  assert_eq(w23_rec_sv(s, 8), 36)
+  // Escape paths: Array, closure, physical_equal, id, fn value, Option, Result
+  let arr_sv : Array[StrView] = []
+  arr_sv.push(w23_slice_sv(s, 0, 4))
+  let arr_bv : Array[BytesView] = []
+  arr_bv.push(w23_slice_bv(b, 1, 5))
+  assert_eq(arr_sv[0].to_string(), "abcd")
+  assert_eq(arr_bv[0].to_string(), "1234")
+  let clo_v = w23_dyn_sv("clo", 777)
+  let clo = fn() -> String { clo_v.to_string() }
+  assert_eq(clo(), "777")
+  let p1 = w23_slice_sv(s, 0, 2)
+  let p2 = w23_slice_sv(s, 0, 2)
+  assert_true(p1 == p2, "view content equality")
+  assert_true(p1 != w23_slice_sv(s, 1, 3), "view content inequality")
+  assert_eq(w23_id_sv(p1).to_string(), "ab")
+  let f : (String, Int, Int) -> StrView = w23_slice_sv
+  assert_eq(f(s, 3, 8).to_string(), "defgh")
+  let ov : Option[StrView] = Some(w23_dyn_sv("opt", 42))
+  assert_eq(ov.unwrap_or("".as_view()).to_string(), "42")
+  let rv : Result[StrView, String] = Ok(w23_dyn_sv("res", 88))
+  match rv {
+    Ok(v) => assert_eq(v.to_string(), "88")
+    Err(_) => assert_true(false, "expected Ok")
+  }
+  // Large (>464 B) Bytes mutation safety: callee-side and caller-side take_imm
+  let b_callee = Bytes::new(1024)
+  b_callee.copy_from_string(0, "WXYZ", 0, 4)
+  let bv_c = w23_bv_mut_callee(b_callee)
+  assert_eq(bv_c.to_string(), "WXYZ")
+  let b_caller = Bytes::new(1024)
+  b_caller.copy_from_string(0, "MNOP", 0, 4)
+  let bv_k = w23_slice_bv(b_caller, 0, 4)
+  let taken = b_caller.take_imm()
+  assert_eq(bv_k.to_string(), "MNOP")
+  assert_eq(taken.slice(0, 4).to_string(), "MNOP")
+}
