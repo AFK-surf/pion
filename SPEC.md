@@ -813,6 +813,8 @@ bench "bench name" {
   - `Map([(k1, v1), ...])` evaluates and inserts its pairs left to right (a later duplicate key replaces the earlier value);
     `Map(pairs)` takes an `Array[(K, V)]`. `K` / `V` come from the expected `Map[K, V]`, else from the pairs;
     a pair of another type is `E_TYPE_MISMATCH`.
+  - When the payload type of an `Option` or the success type of a `Result` is unresolved, `unwrap_or` can infer it from the default value or the expected result type.
+    A diverging default such as `panic("boom")` reports `E_MISSING_TYPE` if neither the receiver nor the context determines the payload type.
   - An unannotated empty collection (`let xs = []`, `Array::new()`, `Array::with_capacity(cap)`, `ImmArray::new()`, `let m = Map([])`, `Map()`, `Map::new()`, `Map::with_capacity(cap)`,
     including when placed as the tail expression of a block `{ ...; [] }`) or an unannotated binding initialized by an under-constrained generic call or generic struct/container/tuple initializer returning a generic `struct`,
     `enum`, `Option`, `Array`, `FixedArray`, `ImmArray`, `Map`, tuple containing materialized unresolved polymorphic elements (`let b = (0, [1, 2, 3], Option::None)` — excluding the unconstructed arm of a `Result` or unannotated `Channel`/`Mutex` such as `(1, Ok(2))` or `(1, Channel::new(1))`),
@@ -942,6 +944,8 @@ bench "bench name" {
 - Concurrency (Pion native):
   - `scope(world, fn(s : Scope) -> Unit { spawn(s, fn() -> Unit { ... }) })`
   - `Channel::new(cap)`, `ch.send(v)`, `ch.recv() -> Option[T]`, `ch.close()`
+    - Without an element type from context, `Channel::new(cap)` defaults to `Channel[Int]`.
+      Sending a non-`Int` value or supplying an incompatible default to `unwrap_or` directly on a receive result reports `E_MISSING_TYPE` unless the channel has an explicit type such as `let ch : Channel[T] = Channel::new(cap)`.
     - `Channel::try_send(v : T) -> Result[Bool, Unit]` never waits for space and follows the same Send and move rules as `send`.
       It returns `Ok(true)` after enqueueing, `Ok(false)` if closed (even when full), and `Err(())` only for an open, full bounded channel.
       `try_send(move x)` consumes `x` even on `Err(())` or `Ok(false)`, dropping the value without returning ownership to the caller.

@@ -7213,6 +7213,38 @@ fn check_int_bitop_method(
 }
 
 ///|
+fn tc_channel_annotation(tc : TypeChecker, sp : Span, elem : Ty) -> Unit {
+  let concrete = !ty_has_unresolved(elem)
+  let name = if concrete { ty_to_string(elem) } else { "a non-Int type" }
+  let want = if concrete { "Channel[" + name + "]" } else { "Channel[T]" }
+  tc_err(
+    tc, sp, "E_MISSING_TYPE",
+    "an unannotated Channel defaults to Int, but this value requires " + name,
+    want, "Channel[Int]",
+    "annotate the channel, e.g. `let ch : " + want + " = Channel::new(...)`",
+  )
+}
+
+///|
+/// Only a direct receive chain identifies the source of the hole. A bare
+/// None or Err can take its payload from the default without this constraint.
+fn tc_check_recv_default(tc : TypeChecker, env : Env, obj : Expr, res : Ty, sp : Span) -> Unit {
+  let (ch, elem) = match (obj, res) {
+    (EMethodCall(c, "recv", _, _), t) => (c, t)
+    (EMethodCall(c, "try_recv", _, _), TOption(t)) |
+    (EMethodCall(c, "recv_timeout", _, _), TOption(t)) => (c, t)
+    _ => return
+  }
+  if ty_contains_never(elem) || ty_compat(TInt, elem) { return }
+  let untyped = match ch {
+    EIdent(n, _) => match env_lookup(env, n) { Some(v) => v.ty is TChannel(TError); None => false }
+    ECall(EPath("Channel", "new", _), _, _) => true
+    _ => false
+  }
+  if untyped { tc_channel_annotation(tc, sp, elem) }
+}
+
+///|
 fn check_method_call(
   tc : TypeChecker,
   env : Env,
@@ -7674,8 +7706,9 @@ fn check_method_call(
         return TBool
       }
       if method_name == "unwrap_or" {
-        check_unwrap_or_arg(tc, env, inner, args, sp, params)
-        return inner
+        let res = check_unwrap_or_arg(tc, env, inner, args, expected, sp, params)
+        if ty_has_unresolved(inner) { tc_check_recv_default(tc, env, obj, res, sp) }
+        return res
       }
     }
     TResult(ok, _) => {
@@ -7684,8 +7717,9 @@ fn check_method_call(
         return TBool
       }
       if method_name == "unwrap_or" {
-        check_unwrap_or_arg(tc, env, ok, args, sp, params)
-        return ok
+        let res = check_unwrap_or_arg(tc, env, ok, args, expected, sp, params)
+        if ty_has_unresolved(ok) { tc_check_recv_default(tc, env, obj, res, sp) }
+        return res
       }
     }
     TString => {
@@ -9406,6 +9440,9 @@ fn check_method_call(
             }
           }
           let aty = check_expr(tc, env, arg, Some(elem))
+          if elem is TError && !ty_contains_never(aty) && !ty_compat(TInt, aty) {
+            tc_channel_annotation(tc, expr_span(arg), aty)
+          }
           if !ty_compat(elem, aty) {
             tc_err(
               tc,

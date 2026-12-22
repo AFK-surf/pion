@@ -1936,7 +1936,7 @@ fn pir_emit_pure_builtin(pe : PirEmit, name : String, args : Array[LExpr], ty : 
     }
     let cond_w = qbe_tmp(g)
     let inner = match ov.ty {
-      TOption(in_ty) => in_ty
+      TOption(in_ty) | TResult(in_ty, _) => in_ty
       _ => ty
     }
     let direct = is_opt && (qbe_is_niche_opt_inner(g, inner) || qbe_is_packed_opt_inner(g, inner))
@@ -1946,17 +1946,20 @@ fn pir_emit_pure_builtin(pe : PirEmit, name : String, args : Array[LExpr], ty : 
     let l_end = qbe_lbl(g, "pir_uw_e")
     qbe_emit_term_jnz(g, cond_w, l_some, l_def)
     qbe_emit_lbl(g, l_some)
-    let some_raw = if is_opt && qbe_is_niche_opt_inner(g, ty) {
+    // Layout follows the receiver. A partially known payload may still
+    // contain boxed None values that need normalization before the join.
+    let pay_ty = match inner { TError => ty; _ => inner }
+    let some_raw = if is_opt && qbe_is_niche_opt_inner(g, inner) {
       ov.reg
-    } else if (is_opt && qbe_is_packed_opt_inner(g, ty)) || res_packed {
-      qbe_unpack_packed32(g, ov.reg, ty)
+    } else if (is_opt && qbe_is_packed_opt_inner(g, inner)) || res_packed {
+      qbe_unpack_packed32(g, ov.reg, inner)
     } else {
       let p1 = qbe_tmp(g)
       qbe_emit4(g, p1, " =l add ", ov.reg, ", 8")
-      qbe_load_heap_slot(g, p1, ty)
+      qbe_load_heap_slot(g, p1, pay_ty)
     }
-    let sreg = qbe_coerce_val(g, qval(some_raw, ty), ty)
-    if pir_needs_rc(g, ty) {
+    let (sreg, newly_owned) = qbe_coerce_val_ex(g, qval(some_raw, pay_ty), ty, false)
+    if !newly_owned && pir_needs_rc(g, ty) {
       qbe_rc_inc(g, sreg, ty)
     }
     let s_pred = g.cur_lbl
@@ -6740,18 +6743,18 @@ fn pir_emit_stmt(pe : PirEmit, s : LStmt, stack_enum_obj~ : String = "", defer_r
       qbe_emit_lbl(g, l_then)
       let tv_opt = pir_emit_block(pe, tb, if use_phi || has_pod { "" } else { dest }, ty, dest.length() > 0, stack_enum_obj=cur_stack_obj, pod_stk=if_stk, pod_bytes=if_bytes, defer_rc_inc=child_defer)
       let then_fell = !g.block_term
-      let then_pred = g.cur_lbl
       let then_reg = if use_phi && then_fell {
         match tv_opt { Some(v) => qbe_coerce_val(g, v, ty); None => qbe_zero_reg(ty) }
       } else { "" }
+      let then_pred = g.cur_lbl
       if then_fell { qbe_emit_term2(g, "jmp ", l_end) }
       qbe_emit_lbl(g, l_else)
       let ev_opt = pir_emit_block(pe, eb, if use_phi || has_pod { "" } else { dest }, ty, dest.length() > 0, stack_enum_obj=cur_stack_obj, pod_stk=if_stk, pod_bytes=if_bytes, defer_rc_inc=child_defer)
       let else_fell = !g.block_term
-      let else_pred = g.cur_lbl
       let else_reg = if use_phi && else_fell {
         match ev_opt { Some(v) => qbe_coerce_val(g, v, ty); None => qbe_zero_reg(ty) }
       } else { "" }
+      let else_pred = g.cur_lbl
       if else_fell { qbe_emit_term2(g, "jmp ", l_end) }
       if then_fell || else_fell {
         qbe_emit_lbl(g, l_end)

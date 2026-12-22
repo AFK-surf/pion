@@ -187,6 +187,31 @@ fn seven() -> Int {
   7
 }
 
+trait Scorer {
+  score(self : Self) -> Int
+}
+
+struct Player {
+  points : Int
+}
+
+impl Scorer for Player {
+  fn score(self : Player) -> Int { self.points + 1 }
+}
+
+fn partial(cond : Bool) -> Bool {
+  let marks : Array[Int] = []
+  let bump = fn() -> Unit { marks.push(1) }
+  let x : Option[Int] = (if cond { bump(); Some(None) } else { None }).unwrap_or(None)
+  let t = (if cond { bump(); Some((1, None)) } else { None }).unwrap_or((2, Some(3)))
+  let y = (if cond { bump(); Ok(None) } else { Err(()) }).unwrap_or(Some(3))
+  if cond {
+    marks.length() == 3 && x == None && t.0 == 1 && t.1 == None && y == None
+  } else {
+    marks.length() == 0 && x == None && t.0 == 2 && t.1 == Some(3) && y == Some(3)
+  }
+}
+
 pub fn main(w : World) -> Int {
   let mut out = ""
   // Unannotated receivers: the checker leaves `Channel[_]`, lowering defaults it.
@@ -204,11 +229,30 @@ pub fn main(w : World) -> Int {
   out = out + m.with_lock(fn(v : Array[Int]) { v.length() }).to_string() + " "
   // The boxed `Option[_]` eq of `None == None` in the same unit as the packed ones.
   out = out + ob(None == None) + ob(seven() == 7)
+  let ch = Channel::new(2)
+  let _ = ch.try_send(1)
+  out = out + " " + ch.recv().unwrap_or(0).to_string()
+  out = out + ch.try_recv().unwrap_or(None).unwrap_or(9).to_string()
+  let _ = ch.try_send(2)
+  ch.close()
+  let value = match ch.recv() { Some(v) => v.to_string(); None => "N" }
+  out = out + value + ch.try_recv().unwrap_or(Some(3)).unwrap_or(4).to_string()
+  out = out + None.unwrap_or(0).to_string()
+  out = out + Err("e").unwrap_or("ok").length().to_string()
+  let xs : Array[Int] = None.unwrap_or([])
+  out = out + xs.length().to_string()
+  out = out + " " + ob(partial(true)) + ob(partial(false))
+  let player = Player::{ points: 41 }
+  let scorer : dyn Scorer = None.unwrap_or(move player)
+  out = out + scorer.score().to_string()
+  let empty : Option[dyn Scorer] = None
+  let other = Player::{ points: 6 }
+  out = out + empty.unwrap_or(move other).score().to_string()
   io_println(w, out)
   0
 }
 EOF
-EXPECT_UO="TTTT TF 1 TT"
+EXPECT_UO="TTTT TF 1 TT 1924020 TT427"
 
 # No explicit send: Wasm must include the transitive send implementation.
 cat > "$TMP_DIR/offer.pion" <<'EOF'
@@ -352,8 +396,8 @@ print("channel_try_drain %s alloc/rc balanced: %d allocs, inuse=0" % (sys.argv[2
 PY
 }
 if [ -s "$PROF_LIB" ]; then
-  for P in st offer; do
-    if [ "$P" = st ]; then EXPECT="$EXPECT_ST"; else EXPECT="$EXPECT_OFFER"; fi
+  for P in st uo offer; do
+    case "$P" in st) EXPECT="$EXPECT_ST" ;; uo) EXPECT="$EXPECT_UO" ;; *) EXPECT="$EXPECT_OFFER" ;; esac
     env -u PION_RT_LIB PION_RT_PROF_LIB="$PROF_LIB" PION_CACHE_DIR="$CAS_DIR/prof" \
       "$PIONC" run --profile=alloc,rc --profile-out "$TMP_DIR/$P.prof.json" "$TMP_DIR/$P.pion" > "$TMP_DIR/profile.out"
     check_out "$P native profile" "$EXPECT" "$(head -n 1 "$TMP_DIR/profile.out")"
@@ -374,8 +418,8 @@ for KIND in address thread; do
   if CC="$CC_BIN" sh "$ROOT_DIR/scripts/san-rt.sh" "$KIND" "$TMP_DIR/libpionrt_$KIND.a"; then
     printf '#!/bin/sh\nexec "%s" -fsanitize=%s "$@"\n' "$CC_BIN" "$KIND" > "$TMP_DIR/cc_$KIND.sh"
     chmod +x "$TMP_DIR/cc_$KIND.sh"
-    for P in st mt offer; do
-      case "$P" in offer) EXPECT="$EXPECT_OFFER" ;; st) EXPECT="$EXPECT_ST" ;; *) EXPECT="$EXPECT_MT" ;; esac
+    for P in st mt uo offer; do
+      case "$P" in offer) EXPECT="$EXPECT_OFFER" ;; st) EXPECT="$EXPECT_ST" ;; uo) EXPECT="$EXPECT_UO" ;; *) EXPECT="$EXPECT_MT" ;; esac
       CC="$TMP_DIR/cc_$KIND.sh" PION_RT_LIB="$TMP_DIR/libpionrt_$KIND.a" PION_CACHE_DIR="$CAS_DIR/$KIND" \
         "$PIONC" build --release -o "$TMP_DIR/${P}_$KIND" "$TMP_DIR/$P.pion"
       check_out "$P $KIND" "$EXPECT" "$("$TMP_DIR/${P}_$KIND")"
