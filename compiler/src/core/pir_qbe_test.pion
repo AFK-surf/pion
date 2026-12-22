@@ -10596,7 +10596,16 @@ test "pir downward counted loop bce ssa, guards, wasm32, and runtime" {
     let f = pir_test_extract_fn_ssa(nat.ssa, "fn_" + name + "(")
     assert_true(!f.contains("@wh_fast_") && f.contains("pion_panic_oob"), name + " must reject BCE:\n" + f)
   }
-  assert_true(!wasm.ssa.contains("@wh_fast_"), "wasm32 must skip downward BCE")
+  for name in ["static_ge", "static_gt", "static_gt_neg1", "static_ge_1", "static_bytes_get", "static_extra_cond"] {
+    let wf = pir_test_extract_fn_ssa(wasm.ssa, "fn_" + name + "(")
+    assert_true(wf.contains("@wh_fast_") && !wf.contains("@wh_slow_") && !wf.contains("@wh_vchk_") && !wf.contains("@wh_u4_") && !wf.contains("pion_panic_oob") && !wf.contains("__pion_w_arr_get") && !wf.contains("__pion_w_arr_ep"), "wasm32 " + name + " must use zero-clone static_proven BCE:\n" + wf)
+  }
+  let wsbs = pir_test_extract_fn_ssa(wasm.ssa, "fn_static_bytes_set(")
+  assert_true(wsbs.contains("@wh_fast_") && wsbs.contains("@bytes_ro_") && !wsbs.contains("@wh_slow_") && !wsbs.contains("@wh_vchk_") && !wsbs.contains("pion_panic_oob"), "wasm32 static_bytes_set must drop OOB but keep @bytes_ro_:\n" + wsbs)
+  for name in ["static_mut_between", "static_cross_container", "ge_step1_multi", "gt_step2_off", "ge_step4_scale", "ge_base", "cond_sub_k", "cond_k_max", "rhs_adj", "bad_start_len", "bad_low_neg1", "cond_k_underflow", "bytes_set_ver", "bad_rev_sub", "bad_neg_step", "bad_add_step", "bad_cond_k_add", "bad_iv_mut_before_step", "bad_bound_mut_short_circuit"] {
+    let wf = pir_test_extract_fn_ssa(wasm.ssa, "fn_" + name + "(")
+    assert_true(!wf.contains("@wh_fast_") && !wf.contains("@wh_slow_") && (wf.contains("__pion_w_arr_get") || wf.contains("pion_panic_oob")), "wasm32 " + name + " must skip non-static BCE and keep OOB checks:\n" + wf)
+  }
   let noop_stage = fn(_ : String) -> Unit { () }
   match emit_wasm_from_ssa_units_prof_flags_checked([wasm.ssa], false, 0, 0, noop_stage) {
     Ok(bs) => assert_true(bs.length() > 8, "wasm32 down_bce compiles")
@@ -10622,6 +10631,264 @@ test "pir downward counted loop bce ssa, guards, wasm32, and runtime" {
   assert_eq(down_bce_rt_steps(big, big, 4, 1, 2), 62)
   let bs = Bytes::new(6)
   assert_eq(down_bce_rt_bytes_rw(bs, 5, 0), 15)
+}
+
+///|
+test "pir wasm32 release header hoist and zero-clone static_proven bce" {
+  let src =
+    #|val struct Pair {
+    #|  x : Int
+    #|  y : Int
+    #|}
+    #|struct Item {
+    #|  v : Int
+    #|  tag : String
+    #|}
+    #|struct Boxed {
+    #|  a : Int
+    #|  b : Int
+    #|}
+    #|pub fn up_arr_get(a : Array[Int]) -> Int {
+    #|  let mut i = 0
+    #|  let mut acc = 0
+    #|  while i < a.length() {
+    #|    acc = acc + a[i]
+    #|    i = i + 1
+    #|  }
+    #|  acc
+    #|}
+    #|pub fn up_arr_set(a : Array[Int], k : Int) -> Int {
+    #|  let n = a.length()
+    #|  let mut i = 0
+    #|  while i < n {
+    #|    a[i] = i + k
+    #|    i = i + 1
+    #|  }
+    #|  n
+    #|}
+    #|pub fn up_imm_arr(a : ImmArray[Int]) -> Int {
+    #|  let mut i = 0
+    #|  let mut acc = 0
+    #|  while i < a.length() {
+    #|    acc = acc + a[i]
+    #|    i = i + 1
+    #|  }
+    #|  acc
+    #|}
+    #|pub fn down_fixed(a : FixedArray[Int]) -> Int {
+    #|  let mut i = a.length() - 1
+    #|  let mut acc = 0
+    #|  while i >= 0 {
+    #|    acc = acc * 31 + a[i]
+    #|    i = i - 1
+    #|  }
+    #|  acc
+    #|}
+    #|pub fn flat_struct_bce(a : Array[Pair]) -> Int {
+    #|  let mut i = 0
+    #|  let mut acc = 0
+    #|  while i < a.length() {
+    #|    let p = a[i]
+    #|    acc = acc + p.x + p.y
+    #|    a[i] = Pair::{ x: p.x + 1, y: p.y + 2 }
+    #|    i = i + 1
+    #|  }
+    #|  acc
+    #|}
+    #|pub fn flat_struct_non_bce(a : Array[Pair], n : Int) -> Int {
+    #|  let mut i = 0
+    #|  let mut acc = 0
+    #|  while i < n {
+    #|    let p = a[i]
+    #|    acc = acc + p.x + p.y
+    #|    a[i] = Pair::{ x: p.x + 1, y: p.y }
+    #|    i = i + 1
+    #|  }
+    #|  acc
+    #|}
+    #|pub fn borrowed_non_bce(a : Array[Item], n : Int) -> Int {
+    #|  let mut i = 0
+    #|  let mut acc = 0
+    #|  while i < n {
+    #|    let it = a[i]
+    #|    acc = acc + it.v
+    #|    i = i + 1
+    #|  }
+    #|  acc
+    #|}
+    #|pub fn bytes_xor_bce(b : Bytes, k : Byte) -> Int {
+    #|  let mut i = 0
+    #|  while i < b.length() {
+    #|    b[i] = b[i] ^ k
+    #|    i = i + 1
+    #|  }
+    #|  b.length()
+    #|}
+    #|pub fn imm_bytes_bce(b : ImmBytes) -> Int {
+    #|  let mut i = 0
+    #|  let mut acc = 0
+    #|  while i < b.length() {
+    #|    acc = acc + b[i].to_int()
+    #|    i = i + 1
+    #|  }
+    #|  acc
+    #|}
+    #|pub fn bytes_read_u32_nbce(b : Bytes, n : Int) -> UInt {
+    #|  let mut i = 0
+    #|  let mut acc : UInt = 0U
+    #|  while i < n {
+    #|    acc = acc + b.read_u32_le(i)
+    #|    i = i + 4
+    #|  }
+    #|  acc
+    #|}
+    #|pub fn bytes_read_u64_nbce(b : Bytes, n : Int) -> UInt64 {
+    #|  let mut i = 0
+    #|  let mut acc : UInt64 = 0UL
+    #|  while i < n {
+    #|    acc = acc + b.read_u64_le(i)
+    #|    i = i + 8
+    #|  }
+    #|  acc
+    #|}
+    #|pub fn str_scan_bce(s : String) -> Int {
+    #|  let mut i = 0
+    #|  let mut acc = 0
+    #|  while i < s.length() {
+    #|    acc = acc + s.code_unit_at(i)
+    #|    i = i + 1
+    #|  }
+    #|  acc
+    #|}
+    #|pub fn strview_scan_bce(v : StrView) -> Int {
+    #|  let mut i = 0
+    #|  let mut acc = 0
+    #|  while i < v.length() {
+    #|    acc = acc + v.code_unit_at(i)
+    #|    i = i + 1
+    #|  }
+    #|  acc
+    #|}
+    #|pub fn bytesview_scan_bce(v : BytesView) -> Int {
+    #|  let mut i = 0
+    #|  let mut acc = 0
+    #|  while i < v.length() {
+    #|    acc = acc + v[i].to_int()
+    #|    i = i + 1
+    #|  }
+    #|  acc
+    #|}
+    #|pub fn imm_bytesview_scan_bce(v : ImmBytesView) -> Int {
+    #|  let mut i = 0
+    #|  let mut acc = 0
+    #|  while i < v.length() {
+    #|    acc = acc + v[i].to_int()
+    #|    i = i + 1
+    #|  }
+    #|  acc
+    #|}
+    #|pub fn non_bce_le(a : Array[Int]) -> Int {
+    #|  let mut i = 0
+    #|  let mut acc = 0
+    #|  while i <= a.length() {
+    #|    acc = acc + a[i]
+    #|    i = i + 1
+    #|  }
+    #|  acc
+    #|}
+    #|pub fn non_bce_param(a : Array[Int], n : Int) -> Int {
+    #|  let mut i = 0
+    #|  let mut acc = 0
+    #|  while i < n {
+    #|    acc = acc + a[i]
+    #|    i = i + 1
+    #|  }
+    #|  acc
+    #|}
+    #|pub fn non_bce_shrunk(a : Array[Int]) -> Int {
+    #|  let n = a.length()
+    #|  let mut i = n - 1
+    #|  if a.length() > 0 { let _ = a.pop() }
+    #|  let mut acc = 0
+    #|  while i >= 0 {
+    #|    acc = acc + a[i]
+    #|    i = i - 1
+    #|  }
+    #|  acc
+    #|}
+    #|pub fn scalar_field(x : Boxed, n : Int) -> Int {
+    #|  let mut i = 0
+    #|  let mut acc = 0
+    #|  while i < n {
+    #|    acc = acc + x.a + x.b + x.a + x.b
+    #|    i = i + 1
+    #|  }
+    #|  acc
+    #|}
+    #|pub fn nested_two_inner(a : Array[Int], reps : Int) -> Int {
+    #|  let mut r = 0
+    #|  let mut acc = 0
+    #|  while r < reps {
+    #|    let mut i = 0
+    #|    while i < a.length() {
+    #|      acc = acc + a[i]
+    #|      i = i + 1
+    #|    }
+    #|    let mut j = a.length() - 1
+    #|    while j >= 0 {
+    #|      acc = acc ^ (a[j] + r)
+    #|      j = j - 1
+    #|    }
+    #|    r = r + 1
+    #|  }
+    #|  acc
+    #|}
+  let prev = qbe_pir_is_enabled()
+  qbe_set_pir_enabled(true)
+  let cr = check_source_files_full("wasm_bce", ["wasm_bce.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let wasm_rel = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "wasm32")
+  let wasm_dev = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, false, "wasm32")
+  qbe_set_pir_enabled(prev)
+  assert_true(!wasm_rel.ssa.contains("l ,") && !wasm_rel.ssa.contains("(,"), "wasm32 release SSA must not emit empty-arg calls")
+  assert_true(!wasm_dev.ssa.contains("@wh_fast_"), "wasm32 dev must skip loop BCE")
+  for name in ["up_arr_get", "up_arr_set", "up_imm_arr", "down_fixed", "flat_struct_bce", "imm_bytes_bce", "str_scan_bce", "strview_scan_bce", "bytesview_scan_bce", "imm_bytesview_scan_bce"] {
+    let wf = pir_test_extract_fn_ssa(wasm_rel.ssa, "fn_" + name + "(")
+    assert_true(wf.contains("@wh_fast_") && !wf.contains("@wh_slow_") && !wf.contains("@wh_vchk_") && !wf.contains("@wh_u4_") && !wf.contains("__pion_w_arr_get") && !wf.contains("__pion_w_arr_ep") && !wf.contains("pion_panic_oob"), "wasm32 " + name + " must use zero-clone static_proven BCE:\n" + wf)
+  }
+  let bx = pir_test_extract_fn_ssa(wasm_rel.ssa, "fn_bytes_xor_bce(")
+  assert_true(bx.contains("@wh_fast_") && bx.contains("@bytes_ro_") && !bx.contains("@wh_slow_") && !bx.contains("pion_panic_oob"), "wasm32 bytes_xor_bce must drop OOB but keep @bytes_ro_:\n" + bx)
+  for name in ["flat_struct_non_bce", "borrowed_non_bce", "non_bce_le", "non_bce_param", "non_bce_shrunk"] {
+    let wf = pir_test_extract_fn_ssa(wasm_rel.ssa, "fn_" + name + "(")
+    assert_true(!wf.contains("@wh_fast_") && !wf.contains("@wh_slow_") && wf.contains("__pion_w_arr_get"), "wasm32 " + name + " must keep __pion_w_arr_get:\n" + wf)
+  }
+  let fnb = pir_test_extract_fn_ssa(wasm_rel.ssa, "fn_flat_struct_non_bce(")
+  assert_true(fnb.contains("__pion_w_arr_ep"), "wasm32 flat_struct_non_bce must keep __pion_w_arr_ep:\n" + fnb)
+  let nbp = pir_test_extract_fn_ssa(wasm_rel.ssa, "fn_non_bce_param(")
+  assert_true(!nbp.contains(", 24"), "wasm32 non_bce_param must not dead-hoist array dp:\n" + nbp)
+  for name in ["bytes_read_u32_nbce", "bytes_read_u64_nbce"] {
+    let wf = pir_test_extract_fn_ssa(wasm_rel.ssa, "fn_" + name + "(")
+    let lb = pir_test_find_from(wf, "\n@wh_b_", 0)
+    let h16 = pir_test_find_from(wf, ", 16", 0)
+    assert_true(!wf.contains("@wh_fast_") && wf.contains("pion_panic_oob") && lb > 0 && h16 > 0 && h16 < lb && pir_test_find_from(wf, ", 16", lb) < 0, "wasm32 " + name + " must hoist Bytes header once and keep OOB check:\n" + wf)
+  }
+  let sf = pir_test_extract_fn_ssa(wasm_rel.ssa, "fn_scalar_field(")
+  let sfb = pir_test_find_from(sf, "\n@wh_b_", 0)
+  let sf_pre = if sfb > 0 { sf.slice(0, sfb) } else { sf }
+  assert_true(sfb > 0 && !sf_pre.contains("add %p0, 8") && !sf_pre.contains("loadl %p0"), "wasm32 scalar_field must skip scalar field hoisting:\n" + sf)
+  let nti = pir_test_extract_fn_ssa(wasm_rel.ssa, "fn_nested_two_inner(")
+  let f1 = pir_test_find_from(nti, "@wh_fast_", 0)
+  let f2 = if f1 >= 0 { pir_test_find_from(nti, "@wh_fast_", f1 + 9) } else { -1 }
+  assert_true(f1 > 0 && f2 > f1 && !nti.contains("@wh_slow_") && !nti.contains("__pion_w_arr_get"), "wasm32 nested_two_inner must emit both static_proven inner loops:\n" + nti)
+  let noop_stage = fn(_ : String) -> Unit { () }
+  match emit_wasm_from_ssa_units_prof_flags_checked([wasm_rel.ssa], false, 0, 0, noop_stage) {
+    Ok(bs) => assert_true(bs.length() > 8, "wasm32 release wasm_bce compiles")
+    Err(e) => assert_true(false, "wasm32 release wasm_bce failed: " + e)
+  }
+  match emit_wasm_from_ssa_units_prof_flags_checked([wasm_dev.ssa], false, 0, 0, noop_stage) {
+    Ok(bs) => assert_true(bs.length() > 8, "wasm32 dev wasm_bce compiles")
+    Err(e) => assert_true(false, "wasm32 dev wasm_bce failed: " + e)
+  }
 }
 
 ///|
