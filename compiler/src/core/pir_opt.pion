@@ -31,7 +31,7 @@ let PIR_INLINE_MAX_AST_COST_DEV : Int = 16
 
 ///|
 /// Recursive AST/PIR node-visit budget for multi-statement flat-struct field
-/// scalarization (`pir_collect_field_uses_block`), bounding worst-case analysis
+/// scalarization (`pir_scan_field_uses_blk`), bounding worst-case analysis
 /// cost across nested `if`/`match`/`loop` trees to O(1) per site.
 let PIR_FIELD_USE_VISIT_BUDGET : Int = 2048
 
@@ -162,62 +162,86 @@ fn pir_static_table(g : QbeGen, lg : LG, key : String) -> Bool {
 }
 
 ///|
-fn pir_expr_has_const_ref(g : QbeGen, lg : LG, e : LExpr) -> Bool {
+/// Scans an expression (`verify_mode=false`: non-static `LConstRef`/`LFnRef`/
+/// unresolved call; `verify_mode=true`: `LClosure`, fallible int binop, or
+/// unsafe verify arithmetic builtin).
+fn pir_expr_scan_flag(g : QbeGen, lg : LG, e : LExpr, verify_mode : Bool) -> Bool {
   match e {
-    LConstRef(key, _) => !pir_static_table(g, lg, key)
-    LFnRef(_, _, _) => true
     LVar(_, _) | LLit(_, _, _) => false
-    LUn(_, x, _) | LField(x, _, _, _) | LTupleGet(x, _, _) => pir_expr_has_const_ref(g, lg, x)
-    LBin(_, l, r, _) => pir_expr_has_const_ref(g, lg, l) || pir_expr_has_const_ref(g, lg, r)
+    LConstRef(key, _) => !verify_mode && !pir_static_table(g, lg, key)
+    LFnRef(_, _, _) => !verify_mode
+    LUn(_, x, _) | LField(x, _, _, _) | LTupleGet(x, _, _) => pir_expr_scan_flag(g, lg, x, verify_mode)
+    LBin(op, l, r, ty) =>
+      (verify_mode && l_is_fallible_op(op) && l_is_int_ty(ty)) ||
+      pir_expr_scan_flag(g, lg, l, verify_mode) || pir_expr_scan_flag(g, lg, r, verify_mode)
     LIte(c, t, el, _) =>
-      pir_expr_has_const_ref(g, lg, c) || pir_expr_has_const_ref(g, lg, t) || pir_expr_has_const_ref(g, lg, el)
-    LCtor(_, _, args, _) | LStruct(_, args, _) | LTuple(args, _) | LArrayLit(args, _) | LPure(_, args, _) => {
-      for a in args {
-        if pir_expr_has_const_ref(g, lg, a) { return true }
+      pir_expr_scan_flag(g, lg, c, verify_mode) ||
+      pir_expr_scan_flag(g, lg, t, verify_mode) ||
+      pir_expr_scan_flag(g, lg, el, verify_mode)
+    LCtor(_, _, xs, _) | LStruct(_, xs, _) | LTuple(xs, _) | LArrayLit(xs, _) | LPure(_, xs, _) => {
+      if verify_mode {
+        match e {
+          LPure(bn, _, _) if xs.length() >= 2 =>
+            if !pir_verify_arith_op_safe(g, bn, xs[0], xs[1]) { return true }
+          _ => ()
+        }
+      }
+      for x in xs {
+        if pir_expr_scan_flag(g, lg, x, verify_mode) { return true }
       }
       false
     }
-    LClosure(_, _, _, body, _, _) => pir_block_has_const_ref(g, lg, body)
+    LClosure(_, _, _, body, _, _) =>
+      if verify_mode { true } else { pir_block_scan_flag(g, lg, body, false) }
   }
 }
 
 ///|
-fn pir_block_has_const_ref(g : QbeGen, lg : LG, blk : LBlock) -> Bool {
+fn pir_block_scan_flag(g : QbeGen, lg : LG, blk : LBlock, verify_mode : Bool) -> Bool {
   for st in blk.stmts {
     match st {
       LSLet(_, _, e) | LSLetTuple(_, _, e) | LSAssign(_, e) | LSSetField(_, _, _, _, e) | LSReturn(e) | LSAssert(e, _, _) =>
-        if pir_expr_has_const_ref(g, lg, e) { return true }
+        if pir_expr_scan_flag(g, lg, e, verify_mode) { return true }
       LSCall(_, _, callee, args, _, _, _) => {
         match callee {
-          CClosure(ce) => if pir_expr_has_const_ref(g, lg, ce) { return true }
-          CConst(_) => return true
+          CClosure(ce) => if pir_expr_scan_flag(g, lg, ce, verify_mode) { return true }
+          CConst(_) => if !verify_mode { return true }
           CItem(k, targs, dicts) =>
-            match pir_resolve_citem(g, lg, k, targs, dicts, emit_mono=false) {
-              Some(_) => ()
-              None => return true
+            if !verify_mode {
+              match pir_resolve_citem(g, lg, k, targs, dicts, emit_mono=false) {
+                Some(_) => ()
+                None => return true
+              }
             }
-          _ => ()
+          CBuiltin(bn) =>
+            if verify_mode && args.length() >= 2 &&
+              !pir_verify_arith_op_safe(g, bn, pir_arg_expr(args[0]), pir_arg_expr(args[1])) {
+              return true
+            }
+          CDictMethod(_, _) => ()
         }
         for arg in args {
-          match arg { AVal(e) | AMut(e) => if pir_expr_has_const_ref(g, lg, e) { return true } }
+          if pir_expr_scan_flag(g, lg, pir_arg_expr(arg), verify_mode) { return true }
         }
       }
       LSIf(c, tb, eb, _, _) =>
-        if pir_expr_has_const_ref(g, lg, c) || pir_block_has_const_ref(g, lg, tb) || pir_block_has_const_ref(g, lg, eb) {
+        if pir_expr_scan_flag(g, lg, c, verify_mode) ||
+          pir_block_scan_flag(g, lg, tb, verify_mode) ||
+          pir_block_scan_flag(g, lg, eb, verify_mode) {
           return true
         }
       LSMatch(sc, _, arms, _, _) => {
-        if pir_expr_has_const_ref(g, lg, sc) { return true }
+        if pir_expr_scan_flag(g, lg, sc, verify_mode) { return true }
         for arm in arms {
-          if pir_block_has_const_ref(g, lg, arm.body) { return true }
+          if pir_block_scan_flag(g, lg, arm.body, verify_mode) { return true }
         }
       }
-      LSLoop(body) => if pir_block_has_const_ref(g, lg, body) { return true }
-      _ => ()
+      LSLoop(body) => if pir_block_scan_flag(g, lg, body, verify_mode) { return true }
+      LSBreak | LSContinue | LSPanic(_, _) => ()
     }
   }
   match blk.tail {
-    Some(e) => pir_expr_has_const_ref(g, lg, e)
+    Some(e) => pir_expr_scan_flag(g, lg, e, verify_mode)
     None => false
   }
 }
@@ -885,54 +909,6 @@ fn pir_verify_arith_op_safe(g : QbeGen, bn : String, e0 : LExpr, e1 : LExpr) -> 
 }
 
 ///|
-fn pir_expr_needs_verify_arith(g : QbeGen, e : LExpr) -> Bool {
-  match e {
-    LVar(_, _) | LLit(_, _, _) | LFnRef(_, _, _) | LConstRef(_, _) => false
-    LClosure(_, _, _, _, _, _) => true
-    LUn(_, x, _) | LField(x, _, _, _) | LTupleGet(x, _, _) => pir_expr_needs_verify_arith(g, x)
-    LBin(op, l, r, ty) =>
-      (l_is_fallible_op(op) && l_is_int_ty(ty)) ||
-      pir_expr_needs_verify_arith(g, l) || pir_expr_needs_verify_arith(g, r)
-    LIte(c, t, f, _) => pir_expr_needs_verify_arith(g, c) || pir_expr_needs_verify_arith(g, t) || pir_expr_needs_verify_arith(g, f)
-    LCtor(_, _, xs, _) | LStruct(_, xs, _) | LTuple(xs, _) | LArrayLit(xs, _) | LPure(_, xs, _) => {
-      match e {
-        LPure(bn, _, _) => if xs.length() >= 2 && !pir_verify_arith_op_safe(g, bn, xs[0], xs[1]) { return true }
-        _ => ()
-      }
-      for x in xs { if pir_expr_needs_verify_arith(g, x) { return true } }
-      false
-    }
-  }
-}
-
-///|
-fn pir_block_needs_verify_arith(g : QbeGen, blk : LBlock) -> Bool {
-  for st in blk.stmts {
-    match st {
-      LSLet(_, _, e) | LSLetTuple(_, _, e) | LSAssign(_, e) | LSSetField(_, _, _, _, e) | LSReturn(e) | LSAssert(e, _, _) =>
-        if pir_expr_needs_verify_arith(g, e) { return true }
-      LSCall(_, _, callee, args, _, _, _) => {
-        match callee {
-          CBuiltin(bn) => if args.length() >= 2 && !pir_verify_arith_op_safe(g, bn, pir_arg_expr(args[0]), pir_arg_expr(args[1])) { return true }
-          CClosure(e) => if pir_expr_needs_verify_arith(g, e) { return true }
-          _ => ()
-        }
-        for a in args { if pir_expr_needs_verify_arith(g, pir_arg_expr(a)) { return true } }
-      }
-      LSIf(c, t, f, _, _) =>
-        if pir_expr_needs_verify_arith(g, c) || pir_block_needs_verify_arith(g, t) || pir_block_needs_verify_arith(g, f) { return true }
-      LSMatch(e, _, arms, _, _) => {
-        if pir_expr_needs_verify_arith(g, e) { return true }
-        for arm in arms { if pir_block_needs_verify_arith(g, arm.body) { return true } }
-      }
-      LSLoop(body) => if pir_block_needs_verify_arith(g, body) { return true }
-      LSBreak | LSContinue | LSPanic(_, _) => ()
-    }
-  }
-  match blk.tail { Some(e) => pir_expr_needs_verify_arith(g, e); None => false }
-}
-
-///|
 fn pir_get_inline_cand_in(
   ctx : PirInlineCtx, key : String, targs : Array[Ty], norm_active : Map[String, Bool],
 ) -> Option[PirInlineCand] {
@@ -1058,7 +1034,7 @@ fn pir_get_inline_cand_in(
               None
             } else {
               match pir_elim_early_returns_from(clfn.body.stmts, 0, clfn.body.tail, clfn.ret_ty, [0]) {
-                Some(norm_body0) => if cfd.is_verify && !ctx.g.in_verify && pir_block_needs_verify_arith(ctx.g, norm_body0) {
+                Some(norm_body0) => if cfd.is_verify && !ctx.g.in_verify && pir_block_scan_flag(ctx.g, ctx.lg, norm_body0, true) {
                   None
                 } else {
                   let cost0 = pir_block_cost(norm_body0)
@@ -1084,16 +1060,16 @@ fn pir_get_inline_cand_in(
                   let cost = pir_block_cost(norm_body)
                   let has_call = pir_block_any_stmt(norm_body, PIR_BLK_REAL_CALL, "")
                   let cand_ok = if starts_with_str(key, "implfn:") {
-                    !has_call && cost <= 8 && (!is_xpkg || !pir_block_has_const_ref(ctx.g, ctx.lg, norm_body))
+                    !has_call && cost <= 8 && (!is_xpkg || !pir_block_scan_flag(ctx.g, ctx.lg, norm_body, false))
                   } else if is_gen {
                     if is_xpkg {
                       // Native release: a hot-loop body with cold calls (`grow`, see above).
-                      ((!has_call && cost <= 8) || (xg && cost <= PIR_XG_MAX_COST)) && !pir_block_has_const_ref(ctx.g, ctx.lg, norm_body)
+                      ((!has_call && cost <= 8) || (xg && cost <= PIR_XG_MAX_COST)) && !pir_block_scan_flag(ctx.g, ctx.lg, norm_body, false)
                     } else {
                       (!has_call && cost <= 14) || (!cfd.is_pub && has_call && cost <= 6)
                     }
                   } else {
-                    cost <= 36 && (!is_xpkg || !pir_block_has_const_ref(ctx.g, ctx.lg, norm_body))
+                    cost <= 36 && (!is_xpkg || !pir_block_scan_flag(ctx.g, ctx.lg, norm_body, false))
                   }
                   if cand_ok {
                     Some(PirInlineCand::{
@@ -1827,49 +1803,58 @@ fn pir_block_mentions_from(
 }
 
 ///|
-/// Checks that `v` only appears inside `e` as direct field projections
-/// `LField(LVar(v, _), fname, _, _)` / `LTupleGet(LVar(v, _), k, _)` (`fname` = `"k"`), recording each projected `fname` into
-/// `used` when `Some(u)`. Empty `budget` disables the visit cap.
-fn pir_collect_field_uses_expr(e : LExpr, v : String, used : Option[Map[String, Bool]], budget : Array[Int]) -> Bool {
+/// Scans `e` for uses of `v`. Records direct `LField(LVar(v, _), fname, _, _)`
+/// (and, if `reject_bare`, `LTupleGet(LVar(v, _), k, _)` as `"k"`) into `counts`
+/// when `Some(m)`. When `reject_bare` is true, returns false if `v` escapes via
+/// bare `LVar(v, _)` or `LClosure` capture. Empty `budget` disables the cap.
+fn pir_scan_field_uses_expr(
+  e : LExpr, v : String, counts : Option[Map[String, Int]], reject_bare : Bool, budget : Array[Int],
+) -> Bool {
   if budget.length() > 0 {
     if budget[0] <= 0 { return false }
     budget[0] = budget[0] - 1
   }
   match e {
-    LVar(n, _) => n != v
+    LVar(n, _) => !reject_bare || n != v
     LLit(_, _, _) | LConstRef(_, _) | LFnRef(_, _, _) => true
     LField(LVar(n, _), fname, _, _) => {
       if n == v {
-        match used {
-          Some(u) => u.set(fname, true)
+        match counts {
+          Some(m) => m.set(fname, m.get(fname).unwrap_or(0) + 1)
           None => ()
         }
       }
       true
     }
-    LField(obj, _, _, _) => pir_collect_field_uses_expr(obj, v, used, budget)
-    LTupleGet(LVar(n, _), idx, _) if n == v => { match used { Some(u) => u.set(idx.to_string(), true); None => () }; true }
-    LUn(_, x, _) | LTupleGet(x, _, _) => pir_collect_field_uses_expr(x, v, used, budget)
+    LField(obj, _, _, _) => pir_scan_field_uses_expr(obj, v, counts, reject_bare, budget)
+    LTupleGet(LVar(n, _), idx, _) if reject_bare && n == v => {
+      match counts {
+        Some(m) => {
+          let k = idx.to_string()
+          m.set(k, m.get(k).unwrap_or(0) + 1)
+        }
+        None => ()
+      }
+      true
+    }
+    LUn(_, x, _) | LTupleGet(x, _, _) => pir_scan_field_uses_expr(x, v, counts, reject_bare, budget)
     LBin(_, l, r, _) =>
-      pir_collect_field_uses_expr(l, v, used, budget) &&
-      pir_collect_field_uses_expr(r, v, used, budget)
+      pir_scan_field_uses_expr(l, v, counts, reject_bare, budget) &&
+      pir_scan_field_uses_expr(r, v, counts, reject_bare, budget)
     LIte(c, t, el, _) =>
-      pir_collect_field_uses_expr(c, v, used, budget) &&
-      pir_collect_field_uses_expr(t, v, used, budget) &&
-      pir_collect_field_uses_expr(el, v, used, budget)
+      pir_scan_field_uses_expr(c, v, counts, reject_bare, budget) &&
+      pir_scan_field_uses_expr(t, v, counts, reject_bare, budget) &&
+      pir_scan_field_uses_expr(el, v, counts, reject_bare, budget)
     LCtor(_, _, es, _) | LStruct(_, es, _) | LTuple(es, _) | LArrayLit(es, _) | LPure(_, es, _) => {
-      let mut i = 0
-      while i < es.length() {
-        if !pir_collect_field_uses_expr(es[i], v, used, budget) { return false }
-        i = i + 1
+      for x in es {
+        if !pir_scan_field_uses_expr(x, v, counts, reject_bare, budget) { return false }
       }
       true
     }
     LClosure(_, _, caps, _, _, _) => {
-      let mut i = 0
-      while i < caps.length() {
-        if caps[i].0 == v { return false }
-        i = i + 1
+      if !reject_bare { return true }
+      for cap in caps {
+        if cap.0 == v { return false }
       }
       true
     }
@@ -1893,73 +1878,88 @@ fn pir_pat_binds_var(p : LPat, v : String) -> Bool {
 }
 
 ///|
-fn pir_collect_field_uses_stmt(s : LStmt, v : String, used : Map[String, Bool], budget : Array[Int]) -> Bool {
-  if budget[0] <= 0 { return false }
-  budget[0] = budget[0] - 1
-  let uopt = Some(used)
-  match s {
-    LSLet(n, _, e) => n != v && pir_collect_field_uses_expr(e, v, uopt, budget)
-    LSLetTuple(ns, _, e) =>
-      !str_arr_contains(ns, v) && pir_collect_field_uses_expr(e, v, uopt, budget)
-    LSAssign(n, e) => n != v && pir_collect_field_uses_expr(e, v, uopt, budget)
-    LSReturn(e) | LSAssert(e, _, _) => pir_collect_field_uses_expr(e, v, uopt, budget)
-    LSSetField(root, _, _, _, e) =>
-      root != v && pir_collect_field_uses_expr(e, v, uopt, budget)
-    LSCall(dest, _, callee, args, mut_outs, _, _) => {
-      if dest == v || str_arr_contains(mut_outs, v) { return false }
-      match callee {
-        CClosure(ce) => if !pir_collect_field_uses_expr(ce, v, uopt, budget) { return false }
-        _ => ()
-      }
-      let mut i = 0
-      while i < args.length() {
-        match args[i] {
-          AVal(e) => if !pir_collect_field_uses_expr(e, v, uopt, budget) { return false }
-          AMut(e) => if l_expr_mentions(e, v) { return false }
-        }
-        i = i + 1
-      }
-      true
-    }
-    LSIf(c, tb, eb, dest, _) =>
-      dest != v &&
-      pir_collect_field_uses_expr(c, v, uopt, budget) &&
-      pir_collect_field_uses_block(tb.stmts, 0, tb.stmts.length(), tb.tail, v, used, budget) &&
-      pir_collect_field_uses_block(eb.stmts, 0, eb.stmts.length(), eb.tail, v, used, budget)
-    LSMatch(sc, _, arms, dest, _) => {
-      if dest == v || !pir_collect_field_uses_expr(sc, v, uopt, budget) { return false }
-      let mut i = 0
-      while i < arms.length() {
-        if pir_pat_binds_var(arms[i].pat, v) ||
-          !pir_collect_field_uses_block(arms[i].body.stmts, 0, arms[i].body.stmts.length(), arms[i].body.tail, v, used, budget) {
-          return false
-        }
-        i = i + 1
-      }
-      true
-    }
-    LSLoop(body) => pir_collect_field_uses_block(body.stmts, 0, body.stmts.length(), body.tail, v, used, budget)
-    LSBreak | LSContinue | LSPanic(_, _) => true
-  }
-}
-
-///|
-fn pir_collect_field_uses_block(
+/// Unified statement/block field-use scanner over `stmts[start_idx..end_idx]`
+/// and `tail`. When `has_bar` is non-empty, sets `has_bar[0] = true` on
+/// potential mutation barriers (`LSSetField`, mutating/indirect `LSCall`, `AMut`,
+/// `LSLoop`).
+fn pir_scan_field_uses_blk(
   stmts : Array[LStmt],
   start_idx : Int,
   end_idx : Int,
   tail : Option[LExpr],
   v : String,
-  used : Map[String, Bool],
+  counts : Option[Map[String, Int]],
+  has_bar : Array[Bool],
+  reject_bare : Bool,
   budget : Array[Int],
 ) -> Bool {
+  let track_bar = has_bar.length() > 0
   let mut i = start_idx
   while i < end_idx {
-    if !pir_collect_field_uses_stmt(stmts[i], v, used, budget) { return false }
+    if budget[0] <= 0 { return false }
+    budget[0] = budget[0] - 1
+    let ok = match stmts[i] {
+      LSLet(n, _, e) | LSAssign(n, e) => n != v && pir_scan_field_uses_expr(e, v, counts, reject_bare, budget)
+      LSLetTuple(ns, _, e) => !str_arr_contains(ns, v) && pir_scan_field_uses_expr(e, v, counts, reject_bare, budget)
+      LSReturn(e) | LSAssert(e, _, _) => pir_scan_field_uses_expr(e, v, counts, reject_bare, budget)
+      LSSetField(root, _, _, _, e) => {
+        if track_bar { has_bar[0] = true }
+        (!reject_bare || root != v) && pir_scan_field_uses_expr(e, v, counts, reject_bare, budget)
+      }
+      LSCall(dest, _, callee, args, mut_outs, _, _) => {
+        if dest == v || str_arr_contains(mut_outs, v) { return false }
+        let callee_ok = match callee {
+          CBuiltin(b) => {
+            if track_bar && (b == "Pion.Array.set" || b == "Pion.FixedArray.set" || b == "Pion.Bytes.set") { has_bar[0] = true }
+            true
+          }
+          CClosure(ce) => {
+            if track_bar { has_bar[0] = true }
+            pir_scan_field_uses_expr(ce, v, counts, reject_bare, budget)
+          }
+          _ => {
+            if track_bar { has_bar[0] = true }
+            true
+          }
+        }
+        if !callee_ok { return false }
+        for arg in args {
+          match arg {
+            AVal(e) => if !pir_scan_field_uses_expr(e, v, counts, reject_bare, budget) { return false }
+            AMut(e) => {
+              if track_bar { has_bar[0] = true }
+              if l_expr_mentions(e, v) { return false }
+            }
+          }
+        }
+        true
+      }
+      LSIf(c, tb, eb, dest, _) =>
+        dest != v &&
+        pir_scan_field_uses_expr(c, v, counts, reject_bare, budget) &&
+        pir_scan_field_uses_blk(tb.stmts, 0, tb.stmts.length(), tb.tail, v, counts, has_bar, reject_bare, budget) &&
+        pir_scan_field_uses_blk(eb.stmts, 0, eb.stmts.length(), eb.tail, v, counts, has_bar, reject_bare, budget)
+      LSMatch(sc, _, arms, dest, _) => {
+        if dest == v || !pir_scan_field_uses_expr(sc, v, counts, reject_bare, budget) { return false }
+        for arm in arms {
+          if pir_pat_binds_var(arm.pat, v) ||
+            !pir_scan_field_uses_blk(arm.body.stmts, 0, arm.body.stmts.length(), arm.body.tail, v, counts, has_bar, reject_bare, budget) {
+            return false
+          }
+        }
+        true
+      }
+      LSLoop(inner) => {
+        if track_bar { has_bar[0] = true }
+        pir_scan_field_uses_blk(inner.stmts, 0, inner.stmts.length(), inner.tail, v, counts, has_bar, reject_bare, budget)
+      }
+      LSBreak | LSContinue | LSPanic(_, _) => true
+    }
+    if !ok { return false }
     i = i + 1
   }
   match tail {
-    Some(e) => pir_collect_field_uses_expr(e, v, Some(used), budget)
+    Some(e) => pir_scan_field_uses_expr(e, v, counts, reject_bare, budget)
     None => true
   }
 }
@@ -3062,23 +3062,6 @@ fn pir_block_can_unroll4(g : QbeGen, blk : LBlock) -> Bool {
 }
 
 ///|
-fn pir_expr_is_var_plus_odd(e : LExpr, vn : String) -> Bool {
-  match e {
-    LBin(op, LVar(x, TInt), r, TInt) if (op == "+" || op == "-") && x == vn =>
-      match pir_const_i64_of(r) {
-        Some(c) => (c & 1L) != 0L
-        None => false
-      }
-    LBin("+", l, LVar(x, TInt), TInt) if x == vn =>
-      match pir_const_i64_of(l) {
-        Some(c) => (c & 1L) != 0L
-        None => false
-      }
-    _ => false
-  }
-}
-
-///|
 /// Counts variable definitions across `blk` (filtered by `filter` when non-empty;
 /// descends into `LClosure` bodies when `scan_closures` is true).
 fn pir_count_defs_block(blk : LBlock, def_counts : Map[String, Int], filter : Map[String, Bool], scan_closures : Bool) -> Unit {
@@ -3462,98 +3445,4 @@ fn pir_fold_tuple_block(
     fi = fi + 1
   }
   { stmts: final_stmts, tail: new_tail }
-}
-
-
-///|
-/// Bound the work per definition, including large expressions and nested blocks.
-/// A partial scan cannot prove that a cached name keeps its binding.
-fn pir_count_imm_flds_expr(e : LExpr, v : String, counts : Map[String, Int], budget : Array[Int]) -> Bool {
-  if budget[0] <= 0 { return false }
-  budget[0] = budget[0] - 1
-  match e {
-    LField(LVar(n, _), f, _, _) => if n == v { counts.set(f, counts.get(f).unwrap_or(0) + 1) }
-    LField(a, _, _, _) | LUn(_, a, _) | LTupleGet(a, _, _) =>
-      return pir_count_imm_flds_expr(a, v, counts, budget)
-    LBin(_, l, r, _) =>
-      return pir_count_imm_flds_expr(l, v, counts, budget) && pir_count_imm_flds_expr(r, v, counts, budget)
-    LIte(c, t, eb, _) =>
-      return pir_count_imm_flds_expr(c, v, counts, budget) &&
-        pir_count_imm_flds_expr(t, v, counts, budget) && pir_count_imm_flds_expr(eb, v, counts, budget)
-    LCtor(_, _, xs, _) | LStruct(_, xs, _) | LTuple(xs, _) | LArrayLit(xs, _) | LPure(_, xs, _) =>
-      { for x in xs { if !pir_count_imm_flds_expr(x, v, counts, budget) { return false } } }
-    _ => ()
-  }
-  true
-}
-
-///|
-fn pir_count_imm_flds_blk(
-  stmts : Array[LStmt],
-  start : Int,
-  tail : Option[LExpr],
-  v : String,
-  counts : Map[String, Int],
-  has_bar : Array[Bool],
-  budget : Array[Int],
-) -> Bool {
-  let mut i = start
-  while i < stmts.length() {
-    if budget[0] <= 0 { return false }
-    budget[0] = budget[0] - 1
-    match stmts[i] {
-      LSLet(n, _, e) | LSAssign(n, e) => {
-        if n == v || !pir_count_imm_flds_expr(e, v, counts, budget) { return false }
-      }
-      LSLetTuple(ns, _, e) => {
-        for n in ns { if n == v { return false } }
-        if !pir_count_imm_flds_expr(e, v, counts, budget) { return false }
-      }
-      LSSetField(_, _, _, _, e) => {
-        has_bar[0] = true
-        if !pir_count_imm_flds_expr(e, v, counts, budget) { return false }
-      }
-      LSCall(dest, _, callee, args, outs, _, _) => {
-        if dest == v { return false }
-        for n in outs { if n == v { return false } }
-        match callee {
-          CBuiltin(b) => if b == "Pion.Array.set" || b == "Pion.FixedArray.set" || b == "Pion.Bytes.set" { has_bar[0] = true }
-          CClosure(e) => {
-            has_bar[0] = true
-            if !pir_count_imm_flds_expr(e, v, counts, budget) { return false }
-          }
-          _ => has_bar[0] = true
-        }
-        for a in args {
-          match a {
-            AMut(e) => {
-              has_bar[0] = true
-              if l_expr_mentions(e, v) { return false }
-            }
-            AVal(e) => if !pir_count_imm_flds_expr(e, v, counts, budget) { return false }
-          }
-        }
-      }
-      LSIf(c, tb, eb, dest, _) => {
-        if dest == v || !pir_count_imm_flds_expr(c, v, counts, budget) ||
-          !pir_count_imm_flds_blk(tb.stmts, 0, tb.tail, v, counts, has_bar, budget) ||
-          !pir_count_imm_flds_blk(eb.stmts, 0, eb.tail, v, counts, has_bar, budget) { return false }
-      }
-      LSMatch(e, _, arms, dest, _) => {
-        if dest == v || !pir_count_imm_flds_expr(e, v, counts, budget) { return false }
-        for arm in arms {
-          if pir_pat_binds_var(arm.pat, v) ||
-            !pir_count_imm_flds_blk(arm.body.stmts, 0, arm.body.tail, v, counts, has_bar, budget) { return false }
-        }
-      }
-      LSLoop(inner) => {
-        has_bar[0] = true
-        if !pir_count_imm_flds_blk(inner.stmts, 0, inner.tail, v, counts, has_bar, budget) { return false }
-      }
-      LSAssert(e, _, _) | LSReturn(e) => if !pir_count_imm_flds_expr(e, v, counts, budget) { return false }
-      LSBreak | LSContinue | LSPanic(_, _) => ()
-    }
-    i = i + 1
-  }
-  match tail { Some(e) => pir_count_imm_flds_expr(e, v, counts, budget); None => true }
 }

@@ -350,6 +350,16 @@ fn pir_fn_has_stack_agg_param(g : QbeGen, finfo : FnInfo) -> Bool {
 }
 
 ///|
+fn pir_is_strbuf_borrow0(bname : String) -> Bool {
+  bname == "Pion.StringBuilder.clear" || bname == "Pion.StringBuilder.is_empty" ||
+  bname == "Pion.StringBuilder.length" || bname == "Pion.StringBuilder.to_bytes" ||
+  bname == "Pion.StringBuilder.to_string" || bname == "Pion.StringBuilder.write_builder" ||
+  bname == "Pion.StringBuilder.write_byte" || bname == "Pion.StringBuilder.write_bytes" ||
+  bname == "Pion.StringBuilder.write_char" || bname == "Pion.StringBuilder.write_double" ||
+  bname == "Pion.StringBuilder.write_string" || bname == "Pion.StringBuilder.write_substring"
+}
+
+///|
 /// Returns true iff `callee(args)` copies argument `ai` by value (into a flat
 /// inline array slot or a value-key map) without retaining or storing the
 /// object pointer itself.
@@ -357,8 +367,7 @@ fn pir_call_arg_is_flat_copy(g : QbeGen, callee : LCallee, args : Array[LArg], a
   match callee {
     CBuiltin(bname) => {
       if ai == 0 && (starts_with_str(bname, "Pion.StrView.") || starts_with_str(bname, "Pion.BytesView.") ||
-        starts_with_str(bname, "Pion.ImmBytesView.") || (starts_with_str(bname, "Pion.StringBuilder.") &&
-          bname != "Pion.StringBuilder.take_bytes" && bname != "Pion.StringBuilder.take_imm_bytes")) { return true }
+        starts_with_str(bname, "Pion.ImmBytesView.") || pir_is_strbuf_borrow0(bname)) { return true }
       if ai == 1 && bname == "Pion.StringBuilder.write_builder" { return true }
       if ai == 1 && (bname == "Pion.Map.remove" || bname == "Pion.Map.get" || bname == "Pion.Map.contains" || bname == "Pion.Map.set") {
         return qbe_l_agg_key_map(pir_arg_expr(args[0])) // value-key maps copy the key slot by slot
@@ -1421,38 +1430,6 @@ fn pir_emit_flat_arr_copy(
 }
 
 ///|
-/// Lowers `m.get(k).unwrap_or(def)` for scalar-value vmaps directly to the
-/// register-returning `$pion_vmap_get_or_<m>` helper with zero Option boxing.
-fn pir_try_emit_vmap_get_or(pe : PirEmit, opt_expr : LExpr, def_expr : LExpr) -> Option[QbeVal] {
-  let g = pe.g
-  match opt_expr {
-    LPure("Pion.Map.get", margs, _) if margs.length() == 2 => {
-      let def_is_pure = match def_expr {
-        LLit(_, _, _) | LVar(_, _) => true
-        LUn("-", LLit(_, _, _), _) => true
-        _ => false
-      }
-      if !def_is_pure { return None }
-      let (kty_u, vty_u) = pir_map_kv_tys(g, l_expr_ty(margs[0]))
-      if !qbe_is_vmap_key_ty(g, kty_u) || qbe_is_obj_ty(g, vty_u) { return None }
-      let temps : Array[(String, Ty)] = []
-      let ov = pir_emit_expr_borrowed(pe, margs[0], temps)
-      let m = qbe_ensure_vmap_fns(g, kty_u, vty_u)
-      let _ = qbe_ensure_vmap_get_or_fn(g, kty_u, vty_u)
-      let vka = pir_emit_vmap_key_args(pe, margs[1], kty_u, temps)
-      let dv = pir_emit_expr_borrowed(pe, def_expr, temps)
-      let dc = pir_coerce_borrowed(pe, dv, vty_u, temps)
-      let vabi = qbe_abi_ty(vty_u)
-      let res = qbe_tmp(g)
-      qbe_emit(g, res + " =" + vabi + " call $pion_vmap_get_or_" + m + "(l " + ov.reg + qbe_vmap_key_call_args(vka) + ", " + vabi + " " + dc + ")")
-      pir_drop_temps(pe, temps)
-      Some(qval(res, vty_u))
-    }
-    _ => None
-  }
-}
-
-///|
 /// Emits a `w` value ready for `storeb` (`Bytes[i] = ...`, `Array[Byte][i] = ...`,
 /// `FixedArray[Byte][i] = ...`). Peels integer `.to_byte()` / `Pion.Cast(..., TByte)`
 /// and redundant low-byte-preserving bitmasks (`& mask` where `(mask & 255) == 255`,
@@ -1545,57 +1522,51 @@ fn pir_collect_expr_mentions(e : LExpr, idx : Int, out : Map[String, Int]) -> Un
 }
 
 ///|
-fn pir_collect_block_mentions(b : LBlock, idx : Int, out : Map[String, Int]) -> Unit {
-  let mut i = 0
-  while i < b.stmts.length() {
-    pir_collect_stmt_mentions(b.stmts[i], idx, out)
-    i = i + 1
-  }
-  match b.tail {
-    Some(e) => pir_collect_expr_mentions(e, idx, out)
-    None => ()
-  }
-}
-
-///|
-/// Records the highest statement index `idx` at which every variable mentioned
-/// inside `s` appears (exact dual of `pir_stmt_mentions_var`).
-fn pir_collect_stmt_mentions(s : LStmt, idx : Int, out : Map[String, Int]) -> Unit {
-  match s {
-    LSLet(_, _, e) | LSLetTuple(_, _, e) | LSAssign(_, e) | LSReturn(e) | LSAssert(e, _, _) =>
-      pir_collect_expr_mentions(e, idx, out)
-    LSSetField(root, _, _, _, e) => {
-      out.set(root, idx)
-      pir_collect_expr_mentions(e, idx, out)
-    }
-    LSCall(_, _, callee, args, _, _, _) => {
-      match callee {
-        CClosure(fe) => pir_collect_expr_mentions(fe, idx, out)
-        _ => ()
+/// Records the highest statement index at which every variable mentioned inside
+/// `stmts[start_idx..end_idx]` (and `tail`) appears (exact dual of
+/// `pir_stmt_mentions_var`). When `fixed_idx >= 0`, charges every nested entry
+/// to `fixed_idx`; when `< 0`, charges `stmts[k]` to `k` and `tail` to `end_idx`.
+fn pir_collect_block_mentions(
+  stmts : Array[LStmt], start_idx : Int, end_idx : Int, tail : Option[LExpr], fixed_idx : Int, out : Map[String, Int],
+) -> Unit {
+  let mut k = start_idx
+  while k < end_idx {
+    let idx = if fixed_idx >= 0 { fixed_idx } else { k }
+    match stmts[k] {
+      LSLet(_, _, e) | LSLetTuple(_, _, e) | LSAssign(_, e) | LSReturn(e) | LSAssert(e, _, _) =>
+        pir_collect_expr_mentions(e, idx, out)
+      LSSetField(root, _, _, _, e) => {
+        out.set(root, idx)
+        pir_collect_expr_mentions(e, idx, out)
       }
-      let mut i = 0
-      while i < args.length() {
-        match args[i] {
-          AVal(e) | AMut(e) => pir_collect_expr_mentions(e, idx, out)
+      LSCall(_, _, callee, args, _, _, _) => {
+        match callee {
+          CClosure(fe) => pir_collect_expr_mentions(fe, idx, out)
+          _ => ()
         }
-        i = i + 1
+        for arg in args {
+          match arg { AVal(e) | AMut(e) => pir_collect_expr_mentions(e, idx, out) }
+        }
       }
-    }
-    LSIf(c, tb, eb, _, _) => {
-      pir_collect_expr_mentions(c, idx, out)
-      pir_collect_block_mentions(tb, idx, out)
-      pir_collect_block_mentions(eb, idx, out)
-    }
-    LSMatch(sc, _, arms, _, _) => {
-      pir_collect_expr_mentions(sc, idx, out)
-      let mut i = 0
-      while i < arms.length() {
-        pir_collect_block_mentions(arms[i].body, idx, out)
-        i = i + 1
+      LSIf(c, tb, eb, _, _) => {
+        pir_collect_expr_mentions(c, idx, out)
+        pir_collect_block_mentions(tb.stmts, 0, tb.stmts.length(), tb.tail, idx, out)
+        pir_collect_block_mentions(eb.stmts, 0, eb.stmts.length(), eb.tail, idx, out)
       }
+      LSMatch(sc, _, arms, _, _) => {
+        pir_collect_expr_mentions(sc, idx, out)
+        for arm in arms {
+          pir_collect_block_mentions(arm.body.stmts, 0, arm.body.stmts.length(), arm.body.tail, idx, out)
+        }
+      }
+      LSLoop(body) => pir_collect_block_mentions(body.stmts, 0, body.stmts.length(), body.tail, idx, out)
+      LSBreak | LSContinue | LSPanic(_, _) => ()
     }
-    LSLoop(body) => pir_collect_block_mentions(body, idx, out)
-    LSBreak | LSContinue | LSPanic(_, _) => ()
+    k = k + 1
+  }
+  match tail {
+    Some(e) => pir_collect_expr_mentions(e, if fixed_idx >= 0 { fixed_idx } else { end_idx }, out)
+    None => ()
   }
 }
 
@@ -1632,15 +1603,7 @@ fn pir_block_last_mention_cached(
   }
   if cache.length() == 0 {
     let m : Map[String, Int] = Map([])
-    let mut k = 0
-    while k < n {
-      pir_collect_stmt_mentions(stmts[k], k, m)
-      k = k + 1
-    }
-    match tail {
-      Some(e) => pir_collect_expr_mentions(e, n, m)
-      None => ()
-    }
+    pir_collect_block_mentions(stmts, 0, n, tail, -1, m)
     cache.push(m)
   }
   match cache[0].get(v) {
@@ -2981,26 +2944,7 @@ fn pir_try_emit_seq_opts(
       }
       let in_loop_push = !g.target_wasm && pe.hot_loop_depth > 0
       let vl = qbe_as_l(g, qval(qbe_coerce_val(g, vv, elem), elem))
-      if in_loop_push {
-        let check_unfrozen = !qbe_adopt_val_is_static(g, vl)
-        let (alen, l_slow, l_end) = pir_emit_arr_len_cap_check(g, av.reg, "pir_ap", check_unfrozen)
-        let dpp = qbe_tmp(g)
-        let dp = qbe_tmp(g)
-        let nlen = qbe_tmp(g)
-        qbe_emit4(g, dpp, " =l add ", av.reg, ", 24")
-        qbe_emit3(g, dp, " =l loadl ", dpp)
-        let ep = qbe_emit_arr_ep_ty(g, dp, alen, elem)
-        qbe_emit4(g, "storel ", vl, ", ", ep)
-        qbe_emit4(g, nlen, " =l add ", alen, ", 1")
-        qbe_emit4(g, "storel ", nlen, ", ", av.reg)
-        qbe_emit_term2(g, "jmp ", l_end)
-        qbe_emit_lbl(g, l_slow)
-        qbe_emit5(g, "call $pion_arr_push_owned(l ", av.reg, ", l ", vl, ")")
-        qbe_emit_term2(g, "jmp ", l_end)
-        qbe_emit_lbl(g, l_end)
-      } else {
-        qbe_emit5(g, "call $pion_arr_push_owned(l ", av.reg, ", l ", vl, ")")
-      }
+      pir_emit_arr_push_val(g, av.reg, vl, elem, true, in_loop_push)
       pir_drop_temps(pe, temps)
       return step
     }
