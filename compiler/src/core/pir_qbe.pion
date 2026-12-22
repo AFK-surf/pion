@@ -8208,8 +8208,8 @@ fn pir_emit_bce_loop_arm(
 
 ///|
 /// PIR versioned loop BCE emitter: for counted `while iv < bnd` / `iv <= bnd`
-/// loops with positive constant step (`iv = iv + step`) and linear accesses
-/// (`iv`, `iv + k`, `iv * scale + k`) into hoisted containers, emits a single
+/// (`iv = iv + step`) or downward `iv >= bnd` / `iv > bnd` (`iv = iv - step`)
+/// loops with positive constant step and linear accesses into hoisted containers, emits a single
 /// 64-bit pre-loop range + no-overflow guard dispatching to a zero-OOB fast
 /// loop (`@wh_fast`) or the exact checked slow loop (`@wh_slow`).
 /// Native-only (skipped on `wasm32`), non-nested (never re-versioned inside an
@@ -8237,12 +8237,15 @@ fn pir_try_emit_while_bce(pe : PirEmit, wm : PirWhileMatch, outer_stmts : Array[
       other => (other, None)
     }
   }
-  let (cond_is_le, iv, rhs_full, cond_k) = match lt_cond {
-    LBin(op, LVar(iv_n, TInt), r, _) if op == "<" || op == "<=" => (op == "<=", iv_n, r, 0L)
-    LBin(op, LBin("+", LVar(iv_n, TInt), kx, _), r, _) if op == "<" || op == "<=" => match pir_const_i64_of(kx) {
-      Some(k) if k >= 0L && k <= 65536L => (op == "<=", iv_n, r, k)
-      _ => return false
-    }
+  let (is_down, cond_is_eq, iv, rhs_full, cond_k) = match lt_cond {
+    LBin(op, LVar(iv_n, TInt), r, _) if op == "<" || op == "<=" || op == ">" || op == ">=" =>
+      (op == ">" || op == ">=", op == "<=" || op == ">=", iv_n, r, 0L)
+    LBin(op, LBin(kop, LVar(iv_n, TInt), kx, _), r, _)
+      if ((op == "<" || op == "<=") && kop == "+") || ((op == ">" || op == ">=") && kop == "-") =>
+      match pir_const_i64_of(kx) {
+        Some(k) if k >= 0L && k <= 65536L => (op == ">" || op == ">=", op == "<=" || op == ">=", iv_n, r, k)
+        _ => return false
+      }
     _ => return false
   }
   let (rhs_e, rhs_adj) = match rhs_full {
@@ -8260,10 +8263,10 @@ fn pir_try_emit_while_bce(pe : PirEmit, wm : PirWhileMatch, outer_stmts : Array[
   let mut const_step = 0L
   while step_idx >= 0 {
     match wm.wbody.stmts[step_idx] {
-      LSAssign(lhs, LBin("+", a, b, _)) if lhs == iv => {
+      LSAssign(lhs, LBin(sop, a, b, _)) if lhs == iv && sop == (if is_down { "-" } else { "+" }) => {
         let step = match (a, b) {
           (LVar(vn, _), r) if vn == iv => pir_const_i64_of(r)
-          (l, LVar(vn, _)) if vn == iv => pir_const_i64_of(l)
+          (l, LVar(vn, _)) if !is_down && vn == iv => pir_const_i64_of(l)
           _ => None
         }
         match step {
@@ -8395,16 +8398,31 @@ fn pir_try_emit_while_bce(pe : PirEmit, wm : PirWhileMatch, outer_stmts : Array[
     if gd.width > 0L { has_range = true }
   }
   if !has_range { return false }
-  // Prove a non-negative Int initializer within 16 straight-line statements.
-  // Any intervening write or control flow invalidates the proof.
+  // Prove a safe initializer within 16 straight-line statements (non-negative
+  // Int for upward, `len_v - 1` of a hoisted container for downward). Any
+  // intervening write or control flow invalidates the proof.
   let mut static_proven = false
-  if const_step == 1L && !cond_is_le && cond_k == 0L && rhs_adj == 0L && bound_arr.length() > 0 {
+  let mut static_arr = bound_arr
+  let static_ok = const_step == 1L && cond_k == 0L && rhs_adj == 0L && (
+    if is_down { bound_is_lit && bound_lit >= (if cond_is_eq { 0L } else { -1L }) }
+    else { !cond_is_eq && bound_arr.length() > 0 }
+  )
+  if static_ok {
     let mut k = outer_idx - 1
     while k >= 0 && outer_idx - k <= 16 {
       match outer_stmts[k] {
-        LSLet(n, TInt, LLit("int", raw, _)) | LSAssign(n, LLit("int", raw, _)) if n == iv => {
+        LSLet(n, TInt, LLit("int", raw, _)) | LSAssign(n, LLit("int", raw, _)) if !is_down && n == iv => {
           let v = qbe_parse_int64_lit(raw)
           static_proven = v >= 0L && v <= 2147483647L
+          break
+        }
+        LSLet(n, TInt, LBin("-", LVar(len_v, TInt), LLit("int", "1", _), _))
+        | LSAssign(n, LBin("-", LVar(len_v, TInt), LLit("int", "1", _), _)) if is_down && n == iv => {
+          let bc = pir_bound_container_before(pe, outer_stmts, outer_idx, len_v)
+          static_arr = if bc.length() > 0 && pe.hoisted_arr_hdrs.contains(bc) { bc } else {
+            match pe.hoisted_arr_hdrs.get("#lv:" + len_v) { Some((oc, _)) if pe.hoisted_arr_hdrs.contains(oc) => oc; _ => "" }
+          }
+          static_proven = static_arr.length() > 0
           break
         }
         st => if pir_flat_stmt_writes_var(st, iv) { break }
@@ -8416,7 +8434,7 @@ fn pir_try_emit_while_bce(pe : PirEmit, wm : PirWhileMatch, outer_stmts : Array[
     let mut sgi = 0
     while sgi < guards.length() {
       let gd = guards[sgi]
-      if gd.width != 0L && (gd.base != "" || gd.arr != bound_arr || gd.scale != 1L || gd.offset != 0L || gd.width != 1L) {
+      if gd.width != 0L && (gd.base != "" || gd.arr != static_arr || gd.scale != 1L || gd.offset != 0L || gd.width != 1L) {
         static_proven = false
         break
       }
@@ -8425,7 +8443,7 @@ fn pir_try_emit_while_bce(pe : PirEmit, wm : PirWhileMatch, outer_stmts : Array[
   }
   if has_ecb && !static_proven { return false }
   if !static_proven && pir_block_any_stmt(wm.wbody, PIR_BLK_BCE_CALL, "") { return false }
-  let do_unroll4 = !has_ecb && step_idx == last_idx && const_step == 1L && !cond_is_le &&
+  let do_unroll4 = !is_down && !has_ecb && step_idx == last_idx && const_step == 1L && !cond_is_eq &&
     cond_k == 0L && rhs_adj == 0L &&
     wm.prefix.length() == 0 && (match extra_cond { None => true; Some(_) => false }) &&
     pir_block_can_unroll4(g, wm.wbody)
@@ -8487,7 +8505,7 @@ fn pir_try_emit_while_bce(pe : PirEmit, wm : PirWhileMatch, outer_stmts : Array[
       qbe_emit4(g, ab, " =l add ", bnd_l, ", " + rhs_adj.to_string())
       ab
     }
-    let eff_k = (if cond_is_le { 1L } else { 0L }) - cond_k
+    let eff_k = if is_down { (if cond_is_eq { 0L } else { 1L }) + cond_k } else { (if cond_is_eq { 1L } else { 0L }) - cond_k }
     eff_bnd_l = if eff_k == 0L { adj_bnd_l } else {
       let eb = qbe_tmp(g)
       qbe_emit4(g, eb, " =l add ", adj_bnd_l, ", " + eff_k.to_string())
@@ -8496,8 +8514,13 @@ fn pir_try_emit_while_bce(pe : PirEmit, wm : PirWhileMatch, outer_stmts : Array[
     let mut all_ok = qbe_tmp(g)
     let c_lt = qbe_tmp(g)
     let c_0 = qbe_tmp(g)
-    qbe_emit4(g, c_0, " =w csgel ", iv0_l, ", 0")
-    qbe_emit5(g, c_lt, " =w csltl ", iv0_l, ", ", eff_bnd_l)
+    if is_down {
+      qbe_emit4(g, c_0, " =w csgel ", eff_bnd_l, ", 0")
+      qbe_emit5(g, c_lt, " =w csgel ", iv0_l, ", ", eff_bnd_l)
+    } else {
+      qbe_emit4(g, c_0, " =w csgel ", iv0_l, ", 0")
+      qbe_emit5(g, c_lt, " =w csltl ", iv0_l, ", ", eff_bnd_l)
+    }
     qbe_emit5(g, all_ok, " =w and ", c_0, ", ", c_lt)
     if rhs_adj != 0L {
       let (c_hi, c_lo, n1, n2) = (qbe_tmp(g), qbe_tmp(g), qbe_tmp(g), qbe_tmp(g))
@@ -8514,41 +8537,53 @@ fn pir_try_emit_while_bce(pe : PirEmit, wm : PirWhileMatch, outer_stmts : Array[
       qbe_emit5(g, nxt, " =w and ", all_ok, ", ", c_i32)
       all_ok = nxt
     }
-    // Exact maximum `iv` value visited (`max_iv_l`), taking power-of-2 step
-    // alignment into account so e.g. `while o < end_o { data[o+3]=...; o += 4 }`
-    // hits the fast path even on the final row where `end_o == data.length()`.
-    let eb_m1 = qbe_tmp(g)
-    qbe_emit4(g, eb_m1, " =l sub ", eff_bnd_l, ", 1")
-    let max_iv_l = if const_step > 1L && (const_step & (const_step - 1L)) == 0L {
-      let dm1 = qbe_tmp(g)
-      let rem = qbe_tmp(g)
-      let mi = qbe_tmp(g)
-      qbe_emit5(g, dm1, " =l sub ", eb_m1, ", ", iv0_l)
-      qbe_emit5(g, rem, " =l and ", dm1, ", ", (const_step - 1L).to_string())
-      qbe_emit5(g, mi, " =l sub ", eb_m1, ", ", rem)
-      mi
-    } else {
-      eb_m1
-    }
-    // Ensure `max_iv_l + const_step <= INT32_MAX` so the final increment cannot wrap.
-    // When `const_step == 1 && !cond_is_le`, `max_iv_l + 1 == eff_bnd_l` which is
-    // already guaranteed `<= INT32_MAX` (either `extsw` of an `Int32`, or checked
-    // by `c_i32` above for hoisted `Array.length()`).
-    // With `iv + k` in the condition, `max_iv_l + const_step + k` (the
-    // condition on the first failing `iv`) must not wrap either.
-    if !(const_step == 1L && !cond_is_le && cond_k == 0L && rhs_adj == 0L) {
-      let max_after = if const_step == 1L && cond_k == 0L {
-        eff_bnd_l
-      } else {
-        let ma = qbe_tmp(g)
-        qbe_emit5(g, ma, " =l add ", max_iv_l, ", ", (const_step + cond_k).to_string())
-        ma
+    // Exact maximum `iv` value visited (`max_iv_l`): `iv0_l` for downward loops,
+    // or power-of-2 step-aligned upper bound for upward loops so e.g.
+    // `while o < end_o { data[o+3]=...; o += 4 }` hits fast path at `data.length()`.
+    let max_iv_l = if is_down {
+      // With `eff_bnd_l >= 0` and `const_step <= INT32_MAX`, `iv - const_step` never wraps;
+      // when `cond_k > 0`, also guard `eff_bnd_l - (const_step + cond_k) >= INT32_MIN` so
+      // `iv - cond_k` never underflows at entry or exit.
+      if cond_k > 0L {
+        let min_after = qbe_tmp(g)
+        let c_noov = qbe_tmp(g)
+        let nxt_ov = qbe_tmp(g)
+        qbe_emit5(g, min_after, " =l sub ", eff_bnd_l, ", ", (const_step + cond_k).to_string())
+        qbe_emit4(g, c_noov, " =w csgel ", min_after, ", -2147483648")
+        qbe_emit5(g, nxt_ov, " =w and ", all_ok, ", ", c_noov)
+        all_ok = nxt_ov
       }
-      let c_noov = qbe_tmp(g)
-      let nxt_ov = qbe_tmp(g)
-      qbe_emit4(g, c_noov, " =w cslel ", max_after, ", 2147483647")
-      qbe_emit5(g, nxt_ov, " =w and ", all_ok, ", ", c_noov)
-      all_ok = nxt_ov
+      iv0_l
+    } else {
+      let eb_m1 = qbe_tmp(g)
+      qbe_emit4(g, eb_m1, " =l sub ", eff_bnd_l, ", 1")
+      let mi = if const_step > 1L && (const_step & (const_step - 1L)) == 0L {
+        let dm1 = qbe_tmp(g)
+        let rem = qbe_tmp(g)
+        let m = qbe_tmp(g)
+        qbe_emit5(g, dm1, " =l sub ", eb_m1, ", ", iv0_l)
+        qbe_emit5(g, rem, " =l and ", dm1, ", ", (const_step - 1L).to_string())
+        qbe_emit5(g, m, " =l sub ", eb_m1, ", ", rem)
+        m
+      } else {
+        eb_m1
+      }
+      // Ensure `max_iv_l + const_step <= INT32_MAX` (and `+ cond_k` with `iv + k`).
+      if !(const_step == 1L && !cond_is_eq && cond_k == 0L && rhs_adj == 0L) {
+        let max_after = if const_step == 1L && cond_k == 0L {
+          eff_bnd_l
+        } else {
+          let ma = qbe_tmp(g)
+          qbe_emit5(g, ma, " =l add ", mi, ", ", (const_step + cond_k).to_string())
+          ma
+        }
+        let c_noov = qbe_tmp(g)
+        let nxt_ov = qbe_tmp(g)
+        qbe_emit4(g, c_noov, " =w cslel ", max_after, ", 2147483647")
+        qbe_emit5(g, nxt_ov, " =w and ", all_ok, ", ", c_noov)
+        all_ok = nxt_ov
+      }
+      mi
     }
     let mut gi = 0
     while gi < guards.length() {

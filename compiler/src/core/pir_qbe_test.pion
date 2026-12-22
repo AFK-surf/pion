@@ -10242,3 +10242,384 @@ test "W1-1: non-escaping sret tuple runtime semantics across loops, early exit, 
   assert_eq(esc_arr.length(), 1)
   assert_eq(esc_arr[0].0, "k28")
 }
+
+///|
+fn down_bce_rt_static_ge(a : FixedArray[Int]) -> Int {
+  let mut i = a.length() - 1
+  let mut acc = 0
+  while i >= 0 {
+    acc = acc * 31 + a[i]
+    i = i - 1
+  }
+  acc
+}
+
+///|
+fn down_bce_rt_static_gt(a : FixedArray[Int]) -> Int {
+  let mut i = a.length() - 1
+  let mut acc = 0
+  while i > 0 {
+    acc = acc * 31 + a[i]
+    i = i - 1
+  }
+  acc
+}
+
+///|
+fn down_bce_rt_static_gt_neg1(a : Array[Int]) -> Int {
+  let mut i = a.length() - 1
+  let mut acc = 0
+  while i > -1 {
+    acc = acc * 17 + a[i]
+    i = i - 1
+  }
+  acc
+}
+
+///|
+fn down_bce_rt_steps(a : FixedArray[Int], b : FixedArray[Int], start : Int, low : Int, base : Int) -> Int {
+  let mut i = start
+  let mut s1 = 0
+  while i >= low {
+    s1 = s1 + a[i] + b[i]
+    i = i - 1
+  }
+  let mut j = start
+  let mut s2 = 0
+  while j > low {
+    s2 = s2 + a[j + 1]
+    j = j - 2
+  }
+  let mut k = start
+  let mut s3 = 0
+  while k >= low {
+    s3 = s3 + a[k * 4 + 3]
+    k = k - 4
+  }
+  let mut m = start
+  let mut s4 = 0
+  while m - 1 >= low {
+    s4 = s4 + a[base + m]
+    m = m - 1
+  }
+  s1 + s2 + s3 + s4
+}
+
+///|
+fn down_bce_rt_bytes_rw(b : Bytes, start : Int, low : Int) -> Int {
+  let mut i = start
+  while i >= low {
+    b[i] = (i & 255).to_byte()
+    i = i - 1
+  }
+  let mut j = b.length() - 1
+  let mut sum = 0
+  while j >= 0 && b[j].to_int() != 999 {
+    sum = sum + b[j].to_int()
+    j = j - 1
+  }
+  sum
+}
+
+///|
+test "pir downward counted loop bce ssa, guards, wasm32, and runtime" {
+  let src =
+    #|pub fn static_ge(a : FixedArray[Int]) -> Int {
+    #|  let mut i = a.length() - 1
+    #|  let mut acc = 0
+    #|  while i >= 0 {
+    #|    acc = acc * 31 + a[i]
+    #|    i = i - 1
+    #|  }
+    #|  acc
+    #|}
+    #|pub fn static_gt(a : FixedArray[Int]) -> Int {
+    #|  let mut i = a.length() - 1
+    #|  let mut acc = 0
+    #|  while i > 0 {
+    #|    acc = acc * 31 + a[i]
+    #|    i = i - 1
+    #|  }
+    #|  acc
+    #|}
+    #|pub fn static_gt_neg1(a : Array[Int]) -> Int {
+    #|  let mut i = a.length() - 1
+    #|  let mut acc = 0
+    #|  while i > -1 {
+    #|    acc = acc * 17 + a[i]
+    #|    i = i - 1
+    #|  }
+    #|  acc
+    #|}
+    #|pub fn static_bytes_get(b : Bytes) -> Int {
+    #|  let mut i = b.length() - 1
+    #|  let mut acc = 0
+    #|  while i >= 0 {
+    #|    acc = acc + b[i].to_int()
+    #|    i = i - 1
+    #|  }
+    #|  acc
+    #|}
+    #|pub fn static_bytes_set(b : Bytes) -> Unit {
+    #|  let mut i = b.length() - 1
+    #|  while i >= 0 {
+    #|    b[i] = 7.to_byte()
+    #|    i = i - 1
+    #|  }
+    #|}
+    #|pub fn static_extra_cond(a : FixedArray[Int]) -> Int {
+    #|  let mut i = a.length() - 1
+    #|  let mut acc = 0
+    #|  while i >= 0 && a[i] != 0 {
+    #|    acc = acc + a[i]
+    #|    i = i - 1
+    #|  }
+    #|  acc
+    #|}
+    #|pub fn static_mut_between(a : Array[Int]) -> Int {
+    #|  let n = a.length()
+    #|  a.push(9)
+    #|  let mut i = n - 1
+    #|  let mut acc = 0
+    #|  while i >= 0 {
+    #|    acc = acc + a[i]
+    #|    i = i - 1
+    #|  }
+    #|  acc
+    #|}
+    #|pub fn ge_step1_multi(a : FixedArray[Int], b : FixedArray[Int], start : Int, low : Int) -> Int {
+    #|  let mut i = start
+    #|  let mut acc = 0
+    #|  while i >= low {
+    #|    acc = acc + a[i] + b[i]
+    #|    i = i - 1
+    #|  }
+    #|  acc
+    #|}
+    #|pub fn gt_step2_off(a : FixedArray[Int], start : Int, low : Int) -> Int {
+    #|  let mut i = start
+    #|  let mut acc = 0
+    #|  while i > low {
+    #|    acc = acc + a[i + 1]
+    #|    i = i - 2
+    #|  }
+    #|  acc
+    #|}
+    #|pub fn ge_step4_scale(a : FixedArray[Int], start : Int, low : Int) -> Int {
+    #|  let mut i = start
+    #|  let mut acc = 0
+    #|  while i >= low {
+    #|    acc = acc + a[i * 4 + 3]
+    #|    i = i - 4
+    #|  }
+    #|  acc
+    #|}
+    #|pub fn ge_base(a : FixedArray[Int], start : Int, low : Int, base : Int) -> Int {
+    #|  let mut i = start
+    #|  let mut acc = 0
+    #|  while i >= low {
+    #|    acc = acc + a[base + i]
+    #|    i = i - 1
+    #|  }
+    #|  acc
+    #|}
+    #|pub fn bytes_set_ver(b : Bytes, start : Int, low : Int, v : Byte) -> Unit {
+    #|  let mut i = start
+    #|  while i >= low {
+    #|    b[i] = v
+    #|    i = i - 1
+    #|  }
+    #|}
+    #|pub fn cond_sub_k(a : FixedArray[Int], start : Int, low : Int) -> Int {
+    #|  let mut i = start
+    #|  let mut acc = 0
+    #|  while i - 1 >= low {
+    #|    acc = acc + a[i]
+    #|    i = i - 1
+    #|  }
+    #|  acc
+    #|}
+    #|pub fn rhs_adj(a : FixedArray[Int], start : Int, low : Int) -> Int {
+    #|  let mut i = start
+    #|  let mut acc = 0
+    #|  while i >= low + 1 {
+    #|    acc = acc + a[i]
+    #|    i = i - 1
+    #|  }
+    #|  acc
+    #|}
+    #|pub fn bad_start_len(a : FixedArray[Int]) -> Int {
+    #|  let mut i = a.length()
+    #|  let mut acc = 0
+    #|  while i >= 0 {
+    #|    acc = acc + a[i]
+    #|    i = i - 1
+    #|  }
+    #|  acc
+    #|}
+    #|pub fn bad_low_neg1(a : FixedArray[Int], start : Int) -> Int {
+    #|  let mut i = start
+    #|  let mut acc = 0
+    #|  while i >= -1 {
+    #|    acc = acc + a[i]
+    #|    i = i - 1
+    #|  }
+    #|  acc
+    #|}
+    #|pub fn bad_rev_sub(a : FixedArray[Int], start : Int) -> Int {
+    #|  let mut i = start
+    #|  let mut acc = 0
+    #|  while i >= 0 {
+    #|    acc = acc + a[i]
+    #|    i = 1 - i
+    #|  }
+    #|  acc
+    #|}
+    #|pub fn bad_neg_step(a : FixedArray[Int], start : Int) -> Int {
+    #|  let mut i = start
+    #|  let mut acc = 0
+    #|  while i >= 0 {
+    #|    acc = acc + a[i]
+    #|    i = i - -1
+    #|  }
+    #|  acc
+    #|}
+    #|pub fn bad_add_step(a : FixedArray[Int], start : Int) -> Int {
+    #|  let mut i = start
+    #|  let mut acc = 0
+    #|  while i >= 0 {
+    #|    acc = acc + a[i]
+    #|    i = i + 1
+    #|  }
+    #|  acc
+    #|}
+    #|pub fn bad_cond_k_add(a : FixedArray[Int], start : Int, low : Int) -> Int {
+    #|  let mut i = start
+    #|  let mut acc = 0
+    #|  while i + 1 >= low {
+    #|    acc = acc + a[i]
+    #|    i = i - 1
+    #|  }
+    #|  acc
+    #|}
+    #|pub fn cond_k_underflow(a : FixedArray[Int], start : Int, low : Int) -> Int {
+    #|  let mut i = start
+    #|  let mut acc = 0
+    #|  while i - 5 >= low {
+    #|    acc = acc + a[i]
+    #|    i = i - 2147483647
+    #|  }
+    #|  acc
+    #|}
+    #|pub fn cond_k_max(a : FixedArray[Int], start : Int, low : Int) -> Int {
+    #|  let mut i = start
+    #|  let mut acc = 0
+    #|  while i - 65536 > low {
+    #|    acc = acc + a[i]
+    #|    i = i - 1
+    #|  }
+    #|  acc
+    #|}
+    #|pub fn static_ge_1(a : FixedArray[Int]) -> Int {
+    #|  let mut i = a.length() - 1
+    #|  let mut acc = 0
+    #|  while i >= 1 {
+    #|    acc = acc + a[i]
+    #|    i = i - 1
+    #|  }
+    #|  acc
+    #|}
+    #|pub fn static_cross_container(a : FixedArray[Int], b : FixedArray[Int]) -> Int {
+    #|  let mut i = b.length() - 1
+    #|  let mut acc = 0
+    #|  while i >= 0 {
+    #|    acc = acc + a[i]
+    #|    i = i - 1
+    #|  }
+    #|  acc
+    #|}
+    #|pub fn bad_iv_mut_before_step(a : FixedArray[Int], start : Int) -> Int {
+    #|  let mut i = start
+    #|  let mut acc = 0
+    #|  while i >= 0 {
+    #|    if a[i] == 0 {
+    #|      i = i - 1
+    #|    }
+    #|    acc = acc + a[i]
+    #|    i = i - 1
+    #|  }
+    #|  acc
+    #|}
+    #|pub fn bad_bound_mut_short_circuit(a : FixedArray[Int], start : Int, init_low : Int) -> Int {
+    #|  let mut i = start
+    #|  let mut low = init_low
+    #|  let mut acc = 0
+    #|  while i >= low && (if a[i] != 0 { low = low - 1; true } else { false }) {
+    #|    acc = acc + a[i]
+    #|    i = i - 1
+    #|  }
+    #|  acc
+    #|}
+  let prev = qbe_pir_is_enabled()
+  qbe_set_pir_enabled(true)
+  let cr = check_source_files_full("down_bce", ["down_bce.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let nat = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "")
+  let wasm = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "wasm32")
+  qbe_set_pir_enabled(prev)
+  let fast_of = fn(f : String) -> String {
+    let i = pir_test_find_from(f, "\n@wh_fast_", 0)
+    let j = pir_test_find_from(f, "\n@wh_slow_", 0)
+    if i < 0 || j < i { "" } else { f.slice(i, j) }
+  }
+  for name in ["static_ge", "static_gt", "static_gt_neg1", "static_ge_1", "static_bytes_get", "static_extra_cond"] {
+    let f = pir_test_extract_fn_ssa(nat.ssa, "fn_" + name + "(")
+    assert_true(f.contains("@wh_fast_") && !f.contains("@wh_slow_") && !f.contains("@wh_vchk_") && !f.contains("pion_panic_oob"), name + " must be static_proven zero-OOB:\n" + f)
+    assert_true(!f.contains("@wh_u4_"), name + " downward loop must not unroll4:\n" + f)
+  }
+  let sbs = pir_test_extract_fn_ssa(nat.ssa, "fn_static_bytes_set(")
+  assert_true(sbs.contains("@wh_fast_") && !sbs.contains("@wh_slow_") && !sbs.contains("pion_panic_oob") && sbs.contains("@bytes_ro_"), "static_bytes_set must drop OOB but keep @bytes_ro_:\n" + sbs)
+  for name in ["static_mut_between", "static_cross_container", "ge_step1_multi", "gt_step2_off", "ge_step4_scale", "ge_base", "cond_sub_k", "cond_k_max", "rhs_adj", "bad_start_len", "bad_low_neg1", "cond_k_underflow"] {
+    let f = pir_test_extract_fn_ssa(nat.ssa, "fn_" + name + "(")
+    let fast = fast_of(f)
+    assert_true(f.contains("@wh_vchk_") && f.contains("@wh_slow_") && f.contains("pion_panic_oob"), name + " must version with slow fallback:\n" + f)
+    assert_true(fast.length() > 20 && !fast.contains("_oob") && !fast.contains("pion_panic_oob"), name + " fast loop must have 0 OOB checks:\n" + f)
+    assert_true(!f.contains("@wh_u4_"), name + " downward loop must not unroll4:\n" + f)
+  }
+  let bsv = pir_test_extract_fn_ssa(nat.ssa, "fn_bytes_set_ver(")
+  let bsv_fast = fast_of(bsv)
+  assert_true(bsv.contains("@wh_vchk_") && bsv.contains("@wh_slow_") && bsv.contains("@bytes_ro_") && bsv.contains("pion_panic_oob"), "bytes_set_ver must keep checked slow loop:\n" + bsv)
+  assert_true(bsv_fast.length() > 20 && !bsv_fast.contains("@bytes_ro_") && !bsv_fast.contains("pion_panic_oob"), "bytes_set_ver fast loop must drop @bytes_ro_ and OOB:\n" + bsv)
+  let cku = pir_test_extract_fn_ssa(nat.ssa, "fn_cond_k_underflow(")
+  assert_true(cku.contains("-2147483648"), "cond_k_underflow must guard INT32_MIN:\n" + cku)
+  for name in ["bad_rev_sub", "bad_neg_step", "bad_add_step", "bad_cond_k_add", "bad_iv_mut_before_step", "bad_bound_mut_short_circuit"] {
+    let f = pir_test_extract_fn_ssa(nat.ssa, "fn_" + name + "(")
+    assert_true(!f.contains("@wh_fast_") && f.contains("pion_panic_oob"), name + " must reject BCE:\n" + f)
+  }
+  assert_true(!wasm.ssa.contains("@wh_fast_"), "wasm32 must skip downward BCE")
+  let noop_stage = fn(_ : String) -> Unit { () }
+  match emit_wasm_from_ssa_units_prof_flags_checked([wasm.ssa], false, 0, 0, noop_stage) {
+    Ok(bs) => assert_true(bs.length() > 8, "wasm32 down_bce compiles")
+    Err(e) => assert_true(false, "wasm32 down_bce failed: " + e)
+  }
+  // Runtime assertions for empty, singleton, and multi-element containers.
+  let f0 : FixedArray[Int] = []
+  let f1 : FixedArray[Int] = [42]
+  let f5 : FixedArray[Int] = [1, 2, 3, 4, 5]
+  assert_eq(down_bce_rt_static_ge(f0), 0)
+  assert_eq(down_bce_rt_static_ge(f1), 42)
+  assert_eq(down_bce_rt_static_ge(f5), ((((5 * 31 + 4) * 31 + 3) * 31 + 2) * 31 + 1))
+  assert_eq(down_bce_rt_static_gt(f0), 0)
+  assert_eq(down_bce_rt_static_gt(f1), 0)
+  assert_eq(down_bce_rt_static_gt(f5), (((5 * 31 + 4) * 31 + 3) * 31 + 2))
+  let a0 : Array[Int] = []
+  let a1 : Array[Int] = [9]
+  let a3 : Array[Int] = [2, 3, 4]
+  assert_eq(down_bce_rt_static_gt_neg1(a0), 0)
+  assert_eq(down_bce_rt_static_gt_neg1(a1), 9)
+  assert_eq(down_bce_rt_static_gt_neg1(a3), (4 * 17 + 3) * 17 + 2)
+  let big : FixedArray[Int] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
+  assert_eq(down_bce_rt_steps(big, big, 4, 1, 2), 62)
+  let bs = Bytes::new(6)
+  assert_eq(down_bce_rt_bytes_rw(bs, 5, 0), 15)
+}
