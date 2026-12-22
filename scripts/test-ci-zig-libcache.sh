@@ -289,7 +289,7 @@ for block in blocks:
     # Everything that picks the libraries Zig links: a change to any of them
     # must move the key, or a main push reuses a queue run whose links were SKIPPED.
     for need in ("scripts/ci-zig-libcache.py", "scripts/ci-cross-zig.sh",
-                 "compiler/src/cli/cross.pion", "compiler/src/cli/native_link.pion"):
+                 "compiler/src/cli/cross.pion", "compiler/src/cli/link_line.pion"):
         assert "'%s'" % need in inputs, (need, inputs)
     guard = ("!(startsWith(steps.zigdigest.outputs.d, 'part-') && "
              "startsWith(steps.zigcache.outputs.cache-matched-key, format('%s{0}-full-', %s)))" % (legacy, inputs))

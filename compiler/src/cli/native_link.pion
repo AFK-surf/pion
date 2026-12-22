@@ -3997,34 +3997,6 @@ fn drv_link_opts_key_memo(
 }
 
 ///|
-fn drv_flags_has_no_gc_sections(flags : Array[String]) -> Bool {
-  let mut i = 0
-  while i < flags.length() {
-    let fl = flags[i]
-    if fl == "-Wl,--no-gc-sections" {
-      return true
-    }
-    if drv_starts_with(fl, "-Wl,") {
-      let body = slice_str(fl, 4, fl.length())
-      let n = body.length()
-      let mut start = 0
-      let mut j = 0
-      while j <= n {
-        if j == n || str_code_at(body, j) == 44 {
-          if slice_str(body, start, j) == "--no-gc-sections" {
-            return true
-          }
-          start = j + 1
-        }
-        j = j + 1
-      }
-    }
-    i = i + 1
-  }
-  false
-}
-
-///|
 /// Returns true if user link flags specify a custom linker, tool search prefix,
 /// linker script, or relocatable link (intentionally conservative on `-B*`/`-T*`
 /// prefixes such as `-Tbss` so custom linker layouts stay on the default linker).
@@ -4295,119 +4267,6 @@ fn drv_probe_linux_fast_ld(
 }
 
 ///|
-/// Pushes the `-fuse-ld=` flag `drv_probe_linux_fast_ld` chose (if any) with
-/// `-z keep-text-section-prefix` (`elf_fast_ld_link_flags`). A Zig driver,
-/// however it is named or wrapped, gets neither: Zig links with its own lld and
-/// rejects that `-z` flag.
-fn drv_push_fast_ld(
-  world : World,
-  argv : Array[String],
-  driver : String,
-  fast_ld_flag : String,
-) -> Unit {
-  let fl = elf_fast_ld_link_flags(fast_ld_flag, drv_is_zig_cc(world, driver))
-  let mut i = 0
-  while i < fl.length() {
-    argv.push(fl[i])
-    i = i + 1
-  }
-}
-
-///|
-/// True when the link flags already pick an identical-code-folding mode
-/// (`-Wl,--icf=...` or `-Xlinker --icf=...`): `pionc` then adds none.
-fn drv_flags_has_icf(flags : Array[String]) -> Bool {
-  let mut i = 0
-  while i < flags.length() {
-    let fl = flags[i]
-    if drv_starts_with(fl, "--icf") {
-      return true
-    }
-    if drv_starts_with(fl, "-Wl,") {
-      let toks = drv_split_char(slice_str(fl, 4, fl.length()), 44)
-      let mut j = 0
-      while j < toks.length() {
-        if drv_starts_with(toks[j], "--icf") {
-          return true
-        }
-        j = j + 1
-      }
-    }
-    i = i + 1
-  }
-  false
-}
-
-///|
-/// True for a profiled runtime (`libpionrt_prof.a`, `libpionrt_cli_prof.a`, the
-/// on-demand `pion_rt_prof_*.a` or `$PION_RT_PROF_LIB` / `$PION_RT_CLI_PROF_LIB`):
-/// `--profile` links never fold functions, so every sampled frame keeps its name.
-fn drv_rt_lib_is_prof(world : World, rt_lib : String) -> Bool {
-  let env_prof = drv_env_str(world, "PION_RT_PROF_LIB")
-  let env_cli_prof = drv_env_str(world, "PION_RT_CLI_PROF_LIB")
-  (env_prof.length() > 0 && rt_lib == env_prof) ||
-  (env_cli_prof.length() > 0 && rt_lib == env_cli_prof) ||
-  drv_find_substr(drv_path_basename(rt_lib), "_prof", 0) >= 0
-}
-
-///|
-/// Safe identical code folding (`SPEC.md`, "Native linking"): QBE's ELF objects
-/// carry `.llvm_addrsig` (every data symbol stays address-significant), so lld
-/// and mold `--icf=safe` fold only functions with identical code and
-/// relocations. Added for a native Linux link through `lld` / `mold`
-/// (`drv_probe_linux_fast_ld`) or an Android link through the NDK's own clang
-/// (which links with lld; `-fuse-ld=lld` makes that explicit), never for GNU
-/// ld, a Zig driver, a profiled link (`profiled`), user flags that pick a
-/// linker, `--no-gc-sections` or their own `--icf=`, or `PION_NO_ICF=1`.
-fn drv_icf_link_flags(
-  world : World,
-  qbe_target : String,
-  driver : String,
-  fast_ld_flag : String,
-  opts : DrvLinkOpts,
-  profiled : Bool,
-) -> Array[String] {
-  if profiled ||
-    drv_env_str(world, "PION_NO_ICF") == "1" ||
-    drv_is_zig_cc(world, driver) ||
-    drv_flags_has_no_gc_sections(opts.flags) ||
-    drv_flags_has_icf(opts.flags) {
-    return []
-  }
-  if drv_target_is_linux(qbe_target) {
-    if fast_ld_flag == "-fuse-ld=lld" || fast_ld_flag == "-fuse-ld=mold" {
-      return ["-Wl,--icf=safe"]
-    }
-    return []
-  }
-  if drv_target_is_android(qbe_target) && !drv_flags_has_explicit_ld(opts.flags) {
-    let ndk = drv_resolve_android_ndk_tool(world, qbe_target, opts.has_cxx)
-    if ndk.length() > 0 && driver == ndk {
-      return ["-fuse-ld=lld", "-Wl,--icf=safe"]
-    }
-  }
-  []
-}
-
-///|
-fn drv_push_icf(
-  world : World,
-  argv : Array[String],
-  qbe_target : String,
-  driver : String,
-  fast_ld_flag : String,
-  opts : DrvLinkOpts,
-  profiled : Bool,
-) -> Unit {
-  let fl = drv_icf_link_flags(world, qbe_target, driver, fast_ld_flag, opts, profiled)
-  let mut i = 0
-  while i < fl.length() {
-    argv.push(fl[i])
-    i = i + 1
-  }
-}
-
-///|
 fn drv_use_direct_apple_ld(
   apple_tools : AppleTools,
   qbe_target : String,
@@ -4424,30 +4283,6 @@ fn drv_use_direct_apple_ld(
     is_simple &&
     qbe_target == "arm64_apple" &&
     sysroot.length() == 0
-}
-
-///|
-/// Builds translated Windows MSVC link flags for executable and cdylib links
-/// and `drv_effective_link_context_key`. Emits `/OPT:SAFEICF` only when
-/// targeting `lld-link` (never `cl.exe` / MSVC `link.exe`, which lacks
-/// `/OPT:SAFEICF` and whose `/OPT:ICF` ignores `.llvm_addrsig`), and emits
-/// `/OPT:NOICF` under `--profile`, `PION_NO_ICF=1`, `--no-gc-sections`, or
-/// non-lld linkers.
-fn drv_win_msvc_link_flags(
-  world : World,
-  qbe_target : String,
-  driver : String,
-  opts : DrvLinkOpts,
-  is_cdylib : Bool,
-  profiled : Bool,
-) -> Array[String] {
-  let no_gc = drv_flags_has_no_gc_sections(opts.flags)
-  let no_icf = profiled ||
-    no_gc ||
-    drv_env_str(world, "PION_NO_ICF") == "1"
-  let safe_icf = !drv_is_cl_exe_driver(driver) &&
-    drv_linker_kind(qbe_target, true, false, "", opts.flags) == "lld-link"
-  drv_win_translate_msvc_flags_ex(opts.flags, is_cdylib, safe_icf, no_gc, no_icf)
 }
 
 ///|
@@ -4526,23 +4361,11 @@ fn drv_effective_link_context_key(
     if !drv_flags_has_no_gc_sections(opts.flags) {
       eff.push("-Wl,--gc-sections")
     }
-    let mut i = 0
-    while i < opts.flags.length() {
-      eff.push(opts.flags[i])
-      i = i + 1
-    }
     // The runtime archive's rescan (`drv_push_rt_rescan`) whenever the
     // package's inputs ask for one, under a stable placeholder: the runtime's
     // content (an archive or one object, which decides whether the link
     // really repeats it) is keyed on its own (`|rt:`).
-    drv_push_rt_rescan(eff, qbe_target, "<libpionrt.a>", true, opts)
-    drv_push_libm(eff, qbe_target, opts.flags)
-    if drv_target_is_windows(qbe_target) {
-      eff.push("-lws2_32")
-      eff.push("-Wl,--stack,16777216")
-    } else if !drv_target_is_android(qbe_target) {
-      eff.push("-lpthread")
-    }
+    drv_push_gnu_link_tail(eff, qbe_target, "<libpionrt.a>", true, opts, true)
   }
   let win_lib_ctx = if drv_target_is_windows(qbe_target) {
     let wsb = StringBuilder()
@@ -4631,51 +4454,6 @@ fn drv_is_bare_msvc_link_opt(fl : String) -> Bool {
   drv_starts_with(up, "-INCREMENTAL:") ||
   drv_starts_with(up, "/STACK:") ||
   drv_starts_with(up, "-STACK:")
-}
-
-///|
-/// The linker family selected by the driver policy, without a second tool probe.
-fn drv_linker_kind(
-  target : String,
-  msvc : Bool,
-  zig : Bool,
-  fast_ld : String,
-  flags : Array[String],
-) -> String {
-  if drv_target_is_apple(target) {
-    return "ld64"
-  }
-  let mut fuse = fast_ld
-  for flag in flags {
-    if drv_starts_with(flag, "-fuse-ld=") {
-      fuse = flag
-    }
-  }
-  if msvc {
-    return if fuse == "" || fuse == "-fuse-ld=lld" || fuse == "-fuse-ld=lld-link" { "lld-link" } else { "link" }
-  }
-  if fuse == "-fuse-ld=mold" {
-    "mold"
-  } else if zig || drv_target_is_android(target) || fuse == "-fuse-ld=lld" {
-    "lld"
-  } else {
-    "bfd"
-  }
-}
-
-///|
-fn drv_push_repro_link_flags(
-  argv : Array[String],
-  target : String,
-  msvc : Bool,
-  zig : Bool,
-) -> Unit {
-  if drv_target_is_linux(target) {
-    argv.push("-Wl,--build-id=sha1")
-  } else if drv_target_is_windows(target) && !msvc && !zig {
-    // Zig's MinGW linker already omits timestamps and rejects this option.
-    argv.push("-Wl,--no-insert-timestamp")
-  }
 }
 
 ///|
@@ -8000,128 +7778,21 @@ fn drv_link_shared_lib(
     opts,
     cc_ver_cache,
   )
-  let ld_argv : Array[String] = drv_cc_head(world, qbe_target, driver, opts.has_cxx)
-  if drv_is_zig_cc(world, driver) {
-    // ReleaseSmall libc / compiler-rt parts, as for executables.
-    ld_argv.push("-Os")
-  }
-  if drv_link_strip(world) {
-    // `--strip`: drop the symbol table (the dynamic symbol table stays).
-    if drv_target_is_apple(qbe_target) {
-      ld_argv.push("-Wl,-x")
-      ld_argv.push("-Wl,-S")
-    } else {
-      ld_argv.push("-s")
-    }
-  }
-  let tflags = drv_target_cc_flags(world, qbe_target, sysroot)
-  let mut ti = 0
-  while ti < tflags.length() {
-    ld_argv.push(tflags[ti])
-    ti = ti + 1
-  }
-  drv_push_fast_ld(world, ld_argv, driver, fast_ld_flag)
-  drv_push_icf(
+  let is_win_msvc = drv_is_windows_msvc_cc(world, qbe_target, driver)
+  let prov_path = drv_prov_link_input(world, qbe_target, opts, is_win_msvc)?
+  let (ld_argv, ld_rsp) = drv_build_shared_link_argv(
     world,
-    ld_argv,
     qbe_target,
     driver,
-    fast_ld_flag,
+    is_win_msvc,
+    sysroot,
+    obj_paths,
+    rt_lib,
     opts,
-    drv_rt_lib_is_prof(world, rt_lib),
+    fast_ld_flag,
+    prov_path,
+    out_path,
   )
-  let is_win_msvc = drv_is_windows_msvc_cc(world, qbe_target, driver)
-  drv_push_repro_link_flags(ld_argv, qbe_target, is_win_msvc, drv_is_zig_cc(world, driver))
-  if drv_target_is_apple(qbe_target) {
-    ld_argv.push("-dynamiclib")
-    if !drv_has_install_name(opts.flags) {
-      let (_, name) = drv_split_dir_base(world, out_path)
-      ld_argv.push("-install_name")
-      ld_argv.push("@rpath/" + name)
-    }
-  } else {
-    ld_argv.push("-shared")
-    if !drv_target_is_windows(qbe_target) {
-      ld_argv.push("-Wl,-Bsymbolic")
-    }
-  }
-  if drv_link_wants_gnu_hash(qbe_target, opts.flags) {
-    ld_argv.push("-Wl,--hash-style=gnu")
-  }
-  let prov_path = drv_prov_link_input(world, qbe_target, opts, is_win_msvc)?
-  drv_prov_link_args(ld_argv, qbe_target, prov_path, false, is_win_msvc)
-  let ld_rsp = drv_append_objs_or_rsp(world, ld_argv, obj_paths, out_path)
-  let simd_rt = drv_resolve_simd_rt_lib(world, qbe_target, rt_lib)
-  if simd_rt.length() > 0 {
-    ld_argv.push(simd_rt)
-  }
-  ld_argv.push(rt_lib)
-  let mut exi = 0
-  while exi < opts.objects.length() {
-    ld_argv.push(opts.objects[exi])
-    exi = exi + 1
-  }
-  let mut spi = 0
-  while spi < opts.search_paths.length() {
-    ld_argv.push("-L" + opts.search_paths[spi])
-    spi = spi + 1
-  }
-  if !drv_target_is_windows(qbe_target) {
-    let mut rpi = 0
-    while rpi < opts.rpaths.length() {
-      ld_argv.push("-Wl,-rpath," + opts.rpaths[rpi])
-      rpi = rpi + 1
-    }
-  }
-  if drv_target_is_apple(qbe_target) {
-    let mut fwi = 0
-    while fwi < opts.frameworks.length() {
-      ld_argv.push("-framework")
-      ld_argv.push(opts.frameworks[fwi])
-      fwi = fwi + 1
-    }
-  }
-  let mut li = 0
-  while li < opts.libs.length() {
-    let lib = opts.libs[li]
-    if !is_win_msvc || (lib != "m" && lib != "pthread") {
-      if is_win_msvc && drv_is_clang_cl_driver(driver) {
-        ld_argv.push(lib + ".lib")
-      } else {
-        ld_argv.push("-l" + lib)
-      }
-    }
-    li = li + 1
-  }
-  if is_win_msvc {
-    let t_flags = drv_win_msvc_link_flags(
-      world,
-      qbe_target,
-      driver,
-      opts,
-      true,
-      drv_rt_lib_is_prof(world, rt_lib),
-    )
-    if prov_path != "" { t_flags.push("-Wl,/INCLUDE:pion_prov_anchor") }
-    drv_push_msvc_link_tail(ld_argv, driver, t_flags, out_path)
-  } else {
-    let mut fli = 0
-    while fli < opts.flags.length() {
-      ld_argv.push(opts.flags[fli])
-      fli = fli + 1
-    }
-    if !drv_target_is_apple(qbe_target) {
-      drv_push_rt_rescan(ld_argv, qbe_target, rt_lib, drv_file_is_archive(world, rt_lib), opts)
-      drv_push_libm(ld_argv, qbe_target, opts.flags)
-      if drv_target_is_windows(qbe_target) {
-        ld_argv.push("-lws2_32")
-      } else if !drv_target_is_android(qbe_target) {
-        ld_argv.push("-lpthread")
-      }
-    }
-    ld_argv.push("-o")
-    ld_argv.push(out_path)
-  }
   let rc_ld = proc_exec(world, ld_argv)
   if prov_path != "" { let _ = fs_remove(world, prov_path) }
   if ld_rsp.length() > 0 {
@@ -8560,117 +8231,20 @@ fn drv_link_objects_to(
     }
     rc_apple_ld
   } else {
-    let ld_argv : Array[String] = drv_cc_head(world, qbe_target, driver, opts.has_cxx)
-    let tflags = drv_target_cc_flags(world, qbe_target, sysroot)
-    let mut ti = 0
-    while ti < tflags.length() {
-      ld_argv.push(tflags[ti])
-      ti = ti + 1
-    }
-    let libc_lflags = drv_target_libc_link_flags(world, qbe_target, driver)
-    ti = 0
-    while ti < libc_lflags.length() {
-      ld_argv.push(libc_lflags[ti])
-      ti = ti + 1
-    }
-    if !drv_target_is_apple(qbe_target) {
-      drv_push_fast_ld(world, ld_argv, driver, fast_ld_flag)
-      drv_push_icf(
-        world,
-        ld_argv,
-        qbe_target,
-        driver,
-        fast_ld_flag,
-        opts,
-        drv_rt_lib_is_prof(world, rt_lib),
-      )
-    }
-    let ld_rsp = drv_append_objs_or_rsp(world, ld_argv, obj_paths, final_bin)
-    let simd_rt = drv_resolve_simd_rt_lib(world, qbe_target, rt_lib)
-    if simd_rt.length() > 0 {
-      ld_argv.push(simd_rt)
-    }
-    ld_argv.push(rt_lib)
-    let mut exi = 0
-    while exi < opts.objects.length() {
-      ld_argv.push(opts.objects[exi])
-      exi = exi + 1
-    }
-    let mut spi = 0
-    while spi < opts.search_paths.length() {
-      ld_argv.push("-L" + opts.search_paths[spi])
-      spi = spi + 1
-    }
-    if !drv_target_is_windows(qbe_target) {
-      let mut rpi = 0
-      while rpi < opts.rpaths.length() {
-        ld_argv.push("-Wl,-rpath," + opts.rpaths[rpi])
-        rpi = rpi + 1
-      }
-    }
-    drv_prov_link_args(ld_argv, qbe_target, prov_path, false, is_win_msvc)
-    drv_push_repro_link_flags(ld_argv, qbe_target, is_win_msvc, drv_is_zig_cc(world, driver))
-    if drv_target_is_apple(qbe_target) {
-      ld_argv.push("-Wl,-dead_strip")
-      if sign_id != "" {
-        ld_argv.push("-Wl,-final_output," + sign_id)
-      }
-      let mut fwi = 0
-      while fwi < opts.frameworks.length() {
-        ld_argv.push("-framework")
-        ld_argv.push(opts.frameworks[fwi])
-        fwi = fwi + 1
-      }
-    } else if !is_win_msvc && !drv_flags_has_no_gc_sections(opts.flags) {
-      ld_argv.push("-Wl,--gc-sections")
-    }
-    if drv_link_wants_gnu_hash(qbe_target, opts.flags) {
-      ld_argv.push("-Wl,--hash-style=gnu")
-    }
-    let mut li = 0
-    while li < opts.libs.length() {
-      let lib = opts.libs[li]
-      if !is_win_msvc || (lib != "m" && lib != "pthread") {
-        if is_win_msvc && drv_is_clang_cl_driver(driver) {
-          ld_argv.push(lib + ".lib")
-        } else {
-          ld_argv.push("-l" + lib)
-        }
-      }
-      li = li + 1
-    }
-    if is_win_msvc {
-      let t_flags = drv_win_msvc_link_flags(
-        world,
-        qbe_target,
-        driver,
-        opts,
-        false,
-        drv_rt_lib_is_prof(world, rt_lib),
-      )
-      if prov_path != "" { t_flags.push("-Wl,/INCLUDE:pion_prov_anchor") }
-      drv_push_msvc_link_tail(ld_argv, driver, t_flags, final_bin)
-    } else {
-      let mut fli = 0
-      while fli < opts.flags.length() {
-        ld_argv.push(opts.flags[fli])
-        fli = fli + 1
-      }
-      if !drv_target_is_apple(qbe_target) {
-        drv_push_rt_rescan(ld_argv, qbe_target, rt_lib, drv_file_is_archive(world, rt_lib), opts)
-        drv_push_libm(ld_argv, qbe_target, opts.flags)
-        if drv_target_is_windows(qbe_target) {
-          ld_argv.push("-lws2_32")
-          // MinGW-w64 defaults the main thread to a 1 MB stack (macOS/Linux: 8 MB);
-          // deep recursion (e.g. self-hosting 43K lines) needs 16 MB.
-          ld_argv.push("-Wl,--stack,16777216")
-        } else if !drv_target_is_android(qbe_target) {
-          ld_argv.push("-lpthread")
-        }
-      }
-      ld_argv.push("-o")
-      ld_argv.push(final_bin)
-    }
+    let (ld_argv, ld_rsp) = drv_build_cc_link_argv(
+      world,
+      qbe_target,
+      driver,
+      is_win_msvc,
+      sysroot,
+      obj_paths,
+      rt_lib,
+      opts,
+      fast_ld_flag,
+      prov_path,
+      final_bin,
+      sign_id,
+    )
     let rc_cc = drv_exec_tool(world, ld_argv, quiet)
     if ld_rsp.length() > 0 {
       let _ = fs_remove(world, ld_rsp)
@@ -9072,106 +8646,6 @@ fn drv_ws_spec_unescape(s : String) -> String {
     sb.write_string(slice_str(s, run_start, n))
   }
   sb.to_string()
-}
-
-///|
-/// Appends libm to a GNU-style (non-Apple, non-MSVC) link line. ELF targets
-/// link it as needed: `libpionrt.a` keeps its libm callers in their own member
-/// `pion_math.o` (`runtime/pion_math.c`), so a program that reaches no libm
-/// function gets no `DT_NEEDED libm.so.6`. Only `-lpthread` and the driver's
-/// own libraries follow, and they see the `--as-needed` state the user's
-/// `flags` left: it is restored by hand rather than with
-/// `--push-state`/`--pop-state`, which Zig's linker driver rejects
-/// (`zig cc`, `SPEC.md` §6.1). MinGW's `libm.a` is a static stub: a plain
-/// `-lm`.
-fn drv_push_libm(argv : Array[String], qbe_target : String, flags : Array[String]) -> Unit {
-  if drv_target_is_windows(qbe_target) {
-    argv.push("-lm")
-  } else if drv_flags_wl_last_on(flags, "as-needed", "no-as-needed") {
-    argv.push("-lm")
-  } else {
-    argv.push("-Wl,--as-needed")
-    argv.push("-lm")
-    argv.push("-Wl,--no-as-needed")
-  }
-}
-
-///|
-/// Names the runtime archive again after the package's own link inputs on a
-/// GNU-style (non-Apple, non-MSVC) link line. `libpionrt.a` is scanned before
-/// `objects`, `libs` and `flags`, and a single-pass archive linker (GNU
-/// `ld.bfd`) takes only the members referenced so far: a C object or library
-/// that calls a runtime function no Pion code reached (the `pion_math_*`
-/// wrappers, their own member `pion_math.o`) needs this second scan. Only an
-/// archive is repeated (an object runtime would be defined twice); a
-/// `--whole-archive` left open by `flags` is closed around it on ELF, so it
-/// cannot pull in every member, and reopened after it, as `--push-state` /
-/// `--pop-state` would (Zig's linker driver rejects those). Without such
-/// inputs the line is unchanged. `is_archive` comes from the file's magic (`drv_file_is_archive`),
-/// never its name: a `PION_RT_LIB` archive may have any suffix.
-fn drv_push_rt_rescan(
-  argv : Array[String],
-  qbe_target : String,
-  rt_lib : String,
-  is_archive : Bool,
-  opts : DrvLinkOpts,
-) -> Unit {
-  if !is_archive {
-    return
-  }
-  if opts.objects.length() == 0 && opts.libs.length() == 0 && opts.flags.length() == 0 {
-    return
-  }
-  if drv_target_is_windows(qbe_target) {
-    argv.push(rt_lib)
-  } else if drv_flags_wl_last_on(opts.flags, "whole-archive", "no-whole-archive") {
-    argv.push("-Wl,--no-whole-archive")
-    argv.push(rt_lib)
-    argv.push("-Wl,--whole-archive")
-  } else {
-    argv.push(rt_lib)
-  }
-}
-
-///|
-/// Whether the user's link `flags` leave the linker option `on` in force: its
-/// last occurrence among their linker tokens (`-Wl,a,b` and `-Xlinker a`,
-/// spelled `--on` or `-on`) comes after the last `off`. Neither means off,
-/// the linker's default for `as-needed` and `whole-archive`.
-fn drv_flags_wl_last_on(flags : Array[String], on : String, off : String) -> Bool {
-  let mut state = false
-  let mut i = 0
-  while i < flags.length() {
-    let fl = flags[i]
-    if fl == "-Xlinker" && i + 1 < flags.length() {
-      i = i + 1
-      let tok = flags[i]
-      if tok == "--" + on || tok == "-" + on {
-        state = true
-      } else if tok == "--" + off || tok == "-" + off {
-        state = false
-      }
-    } else if drv_starts_with(fl, "-Wl,") {
-      let body = slice_str(fl, 4, fl.length())
-      let n = body.length()
-      let mut start = 0
-      let mut j = 0
-      while j <= n {
-        if j == n || str_code_at(body, j) == 44 {
-          let tok = slice_str(body, start, j)
-          if tok == "--" + on || tok == "-" + on {
-            state = true
-          } else if tok == "--" + off || tok == "-" + off {
-            state = false
-          }
-          start = j + 1
-        }
-        j = j + 1
-      }
-    }
-    i = i + 1
-  }
-  state
 }
 
 ///|
