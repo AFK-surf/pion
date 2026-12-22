@@ -266,11 +266,11 @@ def sparse_checkout_errors(job, declared):
 
 # What decides a Zig cross link: the wrapper and driver scripts, the
 # cross-toolchain table (cross.pion) and the link line pionc emits, with the
-# libraries Zig builds (native_link.pion). A change to any of them must move
+# libraries Zig builds (link_line.pion). A change to any of them must move
 # every cross-zig key, or a main push finds the old `full-` entries still warm
 # and reuses a queue run whose new links were SKIPPED (PION_CI_ZIG_MISS=skip).
 ZIG_KEY_INPUTS = ("scripts/ci-zig-libcache.py", "scripts/ci-cross-zig.sh",
-                  "compiler/src/cli/cross.pion", "compiler/src/cli/native_link.pion")
+                  "compiler/src/cli/cross.pion", "compiler/src/cli/link_line.pion")
 
 
 def zig_key_input_errors(text):
@@ -294,10 +294,41 @@ def zig_key_input_errors(text):
     return errs
 
 
+def link_line_delegation_errors(workflow_path):
+    """Fail closed if native_link.pion stops delegating non-Apple link argv
+    construction to link_line.pion (which ZIG_KEY_INPUTS hashes)."""
+    root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(workflow_path))))
+    nl_path = os.path.join(root, "compiler", "src", "cli", "native_link.pion")
+    ll_path = os.path.join(root, "compiler", "src", "cli", "link_line.pion")
+    if not os.path.isfile(nl_path):
+        return []
+    if not os.path.isfile(ll_path):
+        return ["compiler/src/cli/link_line.pion missing while native_link.pion exists"]
+    nl = open(nl_path, encoding="utf-8").read()
+    errs = []
+    if "drv_build_cc_link_argv(" not in nl:
+        errs.append("native_link.pion no longer calls drv_build_cc_link_argv() in link_line.pion")
+    if "drv_build_shared_link_argv(" not in nl:
+        errs.append("native_link.pion no longer calls drv_build_shared_link_argv() in link_line.pion")
+    m = re.search(r"fn drv_link_shared_lib\(.*?\n\}", nl, re.S)
+    if m and "ld_argv.push(" in m.group(0):
+        errs.append("drv_link_shared_lib in native_link.pion appends directly to ld_argv (move to link_line.pion)")
+    m2 = re.search(
+        r"fn drv_link_objects_to\(.*?if drv_use_direct_apple_ld\(.*?\n  \} else \{\n(.*?)\n  \}\n  if prov_path",
+        nl,
+        re.S,
+    )
+    if not m2:
+        errs.append("could not locate non-Apple branch of drv_link_objects_to in native_link.pion")
+    elif "ld_argv.push(" in m2.group(1):
+        errs.append("drv_link_objects_to else branch in native_link.pion appends directly to ld_argv (move to link_line.pion)")
+    return errs
+
+
 def check_workflow(path):
     text = open(path, encoding="utf-8").read()
     f = workflow_filters(text)
-    errs = required_step_order(text) + cache_prefix_errors(text)
+    errs = required_step_order(text) + cache_prefix_errors(text) + link_line_delegation_errors(path)
     got = f.get("push", {}).get("paths-ignore")
     if got != patterns():
         errs.append("on.push.paths-ignore of %s must list exactly scripts/ci-ignored-paths.txt, in order "
@@ -415,7 +446,7 @@ def self_test():
     zig = ["cross-zig-%s-${{ hashFiles(%s) }}-" % (group, zig_in) for group in ("x64-e2e", "arm64-prep")]
     wasmi = "wasm-plugin-wasmi-${{ hashFiles('lock') }}"
     sparse = "          sparse-checkout-cone-mode: false\n          sparse-checkout: |\n            /scripts/\n" \
-        "            /compiler/src/cli/cross.pion\n            /compiler/src/cli/native_link.pion\n            /lock\n"
+        "            /compiler/src/cli/cross.pion\n            /compiler/src/cli/link_line.pion\n            /lock\n"
     msys2 = ["msys2-ucrt64-v1-gcc", "msys2-clangarm64-v1-clang"]
     wf = "  changes:\n" + sparse + "          PION_CACHE_PREFIXES: |\n" + "".join("            " + p + "\n" for p in zig + [wasmi] + msys2)
     wf += "  build:\n" + "".join("      - uses: actions/cache/save@v4\n          key: " + p + "${{ steps.zigdigest.outputs.d }}\n" for p in zig)
@@ -423,14 +454,14 @@ def self_test():
     wf += "".join("      - uses: actions/cache/save@v4\n          key: " + p + "\n" for p in msys2)
     swapped = zig_in.replace("'scripts/ci-zig-libcache.py', 'scripts/ci-cross-zig.sh'",
                              "'scripts/ci-cross-zig.sh', 'scripts/ci-zig-libcache.py'")
-    no_link = zig_in.replace(", 'compiler/src/cli/native_link.pion'", "")
+    no_link = zig_in.replace(", 'compiler/src/cli/link_line.pion'", "")
     for sample, want_errors in ((wf, False), (wf.replace(zig_in, swapped, 1), True),
                                 (wf.replace(zig_in, no_link), True),
                                 (wf.replace(zig_in, no_link, 1), True),
-                                (wf.replace("            /compiler/src/cli/native_link.pion\n", ""), True),
+                                (wf.replace("            /compiler/src/cli/link_line.pion\n", ""), True),
                                 (wf.replace("            /scripts/\n", "            /scripts/ci-cross-zig.sh\n"), True),
                                 (wf.replace("            /lock\n", ""), True),
-                                (wf.replace("hashFiles(", "hashfiles(", 1).replace(", 'compiler/src/cli/native_link.pion'", "", 1), True),
+                                (wf.replace("hashFiles(", "hashfiles(", 1).replace(", 'compiler/src/cli/link_line.pion'", "", 1), True),
                                 (wf.replace("  build:\n", "  build:\n      # cross-zig-x-${{ hashFiles('a') }}-\n"), False),
                                 (wf.replace("key: " + wasmi, "key: " + wasmi + "-v2"), True),
                                 (wf.replace("actions/cache/save@", "actions/cache/restore@", 1), True),
@@ -441,6 +472,37 @@ def self_test():
         if bool(cache_prefix_errors(sample)) != want_errors:
             print("FAIL: ci-changes self-test: cache prefix parity %r" % sample)
             bad += 1
+    # link_line_delegation_errors fails closed if link_line.pion disappears or
+    # native_link.pion bypasses delegation (missing native_link.pion = sparse checkout).
+    with tempfile.TemporaryDirectory() as td:
+        wf_fake = os.path.join(td, ".github", "workflows", "ci.yml")
+        cli_dir = os.path.join(td, "compiler", "src", "cli")
+        os.makedirs(os.path.dirname(wf_fake))
+        os.makedirs(cli_dir)
+        # sparse checkout (no native_link.pion) -> allowed
+        if link_line_delegation_errors(wf_fake):
+            bad += 1
+            print("FAIL: ci-changes self-test: sparse checkout without native_link.pion rejected")
+        nl_ok = (
+            "fn drv_link_shared_lib() {\n  drv_build_shared_link_argv()\n}\n"
+            "fn drv_link_objects_to() {\n  if drv_use_direct_apple_ld() {\n    ld_argv.push(\"-x\")\n"
+            "  } else {\n    drv_build_cc_link_argv()\n  }\n  if prov_path != \"\" {}\n}\n"
+        )
+        open(os.path.join(cli_dir, "native_link.pion"), "w", encoding="utf-8").write(nl_ok)
+        # native_link.pion present, link_line.pion missing -> must fail closed
+        if not any("link_line.pion missing" in e for e in link_line_delegation_errors(wf_fake)):
+            bad += 1
+            print("FAIL: ci-changes self-test: missing link_line.pion was not rejected")
+        open(os.path.join(cli_dir, "link_line.pion"), "w", encoding="utf-8").write("")
+        if link_line_delegation_errors(wf_fake):
+            bad += 1
+            print("FAIL: ci-changes self-test: valid delegation rejected")
+        open(os.path.join(cli_dir, "native_link.pion"), "w", encoding="utf-8").write(
+            nl_ok.replace("drv_build_cc_link_argv()", "ld_argv.push(\"-lfoo\")")
+        )
+        if not link_line_delegation_errors(wf_fake):
+            bad += 1
+            print("FAIL: ci-changes self-test: direct ld_argv.push in drv_link_objects_to not rejected")
     # Unsupported GitHub pattern forms are refused, never read literally.
     for pat in ("!site/build.sh", "site/[ab].md", "docs/x]"):
         with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False) as f:
