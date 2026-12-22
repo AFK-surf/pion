@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 
-ROOT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
+ROOT_DIR="$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)"
 QBE_DIR="$ROOT_DIR/vendor/qbe"
 OUT_BIN="${1:-$ROOT_DIR/out/qbe}"
 BUILD_DIR="$ROOT_DIR/out/qbe-build"
@@ -63,28 +63,27 @@ if [ -z "${CC:-}" ]; then
 fi
 T0=$(now_ms)
 
-# Source identity compiled into qbe (`qbe --src-id`): SHA-256 over every
-# vendor/qbe/**/*.{c,h} (sorted relative path + content) and config.h. `pionc`
-# keys object files on it instead of the binary's content hash, so the same
-# sources built by different C compilers share one CAS (SPEC.md "Compiler
-# Fingerprint").
-QBE_SRC_ID="$("$PION_PY3" - "$QBE_DIR" "$BUILD_DIR/config.h" <<'PYEOF'
+SRCS="main util parse abi cfg mem ssa alias load copy fold gvn gcm simpl ifopt live spill postopt rega emit check \
+amd64/targ amd64/sysv amd64/isel amd64/emit amd64/winabi amd64/elf \
+arm64/targ arm64/abi arm64/isel arm64/emit arm64/macho \
+rv64/targ rv64/abi rv64/isel rv64/emit"
+
+# Keep the qbe-src-v1 framing and clean LF checkout identities. Hash the
+# compile list and its local headers, independent of untracked files and
+# checkout line endings. main.c includes "config.h" from the build directory.
+QBE_SRC_ID="$("$PION_PY3" - "$QBE_DIR" "$BUILD_DIR/config.h" "$SRCS" <<'PYEOF'
 import hashlib, os, sys
-root, cfg = sys.argv[1], sys.argv[2]
+root, cfg, sources = sys.argv[1:]
+if os.path.exists(os.path.join(root, "config.h")):
+    sys.exit("vendor/qbe/config.h would shadow the generated config.h")
+files = [s + ".c" for s in sources.split()]
+files.extend(["all.h", "ops.h", "amd64/all.h", "arm64/all.h", "rv64/all.h"])
 h = hashlib.sha256(b"qbe-src-v1\n")
-files = []
-for dp, dn, fn in os.walk(root):
-    dn.sort()
-    for f in fn:
-        if f.endswith((".c", ".h")):
-            files.append(os.path.relpath(os.path.join(dp, f), root).replace(os.sep, "/"))
-for rel in sorted(files):
-    data = open(os.path.join(root, rel), "rb").read()
+for rel in sorted(files) + ["config.h"]:
+    with open(cfg if rel == "config.h" else os.path.join(root, rel), "rb") as f:
+        data = f.read().replace(b"\r\n", b"\n")
     h.update(("%s %d\n" % (rel, len(data))).encode())
     h.update(data)
-data = open(cfg, "rb").read()
-h.update(("config.h %d\n" % len(data)).encode())
-h.update(data)
 sys.stdout.write(h.hexdigest())
 PYEOF
 )"
@@ -93,11 +92,6 @@ case "$QBE_SRC_ID" in
     *[!0-9a-f]*|"") ;;
     *) [ "${#QBE_SRC_ID}" -eq 64 ] && QBE_ID_DEF="-DPION_QBE_SRC_ID=\"$QBE_SRC_ID\"" ;;
 esac
-
-SRCS="main util parse abi cfg mem ssa alias load copy fold gvn gcm simpl ifopt live spill postopt rega emit check \
-amd64/targ amd64/sysv amd64/isel amd64/emit amd64/winabi amd64/elf \
-arm64/targ arm64/abi arm64/isel arm64/emit arm64/macho \
-rv64/targ rv64/abi rv64/isel rv64/emit"
 
 mkdir -p "$BUILD_DIR/amd64" "$BUILD_DIR/arm64" "$BUILD_DIR/rv64"
 
@@ -112,6 +106,7 @@ if [ "$PWD" != "$ROOT_DIR" ]; then
         */*) COMPILE_CC="$PWD/$CC" ;;
     esac
     rest=$PATH:
+    # shellcheck disable=SC2123 # Rebuild PATH with caller-relative entries resolved.
     PATH=
     while [ -n "$rest" ]; do
         dir=${rest%%:*}
@@ -196,7 +191,7 @@ case "$OS" in
         # QBE's recursive CFG/SSA/GCM passes on large functions need 16 MiB.
         case "$CC" in
             *clang-cl*|*cl.exe|*cl) QBE_IS_CL=1 ;;
-            *zig*)                  ;;
+            *zig*)                  QBE_LINK_FLAGS="-Wl,--stack,16777216" ;;
             *)                      QBE_LINK_FLAGS="-Wl,--stack,16777216 -Wl,--no-insert-timestamp" ;;
         esac
         ;;
@@ -211,6 +206,7 @@ rm -f "$QBE_OUT"
 if [ "$QBE_IS_CL" -eq 1 ]; then
     "$CC" -O2 "$@" "/Fe:$QBE_OUT" /link /Brepro /STACK:16777216
 else
+    # shellcheck disable=SC2086 # Split the fixed list of linker flags.
     "$CC" -O2 "$@" $QBE_LINK_FLAGS -o "$QBE_OUT"
 fi
 [ -s "$QBE_OUT" ] || { echo "FAIL: build-qbe.sh: $QBE_OUT missing after link" >&2; exit 1; }

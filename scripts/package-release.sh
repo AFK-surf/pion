@@ -9,7 +9,7 @@
 # on the unpacked toolchain and the demo it links (mandatory for official builds).
 set -eu
 
-ROOT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+ROOT_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 OUT_DIR="$ROOT_DIR/out"
 DIST_DIR="${1:-$ROOT_DIR/dist}"
 VERSION="${PION_VERSION:-0.1.0}"
@@ -45,12 +45,6 @@ case "$UNAME_S" in
     ;;
   *) echo "FAIL: unsupported OS $UNAME_S" >&2; exit 1 ;;
 esac
-
-# The Windows archive steps shell out to Python (zip); tar/shasum serve the rest.
-if [ "$IS_WIN" -eq 1 ]; then
-  . "$ROOT_DIR/scripts/python.sh"
-  pion_python_init
-fi
 
 case "$UNAME_M" in
   arm64|aarch64) ARCH_NAME="arm64" ;;
@@ -142,25 +136,70 @@ if [ -n "$PACKAGE_COMMIT" ]; then
 fi
 
 mkdir -p "$DIST_DIR"
-DIST_ABS=$(CDPATH= cd -- "$DIST_DIR" && pwd)
+DIST_ABS=$(CDPATH='' cd -- "$DIST_DIR" && pwd)
 
-if [ "$IS_WIN" -eq 1 ]; then
-  ARCHIVE="$DIST_ABS/${PKG_NAME}.zip"
-  rm -f "$ARCHIVE"
-  (cd "$TMP_DIR" && "$PION_PY3" -c '
-import os, sys, zipfile
-root, out = sys.argv[1], sys.argv[2]
-with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as zf:
-    for dirpath, _, filenames in os.walk(root):
-        for fn in sorted(filenames):
-            full = os.path.join(dirpath, fn)
-            zf.write(full, os.path.relpath(full, "."))
-' "$PKG_NAME" "$ARCHIVE")
-else
-  ARCHIVE="$DIST_ABS/${PKG_NAME}.tar.gz"
-  rm -f "$ARCHIVE"
-  tar -czf "$ARCHIVE" -C "$TMP_DIR" "$PKG_NAME"
-fi
+. "$ROOT_DIR/scripts/python.sh"
+pion_python_init
+ARCHIVE="$DIST_ABS/${PKG_NAME}.tar.gz"
+if [ "$IS_WIN" -eq 1 ]; then ARCHIVE="$DIST_ABS/${PKG_NAME}.zip"; fi
+rm -f "$ARCHIVE"
+# Build entries from the release layout. Native Windows stat() does not
+# reliably expose exec bits, and checkout permissions vary with umask.
+(cd "$TMP_DIR" && "$PION_PY3" - "$PKG_NAME" "$ARCHIVE" <<'PYEOF'
+import gzip, os, sys, tarfile, time, zipfile
+from pathlib import Path
+
+root, out = sys.argv[1:]
+epoch = int(os.environ.get("SOURCE_DATE_EPOCH", "0"))
+if epoch < 0:
+    sys.exit("SOURCE_DATE_EPOCH must be non-negative")
+
+
+def entries(path):
+    yield path
+    if path.is_dir():
+        for child in path.iterdir():
+            yield from entries(child)
+
+
+paths = sorted(entries(Path(root)), key=lambda p: p.as_posix())
+
+
+def mode(path):
+    return 0o755 if path.is_dir() or path.parent == Path(root, "bin") else 0o644
+
+
+if out.endswith(".zip"):
+    # DOS dates start at 1980-01-01 and use two-second resolution.
+    stamp = time.gmtime(max(epoch, 315532800))[:6]
+    with zipfile.ZipFile(out, "w") as z:
+        for path in paths:
+            if path.is_dir():
+                continue
+            info = zipfile.ZipInfo(path.as_posix(), stamp)
+            info.create_system = 3
+            info.external_attr = (0o100000 | mode(path)) << 16
+            z.writestr(info, path.read_bytes(), compress_type=zipfile.ZIP_DEFLATED, compresslevel=6)
+else:
+    # gzip -n semantics, with no original filename and zero mtime.
+    with open(out, "wb") as raw, gzip.GzipFile(filename="", mode="wb", fileobj=raw,
+                                               mtime=0, compresslevel=6) as gz:
+        with tarfile.open(fileobj=gz, mode="w", format=tarfile.USTAR_FORMAT) as tar:
+            for path in paths:
+                info = tarfile.TarInfo(path.as_posix())
+                info.mode = mode(path)
+                info.mtime = epoch
+                info.uid = info.gid = 0
+                info.uname = info.gname = ""
+                if path.is_dir():
+                    info.type = tarfile.DIRTYPE
+                    tar.addfile(info)
+                else:
+                    info.size = path.stat().st_size
+                    with path.open("rb") as f:
+                        tar.addfile(info, f)
+PYEOF
+)
 
 SHA_FILE="${ARCHIVE}.sha256"
 if command -v shasum >/dev/null 2>&1; then
@@ -215,16 +254,16 @@ if [ "$IS_WIN" -eq 1 ]; then
         exit 1
       fi
       for dll in $DLLS; do
-        case "$(printf '%s' "$dll" | tr 'A-Z' 'a-z')" in
+        case "$(printf '%s' "$dll" | LC_ALL=C tr '[:upper:]' '[:lower:]')" in
           kernel32.dll|ws2_32.dll|advapi32.dll|ntdll.dll|msvcrt.dll|ucrtbase.dll|api-ms-win-*.dll|\
           crypt32.dll|secur32.dll|bcrypt.dll|user32.dll|shell32.dll|ole32.dll|shlwapi.dll|userenv.dll) ;;
           *)
-            echo "FAIL: $exe imports non-system DLL $dll (all imports: $(echo $DLLS))" >&2
+            echo "FAIL: $exe imports non-system DLL $dll (all imports: $DLLS)" >&2
             exit 1
             ;;
         esac
       done
-      echo "$exe imports only system DLLs: $(echo $DLLS)"
+      echo "$exe imports only system DLLs: $DLLS"
     done
   elif [ "${PION_REQUIRE_DLL_CHECK:-0}" = "1" ]; then
     echo "FAIL: PION_REQUIRE_DLL_CHECK=1 but objdump not found" >&2
