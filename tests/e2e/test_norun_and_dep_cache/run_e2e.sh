@@ -1178,10 +1178,9 @@ assert d2["ok"] is True and d2["evicted"] >= 1, d2
 assert not os.path.exists(orphan), f"aged unindexed uc_ binary escaped adoption + LRU eviction: {orphan}"
 PYEOF
 
-# Any user-supplied `[link.test] objects` (even a plain `.o` that may carry `.deplibs` /
-# `LC_LINKER_OPTION` / `.drectve` linker directives) stays fail-closed for caching
-# (warm CAS always re-links), protects declared `objects` from `-o` overlap, and
-# still allows repeatedly updating the caller's own `-o` output path.
+# Plain relocatable `[link.test] objects` are cache-eligible by content SHA-256 (no host path):
+# warm CAS still misses and re-links when content changes (`7 -> 8`), protects declared
+# `objects` from `-o` overlap, and allows repeatedly updating the caller's own `-o` path.
 OBJ_PKG="$TMP/plain_obj_pkg"
 mkdir -p "$OBJ_PKG/src" "$OBJ_PKG/lib"
 wf > "$OBJ_PKG/pion.toml" <<'EOF'

@@ -372,6 +372,28 @@ case "$(uname -s)" in
     : > "$R/shadow/unrelated.o"
     (LIBRARY_PATH="$R/shadow"; export LIBRARY_PATH; uncached bigapp)
     expect_line "$log" "reason=link_input_incomplete" LIBRARY_PATH
+    # Verified plain static `[link].objects` remains opaque for `testres/`.
+    mkdir -p "$R/objapp"
+    cat > "$R/objapp/val.c" <<'EOF'
+#include <stdint.h>
+int64_t objapp_val(void) { return 7; }
+EOF
+    cc -c "$R/objapp/val.c" -o "$R/objapp/val.o"
+    cat > "$R/objapp/pion.toml" <<'EOF'
+[package]
+name = "objapp"
+version = "0.1.0"
+
+[link]
+objects = ["val.o"]
+EOF
+    cat > "$R/objapp/main.pion" <<'EOF'
+extern "C" fn objapp_val() -> Int64 = "objapp_val"
+test "t_obj" { if objapp_val() != 7L { panic("bad") } }
+EOF
+    trace_release "$R/objapp"
+    expect_line "$log" "testres=objapp hit=0 miss=0 impure=1 reason=opaque_native" objapp
+    no_sidecars objapp
     ;;
 esac
 # Force both test objects down the worker path while keeping the dependency hits.
