@@ -1210,13 +1210,87 @@ fn hostname_impl() -> Result[String, ioerr::IoError] {
   take_owned_io(c_os_hostname(err_buf, ERR_BUF_CAP), err_buf)
 }
 
-/// CPUs this process may run on (at least 1): Linux / Android the
-/// `sched_getaffinity` mask (so `taskset` limits count; cgroup CPU quotas do
-/// not), macOS / iOS online CPUs, Windows the process affinity mask (all
+fn cgroup_v2_path(text : String) -> Option[String] {
+  for line in text.split("\n") {
+    let entry = line.trim()
+    if entry.starts_with("0::") {
+      let path = entry.slice(3, entry.length()).trim()
+      if !path.starts_with("/") || path.contains("\0") || path.contains("/../") || path.ends_with("/..") {
+        return None
+      }
+      return Some(path)
+    }
+  }
+  None
+}
+
+/// From the process's cgroup to the root, inclusive.
+fn cgroup_cpu_max_paths(path : String) -> Array[String] {
+  let root = "/sys/fs/cgroup"
+  let paths : Array[String] = []
+  let mut end = path.length()
+  while end > 1 {
+    paths.push(root + path.slice(0, end) + "/cpu.max")
+    end = end - 1
+    while path.code_unit_at(end) != 47 {
+      end = end - 1
+    }
+  }
+  paths.push(root + "/cpu.max")
+  paths
+}
+
+fn cgroup_cpu_max(text : String) -> Option[Int64] {
+  let fields = text.as_view().trim()
+  let mut sep = 0
+  while sep < fields.length() && fields[sep] != 32 && fields[sep] != 9 {
+    sep = sep + 1
+  }
+  if sep == fields.length() {
+    return None
+  }
+  let quota = fields.subview(0, sep).to_string().to_int64().unwrap_or(0L)
+  let period = fields.subview(sep, fields.length()).trim().to_string().to_int64().unwrap_or(0L)
+  if quota <= 0L || period <= 0L {
+    return None
+  }
+  // Round up without overflowing when quota or period is near Int64::MAX.
+  Some(1L + (quota - 1L) / period)
+}
+
+fn clamp_cpu_count(cpus : Int, quota : Option[Int64]) -> Int {
+  match quota {
+    Some(limit) if limit < cpus.to_int64() => limit.to_int()
+    _ => cpus
+  }
+}
+
+/// CPUs available to this process (at least 1). Linux / Android use the
+/// affinity mask, falling back to online CPUs, capped by the tightest readable
+/// cgroup v2 CPU quota under `/sys/fs/cgroup` after rounding it up.
+/// macOS / iOS use online CPUs. Windows uses the process affinity mask (all
 /// active processors when the process spans processor groups).
 pub fn cpu_count(w : World) -> Int {
-  let _ = w
-  c_os_cpu_count()
+  let mut cpus = c_os_cpu_count()
+  let name = os_name()
+  if cpus == 1 || (name != "linux" && name != "android") {
+    return cpus
+  }
+  let membership = match fs_read_if_exists(w, "/proc/self/cgroup") {
+    Ok(Some(text)) => text
+    _ => return cpus
+  }
+  let path = match cgroup_v2_path(membership) {
+    Some(path) => path
+    None => return cpus
+  }
+  for file in cgroup_cpu_max_paths(path) {
+    match fs_read_if_exists(w, file) {
+      Ok(Some(text)) => cpus = clamp_cpu_count(cpus, cgroup_cpu_max(text))
+      _ => ()
+    }
+  }
+  cpus
 }
 
 /// The local time zone's offset from UTC in seconds at Unix time
