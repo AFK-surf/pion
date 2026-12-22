@@ -794,6 +794,61 @@ fn drv_cstub_sys_env_fp(
 }
 
 ///|
+/// Keep the source name seen by __FILE__ and its key in sync. The version
+/// probe is already memoized for the key, including through compiler wrappers.
+fn drv_cstub_path_map(
+  world : World,
+  compiler : String,
+  family : String,
+  major : Int,
+  pkg_dir : String,
+  src : String,
+  flags : Array[String],
+) -> String {
+  let root = drv_cstub_abs_lexical_path(world, pkg_dir)
+  let driver = drv_cc_exe(world, compiler)
+  if drv_is_cl_exe_driver(driver) {
+    return ""
+  }
+  let prefix = if drv_is_clang_cl_driver(driver) { "/clang:" } else { "" }
+  flags.push(prefix + "-fno-ident")
+  let legacy = (family == "gcc" && major < 8) || (family == "clang" && major < 10)
+  let opt = if legacy { "-fdebug-prefix-map=" } else { "-ffile-prefix-map=" }
+  // Debug info may record a working directory outside the mapped root.
+  let mut debug = false
+  for flag in flags {
+    if flag != "-g0" && drv_starts_with(flag, "-g") {
+      debug = true
+      break
+    }
+  }
+  if legacy || debug || !drv_starts_with(src, root + "/") {
+    flags.push(prefix + opt + root + "=.")
+    ""
+  } else {
+    root
+  }
+}
+
+///|
+/// Only the generated map is relocatable. Keep absolute keys for external
+/// sources, symlinks escaping the package and debug-only prefix mapping.
+fn drv_cstub_key_src(world : World, root : String, src : String, norm : String) -> String {
+  if root != "" && drv_cstub_path_has_prefix(norm, drv_cstub_canon_path(world, root) + "/") {
+    "." + slice_str(src, root.length(), src.length())
+  } else {
+    norm
+  }
+}
+
+///|
+/// Dependency manifests contain absolute header and shadow paths. A relocated
+/// checkout must discover its own dependencies before sharing an object.
+fn drv_cstub_dep_key(base : String, src : String) -> String {
+  "cstub_dep_" + sha256_hex(base + "|" + src)
+}
+
+///|
 fn drv_cstub_base_key(
   qbe_target : String,
   pkg_name : String,
@@ -1588,7 +1643,7 @@ fn drv_cstub_try_hit(
   absent_memo : Map[String, Bool],
   out_consumed : Array[String],
 ) -> Option[String] {
-  let dep_manifest_path = cache_dir + "/obj/cstub_dep_" + base_key + ".deps"
+  let dep_manifest_path = cache_dir + "/obj/" + drv_cstub_dep_key(base_key, src_path) + ".deps"
   let (hdrs, sys_dirs, absent) = match drv_cstub_read_dep_manifest(world, dep_manifest_path) {
     Some(v) => v
     None => return None
@@ -2007,7 +2062,7 @@ fn drv_cstub_publish_one(
     )
   }
   let obj_cas_key = "cstub_" + final_key
-  let dep_cas_key = "cstub_dep_" + base_key
+  let dep_cas_key = drv_cstub_dep_key(base_key, src_path)
   let dst_p = cache_dir + "/obj/cstub_" + final_key + ".o"
   if drv_lstat_kind(dst_p) == 2 {
     return Err("failed to publish c_source object " + dst_p)
@@ -2419,7 +2474,7 @@ fn drv_plan_ws_c_sources(
     }
     let mut si = 0
     while si < c_sources.length() {
-      let src_path = c_sources[si]
+      let src_path = drv_cstub_abs_lexical_path(world, c_sources[si])
       if !fs_exists(world, src_path) {
         if stage_dir.length() > 0 {
           let _ = drv_clean_cstub_stage_dir(world, stage_dir)
@@ -2431,7 +2486,7 @@ fn drv_plan_ws_c_sources(
         any_cxx = true
       }
       let compiler = if is_cxx { cxx_bin } else { cc_bin }
-      let cc_ver_fp = drv_cstub_cc_version_fp(world, cache_dir, compiler, ver_cache)
+      let (cc_ver_fp, family, major) = drv_cstub_cc_version_info(world, cache_dir, compiler, ver_cache)
       let eff_cc_flags : Array[String] = []
       let mut efi = 0
       while efi < cc_flags.length() {
@@ -2454,6 +2509,7 @@ fn drv_plan_ws_c_sources(
           return Err("failed to read c_source " + src_path)
         }
       }
+      let map_root = drv_cstub_path_map(world, compiler, family, major, node.dir, src_path, eff_cc_flags)
       let norm_src = drv_cstub_canon_path(world, src_path)
       let search_dirs = drv_cstub_collect_search_dirs(
         world,
@@ -2469,7 +2525,7 @@ fn drv_plan_ws_c_sources(
         sys_env_fp,
         eff_cc_flags,
         rt_inc_dirs_joined,
-        norm_src,
+        drv_cstub_key_src(world, map_root, src_path, norm_src),
         src_hash,
       )
       let mut hit_final_key = ""
@@ -2481,7 +2537,7 @@ fn drv_plan_ws_c_sources(
             world,
             cache_dir,
             pin,
-            ["cstub_" + fk, "cstub_dep_" + base_key],
+            ["cstub_" + fk, drv_cstub_dep_key(base_key, src_path)],
             [obj_path],
           ) {
             hit_final_key = fk
@@ -2517,6 +2573,10 @@ fn drv_plan_ws_c_sources(
           argv.push(eff_cc_flags[fi])
           fi = fi + 1
         }
+        if map_root != "" {
+          let prefix = if drv_is_clang_cl_driver(drv_cc_exe(world, compiler)) { "/clang:" } else { "" }
+          argv.push(prefix + "-ffile-prefix-map=" + map_root + "=.")
+        }
         let mut ri = 0
         while ri < rt_inc_dirs.length() {
           argv.push("-I" + rt_inc_dirs[ri])
@@ -2545,7 +2605,7 @@ fn drv_plan_ws_c_sources(
           sys_env_fp,
           eff_cc_flags,
           rt_inc_dirs_joined,
-          compile_norm_src,
+          drv_cstub_key_src(world, map_root, src_path, compile_norm_src),
           compile_src_hash,
         )
         let sz = fs_size(world, src_path)
@@ -4378,7 +4438,7 @@ fn drv_effective_link_context_key(
     } else {
       "15.0"
     }
-    return "|linkctx:k1a-v4|tgt:" +
+    return "|linkctx:k1a-v5|tgt:" +
       qbe_target +
       "|sys:" +
       drv_cstub_sys_env_fp(world, qbe_target, sysroot, false) +
@@ -4496,10 +4556,12 @@ fn drv_effective_link_context_key(
   } else {
     ""
   }
-  "|linkctx:k1a-v4|tgt:" +
+  "|linkctx:k1a-v5|tgt:" +
   qbe_target +
   "|sys:" +
   drv_cstub_sys_env_fp(world, qbe_target, sysroot, false) +
+  "|kind:" +
+  drv_linker_kind(qbe_target, is_win_msvc, drv_is_zig_cc(world, driver), fast_ld_flag, opts.flags) +
   "|linkmode:cc|drv:" +
   drv_cc_identity(world, qbe_target, driver, opts.has_cxx) +
   "|drvver:" +
@@ -4537,14 +4599,60 @@ fn drv_is_bare_msvc_link_opt(fl : String) -> Bool {
 }
 
 ///|
+/// The linker family selected by the driver policy, without a second tool probe.
+fn drv_linker_kind(
+  target : String,
+  msvc : Bool,
+  zig : Bool,
+  fast_ld : String,
+  flags : Array[String],
+) -> String {
+  if drv_target_is_apple(target) {
+    return "ld64"
+  }
+  let mut fuse = fast_ld
+  for flag in flags {
+    if drv_starts_with(flag, "-fuse-ld=") {
+      fuse = flag
+    }
+  }
+  if msvc {
+    return if fuse == "" || fuse == "-fuse-ld=lld" || fuse == "-fuse-ld=lld-link" { "lld-link" } else { "link" }
+  }
+  if fuse == "-fuse-ld=mold" {
+    "mold"
+  } else if zig || drv_target_is_android(target) || fuse == "-fuse-ld=lld" {
+    "lld"
+  } else {
+    "bfd"
+  }
+}
+
+///|
+fn drv_push_repro_link_flags(
+  argv : Array[String],
+  target : String,
+  msvc : Bool,
+  zig : Bool,
+) -> Unit {
+  if drv_target_is_linux(target) {
+    argv.push("-Wl,--build-id=sha1")
+  } else if drv_target_is_windows(target) && !msvc && !zig {
+    // Zig's MinGW linker already omits timestamps and rejects this option.
+    argv.push("-Wl,--no-insert-timestamp")
+  }
+}
+
+///|
 fn drv_push_msvc_link_tail(
   ld_argv : Array[String],
   driver : String,
   t_flags : Array[String],
   out_path : String,
 ) -> Unit {
-  if drv_is_clang_cl_driver(driver) {
-    let link_args : Array[String] = []
+  // /PDBALTPATH has no effect without a PDB. Put defaults before user flags.
+  if drv_is_clang_cl_driver(driver) || drv_is_cl_exe_driver(driver) {
+    let link_args : Array[String] = ["/Brepro", "/PDBALTPATH:%_PDB%"]
     let mut i = 0
     while i < t_flags.length() {
       let fl = t_flags[i]
@@ -4587,6 +4695,8 @@ fn drv_push_msvc_link_tail(
       }
     }
   } else {
+    ld_argv.push("-Wl,/Brepro")
+    ld_argv.push("-Wl,/PDBALTPATH:%_PDB%")
     let mut i = 0
     while i < t_flags.length() {
       ld_argv.push(t_flags[i])
@@ -6071,8 +6181,18 @@ fn drv_library_path_scan_uncached(
 }
 
 ///|
+fn drv_sign_id(world : World, target : String, root_pkg : String) -> String {
+  if drv_target_os(target) != "macos" {
+    return ""
+  }
+  let ident = drv_env_str(world, "PION_LINK_SIGN_ID")
+  if ident != "" { ident } else { drv_join_char(["pion", "bin", drv_cas_safe_stem(root_pkg)], ".") }
+}
+
+///|
 fn drv_bin_key(
   world : World,
+  root_pkg : String,
   cache_dir : String,
   qbe_target : String,
   sysroot : String,
@@ -6104,7 +6224,9 @@ fn drv_bin_key(
     opts,
     cc_ver_cache,
   )
-  sha256_hex(key + "|rt:" + rt_hash + simd_tag + suffix + ctx)
+  // Both the early object hit and the post-link-content cutoff use this key.
+  let ident = drv_sign_id(world, qbe_target, root_pkg)
+  sha256_hex(key + "|rt:" + rt_hash + simd_tag + suffix + ctx + "|sign:" + ident)
 }
 
 ///|
@@ -6184,6 +6306,7 @@ fn drv_link_objects_cas_pinned(
   pin : DrvCasPinSession,
   pin_key : String,
   quiet : Bool,
+  sign_id~ : String = "",
 ) -> Result[String, String] {
   let out_bin = drv_linked_exe_path(qbe_target, final_bin)
   let (out_dir, out_base) = drv_split_dir_base(world, out_bin)
@@ -6204,6 +6327,7 @@ fn drv_link_objects_cas_pinned(
     fast_ld_flag,
     tmp,
     quiet,
+    sign_id=sign_id,
   )
   let mut drop_stage = true
   let res : Result[String, String] = match linked {
@@ -6437,6 +6561,7 @@ fn drv_try_hit_native_bin(
   }
   let bin_key = drv_bin_key(
     world,
+    root_pkg,
     cache_dir,
     qbe_target,
     sysroot,
@@ -6495,7 +6620,7 @@ fn drv_try_hit_native_bin(
       cached_bin,
       out_dst,
       drv_target_is_windows(qbe_target),
-      drv_target_is_apple(qbe_target),
+      drv_target_is_ios(qbe_target),
     )
     drv_cas_post_run_evict(world, cache_dir, pin, [bin_cas_key])
     return Some(res)
@@ -6743,6 +6868,7 @@ fn drv_link_objects_with_bg(
   final_bin : String,
   quiet : Bool,
   obj_sha_memo~ : Map[String, String] = Map::new(),
+  sign_id~ : String = "",
   bg_post~ : Option[() -> Result[Unit, String]] = None,
 ) -> Result[Unit, String] {
   match bg_post {
@@ -6759,6 +6885,7 @@ fn drv_link_objects_with_bg(
         fast_ld_flag,
         final_bin,
         quiet,
+        sign_id=sign_id,
         obj_sha_memo=obj_sha_memo,
       )
     Some(bg_fn) => {
@@ -6818,6 +6945,7 @@ fn drv_link_objects_with_bg(
               fast_ld_flag,
               final_bin,
               quiet,
+              sign_id=sign_id,
               obj_sha_memo=local_memo,
             )
           {
@@ -6862,6 +6990,7 @@ fn drv_link_native_bin_cached(
   pin : DrvCasPinSession,
   bg_post~ : Option[() -> Result[Unit, String]] = None,
 ) -> Result[String, String] {
+  let sign_id = drv_sign_id(world, qbe_target, root_pkg)
   // Profiling builds keep input keys: their merged `.syms` sidecar lives next
   // to the cached executable and differs whenever a line moves.
   let link_key = if !content_cutoff {
@@ -6899,6 +7028,7 @@ fn drv_link_native_bin_cached(
   }
   let bin_key = drv_bin_key(
     world,
+    root_pkg,
     cache_dir,
     qbe_target,
     sysroot,
@@ -6956,6 +7086,7 @@ fn drv_link_native_bin_cached(
           fast_ld_flag,
           linked_tmp,
           false,
+          sign_id=sign_id,
           obj_sha_memo=file_hash_memo,
           bg_post=bg_post,
         )
@@ -6986,7 +7117,7 @@ fn drv_link_native_bin_cached(
           cached_bin,
           linked_tmp,
           drv_target_is_windows(qbe_target),
-          drv_target_is_apple(qbe_target),
+          drv_target_is_ios(qbe_target),
           pin,
         )
       } else {
@@ -7031,6 +7162,7 @@ fn drv_link_native_bin_cached(
         fast_ld_flag,
         linked_tmp,
         false,
+        sign_id=sign_id,
         obj_sha_memo=file_hash_memo,
         bg_post=bg_post,
       )
@@ -7131,6 +7263,7 @@ fn drv_link_native_bin_cached(
       final_bin,
       false,
       false,
+      sign_id=sign_id,
     )
   } else {
     let (_, out_bname) = drv_split_dir_base(world, default_exe)
@@ -7153,6 +7286,7 @@ fn drv_link_native_bin_cached(
         pin,
         ukey,
         false,
+        sign_id=sign_id,
       )
     }
   }
@@ -7817,6 +7951,8 @@ fn drv_link_shared_lib(
     opts,
     drv_rt_lib_is_prof(world, rt_lib),
   )
+  let is_win_msvc = drv_is_windows_msvc_cc(world, qbe_target, driver)
+  drv_push_repro_link_flags(ld_argv, qbe_target, is_win_msvc, drv_is_zig_cc(world, driver))
   if drv_target_is_apple(qbe_target) {
     ld_argv.push("-dynamiclib")
   } else {
@@ -7859,7 +7995,6 @@ fn drv_link_shared_lib(
       fwi = fwi + 1
     }
   }
-  let is_win_msvc = drv_is_windows_msvc_cc(world, qbe_target, driver)
   let mut li = 0
   while li < opts.libs.length() {
     let lib = opts.libs[li]
@@ -8067,6 +8202,7 @@ fn drv_link_objects(
   final_bin : String,
   shared : Bool,
   quiet : Bool,
+  sign_id~ : String = "",
 ) -> Result[String, String] {
   let out_bin = drv_linked_exe_path(qbe_target, final_bin)
   let (out_dir, out_base) = drv_split_dir_base(world, out_bin)
@@ -8087,6 +8223,7 @@ fn drv_link_objects(
     fast_ld_flag,
     tmp,
     quiet,
+    sign_id=sign_id,
   )
   let res : Result[String, String] = match linked {
     Err(e) => Err(e)
@@ -8120,9 +8257,9 @@ fn drv_supplement_obj_fp(
 ///|
 /// True when this link produces a `pionc` whose runtime source id is known:
 /// `rt_lib` is exactly `libpionrt_cli.a` (not `libpionrt_cli_prof.a`, which
-/// links `pion_prof.c` the id does not cover) on a non-Windows target.
-fn drv_links_pionc(qbe_target : String, rt_lib : String) -> Bool {
-  !drv_target_is_windows(qbe_target) && drv_path_basename(rt_lib) == "libpionrt_cli.a"
+/// links `pion_prof.c` the id does not cover).
+fn drv_links_pionc(rt_lib : String) -> Bool {
+  drv_path_basename(rt_lib) == "libpionrt_cli.a"
 }
 
 ///|
@@ -8161,7 +8298,7 @@ fn drv_pure_pionc_link(obj_paths : Array[String], opts : DrvLinkOpts) -> Bool {
 /// Mach-O object's host deployment target left out), in link order. Content,
 /// not CAS keys or paths, so the same compiler sources compiled by any host
 /// (any macOS version included) give the same id;
-/// the strong definition replaces the weak empty one in `pion_cli.o`. Cached
+/// its strong definition takes precedence over the empty seed fallback. Cached
 /// under `<cache>/v1/cliid/`.
 ///
 /// `obj_sha_memo` holds the SHA-256 the link content key was built from
@@ -8269,8 +8406,9 @@ fn drv_link_objects_to(
   final_bin : String,
   quiet : Bool,
   obj_sha_memo~ : Map[String, String] = Map::new(),
+  sign_id~ : String = "",
 ) -> Result[Unit, String] {
-  let obj_paths = if drv_links_pionc(qbe_target, rt_lib) && drv_pure_pionc_link(obj_paths, opts) {
+  let obj_paths = if drv_links_pionc(rt_lib) && drv_pure_pionc_link(obj_paths, opts) {
     match drv_cli_link_id_obj(world, qbe_target, apple_tools, sysroot, obj_paths, obj_sha_memo=obj_sha_memo) {
       Err(e) => return Err(e)
       Ok(id_obj) => {
@@ -8297,6 +8435,10 @@ fn drv_link_objects_to(
       "-o",
       final_bin,
     ]
+    if sign_id != "" {
+      ld_argv.push("-final_output")
+      ld_argv.push(sign_id)
+    }
     if drv_link_strip(world) {
       ld_argv.push("-x")
       ld_argv.push("-S")
@@ -8369,8 +8511,12 @@ fn drv_link_objects_to(
       }
     }
     let is_win_msvc = drv_is_windows_msvc_cc(world, qbe_target, driver)
+    drv_push_repro_link_flags(ld_argv, qbe_target, is_win_msvc, drv_is_zig_cc(world, driver))
     if drv_target_is_apple(qbe_target) {
       ld_argv.push("-Wl,-dead_strip")
+      if sign_id != "" {
+        ld_argv.push("-Wl,-final_output," + sign_id)
+      }
       let mut fwi = 0
       while fwi < opts.frameworks.length() {
         ld_argv.push("-framework")

@@ -171,9 +171,9 @@ for s in $SRCS; do
     set -- "$@" "$obj"
     rm -f "$obj"
     if [ "$s" = "main" ] && [ -n "$QBE_ID_DEF" ]; then
-        "$COMPILE_CC" -std=c99 -O2 "$QBE_ID_DEF" -I"$CONFIG_DIR" -I"$QBE_DIR" -c "$QBE_DIR/$s.c" -o "$obj" &
+        "$COMPILE_CC" -std=c99 -O2 -fno-ident "$QBE_ID_DEF" -I"$CONFIG_DIR" -I"$QBE_DIR" -c "$QBE_DIR/$s.c" -o "$obj" &
     else
-        "$COMPILE_CC" -std=c99 -O2 -I"$CONFIG_DIR" -I"$QBE_DIR" -c "$QBE_DIR/$s.c" -o "$obj" &
+        "$COMPILE_CC" -std=c99 -O2 -fno-ident -I"$CONFIG_DIR" -I"$QBE_DIR" -c "$QBE_DIR/$s.c" -o "$obj" &
     fi
     PIDS="$PIDS $!:$s"
     NJOBS=$((NJOBS + 1))
@@ -196,7 +196,8 @@ case "$OS" in
         # QBE's recursive CFG/SSA/GCM passes on large functions need 16 MiB.
         case "$CC" in
             *clang-cl*|*cl.exe|*cl) QBE_IS_CL=1 ;;
-            *)                      QBE_LINK_FLAGS="-Wl,--stack,16777216" ;;
+            *zig*)                  ;;
+            *)                      QBE_LINK_FLAGS="-Wl,--stack,16777216 -Wl,--no-insert-timestamp" ;;
         esac
         ;;
 esac
@@ -208,7 +209,7 @@ if [ "$QBE_IS_CL" -eq 1 ]; then
 fi
 rm -f "$QBE_OUT"
 if [ "$QBE_IS_CL" -eq 1 ]; then
-    "$CC" -O2 "$@" "/Fe:$QBE_OUT" /link /STACK:16777216
+    "$CC" -O2 "$@" "/Fe:$QBE_OUT" /link /Brepro /STACK:16777216
 else
     "$CC" -O2 "$@" $QBE_LINK_FLAGS -o "$QBE_OUT"
 fi

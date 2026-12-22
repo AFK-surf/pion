@@ -283,7 +283,7 @@ cmp "$W/cas_f1/bin/$F1" "$W/cas_f2/bin/$F1" || fail "two cold CAS links of one p
 if [ "$(uname -s)" = "Darwin" ]; then
   for f in "$W/o1/same_name" "$W/cas_f1/bin/$F1"; do
     ID=$(codesign -dv "$f" 2>&1 | sed -n 's/^Identifier=//p')
-    [ "$ID" = "$(basename "$f")" ] || fail "code-signature identifier '$ID' of $f is not its basename"
+    [ "$ID" = "pion.bin.main" ] || fail "unexpected code-signature identifier '$ID' of $f"
   done
 fi
 # A basename near NAME_MAX (240 bytes) links: the staged name is no longer.
