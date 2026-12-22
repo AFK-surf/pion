@@ -330,3 +330,36 @@ test "Matcher reused past the Int range of its VM generation keeps matching" {
     pi = pi + 1
   }
 }
+
+let TOP_WORD_RE : Regex = re("[a-z]+-[0-9]+")
+
+test "top-level Regex global stays pure without mutable-global load" {
+  let matched = is_match(TOP_WORD_RE, "id=abc-42")
+  debug_assert(matched, "TOP_WORD_RE must match abc-42")
+  let found = span_str(find(TOP_WORD_RE, "id=abc-42"))
+  debug_assert(found == "3..9", "TOP_WORD_RE span")
+  let missed = !is_match(TOP_WORD_RE, "123-abc")
+  debug_assert(missed, "TOP_WORD_RE must not match 123-abc")
+}
+
+test "Regex is Send across scope and spawn" (w : World) {
+  let local_re = re("foo[0-9]+")
+  let ok_count = AtomicInt::new(0)
+  scope(w, fn(s : Scope) -> Unit {
+    let mut t = 0
+    while t < 4 {
+      let tag = t.to_string()
+      spawn(s, fn() -> Unit {
+        let top_hit = is_match(TOP_WORD_RE, "k=" + tag + " abc-" + tag)
+        let loc_hit = is_match(local_re, "bar foo" + tag + " baz")
+        let loc_miss = !is_match(local_re, "bar foo baz")
+        if top_hit && loc_hit && loc_miss {
+          let _ = ok_count.fetch_add(1)
+        }
+      })
+      t = t + 1
+    }
+  })
+  let total = ok_count.load()
+  debug_assert(total == 4, "all spawned threads must match both global and local Regex")
+}

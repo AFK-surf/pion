@@ -62,10 +62,10 @@ if [ "${1:-}" = "--group" ]; then
           exit 1
         fi
         if [ "$TPKG" = "std/regex" ]; then
-          # std/regex: 13 tests, three of them linear-time ReDoS guards ((a?){n}a{n}, nested quantifiers, literal prefixes).
+          # std/regex: 15 tests, three of them linear-time ReDoS guards ((a?){n}a{n}, nested quantifiers, literal prefixes).
           REGEX_PASSED=$(printf '%s' "$TEST_OUT" | python3 -c 'import json, sys; d = json.load(sys.stdin); print("%d/%d" % (d["passed"], len(d["tests"])))')
-          if [ "$REGEX_PASSED" != "13/13" ] || ! printf '%s' "$TEST_OUT" | grep -q '"name":"ReDoS: (a?){n}a{n} is linear","ok":true'; then
-            echo "FAIL: std/regex expected 13/13 incl. ReDoS guards, got $REGEX_PASSED" >&2
+          if [ "$REGEX_PASSED" != "15/15" ] || ! printf '%s' "$TEST_OUT" | grep -q '"name":"ReDoS: (a?){n}a{n} is linear","ok":true'; then
+            echo "FAIL: std/regex expected 15/15 incl. ReDoS guards, got $REGEX_PASSED" >&2
             exit 1
           fi
           echo "std/regex: $REGEX_PASSED passed (ReDoS guards included)"
@@ -86,7 +86,7 @@ if [ "${1:-}" = "--group" ]; then
       for DPKG in $STD_DOC; do
         "$PIONC2" doc --json "$ROOT_DIR/$DPKG" | python3 -c 'import json, sys; d = json.load(sys.stdin); print("pionc2 doc --json %s -> valid JSON, %d package(s), %d public item(s)" % (sys.argv[1], len(d["packages"]), sum(len(p["items"]) for p in d["packages"])))' "$DPKG"
       done
-      echo "[SUMMARY] std_tests (std/*, text_stats, regex 13/13 ReDoS, init, doc): OK"
+      echo "[SUMMARY] std_tests (std/*, text_stats, regex 15/15 ReDoS, init, doc): OK"
       ;;
     strict_stub)
       STRICT_OUT="$(PION_STRICT_STUB=1 "$PIONC2" check --json "$ROOT_DIR/examples/pion_station" "$ROOT_DIR/examples/http_kv_service" "$ROOT_DIR/examples/http_event_server" "$ROOT_DIR/examples/http_loopback")"
