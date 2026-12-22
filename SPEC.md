@@ -293,6 +293,9 @@ This spec is the **single source of truth** shared by `runtime/`, `vendor/qbe/`,
      - Artifact modes: `--emit-obj <out.o>`, `--emit-staticlib <out.a>` (archives package + `-fPIC` `c_sources` `.o` via the archiver selected in §6.1 with deterministic archive timestamps — `mtime` zeroed via `ZERO_AR_DATE=1` on Apple `ar`, which preserves input file mode bits and on older Xcode `uid`/`gid`, or `mtime`/`uid`/`gid`/`mode` normalized via `rcsD` on GNU/`llvm-ar`;
        a leading BSD `__.SYMDEF*` index then has every byte outside its referenced NUL-terminated symbol names zeroed, because Apple's cctools `ar`/`ranlib`/`libtool -static` (Xcode 27) pad its name table with uninitialized heap bytes, so identical members always yield a byte-identical archive), `--emit-cdylib <out.so|.dylib>` (`-dynamiclib` on Apple, `-shared -Wl,-Bsymbolic` on Linux/Android ELF so intra-DSO PC-relative references to `DEFAULT`-visibility `pub extern "C"` symbols bind locally while keeping them exported in `.dynsym`;
        `--emit-staticlib` retains `STV_HIDDEN` on internal Pion symbols so hosts linking without `c_fn_ptr` on `DEFAULT` exports can link without `-Wl,-Bsymbolic`), `--emit-asm <out.s>` (skips assembly when no link/object artifact is requested). `pub extern "C" fn` entry points idempotently initialize package and transitive dependency constants on first call.
+     - `--emit-staticlib` names members `pion0.o`, `pion1.o`, … in link input order, independent of CAS keys and host paths.
+     - On Darwin, `--emit-cdylib` defaults to `@rpath/<basename>` for `LC_ID_DYLIB`.
+       Consumers must configure a matching `-rpath` unless the library supplies an alternative install name through `[link]` flags.
      - Entry point & init overrides (`pionc build`): `--entry-symbol <name>` renames the generated `$main` wrapper symbol to `$<name>` (retaining `$pion_world_init`, transitive `init_consts`, user `main`, and `$pion_rc_dec`);
        `--no-main` omits the `$main` wrapper entirely (mutually exclusive with `--entry-symbol`);
        `--init-symbol <name>` exports a stable, idempotent, thread-safe C-callable `void <name>(void)` wrapper in the root package that invokes the package's `init_consts` (and that of every package it transitively imports,
@@ -3535,7 +3538,8 @@ A self-contained, offline quick reference for agents writing Pion, compiled into
   the target defaults to `"."`. `pionc --help` / `-h` / `help` prints full usage to stdout and exits `0`;
   `pionc --version` / `-V` / `version` prints `pionc 0.1.0 (<host_target>, abi <abi_rev>, self-hosted) git_rev=... compiler_id=... qbe_src_id=...` (or `{"version":"0.1.0","target":"...","abi_rev":"...","git_rev":"...","compiler_id":"...","qbe_src_id":"..."}` with `--json`, where `abi_rev` comes from `pion_compiler_abi_rev()`).
   `git_rev` defaults to the empty string so unrelated commits leave the compiler image and its `host_fp` cache entries unchanged.
-  Release packaging may set `PION_EMBED_GIT_REV=1` when building the CLI runtime to embed a clean checkout's full lowercase Git HEAD (40 or 64 hexadecimal digits).
+  `.github/workflows/release.yml` passes `PION_EMBED_GIT_REV=1` to `scripts/build-release.sh` to embed a clean checkout's full lowercase Git HEAD (40 or 64 hexadecimal digits).
+  For a manual release, run `PION_EMBED_GIT_REV=1 sh scripts/build-release.sh`.
   Dirty or non-Git builds still report an empty string, and the revision never enters the semantic compiler id.
   `compiler_id` and `qbe_src_id` are the semantic compiler and resolved QBE source identities below.
   Unavailable fields are empty strings.
@@ -4082,6 +4086,7 @@ Both commands consume exactly one path and accept `--` before it, including a pa
 The replay invocation runs `pionc build` in the package directory without a positional argument (`build` does not consume this terminator).
 By default native and Wasm artifacts publish package origins (including the sanitized origin URL, revision and subdirectory when available) and all `-D` keys and values.
 Disable embedding with `--no-provenance`, `PION_NO_PROVENANCE=1` or `provenance = false` in the root manifest's `[build]` table.
+`--no-provenance` applies only to the current invocation and does not set `PION_NO_PROVENANCE=1` in the child process launched by `pionc run`.
 Scope the environment switch to individual compiler bootstrap, fixed-point and release seed invocations so older seeds can ignore it and user builds retain their defaults.
 
 #### Canonical encoding
@@ -4128,7 +4133,8 @@ For `tree_sha256`, hash the concatenated frames of package-relative slash-separa
 Include files declared in `c_sources` or `rc_sources` in any production link table (including inactive targets) by package-relative path, excluding absolute and out-of-package paths.
 If either list is nonempty in any production table, also include package-local `*.h`, `*.hpp`, `*.hh`, `*.hxx` and `*.inc` files.
 Skip `target/`, `.git/` and `pion.lock`, without traversing directory symlinks or consulting system include directories.
-For a file symlink within the package, use the link's relative path and its target bytes.
+If a file symlink resolves into an excluded directory inside the package (such as `target/` or `.git/`), fail with `excluded provenance input`.
+For any other file symlink within the package, use the link's relative path and its target bytes.
 For a file symlink resolving to an existing regular file outside the package, use the key `external-link\0<rel>` and a zero-length value at that relative path's position.
 The tree walk never reads external target bytes or records the target path, even for a linked `pion.toml`.
 Such a manifest contributes no link input declarations to the walk.

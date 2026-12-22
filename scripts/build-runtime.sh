@@ -42,6 +42,7 @@ set -eu
 # cctools can leave uninitialized bytes after the last referenced symbol
 # even with ZERO_AR_DATE. Share one pass over the finished, private archives
 # with build-prof-rt.sh, before either builder publishes its outputs.
+# Keep in sync with drv_ar_zero_symdef_slack in compiler/src/cli/native_link.pion.
 zero_symdef_padding() {
   python3 - "$@" <<'PY'
 import sys
@@ -51,6 +52,8 @@ for path in sys.argv[1:]:
         continue
     with open(path, "r+b") as f:
         header = f.read(68)
+        if header[:8] != b"!<arch>\n":
+            sys.exit(f"invalid archive magic in {path}")
         name = header[8:24].rstrip()
         if name == b"/":  # GNU index
             continue

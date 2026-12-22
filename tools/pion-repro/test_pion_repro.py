@@ -324,10 +324,12 @@ class Replay(unittest.TestCase):
             return run([str(self.pionc)] + argv[argv.index(IMAGE) + 1:], cwd, env, capture)
 
         # A manifest with a valid image still defaults to the host compiler.
-        self.invoke("verified_l2", *self.local, binary=True)
+        report = self.invoke("verified_l2", *self.local, binary=True)
+        self.assertEqual(report["warnings"], ["manifest declares link.env_image but --env-image was not provided"])
         with patch.dict(os.environ, client), patch.object(repro, "run", docker):
             self.assertTrue(client.keys().isdisjoint(repro.environment(self.base)))
-            self.invoke("verified_l1", *self.local, "--mode", "l1", "--env-image", IMAGE)
+            report = self.invoke("verified_l1", *self.local, "--mode", "l1", "--env-image", IMAGE)
+            self.assertEqual(report["warnings"], [])
 
     def test_git_offline_transport(self):
         # Exercise a real checkout. Replace only the network hop inside this test.

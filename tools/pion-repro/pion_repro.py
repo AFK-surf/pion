@@ -396,6 +396,8 @@ def verify(args, work, report):
     for key in ("id", "qbe_src_id", "git_rev"):
         if m["compiler"].get(key) is None:
             report["warnings"].append("missing compiler." + key)
+    if m["link"]["env_image"] and args.env_image is None:
+        report["warnings"].append("manifest declares link.env_image but --env-image was not provided")
     l2 = args.mode != "l1"
     require(not l2 or expected is not None, "--expected-sha256 for manifest L2 (or select --mode l1)")
     if not l2 and "layer1_sha256" not in m:
