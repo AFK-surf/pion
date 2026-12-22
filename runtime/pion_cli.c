@@ -6330,6 +6330,137 @@ static void *pion_cli_embed_code(int64_t code) {
     return b;
 }
 
+#if defined(__APPLE__)
+static int pion_cli_embed_errno_code(int err) {
+    if (err == ENOENT) return -1;
+    if (err == ELOOP || err == ENOTDIR) return -3;
+    return -2;
+}
+
+/* On macOS, XNU's vnode path cache can drift to an external alias during
+ * concurrent access to, or creation/removal of, sibling hardlinks, causing
+ * F_GETPATH to return a sibling link outside `root` or fail. Re-open strictly
+ * from `root` via openat(..., O_NOFOLLOW) and re-check the parent directory's
+ * F_GETPATH after opening the leaf so symlinks and ancestor swaps stay
+ * rejected. Returns 0 on success, or a negative embed_read error code. */
+static int pion_cli_embed_reopen_hardlink_apple(const char *path,
+                                                const char *root,
+                                                size_t rl,
+                                                int *fd_out,
+                                                struct stat *st_out,
+                                                char *real_out,
+                                                size_t real_cap) {
+#ifdef O_SEARCH
+    const int dir_flags = O_SEARCH | O_DIRECTORY | O_CLOEXEC;
+#else
+    const int dir_flags = O_RDONLY | O_DIRECTORY | O_CLOEXEC;
+#endif
+    char root_norm[4096];
+    if (rl == 0 || rl >= sizeof(root_norm)) return -3;
+    memcpy(root_norm, root, rl);
+    root_norm[rl] = '\0';
+
+    char cand[4096];
+    if (!realpath(path, cand)) return pion_cli_embed_errno_code(errno);
+    if (strncmp(cand, root_norm, rl) != 0) return -3;
+    int root_is_slash = (rl == 1 && root_norm[0] == '/');
+    if (!root_is_slash && cand[rl] != '/') return -3;
+    const char *rel = root_is_slash ? (cand + 1) : (cand + rl + 1);
+    if (!*rel) return -3;
+
+    int dir_fd;
+    do {
+        dir_fd = open(root_norm, dir_flags);
+    } while (dir_fd < 0 && errno == EINTR);
+    if (dir_fd < 0) return pion_cli_embed_errno_code(errno);
+
+    char dir_real[4096];
+    if (fcntl(dir_fd, F_GETPATH, dir_real) == -1) {
+        close(dir_fd);
+        return -3;
+    }
+    size_t drl = strlen(dir_real);
+    while (drl > 1 && dir_real[drl - 1] == '/') drl--;
+    dir_real[drl] = '\0';
+    if (strcmp(dir_real, root_norm) != 0) {
+        close(dir_fd);
+        return -3;
+    }
+
+    char comp[4096];
+    const char *p = rel;
+    for (;;) {
+        const char *slash = strchr(p, '/');
+        size_t len = slash ? (size_t)(slash - p) : strlen(p);
+        if (len == 0 || len >= sizeof(comp) ||
+            (len == 1 && p[0] == '.') ||
+            (len == 2 && p[0] == '.' && p[1] == '.')) {
+            close(dir_fd);
+            return -3;
+        }
+        memcpy(comp, p, len);
+        comp[len] = '\0';
+        if (slash) {
+            int next_fd;
+            do {
+                next_fd = openat(dir_fd, comp, dir_flags | O_NOFOLLOW);
+            } while (next_fd < 0 && errno == EINTR);
+            if (next_fd < 0) {
+                int err = errno;
+                close(dir_fd);
+                return pion_cli_embed_errno_code(err);
+            }
+            close(dir_fd);
+            dir_fd = next_fd;
+            p = slash + 1;
+            continue;
+        }
+        int fd2;
+        do {
+            fd2 = openat(dir_fd, comp, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK | O_NOCTTY);
+        } while (fd2 < 0 && errno == EINTR);
+        if (fd2 < 0) {
+            int err = errno;
+            close(dir_fd);
+            return pion_cli_embed_errno_code(err);
+        }
+        if (fcntl(dir_fd, F_GETPATH, dir_real) == -1) {
+            close(fd2);
+            close(dir_fd);
+            return -3;
+        }
+        close(dir_fd);
+        drl = strlen(dir_real);
+        while (drl > 1 && dir_real[drl - 1] == '/') drl--;
+        dir_real[drl] = '\0';
+        size_t parent_len = (size_t)(p - cand);
+        if (parent_len > 1 && cand[parent_len - 1] == '/') parent_len--;
+        if (drl != parent_len || memcmp(dir_real, cand, parent_len) != 0) {
+            close(fd2);
+            return -3;
+        }
+        struct stat st_new;
+        if (fstat(fd2, &st_new) != 0 || !S_ISREG(st_new.st_mode) || st_new.st_size < 0) {
+            close(fd2);
+            return -2;
+        }
+        int need_sep = !(drl == 1 && dir_real[0] == '/');
+        if (drl + (size_t)need_sep + len >= real_cap) {
+            close(fd2);
+            return -5;
+        }
+        memcpy(real_out, dir_real, drl);
+        size_t pos = drl;
+        if (need_sep) real_out[pos++] = '/';
+        memcpy(real_out + pos, comp, len);
+        real_out[pos + len] = '\0';
+        *fd_out = fd2;
+        *st_out = st_new;
+        return 0;
+    }
+}
+#endif /* __APPLE__ */
+
 static void *pion_cli_embed_read_impl(const char *path, const char *root, int64_t cap,
                                       int with_fp, int64_t racy_ms) {
     if (!path || !*path || !root || !*root || cap < 0) return pion_cli_embed_code(-2);
@@ -6350,10 +6481,7 @@ static void *pion_cli_embed_read_impl(const char *path, const char *root, int64_
     /* The opened object's own path, not the name that was opened. */
     char real[4096];
 #if defined(__APPLE__)
-    if (fcntl(fd, F_GETPATH, real) == -1) {
-        close(fd);
-        return pion_cli_embed_code(-5);
-    }
+    if (fcntl(fd, F_GETPATH, real) == -1) real[0] = '\0';
 #elif defined(__linux__)
     {
         char link[64];
@@ -6374,8 +6502,27 @@ static void *pion_cli_embed_read_impl(const char *path, const char *root, int64_
     int inside = strncmp(real, root, rl) == 0 &&
                  (real[rl] == '\0' || real[rl] == '/' || (rl == 1 && root[0] == '/'));
     if (!inside) {
+#if defined(__APPLE__)
+        {
+            int fd2 = -1;
+            struct stat st_new;
+            int rc = pion_cli_embed_reopen_hardlink_apple(path, root, rl, &fd2, &st_new, real, sizeof(real));
+            if (rc != 0) {
+                close(fd);
+                return pion_cli_embed_code(rc);
+            }
+            close(fd);
+            fd = fd2;
+            st = st_new;
+            if (with_fp) {
+                ok1 = pion_cli_format_stat_fp_struct(&st, racy_ms, fp1, sizeof(fp1));
+            }
+            inside = 1;
+        }
+#else
         close(fd);
         return pion_cli_embed_code(-3);
+#endif
     }
     if ((uint64_t)st.st_size > (uint64_t)cap) {
         close(fd);

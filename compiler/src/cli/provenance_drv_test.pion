@@ -948,3 +948,132 @@ test "provenance hstat cache skips writes when index lock or index.tsv is unavai
   prov_drv_test_restore_env("PION_TEST_STAT_RACY_MS", saved_racy)
   drv_rm_rf(w, d)
 }
+
+///|
+fn prov_drv_test_ln(w : World, src : String, dst : String) -> Unit {
+  let _ = fs_remove(w, dst)
+  match drv_test_exec(["ln", src, dst], drv_test_env_default(), true) {
+    (0, Ok(_)) => ()
+    (_, res) =>
+    match res {
+      Err(e) => panic("ln failed for " + src + " -> " + dst + ": " + e)
+      Ok(_) => panic("ln failed for " + src + " -> " + dst)
+    }
+  }
+}
+
+///|
+test "drv_embed_read_opened and provenance allow cross-package hardlinks but reject external symlinks" (w : World) {
+  if c_cli_is_windows() != 0 { return }
+  let d = drv_canon_dir(w, cas_batch_test_dir(w))
+  let pkg_other = d + "/pkg_other"
+  let pkg_a = d + "/pkg_a"
+  let pkg_copy = d + "/pkg_copy"
+  let cas_a = d + "/cas_a"
+  let cas_copy = d + "/cas_copy"
+  let saved_racy = env_get(w, "PION_TEST_STAT_RACY_MS")
+  drv_setenv("PION_TEST_STAT_RACY_MS", "0")
+
+  let content = "pub fn shared() -> Int { 77 }\n"
+  let sub_content = "pub fn sub_shared() -> Int { 88 }\n"
+  let toml = "[package]\nname = \"sharedpkg\"\nversion = \"0.1.0\"\n"
+  prov_drv_test_must_write(w, pkg_other + "/pion.toml", toml)
+  prov_drv_test_must_write(w, pkg_other + "/shared.pion", content)
+  prov_drv_test_must_write(w, pkg_other + "/sub/nested.pion", sub_content)
+  prov_drv_test_must_write(w, pkg_a + "/pion.toml", toml)
+  prov_drv_test_ln(w, pkg_other + "/shared.pion", pkg_a + "/shared.pion")
+  let _ = fs_mkdir_p(w, pkg_a + "/sub")
+  prov_drv_test_ln(w, pkg_other + "/sub/nested.pion", pkg_a + "/sub/nested.pion")
+
+  prov_drv_test_must_write(w, pkg_copy + "/pion.toml", toml)
+  prov_drv_test_must_write(w, pkg_copy + "/shared.pion", content)
+  prov_drv_test_must_write(w, pkg_copy + "/sub/nested.pion", sub_content)
+
+  // Read pkg_other first alongside pkg_a (on macOS, XNU's vnode path cache can
+  // drift to external aliases under concurrent sibling access/link/unlink; see
+  // runtime/test_rt.c for the pthread stress regression).
+  match drv_prov_read_source(w, pkg_other, pkg_other + "/shared.pion") {
+    Ok(Some(got)) => assert_eq(got, content)
+    Ok(None) => panic("prime pkg_other/shared.pion: unexpected external link")
+    Err(e) => panic("prime pkg_other/shared.pion failed: " + e)
+  }
+  match drv_prov_read_source(w, pkg_other, pkg_other + "/sub/nested.pion") {
+    Ok(Some(got)) => assert_eq(got, sub_content)
+    Ok(None) => panic("prime pkg_other/sub/nested.pion: unexpected external link")
+    Err(e) => panic("prime pkg_other/sub/nested.pion failed: " + e)
+  }
+
+  // 1. Direct read of hardlinks in pkg_a.
+  match drv_prov_read_source(w, pkg_a, pkg_a + "/shared.pion") {
+    Ok(Some(got)) => assert_eq(got, content)
+    Ok(None) => panic("pkg_a/shared.pion: unexpected external link")
+    Err(e) => panic("pkg_a/shared.pion failed: " + e)
+  }
+  match drv_prov_read_source(w, pkg_a, pkg_a + "/sub/nested.pion") {
+    Ok(Some(got)) => assert_eq(got, sub_content)
+    Ok(None) => panic("pkg_a/sub/nested.pion: unexpected external link")
+    Err(e) => panic("pkg_a/sub/nested.pion failed: " + e)
+  }
+
+  // 2. Read with fingerprint must succeed and report pkg_a's path.
+  let fp_out : Array[String] = []
+  match drv_prov_read_source(w, pkg_a, pkg_a + "/shared.pion", fp_out=Some(fp_out)) {
+    Ok(Some(got)) => assert_eq(got, content)
+    Ok(None) => panic("pkg_a/shared.pion with_fp: unexpected external link")
+    Err(e) => panic("pkg_a/shared.pion with_fp failed: " + e)
+  }
+  assert_eq(fp_out.length(), 2)
+  assert_true(drv_starts_with(fp_out[0], "s:"), "expected stable fp, got: " + fp_out[0])
+  assert_eq(fp_out[1], pkg_a + "/shared.pion")
+
+  let fp_sub : Array[String] = []
+  match drv_prov_read_source(w, pkg_a, pkg_a + "/sub/nested.pion", fp_out=Some(fp_sub)) {
+    Ok(Some(got)) => assert_eq(got, sub_content)
+    Ok(None) => panic("pkg_a/sub/nested.pion with_fp: unexpected external link")
+    Err(e) => panic("pkg_a/sub/nested.pion with_fp failed: " + e)
+  }
+  assert_eq(fp_sub.length(), 2)
+  assert_true(drv_starts_with(fp_sub[0], "s:"), "expected stable sub fp, got: " + fp_sub[0])
+  assert_eq(fp_sub[1], pkg_a + "/sub/nested.pion")
+
+  // 3. Cold and warm drv_prov_tree_sha256 must match non-hardlinked copy.
+  let want = prov_drv_test_must_tree(w, pkg_copy, cas_copy, "copy cold")
+  let got_cold = prov_drv_test_must_tree(w, pkg_a, "", "hardlink cold")
+  let got_miss = prov_drv_test_must_tree(w, pkg_a, cas_a, "hardlink first cached")
+  let got_warm = prov_drv_test_must_tree(w, pkg_a, cas_a, "hardlink warm cached")
+  assert_eq(got_cold, want)
+  assert_eq(got_miss, want)
+  assert_eq(got_warm, want)
+
+  // 4. Symlink inside pkg_a pointing to external hardlinked file (nlink == 2) MUST be rejected.
+  //    Swapping it over an in-package file right before open() exercises pion_cli_embed_read
+  //    directly and verifies it returns -3 (reported as E_EMBED_ESCAPE).
+  if !fs_symlink(w, pkg_other + "/shared.pion", pkg_a + "/escape_link.pion") {
+    panic("cannot create escape symlink")
+  }
+  match drv_prov_read_source(w, pkg_a, pkg_a + "/escape_link.pion") {
+    Ok(None) => ()
+    Ok(Some(_)) => panic("escape_link.pion must not be read as in-package source")
+    Err(e) => panic("escape_link.pion expected Ok(None), got Err(" + e + ")")
+  }
+  let swap_target = pkg_a + "/swap_target.pion"
+  prov_drv_test_must_write(w, swap_target, "placeholder\n")
+  let saved_swap = env_get(w, "PION_TEST_EMBED_SWAP")
+  drv_setenv("PION_TEST_EMBED_SWAP", pkg_a + "/escape_link.pion=>" + swap_target)
+  let emb_env = drv_embed_env(pkg_a, pkg_a, None, Map([]), false)
+  let emb_out = embed_resolved_empty()
+  let sp = span_new(pkg_a + "/shared.pion", 1, 1)
+  let emb_req = EmbedReq::{ kind: EMBED_KIND_STR, arg: "swap_target.pion", span: sp, at: sp }
+  let emb_res = drv_embed_read_file(w, emb_env, pkg_a, emb_req, emb_out)
+  prov_drv_test_restore_env("PION_TEST_EMBED_SWAP", saved_swap)
+  assert_true(emb_res is None, "swapped symlink to external hardlink must be rejected")
+  assert_eq(emb_out.diags.length(), 1)
+  assert_eq(emb_out.diags[0].code, "E_EMBED_ESCAPE")
+  assert_true(
+    emb_out.diags[0].message.contains("the file opened at"),
+    "expected opened-object escape diagnostic, got: " + emb_out.diags[0].message,
+  )
+
+  prov_drv_test_restore_env("PION_TEST_STAT_RACY_MS", saved_racy)
+  drv_rm_rf(w, d)
+}
