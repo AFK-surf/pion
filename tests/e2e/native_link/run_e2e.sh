@@ -396,4 +396,208 @@ search_paths = ["vendor"]'
 fi
 
 
+# Cross-worktree cstub cache reuse (v5 manifest, 2 positive + 4 negative cases)
+# Tests distinct checkout roots AND distinct runtime include dirs (`__pion_rt_0__`).
+CW_RT_SRC="${PION_RT_LIB:-}"
+[ -n "$CW_RT_SRC" ] && [ -f "$CW_RT_SRC" ] || CW_RT_SRC="$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)/out/libpionrt.a"
+CW_RT_HDR="$(dirname -- "$CW_RT_SRC")/pion_rt.h"
+if [ ! -f "$CW_RT_HDR" ]; then
+  CW_RT_HDR="$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)/runtime/pion_rt.h"
+fi
+if [ -f "$CW_RT_SRC" ] && [ -f "$CW_RT_HDR" ]; then
+  CW_ROOT="$TMP_DIR/cw"
+  CW_CAS="$CW_ROOT/cas"
+  CW_WT1="$CW_ROOT/wt_alpha"
+  CW_WT2="$CW_ROOT/wt_beta"
+  CW_RT1="$CW_ROOT/rt_alpha"
+  CW_RT2="$CW_ROOT/rt_beta"
+  CW_OUT="$CW_ROOT/outside"
+  mkdir -p "$CW_CAS" "$CW_WT1" "$CW_WT2" "$CW_RT1" "$CW_RT2" "$CW_OUT"
+  cp "$CW_RT_SRC" "$CW_RT1/libpionrt.a"
+  cp "$CW_RT_HDR" "$CW_RT1/pion_rt.h"
+  cp "$CW_RT_SRC" "$CW_RT2/libpionrt.a"
+  cp "$CW_RT_HDR" "$CW_RT2/pion_rt.h"
+
+  # Build clean template workspace with inc1 (empty) + inc2 (shadow target)
+  CW_TMPL="$CW_ROOT/tmpl"
+  mkdir -p "$CW_TMPL/lib/src" "$CW_TMPL/lib/csrc" "$CW_TMPL/lib/inc1" "$CW_TMPL/lib/inc2" "$CW_TMPL/app/src"
+  cat > "$CW_TMPL/lib/inc2/shadow_hdr.h" <<'EOF'
+#define CW_SHADOW_MAGIC 40
+EOF
+  cat > "$CW_TMPL/lib/csrc/local.h" <<'EOF'
+#define CW_LOCAL_ADD 2
+EOF
+  cat > "$CW_TMPL/lib/csrc/stub.c" <<'EOF'
+#include <stdint.h>
+#include "pion_rt.h"
+#include "local.h"
+#include "shadow_hdr.h"
+int64_t cw_val(void) {
+    void *s = pion_str_from_cstr("ok", 2);
+    int64_t n = pion_str_len(s);
+    pion_rc_dec(s);
+    return (int64_t)CW_SHADOW_MAGIC + (int64_t)CW_LOCAL_ADD + n;
+}
+EOF
+  cat > "$CW_TMPL/lib/pion.toml" <<'EOF'
+[package]
+name = "cw_lib"
+version = "0.1.0"
+
+[link]
+c_sources = ["csrc/stub.c"]
+cc_flags = ["-O2", "-Icsrc", "-Iinc1", "-Iinc2"]
+EOF
+  cat > "$CW_TMPL/lib/src/lib.pion" <<'EOF'
+extern "C" fn cw_val() -> Int64 = "cw_val"
+pub fn get_cw() -> Int64 { cw_val() }
+EOF
+  cat > "$CW_TMPL/lib/lib_test.pion" <<'EOF'
+test "cw_lib test" {
+  debug_assert(get_cw() == 44L, "cw_val")
+}
+EOF
+  cat > "$CW_TMPL/app/pion.toml" <<'EOF'
+[package]
+name = "cw_app"
+version = "0.1.0"
+
+[dependencies]
+cw_lib = { path = "../lib" }
+EOF
+  cat > "$CW_TMPL/app/src/main.pion" <<'EOF'
+import "cw_lib"
+pub fn main(world : World) -> Int {
+  io_println(world, "cw=" + cw_lib::get_cw().to_string())
+  0
+}
+EOF
+  cat > "$CW_TMPL/app/main_test.pion" <<'EOF'
+test "cw_app test" {
+  debug_assert(cw_lib::get_cw() == 44L, "cw_app")
+}
+EOF
+  cp -R "$CW_TMPL/." "$CW_WT1/"
+  cp -R "$CW_TMPL/." "$CW_WT2/"
+
+  # P1: wt1 cold run warms CAS with v5 scope:reloc manifest; delete wt1 & rt1;
+  #     wt2 (different checkout path AND different PION_RT_LIB dir) MUST HIT!
+  CW_O1=$(PION_CACHE_DIR="$CW_CAS" PION_RT_LIB="$CW_RT1/libpionrt.a" PION_CAS_TRACE=1 "$PIONC" run "$CW_WT1/app" 2>"$CW_ROOT/p1_wt1.trace")
+  [ "$CW_O1" = "cw=44" ] || { echo "FAIL: cw P1 wt1 output: $CW_O1" >&2; exit 1; }
+  grep -q '\[cas\] cstub=.*stub\.c MISS' "$CW_ROOT/p1_wt1.trace"
+  CW_DEPS=$(find "$CW_CAS/obj" -maxdepth 1 -name 'cstub_dep_*.deps' | head -n 1)
+  [ -n "$CW_DEPS" ] || { echo "FAIL: cw P1 missing v5 .deps manifest" >&2; exit 1; }
+  python3 - "$CW_DEPS" "$CW_WT1" "$CW_RT1" <<'PYEOF'
+import sys
+p, wt1, rt1 = sys.argv[1:4]
+lines = open(p, encoding="utf-8").read().splitlines()
+assert lines[0] == "v5", lines[:4]
+assert lines[1] == "scope:reloc", lines[:4]
+assert any(l == "./csrc/local.h" for l in lines), lines
+assert any(l == "./inc2/shadow_hdr.h" for l in lines), lines
+assert any(l == "__pion_rt_0__/pion_rt.h" for l in lines), lines
+assert not any(wt1 in l or rt1 in l for l in lines), f"wt1/rt1 leaked into v5 manifest: {lines}"
+PYEOF
+  rm -rf "$CW_WT1" "$CW_RT1"
+  CW_O2=$(PION_CACHE_DIR="$CW_CAS" PION_RT_LIB="$CW_RT2/libpionrt.a" PION_CAS_TRACE=1 "$PIONC" run "$CW_WT2/app" 2>"$CW_ROOT/p1_wt2.trace")
+  [ "$CW_O2" = "cw=44" ] || { echo "FAIL: cw P1 wt2 output: $CW_O2" >&2; exit 1; }
+  grep -q '\[cas\] cstub=.*stub\.c HIT' "$CW_ROOT/p1_wt2.trace" || { echo "FAIL: cw P1 wt2 expected HIT" >&2; cat "$CW_ROOT/p1_wt2.trace" >&2; exit 1; }
+  if grep -q '\[cas\] cstub=.*MISS' "$CW_ROOT/p1_wt2.trace"; then
+    echo "FAIL: cw P1 wt2 unexpected MISS" >&2; cat "$CW_ROOT/p1_wt2.trace" >&2; exit 1
+  fi
+
+  # P2: pionc test --deps --json from a third worktree + third rt dir reuses cstub HIT
+  CW_WT3="$CW_ROOT/wt_gamma"
+  CW_RT3="$CW_ROOT/rt_gamma"
+  mkdir -p "$CW_WT3" "$CW_RT3"
+  cp -R "$CW_TMPL/." "$CW_WT3/"
+  cp "$CW_RT_SRC" "$CW_RT3/libpionrt.a"
+  cp "$CW_RT_HDR" "$CW_RT3/pion_rt.h"
+  CW_TOUT=$(PION_CACHE_DIR="$CW_CAS" PION_RT_LIB="$CW_RT3/libpionrt.a" PION_CAS_TRACE=1 "$PIONC" test --deps --json "$CW_WT3/app" 2>"$CW_ROOT/p2_wt3.trace")
+  printf '%s' "$CW_TOUT" | grep -q '"ok":true' || { echo "FAIL: cw P2 test failed: $CW_TOUT" >&2; exit 1; }
+  printf '%s' "$CW_TOUT" | grep -q '"passed":2' || { echo "FAIL: cw P2 passed!=2: $CW_TOUT" >&2; exit 1; }
+  grep -q '\[cas\] cstub=.*stub\.c HIT' "$CW_ROOT/p2_wt3.trace" || { echo "FAIL: cw P2 expected cstub HIT" >&2; cat "$CW_ROOT/p2_wt3.trace" >&2; exit 1; }
+  if grep -q '\[cas\] cstub=.*MISS' "$CW_ROOT/p2_wt3.trace"; then
+    echo "FAIL: cw P2 unexpected MISS" >&2; cat "$CW_ROOT/p2_wt3.trace" >&2; exit 1
+  fi
+
+  # N1: Shadow header added in wt2's higher-priority inc1/ invalidates cross-worktree hit
+  #     Use a copy of CW_CAS so N1/N3 do not overwrite P1's scope:reloc manifest used by N4.
+  CW_CAS_N1="$CW_ROOT/cas_n1"
+  cp -R "$CW_CAS" "$CW_CAS_N1"
+  CW_WT_N1="$CW_ROOT/wt_n1"
+  cp -R "$CW_TMPL/." "$CW_WT_N1/"
+  cat > "$CW_WT_N1/lib/inc1/shadow_hdr.h" <<'EOF'
+#define CW_SHADOW_MAGIC 88
+EOF
+  CW_ON1=$(PION_CACHE_DIR="$CW_CAS_N1" PION_RT_LIB="$CW_RT2/libpionrt.a" PION_CAS_TRACE=1 "$PIONC" run "$CW_WT_N1/app" 2>"$CW_ROOT/n1.trace")
+  [ "$CW_ON1" = "cw=92" ] || { echo "FAIL: cw N1 shadow output: $CW_ON1" >&2; exit 1; }
+  grep -q '\[cas\] cstub=.*SHADOW by=.*wt_n1.*inc1/shadow_hdr\.h' "$CW_ROOT/n1.trace" || { echo "FAIL: cw N1 expected SHADOW" >&2; cat "$CW_ROOT/n1.trace" >&2; exit 1; }
+  grep -q '\[cas\] cstub=.*stub\.c MISS' "$CW_ROOT/n1.trace"
+
+  # N2: Debug (-g) build stays non-relocatable across worktrees
+  CW_CAS_G="$CW_ROOT/cas_g"
+  CW_WT_G1="$CW_ROOT/wt_g1"
+  CW_WT_G2="$CW_ROOT/wt_g2"
+  mkdir -p "$CW_CAS_G" "$CW_WT_G1" "$CW_WT_G2"
+  cp -R "$CW_TMPL/." "$CW_WT_G1/"
+  cp -R "$CW_TMPL/." "$CW_WT_G2/"
+  for D in "$CW_WT_G1" "$CW_WT_G2"; do
+    python3 -c 'import sys; p=sys.argv[1]; s=open(p).read(); assert "\"-O2\"," in s; open(p,"w").write(s.replace("\"-O2\",", "\"-O2\", \"-g\","))' "$D/lib/pion.toml"
+  done
+  PION_CACHE_DIR="$CW_CAS_G" PION_RT_LIB="$CW_RT2/libpionrt.a" PION_CAS_TRACE=1 "$PIONC" run "$CW_WT_G1/app" >/dev/null 2>"$CW_ROOT/n2_g1.trace" || { echo "FAIL: cw N2 wt_g1 run failed" >&2; cat "$CW_ROOT/n2_g1.trace" >&2; exit 1; }
+  PION_CACHE_DIR="$CW_CAS_G" PION_RT_LIB="$CW_RT2/libpionrt.a" PION_CAS_TRACE=1 "$PIONC" run "$CW_WT_G2/app" >/dev/null 2>"$CW_ROOT/n2_g2.trace" || { echo "FAIL: cw N2 wt_g2 run failed" >&2; cat "$CW_ROOT/n2_g2.trace" >&2; exit 1; }
+  grep -q '\[cas\] cstub=.*stub\.c MISS' "$CW_ROOT/n2_g1.trace"
+  grep -q '\[cas\] cstub=.*stub\.c MISS' "$CW_ROOT/n2_g2.trace" || { echo "FAIL: cw N2 -g build must MISS across worktrees" >&2; cat "$CW_ROOT/n2_g2.trace" >&2; exit 1; }
+
+  # N3: Symlink escaping map_root (even with identical bytes) MUST MISS on expand
+  #     AND when compiled in wt_n3 MUST publish scope:<abs_src>, not scope:reloc
+  CW_CAS_N3="$CW_ROOT/cas_n3"
+  cp -R "$CW_CAS" "$CW_CAS_N3"
+  cp "$CW_TMPL/lib/csrc/local.h" "$CW_OUT/local.h"
+  CW_WT_N3="$CW_ROOT/wt_n3"
+  cp -R "$CW_TMPL/." "$CW_WT_N3/"
+  ln -sfn "$CW_OUT/local.h" "$CW_WT_N3/lib/csrc/local.h"
+  CW_ON3=$(PION_CACHE_DIR="$CW_CAS_N3" PION_RT_LIB="$CW_RT2/libpionrt.a" PION_CAS_TRACE=1 "$PIONC" run "$CW_WT_N3/app" 2>"$CW_ROOT/n3.trace")
+  [ "$CW_ON3" = "cw=44" ] || { echo "FAIL: cw N3 output: $CW_ON3" >&2; exit 1; }
+  grep -q '\[cas\] cstub=.*stub\.c MISS' "$CW_ROOT/n3.trace" || { echo "FAIL: cw N3 symlink escape must MISS" >&2; cat "$CW_ROOT/n3.trace" >&2; exit 1; }
+  CW_CAS_S="$CW_ROOT/cas_sym"
+  mkdir -p "$CW_CAS_S"
+  PION_CACHE_DIR="$CW_CAS_S" PION_RT_LIB="$CW_RT2/libpionrt.a" "$PIONC" run "$CW_WT_N3/app" >/dev/null
+  CW_S_DEPS=$(find "$CW_CAS_S/obj" -maxdepth 1 -name 'cstub_dep_*.deps' | head -n 1)
+  python3 - "$CW_S_DEPS" "$CW_WT_N3/lib/csrc/stub.c" <<'PYEOF'
+import sys
+lines = open(sys.argv[1], encoding="utf-8").read().splitlines()
+assert lines[0] == "v5", lines[:3]
+assert lines[1] == "scope:" + sys.argv[2], f"expected non-reloc scope for escaping symlink, got {lines[1]}"
+PYEOF
+
+  # N4: Tampered v5 manifests (re-signed sha256) with POSIX `..`, Windows `\..\`,
+  #     or out-of-bounds `__pion_rt_99__` MUST fail closed and MISS
+  for CASE in dotdot_posix dotdot_win bad_rt_idx; do
+    CW_CAS_T="$CW_ROOT/cas_t_$CASE"
+    cp -R "$CW_CAS" "$CW_CAS_T"
+    T_DEPS=$(find "$CW_CAS_T/obj" -maxdepth 1 -name 'cstub_dep_*.deps' | head -n 1)
+    python3 - "$T_DEPS" "$CASE" <<'PYEOF'
+import hashlib, sys
+p, case = sys.argv[1:3]
+lines = open(p, encoding="utf-8").read().splitlines()
+assert lines[0] == "v5" and lines[1] == "scope:reloc" and lines[-1].startswith("sha256:"), (case, lines[:4], lines[-2:])
+body_lines = lines[:-1]
+if case == "dotdot_posix":
+    body_lines = ["./csrc/../csrc/local.h" if l == "./csrc/local.h" else l for l in body_lines]
+elif case == "dotdot_win":
+    body_lines = [r".\csrc\..\csrc\local.h" if l == "./csrc/local.h" else l for l in body_lines]
+else:
+    body_lines = ["__pion_rt_99__/pion_rt.h" if l == "__pion_rt_0__/pion_rt.h" else l for l in body_lines]
+body = "\n".join(body_lines) + "\n"
+h = hashlib.sha256(body.encode("utf-8")).hexdigest()
+open(p, "w", encoding="utf-8").write(body + "sha256:" + h + "\n")
+PYEOF
+    PION_CACHE_DIR="$CW_CAS_T" PION_RT_LIB="$CW_RT2/libpionrt.a" PION_CAS_TRACE=1 "$PIONC" run "$CW_WT2/app" >/dev/null 2>"$CW_ROOT/n4_$CASE.trace"
+    grep -q '\[cas\] cstub=.*stub\.c MISS' "$CW_ROOT/n4_$CASE.trace" || { echo "FAIL: cw N4 ($CASE) must MISS" >&2; cat "$CW_ROOT/n4_$CASE.trace" >&2; exit 1; }
+  done
+  echo "native_link cross-worktree cstub v5 E2E (2 pos + 4 neg): OK"
+fi
+
 echo "native_link multi-pkg workspace E2E: OK"

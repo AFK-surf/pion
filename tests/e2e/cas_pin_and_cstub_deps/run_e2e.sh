@@ -944,7 +944,7 @@ p = sys.argv[1]
 txt = open(p).read()
 # Drop the trailing sha256 line
 lines = txt.splitlines()
-assert lines[0] == "v4" and lines[-1].startswith("sha256:"), lines
+assert lines[0] == "v5" and lines[1].startswith("scope:") and lines[-1].startswith("sha256:"), lines
 open(p, "w").write("\n".join(lines[:-1]) + "\n")
 PYEOF
 PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_K1" "$PIONC" build -o "$TMP_DIR/k2_bin" "$WS_K1/pkg" 2>"$TMP_DIR/k2.trace"
@@ -2232,14 +2232,14 @@ R_DEPS_DEF="$(find "$CAS_R/obj" -maxdepth 1 -name 'cstub_dep_*.deps' | head -n 1
 python3 - "$R_DEPS_DEF" <<'PYEOF'
 import sys
 lines = [l.strip() for l in open(sys.argv[1])]
-assert lines[0] == "v4", lines[:3]
-n = int(lines[1])
-hdrs = lines[2:2+n]
+assert lines[0] == "v5" and lines[1].startswith("scope:"), lines[:4]
+n = int(lines[2])
+hdrs = lines[3:3+n]
 assert any(h.endswith("/local_r.h") for h in hdrs), f"expected local_r.h in hdrs: {hdrs}"
-assert lines[2+n].startswith("sysdirs:"), lines[2+n:2+n+3]
-scount = int(lines[2+n].split(":", 1)[1])
-sysdirs = lines[3+n:3+n+scount]
-assert lines[3+n+scount].startswith("absent:"), lines[3+n+scount:3+n+scount+3]
+assert lines[3+n].startswith("sysdirs:"), lines[3+n:3+n+3]
+scount = int(lines[3+n].split(":", 1)[1])
+sysdirs = lines[4+n:4+n+scount]
+assert lines[4+n+scount].startswith("absent:"), lines[4+n+scount:4+n+scount+3]
 imm_prefixes = (
     "/usr/lib/gcc/", "/usr/lib/clang/", "/usr/lib/llvm-",
     "/usr/lib64/gcc/", "/usr/lib64/clang/", "/usr/lib64/llvm-",
@@ -2276,10 +2276,10 @@ R_DEPS_SYS="$(find "$CAS_R/obj" -maxdepth 1 -name 'cstub_dep_*.deps' | grep -v -
 python3 - "$R_DEPS_SYS" <<'PYEOF'
 import sys
 lines = [l.strip() for l in open(sys.argv[1])]
-assert lines[0] == "v4", lines[:3]
-n = int(lines[1])
+assert lines[0] == "v5" and lines[1].startswith("scope:"), lines[:4]
+n = int(lines[2])
 assert n > 1, f"expected system headers content-hashed under PION_CSTUB_HASH_SYS_HDRS=1, got n={n}"
-assert lines[2+n] == "sysdirs:0", f"expected sysdirs:0 under PION_CSTUB_HASH_SYS_HDRS=1, got {lines[2+n]}"
+assert lines[3+n] == "sysdirs:0", f"expected sysdirs:0 under PION_CSTUB_HASH_SYS_HDRS=1, got {lines[3+n]}"
 PYEOF
 PION_CSTUB_HASH_SYS_HDRS=1 PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_R" "$PIONC" build -o "$TMP_DIR/r_bin4" "$WS_R/pkg" 2>"$TMP_DIR/r4.trace"
 grep -q "cstub=.*stub\.c HIT key=" "$TMP_DIR/r4.trace" || fail "Scenario R2 warm expected HIT"

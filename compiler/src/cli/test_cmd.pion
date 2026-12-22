@@ -6511,7 +6511,6 @@ fn drv_cstub_queue_group(
   cc_bin : String,
   cxx_bin : String,
   rt_inc_dirs : Array[String],
-  rt_inc_dirs_joined : String,
   sys_env_fp : String,
   cache_dir : String,
   trace_cas : Bool,
@@ -6589,27 +6588,30 @@ fn drv_cstub_queue_group(
       eff_cc_flags,
       rt_inc_dirs,
     )
+    let key_src = drv_cstub_key_src(world, map_root, src_path, norm_src)
+    let key_eff_cc_flags = drv_cstub_key_cc_flags(world, map_root, key_src, rt_inc_dirs, eff_cc_flags)
+    let key_rt_inc_dirs_joined = drv_cstub_key_rt_inc_dirs_joined(world, map_root, key_src, rt_inc_dirs)
     let base_key = drv_cstub_base_key(
       qbe_target,
       node.name,
       drv_cc_identity(world, qbe_target, compiler, is_cxx),
       cc_ver_fp,
       sys_env_fp,
-      eff_cc_flags,
-      rt_inc_dirs_joined,
-      drv_cstub_key_src(world, map_root, src_path, norm_src),
+      key_eff_cc_flags,
+      key_rt_inc_dirs_joined,
+      key_src,
       src_hash,
     )
     let mut hit_final_key = ""
     if cstub_cache_ok {
-      match drv_cstub_try_hit(world, cache_dir, src_path, base_key, trace_cas, file_hash_memo, absent_memo, out_consumed) {
+      match drv_cstub_try_hit(world, cache_dir, src_path, key_src, map_root, rt_inc_dirs, base_key, trace_cas, file_hash_memo, absent_memo, out_consumed) {
         Some(fk) => {
           let obj_path = cache_dir + "/obj/cstub_" + fk + ".o"
           if drv_cas_pin_and_verify(
             world,
             cache_dir,
             pin,
-            ["cstub_" + fk, drv_cstub_dep_key(base_key, src_path)],
+            ["cstub_" + fk, drv_cstub_dep_key(base_key, key_src)],
             [obj_path],
           ) {
             hit_final_key = fk
@@ -6629,7 +6631,7 @@ fn drv_cstub_queue_group(
       out_objs.push(obj_path)
       out_keys.push("cstub_" + hit_final_key)
     } else {
-      let mi = match (if cstub_cache_ok { seen_miss_base.get(drv_cstub_dep_key(base_key, src_path)) } else { None }) {
+      let mi = match (if cstub_cache_ok { seen_miss_base.get(drv_cstub_dep_key(base_key, key_src)) } else { None }) {
         Some(idx) => idx
         None => {
           // Snapshot ancestor identities strictly BEFORE pre_hash_ms and
@@ -6642,6 +6644,9 @@ fn drv_cstub_queue_group(
             None => return Err("failed to read c_source " + src_path)
           }
           let compile_norm_src = drv_cstub_canon_path(world, src_path)
+          let compile_key_src = drv_cstub_key_src(world, map_root, src_path, compile_norm_src)
+          let compile_key_cc_flags = drv_cstub_key_cc_flags(world, map_root, compile_key_src, rt_inc_dirs, eff_cc_flags)
+          let compile_key_rt_joined = drv_cstub_key_rt_inc_dirs_joined(world, map_root, compile_key_src, rt_inc_dirs)
           let compile_base_key = if cstub_cache_ok {
             drv_cstub_base_key(
               qbe_target,
@@ -6649,9 +6654,9 @@ fn drv_cstub_queue_group(
               drv_cc_identity(world, qbe_target, compiler, is_cxx),
               cc_ver_fp,
               sys_env_fp,
-              eff_cc_flags,
-              rt_inc_dirs_joined,
-              drv_cstub_key_src(world, map_root, src_path, compile_norm_src),
+              compile_key_cc_flags,
+              compile_key_rt_joined,
+              compile_key_src,
               compile_src_hash,
             )
           } else {
@@ -6659,7 +6664,7 @@ fn drv_cstub_queue_group(
           }
           let idx = misses.length()
           if cstub_cache_ok {
-            seen_miss_base.set(drv_cstub_dep_key(base_key, src_path), idx)
+            seen_miss_base.set(drv_cstub_dep_key(base_key, key_src), idx)
           }
           let argv : Array[String] = drv_cc_head(world, qbe_target, compiler, is_cxx)
           let mut fi = 0
@@ -6667,15 +6672,7 @@ fn drv_cstub_queue_group(
             argv.push(eff_cc_flags[fi])
             fi = fi + 1
           }
-          if map_root != "" {
-            let prefix = if drv_is_clang_cl_driver(drv_cc_exe(world, compiler)) { "/clang:" } else { "" }
-            argv.push(prefix + "-ffile-prefix-map=" + map_root + "=.")
-          }
-          let mut ri = 0
-          while ri < rt_inc_dirs.length() {
-            argv.push("-I" + rt_inc_dirs[ri])
-            ri = ri + 1
-          }
+          drv_cstub_append_rt_prefix_maps_and_incs(world, argv, compiler, map_root, rt_inc_dirs)
           argv.push("-c")
           argv.push(src_path)
           let sz = fs_size(world, src_path)
@@ -6687,6 +6684,8 @@ fn drv_cstub_queue_group(
             src_size: if sz > 0L { sz } else { 1L },
             compiler: compiler,
             src_path: src_path,
+            compile_key_src: compile_key_src,
+            map_root: map_root,
             compile_norm_src: compile_norm_src,
             compile_src_hash: compile_src_hash,
             compile_base_key: compile_base_key,
@@ -6822,7 +6821,6 @@ fn drv_plan_test_c_sources(
 ) -> Result[DrvTestCstubPlan, String] {
   let os = drv_target_os(qbe_target)
   let rt_inc_dirs = drv_cstub_rt_inc_dirs(world, rt_lib, cache_dir)
-  let rt_inc_dirs_joined = drv_join_char(rt_inc_dirs, "\n")
   let cc_bin = drv_resolve_cc_driver(world, qbe_target, false)
   let cxx_bin = drv_resolve_cc_driver(world, qbe_target, true)
   let base_cc_flags = drv_target_cc_flags(world, qbe_target, "")
@@ -6961,7 +6959,6 @@ fn drv_plan_test_c_sources(
             cc_bin,
             cxx_bin,
             rt_inc_dirs,
-            rt_inc_dirs_joined,
             sys_env_fp,
             cache_dir,
             trace_cas,
@@ -7027,7 +7024,6 @@ fn drv_plan_test_c_sources(
             cc_bin,
             cxx_bin,
             rt_inc_dirs,
-            rt_inc_dirs_joined,
             sys_env_fp,
             cache_dir,
             trace_cas,
@@ -7099,7 +7095,6 @@ fn drv_plan_test_c_sources(
           cc_bin,
           cxx_bin,
           rt_inc_dirs,
-          rt_inc_dirs_joined,
           sys_env_fp,
           cache_dir,
           trace_cas,
@@ -7140,6 +7135,7 @@ fn drv_plan_test_c_sources(
     any_cxx: false,
     hash_sys_hdrs: hash_sys_hdrs,
     sys_drive: sys_drive,
+    rt_inc_dirs: rt_inc_dirs,
   }
   let ws = if misses.length() == 0 {
     unstaged
@@ -7302,6 +7298,9 @@ fn drv_finish_test_c_sources(
         cache_dir,
         stage_dir,
         m.src_path,
+        m.compile_key_src,
+        m.map_root,
+        ws.rt_inc_dirs,
         m.compile_norm_src,
         m.compile_src_hash,
         m.compile_base_key,
