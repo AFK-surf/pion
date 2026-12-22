@@ -6633,6 +6633,7 @@ fn pir_emit_stmt(pe : PirEmit, s : LStmt, stack_enum_obj~ : String = "", defer_r
               let mut sret_res_stack = false
               let mut sret_is_val_struct = false
               let mut sret_val_stack = false; let mut sret_mut_copy = ""; let mut sret_mut_bytes = 0
+              let mut sret_tuple_stack = false
               let mut sret_discard_tuple = false
               let wide_buf = if spec.is_sret { qbe_sret_wide_call_buf(pe, spec.ret_ty, dest, is_assign) } else { "" }
               if wide_buf.length() > 0 {
@@ -6642,7 +6643,10 @@ fn pir_emit_stmt(pe : PirEmit, s : LStmt, stack_enum_obj~ : String = "", defer_r
               } else if spec.is_sret {
                 match qbe_sret_tuple_elems(g, spec.ret_ty) {
                   Some(etys) =>
-                    if dest.length() > 0 {
+                    if !is_assign && dest.length() > 0 && pe.noescape_local_aggs.contains(dest) && pe.rc_scopes.length() > 0 {
+                      sret_target = qbe_alloc_sret_agg_stack_slot(g, etys, pe.rc_scopes.length() - 1)
+                      sret_tuple_stack = true
+                    } else if dest.length() > 0 {
                       sret_target = qbe_alloc_sret_tuple_box(g, etys)
                     } else {
                       sret_target = qbe_alloc_raw_stack_buf(g, etys.length() * 8)
@@ -6789,23 +6793,12 @@ fn pir_emit_stmt(pe : PirEmit, s : LStmt, stack_enum_obj~ : String = "", defer_r
                       }
                     None => qval("0", TUnit)
                   }
-                } else if sret_discard_tuple {
+                } else if sret_tuple_stack || sret_discard_tuple {
                   match qbe_sret_tuple_elems(g, spec.ret_ty) {
-                    Some(etys) => {
-                      let mut ti = 0
-                      while ti < etys.length() {
-                        if pir_needs_rc(g, etys[ti]) {
-                          let fp = pir_off_ptr(g, sret_target, ti * 8)
-                          let v = qbe_tmp(g)
-                          qbe_emit3(g, v, " =l loadl ", fp)
-                          qbe_rc_dec(g, v, etys[ti])
-                        }
-                        ti = ti + 1
-                      }
-                    }
+                    Some(etys) => qbe_finish_sret_agg_rc_fields(pe, sret_target, etys, sret_tuple_stack)
                     None => ()
                   }
-                  qval("0", TUnit)
+                  if sret_tuple_stack { qval(sret_target, spec.ret_ty) } else { qval("0", TUnit) }
                 } else {
                   qval(sret_target, spec.ret_ty)
                 }
