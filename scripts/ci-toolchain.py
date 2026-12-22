@@ -934,10 +934,12 @@ def queue_artifacts(gh, source, rev):
 
 def check_main_caches(gh, prefixes):
     # hashFiles returns "" on no match. Never accept a broader prefix, or
-    # five copies of one warm cache in place of five distinct producers. The two
-    # MSYS2 toolchain keys are saved by the Windows bootstrap jobs on main only:
-    # while one is cold the main push runs them (no reuse), so it gets written.
+    # five copies of one warm cache in place of five distinct producers.
+    # Structural prefix errors fail closed (full fallback); a valid prefix that
+    # is simply cold on refs/heads/main is returned so only its producer group
+    # (and jobs that consume its output) re-run while unrelated jobs still reuse.
     expected = {"x64-e2e", "arm64-prep", "wasmi", "msys2-ucrt64", "msys2-clangarm64"}
+    missing = []
     for prefix in prefixes:
         zig = re.fullmatch(r"cross-zig-[0-9.]+-linux-(x64-e2e|arm64-prep)-v[0-9]+-[0-9a-f]{64}-", prefix)
         msys2 = re.fullmatch(r"(msys2-(?:ucrt64|clangarm64))-v[0-9]+-[a-z0-9-]+", prefix)
@@ -954,9 +956,10 @@ def check_main_caches(gh, prefixes):
         keys = [c["key"] for c in data["actions_caches"] if c.get("ref") == "refs/heads/main"]
         hit = any(k.startswith(key) for k in keys) if zig else key in keys
         if data["total_count"] < 1 or not hit:
-            raise Fail(f"no complete main cache for {prefix}")
+            missing.append(group)
     if expected:
         raise Fail(f"missing cache prefixes: {', '.join(sorted(expected))}")
+    return sorted(missing)
 
 
 def discover_reuse(a):
@@ -974,29 +977,32 @@ def discover_reuse(a):
     source = max((r["id"] for r in data["workflow_runs"] if queue_run(r, workflow_id, rev)), default=None)
     if not source or str(source) == run_id:
         raise Fail(f"no successful merge_group run for {rev}")
-    check_main_caches(gh, prefixes)
+    miss_caches = check_main_caches(gh, prefixes)
     ids = {} if env.get("PION_TOOLCHAIN_PUBLISH", "").strip().lower() == "off" else queue_artifacts(gh, source, rev)
-    return source, ids
+    return source, ids, miss_caches
 
 
 def cmd_discover_reuse(a):
-    """Reuse the completed merge_group run's E2E/parity and any valid staged toolchains;
-    missing platforms re-run only their own bootstrap. Failure restores the full main path."""
+    """Reuse the completed merge_group run's E2E/parity, warm cache producers and any valid
+    staged toolchains; missing caches or staged platforms re-run only their own group.
+    Discovery failure restores the full main path."""
     try:
-        source, ids = discover_reuse(a)
+        source, ids, miss_caches = discover_reuse(a)
+        cache_msg = "five main caches present" if not miss_caches else f"missing main caches: {', '.join(miss_caches)}"
         off = os.environ.get("PION_TOOLCHAIN_PUBLISH", "").strip().lower() == "off"
         if off:
-            log(f"reusing merge_group run {source} (five main caches present, publishing off)")
+            log(f"reusing merge_group run {source} ({cache_msg}, publishing off)")
         else:
             reused = [p for p in PLATFORMS if p in ids]
             missing = [p for p in PLATFORMS if p not in ids]
-            log(f"reusing merge_group run {source} (five main caches present; "
+            log(f"reusing merge_group run {source} ({cache_msg}; "
                 f"reused: {', '.join(reused) or 'none'}; missing: {', '.join(missing) or 'none'})")
     except Exception as e:
         log("running main jobs: " + one_line(e if isinstance(e, Fail) else type(e).__name__))
-        source, ids = "", {}
+        source, ids, miss_caches = "", {}, []
     outputs = {"reuse_art_" + p.replace("-", "_"): ids.get(p, "") for p in PLATFORMS}
     outputs["reuse_run_id"] = source
+    outputs["reuse_miss_caches"] = ",".join(miss_caches)
     write_outputs(outputs)
     return 0
 

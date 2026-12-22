@@ -15,10 +15,12 @@ Rules (fail-closed: anything not explicitly allowed is red):
   * code_changed=false (only scripts/ci-ignored-paths.txt paths changed): every
     other job must be `skipped`.
   * A reuse_run_id is legal only on a queue-enabled main push with code_changed=true.
-    All E2E and parity jobs must then be `skipped`; each bootstrap job must be
-    `skipped` when publishing is off or its `reuse_art_<plat>` is a valid artifact ID,
-    and `success` otherwise (missing platforms re-run only their own bootstrap);
-    toolchain-publish must be `skipped` when publishing is off, else `success` or `skipped`.
+    Parity and Linux ARM64 E2E must then be `skipped`. Each cache group listed in
+    `reuse_miss_caches` (sorted, unique comma-separated names) requires its exact
+    producer jobs (and `cross-win` consumers when `arm64-prep` is cold) to succeed;
+    each bootstrap job must also succeed when publishing is on and its `reuse_art_<plat>`
+    is empty. Every other job must be `skipped`; toolchain-publish must be `skipped`
+    when publishing is off, else `success` or `skipped`.
   * Otherwise, code_changed=true: every other job must be `success`, except
       - with MERGE_QUEUE=on on pull_request: the macOS lane (`macos`) and the
         cross-host SSA parity job that needs it may be `skipped` (macOS runs in
@@ -67,7 +69,32 @@ BOOTSTRAP_REUSE_ART = {
     "windows-arm64": "reuse_art_windows_arm64",
 }
 
+CACHE_GROUP_JOBS = {
+    "x64-e2e": ("linux-x86_64-bootstrap", "linux-x86_64-e2e"),
+    "wasmi": ("linux-x86_64-bootstrap", "linux-x86_64-e2e"),
+    # When arm64-prep is cold, merge_group skipped cross-win; main rebuilds it
+    # on linux-arm64-bootstrap and runs the native Windows checks on both arches.
+    "arm64-prep": ("linux-arm64-bootstrap", "windows-x86_64-bootstrap", "windows-x86_64-e2e", "windows-arm64"),
+    "msys2-ucrt64": ("windows-x86_64-bootstrap",),
+    "msys2-clangarm64": ("windows-arm64",),
+}
+
 ID_RE = re.compile(r"[1-9][0-9]{0,18}")
+
+
+def parse_miss_caches(raw, reuse):
+    if raw == "":
+        return set(), None
+    if not reuse:
+        return set(), "unexpected reuse_miss_caches=%r without reuse_run_id" % (raw,)
+    if not isinstance(raw, str):
+        return set(), "invalid reuse_miss_caches=%r (want string)" % (raw,)
+    parts = raw.split(",")
+    if any(p not in CACHE_GROUP_JOBS for p in parts):
+        return set(), "invalid reuse_miss_caches=%r (unknown or empty cache group)" % (raw,)
+    if len(set(parts)) != len(parts) or ",".join(sorted(parts)) != raw:
+        return set(), "invalid reuse_miss_caches=%r (must be sorted unique names)" % (raw,)
+    return set(parts), None
 
 
 def verdict(needs, event, merge_queue, run_attempt, ref="", toolchain_publish=""):
@@ -87,6 +114,10 @@ def verdict(needs, event, merge_queue, run_attempt, ref="", toolchain_publish=""
         errs.append("`changes` gave code_changed=%r (want exactly 'true' or 'false')" % (cc,))
         return errs
     reuse = outputs.get("reuse_run_id", "")
+    miss_caches, miss_err = parse_miss_caches(outputs.get("reuse_miss_caches", ""), reuse != "")
+    if miss_err:
+        errs.append(miss_err)
+        return errs
     if reuse != "":
         if not (event == "push" and ref == "refs/heads/main" and q and cc == "true"
                 and isinstance(reuse, str) and ID_RE.fullmatch(reuse)):
@@ -101,6 +132,14 @@ def verdict(needs, event, merge_queue, run_attempt, ref="", toolchain_publish=""
                     errs.append("invalid %s=%r for reuse_run_id=%s" % (art_key, art_id, reuse))
         if errs:
             return errs
+    reuse_need = set()
+    if reuse:
+        for group in miss_caches:
+            reuse_need.update(CACHE_GROUP_JOBS[group])
+        if not publish_off:
+            for jname, art_key in BOOTSTRAP_REUSE_ART.items():
+                if outputs.get(art_key, "") == "":
+                    reuse_need.add(jname)
     win_defer = q and event == "pull_request" and outputs.get("win_sensitive") == "false"
     arm64_defer = q and event == "pull_request" and outputs.get("arm64_sensitive") == "false"
     for job, info in sorted(needs.items()):
@@ -119,15 +158,9 @@ def verdict(needs, event, merge_queue, run_attempt, ref="", toolchain_publish=""
                 allowed = {"skipped"} if publish_off else {"success", "skipped"}
                 if res not in allowed:
                     errs.append("`%s` is %s (allowed: %s)" % (job, res, "/".join(sorted(allowed))))
-            elif job in BOOTSTRAP_REUSE_ART:
-                art_id = outputs.get(BOOTSTRAP_REUSE_ART[job], "")
-                if publish_off or art_id != "":
-                    if res != "skipped":
-                        why = "publishing is off" if publish_off else "reusing artifact %s from queue run %s" % (art_id, reuse)
-                        errs.append("`%s` is %s although %s (want skipped)" % (job, res, why))
-                else:
-                    if res != "success":
-                        errs.append("`%s` is %s although its staged toolchain was missing from queue run %s (want success)" % (job, res, reuse))
+            elif job in reuse_need:
+                if res != "success":
+                    errs.append("`%s` is %s although needed for missing cache/artifact on reuse run %s (want success)" % (job, res, reuse))
             else:
                 if res != "skipped":
                     errs.append("`%s` is %s although reusing queue run %s (want skipped)" % (job, res, reuse))
@@ -158,7 +191,8 @@ def wiring_errors(needs, env_vars):
     ch = needs.get("changes") if isinstance(needs.get("changes"), dict) else {}
     outputs = ch.get("outputs") or {}
     for env, got in (("CHANGES_RESULT", ch.get("result")), ("CODE_CHANGED", outputs.get("code_changed")),
-                     ("REUSE_RUN_ID", outputs.get("reuse_run_id") or None)):
+                     ("REUSE_RUN_ID", outputs.get("reuse_run_id") or None),
+                     ("REUSE_MISS_CACHES", outputs.get("reuse_miss_caches") or None)):
         if env in env_vars and (env_vars[env] or None) != got:
             errs.append("%s=%r disagrees with needs.changes (%r)" % (env, env_vars[env], got))
     return errs
@@ -241,6 +275,32 @@ def self_test():
             if job != "toolchain-publish" or result != "success":
                 cases.append(("reuse with " + job + " " + result, reused(over={job: result}), "push", "on", 1, False))
 
+    # Per-group cache miss reuse on push: main
+    for group, want_jobs in sorted(CACHE_GROUP_JOBS.items()):
+        ok_over = {j: "success" for j in want_jobs}
+        ok_over["toolchain-publish"] = "success"
+        c = reused(over=ok_over)
+        c["changes"]["outputs"]["reuse_miss_caches"] = group
+        cases.append(("cache miss %s: exact jobs ran" % group, c, "push", "on", 1, True))
+        for j in want_jobs:
+            c_skip = reused(over={k: "success" for k in want_jobs if k != j})
+            c_skip["changes"]["outputs"]["reuse_miss_caches"] = group
+            cases.append(("cache miss %s: %s skipped -> red" % (group, j), c_skip, "push", "on", 1, False))
+        extra = "macos" if "macos" not in want_jobs else "linux-arm64-e2e"
+        c_extra = reused(over=dict(ok_over, **{extra: "success"}))
+        c_extra["changes"]["outputs"]["reuse_miss_caches"] = group
+        cases.append(("cache miss %s: extra %s ran -> red" % (group, extra), c_extra, "push", "on", 1, False))
+    both_x64 = reused(over={"linux-x86_64-bootstrap": "success", "linux-x86_64-e2e": "success"})
+    both_x64["changes"]["outputs"]["reuse_miss_caches"] = "wasmi,x64-e2e"
+    cases.append(("cache miss wasmi,x64-e2e", both_x64, "push", "on", 1, True))
+    for bad_miss in ("unknown", "x64-e2e,x64-e2e", "x64-e2e,wasmi", "x64-e2e,", " x64-e2e", ["x64-e2e"]):
+        cm = reused()
+        cm["changes"]["outputs"]["reuse_miss_caches"] = bad_miss
+        cases.append(("bad reuse_miss_caches %r" % (bad_miss,), cm, "push", "on", 1, False))
+    no_reuse_miss = needs(over=push_skip)
+    no_reuse_miss["changes"]["outputs"]["reuse_miss_caches"] = "x64-e2e"
+    cases.append(("reuse_miss_caches without reuse_run_id", no_reuse_miss, "push", "on", 1, False))
+
     # Partial per-platform reuse on push: main
     partial_arts = {k: str(200 + i) for i, k in enumerate(sorted(BOOTSTRAP_REUSE_ART.values()), 1)}
     partial_arts["reuse_art_windows_arm64"] = ""
@@ -288,11 +348,20 @@ def self_test():
             bad += 1
             print("FAIL: ci-required self-test: %s -> %s, want %s (%s)" % (name, got, want, verdict(n, ev, q, att, "refs/heads/main")))
     # Publishing-off reuse cases
+    off_x64 = reused(arts={}, over={"linux-x86_64-bootstrap": "success", "linux-x86_64-e2e": "success"})
+    off_x64["changes"]["outputs"]["reuse_miss_caches"] = "x64-e2e"
+    off_arm = reused(arts={}, over={j: "success" for j in CACHE_GROUP_JOBS["arm64-prep"]})
+    off_arm["changes"]["outputs"]["reuse_miss_caches"] = "arm64-prep"
+    off_arm_skip = reused(arts={}, over={"linux-arm64-bootstrap": "success"})
+    off_arm_skip["changes"]["outputs"]["reuse_miss_caches"] = "arm64-prep"
     pub_off_cases = [
         ("reuse, publishing off, all skipped", reused(arts={}), True),
         ("reuse, publishing off, unexpected art id", reused(arts={"reuse_art_darwin_arm64": "101"}), False),
         ("reuse, publishing off, bootstrap ran", reused(arts={}, over={"macos": "success"}), False),
         ("reuse, publishing off, publish ran", reused(arts={}, over={"toolchain-publish": "success"}), False),
+        ("reuse, publishing off, x64-e2e miss runs only x64", off_x64, True),
+        ("reuse, publishing off, arm64-prep miss runs arm64-prep group", off_arm, True),
+        ("reuse, publishing off, arm64-prep miss skipping win -> red", off_arm_skip, False),
     ]
     for name, n, want in pub_off_cases:
         got = not verdict(n, "push", "on", 1, "refs/heads/main", "off")
@@ -303,14 +372,26 @@ def self_test():
         if not verdict(reused(), "push", "on", 1, ref):
             bad += 1
             print("FAIL: ci-required accepted reuse on ref %r" % ref)
-    for n, explicit, want in ((reused(), "123", True), (reused(), "", False), (reused(), "124", False),
-                              (normal, "", True), (needs(), "", True), (normal, "123", False)):
+    wiring_cases = (
+        ((reused(), "123", True), (reused(), "", False), (reused(), "124", False),
+         (normal, "", True), (needs(), "", True), (normal, "123", False))
+    )
+    for n, explicit, want in wiring_cases:
         if (not wiring_errors(n, {"REUSE_RUN_ID": explicit})) != want:
             bad += 1
             print("FAIL: ci-required wiring: %s vs %r" % (n["changes"], explicit))
+    miss_wiring_cases = (
+        (both_x64, "wasmi,x64-e2e", True), (both_x64, "", False), (both_x64, "x64-e2e", False),
+        (reused(), "", True), (reused(), "x64-e2e", False),
+    )
+    for n, explicit, want in miss_wiring_cases:
+        if (not wiring_errors(n, {"REUSE_MISS_CACHES": explicit})) != want:
+            bad += 1
+            print("FAIL: ci-required miss wiring: %s vs %r" % (n["changes"], explicit))
     if bad:
         sys.exit(1)
-    print("[PASS] ci-required self-test (%d verdicts, %d publish-off, 3 ref guards, 6 wiring cases)" % (len(cases), len(pub_off_cases)))
+    print("[PASS] ci-required self-test (%d verdicts, %d publish-off, 3 ref guards, %d wiring cases)" % (
+        len(cases), len(pub_off_cases), len(wiring_cases) + len(miss_wiring_cases)))
 
 
 def main(argv):
