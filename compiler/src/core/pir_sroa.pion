@@ -497,6 +497,50 @@ fn pir_try_emit_flat_get_stack_agg(pe : PirEmit, callee : LCallee, args : Array[
 }
 
 ///|
+/// Emits a proven non-escaping POD `Array.pop()` into a 16 B headerless native
+/// (or 24 B immortal Wasm32) stack `Option` slot (0 heap allocs).
+fn pir_try_emit_pop_opt_stack_agg(
+  pe : PirEmit, callee : LCallee, args : Array[LArg], dest : String, ty : Ty,
+) -> Bool {
+  if !(callee is CBuiltin("Pion.Array.pop")) || args.length() != 1 { return false }
+  let g = pe.g
+  let sty = subst_ty(ty, g.cur_type_subst)
+  if qbe_sret_result_tys(g, sty) is None { return false }
+  let e0 = pir_arg_expr(args[0])
+  let elem = match subst_ty(l_expr_ty(e0), g.cur_type_subst) {
+    TArray(e) => subst_ty(e, g.cur_type_subst)
+    _ => match sty { TOption(e) => e; _ => return false }
+  }
+  if pir_needs_rc(g, elem) || pir_flat_elem_tys(g, elem) is Some(_) ||
+    qbe_is_u8_array_elem(g, elem) || qbe_is_4b_array_elem(g, elem) ||
+    qbe_needs_untyped_val_norm(g, TOption(elem), sty) { return false }
+  let obj = pir_alloc_stack_headerless_obj(g, 16, 5, 11)
+  g.immortal_regs.set(obj, true)
+  let temps : Array[(String, Ty)] = []
+  let av = pir_emit_expr_borrowed(pe, e0, temps)
+  let n = qbe_tmp(g)
+  qbe_emit3(g, n, " =l loadl ", av.reg)
+  let l_some = qbe_lbl(g, "pir_pops_s"); let l_none = qbe_lbl(g, "pir_pops_n"); let l_end = qbe_lbl(g, "pir_pops_e")
+  let n_nz = qbe_tmp(g); qbe_emit4(g, n_nz, " =w cnel ", n, ", 0")
+  qbe_emit_term_jnz(g, n_nz, l_some, l_none)
+  qbe_emit_lbl(g, l_some)
+  let n1 = qbe_tmp(g); let dpp = qbe_tmp(g); let dp = qbe_tmp(g); let pv = qbe_tmp(g)
+  qbe_emit4(g, n1, " =l sub ", n, ", 1"); qbe_emit4(g, "storel ", n1, ", ", av.reg)
+  qbe_emit4(g, dpp, " =l add ", av.reg, ", 24"); qbe_emit3(g, dp, " =l loadl ", dpp)
+  qbe_emit3(g, pv, " =l loadl ", qbe_emit_arr_ep_ty(g, dp, n1, elem))
+  qbe_emit(g, "storel 1, " + obj); qbe_emit4(g, "storel ", pv, ", ", pir_off_ptr(g, obj, 8))
+  qbe_emit_term2(g, "jmp ", l_end)
+  qbe_emit_lbl(g, l_none)
+  qbe_emit(g, "storel 0, " + obj); qbe_emit(g, "storel 0, " + pir_off_ptr(g, obj, 8))
+  qbe_emit_term2(g, "jmp ", l_end)
+  qbe_emit_lbl(g, l_end)
+  pir_clear_oob_cache(pe)
+  pir_drop_temps(pe, temps)
+  pir_bind_var(pe, dest, ty, obj)
+  true
+}
+
+///|
 /// Returns true iff `e` (or `blk_opt` for POD `LSIf` branches) is eligible for
 /// headerless native (or 24 B immortal Wasm32) stack allocation (`+0 B libpionrt.a`).
 fn pir_can_stack_alloc_agg(
@@ -938,7 +982,8 @@ fn pir_collect_agg_cands_pass1(
           !mut_vars.contains(dest) &&
           !cand_set.contains(dest) {
           match callee {
-            CBuiltin(bname) if (args.length() == 1 && pir_parse_opt_builtin(bname, ty)) ||
+            CBuiltin(bname) if (args.length() == 1 && (pir_parse_opt_builtin(bname, ty) ||
+              (bname == "Pion.Array.pop" && qbe_sret_result_tys(g, subst_ty(ty, g.cur_type_subst)) is Some(_)))) ||
               ((bname == "Pion.Array.get" ||
                 bname == "Pion.FixedArray.get" ||
                 bname == "Pion.ImmArray.get") &&

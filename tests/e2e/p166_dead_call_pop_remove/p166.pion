@@ -1,0 +1,251 @@
+val struct FlatPod { a : Int; b : Double; c : Int64 }
+val struct FlatRc { a : String; b : Int; c : String }
+val struct BigPod { a : Int; b : Int; c : Int; d : Int }
+val struct BigRc { a : String; b : Int; c : String; d : Int }
+struct OptHolder { o : Option[Double] }
+struct StrongBox { s : Strong[Int] }
+trait GetV { fn get_v(self) -> Int }
+impl GetV for StrongBox {
+  fn get_v(self : StrongBox) -> Int { self.s.get() }
+}
+
+fn must(ok : Bool, msg : String) -> Unit {
+  if !ok { panic(msg) }
+}
+
+fn mk_strong(ws : Array[Weak[Int]], v : Int) -> Strong[Int] {
+  let s = Strong::new(v)
+  ws.push(s.downgrade())
+  s
+}
+
+fn mk_strong_box(ws : Array[Weak[Int]], v : Int) -> StrongBox {
+  StrongBox::{ s: mk_strong(ws, v) }
+}
+
+fn mk_strong_clo(ws : Array[Weak[Int]], v : Int) -> () -> Int {
+  let s = mk_strong(ws, v)
+  fn() -> Int { s.get() }
+}
+
+fn mk_strong_dyn(ws : Array[Weak[Int]], v : Int) -> dyn GetV {
+  StrongBox::{ s: mk_strong(ws, v) }
+}
+
+fn check_release_points() -> Int {
+  let ws : Array[Weak[Int]] = []
+  // (a) Direct Strong[Int] return bound to never-mentioned local
+  if true {
+    let keep = mk_strong(ws, 11)
+    must(ws[0].is_alive(), "strong_call alive in block")
+  }
+  must(!ws[0].is_alive(), "strong_call released at block end")
+
+  // (b) Struct wrapping Strong[Int]
+  if true {
+    let keep = mk_strong_box(ws, 12)
+    must(ws[1].is_alive(), "strong_box alive in block")
+  }
+  must(!ws[1].is_alive(), "strong_box released at block end")
+
+  // (c) Closure capturing Strong[Int]
+  if true {
+    let keep = mk_strong_clo(ws, 13)
+    must(ws[2].is_alive(), "strong_clo alive in block")
+  }
+  must(!ws[2].is_alive(), "strong_clo released at block end")
+
+  // (d) dyn Trait holding Strong[Int]
+  if true {
+    let keep = mk_strong_dyn(ws, 14)
+    must(ws[3].is_alive(), "strong_dyn alive in block")
+  }
+  must(!ws[3].is_alive(), "strong_dyn released at block end")
+
+  // (e) strongs.pop() and strongs.remove(0) bound to never-mentioned locals
+  let strongs : Array[Strong[Int]] = []
+  strongs.push(mk_strong(ws, 15))
+  strongs.push(mk_strong(ws, 16))
+  if true {
+    let p = strongs.pop()
+    must(ws[5].is_alive(), "strong_pop alive in block")
+  }
+  must(!ws[5].is_alive(), "strong_pop released at block end")
+  if true {
+    let r = strongs.remove(0)
+    must(ws[4].is_alive(), "strong_rem alive in block")
+  }
+  must(!ws[4].is_alive(), "strong_rem released at block end")
+  ws.length()
+}
+
+fn clear_arr[T](a : Array[T]) -> Unit {
+  while a.length() > 0 {
+    ignore(a.pop())
+  }
+}
+
+fn pop_once_erased[T](a : Array[T]) -> Unit {
+  ignore(a.pop())
+}
+
+fn mk_big_pod(x : Int) -> BigPod { BigPod::{ a: x, b: x + 1, c: x + 2, d: x + 3 } }
+fn mk_big_rc(x : Int) -> BigRc {
+  BigRc::{ a: "a_" + x.to_string(), b: x, c: "c_" + x.to_string(), d: x + 1 }
+}
+fn mk_res_pod(ok : Bool, x : Double) -> Result[Double, Int64] {
+  if ok { Ok(x) } else { Err(7L) }
+}
+fn mk_res_rc(ok : Bool, x : Int) -> Result[String, String] {
+  if ok { Ok("ok_" + x.to_string()) } else { Err("er_" + x.to_string()) }
+}
+fn mk_tup_pod(x : Int) -> (Int, Int, Int, Int) { (x, x + 1, x + 2, x + 3) }
+fn mk_tup_rc(x : Int) -> (String, Int, String, Int) {
+  ("t_" + x.to_string(), x, "u_" + x.to_string(), x)
+}
+
+fn pop_esc_ret(a : Array[Double]) -> Option[Double] { a.pop() }
+fn pop_esc_struct(a : Array[Double]) -> Double {
+  let h = OptHolder::{ o: a.pop() }
+  match h.o { Some(x) => x; None => -1.0 }
+}
+
+pub fn main(w : World) -> Int {
+  let mut sum = 0
+
+  // 1. Discarded pop() on empty and non-empty Int, Double, String, FlatPod, FlatRc
+  let ai : Array[Int] = []
+  ignore(ai.pop())
+  ai.push(10)
+  ai.push(20)
+  ignore(ai.pop())
+  sum = sum + ai.length() + ai[0]
+
+  let ad : Array[Double] = []
+  let _ = ad.pop()
+  ad.push(1.5)
+  ad.push(2.5)
+  let _ = ad.pop()
+  sum = sum + ad.length() + ad[0].to_int()
+
+  let as_ : Array[String] = []
+  ignore(as_.pop())
+  let mut i = 0
+  while i < 6 { as_.push("s_" + i.to_string()); i = i + 1 }
+  ignore(as_.pop())
+  pop_once_erased(as_)
+  sum = sum + as_.length() + as_[as_.length() - 1].length()
+
+  let afp : Array[FlatPod] = []
+  ignore(afp.pop())
+  i = 0
+  while i < 4 { afp.push(FlatPod::{ a: i, b: i.to_double() + 0.5, c: i.to_int64() * 3L }); i = i + 1 }
+  ignore(afp.pop())
+  sum = sum + afp.length() + afp[2].a + afp[2].c.to_int()
+
+  let afr : Array[FlatRc] = []
+  ignore(afr.pop())
+  i = 0
+  while i < 5 {
+    afr.push(FlatRc::{ a: "fa_" + i.to_string(), b: i, c: "fc_" + i.to_string() })
+    i = i + 1
+  }
+  ignore(afr.pop())
+  pop_once_erased(afr)
+  sum = sum + afr.length() + afr[0].a.length() + afr[2].c.length()
+
+  // Monomorphized / erased generic clear_arr[T]
+  clear_arr(ai)
+  clear_arr(ad)
+  clear_arr(as_)
+  clear_arr(afp)
+  clear_arr(afr)
+  sum = sum + ai.length() + ad.length() + as_.length() + afp.length() + afr.length()
+
+  // 2. Discarded remove(idx): head, middle, tail for Int, String, FlatPod, FlatRc
+  let ri : Array[Int] = [1, 2, 3, 4, 5]
+  ignore(ri.remove(0))
+  ignore(ri.remove(1))
+  ignore(ri.remove(2))
+  sum = sum + ri.length() + ri[0] + ri[1]
+
+  let rs : Array[String] = []
+  i = 0
+  while i < 5 { rs.push("r_" + i.to_string() + "_xy"); i = i + 1 }
+  ignore(rs.remove(0))
+  ignore(rs.remove(1))
+  ignore(rs.remove(2))
+  sum = sum + rs.length() + rs[0].length() + rs[1].length()
+
+  let rfp : Array[FlatPod] = []
+  i = 0
+  while i < 5 { rfp.push(FlatPod::{ a: i * 10, b: 1.0, c: i.to_int64() }); i = i + 1 }
+  ignore(rfp.remove(0))
+  ignore(rfp.remove(1))
+  ignore(rfp.remove(2))
+  sum = sum + rfp.length() + rfp[0].a + rfp[1].a
+
+  let rfr : Array[FlatRc] = []
+  i = 0
+  while i < 5 {
+    rfr.push(FlatRc::{ a: "ra_" + i.to_string(), b: i * 2, c: "rc_" + i.to_string() })
+    i = i + 1
+  }
+  ignore(rfr.remove(0))
+  ignore(rfr.remove(1))
+  ignore(rfr.remove(2))
+  sum = sum + rfr.length() + rfr[0].b + rfr[1].a.length()
+
+  // 3. Non-escaping Array[Double].pop() and Array[Int64].pop() in a loop + subsequent indexing (OOB cache cleared)
+  let ld : Array[Double] = []
+  let li64 : Array[Int64] = []
+  i = 0
+  while i < 50 {
+    ld.push((i + 1).to_double())
+    li64.push((i + 2).to_int64())
+    i = i + 1
+  }
+  let mut dsum = 0.0
+  let mut lsum = 0L
+  i = 0
+  while i < 20 {
+    let cur = match ld.pop() { Some(x) => x; None => 0.0 }
+    dsum = dsum + cur + ld[0]
+    let cur64 = match li64.pop() { Some(x) => x; None => 0L }
+    lsum = lsum + cur64 + li64[0]
+    i = i + 1
+  }
+  let empty_d : Array[Double] = []
+  let ed = match empty_d.pop() { Some(x) => x; None => -3.0 }
+  let empty_64 : Array[Int64] = []
+  let e64 = match empty_64.pop() { Some(x) => x; None => -4L }
+  sum = sum + dsum.to_int() + lsum.to_int() + ed.to_int() + e64.to_int()
+
+  // 4. Discarded sret val struct / Result / Tuple calls (POD & RC, bare & ignore)
+  i = 0
+  while i < 10 {
+    ignore(mk_big_pod(i))
+    mk_big_rc(i)
+    ignore(mk_res_pod(i % 2 == 0, i.to_double()))
+    let _ = mk_res_rc(i % 2 == 0, i)
+    ignore(mk_tup_pod(i))
+    mk_tup_rc(i)
+    i = i + 1
+  }
+
+  // 5. Escaping pop() and discarded flat_arr[i]
+  let ea : Array[Double] = [42.0, 7.0]
+  let o1 = pop_esc_ret(ea)
+  let v1 = match o1 { Some(x) => x.to_int(); None => 0 }
+  let v2 = pop_esc_struct(ea).to_int()
+  sum = sum + v1 + v2
+
+  let fg : Array[FlatPod] = [FlatPod::{ a: 9, b: 1.0, c: 2L }]
+  ignore(fg[0])
+  sum = sum + fg[0].a
+
+  sum = sum + check_release_points()
+
+  io_println(w, "p166_ok sum=" + sum.to_string())
+  0
+}
