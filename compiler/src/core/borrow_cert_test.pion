@@ -1102,3 +1102,490 @@ test "borrow_cert_derived_alias_tag_and_scalar_match" {
     )
   }
 }
+
+///|
+fn borrow_cert_test_phi_reg(fn_ssa : String) -> String {
+  let idx = pir_test_find_from(fn_ssa, " =l phi ", 0)
+  assert_true(idx > 0, "missing `=l phi` in SSA:\n" + fn_ssa)
+  let mut st = idx
+  while st > 0 && fn_ssa.slice(st - 1, st) != "\n" && fn_ssa.slice(st - 1, st) != " " && fn_ssa.slice(st - 1, st) != "\t" {
+    st = st - 1
+  }
+  fn_ssa.slice(st, idx)
+}
+
+///|
+fn borrow_cert_test_find_lite_let(stmts : Array[LStmt]) -> (Int, String, LExpr) {
+  let idx = borrow_cert_test_find(stmts, fn(s) {
+    match s {
+      LSLet(_, _, LIte(_, _, _, _)) => true
+      _ => false
+    }
+  })
+  assert_true(idx >= 0, "must lower to LSLet with LIte")
+  match stmts[idx] {
+    LSLet(tmp, _, e) => (idx, tmp, e)
+    _ => panic()
+  }
+}
+
+///|
+fn borrow_cert_test_lite_pe(cr : CheckedPackage, name : String, stmt_idx : Int) -> PirEmit {
+  let pe = borrow_cert_test_pe(cr, name)
+  for p in pe.lfn.params {
+    pe.ssa_vals.set(p.name, "%p_" + p.name)
+  }
+  let mut k = 0
+  while k < stmt_idx && k < pe.lfn.body.stmts.length() {
+    match pe.lfn.body.stmts[k] {
+      LSLet(n, _, _) => pe.ssa_vals.set(n, "%v_" + n)
+      LSCall(n, _, _, _, _, _, _) if n.length() > 0 => pe.ssa_vals.set(n, "%v_" + n)
+      _ => ()
+    }
+    k = k + 1
+  }
+  k = 0
+  while k < pe.lfn.body.stmts.length() {
+    match pe.lfn.body.stmts[k] {
+      LSAssign(n, _) => {
+        pe.mut_vars.set(n, true)
+        pe.ssa_vals.remove(n)
+        pe.slots.set(n, "%s_" + n)
+      }
+      LSCall(n, _, _, _, _, true, _) if n.length() > 0 => {
+        pe.mut_vars.set(n, true)
+        pe.ssa_vals.remove(n)
+        pe.slots.set(n, "%s_" + n)
+      }
+      _ => ()
+    }
+    k = k + 1
+  }
+  pe
+}
+
+///|
+test "borrow_cert_lite_branch_selecting_borrows" {
+  let src =
+  #|pub struct LiteTerm {
+  #|  pub alt : Bool
+  #|  pub mut a : String
+  #|  pub mut b : String
+  #|  pub n : Int
+  #|}
+  #|pub struct LiteBox {
+  #|  pub mut label : String
+  #|  pub n : Int
+  #|}
+  #|pub struct LitePair {
+  #|  pub mut x : String
+  #|  pub n : Int
+  #|}
+  #|pub struct LiteArrs {
+  #|  pub mut a : Array[String]
+  #|  pub mut b : Array[String]
+  #|}
+  #|fn mk_pair(n : Int, pfx : String) -> LitePair {
+  #|  LitePair::{ x: pfx + n.to_string(), n }
+  #|}
+  #|fn use_s(s : String) -> Int {
+  #|  s.length()
+  #|}
+  #|pub fn pos_same_root_mut(t : LiteTerm) -> Int {
+  #|  let s = if t.alt { t.b } else { t.a }
+  #|  let r = use_s(s)
+  #|  r + t.n
+  #|}
+  #|pub fn neg_write_then_field(t : LiteTerm) -> Int {
+  #|  let s = if t.alt { t.b } else { t.a }
+  #|  t.b = "overwrite_then"
+  #|  let r = use_s(s)
+  #|  r + t.n
+  #|}
+  #|pub fn neg_write_else_field(t : LiteTerm) -> Int {
+  #|  let s = if t.alt { t.b } else { t.a }
+  #|  t.a = "overwrite_else"
+  #|  let r = use_s(s)
+  #|  r + t.n
+  #|}
+  #|pub fn pos_mut_field_and_lit(bx : LiteBox, flag : Bool) -> Int {
+  #|  let s = if flag { bx.label } else { "fallback" }
+  #|  let r = use_s(s)
+  #|  r + bx.n
+  #|}
+  #|pub fn neg_distinct_local_early_death(n : Int, c : Bool) -> Int {
+  #|  let a = mk_pair(n, "alpha")
+  #|  let b = mk_pair(n, "beta")
+  #|  let s = if c { a.x } else { b.x }
+  #|  let r = use_s(s)
+  #|  r + a.n
+  #|}
+  #|pub fn neg_distinct_mut_local_write(n : Int, c : Bool) -> Int {
+  #|  let mut a = mk_pair(n, "alpha")
+  #|  let mut b = mk_pair(n, "beta")
+  #|  let s = if c { a.x } else { b.x }
+  #|  b = mk_pair(n + 1, "gamma")
+  #|  let r = use_s(s)
+  #|  r + a.n + b.n
+  #|}
+  #|pub fn neg_escape_closure(t : LiteTerm) -> Int {
+  #|  let s = if t.alt { t.b } else { t.a }
+  #|  let f = fn() -> Int { s.length() }
+  #|  t.a = "mutated_a"
+  #|  t.b = "mutated_b"
+  #|  f()
+  #|}
+  #|pub fn pos_distinct_locals_live(n : Int, c : Bool) -> Int {
+  #|  let a = mk_pair(n, "alpha")
+  #|  let b = mk_pair(n, "beta")
+  #|  let s = if c { a.x } else { b.x }
+  #|  let r = use_s(s)
+  #|  r + a.n + b.n
+  #|}
+  #|pub fn pos_arr_lite_base(t : LiteArrs, c : Bool, idx : Int) -> Int {
+  #|  let x = (if c { t.a } else { t.b })[idx]
+  #|  use_s(x)
+  #|}
+  #|pub fn neg_arr_lite_write_then(t : LiteArrs, c : Bool, idx : Int) -> Int {
+  #|  let x = (if c { t.a } else { t.b })[idx]
+  #|  t.a = ["replaced_a"]
+  #|  use_s(x)
+  #|}
+  #|pub fn neg_arr_lite_write_else(t : LiteArrs, c : Bool, idx : Int) -> Int {
+  #|  let x = (if c { t.a } else { t.b })[idx]
+  #|  t.b = ["replaced_b"]
+  #|  use_s(x)
+  #|}
+  #|pub fn neg_arr_lite_write_elem(t : LiteArrs, c : Bool, idx : Int) -> Int {
+  #|  let x = (if c { t.a } else { t.b })[idx]
+  #|  t.a[0] = "replaced_elem"
+  #|  use_s(x)
+  #|}
+  let cr = check_source_files_full("bcert_lite", ["p.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let ssa = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "amd64_sysv").ssa
+
+  // Cases 1, 4, 8: Fusion 4 LIte approvals — 0 RC on the joined phi register.
+  for nm in ["pos_same_root_mut", "pos_mut_field_and_lit", "pos_distinct_locals_live"] {
+    let pe0 = borrow_cert_test_pe(cr, nm)
+    let (li, ltmp, le) = borrow_cert_test_find_lite_let(pe0.lfn.body.stmts)
+    let pe = borrow_cert_test_lite_pe(cr, nm, li)
+    let eph : Array[String] = []
+    let v = borrow_cert_pin_and_verify(
+      pe, pe.lfn.body.stmts, li, -1, pe.lfn.body.tail, ltmp, le, FieldOrLocal, None, [], [], [], eph,
+    )
+    assert_true(v == Approve, nm + " must approve, got " + borrow_cert_test_verdict(v))
+    let fn_ssa = borrow_oi_test_fn_ssa(ssa, nm)
+    let phi = borrow_cert_test_phi_reg(fn_ssa)
+    assert_true(
+      !fn_ssa.contains("$pion_rc_inc(l " + phi + ")") &&
+      !fn_ssa.contains("$pion_rc_dec(l " + phi + ")"),
+      nm + " must elide RC on phi " + phi + ":\n" + fn_ssa,
+    )
+  }
+
+  // Cases 2, 3, 5, 6, 7: Fusion 4 LIte rejections with exact verdicts & conservative RC.
+  let negs : Array[(String, BorrowCertVerdict)] = [
+    ("neg_write_then_field", Reject(InvalidatedByFieldWrite)),
+    ("neg_write_else_field", Reject(InvalidatedByFieldWrite)),
+    ("neg_distinct_local_early_death", Reject(RootNotLive)),
+    ("neg_distinct_mut_local_write", Reject(InvalidatedByRootWrite)),
+    ("neg_escape_closure", Reject(UnretainedEscape)),
+  ]
+  for pair in negs {
+    let (nm, want) = pair
+    let pe0 = borrow_cert_test_pe(cr, nm)
+    let (li, ltmp, le) = borrow_cert_test_find_lite_let(pe0.lfn.body.stmts)
+    let pe = borrow_cert_test_lite_pe(cr, nm, li)
+    let eph : Array[String] = []
+    let v = borrow_cert_pin_and_verify(
+      pe, pe.lfn.body.stmts, li, -1, pe.lfn.body.tail, ltmp, le, FieldOrLocal, None, [], [], [], eph,
+    )
+    assert_true(
+      v == want,
+      nm + " must return " + borrow_cert_test_verdict(want) + ", got " + borrow_cert_test_verdict(v),
+    )
+    let fn_ssa = borrow_oi_test_fn_ssa(ssa, nm)
+    let phi = borrow_cert_test_phi_reg(fn_ssa)
+    assert_true(
+      fn_ssa.contains("$pion_rc_inc(l " + phi + ")"),
+      nm + " must retain conservative RC inc on phi " + phi + ":\n" + fn_ssa,
+    )
+  }
+
+  // Case 9: Fusion 3 array indexing whose base is LIte.
+  let arr_cases : Array[(String, BorrowCertVerdict)] = [
+    ("pos_arr_lite_base", Approve),
+    ("neg_arr_lite_write_then", Reject(InvalidatedByFieldWrite)),
+    ("neg_arr_lite_write_else", Reject(InvalidatedByFieldWrite)),
+    ("neg_arr_lite_write_elem", Reject(InvalidatedByObjRelease)),
+  ]
+  for pair in arr_cases {
+    let (nm, want) = pair
+    let pe0 = borrow_cert_test_pe(cr, nm)
+    let (ai, at, aa, ae) = borrow_cert_test_arr_get(pe0.lfn.body.stmts)
+    let pe = borrow_cert_test_lite_pe(cr, nm, ai)
+    let eph : Array[String] = []
+    let v = borrow_cert_pin_and_verify(
+      pe, pe.lfn.body.stmts, ai, -1, pe.lfn.body.tail, at, aa, ArrElemObj(0), Some(ae), [], [], [], eph,
+    )
+    assert_true(
+      v == want,
+      nm + " must return " + borrow_cert_test_verdict(want) + ", got " + borrow_cert_test_verdict(v),
+    )
+    let fn_ssa = borrow_oi_test_fn_ssa(ssa, nm)
+    if want == Approve {
+      assert_true(borrow_oi_test_rc_ops(fn_ssa) == 0, nm + " must emit 0 RC ops:\n" + fn_ssa)
+    } else {
+      assert_true(borrow_oi_test_count(fn_ssa, "$pion_rc_inc(") >= 1, nm + " must retain conservative RC:\n" + fn_ssa)
+    }
+  }
+}
+
+///|
+test "borrow_cert_lite_lconstref_nested_owned_and_overflow" {
+  let src =
+  #|pub struct LiteBox {
+  #|  pub mut label : String
+  #|  pub n : Int
+  #|}
+  #|pub struct LitePair {
+  #|  pub mut x : String
+  #|  pub n : Int
+  #|}
+  #|fn mk_str(pfx : String, n : Int) -> String {
+  #|  pfx + "_" + n.to_string()
+  #|}
+  #|fn mk_pair(n : Int, pfx : String) -> LitePair {
+  #|  LitePair::{ x: mk_str(pfx, n), n }
+  #|}
+  #|fn use_s(s : String) -> Int {
+  #|  s.length()
+  #|}
+  #|let FALLBACK_CONST : String = mk_str("global_fallback", 7)
+  #|pub fn pos_mut_field_and_const_ref(bx : LiteBox, flag : Bool) -> Int {
+  #|  let s = if flag { bx.label } else { FALLBACK_CONST }
+  #|  let r = use_s(s)
+  #|  r + bx.n
+  #|}
+  #|pub fn neg_mut_field_and_const_ref_write(bx : LiteBox, flag : Bool) -> Int {
+  #|  let s = if flag { bx.label } else { FALLBACK_CONST }
+  #|  bx.label = "overwritten"
+  #|  let r = use_s(s)
+  #|  r + bx.n
+  #|}
+  #|pub fn neg_nested_3owners_a_dies(n : Int, c1 : Bool, c2 : Bool) -> Int {
+  #|  let a = mk_pair(n, "alpha")
+  #|  let b = mk_pair(n, "beta")
+  #|  let c = mk_pair(n, "gamma")
+  #|  let s = if c1 { if c2 { a.x } else { b.x } } else { c.x }
+  #|  let r = use_s(s)
+  #|  r + b.n + c.n
+  #|}
+  #|pub fn neg_nested_3owners_b_dies(n : Int, c1 : Bool, c2 : Bool) -> Int {
+  #|  let a = mk_pair(n, "alpha")
+  #|  let b = mk_pair(n, "beta")
+  #|  let c = mk_pair(n, "gamma")
+  #|  let s = if c1 { if c2 { a.x } else { b.x } } else { c.x }
+  #|  let r = use_s(s)
+  #|  r + a.n + c.n
+  #|}
+  #|pub fn neg_single_arm_owned_temp(bx : LiteBox, flag : Bool) -> Int {
+  #|  let s = if flag { bx.label } else { bx.label + "_owned" }
+  #|  let r = use_s(s)
+  #|  r + bx.n
+  #|}
+  let cr = check_source_files_full("bcert_lite_ext", ["p.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let ssa = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "amd64_sysv").ssa
+
+  // P1: real non-folded LConstRef combined with a mut field in LIte.
+  let pos_pe0 = borrow_cert_test_pe(cr, "pos_mut_field_and_const_ref")
+  let (pos_i, pos_tmp, pos_e) = borrow_cert_test_find_lite_let(pos_pe0.lfn.body.stmts)
+  let borrow_arm = match pos_e {
+    LIte(_, t, el, _) => {
+      assert_true(el is LConstRef(_, _), "else arm must lower to real LConstRef (not folded LLit)")
+      t
+    }
+    _ => panic()
+  }
+  let pos_pe = borrow_cert_test_lite_pe(cr, "pos_mut_field_and_const_ref", pos_i)
+  assert_true(
+    pir_expr_can_defer_rc_inc(pos_pe, pos_e, TString, LPWild),
+    "pir_expr_can_defer_rc_inc must accept LIte with LConstRef arm",
+  )
+  let pos_eph : Array[String] = []
+  let pos_v = borrow_cert_pin_and_verify(
+    pos_pe, pos_pe.lfn.body.stmts, pos_i, -1, pos_pe.lfn.body.tail, pos_tmp, pos_e, FieldOrLocal, None, [], [], [], pos_eph,
+  )
+  assert_true(pos_v == Approve, "pos_mut_field_and_const_ref must approve, got " + borrow_cert_test_verdict(pos_v))
+  let pos_ssa = borrow_oi_test_fn_ssa(ssa, "pos_mut_field_and_const_ref")
+  let pos_phi = borrow_cert_test_phi_reg(pos_ssa)
+  assert_true(
+    !pos_ssa.contains("$pion_rc_inc(l " + pos_phi + ")") &&
+    !pos_ssa.contains("$pion_rc_dec(l " + pos_phi + ")"),
+    "pos_mut_field_and_const_ref must elide RC on phi " + pos_phi + ":\n" + pos_ssa,
+  )
+
+  let negc_pe0 = borrow_cert_test_pe(cr, "neg_mut_field_and_const_ref_write")
+  let (negc_i, negc_tmp, negc_e) = borrow_cert_test_find_lite_let(negc_pe0.lfn.body.stmts)
+  match negc_e {
+    LIte(_, _, el, _) => assert_true(el is LConstRef(_, _), "write-neg else arm must stay LConstRef")
+    _ => panic()
+  }
+  let negc_pe = borrow_cert_test_lite_pe(cr, "neg_mut_field_and_const_ref_write", negc_i)
+  let negc_eph : Array[String] = []
+  let negc_v = borrow_cert_pin_and_verify(
+    negc_pe, negc_pe.lfn.body.stmts, negc_i, -1, negc_pe.lfn.body.tail, negc_tmp, negc_e, FieldOrLocal, None, [], [], [], negc_eph,
+  )
+  assert_true(
+    negc_v == Reject(InvalidatedByFieldWrite),
+    "neg_mut_field_and_const_ref_write must reject InvalidatedByFieldWrite, got " + borrow_cert_test_verdict(negc_v),
+  )
+  let negc_ssa = borrow_oi_test_fn_ssa(ssa, "neg_mut_field_and_const_ref_write")
+  let negc_phi = borrow_cert_test_phi_reg(negc_ssa)
+  assert_true(
+    negc_ssa.contains("$pion_rc_inc(l " + negc_phi + ")"),
+    "neg_mut_field_and_const_ref_write must retain RC inc on phi " + negc_phi + ":\n" + negc_ssa,
+  )
+
+  // P2: nested LIte with 3 distinct local owners (a, b inner; c outer).
+  for nm in ["neg_nested_3owners_a_dies", "neg_nested_3owners_b_dies"] {
+    let pe0 = borrow_cert_test_pe(cr, nm)
+    let (li, ltmp, le) = borrow_cert_test_find_lite_let(pe0.lfn.body.stmts)
+    let pe = borrow_cert_test_lite_pe(cr, nm, li)
+    assert_eq(borrow_cert_pin_owner(pe, le), "c")
+    pe.pinned_borrow_anchors.set("__pre_existing", true)
+    assert_true(!pe.pinned_borrow_anchors.contains("c"), nm + " must start with c unpinned")
+    let eph : Array[String] = []
+    let v = borrow_cert_pin_and_verify(
+      pe, pe.lfn.body.stmts, li, -1, pe.lfn.body.tail, ltmp, le, FieldOrLocal, None, [], [], [], eph,
+    )
+    assert_true(
+      v == Reject(RootNotLive),
+      nm + " must reject RootNotLive, got " + borrow_cert_test_verdict(v),
+    )
+    assert_true(
+      !pe.pinned_borrow_anchors.contains("c") &&
+      !pe.pinned_borrow_anchors.contains("a") &&
+      !pe.pinned_borrow_anchors.contains("b"),
+      nm + " must roll back the temporary pin added for c",
+    )
+    assert_true(
+      pe.pinned_borrow_anchors.contains("__pre_existing") &&
+      pe.pinned_borrow_anchors.length() == 1 &&
+      eph.length() == 0,
+      nm + " must preserve pre-existing pins and emit no pin cleanup",
+    )
+  }
+
+  // P2: single-arm owned temporary expression falls back cleanly in borrow_oi and borrow_cert.
+  let ow_chk_pe = borrow_cert_test_lite_pe(cr, "pos_mut_field_and_const_ref", pos_i)
+  let owned_lite = LIte(
+    LVar("flag", TBool),
+    borrow_arm,
+    LBin("+", borrow_arm, LLit("string", "_owned", TString), TString),
+    TString,
+  )
+  assert_true(
+    !pir_expr_can_defer_rc_inc(ow_chk_pe, owned_lite, TString, LPWild),
+    "pir_expr_can_defer_rc_inc must reject LIte with an owned-temp arm",
+  )
+  let oi_out : Array[String] = []
+  assert_true(
+    !borrow_oi_ptr_path(
+      ow_chk_pe, owned_lite, ow_chk_pe.lfn.body.stmts, pos_i, ow_chk_pe.lfn.body.stmts.length(),
+      ow_chk_pe.lfn.body.tail, [], [], oi_out,
+    ),
+    "borrow_oi_ptr_path must reject LIte with an owned-temp arm",
+  )
+  let ow_eph : Array[String] = []
+  let ow_v = borrow_cert_pin_and_verify(
+    ow_chk_pe, ow_chk_pe.lfn.body.stmts, pos_i, -1, ow_chk_pe.lfn.body.tail, pos_tmp, owned_lite, FieldOrLocal, None, [], [], [], ow_eph,
+  )
+  assert_true(
+    ow_v == Reject(MissingRoot),
+    "borrow_cert_pin_and_verify must reject LIte with an owned-temp arm, got " + borrow_cert_test_verdict(ow_v),
+  )
+  assert_true(ow_eph.length() == 0 && !ow_chk_pe.pinned_borrow_anchors.contains("bx"), "rejected owned-temp LIte must roll back pins")
+  let ow_pe0 = borrow_cert_test_pe(cr, "neg_single_arm_owned_temp")
+  let (ow_li, ow_tmp, ow_le) = borrow_cert_test_find_lite_let(ow_pe0.lfn.body.stmts)
+  let ow_ssa = borrow_oi_test_fn_ssa(ssa, "neg_single_arm_owned_temp")
+  let ow_phi = borrow_cert_test_phi_reg(ow_ssa)
+  match ow_le {
+    LIte(_, _, el, _) if !(el is LVar(_, _)) && !(el is LField(_, _, _, _)) && !(el is LConstRef(_, _)) => {
+      let ow_pe = borrow_cert_test_lite_pe(cr, "neg_single_arm_owned_temp", ow_li)
+      let ow_out2 : Array[String] = []
+      assert_true(
+        !borrow_oi_ptr_path(ow_pe, ow_le, ow_pe.lfn.body.stmts, ow_li, ow_pe.lfn.body.stmts.length(), ow_pe.lfn.body.tail, [], [], ow_out2),
+        "lowered single-arm owned-temp LIte must be rejected by borrow_oi_ptr_path",
+      )
+      assert_true(
+        borrow_cert_pin_and_verify(ow_pe, ow_pe.lfn.body.stmts, ow_li, -1, ow_pe.lfn.body.tail, ow_tmp, ow_le, FieldOrLocal, None, [], [], [], []) == Reject(MissingRoot),
+        "lowered single-arm owned-temp LIte must be rejected by borrow_cert_pin_and_verify",
+      )
+      assert_true(
+        ow_ssa.contains("call $pion_rc_inc(") && ow_ssa.contains("call $pion_rc_dec(l " + ow_phi + ")"),
+        "lowered single-arm owned-temp LIte must retain conservative RC inc on the borrowable arm and dec on phi:\n" + ow_ssa,
+      )
+    }
+    _ => assert_true(ow_ssa.length() > 0 && ow_phi.length() > 0, "neg_single_arm_owned_temp emitted valid SSA")
+  }
+
+  // P2: shared watched-ID accumulator 64/65 unique ID overflow boundary (fields and roots).
+  let wf : Array[Int] = []
+  let wf_ovf : Array[Bool] = [false]
+  let mut id = 1
+  while id <= 64 {
+    borrow_cert_push_watched(wf, wf_ovf, id)
+    id = id + 1
+  }
+  borrow_cert_push_watched(wf, wf_ovf, 1)
+  borrow_cert_push_watched(wf, wf_ovf, 32)
+  borrow_cert_push_watched(wf, wf_ovf, 64)
+  assert_true(wf.length() == 64 && !wf_ovf[0], "64 unique watched fields plus duplicates must not overflow")
+  let q_wf_ok = BorrowCertQuery::{
+    stmts_len: 3, has_tail: true, limit_excl: 4, borrow_idx: 0, start_idx: 1, end_excl: 4, actual_last_use: 3,
+    kind: FieldOrLocal, root: OuterOwned(10), watched_fields: wf, watched_fields_overflow: wf_ovf[0],
+    watched_roots: [], watched_roots_overflow: false, max_sub_borrows: 1, max_steps: 256, max_effs_per_step: 64, max_watched: 64,
+    steps: [borrow_cert_test_step(1, [Pure]), borrow_cert_test_step(2, [FieldWrite(99)]), borrow_cert_test_step(3, [Pure])],
+  }
+  assert_true(borrow_cert_check(q_wf_ok) == Approve, "64 unique watched fields must approve")
+  borrow_cert_push_watched(wf, wf_ovf, 65)
+  assert_true(wf.length() == 64 && wf_ovf[0], "65th unique watched field must set wf_ovf")
+  let q_wf_ovf = BorrowCertQuery::{
+    stmts_len: 3, has_tail: true, limit_excl: 4, borrow_idx: 0, start_idx: 1, end_excl: 4, actual_last_use: 3,
+    kind: FieldOrLocal, root: OuterOwned(10), watched_fields: wf, watched_fields_overflow: wf_ovf[0],
+    watched_roots: [], watched_roots_overflow: false, max_sub_borrows: 1, max_steps: 256, max_effs_per_step: 64, max_watched: 64,
+    steps: [borrow_cert_test_step(1, [Pure]), borrow_cert_test_step(2, [Pure]), borrow_cert_test_step(3, [Pure])],
+  }
+  assert_true(borrow_cert_check(q_wf_ovf) == Reject(BudgetExceeded), "watched_fields overflow must reject BudgetExceeded")
+
+  let wr : Array[Int] = []
+  let wr_ovf : Array[Bool] = [false]
+  id = 1
+  while id <= 64 {
+    borrow_cert_push_watched(wr, wr_ovf, id)
+    id = id + 1
+  }
+  borrow_cert_push_watched(wr, wr_ovf, 1)
+  borrow_cert_push_watched(wr, wr_ovf, 32)
+  borrow_cert_push_watched(wr, wr_ovf, 64)
+  assert_true(wr.length() == 64 && !wr_ovf[0], "64 unique watched roots plus duplicates must not overflow")
+  let q_wr_ok = BorrowCertQuery::{
+    stmts_len: 3, has_tail: true, limit_excl: 4, borrow_idx: 0, start_idx: 1, end_excl: 4, actual_last_use: 3,
+    kind: FieldOrLocal, root: OuterOwned(10), watched_fields: [], watched_fields_overflow: false,
+    watched_roots: wr, watched_roots_overflow: wr_ovf[0], max_sub_borrows: 1, max_steps: 256, max_effs_per_step: 64, max_watched: 64,
+    steps: [borrow_cert_test_step(1, [Pure]), borrow_cert_test_step(2, [RootWrite(99)]), borrow_cert_test_step(3, [Pure])],
+  }
+  assert_true(borrow_cert_check(q_wr_ok) == Approve, "64 unique watched roots must approve")
+  borrow_cert_push_watched(wr, wr_ovf, 65)
+  assert_true(wr.length() == 64 && wr_ovf[0], "65th unique watched root must set wr_ovf")
+  let q_wr_ovf = BorrowCertQuery::{
+    stmts_len: 3, has_tail: true, limit_excl: 4, borrow_idx: 0, start_idx: 1, end_excl: 4, actual_last_use: 3,
+    kind: FieldOrLocal, root: OuterOwned(10), watched_fields: [], watched_fields_overflow: false,
+    watched_roots: wr, watched_roots_overflow: wr_ovf[0], max_sub_borrows: 1, max_steps: 256, max_effs_per_step: 64, max_watched: 64,
+    steps: [borrow_cert_test_step(1, [Pure]), borrow_cert_test_step(2, [Pure]), borrow_cert_test_step(3, [Pure])],
+  }
+  assert_true(borrow_cert_check(q_wr_ovf) == Reject(BudgetExceeded), "watched_roots overflow must reject BudgetExceeded")
+}

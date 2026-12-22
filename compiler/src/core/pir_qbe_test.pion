@@ -8804,3 +8804,198 @@ test "pir_call_arg_is_flat_copy rejects unknown StringBuilder method" {
   assert_true(!pir_call_arg_is_flat_copy(g, CBuiltin("Pion.StringBuilder.take_imm_bytes"), args, 0), "take_imm_bytes must be rejected")
   assert_true(pir_call_arg_is_flat_copy(g, CBuiltin("Pion.StringBuilder.write_string"), args, 0), "write_string must be allowed")
 }
+
+///|
+struct Fusion4LiteTerm {
+  alt : Bool
+  mut a : String
+  mut b : String
+  n : Int
+}
+
+///|
+struct Fusion4LitePair {
+  mut x : String
+  n : Int
+}
+
+///|
+struct Fusion4LiteArrs {
+  mut a : Array[String]
+  mut b : Array[String]
+}
+
+///|
+fn f4l_mk_str(pfx : String, n : Int) -> String {
+  pfx + "_" + n.to_string()
+}
+
+///|
+fn f4l_mk_pair(pfx : String, n : Int) -> Fusion4LitePair {
+  Fusion4LitePair::{ x: f4l_mk_str(pfx, n), n }
+}
+
+///|
+fn f4l_use(s : String) -> String {
+  s + "!"
+}
+
+///|
+fn f4l_pos_same_root(t : Fusion4LiteTerm) -> String {
+  let s = if t.alt { t.b } else { t.a }
+  let r = f4l_use(s)
+  r
+}
+
+///|
+fn f4l_neg_write_then(t : Fusion4LiteTerm) -> String {
+  let s = if t.alt { t.b } else { t.a }
+  t.b = f4l_mk_str("new_b", t.n + 9)
+  f4l_use(s)
+}
+
+///|
+fn f4l_neg_write_else(t : Fusion4LiteTerm) -> String {
+  let s = if t.alt { t.b } else { t.a }
+  t.a = f4l_mk_str("new_a", t.n + 9)
+  f4l_use(s)
+}
+
+///|
+fn f4l_pos_field_or_lit(t : Fusion4LiteTerm, flag : Bool) -> String {
+  let s = if flag { t.b } else { "fallback" }
+  f4l_use(s)
+}
+
+///|
+fn f4l_neg_early_death(n : Int, c : Bool) -> String {
+  let a = f4l_mk_pair("alpha", n)
+  let b = f4l_mk_pair("beta", n)
+  let s = if c { a.x } else { b.x }
+  let r = f4l_use(s)
+  r + ":" + a.n.to_string()
+}
+
+///|
+fn f4l_neg_mut_local_write(n : Int, c : Bool) -> String {
+  let mut a = f4l_mk_pair("alpha", n)
+  let mut b = f4l_mk_pair("beta", n)
+  let s = if c { a.x } else { b.x }
+  b = f4l_mk_pair("gamma", n + 7)
+  let r = f4l_use(s)
+  r + ":" + a.n.to_string() + ":" + b.n.to_string()
+}
+
+///|
+fn f4l_neg_escape_clo(t : Fusion4LiteTerm) -> String {
+  let s = if t.alt { t.b } else { t.a }
+  let f = fn() -> String { f4l_use(s) }
+  t.a = f4l_mk_str("clob_a", t.n)
+  t.b = f4l_mk_str("clob_b", t.n)
+  f()
+}
+
+///|
+fn f4l_pos_both_locals_live(n : Int, c : Bool) -> String {
+  let a = f4l_mk_pair("alpha", n)
+  let b = f4l_mk_pair("beta", n)
+  let s = if c { a.x } else { b.x }
+  let r = f4l_use(s)
+  r + ":" + a.n.to_string() + ":" + b.n.to_string()
+}
+
+///|
+fn f4l_arr_read(t : Fusion4LiteArrs, c : Bool, idx : Int) -> String {
+  let x = (if c { t.a } else { t.b })[idx]
+  f4l_use(x)
+}
+
+///|
+fn f4l_arr_write_field(t : Fusion4LiteArrs, c : Bool, idx : Int, write_a : Bool) -> String {
+  let x = (if c { t.a } else { t.b })[idx]
+  if write_a {
+    t.a = [f4l_mk_str("rep_a", idx)]
+  } else {
+    t.b = [f4l_mk_str("rep_b", idx)]
+  }
+  f4l_use(x)
+}
+
+///|
+fn f4l_arr_write_elem(t : Fusion4LiteArrs, c : Bool, idx : Int) -> String {
+  let x = (if c { t.a } else { t.b })[idx]
+  t.a[0] = f4l_mk_str("elem_a", idx)
+  t.b[0] = f4l_mk_str("elem_b", idx)
+  f4l_use(x)
+}
+
+///|
+test "fusion4 lite branch selecting borrow runtime and negative guards" {
+  let t1 = Fusion4LiteTerm::{ alt: true, a: f4l_mk_str("old_a", 1), b: f4l_mk_str("old_b", 1), n: 1 }
+  let t2 = Fusion4LiteTerm::{ alt: false, a: f4l_mk_str("old_a", 2), b: f4l_mk_str("old_b", 2), n: 2 }
+  assert_eq(f4l_pos_same_root(t1), "old_b_1!")
+  assert_eq(f4l_pos_same_root(t2), "old_a_2!")
+  assert_eq(f4l_neg_write_then(t1), "old_b_1!")
+  assert_eq(t1.b, "new_b_10")
+  assert_eq(f4l_neg_write_else(t2), "old_a_2!")
+  assert_eq(t2.a, "new_a_11")
+  assert_eq(f4l_pos_field_or_lit(t1, true), "new_b_10!")
+  assert_eq(f4l_pos_field_or_lit(t1, false), "fallback!")
+  assert_eq(f4l_neg_early_death(3, true), "alpha_3!:3")
+  assert_eq(f4l_neg_early_death(3, false), "beta_3!:3")
+  assert_eq(f4l_neg_mut_local_write(4, true), "alpha_4!:4:11")
+  assert_eq(f4l_neg_mut_local_write(4, false), "beta_4!:4:11")
+  assert_eq(f4l_neg_escape_clo(t1), "new_b_10!")
+  assert_eq(f4l_pos_both_locals_live(5, true), "alpha_5!:5:5")
+  assert_eq(f4l_pos_both_locals_live(5, false), "beta_5!:5:5")
+
+  let arrs = Fusion4LiteArrs::{ a: [f4l_mk_str("a0", 1)], b: [f4l_mk_str("b0", 1)] }
+  assert_eq(f4l_arr_read(arrs, true, 0), "a0_1!")
+  assert_eq(f4l_arr_read(arrs, false, 0), "b0_1!")
+  assert_eq(f4l_arr_write_elem(arrs, true, 0), "a0_1!")
+  assert_eq(arrs.a[0], "elem_a_0")
+  let arrs2 = Fusion4LiteArrs::{ a: [f4l_mk_str("a0", 2)], b: [f4l_mk_str("b0", 2)] }
+  assert_eq(f4l_arr_write_elem(arrs2, false, 0), "b0_2!")
+  assert_eq(arrs2.b[0], "elem_b_0")
+  assert_eq(f4l_arr_write_field(arrs, true, 0, true), "elem_a_0!")
+  assert_eq(arrs.a[0], "rep_a_0")
+  assert_eq(f4l_arr_write_field(arrs2, false, 0, false), "elem_b_0!")
+  assert_eq(arrs2.b[0], "rep_b_0")
+}
+
+///|
+let F4L_CONST_FALLBACK : String = f4l_mk_str("const_fb", 7)
+
+///|
+fn f4l_pos_field_or_const(t : Fusion4LiteTerm, flag : Bool) -> String {
+  let s = if flag { t.b } else { F4L_CONST_FALLBACK }
+  f4l_use(s)
+}
+
+///|
+fn f4l_neg_field_or_const_write(t : Fusion4LiteTerm, flag : Bool) -> String {
+  let s = if flag { t.b } else { F4L_CONST_FALLBACK }
+  t.b = f4l_mk_str("mut_b", t.n + 3)
+  f4l_use(s)
+}
+
+///|
+fn f4l_neg_single_arm_owned(t : Fusion4LiteTerm, flag : Bool) -> String {
+  let s = if flag { t.b } else { t.b + "_owned" }
+  t.b = f4l_mk_str("after_owned", t.n)
+  f4l_use(s)
+}
+
+///|
+test "fusion4 lite LConstRef and single-arm owned temp runtime" {
+  let t = Fusion4LiteTerm::{ alt: true, a: f4l_mk_str("a", 1), b: f4l_mk_str("b", 1), n: 1 }
+  assert_eq(f4l_pos_field_or_const(t, true), "b_1!")
+  assert_eq(f4l_pos_field_or_const(t, false), "const_fb_7!")
+  assert_eq(f4l_neg_field_or_const_write(t, true), "b_1!")
+  assert_eq(t.b, "mut_b_4")
+  assert_eq(f4l_pos_field_or_const(t, true), "mut_b_4!")
+  assert_eq(f4l_neg_field_or_const_write(t, false), "const_fb_7!")
+  assert_eq(f4l_neg_single_arm_owned(t, true), "mut_b_4!")
+  assert_eq(t.b, "after_owned_1")
+  assert_eq(f4l_neg_single_arm_owned(t, false), "after_owned_1_owned!")
+}
