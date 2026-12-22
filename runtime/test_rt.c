@@ -6461,6 +6461,192 @@ static void test_fs_lstat_kind(void) {
             pion_rc_dec(ps);
         }
     }
+    /* pion_cli_sha256_framed_files: empty, single/multi (embedded NUL keys,
+     * raw 0x80..0xFF bytes, boundaries 0..65537), and malformed/invalid rejection */
+    {
+        static const char EMPTY_SHA[] = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+        char *f0 = pion_cli_sha256_framed_files("", 0);
+        assert(f0 && strcmp(f0, EMPTY_SHA) == 0);
+        free(f0);
+        char *fnull = pion_cli_sha256_framed_files(NULL, 0);
+        assert(fnull && strcmp(fnull, EMPTY_SHA) == 0);
+        free(fnull);
+
+        /* Single file across all boundary lengths 0..65537 */
+        char key_a[] = "pkg_a\0""0";
+        size_t key_a_len = sizeof(key_a) - 1u;
+        size_t file_plen = strlen(file);
+        for (size_t ci = 0; ci < sizeof(sha_cases) / sizeof(sha_cases[0]); ci++) {
+            size_t dlen = sha_cases[ci].len;
+            f = fopen(file, "wb");
+            assert(f);
+            if (dlen > 0) assert(fwrite(pat, 1, dlen, f) == dlen);
+            fclose(f);
+
+            char sp[768];
+            int sn = snprintf(sp, sizeof(sp), "%zu:", key_a_len);
+            assert(sn > 0);
+            size_t sp_pos = (size_t)sn;
+            memcpy(sp + sp_pos, key_a, key_a_len);
+            sp_pos += key_a_len;
+            sn = snprintf(sp + sp_pos, sizeof(sp) - sp_pos, "%zu:", file_plen);
+            assert(sn > 0);
+            sp_pos += (size_t)sn;
+            memcpy(sp + sp_pos, file, file_plen);
+            sp_pos += file_plen;
+
+            char sz_str[32];
+            int szn = snprintf(sz_str, sizeof(sz_str), "%zu", dlen);
+            assert(szn > 0);
+            size_t frame_len = key_a_len + 1u + (size_t)szn + 1u + dlen;
+            unsigned char *frame = (unsigned char *)malloc(frame_len);
+            assert(frame != NULL);
+            size_t fp_pos = 0;
+            memcpy(frame + fp_pos, key_a, key_a_len);
+            fp_pos += key_a_len;
+            frame[fp_pos++] = 0;
+            memcpy(frame + fp_pos, sz_str, (size_t)szn);
+            fp_pos += (size_t)szn;
+            frame[fp_pos++] = 0;
+            if (dlen > 0) memcpy(frame + fp_pos, pat, dlen);
+
+            char *want = pion_cli_sha256_bytes(frame, (int64_t)frame_len);
+            char *got = pion_cli_sha256_framed_files(sp, (int64_t)sp_pos);
+            assert(want && got && strcmp(got, want) == 0);
+            free(want);
+            free(got);
+            free(frame);
+        }
+
+        /* Multi-file: raw 0x80..0xFF + embedded NUL keys + >64 KiB file */
+        char file2[640];
+        snprintf(file2, sizeof(file2), "%s/framed_raw.bin", base);
+        f = fopen(file, "wb");
+        assert(f);
+        assert(fwrite(pat, 1, 65537, f) == 65537);
+        fclose(f);
+        f = fopen(file2, "wb");
+        assert(f);
+        assert(fwrite(raw_b, 1, sizeof(raw_b), f) == sizeof(raw_b));
+        fclose(f);
+        char key_b[] = "pkg_b\0""12";
+        size_t key_b_len = sizeof(key_b) - 1u;
+        size_t file2_plen = strlen(file2);
+        char mspec[2048];
+        size_t mp = 0;
+        int mn = snprintf(mspec + mp, sizeof(mspec) - mp, "%zu:", key_a_len);
+        assert(mn > 0); mp += (size_t)mn;
+        memcpy(mspec + mp, key_a, key_a_len); mp += key_a_len;
+        mn = snprintf(mspec + mp, sizeof(mspec) - mp, "%zu:", file_plen);
+        assert(mn > 0); mp += (size_t)mn;
+        memcpy(mspec + mp, file, file_plen); mp += file_plen;
+        mn = snprintf(mspec + mp, sizeof(mspec) - mp, "%zu:", key_b_len);
+        assert(mn > 0); mp += (size_t)mn;
+        memcpy(mspec + mp, key_b, key_b_len); mp += key_b_len;
+        mn = snprintf(mspec + mp, sizeof(mspec) - mp, "%zu:", file2_plen);
+        assert(mn > 0); mp += (size_t)mn;
+        memcpy(mspec + mp, file2, file2_plen); mp += file2_plen;
+
+        size_t mf_cap = key_a_len + 16u + 65537u + key_b_len + 16u + sizeof(raw_b);
+        unsigned char *mframe = (unsigned char *)malloc(mf_cap);
+        assert(mframe != NULL);
+        size_t mfp = 0;
+        memcpy(mframe + mfp, key_a, key_a_len); mfp += key_a_len;
+        mframe[mfp++] = 0; memcpy(mframe + mfp, "65537", 5); mfp += 5; mframe[mfp++] = 0;
+        memcpy(mframe + mfp, pat, 65537); mfp += 65537;
+        memcpy(mframe + mfp, key_b, key_b_len); mfp += key_b_len;
+        mframe[mfp++] = 0; memcpy(mframe + mfp, "128", 3); mfp += 3; mframe[mfp++] = 0;
+        memcpy(mframe + mfp, raw_b, sizeof(raw_b)); mfp += sizeof(raw_b);
+
+        char *mwant = pion_cli_sha256_bytes(mframe, (int64_t)mfp);
+        char *mgot = pion_cli_sha256_framed_files(mspec, (int64_t)mp);
+        assert(mwant && mgot && strcmp(mgot, mwant) == 0);
+        free(mwant);
+        free(mgot);
+        free(mframe);
+        assert(remove(file2) == 0);
+
+        /* Error rejections */
+        assert(pion_cli_sha256_framed_files(NULL, 1) == NULL);
+        assert(pion_cli_sha256_framed_files("x", -1) == NULL);
+        assert(pion_cli_sha256_framed_files("+1:a1:x", 7) == NULL);
+        assert(pion_cli_sha256_framed_files("-1:a1:x", 7) == NULL);
+        assert(pion_cli_sha256_framed_files("a:b1:x", 6) == NULL);
+        assert(pion_cli_sha256_framed_files(":1:x", 4) == NULL);
+        assert(pion_cli_sha256_framed_files("123", 3) == NULL);
+        assert(pion_cli_sha256_framed_files("999999999999999999999999999999:a", 32) == NULL);
+        assert(pion_cli_sha256_framed_files("5:ab", 4) == NULL);
+        assert(pion_cli_sha256_framed_files("1:a5:xy", 7) == NULL);
+        assert(pion_cli_sha256_framed_files("1:a0:", 5) == NULL);
+        assert(pion_cli_sha256_framed_files("01:a1:x", 7) == NULL);
+        assert(pion_cli_sha256_framed_files("00:1:x", 6) == NULL);
+        const char nul_path_spec[] = "1:a3:a\0b";
+        assert(pion_cli_sha256_framed_files(nul_path_spec, (int64_t)(sizeof(nul_path_spec) - 1u)) == NULL);
+
+        char bad_spec[1024];
+        int bn = snprintf(bad_spec, sizeof(bad_spec), "1:a0%zu:%s", file_plen, file);
+        assert(bn > 0 && pion_cli_sha256_framed_files(bad_spec, (int64_t)bn) == NULL);
+        bn = snprintf(bad_spec, sizeof(bad_spec), "1:a%zu:%s!", file_plen, file);
+        assert(bn > 0 && pion_cli_sha256_framed_files(bad_spec, (int64_t)bn) == NULL);
+        bn = snprintf(bad_spec, sizeof(bad_spec), "1:a%zu:%s", strlen(missing), missing);
+        assert(bn > 0 && pion_cli_sha256_framed_files(bad_spec, (int64_t)bn) == NULL);
+        bn = snprintf(bad_spec, sizeof(bad_spec), "1:a%zu:%s", strlen(base), base);
+        assert(bn > 0 && pion_cli_sha256_framed_files(bad_spec, (int64_t)bn) == NULL);
+
+#ifndef _WIN32
+        /* Heap path buffer (>= 512 bytes) via repeated "/./" segments */
+        f = fopen(file, "wb");
+        assert(f);
+        assert(fwrite("longp", 1, 5, f) == 5);
+        fclose(f);
+        const char *slash = strrchr(file, '/');
+        assert(slash != NULL);
+        size_t dir_len = (size_t)(slash - file);
+        char long_path[1024];
+        assert(dir_len < 400);
+        memcpy(long_path, file, dir_len);
+        size_t lp_len = dir_len;
+        while (lp_len < 520) {
+            memcpy(long_path + lp_len, "/.", 2);
+            lp_len += 2;
+        }
+        size_t tail_len = strlen(slash);
+        assert(lp_len + tail_len + 1u < sizeof(long_path));
+        memcpy(long_path + lp_len, slash, tail_len + 1u);
+        lp_len += tail_len;
+        assert(lp_len >= 512u);
+        char long_spec[1200];
+        int lsn = snprintf(long_spec, sizeof(long_spec), "0:%zu:%s", lp_len, long_path);
+        assert(lsn > 0);
+        const char long_frame[] = "\0" "5" "\0" "longp";
+        char *lwant = pion_cli_sha256_bytes(long_frame, (int64_t)(sizeof(long_frame) - 1u));
+        char *lgot = pion_cli_sha256_framed_files(long_spec, (int64_t)lsn);
+        assert(lwant && lgot && strcmp(lgot, lwant) == 0);
+        free(lwant);
+        free(lgot);
+
+        /* POSIX FIFO must fail immediately without blocking */
+        char fifo_p[640];
+        snprintf(fifo_p, sizeof(fifo_p), "%s/framed.fifo", base);
+        assert(mkfifo(fifo_p, 0600) == 0);
+        bn = snprintf(bad_spec, sizeof(bad_spec), "1:a%zu:%s", strlen(fifo_p), fifo_p);
+        assert(bn > 0 && pion_cli_sha256_framed_files(bad_spec, (int64_t)bn) == NULL);
+        assert(remove(fifo_p) == 0);
+
+        /* Sparse file > INT32_MAX must be rejected (skip if filesystem refuses ftruncate) */
+        char big_p[640];
+        snprintf(big_p, sizeof(big_p), "%s/framed_over2g.bin", base);
+        int bfd = open(big_p, O_RDWR | O_CREAT | O_TRUNC, 0600);
+        assert(bfd >= 0);
+        int ft_rc = ftruncate(bfd, (off_t)INT32_MAX + (off_t)1);
+        close(bfd);
+        if (ft_rc == 0) {
+            bn = snprintf(bad_spec, sizeof(bad_spec), "1:a%zu:%s", strlen(big_p), big_p);
+            assert(bn > 0 && pion_cli_sha256_framed_files(bad_spec, (int64_t)bn) == NULL);
+        }
+        assert(unlink(big_p) == 0);
+#endif
+    }
     free(pat);
     /* pion_cli_path_change_ms / pion_cli_lpath_change_ms */
     assert(pion_cli_path_change_ms(NULL) == -1);

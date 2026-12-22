@@ -4342,46 +4342,285 @@ static void pion_cli_sha256_block(uint32_t st[8], const uint8_t blk[64]) {
     pion_cli_sha256_blocks(st, blk, 1);
 }
 
-char *pion_cli_sha256_bytes(const void *data, int64_t len) {
-    uint32_t state[8] = {
-        0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
-        0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u
-    };
-    const uint8_t *bytes = (data && len > 0) ? (const uint8_t *)data : (const uint8_t *)"";
-    size_t ulen = (data && len > 0) ? (size_t)len : 0u;
-    size_t nblocks = ulen >> 6;
-    if (nblocks > 0) {
-        pion_cli_sha256_blocks(state, bytes, nblocks);
-    }
-    size_t rem = ulen & 63u;
+typedef struct PionCliSha256Ctx {
+    uint32_t state[8];
     uint8_t tail[64];
-    if (rem > 0) {
-        memcpy(tail, bytes + (nblocks << 6), rem);
-    }
-    uint64_t bit_len = (uint64_t)ulen * 8ULL;
-    tail[rem++] = 0x80u;
-    if (rem > 56) {
-        memset(tail + rem, 0, 64 - rem);
-        pion_cli_sha256_block(state, tail);
-        rem = 0;
-    }
-    memset(tail + rem, 0, 56 - rem);
-    for (int i = 0; i < 8; i++) {
-        tail[56 + i] = (uint8_t)((bit_len >> (56 - i * 8)) & 0xFFu);
-    }
-    pion_cli_sha256_block(state, tail);
+    size_t tail_len;
+    uint64_t total_bytes;
+} PionCliSha256Ctx;
 
-    char *out = (char *)malloc(65);
-    if (!out) return NULL;
+static void pion_cli_sha256_init(PionCliSha256Ctx *ctx) {
+    ctx->state[0] = 0x6a09e667u;
+    ctx->state[1] = 0xbb67ae85u;
+    ctx->state[2] = 0x3c6ef372u;
+    ctx->state[3] = 0xa54ff53au;
+    ctx->state[4] = 0x510e527fu;
+    ctx->state[5] = 0x9b05688cu;
+    ctx->state[6] = 0x1f83d9abu;
+    ctx->state[7] = 0x5be0cd19u;
+    ctx->tail_len = 0;
+    ctx->total_bytes = 0;
+}
+
+static void pion_cli_sha256_update(PionCliSha256Ctx *ctx, const uint8_t *data, size_t len) {
+    if (len == 0) return;
+    ctx->total_bytes += (uint64_t)len;
+    size_t off = 0;
+    if (ctx->tail_len > 0) {
+        size_t need = 64u - ctx->tail_len;
+        size_t take = len < need ? len : need;
+        memcpy(ctx->tail + ctx->tail_len, data, take);
+        ctx->tail_len += take;
+        off += take;
+        if (ctx->tail_len == 64u) {
+            pion_cli_sha256_block(ctx->state, ctx->tail);
+            ctx->tail_len = 0;
+        }
+    }
+    size_t full = (len - off) >> 6;
+    if (full > 0) {
+        pion_cli_sha256_blocks(ctx->state, data + off, full);
+        off += full << 6;
+    }
+    if (off < len) {
+        ctx->tail_len = len - off;
+        memcpy(ctx->tail, data + off, ctx->tail_len);
+    }
+}
+
+static void pion_cli_sha256_finish_hex_buf(PionCliSha256Ctx *ctx, char out[65]) {
+    uint64_t bit_len = ctx->total_bytes * 8ULL;
+    ctx->tail[ctx->tail_len++] = 0x80u;
+    if (ctx->tail_len > 56u) {
+        memset(ctx->tail + ctx->tail_len, 0, 64u - ctx->tail_len);
+        pion_cli_sha256_block(ctx->state, ctx->tail);
+        ctx->tail_len = 0;
+    }
+    memset(ctx->tail + ctx->tail_len, 0, 56u - ctx->tail_len);
+    for (int i = 0; i < 8; i++) {
+        ctx->tail[56 + i] = (uint8_t)((bit_len >> (56 - i * 8)) & 0xFFu);
+    }
+    pion_cli_sha256_block(ctx->state, ctx->tail);
+
     static const char HEX[] = "0123456789abcdef";
     for (int i = 0; i < 8; i++) {
-        uint32_t w = state[i];
+        uint32_t w = ctx->state[i];
         for (int j = 0; j < 8; j++) {
             out[i * 8 + j] = HEX[(w >> (28 - j * 4)) & 0xFu];
         }
     }
     out[64] = '\0';
+}
+
+static char *pion_cli_sha256_finish_hex(PionCliSha256Ctx *ctx) {
+    char *out = (char *)malloc(65);
+    if (!out) return NULL;
+    pion_cli_sha256_finish_hex_buf(ctx, out);
     return out;
+}
+
+static int pion_cli_parse_dec_len(const uint8_t *buf, size_t total, size_t *pos, size_t *out_len) {
+    size_t p = *pos;
+    size_t val = 0;
+    size_t digits = 0;
+    while (p < total) {
+        uint8_t c = buf[p];
+        if (c == ':') {
+            if (digits == 0) return 0;
+            *pos = p + 1u;
+            *out_len = val;
+            return 1;
+        }
+        if (c < '0' || c > '9') return 0;
+        if (digits == 1u && val == 0u) return 0;
+        size_t d = (size_t)(c - '0');
+        if (val > (SIZE_MAX - d) / 10u) return 0;
+        val = val * 10u + d;
+        digits++;
+        p++;
+    }
+    return 0;
+}
+
+char *pion_cli_sha256_bytes(const void *data, int64_t len) {
+    PionCliSha256Ctx ctx;
+    pion_cli_sha256_init(&ctx);
+    if (data && len > 0) {
+        pion_cli_sha256_update(&ctx, (const uint8_t *)data, (size_t)len);
+    }
+    return pion_cli_sha256_finish_hex(&ctx);
+}
+
+/* Stream SHA-256 over framed file records: <key_len>:<key><path_len>:<path>.
+ * Each file is opened once and checked for regular type and exact byte count
+ * before hashing `key + '\0' + decimal(size) + '\0' + file_bytes`. */
+char *pion_cli_sha256_framed_files(const void *spec, int64_t spec_len) {
+    if (spec_len < 0 || (!spec && spec_len > 0) || (uint64_t)spec_len > (uint64_t)SIZE_MAX) {
+        return NULL;
+    }
+    PionCliSha256Ctx ctx;
+    pion_cli_sha256_init(&ctx);
+    if (spec_len == 0) {
+        return pion_cli_sha256_finish_hex(&ctx);
+    }
+    uint8_t *io_buf = (uint8_t *)malloc(65536);
+    if (!io_buf) return NULL;
+    const uint8_t *buf = (const uint8_t *)spec;
+    size_t total = (size_t)spec_len;
+    size_t pos = 0;
+    char path_stack[512];
+    while (pos < total) {
+        size_t key_len = 0;
+        size_t path_len = 0;
+        if (!pion_cli_parse_dec_len(buf, total, &pos, &key_len) || key_len > total - pos) {
+            free(io_buf);
+            return NULL;
+        }
+        const uint8_t *key = buf + pos;
+        pos += key_len;
+        if (!pion_cli_parse_dec_len(buf, total, &pos, &path_len) ||
+            path_len == 0 || path_len > total - pos) {
+            free(io_buf);
+            return NULL;
+        }
+        const uint8_t *path_raw = buf + pos;
+        pos += path_len;
+        if (memchr(path_raw, 0, path_len) != NULL) {
+            free(io_buf);
+            return NULL;
+        }
+        char *path = path_stack;
+        if (path_len >= sizeof(path_stack)) {
+            path = (char *)malloc(path_len + 1u);
+            if (!path) {
+                free(io_buf);
+                return NULL;
+            }
+        }
+        memcpy(path, path_raw, path_len);
+        path[path_len] = '\0';
+#ifdef _WIN32
+        wchar_t *wp = pion_cli_utf8_to_wide(path, path_len);
+        if (path != path_stack) free(path);
+        if (!wp) {
+            free(io_buf);
+            return NULL;
+        }
+        HANDLE h = CreateFileW(wp, GENERIC_READ,
+                               FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                               NULL, OPEN_EXISTING,
+                               FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, NULL);
+        free(wp);
+        if (h == INVALID_HANDLE_VALUE) {
+            free(io_buf);
+            return NULL;
+        }
+        BY_HANDLE_FILE_INFORMATION fi;
+        LARGE_INTEGER li;
+        if (GetFileType(h) != FILE_TYPE_DISK ||
+            !GetFileInformationByHandle(h, &fi) ||
+            (fi.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ||
+            !GetFileSizeEx(h, &li) ||
+            li.QuadPart < 0 ||
+            li.QuadPart > INT32_MAX) {
+            CloseHandle(h);
+            free(io_buf);
+            return NULL;
+        }
+        uint64_t sz = (uint64_t)li.QuadPart;
+        pion_cli_sha256_update(&ctx, key, key_len);
+        char hdr[32];
+        hdr[0] = '\0';
+        int hn = snprintf(hdr + 1, sizeof(hdr) - 1, "%llu", (unsigned long long)sz);
+        if (hn <= 0 || (size_t)hn >= sizeof(hdr) - 2u) {
+            CloseHandle(h);
+            free(io_buf);
+            return NULL;
+        }
+        hdr[1 + hn] = '\0';
+        pion_cli_sha256_update(&ctx, (const uint8_t *)hdr, (size_t)hn + 2u);
+        uint64_t got = 0;
+        for (;;) {
+            DWORD n = 0;
+            if (!ReadFile(h, io_buf, 65536u, &n, NULL)) {
+                CloseHandle(h);
+                free(io_buf);
+                return NULL;
+            }
+            if (n == 0) break;
+            if ((uint64_t)n > sz - got) {
+                CloseHandle(h);
+                free(io_buf);
+                return NULL;
+            }
+            got += (uint64_t)n;
+            pion_cli_sha256_update(&ctx, io_buf, (size_t)n);
+        }
+        CloseHandle(h);
+        if (got != sz) {
+            free(io_buf);
+            return NULL;
+        }
+#else
+        int fd;
+        do {
+            fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOCTTY);
+        } while (fd < 0 && errno == EINTR);
+        if (path != path_stack) free(path);
+        if (fd < 0) {
+            free(io_buf);
+            return NULL;
+        }
+        struct stat st;
+        if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 ||
+            (uint64_t)st.st_size > (uint64_t)INT32_MAX) {
+            close(fd);
+            free(io_buf);
+            return NULL;
+        }
+        uint64_t sz = (uint64_t)st.st_size;
+        pion_cli_sha256_update(&ctx, key, key_len);
+        char hdr[32];
+        hdr[0] = '\0';
+        int hn = snprintf(hdr + 1, sizeof(hdr) - 1, "%llu", (unsigned long long)sz);
+        if (hn <= 0 || (size_t)hn >= sizeof(hdr) - 2u) {
+            close(fd);
+            free(io_buf);
+            return NULL;
+        }
+        hdr[1 + hn] = '\0';
+        pion_cli_sha256_update(&ctx, (const uint8_t *)hdr, (size_t)hn + 2u);
+        uint64_t got = 0;
+        for (;;) {
+            ssize_t r = read(fd, io_buf, 65536);
+            if (r > 0) {
+                size_t n = (size_t)r;
+                if ((uint64_t)n > sz - got) {
+                    close(fd);
+                    free(io_buf);
+                    return NULL;
+                }
+                got += (uint64_t)n;
+                pion_cli_sha256_update(&ctx, io_buf, n);
+            } else if (r == 0) {
+                break;
+            } else if (errno == EINTR) {
+                continue;
+            } else {
+                close(fd);
+                free(io_buf);
+                return NULL;
+            }
+        }
+        close(fd);
+        if (got != sz) {
+            free(io_buf);
+            return NULL;
+        }
+#endif
+    }
+    free(io_buf);
+    return pion_cli_sha256_finish_hex(&ctx);
 }
 
 static int pion_cli_read_file_chunk(void *file, uint8_t *buf, size_t *n) {
@@ -4426,72 +4665,19 @@ char *pion_cli_sha256_file(const char *path) {
 static char *pion_cli_sha256_stream(void *file, int (*read_chunk)(void *, unsigned char *, size_t *)) {
     uint8_t *io_buf = (uint8_t *)malloc(65536);
     if (!io_buf) return NULL;
-    uint32_t state[8] = {
-        0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
-        0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u
-    };
-    uint8_t tail[64];
-    size_t tail_len = 0;
-    uint64_t total_bytes = 0;
+    PionCliSha256Ctx ctx;
+    pion_cli_sha256_init(&ctx);
     for (;;) {
         size_t n = 65536;
         if (!read_chunk(file, io_buf, &n)) {
             free(io_buf);
             return NULL;
         }
-        if (n > 0) {
-            total_bytes += (uint64_t)n;
-            size_t off = 0;
-            if (tail_len > 0) {
-                size_t need = 64 - tail_len;
-                size_t take = n < need ? n : need;
-                memcpy(tail + tail_len, io_buf, take);
-                tail_len += take;
-                off += take;
-                if (tail_len == 64) {
-                    pion_cli_sha256_block(state, tail);
-                    tail_len = 0;
-                }
-            }
-            size_t full = (n - off) >> 6;
-            if (full > 0) {
-                pion_cli_sha256_blocks(state, io_buf + off, full);
-                off += full << 6;
-            }
-            if (off < n) {
-                tail_len = n - off;
-                memcpy(tail, io_buf + off, tail_len);
-            }
-        } else {
-            break;
-        }
+        if (n == 0) break;
+        pion_cli_sha256_update(&ctx, io_buf, n);
     }
     free(io_buf);
-
-    uint64_t bit_len = total_bytes * 8ULL;
-    tail[tail_len++] = 0x80u;
-    if (tail_len > 56) {
-        memset(tail + tail_len, 0, 64 - tail_len);
-        pion_cli_sha256_block(state, tail);
-        tail_len = 0;
-    }
-    memset(tail + tail_len, 0, 56 - tail_len);
-    for (int i = 0; i < 8; i++) {
-        tail[56 + i] = (uint8_t)((bit_len >> (56 - i * 8)) & 0xFFu);
-    }
-    pion_cli_sha256_block(state, tail);
-
-    char *out = (char *)malloc(65);
-    if (!out) return NULL;
-    static const char HEX[] = "0123456789abcdef";
-    for (int i = 0; i < 8; i++) {
-        uint32_t w = state[i];
-        for (int j = 0; j < 8; j++) {
-            out[i * 8 + j] = HEX[(w >> (28 - j * 4)) & 0xFu];
-        }
-    }
-    out[64] = '\0';
-    return out;
+    return pion_cli_sha256_finish_hex(&ctx);
 }
 
 /* Stream SHA-256 of a regular file on one open fd with pre/post fstat binding.
@@ -4522,39 +4708,12 @@ char *pion_cli_sha256_file_with_fp(const char *path, int64_t racy_ms) {
         close(fd);
         return NULL;
     }
-    uint32_t state[8] = {
-        0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
-        0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u
-    };
-    uint8_t tail[64];
-    size_t tail_len = 0;
-    uint64_t total_bytes = 0;
+    PionCliSha256Ctx ctx;
+    pion_cli_sha256_init(&ctx);
     for (;;) {
         ssize_t r = read(fd, io_buf, 65536);
         if (r > 0) {
-            size_t n = (size_t)r;
-            total_bytes += (uint64_t)n;
-            size_t off = 0;
-            if (tail_len > 0) {
-                size_t need = 64 - tail_len;
-                size_t take = n < need ? n : need;
-                memcpy(tail + tail_len, io_buf, take);
-                tail_len += take;
-                off += take;
-                if (tail_len == 64) {
-                    pion_cli_sha256_block(state, tail);
-                    tail_len = 0;
-                }
-            }
-            size_t full = (n - off) >> 6;
-            if (full > 0) {
-                pion_cli_sha256_blocks(state, io_buf + off, full);
-                off += full << 6;
-            }
-            if (off < n) {
-                tail_len = n - off;
-                memcpy(tail, io_buf + off, tail_len);
-            }
+            pion_cli_sha256_update(&ctx, io_buf, (size_t)r);
         } else if (r == 0) {
             break;
         } else if (errno == EINTR) {
@@ -4570,32 +4729,12 @@ char *pion_cli_sha256_file_with_fp(const char *path, int64_t racy_ms) {
     int ok2 = (fstat(fd, &st2) == 0);
     close(fd);
 
-    uint64_t bit_len = total_bytes * 8ULL;
-    tail[tail_len++] = 0x80u;
-    if (tail_len > 56) {
-        memset(tail + tail_len, 0, 64 - tail_len);
-        pion_cli_sha256_block(state, tail);
-        tail_len = 0;
-    }
-    memset(tail + tail_len, 0, 56 - tail_len);
-    for (int i = 0; i < 8; i++) {
-        tail[56 + i] = (uint8_t)((bit_len >> (56 - i * 8)) & 0xFFu);
-    }
-    pion_cli_sha256_block(state, tail);
-
     char hex[65];
-    static const char HEX[] = "0123456789abcdef";
-    for (int i = 0; i < 8; i++) {
-        uint32_t w = state[i];
-        for (int j = 0; j < 8; j++) {
-            hex[i * 8 + j] = HEX[(w >> (28 - j * 4)) & 0xFu];
-        }
-    }
-    hex[64] = '\0';
+    pion_cli_sha256_finish_hex_buf(&ctx, hex);
 
     int use_fp = ok1 && ok2 && fp1[0] == 's' &&
                  pion_cli_stat_same(&st1, &st2) &&
-                 (uint64_t)st1.st_size == total_bytes;
+                 (uint64_t)st1.st_size == ctx.total_bytes;
     const char *fp_body = use_fp ? (fp1 + 2) : "";
     size_t fp_len = strlen(fp_body);
     char *out = (char *)malloc(fp_len + 1u + 64u + 1u);

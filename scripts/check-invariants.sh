@@ -315,9 +315,9 @@ def cli_seams_self_test() -> list:
 # `cas_tag_key`; split and merge select by that tag alone.
 CAS_TAG_CALLERS = {"cas_portable_tag", "cas_tag_key", "drv_front_fp_of", "drv_compute_self_fp"}
 CAS_TAG_READERS = {"cas_fp_is_semantic", "drv_is_cas_hex_key"}
-CAS_KEY_FNS = {"cas_compute_key", "cas_compute_unit_key", "drv_chunk_key", "drv_fsum_key", "embed_blob_obj_key", "drv_embed_k1"}
+CAS_KEY_FNS = {"cas_compute_key", "cas_compute_key_with", "cas_compute_unit_key", "drv_chunk_key", "drv_fsum_key", "embed_blob_obj_key", "drv_embed_k1"}
 # Key functions whose local `fp` may be the ABI fallback: the class must come from the caller's fingerprint.
-CAS_FALLBACK_FP_FNS = {"cas_compute_key", "cas_compute_unit_key"}
+CAS_FALLBACK_FP_FNS = {"cas_compute_key", "cas_compute_key_with", "cas_compute_unit_key"}
 
 
 # The CAS key builders are the whole cli package (split across files) and core/cas.pion.
@@ -518,7 +518,7 @@ def pionc_build_self_test() -> list:
 
 def cas_class_self_test() -> list:
     base = {
-        "core/cas.pion": 'pub fn cas_portable_tag() -> String {\n  "p"\n}\n\npub fn cas_fp_is_semantic(fp : String) -> Bool {\n  fp.code_unit_at(0) == 112\n}\n\npub fn cas_tag_key(fp : String, h : String) -> String {\n  if cas_fp_is_semantic(fp) { cas_portable_tag() + h } else { h }\n}\n\npub fn cas_compute_key() -> String {\n  let fp = if compiler_fp.length() > 0 { compiler_fp } else { abi() }\n  sb.write_string(fp)\n  cas_tag_key(compiler_fp, cas_sha256_hex(sb.to_string()))\n}\n\npub fn cas_compute_unit_key() -> String {\n  sb.write_string(compiler_fp)\n  cas_tag_key(compiler_fp, cas_sha256_hex(sb.to_string()))\n}\n\npub fn embed_blob_obj_key() -> String {\n  cas_tag_key(fp, sha256_hex(fp + h))\n}\n',
+        "core/cas.pion": 'pub fn cas_portable_tag() -> String {\n  "p"\n}\n\npub fn cas_fp_is_semantic(fp : String) -> Bool {\n  fp.code_unit_at(0) == 112\n}\n\npub fn cas_tag_key(fp : String, h : String) -> String {\n  if cas_fp_is_semantic(fp) { cas_portable_tag() + h } else { h }\n}\n\npub fn cas_compute_key_with() -> String {\n  let fp = if compiler_fp.length() > 0 { compiler_fp } else { abi() }\n  cas_tag_key(compiler_fp, hash_fn(fp))\n}\n\npub fn cas_compute_key() -> String {\n  let fp = if compiler_fp.length() > 0 { compiler_fp } else { abi() }\n  sb.write_string(fp)\n  cas_tag_key(compiler_fp, cas_sha256_hex(sb.to_string()))\n}\n\npub fn cas_compute_unit_key() -> String {\n  sb.write_string(compiler_fp)\n  cas_tag_key(compiler_fp, cas_sha256_hex(sb.to_string()))\n}\n\npub fn embed_blob_obj_key() -> String {\n  cas_tag_key(fp, sha256_hex(fp + h))\n}\n',
         "cli/main.pion": 'fn drv_chunk_key() -> String {\n  cas_tag_key(fp, sha256_hex(fp + h))\n}\n\nfn drv_fsum_key() -> String {\n  sb.write_string(fp)\n  cas_tag_key(fp, sha256_hex(sb.to_string()))\n}\n\nfn drv_embed_k1() -> String {\n  cas_tag_key(k0, sha256_hex(k0 + h))\n}\n\nfn drv_front_fp_of() -> String {\n  cas_portable_tag() + x\n}\n\nfn drv_build() -> Unit {\n  let wasm_bin_key = cas_tag_key(a, sha256_hex(a + b))\n  let s = "q" // "p"\n}\n',
     }
     bad = {
@@ -528,8 +528,10 @@ def cas_class_self_test() -> list:
         "tag literal outside main.pion": ("cli/unit_build.pion", 'fn drv_obj_key() -> String {\n  "p" + h\n}\n', False),
         "tag read outside main.pion": ("cli/ws_dag.pion", 'fn drv_is_portable(k : String) -> Bool {\n  str_code_at(k, 0) != 112\n}\n', False),
         "untagged key fn": ("core/cas.pion", 'pub fn cas_compute_unit_key() -> String {\n  cas_sha256_hex(s)\n}\n', True),
+        "untagged key_with fn": ("core/cas.pion", 'pub fn cas_compute_key_with() -> String {\n  hash_fn(s)\n}\n', True),
         "first-letter tag check": ("core/cas.pion", 'pub fn cas_tag_key(fp : String, h : String) -> String {\n  if fp.code_unit_at(0) == 112 { cas_portable_tag() + h } else { h }\n}\n', True),
         "ABI fallback tagged": ("core/cas.pion", 'pub fn cas_compute_key() -> String {\n  cas_tag_key(fp, h)\n}\n', True),
+        "ABI fallback tagged in key_with": ("core/cas.pion", 'pub fn cas_compute_key_with() -> String {\n  cas_tag_key(fp, h)\n}\n', True),
         "class from a conditional": ("cli/main.pion", 'fn drv_build() -> Unit {\n  let wasm_bin_key = cas_tag_key(if raw { wasm_fp } else { "" }, sha256_hex(wasm_fp + x))\n}\n', True),
         "class from an unhashed fingerprint": ("cli/main.pion", 'fn drv_chunk_key() -> String {\n  cas_tag_key(front, sha256_hex("chunk-v1|" + host))\n}\n', True),
         "fingerprint used but not hashed": ("cli/main.pion", 'fn drv_chunk_key() -> String {\n  let _ = "trace:" + chunk_fp\n  let t = "x" + chunk_fp\n  cas_tag_key(chunk_fp, sha256_hex("chunk-v1|" + text))\n}\n', True),

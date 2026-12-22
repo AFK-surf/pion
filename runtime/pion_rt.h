@@ -426,6 +426,7 @@ void     pion_cli_fd_close(int64_t fd);
 int32_t  pion_fs_lstat_kind(const char *path);
 char    *pion_cli_sha256_file(const char *path);
 char    *pion_cli_sha256_bytes(const void *data, int64_t len);
+char    *pion_cli_sha256_framed_files(const void *spec, int64_t spec_len);
 void    *pion_cli_embed_read(const char *path, const char *root, int64_t cap);
 int64_t  pion_cli_path_change_ms(const char *path);
 int64_t  pion_cli_lpath_change_ms(const char *path);
