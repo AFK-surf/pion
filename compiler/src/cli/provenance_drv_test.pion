@@ -143,3 +143,98 @@ test "drv_prov_inputs parallel jobs=4 matches serial jobs=1 byte-for-byte" (w : 
   assert_eq(e1, e4)
   drv_rm_rf(w, d)
 }
+
+///|
+test "drv_prov_layer1_files matches prov_layer1 and rejects invalid inputs" (w : World) {
+  let d = cas_batch_test_dir(w)
+  let empty_want = match prov_layer1([]) {
+    Some(h) => h
+    None => panic("expected empty layer1")
+  }
+  let empty_got = match drv_prov_layer1_files([], []) {
+    Ok(h) => h
+    Err(e) => panic("empty layer1 files: " + e)
+  }
+  assert_eq(empty_got, empty_want)
+
+  let p_a0 = d + "/a0.o"
+  let p_b0 = d + "/b0.o"
+  let p_b1 = d + "/b1.o"
+  let data_a0 = "single-object-payload"
+  let data_b0 = "\u{0}\x80\xFF" + prov_drv_test_pad("obj\u{0}\x80\xFF", 65540)
+  let data_b1 = ""
+  if fs_write(w, p_a0, data_a0) is Err(e) { panic("write a0: " + e) }
+  if fs_write(w, p_b0, data_b0) is Err(e) { panic("write b0: " + e) }
+  if fs_write(w, p_b1, data_b1) is Err(e) { panic("write b1: " + e) }
+
+  let single_want = match prov_layer1([ProvUnit::{ pkg_id: "a", unit_name: "0", data: data_a0 }]) {
+    Some(h) => h
+    None => panic("expected single layer1")
+  }
+  let single_got = match drv_prov_layer1_files([p_a0], [("a", 1)]) {
+    Ok(h) => h
+    Err(e) => panic("single layer1 files: " + e)
+  }
+  assert_eq(single_got, single_want)
+
+  // Unsorted groups with binary >64 KiB file and empty file must match prov_layer1.
+  let multi_want = match prov_layer1([
+    ProvUnit::{ pkg_id: "pkg_b", unit_name: "0", data: data_b0 },
+    ProvUnit::{ pkg_id: "pkg_b", unit_name: "1", data: data_b1 },
+    ProvUnit::{ pkg_id: "pkg_a", unit_name: "0", data: data_a0 },
+  ]) {
+    Some(h) => h
+    None => panic("expected multi layer1")
+  }
+  let multi_got = match drv_prov_layer1_files([p_b0, p_b1, p_a0], [("pkg_b", 2), ("pkg_a", 1)]) {
+    Ok(h) => h
+    Err(e) => panic("multi layer1 files: " + e)
+  }
+  assert_eq(multi_got, multi_want)
+
+  // Invalid metadata errors.
+  assert_eq(drv_prov_layer1_files([p_a0], [("", 1)]), Err("invalid Pion object list"))
+  assert_eq(drv_prov_layer1_files([p_a0], [("a\u{0}b", 1)]), Err("invalid Pion object list"))
+  assert_eq(drv_prov_layer1_files([p_a0, p_b0], [("dup", 1), ("dup", 1)]), Err("invalid Pion object list"))
+  assert_eq(drv_prov_layer1_files([p_a0], [("a", -1)]), Err("invalid Pion object list"))
+  assert_eq(drv_prov_layer1_files([p_a0], [("a", 2)]), Err("invalid Pion object list"))
+
+  // Path / IO errors.
+  assert_eq(drv_prov_layer1_files([""], [("a", 1)]), Err("cannot hash Pion object list"))
+  assert_eq(drv_prov_layer1_files([p_a0 + "\u{0}x"], [("a", 1)]), Err("cannot hash Pion object list"))
+  assert_eq(
+    drv_prov_layer1_files([d + "/missing.o"], [("a", 1)]),
+    Err("cannot hash Pion object: " + d + "/missing.o (unreadable, non-regular, >2GiB, or modified during read)"),
+  )
+  assert_eq(
+    drv_prov_layer1_files([d], [("a", 1)]),
+    Err("cannot hash Pion object: " + d + " (unreadable, non-regular, >2GiB, or modified during read)"),
+  )
+
+  drv_rm_rf(w, d)
+}
+
+///|
+test "drv_sha256_str and cas_compute_key_with match core across 255/256/257, NUL, UTF-8, and fps" {
+  let base_utf8 = prov_drv_test_pad("a\u{0}你é", 250)
+  let s255 = slice_str(base_utf8 + "0123456789", 0, 255)
+  let s256 = slice_str(base_utf8 + "0123456789", 0, 256)
+  let s257 = slice_str(base_utf8 + "0123456789", 0, 257)
+  assert_eq(s255.length(), 255)
+  assert_eq(s256.length(), 256)
+  assert_eq(s257.length(), 257)
+  for s in [s255, s256, s257] {
+    assert_true(s.contains("\u{0}"), "fixture contains NUL")
+    assert_true(s.contains("你") && s.contains("é"), "fixture contains non-ASCII UTF-8")
+    assert_eq(drv_sha256_str(s), cas_sha256_hex(s))
+  }
+  let sem_fp = "p0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+  let paths = ["src/main.pion"]
+  let sources = [s257]
+  let sigs = ["dep\u{0}1:你好"]
+  for fp in ["", sem_fp] {
+    let want = cas_compute_key("pkg", paths, sources, sigs, "amd64_sysv", true, fp)
+    let got = cas_compute_key_with("pkg", paths, sources, sigs, "amd64_sysv", true, fp, drv_sha256_str)
+    assert_eq(got, want)
+  }
+}

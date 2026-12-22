@@ -450,6 +450,66 @@ fn drv_prov_manifest(p : DrvProv, target : String, kind : String, rt : String, l
   }
 }
 
+///| Stream Layer-1 provenance directly from object files via native SHA-256.
+fn drv_prov_layer1_files(
+  objects : Array[String],
+  groups : Array[(String, Int)],
+) -> Result[String, String] {
+  let by_key : Map[String, String] = Map([])
+  let mut pos = 0
+  for group in groups {
+    let (pkg_id, count) = group
+    if count < 0 || count > objects.length() - pos || pkg_id == "" || pkg_id.contains("\u{0}") {
+      return Err("invalid Pion object list")
+    }
+    for i in 0..<count {
+      let unit_name = i.to_string()
+      if unit_name.contains("\u{0}") { return Err("invalid Pion object list") }
+      let key = pkg_id + "\u{0}" + unit_name
+      if by_key.contains(key) { return Err("invalid Pion object list") }
+      let path = objects[pos]
+      if path == "" || path.contains("\u{0}") { return Err("cannot hash Pion object list") }
+      by_key.set(key, path)
+      pos = pos + 1
+    }
+  }
+  let keys = by_key.keys()
+  keys.sort()
+  let sb = StringBuilder()
+  for key in keys {
+    let path = match by_key.get(key) {
+      Some(p) => p
+      None => return Err("cannot hash Pion object list")
+    }
+    sb.write_string(key.length().to_string())
+    sb.write_string(":")
+    sb.write_string(key)
+    sb.write_string(path.length().to_string())
+    sb.write_string(":")
+    sb.write_string(path)
+  }
+  let spec = sb.to_string()
+  let ptr = c_cli_sha256_framed_files(str_data_ptr(spec), spec.length().to_int64())
+  if ptr_is_null(ptr) {
+    for key in keys {
+      let path = match by_key.get(key) {
+        Some(p) => p
+        None => return Err("cannot hash Pion object list")
+      }
+      let one = key.length().to_string() + ":" + key + path.length().to_string() + ":" + path
+      let p2 = c_cli_sha256_framed_files(str_data_ptr(one), one.length().to_int64())
+      if ptr_is_null(p2) {
+        return Err("cannot hash Pion object: " + path + " (unreadable, non-regular, >2GiB, or modified during read)")
+      }
+      ptr_free(p2)
+    }
+    return Err("cannot hash Pion object list (file modified during read)")
+  }
+  let hex = cstr_to_str(ptr)
+  ptr_free(ptr)
+  if hex.length() == 64 { Ok(hex) } else { Err("cannot hash Pion object list") }
+}
+
 ///| Object ranges come directly from the Pion emitter, before embed,
 ///| profiler, C and resource objects are added. Never key on a CAS filename.
 fn drv_prov_native(
@@ -467,17 +527,7 @@ fn drv_prov_native(
   let p = match inputs { Some(v) => v None => return Ok(()) }
   let mut layer = ""
   if prov_has_layer1(target, p.build.no_direct_obj) {
-    let units : Array[ProvUnit] = []
-    let mut pos = 0
-    for group in groups {
-      let (pkg_id, count) = group
-      for i in 0..<count {
-        let data = fs_read(world, objects[pos])?
-        units.push(ProvUnit::{ pkg_id, unit_name: i.to_string(), data })
-        pos = pos + 1
-      }
-    }
-    layer = match prov_layer1_framed(units) { Some(raw) => drv_sha256_str(raw) None => return Err("invalid Pion object list") }
+    layer = drv_prov_layer1_files(objects, groups)?
   }
   let hash = match drv_sha256_file(rt, memo) { Some(d) => d None => return Err("cannot hash runtime") }
   let driver = drv_resolve_cc_driver(world, target, opts.has_cxx)
