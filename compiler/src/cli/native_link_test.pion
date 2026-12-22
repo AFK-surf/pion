@@ -1,0 +1,396 @@
+///|
+fn nl_test_put_bytes(b : Bytes, off : Int, s : String) -> Unit {
+  let mut i = 0
+  while i < s.length() {
+    b[off + i] = str_code_at(s, i).to_byte()
+    i = i + 1
+  }
+}
+
+///|
+fn nl_test_put_u16_le(b : Bytes, off : Int, v : Int) -> Unit {
+  b[off] = (v & 255).to_byte()
+  b[off + 1] = ((v >> 8) & 255).to_byte()
+}
+
+///|
+fn nl_test_put_u32_le(b : Bytes, off : Int, v : Int) -> Unit {
+  b[off] = (v & 255).to_byte()
+  b[off + 1] = ((v >> 8) & 255).to_byte()
+  b[off + 2] = ((v >> 16) & 255).to_byte()
+  b[off + 3] = ((v >> 24) & 255).to_byte()
+}
+
+///|
+fn nl_test_put_u32_be(b : Bytes, off : Int, v : Int) -> Unit {
+  b[off] = ((v >> 24) & 255).to_byte()
+  b[off + 1] = ((v >> 16) & 255).to_byte()
+  b[off + 2] = ((v >> 8) & 255).to_byte()
+  b[off + 3] = (v & 255).to_byte()
+}
+
+///|
+fn nl_test_write_bytes(w : World, path : String, b : Bytes) -> Unit {
+  match fs_write_bytes(w, path, b) {
+    Ok(_) => ()
+    Err(e) => panic("cannot write fixture " + path + ": " + e)
+  }
+}
+
+///|
+fn nl_test_elf64(e_type : Int) -> Bytes {
+  let b = Bytes::new(64)
+  b[0] = 127.to_byte()
+  nl_test_put_bytes(b, 1, "ELF")
+  b[4] = 2.to_byte()
+  b[5] = 1.to_byte()
+  b[6] = 1.to_byte()
+  nl_test_put_u16_le(b, 16, e_type)
+  nl_test_put_u16_le(b, 18, 62)
+  nl_test_put_u32_le(b, 20, 1)
+  nl_test_put_u16_le(b, 52, 64)
+  b
+}
+
+///|
+fn nl_test_macho64(filetype : Int) -> Bytes {
+  let b = Bytes::new(32)
+  nl_test_put_u32_le(b, 0, 0xFEEDFACF)
+  nl_test_put_u32_le(b, 4, 0x0100000C)
+  nl_test_put_u32_le(b, 12, filetype)
+  b
+}
+
+///|
+fn nl_test_coff_obj(sec_name : String, sec_data : String) -> Bytes {
+  let has_sec = sec_name.length() > 0
+  let nsec = if has_sec { 1 } else { 0 }
+  let raw_ptr = if has_sec { 60 } else { 0 }
+  let dlen = sec_data.length()
+  let total = if has_sec { 60 + dlen } else { 20 }
+  let b = Bytes::new(total)
+  nl_test_put_u16_le(b, 0, 0x8664)
+  nl_test_put_u16_le(b, 2, nsec)
+  if has_sec {
+    nl_test_put_bytes(b, 20, sec_name)
+    nl_test_put_u32_le(b, 20 + 16, dlen)
+    nl_test_put_u32_le(b, 20 + 20, raw_ptr)
+    nl_test_put_bytes(b, raw_ptr, sec_data)
+  }
+  b
+}
+
+///|
+fn nl_test_coff_anon(ver : Int) -> Bytes {
+  let b = Bytes::new(64)
+  nl_test_put_u16_le(b, 0, 0)
+  nl_test_put_u16_le(b, 2, 65535)
+  nl_test_put_u16_le(b, 4, ver)
+  b
+}
+
+///|
+fn nl_test_ar_hdr(b : Bytes, pos : Int, name16 : String, sz : Int) -> Unit {
+  let mut i = 0
+  while i < 58 {
+    b[pos + i] = 32.to_byte()
+    i = i + 1
+  }
+  nl_test_put_bytes(b, pos, name16)
+  nl_test_put_bytes(b, pos + 48, sz.to_string())
+  b[pos + 58] = 96.to_byte()
+  b[pos + 59] = 10.to_byte()
+}
+
+///|
+fn nl_test_msvc_ar(
+  member_obj : Bytes,
+  bad_sym2_off : Int,
+  bad_sym2_idx : Int,
+  bad_sym1_off : Int,
+  include_longnames : Bool,
+) -> Bytes {
+  // Layout: !<arch>\n (8) + k=0 "/ " (60+10) + k=1 "/ " (60+18)
+  //         + optional k=2 "//" (60+16) + member (60+len+pad).
+  let sym1_sz = 10 // u32_be(1) + u32_be(off) + "s\0"
+  let sym2_sz = 18 // u32_le(1) + u32_le(off) + u32_le(1) + u16_le(idx) + "s\0\0\0" (even)
+  let names_sz = if include_longnames { 16 } else { 0 }
+  let names_total = if include_longnames { 60 + names_sz } else { 0 }
+  let mem_off = 8 + (60 + sym1_sz) + (60 + sym2_sz) + names_total
+  let mem_sz = member_obj.length()
+  let pad = mem_sz & 1
+  let total = mem_off + 60 + mem_sz + pad
+  let b = Bytes::new(total)
+  nl_test_put_bytes(b, 0, "!<arch>\n")
+
+  let p0 = 8
+  nl_test_ar_hdr(b, p0, "/               ", sym1_sz)
+  nl_test_put_u32_be(b, p0 + 60, 1)
+  nl_test_put_u32_be(b, p0 + 64, if bad_sym1_off >= 0 { bad_sym1_off } else { mem_off })
+  b[p0 + 68] = 115.to_byte()
+  b[p0 + 69] = 0.to_byte()
+
+  let p1 = p0 + 60 + sym1_sz
+  nl_test_ar_hdr(b, p1, "/               ", sym2_sz)
+  nl_test_put_u32_le(b, p1 + 60, 1)
+  nl_test_put_u32_le(b, p1 + 64, if bad_sym2_off >= 0 { bad_sym2_off } else { mem_off })
+  nl_test_put_u32_le(b, p1 + 68, 1)
+  nl_test_put_u16_le(b, p1 + 72, if bad_sym2_idx >= 0 { bad_sym2_idx } else { 1 })
+  b[p1 + 74] = 115.to_byte()
+
+  if include_longnames {
+    let p2 = p1 + 60 + sym2_sz
+    nl_test_ar_hdr(b, p2, "//              ", names_sz)
+    nl_test_put_bytes(b, p2 + 60, "long_member.obj")
+    b[p2 + 75] = 0.to_byte()
+  }
+
+  nl_test_ar_hdr(b, mem_off, if include_longnames { "/0              " } else { "m.obj/          " }, mem_sz)
+  member_obj.blit_to(b, 0, mem_off + 60, mem_sz)
+  if pad == 1 {
+    b[mem_off + 60 + mem_sz] = 10.to_byte()
+  }
+  b
+}
+
+///|
+test "static object validator accepts MSVC dual-index archives and rejects unsafe inputs" (w : World) {
+  let d = cas_batch_test_dir(w)
+  let safe_coff = nl_test_coff_obj(
+    ".drectve",
+    "/DEFAULTLIB:\"uuid.lib\" /ALTERNATENAME:a=b /FAILIFMISMATCH:k=v /INCLUDE:sym",
+  )
+
+  // Valid MSVC dual-`/` + `k=2 "//"` archive matches streaming file SHA-256.
+  let msvc_ok = d + "/ok_msvc.lib"
+  nl_test_write_bytes(w, msvc_ok, nl_test_msvc_ar(safe_coff, -1, -1, -1, true))
+  match (drv_static_obj_validated_sha256_uncached(w, msvc_ok), drv_cas_sha256_file_uncached(msvc_ok)) {
+    (Some(a), Some(b)) =>
+      if a != b {
+        panic("validated sha mismatch: " + a + " != " + b)
+      }
+    _ => panic("valid MSVC dual-index archive rejected")
+  }
+  // Memoized call returns identical SHA-256.
+  match drv_static_obj_validated_sha256(w, msvc_ok) {
+    Some(h) =>
+      match drv_static_obj_validated_sha256(w, msvc_ok) {
+        Some(h2) => if h != h2 { panic("memoized sha mismatch") }
+        None => panic("memoized repeat call returned None")
+      }
+    None => panic("memoized call rejected valid MSVC archive")
+  }
+
+  // Valid MSVC dual-`/` archive without `//`.
+  let msvc_nolong = d + "/ok_msvc_nolong.lib"
+  nl_test_write_bytes(w, msvc_nolong, nl_test_msvc_ar(safe_coff, -1, -1, -1, false))
+  if drv_static_obj_validated_sha256_uncached(w, msvc_nolong) is None {
+    panic("valid MSVC dual-index archive without // rejected")
+  }
+
+  // Valid plain ELF ET_REL and Mach-O MH_OBJECT.
+  let elf_ok = d + "/ok.o"
+  nl_test_write_bytes(w, elf_ok, nl_test_elf64(1))
+  if drv_static_obj_validated_sha256_uncached(w, elf_ok) is None {
+    panic("valid ELF ET_REL rejected")
+  }
+  let macho_ok = d + "/ok_macho.o"
+  nl_test_write_bytes(w, macho_ok, nl_test_macho64(1))
+  if drv_static_obj_validated_sha256_uncached(w, macho_ok) is None {
+    panic("valid Mach-O MH_OBJECT rejected")
+  }
+
+  // Rejects: malformed 2nd `/` offset/index, malformed 1st `/` offset.
+  let bad_off2 = d + "/bad_off2.lib"
+  nl_test_write_bytes(w, bad_off2, nl_test_msvc_ar(safe_coff, 8, -1, -1, true))
+  if drv_static_obj_validated_sha256_uncached(w, bad_off2) is Some(_) {
+    panic("bad 2nd index offset accepted")
+  }
+  let bad_off2_inner = d + "/bad_off2_inner.lib"
+  nl_test_write_bytes(w, bad_off2_inner, nl_test_msvc_ar(safe_coff, 238, -1, -1, true))
+  if drv_static_obj_validated_sha256_uncached(w, bad_off2_inner) is Some(_) {
+    panic("non-member 2nd index offset accepted")
+  }
+  let bad_idx2 = d + "/bad_idx2.lib"
+  nl_test_write_bytes(w, bad_idx2, nl_test_msvc_ar(safe_coff, -1, 2, -1, true))
+  if drv_static_obj_validated_sha256_uncached(w, bad_idx2) is Some(_) {
+    panic("out-of-range 2nd index symbol member accepted")
+  }
+  let bad_idx2_zero = d + "/bad_idx2_zero.lib"
+  nl_test_write_bytes(w, bad_idx2_zero, nl_test_msvc_ar(safe_coff, -1, 0, -1, true))
+  if drv_static_obj_validated_sha256_uncached(w, bad_idx2_zero) is Some(_) {
+    panic("zero 2nd index symbol member accepted")
+  }
+  let bad_off1 = d + "/bad_off1.lib"
+  nl_test_write_bytes(w, bad_off1, nl_test_msvc_ar(safe_coff, -1, -1, 238, true))
+  if drv_static_obj_validated_sha256_uncached(w, bad_off1) is Some(_) {
+    panic("non-member 1st index offset accepted")
+  }
+
+  // Rejects: short import lib, long `.idata$` import lib, `/GL` LTCG.
+  let short_imp = d + "/imp_short.obj"
+  nl_test_write_bytes(w, short_imp, nl_test_coff_anon(0))
+  if drv_static_obj_validated_sha256_uncached(w, short_imp) is Some(_) {
+    panic("COFF short import object accepted")
+  }
+  let short_imp_lib = d + "/imp_short.lib"
+  nl_test_write_bytes(w, short_imp_lib, nl_test_msvc_ar(nl_test_coff_anon(0), -1, -1, -1, false))
+  if drv_static_obj_validated_sha256_uncached(w, short_imp_lib) is Some(_) {
+    panic("COFF short import archive accepted")
+  }
+  let long_imp_lib = d + "/imp_long.lib"
+  nl_test_write_bytes(w, long_imp_lib, nl_test_msvc_ar(nl_test_coff_obj(".idata$2", "x"), -1, -1, -1, false))
+  if drv_static_obj_validated_sha256_uncached(w, long_imp_lib) is Some(_) {
+    panic("COFF long .idata$ import archive accepted")
+  }
+  let idata_obj = d + "/idata.obj"
+  nl_test_write_bytes(w, idata_obj, nl_test_coff_obj(".idata", "x"))
+  if drv_static_obj_validated_sha256_uncached(w, idata_obj) is Some(_) {
+    panic("COFF .idata object accepted")
+  }
+  let ltcg = d + "/ltcg.obj"
+  nl_test_write_bytes(w, ltcg, nl_test_coff_anon(2))
+  if drv_static_obj_validated_sha256_uncached(w, ltcg) is Some(_) {
+    panic("/GL LTCG ANON_OBJECT_HEADER_V2 accepted")
+  }
+
+  // Rejects: unsafe `.drectve` options.
+  for bad_dir in ["/LIBPATH:C:\\libs", "/DEFAULTLIB:C:\\x.lib", "/WHOLEARCHIVE:foo.lib"] {
+    let p = d + "/bad_drectve.obj"
+    nl_test_write_bytes(w, p, nl_test_coff_obj(".drectve", bad_dir))
+    if drv_static_obj_validated_sha256_uncached(w, p) is Some(_) {
+      panic("unsafe .drectve accepted: " + bad_dir)
+    }
+  }
+
+  // Rejects: GNU thin archive, linker script, `.res`, ELF ET_DYN, Mach-O MH_DYLIB, fat Mach-O, missing.
+  let thin = d + "/thin.a"
+  let thin_b = Bytes::new(16)
+  nl_test_put_bytes(thin_b, 0, "!<thin>\n")
+  nl_test_write_bytes(w, thin, thin_b)
+  if drv_static_obj_validated_sha256_uncached(w, thin) is Some(_) {
+    panic("GNU thin archive accepted")
+  }
+  let lds = d + "/script.so"
+  let _ = fs_write(w, lds, "INPUT(libfoo.a)\n")
+  if drv_static_obj_validated_sha256_uncached(w, lds) is Some(_) {
+    panic("linker script accepted")
+  }
+  let res_f = d + "/app.res"
+  let res_b = Bytes::new(32)
+  nl_test_put_u32_le(res_b, 4, 32)
+  nl_test_put_u16_le(res_b, 8, 65535)
+  nl_test_put_u16_le(res_b, 12, 65535)
+  nl_test_write_bytes(w, res_f, res_b)
+  if drv_static_obj_validated_sha256_uncached(w, res_f) is Some(_) {
+    panic("MSVC .res accepted")
+  }
+  let elf_so = d + "/libfoo.so"
+  nl_test_write_bytes(w, elf_so, nl_test_elf64(3))
+  if drv_static_obj_validated_sha256_uncached(w, elf_so) is Some(_) {
+    panic("ELF ET_DYN accepted")
+  }
+  let macho_dylib = d + "/libfoo.dylib"
+  nl_test_write_bytes(w, macho_dylib, nl_test_macho64(6))
+  if drv_static_obj_validated_sha256_uncached(w, macho_dylib) is Some(_) {
+    panic("Mach-O MH_DYLIB accepted")
+  }
+  let fat = d + "/fat.a"
+  let fat_b = Bytes::new(32)
+  nl_test_put_u32_be(fat_b, 0, 0xCAFEBABE)
+  nl_test_put_u32_be(fat_b, 4, 1)
+  nl_test_write_bytes(w, fat, fat_b)
+  if drv_static_obj_validated_sha256_uncached(w, fat) is Some(_) {
+    panic("fat Mach-O accepted as static object")
+  }
+  if drv_static_obj_validated_sha256_uncached(w, d + "/missing.lib") is Some(_) {
+    panic("missing file accepted")
+  }
+
+  // `LIBRARY_PATH` POSIX strictness keeps rejecting dual-`/` COFF layout.
+  let msvc_bytes = nl_test_msvc_ar(safe_coff, -1, -1, -1, true)
+  if drv_ar_members_autolink_safe(w, msvc_bytes, 0, msvc_bytes.length(), false) {
+    panic("POSIX LIBRARY_PATH scanner unexpectedly accepted dual-/ COFF archive")
+  }
+
+  drv_rm_rf(w, d)
+}
+
+///|
+test "Windows -Wl flag whitelist and content-only object link key" (w : World) {
+  if !drv_flag_is_safe_for_bin_cache("-Wl,/SUBSYSTEM:WINDOWS", true) {
+    panic("Windows -Wl,/SUBSYSTEM:WINDOWS rejected")
+  }
+  if !drv_flag_is_safe_for_bin_cache("-Wl,/SUBSYSTEM:CONSOLE,/OPT:REF", true) {
+    panic("Windows combined pure -Wl flags rejected")
+  }
+  if drv_flag_is_safe_for_bin_cache("-Wl,/SUBSYSTEM:WINDOWS", false) {
+    panic("non-Windows unexpectedly accepted -Wl,/SUBSYSTEM:WINDOWS")
+  }
+  for bad in ["-Wl,/LIBPATH:C:\\x", "-Wl,/DEFAULTLIB:foo.lib", "-Wl,@args.rsp", "-Wl,/SUBSYSTEM:WINDOWS,/LIBPATH:x"] {
+    if drv_flag_is_safe_for_bin_cache(bad, true) {
+      panic("Windows unsafe -Wl flag accepted: " + bad)
+    }
+  }
+
+  let d = cas_batch_test_dir(w)
+  let c1 = d + "/checkout_a"
+  let c2 = d + "/checkout_b"
+  let _ = fs_mkdir_p(w, c1)
+  let _ = fs_mkdir_p(w, c2)
+  let safe_coff = nl_test_coff_obj(".drectve", "/DEFAULTLIB:\"ole32.lib\"")
+  let lib_bytes = nl_test_msvc_ar(safe_coff, -1, -1, -1, true)
+  let lib_a = c1 + "/WebView2LoaderStatic.lib"
+  let lib_b = c2 + "/WebView2LoaderStatic.lib"
+  nl_test_write_bytes(w, lib_a, lib_bytes)
+  nl_test_write_bytes(w, lib_b, lib_bytes)
+
+  let o_a = drv_link_opts_empty()
+  o_a.objects.push(lib_a)
+  o_a.flags.push("-Wl,/SUBSYSTEM:WINDOWS")
+  let o_b = drv_link_opts_empty()
+  o_b.objects.push(lib_b)
+  o_b.flags.push("-Wl,/SUBSYSTEM:WINDOWS")
+
+  let k_a = drv_link_opts_key_memo(w, "amd64_win", o_a, Map([]))
+  let k_b = drv_link_opts_key_memo(w, "amd64_win", o_b, Map([]))
+  if k_a != k_b {
+    panic("cross-checkout link key mismatch: " + k_a + " vs " + k_b)
+  }
+  if drv_find_substr(k_a, "checkout_a", 0) >= 0 || drv_find_substr(k_a, "WebView2LoaderStatic", 0) >= 0 {
+    panic("validated object host path leaked into link key: " + k_a)
+  }
+  if drv_find_substr(k_a, "|obj:sha256:", 0) < 0 {
+    panic("expected content-only |obj:sha256: in link key: " + k_a)
+  }
+
+  // Order matters and content edits change the key.
+  let lib_c = c1 + "/other.o"
+  nl_test_write_bytes(w, lib_c, nl_test_elf64(1))
+  let o_12 = drv_link_opts_empty()
+  o_12.objects.push(lib_a)
+  o_12.objects.push(lib_c)
+  let o_21 = drv_link_opts_empty()
+  o_21.objects.push(lib_c)
+  o_21.objects.push(lib_a)
+  if drv_link_opts_key_memo(w, "amd64_win", o_12, Map([])) ==
+    drv_link_opts_key_memo(w, "amd64_win", o_21, Map([])) {
+    panic("reordering validated objects produced identical link key")
+  }
+
+  // Unverified input keeps path fallback and bypasses bin_cache with reason="objects".
+  let thin = c1 + "/thin.a"
+  let thin_b = Bytes::new(16)
+  nl_test_put_bytes(thin_b, 0, "!<thin>\n")
+  nl_test_write_bytes(w, thin, thin_b)
+  let o_thin = drv_link_opts_empty()
+  o_thin.objects.push(thin)
+  if drv_find_substr(drv_link_opts_key_memo(w, "amd64_sysv", o_thin, Map([])), thin, 0) < 0 {
+    panic("unverified object lost path fallback in link key")
+  }
+  if drv_bin_cache_bypass_reason(w, "amd64_sysv", o_thin) != "objects" {
+    panic("thin archive did not bypass bin_cache with reason=objects")
+  }
+
+  drv_rm_rf(w, d)
+}

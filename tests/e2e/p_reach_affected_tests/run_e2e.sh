@@ -1102,4 +1102,69 @@ assert p["selected"] == 1 and p["skipped"] == 0, p
 PY
 fi
 
+# 7(i) Verified plain static archive in `[link].objects`: cross-checkout `env_fp`
+# identity, `--write-reach` writes `"verified": true`, `--affected-from` skips
+# unaffected tests (`fallback_reason: null`), and changing archive bytes triggers
+# `env_changed` and reruns.
+OBJ_OK_A="$TMP_DIR/reg_obj_ok_checkout_a"
+OBJ_OK_B="$TMP_DIR/reg_obj_ok_checkout_b"
+OBJ_OK_CAS="$TMP_DIR/reg_obj_ok_cas"
+mkdir -p "$OBJ_OK_A" "$OBJ_OK_B" "$OBJ_OK_CAS"
+cat > "$OBJ_OK_A/v1.c" <<'EOF'
+#include <stdint.h>
+int64_t obj_ok_ans(void) { return 42L; }
+EOF
+cc -c "$OBJ_OK_A/v1.c" -o "$OBJ_OK_A/v1.o"
+ar rcs "$OBJ_OK_A/libplain.a" "$OBJ_OK_A/v1.o"
+cp "$OBJ_OK_A/libplain.a" "$OBJ_OK_B/libplain.a"
+for DIR in "$OBJ_OK_A" "$OBJ_OK_B"; do
+  cat > "$DIR/pion.toml" <<'EOF'
+[package]
+name = "reg_obj_ok"
+version = "0.1.0"
+
+[link]
+objects = ["libplain.a"]
+EOF
+  cat > "$DIR/main.pion" <<'EOF'
+extern "C" fn obj_ok_ans() -> Int64 = "obj_ok_ans"
+test "t_static" { if obj_ok_ans() != 42L { panic("bad ans") } }
+test "t_other" { if 2 + 2 != 4 { panic("bad math") } }
+EOF
+done
+OBJ_OK_SNAP="$TMP_DIR/reg_obj_ok_base.json"
+PION_CACHE_DIR="$OBJ_OK_CAS" "$PIONC" test --write-reach "$OBJ_OK_SNAP" "$OBJ_OK_A" >/dev/null
+python3 -I - "$OBJ_OK_SNAP" <<'PY'
+import json, sys
+s = json.load(open(sys.argv[1]))
+assert s["verified"] is True, s
+assert len(s["packages"]) == 1 and len(s["packages"][0]["tests"]) == 2, s
+PY
+# Run from a different checkout path: env_fp must match and skip both unchanged tests.
+OBJ_OK_HIT="$(PION_CACHE_DIR="$OBJ_OK_CAS" "$PIONC" test --affected-from "$OBJ_OK_SNAP" --json "$OBJ_OK_B")"
+python3 -I - "$OBJ_OK_HIT" <<'PY'
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["ok"] is True and d["failed"] == 0, d
+p = d["selection"]["packages"][0]
+assert p["fallback_reason"] is None and p["candidates"] == 2 and p["selected"] == 0 and p["skipped"] == 2, p
+PY
+# Mutate archive content in checkout B: env_changed must force full rerun and catch failure.
+cat > "$OBJ_OK_B/v2.c" <<'EOF'
+#include <stdint.h>
+int64_t obj_ok_ans(void) { return 99L; }
+EOF
+cc -c "$OBJ_OK_B/v2.c" -o "$OBJ_OK_B/v2.o"
+rm -f "$OBJ_OK_B/libplain.a"
+ar rcs "$OBJ_OK_B/libplain.a" "$OBJ_OK_B/v2.o"
+OBJ_OK_RC=0
+OBJ_OK_CHG="$(PION_CACHE_DIR="$OBJ_OK_CAS" "$PIONC" test --affected-from "$OBJ_OK_SNAP" --json "$OBJ_OK_B")" || OBJ_OK_RC=$?
+python3 -I - "$OBJ_OK_CHG" "$OBJ_OK_RC" <<'PY'
+import json, sys
+d = json.loads(sys.argv[1])
+assert int(sys.argv[2]) != 0 and d["ok"] is False and d["failed"] == 1, d
+p = d["selection"]["packages"][0]
+assert p["fallback_reason"] == "env_changed" and p["selected"] == 2 and p["skipped"] == 0, p
+PY
+
 echo "PASS: p_reach_affected_tests (all 7 sections)"
