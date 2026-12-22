@@ -460,4 +460,63 @@ trace_release "$R/rcmem"
 expect_line "$log" "testres=rcmem hit=1 miss=0 impure=0" rcmem-warm
 reject_line "$log" '\[test\] bins built=' rcmem-warm
 
+# Value-key Map[Int, String] and Map[Pair, Int] tests stay pure via per-node
+# `$pion_vmap_*` exemption, while direct `ptr_alloc`/`ptr_free` calls stay impure.
+mkdir -p "$R/vmap_pure"
+cat > "$R/vmap_pure/pion.toml" <<'EOF'
+[package]
+name = "vmap_pure"
+version = "0.1.0"
+EOF
+cat > "$R/vmap_pure/main.pion" <<'EOF'
+pub struct Pair {
+  a : Int
+  b : Int
+}
+
+test "vmap_pure_ops" {
+  let ms : Map[Int, String] = Map::new()
+  let mut i = 0
+  while i < 24 {
+    ms.set(i, i.to_string())
+    i = i + 1
+  }
+  let ms2 = ms.copy()
+  if ms2.get(5) != Some("5") {
+    panic("bad ms2")
+  }
+  let mp : Map[Pair, Int] = Map::new()
+  let mut j = 0
+  while j < 24 {
+    mp.set(Pair::{ a: j, b: j + 1 }, j * 2)
+    j = j + 1
+  }
+  let mp2 = mp.copy()
+  if mp2.get(Pair::{ a: 7, b: 8 }) != Some(14) {
+    panic("bad mp2")
+  }
+}
+EOF
+trace_release "$R/vmap_pure"
+expect_line "$log" "testres=vmap_pure hit=0 miss=1 impure=0" vmap-pure-cold
+trace_release "$R/vmap_pure"
+expect_line "$log" "testres=vmap_pure hit=1 miss=0 impure=0" vmap-pure-warm
+reject_line "$log" '\[test\] bins built=' vmap-pure-warm
+
+mkdir -p "$R/raw_ptr_impure"
+cat > "$R/raw_ptr_impure/pion.toml" <<'EOF'
+[package]
+name = "raw_ptr_impure"
+version = "0.1.0"
+EOF
+cat > "$R/raw_ptr_impure/main.pion" <<'EOF'
+test "raw_ptr_alloc_free" {
+  let p = ptr_alloc(16L)
+  ptr_free(p)
+}
+EOF
+trace_release "$R/raw_ptr_impure"
+expect_line "$log" "testres=raw_ptr_impure hit=0 miss=0 impure=1" raw-ptr-impure
+expect_line "$log" "[cas] testres-impure=raw_ptr_impure reason=ext:pion_ptr_alloc" raw-ptr-impure-reason
+
 echo "testres_cache: all checks passed"
