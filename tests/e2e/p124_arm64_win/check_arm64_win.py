@@ -56,6 +56,7 @@ X_REG = re.compile(r"^x\d+$")
 GP_REG = re.compile(r"^[wx](\d+)$")
 FP_REG = re.compile(r"^[sdqvb](\d+)")
 ELF = re.compile(r"(?m)^\s*\.(type|size)\b|\.note\.GNU-stack|@progbits|@function")
+DATA_ASCII = re.compile(r'(?m)^\s*\.asci[iz]\s+"(?:\\.|[^"\\])*"\s*$')
 PROBE = re.compile(r"ldr\s+xzr,\s*\[x17\]")
 LONG = re.compile(r"^\s*\.long\b")
 COFF_SECTION = re.compile(r'^\.section\s+\.(text|data|bss|rdata)(?:\$(\S+?))?,"(\w+)"(?:,one_only,(\S+))?$')
@@ -430,7 +431,7 @@ def check_function(name, lines, seh, want_probe_min=4096):
 def cmd_asm(path, seh):
     text = open(path).read()
     elf_tokens = (".type", ".size", ".note.GNU-stack", "@progbits", "@function")
-    if any(token in text for token in elf_tokens) and ELF.search(text):
+    if any(token in text for token in elf_tokens) and ELF.search(DATA_ASCII.sub("", text)):
         fail("%s: ELF directive in arm64_win text" % path)
     if seh != (".seh_proc" in text):
         fail("%s: .seh_* directives %s" % (path, "missing" if seh else "present without --seh"))
