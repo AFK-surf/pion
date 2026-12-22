@@ -720,10 +720,11 @@ def trace_origin(fn_body, callee_substr, arg_idx):
     return "unknown"
 
 # Same-package disambiguation: LocalReader::pick=stack, LocalKeeper::pick=heap in both orders.
-assert trace_origin(body, "LocalKeeper__pick", 0) == "heap", "LocalKeeper::pick arg0 MUST trace to heap:\n" + body
+# Keeper::pick returns StrView through %__sret (arg 0), so its StrView parameter is arg 1.
+assert trace_origin(body, "LocalKeeper__pick", 1) == "heap", "LocalKeeper::pick v arg MUST trace to heap:\n" + body
 assert trace_origin(body, "LocalReader__pick", 0) == "stack", "LocalReader::pick arg0 should trace to stack:\n" + body
 # Cross-package `.pionstub` `#feff`: escaping Keeper::pick stays heap, non-escaping Reader::pick promotes to stack.
-assert trace_origin(body, "_m_Keeper__pick", 0) == "heap", "dep Keeper::pick arg0 MUST trace to heap:\n" + body
+assert trace_origin(body, "_m_Keeper__pick", 1) == "heap", "dep Keeper::pick v arg MUST trace to heap:\n" + body
 assert trace_origin(body, "_m_Reader__pick", 0) == "stack", "dep Reader::pick arg0 should trace to stack via .pionstub #feff:\n" + body
 PY5
   if command -v node >/dev/null 2>&1; then
@@ -850,10 +851,10 @@ for line in body.splitlines():
     if ms: stores.setdefault(ms.group(2), set()).add(ms.group(1)); continue
     ml = re.match(r"^(%\S+)\s*=l\s+loadl\s+(%\S+)$", st)
     if ml: loads[ml.group(1)] = ml.group(2); continue
-def trace(callee_sub):
+def trace(callee_sub, arg_idx=0):
     mc = re.search(rf"call \$[^\s(]*{re.escape(callee_sub)}\(([^)]*)\)", body)
     assert mc, f"[{lbl}] call *{callee_sub} not found in:\n" + body
-    arg_reg = [a.strip().split()[-1] for a in mc.group(1).split(",")][0]
+    arg_reg = [a.strip().split()[-1] for a in mc.group(1).split(",")][arg_idx]
     seen, work = set(), [arg_reg]
     while work:
         cur = work.pop()
@@ -865,9 +866,10 @@ def trace(callee_sub):
         if cur in loads:
             for v in stores.get(loads[cur], ()): work.append(v)
     return "unknown"
-fwd_orig = trace("fn_forward")
+# bridge::forward returns StrView through %__sret (arg 0), so its StrView parameter is arg 1.
+fwd_orig = trace("fn_forward", 1)
 safe_orig = trace("fn_inspect")
-assert fwd_orig == "heap", f"[{lbl}] bridge::forward arg0 MUST trace to heap, got {fwd_orig}:\n" + body
+assert fwd_orig == "heap", f"[{lbl}] bridge::forward v arg MUST trace to heap, got {fwd_orig}:\n" + body
 assert safe_orig == want_safe, f"[{lbl}] safe x::inspect arg0 expected {want_safe}, got {safe_orig}:\n" + body
 PY6
 }
