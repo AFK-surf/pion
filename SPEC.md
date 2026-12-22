@@ -4065,6 +4065,95 @@ only when the tag is fetched from the remote again (not in that cache, e.g. a fr
   for Mach-O, whose `ld64` has no full strip, `-x -S` (local symbols — every Pion-internal function — and debug info;
   exported symbols stay). The flags are part of the link context key (`eff:` / `|strip:` on the direct `ld64` path). With `--profile` it fails with `E_PROFILE_STRIPPED`. Internally the switch travels as `PION_LINK_STRIP=1`, cleared on every invocation.
 
+### 6.2 Build provenance (`pion-prov-v1`)
+
+The embedded manifest describes inputs for replay.
+It is untrusted data and does not authenticate the producer.
+`pionc provenance --json -- <abs-bin>` prints the validated manifest directly as one JSON line.
+`pionc tree-hash -- <abs-dir>` prints the package's lowercase SHA-256 followed by LF.
+Both commands consume exactly one path and accept `--` before it, including a path starting with a dash.
+The replay invocation runs `pionc build` in the package directory without a positional argument (`build` does not consume this terminator).
+By default native and Wasm artifacts publish package origins (including the sanitized origin URL, revision and subdirectory when available) and all `-D` keys and values.
+Disable embedding with `--no-provenance`, `PION_NO_PROVENANCE=1` or `provenance = false` in the root manifest's `[build]` table.
+Scope the environment switch to individual compiler bootstrap, fixed-point and release seed invocations so older seeds can ignore it and user builds retain their defaults.
+
+#### Canonical encoding
+
+Use compact UTF-8 JSON of at most 1,048,576 bytes, without a BOM, trailing newline or insignificant whitespace.
+Use the compiler's `json_quote` escaping and compare strings in byte order.
+Reject unknown schemas, extra or repeated keys, noncanonical encodings and invalid field combinations.
+The following lists specify key order, including nullable fields whose keys remain present.
+Digests are 64 lowercase hexadecimal digits and revisions are 40 or 64 lowercase hexadecimal digits.
+
+- Top level in order is `schema` (exactly `"pion-prov-v1"`), `target`, `compiler`, `build`, `link`, optional `layer1_sha256`, then `packages`.
+  The target is one of `arm64_apple`, `amd64_apple`, `amd64_sysv`, `amd64_win`, `arm64_win`, `arm64`, `rv64`, `ios_arm64`, `ios_sim_arm64`, `android_arm64`, `android_x64`, `wasm32`.
+- `compiler` contains `id` (`v1:<link digest>:<runtime source digest>`), `qbe_src_id` (digest) and `git_rev` (revision).
+  Each is `null` when unavailable.
+- `build` contains `profile` (`dev` or `release` matching the next field), booleans `release`, `strip`, `wasm_names`, `no_direct_obj`, then `wasm_opt` (`disabled`, `absent` or `applied`), optional `wasm_opt_ver` (only when applied, 1–64 ASCII letters, digits or `.+_-`), `defines`, `mver`, `iosver`, `sign_id`.
+  The deployment versions are dotted decimal strings or `null`.
+  The signing identifier is `null` for the default `pion.bin.<root_pkg>`, otherwise the explicit `--sign-id` override (ASCII letters, digits or `.-_`).
+  `defines` maps sorted ASCII identifier keys to strings without ASCII control characters.
+  **Never pass secrets or machine paths through `-D`** as these values are published verbatim.
+- `link` contains `linker_kind` (`bfd`, `lld`, `mold`, `ld64`, `link` or `lld-link`), `rt_sha256` (one runtime digest), and `env_image` (`null` or a `PION_TOOLCHAIN_IMAGE` reference pinned with `@sha256:<digest>`).
+  Wasm may use `null` for the first two.
+  Collect these from known build inputs without invoking version probes.
+- `packages` lists the active production packages by canonical source identity (§6) computed from the public, sanitized source.
+  Each entry has `name` (declared package name), `role` (exactly one `root`, otherwise `dep` or `std`), `source`, and `tree_sha256`.
+  A source has `kind`, then when present `url`, `rev`, `subdir`.
+  Git sources (`git`) require all three, with empty subdirectory for the repository root.
+  Read HEAD directly, resolving a worktree's `gitdir` and `commondir`, loose references before exact `packed-refs` matches, and the origin URL from the common config.
+  When reading Git config, strip userinfo from the authority and emit HTTPS only, without query strings or fragments.
+  For explicit URLs and parsed manifests reject userinfo.
+  Reject absolute or drive-relative paths, backslashes, NUL, empty path components and `.` or `..` segments.
+  A `local` source may carry only a nonempty package-relative `subdir` inside the root, with just `{"kind":"local"}` for an external dependency.
+  Break local identity ties by tree digest then role.
+  Emit indistinguishable local dependencies once after redacting their external paths, retaining each package's objects in layer 1.
+  Each active `std|<name>` has role and kind `std`, subdirectory `std/<name>` and its own tree digest.
+  `PION_STD_DIR` takes precedence over `PION_SRC/std` and the installed search paths.
+  A non-bundled directory uses only its own Git metadata, omitting unavailable URL and revision independently.
+  Never substitute the compiler revision in that case.
+  Collect no host paths, user names, host names or timestamps.
+
+#### Input digests and placement
+
+A frame consists of its key, NUL, the ASCII decimal byte length without padding, NUL and exactly that many raw bytes.
+For `tree_sha256`, hash the concatenated frames of package-relative slash-separated paths in byte order, recursively including `*.pion` and `pion.toml`.
+Include files declared in `c_sources` or `rc_sources` in any production link table (including inactive targets) by package-relative path, excluding absolute and out-of-package paths.
+If either list is nonempty in any production table, also include package-local `*.h`, `*.hpp`, `*.hh`, `*.hxx` and `*.inc` files.
+Skip `target/`, `.git/` and `pion.lock`, without traversing directory symlinks or consulting system include directories.
+For a file symlink within the package, use the link's relative path and its target bytes.
+For a file symlink resolving to an existing regular file outside the package, use the key `external-link\0<rel>` and a zero-length value at that relative path's position.
+The tree walk never reads external target bytes or records the target path, even for a linked `pion.toml`.
+Such a manifest contributes no link input declarations to the walk.
+The package loader still applies its build settings.
+Changes in external inputs may affect the Pion object digest or final binary without changing the tree digest.
+An unresolved or dangling input link is an error.
+Append one frame per distinct embedded file, sorted by resolved relative path, keyed by `embed\0<rel>` where `\0` means NUL.
+Resolve top-level `include_str` and `include_bytes` through the same package boundary and opened-file checks as the compiler.
+For builds without a manifest, frame only loaded sources (by basename in input order) and resolved embeds.
+For native `layer1_sha256`, hash frames of direct Pion objects keyed by `<pkg_id>\0<unit_name>` in byte order (canonical source ID for packages or the name for loose inputs, and zero-based object index within that package), excluding C objects and the provenance object.
+Wasm uses SHA-256 of the raw module before optimization or provenance.
+Omit the field for `amd64_apple`, `rv64` or `no_direct_obj = true` and require it otherwise.
+
+- ELF64 uses a separate relocatable object containing `.pion.prov` (`SHT_PROGBITS`, flags zero, alignment one).
+  Keep its hidden global `pion_prov_anchor` with `-Wl,-u,pion_prov_anchor` under section garbage collection for GNU ld, lld and mold.
+  GNU strip preserves this section, but tools such as the Android NDK's `llvm-strip` may discard non-allocated sections by default.
+  When stripping with LLVM, pass `--keep-section=.pion.prov`.
+- Mach-O uses `__PIONPROV,__manifest` with read-only segment protections before signing.
+  Segment page alignment typically adds about 16 KiB to the file on arm64 without growing the contents of `__TEXT`.
+- PE/COFF uses exactly eight bytes `.pionprv` and the external root `pion_prov_anchor`.
+  Forward `-Wl,/INCLUDE:pion_prov_anchor` to MSVC or lld-link, or `-Wl,-u,pion_prov_anchor` to GNU ABI drivers including Zig.
+  On the GNU ABI only, a linker-only `.drectve` section containing ` -exclude-symbols:pion_prov_anchor` prevents DLL auto-export.
+  Compare initialized-data flags `0x40000040` and `0x00000040` in Windows CI for retention, loading and absence of the anchor in DLL exports.
+  Disallow link-information, remove, COMDAT, write and execute bits on `.pionprv`.
+- Wasm32 appends custom section ID zero with unsigned LEB128 section and name lengths, name `pion.provenance` and the manifest bytes after any `wasm-opt` step.
+  Cache the bare module in `bin/` and append once per delivery, including workspace and single-package cache hits.
+  Without an explicit output path, the delivered module is pinned and evicted separately in `prov/`.
+
+Exclude the provenance object from the compiler link identity.
+Every native binary cache lookup, including early unit and profile lookups, must incorporate the canonical manifest digest or a distinct disabled marker and the effective signing identifier into the final binary key.
+Object hashes alone can stay identical after a comment change that changes the package digest.
+
 ---
 
 ## 7. Standard Library (`std/`)

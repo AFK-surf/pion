@@ -1,0 +1,518 @@
+///| Build provenance IO. No subprocesses or tool version probes.
+fn drv_prov_git(world : World, root : String) -> (String, String) {
+  prov_git_checkout(root, fn(path : String) -> String {
+    if drv_lstat_kind(path) != 1 { return "" }
+    match fs_read(world, path) {
+      Ok(s) => s
+      Err(_) => ""
+    }
+  })
+}
+
+///| The loader must apply this to the original std search result before
+///| resolving any std edge. Never infer an override's revision from pionc.
+fn drv_prov_std_root(world : World, builtin : String) -> String {
+  prov_std_root(drv_env_str(world, "PION_STD_DIR"), drv_env_str(world, "PION_SRC"), builtin, fn(dir : String) -> String {
+    if drv_is_std_root(world, dir) { drv_normalize_path(drv_abs_path(world, dir)) } else { "" }
+  })
+}
+
+fn drv_prov_source(
+  world : World,
+  node : PkgNodeInput,
+  root : String,
+  builtin_std : String,
+  compiler_rev : String,
+) -> ProvSource {
+  let dir = drv_canon_dir(world, node.dir)
+  let parts = drv_split_char(node.source_id, 124)
+  if parts.length() == 2 && parts[0] == "std" {
+    let std = drv_parent_dir(dir)
+    let builtin = builtin_std != "" && drv_canon_dir(world, builtin_std) == std
+    let checkout = if builtin { ("", "") } else { drv_prov_git(world, std) }
+    return prov_std_source(parts[1], builtin, compiler_rev, checkout)
+  }
+  if parts.length() == 5 && parts[0] == "git" {
+    let url = prov_git_url(parts[1])
+    if url != "" && url == parts[1] && lock_is_hex_oid(parts[2]) && prov_subdir_ok(parts[3]) {
+      return ProvSource::{ kind: "git", url, rev: parts[2], subdir: parts[3] }
+    }
+    return prov_local_source("")
+  }
+  let base = drv_canon_dir(world, root)
+  if !drv_path_within(dir, base) { return prov_local_source("") }
+  let mut repo = dir
+  while repo != "" {
+    if drv_lstat_kind(drv_join_path(repo, ".git")) != 0 {
+      let (url, rev) = drv_prov_git(world, repo)
+      if url != "" && rev != "" {
+        let subdir = pkg_normalize_subdir(pkg_rebase_rel_path(repo, dir))
+        return ProvSource::{ kind: "git", url, rev, subdir }
+      }
+      break
+    }
+    repo = drv_parent_dir(repo)
+  }
+  prov_local_source(pkg_rebase_rel_path(base, dir))
+}
+
+///| The package tree is independent of the active target. Test-only
+///| sources and host paths never participate in its link input set.
+fn drv_prov_c_sources(m : PackageManifest, sources : Map[String, Bool]) -> Bool {
+  let specs = [m.link_common, m.link_macos, m.link_linux, m.link_ios, m.link_android, m.link_windows, m.link_wasm]
+  for key in m.link_targets.keys() {
+    if m.link_targets.get(key) is Some(spec) { specs.push(spec) }
+  }
+  let mut headers = false
+  for spec in specs {
+    for paths in [spec.c_sources, spec.rc_sources] {
+      for path in paths {
+        headers = true
+        let rel = pkg_normalize_subdir(path)
+        if prov_subdir_ok(rel) { sources.set(rel, true) }
+      }
+    }
+  }
+  headers
+}
+
+///| Parse only potential embed sites. The same AST shape as the type
+///| checker avoids matching comments, strings and ordinary method calls.
+fn drv_prov_embeds(
+  world : World,
+  root : String,
+  path : String,
+  data : String,
+  embeds : Map[String, String],
+) -> Result[Unit, String] {
+  if !data.contains("include_str") && !data.contains("include_bytes") { return Ok(()) }
+  let parsed = parse_source(path, data)
+  let env = drv_embed_env(root, root, None, Map([]), false)
+  for decl in parsed.file.decls {
+    match decl {
+      DConst(cd) =>
+      match cd.value {
+        ECall(EIdent(name, at), args, span) => {
+          let kind = embed_builtin_kind(name)
+          if (kind == EMBED_KIND_STR || kind == EMBED_KIND_BYTES) && args.length() == 1 {
+            match args[0] {
+              EString(arg, _) => {
+                let req = EmbedReq::{ kind, arg, span, at }
+                match drv_embed_read_file(world, env, root, req, embed_resolved_empty()) {
+                  Some((real, content)) => {
+                    let rel = pkg_rebase_rel_path(root, real)
+                    if !prov_subdir_ok(rel) || prov_tree_excluded(rel) { return Err("invalid provenance embed path") }
+                    embeds.set(rel, content)
+                  }
+                  None => return Err("cannot resolve provenance embed in " + path)
+                }
+              }
+              _ => ()
+            }
+          }
+        }
+        _ => ()
+      }
+      _ => ()
+    }
+  }
+  Ok(())
+}
+
+///| None denotes an existing external file link. Only metadata is
+///| consulted outside the package. Recheck containment on the opened file.
+fn drv_prov_read_source(world : World, root : String, path : String) -> Result[Option[String], String] {
+  let real = drv_normalize_path(drv_canon_out_path(world, path)?)
+  if drv_lstat_kind(real) != 1 { return Err("expected a regular provenance input: " + path) }
+  if !drv_path_within(real, root) {
+    if drv_lstat_kind(path) == 3 { return Ok(None) }
+    return Err("provenance input outside package: " + path)
+  }
+  if prov_tree_excluded(pkg_rebase_rel_path(root, real)) { return Err("excluded provenance input: " + path) }
+  match drv_embed_read_opened(real, root, 2147483647) {
+    Ok(data) => Ok(Some(data))
+    Err(_) => Err("cannot read provenance input: " + path)
+  }
+}
+
+fn drv_prov_tree_sha256(world : World, dir : String) -> Result[String, String] {
+  let root = drv_canon_dir(world, dir)
+  let mf = drv_join_path(root, "pion.toml")
+  let sources : Map[String, Bool] = Map([])
+  let mut headers = false
+  let mut manifest : Option[String] = None
+  if drv_lstat_kind(mf) != 0 {
+    manifest = drv_prov_read_source(world, root, mf)?
+    if manifest is Some(text) {
+      headers = drv_prov_c_sources(parse_pion_toml(text)?, sources)
+    }
+  }
+  let todo = [""]
+  let files : Array[String] = []
+  let mut i = 0
+  while i < todo.length() {
+    let parent = todo[i]
+    i = i + 1
+    let names = match drv_list_dir_checked_nofollow(world, if parent == "" { root } else { drv_join_path(root, parent) }) {
+      Some(v) => v
+      None => return Err("cannot list provenance source directory")
+    }
+    for name in names {
+      if prov_tree_excluded(name) { continue }
+      let rel = if parent == "" { name } else { parent + "/" + name }
+      let path = drv_join_path(root, rel)
+      let kind = drv_lstat_kind(path)
+      if kind <= 0 { return Err("cannot stat provenance source") }
+      if kind == 2 {
+        todo.push(rel)
+      } else if prov_tree_file(name, headers) || sources.contains(rel) {
+        if kind == 3 && drv_lstat_kind(drv_canon_out_path(world, path)?) == 2 { continue }
+        files.push(rel)
+      }
+    }
+  }
+  files.sort()
+  let sb = StringBuilder()
+  let embeds : Map[String, String] = Map([])
+  for rel in files {
+    let path = drv_join_path(root, rel)
+    let input = if rel == "pion.toml" { manifest } else { drv_prov_read_source(world, root, path)? }
+    let data = match input {
+      Some(bytes) => bytes
+      None => {
+        prov_frame(sb, "external-link\u{0}" + rel, "")
+        continue
+      }
+    }
+    prov_frame(sb, rel, data)
+    if drv_ends_with(rel, ".pion") {
+      match drv_prov_embeds(world, root, path, data, embeds) {
+        Err(e) => return Err(e)
+        Ok(_) => ()
+      }
+    }
+  }
+  drv_prov_finish_tree(sb, embeds)
+}
+
+fn drv_prov_finish_tree(sb : StringBuilder, embeds : Map[String, String]) -> Result[String, String] {
+  let keys = embeds.keys()
+  keys.sort()
+  for rel in keys {
+    match embeds.get(rel) {
+      Some(data) => prov_frame(sb, "embed\u{0}" + rel, data)
+      None => return Err("missing provenance embed")
+    }
+  }
+  Ok(cas_sha256_hex(sb.to_string()))
+}
+
+///| Pass active production nodes only. Even an unversioned or overridden
+///| std package gets its own content digest.
+fn drv_prov_package(
+  world : World,
+  node : PkgNodeInput,
+  root : String,
+  builtin_std : String,
+  compiler_rev : String,
+  is_root : Bool,
+) -> Result[ProvPackage, String] {
+  let source = drv_prov_source(world, node, root, builtin_std, compiler_rev)
+  let role = if is_root { "root" } else if source.kind == "std" { "std" } else { "dep" }
+  match drv_prov_tree_sha256(world, node.dir) {
+    Ok(tree_sha256) => Ok(ProvPackage::{ name: node.declared_name, role, source, tree_sha256 })
+    Err(e) => Err(e)
+  }
+}
+
+fn drv_prov_options(world : World, toml : String, no_provenance : Bool) -> Result[(Bool, String), String] {
+  match prov_enabled(toml, no_provenance, drv_env_str(world, "PION_NO_PROVENANCE")) {
+    Err(e) => Err(e)
+    Ok(false) => Ok((false, ""))
+    Ok(true) => {
+      let image = drv_env_str(world, "PION_TOOLCHAIN_IMAGE")
+      if image != "" && !prov_image_ok(image) { return Err("PION_TOOLCHAIN_IMAGE requires a pinned @sha256 digest") }
+      Ok((true, image))
+    }
+  }
+}
+
+fn drv_prov_no_flag(arg : String) -> Bool {
+  arg == "--no-provenance"
+}
+
+///| Shared by final link and early native bin lookups (including profiles).
+///| Never hide this salt in the fallback input key. Wasm caches the bare
+///| module and appends on every delivery, including both warm return paths.
+fn drv_prov_bin_key(key : String, text : Option[String], sign_id : String) -> String {
+  cas_sha256_hex(cas_pack_str_list([key, prov_bin_salt(text, sign_id)]))
+}
+
+///| Full argv, including argv[0]. Both commands accept an option terminator.
+fn drv_run_prov_cmd(world : World, args : Array[String]) -> Int {
+  let tree = args.length() > 1 && args[1] == "tree-hash"
+  if drv_group_help(args) { return drv_command_help(world, args[1], "", args.contains("--json")) }
+  let mut options = true
+  let mut json = false
+  let mut path = ""
+  for i in 2..<args.length() {
+    let arg = args[i]
+    if options && arg == "--" {
+      options = false
+    } else if options && !tree && arg == "--json" {
+      json = true
+    } else if path != "" || arg == "" || (options && drv_starts_with(arg, "-")) {
+      return drv_cmd_fail(world, json, "expected one input path")
+    } else {
+      path = arg
+    }
+  }
+  if path == "" { return drv_cmd_fail(world, json, "missing input path") }
+  if tree {
+    match drv_prov_tree_sha256(world, path) {
+      Ok(hash) => io_println(world, hash)
+      Err(e) => return drv_cmd_fail(world, false, e)
+    }
+  } else {
+    let data = match fs_read(world, path) {
+      Ok(s) => s
+      Err(_) => return drv_cmd_fail(world, json, "cannot read input binary")
+    }
+    match prov_extract(data) {
+      Some(text) => {
+        if prov_parse(text) is None { return drv_cmd_fail(world, json, "invalid pion-prov-v1 manifest") }
+        io_println(world, text)
+      }
+      None => return drv_cmd_fail(world, json, "missing or malformed provenance section")
+    }
+  }
+  0
+}
+
+///| A loose source build has no package directory to walk. Frame just the
+///| inputs the loader consumed (including stdin), never unrelated siblings.
+fn drv_prov_loose(world : World, loaded : DrvLoaded, targets : Array[String]) -> Result[ProvPackage, String] {
+  let sb = StringBuilder()
+  let embeds : Map[String, String] = Map([])
+  let env = drv_embed_env_manifestless(world, targets, false, Map([]), false)
+  let root = drv_canon_dir(world, env.root)
+  for i in 0..<loaded.paths.length() {
+    let path = loaded.paths[i]
+    let data = loaded.sources[i]
+    prov_frame(sb, drv_path_basename(path), data)
+    drv_prov_embeds(world, root, path, data, embeds)?
+  }
+  let tree_sha256 = drv_prov_finish_tree(sb, embeds)?
+  let name = if manifest_valid_dep_name(loaded.pkg_name) { loaded.pkg_name } else { "main" }
+  Ok(ProvPackage::{ name, role: "root", source: prov_local_source(""), tree_sha256 })
+}
+
+struct DrvProv {
+  compiler : ProvCompiler
+  build : ProvBuild
+  packages : Array[ProvPackage]
+  image : String
+}
+
+///| Use the same topological entry as the linker, ignoring test-only nodes.
+fn drv_prov_nodes(nodes : Array[PkgNodeInput], order : Array[Int]) -> Array[PkgNodeInput] {
+  let active : Array[PkgNodeInput] = []
+  for idx in order {
+    if !nodes[idx].test_only { active.push(nodes[idx]) }
+  }
+  active
+}
+
+fn drv_prov_inputs(
+  world : World,
+  target : String,
+  release : Bool,
+  defines : Map[String, String],
+  nodes : Array[PkgNodeInput],
+  loaded : Option[DrvLoaded],
+  targets : Array[String],
+  wasm_names~ : Bool = false,
+  wasm_opt~ : String = "disabled",
+  no_direct~ : Bool = false,
+) -> Result[Option[DrvProv], String] {
+  if drv_env_str(world, "PION_NO_PROVENANCE") == "1" { return Ok(None) }
+  if loaded is None && nodes.length() == 0 { return Err("no production package") }
+  let root = if nodes.length() == 0 { "" } else { nodes[nodes.length() - 1].dir }
+  let toml = if root == "" { "" } else { fs_read(world, drv_join_path(root, "pion.toml"))? }
+  let (enabled, image) = drv_prov_options(world, toml, false)?
+  if !enabled { return Ok(None) }
+  let rev = cstr_to_str(c_cli_git_rev())
+  let compiler = ProvCompiler::{ id: drv_self_compiler_id(), qbe_src_id: drv_qbe_src_id(drv_resolve_qbe_bin(world)), git_rev: rev }
+  let packages : Array[ProvPackage] = []
+  if loaded is Some(src) {
+    packages.push(drv_prov_loose(world, src, targets)?)
+  } else {
+    let builtin = drv_builtin_std_root(world)
+    // Different external paths may project to the same public source and
+    // tree. Emit that identity once. Layer 1 still includes both object sets.
+    let seen : Map[String, Bool] = Map([])
+    for i in 0..<nodes.length() {
+      let p = drv_prov_package(world, nodes[i], root, builtin, rev, i == nodes.length() - 1)?
+      let id = prov_identity(p)
+      if p.role == "dep" && p.source.kind == "local" && seen.contains(id) { continue }
+      seen.set(id, true)
+      packages.push(p)
+    }
+  }
+  let name = packages[packages.length() - 1].name
+  let os = drv_target_os(target)
+  let build = ProvBuild::{
+    profile: if release { "release" } else { "dev" },
+    release, strip: drv_link_strip(world), wasm_names, wasm_opt, wasm_opt_ver: "", defines,
+    no_direct_obj: no_direct,
+    mver: if os == "macos" { drv_qbe_apple_ver(world, target, drv_probe_apple_tools(world, target)) } else { "" },
+    iosver: if os == "ios" { drv_resolve_ios_ver(world) } else { "" },
+    sign_id: prov_sign_id(name, drv_env_str(world, "PION_LINK_SIGN_ID")),
+  }
+  Ok(Some(DrvProv::{ compiler, build, packages, image }))
+}
+
+fn drv_prov_manifest(p : DrvProv, target : String, kind : String, rt : String, layer : String) -> Result[String, String] {
+  let link = ProvLink::{ linker_kind: kind, rt_sha256: rt, env_image: p.image }
+  match prov_encode(ProvManifest::{ target, compiler: p.compiler, build: p.build, link, layer1_sha256: layer, packages: p.packages }) {
+    Some(text) => Ok(text)
+    None => Err("cannot encode pion-prov-v1: invalid build inputs or manifest too large")
+  }
+}
+
+///| Object ranges come directly from the Pion emitter, before embed,
+///| profiler, C and resource objects are added. Never key on a CAS filename.
+fn drv_prov_native(
+  world : World,
+  inputs : Option[DrvProv],
+  target : String,
+  sysroot : String,
+  rt : String,
+  opts : DrvLinkOpts,
+  cc : Map[String, String],
+  memo : Map[String, String],
+  objects : Array[String],
+  groups : Array[(String, Int)],
+) -> Result[Unit, String] {
+  let p = match inputs { Some(v) => v None => return Ok(()) }
+  let mut layer = ""
+  if prov_has_layer1(target, p.build.no_direct_obj) {
+    let units : Array[ProvUnit] = []
+    let mut pos = 0
+    for group in groups {
+      let (pkg_id, count) = group
+      for i in 0..<count {
+        let data = fs_read(world, objects[pos])?
+        units.push(ProvUnit::{ pkg_id, unit_name: i.to_string(), data })
+        pos = pos + 1
+      }
+    }
+    layer = match prov_layer1(units) { Some(d) => d None => return Err("invalid Pion object list") }
+  }
+  let hash = match drv_sha256_file(rt, memo) { Some(d) => d None => return Err("cannot hash runtime") }
+  let driver = drv_resolve_cc_driver(world, target, opts.has_cxx)
+  let (fast, _) = drv_probe_linux_fast_ld(world, drv_resolve_cache_dir(world), target, sysroot, driver, opts, cc)
+  let kind = drv_linker_kind(target, drv_is_windows_msvc_cc(world, target, driver), drv_is_zig_cc(world, driver), fast, opts.flags)
+  opts.provenance = Some(drv_prov_manifest(p, target, kind, hash, layer)?)
+  Ok(())
+}
+
+///| Called after the compiler link id is fixed. Mach-O's linker creates
+///| the segment before laying out the ad-hoc signature.
+fn drv_prov_link_input(world : World, target : String, opts : DrvLinkOpts, msvc : Bool) -> Result[String, String] {
+  let text = match opts.provenance { Some(t) => t None => return Ok("") }
+  let data = if drv_target_is_apple(target) {
+    Some(text)
+  } else if drv_target_is_windows(target) {
+    prov_coff_object(text, if target == "arm64_win" { 0xaa64 } else { 0x8664 }, PROV_COFF_READ, exclude_drectve=!msvc)
+  } else {
+    let machine = if target == "rv64" { 243 } else if target == "arm64" || target == "android_arm64" { 183 } else { 62 }
+    prov_elf_object(text, machine)
+  }
+  let bytes = match data { Some(b) => b None => return Err("cannot encode provenance object") }
+  let dir = drv_resolve_cache_dir(world) + "/obj"
+  let _ = fs_mkdir_p(world, dir)
+  let path = drv_tmp_path(dir + "/prov", drv_tmp_tag(world, "prov") + ".o")
+  if !drv_write_text_atomic(world, path, bytes) { return Err("cannot write provenance object") }
+  Ok(path)
+}
+
+fn drv_prov_link_args(argv : Array[String], target : String, path : String, direct : Bool, msvc : Bool) -> Unit {
+  if path == "" { return }
+  if drv_target_is_apple(target) {
+    for arg in ["-sectcreate", "__PIONPROV", "__manifest", path, "-segprot", "__PIONPROV", "r", "r"] {
+      if !direct { argv.push("-Xlinker") }
+      argv.push(arg)
+    }
+  } else {
+    argv.push(path)
+    if !msvc {
+      argv.push("-Wl,-u,pion_prov_anchor")
+    }
+  }
+}
+
+///| Only optimized modules need a companion digest. An incomplete cache
+///| entry cannot supply layer 1, so regenerate it instead of guessing.
+fn drv_prov_raw_hash(world : World, path : String) -> String {
+  match fs_read(world, path + ".rawsha") {
+    Ok(s) => if drv_is_obj_sha256_hex(s) { s } else { "" }
+    Err(_) => ""
+  }
+}
+
+///| The reusable cache entry is always a bare module. With no explicit
+///| destination, publish the delivered bytes separately and pin them for run.
+fn drv_prov_wasm_output(
+  world : World,
+  inputs : Option[DrvProv],
+  bare : String,
+  raw_hash : String,
+  output : String,
+  syms : Bool,
+  cache : String,
+  pin : DrvCasPinSession,
+  keep : Array[String],
+) -> Result[String, String] {
+  let mut dest = output
+  if inputs is Some(p) {
+    let module = fs_read(world, bare)?
+    let layer = if raw_hash == "" { prov_wasm_layer1(module) } else { raw_hash }
+    let text = drv_prov_manifest(p, "wasm32", "", "", layer)?
+    let bytes = match prov_wasm_append(module, text) {
+      Some(b) => b
+      None => return Err("invalid Wasm module for provenance")
+    }
+    if dest == "" {
+      let name = "prov_" + drv_sha256_str(bytes) + ".wasm"
+      let key = "provbin:" + name
+      let _ = fs_mkdir_p(world, cache + "/prov")
+      dest = cache + "/prov/" + name
+      let tmp = drv_tmp_path(dest, drv_tmp_tag(world, dest))
+      fs_write(world, tmp, bytes)?
+      let status = drv_cas_publish_file_pinned_status(world, cache, drv_cas_effective_exec_pin(pin), [key], tmp, dest)
+      if status == 1 {
+        keep.push(key)
+        drv_cas_record_and_evict_pinned(world, cache, key, fs_size(world, dest), pin)
+      } else if status == 0 && pin.handoff is Some(cp) {
+        cp.temp_files.push(tmp)
+        if syms { cp.temp_files.push(tmp + ".syms") }
+        dest = tmp
+      } else if status < 0 || !drv_publish_tmp(world, tmp, dest, true) {
+        let _ = fs_remove(world, tmp)
+        return Err("cannot publish Wasm module with provenance")
+      }
+    } else {
+      drv_ensure_parent_dir(world, dest)
+      if !drv_write_text_atomic(world, dest, bytes) { return Err("cannot write Wasm module with provenance") }
+    }
+  } else if dest == "" || dest == bare {
+    return Ok(bare)
+  } else {
+    let _ = drv_copy_file(world, bare, dest)?
+  }
+  if syms && dest != bare {
+    let _ = drv_copy_file(world, bare + ".syms", dest + ".syms")?
+  }
+  Ok(dest)
+}

@@ -605,13 +605,13 @@ unset PION_TARGET || true
 # Note: on x86_64/aarch64, no --emit-asm so pionc takes its direct `qbe --obj` ELF64 path (zero `as`).
 T_S3_0="$(now_ms)"
 if [ "$USE_DIRECT_OBJ" -eq 1 ]; then
-  (cd "$ROOT_DIR" && PION_RT_LIB="$OUT_DIR/libpionrt_cli.a" PION_CACHE_DIR="$TMP_DIR/cas_linux_s3" "$PIONC" build \
+  (cd "$ROOT_DIR" && PION_RT_LIB="$OUT_DIR/libpionrt_cli.a" PION_NO_PROVENANCE=1 PION_CACHE_DIR="$TMP_DIR/cas_linux_s3" "$PIONC" build \
     --emit-ssa "$TMP_DIR/linux_stage3.ssa" \
     -o "$TMP_DIR/pionc_linux_s3" \
     compiler/src/core \
     compiler/src/cli)
 else
-  (cd "$ROOT_DIR" && PATH="$ORIG_PATH" PION_RT_LIB="$OUT_DIR/libpionrt_cli.a" PION_CACHE_DIR="$TMP_DIR/cas_linux_s3" PION_TARGET="$LINUX_TARGET" "$PIONC" build \
+  (cd "$ROOT_DIR" && PATH="$ORIG_PATH" PION_RT_LIB="$OUT_DIR/libpionrt_cli.a" PION_NO_PROVENANCE=1 PION_CACHE_DIR="$TMP_DIR/cas_linux_s3" PION_TARGET="$LINUX_TARGET" "$PIONC" build \
     --emit-ssa "$TMP_DIR/linux_stage3.ssa" \
     -o "$TMP_DIR/pionc_linux_s3" \
     compiler/src/core \
@@ -622,7 +622,7 @@ S3_SIZE="$(wc -c < "$TMP_DIR/pionc_linux_s3" | tr -d ' ')"
 echo "Linux ${LINUX_ARCH_LABEL} native self-host Stage 3: build=$((T_S3_1 - T_S3_0))ms, binary=${S3_SIZE} bytes"
 
 T_S4_0="$(now_ms)"
-(cd "$ROOT_DIR" && PION_RT_LIB="$OUT_DIR/libpionrt_cli.a" PION_CACHE_DIR="$TMP_DIR/cas_linux_s4" "$TMP_DIR/pionc_linux_s3" build \
+(cd "$ROOT_DIR" && PION_RT_LIB="$OUT_DIR/libpionrt_cli.a" PION_NO_PROVENANCE=1 PION_CACHE_DIR="$TMP_DIR/cas_linux_s4" "$TMP_DIR/pionc_linux_s3" build \
   --emit-ssa "$TMP_DIR/linux_stage4.ssa" \
   -o "$TMP_DIR/pionc_linux_s4" \
   compiler/src/core \
@@ -641,7 +641,7 @@ FP_B=4
 if ! cmp -s "$TMP_DIR/linux_stage3.ssa" "$TMP_DIR/linux_stage4.ssa"; then
   echo "Stage 3 (seed) != Stage 4 (new codegen); running Stage 5 (pionc_linux_s4 -> pionc_linux_s5) to verify Stage 4 == Stage 5 fixed-point"
   T_S5_0="$(now_ms)"
-  (cd "$ROOT_DIR" && PION_RT_LIB="$OUT_DIR/libpionrt_cli.a" PION_CACHE_DIR="$TMP_DIR/cas_linux_s5" "$TMP_DIR/pionc_linux_s4" build \
+  (cd "$ROOT_DIR" && PION_RT_LIB="$OUT_DIR/libpionrt_cli.a" PION_NO_PROVENANCE=1 PION_CACHE_DIR="$TMP_DIR/cas_linux_s5" "$TMP_DIR/pionc_linux_s4" build \
     --emit-ssa "$TMP_DIR/linux_stage5.ssa" \
     -o "$TMP_DIR/pionc_linux_s5" \
     compiler/src/core \
@@ -691,6 +691,7 @@ cp "$TMP_DIR/pionc_linux_s4" "$OUT_DIR/pionc_linux"
 PIONC="$OUT_DIR/pionc_linux"
 # The C fixture needs the host assembler when cc is GCC.
 PATH="$ORIG_PATH" python3 "$ROOT_DIR/scripts/test-repro.py" "$PIONC"
+PATH="$ORIG_PATH" python3 "$ROOT_DIR/scripts/test-provenance.py" "$PIONC"
 # What the Lean gate builds on, extracted for real, against tests/lean/inputs.lock.
 sh "$ROOT_DIR/scripts/lean-lock.sh" "$PIONC" --check
 build_join "$SAN_BG_PID" "$TMP_DIR/san_rt.log" SAN_BG_PID

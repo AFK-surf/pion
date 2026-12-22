@@ -5878,11 +5878,27 @@ assert report["critical_path"]["wasm_compile"] is None, report
 CHECK
   cmp a.wasm nested/b.wasm
   single_build HIT 1
-  cmp a.wasm single-cas/bin/*.wasm
+  cmp a.wasm single-cas/prov/prov_*.wasm
+  # The reusable optimizer output is bare. Its digest must describe
+  # the original module, including on a hit after a comment-only edit.
+  single_build HIT 1 --no-provenance -o bare.wasm
+  cmp bare.wasm single-cas/bin/single_*.wasm
+  cp single.pion original
+  printf '\n// different source bytes\n' >>single.pion
+  single_build HIT 1 -o comment.wasm
+  "$PIONC" provenance --json -- "$PWD/a.wasm" >old.json
+  "$PIONC" provenance --json -- "$PWD/comment.wasm" >new.json
+  python3 - <<'CHECK'
+import hashlib, json
+old, new = (json.load(open(f)) for f in ("old.json", "new.json"))
+assert old["packages"] != new["packages"]
+assert old["layer1_sha256"] == new["layer1_sha256"] == hashlib.sha256(open("bare.wasm", "rb").read()).hexdigest()
+CHECK
+  mv original single.pion
   export PION_CACHE_DIR="$PWD/implicit-cas"
   single_build MISS 2
   single_build HIT 2
-  cmp a.wasm implicit-cas/bin/*.wasm
+  cmp a.wasm implicit-cas/prov/prov_*.wasm
   payload B
   single_build MISS 3 -o changed.wasm
   python3 - <<'PY'
@@ -5902,7 +5918,7 @@ PY
   # A failed CAS rename must still deliver the private staged output to -o.
   export PION_CACHE_DIR="$PWD/single-cas"
   payload A
-  module=$(echo single-cas/bin/*.wasm)
+  module=$(echo single-cas/bin/single_*.wasm)
   rm "$module"
   mkdir "$module"
   single_build MISS 8 -o fallback.wasm

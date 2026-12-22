@@ -54,9 +54,9 @@ cd "$ROOT_DIR"
 if [ "$OUTPUT" = "$ROOT_DIR/out/pionc_release$EXE" ]; then
   rm -f "$ROOT_DIR/out/.release-rev"
 fi
-PION_CACHE_DIR="$TMP_DIR/cas" "$DRIVER" build --release -o "$OUTPUT" compiler/src/core compiler/src/cli
+PION_NO_PROVENANCE=1 PION_CACHE_DIR="$TMP_DIR/cas" "$DRIVER" build --release -o "$OUTPUT" compiler/src/core compiler/src/cli
 if [ -n "$SSA" ]; then
   # Its own cache: the whole-program object of --emit-ssa never meets the delivered one's.
-  PION_CACHE_DIR="$TMP_DIR/cas_ssa" "$DRIVER" build --release --emit-ssa "$SSA" -o "$TMP_DIR/pionc_ssa$EXE" \
+  PION_NO_PROVENANCE=1 PION_CACHE_DIR="$TMP_DIR/cas_ssa" "$DRIVER" build --release --emit-ssa "$SSA" -o "$TMP_DIR/pionc_ssa$EXE" \
     compiler/src/core compiler/src/cli
 fi

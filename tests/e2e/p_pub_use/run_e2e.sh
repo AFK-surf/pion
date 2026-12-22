@@ -264,7 +264,8 @@ for mode in direct shells; do
     printf '[package]\nname = "app"\nversion = "0.1.0"\n\n[dependencies]\nsh2 = { path = "../sh2" }\n' > "$W/app/pion.toml"
     printf 'import "sh2"\n\npub fn main(w : World) -> Int {\n  let _ = w\n  sh2::add1(sh2::get_base(1))\n}\n' > "$W/app/src/main.pion"
   fi
-  PION_NO_WASM_OPT=1 "$PIONC" build --release --target wasm32 -o "$P/wasm_${mode}.wasm" "$W/app"
+  # Compare code generation alone. The two source graphs have different manifests.
+  PION_NO_WASM_OPT=1 "$PIONC" build --no-provenance --release --target wasm32 -o "$P/wasm_${mode}.wasm" "$W/app"
 done
 cmp "$P/wasm_direct.wasm" "$P/wasm_shells.wasm" || {
   echo "FAIL: p_pub_use wasm32 pub use shells diverged from direct ($(wc -c < "$P/wasm_direct.wasm") vs $(wc -c < "$P/wasm_shells.wasm") B)" >&2

@@ -53,6 +53,8 @@ fn drv_build_wasm_targets_ex(
   }
   let wopt_tag = drv_wasm_opt_cas_tag(world, wopt_bin)
 
+  let opt_mode = if wopt_bin != "" { "applied" } else if no_wasm_opt || !release { "disabled" } else { "absent" }
+  let mut single_prov : Option[DrvProv] = None
   let mut pkg_name = "app"
   let mut all_ssa = ""
   let mut handled_ws = false
@@ -142,6 +144,13 @@ fn drv_build_wasm_targets_ex(
           Ok(v) => v
         }
         drv_diag_ws_close(diag, diag_ws, nodes, topo.order)
+        let prov = match drv_prov_inputs(world, "wasm32", release, defines, drv_prov_nodes(nodes, topo.order), None, targets, wasm_names=effective_wasm_names, wasm_opt=opt_mode) {
+          Ok(value) => value
+          Err(e) => {
+            drv_cas_pin_close(world, pin)
+            return Err(e)
+          }
+        }
         let pkg_ssa_paths = dag.pkg_ssa_paths
         let pkg_ssa_mem = dag.pkg_ssa_mem
         let new_keys : Array[String] = []
@@ -219,7 +228,14 @@ fn drv_build_wasm_targets_ex(
         } else {
           drv_cas_pin_and_verify(world, cache_dir, pin, [wasm_cas_key], [cached_wasm])
         }
-        if emit_ssa_path == "" &&
+        let cached_hash = if wasm_hit_ok && wopt_bin != "" { drv_prov_raw_hash(world, cached_wasm) } else { "" }
+        let finish = fn(path : String, hash : String) -> Result[String, String] {
+          let keep : Array[String] = if out_bin_arg == "" { [wasm_cas_key] } else { [] }
+          let res = drv_prov_wasm_output(world, prov, path, hash, out_bin_arg, prof_mask != 0, cache_dir, pin, keep)
+          drv_cas_post_run_evict(world, cache_dir, pin, keep)
+          res
+        }
+        if emit_ssa_path == "" && (wopt_bin == "" || cached_hash != "" || prov is None) &&
           drv_is_nonempty_regular_file(world, cached_wasm) &&
           (prof_mask == 0 || drv_is_regular_file(cached_wasm + ".syms")) &&
           wasm_hit_ok {
@@ -241,21 +257,7 @@ fn drv_build_wasm_targets_ex(
               "[cas-wasm-bin] HIT key=" + drv_prefix16(wasm_bin_key),
             )
           }
-          if out_bin_arg != "" {
-            let copied = drv_copy_file(world, cached_wasm, out_bin_arg)
-            if prof_mask != 0 {
-              match copied {
-                Ok(p) => {
-                  let _ = drv_copy_file(world, cached_wasm + ".syms", p + ".syms")
-                }
-                Err(_) => ()
-              }
-            }
-            drv_cas_post_run_evict(world, cache_dir, pin, [])
-            return copied
-          }
-          drv_cas_post_run_evict(world, cache_dir, pin, [wasm_cas_key])
-          return Ok(cached_wasm)
+          return finish(cached_wasm, cached_hash)
         }
         if trace_cas {
           io_eprintln(
@@ -392,6 +394,7 @@ fn drv_build_wasm_targets_ex(
         pkg_ssas.clear()
         emit_ssas = []
         all_ssa = ""
+        let raw_hash = if wopt_bin == "" { "" } else { prov_wasm_layer1(wasm_bytes.to_string()) }
         let wasm_tag = drv_tmp_tag(world, cached_wasm)
         let tmp_bin = drv_tmp_path(cached_wasm, wasm_tag)
         if wopt_bin != "" {
@@ -456,7 +459,10 @@ fn drv_build_wasm_targets_ex(
               syms_sz = s
             }
           }
-          let bsz = fs_size(world, cached_wasm)
+          if raw_hash != "" {
+            let _ = drv_write_cas_text_atomic(world, cached_wasm + ".rawsha", raw_hash)
+          }
+          let bsz = fs_size(world, cached_wasm) + raw_hash.length().to_int64()
           let total_bsz = (if bsz > 0L { bsz } else { 0L }) + syms_sz
           drv_cas_record_batch_and_evict_pinned(
             world,
@@ -465,35 +471,14 @@ fn drv_build_wasm_targets_ex(
             [total_bsz],
             pin,
           )
-          if out_bin_arg != "" {
-            let copied = drv_copy_file(world, cached_wasm, out_bin_arg)
-            if prof_mask != 0 {
-              match copied {
-                Ok(p) => {
-                  let _ = drv_write_text_atomic(world, p + ".syms", merged_wasm_syms)
-                }
-                Err(_) => ()
-              }
-            }
-            drv_cas_post_run_evict(world, cache_dir, pin, [])
-            return copied
-          }
-          drv_cas_post_run_evict(world, cache_dir, pin, [wasm_cas_key])
-          return Ok(cached_wasm)
+          return finish(cached_wasm, raw_hash)
         } else {
-          if out_bin_arg != "" {
-            let copied = drv_copy_file(world, tmp_bin, out_bin_arg)
+          if out_bin_arg != "" || prov is Some(_) {
+            if prof_mask != 0 { let _ = drv_write_text_atomic(world, tmp_bin + ".syms", merged_wasm_syms) }
+            let result = finish(tmp_bin, raw_hash)
             let _ = fs_remove(world, tmp_bin)
-            if prof_mask != 0 {
-              match copied {
-                Ok(p) => {
-                  let _ = drv_write_text_atomic(world, p + ".syms", merged_wasm_syms)
-                }
-                Err(_) => ()
-              }
-            }
-            drv_cas_post_run_evict(world, cache_dir, pin, [])
-            return copied
+            if prof_mask != 0 { let _ = fs_remove(world, tmp_bin + ".syms") }
+            return result
           }
           if wpub_st < 0 {
             let _ = fs_remove(world, tmp_bin)
@@ -579,6 +564,7 @@ fn drv_build_wasm_targets_ex(
       Err(diag_json) => return Err(diag_json)
       Ok(c) => c
     }
+    single_prov = drv_prov_inputs(world, "wasm32", release, defines, [], Some(loaded), targets, wasm_names=effective_wasm_names, wasm_opt=opt_mode)?
     compiled_syms = compiled.syms_sidecar
     if w_res_slot.length() > 0 {
       drv_embed_wasm_blobs(w_res_slot[0], single_blobs)
@@ -647,28 +633,21 @@ fn drv_build_wasm_targets_ex(
       Some(cp) => drv_cas_pin_and_verify_strict(world, cache_dir, cp, [wkey], [cached_wasm])
       None => drv_cas_pin_and_verify(world, cache_dir, wpin, [wkey], [cached_wasm])
     }
+  let cached_hash = if hit && wopt_bin != "" { drv_prov_raw_hash(world, cached_wasm) } else { "" }
+  let hit = hit && (wopt_bin == "" || cached_hash != "" || single_prov is None)
   if diag is Some(d) {
     drv_diag_cas(d, "wasm_monolithic_codegen", hit, if cacheable { "cold_or_key_changed" } else { "cache_bypassed" })
   }
-  let finish_cached = fn() -> Result[String, String] {
-    if out_bin_arg == "" {
-      drv_cas_post_run_evict(world, cache_dir, wpin, [wkey])
-      return Ok(cached_wasm)
-    }
-    let copied = drv_copy_file(world, cached_wasm, out_bin_arg)
-    if need_syms && copied is Ok(_) {
-      if drv_copy_file(world, cached_wasm + ".syms", out_bin_arg + ".syms") is Err(e) {
-        drv_cas_post_run_evict(world, cache_dir, wpin, [])
-        return Err(e)
-      }
-    }
-    drv_cas_post_run_evict(world, cache_dir, wpin, [])
-    copied
+  let finish_cached = fn(path : String, hash : String) -> Result[String, String] {
+    let keep : Array[String] = if out_bin_arg == "" { [wkey] } else { [] }
+    let res = drv_prov_wasm_output(world, single_prov, path, hash, out_bin_arg, need_syms, cache_dir, wpin, keep)
+    drv_cas_post_run_evict(world, cache_dir, wpin, keep)
+    res
   }
   if trace_cas {
     io_eprintln(world, "[cas-wasm-bin] " + (if hit { "HIT" } else { "MISS" }) + " key=" + ssa_key)
   }
-  if hit { return finish_cached() }
+  if hit { return finish_cached(cached_wasm, cached_hash) }
 
   let sf_par_hooks = drv_wasm_par_hooks(world, jobs)
   let sf_t_stage : Array[Int64] = [if trace_time || diag is Some(_) { clock_monotonic_us() / 1000L } else { 0L }]
@@ -690,6 +669,7 @@ fn drv_build_wasm_targets_ex(
       return Err(msg)
     }
   }
+  let raw_hash = if wopt_bin == "" { "" } else { prov_wasm_layer1(wasm_bytes.to_string()) }
   let publish_started = drv_diag_now(world, diag)
   let write_res : Result[String, String] = if cacheable {
     drv_write_wasm_out_cas_pinned(
@@ -728,12 +708,13 @@ fn drv_build_wasm_targets_ex(
         }
       }
       if cacheable && p == cached_wasm {
+        if raw_hash != "" {
+          let _ = drv_write_cas_text_atomic(world, cached_wasm + ".rawsha", raw_hash)
+        }
         let total_sz = drv_cas_key_disk_bytes(world, cache_dir, wkey)
         drv_cas_record_and_evict_pinned(world, cache_dir, wkey, total_sz, wpin)
-        return finish_cached()
       }
-      if cacheable { drv_cas_post_run_evict(world, cache_dir, wpin, []) }
-      Ok(p)
+      finish_cached(p, raw_hash)
     }
     Err(e) => {
       drv_cas_pin_close(world, wpin)
@@ -4306,6 +4287,17 @@ fn drv_build_targets_with_pin_pools(
             Ok(p) => p
           }
         }
+        let prov = match drv_prov_inputs(world, qbe_target, release, defines, built.nodes, None, targets, no_direct=drv_env_str(world, "PION_NO_DIRECT_OBJ") == "1") {
+          Ok(v) => v
+          Err(e) => {
+            drv_cas_pin_close(world, pin)
+            return Err(e)
+          }
+        }
+        if drv_prov_native(world, prov, qbe_target, sysroot, rt_lib, link_opts, built.cc_ver_cache, built.file_hash_memo, built.obj_paths, built.pion_groups) is Err(e) {
+          drv_cas_pin_close(world, pin)
+          return Err(e)
+        }
         if emit_cdylib_path != "" {
           let res = drv_link_shared_lib(
             world,
@@ -4466,6 +4458,13 @@ fn drv_build_targets_with_pin_pools(
   let ld_ver = drv_macos_ver_3part(qbe_macos_ver)
   let single_cc_ver_cache : Map[String, String] = Map([])
   let single_file_hash_memo : Map[String, String] = Map([])
+  // Both validated CAS hits and newly checked units reach this function.
+  // Preserve front-end embed diagnostics and skip all non-linking outputs.
+  let prepare_prov = fn(rt : String, objects : Array[String]) -> Result[Unit, String] {
+    if !will_link_single || link_opts.provenance is Some(_) { return Ok(()) }
+    let prov = drv_prov_inputs(world, qbe_target, release, defines, [], Some(loaded), targets, no_direct=!direct_obj)?
+    drv_prov_native(world, prov, qbe_target, sysroot, rt, link_opts, single_cc_ver_cache, single_file_hash_memo, objects, [(pkg_name, objects.length())])
+  }
 
   // Multi-file unit-level parallel compilation + unit-level global CAS + incremental .sig/.stub skip
   if paths.length() > 1 && (emit_ssa_path != "" || emit_asm_path != "") {
@@ -5275,6 +5274,10 @@ fn drv_build_targets_with_pin_pools(
           hc = hc + 1
         }
         hu = hu + 1
+      }
+      if prepare_prov(unit_link_rt_lib, hit_objs) is Err(e) {
+        drv_cas_pin_close(world, pin)
+        return Err(e)
       }
       let hit_objs = match drv_embed_link_objs(world, cache_dir, qbe_target, apple_tools, sysroot, unit_embed, pin, hit_objs) {
         Ok(v) => v
@@ -6382,6 +6385,10 @@ fn drv_build_targets_with_pin_pools(
       }
     }
 
+    if prepare_prov(unit_link_rt_lib, obj_paths) is Err(e) {
+      drv_cas_pin_close(world, pin)
+      return Err(e)
+    }
     let unit_objs_embed = match drv_embed_link_objs(world, cache_dir, qbe_target, apple_tools, sysroot, unit_embed, pin, obj_paths) {
       Ok(v) => v
       Err(e) => {
@@ -6668,6 +6675,10 @@ fn drv_build_targets_with_pin_pools(
           drv_cas_pin_close(world, pin)
           return Err(e)
         }
+      }
+      if prepare_prov(hit_rt_lib, [obj_path]) is Err(e) {
+        drv_cas_pin_close(world, pin)
+        return Err(e)
       }
       let early_single_link_key = if prof_mask != 0 {
         single_link_key
@@ -7009,6 +7020,10 @@ fn drv_build_targets_with_pin_pools(
       }
       Ok(p) => p
     }
+  }
+  if prepare_prov(rt_lib, [active_obj_path]) is Err(e) {
+    drv_cas_pin_close(world, pin)
+    return Err(e)
   }
   if emit_cdylib_path != "" {
     let res = drv_link_shared_lib(
