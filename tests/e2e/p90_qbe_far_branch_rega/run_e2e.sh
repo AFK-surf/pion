@@ -704,9 +704,11 @@ def audit_asm_text(body, label, is_arm64):
     uncond_re = r'^\tb\t' if is_arm64 else r'^\tjmp\t'
     hot_jmps = sum(1 for l in lines[:ret_idx] if re.match(uncond_re, l))
     assert len(in_loop_calls) == 0, f"found {len(in_loop_calls)} cold RC calls inside hot loop (before L{last_back_br}): {in_loop_calls} in {label}"
-    # 4 expanded loop sites (2 inc + 2 dec): one sunk `@_rc*_slow_` call each (a
-    # decrement reaching zero shares its site's `@_rcd_slow_` call to pion_rc_dec).
-    assert after_ret >= 4, f"expected >= 4 sunk loop RC slow calls after ret ({ret_idx}), got {after_ret} in {label}"
+    # 3 expanded loop sites (1 inc + 2 dec; field-1 rc_inc is folded into
+    # pion_box3_r(w 1060) via qbe_emit_flat_materialize): one sunk `@_rc*_slow_`
+    # call each (a decrement reaching zero shares its site's `@_rcd_slow_` call
+    # to pion_rc_dec).
+    assert after_ret >= 3, f"expected >= 3 sunk loop RC slow calls after ret ({ret_idx}), got {after_ret} in {label}"
     return after_ret, hot_movs, hot_jmps
 
 def audit_asm(path, fn_sub, is_arm64):
