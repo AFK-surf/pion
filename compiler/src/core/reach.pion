@@ -275,6 +275,9 @@ pub struct ReachPkgFingerprints {
   /// Per test: its static closure is pure (`reach_is_pure_ext_sym` leaves only,
   /// no opaque native code, pure `init_consts` roots), so `testres/` may cache a pass.
   test_pure : Array[Bool]
+  /// First impure test's taint cause (`"ext:<sym>"`, `"init:<root>-><cause>"`,
+  /// or `"init_missing:<root>"`), or `""` when all tests are pure or native-opaque.
+  impure_reason : String
   init_order_fp : String
   opaque_exports_fp : String
 }
@@ -1358,8 +1361,10 @@ fn reach_sort_idx_by_key(idxs : Array[Int], keys : Array[String]) -> Unit {
 /// the clock, `World` IO, files, sockets, polling, sleep, `spawn`/`scope`,
 /// mutexes, channels, atomics, thread-locals, raw pointers, allocator
 /// statistics, panic hooks, reads of a mutable `!Send` top-level global
-/// (`pion_rc_mg_load`), and any user `extern "C"` symbol. `pion_once_call` is
-/// pure: it only runs a compiler-emitted initializer, itself an edge, once.
+/// (`pion_rc_mg_load`), and any user `extern "C"` symbol. `pion_once_call`,
+/// `pion_mt_flag`, and `pion_cur_tid` are pure compiler-only runtime entries
+/// (users cannot bind them: `E_RESERVED_RUNTIME_SYM`); `pion_once_call` only
+/// runs a compiler-emitted initializer, itself an edge, once.
 pub fn reach_is_pure_ext_sym(sym : String) -> Bool {
   if reach_slice_starts_with(sym, 0, sym.length(), "pion_rc_inc_x") ||
     reach_slice_starts_with(sym, 0, sym.length(), "pion_rc_dec_x") {
@@ -1369,10 +1374,12 @@ pub fn reach_is_pure_ext_sym(sym : String) -> Bool {
     return reach_is_box_sym(sym)
   }
   match sym {
-    "pion_alloc" | "pion_alloc_uninit" | "pion_destroy_obj" | "pion_mt_flag" => true
-    // The compiler's own run-once guard of top-level initializers (users cannot
-    // bind it: `E_RESERVED_RUNTIME_SYM`); the initializer it runs is an edge.
-    "pion_once_call" => true
+    "pion_alloc" | "pion_alloc_uninit" | "pion_destroy_obj" => true
+    // Compiler-only runtime entries (users cannot bind them:
+    // `E_RESERVED_RUNTIME_SYM`). `pion_cur_tid` and `pion_mt_flag` serve
+    // `inline_rc`'s per-thread RC fast path; `pion_once_call` runs a
+    // compiler-emitted initializer, itself an edge, once.
+    "pion_cur_tid" | "pion_mt_flag" | "pion_once_call" => true
     "pion_rc_dec" | "pion_rc_dec_mask" | "pion_rc_inc" | "pion_rc_inc_mask" => true
     "pion_rc_freeze" | "pion_rc_immortalize" | "pion_rc_param_owner" | "pion_rc_slot_set" => true
     "pion_arr_clear" | "pion_arr_copy" | "pion_arr_extend" | "pion_arr_get" | "pion_arr_join" => true
@@ -1409,7 +1416,7 @@ pub fn reach_is_pure_ext_sym(sym : String) -> Bool {
     "pion_simd_find_str" | "pion_simd_crc32_ieee_bytes" | "pion_simd_add_scaled_sum_f32" => true
     "pion_simd_floor_sum_update_f32" | "pion_simd_lerp_f32" | "pion_simd_strip_flush16" => true
     "pion_simd_strip_line4" => true
-    "memcpy" | "memmove" | "memset" | "memcmp" => true
+    "memcpy" | "memmove" | "memset" | "memcmp" | "memchr" => true
     "sqrt" | "sin" | "cos" | "tan" | "asin" | "acos" | "atan" | "atan2" | "exp" | "log" => true
     "log1p" | "cbrt" | "pow" | "fmod" | "round" | "trunc" | "floor" | "ceil" | "fabs" => true
     "sqrtf" | "floorf" | "ceilf" | "fabsf" => true
@@ -1789,6 +1796,7 @@ pub fn reach_compute_pkg_fingerprints(
   let h_scc : Array[String] = Array::with_capacity(num_sccs)
   // Bottom-up static purity: successors precede `cid` in Tarjan order.
   let scc_pure : Array[Bool] = Array::with_capacity(num_sccs)
+  let scc_impure : Array[String] = Array::with_capacity(num_sccs)
   let succ_stamp : Array[Int] = Array::make(num_sccs, 0)
   // Each digest hashes one text record (`reach_fp_lp` / `reach_fp_u32` fields)
   // in a single `hash_str` call, so a native SHA-256 serves the whole package.
@@ -1831,6 +1839,7 @@ pub fn reach_compute_pkg_fingerprints(
     let stamp = cid + 1
     let succ_hashes : Array[String] = []
     let mut pure = true
+    let mut imp_why = ""
     let exts : Array[String] = []
     let mut mi = 0
     while mi < mlen {
@@ -1842,8 +1851,9 @@ pub fn reach_compute_pkg_fingerprints(
         let sc = comp_id[m_adj[ai]]
         if sc != cid && succ_stamp[sc] != stamp {
           succ_stamp[sc] = stamp
-          if pure {
-            pure = scc_pure[sc]
+          if pure && !scc_pure[sc] {
+            pure = false
+            imp_why = scc_impure[sc]
           }
           succ_hashes.push(h_scc[sc])
         }
@@ -1872,12 +1882,21 @@ pub fn reach_compute_pkg_fingerprints(
         let _ = exts.pop()
       }
     }
+    let mut direct_imp = ""
     let mut pk = 0
-    while pure && pk < exts.length() {
-      pure = reach_is_pure_ext_sym(exts[pk])
+    while pk < exts.length() {
+      if !reach_is_pure_ext_sym(exts[pk]) {
+        direct_imp = "ext:" + exts[pk]
+        break
+      }
       pk = pk + 1
     }
+    if direct_imp.length() > 0 {
+      pure = false
+      imp_why = direct_imp
+    }
     scc_pure.push(pure)
+    scc_impure.push(if pure { "" } else { imp_why })
     sig_sort_strs_fast(succ_hashes)
     // Identical copies of one weak symbol in several units (content-named
     // literals, weak monomorphs) hash alike: count each digest once, so adding
@@ -1929,26 +1948,42 @@ pub fn reach_compute_pkg_fingerprints(
   reach_fp_lp(h, "init-order-v1")
   reach_fp_u32(h, test_unit.init_roots.length())
   let mut init_pure = true
+  let mut init_imp = ""
   ii = 0
   while ii < test_unit.init_roots.length() {
     let ir = test_unit.init_roots[ii]
     match test_lmap.get(ir) {
       Some(nid) => {
+        let sc = comp_id[nid]
         reach_fp_lp(h, "N")
-        reach_fp_lp(h, h_scc[comp_id[nid]])
-        init_pure = init_pure && scc_pure[comp_id[nid]]
+        reach_fp_lp(h, h_scc[sc])
+        if !scc_pure[sc] {
+          init_pure = false
+          if init_imp.length() == 0 {
+            init_imp = "init:" + ir + "->" + scc_impure[sc]
+          }
+        }
       }
       None =>
         match export_map.get(ir) {
           Some(nid) => {
+            let sc = comp_id[nid]
             reach_fp_lp(h, "N")
-            reach_fp_lp(h, h_scc[comp_id[nid]])
-            init_pure = init_pure && scc_pure[comp_id[nid]]
+            reach_fp_lp(h, h_scc[sc])
+            if !scc_pure[sc] {
+              init_pure = false
+              if init_imp.length() == 0 {
+                init_imp = "init:" + ir + "->" + scc_impure[sc]
+              }
+            }
           }
           None => {
             reach_fp_lp(h, "X")
             reach_fp_lp(h, ir)
             init_pure = false
+            if init_imp.length() == 0 {
+              init_imp = "init_missing:" + ir
+            }
           }
         }
     }
@@ -1997,16 +2032,22 @@ pub fn reach_compute_pkg_fingerprints(
 
   let test_fps : Array[String] = Array::with_capacity(test_names.length())
   let test_pure : Array[Bool] = Array::with_capacity(test_names.length())
+  let mut impure_reason = ""
   ti = 0
   while ti < test_names.length() {
     let tnid = test_nids[ti]
+    let sc = comp_id[tnid]
     h.reset()
     reach_fp_lp(h, "test-v1")
-    reach_fp_lp(h, h_scc[comp_id[tnid]])
+    reach_fp_lp(h, h_scc[sc])
     reach_fp_lp(h, init_order_fp)
     reach_fp_lp(h, opaque_exports_fp)
     test_fps.push(hash_str(h.to_string()))
-    test_pure.push(!has_opaque_native && init_pure && scc_pure[comp_id[tnid]])
+    let pure_t = !has_opaque_native && init_pure && scc_pure[sc]
+    test_pure.push(pure_t)
+    if !pure_t && !has_opaque_native && impure_reason.length() == 0 {
+      impure_reason = if !scc_pure[sc] { scc_impure[sc] } else { init_imp }
+    }
     ti = ti + 1
   }
 
@@ -2014,6 +2055,7 @@ pub fn reach_compute_pkg_fingerprints(
     test_names: test_names,
     test_fps: test_fps,
     test_pure: test_pure,
+    impure_reason: impure_reason,
     init_order_fp: init_order_fp,
     opaque_exports_fp: opaque_exports_fp,
   })
