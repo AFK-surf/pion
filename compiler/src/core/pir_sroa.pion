@@ -334,6 +334,7 @@ fn pir_ty_is_stack_agg_param(g : QbeGen, ty : Ty) -> Bool {
     TOption(inner) => !qbe_is_niche_opt_inner(g, inner) && !qbe_is_packed_opt_inner(g, inner)
     TEnum(_, _) => qbe_ty_is_stack_enum(g, ty)
     TStrView | TBytesView | TImmBytesView => true
+    TStringBuilder => !g.target_wasm
     _ => false
   }
 }
@@ -355,12 +356,10 @@ fn pir_fn_has_stack_agg_param(g : QbeGen, finfo : FnInfo) -> Bool {
 fn pir_call_arg_is_flat_copy(g : QbeGen, callee : LCallee, args : Array[LArg], ai : Int) -> Bool {
   match callee {
     CBuiltin(bname) => {
-      if ai == 0 &&
-        (starts_with_str(bname, "Pion.StrView.") ||
-          starts_with_str(bname, "Pion.BytesView.") ||
-          starts_with_str(bname, "Pion.ImmBytesView.")) {
-        return true
-      }
+      if ai == 0 && (starts_with_str(bname, "Pion.StrView.") || starts_with_str(bname, "Pion.BytesView.") ||
+        starts_with_str(bname, "Pion.ImmBytesView.") || (starts_with_str(bname, "Pion.StringBuilder.") &&
+          bname != "Pion.StringBuilder.take_bytes" && bname != "Pion.StringBuilder.take_imm_bytes")) { return true }
+      if ai == 1 && bname == "Pion.StringBuilder.write_builder" { return true }
       if ai == 1 && (bname == "Pion.Map.remove" || bname == "Pion.Map.get" || bname == "Pion.Map.contains" || bname == "Pion.Map.set") {
         return qbe_l_agg_key_map(pir_arg_expr(args[0])) // value-key maps copy the key slot by slot
       }
@@ -530,6 +529,38 @@ fn pir_can_stack_alloc_agg(
 }
 
 ///|
+fn pir_is_pure_borrow0(pname : String) -> Bool {
+  pname == "Pion.Option.is_some" || pname == "Pion.Option.is_none" || pname == "Pion.Option.unwrap_or" ||
+  pname == "Pion.StringBuilder.to_string" || pname == "Pion.StringBuilder.to_bytes" || pname == "Pion.StringBuilder.is_empty"
+}
+
+///|
+fn pir_is_stack_strbuf_expr(g : QbeGen, e : LExpr) -> Bool {
+  if g.target_wasm { return false }
+  match e {
+    LPure("Pion.StringBuilder.new", args, TStringBuilder) => args.length() == 0
+    LPure("Pion.StringBuilder.with_capacity", args, TStringBuilder) if args.length() == 1 =>
+      match args[0] { LLit("int", raw, _) => match raw.to_int() { Some(k) => k <= 79; None => false }; _ => false }
+    _ => false
+  }
+}
+
+///|
+fn pir_emit_stack_strbuf_val(pe : PirEmit) -> String {
+  let g = pe.g
+  let (raw, sb, buf) = (qbe_tmp(g), qbe_tmp(g), qbe_tmp(g)); let (s1, s2, s3, p1, p2) = (qbe_tmp(g), qbe_tmp(g), qbe_tmp(g), qbe_tmp(g), qbe_tmp(g))
+  g.fn_allocs.write_string("    " + raw + " =l alloc8 128\n")
+  qbe_emit4(g, sb, " =l add ", raw, ", 24"); qbe_emit4(g, buf, " =l add ", raw, ", 48")
+  qbe_emit4(g, s1, " =l add ", raw, ", 8"); qbe_emit4(g, s2, " =l add ", raw, ", 12"); qbe_emit4(g, s3, " =l add ", raw, ", 16")
+  qbe_emit4(g, p1, " =l add ", sb, ", 8"); qbe_emit4(g, p2, " =l add ", sb, ", 16")
+  qbe_emit2(g, "storel 0, ", raw); qbe_emit2(g, "storew 0, ", s1); qbe_emit2(g, "storew 131083, ", s2); qbe_emit2(g, "storel 0, ", s3)
+  qbe_emit2(g, "storel 0, ", sb); qbe_emit2(g, "storel 80, ", p1); qbe_emit4(g, "storel ", buf, ", ", p2); qbe_emit2(g, "storeb 0, ", buf)
+  g.immortal_regs.set(sb, true)
+  pe.rc_scopes[pe.rc_scopes.length() - 1].push(PirRcVar::{ name: "__sstrbuf", ty: TStringBuilder, is_slot: false, reg_or_slot: sb })
+  sb
+}
+
+///|
 /// Returns true iff `p` binds a variable at the top level (which would alias
 /// the scrutinized stack aggregate pointer itself rather than its fields).
 fn pir_pat_binds_top_var(p : LPat) -> Bool {
@@ -585,10 +616,7 @@ fn pir_agg_expr_noescape(g : QbeGen, e : LExpr, v : String) -> Bool {
       }
       let mut i = 0
       while i < args.length() {
-        let aok = if (i == 0 &&
-          (pname == "Pion.Option.is_some" ||
-            pname == "Pion.Option.is_none" ||
-            pname == "Pion.Option.unwrap_or")) ||
+        let aok = if (i == 0 && pir_is_pure_borrow0(pname)) ||
           (i == 1 && (pname == "Pion.Map.get" || pname == "Pion.Map.contains") && qbe_l_agg_key_map(args[0])) {
           match args[i] {
             LVar(vn, _) if vn == v => true
@@ -848,7 +876,7 @@ fn pir_collect_agg_cands_pass1(
   while i < blk.stmts.length() {
     match blk.stmts[i] {
       LSLet(n, ty, e) =>
-        if n.length() > 0 && !mut_vars.contains(n) && pir_can_stack_alloc_agg(g, e) && !qbe_needs_untyped_val_norm(g, l_expr_ty(e), ty) && !cand_set.contains(n) {
+        if n.length() > 0 && !mut_vars.contains(n) && (pir_can_stack_alloc_agg(g, e) || pir_is_stack_strbuf_expr(g, e)) && !qbe_needs_untyped_val_norm(g, l_expr_ty(e), ty) && !cand_set.contains(n) {
           cand_set.set(n, true)
           cand_order.push(n)
         }
@@ -972,12 +1000,9 @@ fn pir_mark_agg_escapes_expr(g : QbeGen, e : LExpr, cands : Map[String, Bool], e
         pir_mark_agg_mentions_escaped(mentions, cands, escaped)
         return
       }
-      let is_opt_borrow = pname == "Pion.Option.is_some" ||
-        pname == "Pion.Option.is_none" ||
-        pname == "Pion.Option.unwrap_or"
       let mut i = 0
       while i < args.length() {
-        if (i == 0 && is_opt_borrow) || (i == 1 && (pname == "Pion.Map.get" || pname == "Pion.Map.contains") && qbe_l_agg_key_map(args[0])) {
+        if (i == 0 && pir_is_pure_borrow0(pname)) || (i == 1 && (pname == "Pion.Map.get" || pname == "Pion.Map.contains") && qbe_l_agg_key_map(args[0])) {
           match args[i] {
             LVar(_, _) => qbe_wide_narrow(cands, escaped, [args[i]])
             _ => pir_mark_agg_escapes_expr(g, args[i], cands, escaped)

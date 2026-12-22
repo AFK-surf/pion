@@ -8805,10 +8805,22 @@ test -n "$P2_R5_SSA"
 awk '/function w \$[^ ]*run_hit/,/^}/' "$P2_R5_SSA" > "$TMP_DIR/p2_r5_mono.ssa"
 test -s "$TMP_DIR/p2_r5_mono.ssa"
 awk '
+  arr_reg == "" && /function / {
+    s = $0
+    sub(/^.*\(l /, "", s)
+    sub(/[,)].*$/, "", s)
+    if (s ~ /^%[A-Za-z0-9_]+$/) arr_reg = s
+  }
   /^@wh_b_|^@wh_c_/ { in_loop = 1 }
-  !in_loop && /, 24$/ { pre_hoist = 1 }
-  in_loop && /, 24$/ { body_reload = 1 }
+  arr_reg != "" {
+    needle = "add " arr_reg ", 24"
+    if (length($0) >= length(needle) && substr($0, length($0) - length(needle) + 1) == needle) {
+      if (in_loop) body_reload = 1
+      else pre_hoist = 1
+    }
+  }
   END {
+    if (arr_reg !~ /^%[A-Za-z0-9_]+$/) { print "FAIL: could not extract arr param reg"; exit 1 }
     if (pre_hoist) { print "FAIL: arr +24 hoisted to preheader"; exit 1 }
     if (!body_reload) { print "FAIL: arr +24 not reloaded in loop"; exit 1 }
   }

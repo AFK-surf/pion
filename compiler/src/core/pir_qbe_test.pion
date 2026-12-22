@@ -8408,3 +8408,226 @@ test "waveg LIte anchors and last-use stores before inline_rc" {
     }
   }
 }
+
+///|
+fn ssb_helper(sb : StringBuilder, s : String) -> Unit {
+  sb.write_string(s)
+  sb.write_char(':')
+}
+
+///|
+fn ssb_early_ret(flag : Int, n : Int) -> Int {
+  let sb = StringBuilder()
+  sb.write_string("abc")
+  if flag == 0 { return 10 }
+  if flag == 1 {
+    let mut i = 0
+    while i < n { sb.write_string("0123456789"); i = i + 1 }
+    return sb.length()
+  }
+  sb.to_string().length()
+}
+
+///|
+test "stack_alloc_strbuf SSA and negative gates" {
+  let lib_src =
+    #|pub fn ext_append(sb : StringBuilder, s : String) -> Unit { sb.write_string(s) }
+    #|pub fn ext_take(sb : StringBuilder) -> Bytes { sb.take_bytes() }
+  let lib_cr = check_source_files_with_imports("ssb_lib", ["ssb_lib.pion"], [lib_src], [], true)
+  assert_true(lib_cr.diagnostics.length() == 0, check_result_to_json(lib_cr.diagnostics))
+  let stub = emit_pion_stub_ex_tc(lib_cr.pkg, lib_cr.tc, "", "")
+  let src =
+    #|import "ssb_lib"
+    #|struct Hold { sb : StringBuilder }
+    #|fn helper(sb : StringBuilder, s : String) -> Unit { sb.write_string(s) }
+    #|pub fn ok_new(s : String) -> String {
+    #|  let sb = StringBuilder::new()
+    #|  sb.write_string(s)
+    #|  sb.to_string()
+    #|}
+    #|pub fn ok_cap64(s : String) -> Int {
+    #|  let sb = StringBuilder::with_capacity(64)
+    #|  sb.write_string(s)
+    #|  sb.length()
+    #|}
+    #|pub fn ok_cap79(bs : Bytes) -> Bytes {
+    #|  let sb = StringBuilder::with_capacity(79)
+    #|  sb.write_bytes(bs)
+    #|  if sb.is_empty() { return sb.to_bytes() }
+    #|  sb.to_bytes()
+    #|}
+    #|pub fn ok_self_and_dual(s : String) -> String {
+    #|  let sb1 = StringBuilder()
+    #|  let sb2 = StringBuilder()
+    #|  sb1.write_string(s)
+    #|  sb1.write_builder(sb1)
+    #|  sb2.write_builder(sb1)
+    #|  sb2.to_string()
+    #|}
+    #|pub fn ok_helper(s : String) -> String {
+    #|  let sb = StringBuilder()
+    #|  helper(sb, s)
+    #|  sb.to_string()
+    #|}
+    #|pub fn ok_xpkg(s : String) -> String {
+    #|  let sb = StringBuilder()
+    #|  ssb_lib::ext_append(sb, s)
+    #|  sb.to_string()
+    #|}
+    #|pub fn ok_shared_epi(k : Int) -> Int {
+    #|  let sb = StringBuilder()
+    #|  sb.write_string("hello")
+    #|  if k == 0 { return 1 }
+    #|  if k == 1 { return 2 }
+    #|  sb.length()
+    #|}
+    #|pub fn neg_cap80(s : String) -> String {
+    #|  let sb = StringBuilder::with_capacity(80)
+    #|  sb.write_string(s)
+    #|  sb.to_string()
+    #|}
+    #|pub fn neg_dyn(n : Int, s : String) -> String {
+    #|  let sb = StringBuilder::with_capacity(n)
+    #|  sb.write_string(s)
+    #|  sb.to_string()
+    #|}
+    #|pub fn neg_take_bytes(s : String) -> Bytes {
+    #|  let sb = StringBuilder()
+    #|  sb.write_string(s)
+    #|  sb.take_bytes()
+    #|}
+    #|pub fn neg_take_imm(s : String) -> ImmBytes {
+    #|  let sb = StringBuilder()
+    #|  sb.write_string(s)
+    #|  sb.take_imm_bytes()
+    #|}
+    #|pub fn neg_xpkg_take(s : String) -> Bytes {
+    #|  let sb = StringBuilder()
+    #|  sb.write_string(s)
+    #|  ssb_lib::ext_take(sb)
+    #|}
+    #|pub fn neg_ret() -> StringBuilder {
+    #|  let sb = StringBuilder()
+    #|  sb.write_string("x")
+    #|  sb
+    #|}
+    #|pub fn neg_clo(s : String) -> () -> String {
+    #|  let sb = StringBuilder()
+    #|  sb.write_string(s)
+    #|  fn() -> String { sb.to_string() }
+    #|}
+    #|pub fn neg_struct(s : String) -> Hold {
+    #|  let sb = StringBuilder()
+    #|  sb.write_string(s)
+    #|  Hold::{ sb: sb }
+    #|}
+    #|pub fn neg_array(out : Array[StringBuilder]) -> Unit {
+    #|  let sb = StringBuilder()
+    #|  out.push(sb)
+    #|}
+    #|pub fn neg_mut(s : String) -> String {
+    #|  let mut sb = StringBuilder()
+    #|  if s.length() == 0 { sb = StringBuilder::with_capacity(16) }
+    #|  sb.write_string(s)
+    #|  sb.to_string()
+    #|}
+  let stub_cr = check_source_files_with_imports("ssb_lib", ["ssb_lib.pionstub"], [stub], [], true)
+  assert_true(stub_cr.diagnostics.length() == 0, check_result_to_json(stub_cr.diagnostics))
+  let cr = check_source_files_with_imports("ssbapp", ["ssbapp.pion"], [src], [imported_pkg_new("ssb_lib", stub_cr.tc)], true)
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let ssa = emit_qbe_package_multi_for_target(cr.pkg, cr.tc, true, false, ["ssb_lib"], false).ssa
+  for name in ["ok_new", "ok_cap64", "ok_cap79", "ok_self_and_dual", "ok_helper", "ok_xpkg", "ok_shared_epi"] {
+    let body = pir_test_extract_fn_ssa(ssa, "$pion_pkg_ssbapp_fn_" + name + "(")
+    assert_true(body.contains("alloc8 128") && body.contains("@pir_sbd_") && body.contains("storew 131083") && body.contains("storel 80"), name + "\n" + body)
+    assert_true(!body.contains("$pion_strbuf_new") && !body.contains("$pion_rc_dec"), name + "\n" + body)
+    if name == "ok_shared_epi" {
+      assert_true(irct_count(body, "jmp @pir_repi_") == 3 && irct_count(body, "\n@pir_repi_") == 1 && irct_count(body, "call %") == 1, name + "\n" + body)
+    }
+  }
+  for name in ["neg_cap80", "neg_dyn", "neg_take_bytes", "neg_take_imm", "neg_xpkg_take", "neg_ret", "neg_clo", "neg_struct", "neg_array", "neg_mut"] {
+    let body = pir_test_extract_fn_ssa(ssa, "$pion_pkg_ssbapp_fn_" + name + "(")
+    assert_true(body.contains("$pion_strbuf_new") && !body.contains("alloc8 128") && !body.contains("@pir_sbd_"), name + "\n" + body)
+  }
+  let wasm = emit_qbe_package_multi_for_target(cr.pkg, cr.tc, true, false, ["ssb_lib"], true)
+  assert_true(!wasm.ssa.contains("alloc8 128") && !wasm.ssa.contains("@pir_sbd_"), "wasm32 must keep heap StringBuilder")
+  match emit_wasm_from_ssa_units_prof_flags_checked([wasm.ssa], false, 0, 0, fn(_ : String) -> Unit { () }) {
+    Ok(bs) => assert_true(bs.length() > 8, "wasm32 compile failed")
+    Err(e) => assert_true(false, e)
+  }
+}
+
+///|
+test "stack_alloc_strbuf runtime behavior and edge cases" {
+  // Inline (<= 79 B), exact boundaries (79 B, 80 B), and growth (> 80 B, 500 B).
+  let sb_empty = StringBuilder()
+  assert_true(sb_empty.is_empty(), "empty sb")
+  assert_eq(sb_empty.to_string(), "")
+  let sb79 = StringBuilder::with_capacity(79)
+  let mut k = 0
+  while k < 79 { sb79.write_byte((65).to_byte()); k = k + 1 }
+  assert_eq(sb79.length(), 79)
+  assert_eq(sb79.to_bytes().length(), 79)
+  let sb80 = StringBuilder::with_capacity(64)
+  k = 0
+  while k < 80 { sb80.write_byte((66).to_byte()); k = k + 1 }
+  assert_eq(sb80.length(), 80)
+  assert_eq(sb80.to_string().length(), 80)
+  let sb_big = StringBuilder()
+  k = 0
+  while k < 50 { sb_big.write_string("0123456789"); k = k + 1 }
+  assert_eq(sb_big.length(), 500)
+  // Loop mixing inline and grown iterations with continue / break / early return.
+  let mut total = 0
+  let mut r = 0
+  while r < 500 {
+    let sb = StringBuilder()
+    if r % 5 == 0 {
+      sb.write_string("short")
+      total = total + sb.length()
+      r = r + 1
+      continue
+    }
+    if r % 2 == 0 {
+      let mut j = 0
+      while j < 12 { sb.write_string("abcdefghij"); j = j + 1 }
+    } else {
+      sb.write_string("inline-iter")
+    }
+    ssb_helper(sb, "ok")
+    total = total + sb.length()
+    if r == 499 { break }
+    r = r + 1
+  }
+  assert_true(total > 0, "loop total")
+  assert_eq(ssb_early_ret(0, 20), 10)
+  assert_eq(ssb_early_ret(1, 20), 203)
+  assert_eq(ssb_early_ret(2, 0), 3)
+  // Self-append (inline and triggering growth) and dual stack builders.
+  let s1 = StringBuilder()
+  s1.write_string("12345678901234567890")
+  s1.write_builder(s1)
+  assert_eq(s1.length(), 40)
+  s1.write_builder(s1)
+  assert_eq(s1.length(), 80)
+  s1.write_builder(s1)
+  assert_eq(s1.length(), 160)
+  let s2 = StringBuilder()
+  s2.write_string("x:")
+  s2.write_builder(s1)
+  assert_eq(s2.length(), 162)
+  let s3 = StringBuilder()
+  s3.write_string("small")
+  let s4 = StringBuilder()
+  s4.write_string("base:")
+  s4.write_builder(s3)
+  assert_eq(s4.to_string(), "base:small")
+  // Non-stack cases keep exact behavior.
+  let sb_heap = StringBuilder::with_capacity(80)
+  sb_heap.write_string("heap")
+  assert_eq(sb_heap.take_bytes().length(), 4)
+  assert_eq(sb_heap.length(), 0)
+  let sb_take = StringBuilder()
+  sb_take.write_string("hello world")
+  assert_eq(sb_take.take_imm_bytes().length(), 11)
+  assert_eq(sb_take.length(), 0)
+}
