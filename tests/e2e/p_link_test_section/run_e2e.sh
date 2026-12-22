@@ -10,6 +10,8 @@
 #   4. Editing ONLY a `[link.test]` C source (without touching any `.pion` file) invalidates `testmeta`/`testbin` CAS.
 #   5. Unknown `[link.test.<bad>]` / `[link.tests]` section headers are rejected by `pionc check` with line numbers.
 set -eu
+# Exercise object-only link reuse across changes to the raw package tree.
+export PION_NO_PROVENANCE=1
 
 PIONC="${1:?usage: run_e2e.sh <pionc>}"
 case "$PIONC" in

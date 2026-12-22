@@ -564,7 +564,7 @@ fn parse_int64_dec(s : String) -> Int64 {
 /// Whitelist validation for CAS index keys: rejects empty strings, `..`,
 /// path separators (`/`, `\`), NUL, control characters, and whitespace.
 /// After stripping an optional `nativebin:`, `testmeta:`, `benchbin:`,
-/// `testbin:`, `testres:`, `wasmbin:`, `usig:`, `fsum:`, or `lean:` prefix, every byte must be in
+/// `testbin:`, `testres:`, `provbin:`, `wasmbin:`, `usig:`, `fsum:`, or `lean:` prefix, every byte must be in
 /// `[A-Za-z0-9_.-]`.
 pub fn cas_is_safe_key(ek : String) -> Bool {
   let n = ek.length()
@@ -579,6 +579,7 @@ pub fn cas_is_safe_key(ek : String) -> Bool {
   } else if n >= 8 &&
   (slice_str(ek, 0, 8) == "testbin:" ||
   slice_str(ek, 0, 8) == "testres:" ||
+  slice_str(ek, 0, 8) == "provbin:" ||
   slice_str(ek, 0, 8) == "wasmbin:") {
     8
   } else if n >= 5 &&
@@ -705,10 +706,17 @@ pub fn cas_key_files(ek : String) -> Array[(String, String)] {
   if !cas_is_safe_key(ek) {
     return out
   }
+  if cas_starts_with(ek, "provbin:") {
+    let name = slice_str(ek, 8, ek.length())
+    out.push(("prov", name))
+    out.push(("prov", name + ".syms"))
+    return out
+  }
   if cas_starts_with(ek, "nativebin:") {
     let bname = slice_str(ek, 10, ek.length())
     out.push(("bin", bname))
     out.push(("bin", bname + ".syms"))
+    if cas_ends_with(bname, ".wasm") { out.push(("bin", bname + ".rawsha")) }
     return out
   }
   if cas_starts_with(ek, "testbin:") {
@@ -727,6 +735,7 @@ pub fn cas_key_files(ek : String) -> Array[(String, String)] {
     let wname = "wasm_" + slice_str(ek, 8, ek.length()) + ".wasm"
     out.push(("bin", wname))
     out.push(("bin", wname + ".syms"))
+    out.push(("bin", wname + ".rawsha"))
     return out
   }
   if cas_starts_with(ek, "usig:") {
@@ -773,6 +782,7 @@ pub fn cas_key_files(ek : String) -> Array[(String, String)] {
   out.push(("bin", ek))
   out.push(("bin", "wasm_" + ek + ".wasm"))
   out.push(("bin", "wasm_" + ek + ".wasm.syms"))
+  out.push(("bin", "wasm_" + ek + ".wasm.rawsha"))
   out
 }
 
@@ -784,6 +794,7 @@ pub fn cas_key_buckets(ek : String) -> Array[String] {
   if !cas_is_safe_key(ek) {
     return []
   }
+  if cas_starts_with(ek, "provbin:") { return ["prov"] }
   if cas_starts_with(ek, "nativebin:") || cas_starts_with(ek, "wasmbin:") {
     return ["bin"]
   }
@@ -902,7 +913,7 @@ fn cas_is_tmp_name_with(name : String, mid : String) -> Bool {
 /// A `drv_tmp_tag` (`<1..16 digits>_<12 lowercase hex>`) with at most one
 /// suffix the compiler appends to a temporary name: `_<1..6 digits>`,
 /// `.<1..6 digits>`, `.filelist`, `.rsp`, or a derived sidecar `.syms` (a
-/// profiled Wasm32 link's symbols) / `.s` (an embedded blob's assembly).
+/// profiled Wasm32 link's symbols) / `.o` (provenance) / `.s` (an embedded blob's assembly).
 /// Checks `t[b, t.length())` in place.
 fn cas_is_tmp_tag_tail_from(t : String, b : Int) -> Bool {
   let n = t.length()
@@ -930,7 +941,7 @@ fn cas_is_tmp_tag_tail_from(t : String, b : Int) -> Bool {
   if rl == 0 {
     return true
   }
-  if cas_tail_is(t, r, ".filelist") || cas_tail_is(t, r, ".rsp") || cas_tail_is(t, r, ".syms") || cas_tail_is(t, r, ".s") {
+  if cas_tail_is(t, r, ".filelist") || cas_tail_is(t, r, ".rsp") || cas_tail_is(t, r, ".syms") || cas_tail_is(t, r, ".o") || cas_tail_is(t, r, ".s") {
     return true
   }
   let c0 = t.code_unit_at(r)
@@ -952,7 +963,7 @@ pub fn cas_artifact_may_be_empty(bucket : String, name : String) -> Bool {
   if bucket == "usig" {
     return cas_ends_with(name, ".sig") || cas_ends_with(name, ".stub") || cas_ends_with(name, ".fsig")
   }
-  if bucket == "ssa" || bucket == "bin" || bucket == "benchbin" {
+  if bucket == "ssa" || bucket == "prov" || bucket == "bin" || bucket == "benchbin" {
     return cas_ends_with(name, ".syms")
   }
   false
@@ -998,7 +1009,7 @@ pub fn cas_adoptable_key(bucket : String, name : String) -> Option[String] {
     // (`tmp_uc_tag`), never hit by a later run: swept, not adopted.
     if cas_starts_with(name, "uctmp_") { None } else { Some("testbin:" + name) }
   } else if bucket == "bin" {
-    let stem = match cas_strip_suffix_of(name, [".syms"]) {
+    let stem = match cas_strip_suffix_of(name, [".syms", ".rawsha"]) {
       Some(b) => b
       None => name
     }
@@ -1014,6 +1025,11 @@ pub fn cas_adoptable_key(bucket : String, name : String) -> Option[String] {
       Some("wasmbin:" + mid)
     } else {
       Some("nativebin:" + stem)
+    }
+  } else if bucket == "prov" {
+    match cas_strip_suffix_of(name, [".syms"]) {
+      Some(b) => Some("provbin:" + b)
+      None => Some("provbin:" + name)
     }
   } else if bucket == "benchbin" {
     match cas_strip_suffix_of(name, [".root.syms", ".syms"]) {
@@ -1054,7 +1070,7 @@ pub fn cas_file_owner_keys(bucket : String, name : String) -> Array[String] {
   }
   if bucket == "bin" {
     add(name)
-    let stem = match cas_strip_suffix_of(name, [".syms"]) {
+    let stem = match cas_strip_suffix_of(name, [".syms", ".rawsha"]) {
       Some(b) => b
       None => name
     }
@@ -1530,6 +1546,7 @@ pub fn cas_is_bin_entry_key(ek : String) -> Bool {
     return false
   }
   cas_starts_with(ek, "nativebin:") ||
+  cas_starts_with(ek, "provbin:") ||
   cas_starts_with(ek, "wasmbin:") ||
   cas_starts_with(ek, "testbin:") ||
   cas_starts_with(ek, "benchbin:")

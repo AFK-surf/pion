@@ -129,15 +129,15 @@ T0=$(now_ms)
 if [ "$STAGE1_SPLIT_LINK" -eq 1 ]; then
   # The seed's driver predates amd64_win linking (no -lws2_32 / --stack): stop at
   # the object and link it here, exactly like scripts/test-windows.sh Stage 3.
-  PION_TARGET="$STAGE1_TARGET" PION_CACHE_DIR="$TMP_DIR/cas_s1" "$SEED_BIN" build \
+  PION_TARGET="$STAGE1_TARGET" PION_NO_PROVENANCE=1 PION_CACHE_DIR="$TMP_DIR/cas_s1" "$SEED_BIN" build \
     --emit-obj "$TMP_DIR/pionc_s1.o" compiler/src/core compiler/src/cli
   # shellcheck disable=SC2086
   "$CC" "$TMP_DIR/pionc_s1.o" "$RT_SIMD_LIB" "$RT_CLI_LIB" $LINK_LIBS -o "$S1_BIN"
 elif [ -n "$STAGE1_TARGET" ]; then
-  PION_TARGET="$STAGE1_TARGET" PION_CACHE_DIR="$TMP_DIR/cas_s1" "$SEED_BIN" build \
+  PION_TARGET="$STAGE1_TARGET" PION_NO_PROVENANCE=1 PION_CACHE_DIR="$TMP_DIR/cas_s1" "$SEED_BIN" build \
     -o "$S1_BIN" compiler/src/core compiler/src/cli
 else
-  PION_CACHE_DIR="$TMP_DIR/cas_s1" "$SEED_BIN" build \
+  PION_NO_PROVENANCE=1 PION_CACHE_DIR="$TMP_DIR/cas_s1" "$SEED_BIN" build \
     -o "$S1_BIN" compiler/src/core compiler/src/cli
 fi
 T1=$(now_ms)

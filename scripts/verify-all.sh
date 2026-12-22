@@ -371,6 +371,7 @@ echo "pionc2 fmt keeps UTF-8 text byte-for-byte: OK"
 HELLO_TMP=$(mktemp -d)
 "$PIONC2" build --release -o "$HELLO_TMP/hello" "$ROOT_DIR/benchmarks/pion/hello.pion"
 python3 "$ROOT_DIR/scripts/test-repro.py" "$PIONC2"
+python3 "$ROOT_DIR/scripts/test-provenance.py" "$PIONC2"
 sh "$ROOT_DIR/scripts/check-example-size.sh" hello "$HELLO_TMP/hello"
 rm -rf "$HELLO_TMP"
 

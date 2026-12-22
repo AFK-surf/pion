@@ -1,0 +1,818 @@
+///| Canonical build provenance. Strings are byte sequences, including for
+///| binary objects. Empty optional strings represent absence inside the driver.
+pub let PROV_MAX_BYTES : Int = 1048576
+
+pub struct ProvCompiler {
+  id : String
+  qbe_src_id : String
+  git_rev : String
+}
+
+pub struct ProvBuild {
+  profile : String
+  release : Bool
+  strip : Bool
+  wasm_names : Bool
+  no_direct_obj : Bool
+  wasm_opt : String
+  wasm_opt_ver : String
+  defines : Map[String, String]
+  mver : String
+  iosver : String
+  sign_id : String
+}
+
+pub struct ProvLink {
+  linker_kind : String
+  rt_sha256 : String
+  env_image : String
+}
+
+pub struct ProvSource {
+  kind : String
+  url : String
+  rev : String
+  subdir : String
+}
+
+pub struct ProvPackage {
+  name : String
+  role : String
+  source : ProvSource
+  tree_sha256 : String
+}
+
+pub struct ProvManifest {
+  target : String
+  compiler : ProvCompiler
+  build : ProvBuild
+  link : ProvLink
+  layer1_sha256 : String
+  packages : Array[ProvPackage]
+}
+
+fn prov_digest(s : String) -> Bool {
+  s.length() == 64 && lock_is_hex_oid(s)
+}
+
+fn prov_clean(s : String) -> Bool {
+  for i in 0..<s.length() {
+    let c = str_code_at(s, i)
+    if c < 32 || c == 127 {
+      return false
+    }
+  }
+  true
+}
+
+fn prov_atom(s : String, extra : String) -> Bool {
+  for i in 0..<s.length() {
+    let c = str_code_at(s, i)
+    if !(c >= 48 && c <= 57 || c >= 65 && c <= 90 || c >= 97 && c <= 122 ||
+      extra.contains(slice_str(s, i, i + 1))) {
+      return false
+    }
+  }
+  s != ""
+}
+
+fn prov_version(s : String) -> Bool {
+  if s == "" { return true }
+  let mut digit = false
+  for i in 0..<s.length() {
+    let c = str_code_at(s, i)
+    if c == 46 && digit {
+      digit = false
+    } else if c >= 48 && c <= 57 {
+      digit = true
+    } else {
+      return false
+    }
+  }
+  digit
+}
+
+pub fn prov_subdir_ok(s : String) -> Bool {
+  s == "" || (prov_clean(s) && !s.contains("\\") && !s.contains(":") &&
+    !s.contains("|") && !mf_starts_with(s, "/") && pkg_normalize_subdir(s) == s &&
+    !("/" + s + "/").contains("/../"))
+}
+
+///| Never return the input on failure, including non-HTTPS and query tokens.
+pub fn prov_git_url(raw : String) -> String {
+  if !mf_starts_with(raw, "https://") || !prov_clean(raw) || raw.contains("\\") ||
+  raw.contains("?") || raw.contains("#") || raw.contains("|") || raw.contains(" ") {
+    return ""
+  }
+  let slash = toml_find_char(raw, 47, 8)
+  let end = if slash < 0 { raw.length() } else { slash }
+  let host = pkg_strip_userinfo(slice_str(raw, 8, end))
+  if !prov_atom(host, ".-:[]") || mf_starts_with(host, ":") { return "" }
+  let path = slice_str(raw, end, raw.length())
+  if path.contains("@") { return "" }
+  "https://" + host + path
+}
+
+pub fn prov_local_source(relative : String) -> ProvSource {
+  let subdir = if prov_subdir_ok(relative) { relative } else { "" }
+  ProvSource::{ kind: "local", url: "", rev: "", subdir }
+}
+
+pub fn prov_image_ok(s : String) -> Bool {
+  let n = s.length()
+  n > 72 && slice_str(s, n - 72, n - 64) == "@sha256:" &&
+  prov_digest(slice_str(s, n - 64, n)) && prov_atom(slice_str(s, 0, n - 72), "._-/:") &&
+  !mf_starts_with(s, "/") && !s.contains("//") && !s.contains("..")
+}
+
+pub fn prov_has_layer1(target : String, no_direct_obj : Bool) -> Bool {
+  manifest_target_is_valid_exact(target) && target != "amd64_apple" &&
+  target != "rv64" && !no_direct_obj
+}
+
+pub fn prov_identity(p : ProvPackage) -> String {
+  let s = p.source
+  if !prov_atom(p.name, "._-") || p.name == "." || p.name == ".." || !prov_digest(p.tree_sha256) ||
+  !prov_subdir_ok(s.subdir) || (s.url != "" && prov_git_url(s.url) != s.url) ||
+  (s.rev != "" && !lock_is_hex_oid(s.rev)) {
+    return ""
+  }
+  if s.kind == "std" && p.role == "std" && s.subdir == "std/" + p.name {
+    return pkg_source_id_std(p.name)
+  }
+  if p.role != "root" && p.role != "dep" { return "" }
+  if s.kind == "git" && s.url != "" && s.rev != "" {
+    return pkg_source_id_git(s.url, s.rev, s.subdir, p.name)
+  }
+  if s.kind == "local" && s.url == "" && s.rev == "" {
+    // Redacted local packages may have the same name outside the root.
+    return pkg_source_id_path(s.subdir, p.name) + "|" + p.tree_sha256 + "|" + p.role
+  }
+  ""
+}
+
+fn prov_fields_ok(m : ProvManifest) -> Bool {
+  let c = m.compiler
+  let b = m.build
+  let l = m.link
+  let k = l.linker_kind
+  let wasm = m.target == "wasm32"
+  let id = c.id
+  if id != "" && !(id.length() == 132 && mf_starts_with(id, "v1:") &&
+    str_code_at(id, 67) == 58 && prov_digest(slice_str(id, 3, 67)) &&
+    prov_digest(slice_str(id, 68, 132))) { return false }
+  manifest_target_is_valid_exact(m.target) &&
+  (c.qbe_src_id == "" || prov_digest(c.qbe_src_id)) &&
+  (c.git_rev == "" || lock_is_hex_oid(c.git_rev)) &&
+  b.profile == (if b.release { "release" } else { "dev" }) &&
+  (b.wasm_opt == "disabled" || b.wasm_opt == "absent" || b.wasm_opt == "applied") &&
+  (b.wasm_opt_ver == "" || (b.wasm_opt == "applied" && b.wasm_opt_ver.length() <= 64 &&
+    prov_atom(b.wasm_opt_ver, ".+_-"))) &&
+  prov_version(b.mver) && prov_version(b.iosver) &&
+  (b.sign_id == "" || prov_atom(b.sign_id, ".-_")) &&
+  ((wasm && k == "") || k == "bfd" || k == "lld" || k == "mold" || k == "ld64" ||
+    k == "link" || k == "lld-link") &&
+  ((wasm && l.rt_sha256 == "") || prov_digest(l.rt_sha256)) &&
+  (l.env_image == "" || prov_image_ok(l.env_image)) &&
+  (if prov_has_layer1(m.target, b.no_direct_obj) { prov_digest(m.layer1_sha256) } else { m.layer1_sha256 == "" })
+}
+
+fn prov_nullable(s : String) -> String {
+  if s == "" { "null" } else { json_quote(s) }
+}
+
+fn prov_field(key : String, value : String) -> String {
+  if value == "" { "" } else { ",\"" + key + "\":" + json_quote(value) }
+}
+
+pub fn prov_encode(m : ProvManifest) -> Option[String] {
+  if !prov_fields_ok(m) { return None }
+  let c = m.compiler
+  let b = m.build
+  let l = m.link
+  let sb = StringBuilder()
+  sb.write_string("{\"schema\":\"pion-prov-v1\",\"target\":" + json_quote(m.target) +
+    ",\"compiler\":{\"id\":" + prov_nullable(c.id) + ",\"qbe_src_id\":" + prov_nullable(c.qbe_src_id) +
+    ",\"git_rev\":" + prov_nullable(c.git_rev) + "},\"build\":{\"profile\":" + json_quote(b.profile) +
+    ",\"release\":" + b.release.to_string() + ",\"strip\":" + b.strip.to_string() +
+    ",\"wasm_names\":" + b.wasm_names.to_string() + ",\"no_direct_obj\":" + b.no_direct_obj.to_string() +
+    ",\"wasm_opt\":" + json_quote(b.wasm_opt) + prov_field("wasm_opt_ver", b.wasm_opt_ver) +
+    ",\"defines\":{")
+  let keys = b.defines.keys()
+  keys.sort()
+  for i in 0..<keys.length() {
+    let key = keys[i]
+    let v = match b.defines.get(key) { Some(x) => x None => return None }
+    if !embed_define_key_ok(key) || !prov_clean(v) { return None }
+    if i > 0 { sb.write_string(",") }
+    sb.write_string(json_quote(key) + ":" + json_quote(v))
+  }
+  sb.write_string("},\"mver\":" + prov_nullable(b.mver) + ",\"iosver\":" + prov_nullable(b.iosver) +
+    ",\"sign_id\":" + prov_nullable(b.sign_id) + "},\"link\":{\"linker_kind\":" + prov_nullable(l.linker_kind) +
+    ",\"rt_sha256\":" + prov_nullable(l.rt_sha256) + ",\"env_image\":" + prov_nullable(l.env_image) +
+    "}" + prov_field("layer1_sha256", m.layer1_sha256) + ",\"packages\":[")
+  let by_id : Map[String, ProvPackage] = Map([])
+  let mut roots = 0
+  for p in m.packages {
+    let key = prov_identity(p)
+    if key == "" || by_id.contains(key) { return None }
+    if p.role == "root" {
+      if b.sign_id == "pion.bin." + p.name { return None }
+      roots = roots + 1
+    }
+    by_id.set(key, p)
+  }
+  if roots != 1 { return None }
+  let ids = by_id.keys()
+  ids.sort()
+  for i in 0..<ids.length() {
+    let p = match by_id.get(ids[i]) { Some(x) => x None => return None }
+    let s = p.source
+    if i > 0 { sb.write_string(",") }
+    sb.write_string("{\"name\":" + json_quote(p.name) + ",\"role\":" + json_quote(p.role) +
+      ",\"source\":{\"kind\":" + json_quote(s.kind) + prov_field("url", s.url) + prov_field("rev", s.rev))
+    if s.kind != "local" || s.subdir != "" {
+      sb.write_string(",\"subdir\":" + json_quote(s.subdir))
+    }
+    sb.write_string("},\"tree_sha256\":" + json_quote(p.tree_sha256) + "}")
+  }
+  sb.write_string("]}")
+  let text = sb.to_string()
+  if text.length() <= PROV_MAX_BYTES && str_is_valid_utf8(text) { Some(text) } else { None }
+}
+
+///| A fixed-depth cursor. On mismatch move past EOF. No recursive skip of
+///| unknown values, and no partially parsed value can pass the byte comparison.
+struct ProvReader {
+  text : String
+  pos : Array[Int]
+}
+
+fn prov_take(r : ProvReader, token : String) -> Bool {
+  let i = r.pos[0]
+  if i + token.length() > r.text.length() || slice_str(r.text, i, i + token.length()) != token {
+    return false
+  }
+  r.pos[0] = i + token.length()
+  true
+}
+
+fn prov_expect(r : ProvReader, token : String) -> Unit {
+  if !prov_take(r, token) { r.pos[0] = r.text.length() + 1 }
+}
+
+fn prov_read_str(r : ProvReader) -> String {
+  match cas_json_parse_string(r.text, r.pos, r.text.length()) {
+    Some(v) => v
+    None => {
+      r.pos[0] = r.text.length() + 1
+      ""
+    }
+  }
+}
+
+fn prov_read_field(r : ProvReader, token : String) -> String {
+  prov_expect(r, token)
+  if prov_take(r, "null") { "" } else { prov_read_str(r) }
+}
+
+fn prov_optional(r : ProvReader, token : String) -> String {
+  if prov_take(r, token) { prov_read_str(r) } else { "" }
+}
+
+fn prov_bool(r : ProvReader, token : String) -> Bool {
+  prov_expect(r, token)
+  if prov_take(r, "true") { return true }
+  prov_expect(r, "false")
+  false
+}
+
+pub fn prov_parse(text : String) -> Option[ProvManifest] {
+  if text.length() > PROV_MAX_BYTES || !str_is_valid_utf8(text) { return None }
+  let r = ProvReader::{ text, pos: [0] }
+  let target = prov_read_field(r, "{\"schema\":\"pion-prov-v1\",\"target\":")
+  let id = prov_read_field(r, ",\"compiler\":{\"id\":")
+  let qbe_src_id = prov_read_field(r, ",\"qbe_src_id\":")
+  let git_rev = prov_read_field(r, ",\"git_rev\":")
+  let profile = prov_read_field(r, "},\"build\":{\"profile\":")
+  let release = prov_bool(r, ",\"release\":")
+  let strip = prov_bool(r, ",\"strip\":")
+  let wasm_names = prov_bool(r, ",\"wasm_names\":")
+  let no_direct_obj = prov_bool(r, ",\"no_direct_obj\":")
+  let wasm_opt = prov_read_field(r, ",\"wasm_opt\":")
+  let wasm_opt_ver = prov_optional(r, ",\"wasm_opt_ver\":")
+  prov_expect(r, ",\"defines\":{")
+  let defines : Map[String, String] = Map([])
+  if !prov_take(r, "}") {
+    while true {
+      let key = prov_read_str(r)
+      prov_expect(r, ":")
+      let v = prov_read_str(r)
+      if defines.contains(key) || r.pos[0] > text.length() { return None }
+      defines.set(key, v)
+      if !prov_take(r, ",") { break }
+    }
+    prov_expect(r, "}")
+  }
+  let mver = prov_read_field(r, ",\"mver\":")
+  let iosver = prov_read_field(r, ",\"iosver\":")
+  let sign_id = prov_read_field(r, ",\"sign_id\":")
+  let linker_kind = prov_read_field(r, "},\"link\":{\"linker_kind\":")
+  let rt_sha256 = prov_read_field(r, ",\"rt_sha256\":")
+  let env_image = prov_read_field(r, ",\"env_image\":")
+  prov_expect(r, "}")
+  let layer1_sha256 = prov_optional(r, ",\"layer1_sha256\":")
+  prov_expect(r, ",\"packages\":[")
+  let packages : Array[ProvPackage] = []
+  while true {
+    let name = prov_read_field(r, "{\"name\":")
+    let role = prov_read_field(r, ",\"role\":")
+    let kind = prov_read_field(r, ",\"source\":{\"kind\":")
+    let url = prov_optional(r, ",\"url\":")
+    let rev = prov_optional(r, ",\"rev\":")
+    let subdir = prov_optional(r, ",\"subdir\":")
+    let tree_sha256 = prov_read_field(r, "},\"tree_sha256\":")
+    prov_expect(r, "}")
+    if r.pos[0] > text.length() { return None }
+    let source = ProvSource::{ kind, url, rev, subdir }
+    packages.push(ProvPackage::{ name, role, source, tree_sha256 })
+    if !prov_take(r, ",") { break }
+  }
+  if !prov_take(r, "]}") || r.pos[0] != text.length() { return None }
+  let compiler = ProvCompiler::{ id, qbe_src_id, git_rev }
+  let build = ProvBuild::{ profile, release, strip, wasm_names, no_direct_obj, wasm_opt, wasm_opt_ver, defines, mver, iosver, sign_id }
+  let link = ProvLink::{ linker_kind, rt_sha256, env_image }
+  let m = ProvManifest::{ target, compiler, build, link, layer1_sha256, packages }
+  match prov_encode(m) {
+    Some(canonical) => if canonical == text { Some(m) } else { None }
+    None => None
+  }
+}
+
+///| Only direct Pion units belong here. Callers exclude C and metadata
+///| objects. Names are ordered as bytes, not by filesystem traversal order.
+pub struct ProvUnit {
+  pkg_id : String
+  unit_name : String
+  data : String
+}
+
+pub fn prov_frame(sb : StringBuilder, key : String, data : String) -> Unit {
+  sb.write_string(key)
+  sb.write_string("\u{0}" + data.length().to_string() + "\u{0}")
+  sb.write_string(data)
+}
+
+pub fn prov_layer1(units : Array[ProvUnit]) -> Option[String] {
+  let objects : Map[String, String] = Map([])
+  for u in units {
+    if u.pkg_id == "" || u.pkg_id.contains("\u{0}") || u.unit_name.contains("\u{0}") { return None }
+    let key = u.pkg_id + "\u{0}" + u.unit_name
+    if objects.contains(key) { return None }
+    objects.set(key, u.data)
+  }
+  let keys = objects.keys()
+  keys.sort()
+  let sb = StringBuilder()
+  for key in keys {
+    match objects.get(key) {
+      Some(data) => prov_frame(sb, key, data)
+      None => return None
+    }
+  }
+  Some(cas_sha256_hex(sb.to_string()))
+}
+
+pub fn prov_wasm_layer1(raw : String) -> String {
+  cas_sha256_hex(raw)
+}
+
+///| Binary containers. All offsets are checked before arithmetic. Reject
+///| sizes outside Pion String's signed Int range, including high ELF words.
+fn prov_range(b : String, off : Int, n : Int) -> Bool {
+  off >= 0 && n >= 0 && off <= b.length() && n <= b.length() - off
+}
+
+fn prov_num(b : String, off : Int, n : Int) -> Int {
+  if !prov_range(b, off, n) { return -1 }
+  let mut v = 0
+  let mut i = n
+  while i > 0 {
+    i = i - 1
+    if v > 0x7fffff { return -1 }
+    v = (v << 8) | str_code_at(b, off + i)
+  }
+  v
+}
+
+fn prov_le(buf : Bytes, off : Int, n : Int, value : Int) -> Unit {
+  let mut x = value
+  for i in 0..<n {
+    buf[off + i] = (x & 255).to_byte()
+    x = x >> 8
+  }
+}
+
+fn prov_put(buf : Bytes, off : Int, s : String) -> Unit {
+  for i in 0..<s.length() { buf[off + i] = str_code_at(s, i).to_byte() }
+}
+
+fn prov_at(b : String, off : Int, name : String) -> Bool {
+  prov_range(b, off, name.length()) && slice_str(b, off, off + name.length()) == name
+}
+
+fn prov_payload(b : String, off : Int, size : Int) -> Option[String] {
+  if size <= 0 || size > PROV_MAX_BYTES || !prov_range(b, off, size) { return None }
+  Some(slice_str(b, off, off + size))
+}
+
+pub let PROV_ANCHOR : String = "pion_prov_anchor"
+
+///| ELF64 ET_REL. The hidden anchor and -u keep the non-alloc section
+///| alive under GNU ld --gc-sections. Both tables share one SHT_STRTAB.
+pub fn prov_elf_object(text : String, machine : Int) -> Option[String] {
+  if text == "" || text.length() > PROV_MAX_BYTES || (machine != 62 && machine != 183 && machine != 243) {
+    return None
+  }
+  let names = "\u{0}.shstrtab\u{0}.pion.prov\u{0}.note.GNU-stack\u{0}"
+  // GNU_PROPERTY_*_FEATURE_1_AND is intersected across all inputs. A
+  // data-only object has no indirect branches or return sites, so it is
+  // compatible with both IBT/SHSTK (x86-64) and BTI/PAC (AArch64).
+  let property = machine == 62 || machine == 183
+  let table = names + ".symtab\u{0}" + PROV_ANCHOR + "\u{0}"
+  let strings = table + (if property { ".note.gnu.property\u{0}" } else { "" })
+  let count = if property { 6 } else { 5 }
+  let sym = 64 + count * 64
+  let note = sym + 48
+  let strtab = note + (if property { 32 } else { 0 })
+  let buf = Bytes::new(strtab)
+  prov_put(buf, 0, "\u{7f}ELF\u{2}\u{1}\u{1}")
+  prov_le(buf, 16, 2, 1)
+  prov_le(buf, 18, 2, machine)
+  prov_le(buf, 20, 4, 1)
+  prov_le(buf, 40, 8, 64)
+  if machine == 243 { prov_le(buf, 48, 4, 4) } // RISC-V double float ABI
+  prov_le(buf, 52, 2, 64)
+  prov_le(buf, 58, 2, 64)
+  prov_le(buf, 60, 2, count)
+  prov_le(buf, 62, 2, 1)
+  for i in 0..<3 {
+    let h = 128 + 64 * i
+    prov_le(buf, h, 4, if i == 0 { 1 } else if i == 1 { 11 } else { 22 })
+    prov_le(buf, h + 4, 4, if i == 0 { 3 } else { 1 })
+    prov_le(buf, h + 24, 8, if i == 0 { strtab } else { strtab + strings.length() })
+    prov_le(buf, h + 32, 8, if i == 0 { strings.length() } else if i == 1 { text.length() } else { 0 })
+    prov_le(buf, h + 48, 8, 1)
+  }
+  // Section 4 describes the null and anchor Elf64_Sym entries.
+  prov_le(buf, 320, 4, names.length())
+  prov_le(buf, 324, 4, 2)
+  prov_le(buf, 344, 8, sym)
+  prov_le(buf, 352, 8, 48)
+  prov_le(buf, 360, 4, 1)
+  prov_le(buf, 364, 4, 1)
+  prov_le(buf, 368, 8, 8)
+  prov_le(buf, 376, 8, 24)
+  prov_le(buf, sym + 24, 4, names.length() + 8)
+  prov_le(buf, sym + 28, 1, 16) // STB_GLOBAL
+  prov_le(buf, sym + 29, 1, 2) // STV_HIDDEN
+  prov_le(buf, sym + 30, 2, 2)
+  if property {
+    // SHT_NOTE, SHF_ALLOC, aligned to eight bytes for NT_GNU_PROPERTY_TYPE_0.
+    prov_le(buf, 384, 4, table.length())
+    prov_le(buf, 388, 4, 7)
+    prov_le(buf, 392, 8, 2)
+    prov_le(buf, 408, 8, note)
+    prov_le(buf, 416, 8, 32)
+    prov_le(buf, 432, 8, 8)
+    prov_le(buf, note, 4, 4)
+    prov_le(buf, note + 4, 4, 16)
+    prov_le(buf, note + 8, 4, 5)
+    prov_put(buf, note + 12, "GNU")
+    prov_le(buf, note + 16, 4, if machine == 62 { 0xc0000002 } else { 0xc0000000 })
+    prov_le(buf, note + 20, 4, 4)
+    prov_le(buf, note + 24, 4, 3)
+  }
+  Some(buf.to_string() + strings + text)
+}
+
+fn prov_elf_extract(b : String) -> Option[String] {
+  if !prov_at(b, 0, "\u{7f}ELF\u{2}\u{1}\u{1}") || prov_num(b, 58, 2) != 64 { return None }
+  let base = prov_num(b, 40, 8)
+  let count = prov_num(b, 60, 2)
+  let idx = prov_num(b, 62, 2)
+  if base < 64 || !prov_range(b, base, count * 64) || idx <= 0 || idx >= count { return None }
+  let sh = base + idx * 64
+  let names = prov_num(b, sh + 24, 8)
+  let size = prov_num(b, sh + 32, 8)
+  if prov_num(b, sh + 4, 4) != 3 || !prov_range(b, names, size) { return None }
+  let mut result : Option[String] = None
+  for i in 0..<count {
+    let h = base + i * 64
+    let pos = prov_num(b, h, 4)
+    if pos < 0 || pos >= size { return None }
+    if pos <= size - 11 && prov_at(b, names + pos, ".pion.prov\u{0}") {
+      if result is Some(_) || prov_num(b, h + 4, 4) != 1 || prov_num(b, h + 8, 8) != 0 ||
+      prov_num(b, h + 48, 8) != 1 { return None }
+      result = prov_payload(b, prov_num(b, h + 24, 8), prov_num(b, h + 32, 8))
+      if result is None { return None }
+    }
+  }
+  result
+}
+
+///| Thin little-endian Mach-O 64. A matching section must belong to the
+///| matching LC_SEGMENT_64, with its file bytes contained in the segment.
+fn prov_macho_extract(b : String) -> Option[String] {
+  let n = prov_num(b, 16, 4)
+  let size = prov_num(b, 20, 4)
+  if !prov_range(b, 32, size) || n < 1 || n > size / 8 { return None }
+  let mut off = 32
+  let end = off + size
+  let mut result : Option[String] = None
+  let seg = "__PIONPROV\u{0}\u{0}\u{0}\u{0}\u{0}\u{0}"
+  for i in 0..<n {
+    if end - off < 8 { return None }
+    let len = prov_num(b, off + 4, 4)
+    if len < 8 || len > end - off { return None }
+    if prov_num(b, off, 4) == 25 {
+      if len < 72 { return None }
+      let sections = prov_num(b, off + 64, 4)
+      if sections < 0 || sections > (len - 72) / 80 { return None }
+      if prov_at(b, off + 8, seg) {
+        let start = prov_num(b, off + 40, 8)
+        let bytes = prov_num(b, off + 48, 8)
+        if !prov_range(b, start, bytes) { return None }
+        for j in 0..<sections {
+          let h = off + 72 + j * 80
+          if prov_at(b, h, "__manifest\u{0}\u{0}\u{0}\u{0}\u{0}\u{0}") && prov_at(b, h + 16, seg) {
+            let pos = prov_num(b, h + 48, 4)
+            let length = prov_num(b, h + 40, 8)
+            if result is Some(_) || pos < start || length > start + bytes - pos { return None }
+            result = prov_payload(b, pos, length)
+            if result is None { return None }
+          }
+        }
+      }
+    }
+    off = off + len
+  }
+  if off == end { result } else { None }
+}
+
+///| Both flag candidates need Windows CI retention and loader checks.
+///| No LNK_INFO, LNK_REMOVE or COMDAT. Keep via /INCLUDE: or -u.
+pub let PROV_COFF_READ : Int = 0x40000040
+pub let PROV_COFF_DATA : Int = 0x00000040
+
+pub fn prov_coff_object(text : String, machine : Int, flags : Int, exclude_drectve~ : Bool = false) -> Option[String] {
+  if text == "" || text.length() > PROV_MAX_BYTES || (machine != 0x8664 && machine != 0xaa64) ||
+  (flags != PROV_COFF_DATA && flags != PROV_COFF_READ) { return None }
+  // MinGW auto-exports external symbols when no explicit exports exist.
+  // Both GNU ld and lld consume this directive, including via Zig CC.
+  let directive = if exclude_drectve { " -exclude-symbols:" + PROV_ANCHOR } else { "" }
+  let data = if exclude_drectve { 100 } else { 60 }
+  let buf = Bytes::new(data)
+  prov_le(buf, 0, 2, machine)
+  prov_le(buf, 2, 2, if exclude_drectve { 2 } else { 1 })
+  prov_le(buf, 8, 4, data + text.length() + directive.length())
+  prov_le(buf, 12, 4, 1)
+  prov_put(buf, 20, ".pionprv")
+  prov_le(buf, 36, 4, text.length())
+  prov_le(buf, 40, 4, data)
+  prov_le(buf, 56, 4, flags)
+  if exclude_drectve {
+    prov_put(buf, 60, ".drectve")
+    prov_le(buf, 76, 4, directive.length())
+    prov_le(buf, 80, 4, data + text.length())
+    prov_le(buf, 96, 4, 0x00100a00) // ALIGN_1BYTES | LNK_INFO | LNK_REMOVE
+  }
+  let sym = Bytes::new(22)
+  prov_le(sym, 4, 4, 4)
+  prov_le(sym, 12, 2, 1)
+  prov_le(sym, 16, 1, 2)
+  prov_le(sym, 18, 4, 5 + PROV_ANCHOR.length())
+  Some(buf.to_string() + text + directive + sym.to_string() + PROV_ANCHOR + "\u{0}")
+}
+
+fn prov_pe_extract(b : String) -> Option[String] {
+  let image = prov_at(b, 0, "MZ")
+  let pe = if image { prov_num(b, 60, 4) } else { 0 }
+  if image && (pe < 64 || !prov_at(b, pe, "PE\u{0}\u{0}")) { return None }
+  let coff = if image { pe + 4 } else { 0 }
+  if !prov_range(b, coff, 20) { return None }
+  let machine = prov_num(b, coff, 2)
+  let count = prov_num(b, coff + 2, 2)
+  let opt = prov_num(b, coff + 16, 2)
+  if (machine != 0x8664 && machine != 0xaa64) || !prov_range(b, coff + 20, opt) ||
+  (image && (opt < 2 || prov_num(b, coff + 20, 2) != 0x20b)) || (!image && opt != 0) { return None }
+  let base = coff + 20 + opt
+  if !prov_range(b, base, count * 40) { return None }
+  let mut result : Option[String] = None
+  for i in 0..<count {
+    let h = base + i * 40
+    if prov_at(b, h, ".pionprv") {
+      let raw = prov_num(b, h + 16, 4)
+      let pos = prov_num(b, h + 20, 4)
+      let size = if image { prov_num(b, h + 8, 4) } else { raw }
+      if result is Some(_) || size > raw || !prov_range(b, pos, raw) { return None }
+      result = prov_payload(b, pos, size)
+      if result is None { return None }
+    }
+  }
+  result
+}
+
+fn prov_uleb(x : Int) -> String {
+  let sb = StringBuilder()
+  let mut v = x
+  while v >= 128 {
+    sb.write_byte(((v & 127) | 128).to_byte())
+    v = v >> 7
+  }
+  sb.write_byte(v.to_byte())
+  sb.to_string()
+}
+
+fn prov_read_uleb(b : String, off : Int, end : Int) -> (Int, Int) {
+  let mut v = 0
+  for i in 0..<5 {
+    if i >= end - off { return (-1, off) }
+    let c = str_code_at(b, off + i)
+    if i == 4 && c > 7 { return (-1, off) }
+    v = v | ((c & 127) << (7 * i))
+    if c < 128 { return (v, off + i + 1) }
+  }
+  (-1, off)
+}
+
+///| None means malformed, Some("") means a module without this section.
+fn prov_wasm_scan(b : String) -> Option[String] {
+  if !prov_at(b, 0, "\u{0}asm\u{1}\u{0}\u{0}\u{0}") { return None }
+  let mut off = 8
+  let mut found = ""
+  while off < b.length() {
+    let id = str_code_at(b, off)
+    let (size, start) = prov_read_uleb(b, off + 1, b.length())
+    if !prov_range(b, start, size) { return None }
+    off = start + size
+    if id == 0 {
+      let (len, pos) = prov_read_uleb(b, start, off)
+      if len < 0 || len > off - pos { return None }
+      if len == 15 && prov_at(b, pos, "pion.provenance") {
+        if found != "" { return None }
+        found = match prov_payload(b, pos + len, off - pos - len) {
+          Some(v) => v
+          None => return None
+        }
+      }
+    }
+  }
+  Some(found)
+}
+
+///| Invoke after wasm-opt. Never append to an existing ledger.
+pub fn prov_wasm_append(module : String, text : String) -> Option[String] {
+  if text == "" || text.length() > PROV_MAX_BYTES { return None }
+  match prov_wasm_scan(module) {
+    Some("") => {
+      let body = prov_uleb(15) + "pion.provenance" + text
+      Some(module + "\u{0}" + prov_uleb(body.length()) + body)
+    }
+    _ => None
+  }
+}
+
+pub fn prov_extract(b : String) -> Option[String] {
+  if prov_at(b, 0, "\u{0}asm") {
+    match prov_wasm_scan(b) {
+      Some("") => None
+      other => other
+    }
+  } else if prov_at(b, 0, "\u{7f}ELF") {
+    prov_elf_extract(b)
+  } else if prov_num(b, 0, 2) == 0xfacf && prov_num(b, 2, 2) == 0xfeed {
+    prov_macho_extract(b)
+  } else {
+    prov_pe_extract(b)
+  }
+}
+
+///| Resolve only the requested checkout, never a parent supplied by the
+///| environment. The reader supplies regular file contents, empty if absent.
+fn prov_origin(config : String) -> String {
+  let mut origin = false
+  for raw in toml_split_keep(config) {
+    let line = toml_trim(toml_strip_comment(raw))
+    if mf_starts_with(line, "[") {
+      origin = line == "[remote \"origin\"]"
+    } else if origin {
+      let eq = toml_find_char(line, 61, 0)
+      if eq > 0 && pkg_ascii_lower(toml_trim(slice_str(line, 0, eq))) == "url" {
+        let value = toml_trim(slice_str(line, eq + 1, line.length()))
+        if value.length() >= 2 && mf_starts_with(value, "\"") && str_code_at(value, value.length() - 1) == 34 {
+          return prov_git_url(slice_str(value, 1, value.length() - 1))
+        }
+        return prov_git_url(value)
+      }
+    }
+  }
+  ""
+}
+
+fn prov_head(head : String, common : String, read : (String) -> String) -> String {
+  if lock_is_hex_oid(head) { return head }
+  if !mf_starts_with(head, "ref: refs/") { return "" }
+  let name = slice_str(head, 5, head.length())
+  if !prov_subdir_ok(name) || name.contains(" ") || name.contains("..") { return "" }
+  let loose = toml_trim(read(mf_join_path(common, name)))
+  if loose != "" { return if lock_is_hex_oid(loose) { loose } else { "" } }
+  for line in toml_split_keep(read(mf_join_path(common, "packed-refs"))) {
+    let sp = toml_find_char(line, 32, 0)
+    if (sp == 40 || sp == 64) && toml_trim(slice_str(line, sp + 1, line.length())) == name {
+      let oid = slice_str(line, 0, sp)
+      if lock_is_hex_oid(oid) { return oid }
+    }
+  }
+  ""
+}
+
+pub fn prov_git_checkout(root : String, read : (String) -> String) -> (String, String) {
+  let dot = mf_join_path(root, ".git")
+  let pointer = toml_trim(read(dot))
+  let mut dir = dot
+  if pointer != "" {
+    if !mf_starts_with(pointer, "gitdir: ") { return ("", "") }
+    let gitdir = slice_str(pointer, 8, pointer.length())
+    if !prov_clean(gitdir) { return ("", "") }
+    dir = mf_normalize_path(if mf_is_abs_path(gitdir) { gitdir } else { mf_join_path(root, gitdir) })
+  }
+  let head = toml_trim(read(mf_join_path(dir, "HEAD")))
+  if head == "" { return ("", "") }
+  let rel = toml_trim(read(mf_join_path(dir, "commondir")))
+  if !prov_clean(rel) { return ("", "") }
+  let common = mf_normalize_path(if mf_is_abs_path(rel) { rel } else { mf_join_path(dir, rel) })
+  (prov_origin(read(mf_join_path(common, "config"))), prov_head(head, common, read))
+}
+
+///| Only missing implicit candidates may fall back to the installation.
+pub fn prov_std_root(override_dir : String, src : String, builtin : String, resolve : (String) -> String) -> String {
+  if override_dir != "" { return resolve(override_dir) }
+  if src != "" {
+    let std = resolve(mf_join_path(src, "std"))
+    if std != "" { return std }
+  }
+  builtin
+}
+
+pub fn prov_std_source(name : String, builtin : Bool, compiler_rev : String, checkout : (String, String)) -> ProvSource {
+  let (origin, head) = checkout
+  let url = if builtin { "https://github.com/AFK-surf/pion" } else { origin }
+  let rev = if builtin && lock_is_hex_oid(compiler_rev) { compiler_rev } else { head }
+  ProvSource::{ kind: "std", url, rev, subdir: "std/" + name }
+}
+
+pub fn prov_enabled(toml : String, disabled : Bool, env : String) -> Result[Bool, String] {
+  if disabled || env == "1" { return Ok(false) }
+  let mut build = false
+  let mut seen = false
+  let mut enabled = true
+  for raw in toml_split_keep(toml) {
+    let line = toml_trim(toml_strip_comment(raw))
+    let n = line.length()
+    if n >= 2 && str_code_at(line, 0) == 91 && str_code_at(line, n - 1) == 93 {
+      build = toml_trim(slice_str(line, 1, n - 1)) == "build"
+    } else if build {
+      let eq = toml_find_char(line, 61, 0)
+      if eq > 0 && toml_trim(slice_str(line, 0, eq)) == "provenance" {
+        let v = toml_trim(slice_str(line, eq + 1, n))
+        if seen || (v != "true" && v != "false") { return Err("expected one boolean build.provenance") }
+        seen = true
+        enabled = v == "true"
+      }
+    }
+  }
+  Ok(enabled)
+}
+
+pub fn prov_sign_id(root_name : String, override_id : String) -> String {
+  if override_id == "pion.bin." + root_name { "" } else { override_id }
+}
+
+///| Include this in the final native key, even on a successful object hash.
+///| The signing identity still affects the result with the ledger disabled.
+pub fn prov_bin_salt(manifest : Option[String], sign_id : String) -> String {
+  let digest = match manifest { Some(text) => cas_sha256_hex(text) None => "off" }
+  cas_pack_str_list(["pion-prov-v1", digest, sign_id])
+}
+
+pub fn prov_tree_excluded(rel : String) -> Bool {
+  let path = "/" + rel + "/"
+  path.contains("/.git/") || path.contains("/target/") || path.contains("/pion.lock/")
+}
+
+pub fn prov_tree_file(name : String, headers : Bool) -> Bool {
+  name == "pion.toml" || pkg_ends_with(name, ".pion") ||
+  (headers && (pkg_ends_with(name, ".h") || pkg_ends_with(name, ".hpp") ||
+    pkg_ends_with(name, ".hh") || pkg_ends_with(name, ".hxx") || pkg_ends_with(name, ".inc")))
+}

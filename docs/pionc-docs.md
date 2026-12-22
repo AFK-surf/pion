@@ -295,6 +295,12 @@ Invalid ranges panic before reading. Linear worst case (Two-Way). Bytes variants
 
 ### emit-sig | - | - | pionc emit-sig
 
+### provenance | - | §6.2 | pionc provenance
+Print the embedded build manifest. It includes `-D` values. Keep secrets out of defines or use `--no-provenance`.
+
+### tree-hash | - | §6.2 | pionc tree-hash
+Print the package input digest.
+
 ### build | cross,cross-compile,zig,musl,glibc,strip | §6.1 | pionc build
 `--release` strips `debug_assert`. Cross: `--target amd64_sysv-gnu.2.28` (glibc floor), `arm64-musl` (fully static), `x86_64-windows-gnu`. Without `CC`, pionc picks Zig (`PATH` / `PION_ZIG`) or distro cross GCC. `--target arm64_apple,amd64_sysv-musl,amd64_win --out-dir dist [--json]` → `dist/<name>-<target>`. `--strip` drops symbols (Zig/llvm-mingw PE lacks them). `CC="zig cc"` / `CC="ccache gcc"` split into words. `E_CROSS_C_SOURCE` / `E_CROSS_LINK` list the package and required target sysroot `[link.<os>] libs`. Cache only Zig in CI (restored inode-keyed global cache always misses). Repeatable `-D KEY=VALUE` (also `run`/`test`) feeds `build_define("KEY")`.
 

@@ -1,0 +1,281 @@
+///| Build provenance protocol vectors.
+fn prov_test_text(v : Option[String]) -> String {
+  match v { Some(x) => x None => panic("expected provenance bytes") }
+}
+
+fn prov_test_manifest() -> ProvManifest {
+  let hash = cas_sha256_hex("abc")
+  let git_rev = slice_str(hash, 0, 40)
+  let compiler = ProvCompiler::{ id: "v1:" + hash + ":" + hash, qbe_src_id: hash, git_rev }
+  let defines : Map[String, String] = Map([])
+  defines.set("Z", "json")
+  defines.set("A", "你好\"\\")
+  let build = ProvBuild::{
+    profile: "release", release: true, strip: true, wasm_names: false,
+    no_direct_obj: false, wasm_opt: "disabled", wasm_opt_ver: "", defines,
+    mver: "", iosver: "", sign_id: "",
+  }
+  let link = ProvLink::{ linker_kind: "lld", rt_sha256: hash, env_image: "registry.example.com/tc@sha256:" + hash }
+  let source = ProvSource::{ kind: "git", url: "https://example.com/app", rev: git_rev, subdir: "" }
+  let root = ProvPackage::{ name: "app", role: "root", source, tree_sha256: hash }
+  let std = ProvPackage::{ name: "os", role: "std", source: prov_std_source("os", true, git_rev, ("", "")), tree_sha256: hash }
+  let dep = ProvPackage::{ name: "util", role: "dep", source: prov_local_source("../private"), tree_sha256: hash }
+  ProvManifest::{ target: "amd64_sysv", compiler, build, link, layer1_sha256: hash, packages: [std, dep, root] }
+}
+
+test "prov_canonical_round_trip_and_strict_fields" {
+  let m = prov_test_manifest()
+  let s = prov_test_text(prov_encode(m))
+  assert_true(s.contains("\"defines\":{\"A\":"), "sorted keys")
+  assert_true(s.contains("\"source\":{\"kind\":\"local\"}"), "no private locator")
+  let parsed = match prov_parse(s) { Some(x) => x None => panic("parse canonical") }
+  assert_eq(parsed.packages[0].name, "app")
+  assert_eq(parsed.packages[2].name, "os")
+  assert_eq(prov_test_text(prov_encode(parsed)), s)
+  let rev = m.compiler.git_rev
+  for bad in [
+    s + "\n", " " + s, s.replace("pion-prov-v1", "pion-prov-v2"),
+    s.replace("\"target\":", "\"new\":0,\"target\":"),
+    s.replace("\"strip\":", "\"strip\":true,\"strip\":"),
+    s.replace("\"A\":", "\"A\":\"foo\",\"A\":"),
+    s.replace("amd64_sysv", "linux"), s.replace("lld", "ld"),
+    s.replace("https://", "https://user@"), s.replace("https://", "http://"),
+    s.replace(rev, "ABC"), s.replace("disabled", "on"),
+    s.replace("std/os", "../os"), s.replace("std/os", "/os"),
+    s.replace("\"subdir\":\"\"", "\"subdir\":\"C:/tmp\""),
+    s.replace("\"subdir\":\"\"", "\"subdir\":\"a\\\\b\""),
+    s.replace("\"subdir\":\"\"", "\"subdir\":\"a\\u0000b\""),
+    s.replace("@sha256:", "@sha1:"), s.replace("\"root\"", "\"dep\""),
+    s.replace("\"release\":true", "\"release\":false"),
+    s.replace("sign_id\":null", "sign_id\":\"pion.bin.app\""),
+    s.replace("layer1_sha256", "layer2_sha256"), s.replace("json", "\\ud800"),
+    s.replace("json", "\\u006ason"), s.replace("json", "\\n"),
+    s.replace("\"kind\":\"local\"", "\"kind\":\"local\",\"rev\":\"" + rev + "\""),
+  ] {
+    assert_true(prov_parse(bad) is None, bad)
+  }
+  for n in 0..<s.length() {
+    assert_true(prov_parse(slice_str(s, 0, n)) is None, "truncated")
+  }
+}
+
+test "prov_size_limit_and_binary_safety" {
+  let m = prov_test_manifest()
+  let text = prov_test_text(prov_encode(m))
+  let bytes = Bytes::new(PROV_MAX_BYTES - text.length() + 4)
+  for i in 0..<bytes.length() { bytes[i] = (65).to_byte() }
+  let exact = text.replace("json", bytes.to_string())
+  assert_eq(exact.length(), PROV_MAX_BYTES)
+  assert_true(prov_parse(exact) is Some(_), "exactly 1 MiB")
+  assert_true(prov_parse(exact + " ") is None, "over cap")
+  m.build.defines.set("Z", bytes.to_string() + "x")
+  assert_true(prov_encode(m) is None, "writer cap")
+  bytes[0] = (255).to_byte()
+  assert_true(prov_parse(text.replace("json", slice_str(bytes.to_string(), 0, 1))) is None, "invalid UTF-8")
+}
+
+test "prov_layer1_order_framing_and_omissions" {
+  let a = ProvUnit::{ pkg_id: "a", unit_name: "x", data: "a\u{0}b" }
+  let b = ProvUnit::{ pkg_id: "aa", unit_name: "y", data: "你" }
+  let expected = cas_sha256_hex("a\u{0}x\u{0}3\u{0}a\u{0}baa\u{0}y\u{0}3\u{0}你")
+  assert_eq(prov_test_text(prov_layer1([b, a])), expected)
+  assert_true(prov_layer1([a, a]) is None, "duplicate unit")
+  assert_true(prov_layer1([ProvUnit::{ ..a, unit_name: "x\u{0}y" }]) is None, "delimiter")
+  assert_eq(prov_wasm_layer1("abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+  let m = prov_test_manifest()
+  for t in ["amd64_apple", "rv64", "amd64_sysv"] {
+    let build = ProvBuild::{ ..m.build, no_direct_obj: t == "amd64_sysv" }
+    let x = ProvManifest::{ ..m, target: t, build }
+    assert_true(prov_encode(x) is None, "layer must be absent")
+    let s = prov_test_text(prov_encode(ProvManifest::{ ..x, layer1_sha256: "" }))
+    assert_true(!s.contains("layer1_sha256") && prov_parse(s) is Some(_), "omitted")
+  }
+  for target in ["arm64_apple", "amd64_sysv", "arm64", "ios_arm64", "ios_sim_arm64", "android_x64", "android_arm64", "amd64_win", "arm64_win", "wasm32"] {
+    assert_true(prov_has_layer1(target, false), target)
+    assert_true(!prov_has_layer1(target, true), target)
+  }
+  let link = ProvLink::{ linker_kind: "", rt_sha256: "", env_image: "" }
+  let compiler = ProvCompiler::{ id: "", qbe_src_id: "", git_rev: "" }
+  let build = ProvBuild::{ ..m.build, wasm_opt: "applied", wasm_opt_ver: "120" }
+  let wasm = ProvManifest::{ ..m, target: "wasm32", link, compiler, build }
+  assert_true(prov_parse(prov_test_text(prov_encode(wasm))) is Some(_), "wasm")
+}
+
+test "prov_git_worktree_loose_packed_detached_and_redaction" {
+  let files : Map[String, String] = Map([])
+  let read = fn(path : String) -> String {
+    match files.get(path) { Some(s) => s None => "" }
+  }
+  let rev = cas_sha256_hex("head")
+  let short = slice_str(rev, 0, 40)
+  files.set("/w/.git", "gitdir: ../git/worktrees/w\n")
+  files.set("/git/worktrees/w/commondir", "../..\n")
+  files.set("/git/worktrees/w/HEAD", "ref: refs/heads/main\n")
+  files.set("/git/config", "[remote \"other\"]\nurl = https://example.net/wrong\n[remote \"origin\"]\n\turl = https://u:pw@example.com/pkg\n")
+  files.set("/git/packed-refs", "# pack-refs\n" + short + " refs/heads/main2\n" + rev + " refs/heads/main\n^" + short + "\n")
+  let (url, packed) = prov_git_checkout("/w", read)
+  assert_eq(url, "https://example.com/pkg")
+  assert_eq(packed, rev)
+  files.set("/w/.git", "gitdir: /git/worktrees/w")
+  files.set("/git/refs/heads/main", short + "\r\n")
+  let (_, loose) = prov_git_checkout("/w", read)
+  assert_eq(loose, short)
+  files.set("/git/worktrees/w/HEAD", "ref: refs/../bad")
+  let (_, invalid) = prov_git_checkout("/w", read)
+  assert_eq(invalid, "")
+  files.set("/repo/.git/HEAD", rev)
+  let (_, detached) = prov_git_checkout("/repo", read)
+  assert_eq(detached, rev)
+  let alt = prov_std_source("os", false, short, prov_git_checkout("/repo", read))
+  assert_eq(alt.rev, rev)
+  let unversioned = prov_std_source("os", false, short, prov_git_checkout("/absent", read))
+  assert_eq(unversioned.rev, "")
+  assert_eq(unversioned.url, "")
+  assert_eq(prov_std_source("os", true, short, ("", "")).rev, short)
+  for bad in ["git@example.org:repo", "http://example.org", "https://", "https:///path", "https://h/x?t=secret", "https://h\\evil", "https://@/x"] {
+    assert_eq(prov_git_url(bad), "")
+  }
+  for bad in ["../secret", "a/../b", "/tmp", "\\tmp", "a\u{0}b", "C:/tmp"] {
+    assert_eq(prov_local_source(bad).subdir, "")
+  }
+}
+
+test "prov_disable_sign_image_and_cache_identity" {
+  assert_true(prov_enabled("[build]\nprovenance = false # off", false, "") is Ok(false), "manifest")
+  assert_true(prov_enabled("[package]\nprovenance = false", false, "") is Ok(true), "scope")
+  assert_true(prov_enabled("", false, "1") is Ok(false), "seed")
+  assert_true(prov_enabled("", true, "") is Ok(false), "flag")
+  assert_true(prov_enabled("[build]\nprovenance = 1", false, "") is Err(_), "invalid")
+  assert_eq(prov_sign_id("app", "pion.bin.app"), "")
+  assert_eq(prov_sign_id("app", "org.example.app"), "org.example.app")
+  assert_true(!prov_image_ok("tc:latest"), "floating")
+  assert_true(!prov_image_ok("u@tc@sha256:" + cas_sha256_hex("x")), "userinfo")
+  assert_true(prov_bin_salt(None, "a") != prov_bin_salt(Some(""), "a"), "disabled")
+  assert_true(prov_bin_salt(None, "a") != prov_bin_salt(None, "b"), "sign")
+  assert_true(prov_bin_salt(Some("a"), "") != prov_bin_salt(Some("b"), ""), "comment changed")
+}
+
+fn prov_test_macho(s : String) -> String {
+  let buf = Bytes::new(184)
+  prov_le(buf, 0, 2, 0xfacf)
+  prov_le(buf, 2, 2, 0xfeed)
+  prov_le(buf, 16, 4, 1)
+  prov_le(buf, 20, 4, 152)
+  prov_le(buf, 32, 4, 25)
+  prov_le(buf, 36, 4, 152)
+  prov_put(buf, 40, "__PIONPROV")
+  prov_le(buf, 72, 8, 184)
+  prov_le(buf, 80, 8, s.length())
+  prov_le(buf, 96, 4, 1)
+  prov_put(buf, 104, "__manifest")
+  prov_put(buf, 120, "__PIONPROV")
+  prov_le(buf, 144, 8, s.length())
+  prov_le(buf, 152, 4, 184)
+  buf.to_string() + s
+}
+
+fn prov_test_pe(s : String) -> String {
+  let buf = Bytes::new(512)
+  prov_put(buf, 0, "MZ")
+  prov_le(buf, 60, 4, 64)
+  prov_put(buf, 64, "PE")
+  prov_le(buf, 68, 2, 0x8664)
+  prov_le(buf, 70, 2, 1)
+  prov_le(buf, 84, 2, 240)
+  prov_le(buf, 88, 2, 0x20b)
+  prov_put(buf, 328, ".pionprv")
+  prov_le(buf, 336, 4, s.length())
+  prov_le(buf, 344, 4, 2048)
+  prov_le(buf, 348, 4, 512)
+  buf.to_string() + s + Bytes::new(2048 - s.length()).to_string()
+}
+
+test "prov_native_container_offsets_retention_and_bounds" {
+  let s = prov_test_text(prov_encode(prov_test_manifest()))
+  let elf = prov_test_text(prov_elf_object(s, 62))
+  assert_eq(prov_num(elf, 196, 4), 1)
+  assert_eq(prov_num(elf, 200, 8), 0)
+  assert_eq(prov_num(elf, 240, 8), 1)
+  let pe = prov_test_pe(s)
+  let mach = prov_test_macho(s)
+  for obj in [elf, pe, mach] {
+    assert_eq(prov_test_text(prov_extract(obj)), s)
+    for i in 0..<obj.length() {
+      assert_true(prov_extract(slice_str(obj, 0, i)) is None, "short input")
+    }
+  }
+  for machine in [62, 183, 243] {
+    let obj = prov_test_text(prov_elf_object(s, machine))
+    assert_eq(prov_test_text(prov_extract(obj)), s)
+    assert_eq(prov_num(obj, 48, 4), if machine == 243 { 4 } else { 0 })
+    assert_eq(prov_num(obj, 260, 4), 1)
+    assert_eq(prov_num(obj, 264, 8), 0)
+    assert_eq(prov_num(obj, 288, 8), 0)
+    if machine != 243 {
+      assert_eq(prov_num(obj, 388, 4), 7)
+      let note = prov_num(obj, 408, 8)
+      assert_eq(prov_num(obj, note + 16, 1), if machine == 62 { 2 } else { 0 })
+      assert_eq(prov_num(obj, note + 19, 1), 192)
+      assert_eq(prov_num(obj, note + 24, 4), 3)
+    }
+  }
+  for machine in [0x8664, 0xaa64] {
+    for flags in [PROV_COFF_READ, PROV_COFF_DATA] {
+      let obj = prov_test_text(prov_coff_object(s, machine, flags))
+      assert_eq(prov_test_text(prov_extract(obj)), s)
+      assert_eq(prov_num(obj, 56, 4), flags)
+      assert_true(obj.contains("pion_prov_anchor") && !obj.contains(".drectve"), "MSVC anchor")
+      let gnu = prov_test_text(prov_coff_object(s, machine, flags, exclude_drectve=true))
+      assert_eq(prov_test_text(prov_extract(gnu)), s)
+      assert_eq(prov_num(gnu, 2, 2), 2)
+      assert_eq(prov_num(gnu, 96, 4), 0x00100a00)
+      assert_true(gnu.contains(" -exclude-symbols:pion_prov_anchor"), "MinGW auto-export exclusion")
+    }
+  }
+  for flags in [0x240, 0x840, 0x1040, 0x20000040] {
+    assert_true(prov_coff_object(s, 0x8664, flags) is None, "unsafe flags")
+  }
+  assert_true(prov_extract(mach.replace("__PIONPROV", "__PIONFAKE")) is None, "segment")
+  assert_true(prov_extract(pe.replace(".pionprv", ".pionpro")) is None, "exact name")
+  assert_true(prov_extract(slice_str(elf, 0, 47) + "x" + slice_str(elf, 48, elf.length())) is None, "offset overflow")
+}
+
+test "prov_wasm_custom_section_and_leb_bounds" {
+  let raw = "\u{0}asm\u{1}\u{0}\u{0}\u{0}"
+  let s = prov_test_text(prov_encode(prov_test_manifest()))
+  let module = raw + "\u{0}\u{2}\u{1}a"
+  let out = prov_test_text(prov_wasm_append(module, s))
+  assert_eq(prov_test_text(prov_extract(out)), s)
+  assert_eq(slice_str(out, 0, module.length()), module)
+  assert_true(prov_wasm_append(out, s) is None, "already present")
+  assert_true(prov_extract(out + slice_str(out, module.length(), out.length())) is None, "duplicate")
+  assert_true(prov_extract(out + "\u{0}") is None, "truncated suffix")
+  assert_true(prov_extract(raw + "\u{0}\u{2}\u{4}a") is None, "name length")
+  let bad = Bytes::new(5)
+  for i in 0..<5 { bad[i] = (255).to_byte() }
+  assert_true(prov_wasm_append(raw + "\u{0}" + bad.to_string(), s) is None, "LEB overflow")
+  for i in 0..<out.length() {
+    assert_true(prov_extract(slice_str(out, 0, i)) is None, "truncated section")
+  }
+}
+
+test "prov_std_override_and_tree_input_domains" {
+  let resolve = fn(path : String) -> String {
+    if path == "override" || path == "checkout/std" { path } else { "" }
+  }
+  assert_eq(prov_std_root("override", "checkout", "installed", resolve), "override")
+  assert_eq(prov_std_root("missing", "checkout", "installed", resolve), "")
+  assert_eq(prov_std_root("", "checkout", "installed", resolve), "checkout/std")
+  assert_eq(prov_std_root("", "missing", "installed", resolve), "installed")
+  for bad in ["target", ".git/HEAD", "pkg/target/app.pion", "nested/.git/index", "pion.lock"] {
+    assert_true(prov_tree_excluded(bad), bad)
+  }
+  assert_true(!prov_tree_excluded("src/retarget/main.pion"), "component")
+  assert_true(prov_tree_file("main.pion", false) && prov_tree_file("pion.toml", false), "sources")
+  assert_true(prov_tree_file("shim.h", true) && !prov_tree_file("shim.h", false), "headers")
+  assert_true(!prov_tree_file("pion.lock", true), "lock")
+  let sb = StringBuilder()
+  prov_frame(sb, "src/main.pion", "a")
+  prov_frame(sb, "embed\u{0}data", "a\u{0}")
+  assert_eq(sb.to_string(), "src/main.pion\u{0}1\u{0}aembed\u{0}data\u{0}2\u{0}a\u{0}")
+}

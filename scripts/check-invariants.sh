@@ -226,9 +226,10 @@ def check_cli_seams(files: dict) -> list:
     9. Every type check goes through `drv_tc` (or `drv_tc_types` /
        `drv_tc_units` / `drv_tc_entry`): a raw call must sit in a closure
        passed directly to one of them.
-    10. An embedded file is read only through `drv_embed_read_opened`, which
-       only `drv_embed_read_file` calls; no other file read in
-       `embed_drv.pion` but the `.emb` record and the manifest version."""
+    10. Only `drv_embed_read_file` reads embeds via `drv_embed_read_opened`.
+       The provenance tree reader reuses the opened-file boundary check for
+       source files. Other reads in `embed_drv.pion` are limited to the
+       `.emb` record and the manifest version."""
     errs = []
     for fname, text in sorted(files.items()):
         code = _pion_code_only(text)
@@ -252,6 +253,8 @@ def check_cli_seams(files: dict) -> list:
                 errs.append(f"[embed-read] compiler/src/cli/{fname}:{line_of(m.start())} (fn `{fn}`) opens an embedded file outside `drv_embed_read_opened`")
         for m in re.finditer(r"\bdrv_embed_read_opened\s*\(", code):
             fn = _fn_at(spans, m.start())
+            if fname == "provenance_drv.pion" and fn == "drv_prov_read_source":
+                continue
             if fn not in ("drv_embed_read_file", "drv_embed_read_opened"):
                 errs.append(f"[embed-read] compiler/src/cli/{fname}:{line_of(m.start())} (fn `{fn}`) calls `drv_embed_read_opened` outside `drv_embed_read_file`")
         if fname == "embed_drv.pion":
@@ -290,6 +293,13 @@ def cli_seams_self_test() -> list:
         "embed reads in place": "fn drv_embed_read_opened(path : String) -> Unit {\n  let p = c_cli_embed_read(a, b, c)\n}\n\nfn drv_embed_read_file() -> Unit {\n  let x = drv_embed_read_opened(a, b, c)\n}\n\nfn drv_embed_read_emb(world : World) -> Unit {\n  let t = fs_read_if_exists(world, p)\n}\n",
     }
     errs = []
+    prov = bad["read_opened caller"].replace("fn other(", "fn drv_prov_read_source(")
+    if check_cli_seams({"provenance_drv.pion": prov}):
+        errs.append("cli seams self-test: rejected the provenance source reader")
+    if not check_cli_seams({"provenance_drv.pion": bad["read_opened caller"]}):
+        errs.append("cli seams self-test: allowed a different provenance reader")
+    if not check_cli_seams({"main.pion": prov}):
+        errs.append("cli seams self-test: allowed the provenance reader in another file")
     for label, src in bad.items():
         if not check_cli_seams({"embed_drv.pion" if "embed_drv" in label else "main.pion": src}):
             errs.append(f"cli seams self-test: not caught: {label}")

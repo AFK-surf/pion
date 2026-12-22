@@ -3,6 +3,8 @@
 # byte-identical reuses the cached executable (bin HIT); an edit that reaches
 # codegen, including a shifted panic line, must relink (bin MISS).
 set -eu
+# Exercise object-only link reuse across changes to the raw package tree.
+export PION_NO_PROVENANCE=1
 
 PIONC="${1:-}"
 if [ -z "$PIONC" ]; then

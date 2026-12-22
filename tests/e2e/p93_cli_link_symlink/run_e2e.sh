@@ -613,6 +613,7 @@ no_tmp "$W/out" "failed wasm32 -o"
 mkdir -p "$W/wopt"
 cat > "$W/wopt/wasm-opt" <<'EOF'
 #!/bin/sh
+[ "${1:-}" = --version ] && { echo "fixture-1"; exit 0; }
 [ "${FAKE_WOPT_FAIL:-0}" = 1 ] && exit 1
 in=""; out=""; prev=""
 for a in "$@"; do

@@ -221,7 +221,7 @@ echo "=== [3/9] Stage 1: pionc0 -> out/pionc1 (fresh CAS) ==="
 CAS_S1="$TMP_DIR/cas_stage1"
 mkdir -p "$CAS_S1"
 T_S1_0=$(now_ms)
-PION_RT_LIB="$PION_RT_CLI_LIB" PION_CACHE_DIR="$CAS_S1" "$OUT_DIR/pionc0" build \
+PION_RT_LIB="$PION_RT_CLI_LIB" PION_NO_PROVENANCE=1 PION_CACHE_DIR="$CAS_S1" "$OUT_DIR/pionc0" build \
   --emit-ssa "$OUT_DIR/stage1.ssa" \
   -o "$OUT_DIR/pionc1" \
   "$COMPILER_DIR/src/core" \
@@ -237,7 +237,7 @@ echo "=== [4/9] Stage 2: pionc1 -> out/pionc2 (fresh CAS, pure pion native + mul
 CAS_S2="$TMP_DIR/cas_stage2"
 mkdir -p "$CAS_S2"
 T_S2_0=$(now_ms)
-PION_RT_LIB="$PION_RT_CLI_LIB" PION_CACHE_DIR="$CAS_S2" "$OUT_DIR/pionc1" build \
+PION_RT_LIB="$PION_RT_CLI_LIB" PION_NO_PROVENANCE=1 PION_CACHE_DIR="$CAS_S2" "$OUT_DIR/pionc1" build \
   --emit-ssa "$OUT_DIR/stage2.ssa" \
   -o "$OUT_DIR/pionc2" \
   "$COMPILER_DIR/src/core" \
@@ -262,7 +262,7 @@ else
   echo "Stage 1 (seed) != Stage 2 (new codegen); running Stage 3 (pionc2 -> pionc3) to verify Stage 2 == Stage 3 fixed-point"
   CAS_S3="$TMP_DIR/cas_stage3"
   mkdir -p "$CAS_S3"
-  PION_RT_LIB="$PION_RT_CLI_LIB" PION_CACHE_DIR="$CAS_S3" "$OUT_DIR/pionc2" build \
+  PION_RT_LIB="$PION_RT_CLI_LIB" PION_NO_PROVENANCE=1 PION_CACHE_DIR="$CAS_S3" "$OUT_DIR/pionc2" build \
     --emit-ssa "$OUT_DIR/stage3.ssa" \
     -o "$OUT_DIR/pionc3" \
     "$COMPILER_DIR/src/core" \

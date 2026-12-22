@@ -374,7 +374,7 @@ echo
 
 echo "=== [4/5] Windows Native Self-Hosting Fixed-Point (Stage 3 == Stage 4) ==="
 gate_clock; T_S3_0=$GATE_MS
-(cd "$ROOT_DIR" && PION_RT_LIB="$OUT_DIR/libpionrt_cli.a" PION_CACHE_DIR="$TMP_DIR/cas_win_s3" "$OUT_DIR/pionc_win.exe" build \
+(cd "$ROOT_DIR" && PION_RT_LIB="$OUT_DIR/libpionrt_cli.a" PION_NO_PROVENANCE=1 PION_CACHE_DIR="$TMP_DIR/cas_win_s3" "$OUT_DIR/pionc_win.exe" build \
   --emit-ssa "$TMP_DIR/win_stage3.ssa" \
   -o "$TMP_DIR/pionc_win_s3.exe" \
   compiler/src/core \
@@ -421,7 +421,7 @@ fi
 # Stage 4 runs with PION_TARGET unset to prove pionc_win_s3 auto-detects Windows -> amd64_win / arm64_win!
 unset PION_TARGET || true
 gate_clock; T_S4_0=$GATE_MS
-(cd "$ROOT_DIR" && PION_RT_LIB="$OUT_DIR/libpionrt_cli.a" PION_CACHE_DIR="$TMP_DIR/cas_win_s4" "$TMP_DIR/pionc_win_s3.exe" build \
+(cd "$ROOT_DIR" && PION_RT_LIB="$OUT_DIR/libpionrt_cli.a" PION_NO_PROVENANCE=1 PION_CACHE_DIR="$TMP_DIR/cas_win_s4" "$TMP_DIR/pionc_win_s3.exe" build \
   --emit-ssa "$TMP_DIR/win_stage4.ssa" \
   -o "$TMP_DIR/pionc_win_s4.exe" \
   compiler/src/core \
@@ -433,6 +433,7 @@ echo "Windows ${WIN_ARCH} native self-host Stage 4: build=$((T_S4_1 - T_S4_0))ms
 S4_VER="$("$TMP_DIR/pionc_win_s4.exe" --version | tr -d '\r')"
 echo "$S4_VER"
 python3 "$ROOT_DIR/scripts/test-repro.py" "$TMP_DIR/pionc_win_s4.exe"
+CC="$CC" python3 "$ROOT_DIR/scripts/test-provenance.py" "$TMP_DIR/pionc_win_s4.exe"
 case "$S4_VER" in
   *"($WIN_QBE_T,"*) ;;
   *) echo "FAIL: Stage 4 pionc does not detect its host as $WIN_QBE_T: $S4_VER" >&2; exit 1 ;;
@@ -441,7 +442,7 @@ FP_A=3
 FP_B=4
 if ! cmp -s "$TMP_DIR/win_stage3.ssa" "$TMP_DIR/win_stage4.ssa"; then
   echo "Stage 3 (seed) != Stage 4 (new codegen); running Stage 5 (pionc_win_s4.exe -> pionc_win_s5.exe) to verify Stage 4 == Stage 5 fixed-point"
-  (cd "$ROOT_DIR" && PION_RT_LIB="$OUT_DIR/libpionrt_cli.a" PION_CACHE_DIR="$TMP_DIR/cas_win_s5" "$TMP_DIR/pionc_win_s4.exe" build \
+  (cd "$ROOT_DIR" && PION_RT_LIB="$OUT_DIR/libpionrt_cli.a" PION_NO_PROVENANCE=1 PION_CACHE_DIR="$TMP_DIR/cas_win_s5" "$TMP_DIR/pionc_win_s4.exe" build \
     --emit-ssa "$TMP_DIR/win_stage5.ssa" \
     -o "$TMP_DIR/pionc_win_s5.exe" \
     compiler/src/core \
