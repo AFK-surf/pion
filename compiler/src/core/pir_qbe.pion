@@ -712,16 +712,35 @@ fn pir_bind_var(pe : PirEmit, name : String, ty : Ty, reg : String) -> Unit {
 }
 
 ///|
-fn pir_is_float_two_lit(e : LExpr) -> Bool {
-  match e {
-    LLit(kind, text, _) =>
-      if kind == "double" || kind == "float" {
-        let c = qbe_clean_float_lit(text)
-        c == "2.0" || c == "2" || c == "2."
-      } else {
-        false
-      }
-    _ => false
+fn pir_emit_arr_push_val(
+  g : QbeGen, areg : String, vl : String, elem : Ty, is_rc_elem : Bool, in_loop_push : Bool,
+) -> Unit {
+  let slow_fn = if is_rc_elem { "call $pion_arr_push_owned(l " } else { "call $pion_arr_push(l " }
+  if in_loop_push {
+    let check_unfrozen = is_rc_elem && !qbe_adopt_val_is_static(g, vl)
+    let (alen, l_slow, l_end) = pir_emit_arr_len_cap_check(g, areg, "pir_ap", check_unfrozen)
+    let dpp = qbe_tmp(g)
+    let dp = qbe_tmp(g)
+    let nlen = qbe_tmp(g)
+    qbe_emit4(g, dpp, " =l add ", areg, ", 24")
+    qbe_emit3(g, dp, " =l loadl ", dpp)
+    let ep = qbe_emit_arr_ep_ty(g, dp, alen, elem)
+    if !is_rc_elem && qbe_is_u8_array_elem(g, elem) {
+      qbe_store_arr_u8(g, vl, ep)
+    } else if !is_rc_elem && qbe_is_4b_array_elem(g, elem) {
+      qbe_store_arr_4b_l(g, vl, ep)
+    } else {
+      qbe_emit4(g, "storel ", vl, ", ", ep)
+    }
+    qbe_emit4(g, nlen, " =l add ", alen, ", 1")
+    qbe_emit4(g, "storel ", nlen, ", ", areg)
+    qbe_emit_term2(g, "jmp ", l_end)
+    qbe_emit_lbl(g, l_slow)
+    qbe_emit5(g, slow_fn, areg, ", l ", vl, ")")
+    qbe_emit_term2(g, "jmp ", l_end)
+    qbe_emit_lbl(g, l_end)
+  } else {
+    qbe_emit5(g, slow_fn, areg, ", l ", vl, ")")
   }
 }
 
@@ -1191,17 +1210,26 @@ fn pir_emit_binop(pe : PirEmit, op : String, l : LExpr, r : LExpr, check : Optio
       LBin(kind, a, b, TInt) if kind == "*" || kind == "&" =>
         (pir_const_i64_of(a).unwrap_or(1L) & 1L) == 0L ||
         (pir_const_i64_of(b).unwrap_or(1L) & 1L) == 0L ||
-        (kind == "*" && (
-          (match a { LVar(v, TInt) => pir_expr_is_var_plus_odd(b, v); _ => false }) ||
-          (match b { LVar(v, TInt) => pir_expr_is_var_plus_odd(a, v); _ => false })
-        ))
+        (kind == "*" && (match (a, b) {
+          (LVar(v, TInt), LBin(op, LVar(x, TInt), r, TInt)) | (LBin(op, LVar(x, TInt), r, TInt), LVar(v, TInt)) if (op == "+" || op == "-") && x == v =>
+            (pir_const_i64_of(r).unwrap_or(0L) & 1L) != 0L
+          (LVar(v, TInt), LBin("+", r, LVar(x, TInt), TInt)) | (LBin("+", r, LVar(x, TInt), TInt), LVar(v, TInt)) if x == v =>
+            (pir_const_i64_of(r).unwrap_or(0L) & 1L) != 0L
+          _ => false
+        }))
       LBin("<<", _, sh, TInt) => {
         let bits = pir_const_i64_of(sh).unwrap_or(0L)
         bits >= 1L && bits <= 31L
       }
       _ => false
     }
-    pir_emit_arith_values(pe, op, lv, rv, nonneg, even, rhs, op == "*" && pir_is_float_two_lit(l), op == "*" && pir_is_float_two_lit(r))
+    let mut l_two = false
+    let mut r_two = false
+    if op == "*" {
+      match l { LLit(k, t, _) if k == "double" || k == "float" => { let c = qbe_clean_float_lit(t); l_two = c == "2.0" || c == "2" || c == "2." }; _ => () }
+      match r { LLit(k, t, _) if k == "double" || k == "float" => { let c = qbe_clean_float_lit(t); r_two = c == "2.0" || c == "2" || c == "2." }; _ => () }
+    }
+    pir_emit_arith_values(pe, op, lv, rv, nonneg, even, rhs, l_two, r_two)
   }
   pir_drop_temps(pe, temps)
   res
@@ -1415,21 +1443,10 @@ fn pir_emit_vmap_key_args(pe : PirEmit, key_expr : LExpr, kty : Ty, temps : Arra
     return QbeVMapKeyArgs::{ regs: regs, abis: abis }
   }
   match key_expr {
-    LTuple(elems, _) if elems.length() == n => {
+    LTuple(elems, _) | LStruct(_, elems, _) if elems.length() == n => {
       let mut i = 0
       while i < n {
         let ev = pir_emit_expr_borrowed(pe, elems[i], temps)
-        let cv = qbe_coerce_val(g, ev, kfields[i])
-        regs.push(cv)
-        abis.push(qbe_abi_ty(kfields[i]))
-        i = i + 1
-      }
-      return QbeVMapKeyArgs::{ regs: regs, abis: abis }
-    }
-    LStruct(_, fields, _) if fields.length() == n => {
-      let mut i = 0
-      while i < n {
-        let ev = pir_emit_expr_borrowed(pe, fields[i], temps)
         let cv = qbe_coerce_val(g, ev, kfields[i])
         regs.push(cv)
         abis.push(qbe_abi_ty(kfields[i]))
@@ -1926,9 +1943,24 @@ fn pir_emit_pure_builtin(pe : PirEmit, name : String, args : Array[LExpr], ty : 
   if name == "Pion.Option.unwrap_or" || name == "Pion.Res.unwrap_or" {
     let is_opt = name == "Pion.Option.unwrap_or"
     if is_opt {
-      match pir_try_emit_vmap_get_or(pe, args[0], args[1]) {
-        Some(v) => return v
-        None => ()
+      match (args[0], args[1]) {
+        (LPure("Pion.Map.get", margs, _), def_expr) if margs.length() == 2 && (match def_expr { LLit(_, _, _) | LVar(_, _) | LUn("-", LLit(_, _, _), _) => true; _ => false }) => {
+          let (kty_u, vty_u) = pir_map_kv_tys(g, l_expr_ty(margs[0]))
+          if qbe_is_vmap_key_ty(g, kty_u) && !qbe_is_obj_ty(g, vty_u) {
+            let temps : Array[(String, Ty)] = []
+            let ov = pir_emit_expr_borrowed(pe, margs[0], temps)
+            let m = qbe_ensure_vmap_fns(g, kty_u, vty_u)
+            let _ = qbe_ensure_vmap_get_or_fn(g, kty_u, vty_u)
+            let vka = pir_emit_vmap_key_args(pe, margs[1], kty_u, temps)
+            let dc = pir_coerce_borrowed(pe, pir_emit_expr_borrowed(pe, def_expr, temps), vty_u, temps)
+            let vabi = qbe_abi_ty(vty_u)
+            let res = qbe_tmp(g)
+            qbe_emit(g, res + " =" + vabi + " call $pion_vmap_get_or_" + m + "(l " + ov.reg + qbe_vmap_key_call_args(vka) + ", " + vabi + " " + dc + ")")
+            pir_drop_temps(pe, temps)
+            return qval(res, vty_u)
+          }
+        }
+        _ => ()
       }
     }
     let temps : Array[(String, Ty)] = []
@@ -2982,40 +3014,32 @@ fn pir_emit_expr_owned(pe : PirEmit, e : LExpr) -> QbeVal {
 fn pir_emit_expr_moving(pe : PirEmit, e : LExpr, min_depth : Int, moved : Array[(Int, Int)]) -> QbeVal {
   let g = pe.g
   match e {
-    LVar(name, ty) => {
-      if g.boxed_mut_vars.contains(name) {
-        let v = pir_load_boxed_cell(pe, name, ty)
-        if pir_needs_rc(g, ty) {
-          qbe_rc_inc(g, v, ty)
+    LVar(_, _) | LField(_, _, _, _) | LTupleGet(_, _, _) | LConstRef(_, _) => {
+      match e {
+        LVar(name, ty) => {
+          if g.boxed_mut_vars.contains(name) {
+            let v = pir_load_boxed_cell(pe, name, ty)
+            if pir_needs_rc(g, ty) { qbe_rc_inc(g, v, ty) }
+            return qval(v, ty)
+          }
+          match pe.str_spans.get(name) {
+            Some(sp) => {
+              let s = qbe_tmp(g)
+              pir_emit6(g, s, " =l call $pion_str_from_cstr(l ", sp.ptr_reg, ", l ", sp.len_reg, ")")
+              return qval(s, ty)
+            }
+            None => ()
+          }
+          match pir_try_move_rc_var(pe, name, ty, min_depth, moved) {
+            Some(reg) => return qval(reg, ty)
+            None => ()
+          }
         }
-        return qval(v, ty)
-      }
-      match pe.str_spans.get(name) {
-        Some(sp) => {
-          let s = qbe_tmp(g)
-          pir_emit6(g, s, " =l call $pion_str_from_cstr(l ", sp.ptr_reg, ", l ", sp.len_reg, ")")
-          return qval(s, ty)
-        }
-        None => ()
-      }
-      match pir_try_move_rc_var(pe, name, ty, min_depth, moved) {
-        Some(reg) => return qval(reg, ty)
-        None => ()
+        _ => ()
       }
       let temps : Array[(String, Ty)] = []
       let v = pir_emit_expr_borrowed(pe, e, temps)
-      if pir_needs_rc(g, v.ty) {
-        qbe_rc_inc(g, v.reg, v.ty)
-      }
-      pir_drop_temps(pe, temps)
-      v
-    }
-    LField(_, _, _, _) | LTupleGet(_, _, _) | LConstRef(_, _) => {
-      let temps : Array[(String, Ty)] = []
-      let v = pir_emit_expr_borrowed(pe, e, temps)
-      if pir_needs_rc(g, v.ty) {
-        qbe_rc_inc(g, v.reg, v.ty)
-      }
+      if pir_needs_rc(g, v.ty) { qbe_rc_inc(g, v.reg, v.ty) }
       pir_drop_temps(pe, temps)
       v
     }
@@ -3816,82 +3840,54 @@ fn pir_emit_fallible_builtin(pe : PirEmit, bname : String, args : Array[LArg], t
   if bname == "Pion.StringBuilder.clear" { return pir_emit_rt_call(pe, "pion_strbuf_reset", [e0], TUnit) }
   if bname == "Pion.StringBuilder.take_bytes" { return pir_emit_rt_call(pe, "pion_strbuf_take_bytes", [e0], TBytes) }
   if bname == "Pion.StringBuilder.take_imm_bytes" { return pir_emit_rt_call(pe, "pion_strbuf_take_bytes", [e0], TImmBytes) }
-  if bname == "Pion.Map.set" {
-    let e1 = pir_arg_expr(args[1])
-    let e2 = pir_arg_expr(args[2])
+  if bname == "Pion.Map.set" || bname == "Pion.Map.remove" || bname == "Pion.Map.clear" || bname == "Pion.Map.index_get" {
     let temps : Array[(String, Ty)] = []
     let ov = pir_emit_expr_borrowed(pe, e0, temps)
     let (kty_u, vty_u) = pir_map_kv_tys(g, ov.ty)
-    if qbe_is_vmap_key_ty(g, kty_u) {
-      let m = qbe_ensure_vmap_fns(g, kty_u, vty_u)
-      let vka = pir_emit_vmap_key_args(pe, e1, kty_u, temps)
-      let vv = pir_emit_expr_borrowed(pe, e2, temps)
-      let vc = pir_coerce_borrowed(pe, vv, vty_u, temps)
-      let vl = qbe_as_l(g, qval(vc, vty_u))
-      qbe_emit_adopt_if_frozen(g, ov.reg, vl, vty_u, false)
-      qbe_emit(g, "call $pion_vmap_set_" + m + "(l " + ov.reg + qbe_vmap_key_call_args(vka) + ", " + qbe_abi_ty(vty_u) + " " + vc + ")")
+    let is_vmap = qbe_is_vmap_key_ty(g, kty_u)
+    let m = if is_vmap { qbe_ensure_vmap_fns(g, kty_u, vty_u) } else { "" }
+    let mut ret_val = qval("0", TUnit)
+    if bname == "Pion.Map.clear" {
+      if is_vmap { qbe_emit5(g, "call $pion_vmap_clear_", m, "(l ", ov.reg, ")") }
+      else { qbe_emit3(g, "call $pion_map_clear(l ", ov.reg, ")") }
     } else {
-      let kv = pir_emit_expr_borrowed(pe, e1, temps)
-      let vv = pir_emit_expr_borrowed(pe, e2, temps)
-      let kl = qbe_as_l(g, kv)
-      let vl = qbe_as_l(g, qval(pir_coerce_borrowed(pe, vv, vty_u, temps), vty_u))
-      qbe_emit_adopt_if_frozen(g, ov.reg, vl, vty_u, true)
-      pir_emit7(g, "call $pion_map_set(l ", ov.reg, ", l ", kl, ", l ", vl, ")")
+      let e1 = pir_arg_expr(args[1])
+      if is_vmap {
+        let vka = pir_emit_vmap_key_args(pe, e1, kty_u, temps)
+        let kargs = qbe_vmap_key_call_args(vka)
+        if bname == "Pion.Map.set" {
+          let vc = pir_coerce_borrowed(pe, pir_emit_expr_borrowed(pe, pir_arg_expr(args[2]), temps), vty_u, temps)
+          let vl = qbe_as_l(g, qval(vc, vty_u))
+          qbe_emit_adopt_if_frozen(g, ov.reg, vl, vty_u, false)
+          qbe_emit(g, "call $pion_vmap_set_" + m + "(l " + ov.reg + kargs + ", " + qbe_abi_ty(vty_u) + " " + vc + ")")
+        } else if bname == "Pion.Map.remove" {
+          pir_emit6(g, "call $pion_vmap_remove_", m, "(l ", ov.reg, kargs, ")")
+        } else {
+          let r = qbe_tmp(g)
+          qbe_emit(g, r + " =" + qbe_abi_ty(vty_u) + " call $pion_vmap_get_" + m + "(l " + ov.reg + kargs + ")")
+          qbe_rc_inc(g, r, vty_u)
+          ret_val = qval(r, ty)
+        }
+      } else {
+        let kv = pir_emit_expr_borrowed(pe, e1, temps)
+        if bname == "Pion.Map.set" {
+          let vv = pir_emit_expr_borrowed(pe, pir_arg_expr(args[2]), temps)
+          let kl = qbe_as_l(g, kv)
+          let vl = qbe_as_l(g, qval(pir_coerce_borrowed(pe, vv, vty_u, temps), vty_u))
+          qbe_emit_adopt_if_frozen(g, ov.reg, vl, vty_u, true)
+          pir_emit7(g, "call $pion_map_set(l ", ov.reg, ", l ", kl, ", l ", vl, ")")
+        } else if bname == "Pion.Map.remove" {
+          qbe_emit5(g, "call $pion_map_remove(l ", ov.reg, ", l ", qbe_as_l(g, kv), ")")
+        } else {
+          let r = qbe_tmp(g)
+          pir_emit6(g, r, " =l call $pion_map_get(l ", ov.reg, ", l ", qbe_as_l(g, kv), ")")
+          qbe_rc_inc(g, r, vty_u)
+          ret_val = qval(qbe_from_l(g, r, vty_u), ty)
+        }
+      }
     }
     pir_drop_temps(pe, temps)
-    return qval("0", TUnit)
-  }
-  if bname == "Pion.Map.remove" {
-    let e1 = pir_arg_expr(args[1])
-    let temps : Array[(String, Ty)] = []
-    let ov = pir_emit_expr_borrowed(pe, e0, temps)
-    let (kty_u, vty_u) = pir_map_kv_tys(g, ov.ty)
-    if qbe_is_vmap_key_ty(g, kty_u) {
-      let m = qbe_ensure_vmap_fns(g, kty_u, vty_u)
-      let vka = pir_emit_vmap_key_args(pe, e1, kty_u, temps)
-      pir_emit6(g, "call $pion_vmap_remove_", m, "(l ", ov.reg, qbe_vmap_key_call_args(vka), ")")
-    } else {
-      let kv = pir_emit_expr_borrowed(pe, e1, temps)
-      let kl = qbe_as_l(g, kv)
-      qbe_emit5(g, "call $pion_map_remove(l ", ov.reg, ", l ", kl, ")")
-    }
-    pir_drop_temps(pe, temps)
-    return qval("0", TUnit)
-  }
-  if bname == "Pion.Map.clear" {
-    let temps : Array[(String, Ty)] = []
-    let ov = pir_emit_expr_borrowed(pe, e0, temps)
-    let (kty_u, vty_u) = pir_map_kv_tys(g, ov.ty)
-    if qbe_is_vmap_key_ty(g, kty_u) {
-      let m = qbe_ensure_vmap_fns(g, kty_u, vty_u)
-      qbe_emit5(g, "call $pion_vmap_clear_", m, "(l ", ov.reg, ")")
-    } else {
-      qbe_emit3(g, "call $pion_map_clear(l ", ov.reg, ")")
-    }
-    pir_drop_temps(pe, temps)
-    return qval("0", TUnit)
-  }
-  if bname == "Pion.Map.index_get" {
-    let e1 = pir_arg_expr(args[1])
-    let temps : Array[(String, Ty)] = []
-    let ov = pir_emit_expr_borrowed(pe, e0, temps)
-    let (kty_u, vty_u) = pir_map_kv_tys(g, ov.ty)
-    if qbe_is_vmap_key_ty(g, kty_u) {
-      let m = qbe_ensure_vmap_fns(g, kty_u, vty_u)
-      let vka = pir_emit_vmap_key_args(pe, e1, kty_u, temps)
-      let r = qbe_tmp(g)
-      qbe_emit(g, r + " =" + qbe_abi_ty(vty_u) + " call $pion_vmap_get_" + m + "(l " + ov.reg + qbe_vmap_key_call_args(vka) + ")")
-      qbe_rc_inc(g, r, vty_u)
-      pir_drop_temps(pe, temps)
-      return qval(r, ty)
-    }
-    let kv = pir_emit_expr_borrowed(pe, e1, temps)
-    let kl = qbe_as_l(g, kv)
-    let r = qbe_tmp(g)
-    pir_emit6(g, r, " =l call $pion_map_get(l ", ov.reg, ", l ", kl, ")")
-    qbe_rc_inc(g, r, vty_u)
-    pir_drop_temps(pe, temps)
-    return qval(qbe_from_l(g, r, vty_u), ty)
+    return ret_val
   }
   if bname == "Pion.String.code_unit_at" || bname == "Pion.String.get" {
     let e1 = pir_arg_expr(args[1])
@@ -4095,38 +4091,7 @@ fn pir_emit_fallible_builtin(pe : PirEmit, bname : String, args : Array[LArg], t
           let vv = pir_emit_expr_borrowed(pe, e1, temps)
           qbe_as_l(g, qval(pir_coerce_borrowed(pe, vv, elem, temps), elem))
         }
-        if in_loop_push {
-          let check_unfrozen = is_rc_elem && !qbe_adopt_val_is_static(g, vl)
-          let (alen, l_slow, l_end) = pir_emit_arr_len_cap_check(g, av.reg, "pir_ap", check_unfrozen)
-          let dpp = qbe_tmp(g)
-          let dp = qbe_tmp(g)
-          let nlen = qbe_tmp(g)
-          qbe_emit4(g, dpp, " =l add ", av.reg, ", 24")
-          qbe_emit3(g, dp, " =l loadl ", dpp)
-          let ep = qbe_emit_arr_ep_ty(g, dp, alen, elem)
-          if qbe_is_u8_array_elem(g, elem) {
-            qbe_store_arr_u8(g, vl, ep)
-          } else if qbe_is_4b_array_elem(g, elem) {
-            qbe_store_arr_4b_l(g, vl, ep)
-          } else {
-            qbe_emit4(g, "storel ", vl, ", ", ep)
-          }
-          qbe_emit4(g, nlen, " =l add ", alen, ", 1")
-          qbe_emit4(g, "storel ", nlen, ", ", av.reg)
-          qbe_emit_term2(g, "jmp ", l_end)
-          qbe_emit_lbl(g, l_slow)
-          if is_rc_elem {
-            qbe_emit5(g, "call $pion_arr_push_owned(l ", av.reg, ", l ", vl, ")")
-          } else {
-            qbe_emit5(g, "call $pion_arr_push(l ", av.reg, ", l ", vl, ")")
-          }
-          qbe_emit_term2(g, "jmp ", l_end)
-          qbe_emit_lbl(g, l_end)
-        } else if is_rc_elem {
-          qbe_emit5(g, "call $pion_arr_push_owned(l ", av.reg, ", l ", vl, ")")
-        } else {
-          qbe_emit5(g, "call $pion_arr_push(l ", av.reg, ", l ", vl, ")")
-        }
+        pir_emit_arr_push_val(g, av.reg, vl, elem, is_rc_elem, in_loop_push)
       }
     }
     pir_drop_temps(pe, temps)
@@ -5730,7 +5695,7 @@ fn pir_preload_imm_scalar_flds(
   if fi == si.field_muts.length() { return }
   let counts : Map[String, Int] = Map([])
   let bar = [false]
-  if !pir_count_imm_flds_blk(stmts, next_i, tail, tmp, counts, bar, [256]) || !bar[0] { return }
+  if !pir_scan_field_uses_blk(stmts, next_i, stmts.length(), tail, tmp, Some(counts), bar, false, [256]) || !bar[0] { return }
   let mut loaded = 0
   while fi < si.field_names.length() && loaded < 4 {
     let f = si.field_names[fi]
@@ -5856,9 +5821,9 @@ fn pir_emit_stmts_seq(
                 if i + 1 < limit {
                   let next_ok = last_u == i + 1 && (pir_slot_call_noesc(pe, stmts[i + 1], tmp, flat_ty) || (match stmts[i + 1] {
                       LSLet(_, _, ce) | LSAssign(_, ce) | LSReturn(ce) =>
-                        pir_collect_field_uses_expr(ce, tmp, None, [])
+                        pir_scan_field_uses_expr(ce, tmp, None, true, [])
                       LSCall(_, _, _, _, _, _, _) | LSIf(_, _, _, _, _) | LSMatch(_, _, _, _, _) =>
-                        pir_collect_field_uses_stmt(stmts[i + 1], tmp, Map([]), [PIR_FIELD_USE_VISIT_BUDGET])
+                        pir_scan_field_uses_blk(stmts, i + 1, i + 2, None, tmp, None, [], true, [PIR_FIELD_USE_VISIT_BUDGET])
                       _ => false
                     }))
                   // Release any slot pin immediately after the adjacent projection.
@@ -5886,7 +5851,7 @@ fn pir_emit_stmts_seq(
                 } else if limit == stmts.length() {
                   match tail {
                     // Block cleanup releases the pin after the tail projection.
-                    Some(te) if pir_collect_field_uses_expr(te, tmp, None, []) &&
+                    Some(te) if pir_scan_field_uses_expr(te, tmp, None, true, []) &&
                       borrow_cert_slot_ptr(pe, stmts, i, limit, tail, tmp, args[0], flat_ty, mention_cache, pir_seq_cache(mut borrow_oi_defs), pir_seq_cache(mut borrow_oi_effs), eph_cleanup) == Approve => {
                       let arr_temps : Array[(String, Ty)] = []
                       pe.flat_elem_ptrs.set(tmp, pir_emit_flat_arr_ep(pe, args, flat_ty, stride, arr_temps))
@@ -5902,13 +5867,13 @@ fn pir_emit_stmts_seq(
               // RC fields are retained unless `ArrElemObj` certifies that no element release
               // or root write reaches their last use (buffer growth only moves slots).
               if !did_flat_peep {
-                let used_fields : Map[String, Bool] = Map([])
+                let used_fields : Map[String, Int] = Map([])
                 let budget : Array[Int] = [PIR_FIELD_USE_VISIT_BUDGET]
                 // Charge only the live range. A dead read still evaluates
                 // its operands and bounds check, but loads no fields.
                 let in_tail = last_u == stmts.length()
                 let end_idx = if in_tail { last_u } else { last_u + 1 }
-                if last_u < 0 || pir_collect_field_uses_block(stmts, i + 1, end_idx, if in_tail { tail } else { None }, tmp, used_fields, budget) {
+                if last_u < 0 || pir_scan_field_uses_blk(stmts, i + 1, end_idx, if in_tail { tail } else { None }, tmp, Some(used_fields), [], true, budget) {
                   let fnames = qbe_flat_elem_names(g, flat_ty)
                   let mut has_rc = false
                   let mut fi = 0
@@ -5954,6 +5919,7 @@ fn pir_emit_stmts_seq(
               if pir_needs_rc(g, flat_ty) {
                 match args[0] {
                   AVal(ae) => {
+                    let mut cert_ety : Option[Ty] = None
                     let (anchor, has_mut_field, mut_root, single_only, mut_field) = pir_arr_borrow_anchor(pe, ae)
                     if anchor.length() > 0 {
                       let (base_kind, ety) = match l_expr_ty(ae) {
@@ -5971,35 +5937,29 @@ fn pir_emit_stmts_seq(
                           let bst = match borrow_st { Some(s) => s; None => { let s : Array[Int] = [0, 96, 0]; borrow_st = Some(s); s } }
                           bst[0] = 0; bst[1] = 96; bst[2] = 0
                           if pir_arr_borrow_scan_stmts(g, pe.lg, stmts, i + 1, scan_end, scan_tail, tmp, mut_root, akind, ety, mut_field, bvis, bst) {
-                            if borrow_cert_pin_and_verify(pe, stmts, i, limit, tail, tmp, ae, ArrElemObj(0), Some(ety), mention_cache, pir_seq_cache(mut borrow_oi_defs), pir_seq_cache(mut borrow_oi_effs), eph_cleanup) == Approve {
-                              pir_emit_borrowed_arr_get(pe, tmp, flat_ty, args)
-                              pir_preload_imm_scalar_flds(pe, tmp, flat_ty, stmts, i + 1, tail, flat_cleanup)
-                              eph_cleanup.push(tmp)
-                              did_flat_peep = true
-                              i = i + 1
-                            }
+                            cert_ety = Some(ety)
                           }
                         }
                       }
                     }
-                    if !did_flat_peep && borrow_oi_enabled() {
-                      let ety2 = match l_expr_ty(ae) {
-                        TArray(e) | TFixedArray(e) | TImmArray(e) => Some(e)
-                        _ => None
-                      }
-                      match ety2 {
-                        Some(ety) if !qbe_needs_untyped_val_norm(g, ety, flat_ty) =>
+                    if (cert_ety is None) && borrow_oi_enabled() {
+                      match l_expr_ty(ae) {
+                        TArray(ety) | TFixedArray(ety) | TImmArray(ety) if !qbe_needs_untyped_val_norm(g, ety, flat_ty) =>
                           if borrow_oi_ptr_region(pe, stmts, i, limit, tail, tmp, ae, ety, mention_cache, pir_seq_cache(mut borrow_oi_defs), pir_seq_cache(mut borrow_oi_effs)) > i {
-                            if borrow_cert_pin_and_verify(pe, stmts, i, limit, tail, tmp, ae, ArrElemObj(0), Some(ety), mention_cache, pir_seq_cache(mut borrow_oi_defs), pir_seq_cache(mut borrow_oi_effs), eph_cleanup) == Approve {
-                              pir_emit_borrowed_arr_get(pe, tmp, flat_ty, args)
-                              pir_preload_imm_scalar_flds(pe, tmp, flat_ty, stmts, i + 1, tail, flat_cleanup)
-                              eph_cleanup.push(tmp)
-                              did_flat_peep = true
-                              i = i + 1
-                            }
+                            cert_ety = Some(ety)
                           }
                         _ => ()
                       }
+                    }
+                    match cert_ety {
+                      Some(ety) if borrow_cert_pin_and_verify(pe, stmts, i, limit, tail, tmp, ae, ArrElemObj(0), Some(ety), mention_cache, pir_seq_cache(mut borrow_oi_defs), pir_seq_cache(mut borrow_oi_effs), eph_cleanup) == Approve => {
+                        pir_emit_borrowed_arr_get(pe, tmp, flat_ty, args)
+                        pir_preload_imm_scalar_flds(pe, tmp, flat_ty, stmts, i + 1, tail, flat_cleanup)
+                        eph_cleanup.push(tmp)
+                        did_flat_peep = true
+                        i = i + 1
+                      }
+                      _ => ()
                     }
                   }
                   _ => ()
@@ -7720,18 +7680,10 @@ fn pir_emit_cond_word(pe : PirEmit, cond : LExpr) -> String {
 fn pir_emit_cond_branch(pe : PirEmit, cond : LExpr, t_lbl : String, f_lbl : String) -> Unit {
   let g = pe.g
   match cond {
-    LBin("&&", l, r, _) => {
-      let l_rhs = qbe_lbl(g, "and_r")
-      pir_emit_cond_branch(pe, l, l_rhs, f_lbl)
-      qbe_emit_lbl(g, l_rhs)
-      let tl_mark = g.tl_regs.length() // the right side dominates neither target
-      pir_emit_cond_branch(pe, r, t_lbl, f_lbl)
-      pir_tl_trunc(g, tl_mark)
-      pir_clear_oob_cache(pe)
-    }
-    LBin("||", l, r, _) => {
-      let l_rhs = qbe_lbl(g, "or_r")
-      pir_emit_cond_branch(pe, l, t_lbl, l_rhs)
+    LBin(op, l, r, _) if op == "&&" || op == "||" => {
+      let l_rhs = qbe_lbl(g, if op == "&&" { "and_r" } else { "or_r" })
+      if op == "&&" { pir_emit_cond_branch(pe, l, l_rhs, f_lbl) }
+      else { pir_emit_cond_branch(pe, l, t_lbl, l_rhs) }
       qbe_emit_lbl(g, l_rhs)
       let tl_mark = g.tl_regs.length() // the right side dominates neither target
       pir_emit_cond_branch(pe, r, t_lbl, f_lbl)
