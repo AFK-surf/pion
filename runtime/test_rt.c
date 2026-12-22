@@ -6283,6 +6283,129 @@ static int u8_str_is(void *s, const char *want) {
     return eq;
 }
 
+#ifdef __APPLE__
+typedef struct {
+    const char *src_path;
+    const char *other_path;
+    atomic_int stop;
+} PionEmbedHardlinkRaceArg;
+
+static void *pion_test_embed_open_loop(void *vp) {
+    PionEmbedHardlinkRaceArg *arg = (PionEmbedHardlinkRaceArg *)vp;
+    while (!atomic_load_explicit(&arg->stop, memory_order_relaxed)) {
+        int fd = open(arg->other_path, O_RDONLY | O_CLOEXEC);
+        if (fd >= 0) close(fd);
+    }
+    return NULL;
+}
+
+static void *pion_test_embed_link_unlink_loop(void *vp) {
+    PionEmbedHardlinkRaceArg *arg = (PionEmbedHardlinkRaceArg *)vp;
+    while (!atomic_load_explicit(&arg->stop, memory_order_relaxed)) {
+        if (link(arg->src_path, arg->other_path) == 0) {
+            int fd = open(arg->other_path, O_RDONLY | O_CLOEXEC);
+            if (fd >= 0) close(fd);
+            (void)unlink(arg->other_path);
+        }
+    }
+    return NULL;
+}
+
+/* Concurrent hardlink regression: XNU's vnode path cache can drift to
+ * sibling aliases under concurrent open or link/unlink. */
+static void test_embed_read_hardlink_race_apple(const char *croot) {
+    char hl_pkg_a[700], hl_pkg_other[700];
+    char hl_a[768], hl_other[768], hl_a2[768], hl_other2[768];
+    assert(snprintf(hl_pkg_a, sizeof(hl_pkg_a), "%s/hl_a", croot) > 0);
+    assert(snprintf(hl_pkg_other, sizeof(hl_pkg_other), "%s/hl_other", croot) > 0);
+    assert(snprintf(hl_a, sizeof(hl_a), "%s/hl.txt", hl_pkg_a) > 0);
+    assert(snprintf(hl_other, sizeof(hl_other), "%s/hl.txt", hl_pkg_other) > 0);
+    assert(snprintf(hl_a2, sizeof(hl_a2), "%s/hl2.txt", hl_pkg_a) > 0);
+    assert(snprintf(hl_other2, sizeof(hl_other2), "%s/hl2.tmp", hl_pkg_other) > 0);
+    assert(mkdir(hl_pkg_a, 0700) == 0);
+    assert(mkdir(hl_pkg_other, 0700) == 0);
+
+    /* Sub-case A: concurrent reads of sibling hardlink in pkg_other. */
+    static const char hl_pay_a[] = "hardlink-a";
+    const int64_t hl_len_a = (int64_t)(sizeof(hl_pay_a) - 1u);
+    FILE *f = fopen(hl_other, "wb");
+    assert(f);
+    assert(fwrite(hl_pay_a, 1, (size_t)hl_len_a, f) == (size_t)hl_len_a);
+    fclose(f);
+    assert(link(hl_other, hl_a) == 0);
+
+    PionEmbedHardlinkRaceArg arg_a;
+    arg_a.src_path = hl_a;
+    arg_a.other_path = hl_other;
+    atomic_init(&arg_a.stop, 0);
+    pthread_t thr_a;
+    assert(pthread_create(&thr_a, NULL, pion_test_embed_open_loop, &arg_a) == 0);
+    for (int iter = 0; iter < 2000; iter++) {
+        void *bh = pion_cli_embed_read_with_fp(hl_a, hl_pkg_a, 64, 0);
+        assert(bh);
+        int64_t hn = -9, hml = -9;
+        memcpy(&hn, bh, sizeof(hn));
+        memcpy(&hml, (char *)bh + sizeof(int64_t), sizeof(hml));
+        assert(hn == hl_len_a);
+        assert(memcmp((char *)bh + 2 * sizeof(int64_t), hl_pay_a, (size_t)hl_len_a) == 0);
+        assert(hml > 0);
+        char *hmeta = (char *)malloc((size_t)hml + 1u);
+        assert(hmeta);
+        memcpy(hmeta, (char *)bh + 2 * sizeof(int64_t) + hn, (size_t)hml);
+        hmeta[hml] = '\0';
+        char *hnl = strchr(hmeta, '\n');
+        assert(hnl && hmeta[0] == 's' && hmeta[1] == ':' && strcmp(hnl + 1, hl_a) == 0);
+        free(hmeta);
+        free(bh);
+    }
+    atomic_store_explicit(&arg_a.stop, 1, memory_order_relaxed);
+    assert(pthread_join(thr_a, NULL) == 0);
+
+    /* Sub-case B: concurrent link -> open -> unlink of sibling alias. */
+    static const char hl_pay_b[] = "hardlink-b";
+    const int64_t hl_len_b = (int64_t)(sizeof(hl_pay_b) - 1u);
+    f = fopen(hl_a2, "wb");
+    assert(f);
+    assert(fwrite(hl_pay_b, 1, (size_t)hl_len_b, f) == (size_t)hl_len_b);
+    fclose(f);
+
+    PionEmbedHardlinkRaceArg arg_b;
+    arg_b.src_path = hl_a2;
+    arg_b.other_path = hl_other2;
+    atomic_init(&arg_b.stop, 0);
+    pthread_t thr_b;
+    assert(pthread_create(&thr_b, NULL, pion_test_embed_link_unlink_loop, &arg_b) == 0);
+    for (int iter = 0; iter < 2000; iter++) {
+        void *bh = pion_cli_embed_read_with_fp(hl_a2, hl_pkg_a, 64, 0);
+        assert(bh);
+        int64_t hn = -9, hml = -9;
+        memcpy(&hn, bh, sizeof(hn));
+        memcpy(&hml, (char *)bh + sizeof(int64_t), sizeof(hml));
+        assert(hn == hl_len_b);
+        assert(memcmp((char *)bh + 2 * sizeof(int64_t), hl_pay_b, (size_t)hl_len_b) == 0);
+        if (hml > 0) {
+            char *hmeta = (char *)malloc((size_t)hml + 1u);
+            assert(hmeta);
+            memcpy(hmeta, (char *)bh + 2 * sizeof(int64_t) + hn, (size_t)hml);
+            hmeta[hml] = '\0';
+            char *hnl = strchr(hmeta, '\n');
+            assert(hnl && hmeta[0] == 's' && hmeta[1] == ':' && strcmp(hnl + 1, hl_a2) == 0);
+            free(hmeta);
+        }
+        free(bh);
+    }
+    atomic_store_explicit(&arg_b.stop, 1, memory_order_relaxed);
+    assert(pthread_join(thr_b, NULL) == 0);
+
+    (void)unlink(hl_other2);
+    assert(remove(hl_a2) == 0);
+    assert(remove(hl_a) == 0);
+    assert(remove(hl_other) == 0);
+    assert(rmdir(hl_pkg_a) == 0);
+    assert(rmdir(hl_pkg_other) == 0);
+}
+#endif
+
 /* pion_fs_lstat_kind: 0 missing, 1 file, 2 dir, 3 symlink, -1 query error
  * (never "missing"): NULL/empty paths, and on POSIX a path below a 0000
  * directory (EACCES; as root, checked in a child running as nobody). */
@@ -6502,6 +6625,9 @@ static void test_fs_lstat_kind(void) {
 #endif
             assert(remove(emb_fp_file) == 0);
         }
+#ifdef __APPLE__
+        test_embed_read_hardlink_race_apple(croot);
+#endif
         free(sib);
         free(miss);
         free(croot);
