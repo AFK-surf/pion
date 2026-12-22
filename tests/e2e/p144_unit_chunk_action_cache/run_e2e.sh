@@ -733,9 +733,8 @@ if grep -q ' MISS ' "$TMP_DIR/ws_warm.trace"; then
   cat "$TMP_DIR/ws_warm.trace" >&2
   fail "ws warm rebuild had unexpected CAS MISS"
 fi
-# Capture big_a's normal-build manifest before 6c (`--emit-staticlib` uses its
-# own scalar-fallback `compiler_fp` without `|extsimd` and writes a separate
-# `.objs` manifest in the shared CAS).
+# Capture big_a's normal-build manifest before 6c (SIMD-free packages share
+# `K0` across linked builds and `--emit-staticlib`).
 PREV_BIG_A_MAN="$(python3 - "$WS_CAS4/obj" "$TMP_DIR" "$DOLLAR_LOCAL_SYM" <<'PY'
 import os, sys
 sys.path.insert(0, sys.argv[2])

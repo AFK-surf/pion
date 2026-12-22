@@ -492,7 +492,7 @@ test "ws_dag prewarm acknowledges a missing file and a transitive stub before EO
   c_cli_fd_close(wr)
   let rc = drv_ws_fork_worker_loop(3, w, 0L, tasks >> 32, ew, dir, nodes, [0, 1], [[], [0]], [[], ["a"]],
     paths, texts, hits, loaded, dir, dir, "", "", true, [true, false], false, false, false, "", "", false,
-    "", 0, false, false, "", false, false, false, 1, 2)
+    "", 0, false, false, "", false, false, false, 1, 2, "", false)
   drv_ws_close_fd_list([tasks >> 32, ew])
   let first = c_cli_pipe_get(er)
   let second = c_cli_pipe_get(er)
@@ -601,7 +601,7 @@ test "ws_dag worker acknowledges duplicate and invalid preparses and compiles bo
     c_cli_fd_close(wr)
     let rc = drv_ws_fork_worker_loop(3, w, 0L, tasks >> 32, ew, dir, nodes, [1, 0], [[], []], [[], []],
       ["", ""], [None, None], [false, false], [None, None], root, dir, "", "", false, [false, false],
-      true, false, true, "wasm32", "", true, "", 0, false, false, "", false, false, false, 1, 2)
+      true, false, true, "wasm32", "", true, "", 0, false, false, "", false, false, false, 1, 2, "", false)
     drv_ws_close_fd_list([tasks >> 32, ew])
     for ti in requests {
       if c_cli_pipe_get(er) != WS_FORK_PREWARM_DONE_TAG + 3 { panic("missing ack for " + ti.to_string()) }
@@ -620,4 +620,71 @@ test "ws_dag worker acknowledges duplicate and invalid preparses and compiles bo
     if file == "/fork_res_1.txt" && !drv_starts_with(expected, "DIAG\n") { panic(expected) }
   }
   drv_rm_rf(w, root)
+}
+
+///|
+test "ws_dag read_slice parses SIMD flag fail-closed" {
+  let ck = sha256_hex("slice-chunk-0")
+  let tail = "\nCHUNK_SPLIT\t1\t0\nCHUNK_KEYS\t" + ck + "\n"
+  let m = [0L]
+  match drv_ws_read_slice("OK\t7\nSIMD\t0" + tail, "/tmp/stage/", "/tmp/cas", m) {
+    Ok((st, used)) => {
+      if used || m[0] != 7L || st.keys.length() != 1 || st.keys[0] != ck {
+        panic("SIMD\\t0 parsed wrong slice payload")
+      }
+    }
+    Err(e) => panic("expected Ok for SIMD\\t0: " + e)
+  }
+  match drv_ws_read_slice("OK\t9\nSIMD\t1" + tail, "/tmp/stage/", "/tmp/cas", m) {
+    Ok((st, used)) => {
+      if !used || m[0] != 9L || st.keys.length() != 1 || st.keys[0] != ck {
+        panic("SIMD\\t1 parsed wrong slice payload")
+      }
+    }
+    Err(e) => panic("expected Ok for SIMD\\t1: " + e)
+  }
+  for bad in [
+    "OK\t1" + tail,
+    "OK\t1\nSIMD\t2" + tail,
+    "OK\t1\nSIMD\ttrue" + tail,
+    "OK\t1\nCHUNK_SPLIT\t1\t0\nCHUNK_KEYS\t" + ck + "\n",
+  ] {
+    if drv_ws_read_slice(bad, "/tmp/stage/", "/tmp/cas", m) is Ok(_) {
+      panic("invalid slice result must fail closed: " + bad)
+    }
+  }
+}
+
+///|
+test "ws_load extsimd key and fp helpers preserve portability and separate modes" {
+  let sem_fp = cas_portable_tag() + sha256_hex("sem")
+  let host_fp = sha256_hex("host")
+  let base = cas_portable_tag() + sha256_hex("base")
+  let k_scalar = drv_extsimd_key(sem_fp, base, false)
+  let k_ext = drv_extsimd_key(sem_fp, base, true)
+  if k_scalar == k_ext || k_scalar == base || k_ext == base {
+    panic("extsimd keys must be distinct from each other and base")
+  }
+  if k_scalar != drv_extsimd_key(sem_fp, base, false) || k_ext != drv_extsimd_key(sem_fp, base, true) {
+    panic("extsimd keys must be deterministic")
+  }
+  if !drv_starts_with(k_scalar, cas_portable_tag()) || !drv_starts_with(k_ext, cas_portable_tag()) {
+    panic("semantic fp must keep portable tag on extsimd keys")
+  }
+  if drv_starts_with(drv_extsimd_key(host_fp, "hbase", true), cas_portable_tag()) {
+    panic("non-semantic fp must not gain portable tag")
+  }
+  if drv_starts_with(drv_extsimd_key(cas_portable_tag() + "abc123", base, true), cas_portable_tag()) {
+    panic("malformed p-prefixed fp must not gain portable tag")
+  }
+  if drv_fp_with_extsimd(sem_fp, false) != sem_fp {
+    panic("use_ext_simd=false must keep fp unchanged")
+  }
+  let fp_ext = drv_fp_with_extsimd(sem_fp, true)
+  if fp_ext == sem_fp || fp_ext != drv_fp_with_extsimd(sem_fp, true) || !drv_starts_with(fp_ext, cas_portable_tag()) {
+    panic("invalid fp_with_extsimd for semantic fp")
+  }
+  if drv_starts_with(drv_fp_with_extsimd(host_fp, true), cas_portable_tag()) {
+    panic("fp_with_extsimd must not add portable tag to host fp")
+  }
 }
