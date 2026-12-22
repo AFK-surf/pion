@@ -72,6 +72,7 @@ struct PirEmit {
   mut is_sret : Bool
   mut is_clo_ret : Bool
   mut noescape_local_clos : Map[String, Int64]
+  mut local_clo_fn_syms : Map[String, String]
   mut noescape_local_aggs : Map[String, Bool]
   mut mut_vars : Map[String, Bool]
   mut borrowed_mut_vars : Map[String, Bool]
@@ -6393,9 +6394,17 @@ fn pir_emit_stmt(pe : PirEmit, s : LStmt, stack_enum_obj~ : String = "", defer_r
         }
       } else {
         match e {
-          LClosure(ps, rt, caps, body, sp, fty) if is_immut && (pe.noescape_local_clos.get(name).unwrap_or(0L) & PIR_CLO_SELF_NOESC) != 0L => {
-            let cv = pir_emit_closure_val(pe, ps, rt, caps, body, sp, fty, true)
-            pir_bind_var(pe, name, ty, cv.reg)
+          LClosure(ps, rt, caps, body, sp, fty) if is_immut && !g.boxed_mut_vars.contains(name) => {
+            let is_noesc = (pe.noescape_local_clos.get(name).unwrap_or(0L) & PIR_CLO_SELF_NOESC) != 0L
+            let (cv, fn_sym) = pir_emit_closure_val_sym(pe, ps, rt, caps, body, sp, fty, is_noesc)
+            let reg = if is_noesc { cv.reg } else { qbe_coerce_val(g, cv, ty) }
+            pir_bind_var(pe, name, ty, reg)
+            if !is_noesc {
+              pir_register_rc_local(pe, name, ty, reg)
+            }
+            if reg == cv.reg && fn_sym.length() > 0 && pe.local_clo_fn_syms.contains(name) {
+              pe.local_clo_fn_syms.set(name, fn_sym)
+            }
           }
           _ if is_immut && pe.noescape_local_aggs.contains(name) && pir_is_stack_strbuf_expr(g, e) && pe.rc_scopes.length() > 0 && !qbe_needs_untyped_val_norm(g, let_et, ty) => {
             pir_bind_var(pe, name, ty, pir_emit_stack_strbuf_val(pe, e))
