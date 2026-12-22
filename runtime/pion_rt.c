@@ -62,6 +62,7 @@
 #include <time.h>
 #include <unistd.h>
 #if defined(__APPLE__)
+#include <CommonCrypto/CommonDigest.h>
 #include <sys/event.h>
 #elif defined(__linux__)
 #include <sys/epoll.h>
@@ -82,27 +83,26 @@ extern char **environ;
 
 #if defined(__clang__)
 #define PION_MINSIZE __attribute__((minsize))
+#define PION_MINSIZE_OS
 #define PION_HOT
 /* C never unwinds: drop per-function unwind entries (Darwin arm64 emits 32 B of
  * __compact_unwind per function even with -fno-asynchronous-unwind-tables, ~8 KB
  * here). Backtraces (lldb, ASan/TSan) walk frame pointers, which arm64 always keeps. */
 #pragma clang attribute push (__attribute__((nouwtable)), apply_to = hasType(functionType))
 #else
+/* GCC >= 12 x86_64 matches Clang minsize with optimize("Oz"); arm64 keeps Os. */
+#if defined(__GNUC__) && __GNUC__ >= 12 && defined(__x86_64__)
+#define PION_MINSIZE __attribute__((optimize("Oz")))
+#else
 #define PION_MINSIZE __attribute__((optimize("Os")))
+#endif
+/* Keep hot formatting at -Os (not -Oz on Clang/GCC x64 or -O2 on GCC). */
+#define PION_MINSIZE_OS __attribute__((optimize("Os")))
 #if defined(__OPTIMIZE_SIZE__)
 #define PION_HOT __attribute__((optimize("O2")))
 #else
 #define PION_HOT
 #endif
-#endif
-
-/* Compile at -Os on every toolchain: on Clang (-Os file default), omit minsize (-Oz)
- * so hot formatting paths avoid -Oz outlining/spills; on GCC (-O2 on x86_64, -Os on arm64),
- * keep optimize("Os") so -O2 does not bloat the formatter body past the size budget. */
-#if defined(__clang__)
-#define PION_MINSIZE_OS
-#else
-#define PION_MINSIZE_OS PION_MINSIZE
 #endif
 
 #if defined(__clang__)
@@ -8066,7 +8066,33 @@ PION_IO_FN void *pion_world_exec_capture_bytes(void *w_ptr, void *argv_arr, int3
     return pion_exec_impl(argv_arr, 2, exit_code_out);
 }
 
-/* Pure C SHA-256 (FIPS 180-4) */
+/* Pure C SHA-256 (FIPS 180-4); Apple platforms use CommonCrypto in libSystem. */
+#ifdef __APPLE__
+PION_MINSIZE void *pion_sha256_hex(void *s_ptr) {
+    PionString *s = (PionString *)s_ptr;
+    const uint8_t *data = s ? (const uint8_t *)s->data : NULL;
+    size_t rem = (s && s->len > 0) ? (size_t)s->len : 0u;
+    CC_SHA256_CTX ctx;
+    CC_SHA256_Init(&ctx);
+    while (rem > 0u) {
+        size_t chunk = rem > 0x40000000u ? 0x40000000u : rem;
+        CC_SHA256_Update(&ctx, data, (CC_LONG)chunk);
+        data += chunk;
+        rem -= chunk;
+    }
+    uint8_t digest[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256_Final(digest, &ctx);
+
+    PionString *out = pion_str_alloc_checked(64);
+    for (int i = 0; i < CC_SHA256_DIGEST_LENGTH; i++) {
+        uint8_t b = digest[i];
+        uint32_t hi = (uint32_t)(b >> 4), lo = (uint32_t)(b & 0xFu);
+        out->data[i * 2] = (char)(hi < 10u ? '0' + hi : 'a' - 10u + hi);
+        out->data[i * 2 + 1] = (char)(lo < 10u ? '0' + lo : 'a' - 10u + lo);
+    }
+    return out;
+}
+#else
 static const uint32_t sha256_k[64] = {
     0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
     0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u, 0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
@@ -8150,6 +8176,7 @@ PION_MINSIZE void *pion_sha256_hex(void *s_ptr) {
     }
     return out;
 }
+#endif
 
 /* ============================================================================
  * 8. FFI Raw Pointers & CStr Helpers
