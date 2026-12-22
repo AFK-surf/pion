@@ -290,6 +290,7 @@ fn pir_block_cost(blk : LBlock) -> Int {
 /// so continuation code (`rest`) can never be dropped.
 fn pir_elim_early_returns_from(
   stmts : Array[LStmt], idx : Int, tail : Option[LExpr], ret_ty : Ty, next_id : Array[Int],
+  used : Map[String, Bool],
 ) -> Option[LBlock] {
   let out : Array[LStmt] = []
   let mut i = idx
@@ -307,12 +308,12 @@ fn pir_elim_early_returns_from(
         if dest.length() != 0 { return None }
         if (tb_has && !pir_block_any_stmt(tb, PIR_BLK_ALWAYS_RETURNS, "")) ||
           (eb_has && !pir_block_any_stmt(eb, PIR_BLK_ALWAYS_RETURNS, "")) { return None }
-        let rest = match pir_elim_early_returns_from(stmts, i + 1, tail, ret_ty, next_id) {
+        let rest = match pir_elim_early_returns_from(stmts, i + 1, tail, ret_ty, next_id, used) {
           Some(rb) => rb
           None => return None
         }
         let tb2 = if tb_has {
-          match pir_elim_early_returns_from(tb.stmts, 0, tb.tail, ret_ty, next_id) {
+          match pir_elim_early_returns_from(tb.stmts, 0, tb.tail, ret_ty, next_id, used) {
             Some(b) => b
             None => return None
           }
@@ -320,7 +321,7 @@ fn pir_elim_early_returns_from(
           l_concat_block(tb.stmts, rest)
         }
         let eb2 = if eb_has {
-          match pir_elim_early_returns_from(eb.stmts, 0, eb.tail, ret_ty, next_id) {
+          match pir_elim_early_returns_from(eb.stmts, 0, eb.tail, ret_ty, next_id, used) {
             Some(b) => b
             None => return None
           }
@@ -329,9 +330,14 @@ fn pir_elim_early_returns_from(
         } else {
           l_concat_block(eb.stmts, rest)
         }
-        let rid = next_id[0]
+        let mut rid = next_id[0]
+        let mut rname = "__iret_" + rid.to_string()
+        while used.contains(rname) {
+          rid = rid + 1
+          rname = "__iret_" + rid.to_string()
+        }
         next_id[0] = rid + 1
-        let rname = "__iret_" + rid.to_string()
+        used.set(rname, true)
         let _ = ity
         out.push(LSIf(c, tb2, eb2, rname, ret_ty))
         return Some(LBlock::{ stmts: out, tail: Some(LVar(rname, ret_ty)) })
@@ -443,7 +449,7 @@ fn pir_rename_block(blk : LBlock, pfx : String, subst : Map[String, String]) -> 
         for nm in ns { rns.push(pfx + nm) }
         LSLetTuple(rns, ts, pir_rename_expr(e, pfx, subst))
       }
-      LSAssign(n, e) => LSAssign(pfx + n, pir_rename_expr(e, pfx, subst))
+      LSAssign(n, e) => LSAssign(pir_rename_name(n, pfx, subst), pir_rename_expr(e, pfx, subst))
       LSSetField(n, rty, path, stys, e) =>
         LSSetField(pir_rename_name(n, pfx, subst), rty, path, stys, pir_rename_expr(e, pfx, subst))
       LSCall(dest, ty, callee, args, mut_outs, is_assign, sp) => {
@@ -455,7 +461,7 @@ fn pir_rename_block(blk : LBlock, pfx : String, subst : Map[String, String]) -> 
           }
         }
         let routs : Array[String] = []
-        for mo in mut_outs { routs.push(pfx + mo) }
+        for mo in mut_outs { routs.push(pir_rename_name(mo, pfx, subst)) }
         let rcallee = match callee {
           CClosure(ce) => CClosure(pir_rename_expr(ce, pfx, subst))
           other => other
@@ -980,7 +986,7 @@ fn pir_get_inline_cand_in(
         (starts_with_str(key, "implfn:") && !impl_inline_result_ok(cfd)) ||
         (!is_gen && cfd.type_params.length() != 0) ||
         cfd.type_bounds.length() != 0 ||
-        params_have_mut(cfd.params) ||
+        (params_have_mut(cfd.params) && (!ctx.g.release || is_xpkg)) ||
         (!is_xpkg && is_gen && (cfd.body.length() == 0 || tc_is_stub_panic_body(cfd.body))) ||
         !xpkg_ok ||
         !tc_pir_checked_fn_contains(ctc, cfd.span)
@@ -1003,7 +1009,12 @@ fn pir_get_inline_cand_in(
               lg_fn_binds_strong(ctx.lg, clfn) {
               None
             } else {
-              match pir_elim_early_returns_from(clfn.body.stmts, 0, clfn.body.tail, clfn.ret_ty, [0]) {
+              let er_used : Map[String, Bool] = Map([])
+              if pir_block_any_stmt(clfn.body, PIR_BLK_HAS_RETURN, "") {
+                for p in clfn.params { er_used.set(p.name, true) }
+                pir_collect_all_names_block(clfn.body, er_used)
+              }
+              match pir_elim_early_returns_from(clfn.body.stmts, 0, clfn.body.tail, clfn.ret_ty, [0], er_used) {
                 Some(norm_body0) => if cfd.is_verify && !ctx.g.in_verify && pir_block_scan_flag(ctx.g, ctx.lg, norm_body0, true) {
                   None
                 } else {
@@ -1021,10 +1032,15 @@ fn pir_get_inline_cand_in(
                     }
                     let nmv : Map[String, Bool] = Map([])
                     let niw : Map[String, Int] = Map([])
-                    pir_collect_mut_vars_block(norm_body0, nmv, niw, Map([]))
+                    let ncc : Map[String, Bool] = Map([])
+                    pir_collect_mut_vars_block(norm_body0, nmv, niw, ncc)
+                    for p in clfn.params { if p.is_mut { nmv.set(p.name, true) } }
+                    let saved_nbm = ctx.g.boxed_mut_vars
+                    ctx.g.boxed_mut_vars = pir_merge_clo_caps(saved_nbm, ncc)
                     norm_active.set(key, true)
                     let opt_nb = pir_opt_inline_block_in(norm_ctx, norm_body0, nmv, 0, norm_active)
                     norm_active.remove(key)
+                    ctx.g.boxed_mut_vars = saved_nbm
                     if pir_block_cost(opt_nb) <= 24 { opt_nb } else { norm_body0 }
                   } else { norm_body0 }
                   let cost = pir_block_cost(norm_body)
@@ -1171,14 +1187,14 @@ fn pir_opt_inline_block_in(
       }
       LSCall(dest, ty, CItem(key, targs, dicts), args, mut_outs, is_assign, _) => {
         let mut did_inline = false
+        let in_norm = norm_active.length() > 0
         if dicts.length() == 0 &&
-          mut_outs.length() == 0 &&
+          (mut_outs.length() == 0 || ctx.g.release) &&
           key != ctx.self_fn_key &&
           !str_arr_contains(ctx.stack, key) &&
-          (targs.length() == 0 || (ctx.g.release && norm_active.length() == 0)) {
+          (targs.length() == 0 || (ctx.g.release && !in_norm)) {
           match pir_get_inline_cand_in(ctx, key, targs, norm_active) {
             Some(cand) => {
-              let in_norm = norm_active.length() > 0
               let should_inl = if in_norm {
                 !cand.is_xpkg && !cand.has_call && cand.cost <= 14 && ctx.budget_used + cand.cost <= 24
               } else {
@@ -1190,6 +1206,30 @@ fn pir_opt_inline_block_in(
                 hof_ok || pir_should_inline_cand(ctx, cand, loop_depth)
               }
               if cand.lfn.params.length() == args.length() && should_inl {
+                let mut mut_ok = true
+                let mut mi = 0
+                let mut pi0 = 0
+                while mut_ok && pi0 < cand.lfn.params.length() {
+                  let p = cand.lfn.params[pi0]
+                  match args[pi0] {
+                    AMut(LVar(aname, aty)) => {
+                      mut_ok = p.is_mut && mi < mut_outs.length() && aname.length() > 0 &&
+                        aname == mut_outs[mi] && cur_mut_vars.contains(aname) &&
+                        !ctx.g.boxed_mut_vars.contains(aname) && !ctx.g.pir_pre_clo_caps.contains(aname) &&
+                        !ty_has_unresolved(aty) && ty_compat_eq(p.ty, aty)
+                      let mut mj = 0
+                      while mut_ok && mj < mi {
+                        if mut_outs[mj] == aname { mut_ok = false }
+                        mj = mj + 1
+                      }
+                      mi = mi + 1
+                    }
+                    AMut(_) => mut_ok = false
+                    AVal(_) => if p.is_mut { mut_ok = false }
+                  }
+                  pi0 = pi0 + 1
+                }
+                if mut_ok && mi == mut_outs.length() {
                 let zero_growth_leaf = !in_norm && !cand.has_call &&
                   (cand.cost <= 4 || (loop_depth > 0 && ctx.g.release && !ctx.g.target_wasm && cand.cost <= 8))
                 if !zero_growth_leaf {
@@ -1210,10 +1250,15 @@ fn pir_opt_inline_block_in(
                   pir_collect_all_names_block(cand.body, ctx.used_names)
                   let cand_mut_vars : Map[String, Bool] = Map([])
                   let cand_if_writes : Map[String, Int] = Map([])
-                  pir_collect_mut_vars_block(cand.body, cand_mut_vars, cand_if_writes, Map([]))
+                  let cand_clo_caps : Map[String, Bool] = Map([])
+                  pir_collect_mut_vars_block(cand.body, cand_mut_vars, cand_if_writes, cand_clo_caps)
+                  for p in cand.lfn.params { if p.is_mut { cand_mut_vars.set(p.name, true) } }
+                  let saved_bm = ctx.g.boxed_mut_vars
+                  ctx.g.boxed_mut_vars = pir_merge_clo_caps(saved_bm, cand_clo_caps)
                   ctx.stack.push(key)
                   let sub = pir_opt_inline_block_in(ctx, cand.body, cand_mut_vars, loop_depth, norm_active)
                   let _ = ctx.stack.pop()
+                  ctx.g.boxed_mut_vars = saved_bm
                   sub
                 }
                 // Bind arguments: substitute immutable caller `LVar` directly
@@ -1241,11 +1286,16 @@ fn pir_opt_inline_block_in(
                             subst_targets.set(aname, true)
                             substituted = true
                           }
-                        LClosure(_, _, _, _, _, _) =>
-                          if pir_clo_subst_eligible(ctx.lg, body_opt, p.name, ae) {
+                        LClosure(_, _, caps, _, _, _) => {
+                          let mut cap_safe = true
+                          for cap in caps {
+                            if str_arr_contains(mut_outs, cap.0) { cap_safe = false; break }
+                          }
+                          if cap_safe && pir_clo_subst_eligible(ctx.lg, body_opt, p.name, ae) {
                             clo_param_idxs.push(pi)
                             substituted = true
                           }
+                        }
                         LFnRef(fk, _, _) =>
                           if pir_fn_ref_is_nongeneric(ctx.g, ctx.lg, fk) && pir_clo_subst_eligible(ctx.lg, body_opt, p.name, ae) {
                             clo_param_idxs.push(pi)
@@ -1256,6 +1306,10 @@ fn pir_opt_inline_block_in(
                       if !substituted {
                         let_param_idxs.push(pi)
                       }
+                    }
+                    AMut(LVar(aname, _)) => {
+                      subst.set(p.name, aname)
+                      subst_targets.set(aname, true)
                     }
                     AMut(_) => ()
                   }
@@ -1311,8 +1365,14 @@ fn pir_opt_inline_block_in(
                 } else {
                   ren0
                 }
-                pir_push_inlined_body(ren, dest, ty, is_assign, forwarded_dest, out)
+                let self_assign_tail = is_assign && (match ren.tail { Some(LVar(rv, _)) => rv == dest; _ => false })
+                if self_assign_tail {
+                  for st in ren.stmts { out.push(st) }
+                } else {
+                  pir_push_inlined_body(ren, dest, ty, is_assign, forwarded_dest, out)
+                }
                 did_inline = true
+                }
               }
             }
             None => ()
@@ -1409,6 +1469,16 @@ fn pir_collect_clo_caps_expr(
       pir_collect_mut_vars_block(cbody, mut_vars, if_dest_writes, clo_caps)
     }
   }
+}
+
+///|
+fn pir_merge_clo_caps(base : Map[String, Bool], extra : Map[String, Bool]) -> Map[String, Bool] {
+  if extra.length() == 0 { return base }
+  if base.length() == 0 { return extra }
+  let out : Map[String, Bool] = Map([])
+  for k in base.keys() { out.set(k, true) }
+  for k in extra.keys() { out.set(k, true) }
+  out
 }
 
 ///|
