@@ -4453,8 +4453,12 @@ char *pion_cli_sha256_bytes(const void *data, int64_t len) {
 
 /* Stream SHA-256 over framed file records: <key_len>:<key><path_len>:<path>.
  * Each file is opened once and checked for regular type and exact byte count
- * before hashing `key + '\0' + decimal(size) + '\0' + file_bytes`. */
-char *pion_cli_sha256_framed_files(const void *spec, int64_t spec_len) {
+ * before hashing `key + '\0' + decimal(size) + '\0' + file_bytes`. When
+ * `with_fp` is non-zero on POSIX and every file (count > 0) stays linked,
+ * unchanged across pre/post `fstat(fd)`, and outside `racy_ms`, returns
+ * `"<64-hex>\n<fp0>\n<fp1>..."`; otherwise returns `"<64-hex>"`. */
+static char *pion_cli_sha256_framed_files_impl(const void *spec, int64_t spec_len,
+                                               int with_fp, int64_t racy_ms) {
     if (spec_len < 0 || (!spec && spec_len > 0) || (uint64_t)spec_len > (uint64_t)SIZE_MAX) {
         return NULL;
     }
@@ -4465,6 +4469,16 @@ char *pion_cli_sha256_framed_files(const void *spec, int64_t spec_len) {
     }
     uint8_t *io_buf = (uint8_t *)malloc(65536);
     if (!io_buf) return NULL;
+#ifdef _WIN32
+    (void)with_fp;
+    (void)racy_ms;
+#else
+    int all_fp_ok = with_fp ? 1 : 0;
+    size_t fp_count = 0;
+    char *fps_buf = NULL;
+    size_t fps_len = 0;
+    size_t fps_cap = 0;
+#endif
     const uint8_t *buf = (const uint8_t *)spec;
     size_t total = (size_t)spec_len;
     size_t pos = 0;
@@ -4473,6 +4487,9 @@ char *pion_cli_sha256_framed_files(const void *spec, int64_t spec_len) {
         size_t key_len = 0;
         size_t path_len = 0;
         if (!pion_cli_parse_dec_len(buf, total, &pos, &key_len) || key_len > total - pos) {
+#ifndef _WIN32
+            free(fps_buf);
+#endif
             free(io_buf);
             return NULL;
         }
@@ -4480,12 +4497,18 @@ char *pion_cli_sha256_framed_files(const void *spec, int64_t spec_len) {
         pos += key_len;
         if (!pion_cli_parse_dec_len(buf, total, &pos, &path_len) ||
             path_len == 0 || path_len > total - pos) {
+#ifndef _WIN32
+            free(fps_buf);
+#endif
             free(io_buf);
             return NULL;
         }
         const uint8_t *path_raw = buf + pos;
         pos += path_len;
         if (memchr(path_raw, 0, path_len) != NULL) {
+#ifndef _WIN32
+            free(fps_buf);
+#endif
             free(io_buf);
             return NULL;
         }
@@ -4493,6 +4516,9 @@ char *pion_cli_sha256_framed_files(const void *spec, int64_t spec_len) {
         if (path_len >= sizeof(path_stack)) {
             path = (char *)malloc(path_len + 1u);
             if (!path) {
+#ifndef _WIN32
+                free(fps_buf);
+#endif
                 free(io_buf);
                 return NULL;
             }
@@ -4568,6 +4594,7 @@ char *pion_cli_sha256_framed_files(const void *spec, int64_t spec_len) {
         } while (fd < 0 && errno == EINTR);
         if (path != path_stack) free(path);
         if (fd < 0) {
+            free(fps_buf);
             free(io_buf);
             return NULL;
         }
@@ -4575,8 +4602,20 @@ char *pion_cli_sha256_framed_files(const void *spec, int64_t spec_len) {
         if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 ||
             (uint64_t)st.st_size > (uint64_t)INT32_MAX) {
             close(fd);
+            free(fps_buf);
             free(io_buf);
             return NULL;
+        }
+        char fp1[128];
+        if (all_fp_ok) {
+            if (!pion_cli_format_stat_fp_struct(&st, racy_ms, fp1, sizeof(fp1)) ||
+                fp1[0] != 's' || fp1[1] != ':') {
+                all_fp_ok = 0;
+                free(fps_buf);
+                fps_buf = NULL;
+                fps_len = 0;
+                fps_cap = 0;
+            }
         }
         uint64_t sz = (uint64_t)st.st_size;
         pion_cli_sha256_update(&ctx, key, key_len);
@@ -4585,6 +4624,7 @@ char *pion_cli_sha256_framed_files(const void *spec, int64_t spec_len) {
         int hn = snprintf(hdr + 1, sizeof(hdr) - 1, "%llu", (unsigned long long)sz);
         if (hn <= 0 || (size_t)hn >= sizeof(hdr) - 2u) {
             close(fd);
+            free(fps_buf);
             free(io_buf);
             return NULL;
         }
@@ -4597,6 +4637,7 @@ char *pion_cli_sha256_framed_files(const void *spec, int64_t spec_len) {
                 size_t n = (size_t)r;
                 if ((uint64_t)n > sz - got) {
                     close(fd);
+                    free(fps_buf);
                     free(io_buf);
                     return NULL;
                 }
@@ -4608,19 +4649,99 @@ char *pion_cli_sha256_framed_files(const void *spec, int64_t spec_len) {
                 continue;
             } else {
                 close(fd);
+                free(fps_buf);
                 free(io_buf);
                 return NULL;
             }
         }
+        if (all_fp_ok) {
+            struct stat st2;
+            char fp2[128];
+            if (got == sz &&
+                fstat(fd, &st2) == 0 &&
+                st2.st_nlink > 0 &&
+                pion_cli_stat_same(&st, &st2) &&
+                pion_cli_format_stat_fp_struct(&st2, racy_ms, fp2, sizeof(fp2)) &&
+                fp2[0] == 's' && fp2[1] == ':' &&
+                strcmp(fp1, fp2) == 0) {
+                size_t fpl = strlen(fp1);
+                if (fpl > SIZE_MAX - 2u || fps_len > SIZE_MAX - fpl - 2u) {
+                    all_fp_ok = 0;
+                    free(fps_buf);
+                    fps_buf = NULL;
+                    fps_len = 0;
+                    fps_cap = 0;
+                } else {
+                    size_t need = fps_len + fpl + 2u;
+                    if (need > fps_cap) {
+                        size_t ncap = fps_cap ? fps_cap : 256u;
+                        while (ncap < need) {
+                            if (ncap > SIZE_MAX / 2u) { ncap = need; break; }
+                            ncap *= 2u;
+                        }
+                        char *nb = (char *)realloc(fps_buf, ncap);
+                        if (!nb) {
+                            all_fp_ok = 0;
+                            free(fps_buf);
+                            fps_buf = NULL;
+                            fps_len = 0;
+                            fps_cap = 0;
+                        } else {
+                            fps_buf = nb;
+                            fps_cap = ncap;
+                        }
+                    }
+                    if (all_fp_ok) {
+                        fps_buf[fps_len++] = '\n';
+                        memcpy(fps_buf + fps_len, fp1, fpl);
+                        fps_len += fpl;
+                        fp_count++;
+                    }
+                }
+            } else {
+                all_fp_ok = 0;
+                free(fps_buf);
+                fps_buf = NULL;
+                fps_len = 0;
+                fps_cap = 0;
+            }
+        }
         close(fd);
         if (got != sz) {
+            free(fps_buf);
             free(io_buf);
             return NULL;
         }
 #endif
     }
     free(io_buf);
-    return pion_cli_sha256_finish_hex(&ctx);
+    char *hex = pion_cli_sha256_finish_hex(&ctx);
+#ifndef _WIN32
+    if (hex && all_fp_ok && fp_count > 0 && fps_buf && fps_len > 0) {
+        size_t hlen = strlen(hex);
+        if (fps_len <= SIZE_MAX - hlen - 1u) {
+            char *out = (char *)malloc(hlen + fps_len + 1u);
+            if (out) {
+                memcpy(out, hex, hlen);
+                memcpy(out + hlen, fps_buf, fps_len);
+                out[hlen + fps_len] = '\0';
+                free(hex);
+                free(fps_buf);
+                return out;
+            }
+        }
+    }
+    free(fps_buf);
+#endif
+    return hex;
+}
+
+char *pion_cli_sha256_framed_files(const void *spec, int64_t spec_len) {
+    return pion_cli_sha256_framed_files_impl(spec, spec_len, 0, -1);
+}
+
+char *pion_cli_sha256_framed_files_with_fp(const void *spec, int64_t spec_len, int64_t racy_ms) {
+    return pion_cli_sha256_framed_files_impl(spec, spec_len, 1, racy_ms);
 }
 
 static int pion_cli_read_file_chunk(void *file, uint8_t *buf, size_t *n) {
@@ -5470,7 +5591,9 @@ static int pion_cli_embed_wchar_eq(wchar_t a, wchar_t b) {
     return a == b;
 }
 
-void *pion_cli_embed_read(const char *path, const char *root, int64_t cap) {
+static void *pion_cli_embed_read_impl(const char *path, const char *root, int64_t cap,
+                                      int with_fp, int64_t racy_ms) {
+    (void)racy_ms;
     if (!path || !*path || !root || !*root || cap < 0) return pion_cli_embed_code(-2);
     wchar_t *wp = pion_cli_utf8_to_wide(path, strlen(path));
     wchar_t *wr = pion_cli_utf8_to_wide(root, strlen(root));
@@ -5523,7 +5646,8 @@ void *pion_cli_embed_read(const char *path, const char *root, int64_t cap) {
         return pion_cli_embed_code(-4);
     }
     size_t want = (size_t)size;
-    char *blk = (char *)malloc(sizeof(int64_t) + want + 1);
+    size_t hdr_sz = with_fp ? (2u * sizeof(int64_t)) : sizeof(int64_t);
+    char *blk = (char *)malloc(hdr_sz + want + 1);
     if (!blk) {
         CloseHandle(h);
         return NULL;
@@ -5534,7 +5658,7 @@ void *pion_cli_embed_read(const char *path, const char *root, int64_t cap) {
         if (room == 0) break;
         DWORD got = 0;
         DWORD ask = (DWORD)(room > 0x40000000u ? 0x40000000u : room);
-        if (!ReadFile(h, blk + sizeof(int64_t) + total, ask, &got, NULL)) {
+        if (!ReadFile(h, blk + hdr_sz + total, ask, &got, NULL)) {
             free(blk);
             CloseHandle(h);
             return pion_cli_embed_code(-2);
@@ -5550,7 +5674,19 @@ void *pion_cli_embed_read(const char *path, const char *root, int64_t cap) {
     }
     int64_t n = (int64_t)total;
     memcpy(blk, &n, sizeof(n));
+    if (with_fp) {
+        int64_t meta_len = 0;
+        memcpy(blk + sizeof(int64_t), &meta_len, sizeof(meta_len));
+    }
     return blk;
+}
+
+void *pion_cli_embed_read(const char *path, const char *root, int64_t cap) {
+    return pion_cli_embed_read_impl(path, root, cap, 0, -1);
+}
+
+void *pion_cli_embed_read_with_fp(const char *path, const char *root, int64_t cap, int64_t racy_ms) {
+    return pion_cli_embed_read_impl(path, root, cap, 1, racy_ms);
 }
 
 
@@ -6194,7 +6330,8 @@ static void *pion_cli_embed_code(int64_t code) {
     return b;
 }
 
-void *pion_cli_embed_read(const char *path, const char *root, int64_t cap) {
+static void *pion_cli_embed_read_impl(const char *path, const char *root, int64_t cap,
+                                      int with_fp, int64_t racy_ms) {
     if (!path || !*path || !root || !*root || cap < 0) return pion_cli_embed_code(-2);
     int fd;
     do {
@@ -6208,6 +6345,8 @@ void *pion_cli_embed_read(const char *path, const char *root, int64_t cap) {
         close(fd);
         return pion_cli_embed_code(-2);
     }
+    char fp1[128];
+    int ok1 = with_fp ? pion_cli_format_stat_fp_struct(&st, racy_ms, fp1, sizeof(fp1)) : 0;
     /* The opened object's own path, not the name that was opened. */
     char real[4096];
 #if defined(__APPLE__)
@@ -6243,16 +6382,23 @@ void *pion_cli_embed_read(const char *path, const char *root, int64_t cap) {
         return pion_cli_embed_code(-4);
     }
     size_t want = (size_t)st.st_size;
-    char *blk = (char *)malloc(sizeof(int64_t) + want + 1);
+    size_t hdr_sz = with_fp ? (2u * sizeof(int64_t)) : sizeof(int64_t);
+    size_t real_len = strlen(real);
+    size_t max_meta = with_fp ? (sizeof(fp1) + 1u + real_len) : 0u;
+    if (want > SIZE_MAX - hdr_sz - 1u - max_meta) {
+        close(fd);
+        return NULL;
+    }
+    char *blk = (char *)malloc(hdr_sz + want + 1u + max_meta);
     if (!blk) {
         close(fd);
         return NULL;
     }
     size_t total = 0;
     for (;;) {
-        size_t room = want + 1 - total;
+        size_t room = want + 1u - total;
         if (room == 0) break;
-        ssize_t got = read(fd, blk + sizeof(int64_t) + total, room > (1u << 30) ? (1u << 30) : room);
+        ssize_t got = read(fd, blk + hdr_sz + total, room > (1u << 30) ? (1u << 30) : room);
         if (got < 0) {
             if (errno == EINTR) continue;
             free(blk);
@@ -6263,6 +6409,27 @@ void *pion_cli_embed_read(const char *path, const char *root, int64_t cap) {
         total += (size_t)got;
         if (total > want) break;
     }
+    int64_t meta_len = 0;
+    if (with_fp && ok1 && total == want && fp1[0] == 's' && fp1[1] == ':') {
+        struct stat st2;
+        char fp2[128];
+        if (fstat(fd, &st2) == 0 &&
+            st2.st_nlink > 0 &&
+            pion_cli_stat_same(&st, &st2) &&
+            pion_cli_format_stat_fp_struct(&st2, racy_ms, fp2, sizeof(fp2)) &&
+            fp2[0] == 's' && fp2[1] == ':' &&
+            strcmp(fp1, fp2) == 0 &&
+            strchr(real, '\n') == NULL &&
+            strchr(real, '\t') == NULL &&
+            strchr(real, '\r') == NULL) {
+            size_t fp_len = strlen(fp1);
+            char *dst = blk + hdr_sz + total;
+            memcpy(dst, fp1, fp_len);
+            dst[fp_len] = '\n';
+            memcpy(dst + fp_len + 1u, real, real_len);
+            meta_len = (int64_t)(fp_len + 1u + real_len);
+        }
+    }
     close(fd);
     if (total > want || (int64_t)total > cap) {
         free(blk);
@@ -6270,7 +6437,18 @@ void *pion_cli_embed_read(const char *path, const char *root, int64_t cap) {
     }
     int64_t n = (int64_t)total;
     memcpy(blk, &n, sizeof(n));
+    if (with_fp) {
+        memcpy(blk + sizeof(int64_t), &meta_len, sizeof(meta_len));
+    }
     return blk;
+}
+
+void *pion_cli_embed_read(const char *path, const char *root, int64_t cap) {
+    return pion_cli_embed_read_impl(path, root, cap, 0, -1);
+}
+
+void *pion_cli_embed_read_with_fp(const char *path, const char *root, int64_t cap, int64_t racy_ms) {
+    return pion_cli_embed_read_impl(path, root, cap, 1, racy_ms);
 }
 
 #endif /* _WIN32 */

@@ -151,7 +151,7 @@ test "drv_prov_layer1_files matches prov_layer1 and rejects invalid inputs" (w :
     Some(h) => h
     None => panic("expected empty layer1")
   }
-  let empty_got = match drv_prov_layer1_files([], []) {
+  let empty_got = match drv_prov_layer1_files(w, [], []) {
     Ok(h) => h
     Err(e) => panic("empty layer1 files: " + e)
   }
@@ -171,7 +171,7 @@ test "drv_prov_layer1_files matches prov_layer1 and rejects invalid inputs" (w :
     Some(h) => h
     None => panic("expected single layer1")
   }
-  let single_got = match drv_prov_layer1_files([p_a0], [("a", 1)]) {
+  let single_got = match drv_prov_layer1_files(w, [p_a0], [("a", 1)]) {
     Ok(h) => h
     Err(e) => panic("single layer1 files: " + e)
   }
@@ -186,28 +186,28 @@ test "drv_prov_layer1_files matches prov_layer1 and rejects invalid inputs" (w :
     Some(h) => h
     None => panic("expected multi layer1")
   }
-  let multi_got = match drv_prov_layer1_files([p_b0, p_b1, p_a0], [("pkg_b", 2), ("pkg_a", 1)]) {
+  let multi_got = match drv_prov_layer1_files(w, [p_b0, p_b1, p_a0], [("pkg_b", 2), ("pkg_a", 1)]) {
     Ok(h) => h
     Err(e) => panic("multi layer1 files: " + e)
   }
   assert_eq(multi_got, multi_want)
 
   // Invalid metadata errors.
-  assert_eq(drv_prov_layer1_files([p_a0], [("", 1)]), Err("invalid Pion object list"))
-  assert_eq(drv_prov_layer1_files([p_a0], [("a\u{0}b", 1)]), Err("invalid Pion object list"))
-  assert_eq(drv_prov_layer1_files([p_a0, p_b0], [("dup", 1), ("dup", 1)]), Err("invalid Pion object list"))
-  assert_eq(drv_prov_layer1_files([p_a0], [("a", -1)]), Err("invalid Pion object list"))
-  assert_eq(drv_prov_layer1_files([p_a0], [("a", 2)]), Err("invalid Pion object list"))
+  assert_eq(drv_prov_layer1_files(w, [p_a0], [("", 1)]), Err("invalid Pion object list"))
+  assert_eq(drv_prov_layer1_files(w, [p_a0], [("a\u{0}b", 1)]), Err("invalid Pion object list"))
+  assert_eq(drv_prov_layer1_files(w, [p_a0, p_b0], [("dup", 1), ("dup", 1)]), Err("invalid Pion object list"))
+  assert_eq(drv_prov_layer1_files(w, [p_a0], [("a", -1)]), Err("invalid Pion object list"))
+  assert_eq(drv_prov_layer1_files(w, [p_a0], [("a", 2)]), Err("invalid Pion object list"))
 
   // Path / IO errors.
-  assert_eq(drv_prov_layer1_files([""], [("a", 1)]), Err("cannot hash Pion object list"))
-  assert_eq(drv_prov_layer1_files([p_a0 + "\u{0}x"], [("a", 1)]), Err("cannot hash Pion object list"))
+  assert_eq(drv_prov_layer1_files(w, [""], [("a", 1)]), Err("cannot hash Pion object list"))
+  assert_eq(drv_prov_layer1_files(w, [p_a0 + "\u{0}x"], [("a", 1)]), Err("cannot hash Pion object list"))
   assert_eq(
-    drv_prov_layer1_files([d + "/missing.o"], [("a", 1)]),
+    drv_prov_layer1_files(w, [d + "/missing.o"], [("a", 1)]),
     Err("cannot hash Pion object: " + d + "/missing.o (unreadable, non-regular, >2GiB, or modified during read)"),
   )
   assert_eq(
-    drv_prov_layer1_files([d], [("a", 1)]),
+    drv_prov_layer1_files(w, [d], [("a", 1)]),
     Err("cannot hash Pion object: " + d + " (unreadable, non-regular, >2GiB, or modified during read)"),
   )
 
@@ -237,4 +237,714 @@ test "drv_sha256_str and cas_compute_key_with match core across 255/256/257, NUL
     let got = cas_compute_key_with("pkg", paths, sources, sigs, "amd64_sysv", true, fp, drv_sha256_str)
     assert_eq(got, want)
   }
+}
+
+///|
+fn prov_drv_test_restore_env(k : String, old : Option[String]) -> Unit {
+  match old {
+    Some(v) => drv_setenv(k, v)
+    None => drv_unsetenv(k)
+  }
+}
+
+///|
+fn prov_drv_test_must_write(w : World, path : String, data : String) -> Unit {
+  let _ = fs_mkdir_p(w, drv_parent_dir(path))
+  if fs_write(w, path, data) is Err(e) {
+    panic("cannot write " + path + ": " + e)
+  }
+}
+
+///|
+fn prov_drv_test_must_tree(w : World, dir : String, cache_dir : String, label : String) -> String {
+  match drv_prov_tree_sha256(w, dir, cache_dir=cache_dir) {
+    Ok(h) => h
+    Err(e) => panic(label + ": " + e)
+  }
+}
+
+///|
+fn prov_drv_test_must_pl1(
+  w : World,
+  objects : Array[String],
+  groups : Array[(String, Int)],
+  cache_dir : String,
+  label : String,
+) -> String {
+  match drv_prov_layer1_files(w, objects, groups, cache_dir=cache_dir) {
+    Ok(h) => h
+    Err(e) => panic(label + ": " + e)
+  }
+}
+
+///|
+fn prov_drv_test_replace_hdr_hash(w : World, path : String, col_idx : Int, new_hash : String) -> Unit {
+  let txt = match fs_read_if_exists(w, path) {
+    Ok(Some(s)) => s
+    _ => panic("missing hstat cache file: " + path)
+  }
+  let lines = drv_split_lines(txt)
+  assert_true(lines.length() >= 1, "expected non-empty hstat file")
+  let cols = drv_split_char(lines[0], 9)
+  assert_true(col_idx < cols.length(), "header column index out of range")
+  cols[col_idx] = new_hash
+  let sb = StringBuilder()
+  sb.write_string(drv_join_char(cols, "\t"))
+  sb.write_string("\n")
+  for i in 1..<lines.length() {
+    sb.write_string(lines[i])
+    sb.write_string("\n")
+  }
+  prov_drv_test_must_write(w, path, sb.to_string())
+}
+
+///|
+fn prov_drv_test_mkfifo(w : World, path : String) -> Unit {
+  let _ = fs_remove(w, path)
+  match drv_test_exec(["mkfifo", path], drv_test_env_default(), true) {
+    (0, Ok(_)) => ()
+    (_, res) =>
+    match res {
+      Err(e) => panic("mkfifo failed for " + path + ": " + e)
+      Ok(_) => panic("mkfifo failed for " + path)
+    }
+  }
+}
+
+///|
+fn prov_drv_test_ptree_path(w : World, dir : String, cache_dir : String) -> String {
+  let root = drv_canon_dir(w, dir)
+  cache_dir + "/hstat/ptree-" + drv_prefix16(drv_sha256_str("ptree-v2\n" + root)) + ".tsv"
+}
+
+///|
+fn prov_drv_test_pl1_path(objects : Array[String], groups : Array[(String, Int)], cache_dir : String) -> String {
+  let by_key : Map[String, String] = Map([])
+  let mut pos = 0
+  for group in groups {
+    let (pkg_id, count) = group
+    for i in 0..<count {
+      by_key.set(pkg_id + "\u{0}" + i.to_string(), objects[pos])
+      pos = pos + 1
+    }
+  }
+  let keys = by_key.keys()
+  keys.sort()
+  let slot_sb = StringBuilder()
+  slot_sb.write_string("pl1-v2\n")
+  for key in keys {
+    slot_sb.write_string(key.length().to_string())
+    slot_sb.write_string(":")
+    slot_sb.write_string(key)
+  }
+  cache_dir + "/hstat/pl1-" + drv_prefix16(drv_sha256_str(slot_sb.to_string())) + ".tsv"
+}
+
+///|
+fn prov_drv_test_count_pl1_files(w : World, cache_dir : String) -> Int {
+  let names = match drv_list_dir_checked_nofollow(w, cache_dir + "/hstat") {
+    Some(v) => v
+    None => return 0
+  }
+  let mut n = 0
+  for name in names {
+    if drv_starts_with(name, "pl1-") && drv_ends_with(name, ".tsv") {
+      n = n + 1
+    }
+  }
+  n
+}
+
+///|
+fn prov_drv_test_hdr_col(w : World, path : String, col_idx : Int) -> String {
+  let txt = match fs_read_if_exists(w, path) {
+    Ok(Some(s)) => s
+    _ => panic("missing hstat cache file: " + path)
+  }
+  let lines = drv_split_lines(txt)
+  assert_true(lines.length() >= 1, "expected non-empty hstat file")
+  let cols = drv_split_char(lines[0], 9)
+  assert_true(col_idx < cols.length(), "header column index out of range")
+  cols[col_idx]
+}
+
+///|
+fn prov_drv_test_seed_ptree_pkg(w : World, pkg : String) -> Unit {
+  drv_rm_rf(w, pkg)
+  prov_drv_test_must_write(
+    w,
+    pkg + "/pion.toml",
+    "[package]\nname = \"cachedpkg\"\nversion = \"0.1.0\"\n[link]\nc_sources = [\"csrc/helper.c\"]\n",
+  )
+  prov_drv_test_must_write(
+    w,
+    pkg + "/src/main.pion",
+    "pub const ASSET : Bytes = include_bytes(\"../asset.bin\")\npub fn answer() -> Int { 42 }\n",
+  )
+  prov_drv_test_must_write(w, pkg + "/asset.bin", "binary-embed-v1\u{0}\x80")
+  prov_drv_test_must_write(w, pkg + "/csrc/helper.c", "int helper(void) { return 7; }\n")
+  prov_drv_test_must_write(w, pkg + "/csrc/helper.h", "int helper(void);\n")
+}
+
+///|
+fn prov_drv_test_manifest_str(p : DrvProv) -> String {
+  let digest = drv_sha256_str("fixture")
+  match drv_prov_manifest(p, "amd64_sysv", "lld", digest, digest) {
+    Ok(s) => s
+    Err(e) => panic("manifest encode failed: " + e)
+  }
+}
+
+///|
+test "drv_prov_tree_sha256 hstat cache hit, invalidation, symlink, corrupt, and FIFO" (w : World) {
+  let d = cas_batch_test_dir(w)
+  let pkg = d + "/pkg"
+  let cas = d + "/cas"
+  let sentinel = prov_drv_test_pad("a", 64)
+  let saved_racy = env_get(w, "PION_TEST_STAT_RACY_MS")
+  drv_setenv("PION_TEST_STAT_RACY_MS", "0")
+  let cid = drv_prov_cache_compiler_id()
+  assert_true(cid != "", "expected non-empty compiler id for hstat cache")
+
+  prov_drv_test_seed_ptree_pkg(w, pkg)
+  let cold = prov_drv_test_must_tree(w, pkg, "", "cold")
+  let tsv = prov_drv_test_ptree_path(w, pkg, cas)
+  assert_eq(drv_lstat_kind(tsv), 0)
+
+  let miss = prov_drv_test_must_tree(w, pkg, cas, "first miss")
+  assert_eq(miss, cold)
+  if c_cli_is_windows() == 0 {
+    assert_eq(drv_lstat_kind(tsv), 1)
+    assert_eq(prov_drv_test_hdr_col(w, tsv, 0), "ptree-v2")
+    assert_eq(prov_drv_test_hdr_col(w, tsv, 1), cid)
+    let hit = prov_drv_test_must_tree(w, pkg, cas, "second hit")
+    assert_eq(hit, cold)
+    // Replace the cached digest (col 3) with a sentinel to prove a true zero-read HIT.
+    prov_drv_test_replace_hdr_hash(w, tsv, 3, sentinel)
+    assert_eq(prov_drv_test_must_tree(w, pkg, cas, "sentinel hit"), sentinel)
+
+    // Header compiler_id mismatch (simulates compiler upgrade) must miss and rewrite.
+    prov_drv_test_replace_hdr_hash(w, tsv, 1, "stale-compiler-id")
+    assert_eq(prov_drv_test_must_tree(w, pkg, cas, "compiler_id mismatch"), cold)
+    assert_eq(prov_drv_test_hdr_col(w, tsv, 1), cid)
+
+    // Header root_hash mismatch (simulates prefix16 collision) must miss and rewrite.
+    prov_drv_test_replace_hdr_hash(w, tsv, 3, sentinel)
+    prov_drv_test_replace_hdr_hash(w, tsv, 2, prov_drv_test_pad("c", 64))
+    assert_eq(prov_drv_test_must_tree(w, pkg, cas, "root_hash mismatch"), cold)
+    assert_eq(prov_drv_test_hdr_col(w, tsv, 2), drv_sha256_str(drv_canon_dir(w, pkg)))
+
+    // 1. Modify .pion content (including same-length replacement via fresh inode).
+    prov_drv_test_replace_hdr_hash(w, tsv, 3, sentinel)
+    prov_drv_test_must_write(
+      w,
+      pkg + "/src/main.pion",
+      "pub const ASSET : Bytes = include_bytes(\"../asset.bin\")\npub fn answer() -> Int { 430 }\n",
+    )
+    let c_pion = prov_drv_test_must_tree(w, pkg, "", "cold after pion edit")
+    assert_true(c_pion != cold, "pion edit must change hash")
+    assert_eq(prov_drv_test_must_tree(w, pkg, cas, "cached after pion edit"), c_pion)
+
+    prov_drv_test_replace_hdr_hash(w, tsv, 3, sentinel)
+    assert_true(
+      drv_write_text_atomic(
+        w,
+        pkg + "/src/main.pion",
+        "pub const ASSET : Bytes = include_bytes(\"../asset.bin\")\npub fn answer() -> Int { 431 }\n",
+      ),
+      "atomic same-len replace main.pion",
+    )
+    let c_same = prov_drv_test_must_tree(w, pkg, "", "cold after same-len pion edit")
+    assert_true(c_same != c_pion, "same-len pion edit must change hash")
+    assert_eq(prov_drv_test_must_tree(w, pkg, cas, "cached after same-len pion edit"), c_same)
+
+    // 2. Add, rename, and delete a .pion file.
+    prov_drv_test_replace_hdr_hash(w, tsv, 3, sentinel)
+    prov_drv_test_must_write(w, pkg + "/src/extra.pion", "pub fn extra() -> Int { 9 }\n")
+    let c_add = prov_drv_test_must_tree(w, pkg, "", "cold after add pion")
+    assert_eq(prov_drv_test_must_tree(w, pkg, cas, "cached after add pion"), c_add)
+
+    prov_drv_test_replace_hdr_hash(w, tsv, 3, sentinel)
+    assert_true(fs_rename(w, pkg + "/src/extra.pion", pkg + "/src/renamed.pion"), "rename extra.pion")
+    let c_ren = prov_drv_test_must_tree(w, pkg, "", "cold after rename pion")
+    assert_true(c_ren != c_add, "rename must change hash")
+    assert_eq(prov_drv_test_must_tree(w, pkg, cas, "cached after rename pion"), c_ren)
+
+    prov_drv_test_replace_hdr_hash(w, tsv, 3, sentinel)
+    fs_remove(w, pkg + "/src/renamed.pion")
+    let c_del = prov_drv_test_must_tree(w, pkg, "", "cold after delete pion")
+    assert_eq(c_del, c_same)
+    assert_eq(prov_drv_test_must_tree(w, pkg, cas, "cached after delete pion"), c_del)
+
+    // 3. Modify pion.toml (add/remove c_sources, add/modify rc_sources, delete pion.toml).
+    prov_drv_test_replace_hdr_hash(w, tsv, 3, sentinel)
+    prov_drv_test_must_write(w, pkg + "/csrc/more.c", "int more(void) { return 11; }\n")
+    prov_drv_test_must_write(
+      w,
+      pkg + "/pion.toml",
+      "[package]\nname = \"cachedpkg\"\nversion = \"0.1.0\"\n[link]\nc_sources = [\"csrc/helper.c\", \"csrc/more.c\"]\n",
+    )
+    let c_toml_add = prov_drv_test_must_tree(w, pkg, "", "cold after toml add c_source")
+    assert_eq(prov_drv_test_must_tree(w, pkg, cas, "cached after toml add c_source"), c_toml_add)
+
+    prov_drv_test_replace_hdr_hash(w, tsv, 3, sentinel)
+    prov_drv_test_must_write(w, pkg + "/res/app.rc", "1 ICON \"app.ico\"\n")
+    prov_drv_test_must_write(
+      w,
+      pkg + "/pion.toml",
+      "[package]\nname = \"cachedpkg\"\nversion = \"0.1.0\"\n[link]\nc_sources = [\"csrc/helper.c\", \"csrc/more.c\"]\n[link.windows]\nrc_sources = [\"res/app.rc\"]\n",
+    )
+    let c_rc_add = prov_drv_test_must_tree(w, pkg, "", "cold after toml add rc_source")
+    assert_true(c_rc_add != c_toml_add, "adding rc_sources must change hash")
+    assert_eq(prov_drv_test_must_tree(w, pkg, cas, "cached after toml add rc_source"), c_rc_add)
+
+    prov_drv_test_replace_hdr_hash(w, tsv, 3, sentinel)
+    prov_drv_test_must_write(w, pkg + "/res/app.rc", "2 ICON \"app2.ico\"\n")
+    let c_rc_mod = prov_drv_test_must_tree(w, pkg, "", "cold after rc_source edit")
+    assert_true(c_rc_mod != c_rc_add, "editing rc_sources must change hash")
+    assert_eq(prov_drv_test_must_tree(w, pkg, cas, "cached after rc_source edit"), c_rc_mod)
+
+    prov_drv_test_replace_hdr_hash(w, tsv, 3, sentinel)
+    prov_drv_test_must_write(
+      w,
+      pkg + "/pion.toml",
+      "[package]\nname = \"cachedpkg\"\nversion = \"0.1.0\"\n",
+    )
+    let c_toml_rm = prov_drv_test_must_tree(w, pkg, "", "cold after toml drop c_source")
+    assert_eq(prov_drv_test_must_tree(w, pkg, cas, "cached after toml drop c_source"), c_toml_rm)
+
+    prov_drv_test_replace_hdr_hash(w, tsv, 3, sentinel)
+    fs_remove(w, pkg + "/pion.toml")
+    let c_toml_del = prov_drv_test_must_tree(w, pkg, "", "cold after delete pion.toml")
+    assert_true(c_toml_del != c_toml_rm, "deleting pion.toml must change hash")
+    assert_eq(prov_drv_test_must_tree(w, pkg, cas, "cached after delete pion.toml"), c_toml_del)
+
+    // 4. Modify and delete @embed target file.
+    prov_drv_test_seed_ptree_pkg(w, pkg)
+    fs_remove(w, tsv)
+    let _ = prov_drv_test_must_tree(w, pkg, cas, "reseed before embed edit")
+    prov_drv_test_replace_hdr_hash(w, tsv, 3, sentinel)
+    prov_drv_test_must_write(w, pkg + "/asset.bin", "binary-embed-v2-changed\u{0}\xFF")
+    let c_emb = prov_drv_test_must_tree(w, pkg, "", "cold after embed edit")
+    assert_eq(prov_drv_test_must_tree(w, pkg, cas, "cached after embed edit"), c_emb)
+
+    prov_drv_test_replace_hdr_hash(w, tsv, 3, sentinel)
+    fs_remove(w, pkg + "/asset.bin")
+    let cold_emb_err = match drv_prov_tree_sha256(w, pkg, cache_dir="") {
+      Err(e) => e
+      Ok(_) => panic("expected error for deleted embed")
+    }
+    let cached_emb_err = match drv_prov_tree_sha256(w, pkg, cache_dir=cas) {
+      Err(e) => e
+      Ok(h) => panic("expected miss/error for deleted embed, got: " + h)
+    }
+    assert_eq(cached_emb_err, cold_emb_err)
+
+    // 5. Replace a source file with an internal symlink.
+    prov_drv_test_seed_ptree_pkg(w, pkg)
+    fs_remove(w, tsv)
+    let _ = prov_drv_test_must_tree(w, pkg, cas, "reseed before src symlink")
+    prov_drv_test_replace_hdr_hash(w, tsv, 3, sentinel)
+    let main_target = pkg + "/main_target.dat"
+    prov_drv_test_must_write(
+      w,
+      main_target,
+      "pub const ASSET : Bytes = include_bytes(\"../asset.bin\")\npub fn answer() -> Int { 99 }\n",
+    )
+    fs_remove(w, pkg + "/src/main.pion")
+    if !fs_symlink(w, "../main_target.dat", pkg + "/src/main.pion") {
+      panic("cannot symlink main.pion")
+    }
+    let c_src_sym = prov_drv_test_must_tree(w, pkg, "", "cold after src symlink")
+    assert_eq(prov_drv_test_must_tree(w, pkg, cas, "cached after src symlink"), c_src_sym)
+
+    // 6. Replace the @embed target with an internal symlink.
+    prov_drv_test_seed_ptree_pkg(w, pkg)
+    fs_remove(w, tsv)
+    let c_fresh = prov_drv_test_must_tree(w, pkg, cas, "reseed before embed symlink")
+    prov_drv_test_replace_hdr_hash(w, tsv, 3, sentinel)
+    let emb_target = pkg + "/asset_real.bin"
+    prov_drv_test_must_write(w, emb_target, "symlinked-asset-bytes")
+    fs_remove(w, pkg + "/asset.bin")
+    if !fs_symlink(w, "asset_real.bin", pkg + "/asset.bin") {
+      panic("cannot symlink asset.bin")
+    }
+    let c_emb_sym = prov_drv_test_must_tree(w, pkg, "", "cold after embed symlink")
+    assert_true(c_emb_sym != c_fresh, "embed symlink change must change hash")
+    assert_eq(prov_drv_test_must_tree(w, pkg, cas, "cached after embed symlink"), c_emb_sym)
+
+    // 7. Embed intermediate directory replaced with symlink (must miss).
+    let pkg_es = d + "/pkg_esym"
+    let tsv_es = prov_drv_test_ptree_path(w, pkg_es, cas)
+    prov_drv_test_must_write(w, pkg_es + "/pion.toml", "[package]\nname = \"esym\"\nversion = \"0.1.0\"\n")
+    prov_drv_test_must_write(w, pkg_es + "/main.pion", "pub const E : Bytes = include_bytes(\"sub/data.bin\")\n")
+    prov_drv_test_must_write(w, pkg_es + "/sub/data.bin", "direct-sub-bytes")
+    let c_es_orig = prov_drv_test_must_tree(w, pkg_es, cas, "embed subdir initial")
+    prov_drv_test_replace_hdr_hash(w, tsv_es, 3, sentinel)
+    prov_drv_test_must_write(w, pkg_es + "/real_sub/data.bin", "symlinked-sub-bytes")
+    drv_rm_rf(w, pkg_es + "/sub")
+    if !fs_symlink(w, "real_sub", pkg_es + "/sub") {
+      panic("cannot symlink embed intermediate dir")
+    }
+    let c_es_sym = prov_drv_test_must_tree(w, pkg_es, "", "cold embed intermediate dir symlink")
+    assert_true(c_es_sym != c_es_orig, "embed intermediate dir symlink must change hash")
+    assert_eq(prov_drv_test_must_tree(w, pkg_es, cas, "cached embed intermediate dir symlink"), c_es_sym)
+
+    // 8. Directory symlink and external file symlink (not cached, exact cold parity).
+    let ext_dir = d + "/ext_dir"
+    prov_drv_test_must_write(w, ext_dir + "/ext.pion", "pub fn ext() -> Int { 1 }\n")
+    prov_drv_test_must_write(w, d + "/outside.pion", "pub fn out() -> Int { 2 }\n")
+    let pkg_ds = d + "/pkg_dsym"
+    let tsv_ds = prov_drv_test_ptree_path(w, pkg_ds, cas)
+    prov_drv_test_must_write(w, pkg_ds + "/pion.toml", "[package]\nname = \"dsym\"\nversion = \"0.1.0\"\n")
+    prov_drv_test_must_write(w, pkg_ds + "/main.pion", "pub fn main() -> Int { 0 }\n")
+    if !fs_symlink(w, ext_dir, pkg_ds + "/linked_dir") {
+      panic("cannot create dir symlink")
+    }
+    if !fs_symlink(w, d + "/outside.pion", pkg_ds + "/ext_link.pion") {
+      panic("cannot create external file symlink")
+    }
+    let c_ds = prov_drv_test_must_tree(w, pkg_ds, "", "cold dir+ext symlink")
+    assert_eq(prov_drv_test_must_tree(w, pkg_ds, cas, "cached dir+ext symlink"), c_ds)
+    assert_eq(drv_lstat_kind(tsv_ds), 0)
+
+    // 9. Special filenames containing \t, \n, or \r (skip caching, hash matches cold).
+    for pair in [("tab\tname.pion", "tab"), ("nl\nname.pion", "nl"), ("cr\rname.pion", "cr")] {
+      let (fname, tag) = pair
+      let spkg = d + "/pkg_sp_" + tag
+      let stsv = prov_drv_test_ptree_path(w, spkg, cas)
+      prov_drv_test_must_write(w, spkg + "/pion.toml", "[package]\nname = \"sp\"\nversion = \"0.1.0\"\n")
+      prov_drv_test_must_write(w, spkg + "/src/" + fname, "pub fn " + tag + "() -> Int { 1 }\n")
+      let c_sp = prov_drv_test_must_tree(w, spkg, "", "cold special " + tag)
+      assert_eq(prov_drv_test_must_tree(w, spkg, cas, "cached special " + tag), c_sp)
+      assert_eq(drv_lstat_kind(stsv), 0)
+    }
+
+    // 10. Corrupt / truncate cache TSV.
+    prov_drv_test_seed_ptree_pkg(w, pkg)
+    let c_clean = prov_drv_test_must_tree(w, pkg, "", "cold clean")
+    prov_drv_test_must_write(w, tsv, "ptree-v2\tcorrupted\n")
+    assert_eq(prov_drv_test_must_tree(w, pkg, cas, "corrupt tsv"), c_clean)
+    prov_drv_test_must_write(w, tsv, "ptree-v2\t" + cid + "\t" + drv_sha256_str(drv_canon_dir(w, pkg)))
+    assert_eq(prov_drv_test_must_tree(w, pkg, cas, "truncated tsv"), c_clean)
+
+    // 11. Replace cache TSV with a POSIX FIFO (must never block).
+    prov_drv_test_mkfifo(w, tsv)
+    assert_eq(prov_drv_test_must_tree(w, pkg, cas, "fifo tsv"), c_clean)
+  }
+
+  prov_drv_test_restore_env("PION_TEST_STAT_RACY_MS", saved_racy)
+  drv_rm_rf(w, d)
+}
+
+///|
+test "drv_prov_layer1_files hstat cache hit, tamper, corrupt, and FIFO" (w : World) {
+  let d = cas_batch_test_dir(w)
+  let cas = d + "/cas"
+  let p0 = d + "/u0.o"
+  let p1 = d + "/u1.o"
+  let p2 = d + "/u0_alt.o"
+  let sentinel = prov_drv_test_pad("b", 64)
+  let saved_racy = env_get(w, "PION_TEST_STAT_RACY_MS")
+  drv_setenv("PION_TEST_STAT_RACY_MS", "0")
+  let cid = drv_prov_cache_compiler_id()
+  assert_true(cid != "", "expected non-empty compiler id for pl1 cache")
+
+  prov_drv_test_must_write(w, p0, "object-zero-bytes-v1")
+  prov_drv_test_must_write(w, p1, "\u{0}\x80\xFFobject-one-v1")
+  prov_drv_test_must_write(w, p2, "object-zero-alt-path")
+  let objs = [p0, p1]
+  let grps = [("pkg_b", 1), ("pkg_a", 1)]
+  let cold = prov_drv_test_must_pl1(w, objs, grps, "", "cold")
+  let tsv = prov_drv_test_pl1_path(objs, grps, cas)
+  assert_eq(drv_lstat_kind(tsv), 0)
+
+  let miss = prov_drv_test_must_pl1(w, objs, grps, cas, "first miss")
+  assert_eq(miss, cold)
+  if c_cli_is_windows() == 0 {
+    assert_eq(drv_lstat_kind(tsv), 1)
+    assert_eq(prov_drv_test_hdr_col(w, tsv, 0), "pl1-v2")
+    assert_eq(prov_drv_test_hdr_col(w, tsv, 1), cid)
+    assert_eq(prov_drv_test_must_pl1(w, objs, grps, cas, "second hit"), cold)
+
+    // Sentinel at col 3 proves true HIT without reading the object files.
+    prov_drv_test_replace_hdr_hash(w, tsv, 3, sentinel)
+    assert_eq(prov_drv_test_must_pl1(w, objs, grps, cas, "sentinel hit"), sentinel)
+
+    // Header compiler_id mismatch must miss and rewrite.
+    prov_drv_test_replace_hdr_hash(w, tsv, 1, "stale-compiler-id")
+    assert_eq(prov_drv_test_must_pl1(w, objs, grps, cas, "pl1 compiler_id mismatch"), cold)
+    assert_eq(prov_drv_test_hdr_col(w, tsv, 1), cid)
+
+    // Header spec_hash mismatch must miss and rewrite.
+    prov_drv_test_replace_hdr_hash(w, tsv, 3, sentinel)
+    prov_drv_test_replace_hdr_hash(w, tsv, 2, prov_drv_test_pad("d", 64))
+    assert_eq(prov_drv_test_must_pl1(w, objs, grps, cas, "pl1 spec_hash mismatch"), cold)
+    assert_true(prov_drv_test_hdr_col(w, tsv, 2) != prov_drv_test_pad("d", 64), "spec_hash rewritten")
+
+    // Stable filename keyed by sorted slot keys: changing .o paths overwrites
+    // the same pl1-*.tsv in place instead of accumulating orphan files.
+    assert_eq(prov_drv_test_count_pl1_files(w, cas), 1)
+    let alt_objs = [p2, p1]
+    assert_eq(prov_drv_test_pl1_path(alt_objs, grps, cas), tsv)
+    let c_alt = prov_drv_test_must_pl1(w, alt_objs, grps, "", "cold alt path")
+    assert_true(c_alt != cold, "alt object must change digest")
+    assert_eq(prov_drv_test_must_pl1(w, alt_objs, grps, cas, "cached alt path"), c_alt)
+    assert_eq(prov_drv_test_count_pl1_files(w, cas), 1)
+    // Restore original objs entry.
+    assert_eq(prov_drv_test_must_pl1(w, objs, grps, cas, "restore orig path"), cold)
+    assert_eq(prov_drv_test_count_pl1_files(w, cas), 1)
+
+    // Tamper object content (same length via atomic replace so inode changes
+    // even within one coarse filesystem timer tick when racy_ms=0).
+    prov_drv_test_replace_hdr_hash(w, tsv, 3, sentinel)
+    assert_true(drv_write_text_atomic(w, p0, "object-zero-bytes-v2"), "atomic replace p0")
+    let c_same = prov_drv_test_must_pl1(w, objs, grps, "", "cold same-len tamper")
+    assert_true(c_same != cold, "same-len tamper must change digest")
+    assert_eq(prov_drv_test_must_pl1(w, objs, grps, cas, "cached same-len tamper"), c_same)
+
+    // Tamper object length.
+    prov_drv_test_replace_hdr_hash(w, tsv, 3, sentinel)
+    prov_drv_test_must_write(w, p1, "\u{0}\x80\xFFobject-one-v2-longer")
+    let c_len = prov_drv_test_must_pl1(w, objs, grps, "", "cold len tamper")
+    assert_eq(prov_drv_test_must_pl1(w, objs, grps, cas, "cached len tamper"), c_len)
+
+    // Corrupt / truncate cache TSV.
+    prov_drv_test_must_write(w, tsv, "pl1-v2\tbroken\n")
+    assert_eq(prov_drv_test_must_pl1(w, objs, grps, cas, "corrupt pl1 tsv"), c_len)
+    prov_drv_test_must_write(w, tsv, "pl1-v2\ttrunc")
+    assert_eq(prov_drv_test_must_pl1(w, objs, grps, cas, "truncated pl1 tsv"), c_len)
+
+    // Replace cache TSV with a POSIX FIFO (must never block).
+    prov_drv_test_mkfifo(w, tsv)
+    assert_eq(prov_drv_test_must_pl1(w, objs, grps, cas, "fifo pl1 tsv"), c_len)
+  }
+
+  prov_drv_test_restore_env("PION_TEST_STAT_RACY_MS", saved_racy)
+  drv_rm_rf(w, d)
+}
+
+///|
+test "drv_prov_inputs warm hstat cache matches across jobs=1/2/4/8" (w : World) {
+  let d = cas_batch_test_dir(w)
+  let cas = d + "/cas"
+  let saved_racy = env_get(w, "PION_TEST_STAT_RACY_MS")
+  let saved_cas = env_get(w, "PION_CACHE_DIR")
+  drv_setenv("PION_TEST_STAT_RACY_MS", "0")
+  drv_setenv("PION_CACHE_DIR", cas)
+
+  let app_dir = d + "/app"
+  let nodes : Array[PkgNodeInput] = []
+  for i in 0..<7 {
+    let dir = d + "/dep" + i.to_string()
+    let body = "pub const E" + i.to_string() + " : String = include_str(\"e.txt\")\n" +
+    prov_drv_test_pad("pub fn f" + i.to_string() + "() -> Int { " + i.to_string() + " }\n", 260)
+    prov_drv_test_write_pkg(w, dir, "dep" + i.to_string(), body)
+    prov_drv_test_must_write(w, dir + "/e.txt", "embed-" + i.to_string())
+    nodes.push(pkg_node_input_new("dep" + i.to_string(), dir, [], [], []))
+  }
+  prov_drv_test_write_pkg(w, app_dir, "app", "pub fn main() -> Int { 0 }\n")
+  nodes.push(pkg_node_input_new("app", app_dir, [], [], []))
+
+  let warm = prov_drv_test_unwrap_inputs(
+    drv_prov_inputs(w, "amd64_sysv", true, Map([]), nodes, None, [app_dir], jobs=1),
+    "warm",
+  )
+  let want = prov_drv_test_manifest_str(warm)
+  if c_cli_is_windows() == 0 {
+    let app_tsv = prov_drv_test_ptree_path(w, app_dir, cas)
+    assert_eq(drv_lstat_kind(app_tsv), 1)
+    // Sentinel proves jobs=1/2/4/8 genuinely HIT the cached ptree entry.
+    let sentinel = prov_drv_test_pad("e", 64)
+    prov_drv_test_replace_hdr_hash(w, app_tsv, 3, sentinel)
+    for j in [1, 2, 4, 8] {
+      let sgot = prov_drv_test_unwrap_inputs(
+        drv_prov_inputs(w, "amd64_sysv", true, Map([]), nodes, None, [app_dir], jobs=j),
+        "sentinel jobs=" + j.to_string(),
+      )
+      assert_eq(sgot.packages[sgot.packages.length() - 1].tree_sha256, sentinel)
+    }
+    fs_remove(w, app_tsv)
+    let _ = prov_drv_test_unwrap_inputs(
+      drv_prov_inputs(w, "amd64_sysv", true, Map([]), nodes, None, [app_dir], jobs=1),
+      "rewarm",
+    )
+  }
+  for j in [1, 2, 4, 8] {
+    let got = prov_drv_test_unwrap_inputs(
+      drv_prov_inputs(w, "amd64_sysv", true, Map([]), nodes, None, [app_dir], jobs=j),
+      "jobs=" + j.to_string(),
+    )
+    assert_eq(prov_drv_test_manifest_str(got), want)
+  }
+
+  prov_drv_test_restore_env("PION_CACHE_DIR", saved_cas)
+  prov_drv_test_restore_env("PION_TEST_STAT_RACY_MS", saved_racy)
+  drv_rm_rf(w, d)
+}
+
+///|
+test "provenance hstat cache concurrent cold writes same package" (w : World) {
+  let d = cas_batch_test_dir(w)
+  let pkg = d + "/pkg"
+  let cas = d + "/cas"
+  let saved_racy = env_get(w, "PION_TEST_STAT_RACY_MS")
+  drv_setenv("PION_TEST_STAT_RACY_MS", "0")
+
+  prov_drv_test_seed_ptree_pkg(w, pkg)
+  let want = prov_drv_test_must_tree(w, pkg, "", "cold serial")
+  let tsv = prov_drv_test_ptree_path(w, pkg, cas)
+  let workers = 4
+  let ch : Channel[Result[String, String]] = Channel::new(workers * 4)
+  scope(w, fn(s : Scope) -> Unit {
+    let mut wi = 0
+    while wi < workers {
+      spawn(s, fn() -> Unit {
+        let mut r = 0
+        while r < 4 {
+          let res = drv_prov_tree_sha256(w, pkg, cache_dir=cas)
+          let _ = ch.send(res)
+          r = r + 1
+        }
+      })
+      wi = wi + 1
+    }
+  })
+  ch.close()
+  let mut seen = 0
+  while true {
+    match ch.recv() {
+      Some(Ok(h)) => {
+        assert_eq(h, want)
+        seen = seen + 1
+      }
+      Some(Err(e)) => panic("concurrent cold write failed: " + e)
+      None => break
+    }
+  }
+  assert_eq(seen, workers * 4)
+  if c_cli_is_windows() == 0 {
+    assert_eq(drv_lstat_kind(tsv), 1)
+    let sentinel = prov_drv_test_pad("f", 64)
+    prov_drv_test_replace_hdr_hash(w, tsv, 3, sentinel)
+    assert_eq(prov_drv_test_must_tree(w, pkg, cas, "post-race sentinel hit"), sentinel)
+  }
+
+  prov_drv_test_restore_env("PION_TEST_STAT_RACY_MS", saved_racy)
+  drv_rm_rf(w, d)
+}
+
+///|
+test "provenance hstat cache rejects deterministic ABA directory swaps" (w : World) {
+  if c_cli_is_windows() != 0 { return }
+  let d = drv_canon_dir(w, cas_batch_test_dir(w))
+  let cas = d + "/cas"
+  let saved_racy = env_get(w, "PION_TEST_STAT_RACY_MS")
+  drv_setenv("PION_TEST_STAT_RACY_MS", "0")
+
+  // 1. Regular source read A -> B -> A ancestor directory swap.
+  let pkg1 = d + "/pkg1"
+  prov_drv_test_must_write(w, pkg1 + "/pion.toml", "[package]\nname = \"aba1\"\nversion = \"0.1.0\"\n")
+  prov_drv_test_must_write(w, pkg1 + "/active/main.pion", "pub fn val() -> Int { 111 }\n")
+  prov_drv_test_must_write(w, d + "/alt1/main.pion", "pub fn val() -> Int { 222 }\n")
+  let want1_a = prov_drv_test_must_tree(w, pkg1, "", "aba1 A")
+  let spec1 = pkg1 + "/active/main.pion|" + pkg1 + "/active|" + d + "/alt1|" + d + "/bak1"
+  let got1_swap = match drv_prov_tree_sha256(w, pkg1, cache_dir=cas, test_aba_swap=spec1) {
+    Ok(h) => h
+    Err(e) => panic("aba1 swap: " + e)
+  }
+  assert_true(got1_swap != want1_a, "aba1 swap must read alt B")
+  assert_eq(prov_drv_test_must_tree(w, pkg1, cas, "aba1 after restore"), want1_a)
+
+  // 2. @embed read A -> B -> A ancestor directory swap.
+  let pkg2 = d + "/pkg2"
+  prov_drv_test_must_write(w, pkg2 + "/pion.toml", "[package]\nname = \"aba2\"\nversion = \"0.1.0\"\n")
+  prov_drv_test_must_write(w, pkg2 + "/main.pion", "pub const E : Bytes = include_bytes(\"assets/data.bin\")\n")
+  prov_drv_test_must_write(w, pkg2 + "/assets/data.bin", "embed-A-payload")
+  prov_drv_test_must_write(w, d + "/alt2/data.bin", "embed-B-payload")
+  let want2_a = prov_drv_test_must_tree(w, pkg2, "", "aba2 A")
+  let spec2 = pkg2 + "/assets/data.bin|" + pkg2 + "/assets|" + d + "/alt2|" + d + "/bak2"
+  let got2_swap = match drv_prov_tree_sha256(w, pkg2, cache_dir=cas, test_aba_swap=spec2) {
+    Ok(h) => h
+    Err(e) => panic("aba2 swap: " + e)
+  }
+  assert_true(got2_swap != want2_a, "aba2 swap must read alt B")
+  assert_eq(prov_drv_test_must_tree(w, pkg2, cas, "aba2 after restore"), want2_a)
+
+  // 3. drv_prov_layer1_files object read A -> B -> A ancestor directory swap.
+  let active3 = d + "/active_objs"
+  let alt3 = d + "/alt_objs"
+  let bak3 = d + "/bak_objs"
+  let obj_a = active3 + "/u0.o"
+  prov_drv_test_must_write(w, obj_a, "layer1-object-A")
+  prov_drv_test_must_write(w, alt3 + "/u0.o", "layer1-object-B")
+  let grps3 = [("pkg_a", 1)]
+  let want3_a = prov_drv_test_must_pl1(w, [obj_a], grps3, "", "aba3 A")
+  let spec3 = obj_a + "|" + active3 + "|" + alt3 + "|" + bak3
+  let got3_swap = match drv_prov_layer1_files(w, [obj_a], grps3, cache_dir=cas, test_aba_swap=spec3) {
+    Ok(h) => h
+    Err(e) => panic("aba3 swap: " + e)
+  }
+  assert_true(got3_swap != want3_a, "aba3 swap must read alt B")
+  assert_eq(prov_drv_test_must_pl1(w, [obj_a], grps3, cas, "aba3 after restore"), want3_a)
+
+  prov_drv_test_restore_env("PION_TEST_STAT_RACY_MS", saved_racy)
+  drv_rm_rf(w, d)
+}
+
+///|
+test "provenance hstat cache skips recording inside racy window" (w : World) {
+  let d = cas_batch_test_dir(w)
+  let pkg = d + "/pkg"
+  let cas = d + "/cas"
+  let obj = d + "/racy.o"
+  let saved_racy = env_get(w, "PION_TEST_STAT_RACY_MS")
+  drv_setenv("PION_TEST_STAT_RACY_MS", "60000")
+
+  prov_drv_test_seed_ptree_pkg(w, pkg)
+  prov_drv_test_must_write(w, obj, "fresh-object-inside-racy-window")
+
+  let cold_tree = prov_drv_test_must_tree(w, pkg, "", "racy cold tree")
+  let got_tree = prov_drv_test_must_tree(w, pkg, cas, "racy cached tree")
+  assert_eq(got_tree, cold_tree)
+  assert_eq(drv_lstat_kind(prov_drv_test_ptree_path(w, pkg, cas)), 0)
+
+  let cold_pl1 = prov_drv_test_must_pl1(w, [obj], [("racy", 1)], "", "racy cold pl1")
+  let got_pl1 = prov_drv_test_must_pl1(w, [obj], [("racy", 1)], cas, "racy cached pl1")
+  assert_eq(got_pl1, cold_pl1)
+  assert_eq(drv_lstat_kind(prov_drv_test_pl1_path([obj], [("racy", 1)], cas)), 0)
+
+  prov_drv_test_restore_env("PION_TEST_STAT_RACY_MS", saved_racy)
+  drv_rm_rf(w, d)
+}
+
+///|
+test "provenance hstat cache skips writes when index lock or index.tsv is unavailable" (w : World) {
+  let d = cas_batch_test_dir(w)
+  let pkg = d + "/pkg"
+  let obj = d + "/u0.o"
+  let saved_racy = env_get(w, "PION_TEST_STAT_RACY_MS")
+  drv_setenv("PION_TEST_STAT_RACY_MS", "0")
+
+  prov_drv_test_seed_ptree_pkg(w, pkg)
+  prov_drv_test_must_write(w, obj, "object-payload-lock-check")
+  let cold_tree = prov_drv_test_must_tree(w, pkg, "", "cold tree")
+  let cold_pl1 = prov_drv_test_must_pl1(w, [obj], [("lockchk", 1)], "", "cold pl1")
+
+  // Case A: index.tsv.lock is a directory (unlockable).
+  let cas_a = d + "/cas_lock_dir"
+  fs_mkdir_p(w, cas_a + "/index.tsv.lock")
+  assert_eq(prov_drv_test_must_tree(w, pkg, cas_a, "tree unlockable"), cold_tree)
+  assert_eq(prov_drv_test_must_pl1(w, [obj], [("lockchk", 1)], cas_a, "pl1 unlockable"), cold_pl1)
+  assert_eq(drv_lstat_kind(cas_a + "/hstat"), 0)
+
+  // Case B: index.tsv is a directory while index.tsv.lock is lockable.
+  let cas_b = d + "/cas_index_dir"
+  fs_mkdir_p(w, cas_b + "/index.tsv")
+  assert_eq(prov_drv_test_must_tree(w, pkg, cas_b, "tree bad index"), cold_tree)
+  assert_eq(prov_drv_test_must_pl1(w, [obj], [("lockchk", 1)], cas_b, "pl1 bad index"), cold_pl1)
+  assert_eq(drv_lstat_kind(cas_b + "/hstat"), 0)
+
+  prov_drv_test_restore_env("PION_TEST_STAT_RACY_MS", saved_racy)
+  drv_rm_rf(w, d)
 }
