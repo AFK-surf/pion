@@ -4694,7 +4694,8 @@ each has `*_test.pion` tests and is `pionc fmt --check` clean.
     Linux / Android `uname` release, the kernel version;
     Windows `"<major>.<minor>.<build>"` from `RtlGetVersion`, looked up with `GetProcAddress(GetModuleHandleW(L"ntdll.dll"))` so the import table does not grow), `hostname(w) -> Result[String, IoError]` (`gethostname` / `GetComputerNameExW(ComputerNameDnsHostname)`), `cpu_count(w) -> Int` (≥ 1: Linux / Android `sched_getaffinity` + `CPU_COUNT`, falling back to `sysconf(_SC_NPROCESSORS_ONLN)`, which macOS / iOS use;
     Windows the popcount of `GetProcessAffinityMask` with one processor group, else `GetActiveProcessorCount(ALL_PROCESSOR_GROUPS)`;
-    cgroup CPU quotas are not applied). Arguments and environment reads are the built-ins `world_args` / `env_get`;
+    on Linux / Android, capped by the tightest readable cgroup v2 `cpu.max` quota, rounded up to a whole CPU, along the process's cgroup and its ancestors under `/sys/fs/cgroup`).
+    Arguments and environment reads are the built-ins `world_args` / `env_get`;
     monotonic and wall-clock time are the built-ins `clock_monotonic_us` / `clock_now_ms`.
   - `utc_offset(w, unix_secs : Int64) -> Result[Int, IoError]`: the local time zone's offset from UTC in seconds at that instant, daylight saving included, east positive.
     POSIX `tzset()` + `localtime_r` → `tm_gmtoff` (honours `TZ`, re-read every call);

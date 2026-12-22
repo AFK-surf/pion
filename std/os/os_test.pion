@@ -1,5 +1,5 @@
-///| std/os in-process tests (POSIX + Windows). `test` blocks have no `World`,
-///| so they drive the `*_impl` / C layer; cross-process cases (Unicode argv and
+///| std/os in-process tests (POSIX + Windows). Tests without `World` drive
+///| the `*_impl` / C layer; cross-process cases (Unicode argv and
 ///| env round trips through `env_get` in a real child, binary stdin, console
 ///| control events, tty under a PTY, `std/proc` inherit mode) run in
 ///| `std/os/e2e/run_e2e.sh`. Errors of the APIs that return `ioerr::IoError`
@@ -505,7 +505,7 @@ test "known directories follow XDG / macOS / Windows rules and never guess" {
   expect_dir_err(known_dir_impl(2, "windows", none), "%LocalAppData% is not defined", "windows cache unset")
 }
 
-test "os_name, arch, os_version, hostname and cpu_count describe this machine" {
+test "os_name, arch, os_version, hostname and cpu_count describe this machine" (w : World) {
   let name = os_name()
   debug_assert(
     name == "linux" || name == "macos" || name == "windows" || name == "ios" || name == "android",
@@ -522,7 +522,66 @@ test "os_name, arch, os_version, hostname and cpu_count describe this machine" {
     Ok(h) => debug_assert(h.length() > 0, "hostname empty")
     Err(e) => debug_assert(false, "hostname failed: " + e.message)
   }
-  debug_assert(c_os_cpu_count() >= 1, "cpu_count >= 1")
+  debug_assert(cpu_count(w) >= 1, "cpu_count >= 1")
+}
+
+test "cgroup v2 membership uses the unified line and rejects traversal" {
+  debug_assert(cgroup_v2_path("0::/user.slice/foo\n") == Some("/user.slice/foo"))
+  debug_assert(cgroup_v2_path("0::/\n") == Some("/"))
+  debug_assert(cgroup_v2_path("2:cpu:/legacy\n0::/a:b\n1:name=systemd:/legacy\n") == Some("/a:b"))
+  debug_assert(cgroup_v2_path("\r\n \t0:: /a b/crlf \t\r\n") == Some("/a b/crlf"))
+  debug_assert(cgroup_v2_path("2:cpu:/legacy\n") == None)
+  debug_assert(cgroup_v2_path("0::relative\n") == None)
+  debug_assert(cgroup_v2_path("0::/a/../b\n") == None)
+  debug_assert(cgroup_v2_path("0::/..\n") == None)
+  debug_assert(cgroup_v2_path("0::/a..b\n") == Some("/a..b"))
+  debug_assert(cgroup_v2_path("0::/a\0b\n") == None)
+}
+
+test "cgroup v2 cpu.max rounds positive quotas up in Int64" {
+  let cases : Array[(String, Option[Int64])] = [
+    ("max 100000", None),
+    ("50000 100000", Some(1L)),
+    ("100000 100000", Some(1L)),
+    ("100001 100000", Some(2L)),
+    ("250000 100000", Some(3L)),
+    ("400000 100000", Some(4L)),
+    (" \t250000 \t 100000\r\n", Some(3L)),
+    ("0 100000", None),
+    ("-1 100000", None),
+    ("100000 0", None),
+    ("100000 -1", None),
+    ("100000", None),
+    ("100000 100000 extra", None),
+    ("abc 100000", None),
+    ("", None),
+    ("9223372036854775808 100000", None),
+    ("9223372036854775807 1", Some(9223372036854775807L)),
+    ("9223372036854775807 9223372036854775806", Some(2L)),
+  ]
+  for pair in cases {
+    let (text, want) = pair
+    debug_assert(cgroup_cpu_max(text) == want, "cpu.max: " + text)
+  }
+}
+
+test "cgroup v2 cpu.max considers every ancestor and preserves a tighter affinity mask" {
+  let paths = cgroup_cpu_max_paths("/parent/child")
+  debug_assert(paths.length() == 3)
+  debug_assert(paths[0] == "/sys/fs/cgroup/parent/child/cpu.max")
+  debug_assert(paths[1] == "/sys/fs/cgroup/parent/cpu.max")
+  debug_assert(paths[2] == "/sys/fs/cgroup/cpu.max")
+  let root = cgroup_cpu_max_paths("/")
+  debug_assert(root.length() == 1 && root[0] == "/sys/fs/cgroup/cpu.max")
+
+  let unlimited = cgroup_cpu_max("max 100000")
+  let tight = cgroup_cpu_max("100001 100000")
+  let loose = cgroup_cpu_max("400000 100000")
+  debug_assert(clamp_cpu_count(clamp_cpu_count(8, loose), tight) == 2, "parent quota wins")
+  debug_assert(clamp_cpu_count(clamp_cpu_count(8, tight), loose) == 2, "child quota wins")
+  debug_assert(clamp_cpu_count(clamp_cpu_count(2, loose), unlimited) == 2, "affinity wins")
+  debug_assert(clamp_cpu_count(clamp_cpu_count(8, unlimited), unlimited) == 8, "unlimited")
+  debug_assert(clamp_cpu_count(8, cgroup_cpu_max("9223372036854775807 1")) == 8, "narrow after clipping")
 }
 
 /// `want = None`: must be `Err`.
