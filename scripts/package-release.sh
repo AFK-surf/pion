@@ -150,12 +150,14 @@ import gzip, os, sys, tarfile, time, zipfile
 from pathlib import Path
 
 root, out = sys.argv[1:]
-epoch = int(os.environ.get("SOURCE_DATE_EPOCH", "0"))
+epoch = int(os.environ.get("SOURCE_DATE_EPOCH") or "0")
 if epoch < 0:
     sys.exit("SOURCE_DATE_EPOCH must be non-negative")
 
 
 def entries(path):
+    if path.is_symlink():
+        sys.exit(f"symlink in release archive: {path}")
     yield path
     if path.is_dir():
         for child in path.iterdir():
@@ -169,6 +171,8 @@ def mode(path):
     return 0o755 if path.is_dir() or path.parent == Path(root, "bin") else 0o644
 
 
+# For byte-identical ZIP and gzip output, pin the exact zlib implementation
+# and version. The same level and even the same library family are insufficient.
 if out.endswith(".zip"):
     # DOS dates start at 1980-01-01 and use two-second resolution.
     stamp = time.gmtime(max(epoch, 315532800))[:6]

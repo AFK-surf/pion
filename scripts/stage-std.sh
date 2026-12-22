@@ -27,9 +27,11 @@ done
 find -H "$@" \( -name '.*' -o -name e2e \) -prune -o -type f -exec sh -ec '
   for path do
     rel=${path#./*/}
+    case "${path##*/}" in *_test_*|*_test.*) continue ;; esac
     case "$rel" in
-      *_test_*|*_test.*) continue ;;
-      pion.toml|src/*.pion|csrc/*.c|csrc/*.h|csrc/*.cc|csrc/*.cpp|csrc/*.hpp|csrc/*.m|csrc/*.mm|csrc/*.S) ;;
+      pion.toml|src/*.pion|csrc/*.c|csrc/*.h|csrc/*.cc|csrc/*.cpp|csrc/*.hpp|csrc/*.hh|csrc/*.hxx|csrc/*.inc|csrc/*.m|csrc/*.mm|csrc/*.S) ;;
+      csrc/*.o|csrc/*.orig|csrc/*~) continue ;;
+      csrc/*) echo "FAIL: unknown standard library csrc extension: $path" >&2; exit 1 ;;
       */*) continue ;;
       *.pion) ;;
       *) continue ;;

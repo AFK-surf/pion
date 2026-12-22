@@ -49,19 +49,27 @@ done
 exit 1
 """, 0o755)
 
-        def identity(arch="x86_64"):
-            subprocess.run(["sh", "scripts/build-qbe.sh"], cwd=self.work, check=True,
-                           env=dict(self.env, CC=str(cc), MSYSTEM_CARCH=arch),
-                           stdout=subprocess.DEVNULL)
-            args = (self.work / "out/qbe-build/main.o").read_text()
-            return re.search(r'PION_QBE_SRC_ID="([0-9a-f]{64})"', args)[1]
-
-        original = identity()
+        script = self.work / "scripts/build-qbe.sh"
+        env = dict(self.env, CC=str(cc))
+        subprocess.run(["sh", script], cwd=self.work, check=True, env=env, stdout=subprocess.DEVNULL)
+        args = (self.work / "out/qbe-build/main.o").read_text()
+        original = re.search(r'PION_QBE_SRC_ID="([0-9a-f]{64})"', args)[1]
         print("QBE Windows x64", original)
         with self.subTest("Zig stack"):
             link = (self.work / "out/qbe").read_text()
             self.assertIn("-Wl,--stack,16777216", link)
             self.assertNotIn("--no-insert-timestamp", link)
+        # The remaining cases exercise the fingerprint only. Run the same
+        # script through its ID calculation without another compile/link pass.
+        body = script.read_text()
+        script.write_text(body[:body.index('\nQBE_ID_DEF=')] + '\necho "$QBE_SRC_ID"\n')
+
+        def identity(arch="x86_64"):
+            digest = subprocess.check_output(["sh", script], cwd=self.work, text=True,
+                                             env=dict(env, MSYSTEM_CARCH=arch)).strip()
+            self.assertRegex(digest, r"^[0-9a-f]{64}$")
+            return digest
+
         for name in ("scratch.h", "extra.c"):
             with self.subTest(unused=name):
                 path = src / name
@@ -82,8 +90,16 @@ exit 1
             path.write_bytes(before)
         self.assertNotEqual(crlf, identity("aarch64"))  # generated config.h
 
+        write(src / "amd64/new.h", "/* new */")
+        with (src / "amd64/all.h").open("a") as f:
+            f.write('\n # include "new.h"\n')
+        proc = subprocess.run(["sh", script], cwd=self.work, env=env, capture_output=True)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn(b"unlisted QBE include 'new.h'", proc.stderr)
+
     def test_stage(self):
-        keep = ["pion.toml", "lib.pion", "src/sub.pion", "csrc/a.c", "csrc/sub/a.h"]
+        keep = ["pion.toml", "lib.pion", "src/sub.pion", "csrc/a.c", "csrc/sub/a.h",
+                "csrc/not_test_data/a.inc", "src/not_test_data/lib.pion"]
         junk = [".DS_Store", ".tmp.pion", "lib.pion.orig", "lib_test.pion", "a.pion~",
                 "csrc/a.o", "csrc/a.c.orig", "csrc/a_test_win.c", "csrc/a_test.c",
                 "e2e/test.pion", "size/demo/pion.toml", "size/demo/main.pion", "testdata/x.bin"]
@@ -100,20 +116,35 @@ exit 1
                               for p in dest.rglob("*") if p.is_file()},
                              {"pkg/" + name: name for name in keep})
 
+        unknown = src / "pkg/csrc/new.xyz"
+        write(unknown, "new source")
+        proc = subprocess.run([*stage, src, dest], env=env, capture_output=True)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn(b"csrc/new.xyz", proc.stderr)
+        unknown.unlink()
+
         write(src / "pkg/bad\nname.pion", "junk")
         proc = subprocess.run([*stage, src, dest], env=env, stderr=subprocess.PIPE)
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn(b"control character", proc.stderr)
 
-    def package(self, win, epoch, index):
+    def package(self, win, epoch, index, symlink=False):
         root = self.work / ("short", "a longer path")[index]
         for name in ("python", "win-arch", "toolchain", "stage-std", "package-release"):
             body = (ROOT / f"scripts/{name}.sh").read_text()
             # Stop after writing the checksum. The normal self-check needs a real
             # native compiler, covered by tests/e2e/p32a_toolchain.
-            write(root / f"scripts/{name}.sh", body.split("# --- Mandatory zero-env")[0])
-        for path in ("runtime", "std"):
-            shutil.copytree(ROOT / path, root / path)
+            body = body.split("# --- Mandatory zero-env")[0]
+            if name == "stage-std" and symlink:
+                body += '\nln -s . "$DST/loop"\n'
+            write(root / f"scripts/{name}.sh", body)
+        # Keep the runtime file set, using the same small payloads as the
+        # dummy binaries so repeated archive tests don't compress full sources.
+        for path in (ROOT / "runtime").glob("pion_*"):
+            if path.is_file():
+                write(root / "runtime" / path.name, path.name)
+        write(root / "std/pkg/pion.toml", '[package]\nname = "pkg"\n')
+        write(root / "std/pkg/src/lib.pion", "// contents")
         for path in ("LICENSE", "THIRD_PARTY_NOTICES.md", "vendor/qbe/LICENSE",
                      "out/pionc", "out/qbe", "out/libpionrt.a", "out/libpionrt_prof.a"):
             write(root / path, path)
@@ -124,13 +155,23 @@ exit 1
                    TZ=("UTC", "EST5")[index], TMPDIR=str(root))
         if epoch:
             env["SOURCE_DATE_EPOCH"] = str(epoch)
+        elif index:
+            env["SOURCE_DATE_EPOCH"] = ""  # equivalent to unset
         mask = ("022", "077")[index]
-        subprocess.run(["sh", "-c", f"umask {mask} && sh scripts/package-release.sh"],
-                       cwd=root, check=True, env=env, stdout=subprocess.DEVNULL)
+        cmd = ["sh", "-c", f"umask {mask} && sh scripts/package-release.sh"]
+        if symlink:
+            proc = subprocess.run(cmd, cwd=root, env=env, capture_output=True)
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn(b"symlink in release archive:", proc.stderr)
+            return
+        subprocess.run(cmd, cwd=root, check=True, env=env, stdout=subprocess.DEVNULL)
         archive = next((root / "dist").glob("*.zip" if win else "*.tar.gz"))
         digest = hashlib.sha256(archive.read_bytes()).hexdigest()
         self.assertEqual(Path(str(archive) + ".sha256").read_text().split()[0], digest)
         return archive, digest
+
+    def test_symlink(self):
+        self.package(False, 0, 0, symlink=True)
 
     def test_archives(self):
         for win in (False, True):
