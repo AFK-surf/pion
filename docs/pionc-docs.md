@@ -352,7 +352,7 @@ Reuse registry packages before writing parsers or codecs.
 
 ### cache | - | §6 | pionc cache
 Build CAS: `$PION_CACHE_DIR`. Git/registry: `$PION_DEP_CACHE_DIR` or `$PION_GIT_CACHE_DIR`/`$PION_REGISTRY_CACHE_DIR`. Remote HTTP CAS: `$PION_REMOTE_CAS_URL` (`*_TOKEN`, `*_READONLY=1`, `*_TIMEOUT_MS`; off with `--offline`).
-CI: `KEY=$(pionc cache key --slot linux --locks pion.lock)`. Restore via `pionc cache key --json` → `restore_prefix`. Before saving run `pionc cache pack-ci --locks pion.lock [--drop-testbin] [--drop-testmeta] [--drop-testres] [--drop-bin] [--used-since <restore time>] [--max-mb N]` to avoid manual cache pruning.
+CI: `KEY=$(pionc cache key --slot linux --locks pion.lock)`. Restore via `pionc cache key --json` → `restore_prefix`. Before saving run `pionc cache pack-ci --locks pion.lock [--drop-testbin] [--drop-testmeta] [--drop-testres] [--drop-reachfp] [--drop-bin] [--used-since <restore time>] [--max-mb N]` to avoid manual cache pruning.
 
 ### clean | - | §6 | pionc clean
 

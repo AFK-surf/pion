@@ -403,6 +403,7 @@ fn drv_cache_clear_impl(
   let s_bbin = drv_clear_dir_files(world, drv_join_path(cache_dir, "benchbin"))
   let s_tmeta = drv_clear_dir_files(world, drv_join_path(cache_dir, "testmeta"))
   let s_tres = drv_clear_dir_files(world, drv_join_path(cache_dir, "testres"))
+  let s_rfp = drv_clear_dir_files(world, drv_join_path(cache_dir, "reachfp"))
   let s_lean = drv_clear_dir_files(world, drv_join_path(cache_dir, "lean"))
   let s_sig = drv_clear_dir_files(world, drv_join_path(cache_dir, "sig"))
   let s_ssa = drv_clear_dir_files(world, drv_join_path(cache_dir, "ssa"))
@@ -427,6 +428,7 @@ fn drv_cache_clear_impl(
   s_prov.files + s_bbin.files +
   s_tmeta.files +
   s_tres.files +
+  s_rfp.files +
   s_schedule.files +
   s_lean.files +
   s_sig.files +
@@ -443,6 +445,7 @@ fn drv_cache_clear_impl(
   s_prov.bytes + s_bbin.bytes +
   s_tmeta.bytes +
   s_tres.bytes +
+  s_rfp.bytes +
   s_schedule.bytes +
   s_lean.bytes +
   s_sig.bytes +
@@ -714,10 +717,12 @@ fn drv_run_cache_cmd(world : World, args : Array[String]) -> Int {
     let s_prov = drv_bucket_stats(world, cache_dir, "prov")
     let s_bin3 = drv_bucket_stats(world, cache_dir, "benchbin")
     let s_tmeta0 = drv_bucket_stats(world, cache_dir, "testmeta")
-    // Cached pure-test passes (`testres/`) count with the test metadata.
+    // Cached pure-test passes (`testres/`) and reachability fingerprints
+    // (`reachfp/`) count with the test metadata.
     let s_tres = drv_bucket_stats(world, cache_dir, "testres")
+    let s_rfp = drv_bucket_stats(world, cache_dir, "reachfp")
     let s_schedule = drv_bucket_stats(world, cache_dir, "test-schedule")
-    let s_tmeta = DrvDirStats::{ files: s_tmeta0.files + s_tres.files + s_schedule.files, bytes: s_tmeta0.bytes + s_tres.bytes + s_schedule.bytes }
+    let s_tmeta = DrvDirStats::{ files: s_tmeta0.files + s_tres.files + s_rfp.files + s_schedule.files, bytes: s_tmeta0.bytes + s_tres.bytes + s_rfp.bytes + s_schedule.bytes }
     let s_lean = drv_bucket_stats(world, cache_dir, "lean")
     let s_sig1 = drv_bucket_stats(world, cache_dir, "sig")
     let s_sig2 = drv_bucket_stats(world, cache_dir, "usig")
@@ -1925,7 +1930,7 @@ fn drv_pack_ci_note_dir(
 /// eviction removed.
 fn drv_pack_ci_cas_bucket_totals(world : World, cache_dir : String) -> (Int, Int64) {
   let buckets = [
-    "obj", "rt", "bin", "prov", "testbin", "benchbin", "testmeta", "testres", "sig", "usig", "ssa", "lean",
+    "obj", "rt", "bin", "prov", "testbin", "benchbin", "testmeta", "testres", "reachfp", "sig", "usig", "ssa", "lean",
     "ccver", "hstat", "test-schedule", "v1/prof_bm", "v1/cliid",
   ]
   let mut f = 0
@@ -2015,7 +2020,8 @@ fn drv_pack_ci_keeps_in_dropped(bucket : String, name : String) -> Bool {
 /// `trash/`) is always dropped; `ssa/` (Wasm32's primary CAS artefact; its
 /// `.syms` and `.reach` sidecars stay), `testbin/` (linked test executables;
 /// reusable `testbin/*.o`, `testbin/*.reach` and `testmeta/` entries stay),
-/// `testmeta/`, `testres/` (cached pure-test passes) and `bin/` only on request;
+/// `testmeta/`, `testres/` (cached pure-test passes), `reachfp/` (cached
+/// per-package reachability fingerprints) and `bin/` only on request;
 /// `--locks` evicts checkouts no lockfile references; `--max-mb` LRU-trims the
 /// rest. Live peers are respected throughout: pinned CAS keys, locked stages,
 /// pinned or locked git checkouts and repos are never touched.
@@ -2033,6 +2039,7 @@ fn drv_run_cache_pack_ci(world : World, args : Array[String], start : Int) -> In
   let mut drop_testbin = false
   let mut drop_testmeta = false
   let mut drop_testres = false
+  let mut drop_reachfp = false
   let mut drop_bin = false
   let mut drop_ssa = false
   let mut max_mb = -1L
@@ -2066,6 +2073,11 @@ fn drv_run_cache_pack_ci(world : World, args : Array[String], start : Int) -> In
     }
     if a == "--drop-testres" {
       drop_testres = true
+      i = i + 1
+      continue
+    }
+    if a == "--drop-reachfp" {
+      drop_reachfp = true
       i = i + 1
       continue
     }
@@ -2251,6 +2263,9 @@ fn drv_run_cache_pack_ci(world : World, args : Array[String], start : Int) -> In
     }
     if drop_testres {
       drop.push("testres")
+    }
+    if drop_reachfp {
+      drop.push("reachfp")
     }
     if drop_bin {
       drop.push("bin")
@@ -2513,7 +2528,7 @@ fn drv_run_cache_pack_ci(world : World, args : Array[String], start : Int) -> In
     let (f5, b5) = drv_cas_reap_transients(
       world,
       cache_dir,
-      ["", "obj", "rt", "bin", "prov", "testbin", "benchbin", "testmeta", "testres", "sig", "usig", "ssa", "lean", "ccver", "hstat", "test-schedule"],
+      ["", "obj", "rt", "bin", "prov", "testbin", "benchbin", "testmeta", "testres", "reachfp", "sig", "usig", "ssa", "lean", "ccver", "hstat", "test-schedule"],
       now,
       0L,
     )
@@ -2903,6 +2918,7 @@ fn drv_run_doctor_cmd(world : World, args : Array[String]) -> Int {
   let st_tmeta = drv_bucket_stats(world, cache_dir, "testmeta")
   let st_schedule = drv_bucket_stats(world, cache_dir, "test-schedule")
   let st_tres = drv_bucket_stats(world, cache_dir, "testres")
+  let st_rfp = drv_bucket_stats(world, cache_dir, "reachfp")
   let st_lean = drv_bucket_stats(world, cache_dir, "lean")
   let st_sig = drv_bucket_stats(world, cache_dir, "sig")
   let st_usig = drv_bucket_stats(world, cache_dir, "usig")
@@ -2915,6 +2931,7 @@ fn drv_run_doctor_cmd(world : World, args : Array[String]) -> Int {
   st_prov.files + st_bbin.files +
   st_tmeta.files +
   st_tres.files +
+  st_rfp.files +
   st_schedule.files +
   st_lean.files +
   st_sig.files +
@@ -2928,6 +2945,7 @@ fn drv_run_doctor_cmd(world : World, args : Array[String]) -> Int {
   st_prov.bytes + st_bbin.bytes +
   st_tmeta.bytes +
   st_tres.bytes +
+  st_rfp.bytes +
   st_schedule.bytes +
   st_lean.bytes +
   st_sig.bytes +

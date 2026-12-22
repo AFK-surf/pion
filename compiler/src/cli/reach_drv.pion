@@ -892,6 +892,222 @@ fn drv_reach_eval_pkg_fingerprints(
 }
 
 ///|
+fn drv_reachfp_is_hex64(s : String) -> Bool {
+  s.length() == 64 && drv_is_lower_hex_slice(s, 0, 64)
+}
+
+///|
+fn drv_reachfp_lp(sb : StringBuilder, s : String) -> Unit {
+  sb.write_string(s.length().to_string())
+  sb.write_char(':')
+  sb.write_string(s)
+  sb.write_char(';')
+}
+
+///|
+/// Content-addressed key for `$PION_CACHE_DIR/reachfp/<key>` covering every
+/// input of `reach_compute_pkg_fingerprints` (returns `""` to fail closed when
+/// any required input is missing or misaligned).
+fn drv_reachfp_key(info : DrvReachPkgInfo) -> String {
+  if !info.has_tests || info.reach_err.length() > 0 {
+    return ""
+  }
+  let ndep = info.dep_keys.length()
+  if info.host_fp.length() == 0 ||
+    info.stable_id.length() == 0 ||
+    info.test_okey.length() == 0 ||
+    info.test_reach_path.length() == 0 ||
+    info.all_test_names.length() == 0 ||
+    info.dep_sids.length() != ndep ||
+    info.dep_lids.length() != ndep ||
+    info.dep_cidxs.length() != ndep ||
+    info.dep_reach_paths.length() != ndep {
+    return ""
+  }
+  let sb = StringBuilder()
+  drv_reachfp_lp(sb, "reachfp-v1")
+  drv_reachfp_lp(sb, info.host_fp)
+  drv_reachfp_lp(sb, info.stable_id)
+  drv_reachfp_lp(sb, "testobj")
+  drv_reachfp_lp(sb, info.test_okey)
+  drv_reachfp_lp(sb, ndep.to_string())
+  let mut i = 0
+  while i < ndep {
+    if info.dep_keys[i].length() == 0 {
+      return ""
+    }
+    drv_reachfp_lp(sb, info.dep_sids[i])
+    drv_reachfp_lp(sb, info.dep_lids[i])
+    drv_reachfp_lp(sb, info.dep_cidxs[i].to_string())
+    drv_reachfp_lp(sb, info.dep_keys[i])
+    i = i + 1
+  }
+  drv_reachfp_lp(sb, info.all_test_names.length().to_string())
+  let mut ti = 0
+  while ti < info.all_test_names.length() {
+    drv_reachfp_lp(sb, info.all_test_names[ti])
+    ti = ti + 1
+  }
+  drv_reachfp_lp(sb, if info.has_opaque_native { "1" } else { "0" })
+  drv_reachfp_lp(sb, if info.opaque_exports_incomplete { "1" } else { "0" })
+  drv_sha256_str(sb.to_string())
+}
+
+///|
+/// Serializes a verified `ReachPkgFingerprints` result with a trailing SHA-256
+/// digest (returns `""` if fields are inconsistent or malformed).
+fn drv_reachfp_format(fps : ReachPkgFingerprints) -> String {
+  let n = fps.test_names.length()
+  if fps.test_fps.length() != n || fps.test_pure.length() != n {
+    return ""
+  }
+  if fps.init_order_fp.length() > 0 && !drv_reachfp_is_hex64(fps.init_order_fp) {
+    return ""
+  }
+  if fps.opaque_exports_fp.length() > 0 && !drv_reachfp_is_hex64(fps.opaque_exports_fp) {
+    return ""
+  }
+  let sb = StringBuilder()
+  sb.write_string("reachfp-v1\n")
+  sb.write_string(fps.init_order_fp)
+  sb.write_char('\n')
+  sb.write_string(fps.opaque_exports_fp)
+  sb.write_char('\n')
+  sb.write_string(n.to_string())
+  sb.write_char('\n')
+  let mut i = 0
+  while i < n {
+    if !drv_reachfp_is_hex64(fps.test_fps[i]) {
+      return ""
+    }
+    sb.write_string(if fps.test_pure[i] { "1\t" } else { "0\t" })
+    sb.write_string(fps.test_fps[i])
+    sb.write_char('\t')
+    sb.write_string(drv_testmeta_escape(fps.test_names[i]))
+    sb.write_char('\n')
+    i = i + 1
+  }
+  let payload = sb.to_string()
+  payload + drv_sha256_str(payload) + "\n"
+}
+
+///|
+/// Parses and strictly validates a `reachfp-v1` entry against `expected_names`.
+fn drv_reachfp_parse(
+  txt : String,
+  expected_names : Array[String],
+) -> Option[ReachPkgFingerprints] {
+  let total = txt.length()
+  if total < 66 {
+    return None
+  }
+  let end = total - 1
+  if str_code_at(txt, end) != 10 || str_code_at(txt, end - 65) != 10 {
+    return None
+  }
+  let digest = slice_str(txt, end - 64, end)
+  if !drv_reachfp_is_hex64(digest) {
+    return None
+  }
+  let payload = slice_str(txt, 0, end - 64)
+  if drv_sha256_str(payload) != digest {
+    return None
+  }
+  let lines = drv_split_char(payload, 10)
+  let mut nlines = lines.length()
+  if nlines > 0 && lines[nlines - 1].length() == 0 {
+    nlines = nlines - 1
+  }
+  let n = expected_names.length()
+  if nlines != 4 + n || lines[0] != "reachfp-v1" {
+    return None
+  }
+  let init_order_fp = lines[1]
+  if init_order_fp.length() > 0 && !drv_reachfp_is_hex64(init_order_fp) {
+    return None
+  }
+  let opaque_exports_fp = lines[2]
+  if opaque_exports_fp.length() > 0 && !drv_reachfp_is_hex64(opaque_exports_fp) {
+    return None
+  }
+  if lines[3] != n.to_string() {
+    return None
+  }
+  let test_names : Array[String] = Array::with_capacity(n)
+  let test_fps : Array[String] = Array::with_capacity(n)
+  let test_pure : Array[Bool] = Array::with_capacity(n)
+  let mut i = 0
+  while i < n {
+    let line = lines[4 + i]
+    if line.length() < 67 || str_code_at(line, 1) != 9 || str_code_at(line, 66) != 9 {
+      return None
+    }
+    let pc = str_code_at(line, 0)
+    if pc != 48 && pc != 49 {
+      return None
+    }
+    let fp = slice_str(line, 2, 66)
+    if !drv_reachfp_is_hex64(fp) {
+      return None
+    }
+    let name = match drv_testmeta_unescape(slice_str(line, 67, line.length())) {
+      Some(v) => v
+      None => return None
+    }
+    if name != expected_names[i] {
+      return None
+    }
+    test_names.push(name)
+    test_fps.push(fp)
+    test_pure.push(pc == 49)
+    i = i + 1
+  }
+  Some(ReachPkgFingerprints::{
+    test_names: test_names,
+    test_fps: test_fps,
+    test_pure: test_pure,
+    init_order_fp: init_order_fp,
+    opaque_exports_fp: opaque_exports_fp,
+  })
+}
+
+///|
+/// Reads a regular `reachfp/<key>` entry (never a symlink) and validates it.
+fn drv_reachfp_read(
+  world : World,
+  cache_dir : String,
+  key : String,
+  expected_names : Array[String],
+) -> Option[ReachPkgFingerprints] {
+  let path = cache_dir + "/reachfp/" + key
+  if drv_lstat_kind(path) != 1 {
+    return None
+  }
+  match fs_read(world, path) {
+    Ok(s) => drv_reachfp_parse(s, expected_names)
+    Err(_) => None
+  }
+}
+
+///|
+/// Atomically publishes `reachfp/<key>` (returns `true` on success).
+fn drv_reachfp_write(
+  world : World,
+  cache_dir : String,
+  key : String,
+  fps : ReachPkgFingerprints,
+) -> Bool {
+  let body = drv_reachfp_format(fps)
+  if body.length() == 0 {
+    return false
+  }
+  let dir = cache_dir + "/reachfp"
+  let _ = fs_mkdir_p(world, dir)
+  let path = dir + "/" + key
+  drv_write_cas_text_atomic(world, path, body)
+}
+
+///|
 /// Appends `"selection":<sel_json>` to a `pionc test --json` object (unchanged when empty).
 fn drv_json_with_selection(json : String, sel_json : String) -> String {
   if sel_json.length() == 0 || !drv_ends_with(json, "}") {

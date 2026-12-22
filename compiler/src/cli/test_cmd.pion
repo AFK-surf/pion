@@ -11403,6 +11403,8 @@ fn drv_run_tests_cmd(
         }
       }
       let diff_results : Array[ReachDiffPkgResult] = []
+      let reachfp_seen : Map[String, Bool] = Map::new()
+      let mut reachfp_need_flush = false
       let mut ri = 0
       while ri < ordered_reach_infos.length() {
         let info = ordered_reach_infos[ri]
@@ -11462,8 +11464,44 @@ fn drv_run_tests_cmd(
             init_order_fp: "",
             opaque_exports_fp: "",
           })
-        } else {
+        } else if pin.lock_handle < 0L {
           drv_reach_eval_pkg_fingerprints(world, info, reach_unit_cache)
+        } else {
+          let rfp_key = drv_reachfp_key(info)
+          if rfp_key.length() == 0 {
+            drv_reach_eval_pkg_fingerprints(world, info, reach_unit_cache)
+          } else {
+            let rfp_rk = "reachfp:" + rfp_key
+            match drv_reachfp_read(world, cache_dir, rfp_key, info.all_test_names) {
+              Some(cached_fps) => {
+                if tr_trace {
+                  io_eprintln(world, "[cas] reachfp=" + info.pkg_name + " hit=1")
+                }
+                if !reachfp_seen.contains(rfp_rk) {
+                  reachfp_seen.set(rfp_rk, true)
+                  drv_cas_pin_add(pin, rfp_rk)
+                  reachfp_need_flush = true
+                }
+                Ok(cached_fps)
+              }
+              None => {
+                if tr_trace {
+                  io_eprintln(world, "[cas] reachfp=" + info.pkg_name + " hit=0")
+                }
+                let res = drv_reach_eval_pkg_fingerprints(world, info, reach_unit_cache)
+                match res {
+                  Ok(fps) =>
+                    if drv_reachfp_write(world, cache_dir, rfp_key, fps) && !reachfp_seen.contains(rfp_rk) {
+                      reachfp_seen.set(rfp_rk, true)
+                      drv_cas_pin_add(pin, rfp_rk)
+                      reachfp_need_flush = true
+                    }
+                  Err(_) => ()
+                }
+                res
+              }
+            }
+          }
         }
         if selecting {
           let d = reach_diff_package(
@@ -11527,6 +11565,11 @@ fn drv_run_tests_cmd(
           }
         }
         ri = ri + 1
+      }
+      if pin.lock_handle >= 0L && reachfp_need_flush {
+        // Defer index.tsv recording/LRU touch to drv_cas_post_run_evict so
+        // warm hits avoid an extra index lock and full rewrite mid-run.
+        let _ = drv_cas_pin_flush(world, pin)
       }
       if selecting {
         selection_json = reach_format_selection_json(
