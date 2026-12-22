@@ -2958,8 +2958,13 @@ fn pir_emit_expr_borrowed(pe : PirEmit, e : LExpr, temps : Array[(String, Ty)]) 
         }
         _ => ()
       }
-      let ov = pir_emit_expr_borrowed(pe, obj, temps)
-      match pir_packed_val_info(g, sty) {
+      let packed = pir_packed_val_info(g, sty)
+      let need_rc = pir_needs_rc(g, fty)
+      let will_pin = pe.pin_mut_fields && packed is None && is_mut_field && need_rc && bo_pin_field_hit(g, sty, fname)
+      let ov = if pe.pin_mut_fields && (!need_rc || packed is Some(_) || will_pin) {
+        pir_emit_expr_borrowed_pin(pe, obj, temps, false)
+      } else { pir_emit_expr_borrowed(pe, obj, temps) }
+      match packed {
         Some(info) =>
           qval(
             qbe_unpack_val_field(g, ov.reg, info.field_offs[fidx], info.field_sizes[fidx], info.field_tys[fidx]),
@@ -2969,7 +2974,7 @@ fn pir_emit_expr_borrowed(pe : PirEmit, e : LExpr, temps : Array[(String, Ty)]) 
           let fp = pir_off_ptr(g, ov.reg, fidx * 8)
           let fv = qbe_load_heap_slot(g, fp, fty)
           // Guard against UAF only when a `mut` RC field crosses a user call or match scrutinee.
-          if pe.pin_mut_fields && is_mut_field && pir_needs_rc(g, fty) && bo_pin_field_hit(g, sty, fname) {
+          if will_pin {
             qbe_rc_inc(g, fv, fty)
             pir_push_temp(pe, temps, fv, fty)
           }
@@ -2986,8 +2991,11 @@ fn pir_emit_expr_borrowed(pe : PirEmit, e : LExpr, temps : Array[(String, Ty)]) 
         }
         _ => ()
       }
-      let ov = pir_emit_expr_borrowed(pe, obj, temps)
-      match pir_packed_val_info(g, tty) {
+      let packed = pir_packed_val_info(g, tty)
+      let elem_rc = match (packed, tty) { (None, TTuple(es)) => pir_needs_rc(g, es[idx]); _ => false }
+      let ov = if pe.pin_mut_fields && !elem_rc { pir_emit_expr_borrowed_pin(pe, obj, temps, false) }
+        else { pir_emit_expr_borrowed(pe, obj, temps) }
+      match packed {
         Some(info) => {
           let fty = info.field_tys[idx]
           qval(
