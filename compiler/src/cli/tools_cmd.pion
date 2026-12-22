@@ -6342,7 +6342,9 @@ struct DrvLintCheckedPkg {
   test_paths : Map[String, Bool]
   test_files_parsed : Array[SourceFile]
   owned_files : Map[String, Bool]
+  own_has_target_rules : Bool
   has_target_rules : Bool
+  dep_target_derive_pkgs : Map[String, Bool]
   raw_map : Map[String, String]
   file_target_preds : Map[String, String]
   extra_files : Array[SourceFile]
@@ -6701,6 +6703,89 @@ fn drv_lint_collect_extra_import_files(
 }
 
 ///|
+/// Returns true if `node` has any inactive non-test `[targets]` file for
+/// `active_target` that fails to read/parse, declares a public derive provider
+/// trait (`Show` / `WriteJson` / `FromJson`), or imports a package path absent
+/// from `node`'s active files (which could transitively introduce a derive
+/// provider trait on another target).
+fn drv_lint_dep_has_inactive_derive_provider(
+  world : World,
+  node : PkgNodeInput,
+  active_target : String,
+  overrides : Map[String, String],
+  read_paths : Array[String],
+  disk_snapshots : Map[String, String],
+) -> Bool {
+  if node.target_rules.length() == 0 {
+    return false
+  }
+  let mut active_imp_loaded = false
+  let active_imp_paths : Map[String, Bool] = Map([])
+  let rels = node.target_rules.keys()
+  let mut ri = 0
+  while ri < rels.length() {
+    let rel = rels[ri]
+    if !drv_is_test_source_file(rel) &&
+      !manifest_target_file_active(node.target_rules, rel, active_target) {
+      let fpath = drv_join_path(node.dir, rel)
+      let txt = match overrides.get(fpath) {
+        Some(ov) => ov
+        None =>
+          match fs_read(world, fpath) {
+            Ok(disk_txt) => {
+              drv_lint_record_read(read_paths, disk_snapshots, fpath, disk_txt)
+              disk_txt
+            }
+            Err(_) => return true
+          }
+      }
+      let pr = parse_source(fpath, txt)
+      if pr.diagnostics.length() > 0 {
+        return true
+      }
+      let mut di = 0
+      while di < pr.file.decls.length() {
+        match pr.file.decls[di] {
+          DTrait(td) =>
+            if td.is_pub &&
+              (td.name == "Show" || td.name == "WriteJson" || td.name == "FromJson") {
+              return true
+            }
+          _ => ()
+        }
+        di = di + 1
+      }
+      if pr.file.imports.length() > 0 {
+        if !active_imp_loaded {
+          let mut ai = 0
+          while ai < node.paths.length() && ai < node.sources.length() {
+            let ap = node.paths[ai]
+            let atxt = drv_lint_strip_manifest_suffix(node.sources[ai], node)
+            let apr = parse_source(ap, atxt)
+            let mut aii = 0
+            while aii < apr.file.imports.length() {
+              active_imp_paths.set(apr.file.imports[aii].path, true)
+              aii = aii + 1
+            }
+            ai = ai + 1
+          }
+          active_imp_loaded = true
+        }
+        let mut ii = 0
+        while ii < pr.file.imports.length() {
+          if !active_imp_paths.contains(pr.file.imports[ii].path) {
+            return true
+          }
+          ii = ii + 1
+        }
+      }
+    }
+    ri = ri + 1
+  }
+  false
+}
+
+///|
 fn drv_lint_eval(
   world : World,
   targets : Array[String],
@@ -6856,11 +6941,13 @@ fn drv_lint_eval(
         let stub_paths : Array[String] = []
         let loaded_imported : Array[Option[ImportedPkg]] = []
         let pkg_has_err : Array[Bool] = []
+        let pkg_has_target_derive : Array[Bool] = []
         let mut k = 0
         while k < n {
           stub_paths.push("")
           loaded_imported.push(None)
           pkg_has_err.push(false)
+          pkg_has_target_derive.push(false)
           k = k + 1
         }
         let sig_hashes : Map[String, String] = Map([])
@@ -6875,6 +6962,26 @@ fn drv_lint_eval(
           let node_canon_dir = drv_canon_dir(world, node.dir)
           let is_selected = selected_dirs.contains(node_canon_dir)
           let deps_k = trans_dep_topo[k]
+          let mut has_target_derive = false
+          let mut dti = 0
+          while dti < deps_k.length() {
+            if pkg_has_target_derive[deps_k[dti]] {
+              has_target_derive = true
+              break
+            }
+            dti = dti + 1
+          }
+          if !has_target_derive {
+            has_target_derive = drv_lint_dep_has_inactive_derive_provider(
+              world,
+              node,
+              active_target,
+              overrides,
+              read_paths,
+              disk_snapshots,
+            )
+          }
+          pkg_has_target_derive[k] = has_target_derive
           let mut any_dep_err = false
           let mut di = 0
           while di < deps_k.length() {
@@ -7009,16 +7116,18 @@ fn drv_lint_eval(
               loaded_imported,
               k,
             )
-            let mut pkg_has_target_rules = node.target_rules.length() > 0
-            if !pkg_has_target_rules {
-              let mut tdi = 0
-              while tdi < deps_k.length() {
-                if nodes[topo.order[deps_k[tdi]]].target_rules.length() > 0 {
-                  pkg_has_target_rules = true
-                  break
-                }
-                tdi = tdi + 1
+            let own_has_target_rules = node.target_rules.length() > 0
+            let mut pkg_has_target_rules = own_has_target_rules
+            let dep_target_derive_pkgs : Map[String, Bool] = Map([])
+            let mut tdi = 0
+            while tdi < deps_k.length() {
+              if nodes[topo.order[deps_k[tdi]]].target_rules.length() > 0 {
+                pkg_has_target_rules = true
               }
+              if pkg_has_target_derive[deps_k[tdi]] {
+                dep_target_derive_pkgs.set(nodes[topo.order[deps_k[tdi]]].name, true)
+              }
+              tdi = tdi + 1
             }
             // Register ownership and writable allowlist BEFORE type-checking, while
             // passing the full unfiltered `node.paths` to match `pionc check` 100%.
@@ -7261,7 +7370,9 @@ fn drv_lint_eval(
                   test_paths: test_path_set,
                   test_files_parsed: test_files_parsed,
                   owned_files: owned_files,
+                  own_has_target_rules: own_has_target_rules,
                   has_target_rules: pkg_has_target_rules,
+                  dep_target_derive_pkgs: dep_target_derive_pkgs,
                   raw_map: raw_map,
                   file_target_preds: file_target_preds,
                   extra_files: extra.files,
@@ -7320,7 +7431,9 @@ fn drv_lint_eval(
               [],
               cp.extra_files,
               cp.file_target_preds,
+              cp.own_has_target_rules,
               cp.has_target_rules,
+              cp.dep_target_derive_pkgs,
               cp.extra_incomplete,
             )
             let mut li = 0
@@ -7338,7 +7451,9 @@ fn drv_lint_eval(
               cp.test_files_parsed,
               cp.extra_files,
               cp.file_target_preds,
+              cp.own_has_target_rules,
               cp.has_target_rules,
+              cp.dep_target_derive_pkgs,
               cp.extra_incomplete,
             )
             let mut li = 0
@@ -7356,7 +7471,9 @@ fn drv_lint_eval(
               [],
               cp.extra_files,
               cp.file_target_preds,
+              cp.own_has_target_rules,
               cp.has_target_rules,
+              cp.dep_target_derive_pkgs,
               cp.extra_incomplete,
             )
             li = 0
@@ -7457,7 +7574,7 @@ fn drv_lint_eval(
     })
   }
   let lds = drv_lint_strip_disallowed_edits(
-    lint_package_full(cr.pkg, cr.tc, raw_map, [], [], Map([]), false, false),
+    lint_package_full(cr.pkg, cr.tc, raw_map, [], [], Map([]), false, false, Map([]), false),
     allowed_files,
   )
   Ok(DrvLintEval::{

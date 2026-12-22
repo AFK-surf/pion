@@ -1163,6 +1163,36 @@ fn lint_make_insert_import_edit(
 }
 
 ///|
+fn lint_derive_target_guarded(
+  tc : TypeChecker,
+  file_path : String,
+  file_has_derive : Bool,
+  dep_target_derive_pkgs : Map[String, Bool],
+  al : String,
+) -> Bool {
+  if !file_has_derive || dep_target_derive_pkgs.length() == 0 {
+    return false
+  }
+  let canon = match tc.file_import_aliases.get(file_path) {
+    Some(fm) =>
+      match fm.get(al) {
+        Some(c) => c
+        None =>
+          match tc.import_aliases.get(al) {
+            Some(c) => c
+            None => ""
+          }
+      }
+    None =>
+      match tc.import_aliases.get(al) {
+        Some(c) => c
+        None => ""
+      }
+  }
+  canon.length() > 0 && dep_target_derive_pkgs.contains(canon)
+}
+
+///|
 fn lint_check_imports(
   pkg : Package,
   tc : TypeChecker,
@@ -1172,6 +1202,7 @@ fn lint_check_imports(
   inactive_target_files : Array[SourceFile],
   file_target_preds : Map[String, String],
   has_target_rules : Bool,
+  dep_target_derive_pkgs : Map[String, Bool],
   extra_files_incomplete : Bool,
   out : Array[Diagnostic],
 ) -> Unit {
@@ -1284,9 +1315,14 @@ fn lint_check_imports(
   let has_inactive_targets = inactive_target_files.length() > 0
 
   // 3. Emit L_UNUSED_IMPORT & L_IMPLICIT_IMPORT ONLY for active `pkg.files`.
+  //    When `dep_target_derive_pkgs` is non-empty, files containing `#derive(...)`
+  //    also suppress non-duplicate import deletion and insertion machine edits for
+  //    dependencies whose inactive `[targets]` files may conditionally supply a
+  //    derive provider trait (`Show` / `WriteJson` / `FromJson`) on another target.
   fi = 0
   while fi < pkg.files.length() {
     let f = pkg.files[fi]
+    let file_has_derive = f.derive_count > 0
     let u = usages[fi]
     let f_pred = match file_target_preds.get(f.path) {
       Some(p) => p
@@ -1334,7 +1370,8 @@ fn lint_check_imports(
           seen_pre.set(imp.alias_name, imp.path)
           if !u.first_span.contains(imp.alias_name) &&
             can_del_line &&
-            !pkg_has_implicit_user.contains(imp.alias_name) {
+            !pkg_has_implicit_user.contains(imp.alias_name) &&
+            !lint_derive_target_guarded(tc, f.path, file_has_derive, dep_target_derive_pkgs, imp.alias_name) {
             del_lines.set(imp_toks.spans[ii].start_line, true)
           }
         }
@@ -1383,6 +1420,7 @@ fn lint_check_imports(
               !is_conflicted &&
               !has_target_rules &&
               !extra_files_incomplete &&
+              !lint_derive_target_guarded(tc, f.path, file_has_derive, dep_target_derive_pkgs, imp.alias_name) &&
               line_clean {
               lint_make_delete_import_edit(
                 f.path,
@@ -1428,10 +1466,12 @@ fn lint_check_imports(
           Some(s) => s
           None => span_new(f.path, 1, 1)
         }
-        // Cross-target safety: when the package or any transitive dependency
-        // declares `[targets]` rules, keep diagnostics/fixits but suppress
-        // machine import edits to avoid breaking another target.
+        // Cross-target safety: suppress machine import edits when the linted
+        // package itself declares `[targets]` rules, or in a `#derive(...)` file
+        // when the dependency may conditionally export a derive provider trait
+        // from an inactive `[targets]` file on another target.
         let pred_safe = !has_target_rules &&
+          !lint_derive_target_guarded(tc, f.path, file_has_derive, dep_target_derive_pkgs, al) &&
           (!has_inactive_targets ||
           alias_has_uncond_decl.contains(al) ||
           alias_decl_preds.contains(al + "\n" + f_pred))
@@ -4239,13 +4279,16 @@ pub fn lint_package_full(
   active_extra_files : Array[SourceFile],
   inactive_target_files : Array[SourceFile],
   file_target_preds : Map[String, String],
+  own_has_target_rules : Bool,
   has_target_rules : Bool,
+  dep_target_derive_pkgs : Map[String, Bool],
   extra_files_incomplete : Bool,
 ) -> Array[Diagnostic] {
   // Lint what was written, not the `pub use`-resolved check view.
   let pkg = source_view_pkg(checked_pkg)
   let out : Array[Diagnostic] = []
   let idx_cache : Map[String, LintFileIndex] = Map([])
+  let mut_has_target_rules = own_has_target_rules || has_target_rules
   lint_check_imports(
     pkg,
     tc,
@@ -4254,7 +4297,8 @@ pub fn lint_package_full(
     active_extra_files,
     inactive_target_files,
     file_target_preds,
-    has_target_rules,
+    own_has_target_rules,
+    dep_target_derive_pkgs,
     extra_files_incomplete,
     out,
   )
@@ -4269,19 +4313,19 @@ pub fn lint_package_full(
       match f.decls[di] {
         DStruct(_) => ()
         DEnum(_) => ()
-        DFn(fd) => lint_check_fn_decl(tc, has_target_rules, fd, raw_sources, idx_cache, map_lengths, out)
-        DExternFn(ef) => lint_check_extern_fn_decl(tc, has_target_rules, ef, raw_sources, idx_cache, map_lengths, out)
+        DFn(fd) => lint_check_fn_decl(tc, mut_has_target_rules, fd, raw_sources, idx_cache, map_lengths, out)
+        DExternFn(ef) => lint_check_extern_fn_decl(tc, mut_has_target_rules, ef, raw_sources, idx_cache, map_lengths, out)
         DTrait(_) => ()
         DImpl(id) => {
           lint_check_impl_builtin_shadow(tc, id, out)
           let mut mi = 0
           while mi < id.methods.length() {
-            lint_check_fn_decl(tc, has_target_rules, id.methods[mi], raw_sources, idx_cache, map_lengths, out)
+            lint_check_fn_decl(tc, mut_has_target_rules, id.methods[mi], raw_sources, idx_cache, map_lengths, out)
             mi = mi + 1
           }
         }
-        DConst(cd) => lint_check_const_decl(tc, has_target_rules, cd, raw_sources, idx_cache, map_lengths, out)
-        DTest(td) => lint_check_test_decl(tc, has_target_rules, td, raw_sources, idx_cache, map_lengths, out)
+        DConst(cd) => lint_check_const_decl(tc, mut_has_target_rules, cd, raw_sources, idx_cache, map_lengths, out)
+        DTest(td) => lint_check_test_decl(tc, mut_has_target_rules, td, raw_sources, idx_cache, map_lengths, out)
       }
       di = di + 1
     }
@@ -4312,6 +4356,8 @@ pub fn lint_package_opts(
     extra_import_files,
     Map([]),
     false,
+    false,
+    Map([]),
     extra_files_incomplete,
   )
 }

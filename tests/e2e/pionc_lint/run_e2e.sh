@@ -1147,4 +1147,271 @@ if neg_res[1] != 1 or neg_lines != [3, 5]:
 print(f"[PASS] {CODE}: 0 hits in {len(pkgs)} std packages + compiler/src/{{core,cli}}; injected write and mutation caught")
 PYEOF
 
+# Cross-target `#derive` provider safety when only dependencies declare `[targets]`:
+# 1) Counterexample 1: deleting `import "b"` (wasm32-only Show provider) would break wasm32.
+DERIVE_DEL="$TMP_DIR/derive_targets_del"
+mkdir -p "$DERIVE_DEL/a" "$DERIVE_DEL/b" "$DERIVE_DEL/app"
+cat > "$DERIVE_DEL/a/pion.toml" <<'EOF'
+[package]
+name = "a"
+version = "0.1.0"
+
+[targets]
+"native.pion" = ["native"]
+"wasm.pion" = ["wasm32"]
+EOF
+cat > "$DERIVE_DEL/a/native.pion" <<'EOF'
+pub trait Show {
+  show(self : Self, sb : StringBuilder) -> Unit
+}
+
+impl Show for Int {
+  fn show(self : Int, sb : StringBuilder) -> Unit {
+    sb.write_string(self.to_string())
+  }
+}
+EOF
+cat > "$DERIVE_DEL/a/wasm.pion" <<'EOF'
+pub fn a_wasm() -> Int {
+  0
+}
+EOF
+cat > "$DERIVE_DEL/b/pion.toml" <<'EOF'
+[package]
+name = "b"
+version = "0.1.0"
+
+[targets]
+"native.pion" = ["native"]
+"wasm.pion" = ["wasm32"]
+EOF
+cat > "$DERIVE_DEL/b/native.pion" <<'EOF'
+pub fn b_native() -> Int {
+  0
+}
+EOF
+cat > "$DERIVE_DEL/b/wasm.pion" <<'EOF'
+pub trait Show {
+  show(self : Self, sb : StringBuilder) -> Unit
+}
+
+impl Show for Int {
+  fn show(self : Int, sb : StringBuilder) -> Unit {
+    sb.write_string(self.to_string())
+  }
+}
+EOF
+cat > "$DERIVE_DEL/app/pion.toml" <<'EOF'
+[package]
+name = "app"
+version = "0.1.0"
+
+[dependencies]
+a = { path = "../a" }
+b = { path = "../b" }
+EOF
+cat > "$DERIVE_DEL/app/lib.pion" <<'EOF'
+import "a"
+import "b"
+
+#derive(Show)
+pub struct Box {
+  v : Int
+}
+EOF
+set +e
+DD_OUT=$("$PIONC" lint --fix --json "$DERIVE_DEL/app")
+DD_RC=$?
+set -e
+[ "$DD_RC" -eq 1 ] || fail "derive_targets_del: expected lint --fix rc 1, got $DD_RC: $DD_OUT"
+python3 - "$DD_OUT" <<'PYEOF'
+import json, sys
+d = json.loads(sys.argv[1])
+if d.get("fixed") != 0:
+    sys.exit(f"FAIL: derive_targets_del expected fixed==0, got {d}")
+unused = [x for x in d.get("diagnostics", []) if x.get("code") == "L_UNUSED_IMPORT"]
+if len(unused) != 1 or unused[0].get("edits"):
+    sys.exit(f"FAIL: derive_targets_del expected unfixed L_UNUSED_IMPORT for b, got {d}")
+PYEOF
+grep -q 'import "b"' "$DERIVE_DEL/app/lib.pion" || fail "derive_targets_del: import \"b\" was deleted"
+"$PIONC" check --target wasm32 "$DERIVE_DEL/app" >/dev/null || fail "derive_targets_del: wasm32 check failed"
+
+# 2) Counterexample 2: inserting `import "c"` (wasm32-only Show provider) into a file
+#    with unconditional Show provider `f` would trigger E_DERIVE_AMBIGUOUS_PROVIDER on wasm32.
+DERIVE_INS="$TMP_DIR/derive_targets_ins"
+mkdir -p "$DERIVE_INS/f" "$DERIVE_INS/c" "$DERIVE_INS/app"
+cat > "$DERIVE_INS/f/pion.toml" <<'EOF'
+[package]
+name = "f"
+version = "0.1.0"
+EOF
+cat > "$DERIVE_INS/f/lib.pion" <<'EOF'
+pub trait Show {
+  show(self : Self, sb : StringBuilder) -> Unit
+}
+
+impl Show for Int {
+  fn show(self : Int, sb : StringBuilder) -> Unit {
+    sb.write_string(self.to_string())
+  }
+}
+EOF
+cat > "$DERIVE_INS/c/pion.toml" <<'EOF'
+[package]
+name = "c"
+version = "0.1.0"
+
+[targets]
+"native.pion" = ["native"]
+"wasm.pion" = ["wasm32"]
+EOF
+cat > "$DERIVE_INS/c/native.pion" <<'EOF'
+pub fn num() -> Int {
+  1
+}
+EOF
+cat > "$DERIVE_INS/c/wasm.pion" <<'EOF'
+pub fn num() -> Int {
+  1
+}
+
+pub trait Show {
+  show(self : Self, sb : StringBuilder) -> Unit
+}
+
+impl Show for Int {
+  fn show(self : Int, sb : StringBuilder) -> Unit {
+    sb.write_string(self.to_string())
+  }
+}
+EOF
+cat > "$DERIVE_INS/app/pion.toml" <<'EOF'
+[package]
+name = "app"
+version = "0.1.0"
+
+[dependencies]
+f = { path = "../f" }
+c = { path = "../c" }
+EOF
+cat > "$DERIVE_INS/app/a.pion" <<'EOF'
+import "f"
+
+#derive(Show)
+pub struct Box {
+  v : Int
+}
+
+pub fn run() -> Int {
+  c::num()
+}
+EOF
+cat > "$DERIVE_INS/app/b.pion" <<'EOF'
+import "c"
+
+pub fn keep() -> Int {
+  c::num()
+}
+EOF
+set +e
+DI_OUT=$("$PIONC" lint --fix --json "$DERIVE_INS/app")
+DI_RC=$?
+set -e
+[ "$DI_RC" -eq 1 ] || fail "derive_targets_ins: expected lint --fix rc 1, got $DI_RC: $DI_OUT"
+python3 - "$DI_OUT" <<'PYEOF'
+import json, sys
+d = json.loads(sys.argv[1])
+if d.get("fixed") != 0:
+    sys.exit(f"FAIL: derive_targets_ins expected fixed==0, got {d}")
+imp = [x for x in d.get("diagnostics", []) if x.get("code") == "L_IMPLICIT_IMPORT"]
+if len(imp) != 1 or imp[0].get("edits"):
+    sys.exit(f"FAIL: derive_targets_ins expected unfixed L_IMPLICIT_IMPORT for c, got {d}")
+PYEOF
+if grep -q 'import "c"' "$DERIVE_INS/app/a.pion"; then
+  fail "derive_targets_ins: import \"c\" was inserted into a.pion"
+fi
+"$PIONC" check --target wasm32 "$DERIVE_INS/app" >/dev/null || fail "derive_targets_ins: wasm32 check failed"
+
+# 3) Positive case: `[targets]` dep `d` has no derive provider traits (like std/os),
+#    so a `#derive(Show)` file still auto-inserts implicit `import "d"` and removes
+#    another unused `import "d"`.
+DERIVE_POS="$TMP_DIR/derive_targets_pos"
+mkdir -p "$DERIVE_POS/f" "$DERIVE_POS/d" "$DERIVE_POS/app"
+cat > "$DERIVE_POS/f/pion.toml" <<'EOF'
+[package]
+name = "f"
+version = "0.1.0"
+EOF
+cat > "$DERIVE_POS/f/lib.pion" <<'EOF'
+pub trait Show {
+  show(self : Self, sb : StringBuilder) -> Unit
+}
+
+impl Show for Int {
+  fn show(self : Int, sb : StringBuilder) -> Unit {
+    sb.write_string(self.to_string())
+  }
+}
+EOF
+cat > "$DERIVE_POS/d/pion.toml" <<'EOF'
+[package]
+name = "d"
+version = "0.1.0"
+
+[targets]
+"native.pion" = ["native"]
+"wasm.pion" = ["wasm32"]
+EOF
+cat > "$DERIVE_POS/d/native.pion" <<'EOF'
+pub fn num() -> Int {
+  1
+}
+EOF
+cat > "$DERIVE_POS/d/wasm.pion" <<'EOF'
+pub fn num() -> Int {
+  1
+}
+EOF
+cat > "$DERIVE_POS/app/pion.toml" <<'EOF'
+[package]
+name = "app"
+version = "0.1.0"
+
+[dependencies]
+f = { path = "../f" }
+d = { path = "../d" }
+EOF
+cat > "$DERIVE_POS/app/a.pion" <<'EOF'
+import "f"
+
+#derive(Show)
+pub struct Box {
+  v : Int
+}
+
+pub fn run() -> Int {
+  d::num()
+}
+EOF
+cat > "$DERIVE_POS/app/b.pion" <<'EOF'
+import "d"
+
+pub fn keep() -> Int {
+  0
+}
+EOF
+DP_OUT=$("$PIONC" lint --fix --json "$DERIVE_POS/app") || fail "derive_targets_pos: lint --fix failed: $DP_OUT"
+python3 - "$DP_OUT" <<'PYEOF'
+import json, sys
+d = json.loads(sys.argv[1])
+if not d.get("ok") or d.get("fixed", 0) != 2:
+    sys.exit(f"FAIL: derive_targets_pos expected ok=true fixed=2, got {d}")
+PYEOF
+grep -q 'import "d"' "$DERIVE_POS/app/a.pion" || fail "derive_targets_pos: expected import \"d\" inserted in a.pion"
+if grep -q 'import "d"' "$DERIVE_POS/app/b.pion"; then
+  fail "derive_targets_pos: expected unused import \"d\" removed from b.pion"
+fi
+"$PIONC" check "$DERIVE_POS/app" >/dev/null || fail "derive_targets_pos: native check failed"
+"$PIONC" check --target wasm32 "$DERIVE_POS/app" >/dev/null || fail "derive_targets_pos: wasm32 check failed"
+
 echo "[PASS] pionc_lint E2E: single-file, 2-round --fix + idempotency, fmt-clean, E_* fail-fast, workspace/dep isolation, *_test.pion, [targets], [verify] 10000-line, symlink guards, alternating alias, rollback, prod/test isolation, cross-target safety, read-only pion.lock, CLI guards, examples/, dogfood, debug_assert side-effect gate"

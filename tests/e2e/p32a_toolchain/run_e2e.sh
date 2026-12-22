@@ -263,7 +263,7 @@ done
 for A in "$W"/dist/pion-*.zip; do
   [ -f "$A" ] && ARCHIVE_LIST="$ARCHIVE_LIST$(python3 -c 'import sys, zipfile; print("\n".join(zipfile.ZipFile(sys.argv[1]).namelist()))' "$A")"
 done
-for F in share/pion/std/os/pion.toml share/pion/std/os/csrc/os_posix.c share/pion/std/tls/csrc/tls_openssl.c share/pion/std/http/http.pion; do
+for F in share/pion/std/os/pion.toml share/pion/std/os/target_native.pion share/pion/std/os/target_wasm.pion share/pion/std/os/csrc/os_posix.c share/pion/std/tls/csrc/tls_openssl.c share/pion/std/http/http.pion; do
   printf '%s\n' "$ARCHIVE_LIST" | grep -q "/$F\$" || fail "release archive misses $F"
 done
 if printf '%s\n' "$ARCHIVE_LIST" | grep -q '_test\.pion$\|_test_[^/]*$\|/std/[^/]*/e2e/'; then

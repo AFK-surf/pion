@@ -400,7 +400,7 @@ test "lint: adversarial regressions (alternating alias, multiline import, fmt bl
   preds_sep.set("a.pion", "native")
   preds_sep.set("b.pion", "native")
   let pr_w = parse_source("w.pion", inact_w)
-  let d_sep = lint_package_full(cr_sep.pkg, cr_sep.tc, raw_sep, [], [pr_w.file], preds_sep, false, false)
+  let d_sep = lint_package_full(cr_sep.pkg, cr_sep.tc, raw_sep, [], [pr_w.file], preds_sep, false, false, Map([]), false)
   let mut saw_b_insert = false
   i = 0
   while i < d_sep.length() {
@@ -883,7 +883,7 @@ test "lint: has_target_rules suppresses import machine edits and preserves metho
   let raw_map : Map[String, String] = Map([])
   raw_map.set("a.pion", a_src)
   raw_map.set("b.pion", b_src)
-  let diags = lint_package_full(cr.pkg, cr.tc, raw_map, [], [], Map([]), true, false)
+  let diags = lint_package_full(cr.pkg, cr.tc, raw_map, [], [], Map([]), true, true, Map([]), false)
   // Expect L_UNUSED_IMPORT (a.pion), L_IMPLICIT_IMPORT (b.pion), and L_UNUSED_MUT ONLY for `z` (NOT `s`).
   assert_eq(lt_count_code(diags, "L_UNUSED_IMPORT"), 1)
   assert_eq(lt_count_code(diags, "L_IMPLICIT_IMPORT"), 1)
@@ -899,6 +899,144 @@ test "lint: has_target_rules suppresses import machine edits and preserves metho
     }
     i = i + 1
   }
+}
+
+///|
+test "lint: dep-only has_target_rules keeps import machine edits and preserves method-receiver let mut" {
+  let dep = lt_make_dep_pkg("dep", "pub fn val_num() -> Int { 42 }\n")
+  let dead = lt_make_dep_pkg("dead", "pub fn unused_num() -> Int { 0 }\n")
+  let a_src =
+    "import \"dep\"\n" +
+    "import \"dead\"\n\n" +
+    "pub struct S { n : Int }\n" +
+    "pub fn S::call(self : S) -> Int { self.n }\n"
+  let b_src =
+    "pub fn run() -> Int {\n" +
+    "  let mut s = S::{ n: dep::val_num() }\n" +
+    "  let mut z = 1\n" +
+    "  s.call() + z\n" +
+    "}\n"
+  let cr = check_source_files_with_imports_mapped(
+    "app",
+    ["a.pion", "b.pion"],
+    [a_src, b_src],
+    [dep, dead],
+    ["dep", "dead"],
+    ["dep", "dead"],
+    true,
+    true,
+  )
+  lt_assert(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let raw_map : Map[String, String] = Map([])
+  raw_map.set("a.pion", a_src)
+  raw_map.set("b.pion", b_src)
+  let diags = lint_package_full(cr.pkg, cr.tc, raw_map, [], [], Map([]), false, true, Map([]), false)
+  // Expect L_UNUSED_IMPORT for `dead` (a.pion, edits=1) and `dep` (a.pion, edits=0 because b.pion uses it implicitly),
+  // L_IMPLICIT_IMPORT for `dep` (b.pion, edits=1), and L_UNUSED_MUT ONLY for `z` (NOT method receiver `s`).
+  assert_eq(lt_count_code(diags, "L_UNUSED_IMPORT"), 2)
+  assert_eq(lt_count_code(diags, "L_IMPLICIT_IMPORT"), 1)
+  assert_eq(lt_count_code(diags, "L_UNUSED_MUT"), 1)
+  let mut i = 0
+  while i < diags.length() {
+    let d = diags[i]
+    if d.code == "L_UNUSED_IMPORT" {
+      if d.message.contains("`dead`") {
+        assert_eq(d.edits.length(), 1)
+      } else {
+        lt_assert(d.message.contains("`dep`"), "unexpected L_UNUSED_IMPORT: " + d.message)
+        assert_eq(d.edits.length(), 0)
+      }
+    } else if d.code == "L_IMPLICIT_IMPORT" {
+      assert_eq(d.edits.length(), 1)
+    } else if d.code == "L_UNUSED_MUT" {
+      lt_assert(d.message.contains("`z`"), "expected L_UNUSED_MUT on z, got: " + d.message)
+      assert_eq(d.edits.length(), 1)
+    }
+    i = i + 1
+  }
+}
+
+///|
+test "lint: dep_target_derive_pkgs guards derive files only for listed deps" {
+  let prov =
+    "pub trait Show {\n" +
+    "  show(self : Self, sb : StringBuilder) -> Unit\n" +
+    "}\n" +
+    "impl Show for Int {\n" +
+    "  fn show(self : Int, sb : StringBuilder) -> Unit {\n" +
+    "    sb.write_string(self.to_string())\n" +
+    "  }\n" +
+    "}\n"
+  let prov_pkg = lt_make_dep_pkg("prov", prov)
+  let guard_del = lt_make_dep_pkg("guard_del", "pub fn x() -> Int { 1 }\n")
+  let free_del = lt_make_dep_pkg("free_del", "pub fn y() -> Int { 2 }\n")
+  let guard_imp = lt_make_dep_pkg("guard_imp", "pub fn num() -> Int { 3 }\n")
+  let free_imp = lt_make_dep_pkg("free_imp", "pub fn num() -> Int { 4 }\n")
+  let guard_plain = lt_make_dep_pkg("guard_plain", "pub fn z() -> Int { 5 }\n")
+  let a_src =
+    "import \"prov\"\n" +
+    "import \"guard_del\"\n" +
+    "import \"free_del\"\n\n" +
+    "#derive(Show)\n" +
+    "pub struct Box {\n" +
+    "  v : Int\n" +
+    "}\n\n" +
+    "pub fn f() -> Int {\n" +
+    "  guard_imp::num() + free_imp::num()\n" +
+    "}\n"
+  let b_src =
+    "import \"guard_imp\"\n" +
+    "import \"free_imp\"\n" +
+    "import \"guard_plain\"\n\n" +
+    "pub fn g() -> Int {\n" +
+    "  0\n" +
+    "}\n"
+  let cr = check_source_files_with_imports_mapped(
+    "app",
+    ["a.pion", "b.pion"],
+    [a_src, b_src],
+    [prov_pkg, guard_del, free_del, guard_imp, free_imp, guard_plain],
+    ["prov", "guard_del", "free_del", "guard_imp", "free_imp", "guard_plain"],
+    ["prov", "guard_del", "free_del", "guard_imp", "free_imp", "guard_plain"],
+    true,
+    true,
+  )
+  lt_assert(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let raw_map : Map[String, String] = Map([])
+  raw_map.set("a.pion", a_src)
+  raw_map.set("b.pion", b_src)
+  let guarded : Map[String, Bool] = Map([])
+  guarded.set("guard_del", true)
+  guarded.set("guard_imp", true)
+  guarded.set("guard_plain", true)
+  let diags = lint_package_full(cr.pkg, cr.tc, raw_map, [], [], Map([]), false, true, guarded, false)
+  let mut saw_guard_del = false
+  let mut saw_free_del = false
+  let mut saw_guard_imp = false
+  let mut saw_free_imp = false
+  let mut saw_guard_plain = false
+  let mut i = 0
+  while i < diags.length() {
+    let d = diags[i]
+    if d.code == "L_UNUSED_IMPORT" && d.file == "a.pion" && d.message.contains("`guard_del`") {
+      saw_guard_del = true
+      assert_eq(d.edits.length(), 0)
+    } else if d.code == "L_UNUSED_IMPORT" && d.file == "a.pion" && d.message.contains("`free_del`") {
+      saw_free_del = true
+      assert_eq(d.edits.length(), 1)
+    } else if d.code == "L_IMPLICIT_IMPORT" && d.file == "a.pion" && d.message.contains("`guard_imp::`") {
+      saw_guard_imp = true
+      assert_eq(d.edits.length(), 0)
+    } else if d.code == "L_IMPLICIT_IMPORT" && d.file == "a.pion" && d.message.contains("`free_imp::`") {
+      saw_free_imp = true
+      assert_eq(d.edits.length(), 1)
+    } else if d.code == "L_UNUSED_IMPORT" && d.file == "b.pion" && d.message.contains("`guard_plain`") {
+      saw_guard_plain = true
+      assert_eq(d.edits.length(), 1)
+    }
+    i = i + 1
+  }
+  lt_assert(saw_guard_del && saw_free_del && saw_guard_imp && saw_free_imp && saw_guard_plain, check_result_to_json(diags))
 }
 
 ///|
