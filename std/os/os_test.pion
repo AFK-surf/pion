@@ -362,6 +362,211 @@ test "allocator_stats live and advised slab bytes match allocator_slab_class_sta
   }
 }
 
+struct SlabSampleRec {
+  tag : Int
+  count : Int64
+  label : String
+  note : String
+}
+
+fn slab_sample_assert(cond : Bool, msg : String) -> Unit {
+  if !cond {
+    panic(msg)
+  }
+}
+
+fn check_slab_sample_order(buckets : Array[SlabSampleBucket]) -> Unit {
+  let mut i = 1
+  while i < buckets.length() {
+    let a = buckets[i - 1]
+    let b = buckets[i]
+    let ok = if a.sample_count != b.sample_count {
+      a.sample_count > b.sample_count
+    } else if a.type_tag != b.type_tag {
+      a.type_tag < b.type_tag
+    } else if a.drop_kind != b.drop_kind {
+      a.drop_kind < b.drop_kind
+    } else if a.drop_key != b.drop_key {
+      a.drop_key < b.drop_key
+    } else {
+      a.closure_code_offset <= b.closure_code_offset
+    }
+    slab_sample_assert(ok, "slab sample buckets sorted")
+    i = i + 1
+  }
+}
+
+test "allocator_slab_sample distinguishes live types, handles bad args, and skips freed slots" {
+  let s0 = allocator_stats_impl()
+  let bad_neg = allocator_slab_sample_impl(-1, 1, 64)
+  let bad_oob = allocator_slab_sample_impl(99, 1, 64)
+  let bad_stride = allocator_slab_sample_impl(0, 0, 64)
+  let bad_stride_neg = allocator_slab_sample_impl(0, -2, 64)
+  let bad_max = allocator_slab_sample_impl(0, 1, 0)
+  slab_sample_assert(
+    bad_neg.buckets.length() == 0 && bad_neg.sampled_slots == 0L && bad_neg.live_slots == 0L &&
+    bad_neg.skipped_slots == 0L && bad_neg.class_bytes == 0L,
+    "negative class_index returns empty report",
+  )
+  slab_sample_assert(
+    bad_oob.buckets.length() == 0 && bad_oob.sampled_slots == 0L && bad_oob.class_bytes == 0L,
+    "out-of-range class_index returns empty report",
+  )
+  slab_sample_assert(
+    bad_stride.buckets.length() == 0 && bad_stride_neg.buckets.length() == 0 &&
+    bad_max.buckets.length() == 0,
+    "non-positive stride or max_slots returns empty report",
+  )
+  if s0.slab_chunk_bytes != 65536L {
+    slab_sample_assert(bad_neg.anchor_addr == 0L && bad_max.anchor_addr == 0L, "non-slab anchor is 0")
+    return
+  }
+  slab_sample_assert(bad_neg.anchor_addr != 0L, "slab anchor populated on bad class_index")
+  slab_sample_assert(bad_max.anchor_addr == bad_neg.anchor_addr, "anchor stable across calls")
+  slab_sample_assert(bad_max.class_bytes == 32L, "valid class keeps class_bytes on max_slots == 0")
+
+  let strs : Array[String] = []
+  let recs : Array[SlabSampleRec] = []
+  let clos : Array[() -> Int] = []
+  let arrs : Array[Array[Int]] = []
+  let fz_arr : Array[Mutex[Int]] = [Mutex::new(0)]
+  let mut i = 0
+  while i < 200 {
+    let lbl = "slab-sample-live-item-" + i.to_string()
+    let note_s = "note-" + i.to_string()
+    strs.push(lbl)
+    let rec = SlabSampleRec::{ tag: i, count: i.to_int64(), label: lbl, note: note_s }
+    recs.push(rec)
+    let arr = [i, i + 1, i + 2]
+    arrs.push(arr)
+    let clo : () -> Int = fn() { rec.tag + lbl.length() + arr.length() }
+    clos.push(clo)
+    i = i + 1
+  }
+
+  let mut total_live = 0L
+  let mut total_frozen = 0L
+  let mut saw_string = false
+  let mut saw_struct = false
+  let mut saw_struct_drop = false
+  let mut saw_closure_off = false
+  let mut saw_array = false
+  let mut best_cls = -1
+  let mut best_str_count = 0L
+  let mut cls = 0
+  while cls < 18 {
+    let r = allocator_slab_sample_impl(cls, 1, 4096)
+    slab_sample_assert(r.anchor_addr == bad_neg.anchor_addr, "anchor matches across classes")
+    slab_sample_assert(r.skipped_slots == r.sampled_slots - r.live_slots, "skipped = sampled - live")
+    check_slab_sample_order(r.buckets)
+    total_live = total_live + r.live_slots
+    let mut b = 0
+    while b < r.buckets.length() {
+      let bk = r.buckets[b]
+      total_frozen = total_frozen + bk.frozen_count
+      if bk.type_tag == 1 && bk.type_name == "String" {
+        saw_string = true
+        if bk.sample_count > best_str_count {
+          best_str_count = bk.sample_count
+          best_cls = cls
+        }
+      }
+      if bk.type_tag == 4 && bk.type_name == "Struct" {
+        saw_struct = true
+        if bk.drop_kind != 0 && bk.drop_key != 0L {
+          saw_struct_drop = true
+        }
+      }
+      if bk.type_tag == 6 && bk.type_name == "Closure" && bk.closure_code_offset != 0L {
+        saw_closure_off = true
+      }
+      if bk.type_tag == 3 && bk.type_name == "Array" {
+        saw_array = true
+      }
+      b = b + 1
+    }
+    cls = cls + 1
+  }
+  slab_sample_assert(total_live >= 400L, "sampled live objects across classes: " + total_live.to_string())
+  slab_sample_assert(total_frozen > 0L, "sampled frozen object (Mutex)")
+  slab_sample_assert(saw_string, "saw String bucket")
+  slab_sample_assert(saw_struct, "saw Struct bucket")
+  slab_sample_assert(saw_struct_drop, "saw Struct bucket with non-zero drop_kind and drop_key")
+  slab_sample_assert(saw_closure_off, "saw Closure bucket with non-zero closure_code_offset")
+  slab_sample_assert(saw_array, "saw Array bucket")
+  slab_sample_assert(best_cls >= 0, "found class containing live Strings")
+
+  // max_slots above 65536 is clamped cleanly.
+  let over_cap = allocator_slab_sample_impl(best_cls, 1, 100000)
+  slab_sample_assert(
+    over_cap.anchor_addr == bad_neg.anchor_addr && over_cap.sampled_slots <= 65536L &&
+    over_cap.skipped_slots == over_cap.sampled_slots - over_cap.live_slots,
+    "max_slots > 65536 clamped cleanly",
+  )
+
+  // Burst of strings in one class, then clear BEFORE trim (verifies freelist
+  // header filtering), and finally trim.
+  let burst : Array[String] = []
+  let mut j = 0
+  while j < 1500 {
+    burst.push("slab-sample-burst-payload-" + j.to_string())
+    j = j + 1
+  }
+  let mut burst_cls = best_cls
+  let mut burst_live = 0L
+  let mut burst_str = 0L
+  let mut c = 0
+  while c < 18 {
+    let rb = allocator_slab_sample_impl(c, 1, 8192)
+    let mut k = 0
+    let mut str_cnt = 0L
+    while k < rb.buckets.length() {
+      if rb.buckets[k].type_tag == 1 {
+        str_cnt = str_cnt + rb.buckets[k].sample_count
+      }
+      k = k + 1
+    }
+    if str_cnt >= 1000L {
+      burst_cls = c
+      burst_live = rb.live_slots
+      burst_str = str_cnt
+    }
+    c = c + 1
+  }
+  slab_sample_assert(burst_live >= 1000L, "burst live strings sampled: " + burst_live.to_string())
+  burst.clear()
+  let after_clear = allocator_slab_sample_impl(burst_cls, 1, 8192)
+  let mut after_clear_str = 0L
+  let mut ak = 0
+  while ak < after_clear.buckets.length() {
+    if after_clear.buckets[ak].type_tag == 1 {
+      after_clear_str = after_clear_str + after_clear.buckets[ak].sample_count
+    }
+    ak = ak + 1
+  }
+  slab_sample_assert(
+    after_clear_str + 900L <= burst_str,
+    "freelist slots excluded after clear before trim: before=" + burst_str.to_string() + " after=" +
+    after_clear_str.to_string(),
+  )
+  slab_sample_assert(
+    after_clear.skipped_slots > 0L,
+    "freelist slots counted in skipped_slots after clear before trim",
+  )
+  trim_memory_impl()
+  let after_trim = allocator_slab_sample_impl(burst_cls, 1, 8192)
+  slab_sample_assert(
+    after_trim.live_slots + 900L <= burst_live,
+    "freelist slots excluded after clear+trim: before=" + burst_live.to_string() + " after=" +
+    after_trim.live_slots.to_string(),
+  )
+  slab_sample_assert(
+    strs.length() == 200 && recs.length() == 200 && clos.length() == 200 && arrs.length() == 200 &&
+    fz_arr.length() == 1,
+    "keep roots live",
+  )
+}
+
 test "allocator_stats med_live_bytes and large live and cached bytes" {
   trim_memory_impl()
   let s0 = allocator_stats_impl()

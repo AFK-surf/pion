@@ -3477,6 +3477,7 @@ export function createPionRuntime(options = {}) {
         for (let i = 0; i < n; i++) dv.setBigInt64(p + i * 8, 0n, true);
       },
       pion_rt_allocator_slab_classes: () => 0,
+      pion_rt_allocator_slab_sample: () => 0,
       pion_panic, pion_panic_oob, pion_debug_assert,
 
       // Math & C libm functions emitted directly by qbe.pion
