@@ -103,6 +103,80 @@ def cache_case(root, workspace, wasm):
     print(f"provenance workspace={workspace} wasm={wasm} cold/comment/warm/off PASS", flush=True)
 
 
+def external_link(root, workspace):
+    pkg = root / ("archive" if workspace else "loose")
+    src = pkg / "src" if workspace else pkg
+    src.mkdir(parents=True)
+    source = src / "hello.pion"
+    source.write_bytes(hello.read_bytes())
+    if workspace:
+        (pkg / "pion.toml").write_text('[package]\nname = "hello"\nversion = "0.1.0"\n'
+                                      '[dependencies]\njson = { std = true }\n')
+    rt = Path(os.environ["PION_RT_LIB"]).resolve()
+    if not workspace:
+        # The external linker can also take the target runtime object directly.
+        obj = root / "runtime.o"
+        obj.write_bytes(run("ar", "p", rt, "pion_rt.o"))
+        rt = obj
+    env = dict(os.environ, PION_RT_LIB=str(rt), PION_NO_FAST_LD="1")
+    ident = "org.example.hello"
+    args = [compiler, "build", pkg if workspace else source, "--release", "--strip"]
+    if apple:
+        args.extend(["--sign-id", ident])
+    previous = None
+    for n in ("a", "b"):
+        work = pkg.parent / (pkg.name + "-" + n)
+        work.mkdir()
+        env["PION_CACHE_DIR"] = str(work / "cas")
+        lib, prov, exe = work / "lib.a", work / "input.o", work / "hello"
+        run(*args, "--emit-staticlib", lib, "--emit-provenance-input", prov, env=env)
+        assert b"pion-prov-v1" not in lib.read_bytes() and os.fsencode(root) not in prov.read_bytes()
+        if apple:
+            flags = ["-Wl,-dead_strip", "-Wl,-final_output," + ident]
+            for arg in ("-sectcreate", "__PIONPROV", "__manifest", prov, "-segprot", "__PIONPROV", "r", "r"):
+                flags.extend(["-Xlinker", arg])
+        else:
+            flags = [prov, "-Wl,-u,pion_prov_anchor", "-Wl,--gc-sections"]
+        run("cc", lib, *flags, rt, "-lm", "-lpthread", "-o", exe)
+        run("strip", exe)
+        if apple:
+            run("codesign", "--remove-signature", exe)
+            run("codesign", "--force", "--sign", "-", "--identifier", ident, exe)
+            run("codesign", "--verify", exe)
+            size(exe)
+        assert run(exe).strip() == b"hello pion"
+        m = manifest(exe)
+        assert m["link"]["rt_sha256"] == hashlib.sha256(rt.read_bytes()).hexdigest()
+        assert m["link"]["linker_kind"] == ("ld64" if apple else "bfd")
+        if m["target"] not in ("amd64_apple", "rv64"):
+            assert re.fullmatch("[0-9a-f]{64}", m["layer1_sha256"])
+            if not workspace:
+                member = run("ar", "p", lib, "pion0.o")
+                if apple:
+                    # cctools ar includes newline alignment padding after the Mach-O string table.
+                    member = member.rstrip(b"\n")
+                frame = b"hello\x000\0" + str(len(member)).encode() + b"\0" + member
+                assert hashlib.sha256(frame).hexdigest() == m["layer1_sha256"]
+        if workspace:
+            assert any(p["role"] == "std" and p["name"] == "json" for p in m["packages"])
+        current = [p.read_bytes() for p in (lib, prov, exe)]
+        assert previous is None or previous == current
+        previous = current
+    print(f"external link workspace={workspace} deterministic archive, input and stripped executable PASS")
+
+
+def invalid_outputs(root):
+    lib = ["--emit-staticlib", root / "lib.a"]
+    emit = ["--emit-provenance-input", root / "input.o"]
+    for args in (emit, [*lib, emit[0]], [*lib, *emit, *emit], [*lib, emit[0], lib[1]],
+                 [*lib, *emit, "--no-provenance"], [*lib, *emit, "-o", root / "exe"],
+                 [*lib, *emit, "--emit-cdylib", root / "lib.so"], [*lib, *emit, "--target", "wasm32"],
+                 [*lib, *emit, "--emit-obj", root / "out.o"]):
+        p = subprocess.run([compiler, "build", hello, *args], stderr=subprocess.PIPE)
+        assert p.returncode and b"--emit-provenance-input" in p.stderr, (args, p.stderr)
+    assert not lib[1].exists() and not emit[1].exists()
+
+
 def check_tree(root):
     pkg = root / "inputs"
     pkg.mkdir()
@@ -201,6 +275,11 @@ sys.exit(subprocess.call([os.environ["REAL_CC"], *sys.argv[1:]]))
     run(compiler, "build", "--release", "-o", exe, hello, cwd=root, env=env)
     obj = root / "prov.o"
     assert manifest(exe) == manifest(obj)
+    if windows:
+        external = root / "external.obj"
+        run(compiler, "build", "--release", "--emit-staticlib", root / "sample.a",
+            "--emit-provenance-input", external, hello, cwd=root, env=env)
+        assert external.read_bytes() == obj.read_bytes()
     return obj
 
 
@@ -326,6 +405,10 @@ with tempfile.TemporaryDirectory() as tmp:
         for wasm in (False, True):
             cache_case(root, ws, wasm)
     check_tree(root)
+    invalid_outputs(root)
+    if not windows:
+        for ws in (False, True):
+            external_link(root, ws)
     if not apple:
         cc = os.getenv("CC") or ("gcc" if windows else "cc")
         obj = capture_object(root, cc)

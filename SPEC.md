@@ -4115,6 +4115,32 @@ Disable embedding with `--no-provenance`, `PION_NO_PROVENANCE=1` or `provenance 
 `--no-provenance` applies only to the current invocation and does not set `PION_NO_PROVENANCE=1` in the child process launched by `pionc run`.
 Scope the environment switch to individual compiler bootstrap, fixed-point and release seed invocations so older seeds can ignore it and user builds retain their defaults.
 
+#### Static archives and external links
+
+Native executables and `--emit-cdylib` embed one manifest by default. `--emit-staticlib` never adds a manifest or its anchor to the reusable archive, including when provenance is enabled.
+For a single native target, `pionc build --emit-staticlib lib.a --emit-provenance-input input.o` writes the archive and a separate linker input from the same compilation.
+The two paths must differ. Combining the extra input with another output mode, Wasm, `--no-provenance`, `PION_NO_PROVENANCE=1` or `[build] provenance = false` is an error.
+Pass exactly one such input to the final link. Its package list and Layer 1 describe that Pion build only.
+
+Use the same target runtime and linker settings for both steps. Set `PION_RT_LIB` to the actual target runtime object (`.o`) or archive (`.a`) before building and link that same file externally.
+`link.rt_sha256` hashes the resolved file. A wrong-architecture override can be skipped on cross builds.
+For `amd64_sysv`, `arm64` and `rv64` (including Linux triple aliases), `-musl` and `-gnu.X.Y[.Z]` in `--target` or `PION_TARGET` force a target runtime build and ignore the override, even on the host architecture.
+A plain target or unversioned `-gnu` allows the override.
+`link.linker_kind`, strip and signing settings describe the compiler's selection. The compiler cannot observe later external commands.
+For ARM64 Windows, use a COFF-capable archiver such as `AR=zig` when wrapping the C compiler. An archive without a linker index is rejected.
+
+- On ELF and GNU Windows, include `input.o -Wl,-u,pion_prov_anchor` in the compiler driver's link command. With MSVC use `input.obj /INCLUDE:pion_prov_anchor` at the linker.
+- On Apple targets the input contains raw manifest bytes. Pass
+  `-Xlinker -sectcreate -Xlinker __PIONPROV -Xlinker __manifest -Xlinker input.o -Xlinker -segprot -Xlinker __PIONPROV -Xlinker r -Xlinker r`.
+  On macOS use a stable `--sign-id <id>` and `-Wl,-final_output,<id>`.
+  For Objective-C inputs on arm64, a linker that supports `-Wl,-objc_stubs_small` can use a shared message-send stub to avoid layout variation in fast stubs.
+  In one arm64 application with 289 fixed inputs, 12 repeated links with Apple ld-27200 produced two distinct SHA-256 digests (6/6 by default, 2/10 with `-Wl,-reproducible`).
+  With `-Wl,-objc_stubs_small`, all 12 produced one digest. This adds one `b` instruction to each dispatch through those stubs.
+  Check support on the actual linker before opting in.
+  After `strip "$out"`, run `codesign --remove-signature "$out"` before `codesign --force --sign - --identifier "$id" "$out"` to avoid retaining bytes from the old signature.
+
+Verify the delivered binary with `pionc provenance --json -- "$out"` after stripping and signing.
+
 #### Canonical encoding
 
 Use compact UTF-8 JSON of at most 1,048,576 bytes, without a BOM, trailing newline or insignificant whitespace.

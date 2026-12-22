@@ -3948,6 +3948,7 @@ fn drv_build_targets(
   init_symbol~ : String = "",
   defines~ : Map[String, String] = Map([]),
   exit_keep~ : Option[Array[PreparedPackage]] = None,
+  prov_output~ : String = "",
 ) -> Result[String, String] {
   drv_build_targets_with_pin(
     world,
@@ -3977,6 +3978,7 @@ fn drv_build_targets(
     init_symbol=init_symbol,
     defines=defines,
     exit_keep=exit_keep,
+    prov_output=prov_output,
   )
 }
 
@@ -4013,13 +4015,14 @@ fn drv_build_targets_with_pin(
   // A one-shot command's `main` (`drv_cli_fast_exit`): receives the package's
   // front-end results so they are not freed when this returns.
   exit_keep~ : Option[Array[PreparedPackage]] = None,
+  prov_output~ : String = "",
 ) -> Result[String, String] {
   let pools : Array[DrvP3Pool] = []
   let res = drv_build_targets_with_pin_pools(
     world, targets, release, emit_ssa_path, emit_asm_path, out_bin_arg, jobs, picked_target,
     emit_obj_path, emit_staticlib_path, emit_cdylib_path, sysroot, cli_libs, wasm_names, wasm_flags,
     entry_symbol, no_main, web_rt_dst, locked, offline, prof_mask, caller_pin, inline_loaded, pools,
-    diag=diag, init_symbol=init_symbol, defines=defines, exit_keep=exit_keep,
+    diag=diag, init_symbol=init_symbol, defines=defines, exit_keep=exit_keep, prov_output=prov_output,
   )
   drv_p3_pools_close(world, pools)
   // The build process's own full check (`drv_p3_parent_prep`) is kept too.
@@ -4063,6 +4066,7 @@ fn drv_build_targets_with_pin_pools(
   init_symbol~ : String = "",
   defines~ : Map[String, String] = Map([]),
   exit_keep~ : Option[Array[PreparedPackage]] = None,
+  prov_output~ : String = "",
 ) -> Result[String, String] {
   if drv_target_is_wasm(picked_target) {
     return drv_build_wasm_targets_ex(
@@ -4245,7 +4249,7 @@ fn drv_build_targets_with_pin_pools(
           return res
         }
         let qbe_target = picked_target
-        if emit_staticlib_path != "" {
+        if emit_staticlib_path != "" && prov_output == "" {
           let res = drv_emit_static_lib(world, qbe_target, built.obj_paths, emit_staticlib_path)
           drv_cas_post_run_evict(world, cache_dir, pin, [])
           return res
@@ -4295,6 +4299,11 @@ fn drv_build_targets_with_pin_pools(
         if drv_prov_native(world, prov, qbe_target, sysroot, rt_lib, link_opts, built.cc_ver_cache, built.file_hash_memo, built.obj_paths, built.pion_groups) is Err(e) {
           drv_cas_pin_close(world, pin)
           return Err(e)
+        }
+        if prov_output != "" {
+          let res = drv_emit_static_with_prov(world, qbe_target, built.obj_paths, emit_staticlib_path, link_opts, prov_output)
+          drv_cas_post_run_evict(world, cache_dir, pin, [])
+          return res
         }
         if emit_cdylib_path != "" {
           let res = drv_link_shared_lib(
@@ -4459,7 +4468,7 @@ fn drv_build_targets_with_pin_pools(
   // Both validated CAS hits and newly checked units reach this function.
   // Preserve front-end embed diagnostics and skip all non-linking outputs.
   let prepare_prov = fn(rt : String, objects : Array[String]) -> Result[Unit, String] {
-    if !will_link_single || link_opts.provenance is Some(_) { return Ok(()) }
+    if (!will_link_single && prov_output == "") || link_opts.provenance is Some(_) { return Ok(()) }
     let prov = drv_prov_inputs(world, qbe_target, release, defines, [], Some(loaded), targets, no_direct=!direct_obj, jobs=jobs)?
     drv_prov_native(world, prov, qbe_target, sysroot, rt, link_opts, single_cc_ver_cache, single_file_hash_memo, objects, [(pkg_name, objects.length())])
   }
@@ -6992,12 +7001,12 @@ fn drv_build_targets_with_pin_pools(
     drv_cas_post_run_evict(world, cache_dir, pin, [])
     return res
   }
-  if emit_staticlib_path != "" {
+  if emit_staticlib_path != "" && prov_output == "" {
     let res = drv_emit_static_lib(world, qbe_target, [active_obj_path], emit_staticlib_path)
     drv_cas_post_run_evict(world, cache_dir, pin, [])
     return res
   }
-  if !has_main && out_bin_arg == "" && emit_cdylib_path == "" {
+  if !has_main && out_bin_arg == "" && emit_cdylib_path == "" && prov_output == "" {
     drv_cas_post_run_evict(world, cache_dir, pin, [key])
     return Ok(active_obj_path)
   }
@@ -7023,6 +7032,11 @@ fn drv_build_targets_with_pin_pools(
   if prepare_prov(rt_lib, [active_obj_path]) is Err(e) {
     drv_cas_pin_close(world, pin)
     return Err(e)
+  }
+  if prov_output != "" {
+    let res = drv_emit_static_with_prov(world, qbe_target, [active_obj_path], emit_staticlib_path, link_opts, prov_output)
+    drv_cas_post_run_evict(world, cache_dir, pin, [])
+    return res
   }
   if emit_cdylib_path != "" {
     let res = drv_link_shared_lib(

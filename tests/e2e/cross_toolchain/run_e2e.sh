@@ -450,6 +450,23 @@ fi
 export PION_ZIG="$ZIG"
 unset CC CXX AR || true
 
+# A CC wrapper hides Zig. A host ar can accept ARM64 COFF without
+# indexing main, so check the linker member before any external ranlib.
+cat > "$TMP_DIR/win-cc" <<EOF_CC
+#!/bin/sh
+exec "$ZIG" cc -target aarch64-windows-gnu "\$@"
+EOF_CC
+chmod +x "$TMP_DIR/win-cc"
+CC="$TMP_DIR/win-cc" "$PIONC" build --target arm64_win --emit-staticlib "$TMP_DIR/win.a" \
+  "$ROOT_DIR/benchmarks/pion/hello.pion"
+python3 - "$TMP_DIR/win.a" <<'PYEOF'
+import sys
+a = open(sys.argv[1], 'rb').read()
+assert a[8:10] == b'/ '
+size = int(a[56:66])
+assert b'main\0' in a[68:68+size]
+PYEOF
+
 # 4a. one command, five targets (PION_CROSS_E2E_TARGETS narrows the list; CI
 #     builds only what its host runs, the full list runs on developer hosts).
 DIST="$TMP_DIR/dist"
