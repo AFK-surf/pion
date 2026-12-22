@@ -35,3 +35,55 @@ From the repository root run `python3 -m unittest discover -s tools/pion-repro -
 Run `sh tools/pion-repro/ci-repro-check.sh` once in the existing Linux x86_64 E2E job after extracting `out/`.
 The host checks compare native L1 and L2 and cross-directory Wasm L2 with fresh caches. Run just these checks with `--host-only`.
 The full check uses Docker for the second distribution (digest-pinned `ubuntu:26.04` or `ubuntu:26.10` on 26.04, override with `PION_REPRO_DISTRO`), and compares one direct object without another bootstrap.
+
+## Native L2 with a pinned toolchain image
+
+Run from the repository root on Linux with a local Docker daemon.
+Use a clean checkout and a fresh `out/` for the same architecture as the image.
+Stage only the release tools and standard library so the Docker build context contains no checkout metadata, credentials or compiler cache.
+Set `repo` to a registry repository you control (the example assumes a disposable registry already listening on loopback).
+
+```sh
+set -eu
+PION_EMBED_GIT_REV=1 sh scripts/build-release.sh
+context=$(mktemp -d)
+trap 'rm -rf "$context"' EXIT
+cp out/pionc_release "$context/pionc"
+cp out/qbe out/libpionrt*.a runtime/pion_wasm_rt.mjs "$context/"
+sh scripts/stage-std.sh std "$context/std"
+chmod -R a+rX "$context"
+
+repo=127.0.0.1:5000/pion-repro
+docker build -f tools/pion-repro/Dockerfile -t "$repo:local" "$context"
+docker push "$repo:local"
+image=$(docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$repo:local" |
+    grep -F "$repo@sha256:")
+docker pull "$image"
+printf '%s\n' "$image"
+```
+
+Keep the resulting full reference with your trusted build records.
+The base image is pinned, but distribution packages can change between builds.
+Preload that exact toolchain digest on each replay host.
+Never select an image solely from the artifact's manifest.
+
+Build the HTTP example with `std/http` and `std/json` and write the binary outside the source mount.
+The verifier uses the host compiler to extract the manifest, then a separate workspace and empty cache inside the same image for replay.
+
+```sh
+mkdir -p out/repro
+docker run --rm --pull=never --network=none --read-only --tmpfs /tmp \
+    --cap-drop=ALL --security-opt=no-new-privileges \
+    --user "$(id -u):$(id -g)" --env HOME=/tmp --env PION_CACHE_DIR=/tmp/cache \
+    --env PION_TOOLCHAIN_IMAGE="$image" --workdir /app \
+    --mount "type=bind,src=$PWD/examples/http_loopback,dst=/app,readonly" \
+    --mount "type=bind,src=$PWD/out/repro,dst=/output" \
+    "$image" pionc build --locked --offline --release -o /output/http_loopback
+
+python3 tools/pion-repro/pion_repro.py --pionc out/pionc_release \
+    --map-local http_loopback=examples/http_loopback \
+    --env-image "$image" --mode l2 --json -- out/repro/http_loopback
+```
+
+Success exits zero with `status` equal to `verified_l2` and identical `l2.expected` and `l2.actual` SHA-256 digests.
+Omitting `--env-image` selects host replay and emits a warning when the manifest declares an image.
