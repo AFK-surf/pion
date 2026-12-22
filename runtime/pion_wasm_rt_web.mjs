@@ -1046,6 +1046,13 @@ export function createPionRuntime(opts = {}) {
     sync(); s32(p + 12, elemIsObj | 0); s64(p + 24, BigInt(cap));
     return o;
   }
+  function pion_chan_try_send(ch, val) {
+    const p = pNum(ch); if (!p) return 0; sync();
+    if (g32(p + 20) !== 0) return 0;
+    const limitCap = g64(p + 24);
+    if (limitCap > 0n && BigInt(gu32(p)) >= limitCap) return -1;
+    return pion_chan_send(ch, val);
+  }
   function pion_chan_send(ch, val) {
     const p = pNum(ch); if (!p) return 0; sync();
     if (g32(p + 20) !== 0) return 0;
@@ -1263,7 +1270,7 @@ export function createPionRuntime(opts = {}) {
       pion_map_new, pion_map_new_int, pion_map_len, pion_map_set, pion_map_has,
       pion_map_get, pion_map_try_get, pion_map_remove, pion_map_clear, pion_map_copy, pion_map_keys,
       pion_scope_begin, pion_scope_spawn, pion_scope_end,
-      pion_chan_new, pion_chan_send, pion_chan_recv, pion_chan_recv_timeout, pion_chan_try_drain, pion_chan_close,
+      pion_chan_new, pion_chan_send, pion_chan_try_send, pion_chan_recv, pion_chan_recv_timeout, pion_chan_try_drain, pion_chan_close,
       pion_tcp_shutdown_write: () => -1,
       pion_tcp_write_buf_nb: () => -1,
       pion_poll_wakeup_open: () => -1n,

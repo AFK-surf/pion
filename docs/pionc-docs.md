@@ -156,7 +156,7 @@ Immutable, `Send`: `ImmArray::from_array(a)` or `a.to_imm()`.
 `Bytes::new(len)`, zero-copy views. On `Bytes` alone, `write_*(off: Int, v: T) -> Unit` mirrors `read_*(off) -> T`. Bounds trap before mmap protection.
 
 ### Channel | chan | §3.3 | Channel[T]
-`Channel::new(cap)`, `send(v) -> Bool`, `recv() -> Option[T]` (None when closed and drained), `try_recv() -> Result[Option[T], Unit]`. `try_drain(dst, max) -> Result[Int, Unit]` moves up to `max` buffered values to `dst` under one lock (empty: `Ok(0)` open, `Err(())` closed).
+`Channel::new(cap)`, `send(v) -> Bool`, `try_send(v) -> Result[Bool, Unit]` (Ok(true) sent, Ok(false) closed, Err(()) full), `recv() -> Option[T]` (None when closed and drained), `try_recv() -> Result[Option[T], Unit]`. `try_drain(dst, max) -> Result[Int, Unit]` moves up to `max` buffered values to `dst` under one lock (empty: `Ok(0)` open, `Err(())` closed). `try_send(move x)` consumes and drops `x` even on `Err(())` or `Ok(false)`.
 
 ### Mutex | lock | §3.3 | Mutex[T]
 `Mutex::new(v)`; `with_lock(fn(v) { ... })` (result must not reach `v`), `update(fn(v) { ... })`, or `lock()` / `set(v)` / `unlock()` / `unlock(v)` (store + release); a struct with `mut` fields of `Send` or shareable-container type can be guarded.

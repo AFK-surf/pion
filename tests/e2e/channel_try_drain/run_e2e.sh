@@ -137,7 +137,13 @@ pub fn main(w : World) -> Int {
       spawn(s, fn() -> Unit {
         let mut i = 0
         while i < per {
-          let _ = ch.send((id * per + i).to_string())
+          let msg = (id * per + i).to_string()
+          // Wasm runs spawn synchronously, so fall back to send under pressure.
+          if id == 0 && ch.try_send(msg) == Ok(true) {
+            i = i + 1
+            continue
+          }
+          let _ = ch.send(msg)
           i = i + 1
         }
         if done.fetch_add(1) == senders - 1 {
@@ -204,6 +210,99 @@ pub fn main(w : World) -> Int {
 EOF
 EXPECT_UO="TTTT TF 1 TT"
 
+# No explicit send: Wasm must include the transitive send implementation.
+cat > "$TMP_DIR/offer.pion" <<'EOF'
+trait Scorer {
+  score(self : Self) -> Int
+}
+
+struct Player {
+  points : Int
+}
+
+impl Scorer for Player {
+  fn score(self : Player) -> Int {
+    self.points + 1
+  }
+}
+
+fn offer_fresh[T](v : T) -> Result[Bool, Unit] {
+  let ch : Channel[T] = Channel::new(1)
+  ch.try_send(move v)
+}
+
+fn status(r : Result[Bool, Unit]) -> String {
+  match r {
+    Ok(sent) => if sent { "Y" } else { "C" }
+    Err(_) => "F"
+  }
+}
+
+pub fn main(w : World) -> Int {
+  let ch : Channel[Int] = Channel::new(2)
+  let mut out = status(ch.try_send(1))
+  out = out + status(ch.try_send(2)) + status(ch.try_send(3))
+  out = out + ch.recv().unwrap_or(0).to_string() + status(ch.try_send(4))
+  ch.close()
+  out = out + status(ch.try_send(5))
+  out = out + ch.recv().unwrap_or(0).to_string() + ch.recv().unwrap_or(0).to_string()
+  let q : Channel[Int] = Channel::new(-1)
+  let mut i = 0
+  while i < 64 {
+    if status(q.try_send(i)) != "Y" { return 1 }
+    i = i + 1
+  }
+  q.close()
+  out = out + status(q.try_send(0))
+  let u = Channel::new(1)
+  out = out + status(u.try_send(7)) + status(u.try_send(8))
+  if !(u.recv() == Some(7)) { return 3 }
+  let arrays : Channel[Array[Int]] = Channel::new(1)
+  let a : Array[Int] = [7]
+  out = out + status(arrays.try_send(move a))
+  let b : Array[Int] = [8]
+  out = out + status(arrays.try_send(move b))
+  arrays.close()
+  let c : Array[Int] = [9]
+  out = out + status(arrays.try_send(move c))
+  match arrays.recv() {
+    Some(xs) => out = out + xs[0].to_string()
+    None => return 2
+  }
+  let scores : Channel[dyn Scorer] = Channel::new(1)
+  let player = Player::{ points: 41 }
+  if scores.try_send(move player) != Ok(true) { return 4 }
+  match scores.recv() {
+    Some(s) => if s.score() != 42 { return 5 }
+    None => return 6
+  }
+  let empty : Channel[Array[Int]] = Channel::new(1)
+  let fresh : Array[Int] = []
+  if empty.try_send(move fresh) != Ok(true) { return 7 }
+  match empty.recv() {
+    Some(xs) => {
+      xs.push(23)
+      if xs.length() != 1 || xs[0] != 23 { return 8 }
+    }
+    None => return 9
+  }
+  let imm : Channel[ImmArray[Int]] = Channel::new(1)
+  if imm.try_send(ImmArray::new()) != Ok(true) { return 12 }
+  match imm.recv() {
+    Some(xs) => if xs.length() != 0 { return 13 }
+    None => return 14
+  }
+  let opts : Channel[Option[Int]] = Channel::new(1)
+  if opts.try_send(None) != Ok(true) { return 15 }
+  if opts.recv() != Some(None) { return 16 }
+  if offer_fresh(Player::{ points: 3 }) != Ok(true) { return 10 }
+  if offer_fresh("generic") != Ok(true) { return 11 }
+  io_println(w, out)
+  0
+}
+EOF
+EXPECT_OFFER="YYF1YC24CYFYFC7"
+
 check_out() {
   if [ "$3" != "$2" ]; then
     echo "FAIL: channel_try_drain $1 output mismatch:" >&2
@@ -214,8 +313,8 @@ check_out() {
   echo "channel_try_drain $1 -> ok"
 }
 
-for P in st mt uo; do
-  case "$P" in st) EXPECT="$EXPECT_ST" ;; mt) EXPECT="$EXPECT_MT" ;; *) EXPECT="$EXPECT_UO" ;; esac
+for P in st mt uo offer; do
+  case "$P" in offer) EXPECT="$EXPECT_OFFER" ;; st) EXPECT="$EXPECT_ST" ;; mt) EXPECT="$EXPECT_MT" ;; *) EXPECT="$EXPECT_UO" ;; esac
   check_out "$P dev" "$EXPECT" "$("$PIONC" run "$TMP_DIR/$P.pion")"
   PION_CACHE_DIR="$CAS_DIR/rel" "$PIONC" build --release -o "$TMP_DIR/${P}_rel" "$TMP_DIR/$P.pion"
   check_out "$P release" "$EXPECT" "$("$TMP_DIR/${P}_rel")"
@@ -225,6 +324,14 @@ for P in st mt uo; do
     if grep -q pion_chan_try_drain "$TMP_DIR/$P.wasm"; then
       echo "FAIL: $P.wasm imports pion_chan_try_drain instead of materializing it" >&2
       exit 1
+    fi
+    if [ "$P" = offer ]; then
+      node - "$TMP_DIR/$P.wasm" <<'JS'
+const mod = new WebAssembly.Module(require("fs").readFileSync(process.argv[2]));
+for (const imp of WebAssembly.Module.imports(mod)) {
+  if (/^pion_chan_/.test(imp.name)) throw Error("unexpected channel import: " + imp.name);
+}
+JS
     fi
     check_out "$P wasm32" "$EXPECT" "$(PION_CACHE_DIR="$CAS_DIR/wasm" "$PIONC" run --target wasm32 "$TMP_DIR/$P.pion")"
   else
@@ -245,14 +352,19 @@ print("channel_try_drain %s alloc/rc balanced: %d allocs, inuse=0" % (sys.argv[2
 PY
 }
 if [ -s "$PROF_LIB" ]; then
-  env -u PION_RT_LIB PION_RT_PROF_LIB="$PROF_LIB" PION_CACHE_DIR="$CAS_DIR/prof" \
-    "$PIONC" run --profile=alloc,rc --profile-out "$TMP_DIR/st.prof.json" "$TMP_DIR/st.pion" > /dev/null
-  check_inuse native "$TMP_DIR/st.prof.json"
-  if command -v node >/dev/null 2>&1; then
-    env -u PION_RT_LIB PION_RT_PROF_LIB="$PROF_LIB" PION_CACHE_DIR="$CAS_DIR/profw" \
-      "$PIONC" run --target wasm32 --profile=alloc,rc --profile-out "$TMP_DIR/stw.prof.json" "$TMP_DIR/st.pion" > /dev/null
-    check_inuse wasm32-js "$TMP_DIR/stw.prof.json"
-  fi
+  for P in st offer; do
+    if [ "$P" = st ]; then EXPECT="$EXPECT_ST"; else EXPECT="$EXPECT_OFFER"; fi
+    env -u PION_RT_LIB PION_RT_PROF_LIB="$PROF_LIB" PION_CACHE_DIR="$CAS_DIR/prof" \
+      "$PIONC" run --profile=alloc,rc --profile-out "$TMP_DIR/$P.prof.json" "$TMP_DIR/$P.pion" > "$TMP_DIR/profile.out"
+    check_out "$P native profile" "$EXPECT" "$(head -n 1 "$TMP_DIR/profile.out")"
+    check_inuse "$P native" "$TMP_DIR/$P.prof.json"
+    if command -v node >/dev/null 2>&1; then
+      env -u PION_RT_LIB PION_RT_PROF_LIB="$PROF_LIB" PION_CACHE_DIR="$CAS_DIR/profw" \
+        "$PIONC" run --target wasm32 --profile=alloc,rc --profile-out "$TMP_DIR/${P}w.prof.json" "$TMP_DIR/$P.pion" > "$TMP_DIR/profile.out"
+      check_out "$P wasm32-js profile" "$EXPECT" "$(head -n 1 "$TMP_DIR/profile.out")"
+      check_inuse "$P wasm32-js" "$TMP_DIR/${P}w.prof.json"
+    fi
+  done
 else
   echo "NOTE: no libpionrt_prof.a; skipping --profile=alloc,rc balance"
 fi
@@ -262,8 +374,8 @@ for KIND in address thread; do
   if CC="$CC_BIN" sh "$ROOT_DIR/scripts/san-rt.sh" "$KIND" "$TMP_DIR/libpionrt_$KIND.a"; then
     printf '#!/bin/sh\nexec "%s" -fsanitize=%s "$@"\n' "$CC_BIN" "$KIND" > "$TMP_DIR/cc_$KIND.sh"
     chmod +x "$TMP_DIR/cc_$KIND.sh"
-    for P in st mt; do
-      if [ "$P" = st ]; then EXPECT="$EXPECT_ST"; else EXPECT="$EXPECT_MT"; fi
+    for P in st mt offer; do
+      case "$P" in offer) EXPECT="$EXPECT_OFFER" ;; st) EXPECT="$EXPECT_ST" ;; *) EXPECT="$EXPECT_MT" ;; esac
       CC="$TMP_DIR/cc_$KIND.sh" PION_RT_LIB="$TMP_DIR/libpionrt_$KIND.a" PION_CACHE_DIR="$CAS_DIR/$KIND" \
         "$PIONC" build --release -o "$TMP_DIR/${P}_$KIND" "$TMP_DIR/$P.pion"
       check_out "$P $KIND" "$EXPECT" "$("$TMP_DIR/${P}_$KIND")"
@@ -283,6 +395,11 @@ pub fn f(ch : Channel[Int], xs : Array[Int], ss : Array[String]) -> Unit {
   let _ = ch.send(1, 2)
   let _ = ch.recv(1)
   ch.close(xs)
+  let _ = ch.try_send()
+  let _ = ch.try_send("bad")
+  let arrays : Channel[Array[Int]] = Channel::new(1)
+  let _ = arrays.try_send(xs)
+  let _ = arrays.try_send([])
 }
 EOF
 RC=0
@@ -294,7 +411,11 @@ for want in '"line":2,"col":[0-9]*,"code":"E_ARITY_MISMATCH"' \
   '"line":5,"col":[0-9]*,"code":"E_ARITY_MISMATCH"' \
   '"line":6,"col":[0-9]*,"code":"E_ARITY_MISMATCH"' \
   '"line":7,"col":13,"code":"E_ARITY_MISMATCH"' \
-  '"line":8,"col":5,"code":"E_ARITY_MISMATCH"'; do
+  '"line":8,"col":5,"code":"E_ARITY_MISMATCH"' \
+  '"line":9,"col":[0-9]*,"code":"E_ARITY_MISMATCH"' \
+  '"line":10,"col":[0-9]*,"code":"E_TYPE_MISMATCH"' \
+  '"line":12,"col":[0-9]*,"code":"E_NOT_SEND"' \
+  '"line":13,"col":[0-9]*,"code":"E_NOT_SEND"'; do
   printf '%s' "$OUT" | grep -Eq "$want" || { echo "FAIL: missing diagnostic /$want/: $OUT" >&2; exit 1; }
 done
 
