@@ -555,15 +555,65 @@ let WS_PKG_SLICE_COUNT : Int = 4
 /// The partition determines object keys and link order. Only scheduling may
 /// depend on the host, available workers or whether fork succeeds.
 fn drv_ws_pkg_slice_count(
-  is_wasm : Bool, use_split : Bool, keep_native_ssa : Bool, emit_syms : Bool,
+  is_wasm : Bool, use_split : Bool, keep_native_ssa : Bool, _emit_syms : Bool,
   chunk_fp : String, file_count : Int,
 ) -> Int {
-  if !is_wasm && use_split && !keep_native_ssa && !emit_syms &&
+  if !is_wasm && use_split && !keep_native_ssa &&
     chunk_fp.length() > 0 && file_count >= WS_PKG_SLICE_MIN_FILES {
     WS_PKG_SLICE_COUNT
   } else {
     1
   }
+}
+
+///|
+/// Merges per-slice `.syms` sidecars in deterministic slice order. Each slice
+/// has its own `QbeGen` (local closure IDs restart at 0) and contiguous linked
+/// object chunk(s), so every subsequent non-empty slice starts with `#unit\n`.
+/// Exact duplicate `#site:` rows are deduplicated in first-seen order; regular
+/// symbol rows are kept verbatim per slice so unit anchors stay intact.
+fn drv_ws_merge_slice_syms(parts : Array[String]) -> String {
+  let sb = StringBuilder()
+  let seen_sites : Map[String, Bool] = Map([])
+  let mut wrote_any = false
+  for si in 0..<parts.length() {
+    let part = parts[si]
+    if part.length() == 0 { continue }
+    let lines = drv_split_lines(part)
+    let mut slice_started = false
+    for line in lines {
+      if line.length() == 0 { continue }
+      if drv_starts_with(line, "#site:") {
+        if seen_sites.contains(line) { continue }
+        seen_sites.set(line, true)
+      }
+      if !slice_started {
+        if wrote_any { sb.write_string("#unit\n") }
+        slice_started = true
+        wrote_any = true
+      }
+      sb.write_string(line)
+      sb.write_char('\n')
+    }
+  }
+  sb.to_string()
+}
+
+///|
+/// Reads and removes every staged slice `.syms` file (`0..count-1`). Missing or
+/// unreadable files fail closed (returning `None`); cleanup always runs.
+fn drv_ws_collect_slice_syms(world : World, prefix : String, count : Int) -> Option[Array[String]] {
+  let out : Array[String] = []
+  let mut ok = true
+  for si in 0..<count {
+    let path = prefix + "s" + si.to_string() + ".syms"
+    match fs_read(world, path) {
+      Ok(txt) => out.push(txt)
+      Err(_) => ok = false
+    }
+    let _ = fs_remove(world, path)
+  }
+  if ok { Some(out) } else { None }
 }
 
 ///|
@@ -787,25 +837,36 @@ fn drv_ws_emit_package(
   split : Bool, keep : Bool, cache : String, fp : String, stage : String,
   bad : Map[String, Bool], reach : Bool, all : Bool,
   upstream_monos~ : Map[String, Bool] = Map([]), monos_out~ : Array[String] = [],
+  use_up_monos~ : Bool = false,
   concurrency~ : Int = 1, prefix~ : String = "", parent~ : Int64 = 0L,
   tasks~ : Int64 = -1L, events~ : Int64 = -1L,
   pkg_idx~ : Int = -1, pkg_gen~ : Int = 0, slq_prefix~ : String = "",
 ) -> Result[(String, Option[DrvUnitChunks]), String] {
   let count = drv_ws_pkg_slice_count(is_wasm, split, keep, syms, fp, cr.pkg.files.length())
   let want = metrics.length() > 0
-  let fork_slices = count > 1 && concurrency > 1 && prefix != "" && drv_use_up_monos(world, is_wasm, syms)
+  let prof_sites = syms && no_inline_rc && !is_wasm
+  let fork_slices = count > 1 && concurrency > 1 && prefix != ""
+  let stage_slice_monos = fork_slices && use_up_monos
+  let stage_slice_syms = fork_slices && syms
+  let slice_syms_mem : Array[String] = if count > 1 && syms && !fork_slices {
+    Array::make(count, "")
+  } else {
+    []
+  }
   let emit = fn(si : Int, m : Array[Int64]) -> Result[String, String] {
     let before = if want { drv_tc_xpkg_steps(cr.tc) } else { 0L }
     let lower = cr.tc.scale_lower_steps
     let impl_before = cr.tc.scale_impl_steps
     let res = emit_qbe_package_multi_entry_target_opts_syms(
       cr.pkg, cr.tc, release, is_entry, deps, is_wasm, if is_wasm { "wasm32" } else { target },
-      entry, no_main, mask, syms, prof_sites=syms && no_inline_rc && !is_wasm,
+      entry, no_main, mask, syms, prof_sites=prof_sites,
       upstream_monos=upstream_monos,
       init_symbol=if is_entry { init } else { "" }, embed=embed, slice_idx=si, slice_cnt=count,
     )
     if res.error_json != "" { return Err("DIAG\n" + res.error_json) }
-    drv_monos_stage_slice(world, if fork_slices { prefix } else { "" }, si, res.emitted_monos, monos_out)?
+    if use_up_monos {
+      drv_monos_stage_slice(world, if stage_slice_monos { prefix } else { "" }, si, res.emitted_monos, monos_out)?
+    }
     if want {
       m[5] = drv_tc_xpkg_steps(cr.tc) - before
       m[6] = cr.tc.scale_lower_steps - lower
@@ -821,8 +882,18 @@ fn drv_ws_emit_package(
       }
       return Ok(ssa)
     }
-    if syms && res.syms_sidecar.length() > 0 {
-      let _ = drv_write_cas_text_atomic(world, syms_path, res.syms_sidecar)
+    if syms {
+      if count == 1 {
+        if res.syms_sidecar.length() > 0 && !drv_write_cas_text_atomic(world, syms_path, res.syms_sidecar) {
+          return Err("ERR\nfailed to write CAS syms: " + syms_path)
+        }
+      } else if stage_slice_syms {
+        if !drv_write_text_atomic(world, prefix + "s" + si.to_string() + ".syms", res.syms_sidecar) {
+          return Err("ERR\nfailed to stage slice syms")
+        }
+      } else {
+        slice_syms_mem[si] = res.syms_sidecar
+      }
     }
     let ssa = if release && !no_inline_rc {
       inline_pion_native_rc_ssa_opts_metrics(res.ssa, mask, m)
@@ -862,14 +933,49 @@ fn drv_ws_emit_package(
       }
     }
     let staged = drv_ws_run_slices(world, count, concurrency, cache, stage, prefix, parent, tasks, events, pkg_idx, pkg_gen, slq_prefix, metrics, stage_one)
-    let complete = !fork_slices || drv_monos_collect_slices(world, prefix, count, monos_out)
+    let monos_ok = if stage_slice_monos {
+      if staged is Ok(_) {
+        drv_monos_collect_slices(world, prefix, count, monos_out)
+      } else {
+        let discarded : Array[String] = []
+        let _ = drv_monos_collect_slices(world, prefix, count, discarded)
+        false
+      }
+    } else {
+      true
+    }
+    let syms_parts : Option[Array[String]] = if stage_slice_syms {
+      if staged is Ok(_) && monos_ok {
+        drv_ws_collect_slice_syms(world, prefix, count)
+      } else {
+        let _ = drv_ws_collect_slice_syms(world, prefix, count)
+        None
+      }
+    } else if syms {
+      Some(slice_syms_mem)
+    } else {
+      None
+    }
     match staged {
-      Ok(st) if !complete => {
+      Ok(st) if !monos_ok => {
         if slq_prefix == "" { drv_remove_files(world, st.ssas, 0) }
         Err("ERR\nmissing slice monos")
       }
+      Ok(st) if syms && syms_parts is None => {
+        if slq_prefix == "" { drv_remove_files(world, st.ssas, 0) }
+        Err("ERR\nmissing slice syms")
+      }
+      Ok(st) => {
+        if syms_parts is Some(parts) {
+          let merged = drv_ws_merge_slice_syms(parts)
+          if merged.length() > 0 && !drv_write_cas_text_atomic(world, syms_path, merged) {
+            if slq_prefix == "" { drv_remove_files(world, st.ssas, 0) }
+            return Err("ERR\nfailed to write CAS syms: " + syms_path)
+          }
+        }
+        Ok(("", Some(st)))
+      }
       Err(e) => Err(e)
-      Ok(st) => Ok(("", Some(st)))
     }
   }
   if want {
@@ -1326,7 +1432,7 @@ fn drv_run_ws_pkg_worker(world : World, args : Array[String]) -> Int {
     world, cr, node, topo_dep_names, release, is_entry, is_wasm, qbe_target, entry_symbol,
     no_main, init_symbol, j2_mask, syms_path.length() > 0, syms_path, no_inline_rc, embed_tbl, pass_m,
     true, keep_ssa, chunk_cache_dir, chunk_fp, chunk_stage_dir, bad_chunks, reach_key.length() > 0, false,
-    upstream_monos=upstream, monos_out=monos,
+    upstream_monos=upstream, monos_out=monos, use_up_monos=monos_path != "",
   ) {
     Err(e) => {
       let _ = drv_ws_write_worker_result(world, result_path, e)
@@ -2300,7 +2406,7 @@ fn drv_ws_fork_worker_loop(
 ) -> Int {
   let mut barrier_done = false
   let fork_mono_cache : Map[String, Array[String]] = Map([])
-  let use_up_monos = drv_use_up_monos(world, is_wasm, emit_syms)
+  let use_up_monos = drv_use_up_monos(world, is_wasm, emit_syms && no_inline_rc && !is_wasm)
   let pre_parsed : Array[Option[(Package, Array[Diagnostic])]] = Array::make(n, None)
   while true {
     let idx = c_cli_pipe_get(tasks_rd)
@@ -2534,10 +2640,10 @@ fn drv_ws_fork_worker_loop(
       world, cr, node, trans_topo_names[idx], release, is_entry, is_wasm, qbe_target, entry_symbol,
       no_main, init_symbol, j2_mask, emit_syms, syms_path, no_inline_rc, embed_tbl, pass_m,
       use_split, keep_native_ssa, cache_dir, chunk_fp, ssa_stage_dir, bad_chunks, want_reach, false,
-      upstream_monos=upstream, monos_out=monos,
+      upstream_monos=upstream, monos_out=monos, use_up_monos=use_up_monos,
       concurrency=slice_conc, prefix=stage_dir + "/fork_sl_" + task_id + "_",
       parent=parent_pid, tasks=tasks_rd, events=events_wr, pkg_idx=idx, pkg_gen=task_gen,
-      slq_prefix=if ssa_stage_dir != "" && task_gen > 0 && use_split && !is_wasm && !keep_native_ssa && !emit_syms {
+      slq_prefix=if ssa_stage_dir != "" && task_gen > 0 && use_split && !is_wasm && !keep_native_ssa {
         stage_dir + "/fork_slq_" + task_id + "_"
       } else { "" },
     )
@@ -2654,7 +2760,7 @@ fn drv_ws_run_dag_ex(
     k = k + 1
   }
   // Stubs release direct imports. Only completed emissions release mono edges.
-  let use_up_monos = drv_use_up_monos(world, is_wasm, emit_syms)
+  let use_up_monos = drv_use_up_monos(world, is_wasm, emit_syms && no_inline_rc && !is_wasm)
   let elig_ancs : Array[Array[Int]] = []
   let mono_in_deg : Array[Int] = Array::make(n, 0)
   let mono_dependents : Array[Array[Int]] = []
@@ -3842,7 +3948,7 @@ fn drv_ws_run_dag_ex(
         no_main, init_symbol, j2_mask, emit_syms, cache_dir + "/ssa/" + key + ".syms", no_inline_rc,
         pkg_embed[idx].table, m, allow_split, keep_native_ssa, cache_dir, chunk_fp, ssa_stage_dir,
         dag_bad_chunks, want_reach, all,
-        upstream_monos=upstream, monos_out=monos,
+        upstream_monos=upstream, monos_out=monos, use_up_monos=use_up_monos,
       )
     }
     let emitted = emit_pkg(pin.lock_handle < 0L, pass_m)
@@ -6695,6 +6801,7 @@ fn drv_finalize_ws_native_dag(
   miss_pkg_idxs : Array[Int],
   pin : DrvCasPinSession,
   emit_syms~ : Bool = false,
+  prof_sites~ : Bool = false,
   diag_ws~ : Option[DrvWsDiagState] = None,
 ) -> Result[Unit, String] {
   let rem_priv_objs : Map[String, String] = Map::new()
@@ -6848,7 +6955,7 @@ fn drv_finalize_ws_native_dag(
       ui = ui + 1
     }
     if up_keys.length() > 0 {
-      drv_remote_cas_upload_batch(world, dag.rcas, cache_dir, false, emit_syms, keep_native_ssa, up_keys, up_chunks)
+      drv_remote_cas_upload_batch(world, dag.rcas, cache_dir, false, emit_syms, keep_native_ssa, up_keys, up_chunks, prof_sites=prof_sites)
     }
   }
   Ok(())
@@ -7124,6 +7231,7 @@ fn drv_build_nodes_objects_entry(
     miss_pkg_idxs,
     pin,
     emit_syms=emit_syms,
+    prof_sites=emit_syms && no_inline_rc,
     diag_ws=diag_ws,
   ) {
     Err(e) => {
