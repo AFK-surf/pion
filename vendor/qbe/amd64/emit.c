@@ -206,7 +206,7 @@ slot(Ref r, E *e)
 }
 
 static void
-emitcon(Con *con, E *e)
+emitcon(Con *con, E *e, int is_call)
 {
 	char *p, *l;
 
@@ -221,6 +221,8 @@ emitcon(Con *con, E *e)
 			fprintf(e->f, "%df", 990001 + amd64_fp_priv_id(l));
 		} else {
 			assert((con->sym.type & ~SExt) == SGlo);
+			if (!is_call)
+				pe_addrsig_sym(l);
 			fprintf(e->f, "%s%s", p, l);
 		}
 		if (con->bits.i)
@@ -360,7 +362,7 @@ Next:
 				m->base = TMP(e->fp);
 			}
 			if (m->offset.type != CUndef)
-				emitcon(&m->offset, e);
+				emitcon(&m->offset, e, 0);
 			fputc('(', e->f);
 			if (!req(m->base, R))
 				fprintf(e->f, "%%%s",
@@ -383,7 +385,7 @@ Next:
 				fprintf(e->f, "%d",
 					(int)(e->fn->con[ref.val].bits.i & 0xff));
 			else
-				emitcon(&e->fn->con[ref.val], e);
+				emitcon(&e->fn->con[ref.val], e, 0);
 			break;
 		default:
 			die("unreachable");
@@ -419,7 +421,7 @@ Next:
 		}
 		case RCon:
 			off = e->fn->con[ref.val];
-			emitcon(&off, e);
+			emitcon(&off, e, 0);
 			if (off.type == CAddr)
 			if (off.sym.type != SThr)
 				fprintf(e->f, "(%%rip)");
@@ -690,7 +692,7 @@ emitins(Ins i, E *e)
 		case RCon:
 			con = &e->fn->con[i.arg[0].val];
 			fprintf(e->f, "\tcallq ");
-			emitcon(con, e);
+			emitcon(con, e, 1);
 			if (con->type == CAddr
 			&& (con->sym.type & SExt)
 			&& !T.apple)
@@ -1175,7 +1177,7 @@ amd64_sysv_emitfn(Fn *fn, FILE *f)
 			if (tailstub[0])
 				fprintf(f, "%s%s", T.assym, tailstub);
 			else
-				emitcon(con, e);
+				emitcon(con, e, 1);
 			if ((con->sym.type & SExt) && !T.apple)
 				fprintf(f, "@plt");
 			fprintf(f, "\n");

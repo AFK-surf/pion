@@ -153,6 +153,84 @@ emitfnlnk(char *n, Lnk *l, FILE *f)
 	emitlnk(n, l, SecText, f);
 }
 
+static char **pe_addrsig_list;
+static size_t pe_addrsig_n, pe_addrsig_cap;
+static size_t *pe_addrsig_ht;
+static size_t pe_addrsig_hcap;
+
+void
+pe_addrsig_sym(char *n)
+{
+	uint64_t h;
+	size_t idx, mask, nc, i;
+	size_t *nht;
+	char *dup;
+	size_t len;
+
+	if (!(T.windows && win_seh) || !n || n[0] == '\0')
+		return;
+	h = 14695981039346656037ULL;
+	for (const unsigned char *p = (const unsigned char *)n; *p; p++) {
+		h ^= *p;
+		h *= 1099511628211ULL;
+	}
+	if (pe_addrsig_n * 2 >= pe_addrsig_hcap) {
+		nc = pe_addrsig_hcap ? pe_addrsig_hcap * 2 : 64;
+		nht = emalloc(nc * sizeof *nht);
+		memset(nht, 0, nc * sizeof *nht);
+		mask = nc - 1;
+		for (i = 0; i < pe_addrsig_n; i++) {
+			uint64_t rh = 14695981039346656037ULL;
+			for (const unsigned char *p = (const unsigned char *)pe_addrsig_list[i]; *p; p++) {
+				rh ^= *p;
+				rh *= 1099511628211ULL;
+			}
+			idx = (size_t)rh & mask;
+			while (nht[idx])
+				idx = (idx + 1) & mask;
+			nht[idx] = i + 1;
+		}
+		free(pe_addrsig_ht);
+		pe_addrsig_ht = nht;
+		pe_addrsig_hcap = nc;
+	}
+	mask = pe_addrsig_hcap - 1;
+	idx = (size_t)h & mask;
+	while (pe_addrsig_ht[idx]) {
+		if (strcmp(pe_addrsig_list[pe_addrsig_ht[idx] - 1], n) == 0)
+			return;
+		idx = (idx + 1) & mask;
+	}
+	if (pe_addrsig_n == pe_addrsig_cap) {
+		nc = pe_addrsig_cap ? pe_addrsig_cap * 2 : 32;
+		char **nl = emalloc(nc * sizeof *nl);
+		if (pe_addrsig_n)
+			memcpy(nl, pe_addrsig_list, pe_addrsig_n * sizeof *nl);
+		free(pe_addrsig_list);
+		pe_addrsig_list = nl;
+		pe_addrsig_cap = nc;
+	}
+	len = strlen(n) + 1;
+	dup = emalloc(len);
+	memcpy(dup, n, len);
+	pe_addrsig_list[pe_addrsig_n] = dup;
+	pe_addrsig_ht[idx] = ++pe_addrsig_n;
+}
+
+static void
+pe_addrsig_reset(void)
+{
+	for (size_t i = 0; i < pe_addrsig_n; i++)
+		free(pe_addrsig_list[i]);
+	free(pe_addrsig_list);
+	free(pe_addrsig_ht);
+	pe_addrsig_list = 0;
+	pe_addrsig_ht = 0;
+	pe_addrsig_n = 0;
+	pe_addrsig_cap = 0;
+	pe_addrsig_hcap = 0;
+}
+
 void
 emitdat(Dat *d, FILE *f)
 {
@@ -176,6 +254,7 @@ emitdat(Dat *d, FILE *f)
 		if (d->lnk->common) {
 			if (zero == -1)
 				die("invalid common data definition");
+			pe_addrsig_sym(d->name);
 			p = d->name[0] == '"' ? "" : T.assym;
 			fprintf(f, ".comm %s%s,%"PRId64,
 				p, d->name, zero);
@@ -184,6 +263,7 @@ emitdat(Dat *d, FILE *f)
 			fputc('\n', f);
 		}
 		else if (zero != -1) {
+			pe_addrsig_sym(d->name);
 			emitlnk(d->name, d->lnk, SecBss, f);
 			fprintf(f, "\t.fill %"PRId64",1,0\n", zero);
 		}
@@ -196,6 +276,7 @@ emitdat(Dat *d, FILE *f)
 		break;
 	default:
 		if (zero != -1) {
+			pe_addrsig_sym(d->name);
 			emitlnk(d->name, d->lnk, SecData, f);
 			if (zero > 0)
 				fprintf(f, "\t.fill %"PRId64",1,0\n", zero);
@@ -207,6 +288,7 @@ emitdat(Dat *d, FILE *f)
 			fprintf(f, "\t.ascii %s\n", d->u.str);
 		}
 		else if (d->isref) {
+			pe_addrsig_sym(d->u.ref.name);
 			p = d->u.ref.name[0] == '"' ? "" : T.assym;
 			fprintf(f, "%s %s%s%+"PRId64"\n",
 				di[d->type].decl, p, d->u.ref.name,
@@ -345,8 +427,19 @@ void
 pe_emitfin(FILE *f)
 {
 	static char *sec[3] = { ".rodata", ".rodata", ".rodata" };
+	size_t i;
 
 	emitfin(f, sec);
+	if (win_seh) {
+		/* Always emit `.addrsig` (even when empty) so `lld-link /OPT:SAFEICF`
+		 * treats this object as addrsig-annotated instead of failing closed. */
+		fputs(".addrsig\n", f);
+		for (i = 0; i < pe_addrsig_n; i++) {
+			char *n = pe_addrsig_list[i];
+			fprintf(f, ".addrsig_sym %s%s\n", n[0] == '"' ? "" : T.assym, n);
+		}
+	}
+	pe_addrsig_reset();
 }
 
 static uint32_t *file;
@@ -399,4 +492,5 @@ emit_reset(void)
 	}
 	nfile = 0;
 	curfile = 0;
+	pe_addrsig_reset();
 }

@@ -4427,6 +4427,30 @@ fn drv_use_direct_apple_ld(
 }
 
 ///|
+/// Builds translated Windows MSVC link flags for executable and cdylib links
+/// and `drv_effective_link_context_key`. Emits `/OPT:SAFEICF` only when
+/// targeting `lld-link` (never `cl.exe` / MSVC `link.exe`, which lacks
+/// `/OPT:SAFEICF` and whose `/OPT:ICF` ignores `.llvm_addrsig`), and emits
+/// `/OPT:NOICF` under `--profile`, `PION_NO_ICF=1`, `--no-gc-sections`, or
+/// non-lld linkers.
+fn drv_win_msvc_link_flags(
+  world : World,
+  qbe_target : String,
+  driver : String,
+  opts : DrvLinkOpts,
+  is_cdylib : Bool,
+  profiled : Bool,
+) -> Array[String] {
+  let no_gc = drv_flags_has_no_gc_sections(opts.flags)
+  let no_icf = profiled ||
+    no_gc ||
+    drv_env_str(world, "PION_NO_ICF") == "1"
+  let safe_icf = !drv_is_cl_exe_driver(driver) &&
+    drv_linker_kind(qbe_target, true, false, "", opts.flags) == "lld-link"
+  drv_win_translate_msvc_flags_ex(opts.flags, is_cdylib, safe_icf, no_gc, no_icf)
+}
+
+///|
 fn drv_effective_link_context_key(
   world : World,
   cache_dir : String,
@@ -4485,7 +4509,14 @@ fn drv_effective_link_context_key(
   if drv_target_is_apple(qbe_target) {
     eff.push("-Wl,-dead_strip")
   } else if is_win_msvc {
-    let t_flags = drv_win_translate_msvc_flags(opts.flags, false)
+    let t_flags = drv_win_msvc_link_flags(
+      world,
+      qbe_target,
+      driver,
+      opts,
+      false,
+      false,
+    )
     let mut i = 0
     while i < t_flags.length() {
       eff.push(t_flags[i])
@@ -4755,6 +4786,7 @@ fn drv_wl_token_safe(p : String) -> Bool {
 fn drv_msvc_link_flag_safe(low : String) -> Bool {
   low == "/opt:ref" ||
   low == "/opt:icf" ||
+  low == "/opt:safeicf" ||
   low == "/opt:noref" ||
   low == "/opt:noicf" ||
   low == "/incremental:no" ||
@@ -8061,7 +8093,14 @@ fn drv_link_shared_lib(
     li = li + 1
   }
   if is_win_msvc {
-    let t_flags = drv_win_translate_msvc_flags(opts.flags, true)
+    let t_flags = drv_win_msvc_link_flags(
+      world,
+      qbe_target,
+      driver,
+      opts,
+      true,
+      drv_rt_lib_is_prof(world, rt_lib),
+    )
     if prov_path != "" { t_flags.push("-Wl,/INCLUDE:pion_prov_anchor") }
     drv_push_msvc_link_tail(ld_argv, driver, t_flags, out_path)
   } else {
@@ -8600,7 +8639,14 @@ fn drv_link_objects_to(
       li = li + 1
     }
     if is_win_msvc {
-      let t_flags = drv_win_translate_msvc_flags(opts.flags, false)
+      let t_flags = drv_win_msvc_link_flags(
+        world,
+        qbe_target,
+        driver,
+        opts,
+        false,
+        drv_rt_lib_is_prof(world, rt_lib),
+      )
       if prov_path != "" { t_flags.push("-Wl,/INCLUDE:pion_prov_anchor") }
       drv_push_msvc_link_tail(ld_argv, driver, t_flags, final_bin)
     } else {

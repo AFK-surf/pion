@@ -195,9 +195,9 @@ import struct, subprocess, sys
 sys.path.insert(0, sys.argv[1])
 import check_arm64_win as chk
 
-# Without --seh, direct COFF emits zero .pdata / .xdata sections (MinGW GC contract)
+# Without --seh, direct COFF emits zero .pdata / .xdata / .llvm_addrsig sections (MinGW GC contract)
 co_noseh = chk.Coff(open(sys.argv[2], "rb").read())
-assert not [s for s in co_noseh.secs if s["name"] in (".pdata", ".xdata")], "unexpected .pdata/.xdata without --seh"
+assert not [s for s in co_noseh.secs if s["name"] in (".pdata", ".xdata", ".llvm_addrsig")], "unexpected .pdata/.xdata/.llvm_addrsig without --seh"
 
 qbe, tmp = sys.argv[3], sys.argv[4]
 # 0-epilogue (hlt-only) + multi-file --obj-batch verification
@@ -212,14 +212,15 @@ subprocess.run([qbe, "--seh", "-t", "arm64_win", "-o", f"{tmp}/edge_epi.s", ext_
 subprocess.run([qbe, "--seh", "-t", "arm64_win", "--obj-batch", ext_il, f"{tmp}/edge_epi.obj"], check=True)
 chk.cmd_obj(f"{tmp}/edge_epi.obj", f"{tmp}/edge_epi.s")
 
-# BIGOBJ (>65,279 sections: 22,000 fns * 3 secs = 66,000 secs)
+# BIGOBJ (>65,279 sections: 22,000 fns * 3 secs + 1 .llvm_addrsig = 66,001 secs)
 big_il = f"{tmp}/bigobj.il"
 with open(big_il, "w") as f:
     for i in range(22000):
         f.write(f"export function w $bf_{i}(w %x) {{\n@start\n\tret %x\n}}\n")
 subprocess.run([qbe, "--seh", "-t", "arm64_win", "--obj", "-o", f"{tmp}/bigobj.obj", big_il], check=True)
 co_big = chk.Coff(open(f"{tmp}/bigobj.obj", "rb").read())
-assert co_big.bigobj and len(co_big.secs) == 66000 and len(co_big.syms) == 22000 * 7
+assert co_big.bigobj and len(co_big.secs) == 66001 and len(co_big.syms) == 22000 * 7 + 2
+assert [s for s in co_big.secs if s["name"] == ".llvm_addrsig"], "missing .llvm_addrsig in BIGOBJ"
 
 # >1 MB function with --seh splits into 2 .pdata/.xdata fragments (2nd starts with 0xE5 end_c)
 huge_il = f"{tmp}/huge_seh.il"
@@ -243,7 +244,41 @@ assert nep_b == 1 and xb[w1_b + 8] == 0xE5, (nep_b, hex(xb[w1_b + 8]))
 # Verify DTYPE_FUNCTION (0x20) on function symbol
 fn_syms = [s for s in co_h.syms if s and s["name"] == "p124_over_1mb"]
 assert len(fn_syms) == 1 and fn_syms[0]["type"] == 0x20, fn_syms
-print("[ok] direct arm64_win COFF: no-SEH 0 .pdata, 0-epi noreturn, --obj-batch, BIGOBJ 66,000 sections, >1MB split SEH (0xE5 end_c), DTYPE_FUNCTION 0x20")
+
+# Verify quoted symbols in text .addrsig and multi-byte ULEB128 (>=128) in direct COFF .llvm_addrsig
+qu_il = f"{tmp}/addrsig_qu.il"
+with open(qu_il, "w") as f:
+    for i in range(60):
+        f.write(f"export function w $qfn_{i}(w %x) {{\n@start\n\t%r =w add %x, {i}\n\tret %r\n}}\n")
+    f.write('data $qp = { l $"foo bar" }\n')
+    f.write('export function w $"foo bar"(w %x) {\n@start\n\t%r =w add %x, 42\n\tret %r\n}\n')
+    f.write('export function w $"code addr"(w %x) {\n@start\n\t%r =w add %x, 43\n\tret %r\n}\n')
+    f.write('export function l $qentry() {\n@start\n\t%p =l copy $qp\n\t%c =l copy $"code addr"\n\t%r =l add %p, %c\n\tret %r\n}\n')
+subprocess.run([qbe, "--seh", "-t", "arm64_win", "-o", f"{tmp}/addrsig_qu.s", qu_il], check=True)
+qu_asm = open(f"{tmp}/addrsig_qu.s").read()
+for want in ('.addrsig_sym "foo bar"', '.addrsig_sym "code addr"', '.addrsig_sym qp'):
+    assert want in qu_asm, (want, qu_asm[-400:])
+subprocess.run([qbe, "--seh", "-t", "arm64_win", "--obj", "-o", f"{tmp}/addrsig_qu.obj", qu_il], check=True)
+co_qu = chk.Coff(open(f"{tmp}/addrsig_qu.obj", "rb").read())
+as_sec = [s for s in co_qu.secs if s["name"] == ".llvm_addrsig"]
+assert len(as_sec) == 1 and as_sec[0]["chars"] == 0x00100800, as_sec
+raw = co_qu.body(as_sec[0])
+assert any(x >= 0x80 for x in raw), raw
+idxs, pos = [], 0
+while pos < len(raw):
+    v, sh = 0, 0
+    while True:
+        c = raw[pos]; pos += 1
+        v |= (c & 0x7F) << sh
+        if not (c & 0x80):
+            break
+        sh += 7
+    idxs.append(v)
+as_names = {co_qu.syms[k]["name"] for k in idxs}
+assert any(k >= 128 for k in idxs), idxs
+for want in ("foo bar", "code addr", "qp"):
+    assert want in as_names, (want, as_names)
+print("[ok] direct arm64_win COFF: no-SEH 0 .pdata/.llvm_addrsig, 0-epi noreturn, --obj-batch, BIGOBJ 66,001 sections, >1MB split SEH (0xE5 end_c), DTYPE_FUNCTION 0x20, .llvm_addrsig quoted+ULEB128")
 PY
 
 # ---------------------------------------------------------------------------

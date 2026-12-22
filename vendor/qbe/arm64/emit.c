@@ -359,6 +359,7 @@ winloadaddr(Con *c, char *rn, E *e)
 	uint64_t a;
 
 	l = str(c->sym.id);
+	pe_addrsig_sym(l);
 	fprintf(e->f, "\tadrp\t%s, %s\n", rn, l);
 	fprintf(e->f, "\tadd\t%s, %s, :lo12:%s\n", rn, rn, l);
 	off = c->bits.i;
@@ -1277,6 +1278,8 @@ emit_pageoff_ls(FILE *f, ArmPageoffLs *pl)
 	char base[4], off[32] = "";
 	const char *l = str(pl->con->sym.id);
 	const char *p = T.windows || *l == '"' ? "" : T.assym;
+	if (T.windows && pl->con->sym.type == SGlo)
+		pe_addrsig_sym((char *)l);
 	const char *lo = T.apple ? "" : T.windows ? ":lo12:" : "#:lo12:";
 	const char *val;
 
