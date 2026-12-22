@@ -162,6 +162,19 @@ static void test_biased_rc_and_immortal(void) {
     pion_rc_dec(parent); /* rc 1 -> 0, drops parent and leaf */
     assert(atomic_load(&g_drop_count) == 2);
 
+    /* ST frozen non-immortal RC lifecycle (pion_rc_{inc,dec}_slow ST path) */
+    atomic_store(&g_drop_count, 0);
+    void *fz = test_node_new(3, NULL);
+    pion_rc_freeze(fz);
+    assert(pion_hdr_owner(fz) == 0u);
+    assert(((((PionHeader *)fz) - 1)->flags & PION_FLAG_IMMORTAL) == 0);
+    pion_rc_inc(fz);
+    assert(atomic_load(&g_drop_count) == 0);
+    pion_rc_dec(fz);
+    assert(atomic_load(&g_drop_count) == 0);
+    pion_rc_dec(fz);
+    assert(atomic_load(&g_drop_count) == 1);
+
     /* NULL safety */
     pion_rc_inc(NULL);
     pion_rc_dec(NULL);
@@ -2029,6 +2042,14 @@ static void shared_rc_worker(void *arg) {
         pion_rc_dec(e->node);
         pion_rc_dec(e->str);
     }
+    /* MT worker local unfrozen RC + slab alloc + immortal fast path */
+    void *local = test_node_new(778, NULL);
+    assert(pion_hdr_owner(local) != 0u);
+    pion_rc_inc(local);
+    pion_rc_dec(local);
+    pion_rc_dec(local);
+    pion_rc_inc(kImmortalHello);
+    pion_rc_dec(kImmortalHello);
     pion_atomic_fetch_add(e->counter, 1);
 }
 
@@ -2293,11 +2314,24 @@ static void test_mt_shared_rc(void) {
     pion_scope_end(sc);
 
     assert(pion_atomic_load(counter) == 8);
+    assert(atomic_load(&g_drop_count) == 8);
     pion_rc_dec(env);
     pion_rc_dec(str);
     pion_rc_dec(node);
     pion_rc_dec(counter);
-    assert(atomic_load(&g_drop_count) == 1);
+    assert(atomic_load(&g_drop_count) == 9);
+    /* MT main thread local unfrozen RC + slab alloc + immortal fast path */
+    void *main_local = test_node_new(779, NULL);
+    assert(pion_hdr_owner(main_local) == 1u);
+    pion_rc_inc(main_local);
+    assert(atomic_load(&g_drop_count) == 9);
+    pion_rc_dec(main_local);
+    assert(atomic_load(&g_drop_count) == 9);
+    pion_rc_dec(main_local);
+    assert(atomic_load(&g_drop_count) == 10);
+    pion_rc_inc(kImmortalHello);
+    pion_rc_dec(kImmortalHello);
+    assert(pion_str_len(kImmortalHello) == 14);
     printf("[PASS] mt_shared_rc (8 threads)\n");
 }
 
