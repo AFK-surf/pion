@@ -1331,7 +1331,56 @@ fn p32_decode_6way(k : Int) -> Int {
   if k == 0 { 23 } else if k == 1 { 15 } else if k == 2 { 17 } else if k == 3 { 19 } else if k == 4 { 41 } else if k == 5 { 37 } else { 0 }
 }
 
+// Concrete bounded generics, including non-structural equality and RC writeback.
+trait WOrd { fn cmp(self : Self, other : Self) -> Int }
+trait WAdd { fn add(self : Self, other : Self) -> Self }
+trait WZero { fn zero() -> Self }
+impl WOrd for Int { fn cmp(self : Int, other : Int) -> Int { self - other } }
+impl WZero for Int { fn zero() -> Int { 0 } }
+val struct Vec2 { x : Int, y : Int }
+impl WAdd for Vec2 {
+  fn add(self : Vec2, other : Vec2) -> Vec2 {
+    Vec2::{ x: self.x + other.x, y: self.y + other.y }
+  }
+}
+fn min_val[T : WOrd](a : T, b : T) -> T { if a.cmp(b) < 0 { a } else { b } }
+pub fn add_twice[T : WAdd](a : T, b : T) -> T { a.add(b).add(b) }
+fn eq_pair[T : Eq](a : T, b : T) -> Bool { a == b }
+fn zero[T : WZero](x : T) -> T { T::zero() }
+fn replace[T : Eq](mut x : T, y : T) -> T {
+  let old = x
+  if !(x == y) { x = y }
+  old
+}
+pub fn w21b_min_probe(a : Int, b : Int) -> Int { min_val(a, b) }
+pub fn w21b_add_probe(a : Int, b : Int) -> Int {
+  let p = add_twice(Vec2::{ x: a, y: b }, Vec2::{ x: b, y: a })
+  p.x * 10 + p.y
+}
+pub fn w21b_eq_probe(a : TaggedKey, b : TaggedKey) -> Bool { eq_pair(a, b) }
+pub fn w21b_zero_probe(x : Int) -> Int { zero(x) }
+pub fn w21b_rc_probe(a : String, b : String) -> String {
+  let mut s = a
+  let old = replace(mut s, b)
+  old + ":" + s
+}
+
+struct TaggedKey { id : Int, tag : String }
+impl Eq for TaggedKey {
+  fn equal(self : TaggedKey, other : TaggedKey) -> Bool { self.id == other.id }
+}
+
+fn bounded_probe(x : Int) -> String {
+  let a = TaggedKey::{ id: x, tag: "left" }
+  let b = TaggedKey::{ id: x, tag: "right" }
+  let c = TaggedKey::{ id: x + 1, tag: "left" }
+  w21b_min_probe(7, x).to_string() + "|" + w21b_add_probe(2, x).to_string() + "|" +
+    w21b_zero_probe(x).to_string() + "|" + w21b_rc_probe(a.tag + x.to_string(), b.tag) + "|" +
+    w21b_eq_probe(a, b).to_string() + "|" + w21b_eq_probe(a, c).to_string()
+}
+
 pub fn main(world : World) -> Int {
+  io_println(world, "bounded:" + bounded_probe(3))
   let mut line = ""
   line = big_caller_ret(1, 0).to_string() + "," +
     big_caller_ret(1, 1).to_string() + "," +
@@ -1427,6 +1476,11 @@ for MODE in dev release; do
     exit 1
   fi
   "$BIN" | tr -d '\r' > "$TMP_DIR/out_${MODE}_1.txt"
+  grep -Fxq 'bounded:3|87|0|left3:right|true|false' "$TMP_DIR/out_${MODE}_1.txt" || {
+    echo "FAIL: p145_pir_diff $MODE bounded generic output" >&2
+    cat "$TMP_DIR/out_${MODE}_1.txt" >&2
+    exit 1
+  }
   EXPECTED_P24_EVAL="p24_eval:orig_5|t_ok|mutated_5|5,5,88|5|50115|old_5/mid"
   ACTUAL_P24_EVAL=$(grep '^p24_eval:' "$TMP_DIR/out_${MODE}_1.txt" || true)
   if [ "$ACTUAL_P24_EVAL" != "$EXPECTED_P24_EVAL" ]; then

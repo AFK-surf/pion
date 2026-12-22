@@ -97,19 +97,19 @@ fn pir_block_any_stmt(blk : LBlock, mode : Int, key : String) -> Bool {
       }
       continue
     }
-    if mode == PIR_BLK_REAL_CALL || mode == PIR_BLK_BCE_CALL {
-      match st {
-        LSCall(_, _, CItem(_, _, _), _, _, _, _) | LSCall(_, _, CClosure(_), _, _, _, _) => return true
-        LSCall(_, _, CConst(_), _, _, _, _) if mode == PIR_BLK_BCE_CALL => return true
-        LSCall(_, _, CBuiltin(bn), _, _, _, _) =>
-          if !pir_is_inline_op_builtin(bn) && (mode == PIR_BLK_REAL_CALL || !qbe_is_bce_inline_builtin(bn)) {
-            return true
-          }
-        _ => ()
-      }
-    }
     match st {
-      LSCall(_, _, CItem(k, _, _), _, _, _, _) if mode == PIR_BLK_CALLS_KEY && k == key => return true
+      LSCall(_, _, callee, _, _, _, _) => {
+        let real = mode == PIR_BLK_REAL_CALL || mode == PIR_BLK_BCE_CALL
+        match callee {
+          CItem(k, _, _) => if real || (mode == PIR_BLK_CALLS_KEY && k == key) { return true }
+          CClosure(_) | CDictMethod(_, _) => if real { return true }
+          CConst(_) => if mode == PIR_BLK_BCE_CALL { return true }
+          CBuiltin(bn) =>
+            if real && !pir_is_inline_op_builtin(bn) && (mode == PIR_BLK_REAL_CALL || !qbe_is_bce_inline_builtin(bn)) {
+              return true
+            }
+        }
+      }
       LSReturn(_) if mode == PIR_BLK_HAS_RETURN => return true
       LSLoop(body) => if mode == PIR_BLK_HAS_LOOP || pir_block_any_stmt(body, mode, key) { return true }
       LSIf(_, tb, eb, _, _) => if pir_block_any_stmt(tb, mode, key) || pir_block_any_stmt(eb, mode, key) { return true }
@@ -208,6 +208,7 @@ fn pir_block_scan_flag(g : QbeGen, lg : LG, blk : LBlock, verify_mode : Bool) ->
           CConst(_) => if !verify_mode { return true }
           CItem(k, targs, dicts) =>
             if !verify_mode {
+              if !pir_inline_dicts_concrete(dicts) { return true }
               match pir_resolve_citem(g, lg, k, targs, dicts, emit_mono=false) {
                 Some(_) => ()
                 None => return true
@@ -218,7 +219,7 @@ fn pir_block_scan_flag(g : QbeGen, lg : LG, blk : LBlock, verify_mode : Bool) ->
               !pir_verify_arith_op_safe(g, bn, pir_arg_expr(args[0]), pir_arg_expr(args[1])) {
               return true
             }
-          CDictMethod(_, _) => ()
+          CDictMethod(_, _) => if !verify_mode { return true }
         }
         for arg in args {
           if pir_expr_scan_flag(g, lg, pir_arg_expr(arg), verify_mode) { return true }
@@ -244,6 +245,12 @@ fn pir_block_scan_flag(g : QbeGen, lg : LG, blk : LBlock, verify_mode : Bool) ->
     Some(e) => pir_expr_scan_flag(g, lg, e, verify_mode)
     None => false
   }
+}
+
+///|
+fn pir_inline_dicts_concrete(dicts : Array[LDict]) -> Bool {
+  for d in dicts { if d is LDParam(_, _) || d is LDImpl("", _) { return false } }
+  true
 }
 
 ///|
@@ -546,12 +553,10 @@ fn pir_push_inlined_body(
 /// rather than a real function/runtime call (`PIR_BLK_REAL_CALL`).
 fn pir_is_inline_op_builtin(bn : String) -> Bool {
   match bn {
-    "Pion.Array.get" | "Pion.FixedArray.get" | "Pion.ImmArray.get"
-    | "Pion.String.code_unit_at" | "Pion.String.get" | "Pion.Bytes.get" | "Pion.ImmBytes.get"
-    | "Pion.Math.math_sqrt" | "Pion.Math.math_floor" | "Pion.Math.math_ceil" | "Pion.Math.math_trunc"
+    "Pion.Math.math_sqrt" | "Pion.Math.math_floor" | "Pion.Math.math_ceil" | "Pion.Math.math_trunc"
     | "Pion.Double.sqrt" | "Pion.Double.abs" | "Pion.Double.floor" | "Pion.Double.ceil" | "Pion.Double.trunc"
     | "Pion.Float.sqrt" | "Pion.Float.abs" | "Pion.Float.floor" | "Pion.Float.ceil" | "Pion.Float.trunc" => true
-    _ => pir_is_container_len_builtin(bn) || pir_is_view_get_builtin(bn) || pir_is_inline_ptr_builtin(bn) ||
+    _ => pir_is_container_len_builtin(bn) || pir_is_bce_index_builtin(bn, writes=false) || pir_is_inline_ptr_builtin(bn) ||
       bn.ends_with(".shl") || bn.ends_with(".shl_i32") || bn.ends_with(".shr") ||
       bn.ends_with(".shr_i32") || bn.ends_with(".div") || bn.ends_with(".rem")
   }
@@ -564,6 +569,7 @@ struct PirInlineCand {
   cost : Int
   has_call : Bool
   is_xpkg : Bool
+  trait_leaf : Bool
   table_wrapper : Bool
   is_pub : Bool
 }
@@ -890,7 +896,8 @@ fn pir_get_inline_cand_in(
 ) -> Option[PirInlineCand] {
   if norm_active.contains(key) { return None }
   let is_gen = targs.length() > 0
-  if (is_gen || starts_with_str(key, "implfn:")) && !ctx.g.release { return None }
+  let is_impl = starts_with_str(key, "implfn:")
+  if (is_gen || is_impl) && !ctx.g.release { return None }
   if !is_gen && !ctx.g.unit_mode && !ctx.g.in_verify {
     match ctx.lg.pir_inline_cand_cache.get(key) {
       Some(cached) => return cached
@@ -904,21 +911,23 @@ fn pir_get_inline_cand_in(
       if ctx.g.in_verify && !cfd.is_verify { return None }
       // The shared positive and negative caches outlive a mono request.
       let is_xpkg = cpkg != ctx.g.tc.pkg_name
+      let bounded = cfd.type_bounds.length() > 0
+      if bounded && (!is_gen || is_xpkg) { return None }
       if is_gen && is_xpkg && !cfd.is_pub && cpkg != ctx.g.mono_pkg { return None }
       let mut cache_key = if ctx.g.in_verify { "V|" + key } else { key }
       let no_key = if is_gen { key + "@M:NO" } else { "" }
       let qual_subst : Map[String, Ty] = Map([])
       if is_gen {
-        if cfd.type_params.length() != targs.length() || cfd.type_bounds.length() != 0 || cfd.params.length() != cfi.param_tys.length() {
+        if cfd.type_params.length() != targs.length() ||
+          cfd.params.length() != cfi.param_tys.length() {
           return None
         }
         if ctx.lg.pir_inline_cand_cache.contains(no_key) {
-          if cpkg != ctx.g.tc.pkg_name { ctc.scale_xpkg_scan_steps = ctc.scale_xpkg_scan_steps + 1L }
+          if is_xpkg { ctc.scale_xpkg_scan_steps = ctc.scale_xpkg_scan_steps + 1L }
           return None
         }
         let sb = StringBuilder::new()
-        if ctx.g.in_verify { sb.write_string("V|") }
-        sb.write_string(key)
+        sb.write_string(cache_key)
         sb.write_string("@M:")
         let mut msize = 0
         let mut ti = 0
@@ -935,7 +944,7 @@ fn pir_get_inline_cand_in(
       }
       match ctx.lg.pir_inline_cand_cache.get(cache_key) {
         Some(cached) => {
-          if cpkg != ctx.g.tc.pkg_name { ctc.scale_xpkg_scan_steps = ctc.scale_xpkg_scan_steps + 1L }
+          if is_xpkg { ctc.scale_xpkg_scan_steps = ctc.scale_xpkg_scan_steps + 1L }
           return cached
         }
         None => ()
@@ -968,7 +977,7 @@ fn pir_get_inline_cand_in(
       } else { false }
       let xpkg_ok = if !is_xpkg {
         true
-      } else if !is_gen && !starts_with_str(key, "implfn:") {
+      } else if !is_gen && !is_impl {
         xpkg_fn_is_inlinable_tc(ctc, cfd) ||
           (ctx.g.release && ctc.xpkg_helpers.contains(item) && xpkg_fn_is_inlinable_priv_leaf_tc(ctc, cfd))
       } else if cfd.body.length() > 0 && !tc_is_stub_panic_body(cfd.body) {
@@ -983,9 +992,8 @@ fn pir_get_inline_cand_in(
         link_ok && (ctc.consts.length() == 0 || !pir_ast_stmts_has_const(ctc, cfd.body, xlocals))
       } else { false }
       let pre_reject = !ast_ok ||
-        (starts_with_str(key, "implfn:") && !impl_inline_result_ok(cfd)) ||
+        (is_impl && is_xpkg && !impl_inline_result_ok(cfd)) ||
         (!is_gen && cfd.type_params.length() != 0) ||
-        cfd.type_bounds.length() != 0 ||
         (params_have_mut(cfd.params) && (!ctx.g.release || is_xpkg)) ||
         (!is_xpkg && is_gen && (cfd.body.length() == 0 || tc_is_stub_panic_body(cfd.body))) ||
         !xpkg_ok ||
@@ -998,7 +1006,13 @@ fn pir_get_inline_cand_in(
         None
       } else {
         let lfn_opt = if is_gen {
-          pir_lower_fn_subst(ctx.lg, ctc, cfd, cfi, qual_subst, "")
+          // Speculative substitution can fail. Preserve diagnostics from cached lowering.
+          let saved = ctx.lg.diags.length()
+          let lowered = pir_lower_fn_subst(ctx.lg, ctc, cfd, cfi, qual_subst, "")
+          if ctx.lg.diags.length() > saved {
+            while ctx.lg.diags.length() > saved { let _ = ctx.lg.diags.pop() }
+            None
+          } else { lowered }
         } else {
           pir_lower_fn_cached(ctx.lg, ctc, cfd, cfi, key)
         }
@@ -1006,7 +1020,8 @@ fn pir_get_inline_cand_in(
           Some(clfn) =>
             if pir_block_any_stmt(clfn.body, PIR_BLK_HAS_LOOP, "") ||
               pir_block_any_stmt(clfn.body, PIR_BLK_CALLS_KEY, key) ||
-              lg_fn_binds_strong(ctx.lg, clfn) {
+              lg_fn_binds_strong(ctx.lg, clfn) ||
+              (bounded && pir_block_scan_flag(ctx.g, ctx.lg, clfn.body, false)) {
               None
             } else {
               let er_used : Map[String, Bool] = Map([])
@@ -1022,13 +1037,10 @@ fn pir_get_inline_cand_in(
                   // Pre-inline tiny same-pkg leaf helpers (`div255` -> `w16`,
                   // `lerp16` -> `mul16`/`inv255`/`div255`) using caller-independent
                   // bottom-up normalization (`norm_ctx.stack = [key]`).
-                  let norm_body = if !is_gen && ctx.g.release && !is_xpkg && cost0 <= 16 && pir_block_any_stmt(norm_body0, PIR_BLK_REAL_CALL, "") {
-                    let norm_params : Array[String] = []
-                    let mut npi = 0
-                    while npi < clfn.params.length() { norm_params.push(clfn.params[npi].name); npi = npi + 1 }
+                  let norm_body = if (!is_gen || bounded) && ctx.g.release && !is_xpkg && cost0 <= 16 && pir_block_any_stmt(norm_body0, PIR_BLK_REAL_CALL, "") {
                     let norm_ctx = PirInlineCtx::{
-                      g: ctx.g, lg: ctx.lg, caller_cost: pir_block_cost(norm_body0), next_id: 0, budget_used: 0, stack: [key],
-                      self_fn_key: "", used_init: false, root_body: norm_body0, root_params: [], root_extra: norm_params, used_names: Map([]),
+                      g: ctx.g, lg: ctx.lg, caller_cost: cost0, next_id: 0, budget_used: 0, stack: [key],
+                      self_fn_key: "", used_init: false, root_body: norm_body0, root_params: clfn.params, root_extra: [], used_names: Map([]),
                     }
                     let nmv : Map[String, Bool] = Map([])
                     let niw : Map[String, Int] = Map([])
@@ -1045,22 +1057,25 @@ fn pir_get_inline_cand_in(
                   } else { norm_body0 }
                   let cost = pir_block_cost(norm_body)
                   let has_call = pir_block_any_stmt(norm_body, PIR_BLK_REAL_CALL, "")
-                  let cand_ok = if starts_with_str(key, "implfn:") {
-                    !has_call && cost <= 8 && (!is_xpkg || !pir_block_scan_flag(ctx.g, ctx.lg, norm_body, false))
+                  // Two tiny method calls may expand to two struct constructors.
+                  // Charge the full normalized cost against the caller budget.
+                  let trait_leaf = bounded && cost0 <= 4 && !has_call && cost <= 20
+                  let cand_ok = if is_impl {
+                    !has_call && cost <= 8
                   } else if is_gen {
                     if is_xpkg {
                       // Native release: a hot-loop body with cold calls (`grow`, see above).
-                      ((!has_call && cost <= 8) || (xg && cost <= PIR_XG_MAX_COST)) && !pir_block_scan_flag(ctx.g, ctx.lg, norm_body, false)
+                      (!has_call && cost <= 8) || (xg && cost <= PIR_XG_MAX_COST)
                     } else {
-                      (!has_call && cost <= 14) || (!cfd.is_pub && has_call && cost <= 6)
+                      trait_leaf || (!has_call && cost <= 14) || (!bounded && !cfd.is_pub && has_call && cost <= 6)
                     }
                   } else {
-                    cost <= 36 && (!is_xpkg || !pir_block_scan_flag(ctx.g, ctx.lg, norm_body, false))
+                    cost <= 36
                   }
-                  if cand_ok {
+                  if cand_ok && (!is_xpkg || !pir_block_scan_flag(ctx.g, ctx.lg, norm_body, false)) {
                     Some(PirInlineCand::{
                       lfn: clfn, body: norm_body, cost: cost, has_call: has_call,
-                      is_xpkg: is_xpkg, is_pub: cfd.is_pub,
+                      is_xpkg: is_xpkg, is_pub: cfd.is_pub, trait_leaf: trait_leaf,
                       // `xg` bodies are capped by `PIR_XG_MAX_COST`, not the xpkg loop cap of 24.
                       table_wrapper: xg || is_xpkg && has_call && ctc.xpkg_helpers.length() > 0 &&
                         (cfd.ret_ty is TyName("Option", _, _) || cfd.ret_ty is TyName("Result", _, _)),
@@ -1122,6 +1137,7 @@ fn pir_should_inline_cand(ctx : PirInlineCtx, cand : PirInlineCand, loop_depth :
   let cold_total = if ctx.g.target_wasm { 320 } else { 420 }
   if ctx.budget_used + cand.cost > cold_budget || total_cost + cand.cost > cold_total { return false }
   if cand.has_call { return !cand.is_xpkg && !cand.is_pub && cand.cost <= 6 }
+  if cand.trait_leaf { return true }
   if cand.is_xpkg || cand.is_pub { cand.cost <= 8 } else { cand.cost <= 14 }
 }
 
@@ -1188,7 +1204,7 @@ fn pir_opt_inline_block_in(
       LSCall(dest, ty, CItem(key, targs, dicts), args, mut_outs, is_assign, _) => {
         let mut did_inline = false
         let in_norm = norm_active.length() > 0
-        if dicts.length() == 0 &&
+        if (dicts.length() == 0 || (targs.length() > 0 && pir_inline_dicts_concrete(dicts))) &&
           (mut_outs.length() == 0 || ctx.g.release) &&
           key != ctx.self_fn_key &&
           !str_arr_contains(ctx.stack, key) &&
@@ -2861,19 +2877,14 @@ fn pir_bce_guard_key(arr : String, iv : String, base : String, scale : Int64, of
 }
 
 ///|
-fn pir_is_bce_index_builtin(bname : String) -> Bool {
+fn pir_is_bce_index_builtin(bname : String, writes~ : Bool = true, strings~ : Bool = true) -> Bool {
   match bname {
-    "Pion.Array.get" | "Pion.Array.set" | "Pion.FixedArray.get" | "Pion.FixedArray.set"
-    | "Pion.ImmArray.get" | "Pion.Bytes.get" | "Pion.Bytes.set" | "Pion.ImmBytes.get"
-    | "Pion.String.code_unit_at" | "Pion.String.get" => true
-    _ => pir_is_view_get_builtin(bname)
+    "Pion.Array.set" | "Pion.FixedArray.set" | "Pion.Bytes.set" => writes
+    "Pion.String.code_unit_at" | "Pion.String.get" => strings
+    "Pion.Array.get" | "Pion.FixedArray.get" | "Pion.ImmArray.get" | "Pion.Bytes.get" | "Pion.ImmBytes.get"
+    | "Pion.BytesView.get" | "Pion.ImmBytesView.get" | "Pion.StrView.get" | "Pion.StrView.code_unit_at" => true
+    _ => false
   }
-}
-
-///|
-fn pir_is_view_get_builtin(bname : String) -> Bool {
-  bname == "Pion.BytesView.get" || bname == "Pion.ImmBytesView.get" ||
-  bname == "Pion.StrView.get" || bname == "Pion.StrView.code_unit_at"
 }
 
 ///|
@@ -3030,17 +3041,7 @@ fn pir_block_can_unroll4(g : QbeGen, blk : LBlock) -> Bool {
               }
             AMut(_) => false
           })
-        if !is_safe_div &&
-          bn != "Pion.Array.get" &&
-          bn != "Pion.Array.set" &&
-          bn != "Pion.FixedArray.get" &&
-          bn != "Pion.FixedArray.set" &&
-          bn != "Pion.ImmArray.get" &&
-          bn != "Pion.Bytes.get" &&
-          bn != "Pion.Bytes.set" &&
-          bn != "Pion.ImmBytes.get" && !pir_is_view_get_builtin(bn) {
-          return false
-        }
+        if !is_safe_div && !pir_is_bce_index_builtin(bn, strings=false) { return false }
         let mut j = 0
         while j < args.length() {
           match args[j] {
