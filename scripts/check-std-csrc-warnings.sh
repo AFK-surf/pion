@@ -13,35 +13,61 @@ CC_BIN="${1:-${CC:-cc}}"
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 [ "$(uname -s)" = Linux ] || { echo "[SKIP] std C glue warning check: Linux sources (this is $(uname -s))"; exit 0; }
-T0=$(date +%s)
 JOBS="$(nproc 2>/dev/null || echo 4)"
-N=0
-for src in "$ROOT_DIR"/std/*/csrc/*.c; do
-  case "$src" in *_win.c | *_macos.c | *_android.c) continue ;; esac
-  pkg="${src%/csrc/*}"
-  inc=""
-  for f in $(grep -o '"-I[^"]*"' "$pkg/pion.toml" 2>/dev/null | tr -d '"'); do
-    d="${f#-I}"
-    case "$d" in /*) ;; *) d="$pkg/$d" ;; esac
-    inc="$inc -I$d"
-  done
-  for lvl in "-Os -D_FORTIFY_SOURCE=2" "-O0"; do
-    N=$((N + 1))
-    # In parallel, at most $JOBS at a time (the CI policy step is on the
-    # critical path of the Linux bootstrap job).
-    if [ $((N % JOBS)) = 0 ]; then wait; fi
-    # shellcheck disable=SC2086
-    ( "$CC_BIN" $lvl -Wall -Wextra -Werror $inc -I"$ROOT_DIR/runtime" -c "$src" -o "$TMP/$N.o" 2>"$TMP/$N.err" ||
-      { echo "FAIL: ${src#"$ROOT_DIR"/} ($lvl):"; cat "$TMP/$N.err"; } > "$TMP/$N.fail" ) &
-  done
-done
-wait
-[ "$N" -gt 0 ] || { echo "FAIL: no std/*/csrc/*.c found" >&2; exit 1; }
-FAILS=0
-for f in "$TMP"/*.fail; do
-  [ -f "$f" ] || continue
-  cat "$f" >&2
-  FAILS=$((FAILS + 1))
-done
-[ "$FAILS" = 0 ] || { echo "FAIL: $FAILS std C glue compile(s) with warnings" >&2; exit 1; }
-echo "[PASS] std/*/csrc/*.c -Wall -Wextra -Werror at -Os -D_FORTIFY_SOURCE=2 and -O0: $N compiles with $("$CC_BIN" --version | head -1) in $(( $(date +%s) - T0 ))s"
+python3 -I - "$ROOT_DIR" "$CC_BIN" "$TMP" "$JOBS" <<'PY'
+import concurrent.futures, glob, os, re, subprocess, sys, time
+
+t0 = time.monotonic()
+
+root_dir, cc_bin, tmp_dir, jobs_s = sys.argv[1:5]
+jobs = max(1, int(jobs_s))
+sources = []
+for src in sorted(glob.glob(os.path.join(root_dir, "std", "*", "csrc", "*.c"))):
+    if src.endswith(("_win.c", "_macos.c", "_android.c")):
+        continue
+    pkg = src.rsplit("/csrc/", 1)[0]
+    inc = []
+    toml = os.path.join(pkg, "pion.toml")
+    if os.path.isfile(toml):
+        with open(toml, "r", encoding="utf-8") as f:
+            for m in re.finditer(r'"-I([^"]*)"', f.read()):
+                d = m.group(1)
+                if not os.path.isabs(d):
+                    d = os.path.join(pkg, d)
+                inc.append("-I" + d)
+    for lvl in (["-Os", "-D_FORTIFY_SOURCE=2"], ["-O0"]):
+        sources.append((src, inc, lvl))
+
+if not sources:
+    print("FAIL: no std/*/csrc/*.c found", file=sys.stderr)
+    sys.exit(1)
+
+def compile_one(idx, item):
+    src, inc, lvl = item
+    out_o = os.path.join(tmp_dir, f"{idx}.o")
+    cmd = [cc_bin, *lvl, "-Wall", "-Wextra", "-Werror", *inc, "-I" + os.path.join(root_dir, "runtime"), "-c", src, "-o", out_o]
+    r = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+    if r.returncode != 0:
+        rel = os.path.relpath(src, root_dir)
+        return (idx, f"FAIL: {rel} ({' '.join(lvl)}):\n{r.stderr}")
+    return (idx, None)
+
+# Rolling worker pool of at most $JOBS compiles (no wave barrier).
+fails = []
+with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as ex:
+    futures = [ex.submit(compile_one, i, item) for i, item in enumerate(sources, 1)]
+    for fut in futures:
+        _, err = fut.result()
+        if err is not None:
+            fails.append(err)
+
+if fails:
+    for msg in fails:
+        sys.stderr.write(msg)
+    print(f"FAIL: {len(fails)} std C glue compile(s) with warnings", file=sys.stderr)
+    sys.exit(1)
+
+ver = subprocess.run([cc_bin, "--version"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+cc_line = ver.stdout.splitlines()[0] if ver.stdout else cc_bin
+print(f"[PASS] std/*/csrc/*.c -Wall -Wextra -Werror at -Os -D_FORTIFY_SOURCE=2 and -O0: {len(sources)} compiles with {cc_line} in {int(time.monotonic() - t0)}s")
+PY
