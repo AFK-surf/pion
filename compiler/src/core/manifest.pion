@@ -1333,12 +1333,25 @@ pub fn elf_fast_ld_link_flags(fuse_flag : String, is_zig : Bool) -> Array[String
 ///|
 /// Translates GCC/MinGW-style link flags into Clang Windows MSVC target flags,
 /// ensuring `-fuse-ld=lld` (unless another `-fuse-ld=` is present), `-lws2_32`,
-/// and (for executables) `-Wl,/STACK:16777216` plus `/OPT:REF`, `/OPT:NOICF`,
-/// and `/INCREMENTAL:NO` (unless overridden or incompatible with explicit
-/// `/INCREMENTAL`) without `-lm` or `-lpthread`.
+/// `/OPT:REF`, `/OPT:SAFEICF` (or `/OPT:NOICF` when `safe_icf` is false or
+/// `no_icf`/`no_gc` is true, preventing `lld-link` from defaulting to unsafe
+/// `/OPT:ICF` on both executables and DLLs), and (for executables)
+/// `-Wl,/STACK:16777216` plus `/INCREMENTAL:NO` (unless overridden or
+/// incompatible with explicit `/INCREMENTAL`), without `-lm` or `-lpthread`.
 pub fn win_translate_msvc_flags(
   flags : Array[String],
   is_cdylib : Bool,
+) -> Array[String] {
+  win_translate_msvc_flags_ex(flags, is_cdylib, true, false, false)
+}
+
+///|
+pub fn win_translate_msvc_flags_ex(
+  flags : Array[String],
+  is_cdylib : Bool,
+  safe_icf : Bool,
+  no_gc : Bool,
+  no_icf : Bool,
 ) -> Array[String] {
   let out : Array[String] = []
   let mut has_fuse_ld = false
@@ -1347,6 +1360,7 @@ pub fn win_translate_msvc_flags(
   let mut has_opt_icf = false
   let mut has_incremental = false
   let mut user_enabled_incremental = false
+  let mut eff_no_gc = no_gc
   let mut i = 0
   while i < flags.length() {
     let fl = flags[i]
@@ -1367,7 +1381,10 @@ pub fn win_translate_msvc_flags(
           let sub = subs[si]
           if sub == "REF" || sub == "NOREF" {
             has_opt_ref = true
-          } else if sub == "ICF" || sub == "NOICF" || mf_starts_with(sub, "ICF=") {
+          } else if sub == "ICF" ||
+            sub == "NOICF" ||
+            sub == "SAFEICF" ||
+            mf_starts_with(sub, "ICF=") {
             has_opt_icf = true
           }
           si = si + 1
@@ -1448,13 +1465,20 @@ pub fn win_translate_msvc_flags(
             } else {
               expanded.push("-Wl," + rtok)
             }
+          } else if has_wl && tok == "--NO-GC-SECTIONS" {
+            eff_no_gc = true
+            saw_msvc_link_opt = true
+            in_opt = false
           } else if mf_starts_with(tok, "/OPT:") || mf_starts_with(tok, "-OPT:") {
             in_opt = true
             saw_msvc_link_opt = true
             let sub = slice_str(tok, 5, tok.length())
             if sub == "REF" || sub == "NOREF" {
               has_opt_ref = true
-            } else if sub == "ICF" || sub == "NOICF" || mf_starts_with(sub, "ICF=") {
+            } else if sub == "ICF" ||
+              sub == "NOICF" ||
+              sub == "SAFEICF" ||
+              mf_starts_with(sub, "ICF=") {
               has_opt_icf = true
             }
             expanded.push("-Wl,/OPT:" + sub)
@@ -1481,7 +1505,10 @@ pub fn win_translate_msvc_flags(
             saw_opt_combo = true
             if tok == "REF" || tok == "NOREF" {
               has_opt_ref = true
-            } else if tok == "ICF" || tok == "NOICF" || mf_starts_with(tok, "ICF=") {
+            } else if tok == "ICF" ||
+              tok == "NOICF" ||
+              tok == "SAFEICF" ||
+              mf_starts_with(tok, "ICF=") {
               has_opt_icf = true
             }
             expanded.push("-Wl,/OPT:" + tok)
@@ -1512,21 +1539,25 @@ pub fn win_translate_msvc_flags(
     out.push("-fuse-ld=lld")
   }
   out.push("-lws2_32")
-  if !is_cdylib {
-    if !has_stack {
-      out.push("-Wl,/STACK:16777216")
+  if !is_cdylib && !has_stack {
+    out.push("-Wl,/STACK:16777216")
+  }
+  if !has_opt_ref {
+    if user_enabled_incremental || eff_no_gc {
+      out.push("-Wl,/OPT:NOREF")
+    } else {
+      out.push("-Wl,/OPT:REF")
     }
-    if !user_enabled_incremental {
-      if !has_opt_ref {
-        out.push("-Wl,/OPT:REF")
-      }
-      if !has_opt_icf {
-        out.push("-Wl,/OPT:NOICF")
-      }
-      if !has_incremental {
-        out.push("-Wl,/INCREMENTAL:NO")
-      }
+  }
+  if !has_opt_icf {
+    if !user_enabled_incremental && safe_icf && !no_icf && !eff_no_gc {
+      out.push("-Wl,/OPT:SAFEICF")
+    } else {
+      out.push("-Wl,/OPT:NOICF")
     }
+  }
+  if !is_cdylib && !user_enabled_incremental && !has_incremental {
+    out.push("-Wl,/INCREMENTAL:NO")
   }
   out
 }

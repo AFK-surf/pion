@@ -996,6 +996,7 @@ void emit_reset(void);
 void elf_emitfnfin(char *, FILE *);
 void elf_emitfin(FILE *);
 void macho_emitfin(FILE *);
+void pe_addrsig_sym(char *);
 void pe_emitfin(FILE *);
 
 /* arm64/isel.c */

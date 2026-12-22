@@ -120,11 +120,17 @@ SEH_COMDAT = re.compile(rb'^(\.section \.(?:text|rdata|data|bss)),("[a-z]+"),one
 def seh_minus_unwind_equals_default(winseh_s, win_s):
     # Normalize `--seh`'s inline COFF COMDAT (`.section .text,"xr",one_only,sym`)
     # to the default MinGW form (`.section .text$sym,"xr"` + `.linkonce one_only`)
-    # and drop `.seh_*` directives: every instruction in every function must match.
+    # and drop `.seh_*` and `.addrsig*` directives: every instruction in every
+    # function must match, while `--seh` emits `.addrsig` and default does not.
     seh = []
+    seh_has_addrsig = False
     with open(winseh_s, 'rb') as f:
         for ln in f:
-            if ln.lstrip().startswith(b'.seh_'):
+            st = ln.lstrip()
+            if st.startswith(b'.seh_'):
+                continue
+            if st.startswith(b'.addrsig'):
+                seh_has_addrsig = True
                 continue
             m = SEH_COMDAT.match(ln)
             if m:
@@ -133,9 +139,14 @@ def seh_minus_unwind_equals_default(winseh_s, win_s):
                 seh.append(b'.linkonce one_only' + nl)
             else:
                 seh.append(ln)
+    base = []
+    base_has_addrsig = False
     with open(win_s, 'rb') as f:
-        base = list(f)
-    return seh == base
+        for ln in f:
+            if ln.lstrip().startswith(b'.addrsig'):
+                base_has_addrsig = True
+            base.append(ln)
+    return seh_has_addrsig and not base_has_addrsig and seh == base
 
 
 def checker_mutants(tmp, expect):
@@ -189,7 +200,66 @@ def bigobj(qbe, ssa, obj):
     sig1, sig2, ver, mach = struct.unpack_from('<HHHH', hdr, 0)
     nsecs, _psym, _nsyms = struct.unpack_from('<III', hdr, 44)
     assert (sig1, sig2, ver, mach) == (0, 0xffff, 2, 0x8664), (sig1, sig2, ver, mach)
-    assert nsecs == 66000, nsecs
+    # 22,000 functions * 3 sections (.text/.xdata/.pdata) + 1 .llvm_addrsig
+    assert nsecs == 66001, nsecs
+
+
+def addrsig_quoted_and_uleb(qbe, tmp):
+    ssa = os.path.join(tmp, 'addrsig_qu.ssa')
+    asm_s = os.path.join(tmp, 'addrsig_qu.s')
+    obj = os.path.join(tmp, 'addrsig_qu.obj')
+    with open(ssa, 'w', newline='\n') as f:
+        for i in range(60):
+            f.write(f"export function w $qfn_{i}(w %x) {{\n@s\n\t%r =w add %x, {i}\n\tret %r\n}}\n")
+        f.write('data $qp = { l $"foo bar" }\n')
+        f.write('export function w $"foo bar"(w %x) {\n@s\n\t%r =w add %x, 42\n\tret %r\n}\n')
+        f.write('export function w $"code addr"(w %x) {\n@s\n\t%r =w add %x, 43\n\tret %r\n}\n')
+        f.write('export function l $qentry() {\n@s\n\t%p =l copy $qp\n\t%c =l copy $"code addr"\n\t%r =l add %p, %c\n\tret %r\n}\n')
+    subprocess.run([qbe, '--seh', '-t', 'amd64_win', '-o', asm_s, ssa], check=True)
+    asm = open(asm_s, 'r', encoding='utf-8').read()
+    for want in ('.addrsig_sym "foo bar"', '.addrsig_sym "code addr"', '.addrsig_sym qp'):
+        assert want in asm, want
+    subprocess.run([qbe, '--seh', '-t', 'amd64_win', '--obj', '-o', obj, ssa], check=True)
+    b = read(obj)
+    _mach, nsec, _, ptr_sym, nsym, sz_opt, _ = struct.unpack_from('<HHIIIHH', b, 0)
+    assert sz_opt == 0
+    str_base = ptr_sym + nsym * 18
+    strtab = b[str_base:str_base + struct.unpack_from('<I', b, str_base)[0]]
+    def rname(rn):
+        if rn[:4] == b'\0\0\0\0':
+            o = struct.unpack_from('<I', rn, 4)[0]
+            return strtab[o:strtab.index(b'\0', o)].decode()
+        return rn.rstrip(b'\0').decode()
+    snames, i = {}, 0
+    while i < nsym:
+        so = ptr_sym + i * 18
+        naux = b[so + 17]
+        snames[i] = rname(b[so:so + 8])
+        i += 1 + naux
+    raw = None
+    for s in range(nsec):
+        off = 20 + s * 40
+        rn = b[off:off + 8]
+        nm = strtab[int(rn.rstrip(b'\0')[1:]):strtab.index(b'\0', int(rn.rstrip(b'\0')[1:]))].decode() if rn.startswith(b'/') else rn.rstrip(b'\0').decode()
+        if nm == '.llvm_addrsig':
+            _, _, sz, ptr, _, _, _, _, sch = struct.unpack_from('<IIIIIIHHI', b, off + 8)
+            assert sch == 0x00100800, hex(sch)
+            raw = b[ptr:ptr + sz]
+    assert raw is not None and any(x >= 0x80 for x in raw), raw
+    idxs, pos = [], 0
+    while pos < len(raw):
+        v, sh = 0, 0
+        while True:
+            c = raw[pos]; pos += 1
+            v |= (c & 0x7f) << sh
+            if not (c & 0x80):
+                break
+            sh += 7
+        idxs.append(v)
+    names = {snames[k] for k in idxs}
+    assert any(k >= 128 for k in idxs), idxs
+    for want in ('foo bar', 'code addr', 'qp'):
+        assert want in names, (want, names)
 
 
 def adv_layout(adv_s):
@@ -502,10 +572,11 @@ def _static(pool, p120_dir, tmp, qbe, pionc, root, clang, skip_seed, san_qbe, ru
         fail('direct default amd64_win object has unwind data')
     try:
         bigobj(qbe, j('amd64_big.ssa'), j('amd64_big.obj'))
+        addrsig_quoted_and_uleb(qbe, tmp)
     except (AssertionError, subprocess.CalledProcessError) as e:
         sys.stderr.write(f'{e!r}\n')
-        fail('amd64_win BIGOBJ >65,279 sections')
-    print('p120 direct COFF: --seh associative COMDAT .pdata/.xdata OK, default has none, BIGOBJ 66,000 sections OK')
+        fail('amd64_win BIGOBJ >65,279 sections / .llvm_addrsig quoted+ULEB128')
+    print('p120 direct COFF: --seh associative COMDAT .pdata/.xdata + .llvm_addrsig (quoted+ULEB128) OK, default has none, BIGOBJ 66,001 sections OK')
 
     # 2c. Win64 outgoing-arg preallocation & aggregate ABI adversarial suite
     # (frames and layout here; run_e2e.sh assembles and runs it).

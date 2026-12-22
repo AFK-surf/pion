@@ -15,6 +15,7 @@
 #define IMAGE_SCN_CNT_CODE               0x00000020u
 #define IMAGE_SCN_CNT_INITIALIZED_DATA   0x00000040u
 #define IMAGE_SCN_CNT_UNINITIALIZED_DATA 0x00000080u
+#define IMAGE_SCN_LNK_REMOVE             0x00000800u
 #define IMAGE_SCN_LNK_COMDAT             0x00001000u
 #define IMAGE_SCN_LNK_NRELOC_OVFL        0x01000000u
 #define IMAGE_SCN_MEM_EXECUTE            0x20000000u
@@ -164,7 +165,8 @@ typedef struct {
 	uint32_t sym_idx;
 	uint32_t type;
 	int64_t  addend;
-	int      is_sec_rel;   /* COFF: sym_idx refers to E0.secs[] section symbol */
+	int      is_sec_rel;     /* COFF: sym_idx refers to E0.secs[] section symbol */
+	int      is_direct_call; /* COFF: direct call reloc (REL32), excluded from .llvm_addrsig */
 } Reloc;
 
 typedef struct {
@@ -506,6 +508,7 @@ sec_add_reloc(int sec_idx, uint64_t offset, uint32_t sym_idx, uint32_t type, int
 	r->type = type;
 	r->addend = addend;
 	r->is_sec_rel = 0;
+	r->is_direct_call = 0;
 }
 
 static void
@@ -524,6 +527,7 @@ sec_add_sec_reloc(int sec_idx, uint64_t offset, int target_sec_idx, uint32_t typ
 	r->type = type;
 	r->addend = 0;
 	r->is_sec_rel = 1;
+	r->is_direct_call = 0;
 }
 
 /* ---- Symbol table ---- */
@@ -2052,6 +2056,7 @@ emitins(Ins i, EF *e)
 				if (!fits_i32(con->bits.i))
 					die("coff: call offset out of range");
 				sec_add_reloc(E0.cur_text_sec, disp_off, sym, IMAGE_REL_AMD64_REL32, 0);
+				E0.secs[E0.cur_text_sec].relocs[E0.secs[E0.cur_text_sec].nrelocs - 1].is_direct_call = 1;
 				emit_u32((uint32_t)(int32_t)con->bits.i);
 			} else {
 				sec_add_reloc(E0.cur_text_sec, disp_off, sym, R_X86_64_PLT32, con->bits.i - 4);
@@ -2959,6 +2964,8 @@ amd64_elf_fn(Fn *fn)
 				sec_add_reloc(E0.cur_text_sec, text_pos(), sym_ref_qbe(rcstub),
 					E0.is_coff ? IMAGE_REL_AMD64_REL32 : R_X86_64_PLT32,
 					E0.is_coff ? 0 : -4);
+				if (E0.is_coff)
+					E0.secs[E0.cur_text_sec].relocs[E0.secs[E0.cur_text_sec].nrelocs - 1].is_direct_call = 1;
 				emit_u32(0);
 				w32 = amd64_w32_update(i, w32);
 				rccall = 0;
@@ -4174,6 +4181,12 @@ amd64_coff_finish(FILE *outf)
 	if (E0.nsecs == 0)
 		coff_add_sec(".text", IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_READ, 16, 0);
 
+	/* Under --seh, emit COFF .llvm_addrsig so lld-link /OPT:SAFEICF only folds
+	 * functions not referenced by address (matching ELF SHT_LLVM_ADDRSIG). */
+	int addrsig_sec_idx = -1;
+	if (win_seh)
+		addrsig_sec_idx = coff_add_sec(".llvm_addrsig", IMAGE_SCN_LNK_REMOVE, 1, 0);
+
 	uint32_t n_active = (uint32_t)E0.nsecs;
 	for (size_t i = 0; i < E0.nsecs; i++)
 		E0.secs[i].out_shndx = (uint32_t)(i + 1);
@@ -4195,6 +4208,7 @@ amd64_coff_finish(FILE *outf)
 	Buf sym_buf = { 0 };
 	uint32_t n_coff_syms = 0;
 	uint32_t lit_seq = 0;
+	size_t addrsig_aux_off = 0;
 
 	/* Step A: section symbol + aux for every section, with primary COMDAT symbol right after */
 	for (size_t i = 0; i < E0.nsecs; i++) {
@@ -4215,6 +4229,8 @@ amd64_coff_finish(FILE *outf)
 		else if (is_primary_comdat)
 			aux_num = s->out_shndx;
 		uint16_t aux_nrel = s->nrelocs >= 0xffffu ? 0xffffu : (uint16_t)s->nrelocs;
+		if ((int)i == addrsig_sec_idx)
+			addrsig_aux_off = sym_buf.len;
 		coff_emit_aux_sec(&sym_buf, is_bigobj, (uint32_t)sec_size(s), aux_nrel, 0,
 			aux_num, s->coff_comdat_sel);
 		n_coff_syms++;
@@ -4265,6 +4281,43 @@ amd64_coff_finish(FILE *outf)
 				0, IMAGE_SYM_CLASS_EXTERNAL, 0);
 		}
 		n_coff_syms++;
+	}
+
+	/* Populate .llvm_addrsig with ULEB128 COFF symbol indices of every symbol
+	 * defined in a non-executable section, common, or referenced by a
+	 * relocation other than a direct call. */
+	if (addrsig_sec_idx >= 0) {
+		Sec *as = &E0.secs[addrsig_sec_idx];
+		uint8_t *sig = calloc(E0.nsyms ? E0.nsyms : 1, 1);
+		if (!sig)
+			die("coff: out of memory");
+		for (size_t i = 0; i < E0.nsecs; i++) {
+			Sec *s = &E0.secs[i];
+			for (size_t r = 0; r < s->nrelocs; r++) {
+				Reloc *rel = &s->relocs[r];
+				if (!rel->is_sec_rel && !rel->is_direct_call)
+					sig[rel->sym_idx] = 1;
+			}
+		}
+		for (size_t i = 0; i < E0.nsyms; i++) {
+			SymEnt *e = &E0.syms[i];
+			if (e->defined) {
+				if (!(E0.secs[e->sec_idx].coff_flags & IMAGE_SCN_MEM_EXECUTE))
+					sig[i] = 1;
+			} else if (e->is_common) {
+				sig[i] = 1;
+			}
+			if (!sig[i])
+				continue;
+			uint32_t v = sym_to_coff[i];
+			do {
+				uint8_t c = (uint8_t)(v & 0x7fu);
+				v >>= 7;
+				buf_put_u8(&as->buf, v ? (uint8_t)(c | 0x80u) : c);
+			} while (v);
+		}
+		free(sig);
+		patch_u32(sym_buf.data + addrsig_aux_off, (uint32_t)as->buf.len);
 	}
 
 	/* Patch 4-byte string table length */

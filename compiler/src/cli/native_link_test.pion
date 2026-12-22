@@ -394,3 +394,199 @@ test "Windows -Wl flag whitelist and content-only object link key" (w : World) {
 
   drv_rm_rf(w, d)
 }
+
+///|
+fn nl_test_has_arg(argv : Array[String], needle : String) -> Bool {
+  for a in argv {
+    if a == needle {
+      return true
+    }
+  }
+  false
+}
+
+///|
+fn nl_test_arg_index(argv : Array[String], needle : String) -> Int {
+  let mut i = 0
+  while i < argv.length() {
+    if argv[i] == needle {
+      return i
+    }
+    i = i + 1
+  }
+  -1
+}
+
+///|
+fn nl_test_restore_env(k : String, old : Option[String]) -> Unit {
+  match old {
+    Some(v) => drv_setenv(k, v)
+    None => drv_unsetenv(k)
+  }
+}
+
+///|
+test "Windows MSVC /OPT:REF /OPT:SAFEICF defaults, guardrails, tail order, and CAS key" (w : World) {
+  if !drv_flag_is_safe_for_bin_cache("-Wl,/OPT:SAFEICF", true) {
+    panic("Windows -Wl,/OPT:SAFEICF rejected from bin_cache")
+  }
+  if drv_flag_is_safe_for_bin_cache("-Wl,/OPT:SAFEICF", false) {
+    panic("non-Windows unexpectedly accepted -Wl,/OPT:SAFEICF")
+  }
+
+  let saved_no_icf = env_get(w, "PION_NO_ICF")
+  let saved_abi = env_get(w, "PION_WIN_ABI")
+  let saved_cc = env_get(w, "CC")
+  drv_unsetenv("PION_NO_ICF")
+
+  // Default exe on clang-cl and clang with lld-link emits /OPT:REF, /OPT:SAFEICF, /INCREMENTAL:NO
+  // and keeps /INCLUDE:pion_prov_anchor cleanly in the linker tail.
+  let empty = drv_link_opts_empty()
+  let cl_flags = drv_win_msvc_link_flags(w, "amd64_win", "clang-cl.exe", empty, false, false)
+  cl_flags.push("-Wl,/INCLUDE:pion_prov_anchor")
+  let cl_argv : Array[String] = ["clang-cl.exe"]
+  drv_push_msvc_link_tail(cl_argv, "clang-cl.exe", cl_flags, "out.exe")
+  let link_idx = nl_test_arg_index(cl_argv, "/link")
+  if link_idx < 0 {
+    panic("clang-cl argv missing /link")
+  }
+  let cl_tail : Array[String] = []
+  let mut ti = link_idx + 1
+  while ti < cl_argv.length() {
+    cl_tail.push(cl_argv[ti])
+    ti = ti + 1
+  }
+  for want in ["/Brepro", "/PDBALTPATH:%_PDB%", "/STACK:16777216", "/OPT:REF", "/OPT:SAFEICF", "/INCREMENTAL:NO", "/INCLUDE:pion_prov_anchor"] {
+    if !nl_test_has_arg(cl_tail, want) {
+      panic("clang-cl /link tail missing " + want)
+    }
+  }
+
+  let cc_flags = drv_win_msvc_link_flags(w, "amd64_win", "clang", empty, false, false)
+  cc_flags.push("-Wl,/INCLUDE:pion_prov_anchor")
+  let cc_argv : Array[String] = ["clang"]
+  drv_push_msvc_link_tail(cc_argv, "clang", cc_flags, "out.exe")
+  for want in ["-Wl,/Brepro", "-Wl,/PDBALTPATH:%_PDB%", "-Wl,/STACK:16777216", "-Wl,/OPT:REF", "-Wl,/OPT:SAFEICF", "-Wl,/INCREMENTAL:NO", "-Wl,/INCLUDE:pion_prov_anchor"] {
+    if !nl_test_has_arg(cc_argv, want) {
+      panic("clang argv missing " + want)
+    }
+  }
+
+  // cdylib emits /OPT:REF + /OPT:SAFEICF and omits /STACK and /INCREMENTAL:NO
+  let dll_flags = drv_win_msvc_link_flags(w, "amd64_win", "clang", empty, true, false)
+  if !nl_test_has_arg(dll_flags, "-Wl,/OPT:REF") ||
+    !nl_test_has_arg(dll_flags, "-Wl,/OPT:SAFEICF") ||
+    nl_test_has_arg(dll_flags, "-Wl,/STACK:16777216") ||
+    nl_test_has_arg(dll_flags, "-Wl,/INCREMENTAL:NO") {
+    panic("unexpected cdylib MSVC flags")
+  }
+
+  // Profiled links keep /OPT:REF and emit /OPT:NOICF (never /OPT:SAFEICF)
+  let prof_flags = drv_win_msvc_link_flags(w, "amd64_win", "clang-cl", empty, false, true)
+  if !nl_test_has_arg(prof_flags, "-Wl,/OPT:REF") ||
+    !nl_test_has_arg(prof_flags, "-Wl,/OPT:NOICF") ||
+    nl_test_has_arg(prof_flags, "-Wl,/OPT:SAFEICF") {
+    panic("profiled MSVC build did not fall back to /OPT:NOICF")
+  }
+
+  // cl.exe and explicit -fuse-ld=link fall back to /OPT:NOICF (link.exe lacks /OPT:SAFEICF)
+  let cl_exe_flags = drv_win_msvc_link_flags(w, "amd64_win", "cl.exe", empty, false, false)
+  if !nl_test_has_arg(cl_exe_flags, "-Wl,/OPT:REF") ||
+    !nl_test_has_arg(cl_exe_flags, "-Wl,/OPT:NOICF") ||
+    nl_test_has_arg(cl_exe_flags, "-Wl,/OPT:SAFEICF") {
+    panic("cl.exe did not fall back to /OPT:NOICF")
+  }
+  let link_opts = drv_link_opts_empty()
+  link_opts.flags.push("-fuse-ld=link")
+  let msvc_ld_flags = drv_win_msvc_link_flags(w, "amd64_win", "clang", link_opts, false, false)
+  if !nl_test_has_arg(msvc_ld_flags, "-Wl,/OPT:NOICF") ||
+    nl_test_has_arg(msvc_ld_flags, "-Wl,/OPT:SAFEICF") {
+    panic("-fuse-ld=link did not fall back to /OPT:NOICF")
+  }
+
+  // User explicit /OPT:NOICF, /OPT:NOREF, /OPT:ICF, /INCREMENTAL, and --no-gc-sections respected
+  let u_noicf = drv_link_opts_empty()
+  u_noicf.flags.push("/OPT:NOICF")
+  let r_noicf = drv_win_msvc_link_flags(w, "amd64_win", "clang-cl", u_noicf, false, false)
+  if !nl_test_has_arg(r_noicf, "-Wl,/OPT:NOICF") ||
+    nl_test_has_arg(r_noicf, "-Wl,/OPT:SAFEICF") {
+    panic("user /OPT:NOICF was overridden")
+  }
+  let u_noref = drv_link_opts_empty()
+  u_noref.flags.push("-OPT:NOREF")
+  let r_noref = drv_win_msvc_link_flags(w, "amd64_win", "clang-cl", u_noref, false, false)
+  if !nl_test_has_arg(r_noref, "-Wl,/OPT:NOREF") ||
+    nl_test_has_arg(r_noref, "-Wl,/OPT:REF") ||
+    !nl_test_has_arg(r_noref, "-Wl,/OPT:SAFEICF") {
+    panic("user -OPT:NOREF handling unexpected")
+  }
+  let u_inc = drv_link_opts_empty()
+  u_inc.flags.push("/INCREMENTAL")
+  let r_inc = drv_win_msvc_link_flags(w, "amd64_win", "clang-cl", u_inc, false, false)
+  if nl_test_has_arg(r_inc, "-Wl,/OPT:REF") ||
+    nl_test_has_arg(r_inc, "-Wl,/OPT:SAFEICF") ||
+    !nl_test_has_arg(r_inc, "-Wl,/OPT:NOREF") ||
+    !nl_test_has_arg(r_inc, "-Wl,/OPT:NOICF") ||
+    nl_test_has_arg(r_inc, "-Wl,/INCREMENTAL:NO") {
+    panic("user /INCREMENTAL did not emit /OPT:NOREF /OPT:NOICF without /INCREMENTAL:NO")
+  }
+  let r_inc_dll = drv_win_msvc_link_flags(w, "amd64_win", "clang", u_inc, true, false)
+  if nl_test_has_arg(r_inc_dll, "-Wl,/OPT:REF") ||
+    nl_test_has_arg(r_inc_dll, "-Wl,/OPT:SAFEICF") ||
+    !nl_test_has_arg(r_inc_dll, "-Wl,/OPT:NOREF") ||
+    !nl_test_has_arg(r_inc_dll, "-Wl,/OPT:NOICF") ||
+    nl_test_has_arg(r_inc_dll, "-Wl,/STACK:16777216") ||
+    nl_test_has_arg(r_inc_dll, "-Wl,/INCREMENTAL:NO") {
+    panic("cdylib /INCREMENTAL did not emit /OPT:NOREF /OPT:NOICF without /STACK or /INCREMENTAL:NO")
+  }
+  let u_nogc = drv_link_opts_empty()
+  u_nogc.flags.push("-Wl,--no-gc-sections")
+  let r_nogc = drv_win_msvc_link_flags(w, "amd64_win", "clang", u_nogc, false, false)
+  if nl_test_has_arg(r_nogc, "-Wl,--no-gc-sections") ||
+    nl_test_has_arg(r_nogc, "-Wl,/OPT:REF") ||
+    nl_test_has_arg(r_nogc, "-Wl,/OPT:SAFEICF") ||
+    !nl_test_has_arg(r_nogc, "-Wl,/OPT:NOREF") ||
+    !nl_test_has_arg(r_nogc, "-Wl,/OPT:NOICF") {
+    panic("-Wl,--no-gc-sections did not translate to /OPT:NOREF /OPT:NOICF")
+  }
+
+  // PION_NO_ICF=1 switches to /OPT:NOICF and changes drv_effective_link_context_key
+  let d = cas_batch_test_dir(w)
+  drv_setenv("PION_WIN_ABI", "msvc")
+  drv_setenv("CC", "clang-cl")
+  let k_default = drv_effective_link_context_key(w, d, "amd64_win", "", empty, Map([]))
+  drv_setenv("PION_NO_ICF", "1")
+  let f_no_icf = drv_win_msvc_link_flags(w, "amd64_win", "clang-cl", empty, false, false)
+  let k_no_icf = drv_effective_link_context_key(w, d, "amd64_win", "", empty, Map([]))
+  drv_unsetenv("PION_NO_ICF")
+  let k_user_noicf = drv_effective_link_context_key(w, d, "amd64_win", "", u_noicf, Map([]))
+  let k_user_noref = drv_effective_link_context_key(w, d, "amd64_win", "", u_noref, Map([]))
+  let u_icf = drv_link_opts_empty()
+  u_icf.flags.push("-Wl,/OPT:ICF")
+  let k_user_icf = drv_effective_link_context_key(w, d, "amd64_win", "", u_icf, Map([]))
+  let k_user_inc = drv_effective_link_context_key(w, d, "amd64_win", "", u_inc, Map([]))
+
+  nl_test_restore_env("PION_NO_ICF", saved_no_icf)
+  nl_test_restore_env("PION_WIN_ABI", saved_abi)
+  nl_test_restore_env("CC", saved_cc)
+  drv_rm_rf(w, d)
+
+  if !nl_test_has_arg(f_no_icf, "-Wl,/OPT:NOICF") ||
+    nl_test_has_arg(f_no_icf, "-Wl,/OPT:SAFEICF") {
+    panic("PION_NO_ICF=1 did not emit /OPT:NOICF")
+  }
+  if drv_find_substr(k_default, "-Wl,/OPT:SAFEICF", 0) < 0 {
+    panic("default MSVC link context key missing /OPT:SAFEICF: " + k_default)
+  }
+  if drv_find_substr(k_no_icf, "-Wl,/OPT:NOICF", 0) < 0 || k_no_icf == k_default {
+    panic("PION_NO_ICF=1 did not isolate MSVC link context key")
+  }
+  if drv_find_substr(k_user_inc, "-Wl,/OPT:NOREF", 0) < 0 ||
+    drv_find_substr(k_user_inc, "-Wl,/OPT:NOICF", 0) < 0 ||
+    k_user_inc == k_default {
+    panic("user /INCREMENTAL did not record /OPT:NOREF /OPT:NOICF in MSVC link context key")
+  }
+  if k_user_noicf == k_default || k_user_noref == k_default || k_user_icf == k_default {
+    panic("user /OPT: overrides did not change MSVC link context key")
+  }
+}
