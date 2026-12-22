@@ -21,6 +21,8 @@
 
 static _Alignas(16) unsigned char g_arena[1u << 22];
 static _Atomic size_t g_used = 0;
+static void *watched;
+static int retired;
 /* Requested size of the block starting at each 16 B granule (realloc copies
  * only the old request; the tests check what the runtime asked for). */
 static size_t g_req[sizeof(g_arena) / 16u];
@@ -62,6 +64,7 @@ void *pion_test_hook_realloc(void *ptr, size_t sz) {
     void *p = bump(sz);
     if (ptr) {
         if (!in_arena(ptr)) abort();
+        if (ptr == watched) retired++;
         size_t old = req_size(ptr);
         memcpy(p, ptr, sz < old ? sz : old);
     }
@@ -69,6 +72,7 @@ void *pion_test_hook_realloc(void *ptr, size_t sz) {
 }
 
 void pion_test_hook_free(void *ptr) {
+    if (ptr && ptr == watched) retired++;
     if (ptr && !in_arena(ptr)) {
         fprintf(stderr, "FAIL: hook_free received a non-arena pointer %p\n", ptr);
         abort();
@@ -100,6 +104,30 @@ int main(void) {
     assert(imm->data != in->data && imm->data[3] == 0x77 && in->len == 0);
     pion_rc_dec(in);
     pion_rc_dec(imm);
+    /* Both layouts have data == sb + 1 here. Only a separate buffer can be
+     * stolen or retired independently by realloc/free. */
+    for (int separate = 0; separate <= 1; separate++) {
+        for (int grow = 0; grow <= 1; grow++) {
+            PionStrBuf *sb = pion_strbuf_new(separate ? 256 : 80);
+            assert(sb->data == (char *)(sb + 1));
+            assert((((PionHeader *)sb - 1)->drop_fn != NULL) == separate);
+            watched = sb->data;
+            retired = 0;
+            int64_t n = grow ? sb->cap : 48;
+            for (int64_t j = 0; j < n; j++) pion_strbuf_push_byte(sb, (int32_t)j);
+            assert(retired == (separate && grow));
+            uint8_t *data = (uint8_t *)sb->data;
+            PionBytes *out = pion_strbuf_take_bytes(sb);
+            assert((out->data == data) == (separate || grow));
+            assert(sb->len == 0 && out->len == n);
+            pion_rc_dec(sb);
+            assert(retired == (separate && grow));
+            for (int64_t j = 0; j < n; j++) assert(out->data[j] == (uint8_t)j);
+            pion_rc_dec(out);
+            assert(retired == separate);
+            watched = NULL;
+        }
+    }
     /* Arrays tell inline elements by address (data == a + 1): every PionArray
      * allocation reserves bytes past the struct, so a separate buffer placed
      * right after the object never starts at a + 1, and take_imm steals it. */
@@ -131,6 +159,6 @@ int main(void) {
     assert(aic->data != ai->data && pion_arr_get(aic, 0) == 5 && ai->len == 0);
     pion_rc_dec(ai);
     pion_rc_dec(aic);
-    printf("[PASS] test_bytes_adjacent: take_imm steals a separate buffer placed right after its Bytes (465/512/977/4096 B), copies inline (16 B); Array separate buffers never at a + 1\n");
+    printf("[PASS] test_bytes_adjacent: take_imm steals a separate buffer placed right after its Bytes (465/512/977/4096 B), copies inline (16 B); StrBuf adjacent grow/take; Array separate buffers never at a + 1\n");
     return 0;
 }

@@ -381,11 +381,18 @@ static int run_sub_conservation(void) {
     pion_rc_dec(head);
 
     /* 4. Container realloc growth past PION_MED_MAX_BYTES (262144 B) */
-    void *sb = pion_strbuf_new(32);
+    PionStrBuf *small = pion_strbuf_new(-1);
+    pion_strbuf_push_byte(small, 'x');
+    assert(small->data == (char *)(small + 1));
+    pion_rc_dec(small);
+
+    PionStrBuf *sb = pion_strbuf_new(32);
+    assert(sb->data == (char *)(sb + 1));
     void *chunk = pion_str_from_cstr(block, 1024);
     for (int i = 0; i < 600; i++) {
         pion_strbuf_push_str(sb, chunk);
     }
+    assert(sb->data != (char *)(sb + 1) && sb->len == 600 * 1024);
     pion_rc_dec(chunk);
     pion_rc_dec(sb);
 

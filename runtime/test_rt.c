@@ -460,13 +460,13 @@ static void test_string_and_strbuf(void) {
     for (int extra = 0; extra <= 1; extra++) {
         PionStrBuf *buf = pion_strbuf_new(64);
         char *data = buf->data;
-        int prefix = 59 + extra;
+        int prefix = 75 + extra;
         for (int i = 0; i < prefix; i++) pion_strbuf_push_byte(buf, 'x');
         pion_strbuf_push_int(buf, 1061);
         if (extra == 0) {
-            assert(buf->cap == 64 && buf->data == data);
+            assert(buf->cap == 80 && buf->data == data);
         } else {
-            assert(buf->cap >= 65);
+            assert(buf->cap >= 81 && buf->data != data);
         }
         assert(buf->len == prefix + 4 && buf->data[buf->len] == '\0');
         for (int i = 0; i < prefix; i++) assert(buf->data[i] == 'x');
@@ -575,40 +575,70 @@ static void test_string_and_strbuf(void) {
         pion_rc_dec(b1);
         pion_rc_dec(sb_empty);
 
-        /* 2. Non-destructive to_bytes + unique take_bytes O(1) zero-copy (small & >64KB large) */
-        const int64_t sizes[2] = { 48, 80000 };
+        /* 2. Inline storage stays with the builder, even when uniquely owned. */
+        PionStrBuf *small = pion_strbuf_new(32);
+        for (int i = 0; i < 48; i++) pion_strbuf_push_byte(small, i + 1);
+        assert(small->data == (char *)(small + 1) && small->cap == 80);
+        assert(TEST_HDR(small)->drop_fn == NULL);
+        PionBytes *copy = pion_strbuf_to_bytes(small);
+        assert(copy->data != (uint8_t *)small->data && small->len == 48);
+        PionBytes *taken = pion_strbuf_take_bytes(small);
+        assert(taken->data != (uint8_t *)small->data && taken->data == (uint8_t *)(taken + 1));
+        assert(small->len == 0 && small->data == (char *)(small + 1));
+        pion_strbuf_push_byte(small, 'X');
+        pion_rc_dec(small);
+        assert(copy->len == 48 && taken->len == 48);
+        for (int i = 0; i < 48; i++) {
+            assert(copy->data[i] == i + 1 && taken->data[i] == i + 1);
+        }
+        pion_rc_dec(copy);
+        pion_rc_dec(taken);
+
+        PionStrBuf *frozen = pion_strbuf_new(80);
+        pion_rc_freeze(frozen);
+        for (int i = 0; i < 79; i++) pion_strbuf_push_byte(frozen, i);
+        assert(frozen->data == (char *)(frozen + 1) && frozen->data[79] == '\0');
+        for (int i = 79; i < 81; i++) pion_strbuf_push_byte(frozen, i);
+        assert(frozen->data != (char *)(frozen + 1) && TEST_HDR(frozen)->drop_fn != NULL);
+        assert(frozen->data[78] == 78 && frozen->data[81] == '\0');
+        pion_rc_dec(frozen);
+
+        /* Promoted buffers: non-destructive to_bytes, then zero-copy take_bytes. */
+        const int64_t sizes[2] = { 128, 80000 };
         for (int si = 0; si < 2; si++) {
             int64_t n = sizes[si];
-            void *sbu = pion_strbuf_new(32);
+            PionStrBuf *sbu = pion_strbuf_new(32);
+            assert(sbu->data == (char *)(sbu + 1) && TEST_HDR(sbu)->drop_fn == NULL);
             for (int64_t i = 0; i < n; i++) {
                 pion_strbuf_push_byte(sbu, (int32_t)((i * 31 + 7) & 0xFF));
             }
+            assert(sbu->data != (char *)(sbu + 1) && TEST_HDR(sbu)->drop_fn != NULL);
             void *cp = pion_strbuf_to_bytes(sbu);
             assert(pion_bytes_len(cp) == n);
-            assert(((PionStrBuf *)sbu)->len == n);
-            assert(((PionBytes *)cp)->data != (uint8_t *)((PionStrBuf *)sbu)->data);
+            assert(sbu->len == n);
+            assert(((PionBytes *)cp)->data != (uint8_t *)sbu->data);
             for (int64_t i = 0; i < n; i++) {
                 assert(pion_bytes_get(cp, i) == (int32_t)((i * 31 + 7) & 0xFF));
             }
             pion_rc_dec(cp);
 
             /* Unique rc == 1 -> zero-copy buffer steal */
-            char *orig_ptr = ((PionStrBuf *)sbu)->data;
-            int64_t orig_cap = ((PionStrBuf *)sbu)->cap;
+            char *orig_ptr = sbu->data;
+            int64_t orig_cap = sbu->cap;
             void *tk = pion_strbuf_take_bytes(sbu);
             assert(pion_bytes_len(tk) == n);
             assert(((PionBytes *)tk)->data == (uint8_t *)orig_ptr);
             assert(((PionBytes *)tk)->cap == orig_cap);
-            assert(((PionStrBuf *)sbu)->len == 0);
-            assert(((PionStrBuf *)sbu)->cap == 0);
-            assert(((PionStrBuf *)sbu)->data == NULL);
+            assert(sbu->len == 0);
+            assert(sbu->cap == 0);
+            assert(sbu->data == NULL);
             for (int64_t i = 0; i < n; i++) {
                 assert(pion_bytes_get(tk, i) == (int32_t)((i * 31 + 7) & 0xFF));
             }
             pion_rc_dec(tk);
 
             /* Post-take_bytes (data == NULL, cap == 0, len == 0): all ops must be safe */
-            assert(((PionStrBuf *)sbu)->len == 0);
+            assert(sbu->len == 0);
             pion_strbuf_reset(sbu);
             void *empty_s = pion_strbuf_to_str(sbu);
             assert(pion_str_len(empty_s) == 0);
@@ -620,7 +650,7 @@ static void test_string_and_strbuf(void) {
             assert(pion_bytes_len(empty_tk) == 0);
             pion_rc_dec(empty_tk);
             pion_strbuf_push_buf(sbu, sbu);
-            assert(((PionStrBuf *)sbu)->len == 0);
+            assert(sbu->len == 0);
 
             pion_strbuf_push_byte(sbu, 'X');
             pion_strbuf_push_char(sbu, 0x00E9);
@@ -629,7 +659,7 @@ static void test_string_and_strbuf(void) {
             pion_strbuf_push_int(sbu, 99);
             void *rebuilt = pion_strbuf_take_bytes(sbu);
             assert(pion_bytes_len(rebuilt) == 1 + 2 + 5 + 3 + 2);
-            assert(((PionStrBuf *)sbu)->len == 0);
+            assert(sbu->len == 0);
             assert(pion_bytes_get(rebuilt, 0) == 'X');
             assert(pion_bytes_get(rebuilt, 1) == 0xC3);
             assert(pion_bytes_get(rebuilt, 2) == 0xA9);
@@ -640,7 +670,7 @@ static void test_string_and_strbuf(void) {
         }
 
         /* 3. Shared rc == 2: copy fallback + deterministic clear */
-        void *sbs = pion_strbuf_new(32);
+        void *sbs = pion_strbuf_new(256);
         pion_strbuf_push_str(sbs, a);
         pion_rc_inc(sbs); /* rc == 2 */
         char *shared_ptr = ((PionStrBuf *)sbs)->data;
@@ -655,7 +685,7 @@ static void test_string_and_strbuf(void) {
         pion_rc_dec(sbs);
 
         /* 4. FROZEN & IMMORTAL: no pointer steal (cross-thread slab safety) + deterministic clear */
-        void *sbf = pion_strbuf_new(32);
+        void *sbf = pion_strbuf_new(256);
         pion_strbuf_push_str(sbf, a);
         pion_rc_freeze(sbf);
         char *frozen_ptr = ((PionStrBuf *)sbf)->data;
@@ -673,7 +703,7 @@ static void test_string_and_strbuf(void) {
         pion_rc_dec(tk_frozen);
         pion_rc_dec(sbf);
 
-        void *sbi = pion_strbuf_new(32);
+        void *sbi = pion_strbuf_new(256);
         pion_strbuf_push_str(sbi, a);
         pion_rc_freeze(sbi);
         pion_rc_immortalize(sbi);
@@ -8884,7 +8914,7 @@ static void test_st_deferred_immortal_setup(void) {
     assert(test_clo_hdr(new_slot)->owner_tid == 1u);
 
     /* 3. ST deferred-immortal StringBuilder: take_bytes must still copy, never steal. */
-    void *sb = pion_strbuf_new(32);
+    void *sb = pion_strbuf_new(256);
     pion_strbuf_push_str(sb, k1);
     pion_rc_immortalize(sb);
     assert(test_clo_hdr(sb)->owner_tid == 1u);
@@ -10961,7 +10991,7 @@ static void test_rc_owner_cross_thread(const char *argv0) {
     /* pion_strbuf_take_bytes steals the buffer only for its owner thread:
      * a foreign thread (tid assigned or lazy) and a frozen buffer copy. */
     for (int lazy = 0; lazy < 2; lazy++) {
-        g_ro_sb = pion_strbuf_new(32);
+        g_ro_sb = pion_strbuf_new(256);
         for (int i = 0; i < 48; i++) pion_strbuf_push_byte(g_ro_sb, 'a' + (i % 26));
         assert(pion_hdr_owner(g_ro_sb) == (uint32_t)pion_cur_tid());
         g_ro_sb_data = ((PionStrBuf *)g_ro_sb)->data;
@@ -10971,7 +11001,7 @@ static void test_rc_owner_cross_thread(const char *argv0) {
         assert(g_ro_sb_stolen == 0);
         pion_rc_dec(g_ro_sb);
     }
-    void *sb = pion_strbuf_new(32);
+    void *sb = pion_strbuf_new(256);
     for (int i = 0; i < 48; i++) pion_strbuf_push_byte(sb, 'z');
     char *frozen_data = ((PionStrBuf *)sb)->data;
     pion_rc_freeze(sb);

@@ -2199,6 +2199,8 @@ static PION_NOINLINE PION_HOT void pion_slab_raw_free(void *ptr, size_t bytes, i
     pion_slab_raw_free_slow(ptr, bytes, is_frozen);
 }
 
+/* old_bytes == 0 denotes NULL or inline storage: copy out, never free or
+ * realloc an interior pointer. */
 static PION_NOINLINE PION_MINSIZE void *pion_slab_raw_realloc(
     void *old_ptr, size_t old_bytes, size_t copy_bytes, size_t new_bytes, int is_frozen) {
 #if PION_USE_SLAB
@@ -2219,17 +2221,21 @@ static PION_NOINLINE PION_MINSIZE void *pion_slab_raw_realloc(
     if (copy_bytes > 0) {
         memcpy(nd, old_ptr, copy_bytes);
     }
-    if (old_ptr) {
+    if (old_ptr && old_bytes > 0) {
         pion_slab_raw_free(old_ptr, old_bytes, is_frozen);
     }
     return nd;
 #else
-    (void)copy_bytes;
     (void)is_frozen;
+    if (old_bytes == 0) {
+        void *nd = pion_slab_raw_alloc(new_bytes);
+        if (copy_bytes > 0) {
+            memcpy(nd, old_ptr, copy_bytes);
+        }
+        return nd;
+    }
 #ifdef PION_PROF
     int had_old = (old_ptr != NULL);
-#else
-    (void)old_bytes;
 #endif
     void *nd = PION_RT_REALLOC(old_ptr, new_bytes);
     if (!nd) pion_oom();
@@ -2242,11 +2248,14 @@ static PION_NOINLINE PION_MINSIZE void *pion_slab_raw_realloc(
 
 #ifdef PION_PROF
 static void pion_arr_drop(void *payload);
+static void pion_strbuf_drop(void *payload);
 /* An Array is allocated without a drop_fn when empty or holding inline scalars
  * and gains pion_arr_drop when it grows a separate buffer: key every Array by
  * pion_arr_drop so its allocation and retirement land in one by_type slot. */
 static inline void *pion_prof_drop_key(uint16_t tag, uint16_t flags, PionDropFn drop_fn) {
     if (tag == PION_TAG_ARRAY) return (void *)pion_arr_drop;
+    /* Inline StrBuf gains a drop_fn on growth. Keep one by_type slot. */
+    if (tag == PION_TAG_STRBUF) return (void *)pion_strbuf_drop;
     if (flags & PION_FLAG_DROP_MASK) {
 #if UINTPTR_MAX > 0xffffffffu
         return drop_fn ? (void *)((uintptr_t)drop_fn | ((uintptr_t)1u << 63)) : NULL;
@@ -4721,6 +4730,14 @@ PION_MINSIZE void pion_bytes_blit(
  * 3. StringBuilder
  * ============================================================================ */
 
+/* Capacity includes the trailing NUL. */
+#define PION_STRBUF_INLINE_MAX \
+    (128u - (uint32_t)sizeof(PionHeader) - (uint32_t)sizeof(PionStrBuf))
+#if PION_USE_SLAB
+_Static_assert(sizeof(PionHeader) + sizeof(PionStrBuf) + PION_STRBUF_INLINE_MAX == 128u,
+               "inline StrBuf must fill exactly the 128 B slab class");
+#endif
+
 static PION_MINSIZE void pion_strbuf_drop(void *payload) {
     PionStrBuf *sb = (PionStrBuf *)payload;
     if (sb->data) {
@@ -4743,11 +4760,22 @@ static __attribute__((noinline)) PION_MINSIZE void pion_strbuf_grow(PionStrBuf *
         }
         ncap *= 2;
     }
+    PionHeader *h = pion_hdr(sb);
+    /* A separate allocation can also start at sb + 1. Only inline builders
+     * lack a drop_fn; after take_bytes the retained drop_fn sees cap == 0. */
+    size_t old_cap = h->drop_fn ? (size_t)sb->cap : 0u;
     sb->data = (char *)pion_slab_raw_realloc(
-        sb->data, (size_t)sb->cap,
-        sb->data ? (size_t)sb->len + 1u : 0u, (size_t)ncap,
-        (pion_hdr(sb)->flags & PION_FLAG_FROZEN) != 0);
+        sb->data, old_cap, sb->data ? (size_t)sb->len + 1u : 0u, (size_t)ncap,
+        (h->flags & PION_FLAG_FROZEN) != 0);
     sb->cap = ncap;
+    /* Hide the drop target from GCC 16 as in pion_arr_reserve. */
+    if (!h->drop_fn) {
+        PionDropFn df = pion_strbuf_drop;
+#if defined(__GNUC__) || defined(__clang__)
+        __asm__("" : "+r"(df));
+#endif
+        h->drop_fn = df;
+    }
 }
 
 static inline void pion_strbuf_reserve(PionStrBuf *sb, int64_t add) {
@@ -4761,12 +4789,20 @@ PION_MINSIZE void *pion_strbuf_new(int64_t cap) {
     if (__builtin_expect(cap > PION_MAX_CONTAINER_LEN, 0)) {
         pion_die_len();
     }
-    PionStrBuf *sb = (PionStrBuf *)pion_alloc_uninit((uint32_t)sizeof(PionStrBuf), PION_TAG_STRBUF, pion_strbuf_drop);
-    int64_t init_cap = cap > 64 ? cap : 64;
-    sb->data = (char *)pion_slab_raw_alloc((size_t)init_cap);
+    PionStrBuf *sb;
+    if (cap <= (int64_t)PION_STRBUF_INLINE_MAX) {
+        sb = (PionStrBuf *)pion_alloc_uninit(
+            (uint32_t)(sizeof(PionStrBuf) + PION_STRBUF_INLINE_MAX), PION_TAG_STRBUF, NULL);
+        sb->data = (char *)(sb + 1);
+        cap = (int64_t)PION_STRBUF_INLINE_MAX;
+    } else {
+        sb = (PionStrBuf *)pion_alloc_uninit(
+            (uint32_t)sizeof(PionStrBuf), PION_TAG_STRBUF, pion_strbuf_drop);
+        sb->data = (char *)pion_slab_raw_alloc((size_t)cap);
+    }
     sb->data[0] = '\0';
     sb->len = 0;
-    sb->cap = init_cap;
+    sb->cap = cap;
     return sb;
 }
 
@@ -4896,7 +4932,8 @@ PION_MINSIZE void *pion_strbuf_to_bytes(void *sb_ptr) {
 PION_MINSIZE void *pion_strbuf_take_bytes(void *sb_ptr) {
     PionStrBuf *sb = (PionStrBuf *)sb_ptr;
     if (!sb) return pion_bytes_alloc_uninit(0);
-    if (sb->len > 0 && sb->data && sb->cap > 0 && pion_hdr_is_unique(pion_hdr(sb))) {
+    PionHeader *h = pion_hdr(sb);
+    if (sb->len > 0 && sb->data && sb->cap > 0 && h->drop_fn != NULL && pion_hdr_is_unique(h)) {
         PionBytes *out = (PionBytes *)pion_alloc_uninit(
             (uint32_t)sizeof(PionBytes), PION_TAG_BYTES, pion_bytes_drop);
         out->len = sb->len;
@@ -5097,17 +5134,11 @@ static PION_NOINLINE PION_MINSIZE void pion_arr_reserve(PionArray *a, int64_t mi
     size_t new_bytes = (size_t)ncap * stride;
     PionHeader *h = pion_hdr(a);
     int64_t *old = a->data;
-    if (old == (int64_t *)(a + 1)) {
-        /* Inline buffer: move out to a separate one; the inline bytes stay
-         * part of the object and are never freed on their own. */
-        a->data = (int64_t *)pion_slab_raw_alloc(new_bytes);
-        memcpy(a->data, old, (size_t)a->len * stride);
-    } else {
-        a->data = (int64_t *)pion_slab_raw_realloc(
-            old, (size_t)ocap * stride,
-            (size_t)a->len * stride, new_bytes,
-            (h->flags & PION_FLAG_FROZEN) != 0);
-    }
+    /* Zero old_bytes copies inline data out without freeing the interior pointer. */
+    a->data = (int64_t *)pion_slab_raw_realloc(
+        old, old == (int64_t *)(a + 1) ? 0u : (size_t)ocap * stride,
+        (size_t)a->len * stride, new_bytes,
+        (h->flags & PION_FLAG_FROZEN) != 0);
     a->cap = ncap;
     /* Empty and inline scalar Arrays carry no drop_fn; the separate buffer
      * needs pion_arr_drop to be released. The empty asm hides the stored
