@@ -63,6 +63,9 @@ srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
 srv.bind(sock_path)
 srv.listen(128)
 srv.setblocking(False)
+# Publish readiness only after listen() so clients never race bind() vs listen().
+with open(sock_path + ".ready", "wb"):
+    pass
 active = {}  # pid -> conn
 
 def reap():
@@ -218,7 +221,7 @@ def _ensure_fork_server():
         while time.monotonic() < deadline:
             if _FORK_PROC.poll() is not None:
                 return None
-            if os.path.exists(sock_path):
+            if os.path.exists(sock_path + ".ready"):
                 _FORK_SOCK = sock_path
                 return _FORK_SOCK
             time.sleep(0.01)
