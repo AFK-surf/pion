@@ -530,3 +530,261 @@ test "closure_analysis: CA_RT_SYMS holds every constant-meta box entry, sorted" 
     i = i + 1
   }
 }
+
+///|
+fn ca_has_indirect_call(fn_ssa : String) -> Bool {
+  let lines = fn_ssa.split("\n")
+  let mut i = 0
+  while i < lines.length() {
+    let l = lines[i]
+    if l.contains("=l call %") || l.contains("=w call %") || l.contains(" call %") {
+      return true
+    }
+    i = i + 1
+  }
+  false
+}
+
+///|
+fn ca_has_direct_clo_call(fn_ssa : String) -> Bool {
+  fn_ssa.contains("call $pion_clo_")
+}
+
+///|
+test "ca_local_closure_devirt_ssa_wasm_and_rt" {
+  let src =
+  #|pub fn rank_sum(n : Int) -> Int {
+  #|  let rank = fn(a : Int, b : Int) -> Int {
+  #|    let d = a - b
+  #|    let c0 = if d > 10 { 3 } else if d > 5 { 2 } else if d > 0 { 1 } else { 0 }
+  #|    let c1 = if a % 3 == 0 { 4 } else if a % 3 == 1 { 2 } else { 1 }
+  #|    let c2 = if b % 2 == 0 { 5 } else { 3 }
+  #|    let c3 = if (a + b) > 7 { 6 } else if (a + b) > 3 { 4 } else { 2 }
+  #|    c0 + c1 * 2 + c2 * 3 + c3 * 4
+  #|  }
+  #|  let mut acc = 0
+  #|  let mut i = 0
+  #|  while i < n {
+  #|    acc = acc + rank(i, n - i) + rank(i + 1, n)
+  #|    i = i + 1
+  #|  }
+  #|  acc
+  #|}
+  #|pub fn deco_mut_cap(n : Int) -> Int {
+  #|  let mut acc = 0
+  #|  let mut bonus = 1
+  #|  let draw_deco = fn(x : Int, flag : Bool) -> Unit {
+  #|    let base = if flag { x * 3 + bonus } else { x * 2 + bonus }
+  #|    let adj = if base > 20 { base - 5 } else if base > 10 { base + 2 } else { base + 1 }
+  #|    acc = acc + adj
+  #|    bonus = bonus + 1
+  #|  }
+  #|  let mut i = 0
+  #|  while i < n {
+  #|    draw_deco(i, i % 2 == 0)
+  #|    draw_deco(i + 2, i % 3 == 0)
+  #|    i = i + 1
+  #|  }
+  #|  acc + bonus
+  #|}
+  #|pub fn nested_and_cap_escape(n : Int) -> (Int, () -> Int) {
+  #|  let mut total = 0
+  #|  let outer = fn(x : Int) -> Int {
+  #|    let inner = fn(y : Int) -> Int {
+  #|      let v0 = if y > 5 { y * 2 } else { y + 3 }
+  #|      let v1 = if x > 3 { v0 + 7 } else { v0 + 1 }
+  #|      let v2 = if (x + y) % 2 == 0 { v1 + 11 } else { v1 + 5 }
+  #|      total = total + 1
+  #|      v2
+  #|    }
+  #|    inner(x) + inner(x + 2)
+  #|  }
+  #|  let cap_caller = fn() -> Int {
+  #|    outer(n)
+  #|  }
+  #|  let mut s = 0
+  #|  let mut i = 0
+  #|  while i < n {
+  #|    s = s + outer(i) + outer(i + 1)
+  #|    i = i + 1
+  #|  }
+  #|  (s + cap_caller() + total, cap_caller)
+  #|}
+  #|pub fn escaping_local_clo(n : Int) -> (Int, (Int) -> Int) {
+  #|  let f = fn(x : Int) -> Int {
+  #|    let a = if x > 10 { x * 2 } else { x + 5 }
+  #|    let b = if x % 2 == 0 { a + 3 } else { a + 1 }
+  #|    let c = if b > 20 { b - 4 } else { b + 7 }
+  #|    c + n
+  #|  }
+  #|  let s = f(n) + f(n + 1) + f(n + 2)
+  #|  (s, f)
+  #|}
+  #|pub fn str_ret_local_clo(n : Int) -> String {
+  #|  let mut tag = 0
+  #|  let fmt = fn(x : Int) -> String {
+  #|    tag = tag + 1
+  #|    if x % 2 == 0 { "even:" + x.to_string() + ":" + tag.to_string() } else { "odd:" + x.to_string() + ":" + tag.to_string() }
+  #|  }
+  #|  fmt(n) + "|" + fmt(n + 1)
+  #|}
+  #|pub fn gen_local_clo[T](x : T, y : T, flag : Bool) -> T {
+  #|  let mut flip_n = 0
+  #|  let pick = fn(a : T, b : T, f : Bool) -> T {
+  #|    flip_n = flip_n + 1
+  #|    let r0 = if f { a } else { b }
+  #|    let r1 = if !f { x } else { r0 }
+  #|    let r2 = if flip_n > 1 { r1 } else { b }
+  #|    if f { r2 } else { y }
+  #|  }
+  #|  let _ = pick(x, y, flag)
+  #|  pick(y, x, !flag)
+  #|}
+  #|pub fn mut_rebind_neg(n : Int, flip : Bool) -> Int {
+  #|  let mut f = fn(x : Int) -> Int {
+  #|    let a = if x > 5 { x + 1 } else { x + 2 }
+  #|    let b = if x % 2 == 0 { a + 3 } else { a + 4 }
+  #|    let c = if a > 10 { b + 5 } else { b + 6 }
+  #|    c
+  #|  }
+  #|  let s0 = f(n)
+  #|  if flip {
+  #|    f = fn(x : Int) -> Int { x * 10 + 7 }
+  #|  }
+  #|  s0 + f(n + 1)
+  #|}
+  #|pub fn param_shadow_neg(flag : Bool, f : (Int) -> Int) -> Int {
+  #|  let mut s = 0
+  #|  if flag {
+  #|    let f = fn(x : Int) -> Int {
+  #|      let a = if x > 5 { x + 1 } else { x + 2 }
+  #|      let b = if x % 2 == 0 { a + 3 } else { a + 4 }
+  #|      let c = if a > 10 { b + 5 } else { b + 6 }
+  #|      c
+  #|    }
+  #|    s = f(1) + f(2)
+  #|  }
+  #|  s + f(3)
+  #|}
+  #|pub fn main() -> Unit {
+  #|  let _ = rank_sum(5)
+  #|  let _ = deco_mut_cap(4)
+  #|  let (ns, nf) = nested_and_cap_escape(4)
+  #|  let _ = ns + nf()
+  #|  let (es, ef) = escaping_local_clo(3)
+  #|  let _ = es + ef(4)
+  #|  let _ = str_ret_local_clo(2)
+  #|  let _ = gen_local_clo(1, 2, true)
+  #|  let _ = mut_rebind_neg(3, true)
+  #|  let _ = param_shadow_neg(true, fn(x) { x * 100 })
+  #|}
+  let cr = check_source_files_with_imports("cadevirt", ["main.pion"], [src], [], false)
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let nat_ssa = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "").ssa
+  let wasm_ssa = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "wasm32").ssa
+  for pair in [("native", nat_ssa), ("wasm32", wasm_ssa)] {
+    let label = pair.0
+    let ssa = pair.1
+    for fname in ["rank_sum(", "deco_mut_cap(", "nested_and_cap_escape(", "escaping_local_clo(", "str_ret_local_clo(", "gen_local_clo("] {
+      let body = ca_test_fn_ssa(ssa, fname)
+      assert_true(body.length() > 0, label + " missing " + fname)
+      assert_true(ca_has_direct_clo_call(body), label + " " + fname + " expected direct call $pion_clo_:\n" + body)
+      assert_true(!ca_has_indirect_call(body), label + " " + fname + " must not have indirect closure call:\n" + body)
+    }
+    let mr = ca_test_fn_ssa(ssa, "mut_rebind_neg(")
+    assert_true(mr.length() > 0, label + " missing mut_rebind_neg")
+    assert_true(mr.contains("=l loadl ") && ca_has_indirect_call(mr), label + " mut_rebind_neg must stay indirect:\n" + mr)
+    let ps = ca_test_fn_ssa(ssa, "param_shadow_neg(")
+    assert_true(ps.length() > 0, label + " missing param_shadow_neg")
+    assert_true(ps.contains("=l loadl ") && ca_has_indirect_call(ps), label + " param_shadow_neg must keep outer param call indirect:\n" + ps)
+    // Verify `cap_caller` (which captures `outer` from parent fn) does NOT inherit parent's `local_clo_fn_syms`.
+    let nbody = ca_test_fn_ssa(ssa, "nested_and_cap_escape(")
+    let mut found_cap_caller = false
+    let mut found_inner_devirt = false
+    let mut pos = p18_find_from(ssa, "function l $pion_clo_", 0)
+    while pos >= 0 {
+      let nx = p18_find_from(ssa, "function ", pos + 10)
+      let e = if nx < 0 { ssa.length() } else { nx }
+      let cfn = slice_str(ssa, pos, e)
+      if nbody.contains(slice_str(ssa, pos + 11, p18_find_from(ssa, "(", pos))) {
+        if ca_has_direct_clo_call(cfn) { found_inner_devirt = true }
+        if ca_has_indirect_call(cfn) { found_cap_caller = true }
+      }
+      pos = p18_find_from(ssa, "function l $pion_clo_", pos + 10)
+    }
+    assert_true(found_inner_devirt, label + " expected outer's inner() call devirtualized")
+    assert_true(found_cap_caller, label + " expected cap_caller's captured outer() call to stay indirect")
+  }
+  // Direct IIFE with mut capture (non-release keeps CClosure(LClosure(...)) unreduced).
+  let iife_src =
+  #|pub fn iife_mut(x : Int) -> Int {
+  #|  let mut a = x
+  #|  let r = (fn(v : Int) -> Int { a = a + v; a })(5)
+  #|  r + a
+  #|}
+  #|pub fn main() -> Unit { let _ = iife_mut(3) }
+  let iife_cr = check_source_files_with_imports("caiife", ["main.pion"], [iife_src], [], false)
+  assert_true(iife_cr.diagnostics.length() == 0, check_result_to_json(iife_cr.diagnostics))
+  let iife_ssa = emit_qbe_package_with_tc_target(iife_cr.pkg, iife_cr.tc, false, "").ssa
+  let iife_body = ca_test_fn_ssa(iife_ssa, "iife_mut(")
+  assert_true(ca_has_direct_clo_call(iife_body), "iife_mut expected direct call:\n" + iife_body)
+  assert_true(!ca_has_indirect_call(iife_body), "iife_mut must not emit indirect call:\n" + iife_body)
+  // Valid Wasm32 encoding.
+  let _ = emit_wasm_from_ssa(wasm_ssa)
+  // Unit check: `pir_collect_local_clos` rejects duplicate / outer-param names while keeping unique (even escaping) defs.
+  let lg = lg_new([])
+  let g_u = qbe_new(cr.tc, false, false)
+  let clo_e = LClosure([], TInt, [], LBlock::{ stmts: [], tail: Some(LLit("int", "1", TInt)) }, EMPTY_SPAN, TFn([], TInt))
+  let blk = LBlock::{
+    stmts: [
+      LSLet("dup", TFn([], TInt), clo_e),
+      LSLet("dup", TInt, LLit("int", "2", TInt)),
+      LSLet("param", TFn([], TInt), clo_e),
+      LSLet("uniq", TFn([], TInt), clo_e),
+    ],
+    tail: Some(LVar("uniq", TFn([], TInt))),
+  }
+  let (masks, syms) = pir_collect_local_clos(g_u, lg, blk, Map([]), ["param"])
+  assert_true(!syms.contains("dup"), "dup must not be eligible for devirt")
+  assert_true(!syms.contains("param"), "shadowed param must not be eligible for devirt")
+  assert_true(syms.contains("uniq"), "unique escaping closure must be eligible for devirt")
+  assert_true(!masks.contains("uniq"), "escaping closure must not be marked noescape")
+  // Runtime correctness checks in this binary.
+  let rank = fn(a : Int, b : Int) -> Int {
+    let d = a - b
+    let c0 = if d > 10 { 3 } else if d > 5 { 2 } else if d > 0 { 1 } else { 0 }
+    let c1 = if a % 3 == 0 { 4 } else if a % 3 == 1 { 2 } else { 1 }
+    let c2 = if b % 2 == 0 { 5 } else { 3 }
+    let c3 = if (a + b) > 7 { 6 } else if (a + b) > 3 { 4 } else { 2 }
+    c0 + c1 * 2 + c2 * 3 + c3 * 4
+  }
+  let mut rsum = 0
+  let mut ri = 0
+  while ri < 5 {
+    rsum = rsum + rank(ri, 5 - ri) + rank(ri + 1, 5)
+    ri = ri + 1
+  }
+  assert_eq(rsum, 334)
+  let mut acc = 0
+  let mut bonus = 1
+  let draw_deco = fn(x : Int, flag : Bool) -> Unit {
+    let base = if flag { x * 3 + bonus } else { x * 2 + bonus }
+    let adj = if base > 20 { base - 5 } else if base > 10 { base + 2 } else { base + 1 }
+    acc = acc + adj
+    bonus = bonus + 1
+  }
+  let mut di = 0
+  while di < 4 {
+    draw_deco(di, di % 2 == 0)
+    draw_deco(di + 2, di % 3 == 0)
+    di = di + 1
+  }
+  assert_eq(acc + bonus, 99)
+  let mut mf = fn(x : Int) -> Int { x + 1 }
+  let m0 = mf(3)
+  mf = fn(x : Int) -> Int { x * 10 + 7 }
+  assert_eq(m0 + mf(4), 51)
+  let mut ia = 3
+  let ir = (fn(v : Int) -> Int { ia = ia + v; ia })(5)
+  assert_eq(ir + ia, 16)
+}
