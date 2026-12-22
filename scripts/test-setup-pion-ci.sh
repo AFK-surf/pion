@@ -1739,7 +1739,7 @@ def reuse_tests(tmp, mock):
         return handler.js(404, {})
 
     mock.actions = actions
-    def discover(label, hit=False, off=False, missing=(), **extra):
+    def discover(label, hit=False, off=False, missing=(), miss_caches=(), **extra):
         output = os.path.join(tmp, "result-" + label)
         env = publisher_env(GITHUB_EVENT_NAME="push", GITHUB_REF=ref, GITHUB_SHA=rev, GITHUB_RUN_ID=PUBLISH_RUN_ID,
                             GITHUB_OUTPUT=output, PION_MERGE_QUEUE="on", PION_TOOLCHAIN_PUBLISH=" OFF " if off else "",
@@ -1749,10 +1749,11 @@ def reuse_tests(tmp, mock):
         r = py_run([PY, "-I", pub, "discover-reuse", "--api", mock.url + "/api", "--repo", "o/r"],
                    env=env, timeout=30)
         got = read_kv(output)
-        want = {"reuse_run_id": "700" if hit else ""}
+        want = {"reuse_run_id": "700" if hit else "",
+                "reuse_miss_caches": ",".join(sorted(miss_caches)) if hit else ""}
         want.update({"reuse_art_" + p.replace("-", "_"): a if hit and not off and p not in missing else "" for p, a in ids.items()})
         calls = mock.requests[start:]
-        check("tc.discover." + label, r.returncode == 0 and got == want and len(read_lines(output)) == 6 and
+        check("tc.discover." + label, r.returncode == 0 and got == want and len(read_lines(output)) == 7 and
               all(m == "GET" and auth and (not off or "/artifacts" not in path) for m, path, auth in calls),
               (got, calls[-2:], r.stdout, r.stderr))
         return got
@@ -1808,12 +1809,18 @@ def reuse_tests(tmp, mock):
         item["workflow_run"][field] = wrong
         discover("artifact_" + field, hit=True, missing=(plat,))
         item["workflow_run"][field] = old
+    groups = ("x64-e2e", "arm64-prep", "wasmi", "msys2-ucrt64", "msys2-clangarm64")
     for i, key in enumerate(prefixes):
         saved, caches[key] = caches[key], []
-        discover("cold_" + str(i))
+        discover("cold_" + str(i), hit=True, miss_caches=(groups[i],))
         caches[key] = [key + "part-" + "0"*16] if key not in exact else [key + "-other"]
-        discover("partial_" + str(i), off=True)
+        discover("partial_" + str(i), hit=True, off=True, miss_caches=(groups[i],))
         caches[key] = saved
+    saved_all = dict(caches)
+    for key in prefixes:
+        caches[key] = []
+    discover("all_cold", hit=True, miss_caches=groups)
+    caches.update(saved_all)
     discover("empty_hash", PION_CACHE_PREFIXES=",".join(prefixes).replace("a"*64, ""))
     # The MSYS2 keys are required too (a main push must run the Windows bootstraps that save them).
     discover("no_msys2", PION_CACHE_PREFIXES=",".join(prefixes[:-2]))
@@ -1837,7 +1844,7 @@ def reuse_tests(tmp, mock):
     ct.discover_reuse = Mock(side_effect=ct.Fail("miss"))
     ct.cmd_discover_reuse(None)
     writes = ct.open.return_value.write.call_args_list
-    check("tc.discover.single_write", len(writes) == 1 and len(writes[0][0][0].splitlines()) == 6, writes)
+    check("tc.discover.single_write", len(writes) == 1 and len(writes[0][0][0].splitlines()) == 7, writes)
     # Pin the threshold without racing the wall clock.
     ct.time = Mock()
     ct.time.time.return_value = 1000000000
