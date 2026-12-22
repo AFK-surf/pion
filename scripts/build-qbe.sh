@@ -72,7 +72,7 @@ rv64/targ rv64/abi rv64/isel rv64/emit"
 # compile list and its local headers, independent of untracked files and
 # checkout line endings. main.c includes "config.h" from the build directory.
 QBE_SRC_ID="$("$PION_PY3" - "$QBE_DIR" "$BUILD_DIR/config.h" "$SRCS" <<'PYEOF'
-import hashlib, os, sys
+import hashlib, os, posixpath, re, sys
 root, cfg, sources = sys.argv[1:]
 if os.path.exists(os.path.join(root, "config.h")):
     sys.exit("vendor/qbe/config.h would shadow the generated config.h")
@@ -82,6 +82,16 @@ h = hashlib.sha256(b"qbe-src-v1\n")
 for rel in sorted(files) + ["config.h"]:
     with open(cfg if rel == "config.h" else os.path.join(root, rel), "rb") as f:
         data = f.read().replace(b"\r\n", b"\n")
+    # Check quoted includes relative to the including file only. The sole
+    # exception is main.c including the generated config.h.
+    # Reject unlisted inputs before publishing an incomplete identity.
+    for header in re.findall(rb'^[ \t]*#[ \t]*include[ \t]*"([^"]+)"', data, re.M):
+        name = os.fsdecode(header)
+        local = posixpath.normpath(posixpath.join(posixpath.dirname(rel), name))
+        if local == "config.h" and rel == "main.c":
+            continue
+        if local not in files:
+            sys.exit(f"{rel}: unlisted QBE include {name!r}; update the source ID list")
     h.update(("%s %d\n" % (rel, len(data))).encode())
     h.update(data)
 sys.stdout.write(h.hexdigest())
