@@ -896,6 +896,8 @@ PION_SHARD=2/4 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p144_unit_chunk_action_
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/testmeta_cas/run_e2e.sh" "$PIONC"  # shard 0
 # E2E: testres/ pure-test result cache (purity gates, 0-link warm runs, differential vs --no-test-cache).
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/testres_cache/run_e2e.sh" "$PIONC"  # shard 1
+# E2E: reachfp/ per-package reachability fingerprint CAS cache.
+PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/reachfp_cache/run_e2e.sh" "$PIONC"  # shard 1
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p120_win64_xmm_callee_saved/run_e2e.sh" "$PIONC"  # shard 0
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/wave_j4b_pkg_alias/run_e2e.sh" "$PIONC"  # shard 1
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p118_qbe_jtbl_idx_and_widecmp/run_e2e.sh" "$PIONC"  # shard 1

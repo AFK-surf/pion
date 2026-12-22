@@ -768,7 +768,7 @@ test "cas_adoptable_key names a key cas_key_files gives the file to, for every k
   let keys = [
     h, "p" + h, "cstub_" + h, "nativebin:app_" + h, "nativebin:app_0123456789abcdef.exe",
     "provbin:prov_" + h + ".wasm",
-    "wasmbin:" + h, "nativebin:wasm_" + h + ".wasm", "nativebin:wasm_0123456789abcdef.wasm", "testbin:" + h, "testbin:" + h + ".o", "testbin:" + h + ".reach", "testbin:uc_" + h, "testmeta:" + h + ".tsv", "testres:" + h,
+    "wasmbin:" + h, "nativebin:wasm_" + h + ".wasm", "nativebin:wasm_0123456789abcdef.wasm", "testbin:" + h, "testbin:" + h + ".o", "testbin:" + h + ".reach", "testbin:uc_" + h, "testmeta:" + h + ".tsv", "testres:" + h, "reachfp:" + h,
     "usig:ab_" + h, "fsum:" + h, "benchbin:b_0123456789abcdef", "lean:" + h,
   ]
   // Files whose adoption key is another key that owns the same file (the
@@ -1116,5 +1116,50 @@ test "cas testres: safe keys, traversal rejection, adoption, buckets and evictio
   let res_lru = cas_evict_post_run(lru, 9L, 500L, [], [])
   assert_eq(res_lru.evicted, ["testres:" + h])
   let res_pin = cas_evict_post_run(lru, 9L, 500L, [], ["testres:" + h])
+  assert_eq(res_pin.evicted, ["aaa_new"])
+}
+
+///|
+test "cas reachfp: safe keys, traversal rejection, adoption, buckets and eviction priority" {
+  let h = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+  assert_true(cas_is_safe_key("reachfp:" + h), "reachfp key")
+  assert_true(!cas_is_safe_key("reachfp:"), "empty reachfp body")
+  assert_true(!cas_is_safe_key("reachfp:."), "dot reachfp body")
+  assert_true(!cas_is_safe_key("reachfp:../" + h), "reachfp traversal")
+  assert_true(!cas_is_safe_key("reachfp:a/b"), "reachfp separator")
+  assert_true(!cas_is_safe_key("reachfp:a\\b"), "reachfp backslash")
+  assert_true(!cas_is_safe_key("reachfp:a b"), "reachfp whitespace")
+  let files = cas_key_files("reachfp:" + h)
+  assert_eq(files.length(), 1)
+  assert_eq(files[0].0, "reachfp")
+  assert_eq(files[0].1, h)
+  assert_eq(cas_key_buckets("reachfp:" + h), ["reachfp"])
+  assert_eq(cas_key_files("reachfp:../x").length(), 0)
+  // Adoption: exactly a 64 lowercase-hex name; anything else is never adopted.
+  assert_eq(cas_adoptable_key("reachfp", h), Some("reachfp:" + h))
+  assert_eq(cas_adoptable_key("reachfp", h + ".tmp.1"), None)
+  assert_eq(cas_adoptable_key("reachfp", "0123456789ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef"), None)
+  assert_eq(cas_adoptable_key("reachfp", "abc"), None)
+  assert_eq(cas_adoptable_key("reachfp", "../" + h), None)
+  assert_eq(cas_file_owner_keys("reachfp", h), ["reachfp:" + h])
+  assert_true(!cas_artifact_may_be_empty("reachfp", h), "reachfp is never empty")
+  assert_true(!cas_is_bin_entry_key("reachfp:" + h), "reachfp is not bin")
+  let idx = cas_parse_index("reachfp:" + h + "\t8\t50\nreachfp:../x\t8\t50\n")
+  assert_eq(idx.length(), 1)
+  assert_eq(idx[0].key, "reachfp:" + h)
+  // Same-timestamp tie: final-linked binaries go before reusable reachfp rows.
+  let tied = cas_parse_index(
+    "reachfp:" + h + "\t200\t50\ntestbin:tb1\t250\t50\nwasmbin:wb1\t250\t50\naaa_obj\t250\t50\n",
+  )
+  let res_tied = cas_evict_post_run(tied, 50L, 600L, [], [])
+  assert_eq(res_tied.evicted.length(), 2)
+  assert_eq(res_tied.evicted[0], "testbin:tb1")
+  assert_eq(res_tied.evicted[1], "wasmbin:wb1")
+  assert_true(res_tied.kept.length() == 2 && res_tied.kept[1].key == "reachfp:" + h, "reachfp kept")
+  // An older reachfp row is still evicted by plain LRU, and a pinned one never.
+  let lru = cas_parse_index("reachfp:" + h + "\t400\t1\naaa_new\t400\t9\n")
+  let res_lru = cas_evict_post_run(lru, 9L, 500L, [], [])
+  assert_eq(res_lru.evicted, ["reachfp:" + h])
+  let res_pin = cas_evict_post_run(lru, 9L, 500L, [], ["reachfp:" + h])
   assert_eq(res_pin.evicted, ["aaa_new"])
 }
