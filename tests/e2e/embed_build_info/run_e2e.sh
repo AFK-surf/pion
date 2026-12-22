@@ -375,12 +375,10 @@ if SAMPLE:
     #   check, lint, check --server   zero diagnostics on the workspace
     #   names, not calls     the builtin names used as ordinary names
     ACCEPT = [r for r in ACCEPT if r in ("ws native dev", "ws native release", "ws run", "ws test", "ws emit-ssa", "mu native", "ml native")]
+# Submit every independent table into one bounded pool to avoid per-table tail drains.
+POOL = cf.ThreadPoolExecutor(JOBS)
 count("accepted pipelines", len(ACCEPT), ACCEPT_ALL)
-with cf.ThreadPoolExecutor(JOBS) as ex:
-    for nm, e in zip(ACCEPT, ex.map(accept_row, ACCEPT)):
-        if e:
-            errors.append("accept [%s]: %s" % (nm, e))
-print("embed_build_info accepted: %d pipeline rows x 4 builtins%s" % (len(ACCEPT), "" if have_node else " (Wasm32 rows skipped: node not found)"))
+ACCEPT_FUTS = [(nm, POOL.submit(accept_row, nm)) for nm in ACCEPT]
 
 # ---- 2. refused: every other position x the four builtins ---------------------------
 BUILTINS = [
@@ -442,11 +440,8 @@ def refused_row(bn):
     if rc == 0 or diags(o) != want:
         res.append("%s: dependent build rc %d gave %r" % (bn, rc, diags(o)))
     return res
-with cf.ThreadPoolExecutor(JOBS) as ex:
-    for r in ex.map(refused_row, [] if SAMPLE else [b[0] for b in BUILTINS]):
-        errors.extend(r)
-count("refused positions", 0 if SAMPLE else len(BUILTINS), len(BUILTINS))
-print("embed_build_info refused: 9 positions x %d builtins" % (0 if SAMPLE else len(BUILTINS)))
+REFUSED_NAMES = [] if SAMPLE else [b[0] for b in BUILTINS]
+REFUSED_FUTS = [POOL.submit(refused_row, bn) for bn in REFUSED_NAMES]
 
 # ---- 2b. refused defaults: no builtin call can sit in a default that never runs -----
 # A trait method parameter takes no default (`E_TRAIT_METHOD_SIGNATURE` at the
@@ -482,11 +477,7 @@ def refused_default_row(bn):
         if embs:
             res.append("%s [%s]: request records %r" % (bn, cell, embs))
     return res
-with cf.ThreadPoolExecutor(JOBS) as ex:
-    for r in ex.map(refused_default_row, [] if SAMPLE else [b[0] for b in BUILTINS]):
-        errors.extend(r)
-count("refused defaults", 0 if SAMPLE else len(BUILTINS), len(BUILTINS))
-print("embed_build_info refused defaults: %d cells x %d builtins x {check, build}" % (len(refused_default_cells("x", "String")), 0 if SAMPLE else len(BUILTINS)))
+REFUSED_DEFAULT_FUTS = [POOL.submit(refused_default_row, bn) for bn in REFUSED_NAMES]
 # A builtin's `let` must be declared with exactly the builtin's type: every
 # other type the `let` could take (the implicit `dyn Trait` boxing, an
 # `Option` around it, a view, an `#into` target, a neighbouring type) is
@@ -523,12 +514,7 @@ def typed_row(bn):
     if len(unk) != 1:
         return "%s: unknown declared type gave %d diagnostics: %s" % (bn, len(unk), o[:400])
     return "" if got == sorted(want) else "%s: got %r, want %r" % (bn, got, sorted(want))
-with cf.ThreadPoolExecutor(JOBS) as ex:
-    for e in ex.map(typed_row, [] if SAMPLE else [b[0] for b in BUILTINS]):
-        if e:
-            errors.append("typed let " + e)
-count("refused types", 0 if SAMPLE else len(BUILTINS), len(BUILTINS))
-print("embed_build_info refused types: 5 declared types (4 for an `Option` builtin) + an unknown one x %d builtins" % (0 if SAMPLE else len(BUILTINS)))
+TYPED_FUTS = [POOL.submit(typed_row, bn) for bn in REFUSED_NAMES]
 
 # ---- 3. consumers x bad inputs --------------------------------------------------------
 # Each bad input sits on line 3 of the file it is in, the builtin at column 18
@@ -646,12 +632,7 @@ total = len(CASES)
 if SAMPLE:
     kinds = list(BAD)
     CASES = [(c, kinds[i % len(kinds)]) for i, c in enumerate(CONSUMERS)]
-with cf.ThreadPoolExecutor(JOBS) as ex:
-    for e in ex.map(lambda a: consumer_row(*a), CASES):
-        if e:
-            errors.append("consumer " + e)
-count("consumers x bad inputs", len(CASES), total)
-print("embed_build_info consumers x bad inputs: %d of %d rows" % (len(CASES), total))
+CONSUMER_FUTS = [POOL.submit(lambda a: consumer_row(*a), c) for c in CASES]
 
 # ---- 3a. a program without builtins: the type checker's diagnostics as they were --------
 # Expected list produced by `main`'s compiler (before compile-time builtins)
@@ -676,11 +657,7 @@ NOB_CELLS = ["check", "check wasm32", "build", "build wasm32"]
 count("without builtins", 0 if SAMPLE else len(NOB_CELLS), len(NOB_CELLS))
 if SAMPLE:
     NOB_CELLS = []
-with cf.ThreadPoolExecutor(JOBS) as ex:
-    for e in ex.map(nob_row, NOB_CELLS):
-        if e:
-            errors.append("no builtins " + e)
-print("embed_build_info a program without builtins reports as before: %s" % (", ".join(NOB_CELLS) or "none run"))
+NOB_FUTS = [POOL.submit(nob_row, c) for c in NOB_CELLS]
 
 # ---- 3b. warm and parallel: the same diagnostics -----------------------------------------
 # Two independent members embed a file each; both files go missing. Every
@@ -739,21 +716,7 @@ TWIN_BOTH = [("E_EMBED_NOT_FOUND", "m1", 1, 18), ("E_EMBED_NOT_FOUND", "m2", 1, 
 TWIN_WANT = {"check": TWIN_BOTH, "lint": TWIN_BOTH, "check --server": TWIN_BOTH,
              "build": TWIN_BOTH[:1], "test": TWIN_BOTH[:1], "bench": TWIN_BOTH[:1]}
 TROWS = [(c, w, j) for c in TWIN for w in (False, True) for j in ((1, 2) if TWIN[c] else (1,))]
-with cf.ThreadPoolExecutor(JOBS) as ex:
-    got = dict(zip(TROWS, ex.map(lambda a: twin_row(*a), TROWS)))
-for c in TWIN:
-    seen = {}
-    for (cc, w, j), (g, e) in got.items():
-        if cc != c:
-            continue
-        if e:
-            errors.append("warm/parallel %s (%s, --jobs %d): %s" % (c, "warm" if w else "cold", j, e))
-        seen[(w, j)] = g
-    # Every mode reports exactly these, at the call.
-    want = TWIN_WANT[c]
-    if any(v != want for v in seen.values()):
-        errors.append("warm/parallel %s: %r, want %r in every mode" % (c, seen, want))
-print("embed_build_info warm and parallel: %d rows" % len(TROWS))
+TWIN_FUTS = {a: POOL.submit(lambda args: twin_row(*args), a) for a in TROWS}
 
 # ---- 11. a) cache order -------------------------------------------------------------
 LIB = 'let WORD : String = include_str("dep.txt")\nlet VER : String = pkg_version()\n\npub fn word() -> String {\n  WORD\n}\n\npub fn ver() -> String {\n  VER\n}\n'
@@ -848,121 +811,193 @@ if SAMPLE:
         ("test", "missing"): ["bench", "build"],
         ("bench", "deleted"): ["lint", "build"],
     }
-with cf.ThreadPoolExecutor(JOBS) as ex:
-    need = sorted({(b, st) for (a, st), bs in PLAN.items() for b in bs})
-    base = {k: ex.submit(fresh, *k) for k in need}
-    pairs = {k: ex.submit(after, k[0], k[1], bs) for k, bs in PLAN.items()}
-    base = {k: v.result() for k, v in base.items()}
-    for (a, st), fut in pairs.items():
-        for b, got in fut.result().items():
-            if got != base[(b, st)]:
-                errors.append("cache order %s: %s then %s gave %r, %s alone %r" % (st, a, b, got, b, base[(b, st)]))
-for b in CMDS:
-    for st in ("missing", "deleted"):
-        if (b, st) not in base:
-            continue
-        failed, codes, _ = base[(b, st)]
-        if b == "check --server":
-            failed = codes != []
-        if not failed or (b != "check --server" and "E_EMBED_NOT_FOUND" not in codes):
-            errors.append("%s with the embedded file %s: %r" % (b, st, base[(b, st)]))
-    if (b, "changed") in base and base[(b, "changed")][0]:
-        errors.append("%s after the change failed: %r" % (b, base[(b, "changed")]))
-if ("build", "changed") in base and base[("build", "changed")][2] != "RUN[0]two 3.0.0\n":
-    errors.append("build after the change printed %r" % (base[("build", "changed")][2],))
-count("cache order", sum(len(v) for v in PLAN.values()), len(CMDS) ** 2 * len(STATES))
-print("embed_build_info cache-order matrix: %d of %d (A, B, state) rows" % (sum(len(v) for v in PLAN.values()), len(CMDS) ** 2 * len(STATES)))
+CACHE_NEED = sorted({(b, st) for (a, st), bs in PLAN.items() for b in bs})
+CACHE_BASE_FUTS = {k: POOL.submit(fresh, *k) for k in CACHE_NEED}
+CACHE_PAIR_FUTS = {k: POOL.submit(after, k[0], k[1], bs) for k, bs in PLAN.items()}
 
 # ---- 11. b) two processes, one cold cache ---------------------------------------------
-d = os.path.join(root, "conc")
-fixture(d, "changed")
-to_b_state(d, "changed")
-cas = os.path.join(d, "cas")
-env = dict(os.environ, PION_CACHE_DIR=cas)
-procs = []
-for i in range(2):
-    procs.append(subprocess.Popen([pionc, "build", "-o", os.path.join(d, "c%d%s" % (i, EXE)), os.path.join(d, "xa")], env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8", errors="replace"))
-procs.append(subprocess.Popen([pionc, "check", os.path.join(d, "xa")], env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8", errors="replace"))
-for p in procs:
-    out = p.communicate(timeout=300)[0]
-    if p.returncode != 0:
-        errors.append("concurrent build/check failed: %s" % out)
-for i in range(2):
-    rr, so = exe_out(os.path.join(d, "c%d%s" % (i, EXE)))
-    if so != "two 3.0.0\n":
-        errors.append("concurrent build %d printed %r" % (i, so))
-diag = os.path.join(d, "diag.json")
-rc, out = run(["build", "--diag-compile=" + diag, "-o", os.path.join(d, "c2" + EXE), os.path.join(d, "xa")], cas)
-c = json.load(open(diag))["cas"]
-if rc != 0 or c["miss"] != 0:
-    errors.append("after two concurrent builds: rc %d, hit/miss %d/%d" % (rc, c["hit"], c["miss"]))
-print("embed_build_info concurrent processes ok")
+def run_conc():
+    d = os.path.join(root, "conc")
+    fixture(d, "changed")
+    to_b_state(d, "changed")
+    cas = os.path.join(d, "cas")
+    env = dict(os.environ, PION_CACHE_DIR=cas)
+    errs = []
+    procs = []
+    for i in range(2):
+        procs.append(subprocess.Popen([pionc, "build", "-o", os.path.join(d, "c%d%s" % (i, EXE)), os.path.join(d, "xa")], env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8", errors="replace"))
+    procs.append(subprocess.Popen([pionc, "check", os.path.join(d, "xa")], env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8", errors="replace"))
+    for p in procs:
+        out = p.communicate(timeout=300)[0]
+        if p.returncode != 0:
+            errs.append("concurrent build/check failed: %s" % out)
+    for i in range(2):
+        rr, so = exe_out(os.path.join(d, "c%d%s" % (i, EXE)))
+        if so != "two 3.0.0\n":
+            errs.append("concurrent build %d printed %r" % (i, so))
+    diag = os.path.join(d, "diag.json")
+    rc, out = run(["build", "--diag-compile=" + diag, "-o", os.path.join(d, "c2" + EXE), os.path.join(d, "xa")], cas)
+    c = json.load(open(diag))["cas"]
+    if rc != 0 or c["miss"] != 0:
+        errs.append("after two concurrent builds: rc %d, hit/miss %d/%d" % (rc, c["hit"], c["miss"]))
+    return errs
+CONC_FUT = POOL.submit(run_conc)
 
 # ---- 11. d) same content in two packages ------------------------------------------------
-d = os.path.join(root, "dup")
-blob = bytes(range(256)) * 32
+DUP_DIR = os.path.join(root, "dup")
+DUP_BLOB = bytes(range(256)) * 32
 for pkg in ("dl", "da"):
-    writeb(os.path.join(d, pkg, "src", "sample"), blob)
-write(os.path.join(d, "dl", "pion.toml"), toml("dl", "0.1.0"))
-write(os.path.join(d, "dl", "src", "lib.pion"), 'let S : ImmBytes = include_bytes("sample")\n\npub fn count() -> Int {\n  S.length()\n}\n')
-write(os.path.join(d, "da", "pion.toml"), toml("da", "0.1.0", 'dl = { path = "../dl" }\n'))
-write(os.path.join(d, "da", "src", "main.pion"), 'import "dl"\n\nlet S : ImmBytes = include_bytes("sample")\n\npub fn main(world : World) -> Int {\n  io_println(world, (dl::count() + S[300].to_int()).to_string())\n  0\n}\n\nbench "count" {\n  if dl::count() != S.length() {\n    panic("bench")\n  }\n}\n')
-write(os.path.join(d, "da", "src", "main_test.pion"), 'test "same" {\n  debug_assert(dl::count() == S.length(), "eq")\n}\n')
-app = os.path.join(d, "da")
-cas = os.path.join(d, "cas")
-want = str(len(blob) + 44)
+    writeb(os.path.join(DUP_DIR, pkg, "src", "sample"), DUP_BLOB)
+write(os.path.join(DUP_DIR, "dl", "pion.toml"), toml("dl", "0.1.0"))
+write(os.path.join(DUP_DIR, "dl", "src", "lib.pion"), 'let S : ImmBytes = include_bytes("sample")\n\npub fn count() -> Int {\n  S.length()\n}\n')
+write(os.path.join(DUP_DIR, "da", "pion.toml"), toml("da", "0.1.0", 'dl = { path = "../dl" }\n'))
+write(os.path.join(DUP_DIR, "da", "src", "main.pion"), 'import "dl"\n\nlet S : ImmBytes = include_bytes("sample")\n\npub fn main(world : World) -> Int {\n  io_println(world, (dl::count() + S[300].to_int()).to_string())\n  0\n}\n\nbench "count" {\n  if dl::count() != S.length() {\n    panic("bench")\n  }\n}\n')
+write(os.path.join(DUP_DIR, "da", "src", "main_test.pion"), 'test "same" {\n  debug_assert(dl::count() == S.length(), "eq")\n}\n')
+DUP_APP = os.path.join(DUP_DIR, "da")
+DUP_WANT = str(len(DUP_BLOB) + 44)
 targets = [[]] + ([["--target", "wasm32"]] if have_node else [])
-for t in targets:
+def run_dup(t):
+    errs = []
     tn = "wasm32" if t else "native"
-    out_bin = os.path.join(d, "da_" + tn + (".wasm" if t else EXE))
-    rc, out = run(["build"] + t + ["-o", out_bin, app], cas)
+    cas = os.path.join(DUP_DIR, "cas_" + tn)
+    out_bin = os.path.join(DUP_DIR, "da_" + tn + (".wasm" if t else EXE))
+    rc, out = run(["build"] + t + ["-o", out_bin, DUP_APP], cas)
     if rc != 0:
-        errors.append("dup %s build: %s" % (tn, out))
+        errs.append("dup %s build: %s" % (tn, out))
     else:
         rr, so = exe_out(out_bin)
-        if so.strip() != want:
-            errors.append("dup %s build printed %r" % (tn, so))
-    rc, out = run(["run"] + t + [app], cas)
-    if rc != 0 or out.replace("\r", "").strip().splitlines()[-1:] != [want]:
-        errors.append("dup %s run: %s" % (tn, out))
-    rc, out = run(["test"] + t + [app], cas)
+        if so.strip() != DUP_WANT:
+            errs.append("dup %s build printed %r" % (tn, so))
+    rc, out = run(["run"] + t + [DUP_APP], cas)
+    if rc != 0 or out.replace("\r", "").strip().splitlines()[-1:] != [DUP_WANT]:
+        errs.append("dup %s run: %s" % (tn, out))
+    rc, out = run(["test"] + t + [DUP_APP], cas)
     if rc != 0:
-        errors.append("dup %s test: %s" % (tn, out))
-    rc, out = run(["bench", "--iters", "1", "--samples", "1"] + t + [app], cas)
+        errs.append("dup %s test: %s" % (tn, out))
+    rc, out = run(["bench", "--iters", "1", "--samples", "1"] + t + [DUP_APP], cas)
     if rc != 0:
-        errors.append("dup %s bench: %s" % (tn, out))
-print("embed_build_info same content in two packages: %s" % ", ".join("wasm32" if t else "native" for t in targets))
+        errs.append("dup %s bench: %s" % (tn, out))
+    return errs
+DUP_FUTS = [POOL.submit(run_dup, t) for t in targets]
 
 # ---- 11. e) whose version: an executable and its library ---------------------------------
 # `pkg_version()` reads the version of the package that writes the call: an
 # executable (`relman` 2.0.0) reads its own and hands it to its library
 # (`relcore` 1.0.0), whose own `pkg_version()` stays 1.0.0. Bumping only the
 # executable's version rebuilds the executable and leaves the library a hit.
-d = os.path.join(root, "relver")
-write(os.path.join(d, "relcore", "pion.toml"), toml("relcore", "1.0.0"))
-write(os.path.join(d, "relcore", "src", "lib.pion"), 'let V : String = pkg_version()\n\npub fn version_line(version : String) -> String {\n  "relman " + version\n}\n\npub fn core_version() -> String {\n  V\n}\n')
-write(os.path.join(d, "relman", "src", "main.pion"), 'import "relcore"\n\nlet VERSION : String = pkg_version()\n\npub fn main(world : World) -> Int {\n  let argv = world_args(world)\n  if argv.length() == 2 && argv[1] == "--version" {\n    io_println(world, relcore::version_line(VERSION))\n    io_println(world, "core " + relcore::core_version())\n    return 0\n  }\n  2\n}\n')
-for t in targets:
+RELVER_DIR = os.path.join(root, "relver")
+def run_relver(t):
+    errs = []
     tn = "wasm32" if t else "native"
-    cas = os.path.join(d, "cas_" + tn)
+    d = os.path.join(RELVER_DIR, tn)
+    write(os.path.join(d, "relcore", "pion.toml"), toml("relcore", "1.0.0"))
+    write(os.path.join(d, "relcore", "src", "lib.pion"), 'let V : String = pkg_version()\n\npub fn version_line(version : String) -> String {\n  "relman " + version\n}\n\npub fn core_version() -> String {\n  V\n}\n')
+    write(os.path.join(d, "relman", "src", "main.pion"), 'import "relcore"\n\nlet VERSION : String = pkg_version()\n\npub fn main(world : World) -> Int {\n  let argv = world_args(world)\n  if argv.length() == 2 && argv[1] == "--version" {\n    io_println(world, relcore::version_line(VERSION))\n    io_println(world, "core " + relcore::core_version())\n    return 0\n  }\n  2\n}\n')
+    cas = os.path.join(d, "cas")
     for step, ver in enumerate(("2.0.0", "2.0.1")):
         write(os.path.join(d, "relman", "pion.toml"), toml("relman", ver, 'relcore = { path = "../relcore" }\n'))
         out_bin = os.path.join(d, "relman_%s_%d%s" % (tn, step, ".wasm" if t else EXE))
         dg = os.path.join(d, "diag_%s_%d.json" % (tn, step))
         rc, out = run(["build"] + t + ["--diag-compile=" + dg, "-o", out_bin, os.path.join(d, "relman")], cas)
         if rc != 0:
-            errors.append("relman %s %s build: %s" % (tn, ver, out[:600]))
+            errs.append("relman %s %s build: %s" % (tn, ver, out[:600]))
             break
         cmd = (["node", wasm_rt, out_bin] if t else [out_bin]) + ["--version"]
         r = subprocess.run(cmd, capture_output=True, encoding="utf-8", errors="replace", timeout=120)
         got = r.stdout.replace("\r", "")
         if r.returncode != 0 or got != "relman %s\ncore 1.0.0\n" % ver:
-            errors.append("relman %s %s --version printed %r (rc %d)" % (tn, ver, got, r.returncode))
+            errs.append("relman %s %s --version printed %r (rc %d)" % (tn, ver, got, r.returncode))
         c = unit_diag(dg)
         want_cas = (0, 2) if step == 0 else (1, 1)
         if (c.get("hit"), c.get("miss")) != want_cas:
-            errors.append("relman %s %s: cache hit/miss %r, want %r (only relman rebuilds)" % (tn, ver, c, want_cas))
-print("embed_build_info whose version (executable 2.0.0 -> 2.0.1, library 1.0.0): %s" % ", ".join("wasm32" if t else "native" for t in targets))
+            errs.append("relman %s %s: cache hit/miss %r, want %r (only relman rebuilds)" % (tn, ver, c, want_cas))
+    return errs
+RELVER_FUTS = [POOL.submit(run_relver, t) for t in targets]
+
+try:
+    for nm, fut in ACCEPT_FUTS:
+        e = fut.result()
+        if e:
+            errors.append("accept [%s]: %s" % (nm, e))
+    print("embed_build_info accepted: %d pipeline rows x 4 builtins%s" % (len(ACCEPT), "" if have_node else " (Wasm32 rows skipped: node not found)"))
+
+    for fut in REFUSED_FUTS:
+        errors.extend(fut.result())
+    count("refused positions", 0 if SAMPLE else len(BUILTINS), len(BUILTINS))
+    print("embed_build_info refused: 9 positions x %d builtins" % (0 if SAMPLE else len(BUILTINS)))
+
+    for fut in REFUSED_DEFAULT_FUTS:
+        errors.extend(fut.result())
+    count("refused defaults", 0 if SAMPLE else len(BUILTINS), len(BUILTINS))
+    print("embed_build_info refused defaults: %d cells x %d builtins x {check, build}" % (len(refused_default_cells("x", "String")), 0 if SAMPLE else len(BUILTINS)))
+
+    for fut in TYPED_FUTS:
+        e = fut.result()
+        if e:
+            errors.append("typed let " + e)
+    count("refused types", 0 if SAMPLE else len(BUILTINS), len(BUILTINS))
+    print("embed_build_info refused types: 5 declared types (4 for an `Option` builtin) + an unknown one x %d builtins" % (0 if SAMPLE else len(BUILTINS)))
+
+    for fut in CONSUMER_FUTS:
+        e = fut.result()
+        if e:
+            errors.append("consumer " + e)
+    count("consumers x bad inputs", len(CASES), total)
+    print("embed_build_info consumers x bad inputs: %d of %d rows" % (len(CASES), total))
+
+    for fut in NOB_FUTS:
+        e = fut.result()
+        if e:
+            errors.append("no builtins " + e)
+    print("embed_build_info a program without builtins reports as before: %s" % (", ".join(NOB_CELLS) or "none run"))
+
+    got = {k: v.result() for k, v in TWIN_FUTS.items()}
+    for c in TWIN:
+        seen = {}
+        for (cc, w, j), (g, e) in got.items():
+            if cc != c:
+                continue
+            if e:
+                errors.append("warm/parallel %s (%s, --jobs %d): %s" % (c, "warm" if w else "cold", j, e))
+            seen[(w, j)] = g
+        want = TWIN_WANT[c]
+        if any(v != want for v in seen.values()):
+            errors.append("warm/parallel %s: %r, want %r in every mode" % (c, seen, want))
+    print("embed_build_info warm and parallel: %d rows" % len(TROWS))
+
+    base = {k: v.result() for k, v in CACHE_BASE_FUTS.items()}
+    for (a, st), fut in CACHE_PAIR_FUTS.items():
+        for b, got_row in fut.result().items():
+            if got_row != base[(b, st)]:
+                errors.append("cache order %s: %s then %s gave %r, %s alone %r" % (st, a, b, got_row, b, base[(b, st)]))
+    for b in CMDS:
+        for st in ("missing", "deleted"):
+            if (b, st) not in base:
+                continue
+            failed, codes, _ = base[(b, st)]
+            if b == "check --server":
+                failed = codes != []
+            if not failed or (b != "check --server" and "E_EMBED_NOT_FOUND" not in codes):
+                errors.append("%s with the embedded file %s: %r" % (b, st, base[(b, st)]))
+        if (b, "changed") in base and base[(b, "changed")][0]:
+            errors.append("%s after the change failed: %r" % (b, base[(b, "changed")]))
+    if ("build", "changed") in base and base[("build", "changed")][2] != "RUN[0]two 3.0.0\n":
+        errors.append("build after the change printed %r" % (base[("build", "changed")][2],))
+    count("cache order", sum(len(v) for v in PLAN.values()), len(CMDS) ** 2 * len(STATES))
+    print("embed_build_info cache-order matrix: %d of %d (A, B, state) rows" % (sum(len(v) for v in PLAN.values()), len(CMDS) ** 2 * len(STATES)))
+
+    errors.extend(CONC_FUT.result())
+    print("embed_build_info concurrent processes ok")
+
+    for fut in DUP_FUTS:
+        errors.extend(fut.result())
+    print("embed_build_info same content in two packages: %s" % ", ".join("wasm32" if t else "native" for t in targets))
+
+    for fut in RELVER_FUTS:
+        errors.extend(fut.result())
+    print("embed_build_info whose version (executable 2.0.0 -> 2.0.1, library 1.0.0): %s" % ", ".join("wasm32" if t else "native" for t in targets))
+finally:
+    POOL.shutdown(wait=True)
 
 if SAMPLE:
     for k, (a, b) in sorted(rows.items()):

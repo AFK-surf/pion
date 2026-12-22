@@ -1341,6 +1341,8 @@ grep -q '^\[cas\] testmeta=bigtest MISS' "$QC/i2.trace" || fail "(21i) kept test
 grep -q '"passed":1' "$QC/i2.out" && grep -q '"failed":0' "$QC/i2.out" || fail "(21i) expected chunk_gamma to run: $(cat "$QC/i2.out")"
 mv "$QC/big_test.pion.orig" "$QC/pkg/src/big_test.pion"
 
+# 21j, 21f, 21g, and 21h use disjoint CAS directories and read $QC/pkg without mutating it.
+(
 # 21j: Single-.o test package + .reach sidecars: pack-ci --drop-ssa --drop-testbin
 # drops linked test executables (and uctmp_* / transient leftovers) while keeping
 # testbin/<okey>.o, testbin/<okey>.reach, ssa/<key>.reach, and testmeta/.
@@ -1394,7 +1396,10 @@ printf 'test "small_beta" {\n  debug_assert(add1(1) == 2, "beta")\n}\n' >> "$SM/
 PION_CAS_TRACE=1 PION_CACHE_DIR="$SMCAS" "$PIONC" test --jobs 4 --json --filter "small_beta" "$SM" > "$QC/j2.out" 2> "$QC/j2.trace" || fail "(21j) neg ctrl failed: $(cat "$QC/j2.out" "$QC/j2.trace")"
 grep -q '^\[cas\] testmeta=smalltest MISS' "$QC/j2.trace" || fail "(21j) neg ctrl must MISS testmeta: $(cat "$QC/j2.trace")"
 grep -q '"passed":1' "$QC/j2.out" && grep -q '"failed":0' "$QC/j2.out" || fail "(21j) expected small_beta to pass: $(cat "$QC/j2.out")"
+) > "$QC/sub_j.log" 2>&1 &
+_P21J=$!
 
+(
 # 21f: Bad pins path (pins is a regular file) -> succeeds and writes 0 files to shared obj/testbin/testmeta
 QCAS_BAD="$QC/cas_badpins"
 mkdir -p "$QCAS_BAD/obj" "$QCAS_BAD/testbin" "$QCAS_BAD/testmeta"
@@ -1407,17 +1412,38 @@ for sub in ("obj", "testbin", "testmeta"):
     entries = os.listdir(os.path.join(cas, sub))
     assert len(entries) == 0, f"bad-pins path wrote to shared {sub}/: {entries}"
 PY
+) > "$QC/sub_f.log" 2>&1 &
+_P21F=$!
 
+(
 # 21g: Large `pionc bench` compiles via private chunked path and passes
 PION_CAS_TRACE=1 PION_CACHE_DIR="$QCAS" "$PIONC" bench --iters 1 --samples 1 --json "$QC/pkg" > "$QC/g.json" 2> "$QC/g.err" || fail "(21g) large chunked bench failed: $(cat "$QC/g.err")"
 grep -q '"chunk_bench"' "$QC/g.json" || fail "(21g) missing chunk_bench in bench output: $(cat "$QC/g.json")"
 grep -Eq '^\[cas\] bench=bigtest chunks=([2-9]|[1-9][0-9]+) private([[:space:]]|$)' "$QC/g.err" || fail "(21g) bench did not compile private chunks: $(cat "$QC/g.err")"
+) > "$QC/sub_g.log" 2>&1 &
+_P21G=$!
 
+(
 # 21h: Cold assembler path (PION_NO_DIRECT_OBJ=1) chunks the test object too
 QCAS_ASM="$QC/cas_asm"
 PION_NO_DIRECT_OBJ=1 PION_CAS_TRACE=1 PION_CACHE_DIR="$QCAS_ASM" "$PIONC" test --jobs 4 --filter "chunk_alpha" "$QC/pkg" > "$QC/h.out" 2> "$QC/h.trace" || fail "(21h) cold asm chunked test failed: $(cat "$QC/h.trace")"
 grep -Eq '^\[cas\] test=bigtest chunks=([2-9]|[1-9][0-9]+) hit=0 ' "$QC/h.trace" || fail "(21h) expected cold asm chunk trace: $(cat "$QC/h.trace")"
 ls "$QCAS_ASM"/obj/*.objs > /dev/null 2>&1 || fail "(21h) asm path wrote no objs-v2 manifest"
+) > "$QC/sub_h.log" 2>&1 &
+_P21H=$!
+
+_sub_fail=0
+for _pair in "21j:$_P21J:$QC/sub_j.log" "21f:$_P21F:$QC/sub_f.log" "21g:$_P21G:$QC/sub_g.log" "21h:$_P21H:$QC/sub_h.log"; do
+  _lbl="${_pair%%:*}"
+  _rest="${_pair#*:}"
+  _pid="${_rest%%:*}"
+  _log="${_rest#*:}"
+  if ! wait "$_pid"; then
+    cat "$_log" >&2
+    _sub_fail=1
+  fi
+done
+[ "$_sub_fail" -eq 0 ] || fail "(21) parallel chunk sub-checks failed"
 echo "(21) large test/bench QBE chunking + objs-v2 reuse + self-heal + --jobs 1<->4 parity + bad-pins isolation + testmeta kept by pack-ci --drop-testbin -> OK"
 
 }
