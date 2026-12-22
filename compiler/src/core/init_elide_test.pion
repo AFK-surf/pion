@@ -251,3 +251,105 @@ test "release imports static tables by symbol and keeps dynamic loads owned" {
     }
   }
 }
+
+///|
+test "stub: only checked, unreachable private names leave the codegen key" {
+  let src =
+    #|pub fn api(x : Int) -> Int { x + 1 }
+    #|fn log_it(w : World) -> Unit { io_println(w, "hit") }
+    #|let hidden : Int = 42
+    #|#thread_local
+    #|let local_value : Int = 3
+  let cr = ie_check("dep", "dep.pion", src, [])
+  let stub = emit_pion_stub_ex_tc(cr.pkg, cr.tc, "", "")
+  let code = stub_codegen_text(stub)
+  assert_true(stub.contains(STUB_DIAG_MARK) && stub.contains("fn log_it()"), stub)
+  assert_true(!code.contains("log_it") && !code.contains("hidden") && !code.contains("local_value"), code)
+  assert_true(code.contains("fn api") && code.contains(NO_RUNTIME_INIT_MARK), code)
+  assert_true(!emit_pion_stub(cr.pkg).contains(STUB_DIAG_MARK), "unchecked stub")
+  let parsed = ie_check("dep", "dep.pionstub", stub, [])
+  assert_true(parsed.tc.fns.contains("log_it") && parsed.tc.consts.contains("hidden"), stub)
+  let generic =
+    #|pub fn id[T](x : T) -> T { x }
+    #|fn a() -> Int { 1 }
+    #|fn b() -> Int { 2 }
+    #|fn c() -> Int { 3 }
+    #|fn d() -> Int { 4 }
+  let g = ie_check("dep", "dep.pion", generic, [])
+  let full = emit_pion_stub_ex_tc(g.pkg, g.tc, "", "")
+  assert_true(full.contains("fn a(") && !full.contains(STUB_DIAG_MARK), full)
+}
+
+///|
+test "stub: invalid diagnostic boundaries and declarations keep the entire stub" {
+  let tail = "fn helper() -> Unit { panic() }\n"
+  let mark = STUB_DIAG_MARK + tail.length().to_string() + "\n"
+  let section = STUB_DIAG_START + tail
+  assert_eq(stub_codegen_text(mark + section), "")
+  assert_eq(stub_codegen_text(mark + tail + section), tail)
+  assert_eq(stub_codegen_text(tail + mark + section), tail + mark + section)
+  let pure = PURE_MARK + "helper|P\n"
+  for bad in [
+    mark + mark + section,
+    mark + tail,
+    mark + section + " ",
+    STUB_DIAG_MARK + "0\n" + section,
+    STUB_DIAG_MARK + "9999999999999999999999999999999\n" + section,
+    STUB_DIAG_MARK + "01\n" + section,
+    mark + "x" + section,
+  ] {
+    assert_eq(stub_codegen_text(pure + bad), pure + bad)
+  }
+  for bad in [
+    "", "fn T::m() -> Unit { panic() }\n", "pub " + tail, "#thread_local\n" + tail,
+    "let 2 : Unit = panic()\n", "let x : Int = panic()\n", tail + "fn ",
+  ] {
+    let stub = STUB_DIAG_MARK + bad.length().to_string() + "\n" + STUB_DIAG_START + bad
+    assert_eq(stub_codegen_text(stub), stub)
+  }
+}
+
+///|
+test "stub: reserve re-exported enum constructors and preserve default helpers" {
+  let owner = ie_check("owner", "owner.pion", "pub enum Choice { Pick(Int) }", [])
+  let src =
+    #|import "owner" as o
+    #|pub use o::Choice as Item
+    #|fn Pick(x : Int) -> Int { x }
+    #|fn seed() -> Int { 3 }
+    #|pub fn api(x~ : Int = seed()) -> Int { x }
+  let dep = ie_check("dep", "dep.pion", src, [imported_pkg_new("owner", owner.tc)])
+  let code = stub_codegen_text(emit_pion_stub_ex_tc(dep.pkg, dep.tc, "", ""))
+  assert_true(code.contains("fn Pick(") && code.contains("fn seed("), code)
+  let sig = emit_pionsig_tc(dep.pkg, dep.tc)
+  assert_true(sig.contains(SHADOW_MARK + "fn:Pick\n") && !sig.contains(SHADOW_MARK + "fn:seed"), sig)
+  assert_true(parse_pionsig(sig) is Ok(_), sig)
+}
+
+///|
+test "stub: distinguish private functions, externs and bindings in lookup keys" {
+  let src =
+    #|pub fn foo(x : Int) -> Int { x }
+    #|pub extern "C" fn bar(x : Int) -> Int
+    #|pub let cb : (Int) -> Int = fn(x : Int) -> Int { x + 1 }
+    #|pub enum Choice { Pick(Int) }
+  let base = ie_check("dep", "dep.pion", src, [])
+  let base_sig = emit_pionsig_tc(base.pkg, base.tc)
+  let edits = [
+    ("let foo : Int = 1", "let:foo", "let foo : Unit"),
+    ("let bar : Int = 1", "let:bar", "let bar : Unit"),
+    ("fn cb(x : Int) -> Int { x }", "fn:cb", "fn cb()"),
+    ("extern \"C\" fn cb(x : Int) -> Int", "extern:cb", "extern \"C\" fn cb("),
+    ("extern \"C\" fn Pick(x : Int) -> Int", "extern:Pick", "extern \"C\" fn Pick("),
+    ("fn Pick(x : Int) -> Int { x }", "fn:Pick", "fn Pick()"),
+    ("let Pick : Int = 1", "let:Pick", "let Pick : Unit"),
+  ]
+  for edit in edits {
+    let (decl, key, fragment) = edit
+    let dep = ie_check("dep", "dep.pion", src + "\n" + decl, [])
+    let sig = emit_pionsig_tc(dep.pkg, dep.tc)
+    assert_eq(sig, base_sig + SHADOW_MARK + key + "\n")
+    let code = stub_codegen_text(emit_pion_stub_ex_tc(dep.pkg, dep.tc, "", ""))
+    assert_true(code.contains(fragment), code)
+  }
+}
