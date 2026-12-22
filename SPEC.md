@@ -1761,8 +1761,8 @@ A runtime built as one object (`pionc`'s MSVC runtime object) compiles them into
 
 **Bytes (`PionBytes`: `{ int64_t len; int64_t cap; uint8_t *data; }` — mutable `!Send` heap byte buffer):**
 - Storage (native C runtime): a `Bytes` the runtime allocates with at most `464` bytes (`512 - sizeof(PionHeader) - sizeof(PionBytes)`, the 512 B slab class) holds them in the same allocation, right after the `PionBytes` (`data == (uint8_t *)(b + 1)`, `drop_fn = NULL`, one allocation and one free);
-  a longer one and one stolen from a uniquely owned `StringBuilder` (`pion_strbuf_take_bytes`;
-  a shared builder's bytes are copied like any new `Bytes`) point `data` at a separate buffer released by `drop_fn = pion_bytes_drop`, and one mapped by `fs_mmap_ro` on POSIX points it at the mapping, released by its own `drop_fn`.
+  a longer one and one taken by `pion_strbuf_take_bytes` from a uniquely owned `StringBuilder` with a separate buffer
+  (a shared or inline builder's bytes are copied like any new `Bytes`) point `data` at a separate buffer released by `drop_fn = pion_bytes_drop`, and one mapped by `fs_mmap_ro` on POSIX points it at the mapping, released by its own `drop_fn`.
   A new `Bytes` of length `0` has `data = NULL`;
   a `take_imm` receiver that is copied rather than stolen (an inline one included) keeps its `data` with `len = 0`.
 - `void*   pion_bytes_new(int64_t len);` (`Bytes::new(len) -> Bytes`)
@@ -1853,7 +1853,13 @@ A runtime built as one object (`pionc`'s MSVC runtime object) compiles them into
 - `void*   pion_bytes_to_str(void *b);` (`b.to_string() -> String`)
 
 **StringBuilder (`PionStrBuf`):**
-- `void* pion_strbuf_new(int64_t cap);` (`StringBuilder()` / `StringBuilder::new()` uses `cap = 32`; `StringBuilder::with_capacity(cap : Int) -> StringBuilder` passes `cap`, clamped to at least 32)
+- Storage (native C runtime): for a requested `cap <= 80`, the object and its buffer share one allocation in the 128 B slab class (`data == (char *)(sb + 1)`, `cap = 80`, `drop_fn = NULL`).
+  The inline capacity of `80` bytes (`128 - sizeof(PionHeader) - sizeof(PionStrBuf)`) includes the trailing NUL.
+  When the buffer outgrows that capacity, `pion_strbuf_grow` moves the contents to a separate heap buffer and sets `drop_fn = pion_strbuf_drop`.
+  Like `pion_arr_reserve`, it passes `old_bytes == 0` to `pion_slab_raw_realloc` to copy the inline data without freeing it.
+  For a requested `cap > 80`, the runtime allocates a separate buffer of `cap` bytes immediately and sets `drop_fn = pion_strbuf_drop`.
+  A separate buffer can also start at `sb + 1`, so the runtime distinguishes the two layouts by `drop_fn`.
+- `void* pion_strbuf_new(int64_t cap);` (`StringBuilder()` / `StringBuilder::new()` requests `cap = 32`, and `StringBuilder::with_capacity(cap : Int) -> StringBuilder` passes `cap` directly)
 - `void  pion_strbuf_push_str(void *sb, void *s);` (`StringBuilder::write_string(self, s : String) -> Unit`)
 - `void  pion_strbuf_push_slice(void *sb, void *s, int64_t start, int64_t end);` (`StringBuilder::write_substring(self, s : String, start : Int, end : Int) -> Unit`;
   clamps `start` and `end` to `[0, s.length()]` and is a no-op when `start >= end`)
@@ -1872,8 +1878,10 @@ A runtime built as one object (`pionc`'s MSVC runtime object) compiles them into
 - `void* pion_strbuf_to_bytes(void *sb);` (`StringBuilder::to_bytes(self) -> Bytes`; non-destructive copy directly into a fresh `Bytes` without an intermediate `String`)
 - `void* pion_strbuf_take_bytes(void *sb);` (`StringBuilder::take_bytes(self) -> Bytes` and `StringBuilder::take_imm_bytes(self) -> ImmBytes`;
   deterministically resets `self.length() == 0` on all builders — including shared, frozen, or module-level immortal builders — matching `reset()`, independent of RC or target.
-  On native when `sb` is uniquely owned (`rc == 1`, not `FROZEN`/`IMMORTAL`, `len > 0`), transfers `sb`'s backing buffer and `cap` in O(1) without copying (`sb.data = NULL`, `sb.len = 0`, `sb.cap = 0`, safe for all subsequent operations);
-  otherwise performs a single copy and clears `sb`)
+  The native runtime transfers the buffer and its capacity in O(1) without copying only when the builder is nonempty (`len > 0`), owns a separate buffer (`drop_fn != NULL`), and is uniquely owned (`owner_tid == cur_tid`, `cur_tid != 0`, `local_rc == 1`, `shared_rc == 0`, neither `FROZEN` nor `IMMORTAL`).
+  The transfer leaves `data = NULL`, `len = 0`, and `cap = 0`, safe for all subsequent operations.
+  Otherwise the native runtime copies the bytes and calls `pion_strbuf_reset(sb)`.
+  An inline builder (`drop_fn == NULL`) always keeps its buffer with `data == (char *)(sb + 1)`, `cap = 80`, and `len = 0`.)
 - `void* pion_bytes_to_imm(void *b);` (`Bytes::to_imm(self) -> ImmBytes` / `ImmBytes::from_bytes(b)`;
   O(1) `pion_rc_inc` zero-copy when `b->cap < 0` (`fs_mmap_ro`), single `pion_bytes_from_ptr` copy otherwise)
 - `void* pion_bytes_take_imm(void *b);` (`Bytes::take_imm(self) -> ImmBytes`;
