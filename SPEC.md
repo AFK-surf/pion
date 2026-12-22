@@ -2172,7 +2172,7 @@ Process `argv` and `env_get` are UTF-8 on Windows too (see `pion_world_init` / `
   `Ok(stdout)` if exit code == 0, else `Err("exit <code>: <stdout>")`)
 - `void*   pion_world_exec_capture_bytes(void *w, void *argv_arr, int32_t *exit_code_out);` (`proc_exec_capture_bytes(world, argv : Array[String]) -> Result[Bytes, String]`;
   silences child stderr to `/dev/null`, preserves raw stdout bytes including `\0`, `Ok(bytes)` if exit code == 0 else `Err("exit <code>")`)
-- `void*   pion_sha256_hex(void *s);` (pure SHA-256 hex digest for CAS cache keys!)
+- `void*   pion_sha256_hex(void *s);` (SHA-256 hex digest for CAS cache keys; uses `<CommonCrypto/CommonDigest.h>` on Apple platforms and pure C FIPS 180-4 elsewhere)
 
 **FFI raw pointers, C callbacks, C variadic calls & zero-copy helpers (no `World`; compiler builtins → direct/inline QBE IR):**
 - `extern "C" fn` link names: every `extern "C" fn` declaration (imported or exported, explicit `= "c_sym"` or defaulted to `name`) must use a non-empty unquoted QBE link symbol (`[A-Za-z._][A-Za-z0-9_.$]*`) as its link name (`E_PARSE` at declaration time otherwise).
@@ -3995,7 +3995,7 @@ A self-contained, offline quick reference for agents writing Pion, compiled into
   A link without a usable replacement reports `E_MACOS_MINOS_MISMATCH`.
   An explicit `PION_RT_LIB` above an explicit `MACOSX_DEPLOYMENT_TARGET` fails at link time, except for compiler bootstrap archives (`libpionrt_cli*`).
 - **Cross runtime archive**: a cross target — and every libc-variant target, even for the host's own architecture, which never links the host's `libpionrt.a` / `libpionrt_simd.a` or `PION_RT_LIB` — links a `libpionrt.a` built on demand from `pion_rt.c` and `pion_math.c` with the target's C driver and cached in CAS as `obj/pion_rt_<target>_<sha256>.a`. Its C flags come from one table shared with `scripts/build-runtime.sh` (`drv_rt_target_cflags`;
-  `sh scripts/build-runtime.sh --print-flags --target <t>` prints the script's side and `tests/e2e/cross_toolchain` diffs the two): the canonical flags of the target's `build-runtime.sh` case (`-Os -mbranch-protection=none -fno-stack-protector …` on Linux ARM64, `-O2 … -fno-ident` on Linux x86_64 / RISC-V and Windows x64, `-Os` on Windows ARM64 and macOS, where `-Xclang -fno-split-cold-code` is probed next;
+  `sh scripts/build-runtime.sh --print-flags --target <t>` prints the script's side and `tests/e2e/cross_toolchain` diffs the two): the canonical flags of the target's `build-runtime.sh` case (`-Os -mbranch-protection=none -fno-stack-protector -fomit-frame-pointer …` on Linux ARM64, `-O2 … -fno-ident` on Linux x86_64 / RISC-V and Windows x64, `-Os` on Windows ARM64 and macOS, where `-Xclang -fno-split-cold-code` is probed next;
   every ELF case ends with `-ffunction-sections -fdata-sections` and every COFF case with `-ffunction-sections` (a section per COFF datum costs a header and a long name each), one section per runtime function, so a program links only the runtime functions it reaches, while Mach-O dead-strips per symbol;
   the deployment-target flag is a target flag, not a runtime flag), then `-ffp-contract=off`, then each of the case's probe flags the driver accepts with `-Werror` (`-mtls-dialect=gnu2`,
   `-fcf-protection=none`, `-fno-addrsig`, …), then `PION_RT_EXTRA_CFLAGS` (whitespace-split, so custom allocator hooks such as `-DPION_RT_ALLOC_HEADER=…` reach cross runtimes too). iOS and Android keep `-std=c11 -O2 -ffp-contract=off -fPIC -fno-asynchronous-unwind-tables`.
