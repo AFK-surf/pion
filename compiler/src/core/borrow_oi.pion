@@ -550,6 +550,9 @@ fn borrow_oi_builtin_eff(
   out : Array[String],
   fresh_arrs : Option[Map[String, Bool]],
 ) -> Unit {
+  if b == "Pion.PhysicalEqual" {
+    return
+  }
   if borrow_oi_has_fn_arg(args) {
     borrow_oi_add(out, BORROW_OI_TOP)
     return
@@ -731,6 +734,158 @@ struct BorrowOiScanCtx {
   budget : Array[Int]
   fresh_arrs : Option[Map[String, Bool]]
   allow_xpkg : Bool
+  local_clos : Option[Map[String, LBlock]]
+}
+
+///|
+fn borrow_oi_clos_bad(name : String, out : Map[String, LBlock], bad : Map[String, Bool]) -> Unit {
+  if name.length() > 0 {
+    bad.set(name, true)
+    out.remove(name)
+  }
+}
+
+///|
+fn borrow_oi_collect_local_clos_expr(
+  e : LExpr,
+  out : Map[String, LBlock],
+  bad : Map[String, Bool],
+  truncated : Array[Bool],
+  bdepth : Int,
+  edepth : Int,
+) -> Unit {
+  if truncated[0] {
+    return
+  }
+  if edepth > 24 {
+    truncated[0] = true
+    return
+  }
+  match e {
+    LClosure(ps, _, _, cb, _, _) => {
+      for p in ps {
+        borrow_oi_clos_bad(p.0, out, bad)
+      }
+      borrow_oi_collect_local_clos_block(cb, out, bad, truncated, bdepth + 1)
+    }
+    LIte(c, t, el, _) => {
+      borrow_oi_collect_local_clos_expr(c, out, bad, truncated, bdepth, edepth + 1)
+      borrow_oi_collect_local_clos_expr(t, out, bad, truncated, bdepth, edepth + 1)
+      borrow_oi_collect_local_clos_expr(el, out, bad, truncated, bdepth, edepth + 1)
+    }
+    LStruct(_, es, _) | LCtor(_, _, es, _) | LTuple(es, _) | LArrayLit(es, _) | LPure(_, es, _) => {
+      for x in es {
+        borrow_oi_collect_local_clos_expr(x, out, bad, truncated, bdepth, edepth + 1)
+      }
+    }
+    LField(x, _, _, _) | LTupleGet(x, _, _) | LUn(_, x, _) =>
+      borrow_oi_collect_local_clos_expr(x, out, bad, truncated, bdepth, edepth + 1)
+    LBin(_, l, r, _) => {
+      borrow_oi_collect_local_clos_expr(l, out, bad, truncated, bdepth, edepth + 1)
+      borrow_oi_collect_local_clos_expr(r, out, bad, truncated, bdepth, edepth + 1)
+    }
+    LVar(_, _) | LLit(_, _, _) | LConstRef(_, _) | LFnRef(_, _, _) => ()
+  }
+}
+
+///|
+fn borrow_oi_collect_local_clos_block(
+  blk : LBlock,
+  out : Map[String, LBlock],
+  bad : Map[String, Bool],
+  truncated : Array[Bool],
+  depth : Int,
+) -> Unit {
+  if truncated[0] {
+    return
+  }
+  if depth > 12 {
+    truncated[0] = true
+    return
+  }
+  for s in blk.stmts {
+    if truncated[0] {
+      return
+    }
+    match s {
+      LSLet(v, _, LClosure(ps, _, _, cb, _, _)) => {
+        if v.length() > 0 && !bad.contains(v) && !out.contains(v) {
+          out.set(v, cb)
+        } else {
+          borrow_oi_clos_bad(v, out, bad)
+        }
+        for p in ps {
+          borrow_oi_clos_bad(p.0, out, bad)
+        }
+        borrow_oi_collect_local_clos_block(cb, out, bad, truncated, depth + 1)
+      }
+      LSLet(v, _, e) | LSAssign(v, e) => {
+        borrow_oi_clos_bad(v, out, bad)
+        borrow_oi_collect_local_clos_expr(e, out, bad, truncated, depth, 0)
+      }
+      LSLetTuple(vs, _, e) => {
+        for v in vs {
+          borrow_oi_clos_bad(v, out, bad)
+        }
+        borrow_oi_collect_local_clos_expr(e, out, bad, truncated, depth, 0)
+      }
+      LSCall(dest, _, callee, args, mut_outs, _, _) => {
+        borrow_oi_clos_bad(dest, out, bad)
+        for m in mut_outs {
+          borrow_oi_clos_bad(m, out, bad)
+        }
+        match callee {
+          CClosure(ce) => borrow_oi_collect_local_clos_expr(ce, out, bad, truncated, depth, 0)
+          _ => ()
+        }
+        for a in args {
+          match a {
+            AVal(x) | AMut(x) => borrow_oi_collect_local_clos_expr(x, out, bad, truncated, depth, 0)
+          }
+        }
+      }
+      LSIf(c, tb, eb, dest, _) => {
+        borrow_oi_clos_bad(dest, out, bad)
+        borrow_oi_collect_local_clos_expr(c, out, bad, truncated, depth, 0)
+        borrow_oi_collect_local_clos_block(tb, out, bad, truncated, depth + 1)
+        borrow_oi_collect_local_clos_block(eb, out, bad, truncated, depth + 1)
+      }
+      LSMatch(sc, _, arms, dest, _) => {
+        borrow_oi_clos_bad(dest, out, bad)
+        borrow_oi_collect_local_clos_expr(sc, out, bad, truncated, depth, 0)
+        for a in arms {
+          let pvs : Array[String] = []
+          pir_collect_pat_vars(a.pat, pvs)
+          for pv in pvs {
+            borrow_oi_clos_bad(pv, out, bad)
+          }
+          borrow_oi_collect_local_clos_block(a.body, out, bad, truncated, depth + 1)
+        }
+      }
+      LSLoop(b) => borrow_oi_collect_local_clos_block(b, out, bad, truncated, depth + 1)
+      LSAssert(e, _, _) | LSReturn(e) | LSSetField(_, _, _, _, e) =>
+        borrow_oi_collect_local_clos_expr(e, out, bad, truncated, depth, 0)
+      LSBreak | LSContinue | LSPanic(_, _) => ()
+    }
+  }
+  match blk.tail {
+    Some(te) => borrow_oi_collect_local_clos_expr(te, out, bad, truncated, depth, 0)
+    None => ()
+  }
+}
+
+///|
+/// Collects function-unique immutable local closure bindings (`let f = fn(...) { ... }`).
+/// Fails closed (`None`) if traversal exceeds depth 12 or finds no unique bindings.
+fn borrow_oi_local_clos(lfn : LFnDef) -> Option[Map[String, LBlock]] {
+  let out : Map[String, LBlock] = Map([])
+  let bad : Map[String, Bool] = Map([])
+  let truncated : Array[Bool] = [false]
+  for p in lfn.params {
+    bad.set(p.name, true)
+  }
+  borrow_oi_collect_local_clos_block(lfn.body, out, bad, truncated, 0)
+  if truncated[0] || out.length() == 0 { None } else { Some(out) }
 }
 
 ///|
@@ -846,6 +1001,33 @@ fn borrow_oi_stmt_eff(
                   }
                 None => borrow_oi_set_top(out)
               }
+          }
+        }
+        CClosure(ce) => {
+          borrow_oi_expr_eff(g, ce, out)
+          let cbody = match ce {
+            LClosure(_, _, _, cb, _, _) => Some(cb)
+            LVar(vn, _) =>
+              match ctx.local_clos {
+                Some(m) => m.get(vn)
+                None => None
+              }
+            _ => None
+          }
+          match cbody {
+            Some(cb) => {
+              let cctx = BorrowOiScanCtx::{
+                callees: ctx.callees,
+                callee_seen: ctx.callee_seen,
+                eff_seen: ctx.eff_seen,
+                budget: ctx.budget,
+                fresh_arrs: None,
+                allow_xpkg: ctx.allow_xpkg,
+                local_clos: ctx.local_clos,
+              }
+              borrow_oi_block_eff(g, lg, cb, out, cctx, depth + 1)
+            }
+            None => borrow_oi_set_top(out)
           }
         }
         _ => borrow_oi_set_top(out)
@@ -1076,6 +1258,7 @@ fn borrow_oi_tj(g : QbeGen, lg : LG, key : String, st : BorrowOiTarjan, tj_depth
         budget: [BORROW_OI_MAX_SUMMARY_NODES],
         fresh_arrs: borrow_oi_fresh_local_arrs(lfn),
         allow_xpkg: allow_xpkg,
+        local_clos: borrow_oi_local_clos(lfn),
       }
       borrow_oi_block_eff(g, lg, lfn.body, eff, ctx, 0)
       if !allow_xpkg {
@@ -1592,6 +1775,7 @@ fn borrow_oi_stmt_eff_cached(
         budget: [BORROW_OI_MAX_SUMMARY_NODES],
         fresh_arrs: None,
         allow_xpkg: true,
+        local_clos: None,
       }
       borrow_oi_stmt_eff(g, lg, stmts[k], computed, sctx, 0)
       emap.set(k, computed)
@@ -2184,6 +2368,7 @@ fn bo_match_mut_field_anchor(pe : PirEmit, scrut : LExpr, arms : Array[LArm], de
     budget: [BORROW_OI_MAX_SUMMARY_NODES],
     fresh_arrs: None,
     allow_xpkg: true,
+    local_clos: None,
   }
   // Pattern failure can reach the next test, but a completed arm always
   // jumps to the join or terminates. Without bindings the body needs no

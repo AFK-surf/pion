@@ -1873,3 +1873,152 @@ test "borrow_oi_xpkg_stub_tarjan_work_budget" {
     "over-budget huge_pure must decode to TOP in borrow_oi_xpkg_eff",
   )
 }
+
+///|
+test "borrow_oi_local_clos_and_physical_equal" {
+  let src =
+  #|pub struct Box { pub mut v : String }
+  #|pub struct State { pub mut other : String }
+  #|fn mk_str(p : String) -> String {
+  #|  let sb = StringBuilder::new()
+  #|  sb.write_string(p)
+  #|  sb.write_string("_dyn")
+  #|  sb.to_string()
+  #|}
+  #|fn id_a(x : Int) -> Int { x }
+  #|fn id_b(x : Int) -> Int { x + 1 }
+  #|pub fn h_local_clo(x : Int) -> Int {
+  #|  let f = fn(n : Int) { n + 1 }
+  #|  f(x)
+  #|}
+  #|pub fn h_inline_clo(x : Int) -> Int {
+  #|  (fn(n : Int) { n + 2 })(x)
+  #|}
+  #|pub fn h_phys_eq(f : (Int) -> Int, g : (Int) -> Int) -> Int {
+  #|  if physical_equal(f, g) { 1 } else { 0 }
+  #|}
+  #|pub fn h_local_clo_mut(b : Box) -> Int {
+  #|  let f = fn(x : Box) { x.v = mk_str("new") }
+  #|  f(b)
+  #|  0
+  #|}
+  #|pub fn h_reassign(x : Int) -> Int {
+  #|  let mut f = fn(n : Int) { n }
+  #|  f = fn(n : Int) { n + 1 }
+  #|  f(x)
+  #|}
+  #|pub fn h_nested_assign(x : Int) -> Int {
+  #|  let mut f = fn(n : Int) { n }
+  #|  let g = fn() { f = fn(n : Int) { n + 2 } }
+  #|  g()
+  #|  f(x)
+  #|}
+  #|pub fn h_nested_param_shadow(x : Int) -> Int {
+  #|  let f = fn(n : Int) { n }
+  #|  let g = fn(f : (Int) -> Int) { f(x) }
+  #|  g(f)
+  #|}
+  #|pub fn pos_local_clo(s : State) -> Int {
+  #|  let a = s.other
+  #|  let k = h_local_clo(1)
+  #|  k + a.length()
+  #|}
+  #|pub fn pos_inline_clo(s : State) -> Int {
+  #|  let a = s.other
+  #|  let k = h_inline_clo(2)
+  #|  k + a.length()
+  #|}
+  #|pub fn pos_phys_eq(s : State) -> Int {
+  #|  let a = s.other
+  #|  let k = h_phys_eq(id_a, id_b)
+  #|  k + a.length()
+  #|}
+  #|pub fn neg_local_clo_mut(b : Box) -> Int {
+  #|  let v = b.v
+  #|  let k = h_local_clo_mut(b)
+  #|  k + v.length()
+  #|}
+  #|pub fn neg_local_clo_mut_unrelated(b : Box, s : State) -> Int {
+  #|  let a = s.other
+  #|  let k = h_local_clo_mut(b)
+  #|  k + a.length()
+  #|}
+  #|pub fn neg_reassign(s : State) -> Int {
+  #|  let a = s.other
+  #|  let k = h_reassign(1)
+  #|  k + a.length()
+  #|}
+  #|pub fn neg_nested_assign(s : State) -> Int {
+  #|  let a = s.other
+  #|  let k = h_nested_assign(1)
+  #|  k + a.length()
+  #|}
+  #|pub fn neg_nested_param_shadow(s : State) -> Int {
+  #|  let a = s.other
+  #|  let k = h_nested_param_shadow(1)
+  #|  k + a.length()
+  #|}
+  let cr = check_source_files_full("boi_lclos", ["p.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let stub = emit_pion_stub_ex_tc(cr.pkg, cr.tc, "", "")
+  assert_true(stub.contains("// @pion-feff h_phys_eq|||\n"), "h_phys_eq must export empty effects:\n" + stub)
+  let g = qbe_new(cr.tc, true, false)
+  let lg = pir_lg_new(cr.tc, true)
+  for nm in ["h_local_clo", "h_inline_clo", "h_phys_eq"] {
+    let eff = borrow_oi_rel(g, lg, "fn:boi_lclos::" + nm)
+    assert_true(eff.length() == 0, nm + " must have empty effects, got " + eff.join(","))
+  }
+  let mut_eff = borrow_oi_rel(g, lg, "fn:boi_lclos::h_local_clo_mut")
+  assert_true(mut_eff.contains("F:boi_lclos::Box.v") || mut_eff.contains("F:Box.v"), "h_local_clo_mut must propagate F:Box.v, got " + mut_eff.join(","))
+  for nm in ["h_reassign", "h_nested_assign", "h_nested_param_shadow"] {
+    let eff = borrow_oi_rel(g, lg, "fn:boi_lclos::" + nm)
+    assert_true(borrow_oi_is_top(eff), nm + " must fail closed to !T, got " + eff.join(","))
+  }
+  borrow_oi_set_enabled(false)
+  let ssa_off = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "amd64_sysv").ssa
+  borrow_oi_set_enabled(true)
+  let ssa_on = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "amd64_sysv").ssa
+  for nm in ["pos_local_clo", "pos_inline_clo", "pos_phys_eq", "neg_local_clo_mut_unrelated"] {
+    let off_rc = borrow_oi_test_count(borrow_oi_test_fn_ssa(ssa_off, nm), "$pion_rc_inc(")
+    let on_rc = borrow_oi_test_count(borrow_oi_test_fn_ssa(ssa_on, nm), "$pion_rc_inc(")
+    assert_true(on_rc == 0 && off_rc > 0, nm + ": expected 0 rc_inc with borrow_oi, off=" + off_rc.to_string() + " on=" + on_rc.to_string())
+  }
+  for nm in ["neg_local_clo_mut", "neg_reassign", "neg_nested_assign", "neg_nested_param_shadow"] {
+    let on_rc = borrow_oi_test_count(borrow_oi_test_fn_ssa(ssa_on, nm), "$pion_rc_inc(")
+    assert_true(on_rc > 0, nm + ": must retain pin, on=" + on_rc.to_string())
+  }
+  // Direct LFnDef checks for collector fail-closed branches unaffected by alpha-renaming.
+  let sp = Span::{ file: "t.pion", line: 1, col: 1 }
+  let empty = LBlock::{ stmts: [], tail: None }
+  let clos = LClosure([], TUnit, [], empty, sp, TFn([], TUnit))
+  let mk_fn = fn(body : LBlock) {
+    LFnDef::{
+      key: "t::f", pkg: "t", lean_name: "f", type_params: [], bounds: [], eq_tparams: [],
+      params: [], ret_ty: TUnit, body, var_tys: Map([]), var_spans: Map([]), callees: [],
+      has_debug_assert: false,
+    }
+  }
+  let def_f = LSLet("f", TFn([], TUnit), clos)
+  let ok_map = borrow_oi_local_clos(mk_fn(LBlock::{ stmts: [def_f], tail: None }))
+  assert_true(match ok_map { Some(m) => m.contains("f"); None => false }, "unique local closure must be collected")
+  let br = LSIf(
+    LLit("bool", "true", TBool),
+    LBlock::{ stmts: [def_f], tail: None },
+    LBlock::{ stmts: [def_f], tail: None },
+    "", TUnit,
+  )
+  assert_true(borrow_oi_local_clos(mk_fn(LBlock::{ stmts: [br], tail: None })) is None, "multi-branch duplicate f must fail closed")
+  let mshad = LSMatch(
+    LVar("opt", TOption(TInt)), TOption(TInt),
+    [LArm::{ pat: LPCtor("Option", "Some", [LPVar("f", TInt)]), body: empty }],
+    "", TUnit,
+  )
+  assert_true(borrow_oi_local_clos(mk_fn(LBlock::{ stmts: [def_f, mshad], tail: None })) is None, "match pattern shadowing f must fail closed")
+  let call_dest = LSCall("f", TUnit, CBuiltin("Pion.Panic"), [], [], false, sp)
+  assert_true(borrow_oi_local_clos(mk_fn(LBlock::{ stmts: [def_f, call_dest], tail: None })) is None, "LSCall dest f (is_assign=false) must fail closed")
+  let call_mut = LSCall("", TUnit, CBuiltin("Pion.Panic"), [], ["f"], false, sp)
+  assert_true(borrow_oi_local_clos(mk_fn(LBlock::{ stmts: [def_f, call_mut], tail: None })) is None, "LSCall mut_out f must fail closed")
+  let nest_assign = LSLet("g", TFn([], TUnit), LClosure([], TUnit, [], LBlock::{ stmts: [LSAssign("f", clos)], tail: None }, sp, TFn([], TUnit)))
+  let na_res = borrow_oi_local_clos(mk_fn(LBlock::{ stmts: [def_f, nest_assign], tail: None }))
+  assert_true(match na_res { Some(m) => !m.contains("f") && m.contains("g"); None => false }, "nested closure LSAssign(f) must drop f")
+}
