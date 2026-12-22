@@ -25097,3 +25097,87 @@ test "mutable capture counts track replacement and restore outer bindings on pop
   capture()
   assert_eq(tc.mut_captured_lets.get(span_idx_intern_base(tc.span_idx, outer)), Some(true))
 }
+
+///|
+test "unwrap_or unresolved payloads take the default and surrounding type" {
+  let src =
+    #|pub fn entry() -> Unit {
+    #|  let ch = Channel::new(2)
+    #|  let _ = ch.recv().unwrap_or(0).to_string()
+    #|  let _ = ch.try_recv().unwrap_or(None).unwrap_or(0).to_string()
+    #|  let _ = None.unwrap_or(0).to_string()
+    #|  let _ = None.unwrap_or("abc").length()
+    #|  let r = Err("bad")
+    #|  let _ = r.unwrap_or(42).to_string()
+    #|  let _ = Err("bad").unwrap_or("abc").length()
+    #|  let xs : Array[Int] = None.unwrap_or([])
+    #|  let _ = "\{ch.recv().unwrap_or(0)}"
+    #|  let _ = "\{None.unwrap_or("hi")}"
+    #|  let x : Int = None.unwrap_or(panic("boom"))
+    #|}
+  let (ok, json, _) = check_one(src)
+  assert_true(ok, json)
+}
+
+///|
+test "unwrap_or unresolved payloads report invalid methods and assignments" {
+  for body in [
+    "None.unwrap_or(0)",
+    "let ch = Channel::new(2); ch.recv().unwrap_or(0)",
+    "let r = Err(\"e\"); r.unwrap_or(0)",
+  ] {
+    let (_, json, ds) = check_one("fn bad() -> Unit { " + body + ".no_such_method() }")
+    assert_true(ds.length() == 1, json)
+    assert_eq(ds[0].code, "E_TYPE_MISMATCH")
+    assert_eq(ds[0].message, "unknown method `no_such_method` on type `Int`")
+  }
+  let (_, json, ds) = check_one("fn bad() -> Unit { let s : String = None.unwrap_or(0) }")
+  assert_true(ds.length() == 1, json)
+  assert_eq(ds[0].code, "E_TYPE_MISMATCH")
+}
+
+///|
+test "unwrap_or unresolved channels reject non-Int sends and incompatible receive defaults" {
+  for op in ["send", "try_send"] {
+    for value in ["\"x\"", "42L", "1.5", "Ok(1)", "None", "Err(\"x\")"] {
+      let src = "fn bad() -> Unit { let ch = Channel::new(1); let _ = ch." + op + "(" + value + ") }"
+      let (_, json, ds) = check_one(src)
+      assert_true(ds.length() == 1 && ds[0].code == "E_MISSING_TYPE" && !json.contains("<error>"), json)
+    }
+  }
+  for body in [
+    "let _ = ch.recv().unwrap_or(Err(\"x\")).is_err()",
+    "let _ = ch.recv().unwrap_or(None).is_none()",
+    "let _ = ch.recv().unwrap_or([]).length()",
+    "let _ = ch.try_recv().unwrap_or(Some(Err(\"x\")))",
+    "let _ = ch.recv().unwrap_or(\"x\").length()",
+    "let _ = ch.try_recv().unwrap_or(Some(\"x\"))",
+    "let _ = ch.recv_timeout(1L).unwrap_or(Some(42L))",
+    "let x : Option[String] = ch.try_recv().unwrap_or(None)",
+    "let _ = Channel::new(1).recv().unwrap_or(1.5)",
+    "let _ = None.unwrap_or(panic(\"boom\")).to_string()",
+    "let _ = ch.recv().unwrap_or(panic(\"closed\")).to_string()",
+  ] {
+    let (_, json, ds) = check_one("fn bad() -> Unit { let ch = Channel::new(1); ch.close(); " + body + " }")
+    assert_true(ds.length() == 1 && ds[0].code == "E_MISSING_TYPE" && !json.contains("<error>"), json)
+  }
+  let good =
+    #|trait Scorer { score(self : Self) -> Int }
+    #|struct Player { points : Int }
+    #|impl Scorer for Player {
+    #|  fn score(self : Player) -> Int { self.points }
+    #|}
+    #|fn ok() -> Unit {
+    #|  let ints = Channel::new(1)
+    #|  let _ = ints.try_recv().unwrap_or(None).unwrap_or(0)
+    #|  let scores : Channel[dyn Scorer] = Channel::new(1)
+    #|  let player = Player::{ points: 42 }
+    #|  let _ = scores.try_send(move player)
+    #|  let ch : Channel[String] = Channel::new(1)
+    #|  let _ = ch.try_send("hello")
+    #|  let _ = ch.recv().unwrap_or("x").length()
+    #|  let x : Int = None.unwrap_or(panic("boom"))
+    #|}
+  let (ok, json, _) = check_one(good)
+  assert_true(ok, json)
+}

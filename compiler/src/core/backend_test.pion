@@ -25193,3 +25193,87 @@ test "closure dependency traversal only follows watched captures" {
   pir_collect_clo_dep_callees(block, watch, keys, Map([]))
   assert_eq(keys.join(","), "fn:skip,fn:inner")
 }
+
+///|
+test "unwrap_or unresolved payloads lower chained methods and interpolation to SSA" {
+  let src =
+    #|pub fn entry() -> String {
+    #|  let ch = Channel::new(2)
+    #|  ch.close()
+    #|  let a = ch.recv().unwrap_or(0).to_string()
+    #|  let b = ch.try_recv().unwrap_or(None).unwrap_or(0).to_string()
+    #|  let c = match ch.recv() { Some(v) => v.to_string(); None => "none" }
+    #|  let d = None.unwrap_or(0).to_string()
+    #|  let e = Err("e").unwrap_or("abc").length()
+    #|  a + b + c + d + "\{e}:\{ch.recv().unwrap_or(0)}"
+    #|}
+  let cr = check_source_files_full("unwrap", ["entry.pion"], [src])
+  assert_eq(cr.diagnostics.length(), 0)
+  let ssa = emit_qbe_package_with_tc(cr.pkg, cr.tc, true).ssa
+  assert_true(ssa.contains("$pion_fn_entry("), ssa)
+  assert_true(!ssa.contains("call $pion_eq_opt_obj("), ssa)
+  assert_true(!ssa.contains("$pion_eq_res_opt_obj_u("), ssa)
+}
+
+///|
+test "unwrap_or unresolved channel aliases cannot reinterpret a defaulted Int channel" {
+  for body in [
+    "let _ = p.1.send(Ok(1))",
+    "let _ = p.1.send(None)",
+    "let _ = p.1.recv().unwrap_or(Err(\"x\")).is_err()",
+    "let _ = p.1.recv().unwrap_or(None).is_none()",
+    "let _ = p.1.recv().unwrap_or([]).length()",
+    "let _ = p.1.recv().unwrap_or(\"x\").length()",
+    "let _ = p.1.try_recv().unwrap_or(Some(\"x\"))",
+  ] {
+    let src = "pub fn bad() -> Unit { let p = (1, Channel::new(1)); p.1.close(); " + body + " }"
+    let cr = check_source_files_full("alias", ["bad.pion"], [src])
+    // Sends already fail type checking. Exercise the independent lowering
+    // guard on the same typed tree before an empty argument can be retagged.
+    let sending = body.contains(".send(")
+    if sending {
+      assert_true(cr.diagnostics.length() == 1 && cr.diagnostics[0].code == "E_MISSING_TYPE", check_result_to_json(cr.diagnostics))
+    } else {
+      assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+    }
+    let lg = pir_lg_new(cr.tc, true)
+    let fi = match cr.tc.fns.get("bad") { Some(f) => f; None => panic() }
+    let lowered = pir_lower_fn(lg, cr.tc, fi.decl, fi)
+    assert_true(lowered is None, body)
+    let want = if sending { "Channel send requires" } else { "unwrap_or payload requires" }
+    assert_true(pir_lower_diag_msg(lg).contains(want), pir_lower_diag_msg(lg))
+  }
+}
+
+///|
+test "unwrap_or unresolved payloads normalize borrowed values from statement branches" {
+  let src =
+    #|fn bump() -> Unit { () }
+    #|pub fn entry(cond : Bool) -> Bool {
+    #|  let x : Option[Int] = (if cond { bump(); Some(None) } else { None }).unwrap_or(None)
+    #|  let t = (if cond { bump(); Some((1, None)) } else { None }).unwrap_or((2, Some(3)))
+    #|  let y = (if cond { bump(); Ok(None) } else { Err(()) }).unwrap_or(Some(3))
+    #|  x == None && t.0 == 1 && t.1 == None && y == None
+    #|}
+  let cr = check_source_files_full("partial", ["entry.pion"], [src])
+  assert_eq(cr.diagnostics.length(), 0)
+  let ssa = emit_qbe_package_with_tc(cr.pkg, cr.tc, true).ssa
+  assert_true(ssa.contains("$pion_fn_entry("), ssa)
+}
+
+///|
+test "unwrap_or unresolved local builtin results respect the receiver type" {
+  assert_true(ty_exact_eq(lb_builtin_ret_fallback(TString, "to_int"), TOption(TInt)), "parse Int")
+  assert_true(ty_exact_eq(lb_builtin_ret_fallback(TString, "to_int64"), TOption(TInt64)), "parse Int64")
+  assert_true(ty_exact_eq(lb_builtin_ret_fallback(TStrView, "to_double"), TOption(TDouble)), "parse Double")
+  assert_true(lb_builtin_ret_fallback(TFloat, "to_bits") is TInt, "Float bits")
+  assert_true(lb_builtin_ret_fallback(TDouble, "to_bits") is TInt64, "Double bits")
+  assert_true(lb_builtin_ret_fallback(TDouble, "reinterpret_as_uint64") is TUInt64, "UInt64 bits")
+  assert_true(lb_builtin_ret_fallback(TDouble, "reinterpret_as_int64") is TInt64, "Int64 bits")
+  assert_true(lb_builtin_ret_fallback(TMap(TInt, TString), "get") is TOption(TString), "map value")
+  assert_true(lb_builtin_ret_fallback(TArray(TInt), "contains") is TBool, "contains")
+  assert_true(lb_builtin_ret_fallback(TArray(TInt), "index_of") is TInt, "index")
+  assert_true(lb_builtin_ret_fallback(TFloat, "compare") is TInt, "compare")
+  assert_true(lb_builtin_ret_fallback(TFloat, "pow") is TFloat, "pow")
+  assert_true(lb_builtin_ret_fallback(TDouble, "atan2") is TDouble, "atan2")
+}

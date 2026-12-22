@@ -3707,6 +3707,38 @@ fn l_elem_ty(t : Ty) -> Ty {
 }
 
 ///|
+/// A local (e.g. a match binder) may have acquired its type only during lowering.
+fn lb_builtin_ret_fallback(rt : Ty, m : String) -> Ty {
+  match m {
+    "to_string" => TString
+    "to_bytes" => TBytes
+    "to_int" if rt is TString || rt is TStrView => TOption(TInt)
+    "to_int64" if rt is TString || rt is TStrView => TOption(TInt64)
+    "to_double" if rt is TString || rt is TStrView => TOption(TDouble)
+    "to_bits" => match rt { TDouble => TInt64; TFloat => TInt; _ => TError }
+    "index_of" | "compare" => TInt
+    "get" => match rt { TMap(_, v) => TOption(v); _ => TError }
+    "contains" => TBool
+    "pow" | "atan2" => rt
+    "to_int" | "reinterpret_as_int" | "count_ones" | "leading_zeros" | "trailing_zeros" => TInt
+    "to_int64" | "reinterpret_as_int64" => TInt64
+    "to_int8" => TInt8
+    "to_uint" | "reinterpret_as_uint" => TUInt
+    "to_uint64" | "reinterpret_as_uint64" => TUInt64
+    "to_byte" => TByte
+    "to_double" | "reinterpret_as_double" => TDouble
+    "to_float" | "reinterpret_as_float" => TFloat
+    "is_nan" | "is_inf" | "is_finite" | "is_some" | "is_none" | "is_ok" | "is_err" => TBool
+    "unsafe_to_char" => TChar
+    "keys" => match rt { TMap(k, _) => TArray(k); _ => TError }
+    "copy" | "abs" | "lnot" | "rotate_left" | "rotate_right" | "mul_hi" |
+    "sqrt" | "cbrt" | "floor" | "ceil" | "round" | "trunc" | "exp" | "ln" |
+    "sin" | "cos" | "tan" | "asin" | "acos" | "atan" => rt
+    _ => TError
+  }
+}
+
+///|
 /// `recv.m(args)` on a builtin type.
 fn lb_builtin_method(
   b : LB,
@@ -3730,7 +3762,7 @@ fn lb_builtin_method(
     _ => rt0
   }
   let res_ty = match ty {
-    TError => if m == "copy" { rt } else { TError }
+    TError => lb_builtin_ret_fallback(rt, m)
     _ => ty
   }
   let pir = b.g.pir_mode
@@ -3766,11 +3798,19 @@ fn lb_builtin_method(
       // The checker types an unannotated `Channel::new` / `Mutex::new` / `Weak::empty`
       // receiver with a hole that `lb_default_unres_res_pir` already filled on the local.
       let elem = l_elem_ty(if ty_has_unresolved(rt) { l_expr_ty(ov2) } else { rt })
-      if (vc_bname == "Pion.Channel.send" || vc_bname == "Pion.Channel.try_send" || vc_bname == "Pion.Mutex.set" || vc_bname == "Pion.Mutex.unlock") && vs.length() > 0 {
+      let sending = vc_bname == "Pion.Channel.send" || vc_bname == "Pion.Channel.try_send"
+      if (sending || vc_bname == "Pion.Mutex.set" || vc_bname == "Pion.Mutex.unlock") && vs.length() > 0 {
+        if sending && ty_has_unresolved(rt) {
+          let actual = l_expr_ty(vs[0])
+          if !ty_has_unresolved(elem) && !ty_compat(elem, actual) {
+            lb_err(b, sp, "Channel send requires " + ty_to_string(elem), ty_to_string(actual))
+            return l_unit()
+          }
+        }
         vs[0] = lb_refine_empty_init(vs[0], elem)
       }
       for v in vs { all.push(AVal(v)) }
-      let call_ty = if ty_has_unresolved(ty) { ty_fill_hole(ty, l_elem_ty(rt), elem) } else { ty }
+      let call_ty = if ty_has_unresolved(res_ty) { ty_fill_hole(res_ty, l_elem_ty(rt), elem) } else { res_ty }
       return lb_bcall_opt(b, call_ty, vc_bname, all, sp)
     }
     if raw_args.length() == 0 {
@@ -3900,10 +3940,10 @@ fn lb_builtin_method(
         _ => false
       }
       if is_dbl_u && raw_args.length() == 0 {
-        return LPure("Pion.Double." + m, [lb_expr(b, obj)], ty)
+        return LPure("Pion.Double." + m, [lb_expr(b, obj)], res_ty)
       }
       if (m == "compare" || m == "pow" || m == "atan2") && raw_args.length() == 1 {
-        return LPure((match rt { TDouble => "Pion.Double."; _ => "Pion.Float." }) + m, lb_recv_vals(b, obj, raw_args), ty)
+        return LPure((match rt { TDouble => "Pion.Double."; _ => "Pion.Float." }) + m, lb_recv_vals(b, obj, raw_args), res_ty)
       }
       if pir && (((m == "min" || m == "max") && raw_args.length() == 1) || (m == "clamp" && raw_args.length() == 2)) {
         return lb_numeric_minmax_clamp(b, obj, m, raw_args, rt)
@@ -3916,9 +3956,35 @@ fn lb_builtin_method(
       }
       if m == "is_some" || m == "is_none" || m == "is_ok" || m == "is_err" || m == "unwrap_or" {
         let all = lb_recv_vals(b, obj, raw_args)
+        if m != "unwrap_or" { return LPure(ns + "." + m, all, res_ty) }
+        // Recover the payload of a defaulted channel before choosing the
+        // representation of an empty receiver or default.
+        let mut uw_ty = ty
+        let ov_ty = l_expr_ty(all[0])
+        let ov_inner = match ov_ty {
+          TOption(t) | TResult(t, _) => t
+          _ => TError
+        }
+        if !ty_has_unresolved(ov_inner) && !ty_compat(ov_inner, ty) {
+          lb_err(b, sp, "unwrap_or payload requires " + ty_to_string(ov_inner), ty_to_string(ty))
+          return l_unit()
+        }
+        if ty_has_unresolved(uw_ty) {
+          uw_ty = if ty_has_unresolved(ov_inner) { ty_fill_unresolved(uw_ty, ov_inner) } else { ov_inner }
+          if ty_has_unresolved(uw_ty) && all.length() > 1 {
+            uw_ty = ty_fill_unresolved(uw_ty, l_expr_ty(all[1]))
+          }
+        }
+        if !ty_has_unresolved(uw_ty) && ty_has_unresolved(ov_ty) {
+          match ov_ty {
+            TOption(_) => all[0] = lb_refine_empty_init(all[0], TOption(uw_ty))
+            TResult(_, err_t) => all[0] = lb_refine_empty_init(all[0], TResult(uw_ty, err_t))
+            _ => ()
+          }
+        }
         let mut i = 1
-        while m == "unwrap_or" && i < all.length() { all[i] = lb_refine_empty_init(all[i], ty); i = i + 1 }
-        return LPure(ns + "." + m, all, ty)
+        while i < all.length() { all[i] = lb_refine_empty_init(all[i], uw_ty); i = i + 1 }
+        return LPure(ns + "." + m, all, uw_ty)
       }
     }
     TInt | TInt64 | TUInt | TUInt64 | TByte | TInt8 => {
@@ -3936,7 +4002,7 @@ fn lb_builtin_method(
         m == "to_byte"
       if conv && raw_args.length() == 0 {
         let ov = lb_expr(b, obj)
-        return LPure(l_scalar_ns(rt) + "." + m, [ov], ty)
+        return LPure(l_scalar_ns(rt) + "." + m, [ov], res_ty)
       }
       if (m == "rotate_left" || m == "rotate_right") && raw_args.length() == 1 {
         let is_rot_ty = match rt {
@@ -3944,11 +4010,11 @@ fn lb_builtin_method(
           _ => false
         }
         if is_rot_ty {
-          return LPure(l_scalar_ns(rt) + "." + m, lb_recv_vals(b, obj, raw_args), ty)
+          return LPure(l_scalar_ns(rt) + "." + m, lb_recv_vals(b, obj, raw_args), res_ty)
         }
       }
       if m == "mul_hi" && raw_args.length() == 1 && rt is TUInt64 {
-        return LPure("Pion.U64.mul_hi", lb_recv_vals(b, obj, raw_args), ty)
+        return LPure("Pion.U64.mul_hi", lb_recv_vals(b, obj, raw_args), res_ty)
       }
       if pir &&
         (((m == "min" || m == "max" || m == "compare") && raw_args.length() == 1) ||
