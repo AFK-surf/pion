@@ -4896,6 +4896,236 @@ fn drv_probe_linux_fast_ld(
 }
 
 ///|
+/// Classifies an Apple `ld` capability probe (`ld <flag>` with no inputs):
+/// `1` = supported (`"no object files"` / `"no input"` without `"unknown option"`),
+/// `0` = definitely unsupported (`"unknown option"`),
+/// `-1` = indeterminate/failed (spawn failure, signal, license prompt, etc.).
+fn drv_apple_ld_probe_state(rc : Int, out : String) -> Int {
+  if rc < 0 || rc >= 126 {
+    return -1
+  }
+  let low = drv_ascii_lower(out)
+  if drv_find_substr(low, "unknown option", 0) >= 0 {
+    0
+  } else if drv_find_substr(low, "no object files", 0) >= 0 ||
+    drv_find_substr(low, "no input", 0) >= 0 {
+    1
+  } else {
+    -1
+  }
+}
+
+///|
+fn drv_parse_apple_ld_repro_cache(txt : String) -> Option[(Bool, Bool)] {
+  if txt == "1,1" {
+    Some((true, true))
+  } else if txt == "1,0" {
+    Some((true, false))
+  } else if txt == "0,1" {
+    Some((false, true))
+  } else if txt == "0,0" {
+    Some((false, false))
+  } else {
+    None
+  }
+}
+
+///|
+fn drv_resolve_apple_ld_bin(
+  world : World,
+  cache_dir : String,
+  qbe_target : String,
+  apple_tools : AppleTools,
+  driver : String,
+  opts : DrvLinkOpts,
+  cc_ver_cache : Map[String, String],
+) -> (String, Bool) {
+  if driver.length() == 0 {
+    return (apple_tools.ld_bin, true)
+  }
+  let argv = drv_cc_head(world, qbe_target, driver, opts.has_cxx)
+  if argv.length() == 0 {
+    return ("", false)
+  }
+  let exe = argv[0]
+  let path_tag = "apple-ld-path-v1|" +
+    qbe_target +
+    "|" +
+    (if opts.has_cxx { "1" } else { "0" }) +
+    "|" +
+    drv_join_char(argv, "\u{1f}") +
+    "|cp=" +
+    drv_env_str(world, "COMPILER_PATH") +
+    "|path=" +
+    drv_env_str(world, "PATH")
+  let memo_key = "__apple_ld_bin_v1__:" + path_tag
+  let disk_path = drv_cstub_cc_version_disk_key_tagged(
+    world,
+    cache_dir,
+    exe,
+    path_tag,
+  )
+  let allow_disk = disk_path.length() > 0
+  match cc_ver_cache.get(memo_key) {
+    Some(cached) => return (cached, allow_disk)
+    None => ()
+  }
+  if allow_disk {
+    match drv_lstat_regular_size(world, disk_path) {
+      Some(_) =>
+        match fs_read(world, disk_path) {
+          Ok(txt) => {
+            let cached_ld = drv_trim_ws(txt)
+            if cached_ld.length() > 0 &&
+              fs_exists(world, cached_ld) &&
+              !fs_is_dir(world, cached_ld) {
+              cc_ver_cache.set(memo_key, cached_ld)
+              return (cached_ld, true)
+            }
+          }
+          Err(_) => ()
+        }
+      None => ()
+    }
+  }
+  argv.push("-print-prog-name=ld")
+  let (rc, out) = drv_exec_env(argv, "", 1)
+  if rc != 0 {
+    cc_ver_cache.set(memo_key, "")
+    return ("", allow_disk)
+  }
+  let lines = drv_split_lines(out)
+  let line = if lines.length() > 0 { drv_trim_ws(lines[0]) } else { "" }
+  if line.length() == 0 {
+    cc_ver_cache.set(memo_key, "")
+    return ("", allow_disk)
+  }
+  let resolved = if drv_has_path_sep(line) {
+    line
+  } else {
+    drv_find_tool_path(world, line)
+  }
+  let ok = resolved.length() > 0 &&
+    fs_exists(world, resolved) &&
+    !fs_is_dir(world, resolved)
+  let result = if ok { resolved } else { "" }
+  if result.length() > 0 && allow_disk {
+    let post_disk = drv_cstub_cc_version_disk_key_tagged(
+      world,
+      cache_dir,
+      exe,
+      path_tag,
+    )
+    if post_disk == disk_path {
+      fs_mkdir_p(world, cache_dir + "/ccver")
+      drv_write_cas_text_atomic(world, disk_path, result)
+    }
+  }
+  cc_ver_cache.set(memo_key, result)
+  (result, allow_disk)
+}
+
+///|
+/// Cached probe returning `(has_objc_stubs_small, has_reproducible)` for the
+/// active Apple `ld` (`apple_tools.ld_bin` on direct `ld`, or resolved via
+/// `<driver> -print-prog-name=ld` on `cc`/`CXX`). Zero subprocesses on
+/// non-Apple targets, Zig, explicit linker flags, or warm cache hit.
+/// Indeterminate probe failures return `(false, false)` without caching;
+/// wrappers and `TOOLCHAINS` skip `<cache>/ccver/` disk writes.
+fn drv_probe_apple_ld_repro_flags(
+  world : World,
+  cache_dir : String,
+  qbe_target : String,
+  apple_tools : AppleTools,
+  driver : String,
+  opts : DrvLinkOpts,
+  cc_ver_cache : Map[String, String],
+) -> (Bool, Bool) {
+  if !drv_target_is_apple(qbe_target) ||
+    (driver.length() > 0 && drv_is_zig_cc(world, driver)) ||
+    drv_flags_has_explicit_ld(opts.flags) {
+    return (false, false)
+  }
+  let (ld_bin, allow_disk) = drv_resolve_apple_ld_bin(
+    world,
+    cache_dir,
+    qbe_target,
+    apple_tools,
+    driver,
+    opts,
+    cc_ver_cache,
+  )
+  if ld_bin.length() == 0 {
+    return (false, false)
+  }
+  let mem_key = "__apple_ld_repro_v1__:" + ld_bin
+  match cc_ver_cache.get(mem_key) {
+    Some(v) =>
+      match drv_parse_apple_ld_repro_cache(v) {
+        Some(pair) => return pair
+        None => ()
+      }
+    None => ()
+  }
+  let disk_path = if allow_disk {
+    drv_cstub_cc_version_disk_key_tagged(
+      world,
+      cache_dir,
+      ld_bin,
+      "apple-ld-repro-v1",
+    )
+  } else {
+    ""
+  }
+  if disk_path.length() > 0 {
+    match drv_lstat_regular_size(world, disk_path) {
+      Some(_) =>
+        match fs_read(world, disk_path) {
+          Ok(txt) =>
+            match drv_parse_apple_ld_repro_cache(txt) {
+              Some(pair) => {
+                cc_ver_cache.set(mem_key, txt)
+                return pair
+              }
+              None => ()
+            }
+          Err(_) => ()
+        }
+      None => ()
+    }
+  }
+  let (objc_rc, objc_out) = drv_exec_env([ld_bin, "-objc_stubs_small"], "", 2)
+  let objc_state = drv_apple_ld_probe_state(objc_rc, objc_out)
+  if objc_state < 0 {
+    return (false, false)
+  }
+  let (repro_rc, repro_out) = drv_exec_env([ld_bin, "-reproducible"], "", 2)
+  let repro_state = drv_apple_ld_probe_state(repro_rc, repro_out)
+  if repro_state < 0 {
+    return (false, false)
+  }
+  let has_objc = objc_state == 1
+  let has_repro = repro_state == 1
+  let encoded = (if has_objc { "1" } else { "0" }) +
+    "," +
+    (if has_repro { "1" } else { "0" })
+  if disk_path.length() > 0 {
+    let post_disk = drv_cstub_cc_version_disk_key_tagged(
+      world,
+      cache_dir,
+      ld_bin,
+      "apple-ld-repro-v1",
+    )
+    if post_disk == disk_path {
+      fs_mkdir_p(world, cache_dir + "/ccver")
+      drv_write_cas_text_atomic(world, disk_path, encoded)
+    }
+  }
+  cc_ver_cache.set(mem_key, encoded)
+  (has_objc, has_repro)
+}
+
+///|
 fn drv_use_direct_apple_ld(
   apple_tools : AppleTools,
   qbe_target : String,
@@ -4930,7 +5160,9 @@ fn drv_effective_link_context_key(
     } else {
       "15.0"
     }
-    return "|linkctx:k1a-v5|tgt:" +
+    let apple_repro_key = "|apple_oso:" +
+      (if !drv_flags_has_oso_prefix(opts.flags) { "1" } else { "0" })
+    return "|linkctx:k1a-v6|tgt:" +
       qbe_target +
       "|sys:" +
       drv_cstub_sys_env_fp(world, qbe_target, sysroot, false) +
@@ -4946,7 +5178,8 @@ fn drv_effective_link_context_key(
       ":" +
       fs_size(world, apple_tools.ld_bin).to_string() +
       ":" +
-      fs_mtime_ms(world, apple_tools.ld_bin).to_string()
+      fs_mtime_ms(world, apple_tools.ld_bin).to_string() +
+      apple_repro_key
   }
   let driver = drv_resolve_cc_driver(world, qbe_target, opts.has_cxx)
   let drv_ver_fp = drv_cstub_cc_version_fp(world, cache_dir, driver, cc_ver_cache)
@@ -4970,8 +5203,16 @@ fn drv_effective_link_context_key(
   drv_push_fast_ld(world, eff, driver, fast_ld_flag)
   // A profiled link drops it again; its key carries `|prof:` and the runtime.
   drv_push_icf(world, eff, qbe_target, driver, fast_ld_flag, opts, false)
+  let is_zig = drv_is_zig_cc(world, driver)
+  let mut apple_repro_key = ""
   if drv_target_is_apple(qbe_target) {
     eff.push("-Wl,-dead_strip")
+    let auto_repro = !is_zig && !drv_flags_has_explicit_ld(opts.flags)
+    let eff_oso = auto_repro && !drv_flags_has_oso_prefix(opts.flags)
+    apple_repro_key = "|cp:" +
+      drv_env_str(world, "COMPILER_PATH") +
+      "|apple_oso:" +
+      (if eff_oso { "1" } else { "0" })
   } else if is_win_msvc {
     let t_flags = drv_win_msvc_link_flags(
       world,
@@ -5043,12 +5284,12 @@ fn drv_effective_link_context_key(
   } else {
     ""
   }
-  "|linkctx:k1a-v5|tgt:" +
+  "|linkctx:k1a-v6|tgt:" +
   qbe_target +
   "|sys:" +
   drv_cstub_sys_env_fp(world, qbe_target, sysroot, false) +
   "|kind:" +
-  drv_linker_kind(qbe_target, is_win_msvc, drv_is_zig_cc(world, driver), fast_ld_flag, opts.flags) +
+  drv_linker_kind(qbe_target, is_win_msvc, is_zig, fast_ld_flag, opts.flags) +
   "|linkmode:cc|drv:" +
   drv_cc_identity(world, qbe_target, driver, opts.has_cxx) +
   "|drvver:" +
@@ -5058,7 +5299,8 @@ fn drv_effective_link_context_key(
   "|eff:" +
   drv_join_char(eff, ",") +
   fast_ld_ctx +
-  win_lib_ctx
+  win_lib_ctx +
+  apple_repro_key
 }
 
 ///|
@@ -8413,6 +8655,17 @@ fn drv_link_shared_lib(
     cc_ver_cache,
   )
   let is_win_msvc = drv_is_windows_msvc_cc(world, qbe_target, driver)
+  let apple_tools = drv_probe_apple_tools(world, qbe_target)
+  let (has_objc, has_repro) = drv_probe_apple_ld_repro_flags(
+    world,
+    cache_dir,
+    qbe_target,
+    apple_tools,
+    driver,
+    opts,
+    cc_ver_cache,
+  )
+  let oso_prefix = drv_cstub_oso_prefix(world, cache_dir, obj_paths, opts.objects)
   let prov_path = drv_prov_link_input(world, qbe_target, opts, is_win_msvc)?
   let (ld_argv, ld_rsp) = drv_build_shared_link_argv(
     world,
@@ -8426,6 +8679,9 @@ fn drv_link_shared_lib(
     fast_ld_flag,
     prov_path,
     out_path,
+    has_objc,
+    has_repro,
+    oso_prefix,
   )
   let rc_ld = proc_exec(world, ld_argv)
   if prov_path != "" { let _ = fs_remove(world, prov_path) }
@@ -8822,8 +9078,20 @@ fn drv_link_objects_to(
   }
   let driver = drv_resolve_cc_driver(world, qbe_target, opts.has_cxx)
   let is_win_msvc = drv_is_windows_msvc_cc(world, qbe_target, driver)
+  let cache_dir = drv_resolve_cache_dir(world)
+  let cc_ver_cache : Map[String, String] = Map()
+  let oso_prefix = drv_cstub_oso_prefix(world, cache_dir, obj_paths, opts.objects)
   let prov_path = drv_prov_link_input(world, qbe_target, opts, is_win_msvc)?
   let (rc_ld, ld_detail) = if drv_use_direct_apple_ld(apple_tools, qbe_target, sysroot, opts) {
+    let (has_objc, has_repro) = drv_probe_apple_ld_repro_flags(
+      world,
+      cache_dir,
+      qbe_target,
+      apple_tools,
+      "",
+      opts,
+      cc_ver_cache,
+    )
     let ld_argv : Array[String] = [
       apple_tools.ld_bin,
       "-arch",
@@ -8838,6 +9106,16 @@ fn drv_link_objects_to(
       "-o",
       final_bin,
     ]
+    if has_repro {
+      ld_argv.push("-reproducible")
+    }
+    if has_objc {
+      ld_argv.push("-objc_stubs_small")
+    }
+    if oso_prefix.length() > 0 {
+      ld_argv.push("-oso_prefix")
+      ld_argv.push(oso_prefix)
+    }
     if sign_id != "" {
       ld_argv.push("-final_output")
       ld_argv.push(sign_id)
@@ -8865,6 +9143,15 @@ fn drv_link_objects_to(
     }
     rc_apple_ld
   } else {
+    let (has_objc, has_repro) = drv_probe_apple_ld_repro_flags(
+      world,
+      cache_dir,
+      qbe_target,
+      apple_tools,
+      driver,
+      opts,
+      cc_ver_cache,
+    )
     let (ld_argv, ld_rsp) = drv_build_cc_link_argv(
       world,
       qbe_target,
@@ -8878,6 +9165,9 @@ fn drv_link_objects_to(
       prov_path,
       final_bin,
       sign_id,
+      has_objc,
+      has_repro,
+      oso_prefix,
     )
     let rc_cc = drv_exec_tool(world, ld_argv, quiet)
     if ld_rsp.length() > 0 {
