@@ -10955,3 +10955,481 @@ test "W2-3: view sret runtime semantics across StrView, BytesView, ImmBytesView,
   assert_eq(bv_k.to_string(), "MNOP")
   assert_eq(taken.slice(0, 4).to_string(), "MNOP")
 }
+
+///|
+test "pir_inline_mut_params_ssa_wasm_and_negatives" {
+  let src =
+    #|pub val struct MPt { x : Int; y : Int }
+    #|pub struct MBox { mut n : Int }
+    #|pub fn bump(mut x : Int) -> Int {
+    #|  x = x + 1
+    #|  x
+    #|}
+    #|pub fn swap_ret(mut x : Int) -> Int {
+    #|  let old = x
+    #|  x = x + 10
+    #|  old
+    #|}
+    #|pub fn mut_then_val(mut x : Int, v : Int) -> Int {
+    #|  x = x + 5
+    #|  x + v
+    #|}
+    #|pub fn val_then_mut(v : Int, mut x : Int) -> Int {
+    #|  x = x + 5
+    #|  x + v
+    #|}
+    #|pub fn two_mut(mut a : Int, mut b : Int) -> Int {
+    #|  let t = a
+    #|  a = b
+    #|  b = t
+    #|  a + b
+    #|}
+    #|pub fn swap_g[T](mut a : T, mut b : T) -> Unit {
+    #|  let t = a
+    #|  a = b
+    #|  b = t
+    #|}
+    #|pub fn mid_bump(mut x : Int) -> Int {
+    #|  bump(mut x)
+    #|}
+    #|pub fn early_step(mut pos : Int, n : Int) -> Int {
+    #|  if pos >= n { return -1 }
+    #|  pos = pos + 1
+    #|  pos
+    #|}
+    #|pub fn iret_step(mut __iret_0 : Int, c : Bool) -> Int {
+    #|  if c {
+    #|    __iret_0 = 1
+    #|    return 10
+    #|  }
+    #|  __iret_0 = 2
+    #|  20
+    #|}
+    #|pub fn call_iret_probe(c : Bool) -> Int {
+    #|  let mut x = 0
+    #|  let r = iret_step(mut x, c)
+    #|  x * 100 + r
+    #|}
+    #|pub fn step_pt(mut p : MPt) -> MPt {
+    #|  let old = p
+    #|  p = MPt::{ x: p.x + 1, y: p.y + 2 }
+    #|  old
+    #|}
+    #|pub fn inc_box(mut b : MBox) -> Unit {
+    #|  b.n = b.n + 1
+    #|}
+    #|pub fn reset_box(mut b : MBox) -> Int {
+    #|  let old = b.n
+    #|  b = MBox::{ n: 42 }
+    #|  old
+    #|}
+    #|pub fn append_s(mut s : String) -> String {
+    #|  s = s + "!"
+    #|  s
+    #|}
+    #|pub fn push_arr(mut xs : Array[Int], v : Int) -> Int {
+    #|  xs.push(v)
+    #|  xs.length()
+    #|}
+    #|pub fn add_at_step(xs : Array[Int], mut pos : Int, mut acc : Int) -> Unit {
+    #|  acc = acc + xs[pos]
+    #|  pos = pos + 1
+    #|}
+    #|pub fn skip_ws_step(buf : Bytes, mut pos : Int) -> Bool {
+    #|  if pos < buf.length() && buf[pos] == 32.to_byte() {
+    #|    pos = pos + 1
+    #|    true
+    #|  } else {
+    #|    false
+    #|  }
+    #|}
+    #|pub fn call_loop_sum(xs : Array[Int]) -> Int {
+    #|  let mut pos = 0
+    #|  let mut acc = 0
+    #|  while pos < xs.length() {
+    #|    add_at_step(xs, mut pos, mut acc)
+    #|  }
+    #|  acc
+    #|}
+    #|pub fn call_loop_ws(buf : Bytes) -> Int {
+    #|  let mut pos = 0
+    #|  while pos < buf.length() && skip_ws_step(buf, mut pos) { () }
+    #|  pos
+    #|}
+    #|pub fn call_same_dest(n : Int) -> Int {
+    #|  let mut x = n
+    #|  x = swap_ret(mut x)
+    #|  x
+    #|}
+    #|pub fn call_order(n : Int) -> Int {
+    #|  let mut x = n
+    #|  let a = mut_then_val(mut x, x + 1)
+    #|  let b = val_then_mut(x + 1, mut x)
+    #|  a + b + x
+    #|}
+    #|pub fn call_multi_gen(a0 : Int, b0 : Int) -> Int {
+    #|  let mut a = a0
+    #|  let mut b = b0
+    #|  let s = two_mut(mut a, mut b)
+    #|  swap_g(mut b, mut a)
+    #|  s + a * 10 + b
+    #|}
+    #|pub fn call_nested_early(n : Int) -> Int {
+    #|  let mut x = 0
+    #|  let r1 = mid_bump(mut x)
+    #|  let r2 = early_step(mut x, n)
+    #|  r1 + r2 + x
+    #|}
+    #|pub fn call_structs_rc() -> Int {
+    #|  let mut p = MPt::{ x: 1, y: 2 }
+    #|  let old_p = step_pt(mut p)
+    #|  p = step_pt(mut p)
+    #|  let mut bx = MBox::{ n: 3 }
+    #|  inc_box(mut bx)
+    #|  let old_n = reset_box(mut bx)
+    #|  let mut s = "hi"
+    #|  s = append_s(mut s)
+    #|  let mut xs : Array[Int] = [1]
+    #|  let mut j = 0
+    #|  let mut n = 0
+    #|  while j < 3 {
+    #|    n = push_arr(mut xs, j)
+    #|    j = j + 1
+    #|  }
+    #|  old_p.x + p.y + old_n + bx.n + s.length() + n
+    #|}
+    #|pub fn neg_field(n : Int) -> Int {
+    #|  let mut bx = MBox::{ n: n }
+    #|  bump(mut bx.n)
+    #|}
+  let cr = check_source_files_full("inmut", ["main.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let rel = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "amd64_sysv").ssa
+  let wrel = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "wasm32").ssa
+  let dev = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, false, "amd64_sysv").ssa
+  for ssa in [rel, wrel] {
+    let ls = pir_test_extract_fn_ssa(ssa, "$pion_fn_call_loop_sum(")
+    assert_true(ls.length() > 0 && !ls.contains("$pion_fn_add_at_step("), ls)
+    let lw = pir_test_extract_fn_ssa(ssa, "$pion_fn_call_loop_ws(")
+    assert_true(lw.length() > 0 && !lw.contains("$pion_fn_skip_ws_step("), lw)
+    let sd = pir_test_extract_fn_ssa(ssa, "$pion_fn_call_same_dest(")
+    assert_true(sd.length() > 0 && !sd.contains("$pion_fn_swap_ret("), sd)
+    let co = pir_test_extract_fn_ssa(ssa, "$pion_fn_call_order(")
+    assert_true(co.length() > 0 && !co.contains("$pion_fn_mut_then_val(") && !co.contains("$pion_fn_val_then_mut("), co)
+    let cm = pir_test_extract_fn_ssa(ssa, "$pion_fn_call_multi_gen(")
+    assert_true(cm.length() > 0 && !cm.contains("$pion_fn_two_mut(") && !cm.contains("$pion_fn_swap_g"), cm)
+    let cn = pir_test_extract_fn_ssa(ssa, "$pion_fn_call_nested_early(")
+    assert_true(cn.length() > 0 && !cn.contains("$pion_fn_mid_bump(") && !cn.contains("$pion_fn_bump(") && !cn.contains("$pion_fn_early_step("), cn)
+    let ip = pir_test_extract_fn_ssa(ssa, "$pion_fn_call_iret_probe(")
+    assert_true(ip.length() > 0 && !ip.contains("$pion_fn_iret_step("), ip)
+    let cs = pir_test_extract_fn_ssa(ssa, "$pion_fn_call_structs_rc(")
+    assert_true(cs.length() > 0 && !cs.contains("$pion_fn_step_pt(") && !cs.contains("$pion_fn_inc_box(") && !cs.contains("$pion_fn_reset_box(") && !cs.contains("$pion_fn_append_s(") && !cs.contains("$pion_fn_push_arr("), cs)
+    let nf = pir_test_extract_fn_ssa(ssa, "$pion_fn_neg_field(")
+    assert_true(nf.contains("$pion_fn_bump("), "field-path mut arg must not inline:\n" + nf)
+  }
+  assert_true(pir_test_extract_fn_ssa(dev, "$pion_fn_call_same_dest(").contains("$pion_fn_swap_ret("), "dev must not inline mut fns")
+  assert_true(pir_test_extract_fn_ssa(dev, "$pion_fn_call_multi_gen(").contains("$pion_fn_two_mut("), "dev must not inline mut fns")
+  assert_true(pir_test_extract_fn_ssa(dev, "$pion_fn_call_structs_rc(").contains("$pion_fn_append_s("), "dev must not inline mut fns")
+  assert_true(pir_test_extract_fn_ssa(dev, "$pion_fn_call_iret_probe(").contains("$pion_fn_iret_step("), "dev must not inline mut fns")
+  // Direct PIR duplicate mut_outs negative check (source-level is also rejected by E_VERIFY_ALIASING).
+  let dup_src = "pub fn two_mut(mut a : Int, mut b : Int) -> Int {\n  let t = a\n  a = b\n  b = t\n  a + b\n}\n"
+  let dup_cr = check_source_files_full("inmut_dup", ["main.pion"], [dup_src])
+  assert_true(dup_cr.diagnostics.length() == 0, check_result_to_json(dup_cr.diagnostics))
+  let dup_lg = pir_lg_new(dup_cr.tc, true)
+  let dup_g = qbe_new(dup_cr.tc, true, false)
+  let dup_key = "fn:inmut_dup::two_mut"
+  let dup_call = LSCall("r", TInt, CItem(dup_key, [], []), [AMut(LVar("x", TInt)), AMut(LVar("x", TInt))], ["x", "x"], false, EMPTY_SPAN)
+  let dup_blk = LBlock::{ stmts: [dup_call], tail: Some(LVar("r", TInt)) }
+  let dup_lfn = LFnDef::{
+    key: "fn:inmut_dup::caller", pkg: "inmut_dup", lean_name: "caller", type_params: [], bounds: [], eq_tparams: [],
+    params: [LParam::{ name: "x", ty: TInt, is_mut: true }, LParam::{ name: "y", ty: TInt, is_mut: true }], ret_ty: TInt, body: dup_blk,
+    var_tys: Map([]), var_spans: Map([]), callees: [], has_debug_assert: false,
+  }
+  let dup_mv : Map[String, Bool] = Map([])
+  dup_mv.set("x", true)
+  dup_mv.set("y", true)
+  let dup_opt = pir_opt_inline_block_in(pir_new_inline_ctx_for_fn(dup_g, dup_lg, dup_lfn, "fn:inmut_dup::caller"), dup_blk, dup_mv, 0, Map([]))
+  assert_true(dup_opt.stmts.length() == 1 && (match dup_opt.stmts[0] { LSCall(_, _, CItem("fn:inmut_dup::two_mut", _, _), _, _, _, _) => true; _ => false }), "PIR must refuse duplicate mut_outs")
+  let ok_call = LSCall("r", TInt, CItem(dup_key, [], []), [AMut(LVar("x", TInt)), AMut(LVar("y", TInt))], ["x", "y"], false, EMPTY_SPAN)
+  let ok_blk = LBlock::{ stmts: [ok_call], tail: Some(LVar("r", TInt)) }
+  let ok_opt = pir_opt_inline_block_in(pir_new_inline_ctx_for_fn(dup_g, dup_lg, dup_lfn, "fn:inmut_dup::caller"), ok_blk, dup_mv, 0, Map([]))
+  assert_true(ok_opt.stmts.length() > 1, "PIR must inline distinct mut_outs in release")
+  // Cross-package mut param function must stay uninlined.
+  let mlib_cr = check_source_files_with_imports("mlib", ["mlib.pion"], ["pub fn xp_bump(mut x : Int) -> Int {\n  x = x + 1\n  x\n}\n"], [], true)
+  assert_true(mlib_cr.diagnostics.length() == 0, check_result_to_json(mlib_cr.diagnostics))
+  let xcr = check_source_files_with_imports("mapp", ["mapp.pion"], ["import \"mlib\"\npub fn use_xp(n : Int) -> Int {\n  let mut x = n\n  mlib::xp_bump(mut x)\n}\n"], [imported_pkg_new("mlib", mlib_cr.tc)], true)
+  assert_true(xcr.diagnostics.length() == 0, check_result_to_json(xcr.diagnostics))
+  let xssa = emit_qbe_package_multi_for_target(xcr.pkg, xcr.tc, true, false, ["mlib"], false).ssa
+  assert_true(pir_test_extract_fn_ssa(xssa, "$pion_pkg_mapp_fn_use_xp(").contains("$pion_pkg_mlib_fn_xp_bump("), "xpkg mut fn must not inline")
+  // Source-level duplicate mut arg & closure capturing a mut parameter are rejected by the checker.
+  let dneg = check_source_files_full("inmut_dneg", ["main.pion"], [dup_src + "pub fn bad(n : Int) -> Int {\n  let mut x = n\n  two_mut(mut x, mut x)\n}\n"])
+  assert_true(dneg.diagnostics.length() > 0 && check_result_to_json(dneg.diagnostics).contains("E_VERIFY_ALIASING"), "duplicate mut arg must fail E_VERIFY_ALIASING")
+  let cneg = check_source_files_full("inmut_cap", ["main.pion"], ["pub fn bad(mut x : Int) -> Int {\n  let f = fn() -> Int { x }\n  f()\n}\n"])
+  assert_true(cneg.diagnostics.length() > 0, "closure capturing mut param must fail typecheck")
+  // Boxed closure-captured caller `mut` vars (direct, nested, let-bound, and inside an inlined helper)
+  // must stay copy-in/copy-out calls so intermediate writes do not leak into the shared cell before return.
+  let mc_src =
+    #|fn priv_mut_clo(mut x : Int, f : () -> Int) -> Int {
+    #|  x = x + 10
+    #|  x + f()
+    #|}
+    #|fn wrap_mut_clo() -> Int {
+    #|  let mut x = 1
+    #|  priv_mut_clo(mut x, fn() { x })
+    #|}
+    #|pub fn call_mut_clo1() -> Int {
+    #|  let mut x = 1
+    #|  priv_mut_clo(mut x, fn() { x })
+    #|}
+    #|pub fn call_mut_clo2() -> Int {
+    #|  let mut x = 1
+    #|  priv_mut_clo(mut x, fn() { let g = fn() { x }; g() })
+    #|}
+    #|pub fn call_mut_clo3() -> Int {
+    #|  let mut x = 1
+    #|  let f = fn() { x }
+    #|  priv_mut_clo(mut x, f)
+    #|}
+    #|pub fn call_mut_clo4() -> Int {
+    #|  let mut k = 0
+    #|  let mut s = 0
+    #|  while k < 2 {
+    #|    s = s + wrap_mut_clo()
+    #|    k = k + 1
+    #|  }
+    #|  s
+    #|}
+  let mc_cr = check_source_files_full("inmut_mc", ["main.pion"], [mc_src])
+  assert_true(mc_cr.diagnostics.length() == 0, check_result_to_json(mc_cr.diagnostics))
+  for tgt in ["amd64_sysv", "wasm32"] {
+    let mc_ssa = emit_qbe_package_with_tc_target(mc_cr.pkg, mc_cr.tc, true, tgt).ssa
+    for cname in ["$pion_fn_call_mut_clo1(", "$pion_fn_call_mut_clo2(", "$pion_fn_call_mut_clo3("] {
+      let mc_fn = pir_test_extract_fn_ssa(mc_ssa, cname)
+      assert_true(mc_fn.contains("$pion_fn_priv_mut_clo("), "boxed mut var must not inline " + cname + ":\n" + mc_fn)
+    }
+    let mc4 = pir_test_extract_fn_ssa(mc_ssa, "$pion_fn_call_mut_clo4(")
+    let wm = pir_test_extract_fn_ssa(mc_ssa, "$pion_fn_wrap_mut_clo(")
+    assert_true(
+      mc4.contains("$pion_fn_priv_mut_clo(") || (mc4.contains("$pion_fn_wrap_mut_clo(") && wm.contains("$pion_fn_priv_mut_clo(")),
+      "boxed mut var inside helper must not inline:\n" + mc4 + "\n" + wm,
+    )
+  }
+}
+
+///|
+fn w21a_iret_step(mut __iret_0 : Int, c : Bool) -> Int {
+  if c {
+    __iret_0 = 1
+    return 10
+  }
+  __iret_0 = 2
+  20
+}
+
+///|
+fn w21a_iret_probe(c : Bool) -> Int {
+  let mut x = 0
+  let r = w21a_iret_step(mut x, c)
+  x * 100 + r
+}
+
+///|
+fn w21a_early_write(mut pos : Int, c : Bool) -> Int {
+  if c {
+    pos = pos + 3
+    return 10
+  }
+  pos = pos + 1
+  20
+}
+
+///|
+fn w21a_early_rc(mut s : String, c : Bool) -> String {
+  if c {
+    s = s + "_early"
+    return s
+  }
+  s = s + "_late"
+  s
+}
+
+///|
+fn w21a_swap_ret(mut x : Int) -> Int {
+  let old = x
+  x = x + 10
+  old
+}
+
+///|
+fn w21a_mut_then_val(mut x : Int, v : Int) -> Int {
+  x = x + 5
+  x + v
+}
+
+///|
+fn w21a_val_then_mut(v : Int, mut x : Int) -> Int {
+  x = x + 5
+  x + v
+}
+
+///|
+fn w21a_two_mut(mut a : Int, mut b : Int) -> Int {
+  let t = a
+  a = b
+  b = t
+  a * 10 + b
+}
+
+///|
+fn w21a_bump(mut x : Int) -> Int {
+  x = x + 1
+  x
+}
+
+///|
+fn w21a_mid_bump(mut x : Int) -> Int {
+  w21a_bump(mut x)
+}
+
+///|
+fn w21a_append_s(mut s : String) -> String {
+  s = s + "!"
+  s
+}
+
+///|
+fn w21a_add_at_step(xs : Array[Int], mut pos : Int, mut acc : Int) -> Unit {
+  acc = acc + xs[pos]
+  pos = pos + 1
+}
+
+///|
+// Callers are regular functions so `pionc test --release` inlines into them
+// (`test` bodies emit with an empty `self_key` and skip top-level PIR inlining).
+fn w21a_early_write_probe(c : Bool) -> (Int, Int) {
+  let mut p = 5
+  let r = w21a_early_write(mut p, c)
+  (r, p)
+}
+
+///|
+fn w21a_early_write_same_dest() -> Int {
+  let mut p = 5
+  p = w21a_early_write(mut p, true)
+  p
+}
+
+///|
+fn w21a_early_rc_probe(init : String, c : Bool) -> (String, String) {
+  let mut s = init
+  let r = w21a_early_rc(mut s, c)
+  (r, s)
+}
+
+///|
+fn w21a_swap_ret_probe() -> (Int, Int, Int) {
+  let mut sx = 7
+  let r = w21a_swap_ret(mut sx)
+  let mut sd = 7
+  sd = w21a_swap_ret(mut sd)
+  (r, sx, sd)
+}
+
+///|
+fn w21a_order_probe() -> (Int, Int, Int) {
+  let mut ox = 1
+  let a = w21a_mut_then_val(mut ox, ox + 1)
+  let b = w21a_val_then_mut(ox + 1, mut ox)
+  (a, b, ox)
+}
+
+///|
+fn w21a_multi_nested_probe() -> (Int, Int, Int, Int, Int) {
+  let mut a = 3
+  let mut b = 7
+  let mr = w21a_two_mut(mut a, mut b)
+  let mut nx = 4
+  let nr = w21a_mid_bump(mut nx)
+  (mr, a, b, nr, nx)
+}
+
+///|
+fn w21a_append_s_probe() -> (String, String, String, String) {
+  let mut s = "hi"
+  let r = w21a_append_s(mut s)
+  let s1 = s
+  s = w21a_append_s(mut s)
+  let mut ls = "a"
+  let mut k = 0
+  while k < 3 {
+    let _ = w21a_append_s(mut ls)
+    k = k + 1
+  }
+  (r, s1, s, ls)
+}
+
+///|
+fn w21a_sum_probe(xs : Array[Int]) -> (Int, Int) {
+  let mut pos = 0
+  let mut acc = 0
+  while pos < xs.length() {
+    w21a_add_at_step(xs, mut pos, mut acc)
+  }
+  (pos, acc)
+}
+
+///|
+test "W2-1a: inline mut-param runtime semantics" {
+  // __iret_0 name-collision guard.
+  assert_eq(w21a_iret_probe(true), 110)
+  assert_eq(w21a_iret_probe(false), 220)
+
+  // Early-return paths must still write back mut params (and same-dest assignment wins).
+  let (ew_t_r, ew_t_p) = w21a_early_write_probe(true)
+  assert_eq(ew_t_r, 10)
+  assert_eq(ew_t_p, 8)
+  let (ew_f_r, ew_f_p) = w21a_early_write_probe(false)
+  assert_eq(ew_f_r, 20)
+  assert_eq(ew_f_p, 6)
+  assert_eq(w21a_early_write_same_dest(), 10)
+
+  // Early-return with RC String reassignment.
+  let (er_t_r, er_t_s) = w21a_early_rc_probe("a", true)
+  assert_eq(er_t_r, "a_early")
+  assert_eq(er_t_s, "a_early")
+  let (er_f_r, er_f_s) = w21a_early_rc_probe("b", false)
+  assert_eq(er_f_r, "b_late")
+  assert_eq(er_f_s, "b_late")
+
+  // Same-dest assignment (`x = f(mut x)`) applies return value after writeback.
+  let (sr, sx, sd) = w21a_swap_ret_probe()
+  assert_eq(sr, 7)
+  assert_eq(sx, 17)
+  assert_eq(sd, 7)
+
+  // Argument evaluation order: AVal reads pre-call value of mut arg.
+  let (oa, ob, ox) = w21a_order_probe()
+  assert_eq(oa, 8)
+  assert_eq(ob, 18)
+  assert_eq(ox, 11)
+
+  // Multiple mut params and nested mut-param call.
+  let (mr, a, b, nr, nx) = w21a_multi_nested_probe()
+  assert_eq(mr, 73)
+  assert_eq(a, 7)
+  assert_eq(b, 3)
+  assert_eq(nr, 5)
+  assert_eq(nx, 5)
+
+  // RC String reassignment (separate dest, same dest, and loop).
+  let (rs, s1, s2, ls) = w21a_append_s_probe()
+  assert_eq(rs, "hi!")
+  assert_eq(s1, "hi!")
+  assert_eq(s2, "hi!!")
+  assert_eq(ls, "a!!!")
+
+  // Array index loop accumulation with two mut params.
+  let (pos, acc) = w21a_sum_probe([3, 7, 11, 19, 23])
+  assert_eq(pos, 5)
+  assert_eq(acc, 63)
+}
