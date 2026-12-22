@@ -85,16 +85,30 @@ else
 fi
 
 # Wasm32: allocator_stats / allocator_slab_class_stats link against the host
-# stubs of runtime/pion_wasm_rt.mjs (all zero, no classes).
+# stubs of runtime/pion_wasm_rt.mjs (all zero, no classes), and target-info
+# APIs compile to pure Pion with zero `pion_os_*` host imports.
 if command -v node > /dev/null 2>&1; then
-  WASM_OUT=$("$PIONC" run --target wasm32 "$ROOT_DIR/std/os/e2e/wasm_alloc" | tr -d '\r')
-  if [ "$WASM_OUT" != "wasm alloc stats 0 0 0 0 0 0 0 0 classes 0" ]; then
-    echo "FAIL: std/os allocator stats on wasm32: '$WASM_OUT'" >&2
+  WASM_MOD="$TMP_DIR/wasm_alloc.wasm"
+  "$PIONC" build --target wasm32 -o "$WASM_MOD" "$ROOT_DIR/std/os/e2e/wasm_alloc"
+  WASM_BAD_IMPORTS=$(node -e '
+    const fs = require("fs");
+    const mod = new WebAssembly.Module(fs.readFileSync(process.argv[1]));
+    const bad = WebAssembly.Module.imports(mod).filter(i => i.name.startsWith("pion_os_"));
+    if (bad.length > 0) console.log(bad.map(i => i.module + "." + i.name).join(","));
+  ' "$WASM_MOD")
+  if [ -n "$WASM_BAD_IMPORTS" ]; then
+    echo "FAIL: std/os wasm32 unexpectedly imported: $WASM_BAD_IMPORTS" >&2
     exit 1
   fi
-  echo "std/os allocator stats on wasm32: $WASM_OUT"
+  WASM_OUT=$("$PIONC" run --target wasm32 "$ROOT_DIR/std/os/e2e/wasm_alloc" | tr -d '\r')
+  WASM_EXPECT=$(printf 'wasm alloc stats 0 0 0 0 0 0 0 0 classes 0\nwasm target false wasm32 wasm32 1')
+  if [ "$WASM_OUT" != "$WASM_EXPECT" ]; then
+    echo "FAIL: std/os wasm32 output mismatch: '$WASM_OUT'" >&2
+    exit 1
+  fi
+  echo "std/os wasm32: ok (zero pion_os_* imports)"
 else
-  echo "SKIP: std/os allocator stats on wasm32 (needs node)"
+  echo "SKIP: std/os allocator stats and target info on wasm32 (needs node)"
 fi
 
 # `?` on an IoError in a Result[_, String] function (#into to String).
