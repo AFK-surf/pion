@@ -149,10 +149,74 @@ test "workspace slice eligibility depends only on package and output options" {
     drv_ws_pkg_slice_count(true, true, false, false, "fp", 52) != 1 ||
     drv_ws_pkg_slice_count(false, false, false, false, "fp", 52) != 1 ||
     drv_ws_pkg_slice_count(false, true, true, false, "fp", 52) != 1 ||
-    drv_ws_pkg_slice_count(false, true, false, true, "fp", 52) != 1 ||
+    drv_ws_pkg_slice_count(false, true, false, true, "fp", 52) != 4 ||
     drv_ws_pkg_slice_count(false, true, false, false, "", 52) != 1 {
     panic("wrong workspace slice count")
   }
+}
+
+///|
+test "workspace slice syms merge separates non-empty slices with #unit and dedups #site" {
+  if drv_ws_merge_slice_syms(["", "", ""]) != "" {
+    panic("empty slices must merge to empty string")
+  }
+  let merged = drv_ws_merge_slice_syms([
+    "",
+    "#site:11\tpion_fn_a\talloc:str\tapp\ta.pion\t10\npion_clo_0\tclosure#0\tclosure\tapp\ta.pion\t12\n",
+    "",
+    "#site:11\tpion_fn_a\talloc:str\tapp\ta.pion\t10\n#site:22\tpion_fn_b\trc:inc\tapp\tb.pion\t20\npion_clo_0\tclosure#0\tclosure\tapp\tb.pion\t22\n",
+  ])
+  let expected = "#site:11\tpion_fn_a\talloc:str\tapp\ta.pion\t10\npion_clo_0\tclosure#0\tclosure\tapp\ta.pion\t12\n#unit\n#site:22\tpion_fn_b\trc:inc\tapp\tb.pion\t20\npion_clo_0\tclosure#0\tclosure\tapp\tb.pion\t22\n"
+  if merged != expected {
+    panic("unexpected merged slice syms:\n" + merged)
+  }
+  let parsed = prof_parse_sidecar_syms(merged)
+  if !parsed.contains(prof_ambig_key("pion_clo_0")) {
+    panic("distinct closure rows across slices must be marked ambiguous")
+  }
+  let s0 = parsed.get(prof_unit_sym("pion_clo_0", "app#0"))
+  let s1 = parsed.get(prof_unit_sym("pion_clo_0", "app#1"))
+  match (s0, s1) {
+    (Some(a), Some(b)) =>
+      if a.file != "a.pion" || a.line != 12 || b.file != "b.pion" || b.line != 22 {
+        panic("wrong per-slice closure locations")
+      }
+    _ => panic("missing per-slice closure unit entries")
+  }
+  let dup_only = drv_ws_merge_slice_syms([
+    "#site:11\tpion_fn_a\talloc:str\tapp\ta.pion\t10\npion_fn_a\ta\tfn\tapp\ta.pion\t9\n",
+    "#site:11\tpion_fn_a\talloc:str\tapp\ta.pion\t10\n",
+  ])
+  if dup_only.contains("#unit\n") {
+    panic("slice with only duplicate #site rows must not emit empty #unit:\n" + dup_only)
+  }
+}
+
+///|
+test "workspace slice syms collect allows empty slice, fails closed on missing, and cleans up" (w : World) {
+  let root = cas_batch_test_dir(w)
+  let p = root + "/sl_"
+  ws_fixture_write(w, p + "s0.syms", "")
+  ws_fixture_write(w, p + "s1.syms", "pion_fn_x\tx\tfn\tapp\tx.pion\t3\n")
+  match drv_ws_collect_slice_syms(w, p, 2) {
+    Some(parts) =>
+      if parts.length() != 2 || parts[0] != "" || parts[1] != "pion_fn_x\tx\tfn\tapp\tx.pion\t3\n" {
+        panic("unexpected collected slice syms")
+      }
+    None => panic("empty slice syms file must succeed")
+  }
+  if fs_exists(w, p + "s0.syms") || fs_exists(w, p + "s1.syms") {
+    panic("staged slice syms must be cleaned up on success")
+  }
+  ws_fixture_write(w, p + "s0.syms", "pion_fn_a\ta\tfn\tapp\ta.pion\t1\n")
+  ws_fixture_write(w, p + "s2.syms", "pion_fn_c\tc\tfn\tapp\tc.pion\t3\n")
+  if drv_ws_collect_slice_syms(w, p, 3) is Some(_) {
+    panic("missing slice syms must fail closed")
+  }
+  if fs_exists(w, p + "s0.syms") || fs_exists(w, p + "s2.syms") {
+    panic("staged slice syms must be cleaned up on failure")
+  }
+  drv_rm_rf(w, root)
 }
 
 ///|
