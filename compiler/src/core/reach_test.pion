@@ -1161,7 +1161,7 @@ test "reach: testres purity allowlist is exact and fail-closed" {
     "pion_alloc", "pion_rc_inc", "pion_rc_dec_x12", "pion_box2_m0025", "pion_box4_r", "pion_box1",
     "pion_str_eq", "pion_strbuf_to_str", "pion_arr_push", "pion_map_set", "pion_bytes_slice",
     "pion_panic", "pion_debug_assert", "pion_simd_find_str", "pion_math_sqrt", "pion_once_call",
-    "pion_mt_flag", "memcpy", "sqrt",
+    "pion_mt_flag", "pion_cur_tid", "memcpy", "memchr", "sqrt",
   ] {
     assert_true(reach_is_pure_ext_sym(s), "pure: " + s)
   }
@@ -1170,7 +1170,7 @@ test "reach: testres purity allowlist is exact and fail-closed" {
     "pion_fs_write_atomic_bytes", "pion_tcp_connect", "pion_poll_wait", "pion_sleep_ms",
     "pion_scope_spawn", "pion_enter_mt", "pion_mutex_lock", "pion_chan_send", "pion_chan_try_send", "pion_atomic_fetch_add",
     "pion_tl_get", "pion_rc_mg_load", "pion_ptr_read_i64", "pion_bytes_from_ptr", "pion_bytes_copy_to_ptr",
-    "pion_rt_allocator_stats", "pion_set_panic_hook", "pion_cur_tid", "puts", "printf", "write",
+    "pion_rt_allocator_stats", "pion_set_panic_hook", "puts", "printf", "write",
     "abs", "my_c_fn", "pion_rc_inc_x", "pion_rc_inc_xa", "pion_box6", "pion_box2_m00", "pion_box2_q",
     "pion_str_eq_evil", "", "pion_print",
   ] {
@@ -1680,4 +1680,43 @@ test "reach: cross-unit weak mutual recursion SCC and direct ReachUnit error cod
     Err(e) => assert_eq(e, "reach_corrupt")
     Ok(_) => panic("expected reach_corrupt for duplicate local in one unit")
   }
+}
+
+///|
+test "reach: pion_cur_tid and memchr stay pure and impure_reason tracks direct and init_consts taint" {
+  let mk_ssa = fn(body : String) -> String {
+    "function $pion_test_fn_0() {\n@s\n" + body + "    ret\n}\n"
+  }
+  let fp_of_ssa = fn(ssa : String) -> ReachPkgFingerprints {
+    let u = ReachBoundUnit::{
+      stable_pkg_id: "app",
+      logical_unit_id: "testobj",
+      chunk_idx: 0,
+      unit: reach_scan_ssa(ssa, "kt"),
+    }
+    match reach_compute_pkg_fingerprints([u], 0, ["t0"], false, [], false) {
+      Ok(fps) => fps
+      Err(e) => panic("unexpected err: " + e)
+    }
+  }
+
+  let ok_tid = fp_of_ssa(mk_ssa("    %_rc_mf =w loaduw $pion_mt_flag\n    %t =l call $pion_cur_tid()\n"))
+  assert_true(ok_tid.test_pure[0], "compiler-reserved pion_cur_tid and pion_mt_flag must stay pure")
+  assert_eq(ok_tid.impure_reason, "")
+
+  let ok_memchr = fp_of_ssa(mk_ssa("    %p =l call $memchr(l 0, w 35, l 0)\n"))
+  assert_true(ok_memchr.test_pure[0], "memchr must stay pure")
+  assert_eq(ok_memchr.impure_reason, "")
+
+  let imp_tl = fp_of_ssa(mk_ssa("    %p =l call $pion_tl_get(l 0)\n"))
+  assert_true(!imp_tl.test_pure[0], "pion_tl_get must remain impure")
+  assert_eq(imp_tl.impure_reason, "ext:pion_tl_get")
+
+  let init_imp_ssa =
+    "export function w $main() {\n@s\n    call $pion_pkg_init_consts()\n    ret 0\n}\n" +
+    "function $pion_pkg_init_consts() {\n@s\n    %t =l call $pion_clock_monotonic_us()\n    ret\n}\n" +
+    "function $pion_test_fn_0() {\n@s\n    ret\n}\n"
+  let init_imp = fp_of_ssa(init_imp_ssa)
+  assert_true(!init_imp.test_pure[0], "impure init_consts must taint test")
+  assert_eq(init_imp.impure_reason, "init:pion_pkg_init_consts->ext:pion_clock_monotonic_us")
 }

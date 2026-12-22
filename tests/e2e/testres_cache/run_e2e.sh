@@ -213,8 +213,10 @@ cp "$TMP_DIR/core_lib.orig" "$WS/core/lib.pion"
 echo "=== [4/8] World, clock, mutable global, extern \"C\" and failing tests are never cached ==="
 run_trace "$TMP_DIR/m1.txt" "$WS/mixed" || { cat "$TMP_DIR/m1.txt" >&2; fail "mixed cold"; }
 expect_line "$TMP_DIR/m1.txt" "[cas] testres=mixed hit=0 miss=1 impure=4" "mixed cold"
+grep -E '^\[cas\] testres-impure=mixed reason=' "$TMP_DIR/m1.txt" > /dev/null || { cat "$TMP_DIR/m1.txt" >&2; fail "mixed cold: missing testres-impure reason"; }
 run_trace "$TMP_DIR/m2.txt" "$WS/mixed" || { cat "$TMP_DIR/m2.txt" >&2; fail "mixed warm"; }
 expect_line "$TMP_DIR/m2.txt" "[cas] testres=mixed hit=1 miss=0 impure=4" "mixed warm"
+grep -E '^\[cas\] testres-impure=mixed reason=' "$TMP_DIR/m2.txt" > /dev/null || { cat "$TMP_DIR/m2.txt" >&2; fail "mixed warm: missing testres-impure reason"; }
 expect_line "$TMP_DIR/m2.txt" "[test] bins built=" "impure tests still link and run"
 expect_line "$TMP_DIR/m2.txt" "hello from world test" "World test ran again"
 for t in m_pure m_clock m_world m_mut_global m_extern; do
@@ -424,5 +426,38 @@ trace_release "$R/bigapp" "$R/capp"
 expect_line "$log" "testres=bigapp hit=0 miss=0 impure=2 reason=test_build_bin" build-bin
 reject_line "$log" REBUILD_REACH build-bin
 no_sidecars build-bin
+
+# A `--release` pure test that allocates RC heap values (triggering `inline_rc`'s
+# cached `%_rc_tid` prologue) must stay pure.
+mkdir -p "$R/rcmem"
+cat > "$R/rcmem/pion.toml" <<'EOF'
+[package]
+name = "rcmem"
+version = "0.1.0"
+EOF
+cat > "$R/rcmem/main.pion" <<'EOF'
+fn build_label(items : Array[String]) -> String {
+  let mut acc = ""
+  let mut i = 0
+  while i < items.length() {
+    acc = acc + items[i] + ":"
+    i = i + 1
+  }
+  acc
+}
+
+test "rc_prologue_pure" {
+  let items = ["alpha", "beta#1", "gamma"]
+  let s = build_label(items)
+  if !s.contains("#") {
+    panic("missing #")
+  }
+}
+EOF
+trace_release "$R/rcmem"
+expect_line "$log" "testres=rcmem hit=0 miss=1 impure=0" rcmem-cold
+trace_release "$R/rcmem"
+expect_line "$log" "testres=rcmem hit=1 miss=0 impure=0" rcmem-warm
+reject_line "$log" '\[test\] bins built=' rcmem-warm
 
 echo "testres_cache: all checks passed"
