@@ -2564,6 +2564,50 @@ fn pir_emit_array_lit_owned(pe : PirEmit, elems : Array[LExpr], ty : Ty, min_dep
 }
 
 ///|
+/// Emits (at most once per unit) a synthesized helper filling the `alloc8`
+/// part array for native 3..6-part `pion_str_concat_n` (bits 3..6) or
+/// 2..5-part `pion_str_concat_mix` (bits 7..10) calls.
+fn pir_ensure_str_concat_helper(g : QbeGen, is_mix : Bool, n : Int) -> String {
+  let bit = if is_mix { 1 << (n + 5) } else { 1 << n }
+  let name = if is_mix { "$__pion_str_m" + n.to_string() } else { "$__pion_str_c" + n.to_string() }
+  if (g.pir_helpers_emitted & bit) != 0 { return name }
+  g.pir_helpers_emitted = g.pir_helpers_emitted | bit
+  let sb = StringBuilder::new()
+  sb.write_string(qbe_synth_fn_kw(g) + "l " + name + "(")
+  let mut i = 0
+  while i < n {
+    if i > 0 { sb.write_string(", ") }
+    sb.write_string("l %a" + i.to_string())
+    i = i + 1
+  }
+  if is_mix { sb.write_string(", l %m") }
+  sb.write_string(") {\n@start\n    %s =l alloc8 " + (n * 8).to_string() + "\n    storel %a0, %s\n")
+  i = 1
+  while i < n {
+    sb.write_string("    %p" + i.to_string() + " =l add %s, " + (i * 8).to_string() + "\n    storel %a" + i.to_string() + ", %p" + i.to_string() + "\n")
+    i = i + 1
+  }
+  let tail = if is_mix { "$pion_str_concat_mix(l " + n.to_string() + ", l %s, l %m)\n" } else { "$pion_str_concat_n(l " + n.to_string() + ", l %s)\n" }
+  sb.write_string("    %r =l call " + tail + "    ret %r\n}\n\n")
+  g.extra_fns.push(sb.to_string())
+  name
+}
+
+///|
+fn pir_emit_str_concat_call(g : QbeGen, regs : Array[String], is_mix : Bool, int_mask : Int64) -> String {
+  let (out, h, sb) = (qbe_tmp(g), pir_ensure_str_concat_helper(g, is_mix, regs.length()), StringBuilder::new())
+  sb.write_string(out + " =l call " + h + "(")
+  let mut ri = 0
+  while ri < regs.length() {
+    if ri > 0 { sb.write_string(", ") }
+    sb.write_string("l " + regs[ri]); ri = ri + 1
+  }
+  if is_mix { sb.write_string(", l " + int_mask.to_string()) }
+  sb.write_string(")"); qbe_emit(g, sb.to_string())
+  out
+}
+
+///|
 /// Flattens chained `String + String + ...` expressions, folds adjacent string
 /// literals at compile time, drops empty `""` operands, and emits a single
 /// `$pion_str_concat_n` call for `>= 3` runtime parts (`$pion_str_concat_mix`
@@ -2668,8 +2712,13 @@ fn pir_emit_string_add(
   }
   let r = if use_mix && !use_spans {
     let n_parts = folded.length()
-    let arr_slot = qbe_tmp(g)
-    g.fn_allocs.write_string("    " + arr_slot + " =l alloc8 " + (n_parts * 8).to_string() + "\n")
+    let outline = n_parts >= 2 && n_parts <= 5
+    let arr_slot = if outline { "" } else {
+      let s = qbe_tmp(g)
+      g.fn_allocs.write_string("    " + s + " =l alloc8 " + (n_parts * 8).to_string() + "\n")
+      s
+    }
+    let regs : Array[String] = []
     let mut int_mask = 0L
     let mut pi = 0
     while pi < n_parts {
@@ -2687,12 +2736,16 @@ fn pir_emit_string_add(
         }
         other => pir_emit_expr_borrowed(pe, other, op_temps).reg
       }
-      qbe_emit4(g, "storel ", reg, ", ", pir_off_ptr(g, arr_slot, pi * 8))
+      if outline { regs.push(reg) } else { qbe_emit4(g, "storel ", reg, ", ", pir_off_ptr(g, arr_slot, pi * 8)) }
       pi = pi + 1
     }
-    let out = qbe_tmp(g)
-    qbe_emit(g, out + " =l call $pion_str_concat_mix(l " + n_parts.to_string() + ", l " + arr_slot + ", l " + int_mask.to_string() + ")")
-    out
+    if outline {
+      pir_emit_str_concat_call(g, regs, true, int_mask)
+    } else {
+      let out = qbe_tmp(g)
+      qbe_emit(g, out + " =l call $pion_str_concat_mix(l " + n_parts.to_string() + ", l " + arr_slot + ", l " + int_mask.to_string() + ")")
+      out
+    }
   } else if use_spans {
     let n_parts = folded.length()
     let spans_slot = qbe_tmp(g)
@@ -2758,22 +2811,24 @@ fn pir_emit_string_add(
     out
   } else {
     let n_parts = folded.length()
-    let arr_slot = qbe_tmp(g)
-    g.fn_allocs.write_string("    ")
-    g.fn_allocs.write_string(arr_slot)
-    g.fn_allocs.write_string(" =l alloc8 ")
-    g.fn_allocs.write_string((n_parts * 8).to_string())
-    g.fn_allocs.write_string("\n")
-    let mut pi = 0
-    while pi < n_parts {
-      let pv = pir_emit_expr_borrowed(pe, folded[pi], op_temps)
-      let sp = pir_off_ptr(g, arr_slot, pi * 8)
-      qbe_emit4(g, "storel ", pv.reg, ", ", sp)
-      pi = pi + 1
+    if !g.target_wasm && n_parts >= 3 && n_parts <= 6 {
+      let regs : Array[String] = []
+      let mut pi = 0
+      while pi < n_parts { regs.push(pir_emit_expr_borrowed(pe, folded[pi], op_temps).reg); pi = pi + 1 }
+      pir_emit_str_concat_call(g, regs, false, 0L)
+    } else {
+      let arr_slot = qbe_tmp(g)
+      g.fn_allocs.write_string("    " + arr_slot + " =l alloc8 " + (n_parts * 8).to_string() + "\n")
+      let mut pi = 0
+      while pi < n_parts {
+        let pv = pir_emit_expr_borrowed(pe, folded[pi], op_temps)
+        qbe_emit4(g, "storel ", pv.reg, ", ", pir_off_ptr(g, arr_slot, pi * 8))
+        pi = pi + 1
+      }
+      let out = qbe_tmp(g)
+      pir_emit6(g, out, " =l call $pion_str_concat_n(l ", n_parts.to_string(), ", l ", arr_slot, ")")
+      out
     }
-    let out = qbe_tmp(g)
-    pir_emit6(g, out, " =l call $pion_str_concat_n(l ", n_parts.to_string(), ", l ", arr_slot, ")")
-    out
   }
   pir_drop_temps(pe, op_temps)
   if is_borrowed {

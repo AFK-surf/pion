@@ -54,9 +54,15 @@ def body(name):
     m = re.search(r"function [^\n]*\$pion_fn_" + name + r"\(.*?\n}\n", ssa, re.S)
     assert m, f"p109 {sys.argv[2]}: no function {name} in SSA"
     return m.group(0)
+outlined = {"hot3": 3, "hot4": 4, "hot5": 5, "widths64": 5, "widths32": 3}
 for name in ("hot3", "hot4", "hot5", "hot6", "hot7", "hot8", "same_recv", "wide9", "widths64", "widths32", "wide64"):
     b = body(name)
-    assert "call $pion_str_concat_mix(" in b, f"p109 {sys.argv[2]}: {name} must call pion_str_concat_mix:\n{b}"
+    if name in outlined:
+        n = outlined[name]
+        assert f"call $__pion_str_m{n}(" in b, f"p109 {sys.argv[2]}: {name} must call $__pion_str_m{n}:\n{b}"
+        assert f"function l $__pion_str_m{n}(" in ssa and f"call $pion_str_concat_mix(l {n}, l %s, l %m)" in ssa, f"p109 {sys.argv[2]}: missing helper $__pion_str_m{n}"
+    else:
+        assert "call $pion_str_concat_mix(" in b, f"p109 {sys.argv[2]}: {name} must call pion_str_concat_mix:\n{b}"
     for bad in ("$pion_int_to_str(", "$pion_strbuf_push_int(", "$pion_str_concat_n("):
         assert bad not in b, f"p109 {sys.argv[2]}: {name} must not call {bad}:\n{b}"
 w64 = body("wide64")
@@ -73,7 +79,7 @@ if command -v node >/dev/null 2>&1; then
     FLAG=""
     [ "$MODE" = "release" ] && FLAG="--release"
     "$PIONC" build $FLAG --target wasm32 --emit-ssa "$TMP_DIR/w$MODE.ssa" -o "$TMP_DIR/$MODE.wasm" "$SRC"
-    if grep -q 'pion_strbuf_push_int\|pion_str_concat_mix' "$TMP_DIR/w$MODE.ssa"; then
+    if grep -q 'pion_strbuf_push_int\|pion_str_concat_mix\|\$__pion_str_' "$TMP_DIR/w$MODE.ssa"; then
       echo "FAIL: p109 wasm32 $MODE uses a native-only concatenation" >&2
       exit 1
     fi
