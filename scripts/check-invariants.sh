@@ -56,6 +56,7 @@ MAX_PIONC_BYTES = 10 * 1024 * 1024  # 10 MB runaway code-bloat ceiling
 # Match within one directory so splits stay charged to their family.
 HOTSPOT_LIMITS = {
     "cli/ws_dag*.pion": 8210,
+    "core/borrow*.pion": 4750,
     "core/sig_p2.pion": 9750,
     "core/sig_p3.pion": 8640,
     "core/sig*.pion": 26950,
@@ -1724,12 +1725,37 @@ def run_self_test() -> int:
         os.remove(qbe_postopt_f)
         os.remove(qbe_other_f)
 
+        # Case 14: HOTSPOT_LIMITS core/borrow*.pion boundary, split files, and _test.pion exemption.
+        borrow_core_dir = os.path.join(tmp, "compiler", "src", "core")
+        borrow_a_f = os.path.join(borrow_core_dir, "borrow_a.pion")
+        borrow_b_f = os.path.join(borrow_core_dir, "borrow_b.pion")
+        borrow_test_f = os.path.join(borrow_core_dir, "borrow_a_test.pion")
+        with open(borrow_a_f, "w") as f:
+            f.write("\n" * 2500)
+        with open(borrow_b_f, "w") as f:
+            f.write("\n" * 2250)
+        with open(borrow_test_f, "w") as f:
+            f.write("\n" * 500)
+        errs = check_repo(tmp)
+        if any("[loc-budget] compiler/src/core/borrow*.pion" in e for e in errs):
+            print("FAIL self-test: rejected core/borrow*.pion at exactly 4750 non-test LOC", file=sys.stderr)
+            return 1
+        with open(borrow_b_f, "a") as f:
+            f.write("\n")
+        errs = check_repo(tmp)
+        if not any("[loc-budget] compiler/src/core/borrow*.pion is 4751 non-test LOC (limit <= 4750)" in e for e in errs):
+            print(f"FAIL self-test: failed to catch core/borrow*.pion 4751 LOC overflow: {errs}", file=sys.stderr)
+            return 1
+        os.remove(borrow_a_f)
+        os.remove(borrow_b_f)
+        os.remove(borrow_test_f)
+
     seam_errs = index_writes_self_test() + cli_seams_self_test() + cas_class_self_test() + tmp_names_self_test() + pionc_build_self_test() + size_rows_self_test() + trap_exec_self_test() + sh_func_env_leak_self_test() + rc_stubs_self_test() + rc_stubs_x64_self_test()
     if seam_errs:
         for e in seam_errs:
             print("FAIL self-test: " + e, file=sys.stderr)
         return 1
-    print("[PASS] check-invariants.sh --self-test (clean + 5 indexed tables + 4 hotspot LOC boundaries + 13 violation gates + borrow cert bridge: 13 violations, 2 accepted forms + cli seams: 14 violations, 7 accepted forms + cas class: 12 violations + tmp names: 5 violations + pionc build: 4 violations + size rows: 7 violations + trap exec: 5 violations + sh func env leak: 22 violations + rc stubs: 7 violations + rc stubs x64: 12 violations)")
+    print("[PASS] check-invariants.sh --self-test (clean + 5 indexed tables + 5 hotspot LOC boundaries + 13 violation gates + borrow cert bridge: 13 violations, 2 accepted forms + cli seams: 14 violations, 7 accepted forms + cas class: 12 violations + tmp names: 5 violations + pionc build: 4 violations + size rows: 7 violations + trap exec: 5 violations + sh func env leak: 22 violations + rc stubs: 7 violations + rc stubs x64: 12 violations)")
     return 0
 
 
