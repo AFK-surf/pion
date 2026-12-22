@@ -508,6 +508,88 @@ done
 # A refused port, once: the connect (std/dial outside Apple) and its error text.
 "$TMP/tls_e2e" refused || { echo "FAIL: std/tls refused connect" >&2; exit 1; }
 
+# Server immediate tls_close after writing 8 MiB must deliver all bytes to an
+# OpenSSL client (with slow reads) without truncating queued TLS records, small
+# closes must not stall, and close against a silent peer must stay bounded.
+# Uses a separate RSA-2048 certificate so this check is independent of EC key
+# handling in platform server backends. (Skipped where tls_listen is unsupported.)
+openssl req -x509 -newkey rsa:2048 -nodes -days 1 \
+  -config "$TMP/req.cnf" \
+  -keyout "$TMP/serverclose_key.pem" -out "$TMP/serverclose_cert.pem" 2>/dev/null
+SSL_CERT_FILE="$TMP/serverclose_cert.pem" "$PYTHON" - "$TMP/tls_e2e" "$TMP/serverclose_cert.pem" "$TMP/serverclose_key.pem" <<'PYEOF' || { echo "FAIL: std/tls server immediate close tail integrity" >&2; exit 1; }
+import socket, ssl, subprocess, sys, time
+exe, cert, key = sys.argv[1:4]
+count = 64
+total = 8388608
+proc = subprocess.Popen(
+    [exe, "serverclose", cert, key, str(count)],
+    stdout=subprocess.PIPE,
+    stderr=subprocess.PIPE,
+    text=True,
+)
+try:
+    line = proc.stdout.readline().strip()
+    if not line:
+        err = proc.stderr.read()
+        sys.exit(f"serverclose exited before printing port (err={err!r})")
+    port = int(line)
+    if port < 0:
+        rc = proc.wait(timeout=10)
+        if rc != 0:
+            sys.exit(f"serverclose unsupported exit rc={rc}")
+        print("std/tls serverclose: skipped (no TLS server on this platform)")
+        sys.exit(0)
+    ctx = ssl.create_default_context(cafile=cert)
+    for i in range(count):
+        raw = socket.create_connection(("127.0.0.1", port), timeout=5)
+        with ctx.wrap_socket(raw, server_hostname="localhost", suppress_ragged_eofs=False) as s:
+            s.settimeout(5)
+            s.sendall(b"GET /big HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            got = 0
+            last_pause = 0
+            while True:
+                chunk = s.recv(65536)
+                if not chunk:
+                    break
+                got += len(chunk)
+                if got - last_pause >= 524288:
+                    last_pause = got
+                    time.sleep(0.0005)
+            if got != total:
+                sys.exit(f"serverclose iter {i}: got {got} of {total} bytes (short by {total - got})")
+    # Fast-close loop: 16 small responses must complete without stalling.
+    t_small = time.monotonic()
+    for i in range(16):
+        raw = socket.create_connection(("127.0.0.1", port), timeout=5)
+        with ctx.wrap_socket(raw, server_hostname="localhost", suppress_ragged_eofs=False) as s:
+            s.settimeout(5)
+            s.sendall(b"GET /small HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            got = 0
+            while True:
+                chunk = s.recv(1024)
+                if not chunk:
+                    break
+                got += len(chunk)
+            if got != 16:
+                sys.exit(f"serverclose small iter {i}: got {got} of 16 bytes")
+    small_ms = (time.monotonic() - t_small) * 1000.0
+    if small_ms >= 2000.0:
+        sys.exit(f"serverclose 16x16B took {small_ms:.1f}ms (expected no stall)")
+    # Silent peer: send request, hold socket open until server closes on its own.
+    raw = socket.create_connection(("127.0.0.1", port), timeout=5)
+    with ctx.wrap_socket(raw, server_hostname="localhost", suppress_ragged_eofs=False) as s:
+        s.settimeout(5)
+        s.sendall(b"GET /silent HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        rc = proc.wait(timeout=10)
+    if rc != 0:
+        sys.exit(f"serverclose failed rc={rc} stderr={proc.stderr.read()!r}")
+    print(f"std/tls serverclose: {count}x8MiB slow-read immediate close ok; 16x16B={small_ms:.1f}ms; silent-peer close bounded")
+finally:
+    if proc.poll() is None:
+        proc.kill()
+        proc.wait(timeout=5)
+PYEOF
+
 # macOS: the frameworks are opened on first use, never linked (`csrc/tls_macos.c`):
 # the only dynamic dependency is libSystem, and a framework table that cannot be
 # completed makes every entry point fail with the same error, without leaks.

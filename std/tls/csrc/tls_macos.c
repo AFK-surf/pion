@@ -73,7 +73,10 @@ extern SecIdentityRef SecIdentityCreate(
 #define PION_MAC_FW_SYMS(X) \
   X(NW, _nw_content_context_default_message) \
   X(NW, _nw_parameters_configure_protocol_default_configuration) \
+  X(NW, _nw_parameters_configure_protocol_disable) \
   X(NW, nw_connection_cancel) \
+  X(NW, nw_connection_copy_current_path) \
+  X(NW, nw_connection_copy_endpoint) \
   X(NW, nw_connection_copy_protocol_metadata) \
   X(NW, nw_connection_create) \
   X(NW, nw_connection_receive) \
@@ -82,8 +85,19 @@ extern SecIdentityRef SecIdentityCreate(
   X(NW, nw_connection_set_state_changed_handler) \
   X(NW, nw_connection_start) \
   X(NW, nw_endpoint_create_host) \
+  X(NW, nw_endpoint_get_address) \
+  X(NW, nw_endpoint_get_type) \
   X(NW, nw_error_get_error_code) \
   X(NW, nw_error_get_error_domain) \
+  X(NW, nw_framer_copy_local_endpoint) \
+  X(NW, nw_framer_copy_remote_endpoint) \
+  X(NW, nw_framer_create_definition) \
+  X(NW, nw_framer_create_options) \
+  X(NW, nw_framer_parse_output) \
+  X(NW, nw_framer_pass_through_input) \
+  X(NW, nw_framer_set_cleanup_handler) \
+  X(NW, nw_framer_set_output_handler) \
+  X(NW, nw_framer_write_output_no_copy) \
   X(NW, nw_listener_cancel) \
   X(NW, nw_listener_create) \
   X(NW, nw_listener_get_port) \
@@ -91,14 +105,21 @@ extern SecIdentityRef SecIdentityCreate(
   X(NW, nw_listener_set_queue) \
   X(NW, nw_listener_set_state_changed_handler) \
   X(NW, nw_listener_start) \
+  X(NW, nw_parameters_copy_default_protocol_stack) \
   X(NW, nw_parameters_create_secure_tcp) \
   X(NW, nw_parameters_set_local_endpoint) \
   X(NW, nw_parameters_set_reuse_local_address) \
+  X(NW, nw_path_copy_effective_local_endpoint) \
+  X(NW, nw_protocol_copy_tcp_definition) \
   X(NW, nw_protocol_copy_tls_definition) \
+  X(NW, nw_protocol_stack_prepend_application_protocol) \
   X(NW, nw_release) \
   X(NW, nw_retain) \
+  X(NW, nw_tcp_get_available_send_buffer) \
+  X(NW, nw_tcp_options_set_no_delay) \
   X(NW, nw_tls_copy_sec_protocol_metadata) \
   X(NW, nw_tls_copy_sec_protocol_options) \
+  X(NW, nw_tls_create_options) \
   X(SEC, SecCertificateCopyKey) \
   X(SEC, SecCertificateCreateWithData) \
   X(SEC, SecIdentityCreate) \
@@ -229,7 +250,10 @@ static int fw_ready(char *err_buf, int32_t err_cap) {
 /* From here on, every use of a framework symbol goes through the table. */
 #define _nw_content_context_default_message (*p__nw_content_context_default_message)
 #define _nw_parameters_configure_protocol_default_configuration (*p__nw_parameters_configure_protocol_default_configuration)
+#define _nw_parameters_configure_protocol_disable (*p__nw_parameters_configure_protocol_disable)
 #define nw_connection_cancel (*p_nw_connection_cancel)
+#define nw_connection_copy_current_path (*p_nw_connection_copy_current_path)
+#define nw_connection_copy_endpoint (*p_nw_connection_copy_endpoint)
 #define nw_connection_copy_protocol_metadata (*p_nw_connection_copy_protocol_metadata)
 #define nw_connection_create (*p_nw_connection_create)
 #define nw_connection_receive (*p_nw_connection_receive)
@@ -238,8 +262,19 @@ static int fw_ready(char *err_buf, int32_t err_cap) {
 #define nw_connection_set_state_changed_handler (*p_nw_connection_set_state_changed_handler)
 #define nw_connection_start (*p_nw_connection_start)
 #define nw_endpoint_create_host (*p_nw_endpoint_create_host)
+#define nw_endpoint_get_address (*p_nw_endpoint_get_address)
+#define nw_endpoint_get_type (*p_nw_endpoint_get_type)
 #define nw_error_get_error_code (*p_nw_error_get_error_code)
 #define nw_error_get_error_domain (*p_nw_error_get_error_domain)
+#define nw_framer_copy_local_endpoint (*p_nw_framer_copy_local_endpoint)
+#define nw_framer_copy_remote_endpoint (*p_nw_framer_copy_remote_endpoint)
+#define nw_framer_create_definition (*p_nw_framer_create_definition)
+#define nw_framer_create_options (*p_nw_framer_create_options)
+#define nw_framer_parse_output (*p_nw_framer_parse_output)
+#define nw_framer_pass_through_input (*p_nw_framer_pass_through_input)
+#define nw_framer_set_cleanup_handler (*p_nw_framer_set_cleanup_handler)
+#define nw_framer_set_output_handler (*p_nw_framer_set_output_handler)
+#define nw_framer_write_output_no_copy (*p_nw_framer_write_output_no_copy)
 #define nw_listener_cancel (*p_nw_listener_cancel)
 #define nw_listener_create (*p_nw_listener_create)
 #define nw_listener_get_port (*p_nw_listener_get_port)
@@ -247,14 +282,21 @@ static int fw_ready(char *err_buf, int32_t err_cap) {
 #define nw_listener_set_queue (*p_nw_listener_set_queue)
 #define nw_listener_set_state_changed_handler (*p_nw_listener_set_state_changed_handler)
 #define nw_listener_start (*p_nw_listener_start)
+#define nw_parameters_copy_default_protocol_stack (*p_nw_parameters_copy_default_protocol_stack)
 #define nw_parameters_create_secure_tcp (*p_nw_parameters_create_secure_tcp)
 #define nw_parameters_set_local_endpoint (*p_nw_parameters_set_local_endpoint)
 #define nw_parameters_set_reuse_local_address (*p_nw_parameters_set_reuse_local_address)
+#define nw_path_copy_effective_local_endpoint (*p_nw_path_copy_effective_local_endpoint)
+#define nw_protocol_copy_tcp_definition (*p_nw_protocol_copy_tcp_definition)
 #define nw_protocol_copy_tls_definition (*p_nw_protocol_copy_tls_definition)
+#define nw_protocol_stack_prepend_application_protocol (*p_nw_protocol_stack_prepend_application_protocol)
 #define nw_release (*p_nw_release)
 #define nw_retain (*p_nw_retain)
+#define nw_tcp_get_available_send_buffer (*p_nw_tcp_get_available_send_buffer)
+#define nw_tcp_options_set_no_delay (*p_nw_tcp_options_set_no_delay)
 #define nw_tls_copy_sec_protocol_metadata (*p_nw_tls_copy_sec_protocol_metadata)
 #define nw_tls_copy_sec_protocol_options (*p_nw_tls_copy_sec_protocol_options)
+#define nw_tls_create_options (*p_nw_tls_create_options)
 #define SecCertificateCopyKey (*p_SecCertificateCopyKey)
 #define SecCertificateCreateWithData (*p_SecCertificateCreateWithData)
 #define SecIdentityCreate (*p_SecIdentityCreate)
@@ -897,6 +939,17 @@ typedef struct {
   int64_t wake_token;
   char rx_err_msg[256];
   int tx_inflight;
+#if !TARGET_OS_IPHONE
+  int is_server;
+  int tx_wrote;
+  int tx_failed;
+  int closing;
+  int tx_rec_overhead;
+  uint64_t tx_plain_bytes;
+  uint64_t tx_base_recs;
+  uint64_t tx_base_cipher;
+  struct PionMacFrState *fr;
+#endif
   int has_relay;
   int owns_user_fd;
   FdRelay *relay;
@@ -1224,6 +1277,27 @@ static void populate_tls_metadata(PionMacConn *c) {
     snprintf(c->protocol, sizeof(c->protocol), "TLS(0x%04x)", (unsigned int)ver);
   }
   tls_ciphersuite_t cs = sec_protocol_metadata_get_negotiated_tls_ciphersuite(sec_meta);
+#if !TARGET_OS_IPHONE
+  if (ver == tls_protocol_version_TLSv13) {
+    /* 1-byte inner content type + 16-byte AEAD tag (no record padding). */
+    c->tx_rec_overhead = 17;
+  } else if (ver == tls_protocol_version_TLSv12) {
+    uint16_t cs_id = (uint16_t)cs;
+    if (cs_id == 0xCCA8 || cs_id == 0xCCA9) {
+      /* TLS 1.2 ChaCha20-Poly1305: 16-byte AEAD tag. */
+      c->tx_rec_overhead = 16;
+    } else if (cs_id == 0xC02F || cs_id == 0xC030 ||
+               cs_id == 0xC02B || cs_id == 0xC02C ||
+               cs_id == 0x009C || cs_id == 0x009D) {
+      /* TLS 1.2 AES-GCM: 8-byte explicit nonce + 16-byte tag. */
+      c->tx_rec_overhead = 24;
+    } else {
+      c->tx_rec_overhead = -1;
+    }
+  } else {
+    c->tx_rec_overhead = -1;
+  }
+#endif
   char fb[64];
   copy_cstr(ciphersuite_name(cs, fb, sizeof(fb)), c->cipher, (int32_t)sizeof(c->cipher));
 #pragma clang diagnostic push
@@ -1236,6 +1310,13 @@ static void populate_tls_metadata(PionMacConn *c) {
   sec_release(sec_meta);
 }
 
+#if !TARGET_OS_IPHONE
+static void mac_start_receive_locked(PionMacConn *c);
+static void mac_server_snapshot_tx_base_locked(PionMacConn *c);
+static void mac_server_drain_conn(PionMacConn *c);
+static void mac_server_detach_framer(PionMacConn *c);
+#endif
+
 static void destroy_conn(PionMacConn *c) {
   if (!c) {
     return;
@@ -1245,6 +1326,9 @@ static void destroy_conn(PionMacConn *c) {
     c->wake_token = 0;
   }
   if (c->conn) {
+#if !TARGET_OS_IPHONE
+    mac_server_drain_conn(c);
+#endif
     nw_connection_cancel(c->conn);
     pthread_mutex_lock(&c->mu);
     while (!c->cancelled || c->rx_pending || c->tx_inflight > 0) {
@@ -1254,6 +1338,9 @@ static void destroy_conn(PionMacConn *c) {
     nw_release(c->conn);
     c->conn = NULL;
   }
+#if !TARGET_OS_IPHONE
+  mac_server_detach_framer(c);
+#endif
   if (c->queue) {
     dispatch_release(c->queue);
     c->queue = NULL;
@@ -1849,6 +1936,18 @@ int32_t pion_tls_write_ex(
 
   pthread_mutex_lock(&c->mu);
   int32_t wtimeout = (timeout_ms > 0) ? timeout_ms : ((timeout_ms == 0) ? c->write_timeout_ms : 0);
+#if !TARGET_OS_IPHONE
+  if (c->is_server) {
+    if (!c->tx_wrote) {
+      /* Snapshot TLS app-data counters before the first server write so
+       * handshake flights (e.g. TLS 1.3 encrypted ServerHello/Finished) are
+       * excluded from the outbound drain target. */
+      mac_server_snapshot_tx_base_locked(c);
+    }
+    c->tx_wrote = 1;
+    c->tx_plain_bytes += (uint64_t)len;
+  }
+#endif
   c->tx_inflight++;
   pthread_mutex_unlock(&c->mu);
 
@@ -1918,12 +2017,22 @@ int32_t pion_tls_write_ex(
   dispatch_release(ddata);
 
   if (timed_out) {
+#if !TARGET_OS_IPHONE
+    pthread_mutex_lock(&c->mu);
+    c->tx_failed = 1;
+    pthread_mutex_unlock(&c->mu);
+#endif
     nw_connection_cancel(c->conn);
     set_err(err_buf, err_cap, "TLS write timed out");
     return -1;
   }
   free(st);
   if (!ok) {
+#if !TARGET_OS_IPHONE
+    pthread_mutex_lock(&c->mu);
+    c->tx_failed = 1;
+    pthread_mutex_unlock(&c->mu);
+#endif
     set_err(err_buf, err_cap, "%s", err_copy[0] ? err_copy : "TLS write failed");
     return -1;
   }
@@ -1954,7 +2063,11 @@ static void mac_start_receive_locked(PionMacConn *c) {
       ^(dispatch_data_t content, nw_content_context_t context, bool is_complete, nw_error_t error) {
         (void)context;
         pthread_mutex_lock(&c->mu);
+#if !TARGET_OS_IPHONE
+        if (content && !c->closing) {
+#else
         if (content) {
+#endif
           dispatch_data_apply(content, ^bool(dispatch_data_t region, size_t offset, const void *buffer, size_t size) {
             (void)region;
             (void)offset;
@@ -2160,8 +2273,49 @@ void pion_tls_listener_close(void *lh) {
 /* Server side: nw_listener + in-memory SecIdentityCreate                    */
 /* ------------------------------------------------------------------------- */
 
+/* On macOS Network.framework, nw_connection_send completion only guarantees
+ * the plaintext was enqueued into TLS, not emitted by TLS or acknowledged by
+ * TCP. Calling nw_connection_cancel immediately after the last server write
+ * truncates queued tail TLS records. A passive pass-through nw_framer placed
+ * directly below TLS tracks emitted TLS application-data bytes (draining
+ * Layer 1), and nw_tcp_get_available_send_buffer confirms TCP has no unacked
+ * outbound bytes left (draining Layer 2) before nw_connection_cancel runs. */
+
+typedef struct {
+  uint8_t local_addr[16];
+  uint8_t remote_addr[16];
+  uint16_t local_port;
+  uint16_t remote_port;
+  uint8_t local_fam;
+  uint8_t remote_fam;
+} PionMacTuple;
+
+typedef struct PionMacFrState {
+  pthread_mutex_t mu;
+  int refs;
+  int attached;
+  uint64_t app_recs;
+  uint64_t app_cipher_bytes;
+  uint8_t hdr[5];
+  int hdr_pos;
+  uint32_t rec_rem;
+  uint8_t rec_type;
+} PionMacFrState;
+
+typedef struct PionMacFrNode {
+  uint64_t lid;
+  PionMacTuple tuple;
+  PionMacFrState *fs;
+  struct PionMacFrNode *next;
+} PionMacFrNode;
+
+static pthread_mutex_t g_fr_mu = PTHREAD_MUTEX_INITIALIZER;
+static uint64_t g_fr_next_id = 1;
+static PionMacFrNode *g_fr_head = NULL;
+
 typedef struct PendingConnNode {
   nw_connection_t conn;
+  PionMacFrState *fr;
   struct PendingConnNode *next;
 } PendingConnNode;
 
@@ -2170,6 +2324,7 @@ typedef struct {
   dispatch_queue_t queue;
   pthread_mutex_t mu;
   pthread_cond_t cv;
+  uint64_t fr_lid;
   int ready;
   int failed;
   int cancelled;
@@ -2178,6 +2333,264 @@ typedef struct {
   PendingConnNode *head;
   PendingConnNode *tail;
 } PionMacListener;
+
+static int64_t mac_now_us(void) {
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return (int64_t)ts.tv_sec * 1000000LL + (int64_t)(ts.tv_nsec / 1000L);
+}
+
+static int mac_cond_wait_us(pthread_cond_t *cv, pthread_mutex_t *mu, int64_t rem_us) {
+  if (rem_us <= 0) {
+    return ETIMEDOUT;
+  }
+  struct timespec rel;
+  rel.tv_sec = (time_t)(rem_us / 1000000LL);
+  rel.tv_nsec = (long)((rem_us % 1000000LL) * 1000LL);
+  return pthread_cond_timedwait_relative_np(cv, mu, &rel);
+}
+
+static PionMacFrState *fr_state_new(void) {
+  PionMacFrState *fs = (PionMacFrState *)calloc(1, sizeof(PionMacFrState));
+  if (!fs) {
+    return NULL;
+  }
+  pthread_mutex_init(&fs->mu, NULL);
+  /* One ref for PendingConnNode/PionMacConn, one for listener map (transferred
+   * to the framer cleanup handler when start_handler claims it). */
+  fs->refs = 2;
+  return fs;
+}
+
+static void fr_state_release(PionMacFrState *fs) {
+  if (!fs) {
+    return;
+  }
+  pthread_mutex_lock(&fs->mu);
+  int rem = --fs->refs;
+  pthread_mutex_unlock(&fs->mu);
+  if (rem == 0) {
+    pthread_mutex_destroy(&fs->mu);
+    free(fs);
+  }
+}
+
+static void fr_feed_bytes(PionMacFrState *fs, const uint8_t *p, size_t n) {
+  size_t i = 0;
+  while (i < n) {
+    if (fs->rec_rem > 0) {
+      size_t skip = n - i;
+      if (skip > fs->rec_rem) {
+        skip = fs->rec_rem;
+      }
+      if (fs->rec_type == 23) {
+        fs->app_cipher_bytes += (uint64_t)skip;
+      }
+      fs->rec_rem -= (uint32_t)skip;
+      i += skip;
+    } else {
+      fs->hdr[fs->hdr_pos++] = p[i++];
+      if (fs->hdr_pos == 5) {
+        fs->hdr_pos = 0;
+        fs->rec_type = fs->hdr[0];
+        fs->rec_rem = ((uint32_t)fs->hdr[3] << 8) | (uint32_t)fs->hdr[4];
+        if (fs->rec_type == 23) {
+          fs->app_recs++;
+        }
+      }
+    }
+  }
+}
+
+static int mac_ep_half(nw_endpoint_t ep, uint8_t addr[16], uint16_t *port, uint8_t *fam) {
+  memset(addr, 0, 16);
+  *port = 0;
+  *fam = 0;
+  if (!ep || nw_endpoint_get_type(ep) != nw_endpoint_type_address) {
+    return 0;
+  }
+  const struct sockaddr *sa = nw_endpoint_get_address(ep);
+  if (!sa) {
+    return 0;
+  }
+  if (sa->sa_family == AF_INET) {
+    const struct sockaddr_in *in = (const struct sockaddr_in *)sa;
+    memcpy(addr, &in->sin_addr, 4);
+    *port = ntohs(in->sin_port);
+    *fam = AF_INET;
+    return 1;
+  }
+  if (sa->sa_family == AF_INET6) {
+    const struct sockaddr_in6 *in6 = (const struct sockaddr_in6 *)sa;
+    if (IN6_IS_ADDR_V4MAPPED(&in6->sin6_addr)) {
+      memcpy(addr, ((const uint8_t *)&in6->sin6_addr) + 12, 4);
+      *fam = AF_INET;
+    } else {
+      memcpy(addr, &in6->sin6_addr, 16);
+      *fam = AF_INET6;
+    }
+    *port = ntohs(in6->sin6_port);
+    return 1;
+  }
+  return 0;
+}
+
+static int mac_tuple_from_conn(nw_connection_t conn, PionMacTuple *out) {
+  memset(out, 0, sizeof(*out));
+  nw_endpoint_t re = nw_connection_copy_endpoint(conn);
+  nw_path_t path = nw_connection_copy_current_path(conn);
+  nw_endpoint_t le = path ? nw_path_copy_effective_local_endpoint(path) : NULL;
+  int ok = mac_ep_half(le, out->local_addr, &out->local_port, &out->local_fam) &&
+           mac_ep_half(re, out->remote_addr, &out->remote_port, &out->remote_fam);
+  if (le) nw_release(le);
+  if (path) nw_release(path);
+  if (re) nw_release(re);
+  return ok;
+}
+
+static int mac_tuple_from_framer(nw_framer_t fr, PionMacTuple *out) {
+  memset(out, 0, sizeof(*out));
+  nw_endpoint_t le = nw_framer_copy_local_endpoint(fr);
+  nw_endpoint_t re = nw_framer_copy_remote_endpoint(fr);
+  int ok = mac_ep_half(le, out->local_addr, &out->local_port, &out->local_fam) &&
+           mac_ep_half(re, out->remote_addr, &out->remote_port, &out->remote_fam);
+  if (le) nw_release(le);
+  if (re) nw_release(re);
+  return ok;
+}
+
+static void fr_map_insert(PionMacFrNode *fnode) {
+  pthread_mutex_lock(&g_fr_mu);
+  fnode->next = g_fr_head;
+  g_fr_head = fnode;
+  pthread_mutex_unlock(&g_fr_mu);
+}
+
+static void fr_map_remove_ptr(PionMacFrState *fs) {
+  pthread_mutex_lock(&g_fr_mu);
+  PionMacFrNode **pp = &g_fr_head;
+  while (*pp) {
+    if ((*pp)->fs == fs) {
+      PionMacFrNode *doomed = *pp;
+      *pp = doomed->next;
+      pthread_mutex_unlock(&g_fr_mu);
+      free(doomed);
+      fr_state_release(fs);
+      return;
+    }
+    pp = &(*pp)->next;
+  }
+  pthread_mutex_unlock(&g_fr_mu);
+}
+
+static PionMacFrState *fr_map_claim(uint64_t lid, const PionMacTuple *t) {
+  pthread_mutex_lock(&g_fr_mu);
+  PionMacFrNode **pp = &g_fr_head;
+  while (*pp) {
+    if ((*pp)->lid == lid && memcmp(&(*pp)->tuple, t, sizeof(*t)) == 0) {
+      PionMacFrNode *hit = *pp;
+      PionMacFrState *fs = hit->fs;
+      *pp = hit->next;
+      pthread_mutex_unlock(&g_fr_mu);
+      free(hit);
+      return fs;
+    }
+    pp = &(*pp)->next;
+  }
+  pthread_mutex_unlock(&g_fr_mu);
+  return NULL;
+}
+
+static void mac_server_snapshot_tx_base_locked(PionMacConn *c) {
+  if (!c->fr) {
+    return;
+  }
+  pthread_mutex_lock(&c->fr->mu);
+  c->tx_base_recs = c->fr->app_recs;
+  c->tx_base_cipher = c->fr->app_cipher_bytes;
+  pthread_mutex_unlock(&c->fr->mu);
+}
+
+static uint32_t mac_tcp_unacked_bytes(nw_connection_t conn) {
+  nw_protocol_definition_t tcp_def = nw_protocol_copy_tcp_definition();
+  if (!tcp_def) {
+    return UINT32_MAX;
+  }
+  nw_protocol_metadata_t meta = nw_connection_copy_protocol_metadata(conn, tcp_def);
+  nw_release(tcp_def);
+  if (!meta) {
+    return UINT32_MAX;
+  }
+  uint32_t unacked = nw_tcp_get_available_send_buffer(meta);
+  nw_release(meta);
+  return unacked;
+}
+
+static void mac_server_drain_conn(PionMacConn *c) {
+  pthread_mutex_lock(&c->mu);
+  c->closing = 1;
+  int graceful = c->hs_ok && c->is_server && c->tx_wrote && !c->tx_failed &&
+                 !c->cancelled && !c->rx_err && c->tx_inflight == 0;
+  PionMacFrState *fs = graceful ? c->fr : NULL;
+  int ov = c->tx_rec_overhead;
+  uint64_t want_plain = c->tx_plain_bytes;
+  uint64_t base_recs = c->tx_base_recs;
+  uint64_t base_cipher = c->tx_base_cipher;
+  pthread_mutex_unlock(&c->mu);
+  if (!graceful) {
+    return;
+  }
+
+  int64_t deadline = mac_now_us() + 500000LL;
+  int64_t step_us = 200LL;
+  nw_connection_t conn = c->conn;
+  pthread_mutex_lock(&c->mu);
+  while (!c->cancelled && !c->rx_err) {
+    if (!c->rx_pending && !c->eof) {
+      mac_start_receive_locked(c);
+    }
+    int fr_done = 1;
+    if (fs && ov >= 0) {
+      pthread_mutex_lock(&fs->mu);
+      if (fs->attached) {
+        uint64_t dr = fs->app_recs - base_recs;
+        uint64_t db = fs->app_cipher_bytes - base_cipher;
+        int64_t plain_sent = (int64_t)db - (int64_t)dr * (int64_t)ov;
+        fr_done = (plain_sent >= (int64_t)want_plain);
+      }
+      pthread_mutex_unlock(&fs->mu);
+    }
+    if (fr_done) {
+      pthread_mutex_unlock(&c->mu);
+      uint32_t unacked = mac_tcp_unacked_bytes(conn);
+      pthread_mutex_lock(&c->mu);
+      if (c->cancelled || c->rx_err || unacked == 0 || unacked == UINT32_MAX) {
+        break;
+      }
+    }
+    int64_t rem = deadline - mac_now_us();
+    if (rem <= 0) {
+      break;
+    }
+    int64_t wait_us = rem < step_us ? rem : step_us;
+    mac_cond_wait_us(&c->cv, &c->mu, wait_us);
+    if (step_us < 2000LL) {
+      step_us *= 2LL;
+      if (step_us > 2000LL) {
+        step_us = 2000LL;
+      }
+    }
+  }
+  pthread_mutex_unlock(&c->mu);
+}
+
+static void mac_server_detach_framer(PionMacConn *c) {
+  if (c->fr) {
+    fr_map_remove_ptr(c->fr);
+    fr_state_release(c->fr);
+    c->fr = NULL;
+  }
+}
 
 void *pion_tls_listen_ex(
     const char *host,
@@ -2257,19 +2670,101 @@ void *pion_tls_listen_ex(
   }
 
   char *alpn_copy = (alpn_csv && alpn_csv[0]) ? strdup(alpn_csv) : NULL;
-  nw_parameters_configure_protocol_block_t configure_tls = ^(nw_protocol_options_t tls_options) {
-    sec_protocol_options_t sec_opts = nw_tls_copy_sec_protocol_options(tls_options);
-    sec_protocol_options_set_local_identity(sec_opts, sec_id);
-    sec_protocol_options_set_min_tls_protocol_version(sec_opts, tls_protocol_version_TLSv12);
-    sec_protocol_options_set_max_tls_protocol_version(sec_opts, tls_protocol_version_TLSv13);
-    if (alpn_copy) {
-      add_alpn_csv(sec_opts, alpn_copy);
-    }
-    sec_release(sec_opts);
-  };
+  PionMacListener *l = (PionMacListener *)calloc(1, sizeof(PionMacListener));
+  if (!l) {
+    free(alpn_copy);
+    sec_release(sec_id);
+    set_err(err_buf, err_cap, "out of memory");
+    return NULL;
+  }
+  pthread_mutex_init(&l->mu, NULL);
+  pthread_cond_init(&l->cv, NULL);
+  pthread_mutex_lock(&g_fr_mu);
+  uint64_t lid = g_fr_next_id++;
+  pthread_mutex_unlock(&g_fr_mu);
+  l->fr_lid = lid;
+  l->queue = dispatch_queue_create("pion.tls.listener", DISPATCH_QUEUE_SERIAL);
 
+  nw_protocol_definition_t fr_def = nw_framer_create_definition(
+      "pion.tls.drain",
+      NW_FRAMER_CREATE_FLAGS_DEFAULT,
+      ^nw_framer_start_result_t(nw_framer_t fr) {
+        nw_framer_pass_through_input(fr);
+        PionMacTuple tuple;
+        PionMacFrState *fs = mac_tuple_from_framer(fr, &tuple)
+                                 ? fr_map_claim(lid, &tuple)
+                                 : NULL;
+        if (!fs) {
+          /* Fail open: pass outbound bytes straight through without tracking. */
+          nw_framer_set_output_handler(
+              fr, ^(nw_framer_t f, nw_framer_message_t msg, size_t len, bool ic) {
+                (void)msg;
+                (void)ic;
+                nw_framer_write_output_no_copy(f, len);
+              });
+          return nw_framer_start_result_ready;
+        }
+        pthread_mutex_lock(&fs->mu);
+        fs->attached = 1;
+        pthread_mutex_unlock(&fs->mu);
+        nw_framer_set_output_handler(
+            fr, ^(nw_framer_t f, nw_framer_message_t msg, size_t len, bool is_complete) {
+              (void)msg;
+              (void)is_complete;
+              size_t rem = len;
+              while (rem > 0) {
+                __block size_t chunk = 0;
+                bool ok = nw_framer_parse_output(
+                    f, 1, rem, NULL, ^size_t(uint8_t *buf, size_t blen, bool ic) {
+                      (void)ic;
+                      if (blen > 0) {
+                        size_t take = blen > rem ? rem : blen;
+                        pthread_mutex_lock(&fs->mu);
+                        fr_feed_bytes(fs, buf, take);
+                        pthread_mutex_unlock(&fs->mu);
+                        chunk = take;
+                      }
+                      return 0;
+                    });
+                if (!ok || chunk == 0) {
+                  nw_framer_write_output_no_copy(f, rem);
+                  break;
+                }
+                nw_framer_write_output_no_copy(f, chunk);
+                rem -= chunk;
+              }
+            });
+        nw_framer_set_cleanup_handler(fr, ^(nw_framer_t f) {
+          (void)f;
+          fr_state_release(fs);
+        });
+        return nw_framer_start_result_ready;
+      });
+
+  nw_parameters_configure_protocol_block_t configure_tcp = ^(nw_protocol_options_t tcp_options) {
+    nw_tcp_options_set_no_delay(tcp_options, true);
+  };
   nw_parameters_t params = nw_parameters_create_secure_tcp(
-      configure_tls, NW_PARAMETERS_DEFAULT_CONFIGURATION);
+      NW_PARAMETERS_DISABLE_PROTOCOL, configure_tcp);
+  nw_protocol_stack_t stack = nw_parameters_copy_default_protocol_stack(params);
+  if (fr_def) {
+    nw_protocol_options_t fr_opts = nw_framer_create_options(fr_def);
+    nw_protocol_stack_prepend_application_protocol(stack, fr_opts);
+    nw_release(fr_opts);
+    nw_release(fr_def);
+  }
+  nw_protocol_options_t tls_opts = nw_tls_create_options();
+  sec_protocol_options_t sec_opts = nw_tls_copy_sec_protocol_options(tls_opts);
+  sec_protocol_options_set_local_identity(sec_opts, sec_id);
+  sec_protocol_options_set_min_tls_protocol_version(sec_opts, tls_protocol_version_TLSv12);
+  sec_protocol_options_set_max_tls_protocol_version(sec_opts, tls_protocol_version_TLSv13);
+  if (alpn_copy) {
+    add_alpn_csv(sec_opts, alpn_copy);
+  }
+  sec_release(sec_opts);
+  nw_protocol_stack_prepend_application_protocol(stack, tls_opts);
+  nw_release(tls_opts);
+  nw_release(stack);
   free(alpn_copy);
   sec_release(sec_id);
 
@@ -2284,20 +2779,16 @@ void *pion_tls_listen_ex(
   nw_listener_t listener = nw_listener_create(params);
   nw_release(params);
   if (!listener) {
+    if (l->queue) {
+      dispatch_release(l->queue);
+    }
+    pthread_cond_destroy(&l->cv);
+    pthread_mutex_destroy(&l->mu);
+    free(l);
     set_err(err_buf, err_cap, "listen on %s:%d failed: nw_listener_create failed", bind_host, (int)port);
     return NULL;
   }
-
-  PionMacListener *l = (PionMacListener *)calloc(1, sizeof(PionMacListener));
-  if (!l) {
-    nw_release(listener);
-    set_err(err_buf, err_cap, "out of memory");
-    return NULL;
-  }
-  pthread_mutex_init(&l->mu, NULL);
-  pthread_cond_init(&l->cv, NULL);
   l->listener = listener;
-  l->queue = dispatch_queue_create("pion.tls.listener", DISPATCH_QUEUE_SERIAL);
 
   nw_listener_set_queue(l->listener, l->queue);
   nw_listener_set_state_changed_handler(l->listener, ^(nw_listener_state_t state, nw_error_t error) {
@@ -2339,8 +2830,27 @@ void *pion_tls_listen_ex(
       nw_connection_cancel(new_conn);
       return;
     }
+    PionMacTuple tuple;
+    PionMacFrState *fs = NULL;
+    PionMacFrNode *fnode = NULL;
+    if (mac_tuple_from_conn(new_conn, &tuple)) {
+      fs = fr_state_new();
+      fnode = fs ? (PionMacFrNode *)calloc(1, sizeof(PionMacFrNode)) : NULL;
+      if (fnode) {
+        fnode->lid = l->fr_lid;
+        fnode->tuple = tuple;
+        fnode->fs = fs;
+        fr_map_insert(fnode);
+      } else if (fs) {
+        /* Drop both initial refs since neither node nor map owns it. */
+        fr_state_release(fs);
+        fr_state_release(fs);
+        fs = NULL;
+      }
+    }
     nw_retain(new_conn);
     node->conn = new_conn;
+    node->fr = fs;
     if (l->tail) {
       l->tail->next = node;
       l->tail = node;
@@ -2435,10 +2945,15 @@ void *pion_tls_accept(
   pthread_mutex_unlock(&l->mu);
 
   nw_connection_t raw_conn = node->conn;
+  PionMacFrState *fr = node->fr;
   free(node);
 
   PionMacConn *c = (PionMacConn *)calloc(1, sizeof(PionMacConn));
   if (!c) {
+    if (fr) {
+      fr_map_remove_ptr(fr);
+      fr_state_release(fr);
+    }
     nw_connection_cancel(raw_conn);
     nw_release(raw_conn);
     set_err(err_buf, err_cap, "out of memory");
@@ -2447,6 +2962,9 @@ void *pion_tls_accept(
   pthread_mutex_init(&c->mu, NULL);
   pthread_cond_init(&c->cv, NULL);
   c->conn = raw_conn;
+  c->is_server = 1;
+  c->tx_rec_overhead = -1;
+  c->fr = fr;
   c->queue = dispatch_queue_create("pion.tls.server_conn", DISPATCH_QUEUE_SERIAL);
 
   attach_state_handler(c);
@@ -2501,14 +3019,20 @@ void pion_tls_listener_close(void *lh) {
     nw_release(l->listener);
     l->listener = NULL;
   }
+  pthread_mutex_lock(&l->mu);
   while (l->head) {
     PendingConnNode *n = l->head;
     l->head = n->next;
+    if (n->fr) {
+      fr_map_remove_ptr(n->fr);
+      fr_state_release(n->fr);
+    }
     nw_connection_cancel(n->conn);
     nw_release(n->conn);
     free(n);
   }
   l->tail = NULL;
+  pthread_mutex_unlock(&l->mu);
   if (l->queue) {
     dispatch_release(l->queue);
     l->queue = NULL;
