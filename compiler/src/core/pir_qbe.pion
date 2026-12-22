@@ -3689,12 +3689,11 @@ fn pir_is_bce_proven(pe : PirEmit, e0 : LExpr, e1 : LExpr, width : Int64) -> Boo
 
 ///|
 fn pir_container_hdr(pe : PirEmit, e : LExpr) -> Option[(String, String)] {
-  if pe.g.target_wasm { return None }
   match e {
     LConstRef(k, _) => pe.g.static_hdrs.get(k)
     _ => {
       let key = pir_container_key(e)
-      if key.length() > 0 { pe.hoisted_arr_hdrs.get(key) } else { None }
+      if key.length() > 0 { match pe.hoisted_arr_hdrs.get(key) { Some((hl, hdp)) if hl != "?24" => Some((hl, hdp)); _ => None } } else { None }
     }
   }
 }
@@ -4070,8 +4069,9 @@ fn pir_emit_fallible_builtin(pe : PirEmit, bname : String, args : Array[LArg], t
     bname == "Pion.FixedArray.get" ||
     bname == "Pion.ImmArray.get" {
     let e1 = pir_arg_expr(args[1])
+    let direct = e0_hoisted && (!g.target_wasm || pir_is_bce_proven(pe, e0, e1, 1L))
     let temps : Array[(String, Ty)] = []
-    let (areg, aty) = if e0_hoisted {
+    let (areg, aty) = if direct {
       ("", l_expr_ty(e0))
     } else {
       let av = pir_emit_expr_borrowed(pe, e0, temps)
@@ -4085,7 +4085,7 @@ fn pir_emit_fallible_builtin(pe : PirEmit, bname : String, args : Array[LArg], t
     let res = match pir_flat_elem_tys(g, elem) {
       Some(ftys) => {
         let stride = ftys.length() * 8
-        let ep = if g.target_wasm {
+        let ep = if g.target_wasm && !direct {
           qbe_emit_wasm_arr_ep(g, areg, il, elem, stride)
         } else {
           let dp = pir_emit_container_checked_dp(pe, e0, areg, e1, il, oob_lbl="farr_oob_s" + stride.to_string())
@@ -4094,7 +4094,7 @@ fn pir_emit_fallible_builtin(pe : PirEmit, bname : String, args : Array[LArg], t
         qval(qbe_emit_flat_materialize(g, ep, ftys, true), elem)
       }
       None => {
-        let vreg = if g.target_wasm {
+        let vreg = if g.target_wasm && !direct {
           qbe_emit_wasm_arr_get(g, areg, il, elem)
         } else {
           let dp = pir_emit_container_checked_dp(pe, e0, areg, e1, il, oob_lbl=qbe_arr_oob_lbl(g, elem))
@@ -4124,7 +4124,8 @@ fn pir_emit_fallible_builtin(pe : PirEmit, bname : String, args : Array[LArg], t
     let e0_ty = l_expr_ty(e0)
     let elem0 = match e0_ty { TArray(e) | TFixedArray(e) => e; _ => l_expr_ty(e2) }
     let flat_opt = qbe_flat_elem_field_tys(g, elem0)
-    let skip_e0 = e0_hoisted && !pir_needs_rc(g, elem0) && (match flat_opt { None => true; Some(_) => false })
+    let direct = e0_hoisted && (!g.target_wasm || pir_is_bce_proven(pe, e0, e1, 1L))
+    let skip_e0 = direct && !pir_needs_rc(g, elem0) && (match flat_opt { None => true; Some(_) => false })
     let (areg, elem) = if skip_e0 {
       ("", elem0)
     } else {
@@ -4135,7 +4136,7 @@ fn pir_emit_fallible_builtin(pe : PirEmit, bname : String, args : Array[LArg], t
     match flat_opt {
       Some(ftys) => {
         let stride = ftys.length() * 8
-        let ep = if g.target_wasm {
+        let ep = if g.target_wasm && !direct {
           qbe_emit_wasm_arr_ep(g, areg, il, elem, stride)
         } else {
           let dp = pir_emit_container_checked_dp(pe, e0, areg, e1, il)
@@ -4167,7 +4168,7 @@ fn pir_emit_fallible_builtin(pe : PirEmit, bname : String, args : Array[LArg], t
           } else {
             pir_coerce_borrowed(pe, pir_emit_expr_borrowed(pe, e2, temps), elem, temps)
           }
-          let ep = if g.target_wasm {
+          let ep = if g.target_wasm && !direct {
             qbe_emit_wasm_arr_ep(g, areg, il, elem, 0)
           } else {
             let dp = pir_emit_container_checked_dp(pe, e0, areg, e1, il)
@@ -5739,9 +5740,10 @@ fn pir_emit_flat_arr_ep(
   let g = pe.g
   let e0 = match args[0] { AVal(x) | AMut(x) => x }
   let e1 = match args[1] { AVal(x) | AMut(x) => x }
-  let areg = if pir_container_hdr(pe, e0) is Some(_) { "" } else { pir_emit_expr_borrowed(pe, e0, arr_temps).reg }
+  let direct = pir_container_hdr(pe, e0) is Some(_) && (!g.target_wasm || pir_is_bce_proven(pe, e0, e1, 1L))
+  let areg = if direct { "" } else { pir_emit_expr_borrowed(pe, e0, arr_temps).reg }
   let il = qbe_as_l(g, pir_emit_expr_borrowed(pe, e1, arr_temps))
-  if g.target_wasm {
+  if g.target_wasm && !direct {
     qbe_emit_wasm_arr_ep(g, areg, il, flat_ty, stride)
   } else {
     qbe_emit_arr_elem_addr(g, pir_emit_container_checked_dp(pe, e0, areg, e1, il, oob_lbl="farr_oob_s" + stride.to_string()), il, stride)
@@ -5754,8 +5756,9 @@ fn pir_emit_borrowed_arr_get(pe : PirEmit, tmp : String, flat_ty : Ty, args : Ar
   let g = pe.g
   let e0 = match args[0] { AVal(x) | AMut(x) => x }
   let e1 = match args[1] { AVal(x) | AMut(x) => x }
+  let direct = pir_container_hdr(pe, e0) is Some(_) && (!g.target_wasm || pir_is_bce_proven(pe, e0, e1, 1L))
   let temps : Array[(String, Ty)] = []
-  let (areg, aty) = if pir_container_hdr(pe, e0) is Some(_) {
+  let (areg, aty) = if direct {
     ("", l_expr_ty(e0))
   } else {
     let av = pir_emit_expr_borrowed_pin(pe, e0, temps, false)
@@ -5763,7 +5766,7 @@ fn pir_emit_borrowed_arr_get(pe : PirEmit, tmp : String, flat_ty : Ty, args : Ar
   }
   let elem = match aty { TArray(e) | TFixedArray(e) | TImmArray(e) => e; _ => flat_ty }
   let il = qbe_as_l(g, pir_emit_expr_borrowed(pe, e1, temps))
-  let vreg = if g.target_wasm {
+  let vreg = if g.target_wasm && !direct {
     qbe_emit_wasm_arr_get(g, areg, il, elem)
   } else {
     let dp = pir_emit_container_checked_dp(pe, e0, areg, e1, il, oob_lbl=qbe_arr_oob_lbl(g, elem))
@@ -7907,7 +7910,7 @@ fn pir_sort_loop_uses(keys : Array[String], counts : Map[String, Int], prefix : 
 fn pir_hoist_loop_arr_hdrs(pe : PirEmit, body : LBlock) -> Array[String] {
   let g = pe.g
   let hoisted : Array[String] = []
-  if g.target_wasm { return hoisted }
+  if g.target_wasm && !g.release { return hoisted }
   let used_arrs : Array[String] = []
   let used_counts : Map[String, Int] = Map([])
   let field_cands : Map[String, (String, String, Ty, Ty)] = Map([])
@@ -7971,7 +7974,9 @@ fn pir_hoist_loop_arr_hdrs(pe : PirEmit, body : LBlock) -> Array[String] {
             }
             _ => 0
           }
-          if kind != 0 {
+          if g.target_wasm && kind == 1 {
+            if cand_fidx < 0 { pe.hoisted_arr_hdrs.set(aname, ("?24", cand_reg)); hoisted.push(aname) }
+          } else if kind != 0 {
             let areg = if cand_fidx >= 0 {
               let fp = pir_off_ptr(g, cand_reg, cand_fidx * 8)
               let freg = qbe_tmp(g)
@@ -8003,6 +8008,7 @@ fn pir_hoist_loop_arr_hdrs(pe : PirEmit, body : LBlock) -> Array[String] {
     }
     i = i + 1
   }
+  if g.target_wasm { return hoisted }
   if scalar_cands.length() > 4 { pir_sort_loop_uses(scalar_cands, used_counts, "#f:") }
   let may_write_any = opaque_flag[0] || mutated_flds.contains("*")
   let mut loaded = 0
@@ -8216,7 +8222,7 @@ fn pir_emit_bce_loop_arm(
 /// already-versioned loop), and capped by `PIR_BCE_FN_BUDGET` per function.
 fn pir_try_emit_while_bce(pe : PirEmit, wm : PirWhileMatch, outer_stmts : Array[LStmt], outer_idx : Int) -> Bool {
   let g = pe.g
-  if g.target_wasm || pe.bce_iv != "" || pe.hoisted_arr_hdrs.length() == 0 { return false }
+  if pe.bce_iv != "" || pe.hoisted_arr_hdrs.length() == 0 { return false }
   let has_ecb = match wm.extra_cond_blk { Some(_) => true; None => false }
   if wm.wbody.stmts.length() < (if has_ecb { 1 } else { 2 }) || pir_block_any_stmt(wm.wbody, PIR_BLK_HAS_LOOP, "") {
     return false
@@ -8441,7 +8447,7 @@ fn pir_try_emit_while_bce(pe : PirEmit, wm : PirWhileMatch, outer_stmts : Array[
       sgi = sgi + 1
     }
   }
-  if has_ecb && !static_proven { return false }
+  if (g.target_wasm || has_ecb) && !static_proven { return false }
   if !static_proven && pir_block_any_stmt(wm.wbody, PIR_BLK_BCE_CALL, "") { return false }
   let do_unroll4 = !is_down && !has_ecb && step_idx == last_idx && const_step == 1L && !cond_is_eq &&
     cond_k == 0L && rhs_adj == 0L &&
@@ -8465,6 +8471,8 @@ fn pir_try_emit_while_bce(pe : PirEmit, wm : PirWhileMatch, outer_stmts : Array[
   let has_extra = has_ecb || (match extra_cond { Some(_) => true; None => false })
 
   // Entry check: exact 32-bit source condition (0 iterations -> skip directly to `@wh_e`).
+  let defer_wasm = match (g.target_wasm && static_proven, pe.hoisted_arr_hdrs.get(static_arr)) {
+    (true, Some(("?24", r))) => { pir_hoist_arr_hdr_pair(pe, static_arr, r, ", 24", []); r }; _ => "" }
   for st in wm.prefix { pir_emit_stmt(pe, st) }
   let mut eff_bnd_l = ""
   if static_proven {
@@ -8759,6 +8767,7 @@ fn pir_try_emit_while_bce(pe : PirEmit, wm : PirWhileMatch, outer_stmts : Array[
   pe.bce_iv = ""
 
   qbe_emit_lbl(g, l_end)
+  if defer_wasm != "" { pe.hoisted_arr_hdrs.set(static_arr, ("?24", defer_wasm)) }
   true
 }
 

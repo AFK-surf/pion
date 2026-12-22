@@ -210,4 +210,184 @@ if "2147483647" not in body("rhs_adj_wrap"):
     sys.exit("FAIL: rhs_adj_wrap missing INT32_MAX rhs_adj guard")
 print("3. --release SSA: static_ge static_proven; %d guarded kernels emit @wh_vchk_/@wh_slow_ with check-free fast loops -> OK" % len(ver))
 PY
+
+# --- 4. wasm32 --release Node execution & OOB trap checks -------------------------
+if command -v node >/dev/null 2>&1; then
+  WASM_RT="$ROOT_DIR/runtime/pion_wasm_rt.mjs"
+  "$PIONC" build --release --target wasm32 -o "$TMP_DIR/app_rel.wasm" "$TMP_DIR/app.pion"
+  WOUT="$(node "$WASM_RT" "$TMP_DIR/app_rel.wasm" ok)"
+  [ "$WOUT" = "$WANT" ] || fail "wasm32 ok printed '$WOUT', want '$WANT'"
+  check_wasm_oob() {
+    case_name="$1"
+    idx="$2"
+    len="$3"
+    bin="$4"
+    set +e
+    err="$(node "$WASM_RT" "$bin" "$case_name" 2>&1)"
+    rc=$?
+    set -e
+    if [ "$rc" -eq 0 ] || ! printf '%s' "$err" | grep -qF "index out of bounds: idx=${idx}, len=${len}"; then
+      fail "wasm32 case $case_name: rc=$rc output='$err' (want non-zero and 'index out of bounds: idx=${idx}, len=${len}')"
+    fi
+  }
+  check_wasm_oob cond_k_underflow -2147483647 1 "$TMP_DIR/app_rel.wasm"
+  check_wasm_oob entry_wrap -2147483648 3 "$TMP_DIR/app_rel.wasm"
+  check_wasm_oob upper_oob 3 3 "$TMP_DIR/app_rel.wasm"
+  check_wasm_oob lower_oob -1 3 "$TMP_DIR/app_rel.wasm"
+  check_wasm_oob rhs_adj_wrap -2147483648 4 "$TMP_DIR/app_rel.wasm"
+  check_wasm_oob shrunk 2 2 "$TMP_DIR/app_rel.wasm"
+
+  cat > "$TMP_DIR/wasm_containers.pion" <<'EOF'
+val struct Pair {
+  x : Int
+  y : Int
+}
+fn up_arr(a : Array[Int]) -> Int {
+  let mut i = 0
+  let mut acc = 0
+  while i < a.length() { acc = acc + a[i]; i = i + 1 }
+  acc
+}
+fn up_imm(a : ImmArray[Int]) -> Int {
+  let mut i = 0
+  let mut acc = 0
+  while i < a.length() { acc = acc + a[i]; i = i + 1 }
+  acc
+}
+fn flat_rw(a : Array[Pair]) -> Int {
+  let mut i = 0
+  let mut acc = 0
+  while i < a.length() {
+    let p = a[i]
+    acc = acc + p.x + p.y
+    a[i] = Pair::{ x: p.x + 1, y: p.y + 2 }
+    i = i + 1
+  }
+  acc
+}
+fn flat_oob(a : Array[Pair], n : Int) -> Int {
+  let mut i = 0
+  let mut acc = 0
+  while i < n { acc = acc + a[i].x; i = i + 1 }
+  acc
+}
+fn bytes_xor(b : Bytes, k : Byte) -> Int {
+  let mut i = 0
+  while i < b.length() { b[i] = b[i] ^ k; i = i + 1 }
+  b.length()
+}
+fn bytes_set_oob(b : Bytes, n : Int) -> Unit {
+  let mut i = 0
+  while i < n { b[i] = b'\x01'; i = i + 1 }
+}
+fn imm_bytes_sum(b : ImmBytes) -> Int {
+  let mut i = 0
+  let mut acc = 0
+  while i < b.length() { acc = acc + b[i].to_int(); i = i + 1 }
+  acc
+}
+fn str_sum(s : String, n : Int) -> Int {
+  let mut i = 0
+  let mut acc = 0
+  while i < n { acc = acc + s.code_unit_at(i); i = i + 1 }
+  acc
+}
+fn sv_sum(v : StrView, n : Int) -> Int {
+  let mut i = 0
+  let mut acc = 0
+  while i < n { acc = acc + v.code_unit_at(i); i = i + 1 }
+  acc
+}
+fn bv_sum(v : BytesView, n : Int) -> Int {
+  let mut i = 0
+  let mut acc = 0
+  while i < n { acc = acc + v[i].to_int(); i = i + 1 }
+  acc
+}
+fn ibv_sum(v : ImmBytesView) -> Int {
+  let mut i = 0
+  let mut acc = 0
+  while i < v.length() { acc = acc + v[i].to_int(); i = i + 1 }
+  acc
+}
+fn rd32(b : Bytes, n : Int) -> UInt {
+  let mut i = 0
+  let mut acc : UInt = 0U
+  while i < n { acc = acc + b.read_u32_le(i); i = i + 4 }
+  acc
+}
+fn rd64(b : Bytes, n : Int) -> UInt64 {
+  let mut i = 0
+  let mut acc : UInt64 = 0UL
+  while i < n { acc = acc + b.read_u64_le(i); i = i + 8 }
+  acc
+}
+fn nested_two(a : Array[Int], reps : Int) -> Int {
+  let mut r = 0
+  let mut acc = 0
+  while r < reps {
+    let mut i = 0
+    while i < a.length() { acc = acc + a[i]; i = i + 1 }
+    let mut j = a.length() - 1
+    while j >= 0 { acc = acc ^ (a[j] + r); j = j - 1 }
+    r = r + 1
+  }
+  acc
+}
+pub fn main(world : World) -> Int {
+  let args = args_get(world)
+  let mode = if args.length() > 1 { args[1] } else { "ok" }
+  if mode == "ok" {
+    let a : Array[Int] = [1, 2, 3, 4, 5]
+    let ia : ImmArray[Int] = [3, 6, 9]
+    let ps : Array[Pair] = [Pair::{ x: 1, y: 2 }, Pair::{ x: 3, y: 4 }]
+    let b = Bytes::new(16)
+    let _ = bytes_xor(b, b'\x5a')
+    let ib = b.to_imm()
+    let s = "hello world"
+    let out = up_arr(a) + up_imm(ia) + flat_rw(ps) + flat_rw(ps) + imm_bytes_sum(ib)
+      + str_sum(s, s.length()) + sv_sum(s.view(2, 9), 7) + bv_sum(b.view(1, 10), 9)
+      + ibv_sum(ib.view(2, 12)) + rd32(b, 12).to_int() + rd64(b, 8).to_int()
+      + nested_two(a, 3)
+    io_println(world, out.to_string())
+  } else if mode == "bytes_set_oob" {
+    let b = Bytes::new(4)
+    bytes_set_oob(b, 5)
+  } else if mode == "str_oob" {
+    io_println(world, str_sum("abc", 4).to_string())
+  } else if mode == "flat_oob" {
+    let a : Array[Pair] = [Pair::{ x: 1, y: 2 }]
+    io_println(world, flat_oob(a, 2).to_string())
+  } else if mode == "strview_oob" {
+    let s = "abcdef"
+    io_println(world, sv_sum(s.view(1, 3), 3).to_string())
+  } else if mode == "bytesview_oob" {
+    let b = Bytes::new(6)
+    io_println(world, bv_sum(b.view(1, 3), 3).to_string())
+  } else if mode == "bytes_read_u32_oob" {
+    let b = Bytes::new(6)
+    io_println(world, rd32(b, 8).to_string())
+  } else if mode == "bytes_read_u64_oob" {
+    let b = Bytes::new(10)
+    io_println(world, rd64(b, 12).to_string())
+  } else {
+    panic("unknown mode: " + mode)
+  }
+  0
+}
+EOF
+  "$PIONC" build --release -o "$TMP_DIR/wc_nat" "$TMP_DIR/wasm_containers.pion"
+  "$PIONC" build --release --target wasm32 -o "$TMP_DIR/wc_rel.wasm" "$TMP_DIR/wasm_containers.pion"
+  NAT_WC="$("$TMP_DIR/wc_nat" ok)"
+  WASM_WC="$(node "$WASM_RT" "$TMP_DIR/wc_rel.wasm" ok)"
+  [ "$WASM_WC" = "$NAT_WC" ] || fail "wasm32 containers ok printed '$WASM_WC', want '$NAT_WC'"
+  check_wasm_oob bytes_set_oob 4 4 "$TMP_DIR/wc_rel.wasm"
+  check_wasm_oob str_oob 3 3 "$TMP_DIR/wc_rel.wasm"
+  check_wasm_oob flat_oob 1 1 "$TMP_DIR/wc_rel.wasm"
+  check_wasm_oob strview_oob 2 2 "$TMP_DIR/wc_rel.wasm"
+  check_wasm_oob bytesview_oob 2 2 "$TMP_DIR/wc_rel.wasm"
+  check_wasm_oob bytes_read_u32_oob 4 6 "$TMP_DIR/wc_rel.wasm"
+  check_wasm_oob bytes_read_u64_oob 8 10 "$TMP_DIR/wc_rel.wasm"
+  echo "4. wasm32 --release Node parity & 13 OOB/wrap/shrunk trap cases -> OK"
+fi
 echo "=== downward_bce: ALL PASSED ==="
