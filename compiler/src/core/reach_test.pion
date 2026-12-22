@@ -1169,7 +1169,7 @@ test "reach: testres purity allowlist is exact and fail-closed" {
     "pion_clock_monotonic_us", "pion_world_println", "pion_world_fs_read", "pion_fs_mmap_ro",
     "pion_fs_write_atomic_bytes", "pion_tcp_connect", "pion_poll_wait", "pion_sleep_ms",
     "pion_scope_spawn", "pion_enter_mt", "pion_mutex_lock", "pion_chan_send", "pion_chan_try_send", "pion_atomic_fetch_add",
-    "pion_tl_get", "pion_rc_mg_load", "pion_ptr_read_i64", "pion_bytes_from_ptr", "pion_bytes_copy_to_ptr",
+    "pion_tl_get", "pion_rc_mg_load", "pion_ptr_alloc", "pion_ptr_free", "pion_ptr_read_i64", "pion_bytes_from_ptr", "pion_bytes_copy_to_ptr",
     "pion_rt_allocator_stats", "pion_set_panic_hook", "puts", "printf", "write",
     "abs", "my_c_fn", "pion_rc_inc_x", "pion_rc_inc_xa", "pion_box6", "pion_box2_m00", "pion_box2_q",
     "pion_str_eq_evil", "", "pion_print",
@@ -1719,4 +1719,115 @@ test "reach: pion_cur_tid and memchr stay pure and impure_reason tracks direct a
   let init_imp = fp_of_ssa(init_imp_ssa)
   assert_true(!init_imp.test_pure[0], "impure init_consts must taint test")
   assert_eq(init_imp.impure_reason, "init:pion_pkg_init_consts->ext:pion_clock_monotonic_us")
+}
+
+///|
+test "reach: pion_vmap_* allocs are pure per node while user ptr_alloc/ptr_free stay impure" {
+  // 1. Global allowlist must never admit raw pointer allocators.
+  assert_true(!reach_is_pure_ext_sym("pion_ptr_alloc"), "global pion_ptr_alloc must stay impure")
+  assert_true(!reach_is_pure_ext_sym("pion_ptr_free"), "global pion_ptr_free must stay impure")
+
+  let fp_of_ssa = fn(ssa : String, tname : String) -> ReachPkgFingerprints {
+    let u = ReachBoundUnit::{
+      stable_pkg_id: "app",
+      logical_unit_id: "testobj",
+      chunk_idx: 0,
+      unit: reach_scan_ssa(ssa, "kt_" + tname),
+    }
+    match reach_compute_pkg_fingerprints([u], 0, [tname], false, [], false) {
+      Ok(fps) => fps
+      Err(e) => panic("unexpected err: " + e)
+    }
+  }
+
+  // 2. End-to-end compiled value-key Map[Int, String] and Map[Pair, Int] covering new/set/grow/copy/drop.
+  let vmap_src =
+    #|pub struct Pair {
+    #|  a : Int
+    #|  b : Int
+    #|}
+    #|test "vmap_pure_ops" {
+    #|  let ms : Map[Int, String] = Map::new()
+    #|  let mut i = 0
+    #|  while i < 24 {
+    #|    ms.set(i, i.to_string())
+    #|    i = i + 1
+    #|  }
+    #|  let ms2 = ms.copy()
+    #|  if ms2.get(5) != Some("5") {
+    #|    panic("bad ms2")
+    #|  }
+    #|  let mp : Map[Pair, Int] = Map::new()
+    #|  let mut j = 0
+    #|  while j < 24 {
+    #|    mp.set(Pair::{ a: j, b: j + 1 }, j * 2)
+    #|    j = j + 1
+    #|  }
+    #|  let mp2 = mp.copy()
+    #|  if mp2.get(Pair::{ a: 7, b: 8 }) != Some(14) {
+    #|    panic("bad mp2")
+    #|  }
+    #|}
+  let vmap_cr = check_source_files_with_imports("vmap_t", ["main.pion"], [vmap_src], [], true)
+  assert_true(vmap_cr.diagnostics.length() == 0, check_result_to_json(vmap_cr.diagnostics))
+  let vmap_qbe = emit_qbe_test_package(vmap_cr.pkg, vmap_cr.tc, [])
+  assert_true(vmap_qbe.ssa.contains("$pion_vmap_new_"), "expected $pion_vmap_new_")
+  assert_true(vmap_qbe.ssa.contains("$pion_vmap_set_"), "expected $pion_vmap_set_")
+  assert_true(vmap_qbe.ssa.contains("$pion_vmap_grow_"), "expected $pion_vmap_grow_")
+  assert_true(vmap_qbe.ssa.contains("$pion_vmap_copy_"), "expected $pion_vmap_copy_")
+  assert_true(vmap_qbe.ssa.contains("$pion_vmap_drop_"), "expected $pion_vmap_drop_")
+  assert_true(vmap_qbe.ssa.contains("$pion_ptr_alloc"), "expected $pion_ptr_alloc inside vmap helpers")
+  assert_true(vmap_qbe.ssa.contains("$pion_ptr_free"), "expected $pion_ptr_free inside vmap helpers")
+  let vmap_fps = fp_of_ssa(vmap_qbe.ssa, vmap_qbe.test_names[0])
+  assert_true(vmap_fps.test_pure[0], "vmap test must be pure, reason=" + vmap_fps.impure_reason)
+  assert_eq(vmap_fps.impure_reason, "")
+
+  // 3. Direct user calls to ptr_alloc / ptr_free stay impure.
+  let raw_src =
+    #|test "raw_ptr_ops" {
+    #|  let p = ptr_alloc(16L)
+    #|  ptr_free(p)
+    #|}
+  let raw_cr = check_source_files_with_imports("raw_t", ["main.pion"], [raw_src], [], true)
+  assert_true(raw_cr.diagnostics.length() == 0, check_result_to_json(raw_cr.diagnostics))
+  let raw_qbe = emit_qbe_test_package(raw_cr.pkg, raw_cr.tc, [])
+  let raw_fps = fp_of_ssa(raw_qbe.ssa, raw_qbe.test_names[0])
+  assert_true(!raw_fps.test_pure[0], "direct ptr_alloc/ptr_free must stay impure")
+  assert_eq(raw_fps.impure_reason, "ext:pion_ptr_alloc")
+
+  let free_src =
+    #|test "raw_ptr_free_only" {
+    #|  ptr_free(ptr_null())
+    #|}
+  let free_cr = check_source_files_with_imports("free_t", ["main.pion"], [free_src], [], true)
+  assert_true(free_cr.diagnostics.length() == 0, check_result_to_json(free_cr.diagnostics))
+  let free_qbe = emit_qbe_test_package(free_cr.pkg, free_cr.tc, [])
+  let free_fps = fp_of_ssa(free_qbe.ssa, free_qbe.test_names[0])
+  assert_true(!free_fps.test_pure[0], "direct ptr_free must stay impure")
+  assert_eq(free_fps.impure_reason, "ext:pion_ptr_free")
+
+  // 4. Multi-node mutual recursion SCC: user node calling pion_ptr_alloc still taints the whole SCC.
+  let scc_ssa =
+    "function $pion_vmap_set_vm_x() {\n@s\n    %p =l call $pion_ptr_alloc(l 16)\n    call $pion_fn_user_eq()\n    ret\n}\n" +
+    "function $pion_fn_user_eq() {\n@s\n    %q =l call $pion_ptr_alloc(l 8)\n    call $pion_vmap_set_vm_x()\n    ret\n}\n" +
+    "function $pion_test_fn_0() {\n@s\n    call $pion_vmap_set_vm_x()\n    ret\n}\n"
+  let scc_fps = fp_of_ssa(scc_ssa, "scc_mixed")
+  assert_true(!scc_fps.test_pure[0], "mixed SCC with user ptr_alloc must stay impure")
+  assert_eq(scc_fps.impure_reason, "ext:pion_ptr_alloc")
+
+  // 5. Non-function data node named pion_vmap_fake referencing pion_ptr_alloc fails closed.
+  let data_ssa =
+    "data $pion_vmap_fake = align 8 { l $pion_ptr_alloc }\n" +
+    "function $pion_test_fn_0() {\n@s\n    %p =l copy $pion_vmap_fake\n    ret\n}\n"
+  let data_fps = fp_of_ssa(data_ssa, "vmap_data")
+  assert_true(!data_fps.test_pure[0], "data node pion_vmap_fake must stay impure")
+  assert_eq(data_fps.impure_reason, "ext:pion_ptr_alloc")
+
+  // 6. Function node pion_vmap_bad calling non-allowlisted pion_tl_get fails closed.
+  let bad_ssa =
+    "function $pion_vmap_bad() {\n@s\n    %p =l call $pion_tl_get(l 0)\n    ret\n}\n" +
+    "function $pion_test_fn_0() {\n@s\n    call $pion_vmap_bad()\n    ret\n}\n"
+  let bad_fps = fp_of_ssa(bad_ssa, "vmap_bad")
+  assert_true(!bad_fps.test_pure[0], "pion_vmap_bad calling pion_tl_get must stay impure")
+  assert_eq(bad_fps.impure_reason, "ext:pion_tl_get")
 }
