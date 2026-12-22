@@ -3977,18 +3977,11 @@ static PION_NOINLINE PION_MINSIZE_OS int pion_fmt_double_buf(double v, char *buf
     uint32_t exp = (uint32_t)(abs_bits >> 52);
     uint64_t sig = abs_bits & ((1ULL << 52) - 1ULL);
 
-    if (exp == 0x7ffu) {
-        if (sig != 0) { memcpy(buf, "nan", 4); return 3; }
-        if (neg) { memcpy(buf, "-inf", 5); return 4; }
-        memcpy(buf, "inf", 4);
-        return 3;
-    }
-    if (abs_bits == 0) {
-        if (neg) { memcpy(buf, "-0", 3); return 2; }
-        buf[0] = '0';
-        buf[1] = '\0';
-        return 1;
-    }
+    if (exp == 0x7ffu && sig != 0) { memcpy(buf, "nan", 4); return 3; }
+    char *out = buf;
+    if (neg) *out++ = '-';
+    if (exp == 0x7ffu) { memcpy(out, "inf", 4); return (int)neg + 3; }
+    if (abs_bits == 0) { memcpy(out, "0", 2); return (int)neg + 1; }
 
     uint64_t c;
     int32_t q;
@@ -4062,56 +4055,34 @@ static PION_NOINLINE PION_MINSIZE_OS int pion_fmt_double_buf(double v, char *buf
     int ndig = (int)(dend - dptr);
     int32_t dec_exp = exp10 + ndig - 1;
 
-    char *out = buf;
-    if (neg) *out++ = '-';
-    if (dec_exp >= -5 && dec_exp <= 15) {
-        if (exp10 >= 0) {
-            pion_copy_small(out, dptr, (size_t)ndig);
-            out += ndig;
-            memset(out, '0', (size_t)exp10);
-            out += exp10;
-        } else if (dec_exp >= 0) {
-            int int_len = dec_exp + 1;
-            pion_copy_small(out, dptr, (size_t)int_len);
-            out += int_len;
-            *out++ = '.';
-            pion_copy_small(out, dptr + int_len, (size_t)(ndig - int_len));
-            out += ndig - int_len;
-        } else {
-            int z = -dec_exp - 1;
-            *out++ = '0';
-            *out++ = '.';
-            memset(out, '0', (size_t)z);
-            out += z;
-            pion_copy_small(out, dptr, (size_t)ndig);
-            out += ndig;
-        }
-    } else {
-        *out++ = dptr[0];
-        if (ndig > 1) {
-            *out++ = '.';
-            pion_copy_small(out, dptr + 1, (size_t)(ndig - 1));
-            out += ndig - 1;
-        }
+    /* Scientific notation always has one digit before the point. */
+    int scientific = dec_exp < -5 || dec_exp > 15;
+    int point = scientific ? 1 : dec_exp + 1;
+    if (point <= 0) {
+        *out++ = '0';
+        *out++ = '.';
+        memset(out, '0', (size_t)-point);
+        out -= point;
+    } else if (point < ndig) {
+        pion_copy_small(out, dptr, (size_t)point);
+        out += point;
+        dptr += point;
+        *out++ = '.';
+    }
+    pion_copy_small(out, dptr, (size_t)(dend - dptr));
+    out += dend - dptr;
+    if (point > ndig) {
+        memset(out, '0', (size_t)(point - ndig));
+        out += point - ndig;
+    }
+    if (scientific) {
         *out++ = 'e';
-        int32_t ae = dec_exp;
-        if (ae >= 0) {
-            *out++ = '+';
-        } else {
-            *out++ = '-';
-            ae = -ae;
-        }
-        if (ae >= 100) {
-            *out++ = (char)('0' + ae / 100);
-            ae %= 100;
-            *out++ = (char)('0' + ae / 10);
-            *out++ = (char)('0' + ae % 10);
-        } else if (ae >= 10) {
-            *out++ = (char)('0' + ae / 10);
-            *out++ = (char)('0' + ae % 10);
-        } else {
-            *out++ = (char)('0' + ae);
-        }
+        if (dec_exp >= 0) *out++ = '+';
+        /* The significand is consumed, so reuse its scratch space. */
+        char *end = buf + 48;
+        char *start = pion_fmt_i64_end(dec_exp, end);
+        pion_copy_small(out, start, (size_t)(end - start));
+        out += end - start;
     }
     *out = '\0';
     return (int)(out - buf);
