@@ -242,7 +242,7 @@ fn borrow_cert_alias_clean_stmts(
           return false
         }
         let is_take = match callee {
-          CBuiltin(b) => starts_with_str(borrow_oi_after_dot(b), "take")
+          CBuiltin(b) => starts_with_str(borrow_oi_after_dot(b), "take") || pir_is_data_ptr_builtin(b)
           _ => false
         }
         let mut ai = 0
@@ -313,7 +313,7 @@ fn borrow_cert_proj_block_use(
   g : QbeGen,
   blk : LBlock,
   tmp : String,
-  enclosing_pt : Int,
+  enclosing_pt : Int, scope_last : Int,
   budget : Array[Int],
 ) -> (BorrowCertCoverage, Bool, Bool, BorrowCertEscape) {
   let mut cov = BorrowCertCoverage::Complete
@@ -322,7 +322,7 @@ fn borrow_cert_proj_block_use(
   let mut esc = BorrowCertEscape::NoEscape
   let mut i = 0
   while i < blk.stmts.length() {
-    let (sc, sr, sm, se) = borrow_cert_proj_nested_stmt_use(g, blk, i, tmp, enclosing_pt, budget)
+    let (sc, sr, sm, se) = borrow_cert_proj_nested_stmt_use(g, blk, i, tmp, enclosing_pt, scope_last, budget)
     if sc != Complete {
       cov = Incomplete
     }
@@ -351,7 +351,7 @@ fn borrow_cert_proj_nested_stmt_use(
   blk : LBlock,
   idx : Int,
   tmp : String,
-  enclosing_pt : Int,
+  enclosing_pt : Int, scope_last : Int,
   budget : Array[Int],
 ) -> (BorrowCertCoverage, Bool, Bool, BorrowCertEscape) {
   if budget[0] <= 0 {
@@ -382,7 +382,7 @@ fn borrow_cert_proj_nested_stmt_use(
       }
       (Complete, rebind, false, esc)
     }
-    _ => borrow_cert_proj_stmt_use_common(g, s, tmp, enclosing_pt, budget)
+    _ => borrow_cert_proj_stmt_use_common(g, s, tmp, enclosing_pt, scope_last, budget)
   }
 }
 
@@ -391,7 +391,7 @@ fn borrow_cert_proj_stmt_use_common(
   g : QbeGen,
   s : LStmt,
   tmp : String,
-  enclosing_pt : Int,
+  enclosing_pt : Int, scope_last : Int,
   budget : Array[Int],
 ) -> (BorrowCertCoverage, Bool, Bool, BorrowCertEscape) {
   match s {
@@ -411,9 +411,9 @@ fn borrow_cert_proj_stmt_use_common(
       let rebind = dest == tmp || str_arr_contains(mut_outs, tmp)
       let mut mut_use = false
       let mut esc = BorrowCertEscape::NoEscape
-      let is_take = match callee {
-        CBuiltin(b) => starts_with_str(borrow_oi_after_dot(b), "take")
-        _ => false
+      let (is_take, is_dp) = match callee {
+        CBuiltin(b) => (starts_with_str(borrow_oi_after_dot(b), "take"), pir_is_data_ptr_builtin(b))
+        _ => (false, false)
       }
       let mut ai = 0
       while ai < args.length() {
@@ -422,6 +422,7 @@ fn borrow_cert_proj_stmt_use_common(
             if is_take && l_expr_mentions(x, tmp) {
               mut_use = true
             }
+            if is_dp && l_expr_mentions(x, tmp) { esc = borrow_cert_merge_escape(esc, DerivedAlias(1, scope_last)) }
             if borrow_oi_cap_expr(x, tmp) {
               esc = Unretained
             }
@@ -449,8 +450,8 @@ fn borrow_cert_proj_stmt_use_common(
     LSIf(c, tb, eb, dest, _) => {
       let mut rebind = dest == tmp
       let mut esc = if borrow_oi_cap_expr(c, tmp) { BorrowCertEscape::Unretained } else { NoEscape }
-      let (tc, tr, tm, te) = borrow_cert_proj_block_use(g, tb, tmp, enclosing_pt, budget)
-      let (ec, er, em, ee) = borrow_cert_proj_block_use(g, eb, tmp, enclosing_pt, budget)
+      let (tc, tr, tm, te) = borrow_cert_proj_block_use(g, tb, tmp, enclosing_pt, scope_last, budget)
+      let (ec, er, em, ee) = borrow_cert_proj_block_use(g, eb, tmp, enclosing_pt, scope_last, budget)
       let cov = if tc == Complete && ec == Complete { BorrowCertCoverage::Complete } else { Incomplete }
       rebind = rebind || tr || er
       let mut_use = tm || em
@@ -499,7 +500,7 @@ fn borrow_cert_proj_stmt_use_common(
             esc = borrow_cert_merge_escape(esc, DerivedAlias(1, enclosing_pt))
           }
         }
-        let (ac, ar, am, ae) = borrow_cert_proj_block_use(g, arms[ki].body, tmp, enclosing_pt, budget)
+        let (ac, ar, am, ae) = borrow_cert_proj_block_use(g, arms[ki].body, tmp, enclosing_pt, scope_last, budget)
         if ac != Complete {
           cov = Incomplete
         }
@@ -514,7 +515,7 @@ fn borrow_cert_proj_stmt_use_common(
       }
       (cov, rebind, mut_use, esc)
     }
-    LSLoop(body) => borrow_cert_proj_block_use(g, body, tmp, enclosing_pt, budget)
+    LSLoop(body) => borrow_cert_proj_block_use(g, body, tmp, enclosing_pt, scope_last, budget)
     LSBreak | LSContinue | LSPanic(_, _) | LSLet(_, _, _) => (Complete, false, false, NoEscape)
   }
 }
@@ -564,7 +565,7 @@ fn borrow_cert_proj_top_stmt_use(
       }
       (Complete, rebind, false, esc)
     }
-    s => borrow_cert_proj_stmt_use_common(g, s, tmp, k, budget)
+    s => borrow_cert_proj_stmt_use_common(g, s, tmp, k, if tail is Some(_) { stmts.length() } else { stmts.length() - 1 }, budget)
   }
 }
 
@@ -581,12 +582,7 @@ fn borrow_cert_pin_owner(pe : PirEmit, e : LExpr) -> String {
       } else {
         match pe.borrow_anchors.get(v) {
           None => v
-          Some(anc) =>
-            if anc == "__const" && !borrow_oi_is_real_var(pe, "__const") {
-              ""
-            } else {
-              anc
-            }
+          Some(anc) => if anc == "<const>" { "" } else { anc }
         }
       }
     LField(x, _, _, _) | LTupleGet(x, _, _) => borrow_cert_pin_owner(pe, x)
@@ -654,12 +650,7 @@ fn borrow_cert_walk_path(
       }
       let owner = match pe.borrow_anchors.get(r) {
         None => r
-        Some(anc) =>
-          if anc == "__const" && !borrow_oi_is_real_var(pe, "__const") {
-            return Immortal
-          } else {
-            anc
-          }
+        Some(anc) => if anc == "<const>" { return Immortal } else { anc }
       }
       if owner != r && (pe.mut_vars.contains(owner) || pe.mut_param_set.contains(owner)) {
         let oid = borrow_cert_intern(ids.root_ids, ids.next_id, owner)
@@ -677,7 +668,7 @@ fn borrow_cert_walk_path(
         if defs.get(owner) is None && !pe.mut_vars.contains(owner) {
           return OuterOwned(owner_id)
         }
-      } else if pe.pinned_borrow_anchors.contains(owner) {
+      } else if pir_is_pinned_owner(pe, owner) {
         // A real pin prevents moves of a local in this or an enclosing block.
         // Without it, rely only on the owner's last mention in this block.
         return LocalOwned(owner_id, pin_end_excl)

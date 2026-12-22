@@ -91,6 +91,7 @@ struct PirEmit {
   mut oob_lin_vars : Map[String, String]
   mut borrow_anchors : Map[String, String]
   mut pinned_borrow_anchors : Map[String, Bool]
+  mut data_ptr_pins : Map[String, Bool]
   mut ephemeral_borrows : Map[String, Bool]
   bce_proven : Map[String, Bool]
   mut bce_lin_env : Map[String, (String, Int64, Int64)]
@@ -873,6 +874,13 @@ fn pir_moved_contains(moved : Array[(Int, Int)], depth : Int, idx : Int) -> Bool
 }
 
 ///|
+/// True when `name` is pinned either by a scoped borrow anchor or by an
+/// irreversible `*_data_ptr` pin (immune to `LSMatch` unpin and BCE restore).
+fn pir_is_pinned_owner(pe : PirEmit, name : String) -> Bool {
+  pe.pinned_borrow_anchors.contains(name) || pe.data_ptr_pins.contains(name)
+}
+
+///|
 fn pir_try_move_rc_var(
   pe : PirEmit, name : String, ty : Ty, min_depth : Int, moved : Array[(Int, Int)],
 ) -> Option[String] {
@@ -881,7 +889,7 @@ fn pir_try_move_rc_var(
     qbe_ty_has_untyped_option(ty) || qbe_ty_has_untyped_result(ty) ||
     pe.mut_param_set.contains(name) ||
     pe.g.boxed_mut_vars.contains(name) ||
-    pe.pinned_borrow_anchors.contains(name) {
+    pir_is_pinned_owner(pe, name) {
     return None
   }
   let mut d = pe.rc_scopes.length() - 1
@@ -3682,9 +3690,37 @@ fn pir_emit_container_checked_dp(
 }
 
 ///|
+/// Pins the root local owning a `*_data_ptr` argument (following `borrow_anchors`)
+/// so later last-use moves cannot hand off and drop the backing allocation.
+fn pir_pin_data_ptr_arg(pe : PirEmit, arg : LExpr) -> Unit {
+  let mut cur = arg
+  let mut root = ""
+  while true {
+    match cur {
+      LVar(n, _) => { root = n; break }
+      LField(obj, _, _, _) | LTupleGet(obj, _, _) => cur = obj
+      _ => break
+    }
+  }
+  let mut hops = 0
+  while root.length() > 0 && hops < 16 {
+    if root != "<const>" && root != "<mutex_borrow>" { pe.data_ptr_pins.set(root, true) }
+    match pe.borrow_anchors.get(root) {
+      Some(next) if next != root => { root = next; hops = hops + 1 }
+      _ => root = ""
+    }
+  }
+}
+
+///|
 fn pir_emit_fallible_builtin(pe : PirEmit, bname : String, args : Array[LArg], ty : Ty, sp : Span, mv~ : Option[(Int, Array[(Int, Int)], Int)] = None) -> QbeVal {
   let g = pe.g
-  if pir_is_runtime_op_builtin(bname, args.length()) { return pir_emit_runtime_op_builtin(pe, bname, args, ty, sp) }
+  if pir_is_runtime_op_builtin(bname, args.length()) {
+    if pir_is_data_ptr_builtin(bname) {
+      pir_pin_data_ptr_arg(pe, pir_arg_expr(args[0]))
+    }
+    return pir_emit_runtime_op_builtin(pe, bname, args, ty, sp)
+  }
   let e0 = pir_arg_expr(args[0])
   let hdr = pir_container_hdr(pe, e0)
   let e0_hoisted = hdr is Some(_)
@@ -4037,7 +4073,7 @@ fn pir_emit_fallible_builtin(pe : PirEmit, bname : String, args : Array[LArg], t
         }
         match e2 {
           LStruct(_, fields, _) | LTuple(fields, _) if fields.length() == ftys.length() => {
-            let fregs = pir_emit_flat_struct_fields_eval(pe, fields, ftys, areg, temps)
+            let fregs = match mv { Some((d, m, _)) => qbe_pir_flat_fields_moving(pe, fields, ftys, areg, d, m); None => pir_emit_flat_struct_fields_eval(pe, fields, ftys, areg, temps) }
             pir_emit_flat_store_fields(g, ep, fregs, ftys, true)
           }
           _ => {
@@ -4084,8 +4120,10 @@ fn pir_emit_fallible_builtin(pe : PirEmit, bname : String, args : Array[LArg], t
     match qbe_flat_elem_field_tys(g, elem) {
       Some(ftys) =>
         match e1 {
-          LStruct(_, fields, _) | LTuple(fields, _) if fields.length() == ftys.length() =>
-            qbe_emit_flat_push(g, av.reg, ftys, pir_emit_flat_struct_fields_eval(pe, fields, ftys, av.reg, temps), "")
+          LStruct(_, fields, _) | LTuple(fields, _) if fields.length() == ftys.length() => {
+            let fregs = match mv { Some((d, m, _)) => qbe_pir_flat_fields_moving(pe, fields, ftys, av.reg, d, m); None => pir_emit_flat_struct_fields_eval(pe, fields, ftys, av.reg, temps) }
+            qbe_emit_flat_push(g, av.reg, ftys, fregs, "")
+          }
           _ => {
             let vv = pir_emit_expr_borrowed(pe, e1, temps)
             qbe_emit_flat_push(g, av.reg, ftys, [], qbe_as_l(g, qval(pir_coerce_borrowed(pe, vv, elem, temps), elem)))
@@ -4760,7 +4798,7 @@ fn pir_match_enter_scrutinee(
     None => if match_binds_any && sv_in_temps { "__mscrut" } else { "" }
   }
   let pin_match_anchor = match_anchor.length() > 0 &&
-    match_anchor != "__const" &&
+    match_anchor != "<const>" &&
     match_anchor != "__mscrut"
   let match_anchor_was_pinned = if pin_match_anchor {
     pe.pinned_borrow_anchors.contains(match_anchor)
@@ -5458,17 +5496,17 @@ fn pir_try_emit_tuple_pair_fused(
 fn pir_borrowable_let_anchor(pe : PirEmit, e : LExpr) -> Option[String] {
   let g = pe.g
   match e {
-    LConstRef(_, _) => Some("__const")
-    LLit("string", _, _) => Some("__const")
+    LConstRef(_, _) => Some("<const>")
+    LLit("string", _, _) => Some("<const>")
     LIte(_, t, el, ty) if pir_expr_can_defer_rc_inc(pe, e, ty, LPWild) =>
       match (pir_borrowable_let_anchor(pe, t), pir_borrowable_let_anchor(pe, el)) {
-        (Some(a), Some(b)) if a == b || b == "__const" => Some(a)
-        (Some("__const"), other) => other
+        (Some(a), Some(b)) if a == b || b == "<const>" => Some(a)
+        (Some("<const>"), other) => other
         _ => None
       }
     LVar(v, _) =>
       if pe.borrowed_mut_vars.contains(v) {
-        Some("__const")
+        Some("<const>")
       } else if !pe.mut_vars.contains(v) &&
         !pe.mut_param_set.contains(v) &&
         !pe.flat_elem_ptrs.contains(v) &&
@@ -6228,7 +6266,7 @@ fn pir_emit_stmt(pe : PirEmit, s : LStmt, stack_enum_obj~ : String = "", defer_r
         pir_drop_temps(pe, btemps)
         pir_bind_var(pe, name, ty, reg)
         pe.borrow_anchors.set(name, borrowed_anchor)
-        if !starts_with_str(borrowed_anchor, "__") {
+        if borrowed_anchor != "<const>" && borrowed_anchor != "<mutex_borrow>" {
           pe.pinned_borrow_anchors.set(borrowed_anchor, true)
         }
       } else {
@@ -6350,7 +6388,7 @@ fn pir_emit_stmt(pe : PirEmit, s : LStmt, stack_enum_obj~ : String = "", defer_r
           }
       }
       if g.boxed_mut_vars.contains(name) {
-        let v = pir_emit_expr_owned(pe, e)
+        let v = match mv { Some((d, m, _)) => pir_emit_expr_moving(pe, e, d, m); None => pir_emit_expr_owned(pe, e) }
         pir_store_boxed_cell(pe, name, ty, qbe_coerce_val(g, v, ty))
       } else if qbe_is_mut_pod_var(pe, name) { qbe_emit_mut_pod_store(pe, name, ty, e)
       } else if pe.borrowed_mut_vars.contains(name) {
@@ -6361,7 +6399,7 @@ fn pir_emit_stmt(pe : PirEmit, s : LStmt, stack_enum_obj~ : String = "", defer_r
         pir_store_slot(g, slot, ty, reg)
         pir_drop_temps(pe, btemps)
       } else {
-        let v = pir_emit_expr_owned(pe, e)
+        let v = match mv { Some((d, m, _)) => pir_emit_expr_moving(pe, e, d, m); None => pir_emit_expr_owned(pe, e) }
         let reg = qbe_coerce_val(g, v, ty)
         let slot = pir_get_slot(pe, name, ty)
         if pir_needs_rc(g, ty) {
