@@ -1152,6 +1152,10 @@ static PION_COLD PION_MINSIZE void pion_slab_madvise(PionSlabPage *page, uint32_
     }
 }
 
+static PION_NOINLINE PION_COLD PION_MINSIZE uint32_t pion_slab_first_cold(uint32_t cls) {
+    return pion_slab_first(cls);
+}
+
 static PION_NOINLINE PION_COLD PION_MINSIZE uint32_t pion_slab_span(uint32_t o, uint32_t size) {
     uint32_t sh = g_slab_vm.gran_shift;
     return (1u << (o >> sh)) | (1u << ((o + size - 1u) >> sh));
@@ -1171,7 +1175,7 @@ static PION_NOINLINE PION_COLD PION_MINSIZE uint32_t pion_slab_advise_page(PionS
     uint64_t bits[PION_SLAB_CHUNK_BYTES / 32u / 64u];
     memset(bits, 0, sizeof(bits));
     uint32_t size = pion_slab_sizes[pion_page_cls(page)];
-    uint32_t lo = pion_slab_first(pion_page_cls(page));
+    uint32_t lo = pion_slab_first_cold(pion_page_cls(page));
     uint32_t old = page->advised_mask, busy = 1u, cover = 0;
     /* One bit per 32 B unit: a slot's bit is that of its first unit. */
     for (char *p = page->head; p; p = pion_slab_get_next(p)) {
@@ -1212,7 +1216,7 @@ static PION_NOINLINE PION_COLD PION_MINSIZE void pion_slab_unhide(PionSlabPage *
 #if defined(__APPLE__) && defined(MADV_FREE_REUSABLE)
     pion_slab_madvise(page, old, MADV_FREE_REUSE);
 #endif
-    uint32_t o = pion_slab_first(cls);
+    uint32_t o = pion_slab_first_cold(cls);
     void *head = page->head;
     for (uint32_t i = page->capacity; i; --i, o += size) {
         if (pion_slab_span(o, size) & old) {
@@ -1974,6 +1978,42 @@ PION_NOINLINE PION_COLD PION_MINSIZE int32_t pion_rt_allocator_slab_classes(int6
     (void)max_classes;
     return 0;
 #endif
+}
+
+PION_NOINLINE PION_COLD PION_MINSIZE int32_t pion_rt_allocator_slab_sample(
+    int32_t cls_idx, int32_t stride, int32_t max_slots, int64_t *out) {
+    if (!out) return 0;
+    out[0] = (int64_t)(uintptr_t)&pion_rt_allocator_slab_sample;
+    int32_t wr = 0;
+#if PION_USE_SLAB && defined(PION_SLAB_VM)
+    uint32_t cls = (uint32_t)cls_idx;
+    if (cls < PION_SLAB_CLASSES && max_slots > 0 && stride > 0) {
+        slab_pages_lock();
+        uint32_t step_b = pion_slab_sizes[cls];
+        uint32_t first = pion_slab_first_cold(cls);
+        uint32_t i = 0;
+        int64_t *dst = out + 2;
+        for (PionSlabPage *p = g_slab_vm.pages; p; p = p->next) {
+            if (pion_page_cls(p) != cls) continue;
+            uint32_t issued = atomic_load_explicit(&p->issued, memory_order_relaxed);
+            uint32_t adv = p->advised_mask & (uint32_t)~PION_SLAB_ADVISING;
+            for (; i < issued; i += (uint32_t)stride) {
+                uint32_t off = first + i * step_b;
+                if (adv && (pion_slab_span(off, step_b) & adv)) continue;
+                memcpy(dst, (const char *)p + off, 32);
+                dst += 4;
+                if (++wr == max_slots) goto done;
+            }
+            i -= issued;
+        }
+done:
+        slab_pages_unlock();
+    }
+#else
+    (void)cls_idx; (void)stride; (void)max_slots;
+#endif
+    out[1] = (int64_t)atomic_load_explicit(&g_next_tid, memory_order_relaxed);
+    return wr;
 }
 
 PION_NOINLINE PION_COLD PION_MINSIZE void pion_rt_allocator_stats(int64_t *out, int32_t count) {

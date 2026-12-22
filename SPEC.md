@@ -1486,6 +1486,11 @@ Both are `0` where blocks over 256 KiB come from the C allocator (Windows, and r
 a negative `max_classes`, or a null `out` with `max_classes > 0`, returns `0` and writes nothing.
 Each column sums to the matching `pion_rt_allocator_stats` slot (`out[0]`, `out[7]`, `out[9]`, `out[8]`) when nothing allocates or trims between the two calls.
 Wasm32 and runtimes without the slab allocator return `0`.
+`int32_t pion_rt_allocator_slab_sample(int32_t cls_idx, int32_t stride, int32_t max_slots, int64_t *out)` (`std/os` `os::allocator_slab_sample(w, class_index, stride~, max_slots~)`) samples up to `max_slots` raw 32-byte slot prefixes (`24 B PionHeader` plus the first `8 B` payload word) from slab size class `cls_idx`, carrying step `stride >= 1` across the head-inserted page list (stopping at `max_slots`, so most recently mapped pages appear first) under the slab lock without dereferencing any slot pointer.
+It skips individual slots overlapping advised granules without faulting them back in, while keeping live objects pinned on resident granules of partially advised pages visible.
+Copies use diagnostic non-atomic `memcpy`, so concurrent writes may rarely yield torn or reclassified prefixes.
+On native runtimes, when `out != NULL`, it always writes `out[0] = (int64_t)(uintptr_t)&pion_rt_allocator_slab_sample` and `out[1] = g_next_tid` (loaded after unlocking), then 4 `int64_t` per sampled slot starting at `out[2]`, returning the number of slots written (`0` on invalid arguments or non-slab runtimes;
+Wasm32 JS stubs simply return `0`).
 Slab pages are thread-owned (as in mimalloc): each 64 KiB page belongs to the thread that mapped or adopted it, which issues its slots on demand and is the only thread that hands its free slots out again.
 A slot freed on another thread (a frozen object) goes back, in batches, onto its own page, which then lists for its owner, so short-lived objects of one thread never fill holes left in another thread's pages of long-lived objects, and a page a burst of allocation emptied is unmapped by the next trim instead of staying pinned by objects of other threads.
 A thread short of slots takes, in order, a batch from its own pages, its active page, its own pages with advised granules, then an orphan page, before mapping a new one (or running a due automatic trim).
@@ -1517,8 +1522,8 @@ native builds without the slab allocator), `pion_rt_trim` is a no-op (lowered
 on demand to a 2-byte pure-Wasm internal helper with zero imports, and also
 exported as a no-op in `pion_wasm_rt*.mjs`), so cross-platform code can call
 `extern "C" fn ... = "pion_rt_trim"` without target-specific stubs.
-On Wasm32, `pion_rt_trim_thread`, `pion_rt_allocator_stats` and `pion_rt_allocator_slab_classes` are provided as JS host imports in `pion_wasm_rt*.mjs` (no-op, zero-fill of `out[0..count-1]` and `0`, respectively, matching `std/os`).
-Unlike `pion_rt_trim`, `pion_rt_trim_thread`, `pion_rt_allocator_stats`, and `pion_rt_allocator_slab_classes` (which are public runtime contracts), public raw pointer allocators (`pion_ptr_alloc`, `pion_ptr_free`), and package-level C stub namespaces (`pion_cli_*`, `pion_fs_std_*`, `pion_fs_test_*`, `pion_fs_cpath`, `pion_os_*`, `pion_proc_*`, `pion_tls_*`, `pion_term_*`, `pion_dial_*`, `pion_udp_*`, `pion_ioerr_*`), `extern "C"` declarations (including `#wasm_import("pion_rt", ...)` imports) cannot bind or export reserved `libpionrt.a` capability and internal ABI symbols (`E_RESERVED_RUNTIME_SYM`):
+On Wasm32, `pion_rt_trim_thread`, `pion_rt_allocator_stats`, `pion_rt_allocator_slab_classes` and `pion_rt_allocator_slab_sample` are provided as JS host imports in `pion_wasm_rt*.mjs` (no-op, zero-fill of `out[0..count-1]`, `0` and `0`, respectively, matching `std/os`).
+Unlike `pion_rt_trim`, `pion_rt_trim_thread`, `pion_rt_allocator_stats`, `pion_rt_allocator_slab_classes`, and `pion_rt_allocator_slab_sample` (which are public runtime contracts), public raw pointer allocators (`pion_ptr_alloc`, `pion_ptr_free`), and package-level C stub namespaces (`pion_cli_*`, `pion_fs_std_*`, `pion_fs_test_*`, `pion_fs_cpath`, `pion_os_*`, `pion_proc_*`, `pion_tls_*`, `pion_term_*`, `pion_dial_*`, `pion_udp_*`, `pion_ioerr_*`), `extern "C"` declarations (including `#wasm_import("pion_rt", ...)` imports) cannot bind or export reserved `libpionrt.a` capability and internal ABI symbols (`E_RESERVED_RUNTIME_SYM`):
 - World/OS I/O and clock entries: `pion_world_*`, `pion_tcp_*`, `pion_poll_*`, `pion_sleep_ms`, `pion_fs_mmap_ro`, `pion_fs_write_atomic_bytes`, `pion_clock_monotonic_us`, and any `world: true` runtime primitive C symbol;
 - private RC, managed object allocation, concurrency, TLS, and raw string construction ABI entries: `pion_rc_*`, `pion_destroy_obj`, `pion_alloc`, `pion_alloc_uninit`, `pion_str_from_cstr`, `pion_tl_*`, `pion_enter_mt`, `pion_once_call`, `pion_scope_*`, `pion_spawn*`, `pion_mutex_*`, and `pion_chan_*`.
 
@@ -2751,7 +2756,7 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
   - `E_DEV_DEPENDENCY_IMPORT`: a non-`*_test.pion` file imports a `[dev-dependencies]` entry (reported by `pionc test` / `pionc lint`; the fix is moving it to `[dependencies]`).
   - `E_DUPLICATE_C_SYMBOL`: two `extern "C" fn ... { ... }` definitions across packages export the same C symbol name.
   - `E_RESERVED_RUNTIME_SYM`: an `extern "C" fn` declaration (or `#wasm_import("pion_rt", ...)`) attempts to bind or export a reserved `libpionrt.a` World/OS I/O, clock, RC, managed allocation, concurrency, TLS, or raw string ABI symbol (`pion_world_*`, `pion_tcp_*`, `pion_poll_*`, `pion_sleep_ms`, `pion_fs_mmap_ro`, `pion_fs_write_atomic_bytes`, `pion_clock_monotonic_us`, `pion_rc_*`, `pion_destroy_obj`, `pion_alloc`, `pion_alloc_uninit`, `pion_str_from_cstr`, `pion_tl_*`, `pion_enter_mt`, `pion_once_call`, `pion_scope_*`, `pion_spawn*`, `pion_mutex_*`, `pion_chan_*`).
-    `pion_rt_trim`, `pion_rt_trim_thread`, `pion_rt_allocator_stats`, `pion_rt_allocator_slab_classes`, `pion_ptr_alloc`, and `pion_ptr_free` remain allowed as public runtime contracts.
+    `pion_rt_trim`, `pion_rt_trim_thread`, `pion_rt_allocator_stats`, `pion_rt_allocator_slab_classes`, `pion_rt_allocator_slab_sample`, `pion_ptr_alloc`, and `pion_ptr_free` remain allowed as public runtime contracts.
   - `E_DUP_DEF`: duplicate top-level declaration, struct field, enum variant, trait/impl method, type parameter, non-wildcard (`_`) parameter name in a function, inherent/trait/impl method, `extern "C"` function, or closure, or duplicate non-wildcard (`_`) binding in a single `let (...)` tuple destructuring, `for idx, val in ...` loop, `match` arm pattern, or `is` pattern.
 
 ### 5.4 `pionc doc [-p/--pkg/--package <name>]... [--filter <substr>] [--target <t>] [--json] [path...]`
@@ -4778,6 +4783,19 @@ each has `*_test.pion` tests and is `pionc fmt --check` clean.
     both large fields are `0` on Windows and runtimes built with allocator overrides, whose large blocks come from the C allocator.
   - `SlabClassStats` (`class_bytes`, `mapped_pages`, `advised_bytes`, `live_objects`, `live_bytes` : `Int64`) and `allocator_slab_class_stats(w) -> Array[SlabClassStats]`: invokes `pion_rt_allocator_slab_classes` and returns all 18 slab size classes in ascending `class_bytes` (32 to 2048, empty classes included, so successive snapshots line up by index), whose columns sum to the matching `AllocatorStats` fields;
     `[]` on Wasm32 or non-slab runtimes.
+  - `SlabSampleBucket` (`type_tag` : `Int`, `type_name` : `String`, `drop_kind` : `Int`, `drop_key` : `Int64`, `closure_code_offset` : `Int64`, `sample_count` : `Int64`, `frozen_count` : `Int64`, `sample_payload0` : `Int64`),
+    `SlabSampleReport` (`class_index` : `Int`, `class_bytes` : `Int64`, `anchor_addr` : `Int64`, `sampled_slots` : `Int64`, `live_slots` : `Int64`, `skipped_slots` : `Int64`, `buckets` : `Array[SlabSampleBucket]`),
+    and `allocator_slab_sample(w, class_index : Int, stride~ : Int = 1, max_slots~ : Int = 4096) -> SlabSampleReport`:
+    invokes `pion_rt_allocator_slab_sample` on `class_index` (`max_slots` clamped to `65536`, 2 MiB buffer),
+    carrying `stride` across the head-inserted page list (stops at `max_slots`;
+    pair with `allocator_slab_class_stats` to pick `stride`) and skipping individual slots touching advised granules without faulting them back in while keeping resident live objects on partially advised pages visible.
+    In pure Pion it makes a best-effort diagnostic pass that excludes freelist, uninitialized, concurrent torn, and headerless raw backing buffer slots (`Array`/`Bytes`/`StrBuf` data, `Map` entries, etc.) into `skipped_slots` (under concurrency, non-atomic raw `memcpy` reads may rarely misclassify a slot),
+    and aggregates live objects by `(type_tag, drop_kind, drop_key, closure_code_offset)` sorted by `sample_count` descending then key fields ascending.
+    `drop_kind` is `0` (none/leaf, `drop_key = 0`), `1` (`drop_fn`, `drop_key = raw_ptr - anchor_addr`), `2` (`drop_mask`, raw 64-bit RC slot bitmask) or `3` (`drop_ops`, `drop_key = raw_ptr - anchor_addr`);
+    `closure_code_offset` is `payload0 - anchor_addr` for closures (`type_tag == 6`) with non-zero `payload0`, else `0`.
+    `out[0..1]` (`anchor_addr`, `g_next_tid`) are written on native runtimes only;
+    Wasm32 host stubs simply return `0`.
+    Returns empty `buckets` on invalid arguments, Wasm32 or non-slab runtimes.
   - `ProcessMemory` (`rss_bytes`, `footprint_bytes`, `peak_rss_bytes` : `Int64`, a `val struct`) and `process_memory(w) -> Result[ProcessMemory, IoError]`: macOS / iOS `task_info(TASK_VM_INFO)` (`resident_size`, `phys_footprint`, `resident_size_peak`);
     Linux / Android `/proc/self/status` (`VmRSS`, `RssAnon` — `VmRSS` on kernels before 4.5 without it — and `VmHWM`, parsed in Pion, `Other` without a `VmRSS` line);
     Windows `K32GetProcessMemoryInfo` from kernel32 (`WorkingSetSize`, `PrivateUsage`, `PeakWorkingSetSize`).
@@ -4862,7 +4880,7 @@ each has `*_test.pion` tests and is `pionc fmt --check` clean.
     an entry that does not convert is skipped (`env_get` gives `None` for it). On every platform, one rule in `parse_environ`: an entry without `=` or with an empty name — every entry starting with `=`, such as Windows' hidden per-drive `=C:=C:\work` or `=FOO=bar` passed through `execve` — is skipped, so no listed name is empty or holds `=`. A name present twice is listed once, with its first value (the one `env_get` returns);
     Windows compares names case-insensitively (ASCII), so `Path` and `PATH` are one name, listed with the stored case.
   - Wasm32: `std/os` has no C glue for `wasm32`;
-    target-info APIs (`is_windows() -> false`, `os_name() -> "wasm32"`, `arch() -> "wasm32"`, `cpu_count(w) -> 1`) are compiled in pure Pion via `[targets]` (`target_wasm.pion`) with zero `pion_os_*` host imports, and allocator APIs (`trim_memory`, `trim_thread_memory`, `allocator_stats`, `allocator_slab_class_stats`) use the standard `pion_rt` Wasm host imports.
+    target-info APIs (`is_windows() -> false`, `os_name() -> "wasm32"`, `arch() -> "wasm32"`, `cpu_count(w) -> 1`) are compiled in pure Pion via `[targets]` (`target_wasm.pion`) with zero `pion_os_*` host imports, and allocator APIs (`trim_memory`, `trim_thread_memory`, `allocator_stats`, `allocator_slab_class_stats`, `allocator_slab_sample`) use the standard `pion_rt` Wasm host imports.
     Any other `os` function a module calls is a `pion_rt` host import (`pion_os_*`) that the standard host bridges do not provide, so instantiation fails with a `LinkError` unless the embedder supplies it.
     iOS / Android link `os_posix.c` (`[link.ios]` / `[link.android]`).
   - Supervisor contract (a CLI that runs a child while holding a resource, e.g. a lock released over HTTP): `install_terminate_handler`, then `child_spawn_inherit`, then loop on `child_try_wait` + `wait_terminated(w, <poll ms>)` (or, without polling, `proc::start` + `proc::child_wait_event`, see §7 `std/proc`);

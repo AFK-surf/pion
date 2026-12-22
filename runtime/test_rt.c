@@ -13236,6 +13236,179 @@ static void test_slab_subpage_incremental(uint32_t gran) {
            gran, adv1, adv2, st1[0], st2[0]);
 }
 
+static void slab_sample_dummy_drop(void *p) { (void)p; }
+
+static void test_allocator_slab_sample(void) {
+    const int64_t anchor = (int64_t)(uintptr_t)&pion_rt_allocator_slab_sample;
+    const int64_t sentinel = (int64_t)0x55AA33CC11EE7799LL;
+    int64_t buf[2 + 4 * 4];
+    assert(pion_rt_allocator_slab_sample(0, 1, 4, NULL) == 0);
+
+    int vm = pion_rt_allocator_slab_classes(NULL, 0) == 18;
+    int bad_cls[] = { -1, 18, 99, INT32_MIN, 0, 0, 0 };
+    int bad_str[] = {  1,  1,  1,  1,        0, -1, INT32_MIN };
+    int bad_max[] = {  4,  4,  4,  4,        4,  4,  0 };
+    for (size_t i = 0; i < sizeof(bad_cls) / sizeof(bad_cls[0]); ++i) {
+        buf[0] = 0;
+        buf[1] = 0;
+        buf[2] = sentinel;
+        assert(pion_rt_allocator_slab_sample(bad_cls[i], bad_str[i], bad_max[i], buf) == 0);
+        assert(buf[0] == anchor && buf[1] >= 2 && buf[2] == sentinel);
+    }
+    buf[0] = 0;
+    buf[1] = 0;
+    buf[2] = sentinel;
+    assert(pion_rt_allocator_slab_sample(0, 1, 0, buf) == 0);
+    assert(buf[0] == anchor && buf[1] >= 2 && buf[2] == sentinel);
+    if (!vm) {
+        printf("[PASS] allocator_slab_sample (non-slab zero path)\n");
+        return;
+    }
+
+    pion_rt_trim();
+    const int cls = 4; /* 64 B slots */
+    const uint32_t payload = 64u - (uint32_t)sizeof(PionHeader);
+    enum { N = 1600 };
+    void *objs[N];
+    for (int i = 0; i < N; ++i) {
+        uint64_t *p = (uint64_t *)pion_alloc_uninit(payload, PION_TAG_STRUCT, slab_sample_dummy_drop);
+        p[0] = 0xCAFE0000ULL + (uint64_t)i;
+        objs[i] = p;
+    }
+    int64_t cls_rows[18 * 5];
+    assert(pion_rt_allocator_slab_classes(cls_rows, 18) == 18);
+    int64_t mapped_before = cls_rows[cls * 5 + 1];
+    assert(mapped_before >= 2);
+
+    /* Large stride (INT32_MAX): safe with zero overflow; cross-page phase yields 1 slot. */
+    int64_t *big_stride = (int64_t *)calloc(2 + 64 * 4, sizeof(int64_t));
+    assert(big_stride != NULL);
+    int32_t ns_stride = pion_rt_allocator_slab_sample(cls, INT32_MAX, 64, big_stride);
+    assert(ns_stride == 1);
+    assert(big_stride[0] == anchor && big_stride[1] >= 2);
+    free(big_stride);
+
+    /* Full sample verifies raw header fields (tag, flags, drop_fn, payload0). */
+    const int cap = 4096;
+    int64_t *sample = (int64_t *)calloc((size_t)(2 + cap * 4), sizeof(int64_t));
+    assert(sample != NULL);
+    int64_t adv_init = cls_rows[cls * 5 + 2];
+    int32_t ns = pion_rt_allocator_slab_sample(cls, 1, cap, sample);
+    assert(ns >= N);
+    assert(sample[0] == anchor && sample[1] >= 2);
+    int matched = 0;
+    for (int32_t i = 0; i < ns; ++i) {
+        int64_t *row = sample + 2 + (size_t)i * 4;
+        uint32_t tid = (uint32_t)((uint64_t)row[0] & 0xFFFFFFFFu);
+        uint32_t lrc = (uint32_t)(((uint64_t)row[0] >> 32) & 0xFFFFFFFFu);
+        uint32_t src = (uint32_t)((uint64_t)row[1] & 0xFFFFFFFFu);
+        uint16_t tag = (uint16_t)(((uint64_t)row[1] >> 32) & 0xFFFFu);
+        uint16_t flg = (uint16_t)(((uint64_t)row[1] >> 48) & 0xFFFFu);
+        uint64_t dfn = (uint64_t)row[2];
+        uint64_t p0  = (uint64_t)row[3];
+        if (tag == PION_TAG_STRUCT &&
+            (flg & PION_FLAG_SLAB) &&
+            ((flg >> PION_FLAG_SLAB_CLS_SHIFT) & PION_FLAG_SLAB_CLS_MASK) == (uint16_t)cls &&
+            dfn == (uint64_t)(uintptr_t)&slab_sample_dummy_drop &&
+            p0 >= 0xCAFE0000ULL && p0 < 0xCAFE0000ULL + (uint64_t)N) {
+            assert(tid > 0 && tid < (uint32_t)sample[1]);
+            assert(lrc == 1u && src == 0u);
+            ++matched;
+        }
+    }
+    assert(matched == N);
+
+    /* Cross-page stride (> 64 B page capacity ~1020 slots): phase carries across pages. */
+    const int32_t xstride = 1100;
+    int64_t *xbuf = (int64_t *)calloc(2 + 16 * 4, sizeof(int64_t));
+    assert(xbuf != NULL);
+    int32_t ns_x = pion_rt_allocator_slab_sample(cls, xstride, 16, xbuf);
+    if (adv_init == 0 && ns < cap) {
+        int32_t exp_x = (ns + xstride - 1) / xstride;
+        assert(exp_x >= 2 && ns_x == exp_x);
+        for (int32_t k = 0; k < ns_x; ++k) {
+            assert(memcmp(xbuf + 2 + (size_t)k * 4, sample + 2 + (size_t)k * (size_t)xstride * 4, 32) == 0);
+        }
+    } else {
+        assert(ns_x >= 1 && memcmp(xbuf + 2, sample + 2, 32) == 0);
+    }
+    free(xbuf);
+
+    /* Frozen object and ST deferred-immortal header (local_rc == 0x40000000u) are returned raw. */
+    uint64_t *fz = (uint64_t *)pion_alloc_uninit(payload, PION_TAG_STRUCT, slab_sample_dummy_drop);
+    fz[0] = 0xBEEF0001ULL;
+    pion_rc_freeze(fz);
+    uint64_t *imm = (uint64_t *)pion_alloc_uninit(payload, PION_TAG_STRUCT, slab_sample_dummy_drop);
+    imm[0] = 0xBEEF0002ULL;
+    PionHeader *imm_hdr = TEST_HDR(imm);
+    uint32_t orig_lrc = imm_hdr->local_rc;
+    uint16_t orig_flg = imm_hdr->flags;
+    imm_hdr->local_rc = 0x40000000u;
+    imm_hdr->flags = (uint16_t)(orig_flg | PION_FLAG_DEFERRED_IMM);
+    int32_t ns_sp = pion_rt_allocator_slab_sample(cls, 1, cap, sample);
+    int saw_fz = 0, saw_imm = 0;
+    for (int32_t i = 0; i < ns_sp; ++i) {
+        int64_t *row = sample + 2 + (size_t)i * 4;
+        uint32_t tid = (uint32_t)((uint64_t)row[0] & 0xFFFFFFFFu);
+        uint32_t lrc = (uint32_t)(((uint64_t)row[0] >> 32) & 0xFFFFFFFFu);
+        uint32_t src = (uint32_t)((uint64_t)row[1] & 0xFFFFFFFFu);
+        uint16_t flg = (uint16_t)(((uint64_t)row[1] >> 48) & 0xFFFFu);
+        uint64_t p0  = (uint64_t)row[3];
+        if (p0 == 0xBEEF0001ULL && (flg & PION_FLAG_FROZEN) && tid == 0u && lrc == 0u && src >= 1u) {
+            saw_fz = 1;
+        }
+        if (p0 == 0xBEEF0002ULL && (flg & PION_FLAG_DEFERRED_IMM) && tid > 0u && lrc == 0x40000000u && src == 0u) {
+            saw_imm = 1;
+        }
+    }
+    assert(saw_fz == 1 && saw_imm == 1);
+    imm_hdr->local_rc = orig_lrc;
+    imm_hdr->flags = orig_flg;
+    pion_rc_dec(imm);
+    pion_rc_dec(fz);
+    free(sample);
+
+    /* Free everything except slot 0 of the allocation burst so granules are advised;
+     * sampling skips individual advised slots without faulting them back in,
+     * while still sampling objs[0] pinned on a resident granule. */
+    for (int i = 1; i < N; ++i) pion_rc_dec(objs[i]);
+    pion_rt_trim();
+    assert(pion_rt_allocator_slab_classes(cls_rows, 18) == 18);
+    int64_t adv_before = cls_rows[cls * 5 + 2];
+    assert(adv_before > 0);
+    int64_t *after = (int64_t *)calloc((size_t)(2 + cap * 4), sizeof(int64_t));
+    assert(after != NULL);
+    int32_t ns_after = pion_rt_allocator_slab_sample(cls, 1, cap, after);
+    assert(pion_rt_allocator_slab_classes(cls_rows, 18) == 18);
+    assert(cls_rows[cls * 5 + 2] == adv_before);
+    assert(ns_after < ns);
+    int saw_obj0 = 0;
+    for (int32_t i = 0; i < ns_after; ++i) {
+        int64_t *row = after + 2 + (size_t)i * 4;
+        uint32_t tid = (uint32_t)((uint64_t)row[0] & 0xFFFFFFFFu);
+        uint32_t lrc = (uint32_t)(((uint64_t)row[0] >> 32) & 0xFFFFFFFFu);
+        uint32_t src = (uint32_t)((uint64_t)row[1] & 0xFFFFFFFFu);
+        uint16_t tag = (uint16_t)(((uint64_t)row[1] >> 32) & 0xFFFFu);
+        uint16_t flg = (uint16_t)(((uint64_t)row[1] >> 48) & 0xFFFFu);
+        uint64_t dfn = (uint64_t)row[2];
+        uint64_t p0  = (uint64_t)row[3];
+        if (tag == PION_TAG_STRUCT &&
+            (flg & PION_FLAG_SLAB) &&
+            ((flg >> PION_FLAG_SLAB_CLS_SHIFT) & PION_FLAG_SLAB_CLS_MASK) == (uint16_t)cls &&
+            dfn == (uint64_t)(uintptr_t)&slab_sample_dummy_drop &&
+            p0 == 0xCAFE0000ULL &&
+            tid > 0u && tid < (uint32_t)after[1] && lrc == 1u && src == 0u) {
+            saw_obj0 = 1;
+        }
+    }
+    assert(saw_obj0 == 1);
+    free(after);
+    pion_rc_dec(objs[0]);
+    pion_rt_trim();
+    printf("[PASS] allocator_slab_sample (matched=%d/%d, ns=%d->%d, adv=%" PRId64 ", xstride=%d, obj0=1, fz=1, imm=1)\n",
+           matched, N, ns, ns_after, adv_before, ns_x);
+}
+
 /* Bytes above the inline limit have a small wrapper and a separate raw
  * buffer. Check the latter via class counts, and tagged objects via flags. */
 static void test_slab_mtu(void) {
@@ -13940,6 +14113,7 @@ int main(int argc, char **argv) {
             return 0;
         } else if (strcmp(argv[i], "--slab-subpage") == 0) {
             test_slab_live_stats();
+            test_allocator_slab_sample();
             test_slab_mtu();
             test_slab_subpage_reclaim();
             test_slab_mtu_remote();
@@ -14071,6 +14245,7 @@ int main(int argc, char **argv) {
     test_mt_slab_thread_owned_pages();
     test_mt_allocator_stats_concurrent_race();
     test_allocator_live_and_large_stats();
+    test_allocator_slab_sample();
     test_mt_tp_cache_churn();
     test_tp_cache_exit_alloc_and_foreign();
     test_slab_remote_bounded_pop(0);

@@ -53,6 +53,13 @@ extern "C" fn c_os_rt_allocator_stats(out : Ptr, count : Int) -> Unit = "pion_rt
 
 extern "C" fn c_os_rt_allocator_slab_classes(out : Ptr, max_classes : Int) -> Int = "pion_rt_allocator_slab_classes"
 
+extern "C" fn c_os_rt_allocator_slab_sample(
+  cls_idx : Int,
+  stride : Int,
+  max_slots : Int,
+  out : Ptr,
+) -> Int = "pion_rt_allocator_slab_sample"
+
 extern "C" fn c_os_process_memory(out : Ptr, err_buf : Ptr, err_cap : Int) -> Int = "pion_os_process_memory"
 
 extern "C" fn c_os_proc_self_status(len_out : Ptr, err_buf : Ptr, err_cap : Int) -> Ptr = "pion_os_proc_self_status"
@@ -545,6 +552,296 @@ fn allocator_slab_class_stats_impl() -> Array[SlabClassStats] {
   }
   ptr_free(buf)
   out
+}
+
+/// One aggregated live-object bucket from `allocator_slab_sample`, keyed by
+/// `(type_tag, drop_kind, drop_key, closure_code_offset)`.
+/// `drop_kind`: `0` = none/leaf, `1` = `drop_fn`, `2` = `drop_mask`,
+/// `3` = `drop_ops`. `drop_key` is `0` when `drop_kind == 0`, the raw 64-bit
+/// RC slot bitmask when `drop_kind == 2`, or the signed offset
+/// `raw_ptr - anchor_addr` when `drop_kind == 1` or `3`.
+/// `closure_code_offset` is `payload0 - anchor_addr` for closures with a
+/// non-zero code pointer (`type_tag == 6`), else `0`.
+pub struct SlabSampleBucket {
+  type_tag : Int
+  type_name : String
+  drop_kind : Int
+  drop_key : Int64
+  closure_code_offset : Int64
+  sample_count : Int64
+  frozen_count : Int64
+  sample_payload0 : Int64
+}
+
+/// Point-in-time live-object sample of one slab size class returned by
+/// `allocator_slab_sample`. `buckets` is sorted by `sample_count` descending,
+/// then `(type_tag, drop_kind, drop_key, closure_code_offset)` ascending.
+/// `skipped_slots` includes freelist, uninitialized, and concurrent torn slots
+/// as well as headerless raw backing buffers sharing the size class
+/// (`Array`/`Bytes`/`StrBuf` data, `Map` entries, etc.).
+/// `anchor_addr` is populated on native runtimes only; Wasm32 host stubs
+/// simply return `0` (empty `buckets`, `anchor_addr == 0`).
+pub struct SlabSampleReport {
+  class_index : Int
+  class_bytes : Int64
+  anchor_addr : Int64
+  sampled_slots : Int64
+  live_slots : Int64
+  skipped_slots : Int64
+  buckets : Array[SlabSampleBucket]
+}
+
+fn slab_sample_type_name(tag : Int) -> String {
+  match tag {
+    1 => "String"
+    2 => "Bytes"
+    3 => "Array"
+    4 => "Struct"
+    5 => "Enum"
+    6 => "Closure"
+    7 => "Map"
+    8 => "Channel"
+    9 => "Mutex"
+    10 => "Atomic"
+    11 => "StrBuf"
+    12 => "Scope"
+    13 => "World"
+    _ => "Unknown"
+  }
+}
+
+fn slab_sample_bucket_before(a : SlabSampleBucket, b : SlabSampleBucket) -> Bool {
+  if a.sample_count != b.sample_count {
+    return a.sample_count > b.sample_count
+  }
+  if a.type_tag != b.type_tag {
+    return a.type_tag < b.type_tag
+  }
+  if a.drop_kind != b.drop_kind {
+    return a.drop_kind < b.drop_kind
+  }
+  if a.drop_key != b.drop_key {
+    return a.drop_key < b.drop_key
+  }
+  a.closure_code_offset < b.closure_code_offset
+}
+
+fn slab_sample_merge_sort(
+  arr : Array[SlabSampleBucket],
+  tmp : Array[SlabSampleBucket],
+  lo : Int,
+  hi : Int,
+) -> Unit {
+  if hi - lo <= 1 {
+    return
+  }
+  let mid = lo + (hi - lo) / 2
+  slab_sample_merge_sort(arr, tmp, lo, mid)
+  slab_sample_merge_sort(arr, tmp, mid, hi)
+  let mut i = lo
+  let mut j = mid
+  let mut k = lo
+  while i < mid && j < hi {
+    if slab_sample_bucket_before(arr[j], arr[i]) {
+      tmp[k] = arr[j]
+      j = j + 1
+    } else {
+      tmp[k] = arr[i]
+      i = i + 1
+    }
+    k = k + 1
+  }
+  while i < mid {
+    tmp[k] = arr[i]
+    i = i + 1
+    k = k + 1
+  }
+  while j < hi {
+    tmp[k] = arr[j]
+    j = j + 1
+    k = k + 1
+  }
+  let mut p = lo
+  while p < hi {
+    arr[p] = tmp[p]
+    p = p + 1
+  }
+}
+
+fn slab_sample_sort_buckets(buckets : Array[SlabSampleBucket]) -> Unit {
+  let n = buckets.length()
+  if n <= 1 {
+    return
+  }
+  let tmp : Array[SlabSampleBucket] = Array::with_capacity(n)
+  let mut i = 0
+  while i < n {
+    tmp.push(buckets[i])
+    i = i + 1
+  }
+  slab_sample_merge_sort(buckets, tmp, 0, n)
+}
+
+/// Samples up to `max_slots` (clamped to `65536`, 2 MiB buffer) raw 32-byte
+/// slot prefixes from slab size class `class_index` via
+/// `pion_rt_allocator_slab_sample`, carrying `stride >= 1` across the
+/// head-inserted slab page list (stops at `max_slots`, so most recently mapped
+/// pages appear first; pair with `allocator_slab_class_stats` to pick `stride`).
+/// Individual slots touching advised granules are skipped without faulting
+/// them back in, while live objects pinned on resident granules of partially
+/// advised pages remain visible.
+/// Best-effort diagnostic filter in pure Pion: excludes freelist,
+/// uninitialized, torn, and headerless raw backing slots into `skipped_slots`
+/// (under concurrency, non-atomic raw `memcpy` reads may rarely misclassify a
+/// slot). `out[0..1]` (`anchor_addr`, `g_next_tid`) are written on native
+/// runtimes only; Wasm32 host stubs simply return `0`.
+/// Returns empty `buckets` on invalid arguments, Wasm32, or non-slab runtimes.
+pub fn allocator_slab_sample(
+  w : World,
+  class_index : Int,
+  stride~ : Int = 1,
+  max_slots~ : Int = 4096,
+) -> SlabSampleReport {
+  let _ = w
+  allocator_slab_sample_impl(class_index, stride, max_slots)
+}
+
+fn allocator_slab_sample_impl(
+  class_index : Int,
+  stride : Int,
+  max_slots : Int,
+) -> SlabSampleReport {
+  let classes = allocator_slab_class_stats_impl()
+  let valid_cls = class_index >= 0 && class_index < classes.length()
+  let class_bytes = if valid_cls { classes[class_index].class_bytes } else { 0L }
+  let buckets : Array[SlabSampleBucket] = []
+  if max_slots <= 0 || stride <= 0 || !valid_cls {
+    let mut anchor = 0L
+    if classes.length() > 0 {
+      let buf = ptr_alloc(16L)
+      ptr_write_i64(buf, 0L, 0L)
+      ptr_write_i64(buf, 8L, 0L)
+      c_os_rt_allocator_slab_sample(0, 1, 0, buf)
+      anchor = ptr_read_i64(buf, 0L)
+      ptr_free(buf)
+    }
+    return SlabSampleReport::{
+      class_index,
+      class_bytes,
+      anchor_addr: anchor,
+      sampled_slots: 0L,
+      live_slots: 0L,
+      skipped_slots: 0L,
+      buckets,
+    }
+  }
+  let capped = if max_slots > 65536 { 65536 } else { max_slots }
+  let buf = ptr_alloc(16L + capped.to_int64() * 32L)
+  ptr_write_i64(buf, 0L, 0L)
+  ptr_write_i64(buf, 8L, 0L)
+  let raw = c_os_rt_allocator_slab_sample(class_index, stride, capped, buf)
+  let anchor = ptr_read_i64(buf, 0L)
+  let max_tid = ptr_read_i64(buf, 8L)
+  let n = if raw <= 0 { 0 } else if raw > capped { capped } else { raw }
+  let index_by_key : Map[String, Int] = Map::new()
+  let mut live_slots = 0L
+  let mut i = 0
+  while i < n {
+    let o = 16L + i.to_int64() * 32L
+    let w0 = ptr_read_i64(buf, o)
+    let w1 = ptr_read_i64(buf, o + 8L)
+    let w2 = ptr_read_i64(buf, o + 16L)
+    let w3 = ptr_read_i64(buf, o + 24L)
+    let owner_tid = w0 & 0xFFFFFFFFL
+    let local_rc = (w0 >> 32) & 0xFFFFFFFFL
+    let shared_rc = w1 & 0xFFFFFFFFL
+    let type_tag = ((w1 >> 32) & 0xFFFFL).to_int()
+    let flags = ((w1 >> 48) & 0xFFFFL).to_int()
+    let is_frozen = (flags & 0x0001) != 0
+    let is_immortal = (flags & 0x0002) != 0
+    let hdr_ok = (flags & 0x0004) != 0 &&
+    ((flags >> 4) & 0x1F) == class_index &&
+    (flags & 0x0E00) == 0 &&
+    !((flags & 0x1000) != 0 && (flags & 0x2000) != 0) &&
+    type_tag >= 1 &&
+    type_tag <= 13
+    let rc_ok = if is_frozen {
+      owner_tid == 0L && (shared_rc > 0L || is_immortal)
+    } else {
+      shared_rc == 0L &&
+      owner_tid > 0L &&
+      (max_tid <= 0L || owner_tid < max_tid) &&
+      (local_rc > 0L || is_immortal)
+    }
+    if hdr_ok && rc_ok {
+      let drop_kind = if (flags & 0x1000) != 0 {
+        2
+      } else if (flags & 0x2000) != 0 && w2 != 0L {
+        3
+      } else if w2 != 0L {
+        1
+      } else {
+        0
+      }
+      let drop_key = if drop_kind == 0 {
+        0L
+      } else if drop_kind == 2 {
+        w2
+      } else {
+        w2 - anchor
+      }
+      let closure_code_offset = if type_tag == 6 && w3 != 0L {
+        w3 - anchor
+      } else {
+        0L
+      }
+      let key = type_tag.to_string() + ":" + drop_kind.to_string() + ":" +
+      drop_key.to_string() + ":" + closure_code_offset.to_string()
+      let frozen_inc = if is_frozen { 1L } else { 0L }
+      match index_by_key.get(key) {
+        Some(idx) => {
+          let prev = buckets[idx]
+          buckets[idx] = SlabSampleBucket::{
+            type_tag: prev.type_tag,
+            type_name: prev.type_name,
+            drop_kind: prev.drop_kind,
+            drop_key: prev.drop_key,
+            closure_code_offset: prev.closure_code_offset,
+            sample_count: prev.sample_count + 1L,
+            frozen_count: prev.frozen_count + frozen_inc,
+            sample_payload0: prev.sample_payload0,
+          }
+        }
+        None => {
+          index_by_key.set(key, buckets.length())
+          buckets.push(SlabSampleBucket::{
+            type_tag,
+            type_name: slab_sample_type_name(type_tag),
+            drop_kind,
+            drop_key,
+            closure_code_offset,
+            sample_count: 1L,
+            frozen_count: frozen_inc,
+            sample_payload0: w3,
+          })
+        }
+      }
+      live_slots = live_slots + 1L
+    }
+    i = i + 1
+  }
+  ptr_free(buf)
+  slab_sample_sort_buckets(buckets)
+  let sampled_slots = n.to_int64()
+  SlabSampleReport::{
+    class_index,
+    class_bytes,
+    anchor_addr: anchor,
+    sampled_slots,
+    live_slots,
+    skipped_slots: sampled_slots - live_slots,
+    buckets,
+  }
 }
 
 // ---- Process memory, thread CPU time, C allocator --------------------------

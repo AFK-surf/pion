@@ -167,6 +167,16 @@ void     pion_rt_allocator_stats(int64_t *out, int32_t count);
  * and returns how many; max_classes == 0 returns the class count (16) and
  * writes nothing. 0 on Wasm32 and runtimes without the slab allocator. */
 int32_t  pion_rt_allocator_slab_classes(int64_t *out, int32_t max_classes);
+/* Sample up to max_slots raw 32-byte slot prefixes (24 B PionHeader + first
+ * 8 B payload word) from slab size class cls_idx, carrying step stride (>= 1)
+ * across the head-inserted page list and skipping individual slots that touch
+ * advised granules (without faulting them back in). Reads are diagnostic
+ * non-atomic memcpy copies. On native runtimes, always writes out[0] = anchor
+ * address (&pion_rt_allocator_slab_sample) and out[1] = g_next_tid (loaded
+ * after unlocking) when out != NULL, then 4 int64_t per sampled slot starting
+ * at out[2], returning the number of slots written (0 on invalid arguments,
+ * Wasm32, or non-slab runtimes; Wasm32 JS stubs simply return 0). */
+int32_t  pion_rt_allocator_slab_sample(int32_t cls_idx, int32_t stride, int32_t max_slots, int64_t *out);
 void*    pion_alloc_uninit(uint32_t payload_size, uint16_t type_tag, PionDropFn drop_fn);
 void     pion_rc_inc(void *obj);
 void     pion_rc_dec(void *obj);
