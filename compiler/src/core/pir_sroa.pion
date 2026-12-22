@@ -549,14 +549,13 @@ fn pir_is_stack_strbuf_expr(g : QbeGen, e : LExpr) -> Bool {
   match e {
     LPure("Pion.StringBuilder.new", args, TStringBuilder) => args.length() == 0
     LPure("Pion.StringBuilder.with_capacity", args, TStringBuilder) if args.length() == 1 =>
-      match args[0] { LLit("int", raw, _) => match raw.to_int() { Some(k) => k <= 79; None => false }; _ => false }
+      match args[0] { LLit("int", raw, _) => match raw.to_int() { Some(k) => k <= 80; None => false }; _ => true }
     _ => false
   }
 }
 
 ///|
-fn pir_emit_stack_strbuf_val(pe : PirEmit) -> String {
-  let g = pe.g
+fn pir_emit_stack_strbuf_init(g : QbeGen) -> String {
   let (raw, sb, buf) = (qbe_tmp(g), qbe_tmp(g), qbe_tmp(g)); let (s1, s2, s3, p1, p2) = (qbe_tmp(g), qbe_tmp(g), qbe_tmp(g), qbe_tmp(g), qbe_tmp(g))
   g.fn_allocs.write_string("    " + raw + " =l alloc8 128\n")
   qbe_emit4(g, sb, " =l add ", raw, ", 24"); qbe_emit4(g, buf, " =l add ", raw, ", 48")
@@ -564,9 +563,45 @@ fn pir_emit_stack_strbuf_val(pe : PirEmit) -> String {
   qbe_emit4(g, p1, " =l add ", sb, ", 8"); qbe_emit4(g, p2, " =l add ", sb, ", 16")
   qbe_emit2(g, "storel 0, ", raw); qbe_emit2(g, "storew 0, ", s1); qbe_emit2(g, "storew 131083, ", s2); qbe_emit2(g, "storel 0, ", s3)
   qbe_emit2(g, "storel 0, ", sb); qbe_emit2(g, "storel 80, ", p1); qbe_emit4(g, "storel ", buf, ", ", p2); qbe_emit2(g, "storeb 0, ", buf)
-  g.immortal_regs.set(sb, true)
-  pe.rc_scopes[pe.rc_scopes.length() - 1].push(PirRcVar::{ name: "__sstrbuf", ty: TStringBuilder, is_slot: false, reg_or_slot: sb })
   sb
+}
+
+///|
+fn pir_emit_stack_strbuf_val(pe : PirEmit, e : LExpr) -> String {
+  let g = pe.g
+  let dyn_cap = match e {
+    LPure("Pion.StringBuilder.with_capacity", args, TStringBuilder) if args.length() == 1 =>
+      match args[0] { LLit("int", _, _) => None; _ => Some(args[0]) }
+    _ => None
+  }
+  match dyn_cap {
+    None => {
+      let sb = pir_emit_stack_strbuf_init(g)
+      g.immortal_regs.set(sb, true)
+      pe.rc_scopes[pe.rc_scopes.length() - 1].push(PirRcVar::{ name: "__sstrbuf", ty: TStringBuilder, is_slot: false, reg_or_slot: sb })
+      sb
+    }
+    Some(cap_e) => {
+      let temps : Array[(String, Ty)] = []
+      let cv = pir_emit_expr_borrowed(pe, cap_e, temps)
+      let cap_l = qbe_as_l(g, cv)
+      pir_drop_temps(pe, temps)
+      let (is_stk, sb_heap, sb) = (qbe_tmp(g), qbe_tmp(g), qbe_tmp(g))
+      let (l_stk, l_heap, l_join) = (qbe_lbl(g, "pir_sb_stk"), qbe_lbl(g, "pir_sb_heap"), qbe_lbl(g, "pir_sb_join"))
+      qbe_emit4(g, is_stk, " =w cslel ", cap_l, ", 80")
+      qbe_emit_term(g, "jnz " + is_stk + ", " + l_stk + ", " + l_heap)
+      qbe_emit_lbl(g, l_stk)
+      let sb_stk = pir_emit_stack_strbuf_init(g)
+      qbe_emit_term2(g, "jmp ", l_join)
+      qbe_emit_lbl(g, l_heap)
+      qbe_emit4(g, sb_heap, " =l call $pion_strbuf_new(l ", cap_l, ")")
+      qbe_emit_term2(g, "jmp ", l_join)
+      qbe_emit_lbl(g, l_join)
+      pir_emit_phi(g, sb, "l", l_stk, sb_stk, l_heap, sb_heap)
+      pe.rc_scopes[pe.rc_scopes.length() - 1].push(PirRcVar::{ name: "__sstrbuf_dyn", ty: TStringBuilder, is_slot: false, reg_or_slot: sb })
+      sb
+    }
+  }
 }
 
 ///|
@@ -671,6 +706,8 @@ fn pir_agg_var_noescape_in_block(
   visiting : Array[String],
   incomplete : Array[Bool],
   ret_copy~ : Int = 0,
+  self_key~ : String = "",
+  self_pi~ : Int = -1,
 ) -> Bool {
   let mut i = 0
   while i < blk.stmts.length() {
@@ -707,12 +744,16 @@ fn pir_agg_var_noescape_in_block(
                           targs.length() == 0 &&
                           dicts.length() == 0 &&
                           ai < 62 => {
-                          if !mask_loaded {
-                            let next_depth = if visiting.length() == 0 { 0 } else { depth + 1 }
-                            call_mask = pir_get_agg_noescape_mask_in(g, lg, key, next_depth, visiting, incomplete)
-                            mask_loaded = true
+                          if self_pi >= 0 && key == self_key && ai == self_pi {
+                            true
+                          } else {
+                            if !mask_loaded {
+                              let next_depth = if visiting.length() == 0 { 0 } else { depth + 1 }
+                              call_mask = pir_get_agg_noescape_mask_in(g, lg, key, next_depth, visiting, incomplete)
+                              mask_loaded = true
+                            }
+                            ((call_mask >> ai.to_int64()) & 1L) != 0L
                           }
-                          ((call_mask >> ai.to_int64()) & 1L) != 0L
                         }
                         _ => false
                       }
@@ -737,8 +778,8 @@ fn pir_agg_var_noescape_in_block(
       }
       LSIf(c, tb, eb, _, _) =>
         pir_agg_expr_noescape(g, c, v) &&
-        pir_agg_var_noescape_in_block(g, lg, tb, v, depth, visiting, incomplete, ret_copy=ret_copy) &&
-        pir_agg_var_noescape_in_block(g, lg, eb, v, depth, visiting, incomplete, ret_copy=ret_copy)
+        pir_agg_var_noescape_in_block(g, lg, tb, v, depth, visiting, incomplete, ret_copy=ret_copy, self_key=self_key, self_pi=self_pi) &&
+        pir_agg_var_noescape_in_block(g, lg, eb, v, depth, visiting, incomplete, ret_copy=ret_copy, self_key=self_key, self_pi=self_pi)
       LSMatch(sc, _, arms, _, _) => {
         let sc_is_v = match sc {
           LVar(sn, _) => sn == v
@@ -750,7 +791,7 @@ fn pir_agg_var_noescape_in_block(
           if sc_is_v && pir_pat_binds_top_var(arms[j].pat) {
             mok = false
           } else if !pir_pat_binds_var(arms[j].pat, v) {
-            if !pir_agg_var_noescape_in_block(g, lg, arms[j].body, v, depth, visiting, incomplete, ret_copy=ret_copy) {
+            if !pir_agg_var_noescape_in_block(g, lg, arms[j].body, v, depth, visiting, incomplete, ret_copy=ret_copy, self_key=self_key, self_pi=self_pi) {
               mok = false
             }
           }
@@ -758,7 +799,7 @@ fn pir_agg_var_noescape_in_block(
         }
         mok
       }
-      LSLoop(body) => pir_agg_var_noescape_in_block(g, lg, body, v, depth, visiting, incomplete, ret_copy=ret_copy)
+      LSLoop(body) => pir_agg_var_noescape_in_block(g, lg, body, v, depth, visiting, incomplete, ret_copy=ret_copy, self_key=self_key, self_pi=self_pi)
       LSBreak | LSContinue | LSPanic(_, _) => true
     }
     if !ok { return false }
@@ -791,8 +832,10 @@ fn pir_filter_feff_agg_mask(g : QbeGen, cpkg : String, finfo : FnInfo, raw_mask 
 ///|
 /// Demand-driven, memoized, cycle-safe non-escaping immutable-aggregate
 /// parameter bitmask for a single same-package or cross-package PIR callee.
-/// Never scans unrelated functions in the package; recursive cycles or chains
-/// deeper than 3 conservatively return 0 without poisoning the cache.
+/// Never scans unrelated functions in the package; direct same-slot
+/// self-recursion is proven co-inductively, while swapped/duplicate slots,
+/// mutual-recursion cycles, and chains deeper than 3 conservatively return 0
+/// without poisoning the cache.
 fn pir_get_agg_noescape_mask_in(
   g : QbeGen, lg : LG, key : String, depth : Int, visiting : Array[String], incomplete : Array[Bool],
 ) -> Int64 {
@@ -840,7 +883,7 @@ fn pir_get_agg_noescape_mask_in(
             if !p.is_mut && pir_ty_is_stack_agg_param(g, p.ty) {
               let copied = ret_copy != 0 && (match lfn.body.tail { Some(te) => qbe_ret_copy_var(g, te, ret_copy) == p.name; None => false })
               let body = if copied { LBlock::{ stmts: lfn.body.stmts, tail: None } } else { lfn.body }
-              if pir_agg_var_noescape_in_block(g, lg, body, p.name, depth, visiting, local_inc, ret_copy=ret_copy) {
+              if pir_agg_var_noescape_in_block(g, lg, body, p.name, depth, visiting, local_inc, ret_copy=ret_copy, self_key=key, self_pi=pi) {
                 mask = mask | (1L << pi.to_int64())
               }
             }
