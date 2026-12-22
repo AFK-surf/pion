@@ -205,6 +205,7 @@ fn drv_embed_read_file(
   root_canon : String,
   r : EmbedReq,
   out : EmbedResolved,
+  fp_out~ : Option[Array[String]] = None,
 ) -> Option[(String, String)] {
   let arg = r.arg
   let is_bytes = r.kind == EMBED_KIND_BYTES
@@ -274,7 +275,11 @@ fn drv_embed_read_file(
   // The authoritative checks are made on the opened file itself (its type,
   // its final path below the root, its size), then read from it: the path
   // checks above only explain early what goes wrong.
-  let content = match drv_embed_read_opened(lex, root_canon, cap) {
+  let racy_ms = match fp_out {
+    Some(_) => drv_cli_stat_racy_ms(world)
+    None => -1L
+  }
+  let content = match drv_embed_read_opened(lex, root_canon, cap, racy_ms=racy_ms, fp_out=fp_out) {
     Ok(c) => c
     Err(code) => {
       if code == -1 {
@@ -1101,23 +1106,63 @@ fn drv_take_define_arg(args : Array[String], i : Int, defines : Map[String, Stri
 extern "C" fn c_cli_embed_read(path : Ptr, root : Ptr, cap : Int64) -> Ptr = "pion_cli_embed_read"
 
 ///|
-/// `path` opened once (`pion_cli_embed_read`): its bytes when the opened
-/// object is a regular file at or below `root` of at most `cap` bytes, else
-/// the code (-1 not found, -2 not a regular readable file, -3 outside `root`,
-/// -4 too large, -5 path of the opened file unknown).
-fn drv_embed_read_opened(path : String, root : String, cap : Int) -> Result[String, Int] {
+extern "C" fn c_cli_embed_read_with_fp(path : Ptr, root : Ptr, cap : Int64, racy_ms : Int64) -> Ptr = "pion_cli_embed_read_with_fp"
+
+///|
+/// `path` opened once (`pion_cli_embed_read` / `pion_cli_embed_read_with_fp`):
+/// its bytes when the opened object is a regular file at or below `root` of at
+/// most `cap` bytes, else the code (-1 not found, -2 not a regular readable
+/// file, -3 outside `root`, -4 too large, -5 path of the opened file unknown).
+/// When `fp_out` is `Some(out)` and the POSIX fd stayed linked, unchanged
+/// across pre/post `fstat(fd)`, and outside `racy_ms`, pushes
+/// `[fp, fd_real_path]` into `out`.
+fn drv_embed_read_opened(
+  path : String,
+  root : String,
+  cap : Int,
+  racy_ms~ : Int64 = -1L,
+  fp_out~ : Option[Array[String]] = None,
+) -> Result[String, Int] {
   let p = path
   let r = root
-  let blk = c_cli_embed_read(drv_cpath(p), drv_cpath(r), cap.to_int64())
-  if ptr_is_null(blk) {
-    return Err(-2)
+  match fp_out {
+    None => {
+      let blk = c_cli_embed_read(drv_cpath(p), drv_cpath(r), cap.to_int64())
+      if ptr_is_null(blk) {
+        return Err(-2)
+      }
+      let n = ptr_read_i64(blk, 0L)
+      if n < 0L {
+        ptr_free(blk)
+        return Err(n.to_int())
+      }
+      let b = bytes_from_ptr(ptr_offset(blk, 8L), n.to_int())
+      ptr_free(blk)
+      Ok(b.to_string())
+    }
+    Some(out) => {
+      let blk = c_cli_embed_read_with_fp(drv_cpath(p), drv_cpath(r), cap.to_int64(), racy_ms)
+      if ptr_is_null(blk) {
+        return Err(-2)
+      }
+      let n = ptr_read_i64(blk, 0L)
+      if n < 0L {
+        ptr_free(blk)
+        return Err(n.to_int())
+      }
+      let meta_len = ptr_read_i64(blk, 8L)
+      let b = bytes_from_ptr(ptr_offset(blk, 16L), n.to_int())
+      if meta_len > 0L {
+        let mb = bytes_from_ptr(ptr_offset(blk, 16L + n), meta_len.to_int())
+        let meta = mb.to_string()
+        let nl = drv_find_substr(meta, "\n", 0)
+        if nl > 0 && nl + 1 < meta.length() {
+          out.push(slice_str(meta, 0, nl))
+          out.push(slice_str(meta, nl + 1, meta.length()))
+        }
+      }
+      ptr_free(blk)
+      Ok(b.to_string())
+    }
   }
-  let n = ptr_read_i64(blk, 0L)
-  if n < 0L {
-    ptr_free(blk)
-    return Err(n.to_int())
-  }
-  let b = bytes_from_ptr(ptr_offset(blk, 8L), n.to_int())
-  ptr_free(blk)
-  Ok(b.to_string())
 }

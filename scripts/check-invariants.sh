@@ -245,7 +245,7 @@ def check_cli_seams(files: dict) -> list:
                 continue
             if not _inside_tc_wrapper(code, m.start()):
                 errs.append(f"[tc-entry] compiler/src/cli/{fname}:{line_of(m.start())} (fn `{fn}`) type-checks outside `drv_tc`")
-        for m in re.finditer(r"\b(c_cli_embed_read|pion_cli_embed_read)\s*\(", code):
+        for m in re.finditer(r"\b(c_cli_embed_read|pion_cli_embed_read)(_with_fp)?\s*\(", code):
             if re.search(r"\bfn\s+$", code[code.rfind("\n", 0, m.start()) + 1:m.start()]):
                 continue  # the `extern "C" fn` declaration itself
             fn = _fn_at(spans, m.start())
@@ -278,6 +278,7 @@ def cli_seams_self_test() -> list:
         "parsed": "fn f() -> Unit {\n  let c = check_parsed_files_with_imports_mapped(\"p\")\n}\n",
         "nested closure in a wrapper closure": "fn f() -> Unit {\n  drv_tc_types(fn() {\n    let g = fn() { check_source_files_full(\"p\", [], []) }\n    g()\n  })\n}\n",
         "embed read outside": "fn other() -> Unit {\n  let r = c_cli_embed_read(p, r, 1L)\n}\n",
+        "embed read with_fp outside": "fn other() -> Unit {\n  let r = c_cli_embed_read_with_fp(p, r, 1L, 0L)\n}\n",
         "read_opened caller": "fn other() -> Unit {\n  let r = drv_embed_read_opened(p, r, 1)\n}\n",
         "embed_drv fs_read": "fn drv_embed_x(world : World) -> Unit {\n  let t = fs_read(world, p)\n}\n",
         "embed_drv mmap": "fn drv_embed_x(world : World) -> Unit {\n  let t = fs_mmap_ro(world, p)\n}\n",
@@ -290,7 +291,7 @@ def cli_seams_self_test() -> list:
         "units and entry wrappers": "fn f() -> Unit {\n  let p = drv_tc_units(fn() { cli_prepare_qbe_units(n, p, s) })\n  let c = drv_tc_entry(fn() {\n    cli_compile_qbe_entry_opts(\n      n,\n    )\n  })\n}\n",
         "mention in a string or comment": "fn f() -> Unit {\n  // check_source_files_full(...) is wrapped elsewhere\n  let s = \"check_source_files_full(\"\n}\n",
         "the wrappers themselves": "fn drv_tc_units(prepare : () -> R) -> R {\n  prepare()\n}\n",
-        "embed reads in place": "fn drv_embed_read_opened(path : String) -> Unit {\n  let p = c_cli_embed_read(a, b, c)\n}\n\nfn drv_embed_read_file() -> Unit {\n  let x = drv_embed_read_opened(a, b, c)\n}\n\nfn drv_embed_read_emb(world : World) -> Unit {\n  let t = fs_read_if_exists(world, p)\n}\n",
+        "embed reads in place": "fn drv_embed_read_opened(path : String) -> Unit {\n  let p = c_cli_embed_read(a, b, c)\n  let q = c_cli_embed_read_with_fp(a, b, c, 0L)\n}\n\nfn drv_embed_read_file() -> Unit {\n  let x = drv_embed_read_opened(a, b, c)\n}\n\nfn drv_embed_read_emb(world : World) -> Unit {\n  let t = fs_read_if_exists(world, p)\n}\n",
     }
     errs = []
     prov = bad["read_opened caller"].replace("fn other(", "fn drv_prov_read_source(")

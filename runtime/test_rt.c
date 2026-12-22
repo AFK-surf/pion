@@ -6442,6 +6442,65 @@ static void test_fs_lstat_kind(void) {
             memcpy(&n, b2, sizeof(n));
             assert(n == er[ei].want);
             free(b2);
+            void *b3 = pion_cli_embed_read_with_fp(pth, rt, er[ei].cap, 0);
+            assert(b3);
+            memcpy(&n, b3, sizeof(n));
+            assert(n == er[ei].want);
+            free(b3);
+        }
+        /* pion_cli_embed_read_with_fp: regular + embedded NUL + racy window + FIFO */
+        {
+            static const char emb_bin[7] = { 'a', 0, 'b', (char)0x80, (char)0xff, 'c', 'd' };
+            char emb_fp_file[640];
+            snprintf(emb_fp_file, sizeof(emb_fp_file), "%s/embed_bin.dat", croot);
+            f = fopen(emb_fp_file, "wb");
+            assert(f);
+            assert(fwrite(emb_bin, 1, sizeof(emb_bin), f) == sizeof(emb_bin));
+            fclose(f);
+            void *bw0 = pion_cli_embed_read(emb_fp_file, croot, 64);
+            void *bw1 = pion_cli_embed_read_with_fp(emb_fp_file, croot, 64, 0);
+            assert(bw0 && bw1);
+            int64_t n0 = -9, n1 = -9, ml = -9;
+            memcpy(&n0, bw0, sizeof(n0));
+            memcpy(&n1, bw1, sizeof(n1));
+            memcpy(&ml, (char *)bw1 + sizeof(int64_t), sizeof(ml));
+            assert(n0 == (int64_t)sizeof(emb_bin) && n1 == n0);
+            assert(memcmp((char *)bw0 + sizeof(int64_t), emb_bin, sizeof(emb_bin)) == 0);
+            assert(memcmp((char *)bw1 + 2 * sizeof(int64_t), emb_bin, sizeof(emb_bin)) == 0);
+#ifndef _WIN32
+            assert(ml > 0);
+            char *meta = (char *)malloc((size_t)ml + 1u);
+            assert(meta);
+            memcpy(meta, (char *)bw1 + 2 * sizeof(int64_t) + n1, (size_t)ml);
+            meta[ml] = '\0';
+            char *nl = strchr(meta, '\n');
+            assert(nl && meta[0] == 's' && meta[1] == ':' && strcmp(nl + 1, emb_fp_file) == 0);
+            free(meta);
+#else
+            assert(ml == 0);
+#endif
+            free(bw0);
+            free(bw1);
+            /* Inside racy window: bytes still returned, meta_len suppressed to 0 */
+            void *br = pion_cli_embed_read_with_fp(emb_fp_file, croot, 64, 60000);
+            assert(br);
+            memcpy(&n1, br, sizeof(n1));
+            memcpy(&ml, (char *)br + sizeof(int64_t), sizeof(ml));
+            assert(n1 == (int64_t)sizeof(emb_bin) && ml == 0);
+            assert(memcmp((char *)br + 2 * sizeof(int64_t), emb_bin, sizeof(emb_bin)) == 0);
+            free(br);
+#ifndef _WIN32
+            char efifo[640];
+            snprintf(efifo, sizeof(efifo), "%s/embed.fifo", croot);
+            assert(mkfifo(efifo, 0600) == 0);
+            void *bf = pion_cli_embed_read_with_fp(efifo, croot, 64, 0);
+            assert(bf);
+            memcpy(&n1, bf, sizeof(n1));
+            assert(n1 == -2);
+            free(bf);
+            assert(remove(efifo) == 0);
+#endif
+            assert(remove(emb_fp_file) == 0);
         }
         free(sib);
         free(miss);
@@ -6637,7 +6696,45 @@ static void test_fs_lstat_kind(void) {
         assert(mkfifo(fifo_p, 0600) == 0);
         bn = snprintf(bad_spec, sizeof(bad_spec), "1:a%zu:%s", strlen(fifo_p), fifo_p);
         assert(bn > 0 && pion_cli_sha256_framed_files(bad_spec, (int64_t)bn) == NULL);
+        assert(pion_cli_sha256_framed_files_with_fp(bad_spec, (int64_t)bn, 0) == NULL);
         assert(remove(fifo_p) == 0);
+#endif
+        /* pion_cli_sha256_framed_files_with_fp: empty, invalid, binary, racy window, parity */
+        {
+            static const char EMPTY_HEX[] = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+            char *ef0 = pion_cli_sha256_framed_files_with_fp("", 0, 0);
+            assert(ef0 && strcmp(ef0, EMPTY_HEX) == 0);
+            free(ef0);
+            assert(pion_cli_sha256_framed_files_with_fp(NULL, 1, 0) == NULL);
+            assert(pion_cli_sha256_framed_files_with_fp("1:a0:", 5, 0) == NULL);
+
+            static const char bin_fp[6] = { 0, 1, (char)0x80, (char)0xff, 'z', '\n' };
+            f = fopen(file, "wb");
+            assert(f);
+            assert(fwrite(bin_fp, 1, sizeof(bin_fp), f) == sizeof(bin_fp));
+            fclose(f);
+            char sp_fp[768];
+            int sfn = snprintf(sp_fp, sizeof(sp_fp), "1:k%zu:%s", strlen(file), file);
+            assert(sfn > 0);
+            char *plain_h = pion_cli_sha256_framed_files(sp_fp, (int64_t)sfn);
+            char *fp_stable = pion_cli_sha256_framed_files_with_fp(sp_fp, (int64_t)sfn, 0);
+            char *fp_racy = pion_cli_sha256_framed_files_with_fp(sp_fp, (int64_t)sfn, 60000);
+            assert(plain_h && strlen(plain_h) == 64 && fp_stable && fp_racy);
+            assert(strcmp(fp_racy, plain_h) == 0);
+#ifndef _WIN32
+            assert(strncmp(fp_stable, plain_h, 64) == 0 && fp_stable[64] == '\n');
+            assert(fp_stable[65] == 's' && fp_stable[66] == ':' && strchr(fp_stable + 67, '\n') == NULL);
+            char *stat_fp = pion_cli_stat_fp(file, 0);
+            assert(stat_fp && strcmp(fp_stable + 65, stat_fp) == 0);
+            free(stat_fp);
+#else
+            assert(strcmp(fp_stable, plain_h) == 0);
+#endif
+            free(plain_h);
+            free(fp_stable);
+            free(fp_racy);
+        }
+#ifndef _WIN32
 
         /* Sparse file > INT32_MAX must be rejected (skip if filesystem refuses ftruncate) */
         char big_p[640];
