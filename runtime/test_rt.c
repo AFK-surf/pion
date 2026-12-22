@@ -5412,6 +5412,12 @@ static void test_event_loop_nb(int argc, char **argv) {
     pion_tcp_close(w, lfd2);
     errno = 0;
     assert(pion_tcp_listen(w, lo, port) == -1 && errno == EADDRINUSE);
+#ifdef _WIN32
+    int werr = pion_net_last_errno(w);
+    assert(werr == WSAEADDRINUSE || werr == WSAEACCES);
+#else
+    assert(pion_net_last_errno(w) == EADDRINUSE);
+#endif
     int use_tcp = tcp_loopback_probe(w, lfd, port) == 0;
     assert(pion_tcp_set_nonblock(w, lfd, 1) == 1);
     assert(pion_tcp_accept_nb(w, lfd) == -2);

@@ -670,7 +670,6 @@ int32_t pion_os_stdin_read(uint8_t *buf, int32_t max, char *err_buf, int32_t err
     }
     flockfile(stdin);
     long avail = stdin_buffered(stdin);
-    int32_t out;
     if (avail != 0) {
         /* avail < 0: buffer state unknown, take one byte through stdio. */
         size_t take = avail < 0 ? 1u : (avail < (long)max ? (size_t)avail : (size_t)max);
@@ -686,22 +685,21 @@ int32_t pion_os_stdin_read(uint8_t *buf, int32_t max, char *err_buf, int32_t err
             set_errno_err(err_buf, err_cap, "read stdin failed", e ? e : EIO);
             return -1;
         }
-        out = (int32_t)n;
-    } else {
-        ssize_t n;
-        do {
-            n = read(fileno(stdin), buf, (size_t)max);
-        } while (n < 0 && errno == EINTR);
-        if (n < 0) {
-            int e = errno;
-            funlockfile(stdin);
-            set_errno_err(err_buf, err_cap, "read stdin failed", e);
-            return -1;
-        }
-        out = (int32_t)n;
+        funlockfile(stdin);
+        return (int32_t)n;
     }
+    int fd = fileno(stdin);
     funlockfile(stdin);
-    return out;
+    ssize_t n;
+    do {
+        n = read(fd, buf, (size_t)max);
+    } while (n < 0 && errno == EINTR);
+    if (n < 0) {
+        int e = errno;
+        set_errno_err(err_buf, err_cap, "read stdin failed", e);
+        return -1;
+    }
+    return (int32_t)n;
 }
 
 /* Flushes the CRT streams, then ends the process (atexit handlers run). */

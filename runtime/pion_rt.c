@@ -8341,6 +8341,7 @@ static PION_NOINLINE PION_IO_FN int32_t pion_tcp_open_impl(void *host_str, int32
         closesocket(s);
         errno = mode == 2 ? ECONNREFUSED
               : (werr == WSAEADDRINUSE || werr == WSAEACCES) ? EADDRINUSE : EIO;
+        WSASetLastError(werr);
         return -1;
     }
     if (mode == 2) pion_win_set_nodelay(s);
@@ -8464,8 +8465,9 @@ PION_IO_FN int32_t pion_tcp_accept_nb(void *w_ptr, int32_t listen_fd) {
     }
     pion_win_set_nodelay(cfd);
     if (!pion_fd_set_nonblock((int32_t)cfd, 1)) {
+        int werr = WSAGetLastError();
         closesocket(cfd);
-        return -1;
+        return pion_net_fail(werr, -1);
     }
     return (int32_t)cfd;
 }

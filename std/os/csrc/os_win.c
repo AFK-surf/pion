@@ -732,7 +732,6 @@ int32_t pion_os_stdin_read(uint8_t *buf, int32_t max, char *err_buf, int32_t err
     (void)_setmode(_fileno(stdin), _O_BINARY);
     _lock_file(stdin);
     long avail = stdin_buffered(stdin);
-    int32_t out;
     if (avail > 0) {
         size_t take = avail < (long)max ? (size_t)avail : (size_t)max;
         CRT_ERR_CLEAR();
@@ -743,33 +742,31 @@ int32_t pion_os_stdin_read(uint8_t *buf, int32_t max, char *err_buf, int32_t err
             _unlock_file(stdin);
             return -1;
         }
-        out = (int32_t)n;
-    } else {
-        SetLastError(0);
-        int n = _read(_fileno(stdin), buf, (unsigned)max);
-        if (n == 0 && GetLastError() == ERROR_OPERATION_ABORTED) {
-            /* A console read that Ctrl+C / Ctrl+Break aborted returns no
-             * bytes, like EOF. The control handler runs on another thread
-             * and may not have run yet: report the interruption instead of
-             * a false end of input, and let the caller look at the signal
-             * (wait_terminated / signal_wait with a timeout). */
-            _unlock_file(stdin);
-            set_err_k(err_buf, err_cap, PION_IOERR_INTERRUPTED, ERROR_OPERATION_ABORTED,
-                      "stdin_read: interrupted (console read aborted by Ctrl+C / Ctrl+Break)");
-            return -1;
-        }
-        if (n < 0) {
-            int e = errno;
-            _unlock_file(stdin);
-            char msg[160];
-            snprintf(msg, sizeof(msg), "read stdin failed: %s", strerror(e));
-            set_err_k(err_buf, err_cap, pion_ioerr_kind_from_errno(e), e, msg);
-            return -1;
-        }
-        out = (int32_t)n;
+        _unlock_file(stdin);
+        return (int32_t)n;
     }
+    int fd = _fileno(stdin);
     _unlock_file(stdin);
-    return out;
+    SetLastError(0);
+    int n = _read(fd, buf, (unsigned)max);
+    if (n == 0 && GetLastError() == ERROR_OPERATION_ABORTED) {
+        /* A console read that Ctrl+C / Ctrl+Break aborted returns no
+         * bytes, like EOF. The control handler runs on another thread
+         * and may not have run yet: report the interruption instead of
+         * a false end of input, and let the caller look at the signal
+         * (wait_terminated / signal_wait with a timeout). */
+        set_err_k(err_buf, err_cap, PION_IOERR_INTERRUPTED, ERROR_OPERATION_ABORTED,
+                  "stdin_read: interrupted (console read aborted by Ctrl+C / Ctrl+Break)");
+        return -1;
+    }
+    if (n < 0) {
+        int e = errno;
+        char msg[160];
+        snprintf(msg, sizeof(msg), "read stdin failed: %s", strerror(e));
+        set_err_k(err_buf, err_cap, pion_ioerr_kind_from_errno(e), e, msg);
+        return -1;
+    }
+    return (int32_t)n;
 }
 
 /* Flushes the CRT streams and any incomplete console UTF-8 tail (as U+FFFD),
