@@ -24,6 +24,14 @@ version = "0.1.0"
 EOF
 
 cat > "$TMP_DIR/ws/dep_builtin/src/lib.pion" <<'EOF'
+pub struct Item {
+  pub value : Int
+}
+
+impl Eq for Item {
+  fn equal(self : Item, other : Item) -> Bool { self.value % 10 == other.value % 10 }
+}
+
 #derive(Eq)
 pub struct CrossPt {
   pub x : Int
@@ -92,6 +100,116 @@ pub fn call_custom[T : Eq](a : T, b : T) -> Bool {
   a.my_eq(b)
 }
 EOF
+
+# Force imported impl calls from both a generic body and its escaping closure.
+mkdir -p "$TMP_DIR/ws/sig/src" "$TMP_DIR/ws/client/src"
+cat > "$TMP_DIR/ws/sig/pion.toml" <<'EOF'
+[package]
+name = "sig"
+version = "0.1.0"
+
+[dependencies]
+dep_custom = { path = "../dep_custom" }
+EOF
+
+cat > "$TMP_DIR/ws/sig/src/lib.pion" <<'EOF'
+import "dep_custom"
+
+pub trait Eq {
+  fn eq(self : Self, other : Self) -> Bool
+}
+
+impl Eq for Int {
+  fn eq(self : Int, other : Int) -> Bool { self % 10 == other % 10 }
+}
+
+impl Eq for Double {
+  fn eq(self : Double, other : Double) -> Bool { self + 1.0 == other }
+}
+
+pub fn direct[T : Eq](x : T, y : T) -> Bool { x.eq(y) }
+
+pub fn capture[T : Eq](x : T) -> (T) -> Bool {
+  fn(y : T) -> Bool { x.eq(y) }
+}
+
+#derive(Eq)
+pub struct Key {
+  pub value : Int
+}
+
+impl Eq for Key {
+  fn eq(self : Key, other : Key) -> Bool { self.value % 10 == other.value % 10 }
+}
+
+impl dep_custom::Eq for Key {
+  fn my_eq(self : Key, other : Key) -> Bool { self.value + 2 == other.value }
+}
+EOF
+
+cat > "$TMP_DIR/ws/client/pion.toml" <<'EOF'
+[package]
+name = "client"
+version = "0.1.0"
+
+[dependencies]
+sig = { path = "../sig" }
+dep_custom = { path = "../dep_custom" }
+dep_builtin = { path = "../dep_builtin" }
+EOF
+
+cat > "$TMP_DIR/ws/client/src/main.pion" <<'EOF'
+import "sig"
+import "dep_custom"
+import "dep_builtin"
+
+fn check_impls() -> Unit {
+  let ints = sig::capture(1)
+  let doubles = sig::capture(2.0)
+  if !sig::direct(1, 11) || !ints(11) || ints(12) { panic("Int") }
+  if !sig::direct(2.0, 3.0) || !doubles(3.0) || doubles(2.0) { panic("Double") }
+  let a = sig::Key::{ value: 1 }
+  let b = sig::Key::{ value: 11 }
+  if a == b || !sig::direct(a, b) { panic("derived vs local") }
+  if dep_custom::call_custom(a, b) || !dep_custom::call_custom(a, sig::Key::{ value: 3 }) {
+    panic("foreign trait")
+  }
+  let p = dep_builtin::Item::{ value: 1 }
+  if !(p == dep_builtin::Item::{ value: 11 }) { panic("builtin impl") }
+}
+
+pub fn main(_w : World) -> Int {
+  check_impls()
+  0
+}
+
+test "cross-package Eq symbols" { check_impls() }
+EOF
+
+for consumer in plain shadow; do
+  if [ "$consumer" = shadow ]; then
+    cat >> "$TMP_DIR/ws/client/src/main.pion" <<'EOF'
+
+pub trait Eq {
+  fn local(self : Self) -> Bool
+}
+
+impl Eq for Int {
+  fn local(self : Int) -> Bool { self == 1 }
+}
+
+test "consumer Eq" {
+  let one = 1
+  if !one.local() { panic("consumer") }
+}
+EOF
+  fi
+  "$PIONC" build -o "$TMP_DIR/client" "$TMP_DIR/ws/client"
+  "$TMP_DIR/client"
+  "$PIONC" test "$TMP_DIR/ws/client"
+  "$PIONC" build --release -o "$TMP_DIR/client_rel" "$TMP_DIR/ws/client"
+  "$TMP_DIR/client_rel"
+done
 
 cat > "$TMP_DIR/ws/app/pion.toml" <<'EOF'
 [package]
