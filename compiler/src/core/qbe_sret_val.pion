@@ -1622,10 +1622,11 @@ fn qbe_sret_wide_mut_sroa(g : QbeGen, lfn : LFnDef, body : LBlock, mut_vars : Ma
 }
 
 ///|
-/// Last-use moves for field stores, array pushes and aggregate lets (`LStruct` / `LCtor` / `LTuple` /
+/// Last-use moves for `mut` local lets, assignments, field stores, array pushes,
+/// flat array sets and aggregate lets (`LStruct` / `LCtor` / `LTuple` /
 /// `LArrayLit`, nested): an immutable RC local of the innermost scope stored
 /// exactly once in an owning slot, mentioned nowhere else in the statement and
-/// never again in the block, hands its reference to the aggregate (no
+/// never again in the block, hands its reference to the destination (no
 /// `rc_inc` here, no `rc_dec` at scope exit). Every other entry of that scope
 /// is pre-blocked in the returned `moved`; `None` when nothing can move.
 fn qbe_let_move_plan(
@@ -1638,8 +1639,24 @@ fn qbe_let_move_plan(
 ) -> Option[(Int, Array[(Int, Int)], Int)] {
   let d = pe.rc_scopes.length() - 1
   if d < 0 || pe.rc_scopes[d].length() == 0 { return None }
-  let (e, receiver, target) = match s {
-    LSLet(_, _, rhs) => (rhs, None, TUnit)
+  let other : Array[LExpr] = []
+  let (e, check_target, target, allow_var) = match s {
+    LSLet(name, ty, rhs) => {
+      let is_mut = pe.mut_vars.contains(name) && !qbe_is_mut_pod_var(pe, name) && !pe.borrowed_mut_vars.contains(name)
+      (rhs, is_mut, ty, is_mut)
+    }
+    LSAssign(name, rhs) => {
+      if qbe_is_mut_pod_var(pe, name) || pe.borrowed_mut_vars.contains(name) { return None }
+      let ty = match pe.slot_tys.get(name) {
+        Some(t) => t
+        None => match pe.lfn.var_tys.get(name) {
+          Some(t) => t
+          None => l_expr_ty(rhs)
+        }
+      }
+      other.push(LVar(name, ty))
+      (rhs, true, ty, true)
+    }
     LSSetField(root, rty, path, stys, rhs) => {
       let last = path.length() - 1
       if last < 0 || last >= stys.length() { return None }
@@ -1650,28 +1667,61 @@ fn qbe_let_move_plan(
         }
         _ => return None
       }
-      (rhs, Some(LVar(root, rty)), fty)
+      other.push(LVar(root, rty))
+      (rhs, true, fty, true)
     }
     LSCall("", _, CBuiltin("Pion.Array.push"), args, outs, false, _) if outs.length() == 0 && args.length() == 2 => {
       let arr = pir_arg_expr(args[0])
       let rhs = pir_arg_expr(args[1])
       let elem = match l_expr_ty(arr) { TArray(t) => t; _ => l_expr_ty(rhs) }
-      if qbe_flat_elem_field_tys(pe.g, elem) is Some(_) { return None }
-      (rhs, Some(arr), elem)
+      other.push(arr)
+      match qbe_flat_elem_field_tys(pe.g, elem) {
+        Some(ftys) => match rhs {
+          LStruct(_, fs, _) | LTuple(fs, _) if fs.length() == ftys.length() => {
+            let mut k = 0
+            while k < fs.length() {
+              if qbe_needs_untyped_val_norm(pe.g, l_expr_ty(fs[k]), ftys[k]) { return None }
+              k = k + 1
+            }
+            (rhs, true, elem, false)
+          }
+          _ => return None
+        }
+        None => (rhs, true, elem, true)
+      }
+    }
+    LSCall("", _, CBuiltin(bn), args, outs, false, _) if outs.length() == 0 && args.length() == 3 && (bn == "Pion.Array.set" || bn == "Pion.FixedArray.set") => {
+      let arr = pir_arg_expr(args[0])
+      let idx = pir_arg_expr(args[1])
+      let rhs = pir_arg_expr(args[2])
+      let elem = match l_expr_ty(arr) { TArray(t) | TFixedArray(t) => t; _ => l_expr_ty(rhs) }
+      match qbe_flat_elem_field_tys(pe.g, elem) {
+        Some(ftys) => match rhs {
+          LStruct(_, fs, _) | LTuple(fs, _) if fs.length() == ftys.length() => {
+            let mut k = 0
+            while k < fs.length() {
+              if qbe_needs_untyped_val_norm(pe.g, l_expr_ty(fs[k]), ftys[k]) { return None }
+              k = k + 1
+            }
+            other.push(arr)
+            other.push(idx)
+            (rhs, true, elem, false)
+          }
+          _ => return None
+        }
+        None => return None
+      }
     }
     _ => return None
   }
   match e {
-    LVar(_, _) if receiver is Some(_) => ()
+    LVar(_, _) if allow_var => ()
     LStruct(_, _, _) | LCtor(_, _, _, _) | LTuple(_, _) | LArrayLit(_, _) => ()
     _ => return None
   }
-  let other : Array[LExpr] = []
-  if receiver is Some(obj) {
+  if check_target {
     if !pir_needs_rc(pe.g, target) || qbe_ty_has_untyped_option(target) ||
       qbe_ty_has_untyped_result(target) || qbe_needs_untyped_val_norm(pe.g, l_expr_ty(e), target) { return None }
-    // The receiver stays live throughout the store, even inside a nested RHS.
-    other.push(obj)
   }
   let direct : Map[String, Int] = Map([])
   qbe_move_slots(e, direct, other)
@@ -1685,7 +1735,7 @@ fn qbe_let_move_plan(
     let mut ok = !rv.is_slot && direct.get(n).unwrap_or(0) == 1 &&
       pe.ssa_vals.get(n).unwrap_or("") == rv.reg_or_slot &&
       !pe.mut_vars.contains(n) && !pe.mut_param_set.contains(n) && !pe.g.boxed_mut_vars.contains(n) &&
-      !pe.pinned_borrow_anchors.contains(n) && !pe.ephemeral_borrows.contains(n) && !anchors.contains(n) &&
+      !pir_is_pinned_owner(pe, n) && !pe.ephemeral_borrows.contains(n) && !anchors.contains(n) &&
       !qbe_ty_has_untyped_option(rv.ty) && !qbe_ty_has_untyped_result(rv.ty)
     for x in other { if ok && l_expr_mentions(x, n) { ok = false } }
     if ok && pir_block_last_mention_cached(stmts, next_i, tail, n, mc) < 0 { any = true } else { moved.push((d, i)) }

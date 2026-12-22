@@ -8999,3 +8999,329 @@ test "fusion4 lite LConstRef and single-arm owned temp runtime" {
   assert_eq(t.b, "after_owned_1")
   assert_eq(f4l_neg_single_arm_owned(t, false), "after_owned_1_owned!")
 }
+
+///|
+fn pir_t_extract_fn(ssa : String, name : String) -> String {
+  let needle = " $pion_fn_" + name + "("
+  let lines = ssa.split("\n")
+  let mut inside = false
+  let out = StringBuilder()
+  for line in lines {
+    if !inside {
+      if (starts_with_str(line, "export function ") || starts_with_str(line, "function ")) &&
+        line.contains(needle) {
+        inside = true
+        out.write_string(line + "\n")
+      }
+    } else {
+      out.write_string(line + "\n")
+      if line == "}" { break }
+    }
+  }
+  out.to_string()
+}
+
+///|
+fn pir_t_assign_lhs_reg(fn_ssa : String, needle : String) -> String {
+  for line in fn_ssa.split("\n") {
+    let t = line.trim()
+    if t.contains(needle) && t.contains(" =l ") {
+      match t_str_find(t, " =l ") {
+        Some(i) => return t.slice(0, i)
+        None => ()
+      }
+    }
+  }
+  ""
+}
+
+///|
+test "move_plan assigns, mut lets, boxed mut vars, flat stores, and data_ptr pin" {
+  let src =
+  #|struct Pair { a : String; b : String }
+  #|struct SBox { s : String; n : Int }
+  #|struct MBox { mut s : String }
+  #|val struct ValPair { a : String; b : Int }
+  #|val struct ValDup { a : String; b : String }
+  #|val struct ValOpt { s : String; o : Option[Int] }
+  #|pub fn dp_end_to_end(i : Int) -> Int64 {
+  #|  let s = "pinned_str_" + i.to_string()
+  #|  let p = str_data_ptr(s)
+  #|  let a : Array[String] = []
+  #|  a.push(s)
+  #|  a[0] = "overwrite_value_99"
+  #|  ptr_read_f64(p, 0L).to_bits()
+  #|}
+  #|pub fn dp_dbl_underscore(i : Int) -> Int64 {
+  #|  let __local = "dbl_us_" + i.to_string()
+  #|  let p = str_data_ptr(__local)
+  #|  let mut sink = __local
+  #|  sink = "overwrite_dbl_us"
+  #|  let _ = sink.length()
+  #|  ptr_read_f64(p, 0L).to_bits()
+  #|}
+  #|pub fn dp_match_scrutinee_unpin(i : Int) -> Int64 {
+  #|  let opt : Option[String] = Some("match_scrut_" + i.to_string())
+  #|  let p = match opt {
+  #|    Some(v) => str_data_ptr(v)
+  #|    None => str_data_ptr("fallback")
+  #|  }
+  #|  let mut sink = opt
+  #|  sink = None
+  #|  let _ = match sink { Some(t) => t.length(); None => 0 }
+  #|  ptr_read_f64(p, 0L).to_bits()
+  #|}
+  #|pub fn dp_bce_loop_unpin(xs : Array[Int], i : Int) -> Int64 {
+  #|  let owner = "bce_pin_" + i.to_string()
+  #|  let mut p = str_data_ptr("init_fallback_str")
+  #|  let mut k = 0
+  #|  let mut sum = 0
+  #|  while k < xs.length() {
+  #|    sum = sum + xs[k]
+  #|    if k == 0 { p = str_data_ptr(owner) }
+  #|    k = k + 1
+  #|  }
+  #|  let mut sink = owner
+  #|  sink = "overwrite_bce"
+  #|  let _ = sink.length() + sum
+  #|  ptr_read_f64(p, 0L).to_bits()
+  #|}
+  #|pub fn dp_field_chain_and_fa(i : Int) -> Int64 {
+  #|  let b = SBox::{ s: "box_field_" + i.to_string(), n: i }
+  #|  let p = str_data_ptr(b.s)
+  #|  let mut sink = b
+  #|  sink = SBox::{ s: "other", n: 0 }
+  #|  let fa : FixedArray[Int] = FixedArray::make(2, i)
+  #|  let pf = fixed_array_data_ptr(fa)
+  #|  let mut sink_fa = fa
+  #|  sink_fa = FixedArray::make(1, 0)
+  #|  let _ = sink.s.length() + sink_fa.length()
+  #|  ptr_read_f64(p, 0L).to_bits() + ptr_read_f64(pf, 0L).to_bits()
+  #|}
+  #|pub fn dp_real_const_ite(flag : Bool, i : Int) -> Int64 {
+  #|  let __const = "real_const_" + i.to_string()
+  #|  let other = "other_" + i.to_string()
+  #|  let chosen = if flag { __const } else { other }
+  #|  let p = str_data_ptr(chosen)
+  #|  let mut s1 = __const
+  #|  let mut s2 = other
+  #|  s1 = "overwrite_const_1"
+  #|  s2 = "overwrite_const_2"
+  #|  let _ = s1.length() + s2.length()
+  #|  ptr_read_f64(p, 0L).to_bits()
+  #|}
+  #|pub fn dp_f3_arr_elem(i : Int) -> Int64 {
+  #|  let a = ["arr_dp_" + i.to_string()]
+  #|  let s = a[0]
+  #|  let p = str_data_ptr(s)
+  #|  a[0] = "overwrite_arr_dp"
+  #|  ptr_read_f64(p, 0L).to_bits()
+  #|}
+  #|pub fn dp_f4_mut_local(i : Int) -> Int64 {
+  #|  let mut m = "mut_dp_" + i.to_string()
+  #|  let s = m
+  #|  let p = str_data_ptr(s)
+  #|  m = "overwrite_mut_dp"
+  #|  let _ = m.length()
+  #|  ptr_read_f64(p, 0L).to_bits()
+  #|}
+  #|pub fn dp_f4_mut_field(i : Int) -> Int64 {
+  #|  let b = MBox::{ s: "fld_dp_" + i.to_string() }
+  #|  let s = b.s
+  #|  let p = str_data_ptr(s)
+  #|  b.s = "overwrite_fld_dp"
+  #|  let _ = b.s.length()
+  #|  ptr_read_f64(p, 0L).to_bits()
+  #|}
+  #|pub fn dp_nested_if_arr(flag : Bool, i : Int) -> Int64 {
+  #|  let a = ["nif_dp_" + i.to_string()]
+  #|  let s = a[0]
+  #|  let p = if flag { str_data_ptr(s) } else { str_data_ptr("nif_fallback") }
+  #|  a[0] = "overwrite_nif_dp"
+  #|  ptr_read_f64(p, 0L).to_bits()
+  #|}
+  #|pub fn flat_push_fallback(arr : Array[ValPair], i : Int) -> Unit {
+  #|  let dead_s = "fb_push_" + i.to_string()
+  #|  arr.push(ValPair::{ a: dead_s, b: i + 1 })
+  #|}
+  #|pub fn mut_param_assign_move(mut p : String, i : Int) -> Int {
+  #|  let dead = "mp_assign_" + i.to_string()
+  #|  p = dead
+  #|  p.length()
+  #|}
+  let cr = check_source_files_full("move_plan_pr7", ["mp.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let pair = TStruct("Pair", [])
+  let val_pair = TStruct("ValPair", [])
+  let val_dup = TStruct("ValDup", [])
+  let val_opt = TStruct("ValOpt", [])
+  let tup_ty = TTuple([TString, TInt])
+  let s = LVar("s", TString)
+  let live = LVar("live", TString)
+  let arr_vp = LVar("arr", TArray(val_pair))
+  let farr_vp = LVar("farr", TFixedArray(val_pair))
+  let arr_vd = LVar("vdarr", TArray(val_dup))
+  let farr_vd = LVar("vdfarr", TFixedArray(val_dup))
+  let arr_vo = LVar("voarr", TArray(val_opt))
+  let arr_tup = LVar("tarr", TArray(tup_ty))
+  let farr_tup = LVar("tfarr", TFixedArray(tup_ty))
+  let idx = LVar("idx", TInt)
+  let s_len = LPure("Pion.String.length", [s], TInt)
+  let opt_untyped = LCtor("Option", "None", [], TOption(TError))
+  let inc = "call $pion_rc_inc"
+  let dec = "call $pion_rc_dec"
+  for mode in [
+    "assign_direct", "assign_agg_mixed", "assign_dup_neg", "assign_field_mention_neg",
+    "assign_self_neg", "boxed_assign", "let_mut_direct", "let_mut_boxed",
+    "flat_push_struct", "flat_set_struct", "flat_fset_struct",
+    "flat_push_tuple", "flat_set_tuple", "flat_fset_tuple",
+    "flat_set_idx_mention_neg", "flat_set_field_mention_neg", "flat_push_field_mention_neg",
+    "flat_push_dup_neg", "flat_set_dup_neg", "flat_fset_dup_neg",
+    "flat_push_untyped_opt_neg", "flat_set_untyped_opt_neg",
+    "flat_push_var_neg", "flat_push_arr_mention_neg",
+    "pin_let_mut_neg", "pin_assign_neg", "pin_flat_push_neg", "pin_flat_set_neg",
+  ] {
+    let g = qbe_new(cr.tc, false, false)
+    let f = LFnDef::{
+      key: "mp", pkg: "move_plan_pr7", lean_name: "mp", type_params: [], bounds: [], eq_tparams: [],
+      params: [], ret_ty: TInt, body: LBlock::{ stmts: [], tail: None }, var_tys: Map([]), var_spans: Map([]), callees: [], has_debug_assert: false,
+    }
+    let pe = pir_new_emit(g, lg_new([]), f, false, false, Map([]), Map([]), Map([]), Map([]), Map([]), EMPTY_SPAN, [])
+    for n in ["s", "live", "arr", "farr", "vdarr", "vdfarr", "voarr", "tarr", "tfarr", "idx"] { pe.ssa_vals.set(n, "%" + n) }
+    pe.mut_vars.set("x", true)
+    pe.slot_tys.set("x", if mode == "assign_direct" || mode == "assign_self_neg" || mode == "pin_assign_neg" { TString } else { pair })
+    pe.mut_vars.set("cap", true)
+    pe.slot_tys.set("cap", TString)
+    g.boxed_mut_vars.set("cap", true)
+    pe.mut_vars.set("m", true)
+    if mode == "let_mut_boxed" { g.boxed_mut_vars.set("m", true) }
+    pir_push_rc_scope(pe)
+    qbe_emit_lbl(g, "@start")
+    pir_register_rc_local(pe, "s", TString, "%s")
+    if mode == "assign_agg_mixed" { pir_register_rc_local(pe, "live", TString, "%live") }
+    if mode == "pin_let_mut_neg" || mode == "pin_assign_neg" || mode == "pin_flat_push_neg" || mode == "pin_flat_set_neg" {
+      pir_pin_data_ptr_arg(pe, s)
+      assert_true(!pe.pinned_borrow_anchors.contains("s"), mode + ": must use data_ptr_pins")
+      assert_true(pe.data_ptr_pins.contains("s"), mode + ": missing data_ptr_pins entry")
+      if mode == "pin_let_mut_neg" {
+        pe.pinned_borrow_anchors.set("ephem", true)
+        pir_restore_pinned_anchors(pe, [])
+        assert_true(!pe.pinned_borrow_anchors.contains("ephem") && pir_is_pinned_owner(pe, "s"), "restore must keep data_ptr_pins")
+      }
+    }
+    let st = match mode {
+      "assign_direct" | "pin_assign_neg" => LSAssign("x", s)
+      "assign_agg_mixed" => LSAssign("x", LStruct("Pair", [s, live], pair))
+      "assign_dup_neg" => LSAssign("x", LStruct("Pair", [s, s], pair))
+      "assign_field_mention_neg" => LSAssign("x", LStruct("Pair", [s, LBin("+", s, LLit("string", "!", TString), TString)], pair))
+      "assign_self_neg" => LSAssign("x", LVar("x", TString))
+      "boxed_assign" => LSAssign("cap", s)
+      "let_mut_direct" | "let_mut_boxed" | "pin_let_mut_neg" => LSLet("m", TString, s)
+      "flat_push_struct" | "pin_flat_push_neg" =>
+        LSCall("", TUnit, CBuiltin("Pion.Array.push"), [AVal(arr_vp), AVal(LStruct("ValPair", [s, LLit("int", "1", TInt)], val_pair))], [], false, EMPTY_SPAN)
+      "flat_set_struct" | "pin_flat_set_neg" =>
+        LSCall("", TUnit, CBuiltin("Pion.Array.set"), [AVal(arr_vp), AVal(idx), AVal(LStruct("ValPair", [s, LLit("int", "1", TInt)], val_pair))], [], false, EMPTY_SPAN)
+      "flat_fset_struct" =>
+        LSCall("", TUnit, CBuiltin("Pion.FixedArray.set"), [AVal(farr_vp), AVal(idx), AVal(LStruct("ValPair", [s, LLit("int", "1", TInt)], val_pair))], [], false, EMPTY_SPAN)
+      "flat_push_tuple" =>
+        LSCall("", TUnit, CBuiltin("Pion.Array.push"), [AVal(arr_tup), AVal(LTuple([s, LLit("int", "1", TInt)], tup_ty))], [], false, EMPTY_SPAN)
+      "flat_set_tuple" =>
+        LSCall("", TUnit, CBuiltin("Pion.Array.set"), [AVal(arr_tup), AVal(idx), AVal(LTuple([s, LLit("int", "1", TInt)], tup_ty))], [], false, EMPTY_SPAN)
+      "flat_fset_tuple" =>
+        LSCall("", TUnit, CBuiltin("Pion.FixedArray.set"), [AVal(farr_tup), AVal(idx), AVal(LTuple([s, LLit("int", "1", TInt)], tup_ty))], [], false, EMPTY_SPAN)
+      "flat_set_idx_mention_neg" =>
+        LSCall("", TUnit, CBuiltin("Pion.Array.set"), [AVal(arr_vp), AVal(s_len), AVal(LStruct("ValPair", [s, LLit("int", "1", TInt)], val_pair))], [], false, EMPTY_SPAN)
+      "flat_set_field_mention_neg" =>
+        LSCall("", TUnit, CBuiltin("Pion.Array.set"), [AVal(arr_vp), AVal(idx), AVal(LStruct("ValPair", [s, s_len], val_pair))], [], false, EMPTY_SPAN)
+      "flat_push_field_mention_neg" =>
+        LSCall("", TUnit, CBuiltin("Pion.Array.push"), [AVal(arr_vp), AVal(LStruct("ValPair", [s, s_len], val_pair))], [], false, EMPTY_SPAN)
+      "flat_push_dup_neg" =>
+        LSCall("", TUnit, CBuiltin("Pion.Array.push"), [AVal(arr_vd), AVal(LStruct("ValDup", [s, s], val_dup))], [], false, EMPTY_SPAN)
+      "flat_set_dup_neg" =>
+        LSCall("", TUnit, CBuiltin("Pion.Array.set"), [AVal(arr_vd), AVal(idx), AVal(LStruct("ValDup", [s, s], val_dup))], [], false, EMPTY_SPAN)
+      "flat_fset_dup_neg" =>
+        LSCall("", TUnit, CBuiltin("Pion.FixedArray.set"), [AVal(farr_vd), AVal(idx), AVal(LStruct("ValDup", [s, s], val_dup))], [], false, EMPTY_SPAN)
+      "flat_push_untyped_opt_neg" =>
+        LSCall("", TUnit, CBuiltin("Pion.Array.push"), [AVal(arr_vo), AVal(LStruct("ValOpt", [s, opt_untyped], val_opt))], [], false, EMPTY_SPAN)
+      "flat_set_untyped_opt_neg" =>
+        LSCall("", TUnit, CBuiltin("Pion.Array.set"), [AVal(arr_vo), AVal(idx), AVal(LStruct("ValOpt", [s, opt_untyped], val_opt))], [], false, EMPTY_SPAN)
+      "flat_push_var_neg" =>
+        LSCall("", TUnit, CBuiltin("Pion.Array.push"), [AVal(arr_vp), AVal(LVar("vp", val_pair))], [], false, EMPTY_SPAN)
+      _ =>
+        LSCall("", TUnit, CBuiltin("Pion.Array.push"), [AVal(LField(s, "a", pair, TArray(val_pair))), AVal(LStruct("ValPair", [s, LLit("int", "1", TInt)], val_pair))], [], false, EMPTY_SPAN)
+    }
+    if mode == "assign_self_neg" || mode == "flat_push_var_neg" || mode == "flat_push_arr_mention_neg" ||
+      mode == "flat_push_dup_neg" || mode == "flat_set_dup_neg" || mode == "flat_fset_dup_neg" ||
+      mode == "flat_push_untyped_opt_neg" || mode == "flat_set_untyped_opt_neg" ||
+      mode == "pin_let_mut_neg" || mode == "pin_assign_neg" || mode == "pin_flat_push_neg" || mode == "pin_flat_set_neg" {
+      assert_true(qbe_let_move_plan(pe, st, [st], 1, None, []) is None, mode)
+      if mode != "flat_push_dup_neg" && mode != "flat_set_dup_neg" && mode != "flat_fset_dup_neg" &&
+        mode != "flat_push_untyped_opt_neg" && mode != "flat_set_untyped_opt_neg" { continue }
+    }
+    let tail = if mode == "assign_agg_mixed" { Some(live) } else { None }
+    let _ = pir_emit_stmts_seq(pe, [st], tail, [], [])
+    pir_pop_rc_scope_skip(pe, [])
+    let code = g.fn_body.to_string()
+    if mode == "assign_agg_mixed" {
+      // `pion_box2_r` batches rc_inc into `meta | (rc_mask << 9)`: field 0 (`%s`) moved (0), field 1 (`%live`) retained (2 << 9).
+      assert_true(!code.contains(inc + "(l %s)") && !code.contains(dec + "(l %s)"), mode + code)
+      assert_true(code.contains("call $pion_box2_r(l %s, l %live, w 1076)"), mode + code)
+      assert_true(code.contains(dec + "(l %live)"), mode + code)
+    } else if mode == "assign_dup_neg" {
+      assert_true(code.contains("call $pion_box2_r(l %s, l %s, w 1588)"), mode + code)
+      assert_true(code.contains(dec + "(l %s)"), mode + code)
+    } else if mode == "assign_field_mention_neg" {
+      assert_true(code.contains("w 564)") && code.contains(dec + "(l %s)"), mode + code)
+    } else if mode == "flat_push_dup_neg" {
+      // `qbe_let_move_plan` refuses duplicate slots (asserted above); `pir_sroa` moves slot 0 and retains slot 1.
+      assert_true(code.contains(inc + "(l %s)") && !code.contains(dec + "(l %s)"), mode + code)
+    } else if mode == "flat_set_idx_mention_neg" || mode == "flat_set_field_mention_neg" || mode == "flat_push_field_mention_neg" ||
+      mode == "flat_set_dup_neg" || mode == "flat_fset_dup_neg" ||
+      mode == "flat_push_untyped_opt_neg" || mode == "flat_set_untyped_opt_neg" {
+      assert_true(code.contains(inc + "(l %s)"), mode + code)
+      assert_true(code.contains(dec + "(l %s)"), mode + code)
+    } else {
+      assert_true(!code.contains(inc + "(l %s)") && !code.contains(dec + "(l %s)"), mode + code)
+    }
+  }
+  let raw = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, false, "amd64_sysv").ssa
+  for fn_name in [
+    "dp_end_to_end", "dp_dbl_underscore", "dp_match_scrutinee_unpin", "dp_bce_loop_unpin",
+  ] {
+    let fssa = pir_t_extract_fn(raw, fn_name)
+    let owner_reg = pir_t_assign_lhs_reg(fssa, "call $pion_str_concat_mix")
+    assert_true(owner_reg.length() > 0, fn_name + ": missing owner concat reg\n" + fssa)
+    assert_true(fssa.contains(inc + "(l " + owner_reg + ")"), fn_name + ": missing rc_inc on " + owner_reg + "\n" + fssa)
+    assert_true(fssa.contains(dec + "(l " + owner_reg + ")"), fn_name + ": missing rc_dec on " + owner_reg + "\n" + fssa)
+  }
+  for fn_name in ["dp_f3_arr_elem", "dp_f4_mut_local", "dp_f4_mut_field", "dp_nested_if_arr"] {
+    let fssa = pir_t_extract_fn(raw, fn_name)
+    let mut s_reg = ""
+    let mut last_load = ""
+    for line in fssa.split("\n") {
+      let t = line.trim()
+      if t.contains(" =l loadl ") {
+        match t_str_find(t, " =l loadl ") { Some(i) => last_load = t.slice(0, i); None => () }
+      } else if t == inc + "(l " + last_load + ")" && last_load.length() > 0 {
+        s_reg = last_load
+        break
+      }
+    }
+    assert_true(s_reg.length() > 0 && fssa.contains(dec + "(l " + s_reg + ")"), fn_name + ": missing rc_inc+rc_dec on borrowed s\n" + fssa)
+  }
+  let frc = pir_t_extract_fn(raw, "dp_real_const_ite")
+  let chosen_reg = pir_t_assign_lhs_reg(frc, " =l phi ")
+  assert_true(chosen_reg.length() > 0 && frc.contains(inc + "(l " + chosen_reg + ")") && frc.contains(dec + "(l " + chosen_reg + ")"), "dp_real_const_ite must retain chosen:\n" + frc)
+  let ffa = pir_t_extract_fn(raw, "dp_field_chain_and_fa")
+  let box_reg = pir_t_assign_lhs_reg(ffa, "call $pion_box2")
+  let fa_reg = pir_t_assign_lhs_reg(ffa, " =l phi @pir_amk_za_0")
+  assert_true(box_reg.length() > 0 && ffa.contains(inc + "(l " + box_reg + ")") && ffa.contains(dec + "(l " + box_reg + ")"), "box pin:\n" + ffa)
+  assert_true(fa_reg.length() > 0 && ffa.contains(inc + "(l " + fa_reg + ")") && ffa.contains(dec + "(l " + fa_reg + ")"), "fa pin:\n" + ffa)
+  let ffb = pir_t_extract_fn(raw, "flat_push_fallback")
+  let fb_reg = pir_t_assign_lhs_reg(ffb, "call $pion_str_concat_mix")
+  assert_true(fb_reg.length() > 0 && ffb.contains(" =w add %p1, 1"), "flat_push_fallback:\n" + ffb)
+  assert_true(!ffb.contains(inc + "(l " + fb_reg + ")") && !ffb.contains(dec + "(l " + fb_reg + ")"), "flat_push_fallback must move " + fb_reg + ":\n" + ffb)
+  let fmp = pir_t_extract_fn(raw, "mut_param_assign_move")
+  let mp_reg = pir_t_assign_lhs_reg(fmp, "call $pion_str_concat_mix")
+  assert_true(mp_reg.length() > 0 && !fmp.contains(inc + "(l " + mp_reg + ")") && !fmp.contains(dec + "(l " + mp_reg + ")"), "mut_param_assign_move must move " + mp_reg + ":\n" + fmp)
+}
