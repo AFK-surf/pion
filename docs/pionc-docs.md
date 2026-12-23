@@ -73,8 +73,8 @@ Standard library (`os`, `proc`, `json`, `http`, `tls`, ...) ships with pionc: `o
 Whole top-level `let` initializer only (`E_EMBED_CONTEXT`): `let HELP : String = include_str("help.txt")`, `let LOGO : ImmBytes = include_bytes("logo.png")` (literal paths relative to source, inside package), `let VERSION : String = pkg_version()` (calling package's `[package] version`, so read in the executable and pass to libraries), `let SHA : Option[String] = build_define("GIT_SHA")` (`pionc build|run|test -D GIT_SHA=$(git rev-parse HEAD)`).
 - Static immortal data resolved after type checking. Use the binding anywhere (generics, defaults, other packages). Package cache keys include contents, version and `-D` values read. User definitions shadow builtins as usual.
 
-### test | tests,debug_assert,bench,bench_loop | §3.2 | `test` and `bench` blocks
-`pionc test` runs `test "t" { if f() != 3 { panic("f") } }`: `--release` strips `debug_assert`, so tests check with `if`/`panic`. `test "io" (w : World) { ... }` gets the test binary's `World` for IO (other params: `E_TEST_PARAMS`). `pionc bench` runs `bench "b" { bench_loop { f() } }`.
+### test | tests,assert,debug_assert,bench,bench_loop | §3.2 | `test` and `bench` blocks
+`pionc test` runs `test "t" { assert(f() == 3, "f") }`: non-keyword `assert(cond[, msg])` (shadowable, lazy `msg`) stays active in `--release`, while `debug_assert` is stripped. `test "io" (w : World) { ... }` gets the test binary's `World` for IO (other params: `E_TEST_PARAMS`). `pionc bench` runs `bench "b" { bench_loop { f() } }`.
 
 ## types — Types, structs, enums, traits, Send
 

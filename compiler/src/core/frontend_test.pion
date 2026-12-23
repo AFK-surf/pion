@@ -25204,3 +25204,787 @@ test "unwrap_or unresolved channels reject non-Int sends and incompatible receiv
   let (ok, json, _) = check_one(good)
   assert_true(ok, json)
 }
+
+///|
+test "builtin assert: typing, arity, named args, non-diverging guard, and user shadowing" {
+  let ok_src =
+    #|fn unit_check(c : Bool, s : String) -> Unit {
+    #|  assert(c)
+    #|  assert(c,)
+    #|  assert(c, "literal")
+    #|  assert(c, s,)
+    #|  let u : Unit = assert(c, "unit")
+    #|  let _ = u
+    #|  match c {
+    #|    true => assert(true, "arm")
+    #|    false => ()
+    #|  }
+    #|}
+    #|fn after_false() -> Int {
+    #|  assert(false)
+    #|  42
+    #|}
+  let (ok, json, _) = check_one(ok_src)
+  assert_true(ok, json)
+
+  let (ok0, json0, ds0) = check_one("fn f() -> Unit { assert() }")
+  assert_true(!ok0 && ds0.length() == 1 && ds0[0].code == "E_ARITY_MISMATCH", json0)
+
+  let (ok3, json3, ds3) = check_one("fn f() -> Unit { assert(true, \"a\", 1 + \"x\") }")
+  let mut has_arity3 = false
+  let mut has_ty3 = false
+  for d in ds3 {
+    if d.code == "E_ARITY_MISMATCH" { has_arity3 = true }
+    if d.code == "E_TYPE_MISMATCH" { has_ty3 = true }
+  }
+  assert_true(!ok3 && has_arity3 && has_ty3, json3)
+
+  let (okc, jsonc, dsc) = check_one("fn f() -> Unit { assert(1) }")
+  assert_true(!okc && dsc.length() == 1 && dsc[0].code == "E_TYPE_MISMATCH", jsonc)
+
+  let (okm, jsonm, dsm) = check_one("fn f() -> Unit { assert(true, 123) }")
+  assert_true(!okm && dsm.length() == 1 && dsm[0].code == "E_TYPE_MISMATCH", jsonm)
+
+  let (okn, jsonn, dsn) = check_one("fn f() -> Unit { assert(cond=true, 123) }")
+  assert_true(!okn && dsn.length() == 2 && dsn[0].code == "E_TYPE_MISMATCH" && dsn[1].code == "E_TYPE_MISMATCH", jsonn)
+
+  let (okn2, jsonn2, dsn2) = check_one("fn f() -> Unit { assert(true, msg=\"m\") }")
+  assert_true(!okn2 && dsn2.length() == 1 && dsn2[0].code == "E_TYPE_MISMATCH", jsonn2)
+
+  let (okg, jsong, dsg) = check_one("fn f(x : Int) -> Int { guard x > 0 else { assert(false) }; x }")
+  assert_true(!okg && dsg.length() == 1 && dsg[0].code == "E_GUARD_ELSE_NOT_DIVERGE", jsong)
+
+  let shadow_mod =
+    #|fn assert(x : Int) -> Int { x + 1 }
+    #|fn f() -> Int { assert(41) }
+  let (oksm, jsonsm, _) = check_one(shadow_mod)
+  assert_true(oksm, jsonsm)
+
+  let shadow_local =
+    #|fn f() -> Int {
+    #|  let assert = fn(s : String) -> Int { s.length() }
+    #|  assert("pion")
+    #|}
+  let (oksl, jsonsl, _) = check_one(shadow_local)
+  assert_true(oksl, jsonsl)
+
+  let shadow_const =
+    #|let assert : (Int) -> Bool = fn(x : Int) -> Bool { x > 0 }
+    #|fn f() -> Bool { assert(1) }
+  let (oksc, jsonsc, _) = check_one(shadow_const)
+  assert_true(oksc, jsonsc)
+
+  let shadow_ext =
+    #|extern "C" fn assert(x : Int) -> Int
+    #|fn f() -> Int { assert(7) }
+  let (okse, jsonse, _) = check_one(shadow_ext)
+  assert_true(okse, jsonse)
+
+  let qt_cr = check_source_files_with_imports("qt_assert", ["qt_assert.pion"], [
+    "fn f(c : Bool, s : String) -> Unit {\n  assert(c)\n  assert(c, s)\n}\n",
+  ], [], false)
+  assert_true(qt_cr.diagnostics.length() == 0, check_result_to_json(qt_cr.diagnostics))
+  let q_env = env_new(TUnit, [])
+  let sp1 = span_new("qt_assert.pion", 2, 3)
+  let sp2 = span_new("qt_assert.pion", 3, 3)
+  assert_true(
+    qt_record_builtin_call_sig(qt_cr.tc, q_env, sp1, EIdent("assert", sp1), [EBool(true, sp1)], TUnit),
+    "qt_record_builtin_call_sig must record 1-arg assert",
+  )
+  assert_true(
+    qt_record_builtin_call_sig(qt_cr.tc, q_env, sp2, EIdent("assert", sp2), [EBool(true, sp2), EString("m", sp2)], TUnit),
+    "qt_record_builtin_call_sig must record 2-arg assert",
+  )
+  assert_true(
+    !qt_record_builtin_call_sig(qt_cr.tc, q_env, sp1, EIdent("assert", sp1), [], TUnit),
+    "qt_record_builtin_call_sig must reject 0-arg assert",
+  )
+
+  // P2-1: arity mismatch with named arg must not emit spurious ENamedArg error.
+  let (okna, jsonna, dsna) = check_one("fn f() -> Unit { assert(cond=true, \"m\", 0) }")
+  assert_true(!okna && dsna.length() == 1 && dsna[0].code == "E_ARITY_MISMATCH", jsonna)
+
+  // P0: msg reassignment must not resurrect uniqueness of an outer shared binding.
+  let p0_bad =
+    #|pub fn f(ch : Channel[Array[Int]]) -> Unit {
+    #|  let mut a : Array[Int] = [1]
+    #|  let b = a
+    #|  assert(true, { a = [2]; "bad" })
+    #|  let _ = ch.send(move a)
+    #|  let _ = b.length()
+    #|}
+  let (okp0, jsonp0, dsp0) = check_one(p0_bad)
+  assert_true(!okp0 && dsp0.length() == 1 && dsp0[0].code == "E_NOT_SEND", jsonp0)
+  let p0_ok =
+    #|pub fn f(ch : Channel[Array[Int]]) -> Unit {
+    #|  let mut a : Array[Int] = [1]
+    #|  assert(true, { a = [2]; "bad" })
+    #|  let _ = ch.send(move a)
+    #|}
+  let (okp0_ok, jsonp0_ok, _) = check_one(p0_ok)
+  assert_true(okp0_ok, jsonp0_ok)
+
+  // P1-1: divergence depends only on cond, never on lazy msg.
+  let (okd1, jsond1, dsd1) = check_one("fn f() -> Never { assert(true, panic()) }")
+  assert_true(!okd1 && dsd1.length() == 1 && dsd1[0].code == "E_TYPE_MISMATCH", jsond1)
+  let (okd2, jsond2, dsd2) = check_one("fn f(x : Bool) -> Int { guard x else { assert(true, panic()) }; 1 }")
+  assert_true(!okd2 && dsd2.length() == 1 && dsd2[0].code == "E_GUARD_ELSE_NOT_DIVERGE", jsond2)
+  let (okd3, jsond3, _) = check_one("fn f() -> Never { assert(panic(), \"m\") }")
+  assert_true(okd3, jsond3)
+
+  // P1-2: move analysis isolates lazy msg branch.
+  let p12_bad =
+    #|fn f() -> Int {
+    #|  let s : Array[Int] = [1, 2]
+    #|  let t = move s
+    #|  assert(true, panic())
+    #|  let _ = t.length()
+    #|  s.length()
+    #|}
+  let (okm1, jsonm1, dsm1) = check_one(p12_bad)
+  assert_true(!okm1 && dsm1.length() == 1 && dsm1[0].code == "E_USE_AFTER_MOVE", jsonm1)
+  let p12_ok =
+    #|fn f() -> Int {
+    #|  let s : Array[Int] = [1, 2]
+    #|  assert(true, { let _ = move s; "m" })
+    #|  s.length()
+    #|}
+  let (okm2, jsonm2, _) = check_one(p12_ok)
+  assert_true(okm2, jsonm2)
+  let p12_inner =
+    #|fn f() -> Int {
+    #|  let s : Array[Int] = [1, 2]
+    #|  assert(true, { let t = move s; let _ = t.length(); s.length().to_string() })
+    #|  0
+    #|}
+  let (okm3, jsonm3, dsm3) = check_one(p12_inner)
+  assert_true(!okm3 && dsm3.length() == 1 && dsm3[0].code == "E_USE_AFTER_MOVE", jsonm3)
+
+  // P1-3: #verify isolates lazy msg branch.
+  let p13_bad =
+    #|#verify
+    #|fn f() -> Int {
+    #|  let mut a = [1]
+    #|  let b = a
+    #|  assert(true, { a = [2]; "bad" })
+    #|  a.length() + b.length()
+    #|}
+  let (okv1, jsonv1, dsv1) = check_one(p13_bad)
+  assert_true(!okv1 && dsv1.length() == 1 && dsv1[0].code == "E_VERIFY_MOVE", jsonv1)
+  let p13_ok =
+    #|#verify
+    #|fn f() -> Int {
+    #|  let a = [1]
+    #|  assert(true, { let _b = a; "bad" })
+    #|  a.length()
+    #|}
+  let (okv2, jsonv2, _) = check_one(p13_ok)
+  assert_true(okv2, jsonv2)
+  let p13_inner =
+    #|#verify
+    #|fn f() -> Int {
+    #|  let a = [1]
+    #|  assert(true, { let _b = a; let _ = a.length(); "bad" })
+    #|  0
+    #|}
+  let (okv3, jsonv3, dsv3) = check_one(p13_inner)
+  assert_true(!okv3 && dsv3.length() == 1 && dsv3[0].code == "E_VERIFY_MOVE", jsonv3)
+
+  // P1-4: lowercase enum ctor `assert` keeps working and never shadows imported default arg.
+  let ctor_src =
+    #|enum Event {
+    #|  assert(Bool)
+    #|}
+    #|fn make() -> Event { assert(false) }
+    #|fn read(e : Event) -> Bool {
+    #|  match e {
+    #|    assert(b) => b
+    #|  }
+    #|}
+  let (okct, jsonct, _) = check_one(ctor_src)
+  assert_true(okct, jsonct)
+  let dep_src =
+    #|pub fn g(x : Bool = { assert(true, "dep-ok"); true }) -> Bool { x }
+  let dep_cr = check_source_files_with_imports("adep", ["lib.pion"], [dep_src], [], true)
+  assert_true(dep_cr.diagnostics.length() == 0, check_result_to_json(dep_cr.diagnostics))
+  let caller_src =
+    #|import "adep"
+    #|enum Event {
+    #|  assert(Bool)
+    #|}
+    #|pub fn make() -> Event { assert(false) }
+    #|pub fn call_dep() -> Bool { adep::g() }
+  let caller_cr = check_source_files_with_imports(
+    "acaller", ["main.pion"], [caller_src], [ImportedPkg::{ name: "adep", tc: dep_cr.tc }], false,
+  )
+  assert_true(caller_cr.diagnostics.length() == 0, check_result_to_json(caller_cr.diagnostics))
+
+  // R3 P1-2: imported default arg builtin assert at lib.pion:4:9 must not poison
+  // a caller's user `fn assert` at the exact same file:line:col coordinate.
+  let same_dep_src =
+    #|pub fn g(z : Bool = true, w : Bool = {
+    #|  let _ = 0
+    #|  let _ = 0
+    #|        assert(z)
+    #|  z
+    #|}) -> Bool { w }
+  let same_dep_cr = check_source_files_with_imports("sdep", ["lib.pion"], [same_dep_src], [], true)
+  assert_true(same_dep_cr.diagnostics.length() == 0, check_result_to_json(same_dep_cr.diagnostics))
+  let same_caller_src =
+    #|import "sdep"
+    #|fn assert(c : Bool, s : String) -> Unit { let _ = c; let _ = s }
+    #|pub fn f(s : String) -> Int { let _ = sdep::g()
+    #|        assert(true, move s)
+    #|  s.length()
+    #|}
+  let same_caller_cr = check_source_files_with_imports(
+    "scaller", ["lib.pion"], [same_caller_src], [ImportedPkg::{ name: "sdep", tc: same_dep_cr.tc }], false,
+  )
+  let sc_json = check_result_to_json(same_caller_cr.diagnostics)
+  assert_true(
+    same_caller_cr.diagnostics.length() == 1 && same_caller_cr.diagnostics[0].code == "E_USE_AFTER_MOVE",
+    sc_json,
+  )
+
+  // R3 P2-1: cold msg without outer loop break/continue restores outer uniqueness;
+  // outer break/continue in msg stays conservative; nested loop break stays local.
+  let p21_ok =
+    #|pub fn f(ch : Channel[Array[Int]], c : Bool) -> Unit {
+    #|  let a : Array[Int] = [1]
+    #|  assert(c, { let _b = a; "bad" })
+    #|  let _ = ch.send(move a)
+    #|}
+  let (ok21, json21, _) = check_one(p21_ok)
+  assert_true(ok21, json21)
+  let p21_nested_ok =
+    #|pub fn f(ch : Channel[Array[Int]], c : Bool) -> Unit {
+    #|  let a : Array[Int] = [1]
+    #|  assert(c, { let _b = a; while false { break }; "bad" })
+    #|  let _ = ch.send(move a)
+    #|}
+  let (ok21n, json21n, _) = check_one(p21_nested_ok)
+  assert_true(ok21n, json21n)
+  let p21_brk =
+    #|pub fn f(ch : Channel[Array[Int]], c : Bool) -> Unit {
+    #|  while c {
+    #|    let mut a : Array[Int] = [1]
+    #|    assert(c, { let _b = a; if c { break }; "bad" })
+    #|    let _ = ch.send(move a)
+    #|  }
+    #|}
+  let (ok21b, json21b, ds21b) = check_one(p21_brk)
+  assert_true(!ok21b && ds21b.length() == 1 && ds21b[0].code == "E_NOT_SEND", json21b)
+  let p21_cont =
+    #|pub fn f(ch : Channel[Array[Int]], c : Bool) -> Unit {
+    #|  while c {
+    #|    let mut a : Array[Int] = [1]
+    #|    assert(c, { let _b = a; if c { continue }; "bad" })
+    #|    let _ = ch.send(move a)
+    #|  }
+    #|}
+  let (ok21c, json21c, ds21c) = check_one(p21_cont)
+  assert_true(!ok21c && ds21c.length() == 1 && ds21c[0].code == "E_NOT_SEND", json21c)
+
+  // R3 P2-2: #verify with diverging condition suppresses E_VERIFY_MOVE on unreachable msg
+  // while still running static E_VERIFY_UNSUPPORTED checks on msg.
+  let p22_ok =
+    #|#verify
+    #|fn f() -> Unit {
+    #|  let a = [1]
+    #|  let _b = a
+    #|  assert(panic(), { let _ = a.length(); "m" })
+    #|}
+  let (ok22, json22, _) = check_one(p22_ok)
+  assert_true(ok22, json22)
+  let p22_unsup =
+    #|#verify
+    #|fn f() -> Unit {
+    #|  assert(panic(), { let _x = 1.5; "m" })
+    #|}
+  let (ok22u, json22u, ds22u) = check_one(p22_unsup)
+  assert_true(!ok22u && ds22u.length() == 1 && ds22u[0].code == "E_VERIFY_UNSUPPORTED", json22u)
+
+  // R3 P2-4: arity mismatch must not suppress move checking on the extra 3rd argument.
+  let p24_bad =
+    #|fn f(s : String) -> Unit {
+    #|  let t = move s
+    #|  assert(true, "m", s.length())
+    #|  let _ = t
+    #|}
+  let (ok24, json24, ds24) = check_one(p24_bad)
+  let mut has_arity24 = false
+  let mut has_move24 = false
+  for d in ds24 {
+    if d.code == "E_ARITY_MISMATCH" { has_arity24 = true }
+    if d.code == "E_USE_AFTER_MOVE" { has_move24 = true }
+  }
+  assert_true(!ok24 && has_arity24 && has_move24, json24)
+
+  // R4 P1-1 & P1-2: imported default arg side tables (never_calls, expr_tys,
+  // RM_TAG_CALL_NONLOCAL, call_targets) must not leak into same-coordinate caller spans.
+  let r4_dep_src =
+    #|pub fn g(z : Bool = true, w : Bool = {
+    #|  let _ = 0
+    #|  let _ = 0
+    #|        assert(z, panic())
+    #|  z
+    #|}) -> Bool { w }
+  let r4_dep_cr = check_source_files_with_imports("r4dep", ["lib.pion"], [r4_dep_src], [], true)
+  assert_true(r4_dep_cr.diagnostics.length() == 0, check_result_to_json(r4_dep_cr.diagnostics))
+  // Caller 1: `false` sits at lib.pion:4:24, colliding with dep's `panic(` token.
+  let r4_c1_src =
+    #|import "r4dep"
+    #|pub fn f() -> Unit {
+    #|  let _ = r4dep::g()
+    #|  assert(              false)
+    #|}
+  let r4_c1_cr = check_source_files_with_imports(
+    "r4c1", ["lib.pion"], [r4_c1_src], [ImportedPkg::{ name: "r4dep", tc: r4_dep_cr.tc }], false,
+  )
+  assert_true(r4_c1_cr.diagnostics.length() == 0, check_result_to_json(r4_c1_cr.diagnostics))
+  assert_true(r4_c1_cr.tc.never_calls.length() == 0, "dep panic() leaked into caller never_calls")
+  let mut r4_dep_assert_sp : Option[Span] = None
+  let mut r4_dep_panic_sp : Option[Span] = None
+  match r4_dep_cr.pkg.files[0].decls[0] {
+    DFn(gd) =>
+      match gd.params[1].default_expr {
+        Some(EBlock(stmts, _)) =>
+          match stmts[2] {
+            SExpr(ECall(_, args, asp), _) => {
+              r4_dep_assert_sp = Some(asp)
+              match args[1] {
+                ECall(_, _, psp) => r4_dep_panic_sp = Some(psp)
+                _ => ()
+              }
+            }
+            _ => ()
+          }
+        _ => ()
+      }
+    _ => ()
+  }
+  let mut r4_c1_false_sp : Option[Span] = None
+  match r4_c1_cr.pkg.files[0].decls[0] {
+    DFn(fd) =>
+      match fd.body[1] {
+        SExpr(ECall(_, args, _), _) => r4_c1_false_sp = Some(expr_span(args[0]))
+        _ => ()
+      }
+    _ => ()
+  }
+  match (r4_dep_panic_sp, r4_c1_false_sp) {
+    (Some(psp), Some(fsp)) =>
+      assert_true(
+        psp.line == fsp.line && psp.col == fsp.col,
+        "R4 P2: expected dep panic( span == caller false span, got " +
+          psp.line.to_string() + ":" + psp.col.to_string() + " vs " +
+          fsp.line.to_string() + ":" + fsp.col.to_string(),
+      )
+    _ => assert_true(false, "expected dep panic( and caller false spans")
+  }
+  // Caller 2: local closure `assert(` sits at lib.pion:4:15, colliding with dep's `assert(`.
+  let r4_c2_src =
+    #|import "r4dep"
+    #|pub fn f() -> Unit {
+    #|  let assert = fn(x : Bool) -> Unit { let _ = x }; let _ = r4dep::g()
+    #|        assert(false)
+    #|}
+  let r4_c2_cr = check_source_files_with_imports(
+    "r4c2", ["lib.pion"], [r4_c2_src], [ImportedPkg::{ name: "r4dep", tc: r4_dep_cr.tc }], false,
+  )
+  assert_true(r4_c2_cr.diagnostics.length() == 0, check_result_to_json(r4_c2_cr.diagnostics))
+  assert_true(r4_c2_cr.tc.builtin_assert_calls.length() == 0, "dep builtin assert leaked into caller builtin_assert_calls")
+  assert_true(r4_c2_cr.tc.never_calls.length() == 0, "dep panic() leaked into caller2 never_calls")
+  let mut c2_call_sp : Option[Span] = None
+  match r4_c2_cr.pkg.files[0].decls[0] {
+    DFn(fd) =>
+      match fd.body[fd.body.length() - 1] {
+        SExpr(ECall(_, _, csp), _) => c2_call_sp = Some(csp)
+        _ => ()
+      }
+    _ => ()
+  }
+  match (r4_dep_assert_sp, c2_call_sp) {
+    (Some(asp), Some(csp)) => {
+      assert_true(
+        asp.line == csp.line && asp.col == csp.col,
+        "R4 P2: expected dep assert( span == caller2 assert( span, got " +
+          asp.line.to_string() + ":" + asp.col.to_string() + " vs " +
+          csp.line.to_string() + ":" + csp.col.to_string(),
+      )
+      assert_true(
+        !rm_contains(r4_c2_cr.tc.resolved_method_calls, csp, RM_TAG_CALL_NONLOCAL),
+        "dep RM_TAG_CALL_NONLOCAL leaked into caller local closure call",
+      )
+    }
+    _ => assert_true(false, "expected dep assert( and caller2 trailing ECall spans")
+  }
+
+  // R5 P1-1: check_binary_chain inside imported default arg must not overwrite
+  // caller expr_tys at same lib.pion:3:11 with TNever.
+  let r5p1_dep_src =
+    #|pub fn g(z : Bool = true, w : Bool = {
+    #|  assert(z,
+    #|  panic() + panic())
+    #|  z
+    #|}) -> Bool { w }
+  let r5p1_dep_cr = check_source_files_with_imports("r5p1dep", ["lib.pion"], [r5p1_dep_src], [], true)
+  assert_true(r5p1_dep_cr.diagnostics.length() == 0, check_result_to_json(r5p1_dep_cr.diagnostics))
+  let r5p1_c_src =
+    #|import "r5p1dep"
+    #|pub fn f() -> Unit {
+    #|  assert( false); let _ = r5p1dep::g()
+    #|}
+  let r5p1_c_cr = check_source_files_with_imports_ex(
+    "r5p1c", ["lib.pion"], [r5p1_c_src], [ImportedPkg::{ name: "r5p1dep", tc: r5p1_dep_cr.tc }], true, true,
+  )
+  assert_true(r5p1_c_cr.diagnostics.length() == 0, check_result_to_json(r5p1_c_cr.diagnostics))
+  let mut r5p1_plus_sp : Option[Span] = None
+  match r5p1_dep_cr.pkg.files[0].decls[0] {
+    DFn(gd) =>
+      match gd.params[1].default_expr {
+        Some(EBlock(stmts, _)) =>
+          match stmts[0] {
+            SExpr(ECall(_, args, _), _) =>
+              match args[1] {
+                EBinary(_, _, _, psp) => r5p1_plus_sp = Some(psp)
+                _ => ()
+              }
+            _ => ()
+          }
+        _ => ()
+      }
+    _ => ()
+  }
+  let mut r5p1_false_sp : Option[Span] = None
+  match r5p1_c_cr.pkg.files[0].decls[0] {
+    DFn(fd) =>
+      match fd.body[0] {
+        SExpr(ECall(_, args, _), _) => r5p1_false_sp = Some(expr_span(args[0]))
+        _ => ()
+      }
+    _ => ()
+  }
+  match (r5p1_plus_sp, r5p1_false_sp) {
+    (Some(psp), Some(fsp)) => {
+      assert_true(
+        psp.line == fsp.line && psp.col == fsp.col,
+        "R5 P1-1: expected dep `+` span == caller `false` span, got " +
+          psp.line.to_string() + ":" + psp.col.to_string() + " vs " +
+          fsp.line.to_string() + ":" + fsp.col.to_string(),
+      )
+      match tc_expr_ty_get(r5p1_c_cr.tc, fsp) {
+        Some(TBool) => ()
+        Some(t) => assert_true(false, "R5 P1-1: expected caller `false` expr_ty Some(TBool), got Some(" + ty_to_string(t) + ")")
+        None => assert_true(false, "R5 P1-1: expected caller `false` expr_ty Some(TBool), got None")
+      }
+    }
+    _ => assert_true(false, "expected R5 P1-1 `+` and `false` spans")
+  }
+  assert_true(r5p1_c_cr.tc.never_calls.length() == 0, "R5 P1-1: dep never_calls leaked into caller")
+
+  // R5 P1-2: caller builtin_assert_calls at lib.pion:3:9 must not leak into
+  // imported default arg `guard z else { panic() }` at the same lib.pion:3:9.
+  let r5p2_dep_src =
+    #|pub fn g(z : Bool = true, w : Bool = {
+    #|  guard z else {
+    #|   panic() }
+    #|  z
+    #|}) -> Bool { w }
+  let r5p2_dep_cr = check_source_files_with_imports("r5p2dep", ["lib.pion"], [r5p2_dep_src], [], true)
+  assert_true(r5p2_dep_cr.diagnostics.length() == 0, check_result_to_json(r5p2_dep_cr.diagnostics))
+  let r5p2_c_src =
+    #|import "r5p2dep"
+    #|pub fn f() -> Unit {
+    #|  assert(true); let _ = r5p2dep::g()
+    #|}
+  let r5p2_c_cr = check_source_files_with_imports(
+    "r5p2c", ["lib.pion"], [r5p2_c_src], [ImportedPkg::{ name: "r5p2dep", tc: r5p2_dep_cr.tc }], false,
+  )
+  assert_true(r5p2_c_cr.diagnostics.length() == 0, "R5 P1-2: caller assert must not cause E_GUARD_ELSE_NOT_DIVERGE in dep default arg:\n" + check_result_to_json(r5p2_c_cr.diagnostics))
+  let mut r5p2_dep_psp : Option[Span] = None
+  match r5p2_dep_cr.pkg.files[0].decls[0] {
+    DFn(gd) =>
+      match gd.params[1].default_expr {
+        Some(EBlock(stmts, _)) =>
+          match stmts[0] {
+            SGuard(_, estmts, _) =>
+              match estmts[0] {
+                SExpr(ECall(_, _, psp), _) => r5p2_dep_psp = Some(psp)
+                _ => ()
+              }
+            _ => ()
+          }
+        _ => ()
+      }
+    _ => ()
+  }
+  let mut r5p2_c_asp : Option[Span] = None
+  match r5p2_c_cr.pkg.files[0].decls[0] {
+    DFn(fd) =>
+      match fd.body[0] {
+        SExpr(ECall(_, _, asp), _) => r5p2_c_asp = Some(asp)
+        _ => ()
+      }
+    _ => ()
+  }
+  match (r5p2_dep_psp, r5p2_c_asp) {
+    (Some(psp), Some(asp)) =>
+      assert_true(
+        psp.line == asp.line && psp.col == asp.col,
+        "R5 P1-2: expected dep panic( span == caller assert( span, got " +
+          psp.line.to_string() + ":" + psp.col.to_string() + " vs " +
+          asp.line.to_string() + ":" + asp.col.to_string(),
+      )
+    _ => assert_true(false, "expected R5 P1-2 panic( and assert( spans")
+  }
+
+  // R5: imported default arg using `guard z else { assert(false) }` must still
+  // recognize assert as non-diverging via its swapped temporary table and not leak.
+  let r5g_dep_src =
+    #|pub fn g(z : Bool = true, w : Bool = {
+    #|  guard z else { assert(false) }
+    #|  z
+    #|}) -> Bool { w }
+  let r5g_dep_cr = check_source_files_with_imports("r5gdep", ["lib.pion"], [r5g_dep_src], [], true)
+  let mut r5g_dep_has_guard = false
+  for d in r5g_dep_cr.diagnostics {
+    if d.code == "E_GUARD_ELSE_NOT_DIVERGE" { r5g_dep_has_guard = true }
+  }
+  assert_true(r5g_dep_has_guard, "dep guard else assert(false) must report E_GUARD_ELSE_NOT_DIVERGE")
+  let r5g_c_src =
+    #|import "r5gdep"
+    #|pub fn f() -> Unit { let _ = r5gdep::g() }
+  let r5g_c_cr = check_source_files_with_imports(
+    "r5gc", ["lib.pion"], [r5g_c_src], [ImportedPkg::{ name: "r5gdep", tc: r5g_dep_cr.tc }], false,
+  )
+  let mut r5g_c_has_guard = false
+  for d in r5g_c_cr.diagnostics {
+    if d.code == "E_GUARD_ELSE_NOT_DIVERGE" { r5g_c_has_guard = true }
+  }
+  assert_true(r5g_c_has_guard, "imported default arg guard else assert(false) must report E_GUARD_ELSE_NOT_DIVERGE:\n" + check_result_to_json(r5g_c_cr.diagnostics))
+  assert_true(r5g_c_cr.tc.builtin_assert_calls.length() == 0, "imported default arg assert must not leak into caller builtin_assert_calls")
+
+  // R5 symmetric method default arg regression (check_method_call entry).
+  let r5m_dep_src =
+    #|pub struct Box {
+    #|  v : Int
+    #|}
+    #|pub fn Box::new(v : Int) -> Box { Box::{ v: v } }
+    #|pub fn Box::check(self : Box, z : Bool = true, w : Bool = {
+    #|  assert(z,
+    #|  panic() + panic())
+    #|  z
+    #|}) -> Bool { self.v >= 0 && w }
+  let r5m_dep_cr = check_source_files_with_imports("r5mdep", ["lib.pion"], [r5m_dep_src], [], true)
+  assert_true(r5m_dep_cr.diagnostics.length() == 0, check_result_to_json(r5m_dep_cr.diagnostics))
+  let r5m_c_src =
+    #|import "r5mdep"
+    #|pub fn f() -> Bool {
+    #|  let b = r5mdep::Box::new(1)
+    #|  let _ = 0
+    #|  let _ = 0
+    #|  let _ = 0
+    #|  assert( false); b.check()
+    #|}
+  let r5m_c_cr = check_source_files_with_imports_ex(
+    "r5mc", ["lib.pion"], [r5m_c_src], [ImportedPkg::{ name: "r5mdep", tc: r5m_dep_cr.tc }], true, true,
+  )
+  assert_true(r5m_c_cr.diagnostics.length() == 0, check_result_to_json(r5m_c_cr.diagnostics))
+  let mut r5m_plus_sp : Option[Span] = None
+  match r5m_dep_cr.pkg.files[0].decls[2] {
+    DFn(md) =>
+      match md.params[2].default_expr {
+        Some(EBlock(stmts, _)) =>
+          match stmts[0] {
+            SExpr(ECall(_, args, _), _) =>
+              match args[1] {
+                EBinary(_, _, _, psp) => r5m_plus_sp = Some(psp)
+                _ => ()
+              }
+            _ => ()
+          }
+        _ => ()
+      }
+    _ => ()
+  }
+  let mut r5m_false_sp : Option[Span] = None
+  match r5m_c_cr.pkg.files[0].decls[0] {
+    DFn(fd) =>
+      match fd.body[4] {
+        SExpr(ECall(_, args, _), _) => r5m_false_sp = Some(expr_span(args[0]))
+        _ => ()
+      }
+    _ => ()
+  }
+  match (r5m_plus_sp, r5m_false_sp) {
+    (Some(psp), Some(fsp)) => {
+      assert_true(
+        psp.line == fsp.line && psp.col == fsp.col,
+        "R5 method: expected dep `+` span == caller `false` span, got " +
+          psp.line.to_string() + ":" + psp.col.to_string() + " vs " +
+          fsp.line.to_string() + ":" + fsp.col.to_string(),
+      )
+      match tc_expr_ty_get(r5m_c_cr.tc, fsp) {
+        Some(TBool) => ()
+        Some(t) => assert_true(false, "R5 method: expected caller `false` expr_ty Some(TBool), got Some(" + ty_to_string(t) + ")")
+        None => assert_true(false, "R5 method: expected caller `false` expr_ty Some(TBool), got None")
+      }
+    }
+    _ => assert_true(false, "expected R5 method `+` and `false` spans")
+  }
+  assert_true(r5m_c_cr.tc.never_calls.length() == 0, "R5 method: dep never_calls leaked into caller")
+  assert_true(r5m_c_cr.tc.builtin_assert_calls.length() == 1, "R5 method: expected only caller builtin_assert_calls")
+
+  // R6 P1-1: imported default arg call_arg_order isolation at identical lib.pion:5:14.
+  let r6p1_dep_src =
+    #|#verify pub fn flip(a : Bool = true, b : Bool = false) -> Bool { a }
+    #|#verify pub fn g(w : Bool = {
+    #|  let _ = 0
+    #|  let _ = 0
+    #|  assert(flip(b=false, a=true))
+    #|  true
+    #|}) -> Bool { w }
+  let r6p1_dep_cr = check_source_files_with_imports("r6p1dep", ["lib.pion"], [r6p1_dep_src], [], true)
+  assert_true(r6p1_dep_cr.diagnostics.length() == 0, check_result_to_json(r6p1_dep_cr.diagnostics))
+  let r6p1_c_src =
+    #|import "r6p1dep"
+    #|#verify pub fn pick(a : Bool = true, b : Bool = false) -> Bool { a }
+    #|#verify pub fn f() -> Bool {
+    #|  let _ = 0
+    #|  assert(pick(false, true))
+    #|  r6p1dep::g()
+    #|}
+  let r6p1_c_cr = check_source_files_with_imports(
+    "r6p1c", ["lib.pion"], [r6p1_c_src], [ImportedPkg::{ name: "r6p1dep", tc: r6p1_dep_cr.tc }], false,
+  )
+  assert_true(r6p1_c_cr.diagnostics.length() == 0, check_result_to_json(r6p1_c_cr.diagnostics))
+  let mut r6p1_dep_flip_sp : Option[Span] = None
+  match r6p1_dep_cr.pkg.files[0].decls[1] {
+    DFn(gd) =>
+      match gd.params[0].default_expr {
+        Some(EBlock(stmts, _)) =>
+          match stmts[2] {
+            SExpr(ECall(_, args, _), _) => r6p1_dep_flip_sp = Some(expr_span(args[0]))
+            _ => ()
+          }
+        _ => ()
+      }
+    _ => ()
+  }
+  let mut r6p1_c_pick_sp : Option[Span] = None
+  match r6p1_c_cr.pkg.files[0].decls[1] {
+    DFn(fd) =>
+      match fd.body[1] {
+        SExpr(ECall(_, args, _), _) => r6p1_c_pick_sp = Some(expr_span(args[0]))
+        _ => ()
+      }
+    _ => ()
+  }
+  match (r6p1_dep_flip_sp, r6p1_c_pick_sp) {
+    (Some(dsp), Some(csp)) => {
+      assert_true(
+        dsp.line == 5 && dsp.col == 14 && dsp.line == csp.line && dsp.col == csp.col,
+        "R6 P1-1: expected dep flip( and caller pick( at 5:14, got " +
+          dsp.line.to_string() + ":" + dsp.col.to_string() + " vs " +
+          csp.line.to_string() + ":" + csp.col.to_string(),
+      )
+      match tc_call_arg_order_get(r6p1_dep_cr.tc, dsp) {
+        Some(ord) =>
+          assert_true(
+            ord.length() == 2 && ord[0] == 1 && ord[1] == 0,
+            "R6 P1-1: expected dep flip call_arg_order [1, 0]",
+          )
+        None => assert_true(false, "R6 P1-1: expected dep flip call_arg_order Some([1, 0]), got None")
+      }
+      match tc_call_arg_order_get(r6p1_c_cr.tc, csp) {
+        Some(ord) =>
+          assert_true(
+            ord.length() == 2 && ord[0] == 0 && ord[1] == 1,
+            "R6 P1-1: expected caller pick call_arg_order [0, 1], got [" +
+              (if ord.length() >= 1 { ord[0].to_string() } else { "" }) + ", " +
+              (if ord.length() >= 2 { ord[1].to_string() } else { "" }) + "]",
+          )
+        None => assert_true(false, "R6 P1-1: expected caller pick call_arg_order Some([0, 1]), got None")
+      }
+    }
+    _ => assert_true(false, "expected R6 P1-1 flip( and pick( spans")
+  }
+
+  // R6 P1-2: imported default arg call_type_args isolation at identical lib.pion:5:14.
+  let r6p2_dep_src =
+    #|#verify pub fn flip[T](x : T) -> Bool { true }
+    #|#verify pub fn g(w : Bool = {
+    #|  let _ = 0
+    #|  let _ = 0
+    #|  assert(flip(1))
+    #|  true
+    #|}) -> Bool { w }
+  let r6p2_dep_cr = check_source_files_with_imports("r6p2dep", ["lib.pion"], [r6p2_dep_src], [], true)
+  assert_true(r6p2_dep_cr.diagnostics.length() == 0, check_result_to_json(r6p2_dep_cr.diagnostics))
+  let r6p2_c_src =
+    #|import "r6p2dep"
+    #|#verify pub fn pick[T](x : T) -> Bool { true }
+    #|#verify pub fn f() -> Bool {
+    #|  let _ = 0
+    #|  assert(pick(true))
+    #|  r6p2dep::g()
+    #|}
+  let r6p2_c_cr = check_source_files_with_imports(
+    "r6p2c", ["lib.pion"], [r6p2_c_src], [ImportedPkg::{ name: "r6p2dep", tc: r6p2_dep_cr.tc }], false,
+  )
+  assert_true(r6p2_c_cr.diagnostics.length() == 0, check_result_to_json(r6p2_c_cr.diagnostics))
+  let mut r6p2_dep_flip_sp : Option[Span] = None
+  match r6p2_dep_cr.pkg.files[0].decls[1] {
+    DFn(gd) =>
+      match gd.params[0].default_expr {
+        Some(EBlock(stmts, _)) =>
+          match stmts[2] {
+            SExpr(ECall(_, args, _), _) => r6p2_dep_flip_sp = Some(expr_span(args[0]))
+            _ => ()
+          }
+        _ => ()
+      }
+    _ => ()
+  }
+  let mut r6p2_c_pick_sp : Option[Span] = None
+  match r6p2_c_cr.pkg.files[0].decls[1] {
+    DFn(fd) =>
+      match fd.body[1] {
+        SExpr(ECall(_, args, _), _) => r6p2_c_pick_sp = Some(expr_span(args[0]))
+        _ => ()
+      }
+    _ => ()
+  }
+  match (r6p2_dep_flip_sp, r6p2_c_pick_sp) {
+    (Some(dsp), Some(csp)) => {
+      assert_true(
+        dsp.line == 5 && dsp.col == 14 && dsp.line == csp.line && dsp.col == csp.col,
+        "R6 P1-2: expected dep flip( and caller pick( at 5:14, got " +
+          dsp.line.to_string() + ":" + dsp.col.to_string() + " vs " +
+          csp.line.to_string() + ":" + csp.col.to_string(),
+      )
+      match tc_call_type_args_get(r6p2_dep_cr.tc, dsp) {
+        Some(targs) => {
+          assert_true(targs.length() == 1, "R6 P1-2: expected 1 dep type arg")
+          match targs[0] {
+            TInt => ()
+            t => assert_true(false, "R6 P1-2: expected dep flip call_type_args [TInt], got [" + ty_to_string(t) + "]")
+          }
+        }
+        None => assert_true(false, "R6 P1-2: expected dep flip call_type_args Some([TInt]), got None")
+      }
+      match tc_call_type_args_get(r6p2_c_cr.tc, csp) {
+        Some(targs) => {
+          assert_true(targs.length() == 1, "R6 P1-2: expected 1 caller type arg")
+          match targs[0] {
+            TBool => ()
+            t => assert_true(false, "R6 P1-2: expected caller pick call_type_args [TBool], got [" + ty_to_string(t) + "]")
+          }
+        }
+        None => assert_true(false, "R6 P1-2: expected caller pick call_type_args Some([TBool]), got None")
+      }
+    }
+    _ => assert_true(false, "expected R6 P1-2 flip( and pick( spans")
+  }
+}

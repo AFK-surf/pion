@@ -1176,3 +1176,151 @@ test "lean: is_empty on Map, String, StringBuilder and FixedArray" {
   lt_has(funs, "_root_.Pion.StringBuilder.is_empty ")
   lt_has(funs, "_root_.Pion.FixedArray.is_empty ")
 }
+
+///|
+fn lt_count(text : String, needle : String) -> Int {
+  let n = needle.length()
+  if n == 0 { return 0 }
+  let mut count = 0
+  let mut rest = text
+  while true {
+    let idx = rest.index_of(needle)
+    if idx < 0 { break }
+    count = count + 1
+    rest = slice_str(rest, idx + n, rest.length())
+  }
+  count
+}
+
+///|
+test "lean: builtin assert lowers to branch + panic and respects user shadowing" {
+  let src =
+    #|#verify
+    #|pub fn check_all(x : Int, msg : String) -> Unit {
+    #|  assert(x > 0)
+    #|  assert(x > 1, "gt1")
+    #|  assert(x > 2, msg)
+    #|}
+  let fs = lt_extract(src)
+  let funs = lt_get(fs, "Lt/Funs.lean")
+  assert_eq(lt_count(funs, "_root_.Pion.panic"), 3)
+  assert_eq(lt_count(funs, "if "), 3)
+  lt_has(funs, "x > 0#i32")
+  lt_has(funs, "x > 1#i32")
+  lt_has(funs, "x > 2#i32")
+  lt_lacks(funs, "_root_.Pion.debugAssert")
+
+  let shadow_src =
+    #|#verify
+    #|pub fn assert(x : Int) -> Int {
+    #|  x + 1
+    #|}
+    #|#verify
+    #|pub fn call_user(x : Int) -> Int {
+    #|  assert(x)
+    #|}
+  let sfs = lt_extract(shadow_src)
+  let sfuns = lt_get(sfs, "Lt/Funs.lean")
+  lt_lacks(sfuns, "_root_.Pion.panic")
+  lt_has(sfuns, "assert x")
+
+  // P1-4: lowercase enum constructor named `assert` must stay a constructor in #verify.
+  let ctor_src =
+    #|#verify
+    #|pub enum Event {
+    #|  assert(Bool)
+    #|}
+    #|#verify
+    #|pub fn make(b : Bool) -> Event {
+    #|  assert(b)
+    #|}
+  let cfs = lt_extract(ctor_src)
+  let cfuns = lt_get(cfs, "Lt/Funs.lean")
+  lt_lacks(cfuns, "_root_.Pion.panic")
+  lt_has(cfuns, "Event.assert")
+
+  // R3 P1-1: user `-> Never` function as assert condition keeps the call and never emits `if () then`.
+  let never_cond_src =
+    #|#verify
+    #|pub fn stop() -> Never {
+    #|  panic()
+    #|}
+    #|#verify
+    #|pub fn f() -> Unit {
+    #|  assert(stop())
+    #|}
+    #|#verify
+    #|pub fn g() -> Unit {
+    #|  assert({ let _x = 1; stop() })
+    #|}
+  let nfs = lt_extract(never_cond_src)
+  let nfuns = lt_get(nfs, "Lt/Funs.lean")
+  lt_lacks(nfuns, "if () then")
+  assert_true(lt_count(nfuns, "stop") >= 3, "expected stop def and both condition calls in:\n" + nfuns)
+
+  // R4 P1-1 & P1-2: same-filename ["lib.pion"] imported default arg must not leak
+  // never_calls / expr_tys / RM_TAG_CALL_NONLOCAL into Lean extraction of caller.
+  let r4_dep_src =
+    #|#verify
+    #|pub fn g(z : Bool = true, w : Bool = {
+    #|  let _ = 0
+    #|  let _ = 0
+    #|        assert(z, panic())
+    #|  z
+    #|}) -> Bool { w }
+  let r4_dep = check_source_files_with_imports("sdep", ["lib.pion"], [r4_dep_src], [], true)
+  assert_true(r4_dep.diagnostics.length() == 0, check_result_to_json(r4_dep.diagnostics))
+  let r4_c1_src =
+    #|import "sdep"
+    #|#verify
+    #|pub fn f() -> Unit {
+    #|  let _ = sdep::g()
+    #|  assert(              false)
+    #|}
+  let r4_c1 = check_source_files_with_imports(
+    "sc1", ["lib.pion"], [r4_c1_src], [ImportedPkg::{ name: "sdep", tc: r4_dep.tc }], false,
+  )
+  assert_true(r4_c1.diagnostics.length() == 0, check_result_to_json(r4_c1.diagnostics))
+  let mut r4l_dep_psp : Option[Span] = None
+  match r4_dep.pkg.files[0].decls[0] {
+    DFn(gd) =>
+      match gd.params[1].default_expr {
+        Some(EBlock(stmts, _)) =>
+          match stmts[2] {
+            SExpr(ECall(_, args, _), _) =>
+              match args[1] {
+                ECall(_, _, psp) => r4l_dep_psp = Some(psp)
+                _ => ()
+              }
+            _ => ()
+          }
+        _ => ()
+      }
+    _ => ()
+  }
+  let mut r4l_c1_fsp : Option[Span] = None
+  match r4_c1.pkg.files[0].decls[0] {
+    DFn(fd) =>
+      match fd.body[1] {
+        SExpr(ECall(_, args, _), _) => r4l_c1_fsp = Some(expr_span(args[0]))
+        _ => ()
+      }
+    _ => ()
+  }
+  match (r4l_dep_psp, r4l_c1_fsp) {
+    (Some(psp), Some(fsp)) =>
+      assert_true(
+        psp.line == fsp.line && psp.col == fsp.col,
+        "R4 P2 lean: expected dep panic( span == caller false span, got " +
+          psp.line.to_string() + ":" + psp.col.to_string() + " vs " +
+          fsp.line.to_string() + ":" + fsp.col.to_string(),
+      )
+    _ => assert_true(false, "expected R4 P2 lean dep panic( and caller false spans")
+  }
+  let r4_d1 : Array[Diagnostic] = []
+  let r4_o1 = lean_extract([llbc_input_new("sdep", r4_dep.pkg, r4_dep.tc, false), llbc_input_new("sc1", r4_c1.pkg, r4_c1.tc, true)], r4_d1)
+  assert_true(r4_d1.length() == 0, check_result_to_json(r4_d1))
+  let r4_f1 = lt_get(lt_files(r4_o1), "Sc1/Funs.lean")
+  lt_has(r4_f1, "_root_.Pion.panic")
+  lt_has(r4_f1, "if _root_.Bool.false then")
+}

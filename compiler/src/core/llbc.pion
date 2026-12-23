@@ -3399,6 +3399,53 @@ fn lb_call(b : LB, e : Expr) -> LExpr {
           }
           return l_unit()
         }
+        if n == "assert" && !lb_has_user_callee(b, n, target, is_nonlocal_call) && !b.tc.variant_to_enum.contains(n) {
+          if raw_args.length() != 1 && raw_args.length() != 2 {
+            lb_err(b, sp, "unsupported assert arity", "assert")
+            return l_unit()
+          }
+          let c = lb_expr(b, raw_args[0])
+          let cond_sp = expr_span(raw_args[0])
+          let cond_never = match tc_expr_ty_get(b.tc, cond_sp) {
+            Some(TNever) => true
+            _ => false
+          }
+          let cond_is_call = match raw_args[0] {
+            ECall(_, _, _) | EMethodCall(_, _, _, _) => true
+            _ => false
+          }
+          let cur_after_cond = lb_cur(b)
+          let last_never = cur_after_cond.length() > 0 && (match cur_after_cond[cur_after_cond.length() - 1] {
+            LSCall(_, TNever, _, _, _, _, _) => true
+            _ => false
+          })
+          if lb_diverged(b) || last_never || cond_never || (cond_is_call && tc_is_never_call(b.tc, cond_sp)) {
+            return l_unit()
+          }
+          lb_open(b)
+          if raw_args.length() == 1 {
+            lb_emit(b, LSPanic("assertion failed", sp))
+          } else {
+            match raw_args[1] {
+              EString(s, _) => lb_emit(b, LSPanic(s, sp))
+              me =>
+                if pir {
+                  let mv = lb_expr(b, me)
+                  if !lb_diverged(b) {
+                    lb_emit(b, LSCall("", TNever, CBuiltin("Pion.Panic"), [AVal(mv)], [], false, sp))
+                  }
+                } else {
+                  let _ = lb_expr(b, me)
+                  if !lb_diverged(b) {
+                    lb_emit(b, LSPanic("panic", sp))
+                  }
+                }
+            }
+          }
+          let else_blk = lb_close(b, None)
+          lb_emit(b, LSIf(c, LBlock::{ stmts: [], tail: None }, else_blk, "", TUnit))
+          return l_unit()
+        }
         if (n == "panic" || n == "abort") && !pir_user_callee {
           if pir {
             if raw_args.length() == 0 {

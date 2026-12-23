@@ -133,8 +133,9 @@ This spec is the **single source of truth** shared by `runtime/`, `vendor/qbe/`,
      `pionc fetch [dir]` resolves git dependencies and writes `pion.lock`;
      `pionc add [--dev]` / `pionc update` edit `pion.toml` (`[dependencies]` / test-only `[dev-dependencies]`) and re-resolve from paths, git URLs or a git-index registry, and `pionc search` queries a registry's package catalog (§6).
    - `pionc doc [-p <pkg>]... [--filter <substr>] [--target <t>] [--json] <path>` — the public API (every `pub use` with resolved target signature, `pub` struct/enum/trait/extern fn/fn/const, `impl`, and first-line `///` doc comments) of a file, directory or whole `pion.toml` workspace in one call (§5.4).
-   - Contracts: `debug_assert(cond, msg)` — active in dev builds and default `pionc test`, stripped to 0 bytes in `--release` (`build --release`, `run --release`, `test --release`);
-     it is an expression of type `Unit` and may stand in expression position (e.g. a `match` arm body).
+   - Contracts: `assert(cond)` / `assert(cond, msg)` (non-keyword, user-shadowable;
+     active in both dev and `--release` builds, `msg` evaluated lazily only on failure) and `debug_assert(cond, msg)` (active in dev builds and default `pionc test`, stripped to 0 bytes in `--release` (`build --release`, `run --release`, `test --release`));
+     both are expressions of type `Unit` and may stand in expression position (e.g. a `match` arm body).
 6. **Sub-150ms Incremental Compile, Tiny Binaries, Zero `target/`**:
    - Package-level separate compilation via `.pionsig` compact interface files: editing a function body without changing its `pub` signature yields 100% cache hit on downstream packages.
    - **Global Content-Addressed Cache** (`$PION_CACHE_DIR`, default `~/.cache/pion/cas`), LRU-evicted (`$PION_CACHE_MAX_MB`,
@@ -293,7 +294,7 @@ This spec is the **single source of truth** shared by `runtime/`, `vendor/qbe/`,
           explicitly aligning C99 Annex F `pow`/`powf` edge cases (`pow(1, NaN) == 1.0`, `pow(-1, ±Inf) == 1.0`,
           `pow(x, ±0) == 1.0` for both `Double` and `Float`) and C99 `round`/`roundf` tie-away-from-zero semantics (including `0.49999999999999994 -> 0.0`). `Double::to_string()` formats any NaN (positive or negative) canonically as `"nan"` on both Native (`pion_rt.c`) and Wasm32;
           `formatG` / `fmtG` decodes IEEE-754 64-bit bits directly with exact `BigInt` decimal expansion, strict round-half-to-even, and post-rounding `%g` scientific-notation threshold switching (`e10 < -4 || e10 >= prec`), matching Native C locale `snprintf("%.*g", 15..17)` byte-for-byte.
-      - **Artifact Panic/Assert Source Path Sanitization**: frontend diagnostics and fix-it `edits` (`pionc check --json`) always preserve original real file paths (`sp.file`). At codegen time (`qbe.pion`, covering both Native and Wasm32), embedded source-file string constants for `panic`, `abort`, `debug_assert`, `unwrap`, division/shift traps and `guard` are component-normalized (`\` → `/`, `.` and internal `..` folded) to POSIX `"<pkg>/<pkg_rel_path>"` (e.g. `pkg_a/src/lib.pion`;
+      - **Artifact Panic/Assert Source Path Sanitization**: frontend diagnostics and fix-it `edits` (`pionc check --json`) always preserve original real file paths (`sp.file`). At codegen time (`qbe.pion`, covering both Native and Wasm32), embedded source-file string constants for `panic`, `abort`, `assert`, `debug_assert`, `unwrap`, division/shift traps and `guard` are component-normalized (`\` → `/`, `.` and internal `..` folded) to POSIX `"<pkg>/<pkg_rel_path>"` (e.g. `pkg_a/src/lib.pion`;
         strict basename for bare non-package files) so compiled artifacts never embed host absolute directories. Package CAS keys are unchanged.
         The fallback of a statically exhaustive `match` carries no source position: on Native each unit emits one cold file-local `$__pion_rtw2_nx_trap` (in the reserved `__pion_rtw2_` namespace, which no `extern "C"` symbol may use, so no external function can take its name) (`$pion_panic("non-exhaustive match", <package>, 0)`, then an unreached `ret`) and every fallback is `call $__pion_rtw2_nx_trap()` + `hlt`;
         on Wasm32 it is a 1-byte `unreachable`.
@@ -885,7 +886,7 @@ bench "bench name" {
   - `guard cond else { diverge_block }` and `guard expr is Pattern else { diverge_block }` (early exit on mismatch;
     binds pattern variables into the enclosing block for subsequent statements;
     the `else` block is statically verified to diverge on every reachable path via `return`, enclosing-loop `break`/`continue`, `panic`/`abort`, a `-> Never` function/method/closure call, a pure-Pion generic call whose return type is an unconstrained type parameter `T` not appearing in any parameter type (recommended to migrate to `-> Never`), all-branch-diverging `if`/`else` or exhaustive `match`, or `while true` with no reachable outer `break` — otherwise `E_GUARD_ELSE_NOT_DIVERGE`;
-    `return` inside a nested closure, `break`/`continue` outside a loop or inside a nested loop/closure, and `debug_assert(...)` (erased in release builds) do not diverge the `guard`). `Never` is a first-class bottom type (`ty_compat(T, Never)` holds for any `T`, while `ty_compat(Never, T)` holds only for `Never`;
+    `return` inside a nested closure, `break`/`continue` outside a loop or inside a nested loop/closure, `assert(...)` (returns `Unit`), and `debug_assert(...)` (erased in release builds) do not diverge the `guard`). `Never` is a first-class bottom type (`ty_compat(T, Never)` holds for any `T`, while `ty_compat(Never, T)` holds only for `Never`;
     `Option`/`Result`/tuple, mutable containers `Array`/`FixedArray`/`Map`/`Channel`/`Mutex`, and nominal generic `struct`/`enum` types are all invariant in their type arguments, and function types are contravariant in parameter types and covariant in return type;
     a `-> Never` function, method, or closure body must statically diverge).
   - `while cond { ... }` (including `while expr is Pattern { ... }` and `while let Pattern = expr { ... }`)
@@ -1029,7 +1030,16 @@ bench "bench name" {
     - `ImmArray[Weak[T]]` is legal and `!Send`. The handles are allowed in `#no_io` / `#render_thread` code (no IO, no lock) and forbidden in `#verify` (`E_VERIFY_UNSUPPORTED`). `==` is not defined on them;
       `physical_equal` compares cells (two `downgrade()`s of one `Strong` are identical).
   - `Strong` and `Weak` are not reserved: a package that declares a struct or enum of that name, or imports a package under that alias, gets its own.
-- Contracts: `debug_assert(cond, "msg"[,])` (statement or expression position, type `Unit`; optional trailing comma)
+- Contracts: `assert(cond : Bool[, msg : String][,])` (non-keyword, shadowable by user definitions including enum constructors;
+  positional arguments only;
+  statement or expression position, type `Unit`;
+  active in both `--dev` and `--release`;
+  omitted `msg` defaults to `"assertion failed"`;
+  `msg` is evaluated lazily only when `cond` is `false`;
+  optional trailing comma) and `debug_assert(cond, "msg"[,])` (keyword;
+  statement or expression position, type `Unit`;
+  stripped in `--release`;
+  optional trailing comma)
 - Built-in conversions and helpers:
   - Scientific notation `Double` literals (`1e-9`, `1E9`, `1.797e308`, `1.0e+5`) and `\xHH` raw byte escapes in string literals
   - `Int::to_double() -> Double`, `Int::to_float() -> Float`, `Int::to_uint() -> UInt`, `Int::reinterpret_as_uint() -> UInt`, `Int::abs() -> Int`, `Int64::to_double() -> Double`,
@@ -1202,7 +1212,7 @@ bench "bench name" {
     Otherwise it type-checks the whole package first and records the set;
     a hit still type-checks changed units before emitting their objects, and a package with a bodied C export always uses its whole-package source record instead.
     Because a unit that instantiates a generic carries that generic's body in its own object while `sigs_hash` holds no bodies, every unit object key of such a package also combines, under `sigs_hash` and beneath the entry and init-symbol tags, the ordered paths of its generic units with each one's generic-body digest.
-    The digest (`#generic-body v1 <digest>` row, recorded in the package summary) hashes the stub text of that file's generic functions and generic or generic-method `impl`s, bodies included, with the lines code generation writes from them (`panic`/`abort`/`debug_assert`, default arguments, `#verify` arithmetic checks, generic function and method declarations and the closures inside them) and without the file path.
+    The digest (`#generic-body v1 <digest>` row, recorded in the package summary) hashes the stub text of that file's generic functions and generic or generic-method `impl`s, bodies included, with the lines code generation writes from them (`panic`/`abort`/`assert`/`debug_assert`, default arguments, `#verify` arithmetic checks, generic function and method declarations and the closures inside them) and without the file path.
     Editing a generic body or moving such a line re-emits the package's units;
     editing non-generic code, even in a file that declares generics, re-emits only that unit;
     a package without generic bodies keeps its keys unchanged.
@@ -1362,7 +1372,7 @@ Types are classified as **Forbidden** (`World`, `Ptr`, `Scope`, `Channel`, `Mute
   `lnot` and `rotate_left(n : Int)` / `rotate_right(n : Int)` on `Int`/`Int64`/`UInt`/`UInt64` are total pure helpers (`Pion.I32/I64/U32/U64.{lnot,rotate_left,rotate_right}`, rotating by `n` modulo bit-width via Lean's `BitVec.rotateLeft`/`BitVec.rotateRight`, matching QBE `ror` and Wasm32 `i32.rotr`/`i64.rotr` without trap checks);
   `UInt64::mul_hi(other : UInt64) -> UInt64` is the total pure helper `Pion.U64.mul_hi` (`BitVec.ofNat 64 ((a.bv.toNat * b.bv.toNat) / (2 ^ 64))`, matching QBE `umulh` and Wasm32 32×32 lowering);
   comparisons are `Bool` (`Prop` in `if` conditions);
-  `debug_assert(c, …)` is `Pion.debugAssert c`, unreachable code `Pion.panic`.
+  `assert(c[, msg])` lowers to `if c then ... else Pion.panic` (evaluating `msg` only when `c` is `false`, shadowed by user `assert`), `debug_assert(c, …)` is `Pion.debugAssert c`, unreachable code `Pion.panic`.
 - **Control flow.** Each loop becomes `f_loopN.body` (`Result (ControlFlow σ σ)` over the loop-carried variables σ, or `ControlFlow σ (Sum R σ)` when it may `return`) and `f_loopN := loop (fun σ => f_loopN.body …) σ` (`Aeneas.Std.loop`);
   other free variables are parameters.
   An `if` / `match` whose other branches diverge, or that contains `break` / `continue`, takes the rest of the block into its branches;
@@ -2553,7 +2563,7 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
 - `<path>` may be a file, a package directory (its `src/` included) or a `pion.toml` workspace root: `defs`/`sig`/`callers`/`analyze` then cover every package in one call.
 
 ### 5.3 `pionc test [--release|--dev] [--profile[=alloc,rc|alloc|rc|all]] [--json] [--timings] [--target <t>] [--workspace] [--package <name>|-p <name>]... [--exclude <name>]... [--deps|--no-deps|--only-pkg] [--filter <substr>]... [--allow-empty] [--jobs <n>] [--run-jobs <n>] [--isolate] [--events <path>] [--no-run [-o <out>]] [--write-reach <out>] [--affected-from <base> [--explain] [--allow-unverified-baseline]] [path1 ...]`
-- Runs all `test "name" { ... }` blocks (active `debug_assert` by default / `--dev`). Passing `--release` (mutually exclusive with `--dev`) compiles both dependency packages and test binaries in release mode — stripping `debug_assert` to 0 bytes (while keeping `panic`,
+- Runs all `test "name" { ... }` blocks (active `debug_assert` by default / `--dev`). Passing `--release` (mutually exclusive with `--dev`) compiles both dependency packages and test binaries in release mode — stripping `debug_assert` to 0 bytes (while keeping `assert`, `panic`,
   `abort`, and explicit test assertions active), applying release QBE IL optimizations and native RC fast-path inlining (`inline_pion_native_rc_ssa_opts`),
   and passing `-Os` (`/O1` for `cl.exe` / `clang-cl`) to `[link] c_sources` unless `cc_flags` already specifies `-O*`/`/O*`. Release dependency `.o` and `cstub_*.o` artifacts use the exact same CAS keys as default native executable `pionc build --release` (same target,
   without custom `--sysroot` or PIC/cdylib flags, so they are zero-copy shared across `build --release` and `test --release`), while `testmeta` (`testsrc_v6`), `testobj_v4`, `testbin`,
@@ -2940,7 +2950,7 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
     Pure expressions: literals, locals, field reads, operators on built-in types (except `/` and `%`, which may be kept to trap), struct / tuple / array / variant literals and `T::{ ..base, f: v }`, closure literals, string interpolation, the read-only methods of the receiver's own built-in method table (`length`, `copy`, `get`, `contains`, `to_string`, `is_some`, `unwrap_or`, ... — never a mutating one such as `push`, `pop`, `set`, `remove`, nor `blit_to` / `take_*` / `copy_from_*`), and calls of pure functions and methods.
     Indexing (`xs[i]`) and the trapping built-ins `code_unit_at` / `slice` / `subview` / `unsafe_to_char` are kept as bounds checks;
     a dropped `f()?`, or an expression containing an assignment, `return`, `break` or `continue`, is never dead.
-    A function is pure (`P`) when it has no `mut` or `World` parameter, is not `extern`, calls no `panic` / `abort` / `debug_assert`, no function value (any name bound in the body) and no `scope` / `spawn`, writes no global and no object it did not create, and every callee is pure.
+    A function is pure (`P`) when it has no `mut` or `World` parameter, is not `extern`, calls no `panic` / `abort` / `assert` / `debug_assert`, no function value (any name bound in the body) and no `scope` / `spawn`, writes no global and no object it did not create, and every callee is pure.
     Writes (`x = v`) are allowed only to a `let` / loop variable in scope at the write;
     field / index writes and mutating built-in methods only on a local declared once in the body, in scope at the write, whose every binding holds a fresh object (a literal, `[]`, `Map([])`, `StringBuilder()`, `xs.copy()`, or the result of a function whose every return value — tail, nested `return`s included — is fresh, `R`).
     User functions shadow the built-in `min` / `max` / `panic` names;
@@ -3701,7 +3711,7 @@ A self-contained, offline quick reference for agents writing Pion, compiled into
   and so does a stub that does not type-check as dependents load it (the package's own imports, `.pionstub` path), which without it every dependent would silently drop for the package's source;
   `PION_STRICT_STUB=1` checks freshly emitted stubs without altering normal CAS keys, so gate runs should use a fresh `PION_CACHE_DIR`.
   Position directives: a `.pionstub` carries a `/*@loc <line> ["<file>"]*/` directive in front of the nodes whose source position non-`--profile` code generation can write:
-  `panic` / `abort` / `debug_assert` calls and `debug_assert` statements, and the binary and compound-assignment `/ % << >>` that `#verify` checks (in `#verify` / `#verify_opaque` bodies, and in every default-argument and `#json(default = ...)` expression, which expand into their callers), skipping width-independent safe integer literal right-hand sides (`1 <= d < 128` for `/ %`, `0 <= d < 8` for `<< >>`).
+  `panic` / `abort` / `assert` / `debug_assert` calls and `debug_assert` statements, and the binary and compound-assignment `/ % << >>` that `#verify` checks (in `#verify` / `#verify_opaque` bodies, and in every default-argument and `#json(default = ...)` expression, which expand into their callers), skipping width-independent safe integer literal right-hand sides (`1 <= d < 128` for `/ %`, `0 <= d < 8` for `<< >>`).
   Of the positions an importer takes from an upstream's `.pionstub` into non-`--profile` code, code generation is the only reader, through one function (`qbe_resolve_loc`): a node of an upstream stub maps through its directive (a `#derive`-synthesized span through its origin column), and a stub node without one is the compiler error `E_INTERNAL_STUB_LOC`, never its stub line (a lowering-synthesized node without a source span, such as a dead `panic("unreachable")` branch, reads none);
   a node of an upstream read from its sources (cold builds, `--profile`) is named after its most specific owning package root, matching its directive.
   So an edit that moves no marked node of a carried body (a comment or a line above a generic function that reports no position, below every reported position, or in a non-generic body) keeps the stub, and with it every importer's key.
