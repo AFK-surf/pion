@@ -142,6 +142,24 @@ class Protection(unittest.TestCase):
         self.assertEqual(set(candidates), {7, 8, 9, 18, 19, 20})
         self.assertTrue({1, 10, 11, 21, 22, 23, 24, 25} <= keep.keys())
 
+    def test_qbe_darwin_arm64_generations(self):
+        for i in range(8, 12):
+            self.rows[i] = entry(i, p.QBE + f"{i:064x}-" + "1" * 16,
+                                 created_at=f"2026-12-{i:02d}T00:00:00Z")
+        # Same latest generation with an older cc-ver suffix: newest kept, older eligible when aged.
+        self.rows[12] = entry(12, p.QBE + f"{11:064x}-" + "2" * 16, created_at="2026-12-10T00:00:00Z")
+        self.rows[13] = entry(13, p.QBE + f"{8:064x}-" + "3" * 16, last_accessed_at=NEW)
+        self.rows[14] = entry(14, p.QBE + f"{8:064x}-" + "4" * 16, ref="refs/pull/1/merge")
+        self.rows[15] = entry(15, p.QBE + "e" * 63 + "-" + "1" * 16)
+        self.rows[16] = entry(16, "qbe-darwin-arm64-v2-" + "e" * 64 + "-" + "1" * 16)
+        candidates, keep = p.plan(self.rows, self.keys, CUTOFF)
+        self.assertEqual(set(candidates), {7, 8, 9, 12})
+        self.assertTrue({10, 11, 13, 14, 15, 16} <= keep.keys())
+        self.assertEqual(keep[13], "recent")
+        self.assertEqual(keep[14], "other ref")
+        self.assertEqual(keep[15], "outside allowlist")
+        self.assertEqual(keep[16], "outside allowlist")
+
     def test_concurrent_change(self):
         for read in (2, 3):
             for change in (dict(last_accessed_at=NEW), dict(ref="refs/heads/other"),
