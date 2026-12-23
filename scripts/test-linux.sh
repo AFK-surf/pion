@@ -910,7 +910,7 @@ if [ "$MODE" = "e2e" ]; then
 fi
 cat >> "$E2E_CMDS" <<'E2E'
 # fsum/hstat/osha: package signature summary CAS (fsum:<key>, .sigh per unit), stat-fingerprint source hash cache and object hash sidecars (cold -> MISS -> HIT, body edit HIT, signature edit MISS, truncated / tampered summaries, same-size same-mtime rewrite, stale sidecars; every incremental binary == cold).
-PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/fsum_stat_cache/run_e2e.sh" "$PIONC"  # shard 1
+PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/fsum_stat_cache/run_e2e.sh" "$PIONC"  # shard 0
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p71a_staticlib_android/run_e2e.sh" "$PIONC"  # shard 0
 PION_SHARD=3/4 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p144_unit_chunk_action_cache/run_e2e.sh" "$PIONC"  # shard 0
 PATH="$ORIG_PATH" PION_SETUP_TEST_ONLY="$PION_SETUP_E2E_ONLY" PION_SETUP_TEST_SKIP="$PION_SETUP_E2E_SKIP" PION_TEST_REAL_PIONC="$PIONC" sh "$ROOT_DIR/scripts/test-setup-pion-ci.sh"  # shard 1
@@ -923,7 +923,7 @@ PION_SHARD=0/4 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p144_unit_chunk_action_
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/test_norun_and_dep_cache/run_e2e.sh" "$PIONC"  # shard 1
 # std/tls Android backend (csrc/tls_android.c) against a host JDK; its only host E2E (a JDK is required here). It builds C with the host cc, which runs `as`: ORIG_PATH.
 PION_REQUIRE_ANDROID_JVM_E2E=1 PATH="$ORIG_PATH" sh "$ROOT_DIR/std/tls/e2e/run_android_jvm_e2e.sh"  # shard 0
-PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/cas_pin_and_cstub_deps/run_e2e.sh" "$PIONC"  # shard 1
+PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/cas_pin_and_cstub_deps/run_e2e.sh" "$PIONC"  # shard 0
 # pionc diag deps (ELF/Mach-O/PE dependency gates) + PE native-size.
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/diag_deps/run_e2e.sh" "$PIONC"  # shard 1
 sh "$ROOT_DIR/scripts/test-linux.sh" --group std_tests  # shard 0
@@ -932,7 +932,7 @@ PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/wasm_test_batch/run_e2e.sh" "$PIONC"  
 # QBE `bswap` (amd64 bswap / arm64 rev / rv64 SWAR; text, --obj encodings, constant folding, live source, r8-r15) and one-branch `read_*` bounds checks (every read_*_be of Bytes / BytesView / ImmBytes: native dev + --release + Wasm32 = reference; out-of-range offsets panic exactly).
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/qbe_bswap_bytes/run_e2e.sh" "$PIONC"  # shard 0
 # pionc add / update against an offline git-index registry.
-PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/pkg_cli/run_e2e.sh" "$PIONC"  # shard 1
+PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/pkg_cli/run_e2e.sh" "$PIONC"  # shard 0
 # W2-2: external git/registry native code ([link*] / extern "C") denied by default unless allowed in root [native] allow_deps.
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/external_native_gate/run_e2e.sh" "$PIONC"  # shard 0
 PION_SHARD=2/5 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p91_test_runner_cli/run_e2e.sh" "$PIONC"  # shard 1
