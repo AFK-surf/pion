@@ -103,6 +103,17 @@ fn local_box(w~ : Double = 10.0, h~ : Double = 20.0, bg? : Int64, label? : Strin
   "\{w.to_int()}x\{h.to_int()}:\{b}:\{l}"
 }
 
+fn make_cycle() -> DomNode {
+  let n1 = DomNode::{ id: 101, parent: None, children: [] }
+  let n2 = DomNode::{ id: 202, parent: Some(n1), children: [] }
+  let n3 = DomNode::{ id: 303, parent: Some(n2), children: [] }
+  n1.children.push(n2)
+  n2.children.push(n3)
+  n3.children.push(n1)
+  n1.parent = Some(n3)
+  n1
+}
+
 fn main(world : World) -> Unit {
   // 1. Bug #5: Farview 7-line cyclic DOM graph pushed to module-level `let`
   let a = DomNode::{ id: 1, parent: None, children: [] }
@@ -111,17 +122,10 @@ fn main(world : World) -> Unit {
   GLOBAL_DOM.push(a)
   debug_assert(GLOBAL_DOM.length() == 1 && GLOBAL_DOM[0].children[0].id == 2, "bug5 farview repro")
 
-  // 2. Bug #5: 3-node deep cycle a -> b -> c -> a frozen via GLOBAL_DOM & Mutex, read across 4 threads
-  let n1 = DomNode::{ id: 101, parent: None, children: [] }
-  let n2 = DomNode::{ id: 202, parent: Some(n1), children: [] }
-  let n3 = DomNode::{ id: 303, parent: Some(n2), children: [] }
-  n1.children.push(n2)
-  n2.children.push(n3)
-  n3.children.push(n1)
-  n1.parent = Some(n3)
-  GLOBAL_DOM.push(n1)
+  // 2. Build independent cycles for the local global and for the shared mutex.
+  GLOBAL_DOM.push(make_cycle())
   debug_assert(GLOBAL_DOM[1].children[0].children[0].id == 303, "bug5 GLOBAL_DOM 3-node cycle")
-  let mx : Mutex[DomNode] = Mutex::new(n1)
+  let mx : Mutex[DomNode] = Mutex::new(make_cycle())
   mx.with_lock(fn(locked_root : DomNode) -> Unit {
     debug_assert(locked_root.children[0].children[0].id == 303, "bug5 Mutex 3-node cycle")
   })
@@ -143,13 +147,12 @@ fn main(world : World) -> Unit {
   debug_assert(acc.load() == 4 * (303 + 101), "bug5 3-node cycle MT concurrent read")
 
   // 3. Bug #5: Map[String, DomNode] cyclic freeze via Mutex
-  let m : Map[String, DomNode] = Map::new()
-  let m1 = DomNode::{ id: 11, parent: None, children: [] }
-  let m2 = DomNode::{ id: 22, parent: Some(m1), children: [] }
-  m1.children.push(m2)
-  m.set("root", m1)
-  let mmx : Mutex[Map[String, DomNode]] = Mutex::new(m)
+  let mmx : Mutex[Map[String, DomNode]] = Mutex::new(Map::new())
   mmx.with_lock(fn(mv : Map[String, DomNode]) -> Unit {
+    let m1 = DomNode::{ id: 11, parent: None, children: [] }
+    let m2 = DomNode::{ id: 22, parent: Some(m1), children: [] }
+    m1.children.push(m2)
+    mv.set("root", m1)
     let got_root = mv.get("root")
     debug_assert(got_root.is_some(), "bug5 map freeze")
   })

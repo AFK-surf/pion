@@ -283,7 +283,7 @@ fn main(world : World) -> Unit {
   // Mutex[Map[Int, String]] cross-thread safety
   let shared_m : Map[Int, String] = Map::new()
   shared_m.set(0, "init")
-  let mx : Mutex[Map[Int, String]] = Mutex::new(shared_m)
+  let mx : Mutex[Map[Int, String]] = Mutex::new(move shared_m)
   scope(world, fn(s) -> Unit {
     spawn(s, fn() -> Unit {
       mx.with_lock(fn(locked : Map[Int, String]) -> Unit {

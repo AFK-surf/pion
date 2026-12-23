@@ -266,6 +266,13 @@ A thread boundary such as `spawn` or `#any_thread` cannot share mutable `!Send` 
 
 Mutex: a bare `m.lock()` on a `Mutex[T]` whose `T` is `!Send` (a mutable reference would escape past `unlock()`), or a `with_lock` callback returning a `!Send` value that could alias the guarded payload. Access the payload through `m.with_lock(fn(v) { ... })` / `m.update(fn(v) { ... })`.
 
+- For a computed `spawn` target, pass a named function or a closure whose captures the compiler can check.
+- For `Mutex::new`, `set` or `unlock(v)`, construct the payload at the call site or use `move` on a uniquely owned local.
+  Create an independent payload when the original thread still needs a mutable copy.
+- For direct stores out of a lock callback, store a `Send` field, scalar or immutable snapshot with `Send` elements.
+- For a generic channel sender or mutex writer, perform the transfer where the payload type is known to be `Send` or use a payload that is independently proven to be uniquely owned.
+- For a value derived from a mutable `#thread_local` binding, compute `Send` data before the transfer or read the binding on the receiving thread.
+
 `pionc check --fix` can migrate a nonempty same-block pair on a stable path, with the `let v = m.lock()` and `m.unlock(...)` statements each on its own line.
 It keeps the body and trailing comments, uses `update` for `unlock(value)`, and can return one simple `Send` binding through `with_lock` for `unlock()`.
 Use `--include-tests` for test files. Nested pairs are eligible inside out.

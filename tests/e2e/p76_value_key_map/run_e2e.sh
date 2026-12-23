@@ -270,9 +270,8 @@ fn test_struct_pod_keys() -> Unit {
 }
 
 fn test_mutex_mt(world : World) -> Unit {
-  let init : Map[Tri, String] = Map([])
-  init.set(Tri::{ w0: 0, w1: 0, w2: 0 }, "seed")
-  let mtx = Mutex::new(init)
+  let mtx : Mutex[Map[Tri, String]] = Mutex::new(Map([]))
+  mtx.with_lock(fn(m) { m.set(Tri::{ w0: 0, w1: 0, w2: 0 }, "seed") })
   scope(world, fn(s : Scope) -> Unit {
     let mut t = 0
     while t < 4 {
@@ -298,7 +297,7 @@ fn test_mutex_mt(world : World) -> Unit {
   // Also test Mutex[Map[Int, String]] scalar-key vmap MT stress
   let init_i : Map[Int, String] = Map::with_capacity(64)
   init_i.set(0, "seed_i")
-  let mtx_i = Mutex::new(init_i)
+  let mtx_i = Mutex::new(move init_i)
   scope(world, fn(s : Scope) -> Unit {
     let mut t = 0
     while t < 4 {

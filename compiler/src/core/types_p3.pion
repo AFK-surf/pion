@@ -3836,7 +3836,10 @@ fn make_default_arg_env(
     mut_params: Map([]),
     moved_shadow_stack: [Map([])],
     moved_shadow_pool: [],
-    track_unique: false,
+    track_unique: up_to < params.length() && (match params[up_to].default_expr {
+      Some(e) => expr_has_move(e)
+      None => false
+    }),
     last_expr_fresh: true,
     last_expr_send_clo: false,
     last_expr_pure_send_clo: false,
@@ -3846,6 +3849,11 @@ fn make_default_arg_env(
     uniq_repeat_depth: 0,
     uniq_last_recv_ty: TError,
     next_clo_once: false,
+    next_mutex_callback: false,
+    mutex_borrows: None,
+    mutex_borrow_exprs: None,
+    next_mutex_update: false,
+    mutex_update_returns: None,
   }
 }
 
@@ -6626,6 +6634,11 @@ fn stmts_has_move(ss : Array[Stmt]) -> Bool {
 }
 
 ///|
+fn uniq_may_store_mutex(name : String, argc : Int) -> Bool {
+  argc == 1 && (name == "set" || name == "unlock" || name == "update")
+}
+
+///|
 fn expr_has_move(e : Expr) -> Bool {
   match e {
     EInt(_, _)
@@ -6651,8 +6664,9 @@ fn expr_has_move(e : Expr) -> Bool {
     | EMutArg(x, _) => expr_has_move(x)
     EBinary(_, l, r, _) | EIndex(l, r, _) | EScope(l, r, _) | ESpawn(l, r, _) =>
       expr_has_move(l) || expr_has_move(r)
-    ECall(c, args, _) => expr_has_move(c) || exprs_has_move(args)
-    EMethodCall(r, _, args, _) => expr_has_move(r) || exprs_has_move(args)
+    ECall(c, args, _) => (c is EPath("Mutex", "new", _)) || expr_has_move(c) || exprs_has_move(args)
+    EMethodCall(r, name, args, _) =>
+      uniq_may_store_mutex(name, args.length()) || expr_has_move(r) || exprs_has_move(args)
     EDotVariant(_, es, _) | EArrayLit(es, _) | ETuple(es, _) | EInterp(es, _) =>
       exprs_has_move(es)
     EStructLit(_, spread, fields, _) => {
@@ -8807,6 +8821,17 @@ fn closure_store_cache_entry(
 }
 
 ///|
+/// Limits uniqueness bookkeeping before stringifying expanding recursive types.
+/// The ordinary Send check still uses its separate finite abstraction.
+fn uniq_pure_nominal_key(t : Ty, args : Array[Ty]) -> Option[String] {
+  if args.length() > 0 && ty_ast_size_capped(t, 256) >= 256 {
+    None
+  } else {
+    Some(ty_to_string(t))
+  }
+}
+
+///|
 fn ty_is_pure_immut_send(tc : TypeChecker, t : Ty, visiting : Array[String]) -> Bool {
   if visiting.length() > 32 {
     return false
@@ -8827,7 +8852,10 @@ fn ty_is_pure_immut_send(tc : TypeChecker, t : Ty, visiting : Array[String]) -> 
       true
     }
     TStruct(name, args) => {
-      let key = ty_to_string(t)
+      let key = match uniq_pure_nominal_key(t, args) {
+        Some(k) => k
+        None => return false
+      }
       if str_arr_contains(visiting, key) {
         return true
       }
@@ -8852,7 +8880,10 @@ fn ty_is_pure_immut_send(tc : TypeChecker, t : Ty, visiting : Array[String]) -> 
       }
     }
     TEnum(name, args) => {
-      let key = ty_to_string(t)
+      let key = match uniq_pure_nominal_key(t, args) {
+        Some(k) => k
+        None => return false
+      }
       if str_arr_contains(visiting, key) {
         return true
       }
@@ -9419,8 +9450,18 @@ fn check_expr(
   expr : Expr,
   expected : Option[Ty],
 ) -> Ty {
-  if env.track_unique || tc.record_types {
-    return check_expr_slow(tc, env, expr, expected)
+  if env.track_unique || tc.record_types || env.mutex_borrow_exprs is Some(_) {
+    let ty = check_expr_slow(tc, env, expr, expected)
+    match env.mutex_borrow_exprs {
+      Some(borrows) => mutex_record_borrow(tc, env, expr, ty, borrows)
+      None => ()
+    }
+    match env.mutex_update_returns {
+      Some((param, depth, returns)) if returns.contains(span_key(expr_span(expr))) =>
+        check_mutex_update_result(tc, env, expr, ty, param, depth)
+      _ => ()
+    }
+    return ty
   }
   if !(expected is Some(TDynTrait(_))) && !tc.record_analyze && !env.in_verify {
     match expr {
@@ -9663,7 +9704,7 @@ fn check_expr_slow(
             b.is_unique = false
           }
           None => {
-            let is_top_fn = tc.fns.contains(name)
+            let is_top_fn = tc_is_named_thread_fn(tc, name)
             env.last_expr_send_clo = is_top_fn
             env.last_expr_pure_send_clo = is_top_fn
           }
@@ -9808,8 +9849,10 @@ fn check_expr_slow(
         env.last_expr_fresh = ty_is_pure_immut_send(tc, ty, [])
       }
       EBlock(_, _) | EIf(_, _, _, _) | EMatch(_, _, _) => ()
-      EPath(_, _, _) => {
-        env.last_expr_pure_send_clo = match ty { TFn(_, _) => true; _ => false }
+      EPath(q, m, _) => {
+        let named = (ty is TFn(_, _)) && expr_is_named_thread_fn(tc, q, m)
+        env.last_expr_send_clo = named
+        env.last_expr_pure_send_clo = named
         env.last_expr_fresh = ty_is_pure_immut_send(tc, ty, [])
       }
       EInt(_, _) | EInt64(_, _) | EUInt(_, _) | EUInt64(_, _) | EDouble(_, _) | EFloat(_, _)
