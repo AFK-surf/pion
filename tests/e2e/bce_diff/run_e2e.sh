@@ -191,6 +191,57 @@ fn neg_shadow_container(a : FixedArray[Int], b : FixedArray[Int]) -> Int {
   acc
 }
 
+fn neg_p01_up_wrap(a : FixedArray[Int], i0 : Int) -> Int {
+  if i0 < 0 { return 0 }
+  if a.length() > 2147483643 { return 0 }
+  let mut i = i0
+  let mut acc = 0
+  while i + 4 < a.length() { acc = acc + a[i]; i = i + 1 }
+  acc
+}
+
+fn neg_p01_down_wrap(a : FixedArray[Int], i0 : Int) -> Int {
+  if i0 > 100 { return 0 }
+  if a.length() <= 100 { return 0 }
+  let mut i = i0
+  let mut acc = 0
+  while i - 4 >= 0 { acc = acc + a[i]; i = i - 1 }
+  acc
+}
+
+fn bump_int(x : Int) -> Int { x + 1 }
+
+fn neg_p02_reassign(a : FixedArray[Int], n0 : Int) -> Int {
+  let mut n = bump_int(n0)
+  if n > a.length() { return 0 }
+  n = n + 1
+  if n < 0 { return 0 }
+  let mut i = 0
+  let mut acc = 0
+  while i < n { acc = acc + a[i]; i = i + 1 }
+  acc
+}
+
+fn p01_up_guarded(a : FixedArray[Int], i0 : Int) -> Int {
+  if i0 < 0 { return 0 }
+  if i0 > 2147483643 { return 0 }
+  if a.length() > 2147483643 { return 0 }
+  let mut i = i0
+  let mut acc = 0
+  while i + 4 < a.length() { acc = acc + a[i]; i = i + 1 }
+  acc
+}
+
+fn p01_down_guarded(a : FixedArray[Int], i0 : Int) -> Int {
+  if i0 < -2147483644 { return 0 }
+  if i0 > 100 { return 0 }
+  if a.length() <= 100 { return 0 }
+  let mut i = i0
+  let mut acc = 0
+  while i - 4 >= 0 { acc = acc + a[i]; i = i - 1 }
+  acc
+}
+
 pub fn main(world : World) -> Int {
   let args = args_get(world)
   let mode = if args.length() > 1 { args[1] } else { "ok" }
@@ -215,6 +266,8 @@ pub fn main(world : World) -> Int {
       slice_or_guard(a, -1, 4).to_string() + "," +
       down_to_k(a, 5).to_string() + "," +
       lit_bound_guard(a).to_string() + "," +
+      p01_up_guarded(a, 1).to_string() + "," +
+      p01_down_guarded(FixedArray::make(101, 1), 6).to_string() + "," +
       neg_read_u32_unguarded(b).to_string()
     io_println(world, out)
   } else if mode == "neg_read_u32_off1" {
@@ -250,6 +303,15 @@ pub fn main(world : World) -> Int {
     let a : FixedArray[Int] = [1, 2, 3]
     let b : FixedArray[Int] = [4, 5, 6]
     io_println(world, neg_shadow_container(a, b).to_string())
+  } else if mode == "neg_p01_up_wrap" {
+    let a : FixedArray[Int] = [1, 2, 3, 4]
+    io_println(world, neg_p01_up_wrap(a, 2147483645).to_string())
+  } else if mode == "neg_p01_down_wrap" {
+    let a : FixedArray[Int] = FixedArray::make(101, 1)
+    io_println(world, neg_p01_down_wrap(a, -2147483646).to_string())
+  } else if mode == "neg_p02_reassign" {
+    let a : FixedArray[Int] = [1, 2, 3]
+    io_println(world, neg_p02_reassign(a, a.length() - 1).to_string())
   } else {
     panic("unknown mode: " + mode)
   }
@@ -277,10 +339,10 @@ check_nat_oob() {
   echo "   - native $case_name: rc=$rc '$err'"
 }
 
-for c in neg_read_u32_off1 neg_window_off1 neg_mut_between neg_unguarded_b neg_down_unguarded_k neg_minus_idx neg_short_circuit_assign neg_boxed_mut_call neg_shadow_bdefs neg_shadow_container; do
+for c in neg_read_u32_off1 neg_window_off1 neg_mut_between neg_unguarded_b neg_down_unguarded_k neg_minus_idx neg_short_circuit_assign neg_boxed_mut_call neg_shadow_bdefs neg_shadow_container neg_p01_up_wrap neg_p01_down_wrap neg_p02_reassign; do
   check_nat_oob "$c"
 done
-echo "2. 10 negative native cases panicked with OOB -> OK"
+echo "2. 13 negative native cases panicked with OOB -> OK"
 
 # --- 3. --release SSA ------------------------------------------------------------
 [ -s "$TMP_DIR/app.ssa" ] || fail "missing --release SSA at $TMP_DIR/app.ssa"
@@ -296,7 +358,7 @@ def body(name):
         sys.exit("FAIL: %d SSA functions named *_fn_%s" % (len(hits), name))
     return hits[0]
 
-pos = ["read_u32_guarded", "read_u32_minus", "read_u64_limit", "window3", "copy_lt_guard", "copy_ne_guard", "slice_or_guard", "down_to_k", "lit_bound_guard"]
+pos = ["read_u32_guarded", "read_u32_minus", "read_u64_limit", "window3", "copy_lt_guard", "copy_ne_guard", "slice_or_guard", "down_to_k", "lit_bound_guard", "p01_up_guarded", "p01_down_guarded"]
 for k in pos:
     b = body(k)
     if "@wh_fast_" not in b or "@wh_slow_" in b or "@wh_vchk_" in b or "$pion_panic_oob" in b:
@@ -306,7 +368,7 @@ ug = body("neg_read_u32_unguarded")
 if "@wh_vchk_" not in ug or "@wh_slow_" not in ug or "$pion_panic_oob" not in ug:
     sys.exit("FAIL: neg_read_u32_unguarded must stay versioned:\n%s" % ug)
 
-neg = ["neg_read_u32_off1", "neg_window_off1", "neg_mut_between", "neg_unguarded_b", "neg_down_unguarded_k", "neg_minus_idx", "neg_short_circuit_assign", "neg_boxed_mut_call", "neg_shadow_bdefs", "neg_shadow_container"]
+neg = ["neg_read_u32_off1", "neg_window_off1", "neg_mut_between", "neg_unguarded_b", "neg_down_unguarded_k", "neg_minus_idx", "neg_short_circuit_assign", "neg_boxed_mut_call", "neg_shadow_bdefs", "neg_shadow_container", "neg_p01_up_wrap", "neg_p01_down_wrap", "neg_p02_reassign"]
 for k in neg:
     b = body(k)
     if "$pion_panic_oob" not in b:
@@ -322,7 +384,7 @@ if command -v node >/dev/null 2>&1; then
   "$PIONC" build --release --target wasm32 -o "$TMP_DIR/app_rel.wasm" "$TMP_DIR/app.pion"
   WOUT="$(node "$WASM_RT" "$TMP_DIR/app_rel.wasm" ok)"
   [ "$WOUT" = "$OUT" ] || fail "wasm32 ok printed '$WOUT', want '$OUT'"
-  for c in neg_read_u32_off1 neg_window_off1 neg_mut_between neg_unguarded_b neg_down_unguarded_k neg_minus_idx neg_short_circuit_assign neg_boxed_mut_call neg_shadow_bdefs neg_shadow_container; do
+  for c in neg_read_u32_off1 neg_window_off1 neg_mut_between neg_unguarded_b neg_down_unguarded_k neg_minus_idx neg_short_circuit_assign neg_boxed_mut_call neg_shadow_bdefs neg_shadow_container neg_p01_up_wrap neg_p01_down_wrap neg_p02_reassign; do
     set +e
     err="$(node "$WASM_RT" "$TMP_DIR/app_rel.wasm" "$c" 2>&1)"
     rc=$?
@@ -332,6 +394,6 @@ if command -v node >/dev/null 2>&1; then
     fi
     echo "   - wasm32 $c: rc=$rc"
   done
-  echo "4. wasm32 --release Node parity & 10 OOB trap cases -> OK"
+  echo "4. wasm32 --release Node parity & 13 OOB trap cases -> OK"
 fi
 echo "=== bce_diff: ALL PASSED ==="
