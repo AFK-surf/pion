@@ -8350,9 +8350,13 @@ fn pir_try_emit_while_bce(pe : PirEmit, wm : PirWhileMatch, outer_stmts : Array[
       sgi = sgi + 1
     }
   }
+  if !static_proven {
+    let bound_var = match rhs_e { LVar(bn, TInt) => bn; _ => "" }
+    static_proven = pir_bce_diff_prove_loop(pe, outer_stmts, outer_idx, iv, is_down, cond_is_eq, cond_k, rhs_adj, const_step, bound_is_lit, bound_lit, bound_var, bound_arr, guards)
+  }
   if (g.target_wasm || has_ecb) && !static_proven { return false }
   if !static_proven && pir_block_any_stmt(wm.wbody, PIR_BLK_BCE_CALL, "") { return false }
-  let do_unroll4 = !is_down && !has_ecb && step_idx == last_idx && const_step == 1L && !cond_is_eq &&
+  let do_unroll4 = !is_down && !has_ecb && !bound_is_lit && step_idx == last_idx && const_step == 1L && !cond_is_eq &&
     cond_k == 0L && rhs_adj == 0L &&
     wm.prefix.length() == 0 && (match extra_cond { None => true; Some(_) => false }) &&
     pir_block_can_unroll4(g, wm.wbody)
@@ -8374,8 +8378,16 @@ fn pir_try_emit_while_bce(pe : PirEmit, wm : PirWhileMatch, outer_stmts : Array[
   let has_extra = has_ecb || (match extra_cond { Some(_) => true; None => false })
 
   // Entry check: exact 32-bit source condition (0 iterations -> skip directly to `@wh_e`).
-  let defer_wasm = match (g.target_wasm && static_proven, pe.hoisted_arr_hdrs.get(static_arr)) {
-    (true, Some(("?24", r))) => { pir_hoist_arr_hdr_pair(pe, static_arr, r, ", 24", []); r }; _ => "" }
+  let defer_wasms : Array[(String, String)] = []
+  if g.target_wasm && static_proven {
+    let dseen : Map[String, Bool] = Map([])
+    let mut d_i = -1
+    while d_i < guards.length() {
+      let da = if d_i < 0 { static_arr } else if guards[d_i].width != 0L { guards[d_i].arr } else { "" }
+      if da.length() > 0 && !dseen.contains(da) { match pe.hoisted_arr_hdrs.get(da) { Some(("?24", r)) => { dseen.set(da, true); pir_hoist_arr_hdr_pair(pe, da, r, ", 24", []); defer_wasms.push((da, r)) }; _ => () } }
+      d_i = d_i + 1
+    }
+  }
   for st in wm.prefix { pir_emit_stmt(pe, st) }
   let mut eff_bnd_l = ""
   if static_proven {
@@ -8668,7 +8680,7 @@ fn pir_try_emit_while_bce(pe : PirEmit, wm : PirWhileMatch, outer_stmts : Array[
   pe.bce_iv = ""
 
   qbe_emit_lbl(g, l_end)
-  if defer_wasm != "" { pe.hoisted_arr_hdrs.set(static_arr, ("?24", defer_wasm)) }
+  for dw in defer_wasms { pe.hoisted_arr_hdrs.set(dw.0, ("?24", dw.1)) }
   true
 }
 

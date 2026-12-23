@@ -1,0 +1,204 @@
+///| Bounded difference-constraint BCE (`dst - src <= weight`) with overflow-checked `Int64` Bellman-Ford and a zero-search witness verifier.
+let PIR_BCE_DIFF_MAX_NODES : Int = 32; let PIR_BCE_DIFF_MAX_EDGES : Int = 128
+let PIR_BCE_I32_MIN : Int64 = -2147483648L; let PIR_BCE_I32_MAX : Int64 = 2147483647L
+let PIR_BCE_I64_MIN : Int64 = -9223372036854775807L - 1L; let PIR_BCE_I64_MAX : Int64 = 9223372036854775807L
+struct PirBceDiffEdge { src : Int; dst : Int; weight : Int64 }
+struct PirBceWitness { lower_edges : Array[Int]; upper_edges : Array[Int]; lower_ok : Bool; upper_ok : Bool }
+struct PirBceDiffGraph { node_ids : Map[String, Int]; mut num_nodes : Int; facts : Array[PirBceDiffEdge]; mut overflow : Bool }
+fn pir_bce_i64_add_checked(a : Int64, b : Int64) -> Option[Int64] { if (b > 0L && a > PIR_BCE_I64_MAX - b) || (b < 0L && a < PIR_BCE_I64_MIN - b) { None } else { Some(a + b) } }
+fn pir_bce_i64_neg_checked(a : Int64) -> Option[Int64] { if a == PIR_BCE_I64_MIN { None } else { Some(0L - a) } }
+fn pir_bce_i64_sub_checked(a : Int64, b : Int64) -> Option[Int64] { match pir_bce_i64_neg_checked(b) { Some(nb) => pir_bce_i64_add_checked(a, nb); None => None } }
+fn pir_bce_upper_lim(offset : Int64, width : Int64) -> Option[Int64] { if offset < 0L || width < 1L { return None }; match pir_bce_i64_add_checked(offset, width) { Some(s) if s <= PIR_BCE_I32_MAX => pir_bce_i64_neg_checked(s); _ => None } }
+fn pir_bce_diff_new() -> PirBceDiffGraph { PirBceDiffGraph::{ node_ids: Map([]), num_nodes: 1, facts: [], overflow: false } }
+fn pir_bce_diff_edge(dg : PirBceDiffGraph, src : Int, dst : Int, weight : Int64) -> Bool {
+  if dg.overflow || src < 0 || dst < 0 || src >= dg.num_nodes || dst >= dg.num_nodes || dg.facts.length() >= PIR_BCE_DIFF_MAX_EDGES { dg.overflow = true; return false }
+  dg.facts.push(PirBceDiffEdge::{ src: src, dst: dst, weight: weight }); true
+}
+fn pir_bce_diff_node(dg : PirBceDiffGraph, key : String) -> Int {
+  if key == "" { return 0 }
+  match dg.node_ids.get(key) { Some(id) => id; None => if dg.overflow || dg.num_nodes >= PIR_BCE_DIFF_MAX_NODES { dg.overflow = true; -1 } else { let id = dg.num_nodes; dg.num_nodes = id + 1; dg.node_ids.set(key, id); id } }
+}
+fn pir_bce_diff_len_node(dg : PirBceDiffGraph, ckey : String) -> Int {
+  let key = "len:" + ckey
+  match dg.node_ids.get(key) { Some(id) => id; None => { let id = pir_bce_diff_node(dg, key); if id > 0 { let _ = pir_bce_diff_edge(dg, id, 0, 0L); let _ = pir_bce_diff_edge(dg, 0, id, PIR_BCE_I32_MAX) }; id } }
+}
+///| Zero-search linear replay verifying `target - origin <= limit` from `facts`.
+fn pir_bce_verify_chain(facts : Array[PirBceDiffEdge], num_nodes : Int, origin : Int, target : Int, limit : Int64, edges : Array[Int]) -> Bool {
+  if num_nodes <= 0 || num_nodes > PIR_BCE_DIFF_MAX_NODES || origin < 0 || origin >= num_nodes || target < 0 || target >= num_nodes || edges.length() == 0 || edges.length() >= num_nodes { return false }
+  let mut cur = origin; let mut sum = 0L; let mut i = 0
+  while i < edges.length() {
+    let idx = edges[i]; if idx < 0 || idx >= facts.length() { return false }
+    let e = facts[idx]; if e.src < 0 || e.src >= num_nodes || e.dst < 0 || e.dst >= num_nodes || e.src != cur { return false }
+    match pir_bce_i64_add_checked(sum, e.weight) { Some(ns) => sum = ns; None => return false }
+    cur = e.dst; i = i + 1
+  }
+  cur == target && sum <= limit
+}
+///| Independent fail-closed verifier for a guard's lower and upper proof witness.
+fn pir_bce_verify_witness(facts : Array[PirBceDiffEdge], num_nodes : Int, iv_node : Int, len_node : Int, offset : Int64, width : Int64, w : PirBceWitness) -> Bool {
+  if !w.lower_ok || !w.upper_ok || iv_node <= 0 || len_node <= 0 || iv_node >= num_nodes || len_node >= num_nodes || iv_node == len_node { return false }
+  match pir_bce_upper_lim(offset, width) { Some(ul) => pir_bce_verify_chain(facts, num_nodes, iv_node, 0, offset, w.lower_edges) && pir_bce_verify_chain(facts, num_nodes, len_node, iv_node, ul, w.upper_edges); None => false }
+}
+///| Bellman-Ford witness search (`target - origin <= limit`) with global negative-cycle check.
+fn pir_bce_diff_shortest(facts : Array[PirBceDiffEdge], num_nodes : Int, origin : Int, target : Int, limit : Int64) -> Option[Array[Int]] {
+  if num_nodes <= 0 || num_nodes > PIR_BCE_DIFF_MAX_NODES || origin < 0 || origin >= num_nodes || target < 0 || target >= num_nodes { return None }
+  let has : Array[Bool] = []; let dist : Array[Int64] = []; let nh : Array[Int64] = []; let pred_e : Array[Int] = []; let mut i = 0
+  while i < num_nodes { has.push(false); dist.push(0L); nh.push(0L); pred_e.push(-1); i = i + 1 }
+  has[origin] = true; let mut iter = 0
+  while iter < num_nodes {
+    let mut changed = false; let mut ei = 0
+    while ei < facts.length() {
+      let e = facts[ei]; if e.src < 0 || e.dst < 0 || e.src >= num_nodes || e.dst >= num_nodes { return None }
+      if has[e.src] { match pir_bce_i64_add_checked(dist[e.src], e.weight) { Some(nd) => if !has[e.dst] || nd < dist[e.dst] { if iter == num_nodes - 1 { return None }; has[e.dst] = true; dist[e.dst] = nd; pred_e[e.dst] = ei; changed = true }; None => return None } }
+      match pir_bce_i64_add_checked(nh[e.src], e.weight) { Some(nd) => if nd < nh[e.dst] { if iter == num_nodes - 1 { return None }; nh[e.dst] = nd; changed = true }; None => return None }
+      ei = ei + 1
+    }
+    if !changed { break }; iter = iter + 1
+  }
+  if !has[target] || dist[target] > limit { return None }
+  let rev : Array[Int] = []; let mut cur = target; let mut steps = 0
+  while cur != origin { let ei = pred_e[cur]; if ei < 0 || steps >= num_nodes { return None }; rev.push(ei); cur = facts[ei].src; steps = steps + 1 }
+  let path : Array[Int] = []; let mut k = rev.length() - 1; while k >= 0 { path.push(rev[k]); k = k - 1 }; Some(path)
+}
+fn pir_bce_diff_prove_guard(dg : PirBceDiffGraph, iv_node : Int, len_node : Int, offset : Int64, width : Int64) -> Option[PirBceWitness] {
+  if dg.overflow || iv_node <= 0 || len_node <= 0 || iv_node == len_node { return None }
+  let ul = match pir_bce_upper_lim(offset, width) { Some(l) => l; None => return None }
+  match (pir_bce_diff_shortest(dg.facts, dg.num_nodes, iv_node, 0, offset), pir_bce_diff_shortest(dg.facts, dg.num_nodes, len_node, iv_node, ul)) {
+    (Some(le), Some(ue)) => { let w = PirBceWitness::{ lower_edges: le, upper_edges: ue, lower_ok: true, upper_ok: true }; if pir_bce_verify_witness(dg.facts, dg.num_nodes, iv_node, len_node, offset, width, w) { Some(w) } else { None } }
+    _ => None
+  }
+}
+///| Checks `iv0`, `bound + eff_rhs`, loop condition, and step cannot wrap in `Int32`.
+fn pir_bce_diff_check_noov(dg : PirBceDiffGraph, is_down : Bool, cond_is_eq : Bool, cond_k : Int64, eff_rhs : Int64, step : Int64, iv0_node : Int, bnd_node : Int) -> Bool {
+  if dg.overflow || step < 1L || step > PIR_BCE_I32_MAX || cond_k < 0L || cond_k > 65536L || eff_rhs < PIR_BCE_I32_MIN || eff_rhs > PIR_BCE_I32_MAX { return false }
+  let chk = fn(orig : Int, tgt : Int, lim : Int64) -> Bool { if orig == tgt { return 0L <= lim }; match pir_bce_diff_shortest(dg.facts, dg.num_nodes, orig, tgt, lim) { Some(p) => pir_bce_verify_chain(dg.facts, dg.num_nodes, orig, tgt, lim, p); None => false } }
+  let s = if cond_is_eq { 0L } else { 1L }
+  if is_down { (cond_k == 0L || chk(iv0_node, 0, 2147483648L - cond_k)) && (eff_rhs <= 0L || chk(0, bnd_node, PIR_BCE_I32_MAX - eff_rhs)) && chk(bnd_node, 0, eff_rhs + s - step + 2147483648L) }
+  else { (cond_k == 0L || chk(0, iv0_node, PIR_BCE_I32_MAX - cond_k)) && (eff_rhs >= 0L || chk(bnd_node, 0, eff_rhs + 2147483648L)) && chk(0, bnd_node, PIR_BCE_I32_MAX - eff_rhs + s - step) }
+}
+fn pir_bce_add_cmp(dg : PirBceDiffGraph, op : String, want_true : Bool, ln : Int, lo : Int64, rn : Int, ro : Int64) -> Unit {
+  if ln < 0 || rn < 0 { return }
+  let eff = if want_true { op } else { match op { "<" => ">="; "<=" => ">"; ">" => "<="; ">=" => "<"; "==" => "!="; "!=" => "=="; _ => "" } }
+  match (pir_bce_i64_sub_checked(ro, lo), pir_bce_i64_sub_checked(lo, ro)) {
+    (Some(rl), Some(lr)) => match eff {
+      "<=" => { let _ = pir_bce_diff_edge(dg, rn, ln, rl) }
+      "<" => match pir_bce_i64_sub_checked(rl, 1L) { Some(w) => { let _ = pir_bce_diff_edge(dg, rn, ln, w) }; None => () }
+      ">=" => { let _ = pir_bce_diff_edge(dg, ln, rn, lr) }
+      ">" => match pir_bce_i64_sub_checked(lr, 1L) { Some(w) => { let _ = pir_bce_diff_edge(dg, ln, rn, w) }; None => () }
+      "==" => { let _ = pir_bce_diff_edge(dg, rn, ln, rl); let _ = pir_bce_diff_edge(dg, ln, rn, lr) }
+      _ => ()
+    }
+    _ => ()
+  }
+}
+///| Extracts dominating straight-line facts from `outer_stmts[..outer_idx)` and proves all non-cap guards with witness verification.
+fn pir_bce_diff_prove_loop(
+  pe : PirEmit, outer_stmts : Array[LStmt], outer_idx : Int, iv : String, is_down : Bool, cond_is_eq : Bool, cond_k : Int64,
+  rhs_adj : Int64, step : Int64, bound_is_lit : Bool, bound_lit : Int64, bound_var : String, bound_arr : String, guards : Array[PirBceGuard],
+) -> Bool {
+  if outer_idx <= 0 || rhs_adj < -65536L || rhs_adj > 65536L { return false }
+  let dg = pir_bce_diff_new(); let env : Map[String, Int] = Map([]); let len_nodes : Map[Int, Bool] = Map([]); let bdefs : Map[String, (Int, Int, LExpr, LBlock, LBlock)] = Map([])
+  let ckey_of = fn(ae : LExpr, am : Bool) -> String {
+    let immut = fn(t : Ty) -> Bool { match t { TString | TFixedArray(_) | TImmArray(_) | TImmBytes | TStrView | TBytesView | TImmBytesView => true; _ => false } }
+    match ae {
+      LVar(c, ty) => if !pe.mut_vars.contains(c) && !pe.mut_param_set.contains(c) && !pe.g.boxed_mut_vars.contains(c) && (am || immut(ty)) { c } else { "" }
+      LField(LVar(v, _), f, TStruct(sn, _), fty) => if pe.mut_vars.contains(v) || pe.mut_param_set.contains(v) || pe.g.boxed_mut_vars.contains(v) || (!am && !immut(fty)) { "" }
+        else { match pir_lookup_struct_layout(pe.g, sn) { Some(si) => { let fi = l_field_index(si, f); if !si.decl.is_val && fi >= 0 && !si.field_muts[fi] { v + "." + f } else { "" } }; None => "" } }
+      _ => ""
+    }
+  }
+  let blk_exit = fn(b : LBlock) -> Bool { b.stmts.length() > 0 && (match b.stmts[b.stmts.length() - 1] { LSReturn(_) | LSBreak | LSContinue | LSPanic(_, _) => true; _ => false }) }
+  let blk_bool = fn(b : LBlock, w : Bool) -> Bool { b.stmts.length() == 0 && (match b.tail { Some(LLit("bool", s, _)) => s == (if w { "true" } else { "false" }); _ => false }) }
+  let arm_pure = fn(st : LStmt) -> Bool {
+    match st {
+      LSLet(_, TInt, e) => !pir_expr_has_user_eq(pe.g, e)
+      LSCall(_, TInt, CBuiltin(bn), cargs, outs, false, _) if outs.length() == 0 && cargs.length() == 1 && pir_is_container_len_builtin(bn) => match cargs[0] { AVal(ae) => !pir_expr_has_user_eq(pe.g, ae); _ => false }
+      _ => false
+    }
+  }
+  let kills_len = fn(st : LStmt) -> Bool {
+    match st {
+      LSLet(_, _, e) | LSAssign(_, e) | LSLetTuple(_, _, e) => pir_expr_has_user_eq(pe.g, e)
+      LSCall(_, _, CBuiltin(bn), cargs, outs, false, _) if outs.length() == 0 && (pir_is_container_len_builtin(bn) || starts_with_str(bn, "Pion.Math.")) => { for ca in cargs { match ca { AMut(_) => return true; AVal(ae) => if pir_expr_has_user_eq(pe.g, ae) { return true } } }; false }
+      _ => true
+    }
+  }
+  let term_of = fn(e : LExpr) -> Option[(Int, Int64)] {
+    match e {
+      LLit("int", raw, _) => { let v = qbe_parse_int64_lit(raw); if v >= PIR_BCE_I32_MIN && v <= PIR_BCE_I32_MAX { Some((0, v)) } else { None } }
+      LUn("-", LLit("int", raw, _), TInt) => { let v = 0L - qbe_parse_int64_lit(raw); if v >= PIR_BCE_I32_MIN && v <= PIR_BCE_I32_MAX { Some((0, v)) } else { None } }
+      LVar(v, TInt) if !pe.g.boxed_mut_vars.contains(v) && !pe.mut_param_set.contains(v) => match env.get(v) { Some(id) => Some((id, 0L)); None => { let id = pir_bce_diff_node(dg, "v:" + v); if id >= 0 { env.set(v, id); Some((id, 0L)) } else { None } } }
+      LBin("-", LVar(v, TInt), kx, TInt) if !pe.g.boxed_mut_vars.contains(v) && !pe.mut_param_set.contains(v) => match (env.get(v), pir_const_i64_of(kx)) { (Some(id), Some(k)) if k >= 0L && k <= 65536L && len_nodes.contains(id) => Some((id, 0L - k)); _ => None }
+      _ => None
+    }
+  }
+  let mut lo = outer_idx; let mut scan = outer_idx - 1; let mut mut_kill = -1; let stop_at = if outer_idx > 16 { outer_idx - 16 } else { 0 }
+  while scan >= stop_at {
+    let st = outer_stmts[scan]
+    match st {
+      LSMatch(_, _, _, _, _) | LSLoop(_) => break
+      LSIf(ic, tb, eb, d, _) => {
+        if !(d.length() == 0 && ((blk_exit(tb) && eb.stmts.length() == 0 && eb.tail is None) || (blk_exit(eb) && tb.stmts.length() == 0 && tb.tail is None))) && !(d.length() > 0 && (blk_bool(tb, true) || blk_bool(eb, false))) { break }
+        let mut arm_ok = true
+        if d.length() > 0 { let arm = if blk_bool(tb, true) { eb } else { tb }; for ast in arm.stmts { if !arm_pure(ast) { arm_ok = false } }; if !arm_ok { break }; if mut_kill < 0 { match arm.tail { Some(te) => if pir_expr_has_user_eq(pe.g, te) { mut_kill = scan }; None => () } } }
+        if mut_kill < 0 && pir_expr_has_user_eq(pe.g, ic) { mut_kill = scan }
+      }
+      _ => if mut_kill < 0 && kills_len(st) { mut_kill = scan }
+    }
+    lo = scan; if scan == 0 { break }; scan = scan - 1
+  }
+  let rec_cond = fn(c : LExpr, want : Bool) -> Unit {
+    let stk : Array[(LExpr, Bool, Int)] = [(c, want, 0)]
+    while stk.length() > 0 {
+      match stk.pop() {
+        Some((cur_c, cw, dp)) if dp <= 8 => match cur_c {
+          LUn("!", inner, _) => stk.push((inner, !cw, dp + 1))
+          LBin(op, l, r, _) if op == "<" || op == "<=" || op == ">" || op == ">=" || op == "==" || op == "!=" => match (term_of(l), term_of(r)) { (Some((ln, lov)), Some((rn, rov))) => pir_bce_add_cmp(dg, op, cw, ln, lov, rn, rov); _ => () }
+          LVar(bn, TBool) => match bdefs.get(bn) {
+            Some((dk, is_or, c1, tb, eb)) if (is_or == 1 && !cw) || (is_or == 0 && cw) => {
+              let bam = dk > mut_kill; stk.push((c1, cw, dp + 1)); let arm = if is_or == 1 { eb } else { tb }; let mut ok = true
+              for st in arm.stmts {
+                match st {
+                  LSCall(d, TInt, CBuiltin(bn2), cargs, outs, false, _) if d.length() > 0 && !env.contains(d) && !pe.mut_vars.contains(d) && !pe.g.boxed_mut_vars.contains(d) && !pe.mut_param_set.contains(d) && !dg.node_ids.contains("len:" + d) && outs.length() == 0 && cargs.length() == 1 && pir_is_container_len_builtin(bn2) =>
+                    match cargs[0] { AVal(ae) => { let ck = ckey_of(ae, bam); if ck.length() > 0 { let id = pir_bce_diff_len_node(dg, ck); if id > 0 { env.set(d, id); len_nodes.set(id, true) } } else { ok = false } }; _ => ok = false }
+                  LSLet(d, TInt, e) if !env.contains(d) && !pe.g.boxed_mut_vars.contains(d) && !pe.mut_param_set.contains(d) && !dg.node_ids.contains("len:" + d) => match term_of(e) { Some((src, off)) => { let id = pir_bce_diff_node(dg, "a:" + dk.to_string() + ":" + d); if id > 0 { let _ = pir_bce_diff_edge(dg, src, id, off); let _ = pir_bce_diff_edge(dg, id, src, 0L - off); env.set(d, id) } else { ok = false } }; None => ok = false }
+                  _ => ok = false
+                }
+              }
+              if ok { match arm.tail { Some(te) => stk.push((te, cw, dp + 1)); None => () } }
+            }
+            _ => ()
+          }
+          _ => ()
+        }
+        _ => ()
+      }
+    }
+  }
+  let mut k = lo
+  while k < outer_idx {
+    let st = outer_stmts[k]; let am = k > mut_kill
+    match st {
+      LSCall(d, TInt, CBuiltin(bn), cargs, outs, false, _) if d.length() > 0 && outs.length() == 0 && cargs.length() == 1 && pir_is_container_len_builtin(bn) => {
+        if dg.node_ids.contains("len:" + d) { return false }; if bdefs.contains(d) || env.contains(d) { bdefs.clear() }
+        if pe.g.boxed_mut_vars.contains(d) || pe.mut_param_set.contains(d) { env.remove(d) }
+        else { match cargs[0] { AVal(ae) => { let ck = ckey_of(ae, am); if ck.length() > 0 { let id = pir_bce_diff_len_node(dg, ck); if id > 0 { env.set(d, id); len_nodes.set(id, true) } } else { env.remove(d) } }; _ => env.remove(d) } }
+      }
+      LSLet(n, ty, e) => { if dg.node_ids.contains("len:" + n) { return false }; bdefs.clear(); if ty is TInt && !pe.g.boxed_mut_vars.contains(n) && !pe.mut_param_set.contains(n) { match term_of(e) { Some((src, off)) => { let id = pir_bce_diff_node(dg, "s:" + k.to_string() + ":" + n); if id > 0 { let _ = pir_bce_diff_edge(dg, src, id, off); let _ = pir_bce_diff_edge(dg, id, src, 0L - off); env.set(n, id) } }; None => env.remove(n) } } else { env.remove(n) } }
+      LSAssign(n, e) => { if dg.node_ids.contains("len:" + n) { return false }; bdefs.clear(); if !pe.g.boxed_mut_vars.contains(n) && !pe.mut_param_set.contains(n) { match term_of(e) { Some((src, off)) => { let id = pir_bce_diff_node(dg, "s:" + k.to_string() + ":" + n); if id > 0 { let _ = pir_bce_diff_edge(dg, src, id, off); let _ = pir_bce_diff_edge(dg, id, src, 0L - off); env.set(n, id) } }; None => env.remove(n) } } else { env.remove(n) } }
+      LSIf(ic, tb, eb, d, _) => if d.length() > 0 { if dg.node_ids.contains("len:" + d) { return false }; if bdefs.contains(d) || env.contains(d) { bdefs.clear() }; if blk_bool(tb, true) { bdefs.set(d, (k, 1, ic, tb, eb)) } else if blk_bool(eb, false) { bdefs.set(d, (k, 0, ic, tb, eb)) } } else if blk_exit(tb) && eb.stmts.length() == 0 && eb.tail is None { rec_cond(ic, false) } else if blk_exit(eb) && tb.stmts.length() == 0 && tb.tail is None { rec_cond(ic, true) }
+      LSLetTuple(ns, _, _) => { bdefs.clear(); for nm in ns { if dg.node_ids.contains("len:" + nm) { return false }; env.remove(nm) } }
+      LSCall(d, _, _, cargs, outs, is_asg, _) => { if d.length() > 0 && dg.node_ids.contains("len:" + d) { return false }; if is_asg || outs.length() > 0 || kills_len(st) || (d.length() > 0 && (bdefs.contains(d) || env.contains(d))) { bdefs.clear() }; if d.length() > 0 { env.remove(d) }; for mo in outs { if dg.node_ids.contains("len:" + mo) { return false }; env.remove(mo) }; for ca in cargs { match ca { AMut(LVar(an, _)) => { bdefs.clear(); env.remove(an) }; _ => () } } }
+      _ => ()
+    }
+    k = k + 1
+  }
+  let iv0 = match env.get(iv) { Some(id) if id > 0 => id; _ => return false }
+  let (bnd_node, eff_rhs) = if bound_is_lit { match pir_bce_i64_add_checked(bound_lit, rhs_adj) { Some(s) => (0, s); None => return false } } else if bound_arr.length() > 0 { (pir_bce_diff_len_node(dg, bound_arr), rhs_adj) } else if bound_var.length() > 0 { match env.get(bound_var) { Some(id) => (id, rhs_adj); None => return false } } else { return false }
+  if bnd_node < 0 || dg.overflow { return false }
+  let iv_node = pir_bce_diff_node(dg, "iv:" + iv); if iv_node <= 0 || dg.overflow { return false }
+  if is_down { let _ = pir_bce_diff_edge(dg, iv0, iv_node, 0L); pir_bce_add_cmp(dg, if cond_is_eq { ">=" } else { ">" }, true, iv_node, 0L - cond_k, bnd_node, eff_rhs) } else { let _ = pir_bce_diff_edge(dg, iv_node, iv0, 0L); pir_bce_add_cmp(dg, if cond_is_eq { "<=" } else { "<" }, true, iv_node, cond_k, bnd_node, eff_rhs) }
+  if dg.overflow || !pir_bce_diff_check_noov(dg, is_down, cond_is_eq, cond_k, eff_rhs, step, iv0, bnd_node) { return false }
+  for gd in guards { if gd.width != 0L { if gd.base != "" || gd.scale != 1L || gd.offset < 0L || gd.width < 1L { return false }; let len_n = pir_bce_diff_len_node(dg, gd.arr); match pir_bce_diff_prove_guard(dg, iv_node, len_n, gd.offset, gd.width) { Some(w) => if !pir_bce_verify_witness(dg.facts, dg.num_nodes, iv_node, len_n, gd.offset, gd.width, w) { return false }; None => return false } } else if !pe.g.target_wasm { return false } }
+  true
+}

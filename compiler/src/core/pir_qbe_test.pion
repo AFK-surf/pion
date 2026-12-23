@@ -6332,11 +6332,16 @@ test "bytes_wide_read_bce_and_bit_scan" {
     let j = pir_test_find_from(f, "\n@wh_slow_", 0)
     if i < 0 || j < i { "" } else { f.slice(i, j) }
   }
-  for name in ["fn_w8(", "fn_w4_minus(", "fn_w8_limit("] {
+  let fw8 = extract_fn(res_nat.ssa, "fn_w8(")
+  assert_true(fw8.contains("@wh_vchk_") && fw8.contains("@wh_slow_") && fw8.contains("pion_panic_oob"), "fn_w8( must version its loop:\n" + fw8)
+  let fw8_fast = fast_of(fw8)
+  assert_true(fw8_fast.length() > 20 && !fw8_fast.contains("_oob") && !fw8_fast.contains("pion_panic_oob"), "fn_w8( fast loop must have 0 bounds checks:\n" + fw8)
+  // `i <= len - 4` and `i < len - 7` cannot wrap in Int32 and are proven statically with zero clone.
+  for name in ["fn_w4_minus(", "fn_w8_limit("] {
     let f = extract_fn(res_nat.ssa, name)
-    assert_true(f.contains("@wh_vchk_") && f.contains("@wh_slow_") && f.contains("pion_panic_oob"), name + " must version its loop:\n" + f)
-    let fast = fast_of(f)
-    assert_true(fast.length() > 20 && !fast.contains("_oob") && !fast.contains("pion_panic_oob"), name + " fast loop must have 0 bounds checks:\n" + f)
+    assert_true(f.contains("@wh_fast_") && !f.contains("@wh_slow_") && !f.contains("@wh_vchk_") && !f.contains("pion_panic_oob"), name + " must be static_proven zero-OOB:\n" + f)
+    let wf = extract_fn(res_wasm.ssa, name)
+    assert_true(wf.contains("@wh_fast_") && !wf.contains("@wh_slow_") && !wf.contains("@wh_vchk_") && !wf.contains("pion_panic_oob"), name + " wasm must be static_proven zero-OOB:\n" + wf)
   }
   for name in ["fn_scanstr(", "fn_shiftplain(", "fn_shiftoff(", "fn_shifted(", "fn_viaidx("] {
     let f = extract_fn(res_nat.ssa, name)
@@ -12086,6 +12091,15 @@ test "pir scale=0 lut bce, static table bce, and merged vchk guards" {
   "  }\n" +
   "  acc\n" +
   "}\n" +
+  "pub fn vchk_merge_4_dyn(a : Array[Int], n : Int) -> Int {\n" +
+  "  let mut i = 0\n" +
+  "  let mut acc = 0\n" +
+  "  while i <= n - 4 {\n" +
+  "    acc = acc + a[i] + a[i + 1] + a[i + 2] + a[i + 3]\n" +
+  "    i = i + 4\n" +
+  "  }\n" +
+  "  acc\n" +
+  "}\n" +
   "pub fn vchk_hetero_base(a : Array[Int], base : Int) -> Int {\n" +
   "  let n = a.length()\n" +
   "  let mut i = 0\n" +
@@ -12108,6 +12122,15 @@ test "pir scale=0 lut bce, static table bce, and merged vchk guards" {
   "}\n" +
   "pub fn vchk_same_last_off(b : Bytes) -> Int {\n" +
   "  let n = b.length()\n" +
+  "  let mut i = 0\n" +
+  "  let mut acc = 0\n" +
+  "  while i <= n - 4 {\n" +
+  "    acc = acc + b.read_u32_le(i).to_int() + b[i + 3].to_int()\n" +
+  "    i = i + 4\n" +
+  "  }\n" +
+  "  acc\n" +
+  "}\n" +
+  "pub fn vchk_same_last_off_dyn(b : Bytes, n : Int) -> Int {\n" +
   "  let mut i = 0\n" +
   "  let mut acc = 0\n" +
   "  while i <= n - 4 {\n" +
@@ -12211,14 +12234,18 @@ test "pir scale=0 lut bce, static table bce, and merged vchk guards" {
     let f = pir_test_extract_fn_ssa(nat.ssa, "fn_" + name + "(")
     assert_true(f.contains("arr_oob_w4"), name + " must keep arr_oob_w4:\n" + f)
   }
-  let vm4 = pir_test_extract_fn_ssa(nat.ssa, "fn_vchk_merge_4(")
-  assert_true(!fast_of(vm4).contains("_oob") && count_sub(vchk_of(vm4), " =w csltl ") == 2 && vchk_of(vm4).contains(", 3"), "vchk_merge_4 must merge 4 offsets to 1 len check (plus iv<eb):\n" + vm4)
+  for name in ["vchk_merge_4", "vchk_same_last_off"] {
+    let f = pir_test_extract_fn_ssa(nat.ssa, "fn_" + name + "(")
+    assert_true(f.contains("@wh_fast_") && !f.contains("@wh_vchk_") && !f.contains("@wh_slow_") && !f.contains("pion_panic_oob"), name + " must be static_proven zero-OOB:\n" + f)
+  }
+  let vm4 = pir_test_extract_fn_ssa(nat.ssa, "fn_vchk_merge_4_dyn(")
+  assert_true(!fast_of(vm4).contains("_oob") && count_sub(vchk_of(vm4), " =w csltl ") == 2 && vchk_of(vm4).contains(", 3"), "vchk_merge_4_dyn must merge 4 offsets to 1 len check (plus iv<eb):\n" + vm4)
   for name in ["vchk_hetero_base", "vchk_hetero_scale"] {
     let f = pir_test_extract_fn_ssa(nat.ssa, "fn_" + name + "(")
     assert_true(!fast_of(f).contains("_oob") && count_sub(vchk_of(f), " =w csltl ") == 3, name + " must keep distinct len checks (plus iv<eb):\n" + f)
   }
-  let vsl = pir_test_extract_fn_ssa(nat.ssa, "fn_vchk_same_last_off(")
-  assert_true(fast_of(vsl).length() > 20 && !fast_of(vsl).contains("_oob") && count_sub(vchk_of(vsl), " =w csltl ") == 2 && vchk_of(vsl).contains(", 3"), "vchk_same_last_off must merge same last_off to 1 len check (plus iv<eb):\n" + vsl)
+  let vsl = pir_test_extract_fn_ssa(nat.ssa, "fn_vchk_same_last_off_dyn(")
+  assert_true(fast_of(vsl).length() > 20 && !fast_of(vsl).contains("_oob") && count_sub(vchk_of(vsl), " =w csltl ") == 2 && vchk_of(vsl).contains(", 3"), "vchk_same_last_off_dyn must merge same last_off to 1 len check (plus iv<eb):\n" + vsl)
   let vdb = pir_test_extract_fn_ssa(nat.ssa, "fn_vchk_down_base(")
   assert_true(fast_of(vdb).length() > 20 && !fast_of(vdb).contains("_oob") && count_sub(vchk_of(vdb), " =w csltl ") == 1, "vchk_down_base must merge downward base offsets to 1 len check:\n" + vdb)
   let vbw = pir_test_extract_fn_ssa(nat.ssa, "fn_vchk_bytes_write(")
