@@ -7176,7 +7176,7 @@ test "pir_wide_pod SSA and wasm32" {
     }
   }
   let fract = pir_test_extract_fn_ssa(ssa, "$pion_fn_pod_fract(")
-  assert_true(fract.contains("@sret_vs_alloc_") && !fract.contains("@sret_vs_pass_"), fract)
+  assert_true(fract.contains("@sret_vs_alloc_") && fract.contains("@sret_vs_pass_") && fract.contains("$__pion_imm_"), fract)
   assert_true(ssa.contains("wide_opt4("), ssa)
   let wasm = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "wasm32")
   match emit_wasm_from_ssa_units_prof_flags_checked([wasm.ssa], false, 0, 0, fn(_ : String) -> Unit { () }) {
@@ -9877,8 +9877,8 @@ test "flat_materialize_and_inline_pod_use_pion_box" {
     #|pub fn mat_r2_pop(a : Array[R2]) -> Option[R2] { a.pop() }
     #|pub fn mat_p5_get(a : Array[P5], i : Int) -> BoxP5 { BoxP5::{ v: a[i] } }
     #|pub fn mat_p6_get(a : Array[P6], i : Int) -> BoxP6 { BoxP6::{ v: a[i] } }
-    #|pub fn esc_pod(w : Wrap) -> BoxP2 { match w { W(p) => BoxP2::{ v: p }; Empty => BoxP2::{ v: P2::{ a: 0L, b: 0L } } } }
-    #|pub fn esc_pod6(w : Wrap6) -> BoxP6 { match w { W6(p) => BoxP6::{ v: p }; Empty6 => BoxP6::{ v: P6::{ a: 0L, b: 0L, c: 0L, d: 0L, e: 0L, f: 0L } } } }
+    #|pub fn esc_pod(w : Wrap, x : Int64) -> BoxP2 { match w { W(p) => BoxP2::{ v: p }; Empty => BoxP2::{ v: P2::{ a: x, b: 0L } } } }
+    #|pub fn esc_pod6(w : Wrap6, x : Int64) -> BoxP6 { match w { W6(p) => BoxP6::{ v: p }; Empty6 => BoxP6::{ v: P6::{ a: x, b: 0L, c: 0L, d: 0L, e: 0L, f: 0L } } } }
   let cr = check_source_files_full("fmbox", ["main.pion"], [src])
   assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
   let ssa = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "amd64_sysv").ssa
@@ -13438,6 +13438,169 @@ test "pir_wide_enum1 wrapper-only singletons and 33-bool enum" {
   let bpw = emit_qbe_package_multi_entry_target_opts_syms(bcr.pkg, bcr.tc, false, false, [], true, "wasm32", "", true, 0, true, prof_sites=true)
   match emit_wasm_from_ssa_units_prof_flags_checked([bpw.ssa], false, WASM_PROF_ALLOC | WASM_PROF_RC, 0, fn(_ : String) -> Unit { () }) {
     Ok(bs) => assert_true(bs.length() > 8, "b33 wasm32 prof")
+    Err(e) => assert_true(false, e)
+  }
+}
+
+///|
+test "pir_const_val_struct_and_noop_update" {
+  let src =
+    #|pub enum TestColor { Default; Indexed(Int); Rgb(Int, Int, Int) }
+    #|pub enum UnitKind { A; B; C }
+    #|pub val struct SmallPacked { x : Byte; y : Byte }
+    #|pub val struct OptNoneBox {
+    #|  oi : Option[Int]
+    #|  op : Option[SmallPacked]
+    #|  os : Option[String]
+    #|  ol : Option[Int64]
+    #|}
+    #|pub val struct InnerConst { tag : UnitKind; code : Int8; ch : Char; flag : Bool }
+    #|pub val struct TestStyle {
+    #|  fg : TestColor
+    #|  bg : TestColor
+    #|  b0 : Bool
+    #|  b1 : Bool
+    #|  b2 : Bool
+    #|  b3 : Bool
+    #|  b4 : Bool
+    #|  b5 : Bool
+    #|}
+    #|pub val struct RichConst {
+    #|  i : Int
+    #|  u : UInt
+    #|  b : Byte
+    #|  s : String
+    #|  o : Option[String]
+    #|  i64 : Int64
+    #|  u64 : UInt64
+    #|  f : Float
+    #|  d : Double
+    #|  inner : InnerConst
+    #|}
+    #|pub struct PlainBox { a : Int; b : Int; c : Int; d : Int; e : Int; f : Int }
+    #|pub val struct FloatBox { a : Double; b : Float; c : Int; d : Int; e : Int; f : Int }
+    #|pub fn TestStyle::default() -> TestStyle {
+    #|  TestStyle::{ fg: TestColor::Default, bg: TestColor::Default, b0: false, b1: false, b2: false, b3: false, b4: false, b5: false }
+    #|}
+    #|fn default_style() -> TestStyle { TestStyle::default() }
+    #|pub fn bce_style(s : TestStyle) -> TestStyle { TestStyle::{ ..default_style(), bg: s.bg } }
+    #|pub fn mk_inner() -> InnerConst { InnerConst::{ tag: UnitKind::B, code: -1, ch: 'Z', flag: true } }
+    #|pub fn mk_rich() -> RichConst {
+    #|  RichConst::{ i: -42, u: 7U, b: b'A', s: "ok", o: None, i64: -9L, u64: 11UL, f: -0.0f, d: -0.0, inner: InnerConst::{ tag: UnitKind::B, code: -1, ch: 'Z', flag: true } }
+    #|}
+    #|pub fn mk_opt_none_box() -> OptNoneBox {
+    #|  OptNoneBox::{ oi: None, op: None, os: None, ol: None }
+    #|}
+    #|pub fn ret_local_const(c : Array[Int]) -> TestStyle {
+    #|  let x = TestStyle::{ fg: TestColor::Default, bg: TestColor::Default, b0: false, b1: false, b2: false, b3: false, b4: false, b5: false }
+    #|  c[0] = c[0] + 1
+    #|  x
+    #|}
+    #|pub fn upd_param(s : TestStyle, c : TestColor) -> TestStyle { TestStyle::{ ..s, bg: c } }
+    #|pub fn upd_plain(p : PlainBox, x : Int) -> PlainBox { PlainBox::{ ..p, f: x } }
+    #|pub fn upd_local_plain(x : Int) -> PlainBox {
+    #|  let p = PlainBox::{ a: 1, b: 2, c: 3, d: 4, e: 5, f: x }
+    #|  PlainBox::{ ..p, f: x }
+    #|}
+    #|pub fn upd_float_neg0(d : Double, f : Float, use_f : Bool) -> FloatBox {
+    #|  let base = FloatBox::{ a: -0.0, b: -0.0f, c: 1, d: 2, e: 3, f: 4 }
+    #|  if use_f { FloatBox::{ ..base, b: f } } else { FloatBox::{ ..base, a: d } }
+    #|}
+    #|pub fn upd_side_effect(c : Array[Int], v : Bool) -> TestStyle {
+    #|  let base = TestStyle::default()
+    #|  TestStyle::{ ..base, b0: { c[0] = c[0] + 1; v } }
+    #|}
+    #|pub fn verify_side_effect_counts() -> Bool {
+    #|  let c = [0]
+    #|  let s0 = upd_side_effect(c, false)
+    #|  let ok0 = c[0] == 1 && !s0.b0
+    #|  let s1 = upd_side_effect(c, true)
+    #|  ok0 && c[0] == 2 && s1.b0
+    #|}
+    #|pub fn esc_bce(s : TestStyle, out : Array[TestStyle]) -> Bool {
+    #|  out.push(bce_style(s))
+    #|  let got = out[out.length() - 1]
+    #|  !(got.fg is TestColor::Indexed(_)) && !got.b0
+    #|}
+    #|pub fn esc_ret_local(c : Array[Int], out : Array[TestStyle]) -> Bool {
+    #|  out.push(ret_local_const(c))
+    #|  let got = out[out.length() - 1]
+    #|  c[0] > 0 && !(got.bg is TestColor::Indexed(_)) && !got.b5
+    #|}
+  let prev = qbe_pir_is_enabled()
+  qbe_set_pir_enabled(true)
+  let cr = check_source_files_full("pir_cvn", ["pir_cvn.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let nat = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "").ssa
+  let wasm = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "wasm32").ssa
+  qbe_set_pir_enabled(prev)
+  // Pure-scalar val struct goes to `.rodata`; relocatable val struct goes to `data` (never `.rodata`).
+  assert_true(nat.contains("section \".rodata\" data $__pion_imm_") && nat.contains("h 4, h 11, l 0, l 2, l -1, l 90, l 1 }"), nat)
+  assert_true(nat.contains("\ndata $__pion_imm_") && nat.contains("_Default_hdr + 24"), nat)
+  for line in nat.split("\n") {
+    if line.contains("_Default_hdr + 24") || (line.contains("$pion_str_") && line.contains("h 4, h 11")) {
+      assert_true(!line.starts_with("section \".rodata\""), "reloc must not be in .rodata: " + line)
+    }
+  }
+  assert_true(nat.contains("s s_-0.0, w 0, d d_-0.0, l $__pion_imm_"), nat)
+  // Four-way Option::None: packed scalar, packed <=4B val, and niche ptr -> l 0; boxed Option[Int64] -> $pion_none_hdr + 24.
+  assert_true(nat.contains("h 4, h 11, l 0, l 0, l 0, l 0, l $pion_none_hdr + 24 }"), nat)
+  assert_true(wasm.contains("h 4, h 11, l 0, l 0, l 0, l 0, l $pion_none_hdr + 24 }"), wasm)
+  for line in nat.split("\n") {
+    if line.contains("$pion_none_hdr + 24") && line.contains("h 4, h 11") {
+      assert_true(!line.starts_with("section \".rodata\""), "boxed None reloc must not be in .rodata: " + line)
+    }
+  }
+  // Single-field val struct no-op update emits upd_chk/upd_hit/upd_alloc for bce_style (sret) and upd_side_effect.
+  let bce = pir_test_extract_fn_ssa(nat, "$pion_fn_bce_style(")
+  assert_true(bce.contains("@upd_chk") && bce.contains("@upd_hit") && bce.contains("@upd_alloc") && bce.contains("ceql "), bce)
+  let use_fn = pir_test_extract_fn_ssa(nat, "$pion_fn_upd_side_effect(")
+  assert_true(use_fn.contains("@upd_hit") && use_fn.contains("@upd_alloc"), use_fn)
+  let mut in_upd_branch = false
+  let mut pre_w_add = 0
+  let mut pre_storew = 0
+  let mut branch_w_add = 0
+  let mut branch_storew = 0
+  for ln in use_fn.split("\n") {
+    let t = ln.trim()
+    if t.starts_with("@upd_sret") || t.starts_with("@upd_chk") || t.starts_with("@upd_hit") || t.starts_with("@upd_alloc") || t.starts_with("@upd_done") {
+      in_upd_branch = true
+    }
+    if t.contains(" =w add ") {
+      if in_upd_branch { branch_w_add = branch_w_add + 1 } else { pre_w_add = pre_w_add + 1 }
+    }
+    if t.starts_with("storew ") {
+      if in_upd_branch { branch_storew = branch_storew + 1 } else { pre_storew = pre_storew + 1 }
+    }
+  }
+  assert_true(pre_w_add == 1 && pre_storew == 1 && branch_w_add == 0 && branch_storew == 0, "side effect must run exactly once before @upd_* branches:\n" + use_fn)
+  // Local static singleton returned via LVar after an observable store must pass_or_copy, not heap-alloc.
+  let rlc = pir_test_extract_fn_ssa(nat, "$pion_fn_ret_local_const(")
+  assert_true((rlc.contains("storew ") || rlc.contains("storel ")) && rlc.contains("@sret_vs_pass") && !rlc.contains("@sret_vs_alloc"), rlc)
+  assert_true(nat.contains("$pion_fn_verify_side_effect_counts(") && nat.contains("$pion_fn_esc_bce(") && nat.contains("$pion_fn_esc_ret_local("), nat)
+  // Parameter base and plain struct must NOT emit no-op update reuse.
+  let up = pir_test_extract_fn_ssa(nat, "$pion_fn_upd_param(")
+  assert_true(!up.contains("@upd_hit"), up)
+  let upl = pir_test_extract_fn_ssa(nat, "$pion_fn_upd_local_plain(")
+  assert_true(!upl.contains("@upd_hit"), upl)
+  // Float/Double no-op update uses exact bit casts (`ceql` for Double, `loaduw` + `ceqw` for Float).
+  let ufn = pir_test_extract_fn_ssa(nat, "$pion_fn_upd_float_neg0(")
+  assert_true(ufn.contains("@upd_hit") && ufn.contains("loaduw ") && ufn.contains(" =w cast ") && ufn.contains(" =l cast "), ufn)
+  // `--profile=alloc,rc` per-slot retain path (Native + Wasm32).
+  let pnat = emit_qbe_package_multi_entry_target_opts_syms(cr.pkg, cr.tc, true, false, [], false, "", "", true, 0, true, prof_sites=true).ssa
+  let pbce = pir_test_extract_fn_ssa(pnat, "$pion_fn_bce_style(")
+  assert_true(pbce.contains("@upd_hit") && pbce.contains("@upd_alloc") && pbce.contains("call $pion_rc_inc(") && !pbce.contains("rc_inc_mask("), pbce)
+  let pwasm = emit_qbe_package_multi_entry_target_opts_syms(cr.pkg, cr.tc, true, false, [], true, "wasm32", "", true, 0, true, prof_sites=true)
+  let pwbce = pir_test_extract_fn_ssa(pwasm.ssa, "$pion_fn_bce_style(")
+  assert_true(pwbce.contains("@upd_hit") && pwbce.contains("@upd_alloc") && pwbce.contains("call $__pion_rtw2_rc_inc_mask("), pwbce)
+  match emit_wasm_from_ssa_units_prof_flags_checked([pwasm.ssa], false, WASM_PROF_ALLOC | WASM_PROF_RC, 0, fn(_ : String) -> Unit { () }) {
+    Ok(bs) => assert_true(bs.length() > 8, "const val struct wasm32 prof")
+    Err(e) => assert_true(false, e)
+  }
+  // Wasm32 parity + valid binary emission.
+  assert_true(wasm.contains("data $__pion_imm_") && wasm.contains("@upd_hit"), wasm)
+  match emit_wasm_from_ssa_units_prof_flags_checked([wasm], false, 0, 0, fn(_ : String) -> Unit { () }) {
+    Ok(bs) => assert_true(bs.length() > 8, "const val struct wasm32")
     Err(e) => assert_true(false, e)
   }
 }
