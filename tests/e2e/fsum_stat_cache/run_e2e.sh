@@ -733,6 +733,64 @@ PY
   fi
 done
 echo "  #thread_local cold=0 .fsum -> sibling TL read edit MISS + PION_SIG_VERIFY_DEMAND=1 OK"
+
+# Owned mutable-global writer markers (moved from [14/14] to balance e2e_pair).
+# Each writer contributes its own global mark, even if another unit has
+# already written the same table. Keep the array effect in both body variants.
+echo "=== fsum/hstat/osha [14b/14]: owned mutable-global .peff markers ==="
+MG="$TMP_DIR/owned"
+mkdir -p "$MG"
+cat > "$MG/a.pion" <<'PION'
+let TABLE : FixedArray[Int] = [1]
+pub fn main(w : World) -> Unit {
+  let tmp : FixedArray[Int] = [0]
+  left(tmp)
+  right(tmp)
+  io_println(w, TABLE[0].to_string())
+}
+PION
+mg_writer() {
+  printf 'pub fn %s(tmp : FixedArray[Int]) -> Unit { %s[0] = %s }\n' "$1" "$2" "$3" > "$MG/$1.pion"
+}
+mg_check() {
+  for cache in warm "cold_$1"; do
+    dst="$MG/$cache"
+    mkdir -p "$dst"
+    env PION_KEEP_NATIVE_SSA=1 PION_CACHE_DIR="$dst/cas" "$PIONC" build --release -o "$dst/app.bin" \
+      "$MG/a.pion" "$MG/left.pion" "$MG/right.pion" || fail "global $1 $cache build"
+    [ "$("$dst/app.bin")" = "$2" ] || fail "global $1 $cache output"
+  done
+  same_linked_image "$MG/warm/app.bin" "$dst/app.bin" || fail "global $1 warm != cold"
+  for f in "$dst/cas"/usig/*.peff "$dst/cas"/ssa/*.ssa; do
+    cmp "$f" "$MG/warm/cas/${f#"$dst/cas/"}" || fail "global $1 warm != cold for $f"
+  done
+  count=$(grep -hFx '// @pion-mut-global TABLE' "$dst"/cas/usig/*.peff | wc -l | tr -d ' ')
+  [ "$count" = "$3" ] || fail "global $1: found $count writers, want $3"
+  if [ "$3" = 0 ]; then
+    grep -Fq 'data $pion_const_TABLE = align 8 { l $__pion_imm_' "$dst"/cas/ssa/*.ssa || fail "global $1 static table"
+  else
+    grep -Fq 'data $pion_const_TABLE = align 8 { z 16 }' "$dst"/cas/ssa/*.ssa || fail "global $1 owned slot"
+    grep -Fq 'call $pion_rc_mg_load(l $pion_const_TABLE)' "$dst"/cas/ssa/*.ssa || fail "global $1 owned read"
+  fi
+  echo "  global $1: $count writers, warm == cold (sidecars, SSA, linked image)"
+}
+mg_writer left TABLE 2
+mg_writer right TABLE 3
+mg_check both 3 2
+mg_writer left tmp 2
+mg_check right 3 1
+# Repair a single damaged writer, then a missing reader, from the same inputs.
+writer=$(grep -lFx '// @pion-mut-global TABLE' "$MG"/cold_right/cas/usig/*.peff)
+printf 'peff1\n' > "$MG/warm/cas/usig/${writer##*/}"
+mg_check repaired 3 1
+rm "$MG/warm/cas/usig/"*_"$(sha256_of "$MG/a.pion")".peff
+mg_check missing 3 1
+mg_writer right tmp 3
+mg_check neither 1 0
+mg_writer left TABLE 2
+mg_check left 2 1
+mg_writer right TABLE 3
+mg_check restored 3 2
 }
 
 checked_input_cases() {
@@ -1402,62 +1460,6 @@ mixed_check effect_back 36
 mixed_generic 1
 mixed_check generic_back 35
 echo "  generic body and transitive effect edits and reverts cold==warm (OK)"
-
-# Each writer contributes its own global mark, even if another unit has
-# already written the same table. Keep the array effect in both body variants.
-MG="$TMP_DIR/owned"
-mkdir -p "$MG"
-cat > "$MG/a.pion" <<'PION'
-let TABLE : FixedArray[Int] = [1]
-pub fn main(w : World) -> Unit {
-  let tmp : FixedArray[Int] = [0]
-  left(tmp)
-  right(tmp)
-  io_println(w, TABLE[0].to_string())
-}
-PION
-mg_writer() {
-  printf 'pub fn %s(tmp : FixedArray[Int]) -> Unit { %s[0] = %s }\n' "$1" "$2" "$3" > "$MG/$1.pion"
-}
-mg_check() {
-  for cache in warm "cold_$1"; do
-    dst="$MG/$cache"
-    mkdir -p "$dst"
-    env PION_KEEP_NATIVE_SSA=1 PION_CACHE_DIR="$dst/cas" "$PIONC" build --release -o "$dst/app.bin" \
-      "$MG/a.pion" "$MG/left.pion" "$MG/right.pion" || fail "global $1 $cache build"
-    [ "$("$dst/app.bin")" = "$2" ] || fail "global $1 $cache output"
-  done
-  same_linked_image "$MG/warm/app.bin" "$dst/app.bin" || fail "global $1 warm != cold"
-  for f in "$dst/cas"/usig/*.peff "$dst/cas"/ssa/*.ssa; do
-    cmp "$f" "$MG/warm/cas/${f#"$dst/cas/"}" || fail "global $1 warm != cold for $f"
-  done
-  count=$(grep -hFx '// @pion-mut-global TABLE' "$dst"/cas/usig/*.peff | wc -l | tr -d ' ')
-  [ "$count" = "$3" ] || fail "global $1: found $count writers, want $3"
-  if [ "$3" = 0 ]; then
-    grep -Fq 'data $pion_const_TABLE = align 8 { l $__pion_imm_' "$dst"/cas/ssa/*.ssa || fail "global $1 static table"
-  else
-    grep -Fq 'data $pion_const_TABLE = align 8 { z 16 }' "$dst"/cas/ssa/*.ssa || fail "global $1 owned slot"
-    grep -Fq 'call $pion_rc_mg_load(l $pion_const_TABLE)' "$dst"/cas/ssa/*.ssa || fail "global $1 owned read"
-  fi
-  echo "  global $1: $count writers, warm == cold (sidecars, SSA, linked image)"
-}
-mg_writer left TABLE 2
-mg_writer right TABLE 3
-mg_check both 3 2
-mg_writer left tmp 2
-mg_check right 3 1
-# Repair a single damaged writer, then a missing reader, from the same inputs.
-writer=$(grep -lFx '// @pion-mut-global TABLE' "$MG"/cold_right/cas/usig/*.peff)
-printf 'peff1\n' > "$MG/warm/cas/usig/${writer##*/}"
-mg_check repaired 3 1
-rm "$MG/warm/cas/usig/"*_"$(sha256_of "$MG/a.pion")".peff
-mg_check missing 3 1
-mg_writer right tmp 3
-mg_check neither 1 0
-mg_writer left TABLE 2
-mg_check left 2 1
-mg_writer right TABLE 3
-mg_check restored 3 2
 }
 
 e2e_pair summary_cases checked_input_cases

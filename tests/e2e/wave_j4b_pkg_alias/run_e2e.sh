@@ -3452,107 +3452,6 @@ if [ "$LOCAL_SPLIT_RC" -eq 0 ] || \
   exit 1
 fi
 echo "21. Monorepo diamond same-repo+same-subdir root_pins (URL equivalence, subdir isolation, synthetic tier1>tier2, root package attribution, local-dev fixit) -> OK"
-}
-
-# Section 22 reuses the diamond from section 1. Keep them in one group.
-alias_and_warning_cases() {
-  alias_cases
-
-# ============================================================================
-# 22. W_DUPLICATE_PACKAGE: one package name loaded from several sources (a git
-#     tag reached through a library + a local `path` copy at the root, and two
-#     `path` copies of another package) is a `warnings` entry of `check`,
-#     `check --server` (check + reload responses) and `lint`, never an error;
-#     one entry per name in byte order with sorted host-path-free `sources`.
-#     Same-source diamonds (section 1) keep the output byte-identical.
-# ============================================================================
-DUPW="$TMP_DIR/dupw"
-mkdir -p "$DUPW/repo/pkgs/json/src" "$DUPW/vendor/json/src" "$DUPW/vendor/zeta/src" \
-         "$DUPW/vendor2/zeta/src" "$DUPW/lib_a/src" "$DUPW/app/src"
-printf '[package]\nname = "json"\nversion = "0.1.0"\n' > "$DUPW/repo/pkgs/json/pion.toml"
-echo 'pub fn ver() -> Int { 10 }' > "$DUPW/repo/pkgs/json/src/lib.pion"
-git_fixture_init "$DUPW/repo"
-git -C "$DUPW/repo" add .
-git -C "$DUPW/repo" -c user.name=t -c user.email=t@example.com -c commit.gpgsign=false commit -q -m v1
-git -C "$DUPW/repo" tag v1
-DUPW_REV12="$(git -C "$DUPW/repo" rev-parse HEAD | cut -c1-12)"
-cp "$DUPW/repo/pkgs/json/pion.toml" "$DUPW/vendor/json/pion.toml"
-echo 'pub fn ver() -> Int { 20 }' > "$DUPW/vendor/json/src/lib.pion"
-for z in vendor vendor2; do
-  printf '[package]\nname = "zeta"\nversion = "0.1.0"\n' > "$DUPW/$z/zeta/pion.toml"
-  echo 'pub fn z() -> Int { 1 }' > "$DUPW/$z/zeta/src/lib.pion"
-done
-wf > "$DUPW/lib_a/pion.toml" <<EOF
-[package]
-name = "lib_a"
-version = "0.1.0"
-
-[dependencies]
-json = { git = "file://$DUPW/repo", tag = "v1", subdir = "pkgs/json" }
-zeta = { path = "../vendor2/zeta" }
-EOF
-printf 'import "json"\nimport "zeta"\n\npub fn a() -> Int {\n  json::ver() + zeta::z()\n}\n' > "$DUPW/lib_a/src/lib.pion"
-wf > "$DUPW/app/pion.toml" <<'EOF'
-[package]
-name = "app"
-version = "0.1.0"
-
-[dependencies]
-zeta = { path = "../vendor/zeta" }
-lib_a = { path = "../lib_a" }
-json = { path = "../vendor/json" }
-EOF
-printf 'import "lib_a"\nimport "json"\nimport "zeta"\n\npub fn main() -> Int {\n  lib_a::a() + json::ver() + zeta::z() - 32\n}\n' > "$DUPW/app/src/main.pion"
-# Every check / lint JSON document must carry exactly these two warnings.
-dupw_assert() {
-  printf '%s' "$1" | python3 -c '
-import json, sys
-rev, label, root = sys.argv[1], sys.argv[2], sys.argv[3]
-doc = json.loads(sys.stdin.read())
-def fail(msg):
-    sys.stderr.write("FAIL: W_DUPLICATE_PACKAGE (%s): %s\n" % (label, msg))
-    sys.exit(1)
-if doc.get("ok") is not True or doc.get("diagnostics") != []:
-    fail("ok/diagnostics changed: %r" % doc)
-ws = doc.get("warnings")
-if not isinstance(ws, list) or [w.get("code") for w in ws] != ["W_DUPLICATE_PACKAGE"] * 2:
-    fail("expected two W_DUPLICATE_PACKAGE warnings: %r" % ws)
-if [w["package"] for w in ws] != ["json", "zeta"]:
-    fail("not in package-name order: %r" % ws)
-want = [["git file://%s/repo@%s (subdir pkgs/json)" % (root, rev), "path ../vendor/json"],
-        ["path ../vendor/zeta", "path ../vendor2/zeta"]]
-if [w["sources"] for w in ws] != want:
-    fail("sources %r != %r" % ([w["sources"] for w in ws], want))
-if [w["paths"] for w in ws] != [["app -> lib_a -> json", "app -> json"],
-                                ["app -> zeta", "app -> lib_a -> zeta"]]:
-    fail("misaligned paths: %r" % ws)
-for w in ws:
-    if set(w) != {"code", "package", "sources", "paths", "message", "fixit"}:
-        fail("unexpected keys %r" % sorted(w))
-    if "from 2 different sources" not in w["message"] or "from the same source" not in w["fixit"] or "`%s`" % w["package"] not in w["fixit"]:
-        fail("message/fixit: %r" % w)
-    if "loaded from %d different sources" % len(w["sources"]) not in w["message"]:
-        fail("copy count != len(sources): %r" % w)
-' "$DUPW_REV12" "$2" "$DUPW"
-}
-dupw_assert "$("$PIONC" check --json "$DUPW/app")" "check --json"
-# `check` prints the same JSON document without --json (exit 0 under set -e).
-dupw_assert "$("$PIONC" check "$DUPW/app")" "check"
-dupw_assert "$("$PIONC" lint --json "$DUPW/app")" "lint --json"
-# Not a compile error: the build links both copies and runs.
-"$PIONC" build -o "$TMP_DIR/dupw_bin" "$DUPW/app"
-"$TMP_DIR/dupw_bin" || { echo "FAIL: W_DUPLICATE_PACKAGE app exited non-zero" >&2; exit 1; }
-DUPW_SRV="$(printf '{"id":1}\n{"id":2,"reload":true}\n{"id":3,"quit":true}\n' | "$PIONC" check --server "$DUPW/app")"
-dupw_assert "$(printf '%s\n' "$DUPW_SRV" | sed -n 1p | sed 's/^{"id":1,/{/')" "check --server check"
-dupw_assert "$(printf '%s\n' "$DUPW_SRV" | sed -n 2p | sed 's/^{"id":2,/{/; s/"reloaded":true,//')" "check --server reload"
-# Same source under two aliases (the section 1 diamond): no `warnings` field at all.
-DIA_CHK="$("$PIONC" check --json "$TMP_DIR/diamond/app")"
-[ "$DIA_CHK" = '{"ok":true,"diagnostics":[]}' ] || { echo "FAIL: diamond check output changed: $DIA_CHK" >&2; exit 1; }
-DIA_LINT="$("$PIONC" lint --json "$TMP_DIR/diamond/app")"
-[ "$DIA_LINT" = '{"ok":true,"diagnostics":[]}' ] || { echo "FAIL: diamond lint output changed: $DIA_LINT" >&2; exit 1; }
-DIA_SRV="$(printf '{"id":1}\n{"id":2,"quit":true}\n' | "$PIONC" check --server "$TMP_DIR/diamond/app" | sed -n 1p)"
-[ "$DIA_SRV" = '{"id":1,"ok":true,"diagnostics":[]}' ] || { echo "FAIL: diamond check --server output changed: $DIA_SRV" >&2; exit 1; }
-echo "22. W_DUPLICATE_PACKAGE in check/check --server/lint (git+path, path+path), same-source diamond silent -> OK"
 
 # ============================================================================
 # 23. W_DUPLICATE_PACKAGE is judged per checked package: a name is reported
@@ -3561,6 +3460,7 @@ echo "22. W_DUPLICATE_PACKAGE in check/check --server/lint (git+path, path+path)
 #     `check --server`) holds two copies. Workspace members that each use their
 #     own copy and never meet are silent; `sources` keep `|` in path locators
 #     and the message's count equals `sources`' length.
+#     (Moved into monorepo_cases to balance e2e_pair.)
 # ============================================================================
 DWS="$TMP_DIR/dupws"
 dws_pkg() { # dir name deps-lines body
@@ -3752,6 +3652,107 @@ if (w["sources"] != ["path %s/view" % c for c in "abcde"]
     sys.exit("wrong truncated warning: %r" % w)
 PYV
 echo "24. Shortest duplicate package chains and root selection -> OK"
+}
+
+# Section 22 reuses the diamond from section 1. Keep them in one group.
+alias_and_warning_cases() {
+  alias_cases
+
+# ============================================================================
+# 22. W_DUPLICATE_PACKAGE: one package name loaded from several sources (a git
+#     tag reached through a library + a local `path` copy at the root, and two
+#     `path` copies of another package) is a `warnings` entry of `check`,
+#     `check --server` (check + reload responses) and `lint`, never an error;
+#     one entry per name in byte order with sorted host-path-free `sources`.
+#     Same-source diamonds (section 1) keep the output byte-identical.
+# ============================================================================
+DUPW="$TMP_DIR/dupw"
+mkdir -p "$DUPW/repo/pkgs/json/src" "$DUPW/vendor/json/src" "$DUPW/vendor/zeta/src" \
+         "$DUPW/vendor2/zeta/src" "$DUPW/lib_a/src" "$DUPW/app/src"
+printf '[package]\nname = "json"\nversion = "0.1.0"\n' > "$DUPW/repo/pkgs/json/pion.toml"
+echo 'pub fn ver() -> Int { 10 }' > "$DUPW/repo/pkgs/json/src/lib.pion"
+git_fixture_init "$DUPW/repo"
+git -C "$DUPW/repo" add .
+git -C "$DUPW/repo" -c user.name=t -c user.email=t@example.com -c commit.gpgsign=false commit -q -m v1
+git -C "$DUPW/repo" tag v1
+DUPW_REV12="$(git -C "$DUPW/repo" rev-parse HEAD | cut -c1-12)"
+cp "$DUPW/repo/pkgs/json/pion.toml" "$DUPW/vendor/json/pion.toml"
+echo 'pub fn ver() -> Int { 20 }' > "$DUPW/vendor/json/src/lib.pion"
+for z in vendor vendor2; do
+  printf '[package]\nname = "zeta"\nversion = "0.1.0"\n' > "$DUPW/$z/zeta/pion.toml"
+  echo 'pub fn z() -> Int { 1 }' > "$DUPW/$z/zeta/src/lib.pion"
+done
+wf > "$DUPW/lib_a/pion.toml" <<EOF
+[package]
+name = "lib_a"
+version = "0.1.0"
+
+[dependencies]
+json = { git = "file://$DUPW/repo", tag = "v1", subdir = "pkgs/json" }
+zeta = { path = "../vendor2/zeta" }
+EOF
+printf 'import "json"\nimport "zeta"\n\npub fn a() -> Int {\n  json::ver() + zeta::z()\n}\n' > "$DUPW/lib_a/src/lib.pion"
+wf > "$DUPW/app/pion.toml" <<'EOF'
+[package]
+name = "app"
+version = "0.1.0"
+
+[dependencies]
+zeta = { path = "../vendor/zeta" }
+lib_a = { path = "../lib_a" }
+json = { path = "../vendor/json" }
+EOF
+printf 'import "lib_a"\nimport "json"\nimport "zeta"\n\npub fn main() -> Int {\n  lib_a::a() + json::ver() + zeta::z() - 32\n}\n' > "$DUPW/app/src/main.pion"
+# Every check / lint JSON document must carry exactly these two warnings.
+dupw_assert() {
+  printf '%s' "$1" | python3 -c '
+import json, sys
+rev, label, root = sys.argv[1], sys.argv[2], sys.argv[3]
+doc = json.loads(sys.stdin.read())
+def fail(msg):
+    sys.stderr.write("FAIL: W_DUPLICATE_PACKAGE (%s): %s\n" % (label, msg))
+    sys.exit(1)
+if doc.get("ok") is not True or doc.get("diagnostics") != []:
+    fail("ok/diagnostics changed: %r" % doc)
+ws = doc.get("warnings")
+if not isinstance(ws, list) or [w.get("code") for w in ws] != ["W_DUPLICATE_PACKAGE"] * 2:
+    fail("expected two W_DUPLICATE_PACKAGE warnings: %r" % ws)
+if [w["package"] for w in ws] != ["json", "zeta"]:
+    fail("not in package-name order: %r" % ws)
+want = [["git file://%s/repo@%s (subdir pkgs/json)" % (root, rev), "path ../vendor/json"],
+        ["path ../vendor/zeta", "path ../vendor2/zeta"]]
+if [w["sources"] for w in ws] != want:
+    fail("sources %r != %r" % ([w["sources"] for w in ws], want))
+if [w["paths"] for w in ws] != [["app -> lib_a -> json", "app -> json"],
+                                ["app -> zeta", "app -> lib_a -> zeta"]]:
+    fail("misaligned paths: %r" % ws)
+for w in ws:
+    if set(w) != {"code", "package", "sources", "paths", "message", "fixit"}:
+        fail("unexpected keys %r" % sorted(w))
+    if "from 2 different sources" not in w["message"] or "from the same source" not in w["fixit"] or "`%s`" % w["package"] not in w["fixit"]:
+        fail("message/fixit: %r" % w)
+    if "loaded from %d different sources" % len(w["sources"]) not in w["message"]:
+        fail("copy count != len(sources): %r" % w)
+' "$DUPW_REV12" "$2" "$DUPW"
+}
+dupw_assert "$("$PIONC" check --json "$DUPW/app")" "check --json"
+# `check` prints the same JSON document without --json (exit 0 under set -e).
+dupw_assert "$("$PIONC" check "$DUPW/app")" "check"
+dupw_assert "$("$PIONC" lint --json "$DUPW/app")" "lint --json"
+# Not a compile error: the build links both copies and runs.
+"$PIONC" build -o "$TMP_DIR/dupw_bin" "$DUPW/app"
+"$TMP_DIR/dupw_bin" || { echo "FAIL: W_DUPLICATE_PACKAGE app exited non-zero" >&2; exit 1; }
+DUPW_SRV="$(printf '{"id":1}\n{"id":2,"reload":true}\n{"id":3,"quit":true}\n' | "$PIONC" check --server "$DUPW/app")"
+dupw_assert "$(printf '%s\n' "$DUPW_SRV" | sed -n 1p | sed 's/^{"id":1,/{/')" "check --server check"
+dupw_assert "$(printf '%s\n' "$DUPW_SRV" | sed -n 2p | sed 's/^{"id":2,/{/; s/"reloaded":true,//')" "check --server reload"
+# Same source under two aliases (the section 1 diamond): no `warnings` field at all.
+DIA_CHK="$("$PIONC" check --json "$TMP_DIR/diamond/app")"
+[ "$DIA_CHK" = '{"ok":true,"diagnostics":[]}' ] || { echo "FAIL: diamond check output changed: $DIA_CHK" >&2; exit 1; }
+DIA_LINT="$("$PIONC" lint --json "$TMP_DIR/diamond/app")"
+[ "$DIA_LINT" = '{"ok":true,"diagnostics":[]}' ] || { echo "FAIL: diamond lint output changed: $DIA_LINT" >&2; exit 1; }
+DIA_SRV="$(printf '{"id":1}\n{"id":2,"quit":true}\n' | "$PIONC" check --server "$TMP_DIR/diamond/app" | sed -n 1p)"
+[ "$DIA_SRV" = '{"id":1,"ok":true,"diagnostics":[]}' ] || { echo "FAIL: diamond check --server output changed: $DIA_SRV" >&2; exit 1; }
+echo "22. W_DUPLICATE_PACKAGE in check/check --server/lint (git+path, path+path), same-source diamond silent -> OK"
 }
 
 e2e_pair alias_and_warning_cases monorepo_cases
