@@ -379,11 +379,45 @@ esac
 # runtime objects across working directories.
 RT_FLAGS="$RT_FLAGS -ffp-contract=off -g0"
 
-for _rt_flag in $RT_PROBE_FLAGS; do
-  if printf 'int x;\n' | "$CC" -Werror "$_rt_flag" -x c -c - -o /dev/null 2>/dev/null; then
-    RT_FLAGS="$RT_FLAGS $_rt_flag"
+_probe_map_flag=-ffile-prefix-map
+if [ -n "$RT_PROBE_FLAGS" ] || [ "${PRINT_FLAGS:-0}" -eq 0 ]; then
+  _probe_dir="$(mktemp -d)"
+  trap 'wait || true; [ -z "${_probe_dir:-}" ] || rm -rf "$_probe_dir"' EXIT
+  _probe_pids=""
+  _probe_idx=0
+  for _rt_flag in $RT_PROBE_FLAGS; do
+    _probe_idx=$((_probe_idx + 1))
+    (
+      if printf 'int x;\n' | "$CC" -Werror "$_rt_flag" -x c -c - -o /dev/null 2>/dev/null; then
+        : > "$_probe_dir/f.$_probe_idx"
+      fi
+    ) &
+    _probe_pids="$_probe_pids $!"
+  done
+  if [ "$PRINT_FLAGS" -eq 0 ]; then
+    (
+      if "$CC" -Werror "$_probe_map_flag=$ROOT_DIR=." -x c -c - -o "$_probe_dir/map.o" </dev/null 2>/dev/null; then
+        : > "$_probe_dir/map_ok"
+      fi
+    ) &
+    _probe_pids="$_probe_pids $!"
   fi
-done
+  for _probe_pid in $_probe_pids; do
+    wait "$_probe_pid" || true
+  done
+  _probe_idx=0
+  for _rt_flag in $RT_PROBE_FLAGS; do
+    _probe_idx=$((_probe_idx + 1))
+    if [ -f "$_probe_dir/f.$_probe_idx" ]; then
+      RT_FLAGS="$RT_FLAGS $_rt_flag"
+    fi
+  done
+  if [ "$PRINT_FLAGS" -eq 0 ] && [ ! -f "$_probe_dir/map_ok" ]; then
+    _probe_map_flag=-fdebug-prefix-map
+  fi
+  rm -rf "$_probe_dir"
+  trap - EXIT
+fi
 
 PION_RT_EXTRA_CFLAGS="${PION_RT_EXTRA_CFLAGS:-}"
 if [ "$PRINT_FLAGS" -eq 1 ]; then
@@ -680,19 +714,34 @@ if [ "$BUILD_CLI" -eq 1 ]; then
   # in: then no id, and `pionc` keys its cache on its own image, as before.
   CLI_SRC_ID=""
   if [ -z "$PION_RT_EXTRA_CFLAGS" ]; then
-    CLI_SRC_ID="$(
-      _cli_srcs="pion_rt.h pion_prof.h pion_rt.c pion_math.c pion_budget_stub.c pion_cli.c"
-      if [ "$NEED_SIMD_OBJS" -eq 1 ]; then
-        _cli_srcs="$_cli_srcs pion_simd.c"
-        for _simd_member in $SIMD_MEMBERS; do
-          _cli_srcs="$_cli_srcs $_simd_member.c"
-        done
-      fi
-      for _f in $_cli_srcs; do
-        printf '%s %s\n' "$_f" "$(wc -c < "$RT_DIR/$_f" | tr -d ' ')"
-        cat "$RT_DIR/$_f"
-      done | pion_sha256_stdin
-    )"
+    _cli_srcs="pion_rt.h pion_prof.h pion_rt.c pion_math.c pion_budget_stub.c pion_cli.c"
+    if [ "$NEED_SIMD_OBJS" -eq 1 ]; then
+      _cli_srcs="$_cli_srcs pion_simd.c"
+      for _simd_member in $SIMD_MEMBERS; do
+        _cli_srcs="$_cli_srcs $_simd_member.c"
+      done
+    fi
+    if command -v python3 >/dev/null 2>&1 && [ "${MSYS_NO_PATHCONV:-}" != 1 ] && [ "${MSYS2_ARG_CONV_EXCL:-}" != '*' ]; then
+      # shellcheck disable=SC2086
+      CLI_SRC_ID="$(python3 -S -c '
+import hashlib, os, sys
+rt = sys.argv[1]
+h = hashlib.sha256()
+for name in sys.argv[2:]:
+    with open(os.path.join(rt, name), "rb") as f:
+        data = f.read()
+    h.update(f"{name} {len(data)}\n".encode("utf-8"))
+    h.update(data)
+print(h.hexdigest())
+' "$RT_DIR" $_cli_srcs)"
+    else
+      CLI_SRC_ID="$(
+        for _f in $_cli_srcs; do
+          printf '%s %s\n' "$_f" "$(wc -c < "$RT_DIR/$_f" | tr -d ' ')"
+          cat "$RT_DIR/$_f"
+        done | pion_sha256_stdin
+      )"
+    fi
   fi
   # This identifies the checkout for --version only. Never fold it into
   # CLI_SRC_ID, which tracks the runtime sources across unrelated commits.
@@ -743,10 +792,7 @@ fi
 # Only compilation overlaps. Keep flags, diagnostics and archive order
 # deterministic regardless of which translation unit finishes first.
 compile_pids=""
-map_flag=-ffile-prefix-map
-if ! "$CC" -Werror "$map_flag=$ROOT_DIR=." -x c -c - -o "$WORK_DIR/map.o" </dev/null 2>/dev/null; then
-  map_flag=-fdebug-prefix-map
-fi
+map_flag="$_probe_map_flag"
 compile_unit_src() {
   _obj=$1
   _src=$2
@@ -811,11 +857,11 @@ for _rt_member in "$RT_OBJ" "$IO_OBJ" "$MATH_OBJ" "$BUDGET_OBJ"; do
   elif { [ "$STRIP_MODE" = "elf" ] || [ "$STRIP_MODE" = "coff" ]; } && command -v strip >/dev/null 2>&1; then
     strip --strip-unneeded "$_rt_member"
   fi
-  # Normalize archive member permissions inside private 0700 WORK_DIR so Darwin `ar`
-  # headers are deterministic regardless of the caller's umask, while output files
-  # still respect the caller's umask.
-  chmod 0644 "$_rt_member"
 done
+# Normalize archive member permissions inside private 0700 WORK_DIR so Darwin `ar`
+# headers are deterministic regardless of the caller's umask, while output files
+# still respect the caller's umask.
+chmod 0644 "$RT_OBJ" "$IO_OBJ" "$MATH_OBJ" "$BUDGET_OBJ"
 
 RT_LIB_TMP="${RT_LIB}.rt.tmp.$$"
 rm -f "$RT_LIB_TMP"
@@ -836,6 +882,7 @@ fi
 # Strip every SIMD object once: libpionrt_cli.a and libpionrt_simd.a archive
 # the same bytes.
 if [ "$NEED_SIMD_OBJS" -eq 1 ]; then
+  set --
   for _simd_unit in pion_simd $SIMD_MEMBERS; do
     _simd_obj="$WORK_DIR/$_simd_unit.o"
     if [ "$STRIP_MODE" = "darwin" ] && command -v strip >/dev/null 2>&1; then
@@ -846,31 +893,35 @@ if [ "$NEED_SIMD_OBJS" -eq 1 ]; then
       # binutils strip corrupts (causing UCRT RtlUnwindEx/longjmp SIGSEGV).
       strip --strip-unneeded "$_simd_obj"
     fi
-    chmod 0644 "$_simd_obj"
+    set -- "$@" "$_simd_obj"
   done
+  chmod 0644 "$@"
 fi
 
 if [ "$BUILD_CLI" -eq 1 ]; then
   chmod 0644 "$CLI_OBJ"
   CLI_LIB_TMP="${CLI_LIB}.cli.tmp.$$"
   rm -f "$CLI_LIB_TMP"
-  pion_ar "$CLI_LIB_TMP" "$RT_OBJ" "$IO_OBJ" "$MATH_OBJ" "$BUDGET_OBJ" "$CLI_OBJ"
+  set -- "$RT_OBJ" "$IO_OBJ" "$MATH_OBJ" "$BUDGET_OBJ" "$CLI_OBJ"
   if [ -f "$WORK_DIR/pion_cli_link_id.o" ]; then
-    pion_ar "$CLI_LIB_TMP" "$WORK_DIR/pion_cli_link_id.o"
+    set -- "$@" "$WORK_DIR/pion_cli_link_id.o"
   fi
   if [ "$NEED_SIMD_OBJS" -eq 1 ]; then
     for _simd_unit in pion_simd $SIMD_MEMBERS; do
-      pion_ar "$CLI_LIB_TMP" "$WORK_DIR/$_simd_unit.o"
+      set -- "$@" "$WORK_DIR/$_simd_unit.o"
     done
   fi
+  pion_ar "$CLI_LIB_TMP" "$@"
 fi
 
 if [ "$BUILD_SIMD" -eq 1 ]; then
   SIMD_LIB_TMP="${SIMD_LIB}.simd.tmp.$$"
   rm -f "$SIMD_LIB_TMP"
+  set --
   for _simd_unit in pion_simd $SIMD_MEMBERS; do
-    pion_ar "$SIMD_LIB_TMP" "$WORK_DIR/$_simd_unit.o"
+    set -- "$@" "$WORK_DIR/$_simd_unit.o"
   done
+  pion_ar "$SIMD_LIB_TMP" "$@"
 fi
 
 if [ "$UNAME_S" = Darwin ]; then
