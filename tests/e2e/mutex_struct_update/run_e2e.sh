@@ -163,13 +163,83 @@ for KIND in address thread; do
   fi
 done
 
-# Unowned `m.unlock()` and `m.unlock(v)` must trap fail-closed on native and Wasm32.
-for CASE in unlock_bare unlock_val; do
-  if [ "$CASE" = "unlock_bare" ]; then
-    CALL="m.unlock()"
-  else
-    CALL="m.unlock(99)"
-  fi
+# `m.set(...)` inside `with_lock` / `update` (direct, through an alias, a helper, a
+# nested closure and a closure variable) replaces the value the callback still
+# borrows: the callback keeps its own reference until it returns.
+cat > "$TMP_DIR/inset.pion" <<'EOF'
+struct St {
+  mut xs : Array[Int]
+  mut name : String
+}
+
+fn swap_it(m : Mutex[Array[Int]]) -> Unit { m.set([]) }
+
+fn call_it(f : () -> Unit) -> Unit { f() }
+
+fn grow(v : Array[Int], n : Int) -> Int {
+  let mut i = 0
+  while i < n {
+    v.push(i)
+    i = i + 1
+  }
+  v.length()
+}
+
+pub fn main(world : World) -> Int {
+  let m : Mutex[Array[Int]] = Mutex::new([1, 2, 3])
+  let a = m.with_lock(fn(v : Array[Int]) -> Int { m.set([]); v.push(1); grow(v, 9) })
+  let b = m.with_lock(fn(v : Array[Int]) -> Int { swap_it(m); grow(v, 9) })
+  let n = m
+  let c = m.with_lock(fn(v : Array[Int]) -> Int { n.set([9]); grow(v, 9) })
+  let d = m.with_lock(fn(v : Array[Int]) -> Int { call_it(fn() { m.set([7, 7]) }); grow(v, 9) })
+  let cb = fn(v : Array[Int]) -> Int { m.set([5]); grow(v, 9) }
+  let e = m.with_lock(cb)
+  m.update(fn(v : Array[Int]) -> Array[Int] { m.set([1, 1, 1, 1]); v.push(8); v })
+  let f = m.with_lock(fn(v : Array[Int]) -> Int { v.length() })
+  let q : Mutex[St] = Mutex::new(St::{ xs: [1], name: "a" + f.to_string() })
+  let g = q.with_lock(fn(s : St) -> String {
+    let ys = s.xs
+    q.set(St::{ xs: [], name: "b" + f.to_string() })
+    ys.push(4)
+    s.name = s.name + "z"
+    s.name + ys.length().to_string()
+  })
+  let h = q.with_lock(fn(s : St) -> String { s.name })
+  io_println(
+    world,
+    "INSET " + a.to_string() + "," + b.to_string() + "," + c.to_string() + "," + d.to_string() + "," +
+    e.to_string() + "," + f.to_string() + " " + g + " " + h,
+  )
+  0
+}
+EOF
+INSET_EXPECT="INSET 13,9,9,10,11,2 a2z2 b2"
+inset_check() {
+  [ "$2" = "$INSET_EXPECT" ] || { echo "FAIL: set inside with_lock $1: $2 (want $INSET_EXPECT)" >&2; exit 1; }
+  echo "set inside with_lock $1 -> $2"
+}
+inset_check dev "$(PION_CACHE_DIR="$CAS_DIR/inset" "$PIONC" run "$TMP_DIR/inset.pion")"
+PION_CACHE_DIR="$CAS_DIR/inset" "$PIONC" build --release -o "$TMP_DIR/inset_rel" "$TMP_DIR/inset.pion"
+inset_check release "$("$TMP_DIR/inset_rel")"
+if [ -x "$TMP_DIR/cc_address.sh" ]; then
+  CC="$TMP_DIR/cc_address.sh" PION_RT_LIB="$TMP_DIR/libpionrt_address.a" PION_CACHE_DIR="$CAS_DIR/address" \
+    "$PIONC" build --release -o "$TMP_DIR/inset_asan" "$TMP_DIR/inset.pion"
+  inset_check asan "$("$TMP_DIR/inset_asan")"
+fi
+if command -v node >/dev/null 2>&1; then
+  inset_check wasm32 "$(PION_CACHE_DIR="$CAS_DIR/inset_w" "$PIONC" run --target wasm32 "$TMP_DIR/inset.pion")"
+fi
+
+# Unowned `m.unlock()` and `m.unlock(v)`, and locking a mutex this thread already
+# holds, must trap fail-closed on native and Wasm32.
+for CASE in unlock_bare unlock_val relock relock_bare relock_inner; do
+  case "$CASE" in
+    unlock_bare) CALL="m.unlock()" ;;
+    unlock_val) CALL="m.unlock(99)" ;;
+    relock) CALL="let _ = m.with_lock(fn(a : Int) -> Int { m.with_lock(fn(b : Int) -> Int { a + b }) })" ;;
+    relock_bare) CALL="let _ = m.lock(); let _ = m.lock()" ;;
+    relock_inner) CALL="let _ = m.with_lock(fn(_a : Int) -> Int { let _ = m.lock(); 0 })" ;;
+  esac
   cat > "$TMP_DIR/$CASE.pion" <<EOF
 pub fn main() -> Int {
   let m : Mutex[Int] = Mutex::new(1)
@@ -180,11 +250,11 @@ EOF
   PION_CACHE_DIR="$CAS_DIR/trap" "$PIONC" build --release -o "$TMP_DIR/${CASE}_bin" "$TMP_DIR/$CASE.pion"
   TRC=0
   "$TMP_DIR/${CASE}_bin" >/dev/null 2>&1 || TRC=$?
-  [ "$TRC" -ne 0 ] || { echo "FAIL: native $CASE must trap on unowned unlock" >&2; exit 1; }
+  [ "$TRC" -ne 0 ] || { echo "FAIL: native $CASE must trap" >&2; exit 1; }
   if command -v node >/dev/null 2>&1; then
     WRC=0
     PION_CACHE_DIR="$CAS_DIR/trap_w" "$PIONC" run --target wasm32 "$TMP_DIR/$CASE.pion" >/dev/null 2>&1 || WRC=$?
-    [ "$WRC" -ne 0 ] || { echo "FAIL: wasm32 $CASE must trap on unowned unlock" >&2; exit 1; }
+    [ "$WRC" -ne 0 ] || { echo "FAIL: wasm32 $CASE must trap" >&2; exit 1; }
   fi
 done
 
@@ -406,4 +476,4 @@ if command -v node >/dev/null 2>&1; then
   cb_check wasm32 "$(PION_CACHE_DIR="$CAS_DIR/cb_w" "$PIONC" run --target wasm32 "$TMP_DIR/cbnone.pion")"
 fi
 
-echo "[PASS] mutex_struct_update (dev + release + wasm32 + ASan + TSan + lint + xpkg-lock + callback untyped None)"
+echo "[PASS] mutex_struct_update (set in with_lock + traps + dev + release + wasm32 + ASan + TSan + lint + xpkg-lock + callback untyped None)"

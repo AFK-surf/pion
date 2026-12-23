@@ -31,6 +31,109 @@ node_each_rt() {
   node "$EACH_RT" "$PION_WASM_RT" "$PION_WASM_RT_WEB" -- "$@"
 }
 
+echo "=== P29-C host runtime memory safety (bytes_copy_to_ptr, map_get, str_from_cstr, mutex) ==="
+# No module: a bare memory and a stub table (slot 1 is a drop function) drive each runtime's imports.
+node_each_rt '
+import { pathToFileURL } from "node:url";
+const [rtPath] = process.argv.slice(1);
+const name = rtPath.split("/").pop();
+const { createPionRuntime } = await import(pathToFileURL(rtPath).href);
+const rt = createPionRuntime({ println() {}, eprintln() {} });
+const memory = new WebAssembly.Memory({ initial: 64 });
+let onDrop = null;
+rt.bindExports({ memory, __heap_base: 0x220000, __indirect_function_table: { get: (i) => (i === 1 ? (p) => onDrop(p) : null) } });
+const R = rt.imports.pion_rt;
+const u8 = () => new Uint8Array(memory.buffer);
+const dv = () => new DataView(memory.buffer);
+let bad = 0;
+const ok = (c, what) => { if (!c) { bad++; console.error("FAIL (" + name + "): " + what); } };
+const traps = (f, re, what) => {
+  let e = null;
+  try { f(); } catch (x) { e = x; }
+  ok(e !== null && re.test(String(e.message)), what + ": want a panic matching " + re + ", got " + (e ? e.message : "no panic"));
+};
+
+// bytes_copy_to_ptr: the source range is checked against the length, dst against null.
+const src = 1024n, dst = 4096;
+u8().set([1, 2, 3, 4], Number(src));
+const b = R.pion_bytes_from_ptr(src, 4n);
+const clean = () => { u8().fill(0xee, dst - 8, dst + 16); };
+const untouched = () => u8().subarray(dst - 8, dst + 16).every((x) => x === 0xee);
+const I64_MAX = 0x7fffffffffffffffn;
+for (const [off, len] of [[0n, 5n], [1n, 4n], [5n, 0n], [-1n, 2n], [0n, -1n], [4n, 1n], [1n, I64_MAX], [I64_MAX, 1n]]) {
+  clean();
+  traps(() => R.pion_bytes_copy_to_ptr(b, off, BigInt(dst), len), /oob|out of bounds/, "bytes_copy_to_ptr off=" + off + " len=" + len);
+  ok(untouched(), "bytes_copy_to_ptr off=" + off + " len=" + len + " wrote to dst");
+}
+traps(() => R.pion_bytes_copy_to_ptr(b, 0n, 0n, 1n), /null dst/, "bytes_copy_to_ptr null dst");
+traps(() => R.pion_bytes_copy_to_ptr(0n, 0n, BigInt(dst), 1n), /oob|out of bounds/, "bytes_copy_to_ptr null source");
+// dst outside memory: no write counted from the end, no copy cut short.
+const top = BigInt(memory.buffer.byteLength);
+const tail = () => u8().subarray(Number(top) - 8);
+for (const d of [-4n, -1n, top - 3n, top, 0x100000000n, 0x100001000n, I64_MAX]) {
+  tail().fill(0xee);
+  clean();
+  traps(() => R.pion_bytes_copy_to_ptr(b, 0n, d, 4n), /oob|out of bounds/, "bytes_copy_to_ptr dst=" + d);
+  ok(untouched() && tail().every((x) => x === 0xee), "bytes_copy_to_ptr dst=" + d + " wrote to memory");
+}
+R.pion_bytes_copy_to_ptr(b, 0n, top - 4n, 4n);
+ok(tail().subarray(4).join() === "1,2,3,4", "bytes_copy_to_ptr up to the end of memory");
+clean();
+R.pion_bytes_copy_to_ptr(b, 4n, 0n, 0n);
+R.pion_bytes_copy_to_ptr(b, 1n, BigInt(dst), 3n);
+ok([...u8().subarray(dst - 1, dst + 4)].join() === "238,2,3,4,238", "bytes_copy_to_ptr in-range copy");
+
+// map_get: a missing key panics, a present one (0 included) reads back.
+const m = R.pion_map_new(0);
+const k = R.pion_str_from_cstr(src, 4n), k2 = R.pion_str_from_cstr(src, 3n);
+traps(() => R.pion_map_get(m, k), /map key not found/, "map_get on an empty map");
+R.pion_map_set(m, k, 0n);
+ok(R.pion_map_get(m, k) === 0n, "map_get present key");
+traps(() => R.pion_map_get(m, k2), /map key not found/, "map_get missing key");
+
+// str_from_cstr: a negative length gives "" and never reaches the header of the
+// new object or a neighbour.
+for (const len of [-1n, -9n, -32n, -1000n]) {
+  const before = R.pion_str_from_cstr(src, 4n);
+  const s = R.pion_str_from_cstr(src, len);
+  const h = Number(s) - 24;
+  ok(R.pion_str_len(s) === 0n && u8()[Number(s) + 8] === 0, "str_from_cstr len=" + len + " is not empty");
+  ok(dv().getUint32(h, true) === 1 && dv().getUint32(h + 4, true) === 1 && dv().getUint16(h + 12, true) === 1,
+    "str_from_cstr len=" + len + " damaged its header");
+  ok(R.pion_str_len(before) === 4n && u8()[Number(before) + 8 + 3] === 4, "str_from_cstr len=" + len + " damaged a neighbour");
+}
+ok(R.pion_str_len(R.pion_str_from_cstr(0n, 4n)) === 0n, "str_from_cstr of a null pointer is not empty");
+
+// mutex_set_and_unlock: the old value is dropped after the new one is stored
+// and the lock released; without the lock it panics and changes nothing.
+const oldV = R.pion_alloc(8, 4, 1n), newV = R.pion_alloc(8, 4, 0n);
+const mu = R.pion_mutex_new(oldV, 1);
+R.pion_rc_dec(oldV); // the mutex holds the only reference
+let seen = null;
+onDrop = (p) => {
+  const val = dv().getBigInt64(Number(mu), true), locked = dv().getInt32(Number(mu) + 12, true);
+  seen = { p: p === oldV, val: val === newV, locked };
+};
+traps(() => R.pion_mutex_set_and_unlock(mu, newV), /without holding lock/, "set_and_unlock without the lock");
+ok(seen === null && dv().getBigInt64(Number(mu), true) === oldV, "set_and_unlock without the lock changed the value");
+ok(R.pion_mutex_lock(mu) === oldV, "mutex_lock value");
+traps(() => R.pion_mutex_lock(mu), /mutex reentry/, "mutex_lock of a held mutex");
+const order = [];
+const setVal = DataView.prototype.setBigInt64, setI32 = DataView.prototype.setInt32;
+DataView.prototype.setBigInt64 = function (a, v, e) { if (a === Number(mu)) order.push("store"); return setVal.call(this, a, v, e); };
+DataView.prototype.setInt32 = function (a, v, e) { if (a === Number(mu) + 12) order.push("unlock"); return setI32.call(this, a, v, e); };
+const drop0 = onDrop;
+onDrop = (p) => { order.push("drop"); drop0(p); };
+try { R.pion_mutex_set_and_unlock(mu, newV); } finally {
+  DataView.prototype.setBigInt64 = setVal;
+  DataView.prototype.setInt32 = setI32;
+}
+ok(order.join() === "store,unlock,drop", "set_and_unlock order: " + order.join());
+ok(seen && seen.p && seen.val && seen.locked === 0, "set_and_unlock state at the drop: " + JSON.stringify(seen));
+if (bad) process.exit(1);
+console.log("  host runtime memory safety (" + name + "): OK");
+' @RT@
+
 # The sections are independent (own files in $TMP_DIR, shared CAS): run them as
 # four concurrent groups; a failing group prints its log and fails the suite.
 SEG_PIDS=""
@@ -10071,6 +10174,34 @@ pub extern "C" fn p2_bytes_copy_oob() -> Int = "p2_bytes_copy_oob" {
 }
 EOF
 
+cat > "$P2_DIR/safety_plugin.pion" <<'EOF'
+pub extern "C" fn sp_alloc(n : Int64) -> Ptr = "sp_alloc" { ptr_alloc(n) }
+
+pub extern "C" fn sp_view_len(v : StrView) -> Int = "sp_view_len" { v.to_string().length() }
+
+pub extern "C" fn sp_copy_to(dst : Ptr, n : Int) -> Int = "sp_copy_to" {
+  bytes_copy_to_ptr("abcd".to_bytes(), 0, dst, n)
+  1
+}
+
+pub extern "C" fn sp_lock_twice(again : Int) -> Int = "sp_lock_twice" {
+  let m : Mutex[Int] = Mutex::new(7)
+  let a = m.lock()
+  if again == 0 { m.unlock() }
+  let b = m.lock()
+  m.unlock()
+  a + b
+}
+
+pub extern "C" fn sp_lock_inside(again : Int) -> Int = "sp_lock_inside" {
+  let m : Mutex[Int] = Mutex::new(7)
+  m.with_lock(fn(v : Int) -> Int {
+    if again == 1 { let _ = m.lock() }
+    v
+  })
+}
+EOF
+
 cat > "$P2_DIR/shadow_p2.pion" <<'EOF'
 pub extern "C" fn my_aload(a : Ptr) -> Int64 = "pion_atomic_load" {
   let _ = a
@@ -10085,6 +10216,8 @@ PION_CACHE_DIR="$P2_DIR/cas_dev" "$PIONC" build --target wasm32 --no-main "$P2_D
 PION_CACHE_DIR="$P2_DIR/cas_rel" "$PIONC" build --release --target wasm32 --no-main "$P2_DIR/full_plugin.pion" -o "$P2_DIR/full_plugin_rel.wasm"
 PION_CACHE_DIR="$P2_DIR/cas_sc" "$PIONC" build --release --target wasm32 "$P2_DIR/scope_plugin.pion" -o "$P2_DIR/scope_plugin.wasm"
 PION_CACHE_DIR="$P2_DIR/cas_simd" "$PIONC" build --release --target wasm32 --no-main "$P2_DIR/simd_and_bytes_plugin.pion" -o "$P2_DIR/simd_and_bytes_plugin.wasm"
+PION_CACHE_DIR="$P2_DIR/cas_sf" "$PIONC" build --target wasm32 --no-main "$P2_DIR/safety_plugin.pion" -o "$P2_DIR/safety_dev.wasm"
+PION_CACHE_DIR="$P2_DIR/cas_sf" "$PIONC" build --release --target wasm32 --no-main "$P2_DIR/safety_plugin.pion" -o "$P2_DIR/safety_rel.wasm"
 PION_CACHE_DIR="$P2_DIR/cas_sh" "$PIONC" build --release --target wasm32 --no-main "$P2_DIR/shadow_p2.pion" -o "$P2_DIR/shadow_p2.wasm"
 
 for wp in "$P2_DIR/full_plugin_dev.wasm" "$P2_DIR/full_plugin_rel.wasm"; do
@@ -10184,6 +10317,45 @@ try { inst.exports.p2_bytes_copy_oob(); } catch (e) { oobCaught = String(e).incl
 if (!oobCaught) { console.error("FAIL Wave P2 bytes_copy_to_ptr OOB did not call pion_panic_oob"); process.exit(1); }
 console.log("  wave_p2_simd_bytes (imports=[" + impNames.join(",") + "] no-js-rt oob=ok): OK");
 ' "$P2_DIR/simd_and_bytes_plugin.wasm"
+
+# The runtime functions compiled into the module itself (no host runtime is linked).
+node -e '
+const fs = require("fs");
+for (const path of process.argv.slice(1)) {
+  const mod = new WebAssembly.Module(fs.readFileSync(path));
+  const fail = (what) => { console.error("FAIL Wave P2 safety (" + path.split("/").pop() + "): " + what); process.exit(1); };
+  const own = WebAssembly.Module.imports(mod).filter((x) => !/^(__pion_rt_abi_v6|pion_panic|pion_panic_oob)$/.test(x.name));
+  if (own.length) fail("unexpected imports " + JSON.stringify(own));
+  const exp = new WebAssembly.Instance(mod, { pion_rt: {
+    __pion_rt_abi_v6() {}, pion_panic() { throw new Error("panic"); }, pion_panic_oob() { throw new Error("oob"); },
+  } }).exports;
+  const dv = () => new DataView(exp.memory.buffer);
+  const traps = (f, what) => { try { f(); } catch { return; } fail(what + " did not trap"); };
+  // A view of a null pointer: the String made from it is empty, not 5 bytes of old heap.
+  const v = Number(exp.sp_alloc(64n)) + 24;
+  const view = (ptr, len) => {
+    dv().setUint32(v - 16, 1, true);
+    dv().setUint16(v - 10, 3, true); // frozen and immortal: RC leaves it alone
+    dv().setBigInt64(v + 8, ptr, true);
+    dv().setBigInt64(v + 16, len, true);
+    return BigInt(v);
+  };
+  if (exp.sp_view_len(view(BigInt(v), 5n)) !== 5) fail("view of 5 bytes");
+  for (const len of [5n, 1n, 0n, -1n]) if (exp.sp_view_len(view(0n, len)) !== 0) fail("null view of len " + len + " is not empty");
+  // dst is a 32-bit address other than 0.
+  const d = Number(exp.sp_alloc(16n));
+  if (exp.sp_copy_to(BigInt(d), 4) !== 1 || dv().getUint32(d, true) !== 0x64636261) fail("copy to dst");
+  const low = dv().getUint32(0, true), at = dv().getUint32(d, true);
+  for (const bad of [0n, 1n << 32n, (1n << 32n) + BigInt(d), -(1n << 32n), -4n]) traps(() => exp.sp_copy_to(bad, 4), "copy to dst=" + bad);
+  if (dv().getUint32(0, true) !== low || dv().getUint32(d, true) !== at) fail("a rejected copy wrote to memory");
+  exp.sp_copy_to(0n, 0);
+  // A held mutex cannot be locked again.
+  if (exp.sp_lock_twice(0) !== 14 || exp.sp_lock_inside(0) !== 7) fail("lock in turn");
+  traps(() => exp.sp_lock_twice(1), "lock() of a held mutex");
+  traps(() => exp.sp_lock_inside(1), "lock() inside with_lock");
+}
+console.log("  wave_p2_safety (null view, dst address, mutex reentry; dev + release, no-js-rt): OK");
+' "$P2_DIR/safety_dev.wasm" "$P2_DIR/safety_rel.wasm"
 
 node -e '
 const fs = require("fs");

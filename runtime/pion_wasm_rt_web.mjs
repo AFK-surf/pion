@@ -508,8 +508,10 @@ export function createPionRuntime(opts = {}) {
   const pion_debug_assert = (c, m, f, l) => { if ((c | 0) === 0) fail(`assert failed at ${readCStr(f)}:${l}: ${readStr(m)}`); };
 
   function pion_str_from_cstr(cp, len) {
-    const n = Number(len), src = pNum(cp), o = pion_alloc_uninit(9 + n, TAG_STRING, 0n), d = pNum(o); sync();
-    s64(d, n); if (n > 0 && src) u8.copyWithin(d + 8, src, src + n); u8[d + 8 + n] = 0; return o;
+    const src = pNum(cp), n = src ? Math.max(0, Number(len)) : 0;
+    if (n > 0x7FFFFFEF) pionDie("container length exceeds maximum");
+    const o = pion_alloc_uninit(9 + n, TAG_STRING, 0n), d = pNum(o); sync();
+    s64(d, n); if (n > 0) u8.copyWithin(d + 8, src, src + n); u8[d + 8 + n] = 0; return o;
   }
   const pion_str_len = (s) => { const p = pNum(s); if (!p) return 0n; sync(); return g64(p); };
   function pion_str_byte_at(s, idx) {
@@ -722,8 +724,14 @@ export function createPionRuntime(opts = {}) {
     return o;
   }
   function pion_bytes_copy_to_ptr(b, off, dp0, len) {
-    const pb = pNum(b), dst = pNum(dp0), n = Math.max(0, Number(len)), o = Math.max(0, Number(off)); sync();
-    const src = Number(g64(pb + 16)); if (n && dst && src) u8.copyWithin(dst, src + o, src + o + n);
+    const pb = pNum(b), d = BigInt(dp0), n = BigInt(len), o = BigInt(off); sync();
+    const bl = pb ? g64(pb) : 0n;
+    if (o < 0n || n < 0n || o > bl || n > bl - o) pion_panic_oob(o + n, bl);
+    if (n === 0n) return;
+    if (d === 0n) pionDie("null dst in bytes_copy_to_ptr");
+    // copyWithin would count a negative dst from the end and cut a long copy short.
+    if (d < 0n || d > BigInt(u8.length) - n) pion_panic_oob(d + n, BigInt(u8.length));
+    const src = Number(g64(pb + 16) + o); u8.copyWithin(Number(d), src, src + Number(n));
   }
   function pion_bytes_blit(srcData, srcLen, srcOff, dstObj, dstOff, len) {
     const sl = BigInt(srcLen), so = BigInt(srcOff), doff = BigInt(dstOff), n = BigInt(len);
@@ -988,7 +996,7 @@ export function createPionRuntime(opts = {}) {
   }
   const pion_map_has = (m, k) => (mapSlot(pNum(m), k) >= 0 ? 1 : 0);
   function pion_map_get(m, k) {
-    const p = pNum(m), sl = mapSlot(p, k); if (sl < 0) return 0n; sync();
+    const p = pNum(m), sl = mapSlot(p, k); if (sl < 0) pionDie("map key not found"); sync();
     return g64(Number(g64(p + 24)) + sl * 32 + 16);
   }
   function pion_map_try_get(m, k, outP) {
@@ -1130,18 +1138,27 @@ export function createPionRuntime(opts = {}) {
     if (valIsObj && initVal !== 0n) pion_rc_inc(initVal); sync();
     s64(p, initVal); s32(p + 8, valIsObj | 0); s32(p + 12, 0); return o;
   }
-  const pion_mutex_lock = (m) => { const p = pNum(m); sync(); s32(p + 12, 1); return g64(p); };
-  function pion_mutex_set(m, newVal) {
-    const p = pNum(m); sync(); const isObj = g32(p + 8), old = g64(p);
+  const pion_mutex_lock = (m) => {
+    const p = pNum(m); sync();
+    if (g32(p + 12)) pionDie("mutex reentry");
+    s32(p + 12, 1); return g64(p);
+  };
+  const MUTEX_NOT_HELD = "pion panic: mutex unlock called without holding lock";
+  function mutexSet(m, newVal, unlock) {
+    const p = pNum(m); sync();
+    if (unlock && !g32(p + 12)) throw new Error(MUTEX_NOT_HELD);
+    const isObj = g32(p + 8), old = g64(p);
     if (isObj && newVal !== 0n) pion_rc_inc(newVal); sync();
-    s64(p, newVal); if (isObj && old !== 0n) pion_rc_dec(old);
+    s64(p, newVal); if (unlock) s32(p + 12, 0);
+    if (isObj && old !== 0n) pion_rc_dec(old); // last, outside the lock, as in pion_rt.c
   }
+  const pion_mutex_set = (m, v) => mutexSet(m, v, false);
   const pion_mutex_unlock = (m) => {
     const p = pNum(m); sync();
-    if (!g32(p + 12)) throw new Error("pion panic: mutex unlock called without holding lock");
+    if (!g32(p + 12)) throw new Error(MUTEX_NOT_HELD);
     s32(p + 12, 0);
   };
-  const pion_mutex_set_and_unlock = (m, v) => { pion_mutex_unlock(m); pion_mutex_set(m, v); };
+  const pion_mutex_set_and_unlock = (m, v) => mutexSet(m, v, true);
   function pion_atomic_new(initVal) { const o = pion_alloc(8, TAG_ATOMIC, 0n); sync(); s64(pNum(o), initVal); return o; }
   const pion_atomic_load = (a) => (sync(), g64(pNum(a)));
   const pion_atomic_store = (a, v) => { sync(); s64(pNum(a), v); };

@@ -2324,6 +2324,161 @@ static int test_tl_st_enter(void) {
     return 0;
 }
 
+#ifndef _WIN32
+static _Atomic int g_mt_switch_freezing = 0;
+static _Atomic int g_mt_switch_returned = 0;
+static void *g_mt_switch_roots[2];
+
+static int mt_switch_immortal(void *obj) {
+    PionHeader *h = ((PionHeader *)obj) - 1;
+    return (atomic_load((_Atomic uint16_t *)&h->flags) & PION_FLAG_IMMORTAL) != 0;
+}
+
+static void mt_switch_drop(void *obj) { (void)obj; }
+
+/* Runs on the switching thread while its roots are still being frozen. Gives
+ * the other pion_enter_mt() call time to return if it does not wait. */
+static void mt_switch_freeze(void *obj) {
+    (void)obj;
+    atomic_store(&g_mt_switch_freezing, 1);
+    for (int i = 0; i < 20000 && !atomic_load(&g_mt_switch_returned); i++) sched_yield();
+}
+
+static void *mt_switch_second(void *arg) {
+    (void)arg;
+    while (!atomic_load(&g_mt_switch_freezing)) sched_yield();
+    pion_enter_mt();
+    int good = mt_switch_immortal(g_mt_switch_roots[0]) && mt_switch_immortal(g_mt_switch_roots[1]);
+    atomic_store(&g_mt_switch_returned, 1);
+    /* What the wait is for: RC on a root from a thread that does not own it. */
+    if (good) {
+        for (int i = 0; i < 2; i++) {
+            pion_rc_inc(g_mt_switch_roots[i]);
+            pion_rc_dec(g_mt_switch_roots[i]);
+        }
+    }
+    return good ? &g_mt_switch_roots : NULL;
+}
+#endif
+
+/* `--mt-switch`: pion_enter_mt() called while another thread is switching
+ * returns only once every deferred root is immortal. */
+static int test_mt_switch(void) {
+#ifndef _WIN32
+    static const PionTypeOps ops = { mt_switch_drop, mt_switch_freeze };
+    assert(pion_mt_flag == 0u);
+    g_mt_switch_roots[0] = pion_alloc(16, (uint16_t)(PION_TAG_STRUCT | PION_FLAG_DROP_OPS),
+                                      (PionDropFn)(const void *)&ops);
+    g_mt_switch_roots[1] = pion_str_from_cstr("root", 4);
+    for (int i = 0; i < 2; i++) {
+        pion_rc_immortalize(g_mt_switch_roots[i]);
+        assert(!mt_switch_immortal(g_mt_switch_roots[i])); /* deferred until MT */
+    }
+    pthread_t th;
+    void *res = NULL;
+    assert(pthread_create(&th, NULL, mt_switch_second, NULL) == 0);
+    pion_enter_mt();
+    assert(pthread_join(th, &res) == 0);
+    if (res == NULL) {
+        fprintf(stderr, "FAIL mt_switch: pion_enter_mt returned before every root was immortal\n");
+        return 1;
+    }
+#endif
+    printf("[PASS] mt_switch (a concurrent pion_enter_mt waits for the immortal roots)\n");
+    return 0;
+}
+
+static void *g_imm_race_obj;
+
+static void imm_race_worker(void *arg) {
+    pion_rc_inc(arg);
+    for (int i = 0; i < 2000; i++) {
+        pion_rc_inc(g_imm_race_obj);
+        if (i == 1000) pion_rc_immortalize(g_imm_race_obj);
+        pion_rc_dec(g_imm_race_obj);
+    }
+    pion_rc_dec(arg);
+}
+
+/* Threads that share a frozen object may mark it immortal at once, while others
+ * still count it (TSan checks the header accesses). */
+static void test_mt_immortalize_race(void) {
+    void *arg = pion_atomic_new(0);
+    for (int round = 0; round < 8; round++) {
+        g_imm_race_obj = pion_mutex_new(round, 0); /* frozen from birth */
+        PionHeader *h = ((PionHeader *)g_imm_race_obj) - 1;
+        assert(h->owner_tid == 0u && (h->flags & PION_FLAG_IMMORTAL) == 0u);
+        void *sc = pion_scope_begin();
+        for (int i = 0; i < 4; i++) pion_scope_spawn(sc, imm_race_worker, arg);
+        pion_scope_end(sc);
+        assert((h->flags & (PION_FLAG_IMMORTAL | PION_FLAG_FROZEN)) == (PION_FLAG_IMMORTAL | PION_FLAG_FROZEN));
+        assert(h->owner_tid == 0u);
+        assert(pion_mutex_lock(g_imm_race_obj) == round);
+        pion_mutex_unlock(g_imm_race_obj);
+        h->flags &= (uint16_t)~PION_FLAG_IMMORTAL; /* free it: LSan */
+        atomic_store(&h->shared_rc, 1u);
+        pion_rc_dec(g_imm_race_obj);
+    }
+    /* A static object is immortal already and may live in read-only memory. */
+    static const struct { PionHeader h; int64_t v; } ro = {
+        { 0, 0, 1, PION_TAG_STRUCT, PION_FLAG_FROZEN | PION_FLAG_IMMORTAL, NULL }, 7 };
+    pion_rc_immortalize((void *)(uintptr_t)&ro.v);
+    assert(ro.v == 7);
+    pion_rc_dec(arg);
+    printf("[PASS] mt_immortalize_race (concurrent immortalize + RC on a frozen object)\n");
+}
+
+static void *g_imm_read_objs[3]; /* frozen: a node with a drop_fn, a String, a Bytes */
+static void *g_imm_read_lock;    /* guards the Bytes, as Mutex[Bytes] does */
+
+static void imm_read_worker(void *arg) {
+    pion_rc_inc(arg);
+    void *map = pion_map_new(0);
+    pion_map_set(map, g_imm_read_objs[1], 5);
+    for (int i = 0; i < 200; i++) {
+        void *arr = pion_arr_new(3, 1);
+        for (int k = 0; k < 3; k++) pion_arr_push(arr, (int64_t)(uintptr_t)g_imm_read_objs[k]);
+        pion_rc_dec(arr);
+        assert(pion_map_get(map, g_imm_read_objs[1]) == 5);
+        (void)pion_mutex_lock(g_imm_read_lock);
+        void *im = pion_bytes_take_imm(g_imm_read_objs[2]);
+        pion_mutex_unlock(g_imm_read_lock);
+        pion_rc_dec(im);
+        if (i == 100) {
+            for (int k = 0; k < 3; k++) pion_rc_immortalize(g_imm_read_objs[k]);
+        }
+    }
+    pion_rc_dec(map);
+    pion_rc_dec(arg);
+}
+
+/* Every other place that reads the flags of a frozen object while a thread may
+ * mark it immortal: array drop, the map lookup hint, Bytes::take_imm and the
+ * walk of pion_rc_immortalize itself (TSan). */
+static void test_mt_immortalize_readers(void) {
+    void *arg = pion_atomic_new(0);
+    for (int round = 0; round < 8; round++) {
+        g_imm_read_objs[0] = test_node_new(round, NULL);
+        g_imm_read_objs[1] = pion_str_from_cstr("shared", 6);
+        g_imm_read_objs[2] = pion_bytes_new(4);
+        g_imm_read_lock = pion_mutex_new(0, 0);
+        for (int k = 0; k < 3; k++) pion_rc_freeze(g_imm_read_objs[k]);
+        void *sc = pion_scope_begin();
+        for (int i = 0; i < 4; i++) pion_scope_spawn(sc, imm_read_worker, arg);
+        pion_scope_end(sc);
+        for (int k = 0; k < 3; k++) {
+            PionHeader *h = ((PionHeader *)g_imm_read_objs[k]) - 1;
+            assert((h->flags & (PION_FLAG_IMMORTAL | PION_FLAG_FROZEN)) == (PION_FLAG_IMMORTAL | PION_FLAG_FROZEN));
+            h->flags &= (uint16_t)~PION_FLAG_IMMORTAL; /* free it: LSan */
+            atomic_store(&h->shared_rc, 1u);
+            pion_rc_dec(g_imm_read_objs[k]);
+        }
+        pion_rc_dec(g_imm_read_lock);
+    }
+    pion_rc_dec(arg);
+    printf("[PASS] mt_immortalize_readers (array drop, map hint, take_imm, freeze walk)\n");
+}
+
 /* `--tl-st-foreign`: a fresh ST process whose main thread owns #thread_local
  * objects; a raw foreign thread then forces MT without stealing tid 1. */
 static int test_tl_st_foreign(void) {
@@ -11335,12 +11490,102 @@ static void rc_owner_run_foreign(const char *mode) {
 #endif
 }
 
+#if defined(PION_TEST_SCOPE_REAP_HOOK) && !defined(_WIN32)
+void pion_test_set_next_tid(uint64_t tid);
+
+static void *rt_limit_tid_thread(void *arg) {
+    (void)arg;
+    return (void *)(uintptr_t)pion_cur_tid();
+}
+
+static uint64_t rt_limit_thread_tid(void) {
+    pthread_t th;
+    void *tid = NULL;
+    assert(pthread_create(&th, NULL, rt_limit_tid_thread, NULL) == 0);
+    assert(pthread_join(th, &tid) == 0);
+    return (uint64_t)(uintptr_t)tid;
+}
+#endif
+
+/* Children that must abort at a runtime limit, each started in a fresh ST
+ * process. Returns only when the mode is not one of these. */
+static void rt_limit_death_child(const char *mode) {
+    const uint32_t last = 0x7FFFFFFFu; /* the highest count that is still valid */
+    if (strncmp(mode, "limit_", 6) != 0) return;
+    const char *op = mode + 6;
+#ifndef _WIN32
+    alarm(60); /* a missing reentry check deadlocks: die without the message */
+#endif
+    void *slots[1] = { test_node_new(1, NULL) };
+    PionHeader *h = ((PionHeader *)slots[0]) - 1;
+    if (strcmp(op, "shared_st") == 0 || strcmp(op, "shared_mt") == 0) {
+        pion_rc_freeze(slots[0]);
+        if (strcmp(op, "shared_mt") == 0) pion_enter_mt();
+        atomic_store(&h->shared_rc, last - 1u);
+        pion_rc_inc(slots[0]);
+        assert(atomic_load(&h->shared_rc) == last);
+        pion_rc_inc(slots[0]);
+    } else if (strcmp(op, "mask_st") == 0 || strcmp(op, "mask_mt") == 0) {
+        pion_rc_freeze(slots[0]);
+        if (strcmp(op, "mask_mt") == 0) pion_enter_mt();
+        atomic_store(&h->shared_rc, last - 1u);
+        pion_rc_inc_mask(slots, 1u);
+        assert(atomic_load(&h->shared_rc) == last);
+        pion_rc_inc_mask(slots, 1u);
+    } else if (strcmp(op, "mask_local_st") == 0 || strcmp(op, "mask_local_mt") == 0) {
+        if (strcmp(op, "mask_local_mt") == 0) pion_enter_mt();
+        h->local_rc = last - 1u;
+        pion_rc_inc_mask(slots, 1u);
+        assert(h->local_rc == last);
+        pion_rc_inc_mask(slots, 1u);
+    } else if (strcmp(op, "local_mt") == 0) {
+        pion_enter_mt();
+        h->local_rc = last - 1u;
+        pion_rc_inc(slots[0]);
+        assert(h->local_rc == last);
+        pion_rc_inc(slots[0]);
+    } else if (strcmp(op, "freeze_st") == 0 || strcmp(op, "freeze_mt") == 0) {
+        if (strcmp(op, "freeze_mt") == 0) pion_enter_mt();
+        void *ok = test_node_new(2, NULL);
+        PionHeader *okh = ((PionHeader *)ok) - 1;
+        okh->local_rc = last;
+        pion_rc_freeze(ok);
+        assert(atomic_load(&okh->shared_rc) == last);
+        h->local_rc = last + 1u;
+        pion_rc_freeze(slots[0]);
+    } else if (strcmp(op, "relock_st") == 0 || strcmp(op, "relock_mt") == 0) {
+        if (strcmp(op, "relock_mt") == 0) pion_enter_mt();
+        void *mu = pion_mutex_new(7, 0);
+        for (int i = 0; i < 3; i++) { /* lock, set and unlock in turn is no reentry */
+            (void)pion_mutex_lock(mu);
+            pion_mutex_set(mu, 8);
+            pion_mutex_unlock(mu);
+        }
+        (void)pion_mutex_lock(mu);
+        (void)pion_mutex_lock(mu);
+#if defined(PION_TEST_SCOPE_REAP_HOOK) && !defined(_WIN32)
+    } else if (strcmp(op, "tid") == 0) {
+        pion_enter_mt();
+        pion_test_set_next_tid(last);
+        assert(rt_limit_thread_tid() == last);
+        (void)rt_limit_thread_tid();
+#endif
+    } else {
+        fprintf(stderr, "unknown limit case %s\n", mode);
+        _exit(92);
+    }
+    fprintf(stderr, "SURVIVED %s\n", mode);
+    fflush(stderr);
+    _exit(0);
+}
+
 static int rc_owner_death_child(const char *mode) {
     const char *err = getenv("PION_RC_OWNER_ERR");
     if (err && !freopen(err, "w", stderr)) return 90;
 #ifdef _WIN32
     SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
 #endif
+    rt_limit_death_child(mode);
     /* The monoid shape: initialized while single-threaded (owner tid 1), then
      * the program enters MT and a host thread touches it. */
     g_ro_live = test_node_new(1, NULL);
@@ -11472,6 +11717,20 @@ static void test_rc_owner_cross_thread(const char *argv0) {
     }
     rc_owner_expect_death(argv0, "mg_load", "wrong thread for global");
     rc_owner_expect_death(argv0, "lazy_mg_load", "wrong thread for global");
+    /* RC counts stop at 2^31 - 1, a thread cannot lock its own mutex again, and
+     * tids are never reused. */
+    static const char *const rc_limits[] = {
+        "limit_shared_st", "limit_shared_mt", "limit_mask_st", "limit_mask_mt",
+        "limit_mask_local_st", "limit_mask_local_mt", "limit_local_mt", "limit_freeze_st", "limit_freeze_mt",
+    };
+    for (size_t i = 0; i < sizeof(rc_limits) / sizeof(rc_limits[0]); i++) {
+        rc_owner_expect_death(argv0, rc_limits[i], "rc overflow");
+    }
+    rc_owner_expect_death(argv0, "limit_relock_st", "mutex reentry");
+    rc_owner_expect_death(argv0, "limit_relock_mt", "mutex reentry");
+#if defined(PION_TEST_SCOPE_REAP_HOOK) && !defined(_WIN32)
+    rc_owner_expect_death(argv0, "limit_tid", "tid exhausted");
+#endif
     /* Verify ST sequential handoff and MT tid-1 owner reads succeed in a fresh ST child. */
 #ifdef _WIN32
     const char *hargs[] = { "test_rt", "--mg-load-st-handoff", NULL };
@@ -12333,6 +12592,10 @@ static void test_tp_cache_exit_alloc_and_foreign(void) {
     printf("[PASS] tp_cache_exit_alloc_and_foreign (large-only #thread_local exit slab alloc + raw pthread attach)\n");
 }
 
+#ifdef PION_TEST_SCOPE_REAP_HOOK
+int pion_test_tp_cache_stale(void);
+#endif
+
 static void test_tp_cache_st_to_mt(void) {
     /* Fresh process starts in ST mode. */
     assert(pion_mt_flag == 0u);
@@ -12347,6 +12610,9 @@ static void test_tp_cache_st_to_mt(void) {
     }
     test_mt_tp_cache_churn();
     test_tp_cache_exit_alloc_and_foreign();
+#ifdef PION_TEST_SCOPE_REAP_HOOK
+    assert(pion_test_tp_cache_stale() == 0); /* an exited thread leaves no TLS pointer */
+#endif
     printf("[PASS] tp_cache_st_to_mt (ST -> MT attach + churn + exit-alloc + foreign pthread)\n");
 }
 
@@ -15056,6 +15322,8 @@ int main(int argc, char **argv) {
             return test_tl_st_foreign();
         } else if (strcmp(argv[i], "--tl-st-enter") == 0) {
             return test_tl_st_enter();
+        } else if (strcmp(argv[i], "--mt-switch") == 0) {
+            return test_mt_switch();
         } else if (strcmp(argv[i], "--tl-seq-handoff") == 0) {
             return test_tl_seq_handoff();
         } else if (strcmp(argv[i], "--tl-owner-exit") == 0) {
@@ -15181,6 +15449,8 @@ int main(int argc, char **argv) {
     test_mt_mutex_and_atomic();
     test_mt_mutex_deep_containers();
     test_mt_rc_slot_set();
+    test_mt_immortalize_race();
+    test_mt_immortalize_readers();
     test_mt_arr_inline_mutex();
     test_mt_mutex_set_owner_safety();
     test_mt_nested_scope();
