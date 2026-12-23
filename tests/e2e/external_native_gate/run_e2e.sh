@@ -607,4 +607,99 @@ expect_has "$OUT" '"code":"E_EXTERNAL_NATIVE_DENIED"' "update rejects newly intr
 cmp -s "$W/app_upd/pion.lock" "$W/lock_v1" || fail "failed update did not restore pion.lock"
 echo "[PASS] case 8: pionc update rejects newly introduced native code and restores pion.lock"
 
+# ---------------------------------------------------------------------------
+# Case 9: root package built directly inside $PION_CACHE_DIR/git/checkouts/<rev>
+# ---------------------------------------------------------------------------
+CO_REV="1111111111111111111111111111111111111111"
+OTHER_REV="2222222222222222222222222222222222222222"
+CO_ROOT="$PION_CACHE_DIR/git/checkouts/$CO_REV"
+OTHER_ROOT="$PION_CACHE_DIR/git/checkouts/$OTHER_REV"
+mkdir -p "$CO_ROOT/packages/worker/src" "$CO_ROOT/packages/sub/src" "$CO_ROOT/packages/sub/csrc"
+cat > "$CO_ROOT/packages/sub/pion.toml" <<'TOML'
+[package]
+name = "co_sub"
+version = "0.1.0"
+
+[link]
+c_sources = ["csrc/sub.c"]
+TOML
+cat > "$CO_ROOT/packages/sub/csrc/sub.c" <<'EOF'
+#include <stdint.h>
+int64_t co_sub_val(void) { return 12; }
+EOF
+cat > "$CO_ROOT/packages/sub/src/lib.pion" <<'PION'
+extern "C" fn co_sub_val() -> Int64
+pub fn value() -> Int64 { co_sub_val() }
+PION
+cat > "$CO_ROOT/packages/worker/pion.toml" <<'TOML'
+[package]
+name = "co_worker"
+version = "0.1.0"
+
+[dependencies]
+co_sub = { path = "../sub" }
+TOML
+cat > "$CO_ROOT/packages/worker/src/main.pion" <<'PION'
+import "co_sub"
+extern "C" fn c_abs(x : Int) -> Int = "abs"
+pub fn main(world : World) -> Int {
+  io_println(world, (co_sub::value() + c_abs(-3).to_int64()).to_string())
+  0
+}
+PION
+"$PIONC" build -o "$W/co_worker_bin" "$CO_ROOT/packages/worker" >/dev/null || fail "checkout root build failed"
+[ "$("$W/co_worker_bin")" = "15" ] || fail "checkout root runtime mismatch"
+
+mkdir -p "$OTHER_ROOT/packages/other_sub/src" "$OTHER_ROOT/packages/other_sub/csrc"
+cat > "$OTHER_ROOT/packages/other_sub/pion.toml" <<'TOML'
+[package]
+name = "other_sub"
+version = "0.1.0"
+
+[link]
+c_sources = ["csrc/other.c"]
+TOML
+cat > "$OTHER_ROOT/packages/other_sub/csrc/other.c" <<'EOF'
+#include <stdint.h>
+int64_t other_sub_val(void) { return 1; }
+EOF
+cat > "$OTHER_ROOT/packages/other_sub/src/lib.pion" <<'PION'
+extern "C" fn other_sub_val() -> Int64
+pub fn value() -> Int64 { other_sub_val() }
+PION
+mkdir -p "$CO_ROOT/packages/worker_other/src"
+cat > "$CO_ROOT/packages/worker_other/pion.toml" <<TOML
+[package]
+name = "co_worker_other"
+version = "0.1.0"
+
+[dependencies]
+other_sub = { path = "../../../$OTHER_REV/packages/other_sub" }
+TOML
+cat > "$CO_ROOT/packages/worker_other/src/main.pion" <<'PION'
+import "other_sub"
+pub fn main() -> Int { other_sub::value().to_int() }
+PION
+OUT=$(run_fail "$PIONC" build -o "$W/co_worker_other_bin" "$CO_ROOT/packages/worker_other")
+expect_has "$OUT" 'E_EXTERNAL_NATIVE_DENIED' "different checkout rev path dep denied"
+expect_has "$OUT" 'other_sub' "different checkout rev dep name reported"
+
+mkdir -p "$CO_ROOT/packages/worker_git/src"
+cat > "$CO_ROOT/packages/worker_git/pion.toml" <<TOML
+[package]
+name = "co_worker_git"
+version = "0.1.0"
+
+[dependencies]
+ext_c = { git = "file://$W/ext_c", rev = "$EXT_C_REV" }
+TOML
+cat > "$CO_ROOT/packages/worker_git/src/main.pion" <<'PION'
+import "ext_c"
+pub fn main() -> Int { ext_c::value().to_int() }
+PION
+OUT=$(run_fail "$PIONC" build -o "$W/co_worker_git_bin" "$CO_ROOT/packages/worker_git")
+expect_has "$OUT" 'E_EXTERNAL_NATIVE_DENIED' "checkout root git native dep denied"
+expect_has "$OUT" 'ext_c' "checkout root git native dep name reported"
+echo "[PASS] case 9: checkout root and same-rev path dep pass; other rev and git dep denied"
+
 echo "[PASS] external_native_gate"

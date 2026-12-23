@@ -6751,11 +6751,31 @@ fn drv_first_extern_c_in_source(path : String, src : String) -> Option[(Int, Str
 }
 
 ///|
+fn drv_strip_dev_source_id_prefix(source_id : String) -> String {
+  let mut s = source_id
+  while drv_starts_with(s, "dev") {
+    let mut p = 3
+    while p < s.length() && str_code_at(s, p) >= 48 && str_code_at(s, p) <= 57 {
+      p = p + 1
+    }
+    if p < s.length() && str_code_at(s, p) == 124 {
+      s = slice_str(s, p + 1, s.length())
+    } else {
+      break
+    }
+  }
+  s
+}
+
+///|
 /// Collects every unapproved external (`git` / registry / external cache)
 /// dependency in `nodes` that declares `[link*]` / `[link.dep.*]` settings or
 /// any `extern "C" fn` in its compiled sources. Only `authority_mf` (the root
 /// package or enclosing root workspace manifest) may authorize entries via
 /// `[native].allow_deps`; entries on any other manifest are recorded as ignored.
+/// When the root package itself lives inside a Pion git checkout tree, sibling
+/// non-`git|` local relative `path` dependencies within that same `<rev>`
+/// checkout are treated as local to the package rather than external.
 fn drv_collect_unapproved_native_deps(
   world : World,
   ctx : DrvGitCtx,
@@ -6768,6 +6788,10 @@ fn drv_collect_unapproved_native_deps(
 ) -> Array[DrvNativeDepFinding] {
   let findings : Array[DrvNativeDepFinding] = []
   let auth_dir_canon = drv_canon_dir_cached(world, ctx.canon_memo, drv_parent_dir(authority_mf_path))
+  let is_win = c_cli_is_windows() != 0
+  let ng = drv_slash_key(is_win, ctx.git_root_canon)
+  let auth_key = drv_slash_key(is_win, auth_dir_canon)
+  let auth_co_root = drv_pion_git_checkout_root(ng, auth_key + "/")
   let mut parsed_nonroot = false
   let nonroot_allows : Array[(String, Array[String])] = []
   let mut ni = 0
@@ -6778,8 +6802,22 @@ fn drv_collect_unapproved_native_deps(
       continue
     }
     let node_canon = drv_canon_dir_cached(world, ctx.canon_memo, node.dir)
-    let is_external = drv_starts_with(node.source_id, "git|") ||
+    let node_key = drv_slash_key(is_win, node_canon)
+    if node.source_id == "path|." ||
+      node.source_id == pkg_source_id_path(".", node.declared_name) ||
+      node_canon == auth_dir_canon ||
+      node_key == auth_key {
+      continue
+    }
+    let base_sid = drv_strip_dev_source_id_prefix(node.source_id)
+    let is_external = if drv_starts_with(base_sid, "git|") {
+      true
+    } else if auth_co_root.length() > 0 &&
+      drv_starts_with(node_key + "/", auth_co_root) {
+      false
+    } else {
       drv_is_external_pkg(world, ctx, node_canon)
+    }
     if !is_external {
       continue
     }
@@ -9022,9 +9060,10 @@ fn drv_slash_key(is_win : Bool, p : String) -> String {
 }
 
 ///|
-/// Returns true iff normalized slash-key `nd` (ending in `/`) lies inside a
-/// Pion-owned `<git_root>/{checkouts,sparse}/<40|64hex>/` checkout tree.
-fn drv_is_pion_git_checkout_path(ng : String, nd : String) -> Bool {
+/// Returns the `<git_root>/{checkouts,sparse}/<40|64hex>/` checkout root prefix
+/// when normalized slash-key `nd` (ending in `/`) lies inside a Pion-owned
+/// checkout tree, or `""` otherwise.
+fn drv_pion_git_checkout_root(ng : String, nd : String) -> String {
   let pref_co = ng + "/checkouts/"
   let pref_sp = ng + "/sparse/"
   let off = if drv_starts_with(nd, pref_co) {
@@ -9035,13 +9074,24 @@ fn drv_is_pion_git_checkout_path(ng : String, nd : String) -> Bool {
     -1
   }
   if off < 0 {
-    return false
+    return ""
   }
   let slash = drv_find_substr(nd, "/", off)
   if slash <= off {
-    return false
+    return ""
   }
-  lock_is_hex_oid(slice_str(nd, off, slash))
+  if lock_is_hex_oid(slice_str(nd, off, slash)) {
+    slice_str(nd, 0, slash + 1)
+  } else {
+    ""
+  }
+}
+
+///|
+/// Returns true iff normalized slash-key `nd` (ending in `/`) lies inside a
+/// Pion-owned `<git_root>/{checkouts,sparse}/<40|64hex>/` checkout tree.
+fn drv_is_pion_git_checkout_path(ng : String, nd : String) -> Bool {
+  drv_pion_git_checkout_root(ng, nd).length() > 0
 }
 
 ///|

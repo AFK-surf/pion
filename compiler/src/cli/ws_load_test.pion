@@ -1,0 +1,126 @@
+///|
+fn ws_load_test_git_ctx(git_root_canon : String, anchor_root : String) -> DrvGitCtx {
+  DrvGitCtx::{
+    lock_path: "",
+    load_chain: [],
+    git_root: git_root_canon,
+    git_root_canon: git_root_canon,
+    git_root_source: "default",
+    old_lock: [],
+    new_lock: [],
+    fetched: Map([]),
+    ws_root: None,
+    ws_member_canon: Map([]),
+    anchor_root: anchor_root,
+    tier1_pins: Map([]),
+    tier2_pins: Map([]),
+    tier3_pins: Map([]),
+    root_pin_resolved: Map([]),
+    locked: false,
+    offline: false,
+    active_target: "",
+    dev_mode: 0,
+    dev_roots: Map([]),
+    dev_skipped: false,
+    dev_pending: [],
+    canon_memo: Map([]),
+    co_seal_memo: Map([]),
+    pin_fd: -1L,
+    pin_data_path: "",
+    pin_revs: [],
+    pin_seen: Map([]),
+    touched_co: Map([]),
+    git_memo: Map([]),
+    std_root: "",
+    std_root_probed: false,
+  }
+}
+
+///|
+fn ws_load_test_native_node(
+  name : String,
+  dir : String,
+  source_id : String,
+) -> PkgNodeInput {
+  let src_path = drv_join_path(dir, "src/lib.pion")
+  let src = "extern \"C\" fn c_abs(x : Int) -> Int = \"abs\"\npub fn val() -> Int { c_abs(-1) }\n"
+  let node = pkg_node_input_new(name, dir, [], [src_path], [src])
+  PkgNodeInput::{ ..node, declared_name: name, source_id: source_id }
+}
+
+///|
+test "drv_pion_git_checkout_root matches valid 40/64-hex checkouts and sparse trees" {
+  let ng = "/cache/git"
+  let rev40 = "0123456789abcdef0123456789abcdef01234567"
+  let rev64 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+  let co40 = ng + "/checkouts/" + rev40 + "/"
+  let sp64 = ng + "/sparse/" + rev64 + "/"
+  assert_eq(drv_pion_git_checkout_root(ng, co40), co40)
+  assert_eq(drv_pion_git_checkout_root(ng, co40 + "packages/worker/"), co40)
+  assert_eq(drv_pion_git_checkout_root(ng, sp64), sp64)
+  assert_eq(drv_pion_git_checkout_root(ng, sp64 + "pkg/"), sp64)
+  assert_eq(drv_pion_git_checkout_root(ng, ng + "/checkouts/"), "")
+  assert_eq(drv_pion_git_checkout_root(ng, ng + "/checkouts/nothex/pkg/"), "")
+  assert_eq(drv_pion_git_checkout_root(ng, ng + "/checkouts/" + rev40 + "a/pkg/"), "")
+  assert_eq(drv_pion_git_checkout_root(ng, ng + "/other/" + rev40 + "/pkg/"), "")
+  assert_eq(drv_pion_git_checkout_root(ng, "/elsewhere/checkouts/" + rev40 + "/"), "")
+  assert_eq(drv_is_pion_git_checkout_path(ng, co40 + "packages/worker/"), true)
+  assert_eq(drv_is_pion_git_checkout_path(ng, ng + "/checkouts/nothex/pkg/"), false)
+}
+
+///|
+test "drv_collect_unapproved_native_deps trusts checkout root and same-rev path deps only" (w : World) {
+  let base = drv_canon_dir(w, cas_batch_test_dir(w))
+  let git_root = drv_join_path(base, "cache/git")
+  let rev_a = "1111111111111111111111111111111111111111"
+  let rev_b = "2222222222222222222222222222222222222222"
+  let worker_dir = drv_join_path(git_root, "checkouts/" + rev_a + "/packages/worker")
+  let same_sub_dir = drv_join_path(git_root, "checkouts/" + rev_a + "/packages/sub")
+  let same_git_dir = drv_join_path(git_root, "checkouts/" + rev_a + "/packages/git_same")
+  let same_dev_git_dir = drv_join_path(git_root, "checkouts/" + rev_a + "/packages/dev_git_same")
+  let other_rev_dir = drv_join_path(git_root, "checkouts/" + rev_b + "/packages/other")
+  let _ = fs_mkdir_p(w, drv_join_path(worker_dir, "src"))
+  let _ = fs_mkdir_p(w, drv_join_path(same_sub_dir, "src"))
+  let _ = fs_mkdir_p(w, drv_join_path(same_git_dir, "src"))
+  let _ = fs_mkdir_p(w, drv_join_path(same_dev_git_dir, "src"))
+  let _ = fs_mkdir_p(w, drv_join_path(other_rev_dir, "src"))
+  let auth_mf = match parse_pion_toml("[package]\nname = \"worker\"\nversion = \"0.1.0\"\n") {
+    Ok(m) => m
+    Err(e) => panic("parse_pion_toml failed: " + e)
+  }
+  let ctx = ws_load_test_git_ctx(git_root, worker_dir)
+  let auth_mf_path = drv_join_path(worker_dir, "pion.toml")
+  let nodes = [
+    ws_load_test_native_node("worker", worker_dir, pkg_source_id_path(".", "worker")),
+    ws_load_test_native_node("sub", same_sub_dir, pkg_source_id_path("../sub", "sub")),
+    ws_load_test_native_node(
+      "git_same",
+      same_git_dir,
+      pkg_source_id_git("file:///repo", rev_a, "packages/git_same", "git_same"),
+    ),
+    ws_load_test_native_node(
+      "dev_git_same",
+      same_dev_git_dir,
+      "dev|" + pkg_source_id_git("file:///repo", rev_a, "packages/dev_git_same", "dev_git_same"),
+    ),
+    ws_load_test_native_node(
+      "other",
+      other_rev_dir,
+      pkg_source_id_path("../../../" + rev_b + "/packages/other", "other"),
+    ),
+  ]
+  let findings = drv_collect_unapproved_native_deps(
+    w,
+    ctx,
+    auth_mf,
+    auth_mf_path,
+    nodes,
+    [],
+    Map([]),
+    false,
+  )
+  assert_eq(findings.length(), 3)
+  assert_eq(findings[0].pkg_name, "dev_git_same")
+  assert_eq(findings[1].pkg_name, "git_same")
+  assert_eq(findings[2].pkg_name, "other")
+}
