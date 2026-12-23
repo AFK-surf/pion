@@ -5556,6 +5556,10 @@ SEG_PIDS=""
 # Reuses the full_features program built by section [4/5].
 FULL_WASM="$TMP_DIR/full_features.wasm"
 
+
+# Wave 2 sections are independent (Wave 1 completed and full_features.{pion,wasm} exist).
+# Run them as four concurrent groups sharing the CAS.
+(
 echo "=== P82-C: Wasm32 Bidirectional Runtime ABI Handshake (PION_WASM_RT_ABI = 6, dev + --release) ==="
 FULL_REL_WASM="$TMP_DIR/full_features_rel.wasm"
 "$PIONC" build --release --target wasm32 -o "$FULL_REL_WASM" "$TMP_DIR/full_features.pion"
@@ -6421,6 +6425,10 @@ for (const mode of ["no-sab", "main-thread-throw"]) {
 console.log("  chan_timeout_rt (" + rtLabel + "): normal + non-blocking main-thread zero-poll reject OK");
 ' "$CHAN_TO_WASM" @RT@
 
+) > "$TMP_DIR/seg5.log" 2>&1 &
+SEG_PIDS="$SEG_PIDS $!"
+
+(
 echo "=== Wasm32 Size & Memory Opts: Static Consts, Demand Pure-Const DCE, Chunked Init, Packed Strings & Freeze Elision ==="
 WSZ_DIR="$TMP_DIR/wasm_size_opts"
 WSZ_CAS="$WSZ_DIR/cas"
@@ -6611,11 +6619,9 @@ PION_CACHE_DIR="$WSZ_CAS" PION_NO_WASM_OPT=1 PION_VERIFY_MONO_CANON=1 \
 PION_CACHE_DIR="$WSZ_CAS" PION_NO_WASM_OPT=1 \
   "$PIONC" build --release --target wasm32 --wasm-names "$WSZ_DIR/ws/packages/app" -o "$WSZ_WASM_NAMES"
 
-for rt_path in "$PION_WASM_RT" "$PION_WASM_RT_WEB"; do
-  node -e '
-const fs = require("fs");
-const { pathToFileURL } = require("url");
-(async () => {
+node_each_rt '
+import fs from "node:fs";
+import { pathToFileURL } from "node:url";
   const [wasmPath, namesPath, rtPath, expected] = process.argv.slice(1);
   const bytes = fs.readFileSync(wasmPath);
   if (!WebAssembly.validate(bytes)) { console.error("FAIL: invalid wasm"); process.exit(1); }
@@ -6658,9 +6664,7 @@ const { pathToFileURL } = require("url");
     process.exit(1);
   }
   console.log("  wasm_size_opts (" + rtPath.split("/").pop() + "): " + got + " leaked=0 OK");
-})().catch((e) => { console.error(e); process.exit(1); });
-' "$WSZ_WASM" "$WSZ_WASM_NAMES" "$rt_path" "$NAT_OUT"
-done
+' "$WSZ_WASM" "$WSZ_WASM_NAMES" @RT@ "$NAT_OUT"
 
 # Legacy Binaryen (< v98) stderr-only fallback: stub rejects both
 # --one-caller-inline-max-function-size and --skip-pass on stderr (stdout empty)
@@ -7501,11 +7505,9 @@ EOF
 PION_CACHE_DIR="$WSZ_CAS/w3b_nat" "$PIONC" build "$WSZ_DIR/w3b_helpers.pion" -o "$WSZ_DIR/w3b_helpers_nat"
 W3B_NAT_OUT="$("$WSZ_DIR/w3b_helpers_nat")"
 PION_CACHE_DIR="$WSZ_CAS/w3b_wasm" "$PIONC" build --release --target wasm32 "$WSZ_DIR/w3b_helpers.pion" -o "$WSZ_DIR/w3b_helpers.wasm"
-for rt_path in "$PION_WASM_RT" "$PION_WASM_RT_WEB"; do
-  node -e '
-const fs = require("fs");
-const { pathToFileURL } = require("url");
-(async () => {
+node_each_rt '
+import fs from "node:fs";
+import { pathToFileURL } from "node:url";
   const [wasmPath, rtPath, natOut] = process.argv.slice(1);
   const bytes = fs.readFileSync(wasmPath);
   if (!WebAssembly.validate(bytes)) { console.error("FAIL w3b_helpers: invalid wasm"); process.exit(1); }
@@ -7548,9 +7550,7 @@ const { pathToFileURL } = require("url");
     process.exit(1);
   }
   console.log("  wasm_size_opts (Wave 3B __pion_rtw2_box1..5 + RC cleanup " + rtPath.split("/").pop() + " leaked=0): OK (" + out.trim() + ")");
-})().catch((e) => { console.error(e); process.exit(1); });
-' "$WSZ_DIR/w3b_helpers.wasm" "$rt_path" "$W3B_NAT_OUT"
-done
+' "$WSZ_DIR/w3b_helpers.wasm" @RT@ "$W3B_NAT_OUT"
 
 cat > "$WSZ_DIR/w3b_clash.pion" <<'EOF'
 pub extern "C" fn user_b2(x : Int) -> Int = "__pion_w_box2" { x + 1 }
@@ -7701,11 +7701,9 @@ PION_CACHE_DIR="$WSZ_CAS/w3b_stk_rel" "$PIONC" build --release --target wasm32 "
 PION_CACHE_DIR="$WSZ_CAS/w3b_stk_prof" "$PIONC" build --target wasm32 --profile=alloc,rc "$WSZ_DIR/w3b_stk.pion" -o "$WSZ_DIR/w3b_stk_prof.wasm"
 sed '/^pub fn main(/,$d' "$WSZ_DIR/w3b_stk.pion" > "$WSZ_DIR/w3b_stk_plug.pion"
 PION_CACHE_DIR="$WSZ_CAS/w3b_stk_plug" "$PIONC" build --release --target wasm32 --wasm-plugin --no-main "$WSZ_DIR/w3b_stk_plug.pion" -o "$WSZ_DIR/w3b_stk_plug.wasm"
-for rt_path in "$PION_WASM_RT" "$PION_WASM_RT_WEB"; do
-  node -e '
-const fs = require("fs");
-const { pathToFileURL } = require("url");
-(async () => {
+node_each_rt '
+import fs from "node:fs";
+import { pathToFileURL } from "node:url";
   const [relWasm, profWasm, plugWasm, rtPath, natOut] = process.argv.slice(1);
   const mod = await import(pathToFileURL(rtPath).href);
   for (const [label, wp] of [["rel", relWasm], ["prof", profWasm]]) {
@@ -7729,9 +7727,7 @@ const { pathToFileURL } = require("url");
   const pv = plugInst.exports.stk_probe(10);
   if (String(pv) !== natOut.trim()) { console.error("FAIL w3b_stk plugin:", pv, natOut); process.exit(1); }
   console.log("  wasm_size_opts (compact __pion_rtw2_stk_* rel+prof+0-import-plugin " + rtPath.split("/").pop() + " val=" + pv + "): OK");
-})().catch((e) => { console.error(e); process.exit(1); });
-' "$WSZ_DIR/w3b_stk_rel.wasm" "$WSZ_DIR/w3b_stk_prof.wasm" "$WSZ_DIR/w3b_stk_plug.wasm" "$rt_path" "$W3B_STK_NAT"
-done
+' "$WSZ_DIR/w3b_stk_rel.wasm" "$WSZ_DIR/w3b_stk_prof.wasm" "$WSZ_DIR/w3b_stk_plug.wasm" @RT@ "$W3B_STK_NAT"
 
 # Regression 9b: Wasm32 --profile=alloc,rc classifies the compiler's closure constructor
 # (`__pion_rtw2_box3`, built in the module from its SSA template) as `runtime_mem` (never `external`)
@@ -7854,11 +7850,9 @@ pub fn main(world : World) -> Int {
 }
 EOF
 PION_CACHE_DIR="$WSZ_CAS/w3b_oob" "$PIONC" build --release --target wasm32 -o "$WSZ_DIR/w3b_oob.wasm" "$WSZ_DIR/w3b_oob_reentry.pion"
-for rt_path in "$PION_WASM_RT" "$PION_WASM_RT_WEB"; do
-node -e '
-const fs = require("fs");
-const { pathToFileURL } = require("url");
-(async () => {
+node_each_rt '
+import fs from "node:fs";
+import { pathToFileURL } from "node:url";
   const [wasmPath, rtPath] = process.argv.slice(1);
   const bytes = fs.readFileSync(wasmPath);
   const mod = await import(pathToFileURL(rtPath).href);
@@ -7875,9 +7869,7 @@ const { pathToFileURL } = require("url");
     process.exit(1);
   }
   console.log("  wasm_size_opts (Wave 3B OOB panic re-entry " + rtPath.split("/").pop() + "): OK");
-})().catch((e) => { console.error(e); process.exit(1); });
-' "$WSZ_DIR/w3b_oob.wasm" "$rt_path"
-done
+' "$WSZ_DIR/w3b_oob.wasm" @RT@
 
 # Regression 9d: Integer divide-by-zero Wasm32 trap barrier + instance re-entry,
 # cross-package `__u0_1` sidecar remap, same-filename different-line single-file
@@ -7904,11 +7896,9 @@ pub fn main(world : World) -> Int {
 }
 EOF
 PION_CACHE_DIR="$WSZ_CAS/w3b_div" "$PIONC" build --release --target wasm32 -o "$WSZ_DIR/w3b_div.wasm" "$WSZ_DIR/w3b_div_reentry.pion"
-for rt_path in "$PION_WASM_RT" "$PION_WASM_RT_WEB"; do
-node -e '
-const fs = require("fs");
-const { pathToFileURL } = require("url");
-(async () => {
+node_each_rt '
+import fs from "node:fs";
+import { pathToFileURL } from "node:url";
   const [wasmPath, rtPath] = process.argv.slice(1);
   const bytes = fs.readFileSync(wasmPath);
   const mod = await import(pathToFileURL(rtPath).href);
@@ -7925,9 +7915,7 @@ const { pathToFileURL } = require("url");
     process.exit(1);
   }
   console.log("  wasm_size_opts (Wave 3B div-by-zero re-entry " + rtPath.split("/").pop() + "): OK");
-})().catch((e) => { console.error(e); process.exit(1); });
-' "$WSZ_DIR/w3b_div.wasm" "$rt_path"
-done
+' "$WSZ_DIR/w3b_div.wasm" @RT@
 
 # Cross-package `__u0_1` collision: discover the dependency's namespaced `w_box2` helper (the
 # erased generic `Some` of the uncalled `wrap_all`), export a user C function with that exact name in app,
@@ -8190,11 +8178,9 @@ EOF
 PION_CACHE_DIR="$WSZ_CAS/w3c_nat" "$PIONC" build "$WSZ_DIR/w3c_arr.pion" -o "$WSZ_DIR/w3c_arr_nat"
 W3C_NAT_OUT="$("$WSZ_DIR/w3c_arr_nat")"
 PION_CACHE_DIR="$WSZ_CAS/w3c_wasm" "$PIONC" build --release --target wasm32 "$WSZ_DIR/w3c_arr.pion" -o "$WSZ_DIR/w3c_arr.wasm"
-for rt_path in "$PION_WASM_RT" "$PION_WASM_RT_WEB"; do
-  node -e '
-const fs = require("fs");
-const { pathToFileURL } = require("url");
-(async () => {
+node_each_rt '
+import fs from "node:fs";
+import { pathToFileURL } from "node:url";
   const [wasmPath, rtPath, natOut] = process.argv.slice(1);
   const bytes = fs.readFileSync(wasmPath);
   if (!WebAssembly.validate(bytes)) { console.error("FAIL w3c_arr: invalid wasm"); process.exit(1); }
@@ -8289,9 +8275,7 @@ const { pathToFileURL } = require("url");
     }
   }
   console.log("  wasm_size_opts (Wave 3C w_arr_* widths+generic+OOB+reentry " + rtPath.split("/").pop() + " leaked=0): OK");
-})().catch((e) => { console.error(e); process.exit(1); });
-' "$WSZ_DIR/w3c_arr.wasm" "$rt_path" "$W3C_NAT_OUT"
-done
+' "$WSZ_DIR/w3c_arr.wasm" @RT@ "$W3C_NAT_OUT"
 
 cat > "$WSZ_DIR/w3c_clash.pion" <<'EOF'
 pub extern "C" fn user_g4(x : Int) -> Int = "__pion_w_arr_get4" { x + 1 }
@@ -8331,6 +8315,10 @@ const { pathToFileURL } = require("url");
 })().catch((e) => { console.error(e); process.exit(1); });
 ' "$WSZ_DIR/w3c_clash.wasm" "$PION_WASM_RT" "$W3C_CLASH_NAT"
 
+) > "$TMP_DIR/seg6.log" 2>&1 &
+SEG_PIDS="$SEG_PIDS $!"
+
+(
 echo "=== Track P Wave P1: Zero-Import Pure-Wasm Instantiation, Native Math, Deep Drop, Large Recycle & OOM Trap ==="
 P1_DIR="$TMP_DIR/wave_p1"
 mkdir -p "$P1_DIR"
@@ -9013,11 +9001,9 @@ done
 
 # 6. Host-created Array[Channel[String]] passed into zero-import plugin `p1_clear_channels` (both Node & Web runtimes):
 #    queued String RC must drop 2 -> 1 and channel ring buffer must be freed with leaked=0!
-for rt_path in "$PION_WASM_RT" "$PION_WASM_RT_WEB"; do
-node -e '
-const fs = require("fs");
-const { pathToFileURL } = require("url");
-(async () => {
+node_each_rt '
+import fs from "node:fs";
+import { pathToFileURL } from "node:url";
   const [wasmPath, rtPath] = process.argv.slice(1);
   const bytes = fs.readFileSync(wasmPath);
   const mod = await import(pathToFileURL(rtPath).href);
@@ -9244,9 +9230,7 @@ const { pathToFileURL } = require("url");
     }
   }
   console.log("  wave_p1_host_channel_clear (" + rtPath.split("/").pop() + " rc=2->1 + grow_oom_rc=ok + mixed_huge_coalesce=ok): OK");
-})().catch((e) => { console.error(e); process.exit(1); });
-' "$P1_DIR/pure_plugin_rel.wasm" "$rt_path"
-done
+' "$P1_DIR/pure_plugin_rel.wasm" @RT@
 
 node -e '
 const fs = require("fs");
@@ -9259,11 +9243,9 @@ if (r !== 293.0) { console.error("FAIL shadow_math expected 293.0 got", r); proc
 console.log("  wave_p1_shadow_math (imports=0 run_shadow(-3.5)=293.0): OK");
 ' "$P1_DIR/shadow_math.wasm"
 
-for rt_path in "$PION_WASM_RT" "$PION_WASM_RT_WEB"; do
-node -e '
-const fs = require("fs");
-const { pathToFileURL } = require("url");
-(async () => {
+node_each_rt '
+import fs from "node:fs";
+import { pathToFileURL } from "node:url";
   const [wasmPath, rtPath] = process.argv.slice(1);
   const bytes = fs.readFileSync(wasmPath);
   const mod = await import(pathToFileURL(rtPath).href);
@@ -9278,10 +9260,458 @@ const { pathToFileURL } = require("url");
     process.exit(1);
   }
   console.log("  wave_p1_cross_alloc_recycle (" + rtPath.split("/").pop() + " mem=" + memBytes + "B): OK");
-})().catch((e) => { console.error(e); process.exit(1); });
-' "$P1_DIR/cross_alloc_js.wasm" "$rt_path"
-done
+' "$P1_DIR/cross_alloc_js.wasm" @RT@
 
+
+echo "=== Parallel Wasm32 emit (--jobs 1 vs --jobs 4 byte-for-byte parity) ==="
+PAR_DIR="$TMP_DIR/par_wasm_emit"
+mkdir -p "$PAR_DIR/cas1" "$PAR_DIR/cas4"
+python3 - "$PAR_DIR/par_app.pion" <<'PY'
+import sys
+out = []
+# 40 identical helpers (dedup) + 40 distinct helpers + 12 nested-loop functions (outlining)
+for i in range(40):
+    out.append(f"fn dup_{i}(x : Int) -> Int {{ x * 3 + 7 }}\n")
+for i in range(40):
+    out.append(f"fn distinct_{i}(x : Int) -> Int {{ dup_{i % 40}(x + {i}) + {i * 2} }}\n")
+for i in range(12):
+    out.append(
+        f"fn nested_{i}(n : Int) -> Int {{\n"
+        f"  let mut acc = {i}\n"
+        f"  let mut a = 0\n"
+        f"  while a < n {{\n"
+        f"    let mut b = 0\n"
+        f"    while b < n {{\n"
+        f"      acc = acc + a * 2 + b\n"
+        f"      b = b + 1\n"
+        f"    }}\n"
+        f"    a = a + 1\n"
+        f"  }}\n"
+        f"  acc\n"
+        f"}}\n"
+    )
+out.append("pub fn main(world : World) -> Int {\n  let mut s = 0\n")
+for i in range(40):
+    out.append(f"  s = s + distinct_{i}(2)\n")
+for i in range(12):
+    out.append(f"  s = s + nested_{i}(3)\n")
+out.append('  io_println(world, "par_wasm_sum=" + s.to_string())\n  0\n}\n')
+open(sys.argv[1], "w").write("".join(out))
+PY
+PION_NO_WASM_OPT=1 PION_CACHE_DIR="$PAR_DIR/cas1" "$PIONC" build --release --target wasm32 --jobs 1 -o "$PAR_DIR/j1.wasm" "$PAR_DIR/par_app.pion"
+PION_NO_WASM_OPT=1 PION_CACHE_DIR="$PAR_DIR/cas4" "$PIONC" build --release --target wasm32 --jobs 4 -o "$PAR_DIR/j4.wasm" "$PAR_DIR/par_app.pion"
+cmp "$PAR_DIR/j1.wasm" "$PAR_DIR/j4.wasm"
+PION_NO_WASM_OPT=1 PION_CACHE_DIR="$PAR_DIR/cas1" "$PIONC" build --release --target wasm32 --wasm-names --jobs 1 -o "$PAR_DIR/j1n.wasm" "$PAR_DIR/par_app.pion"
+PION_NO_WASM_OPT=1 PION_CACHE_DIR="$PAR_DIR/cas4" "$PIONC" build --release --target wasm32 --wasm-names --jobs 4 -o "$PAR_DIR/j4n.wasm" "$PAR_DIR/par_app.pion"
+cmp "$PAR_DIR/j1n.wasm" "$PAR_DIR/j4n.wasm"
+PAR_OUT1=$(node "$PION_WASM_RT" "$PAR_DIR/j1.wasm")
+PAR_OUT4=$(node "$PION_WASM_RT" "$PAR_DIR/j4.wasm")
+if [ "$PAR_OUT1" != "$PAR_OUT4" ] || [ -z "$PAR_OUT1" ]; then
+  echo "FAIL: parallel wasm32 output mismatch: j1='$PAR_OUT1' j4='$PAR_OUT4'" >&2
+  exit 1
+fi
+echo "  parallel_wasm32_emit (--jobs 1 == --jobs 4, default & --wasm-names, $PAR_OUT4): OK"
+
+echo "=== Wasm32 DCE: --wasm-trap-panic dead strings + unit-mode const DCE ==="
+DCE_DIR="$TMP_DIR/wasm_dce_p0"
+mkdir -p "$DCE_DIR/lib" "$DCE_DIR/app"
+cat > "$DCE_DIR/trap_panic.pion" <<'EOF'
+pub extern "C" fn trigger_panic(x : Int) -> Int {
+  if x < 0 {
+    panic("UNIQUE_PANIC_SENTINEL_XYZ")
+  }
+  x + 1
+}
+
+pub fn main() -> Int {
+  trigger_panic(1)
+}
+EOF
+PION_NO_WASM_OPT=1 "$PIONC" build --release --target wasm32 --wasm-trap-panic --no-main -o "$DCE_DIR/trap_on.wasm" "$DCE_DIR/trap_panic.pion"
+PION_NO_WASM_OPT=1 "$PIONC" build --release --target wasm32 --no-main -o "$DCE_DIR/trap_off.wasm" "$DCE_DIR/trap_panic.pion"
+
+cat > "$DCE_DIR/lib/pion.toml" <<'EOF'
+[package]
+name = "dcelib"
+version = "0.1.0"
+EOF
+cat > "$DCE_DIR/lib/lib.pion" <<'EOF'
+pub let UNUSED_LIB_STR : String = "UNUSED_LIB_SENTINEL_9999"
+pub let USED_LIB_STR : String = "USED_LIB_KEEP_1111"
+EOF
+cat > "$DCE_DIR/app/pion.toml" <<'EOF'
+[package]
+name = "dceapp"
+version = "0.1.0"
+
+[dependencies]
+dcelib = { path = "../lib" }
+EOF
+cat > "$DCE_DIR/app/extra.pion" <<'EOF'
+#wasm_import("env", "on_init")
+extern "C" fn host_on_init() -> Int
+
+let UNUSED_BIG_STR : String = "UNUSED_UNIT_BIG_SENTINEL_ABCD1234"
+let UNUSED_BIG_ARR : Array[Int] = [11, 22, 33, 44]
+let USED_UNIT_STR : String = "USED_UNIT_KEEP_5678"
+let SIDE_EFFECT_VAL : Int = host_on_init()
+
+fn get_unit_sum() -> Int {
+  USED_UNIT_STR.length() + SIDE_EFFECT_VAL
+}
+EOF
+cat > "$DCE_DIR/app/main.pion" <<'EOF'
+import "dcelib"
+
+pub extern "C" fn check_runtime() -> Int {
+  get_unit_sum() + dcelib::USED_LIB_STR.length()
+}
+
+pub fn main() -> Int {
+  check_runtime()
+}
+EOF
+PION_NO_WASM_OPT=1 "$PIONC" build --release --target wasm32 --wasm-trap-panic --no-main -o "$DCE_DIR/unit_dce.wasm" "$DCE_DIR/app"
+
+node --input-type=module -e '
+import fs from "node:fs";
+import { pathToFileURL } from "node:url";
+
+const [trapOnP, trapOffP, unitDceP, rtPath] = process.argv.slice(1);
+const assert = (c, m) => { if (!c) { console.error("FAIL (wasm_dce_p0):", m); process.exit(1); } };
+
+// 1. --wasm-trap-panic: strips panic message & traps on panic path
+const onBytes = fs.readFileSync(trapOnP);
+assert(WebAssembly.validate(onBytes), "trap_on.wasm failed WebAssembly.validate()");
+assert(!onBytes.includes(Buffer.from("UNIQUE_PANIC_SENTINEL_XYZ")), "trap_on.wasm still contains panic sentinel");
+assert(!onBytes.includes(Buffer.from("trap_panic.pion")), "trap_on.wasm still contains panic filename");
+const onMod = new WebAssembly.Module(onBytes);
+assert(WebAssembly.Module.imports(onMod).length === 0, "trap_on.wasm must have 0 imports");
+const onInst = new WebAssembly.Instance(onMod, {});
+assert((onInst.exports.trigger_panic(41) | 0) === 42, "trap_on normal path failed");
+let trapped = false;
+try { onInst.exports.trigger_panic(-1); } catch (e) { trapped = e instanceof WebAssembly.RuntimeError; }
+assert(trapped, "trap_on panic path must trap with WebAssembly.RuntimeError");
+
+// 2. Default mode: retains panic message & calls pion_panic
+const offBytes = fs.readFileSync(trapOffP);
+assert(WebAssembly.validate(offBytes), "trap_off.wasm failed WebAssembly.validate()");
+assert(offBytes.includes(Buffer.from("UNIQUE_PANIC_SENTINEL_XYZ")), "trap_off.wasm lost panic sentinel");
+const { createPionRuntime } = await import(pathToFileURL(rtPath).href);
+const rtOff = createPionRuntime({});
+const offInst = new WebAssembly.Instance(new WebAssembly.Module(offBytes), rtOff.imports);
+rtOff.bindExports(offInst.exports);
+let gotPanicMsg = "";
+try { offInst.exports.trigger_panic(-1); } catch (e) { gotPanicMsg = String(e); }
+assert(gotPanicMsg.includes("UNIQUE_PANIC_SENTINEL_XYZ"), "trap_off panic message mismatch: " + gotPanicMsg);
+
+// 3. Multi-package + unit-mode DCE: drops unused consts, keeps live consts & side-effect init
+const uBytes = fs.readFileSync(unitDceP);
+assert(WebAssembly.validate(uBytes), "unit_dce.wasm failed WebAssembly.validate()");
+assert(!uBytes.includes(Buffer.from("UNUSED_UNIT_BIG_SENTINEL_ABCD1234")), "unit_dce.wasm still contains unused unit const string");
+assert(!uBytes.includes(Buffer.from("UNUSED_LIB_SENTINEL_9999")), "unit_dce.wasm still contains unused lib const string");
+assert(uBytes.includes(Buffer.from("USED_UNIT_KEEP_5678")), "unit_dce.wasm lost used unit const string");
+assert(uBytes.includes(Buffer.from("USED_LIB_KEEP_1111")), "unit_dce.wasm lost used lib const string");
+const uMod = new WebAssembly.Module(uBytes);
+const uExps = WebAssembly.Module.exports(uMod).map((e) => e.name);
+for (const en of uExps) {
+  assert(!en.startsWith("pion_init_const_") && !en.startsWith("pion_unit_init_all_"), "leaked internal export: " + en);
+}
+let initCalls = 0;
+const uInst = new WebAssembly.Instance(uMod, { env: { on_init: () => { initCalls++; return 100; } } });
+const r1 = uInst.exports.check_runtime() | 0;
+const r2 = uInst.exports.check_runtime() | 0;
+// "USED_UNIT_KEEP_5678".length (19) + 100 + "USED_LIB_KEEP_1111".length (18) = 137
+assert(r1 === 137 && r2 === 137, `unit_dce runtime result mismatch: r1=${r1} r2=${r2}`);
+assert(initCalls === 1, `unit_dce side-effect init must run exactly once, got ${initCalls}`);
+console.log("  wasm_dce_p0 (trap_panic + multi_pkg_unit_dce + runtime): OK");
+' "$DCE_DIR/trap_on.wasm" "$DCE_DIR/trap_off.wasm" "$DCE_DIR/unit_dce.wasm" "$PION_WASM_RT"
+
+# 4. Dual-unit once-guard regression (single surviving runtime const across two unit entrypoints):
+#    (a) side-effecting const runs exactly once across first() -> second() -> first()
+#    (b) zero-import mutable Array const is not reset on second unit entrypoint
+mkdir -p "$DCE_DIR/once_side" "$DCE_DIR/once_arr" "$DCE_DIR/user_ext" "$DCE_DIR/no_roots"
+cat > "$DCE_DIR/once_side/pion.toml" <<'EOF'
+[package]
+name = "onceside"
+version = "0.1.0"
+EOF
+cat > "$DCE_DIR/once_side/a.pion" <<'EOF'
+#wasm_import("env", "tick")
+extern "C" fn tick() -> Int
+let DEAD_PURE : String = "DEAD_ONCE_SIDE_SENTINEL"
+let T : Int = tick()
+pub extern "C" fn first() -> Int { T }
+EOF
+cat > "$DCE_DIR/once_side/b.pion" <<'EOF'
+pub extern "C" fn second() -> Int { T }
+EOF
+PION_NO_WASM_OPT=1 "$PIONC" build --release --target wasm32 --wasm-trap-panic --no-main -o "$DCE_DIR/once_side.wasm" "$DCE_DIR/once_side"
+
+cat > "$DCE_DIR/once_arr/pion.toml" <<'EOF'
+[package]
+name = "oncearr"
+version = "0.1.0"
+EOF
+cat > "$DCE_DIR/once_arr/a.pion" <<'EOF'
+let DEAD_PURE : String = "DEAD_ONCE_ARR_SENTINEL"
+let SHARED_ARR : Array[Int] = [10]
+pub extern "C" fn push_u0() -> Int {
+  SHARED_ARR.push(20)
+  SHARED_ARR.length()
+}
+EOF
+cat > "$DCE_DIR/once_arr/b.pion" <<'EOF'
+pub extern "C" fn len_u1() -> Int {
+  SHARED_ARR.length()
+}
+EOF
+PION_NO_WASM_OPT=1 "$PIONC" build --release --target wasm32 --wasm-trap-panic --no-main -o "$DCE_DIR/once_arr.wasm" "$DCE_DIR/once_arr"
+
+cat > "$DCE_DIR/user_ext/exports.pion" <<'EOF'
+pub extern "C" fn normal() -> Int { 41 }
+pub extern "C" fn pion_dyn_wrap_demo() -> Int { 42 }
+pub extern "C" fn pion_icp_demo() -> Int { 43 }
+pub extern "C" fn pion_init_const_demo() -> Int { 44 }
+pub extern "C" fn pion_unit_init_all_demo() -> Int { 45 }
+pub fn main() -> Int { normal() }
+EOF
+PION_NO_WASM_OPT=1 "$PIONC" build --release --target wasm32 --wasm-trap-panic -o "$DCE_DIR/user_ext.wasm" "$DCE_DIR/user_ext/exports.pion"
+
+cat > "$DCE_DIR/no_roots/pion.toml" <<'EOF'
+[package]
+name = "noroots"
+version = "0.1.0"
+EOF
+cat > "$DCE_DIR/no_roots/a.pion" <<'EOF'
+let UNUSED_FB : String = "UNUSED_NO_ROOT_SENTINEL"
+pub fn helper_a() -> Int { 11 }
+EOF
+cat > "$DCE_DIR/no_roots/b.pion" <<'EOF'
+pub fn helper_b() -> Int { 22 }
+EOF
+PION_NO_WASM_OPT=1 "$PIONC" build --release --target wasm32 --wasm-trap-panic --no-main -o "$DCE_DIR/no_roots.wasm" "$DCE_DIR/no_roots"
+
+node --input-type=module -e '
+import fs from "node:fs";
+import { pathToFileURL } from "node:url";
+const [onceSideP, onceArrP, userExtP, noRootsP, rtPath] = process.argv.slice(1);
+const assert = (c, m) => { if (!c) { console.error("FAIL (wasm_dce_p0_r2):", m); process.exit(1); } };
+
+// (a) Dual-unit side-effecting const: first() -> second() -> first() runs tick() once
+const osBytes = fs.readFileSync(onceSideP);
+assert(WebAssembly.validate(osBytes), "once_side.wasm invalid");
+assert(!osBytes.includes(Buffer.from("DEAD_ONCE_SIDE_SENTINEL")), "once_side.wasm kept dead pure const");
+let ticks = 0;
+const osInst = new WebAssembly.Instance(new WebAssembly.Module(osBytes), { env: { tick: () => { ticks++; return 700 + ticks; } } });
+const v1 = osInst.exports.first() | 0;
+const v2 = osInst.exports.second() | 0;
+const v3 = osInst.exports.first() | 0;
+assert(ticks === 1 && v1 === 701 && v2 === 701 && v3 === 701, `once_side failed: ticks=${ticks} v=[${v1},${v2},${v3}]`);
+
+// (b) Dual-unit zero-import mutable Array const: push_u0() then len_u1() == 2
+const oaBytes = fs.readFileSync(onceArrP);
+assert(WebAssembly.validate(oaBytes), "once_arr.wasm invalid");
+assert(!oaBytes.includes(Buffer.from("DEAD_ONCE_ARR_SENTINEL")), "once_arr.wasm kept dead pure const");
+const oaMod = new WebAssembly.Module(oaBytes);
+assert(WebAssembly.Module.imports(oaMod).length === 0, "once_arr.wasm must have 0 imports");
+const oaInst = new WebAssembly.Instance(oaMod, {});
+const l1 = oaInst.exports.push_u0() | 0;
+const l2 = oaInst.exports.len_u1() | 0;
+assert(l1 === 2 && l2 === 2, `once_arr failed: push_u0=${l1} len_u1=${l2}`);
+
+// (c) User pub extern "C" names with pion_* prefixes survive and return expected values
+const ueBytes = fs.readFileSync(userExtP);
+assert(WebAssembly.validate(ueBytes), "user_ext.wasm invalid");
+const { createPionRuntime } = await import(pathToFileURL(rtPath).href);
+const rtUe = createPionRuntime({});
+const ueInst = new WebAssembly.Instance(new WebAssembly.Module(ueBytes), rtUe.imports);
+rtUe.bindExports(ueInst.exports);
+assert((ueInst.exports.normal() | 0) === 41, "normal() mismatch");
+assert((ueInst.exports.pion_dyn_wrap_demo() | 0) === 42, "pion_dyn_wrap_demo() mismatch");
+assert((ueInst.exports.pion_icp_demo() | 0) === 43, "pion_icp_demo() mismatch");
+assert((ueInst.exports.pion_init_const_demo() | 0) === 44, "pion_init_const_demo() mismatch");
+assert((ueInst.exports.pion_unit_init_all_demo() | 0) === 45, "pion_unit_init_all_demo() mismatch");
+
+// (d) Fallback unit-mode without main/extern does not leak internal unit init exports
+const nrBytes = fs.readFileSync(noRootsP);
+assert(WebAssembly.validate(nrBytes), "no_roots.wasm invalid");
+const nrExps = WebAssembly.Module.exports(new WebAssembly.Module(nrBytes)).map((e) => e.name);
+for (const en of nrExps) {
+  assert(!en.startsWith("pion_init_const_") && !en.startsWith("pion_unit_init_all_"), "no_roots leaked internal export: " + en);
+}
+console.log("  wasm_dce_p0_r2 (dual_unit_once_guard + mutable_arr + user_externs + no_roots): OK");
+' "$DCE_DIR/once_side.wasm" "$DCE_DIR/once_arr.wasm" "$DCE_DIR/user_ext.wasm" "$DCE_DIR/no_roots.wasm" "$PION_WASM_RT"
+
+# (e) Same-unit extern "C" fn pion_icp_const_X collision preserves user export (42) and const X (len 1)
+mkdir -p "$DCE_DIR/icp_clash"
+cat > "$DCE_DIR/icp_clash/pion.toml" <<'EOF'
+[package]
+name = "icpclash"
+version = "0.1.0"
+EOF
+cat > "$DCE_DIR/icp_clash/a.pion" <<'EOF'
+let X : Array[Int] = [10]
+pub extern "C" fn normal() -> Int { X.length() }
+pub extern "C" fn pion_icp_const_X() -> Int { 42 }
+EOF
+cat > "$DCE_DIR/icp_clash/b.pion" <<'EOF'
+pub extern "C" fn other() -> Int { X.length() }
+EOF
+PION_NO_WASM_OPT=1 "$PIONC" build --release --target wasm32 --wasm-trap-panic --no-main -o "$DCE_DIR/icp_clash.wasm" "$DCE_DIR/icp_clash"
+
+node --input-type=module -e '
+import fs from "node:fs";
+const [icpClashP] = process.argv.slice(1);
+const assert = (c, m) => { if (!c) { console.error("FAIL (wasm_dce_p0_r3):", m); process.exit(1); } };
+const icBytes = fs.readFileSync(icpClashP);
+assert(WebAssembly.validate(icBytes), "icp_clash.wasm invalid");
+const icInst = new WebAssembly.Instance(new WebAssembly.Module(icBytes), {});
+assert((icInst.exports.pion_icp_const_X() | 0) === 42, "pion_icp_const_X() mismatch");
+assert((icInst.exports.normal() | 0) === 1, "normal() mismatch");
+assert((icInst.exports.other() | 0) === 1, "other() mismatch");
+console.log("  wasm_dce_p0_r3 (same_unit_icp_const_collision): OK");
+' "$DCE_DIR/icp_clash.wasm"
+
+echo "=== Wasm32 runtime ABI v6: tagged slot drop masks stored as -1 - mask ==="
+MASK_DIR="$TMP_DIR/abi6_masks"
+mkdir -p "$MASK_DIR"
+cat > "$MASK_DIR/masks.pion" <<'EOF'
+struct One {
+  n : Int
+  a : String
+}
+
+struct Two {
+  a : String
+  b : String
+}
+
+struct Mix {
+  a : String
+  n : Int
+  b : String
+  c : String
+  m : Int
+  d : String
+}
+
+fn sum_round(ones : Array[One], twos : Array[Two], mixes : Array[Mix], opts : Array[Option[String]]) -> Int {
+  let mut acc = 0
+  for o in ones {
+    acc = acc + o.a.length() + o.n % 5
+  }
+  for t in twos {
+    acc = acc + t.a.length() + t.b.length()
+  }
+  for m in mixes {
+    acc = acc + m.c.length() + m.d.length() + m.m % 7
+  }
+  for x in opts {
+    let l = match x {
+      Some(v) => v.length()
+      None => 1
+    }
+    acc = acc + l
+  }
+  acc
+}
+
+pub fn main(world : World) -> Int {
+  let mut acc = 0
+  let mut r = 0
+  while r < 30 {
+    let ones : Array[One] = []
+    let twos : Array[Two] = []
+    let mixes : Array[Mix] = []
+    let opts : Array[Option[String]] = []
+    let mut i = 0
+    while i < 100 {
+      let s = "x" + (r * 100 + i).to_string()
+      let o = One::{ n: i, a: s + "o" }
+      let t = Two::{ a: s + "a", b: s + "b" }
+      mixes.push(Mix::{ a: t.a, n: i, b: t.b, c: s + "c", m: i * 2, d: o.a })
+      ones.push(o)
+      twos.push(t)
+      opts.push(if i % 3 == 0 { Some(s + "s") } else { None })
+      i = i + 1
+    }
+    acc = acc + sum_round(ones, twos, mixes, opts)
+    r = r + 1
+  }
+  io_println(world, "abi6_masks " + acc.to_string())
+  0
+}
+EOF
+"$PIONC" build --target wasm32 -o "$MASK_DIR/masks_dev.wasm" "$MASK_DIR/masks.pion"
+"$PIONC" build --release --target wasm32 -o "$MASK_DIR/masks_rel.wasm" "$MASK_DIR/masks.pion"
+MASK_WANT=""
+for mw in "$MASK_DIR/masks_dev.wasm" "$MASK_DIR/masks_rel.wasm"; do
+  got=$(node "$PION_WASM_RT" "$mw")
+  [ -n "$MASK_WANT" ] || MASK_WANT="$got"
+  [ "$got" = "$MASK_WANT" ] || { echo "FAIL: abi6 masks output differs for $mw: $got vs $MASK_WANT" >&2; exit 1; }
+done
+case "$MASK_WANT" in "abi6_masks "*) ;; *) echo "FAIL: abi6 masks bad output: $MASK_WANT" >&2; exit 1 ;; esac
+# JS slow paths of both runtimes free a tagged-mask object through `~drop_fn`, up to slot 30 (mask 0x7fffffff).
+node_each_rt '
+import fs from "node:fs";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+const [wasmPath, rtPath] = process.argv.slice(1);
+const label = path.basename(rtPath) + "/" + path.basename(wasmPath);
+const { createPionRuntime } = await import(pathToFileURL(rtPath).href);
+const lines = [];
+const rt = createPionRuntime({ print: (s) => lines.push(s), println: (s) => lines.push(s + "\n") });
+const { instance } = await WebAssembly.instantiate(fs.readFileSync(wasmPath), rt.imports);
+rt.bindExports(instance.exports);
+if ((instance.exports.main(0, 0n) | 0) !== 0 || !lines.join("").startsWith("abi6_masks ")) {
+  console.error("FAIL (" + label + "): program run failed: " + JSON.stringify(lines.join("")));
+  process.exit(1);
+}
+const P = rt.imports.pion_rt;
+const dv = () => new DataView(instance.exports.memory.buffer);
+const rcOf = (o) => { const h = Number(o) - 24; const d = dv(); return d.getUint32(h + (d.getUint32(h, true) === 0 ? 8 : 4), true); };
+for (const [mask, slots] of [[1, 1], [2, 2], [3, 2], [0b10111, 5], [0x40000001, 31], [0x7fffffff, 31]]) {
+  const parent = P.pion_alloc(slots * 8, 4, BigInt(-1 - mask));
+  const kids = [];
+  for (let b = 0; b < slots; b++) {
+    if (((mask >>> b) & 1) === 0) continue;
+    const k = P.pion_alloc(8, 4, 0n);
+    P.pion_rc_inc(k);
+    kids.push(k);
+    dv().setBigInt64(Number(parent) + b * 8, BigInt(k), true);
+  }
+  P.pion_rc_dec(parent);
+  for (const k of kids) {
+    if (rcOf(k) !== 1) {
+      console.error("FAIL (" + label + "): mask 0x" + mask.toString(16) + " did not release a child, rc=" + rcOf(k));
+      process.exit(1);
+    }
+    P.pion_rc_dec(k);
+  }
+}
+console.log("  abi6 JS slow-path masks (" + label + "): OK");
+' "$MASK_DIR/masks_dev.wasm" @RT@ -- "$MASK_DIR/masks_rel.wasm" @RT@
+# --profile=alloc,rc names tagged-mask drops by their decoded mask (resolveDropSym, raw TYPE lines).
+"$PIONC" build --release --target wasm32 --profile=alloc,rc -o "$MASK_DIR/masks_prof.wasm" "$MASK_DIR/masks.pion"
+PION_PROF_OUT="$MASK_DIR/prof.raw" node "$PION_WASM_RT" "$MASK_DIR/masks_prof.wasm" > "$MASK_DIR/prof_run.out"
+grep -q '^abi6_masks ' "$MASK_DIR/prof_run.out" || { echo "FAIL: profiled abi6 masks run: $(cat "$MASK_DIR/prof_run.out")" >&2; exit 1; }
+node --input-type=module -e '
+import fs from "node:fs";
+const txt = fs.readFileSync(process.argv[1], "utf8");
+const syms = [...new Set([...txt.matchAll(/^TYPE [0-9]+ sym:pion_drop_slots_(\S+) /gm)].map((m) => m[1]))];
+if (syms.length === 0) { console.error("FAIL: profile names no sym:pion_drop_slots_<mask> type:", txt.split("\n").filter((l) => l.startsWith("TYPE")).join(" | ")); process.exit(1); }
+for (const m of syms) {
+  const v = Number(m);
+  if (!/^[0-9]+$/.test(m) || !(v >= 1 && v <= 0x7fffffff)) { console.error("FAIL: bad decoded drop mask in profile:", m); process.exit(1); }
+}
+console.log("  abi6 profile drop masks: " + syms.sort((a, b) => a - b).join(","));
+' "$MASK_DIR/prof.raw"
+echo "  abi6 tagged slot masks: OK"
+) > "$TMP_DIR/seg7.log" 2>&1 &
+SEG_PIDS="$SEG_PIDS $!"
+
+(
 echo "=== Track P Wave P2: Zero-Import Full Container/String/Map/StrBuf/Sync/SHA256/SIMD Plugin ==="
 P2_DIR="$TMP_DIR/wave_p2"
 mkdir -p "$P2_DIR"
@@ -9883,26 +10313,22 @@ if [ "$NAT_PAR" != "36:25:-42:42:-1:-2:-3:-4:-5:-6" ]; then
   echo "FAIL Wave P2 native parity: got '$NAT_PAR'" >&2
   exit 1
 fi
-for wp in "$P2_DIR/p2_parity_wasm.wasm" "$P2_DIR/p2_parity_prof.wasm"; do
-  for rtp in "$PION_WASM_RT" "$PION_WASM_RT_WEB"; do
-    WPAR=$(node --input-type=module -e '
+node_each_rt '
 import fs from "node:fs";
 import { pathToFileURL } from "node:url";
-const [wp, rtp] = process.argv.slice(1);
+const [wp, rtp, want] = process.argv.slice(1);
 const { createPionRuntime } = await import(pathToFileURL(rtp).href);
 const out = [];
 const rt = createPionRuntime({ print: (s) => out.push(s), println: (s) => out.push(s) });
 const { instance } = await WebAssembly.instantiate(fs.readFileSync(wp), rt.imports);
 rt.bindExports(instance.exports);
 instance.exports.main(0, 0n);
-process.stdout.write(out.join("").trim());
-' "$wp" "$rtp")
-    if [ "$WPAR" != "$NAT_PAR" ]; then
-      echo "FAIL Wave P2 parity ($wp / $rtp): got '$WPAR' want '$NAT_PAR'" >&2
-      exit 1
-    fi
-  done
-done
+const got = out.join("").trim();
+if (got !== want) {
+  console.error("FAIL Wave P2 parity (" + wp + " / " + rtp + "): got " + JSON.stringify(got) + " want " + JSON.stringify(want));
+  process.exit(1);
+}
+' "$P2_DIR/p2_parity_wasm.wasm" @RT@ "$NAT_PAR" -- "$P2_DIR/p2_parity_prof.wasm" @RT@ "$NAT_PAR"
 echo "  wave_p2_simd_and_parse_int_parity (native == wasm == prof-alloc Node+Web = $NAT_PAR): OK"
 
 # 3. Full public Wave P2 template c_fn_ptr matrix under normal, --profile=cpu, --profile=rc, --profile=alloc
@@ -9948,8 +10374,7 @@ PION_CACHE_DIR="$P2_DIR/cas_af2" "$PIONC" build --target wasm32 --no-main --prof
 PION_CACHE_DIR="$P2_DIR/cas_af3" "$PIONC" build --target wasm32 --no-main --profile=alloc "$P2_DIR/p2_all_fp.pion" -o "$P2_DIR/p2_all_fp_alloc.wasm"
 PION_CACHE_DIR="$P2_DIR/cas_af4" "$PIONC" build --target wasm32 --no-main --profile=alloc,rc "$P2_DIR/p2_all_fp.pion" -o "$P2_DIR/p2_all_fp_ar.wasm"
 
-for rtp in "$PION_WASM_RT" "$PION_WASM_RT_WEB"; do
-node --input-type=module -e '
+node_each_rt '
 import fs from "node:fs";
 import { pathToFileURL } from "node:url";
 const [normP, cpuP, rcP, allocP, arP, rtPath, expectedPath] = process.argv.slice(1);
@@ -10001,8 +10426,7 @@ for (const [lbl, wp] of [["norm", normP], ["cpu", cpuP], ["rc", rcP], ["alloc", 
   if (digHex !== wantAbc) { console.error("FAIL p2_all_fp_" + lbl + " (" + rtName + ") sha256(abc)=", digHex); process.exit(1); }
 }
 console.log("  wave_p2_all_template_fnptrs (" + rtName + " norm/cpu/rc/alloc/alloc+rc " + expectedFps.length + "/" + expectedFps.length + " exact + sha256(abc)): OK");
-' "$P2_DIR/p2_all_fp_norm.wasm" "$P2_DIR/p2_all_fp_cpu.wasm" "$P2_DIR/p2_all_fp_rc.wasm" "$P2_DIR/p2_all_fp_alloc.wasm" "$P2_DIR/p2_all_fp_ar.wasm" "$rtp" "$P2_DIR/p2_expected_fps.json"
-done
+' "$P2_DIR/p2_all_fp_norm.wasm" "$P2_DIR/p2_all_fp_cpu.wasm" "$P2_DIR/p2_all_fp_rc.wasm" "$P2_DIR/p2_all_fp_alloc.wasm" "$P2_DIR/p2_all_fp_ar.wasm" @RT@ "$P2_DIR/p2_expected_fps.json"
 
 # =============================================================================
 # Wave P3: Wasm32 Plugin ABI (--wasm-plugin, --wasm-trap-panic, #wasm_import,
@@ -10741,450 +11165,17 @@ assert(ghInst.exports.run() === 314, "good_hyphen_field run mismatch");
 console.log("  wave_p3_plugin_abi (dev+rel+prof+ws+sf+CAS+override+traps+custom_imports+r2+r3): OK");
 ' "$P3_DIR/ws_plugin_dev.wasm" "$P3_DIR/ws_plugin_rel.wasm" "$P3_DIR/ws_default.wasm" "$P3_DIR/ws_nomain.wasm" "$P3_DIR/ws_entry.wasm" "$P3_DIR/ws_plugin_prof.wasm" "$P3_DIR/sf_default.wasm" "$P3_DIR/sf_nomain.wasm" "$P3_DIR/sf_trap.wasm" "$P3_DIR/sf_nomain_trap.wasm" "$P3_DIR/sf_plugin.wasm" "$P3_DIR/user_override.wasm" "$P3_DIR/custom_alloc_dev.wasm" "$P3_DIR/custom_alloc_rel.wasm" "$P3_DIR/abi_sym_collision.wasm" "$P3_DIR/coexist_dev.wasm" "$P3_DIR/coexist_rel.wasm" "$P3_DIR/coexist_rc.wasm" "$P3_DIR/coexist_alloc.wasm" "$P3_DIR/good_hyphen_field.wasm" "$PION_WASM_RT"
 
-echo "=== Parallel Wasm32 emit (--jobs 1 vs --jobs 4 byte-for-byte parity) ==="
-PAR_DIR="$TMP_DIR/par_wasm_emit"
-mkdir -p "$PAR_DIR/cas1" "$PAR_DIR/cas4"
-python3 - "$PAR_DIR/par_app.pion" <<'PY'
-import sys
-out = []
-# 40 identical helpers (dedup) + 40 distinct helpers + 12 nested-loop functions (outlining)
-for i in range(40):
-    out.append(f"fn dup_{i}(x : Int) -> Int {{ x * 3 + 7 }}\n")
-for i in range(40):
-    out.append(f"fn distinct_{i}(x : Int) -> Int {{ dup_{i % 40}(x + {i}) + {i * 2} }}\n")
-for i in range(12):
-    out.append(
-        f"fn nested_{i}(n : Int) -> Int {{\n"
-        f"  let mut acc = {i}\n"
-        f"  let mut a = 0\n"
-        f"  while a < n {{\n"
-        f"    let mut b = 0\n"
-        f"    while b < n {{\n"
-        f"      acc = acc + a * 2 + b\n"
-        f"      b = b + 1\n"
-        f"    }}\n"
-        f"    a = a + 1\n"
-        f"  }}\n"
-        f"  acc\n"
-        f"}}\n"
-    )
-out.append("pub fn main(world : World) -> Int {\n  let mut s = 0\n")
-for i in range(40):
-    out.append(f"  s = s + distinct_{i}(2)\n")
-for i in range(12):
-    out.append(f"  s = s + nested_{i}(3)\n")
-out.append('  io_println(world, "par_wasm_sum=" + s.to_string())\n  0\n}\n')
-open(sys.argv[1], "w").write("".join(out))
-PY
-PION_NO_WASM_OPT=1 PION_CACHE_DIR="$PAR_DIR/cas1" "$PIONC" build --release --target wasm32 --jobs 1 -o "$PAR_DIR/j1.wasm" "$PAR_DIR/par_app.pion"
-PION_NO_WASM_OPT=1 PION_CACHE_DIR="$PAR_DIR/cas4" "$PIONC" build --release --target wasm32 --jobs 4 -o "$PAR_DIR/j4.wasm" "$PAR_DIR/par_app.pion"
-cmp "$PAR_DIR/j1.wasm" "$PAR_DIR/j4.wasm"
-PION_NO_WASM_OPT=1 PION_CACHE_DIR="$PAR_DIR/cas1" "$PIONC" build --release --target wasm32 --wasm-names --jobs 1 -o "$PAR_DIR/j1n.wasm" "$PAR_DIR/par_app.pion"
-PION_NO_WASM_OPT=1 PION_CACHE_DIR="$PAR_DIR/cas4" "$PIONC" build --release --target wasm32 --wasm-names --jobs 4 -o "$PAR_DIR/j4n.wasm" "$PAR_DIR/par_app.pion"
-cmp "$PAR_DIR/j1n.wasm" "$PAR_DIR/j4n.wasm"
-PAR_OUT1=$(node "$PION_WASM_RT" "$PAR_DIR/j1.wasm")
-PAR_OUT4=$(node "$PION_WASM_RT" "$PAR_DIR/j4.wasm")
-if [ "$PAR_OUT1" != "$PAR_OUT4" ] || [ -z "$PAR_OUT1" ]; then
-  echo "FAIL: parallel wasm32 output mismatch: j1='$PAR_OUT1' j4='$PAR_OUT4'" >&2
-  exit 1
-fi
-echo "  parallel_wasm32_emit (--jobs 1 == --jobs 4, default & --wasm-names, $PAR_OUT4): OK"
+) > "$TMP_DIR/seg8.log" 2>&1 &
+SEG_PIDS="$SEG_PIDS $!"
 
-echo "=== Wasm32 DCE: --wasm-trap-panic dead strings + unit-mode const DCE ==="
-DCE_DIR="$TMP_DIR/wasm_dce_p0"
-mkdir -p "$DCE_DIR/lib" "$DCE_DIR/app"
-cat > "$DCE_DIR/trap_panic.pion" <<'EOF'
-pub extern "C" fn trigger_panic(x : Int) -> Int {
-  if x < 0 {
-    panic("UNIQUE_PANIC_SENTINEL_XYZ")
-  }
-  x + 1
-}
-
-pub fn main() -> Int {
-  trigger_panic(1)
-}
-EOF
-PION_NO_WASM_OPT=1 "$PIONC" build --release --target wasm32 --wasm-trap-panic --no-main -o "$DCE_DIR/trap_on.wasm" "$DCE_DIR/trap_panic.pion"
-PION_NO_WASM_OPT=1 "$PIONC" build --release --target wasm32 --no-main -o "$DCE_DIR/trap_off.wasm" "$DCE_DIR/trap_panic.pion"
-
-cat > "$DCE_DIR/lib/pion.toml" <<'EOF'
-[package]
-name = "dcelib"
-version = "0.1.0"
-EOF
-cat > "$DCE_DIR/lib/lib.pion" <<'EOF'
-pub let UNUSED_LIB_STR : String = "UNUSED_LIB_SENTINEL_9999"
-pub let USED_LIB_STR : String = "USED_LIB_KEEP_1111"
-EOF
-cat > "$DCE_DIR/app/pion.toml" <<'EOF'
-[package]
-name = "dceapp"
-version = "0.1.0"
-
-[dependencies]
-dcelib = { path = "../lib" }
-EOF
-cat > "$DCE_DIR/app/extra.pion" <<'EOF'
-#wasm_import("env", "on_init")
-extern "C" fn host_on_init() -> Int
-
-let UNUSED_BIG_STR : String = "UNUSED_UNIT_BIG_SENTINEL_ABCD1234"
-let UNUSED_BIG_ARR : Array[Int] = [11, 22, 33, 44]
-let USED_UNIT_STR : String = "USED_UNIT_KEEP_5678"
-let SIDE_EFFECT_VAL : Int = host_on_init()
-
-fn get_unit_sum() -> Int {
-  USED_UNIT_STR.length() + SIDE_EFFECT_VAL
-}
-EOF
-cat > "$DCE_DIR/app/main.pion" <<'EOF'
-import "dcelib"
-
-pub extern "C" fn check_runtime() -> Int {
-  get_unit_sum() + dcelib::USED_LIB_STR.length()
-}
-
-pub fn main() -> Int {
-  check_runtime()
-}
-EOF
-PION_NO_WASM_OPT=1 "$PIONC" build --release --target wasm32 --wasm-trap-panic --no-main -o "$DCE_DIR/unit_dce.wasm" "$DCE_DIR/app"
-
-node --input-type=module -e '
-import fs from "node:fs";
-import { pathToFileURL } from "node:url";
-
-const [trapOnP, trapOffP, unitDceP, rtPath] = process.argv.slice(1);
-const assert = (c, m) => { if (!c) { console.error("FAIL (wasm_dce_p0):", m); process.exit(1); } };
-
-// 1. --wasm-trap-panic: strips panic message & traps on panic path
-const onBytes = fs.readFileSync(trapOnP);
-assert(WebAssembly.validate(onBytes), "trap_on.wasm failed WebAssembly.validate()");
-assert(!onBytes.includes(Buffer.from("UNIQUE_PANIC_SENTINEL_XYZ")), "trap_on.wasm still contains panic sentinel");
-assert(!onBytes.includes(Buffer.from("trap_panic.pion")), "trap_on.wasm still contains panic filename");
-const onMod = new WebAssembly.Module(onBytes);
-assert(WebAssembly.Module.imports(onMod).length === 0, "trap_on.wasm must have 0 imports");
-const onInst = new WebAssembly.Instance(onMod, {});
-assert((onInst.exports.trigger_panic(41) | 0) === 42, "trap_on normal path failed");
-let trapped = false;
-try { onInst.exports.trigger_panic(-1); } catch (e) { trapped = e instanceof WebAssembly.RuntimeError; }
-assert(trapped, "trap_on panic path must trap with WebAssembly.RuntimeError");
-
-// 2. Default mode: retains panic message & calls pion_panic
-const offBytes = fs.readFileSync(trapOffP);
-assert(WebAssembly.validate(offBytes), "trap_off.wasm failed WebAssembly.validate()");
-assert(offBytes.includes(Buffer.from("UNIQUE_PANIC_SENTINEL_XYZ")), "trap_off.wasm lost panic sentinel");
-const { createPionRuntime } = await import(pathToFileURL(rtPath).href);
-const rtOff = createPionRuntime({});
-const offInst = new WebAssembly.Instance(new WebAssembly.Module(offBytes), rtOff.imports);
-rtOff.bindExports(offInst.exports);
-let gotPanicMsg = "";
-try { offInst.exports.trigger_panic(-1); } catch (e) { gotPanicMsg = String(e); }
-assert(gotPanicMsg.includes("UNIQUE_PANIC_SENTINEL_XYZ"), "trap_off panic message mismatch: " + gotPanicMsg);
-
-// 3. Multi-package + unit-mode DCE: drops unused consts, keeps live consts & side-effect init
-const uBytes = fs.readFileSync(unitDceP);
-assert(WebAssembly.validate(uBytes), "unit_dce.wasm failed WebAssembly.validate()");
-assert(!uBytes.includes(Buffer.from("UNUSED_UNIT_BIG_SENTINEL_ABCD1234")), "unit_dce.wasm still contains unused unit const string");
-assert(!uBytes.includes(Buffer.from("UNUSED_LIB_SENTINEL_9999")), "unit_dce.wasm still contains unused lib const string");
-assert(uBytes.includes(Buffer.from("USED_UNIT_KEEP_5678")), "unit_dce.wasm lost used unit const string");
-assert(uBytes.includes(Buffer.from("USED_LIB_KEEP_1111")), "unit_dce.wasm lost used lib const string");
-const uMod = new WebAssembly.Module(uBytes);
-const uExps = WebAssembly.Module.exports(uMod).map((e) => e.name);
-for (const en of uExps) {
-  assert(!en.startsWith("pion_init_const_") && !en.startsWith("pion_unit_init_all_"), "leaked internal export: " + en);
-}
-let initCalls = 0;
-const uInst = new WebAssembly.Instance(uMod, { env: { on_init: () => { initCalls++; return 100; } } });
-const r1 = uInst.exports.check_runtime() | 0;
-const r2 = uInst.exports.check_runtime() | 0;
-// "USED_UNIT_KEEP_5678".length (19) + 100 + "USED_LIB_KEEP_1111".length (18) = 137
-assert(r1 === 137 && r2 === 137, `unit_dce runtime result mismatch: r1=${r1} r2=${r2}`);
-assert(initCalls === 1, `unit_dce side-effect init must run exactly once, got ${initCalls}`);
-console.log("  wasm_dce_p0 (trap_panic + multi_pkg_unit_dce + runtime): OK");
-' "$DCE_DIR/trap_on.wasm" "$DCE_DIR/trap_off.wasm" "$DCE_DIR/unit_dce.wasm" "$PION_WASM_RT"
-
-# 4. Dual-unit once-guard regression (single surviving runtime const across two unit entrypoints):
-#    (a) side-effecting const runs exactly once across first() -> second() -> first()
-#    (b) zero-import mutable Array const is not reset on second unit entrypoint
-mkdir -p "$DCE_DIR/once_side" "$DCE_DIR/once_arr" "$DCE_DIR/user_ext" "$DCE_DIR/no_roots"
-cat > "$DCE_DIR/once_side/pion.toml" <<'EOF'
-[package]
-name = "onceside"
-version = "0.1.0"
-EOF
-cat > "$DCE_DIR/once_side/a.pion" <<'EOF'
-#wasm_import("env", "tick")
-extern "C" fn tick() -> Int
-let DEAD_PURE : String = "DEAD_ONCE_SIDE_SENTINEL"
-let T : Int = tick()
-pub extern "C" fn first() -> Int { T }
-EOF
-cat > "$DCE_DIR/once_side/b.pion" <<'EOF'
-pub extern "C" fn second() -> Int { T }
-EOF
-PION_NO_WASM_OPT=1 "$PIONC" build --release --target wasm32 --wasm-trap-panic --no-main -o "$DCE_DIR/once_side.wasm" "$DCE_DIR/once_side"
-
-cat > "$DCE_DIR/once_arr/pion.toml" <<'EOF'
-[package]
-name = "oncearr"
-version = "0.1.0"
-EOF
-cat > "$DCE_DIR/once_arr/a.pion" <<'EOF'
-let DEAD_PURE : String = "DEAD_ONCE_ARR_SENTINEL"
-let SHARED_ARR : Array[Int] = [10]
-pub extern "C" fn push_u0() -> Int {
-  SHARED_ARR.push(20)
-  SHARED_ARR.length()
-}
-EOF
-cat > "$DCE_DIR/once_arr/b.pion" <<'EOF'
-pub extern "C" fn len_u1() -> Int {
-  SHARED_ARR.length()
-}
-EOF
-PION_NO_WASM_OPT=1 "$PIONC" build --release --target wasm32 --wasm-trap-panic --no-main -o "$DCE_DIR/once_arr.wasm" "$DCE_DIR/once_arr"
-
-cat > "$DCE_DIR/user_ext/exports.pion" <<'EOF'
-pub extern "C" fn normal() -> Int { 41 }
-pub extern "C" fn pion_dyn_wrap_demo() -> Int { 42 }
-pub extern "C" fn pion_icp_demo() -> Int { 43 }
-pub extern "C" fn pion_init_const_demo() -> Int { 44 }
-pub extern "C" fn pion_unit_init_all_demo() -> Int { 45 }
-pub fn main() -> Int { normal() }
-EOF
-PION_NO_WASM_OPT=1 "$PIONC" build --release --target wasm32 --wasm-trap-panic -o "$DCE_DIR/user_ext.wasm" "$DCE_DIR/user_ext/exports.pion"
-
-cat > "$DCE_DIR/no_roots/pion.toml" <<'EOF'
-[package]
-name = "noroots"
-version = "0.1.0"
-EOF
-cat > "$DCE_DIR/no_roots/a.pion" <<'EOF'
-let UNUSED_FB : String = "UNUSED_NO_ROOT_SENTINEL"
-pub fn helper_a() -> Int { 11 }
-EOF
-cat > "$DCE_DIR/no_roots/b.pion" <<'EOF'
-pub fn helper_b() -> Int { 22 }
-EOF
-PION_NO_WASM_OPT=1 "$PIONC" build --release --target wasm32 --wasm-trap-panic --no-main -o "$DCE_DIR/no_roots.wasm" "$DCE_DIR/no_roots"
-
-node --input-type=module -e '
-import fs from "node:fs";
-import { pathToFileURL } from "node:url";
-const [onceSideP, onceArrP, userExtP, noRootsP, rtPath] = process.argv.slice(1);
-const assert = (c, m) => { if (!c) { console.error("FAIL (wasm_dce_p0_r2):", m); process.exit(1); } };
-
-// (a) Dual-unit side-effecting const: first() -> second() -> first() runs tick() once
-const osBytes = fs.readFileSync(onceSideP);
-assert(WebAssembly.validate(osBytes), "once_side.wasm invalid");
-assert(!osBytes.includes(Buffer.from("DEAD_ONCE_SIDE_SENTINEL")), "once_side.wasm kept dead pure const");
-let ticks = 0;
-const osInst = new WebAssembly.Instance(new WebAssembly.Module(osBytes), { env: { tick: () => { ticks++; return 700 + ticks; } } });
-const v1 = osInst.exports.first() | 0;
-const v2 = osInst.exports.second() | 0;
-const v3 = osInst.exports.first() | 0;
-assert(ticks === 1 && v1 === 701 && v2 === 701 && v3 === 701, `once_side failed: ticks=${ticks} v=[${v1},${v2},${v3}]`);
-
-// (b) Dual-unit zero-import mutable Array const: push_u0() then len_u1() == 2
-const oaBytes = fs.readFileSync(onceArrP);
-assert(WebAssembly.validate(oaBytes), "once_arr.wasm invalid");
-assert(!oaBytes.includes(Buffer.from("DEAD_ONCE_ARR_SENTINEL")), "once_arr.wasm kept dead pure const");
-const oaMod = new WebAssembly.Module(oaBytes);
-assert(WebAssembly.Module.imports(oaMod).length === 0, "once_arr.wasm must have 0 imports");
-const oaInst = new WebAssembly.Instance(oaMod, {});
-const l1 = oaInst.exports.push_u0() | 0;
-const l2 = oaInst.exports.len_u1() | 0;
-assert(l1 === 2 && l2 === 2, `once_arr failed: push_u0=${l1} len_u1=${l2}`);
-
-// (c) User pub extern "C" names with pion_* prefixes survive and return expected values
-const ueBytes = fs.readFileSync(userExtP);
-assert(WebAssembly.validate(ueBytes), "user_ext.wasm invalid");
-const { createPionRuntime } = await import(pathToFileURL(rtPath).href);
-const rtUe = createPionRuntime({});
-const ueInst = new WebAssembly.Instance(new WebAssembly.Module(ueBytes), rtUe.imports);
-rtUe.bindExports(ueInst.exports);
-assert((ueInst.exports.normal() | 0) === 41, "normal() mismatch");
-assert((ueInst.exports.pion_dyn_wrap_demo() | 0) === 42, "pion_dyn_wrap_demo() mismatch");
-assert((ueInst.exports.pion_icp_demo() | 0) === 43, "pion_icp_demo() mismatch");
-assert((ueInst.exports.pion_init_const_demo() | 0) === 44, "pion_init_const_demo() mismatch");
-assert((ueInst.exports.pion_unit_init_all_demo() | 0) === 45, "pion_unit_init_all_demo() mismatch");
-
-// (d) Fallback unit-mode without main/extern does not leak internal unit init exports
-const nrBytes = fs.readFileSync(noRootsP);
-assert(WebAssembly.validate(nrBytes), "no_roots.wasm invalid");
-const nrExps = WebAssembly.Module.exports(new WebAssembly.Module(nrBytes)).map((e) => e.name);
-for (const en of nrExps) {
-  assert(!en.startsWith("pion_init_const_") && !en.startsWith("pion_unit_init_all_"), "no_roots leaked internal export: " + en);
-}
-console.log("  wasm_dce_p0_r2 (dual_unit_once_guard + mutable_arr + user_externs + no_roots): OK");
-' "$DCE_DIR/once_side.wasm" "$DCE_DIR/once_arr.wasm" "$DCE_DIR/user_ext.wasm" "$DCE_DIR/no_roots.wasm" "$PION_WASM_RT"
-
-# (e) Same-unit extern "C" fn pion_icp_const_X collision preserves user export (42) and const X (len 1)
-mkdir -p "$DCE_DIR/icp_clash"
-cat > "$DCE_DIR/icp_clash/pion.toml" <<'EOF'
-[package]
-name = "icpclash"
-version = "0.1.0"
-EOF
-cat > "$DCE_DIR/icp_clash/a.pion" <<'EOF'
-let X : Array[Int] = [10]
-pub extern "C" fn normal() -> Int { X.length() }
-pub extern "C" fn pion_icp_const_X() -> Int { 42 }
-EOF
-cat > "$DCE_DIR/icp_clash/b.pion" <<'EOF'
-pub extern "C" fn other() -> Int { X.length() }
-EOF
-PION_NO_WASM_OPT=1 "$PIONC" build --release --target wasm32 --wasm-trap-panic --no-main -o "$DCE_DIR/icp_clash.wasm" "$DCE_DIR/icp_clash"
-
-node --input-type=module -e '
-import fs from "node:fs";
-const [icpClashP] = process.argv.slice(1);
-const assert = (c, m) => { if (!c) { console.error("FAIL (wasm_dce_p0_r3):", m); process.exit(1); } };
-const icBytes = fs.readFileSync(icpClashP);
-assert(WebAssembly.validate(icBytes), "icp_clash.wasm invalid");
-const icInst = new WebAssembly.Instance(new WebAssembly.Module(icBytes), {});
-assert((icInst.exports.pion_icp_const_X() | 0) === 42, "pion_icp_const_X() mismatch");
-assert((icInst.exports.normal() | 0) === 1, "normal() mismatch");
-assert((icInst.exports.other() | 0) === 1, "other() mismatch");
-console.log("  wasm_dce_p0_r3 (same_unit_icp_const_collision): OK");
-' "$DCE_DIR/icp_clash.wasm"
-
-echo "=== Wasm32 runtime ABI v6: tagged slot drop masks stored as -1 - mask ==="
-MASK_DIR="$TMP_DIR/abi6_masks"
-mkdir -p "$MASK_DIR"
-cat > "$MASK_DIR/masks.pion" <<'EOF'
-struct One {
-  n : Int
-  a : String
-}
-
-struct Two {
-  a : String
-  b : String
-}
-
-struct Mix {
-  a : String
-  n : Int
-  b : String
-  c : String
-  m : Int
-  d : String
-}
-
-fn sum_round(ones : Array[One], twos : Array[Two], mixes : Array[Mix], opts : Array[Option[String]]) -> Int {
-  let mut acc = 0
-  for o in ones {
-    acc = acc + o.a.length() + o.n % 5
-  }
-  for t in twos {
-    acc = acc + t.a.length() + t.b.length()
-  }
-  for m in mixes {
-    acc = acc + m.c.length() + m.d.length() + m.m % 7
-  }
-  for x in opts {
-    let l = match x {
-      Some(v) => v.length()
-      None => 1
-    }
-    acc = acc + l
-  }
-  acc
-}
-
-pub fn main(world : World) -> Int {
-  let mut acc = 0
-  let mut r = 0
-  while r < 30 {
-    let ones : Array[One] = []
-    let twos : Array[Two] = []
-    let mixes : Array[Mix] = []
-    let opts : Array[Option[String]] = []
-    let mut i = 0
-    while i < 100 {
-      let s = "x" + (r * 100 + i).to_string()
-      let o = One::{ n: i, a: s + "o" }
-      let t = Two::{ a: s + "a", b: s + "b" }
-      mixes.push(Mix::{ a: t.a, n: i, b: t.b, c: s + "c", m: i * 2, d: o.a })
-      ones.push(o)
-      twos.push(t)
-      opts.push(if i % 3 == 0 { Some(s + "s") } else { None })
-      i = i + 1
-    }
-    acc = acc + sum_round(ones, twos, mixes, opts)
-    r = r + 1
-  }
-  io_println(world, "abi6_masks " + acc.to_string())
-  0
-}
-EOF
-"$PIONC" build --target wasm32 -o "$MASK_DIR/masks_dev.wasm" "$MASK_DIR/masks.pion"
-"$PIONC" build --release --target wasm32 -o "$MASK_DIR/masks_rel.wasm" "$MASK_DIR/masks.pion"
-MASK_WANT=""
-for mw in "$MASK_DIR/masks_dev.wasm" "$MASK_DIR/masks_rel.wasm"; do
-  got=$(node "$PION_WASM_RT" "$mw")
-  [ -n "$MASK_WANT" ] || MASK_WANT="$got"
-  [ "$got" = "$MASK_WANT" ] || { echo "FAIL: abi6 masks output differs for $mw: $got vs $MASK_WANT" >&2; exit 1; }
+SEG_N=4
+SEG_RC=0
+for P in $SEG_PIDS; do
+  SEG_N=$((SEG_N + 1))
+  wait "$P" || { SEG_RC=1; echo "FAIL: P29-C section group $SEG_N" >&2; }
+  cat "$TMP_DIR/seg$SEG_N.log"
 done
-case "$MASK_WANT" in "abi6_masks "*) ;; *) echo "FAIL: abi6 masks bad output: $MASK_WANT" >&2; exit 1 ;; esac
-# JS slow paths of both runtimes free a tagged-mask object through `~drop_fn`, up to slot 30 (mask 0x7fffffff).
-node_each_rt '
-import fs from "node:fs";
-import path from "node:path";
-import { pathToFileURL } from "node:url";
-const [wasmPath, rtPath] = process.argv.slice(1);
-const label = path.basename(rtPath) + "/" + path.basename(wasmPath);
-const { createPionRuntime } = await import(pathToFileURL(rtPath).href);
-const lines = [];
-const rt = createPionRuntime({ print: (s) => lines.push(s), println: (s) => lines.push(s + "\n") });
-const { instance } = await WebAssembly.instantiate(fs.readFileSync(wasmPath), rt.imports);
-rt.bindExports(instance.exports);
-if ((instance.exports.main(0, 0n) | 0) !== 0 || !lines.join("").startsWith("abi6_masks ")) {
-  console.error("FAIL (" + label + "): program run failed: " + JSON.stringify(lines.join("")));
-  process.exit(1);
-}
-const P = rt.imports.pion_rt;
-const dv = () => new DataView(instance.exports.memory.buffer);
-const rcOf = (o) => { const h = Number(o) - 24; const d = dv(); return d.getUint32(h + (d.getUint32(h, true) === 0 ? 8 : 4), true); };
-for (const [mask, slots] of [[1, 1], [2, 2], [3, 2], [0b10111, 5], [0x40000001, 31], [0x7fffffff, 31]]) {
-  const parent = P.pion_alloc(slots * 8, 4, BigInt(-1 - mask));
-  const kids = [];
-  for (let b = 0; b < slots; b++) {
-    if (((mask >>> b) & 1) === 0) continue;
-    const k = P.pion_alloc(8, 4, 0n);
-    P.pion_rc_inc(k);
-    kids.push(k);
-    dv().setBigInt64(Number(parent) + b * 8, BigInt(k), true);
-  }
-  P.pion_rc_dec(parent);
-  for (const k of kids) {
-    if (rcOf(k) !== 1) {
-      console.error("FAIL (" + label + "): mask 0x" + mask.toString(16) + " did not release a child, rc=" + rcOf(k));
-      process.exit(1);
-    }
-    P.pion_rc_dec(k);
-  }
-}
-console.log("  abi6 JS slow-path masks (" + label + "): OK");
-' "$MASK_DIR/masks_dev.wasm" @RT@ -- "$MASK_DIR/masks_rel.wasm" @RT@
-# --profile=alloc,rc names tagged-mask drops by their decoded mask (resolveDropSym, raw TYPE lines).
-"$PIONC" build --release --target wasm32 --profile=alloc,rc -o "$MASK_DIR/masks_prof.wasm" "$MASK_DIR/masks.pion"
-PION_PROF_OUT="$MASK_DIR/prof.raw" node "$PION_WASM_RT" "$MASK_DIR/masks_prof.wasm" > "$MASK_DIR/prof_run.out"
-grep -q '^abi6_masks ' "$MASK_DIR/prof_run.out" || { echo "FAIL: profiled abi6 masks run: $(cat "$MASK_DIR/prof_run.out")" >&2; exit 1; }
-node --input-type=module -e '
-import fs from "node:fs";
-const txt = fs.readFileSync(process.argv[1], "utf8");
-const syms = [...new Set([...txt.matchAll(/^TYPE [0-9]+ sym:pion_drop_slots_(\S+) /gm)].map((m) => m[1]))];
-if (syms.length === 0) { console.error("FAIL: profile names no sym:pion_drop_slots_<mask> type:", txt.split("\n").filter((l) => l.startsWith("TYPE")).join(" | ")); process.exit(1); }
-for (const m of syms) {
-  const v = Number(m);
-  if (!/^[0-9]+$/.test(m) || !(v >= 1 && v <= 0x7fffffff)) { console.error("FAIL: bad decoded drop mask in profile:", m); process.exit(1); }
-}
-console.log("  abi6 profile drop masks: " + syms.sort((a, b) => a - b).join(","));
-' "$MASK_DIR/prof.raw"
-echo "  abi6 tagged slot masks: OK"
+SEG_PIDS=""
+[ "$SEG_RC" = 0 ]
 
 echo "p29c_wasm32 E2E: OK"
