@@ -6930,6 +6930,16 @@ fn drv_lint_collect_standalone_extra_tests(
 }
 
 ///|
+fn drv_all_wrap_fixable_unsafe_errs(diags : Array[Diagnostic], allowed_files : Map[String, Bool]) -> Bool {
+  for d in diags {
+    if d.code != "E_UNSAFE_REQUIRED" || !allowed_files.contains(d.file) {
+      return false
+    }
+  }
+  diags.length() > 0
+}
+
+///|
 fn drv_lint_eval(
   world : World,
   targets : Array[String],
@@ -6939,6 +6949,9 @@ fn drv_lint_eval(
   overrides : Map[String, String],
   all_workspace~ : Bool = false,
   enabled_rules~ : Array[String] = [],
+  wrap_unsafe~ : Bool = false,
+  allow_unsafe_errs~ : Bool = false,
+  audit~ : Option[DrvAuditOptions] = None,
 ) -> Result[DrvLintEval, String] {
   let allowed_files : Map[String, Bool] = Map([])
   let owned_pkg_dir : Map[String, String] = Map([])
@@ -6977,14 +6990,10 @@ fn drv_lint_eval(
           raw_root_dir
         }
         let active_target = drv_pick_target(world, target_override)
-        let ws = match drv_load_workspace_opts_target_ro(
-          world,
-          root_dir,
-          locked,
-          offline,
-          "",
-          active_target,
-          all_ws_members=all_workspace,
+        let dev_mode = if audit is Some(opts) && !opts.include_tests { 0 } else { 1 }
+        let ws = match drv_load_workspace_core(
+          world, root_dir, false, "", None, "", locked, offline, active_target,
+          true, dev_mode, all_ws_members=all_workspace,
         ) {
           Err(msg) => return Err(msg)
           Ok(v) => v
@@ -7105,7 +7114,8 @@ fn drv_lint_eval(
         while k < n {
           let node = nodes[topo.order[k]]
           let node_canon_dir = drv_canon_dir(world, node.dir)
-          let is_selected = selected_dirs.contains(node_canon_dir)
+          let is_root = selected_dirs.contains(node_canon_dir)
+          let is_selected = is_root || (audit is Some(opts) && opts.include_deps)
           let deps_k = trans_dep_topo[k]
           let mut has_target_derive = false
           let mut dti = 0
@@ -7339,7 +7349,8 @@ fn drv_lint_eval(
             })
             loaded_imported[k] = Some(ImportedPkg::{ name: node.name, tc: cr_prod.tc })
             let prod_diags = cr_prod.diagnostics
-            if prod_diags.length() > 0 {
+            if prod_diags.length() > 0 &&
+              !(allow_unsafe_errs && drv_all_wrap_fixable_unsafe_errs(prod_diags, allowed_files)) {
               drv_push_diags(err_diags, prod_diags)
               pkg_has_err[k] = true
             } else {
@@ -7347,21 +7358,23 @@ fn drv_lint_eval(
               sig_hashes.set(node.name, drv_effective_sig_hash(pionsig, node, sig_hashes))
               let raw_test_paths : Array[String] = []
               let raw_test_disk_sources : Array[String] = []
-              match drv_append_test_sources_for_snap(
-                world,
-                node.dir,
-                node.target_rules,
-                active_target,
-                raw_test_paths,
-                raw_test_disk_sources,
-                scanned_dirs,
-                dir_snapshots,
-              ) {
-                Err(msg) => {
-                  drv_cas_pin_close(world, lint_pin)
-                  return Err(msg)
+              if audit is None || (audit is Some(opts) && opts.include_tests && is_root) {
+                match drv_append_test_sources_for_snap(
+                  world,
+                  node.dir,
+                  node.target_rules,
+                  active_target,
+                  raw_test_paths,
+                  raw_test_disk_sources,
+                  scanned_dirs,
+                  dir_snapshots,
+                ) {
+                  Err(msg) => {
+                    drv_cas_pin_close(world, lint_pin)
+                    return Err(msg)
+                  }
+                  Ok(_) => ()
                 }
-                Ok(_) => ()
               }
               let all_paths : Array[String] = []
               let all_check_sources : Array[String] = []
@@ -7466,13 +7479,16 @@ fn drv_lint_eval(
               } else {
                 cr_prod
               }
-              if cr_view.diagnostics.length() > 0 {
+              if cr_view.diagnostics.length() > 0 &&
+                !(allow_unsafe_errs && drv_all_wrap_fixable_unsafe_errs(cr_view.diagnostics, allowed_files)) {
                 let mut ei = 0
                 while ei < cr_view.diagnostics.length() {
                   err_diags.push(cr_view.diagnostics[ei])
                   ei = ei + 1
                 }
                 pkg_has_err[k] = true
+              } else if audit is Some(opts) {
+                opts.reports.push(audit_package(cr_view.pkg, cr_view.tc, declared_name=node.declared_name))
               } else {
                 let extra = match drv_lint_collect_extra_import_files(
                   world,
@@ -7559,7 +7575,7 @@ fn drv_lint_eval(
             scanned_dirs: scanned_dirs,
           })
         }
-        if total_selected_files == 0 {
+        if total_selected_files == 0 && !(audit is Some(opts) && opts.reports.length() > 0) {
           return Err("no .pion source files found")
         }
         // Phase 2: lint production files under `cr_prod` and test files under `cr_view`,
@@ -7575,6 +7591,13 @@ fn drv_lint_eval(
         let mut ci = 0
         while ci < checked_pkgs.length() {
           let cp = checked_pkgs[ci]
+          if wrap_unsafe {
+            for d in lint_wrap_unsafe(cp.cr_view.tc, cp.raw_map) {
+              if cp.owned_files.contains(d.file) {
+                lint_diags.push(d)
+              }
+            }
+          }
           if !cp.has_tests {
             let pds = lint_package_full(
               cp.cr_prod.pkg,
@@ -7668,7 +7691,7 @@ fn drv_lint_eval(
   if all_workspace {
     return Err("--workspace needs a pion.toml workspace")
   }
-  let loaded = match drv_load_targets_with_snaps(
+  let raw_loaded = match drv_load_targets_with_snaps(
     world,
     targets,
     scanned_dirs,
@@ -7677,9 +7700,24 @@ fn drv_lint_eval(
     Err(msg) => return Err(msg)
     Ok(v) => v
   }
+  let loaded = if audit is Some(opts) && !opts.include_tests && fs_is_dir(world, targets[0]) {
+    let paths : Array[String] = []
+    let sources : Array[String] = []
+    let mut i = 0
+    while i < raw_loaded.paths.length() {
+      if !drv_is_test_source_file(raw_loaded.paths[i]) {
+        paths.push(raw_loaded.paths[i])
+        sources.push(raw_loaded.sources[i])
+      }
+      i = i + 1
+    }
+    DrvLoaded::{ pkg_name: raw_loaded.pkg_name, paths: paths, sources: sources }
+  } else {
+    raw_loaded
+  }
   let empty_extra_paths : Array[String] = []
   let empty_extra_sources : Array[String] = []
-  let (extra_test_paths, extra_test_sources) = if enabled_rules.contains("L_DEBUG_ASSERT_IN_TEST") {
+  let (extra_test_paths, extra_test_sources) = if wrap_unsafe || (audit is Some(opts) && opts.include_tests) || enabled_rules.contains("L_DEBUG_ASSERT_IN_TEST") {
     match drv_lint_collect_standalone_extra_tests(world, targets, scanned_dirs, dir_snapshots) {
       Err(e) => return Err(e)
       Ok(pair) => pair
@@ -7729,6 +7767,9 @@ fn drv_lint_eval(
         None => disk_txt
       }
       raw_map.set(fp, mem_txt)
+      if drv_lstat_kind(fp) == 1 {
+        allowed_files.set(fp, true)
+      }
       view_paths.push(fp)
       view_sources.push(mem_txt)
     }
@@ -7748,7 +7789,8 @@ fn drv_lint_eval(
         true,
       )
     })
-    if cr.diagnostics.length() > 0 {
+    if cr.diagnostics.length() > 0 &&
+      !(allow_unsafe_errs && drv_all_wrap_fixable_unsafe_errs(cr.diagnostics, allowed_files)) {
       return Ok(DrvLintEval::{
         warnings: lint_warnings,
         has_errors: true,
@@ -7767,6 +7809,12 @@ fn drv_lint_eval(
         scanned_dirs: scanned_dirs,
       })
     }
+    if audit is Some(opts) && !has_extra_tests {
+      opts.reports.push(audit_package(cr.pkg, cr.tc))
+    }
+    if wrap_unsafe && !has_extra_tests {
+      drv_push_diags(lint_diags, lint_wrap_unsafe(cr.tc, raw_map))
+    }
     let prod_rules : Array[String] = []
     if has_extra_tests {
       for er in enabled_rules {
@@ -7776,8 +7824,10 @@ fn drv_lint_eval(
       }
     }
     let cur_rules = if has_extra_tests { prod_rules } else { enabled_rules }
-    for d in lint_package_full(cr.pkg, cr.tc, raw_map, [], [], Map([]), false, false, Map([]), false, enabled_rules=cur_rules) {
-      lint_diags.push(d)
+    if audit is None {
+      for d in lint_package_full(cr.pkg, cr.tc, raw_map, [], [], Map([]), false, false, Map([]), false, enabled_rules=cur_rules) {
+        lint_diags.push(d)
+      }
     }
   }
   if has_extra_tests {
@@ -7793,7 +7843,8 @@ fn drv_lint_eval(
         true,
       )
     })
-    if cr_view.diagnostics.length() > 0 {
+    if cr_view.diagnostics.length() > 0 &&
+      !(allow_unsafe_errs && drv_all_wrap_fixable_unsafe_errs(cr_view.diagnostics, allowed_files)) {
       return Ok(DrvLintEval::{
         warnings: lint_warnings,
         has_errors: true,
@@ -7812,9 +7863,16 @@ fn drv_lint_eval(
         scanned_dirs: scanned_dirs,
       })
     }
-    for d in lint_package_full(cr_view.pkg, cr_view.tc, raw_map, [], [], Map([]), false, false, Map([]), false, enabled_rules=enabled_rules) {
-      if d.code == "L_DEBUG_ASSERT_IN_TEST" {
-        lint_diags.push(d)
+    if audit is Some(opts) {
+      opts.reports.push(audit_package(cr_view.pkg, cr_view.tc))
+    } else {
+      if wrap_unsafe {
+        drv_push_diags(lint_diags, lint_wrap_unsafe(cr_view.tc, raw_map))
+      }
+      for d in lint_package_full(cr_view.pkg, cr_view.tc, raw_map, [], [], Map([]), false, false, Map([]), false, enabled_rules=enabled_rules) {
+        if d.code == "L_DEBUG_ASSERT_IN_TEST" {
+          lint_diags.push(d)
+        }
       }
     }
   }
@@ -8013,6 +8071,7 @@ fn drv_run_lint_fix_cmd(
   target_override : String,
   all_workspace~ : Bool = false,
   enabled_rules~ : Array[String] = [],
+  wrap_unsafe~ : Bool = false,
 ) -> Int {
   let acc_overrides : Map[String, String] = Map([])
   let modified_files : Array[String] = []
@@ -8037,6 +8096,8 @@ fn drv_run_lint_fix_cmd(
       acc_overrides,
       all_workspace=all_workspace,
       enabled_rules=enabled_rules,
+      wrap_unsafe=wrap_unsafe,
+      allow_unsafe_errs=wrap_unsafe,
     ) {
       Err(msg) => return drv_lint_fix_fail(world, as_json, msg)
       Ok(v) => v
@@ -8181,6 +8242,7 @@ fn drv_run_lint_fix_cmd(
     acc_overrides,
     all_workspace=all_workspace,
     enabled_rules=enabled_rules,
+    wrap_unsafe=wrap_unsafe,
   ) {
     Err(msg) => return drv_lint_fix_fail(world, as_json, msg)
     Ok(v) => v

@@ -1,0 +1,110 @@
+///|
+struct DrvAuditOptions {
+  include_tests : Bool
+  include_deps : Bool
+  reports : Array[AuditReport]
+}
+
+///|
+fn drv_run_audit_cmd(world : World, args : Array[String]) -> Int {
+  let mut as_json = false
+  let mut all_workspace = false
+  let mut include_tests = false
+  let mut include_deps = false
+  let mut locked = false
+  let mut offline = false
+  let mut show_help = false
+  let mut target = ""
+  let mut parse_err = ""
+  let paths : Array[String] = []
+  let mut i = 2
+  while i < args.length() {
+    let a = args[i]
+    if drv_is_help(a) {
+      show_help = true
+    } else if a == "--json" {
+      as_json = true
+    } else if a == "--workspace" {
+      all_workspace = true
+    } else if a == "--include-tests" {
+      include_tests = true
+    } else if a == "--include-deps" {
+      include_deps = true
+    } else if a == "--locked" {
+      locked = true
+    } else if a == "--offline" {
+      offline = true
+    } else if a == "--target" {
+      if i + 1 >= args.length() || drv_starts_with(args[i + 1], "-") {
+        parse_err = "--target requires a value"
+      } else {
+        i = i + 1
+        target = drv_take_target_spec(world, args[i])
+      }
+    } else if drv_starts_with(a, "--target=") {
+      target = drv_take_target_spec(world, slice_str(a, 9, a.length()))
+    } else if drv_starts_with(a, "-") {
+      parse_err = "unknown option `" + a + "` for `pionc audit`"
+    } else {
+      paths.push(a)
+    }
+    i = i + 1
+  }
+  if parse_err.length() > 0 { return drv_cmd_fail(world, as_json, parse_err) }
+  if show_help { return drv_command_help(world, "audit", "", as_json) }
+  if paths.length() > 1 {
+    return drv_cmd_fail(world, as_json, "pionc audit accepts one path")
+  }
+  if target != "" && !drv_target_is_valid(target) {
+    return drv_cmd_fail(world, as_json, "unknown target `" + target + "`")
+  }
+  if paths.length() == 0 { paths.push(".") }
+  match drv_check_source_inputs(paths) {
+    Err(msg) => return drv_cmd_fail(world, as_json, msg)
+    Ok(_) => ()
+  }
+  let opts = DrvAuditOptions::{ include_tests: include_tests, include_deps: include_deps, reports: [] }
+  match drv_lint_eval(world, paths, locked, offline, target, Map([]), all_workspace=all_workspace, audit=Some(opts)) {
+    Err(msg) => drv_cmd_fail(world, as_json, msg)
+    Ok(ev) => {
+      if ev.has_errors {
+        if as_json {
+          io_println(world, drv_json_with_warnings(check_result_to_json(ev.diagnostics), ev.warnings))
+        } else {
+          for d in ev.diagnostics { io_eprintln(world, diagnostic_to_json(d)) }
+        }
+        return 1
+      }
+      if as_json {
+        let sb = StringBuilder()
+        sb.write_string("{\"ok\":true,\"packages\":[")
+        let mut first = true
+        for report in opts.reports {
+          if !first { sb.write_string(",") }
+          first = false
+          sb.write_string(audit_report_json(report))
+        }
+        sb.write_string("]}")
+        io_println(world, drv_json_with_warnings(sb.to_string(), ev.warnings))
+      } else {
+        for warning in ev.warnings { io_eprintln(world, warning) }
+        for report in opts.reports {
+          io_println(world, report.name + " " + audit_status(report.metrics) + " " + audit_metrics_text(report.metrics))
+          for path in report.paths {
+            match report.files.get(path) {
+              Some(m) => {
+                io_println(world, "  " + path + " " + audit_metrics_text(m))
+                for op in m.unguarded_ops {
+                  let sp = op.span
+                  io_println(world, "    " + sp.file + ":" + sp.line.to_string() + ":" + sp.col.to_string() + " " + op.kind + " " + op.symbol)
+                }
+              }
+              None => ()
+            }
+          }
+        }
+      }
+      0
+    }
+  }
+}

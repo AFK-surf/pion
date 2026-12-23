@@ -1,0 +1,215 @@
+///|
+pub struct AuditMetrics {
+  mut forbid_unsafe : Bool
+  mut unsafe_allow : Bool
+  mut unsafe_warn : Bool
+  mut unsafe_deny : Bool
+  mut unsafe_fns : Int
+  mut unsafe_blocks : Int
+  unguarded_ops : Array[UnsafeSite]
+  mut c_import : Int
+  mut wasm_import : Int
+  mut c_export : Int
+  mut c_export_any_thread : Int
+  mut verify_opaque_fns : Int
+}
+
+///|
+pub struct AuditReport {
+  name : String
+  metrics : AuditMetrics
+  files : Map[String, AuditMetrics]
+  paths : Array[String]
+}
+
+///|
+fn audit_metrics_new() -> AuditMetrics {
+  AuditMetrics::{
+    forbid_unsafe: true, unsafe_allow: false, unsafe_warn: false, unsafe_deny: false,
+    unsafe_fns: 0, unsafe_blocks: 0, unguarded_ops: [],
+    c_import: 0, wasm_import: 0, c_export: 0, c_export_any_thread: 0, verify_opaque_fns: 0,
+  }
+}
+
+///|
+fn audit_policy(m : AuditMetrics, f : SourceFile) -> Unit {
+  m.forbid_unsafe = m.forbid_unsafe && f.forbid_unsafe
+  match f.unsafe_check {
+    UnsafeAllow => m.unsafe_allow = true
+    UnsafeWarn => m.unsafe_warn = true
+    UnsafeDeny => m.unsafe_deny = true
+  }
+}
+
+///|
+fn audit_count_fn(m : AuditMetrics, is_unsafe : Bool, is_opaque : Bool) -> Unit {
+  if is_unsafe { m.unsafe_fns = m.unsafe_fns + 1 }
+  if is_opaque { m.verify_opaque_fns = m.verify_opaque_fns + 1 }
+}
+
+///|
+fn audit_count_extern(m : AuditMetrics, d : ExternFnDecl) -> Unit {
+  audit_count_fn(m, d.is_unsafe, false)
+  if d.wasm_import_mod.length() > 0 {
+    m.wasm_import = m.wasm_import + 1
+  } else if !d.has_body {
+    m.c_import = m.c_import + 1
+  } else if d.any_thread {
+    m.c_export_any_thread = m.c_export_any_thread + 1
+  } else {
+    m.c_export = m.c_export + 1
+  }
+}
+
+///|
+pub fn audit_package(pkg : Package, tc : TypeChecker, declared_name? : String) -> AuditReport {
+  let total = audit_metrics_new()
+  let files : Map[String, AuditMetrics] = Map([])
+  let paths : Array[String] = []
+  for f in pkg.files {
+    let m = audit_metrics_new()
+    paths.push(f.path)
+    files.set(f.path, m)
+    audit_policy(m, f)
+    audit_policy(total, f)
+    m.unsafe_blocks = f.unsafe_blocks.length()
+    total.unsafe_blocks = total.unsafe_blocks + m.unsafe_blocks
+    // Resolved function maps can contain synthetic or imported entries.
+    // Declarations have the source owner's attributes, including trait methods.
+    for d in f.decls {
+      match d {
+        DFn(fd) => audit_count_fn(m, fd.is_unsafe, fd.is_verify_opaque)
+        DImpl(id) => {
+          for fd in id.methods {
+            audit_count_fn(m, fd.is_unsafe, fd.is_verify_opaque)
+          }
+        }
+        DTrait(td) => {
+          for md in td.methods {
+            audit_count_fn(m, md.is_unsafe, false)
+          }
+        }
+        _ => ()
+      }
+    }
+  }
+  for key in tc.extern_fn_names {
+    match tc.extern_fns.get(key) {
+      Some(info) => match files.get(info.decl.span.file) {
+        Some(m) => audit_count_extern(m, info.decl)
+        None => ()
+      }
+      None => ()
+    }
+  }
+  for path in paths {
+    match files.get(path) {
+      Some(m) => {
+        total.unsafe_fns = total.unsafe_fns + m.unsafe_fns
+        total.verify_opaque_fns = total.verify_opaque_fns + m.verify_opaque_fns
+        total.c_import = total.c_import + m.c_import
+        total.wasm_import = total.wasm_import + m.wasm_import
+        total.c_export = total.c_export + m.c_export
+        total.c_export_any_thread = total.c_export_any_thread + m.c_export_any_thread
+      }
+      None => ()
+    }
+  }
+  let seen : Map[String, Bool] = Map([])
+  for op in tc.unsafe_sites {
+    if !op.covered {
+      let sp = op.span
+      let key = json_quote(sp.file) + ":" + sp.line.to_string() + ":" + sp.col.to_string() +
+        ":" + op.kind + ":" + op.symbol
+      if !seen.contains(key) {
+        match files.get(sp.file) {
+          Some(m) => {
+            seen.set(key, true)
+            m.unguarded_ops.push(op)
+            total.unguarded_ops.push(op)
+          }
+          None => ()
+        }
+      }
+    }
+  }
+  if paths.length() == 0 { total.forbid_unsafe = false }
+  let name = match declared_name {
+    Some(name) => name
+    None => pkg.name
+  }
+  AuditReport::{ name: name, metrics: total, files: files, paths: paths }
+}
+
+///|
+pub fn audit_status(m : AuditMetrics) -> String {
+  if m.unguarded_ops.length() > 0 {
+    return "NEEDS_MIGRATION(" + m.unguarded_ops.length().to_string() + ")"
+  }
+  if m.unsafe_fns + m.unsafe_blocks + m.c_import + m.wasm_import + m.c_export + m.c_export_any_thread + m.verify_opaque_fns > 0 {
+    return "GUARDED"
+  }
+  if m.forbid_unsafe { "FORBID_CLEAN" } else { "ZERO_UNSAFE" }
+}
+
+///|
+fn audit_unsafe_check(m : AuditMetrics) -> String {
+  let n = (if m.unsafe_allow { 1 } else { 0 }) + (if m.unsafe_warn { 1 } else { 0 }) + (if m.unsafe_deny { 1 } else { 0 })
+  if n > 1 { "mixed" } else if m.unsafe_deny { "deny" } else if m.unsafe_warn { "warn" } else { "allow" }
+}
+
+///|
+fn audit_metrics_json(m : AuditMetrics) -> String {
+  let sb = StringBuilder()
+  sb.write_string("\"forbid_unsafe\":" + (if m.forbid_unsafe { "true" } else { "false" }))
+  sb.write_string(",\"unsafe_check\":" + json_quote(audit_unsafe_check(m)))
+  sb.write_string(",\"unsafe_fns\":" + m.unsafe_fns.to_string())
+  sb.write_string(",\"unsafe_blocks\":" + m.unsafe_blocks.to_string())
+  sb.write_string(",\"verify_opaque_fns\":" + m.verify_opaque_fns.to_string())
+  sb.write_string(",\"extern_decls\":{\"c_import\":" + m.c_import.to_string())
+  sb.write_string(",\"wasm_import\":" + m.wasm_import.to_string())
+  sb.write_string(",\"c_export\":" + m.c_export.to_string())
+  sb.write_string(",\"c_export_any_thread\":" + m.c_export_any_thread.to_string())
+  sb.write_string("},\"unguarded_ops\":[")
+  let mut first = true
+  for op in m.unguarded_ops {
+    if !first { sb.write_string(",") }
+    first = false
+    let sp = op.span
+    sb.write_string("{\"kind\":" + json_quote(op.kind) + ",\"file\":" + json_quote(sp.file))
+    sb.write_string(",\"line\":" + sp.line.to_string() + ",\"col\":" + sp.col.to_string())
+    sb.write_string(",\"symbol\":" + json_quote(op.symbol) + "}")
+  }
+  sb.write_string("]")
+  sb.to_string()
+}
+
+///|
+pub fn audit_report_json(report : AuditReport) -> String {
+  let sb = StringBuilder()
+  sb.write_string("{\"name\":" + json_quote(report.name) + ",\"status\":" + json_quote(audit_status(report.metrics)))
+  sb.write_string("," + audit_metrics_json(report.metrics) + ",\"files\":[")
+  let mut first = true
+  for path in report.paths {
+    match report.files.get(path) {
+      Some(m) => {
+        if !first { sb.write_string(",") }
+        first = false
+        sb.write_string("{\"file\":" + json_quote(path) + "," + audit_metrics_json(m) + "}")
+      }
+      None => ()
+    }
+  }
+  sb.write_string("]}")
+  sb.to_string()
+}
+
+///|
+pub fn audit_metrics_text(m : AuditMetrics) -> String {
+  "forbid_unsafe=" + (if m.forbid_unsafe { "true" } else { "false" }) +
+  " unsafe_check=" + audit_unsafe_check(m) + " unsafe_fns=" + m.unsafe_fns.to_string() +
+  " unsafe_blocks=" + m.unsafe_blocks.to_string() + " unguarded_ops=" + m.unguarded_ops.length().to_string() +
+  " extern_decls(c_import=" + m.c_import.to_string() + ", wasm_import=" + m.wasm_import.to_string() +
+  ", c_export=" + m.c_export.to_string() + ", c_export_any_thread=" + m.c_export_any_thread.to_string() +
+  ") verify_opaque_fns=" + m.verify_opaque_fns.to_string()
+}

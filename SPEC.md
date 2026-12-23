@@ -535,7 +535,9 @@ pub use alias::Symbol [as ExportName]   // explicit single-symbol re-export (see
 // - `p : T = def` (positional parameter with default, also passable by name)
 // - `into p : T` / `into w~ : T = def` / `into opt? : T` (contextual keyword: opt-in single-hop `#into` conversion at call sites; cannot combine with `mut`, forbidden on `extern "C" fn` and closures)
 // - Call sites: `f(w=10.0)` / `f(w~)` (punned) / `f(opt=val)` (auto-wrapped in `Some`, converting `val` first when `into opt?`) / `f(opt?=opt_val)` (Option forwarding) / `x |> f(w=10.0)`
-// - Default expression lexical hygiene: each `default_expr` is type-checked and evaluated in its defining package's scope with only earlier parameters `0 .. p - 1` of the same function in scope (never captures call-site locals or later parameters; types and visibility resolve against the defining package, while the callee's own generic type parameters remain in scope and are substituted per call site). Top-level `return`, `?`, `break`, and `continue` are forbidden inside `default_expr` (closures nested inside `default_expr` may still use `return`/`?` for themselves). Bare calls `f(...)` invoke a local/parameter only when its static type is a function type (`TFn`); non-function locals and unconstrained generic type-parameter values (`T`) always fall back to the package-level function `fn f(...)` consistently in both function bodies and `default_expr`.
+// - Default expression lexical hygiene: each `default_expr` is type-checked and evaluated in its defining package's scope with only earlier parameters `0 .. p - 1` of the same function in scope (never captures call-site locals or later parameters; types and visibility resolve against the defining package, while the callee's own generic type parameters remain in scope and are substituted per call site).
+//   Top-level `return`, `?`, `break`, and `continue` are forbidden inside `default_expr` (closures nested inside `default_expr` may still use `return`/`?` for themselves).
+//   Bare calls `f(...)` invoke a local/parameter only when its static type is a function type (`TFn`); non-function locals and unconstrained generic type-parameter values (`T`) always fall back to the package-level function `fn f(...)` consistently in both function bodies and `default_expr`.
 
 #into [pub] fn Target::from_xxx[T...](v : Src) -> Target { ... }
 #into [pub] fn Src::to_xxx[T...](self : Src) -> Target { ... }
@@ -1662,7 +1664,9 @@ typedef struct PionHeader {
     uint32_t local_rc;         // Non-atomic RC used while owner_tid == current_tid
     _Atomic uint32_t shared_rc;// Atomic RC used once owner_tid == 0 (frozen)
     uint16_t type_tag;         // PionTag (String=1, Bytes=2, Array=3, Struct=4, Enum=5, Closure=6, Map=7, Channel=8, Mutex=9, Atomic=10)
-    uint16_t flags;            // bit 0: FROZEN, bit 1: IMMORTAL, bit 2: SLAB, bit 3: DEEP_FROZEN, bits 4..7: 12-class slab id (Wasm32 uses bits 8..11), bit 12: DROP_MASK (0x1000, native hdr->drop_fn stores a raw 64-bit RC slot bitmask for slots 0..62), bit 13: DROP_OPS (0x2000, native hdr->drop_fn points to const PionTypeOps { drop, freeze }), bit 14: CLO_FREEZE (0x4000, legacy bootstrap compat), bit 15: NAMED_FN (0x8000, static named-fn closure header with canonical target symbol at payload +8)
+    uint16_t flags;            // bit 0: FROZEN, bit 1: IMMORTAL, bit 2: SLAB, bit 3: DEEP_FROZEN, bits 4..7: 12-class slab id (Wasm32 uses bits 8..11), bit 12: DROP_MASK (0x1000, native hdr->drop_fn stores a raw 64-bit RC slot bitmask for slots 0..62),
+                               // bit 13: DROP_OPS (0x2000, native hdr->drop_fn points to const PionTypeOps { drop, freeze }), bit 14: CLO_FREEZE (0x4000, legacy bootstrap compat),
+                               // bit 15: NAMED_FN (0x8000, static named-fn closure header with canonical target symbol at payload +8)
     PionDropFn drop_fn;        // Nullable destructor for releasing child pointers
 } PionHeader;                  // Total: 24 bytes (clean 8-byte alignment on arm64/x64)
 ```
@@ -2960,7 +2964,7 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
 - JSON output: `{"ok":true,"out":"<dir>","packages":[{"name":"vlib","lean_mod":"Vlib","files":["Vlib/Types.lean",...],"types":N,"funs":N,"externals":["opaque_len",...]}]}` (`types`: structs + enums + traits;
   `funs`: functions + constants + trait dictionaries).
 
-### 5.6 `pionc lint [--fix] [--rule <code>]... [--locked] [--offline] [--target <target>] [--workspace] [--json] [input1 ...]`
+### 5.6 `pionc lint [--fix [--wrap-unsafe]] [--rule <code>]... [--locked] [--offline] [--target <target>] [--workspace] [--json] [input1 ...]`
 - Built-in independent linter enforcing 20 mandatory, zero-configuration `L_*` rules (no `pion.toml` `[lint]` toggles, no `--disable`/`--allow`/`--max-*` flags, no inline `#allow(...)` suppressions), plus 1 explicit opt-in rule enabled via repeatable `--rule <code>` / `--rule=<code>` (passing an unknown, empty, or missing rule code fails with exit `1`).
   Default `pionc lint` without `--rule` never enables opt-in rules.
 - **Target & package selection**:
@@ -3079,6 +3083,28 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
       Because replacing `debug_assert` with `assert` intentionally enables the check in `--release` and changes message evaluation from eager to lazy, this rule emits diagnostics only with no `"machine"` edit.
       `--fix` leaves `debug_assert` untouched for manual or agent confirmation.
   - Executable `before`/`after` examples for all 20 mandatory and 1 opt-in `L_*` codes live in `docs/diagnostics.md` and are verified by `compiler/src/core/diagnostics_doc_test.pion`.
+
+#### 5.6.1 Unsafe migration and audit
+
+`pionc lint --fix --wrap-unsafe` adds machine edits for unguarded operations found by the type checker.
+Where an operation encloses another unguarded operation, a single unsafe block wraps the enclosing call or expression.
+Unparenthesized control-flow heads receive parentheses around the new block.
+Function-value conversions and function signatures are left for manual migration.
+
+`pionc audit [--json] [--workspace] [--include-tests] [--include-deps] [--locked] [--offline] [--target <target>] [path]` reports unsafe operations and trust boundaries for the selected active packages.
+By default it audits production files in the selected package or workspace default members.
+`--workspace` selects all workspace members, `--include-tests` includes test sources, and `--include-deps` includes dependency packages.
+Resolution uses the requested target and reads the lockfile without updating it.
+
+JSON success output is `{"ok":true,"packages":[...]}`.
+Each package has `name`, `status`, and a `files` array.
+For a manifest package, `name` is the declared package name.
+Packages and files report `forbid_unsafe`, `unsafe_check`, `unsafe_fns`, `unsafe_blocks`, `unguarded_ops`, `extern_decls`, and `verify_opaque_fns`.
+A package's `forbid_unsafe` is true when all included files forbid unsafe, and `unsafe_check` is `mixed` when file policies differ.
+Each unguarded operation has `kind`, `file`, `line`, `col`, and `symbol`.
+`extern_decls` counts `c_import`, `wasm_import`, `c_export`, and `c_export_any_thread` separately.
+Status is `NEEDS_MIGRATION(n)` when there are unguarded operations, `GUARDED` when the report contains unsafe constructs or trusted declarations, and otherwise `FORBID_CLEAN` or `ZERO_UNSAFE` according to `forbid_unsafe`.
+An audit with a migration count succeeds; package loading and type-check errors fail the command.
 
 ### 5.7 `pionc check --server [--target <t>] [--locked] [--offline] [--include-tests] [--package <name>] <target>`
 - It refuses `--fix`, `--jobs` and `--json` (its replies are always JSON, it checks one request at a time and never edits files) instead of ignoring them (exit `1`, `error: ...` on stderr).
