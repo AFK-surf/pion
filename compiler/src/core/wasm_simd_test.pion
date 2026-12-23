@@ -444,3 +444,67 @@ test "wasm_simd_find_bytes_zero_import_v128_on_demand_and_override" {
   }
   wsimd_t_assert(found, "custom #wasm_import override must import custom_find_str from host")
 }
+
+///|
+test "wasm_simd_crc32_bss_zero_import_and_override" {
+  let ssa =
+  #|export function w $test_crc(w %c, l %b, w %s, w %e) {
+  #|@start
+  #|    %r =w call $pion_simd_crc32_ieee_bytes(w %c, l %b, w %s, w %e)
+  #|    ret %r
+  #|}
+  let ssa_plain =
+  #|export function w $test_plain(w %x) {
+  #|@start
+  #|    ret %x
+  #|}
+  let wasm = emit_wasm_from_ssa_prof_flags(ssa, false, 0, WASM_FLAG_TRAP_PANIC)
+  let wasm_plain = emit_wasm_from_ssa_prof_flags(ssa_plain, false, 0, WASM_FLAG_TRAP_PANIC)
+  wsimd_t_assert(wp_parse_import_names(wasm).length() == 0, "crc32 with trap_panic must have 0 imports")
+  wsimd_t_assert(!wasm_module_uses_simd(wasm), "crc32 slice-by-8 must stay pure scalar (no v128)")
+  // Verify section 11 (data) is absent (+0 B initialized data) on both modules.
+  let has_data_sec = fn(buf : Bytes) -> Bool {
+    let mut pos = 8
+    while pos < buf.length() {
+      let sid = buf[pos].to_int()
+      pos = pos + 1
+      let mut slen = 0
+      let mut sh = 0
+      while true {
+        let bt = buf[pos].to_int()
+        pos = pos + 1
+        slen = slen | ((bt & 0x7F) << sh)
+        if (bt & 0x80) == 0 {
+          break
+        }
+        sh = sh + 7
+      }
+      if sid == 11 {
+        return true
+      }
+      pos = pos + slen
+    }
+    false
+  }
+  wsimd_t_assert(!has_data_sec(wasm_plain), "plain module has no data section")
+  wsimd_t_assert(!has_data_sec(wasm), "crc32 .bss table must add 0 bytes of initialized data section")
+  let ssa_ov =
+  #|# pion_wasm_import $pion_simd_crc32_ieee_bytes "env" "custom_crc32" (w, l, w, w) -> w
+  #|export function w $test_crc_ov(w %c, l %b, w %s, w %e) {
+  #|@start
+  #|    %r =w call $pion_simd_crc32_ieee_bytes(w %c, l %b, w %s, w %e)
+  #|    ret %r
+  #|}
+  let wasm_ov = emit_wasm_from_ssa_prof_flags(ssa_ov, false, 0, WASM_FLAG_TRAP_PANIC)
+  let imps_ov = wp_parse_import_names(wasm_ov)
+  let mut found = false
+  let mut i = 0
+  while i < imps_ov.length() {
+    if imps_ov[i] == "custom_crc32" {
+      found = true
+    }
+    i = i + 1
+  }
+  wsimd_t_assert(found, "custom #wasm_import override must import custom_crc32 from host")
+  wsimd_t_assert(wasm_ov.length() < wasm.length(), "overridden crc32 must not emit the slice-by-8 template")
+}
