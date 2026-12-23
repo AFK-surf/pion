@@ -11881,3 +11881,353 @@ test "W2-1b: unit mode only folds trait implementations in the caller file" {
     assert_true(other.contains("call $") && other.contains("score_of__mono_"), other)
   }
 }
+
+///|
+test "pir scale=0 lut bce, static table bce, and merged vchk guards" {
+  let sb256 = StringBuilder::new()
+  let mut idx = 0
+  while idx < 256 {
+    if idx > 0 { sb256.write_string(",") }
+    sb256.write_string((idx & 7).to_string())
+    idx = idx + 1
+  }
+  let arr256 = sb256.to_string()
+  let sb200 = StringBuilder::new()
+  idx = 0
+  while idx < 200 {
+    if idx > 0 { sb200.write_string(",") }
+    sb200.write_string((idx & 7).to_string())
+    idx = idx + 1
+  }
+  let arr200 = sb200.to_string()
+  let bytes256_sb = StringBuilder::new()
+  idx = 0
+  while idx < 256 {
+    bytes256_sb.write_string("a")
+    idx = idx + 1
+  }
+  let bytes256 = bytes256_sb.to_string()
+  let src =
+  "let sl256 : ImmArray[Int] = [" + arr256 + "]\n" +
+  "let sl200 : ImmArray[Int] = [" + arr200 + "]\n" +
+  "let sb256 : ImmBytes = ImmBytes::from_string(\"" + bytes256 + "\")\n" +
+  "let sb3 : ImmBytes = ImmBytes::from_string(\"abc\")\n" +
+  "pub fn ifbreak_rt_no_clone(src : String, len : Int, lut : ImmArray[Int], mask : Int) -> Int {\n" +
+  "  let mut i = 0\n" +
+  "  while i <= len - 4 {\n" +
+  "    let m0 = lut[src.code_unit_at(i)]\n" +
+  "    let m1 = lut[src.code_unit_at(i + 1)]\n" +
+  "    let m2 = lut[src.code_unit_at(i + 2)]\n" +
+  "    let m3 = lut[src.code_unit_at(i + 3)]\n" +
+  "    if ((m0 & m1 & m2 & m3) & mask) != 0 { i = i + 4 } else { break }\n" +
+  "  }\n" +
+  "  i\n" +
+  "}\n" +
+  "pub fn ifbreak_static_lut(src : String, len : Int, mask : Int) -> Int {\n" +
+  "  let mut i = 0\n" +
+  "  while i < len {\n" +
+  "    let b = src.code_unit_at(i)\n" +
+  "    if (sl256[b] & mask) != 0 { i = i + 1 } else { break }\n" +
+  "  }\n" +
+  "  i\n" +
+  "}\n" +
+  "pub fn mask_255_loop(xs : Array[Int], lut : ImmArray[Int]) -> Int {\n" +
+  "  let mut i = 0\n" +
+  "  let mut acc = 0\n" +
+  "  let n = xs.length()\n" +
+  "  while i < n {\n" +
+  "    acc = acc + lut[xs[i] & 255]\n" +
+  "    i = i + 1\n" +
+  "  }\n" +
+  "  acc\n" +
+  "}\n" +
+  "pub fn mask_255_plus1_loop(xs : Array[Int], lut : ImmArray[Int]) -> Int {\n" +
+  "  let mut i = 0\n" +
+  "  let mut acc = 0\n" +
+  "  let n = xs.length()\n" +
+  "  while i < n {\n" +
+  "    acc = acc + lut[(xs[i] & 255) + 1]\n" +
+  "    i = i + 1\n" +
+  "  }\n" +
+  "  acc\n" +
+  "}\n" +
+  "pub fn mask_255_plus_neg(xs : Array[Int], lut : ImmArray[Int], neg : Int) -> Int {\n" +
+  "  let mut i = 0\n" +
+  "  let mut acc = 0\n" +
+  "  let n = xs.length()\n" +
+  "  while i < n {\n" +
+  "    acc = acc + lut[(xs[i] & 255) + neg]\n" +
+  "    i = i + 1\n" +
+  "  }\n" +
+  "  acc\n" +
+  "}\n" +
+  "pub fn byte_to_int_loop(bs : Bytes, lut : ImmArray[Int]) -> Int {\n" +
+  "  let mut i = 0\n" +
+  "  let mut acc = 0\n" +
+  "  let n = bs.length()\n" +
+  "  while i < n {\n" +
+  "    acc = acc + lut[bs[i].to_int()] + lut[bs[i] as Int]\n" +
+  "    i = i + 1\n" +
+  "  }\n" +
+  "  acc\n" +
+  "}\n" +
+  "pub fn bytesview_loop(bv : BytesView, lut : ImmArray[Int]) -> Int {\n" +
+  "  let mut i = 0\n" +
+  "  let mut acc = 0\n" +
+  "  let n = bv.length()\n" +
+  "  while i < n {\n" +
+  "    acc = acc + lut[bv[i].to_int()]\n" +
+  "    i = i + 1\n" +
+  "  }\n" +
+  "  acc\n" +
+  "}\n" +
+  "pub fn strview_loop(sv : StrView, lut : ImmArray[Int]) -> Int {\n" +
+  "  let mut i = 0\n" +
+  "  let mut acc = 0\n" +
+  "  let n = sv.length()\n" +
+  "  while i < n {\n" +
+  "    acc = acc + lut[sv.code_unit_at(i)]\n" +
+  "    i = i + 1\n" +
+  "  }\n" +
+  "  acc\n" +
+  "}\n" +
+  "pub fn if_branch_no_leak(s : String, lut : ImmArray[Int], cond : Bool) -> Int {\n" +
+  "  let mut i = 0\n" +
+  "  let mut acc = 0\n" +
+  "  let n = s.length()\n" +
+  "  while i < n {\n" +
+  "    if cond {\n" +
+  "      let b = s.code_unit_at(i)\n" +
+  "      acc = acc + lut[b]\n" +
+  "    } else {\n" +
+  "      let b = -1\n" +
+  "      acc = acc + lut[b]\n" +
+  "    }\n" +
+  "    i = i + 1\n" +
+  "  }\n" +
+  "  acc\n" +
+  "}\n" +
+  "pub fn if_join_no_leak(s : String, lut : ImmArray[Int], cond : Bool) -> Int {\n" +
+  "  let mut i = 0\n" +
+  "  let mut acc = 0\n" +
+  "  let n = s.length()\n" +
+  "  while i < n {\n" +
+  "    let b = if cond { s.code_unit_at(i) } else { -1 }\n" +
+  "    acc = acc + lut[b]\n" +
+  "    i = i + 1\n" +
+  "  }\n" +
+  "  acc\n" +
+  "}\n" +
+  "pub fn shadow_no_leak(s : String, lut : ImmArray[Int]) -> Int {\n" +
+  "  let mut i = 0\n" +
+  "  let mut acc = 0\n" +
+  "  let n = s.length()\n" +
+  "  while i < n {\n" +
+  "    let b = s.code_unit_at(i)\n" +
+  "    let b = -1\n" +
+  "    acc = acc + lut[b]\n" +
+  "    i = i + 1\n" +
+  "  }\n" +
+  "  acc\n" +
+  "}\n" +
+  "pub fn match_no_leak(s : String, lut : ImmArray[Int], k : Int) -> Int {\n" +
+  "  let mut i = 0\n" +
+  "  let mut acc = 0\n" +
+  "  let n = s.length()\n" +
+  "  while i < n {\n" +
+  "    match k {\n" +
+  "      0 => { let b = s.code_unit_at(i); acc = acc + lut[b] }\n" +
+  "      _ => { let b = -1; acc = acc + lut[b] }\n" +
+  "    }\n" +
+  "    i = i + 1\n" +
+  "  }\n" +
+  "  acc\n" +
+  "}\n" +
+  "pub fn static_get_256(x : Int) -> Int { let b = x & 255; sl256[b] }\n" +
+  "pub fn static_get_bs0(bs : Bytes) -> Int { let b = bs[0].to_int(); sl256[b] }\n" +
+  "pub fn static_get_200(x : Int) -> Int { sl200[x & 255] }\n" +
+  "pub fn static_bytes_w4_ok(x : Int) -> UInt { sb256.read_u32_le(x & 252) }\n" +
+  "pub fn static_bytes_w4_bad(x : Int) -> UInt { sb256.read_u32_le(x & 253) }\n" +
+  "pub fn static_bytes3_w4_bad(x : Int) -> UInt { sb3.read_u32_le(x & 0) }\n" +
+  "pub fn static_nonbce_join_neg(s : String, cond : Bool) -> Int {\n" +
+  "  let b = if cond { s.code_unit_at(0) } else { -1 }\n" +
+  "  sl256[b]\n" +
+  "}\n" +
+  "pub fn static_nonbce_shadow_neg(s : String) -> Int {\n" +
+  "  let b = s.code_unit_at(0)\n" +
+  "  let b = -1\n" +
+  "  sl256[b]\n" +
+  "}\n" +
+  "pub fn static_nonbce_branch_neg(s : String, cond : Bool) -> Int {\n" +
+  "  if cond { let b = s.code_unit_at(0); sl256[b] } else { let b = -1; sl256[b] }\n" +
+  "}\n" +
+  "pub fn static_nonbce_mut_neg(s : String) -> Int {\n" +
+  "  let mut b = s.code_unit_at(0)\n" +
+  "  b = -1\n" +
+  "  sl256[b]\n" +
+  "}\n" +
+  "pub fn sc0_width_overflow(bs : Bytes, x : Int) -> Int {\n" +
+  "  let mut i = 0\n" +
+  "  let mut acc = 0\n" +
+  "  let n = bs.length()\n" +
+  "  while i < n {\n" +
+  "    acc = acc + bs.read_u32_le(x & 2147483647).to_int()\n" +
+  "    i = i + 1\n" +
+  "  }\n" +
+  "  acc\n" +
+  "}\n" +
+  "pub fn vchk_merge_4(a : Array[Int]) -> Int {\n" +
+  "  let n = a.length()\n" +
+  "  let mut i = 0\n" +
+  "  let mut acc = 0\n" +
+  "  while i <= n - 4 {\n" +
+  "    acc = acc + a[i] + a[i + 1] + a[i + 2] + a[i + 3]\n" +
+  "    i = i + 4\n" +
+  "  }\n" +
+  "  acc\n" +
+  "}\n" +
+  "pub fn vchk_hetero_base(a : Array[Int], base : Int) -> Int {\n" +
+  "  let n = a.length()\n" +
+  "  let mut i = 0\n" +
+  "  let mut acc = 0\n" +
+  "  while i < n {\n" +
+  "    acc = acc + a[i] + a[i + base]\n" +
+  "    i = i + 1\n" +
+  "  }\n" +
+  "  acc\n" +
+  "}\n" +
+  "pub fn vchk_hetero_scale(a : Array[Int]) -> Int {\n" +
+  "  let n = a.length()\n" +
+  "  let mut i = 0\n" +
+  "  let mut acc = 0\n" +
+  "  while i < n {\n" +
+  "    acc = acc + a[i] + a[i * 2]\n" +
+  "    i = i + 1\n" +
+  "  }\n" +
+  "  acc\n" +
+  "}\n" +
+  "pub fn vchk_same_last_off(b : Bytes) -> Int {\n" +
+  "  let n = b.length()\n" +
+  "  let mut i = 0\n" +
+  "  let mut acc = 0\n" +
+  "  while i <= n - 4 {\n" +
+  "    acc = acc + b.read_u32_le(i).to_int() + b[i + 3].to_int()\n" +
+  "    i = i + 4\n" +
+  "  }\n" +
+  "  acc\n" +
+  "}\n" +
+  "pub fn vchk_down_base(a : Array[Int], base : Int) -> Int {\n" +
+  "  let mut i = a.length() - 1\n" +
+  "  let mut acc = 0\n" +
+  "  while i >= 0 {\n" +
+  "    acc = acc + a[i + base] + a[i + base + 1]\n" +
+  "    i = i - 1\n" +
+  "  }\n" +
+  "  acc\n" +
+  "}\n" +
+  "pub fn vchk_bytes_write(b : Bytes) -> Int {\n" +
+  "  let n = b.length()\n" +
+  "  let mut i = 0\n" +
+  "  while i <= n - 2 {\n" +
+  "    b[i] = (0).to_byte()\n" +
+  "    b[i + 1] = (1).to_byte()\n" +
+  "    i = i + 2\n" +
+  "  }\n" +
+  "  i\n" +
+  "}\n"
+  let prev = qbe_pir_is_enabled()
+  qbe_set_pir_enabled(true)
+  let cr = check_source_files_full("lut_bce", ["lut_bce.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let nat = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "")
+  let wasm = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "wasm32")
+  qbe_set_pir_enabled(prev)
+  let fast_of = fn(f : String) -> String {
+    let i = pir_test_find_from(f, "\n@wh_fast_", 0)
+    let j = pir_test_find_from(f, "\n@wh_slow_", 0)
+    if i < 0 || j < i { "" } else { f.slice(i, j) }
+  }
+  let vchk_of = fn(f : String) -> String {
+    let i = pir_test_find_from(f, "\n@wh_vchk_", 0)
+    let ju = pir_test_find_from(f, "\n@wh_u4c_", 0)
+    let jf = pir_test_find_from(f, "\n@wh_fast_", 0)
+    let j = if ju >= 0 && (jf < 0 || ju < jf) { ju } else { jf }
+    if i < 0 || j < i { "" } else { f.slice(i, j) }
+  }
+  let count_sub = fn(s : String, pat : String) -> Int {
+    let mut cnt = 0
+    let mut p = 0
+    while true {
+      let idx = pir_test_find_from(s, pat, p)
+      if idx < 0 { break }
+      cnt = cnt + 1
+      p = idx + pat.length()
+    }
+    cnt
+  }
+  let ib_rt = pir_test_extract_fn_ssa(nat.ssa, "fn_ifbreak_rt_no_clone(")
+  assert_true(!ib_rt.contains("@wh_fast_") && ib_rt.contains("arr_oob_w4"), "ifbreak_rt_no_clone must not clone:\n" + ib_rt)
+  let ib_st = pir_test_extract_fn_ssa(nat.ssa, "fn_ifbreak_static_lut(")
+  assert_true(!ib_st.contains("@wh_fast_") && !ib_st.contains("arr_oob_w4"), "ifbreak_static_lut must not clone and drop static LUT OOB:\n" + ib_st)
+  for name in ["mask_255_loop", "mask_255_plus1_loop", "byte_to_int_loop", "bytesview_loop", "strview_loop"] {
+    let f = pir_test_extract_fn_ssa(nat.ssa, "fn_" + name + "(")
+    let fast = fast_of(f)
+    assert_true(f.contains("@wh_vchk_") && f.contains("@wh_slow_") && f.contains("pion_panic_oob"), name + " must version with slow fallback:\n" + f)
+    assert_true(fast.length() > 20 && !fast.contains("_oob") && !fast.contains("pion_panic_oob"), name + " fast loop must have 0 OOB checks:\n" + f)
+    let u4_i = pir_test_find_from(f, "\n@wh_u4_", 0)
+    if u4_i >= 0 {
+      let u4_j = pir_test_find_from(f, "\n@wh_fast_", u4_i)
+      let u4 = if u4_j > u4_i { f.slice(u4_i, u4_j) } else { "" }
+      assert_true(u4.length() > 20 && !u4.contains("_oob") && !u4.contains("pion_panic_oob"), name + " unroll4 loop must have 0 OOB checks:\n" + f)
+    }
+    let want_ub = if name == "mask_255_plus1_loop" { "csltl 256," } else { "csltl 255," }
+    assert_true(f.contains(want_ub), name + " must guard " + want_ub + ":\n" + f)
+  }
+  let sc0_ov = pir_test_extract_fn_ssa(nat.ssa, "fn_sc0_width_overflow(")
+  assert_true(!sc0_ov.contains("@wh_fast_") && sc0_ov.contains("pion_panic_oob"), "sc0_width_overflow must reject BCE:\n" + sc0_ov)
+  for name in ["mask_255_plus_neg", "if_join_no_leak", "shadow_no_leak"] {
+    let f = pir_test_extract_fn_ssa(nat.ssa, "fn_" + name + "(")
+    let fast = fast_of(f)
+    let body = if fast.length() > 0 { fast } else { f }
+    assert_true(body.contains("arr_oob_w4"), name + " must keep lut OOB check:\n" + f)
+  }
+  for name in ["if_branch_no_leak", "match_no_leak"] {
+    let f = pir_test_extract_fn_ssa(nat.ssa, "fn_" + name + "(")
+    let fast = fast_of(f)
+    assert_true(fast.length() > 20 && fast.contains("arr_oob_w4"), name + " must keep lut OOB check in -1 branch:\n" + f)
+  }
+  let sg256 = pir_test_extract_fn_ssa(nat.ssa, "fn_static_get_256(")
+  assert_true(sg256.length() > 20 && !sg256.contains("arr_oob") && !sg256.contains("bytes_oob") && !sg256.contains("pion_panic_oob"), "static_get_256 must drop static table OOB:\n" + sg256)
+  let sbw4 = pir_test_extract_fn_ssa(nat.ssa, "fn_static_bytes_w4_ok(")
+  assert_true(sbw4.length() > 20 && !sbw4.contains("br4_oob") && !sbw4.contains("bytes_oob") && !sbw4.contains("pion_panic_oob"), "static_bytes_w4_ok must drop static bytes OOB:\n" + sbw4)
+  let sbs0 = pir_test_extract_fn_ssa(nat.ssa, "fn_static_get_bs0(")
+  assert_true(!sbs0.contains("arr_oob") && sbs0.contains("bytes_oob"), "static_get_bs0 must drop sl256 OOB while keeping bs[0] check:\n" + sbs0)
+  for name in ["static_get_200", "static_bytes_w4_bad", "static_bytes3_w4_bad"] {
+    let f = pir_test_extract_fn_ssa(nat.ssa, "fn_" + name + "(")
+    let pat = if name == "static_get_200" { "arr_oob" } else { "br4_oob" }
+    assert_true(f.contains(pat) && f.contains("pion_panic_oob"), name + " must keep OOB:\n" + f)
+  }
+  for name in ["static_nonbce_join_neg", "static_nonbce_shadow_neg", "static_nonbce_branch_neg", "static_nonbce_mut_neg"] {
+    let f = pir_test_extract_fn_ssa(nat.ssa, "fn_" + name + "(")
+    assert_true(f.contains("arr_oob_w4"), name + " must keep arr_oob_w4:\n" + f)
+  }
+  let vm4 = pir_test_extract_fn_ssa(nat.ssa, "fn_vchk_merge_4(")
+  assert_true(!fast_of(vm4).contains("_oob") && count_sub(vchk_of(vm4), " =w csltl ") == 2 && vchk_of(vm4).contains(", 3"), "vchk_merge_4 must merge 4 offsets to 1 len check (plus iv<eb):\n" + vm4)
+  for name in ["vchk_hetero_base", "vchk_hetero_scale"] {
+    let f = pir_test_extract_fn_ssa(nat.ssa, "fn_" + name + "(")
+    assert_true(!fast_of(f).contains("_oob") && count_sub(vchk_of(f), " =w csltl ") == 3, name + " must keep distinct len checks (plus iv<eb):\n" + f)
+  }
+  let vsl = pir_test_extract_fn_ssa(nat.ssa, "fn_vchk_same_last_off(")
+  assert_true(fast_of(vsl).length() > 20 && !fast_of(vsl).contains("_oob") && count_sub(vchk_of(vsl), " =w csltl ") == 2 && vchk_of(vsl).contains(", 3"), "vchk_same_last_off must merge same last_off to 1 len check (plus iv<eb):\n" + vsl)
+  let vdb = pir_test_extract_fn_ssa(nat.ssa, "fn_vchk_down_base(")
+  assert_true(fast_of(vdb).length() > 20 && !fast_of(vdb).contains("_oob") && count_sub(vchk_of(vdb), " =w csltl ") == 1, "vchk_down_base must merge downward base offsets to 1 len check:\n" + vdb)
+  let vbw = pir_test_extract_fn_ssa(nat.ssa, "fn_vchk_bytes_write(")
+  let vbw_vchk = vchk_of(vbw)
+  assert_true(fast_of(vbw).length() > 20 && !fast_of(vbw).contains("_oob") && vbw_vchk.contains(", 8\n") && vbw_vchk.contains(" =l loadl ") && count_sub(vbw_vchk, " =w csgel ") == 3 && count_sub(vbw_vchk, " =w csltl ") == 2, "vchk_bytes_write must keep writable cap check and merge range guards:\n" + vbw)
+  let wm255 = pir_test_extract_fn_ssa(wasm.ssa, "fn_mask_255_loop(")
+  assert_true(wm255.contains("@wh_fast_") && !wm255.contains("@wh_vchk_") && !wm255.contains("@wh_slow_") && (wm255.contains("__pion_w_arr_get") || wm255.contains("arr_oob")), "wasm32 mask_255_loop must keep static xs BCE and lut check:\n" + wm255)
+  for name in ["ifbreak_rt_no_clone", "ifbreak_static_lut", "static_get_256"] {
+    let wf = pir_test_extract_fn_ssa(wasm.ssa, "fn_" + name + "(")
+    assert_true(!wf.contains("@wh_fast_") && (wf.contains("pion_panic_oob") || wf.contains("__pion_w_arr_get")), "wasm32 " + name + " must keep checks:\n" + wf)
+  }
+}
