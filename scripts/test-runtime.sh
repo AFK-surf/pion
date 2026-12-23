@@ -62,28 +62,39 @@ fi
 
 check_darwin() {
     if "$CC" --version 2>/dev/null | grep -qi 'apple clang'; then
-        if [ -z "${PION_RT_EXTRA_CFLAGS:-}" ] && [ -f "$OUT_DIR/pion_rt.o" ]; then
-            _COLD_OBJ="$OUT_DIR/pion_rt.o"
+        if [ -z "${PION_RT_EXTRA_CFLAGS:-}" ] && [ -f "$OUT_DIR/pion_rt.o" ] && [ -f "$OUT_DIR/pion_io.o" ]; then
+            _COLD_RT="$OUT_DIR/pion_rt.o"
+            _COLD_IO="$OUT_DIR/pion_io.o"
             _COLD_TMP=0
         else
             _PF_DARWIN="$(CC="$CC" PION_RT_EXTRA_CFLAGS="" sh "$ROOT_DIR/scripts/build-runtime.sh" --print-flags)"
-            _COLD_OBJ="$OUT_DIR/pion_rt_cold_check.o"
+            _COLD_RT="$OUT_DIR/pion_rt_cold_check.o"
+            _COLD_IO="$OUT_DIR/pion_io_cold_check.o"
             _COLD_TMP=1
             set -f
             # shellcheck disable=SC2086
-            "$CC" $_PF_DARWIN -c "$RT_DIR/pion_rt.c" -o "$_COLD_OBJ"
+            "$CC" $_PF_DARWIN -DPION_RT_CORE_ONLY -c "$RT_DIR/pion_rt.c" -o "$_COLD_RT"
+            # shellcheck disable=SC2086
+            "$CC" $_PF_DARWIN -DPION_RT_IO_ONLY -c "$RT_DIR/pion_rt.c" -o "$_COLD_IO"
             set +f
         fi
-        _COLD_SYMS="$(nm "$_COLD_OBJ" | grep -c '\.cold\.' || true)"
-        [ "$_COLD_TMP" -eq 1 ] && rm -f "$_COLD_OBJ"
-        if [ "${_COLD_SYMS:-0}" -ne 0 ]; then
-            echo "FAIL: Darwin pion_rt.o still emitted ${_COLD_SYMS} .cold.* symbols under canonical flags" >&2
-            exit 1
-        fi
+        for _COLD_PAIR in "pion_rt.o:$_COLD_RT" "pion_io.o:$_COLD_IO"; do
+            _COLD_NAME="${_COLD_PAIR%%:*}"
+            _COLD_OBJ="${_COLD_PAIR#*:}"
+            _COLD_SYMS="$(nm "$_COLD_OBJ" | grep -c '\.cold\.' || true)"
+            if [ "${_COLD_SYMS:-0}" -ne 0 ]; then
+                [ "$_COLD_TMP" -eq 1 ] && rm -f "$_COLD_RT" "$_COLD_IO"
+                echo "FAIL: Darwin $_COLD_NAME still emitted ${_COLD_SYMS} .cold.* symbols under canonical flags" >&2
+                exit 1
+            fi
+        done
+        [ "$_COLD_TMP" -eq 1 ] && rm -f "$_COLD_RT" "$_COLD_IO"
         if command -v otool >/dev/null 2>&1; then
-            _CHK_REFS="$(otool -rv "$OUT_DIR/pion_rt.o" | grep -c '___stack_chk_fail' || true)"
+            _CHK_RT="$(otool -rv "$OUT_DIR/pion_rt.o" | grep -c '___stack_chk_fail' || true)"
+            _CHK_IO="$(otool -rv "$OUT_DIR/pion_io.o" | grep -c '___stack_chk_fail' || true)"
+            _CHK_REFS=$(( ${_CHK_RT:-0} + ${_CHK_IO:-0} ))
             if [ "${_CHK_REFS:-0}" -lt 10 ]; then
-                echo "FAIL: Darwin pion_rt.o lost default stack protection (___stack_chk_fail relocs=${_CHK_REFS:-0})" >&2
+                echo "FAIL: Darwin pion_rt.o + pion_io.o lost default stack protection (___stack_chk_fail relocs=${_CHK_REFS:-0})" >&2
                 exit 1
             fi
         fi
@@ -135,7 +146,7 @@ chmod +x "$_GLOB_DIR/repo/out/qbe" "$_GLOB_DIR/fake_stage0"
 # calls pion_simd_find_str): a hand-written Stage 0 link passes no
 # libpionrt_simd.a. A custom --rt-lib/--cli-lib build writes no
 # libpionrt_simd.a nobody asked for, and libpionrt.a stays pion_rt.o +
-# pion_math.o, byte for byte the archive step 1 built.
+# pion_io.o + pion_math.o, byte for byte the archive step 1 built.
 check_cli_simd() {
 _CS_DIR="$PREP_DIR/cli_simd"
 mkdir -p "$_CS_DIR"
@@ -146,8 +157,8 @@ if [ -e "$_CS_DIR/libpionrt_simd.a" ] || [ -e "$_CS_DIR/pion_simd.o" ]; then
     exit 1
 fi
 _CS_RT="$(ar t "$_CS_DIR/libpionrt.a" | grep -v '^__\.SYMDEF' | tr '\n' ' ')"
-if [ "$_CS_RT" != "pion_rt.o pion_math.o " ]; then
-    echo "FAIL: libpionrt.a members are '$_CS_RT', want 'pion_rt.o pion_math.o '" >&2
+if [ "$_CS_RT" != "pion_rt.o pion_io.o pion_math.o " ]; then
+    echo "FAIL: libpionrt.a members are '$_CS_RT', want 'pion_rt.o pion_io.o pion_math.o '" >&2
     exit 1
 fi
 cmp "$_CS_DIR/libpionrt.a" "$OUT_DIR/libpionrt.a" || {
@@ -181,6 +192,37 @@ CEOF
     "$_CS_DIR/cli_simd_link.c" "$OUT_DIR/libpionrt_cli.a" -lm -lpthread -o "$OUT_DIR/test_cli_simd_link"
 }
 
+check_hello_no_io() {
+_HN_DIR="$PREP_DIR/hello_no_io"
+mkdir -p "$_HN_DIR"
+cat > "$_HN_DIR/hello_no_io.c" <<'CEOF'
+#include "pion_rt.h"
+int main(int argc, char **argv) {
+    void *w = pion_world_init(argc, argv);
+    void *s = pion_str_from_cstr("hello", 5);
+    pion_world_println(w, s);
+    pion_rc_dec(s);
+    pion_rc_dec(w);
+    return 0;
+}
+CEOF
+_HN_GC="-Wl,--gc-sections"
+if [ "$HOST_OS" = "Darwin" ]; then
+    _HN_GC="-Wl,-dead_strip"
+fi
+"$CC" -std=c11 -O2 -ffunction-sections -Wall -Wextra -Werror ${DARWIN_MIN_FLAG:+$DARWIN_MIN_FLAG} \
+    -I"$RT_DIR" "$_HN_DIR/hello_no_io.c" "$OUT_DIR/libpionrt.a" "$_HN_GC" -lm -lpthread -o "$OUT_DIR/test_hello_no_io"
+if nm "$OUT_DIR/test_hello_no_io" | grep -Eq '(^|[[:space:]_])pion_(world_fs_read|fs_cpath)$'; then
+    echo "FAIL: minimal hello program pulled pion_io.o symbols into test_hello_no_io" >&2
+    exit 1
+fi
+_HN_OUT="$("$OUT_DIR/test_hello_no_io")"
+if [ "$_HN_OUT" != "hello" ]; then
+    echo "FAIL: test_hello_no_io output '$_HN_OUT', want 'hello'" >&2
+    exit 1
+fi
+}
+
 # Each job owns its outputs and log. Keep errexit active in multi-command
 # jobs and drain even on interruption before removing their private tree.
 prep_start() {
@@ -202,6 +244,7 @@ if [ "$MODE" = prep ]; then
 fi
 prep_start glob check_glob
 prep_start cli_simd check_cli_simd
+prep_start hello_no_io check_hello_no_io
 prep_start archive build_hooks_archive
 if [ "$HOST_OS" = Darwin ]; then
     prep_start darwin check_darwin
@@ -333,7 +376,7 @@ case "$_PF_EXTRA" in
         ;;
 esac
 if [ "$HOST_QBE_TGT" = arm64_apple ] && command -v otool >/dev/null 2>&1; then
-    for _OBJ in "$OUT_DIR/pion_rt.o" "$OUT_DIR/libpionrt_simd.a"; do
+    for _OBJ in "$OUT_DIR/pion_rt.o" "$OUT_DIR/pion_io.o" "$OUT_DIR/libpionrt_simd.a"; do
         if [ -f "$_OBJ" ] && otool -tV "$_OBJ" | grep -Eq '[[:space:]](fmadd|fmsub|fnmadd|fnmsub|fmla|fmls)([.[:space:]]|$)'; then
             echo "FAIL: Darwin arm64 $_OBJ contains FMA instructions" >&2
             exit 1

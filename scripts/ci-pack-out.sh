@@ -171,12 +171,12 @@ self_test() {
   check_platform linux \
     "pionc_linux qbe qbe-build libpionrt.a libpionrt_cli.a libpionrt_simd.a bench_load bench_measure" \
     "libpionrt_asan.a libpionrt_asan.a.cc libpionrt_tsan.a libpionrt_tsan.a.cc libpionrt_prof.a libpionrt_cli_prof.a qbe-san" \
-    "linux_stage.ssa pionc_linux.o pion_rt.o test_rt_linux libpionrt_hooks_linux.a"
+    "linux_stage.ssa pionc_linux.o pion_rt.o pion_io.o test_rt_linux libpionrt_hooks_linux.a"
 
   check_platform windows \
     "pionc_win.exe qbe.exe libpionrt.a libpionrt_cli.a libpionrt_simd.a" \
     "libpionrt_prof.a libpionrt_cli_prof.a" \
-    "pion_rt.o pion_cli.o qbe-build/main.o"
+    "pion_rt.o pion_io.o pion_cli.o qbe-build/main.o"
 
   if pack_out unknown "$tmp/unknown.tar" "$tmp/macos/out" >/dev/null 2>&1; then
     echo "FAIL (self-test): expected failure for unknown platform" >&2

@@ -4,7 +4,7 @@
 #   sh scripts/san-rt.sh <address|thread> <out.a>
 #
 # Writes <out.a>, runtime/pion_rt.c + runtime/pion_math.c built by ${CC:-cc} with
-# -fsanitize=<kind> (two members, as in libpionrt.a).
+# -fsanitize=<kind> (two members here; libpionrt.a has three).
 # verify-all.sh / test-linux.sh build each archive once and export its path as
 # PION_ASAN_RT_LIB / PION_TSAN_RT_LIB; then this only copies it (dozens of suites
 # would otherwise each recompile the same file). Without them it builds it here,

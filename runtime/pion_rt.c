@@ -1,3 +1,7 @@
+#if defined(PION_RT_CORE_ONLY) && defined(PION_RT_IO_ONLY)
+#error "PION_RT_CORE_ONLY and PION_RT_IO_ONLY are mutually exclusive"
+#endif
+
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -115,6 +119,40 @@ extern char **environ;
 #define PION_NOINLINE
 #define PION_COLD
 #endif
+
+/* Internal helpers shared between core (pion_rt.o) and optional host I/O
+ * (pion_io.o) when runtime/pion_rt.c is split across two archive members. */
+#if !defined(PION_RT_CORE_ONLY) && !defined(PION_RT_IO_ONLY)
+#define PION_RT_SHARED_FN static
+#elif defined(_WIN32)
+#define PION_RT_SHARED_FN
+#else
+#define PION_RT_SHARED_FN __attribute__((visibility("hidden")))
+#endif
+
+/* Bulk byte copies of unknown length: GCC's optimize("Os") (PION_MINSIZE) lowers
+ * memcpy / memset to an inline `rep movsb` / `rep stosb` on x86, far slower than libc's
+ * vector copy on many CPUs; Clang's minsize keeps the libc call, so only GCC drops it. */
+#if defined(__clang__)
+#define PION_MINSIZE_BULK PION_MINSIZE
+#else
+#define PION_MINSIZE_BULK
+#endif
+
+#define PION_MAX_CONTAINER_LEN ((int64_t)0x7FFFFFFF - 16)
+#define pion_alloc_raw pion_alloc_uninit
+
+PION_RT_SHARED_FN _Noreturn PION_NOINLINE PION_MINSIZE void pion_oom(void);
+PION_RT_SHARED_FN PION_NOINLINE PION_HOT void pion_slab_raw_free(void *ptr, size_t bytes, int is_frozen);
+PION_RT_SHARED_FN PION_NOINLINE PION_MINSIZE void *pion_slab_raw_realloc(
+    void *old_ptr, size_t old_bytes, size_t copy_bytes, size_t new_bytes, int is_frozen);
+PION_RT_SHARED_FN PION_NOINLINE PION_MINSIZE PionString *pion_str_alloc_checked(int64_t len);
+PION_RT_SHARED_FN PION_NOINLINE PION_MINSIZE void *pion_empty_str(void);
+PION_RT_SHARED_FN PION_NOINLINE PION_MINSIZE PionBytes *pion_bytes_alloc_uninit(int64_t len);
+PION_RT_SHARED_FN PION_NOINLINE PION_MINSIZE_BULK void pion_strbuf_append_raw(PionStrBuf *sb, const char *p, int64_t n);
+PION_RT_SHARED_FN PION_NOINLINE PION_COLD PION_MINSIZE void pion_slab_idle(void);
+
+#ifndef PION_RT_IO_ONLY
 
 /* ============================================================================
  * 1. Memory & Biased RC
@@ -266,7 +304,7 @@ static inline const char *pion_error_message(unsigned offset) {
 #undef PION_SPAWN_FAILURE
 #define PION_FAIL(key) pion_die(offsetof(struct PionErrors, key))
 
-static _Noreturn PION_NOINLINE PION_MINSIZE void pion_oom(void) {
+PION_RT_SHARED_FN _Noreturn PION_NOINLINE PION_MINSIZE void pion_oom(void) {
     PION_FAIL(oom);
 }
 
@@ -321,6 +359,8 @@ PION_MINSIZE void pion_debug_assert(int32_t cond, void *msg_str, const char *fil
     }
 }
 
+#endif /* !PION_RT_IO_ONLY */
+
 /* Optional allocator overrides for runtime-owned allocations (slab chunks,
  * large RC objects, container backings, drop queues, scope/channel internals,
  * and internal I/O scratch). FFI raw pointers (`pion_ptr_alloc`/`pion_ptr_free`)
@@ -345,6 +385,18 @@ PION_MINSIZE void pion_debug_assert(int32_t cond, void *msg_str, const char *fil
 #define PION_RT_FREE    free
 #endif
 
+/* Cold paths free through one local call site: ELF and COFF objects keep a
+ * relocation (24 / 10 bytes) per external call site, none for a call to a
+ * local function in the same section. Mach-O relocates every call either way
+ * (atoms for dead-stripping), so there it stays the direct call. */
+#if defined(__APPLE__)
+#define pion_rt_free(p) PION_RT_FREE(p)
+#else
+PION_RT_SHARED_FN PION_NOINLINE PION_COLD PION_MINSIZE void pion_rt_free(void *p);
+#endif
+
+#ifndef PION_RT_IO_ONLY
+
 #ifdef __linux__
 #if defined(MADV_HUGEPAGE) && defined(PION_SLAB_VM) && PION_USE_SLAB
 #include <sys/resource.h>
@@ -354,14 +406,8 @@ void pion_rt_enable_thp(void) {}
 #endif
 #endif
 
-/* Cold paths free through one local call site: ELF and COFF objects keep a
- * relocation (24 / 10 bytes) per external call site, none for a call to a
- * local function in the same section. Mach-O relocates every call either way
- * (atoms for dead-stripping), so there it stays the direct call. */
-#if defined(__APPLE__)
-#define pion_rt_free(p) PION_RT_FREE(p)
-#else
-static PION_NOINLINE PION_COLD PION_MINSIZE void pion_rt_free(void *p) {
+#if !defined(__APPLE__)
+PION_RT_SHARED_FN PION_NOINLINE PION_COLD PION_MINSIZE void pion_rt_free(void *p) {
     PION_RT_FREE(p);
 }
 #endif
@@ -2217,7 +2263,7 @@ static PION_NOINLINE PION_MINSIZE void pion_slab_raw_free_slow(void *ptr, size_t
 #endif
 }
 
-static PION_NOINLINE PION_HOT void pion_slab_raw_free(void *ptr, size_t bytes, int is_frozen) {
+PION_RT_SHARED_FN PION_NOINLINE PION_HOT void pion_slab_raw_free(void *ptr, size_t bytes, int is_frozen) {
     if (!ptr) return;
 #ifdef PION_PROF
     if (PION_PROF_ACTIVE(PION_PROF_ALLOC)) pion_prof_on_backing_free(ptr, bytes);
@@ -2241,7 +2287,7 @@ static PION_NOINLINE PION_HOT void pion_slab_raw_free(void *ptr, size_t bytes, i
 
 /* old_bytes == 0 denotes NULL or inline storage: copy out, never free or
  * realloc an interior pointer. */
-static PION_NOINLINE PION_MINSIZE void *pion_slab_raw_realloc(
+PION_RT_SHARED_FN PION_NOINLINE PION_MINSIZE void *pion_slab_raw_realloc(
     void *old_ptr, size_t old_bytes, size_t copy_bytes, size_t new_bytes, int is_frozen) {
 #if PION_USE_SLAB
 #ifndef PION_LARGE_VM
@@ -2463,7 +2509,6 @@ PION_NOINLINE PION_HOT void *pion_alloc_uninit(uint32_t payload_size, uint16_t t
     return pion_alloc_raw_fast(payload_size, type_tag, drop_fn);
 }
 
-#define pion_alloc_raw pion_alloc_uninit
 
 PION_HOT void *pion_alloc(uint32_t payload_size, uint16_t type_tag, PionDropFn drop_fn) {
     void *payload = pion_alloc_uninit(payload_size, type_tag, drop_fn);
@@ -3619,13 +3664,11 @@ static PION_SIZE_SHARED void pion_copy_short(char *dst, const char *src, size_t 
     memcpy(dst, src, n);
 }
 
-#define PION_MAX_CONTAINER_LEN ((int64_t)0x7FFFFFFF - 16)
-
 static _Noreturn PION_NOINLINE PION_MINSIZE void pion_die_len(void) {
     PION_FAIL(length);
 }
 
-static PION_NOINLINE PION_MINSIZE PionString *pion_str_alloc_checked(int64_t len) {
+PION_RT_SHARED_FN PION_NOINLINE PION_MINSIZE PionString *pion_str_alloc_checked(int64_t len) {
     if (__builtin_expect((uint64_t)len > (uint64_t)PION_MAX_CONTAINER_LEN, 0)) {
         pion_die_len();
     }
@@ -3662,7 +3705,7 @@ PION_NOINLINE PION_HOT void *pion_str_from_cstr(const char *s, int64_t len) {
     return str;
 }
 
-static PION_NOINLINE PION_MINSIZE void *pion_empty_str(void) {
+PION_RT_SHARED_FN PION_NOINLINE PION_MINSIZE void *pion_empty_str(void) {
     return pion_str_from_cstr("", 0);
 }
 
@@ -3705,15 +3748,6 @@ PION_HOT void *pion_str_concat(void *a, void *b) {
     out->data[total] = '\0';
     return out;
 }
-
-/* Bulk byte copies of unknown length: GCC's optimize("Os") (PION_MINSIZE) lowers
- * memcpy / memset to an inline `rep movsb` / `rep stosb` on x86, far slower than libc's
- * vector copy on many CPUs; Clang's minsize keeps the libc call, so only GCC drops it. */
-#if defined(__clang__)
-#define PION_MINSIZE_BULK PION_MINSIZE
-#else
-#define PION_MINSIZE_BULK
-#endif
 
 /* One-allocation concatenation of n parts: PionString pointers (NULL = empty) or, with
  * spans, PionStrSpan pairs. Reads only each part's len bytes and never changes a part's
@@ -4579,7 +4613,7 @@ _Static_assert(sizeof(PionHeader) + sizeof(PionBytes) + PION_BYTES_INLINE_MAX ==
                "inline Bytes must fill exactly the 512 B slab class");
 #endif
 
-static __attribute__((noinline)) PION_MINSIZE PionBytes *pion_bytes_alloc_uninit(int64_t len) {
+PION_RT_SHARED_FN PION_NOINLINE PION_MINSIZE PionBytes *pion_bytes_alloc_uninit(int64_t len) {
     if (__builtin_expect((uint64_t)len > (uint64_t)PION_MAX_CONTAINER_LEN, 0)) {
         pion_die_len();
     }
@@ -4841,7 +4875,7 @@ PION_MINSIZE void *pion_strbuf_new(int64_t cap) {
     return sb;
 }
 
-static PION_NOINLINE PION_MINSIZE_BULK void pion_strbuf_append_raw(PionStrBuf *sb, const char *p, int64_t n);
+PION_RT_SHARED_FN PION_NOINLINE PION_MINSIZE_BULK void pion_strbuf_append_raw(PionStrBuf *sb, const char *p, int64_t n);
 
 static PION_NOINLINE PION_COLD PION_MINSIZE void pion_strbuf_push_str_slow(PionStrBuf *sb, PionString *s) {
     pion_strbuf_append_raw(sb, s->data, s->len);
@@ -4864,7 +4898,7 @@ PION_HOT void pion_strbuf_push_str(void *sb_ptr, void *s_ptr) {
     sb->len = l + slen;
 }
 
-static PION_NOINLINE PION_MINSIZE_BULK void pion_strbuf_append_raw(PionStrBuf *sb, const char *p, int64_t n) {
+PION_RT_SHARED_FN PION_NOINLINE PION_MINSIZE_BULK void pion_strbuf_append_raw(PionStrBuf *sb, const char *p, int64_t n) {
     pion_strbuf_reserve(sb, n);
     pion_copy_small(sb->data + sb->len, p, (size_t)n);
     sb->len += n;
@@ -5913,7 +5947,7 @@ typedef pthread_t pion_thread_t;
  * when a trim asked for it since its last flush, so an idle thread does not
  * keep its free slots from the next trim. The hook is armed by the first
  * trim, so until then this is one load. */
-static PION_NOINLINE PION_COLD PION_MINSIZE void pion_slab_idle(void) {
+PION_RT_SHARED_FN PION_NOINLINE PION_COLD PION_MINSIZE void pion_slab_idle(void) {
 #if PION_USE_SLAB
     if (atomic_load_explicit(&g_pion_mt, memory_order_relaxed)) {
         PionSlabFlushFn fn = atomic_load_explicit(&g_slab_vm.trim_flush_fn, memory_order_acquire);
@@ -6609,6 +6643,25 @@ fail:
     return out;
 #endif
 }
+
+/* Kept in core: pion_chan_recv_impl calls it for timed waits. */
+PION_MINSIZE int64_t pion_clock_monotonic_us(void) {
+#ifdef _WIN32
+    LARGE_INTEGER qpc, freq;
+    QueryPerformanceFrequency(&freq);
+    QueryPerformanceCounter(&qpc);
+    return (qpc.QuadPart / freq.QuadPart) * 1000000LL +
+           ((qpc.QuadPart % freq.QuadPart) * 1000000LL) / freq.QuadPart;
+#else
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000000LL + (int64_t)(ts.tv_nsec / 1000L);
+#endif
+}
+
+#endif /* !PION_RT_IO_ONLY */
+
+#ifndef PION_RT_CORE_ONLY
 
 /* Optional host I/O (files, processes, sockets, polling): cold, size-optimized. */
 #define PION_IO_FN PION_MINSIZE
@@ -7629,20 +7682,6 @@ PION_IO_FN void *pion_fs_mmap_ro(void *path_str, int32_t *ok_out) {
     return b;
 fail:
     return pion_str_from_cstr("fs_mmap_ro failed", 17);
-}
-
-PION_MINSIZE int64_t pion_clock_monotonic_us(void) {
-#ifdef _WIN32
-    LARGE_INTEGER qpc, freq;
-    QueryPerformanceFrequency(&freq);
-    QueryPerformanceCounter(&qpc);
-    return (qpc.QuadPart / freq.QuadPart) * 1000000LL +
-           ((qpc.QuadPart % freq.QuadPart) * 1000000LL) / freq.QuadPart;
-#else
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (int64_t)ts.tv_sec * 1000000LL + (int64_t)(ts.tv_nsec / 1000L);
-#endif
 }
 
 PION_IO_FN int32_t pion_fs_write_atomic_bytes(void *path_str, void *bytes_obj) {
@@ -9248,6 +9287,8 @@ PION_IO_FN void pion_sleep_ms(void *w_ptr, int32_t ms) {
 
 #undef PION_IO_FN
 
+#endif /* !PION_RT_CORE_ONLY */
+
 #if defined(__clang__)
 #pragma clang attribute pop
 #endif
@@ -9257,6 +9298,6 @@ PION_IO_FN void pion_sleep_ms(void *w_ptr, int32_t ms) {
  * program that never calls one links no libm (no ELF `DT_NEEDED libm.so.6`).
  * A runtime built as one object (pionc's MSVC runtime object) defines
  * PION_RT_WITH_MATH to compile them in here instead. */
-#ifdef PION_RT_WITH_MATH
+#if defined(PION_RT_WITH_MATH) && !defined(PION_RT_IO_ONLY)
 #include "pion_math.c"
 #endif

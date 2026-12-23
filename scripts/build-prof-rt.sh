@@ -1,6 +1,7 @@
 #!/bin/sh
 # Build the profiling runtime (SPEC.md §5.9): <out>/libpionrt_prof.a = pion_rt.c with
-# -DPION_PROF=1 + pion_prof.c + pion_math.c (the libm wrappers, their own member), and <out>/libpionrt_cli_prof.a (the same plus <out>/pion_cli.o,
+# -DPION_PROF=1 -DPION_RT_CORE_ONLY (pion_rt_prof.o) + -DPION_RT_IO_ONLY (pion_io_prof.o)
+# + pion_prof.c + pion_math.c (the libm wrappers, their own member), and <out>/libpionrt_cli_prof.a (the same plus <out>/pion_cli.o,
 # when scripts/build-runtime.sh --cli left one there). One definition of its flags for
 # scripts/build-release.sh (every release package carries it) and scripts/install.sh.
 # Usage: sh scripts/build-prof-rt.sh --out-dir <dir> [--optional]
@@ -56,7 +57,7 @@ pion_ar() {
 # Publish only after all three compilers and both archives have succeeded.
 remove_outputs() {
   rm -f "$OUT_DIR/libpionrt_prof.a" "$OUT_DIR/libpionrt_cli_prof.a" \
-    "$OUT_DIR/pion_rt_prof.o" "$OUT_DIR/pion_prof.o" "$OUT_DIR/pion_math_prof.o"
+    "$OUT_DIR/pion_rt_prof.o" "$OUT_DIR/pion_io_prof.o" "$OUT_DIR/pion_prof.o" "$OUT_DIR/pion_math_prof.o"
 }
 remove_outputs
 WORK_DIR=$(mktemp -d)
@@ -77,10 +78,11 @@ compile_unit() {
   shift 2
   # shellcheck disable=SC2086
   "$CC_BIN" -std=c11 -O2 -g0 "$@" -DPION_PROF=1 $FLAGS -Wall -Wextra -Werror \
-    -c "$ROOT_DIR/runtime/$src.c" -o "$WORK_DIR/$obj.o" >"$WORK_DIR/$src.log" 2>&1 &
-  JOBS="$JOBS $!:$src"
+    -c "$ROOT_DIR/runtime/$src.c" -o "$WORK_DIR/$obj.o" >"$WORK_DIR/$obj.log" 2>&1 &
+  JOBS="$JOBS $!:$obj"
 }
-compile_unit pion_rt pion_rt_prof -ffp-contract=off
+compile_unit pion_rt pion_rt_prof -DPION_RT_CORE_ONLY -ffp-contract=off
+compile_unit pion_rt pion_io_prof -DPION_RT_IO_ONLY -ffp-contract=off
 compile_unit pion_prof pion_prof
 compile_unit pion_math pion_math_prof -ffp-contract=off
 case "$UNAME_S" in
@@ -94,7 +96,7 @@ for job in $JOBS; do
 done
 
 archive_prof() {
-  set -- "$WORK_DIR/pion_rt_prof.o" "$WORK_DIR/pion_prof.o" "$WORK_DIR/pion_math_prof.o"
+  set -- "$WORK_DIR/pion_rt_prof.o" "$WORK_DIR/pion_io_prof.o" "$WORK_DIR/pion_prof.o" "$WORK_DIR/pion_math_prof.o"
   pion_ar "$WORK_DIR/libpionrt_prof.a" "$@" || return 1
   if [ -f "$OUT_DIR/pion_cli.o" ]; then
     if [ -f "$WORK_DIR/pion_cli_link_id.o" ]; then

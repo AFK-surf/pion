@@ -2,7 +2,7 @@
 # Single authoritative builder for libpionrt.a (+ optional libpionrt_cli.a, libpionrt_simd.a).
 # Encapsulates canonical per-platform optimization/size flags, symbol stripping,
 # deterministic `ar` archiving (ZERO_AR_DATE=1 on Darwin, `ar rcsD` elsewhere),
-# and the runtime size gate (the code + read-only data of pion_rt.o + pion_math.o
+# and the runtime size gate (the code + read-only data of pion_rt.o + pion_io.o + pion_math.o
 # against its per-platform ceiling in benchmarks/example-size.tsv,
 # scripts/check-example-size.sh)
 # across macOS ARM64, Linux x86_64/aarch64/riscv64, and Windows MSYS2/MinGW
@@ -16,7 +16,7 @@
 # Options:
 #   --out-dir <dir>    Output directory for .o and .a files (default: <repo>/out)
 #   --rt-lib <path>    Output path for libpionrt.a (default: <out-dir>/libpionrt.a)
-#   --cli              Also build pion_cli.o and libpionrt_cli.a (pion_rt.o + pion_math.o +
+#   --cli              Also build pion_cli.o and libpionrt_cli.a (pion_rt.o + pion_io.o + pion_math.o +
 #                      pion_cli.o + the SIMD members, so it links `pionc` on its own)
 #   --cli-lib <path>   Output path for libpionrt_cli.a (implies --cli; default: <out-dir>/libpionrt_cli.a)
 #   --simd             Also build pion_simd.o and libpionrt_simd.a (auto-enabled with --out-dir/default out/)
@@ -443,11 +443,14 @@ if [ "$BUILD_SIMD" -eq 1 ]; then
 fi
 
 RT_OBJ_OUT=""
+IO_OBJ_OUT=""
 CLI_OBJ_OUT=""
 SIMD_OBJ_OUT=""
 if [ -n "$PUBLISH_OBJ_DIR" ]; then
   RT_OBJ_OUT="$PUBLISH_OBJ_DIR/pion_rt.o"
+  IO_OBJ_OUT="$PUBLISH_OBJ_DIR/pion_io.o"
   validate_output_file_arg "pion_rt.o" "$RT_OBJ_OUT"
+  validate_output_file_arg "pion_io.o" "$IO_OBJ_OUT"
   if [ "$BUILD_CLI" -eq 1 ]; then
     CLI_OBJ_OUT="$PUBLISH_OBJ_DIR/pion_cli.o"
     validate_output_file_arg "pion_cli.o" "$CLI_OBJ_OUT"
@@ -480,6 +483,7 @@ if [ "$BUILD_SIMD" -eq 1 ]; then
 fi
 if [ -n "$PUBLISH_OBJ_DIR" ]; then
   validate_output_file_arg "pion_rt.o" "$RT_OBJ_OUT"
+  validate_output_file_arg "pion_io.o" "$IO_OBJ_OUT"
   if [ "$BUILD_CLI" -eq 1 ]; then
     validate_output_file_arg "pion_cli.o" "$CLI_OBJ_OUT"
   fi
@@ -496,12 +500,14 @@ RT_LIB_TMP=""
 CLI_LIB_TMP=""
 SIMD_LIB_TMP=""
 RT_OBJ_TMP=""
+IO_OBJ_TMP=""
 CLI_OBJ_TMP=""
 SIMD_OBJ_TMP=""
 CLAIM_RT=""
 CLAIM_CLI=""
 CLAIM_SIMD=""
 CLAIM_RTO=""
+CLAIM_IOO=""
 CLAIM_CLIO=""
 CLAIM_SIMDO=""
 cleanup() {
@@ -514,12 +520,14 @@ cleanup() {
   [ -z "$CLAIM_CLI" ] || rmdir "$CLAIM_CLI" 2>/dev/null || true
   [ -z "$CLAIM_SIMD" ] || rmdir "$CLAIM_SIMD" 2>/dev/null || true
   [ -z "$CLAIM_RTO" ] || rmdir "$CLAIM_RTO" 2>/dev/null || true
+  [ -z "$CLAIM_IOO" ] || rmdir "$CLAIM_IOO" 2>/dev/null || true
   [ -z "$CLAIM_CLIO" ] || rmdir "$CLAIM_CLIO" 2>/dev/null || true
   [ -z "$CLAIM_SIMDO" ] || rmdir "$CLAIM_SIMDO" 2>/dev/null || true
   [ -z "$RT_LIB_TMP" ] || rm -f "$RT_LIB_TMP"
   [ -z "$CLI_LIB_TMP" ] || rm -f "$CLI_LIB_TMP"
   [ -z "$SIMD_LIB_TMP" ] || rm -f "$SIMD_LIB_TMP"
   [ -z "$RT_OBJ_TMP" ] || rm -f "$RT_OBJ_TMP"
+  [ -z "$IO_OBJ_TMP" ] || rm -f "$IO_OBJ_TMP"
   [ -z "$CLI_OBJ_TMP" ] || rm -f "$CLI_OBJ_TMP"
   [ -z "$SIMD_OBJ_TMP" ] || rm -f "$SIMD_OBJ_TMP"
 }
@@ -569,23 +577,30 @@ if [ "$BUILD_SIMD" -eq 1 ]; then
 fi
 if [ -n "$PUBLISH_OBJ_DIR" ]; then
   claim_target CLAIM_RTO "pion_rt.o" "$RT_OBJ_OUT"
+  claim_target CLAIM_IOO "pion_io.o" "$IO_OBJ_OUT"
   check_not_same_existing "--rt-lib" "$RT_LIB" "pion_rt.o" "$RT_OBJ_OUT"
+  check_not_same_existing "--rt-lib" "$RT_LIB" "pion_io.o" "$IO_OBJ_OUT"
+  check_not_same_existing "pion_rt.o" "$RT_OBJ_OUT" "pion_io.o" "$IO_OBJ_OUT"
   if [ "$BUILD_CLI" -eq 1 ]; then
     claim_target CLAIM_CLIO "pion_cli.o" "$CLI_OBJ_OUT"
     check_not_same_existing "--cli-lib" "$CLI_LIB" "pion_rt.o" "$RT_OBJ_OUT"
+    check_not_same_existing "--cli-lib" "$CLI_LIB" "pion_io.o" "$IO_OBJ_OUT"
     check_not_same_existing "--rt-lib" "$RT_LIB" "pion_cli.o" "$CLI_OBJ_OUT"
     check_not_same_existing "--cli-lib" "$CLI_LIB" "pion_cli.o" "$CLI_OBJ_OUT"
+    check_not_same_existing "pion_io.o" "$IO_OBJ_OUT" "pion_cli.o" "$CLI_OBJ_OUT"
   fi
   if [ "$BUILD_SIMD" -eq 1 ]; then
     claim_target CLAIM_SIMDO "pion_simd.o" "$SIMD_OBJ_OUT"
     check_not_same_existing "--simd-lib" "$SIMD_LIB" "pion_simd.o" "$SIMD_OBJ_OUT"
     check_not_same_existing "--rt-lib" "$RT_LIB" "pion_simd.o" "$SIMD_OBJ_OUT"
+    check_not_same_existing "pion_io.o" "$IO_OBJ_OUT" "pion_simd.o" "$SIMD_OBJ_OUT"
   fi
 fi
 rmdir "$CLAIM_RT" && CLAIM_RT=""
 [ -z "$CLAIM_CLI" ] || { rmdir "$CLAIM_CLI" && CLAIM_CLI=""; }
 [ -z "$CLAIM_SIMD" ] || { rmdir "$CLAIM_SIMD" && CLAIM_SIMD=""; }
 [ -z "$CLAIM_RTO" ] || { rmdir "$CLAIM_RTO" && CLAIM_RTO=""; }
+[ -z "$CLAIM_IOO" ] || { rmdir "$CLAIM_IOO" && CLAIM_IOO=""; }
 [ -z "$CLAIM_CLIO" ] || { rmdir "$CLAIM_CLIO" && CLAIM_CLIO=""; }
 [ -z "$CLAIM_SIMDO" ] || { rmdir "$CLAIM_SIMDO" && CLAIM_SIMDO=""; }
 
@@ -609,6 +624,9 @@ pion_ar() {
 }
 
 RT_OBJ="$WORK_DIR/pion_rt.o"
+# Optional host I/O compiled from runtime/pion_rt.c as its own member so
+# minimal programs do not pull its Win32 import table or poll table.
+IO_OBJ="$WORK_DIR/pion_io.o"
 # The `pion_math_*` libm wrappers are their own member, linked only by programs
 # that call one: on ELF, the rest get no `DT_NEEDED libm.so.6` (pionc links
 # `-lm` as needed). Same flags as pion_rt.o.
@@ -726,16 +744,24 @@ map_flag=-ffile-prefix-map
 if ! "$CC" -Werror "$map_flag=$ROOT_DIR=." -x c -c - -o "$WORK_DIR/map.o" </dev/null 2>/dev/null; then
   map_flag=-fdebug-prefix-map
 fi
+compile_unit_src() {
+  _obj=$1
+  _src=$2
+  shift 2
+  "$CC" "$@" -fno-ident "$map_flag=$ROOT_DIR=." -Wall -Wextra -Werror -c "$RT_DIR/$_src.c" -o "$WORK_DIR/$_obj.o" > "$WORK_DIR/$_obj.log" 2>&1 &
+  compile_pids="$compile_pids $!:$_obj"
+}
 compile_unit() {
   _unit=$1
   shift
-  "$CC" "$@" -fno-ident "$map_flag=$ROOT_DIR=." -Wall -Wextra -Werror -c "$RT_DIR/$_unit.c" -o "$WORK_DIR/$_unit.o" > "$WORK_DIR/$_unit.log" 2>&1 &
-  compile_pids="$compile_pids $!:$_unit"
+  compile_unit_src "$_unit" "$_unit" "$@"
 }
 
 set -f
 # shellcheck disable=SC2086
-compile_unit pion_rt $RT_FLAGS $PION_RT_EXTRA_CFLAGS
+compile_unit_src pion_rt pion_rt $RT_FLAGS -DPION_RT_CORE_ONLY $PION_RT_EXTRA_CFLAGS
+# shellcheck disable=SC2086
+compile_unit_src pion_io pion_rt $RT_FLAGS -DPION_RT_IO_ONLY $PION_RT_EXTRA_CFLAGS
 # shellcheck disable=SC2086
 compile_unit pion_math $RT_FLAGS $PION_RT_EXTRA_CFLAGS
 if [ "$BUILD_CLI" -eq 1 ]; then
@@ -774,7 +800,7 @@ for _job in $compile_pids; do
 done
 [ "$compile_failed" -eq 0 ] || exit 1
 
-for _rt_member in "$RT_OBJ" "$MATH_OBJ"; do
+for _rt_member in "$RT_OBJ" "$IO_OBJ" "$MATH_OBJ"; do
   if [ "$STRIP_MODE" = "darwin" ] && command -v strip >/dev/null 2>&1; then
     strip -x "$_rt_member"
   elif { [ "$STRIP_MODE" = "elf" ] || [ "$STRIP_MODE" = "coff" ]; } && command -v strip >/dev/null 2>&1; then
@@ -788,15 +814,15 @@ done
 
 RT_LIB_TMP="${RT_LIB}.rt.tmp.$$"
 rm -f "$RT_LIB_TMP"
-pion_ar "$RT_LIB_TMP" "$RT_OBJ" "$MATH_OBJ"
+pion_ar "$RT_LIB_TMP" "$RT_OBJ" "$IO_OBJ" "$MATH_OBJ"
 
 LIB_SIZE="$(wc -c < "$RT_LIB_TMP" | tr -d ' ')"
 # The archive size is printed, not gated: its section headers, symbol table and
 # relocations are never linked into a program. What a program pays for is gated
-# below (the runtime's code + read-only data: both members) and by the `hello` row.
+# below (the runtime's code + read-only data: all three members) and by the `hello` row.
 echo "libpionrt.a (${UNAME_S}/${UNAME_M}): ${LIB_SIZE} bytes"
 if [ "$SIZE_GATE" -eq 1 ]; then
-  CC="$CC" sh "$ROOT_DIR/scripts/check-example-size.sh" libpionrt "$RT_OBJ" "$MATH_OBJ" || {
+  CC="$CC" sh "$ROOT_DIR/scripts/check-example-size.sh" libpionrt "$RT_OBJ" "$IO_OBJ" "$MATH_OBJ" || {
     rm -f "$RT_LIB_TMP"
     exit 1
   }
@@ -823,7 +849,7 @@ if [ "$BUILD_CLI" -eq 1 ]; then
   chmod 0644 "$CLI_OBJ"
   CLI_LIB_TMP="${CLI_LIB}.cli.tmp.$$"
   rm -f "$CLI_LIB_TMP"
-  pion_ar "$CLI_LIB_TMP" "$RT_OBJ" "$MATH_OBJ" "$CLI_OBJ"
+  pion_ar "$CLI_LIB_TMP" "$RT_OBJ" "$IO_OBJ" "$MATH_OBJ" "$CLI_OBJ"
   if [ -f "$WORK_DIR/pion_cli_link_id.o" ]; then
     pion_ar "$CLI_LIB_TMP" "$WORK_DIR/pion_cli_link_id.o"
   fi
@@ -850,6 +876,8 @@ fi
 if [ -n "$PUBLISH_OBJ_DIR" ]; then
   RT_OBJ_TMP="$PUBLISH_OBJ_DIR/pion_rt.o.rto.tmp.$$"
   cat "$RT_OBJ" > "$RT_OBJ_TMP"
+  IO_OBJ_TMP="$PUBLISH_OBJ_DIR/pion_io.o.ioo.tmp.$$"
+  cat "$IO_OBJ" > "$IO_OBJ_TMP"
   if [ "$BUILD_CLI" -eq 1 ]; then
     CLI_OBJ_TMP="$PUBLISH_OBJ_DIR/pion_cli.o.clio.tmp.$$"
     cat "$CLI_OBJ" > "$CLI_OBJ_TMP"
@@ -874,6 +902,8 @@ fi
 if [ -n "$PUBLISH_OBJ_DIR" ]; then
   mv -f "$RT_OBJ_TMP" "$RT_OBJ_OUT"
   RT_OBJ_TMP=""
+  mv -f "$IO_OBJ_TMP" "$IO_OBJ_OUT"
+  IO_OBJ_TMP=""
   if [ "$BUILD_CLI" -eq 1 ]; then
     mv -f "$CLI_OBJ_TMP" "$CLI_OBJ_OUT"
     CLI_OBJ_TMP=""
