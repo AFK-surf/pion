@@ -102,8 +102,8 @@ jobs:
             cross-zig-0.17.1-linux-x64-e2e-v5-${{ hashFiles('scripts/ci-zig-libcache.py', 'scripts/ci-cross-zig.sh', 'compiler/src/cli/cross.pion', 'compiler/src/cli/link_line.pion') }}-
             cross-zig-0.17.1-linux-arm64-prep-v5-${{ hashFiles('scripts/ci-zig-libcache.py', 'scripts/ci-cross-zig.sh', 'compiler/src/cli/cross.pion', 'compiler/src/cli/link_line.pion') }}-
             wasm-plugin-wasmi-linux-x64-${{ hashFiles('examples/wasm_plugin/hosts/rust_wasmi/Cargo.lock') }}
-            msys2-ucrt64-v1-gcc
-            msys2-clangarm64-v1-clang
+            msys2-ucrt64-v2-gcc
+            msys2-clangarm64-v2-clang
           REPO: ${{ github.repository }}
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
           PR_LABEL_WIN: ${{ github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci:windows') && 'true' || 'false' }}
@@ -1013,9 +1013,98 @@ jobs:
             [Console]::Out.Flush(); [Environment]::Exit(0)
           }
 
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          persist-credentials: false
+      # AFK-surf/pion is public: fetch and check out in the background without auth setup
+      # or credential teardown, overlapping setup-msys2, cache restore and artifact downloads.
+      # Joined fail-closed (exit code + .git/HEAD == GITHUB_SHA) before test-windows.sh runs.
+      - name: Start background checkout
+        shell: pwsh
+        run: |
+          $t = $env:RUNNER_TEMP
+          $ps1 = Join-Path $t 'checkout-bg.ps1'
+          $code = @'
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $env:GIT_TERMINAL_PROMPT = '0'
+          $env:GCM_INTERACTIVE = 'never'
+          $t = $env:RUNNER_TEMP
+          $ws = $env:GITHUB_WORKSPACE
+          $sha = ($env:GITHUB_SHA).Trim().ToLowerInvariant()
+          $ref = ($env:GITHUB_REF).Trim()
+          $url = "https://github.com/$($env:GITHUB_REPOSITORY).git"
+          $git = 'C:\Program Files\Git\bin\git.exe'
+          if (-not (Test-Path $git)) { $git = (Get-Command git.exe -ErrorAction Stop).Source }
+          $rc = 0
+          $sw = [Diagnostics.Stopwatch]::StartNew()
+          try {
+            if ($sha -notmatch '^[0-9a-f]{40}$') { throw "invalid GITHUB_SHA: $sha" }
+            & $git init -q $ws
+            if ($LASTEXITCODE -ne 0) { throw "git init failed ($LASTEXITCODE)" }
+            & $git -C $ws config --local gc.auto 0
+            $remotes = @(& $git -C $ws remote)
+            if ($remotes -contains 'origin') {
+              & $git -C $ws remote set-url origin $url
+            } else {
+              & $git -C $ws remote add origin $url
+            }
+            if ($LASTEXITCODE -ne 0) { throw "git remote failed ($LASTEXITCODE)" }
+            $tFetch = $sw.ElapsedMilliseconds
+            $targets = @()
+            if ($ref -like 'refs/pull/*' -or $ref -like 'refs/heads/gh-readonly-queue/*') {
+              $targets += "+${ref}:refs/remotes/origin/ci-head"
+              $targets += $sha
+            } else {
+              $targets += $sha
+              if ($ref) { $targets += "+${ref}:refs/remotes/origin/ci-head" }
+            }
+            $fetched = ''
+            $lastErr = ''
+            for ($attempt = 1; $attempt -le 3; $attempt++) {
+              foreach ($tgt in $targets) {
+                & $git -c protocol.version=2 -C $ws fetch --no-tags --prune --no-recurse-submodules --depth=1 origin $tgt
+                if ($LASTEXITCODE -eq 0) {
+                  $cand = (& $git -C $ws rev-parse FETCH_HEAD).Trim().ToLowerInvariant()
+                  if ($LASTEXITCODE -eq 0 -and $cand -eq $sha) {
+                    $fetched = $cand
+                    break
+                  }
+                  $lastErr = "FETCH_HEAD $cand != GITHUB_SHA $sha ($tgt)"
+                } else {
+                  $lastErr = "git fetch $tgt failed ($LASTEXITCODE)"
+                }
+              }
+              if ($fetched -eq $sha) { break }
+              if ($attempt -lt 3) {
+                Write-Output "checkout-bg retry $attempt/3 after: $lastErr"
+                Start-Sleep -Seconds 2
+              }
+            }
+            if ($fetched -ne $sha) { throw "git fetch failed after 3 attempts: $lastErr" }
+            $tCo = $sw.ElapsedMilliseconds
+            & $git -C $ws checkout --detach --force $sha
+            if ($LASTEXITCODE -ne 0) { throw "git checkout failed ($LASTEXITCODE)" }
+            $head = (& $git -C $ws rev-parse HEAD).Trim().ToLowerInvariant()
+            if ($head -ne $sha) { throw "HEAD $head != GITHUB_SHA $sha" }
+            Write-Output "checkout-bg ok: head=$head init=$($tFetch)ms fetch=$($tCo - $tFetch)ms co=$($sw.ElapsedMilliseconds - $tCo)ms total=$($sw.ElapsedMilliseconds)ms"
+          } catch {
+            Write-Output "checkout-bg FAILED after $($sw.ElapsedMilliseconds)ms: $($_.Exception.Message)"
+            $rc = 1
+          } finally {
+            $rcTmp = Join-Path $t 'checkout.rc.tmp'
+            [IO.File]::WriteAllText($rcTmp, "$rc")
+            [IO.File]::Move($rcTmp, (Join-Path $t 'checkout.rc'), $true)
+          }
+          '@
+          [IO.File]::WriteAllText($ps1, ($code -replace "`r", '') + "`n")
+          $pwsh = (Get-Command pwsh.exe -ErrorAction Stop).Source
+          $log = Join-Path $t 'checkout.log'
+          Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $t 'checkout.rc'), (Join-Path $t 'checkout.rc.tmp'), $log
+          $env:RUNNER_TRACKING_ID = ''
+          # Launch via cmd.exe /d /c redirection (matching pacman-bg): PowerShell's
+          # -RedirectStandardOutput holds inherited runner pipes and can hit the 5s step-exit kill.
+          $p = Start-Process -FilePath $env:ComSpec -WindowStyle Hidden -PassThru `
+            -ArgumentList '/d', '/c', "`"`"$pwsh`" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$ps1`" > `"$log`" 2>&1`""
+          "$($p.Id)" | Set-Content -NoNewline -Encoding ascii (Join-Path $t 'checkout.pid')
+          "checkout started in the background (Windows PID $($p.Id))"
 
       - uses: msys2/setup-msys2@3c51bf698df1e37b2261f53cb67797b97761185c # v2
         with:
@@ -1029,13 +1118,17 @@ jobs:
 
       # Only the self-contained native tree C:\msys64\ucrt64 (gcc and its MinGW dependencies),
       # never C:\msys64\usr: the image's msys-2.0.dll and MSYS tools stay the image's own.
-      # Saved by this job on main only; windows-x86_64-e2e reads the same key.
+      # Saved by this job on main only (pruned before test-windows.sh and save); windows-x86_64-e2e
+      # reads the same key. restore-keys falls back to v1 during the v1 -> v2 rollout so PR/MQ
+      # runs prune v1 in place instead of paying a cold pacman install.
       - name: Restore UCRT64 toolchain cache
         id: msys2_ucrt64
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: C:\msys64\ucrt64
-          key: msys2-ucrt64-v1-gcc
+          key: msys2-ucrt64-v2-gcc
+          restore-keys: |
+            msys2-ucrt64-v1-gcc
 
       - name: Ensure UCRT64 toolchain (gcc, gzip, diffutils)
         env:
@@ -1044,7 +1137,8 @@ jobs:
           # The cache holds only C:\msys64\ucrt64: the MSYS tools (/usr/bin) are checked one by
           # one, so a missing diff or cmp does not reinstall the cached gcc too.
           pkgs=""
-          if [ "$CACHE_HIT" != true ] || [ ! -x /ucrt64/bin/gcc.exe ]; then
+          if [ ! -x /ucrt64/bin/gcc.exe ] || [ ! -x /ucrt64/bin/g++.exe ] \
+            || [ ! -x /ucrt64/bin/windres.exe ] || [ ! -x /ucrt64/bin/size.exe ]; then
             pkgs="mingw-w64-ucrt-x86_64-gcc"
           fi
           command -v gzip >/dev/null 2>&1 || pkgs="$pkgs gzip"
@@ -1067,11 +1161,63 @@ jobs:
             # -y: the image's sync databases are stale (404s on every mirror without it).
             pacman --noconfirm -Sy --needed --overwrite '*' $pkgs
           fi
+          # Prune unused files before test-windows.sh and main-only cache/save (keeps gcc/g++,
+          # include/c++, libstdc++, all lib/*.a, bin/*.dll, windres, size, and hardlink targets).
+          if [ "$CACHE_HIT" != true ]; then
+            rm -rf \
+              /ucrt64/share/zoneinfo /ucrt64/share/locale /ucrt64/share/info \
+              /ucrt64/share/man /ucrt64/share/doc /ucrt64/share/licenses \
+              /ucrt64/lib/cmake /ucrt64/lib/pkgconfig
+            rm -f \
+              /ucrt64/include/*.idl \
+              /ucrt64/bin/gcov.exe /ucrt64/bin/gcov-tool.exe /ucrt64/bin/gcov-dump.exe \
+              /ucrt64/bin/dllwrap.exe /ucrt64/bin/elfedit.exe /ucrt64/bin/gprof.exe \
+              /ucrt64/bin/windmc.exe /ucrt64/bin/addr2line.exe /ucrt64/bin/c++filt.exe \
+              /ucrt64/lib/gcc/x86_64-w64-mingw32/*/g++-mapper-server.exe \
+              /ucrt64/lib/gcc/x86_64-w64-mingw32/*/install-tools/fixincl.exe \
+              /ucrt64/lib/gcc/x86_64-w64-mingw32/*/lto1.exe \
+              /ucrt64/lib/gcc/x86_64-w64-mingw32/*/lto-wrapper.exe
+          fi
           # Fail closed whether or not the cache hit (a pipe into head would hide a missing tool).
-          for t in gcc gzip diff cmp; do
+          for t in gcc g++ windres size gzip diff cmp; do
             v="$("$t" --version)" || { echo "::error title=UCRT64 toolchain::$t is not runnable"; exit 1; }
             printf '%s\n' "$v" | head -n 1
           done
+
+      - name: Join background checkout
+        shell: pwsh
+        run: |
+          $t = $env:RUNNER_TEMP
+          $rcFile = Join-Path $t 'checkout.rc'
+          $rcTmp = Join-Path $t 'checkout.rc.tmp'
+          $pidFile = Join-Path $t 'checkout.pid'
+          $log = Join-Path $t 'checkout.log'
+          $sw = [Diagnostics.Stopwatch]::StartNew()
+          $procId = if (Test-Path $pidFile) { [int](Get-Content -Raw $pidFile).Trim() } else { 0 }
+          while (-not (Test-Path $rcFile)) {
+            if ($sw.Elapsed.TotalSeconds -ge 90) {
+              if ($procId -gt 0) { Stop-Process -Id $procId -Force -ErrorAction SilentlyContinue }
+              if (Test-Path $log) { Get-Content $log }
+              throw "background checkout timed out after 90s"
+            }
+            if ($procId -gt 0 -and -not (Get-Process -Id $procId -ErrorAction SilentlyContinue)) {
+              Start-Sleep -Milliseconds 100
+              if (-not (Test-Path $rcFile)) {
+                if (Test-Path $log) { Get-Content $log }
+                throw "background checkout process exited without writing checkout.rc (rc_tmp=$(Test-Path $rcTmp))"
+              }
+              break
+            }
+            Start-Sleep -Milliseconds 100
+          }
+          if (Test-Path $log) { Get-Content $log }
+          $rc = (Get-Content -Raw $rcFile).Trim()
+          if ($rc -ne '0') { throw "background checkout failed (rc=$rc)" }
+          $headFile = Join-Path $env:GITHUB_WORKSPACE '.git\HEAD'
+          $head = if (Test-Path $headFile) { (Get-Content -Raw $headFile).Trim().ToLowerInvariant() } else { '' }
+          $want = ($env:GITHUB_SHA).Trim().ToLowerInvariant()
+          if ($head -ne $want) { throw "checkout HEAD mismatch: got '$head', want '$want'" }
+          "Join checkout waited $($sw.ElapsedMilliseconds)ms (HEAD=$head)"
 
       - name: test-windows (x86_64 --bootstrap-only)
         env:
@@ -1100,7 +1246,7 @@ jobs:
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: C:\msys64\ucrt64
-          key: msys2-ucrt64-v1-gcc
+          key: msys2-ucrt64-v2-gcc
 
       - name: Upload prebuilt Windows x86_64 out/
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -1264,6 +1410,99 @@ jobs:
             [Console]::Out.Flush(); [Environment]::Exit(0)
           }
 
+      # AFK-surf/pion is public: fetch and check out in the background without auth setup
+      # or credential teardown, overlapping setup-msys2, cache restore, background pacman and
+      # artifact downloads. Joined fail-closed before test-windows.sh runs.
+      - name: Start background checkout
+        shell: pwsh
+        run: |
+          $t = $env:RUNNER_TEMP
+          $ps1 = Join-Path $t 'checkout-bg.ps1'
+          $code = @'
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $env:GIT_TERMINAL_PROMPT = '0'
+          $env:GCM_INTERACTIVE = 'never'
+          $t = $env:RUNNER_TEMP
+          $ws = $env:GITHUB_WORKSPACE
+          $sha = ($env:GITHUB_SHA).Trim().ToLowerInvariant()
+          $ref = ($env:GITHUB_REF).Trim()
+          $url = "https://github.com/$($env:GITHUB_REPOSITORY).git"
+          $git = 'C:\Program Files\Git\bin\git.exe'
+          if (-not (Test-Path $git)) { $git = (Get-Command git.exe -ErrorAction Stop).Source }
+          $rc = 0
+          $sw = [Diagnostics.Stopwatch]::StartNew()
+          try {
+            if ($sha -notmatch '^[0-9a-f]{40}$') { throw "invalid GITHUB_SHA: $sha" }
+            & $git init -q $ws
+            if ($LASTEXITCODE -ne 0) { throw "git init failed ($LASTEXITCODE)" }
+            & $git -C $ws config --local gc.auto 0
+            $remotes = @(& $git -C $ws remote)
+            if ($remotes -contains 'origin') {
+              & $git -C $ws remote set-url origin $url
+            } else {
+              & $git -C $ws remote add origin $url
+            }
+            if ($LASTEXITCODE -ne 0) { throw "git remote failed ($LASTEXITCODE)" }
+            $tFetch = $sw.ElapsedMilliseconds
+            $targets = @()
+            if ($ref -like 'refs/pull/*' -or $ref -like 'refs/heads/gh-readonly-queue/*') {
+              $targets += "+${ref}:refs/remotes/origin/ci-head"
+              $targets += $sha
+            } else {
+              $targets += $sha
+              if ($ref) { $targets += "+${ref}:refs/remotes/origin/ci-head" }
+            }
+            $fetched = ''
+            $lastErr = ''
+            for ($attempt = 1; $attempt -le 3; $attempt++) {
+              foreach ($tgt in $targets) {
+                & $git -c protocol.version=2 -C $ws fetch --no-tags --prune --no-recurse-submodules --depth=1 origin $tgt
+                if ($LASTEXITCODE -eq 0) {
+                  $cand = (& $git -C $ws rev-parse FETCH_HEAD).Trim().ToLowerInvariant()
+                  if ($LASTEXITCODE -eq 0 -and $cand -eq $sha) {
+                    $fetched = $cand
+                    break
+                  }
+                  $lastErr = "FETCH_HEAD $cand != GITHUB_SHA $sha ($tgt)"
+                } else {
+                  $lastErr = "git fetch $tgt failed ($LASTEXITCODE)"
+                }
+              }
+              if ($fetched -eq $sha) { break }
+              if ($attempt -lt 3) {
+                Write-Output "checkout-bg retry $attempt/3 after: $lastErr"
+                Start-Sleep -Seconds 2
+              }
+            }
+            if ($fetched -ne $sha) { throw "git fetch failed after 3 attempts: $lastErr" }
+            $tCo = $sw.ElapsedMilliseconds
+            & $git -C $ws checkout --detach --force $sha
+            if ($LASTEXITCODE -ne 0) { throw "git checkout failed ($LASTEXITCODE)" }
+            $head = (& $git -C $ws rev-parse HEAD).Trim().ToLowerInvariant()
+            if ($head -ne $sha) { throw "HEAD $head != GITHUB_SHA $sha" }
+            Write-Output "checkout-bg ok: head=$head init=$($tFetch)ms fetch=$($tCo - $tFetch)ms co=$($sw.ElapsedMilliseconds - $tCo)ms total=$($sw.ElapsedMilliseconds)ms"
+          } catch {
+            Write-Output "checkout-bg FAILED after $($sw.ElapsedMilliseconds)ms: $($_.Exception.Message)"
+            $rc = 1
+          } finally {
+            $rcTmp = Join-Path $t 'checkout.rc.tmp'
+            [IO.File]::WriteAllText($rcTmp, "$rc")
+            [IO.File]::Move($rcTmp, (Join-Path $t 'checkout.rc'), $true)
+          }
+          '@
+          [IO.File]::WriteAllText($ps1, ($code -replace "`r", '') + "`n")
+          $pwsh = (Get-Command pwsh.exe -ErrorAction Stop).Source
+          $log = Join-Path $t 'checkout.log'
+          Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $t 'checkout.rc'), (Join-Path $t 'checkout.rc.tmp'), $log
+          $env:RUNNER_TRACKING_ID = ''
+          # Launch via cmd.exe /d /c redirection (matching pacman-bg): PowerShell's
+          # -RedirectStandardOutput holds inherited runner pipes and can hit the 5s step-exit kill.
+          $p = Start-Process -FilePath $env:ComSpec -WindowStyle Hidden -PassThru `
+            -ArgumentList '/d', '/c', "`"`"$pwsh`" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$ps1`" > `"$log`" 2>&1`""
+          "$($p.Id)" | Set-Content -NoNewline -Encoding ascii (Join-Path $t 'checkout.pid')
+          "checkout started in the background (Windows PID $($p.Id))"
+
       # The image's MSYS2 and the `msys2 {0}` shell only (~1 s); the packages install in the
       # background below, overlapping checkout and the artifact downloads.
       - uses: msys2/setup-msys2@3c51bf698df1e37b2261f53cb67797b97761185c # v2
@@ -1279,7 +1518,9 @@ jobs:
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: C:\msys64\ucrt64
-          key: msys2-ucrt64-v1-gcc
+          key: msys2-ucrt64-v2-gcc
+          restore-keys: |
+            msys2-ucrt64-v1-gcc
 
       - name: Install MSYS2 packages in the background
         shell: pwsh
@@ -1298,7 +1539,8 @@ jobs:
           # The cache holds only C:\msys64\ucrt64: the MSYS tools (/usr/bin) are checked one by
           # one, so a missing diff, cmp or openssl does not reinstall the cached gcc too.
           pkgs=""
-          if [ "$cache_hit" != true ] || [ ! -x /ucrt64/bin/gcc.exe ]; then
+          if [ ! -x /ucrt64/bin/gcc.exe ] || [ ! -x /ucrt64/bin/g++.exe ] \
+            || [ ! -x /ucrt64/bin/windres.exe ] || [ ! -x /ucrt64/bin/size.exe ]; then
             pkgs="mingw-w64-ucrt-x86_64-gcc"
           fi
           command -v openssl >/dev/null 2>&1 || pkgs="$pkgs openssl"
@@ -1322,6 +1564,21 @@ jobs:
             # -y: the image's sync databases are stale (404s on every mirror without it).
             pacman --noconfirm -Sy --needed --overwrite '*' $pkgs || rc=$?
           fi
+          if [ "$rc" -eq 0 ] && [ "$cache_hit" != true ]; then
+            rm -rf \
+              /ucrt64/share/zoneinfo /ucrt64/share/locale /ucrt64/share/info \
+              /ucrt64/share/man /ucrt64/share/doc /ucrt64/share/licenses \
+              /ucrt64/lib/cmake /ucrt64/lib/pkgconfig
+            rm -f \
+              /ucrt64/include/*.idl \
+              /ucrt64/bin/gcov.exe /ucrt64/bin/gcov-tool.exe /ucrt64/bin/gcov-dump.exe \
+              /ucrt64/bin/dllwrap.exe /ucrt64/bin/elfedit.exe /ucrt64/bin/gprof.exe \
+              /ucrt64/bin/windmc.exe /ucrt64/bin/addr2line.exe /ucrt64/bin/c++filt.exe \
+              /ucrt64/lib/gcc/x86_64-w64-mingw32/*/g++-mapper-server.exe \
+              /ucrt64/lib/gcc/x86_64-w64-mingw32/*/install-tools/fixincl.exe \
+              /ucrt64/lib/gcc/x86_64-w64-mingw32/*/lto1.exe \
+              /ucrt64/lib/gcc/x86_64-w64-mingw32/*/lto-wrapper.exe
+          fi
           t="$(cygpath -u "$RUNNER_TEMP")"
           echo "$rc" > "$t/pacman.rc.tmp"
           mv "$t/pacman.rc.tmp" "$t/pacman.rc"
@@ -1337,10 +1594,6 @@ jobs:
           "$($p.Id)" | Set-Content -NoNewline -Encoding ascii (Join-Path $t 'pacman.pid')
           "pacman started in the background (Windows PID $($p.Id))"
 
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          persist-credentials: false
-
       - name: Download prebuilt Windows x86_64 out/
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
@@ -1352,6 +1605,41 @@ jobs:
         with:
           name: cross-win
           path: cross-win
+
+      - name: Join background checkout
+        shell: pwsh
+        run: |
+          $t = $env:RUNNER_TEMP
+          $rcFile = Join-Path $t 'checkout.rc'
+          $rcTmp = Join-Path $t 'checkout.rc.tmp'
+          $pidFile = Join-Path $t 'checkout.pid'
+          $log = Join-Path $t 'checkout.log'
+          $sw = [Diagnostics.Stopwatch]::StartNew()
+          $procId = if (Test-Path $pidFile) { [int](Get-Content -Raw $pidFile).Trim() } else { 0 }
+          while (-not (Test-Path $rcFile)) {
+            if ($sw.Elapsed.TotalSeconds -ge 90) {
+              if ($procId -gt 0) { Stop-Process -Id $procId -Force -ErrorAction SilentlyContinue }
+              if (Test-Path $log) { Get-Content $log }
+              throw "background checkout timed out after 90s"
+            }
+            if ($procId -gt 0 -and -not (Get-Process -Id $procId -ErrorAction SilentlyContinue)) {
+              Start-Sleep -Milliseconds 100
+              if (-not (Test-Path $rcFile)) {
+                if (Test-Path $log) { Get-Content $log }
+                throw "background checkout process exited without writing checkout.rc (rc_tmp=$(Test-Path $rcTmp))"
+              }
+              break
+            }
+            Start-Sleep -Milliseconds 100
+          }
+          if (Test-Path $log) { Get-Content $log }
+          $rc = (Get-Content -Raw $rcFile).Trim()
+          if ($rc -ne '0') { throw "background checkout failed (rc=$rc)" }
+          $headFile = Join-Path $env:GITHUB_WORKSPACE '.git\HEAD'
+          $head = if (Test-Path $headFile) { (Get-Content -Raw $headFile).Trim().ToLowerInvariant() } else { '' }
+          $want = ($env:GITHUB_SHA).Trim().ToLowerInvariant()
+          if ($head -ne $want) { throw "checkout HEAD mismatch: got '$head', want '$want'" }
+          "Join checkout waited $($sw.ElapsedMilliseconds)ms (HEAD=$head)"
 
       - name: test-windows (x86_64 --e2e-only)
         run: |
@@ -1432,9 +1720,98 @@ jobs:
           # No Defender changes here: windows-11-arm has Tamper Protection on, so the
           # cmdlets cost ~37 s and real-time scanning stays enabled.
 
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          persist-credentials: false
+      # AFK-surf/pion is public: fetch and check out in the background without auth setup
+      # or credential teardown, overlapping setup-msys2, cache restore and artifact downloads.
+      # Joined fail-closed before test-windows.sh runs.
+      - name: Start background checkout
+        shell: pwsh
+        run: |
+          $t = $env:RUNNER_TEMP
+          $ps1 = Join-Path $t 'checkout-bg.ps1'
+          $code = @'
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $env:GIT_TERMINAL_PROMPT = '0'
+          $env:GCM_INTERACTIVE = 'never'
+          $t = $env:RUNNER_TEMP
+          $ws = $env:GITHUB_WORKSPACE
+          $sha = ($env:GITHUB_SHA).Trim().ToLowerInvariant()
+          $ref = ($env:GITHUB_REF).Trim()
+          $url = "https://github.com/$($env:GITHUB_REPOSITORY).git"
+          $git = 'C:\Program Files\Git\bin\git.exe'
+          if (-not (Test-Path $git)) { $git = (Get-Command git.exe -ErrorAction Stop).Source }
+          $rc = 0
+          $sw = [Diagnostics.Stopwatch]::StartNew()
+          try {
+            if ($sha -notmatch '^[0-9a-f]{40}$') { throw "invalid GITHUB_SHA: $sha" }
+            & $git init -q $ws
+            if ($LASTEXITCODE -ne 0) { throw "git init failed ($LASTEXITCODE)" }
+            & $git -C $ws config --local gc.auto 0
+            $remotes = @(& $git -C $ws remote)
+            if ($remotes -contains 'origin') {
+              & $git -C $ws remote set-url origin $url
+            } else {
+              & $git -C $ws remote add origin $url
+            }
+            if ($LASTEXITCODE -ne 0) { throw "git remote failed ($LASTEXITCODE)" }
+            $tFetch = $sw.ElapsedMilliseconds
+            $targets = @()
+            if ($ref -like 'refs/pull/*' -or $ref -like 'refs/heads/gh-readonly-queue/*') {
+              $targets += "+${ref}:refs/remotes/origin/ci-head"
+              $targets += $sha
+            } else {
+              $targets += $sha
+              if ($ref) { $targets += "+${ref}:refs/remotes/origin/ci-head" }
+            }
+            $fetched = ''
+            $lastErr = ''
+            for ($attempt = 1; $attempt -le 3; $attempt++) {
+              foreach ($tgt in $targets) {
+                & $git -c protocol.version=2 -C $ws fetch --no-tags --prune --no-recurse-submodules --depth=1 origin $tgt
+                if ($LASTEXITCODE -eq 0) {
+                  $cand = (& $git -C $ws rev-parse FETCH_HEAD).Trim().ToLowerInvariant()
+                  if ($LASTEXITCODE -eq 0 -and $cand -eq $sha) {
+                    $fetched = $cand
+                    break
+                  }
+                  $lastErr = "FETCH_HEAD $cand != GITHUB_SHA $sha ($tgt)"
+                } else {
+                  $lastErr = "git fetch $tgt failed ($LASTEXITCODE)"
+                }
+              }
+              if ($fetched -eq $sha) { break }
+              if ($attempt -lt 3) {
+                Write-Output "checkout-bg retry $attempt/3 after: $lastErr"
+                Start-Sleep -Seconds 2
+              }
+            }
+            if ($fetched -ne $sha) { throw "git fetch failed after 3 attempts: $lastErr" }
+            $tCo = $sw.ElapsedMilliseconds
+            & $git -C $ws checkout --detach --force $sha
+            if ($LASTEXITCODE -ne 0) { throw "git checkout failed ($LASTEXITCODE)" }
+            $head = (& $git -C $ws rev-parse HEAD).Trim().ToLowerInvariant()
+            if ($head -ne $sha) { throw "HEAD $head != GITHUB_SHA $sha" }
+            Write-Output "checkout-bg ok: head=$head init=$($tFetch)ms fetch=$($tCo - $tFetch)ms co=$($sw.ElapsedMilliseconds - $tCo)ms total=$($sw.ElapsedMilliseconds)ms"
+          } catch {
+            Write-Output "checkout-bg FAILED after $($sw.ElapsedMilliseconds)ms: $($_.Exception.Message)"
+            $rc = 1
+          } finally {
+            $rcTmp = Join-Path $t 'checkout.rc.tmp'
+            [IO.File]::WriteAllText($rcTmp, "$rc")
+            [IO.File]::Move($rcTmp, (Join-Path $t 'checkout.rc'), $true)
+          }
+          '@
+          [IO.File]::WriteAllText($ps1, ($code -replace "`r", '') + "`n")
+          $pwsh = (Get-Command pwsh.exe -ErrorAction Stop).Source
+          $log = Join-Path $t 'checkout.log'
+          Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $t 'checkout.rc'), (Join-Path $t 'checkout.rc.tmp'), $log
+          $env:RUNNER_TRACKING_ID = ''
+          # Launch via cmd.exe /d /c redirection (matching pacman-bg): PowerShell's
+          # -RedirectStandardOutput holds inherited runner pipes and can hit the 5s step-exit kill.
+          $p = Start-Process -FilePath $env:ComSpec -WindowStyle Hidden -PassThru `
+            -ArgumentList '/d', '/c', "`"`"$pwsh`" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$ps1`" > `"$log`" 2>&1`""
+          "$($p.Id)" | Set-Content -NoNewline -Encoding ascii (Join-Path $t 'checkout.pid')
+          "checkout started in the background (Windows PID $($p.Id))"
 
       - uses: msys2/setup-msys2@3c51bf698df1e37b2261f53cb67797b97761185c # v2
         with:
@@ -1444,13 +1821,17 @@ jobs:
           cache: false # no package cache: see windows-x86_64-bootstrap
 
       # Only the self-contained native tree C:\msys64\clangarm64 (see windows-x86_64-bootstrap);
-      # saved by this job on main only.
+      # saved by this job on main only (pruned before test-windows.sh and save). restore-keys
+      # falls back to v1 during the v1 -> v2 rollout so PR/MQ runs prune v1 in place instead of
+      # paying a cold pacman install.
       - name: Restore CLANGARM64 toolchain cache
         id: msys2_clangarm64
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: C:\msys64\clangarm64
-          key: msys2-clangarm64-v1-clang
+          key: msys2-clangarm64-v2-clang
+          restore-keys: |
+            msys2-clangarm64-v1-clang
 
       - name: Ensure CLANGARM64 toolchain (clang, lld, llvm-tools, gzip, diffutils)
         env:
@@ -1459,8 +1840,7 @@ jobs:
           # The cache holds only C:\msys64\clangarm64: the MSYS tools (/usr/bin) are checked one
           # by one, so a missing diff or cmp does not reinstall the cached toolchain too.
           need_tc=false
-          [ "$CACHE_HIT" = true ] || need_tc=true
-          for f in clang lld llvm-readobj llvm-objdump; do
+          for f in clang clang++ lld ld.lld llvm-ar llvm-rc llvm-readobj llvm-objdump llvm-size; do
             [ -x "/clangarm64/bin/$f.exe" ] || need_tc=true
           done
           pkgs=""
@@ -1487,8 +1867,39 @@ jobs:
             # -y: the image's sync databases are stale (404s on every mirror without it).
             pacman --noconfirm -Sy --needed --overwrite '*' $pkgs
           fi
+          # Prune unused LLVM/Clang static libs, embedding headers, unreachable DLLs and tools
+          # before test-windows.sh and main-only cache/save (keeps lib/clang/*/include builtins,
+          # include/c++, libc++, libLLVM-23.dll, libclang-cpp.dll and all required CLI tools).
+          if [ "$CACHE_HIT" != true ]; then
+            rm -rf \
+              /clangarm64/include/clang /clangarm64/include/clang-c /clangarm64/include/lld \
+              /clangarm64/share/doc /clangarm64/share/man /clangarm64/share/info \
+              /clangarm64/share/licenses /clangarm64/share/libc++ /clangarm64/share/clang \
+              /clangarm64/share/opt-viewer /clangarm64/lib/cmake /clangarm64/lib/pkgconfig \
+              /clangarm64/lib/python*
+            rm -f \
+              /clangarm64/include/*.idl \
+              /clangarm64/lib/libclang*.a /clangarm64/lib/libLLVM*.a /clangarm64/lib/liblld*.a \
+              /clangarm64/bin/libclang.dll /clangarm64/bin/libLTO.dll /clangarm64/bin/libRemarks.dll
+            for f in /clangarm64/bin/*.exe; do
+              case "${f##*/}" in
+                clang.exe|clang++.exe|clang-cl.exe|clang-cpp.exe|\
+                aarch64-w64-mingw32-clang.exe|aarch64-w64-mingw32-clang++.exe|\
+                aarch64-w64-mingw32-cc.exe|aarch64-w64-mingw32-c++.exe|\
+                lld.exe|ld.lld.exe|lld-link.exe|ld.exe|\
+                llvm-ar.exe|llvm-ranlib.exe|llvm-strip.exe|llvm-objcopy.exe|\
+                llvm-objdump.exe|llvm-readobj.exe|llvm-readelf.exe|\
+                llvm-rc.exe|llvm-windres.exe|llvm-nm.exe|llvm-dlltool.exe|\
+                llvm-lib.exe|llvm-mt.exe|llvm-size.exe|size.exe|\
+                llvm-strings.exe|strings.exe|objdump.exe|readelf.exe|\
+                strip.exe|objcopy.exe|ar.exe|ranlib.exe|nm.exe|windres.exe) ;;
+                *) rm -f "$f" ;;
+              esac
+            done
+          fi
+          [ -x /clangarm64/bin/llvm-rc.exe ] || { echo "::error title=CLANGARM64 toolchain::llvm-rc.exe missing"; exit 1; }
           # Fail closed whether or not the cache hit (a pipe into head would hide a missing tool).
-          for t in clang ld.lld llvm-readobj llvm-objdump gzip diff cmp; do
+          for t in clang clang++ ld.lld llvm-ar llvm-readobj llvm-objdump llvm-size gzip diff cmp; do
             v="$("$t" --version)" || { echo "::error title=CLANGARM64 toolchain::$t is not runnable"; exit 1; }
             printf '%s: %s\n' "$t" "$(printf '%s\n' "$v" | grep -m 1 -i version || printf '%s\n' "$v" | head -n 1)"
           done
@@ -1499,6 +1910,41 @@ jobs:
         with:
           name: cross-win
           path: out/cross-win
+
+      - name: Join background checkout
+        shell: pwsh
+        run: |
+          $t = $env:RUNNER_TEMP
+          $rcFile = Join-Path $t 'checkout.rc'
+          $rcTmp = Join-Path $t 'checkout.rc.tmp'
+          $pidFile = Join-Path $t 'checkout.pid'
+          $log = Join-Path $t 'checkout.log'
+          $sw = [Diagnostics.Stopwatch]::StartNew()
+          $procId = if (Test-Path $pidFile) { [int](Get-Content -Raw $pidFile).Trim() } else { 0 }
+          while (-not (Test-Path $rcFile)) {
+            if ($sw.Elapsed.TotalSeconds -ge 90) {
+              if ($procId -gt 0) { Stop-Process -Id $procId -Force -ErrorAction SilentlyContinue }
+              if (Test-Path $log) { Get-Content $log }
+              throw "background checkout timed out after 90s"
+            }
+            if ($procId -gt 0 -and -not (Get-Process -Id $procId -ErrorAction SilentlyContinue)) {
+              Start-Sleep -Milliseconds 100
+              if (-not (Test-Path $rcFile)) {
+                if (Test-Path $log) { Get-Content $log }
+                throw "background checkout process exited without writing checkout.rc (rc_tmp=$(Test-Path $rcTmp))"
+              }
+              break
+            }
+            Start-Sleep -Milliseconds 100
+          }
+          if (Test-Path $log) { Get-Content $log }
+          $rc = (Get-Content -Raw $rcFile).Trim()
+          if ($rc -ne '0') { throw "background checkout failed (rc=$rc)" }
+          $headFile = Join-Path $env:GITHUB_WORKSPACE '.git\HEAD'
+          $head = if (Test-Path $headFile) { (Get-Content -Raw $headFile).Trim().ToLowerInvariant() } else { '' }
+          $want = ($env:GITHUB_SHA).Trim().ToLowerInvariant()
+          if ($head -ne $want) { throw "checkout HEAD mismatch: got '$head', want '$want'" }
+          "Join checkout waited $($sw.ElapsedMilliseconds)ms (HEAD=$head)"
 
       - name: test-windows (ARM64 --bootstrap-only, incl. p124 arm64_win)
         env:
@@ -1534,7 +1980,7 @@ jobs:
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: C:\msys64\clangarm64
-          key: msys2-clangarm64-v1-clang
+          key: msys2-clangarm64-v2-clang
 
       # This commit's prebuilt toolchain for downstream CI (`setup-pion` `mode: fetch`), built from
       # the compiler bootstrapped above, packaged, checked (it runs the compiler it just built) and

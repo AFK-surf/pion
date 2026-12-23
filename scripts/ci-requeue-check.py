@@ -50,6 +50,7 @@ PLATFORM = re.compile(
     r"|(?:macOS ARM64|Linux x86_64) fixed-point SSA|the Zig-cross-compiled (?:Windows executables?|amd64_win executable))"
     r"|Upload Linux x86_64 fixed-point SSA for the cross-host parity check"
     r"|Record job start(?: \(Defender, Python\))?|Restore (?:UCRT64|CLANGARM64) toolchain cache"
+    r"|(?:Start|Join) background checkout"
     r"|Restore pinned Zig and its libraries \((?:prep|e2e, shard 1)\)|Restore cached Linux x86_64 pionc"
     r"|Restore Rust wasmi host cache \(shard 0\))", re.I)
 VERDICT = "Verdict (changes guard, allowed skips, no queue re-run)"
