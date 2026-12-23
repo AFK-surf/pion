@@ -958,7 +958,7 @@ bench "bench name" {
   When an unannotated closure is immediately invoked (`(fn(...) { ... })(args...)`), the call's expected return type `R` propagates into the closure as its expected return type;
   when an unannotated closure appears in an `if`/`match` branch whose merged branch type is concrete `(P...) -> R`, that concrete return type refines both the closure's inferred type and its tail expression before final validation.
   After contextual and branch refinement, an unannotated closure whose return type still contains an unresolved type inside `Array`, `FixedArray`, `ImmArray`, `Map`, `Channel`, `Mutex`, a generic `struct`/`enum`, or a nested function type `TFn` (or bare unresolved type) — including conservative fail-closed cases such as `let mk = fn() { Map([]) }`, `fn() { [Ok(1), Ok(2)] }`, `fn() { [None, None] }`, `fn() { W::Wv(None) }`, `fn(x : Int) { P::{ a: x, b: None } }`, and `fn() { fn() { None } }` — fails closed with `E_MISSING_TYPE`, whereas top-level or nested `Option`/`Result`/tuple return types whose only unresolved leaves are `Option[_]` or an unconstructed `Result` arm remain allowed and are normalized at coercion sites.)
-  Such a closure may be called, captured by another closure, or passed to `Mutex::with_lock` / `Mutex::update` / `Mutex::replace_with` / `FixedArray::makei`:
+  Such a closure may be called, captured by another closure, or passed to `Mutex::with_lock` / `Mutex::update` / `Mutex::replace_with` of a `Send` payload, or to `FixedArray::makei`:
   the result of every call of it — direct, through a capture, or the callback call inside those builtins whether or not its literal is inlined — is normalized from the closure's own return type to the call site's refined type (an untyped `None` becomes the `null` niche or packed `0` of `Option[String]` / `Option[Int]`), never reinterpreted.
   Used as a value where a function type with a refined return is expected (a parameter, also an erased generic one, a struct field, an annotated `let`, an `Array` element, an `if` / `match` result),
   it is wrapped in a reabstraction thunk `fn(p...) { f(p...) }` of that type, whose call normalizes the result the same way;
@@ -1026,14 +1026,14 @@ bench "bench name" {
       When the drain frees space in a bounded channel, every blocked sender is woken.
       Arity is checked (`E_ARITY_MISMATCH`): `send` and `try_send` each take exactly 1 argument and `try_drain` 2 (`dst` must be `Array[T]` of the channel's element type and `max` an `Int`, else `E_TYPE_MISMATCH`);
       `recv` / `try_recv` / `close` take none (`E_TYPE_MISMATCH`, like other zero-argument built-ins).
-  - `Mutex::new(v)`, `m.with_lock(fn(v : T) -> R { ... })` / `m.lock()` + `m.set(v)` + `m.unlock()` / `m.unlock(v)`, `m.update(fn(v : T) -> T { ... })`, `m.replace_with(fn(v : T) -> (T, R) { ... })`
-    - `Mutex::new(v)`, `m.set(v)` and `m.unlock(v)` accept `Send` values or a freshly constructed or explicitly moved uniquely owned value.
+  - `Mutex::new(v)`, `m.with_lock(fn(v : T) -> R { ... })` / `m.lock()` + `m.set(v)` + `m.unlock()` / `m.unlock(v)`, `m.update(fn(v : T) -> T { ... })`, `m.replace_with(fn(v : T) -> (T, R) { ... })`, `m.replace(v)`
+    - `Mutex::new(v)`, `m.set(v)`, `m.replace(v)` and `m.unlock(v)` accept `Send` values or a freshly constructed or explicitly moved uniquely owned value.
       A plain local binding of a mutable payload could retain an alias after the store and requires an explicit `move` when uniqueness is established.
       An unconstrained type parameter gets no exemption.
     - `m.set(v)` stores `v` (deep-frozen): if the calling thread already holds `m` (via `m.lock()` or `m.with_lock(...)`), it updates the guarded value in place without re-locking;
       otherwise it acquires `m`, swaps in `v`, releases `m`, and drops the previous value outside the lock (so standalone `m.set(v)` is memory-safe and data-race-free, equivalent to `m.update(fn(_) { v })`).
       Inside `with_lock` / `update` / `replace_with` the callback keeps its own reference to the value it was given until it returns, so a `set` there (direct, through an alias or in a called function) never frees that value under it.
-    - Locking a mutex the calling thread already holds (`lock` / `with_lock` / `update` / `replace_with` on `m` inside `m.with_lock(...)`, for example) can never succeed and aborts at once with `mutex reentry`;
+    - Locking a mutex the calling thread already holds (`lock` / `with_lock` / `update` / `replace` / `replace_with` on `m` inside `m.with_lock(...)`, for example) can never succeed and aborts at once with `mutex reentry`;
       Wasm32 traps at the inner lock too (a `spawn` body runs there at the `spawn` call, so one that locks a mutex its spawner holds traps as well).
     - `m.unlock(v)` stores `v` (deep-frozen, checked exactly like `m.set(v)`) and releases the lock in one runtime call (`pion_mutex_set_and_unlock`);
       `m.unlock()` only releases it.
@@ -1046,20 +1046,38 @@ bench "bench name" {
     - `m.replace_with(f)` (`Mutex[T]::replace_with[R](self : Mutex[T], f : (T) -> (T, R)) -> R`) locks, calls `f` on the current value, stores the first item of the pair it returns (deep-frozen) and unlocks atomically, and returns the second item.
       The previous value is dropped after the lock is released.
       A callback literal builds no pair on the heap, and no runtime entry is added: it uses `pion_mutex_lock` and `pion_mutex_set_and_unlock`.
-      The new value follows the rules of an `update` result on each return path, and the result `R` those of a `with_lock` result (both below), so `([], v)` is an `E_NOT_SEND` error when `T` is non-`Send`.
+      The new value follows the rules of an `update` result on each return path.
+      For a non-`Send` payload each return path either keeps the guarded parameter `v` and returns a result that holds no part of it (`(v, v.length())`, `(v, [])`), or stores a new value that holds no part of `v`, and then the result may be `v` itself or anything built from it (`([], v)`, `(None, Some(v))`, `([], (v, false))`).
+      `(v, v)`, `(v, v[0])` and `([v[0]], v)` are `E_NOT_SEND` errors, because the calling thread and the mutex would share a part; so is a result closure that captures `v`.
+      A result that is `v` itself or a new value on every return path is uniquely owned by the caller, which can put it into a mutex again with `move`.
       For a non-`Send` payload each return path must end in a pair literal `(new_value, result)`: a pair held in a binding or returned by another function is `E_NOT_SEND`, because its first item cannot be checked for unique ownership.
-    - Arity is checked (`E_ARITY_MISMATCH`): `lock()` takes 0 arguments, `unlock` 0 or 1, `set` / `update` / `replace_with` / `with_lock` exactly 1;
+    - `m.replace(v)` (`Mutex[T]::replace(self : Mutex[T], v : T) -> T`) locks, stores `v` (deep-frozen, checked exactly like `m.set(v)`), unlocks and returns the previous value, which the caller then owns uniquely.
+      It equals `m.replace_with(fn(old) { (v, old) })` and uses the same two runtime calls.
+    - Arity is checked (`E_ARITY_MISMATCH`): `lock()` takes 0 arguments, `unlock` 0 or 1, `set` / `update` / `replace` / `replace_with` / `with_lock` exactly 1;
       `update` takes a `(T) -> T` function and `replace_with` a `(T) -> (T, R)` one (`E_TYPE_MISMATCH` otherwise).
     - Bare `m.lock()` returns the guarded value directly and is allowed only when `T` is `Send` (e.g. `Int`, `String`, immutable `val struct`, `ImmArray[U]`, `ImmBytes`). Calling `m.lock()` when `T` is non-`Send` (`Array`, `Bytes`, `Map`, a `struct` with `mut` fields, or an unconstrained type parameter `T`) is a compile-time `E_NOT_SEND` error so mutable references cannot escape past `unlock()`;
       use `m.with_lock(fn(v) { ... })` or `m.update(fn(v) { ... })` instead (or store a `Send` payload).
     - `with_lock` releases the lock when its callback returns, so its **return value** must not reach the guarded value.
       The check is by type: a non-`Send` result is `E_NOT_SEND` when it is opaque (a closure, `dyn Trait`, type parameter or `Ptr`, which may capture anything), when `T` itself has an opaque part (e.g. `Mutex[T]` for a type parameter `T`), or when one of its non-`Send` parts has a type that also occurs inside `T` (returning `v`, a container field of `v`, a struct wrapping one — and also `v.copy()` / `v.xs.copy()`, which keep the guarded container's type). Return `Send` data (`v.length()`, a `Send` field, or an immutable snapshot such as `v.to_imm()`) instead;
       non-`Send` values that cannot alias `T` (e.g. a captured `Bytes` next to a `Map[Int, (Int, Int)]`) stay legal.
-    - A literal `with_lock`, `update` or `replace_with` callback cannot directly store its guarded parameter or a non-`Send` projection into an outer binding, field or container.
-      Wrapping such a value in a constructor or selecting it in a branch does not allow the store.
-      Captures remain legal, and the callback can store `Send` values in them, including scalars, `String` and `ImmArray` with `Send` elements.
-      P0 checks direct stores in literal callbacks.
-      Indirect escapes through helpers, aliases, or `with_lock` callbacks supplied as function values require the planned region analysis.
+    - Inside a literal `with_lock`, `update` or `replace_with` callback on a non-`Send` payload, the compiler tracks which values may hold which others, and reports `E_NOT_SEND` for a store that crosses the lock in either direction.
+      `Send` values (scalars, `String`, `ImmArray` with `Send` elements) are never tracked and can be stored anywhere.
+      - *Outward*: the guarded value, a part of it, or a value that holds one cannot be stored into a binding, field, container or top-level state from outside the callback.
+        The order of the stores does not matter: `out.push(tmp); tmp.push(v)` is rejected like `tmp.push(v); out.push(tmp)`.
+        Choosing between an outer value and a guarded one (`let x = if c { outer } else { v }`) is legal, and does not make `outer` guarded; storing `x` outside is not.
+      - *Inward*: a non-`Send` value stored into the guarded value must be a part of that same value (`match q.pop() { Some(x) => q.push(x); None => () }`), or satisfy the ownership and thread-transfer checks of `Mutex::new`: freshly constructed, or moved while uniquely owned.
+        The callback runs once, so it can `move` in a local declared before it or a `move` parameter (§3.4).
+        A local of the callback that nothing else holds can be stored without `move`, also inside a new value (`v.cur = Some(n)`);
+        from then on it counts as guarded, so what is stored into it later is checked too.
+        A part of one mutex's value cannot be stored into another's.
+      - *Calls*: a named function or method may receive guarded values.
+        For the other arguments, the call counts as storing one argument into another whenever their types allow it: the receiver has a mutable slot (a container element, a `mut` field, or the variable itself for a `mut` argument) of a non-`Send` type that also occurs in the stored argument's type.
+        A guarded argument whose type can be kept by mutable top-level state the function uses is rejected too, also when that state is in another package, or is reached through a function value given to the call or through `==`.
+        For a trait method of a type parameter this is checked where the generic function is used with a concrete type.
+        A non-`Send` result counts as holding every argument it shares a non-`Send` type with.
+        A function value of unknown origin and a `dyn Trait` method cannot receive guarded values, because they could keep them; a closure written inside the callback can.
+      - *Closures*: a closure that captures a guarded value may be called or passed to a named function, but not stored outside, returned or spawned.
+      A callback of these methods must be a closure literal when the payload is non-`Send` (a type parameter counts as such), since a function value was checked where it was written, without a lock (`E_NOT_SEND`).
     - Bare `lock()` / `unlock()` pairs (on `Send` payloads) are checked by `pionc lint` (`L_MUTEX_LOCK_UNBALANCED`, §5.6) statically within one body: a helper that returns while holding the lock, an `unlock()` / `unlock(v)` when `m` is not held by a bare `lock()` on any reaching path (or is owned by an enclosing `with_lock` / `update` / `replace_with`), or a lock released in another function or inside a closure is reported.
   - `AtomicInt::new(v)`, `a.load()`, `a.store(v)`, `a.fetch_add(d)`
 - Weak references (`Strong[T]` / `Weak[T]`, single-threaded, 0-byte runtime, Native + Wasm32; layout in §4.1.2). They break the RC cycles of parent links and self-referencing callbacks:
@@ -3020,7 +3038,7 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
   - `L_MUTEX_LOCK_UNBALANCED` (no edit): path-sensitive check (through `if` / `match` / loops, without a fixpoint) of bare `m.lock()` / `m.unlock(...)` on a receiver whose checked type is `Mutex[T]`, keyed by its place (`m`, `self.m`, `p.1`;
     aliases are not followed). Within one function, method, test or closure body it reports (1) a `return`, `?` or body end reached while a lock taken there is still held, and a `continue` or loop-body end while a lock taken in that iteration is held (the next iteration locks it again;
     `break` carries the lock out of the loop);
-    (2) `m.lock()` / `m.with_lock(...)` / `m.update(...)` / `m.replace_with(...)` while `m` is already held on that path, including inside a `with_lock` / `update` / `replace_with` callback of the same `m` (self-deadlock: `Mutex` is not reentrant);
+    (2) `m.lock()` / `m.with_lock(...)` / `m.update(...)` / `m.replace(...)` / `m.replace_with(...)` while `m` is already held on that path, including inside a `with_lock` / `update` / `replace_with` callback of the same `m` (self-deadlock: `Mutex` is not reentrant);
     (3) a use of a `let v = m.lock()` binding of a non-`Send` value after `m.unlock(...)` (`m.unlock(v)` itself is fine). Paths ending in `panic` / `abort` / other `Never` calls are not reported;
     the fix-it points at `m.with_lock(...)` / `m.update(...)`.
   - `L_STRING_CONCAT_IN_LOOP` (no edit): `s = s + e`, `s = e + s` or `s += e` on a local whose checked type is `String`, declared outside a loop (`while`, `for`, `for in`, `for` range, `bench_loop`) that runs the assignment, so each iteration copies the whole accumulated string (O(N^2)). Exempt: locals declared inside the loop body;

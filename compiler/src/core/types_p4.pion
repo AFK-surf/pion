@@ -2807,7 +2807,7 @@ fn check_method_call_expr(
   let recv_pre = env.track_verify_alias && alias_borrow_root(obj) != "" &&
     alias_path_unique(env, mut_place_path(obj))
   let oty = check_expr(tc, env, obj, None)
-  let recv_proof = recv_pre || (env.track_verify_alias && alias_borrow_root(obj) == "" && env.last_expr_fresh)
+  let recv_proof = recv_pre || (env.track_verify_alias && alias_borrow_root(obj) == "" && env.last_expr_fresh && !env.last_expr_weak)
   tc.allow_pending_ident_span = saved_allow
   if tc.infer_hit.length() > 0 {
     tc.infer_hit.clear()
@@ -3677,6 +3677,7 @@ fn check_if_expr(
     None => check_stmts_ex(tc, env, then_stmts, None, false)
     Some(_) => check_stmts(tc, env, then_stmts, expected)
   }
+  let then_weak = env.last_expr_weak
   let then_fresh = env.last_expr_fresh || (match then_ty { TNever => true; _ => false })
   env.branch_depth = env.branch_depth - 1
   env_pop(env)
@@ -3712,6 +3713,7 @@ fn check_if_expr(
       uniq_branch_record_and_restore(if_u_bs, if_u_inv, false)
       uniq_branch_commit(if_u_bs, if_u_inv)
       env.last_expr_fresh = then_fresh && else_fresh
+      env.last_expr_weak = then_weak || env.last_expr_weak
       let branch_ok = match then_ty {
         TNever => true
         _ => ty_compat(then_ty, else_ty)
@@ -3779,9 +3781,11 @@ fn check_match_expr(
   }
   let scrut_ty = check_expr(tc, env, scrut, None)
   let scrut_fresh = env.last_expr_fresh
+  let scrut_weak = env.last_expr_weak
   tc.allow_pending_ident_span = saved_allow
   let mut res_ty : Option[Ty] = expected
   let mut all_arms_fresh = true
+  let mut arms_weak = false
   let (m_u_bs, m_u_inv) = uniq_snapshot_active(env)
   let mut i = 0
   while i < arms.length() {
@@ -3791,9 +3795,13 @@ fn check_match_expr(
     tc_check_dup_pattern_bindings(tc, arms[i].pat)
     env_push(env)
     let saved_pbf = env.pat_bind_fresh
+    let saved_pbw = env.pat_bind_weak
     env.pat_bind_fresh = scrut_fresh
+    env.pat_bind_weak = scrut_weak
     bind_pattern(tc, env, arms[i].pat, scrut_ty)
+    region_bind_pattern(tc, env, arms[i].pat, scrut)
     env.pat_bind_fresh = saved_pbf
+    env.pat_bind_weak = saved_pbw
     env.branch_depth = env.branch_depth + 1
     match arms[i].guard_expr {
       Some(ge) => {
@@ -3817,7 +3825,10 @@ fn check_match_expr(
         EIdent(an, _) =>
           if env_binding_depth(env, an) >= env_depth(env) - 1 {
             match env_lookup(env, an) {
-              Some(ab) => ab.is_unique
+              Some(ab) => {
+                if ab.is_weak { arms_weak = true }
+                ab.is_unique
+              }
               None => false
             }
           } else {
@@ -3833,6 +3844,7 @@ fn check_match_expr(
     if !arm_fresh {
       all_arms_fresh = false
     }
+    arms_weak = arms_weak || env.last_expr_weak
     env.branch_depth = env.branch_depth - 1
     env_pop(env)
     uniq_branch_record_and_restore(m_u_bs, m_u_inv, false)
@@ -3897,6 +3909,7 @@ fn check_match_expr(
   uniq_branch_commit(m_u_bs, m_u_inv)
   check_match_exhaustiveness(tc, scrut_ty, arms, sp)
   env.last_expr_fresh = all_arms_fresh
+  env.last_expr_weak = arms_weak
   match res_ty {
     Some(t) => t
     None => TUnit
@@ -3964,7 +3977,7 @@ fn check_closure_expr(
   env.next_scope_callback = false
   let spawn_scope = env.next_spawn_scope
   env.next_spawn_scope = ""
-  let cl_cache_key = if mutex_callback || env.mutex_borrows is Some(_) {
+  let cl_cache_key = if mutex_callback || env.region_st is Some(_) {
     None
   } else {
     closure_build_cache_key(tc, env, sp, params, body, expected)
@@ -4102,35 +4115,48 @@ fn check_closure_expr(
     j = j + 1
   }
   if tys_hold_scope(ptys) { tc.scope_live = true }
-  let saved_mutex_borrows = env.mutex_borrows
-  let saved_borrow_exprs = env.mutex_borrow_exprs
+  let saved_ret = match env.region_st {
+    Some(st) => st.ret
+    None => REG_NONE
+  }
   let saved_store_returns = env.mutex_store_returns
   env.mutex_store_returns = None
   if mutex_callback && params.length() == 1 {
-    let borrow = (params[0].name, env_depth(env) - 1)
-    if saved_borrow_exprs is None { env.mutex_borrow_exprs = Some(Map([])) }
+    region_enter_lock(tc, env, params[0].name, ptys[0])
     if !(mutex_store is MsNone) {
-      let rets = MutexReturns::{ param: borrow.0, depth: borrow.1, store: mutex_store, leaves: Map([]) }
+      let rets = MutexReturns::{ param: params[0].name, depth: env_depth(env) - 1, store: mutex_store, leaves: Map([]), takes: mutex_store is MsReplace }
       match mutex_tail_expr(body) {
         Some(tail) => mutex_mark_store_returns(tail, rets)
         None => ()
       }
       env.mutex_store_returns = Some(rets)
     }
-    env.mutex_borrows = Some(match saved_mutex_borrows {
-      Some(borrows) => { borrows.push(borrow); borrows }
-      None => [borrow]
-    })
-  }
-  let body_ty = check_stmts(tc, env, body, ret_opt)
-  env.mutex_store_returns = saved_store_returns
-  env.mutex_borrow_exprs = saved_borrow_exprs
-  if mutex_callback && params.length() == 1 {
-    match saved_mutex_borrows {
-      Some(borrows) => { let _ = borrows.pop() }
+  } else {
+    match env.region_st {
+      Some(st) => {
+        region_bind_closure_params(tc, env, st, params, ptys)
+        st.ret = REG_NONE
+      }
       None => ()
     }
-    env.mutex_borrows = saved_mutex_borrows
+  }
+  let body_ty = check_stmts(tc, env, body, ret_opt)
+  env.mutex_takes = match env.mutex_store_returns {
+    Some(rets) => rets.takes
+    None => false
+  }
+  env.mutex_store_returns = saved_store_returns
+  match env.region_st {
+    Some(st) => {
+      st.last_ret = REG_NONE
+      if mutex_callback && params.length() == 1 {
+        if mutex_store is MsNone { let _ = reg_edge(st, st.ret, reg_tail(tc, env, st, body)) }
+        region_leave_lock(env, st)
+        st.last_ret = st.ret
+      }
+      st.ret = saved_ret
+    }
+    None => ()
   }
   match ret_opt {
     Some(TNever) =>
@@ -5754,6 +5780,8 @@ fn check_package_with_imports_mapped_plan_qt(
     mg_boundary_decls: Map([]),
     mg_non_send_spans: Map([]),
     mg_boundaries: Map([]),
+    mg_lock_calls: Map([]),
+    mg_fn_vals: Map([]),
     dyn_method_calls: Map([]),
     tparam_trait_calls: Map([]),
     mg_tp_obligs: Map([]),

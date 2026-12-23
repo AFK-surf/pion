@@ -542,6 +542,8 @@ pub struct VarBinding {
   init_span : Span
   init_end_col : Int
   mut is_unique : Bool
+  /// Unique by the rules for threads only, not by those for `mut` arguments of `#verify`.
+  mut is_weak : Bool
   mut is_send_clo : Bool
   mut is_escaped : Bool
   repeat_depth : Int
@@ -620,6 +622,10 @@ pub struct Env {
   mut last_expr_pure_send_clo : Bool
   mut children_all_fresh : Bool
   mut pat_bind_fresh : Bool
+  /// `is_weak` of what the three fields above say (only with `track_verify_alias`).
+  mut last_expr_weak : Bool
+  mut children_weak : Bool
+  mut pat_bind_weak : Bool
   mut branch_depth : Int
   mut uniq_repeat_depth : Int
   mut uniq_last_recv_ty : Ty
@@ -629,10 +635,12 @@ pub struct Env {
   /// The next closure is spawned on the `Scope` of this name ("" when it is not).
   mut next_spawn_scope : String
   mut next_mutex_callback : Bool
-  mut mutex_borrows : Option[Array[(String, Int)]]
-  mut mutex_borrow_exprs : Option[Map[String, Int]]
+  /// Regions of the values in the enclosing callbacks of locks on non-`Send` values.
+  mut region_st : Option[RegionState]
   mut next_mutex_store : MutexStore
   mut mutex_store_returns : Option[MutexReturns]
+  /// The `replace_with` callback just checked hands out the old value itself, or a new one.
+  mut mutex_takes : Bool
 }
 
 ///|
@@ -1087,6 +1095,10 @@ pub struct TypeChecker {
   mg_boundary_decls : Map[Int64, Bool]
   mg_non_send_spans : Map[Int64, Bool]
   mg_boundaries : Map[Int64, Int]
+  /// Calls of named functions (and `==`) that get part of a guarded value.
+  mg_lock_calls : Map[Int64, MgLockCall]
+  /// Expressions in a lock callback, other than closure literals, that may hold a function value.
+  mg_fn_vals : Map[Int64, Bool]
   dyn_method_calls : Map[Int64, String]
   mut tparam_trait_calls : Map[Int64, String]
   mg_tp_obligs : Map[String, Array[String]]
@@ -1236,6 +1248,9 @@ fn env_new(ret_ty : Ty, type_params : Array[String]) -> Env {
     last_expr_pure_send_clo: false,
     children_all_fresh: true,
     pat_bind_fresh: false,
+    last_expr_weak: false,
+    children_weak: false,
+    pat_bind_weak: false,
     branch_depth: 0,
     uniq_repeat_depth: 0,
     uniq_last_recv_ty: TError,
@@ -1243,10 +1258,10 @@ fn env_new(ret_ty : Ty, type_params : Array[String]) -> Env {
     next_scope_callback: false,
     next_spawn_scope: "",
     next_mutex_callback: false,
-    mutex_borrows: None,
-    mutex_borrow_exprs: None,
+    region_st: None,
     next_mutex_store: MsNone,
     mutex_store_returns: None,
+    mutex_takes: false,
   }
 }
 
@@ -1299,6 +1314,9 @@ fn env_new_pooled(
     last_expr_pure_send_clo: false,
     children_all_fresh: true,
     pat_bind_fresh: false,
+    last_expr_weak: false,
+    children_weak: false,
+    pat_bind_weak: false,
     branch_depth: 0,
     uniq_repeat_depth: 0,
     uniq_last_recv_ty: TError,
@@ -1306,10 +1324,10 @@ fn env_new_pooled(
     next_scope_callback: false,
     next_spawn_scope: "",
     next_mutex_callback: false,
-    mutex_borrows: None,
-    mutex_borrow_exprs: None,
+    region_st: None,
     next_mutex_store: MsNone,
     mutex_store_returns: None,
+    mutex_takes: false,
   }
 }
 
@@ -1470,6 +1488,13 @@ fn env_pop(env : Env) -> Unit {
       Some(m) => {
         let n = sc.binds.length()
         if n > m {
+          match env.region_st {
+            Some(st) => {
+              let d = "#" + sc.marks.length().to_string()
+              for i in m..n { st.var_reg.remove(sc.binds[i].name + d) }
+            }
+            None => ()
+          }
           let clear_moved = env.moved.length() > 0
           let mut i = n - 1
           while i >= m {
@@ -1564,6 +1589,7 @@ fn env_define_line(
     init_span: span_empty(),
     init_end_col: -1,
     is_unique: false,
+    is_weak: false,
     is_send_clo: false,
     is_escaped: false,
     repeat_depth: env.uniq_repeat_depth,
@@ -1581,6 +1607,18 @@ fn env_define_line(
 fn env_set_unique(env : Env, name : String, u : Bool) -> Unit {
   match env_lookup(env, name) {
     Some(b) => b.is_unique = u
+    None => ()
+  }
+}
+
+///|
+/// Defines what is known of a binding just made from a fresh value.
+fn env_set_fresh(env : Env, name : String, weak : Bool) -> Unit {
+  match env_lookup(env, name) {
+    Some(b) => {
+      b.is_unique = true
+      b.is_weak = weak
+    }
     None => ()
   }
 }
@@ -1614,6 +1652,7 @@ fn env_define_param(
     init_span: span_empty(),
     init_end_col: -1,
     is_unique: false,
+    is_weak: false,
     is_send_clo: false,
     is_escaped: false,
     repeat_depth: env.uniq_repeat_depth,
@@ -1648,6 +1687,7 @@ fn env_define_param_at(
     init_span: span_empty(),
     init_end_col: -1,
     is_unique: false,
+    is_weak: false,
     is_send_clo: false,
     is_escaped: false,
     repeat_depth: env.uniq_repeat_depth,
@@ -1685,6 +1725,7 @@ fn env_update_closure_param_ty(
           init_span: b.init_span,
           init_end_col: b.init_end_col,
           is_unique: b.is_unique,
+          is_weak: b.is_weak,
           is_send_clo: b.is_send_clo,
           is_escaped: b.is_escaped,
           repeat_depth: b.repeat_depth,
@@ -1741,6 +1782,7 @@ fn env_define_let(
     init_span: init_span,
     init_end_col: init_end_col,
     is_unique: false,
+    is_weak: false,
     is_send_clo: false,
     is_escaped: false,
     repeat_depth: env.uniq_repeat_depth,
@@ -9839,12 +9881,14 @@ fn check_method_call(
         }
         return elem
       }
-      if method_name == "set" || method_name == "unlock" {
+      if method_name == "set" || method_name == "unlock" || method_name == "replace" {
+        // `m.replace(v)` stores `v` and hands out the old value, which nothing else owns then.
+        if method_name == "replace" { let _ = check_mutex_access(tc, elem, sp) }
         if tc.track_mg_tys {
           tc.cur_decl_has_mg_boundary = true
           tc.mg_boundaries.set(
             span_idx_intern_base(tc.span_idx, sp),
-            if method_name == "set" { 2 } else { 3 },
+            if method_name == "unlock" { 3 } else { 2 },
           )
         }
         // `m.unlock(v)` stores `v` and releases the lock in one step, so it is
@@ -9867,7 +9911,7 @@ fn check_method_call(
             )
           }
         }
-        return TUnit
+        return if method_name == "replace" { elem } else { TUnit }
       }
       if method_name == "update" {
         if tc.track_mg_tys && !is_send_ty(tc, elem, []) {
@@ -9931,7 +9975,11 @@ fn check_method_call(
           let fty = check_mutex_callback(tc, env, args[0], elem, want, store=MsReplace)
           match fty {
             TFn(_, TTuple(rs)) if rs.length() == 2 && ty_compat(want, fty) => {
-              check_with_lock_ret(tc, elem, rs[1], expr_span(args[0]), "replace_with")
+              if is_send_ty(tc, elem, []) || !(args[0] is EClosure(_, _, _, _)) {
+                check_with_lock_ret(tc, elem, rs[1], expr_span(args[0]), "replace_with")
+              } else {
+                let _ = check_weak_stays_local(tc, rs[1], expr_span(args[0]), "`Mutex::replace_with` cannot return this value")
+              }
               return rs[1]
             }
             TFn(_, TNever) if ty_compat(want, fty) => ()
@@ -11073,7 +11121,7 @@ fn tc_builtin_method_names(recv_ty : Ty) -> Array[String] {
     TOption(_) => ["is_none", "is_some", "unwrap_or"]
     TResult(_, _) => ["is_err", "is_ok", "unwrap_or"]
     TChannel(_) => ["close", "recv", "recv_timeout", "send", "try_drain", "try_recv", "try_send"]
-    TMutex(_) => ["lock", "replace_with", "set", "unlock", "update", "with_lock"]
+    TMutex(_) => ["lock", "replace", "replace_with", "set", "unlock", "update", "with_lock"]
     TAtomicInt => ["fetch_add", "load", "store"]
     TStrong(_) => ["downgrade", "get"]
     TWeak(_) => ["is_alive", "upgrade"]

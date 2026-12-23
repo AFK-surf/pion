@@ -163,7 +163,7 @@ Immutable, `Send`: `ImmArray::from_array(a)` or `a.to_imm()`.
 `Channel::new(cap)`, `send(v) -> Bool`, `try_send(v) -> Result[Bool, Unit]` (Ok(true) sent, Ok(false) closed, Err(()) full), `recv() -> Option[T]` (None when closed and drained), `try_recv() -> Result[Option[T], Unit]`. `try_drain(dst, max) -> Result[Int, Unit]` moves up to `max` buffered values to `dst` under one lock (empty: `Ok(0)` open, `Err(())` closed). `try_send(move x)` consumes and drops `x` even on `Err(())` or `Ok(false)`.
 
 ### Mutex | lock | §3.3 | Mutex[T]
-`Mutex::new(v)`; `with_lock(fn(v) { ... })` (result must not reach `v`), `update(fn(v) { ... })`, `replace_with(fn(v) { (new_v, r) }) -> R` (swap and return `r`), or `lock()` / `set(v)` / `unlock()` / `unlock(v)` (store + release); a struct with `mut` fields of `Send` or shareable-container type can be guarded.
+`Mutex::new(v)`; `with_lock(fn(v) { ... })` (result must not reach `v`), `update(fn(v) { ... })`, `replace(new_v) -> T` (swap, return the old value), `replace_with(fn(v) { (new_v, r) }) -> R` (swap, return `r`; `r` may be `v`), or `lock()` / `set(v)` / `unlock()` / `unlock(v)` (store + release); a struct with `mut` fields of `Send` or shareable-container type can be guarded.
 
 ### Strong | rc,owner,handle | §3.3 | Strong[T]
 Single-threaded, no IO. `let s = Strong::new(node)`, `get() -> T`, `downgrade() -> Weak[T]`. Last owner drop immediately invalidates weak handles.

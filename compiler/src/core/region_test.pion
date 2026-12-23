@@ -1,0 +1,615 @@
+///|
+// What a callback of a lock on a non-`Send` value may store, where, and what may leave it
+// (`RegionState` in weak.pion). Each program is checked on its own.
+
+/// Turns on the ownership rules of `#verify` in the rest of the program: they are stricter
+/// about what a call returns, and must not decide what a lock accepts.
+let VERIFY_MUT : String = "#verify\nfn vf(mut xs : Array[Int]) -> Unit { xs.push(1) }\n"
+
+///|
+test "lock regions: programs that keep guarded values inside and foreign ones outside" {
+  let allowed = [
+    // join read
+    #|pub fn f(m : Mutex[Array[Int]], a : Array[Int], c : Bool) -> Int {
+    #|  m.with_lock(fn(v) { let x = if c { a } else { v }; x.length() })
+    #|}
+    ,
+    // join no pollute
+    #|pub fn f(m : Mutex[Array[Int]], a : Array[Int], out : Array[Array[Int]], c : Bool) -> Unit {
+    #|  m.with_lock(fn(v) { let x = if c { a } else { v }; let _ = x.length(); out.push(a) })
+    #|}
+    ,
+    // nested copy
+    #|pub fn f(a : Mutex[Array[Array[Int]]], b : Mutex[Array[Array[Int]]]) -> Unit { a.with_lock(fn(x) { b.with_lock(fn(y) { y.push(x[0].copy()) }) }) }
+    ,
+    // map keys
+    #|pub fn f(m : Mutex[Map[String, Array[Int]]], n : Mutex[Array[String]]) -> Array[String] {
+    #|  let mut out : Array[String] = []
+    #|  m.with_lock(fn(v) { out = v.keys(); let ks = v.keys(); ks.push("a"); n.set(move ks) })
+    #|  out
+    #|}
+    ,
+    // take bytes
+    #|pub fn f(m : Mutex[StringBuilder], out : Array[Bytes]) -> Unit { m.with_lock(fn(v) { out.push(v.take_bytes()) }) }
+    ,
+    // sub fresh
+    #|pub fn f(m : Mutex[Array[Array[Int]]]) -> Unit { m.with_lock(fn(v) { let sub : Array[Int] = []; sub.push(3); v.push(sub); sub.push(4) }) }
+    ,
+    // rotate
+    #|pub fn f(m : Mutex[Array[Array[Int]]]) -> Unit { m.with_lock(fn(v) { match v.pop() { Some(x) => v.push(x); None => () } }) }
+    ,
+    // helper send
+    #|fn h(v : Array[Array[Int]], out : Map[Int, Int]) -> Unit { for r in v { out.set(r.length(), 1) } }
+    #|pub fn f(m : Mutex[Array[Array[Int]]], out : Map[Int, Int]) -> Unit { m.with_lock(fn(v) { h(v, out) }) }
+    ,
+    // helper global other
+    #|let LOG : Array[String] = []
+    #|fn note(v : Array[Int]) -> Unit { LOG.push(v.length().to_string()) }
+    #|pub fn f(m : Mutex[Array[Array[Int]]]) -> Unit { m.with_lock(fn(v) { note(v[0]) }) }
+    ,
+    // local fn
+    #|pub fn f(m : Mutex[Array[Int]]) -> Int { m.with_lock(fn(v) { let g = fn(x : Array[Int]) { x.length() }; g(v) }) }
+    ,
+    // hof
+    #|fn each(v : Array[Array[Int]], g : (Array[Int]) -> Unit) -> Unit { for x in v { g(x) } }
+    #|pub fn f(m : Mutex[Array[Array[Int]]], out : Array[Int]) -> Unit { m.with_lock(fn(v) { each(v, fn(x) { out.push(x.length()); x.push(1) }) }) }
+    ,
+    // rw state
+    #|struct Node { mut kids : Array[Int], mut name : String }
+    #|struct St { mut nodes : Array[Node], by : Map[String, Node], mut cur : Option[Node] }
+    #|pub fn f(m : Mutex[St]) -> Unit { m.with_lock(fn(s) { let n = Node::{ kids: [], name: "a" }; s.nodes.push(n); s.by.set("a", n); s.cur = Some(n); n.name = "b"; match s.by.get("a") { Some(k) => { k.kids.push(1); s.nodes[0] = k }; None => () } }) }
+    ,
+    // rp swap
+    #|pub fn f(m : Mutex[Array[Int]]) -> Array[Int] { m.replace_with(fn(q) { if q.is_empty() { (q, []) } else { ([], q) } }) }
+    ,
+    // rp some
+    #|pub fn f(m : Mutex[Array[Int]]) -> Option[Array[Int]] { m.replace_with(fn(q) { ([], Some(q)) }) }
+    ,
+    // rp pair
+    #|pub fn f(m : Mutex[Array[Int]]) -> (Array[Int], Bool) { m.replace_with(fn(q) { ([], (q, false)) }) }
+    ,
+    // rp generic
+    #|pub fn f[T](m : Mutex[Array[T]]) -> Array[T] { m.replace_with(fn(q) { ([], q) }) }
+    ,
+    // rep
+    #|pub fn f(m : Mutex[Array[Int]]) -> Array[Int] { m.replace([]) }
+    ,
+    // rep none
+    #|pub fn f(m : Mutex[Option[Array[Int]]]) -> Option[Array[Int]] { m.replace(None) }
+    ,
+    // new none
+    #|enum E { A, B(Array[Int]) }
+    #|pub fn f() -> Unit { let m : Mutex[Option[Array[Int]]] = Mutex::new(None); m.set(None); m.set(Option::None); let e : Mutex[E] = Mutex::new(A); e.set(E::A); ignore(m.replace_with(fn(v) { (None, v) })) }
+    ,
+    // rp inner ok
+    #|pub fn f(a : Mutex[Array[Array[Int]]], b : Mutex[Array[Int]]) -> Unit { a.with_lock(fn(x) { let old = b.replace([]); x.push(move old) }) }
+    ,
+    // rp reuse
+    #|pub fn f(m : Mutex[Array[Int]]) -> Unit { let old = m.replace_with(fn(q) { ([], q) }); old.push(1); m.set(move old) }
+    ,
+    // send lock
+    #|pub fn f(m : Mutex[Int], a : Array[Int], out : Array[Array[Int]]) -> Unit { m.with_lock(fn(v) { a.push(v); out.push(a) }) }
+    ,
+    // rp reuse if
+    #|pub fn f(m : Mutex[Array[Int]]) -> Unit { let old = m.replace_with(fn(q) { if q.is_empty() { (q, []) } else { ([], q) } }); old.push(1); m.set(move old) }
+    ,
+    // push ret send
+    #|pub fn f(m : Mutex[Array[Array[Int]]]) -> Unit { m.with_lock(fn(v) { let t : Array[Int] = []; t.push(1); let n = v.length(); v.push(t); ignore(n) }) }
+    ,
+    // helper mut send
+    #|fn bump(v : Array[Array[Int]], n : Int) -> Bool { v.push([n]); true }
+    #|pub fn f(m : Mutex[Array[Array[Int]]]) -> Bool { m.with_lock(fn(v) { bump(v, 3) }) }
+    ,
+    // method self
+    #|struct Q { mut items : Array[Array[Int]], mut n : Int }
+    #|fn Q::add(self : Q, x : Int) -> Unit { self.items.push([x]); self.n = self.n + 1 }
+    #|fn Q::first(self : Q) -> Option[Array[Int]] { if self.items.is_empty() { None } else { Some(self.items[0]) } }
+    #|pub fn f(m : Mutex[Q]) -> Int { m.with_lock(fn(q) { q.add(3); match q.first() { Some(a) => { a.push(1); a.length() }; None => 0 } }) }
+    ,
+    // move outer
+    #|pub fn f(m : Mutex[Map[String, Array[Int]]]) -> Unit { let b : Array[Int] = []; b.push(1); m.with_lock(fn(s) { s.set("a", move b) }) }
+    ,
+    // move outer update
+    #|pub fn f(m : Mutex[Array[Array[Int]]]) -> Unit { let b = [1]; m.update(fn(s) { s.push(move b); s }) }
+    ,
+    // move outer nested
+    #|pub fn f(a : Mutex[Array[Int]], m : Mutex[Array[Array[Int]]]) -> Unit { let b = [1]; a.with_lock(fn(x) { m.with_lock(fn(s) { s.push(move b); x.push(1) }) }) }
+    ,
+    // build local
+    #|struct P { mut a : Int }
+    #|struct S { mut t : Option[P], by : Map[String, (P, Int)] }
+    #|pub fn f(m : Mutex[S]) -> Unit { m.with_lock(fn(s) { let n = P::{ a: 1 }; s.t = Some(n); let k = P::{ a: 2 }; s.by.set("k", (k, 1)); n.a = 3 }) }
+    ,
+    // filter
+    #|struct P { mut a : Int }
+    #|pub fn f(m : Mutex[Map[String, Array[P]]]) -> Unit { m.with_lock(fn(s) { match s.get("a") { Some(xs) => { let kept : Array[P] = []; for x in xs { if x.a != 1 { kept.push(x) } }; if kept.length() > 0 { s.set("a", kept) } else { let _ = s.remove("a") } }; None => () } }) }
+    ,
+    // filter send
+    #|pub fn f(m : Mutex[Map[String, Array[(Int, String)]]]) -> Unit { m.with_lock(fn(s) { match s.get("a") { Some(xs) => { let kept : Array[(Int, String)] = []; for x in xs { if x.0 != 1 { kept.push(x) } }; s.set("a", kept) }; None => () } }) }
+    ,
+    // set made
+    #|struct P { mut a : Int }
+    #|fn P::new() -> P { P::{ a: 0 } }
+    #|fn P::with(self : P, n : Int) -> P { P::{ a: n } }
+    #|pub fn f(m : Mutex[P]) -> Unit { m.set(P::new()); m.set(P::new().with(2)); let p = P::new(); m.set(move p) }
+    ,
+    // move parameter
+    #|pub fn f(m : Mutex[Map[String, Array[Int]]], move xs : Array[Int]) -> Unit { m.with_lock(fn(s) { s.set("a", move xs) }) }
+    ,
+    // move parameter generic
+    #|pub struct Q[T] { q : Mutex[Array[T]] }
+    #|pub fn Q::emit[T](self : Q[T], move v : T) -> Unit { self.q.with_lock(fn(q) { q.push(move v) }) }
+    #|pub fn f(q : Q[Array[Int]]) -> Unit { q.emit([1]) }
+    ,
+    // to move parameter
+    #|fn h(m : Mutex[Array[Int]], move x : Array[Int]) -> Unit { m.set(move x) }
+    #|pub fn f(a : Mutex[Array[Array[Int]]], b : Mutex[Array[Int]]) -> Unit { a.with_lock(fn(v) { let t = [v.length()]; h(b, move t); h(b, v[0].copy()) }) }
+    ,
+    // scope inside
+    #|fn note(v : Array[Array[Int]], s : Scope) -> Unit { let n = v.length(); spawn(s, fn() { ignore(n) }) }
+    #|pub fn f(w : World, m : Mutex[Array[Array[Int]]]) -> Unit { m.with_lock(fn(v) { scope(w, fn(s) { note(v, s) }); v.push([1]) }) }
+    ,
+    // get or make
+    #|struct P { mut a : Int }
+    #|struct S { mut t : Option[P] }
+    #|fn P::new() -> P { P::{ a: 0 } }
+    #|pub fn f(m : Mutex[S]) -> Unit { m.with_lock(fn(s) { let t = match s.t { Some(t) => t; None => P::new() }; t.a = 2; s.t = Some(t) }) }
+    ,
+  ]
+  for src in allowed {
+    for head in ["", VERIFY_MUT] {
+      let (ok, json, _) = check_one(head + src)
+      assert(ok, head + src + "\n" + json)
+    }
+  }
+}
+
+///|
+test "lock regions: E_NOT_SEND for values that cross the lock in either direction" {
+  let rejected = [
+    // rev escape
+    #|pub fn f(m : Mutex[Array[Array[Int]]], out : Array[Array[Array[Int]]]) -> Unit {
+    #|  m.with_lock(fn(v) { let tmp : Array[Array[Int]] = []; out.push(tmp); tmp.push(v[0]) })
+    #|}
+    ,
+    // fwd escape
+    #|pub fn f(m : Mutex[Array[Array[Int]]], out : Array[Array[Array[Int]]]) -> Unit {
+    #|  m.with_lock(fn(v) { let tmp : Array[Array[Int]] = []; tmp.push(v[0]); out.push(tmp) })
+    #|}
+    ,
+    // join escape
+    #|pub fn f(m : Mutex[Array[Int]], a : Array[Int], out : Array[Array[Int]], c : Bool) -> Unit {
+    #|  m.with_lock(fn(v) { let x = if c { a } else { v }; out.push(x) })
+    #|}
+    ,
+    // join write escape
+    #|pub fn f(m : Mutex[Array[Array[Int]]], c : Bool, out : Array[Array[Array[Int]]]) -> Unit {
+    #|  m.with_lock(fn(v) { let s : Array[Array[Int]] = []; let t : Array[Array[Int]] = []; let x = if c { t } else { s }; x.push(v[0]); out.push(t) })
+    #|}
+    ,
+    // inward alias
+    #|pub fn f(m : Mutex[Array[Array[Int]]], a : Array[Int]) -> Unit { m.with_lock(fn(v) { v.push(a) }) }
+    ,
+    // inward tls
+    #|#thread_local let BUF : Array[Int] = []
+    #|fn get_tls() -> Array[Int] { BUF }
+    #|pub fn f(m : Mutex[Array[Array[Int]]]) -> Unit { m.with_lock(fn(v) { v.push(get_tls()) }) }
+    ,
+    // inward global
+    #|let G : Array[Int] = []
+    #|fn get_g() -> Array[Int] { G }
+    #|pub fn f(m : Mutex[Array[Array[Int]]]) -> Unit { G.push(1); m.with_lock(fn(v) { v.push(get_g()) }) }
+    ,
+    // nested locks
+    #|pub fn f(a : Mutex[Array[Array[Int]]], b : Mutex[Array[Array[Int]]]) -> Unit { a.with_lock(fn(x) { b.with_lock(fn(y) { y.push(x[0]) }) }) }
+    ,
+    // nested locks out
+    #|pub fn f(a : Mutex[Array[Array[Int]]], b : Mutex[Array[Array[Int]]]) -> Unit { a.with_lock(fn(x) { let t : Array[Array[Int]] = []; b.with_lock(fn(y) { t.push(y[0]) }) ; ignore(x.length() + t.length()) }) }
+    ,
+    // sub alias
+    #|pub fn f(m : Mutex[Array[Array[Array[Int]]]], a : Array[Int]) -> Unit { m.with_lock(fn(v) { let sub : Array[Array[Int]] = []; v.push(sub); sub.push(a) }) }
+    ,
+    // helper sink
+    #|fn h(v : Array[Array[Int]], out : Array[Array[Int]]) -> Unit { for r in v { out.push(r) } }
+    #|pub fn f(m : Mutex[Array[Array[Int]]], out : Array[Array[Int]]) -> Unit { m.with_lock(fn(v) { h(v, out) }) }
+    ,
+    // helper inward
+    #|fn h(v : Array[Array[Int]], a : Array[Int]) -> Unit { v.push(a) }
+    #|pub fn f(m : Mutex[Array[Array[Int]]], a : Array[Int]) -> Unit { m.with_lock(fn(v) { h(v, a) }) }
+    ,
+    // helper ret out
+    #|fn pick(v : Array[Array[Int]]) -> Array[Int] { v[0] }
+    #|pub fn f(m : Mutex[Array[Array[Int]]], out : Array[Array[Int]]) -> Unit { m.with_lock(fn(v) { out.push(pick(v)) }) }
+    ,
+    // helper ret in
+    #|fn pick(v : Array[Array[Array[Int]]]) -> Array[Array[Int]] { v[0] }
+    #|pub fn f(m : Mutex[Array[Array[Array[Int]]]], a : Array[Int]) -> Unit { m.with_lock(fn(v) { let p = pick(v); p.push(a) }) }
+    ,
+    // helper tls
+    #|#thread_local let KEEP : Array[Array[Int]] = []
+    #|fn stash(v : Array[Int]) -> Unit { KEEP.push(v) }
+    #|pub fn f(m : Mutex[Array[Array[Int]]]) -> Unit { m.with_lock(fn(v) { stash(v[0]) }) }
+    ,
+    // helper global deep
+    #|let KEEP : Array[Array[Int]] = []
+    #|fn stash(v : Array[Int]) -> Unit { KEEP.push(v) }
+    #|fn mid(v : Array[Int]) -> Unit { stash(v) }
+    #|pub fn f(m : Mutex[Array[Array[Int]]]) -> Unit { m.with_lock(fn(v) { mid(v[0]) }) }
+    ,
+    // unknown fn
+    #|pub fn f(m : Mutex[Array[Int]], g : (Array[Int]) -> Int) -> Int { m.with_lock(fn(v) { g(v) }) }
+    ,
+    // dyn arg
+    #|trait T { fn go(self : Self, v : Array[Int]) -> Int }
+    #|pub fn f(m : Mutex[Array[Int]], d : dyn T) -> Int { m.with_lock(fn(v) { d.go(v) }) }
+    ,
+    // hof escape
+    #|fn each(v : Array[Array[Int]], g : (Array[Int]) -> Unit) -> Unit { for x in v { g(x) } }
+    #|pub fn f(m : Mutex[Array[Array[Int]]], out : Array[Array[Int]]) -> Unit { m.with_lock(fn(v) { each(v, fn(x) { out.push(x) }) }) }
+    ,
+    // clo out
+    #|pub fn f(m : Mutex[Array[Int]], out : Array[() -> Int]) -> Unit { m.with_lock(fn(v) { let g = fn() { v.length() }; out.push(g) }) }
+    ,
+    // tuple part
+    #|pub fn f(m : Mutex[Array[Array[Int]]], a : Array[Array[Int]]) -> Unit { m.with_lock(fn(v) { let t = (v, a); t.1.push(v[0]) }) }
+    ,
+    // rep alias
+    #|pub fn f(m : Mutex[Array[Int]], a : Array[Int]) -> Array[Int] { m.replace(a) }
+    ,
+    // rp qq
+    #|pub fn f(m : Mutex[Array[Int]]) -> Array[Int] { m.replace_with(fn(q) { (q, q) }) }
+    ,
+    // rp qsome
+    #|pub fn f(m : Mutex[Array[Int]]) -> Option[Array[Int]] { m.replace_with(fn(q) { (q, Some(q)) }) }
+    ,
+    // rp q0
+    #|pub fn f(m : Mutex[Array[Array[Int]]]) -> Array[Int] { m.replace_with(fn(q) { (q, q[0]) }) }
+    ,
+    // rp rest
+    #|pub fn f(m : Mutex[Array[Array[Int]]]) -> Array[Array[Int]] { m.replace_with(fn(q) { let rest = [q[0]]; (move rest, q) }) }
+    ,
+    // rp clo
+    #|pub fn f(m : Mutex[Array[Int]]) -> () -> Int { m.replace_with(fn(v) { ([], fn() { v.length() }) }) }
+    ,
+    // rp outer lock
+    #|pub fn f(a : Mutex[Array[Array[Int]]], b : Mutex[Array[Int]], out : Array[Array[Int]]) -> Unit { a.with_lock(fn(x) { let r = b.replace_with(fn(q) { ignore(q); ([], x[0]) }); out.push(r) }) }
+    ,
+    // n then q
+    #|pub fn f(m : Mutex[Array[Array[Int]]]) -> Array[Array[Int]] { m.replace_with(fn(q) { let n : Array[Int] = []; q.push(n); ([move n], q) }) }
+    ,
+    // retlock escape
+    #|pub fn f(m : Mutex[Array[Array[Int]]], out : Array[Array[Int]]) -> Unit { m.with_lock(fn(v) { let g = fn() { v[0] }; out.push(g()) }) }
+    ,
+    // match bind
+    #|pub fn f(m : Mutex[Map[String, Array[Int]]], out : Array[Array[Int]]) -> Unit { m.with_lock(fn(v) { match v.get("a") { Some(x) => out.push(x); None => () } }) }
+    ,
+    // if is bind
+    #|pub fn f(m : Mutex[Map[String, Array[Int]]], out : Array[Array[Int]]) -> Unit { m.with_lock(fn(v) { if v.get("a") is Some(x) { out.push(x) } }) }
+    ,
+    // for bind
+    #|pub fn f(m : Mutex[Array[Array[Int]]], out : Array[Array[Int]]) -> Unit { m.with_lock(fn(v) { for x in v { out.push(x) } }) }
+    ,
+    // mut slot
+    #|pub fn f(m : Mutex[Array[Array[Int]]], out : Array[Array[Int]]) -> Unit { m.with_lock(fn(v) { let mut x : Array[Int] = []; x = v[0]; out.push(x) }) }
+    ,
+    // mut arg
+    #|fn h(mut d : Array[Int], v : Array[Int]) -> Unit { d = v }
+    #|pub fn f(m : Mutex[Array[Int]]) -> Int { let mut o : Array[Int] = []; m.with_lock(fn(v) { h(mut o, v) }); o.length() }
+    ,
+    // update inward
+    #|pub fn f(m : Mutex[Array[Array[Int]]], a : Array[Int]) -> Unit { m.update(fn(v) { v.push(a); v }) }
+    ,
+    // rp reuse dup
+    #|pub fn f(m : Mutex[Array[Int]]) -> Unit { let (a, b) = m.replace_with(fn(q) { ([], (q, q)) }); m.set(move a); b.push(1) }
+    ,
+    // rp send elem stale
+    #|pub fn f(m : Mutex[Array[Int]], n : Mutex[Int], a : Array[Int]) -> Unit { ignore(m.replace_with(fn(q) { ([], q) })); let b = n.replace_with(fn(q) { (1, a) }); m.set(move b); a.push(1) }
+    ,
+    // method self sink
+    #|struct Q { mut items : Array[Array[Int]] }
+    #|fn Q::drain_to(self : Q, out : Array[Array[Int]]) -> Unit { for x in self.items { out.push(x) } }
+    #|pub fn f(m : Mutex[Q], out : Array[Array[Int]]) -> Unit { m.with_lock(fn(q) { q.drain_to(out) }) }
+    ,
+    // move outer aliased
+    #|pub fn f(m : Mutex[Array[Array[Int]]], out : Array[Array[Int]]) -> Unit { let b = [1]; out.push(b); m.with_lock(fn(s) { s.push(move b) }) }
+    ,
+    // build aliased
+    #|struct P { mut a : Int }
+    #|pub fn f(m : Mutex[Array[Option[P]]], out : Array[P]) -> Unit { m.with_lock(fn(s) { let n = P::{ a: 1 }; out.push(n); s.push(Some(n)) }) }
+    ,
+    // build then out
+    #|struct P { mut a : Int }
+    #|pub fn f(m : Mutex[Array[Option[P]]], out : Array[P]) -> Unit { m.with_lock(fn(s) { let n = P::{ a: 1 }; s.push(Some(n)); out.push(n) }) }
+    ,
+    // move parameter guarded
+    #|fn h(m : Mutex[Array[Int]], move x : Array[Int]) -> Unit { m.set(move x) }
+    #|pub fn f(a : Mutex[Array[Array[Int]]], b : Mutex[Array[Int]]) -> Unit { a.with_lock(fn(v) { let t = v[0]; h(b, move t) }) }
+    ,
+    // move parameter stored
+    #|fn h(m : Mutex[Array[Int]], move x : Array[Int]) -> Unit { m.set(move x) }
+    #|pub fn f(a : Mutex[Array[Array[Int]]], b : Mutex[Array[Int]]) -> Unit { a.with_lock(fn(v) { let t = [1]; v.push(t); h(b, move t) }) }
+    ,
+    // move parameter kept
+    #|pub fn f(m : Mutex[Array[Array[Int]]], move xs : Array[Int], out : Array[Array[Int]]) -> Unit { out.push(xs); m.with_lock(fn(s) { s.push(move xs) }) }
+    ,
+    // named inward tls
+    #|#thread_local let BUF : Array[Int] = []
+    #|fn get_tls() -> Array[Int] { BUF }
+    #|fn h(v : Array[Array[Int]], a~ : Array[Int]) -> Unit { v.push(a) }
+    #|pub fn f(m : Mutex[Array[Array[Int]]]) -> Unit { m.with_lock(fn(v) { h(v, a=get_tls()) }) }
+    ,
+    // move in loop
+    #|pub fn f(m : Mutex[Array[() -> Array[Int]]]) -> Unit { let b = [1]; m.with_lock(fn(s) { s.push(fn() { move b }) }) }
+    ,
+    // move param
+    #|pub fn f(m : Mutex[Array[Array[Int]]], b : Array[Int]) -> Unit { m.with_lock(fn(s) { s.push(move b) }) }
+    ,
+  ]
+  for src in rejected {
+    let (ok, json, ds) = check_one(src)
+    assert(!ok, src)
+    assert(!check_one(VERIFY_MUT + src).0, VERIFY_MUT + src)
+    for d in ds { assert(d.code == "E_NOT_SEND" && d.fixit.length() > 0, src + "\n" + json) }
+  }
+}
+
+///|
+test "lock regions: the order of two stores does not matter, and one report is enough" {
+  let head = "pub fn f(m : Mutex[Array[Array[Int]]], out : Array[Array[Array[Int]]]) -> Unit {\n  m.with_lock(fn(v) {\n    let tmp : Array[Array[Int]] = []\n"
+  for case in [("    out.push(tmp)\n    tmp.push(v[0])\n", 5), ("    tmp.push(v[0])\n    out.push(tmp)\n", 5)] {
+    let (body, line) = case
+    let (_, json, ds) = check_one(head + body + "  })\n}")
+    assert(ds.length() == 1 && ds[0].code == "E_NOT_SEND" && ds[0].line == line, json)
+  }
+}
+
+///|
+test "lock regions: a value moved into the guarded one is gone, and moves once" {
+  for body in [
+    "m.with_lock(fn(s) { s.push(move b) }); b.push(2)",
+    "for i in 0..<2 { m.with_lock(fn(s) { s.push(move b) }) }",
+    "m.with_lock(fn(s) { for i in 0..<2 { s.push(move b) } })",
+    "m.with_lock(fn(s) { s.push(move b); b.push(2) })",
+  ] {
+    let (ok, json, _) = check_one("pub fn f(m : Mutex[Array[Array[Int]]]) -> Unit { let b = [1]; " + body + " }")
+    assert(!ok, body + "\n" + json)
+  }
+}
+
+///|
+test "lock regions: what a call returns still proves nothing to a `mut` argument of #verify" {
+  let head =
+    #|#verify
+    #|fn two(mut a : Array[Int], b : Array[Int]) -> Unit { a.push(b.length()) }
+    #|fn make() -> Array[Int] { [1] }
+    #|struct H { mut a : Array[Int] }
+    #|
+  for case in [
+    ("let mut xs = [1]; two(mut xs, make())", true),
+    ("let mut xs = [1]; for i in 0..<2 { xs.push(i) }; two(mut xs, make())", true),
+    ("let mut xs = make(); two(mut xs, make())", false),
+    ("let mut xs = [1]; xs = make(); two(mut xs, make())", false),
+    ("let mut xs = if c { [2] } else { make() }; two(mut xs, make())", false),
+    ("let mut xs = match c { true => make(); false => [2] }; two(mut xs, make())", false),
+    ("let (n, b) = (1, make()); let mut xs = move b; two(mut xs, make())", false),
+    ("let ys = make(); let mut xs = move ys; two(mut xs, make())", false),
+    ("let mut h = H::{ a: [1] }; h.a = make(); two(mut h.a, make())", false),
+    ("let mut h = H::{ a: { let t = make(); t } }; two(mut h.a, make())", false),
+    ("let hs = [[1]]; hs.push(make()); let mut h = move hs; two(mut h[0], make())", false),
+    ("let mut xs = [1]; for i in 0..<2 { two(mut xs, make()) }", false),
+  ] {
+    let (body, want) = case
+    let (ok, json, _) = check_one(head + "pub fn f(c : Bool) -> Unit { " + body + " }")
+    assert(ok == want, body + "\n" + json)
+  }
+}
+
+///|
+/// Top-level state that keeps an `Array[Int]`, and the ways code can reach it.
+let KEEP_HEAD : String =
+  #|let KEEP : Array[Array[Int]] = []
+  #|let NAMES : Array[String] = []
+  #|fn stash(v : Array[Int]) -> Unit { KEEP.push(v) }
+  #|fn noop(v : Array[Int]) -> Unit { ignore(v.length()) }
+  #|fn app(v : Array[Int], g : (Array[Int]) -> Unit) -> Unit { g(v) }
+  #|fn named(v : Array[Int], g~ : (Array[Int]) -> Unit) -> Unit { g(v) }
+  #|fn opt(v : Array[Int], h : Option[(Array[Int]) -> Unit]) -> Unit { match h { Some(g) => g(v); None => () } }
+  #|fn dflt(v : Array[Int], a~ : Int = 1, b~ : Int = KEEP.length()) -> Unit { ignore(v.length() + a + b) }
+  #|fn pick() -> (Array[Int]) -> Unit { stash }
+  #|fn made() -> (Array[Int]) -> Unit { fn(x : Array[Int]) { stash(x) } }
+  #|struct Bad { mut n : Int }
+  #|struct Good { mut n : Int }
+  #|let BADS : Array[Bad] = []
+  #|impl Eq for Bad { fn equal(self : Self, o : Self) -> Bool { BADS.push(self); self.n == o.n } }
+  #|trait Put { fn put(v : Array[Int]) -> Unit }
+  #|impl Put for Bad { fn put(v : Array[Int]) -> Unit { KEEP.push(v) } }
+  #|impl Put for Good { fn put(v : Array[Int]) -> Unit { NAMES.push(v.length().to_string()) } }
+  #|trait Keep { fn keep(self : Self) -> Unit }
+  #|impl Keep for Bad { fn keep(self : Self) -> Unit { BADS.push(self) } }
+  #|impl Keep for Good { fn keep(self : Self) -> Unit { NAMES.push(self.n.to_string()) } }
+  #|fn same[T : Eq](a : T, b : T) -> Bool { a == b }
+  #|fn put_in[S : Put](m : Mutex[Array[Array[Int]]], s : S) -> Unit { ignore(s); m.with_lock(fn(v) { S::put(v[0]) }) }
+  #|fn put_fwd[S : Put](m : Mutex[Array[Array[Int]]], s : S) -> Unit { put_in(m, s) }
+  #|fn keep_in[T : Keep](m : Mutex[T]) -> Unit { m.with_lock(fn(v) { v.keep() }) }
+  #|fn keep_all[T : Keep](m : Mutex[Array[T]]) -> Unit { m.with_lock(fn(v) { for x in v { x.keep() } }) }
+  #|fn keep_new[T : Keep](m : Mutex[T], v : T) -> Unit { v.keep(); m.with_lock(fn(w) { ignore(w) }) }
+  #|
+
+///|
+test "lock regions: a guarded value does not reach top-level state through function values, `==` or trait methods" {
+  let sig = "pub fn f(m : Mutex[Array[Array[Int]]], c : Bool) -> Unit { "
+  let cases : Array[(String, Bool)] = []
+  for case in [
+    ("app(v[0], stash)", false),
+    ("named(v[0], g=stash)", false),
+    ("app(v[0], { stash })", false),
+    ("app(v[0], if c { noop } else { stash })", false),
+    ("app(v[0], match c { true => stash; false => noop })", false),
+    ("opt(v[0], Some(stash))", false),
+    ("app(v[0], pick())", false),
+    ("app(v[0], made())", false),
+    ("let g = stash; app(v[0], g)", false),
+    ("let mut g = noop; g = stash; app(v[0], g)", false),
+    ("let (g, n) = (stash, 1); ignore(n); app(v[0], g)", false),
+    ("let hs = [noop]; hs.push(stash); app(v[0], hs[1])", false),
+    ("for g in [stash] { app(v[0], g) }", false),
+    ("let mut done = false; for g = stash; !done; done = true { app(v[0], g) }", false),
+    ("match Some(stash) { Some(g) => app(v[0], g); None => () }", false),
+    ("if Some(stash) is Some(g) { app(v[0], g) }", false),
+    ("app(v[0], noop)", true),
+    ("named(v[0], g=noop)", true),
+    ("let g = noop; app(v[0], g)", true),
+    // A local named like the function that stores.
+    ("let stash = fn(x : Array[Int]) { ignore(x.length()) }; app(v[0], stash)", true),
+    // Both arguments are given, so the default that uses `KEEP` does not run.
+    ("dflt(v[0], b=2, a=3)", true),
+    ("ignore(v[0] == v[1] && v[0].contains(1))", true),
+  ] {
+    let (body, want) = case
+    cases.push((sig + "m.with_lock(fn(v) { " + body + " }) }", want))
+  }
+  let on_bads = "pub fn f(m : Mutex[Array[Bad]]) -> Bool { m.with_lock(fn(v) { "
+  cases.push((on_bads + "v[0] == v[1] }) }", false))
+  cases.push((on_bads + "same(v[0], v[1]) }) }", false))
+  cases.push((on_bads + "v.contains(v[0]) }) }", false))
+  cases.push((sig + "put_in(m, Bad::{ n: 1 }) }", false))
+  cases.push((sig + "put_fwd(m, Bad::{ n: 1 }) }", false))
+  cases.push((sig + "put_fwd(m, Good::{ n: 1 }) }", true))
+  cases.push(("pub fn f(m : Mutex[Bad]) -> Unit { keep_in(m) }", false))
+  cases.push(("pub fn f(m : Mutex[Good]) -> Unit { keep_in(m) }", true))
+  cases.push(("pub fn f(m : Mutex[Array[Bad]]) -> Unit { keep_all(m) }", false))
+  // The method runs outside the lock.
+  cases.push(("pub fn f(m : Mutex[Bad]) -> Unit { keep_new(m, Bad::{ n: 1 }) }", true))
+  for case in cases {
+    let (src, want) = case
+    let (ok, json, ds) = check_one(KEEP_HEAD + src)
+    assert(ok == want, src + "\n" + json)
+    for d in ds { assert(d.code == "E_NOT_SEND", src + "\n" + json) }
+    assert(want || json.contains("guarded by a `Mutex`"), src + "\n" + json)
+  }
+}
+
+///|
+test "lock regions: constant initializers check generic calls and preserve local function bindings" {
+  let head = "let INIT : Int = { let m : Mutex[Array[Array[Int]]] = Mutex::new([[1]]); "
+  for case in [
+    ("let INIT : Int = { let m : Mutex[Bad] = Mutex::new(Bad::{ n: 1 }); keep_in(m); 1 }", false),
+    (head + "m.with_lock(fn(v) { let g = stash; app(v[0], g); 1 }) }", false),
+    (head + "m.with_lock(fn(v) { let stash = fn(x : Array[Int]) { ignore(x.length()) }; app(v[0], stash); 1 }) }", true),
+  ] {
+    let (src, want) = case
+    let (ok, json, ds) = check_one(KEEP_HEAD + src)
+    assert(ok == want, src + "\n" + json)
+    for d in ds { assert(d.code == "E_NOT_SEND", src + "\n" + json) }
+    assert(want || json.contains("guarded by a `Mutex`"), src + "\n" + json)
+  }
+}
+
+///|
+test "lock regions: other packages' private state, from source, from a stub and through a third package" {
+  let dep =
+    #|let KEEP : Array[Array[Int]] = []
+    #|pub fn stash(v : Array[Int]) -> Unit { KEEP.push(v) }
+    #|pub trait Keep { fn keep(self : Self) -> Unit }
+    #|pub fn keep_in[T : Keep](m : Mutex[T]) -> Unit { m.with_lock(fn(v) { v.keep() }) }
+  let mid =
+    #|import "dep"
+    #|pub fn relay(v : Array[Int]) -> Unit { dep::stash(v) }
+    #|pub fn relay_in[T : dep::Keep](m : Mutex[T]) -> Unit { dep::keep_in(m) }
+  // Smaller generic packages have no stub.
+  let pad = "\npub fn p1() -> Int { 1 }\npub fn p2() -> Int { 2 }\npub fn p3() -> Int { 3 }\npub fn p4() -> Int { 4 }\n"
+  let head =
+    #|import "dep"
+    #|import "mid"
+    #|struct Node { mut n : Int }
+    #|let NODES : Array[Node] = []
+    #|impl dep::Keep for Node { fn keep(self : Self) -> Unit { NODES.push(self) } }
+    #|
+  for stub in [false, true] {
+    let load = fn(name : String, src : String, imps : Array[ImportedPkg]) -> ImportedPkg {
+      let cr = check_source_files_with_imports(name, ["lib.pion"], [src + pad], imps, true)
+      assert(cr.diagnostics.length() == 0, name + check_result_to_json(cr.diagnostics))
+      if !stub { return ImportedPkg::{ name, tc: cr.tc } }
+      let text = emit_pion_stub_ex_tc(cr.pkg, cr.tc, "", "")
+      assert(text.contains("// @pion-mut-global hold:Array[i]\n"), text)
+      let sr = check_source_files_with_imports(name, [name + ".pionstub"], [text], imps, true)
+      assert(sr.diagnostics.length() == 0, name + check_result_to_json(sr.diagnostics))
+      ImportedPkg::{ name, tc: sr.tc }
+    }
+    let d = load("dep", dep, [])
+    let imps = [d, load("mid", mid, [d])]
+    for case in [
+      ("Array[Array[Int]]", "m.with_lock(fn(v) { dep::stash(v[0]) })", false),
+      ("Array[Array[Int]]", "m.with_lock(fn(v) { mid::relay(v[0]) })", false),
+      ("Array[Array[Int]]", "m.with_lock(fn(v) { mid::relay([v[0].length()]) })", true),
+      ("Node", "dep::keep_in(m)", false),
+      ("Node", "mid::relay_in(m)", false),
+    ] {
+      let (t, body, want) = case
+      let src = head + "pub fn f(m : Mutex[" + t + "]) -> Unit { " + body + " }"
+      let cr = check_source_files_with_imports("app", ["main.pion"], [src], imps, true)
+      assert((cr.diagnostics.length() == 0) == want, body + "\n" + check_result_to_json(cr.diagnostics))
+      for x in cr.diagnostics { assert(x.code == "E_NOT_SEND", check_result_to_json(cr.diagnostics)) }
+    }
+  }
+}
+
+///|
+test "lock regions: a file that locks, or uses a generic function that does, is checked again with the others" {
+  let a0 = "let KEEP : Array[Array[Int]] = []\npub fn note(v : Array[Int]) -> Unit { ignore(v.length()) }\n"
+  let a1 = "let KEEP : Array[Array[Int]] = []\npub fn note(v : Array[Int]) -> Unit { KEEP.push(v) }\n"
+  let b = "pub fn f(m : Mutex[Array[Array[Int]]]) -> Unit { m.with_lock(fn(v) { note(v[0]) }) }\n"
+  let full = check_source_files_full("p", ["a.pion", "b.pion"], [a0, b])
+  assert(full.diagnostics.length() == 0, check_result_to_json(full.diagnostics))
+  let rows = collect_pkg_mg_peff_per_file(full.pkg, full.tc, [])
+  assert(rows[1].contains("#mg B"), join_strs(rows[1], "|"))
+  assert(peff_needs_mg_tcset(rows), join_strs(rows[0], "|"))
+  assert(!check_source_files_full("p", ["a.pion", "b.pion"], [a1, b]).diagnostics.is_empty(), "missed store")
+  // The lock is in another package, and the method that stores in another file.
+  let dep = check_source_files_with_imports("dep", ["lib.pion"], [
+    "pub trait Keep { fn keep(self : Self) -> Unit }\npub fn keep_in[T : Keep](m : Mutex[T]) -> Unit { m.with_lock(fn(v) { v.keep() }) }",
+  ], [], true)
+  let gen = check_source_files_with_imports("p", ["a.pion", "b.pion"], [
+    "import \"dep\"\npub struct Node { mut n : Int }\nimpl dep::Keep for Node { fn keep(self : Self) -> Unit { ignore(self.n) } }\n",
+    "import \"dep\"\npub fn f(m : Mutex[Node]) -> Unit { dep::keep_in(m) }\n",
+  ], [ImportedPkg::{ name: "dep", tc: dep.tc }], true)
+  assert(gen.diagnostics.length() == 0, check_result_to_json(gen.diagnostics))
+  assert(collect_pkg_mg_peff_per_file(gen.pkg, gen.tc, [])[1].contains("#mg B"), "caller")
+}
+
+///|
+test "lock regions: a function value is no callback for a non-Send payload, and an inner lock's result is its own" {
+  let two = "pub fn f(a : Mutex[Array[Array[Int]]], b : Mutex[Array[Int]], n : Mutex[Int], out : Array[Array[Int]]) -> Unit { a.with_lock(fn(x) { let g = fn(k : Int) { x[k] }; "
+  for case in [
+    ("pub fn f(m : Mutex[Array[Int]], g : (Array[Int]) -> Int) -> Int { m.with_lock(g) }", false),
+    ("fn g(v : Array[Int]) -> Int { v.length() }\npub fn f(m : Mutex[Array[Int]]) -> Int { m.with_lock(g) }", false),
+    ("pub fn f[T](m : Mutex[T], g : (T) -> Int) -> Int { m.with_lock(g) }", false),
+    ("pub fn f(m : Mutex[Int], g : (Int) -> Int) -> Int { m.with_lock(g) }", true),
+    (two + "out.push(n.with_lock(g)) }) }", false),
+    (two + "ignore(b.replace_with(fn(z) { ([], [z.length()]) }).length()); out.push(n.with_lock(g)) }) }", false),
+    (two + "ignore(b.replace_with(fn(z) { ([], [z.length()]) }).length()); x.push(n.with_lock(g)) }) }", true),
+  ] {
+    let (src, want) = case
+    let (ok, json, ds) = check_one(src)
+    assert(ok == want, src + "\n" + json)
+    for d in ds { assert(d.code == "E_NOT_SEND" && d.fixit.length() > 0, src + "\n" + json) }
+  }
+}
+
+///|
+test "mutex: what `replace` and `replace_with` take out may alias inside, so #verify rejects two parts of it" {
+  let head =
+    #|#verify
+    #|fn step(mut a : Array[Int], b : Array[Int]) -> Unit { a.push(b.length()) }
+    #|struct S { mut x : Array[Int], mut y : Array[Int] }
+    #|fn aliased() -> S { let q = [1]; S::{ x: q, y: q } }
+    #|fn one(mut s : S) -> Unit { s.x = [] }
+    #|
+  let body = "pub fn f() -> Unit { let m : Mutex[S] = Mutex::new(aliased()); let mut s = "
+  for take in ["m.replace(S::{ x: [], y: [] })", "m.replace_with(fn(o) { (S::{ x: [], y: [] }, o) })"] {
+    let (ok, json, _) = check_one(head + body + take + "; step(mut s.x, s.y) }")
+    assert(!ok, take + "\n" + json)
+    let (ok1, json1, _) = check_one(head + body + take + "; one(mut s) }")
+    assert(ok1, take + "\n" + json1)
+  }
+}

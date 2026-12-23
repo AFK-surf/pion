@@ -264,12 +264,20 @@ A thread boundary such as `spawn` or `#any_thread` cannot share mutable `!Send` 
 
 `spawn`: the closure captures a mutable or `!Send` local, or reaches a mutable `!Send` top-level `let` through the fns it calls (plain wrappers and local bodied `extern "C" fn`s included). Share through `Mutex::new(...)` / `AtomicInt::new(...)`; `move` transfers an owned value but does not make shared state safe.
 
-Mutex: a bare `m.lock()` on a `Mutex[T]` whose `T` is `!Send` (a mutable reference would escape past `unlock()`), or a `with_lock` / `replace_with` callback whose result is a `!Send` value that could alias the guarded payload. Access the payload through `m.with_lock(fn(v) { ... })` / `m.update(fn(v) { ... })`.
+Mutex: a bare `m.lock()` on a `Mutex[T]` whose `T` is `!Send` (a mutable reference would escape past `unlock()`), or a callback of `with_lock` / `update` / `replace_with` that lets a `!Send` part of the guarded payload out, or puts a `!Send` value in that something outside still holds. Access the payload through `m.with_lock(fn(v) { ... })` / `m.update(fn(v) { ... })`.
 
 - For a computed `spawn` target, pass a named function or a closure whose captures the compiler can check.
 - For `Mutex::new`, `set` or `unlock(v)`, construct the payload at the call site or use `move` on a uniquely owned local.
   Create an independent payload when the original thread still needs a mutable copy.
-- For direct stores out of a lock callback, store a `Send` field, scalar or immutable snapshot with `Send` elements.
+- For stores out of a lock callback, directly, through a local that is stored outside, or through a function that receives both, store a `Send` field, scalar or immutable snapshot with `Send` elements.
+- To work on the whole payload off the lock, take it out: `let old = m.replace([])`, or `m.replace_with(fn(v) { ([], v) })` when the decision needs the payload.
+- For stores into the guarded value, build the new element inside the callback, or `move` a uniquely owned local made before it (`m.with_lock(fn(v) { v.set(k, move xs) })`: the callback runs once). A plain function parameter is never known to be uniquely owned, since the caller may keep it: declare it `move xs : T`, which every caller then has to satisfy, or store `xs.copy()` when its elements are `Send` and immutable, or a new value built from its `Send` parts. An element of another mutex's payload must be taken out of that mutex first, or copied by building a new value from its `Send` parts.
+- For a value that stays shared outside, such as a file handle with `mut` fields kept both by its owner and inside the guarded value, keep one owner: guard the handle itself and let everyone go through the mutex, or open a second one for the guarded side.
+- For a generic function that stores its type parameter (`fn emit[T](self : Queue[T], v : T) { self.q.with_lock(fn(q) { q.push(v) }) }`), declare `move v : T` and store `move v`, or do the store in a function where `T` is a concrete `Send` type: a type parameter by itself proves neither `Send` nor sole ownership, as for `Channel::send`. Taking values out can stay generic (`self.q.replace([])`).
+- For `helper(v, other)` where `other` could end up inside `v` (or `v` inside `other`) by type, pass only the `Send` data the helper needs, or let it return a `Send` result and store that yourself.
+- For a function parameter `f` called with the guarded value (`m.with_lock(fn(v) { f(v) })`), or passed as the callback itself (`m.with_lock(f)`), call a named function in a closure literal (`m.with_lock(fn(v) { helper(v) })`), or use a trait-bounded type parameter instead of a function value or `dyn Trait`. `m.with_lock(f)` stays legal when the payload is `Send`.
+- For a trait method or `==` that keeps its argument in a mutable top-level `let`, reported where a generic function that locks is used with that type, keep a `Send` snapshot there instead.
+- For a function that keeps its argument in a mutable top-level `let`, keep a `Send` snapshot there instead.
 - For a generic channel sender or mutex writer, perform the transfer where the payload type is known to be `Send` or use a payload that is independently proven to be uniquely owned.
 - For a value derived from a mutable `#thread_local` binding, compute `Send` data before the transfer or read the binding on the receiving thread.
 
@@ -1393,7 +1401,7 @@ pub fn run(log : Array[Int], n : Int) -> Int {
 
 A bare `m.lock()` is not matched by `m.unlock()` / `m.unlock(v)` on every path, is re-locked while held, or is unlocked without holding `m`.
 
-Bare `m.lock()` is allowed on `Mutex[T]` when `T` is `Send` (non-`Send` payloads are rejected at typecheck with `E_NOT_SEND`). This lint triggers when a `return`, `?`, `continue` or the end of the body is reached while the lock is held, when `m` is locked again while already held on that path (including through `m.with_lock(...)` / `m.update(...)` / `m.replace_with(...)` or inside their callback — `Mutex` is not reentrant, so this deadlocks), or when `m.unlock()` / `m.unlock(v)` is called without holding `m` via a bare `m.lock()` (including inside `m.with_lock(...)` / `m.update(...)` / `m.replace_with(...)`). Prefer `m.with_lock(fn(v) { ... })` or `m.update(fn(v) { ... })`, which release the lock on every path.
+Bare `m.lock()` is allowed on `Mutex[T]` when `T` is `Send` (non-`Send` payloads are rejected at typecheck with `E_NOT_SEND`). This lint triggers when a `return`, `?`, `continue` or the end of the body is reached while the lock is held, when `m` is locked again while already held on that path (including through `m.with_lock(...)` / `m.update(...)` / `m.replace(...)` / `m.replace_with(...)` or inside their callback — `Mutex` is not reentrant, so this deadlocks), or when `m.unlock()` / `m.unlock(v)` is called without holding `m` via a bare `m.lock()` (including inside `m.with_lock(...)` / `m.update(...)` / `m.replace_with(...)`). Prefer `m.with_lock(fn(v) { ... })` or `m.update(fn(v) { ... })`, which release the lock on every path.
 
 ```pion before
 pub fn peek_nonzero(m : Mutex[Int]) -> Int {

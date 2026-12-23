@@ -149,10 +149,7 @@ fn main(world : World) -> Unit {
   // 3. Bug #5: Map[String, DomNode] cyclic freeze via Mutex
   let mmx : Mutex[Map[String, DomNode]] = Mutex::new(Map::new())
   mmx.with_lock(fn(mv : Map[String, DomNode]) -> Unit {
-    let m1 = DomNode::{ id: 11, parent: None, children: [] }
-    let m2 = DomNode::{ id: 22, parent: Some(m1), children: [] }
-    m1.children.push(m2)
-    mv.set("root", m1)
+    mv.set("root", make_cycle())
     let got_root = mv.get("root")
     debug_assert(got_root.is_some(), "bug5 map freeze")
   })
