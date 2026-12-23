@@ -51,7 +51,7 @@ set +e
 rc=$?
 set -e
 [ "$rc" -ne 0 ] || fail "--release --dev must exit non-zero"
-python3 - "$TMP_DIR/mutex.json" <<'PY'
+python3 -S - "$TMP_DIR/mutex.json" <<'PY'
 import json, sys
 d = json.load(open(sys.argv[1]))
 assert d.get("ok") is False, d
@@ -93,7 +93,7 @@ set -e
 [ "$rc" -ne 0 ] || fail "bare default test must fail on debug_assert(false)"
 
 PION_CACHE_DIR="$CAS_BARE" "$PIONC" test --release --filter dbg_only --json "$TMP_DIR/bare_test.pion" > "$TMP_DIR/bare_rel.json"
-python3 - "$TMP_DIR/bare_rel.json" <<'PY'
+python3 -S - "$TMP_DIR/bare_rel.json" <<'PY'
 import json, sys
 d = json.load(open(sys.argv[1]))
 assert d["ok"] is True and d["passed"] == 1 and d["failed"] == 0, d
@@ -114,7 +114,7 @@ set -e
 [ "$rc" -ne 0 ] || fail "bare --release must still fail on explicit panic"
 
 PION_CACHE_DIR="$CAS_BARE" "$PIONC" test --release --filter always_ok --json "$TMP_DIR/bare_test.pion" > "$TMP_DIR/bare_rel_ok.json"
-python3 - "$TMP_DIR/bare_rel_ok.json" <<'PY'
+python3 -S - "$TMP_DIR/bare_rel_ok.json" <<'PY'
 import json, sys
 d = json.load(open(sys.argv[1]))
 assert d["ok"] is True and d["passed"] == 1, d
@@ -128,7 +128,7 @@ if command -v node >/dev/null 2>&1; then
   [ "$rc" -ne 0 ] || fail "wasm32 dev test must fail on debug_assert(false)"
 
   PION_CACHE_DIR="$CAS_BARE" "$PIONC" test --release --target wasm32 --filter dbg_only --json "$TMP_DIR/bare_test.pion" > "$TMP_DIR/wasm_rel.json"
-  python3 - "$TMP_DIR/wasm_rel.json" <<'PY'
+  python3 -S - "$TMP_DIR/wasm_rel.json" <<'PY'
 import json, sys
 d = json.load(open(sys.argv[1]))
 assert d["ok"] is True and d["passed"] == 1, d
@@ -171,14 +171,14 @@ PION_CACHE_DIR="$CAS_ZERO" "$PIONC" test --json "$ZERO_PKG" > "$TMP_DIR/z_dev1.j
 rc=$?
 set -e
 [ "$rc" -ne 0 ] || fail "0-dep pkg dev test must fail on debug_assert(false)"
-python3 - "$TMP_DIR/z_dev1.json" <<'PY'
+python3 -S - "$TMP_DIR/z_dev1.json" <<'PY'
 import json, sys
 d = json.load(open(sys.argv[1]))
 assert d.get("ok") is False and d.get("failed") == 1, d
 PY
 
 PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_ZERO" "$PIONC" test --release --json "$ZERO_PKG" > "$TMP_DIR/z_rel1.json" 2> "$TMP_DIR/z_rel1.trace"
-python3 - "$TMP_DIR/z_rel1.json" <<'PY'
+python3 -S - "$TMP_DIR/z_rel1.json" <<'PY'
 import json, sys
 d = json.load(open(sys.argv[1]))
 assert d["ok"] is True and d["passed"] == 1 and d["failed"] == 0, d
@@ -197,7 +197,7 @@ PION_CACHE_DIR="$CAS_ZERO" "$PIONC" test --dev --json "$ZERO_PKG" > "$TMP_DIR/z_
 rc=$?
 set -e
 [ "$rc" -ne 0 ] || fail "0-dep pkg --dev rerun must not hit release testmeta"
-python3 - "$TMP_DIR/z_dev2.json" <<'PY'
+python3 -S - "$TMP_DIR/z_dev2.json" <<'PY'
 import json, sys
 d = json.load(open(sys.argv[1]))
 assert d.get("ok") is False and d.get("failed") == 1, d
@@ -304,7 +304,7 @@ PION_CACHE_DIR="$CAS_WS" "$PIONC" build --release "$WS/app" -o "$TMP_DIR/app_rel
 
 # Now `pionc test --release` must hit BOTH dep .o AND cstub .o from `build --release`!
 PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_WS" "$PIONC" test --release --json "$WS/app" > "$TMP_DIR/ws_rel.json" 2> "$TMP_DIR/ws_rel.trace"
-python3 - "$TMP_DIR/ws_rel.json" <<'PY'
+python3 -S - "$TMP_DIR/ws_rel.json" <<'PY'
 import json, sys
 d = json.load(open(sys.argv[1]))
 assert d["ok"] is True and d["passed"] == 1 and d["failed"] == 0, d
@@ -325,14 +325,14 @@ PION_CACHE_DIR="$CAS_WS" "$PIONC" test --dev --json "$WS/app" > "$TMP_DIR/ws_dev
 rc=$?
 set -e
 [ "$rc" -ne 0 ] || fail "ws --dev must fail on dep_work debug_assert(false)"
-python3 - "$TMP_DIR/ws_dev.json" <<'PY'
+python3 -S - "$TMP_DIR/ws_dev.json" <<'PY'
 import json, sys
 d = json.load(open(sys.argv[1]))
 assert d.get("ok") is False and d.get("failed") == 1, d
 PY
 
 PION_CACHE_DIR="$CAS_WS" "$PIONC" test --dev --filter dep_dev_opt_check --json "$WS/dep" > "$TMP_DIR/dep_dev_opt.json"
-python3 - "$TMP_DIR/dep_dev_opt.json" <<'PY'
+python3 -S - "$TMP_DIR/dep_dev_opt.json" <<'PY'
 import json, sys
 d = json.load(open(sys.argv[1]))
 assert d["ok"] is True and d["passed"] == 1 and d["failed"] == 0, d
@@ -347,7 +347,7 @@ mkdir -p "$CAS_PAR" "$CAS_SER"
 PION_CACHE_DIR="$CAS_PAR" "$PIONC" test --release --deps --filter rel_check --jobs 2 --json "$WS/app" > "$TMP_DIR/par.json"
 PION_CACHE_DIR="$CAS_SER" "$PIONC" test --release --deps --filter rel_check --jobs 1 --json "$WS/app" > "$TMP_DIR/ser.json"
 cmp "$TMP_DIR/par.json" "$TMP_DIR/ser.json" || fail "parallel and serial --release --deps JSON outputs differ"
-python3 - "$TMP_DIR/par.json" <<'PY'
+python3 -S - "$TMP_DIR/par.json" <<'PY'
 import json, sys
 d = json.load(open(sys.argv[1]))
 assert d["ok"] is True and d["passed"] == 2 and d["failed"] == 0, d
@@ -362,7 +362,7 @@ assert_no_tmp_ssa "$CAS_SER"
 extract_dep_obj() {
   cas_d="$1"
   trace_f="$2"
-  pref="$(python3 - "$trace_f" <<'PY'
+  pref="$(python3 -S - "$trace_f" <<'PY'
 import re, sys
 txt = open(sys.argv[1]).read()
 m = re.search(r"\[cas\] pkg=dep (?:MISS|HIT) key=(p?[0-9a-f]+)", txt)
@@ -409,7 +409,7 @@ fi
 
 # --isolate --release and multi-manifest directory invocation
 PION_CACHE_DIR="$CAS_WS" "$PIONC" test --release --isolate --json "$ZERO_PKG" "$WS/app" > "$TMP_DIR/multi_iso.json"
-python3 - "$TMP_DIR/multi_iso.json" <<'PY'
+python3 -S - "$TMP_DIR/multi_iso.json" <<'PY'
 import json, sys
 d = json.load(open(sys.argv[1]))
 assert d["ok"] is True and d["passed"] == 2 and d["failed"] == 0, d
@@ -417,7 +417,7 @@ PY
 
 if command -v node >/dev/null 2>&1; then
   PION_CACHE_DIR="$CAS_ZERO" "$PIONC" test --release --target wasm32 --json "$ZERO_PKG" > "$TMP_DIR/ws_wasm_rel.json"
-  python3 - "$TMP_DIR/ws_wasm_rel.json" <<'PY'
+  python3 -S - "$TMP_DIR/ws_wasm_rel.json" <<'PY'
 import json, sys
 d = json.load(open(sys.argv[1]))
 assert d["ok"] is True and d["passed"] == 1 and d["failed"] == 0, d

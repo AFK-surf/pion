@@ -1146,8 +1146,8 @@ RC2=$?
 set -e
 [ "$RC1" -ne 0 ] || { echo "FAIL: --target android_arm64 test must fail" >&2; exit 1; }
 [ "$RC2" -ne 0 ] || { echo "FAIL: PION_TARGET=android_arm64 test must fail" >&2; exit 1; }
-printf '%s' "$CROSS1" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["ok"] is False and "error" in d'
-printf '%s' "$CROSS2" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["ok"] is False and "error" in d'
+printf '%s' "$CROSS1" | python3 -S -c 'import json,sys; d=json.load(sys.stdin); assert d["ok"] is False and "error" in d'
+printf '%s' "$CROSS2" | python3 -S -c 'import json,sys; d=json.load(sys.stdin); assert d["ok"] is False and "error" in d'
 
 # Hot-cache predicate flip: swap native/wasm32 in [targets] only (no source edits)
 cat > "$TMP_DIR/tpkg/app/pion.toml" <<'EOF'
@@ -1212,9 +1212,9 @@ MISS_TARG="$("$PIONC" test --json --target)"
 MISS_TARG_RC=$?
 set -e
 [ "$MISS_RC" -ne 0 ] || { echo "FAIL: missing file in [targets] must error" >&2; exit 1; }
-printf '%s' "$MISS_CHK" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["ok"] is False and "error" in d'
+printf '%s' "$MISS_CHK" | python3 -S -c 'import json,sys; d=json.load(sys.stdin); assert d["ok"] is False and "error" in d'
 [ "$MISS_TARG_RC" -ne 0 ] || { echo "FAIL: pionc test --json --target without value must fail" >&2; exit 1; }
-printf '%s' "$MISS_TARG" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["ok"] is False and "error" in d'
+printf '%s' "$MISS_TARG" | python3 -S -c 'import json,sys; d=json.load(sys.stdin); assert d["ok"] is False and "error" in d'
 
 # Item 7: PION_TARGET=android_arm64 overridden by --target <host_target> (single file + package + shared CAS re-run)
 HOST_OS="$(uname -s)"
@@ -1230,11 +1230,11 @@ test "single host override" {
 }
 EOF
 OV1="$(PION_TARGET=android_arm64 "$PIONC" test --target "$HOST_TARGET" --json "$TMP_DIR/single_t.pion")"
-printf '%s' "$OV1" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["ok"] is True'
+printf '%s' "$OV1" | python3 -S -c 'import json,sys; d=json.load(sys.stdin); assert d["ok"] is True'
 OV2="$(PION_TARGET=android_arm64 "$PIONC" test --target "$HOST_TARGET" --json "$TMP_DIR/tpkg/app")"
-printf '%s' "$OV2" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["ok"] is True'
+printf '%s' "$OV2" | python3 -S -c 'import json,sys; d=json.load(sys.stdin); assert d["ok"] is True'
 OV3="$(PION_TARGET=android_arm64 "$PIONC" test --target "$HOST_TARGET" --json "$TMP_DIR/tpkg/app")"
-printf '%s' "$OV3" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["ok"] is True'
+printf '%s' "$OV3" | python3 -S -c 'import json,sys; d=json.load(sys.stdin); assert d["ok"] is True'
 
 # Item 8: Virtual workspace binary member resolution by active_target + query deps --target
 mkdir -p "$TMP_DIR/vws/bin_nat/src" "$TMP_DIR/vws/bin_wasm/src"
@@ -1304,7 +1304,7 @@ NO_NODE_OUT="$(PATH=/nonexistent "$PIONC" test --target wasm32 --json "$TMP_DIR/
 NO_NODE_RC=$?
 set -e
 [ "$NO_NODE_RC" -ne 0 ] || { echo "FAIL: missing node must fail wasm32 test" >&2; exit 1; }
-printf '%s' "$NO_NODE_OUT" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["ok"] is False and "wasm32 test runner unavailable" in d.get("error","")'
+printf '%s' "$NO_NODE_OUT" | python3 -S -c 'import json,sys; d=json.load(sys.stdin); assert d["ok"] is False and "wasm32 test runner unavailable" in d.get("error","")'
 
 if command -v node >/dev/null 2>&1; then
   cat > "$TMP_DIR/wasm_fail_test.pion" <<'EOF'
@@ -1317,7 +1317,7 @@ EOF
   WFAIL_RC=$?
   set -e
   [ "$WFAIL_RC" -ne 0 ] || { echo "FAIL: failing wasm32 test must return non-zero" >&2; exit 1; }
-  printf '%s' "$WFAIL_OUT" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["ok"] is False and any(t["name"]=="wasm_expected_fail" and t["ok"] is False for t in d.get("tests",[]))'
+  printf '%s' "$WFAIL_OUT" | python3 -S -c 'import json,sys; d=json.load(sys.stdin); assert d["ok"] is False and any(t["name"]=="wasm_expected_fail" and t["ok"] is False for t in d.get("tests",[]))'
 fi
 
 mkdir -p "$TMP_DIR/wasm_tyerr/src"
@@ -1333,7 +1333,7 @@ WTY_OUT="$("$PIONC" test --target wasm32 --json "$TMP_DIR/wasm_tyerr")"
 WTY_RC=$?
 set -e
 [ "$WTY_RC" -ne 0 ] || { echo "FAIL: wasm32 workspace type error must fail" >&2; exit 1; }
-printf '%s' "$WTY_OUT" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["ok"] is False and len(d.get("diagnostics",[])) > 0'
+printf '%s' "$WTY_OUT" | python3 -S -c 'import json,sys; d=json.load(sys.stdin); assert d["ok"] is False and len(d.get("diagnostics",[])) > 0'
 
 # Item 11: unit_mode incremental CAS invalidation when toggling struct <-> val struct across 2 files
 mkdir -p "$TMP_DIR/val_cas/src"

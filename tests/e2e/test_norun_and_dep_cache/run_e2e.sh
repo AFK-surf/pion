@@ -334,7 +334,7 @@ PION_CACHE_DIR="$CAS2" "$PIONC" test --no-run -o "$TMP/bare_bin" --json "$BARE" 
 
 # Batch all section 1-3 JSON/binary checks + atomic create-exclusive race in one Python invocation
 # BEFORE bare_cas.json runs with PION_CACHE_MAX_KB=1 on $CAS2 (which evicts earlier unpinned entries).
-python3 - "$TMP" "$CAS1" "$OUT_BIN" "$PIONC" "$CAS_MP" "$C_MP_PKG" <<'PYEOF'
+python3 -S - "$TMP" "$CAS1" "$OUT_BIN" "$PIONC" "$CAS_MP" "$C_MP_PKG" <<'PYEOF'
 import json, os, shutil, subprocess, sys
 tmp, cas1, out_bin, pionc, cas_mp, c_mp_pkg = sys.argv[1:7]
 
@@ -488,7 +488,7 @@ WASM_OUT_ISO="$TMP/pkg1_iso_test.wasm"
 printf '// fake rt\n' > "$TMP/fake_rt.mjs"
 ln -s "$TMP/fake_rt.mjs" "$TMP/fake_rt_link.mjs"
 (cd "$ISO_WASM_DIR" && PATH="$NO_NODE_DIR" PION_CACHE_DIR="$CAS2" PION_WASM_RT="$TMP/fake_rt_link.mjs" "$ISO_WASM_DIR/pionc" test --target wasm32 --no-run -o "$WASM_OUT_ISO" --json "$PKG1") > "$TMP/wasm_norun_link.json"
-python3 - "$TMP" "$WASM_OUT" "$WASM_OUT_ISO" "$TMP/fake_rt_link.mjs" <<'PYEOF'
+python3 -S - "$TMP" "$WASM_OUT" "$WASM_OUT_ISO" "$TMP/fake_rt_link.mjs" <<'PYEOF'
 import json, os, shutil, subprocess, sys
 tmp, want, want_iso, link_rt = sys.argv[1:5]
 d = json.load(open(os.path.join(tmp, "wasm_norun.json")))
@@ -617,7 +617,7 @@ PION_CACHE_DIR="$CAS_B" PION_DEP_CACHE_DIR="$DEP_CACHE" PION_GIT_CACHE_DIR="$GIT
 # `cache prune --git-max-mb 0` prunes decoupled git checkouts cleanly
 PION_CACHE_DIR="$CAS_B" PION_DEP_CACHE_DIR="$DEP_CACHE" PION_GIT_PRUNE_GRACE_MS=0 "$PIONC" cache prune --git-max-mb 0 --json > "$TMP/prune_dep.json"
 
-python3 - "$TMP" "$DEP_CACHE" "$GIT_OVR" "$REG_OVR" <<'PYEOF'
+python3 -S - "$TMP" "$DEP_CACHE" "$GIT_OVR" "$REG_OVR" <<'PYEOF'
 import json, os, subprocess, sys
 tmp, dep_cache, git_ovr, reg_ovr = sys.argv[1:5]
 d = json.load(open(os.path.join(tmp, "stats_dep.json")))
@@ -844,7 +844,7 @@ PION_CACHE_DIR="$CAS_SHL" PION_GIT_CACHE_DIR="$SHARED_ROOT" "$PIONC" cache stats
 PION_CACHE_DIR="$CAS_SHL" PION_GIT_CACHE_DIR="$SHARED_ROOT" "$PIONC" cache clear --all --json > "$TMP/pins_clear.json"
 [ -f "$SHARED_ROOT/pins/team.pin/keep.txt" ]
 [ ! -e "$SHARED_ROOT/pins/1234_5678_9.pin" ]
-python3 - "$TMP" "$CAS_LEG" "$EXT_REG" "$EXT_GIT" "$SD_RIGHT" <<'PYEOF'
+python3 -S - "$TMP" "$CAS_LEG" "$EXT_REG" "$EXT_GIT" "$SD_RIGHT" <<'PYEOF'
 import json, os, sys
 tmp, cas_leg, ext_reg, ext_git, sd_right = sys.argv[1:6]
 def load(name):
@@ -1078,7 +1078,7 @@ done
 # Restoring `uc_<sha>` into a fresh CAS with mode 0664 (non-executable) must NOT be returned
 # as-is: `test --no-run --json` must atomically replace it with an executable binary (`X_OK=True`).
 # And an unindexed aged `uc_<sha>` in `testbin/` must be reaped by `cache prune --json`.
-python3 - "$CAS_UC/testbin" "$TMP/uc_norun.json" "$PIONC" "$UC_PKG" "$TMP" <<'PYEOF'
+python3 -S - "$CAS_UC/testbin" "$TMP/uc_norun.json" "$PIONC" "$UC_PKG" "$TMP" <<'PYEOF'
 import hashlib, json, os, shutil, subprocess, sys, time
 tb, jpath, pionc, uc_pkg, tmp = sys.argv[1:6]
 d = json.load(open(jpath))
@@ -1308,7 +1308,7 @@ PION_CACHE_DIR="$CAS_NOTES" PION_GIT_CACHE_DIR="$NOTES_GIT" "$PIONC" cache clear
 CAS_HL="$TMP/cas_hl"
 REG_HL="$TMP/reg_hl"
 PION_CACHE_DIR="$CAS_HL" PION_REGISTRY_CACHE_DIR="$REG_HL" "$PIONC" search --json --registry "$REG_REPO" gdep > "$TMP/search_hl.json"
-python3 - "$REG_REPO" "$REG_HL" "$PIONC" "$CAS_HL" <<'PYEOF'
+python3 -S - "$REG_REPO" "$REG_HL" "$PIONC" "$CAS_HL" <<'PYEOF'
 import os, stat, subprocess, sys
 src_repo, reg_hl, pionc, cas_hl = sys.argv[1:5]
 def obj_modes(root):
@@ -1373,7 +1373,7 @@ if PION_CACHE_DIR="$CAS_SYMPINS" "$PIONC" test --no-run --json "$PKG1" > "$TMP/s
 fi
 SYMPINS_OUT="$TMP/sympins_exported_bin"
 PION_CACHE_DIR="$CAS_SYMPINS" "$PIONC" test --no-run -o "$SYMPINS_OUT" --json "$PKG1" > "$TMP/sympins_out.json" 2> "$TMP/sympins_out.err"
-python3 - "$TMP" "$CAS_SYMPINS" "$NOTES_GIT/team-notes.txt" <<'PYEOF'
+python3 -S - "$TMP" "$CAS_SYMPINS" "$NOTES_GIT/team-notes.txt" <<'PYEOF'
 import json, os, subprocess, sys
 tmp, cas, notes_file = sys.argv[1:4]
 def load(name):
@@ -1570,7 +1570,7 @@ fi
 # R14-2: Active `uctmp_*` binary must be pinned in CAS before link/run so concurrent
 # `pionc cache prune` after the 60s grace window cannot delete an in-use test binary.
 if [ "$(uname -s)" = "Linux" ] || [ "$(uname -s)" = "Darwin" ]; then
-  python3 - "$TMP" "$PIONC" <<'PYEOF'
+  python3 -S - "$TMP" "$PIONC" <<'PYEOF'
 import json, os, select, subprocess, sys, time
 from pathlib import Path
 
@@ -2183,7 +2183,7 @@ if [ "$(uname -s)" = "Linux" ] || [ "$(uname -s)" = "Darwin" ]; then
     PION_CACHE_DIR="$CAS_R19" "$PIONC" test --no-run --json -o 'C:\suite' "$R19_PURE" > "$TMP/r23_posix_drv.json"
   )
 fi
-python3 - "$TMP" "$R22_REL_DIR" "$R23_WORKER" "$R23_CHECK_DRV" <<'PYEOF'
+python3 -S - "$TMP" "$R22_REL_DIR" "$R23_WORKER" "$R23_CHECK_DRV" <<'PYEOF'
 import json, os, subprocess, sys
 tmp, rel_cwd, worker, check_drv = sys.argv[1:5]
 for jname in ("r22_rel1.json", "r22_rel2.json"):

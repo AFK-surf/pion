@@ -344,13 +344,13 @@ def check():
     j1 = 'PION_SHARD=2/6 sh "$ROOT_DIR/tests/e2e/wave_j1_soundness/run_e2e.sh" "$PIONC2"'
     splits = {j1: "PION_J1_RC_ONLY=1 " + j1}
     for cmd in mac:
-        m = re.match(r'sh "\$ROOT_DIR/tests/e2e/(p(?:29a|114|116|118|119|120|130|145))_', cmd)
+        m = re.match(r'sh "\$ROOT_DIR/tests/e2e/(?:(p(?:29a|114|116|118|119|120|130|145))_|(diag_deps)/)', cmd)
         if m:
-            splits["PION_%s_ALL=1 %s" % (m[1].upper(), cmd)] = cmd
+            splits["PION_%s_ALL=1 %s" % ((m[1] or m[2]).upper(), cmd)] = cmd
     # The backstop also defines a required merge command. Otherwise removing
     # just the merge side would silently turn a split into a full offload.
     for cmd in off:
-        m = re.fullmatch(r"PION_(P[0-9]+[A-Z]?)_ALL=1 (.+)", cmd)
+        m = re.fullmatch(r"PION_(P[0-9]+[A-Z]?|DIAG_DEPS)_ALL=1 (.+)", cmd)
         if m:
             splits[cmd] = m[2]
     off_names = [name_of(c) for c in off]

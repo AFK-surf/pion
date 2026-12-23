@@ -53,7 +53,7 @@ EOF
 
 OUT_M="$(PION_CACHE_DIR="$CAS1" "$PIONC" run "$TMP_DIR/mfile")"
 [ "$OUT_M" = "42" ] || { echo "FAIL mfile run: $OUT_M" >&2; exit 1; }
-python3 - "$CAS1" <<'PY'
+python3 -S - "$CAS1" <<'PY'
 import os, sys
 cas = sys.argv[1]
 idx = open(os.path.join(cas, "index.tsv")).read().splitlines()
@@ -78,7 +78,7 @@ cat > "$TMP_DIR/w1.pion" <<'EOF'
 fn main(_w : World) -> Unit { () }
 EOF
 PION_CACHE_DIR="$CAS1" "$PIONC" build --target wasm32 "$TMP_DIR/w1.pion" > /dev/null
-python3 - "$CAS1" <<'PY'
+python3 -S - "$CAS1" <<'PY'
 import os, sys
 cas = sys.argv[1]
 keys = {line.split("\t")[0] for line in open(os.path.join(cas, "index.tsv")) if line.strip()}
@@ -105,7 +105,7 @@ PION_CACHE_DIR="$CAS_BENCH" "$PIONC" bench --json --iters 1 --samples 1 "$TMP_DI
 STATS_B1="$(PION_CACHE_DIR="$CAS_BENCH" "$PIONC" cache stats --json)"
 PION_CACHE_DIR="$CAS_BENCH" "$PIONC" clean --json > /dev/null
 STATS_B2="$(PION_CACHE_DIR="$CAS_BENCH" "$PIONC" cache stats --json)"
-python3 - "$CAS_BENCH" "$STATS_B1" "$STATS_B2" <<'PY'
+python3 -S - "$CAS_BENCH" "$STATS_B1" "$STATS_B2" <<'PY'
 import json, os, sys
 cas, s1_raw, s2_raw = sys.argv[1], sys.argv[2], sys.argv[3]
 s1, s2 = json.loads(s1_raw), json.loads(s2_raw)
@@ -145,7 +145,7 @@ fn main(w : World) -> Unit {
 }
 EOF
 PION_CACHE_DIR="$CAS_LINT" "$PIONC" check --fix "$TMP_DIR/lws/app" > /dev/null
-python3 - "$CAS_LINT" <<'PY'
+python3 -S - "$CAS_LINT" <<'PY'
 import os, sys
 cas = sys.argv[1]
 idx_p = os.path.join(cas, "index.tsv")
@@ -169,7 +169,7 @@ printf 'keep-me\n' > "$OUTSIDE_TARGET"
 # Seed a valid build first so index.tsv exists
 PION_CACHE_DIR="$CAS2" "$PIONC" build "$TMP_DIR/mfile" -o "$TMP_DIR/mfile_bin" > /dev/null
 
-python3 - "$CAS2" "$OUTSIDE_TARGET" "$PIONC" <<'PY'
+python3 -S - "$CAS2" "$OUTSIDE_TARGET" "$PIONC" <<'PY'
 import fcntl, json, os, subprocess, sys, time
 
 cas, outside, pionc = sys.argv[1], sys.argv[2], sys.argv[3]
@@ -314,7 +314,7 @@ echo "(2) cache prune orphan sweep + grace window + symlink safety + peer pin ->
 # ---------------------------------------------------------------------------
 CAS3="$TMP_DIR/cas3"
 mkdir -p "$CAS3/obj"
-python3 - "$CAS3" <<'PY'
+python3 -S - "$CAS3" <<'PY'
 import os, sys, time
 cas = sys.argv[1]
 old_t = time.time() - 7200
@@ -342,7 +342,7 @@ echo "(3) automatic post-run sweep adopts named artifacts, removes stale unowned
 # ---------------------------------------------------------------------------
 CAS4="$TMP_DIR/cas4"
 mkdir -p "$CAS4/obj" "$CAS4/bin"
-python3 - "$CAS4" "$PIONC" <<'PY'
+python3 -S - "$CAS4" "$PIONC" <<'PY'
 import json, os, subprocess, sys
 cas, pionc = sys.argv[1], sys.argv[2]
 # (4a) Under budget: Total = 70 KB <= 100 KB max, bin = 40 KB (> 30%).
@@ -401,7 +401,7 @@ PY
 # index.tsv retains the key with recomputed remaining disk bytes and reports failed_evictions=1.
 CAS4_PART="$TMP_DIR/cas4_partial"
 mkdir -p "$CAS4_PART/sig" "$CAS4_PART/ssa" "$CAS4_PART/obj"
-python3 - "$CAS4_PART" "$PIONC" <<'PY'
+python3 -S - "$CAS4_PART" "$PIONC" <<'PY'
 import json, os, subprocess, sys
 cas, pionc = sys.argv[1], sys.argv[2]
 k = "partial_evict_key"
@@ -445,7 +445,7 @@ PY
 # skip it and evict the newer removable entry (600 B) to get under the 1,024 B quota!
 CAS4_SKIP="$TMP_DIR/cas4_skip"
 mkdir -p "$CAS4_SKIP/sig" "$CAS4_SKIP/obj"
-python3 - "$CAS4_SKIP" "$PIONC" <<'PY'
+python3 -S - "$CAS4_SKIP" "$PIONC" <<'PY'
 import json, os, subprocess, sys
 cas, pionc = sys.argv[1], sys.argv[2]
 is_root = hasattr(os, "geteuid") and os.geteuid() == 0
@@ -493,7 +493,7 @@ PY
 # Round 1 MUST continue evicting to <= 80% watermark (removing 75 KiB, leaving 10 KiB).
 CAS4_WM="$TMP_DIR/cas4_wm"
 mkdir -p "$CAS4_WM/sig" "$CAS4_WM/obj"
-python3 - "$CAS4_WM" "$PIONC" <<'PY'
+python3 -S - "$CAS4_WM" "$PIONC" <<'PY'
 import json, os, subprocess, sys
 cas, pionc = sys.argv[1], sys.argv[2]
 is_root = hasattr(os, "geteuid") and os.geteuid() == 0
@@ -531,7 +531,7 @@ PY
 CAS4_BSYM="$TMP_DIR/cas4_bsym"
 EXT_BSYM="$TMP_DIR/ext_bsym_dir"
 mkdir -p "$CAS4_BSYM" "$EXT_BSYM"
-python3 - "$CAS4_BSYM" "$EXT_BSYM" "$PIONC" <<'PY'
+python3 -S - "$CAS4_BSYM" "$EXT_BSYM" "$PIONC" <<'PY'
 import json, os, subprocess, sys
 cas, ext, pionc = sys.argv[1], sys.argv[2], sys.argv[3]
 target = os.path.join(ext, "app_0123456789abcdef")
@@ -572,7 +572,7 @@ OUT_E1="$(PION_CACHE_DIR="$CAS5" "$PIONC" run "$TMP_DIR/mfile_empty")"
 rm -f "$CAS5/index.tsv"
 OUT_E2="$(PION_CACHE_DIR="$CAS5" "$PIONC" run "$TMP_DIR/mfile_empty")"
 [ "$OUT_E2" = "ok_empty_usig" ] || { echo "FAIL mfile_empty run2: $OUT_E2" >&2; exit 1; }
-python3 - "$CAS5" <<'PY'
+python3 -S - "$CAS5" <<'PY'
 import os, sys
 cas = sys.argv[1]
 idx_p = os.path.join(cas, "index.tsv")
@@ -590,7 +590,7 @@ mkdir -p "$CAS_WSPACE/obj"
 cat > "$TMP_DIR/hello world.pion" <<'EOF'
 fn main(w : World) -> Unit { io_println(w, "ok_space") }
 EOF
-python3 - "$CAS_WSPACE" <<'PY'
+python3 -S - "$CAS_WSPACE" <<'PY'
 import os, sys, time
 cas = sys.argv[1]
 p = os.path.join(cas, "obj", "wspace_stale.o")
@@ -606,7 +606,7 @@ OUT_SPACE="$(PION_CACHE_DIR="$CAS_WSPACE" "$PIONC" run "$TMP_DIR/hello world.pio
 mkdir -p "$TMP_DIR/dotlock_out"
 PION_CACHE_DIR="$CAS_WSPACE" "$PIONC" build --target wasm32 "$TMP_DIR/hello world.pion" -o "$TMP_DIR/dotlock_out/.lock" > /dev/null
 [ -s "$TMP_DIR/dotlock_out/.lock" ] || { echo "FAIL: -o .lock output missing" >&2; exit 1; }
-python3 - "$CAS_WSPACE" <<'PY'
+python3 -S - "$CAS_WSPACE" <<'PY'
 import os, sys
 cas = sys.argv[1]
 assert os.path.isfile(os.path.join(cas, "index.tsv")), "space-filename build skipped index.tsv!"
@@ -626,7 +626,7 @@ cat > "$TMP_DIR/w2.pion" <<'EOF'
 fn main(_w : World) -> Unit { let _ = 2 }
 EOF
 PION_CACHE_DIR="$CAS_LINK" "$PIONC" build --target wasm32 "$TMP_DIR/w2.pion" > /dev/null
-python3 - "$CAS_LINK" "$CAS_REAL" "$PIONC" <<'PY'
+python3 -S - "$CAS_LINK" "$CAS_REAL" "$PIONC" <<'PY'
 import json, os, subprocess, sys
 cas_link, cas_real, pionc = sys.argv[1], sys.argv[2], sys.argv[3]
 bin_dir = os.path.join(cas_real, "bin")
@@ -645,7 +645,7 @@ PY
 # `--emit-ssa` index bytes include both `.ssa` and `.pionsig`, and warm HIT heals index + leaves 0 `.pin.lock`
 CAS_SSA="$TMP_DIR/cas_ssa"
 PION_CACHE_DIR="$CAS_SSA" "$PIONC" build "$TMP_DIR/w1.pion" --emit-ssa "$TMP_DIR/w1_out.ssa" > /dev/null
-python3 - "$CAS_SSA" <<'PY'
+python3 -S - "$CAS_SSA" <<'PY'
 import os, sys
 cas = sys.argv[1]
 rows = [line.split("\t") for line in open(os.path.join(cas, "index.tsv")) if line.strip()]
@@ -658,7 +658,7 @@ PY
 rm -f "$CAS_SSA/index.tsv"
 PION_CACHE_DIR="$CAS_SSA" "$PIONC" build "$TMP_DIR/w1.pion" --emit-ssa "$TMP_DIR/w1_out2.ssa" > /dev/null
 PION_CACHE_DIR="$CAS_SSA" "$PIONC" build "$TMP_DIR/w1.pion" --emit-ssa "$TMP_DIR/w1_out3.ssa" > /dev/null
-python3 - "$CAS_SSA" <<'PY'
+python3 -S - "$CAS_SSA" <<'PY'
 import os, sys
 cas = sys.argv[1]
 assert os.path.isfile(os.path.join(cas, "index.tsv")), "warm --emit-ssa did not heal index.tsv!"
@@ -722,7 +722,7 @@ EOF
 touch "$PRUNE_DONE"
 PION_CACHE_DIR="$CAS_BCONC" "$PIONC" bench --json --iters 1 --samples 1 "$TMP_DIR/b_slow.pion" > /dev/null
 rm -f "$BENCH_READY" "$PRUNE_DONE" "$BENCH_SAW_DONE"
-python3 - "$CAS_BCONC" "$PIONC" "$TMP_DIR/b_slow.pion" "$BENCH_READY" "$PRUNE_DONE" "$BENCH_SAW_DONE" <<'PY'
+python3 -S - "$CAS_BCONC" "$PIONC" "$TMP_DIR/b_slow.pion" "$BENCH_READY" "$PRUNE_DONE" "$BENCH_SAW_DONE" <<'PY'
 import json, os, subprocess, sys, time
 cas, pionc, bfile, ready_p, done_p, saw_p = sys.argv[1:7]
 assert os.path.isfile(os.path.join(cas, "index.tsv")), "index.tsv must exist before synchronized bench+prune"
@@ -789,7 +789,7 @@ fn main(w : World) -> Unit {
 EOF
 OUT_RP="$(PION_CACHE_DIR="$CAS6_RUN" "$PIONC" run "$TMP_DIR/check_run_pin.pion")"
 [ "$OUT_RP" = "RUN_PIN_ALIVE" ] || { echo "FAIL: pionc run did not hold pin across child execution: '$OUT_RP'" >&2; exit 1; }
-python3 - "$CAS6_RUN" <<'PY'
+python3 -S - "$CAS6_RUN" <<'PY'
 import os, sys
 pins = os.path.join(sys.argv[1], "pins")
 left = [f for f in os.listdir(pins) if f.endswith(".pin") or f.endswith(".pin.lock")] if os.path.isdir(pins) else []
@@ -814,7 +814,7 @@ if command -v node >/dev/null 2>&1; then
   OUT_NP_WRUN="$(PION_CACHE_DIR="$CAS6_NOPINS" "$PIONC" run --target wasm32 "$TMP_DIR/hello world.pion")"
   [ "$OUT_NP_WRUN" = "ok_space" ] || { echo "FAIL: wasm run without pins/ failed: '$OUT_NP_WRUN'" >&2; exit 1; }
 fi
-python3 - "$CAS6_NOPINS" <<'PY'
+python3 -S - "$CAS6_NOPINS" <<'PY'
 import os, sys
 cas = sys.argv[1]
 for b in ("benchbin", "bin"):
@@ -842,7 +842,7 @@ PION_CACHE_DIR="$CAS6_EMITOBJ" "$PIONC" build --emit-obj "$TMP_DIR/emitted2.o" "
 CAS6_BBDIR="$TMP_DIR/cas6_bbdir"
 mkdir -p "$CAS6_BBDIR"
 PION_CACHE_DIR="$CAS6_BBDIR" "$PIONC" bench --json --iters 1 --samples 1 "$TMP_DIR/b.pion" > /dev/null
-python3 - "$CAS6_BBDIR" "$PIONC" "$TMP_DIR/b.pion" <<'PY'
+python3 -S - "$CAS6_BBDIR" "$PIONC" "$TMP_DIR/b.pion" <<'PY'
 import json, os, subprocess, sys
 cas, pionc, bfile = sys.argv[1], sys.argv[2], sys.argv[3]
 bb = os.path.join(cas, "benchbin")
@@ -892,7 +892,7 @@ mkdir -p "$CAS7_SRC" "$CAS7_CI/obj" "$OUTSIDE7"
 PION_CACHE_DIR="$CAS7_SRC" "$PIONC" build "$CSTUB_PKG" -o "$TMP_DIR/cstub_bin_src" > /dev/null
 [ "$("$TMP_DIR/cstub_bin_src")" = "42" ] || { echo "FAIL: cstub_bin_src output" >&2; exit 1; }
 
-python3 - "$CAS7_SRC" "$CAS7_CI" "$OUTSIDE7" <<'PY'
+python3 -S - "$CAS7_SRC" "$CAS7_CI" "$OUTSIDE7" <<'PY'
 import os, shutil, sys, time
 src_obj = os.path.join(sys.argv[1], "obj")
 ci_obj = os.path.join(sys.argv[2], "obj")
@@ -938,7 +938,7 @@ PY
 # First run: an UNRELATED pure-Pion build triggers automatic post-run orphan sweep on CAS7_CI (no index.tsv yet!)
 PION_CACHE_DIR="$CAS7_CI" "$PIONC" build "$TMP_DIR/hello world.pion" -o "$TMP_DIR/unrelated7" > /dev/null
 
-python3 - "$CAS7_SRC" "$CAS7_CI" "$OUTSIDE7" <<'PY'
+python3 -S - "$CAS7_SRC" "$CAS7_CI" "$OUTSIDE7" <<'PY'
 import os, sys
 src_obj = os.path.join(sys.argv[1], "obj")
 ci_cas = sys.argv[2]
@@ -995,7 +995,7 @@ printf '%s\n' "$TRACE7" | grep -q '\[cas\] cstub=.* HIT ' || {
 
 # Adopted entries participate in normal LRU eviction under tight PION_CACHE_MAX_MB
 PION_CACHE_DIR="$CAS7_CI" PION_CACHE_MAX_MB=1 "$PIONC" cache prune --json > /dev/null
-python3 - "$CAS7_CI" <<'PY'
+python3 -S - "$CAS7_CI" <<'PY'
 import os, sys
 ci_obj = os.path.join(sys.argv[1], "obj")
 rc_p = os.path.join(ci_obj, "rc_" + ("a1b2c3d4" * 8) + ".res")
@@ -1006,7 +1006,7 @@ PY
 # adopt valid entries before LRU trimming (keep under budget, evict if over budget, sweep bad orphans)
 CAS7_PRUNE="$TMP_DIR/cas7_prune"
 mkdir -p "$CAS7_PRUNE/obj"
-python3 - "$CAS7_PRUNE" <<'PY'
+python3 -S - "$CAS7_PRUNE" <<'PY'
 import os, sys, time
 obj = os.path.join(sys.argv[1], "obj")
 old_t = time.time() - 7200
@@ -1025,7 +1025,7 @@ for name, data in [
     os.utime(p, (old_t, old_t))
 PY
 PION_CACHE_DIR="$CAS7_PRUNE" "$PIONC" cache prune --json > /dev/null
-python3 - "$CAS7_PRUNE" <<'PY'
+python3 -S - "$CAS7_PRUNE" <<'PY'
 import os, sys
 cas = sys.argv[1]
 obj = os.path.join(cas, "obj")
@@ -1040,7 +1040,7 @@ idx = {l.split("\t")[0]: int(l.split("\t")[1]) for l in open(os.path.join(cas, "
 assert idx.get(f"cstub_{h1}") == 4096 and idx.get(f"cstub_dep_{h1}") == 3 and idx.get(f"rc_{h2}") == 1200000 and idx.get("stale_prune_bad") == 1024, idx
 PY
 PION_CACHE_DIR="$CAS7_PRUNE" PION_CACHE_MAX_MB=1 "$PIONC" cache prune --json > /dev/null
-python3 - "$CAS7_PRUNE" <<'PY'
+python3 -S - "$CAS7_PRUNE" <<'PY'
 import os, sys
 obj = os.path.join(sys.argv[1], "obj")
 h2 = "8877665544332211" * 4

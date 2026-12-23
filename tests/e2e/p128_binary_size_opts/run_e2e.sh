@@ -83,7 +83,7 @@ fail() {
 expect_trap() {
   [ "$5" -eq 134 ] || { cat "$4" >&2; fail "$1 exited $5, want 134 (SIGABRT)"; }
   [ "$(cat "$3")" = "$6" ] || { cat "$3" >&2; fail "$1 stdout differs"; }
-  python3 -E -c '
+  python3 -SE -c '
 import re, sys
 err = open(sys.argv[1], "rb").read()
 want = rb"pion panic at pion_rt\.c:[0-9]+: " + re.escape(sys.argv[2].encode()) + rb"\n"
@@ -173,7 +173,7 @@ if [ "$LINUX_X64" -eq 1 ]; then
   # The archive defines every core runtime entry point that runtime/pion_rt.h
   # declares (runtime/pion_cli.c and optional runtime/pion_simd.c excluded).
   nm -g --defined-only "$RT_LIB" > "$TMP_DIR/rt.syms"
-  python3 -E - "$ROOT_DIR/runtime" "$TMP_DIR/rt.syms" <<'PY' || fail "runtime ABI incomplete"
+  python3 -SE - "$ROOT_DIR/runtime" "$TMP_DIR/rt.syms" <<'PY' || fail "runtime ABI incomplete"
 import re, sys
 rt = sys.argv[1]
 h = open(rt + '/pion_rt.h').read()
@@ -244,7 +244,7 @@ if [ "$LINUX_X64" -eq 1 ]; then
     B="$TMP_DIR/lit_$MODE"
     mkdir -p "$B.cas_obj" "$B.cas_obj2" "$B.cas_asm"
     PION_CACHE_DIR="$B.cas_obj" "$PIONC" build $FLAG --emit-obj "$B.o" "$DIR/literals.pion"
-    python3 -E "$DIR/check.py" elf "$B.o"
+    python3 -SE "$DIR/check.py" elf "$B.o"
     PION_CACHE_DIR="$B.cas_obj2" "$PIONC" build $FLAG --emit-obj "$B.2.o" "$DIR/literals.pion"
     cmp "$B.o" "$B.2.o" || fail "literals $MODE: direct objects from two empty caches differ"
     PION_CACHE_DIR="$B.cas_asm" "$PIONC" build $FLAG --emit-asm "$B.s" "$DIR/literals.pion"
@@ -252,9 +252,9 @@ if [ "$LINUX_X64" -eq 1 ]; then
     "$CC_BIN" -c "$B.s" -o "$B.gas.o"
     "$CC_BIN" "$B.o" "$RT_LIB" -lm -lpthread -Wl,--gc-sections -o "$B.direct"
     "$CC_BIN" "$B.gas.o" "$RT_LIB" -lm -lpthread -Wl,--gc-sections -o "$B.gas"
-    python3 -E "$DIR/check.py" objcmp "$B.o" "$B.gas.o"
-    python3 -E "$DIR/check.py" tamper "$B.o" "$B.tampered.o"
-    if python3 -E "$DIR/check.py" objcmp "$B.tampered.o" "$B.gas.o" > "$B.tamper.out" 2> "$B.tamper.err"; then
+    python3 -SE "$DIR/check.py" objcmp "$B.o" "$B.gas.o"
+    python3 -SE "$DIR/check.py" tamper "$B.o" "$B.tampered.o"
+    if python3 -SE "$DIR/check.py" objcmp "$B.tampered.o" "$B.gas.o" > "$B.tamper.out" 2> "$B.tamper.err"; then
       fail "literals $MODE: objcmp failed to reject 1-instruction tamper"
     fi
     grep -q "instruction mismatch" "$B.tamper.err" || {
@@ -284,9 +284,9 @@ elif [ "$DARWIN_ARM64" -eq 1 ]; then
     "$CC_BIN" -c "$B.s" -o "$B.gas.o"
     "$CC_BIN" "$B.o" "$RT_LIB" -lm -lpthread -o "$B.direct"
     "$CC_BIN" "$B.gas.o" "$RT_LIB" -lm -lpthread -o "$B.gas"
-    python3 -E "$DIR/check.py" objcmp "$B.o" "$B.gas.o"
-    python3 -E "$DIR/check.py" tamper "$B.o" "$B.tampered.o"
-    if python3 -E "$DIR/check.py" objcmp "$B.tampered.o" "$B.gas.o" > "$B.tamper.out" 2> "$B.tamper.err"; then
+    python3 -SE "$DIR/check.py" objcmp "$B.o" "$B.gas.o"
+    python3 -SE "$DIR/check.py" tamper "$B.o" "$B.tampered.o"
+    if python3 -SE "$DIR/check.py" objcmp "$B.tampered.o" "$B.gas.o" > "$B.tamper.out" 2> "$B.tamper.err"; then
       fail "literals $MODE: Mach-O objcmp failed to reject 1-instruction tamper"
     fi
     grep -q "instruction mismatch" "$B.tamper.err" || {
@@ -320,9 +320,9 @@ if [ "$LINUX_X64" -eq 1 ]; then
   for F in lit_pad lit_direct lit_got; do
     "$QBE_BIN" -t amd64_sysv --obj -o "$TMP_DIR/$F.o" "$DIR/$F.il"
   done
-  python3 -E "$DIR/check.py" litsym "$TMP_DIR/lit_direct.o" section
-  python3 -E "$DIR/check.py" litsym "$TMP_DIR/lit_pad.o" section
-  python3 -E "$DIR/check.py" litsym "$TMP_DIR/lit_got.o" named
+  python3 -SE "$DIR/check.py" litsym "$TMP_DIR/lit_direct.o" section
+  python3 -SE "$DIR/check.py" litsym "$TMP_DIR/lit_pad.o" section
+  python3 -SE "$DIR/check.py" litsym "$TMP_DIR/lit_got.o" named
   LD_BIN="${LD:-ld}"
   "$LD_BIN" -r -o "$TMP_DIR/lit_merged.o" "$TMP_DIR/lit_pad.o" "$TMP_DIR/lit_direct.o" "$TMP_DIR/lit_got.o"
   "$CC_BIN" -std=c11 -O2 "$DIR/lit_main.c" "$TMP_DIR/lit_merged.o" -o "$TMP_DIR/lit_main"
@@ -340,7 +340,7 @@ for MODE in dev release; do
   [ "$MODE" = "release" ] && FLAG="--release"
   W="$TMP_DIR/wasm_map_$MODE.wasm"
   "$PIONC" build $FLAG --target wasm32 --wasm-names -o "$W" "$DIR/wasm_map.pion"
-  python3 -E "$DIR/check.py" wasm "$W"
+  python3 -SE "$DIR/check.py" wasm "$W"
   node "$WASM_RT" "$W" > "$W.out"
   cmp -s "$DIR/wasm_map.expected" "$W.out" || {
     diff -u "$DIR/wasm_map.expected" "$W.out" >&2 || true
