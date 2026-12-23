@@ -1002,7 +1002,9 @@ void pe_emitfin(FILE *);
 /* Shared direct object-writer definitions (PE/COFF & ELF64) */
 #define IMAGE_FILE_MACHINE_AMD64         0x8664u
 #define IMAGE_FILE_MACHINE_ARM64         0xaa64u
-#define COFF_MAX_STD_SECTIONS            65279u
+/* GNU BFD reads the standard COFF symbol SectionNumber as signed 16-bit.
+ * Use BigObj as soon as a positive section index can no longer fit. */
+#define COFF_MAX_STD_SECTIONS            32767u
 
 #define IMAGE_SCN_CNT_CODE               0x00000020u
 #define IMAGE_SCN_CNT_INITIALIZED_DATA   0x00000040u

@@ -204,6 +204,39 @@ def bigobj(qbe, ssa, obj):
     assert nsecs == 66001, nsecs
 
 
+def bigobj_section_boundary(qbe, tmp):
+    ssa = os.path.join(tmp, 'bigobj_boundary.ssa')
+    obj = os.path.join(tmp, 'bigobj_boundary.obj')
+    symbol = 'coff_boundary_data'
+    with open(ssa, 'w', newline='\n') as f:
+        for i in range(32767):
+            f.write(f'data $coff_boundary_{i} = {{ w 1 }}\n')
+        f.write(f'export data ${symbol} = {{ w 42 }}\n')
+    subprocess.run([qbe, '-t', 'amd64_win', '--obj', '-o', obj, ssa], check=True)
+    hdr = read(obj)[:56]
+    assert struct.unpack_from('<HHHH', hdr) == (0, 0xffff, 2, 0x8664)
+    nsecs, = struct.unpack_from('<I', hdr, 44)
+    assert 32768 <= nsecs <= 32900, nsecs
+
+    for name in ('x86_64-w64-mingw32-ld', 'ld'):
+        ld = shutil.which(name)
+        if ld is None:
+            continue
+        probe = subprocess.run([ld, '-V'], capture_output=True, text=True)
+        if 'i386pep' not in probe.stdout.split():
+            continue
+        user_ssa = os.path.join(tmp, 'bigobj_user.ssa')
+        user_obj = os.path.join(tmp, 'bigobj_user.obj')
+        linked = os.path.join(tmp, 'bigobj_linked.obj')
+        with open(user_ssa, 'w', newline='\n') as f:
+            f.write(f'export data $coff_boundary_ref = {{ l ${symbol} }}\n')
+        subprocess.run([qbe, '-t', 'amd64_win', '--obj', '-o', user_obj, user_ssa],
+                       check=True)
+        subprocess.run([ld, '-m', 'i386pep', '-r', f'--require-defined={symbol}',
+                        '-o', linked, obj, user_obj], check=True)
+        break
+
+
 def addrsig_quoted_and_uleb(qbe, tmp):
     ssa = os.path.join(tmp, 'addrsig_qu.ssa')
     asm_s = os.path.join(tmp, 'addrsig_qu.s')
@@ -563,7 +596,7 @@ def _static(pool, p120_dir, tmp, qbe, pionc, root, clang, skip_seed, san_qbe, ru
 
     # 2b-direct: Direct PE/COFF emission (`qbe -t amd64_win [--seh] --obj`) needs no
     # assembler: associative COMDAT `.pdata`/`.xdata` unwind tables, none by
-    # default, and BIGOBJ (>65,279 sections).
+    # default, and BigObj above the signed 16-bit section index limit.
     f_dir_seh.result()
     if not unwind(check_unwind.check_coff, j('winseh.s'), j('winseh_dir.obj')):
         fail('direct COFF unwind tables')
@@ -572,11 +605,12 @@ def _static(pool, p120_dir, tmp, qbe, pionc, root, clang, skip_seed, san_qbe, ru
         fail('direct default amd64_win object has unwind data')
     try:
         bigobj(qbe, j('amd64_big.ssa'), j('amd64_big.obj'))
+        bigobj_section_boundary(qbe, tmp)
         addrsig_quoted_and_uleb(qbe, tmp)
     except (AssertionError, subprocess.CalledProcessError) as e:
         sys.stderr.write(f'{e!r}\n')
-        fail('amd64_win BIGOBJ >65,279 sections / .llvm_addrsig quoted+ULEB128')
-    print('p120 direct COFF: --seh associative COMDAT .pdata/.xdata + .llvm_addrsig (quoted+ULEB128) OK, default has none, BIGOBJ 66,001 sections OK')
+        fail('amd64_win BigObj section limits / .llvm_addrsig quoted+ULEB128')
+    print('p120 direct COFF: unwind, .llvm_addrsig and 32,768/66,001-section BigObj checks OK')
 
     # 2c. Win64 outgoing-arg preallocation & aggregate ABI adversarial suite
     # (frames and layout here; run_e2e.sh assembles and runs it).
