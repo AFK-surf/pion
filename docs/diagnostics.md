@@ -1245,6 +1245,10 @@ pub fn compute(x : Int) -> Int {
 }
 ```
 
+### L_WRAP_UNSAFE
+
+With `pionc lint --fix --wrap-unsafe`, the machine edit wraps an unguarded call or expression in a lexical unsafe block.
+
 ### L_UNUSED_UNSAFE
 
 The block contains no operation that needs its unsafe context.

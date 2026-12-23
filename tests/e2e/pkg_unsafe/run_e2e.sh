@@ -106,3 +106,6 @@ PION
 write_app_policy deny true
 if out=$("$PIONC" check --json "$TMP_DIR/app"); then exit 1; fi
 printf '%s\n' "$out" | grep -q '"code":"E_UNSAFE_FORBIDDEN"'
+
+python3 "$(dirname "$0")/audit_migration.py" "$PIONC"
+echo "[PASS] unsafe audit and migration"

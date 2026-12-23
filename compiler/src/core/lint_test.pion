@@ -1981,3 +1981,29 @@ test "lint: L_UNUSED_RESULT soundness: scoped writes, nested returns, shadowed g
     "base " + base.to_string() + ": " + check_result_to_json(d),
   )
 }
+
+///|
+test "lint wrap unsafe merges nested sites and parenthesizes brace heads" {
+  let path = "migrate.pion"
+  let src =
+    #|extern "C" fn c_write(fd : Int, ptr : Ptr, n : Int) -> Int = "write"
+    #|extern "C" fn c_ready(fd : Int) -> Int = "ready"
+    #|fn migrate(fd : Int, s : String) -> Int {
+    #|  if c_ready(fd) > 0 {
+    #|    c_write(fd, s.as_cstr(), 1)
+    #|  } else {
+    #|    0
+    #|  }
+    #|}
+  let checked = check_source_files_full("migrate", [path], [src])
+  assert_eq(checked.diagnostics.length(), 0)
+  let edits = lint_wrap_unsafe(checked.tc, Map([(path, src)]))
+  assert_eq(edits.length(), 2)
+  let fixed = lt_apply_machine_edits(src, path, edits)
+  lt_assert(fixed.contains("if (unsafe { c_ready(fd) }) > 0"), fixed)
+  lt_assert(fixed.contains("unsafe { c_write(fd, s.as_cstr(), 1) }"), fixed)
+  let strict = check_source_files_full("migrate", [path], [fixed + "\n#![deny_unsafe]\n"])
+  assert_eq(strict.diagnostics.length(), 0)
+  assert_eq(lt_count_code(strict.tc.unsafe_lints, "L_UNUSED_UNSAFE"), 0)
+  assert_eq(lint_wrap_unsafe(strict.tc, Map([(path, fixed)])).length(), 0)
+}

@@ -5,6 +5,20 @@ pub struct ParseResult {
 }
 
 ///|
+struct ParseEditRange {
+  start : Int
+  end : Int
+  parenthesize : Bool
+}
+
+///|
+struct ParseEditRanges {
+  wanted : Map[Int64, Bool]
+  ranges : Map[Int64, ParseEditRange]
+  bin_starts : Array[Int]
+}
+
+///|
 pub struct Parser {
   file : String
   source : String
@@ -21,6 +35,7 @@ pub struct Parser {
   mut unsafe_head_depth : Int
   mut unsafe_head_stack : Int
   unsafe_blocks : Map[Int64, Bool]
+  edit_ranges : Option[ParseEditRanges]
   mut pending_gt : Bool
   mut pending_gt_span : Span
   bin_is_paren : Array[Bool]
@@ -59,6 +74,7 @@ fn parser_new(
   tokens : Array[RawTok],
   diags : Array[Diagnostic],
   nest_limit : Int,
+  edit_ranges~ : Option[ParseEditRanges] = None,
 ) -> Parser {
   let lex_err_spans : Map[Int64, Bool] = Map([])
   let mut di = 0
@@ -85,6 +101,7 @@ fn parser_new(
     unsafe_head_depth: -1,
     unsafe_head_stack: 0,
     unsafe_blocks: Map([]),
+    edit_ranges: edit_ranges,
     pending_gt: false,
     pending_gt_span: span_empty(),
     bin_is_paren: [],
@@ -3612,6 +3629,7 @@ fn p_parse_bin_expr_open(p : Parser, init_min_prec : Int) -> Expr {
   let f_op_span = p.bin_op_span
   let f_min_prec = p.bin_min_prec
   let base_depth = f_is_paren.length()
+  let mut start = p.pos
   let mut cur_min_prec = init_min_prec
   let first_is_lparen = match p_peek_kind(p) {
     TLParen => true
@@ -3625,6 +3643,7 @@ fn p_parse_bin_expr_open(p : Parser, init_min_prec : Int) -> Expr {
   let mut need_operand = first_is_lparen
   while true {
     if need_operand {
+      start = p.pos
       // Intercept plain `(` (not `()` and not `(...) => ...`) iteratively.
       let mut pushed_paren = false
       match p_peek_kind(p) {
@@ -3635,6 +3654,7 @@ fn p_parse_bin_expr_open(p : Parser, init_min_prec : Int) -> Expr {
           }
           if !next_rparen && !p_looks_like_arrow_fn(p) {
             let lspan = p_advance_span(p)
+            if p.edit_ranges is Some(trace) { trace.bin_starts.push(start) }
             f_is_paren.push(true)
             f_lhs.push(EUnit(lspan))
             f_op_is_pipe.push(false)
@@ -3662,6 +3682,7 @@ fn p_parse_bin_expr_open(p : Parser, init_min_prec : Int) -> Expr {
           let sp = p_advance_span(p)
           let target = p_parse_type_expr(p)
           lhs = EAs(lhs, target, sp)
+          if p.edit_ranges is Some(trace) { p_record_edit_range(p, trace, start, sp) }
           handled_kw = true
         }
       TKwIs =>
@@ -3697,6 +3718,7 @@ fn p_parse_bin_expr_open(p : Parser, init_min_prec : Int) -> Expr {
       }
       let op_raw = p_peek_raw(p)
       let op_span = p_advance_span(p)
+      if p.edit_ranges is Some(trace) { trace.bin_starts.push(start) }
       f_is_paren.push(false)
       f_lhs.push(lhs)
       f_op_is_pipe.push(op_is_pipe)
@@ -3725,6 +3747,10 @@ fn p_parse_bin_expr_open(p : Parser, init_min_prec : Int) -> Expr {
     let _ = f_op_span.pop()
     let _ = f_min_prec.pop()
     cur_min_prec = saved_min_prec
+    if p.edit_ranges is Some(trace) {
+      start = trace.bin_starts[trace.bin_starts.length() - 1]
+      let _ = trace.bin_starts.pop()
+    }
     if is_paren {
       if p_match_kind_comma(p) {
         let elems : Array[Expr] = [lhs]
@@ -3747,7 +3773,7 @@ fn p_parse_bin_expr_open(p : Parser, init_min_prec : Int) -> Expr {
       } else {
         p_expect_rparen(p)
       }
-      lhs = p_parse_postfix_tail(p, lhs)
+      lhs = p_parse_postfix_tail(p, lhs, start)
     } else if op_is_pipe {
       match lhs {
         ECall(callee, args, sp) => {
@@ -3761,6 +3787,7 @@ fn p_parse_bin_expr_open(p : Parser, init_min_prec : Int) -> Expr {
         }
         _ => lhs = ECall(lhs, [saved_lhs], op_span)
       }
+      if p.edit_ranges is Some(trace) { p_record_edit_range(p, trace, start, expr_span(lhs)) }
     } else {
       lhs = EBinary(op_raw, saved_lhs, lhs, op_span)
     }
@@ -3937,11 +3964,12 @@ fn p_parse_arg_list(p : Parser) -> Array[Expr] {
 
 ///|
 fn p_parse_postfix_expr(p : Parser) -> Expr {
-  p_parse_postfix_tail(p, p_parse_primary_expr(p))
+  let start = p.pos
+  p_parse_postfix_tail(p, p_parse_primary_expr(p), start)
 }
 
 ///|
-fn p_parse_postfix_tail(p : Parser, init_expr : Expr) -> Expr {
+fn p_parse_postfix_tail(p : Parser, init_expr : Expr, start : Int) -> Expr {
   let mut expr = init_expr
   while true {
     match p_peek_kind(p) {
@@ -3979,6 +4007,7 @@ fn p_parse_postfix_tail(p : Parser, init_expr : Expr) -> Expr {
                 p.has_move_or_spawn = true
               }
               expr = EMethodCall(expr, mem, args, sp)
+              if p.edit_ranges is Some(trace) { p_record_edit_range(p, trace, start, sp) }
             } else {
               expr = EField(expr, mem, sp)
             }
@@ -3992,6 +4021,7 @@ fn p_parse_postfix_tail(p : Parser, init_expr : Expr) -> Expr {
         let sp = p_peek_span(p)
         let args = p_parse_arg_list(p)
         expr = ECall(expr, args, sp)
+        if p.edit_ranges is Some(trace) { p_record_edit_range(p, trace, start, sp) }
       }
       TLBracket => {
         if p_peek_nl(p) {
@@ -4128,6 +4158,7 @@ fn p_parse_brace_head_inner(p : Parser, allow_let : Bool) -> Expr {
       }
       // Parse scrutinee above `&&` / `||` (prec >= 4) and also support unparenthesized
       // `|>` pipes on the scrutinee before attaching trailing `&&` / `||` chains.
+      let start = p.pos
       let mut scrut = p_parse_bin_expr(p, 4)
       while true {
         match p_peek_kind(p) {
@@ -4146,6 +4177,7 @@ fn p_parse_brace_head_inner(p : Parser, allow_let : Bool) -> Expr {
               }
               _ => scrut = ECall(rhs, [scrut], op_span)
             }
+            if p.edit_ranges is Some(trace) { p_record_edit_range(p, trace, start, expr_span(scrut), head=true) }
           }
           _ => break
         }
@@ -4980,6 +5012,23 @@ fn p_looks_like_js_fn_expr(p : Parser) -> Bool {
     TLBrace | TArrow => true
     _ => false
   }
+}
+
+///|
+// Only lint's migration pass supplies a trace. Site locations come from the
+// type checker, while the parser supplies the complete source token range.
+fn p_record_edit_range(p : Parser, trace : ParseEditRanges, start : Int, sp : Span, head~ : Bool = false) -> Unit {
+  let key = stub_loc_key(sp.line, sp.col)
+  if !trace.wanted.contains(key) || p.pos <= start {
+    return
+  }
+  let first = p.tokens[start]
+  let last = p.tokens[p.pos - 1]
+  let starts = p_ensure_line_starts(p)
+  let lo = starts[raw_tok_line(first.pos_nl) - 1] + raw_tok_col(first.pos_nl) - 1
+  let hi = starts[raw_tok_line(last.pos_nl) - 1] + raw_tok_col(last.pos_nl) - 1 +
+    raw_tok_display_raw_indexed(p.source, starts, last.tag, last.pos_nl, last.val_str).length()
+  trace.ranges.set(key, ParseEditRange::{ start: lo, end: hi, parenthesize: head || !p_allows_unsafe_block(p) })
 }
 
 ///|
@@ -6503,9 +6552,14 @@ pub fn parse_source(path : String, source : String) -> ParseResult {
 
 ///|
 /// `parse_source` with a nesting budget of `nest_limit` units (tests use small ones).
-fn parse_source_nest_limit(path : String, source : String, nest_limit : Int) -> ParseResult {
+fn parse_source_nest_limit(
+  path : String,
+  source : String,
+  nest_limit : Int,
+  edit_ranges~ : Option[ParseEditRanges] = None,
+) -> ParseResult {
   let lex_res = lex_raw(path, source)
-  let p = parser_new(path, source, lex_res.tokens, lex_res.diagnostics, nest_limit)
+  let p = parser_new(path, source, lex_res.tokens, lex_res.diagnostics, nest_limit, edit_ranges=edit_ranges)
   let imports : Array[ImportDecl] = []
   let uses : Array[UseDecl] = []
   let decls : Array[Decl] = []

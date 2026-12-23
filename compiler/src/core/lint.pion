@@ -4481,3 +4481,59 @@ pub fn lint_source_files_with_imports(
     enabled_rules=enabled_rules,
   )
 }
+
+///|
+pub fn lint_wrap_unsafe(tc : TypeChecker, sources : Map[String, String]) -> Array[Diagnostic] {
+  let by_file : Map[String, Map[Int64, Bool]] = Map([])
+  for op in tc.unsafe_sites {
+    let sp = op.span
+    if !op.covered && op.kind != "function_value" && sources.contains(sp.file) {
+      let wanted = match by_file.get(sp.file) {
+        Some(wanted) => wanted
+        None => {
+          let wanted : Map[Int64, Bool] = Map([])
+          by_file.set(sp.file, wanted)
+          wanted
+        }
+      }
+      wanted.set(stub_loc_key(sp.line, sp.col), true)
+    }
+  }
+  let out : Array[Diagnostic] = []
+  let emitted : Map[Int, Bool] = Map([])
+  for file in by_file.keys() {
+    guard by_file.get(file) is Some(wanted) else { continue }
+    guard sources.get(file) is Some(src) else { continue }
+    let trace = ParseEditRanges::{ wanted: wanted, ranges: Map([]), bin_starts: [] }
+    let parsed = parse_source_nest_limit(file, src, PARSE_NEST_LIMIT, edit_ranges=Some(trace))
+    if parsed.diagnostics.length() > 0 { continue }
+    let ranges = trace.ranges.keys()
+    let starts = lint_line_starts(src)
+    emitted.clear()
+    for key in ranges {
+      guard trace.ranges.get(key) is Some(r) else { continue }
+      let mut contained = false
+      for other in ranges {
+        if trace.ranges.get(other) is Some(outer) &&
+          outer.start <= r.start && r.end <= outer.end &&
+          (outer.start < r.start || r.end < outer.end) {
+          contained = true
+          break
+        }
+      }
+      if contained || emitted.contains(r.start) { continue }
+      emitted.set(r.start, true)
+      let lo = lint_offset_to_line_col(starts, r.start)
+      let hi = lint_offset_to_line_col(starts, r.end)
+      let body = "unsafe { " + slice_str(src, r.start, r.end) + " }"
+      let replacement = if r.parenthesize { "(" + body + ")" } else { body }
+      let edit = text_edit_replace(file, lo.line, lo.col, hi.line, hi.col, replacement, "machine")
+      out.push(lint_diag_with_edit(
+        span_new(file, lo.line, lo.col), "L_WRAP_UNSAFE",
+        "operation requires a lexical unsafe context", "unsafe context", "unguarded operation",
+        "wrap the expression in an unsafe block", Some(edit),
+      ))
+    }
+  }
+  lint_sort_and_dedup_diags(out)
+}
