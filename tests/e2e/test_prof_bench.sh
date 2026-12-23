@@ -1,5 +1,6 @@
 #!/bin/sh
 set -eu
+. "$(dirname -- "$0")/lib.sh"
 
 ROOT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)"
 PIONC="${1:-$ROOT_DIR/out/pionc2}"
@@ -8,12 +9,13 @@ if [ ! -x "$PIONC" ]; then
   exit 1
 fi
 
-T0_MS="$(python3 -c 'import time; print(int(time.time()*1000))')"
-TMP="$(mktemp -d)"
-trap 'rm -rf "$TMP"' EXIT
+T0_MS="$(python3 -S -c 'import time; print(int(time.time()*1000))')"
+FIX_DIR="$(mktemp -d)"
+TMP_DIR="$FIX_DIR"
+trap 'rm -rf "$FIX_DIR"' EXIT
 
-export PION_CACHE_DIR="$TMP/cas"
-mkdir -p "$PION_CACHE_DIR"
+export PION_CACHE_DIR="$FIX_DIR/cas"
+mkdir -p "$FIX_DIR/fixtures" "$PION_CACHE_DIR"
 unset PION_RT_LIB PION_RT_CLI_PROF_LIB 2>/dev/null || true
 if [ -z "${PION_RT_PROF_LIB:-}" ] && [ -f "$ROOT_DIR/out/libpionrt_prof.a" ]; then
   export PION_RT_PROF_LIB="$ROOT_DIR/out/libpionrt_prof.a"
@@ -22,8 +24,7 @@ if [ -z "${PION_QBE:-}" ] && [ -x "$ROOT_DIR/out/qbe" ]; then
   export PION_QBE="$ROOT_DIR/out/qbe"
 fi
 
-echo "=== [1/6] Native --profile=alloc,rc --retained --sample-rate 1 --json ==="
-cat > "$TMP/alloc_rc.pion" <<'EOF'
+wf > "$FIX_DIR/fixtures/alloc_rc.pion" <<'EOF'
 struct Item {
   label : String
   val_n : Int
@@ -54,8 +55,62 @@ pub fn main(_world : World) -> Int {
 }
 EOF
 
-ALLOC_JSON="$("$PIONC" run --profile=alloc,rc --retained --sample-rate 1 --json "$TMP/alloc_rc.pion")"
-printf '%s' "$ALLOC_JSON" | python3 -c '
+wf > "$FIX_DIR/fixtures/cpu_hot.pion" <<'EOF'
+fn burn_cpu(iters : Int) -> Int64 {
+  let mut acc = 1L
+  let mut i = 0
+  while i < iters {
+    acc = (acc * 1103515245L + 12345L) & 0x7fffffffL
+    i = i + 1
+  }
+  acc
+}
+
+pub fn main(_world : World) -> Int {
+  let mut total = 0L
+  let mut round = 0
+  while round < 40 {
+    total = total + burn_cpu(1000000)
+    round = round + 1
+  }
+  if total >= 0L { 0 } else { 1 }
+}
+EOF
+
+wf > "$FIX_DIR/fixtures/bench_sample.pion" <<'EOF'
+fn helper_alloc(k : Int) -> Int {
+  let s = "bench_item_" + k.to_string()
+  s.length()
+}
+
+bench "work" {
+  let setup_items : Array[String] = []
+  let mut si = 0
+  while si < 500 {
+    setup_items.push("setup_noise_string_" + si.to_string())
+    si = si + 1
+  }
+  let base_len = setup_items.length()
+  bench_loop {
+    black_box(helper_alloc(base_len))
+  }
+}
+
+pub fn main(_world : World) -> Int {
+  0
+}
+EOF
+
+prof_half_a() {
+TMP="$TMP_DIR"
+ALLOC_RC="$FIX_DIR/fixtures/alloc_rc.pion"
+CPU_HOT="$FIX_DIR/fixtures/cpu_hot.pion"
+BENCH_SAMPLE="$FIX_DIR/fixtures/bench_sample.pion"
+
+echo "=== [1/6] Native --profile=alloc,rc --retained --sample-rate 1 --json ==="
+
+ALLOC_JSON="$("$PIONC" run --profile=alloc,rc --retained --sample-rate 1 --json "$ALLOC_RC")"
+printf '%s' "$ALLOC_JSON" | python3 -S -c '
 import json, sys
 d = json.load(sys.stdin)
 m = d["managed"]
@@ -112,30 +167,9 @@ print("OK alloc,rc: alloc_count=%d alloc_bytes=%d inuse=0 rc_inc=%d alloc_attr=%
 '
 
 echo "=== [2/6] Native --profile=cpu --json ==="
-cat > "$TMP/cpu_hot.pion" <<'EOF'
-fn burn_cpu(iters : Int) -> Int64 {
-  let mut acc = 1L
-  let mut i = 0
-  while i < iters {
-    acc = (acc * 1103515245L + 12345L) & 0x7fffffffL
-    i = i + 1
-  }
-  acc
-}
 
-pub fn main(_world : World) -> Int {
-  let mut total = 0L
-  let mut round = 0
-  while round < 40 {
-    total = total + burn_cpu(1000000)
-    round = round + 1
-  }
-  if total >= 0L { 0 } else { 1 }
-}
-EOF
-
-CPU_JSON="$("$PIONC" run --profile=cpu --json "$TMP/cpu_hot.pion")"
-printf '%s' "$CPU_JSON" | python3 -c '
+CPU_JSON="$("$PIONC" run --profile=cpu --json "$CPU_HOT")"
+printf '%s' "$CPU_JSON" | python3 -S -c '
 import json, sys
 d = json.load(sys.stdin)
 assert d["schema_version"] == 1, d
@@ -154,7 +188,7 @@ print("OK cpu: stack_mode=%s samples=%d top=%s" % (d["cpu_stack_mode"], total_sa
 '
 
 echo "=== [3/6] Planted String Alloc Storm -> H_STRING_ALLOC_STORM + Optimized Negative Control + diff ==="
-cat > "$TMP/storm.pion" <<'EOF'
+wf > "$TMP/storm.pion" <<'EOF'
 fn build_report(n : Int) -> Int {
   let mut total = 0
   let mut i = 0
@@ -172,7 +206,7 @@ pub fn main(_world : World) -> Int {
 }
 EOF
 
-cat > "$TMP/storm_opt.pion" <<'EOF'
+wf > "$TMP/storm_opt.pion" <<'EOF'
 fn build_report(n : Int) -> Int {
   let prefix = "record_payload_prefix_"
   let suffix = "_suffix_data_block"
@@ -200,7 +234,7 @@ EOF
 SUMMARY_JSON="$("$PIONC" profile summary "$TMP/storm_base.json" --top 5 --sort alloc_bytes --json)"
 DIFF_JSON="$("$PIONC" profile diff "$TMP/storm_base.json" "$TMP/storm_opt.json" --json)"
 
-python3 - "$TMP/storm_base.json" "$TMP/storm_opt.json" "$SUMMARY_JSON" "$DIFF_JSON" <<'PY'
+python3 -S - "$TMP/storm_base.json" "$TMP/storm_opt.json" "$SUMMARY_JSON" "$DIFF_JSON" <<'PY'
 import json, sys
 base = json.load(open(sys.argv[1]))
 opt = json.load(open(sys.argv[2]))
@@ -224,35 +258,12 @@ print(f"OK storm->opt: base_alloc={base['managed']['alloc_bytes']}B -> opt_alloc
 PY
 
 echo "=== [4/6] Native pionc bench (--iters 1 --samples 1 --save/--compare + --profile=alloc window) ==="
-cat > "$TMP/bench_sample.pion" <<'EOF'
-fn helper_alloc(k : Int) -> Int {
-  let s = "bench_item_" + k.to_string()
-  s.length()
-}
 
-bench "work" {
-  let setup_items : Array[String] = []
-  let mut si = 0
-  while si < 500 {
-    setup_items.push("setup_noise_string_" + si.to_string())
-    si = si + 1
-  }
-  let base_len = setup_items.length()
-  bench_loop {
-    black_box(helper_alloc(base_len))
-  }
-}
+BENCH_JSON="$("$PIONC" bench --iters 1 --samples 1 --json --save "$TMP/bench_base.json" "$BENCH_SAMPLE")"
+CMP_JSON="$("$PIONC" bench --iters 1 --samples 1 --json --compare "$TMP/bench_base.json" "$BENCH_SAMPLE")"
+BENCH_PROF_JSON="$("$PIONC" bench --profile=alloc --sample-rate 1 --iters 5 --json "$BENCH_SAMPLE")"
 
-pub fn main(_world : World) -> Int {
-  0
-}
-EOF
-
-BENCH_JSON="$("$PIONC" bench --iters 1 --samples 1 --json --save "$TMP/bench_base.json" "$TMP/bench_sample.pion")"
-CMP_JSON="$("$PIONC" bench --iters 1 --samples 1 --json --compare "$TMP/bench_base.json" "$TMP/bench_sample.pion")"
-BENCH_PROF_JSON="$("$PIONC" bench --profile=alloc --sample-rate 1 --iters 5 --json "$TMP/bench_sample.pion")"
-
-python3 - "$BENCH_JSON" "$CMP_JSON" "$BENCH_PROF_JSON" <<'PY'
+python3 -S - "$BENCH_JSON" "$CMP_JSON" "$BENCH_PROF_JSON" <<'PY'
 import json, sys
 b = json.loads(sys.argv[1])
 c = json.loads(sys.argv[2])
@@ -284,21 +295,21 @@ PY
 # Build profile: `pionc bench` builds only `--release` (accepted, the default),
 # refuses `--dev`, and says which profile it measured (JSON and text); a
 # baseline saved before `build_profile` existed still compares.
-REL_JSON="$("$PIONC" bench --release --iters 1 --samples 1 --json "$TMP/bench_sample.pion")"
-REL_TXT="$("$PIONC" bench --iters 1 --samples 1 "$TMP/bench_sample.pion")"
+REL_JSON="$("$PIONC" bench --release --iters 1 --samples 1 --json "$BENCH_SAMPLE")"
+REL_TXT="$("$PIONC" bench --iters 1 --samples 1 "$BENCH_SAMPLE")"
 DEV_RC=0
-DEV_JSON="$("$PIONC" bench --dev --iters 1 --samples 1 --json "$TMP/bench_sample.pion")" || DEV_RC=$?
+DEV_JSON="$("$PIONC" bench --dev --iters 1 --samples 1 --json "$BENCH_SAMPLE")" || DEV_RC=$?
 [ "$DEV_RC" -ne 0 ] || { echo "FAIL: pionc bench --dev exited 0" >&2; exit 1; }
 # Errors found while parsing are JSON whatever the argument order.
 for args in "--json --dev" "--dev --json" "--json --profile=zz" "--profile=zz --json"; do
   # shellcheck disable=SC2086
-  ORD_OUT="$("$PIONC" bench $args "$TMP/bench_sample.pion" 2>&1)" && { echo "FAIL: pionc bench $args exited 0" >&2; exit 1; }
-  printf '%s' "$ORD_OUT" | python3 -c 'import json, sys; d = json.loads(sys.stdin.read()); assert d["ok"] is False and d["error"], d' ||
+  ORD_OUT="$("$PIONC" bench $args "$BENCH_SAMPLE" 2>&1)" && { echo "FAIL: pionc bench $args exited 0" >&2; exit 1; }
+  printf '%s' "$ORD_OUT" | python3 -S -c 'import json, sys; d = json.loads(sys.stdin.read()); assert d["ok"] is False and d["error"], d' ||
     { echo "FAIL: pionc bench $args did not print a JSON error: $ORD_OUT" >&2; exit 1; }
 done
 sed 's/"build_profile":"release",//' "$TMP/bench_base.json" > "$TMP/bench_base_old.json"
-OLD_CMP="$("$PIONC" bench --iters 1 --samples 1 --json --compare "$TMP/bench_base_old.json" "$TMP/bench_sample.pion")"
-python3 - "$BENCH_JSON" "$CMP_JSON" "$REL_JSON" "$REL_TXT" "$DEV_JSON" "$OLD_CMP" "$TMP/bench_base_old.json" <<'PY'
+OLD_CMP="$("$PIONC" bench --iters 1 --samples 1 --json --compare "$TMP/bench_base_old.json" "$BENCH_SAMPLE")"
+python3 -S - "$BENCH_JSON" "$CMP_JSON" "$REL_JSON" "$REL_TXT" "$DEV_JSON" "$OLD_CMP" "$TMP/bench_base_old.json" <<'PY'
 import json, sys
 b, c, r = (json.loads(sys.argv[i]) for i in (1, 2, 3))
 txt, dev, old = sys.argv[4], json.loads(sys.argv[5]), json.loads(sys.argv[6])
@@ -315,10 +326,10 @@ PY
 # --profile=counters: the default --profile bench binary (no new cache entry),
 # run with PION_PROF_MODES=0 (no SIGPROF, no alloc/RC hooks), hardware
 # instruction/cycle counters only, over the bench_loop window.
-"$PIONC" bench --profile --sample-rate 1 --iters 5 --json "$TMP/bench_sample.pion" > /dev/null
+"$PIONC" bench --profile --sample-rate 1 --iters 5 --json "$BENCH_SAMPLE" > /dev/null
 BB_BEFORE="$(ls "$PION_CACHE_DIR/benchbin" | wc -l | tr -d ' ')"
-CNT_A="$("$PIONC" bench --profile=counters --iters 5 --profile-out "$TMP/cnt_a.json" --json "$TMP/bench_sample.pion")"
-CNT_B="$("$PIONC" bench --profile=counters --iters 50 --profile-out "$TMP/cnt_b.json" --json "$TMP/bench_sample.pion")"
+CNT_A="$("$PIONC" bench --profile=counters --iters 5 --profile-out "$TMP/cnt_a.json" --json "$BENCH_SAMPLE")"
+CNT_B="$("$PIONC" bench --profile=counters --iters 50 --profile-out "$TMP/cnt_b.json" --json "$BENCH_SAMPLE")"
 BB_AFTER="$(ls "$PION_CACHE_DIR/benchbin" | wc -l | tr -d ' ')"
 [ "$BB_BEFORE" = "$BB_AFTER" ] || {
   echo "FAIL: --profile=counters added bench binary cache entries ($BB_BEFORE -> $BB_AFTER)" >&2
@@ -327,7 +338,7 @@ BB_AFTER="$(ls "$PION_CACHE_DIR/benchbin" | wc -l | tr -d ' ')"
 CNT_DIFF="$("$PIONC" profile diff "$TMP/cnt_a.json" "$TMP/cnt_b.json" --json)"
 CNT_DIFF_TXT="$("$PIONC" profile diff "$TMP/cnt_a.json" "$TMP/cnt_b.json")"
 CNT_SUM_TXT="$("$PIONC" profile summary "$TMP/cnt_a.json")"
-python3 - "$CNT_A" "$CNT_B" "$CNT_DIFF" "$CNT_DIFF_TXT" "$CNT_SUM_TXT" <<'PY'
+python3 -S - "$CNT_A" "$CNT_B" "$CNT_DIFF" "$CNT_DIFF_TXT" "$CNT_SUM_TXT" <<'PY'
 import json, sys
 a = json.loads(sys.argv[1])
 b = json.loads(sys.argv[2])
@@ -357,12 +368,193 @@ else:
 print(f"OK bench --profile=counters: hw_counters_ok={ok} inst={a['hw_instructions']} -> {b['hw_instructions']} cycles={a['hw_cycles']} -> {b['hw_cycles']}")
 PY
 
+echo "=== [6/6] Error Gates & Help (E_PROFILE_STRIPPED, E_PROFILE_UNSUPPORTED_TARGET, PION_RT_LIB conflict) ==="
+STRIP_ERR="$("$PIONC" build --profile -Wl,-x -o "$TMP/stripped_bin" "$ALLOC_RC" 2>&1 || true)"
+printf '%s' "$STRIP_ERR" | grep -q 'E_PROFILE_STRIPPED' || {
+  echo "FAIL: expected E_PROFILE_STRIPPED, got: $STRIP_ERR" >&2
+  exit 1
+}
+
+WIN_ERR="$("$PIONC" build --profile --target amd64_win -o "$TMP/win_bin" "$ALLOC_RC" 2>&1 || true)"
+printf '%s' "$WIN_ERR" | grep -q 'E_PROFILE_UNSUPPORTED_TARGET' || {
+  echo "FAIL: expected E_PROFILE_UNSUPPORTED_TARGET, got: $WIN_ERR" >&2
+  exit 1
+}
+
+CNT_WASM_ERR="$("$PIONC" run --target wasm32 --profile=counters --json "$ALLOC_RC" 2>&1 || true)"
+printf '%s' "$CNT_WASM_ERR" | grep -q 'E_PROFILE_UNSUPPORTED_TARGET' || {
+  echo "FAIL: expected E_PROFILE_UNSUPPORTED_TARGET for wasm32 --profile=counters, got: $CNT_WASM_ERR" >&2
+  exit 1
+}
+
+CNT_WASM_BUILD_ERR="$("$PIONC" build --target wasm32 --profile=counters -o "$TMP/cnt_wasm.wasm" "$ALLOC_RC" 2>&1 || true)"
+printf '%s' "$CNT_WASM_BUILD_ERR" | grep -q 'E_PROFILE_UNSUPPORTED_TARGET' || {
+  echo "FAIL: expected E_PROFILE_UNSUPPORTED_TARGET for build --target wasm32 --profile=counters, got: $CNT_WASM_BUILD_ERR" >&2
+  exit 1
+}
+if [ -e "$TMP/cnt_wasm.wasm" ]; then
+  echo "FAIL: build --target wasm32 --profile=counters wrote an output" >&2
+  exit 1
+fi
+
+RT_ERR="$(env -u PION_RT_PROF_LIB -u PION_RT_CLI_PROF_LIB PION_RT_LIB="$TMP/fake.a" "$PIONC" build --profile -o "$TMP/rt_bin" "$ALLOC_RC" 2>&1 || true)"
+printf '%s' "$RT_ERR" | grep -q 'E_PROFILE_RT_CONFLICT' || {
+  echo "FAIL: expected E_PROFILE_RT_CONFLICT, got: $RT_ERR" >&2
+  exit 1
+}
+
+"$PIONC" profile --help | grep -q 'pionc profile summary'
+"$PIONC" bench --help | grep -q 'pionc bench'
+
+# CAS-hit .syms sidecar: warm CAS with --release first, then run --profile=alloc
+wf > "$TMP/cas_syms.pion" <<'EOF'
+fn cas_alloc_fn(n : Int) -> Int {
+  let mut acc = 0
+  let mut i = 0
+  while i < n {
+    let s = "cas_sym_item_" + i.to_string()
+    acc = acc + s.length()
+    i = i + 1
+  }
+  acc
+}
+pub fn main(_world : World) -> Int {
+  if cas_alloc_fn(50) > 0 { 0 } else { 1 }
+}
+EOF
+"$PIONC" run --release "$TMP/cas_syms.pion" > /dev/null
+CAS_PROF_JSON="$("$PIONC" run --profile=alloc --sample-rate 1 --json "$TMP/cas_syms.pion")"
+python3 -S - "$CAS_PROF_JSON" <<'PY'
+import json, sys
+d = json.loads(sys.argv[1])
+matches = [f for f in d["top_functions"] if "cas_alloc_fn" in f["name"]]
+assert matches and matches[0]["file"].endswith("cas_syms.pion") and matches[0]["line"] == 1, f"CAS hit lost file/line: {d['top_functions']}"
+print("OK CAS-hit .syms:", matches[0]["name"], matches[0]["file"], matches[0]["line"])
+PY
+
+# A user `extern "C"` export whose C name has a runtime prefix (`pion_str_`)
+# is user code: its `.syms` `extern` row outranks the bare-name guess, so it
+# keeps its own self allocation instead of being filed under runtime_std.
+wf > "$TMP/ext_rtname.pion" <<'EOF'
+pub extern "C" fn ext_mk(n : Int) -> Int = "pion_str_user_mk" {
+  let mut acc = 0
+  let mut i = 0
+  while i < n {
+    let s = "ext_item_" + i.to_string()
+    acc = acc + s.length()
+    i = i + 1
+  }
+  acc
+}
+pub fn main(_world : World) -> Int {
+  if ext_mk(50) > 0 { 0 } else { 1 }
+}
+EOF
+EXT_JSON="$("$PIONC" run --profile=alloc,rc --sample-rate 1 --json "$TMP/ext_rtname.pion")"
+python3 -S - "$EXT_JSON" <<'PY'
+import json, sys
+d = json.loads(sys.argv[1])
+m = [f for f in d["top_functions"] if f["name"] == "ext_mk"]
+assert m, "user extern missing: %s" % d["top_functions"]
+f = m[0]
+assert f["category"] == "user" and f["self_alloc_bytes"] > 0, "user extern misfiled: %s" % f
+assert f["file"].endswith("ext_rtname.pion") and f["line"] == 1, f
+print("OK user extern with runtime-prefixed C name: category=%s self_alloc_bytes=%d" % (f["category"], f["self_alloc_bytes"]))
+PY
+
+# Default build must not silently swallow -s when --profile is absent
+if "$PIONC" build -s "$TMP/cas_syms.pion" >/dev/null 2>&1; then
+  echo "FAIL: pionc build -s without --profile should fail (baseline behavior)" >&2
+  exit 1
+fi
+
+# Native build_modes accuracy: --profile=alloc binary run with PION_PROF_MODES=4 must report rc_partial=true
+"$PIONC" build --profile=alloc -o "$TMP/alloc_only_bin" "$ALLOC_RC"
+PION_PROF_OUT="$TMP/rc_partial.raw" PION_PROF_MODES=4 PION_PROF_SAMPLE_RATE=1 "$TMP/alloc_only_bin"
+RCP_JSON="$("$PIONC" profile summary "$TMP/rc_partial.raw" --json)"
+
+# Immortal RC elimination must NOT be disabled by #ps: site tags under --profile=rc
+wf > "$TMP/immortal_rc.pion" <<'EOF'
+fn pick(i : Int) -> String {
+  if i % 2 == 0 { "alpha_immortal" } else { "beta_immortal" }
+}
+
+pub fn main(_world : World) -> Int {
+  let mut sum = 0
+  let mut i = 0
+  while i < 1000 {
+    let s = pick(i)
+    let t = s
+    sum = sum + t.length()
+    i = i + 1
+  }
+  if sum > 0 { 0 } else { 1 }
+}
+EOF
+IMM_JSON="$("$PIONC" run --release --profile=rc --sample-rate 1 --json "$TMP/immortal_rc.pion")"
+python3 -S - "$IMM_JSON" <<'PY'
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["rc"]["immortal"] == 0, f"#ps: site tags broke static immortal RC elision: rc={d['rc']}"
+print("OK immortal_rc: rc.immortal=0 (static immortal RC elimination preserved under --profile=rc)")
+PY
+python3 -S - "$RCP_JSON" <<'PY'
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["build_modes"] == 3, f"expected build_modes==3 for --profile=alloc binary, got {d['build_modes']}"
+assert d["rc_partial"] is True, f"expected rc_partial==True when running RC mode on alloc-only binary, got {d}"
+print("OK native build_modes=3 rc_partial=True")
+PY
+
+# Multi-RC setup locals must stay alive across bench_loop and teardown (Native + Wasm32).
+# Uses --iters 5 (multiple iterations, still <1ms) to reliably exercise loop-backedge RC lifetime.
+wf > "$TMP/multi_rc_bench.pion" <<'EOF'
+fn pair_len(a : String, b : String) -> Int {
+  a.length() + b.length()
+}
+
+bench "multi_rc_setup" {
+  let n = 42
+  let a = "hello_world_" + n.to_string()
+  let b = "foobar_baz_" + n.to_string()
+  let mut acc = 0
+  bench_loop {
+    acc = acc + pair_len(a, b)
+    black_box(acc)
+  }
+  if a.length() + b.length() == 0 { abort("bad_setup") }
+}
+EOF
+MULTI_RC_JSON="$("$PIONC" bench --iters 5 --samples 1 --json "$TMP/multi_rc_bench.pion")"
+python3 -S - "$MULTI_RC_JSON" <<'PY'
+import json, sys
+d = json.loads(sys.argv[1])
+assert len(d["benchmarks"]) == 1 and d["benchmarks"][0]["name"] == "multi_rc_setup", d
+print("OK native multi-RC bench setup:", d["benchmarks"][0]["name"])
+PY
+if command -v node >/dev/null 2>&1; then
+  WASM_MULTI_RC_JSON="$("$PIONC" bench --target wasm32 --iters 5 --samples 1 --json "$TMP/multi_rc_bench.pion")"
+  python3 -S - "$WASM_MULTI_RC_JSON" <<'PY'
+import json, sys
+d = json.loads(sys.argv[1])
+assert len(d["benchmarks"]) == 1 and d["benchmarks"][0]["name"] == "multi_rc_setup", d
+print("OK wasm32 multi-RC bench setup:", d["benchmarks"][0]["name"])
+PY
+fi
+}
+
+prof_half_b() {
+TMP="$TMP_DIR"
+ALLOC_RC="$FIX_DIR/fixtures/alloc_rc.pion"
+CPU_HOT="$FIX_DIR/fixtures/cpu_hot.pion"
+BENCH_SAMPLE="$FIX_DIR/fixtures/bench_sample.pion"
+
 echo "=== [5/6] Wasm32 --profile=alloc,rc + --profile=cpu + pionc bench --target wasm32 ==="
 if command -v node >/dev/null 2>&1; then
-  WASM_ALLOC_JSON="$("$PIONC" run --target wasm32 --profile=alloc,rc --retained --sample-rate 1 --json "$TMP/alloc_rc.pion")"
-  WASM_CPU_JSON="$("$PIONC" run --target wasm32 --profile=cpu --json "$TMP/cpu_hot.pion")"
-  WASM_BENCH_JSON="$("$PIONC" bench --target wasm32 --iters 1 --samples 1 --json "$TMP/bench_sample.pion")"
-  python3 - "$WASM_ALLOC_JSON" "$WASM_CPU_JSON" "$WASM_BENCH_JSON" <<'PY'
+  WASM_ALLOC_JSON="$("$PIONC" run --target wasm32 --profile=alloc,rc --retained --sample-rate 1 --json "$ALLOC_RC")"
+  WASM_CPU_JSON="$("$PIONC" run --target wasm32 --profile=cpu --json "$CPU_HOT")"
+  WASM_BENCH_JSON="$("$PIONC" bench --target wasm32 --iters 1 --samples 1 --json "$BENCH_SAMPLE")"
+  python3 -S - "$WASM_ALLOC_JSON" "$WASM_CPU_JSON" "$WASM_BENCH_JSON" <<'PY'
 import json, sys
 wa = json.loads(sys.argv[1])
 wc = json.loads(sys.argv[2])
@@ -384,46 +576,8 @@ else
   echo "SKIP wasm32 (node not on PATH)"
 fi
 
-echo "=== [6/6] Error Gates & Help (E_PROFILE_STRIPPED, E_PROFILE_UNSUPPORTED_TARGET, PION_RT_LIB conflict) ==="
-STRIP_ERR="$("$PIONC" build --profile -Wl,-x -o "$TMP/stripped_bin" "$TMP/alloc_rc.pion" 2>&1 || true)"
-printf '%s' "$STRIP_ERR" | grep -q 'E_PROFILE_STRIPPED' || {
-  echo "FAIL: expected E_PROFILE_STRIPPED, got: $STRIP_ERR" >&2
-  exit 1
-}
-
-WIN_ERR="$("$PIONC" build --profile --target amd64_win -o "$TMP/win_bin" "$TMP/alloc_rc.pion" 2>&1 || true)"
-printf '%s' "$WIN_ERR" | grep -q 'E_PROFILE_UNSUPPORTED_TARGET' || {
-  echo "FAIL: expected E_PROFILE_UNSUPPORTED_TARGET, got: $WIN_ERR" >&2
-  exit 1
-}
-
-CNT_WASM_ERR="$("$PIONC" run --target wasm32 --profile=counters --json "$TMP/alloc_rc.pion" 2>&1 || true)"
-printf '%s' "$CNT_WASM_ERR" | grep -q 'E_PROFILE_UNSUPPORTED_TARGET' || {
-  echo "FAIL: expected E_PROFILE_UNSUPPORTED_TARGET for wasm32 --profile=counters, got: $CNT_WASM_ERR" >&2
-  exit 1
-}
-
-CNT_WASM_BUILD_ERR="$("$PIONC" build --target wasm32 --profile=counters -o "$TMP/cnt_wasm.wasm" "$TMP/alloc_rc.pion" 2>&1 || true)"
-printf '%s' "$CNT_WASM_BUILD_ERR" | grep -q 'E_PROFILE_UNSUPPORTED_TARGET' || {
-  echo "FAIL: expected E_PROFILE_UNSUPPORTED_TARGET for build --target wasm32 --profile=counters, got: $CNT_WASM_BUILD_ERR" >&2
-  exit 1
-}
-if [ -e "$TMP/cnt_wasm.wasm" ]; then
-  echo "FAIL: build --target wasm32 --profile=counters wrote an output" >&2
-  exit 1
-fi
-
-RT_ERR="$(env -u PION_RT_PROF_LIB -u PION_RT_CLI_PROF_LIB PION_RT_LIB="$TMP/fake.a" "$PIONC" build --profile -o "$TMP/rt_bin" "$TMP/alloc_rc.pion" 2>&1 || true)"
-printf '%s' "$RT_ERR" | grep -q 'E_PROFILE_RT_CONFLICT' || {
-  echo "FAIL: expected E_PROFILE_RT_CONFLICT, got: $RT_ERR" >&2
-  exit 1
-}
-
-"$PIONC" profile --help | grep -q 'pionc profile summary'
-"$PIONC" bench --help | grep -q 'pionc bench'
-
 echo "=== [7/7] Regression Gates (bench+test index, CAS-hit .syms, strip pass-through, rc_partial, multi-bench --profile) ==="
-cat > "$TMP/mixed_bt.pion" <<'EOF'
+wf > "$TMP/mixed_bt.pion" <<'EOF'
 bench "b_first" {
   let x = 1 + 1
   let _ = black_box(x)
@@ -443,7 +597,7 @@ test "t_fail" {
 }
 EOF
 MIXED_JSON="$("$PIONC" test --json "$TMP/mixed_bt.pion" || true)"
-python3 - "$MIXED_JSON" <<'PY'
+python3 -S - "$MIXED_JSON" <<'PY'
 import json, sys
 d = json.loads(sys.argv[1])
 assert d["passed"] == 1 and d["failed"] == 1, d
@@ -459,7 +613,7 @@ fi
 
 # `--filter` parity with `pionc test`: repeated literal OR, zero matches fail
 # unless --allow-empty, a bare --filter is an error, `|` gets a not-a-regex hint.
-cat > "$TMP/filter_bench.pion" <<'EOF'
+wf > "$TMP/filter_bench.pion" <<'EOF'
 fn filter_alloc(k : Int) -> Int {
   let s = "filter_item_" + k.to_string()
   s.length()
@@ -503,7 +657,7 @@ BARE_JSON="$("$PIONC" bench --iters 1 --samples 1 --json "$FB" --filter 2>/dev/n
 AMB_RC=0
 AMB_JSON="$("$PIONC" bench --profile=alloc --iters 1 --json --filter alpha --filter beta "$FB" 2>/dev/null)" || AMB_RC=$?
 EXACT_JSON="$("$PIONC" bench --profile=alloc --sample-rate 1 --iters 3 --json --filter alpha --filter alpha_ "$FB")"
-python3 - "$OR_JSON" "$OR_TXT" "$NONE_RC" "$NONE_JSON" "$NONE_TXT_RC" "$NONE_TXT" "$PIPE_RC" "$PIPE_JSON" \
+python3 -S - "$OR_JSON" "$OR_TXT" "$NONE_RC" "$NONE_JSON" "$NONE_TXT_RC" "$NONE_TXT" "$PIPE_RC" "$PIPE_JSON" \
   "$EMPTY_JSON" "$EMPTY_TXT" "$BARE_RC" "$BARE_JSON" "$AMB_RC" "$AMB_JSON" "$EXACT_JSON" <<'PY'
 import json, sys
 a = sys.argv
@@ -537,12 +691,12 @@ PY
 # `pionc bench` skips `*_test.pion` (SPEC.md §3.2, §5.8): when it discovers no
 # bench at all, it says how many test files it skipped and where benches go.
 mkdir -p "$TMP/tbh/pkg/src" "$TMP/tbh/dir" "$TMP/tbh/prod/src"
-cat > "$TMP/tbh/pkg/pion.toml" <<'EOF'
+wf > "$TMP/tbh/pkg/pion.toml" <<'EOF'
 [package]
 name = "tbh_pkg"
 version = "0.1.0"
 EOF
-cat > "$TMP/tbh/pkg/src/main.pion" <<'EOF'
+wf > "$TMP/tbh/pkg/src/main.pion" <<'EOF'
 pub fn tbh_value(n : Int) -> Int {
   n + 1
 }
@@ -551,7 +705,7 @@ pub fn main(_world : World) -> Int {
   if tbh_value(1) == 2 { 0 } else { 1 }
 }
 EOF
-cat > "$TMP/tbh/pkg/src/foo_test.pion" <<'EOF'
+wf > "$TMP/tbh/pkg/src/foo_test.pion" <<'EOF'
 bench "hidden_b" {
   bench_loop {
     black_box(tbh_value(3))
@@ -562,7 +716,7 @@ cp "$TMP/tbh/pkg/src/main.pion" "$TMP/tbh/dir/lib.pion"
 cp "$TMP/tbh/pkg/src/foo_test.pion" "$TMP/tbh/dir/foo_test.pion"
 cp "$TMP/tbh/pkg/pion.toml" "$TMP/tbh/prod/pion.toml"
 cat "$TMP/tbh/pkg/src/main.pion" > "$TMP/tbh/prod/src/main.pion"
-cat >> "$TMP/tbh/prod/src/main.pion" <<'EOF'
+wf >> "$TMP/tbh/prod/src/main.pion" <<'EOF'
 
 bench "visible_b" {
   bench_loop {
@@ -588,7 +742,7 @@ if command -v node >/dev/null 2>&1; then
   "$PIONC" bench --target wasm32 --iters 1 --samples 1 "$TBH" >/dev/null 2>"$TMP/tbh/wasm.err"
   echo wasm >"$TMP/tbh/wasm.ran"
 fi
-python3 - "$TMP/tbh" "$TBH_F_RC" "$TBH_FJ_RC" "$TBH_P_RC" <<'PY'
+python3 -S - "$TMP/tbh" "$TBH_F_RC" "$TBH_FJ_RC" "$TBH_P_RC" <<'PY'
 import json, os, sys
 d = sys.argv[1]
 rd = lambda n: open(os.path.join(d, n)).read()
@@ -611,151 +765,15 @@ if os.path.exists(os.path.join(d, "wasm.ran")):
 print("OK bench skips *_test.pion: text note, clean --json, --filter error hint, manifestless dir, no hint when benches exist or for a file target")
 PY
 
-# CAS-hit .syms sidecar: warm CAS with --release first, then run --profile=alloc
-cat > "$TMP/cas_syms.pion" <<'EOF'
-fn cas_alloc_fn(n : Int) -> Int {
-  let mut acc = 0
-  let mut i = 0
-  while i < n {
-    let s = "cas_sym_item_" + i.to_string()
-    acc = acc + s.length()
-    i = i + 1
-  }
-  acc
-}
-pub fn main(_world : World) -> Int {
-  if cas_alloc_fn(50) > 0 { 0 } else { 1 }
-}
-EOF
-"$PIONC" run --release "$TMP/cas_syms.pion" > /dev/null
-CAS_PROF_JSON="$("$PIONC" run --profile=alloc --sample-rate 1 --json "$TMP/cas_syms.pion")"
-python3 - "$CAS_PROF_JSON" <<'PY'
-import json, sys
-d = json.loads(sys.argv[1])
-matches = [f for f in d["top_functions"] if "cas_alloc_fn" in f["name"]]
-assert matches and matches[0]["file"].endswith("cas_syms.pion") and matches[0]["line"] == 1, f"CAS hit lost file/line: {d['top_functions']}"
-print("OK CAS-hit .syms:", matches[0]["name"], matches[0]["file"], matches[0]["line"])
-PY
-
-# A user `extern "C"` export whose C name has a runtime prefix (`pion_str_`)
-# is user code: its `.syms` `extern` row outranks the bare-name guess, so it
-# keeps its own self allocation instead of being filed under runtime_std.
-cat > "$TMP/ext_rtname.pion" <<'EOF'
-pub extern "C" fn ext_mk(n : Int) -> Int = "pion_str_user_mk" {
-  let mut acc = 0
-  let mut i = 0
-  while i < n {
-    let s = "ext_item_" + i.to_string()
-    acc = acc + s.length()
-    i = i + 1
-  }
-  acc
-}
-pub fn main(_world : World) -> Int {
-  if ext_mk(50) > 0 { 0 } else { 1 }
-}
-EOF
-EXT_JSON="$("$PIONC" run --profile=alloc,rc --sample-rate 1 --json "$TMP/ext_rtname.pion")"
-python3 - "$EXT_JSON" <<'PY'
-import json, sys
-d = json.loads(sys.argv[1])
-m = [f for f in d["top_functions"] if f["name"] == "ext_mk"]
-assert m, "user extern missing: %s" % d["top_functions"]
-f = m[0]
-assert f["category"] == "user" and f["self_alloc_bytes"] > 0, "user extern misfiled: %s" % f
-assert f["file"].endswith("ext_rtname.pion") and f["line"] == 1, f
-print("OK user extern with runtime-prefixed C name: category=%s self_alloc_bytes=%d" % (f["category"], f["self_alloc_bytes"]))
-PY
-
-# Default build must not silently swallow -s when --profile is absent
-if "$PIONC" build -s "$TMP/cas_syms.pion" >/dev/null 2>&1; then
-  echo "FAIL: pionc build -s without --profile should fail (baseline behavior)" >&2
-  exit 1
-fi
-
-# Native build_modes accuracy: --profile=alloc binary run with PION_PROF_MODES=4 must report rc_partial=true
-"$PIONC" build --profile=alloc -o "$TMP/alloc_only_bin" "$TMP/alloc_rc.pion"
-PION_PROF_OUT="$TMP/rc_partial.raw" PION_PROF_MODES=4 PION_PROF_SAMPLE_RATE=1 "$TMP/alloc_only_bin"
-RCP_JSON="$("$PIONC" profile summary "$TMP/rc_partial.raw" --json)"
-
-# Immortal RC elimination must NOT be disabled by #ps: site tags under --profile=rc
-cat > "$TMP/immortal_rc.pion" <<'EOF'
-fn pick(i : Int) -> String {
-  if i % 2 == 0 { "alpha_immortal" } else { "beta_immortal" }
-}
-
-pub fn main(_world : World) -> Int {
-  let mut sum = 0
-  let mut i = 0
-  while i < 1000 {
-    let s = pick(i)
-    let t = s
-    sum = sum + t.length()
-    i = i + 1
-  }
-  if sum > 0 { 0 } else { 1 }
-}
-EOF
-IMM_JSON="$("$PIONC" run --release --profile=rc --sample-rate 1 --json "$TMP/immortal_rc.pion")"
-python3 - "$IMM_JSON" <<'PY'
-import json, sys
-d = json.loads(sys.argv[1])
-assert d["rc"]["immortal"] == 0, f"#ps: site tags broke static immortal RC elision: rc={d['rc']}"
-print("OK immortal_rc: rc.immortal=0 (static immortal RC elimination preserved under --profile=rc)")
-PY
-python3 - "$RCP_JSON" <<'PY'
-import json, sys
-d = json.loads(sys.argv[1])
-assert d["build_modes"] == 3, f"expected build_modes==3 for --profile=alloc binary, got {d['build_modes']}"
-assert d["rc_partial"] is True, f"expected rc_partial==True when running RC mode on alloc-only binary, got {d}"
-print("OK native build_modes=3 rc_partial=True")
-PY
-
-# Multi-RC setup locals must stay alive across bench_loop and teardown (Native + Wasm32).
-# Uses --iters 5 (multiple iterations, still <1ms) to reliably exercise loop-backedge RC lifetime.
-cat > "$TMP/multi_rc_bench.pion" <<'EOF'
-fn pair_len(a : String, b : String) -> Int {
-  a.length() + b.length()
-}
-
-bench "multi_rc_setup" {
-  let n = 42
-  let a = "hello_world_" + n.to_string()
-  let b = "foobar_baz_" + n.to_string()
-  let mut acc = 0
-  bench_loop {
-    acc = acc + pair_len(a, b)
-    black_box(acc)
-  }
-  if a.length() + b.length() == 0 { abort("bad_setup") }
-}
-EOF
-MULTI_RC_JSON="$("$PIONC" bench --iters 5 --samples 1 --json "$TMP/multi_rc_bench.pion")"
-python3 - "$MULTI_RC_JSON" <<'PY'
-import json, sys
-d = json.loads(sys.argv[1])
-assert len(d["benchmarks"]) == 1 and d["benchmarks"][0]["name"] == "multi_rc_setup", d
-print("OK native multi-RC bench setup:", d["benchmarks"][0]["name"])
-PY
-if command -v node >/dev/null 2>&1; then
-  WASM_MULTI_RC_JSON="$("$PIONC" bench --target wasm32 --iters 5 --samples 1 --json "$TMP/multi_rc_bench.pion")"
-  python3 - "$WASM_MULTI_RC_JSON" <<'PY'
-import json, sys
-d = json.loads(sys.argv[1])
-assert len(d["benchmarks"]) == 1 and d["benchmarks"][0]["name"] == "multi_rc_setup", d
-print("OK wasm32 multi-RC bench setup:", d["benchmarks"][0]["name"])
-PY
-fi
-
 # Two packages with two closures each: every closure on the stack keeps its own row and its
 # own package's file:line (unit-local closure symbols may repeat across units).
 mkdir -p "$TMP/xclo/app/src" "$TMP/xclo/dep/src"
-cat > "$TMP/xclo/dep/pion.toml" <<'EOF'
+wf > "$TMP/xclo/dep/pion.toml" <<'EOF'
 [package]
 name = "dep"
 version = "0.1.0"
 EOF
-cat > "$TMP/xclo/app/pion.toml" <<'EOF'
+wf > "$TMP/xclo/app/pion.toml" <<'EOF'
 [package]
 name = "app"
 version = "0.1.0"
@@ -763,7 +781,7 @@ version = "0.1.0"
 [dependencies]
 dep = { path = "../dep" }
 EOF
-cat > "$TMP/xclo/dep/src/lib.pion" <<'EOF'
+wf > "$TMP/xclo/dep/src/lib.pion" <<'EOF'
 pub fn dep_make(n : Int) -> Array[String] {
   let out : Array[String] = []
   let f = fn(i : Int) -> String { let s = "dep_a_" + i.to_string(); if s.length() > 0 { s } else { "" } }
@@ -778,7 +796,7 @@ pub fn dep_make(n : Int) -> Array[String] {
   out
 }
 EOF
-cat > "$TMP/xclo/app/src/main.pion" <<'EOF'
+wf > "$TMP/xclo/app/src/main.pion" <<'EOF'
 import "dep" as d
 
 fn app_make(n : Int) -> Array[String] {
@@ -805,7 +823,7 @@ EOF
 # the profiled build must still name every package's functions and closures.
 (cd "$TMP/xclo/app" && "$PIONC" build --release -o "$TMP/xclo_rel" .) > /dev/null
 XCLO_JSON="$(cd "$TMP/xclo/app" && "$PIONC" run --profile=alloc --sample-rate 1 --json .)"
-python3 - "$XCLO_JSON" <<'PY'
+python3 -S - "$XCLO_JSON" <<'PY'
 import json, sys
 d = json.loads(sys.argv[1])
 clo = [f for f in d["top_functions"] if f["name"].startswith("closure#")]
@@ -834,7 +852,7 @@ PY
 mkdir -p "$TMP/xsame/app/src" "$TMP/xsame/dep/src"
 cp "$TMP/xclo/dep/pion.toml" "$TMP/xsame/dep/pion.toml"
 cp "$TMP/xclo/app/pion.toml" "$TMP/xsame/app/pion.toml"
-cat > "$TMP/xsame/dep/src/lib.pion" <<'EOF'
+wf > "$TMP/xsame/dep/src/lib.pion" <<'EOF'
 pub fn dep_make(n : Int) -> Array[String] {
   let out : Array[String] = []
   let g = fn(i : Int) -> String { let s = "n" + i.to_string(); if s.length() > 0 { s } else { "" } }
@@ -847,7 +865,7 @@ pub fn dep_make(n : Int) -> Array[String] {
   out
 }
 EOF
-cat > "$TMP/xsame/app/src/main.pion" <<'EOF'
+wf > "$TMP/xsame/app/src/main.pion" <<'EOF'
 import "dep" as d
 
 fn app_make(n : Int) -> Array[String] {
@@ -870,7 +888,7 @@ pub fn main(_world : World) -> Int {
 EOF
 XSAME_JSON="$(cd "$TMP/xsame/app" && "$PIONC" run --profile=alloc --sample-rate 1 --json .)"
 XSAME_RC_JSON="$(cd "$TMP/xsame/app" && "$PIONC" run --profile=alloc,rc --sample-rate 1 --json .)"
-python3 - "$XSAME_JSON" "$XSAME_RC_JSON" <<'PY'
+python3 -S - "$XSAME_JSON" "$XSAME_RC_JSON" <<'PY'
 import json, sys
 d = json.loads(sys.argv[1])
 clo = [f for f in d["top_functions"] if f["name"].startswith("closure#")]
@@ -885,7 +903,7 @@ PY
 
 # Deep call stacks (100 non-tail frames) keep the entry frames: `main`'s
 # cumulative CPU covers every sample, nothing truncated (limit: 128 frames).
-cat > "$TMP/deep_cpu.pion" <<'EOF'
+wf > "$TMP/deep_cpu.pion" <<'EOF'
 fn burn(iters : Int) -> Int64 {
   let mut acc = 1L
   let mut i = 0
@@ -918,7 +936,7 @@ EOF
 # An exported PION_PROF_HZ is the --profile-hz default (it used to be replaced
 # by 997).
 DEEP_JSON="$(PION_PROF_HZ=500 "$PIONC" run --profile=cpu --json "$TMP/deep_cpu.pion")"
-python3 - "$DEEP_JSON" <<'PY'
+python3 -S - "$DEEP_JSON" <<'PY'
 import json, sys
 d = json.loads(sys.argv[1])
 assert d["effective_cpu_interval_us"] == 2000, "PION_PROF_HZ=500 ignored: %s" % d["effective_cpu_interval_us"]
@@ -931,6 +949,10 @@ assert mains and mains[0]["cum_cpu_pct"] > 99.0, "deep stack lost main: %s" % (m
 print("OK deep stacks: main cum=%.1f%% samples=%d observed_interval_us=%d" % (mains[0]["cum_cpu_pct"], d["total_cpu_samples"], d["observed_cpu_interval_us"]))
 PY
 
-T1_MS="$(python3 -c 'import time; print(int(time.time()*1000))')"
+}
+
+e2e_pair prof_half_a prof_half_b
+
+T1_MS="$(python3 -S -c 'import time; print(int(time.time()*1000))')"
 ELAPSED_MS=$((T1_MS - T0_MS))
 echo "ALL PROF & BENCH E2E TESTS PASSED in ${ELAPSED_MS}ms!"
