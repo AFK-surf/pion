@@ -817,3 +817,92 @@ test "lint: L_SILENT_TRY_DISCARD flags empty Result match without conflicting wi
   let lines = af_test_lines(src, "L_SILENT_TRY_DISCARD")
   lt_assert(lines == [2, 8], "expected [2, 8], got " + af_test_fmt(lines))
 }
+
+///|
+test "lint: L_DEBUG_ASSERT_IN_TEST is opt-in diagnostic-only and scopes to DTest and *_test.pion" {
+  lt_assert(lint_is_opt_in_rule("L_DEBUG_ASSERT_IN_TEST"), "opt-in rule recognized")
+  lt_assert(!lint_is_opt_in_rule("L_UNUSED_LOCAL"), "mandatory rule is not opt-in")
+  lt_assert(!lint_is_opt_in_rule("L_UNKNOWN"), "unknown rule is not opt-in")
+
+  let prod_src =
+    #|pub fn prod_fn(x : Int) -> Int {
+    #|  debug_assert(x >= 0, "prod")
+    #|  x
+    #|}
+    #|bench "prod bench" {
+    #|  bench_loop {
+    #|    debug_assert(false, "prod_bench")
+    #|  }
+    #|}
+    #|test "inline test" {
+    #|  let got = prod_fn(1)
+    #|  debug_assert(got == 1, "inline")
+    #|  debug_assert(true, { debug_assert(false, "nested"); "outer" })
+    #|}
+  let helper_src =
+    #|fn check_pos(x : Int) -> Unit {
+    #|  debug_assert(x > 0, "helper")
+    #|  match Some(x) {
+    #|    Some(v) => debug_assert(v > 0, "expr")
+    #|    None => ()
+    #|  }
+    #|}
+    #|extern "C" fn ext_helper(x : Int) -> Int = "ext_helper" {
+    #|  debug_assert(x >= 0, "ext")
+    #|  x
+    #|}
+    #|bench "test bench" {
+    #|  bench_loop {
+    #|    debug_assert(false, "test_bench")
+    #|  }
+    #|}
+    #|test "helper test" {
+    #|  check_pos(1)
+    #|  assert(ext_helper(1) == 1)
+    #|  debug_assert(true)
+    #|}
+  let paths = ["prod.pion", "helper_test.pion"]
+  let srcs = [prod_src, helper_src]
+
+  // 1. Default lint never emits L_DEBUG_ASSERT_IN_TEST (and zero E_*).
+  let def_diags = lint_source_files_with_imports("pkg", paths, srcs, [], false)
+  lt_assert(
+    def_diags.length() == 0,
+    "default lint must be completely clean: " + check_result_to_json(def_diags),
+  )
+
+  // 2. Opt-in lint reports DTest (never bench), *_test.pion helpers, and nested
+  //    debug_assert, never ordinary production functions, always with zero edits.
+  let opt_diags = lint_source_files_with_imports(
+    "pkg",
+    paths,
+    srcs,
+    [],
+    false,
+    enabled_rules=["L_DEBUG_ASSERT_IN_TEST"],
+  )
+  lt_assert(opt_diags.length() == 7, "expected exact 7 diagnostics: " + check_result_to_json(opt_diags))
+  let mut prod_hits = 0
+  let mut helper_hits = 0
+  for d in opt_diags {
+    lt_assert(
+      d.code == "L_DEBUG_ASSERT_IN_TEST" && d.edits.length() == 0,
+      "expected diagnostic-only L_DEBUG_ASSERT_IN_TEST with 0 edits: " + diagnostic_to_json(d),
+    )
+    if d.file == "prod.pion" {
+      lt_assert(
+        d.line == 12 || d.line == 13,
+        "expected prod.pion inline test lines 12/13 only, got " + d.line.to_string(),
+      )
+      prod_hits = prod_hits + 1
+    } else if d.file == "helper_test.pion" {
+      lt_assert(
+        d.line == 2 || d.line == 4 || d.line == 9 || d.line == 20,
+        "unexpected helper_test.pion line " + d.line.to_string(),
+      )
+      helper_hits = helper_hits + 1
+    }
+  }
+  lt_assert(prod_hits == 3, "expected 3 hits in prod.pion (incl. nested), got " + prod_hits.to_string())
+  lt_assert(helper_hits == 4, "expected 4 hits in helper_test.pion, got " + helper_hits.to_string())
+}

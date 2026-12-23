@@ -1502,4 +1502,361 @@ if not d.get("ok") or d.get("diagnostics"):
     sys.exit(f"FAIL: af_w23_neg expected clean lint, got {d}")
 PYEOF
 
-echo "[PASS] pionc_lint E2E: single-file, 2-round --fix + idempotency, fmt-clean, E_* fail-fast, workspace/dep isolation, *_test.pion, [targets], [verify] 10000-line, symlink guards, alternating alias, rollback, prod/test isolation, cross-target safety, read-only pion.lock, CLI guards, examples/, dogfood, debug_assert side-effect gate, antifootgun rules"
+# 14. Opt-in diagnostic-only `--rule L_DEBUG_ASSERT_IN_TEST`: unknown/missing rules rejected
+#     (incl. not swallowing flags), default lint zero-impact, accurate scoping (DTest, inline
+#     test, *_test.pion helper, nested debug_assert; never prod fn or bench), zero edits on
+#     --fix (while mandatory rules still fix), manifestless dir discovery (skipping nested
+#     sub-packages), and --workspace manifest member coverage.
+"$PIONC" lint --help | grep -q -- '--rule <code>' || fail "pionc lint --help missing --rule <code>"
+for BAD_ARGS in "--rule BOGUS" "--rule=BOGUS" "--rule" "--rule=" "--rule L_DEBUG_ASSERT_IN_TEST --rule BOGUS"; do
+  set +e
+  # shellcheck disable=SC2086
+  BAD_OUT="$("$PIONC" lint --json $BAD_ARGS "$SINGLE")"
+  BAD_RC=$?
+  set -e
+  [ "$BAD_RC" -ne 0 ] || fail "expected non-zero rc for pionc lint $BAD_ARGS: $BAD_OUT"
+  python3 - "$BAD_OUT" "$BAD_ARGS" <<'PYEOF'
+import json, sys
+d = json.loads(sys.argv[1])
+assert d.get("ok") is False, f"{sys.argv[2]}: expected ok=false JSON, got {d}"
+PYEOF
+done
+set +e
+BAD_SPACE_OUT="$("$PIONC" lint --json --rule "L_DEBUG_ASSERT_IN_TEST " "$SINGLE")"
+BAD_SPACE_RC=$?
+SWALLOW_JSON_OUT="$("$PIONC" lint --rule --json)"
+SWALLOW_JSON_RC=$?
+BARE_RULE_OUT="$("$PIONC" lint --json --rule)"
+BARE_RULE_RC=$?
+SWALLOW_FIX_OUT="$("$PIONC" lint --rule --fix --json)"
+SWALLOW_FIX_RC=$?
+BAD_FIX_OUT="$("$PIONC" lint --fix --json --rule BOGUS "$SINGLE")"
+BAD_FIX_RC=$?
+set -e
+[ "$BAD_SPACE_RC" -ne 0 ] || fail "expected non-zero rc for trailing-space --rule: $BAD_SPACE_OUT"
+[ "$SWALLOW_JSON_RC" -ne 0 ] || fail "expected non-zero rc for --rule --json: $SWALLOW_JSON_OUT"
+[ "$BARE_RULE_RC" -ne 0 ] || fail "expected non-zero rc for trailing bare --rule: $BARE_RULE_OUT"
+[ "$SWALLOW_FIX_RC" -ne 0 ] || fail "expected non-zero rc for --rule --fix --json: $SWALLOW_FIX_OUT"
+[ "$BAD_FIX_RC" -ne 0 ] || fail "expected non-zero rc for --fix --rule BOGUS: $BAD_FIX_OUT"
+python3 - "$BAD_SPACE_OUT" "$SWALLOW_JSON_OUT" "$BARE_RULE_OUT" "$SWALLOW_FIX_OUT" "$BAD_FIX_OUT" <<'PYEOF'
+import json, sys
+assert json.loads(sys.argv[1]).get("ok") is False, sys.argv[1]
+for raw in sys.argv[2:4]:
+    j = json.loads(raw)
+    assert j.get("ok") is False and "requires a value" in j.get("error", ""), j
+for raw in sys.argv[4:]:
+    d = json.loads(raw)
+    assert d.get("ok") is False and d.get("fixed") == 0 and d.get("files") == [] and d.get("diagnostics") == [], d
+PYEOF
+
+# Manifest package: default silent, opt-in reports inline test + helper + nested (not prod fn / bench),
+# --fix never edits debug_assert while still applying mandatory L_UNUSED_MUT edits.
+DA_OPT="$TMP_DIR/da_opt_pkg"
+mkdir -p "$DA_OPT/src"
+wf > "$DA_OPT/pion.toml" <<'EOF'
+[package]
+name = "da_opt_pkg"
+version = "0.1.0"
+EOF
+wf > "$DA_OPT/src/lib.pion" <<'EOF'
+pub fn double(x : Int) -> Int {
+  let mut y = x * 2
+  debug_assert(y >= 0, "prod")
+  y
+}
+bench "prod bench" {
+  bench_loop {
+    debug_assert(false, "bp")
+  }
+}
+test "inline check" {
+  debug_assert(double(2) == 4, "inline")
+}
+EOF
+wf > "$DA_OPT/src/lib_test.pion" <<'EOF'
+fn helper(x : Int) -> Unit {
+  debug_assert(double(x) == x * 2, "helper")
+}
+bench "test bench" {
+  bench_loop {
+    debug_assert(false, "bt")
+  }
+}
+test "main and nested" {
+  helper(3)
+  debug_assert(true, { debug_assert(false, "inner"); "outer" })
+}
+EOF
+DA_LIB_TEST_ORIG="$(cat "$DA_OPT/src/lib_test.pion")"
+# Default lint ignores debug_assert in tests and reports only mandatory L_UNUSED_MUT.
+set +e
+DA_DEF_OUT="$("$PIONC" lint --json "$DA_OPT")"
+DA_DEF_RC=$?
+set -e
+[ "$DA_DEF_RC" -eq 1 ] || fail "da_opt default lint expected rc=1 (L_UNUSED_MUT): $DA_DEF_OUT"
+python3 - "$DA_DEF_OUT" <<'PYEOF'
+import json, sys
+d = json.loads(sys.argv[1])
+codes = [x["code"] for x in d.get("diagnostics", [])]
+assert codes == ["L_UNUSED_MUT"], f"default lint must not emit L_DEBUG_ASSERT_IN_TEST: {d}"
+PYEOF
+# --fix --rule L_DEBUG_ASSERT_IN_TEST fixes L_UNUSED_MUT in src/lib.pion and leaves all debug_assert intact.
+set +e
+DA_FIX_OUT="$("$PIONC" lint --fix --json --rule L_DEBUG_ASSERT_IN_TEST --rule=L_DEBUG_ASSERT_IN_TEST "$DA_OPT")"
+DA_FIX_RC=$?
+set -e
+[ "$DA_FIX_RC" -eq 1 ] || fail "da_opt --fix expected rc=1 with remaining diagnostics: $DA_FIX_OUT"
+python3 - "$DA_FIX_OUT" <<'PYEOF'
+import json, sys
+d = json.loads(sys.argv[1])
+assert d.get("fixed") == 1, f"expected fixed=1 (L_UNUSED_MUT only), got {d}"
+diags = d.get("diagnostics", [])
+assert len(diags) == 4, f"expected 4 diagnostic-only findings (inline + helper + outer + inner), got {d}"
+for x in diags:
+    assert x["code"] == "L_DEBUG_ASSERT_IN_TEST" and not x.get("edits"), x
+locs = {(x["file"].split("/")[-1], x["line"]) for x in diags}
+assert locs == {("lib.pion", 12), ("lib_test.pion", 2), ("lib_test.pion", 11)}, locs
+PYEOF
+grep -Fxq '  let y = x * 2' "$DA_OPT/src/lib.pion" || fail "L_UNUSED_MUT was not fixed alongside opt-in rule!"
+grep -Fxq '  debug_assert(y >= 0, "prod")' "$DA_OPT/src/lib.pion" || fail "prod debug_assert was modified!"
+grep -Fxq '  debug_assert(double(2) == 4, "inline")' "$DA_OPT/src/lib.pion" || fail "inline debug_assert was modified!"
+[ "$(cat "$DA_OPT/src/lib_test.pion")" = "$DA_LIB_TEST_ORIG" ] || fail "lib_test.pion was modified by diagnostic-only rule!"
+
+# Second --fix run must be a no-op (fixed: 0).
+set +e
+DA_FIX2_OUT="$("$PIONC" lint --fix --json --rule L_DEBUG_ASSERT_IN_TEST "$DA_OPT")"
+DA_FIX2_RC=$?
+set -e
+[ "$DA_FIX2_RC" -eq 1 ] || fail "da_opt second --fix expected rc=1: $DA_FIX2_OUT"
+python3 - "$DA_FIX2_OUT" <<'PYEOF'
+import json, sys
+d = json.loads(sys.argv[1])
+assert d.get("fixed") == 0 and d.get("files") == [] and len(d.get("diagnostics", [])) == 4, d
+PYEOF
+
+# Manifestless directory discovers *_test.pion in root/src/tests and skips nested src/pion.toml & tests/pion.toml.
+DA_DIR="$TMP_DIR/da_dir_discover"
+mkdir -p "$DA_DIR/src" "$DA_DIR/tests"
+wf > "$DA_DIR/root.pion" <<'EOF'
+pub fn ok() -> Bool { true }
+test "root inline" {
+  debug_assert(ok(), "root")
+}
+EOF
+wf > "$DA_DIR/root_test.pion" <<'EOF'
+test "root test" {
+  debug_assert(ok(), "root_test")
+}
+EOF
+wf > "$DA_DIR/src/pion.toml" <<'EOF'
+[package]
+name = "nested_src_pkg"
+version = "0.1.0"
+EOF
+wf > "$DA_DIR/src/sub_test.pion" <<'EOF'
+test "nested src test" {
+  debug_assert(false, "skip_src")
+}
+EOF
+wf > "$DA_DIR/tests/pion.toml" <<'EOF'
+[package]
+name = "nested_tests_pkg"
+version = "0.1.0"
+EOF
+wf > "$DA_DIR/tests/sub2_test.pion" <<'EOF'
+test "nested tests test" {
+  debug_assert(false, "skip_tests")
+}
+EOF
+DA_DIR_ROOT_ORIG="$(cat "$DA_DIR/root.pion")"
+DA_DIR_TEST_ORIG="$(cat "$DA_DIR/root_test.pion")"
+set +e
+DA_DIR_OUT="$("$PIONC" lint --fix --json --rule L_DEBUG_ASSERT_IN_TEST "$DA_DIR")"
+DA_DIR_RC=$?
+set -e
+[ "$DA_DIR_RC" -eq 1 ] || fail "da_dir expected rc=1: $DA_DIR_OUT"
+python3 - "$DA_DIR_OUT" <<'PYEOF'
+import json, sys
+d = json.loads(sys.argv[1])
+assert d.get("fixed") == 0 and d.get("files") == [], d
+diags = d.get("diagnostics", [])
+assert len(diags) == 2, f"expected only root.pion and root_test.pion (nested subpkgs skipped), got {d}"
+files = {x["file"].split("/")[-1] for x in diags}
+assert files == {"root.pion", "root_test.pion"} and all(x["code"] == "L_DEBUG_ASSERT_IN_TEST" and not x.get("edits") for x in diags), d
+PYEOF
+[ "$(cat "$DA_DIR/root.pion")" = "$DA_DIR_ROOT_ORIG" ] || fail "da_dir modified root.pion!"
+[ "$(cat "$DA_DIR/root_test.pion")" = "$DA_DIR_TEST_ORIG" ] || fail "da_dir modified root_test.pion!"
+
+# Workspace mode: `--workspace --rule L_DEBUG_ASSERT_IN_TEST` reports across members with 0 edits.
+DA_WS="$TMP_DIR/da_ws"
+mkdir -p "$DA_WS/m1/src" "$DA_WS/m2/src"
+wf > "$DA_WS/pion.toml" <<'EOF'
+[workspace]
+members = ["m1", "m2"]
+default-members = ["m1"]
+EOF
+wf > "$DA_WS/m1/pion.toml" <<'EOF'
+[package]
+name = "m1"
+version = "0.1.0"
+EOF
+wf > "$DA_WS/m1/src/lib.pion" <<'EOF'
+pub fn one() -> Int { 1 }
+test "m1 inline" {
+  debug_assert(one() == 1, "m1")
+}
+EOF
+wf > "$DA_WS/m2/pion.toml" <<'EOF'
+[package]
+name = "m2"
+version = "0.1.0"
+EOF
+wf > "$DA_WS/m2/src/lib.pion" <<'EOF'
+pub fn two() -> Int { 2 }
+EOF
+wf > "$DA_WS/m2/src/lib_test.pion" <<'EOF'
+test "m2 test" {
+  debug_assert(two() == 2, "m2")
+}
+EOF
+set +e
+DA_WS_OUT="$("$PIONC" lint --workspace --json --rule L_DEBUG_ASSERT_IN_TEST "$DA_WS")"
+DA_WS_RC=$?
+set -e
+[ "$DA_WS_RC" -eq 1 ] || fail "da_ws expected rc=1: $DA_WS_OUT"
+python3 - "$DA_WS_OUT" <<'PYEOF'
+import json, sys
+d = json.loads(sys.argv[1])
+diags = d.get("diagnostics", [])
+assert len(diags) == 2, f"expected 2 workspace diagnostics, got {d}"
+assert all(x["code"] == "L_DEBUG_ASSERT_IN_TEST" and not x.get("edits") for x in diags), d
+paths = sorted(x["file"].split("/da_ws/")[-1] for x in diags)
+assert paths == ["m1/src/lib.pion", "m2/src/lib_test.pion"], paths
+PYEOF
+
+# Positive case: manifestless directory without nested `pion.toml` discovers `src/*_test.pion` and `tests/*_test.pion`.
+DA_DIR_POS="$TMP_DIR/da_dir_plain"
+mkdir -p "$DA_DIR_POS/src" "$DA_DIR_POS/tests"
+wf > "$DA_DIR_POS/root.pion" <<'EOF'
+pub fn ok() -> Bool { true }
+EOF
+wf > "$DA_DIR_POS/src/s_test.pion" <<'EOF'
+test "src test" {
+  debug_assert(ok(), "from_src")
+}
+EOF
+wf > "$DA_DIR_POS/tests/t_test.pion" <<'EOF'
+test "tests test" {
+  debug_assert(ok(), "from_tests")
+}
+EOF
+set +e
+DA_DIR_POS_OUT="$("$PIONC" lint --json --rule L_DEBUG_ASSERT_IN_TEST "$DA_DIR_POS")"
+DA_DIR_POS_RC=$?
+set -e
+[ "$DA_DIR_POS_RC" -eq 1 ] || fail "da_dir_plain expected rc=1: $DA_DIR_POS_OUT"
+python3 - "$DA_DIR_POS_OUT" <<'PYEOF'
+import json, sys
+d = json.loads(sys.argv[1])
+diags = d.get("diagnostics", [])
+assert len(diags) == 2 and all(x["code"] == "L_DEBUG_ASSERT_IN_TEST" and not x.get("edits") for x in diags), d
+paths = sorted(x["file"].split("/da_dir_plain/")[-1] for x in diags)
+assert paths == ["src/s_test.pion", "tests/t_test.pion"], paths
+PYEOF
+
+# Lock-synchronized concurrent modification guard for manifestless extra test files:
+# mutating `tests/a_test.pion` while `pionc lint --fix --rule L_DEBUG_ASSERT_IN_TEST`
+# blocks on `lint-fix.lock` must abort with ok:false, fixed:0, and untouched `root.pion`.
+DA_LOCK_DIR="$TMP_DIR/da_dir_lock_race"
+DA_LOCK_CACHE="$TMP_DIR/da_dir_lock_cache"
+mkdir -p "$DA_LOCK_DIR/tests" "$DA_LOCK_CACHE"
+wf > "$DA_LOCK_DIR/root.pion" <<'EOF'
+pub fn f(x : Int) -> Int {
+  let mut y = x + 1
+  y
+}
+EOF
+wf > "$DA_LOCK_DIR/tests/a_test.pion" <<'EOF'
+test "valid test before race" {
+  debug_assert(f(1) == 2, "ok")
+}
+EOF
+python3 - "$PIONC" "$DA_LOCK_DIR" "$DA_LOCK_CACHE" <<'PYEOF'
+import fcntl, json, os, subprocess, sys, time
+
+pionc, pkg_dir, cache_dir = sys.argv[1], sys.argv[2], sys.argv[3]
+lock_path = os.path.join(cache_dir, "lint-fix.lock")
+root_f = os.path.join(pkg_dir, "root.pion")
+test_f = os.path.join(pkg_dir, "tests", "a_test.pion")
+orig_root = open(root_f, "r", encoding="utf-8").read()
+
+def proc_has_lock_open(pid, target_path):
+    real_target = os.path.realpath(target_path)
+    fd_dir = f"/proc/{pid}/fd"
+    if os.path.isdir(fd_dir):
+        try:
+            for name in os.listdir(fd_dir):
+                try:
+                    if os.path.realpath(os.readlink(os.path.join(fd_dir, name))) == real_target:
+                        return True
+                except OSError:
+                    pass
+        except OSError:
+            pass
+        return False
+    try:
+        res = subprocess.run(["lsof", "-Fn", "-p", str(pid)], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=5)
+        return os.path.basename(target_path) in res.stdout
+    except Exception:
+        return False
+
+lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o644)
+proc = None
+try:
+    fcntl.flock(lock_fd, fcntl.LOCK_EX)
+    env = os.environ.copy()
+    env["PION_CACHE_DIR"] = cache_dir
+    proc = subprocess.Popen(
+        [pionc, "lint", "--fix", "--json", "--rule", "L_DEBUG_ASSERT_IN_TEST", pkg_dir],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=env,
+    )
+    deadline = time.monotonic() + 30.0
+    opened = False
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            out, err = proc.communicate()
+            raise AssertionError(f"pionc exited early before waiting on lock: rc={proc.returncode} out={out} err={err}")
+        if proc_has_lock_open(proc.pid, lock_path):
+            opened = True
+            break
+        time.sleep(0.01)
+    assert opened, "timed out waiting for pionc to block on lint-fix.lock"
+
+    # Mutate extra test file into a type error while commit lock is held.
+    with open(test_f, "w", encoding="utf-8") as tf:
+        tf.write('test "broken" {\n  let x : Int = "not_int"\n}\n')
+
+    fcntl.flock(lock_fd, fcntl.LOCK_UN)
+    out, err = proc.communicate(timeout=30)
+    assert proc.returncode != 0, f"expected non-zero exit on concurrent test edit, got {proc.returncode}: out={out} err={err}"
+    d = json.loads(out)
+    assert d.get("ok") is False, d
+    assert d.get("fixed") == 0, d
+    assert d.get("files") == [], d
+    assert d.get("diagnostics") == [], d
+    assert open(root_f, "r", encoding="utf-8").read() == orig_root, "root.pion was modified despite concurrent test edit!"
+finally:
+    if proc is not None and proc.poll() is None:
+        proc.kill()
+        proc.wait()
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_UN)
+    except OSError:
+        pass
+    os.close(lock_fd)
+PYEOF
+
+echo "[PASS] pionc_lint E2E: single-file, 2-round --fix + idempotency, fmt-clean, E_* fail-fast, workspace/dep isolation, *_test.pion, [targets], [verify] 10000-line, symlink guards, alternating alias, rollback, prod/test isolation, cross-target safety, read-only pion.lock, CLI guards, examples/, dogfood, debug_assert side-effect gate, antifootgun rules, opt-in diagnostic-only L_DEBUG_ASSERT_IN_TEST"

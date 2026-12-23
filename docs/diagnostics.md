@@ -1637,6 +1637,24 @@ pub fn ignore_err(r : Result[Int, String]) -> Unit {
 }
 ```
 
+### L_DEBUG_ASSERT_IN_TEST
+
+Opt-in (`--rule L_DEBUG_ASSERT_IN_TEST`): `debug_assert` in a test block or `*_test.pion` helper is silently stripped in `--release`. Replace it with `assert` so checks run in both dev and release builds.
+
+This rule is disabled by default and runs only when explicitly passed via `pionc lint --rule L_DEBUG_ASSERT_IN_TEST`. Ordinary production functions outside `*_test.pion` and `bench` blocks are not reported. Nested `debug_assert` calls inside `cond` or `msg` are reported as well. Because switching from `debug_assert` to `assert` intentionally changes `--release` execution and switches message evaluation from eager to lazy, this rule is diagnostic-only and never emits `"machine"` edits; `pionc lint --fix --rule L_DEBUG_ASSERT_IN_TEST` leaves `debug_assert` sites untouched (while still applying `"machine"` edits from mandatory rules) so a person or agent can confirm `assert` is unshadowed and the behavior change is intended.
+
+```pion before
+test "checks sum" {
+  debug_assert(1 + 2 == 3, "sum")
+}
+```
+
+```pion after
+test "checks sum" {
+  assert(1 + 2 == 3, "sum")
+}
+```
+
 ---
 
 ## Parse Migration Notes
