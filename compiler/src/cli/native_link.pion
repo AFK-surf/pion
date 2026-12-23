@@ -45,15 +45,28 @@ fn drv_is_cxx_source(path : String) -> Bool {
 }
 
 ///|
+fn drv_push_link_lib(opts : DrvLinkOpts, lib : String) -> Unit {
+  push_unique_lib(opts.libs, lib)
+  if drv_is_cxx_lib(lib) {
+    opts.has_cxx = true
+  }
+}
+
+///|
+fn drv_push_all_str(dst : Array[String], src : Array[String]) -> Unit {
+  let mut i = 0
+  while i < src.length() {
+    dst.push(src[i])
+    i = i + 1
+  }
+}
+
+///|
 fn drv_link_opts_from_libs(libs : Array[String]) -> DrvLinkOpts {
   let opts = drv_link_opts_empty()
   let mut i = 0
   while i < libs.length() {
-    let lib = libs[i]
-    push_unique_lib(opts.libs, lib)
-    if drv_is_cxx_lib(lib) {
-      opts.has_cxx = true
-    }
+    drv_push_link_lib(opts, libs[i])
     i = i + 1
   }
   opts
@@ -99,11 +112,7 @@ fn drv_collect_link_spec(
 ) -> Unit {
   let mut i = 0
   while i < spec.libs.length() {
-    let lib = spec.libs[i]
-    push_unique_lib(opts.libs, lib)
-    if drv_is_cxx_lib(lib) {
-      opts.has_cxx = true
-    }
+    drv_push_link_lib(opts, spec.libs[i])
     i = i + 1
   }
   if is_macos {
@@ -144,31 +153,38 @@ fn drv_collect_link_spec(
 }
 
 ///|
+fn drv_collect_node_link_opts_ex(
+  pkg_dir : String,
+  qbe_target : String,
+  common : LinkSpec,
+  plat : LinkSpec,
+  targets : Map[String, LinkSpec],
+  opts : DrvLinkOpts,
+) -> Unit {
+  let is_apple = drv_target_is_apple(qbe_target)
+  drv_collect_link_spec(pkg_dir, common, is_apple, opts)
+  drv_collect_link_spec(pkg_dir, plat, is_apple, opts)
+  match targets.get(qbe_target) {
+    Some(tspec) => drv_collect_link_spec(pkg_dir, tspec, is_apple, opts)
+    None => ()
+  }
+}
+
+///|
 fn drv_collect_node_link_opts(
   node : PkgNodeInput,
   qbe_target : String,
   opts : DrvLinkOpts,
 ) -> Unit {
-  let is_apple = drv_target_is_apple(qbe_target)
   let os = drv_target_os(qbe_target)
-  drv_collect_link_spec(node.dir, node.link_common, is_apple, opts)
-  if os == "macos" {
-    drv_collect_link_spec(node.dir, node.link_macos, is_apple, opts)
-  } else if os == "ios" {
-    drv_collect_link_spec(node.dir, node.link_ios, is_apple, opts)
-  } else if os == "android" {
-    drv_collect_link_spec(node.dir, node.link_android, is_apple, opts)
-  } else if os == "windows" {
-    drv_collect_link_spec(node.dir, node.link_windows, is_apple, opts)
-  } else if os == "wasm" {
-    drv_collect_link_spec(node.dir, node.link_wasm, is_apple, opts)
-  } else {
-    drv_collect_link_spec(node.dir, node.link_linux, is_apple, opts)
-  }
-  match node.link_targets.get(qbe_target) {
-    Some(tspec) => drv_collect_link_spec(node.dir, tspec, is_apple, opts)
-    None => ()
-  }
+  drv_collect_node_link_opts_ex(
+    node.dir,
+    qbe_target,
+    node.link_common,
+    drv_ws_node_plat_link(node, os),
+    node.link_targets,
+    opts,
+  )
 }
 
 ///|
@@ -177,26 +193,28 @@ fn drv_collect_node_test_link_opts(
   qbe_target : String,
   opts : DrvLinkOpts,
 ) -> Unit {
-  let is_apple = drv_target_is_apple(qbe_target)
   let os = drv_target_os(qbe_target)
-  drv_collect_link_spec(node.dir, node.link_test_common, is_apple, opts)
-  if os == "macos" {
-    drv_collect_link_spec(node.dir, node.link_test_macos, is_apple, opts)
+  let plat = if os == "macos" {
+    node.link_test_macos
   } else if os == "ios" {
-    drv_collect_link_spec(node.dir, node.link_test_ios, is_apple, opts)
+    node.link_test_ios
   } else if os == "android" {
-    drv_collect_link_spec(node.dir, node.link_test_android, is_apple, opts)
+    node.link_test_android
   } else if os == "windows" {
-    drv_collect_link_spec(node.dir, node.link_test_windows, is_apple, opts)
+    node.link_test_windows
   } else if os == "wasm" {
-    drv_collect_link_spec(node.dir, node.link_test_wasm, is_apple, opts)
+    node.link_test_wasm
   } else {
-    drv_collect_link_spec(node.dir, node.link_test_linux, is_apple, opts)
+    node.link_test_linux
   }
-  match node.link_test_targets.get(qbe_target) {
-    Some(tspec) => drv_collect_link_spec(node.dir, tspec, is_apple, opts)
-    None => ()
-  }
+  drv_collect_node_link_opts_ex(
+    node.dir,
+    qbe_target,
+    node.link_test_common,
+    plat,
+    node.link_test_targets,
+    opts,
+  )
 }
 
 ///|
@@ -206,6 +224,87 @@ fn drv_cstub_cc_version_disk_key(
   compiler : String,
 ) -> String {
   drv_cstub_cc_version_disk_key_tagged(world, cache_dir, compiler, "ccver-v1")
+}
+
+///|
+fn drv_cstub_native_exe_stat_canon(
+  world : World,
+  real_p : String,
+) -> Option[(Int64, Int64)] {
+  if real_p.length() == 0 || c_cli_is_native_exe(drv_cpath(real_p)) == 0 {
+    return None
+  }
+  let sz = fs_size(world, real_p)
+  let mt = c_cli_path_change_ms(drv_cpath(real_p))
+  if sz <= 0L || mt < 0L {
+    return None
+  }
+  Some((sz, mt))
+}
+
+///|
+fn drv_cstub_native_exe_stat(
+  world : World,
+  path : String,
+) -> Option[(String, Int64, Int64)] {
+  let real_p = drv_cstub_canon_path(world, path)
+  match drv_cstub_native_exe_stat_canon(world, real_p) {
+    Some((sz, mt)) => Some((real_p, sz, mt))
+    None => None
+  }
+}
+
+///|
+fn drv_ccver_disk_read(world : World, disk_path : String) -> Option[String] {
+  if disk_path.length() == 0 {
+    return None
+  }
+  match drv_lstat_regular_size(world, disk_path) {
+    Some(_) =>
+      match fs_read(world, disk_path) {
+        Ok(txt) => Some(txt)
+        Err(_) => None
+      }
+    None => None
+  }
+}
+
+///|
+fn drv_ccver_disk_write(
+  world : World,
+  cache_dir : String,
+  exe : String,
+  tag : String,
+  disk_path : String,
+  text : String,
+) -> Unit {
+  if disk_path.length() == 0 {
+    return
+  }
+  if drv_cstub_cc_version_disk_key_tagged(world, cache_dir, exe, tag) == disk_path {
+    let _ = fs_mkdir_p(world, cache_dir + "/ccver")
+    let _ = drv_write_cas_text_atomic(world, disk_path, text)
+  }
+}
+
+///|
+fn drv_cstub_bin_fallback_fp(world : World, exe : String) -> (String, String, Int) {
+  let resolved = if fs_exists(world, exe) {
+    exe
+  } else {
+    let found = drv_find_in_path(world, exe)
+    if found.length() > 0 { found } else { exe }
+  }
+  (
+    "bin:" +
+    resolved +
+    ":" +
+    fs_size(world, resolved).to_string() +
+    ":" +
+    fs_mtime_ms(world, resolved).to_string(),
+    "other",
+    0,
+  )
 }
 
 ///|
@@ -245,14 +344,9 @@ fn drv_cstub_cc_version_disk_key_tagged(
     base == "xcrun" {
     return ""
   }
-  let rp = real_p
-  if c_cli_is_native_exe(drv_cpath(rp)) == 0 {
-    return ""
-  }
-  let sz = fs_size(world, real_p)
-  let mt = c_cli_path_change_ms(drv_cpath(rp))
-  if sz <= 0L || mt < 0L {
-    return ""
+  let (sz, mt) = match drv_cstub_native_exe_stat_canon(world, real_p) {
+    Some(v) => v
+    None => return ""
   }
   let dev_dir = drv_env_str(world, "DEVELOPER_DIR")
   let sdk_root = drv_env_str(world, "SDKROOT")
@@ -296,18 +390,9 @@ fn drv_cstub_cc_version_disk_key_tagged(
     if u_path.length() == 0 {
       return ""
     }
-    let u_real = drv_cstub_canon_path(world, u_path)
-    if u_real.length() == 0 {
-      return ""
-    }
-    let urp = u_real
-    if c_cli_is_native_exe(drv_cpath(urp)) == 0 {
-      return ""
-    }
-    let u_sz = fs_size(world, u_real)
-    let u_mt = c_cli_path_change_ms(drv_cpath(urp))
-    if u_sz <= 0L || u_mt < 0L {
-      return ""
+    let (u_real, u_sz, u_mt) = match drv_cstub_native_exe_stat(world, u_path) {
+      Some(v) => v
+      None => return ""
     }
     delegate_fp = u_real + "|" + u_sz.to_string() + "|" + u_mt.to_string()
   }
@@ -425,16 +510,9 @@ fn drv_cstub_cc_version_read_disk_v2(
   world : World,
   path : String,
 ) -> Option[(String, String, Int)] {
-  if path.length() == 0 {
-    return None
-  }
-  match drv_lstat_regular_size(world, path) {
-    Some(_) => ()
+  let txt = match drv_ccver_disk_read(world, path) {
+    Some(t) => t
     None => return None
-  }
-  let txt = match fs_read(world, path) {
-    Ok(t) => t
-    Err(_) => return None
   }
   let lines = drv_split_lines(txt)
   if lines.length() != 3 || lines[0] != "v2" {
@@ -507,52 +585,19 @@ fn drv_cstub_cc_version_info(
         let (f, m) = drv_parse_cc_family_major(out)
         ("ver:" + sha256_hex(out), f, m)
       } else {
-        let resolved = if fs_exists(world, exe) {
-          exe
-        } else {
-          let found = drv_find_in_path(world, exe)
-          if found.length() > 0 { found } else { exe }
-        }
-        (
-          "bin:" +
-          resolved +
-          ":" +
-          fs_size(world, resolved).to_string() +
-          ":" +
-          fs_mtime_ms(world, resolved).to_string(),
-          "other",
-          0,
-        )
+        drv_cstub_bin_fallback_fp(world, exe)
       }
-    Err(_) => {
-      let resolved = if fs_exists(world, exe) {
-        exe
-      } else {
-        let found = drv_find_in_path(world, exe)
-        if found.length() > 0 { found } else { exe }
-      }
-      (
-        "bin:" +
-        resolved +
-        ":" +
-        fs_size(world, resolved).to_string() +
-        ":" +
-        fs_mtime_ms(world, resolved).to_string(),
-        "other",
-        0,
-      )
-    }
+    Err(_) => drv_cstub_bin_fallback_fp(world, exe)
   }
-  if disk_path.length() > 0 && drv_starts_with(fp, "ver:") {
-    let post_disk_path = drv_cstub_cc_version_disk_key_tagged(world, cache_dir, exe, disk_tag)
-    if post_disk_path == disk_path {
-      let _ = fs_mkdir_p(world, cache_dir + "/ccver")
-      let _ = drv_write_cas_text_atomic(
-        world,
-        disk_path,
-        "v2\n" + fp + "\n" + fam + ":" + maj.to_string() + "\n",
-      )
-    }
+  if drv_starts_with(fp, "ver:") {
+    drv_ccver_disk_write(
+      world,
+      cache_dir,
+      exe,
+      disk_tag,
+      disk_path,
+      "v2\n" + fp + "\n" + fam + ":" + maj.to_string() + "\n",
+    )
   }
   ver_cache.set(memo_key, fp)
   ver_cache.set(fam_key, fam + ":" + maj.to_string())
@@ -939,6 +984,21 @@ fn drv_cstub_key_rt_inc_dirs_joined(
 }
 
 ///|
+fn drv_cstub_inc_flag_split(fl : String) -> Option[(String, String)] {
+  if drv_starts_with(fl, "-iquote") && fl.length() > 7 {
+    Some(("-iquote", slice_str(fl, 7, fl.length())))
+  } else if drv_starts_with(fl, "-I") && fl.length() > 2 {
+    Some(("-I", slice_str(fl, 2, fl.length())))
+  } else if drv_starts_with(fl, "/I") && fl.length() > 2 {
+    Some(("/I", slice_str(fl, 2, fl.length())))
+  } else if drv_starts_with(fl, "-isystem") && fl.length() > 8 {
+    Some(("-isystem", slice_str(fl, 8, fl.length())))
+  } else {
+    None
+  }
+}
+
+///|
 fn drv_cstub_key_cc_flags(
   world : World,
   map_root : String,
@@ -964,16 +1024,9 @@ fn drv_cstub_key_cc_flags(
       i = i + 2
       continue
     }
-    if drv_starts_with(fl, "-iquote") && fl.length() > 7 {
-      out.push("-iquote" + map_dir(slice_str(fl, 7, fl.length())))
-    } else if drv_starts_with(fl, "-I") && fl.length() > 2 {
-      out.push("-I" + map_dir(slice_str(fl, 2, fl.length())))
-    } else if drv_starts_with(fl, "/I") && fl.length() > 2 {
-      out.push("/I" + map_dir(slice_str(fl, 2, fl.length())))
-    } else if drv_starts_with(fl, "-isystem") && fl.length() > 8 {
-      out.push("-isystem" + map_dir(slice_str(fl, 8, fl.length())))
-    } else {
-      out.push(fl)
+    match drv_cstub_inc_flag_split(fl) {
+      Some((pref, dir)) => out.push(pref + map_dir(dir))
+      None => out.push(fl)
     }
     i = i + 1
   }
@@ -1047,20 +1100,22 @@ fn drv_cstub_expand_dep_path(
     }
     return Some(mr)
   }
+  let resolve_under = fn(base : String, rel : String) -> Option[String] {
+    if !drv_cstub_rel_is_safe(rel) {
+      return None
+    }
+    let abs = base + "/" + rel
+    if !drv_cstub_within_canon_root(world, base, abs) {
+      return None
+    }
+    Some(abs)
+  }
   if drv_starts_with(raw, "./") || drv_starts_with(raw, ".\\") {
     if mr == "" || drv_cstub_has_dotdot_any_sep(mr) {
       return None
     }
     let ln = drv_cstub_replace_backslash(raw)
-    let rel = slice_str(ln, 2, ln.length())
-    if !drv_cstub_rel_is_safe(rel) {
-      return None
-    }
-    let abs = mr + "/" + rel
-    if !drv_cstub_within_canon_root(world, mr, abs) {
-      return None
-    }
-    return Some(abs)
+    return resolve_under(mr, slice_str(ln, 2, ln.length()))
   }
   if drv_starts_with(raw, "__pion_rt_") {
     let ln = drv_cstub_replace_backslash(raw)
@@ -1086,33 +1141,28 @@ fn drv_cstub_expand_dep_path(
     if !drv_starts_with(after, "/") {
       return None
     }
-    let rel = slice_str(after, 1, after.length())
-    if !drv_cstub_rel_is_safe(rel) {
-      return None
-    }
-    let abs = rt_abs + "/" + rel
-    if !drv_cstub_within_canon_root(world, rt_abs, abs) {
-      return None
-    }
-    return Some(abs)
+    return resolve_under(rt_abs, slice_str(after, 1, after.length()))
   }
   let ln = drv_cstub_norm_seps(raw)
   if !drv_starts_with(ln, "/") && !drv_is_drive_abs(ln) {
     return None
   }
-  if mr != "" && (drv_cstub_path_eq(ln, mr) || drv_cstub_path_has_prefix(ln, drv_cstub_prefix_slash(mr))) {
-    if drv_cstub_has_dotdot_any_sep(raw) || !drv_cstub_within_canon_root(world, mr, ln) {
-      return None
+  let root_ok = fn(root : String) -> Bool {
+    if drv_cstub_path_eq(ln, root) || drv_cstub_path_has_prefix(ln, drv_cstub_prefix_slash(root)) {
+      if drv_cstub_has_dotdot_any_sep(raw) || !drv_cstub_within_canon_root(world, root, ln) {
+        return false
+      }
     }
+    true
+  }
+  if mr != "" && !root_ok(mr) {
+    return None
   }
   let mut ri = 0
   while ri < rt_inc_dirs.length() {
     if drv_cstub_rt_mappable(world, map_root, rt_inc_dirs[ri]) {
-      let rt_abs = drv_cstub_rt_dir_abs(world, rt_inc_dirs[ri])
-      if drv_cstub_path_eq(ln, rt_abs) || drv_cstub_path_has_prefix(ln, drv_cstub_prefix_slash(rt_abs)) {
-        if drv_cstub_has_dotdot_any_sep(raw) || !drv_cstub_within_canon_root(world, rt_abs, ln) {
-          return None
-        }
+      if !root_ok(drv_cstub_rt_dir_abs(world, rt_inc_dirs[ri])) {
+        return None
       }
     }
     ri = ri + 1
@@ -1380,12 +1430,12 @@ fn drv_cstub_final_key(base_key : String, hdrs_fp : String) -> String {
 }
 
 ///|
-fn drv_cstub_hash_dep_headers(
+fn drv_cstub_hash_dep_headers_ex(
   world : World,
   key_hdrs : Array[String],
   abs_hdrs : Array[String],
   key_sys_dirs : Array[String],
-  file_hash_memo : Map[String, String],
+  file_hash_memo : Option[Map[String, String]],
 ) -> Option[String] {
   let sb = StringBuilder()
   let mut i = 0
@@ -1394,7 +1444,11 @@ fn drv_cstub_hash_dep_headers(
     if p.length() == 0 || fs_is_dir(world, p) {
       return None
     }
-    let h = match drv_sha256_file(p, file_hash_memo) {
+    let h_opt = match file_hash_memo {
+      Some(memo) => drv_sha256_file(p, memo)
+      None => drv_cas_sha256_file_uncached(p)
+    }
+    let h = match h_opt {
       Some(v) => v
       None => return None
     }
@@ -1415,6 +1469,17 @@ fn drv_cstub_hash_dep_headers(
 }
 
 ///|
+fn drv_cstub_hash_dep_headers(
+  world : World,
+  key_hdrs : Array[String],
+  abs_hdrs : Array[String],
+  key_sys_dirs : Array[String],
+  file_hash_memo : Map[String, String],
+) -> Option[String] {
+  drv_cstub_hash_dep_headers_ex(world, key_hdrs, abs_hdrs, key_sys_dirs, Some(file_hash_memo))
+}
+
+///|
 /// Hashes dependency headers bypassing `file_hash_memo` (for cold CAS publish
 /// so stale memo entries from earlier `try_hit` or other `.c` files are never
 /// paired with a newly compiled `.o`).
@@ -1424,31 +1489,7 @@ fn drv_cstub_hash_dep_headers_uncached(
   abs_hdrs : Array[String],
   key_sys_dirs : Array[String],
 ) -> Option[String] {
-  let sb = StringBuilder()
-  let mut i = 0
-  while i < abs_hdrs.length() {
-    let p = abs_hdrs[i]
-    if p.length() == 0 || fs_is_dir(world, p) {
-      return None
-    }
-    let h = match drv_cas_sha256_file_uncached(p) {
-      Some(v) => v
-      None => return None
-    }
-    sb.write_string(key_hdrs[i])
-    sb.write_string(":")
-    sb.write_string(h)
-    sb.write_string("\n")
-    i = i + 1
-  }
-  i = 0
-  while i < key_sys_dirs.length() {
-    sb.write_string("sysdir:")
-    sb.write_string(key_sys_dirs[i])
-    sb.write_string("\n")
-    i = i + 1
-  }
-  Some(sha256_hex(sb.to_string()))
+  drv_cstub_hash_dep_headers_ex(world, key_hdrs, abs_hdrs, key_sys_dirs, None)
 }
 
 ///|
@@ -1481,14 +1522,11 @@ fn drv_cstub_collect_search_dirs(
       i = i + 2
       continue
     }
-    if drv_starts_with(fl, "-iquote") && fl.length() > 7 {
-      iquote_dirs.push(slice_str(fl, 7, fl.length()))
-    } else if drv_starts_with(fl, "-I") && fl.length() > 2 {
-      i_dirs.push(slice_str(fl, 2, fl.length()))
-    } else if drv_starts_with(fl, "/I") && fl.length() > 2 {
-      i_dirs.push(slice_str(fl, 2, fl.length()))
-    } else if drv_starts_with(fl, "-isystem") && fl.length() > 8 {
-      isystem_dirs.push(slice_str(fl, 8, fl.length()))
+    match drv_cstub_inc_flag_split(fl) {
+      Some(("-iquote", dir)) => iquote_dirs.push(dir)
+      Some(("-isystem", dir)) => isystem_dirs.push(dir)
+      Some((_, dir)) => i_dirs.push(dir)
+      None => ()
     }
     i = i + 1
   }
@@ -1504,28 +1542,19 @@ fn drv_cstub_collect_search_dirs(
       out.push(cd)
     }
   }
+  let add_dirs = fn(ds : Array[String]) -> Unit {
+    let mut k = 0
+    while k < ds.length() {
+      add_dir(ds[k])
+      k = k + 1
+    }
+  }
   let src_dir = drv_parent_dir(src_path)
   add_dir(if src_dir.length() > 0 { src_dir } else { "." })
-  i = 0
-  while i < iquote_dirs.length() {
-    add_dir(iquote_dirs[i])
-    i = i + 1
-  }
-  i = 0
-  while i < i_dirs.length() {
-    add_dir(i_dirs[i])
-    i = i + 1
-  }
-  i = 0
-  while i < rt_inc_dirs.length() {
-    add_dir(rt_inc_dirs[i])
-    i = i + 1
-  }
-  i = 0
-  while i < isystem_dirs.length() {
-    add_dir(isystem_dirs[i])
-    i = i + 1
-  }
+  add_dirs(iquote_dirs)
+  add_dirs(i_dirs)
+  add_dirs(rt_inc_dirs)
+  add_dirs(isystem_dirs)
   out
 }
 
@@ -1613,6 +1642,21 @@ fn drv_cstub_shadow_candidates(
       out.push(c)
     }
   }
+  let add_rel = fn(rel : String, limit : Int) -> Unit {
+    if rel.length() == 0 {
+      return
+    }
+    let mut j = 0
+    while j < limit {
+      add_cand(search_dirs[j] + "/" + rel)
+      j = j + 1
+    }
+    let mut hdi = 0
+    while hdi < proj_hdr_dirs.length() {
+      add_cand(proj_hdr_dirs[hdi] + "/" + rel)
+      hdi = hdi + 1
+    }
+  }
   hi = 0
   while hi < hdrs.length() {
     let h = hdrs[hi]
@@ -1622,19 +1666,7 @@ fn drv_cstub_shadow_candidates(
       let pref = search_dirs[di] + "/"
       if drv_cstub_path_has_prefix(h, pref) {
         matched_any = true
-        let rel = slice_str(h, search_dirs[di].length() + 1, h.length())
-        if rel.length() > 0 {
-          let mut j = 0
-          while j < di {
-            add_cand(search_dirs[j] + "/" + rel)
-            j = j + 1
-          }
-          let mut hdi = 0
-          while hdi < proj_hdr_dirs.length() {
-            add_cand(proj_hdr_dirs[hdi] + "/" + rel)
-            hdi = hdi + 1
-          }
-        }
+        add_rel(slice_str(h, search_dirs[di].length() + 1, h.length()), di)
       }
       di = di + 1
     }
@@ -1645,18 +1677,7 @@ fn drv_cstub_shadow_candidates(
       } else {
         drv_path_basename(h)
       }
-      if rel.length() > 0 {
-        let mut j = 0
-        while j < search_dirs.length() {
-          add_cand(search_dirs[j] + "/" + rel)
-          j = j + 1
-        }
-        let mut hdi = 0
-        while hdi < proj_hdr_dirs.length() {
-          add_cand(proj_hdr_dirs[hdi] + "/" + rel)
-          hdi = hdi + 1
-        }
-      }
+      add_rel(rel, search_dirs.length())
     }
     hi = hi + 1
   }
@@ -2015,13 +2036,9 @@ fn drv_cstub_read_dep_manifest(
   map_root : String,
   rt_inc_dirs : Array[String],
 ) -> Option[(Array[String], Array[String], Array[String], Array[String], Array[String])] {
-  match drv_lstat_regular_size(world, dep_manifest_path) {
-    Some(_) => ()
+  let txt = match drv_ccver_disk_read(world, dep_manifest_path) {
+    Some(t) => t
     None => return None
-  }
-  let txt = match fs_read(world, dep_manifest_path) {
-    Ok(t) => t
-    Err(_) => return None
   }
   if txt.length() == 0 || str_code_at(txt, txt.length() - 1) != 10 {
     return None
@@ -2065,73 +2082,49 @@ fn drv_cstub_read_dep_manifest(
   body_sb.write_string("\n")
   body_sb.write_string(lines[2])
   body_sb.write_string("\n")
+  let read_sec = fn(start : Int, count : Int, out_keys : Option[Array[String]], out_abs : Array[String]) -> Bool {
+    let mut i = 0
+    while i < count {
+      let l = lines[start + i]
+      if l.length() == 0 {
+        return false
+      }
+      let exp = if is_reloc {
+        match drv_cstub_expand_dep_path(world, map_root, rt_inc_dirs, l) {
+          Some(v) => v
+          None => return false
+        }
+      } else {
+        l
+      }
+      match out_keys {
+        Some(ks) => ks.push(l)
+        None => ()
+      }
+      out_abs.push(exp)
+      body_sb.write_string(l)
+      body_sb.write_string("\n")
+      i = i + 1
+    }
+    true
+  }
   let key_hdrs : Array[String] = []
   let abs_hdrs : Array[String] = []
-  let mut i = 0
-  while i < hcount {
-    let l = lines[i + 3]
-    if l.length() == 0 {
-      return None
-    }
-    let exp = if is_reloc {
-      match drv_cstub_expand_dep_path(world, map_root, rt_inc_dirs, l) {
-        Some(v) => v
-        None => return None
-      }
-    } else {
-      l
-    }
-    key_hdrs.push(l)
-    abs_hdrs.push(exp)
-    body_sb.write_string(l)
-    body_sb.write_string("\n")
-    i = i + 1
+  if !read_sec(3, hcount, Some(key_hdrs), abs_hdrs) {
+    return None
   }
   body_sb.write_string(sdir_hdr)
   body_sb.write_string("\n")
   let key_sys_dirs : Array[String] = []
   let abs_sys_dirs : Array[String] = []
-  i = 0
-  while i < scount {
-    let l = lines[hcount + 4 + i]
-    if l.length() == 0 {
-      return None
-    }
-    let exp = if is_reloc {
-      match drv_cstub_expand_dep_path(world, map_root, rt_inc_dirs, l) {
-        Some(v) => v
-        None => return None
-      }
-    } else {
-      l
-    }
-    key_sys_dirs.push(l)
-    abs_sys_dirs.push(exp)
-    body_sb.write_string(l)
-    body_sb.write_string("\n")
-    i = i + 1
+  if !read_sec(hcount + 4, scount, Some(key_sys_dirs), abs_sys_dirs) {
+    return None
   }
   body_sb.write_string(abs_hdr)
   body_sb.write_string("\n")
   let abs_absent : Array[String] = []
-  i = 0
-  while i < acount {
-    let l = lines[hcount + scount + 5 + i]
-    if l.length() == 0 {
-      return None
-    }
-    let exp = if is_reloc {
-      match drv_cstub_expand_dep_path(world, map_root, rt_inc_dirs, l) {
-        Some(v) => v
-        None => return None
-      }
-    } else {
-      l
-    }
-    abs_absent.push(exp)
-    body_sb.write_string(l)
-    body_sb.write_string("\n")
-    i = i + 1
+  if !read_sec(hcount + scount + 5, acount, None, abs_absent) {
+    return None
   }
   let expected_tail = "sha256:" + sha256_hex(body_sb.to_string())
   if lines[hcount + scount + acount + 5] != expected_tail {
@@ -2151,32 +2144,20 @@ fn drv_cstub_format_dep_manifest(
   sb.write_string("v5\nscope:")
   sb.write_string(manifest_scope)
   sb.write_string("\n")
-  sb.write_string(hdrs.length().to_string())
-  sb.write_string("\n")
-  let mut i = 0
-  while i < hdrs.length() {
-    sb.write_string(hdrs[i])
+  let write_sec = fn(header : String, items : Array[String]) -> Unit {
+    sb.write_string(header)
+    sb.write_string(items.length().to_string())
     sb.write_string("\n")
-    i = i + 1
+    let mut i = 0
+    while i < items.length() {
+      sb.write_string(items[i])
+      sb.write_string("\n")
+      i = i + 1
+    }
   }
-  sb.write_string("sysdirs:")
-  sb.write_string(sys_dirs.length().to_string())
-  sb.write_string("\n")
-  i = 0
-  while i < sys_dirs.length() {
-    sb.write_string(sys_dirs[i])
-    sb.write_string("\n")
-    i = i + 1
-  }
-  sb.write_string("absent:")
-  sb.write_string(absent.length().to_string())
-  sb.write_string("\n")
-  i = 0
-  while i < absent.length() {
-    sb.write_string(absent[i])
-    sb.write_string("\n")
-    i = i + 1
-  }
+  write_sec("", hdrs)
+  write_sec("sysdirs:", sys_dirs)
+  write_sec("absent:", absent)
   let body = sb.to_string()
   body + "sha256:" + sha256_hex(body) + "\n"
 }
@@ -2410,42 +2391,26 @@ fn drv_cstub_parse_and_hash_deps(
   let hash_abs_hdrs : Array[String] = []
   let out_sys_dirs : Array[String] = []
   let out_absent : Array[String] = []
-  if reloc {
-    let mut hi = 0
-    while hi < hdrs.length() {
-      let (kp, bad) = drv_cstub_key_path_checked(world, map_root, rt_inc_dirs, hdrs[hi])
+  let relativize = fn(src : Array[String], out_keys : Array[String], out_abs : Option[Array[String]]) -> Bool {
+    let mut ri = 0
+    while ri < src.length() {
+      let (kp, bad) = drv_cstub_key_path_checked(world, map_root, rt_inc_dirs, src[ri])
       if bad {
-        reloc = false
-        break
+        return false
       }
-      out_hdrs.push(kp)
-      hash_abs_hdrs.push(hdrs[hi])
-      hi = hi + 1
+      out_keys.push(kp)
+      match out_abs {
+        Some(abs_arr) => abs_arr.push(src[ri])
+        None => ()
+      }
+      ri = ri + 1
     }
+    true
   }
   if reloc {
-    let mut si = 0
-    while si < sys_dirs.length() {
-      let (kp, bad) = drv_cstub_key_path_checked(world, map_root, rt_inc_dirs, sys_dirs[si])
-      if bad {
-        reloc = false
-        break
-      }
-      out_sys_dirs.push(kp)
-      si = si + 1
-    }
-  }
-  if reloc {
-    let mut ai = 0
-    while ai < absent.length() {
-      let (kp, bad) = drv_cstub_key_path_checked(world, map_root, rt_inc_dirs, absent[ai])
-      if bad {
-        reloc = false
-        break
-      }
-      out_absent.push(kp)
-      ai = ai + 1
-    }
+    reloc = relativize(hdrs, out_hdrs, Some(hash_abs_hdrs)) &&
+      relativize(sys_dirs, out_sys_dirs, None) &&
+      relativize(absent, out_absent, None)
   }
   let manifest_scope = if reloc {
     drv_cstub_sort_pairs_by_key(out_hdrs, hash_abs_hdrs)
@@ -2473,12 +2438,18 @@ fn drv_cstub_parse_and_hash_deps(
   if drv_cstub_racy_file(world, src_path, pre_hash_ms, pre_snap, checked_paths) {
     return Err("racy_src")
   }
-  i = 0
-  while i < hdrs.length() {
-    if drv_cstub_racy_file(world, hdrs[i], pre_hash_ms, pre_snap, checked_paths) {
-      return Err("racy_hdr")
+  let any_racy = fn(paths : Array[String]) -> Bool {
+    let mut ri = 0
+    while ri < paths.length() {
+      if drv_cstub_racy_file(world, paths[ri], pre_hash_ms, pre_snap, checked_paths) {
+        return true
+      }
+      ri = ri + 1
     }
-    i = i + 1
+    false
+  }
+  if any_racy(hdrs) {
+    return Err("racy_hdr")
   }
   i = 0
   while i < search_dirs.length() {
@@ -2493,18 +2464,8 @@ fn drv_cstub_parse_and_hash_deps(
     }
     i = i + 1
   }
-  i = 0
-  while i < existing_cands.length() {
-    if drv_cstub_racy_file(
-      world,
-      existing_cands[i],
-      pre_hash_ms,
-      pre_snap,
-      checked_paths,
-    ) {
-      return Err("racy_shadow_cand")
-    }
-    i = i + 1
+  if any_racy(existing_cands) {
+    return Err("racy_shadow_cand")
   }
   Ok((manifest_scope, key_hdrs_final, key_sdirs_final, key_absent_final, hdrs_fp))
 }
@@ -2598,19 +2559,26 @@ fn drv_cstub_publish_one(
       out_inputs_incomplete[0] = true
     }
   }
-  if base_key.length() == 0 {
+  let local_fallback = fn(bk : String, suffix : String) -> (String, String, Bool) {
     let obj_hash = match drv_cas_sha256_file_uncached(obj_tmp) {
       Some(h) => h
       None => drv_tmp_tag(world, obj_tmp)
     }
-    let local_key = drv_cstub_final_key("norun_local", "local:" + obj_hash)
+    let local_key = drv_cstub_final_key(bk, "local:" + obj_hash)
     if trace_cas {
       io_eprintln(
         world,
-        "[cas] cstub=" + src_path + " BYPASS (test --no-run)",
+        if bk == "norun_local" {
+          "[cas] cstub=" + src_path + " BYPASS (test --no-run)"
+        } else {
+          "[cas] cstub=" + src_path + " MISS key=" + drv_prefix16(local_key) + suffix
+        },
       )
     }
-    return Ok((local_key, obj_tmp, true))
+    (local_key, obj_tmp, true)
+  }
+  if base_key.length() == 0 {
+    return Ok(local_fallback("norun_local", ""))
   }
   // Re-hash `src_path` uncached after compile: if it changed since `src_hash`
   // or we cannot pin CAS entries, skip CAS publishing completely and link
@@ -2620,18 +2588,7 @@ fn drv_cstub_publish_one(
     None => false
   }
   if !post_src_ok || pin.lock_handle < 0L {
-    let obj_hash = match drv_cas_sha256_file_uncached(obj_tmp) {
-      Some(h) => h
-      None => drv_tmp_tag(world, obj_tmp)
-    }
-    let local_key = drv_cstub_final_key(base_key, "local:" + obj_hash)
-    if trace_cas {
-      io_eprintln(
-        world,
-        "[cas] cstub=" + src_path + " MISS key=" + drv_prefix16(local_key),
-      )
-    }
-    return Ok((local_key, obj_tmp, true))
+    return Ok(local_fallback(base_key, ""))
   }
   let (manifest_scope, hdrs, sys_dirs, absent, hdrs_fp) = match
     drv_cstub_parse_and_hash_deps(
@@ -2656,24 +2613,7 @@ fn drv_cstub_publish_one(
       if out_inputs_incomplete.length() > 0 {
         out_inputs_incomplete[0] = true
       }
-      let obj_hash = match drv_cas_sha256_file_uncached(obj_tmp) {
-        Some(h) => h
-        None => drv_tmp_tag(world, obj_tmp)
-      }
-      let local_key = drv_cstub_final_key(base_key, "local:" + obj_hash)
-      if trace_cas {
-        io_eprintln(
-          world,
-          "[cas] cstub=" +
-          src_path +
-          " MISS key=" +
-          drv_prefix16(local_key) +
-          " (local: " +
-          reason +
-          ")",
-        )
-      }
-      return Ok((local_key, obj_tmp, true))
+      return Ok(local_fallback(base_key, " (local: " + reason + ")"))
     }
   }
   let final_key = drv_cstub_final_key(base_key, hdrs_fp)
@@ -2736,57 +2676,29 @@ fn drv_c_source_section_flags(
   user_flags : Array[String],
 ) -> Array[String] {
   let out : Array[String] = []
-  let is_clang_cl = drv_is_clang_cl_driver(compiler)
-  if is_clang_cl {
-    let mut has_gy = false
-    let mut has_gw = false
-    let mut has_bigobj = false
+  let has_any = fn(targets : Array[String]) -> Bool {
     let mut i = 0
     while i < user_flags.length() {
-      let fl = user_flags[i]
-      if fl == "/Gy" || fl == "/Gy-" || fl == "-Gy" || fl == "-Gy-" {
-        has_gy = true
-      } else if fl == "/Gw" || fl == "/Gw-" || fl == "-Gw" || fl == "-Gw-" {
-        has_gw = true
-      } else if fl == "/bigobj" || fl == "-bigobj" {
-        has_bigobj = true
+      if drv_str_arr_contains(targets, user_flags[i]) {
+        return true
       }
       i = i + 1
     }
-    if !has_gy {
-      out.push("/Gy")
-    }
-    if !has_gw {
-      out.push("/Gw")
-    }
-    if qbe_target == "amd64_win" && !has_bigobj {
-      out.push("/bigobj")
-    }
+    false
+  }
+  let (fn_flags, data_flags, bigobj_flags) = if drv_is_clang_cl_driver(compiler) {
+    (["/Gy", "/Gy-", "-Gy", "-Gy-"], ["/Gw", "/Gw-", "-Gw", "-Gw-"], ["/bigobj", "-bigobj"])
   } else {
-    let mut has_fn = false
-    let mut has_data = false
-    let mut has_bigobj = false
-    let mut i = 0
-    while i < user_flags.length() {
-      let fl = user_flags[i]
-      if fl == "-ffunction-sections" || fl == "-fno-function-sections" {
-        has_fn = true
-      } else if fl == "-fdata-sections" || fl == "-fno-data-sections" {
-        has_data = true
-      } else if fl == "-Wa,-mbig-obj" {
-        has_bigobj = true
-      }
-      i = i + 1
-    }
-    if !has_fn {
-      out.push("-ffunction-sections")
-    }
-    if !has_data {
-      out.push("-fdata-sections")
-    }
-    if qbe_target == "amd64_win" && !has_bigobj {
-      out.push("-Wa,-mbig-obj")
-    }
+    (["-ffunction-sections", "-fno-function-sections"], ["-fdata-sections", "-fno-data-sections"], ["-Wa,-mbig-obj"])
+  }
+  if !has_any(fn_flags) {
+    out.push(fn_flags[0])
+  }
+  if !has_any(data_flags) {
+    out.push(data_flags[0])
+  }
+  if qbe_target == "amd64_win" && !has_any(bigobj_flags) {
+    out.push(bigobj_flags[0])
   }
   out
 }
@@ -2840,30 +2752,17 @@ fn drv_ws_node_c_sources(
 ) -> Array[String] {
   let plat = drv_ws_node_plat_link(node, os)
   let c_sources : Array[String] = []
-  let mut i = 0
-  while i < node.link_common.c_sources.length() {
-    push_unique_lib(
-      c_sources,
-      drv_resolve_pkg_path(node.dir, node.link_common.c_sources[i]),
-    )
-    i = i + 1
-  }
-  i = 0
-  while i < plat.c_sources.length() {
-    push_unique_lib(c_sources, drv_resolve_pkg_path(node.dir, plat.c_sources[i]))
-    i = i + 1
-  }
-  match node.link_targets.get(qbe_target) {
-    Some(tspec) => {
-      i = 0
-      while i < tspec.c_sources.length() {
-        push_unique_lib(
-          c_sources,
-          drv_resolve_pkg_path(node.dir, tspec.c_sources[i]),
-        )
-        i = i + 1
-      }
+  let add_srcs = fn(srcs : Array[String]) -> Unit {
+    let mut i = 0
+    while i < srcs.length() {
+      push_unique_lib(c_sources, drv_resolve_pkg_path(node.dir, srcs[i]))
+      i = i + 1
     }
+  }
+  add_srcs(node.link_common.c_sources)
+  add_srcs(plat.c_sources)
+  match node.link_targets.get(qbe_target) {
+    Some(tspec) => add_srcs(tspec.c_sources)
     None => ()
   }
   c_sources
@@ -3029,6 +2928,12 @@ fn drv_plan_ws_c_sources(
   let slot_keys : Array[String] = []
   let misses : Array[DrvWsCstubMiss] = []
   let mut stage_dir = ""
+  let fail_clean = fn(msg : String) -> Result[DrvWsCstubPlan, String] {
+    if stage_dir.length() > 0 {
+      let _ = drv_clean_cstub_stage_dir(world, stage_dir)
+    }
+    Err(msg)
+  }
   let mut any_cxx = false
 
   let n = topo_order.length()
@@ -3082,28 +2987,17 @@ fn drv_plan_ws_c_sources(
       user_has_opt,
     )
     let cc_flags : Array[String] = []
-    let mut i = 0
-    while i < base_target_flags.length() {
-      cc_flags.push(base_target_flags[i])
-      i = i + 1
-    }
+    drv_push_all_str(cc_flags, base_target_flags)
     if need_pic && !drv_target_is_windows(qbe_target) {
       cc_flags.push("-fPIC")
     }
     drv_cstub_push_default_opt(world, cc_flags, release, user_has_opt, cc_bin)
-    i = 0
-    while i < user_cc_flags.length() {
-      cc_flags.push(user_cc_flags[i])
-      i = i + 1
-    }
+    drv_push_all_str(cc_flags, user_cc_flags)
     let mut si = 0
     while si < c_sources.length() {
       let src_path = drv_cstub_abs_lexical_path(world, c_sources[si])
       if !fs_exists(world, src_path) {
-        if stage_dir.length() > 0 {
-          let _ = drv_clean_cstub_stage_dir(world, stage_dir)
-        }
-        return Err("c_source does not exist: " + src_path)
+        return fail_clean("c_source does not exist: " + src_path)
       }
       let is_cxx = drv_is_cxx_source(src_path)
       if is_cxx {
@@ -3112,26 +3006,12 @@ fn drv_plan_ws_c_sources(
       let compiler = if is_cxx { cxx_bin } else { cc_bin }
       let (cc_ver_fp, family, major) = drv_cstub_cc_version_info(world, cache_dir, compiler, ver_cache)
       let eff_cc_flags : Array[String] = []
-      let mut efi = 0
-      while efi < cc_flags.length() {
-        eff_cc_flags.push(cc_flags[efi])
-        efi = efi + 1
-      }
-      let sec_flags = drv_c_source_section_flags(compiler, qbe_target, user_cc_flags)
-      efi = 0
-      while efi < sec_flags.length() {
-        eff_cc_flags.push(sec_flags[efi])
-        efi = efi + 1
-      }
+      drv_push_all_str(eff_cc_flags, cc_flags)
+      drv_push_all_str(eff_cc_flags, drv_c_source_section_flags(compiler, qbe_target, user_cc_flags))
       drv_cstub_push_default_unwind(eff_cc_flags, release, src_path, compiler, qbe_target, user_cc_flags)
       let src_hash = match drv_sha256_file(src_path, file_hash_memo) {
         Some(h) => h
-        None => {
-          if stage_dir.length() > 0 {
-            let _ = drv_clean_cstub_stage_dir(world, stage_dir)
-          }
-          return Err("failed to read c_source " + src_path)
-        }
+        None => return fail_clean("failed to read c_source " + src_path)
       }
       let map_root = drv_cstub_path_map(world, compiler, family, major, node.dir, src_path, eff_cc_flags)
       let norm_src = drv_cstub_canon_path(world, src_path)
@@ -3141,20 +3021,24 @@ fn drv_plan_ws_c_sources(
         eff_cc_flags,
         rt_inc_dirs,
       )
-      let key_src = drv_cstub_key_src(world, map_root, src_path, norm_src)
-      let key_eff_cc_flags = drv_cstub_key_cc_flags(world, map_root, key_src, rt_inc_dirs, eff_cc_flags)
-      let key_rt_inc_dirs_joined = drv_cstub_key_rt_inc_dirs_joined(world, map_root, key_src, rt_inc_dirs)
-      let base_key = drv_cstub_base_key(
-        qbe_target,
-        node.name,
-        drv_cc_identity(world, qbe_target, compiler, is_cxx),
-        cc_ver_fp,
-        sys_env_fp,
-        key_eff_cc_flags,
-        key_rt_inc_dirs_joined,
-        key_src,
-        src_hash,
-      )
+      let compute_base_key = fn(ns : String, sh : String) -> (String, String) {
+        let ks = drv_cstub_key_src(world, map_root, src_path, ns)
+        let kcf = drv_cstub_key_cc_flags(world, map_root, ks, rt_inc_dirs, eff_cc_flags)
+        let krt = drv_cstub_key_rt_inc_dirs_joined(world, map_root, ks, rt_inc_dirs)
+        let bk = drv_cstub_base_key(
+          qbe_target,
+          node.name,
+          drv_cc_identity(world, qbe_target, compiler, is_cxx),
+          cc_ver_fp,
+          sys_env_fp,
+          kcf,
+          krt,
+          ks,
+          sh,
+        )
+        (ks, bk)
+      }
+      let (key_src, base_key) = compute_base_key(norm_src, src_hash)
       let mut hit_final_key = ""
       let no_track : Array[String] = []
       match drv_cstub_try_hit(world, cache_dir, src_path, key_src, map_root, rt_inc_dirs, base_key, trace_cas, file_hash_memo, absent_memo, no_track) {
@@ -3195,11 +3079,7 @@ fn drv_plan_ws_c_sources(
         let obj_tmp = stage_dir + "/obj_" + miss_idx.to_string() + ".o"
         let dep_tmp = stage_dir + "/dep_" + miss_idx.to_string() + ".d"
         let argv : Array[String] = drv_cc_head(world, qbe_target, compiler, is_cxx)
-        let mut fi = 0
-        while fi < eff_cc_flags.length() {
-          argv.push(eff_cc_flags[fi])
-          fi = fi + 1
-        }
+        drv_push_all_str(argv, eff_cc_flags)
         drv_cstub_append_rt_prefix_maps_and_incs(world, argv, compiler, map_root, rt_inc_dirs)
         argv.push("-c")
         argv.push(src_path)
@@ -3210,26 +3090,10 @@ fn drv_plan_ws_c_sources(
         let pre_hash_ms = clock_now_ms(world)
         let compile_src_hash = match drv_cas_sha256_file_uncached(src_path) {
           Some(h) => h
-          None => {
-            let _ = drv_clean_cstub_stage_dir(world, stage_dir)
-            return Err("failed to read c_source " + src_path)
-          }
+          None => return fail_clean("failed to read c_source " + src_path)
         }
         let compile_norm_src = drv_cstub_canon_path(world, src_path)
-        let compile_key_src = drv_cstub_key_src(world, map_root, src_path, compile_norm_src)
-        let compile_key_cc_flags = drv_cstub_key_cc_flags(world, map_root, compile_key_src, rt_inc_dirs, eff_cc_flags)
-        let compile_key_rt_joined = drv_cstub_key_rt_inc_dirs_joined(world, map_root, compile_key_src, rt_inc_dirs)
-        let compile_base_key = drv_cstub_base_key(
-          qbe_target,
-          node.name,
-          drv_cc_identity(world, qbe_target, compiler, is_cxx),
-          cc_ver_fp,
-          sys_env_fp,
-          compile_key_cc_flags,
-          compile_key_rt_joined,
-          compile_key_src,
-          compile_src_hash,
-        )
+        let (compile_key_src, compile_base_key) = compute_base_key(compile_norm_src, compile_src_hash)
         let sz = fs_size(world, src_path)
         let slot_idx = slot_objs.length()
         slot_objs.push("")
@@ -3356,25 +3220,10 @@ fn drv_ws_cstub_run_pool(
           match work_ch.recv() {
             Some(payload) => {
               let lines = drv_split_lines(payload)
-              if lines.length() >= 2 && out_dir.length() > 0 && (quiet || is_win) {
-                // Windows has no `/bin/sh` to redirect into the log: the
-                // output is captured as in quiet mode (at most 8192 bytes),
-                // and kept whatever the exit code unless `quiet`.
+              if lines.length() >= 2 {
+                let is_cap = out_dir.length() > 0 && (quiet || is_win)
                 let argv : Array[String] = []
-                let mut li = 1
-                while li < lines.length() {
-                  argv.push(drv_ws_spec_unescape(lines[li]))
-                  li = li + 1
-                }
-                let (rc, out) = drv_exec_env(argv, "", 2)
-                if (rc != 0 || !quiet) && out.length() > 0 {
-                  let kept = if quiet { out } else { drv_test_captured_output(out) }
-                  let _ = fs_write(world, out_dir + "/out_" + lines[0] + ".log", kept)
-                }
-                let _ = res_ch.send(lines[0] + ":" + rc.to_string())
-              } else if lines.length() >= 2 {
-                let argv : Array[String] = []
-                if out_dir.length() > 0 {
+                if !is_cap && out_dir.length() > 0 {
                   argv.push("/bin/sh")
                   argv.push("-c")
                   argv.push("o=$1; shift; exec \"$@\" > \"$o\" 2>&1")
@@ -3386,7 +3235,19 @@ fn drv_ws_cstub_run_pool(
                   argv.push(drv_ws_spec_unescape(lines[li]))
                   li = li + 1
                 }
-                let rc = proc_exec(world, argv)
+                let rc = if is_cap {
+                  // Windows has no `/bin/sh` to redirect into the log: the
+                  // output is captured as in quiet mode (at most 8192 bytes),
+                  // and kept whatever the exit code unless `quiet`.
+                  let (erc, out) = drv_exec_env(argv, "", 2)
+                  if (erc != 0 || !quiet) && out.length() > 0 {
+                    let kept = if quiet { out } else { drv_test_captured_output(out) }
+                    let _ = fs_write(world, out_dir + "/out_" + lines[0] + ".log", kept)
+                  }
+                  erc
+                } else {
+                  proc_exec(world, argv)
+                }
                 let _ = res_ch.send(lines[0] + ":" + rc.to_string())
               }
             }
@@ -3410,12 +3271,7 @@ fn drv_ws_cstub_run_pool(
         let colon = drv_find_substr(entry, ":", 0)
         if colon > 0 {
           let idx = drv_parse_nonneg_int64(slice_str(entry, 0, colon), -1L).to_int()
-          let rc_s = slice_str(entry, colon + 1, entry.length())
-          let rc_v = if drv_starts_with(rc_s, "-") {
-            0 - drv_parse_nonneg_int64(slice_str(rc_s, 1, rc_s.length()), 1L).to_int()
-          } else {
-            drv_parse_nonneg_int64(rc_s, 1L).to_int()
-          }
+          let rc_v = drv_parse_signed_int(slice_str(entry, colon + 1, entry.length()), 1)
           if idx >= 0 && idx < n_jobs {
             rcs[idx] = rc_v
           }
@@ -3427,6 +3283,11 @@ fn drv_ws_cstub_run_pool(
   rcs
 }
 
+fn drv_ws_cstub_compile_err(world : World, stage_dir : String, m : DrvWsCstubMiss, rc : Int) -> String {
+  let _ = drv_clean_cstub_stage_dir(world, stage_dir)
+  "failed to compile c_source " + m.src_path + " with " + m.compiler + " (exit code " + rc.to_string() + ")"
+}
+
 ///|
 /// The first failed compile (in miss index order) as the build error, after
 /// removing the staging directory; `Ok` when every exit code is 0.
@@ -3434,17 +3295,7 @@ fn drv_ws_cstub_check_rcs(world : World, plan : DrvWsCstubPlan, rcs : Array[Int]
   let mut mi = 0
   while mi < plan.misses.length() {
     if rcs[mi] != 0 {
-      let _ = drv_clean_cstub_stage_dir(world, plan.stage_dir)
-      let m = plan.misses[mi]
-      return Err(
-        "failed to compile c_source " +
-        m.src_path +
-        " with " +
-        m.compiler +
-        " (exit code " +
-        rcs[mi].to_string() +
-        ")",
-      )
+      return Err(drv_ws_cstub_compile_err(world, plan.stage_dir, plan.misses[mi], rcs[mi]))
     }
     mi = mi + 1
   }
@@ -3467,16 +3318,7 @@ fn drv_exec_ws_c_sources(world : World, plan : DrvWsCstubPlan, jobs : Int) -> Re
       let m = plan.misses[mi]
       let rc = proc_exec(world, m.argv)
       if rc != 0 {
-        let _ = drv_clean_cstub_stage_dir(world, plan.stage_dir)
-        return Err(
-          "failed to compile c_source " +
-          m.src_path +
-          " with " +
-          m.compiler +
-          " (exit code " +
-          rc.to_string() +
-          ")",
-        )
+        return Err(drv_ws_cstub_compile_err(world, plan.stage_dir, m, rc))
       }
       mi = mi + 1
     }
@@ -3784,12 +3626,7 @@ fn drv_ws_cstub_overlap_wait(
     let parts = drv_ws_split_tab(lines[li])
     if parts.length() == 2 {
       let idx = drv_parse_nonneg_int64(parts[0], -1L).to_int()
-      let rc_s = parts[1]
-      let rc_v = if drv_starts_with(rc_s, "-") {
-        0 - drv_parse_nonneg_int64(slice_str(rc_s, 1, rc_s.length()), 1L).to_int()
-      } else {
-        drv_parse_nonneg_int64(rc_s, 1L).to_int()
-      }
+      let rc_v = drv_parse_signed_int(parts[1], 1)
       if idx >= 0 && idx < n_miss {
         rcs[idx] = rc_v
         seen[idx] = true
@@ -4302,66 +4139,34 @@ fn drv_compile_pkg_rc_sources(
     return Ok(())
   }
   let base_rc_sources : Array[String] = []
-  let mut i = 0
-  while i < node.link_common.rc_sources.length() {
-    push_unique_lib(
-      base_rc_sources,
-      drv_resolve_pkg_path(node.dir, node.link_common.rc_sources[i]),
-    )
-    i = i + 1
-  }
-  i = 0
-  while i < node.link_windows.rc_sources.length() {
-    push_unique_lib(
-      base_rc_sources,
-      drv_resolve_pkg_path(node.dir, node.link_windows.rc_sources[i]),
-    )
-    i = i + 1
-  }
-  match node.link_targets.get(qbe_target) {
-    Some(tspec) => {
-      i = 0
-      while i < tspec.rc_sources.length() {
-        push_unique_lib(
-          base_rc_sources,
-          drv_resolve_pkg_path(node.dir, tspec.rc_sources[i]),
-        )
-        i = i + 1
+  let add_rc = fn(dst : Array[String], src : Array[String], skip : Option[Array[String]]) -> Unit {
+    let mut i = 0
+    while i < src.length() {
+      let p = drv_resolve_pkg_path(node.dir, src[i])
+      let keep = match skip {
+        Some(base) => !drv_str_arr_contains(base, p)
+        None => true
       }
+      if keep {
+        push_unique_lib(dst, p)
+      }
+      i = i + 1
     }
+  }
+  add_rc(base_rc_sources, node.link_common.rc_sources, None)
+  add_rc(base_rc_sources, node.link_windows.rc_sources, None)
+  match node.link_targets.get(qbe_target) {
+    Some(tspec) => add_rc(base_rc_sources, tspec.rc_sources, None)
     None => ()
   }
   let rc_sources = if !test_only {
     base_rc_sources
   } else {
     let test_rc : Array[String] = []
-    i = 0
-    while i < node.link_test_common.rc_sources.length() {
-      let p = drv_resolve_pkg_path(node.dir, node.link_test_common.rc_sources[i])
-      if !drv_str_arr_contains(base_rc_sources, p) {
-        push_unique_lib(test_rc, p)
-      }
-      i = i + 1
-    }
-    i = 0
-    while i < node.link_test_windows.rc_sources.length() {
-      let p = drv_resolve_pkg_path(node.dir, node.link_test_windows.rc_sources[i])
-      if !drv_str_arr_contains(base_rc_sources, p) {
-        push_unique_lib(test_rc, p)
-      }
-      i = i + 1
-    }
+    add_rc(test_rc, node.link_test_common.rc_sources, Some(base_rc_sources))
+    add_rc(test_rc, node.link_test_windows.rc_sources, Some(base_rc_sources))
     match node.link_test_targets.get(qbe_target) {
-      Some(tspec) => {
-        i = 0
-        while i < tspec.rc_sources.length() {
-          let p = drv_resolve_pkg_path(node.dir, tspec.rc_sources[i])
-          if !drv_str_arr_contains(base_rc_sources, p) {
-            push_unique_lib(test_rc, p)
-          }
-          i = i + 1
-        }
-      }
+      Some(tspec) => add_rc(test_rc, tspec.rc_sources, Some(base_rc_sources))
       None => ()
     }
     test_rc
@@ -4720,26 +4525,20 @@ fn drv_probe_linker_bin(
     ld_path,
     disk_tag,
   )
-  if disk_path.length() > 0 {
-    match drv_lstat_regular_size(world, disk_path) {
-      Some(_) =>
-        match fs_read(world, disk_path) {
-          Ok(txt) => {
-            let lines = drv_split_lines(txt)
-            if lines.length() == 3 && lines[0] == "ldv1" {
-              if lines[1] == "1" && drv_starts_with(lines[2], "ver:") && lines[2].length() == 68 {
-                cc_ver_cache.set(mem_key, "ok:" + lines[2])
-                return Some(lines[2])
-              } else if lines[1] == "0" {
-                cc_ver_cache.set(mem_key, "no")
-                return None
-              }
-            }
-          }
-          Err(_) => ()
+  match drv_ccver_disk_read(world, disk_path) {
+    Some(txt) => {
+      let lines = drv_split_lines(txt)
+      if lines.length() == 3 && lines[0] == "ldv1" {
+        if lines[1] == "1" && drv_starts_with(lines[2], "ver:") && lines[2].length() == 68 {
+          cc_ver_cache.set(mem_key, "ok:" + lines[2])
+          return Some(lines[2])
+        } else if lines[1] == "0" {
+          cc_ver_cache.set(mem_key, "no")
+          return None
         }
-      None => ()
+      }
     }
+    None => ()
   }
   let res : Option[String] = match proc_exec_capture(world, [ld_path, "--version"]) {
     Ok(out) =>
@@ -4750,25 +4549,11 @@ fn drv_probe_linker_bin(
       }
     Err(_) => None
   }
-  if disk_path.length() > 0 {
-    let post_disk = drv_cstub_cc_version_disk_key_tagged(
-      world,
-      cache_dir,
-      ld_path,
-      disk_tag,
-    )
-    if post_disk == disk_path {
-      let _ = fs_mkdir_p(world, cache_dir + "/ccver")
-      match res {
-        Some(fp) => {
-          let _ = drv_write_cas_text_atomic(world, disk_path, "ldv1\n1\n" + fp + "\n")
-        }
-        None => {
-          let _ = drv_write_cas_text_atomic(world, disk_path, "ldv1\n0\nnone\n")
-        }
-      }
-    }
+  let disk_text = match res {
+    Some(fp) => "ldv1\n1\n" + fp + "\n"
+    None => "ldv1\n0\nnone\n"
   }
+  drv_ccver_disk_write(world, cache_dir, ld_path, disk_tag, disk_path, disk_text)
   match res {
     Some(fp) => {
       cc_ver_cache.set(mem_key, "ok:" + fp)
@@ -4971,20 +4756,16 @@ fn drv_resolve_apple_ld_bin(
     None => ()
   }
   if allow_disk {
-    match drv_lstat_regular_size(world, disk_path) {
-      Some(_) =>
-        match fs_read(world, disk_path) {
-          Ok(txt) => {
-            let cached_ld = drv_trim_ws(txt)
-            if cached_ld.length() > 0 &&
-              fs_exists(world, cached_ld) &&
-              !fs_is_dir(world, cached_ld) {
-              cc_ver_cache.set(memo_key, cached_ld)
-              return (cached_ld, true)
-            }
-          }
-          Err(_) => ()
+    match drv_ccver_disk_read(world, disk_path) {
+      Some(txt) => {
+        let cached_ld = drv_trim_ws(txt)
+        if cached_ld.length() > 0 &&
+          fs_exists(world, cached_ld) &&
+          !fs_is_dir(world, cached_ld) {
+          cc_ver_cache.set(memo_key, cached_ld)
+          return (cached_ld, true)
         }
+      }
       None => ()
     }
   }
@@ -5010,16 +4791,7 @@ fn drv_resolve_apple_ld_bin(
     !fs_is_dir(world, resolved)
   let result = if ok { resolved } else { "" }
   if result.length() > 0 && allow_disk {
-    let post_disk = drv_cstub_cc_version_disk_key_tagged(
-      world,
-      cache_dir,
-      exe,
-      path_tag,
-    )
-    if post_disk == disk_path {
-      fs_mkdir_p(world, cache_dir + "/ccver")
-      drv_write_cas_text_atomic(world, disk_path, result)
-    }
+    drv_ccver_disk_write(world, cache_dir, exe, path_tag, disk_path, result)
   }
   cc_ver_cache.set(memo_key, result)
   (result, allow_disk)
@@ -5080,22 +4852,16 @@ fn drv_probe_apple_ld_repro_flags(
   } else {
     ""
   }
-  if disk_path.length() > 0 {
-    match drv_lstat_regular_size(world, disk_path) {
-      Some(_) =>
-        match fs_read(world, disk_path) {
-          Ok(txt) =>
-            match drv_parse_apple_ld_repro_cache(txt) {
-              Some((has_objc, has_repro)) => {
-                cc_ver_cache.set(mem_key, txt)
-                return (has_objc, has_repro, true)
-              }
-              None => ()
-            }
-          Err(_) => ()
+  match drv_ccver_disk_read(world, disk_path) {
+    Some(txt) =>
+      match drv_parse_apple_ld_repro_cache(txt) {
+        Some((has_objc, has_repro)) => {
+          cc_ver_cache.set(mem_key, txt)
+          return (has_objc, has_repro, true)
         }
-      None => ()
-    }
+        None => ()
+      }
+    None => ()
   }
   let (objc_rc, objc_out) = drv_exec_env([ld_bin, "-objc_stubs_small"], "", 2)
   let objc_state = drv_apple_ld_probe_state(objc_rc, objc_out)
@@ -5112,18 +4878,7 @@ fn drv_probe_apple_ld_repro_flags(
   let encoded = (if has_objc { "1" } else { "0" }) +
     "," +
     (if has_repro { "1" } else { "0" })
-  if disk_path.length() > 0 {
-    let post_disk = drv_cstub_cc_version_disk_key_tagged(
-      world,
-      cache_dir,
-      ld_bin,
-      "apple-ld-repro-v1",
-    )
-    if post_disk == disk_path {
-      fs_mkdir_p(world, cache_dir + "/ccver")
-      drv_write_cas_text_atomic(world, disk_path, encoded)
-    }
-  }
+  drv_ccver_disk_write(world, cache_dir, ld_bin, "apple-ld-repro-v1", disk_path, encoded)
   cc_ver_cache.set(mem_key, encoded)
   (has_objc, has_repro, true)
 }
@@ -5197,12 +4952,7 @@ fn drv_effective_link_context_key(
   )
   let is_win_msvc = drv_is_windows_msvc_cc(world, qbe_target, driver)
   let eff : Array[String] = drv_target_cc_flags(world, qbe_target, sysroot)
-  let libc_lflags = drv_target_libc_link_flags(world, qbe_target, driver)
-  let mut lci = 0
-  while lci < libc_lflags.length() {
-    eff.push(libc_lflags[lci])
-    lci = lci + 1
-  }
+  drv_push_all_str(eff, drv_target_libc_link_flags(world, qbe_target, driver))
   drv_push_fast_ld(world, eff, driver, fast_ld_flag)
   // A profiled link drops it again; its key carries `|prof:` and the runtime.
   drv_push_icf(world, eff, qbe_target, driver, fast_ld_flag, opts, false)
@@ -5217,19 +4967,7 @@ fn drv_effective_link_context_key(
       "|apple_oso:" +
       (if eff_oso { "1" } else { "0" })
   } else if is_win_msvc {
-    let t_flags = drv_win_msvc_link_flags(
-      world,
-      qbe_target,
-      driver,
-      opts,
-      false,
-      false,
-    )
-    let mut i = 0
-    while i < t_flags.length() {
-      eff.push(t_flags[i])
-      i = i + 1
-    }
+    drv_push_all_str(eff, drv_win_msvc_link_flags(world, qbe_target, driver, opts, false, false))
   } else {
     if !drv_flags_has_no_gc_sections(opts.flags) {
       eff.push("-Wl,--gc-sections")
@@ -5242,42 +4980,25 @@ fn drv_effective_link_context_key(
   }
   let win_lib_ctx = if drv_target_is_windows(qbe_target) {
     let wsb = StringBuilder()
+    let write_kv = fn(tag : String, v : String) -> Unit {
+      wsb.write_string(tag)
+      wsb.write_string(v.length().to_string())
+      wsb.write_string(":")
+      wsb.write_string(v)
+    }
+    let add_kv = fn(tag : String, v : String) -> Unit {
+      if v.length() > 0 {
+        write_kv(tag, v)
+      }
+    }
     let wl = drv_env_str(world, "LIB")
     if wl.length() > 0 {
-      let wcanon = drv_win_lib_canonical_key(world, wl)
-      wsb.write_string("|winlib:")
-      wsb.write_string(wcanon.length().to_string())
-      wsb.write_string(":")
-      wsb.write_string(wcanon)
+      write_kv("|winlib:", drv_win_lib_canonical_key(world, wl))
     }
-    let wlink = drv_env_str(world, "LINK")
-    if wlink.length() > 0 {
-      wsb.write_string("|winenv_link:")
-      wsb.write_string(wlink.length().to_string())
-      wsb.write_string(":")
-      wsb.write_string(wlink)
-    }
-    let w_link = drv_env_str(world, "_LINK_")
-    if w_link.length() > 0 {
-      wsb.write_string("|winenv__link_:")
-      wsb.write_string(w_link.length().to_string())
-      wsb.write_string(":")
-      wsb.write_string(w_link)
-    }
-    let wcl = drv_env_str(world, "CL")
-    if wcl.length() > 0 {
-      wsb.write_string("|winenv_cl:")
-      wsb.write_string(wcl.length().to_string())
-      wsb.write_string(":")
-      wsb.write_string(wcl)
-    }
-    let w_cl = drv_env_str(world, "_CL_")
-    if w_cl.length() > 0 {
-      wsb.write_string("|winenv__cl_:")
-      wsb.write_string(w_cl.length().to_string())
-      wsb.write_string(":")
-      wsb.write_string(w_cl)
-    }
+    add_kv("|winenv_link:", drv_env_str(world, "LINK"))
+    add_kv("|winenv__link_:", drv_env_str(world, "_LINK_"))
+    add_kv("|winenv_cl:", drv_env_str(world, "CL"))
+    add_kv("|winenv__cl_:", drv_env_str(world, "_CL_"))
     wsb.to_string()
   } else {
     ""
@@ -5529,8 +5250,7 @@ fn drv_flag_is_safe_for_bin_cache(
 }
 
 ///|
-fn drv_windows_system_drive(world : World) -> String {
-  let raw = drv_env_str(world, "SystemDrive")
+fn drv_trim_hws(raw : String) -> String {
   let mut start = 0
   let mut end = raw.length()
   while start < end &&
@@ -5541,10 +5261,30 @@ fn drv_windows_system_drive(world : World) -> String {
     (str_code_at(raw, end - 1) == 32 || str_code_at(raw, end - 1) == 9) {
     end = end - 1
   }
-  if start == end {
+  if start == end { "" } else { slice_str(raw, start, end) }
+}
+
+///|
+fn drv_win_unquote_lib_seg(raw : String) -> Option[(String, Bool)] {
+  let trimmed = drv_trim_hws(raw)
+  if trimmed.length() == 0 {
+    return None
+  }
+  if trimmed.length() >= 2 &&
+    str_code_at(trimmed, 0) == 34 &&
+    str_code_at(trimmed, trimmed.length() - 1) == 34 {
+    Some((slice_str(trimmed, 1, trimmed.length() - 1), true))
+  } else {
+    Some((trimmed, false))
+  }
+}
+
+///|
+fn drv_windows_system_drive(world : World) -> String {
+  let sd = drv_trim_hws(drv_env_str(world, "SystemDrive"))
+  if sd.length() == 0 {
     return "C:"
   }
-  let sd = slice_str(raw, start, end)
   if sd.length() == 2 && str_code_at(sd, 1) == 58 {
     let c0 = str_code_at(sd, 0)
     if (c0 >= 65 && c0 <= 90) || (c0 >= 97 && c0 <= 122) {
@@ -5578,36 +5318,19 @@ fn drv_win_lib_canonical_key(world : World, lib_env : String) -> String {
   let out : Array[String] = []
   let mut i = 0
   while i < parts.length() {
-    let raw = parts[i]
-    let mut start = 0
-    let mut end = raw.length()
-    while start < end &&
-      (str_code_at(raw, start) == 32 || str_code_at(raw, start) == 9) {
-      start = start + 1
-    }
-    while end > start &&
-      (str_code_at(raw, end - 1) == 32 || str_code_at(raw, end - 1) == 9) {
-      end = end - 1
-    }
-    if start == end {
-      i = i + 1
-      continue
-    }
-    let mut seg = slice_str(raw, start, end)
-    if seg.length() >= 2 &&
-      str_code_at(seg, 0) == 34 &&
-      str_code_at(seg, seg.length() - 1) == 34 {
-      seg = slice_str(seg, 1, seg.length() - 1)
-    }
-    if seg.length() == 0 {
-      out.push("empty:")
-    } else if fs_exists(world, seg) {
-      match drv_canon_out_path(world, seg) {
-        Ok(canon) => out.push(drv_win_norm_path_for_key(canon))
-        Err(_) => out.push("err:" + drv_win_norm_path_for_key(seg))
-      }
-    } else {
-      out.push("missing:" + drv_win_norm_path_for_key(seg))
+    match drv_win_unquote_lib_seg(parts[i]) {
+      None => ()
+      Some((seg, _)) =>
+        if seg.length() == 0 {
+          out.push("empty:")
+        } else if fs_exists(world, seg) {
+          match drv_canon_out_path(world, seg) {
+            Ok(canon) => out.push(drv_win_norm_path_for_key(canon))
+            Err(_) => out.push("err:" + drv_win_norm_path_for_key(seg))
+          }
+        } else {
+          out.push("missing:" + drv_win_norm_path_for_key(seg))
+        }
     }
     i = i + 1
   }
@@ -5623,40 +5346,24 @@ fn drv_win_lib_env_is_system_only(world : World, lib_env : String) -> Bool {
   let parts = drv_split_char(lib_env, 59)
   let mut i = 0
   while i < parts.length() {
-    let raw = parts[i]
-    let mut start = 0
-    let mut end = raw.length()
-    while start < end &&
-      (str_code_at(raw, start) == 32 || str_code_at(raw, start) == 9) {
-      start = start + 1
-    }
-    while end > start &&
-      (str_code_at(raw, end - 1) == 32 || str_code_at(raw, end - 1) == 9) {
-      end = end - 1
-    }
-    if start == end {
-      i = i + 1
-      continue
-    }
-    let mut seg = slice_str(raw, start, end)
-    if seg.length() >= 2 &&
-      str_code_at(seg, 0) == 34 &&
-      str_code_at(seg, seg.length() - 1) == 34 {
-      seg = slice_str(seg, 1, seg.length() - 1)
-      if seg.length() == 0 {
-        return false
-      }
-    }
-    if !cas_is_windows_system_lib_dir(seg, sys_drive) {
-      return false
-    }
-    if fs_exists(world, seg) {
-      match drv_canon_out_path(world, seg) {
-        Err(_) => return false
-        Ok(canon) =>
-          if !cas_is_windows_system_lib_dir(canon, sys_drive) {
-            return false
+    match drv_win_unquote_lib_seg(parts[i]) {
+      None => ()
+      Some((seg, was_quoted)) => {
+        if was_quoted && seg.length() == 0 {
+          return false
+        }
+        if !cas_is_windows_system_lib_dir(seg, sys_drive) {
+          return false
+        }
+        if fs_exists(world, seg) {
+          match drv_canon_out_path(world, seg) {
+            Err(_) => return false
+            Ok(canon) =>
+              if !cas_is_windows_system_lib_dir(canon, sys_drive) {
+                return false
+              }
           }
+        }
       }
     }
     i = i + 1
@@ -6526,30 +6233,34 @@ fn drv_static_obj_validated_sha256_uncached(world : World, path : String) -> Opt
 }
 
 ///|
-/// Process-wide memoized `drv_static_obj_validated_sha256_uncached`, keyed by
-/// cwd, whether `LIBRARY_PATH` is set (both affect `drv_autolink_lib_is_safe`),
-/// and `path` verbatim (memo entry `"\u{2}" + cwd + "\u{0}" + lp_flag + "\u{0}" + path`).
-fn drv_static_obj_validated_sha256(world : World, path : String) -> Option[String] {
-  let lp_flag = if drv_env_str(world, "LIBRARY_PATH").length() > 0 { "1" } else { "0" }
-  let memo_key = "\u{2}" + drv_abs_path(world, ".") + "\u{0}" + lp_flag + "\u{0}" + path
+/// Process-wide memoized lookup in `DRV_LIBPATH_SCAN_MEMO` (entries encoded
+/// as `"Y" + value` or `"N"`).
+fn drv_libpath_memo_get_or(memo_key : String, compute : () -> Option[String]) -> Option[String] {
   let memo = DRV_LIBPATH_SCAN_MEMO.with_lock(fn(m : Map[String, String]) -> String {
-    match m.get(memo_key) {
-      Some(v) => v
-      None => ""
-    }
+    m.get(memo_key).unwrap_or("")
   })
   if memo.length() > 0 {
     return if memo == "N" { None } else { Some(slice_str(memo, 1, memo.length())) }
   }
-  let res = drv_static_obj_validated_sha256_uncached(world, path)
+  let res = compute()
   let enc = match res {
-    Some(h) => "Y" + h
+    Some(v) => "Y" + v
     None => "N"
   }
   DRV_LIBPATH_SCAN_MEMO.with_lock(fn(m : Map[String, String]) -> Unit {
     m.set(memo_key, enc)
   })
   res
+}
+
+///|
+/// Process-wide memoized `drv_static_obj_validated_sha256_uncached`, keyed by
+/// cwd, whether `LIBRARY_PATH` is set (both affect `drv_autolink_lib_is_safe`),
+/// and `path` verbatim (memo entry `"\u{2}" + cwd + "\u{0}" + lp_flag + "\u{0}" + path`).
+fn drv_static_obj_validated_sha256(world : World, path : String) -> Option[String] {
+  let lp_flag = if drv_env_str(world, "LIBRARY_PATH").length() > 0 { "1" } else { "0" }
+  let memo_key = "\u{2}" + drv_abs_path(world, ".") + "\u{0}" + lp_flag + "\u{0}" + path
+  drv_libpath_memo_get_or(memo_key, fn() { drv_static_obj_validated_sha256_uncached(world, path) })
 }
 
 ///|
@@ -6567,24 +6278,7 @@ fn drv_libpath_static_archive_sha(world : World, path : String) -> Option[String
   // lexically, which a symlinked directory makes another file
   // (`<link>/../lib` is not `<link>`'s parent's `lib`).
   let memo_key = "\u{1}" + drv_abs_path(world, ".") + "\u{0}" + path
-  let memo = DRV_LIBPATH_SCAN_MEMO.with_lock(fn(m : Map[String, String]) -> String {
-    match m.get(memo_key) {
-      Some(v) => v
-      None => ""
-    }
-  })
-  if memo.length() > 0 {
-    return if memo == "N" { None } else { Some(slice_str(memo, 1, memo.length())) }
-  }
-  let res = drv_libpath_static_archive_sha_uncached(world, path)
-  let enc = match res {
-    Some(h) => "Y" + h
-    None => "N"
-  }
-  DRV_LIBPATH_SCAN_MEMO.with_lock(fn(m : Map[String, String]) -> Unit {
-    m.set(memo_key, enc)
-  })
-  res
+  drv_libpath_memo_get_or(memo_key, fn() { drv_libpath_static_archive_sha_uncached(world, path) })
 }
 
 ///|
@@ -6805,24 +6499,7 @@ fn drv_library_path_scan(world : World, opts : DrvLinkOpts) -> Option[String] {
     li = li + 1
   }
   let memo_key = mk.to_string()
-  let memo = DRV_LIBPATH_SCAN_MEMO.with_lock(fn(m : Map[String, String]) -> String {
-    match m.get(memo_key) {
-      Some(v) => v
-      None => ""
-    }
-  })
-  if memo.length() > 0 {
-    return if memo == "N" { None } else { Some(slice_str(memo, 1, memo.length())) }
-  }
-  let res = drv_library_path_scan_uncached(world, lp, opts)
-  let enc = match res {
-    Some(fp) => "Y" + fp
-    None => "N"
-  }
-  DRV_LIBPATH_SCAN_MEMO.with_lock(fn(m : Map[String, String]) -> Unit {
-    m.set(memo_key, enc)
-  })
-  res
+  drv_libpath_memo_get_or(memo_key, fn() { drv_library_path_scan_uncached(world, lp, opts) })
 }
 
 ///|
@@ -6954,6 +6631,52 @@ fn drv_publish_tmp_excl(world : World, tmp : String, dst : String) -> Result[Str
 }
 
 ///|
+fn drv_copy_bytes_staged(
+  world : World,
+  b : Bytes,
+  dst : String,
+  is_exec : Bool,
+  is_windows : Bool,
+  is_apple : Bool,
+  no_replace : Bool,
+) -> Result[String, String] {
+  let (dst_dir, dst_base) = drv_split_dir_base(world, dst)
+  let stage = match drv_make_out_stage(world, dst_dir) {
+    Ok(d) => d
+    Err(e) => return Err(e)
+  }
+  let tmp = stage + "/" + dst_base
+  let res : Result[String, String] = match fs_write_bytes(world, tmp, b) {
+    Err(e) => Err("failed to write " + dst + ": " + e)
+    Ok(_) => {
+      if is_exec && !is_windows {
+        let _ = fs_chmod(world, tmp, 493)
+      }
+      let sign_res = if is_exec && is_apple {
+        drv_macos_resign_adhoc(world, tmp, dst_base)
+      } else {
+        Ok(())
+      }
+      match sign_res {
+        Err(e) => {
+          let _ = fs_remove(world, tmp)
+          Err(e)
+        }
+        Ok(_) =>
+          if no_replace {
+            drv_publish_tmp_excl(world, tmp, dst)
+          } else if drv_publish_tmp(world, tmp, dst, false) {
+            Ok(dst)
+          } else {
+            Err("failed to replace " + dst)
+          }
+      }
+    }
+  }
+  drv_staged_result(res, drv_drop_out_stage(world, stage))
+}
+
+///|
 fn drv_copy_file_ex(
   world : World,
   src : String,
@@ -6965,24 +6688,7 @@ fn drv_copy_file_ex(
     Err(e) => return Err("failed to read " + src + ": " + e)
     Ok(v) => v
   }
-  let (dst_dir, dst_base) = drv_split_dir_base(world, dst)
-  let stage = match drv_make_out_stage(world, dst_dir) {
-    Ok(d) => d
-    Err(e) => return Err(e)
-  }
-  let tmp = stage + "/" + dst_base
-  let res : Result[String, String] = match fs_write_bytes(world, tmp, b) {
-    Err(e) => Err("failed to write " + dst + ": " + e)
-    Ok(_) =>
-      if no_replace {
-        drv_publish_tmp_excl(world, tmp, dst)
-      } else if drv_publish_tmp(world, tmp, dst, false) {
-        Ok(dst)
-      } else {
-        Err("failed to replace " + dst)
-      }
-  }
-  drv_staged_result(res, drv_drop_out_stage(world, stage))
+  drv_copy_bytes_staged(world, b, dst, false, false, false, no_replace)
 }
 
 ///|
@@ -7115,40 +6821,7 @@ fn drv_copy_file_exec_ex(
   if b.length() == 0 {
     return Err("cached binary is empty: " + src)
   }
-  let (dst_dir, dst_base) = drv_split_dir_base(world, dst)
-  let stage = match drv_make_out_stage(world, dst_dir) {
-    Ok(d) => d
-    Err(e) => return Err(e)
-  }
-  let tmp = stage + "/" + dst_base
-  let res : Result[String, String] = match fs_write_bytes(world, tmp, b) {
-    Err(e) => Err("failed to write " + dst + ": " + e)
-    Ok(_) => {
-      if !is_windows {
-        let _ = fs_chmod(world, tmp, 493)
-      }
-      let sign_res = if is_apple {
-        drv_macos_resign_adhoc(world, tmp, dst_base)
-      } else {
-        Ok(())
-      }
-      match sign_res {
-        Err(e) => {
-          let _ = fs_remove(world, tmp)
-          Err(e)
-        }
-        Ok(_) =>
-          if no_replace {
-            drv_publish_tmp_excl(world, tmp, dst)
-          } else if drv_publish_tmp(world, tmp, dst, false) {
-            Ok(dst)
-          } else {
-            Err("failed to replace " + dst)
-          }
-      }
-    }
-  }
-  drv_staged_result(res, drv_drop_out_stage(world, stage))
+  drv_copy_bytes_staged(world, b, dst, true, is_windows, is_apple, no_replace)
 }
 
 ///|
@@ -7771,17 +7444,15 @@ fn drv_link_native_bin_cached(
         "[cas] bin=" + root_pkg + " MISS key=" + bin_key16,
       )
     }
-    if out_bin_arg != "" {
-      drv_ensure_parent_dir(world, out_dst)
-      let (dst_dir, dst_base) = drv_split_dir_base(world, out_dst)
-      let stage = match drv_make_out_stage(world, dst_dir) {
+    let link_staged = fn(stage_parent : String, base_name : String, label : String) -> Result[(String, String, Bool), String] {
+      let stage = match drv_make_out_stage(world, stage_parent) {
         Err(e) => {
           drv_cas_pin_close(world, pin)
           return Err(e)
         }
         Ok(d) => d
       }
-      let linked_tmp = stage + "/" + dst_base
+      let linked_tmp = stage + "/" + base_name
       let cacheable = match
         drv_link_objects_with_bg(
           world,
@@ -7804,18 +7475,31 @@ fn drv_link_native_bin_cached(
           let _ = fs_remove(world, linked_tmp)
           let res = drv_staged_result(Err(e), drv_drop_out_stage(world, stage))
           drv_cas_pin_close(world, pin)
-          return res
+          return match res {
+            Err(err) => Err(err)
+            Ok(_) => Err(e)
+          }
         }
         Ok(ok) => ok
       }
       if !drv_is_nonempty_regular_file(world, linked_tmp) {
         let _ = fs_remove(world, linked_tmp)
-        let res = drv_staged_result(
-          Err("linker produced no output for " + out_dst),
-          drv_drop_out_stage(world, stage),
-        )
+        let msg = "linker produced no output for " + label
+        let res = drv_staged_result(Err(msg), drv_drop_out_stage(world, stage))
         drv_cas_pin_close(world, pin)
-        return res
+        return match res {
+          Err(err) => Err(err)
+          Ok(_) => Err(msg)
+        }
+      }
+      Ok((stage, linked_tmp, cacheable))
+    }
+    if out_bin_arg != "" {
+      drv_ensure_parent_dir(world, out_dst)
+      let (dst_dir, dst_base) = drv_split_dir_base(world, out_dst)
+      let (stage, linked_tmp, cacheable) = match link_staged(dst_dir, dst_base, out_dst) {
+        Err(e) => return Err(e)
+        Ok(v) => v
       }
       let cas_stored = if cacheable && !fs_is_dir(world, out_dst) {
         drv_cas_populate_native_bin(
@@ -7850,56 +7534,23 @@ fn drv_link_native_bin_cached(
     }
     let bin_dir = cache_dir + "/bin"
     let _ = fs_mkdir_p(world, bin_dir)
-    let stage = match drv_make_out_stage(world, bin_dir) {
-      Err(e) => {
-        drv_cas_pin_close(world, pin)
-        return Err(e)
-      }
-      Ok(d) => d
+    let (stage, linked_tmp, cacheable) = match link_staged(bin_dir, bin_name, cached_bin) {
+      Err(e) => return Err(e)
+      Ok(v) => v
     }
-    let linked_tmp = stage + "/" + bin_name
-    let cacheable = match
-      drv_link_objects_with_bg(
-        world,
-        qbe_target,
-        apple_tools,
-        ld_ver,
-        sysroot,
-        obj_paths,
-        rt_lib,
-        link_opts,
-        fast_ld_flag,
-        linked_tmp,
-        false,
-        sign_id=sign_id,
-        obj_sha_memo=file_hash_memo,
-        bg_post=bg_post,
-      )
-    {
-      Err(e) => {
-        let _ = fs_remove(world, linked_tmp)
-        let res = drv_staged_result(Err(e), drv_drop_out_stage(world, stage))
-        drv_cas_pin_close(world, pin)
-        return res
-      }
-      Ok(ok) => ok
-    }
-    if !drv_is_nonempty_regular_file(world, linked_tmp) {
-      let _ = fs_remove(world, linked_tmp)
-      let res = drv_staged_result(
-        Err("linker produced no output for " + cached_bin),
-        drv_drop_out_stage(world, stage),
-      )
-      drv_cas_pin_close(world, pin)
-      return res
-    }
-    if !cacheable {
+    let try_handoff = fn() -> Option[Result[String, String]] {
       match pin.handoff {
         Some(cp) => {
           cp.temp_dirs.push(stage)
           drv_cas_post_run_evict(world, cache_dir, pin, [])
-          return Ok(linked_tmp)
+          Some(Ok(linked_tmp))
         }
+        None => None
+      }
+    }
+    if !cacheable {
+      match try_handoff() {
+        Some(r) => return r
         None => ()
       }
       let uncached_dst = drv_linked_exe_path(
@@ -7913,18 +7564,8 @@ fn drv_link_native_bin_cached(
         true,
         "linker",
       )
-      let uncached_keep : Array[String] = match pub_res {
-        Ok(_) => {
-          let (_, ubname) = drv_split_dir_base(world, uncached_dst)
-          let ukey = "nativebin:" + ubname
-          if cas_is_safe_key(ukey) {
-            let sz = drv_cas_key_disk_bytes(world, cache_dir, ukey)
-            drv_cas_record_and_evict_pinned(world, cache_dir, ukey, sz, pin)
-            [ukey]
-          } else {
-            []
-          }
-        }
+      let uncached_keep = match pub_res {
+        Ok(_) => drv_cas_record_uncached_bin(world, cache_dir, uncached_dst, pin)
         Err(_) => []
       }
       let res = drv_staged_result(pub_res, drv_drop_out_stage(world, stage))
@@ -7961,12 +7602,8 @@ fn drv_link_native_bin_cached(
       drv_cas_pin_close(world, pin)
       return res
     }
-    match pin.handoff {
-      Some(cp) => {
-        cp.temp_dirs.push(stage)
-        drv_cas_post_run_evict(world, cache_dir, pin, [])
-        return Ok(linked_tmp)
-      }
+    match try_handoff() {
+      Some(r) => return r
       None => ()
     }
     let pub_res = drv_publish_tool_output(
@@ -8037,30 +7674,38 @@ fn drv_link_native_bin_cached(
       )
     }
   }
-  let uncached_keep : Array[String] = []
-  if out_bin_arg == "" {
+  let uncached_keep = if out_bin_arg == "" {
     match res {
       Ok(out_p) =>
         if out_p == default_exe {
-          let (_, bname) = drv_split_dir_base(world, out_p)
-          let ukey = "nativebin:" + bname
-          if cas_is_safe_key(ukey) {
-            let sz = drv_cas_key_disk_bytes(world, cache_dir, ukey)
-            drv_cas_record_and_evict_pinned(
-              world,
-              cache_dir,
-              ukey,
-              sz,
-              pin,
-            )
-            uncached_keep.push(ukey)
-          }
+          drv_cas_record_uncached_bin(world, cache_dir, out_p, pin)
+        } else {
+          []
         }
-      Err(_) => ()
+      Err(_) => []
     }
+  } else {
+    []
   }
   drv_cas_post_run_evict(world, cache_dir, pin, uncached_keep)
   res
+}
+
+///|
+fn drv_cas_record_uncached_bin(
+  world : World,
+  cache_dir : String,
+  path : String,
+  pin : DrvCasPinSession,
+) -> Array[String] {
+  let (_, bname) = drv_split_dir_base(world, path)
+  let ukey = "nativebin:" + bname
+  if cas_is_safe_key(ukey) {
+    let sz = drv_cas_key_disk_bytes(world, cache_dir, ukey)
+    drv_cas_record_and_evict_pinned(world, cache_dir, ukey, sz, pin)
+    return [ukey]
+  }
+  []
 }
 
 ///|
@@ -8308,11 +7953,7 @@ fn drv_append_apple_ld_objs_or_filelist(
       }
     }
   }
-  let mut i = 0
-  while i < obj_paths.length() {
-    argv.push(obj_paths[i])
-    i = i + 1
-  }
+  drv_push_all_str(argv, obj_paths)
   ""
 }
 
@@ -8394,11 +8035,7 @@ fn drv_append_objs_or_rsp(
       return rsp_path
     }
   }
-  let mut i = 0
-  while i < obj_paths.length() {
-    argv.push(obj_paths[i])
-    i = i + 1
-  }
+  drv_push_all_str(argv, obj_paths)
   ""
 }
 
@@ -8419,11 +8056,7 @@ fn drv_ar_exec_batched(
   let mut i = 0
   while i < n {
     let argv : Array[String] = []
-    let mut bi = 0
-    while bi < base_argv.length() {
-      argv.push(base_argv[bi])
-      bi = bi + 1
-    }
+    drv_push_all_str(argv, base_argv)
     let mut cur = 0
     let mut cnt = 0
     while i < n {
@@ -9344,6 +8977,17 @@ fn drv_ensure_ws_imports_mode(
 }
 
 ///|
+fn drv_ws_imports_all_hit(stub_paths : Array[String]) -> Array[Bool] {
+  let all_hit : Array[Bool] = []
+  let mut k = 0
+  while k < stub_paths.length() {
+    all_hit.push(true)
+    k = k + 1
+  }
+  all_hit
+}
+
+///|
 fn drv_ensure_ws_imports_ex(
   world : World,
   nodes : Array[PkgNodeInput],
@@ -9354,12 +8998,6 @@ fn drv_ensure_ws_imports_ex(
   pkg_topo_idx : Int,
   diag_out : Option[Array[Diagnostic]],
 ) -> Array[ImportedPkg] {
-  let all_hit : Array[Bool] = []
-  let mut k = 0
-  while k < stub_paths.length() {
-    all_hit.push(true)
-    k = k + 1
-  }
   let pkg_cwd = drv_normalize_path(drv_abs_path(world, "."))
   drv_ensure_ws_imports_mode_ex(
     world,
@@ -9368,7 +9006,7 @@ fn drv_ensure_ws_imports_ex(
     trans_dep_topo,
     stub_paths,
     [],
-    all_hit,
+    drv_ws_imports_all_hit(stub_paths),
     loaded_imported,
     pkg_topo_idx,
     pkg_cwd,
@@ -9514,12 +9152,6 @@ fn drv_ensure_ws_imports(
   loaded_imported : Array[Option[ImportedPkg]],
   pkg_topo_idx : Int,
 ) -> Array[ImportedPkg] {
-  let all_hit : Array[Bool] = []
-  let mut k = 0
-  while k < stub_paths.length() {
-    all_hit.push(true)
-    k = k + 1
-  }
   let pkg_cwd = drv_normalize_path(drv_abs_path(world, "."))
   drv_ensure_ws_imports_mode(
     world,
@@ -9527,11 +9159,21 @@ fn drv_ensure_ws_imports(
     topo_order,
     trans_dep_topo,
     stub_paths,
-    all_hit,
+    drv_ws_imports_all_hit(stub_paths),
     loaded_imported,
     pkg_topo_idx,
     pkg_cwd,
   )
+}
+
+///|
+fn drv_parse_signed_int(s : String, mag_fallback : Int) -> Int {
+  let fb = mag_fallback.to_int64()
+  if drv_starts_with(s, "-") {
+    0 - drv_parse_nonneg_int64(slice_str(s, 1, s.length()), fb).to_int()
+  } else {
+    drv_parse_nonneg_int64(s, fb).to_int()
+  }
 }
 
 ///|
