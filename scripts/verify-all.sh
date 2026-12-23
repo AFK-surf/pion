@@ -622,7 +622,7 @@ sh "$ROOT_DIR/tests/e2e/embed_build_info/run_e2e.sh" "$PIONC2"  # shard 2
 sh "$ROOT_DIR/tests/e2e/wave_j4b_pkg_alias/run_e2e.sh" "$PIONC2"  # shard 1
 sh "$ROOT_DIR/tests/e2e/p116_qbe_compile_speed_parity/run_e2e.sh" "$PIONC2"  # shard 1
 # P29-A/B: assembly for all 11 targets, host and Xcode links, Darwin AR and cross-runtime archives.
-sh "$ROOT_DIR/tests/e2e/p29a_multi_target/run_e2e.sh" "$PIONC2"  # shard 2
+sh "$ROOT_DIR/tests/e2e/p29a_multi_target/run_e2e.sh" "$PIONC2"  # shard 0
 PION_SHARD=1/4 sh "$ROOT_DIR/tests/e2e/p144_unit_chunk_action_cache/run_e2e.sh" "$PIONC2"  # shard 2
 # E2E: `pionc test --no-run [-o <out>]` and decoupled dependency cache (`PION_DEP_CACHE_DIR`/`PION_GIT_CACHE_DIR`/`PION_REGISTRY_CACHE_DIR`).
 sh "$ROOT_DIR/tests/e2e/test_norun_and_dep_cache/run_e2e.sh" "$PIONC2"  # shard 2
@@ -732,7 +732,7 @@ PION_SETUP_TEST_ONLY=host PION_TEST_REAL_PIONC="$PIONC2" sh "$ROOT_DIR/scripts/t
 sh "$ROOT_DIR/tests/e2e/p_dev_dependencies/run_e2e.sh" "$PIONC2"  # shard 1
 # Mutex[MutableStruct] + unlock(v) + update(f) under OS threads (dev, release, Wasm32, ASan, TSan) + L_MUTEX_LOCK_UNBALANCED.
 sh "$ROOT_DIR/tests/e2e/mutex_struct_update/run_e2e.sh" "$PIONC2"  # shard 0
-sh "$ROOT_DIR/tests/e2e/simd_bytes/run_e2e.sh" "$PIONC2"  # shard 1
+sh "$ROOT_DIR/tests/e2e/simd_bytes/run_e2e.sh" "$PIONC2"  # shard 0
 sh "$ROOT_DIR/tests/e2e/p85_bytes_bce/run_e2e.sh" "$PIONC2"  # shard 1
 sh "$ROOT_DIR/tests/e2e/p107_qbe_codegen_fixes/run_e2e.sh" "$PIONC2"  # shard 0
 sh "$ROOT_DIR/scripts/verify-all.sh" --group standalone_e2e  # shard 2
