@@ -178,15 +178,19 @@ fn parse_i64(s : String) -> Int64 {
 }
 
 /// One origin connection; `false` after `/quit`.
-fn handle_origin(w : World, fd : Int, piece : String) -> Bool {
+fn handle_origin(w : World, fd : Int, piece : String, s : Scope, stalls_closed : AtomicInt) -> Bool {
   let req = match http::read_http_request(w, fd) {
     Ok(r) => r
-    Err(_) => return true
+    Err(_) => {
+      tcp_close(w, fd)
+      return true
+    }
   }
   let p = req.path
   let mut out = ""
   if p == "/quit" {
     let _ = tcp_write(w, fd, http_resp("200 OK", "", "bye"))
+    tcp_close(w, fd)
     return false
   } else if p == "/cl" {
     out = http_resp("200 OK", "Content-Type: text/plain\r\n", "hello-cl")
@@ -212,20 +216,31 @@ fn handle_origin(w : World, fd : Int, piece : String) -> Bool {
     let n = parse_i64(p.slice(6, p.length()))
     out = http_resp("302 Found", "Location: /many/" + (n + 1L).to_string() + "\r\n", "")
   } else if p == "/stall" {
-    if q(req, "count") == "1" {
-      let _ = STALLS.fetch_add(1)
-    }
-    wait_eof(w, fd)
+    let counted = q(req, "count") == "1"
+    spawn(s, fn() -> Unit {
+      if counted {
+        let _ = STALLS.fetch_add(1)
+      }
+      wait_eof(w, fd)
+      tcp_close(w, fd)
+      let _ = stalls_closed.fetch_add(1)
+    })
     return true
   } else if p == "/stall-body" {
-    let _ = tcp_write(w, fd, "HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n0123456789")
-    if q(req, "count") == "1" {
-      let _ = STALLS.fetch_add(1)
-    }
-    wait_eof(w, fd)
+    let counted = q(req, "count") == "1"
+    spawn(s, fn() -> Unit {
+      let _ = tcp_write(w, fd, "HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n0123456789")
+      if counted {
+        let _ = STALLS.fetch_add(1)
+      }
+      wait_eof(w, fd)
+      tcp_close(w, fd)
+      let _ = stalls_closed.fetch_add(1)
+    })
     return true
   } else if p == "/big" || p == "/bigchunked" {
     send_big(w, fd, parse_i64(q(req, "n")), p == "/bigchunked", piece)
+    tcp_close(w, fd)
     return true
   } else if p == "/allbytes" || p == "/allbytes-chunked" {
     let body = all_bytes(parse_i64(q(req, "n")).to_int()).to_string()
@@ -315,21 +330,22 @@ fn handle_origin(w : World, fd : Int, piece : String) -> Bool {
   if out.length() > 0 {
     let _ = tcp_write(w, fd, out)
   }
+  tcp_close(w, fd)
   true
 }
 
-fn serve_origin(w : World, lfd : Int, piece : String) -> Unit {
-  while true {
-    let fd = tcp_accept(w, lfd)
-    if fd < 0 {
-      return
+fn serve_origin(w : World, lfd : Int, piece : String, stalls_closed : AtomicInt) -> Unit {
+  scope(w, fn(s : Scope) -> Unit {
+    while true {
+      let fd = tcp_accept(w, lfd)
+      if fd < 0 {
+        return
+      }
+      if !handle_origin(w, fd, piece, s, stalls_closed) {
+        return
+      }
     }
-    let more = handle_origin(w, fd, piece)
-    tcp_close(w, fd)
-    if !more {
-      return
-    }
-  }
+  })
 }
 
 fn relay(w : World, from : Int, to : Int) -> Unit {
@@ -345,56 +361,63 @@ fn relay(w : World, from : Int, to : Int) -> Unit {
 /// Forward proxy: answers absolute-form requests itself (echoing the request
 /// line and `Proxy-Authorization`) and tunnels `CONNECT` to `localhost`
 /// when it carries `Basic dTpw` (`u:p`), else answers 407.
-fn serve_proxy(w : World, lfd : Int, hits : AtomicInt) -> Unit {
-  while true {
-    let fd = tcp_accept(w, lfd)
-    if fd < 0 {
-      return
-    }
-    match http::read_http_request(w, fd) {
-      Ok(req) =>
-      if req.path == "/quit" {
-        let _ = tcp_write(w, fd, http_resp("200 OK", "", "bye"))
-        tcp_close(w, fd)
+fn serve_proxy(w : World, lfd : Int, hits : AtomicInt, stall_closed : AtomicInt) -> Unit {
+  scope(w, fn(s : Scope) -> Unit {
+    while true {
+      let fd = tcp_accept(w, lfd)
+      if fd < 0 {
         return
-      } else {
-        let _ = hits.fetch_add(1)
-        let auth = hdr(req, "proxy-authorization")
-        if req.method == "CONNECT" {
-          if req.path == "stall.invalid:443" {
-            wait_eof(w, fd)
-          } else if auth != "Basic dTpw" && auth != "Basic dTI6cA==" {
-            let _ = tcp_write(w, fd, http_resp("407 Proxy Authentication Required", "", ""))
-          } else {
-            let colon = req.path.index_of(":")
-            let port = parse_i64(req.path.slice(colon + 1, req.path.length())).to_int()
-            let up = tcp_connect(w, req.path.slice(0, colon), port)
-            if up < 0 {
-              let _ = tcp_write(w, fd, http_resp("502 Bad Gateway", "", ""))
-            } else {
-              if auth == "Basic dTI6cA==" {
-                // `u2:p` gets an interim answer first, as some proxies send.
-                let _ = tcp_write(w, fd, "HTTP/1.1 100 Continue\r\n\r\n")
-              }
-              let _ = tcp_write(w, fd, "HTTP/1.1 200 Connection established\r\n\r\n")
-              scope(w, fn(s : Scope) -> Unit {
-                spawn(s, fn() -> Unit {
-                  relay(w, fd, up)
-                })
-                relay(w, up, fd)
-              })
-              tcp_close(w, up)
-            }
-          }
-        } else {
-          let target = if req.query.length() > 0 { req.path + "?" + req.query } else { req.path }
-          let _ = tcp_write(w, fd, http_resp("200 OK", "", "proxied " + req.method + " " + target + " auth=" + auth))
-        }
       }
-      Err(_) => ()
+      match http::read_http_request(w, fd) {
+        Ok(req) =>
+        if req.path == "/quit" {
+          let _ = tcp_write(w, fd, http_resp("200 OK", "", "bye"))
+          tcp_close(w, fd)
+          return
+        } else {
+          let _ = hits.fetch_add(1)
+          let auth = hdr(req, "proxy-authorization")
+          if req.method == "CONNECT" {
+            if req.path == "stall.invalid:443" {
+              spawn(s, fn() -> Unit {
+                wait_eof(w, fd)
+                tcp_close(w, fd)
+                let _ = stall_closed.fetch_add(1)
+              })
+              continue
+            } else if auth != "Basic dTpw" && auth != "Basic dTI6cA==" {
+              let _ = tcp_write(w, fd, http_resp("407 Proxy Authentication Required", "", ""))
+            } else {
+              let colon = req.path.index_of(":")
+              let port = parse_i64(req.path.slice(colon + 1, req.path.length())).to_int()
+              let up = tcp_connect(w, req.path.slice(0, colon), port)
+              if up < 0 {
+                let _ = tcp_write(w, fd, http_resp("502 Bad Gateway", "", ""))
+              } else {
+                if auth == "Basic dTI6cA==" {
+                  // `u2:p` gets an interim answer first, as some proxies send.
+                  let _ = tcp_write(w, fd, "HTTP/1.1 100 Continue\r\n\r\n")
+                }
+                let _ = tcp_write(w, fd, "HTTP/1.1 200 Connection established\r\n\r\n")
+                scope(w, fn(rs : Scope) -> Unit {
+                  spawn(rs, fn() -> Unit {
+                    relay(w, fd, up)
+                  })
+                  relay(w, up, fd)
+                })
+                tcp_close(w, up)
+              }
+            }
+          } else {
+            let target = if req.query.length() > 0 { req.path + "?" + req.query } else { req.path }
+            let _ = tcp_write(w, fd, http_resp("200 OK", "", "proxied " + req.method + " " + target + " auth=" + auth))
+          }
+        }
+        Err(_) => ()
+      }
+      tcp_close(w, fd)
     }
-    tcp_close(w, fd)
-  }
+  })
 }
 
 /// Reads one complete SOCKS fixture field, even across short reads.
@@ -457,34 +480,43 @@ fn serve_socks_case(w : World, fd : Int, endpoint : String, port : Int, auth : S
 }
 
 /// Accepts connections and never answers (TLS handshake timeouts) until a
-/// connection sends `QUIT`.
+/// connection sends `QUIT`. Spawns stalled connections after the first read so
+/// independent handshake-timeout checks overlap without blocking `QUIT`.
 fn serve_silent(w : World, lfd : Int, closed : AtomicInt) -> Unit {
-  while true {
-    let fd = tcp_accept(w, lfd)
-    if fd < 0 {
-      return
-    }
-    let mut quit = false
+  scope(w, fn(s : Scope) -> Unit {
     while true {
-      let b = tcp_read(w, fd, 65536)
-      if b.length() == 0 {
-        break
+      let fd = tcp_accept(w, lfd)
+      if fd < 0 {
+        return
       }
-      if b.contains("QUIT") {
-        quit = true
-        break
+      let first = tcp_read(w, fd, 65536)
+      if first.length() == 0 {
+        tcp_close(w, fd)
+        let _ = closed.fetch_add(1)
+        continue
       }
-      // A client whose handshake timed out checks its socket still works.
-      if b.contains("PING") {
-        let _ = tcp_write(w, fd, "PONG")
+      if first.contains("QUIT") {
+        tcp_close(w, fd)
+        let _ = closed.fetch_add(1)
+        return
       }
+      spawn(s, fn() -> Unit {
+        let mut b = first
+        while true {
+          // A client whose handshake timed out checks its socket still works.
+          if b.contains("PING") {
+            let _ = tcp_write(w, fd, "PONG")
+          }
+          b = tcp_read(w, fd, 65536)
+          if b.length() == 0 || b.contains("QUIT") {
+            break
+          }
+        }
+        tcp_close(w, fd)
+        let _ = closed.fetch_add(1)
+      })
     }
-    tcp_close(w, fd)
-    let _ = closed.fetch_add(1)
-    if quit {
-      return
-    }
-  }
+  })
 }
 
 /// Answers whatever arrives first (a ClientHello) with a plain HTTP error and
@@ -956,15 +988,24 @@ fn wait_closed(w : World, closed : AtomicInt, want : Int, what : String) -> Unit
 fn timeouts(
   w : World,
   base : String,
+  dir : String,
+  proxy_port : Int,
   silent_port : Int,
   garbage_port : Int,
+  origin_stalls_closed : AtomicInt,
+  proxy_stalls_closed : AtomicInt,
   silent_closed : AtomicInt,
   garbage_closed : AtomicInt,
 ) -> Unit {
   let full = env_port(w, "FETCH_E2E_FULL_PORT")
   let silent_before = silent_closed.load()
-  // Overlap independent timeout groups (origin server, SYN-dropping full
-  // listener, silent TLS server, and DNS/URL checks) before the FD-leak check.
+  let origin_before = origin_stalls_closed.load()
+  let proxy_before = proxy_stalls_closed.load()
+  let purl = "http://127.0.0.1:" + proxy_port.to_string()
+  // Overlap all independent pure-timer waits (origin stalls, proxy CONNECT
+  // stalls, SYN-dropping full listener, silent TLS handshakes, credential
+  // read timeout, io_mixed step 3, and standalone blocked write) while keeping
+  // env mutations, STALLS counters, and the garbage FD-leak baseline isolated.
   scope(w, fn(sc : Scope) -> Unit {
     spawn(sc, fn() -> Unit {
       let r = direct("GET", base + "/stall")
@@ -973,14 +1014,6 @@ fn timeouts(
       let _ = fails(fetch::send(w, r), fetch::ErrorKind::ReadTimeout, "read idle timeout")
       let dt = (clock_monotonic_us() - t0) / 1000L
       check(dt >= 150L && dt < 5000L, "read timeout took " + dt.to_string() + " ms")
-      let t = direct("GET", base + "/stall-body")
-      t.timeout_ms = 300
-      t.read_timeout_ms = 10000
-      let _ = fails(fetch::send(w, t), fetch::ErrorKind::Timeout, "total timeout mid-body")
-      let s = direct("GET", base + "/stall-body")
-      fetch::set_body_string(s, "")
-      s.read_timeout_ms = 250
-      let _ = fails(fetch::send_stream(w, s, fn(b : Bytes) -> Result[Unit, String] { Ok(()) }), fetch::ErrorKind::ReadTimeout, "read timeout mid-body")
       match dial::tcp_connect_timeout(w, "localhost", port_of(base), 3000) {
         Ok(fd) => {
           check(tcp_write(w, fd, "GET /cl HTTP/1.1\r\nHost: x\r\n\r\n") > 0, "write on a dialed socket")
@@ -990,6 +1023,18 @@ fn timeouts(
         }
         Err(e) => check(false, "dial localhost: " + e.message)
       }
+    })
+    spawn(sc, fn() -> Unit {
+      let t = direct("GET", base + "/stall-body")
+      t.timeout_ms = 300
+      t.read_timeout_ms = 10000
+      let _ = fails(fetch::send(w, t), fetch::ErrorKind::Timeout, "total timeout mid-body")
+    })
+    spawn(sc, fn() -> Unit {
+      let s = direct("GET", base + "/stall-body")
+      fetch::set_body_string(s, "")
+      s.read_timeout_ms = 250
+      let _ = fails(fetch::send_stream(w, s, fn(b : Bytes) -> Result[Unit, String] { Ok(()) }), fetch::ErrorKind::ReadTimeout, "read timeout mid-body")
     })
     spawn(sc, fn() -> Unit {
       match dial::tcp_connect_timeout(w, "no-such-host.invalid", 80, 2000) {
@@ -1059,18 +1104,62 @@ fn timeouts(
         let _ = fails_cause(fetch::send(w, tt), fetch::ErrorKind::Timeout, Some(ioerr::ErrorKind::TimedOut), "HTTPS proxy connect under the total timeout")
       })
     }
-    let c = direct("GET", "https://localhost:" + silent_port.to_string() + "/")
-    c.connect_timeout_ms = 300
-    let ce = fails(fetch::send(w, c), fetch::ErrorKind::ConnectTimeout, "TLS handshake connect timeout")
-    check(ce.contains("300 ms"), ce)
-    // A TLS handshake past the connect budget has no cause.
-    let c3 = direct("GET", "https://localhost:" + silent_port.to_string() + "/")
-    c3.connect_timeout_ms = 300
-    let _ = fails_cause(fetch::send(w, c3), fetch::ErrorKind::ConnectTimeout, None, "handshake timeout has no cause")
+    spawn(sc, fn() -> Unit {
+      let c = direct("GET", "https://localhost:" + silent_port.to_string() + "/")
+      c.connect_timeout_ms = 300
+      let ce = fails(fetch::send(w, c), fetch::ErrorKind::ConnectTimeout, "TLS handshake connect timeout")
+      check(ce.contains("300 ms"), ce)
+    })
+    spawn(sc, fn() -> Unit {
+      // A TLS handshake past the connect budget has no cause.
+      let c3 = direct("GET", "https://localhost:" + silent_port.to_string() + "/")
+      c3.connect_timeout_ms = 300
+      let _ = fails_cause(fetch::send(w, c3), fetch::ErrorKind::ConnectTimeout, None, "handshake timeout has no cause")
+    })
+    spawn(sc, fn() -> Unit {
+      wrap_silent_case(w, silent_port)
+    })
+    spawn(sc, fn() -> Unit {
+      let c2 = direct("GET", "https://localhost:" + silent_port.to_string() + "/")
+      c2.timeout_ms = 300
+      let _ = fails(fetch::send(w, c2), fetch::ErrorKind::Timeout, "total timeout during handshake")
+    })
+    spawn(sc, fn() -> Unit {
+      // A proxy that accepts the TCP connection but never answers CONNECT is
+      // bounded by connect_timeout_ms alone.
+      let stall = fetch::request("GET", "https://stall.invalid/")
+      fetch::set_proxy(stall, purl)
+      stall.connect_timeout_ms = 250
+      stall.read_timeout_ms = 3000
+      let t0 = clock_monotonic_us()
+      // A CONNECT that times out on the socket read has no system error: no cause.
+      let se = fails_cause(fetch::send(w, stall), fetch::ErrorKind::ConnectTimeout, None, "CONNECT stall")
+      let dt = (clock_monotonic_us() - t0) / 1000L
+      check(dt < 3000L && se.contains("250 ms"), "CONNECT stall took " + dt.to_string() + " ms: " + se)
+    })
+    spawn(sc, fn() -> Unit {
+      let stall2 = fetch::request("GET", "https://stall.invalid/")
+      fetch::set_proxy(stall2, purl)
+      stall2.timeout_ms = 250
+      let _ = fails(fetch::send(w, stall2), fetch::ErrorKind::Timeout, "CONNECT stall under the total timeout")
+    })
+    spawn(sc, fn() -> Unit {
+      secret_timeout_case(w, base)
+    })
+    spawn(sc, fn() -> Unit {
+      io_mixed(w, dir, base)
+    })
+    spawn(sc, fn() -> Unit {
+      abort_blocked_write(w)
+    })
   })
+  // Wait for every parallel stalled server handler to close before capturing
+  // the isolated garbage-handshake FD baseline.
+  wait_closed(w, silent_closed, silent_before + 4, "silent server before fd baseline")
+  wait_closed(w, origin_stalls_closed, origin_before + 5, "origin stalls before fd baseline")
+  wait_closed(w, proxy_stalls_closed, proxy_before + 2, "proxy stalls before fd baseline")
   // A plain HTTP server answering the ClientHello with garbage: Tls, and the
   // socket is closed every time (no descriptor leak, POSIX).
-  wait_closed(w, silent_closed, silent_before + 2, "silent server before fd baseline")
   let plain = "https://127.0.0.1:" + garbage_port.to_string() + "/"
   let garbage_before = garbage_closed.load()
   let fds0 = open_fds(w)
@@ -1087,10 +1176,7 @@ fn timeouts(
   } else {
     io_eprintln(w, "fetch e2e: descriptor count unavailable here (Windows), leak check SKIPPED")
   }
-  wrap_with_cases(w, silent_port, garbage_port)
-  let c2 = direct("GET", "https://localhost:" + silent_port.to_string() + "/")
-  c2.timeout_ms = 300
-  let _ = fails(fetch::send(w, c2), fetch::ErrorKind::Timeout, "total timeout during handshake")
+  wrap_garbage_case(w, garbage_port)
 }
 
 /// Open descriptors of this process (POSIX `/dev/fd`), `-1` where unknown.
@@ -1106,7 +1192,7 @@ fn open_fds(w : World) -> Int {
 /// `tls_wrap_fd_with` directly: a handshake past its deadline, after which the
 /// socket is still the caller's and blocking (it answers PING with PONG on a
 /// blocking read), and a peer answering with garbage.
-fn wrap_with_cases(w : World, silent_port : Int, garbage_port : Int) -> Unit {
+fn wrap_silent_case(w : World, silent_port : Int) -> Unit {
   let cfg = tls::TlsConfig::{ verify_cert: true, connect_timeout_ms: 300, read_timeout_ms: 0, write_timeout_ms: 0, alpn: [] }
   let fd = match dial::tcp_connect_timeout(w, "127.0.0.1", silent_port, 3000) {
     Ok(fd) => fd
@@ -1130,6 +1216,10 @@ fn wrap_with_cases(w : World, silent_port : Int, garbage_port : Int) -> Unit {
   }
   check(got.contains("PONG"), "the socket is blocking again after the failed handshake: '" + got + "'")
   tcp_close(w, fd)
+}
+
+fn wrap_garbage_case(w : World, garbage_port : Int) -> Unit {
+  let cfg = tls::TlsConfig::{ verify_cert: true, connect_timeout_ms: 300, read_timeout_ms: 0, write_timeout_ms: 0, alpn: [] }
   let port = garbage_port
   let fd2 = match dial::tcp_connect_timeout(w, "127.0.0.1", port, 3000) {
     Ok(fd) => fd
@@ -1205,21 +1295,6 @@ fn proxies(w : World, base : String, proxy_port : Int, tls_port : Int, hits : At
     fetch::set_proxy(interim, "http://u2:p@127.0.0.1:" + proxy_port.to_string())
     check(fetch::text(ok(fetch::send(w, interim), "CONNECT after 100 Continue")).starts_with("hello-tls"), "1xx before CONNECT 200")
   }
-  // A proxy that accepts the TCP connection but never answers CONNECT is
-  // bounded by connect_timeout_ms alone.
-  let stall = fetch::request("GET", "https://stall.invalid/")
-  fetch::set_proxy(stall, purl)
-  stall.connect_timeout_ms = 250
-  stall.read_timeout_ms = 3000
-  let t0 = clock_monotonic_us()
-  // A CONNECT that times out on the socket read has no system error: no cause.
-  let se = fails_cause(fetch::send(w, stall), fetch::ErrorKind::ConnectTimeout, None, "CONNECT stall")
-  let dt = (clock_monotonic_us() - t0) / 1000L
-  check(dt < 3000L && se.contains("250 ms"), "CONNECT stall took " + dt.to_string() + " ms: " + se)
-  let stall2 = fetch::request("GET", "https://stall.invalid/")
-  fetch::set_proxy(stall2, purl)
-  stall2.timeout_ms = 250
-  let _ = fails(fetch::send(w, stall2), fetch::ErrorKind::Timeout, "CONNECT stall under the total timeout")
 }
 
 fn injection_and_malformed(w : World, base : String) -> Unit {
@@ -1677,6 +1752,15 @@ fn binary_bodies(w : World, base : String, dir : String) -> Unit {
   }
 }
 
+fn secret_timeout_case(w : World, base : String) -> Unit {
+  let cred = base.replace("http://", "http://user:secret@")
+  let t = direct("GET", cred + "/stall")
+  t.read_timeout_ms = 150
+  check(fetch::set_bearer(t, "tok-secret") is Ok(_), "bearer")
+  let text = fails(fetch::send(w, t), fetch::ErrorKind::ReadTimeout, "timeout with credentials")
+  check(!text.contains("secret") && !text.contains("dXNlcjpzZWNyZXQ") && !text.contains("tok-secret"), "timeout error leaks a credential: " + text)
+}
+
 /// No URL password or `Authorization` value in what a request returns.
 fn secrets_stay_hidden(w : World, base : String) -> Unit {
   let cred = base.replace("http://", "http://user:secret@")
@@ -1686,10 +1770,6 @@ fn secrets_stay_hidden(w : World, base : String) -> Unit {
   let r = ok(get(w, cred + "/r?code=302&to=/echo"), "userinfo request")
   hidden(r.url, "Response.url")
   check(fetch::text(r).starts_with("GET|Basic dXNlcjpzZWNyZXQ=|"), "userinfo sent as Basic: " + fetch::text(r))
-  let t = direct("GET", cred + "/stall")
-  t.read_timeout_ms = 150
-  check(fetch::set_bearer(t, "tok-secret") is Ok(_), "bearer")
-  hidden(fails(fetch::send(w, t), fetch::ErrorKind::ReadTimeout, "timeout with credentials"), "timeout error")
   let l = direct("GET", cred + "/loop/a")
   check(fetch::set_bearer(l, "tok-secret") is Ok(_), "bearer")
   hidden(fails(fetch::send(w, l), fetch::ErrorKind::RedirectLoop, "loop with credentials"), "redirect-loop error")
@@ -1937,6 +2017,27 @@ fn no_part(w : World, dir : String, what : String) -> Unit {
   }
 }
 
+/// A write blocked on a peer that never reads (a listener that never accepts):
+/// the poll for writability is woken too.
+fn abort_blocked_write(w : World) -> Unit {
+  let lw = tcp_listen(w, "127.0.0.1", 0)
+  let wa = fetch::abort_new()
+  let wr = direct("POST", "http://127.0.0.1:" + tcp_local_port(w, lw).to_string() + "/")
+  fetch::set_body(wr, Bytes::new(64 * 1048576))
+  fetch::set_abort(wr, wa)
+  let t0 = clock_monotonic_us()
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      // (whether it is cancelled in the wait or before a write, it is Aborted)
+      sleep_ms(w, 300)
+      fetch::abort_cancel(w, wa)
+    })
+    let _ = fails(fetch::send(w, wr), fetch::ErrorKind::Aborted, "abort a blocked write")
+  })
+  check((clock_monotonic_us() - t0) / 1000L < 5000L, "blocked write aborted promptly")
+  tcp_close(w, lw)
+}
+
 fn abort_cases(w : World, base : String, base2 : String, tls_port : Int, dir : String, cert : String, key : String) -> Unit {
   let fds0 = open_fds(w)
   let a0 = fetch::abort_new()
@@ -2161,24 +2262,6 @@ fn abort_cases(w : World, base : String, base2 : String, tls_port : Int, dir : S
     }
   })
   check(done.load() == 2, "both requests on the shared handle ended")
-  // A write blocked on a peer that never reads (a listener that never
-  // accepts): the poll for writability is woken too.
-  let lw = tcp_listen(w, "127.0.0.1", 0)
-  let wa = fetch::abort_new()
-  let wr = direct("POST", "http://127.0.0.1:" + tcp_local_port(w, lw).to_string() + "/")
-  fetch::set_body(wr, Bytes::new(64 * 1048576))
-  fetch::set_abort(wr, wa)
-  let t0 = clock_monotonic_us()
-  scope(w, fn(s : Scope) -> Unit {
-    spawn(s, fn() -> Unit {
-      // (whether it is cancelled in the wait or before a write, it is Aborted)
-      sleep_ms(w, 300)
-      fetch::abort_cancel(w, wa)
-    })
-    let _ = fails(fetch::send(w, wr), fetch::ErrorKind::Aborted, "abort a blocked write")
-  })
-  check((clock_monotonic_us() - t0) / 1000L < 5000L, "blocked write aborted promptly")
-  tcp_close(w, lw)
   // Every aborted connection was closed (POSIX descriptor count).
   if fds0 >= 0 {
     let deadline = clock_monotonic_us() + 5000000L
@@ -2323,19 +2406,21 @@ fn run_all(w : World, cert : String, key : String, dir : String) -> Unit {
   let pp = tcp_local_port(w, lp)
   let ps = tcp_local_port(w, ls)
   let hits = AtomicInt::new(0)
+  let origin_stalls_closed = AtomicInt::new(0)
+  let proxy_stalls_closed = AtomicInt::new(0)
   let silent_closed = AtomicInt::new(0)
   let garbage_closed = AtomicInt::new(0)
   let tls_ready : Channel[Int] = Channel::new(1)
   let tls_closed = AtomicInt::new(0)
   scope(w, fn(s : Scope) -> Unit {
     spawn(s, fn() -> Unit {
-      serve_origin(w, l1, piece)
+      serve_origin(w, l1, piece, origin_stalls_closed)
     })
     spawn(s, fn() -> Unit {
-      serve_origin(w, l2, piece)
+      serve_origin(w, l2, piece, origin_stalls_closed)
     })
     spawn(s, fn() -> Unit {
-      serve_proxy(w, lp, hits)
+      serve_proxy(w, lp, hits, proxy_stalls_closed)
     })
     spawn(s, fn() -> Unit {
       serve_silent(w, ls, silent_closed)
@@ -2354,7 +2439,7 @@ fn run_all(w : World, cert : String, key : String, dir : String) -> Unit {
     let base2 = "http://127.0.0.1:" + p2.to_string()
     bodies_and_headers(w, base)
     redirects(w, base, base2)
-    timeouts(w, base, ps, pg, silent_closed, garbage_closed)
+    timeouts(w, base, dir, pp, ps, pg, origin_stalls_closed, proxy_stalls_closed, silent_closed, garbage_closed)
     proxies(w, base, pp, tls_port, hits)
     additional_proxy_cases(w, base, p1, tls_port, tls_closed)
     injection_and_malformed(w, base)
@@ -2363,7 +2448,6 @@ fn run_all(w : World, cert : String, key : String, dir : String) -> Unit {
     encodings(w, base, base2, dir)
     binary_bodies(w, base, dir)
     secrets_stay_hidden(w, base)
-    io_mixed(w, dir, base)
     abort_cases(w, base, base2, tls_port, dir, cert, key)
     system_proxy_cases(w, base, pp, hits)
     let drop_tls_port = env_port(w, "FETCH_E2E_DROP_TLS_PORT")
@@ -2403,7 +2487,8 @@ fn run_big(w : World, dir : String, n : Int64, chunked : Bool) -> Unit {
   let port = tcp_local_port(w, l)
   scope(w, fn(s : Scope) -> Unit {
     spawn(s, fn() -> Unit {
-      serve_origin(w, l, piece)
+      let unused_closed = AtomicInt::new(0)
+      serve_origin(w, l, piece, unused_closed)
     })
     let path = dir + "/big.bin"
     let route = if chunked { "/bigchunked" } else { "/big" }
