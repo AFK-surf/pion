@@ -535,7 +535,12 @@ pub fn ok(mut a : Array[Int]) -> Unit {
 
 ### E_VERIFY_ALIASING
 
-A `#verify` function passes the same root binding to two overlapping `mut` arguments (or mutates a binding while it is pinned by a loop). Pass distinct roots.
+A `mut` argument overlaps another argument in the same call, or a write
+targets a binding pinned by a live borrowed view. Pass distinct places, such as
+disjoint fields, or take a separate copy before the call where that preserves
+the intended behavior. This check also applies to ordinary callers of
+`#verify` functions. Copy parameters of those functions receive a value and may
+overlap a `mut` argument.
 
 ```pion before
 #verify

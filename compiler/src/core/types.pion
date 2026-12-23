@@ -611,6 +611,7 @@ pub struct Env {
   /// Reusable cleared moved-shadow maps popped by `env_pop` (avoids per-block Map alloc/grow).
   moved_shadow_pool : Array[Map[String, Span]]
   /// Unique-ownership tracking for cross-thread `move !Send` (enabled only in bodies containing `EMove`/`ESpawn`).
+  mut track_verify_alias : Bool
   mut track_unique : Bool
   mut last_expr_fresh : Bool
   mut last_expr_send_clo : Bool
@@ -1141,6 +1142,7 @@ fn env_new(ret_ty : Ty, type_params : Array[String]) -> Env {
     mut_params: Map([]),
     moved_shadow_stack: [Map([])],
     moved_shadow_pool: [],
+    track_verify_alias: false,
     track_unique: false,
     last_expr_fresh: true,
     last_expr_send_clo: false,
@@ -1199,6 +1201,7 @@ fn env_new_pooled(
     mut_params: Map([]),
     moved_shadow_stack: [sh0],
     moved_shadow_pool: tc.env_moved_shadow_pool,
+    track_verify_alias: false,
     track_unique: false,
     last_expr_fresh: true,
     last_expr_send_clo: false,
@@ -7381,6 +7384,7 @@ fn check_method_call(
   sp : Span,
   obj : Expr,
   params : Option[Array[Ty]],
+  recv_pre~ : Bool = false,
 ) -> Ty {
   // Builtin methods on standard types
   match recv_ty {
@@ -9882,6 +9886,8 @@ fn check_method_call(
       let key = sname + "::" + method_name
       match tc.methods.get(key) {
         Some(minfo) => {
+          let facts = alias_facts(env, minfo.decl)
+          alias_record_receiver(env, facts, obj, recv_pre)
           let use_named = fn_need_named_resolution(minfo.last_named_or_default_idx >= 1, args)
           if !use_named && minfo.decl.type_params.length() == 0 && sargs.length() == 0 {
             let want_args = if minfo.param_tys.length() > 0 {
@@ -9912,13 +9918,14 @@ fn check_method_call(
               let has_p = p_idx < minfo.param_tys.length()
               let exp_p : Option[Ty] = if has_p { Some(minfo.param_tys[p_idx]) } else { None }
               let arg_exp = into_adjust_arg_expected(tc, env, args[i], exp_p, p_is_into)
-              let aty = check_call_arg(
+              let aty = check_alias_call_arg(
                 tc,
                 env,
                 param_at(minfo.decl.params, p_idx),
                 args[i],
                 arg_exp,
                 key,
+                facts, p_idx,
               )
               if has_p {
                 let pty = minfo.param_tys[p_idx]
@@ -9975,6 +9982,7 @@ fn check_method_call(
               tc_mark_never_call(tc, sp)
             }
             let mtarget = tc_qualify_local_name(tc, sname) + "::" + method_name
+            check_resolved_mut_call(tc, env, minfo, args, args, tc.empty_ty_map, sp, recv=Some(obj), facts=facts)
             tc_check_verify_callee(tc, env, minfo.decl, mtarget, sp)
             if env.in_verify || tc.record_analyze || env.record_pir_tys {
               tc_set_call_target(tc, sp, mtarget)
@@ -10292,13 +10300,14 @@ fn check_method_call(
               if track_cl_retry {
                 tc.closure_retry_depth = tc.closure_retry_depth + 1
               }
-              let mut aty = check_call_arg(
+              let mut aty = check_alias_call_arg(
                 tc,
                 arg_env,
                 param_at(minfo.decl.params, p_idx),
                 resolved_args[i],
                 arg_exp,
                 key,
+                facts, p_idx,
               )
               tc_exit_default_arg_scope(tc, saved_def_scope)
               if !is_def {
@@ -10534,6 +10543,7 @@ fn check_method_call(
             tc_mark_never_call(tc, sp)
           }
           let mtarget = tc_qualify_local_name(tc, sname) + "::" + method_name
+          check_resolved_mut_call(tc, env, minfo, args, resolved_args, subst, sp, raw_indices=raw_indices, recv=Some(obj), facts=facts)
           tc_check_verify_callee(tc, env, minfo.decl, mtarget, sp)
           tc_record_call(tc, env, sp, mtarget, minfo.decl.type_params, subst)
           tc_record_arg_order(tc, env, sp, use_named, raw_indices, resolved_args.length())
@@ -10708,7 +10718,7 @@ fn check_method_call(
                   canon_trait_name(tc, tname) + "::" + method_name,
                 )
               }
-              check_trait_call_args(tc, env, tinfo.decl.methods[mi].params, tm.param_tys, 1, args, "dyn " + tname + "::" + method_name, sp)
+              check_trait_call_args(tc, env, tinfo.decl.methods[mi].params, tm.param_tys, 1, args, "dyn " + tname + "::" + method_name, sp, recv=Some(obj))
               match tm.ret_ty {
                 TNever => tc_mark_never_call(tc, sp)
                 _ => ()
@@ -10749,7 +10759,7 @@ fn check_method_call(
                       tm_ptys.push(subst_ty(tm.param_tys[pi], self_subst))
                       pi = pi + 1
                     }
-                    check_trait_call_args(tc, env, tinfo.decl.methods[mi].params, tm_ptys, 1, args, bound_traits[bi] + "::" + method_name, sp)
+                    check_trait_call_args(tc, env, tinfo.decl.methods[mi].params, tm_ptys, 1, args, bound_traits[bi] + "::" + method_name, sp, recv=Some(obj), recv_pre=recv_pre, tparam_bound=true)
                     let c_bound_tr = canon_trait_name(tc, bound_traits[bi])
                     let sp_base = span_idx_intern_base(tc.span_idx, sp)
                     tc.resolved_trait_methods.set(sp_base, c_bound_tr)
@@ -10805,7 +10815,13 @@ fn check_method_call(
       let itrait = find_impl_trait_name(tc, recv_ty, method_name)
       let itarget = itrait + "::" + ty_base_name(recv_ty) + "::" + method_name
       let tparams = tc_trait_method_params(tc, itrait, method_name, minfo.decl.params)
-      check_trait_call_args(tc, env, tparams, minfo.param_tys, 1, args, itarget, sp)
+      let impl_subst : Map[String, Ty] = Map([])
+      if minfo.param_tys.length() > 0 {
+        unify_tparams_m(minfo.param_tys[0], recv_ty, impl_subst, Map([]), 1)
+      }
+      let impl_ptys : Array[Ty] = []
+      for p in minfo.param_tys { impl_ptys.push(subst_ty(p, impl_subst)) }
+      check_trait_call_args(tc, env, tparams, impl_ptys, 1, args, itarget, sp, recv=Some(obj), known=Some(minfo), recv_pre=recv_pre)
       rm_set(tc.resolved_method_calls, sp, RM_TAG_BARE, ty_base_name(recv_ty) + "::" + method_name)
       if fn_statically_diverges(minfo) {
         tc_mark_never_call(tc, sp)

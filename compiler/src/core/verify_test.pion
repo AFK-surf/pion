@@ -1119,3 +1119,160 @@ test "verify rejects simd_find_* byte search primitives as E_VERIFY_UNSUPPORTED"
   debug_assert(j.contains("`simd_find_bytes` is not supported"), "simd_find_bytes must be named: " + j)
   debug_assert(j.contains("`simd_find_str` is not supported"), "simd_find_str must be named: " + j)
 }
+
+///|
+test "verify: ordinary callers preserve disjoint mut and borrow places" {
+  let src =
+    #|struct S {
+    #|  mut a : Array[Int]
+    #|  mut b : Array[Int]
+    #|}
+    #|#verify
+    #|fn set[T](mut dst : T, src~ : T) -> Unit { }
+    #|#verify
+    #|fn pair[T](mut a : T, mut b : T) -> Unit { }
+    #|#verify
+    #|fn S::get(mut self : S, src~ : Array[Int]) -> Int { src.length() }
+    #|#verify
+    #|fn whole(mut part : Array[Int], owner : S) -> Int { owner.b.length() }
+    #|#verify
+    #|fn element(mut n : Int, xs : Array[Int]) -> Int { xs.length() }
+    #|#verify
+    #|fn scalar(mut xs : Array[Int], n : Int) -> Int { n }
+    #|#verify
+    #|fn defaults(mut dst : Array[Int], alias : Array[Int] = dst) -> Int { alias.length() }
+    #|#verify
+    #|fn snapshot(mut dst : Array[Int], copy : Array[Int] = dst.copy()) -> Int { copy.length() }
+  let good = src +
+    #|
+    #|fn good() -> Unit {
+    #|  let mut n = 1
+    #|  let mut m = 2
+    #|  let mut s = S::{ a: [1], b: [2] }
+    #|  set(mut n, src=n)
+    #|  pair(mut n, mut m)
+    #|  pair(mut s.a, mut s.b)
+    #|  set(mut s.a, src=s.b)
+    #|  let _ = scalar(mut s.a, s.a.length())
+    #|  let _ = defaults(mut s.a, alias=s.b)
+    #|  let _ = snapshot(mut s.a)
+    #|}
+  let good_json = vt_json(good)
+  assert_true(good_json.contains("\"ok\":true"), good_json)
+  let bad = src +
+    #|
+    #|fn bad() -> Unit {
+    #|  let mut n = 1
+    #|  let mut xs = [1]
+    #|  let mut s = S::{ a: [1], b: [2] }
+    #|  pair(mut n, mut n)
+    #|  pair(mut xs, mut xs)
+    #|  set(src=xs, mut xs)
+    #|  set(mut s.a, src=s.a)
+    #|  let _ = s.get(src=s.a)
+    #|  let _ = whole(mut s.a, s)
+    #|  let _ = element(mut xs[0], xs)
+    #|  let _ = defaults(mut xs)
+    #|}
+  let bad_json = vt_json(bad)
+  assert_true(vt_count(bad_json, "E_VERIFY_ALIASING") == 8, bad_json)
+  assert_true(vt_count(bad_json, "\"code\"") == 8, bad_json)
+}
+
+///|
+test "verify: ordinary callers reject wrapped and shared mutable values" {
+  let common =
+    #|struct Bag { mut a : Array[Int]; mut b : Array[Int] }
+    #|struct ImmPair { n : Int }
+    #|#verify
+    #|fn ImmPair::double_into(self : ImmPair, mut dst : ImmPair) -> Unit { dst = ImmPair::{ n: self.n * 2 } }
+    #|#verify
+    #|fn clear_and_first(mut dst : Array[Int], src~ : Array[Int]) -> Int { dst.clear(); src[0] }
+    #|#verify
+    #|fn pair(mut a : Array[Int], mut b : Array[Int]) -> Unit { a.clear(); b.clear() }
+    #|#verify
+    #|fn opt(mut a : Array[Int], b : Option[Array[Int]]) -> Unit { a.clear() }
+    #|#verify
+    #|fn one(mut a : Array[Int]) -> Unit { a.clear() }
+    #|#verify
+    #|fn three(mut a : Array[Int], b : Option[Array[Int]], n : Int) -> Unit { a.clear() }
+    #|fn leak(s : Bag) -> Int { s.a.length() }
+    #|#verify
+    #|fn wrapped_default(mut a : Array[Int], b : Option[Array[Int]] = Some({ a })) -> Unit { a.clear() }
+  for code in [
+    "let mut xs = [1]; let _ = clear_and_first(mut xs, src=move xs)",
+    "let mut xs = [1]; let _ = clear_and_first(mut xs, src={ xs })",
+    "let mut xs = [1]; let _ = clear_and_first(mut xs, src=(xs as Array[Int]))",
+    "let mut xs = [1]; let _ = clear_and_first(mut xs, src=if c { xs } else { [2] })",
+    "let mut s = Bag::{ a: [1], b: [2] }; opt(mut s.a, Some(s.a))",
+    "let mut xs = [1]; wrapped_default(mut xs)",
+    "let mut s = Bag::{ a: [1], b: [2] }; three(mut s.a, Some(s.b), leak(s))",
+    "let mut xs = [1]; let alias = xs; let _ = clear_and_first(mut xs, src=alias)",
+    "let xs = [1]; let mut a = xs; let mut b = xs; pair(mut a, mut b)",
+    "let mut a = [1]; let mut b = [2]; while c { pair(mut a, mut b); a = b }",
+    "let mut xs = [1]; let _ = clear_and_first(mut xs, src=match c { true => xs; false => [2] })",
+  ] {
+    let diag = vt_json(common + "\nfn bad(c : Bool) -> Unit { " + code + " }\n")
+    assert_true(diag.contains("E_VERIFY_ALIASING"), code + ": " + diag)
+  }
+  let relay = vt_json(common +
+    #|
+    #|fn relay(mut a : Array[Int], b : Array[Int]) -> Int { clear_and_first(mut a, src=b) }
+  )
+  assert_true(relay.contains("E_VERIFY_ALIASING"), relay)
+  let good = vt_json(common +
+    #|
+    #|fn good(c : Bool) -> Unit {
+    #|  let mut s = Bag::{ a: [1], b: [2] }
+    #|  s.a.push(3)
+    #|  let _ = s.a[0]
+    #|  pair(mut s.a, mut s.b)
+    #|  opt(mut s.a, Some(s.b))
+    #|  let _ = clear_and_first(mut s.a, src=if c { s.b } else { [3] })
+    #|  let _ = clear_and_first(mut s.a, src=s.b)
+    #|  let mut xs = [1]
+    #|  let alias = xs
+    #|  one(mut xs)
+    #|  let _ = clear_and_first(mut xs, src=[2])
+    #|  let mut a : Array[Int] = Array::new()
+    #|  let mut b : Array[Int] = Array::with_capacity(1)
+    #|  pair(mut a, mut b)
+    #|  let mut p = ImmPair::{ n: 3 }
+    #|  p.double_into(mut p)
+    #|}
+  )
+  assert_true(good.contains("\"ok\":true"), good)
+}
+
+///|
+test "verify: trait-bound mutation requires disjoint non-Copy arguments" {
+  let api =
+    #|pub trait Step {
+    #|  fn step(mut self : Self, src : Self) -> Int
+    #|  fn step_static(mut dst : Self, src : Self) -> Int
+    #|  fn grow(mut self : Self, n : Int) -> Unit
+    #|  fn step_arrays(mut dst : Array[Int], src : Array[Int]) -> Int
+    #|}
+  let body =
+    #|
+    #|fn relay[T : Step](mut a : T, b : T) -> Int { a.step(b) }
+    #|fn relay_static[T : Step](mut a : T, b : T) -> Int { T::step_static(mut a, b) }
+    #|fn grow[T : Step](mut a : T, n : Int) -> Unit { a.grow(n) }
+  let diag = vt_json(api + body)
+  assert_true(vt_count(diag, "E_VERIFY_ALIASING") == 2, diag)
+  assert_true(vt_count(diag, "\"code\"") == 2, diag)
+  let lib = check_source_files_with_imports("steps", ["steps.pion"], [api], [], true)
+  assert_true(lib.diagnostics.length() == 0, check_result_to_json(lib.diagnostics))
+  let cross =
+    #|import "steps"
+    #|fn relay[T : steps::Step](mut a : T, b : T) -> Int { a.step(b) }
+    #|fn fresh[T : steps::Step]() -> Int {
+    #|  let mut a = [1]
+    #|  T::step_arrays(mut a, [2])
+    #|}
+  let cr = check_source_files_with_imports("app", ["app.pion"], [cross],
+    [ImportedPkg::{ name: "steps", tc: lib.tc }], true)
+  let cross_diag = check_result_to_json(cr.diagnostics)
+  assert_true(vt_count(cross_diag, "E_VERIFY_ALIASING") == 1, cross_diag)
+  assert_true(vt_count(cross_diag, "\"code\"") == 1, cross_diag)
+}
