@@ -146,7 +146,7 @@ chmod +x "$_GLOB_DIR/repo/out/qbe" "$_GLOB_DIR/fake_stage0"
 # calls pion_simd_find_str): a hand-written Stage 0 link passes no
 # libpionrt_simd.a. A custom --rt-lib/--cli-lib build writes no
 # libpionrt_simd.a nobody asked for, and libpionrt.a stays pion_rt.o +
-# pion_io.o + pion_math.o, byte for byte the archive step 1 built.
+# pion_io.o + pion_math.o + pion_budget_stub.o, byte for byte the archive step 1 built.
 check_cli_simd() {
 _CS_DIR="$PREP_DIR/cli_simd"
 mkdir -p "$_CS_DIR"
@@ -157,8 +157,8 @@ if [ -e "$_CS_DIR/libpionrt_simd.a" ] || [ -e "$_CS_DIR/pion_simd.o" ]; then
     exit 1
 fi
 _CS_RT="$(ar t "$_CS_DIR/libpionrt.a" | grep -v '^__\.SYMDEF' | tr '\n' ' ')"
-if [ "$_CS_RT" != "pion_rt.o pion_io.o pion_math.o " ]; then
-    echo "FAIL: libpionrt.a members are '$_CS_RT', want 'pion_rt.o pion_io.o pion_math.o '" >&2
+if [ "$_CS_RT" != "pion_rt.o pion_io.o pion_math.o pion_budget_stub.o " ]; then
+    echo "FAIL: libpionrt.a members are '$_CS_RT', want 'pion_rt.o pion_io.o pion_math.o pion_budget_stub.o '" >&2
     exit 1
 fi
 cmp "$_CS_DIR/libpionrt.a" "$OUT_DIR/libpionrt.a" || {
@@ -255,12 +255,12 @@ if [ "$HOST_OS" = "Linux" ]; then
     case "$HOST_ARCH" in
         x86_64|amd64|aarch64|arm64)
             prep_start tpc "$CC" -std=c11 -O2 -DPION_TP_CACHE=1 -Wall -Wextra -Werror -I"$RT_DIR" \
-                "$RT_DIR/pion_rt.c" "$RT_DIR/pion_math.c" "$OUT_DIR/pion_cli.o" "$RT_DIR/test_rt.c" -lm -lpthread -o "$OUT_DIR/test_rt_tpc_o2"
+                "$RT_DIR/pion_rt.c" "$RT_DIR/pion_math.c" "$RT_DIR/pion_budget_stub.c" "$OUT_DIR/pion_cli.o" "$RT_DIR/test_rt.c" -lm -lpthread -o "$OUT_DIR/test_rt_tpc_o2"
             ;;
     esac
 fi
 prep_start reap "$CC" -std=c11 -O2 -DPION_TEST_SCOPE_REAP_HOOK -Wall -Wextra -Werror -I"$RT_DIR" \
-    "$RT_DIR/pion_rt.c" "$RT_DIR/pion_math.c" "$OUT_DIR/pion_cli.o" "$RT_DIR/test_rt.c" -lm -lpthread -o "$OUT_DIR/test_rt_reap"
+    "$RT_DIR/pion_rt.c" "$RT_DIR/pion_math.c" "$RT_DIR/pion_budget_stub.c" "$OUT_DIR/pion_cli.o" "$RT_DIR/test_rt.c" -lm -lpthread -o "$OUT_DIR/test_rt_reap"
 prep_start hooks "$CC" -std=c11 -O2 -Wall -Wextra -Werror -I"$RT_DIR" \
     '-DPION_RT_ALLOC_HEADER="test_alloc_hooks.h"' \
     -DPION_RT_MALLOC=pion_test_hook_malloc \
@@ -397,7 +397,7 @@ fi
 step_tsan() {
 echo "=== 3. Run ThreadSanitizer (-fsanitize=thread) ==="
 "$CC" -std=c11 -O1 -ffp-contract=off -g -fsanitize=thread -DPION_TEST_SCOPE_REAP_HOOK -Wall -Wextra -Werror -I"$RT_DIR" \
-    "$RT_DIR/pion_rt.c" "$RT_DIR/pion_math.c" "$RT_DIR/pion_cli.c" "$RT_DIR/test_rt.c" -lm -lpthread -o "$OUT_DIR/test_rt_tsan"
+    "$RT_DIR/pion_rt.c" "$RT_DIR/pion_math.c" "$RT_DIR/pion_budget_stub.c" "$RT_DIR/pion_cli.c" "$RT_DIR/test_rt.c" -lm -lpthread -o "$OUT_DIR/test_rt_tsan"
 PION_NO_THP=1 "$OUT_DIR/test_rt_tsan"
 "$OUT_DIR/test_rt_tsan" --tl-st-foreign
 "$OUT_DIR/test_rt_tsan" --tl-st-enter
@@ -413,7 +413,7 @@ if [ "$HOST_OS" = "Linux" ]; then
     case "$HOST_ARCH" in
         x86_64|amd64|aarch64|arm64)
             "$CC" -std=c11 -O1 -ffp-contract=off -g -fsanitize=thread -DPION_TP_CACHE=1 -Wall -Wextra -Werror -I"$RT_DIR" \
-                "$RT_DIR/pion_rt.c" "$RT_DIR/pion_math.c" "$RT_DIR/pion_cli.c" "$RT_DIR/test_rt.c" -lm -lpthread -o "$OUT_DIR/test_rt_tpc_tsan"
+                "$RT_DIR/pion_rt.c" "$RT_DIR/pion_math.c" "$RT_DIR/pion_budget_stub.c" "$RT_DIR/pion_cli.c" "$RT_DIR/test_rt.c" -lm -lpthread -o "$OUT_DIR/test_rt_tpc_tsan"
             "$OUT_DIR/test_rt_tpc_tsan" --tp-cache
             "$OUT_DIR/test_rt_tpc_tsan" --tl-st-foreign
             "$OUT_DIR/test_rt_tpc_tsan" --tl-st-enter
@@ -428,7 +428,7 @@ fi
 step_asan() {
 echo "=== 4. Run AddressSanitizer (-fsanitize=address) ==="
 "$CC" -std=c11 -O1 -ffp-contract=off -g -fsanitize=address -DPION_TEST_SCOPE_REAP_HOOK -Wall -Wextra -Werror -I"$RT_DIR" \
-    "$RT_DIR/pion_rt.c" "$RT_DIR/pion_math.c" "$RT_DIR/pion_cli.c" "$RT_DIR/test_rt.c" -lm -lpthread -o "$OUT_DIR/test_rt_asan"
+    "$RT_DIR/pion_rt.c" "$RT_DIR/pion_math.c" "$RT_DIR/pion_budget_stub.c" "$RT_DIR/pion_cli.c" "$RT_DIR/test_rt.c" -lm -lpthread -o "$OUT_DIR/test_rt_asan"
 PION_NO_THP=1 "$OUT_DIR/test_rt_asan"
 "$OUT_DIR/test_rt_asan" --tl-st-foreign
 "$OUT_DIR/test_rt_asan" --tl-st-enter
@@ -441,7 +441,7 @@ if [ "$HOST_OS" = "Linux" ]; then
     case "$HOST_ARCH" in
         x86_64|amd64|aarch64|arm64)
             "$CC" -std=c11 -O1 -ffp-contract=off -g -fsanitize=address -DPION_TP_CACHE=1 -Wall -Wextra -Werror -I"$RT_DIR" \
-                "$RT_DIR/pion_rt.c" "$RT_DIR/pion_math.c" "$RT_DIR/pion_cli.c" "$RT_DIR/test_rt.c" -lm -lpthread -o "$OUT_DIR/test_rt_tpc_asan"
+                "$RT_DIR/pion_rt.c" "$RT_DIR/pion_math.c" "$RT_DIR/pion_budget_stub.c" "$RT_DIR/pion_cli.c" "$RT_DIR/test_rt.c" -lm -lpthread -o "$OUT_DIR/test_rt_tpc_asan"
             "$OUT_DIR/test_rt_tpc_asan" --tp-cache
             "$OUT_DIR/test_rt_tpc_asan" --tl-st-foreign
             "$OUT_DIR/test_rt_tpc_asan" --tl-st-enter

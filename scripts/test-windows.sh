@@ -296,7 +296,7 @@ bg_task test_rt "test_rt (runtime unit + MT + TCP loopback)" sh -euc '
     "$RT_DIR/test_rt.c" "$OUT_DIR/pion_cli.o" "$OUT_DIR/libpionrt_cli.a" -lm -lws2_32 -o "$TMP_DIR/test_rt_win.exe" > "$TMP_DIR/rt.log" 2>&1 &
   rt_pid=$!
   "$CC" -std=c11 -O2 -DPION_TEST_SCOPE_REAP_HOOK -Wall -Wextra -Werror -I"$RT_DIR" \
-    "$RT_DIR/pion_rt.c" "$RT_DIR/pion_math.c" "$OUT_DIR/pion_cli.o" "$RT_DIR/test_rt.c" "$OUT_DIR/libpionrt_cli.a" -lm -lws2_32 -o "$TMP_DIR/test_rt_reap_win.exe" > "$TMP_DIR/reap.log" 2>&1 &
+    "$RT_DIR/pion_rt.c" "$RT_DIR/pion_math.c" "$RT_DIR/pion_budget_stub.c" "$OUT_DIR/pion_cli.o" "$RT_DIR/test_rt.c" "$OUT_DIR/libpionrt_cli.a" -lm -lws2_32 -o "$TMP_DIR/test_rt_reap_win.exe" > "$TMP_DIR/reap.log" 2>&1 &
   reap_pid=$!
   "$CC" -std=c11 -O2 -Wall -Wextra -Werror -I"$RT_DIR" \
     '\''-DPION_RT_ALLOC_HEADER="test_alloc_hooks.h"'\'' \

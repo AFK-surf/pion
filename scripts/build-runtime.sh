@@ -631,6 +631,9 @@ IO_OBJ="$WORK_DIR/pion_io.o"
 # that call one: on ELF, the rest get no `DT_NEEDED libm.so.6` (pionc links
 # `-lm` as needed). Same flags as pion_rt.o.
 MATH_OBJ="$WORK_DIR/pion_math.o"
+# Cold stub for `pion_rt_budget_counters`, linked only by programs that call it
+# (`+0 B` in `hello` and all other callers). `libpionrt_prof.a` replaces it via `pion_prof.c`.
+BUDGET_OBJ="$WORK_DIR/pion_budget_stub.o"
 # SHA-256 of stdin as 64 lowercase hex ("" without a hashing tool).
 pion_sha256_stdin() {
   if command -v sha256sum >/dev/null 2>&1; then
@@ -678,7 +681,7 @@ if [ "$BUILD_CLI" -eq 1 ]; then
   CLI_SRC_ID=""
   if [ -z "$PION_RT_EXTRA_CFLAGS" ]; then
     CLI_SRC_ID="$(
-      _cli_srcs="pion_rt.h pion_prof.h pion_rt.c pion_math.c pion_cli.c"
+      _cli_srcs="pion_rt.h pion_prof.h pion_rt.c pion_math.c pion_budget_stub.c pion_cli.c"
       if [ "$NEED_SIMD_OBJS" -eq 1 ]; then
         _cli_srcs="$_cli_srcs pion_simd.c"
         for _simd_member in $SIMD_MEMBERS; do
@@ -764,6 +767,8 @@ compile_unit_src pion_rt pion_rt $RT_FLAGS -DPION_RT_CORE_ONLY $PION_RT_EXTRA_CF
 compile_unit_src pion_io pion_rt $RT_FLAGS -DPION_RT_IO_ONLY $PION_RT_EXTRA_CFLAGS
 # shellcheck disable=SC2086
 compile_unit pion_math $RT_FLAGS $PION_RT_EXTRA_CFLAGS
+# shellcheck disable=SC2086
+compile_unit pion_budget_stub $RT_FLAGS $PION_RT_EXTRA_CFLAGS
 if [ "$BUILD_CLI" -eq 1 ]; then
   # shellcheck disable=SC2086
   case "$UNAME_S" in
@@ -800,7 +805,7 @@ for _job in $compile_pids; do
 done
 [ "$compile_failed" -eq 0 ] || exit 1
 
-for _rt_member in "$RT_OBJ" "$IO_OBJ" "$MATH_OBJ"; do
+for _rt_member in "$RT_OBJ" "$IO_OBJ" "$MATH_OBJ" "$BUDGET_OBJ"; do
   if [ "$STRIP_MODE" = "darwin" ] && command -v strip >/dev/null 2>&1; then
     strip -x "$_rt_member"
   elif { [ "$STRIP_MODE" = "elf" ] || [ "$STRIP_MODE" = "coff" ]; } && command -v strip >/dev/null 2>&1; then
@@ -814,7 +819,7 @@ done
 
 RT_LIB_TMP="${RT_LIB}.rt.tmp.$$"
 rm -f "$RT_LIB_TMP"
-pion_ar "$RT_LIB_TMP" "$RT_OBJ" "$IO_OBJ" "$MATH_OBJ"
+pion_ar "$RT_LIB_TMP" "$RT_OBJ" "$IO_OBJ" "$MATH_OBJ" "$BUDGET_OBJ"
 
 LIB_SIZE="$(wc -c < "$RT_LIB_TMP" | tr -d ' ')"
 # The archive size is printed, not gated: its section headers, symbol table and
@@ -849,7 +854,7 @@ if [ "$BUILD_CLI" -eq 1 ]; then
   chmod 0644 "$CLI_OBJ"
   CLI_LIB_TMP="${CLI_LIB}.cli.tmp.$$"
   rm -f "$CLI_LIB_TMP"
-  pion_ar "$CLI_LIB_TMP" "$RT_OBJ" "$IO_OBJ" "$MATH_OBJ" "$CLI_OBJ"
+  pion_ar "$CLI_LIB_TMP" "$RT_OBJ" "$IO_OBJ" "$MATH_OBJ" "$BUDGET_OBJ" "$CLI_OBJ"
   if [ -f "$WORK_DIR/pion_cli_link_id.o" ]; then
     pion_ar "$CLI_LIB_TMP" "$WORK_DIR/pion_cli_link_id.o"
   fi

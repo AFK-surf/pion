@@ -1087,7 +1087,7 @@ There is no automatic edit because these changes depend on the intended types an
 
 ## Built-in Linter Diagnostics (`pionc lint`)
 
-The 17 mandatory `L_*` codes below are checked by `pionc lint` (and verified by `compiler/src/core/diagnostics_doc_test.pion`).
+The 20 mandatory `L_*` codes below are checked by `pionc lint` (and verified by `compiler/src/core/diagnostics_doc_test.pion`).
 
 ### L_IMPLICIT_IMPORT
 
@@ -1548,6 +1548,80 @@ impl CustomOrd for Int {
   fn custom_cmp(self : Int, other : Int) -> Int {
     other - self
   }
+}
+```
+
+### L_REMOVE_FRONT_IN_LOOP
+
+Calling `xs.remove(0)` (literal `0`) inside a non-fixed loop on an `Array[T]` declared outside that loop shifts every remaining element on each iteration, costing O(N^2) in total. Drain from the back with `xs.pop()`, iterate with an index cursor, or use a ring buffer. Constant trip-count loops, paths followed in the same block by an unconditional `return` or `break`, non-zero or dynamic indices, and arrays declared inside the loop body are never reported. Each `(loop, variable)` pair is reported once.
+
+```pion before
+pub fn drain_front(xs : Array[Int]) -> Int {
+  let mut sum = 0
+  while xs.length() > 0 {
+    sum += xs.remove(0)
+  }
+  sum
+}
+```
+
+```pion after
+pub fn drain_front(xs : Array[Int]) -> Int {
+  let mut sum = 0
+  let mut i = 0
+  while i < xs.length() {
+    sum += xs[i]
+    i += 1
+  }
+  sum
+}
+```
+
+### L_LOOP_TRANSIENT_BUFFER
+
+A `StringBuilder`, `Array`, or `Map` created empty inside a non-fixed loop body is written and read only inside that iteration without escaping the loop. Hoist the buffer above the loop and clear it at the start of each iteration (`sb.reset()` for `StringBuilder`, `xs.clear()` for `Array`, `m.clear()` for `Map`) to avoid reallocating on every iteration. `Bytes` has no `clear`/`reset` method and is never reported. Constant trip-count loops, escaping or captured buffers, `return`/`break` paths, and write-only or read-only buffers are never reported.
+
+```pion before
+pub fn format_all(xs : Array[String]) -> Int {
+  let mut total = 0
+  for x in xs {
+    let sb = StringBuilder()
+    sb.write_string(x)
+    total += sb.to_string().length()
+  }
+  total
+}
+```
+
+```pion after
+pub fn format_all(xs : Array[String]) -> Int {
+  let mut total = 0
+  let sb = StringBuilder()
+  for x in xs {
+    sb.reset()
+    sb.write_string(x)
+    total += sb.to_string().length()
+  }
+  total
+}
+```
+
+### L_SILENT_TRY_DISCARD
+
+A `match` on a `Result` has two or more unguarded arms whose patterns discard the payload (`_`, `_*`, `Ok(_)`, `Err(_)`) and whose bodies are all empty (`()` or `{}`). This silently swallows errors while bypassing `L_IGNORED_MUST_CHECK`. Handle `Err(e)` explicitly, or write `let _ = <expr>` when discarding the result is intentional. Explicit `let _ = r` and `r |> ignore` remain accepted and are never reported by this rule.
+
+```pion before
+pub fn ignore_err(r : Result[Int, String]) -> Unit {
+  match r {
+    Ok(_) => ()
+    Err(_) => ()
+  }
+}
+```
+
+```pion after
+pub fn ignore_err(r : Result[Int, String]) -> Unit {
+  let _ = r
 }
 ```
 

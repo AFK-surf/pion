@@ -590,3 +590,193 @@ test "lint: debug_assert distinguishes World queries from writes through local w
   let ds = lt_lint_one(src)
   lt_assert(lt_lines_of(ds, "L_DEBUG_ASSERT_SIDE_EFFECT") == [8, 9, 10], check_result_to_json(ds))
 }
+
+///|
+test "lint: L_REMOVE_FRONT_IN_LOOP flags outer Array remove(0) once per loop and variable" {
+  let src =
+  #|fn drain_param(xs : Array[Int]) -> Int {
+  #|  let mut sum = 0
+  #|  while xs.length() > 0 {
+  #|    sum += xs.remove(0)
+  #|    if sum > 10 {
+  #|      sum += xs.remove(0)
+  #|    }
+  #|  }
+  #|  sum
+  #|}
+  #|fn drain_local(n : Int) -> Int {
+  #|  let xs = [1, 2, 3, 4]
+  #|  let mut sum = 0
+  #|  for _ in 0..<n {
+  #|    if xs.length() > 0 {
+  #|      sum += xs.remove(0)
+  #|    }
+  #|  }
+  #|  sum
+  #|}
+  let lines = af_test_lines(src, "L_REMOVE_FRONT_IN_LOOP")
+  lt_assert(lines == [4, 16], "expected [4, 16], got " + af_test_fmt(lines))
+}
+
+///|
+test "lint: L_REMOVE_FRONT_IN_LOOP skips remove(i), fixed loops, break/return paths, and inner arrays" {
+  let src =
+  #|fn ok_cases(xs : Array[Int], n : Int) -> Int {
+  #|  let mut sum = 0
+  #|  let mut i = 0
+  #|  while i < xs.length() {
+  #|    if i == 1 {
+  #|      sum += xs.remove(i)
+  #|    }
+  #|    i += 1
+  #|  }
+  #|  for _ in 0..<3 {
+  #|    if xs.length() > 0 {
+  #|      sum += xs.remove(0)
+  #|    }
+  #|  }
+  #|  for _ in 0..<n {
+  #|    if xs.length() > 0 {
+  #|      sum += xs.remove(0)
+  #|      break
+  #|    }
+  #|  }
+  #|  for _ in 0..<n {
+  #|    let local_xs = [1, 2, 3]
+  #|    sum += local_xs.remove(0)
+  #|  }
+  #|  for _ in 0..<n {
+  #|    if xs.length() > 0 {
+  #|      return xs.remove(0)
+  #|    }
+  #|  }
+  #|  sum
+  #|}
+  let lines = af_test_lines(src, "L_REMOVE_FRONT_IN_LOOP")
+  lt_assert(lines.length() == 0, "expected 0, got " + af_test_fmt(lines))
+}
+
+///|
+test "lint: L_LOOP_TRANSIENT_BUFFER flags reusable non-escaping buffers in non-fixed loops" {
+  let src =
+  #|fn sb_case(xs : Array[String]) -> Int {
+  #|  let mut total = 0
+  #|  for x in xs {
+  #|    let sb = StringBuilder()
+  #|    sb.write_string(x)
+  #|    total += sb.to_string().length()
+  #|  }
+  #|  total
+  #|}
+  #|fn arr_case(n : Int) -> Int {
+  #|  let mut total = 0
+  #|  for i in 0..<n {
+  #|    let buf : Array[Int] = []
+  #|    buf.push(i)
+  #|    total += buf.length()
+  #|  }
+  #|  total
+  #|}
+  #|fn map_case(n : Int) -> Int {
+  #|  let mut total = 0
+  #|  for i in 0..<n {
+  #|    let m : Map[Int, Int] = Map([])
+  #|    m.set(i, i)
+  #|    total += m.length()
+  #|  }
+  #|  total
+  #|}
+  let lines = af_test_lines(src, "L_LOOP_TRANSIENT_BUFFER")
+  lt_assert(lines == [4, 13, 22], "expected [4, 13, 22], got " + af_test_fmt(lines))
+}
+
+///|
+test "lint: L_LOOP_TRANSIENT_BUFFER skips Bytes, escaping buffers, fixed loops, and write/read-only" {
+  let src =
+  #|fn bytes_case(n : Int) -> Int {
+  #|  let mut total = 0
+  #|  for _ in 0..<n {
+  #|    let b = Bytes::new(4)
+  #|    total += b.length()
+  #|  }
+  #|  total
+  #|}
+  #|fn escape_case(n : Int) -> Array[Array[Int]] {
+  #|  let out : Array[Array[Int]] = []
+  #|  for i in 0..<n {
+  #|    let buf : Array[Int] = []
+  #|    buf.push(i)
+  #|    out.push(buf)
+  #|  }
+  #|  out
+  #|}
+  #|fn fixed_case() -> Int {
+  #|  let mut total = 0
+  #|  for _ in 0..<3 {
+  #|    let sb = StringBuilder()
+  #|    sb.write_string("x")
+  #|    total += sb.to_string().length()
+  #|  }
+  #|  total
+  #|}
+  #|fn break_case(n : Int) -> Int {
+  #|  let mut total = 0
+  #|  for i in 0..<n {
+  #|    let sb = StringBuilder()
+  #|    sb.write_string(i.to_string())
+  #|    total += sb.to_string().length()
+  #|    break
+  #|  }
+  #|  total
+  #|}
+  #|fn write_only_case(n : Int) -> Int {
+  #|  for _ in 0..<n {
+  #|    let sb = StringBuilder()
+  #|    sb.write_string("x")
+  #|  }
+  #|  0
+  #|}
+  let lines = af_test_lines(src, "L_LOOP_TRANSIENT_BUFFER")
+  lt_assert(lines.length() == 0, "expected 0, got " + af_test_fmt(lines))
+}
+
+///|
+test "lint: L_SILENT_TRY_DISCARD flags empty Result match without conflicting with explicit discards" {
+  let src =
+  #|fn swallow(r : Result[Int, String]) -> Unit {
+  #|  match r {
+  #|    Ok(_) => ()
+  #|    Err(_) => ()
+  #|  }
+  #|}
+  #|fn swallow_braces(r : Result[Int, String]) -> Unit {
+  #|  match r {
+  #|    Ok(_v) => {}
+  #|    Err(_e) => ()
+  #|  }
+  #|}
+  #|fn valid_cases(r : Result[Int, String], r2 : Result[Int, String]) -> Int {
+  #|  let _ = r
+  #|  r2 |> ignore
+  #|  let v = match r {
+  #|    Ok(x) => x
+  #|    Err(_) => 0
+  #|  }
+  #|  let mut err_seen = 0
+  #|  match r {
+  #|    Ok(_) => ()
+  #|    Err(e) => {
+  #|      if e.length() > 0 {
+  #|        err_seen = 1
+  #|      }
+  #|    }
+  #|  }
+  #|  match r {
+  #|    Ok(x) if x > 0 => ()
+  #|    _ => ()
+  #|  }
+  #|  v + err_seen
+  #|}
+  let lines = af_test_lines(src, "L_SILENT_TRY_DISCARD")
+  lt_assert(lines == [2, 8], "expected [2, 8], got " + af_test_fmt(lines))
+}

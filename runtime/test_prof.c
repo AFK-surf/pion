@@ -1496,6 +1496,72 @@ static void test_out_paths(const char *self) {
     assert(rmdir(dir) == 0);
 }
 
+static int run_sub_budget_only(void) {
+    assert(getenv("PION_PROF_OUT") == NULL);
+    int64_t b0[8];
+    int64_t b1[8];
+    const int64_t sentinel = (int64_t)0x55AA33CC11EE7799LL;
+    for (int i = 0; i < 8; i++) b0[i] = sentinel;
+    assert(pion_rt_budget_counters(NULL, 8) == 1);
+    assert(pion_rt_budget_counters(b0, 0) == 1);
+    assert(pion_rt_budget_counters(b0, 3) == 1);
+    for (int i = 0; i < 3; i++) assert(b0[i] != sentinel);
+    for (int i = 3; i < 8; i++) assert(b0[i] == sentinel);
+    assert(pion_rt_budget_counters(b0, 8) == 1);
+    assert(b0[7] == (PION_PROF_ALLOC | PION_PROF_RC));
+
+    void *obj = pion_alloc(24u, PION_TAG_STRUCT, NULL);
+    assert(obj != NULL);
+    pion_rc_inc(obj);
+    pion_rc_dec(obj);
+    pion_rc_dec(obj);
+
+    assert(pion_rt_budget_counters(b1, 8) == 1);
+    assert(b1[7] == (PION_PROF_ALLOC | PION_PROF_RC));
+    assert(b1[0] - b0[0] == 1);
+    assert(b1[1] - b0[1] >= 24);
+    assert(b1[4] - b0[4] == 1);
+    assert(b1[5] - b0[5] == 2);
+    assert(b1[6] - b0[6] == 1);
+    /* Flushing without PION_PROF_OUT must be a safe no-op. */
+    pion_prof_flush();
+    return 0;
+}
+
+static int run_sub_budget_off(void) {
+    assert(getenv("PION_PROF_OUT") == NULL);
+    assert(getenv("PION_PROF_MODES") == NULL);
+    int64_t b[8];
+    for (int i = 0; i < 8; i++) b[i] = -1;
+    assert(pion_rt_budget_counters(b, 8) == 0);
+    for (int i = 0; i < 8; i++) assert(b[i] == 0);
+    return 0;
+}
+
+static void run_child_no_out(const char *self, const char *sub, const char *modes) {
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+        unsetenv("PION_PROF_OUT");
+        if (modes) setenv("PION_PROF_MODES", modes, 1);
+        else unsetenv("PION_PROF_MODES");
+        unsetenv("PION_PROF_SNAPSHOT_SEC");
+        unsetenv("PION_PROF_INHERIT");
+        char *argv_child[3];
+        argv_child[0] = (char *)self;
+        argv_child[1] = (char *)sub;
+        argv_child[2] = NULL;
+        execv(self, argv_child);
+        _exit(127);
+    }
+    int status = 0;
+    assert(waitpid(pid, &status, 0) == pid);
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        fprintf(stderr, "FAIL: child %s exited abnormally (status=0x%x)\n", sub, status);
+        exit(1);
+    }
+}
+
 int main(int argc, char **argv) {
     if (argc == 2) {
         if (getenv("PION_TEST_SNAP_DIR")) {
@@ -1535,6 +1601,8 @@ int main(int argc, char **argv) {
         if (strcmp(argv[1], "--sub-flush-reset") == 0) return run_sub_flush_reset();
         if (strcmp(argv[1], "--sub-recursion") == 0) return run_sub_recursion();
         if (strcmp(argv[1], "--sub-chain") == 0) return run_sub_chain();
+        if (strcmp(argv[1], "--sub-budget-only") == 0) return run_sub_budget_only();
+        if (strcmp(argv[1], "--sub-budget-off") == 0) return run_sub_budget_off();
         return 2;
     }
 
@@ -1932,7 +2000,10 @@ int main(int argc, char **argv) {
     printf("[25/25] PION_PROF_MAX_STACKS: default/invalid/huge keep all %d stacks, "
            "1024 and 5 (clamped) stop at 1024 (dropped_alloc=%" PRIu64 "): PASS\n",
            CHAIN_PATHS, chain_lim.dropped_alloc);
-    printf("ALL 25/25 test_prof CHECKS PASSED\n");
+    run_child_no_out(argv[0], "--sub-budget-only", "6");
+    run_child_no_out(argv[0], "--sub-budget-off", NULL);
+    printf("[26/26] in-process pion_rt_budget_counters without PION_PROF_OUT (active=6 and inactive): PASS\n");
+    printf("ALL 26/26 test_prof CHECKS PASSED\n");
     return 0;
 }
 

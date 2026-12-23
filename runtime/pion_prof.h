@@ -63,6 +63,13 @@ void *pion_prof_alloc_uninit_site(uint32_t payload_size, uint16_t type_tag,
 void pion_prof_rc_inc_site(void *obj, uint64_t site_id);
 void pion_prof_rc_dec_site(void *obj, uint64_t site_id);
 
+/* Lock-free, allocation-free snapshot of cumulative allocation and RC counters.
+ * Writes up to 8 slots: [0]=heap_allocs, [1]=heap_alloc_bytes,
+ * [2]=backing_allocs, [3]=backing_alloc_bytes, [4]=rc_inc (incl. atomic),
+ * [5]=rc_dec (incl. atomic), [6]=rc_destroy, [7]=active_modes.
+ * Returns 1 when alloc or rc profiling is active, else 0. */
+int32_t pion_rt_budget_counters(int64_t *out, int32_t count);
+
 /* Test-only: hooks pion_rt.c called on this thread, counted on entry before any
  * early return: [0] pion_prof_on_alloc and [1] pion_prof_on_retire of slab /
  * medium blocks, [2] pion_prof_on_backing_alloc|free, [3] pion_prof_on_rc_*.

@@ -1,6 +1,7 @@
 ///|
 // =============================================================================
-// Rules 11-13: L_STRING_CONCAT_IN_LOOP, L_RC_STRUCT_CYCLE, L_IGNORED_MUST_CHECK
+// Rules 11-16: L_STRING_CONCAT_IN_LOOP, L_RC_STRUCT_CYCLE, L_IGNORED_MUST_CHECK,
+//              L_REMOVE_FRONT_IN_LOOP, L_LOOP_TRANSIENT_BUFFER, L_SILENT_TRY_DISCARD
 // =============================================================================
 //
 // One walk of a function / method / test body (closures get a fresh walk):
@@ -777,6 +778,547 @@ fn af_check_concat(ctx : AfCtx, s : Stmt, limit : Int) -> Unit {
 }
 
 ///|
+fn af_is_zero_int_lit(e : Expr) -> Bool {
+  match e {
+    EInt(v, _) | EInt64(v, _) => v == "0"
+    _ => false
+  }
+}
+
+///|
+fn af_report_remove_front(ctx : AfCtx, name : String, sp : Span, depth_limit : Int) -> Unit {
+  let d = af_decl_depth(ctx, name)
+  if d < 0 || d >= depth_limit {
+    return
+  }
+  let mut li = d
+  while li < depth_limit {
+    if !ctx.loops[li].fixed {
+      break
+    }
+    li = li + 1
+  }
+  if li >= depth_limit {
+    return
+  }
+  let lsp = ctx.loops[li].sp
+  let key = "rm0:" + lsp.file + ":" + lsp.line.to_string() + ":" + lsp.col.to_string() + ":" + name
+  if ctx.reported.contains(key) {
+    return
+  }
+  ctx.reported.set(key, true)
+  ctx.out.push(
+    diag_new(
+      sp,
+      "L_REMOVE_FRONT_IN_LOOP",
+      "`" + name + ".remove(0)` inside the loop at line " + lsp.line.to_string() + " shifts every remaining element on each iteration, O(N^2) in total",
+      "O(1) per-iteration drain or index cursor",
+      "`" + name + ".remove(0)` in a loop",
+      "use an index cursor (`let mut i = 0; while i < " + name + ".length() { ...; i = i + 1 }`), drain from the back with `" + name + ".pop()`, or use a ring buffer",
+    ),
+  )
+}
+
+///|
+/// Scans expressions belonging directly to a statement at `limit` repeat depth
+/// without descending into nested statement blocks / branches / closures
+/// (those are visited with their own `af_repeat_depth`).
+fn af_check_remove_front_expr(ctx : AfCtx, e : Expr, limit : Int) -> Unit {
+  if limit <= 0 {
+    return
+  }
+  match e {
+    EMethodCall(obj, m, args, sp) => {
+      if m == "remove" && args.length() == 1 && af_is_zero_int_lit(args[0]) {
+        match obj {
+          EIdent(n, _) =>
+          match tc_expr_ty_get(ctx.tc, expr_span(obj)) {
+            Some(TArray(_)) => af_report_remove_front(ctx, n, sp, limit)
+            _ => ()
+          }
+          _ => ()
+        }
+      }
+      af_check_remove_front_expr(ctx, obj, limit)
+      for a in args {
+        af_check_remove_front_expr(ctx, a, limit)
+      }
+    }
+    ECall(callee, args, _) => {
+      af_check_remove_front_expr(ctx, callee, limit)
+      for a in args {
+        af_check_remove_front_expr(ctx, a, limit)
+      }
+    }
+    EUnary(_, x, _) | EField(x, _, _) | EMove(x, _) | EAs(x, _, _) | ETry(x, _) | ENamedArg(_, _, x, _) | EMutArg(x, _) | EIs(x, _, _) =>
+    af_check_remove_front_expr(ctx, x, limit)
+    EBinary(_, l, r, _) | EIndex(l, r, _) | EScope(l, r, _) | ESpawn(l, r, _) => {
+      af_check_remove_front_expr(ctx, l, limit)
+      af_check_remove_front_expr(ctx, r, limit)
+    }
+    EDotVariant(_, xs, _) | EArrayLit(xs, _) | ETuple(xs, _) | EInterp(xs, _) => {
+      for x in xs {
+        af_check_remove_front_expr(ctx, x, limit)
+      }
+    }
+    EStructLit(_, base, fields, _) => {
+      match base {
+        Some(b) => af_check_remove_front_expr(ctx, b, limit)
+        None => ()
+      }
+      for f in fields {
+        af_check_remove_front_expr(ctx, f.value, limit)
+      }
+    }
+    _ => ()
+  }
+}
+
+///|
+fn af_check_remove_front_stmt(ctx : AfCtx, s : Stmt, limit : Int) -> Unit {
+  if limit <= 0 {
+    return
+  }
+  match s {
+    SLet(_, _, _, init, _) | SLetTuple(_, _, init, _) | SExpr(init, _) | SGuard(init, _, _) =>
+    af_check_remove_front_expr(ctx, init, limit)
+    SAssign(lhs, rhs, _) | SCompoundAssign(_, lhs, rhs, _) => {
+      af_check_remove_front_expr(ctx, lhs, limit)
+      af_check_remove_front_expr(ctx, rhs, limit)
+    }
+    _ => ()
+  }
+}
+
+///|
+/// Matches an empty constructor of a built-in mutable container that has a
+/// real reset/clear method (`StringBuilder::reset`, `Array::clear`, `Map::clear`).
+/// `Bytes` intentionally has no entry because it has no `clear`/`reset` method.
+fn af_empty_buf_kind(ctx : AfCtx, init : Expr) -> Option[(String, String)] {
+  match init {
+    ECall(EIdent("StringBuilder", _), args, _) if args.length() == 0 =>
+    Some(("StringBuilder", "reset"))
+    ECall(EPath("StringBuilder", "new", _), args, _) if args.length() == 0 =>
+    Some(("StringBuilder", "reset"))
+    EArrayLit(xs, _) if xs.length() == 0 =>
+    match tc_expr_ty_get(ctx.tc, expr_span(init)) {
+      Some(TArray(_)) => Some(("Array", "clear"))
+      _ => None
+    }
+    ECall(EPath("Array", "new", _), args, _) if args.length() == 0 =>
+    match tc_expr_ty_get(ctx.tc, expr_span(init)) {
+      Some(TArray(_)) => Some(("Array", "clear"))
+      _ => None
+    }
+    ECall(EPath("Map", "new", _), args, _) if args.length() == 0 =>
+    match tc_expr_ty_get(ctx.tc, expr_span(init)) {
+      Some(TMap(_, _)) => Some(("Map", "clear"))
+      _ => None
+    }
+    ECall(EIdent("Map", _), args, _) => {
+      if args.length() == 0 {
+        match tc_expr_ty_get(ctx.tc, expr_span(init)) {
+          Some(TMap(_, _)) => Some(("Map", "clear"))
+          _ => None
+        }
+      } else if args.length() == 1 {
+        match args[0] {
+          EArrayLit(xs, _) if xs.length() == 0 =>
+          match tc_expr_ty_get(ctx.tc, expr_span(init)) {
+            Some(TMap(_, _)) => Some(("Map", "clear"))
+            _ => None
+          }
+          _ => None
+        }
+      } else {
+        None
+      }
+    }
+    _ => None
+  }
+}
+
+///|
+fn af_buf_str_in(m : String, xs : Array[String]) -> Bool {
+  for x in xs {
+    if m == x { return true }
+  }
+  false
+}
+
+///|
+/// Returns false if `name` escapes, is shadowed/mutated directly, is captured
+/// by a closure, or has an unrecognized method call.
+fn af_buf_expr_ok(e : Expr, name : String, kind : String, wrote : Array[Bool], read : Array[Bool]) -> Bool {
+  match e {
+    EIdent(n, _) => n != name
+    EMethodCall(EIdent(n, _), m, args, _) if n == name => {
+      for a in args {
+        if !af_buf_expr_ok(a, name, kind, wrote, read) { return false }
+      }
+      if kind == "StringBuilder" {
+        if af_buf_str_in(m, ["write_builder", "write_byte", "write_bytes", "write_char", "write_double", "write_string", "write_substring"]) {
+          wrote[0] = true
+          true
+        } else if af_buf_str_in(m, ["is_empty", "length", "to_bytes", "to_string"]) {
+          read[0] = true
+          true
+        } else {
+          m == "reset"
+        }
+      } else if kind == "Array" {
+        if m == "push" {
+          wrote[0] = true
+          true
+        } else if af_buf_str_in(m, ["contains", "copy", "get", "index_of", "is_empty", "join", "length"]) {
+          read[0] = true
+          true
+        } else {
+          m == "clear" || m == "pop"
+        }
+      } else {
+        if m == "set" {
+          wrote[0] = true
+          true
+        } else if af_buf_str_in(m, ["contains", "copy", "get", "is_empty", "keys", "length"]) {
+          read[0] = true
+          true
+        } else {
+          m == "clear" || m == "remove"
+        }
+      }
+    }
+    EIndex(EIdent(n, _), idx, _) if n == name => {
+      if kind != "Array" { return false }
+      read[0] = true
+      af_buf_expr_ok(idx, name, kind, wrote, read)
+    }
+    EMethodCall(obj, _, args, _) => {
+      if !af_buf_expr_ok(obj, name, kind, wrote, read) { return false }
+      for a in args {
+        if !af_buf_expr_ok(a, name, kind, wrote, read) { return false }
+      }
+      true
+    }
+    ECall(callee, args, _) => {
+      if !af_buf_expr_ok(callee, name, kind, wrote, read) { return false }
+      for a in args {
+        if !af_buf_expr_ok(a, name, kind, wrote, read) { return false }
+      }
+      true
+    }
+    EUnary(_, x, _) | EField(x, _, _) | EMove(x, _) | EAs(x, _, _) | ETry(x, _) | ENamedArg(_, _, x, _) | EMutArg(x, _) | EIs(x, _, _) =>
+    af_buf_expr_ok(x, name, kind, wrote, read)
+    EBinary(_, l, r, _) | EIndex(l, r, _) | EScope(l, r, _) | ESpawn(l, r, _) =>
+    af_buf_expr_ok(l, name, kind, wrote, read) && af_buf_expr_ok(r, name, kind, wrote, read)
+    EDotVariant(_, xs, _) | EArrayLit(xs, _) | ETuple(xs, _) | EInterp(xs, _) => {
+      for x in xs {
+        if !af_buf_expr_ok(x, name, kind, wrote, read) { return false }
+      }
+      true
+    }
+    EStructLit(_, base, fields, _) => {
+      match base {
+        Some(b) => if !af_buf_expr_ok(b, name, kind, wrote, read) { return false }
+        None => ()
+      }
+      for f in fields {
+        if !af_buf_expr_ok(f.value, name, kind, wrote, read) { return false }
+      }
+      true
+    }
+    EIf(c, then_s, else_opt, _) => {
+      if !af_buf_expr_ok(c, name, kind, wrote, read) { return false }
+      if !af_buf_stmts_ok(then_s, name, kind, wrote, read) { return false }
+      match else_opt {
+        Some(ee) => af_buf_expr_ok(ee, name, kind, wrote, read)
+        None => true
+      }
+    }
+    EMatch(scrut, arms, _) => {
+      if !af_buf_expr_ok(scrut, name, kind, wrote, read) { return false }
+      for arm in arms {
+        if af_pat_binds_name(arm.pat, name) { return false }
+        match arm.guard_expr {
+          Some(ge) => if !af_buf_expr_ok(ge, name, kind, wrote, read) { return false }
+          None => ()
+        }
+        if !af_buf_expr_ok(arm.body, name, kind, wrote, read) { return false }
+      }
+      true
+    }
+    EBlock(ss, _) => af_buf_stmts_ok(ss, name, kind, wrote, read)
+    EClosure(ps, _, body, _) => {
+      for p in ps {
+        if p.name == name { return true }
+      }
+      !af_stmts_mention_ident(body, name)
+    }
+    _ => true
+  }
+}
+
+///|
+fn af_pat_binds_name(p : Pattern, name : String) -> Bool {
+  match p {
+    PIdent(n, _) => n == name
+    PVariant(_, _, ps, _, _) | PTuple(ps, _) => {
+      for q in ps {
+        if af_pat_binds_name(q, name) { return true }
+      }
+      false
+    }
+    _ => false
+  }
+}
+
+///|
+fn af_expr_mentions_ident_any(e : Expr, name : String) -> Bool {
+  match e {
+    EIdent(n, _) => n == name
+    EMethodCall(obj, _, args, _) => af_expr_mentions_ident_any(obj, name) || af_exprs_mention_ident_any(args, name)
+    ECall(c, args, _) => af_expr_mentions_ident_any(c, name) || af_exprs_mention_ident_any(args, name)
+    EUnary(_, x, _) | EField(x, _, _) | EMove(x, _) | EAs(x, _, _) | ETry(x, _) | ENamedArg(_, _, x, _) | EMutArg(x, _) | EIs(x, _, _) =>
+    af_expr_mentions_ident_any(x, name)
+    EBinary(_, l, r, _) | EIndex(l, r, _) | EScope(l, r, _) | ESpawn(l, r, _) =>
+    af_expr_mentions_ident_any(l, name) || af_expr_mentions_ident_any(r, name)
+    EDotVariant(_, xs, _) | EArrayLit(xs, _) | ETuple(xs, _) | EInterp(xs, _) => af_exprs_mention_ident_any(xs, name)
+    EStructLit(_, base, fields, _) => {
+      match base {
+        Some(b) => if af_expr_mentions_ident_any(b, name) { return true }
+        None => ()
+      }
+      for f in fields {
+        if af_expr_mentions_ident_any(f.value, name) { return true }
+      }
+      false
+    }
+    EIf(c, then_s, else_opt, _) =>
+    af_expr_mentions_ident_any(c, name) || af_stmts_mention_ident(then_s, name) ||
+    (match else_opt { Some(ee) => af_expr_mentions_ident_any(ee, name); None => false })
+    EMatch(scrut, arms, _) => {
+      if af_expr_mentions_ident_any(scrut, name) { return true }
+      for arm in arms {
+        if match arm.guard_expr { Some(ge) => af_expr_mentions_ident_any(ge, name); None => false } {
+          return true
+        }
+        if af_expr_mentions_ident_any(arm.body, name) { return true }
+      }
+      false
+    }
+    EBlock(ss, _) | EClosure(_, _, ss, _) => af_stmts_mention_ident(ss, name)
+    _ => false
+  }
+}
+
+///|
+fn af_exprs_mention_ident_any(xs : Array[Expr], name : String) -> Bool {
+  for x in xs {
+    if af_expr_mentions_ident_any(x, name) { return true }
+  }
+  false
+}
+
+///|
+fn af_stmts_mention_ident(ss : Array[Stmt], name : String) -> Bool {
+  for s in ss {
+    match s {
+      SLet(_, _, _, init, _) | SLetTuple(_, _, init, _) | SExpr(init, _) =>
+      if af_expr_mentions_ident_any(init, name) { return true }
+      SAssign(l, r, _) | SCompoundAssign(_, l, r, _) | SDebugAssert(l, r, _) =>
+      if af_expr_mentions_ident_any(l, name) || af_expr_mentions_ident_any(r, name) { return true }
+      SReturn(Some(x), _) => if af_expr_mentions_ident_any(x, name) { return true }
+      SGuard(c, els, _) | SWhile(c, els, _) =>
+      if af_expr_mentions_ident_any(c, name) || af_stmts_mention_ident(els, name) { return true }
+      SFor(init, c, step, body, _) =>
+      if af_stmts_mention_ident([init, step], name) || af_expr_mentions_ident_any(c, name) || af_stmts_mention_ident(body, name) {
+        return true
+      }
+      SForRange(_, a, b, _, body, _) =>
+      if af_expr_mentions_ident_any(a, name) || af_expr_mentions_ident_any(b, name) || af_stmts_mention_ident(body, name) {
+        return true
+      }
+      SForIn(_, _, it, body, _) =>
+      if af_expr_mentions_ident_any(it, name) || af_stmts_mention_ident(body, name) { return true }
+      SBenchLoop(body, _) => if af_stmts_mention_ident(body, name) { return true }
+      _ => ()
+    }
+  }
+  false
+}
+
+///|
+fn af_buf_stmts_ok(ss : Array[Stmt], name : String, kind : String, wrote : Array[Bool], read : Array[Bool]) -> Bool {
+  for s in ss {
+    match s {
+      SLet(n2, _, _, init, _) => {
+        if n2 == name { return false }
+        if !af_buf_expr_ok(init, name, kind, wrote, read) { return false }
+      }
+      SLetTuple(ns, _, init, _) => {
+        for n2 in ns {
+          if n2 == name { return false }
+        }
+        if !af_buf_expr_ok(init, name, kind, wrote, read) { return false }
+      }
+      SAssign(lhs, rhs, _) | SCompoundAssign(_, lhs, rhs, _) => {
+        if af_expr_mentions_ident_any(lhs, name) { return false }
+        if !af_buf_expr_ok(rhs, name, kind, wrote, read) { return false }
+      }
+      SExpr(e, _) => if !af_buf_expr_ok(e, name, kind, wrote, read) { return false }
+      SReturn(Some(x), _) => if !af_buf_expr_ok(x, name, kind, wrote, read) { return false }
+      SGuard(c, els, _) | SWhile(c, els, _) =>
+      if !af_buf_expr_ok(c, name, kind, wrote, read) || !af_buf_stmts_ok(els, name, kind, wrote, read) {
+        return false
+      }
+      SFor(init, c, step, body, _) =>
+      if !af_buf_stmts_ok([init], name, kind, wrote, read) ||
+      !af_buf_expr_ok(c, name, kind, wrote, read) ||
+      !af_buf_stmts_ok(body, name, kind, wrote, read) ||
+      !af_buf_stmts_ok([step], name, kind, wrote, read) {
+        return false
+      }
+      SForRange(v, a, b, _, body, _) => {
+        if v == name { return false }
+        if !af_buf_expr_ok(a, name, kind, wrote, read) ||
+        !af_buf_expr_ok(b, name, kind, wrote, read) ||
+        !af_buf_stmts_ok(body, name, kind, wrote, read) {
+          return false
+        }
+      }
+      SForIn(n1, n2, it, body, _) => {
+        if n1 == name || n2 == name { return false }
+        if !af_buf_expr_ok(it, name, kind, wrote, read) || !af_buf_stmts_ok(body, name, kind, wrote, read) {
+          return false
+        }
+      }
+      SBenchLoop(body, _) => if !af_buf_stmts_ok(body, name, kind, wrote, read) { return false }
+      SDebugAssert(a, b, _) =>
+      if !af_buf_expr_ok(a, name, kind, wrote, read) || !af_buf_expr_ok(b, name, kind, wrote, read) {
+        return false
+      }
+      _ => ()
+    }
+  }
+  true
+}
+
+///|
+fn af_check_loop_transient_buffers(ctx : AfCtx, body : Array[Stmt], lp : AfLoop) -> Unit {
+  if lp.fixed {
+    return
+  }
+  let depth = ctx.loops.length()
+  let mut i = 0
+  while i < body.length() {
+    match body[i] {
+      SLet(name, _, _, init, sp) if name != "" && name != "_" => {
+        if af_repeat_depth(body, i, depth) >= depth {
+          match af_empty_buf_kind(ctx, init) {
+            Some((kind, reset_m)) => {
+              let wrote : Array[Bool] = [false]
+              let read : Array[Bool] = [false]
+              let mut ok = true
+              let mut j = i + 1
+              while j < body.length() {
+                if !af_buf_stmts_ok([body[j]], name, kind, wrote, read) {
+                  ok = false
+                  break
+                }
+                j = j + 1
+              }
+              if ok && wrote[0] && read[0] {
+                let key = "lbuf:" + lp.sp.file + ":" + lp.sp.line.to_string() + ":" + lp.sp.col.to_string() + ":" + name
+                if !ctx.reported.contains(key) {
+                  ctx.reported.set(key, true)
+                  ctx.out.push(
+                    diag_new(
+                      sp,
+                      "L_LOOP_TRANSIENT_BUFFER",
+                      "`" + name + "` allocates a fresh `" + kind + "` on every iteration of the loop at line " + lp.sp.line.to_string() + " and never escapes it",
+                      "one reusable `" + kind + "` hoisted before the loop",
+                      "per-iteration `" + kind + "` allocation",
+                      "hoist `let " + name + " = ...` before the loop and call `" + name + "." + reset_m + "()` at the start of each iteration",
+                    ),
+                  )
+                }
+              }
+            }
+            None => ()
+          }
+        }
+      }
+      _ => ()
+    }
+    i = i + 1
+  }
+}
+
+///|
+fn af_is_discard_subpat(p : Pattern) -> Bool {
+  match p {
+    PWild(_) => true
+    PIdent(n, _) => n.length() > 0 && n.code_unit_at(0) == 95
+    _ => false
+  }
+}
+
+///|
+fn af_is_discard_result_pat(p : Pattern) -> Bool {
+  match p {
+    PWild(_) => true
+    PIdent(n, _) => n.length() > 0 && n.code_unit_at(0) == 95
+    PVariant(_, vname, ps, _, _) if vname == "Ok" || vname == "Err" => {
+      for q in ps {
+        if !af_is_discard_subpat(q) { return false }
+      }
+      true
+    }
+    _ => false
+  }
+}
+
+///|
+fn af_is_empty_unit_expr(e : Expr) -> Bool {
+  match e {
+    EUnit(_) => true
+    EBlock(ss, _) => ss.length() == 0
+    _ => false
+  }
+}
+
+///|
+fn af_check_silent_try_discard(ctx : AfCtx, scrut : Expr, arms : Array[MatchArm], sp : Span) -> Unit {
+  if arms.length() < 2 {
+    return
+  }
+  match tc_expr_ty_get(ctx.tc, expr_span(scrut)) {
+    Some(TResult(_, _)) => ()
+    _ => return
+  }
+  for arm in arms {
+    if arm.guard_expr is Some(_) || !af_is_discard_result_pat(arm.pat) || !af_is_empty_unit_expr(arm.body) {
+      return
+    }
+  }
+  let key = "stry:" + sp.file + ":" + sp.line.to_string() + ":" + sp.col.to_string()
+  if ctx.reported.contains(key) {
+    return
+  }
+  ctx.reported.set(key, true)
+  ctx.out.push(
+    diag_new(
+      sp,
+      "L_SILENT_TRY_DISCARD",
+      "this `match` on a `Result` has only empty discarding arms, silently swallowing errors and bypassing `L_IGNORED_MUST_CHECK`",
+      "handled `Err` branch or explicit `let _ = ...`",
+      "empty `Result` match (`Ok(_) => (); Err(_) => ()`)",
+      "handle `Err(e)` explicitly, or replace the empty `match` with `let _ = <expr>` if discarding is intentional",
+    ),
+  )
+}
+
+///|
 fn af_declare(ctx : AfCtx, st : AfState, name : String) -> Unit {
   if ctx.scopes.length() > 0 {
     ctx.scopes[ctx.scopes.length() - 1].set(name, ctx.loops.length())
@@ -872,7 +1414,10 @@ fn af_walk_dropped(ctx : AfCtx, st : AfState, e : Expr) -> Unit {
       st.edges = m.edges
       st.live = m.live
     }
-    EMatch(scrut, arms, _) => af_walk_match(ctx, st, scrut, arms, true)
+    EMatch(scrut, arms, sp) => {
+      af_check_silent_try_discard(ctx, scrut, arms, sp)
+      af_walk_match(ctx, st, scrut, arms, true)
+    }
     EBlock(stmts, _) => af_walk_block(ctx, st, stmts, false)
     _ => {
       if lint_is_dead_value(ctx.tc, ctx.scopes, e) {
@@ -976,7 +1521,10 @@ fn af_walk_expr(ctx : AfCtx, st : AfState, e : Expr) -> Unit {
       st.edges = m.edges
       st.live = m.live
     }
-    EMatch(scrut, arms, _) => af_walk_match(ctx, st, scrut, arms, false)
+    EMatch(scrut, arms, sp) => {
+      af_check_silent_try_discard(ctx, scrut, arms, sp)
+      af_walk_match(ctx, st, scrut, arms, false)
+    }
     EBlock(stmts, _) => af_walk_block(ctx, st, stmts, true)
     EIs(x, pat, _) => {
       af_walk_expr(ctx, st, x)
@@ -1020,6 +1568,7 @@ fn af_walk_loop(ctx : AfCtx, st : AfState, body : Array[Stmt], step : Option[Stm
   ctx.loops.push(lp)
   let b = AfState::{ edges: [], live: true }
   ctx.scopes.push(Map([]))
+  af_check_loop_transient_buffers(ctx, body, lp)
   af_walk_block_ex(ctx, b, body, false, true)
   match step {
     Some(s) => af_walk_stmt_at(ctx, b, [s], 0)
@@ -1040,7 +1589,9 @@ fn af_walk_loop(ctx : AfCtx, st : AfState, body : Array[Stmt], step : Option[Stm
 ///|
 fn af_walk_stmt_at(ctx : AfCtx, st : AfState, stmts : Array[Stmt], i : Int) -> Unit {
   let s = stmts[i]
-  af_check_concat(ctx, s, af_repeat_depth(stmts, i, ctx.loops.length()))
+  let rep_limit = af_repeat_depth(stmts, i, ctx.loops.length())
+  af_check_concat(ctx, s, rep_limit)
+  af_check_remove_front_stmt(ctx, s, rep_limit)
   match s {
     SLet(name, _, _, init, _) => {
       af_walk_expr(ctx, st, init)
