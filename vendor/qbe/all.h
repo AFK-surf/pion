@@ -999,6 +999,273 @@ void macho_emitfin(FILE *);
 void pe_addrsig_sym(char *);
 void pe_emitfin(FILE *);
 
+/* Shared direct object-writer definitions (PE/COFF & ELF64) */
+#define IMAGE_FILE_MACHINE_AMD64         0x8664u
+#define IMAGE_FILE_MACHINE_ARM64         0xaa64u
+#define COFF_MAX_STD_SECTIONS            65279u
+
+#define IMAGE_SCN_CNT_CODE               0x00000020u
+#define IMAGE_SCN_CNT_INITIALIZED_DATA   0x00000040u
+#define IMAGE_SCN_CNT_UNINITIALIZED_DATA 0x00000080u
+#define IMAGE_SCN_LNK_REMOVE             0x00000800u
+#define IMAGE_SCN_LNK_COMDAT             0x00001000u
+#define IMAGE_SCN_LNK_NRELOC_OVFL        0x01000000u
+#define IMAGE_SCN_MEM_EXECUTE            0x20000000u
+#define IMAGE_SCN_MEM_READ               0x40000000u
+#define IMAGE_SCN_MEM_WRITE              0x80000000u
+
+#define IMAGE_SYM_CLASS_EXTERNAL         2u
+#define IMAGE_SYM_CLASS_STATIC           3u
+#define IMAGE_SYM_DTYPE_FUNCTION         0x20u
+
+#define IMAGE_COMDAT_SELECT_NODUPLICATES 1u
+#define IMAGE_COMDAT_SELECT_ANY          2u
+#define IMAGE_COMDAT_SELECT_ASSOCIATIVE  5u
+
+#define EI_NIDENT        16
+#define ELFCLASS64       2
+#define ELFDATA2LSB      1
+#define EV_CURRENT       1
+#define ELFOSABI_NONE    0
+#define ET_REL           1
+#define EM_X86_64        62
+#define EM_AARCH64       183
+
+#define SHT_NULL         0u
+#define SHT_PROGBITS     1u
+#define SHT_SYMTAB       2u
+#define SHT_STRTAB       3u
+#define SHT_RELA         4u
+#define SHT_NOBITS       8u
+#define SHT_SYMTAB_SHNDX 18u
+#define SHT_LLVM_ADDRSIG 0x6fff4c03u
+
+#define SHF_WRITE        0x1ULL
+#define SHF_ALLOC        0x2ULL
+#define SHF_EXECINSTR    0x4ULL
+#define SHF_INFO_LINK    0x40ULL
+#define SHF_TLS          0x400ULL
+#define SHF_EXCLUDE      0x80000000ULL
+
+#define SHN_UNDEF        0u
+#define SHN_LORESERVE    0xff00u
+#define SHN_ABS          0xfff1u
+#define SHN_COMMON       0xfff2u
+#define SHN_XINDEX       0xffffu
+
+#define STB_LOCAL        0u
+#define STB_GLOBAL       1u
+#define STB_WEAK         2u
+
+#define STT_NOTYPE       0u
+#define STT_OBJECT       1u
+#define STT_FUNC         2u
+#define STT_SECTION      3u
+#define STT_FILE         4u
+#define STT_TLS          6u
+
+#define STV_HIDDEN       2u
+
+#define ELF64_ST_INFO(b, t) ((uint8_t)(((b) << 4) | ((t) & 0xfu)))
+#define ELF64_R_INFO(s, t)  ((((uint64_t)(s)) << 32) | ((uint64_t)(t) & 0xffffffffULL))
+
+typedef struct {
+	uint8_t  e_ident[EI_NIDENT];
+	uint16_t e_type;
+	uint16_t e_machine;
+	uint32_t e_version;
+	uint64_t e_entry;
+	uint64_t e_phoff;
+	uint64_t e_shoff;
+	uint32_t e_flags;
+	uint16_t e_ehsize;
+	uint16_t e_phentsize;
+	uint16_t e_phnum;
+	uint16_t e_shentsize;
+	uint16_t e_shnum;
+	uint16_t e_shstrndx;
+} Elf64_Ehdr;
+
+typedef struct {
+	uint32_t sh_name;
+	uint32_t sh_type;
+	uint64_t sh_flags;
+	uint64_t sh_addr;
+	uint64_t sh_offset;
+	uint64_t sh_size;
+	uint32_t sh_link;
+	uint32_t sh_info;
+	uint64_t sh_addralign;
+	uint64_t sh_entsize;
+} Elf64_Shdr;
+
+typedef struct {
+	uint32_t st_name;
+	uint8_t  st_info;
+	uint8_t  st_other;
+	uint16_t st_shndx;
+	uint64_t st_value;
+	uint64_t st_size;
+} Elf64_Sym;
+
+typedef struct {
+	uint64_t r_offset;
+	uint64_t r_info;
+	int64_t  r_addend;
+} Elf64_Rela;
+
+MAKESURE(elf64_ehdr_size, sizeof(Elf64_Ehdr) == 64);
+MAKESURE(elf64_shdr_size, sizeof(Elf64_Shdr) == 64);
+MAKESURE(elf64_sym_size,  sizeof(Elf64_Sym)  == 24);
+MAKESURE(elf64_rela_size, sizeof(Elf64_Rela) == 24);
+
+typedef struct {
+	uint8_t *data;
+	size_t len;
+	size_t cap;
+} ObjBuf;
+
+typedef struct {
+	uint64_t offset;
+	uint32_t sym_idx;
+	uint32_t type;
+	int64_t  addend;
+	uint8_t  pcrel;
+	uint8_t  length;
+	uint8_t  is_extern;      /* COFF: 0 = section symbol; Mach-O: 1 = extern */
+	uint8_t  is_direct_call; /* COFF: direct call reloc excluded from .llvm_addrsig */
+} ObjReloc;
+
+typedef struct {
+	uint32_t offset;
+	uint8_t  is_data; /* 0 = "$x", 1 = "$d" */
+} ObjMapSym;
+
+typedef struct {
+	const char *name;
+	const ObjBuf *buf;
+	uint64_t size;
+	uint32_t sh_type;
+	uint64_t flags;
+	uint64_t align;
+	int      is_nobits;
+	int      has_sym;
+	int      private_literal;
+	const ObjReloc *relocs;
+	size_t   nrelocs;
+	const ObjMapSym *maps;
+	size_t   nmaps;
+	uint8_t  comdat_sel;
+	int      comdat_sym;
+	int      assoc_sec;
+} ObjSec;
+
+typedef struct {
+	const char *name;
+	uint64_t value; /* offset, ELF common align, or COFF common size */
+	uint64_t size;  /* ELF st_size */
+	int      sec_idx;
+	uint8_t  defined;
+	uint8_t  is_export;
+	uint8_t  is_weak;
+	uint8_t  is_common;
+	uint8_t  st_type;
+	uint8_t  keep_name;
+} ObjSym;
+
+void obj_buf_reserve_slow(ObjBuf *, size_t);
+void obj_buf_put(ObjBuf *, const void *, size_t);
+void obj_buf_put_zeros(ObjBuf *, size_t);
+uint32_t obj_log2_align(uint64_t, uint32_t);
+uint32_t obj_fnv1a(const char *);
+uint32_t obj_strtab_add(ObjBuf *, const char *);
+void obj_uleb128(ObjBuf *, uint32_t);
+int obj_is_literal_label(const char *);
+void obj_emit_ascii_str(ObjBuf *, const char *);
+void obj_coff_encode_name8(const char *, uint8_t[8], ObjBuf *, int);
+void obj_coff_emit_sym(ObjBuf *, int, const uint8_t[8], uint32_t, int32_t, uint16_t, uint8_t, uint8_t);
+void obj_coff_emit_aux_sec(ObjBuf *, int, uint32_t, uint16_t, uint32_t, uint32_t, uint8_t);
+void obj_elf_finish(FILE *, uint16_t, int, int, uint32_t, uint32_t, const ObjSec *, size_t, const ObjSym *, size_t);
+void obj_coff_finish(FILE *, uint16_t, uint32_t, int, const ObjSec *, size_t, const ObjSym *, size_t);
+
+static inline void
+obj_buf_reserve(ObjBuf *b, size_t extra)
+{
+	if (extra > b->cap - b->len)
+		obj_buf_reserve_slow(b, extra);
+}
+
+static inline void
+obj_buf_put_u8(ObjBuf *b, uint8_t v)
+{
+	obj_buf_reserve(b, 1);
+	b->data[b->len++] = v;
+}
+
+static inline void
+obj_buf_put_u16(ObjBuf *b, uint16_t v)
+{
+	uint8_t *p;
+	obj_buf_reserve(b, 2);
+	p = b->data + b->len;
+	p[0] = (uint8_t)(v & 0xffu);
+	p[1] = (uint8_t)((v >> 8) & 0xffu);
+	b->len += 2;
+}
+
+static inline void
+obj_buf_put_u32(ObjBuf *b, uint32_t v)
+{
+	uint8_t *p;
+	obj_buf_reserve(b, 4);
+	p = b->data + b->len;
+	p[0] = (uint8_t)(v & 0xffu);
+	p[1] = (uint8_t)((v >> 8) & 0xffu);
+	p[2] = (uint8_t)((v >> 16) & 0xffu);
+	p[3] = (uint8_t)((v >> 24) & 0xffu);
+	b->len += 4;
+}
+
+static inline void
+obj_buf_put_u64(ObjBuf *b, uint64_t v)
+{
+	uint8_t *p;
+	obj_buf_reserve(b, 8);
+	p = b->data + b->len;
+	p[0] = (uint8_t)(v & 0xffu);
+	p[1] = (uint8_t)((v >> 8) & 0xffu);
+	p[2] = (uint8_t)((v >> 16) & 0xffu);
+	p[3] = (uint8_t)((v >> 24) & 0xffu);
+	p[4] = (uint8_t)((v >> 32) & 0xffu);
+	p[5] = (uint8_t)((v >> 40) & 0xffu);
+	p[6] = (uint8_t)((v >> 48) & 0xffu);
+	p[7] = (uint8_t)((v >> 56) & 0xffu);
+	b->len += 8;
+}
+
+static inline void
+obj_patch_u32(uint8_t *p, uint32_t v)
+{
+	p[0] = (uint8_t)(v & 0xffu);
+	p[1] = (uint8_t)((v >> 8) & 0xffu);
+	p[2] = (uint8_t)((v >> 16) & 0xffu);
+	p[3] = (uint8_t)((v >> 24) & 0xffu);
+}
+
+static inline uint64_t
+obj_align_up(uint64_t v, uint64_t a)
+{
+	if (a <= 1)
+		return v;
+	return (v + a - 1) & ~(a - 1);
+}
+
+static inline int
+obj_sym_is_global(const ObjSym *e)
+{
+	return e->is_export || e->is_weak;
+}
+
 /* arm64/isel.c */
 void arm64_hoist_consts(Fn *);
 
