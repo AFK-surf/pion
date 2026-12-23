@@ -398,7 +398,7 @@ fi
 
 F4_BIG="$TMP_DIR/fork_j4_big"
 mkdir -p "$F4_BIG" "$TMP_DIR/out_fork4_big"
-python3 - "$F4_BIG" <<'PY'
+python3 -S - "$F4_BIG" <<'PY'
 import os, sys
 d = sys.argv[1]
 pad = "// " + ("x" * 76) + "\n"
@@ -462,7 +462,7 @@ n_fsum9=$(ls "$CAS9"/usig/*.fsum 2>/dev/null | wc -l | tr -d ' ')
 fsum9=$(ls "$CAS9"/usig/*.fsum)
 fk9="fsum:$(basename "$fsum9" .fsum)"
 idx9=$(awk -F '\t' -v k="$fk9" '$1 == k { print $2 }' "$CAS9/index.tsv" | tail -n 1)
-want9=$(python3 -c 'import os,sys; print(os.path.getsize(sys.argv[1]))' "$fsum9")
+want9=$(python3 -S -c 'import os,sys; print(os.path.getsize(sys.argv[1]))' "$fsum9")
 [ -n "$idx9" ] && [ "$idx9" -eq "$want9" ] || fail "cold fsum index.tsv size ($idx9) != disk ($want9)"
 env PION_CACHE_DIR="$CAS9" PION_CAS_TRACE=1 PION_SIG_VERIFY_DEMAND=1 "$PIONC" build -o "$TMP_DIR/out9b/app.bin" \
   "$F9/consts.pion" "$F9/main.pion" 2>"$TMP_DIR/err9b" || { cat "$TMP_DIR/err9b" >&2; fail "cold fsum warm #1 failed"; }
@@ -704,7 +704,7 @@ PION
     comm -13 "$TMP_DIR/ssa11_d1.list" "$TMP_DIR/ssa11_after_off.list" > "$TMP_DIR/ssa11_off.list"
     [ -s "$TMP_DIR/ssa11_off.list" ] || fail "tl dual pir_borrow wrote no new ssa/*.ssa"
 
-    python3 - "$TMP_DIR/ssa11_d1.list" "$TMP_DIR/ssa11_off.list" <<'PY'
+    python3 -S - "$TMP_DIR/ssa11_d1.list" "$TMP_DIR/ssa11_off.list" <<'PY'
 import re, sys
 FN_RE = re.compile(r"(?m)^(?:export\s+)?function\b[^\n]*\$pion_fn_caller\([^\n]*\)\s*\{\n(.*?)\n\}(?:\n|$)", re.S)
 def caller_rc(list_path):
@@ -803,7 +803,7 @@ echo "=== fsum/hstat/osha [12/14]: type-checked input sets for C exports and thr
 # Compare every diagnostic's file, line, column, code and message as JSON.
 # Keep duplicates and unescape quotes in messages before comparing.
 compare_diags() {
-  python3 - "$@" <<'PY'
+  python3 -S - "$@" <<'PY'
 import json, sys
 
 def rows(path):

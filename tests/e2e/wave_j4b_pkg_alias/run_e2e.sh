@@ -1099,7 +1099,7 @@ pub fn both(x : Int) -> Int {
 EOF
 LEAN_COEXIST_OUT="$TMP_DIR/lean_coexist_out"
 COEXIST_JSON="$("$PIONC" extract-lean --json --out "$LEAN_COEXIST_OUT" "$TMP_DIR/lean_dup/app")"
-JSON_MOD_CNT="$(printf '%s' "$COEXIST_JSON" | python3 -c 'import json,sys; d=json.load(sys.stdin); mods=[p["lean_mod"] for p in d["packages"] if p["name"].startswith("json__")]; print(len(set(mods)))')"
+JSON_MOD_CNT="$(printf '%s' "$COEXIST_JSON" | python3 -S -c 'import json,sys; d=json.load(sys.stdin); mods=[p["lean_mod"] for p in d["packages"] if p["name"].startswith("json__")]; print(len(set(mods)))')"
 if [ "$JSON_MOD_CNT" != "2" ]; then
   echo "FAIL: extract-lean with two same-name deps expected 2 distinct json__ modules, got $JSON_MOD_CNT json=$COEXIST_JSON" >&2
   exit 1
@@ -1150,13 +1150,13 @@ pub fn sum(x : Int) -> Int {
 EOF
 LEAN_COL_OUT="$TMP_DIR/lean_col_out"
 COL_JSON="$("$PIONC" extract-lean --json --out "$LEAN_COL_OUT" "$TMP_DIR/lean_mod_col/app")"
-COL_CHECK="$(printf '%s' "$COL_JSON" | python3 -c 'import json,sys,os; d=json.load(sys.stdin); out=d["out"]; deps=[p for p in d["packages"] if p["name"]!="app"]; mods=[p["lean_mod"] for p in deps]; app_funs=open(os.path.join(out,"App","Funs.lean")).read(); ok=(len(deps)==2 and len(set(mods))==2 and all(os.path.isfile(os.path.join(out,m,"Funs.lean")) for m in mods) and all(("import " + m + ".Funs") in app_funs for m in mods)); print("OK" if ok else "BAD")')"
+COL_CHECK="$(printf '%s' "$COL_JSON" | python3 -S -c 'import json,sys,os; d=json.load(sys.stdin); out=d["out"]; deps=[p for p in d["packages"] if p["name"]!="app"]; mods=[p["lean_mod"] for p in deps]; app_funs=open(os.path.join(out,"App","Funs.lean")).read(); ok=(len(deps)==2 and len(set(mods))==2 and all(os.path.isfile(os.path.join(out,m,"Funs.lean")) for m in mods) and all(("import " + m + ".Funs") in app_funs for m in mods)); print("OK" if ok else "BAD")')"
 if [ "$COL_CHECK" != "OK" ]; then
   echo "FAIL: extract-lean my_pkg vs my__pkg collided! json=$COL_JSON" >&2
   exit 1
 fi
 # 3-package collision: my_pkg + my__pkg + a third package whose declared_name matches my_pkg's canon_id hash!
-MY_PKG_HASH="$(printf '%s' "$COL_JSON" | python3 -c 'import json,sys; d=json.load(sys.stdin); p=[p["name"] for p in d["packages"] if p["name"].startswith("my_pkg__")][0]; print(p.split("__",1)[1])')"
+MY_PKG_HASH="$(printf '%s' "$COL_JSON" | python3 -S -c 'import json,sys; d=json.load(sys.stdin); p=[p["name"] for p in d["packages"] if p["name"].startswith("my_pkg__")][0]; print(p.split("__",1)[1])')"
 mkdir -p "$TMP_DIR/lean_mod_col3/p1/src" "$TMP_DIR/lean_mod_col3/p2/src" "$TMP_DIR/lean_mod_col3/p3/src" "$TMP_DIR/lean_mod_col3/app/src"
 cp "$TMP_DIR/lean_mod_col/p1/pion.toml" "$TMP_DIR/lean_mod_col3/p1/pion.toml"
 cp "$TMP_DIR/lean_mod_col/p1/src/lib.pion" "$TMP_DIR/lean_mod_col3/p1/src/lib.pion"
@@ -1197,7 +1197,7 @@ pub fn sum3(x : Int) -> Int {
 EOF
 LEAN_COL3_OUT="$TMP_DIR/lean_col3_out"
 COL3_JSON="$("$PIONC" extract-lean --json --out "$LEAN_COL3_OUT" "$TMP_DIR/lean_mod_col3/app")"
-COL3_CHECK="$(printf '%s' "$COL3_JSON" | python3 -c 'import json,sys,os; d=json.load(sys.stdin); out=d["out"]; deps=[p for p in d["packages"] if p["name"]!="app"]; mods=[p["lean_mod"] for p in deps]; app_funs=open(os.path.join(out,"App","Funs.lean")).read(); ok=(len(deps)==3 and len(set(mods))==3 and all(os.path.isfile(os.path.join(out,m,"Funs.lean")) for m in mods) and all(("import " + m + ".Funs") in app_funs for m in mods)); print("OK" if ok else "BAD")')"
+COL3_CHECK="$(printf '%s' "$COL3_JSON" | python3 -S -c 'import json,sys,os; d=json.load(sys.stdin); out=d["out"]; deps=[p for p in d["packages"] if p["name"]!="app"]; mods=[p["lean_mod"] for p in deps]; app_funs=open(os.path.join(out,"App","Funs.lean")).read(); ok=(len(deps)==3 and len(set(mods))==3 and all(os.path.isfile(os.path.join(out,m,"Funs.lean")) for m in mods) and all(("import " + m + ".Funs") in app_funs for m in mods)); print("OK" if ok else "BAD")')"
 if [ "$COL3_CHECK" != "OK" ]; then
   echo "FAIL: extract-lean 3-way collision (my_pkg, my__pkg, my__pkg__$MY_PKG_HASH) collided! json=$COL3_JSON" >&2
   exit 1
@@ -1248,7 +1248,7 @@ pub fn sum_case(x : Int) -> Int {
 EOF
 LEAN_CASE_OUT="$TMP_DIR/lean_case_out"
 CASE_JSON="$("$PIONC" extract-lean --json --out "$LEAN_CASE_OUT" "$TMP_DIR/lean_case_col/app")"
-CASE_CHECK="$(printf '%s' "$CASE_JSON" | python3 -c 'import json,sys,os; d=json.load(sys.stdin); out=d["out"]; deps=[p for p in d["packages"] if p["name"]!="app"]; mods=[p["lean_mod"] for p in deps]; lmods=[m.lower() for m in mods]; app_funs=open(os.path.join(out,"App","Funs.lean")).read(); bodies=[open(os.path.join(out,m,"Funs.lean")).read() for m in mods]; ok=(len(deps)==2 and len(set(lmods))==2 and any("f1" in b for b in bodies) and any("f2" in b for b in bodies) and all(("import " + m + ".Funs") in app_funs for m in mods)); print("OK" if ok else f"BAD mods={mods}")')"
+CASE_CHECK="$(printf '%s' "$CASE_JSON" | python3 -S -c 'import json,sys,os; d=json.load(sys.stdin); out=d["out"]; deps=[p for p in d["packages"] if p["name"]!="app"]; mods=[p["lean_mod"] for p in deps]; lmods=[m.lower() for m in mods]; app_funs=open(os.path.join(out,"App","Funs.lean")).read(); bodies=[open(os.path.join(out,m,"Funs.lean")).read() for m in mods]; ok=(len(deps)==2 and len(set(lmods))==2 and any("f1" in b for b in bodies) and any("f2" in b for b in bodies) and all(("import " + m + ".Funs") in app_funs for m in mods)); print("OK" if ok else f"BAD mods={mods}")')"
 if [ "$CASE_CHECK" != "OK" ]; then
   echo "FAIL: extract-lean case-insensitive collision (my_pkg vs mypkg) failed! check=$CASE_CHECK json=$CASE_JSON" >&2
   exit 1
@@ -1340,7 +1340,7 @@ if [ "$SYM_CROSS_RC" -eq 0 ] || ! printf '%s' "$SYM_CROSS_OUT" | grep -q "E_TYPE
   exit 1
 fi
 SYM_FETCH_JSON="$(PION_CACHE_DIR="$SYM_CACHE_LINK" "$PIONC" fetch --json "$TMP_DIR/sym_git_cross")"
-NON_GIT_EXT="$(printf '%s' "$SYM_FETCH_JSON" | python3 -c 'import json,sys; d=json.load(sys.stdin); bad=[p for p in d["packages"] if p["name"] in ("api","model") and p["source"] != "git"]; print(len(bad))')"
+NON_GIT_EXT="$(printf '%s' "$SYM_FETCH_JSON" | python3 -S -c 'import json,sys; d=json.load(sys.stdin); bad=[p for p in d["packages"] if p["name"] in ("api","model") and p["source"] != "git"]; print(len(bad))')"
 if [ "$NON_GIT_EXT" != "0" ]; then
   echo "FAIL: symlinked PION_CACHE_DIR misclassified git pkgs as path! fetch=$SYM_FETCH_JSON" >&2
   exit 1
@@ -1697,7 +1697,7 @@ test "symlinked root runs tests" {
 EOF
 ln -s "$TMP_DIR/sym_test_real" "$TMP_DIR/sym_test_link"
 SYM_TEST_JSON="$("$PIONC" test --json "$TMP_DIR/sym_test_link")"
-SYM_TEST_OK="$(printf '%s' "$SYM_TEST_JSON" | python3 -c 'import json,sys; d=json.load(sys.stdin); print("OK" if d["ok"] and d["passed"]>=1 and d["deps_skipped"]==0 else "BAD")')"
+SYM_TEST_OK="$(printf '%s' "$SYM_TEST_JSON" | python3 -S -c 'import json,sys; d=json.load(sys.stdin); print("OK" if d["ok"] and d["passed"]>=1 and d["deps_skipped"]==0 else "BAD")')"
 if [ "$SYM_TEST_OK" != "OK" ]; then
   echo "FAIL: pionc test via directory symlink skipped root package! json=$SYM_TEST_JSON" >&2
   exit 1
@@ -1794,7 +1794,7 @@ set +e
 SYM_DIAG_JSON="$("$PIONC" check --json "$TMP_DIR/sym_diag_link" 2>&1)"
 SYM_DIAG_RC=$?
 set -e
-SYM_DIAG_OK="$(printf '%s' "$SYM_DIAG_JSON" | python3 -c 'import json,sys; p=sys.argv[1]; d=json.load(sys.stdin); fs={x["file"] for x in d["diagnostics"]}; efs={e["file"] for x in d["diagnostics"] for e in x.get("edits",[]) if e.get("file")}; want={p+"/pkg_a/src/lib.pion", p+"/pkg_b/src/lib.pion"}; ok=(fs==want and all(f.startswith(p+"/") for f in efs)); print("OK" if ok else f"BAD fs={fs} efs={efs}")' "$TMP_DIR/sym_diag_link")"
+SYM_DIAG_OK="$(printf '%s' "$SYM_DIAG_JSON" | python3 -S -c 'import json,sys; p=sys.argv[1]; d=json.load(sys.stdin); fs={x["file"] for x in d["diagnostics"]}; efs={e["file"] for x in d["diagnostics"] for e in x.get("edits",[]) if e.get("file")}; want={p+"/pkg_a/src/lib.pion", p+"/pkg_b/src/lib.pion"}; ok=(fs==want and all(f.startswith(p+"/") for f in efs)); print("OK" if ok else f"BAD fs={fs} efs={efs}")' "$TMP_DIR/sym_diag_link")"
 if [ "$SYM_DIAG_RC" -eq 0 ] || [ "$SYM_DIAG_OK" != "OK" ]; then
   echo "FAIL: symlinked workspace check lost caller path prefix! rc=$SYM_DIAG_RC check=$SYM_DIAG_OK json=$SYM_DIAG_JSON" >&2
   exit 1
@@ -2118,7 +2118,7 @@ fi
 rm -f "$LEG_RO"
 chmod 0644 "$LEG_FILE"
 "$PIONC" fetch --locked --offline "$TMP_DIR/ws_out_sym" >/dev/null
-if [ ! -f "$LEG_RO" ] || ! python3 -c 'import os, stat, sys; sys.exit(0 if (stat.S_IMODE(os.stat(sys.argv[1]).st_mode) & 0o222) == 0 else 1)' "$LEG_FILE"; then
+if [ ! -f "$LEG_RO" ] || ! python3 -S -c 'import os, stat, sys; sys.exit(0 if (stat.S_IMODE(os.stat(sys.argv[1]).st_mode) & 0o222) == 0 else 1)' "$LEG_FILE"; then
   echo "FAIL: legacy writable checkout was not re-sealed under fetch --locked --offline!" >&2
   ls -la "$LEG_CO" "$LEG_FILE" >&2 || true
   exit 1
@@ -2138,7 +2138,7 @@ for SYM_NS in checkouts sparse; do
   SYM_CO_RC=$?
   set -e
   if [ "$SYM_CO_RC" -eq 0 ] || [ ! -f "$SYM_TARGET/.git/HEAD" ] || [ -e "$SYM_CAS/git/$SYM_NS/$REV_V1.ro" ] || \
-     ! python3 -c 'import os, stat, sys; sys.exit(0 if (stat.S_IMODE(os.stat(sys.argv[1]).st_mode) & 0o200) != 0 else 1)' "$SYM_TARGET/sentinel.txt"; then
+     ! python3 -S -c 'import os, stat, sys; sys.exit(0 if (stat.S_IMODE(os.stat(sys.argv[1]).st_mode) & 0o200) != 0 else 1)' "$SYM_TARGET/sentinel.txt"; then
     echo "FAIL: symlinked $SYM_NS checkout was not rejected fail-closed or modified symlink target! rc=$SYM_CO_RC out=$SYM_CO_OUT" >&2
     exit 1
   fi
@@ -3495,7 +3495,7 @@ import "mb"
 pub fn c() -> Int { ma::a() + mb::b() }'
 printf '[workspace]\nmembers = ["ma", "mb", "mc"]\n' > "$DWS/two/pion.toml"
 dws_warns() { # label output
-  printf '%s' "$2" | python3 -c '
+  printf '%s' "$2" | python3 -S -c '
 import json, re, sys
 label = sys.argv[1]
 doc = json.loads(sys.stdin.read())
@@ -3549,7 +3549,7 @@ j2 = { package = "json", path = "../v2/json" }' 'import "json"
 import "j2"
 pub fn main() -> Int { json::ver() + j2::ver() - 3 }'
   PIPE_OUT="$("$PIONC" check --json "$DWS/pipe/app")"
-  printf '%s' "$PIPE_OUT" | python3 -c '
+  printf '%s' "$PIPE_OUT" | python3 -S -c '
 import json, re, sys
 ws = json.loads(sys.stdin.read()).get("warnings") or []
 ok = len(ws) == 1 and ws[0]["sources"] == ["path ../v2/json", "path ../v|1/json"]
@@ -3602,7 +3602,7 @@ import "glass"
 pub fn a() -> Int { view::v() + glass::g() }'
 printf '[workspace]\nmembers = ["app"]\n' > "$V/pion.toml"
 via_assert() {
-  printf '%s' "$1" | python3 -c '
+  printf '%s' "$1" | python3 -S -c '
 import json, sys
 doc = json.load(sys.stdin)
 w, = doc["warnings"]
@@ -3643,7 +3643,7 @@ for copy in c d e; do
   echo "v$copy = { package = \"view\", path = \"../$copy/view\" }" >> "$V/app/pion.toml"
 done
 "$PIONC" check --json --package app "$V" > "$V/five.json"
-python3 - "$V/five.json" <<'PYV'
+python3 -S - "$V/five.json" <<'PYV'
 import json, sys
 w, = json.load(open(sys.argv[1]))["warnings"]
 if (w["sources"] != ["path %s/view" % c for c in "abcde"]
@@ -3705,7 +3705,7 @@ EOF
 printf 'import "lib_a"\nimport "json"\nimport "zeta"\n\npub fn main() -> Int {\n  lib_a::a() + json::ver() + zeta::z() - 32\n}\n' > "$DUPW/app/src/main.pion"
 # Every check / lint JSON document must carry exactly these two warnings.
 dupw_assert() {
-  printf '%s' "$1" | python3 -c '
+  printf '%s' "$1" | python3 -S -c '
 import json, sys
 rev, label, root = sys.argv[1], sys.argv[2], sys.argv[3]
 doc = json.loads(sys.stdin.read())

@@ -323,8 +323,8 @@ PION
   gen "$_ws_last" "$_ws_early" "$DOLLAR_LOCAL_SYM" "caller" > "$WS_DIR/big_a/src/lib.pion"
 }
 
-# gen.pion: 2400 functions (half private, with their own string data) so the
-# unit's SSA is well past the 4 MiB chunk threshold.
+# gen.pion: 2250 functions (half private, with their own string data) so the
+# unit's SSA is past the 4 MiB chunk threshold (4.63-4.65 MiB across targets).
 gen() {
   python3 -S - "$1" "${2:-0}" "${3:-}" "${4:-}" <<'PY'
 import sys
@@ -332,7 +332,7 @@ last = int(sys.argv[1])
 early = int(sys.argv[2])
 pkg_tag = sys.argv[3]
 dollar_mode = sys.argv[4]
-n = 2400
+n = 2250
 out = []
 if dollar_mode == "caller":
     # `dollar_sym` is an actual local `data $pion_str_*_hdr` symbol emitted in
@@ -373,7 +373,7 @@ for k in range(n):
 }}
 """)
 # Keep every call and reduction in order without making the dispatcher
-# itself a 2,400-call basic block on every cold compile.
+# itself a 2,250-call basic block on every cold compile.
 step = 100
 for start in range(0, n, step):
     out.append(f"fn part_{start}(x : Int, initial : Int) -> Int {{\n  let mut t = initial\n")
@@ -412,9 +412,9 @@ import sys
 last, early = int(sys.argv[1]), int(sys.argv[2])
 def gen_all(l, e, mode, x=1):
     t = 0
-    for k in range(2400):
+    for k in range(2250):
         s_len = len(f"{mode}_gen_{k}_{x}")
-        c = l if k == 2399 else k * 7 + 3
+        c = l if k == 2249 else k * 7 + 3
         acc = x + c
         if k == 0 and e != 0:
             acc += len(f"early_edit_str_{e}") + e
