@@ -622,6 +622,10 @@ pub struct Env {
   mut uniq_repeat_depth : Int
   mut uniq_last_recv_ty : Ty
   mut next_clo_once : Bool
+  /// The next closure is the literal callback of a `scope` call.
+  mut next_scope_callback : Bool
+  /// The next closure is spawned on the `Scope` of this name ("" when it is not).
+  mut next_spawn_scope : String
   mut next_mutex_callback : Bool
   mut mutex_borrows : Option[Array[(String, Int)]]
   mut mutex_borrow_exprs : Option[Map[String, Int]]
@@ -896,6 +900,9 @@ pub struct TypeChecker {
   generic_call_sites : Array[GenericCallSite]
   mut cur_fn_key : String
   mut in_pass3 : Bool
+  /// The declaration being checked has mentioned a type that holds a `Scope`: a parameter,
+  /// a written type or an inferred local. Never goes back to `false` inside a declaration.
+  mut scope_live : Bool
   mut expansive_ready : Bool
   expansive_defs : Map[String, Bool]
   expansive_params : Map[String, Bool]
@@ -1153,6 +1160,8 @@ fn env_new(ret_ty : Ty, type_params : Array[String]) -> Env {
     uniq_repeat_depth: 0,
     uniq_last_recv_ty: TError,
     next_clo_once: false,
+    next_scope_callback: false,
+    next_spawn_scope: "",
     next_mutex_callback: false,
     mutex_borrows: None,
     mutex_borrow_exprs: None,
@@ -1212,6 +1221,8 @@ fn env_new_pooled(
     uniq_repeat_depth: 0,
     uniq_last_recv_ty: TError,
     next_clo_once: false,
+    next_scope_callback: false,
+    next_spawn_scope: "",
     next_mutex_callback: false,
     mutex_borrows: None,
     mutex_borrow_exprs: None,
@@ -2431,6 +2442,7 @@ fn qualify_imported_expr(
           name: p.name,
           is_mut: p.is_mut,
           is_into: p.is_into,
+          is_move: p.is_move,
           ty: qualify_imported_type_expr(ipkg, p.ty, tparams),
           label_kind: p.label_kind,
           default_expr: p.default_expr,
@@ -2742,6 +2754,7 @@ fn qualify_fn_info(ipkg : ImportedPkg, fi : FnInfo) -> FnInfo {
           name: p.name,
           is_mut: p.is_mut,
           is_into: p.is_into,
+          is_move: p.is_move,
           ty: p.ty,
           label_kind: p.label_kind,
           default_expr: qdef,
@@ -4910,6 +4923,18 @@ fn check_trait_object_safe(
         sp,
         "E_TYPE_MISMATCH",
         "trait `" + tname + "` is not object-safe for `dyn " + tname + "`: method `" + tm.name + "` has `mut` parameters",
+        "object-safe trait",
+        "dyn " + tname,
+        "call `" + tm.name + "` through a generic bound (`T : " + tname + "`) instead of `dyn " + tname + "`",
+      )
+      return false
+    }
+    if mi < tinfo.decl.methods.length() && params_have_move(tinfo.decl.methods[mi].params) {
+      tc_err(
+        tc,
+        sp,
+        "E_TYPE_MISMATCH",
+        "trait `" + tname + "` is not object-safe for `dyn " + tname + "`: method `" + tm.name + "` has `move` parameters",
         "object-safe trait",
         "dyn " + tname,
         "call `" + tm.name + "` through a generic bound (`T : " + tname + "`) instead of `dyn " + tname + "`",
@@ -9926,6 +9951,7 @@ fn check_method_call(
                 arg_exp,
                 key,
                 facts, p_idx,
+                formal=ty_at(minfo.param_tys, p_idx),
               )
               if has_p {
                 let pty = minfo.param_tys[p_idx]
@@ -10308,6 +10334,7 @@ fn check_method_call(
                 arg_exp,
                 key,
                 facts, p_idx,
+                formal=ty_at(minfo.param_tys, p_idx),
               )
               tc_exit_default_arg_scope(tc, saved_def_scope)
               if !is_def {
@@ -10386,6 +10413,7 @@ fn check_method_call(
                     resolved_args[i],
                     arg_exp2,
                     key,
+                    formal=ty_at(minfo.param_tys, p_idx),
                   )
                   if i < fnval_exp.length() { fnval_exp[i] = tc_fnval_exp_key(arg_exp2) }
                   eff_aty = aty

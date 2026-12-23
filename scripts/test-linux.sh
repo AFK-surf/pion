@@ -1170,6 +1170,8 @@ PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/bce_diff/run_e2e.sh" "$PIONC"  # shard
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/mt_inline_rc/run_e2e.sh" "$PIONC"  # shard 0
 # Mutex[MutableStruct] + unlock(v) + update(f) under OS threads (dev, release, Wasm32, ASan, TSan) + L_MUTEX_LOCK_UNBALANCED.
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/mutex_struct_update/run_e2e.sh" "$PIONC"  # shard 1
+# `move v : T` parameters handing fresh values to other threads (dev, release, Wasm32, ASan, TSan) + the `move` contract across packages (stub, interface hash).
+PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/move_param/run_e2e.sh" "$PIONC"  # shard 0
 # A function value whose return keeps an untyped `None` used at a refined function type runs through a normalizing reabstraction thunk (dev/release/ASan/TSan/Wasm32).
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/fn_value_reabstract/run_e2e.sh" "$PIONC"  # shard 0
 # Capturing closures with one body share one function: folded per package, one `weak` copy across packages when every symbol they name is global, package-private callees kept local (dev, --release, SSA, Wasm32).

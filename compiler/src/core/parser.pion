@@ -2044,7 +2044,7 @@ fn p_parse_enum_decl(
 
 ///|
 /// Closure parameters: a closure type `(T1, T2) -> R` carries no labels or
-/// defaults, so `mut`, `into`, `x~`, `x?` and `x : T = d` are `E_PARSE`;
+/// defaults, so `mut`, `into`, `move`, `x~`, `x?` and `x : T = d` are `E_PARSE`;
 /// the returned parameters drop labels and defaults, so no `EClosure` ever
 /// holds a default that nothing checks or evaluates.
 fn p_closure_params(p : Parser, params : Array[Param]) -> Array[Param] {
@@ -2070,6 +2070,16 @@ fn p_closure_params(p : Parser, params : Array[Param]) -> Array[Param] {
         "remove `into` from closure parameter `" + prm.name + "`",
       )
     }
+    if prm.is_move {
+      p_err(
+        p,
+        prm.span,
+        "closure parameter `" + prm.name + "` cannot be `move`",
+        "plain closure parameter",
+        "move " + prm.name,
+        "only top-level `fn`s, methods and trait methods take `move` parameters: a closure type `(T) -> R` cannot require it of its callers",
+      )
+    }
     if prm.label_kind != 0 || prm.default_expr is Some(_) {
       let what = if prm.label_kind == 1 { prm.name + "~" } else if prm.label_kind == 2 { prm.name + "?" } else { prm.name + " = ..." }
       p_err(
@@ -2081,9 +2091,32 @@ fn p_closure_params(p : Parser, params : Array[Param]) -> Array[Param] {
         "write `" + prm.name + " : T` and pass the argument at every call",
       )
     }
-    out.push(Param::{ ..prm, is_into: false, label_kind: 0, default_expr: None })
+    out.push(Param::{ ..prm, is_into: false, is_move: false, label_kind: 0, default_expr: None })
   }
   out
+}
+
+///|
+/// `move` stands alone: skips and reports a second modifier written after it
+/// (`move mut x`, `move into x`) or a `move` after `mut` / `into`.
+fn p_reject_move_mix(p : Parser, is_move : Bool, first : String) -> Unit {
+  let other = match p_peek_kind(p) {
+    TKwMut if is_move => "mut"
+    TIdent if is_move && p_peek_val(p) == "into" && p_peek_kind_at(p, 1) is TIdent => "into"
+    TKwMove if !is_move => first
+    _ => return
+  }
+  if p_binding_suffix(BindParam, p_peek_kind_at(p, 1)) { return }
+  let sp = p_peek_span(p)
+  p_skip(p)
+  p_err(
+    p,
+    sp,
+    "`move` and `" + other + "` cannot be combined on the same parameter",
+    "either `move p : T` or `" + other + " p : T`",
+    if is_move { "`move " + other + "`" } else { "`" + other + " move`" },
+    "remove either `move` or `" + other + "`",
+  )
 }
 
 ///|
@@ -2101,7 +2134,13 @@ fn p_parse_params(p : Parser) -> Array[Param] {
         let pspan = p_peek_span(p)
         let mut is_mut = false
         let mut is_into = false
+        let mut is_move = false
         match p_peek_kind(p) {
+          TKwMove => if !p_binding_suffix(BindParam, p_peek_kind_at(p, 1)) {
+            is_move = true
+            p.has_move_or_spawn = true
+            p_skip(p)
+          }
           TKwMut => if !p_binding_suffix(BindParam, p_peek_kind_at(p, 1)) {
             is_mut = true
             p_skip(p)
@@ -2134,7 +2173,7 @@ fn p_parse_params(p : Parser) -> Array[Param] {
           TIdent =>
             if p_peek_val(p) == "into" {
               let next_is_mod = match p_peek_kind_at(p, 1) {
-                TIdent | TKwMut => true
+                TIdent | TKwMut | TKwMove => true
                 _ => false
               }
               if next_is_mod {
@@ -2160,7 +2199,21 @@ fn p_parse_params(p : Parser) -> Array[Param] {
             }
           _ => ()
         }
+        if is_move || is_mut || is_into {
+          p_reject_move_mix(p, is_move, if is_mut { "mut" } else { "into" })
+        }
         let pname = p_expect_ident_at(p, "parameter name", BindParam)
+        if is_move && pname == "self" {
+          p_err(
+            p,
+            pspan,
+            "receiver `self` cannot be `move`: a method call `v.m()` borrows its receiver",
+            "`self : T`",
+            "move self",
+            "take the value as an ordinary parameter of an associated function: `fn T::m(move v : T)`",
+          )
+          is_move = false
+        }
         let label_kind = match p_peek_kind(p) {
           TTilde => {
             p_skip(p)
@@ -2206,10 +2259,21 @@ fn p_parse_params(p : Parser) -> Array[Param] {
             )
           }
         }
+        if is_move && default_expr is Some(_) {
+          p_err(
+            p,
+            pspan,
+            "`move` parameter `" + pname + "` cannot have a default value",
+            "`move " + pname + " : T`",
+            "default value",
+            "pass the value at every call, or take `move " + pname + "? : T` and build the fallback in the body",
+          )
+        }
         params.push(Param::{
           name: pname,
           is_mut: is_mut,
           is_into: is_into,
+          is_move: is_move,
           ty: pty,
           label_kind: label_kind,
           default_expr: default_expr,
@@ -2477,6 +2541,17 @@ fn p_parse_extern_params(p : Parser) -> ParsedExternParams {
             )
             p_skip(p)
           }
+          TKwMove => if !p_binding_suffix(BindParam, p_peek_kind_at(p, 1)) {
+            p_err(
+              p,
+              pspan,
+              "`extern \"C\" fn` parameters cannot be `move`",
+              "parameter name",
+              "move",
+              "remove `move`: a C caller cannot prove unique ownership",
+            )
+            p_skip(p)
+          }
           TIdent =>
             if p_peek_val(p) == "into" {
               let next_is_mod = match p_peek_kind_at(p, 1) {
@@ -2507,6 +2582,7 @@ fn p_parse_extern_params(p : Parser) -> ParsedExternParams {
           name: pname,
           is_mut: false,
           is_into: false,
+          is_move: false,
           ty: pty,
           label_kind: 0,
           default_expr: None,
@@ -4751,6 +4827,7 @@ fn p_parse_jsx_element(p : Parser, start_span : Span) -> Expr {
           name: pname,
           is_mut: false,
           is_into: false,
+          is_move: false,
           ty: TyMissing(gt_span),
           label_kind: 0,
           default_expr: None,
@@ -5206,6 +5283,7 @@ fn p_parse_primary_expr(p : Parser) -> Expr {
                 name: name,
                 is_mut: false,
                 is_into: false,
+                is_move: false,
                 ty: TyMissing(sp),
                 label_kind: 0,
                 default_expr: None,

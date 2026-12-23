@@ -289,6 +289,8 @@ Changes to diagnostics in unedited files or without a file, or a failed recheck,
 
 `#any_thread` `extern "C" fn`: its parameters and return value must be `Send`, and it must not reach a mutable `!Send` top-level `let`, directly or through any fn or export it calls (unmarked ones included). Keep such state in `Mutex` / `AtomicInt` / `#thread_local`; `move` does not apply. An unmarked bodied `extern "C" fn` has no static entry check of its own (its host must follow the runtime threading contract), but its body is still traced whenever a `spawn` or an `#any_thread` fn reaches it.
 
+`move` parameter: `fn commit(m : Mutex[Bytes], move v : Bytes)` takes a `Send` value, a freshly constructed one, or `move x` of a uniquely owned local, like `Mutex::new`. Build the value in the call, or stop using other names for it before `move x`. A value holding a `Strong` / `Weak` is refused even when fresh. For a `move f : () -> R` parameter, capture only `Send` values.
+
 `Strong[T]` / `Weak[T]` belong to one thread: rejected in `spawn`, `Channel`, `Mutex`, and top-level `let` (`move` or not), and in packages using them so are closures, `dyn Trait`, and generic values unless a literal closure captures none.
 
 ```pion before
@@ -309,6 +311,38 @@ pub fn run(world : World) -> Unit {
     spawn(s, fn() {
       let _ = count.with_lock(fn(v) { v })
     })
+  })
+}
+```
+
+### E_SCOPE_ESCAPE
+
+A `Scope` is only valid until its `scope(world, fn(s) { ... })` callback returns, so it can be passed down but not stored, returned, or captured by a closure that may run later.
+
+Parameters, immutable locals, `Option[Scope]`, tuples and callbacks such as `(Scope, Int) -> Unit` are fine. What to write instead:
+
+- A field, `enum` payload, top-level `let`, container (`Array[Scope]`, `Mutex[Scope]`, `Result[Scope, E]`) or generic argument (`Box[Scope]`, `id(s)`): pass the `Scope` as a parameter to the functions that spawn. To let a long-lived object start work, give it a `Channel` that a loop inside the `scope` callback reads and spawns from.
+- A function or closure returning a `Scope`: take the work as a callback `(Scope) -> Unit`, or spawn before returning.
+- `let mut s2 = s`: use `let`, and choose between scopes with an `if` / `match` expression. A `mut` or `move` parameter: drop the modifier.
+- A spawned closure capturing a `Scope` other than the one it is spawned on: spawn it on that `Scope`, or open a new `scope(world, fn(s2) { ... })` inside it. Capturing its own (`spawn(s, fn() { while true { ...; spawn(s, ...) } })`, an accept loop) is fine.
+- Another closure capturing a `Scope` (`let start = fn() { spawn(s, ...) }`, a callback argument): make it a named function or a closure that takes `s : Scope` and pass `s` at the call, or use a `for` loop. The callback literal of a nested `scope(...)` may use the outer `Scope`.
+
+```pion before
+pub fn run(world : World) -> Unit {
+  scope(world, fn(s) {
+    let start = fn(n : Int) { spawn(s, fn() { let _ = n }) }
+    start(1)
+    start(2)
+  })
+}
+```
+
+```pion after
+pub fn run(world : World) -> Unit {
+  scope(world, fn(s) {
+    let start = fn(s : Scope, n : Int) { spawn(s, fn() { let _ = n }) }
+    start(s, 1)
+    start(s, 2)
   })
 }
 ```

@@ -3953,6 +3953,10 @@ fn check_closure_expr(
   env.next_mutex_callback = false
   let mutex_store = env.next_mutex_store
   env.next_mutex_store = MsNone
+  let is_scope_callback = env.next_scope_callback
+  env.next_scope_callback = false
+  let spawn_scope = env.next_spawn_scope
+  env.next_spawn_scope = ""
   let cl_cache_key = if mutex_callback || env.mutex_borrows is Some(_) {
     None
   } else {
@@ -4086,6 +4090,7 @@ fn check_closure_expr(
     }
     j = j + 1
   }
+  if tys_hold_scope(ptys) { tc.scope_live = true }
   let saved_mutex_borrows = env.mutex_borrows
   let saved_borrow_exprs = env.mutex_borrow_exprs
   let saved_store_returns = env.mutex_store_returns
@@ -4268,6 +4273,13 @@ fn check_closure_expr(
     }
     None => eff_body_ty
   }
+  if tc.scope_live && !is_scope_callback { tc_check_scope_captures(tc, env, params, body, spawn_scope) }
+  let final_ret = if ty_holds_scope(final_ret) {
+    tc_err_scope_escape(tc, sp, "closure cannot return a `Scope`", ty_to_string(final_ret), "do the work inside the closure, or pass the `Scope` on to a callback parameter")
+    TError
+  } else {
+    final_ret
+  }
   let has_unnorm_unres = !has_explicit_ret &&
     !tc_has_err_since(tc, cl_diag_mark) &&
     ty_has_unnormalizable_unresolved(final_ret)
@@ -4330,6 +4342,7 @@ fn check_scope_expr(
 ) -> Ty {
   if env.in_no_io {
     tc_no_io_call_err(tc, env, sp, "scope")
+    env.next_scope_callback = f_expr is EClosure(_, _, _, _)
     let _ = check_expr(tc, env, f_expr, Some(TFn([TScope], TUnit)))
     return TUnit
   }
@@ -4346,8 +4359,10 @@ fn check_scope_expr(
     )
   }
   env.next_clo_once = true
+  env.next_scope_callback = f_expr is EClosure(_, _, _, _)
   let _ = check_expr(tc, env, f_expr, Some(TFn([TScope], TUnit)))
   env.next_clo_once = false
+  env.next_scope_callback = false
   TUnit
 }
 
@@ -4398,6 +4413,11 @@ fn check_spawn_expr(
         match env_lookup(env, cap.name) {
           Some(b) => {
             checked.set(cap.name, true)
+            // Reported by the closure itself, as any capture of a `Scope`.
+            if ty_holds_scope(b.ty) {
+              ci = ci + 1
+              continue
+            }
             let cls = binding_cross_class(tc, b)
             if (cls == CROSS_HANDLE || cap.is_moved) &&
               check_cross_class(tc, cls, b.ty, cap.span, "cannot capture `" + cap.name + "` inside `spawn`") {
@@ -4559,7 +4579,12 @@ fn check_spawn_expr(
     }
   }
   env.next_clo_once = true
+  env.next_spawn_scope = match (s_expr, f_expr) {
+    (EIdent(name, _), EClosure(_, _, _, _)) => name
+    _ => ""
+  }
   let _ = check_expr(tc, env, f_expr, Some(TFn([], TUnit)))
+  env.next_spawn_scope = ""
   env.next_clo_once = false
   TUnit
 }
@@ -5619,6 +5644,7 @@ fn check_package_with_imports_mapped_plan_qt(
     generic_call_sites: [],
     cur_fn_key: "",
     in_pass3: false,
+    scope_live: false,
     expansive_ready: false,
     expansive_defs: Map([]),
     expansive_params: Map([]),
@@ -5904,7 +5930,7 @@ fn check_package_with_imports_mapped_plan_qt(
             fnames.push(fld.name)
             fmuts.push(fld.is_mut)
             fprivs.push(fld.is_priv)
-            ftys.push(resolve_type_expr(tc, fld.ty, sd.type_params))
+            ftys.push(tc_check_scope_stored(tc, resolve_type_expr(tc, fld.ty, sd.type_params), fld.span, "field `" + fld.name + "` of `" + sd.name + "`"))
             j = j + 1
           }
           tc.structs.set(
@@ -5928,7 +5954,7 @@ fn check_package_with_imports_mapped_plan_qt(
             let vftys : Array[Ty] = []
             let mut j = 0
             while j < v.fields.length() {
-              vftys.push(resolve_type_expr(tc, v.fields[j], ed.type_params))
+              vftys.push(tc_check_scope_stored(tc, resolve_type_expr(tc, v.fields[j], ed.type_params), type_expr_span(v.fields[j]), "payload of `" + ed.name + "::" + v.name + "`"))
               j = j + 1
             }
             vinfos.push(VariantInfo::{ name: v.name, field_tys: vftys })
@@ -5983,6 +6009,7 @@ fn check_package_with_imports_mapped_plan_qt(
             }
             _ => resolve_type_expr(tc, fd.ret_ty, fd.type_params)
           }
+          tc_check_scope_sig(tc, fd.params, ptys, rty, fd.ret_ty, if fd.receiver_type != "" { fd.receiver_type + "::" + fd.name } else { fd.name })
           let (last_named_or_def, has_def) = fn_params_flags(fd.params)
           if has_def {
             tc.has_any_default_param = true
@@ -6212,6 +6239,7 @@ fn check_package_with_imports_mapped_plan_qt(
             }
             _ => resolve_type_expr(tc, ed.ret_ty, [])
           }
+          tc_check_scope_sig(tc, ed.params, ptys, rty, ed.ret_ty, ed.name)
           if !ed.has_body && !is_c_abi_ret_ty(rty) {
             let fix = match rty {
               TString => "return `Ptr` from `extern \"C\" fn` instead of managed `String`"
@@ -6425,6 +6453,7 @@ fn check_package_with_imports_mapped_plan_qt(
               pi = pi + 1
             }
             let rty = resolve_type_expr(tc, tm.ret_ty, self_tp)
+            tc_check_scope_sig(tc, tm.params, ptys, rty, tm.ret_ty, td.name + "::" + tm.name)
             tmethods.push(TraitMethodInfo::{
               name: tm.name,
               param_tys: ptys,
@@ -6453,7 +6482,7 @@ fn check_package_with_imports_mapped_plan_qt(
               )
               TError
             }
-            _ => resolve_type_expr(tc, cd.ty, [])
+            _ => tc_check_scope_stored(tc, resolve_type_expr(tc, cd.ty, []), cd.span, "top-level `" + cd.name + "`")
           }
           match const_spans.get(cd.name) {
             Some(prev_sp) =>
@@ -6863,7 +6892,7 @@ fn check_package_with_imports_mapped_plan_qt(
                           "remove `mut` from `" + mp.name + "`",
                         )
                       }
-                      if mp.is_into || mp.label_kind != 0 || match mp.default_expr { Some(_) => true; None => false } {
+                      if mp.is_into || mp.is_move || mp.label_kind != 0 || match mp.default_expr { Some(_) => true; None => false } {
                         params_valid = false
                         tc_err(
                           tc,
@@ -6872,7 +6901,7 @@ fn check_package_with_imports_mapped_plan_qt(
                           "parameter `" + mp.name + "` of `equal` in `impl Eq for " + id.target_type + "` must be a plain positional parameter",
                           "plain positional parameter",
                           mp.name,
-                          "remove labels, defaults, and `into` from `" + mp.name + "`",
+                          "remove labels, defaults, `into` and `move` from `" + mp.name + "`",
                         )
                       }
                       match mp.ty {
@@ -7119,6 +7148,7 @@ fn check_package_with_imports_mapped_plan_qt(
             }
             let raw_r = resolve_type_expr(tc, md.ret_ty, self_tp)
             let rty = subst_ty(raw_r, self_subst)
+            tc_check_scope_sig(tc, md.params, ptys, rty, md.ret_ty, id.trait_name + "::" + id.target_type + "::" + md.name)
             let (md_last_named_or_def, md_has_def) = fn_params_flags(md.params)
             if md_has_def {
               tc.has_any_default_param = true
@@ -7258,6 +7288,17 @@ fn check_package_with_imports_mapped_plan_qt(
                         )
                       }
                       let (ip, tp) = (impl_fi.decl.params[mq], tm_decl_params[mq])
+                      if ip.is_move != tp.is_move {
+                        tc_err(
+                          tc,
+                          ip.span,
+                          "E_TRAIT_METHOD_SIGNATURE",
+                          "parameter `" + ip.name + "` of `" + tm.name + "` in `impl " + id.trait_name + " for " + id.target_type + "` must " + (if tp.is_move { "" } else { "not " }) + "be `move` to match the trait",
+                          if tp.is_move { "move parameter" } else { "plain parameter" },
+                          if ip.is_move { "move parameter" } else { "plain parameter" },
+                          "make the `move` markers of `" + tm.name + "` match the trait declaration",
+                        )
+                      }
                       if ip.label_kind != tp.label_kind || ip.is_into != tp.is_into || (tp.label_kind != 0 && ip.name != tp.name) {
                         tc_err(
                           tc,
@@ -7821,6 +7862,7 @@ fn tc_check_pass3_and_finish(
               tc.scale_p3_bodies = tc.scale_p3_bodies + 1L
               let env = env_new_pooled(tc, finfo.ret_ty, fd.type_params)
               tc_begin_decl_mg(tc)
+              tc.scope_live = tys_hold_scope(finfo.param_tys)
               env.fn_lparen_span = fd.lparen_span
               env.fn_has_params = fd.params.length() > 0
               env.in_no_io = fd.no_io
@@ -7886,6 +7928,7 @@ fn tc_check_pass3_and_finish(
                   pty_def = TError
                 }
                 env_define_param(env, fd.params[pi].name, pty_def, fd.params[pi].is_mut, fd.params[pi].span.line)
+                env_own_move_param(tc, env, fd.params, pi, pty_def)
                 if tc.record_types && fd.params[pi].name != "_" {
                   qt_record_binding(tc, env, fd.params[pi].span, "param", pi, fd.params[pi].name, pty_def)
                 }
@@ -7894,7 +7937,7 @@ fn tc_check_pass3_and_finish(
                 }
                 pi = pi + 1
               }
-              let body_has_move = if f.has_move_or_spawn { stmts_has_move(fd.body) } else { false }
+              let body_has_move = f.has_move_or_spawn && (stmts_has_move(fd.body) || params_have_move(fd.params))
               env.track_verify_alias = track_verify_alias && !env.in_verify
               env.track_unique = body_has_move || env.track_verify_alias
               let body_ty = check_stmts(tc, env, fd.body, Some(finfo.ret_ty))
@@ -8135,6 +8178,7 @@ fn tc_check_pass3_and_finish(
                     }
                     env.in_verify = md.is_verify
                     env.verify_fn_name = id.trait_name + "::" + id.target_type + "::" + md.name
+                    tc.scope_live = tys_hold_scope(finfo.param_tys)
                     if tc_record_pir_sig_ok(md, finfo) {
                       env.record_pir_tys = true
                       tc.pir_checked_fns.set(span_idx_intern_base(tc.span_idx, md.span), true)
@@ -8173,6 +8217,7 @@ fn tc_check_pass3_and_finish(
                         pty_def = TError
                       }
                       env_define_param(env, md.params[pi].name, pty_def, md.params[pi].is_mut, md.params[pi].span.line)
+                      env_own_move_param(tc, env, md.params, pi, pty_def)
                       if tc.record_types && md.params[pi].name != "_" {
                         qt_record_binding(tc, env, md.params[pi].span, "param", pi, md.params[pi].name, pty_def)
                       }
@@ -8181,7 +8226,7 @@ fn tc_check_pass3_and_finish(
                       }
                       pi = pi + 1
                     }
-                    let md_has_move = if f.has_move_or_spawn { stmts_has_move(md.body) } else { false }
+                    let md_has_move = f.has_move_or_spawn && (stmts_has_move(md.body) || params_have_move(md.params))
                     env.track_verify_alias = track_verify_alias && !env.in_verify
                     env.track_unique = md_has_move || env.track_verify_alias
                     let body_ty = check_stmts(tc, env, md.body, Some(finfo.ret_ty))
@@ -9148,7 +9193,7 @@ fn check_trait_call_args(
     } else {
       None
     }
-    let aty = check_alias_call_arg(tc, env, param_at(params, pk), inner, exp, name, facts, pk)
+    let aty = check_alias_call_arg(tc, env, param_at(params, pk), inner, exp, name, facts, pk, formal=ty_at(ptys, pk))
     match exp {
       Some(pty) =>
         if !ty_compat(pty, aty) || (param_is_mut_at(params, pk) && !ty_compat(aty, pty)) {
