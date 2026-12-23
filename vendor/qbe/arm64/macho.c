@@ -205,7 +205,7 @@ typedef struct {
 	uint8_t coff_comdat_sel;   /* 0 = regular, 1 = NODUPLICATES, 5 = ASSOCIATIVE */
 	int coff_assoc_sec;        /* 0-based parent M.secs index when sel == 5 */
 	int coff_comdat_sym;       /* M.syms index of COMDAT symbol when sel == 1, else -1 */
-	char *coff_name;           /* full COFF (>16 chars) or ELF section name (NULL -> sectname) */
+	char *coff_name;           /* full COFF (>=16 chars) or ELF section name (NULL -> sectname) */
 	/* ELF-only fields (zeroed in Mach-O / COFF) */
 	uint32_t elf_sh_type;
 	uint64_t elf_sh_flags;
@@ -3203,8 +3203,8 @@ coff_resolve_custom_sec(const char *sec_str, const char *secf_str)
 	uint32_t flags = IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ;
 	if (strncmp(nm, ".rdata", 6) != 0 && strncmp(nm, ".rodata", 7) != 0)
 		flags |= IMAGE_SCN_MEM_WRITE;
-	int idx = add_sec("", len <= 16 ? nm : "", flags, 0, 0);
-	if (len > 16)
+	int idx = add_sec("", len < 16 ? nm : "", flags, 0, 0);
+	if (len >= 16)
 		M.secs[idx].coff_name = nm;
 	else
 		free(nm);
