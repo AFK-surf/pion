@@ -1169,6 +1169,7 @@ fn pir_emit_cmp_values_w(pe : PirEmit, op : String, lv : QbeVal, rv : QbeVal) ->
         let eq_sym = qbe_ensure_eq_fn(g, ty)
         let eq = qbe_tmp(g)
         qbe_emit(g, eq + " =w call " + eq_sym + "(l " + lreg + ", l " + rreg + ")")
+        pir_clear_oob_cache(pe)
         pir_drop_temps(pe, temps)
         return pir_emit_eq_w(g, op, eq)
       }
@@ -1707,6 +1708,7 @@ fn pir_emit_pure_builtin(pe : PirEmit, name : String, args : Array[LExpr], ty : 
     let l = pir_emit_expr_borrowed(pe, args[0], temps)
     let r = pir_emit_expr_borrowed(pe, args[1], temps)
     let result = pir_emit_eq_dict(g, name, l, r)
+    pir_clear_oob_cache(pe)
     pir_drop_temps(pe, temps)
     return result
   }
@@ -1779,6 +1781,7 @@ fn pir_emit_pure_builtin(pe : PirEmit, name : String, args : Array[LExpr], ty : 
     } else {
       let kl = qbe_as_l(g, pir_emit_expr_borrowed(pe, args[1], temps))
       pir_emit6(g, hw, " =w call $pion_map_has(l ", ov.reg, ", l ", kl, ")")
+      if (kty_u is TError) || qbe_ty_has_custom_eq_fast(g, pir_unqual_local_ty(g, kty_u), 0) { pir_clear_oob_cache(pe) }
     }
     pir_drop_temps(pe, temps)
     qbe_emit3(g, r, " =l extuw ", hw)
@@ -4019,6 +4022,7 @@ fn pir_emit_fallible_builtin(pe : PirEmit, bname : String, args : Array[LArg], t
           qbe_rc_inc(g, r, vty_u)
           ret_val = qval(qbe_from_l(g, r, vty_u), ty)
         }
+        if (kty_u is TError) || qbe_ty_has_custom_eq_fast(g, pir_unqual_local_ty(g, kty_u), 0) { pir_clear_oob_cache(pe) }
       }
     }
     pir_drop_temps(pe, temps)
@@ -4146,23 +4150,15 @@ fn pir_emit_fallible_builtin(pe : PirEmit, bname : String, args : Array[LArg], t
     }
     let il = qbe_as_l(g, pir_emit_expr_borrowed(pe, e1, temps))
     match flat_opt {
-      Some(ftys) => {
-        let stride = ftys.length() * 8
-        let ep = if g.target_wasm && !direct {
-          qbe_emit_wasm_arr_ep(g, areg, il, elem, stride)
-        } else {
-          qbe_emit_arr_elem_addr(g, pir_emit_container_checked_dp(pe, e0, areg, e1, il), il, stride)
-        }
-        match e2 {
-          LStruct(_, fields, _) | LTuple(fields, _) if fields.length() == ftys.length() => {
-            let fregs = match mv { Some((d, m, _)) => qbe_pir_flat_fields_moving(pe, fields, ftys, areg, d, m); None => pir_emit_flat_struct_fields_eval(pe, fields, ftys, areg, temps) }
-            pir_emit_flat_store_fields(g, ep, fregs, ftys, true)
-          }
-          _ => {
-            let vv = pir_emit_expr_borrowed(pe, e2, temps)
-            let vl = qbe_as_l(g, qval(pir_coerce_borrowed(pe, vv, elem, temps), elem))
-            qbe_emit_flat_copy_slots_rc(g, ep, vl, ftys, true, true, areg)
-          }
+      Some(ftys) => match e2 {
+        LStruct(_, fields, _) | LTuple(fields, _) if fields.length() == ftys.length() =>
+          qbe_pir_flat_set_fields(pe, e0, e0_ty, areg, e1, il, elem, direct, fields, ftys, mv, temps)
+        _ => {
+          if pir_expr_has_user_eq(g, e2) { qbe_pir_flat_pin_arr(pe, e0, e0_ty, areg, temps) }
+          let vv = pir_emit_expr_borrowed(pe, e2, temps)
+          let vl = qbe_as_l(g, qval(pir_coerce_borrowed(pe, vv, elem, temps), elem))
+          let ep = if g.target_wasm && !direct { qbe_emit_wasm_arr_ep(g, areg, il, elem, ftys.length() * 8) } else { qbe_emit_arr_elem_addr(g, pir_emit_container_checked_dp(pe, e0, areg, e1, il), il, ftys.length() * 8) }
+          qbe_emit_flat_copy_slots_rc(g, ep, vl, ftys, true, true, areg)
         }
       }
       None =>

@@ -228,6 +228,130 @@ fn qbe_pir_flat_fields_moving(
 }
 
 ///|
+/// True when `e` only reads live values/immutable memory with no calls, allocs, or writes.
+fn qbe_flat_expr_is_pure_read(pe : PirEmit, e : LExpr) -> Bool {
+  let g = pe.g
+  match e {
+    LLit(_, _, _) => true
+    LConstRef(k, _) => match pir_const_sym(g, k) { Some((p, n, _)) => mg_const_class_in_pkg(g.tc, p, n) != 2; None => true }
+    LVar(n, _) => !pe.str_spans.contains(n)
+    LUn(_, x, _) => qbe_flat_expr_is_pure_read(pe, x)
+    LBin(_, l, r, _) => (match l_expr_ty(l) { TInt | TInt64 | TUInt | TUInt64 | TByte | TInt8 | TChar | TBool | TFloat | TDouble | TPtr => true; _ => false }) && qbe_flat_expr_is_pure_read(pe, l) && qbe_flat_expr_is_pure_read(pe, r)
+    LField(x, f, sty, _) => !pir_field_is_reboxed(g, sty, f) && qbe_flat_expr_is_pure_read(pe, x)
+    LTupleGet(x, _, tty) => pir_packed_val_info(g, tty) is None && qbe_flat_expr_is_pure_read(pe, x)
+    LPure(pn, args, _) => pir_is_pure_scalar_builtin(pn) && { let mut ok = true; for a in args { if ok && !qbe_flat_expr_is_pure_read(pe, a) { ok = false } }; ok }
+    _ => false
+  }
+}
+
+///|
+/// True when `e` can be borrowed directly into a concrete RC flat slot.
+fn qbe_flat_field_can_defer(pe : PirEmit, e : LExpr, fty : Ty) -> Bool {
+  let g = pe.g; let ety = l_expr_ty(e)
+  if pe.pin_mut_fields || !qbe_is_obj_ty(g, fty) || qbe_ty_has_param(fty) || qbe_ty_has_param(ety) || qbe_ty_has_untyped_option(fty) || qbe_ty_has_untyped_result(fty) || qbe_ty_has_untyped_option(ety) || qbe_ty_has_untyped_result(ety) || qbe_needs_untyped_val_norm(g, ety, fty) || qbe_abi_ty(ety) != "l" || qbe_abi_ty(fty) != "l" { return false }
+  match e {
+    LLit("string", _, _) => true
+    LConstRef(k, _) => pir_const_sym(g, k) is Some(_)
+    LVar(n, _) => !g.boxed_mut_vars.contains(n) && !pe.str_spans.contains(n) && !pe.flat_elem_ptrs.contains(n)
+    LField(o, f, sty, _) => !pir_field_is_reboxed(g, sty, f) && qbe_flat_expr_is_pure_read(pe, o)
+    LTupleGet(o, _, tty) => pir_packed_val_info(g, tty) is None && qbe_flat_expr_is_pure_read(pe, o)
+    _ => false
+  }
+}
+
+///|
+/// Two-phase flat RC overwrite: 1 deferred RC slot uses one skip branch; nrc >= 2 runs 3-phase per-slot skips.
+fn qbe_emit_flat_store_rc_two_phase(g : QbeGen, dst_ep : String, fregs : Array[String], ftys : Array[Ty], deferred : Array[Bool], adopt_arr : String) -> Unit {
+  let rc_slots : Array[Int] = []; let olds : Array[String] = []; let mut all_def = true
+  for fi = 0; fi < ftys.length(); fi = fi + 1 {
+    if qbe_is_obj_ty(g, ftys[fi]) {
+      let ov = qbe_tmp(g); qbe_emit3(g, ov, " =l loadl ", pir_off_ptr(g, dst_ep, fi * 8))
+      rc_slots.push(fi); olds.push(ov); if deferred.length() > 0 && !deferred[fi] { all_def = false }
+    } else { qbe_emit4(g, "storel ", fregs[fi], ", ", pir_off_ptr(g, dst_ep, fi * 8)) }
+  }
+  let nrc = rc_slots.length(); if nrc == 0 { return }
+  let single_skip = all_def && nrc == 1; let mut l_done = ""
+  if single_skip {
+    let l_chg = qbe_lbl(g, "flat_rc_chg"); l_done = qbe_lbl(g, "flat_rc_done"); let eq = qbe_tmp(g)
+    qbe_emit5(g, eq, " =w ceql ", olds[0], ", ", fregs[rc_slots[0]]); qbe_emit_term_jnz(g, eq, l_done, l_chg); qbe_emit_lbl(g, l_chg)
+  }
+  let fz_syms : Array[String] = []; let mut any_fz = false
+  for k = 0; k < nrc; k = k + 1 {
+    let fi2 = rc_slots[k]
+    let sym = if !g.target_wasm && adopt_arr != "" && !qbe_adopt_val_is_static(g, fregs[fi2]) { qbe_adopt_freeze_sym(g, ftys[fi2]) } else { "" }
+    if sym != "" { any_fz = true }; fz_syms.push(sym)
+  }
+  let fz = if any_fz {
+    let hp = qbe_tmp(g); let tid = qbe_tmp(g); let r = qbe_tmp(g)
+    qbe_emit4(g, hp, " =l sub ", adopt_arr, ", 24"); qbe_emit3(g, tid, " =w loaduw ", hp); qbe_emit4(g, r, " =w ceqw ", tid, ", 0"); r
+  } else { "" }
+  for k = 0; k < nrc; k = k + 1 {
+    let fi2 = rc_slots[k]; let nv = fregs[fi2]; let fsym = fz_syms[k]; let is_def = deferred.length() == 0 || deferred[fi2]
+    let need_inc = is_def && nv != "0" && !(g.immortal_regs.length() > 0 && g.immortal_regs.contains(nv))
+    if need_inc || fsym != "" {
+      let l_next = if !single_skip || fsym != "" { qbe_lbl(g, if is_def { "flat_i_ok" } else { "flat_fz_ok" }) } else { "" }
+      if is_def && !single_skip {
+        let eqk = qbe_tmp(g); let l_do = qbe_lbl(g, "flat_i_do")
+        qbe_emit5(g, eqk, " =w ceql ", olds[k], ", ", nv); qbe_emit_term_jnz(g, eqk, l_next, l_do); qbe_emit_lbl(g, l_do)
+      }
+      if need_inc { qbe_rc_inc(g, nv, ftys[fi2]) }
+      if fsym != "" { let l_fz = qbe_lbl(g, "flat_fz"); qbe_emit_term_jnz(g, fz, l_fz, l_next); qbe_emit_lbl(g, l_fz); qbe_emit4(g, "call ", fsym, "(l ", nv + ")") }
+      if l_next != "" { qbe_emit_term2(g, "jmp ", l_next); qbe_emit_lbl(g, l_next) }
+    }
+  }
+  for k = 0; k < nrc; k = k + 1 { qbe_emit4(g, "storel ", fregs[rc_slots[k]], ", ", pir_off_ptr(g, dst_ep, rc_slots[k] * 8)) }
+  for k = 0; k < nrc; k = k + 1 {
+    let fi2 = rc_slots[k]
+    if (deferred.length() == 0 || deferred[fi2]) && !single_skip {
+      let eqk = qbe_tmp(g); let l_do = qbe_lbl(g, "flat_d_do"); let l_next = qbe_lbl(g, "flat_d_ok")
+      qbe_emit5(g, eqk, " =w ceql ", olds[k], ", ", fregs[fi2]); qbe_emit_term_jnz(g, eqk, l_next, l_do)
+      qbe_emit_lbl(g, l_do); qbe_rc_dec(g, olds[k], ftys[fi2]); qbe_emit_term2(g, "jmp ", l_next); qbe_emit_lbl(g, l_next)
+    } else { qbe_rc_dec(g, olds[k], ftys[fi2]) }
+  }
+  if single_skip { qbe_emit_term2(g, "jmp ", l_done); qbe_emit_lbl(g, l_done) }
+}
+
+///|
+/// Pins `areg` across a user-`Eq` RHS when `e0` may be replaced/freed during evaluation.
+fn qbe_pir_flat_pin_arr(pe : PirEmit, e0 : LExpr, e0_ty : Ty, areg : String, temps : Array[(String, Ty)]) -> Unit {
+  if (match e0 { LVar(n, _) => pe.mut_vars.contains(n) || pe.g.boxed_mut_vars.contains(n); _ => true }) && pir_needs_rc(pe.g, e0_ty) { qbe_rc_inc(pe.g, areg, e0_ty); temps.push((areg, e0_ty)) }
+}
+
+///|
+/// Evaluates `LStruct`/`LTuple` fields first, then resolves `ep` via standard cache-aware path and stores via two-phase RC.
+fn qbe_pir_flat_set_fields(
+  pe : PirEmit, e0 : LExpr, e0_ty : Ty, areg : String, e1 : LExpr, il : String, elem : Ty, direct : Bool,
+  fields : Array[LExpr], ftys : Array[Ty], mv : Option[(Int, Array[(Int, Int)], Int)], temps : Array[(String, Ty)],
+) -> Unit {
+  let g = pe.g; let n = fields.length(); let can_defer : Array[Bool] = Array::make(n, false); let mut after_pure = true
+  for i = n - 1; i >= 0; i = i - 1 {
+    if after_pure && qbe_flat_field_can_defer(pe, fields[i], ftys[i]) { can_defer[i] = true }
+    if !qbe_flat_expr_is_pure_read(pe, fields[i]) { after_pure = false }
+  }
+  if !after_pure { for f in fields { if pir_expr_has_user_eq(g, f) { qbe_pir_flat_pin_arr(pe, e0, e0_ty, areg, temps); break } } }
+  let fregs : Array[String] = []; let deferred : Array[Bool] = []
+  for fi = 0; fi < n; fi = fi + 1 {
+    let fty = ftys[fi]
+    let fr = if !pir_needs_rc(g, fty) {
+      deferred.push(false); qbe_as_l(g, qval(pir_coerce_borrowed(pe, pir_emit_expr_borrowed(pe, fields[fi], temps), fty, temps), fty))
+    } else {
+      let moved = match (mv, fields[fi]) {
+        (Some((d, m, _)), LVar(vn, vty)) if !pe.str_spans.contains(vn) && !pe.flat_elem_ptrs.contains(vn) && !qbe_needs_untyped_val_norm(g, vty, fty) => pir_try_move_rc_var(pe, vn, vty, d, m)
+        _ => None
+      }
+      match moved {
+        Some(mr) => { deferred.push(false); qbe_as_l(g, qval(qbe_coerce_val(g, qval(mr, l_expr_ty(fields[fi])), fty), fty)) }
+        None => if can_defer[fi] { deferred.push(true); qbe_as_l(g, qval(pir_emit_expr_borrowed(pe, fields[fi], temps).reg, fty)) }
+          else { deferred.push(false); qbe_as_l(g, qval(qbe_coerce_val(g, match mv { Some((d, m, _)) => pir_emit_expr_moving(pe, fields[fi], d, m); None => pir_emit_expr_owned(pe, fields[fi]) }, fty), fty)) }
+      }
+    }
+    fregs.push(fr)
+  }
+  let ep = if g.target_wasm && !direct { qbe_emit_wasm_arr_ep(g, areg, il, elem, n * 8) } else { qbe_emit_arr_elem_addr(g, pir_emit_container_checked_dp(pe, e0, areg, e1, il), il, n * 8) }
+  qbe_emit_flat_store_rc_two_phase(g, ep, fregs, ftys, deferred, areg)
+}
+
+///|
 /// `pir_try_emit_seq_opts` step 3 without a move: a fused `let t = agg; arr.push(t)`
 /// (`step == 2`) still pushes `agg` itself; a plain push is left to the caller.
 fn qbe_pir_push_fallback(pe : PirEmit, step : Int, push_st : LStmt) -> Int {
