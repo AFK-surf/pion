@@ -1258,11 +1258,7 @@ fn pir_opt_inline_block_in(
                   cand.body
                 } else {
                   pir_ensure_used_names(ctx)
-                  let mut cpi = 0
-                  while cpi < cand.lfn.params.length() {
-                    ctx.used_names.set(cand.lfn.params[cpi].name, true)
-                    cpi = cpi + 1
-                  }
+                  for cp in cand.lfn.params { ctx.used_names.set(cp.name, true) }
                   pir_collect_all_names_block(cand.body, ctx.used_names)
                   let cand_mut_vars : Map[String, Bool] = Map([])
                   let cand_if_writes : Map[String, Int] = Map([])
@@ -1333,24 +1329,18 @@ fn pir_opt_inline_block_in(
                 }
                 let pfx = pir_alloc_fresh_prefix(ctx, "__inl", body_opt, param_names, subst)
                 let clo_subst : Map[String, LExpr] = Map([])
-                let mut ci_idx = 0
-                while ci_idx < clo_param_idxs.length() {
-                  let idx_p = clo_param_idxs[ci_idx]
+                for idx_p in clo_param_idxs {
                   match args[idx_p] {
                     AVal(ae) => clo_subst.set(pfx + cand.lfn.params[idx_p].name, ae)
                     AMut(_) => ()
                   }
-                  ci_idx = ci_idx + 1
                 }
-                let mut li_idx = 0
-                while li_idx < let_param_idxs.length() {
-                  let idx_p = let_param_idxs[li_idx]
+                for idx_p in let_param_idxs {
                   let p = cand.lfn.params[idx_p]
                   match args[idx_p] {
                     AVal(ae) => out.push(LSLet(pfx + p.name, p.ty, ae))
                     AMut(_) => ()
                   }
-                  li_idx = li_idx + 1
                 }
                 // Forward caller `dest` directly into a single-def top-level
                 // return local so `let tok = advance(p)` avoids a redundant
@@ -1432,13 +1422,11 @@ fn pir_opt_inline_block_in(
         )
       LSMatch(sc, st, arms, dest, ty) => {
         let narms : Array[LArm] = []
-        let mut j = 0
-        while j < arms.length() {
+        for arm in arms {
           narms.push(LArm::{
-            pat: arms[j].pat,
-            body: pir_opt_inline_block_in(ctx, arms[j].body, cur_mut_vars, loop_depth, norm_active),
+            pat: arm.pat,
+            body: pir_opt_inline_block_in(ctx, arm.body, cur_mut_vars, loop_depth, norm_active),
           })
-          j = j + 1
         }
         out.push(LSMatch(sc, st, narms, dest, ty))
       }
@@ -2191,6 +2179,20 @@ fn pir_fn_no_arr_mut_vis(g : QbeGen, lg : LG, key : String, req_kind : Int, mut_
 }
 
 ///|
+fn pir_blocked_name(name : String, tmp : String, mut_root : String) -> Bool {
+  (tmp.length() > 0 && name == tmp) || (mut_root.length() > 0 && name == mut_root)
+}
+
+///|
+fn pir_any_blocked_name(names : Array[String], tmp : String, mut_root : String) -> Bool {
+  if tmp.length() == 0 && mut_root.length() == 0 { return false }
+  for nm in names {
+    if pir_blocked_name(nm, tmp, mut_root) { return true }
+  }
+  false
+}
+
+///|
 fn pir_arr_borrow_scan_expr(g : QbeGen, lg : LG, e : LExpr, tmp : String, arr_kind : Int, arr_elem_ty : Ty, vis : Array[String], st : Array[Int]) -> Bool {
   match e {
     LVar(_, _) | LLit(_, _, _) | LConstRef(_, _) | LFnRef(_, _, _) => true
@@ -2207,39 +2209,26 @@ fn pir_arr_borrow_scan_expr(g : QbeGen, lg : LG, e : LExpr, tmp : String, arr_ki
       pir_arr_borrow_scan_expr(g, lg, el, tmp, arr_kind, arr_elem_ty, vis, st)
     LPure(pname, args, _) => {
       if (arr_kind & 96) != 0 {
-        let mut ci = 0
-        while ci < args.length() {
-          match l_expr_ty(args[ci]) {
-            TFn(_, _) | TDynTrait(_) => return false
-            _ => ()
-          }
-          ci = ci + 1
+        for a in args {
+          match l_expr_ty(a) { TFn(_, _) | TDynTrait(_) => return false; _ => () }
         }
       }
       let a0 = if args.length() > 0 { l_expr_ty(args[0]) } else { TUnit }
       if !pir_builtin_arr_borrow_safe(g, pname, a0, arr_kind, arr_elem_ty) { return false }
-      let mut i = 0
-      while i < args.length() {
-        if !pir_arr_borrow_scan_expr(g, lg, args[i], tmp, arr_kind, arr_elem_ty, vis, st) { return false }
-        i = i + 1
+      for a in args {
+        if !pir_arr_borrow_scan_expr(g, lg, a, tmp, arr_kind, arr_elem_ty, vis, st) { return false }
       }
       true
     }
     LCtor(_, _, es, _) | LStruct(_, es, _) | LTuple(es, _) | LArrayLit(es, _) => {
-      let mut i = 0
-      while i < es.length() {
-        if !pir_arr_borrow_scan_expr(g, lg, es[i], tmp, arr_kind, arr_elem_ty, vis, st) { return false }
-        i = i + 1
+      for ex in es {
+        if !pir_arr_borrow_scan_expr(g, lg, ex, tmp, arr_kind, arr_elem_ty, vis, st) { return false }
       }
       true
     }
     LClosure(_, _, caps, _, _, _) => {
       if tmp.length() > 0 {
-        let mut i = 0
-        while i < caps.length() {
-          if caps[i].0 == tmp { return false }
-          i = i + 1
-        }
+        for cap in caps { if cap.0 == tmp { return false } }
       }
       true
     }
@@ -2271,7 +2260,7 @@ fn pir_arr_borrow_scan_stmts(
     st[1] = rem
     match stmts[i] {
       LSLet(n, ty, e) => {
-        if (check_tmp && n == tmp) || (check_mut && n == mut_root) ||
+        if pir_blocked_name(n, tmp, mut_root) ||
           !pir_arr_borrow_scan_expr(g, lg, e, tmp, sub_kind, arr_elem_ty, vis, st) {
           return false
         }
@@ -2300,20 +2289,14 @@ fn pir_arr_borrow_scan_stmts(
         }
       }
       LSAssign(n, e) =>
-        if (check_tmp && n == tmp) || (check_mut && n == mut_root) ||
+        if pir_blocked_name(n, tmp, mut_root) ||
           !pir_arr_borrow_scan_expr(g, lg, e, tmp, sub_kind, arr_elem_ty, vis, st) {
           return false
         }
-      LSLetTuple(ns, _, e) => {
-        if check_tmp || check_mut {
-          let mut j = 0
-          while j < ns.length() {
-            if (check_tmp && ns[j] == tmp) || (check_mut && ns[j] == mut_root) { return false }
-            j = j + 1
-          }
+      LSLetTuple(ns, _, e) =>
+        if pir_any_blocked_name(ns, tmp, mut_root) || !pir_arr_borrow_scan_expr(g, lg, e, tmp, sub_kind, arr_elem_ty, vis, st) {
+          return false
         }
-        if !pir_arr_borrow_scan_expr(g, lg, e, tmp, sub_kind, arr_elem_ty, vis, st) { return false }
-      }
       LSSetField(_, _, path, _, e) => {
         let wf = if path.length() > 0 { path[path.length() - 1] } else { "" }
         let wf_hit = no_field_mut && !single_last_stmt && pir_needs_rc(g, l_expr_ty(e)) &&
@@ -2323,17 +2306,9 @@ fn pir_arr_borrow_scan_stmts(
       LSReturn(e) | LSAssert(e, _, _) =>
         if !pir_arr_borrow_scan_expr(g, lg, e, tmp, sub_kind, arr_elem_ty, vis, st) { return false }
       LSCall(dest, _, callee, args, mut_outs, _, _) => {
-        if (check_tmp && dest == tmp) || (check_mut && dest == mut_root) { return false }
-        if check_tmp || check_mut {
-          let mut mi = 0
-          while mi < mut_outs.length() {
-            if (check_tmp && mut_outs[mi] == tmp) || (check_mut && mut_outs[mi] == mut_root) { return false }
-            mi = mi + 1
-          }
-        }
-        let mut ai = 0
-        while ai < args.length() {
-          match args[ai] {
+        if pir_blocked_name(dest, tmp, mut_root) || pir_any_blocked_name(mut_outs, tmp, mut_root) { return false }
+        for arg in args {
+          match arg {
             AVal(ae) => if !pir_arr_borrow_scan_expr(g, lg, ae, tmp, sub_kind, arr_elem_ty, vis, st) { return false }
             AMut(ae) =>
               if (check_tmp && l_expr_mentions(ae, tmp)) ||
@@ -2342,18 +2317,15 @@ fn pir_arr_borrow_scan_stmts(
                 return false
               }
           }
-          ai = ai + 1
         }
         match callee {
           CBuiltin(bname) => {
             if (sub_kind & 96) != 0 {
-              let mut ci = 0
-              while ci < args.length() {
-                match l_expr_ty(match args[ci] { AVal(x) | AMut(x) => x }) {
+              for arg in args {
+                match l_expr_ty(match arg { AVal(x) | AMut(x) => x }) {
                   TFn(_, _) | TDynTrait(_) => return false
                   _ => ()
                 }
-                ci = ci + 1
               }
             }
             let a0 = if args.length() > 0 { l_expr_ty(match args[0] { AVal(x) | AMut(x) => x }) } else { TUnit }
@@ -2371,7 +2343,7 @@ fn pir_arr_borrow_scan_stmts(
         }
       }
       LSIf(c, tb, eb, dest, _) => {
-        if (check_tmp && dest == tmp) || (check_mut && dest == mut_root) ||
+        if pir_blocked_name(dest, tmp, mut_root) ||
           !pir_arr_borrow_scan_expr(g, lg, c, tmp, sub_kind, arr_elem_ty, vis, st) {
           return false
         }
@@ -2385,7 +2357,7 @@ fn pir_arr_borrow_scan_stmts(
         if d1 > st[2] { st[2] = d1 }
       }
       LSMatch(sc, _, arms, dest, _) => {
-        if (check_tmp && dest == tmp) || (check_mut && dest == mut_root) ||
+        if pir_blocked_name(dest, tmp, mut_root) ||
           !pir_arr_borrow_scan_expr(g, lg, sc, tmp, sub_kind, arr_elem_ty, vis, st) {
           return false
         }
@@ -2522,6 +2494,12 @@ fn pir_expr_has_user_eq(g : QbeGen, e : LExpr) -> Bool {
 }
 
 ///|
+fn pir_loop_disq_name(pe : PirEmit, n : String, disq_arrs : Map[String, Bool], loop_fresh : Map[String, Bool]) -> Unit {
+  if pe.ssa_vals.contains(n) { disq_arrs.set(n, true) }
+  if loop_fresh.length() > 0 { loop_fresh.remove(n) }
+}
+
+///|
 /// Scans a loop body to classify container variables eligible for loop-invariant
 /// `(len, data_ptr)` header hoisting (`Array`, `FixedArray`, `ImmArray`, `Bytes`,
 /// `String`).
@@ -2571,16 +2549,12 @@ fn pir_loop_scan_block(
       LSLetTuple(ns, _, init) => {
         if !opaque_flag[0] && pir_expr_has_user_eq(pe.g, init) { opaque_flag[0] = true }
         pir_loop_scan_expr_flds(pe.g, init, scalar_cands, scalar_flds, used_counts, weight)
-        for nm in ns {
-          if pe.ssa_vals.contains(nm) { disq_arrs.set(nm, true) }
-          if loop_fresh.length() > 0 { loop_fresh.remove(nm) }
-        }
+        for nm in ns { pir_loop_disq_name(pe, nm, disq_arrs, loop_fresh) }
       }
       LSAssign(n, rhs) => {
         if !opaque_flag[0] && pir_expr_has_user_eq(pe.g, rhs) { opaque_flag[0] = true }
         pir_loop_scan_expr_flds(pe.g, rhs, scalar_cands, scalar_flds, used_counts, weight)
-        if pe.ssa_vals.contains(n) { disq_arrs.set(n, true) }
-        if loop_fresh.length() > 0 { loop_fresh.remove(n) }
+        pir_loop_disq_name(pe, n, disq_arrs, loop_fresh)
       }
       LSSetField(_, _, path, _, e) => {
         if !opaque_flag[0] && pir_expr_has_user_eq(pe.g, e) { opaque_flag[0] = true }
@@ -2599,16 +2573,10 @@ fn pir_loop_scan_block(
             }
           }
         }
-        if dest.length() > 0 {
-          if pe.ssa_vals.contains(dest) { disq_arrs.set(dest, true) }
-          if loop_fresh.length() > 0 { loop_fresh.remove(dest) }
-        }
+        if dest.length() > 0 { pir_loop_disq_name(pe, dest, disq_arrs, loop_fresh) }
         if mut_outs.length() > 0 {
           opaque_flag[0] = true
-          for mo in mut_outs {
-            if pe.ssa_vals.contains(mo) { disq_arrs.set(mo, true) }
-            if loop_fresh.length() > 0 { loop_fresh.remove(mo) }
-          }
+          for mo in mut_outs { pir_loop_disq_name(pe, mo, disq_arrs, loop_fresh) }
         }
         match callee {
           CClosure(_) => opaque_flag[0] = true
@@ -2630,21 +2598,20 @@ fn pir_loop_scan_block(
                 _ => if args.length() > 0 { opaque_flag[0] = true }
               }
             } else if is_hdr_use && args.length() > 0 {
-              match args[0] {
-                AVal(LVar(aname, _)) => {
-                  let prev = used_counts.get(aname).unwrap_or(0)
-                  if prev == 0 { used_arrs.push(aname) }
-                  used_counts.set(aname, prev + weight)
-                  if writes { used_counts.set(aname + "#set", 1) }
-                }
+              let k = match args[0] {
+                AVal(LVar(aname, _)) => aname
                 AVal(LField(LVar(vname, _), fname, sty, fty)) if sty is TStruct(_, _) => {
-                  let k = vname + "." + fname
-                  let prev = used_counts.get(k).unwrap_or(0)
-                  if prev == 0 { used_arrs.push(k); field_cands.set(k, (vname, fname, sty, fty)) }
-                  used_counts.set(k, prev + weight)
-                  if writes { used_counts.set(k + "#set", 1) }
+                  let fk = vname + "." + fname
+                  if !used_counts.contains(fk) { field_cands.set(fk, (vname, fname, sty, fty)) }
+                  fk
                 }
-                _ => ()
+                _ => ""
+              }
+              if k.length() > 0 {
+                let prev = used_counts.get(k).unwrap_or(0)
+                if prev == 0 { used_arrs.push(k) }
+                used_counts.set(k, prev + weight)
+                if writes { used_counts.set(k + "#set", 1) }
               }
             } else if is_arr_resize && args.length() > 0 {
               let aexpr = pir_arg_expr(args[0])
@@ -2670,10 +2637,7 @@ fn pir_loop_scan_block(
       LSIf(cond, tb, eb, dest, _) => {
         if !opaque_flag[0] && pir_expr_has_user_eq(pe.g, cond) { opaque_flag[0] = true }
         pir_loop_scan_expr_flds(pe.g, cond, scalar_cands, scalar_flds, used_counts, weight)
-        if dest.length() > 0 {
-          if pe.ssa_vals.contains(dest) { disq_arrs.set(dest, true) }
-          if loop_fresh.length() > 0 { loop_fresh.remove(dest) }
-        }
+        if dest.length() > 0 { pir_loop_disq_name(pe, dest, disq_arrs, loop_fresh) }
         let is_while_guard = dest.length() == 0 && eb.stmts.length() == 1 && (eb.tail is None) && (eb.stmts[0] is LSBreak)
         let is_and_rhs = dest.length() > 0 && eb.stmts.length() == 0 && (match eb.tail { Some(LLit("bool", "false", _)) => true; _ => false })
         let tb_w = if is_while_guard || is_and_rhs { weight } else { 1 }
@@ -2683,10 +2647,7 @@ fn pir_loop_scan_block(
       LSMatch(scrut, _, arms, dest, _) => {
         if !opaque_flag[0] && pir_expr_has_user_eq(pe.g, scrut) { opaque_flag[0] = true }
         pir_loop_scan_expr_flds(pe.g, scrut, scalar_cands, scalar_flds, used_counts, weight)
-        if dest.length() > 0 {
-          if pe.ssa_vals.contains(dest) { disq_arrs.set(dest, true) }
-          if loop_fresh.length() > 0 { loop_fresh.remove(dest) }
-        }
+        if dest.length() > 0 { pir_loop_disq_name(pe, dest, disq_arrs, loop_fresh) }
         for arm in arms {
           pir_loop_scan_pat_binds(arm.pat, pe.ssa_vals, disq_arrs, loop_fresh)
           pir_loop_scan_block(pe, arm.body, used_arrs, used_counts, field_cands, disq_arrs, loop_fresh, resized_etys, opaque_flag, mutated_flds, scalar_cands, scalar_flds, 1, allow_exit)

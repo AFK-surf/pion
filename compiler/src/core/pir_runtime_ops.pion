@@ -36,56 +36,24 @@ fn pir_is_data_ptr_builtin(bname : String) -> Bool {
 
 ///|
 fn pir_is_runtime_op_builtin(name : String, nargs : Int) -> Bool {
-  if pir_is_view_conc_builtin(name, nargs) || pir_is_weak_builtin(name) {
-    return true
-  }
-  if starts_with_str(name, "Pion.World.") {
-    return is_world_builtin(slice_str(name, 11, name.length()))
-  }
-  if starts_with_str(name, "Pion.RtPrim.") {
-    return match rt_prim_info(slice_str(name, 12, name.length())) {
-      Some(_) => true
-      None => false
-    }
-  }
+  if pir_is_view_conc_builtin(name, nargs) || pir_is_weak_builtin(name) { return true }
+  if starts_with_str(name, "Pion.World.") { return is_world_builtin(slice_str(name, 11, name.length())) }
+  if starts_with_str(name, "Pion.RtPrim.") { return rt_prim_info(slice_str(name, 12, name.length())) is Some(_) }
   if starts_with_str(name, "Pion.Math.") {
     let m = slice_str(name, 10, name.length())
-    if nargs == 1 {
-      return pir_is_math_unary_builtin(m)
-    }
-    if nargs == 2 {
-      return m == "math_pow" || m == "math_atan2"
-    }
-    return false
+    return (nargs == 1 && pir_is_math_unary_builtin(m)) || (nargs == 2 && (m == "math_pow" || m == "math_atan2"))
   }
-  if name == "Pion.Sha256Hex" || name == "Pion.FsMmapRo" || name == "Pion.BlackBox" {
-    return nargs == 1
+  if name == "Pion.Panic" { return nargs <= 1 }
+  if starts_with_str(name, "Pion.Dyn.call:") { return nargs >= 1 }
+  if nargs == 1 {
+    return name == "Pion.Sha256Hex" || name == "Pion.FsMmapRo" || name == "Pion.BlackBox" ||
+      name == "Pion.Bench.begin" || pir_is_data_ptr_builtin(name)
   }
-  if name == "Pion.FsWriteAtomicBytes" || name == "Pion.PhysicalEqual" || name == "Pion.DebugAssert" {
-    return nargs == 2
+  if nargs == 2 {
+    return name == "Pion.FsWriteAtomicBytes" || name == "Pion.PhysicalEqual" || name == "Pion.DebugAssert" ||
+      name == "Pion.Bench.end" || name == "Pion.Ptr.read_f64" || name == "Pion.Ptr.read_f32" || name == "Pion.Ptr.read_float"
   }
-  if name == "Pion.Panic" {
-    return nargs <= 1
-  }
-  if pir_is_data_ptr_builtin(name) {
-    return nargs == 1
-  }
-  if name == "Pion.Ptr.read_f64" || name == "Pion.Ptr.read_f32" || name == "Pion.Ptr.read_float" {
-    return nargs == 2
-  }
-  if name == "Pion.Ptr.write_f64" || name == "Pion.Ptr.write_f32" || name == "Pion.Ptr.write_float" {
-    return nargs == 3
-  }
-  if starts_with_str(name, "Pion.Dyn.call:") {
-    return nargs >= 1
-  }
-  if name == "Pion.Bench.begin" {
-    return nargs == 1
-  }
-  if name == "Pion.Bench.end" {
-    return nargs == 2
-  }
-  false
+  nargs == 3 && (name == "Pion.Ptr.write_f64" || name == "Pion.Ptr.write_f32" || name == "Pion.Ptr.write_float")
 }
 
 ///|
@@ -231,6 +199,24 @@ fn pir_emit_fs_result(g : QbeGen, ok_w : String, lp : String, ok_v : String, ok_
 }
 
 ///|
+fn pir_emit_bench_prof_toggle(g : QbeGen, cond : String, on : Bool) -> Unit {
+  if g.bench_loop_mode != 2 { return }
+  let lp = if on { "bp_on" } else { "bp_off" }
+  let l_do = qbe_lbl(g, lp)
+  let l_skip = qbe_lbl(g, lp + "s")
+  qbe_emit_term(g, "jnz " + cond + ", " + l_do + ", " + l_skip)
+  qbe_emit_lbl(g, l_do)
+  if on {
+    qbe_emit(g, "call $pion_prof_reset()")
+    qbe_emit(g, "call $pion_prof_resume()")
+  } else {
+    qbe_emit(g, "call $pion_prof_pause()")
+  }
+  qbe_emit_term(g, "jmp " + l_skip)
+  qbe_emit_lbl(g, l_skip)
+}
+
+///|
 fn pir_emit_runtime_op_builtin(
   pe : PirEmit,
   bname : String,
@@ -345,16 +331,11 @@ fn pir_emit_runtime_op_builtin(
     let r = qbe_tmp(g)
     qbe_emit(g, r + " =l add " + arg_vals[0] + ", 8")
     qval(r, TPtr)
-  } else if bname == "Pion.Ptr.bytes_data_ptr" {
+  } else if bname == "Pion.Ptr.bytes_data_ptr" || bname == "Pion.Ptr.array_data_ptr" || bname == "Pion.Ptr.fixed_array_data_ptr" {
+    let off = if bname == "Pion.Ptr.bytes_data_ptr" { ", 16" } else { ", 24" }
     let p = qbe_tmp(g)
     let r = qbe_tmp(g)
-    qbe_emit(g, p + " =l add " + arg_vals[0] + ", 16")
-    qbe_emit(g, r + " =l loadl " + p)
-    qval(r, TPtr)
-  } else if bname == "Pion.Ptr.array_data_ptr" || bname == "Pion.Ptr.fixed_array_data_ptr" {
-    let p = qbe_tmp(g)
-    let r = qbe_tmp(g)
-    qbe_emit(g, p + " =l add " + arg_vals[0] + ", 24")
+    qbe_emit(g, p + " =l add " + arg_vals[0] + off)
     qbe_emit(g, r + " =l loadl " + p)
     qval(r, TPtr)
   } else if starts_with_str(bname, "Pion.Ptr.read_f") {
@@ -421,42 +402,24 @@ fn pir_emit_runtime_op_builtin(
       mi = mi + 1
     }
     qbe_emit_dyn_method_call_vals(g, arg_vals[0], tname, mname, m_vals, m_tys)
-  } else if bname == "Pion.Bench.begin" {
-    if g.bench_loop_mode > 0 {
+  } else if bname == "Pion.Bench.begin" || bname == "Pion.Bench.end" {
+    let is_begin = bname == "Pion.Bench.begin"
+    if g.bench_loop_mode <= 0 {
+      qval("0", if is_begin { TInt64 } else { TUnit })
+    } else if is_begin {
       let b_t0 = qbe_tmp(g)
       qbe_emit(g, b_t0 + " =l call $pion_clock_monotonic_us()")
-      if g.bench_loop_mode == 2 {
-        let l_pon = qbe_lbl(g, "bp_on")
-        let l_pskip = qbe_lbl(g, "bp_ons")
-        qbe_emit_term(g, "jnz " + arg_vals[0] + ", " + l_pon + ", " + l_pskip)
-        qbe_emit_lbl(g, l_pon)
-        qbe_emit(g, "call $pion_prof_reset()")
-        qbe_emit(g, "call $pion_prof_resume()")
-        qbe_emit_term(g, "jmp " + l_pskip)
-        qbe_emit_lbl(g, l_pskip)
-      }
+      pir_emit_bench_prof_toggle(g, arg_vals[0], true)
       qval(b_t0, TInt64)
     } else {
-      qval("0", TInt64)
-    }
-  } else if bname == "Pion.Bench.end" {
-    if g.bench_loop_mode > 0 {
-      if g.bench_loop_mode == 2 {
-        let l_poff = qbe_lbl(g, "bp_off")
-        let l_poffs = qbe_lbl(g, "bp_offs")
-        qbe_emit_term(g, "jnz " + arg_vals[1] + ", " + l_poff + ", " + l_poffs)
-        qbe_emit_lbl(g, l_poff)
-        qbe_emit(g, "call $pion_prof_pause()")
-        qbe_emit_term(g, "jmp " + l_poffs)
-        qbe_emit_lbl(g, l_poffs)
-      }
+      pir_emit_bench_prof_toggle(g, arg_vals[1], false)
       let b_t1 = qbe_tmp(g)
       let b_dt = qbe_tmp(g)
       qbe_emit(g, b_t1 + " =l call $pion_clock_monotonic_us()")
       qbe_emit(g, b_dt + " =l sub " + b_t1 + ", " + arg_vals[0])
       qbe_emit(g, "storel " + b_dt + ", $__pion_bench_elapsed_us")
+      qval("0", TUnit)
     }
-    qval("0", TUnit)
   } else {
     panic("pir internal error: unknown runtime op builtin " + bname)
   }

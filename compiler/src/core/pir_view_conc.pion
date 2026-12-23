@@ -443,11 +443,7 @@ fn lb_default_unres_res(t : Ty) -> Ty {
     TMutex(TArray(TError)) => TMutex(TArray(TInt))
     TTuple(es) => {
       let out : Array[Ty] = []
-      let mut i = 0
-      while i < es.length() {
-        out.push(lb_default_unres_res(es[i]))
-        i = i + 1
-      }
+      for el in es { out.push(lb_default_unres_res(el)) }
       TTuple(out)
     }
     TOption(inner) => TOption(lb_default_unres_res(inner))
@@ -467,23 +463,11 @@ fn pir_ty_uses_tparam(t : Ty, name : String) -> Bool {
     TMap(k, v) | TResult(k, v) =>
       pir_ty_uses_tparam(k, name) || pir_ty_uses_tparam(v, name)
     TStruct(_, args) | TEnum(_, args) | TTuple(args) => {
-      let mut i = 0
-      while i < args.length() {
-        if pir_ty_uses_tparam(args[i], name) {
-          return true
-        }
-        i = i + 1
-      }
+      for a in args { if pir_ty_uses_tparam(a, name) { return true } }
       false
     }
     TFn(ps, r) => {
-      let mut i = 0
-      while i < ps.length() {
-        if pir_ty_uses_tparam(ps[i], name) {
-          return true
-        }
-        i = i + 1
-      }
+      for p in ps { if pir_ty_uses_tparam(p, name) { return true } }
       pir_ty_uses_tparam(r, name)
     }
     _ => false
@@ -495,13 +479,7 @@ fn pir_ty_uses_tparam(t : Ty, name : String) -> Bool {
 /// `finfo`. Unbound return-only type params (e.g. `halt_saying[T](...) -> T`)
 /// are safely defaulted to `TUnit` when unconstrained at a call site.
 fn lb_tparam_in_params(finfo : FnInfo, tp_name : String) -> Bool {
-  let mut i = 0
-  while i < finfo.param_tys.length() {
-    if pir_ty_uses_tparam(finfo.param_tys[i], tp_name) {
-      return true
-    }
-    i = i + 1
-  }
+  for pt in finfo.param_tys { if pir_ty_uses_tparam(pt, tp_name) { return true } }
   false
 }
 
@@ -766,6 +744,36 @@ fn lb_cond_flat_emit_chunk_body(
 }
 
 ///|
+fn lb_cond_flat_next_is(terms : Array[Expr], start : Int) -> Int {
+  let mut k = start
+  while k < terms.length() {
+    match terms[k] { EIs(_, _, _) => break; _ => k = k + 1 }
+  }
+  k
+}
+
+///|
+fn lb_cond_flat_unwrap_range(
+  b : LB,
+  slot_order : Array[String],
+  slot_map : Map[String, (String, Ty)],
+  terms : Array[Expr],
+  start : Int,
+  end_idx : Int,
+  skip : String,
+) -> Unit {
+  if slot_order.length() == 0 { return }
+  let used : Map[String, Bool] = Map([])
+  let mut ui = start
+  while ui < end_idx {
+    lint_collect_idents_expr(used, terms[ui])
+    ui = ui + 1
+  }
+  if skip.length() > 0 { used.remove(skip) }
+  lb_cond_flat_unwrap_used(b, slot_order, slot_map, used)
+}
+
+///|
 fn lb_is_arms(pat : Pattern, code : LCode, wild_sp : Span, none_mty : Option[Ty]) -> Array[LMArm] {
   let fail_code = match none_mty {
     Some(mty) => LCValue(LCtor("Option", "None", [], mty))
@@ -848,30 +856,15 @@ fn lb_cond_branch_flat(
             new_binds.push((bn, slot_v, bt))
             // Fuse the first chunk of immediately-following non-`is` terms into
             // the `Some(bn)` arm so `o is Some(a) && a >= 0` needs only 1 match.
-            let mut run_end = idx + 1
-            while run_end < terms.length() {
-              match terms[run_end] {
-                EIs(_, _, _) => break
-                _ => run_end = run_end + 1
-              }
-            }
+            let run_end = lb_cond_flat_next_is(terms, idx + 1)
             let bind_v = lb_fresh(b, bn)
             b.var_tys.set(bind_v, bt)
             lb_open(b)
             lb_emit(b, LSAssign(slot_v, src_opt))
             if run_end > idx + 1 {
               lb_push_scope(b)
-              if slot_order.length() > 0 {
-                let scan_end = if idx + 33 < run_end { idx + 33 } else { run_end }
-                let used : Map[String, Bool] = Map([])
-                let mut ui = idx + 1
-                while ui < scan_end {
-                  lint_collect_idents_expr(used, terms[ui])
-                  ui = ui + 1
-                }
-                used.remove(bn)
-                lb_cond_flat_unwrap_used(b, slot_order, slot_map, used)
-              }
+              let scan_end = if idx + 33 < run_end { idx + 33 } else { run_end }
+              lb_cond_flat_unwrap_range(b, slot_order, slot_map, terms, idx + 1, scan_end, bn)
               b.scopes[b.scopes.length() - 1].set(bn, bind_v)
               next_idx = lb_cond_flat_emit_chunk_body(b, terms, idx + 1, run_end, fail_blk, empty_blk)
               lb_pop_scope(b)
@@ -891,11 +884,9 @@ fn lb_cond_branch_flat(
         } else {
           let es : Array[Expr] = []
           let bts : Array[Ty] = []
-          let mut bi = 0
-          while bi < binds.length() {
-            es.push(EIdent(binds[bi].0, EMPTY_SPAN))
-            bts.push(binds[bi].1)
-            bi = bi + 1
+          for bd in binds {
+            es.push(EIdent(bd.0, EMPTY_SPAN))
+            bts.push(bd.1)
           }
           let tty = TTuple(bts)
           let mty = TOption(tty)
@@ -905,9 +896,8 @@ fn lb_cond_branch_flat(
           b.var_tys.set(dest_t, tty)
           let tns : Array[String] = []
           let assign_stmts : Array[LStmt] = []
-          bi = 0
-          while bi < binds.length() {
-            let bn = binds[bi].0
+          for bi, bd in binds {
+            let bn = bd.0
             let bt = bts[bi]
             let tn = lb_fresh(b, "__and_el")
             b.var_tys.set(tn, bt)
@@ -922,14 +912,9 @@ fn lb_cond_branch_flat(
             } else {
               new_binds.push((bn, "", bt))
             }
-            bi = bi + 1
           }
           let unpack_stmts : Array[LStmt] = [LSLetTuple(tns, bts, LVar(dest_t, tty))]
-          let mut ai = 0
-          while ai < assign_stmts.length() {
-            unpack_stmts.push(assign_stmts[ai])
-            ai = ai + 1
-          }
+          for ast in assign_stmts { unpack_stmts.push(ast) }
           let larms : Array[LArm] = [
             LArm::{
               pat: LPCtor("Option", "Some", [LPVar(dest_t, tty)]),
@@ -941,61 +926,33 @@ fn lb_cond_branch_flat(
         }
         lb_pop_scope(b)
         let step_blk = lb_close(b, None)
-        let mut nsi = 0
-        while nsi < new_slots.length() {
-          let (sv_n, sv_t) = new_slots[nsi]
-          lb_emit(b, LSLet(sv_n, sv_t, LCtor("Option", "None", [], sv_t)))
-          nsi = nsi + 1
+        for ns in new_slots {
+          lb_emit(b, LSLet(ns.0, ns.1, LCtor("Option", "None", [], ns.1)))
         }
         if first_step {
-          let mut si = 0
-          while si < step_blk.stmts.length() {
-            lb_emit(b, step_blk.stmts[si])
-            si = si + 1
-          }
+          for st in step_blk.stmts { lb_emit(b, st) }
           first_step = false
         } else {
           lb_emit(b, LSIf(LVar(ok_v, TBool), step_blk, empty_blk, "", TUnit))
         }
-        let mut nbi = 0
-        while nbi < new_binds.length() {
-          let (bn, sv_n, bt) = new_binds[nbi]
-          lb_cond_flat_record_slot(slot_order, slot_map, bn, sv_n, bt)
-          nbi = nbi + 1
+        for nb in new_binds {
+          lb_cond_flat_record_slot(slot_order, slot_map, nb.0, nb.1, nb.2)
         }
         idx = next_idx
       }
       _ => {
-        let mut end_idx = idx
-        while end_idx < terms.length() {
-          match terms[end_idx] {
-            EIs(_, _, _) => break
-            _ => end_idx = end_idx + 1
-          }
-        }
+        let end_idx = lb_cond_flat_next_is(terms, idx)
         let mut k = idx
         while k < end_idx {
           lb_open(b)
           lb_push_scope(b)
-          if slot_order.length() > 0 {
-            let scan_end = if k + 32 < end_idx { k + 32 } else { end_idx }
-            let used : Map[String, Bool] = Map([])
-            let mut ui = k
-            while ui < scan_end {
-              lint_collect_idents_expr(used, terms[ui])
-              ui = ui + 1
-            }
-            lb_cond_flat_unwrap_used(b, slot_order, slot_map, used)
-          }
+          let scan_end = if k + 32 < end_idx { k + 32 } else { end_idx }
+          lb_cond_flat_unwrap_range(b, slot_order, slot_map, terms, k, scan_end, "")
           k = lb_cond_flat_emit_chunk_body(b, terms, k, end_idx, fail_blk, empty_blk)
           lb_pop_scope(b)
           let chunk_blk = lb_close(b, None)
           if first_step {
-            let mut ci = 0
-            while ci < chunk_blk.stmts.length() {
-              lb_emit(b, chunk_blk.stmts[ci])
-              ci = ci + 1
-            }
+            for st in chunk_blk.stmts { lb_emit(b, st) }
             first_step = false
           } else {
             lb_emit(b, LSIf(LVar(ok_v, TBool), chunk_blk, empty_blk, "", TUnit))
@@ -1013,11 +970,7 @@ fn lb_cond_branch_flat(
     lb_cond_flat_unwrap_used(b, slot_order, slot_map, then_used)
   }
   let tb_inner = lb_code_block(b, then_c, ty)
-  let mut tsi = 0
-  while tsi < tb_inner.stmts.length() {
-    lb_emit(b, tb_inner.stmts[tsi])
-    tsi = tsi + 1
-  }
+  for st in tb_inner.stmts { lb_emit(b, st) }
   lb_pop_scope(b)
   let then_blk = lb_close(b, tb_inner.tail)
   let eb = lb_code_block(b, else_c, ty)
