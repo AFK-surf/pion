@@ -2276,9 +2276,11 @@ fn check_call_expr(
           Some(e) if ty_has_unresolved(vty) && !ty_has_unresolved(e) && ty_compat(e, vty) => e
           _ => vty
         }
-        if !had_named &&
-          (ty_has_unresolved(final_inner) || !check_mutex_value(tc, env, args[0], final_inner)) {
-          check_shared_new(tc, TMutex(final_inner), sp, "Mutex")
+        if !had_named {
+          let rejected = check_mutex_value(tc, env, args[0], final_inner)
+          if !rejected || ty_has_unresolved(final_inner) {
+            check_shared_new(tc, TMutex(final_inner), sp, "Mutex")
+          }
         }
         return TMutex(final_inner)
       }
@@ -3963,7 +3965,15 @@ fn check_closure_expr(
   expected : Option[Ty],
 ) -> Ty {
   tc_note_mut_captures(tc, env, sp, params, body)
-  let cl_cache_key = closure_build_cache_key(tc, env, sp, params, body, expected)
+  let mutex_callback = env.next_mutex_callback
+  env.next_mutex_callback = false
+  let mutex_update = env.next_mutex_update
+  env.next_mutex_update = false
+  let cl_cache_key = if mutex_callback || env.mutex_borrows is Some(_) {
+    None
+  } else {
+    closure_build_cache_key(tc, env, sp, params, body, expected)
+  }
   match cl_cache_key {
     Some(ck) =>
       match tc.closure_check_cache.get(ck) {
@@ -4092,7 +4102,36 @@ fn check_closure_expr(
     }
     j = j + 1
   }
+  let saved_mutex_borrows = env.mutex_borrows
+  let saved_borrow_exprs = env.mutex_borrow_exprs
+  let saved_update_returns = env.mutex_update_returns
+  env.mutex_update_returns = None
+  if mutex_callback && params.length() == 1 {
+    let borrow = (params[0].name, env_depth(env) - 1)
+    if saved_borrow_exprs is None { env.mutex_borrow_exprs = Some(Map([])) }
+    if mutex_update {
+      let returns : Map[String, Bool] = Map([])
+      match mutex_tail_expr(body) {
+        Some(tail) => mutex_mark_update_returns(tail, returns)
+        None => ()
+      }
+      env.mutex_update_returns = Some((borrow.0, borrow.1, returns))
+    }
+    env.mutex_borrows = Some(match saved_mutex_borrows {
+      Some(borrows) => { borrows.push(borrow); borrows }
+      None => [borrow]
+    })
+  }
   let body_ty = check_stmts(tc, env, body, ret_opt)
+  env.mutex_update_returns = saved_update_returns
+  env.mutex_borrow_exprs = saved_borrow_exprs
+  if mutex_callback && params.length() == 1 {
+    match saved_mutex_borrows {
+      Some(borrows) => { let _ = borrows.pop() }
+      None => ()
+    }
+    env.mutex_borrows = saved_mutex_borrows
+  }
   match ret_opt {
     Some(TNever) =>
       if !stmts_diverge(tc, env, body, 1, false) {
@@ -4524,9 +4563,13 @@ fn check_spawn_expr(
                     ),
                   )
                 }
-              None => ()
+              None =>
+                if tc.consts.contains(fname) && !tc_is_named_thread_fn(tc, fname) {
+                  tc_spawn_unverified(tc, f_expr)
+                }
             }
-          _ => ()
+          EPath(q, m, _) if expr_is_named_thread_fn(tc, q, m) => ()
+          _ => tc_spawn_unverified(tc, f_expr)
         }
       }
     }
@@ -4535,6 +4578,19 @@ fn check_spawn_expr(
   let _ = check_expr(tc, env, f_expr, Some(TFn([], TUnit)))
   env.next_clo_once = false
   TUnit
+}
+
+///|
+fn tc_spawn_unverified(tc : TypeChecker, f_expr : Expr) -> Unit {
+  tc_err(
+    tc,
+    expr_span(f_expr),
+    "E_NOT_SEND",
+    "cannot prove this function expression is Send for `spawn`",
+    "Send",
+    "unverified function value",
+    "pass a named function, a closure with only Send captures, or move a uniquely owned closure",
+  )
 }
 
 ///|
@@ -5543,6 +5599,7 @@ fn check_package_with_imports_mapped_plan_qt(
     consts: Map([]),
     const_pub: Map([]),
     thread_local_consts: Map([]),
+    opaque_clo_consts: Map([]),
     static_clo_consts: Map([]),
     xpkg_helpers: Map([]),
     xpkg_tables: Map([]),
@@ -6437,6 +6494,9 @@ fn check_package_with_imports_mapped_plan_qt(
           tc.const_pub.set(cd.name, cd.is_pub)
           if cd.is_thread_local {
             tc.thread_local_consts.set(cd.name, true)
+          } else if !is_stub && (cty is TFn(_, _)) &&
+            !(cd.value is EClosure(_, _, _, _) || cd.value is EIdent(_, _) || cd.value is EPath(_, _, _)) {
+            tc.opaque_clo_consts.set(cd.name, true)
           } else if (cd.value is EClosure(_, _, _, _)) && (match cty { TFn(_, r) => !clo_ret_may_reabstract(r); _ => false }) {
             tc.static_clo_consts.set(cd.name, true)
           } else if !cd.is_pub && xpkg_is_const_scalar_expr(cd.value) {
@@ -7767,7 +7827,9 @@ fn tc_check_pass3_and_finish(
                   Some(def) => {
                     let saved_in_def_expr = env.in_default_expr
                     env.in_default_expr = true
+                    env.track_unique = f.has_move_or_spawn && expr_has_move(def)
                     let dty = check_expr(tc, env, def, Some(finfo.param_tys[pi]))
+                    env.track_unique = false
                     env.in_default_expr = saved_in_def_expr
                     if !ty_compat(finfo.param_tys[pi], dty) {
                       tc_err(
@@ -8050,7 +8112,9 @@ fn tc_check_pass3_and_finish(
                         Some(def) => {
                           let saved_in_def_expr = env.in_default_expr
                           env.in_default_expr = true
+                          env.track_unique = f.has_move_or_spawn && expr_has_move(def)
                           let dty = check_expr(tc, env, def, Some(finfo.param_tys[pi]))
+                          env.track_unique = false
                           env.in_default_expr = saved_in_def_expr
                           if !ty_compat(finfo.param_tys[pi], dty) {
                             tc_err(

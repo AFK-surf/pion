@@ -647,7 +647,9 @@ bench "bench name" {
   Exactly one attribute on a top-level `let` (`#![thread_local]`, `#thread_local(...)`, a duplicate, end of file, any other declaration or a method are `E_PARSE`;
   it does not combine with any other declaration attribute such as `#verify`, `#verify_opaque`, `#no_io` / `#render_thread`, `#any_thread`, `#derive`, `#into` or `#wasm_import`, while a file-level `#![no_io]` still applies to it). A pure Wasm32 initializer that reads one is never dropped as dead code.
   - **Types and threads**: any type is allowed, including `!Send` values and `Strong[T]` / `Weak[T]` (§3.3: they never cross a thread). A `spawn` body may read the binding — it touches only the worker's own copy, so it is not a mutable shared global (`E_NOT_SEND`) — unless the initializer itself reads or calls into shared mutable top-level state, which is reported as for any other mutable global;
-    values read from it are ordinary `!Send` locals, so capturing one in a `spawn` closure is still `E_NOT_SEND`. A worker's objects are never frozen or immortalized: they keep owner-thread (non-atomic) RC.
+    A `!Send` value derived from the binding on the current thread cannot be transferred to a worker or into a `Channel` or `Mutex`, even through a call returning the value.
+    The frontend follows dependencies on mutable thread-local bindings to conservatively identify results that could retain an alias.
+    A worker's thread-local objects keep owner-thread (non-atomic) reference counting.
   - **Restrictions**: reading the binding in a `#verify` function is `E_VERIFY_UNSUPPORTED` (and `pionc extract-lean` rejects one reached through a constant with `E_EXTRACT_UNSUPPORTED`);
     it cannot be a `match` constant pattern (`E_TYPE_MISMATCH`: bind it and compare in a guard). It is never folded as a scalar constant, never inlined across packages, and its `.pionsig` line is `#thread_local const NAME: Type`;
     `.pionstub` keeps `#thread_local` and the type with a `panic()` body (the initializer never leaves its package). `pub use` re-exports resolve to the defining package's binding.
@@ -963,9 +965,14 @@ bench "bench name" {
   - `pionc fmt` formats Pion-JSX (nested tags, fragments, self-closing tags, multi-line attributes) deterministically and idempotently without disturbing `<` / `>` / `..<` / `=>` / `->` operators.
 - Concurrency (Pion native):
   - `scope(world, fn(s : Scope) -> Unit { spawn(s, fn() -> Unit { ... }) })`
+    - `spawn` requires a named function or a closure whose captures can be checked for `Send` or unique ownership.
+      Computed function values such as those obtained by indexing an array or reading a struct field are rejected with `E_NOT_SEND` if the frontend cannot establish that they are safe to transfer.
+      Top-level function values with opaque initializers are conservatively treated as mutable shared state.
   - `Channel::new(cap)`, `ch.send(v)`, `ch.recv() -> Option[T]`, `ch.close()`
     - Without an element type from context, `Channel::new(cap)` defaults to `Channel[Int]`.
       Sending a non-`Int` value or supplying an incompatible default to `unwrap_or` directly on a receive result reports `E_MISSING_TYPE` unless the channel has an explicit type such as `let ch : Channel[T] = Channel::new(cap)`.
+    - An unconstrained type parameter does not prove `Send` or unique ownership.
+      In particular, `ch.send(move v)` inside a generic function must satisfy the same checks as a concrete call.
     - `Channel::try_send(v : T) -> Result[Bool, Unit]` never waits for space and follows the same Send and move rules as `send`.
       It returns `Ok(true)` after enqueueing, `Ok(false)` if closed (even when full), and `Err(())` only for an open, full bounded channel.
       `try_send(move x)` consumes `x` even on `Err(())` or `Ok(false)`, dropping the value without returning ownership to the caller.
@@ -980,6 +987,9 @@ bench "bench name" {
       Arity is checked (`E_ARITY_MISMATCH`): `send` and `try_send` each take exactly 1 argument and `try_drain` 2 (`dst` must be `Array[T]` of the channel's element type and `max` an `Int`, else `E_TYPE_MISMATCH`);
       `recv` / `try_recv` / `close` take none (`E_TYPE_MISMATCH`, like other zero-argument built-ins).
   - `Mutex::new(v)`, `m.with_lock(fn(v : T) -> R { ... })` / `m.lock()` + `m.set(v)` + `m.unlock()` / `m.unlock(v)`, `m.update(fn(v : T) -> T { ... })`
+    - `Mutex::new(v)`, `m.set(v)` and `m.unlock(v)` accept `Send` values or a freshly constructed or explicitly moved uniquely owned value.
+      A plain local binding of a mutable payload could retain an alias after the store and requires an explicit `move` when uniqueness is established.
+      An unconstrained type parameter gets no exemption.
     - `m.set(v)` stores `v` (deep-frozen): if the calling thread already holds `m` (via `m.lock()` or `m.with_lock(...)`), it updates the guarded value in place without re-locking;
       otherwise it acquires `m`, swaps in `v`, releases `m`, and drops the previous value outside the lock (so standalone `m.set(v)` is memory-safe and data-race-free, equivalent to `m.update(fn(_) { v })`).
       Inside `with_lock` / `update` the callback keeps its own reference to the value it was given until it returns, so a `set` there (direct, through an alias or in a called function) never frees that value under it.
@@ -989,13 +999,21 @@ bench "bench name" {
       `m.unlock()` only releases it.
       Calling `m.unlock()` or `m.unlock(v)` when the calling thread does not hold `m` traps on both native and Wasm32.
       `m.update(f)` locks, calls `f` on the current value, stores its result (deep-frozen) and unlocks atomically, returning `Unit`.
+      For a non-`Send` payload the callback must be a closure literal.
+      Each return path must return the original guarded parameter without escaping it, or provide a replacement that satisfies the ownership and thread-transfer checks of `Mutex::new`.
+      The return value cannot be an alias retained by the calling thread or a value borrowed from another thread-local or mutable top-level binding.
+      Independent reads and side effects follow the calling thread's existing rules.
     - Arity is checked (`E_ARITY_MISMATCH`): `lock()` takes 0 arguments, `unlock` 0 or 1, `set` / `update` / `with_lock` exactly 1; `update` takes a `(T) -> T` function (`E_TYPE_MISMATCH` otherwise).
     - Bare `m.lock()` returns the guarded value directly and is allowed only when `T` is `Send` (e.g. `Int`, `String`, immutable `val struct`, `ImmArray[U]`, `ImmBytes`). Calling `m.lock()` when `T` is non-`Send` (`Array`, `Bytes`, `Map`, a `struct` with `mut` fields, or an unconstrained type parameter `T`) is a compile-time `E_NOT_SEND` error so mutable references cannot escape past `unlock()`;
       use `m.with_lock(fn(v) { ... })` or `m.update(fn(v) { ... })` instead (or store a `Send` payload).
     - `with_lock` releases the lock when its callback returns, so its **return value** must not reach the guarded value.
       The check is by type: a non-`Send` result is `E_NOT_SEND` when it is opaque (a closure, `dyn Trait`, type parameter or `Ptr`, which may capture anything), when `T` itself has an opaque part (e.g. `Mutex[T]` for a type parameter `T`), or when one of its non-`Send` parts has a type that also occurs inside `T` (returning `v`, a container field of `v`, a struct wrapping one — and also `v.copy()` / `v.xs.copy()`, which keep the guarded container's type). Return `Send` data (`v.length()`, a `Send` field, or an immutable snapshot such as `v.to_imm()`) instead;
       non-`Send` values that cannot alias `T` (e.g. a captured `Bytes` next to a `Map[Int, (Int, Int)]`) stay legal.
-      Only the return channel is covered: a callback that stores the guarded value (or part of it) into a captured outer container, or a value kept in a container after `set` / `update`, is not tracked by this rule.
+    - A literal `with_lock` or `update` callback cannot directly store its guarded parameter or a non-`Send` projection into an outer binding, field or container.
+      Wrapping such a value in a constructor or selecting it in a branch does not allow the store.
+      Captures remain legal, and the callback can store `Send` values in them, including scalars, `String` and `ImmArray` with `Send` elements.
+      P0 checks direct stores in literal callbacks.
+      Indirect escapes through helpers, aliases, or `with_lock` callbacks supplied as function values require the planned region analysis.
     - Bare `lock()` / `unlock()` pairs (on `Send` payloads) are checked by `pionc lint` (`L_MUTEX_LOCK_UNBALANCED`, §5.6) statically within one body: a helper that returns while holding the lock, an `unlock()` / `unlock(v)` when `m` is not held by a bare `lock()` on any reaching path (or is owned by an enclosing `with_lock` / `update`), or a lock released in another function or inside a closure is reported.
   - `AtomicInt::new(v)`, `a.load()`, `a.store(v)`, `a.fetch_add(d)`
 - Weak references (`Strong[T]` / `Weak[T]`, single-threaded, 0-byte runtime, Native + Wasm32; layout in §4.1.2). They break the RC cycles of parent links and self-referencing callbacks:

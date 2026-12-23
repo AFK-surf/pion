@@ -338,21 +338,29 @@ fn expr_cross_class(tc : TypeChecker, env : Env, e : Expr, t : Ty) -> Int {
       match env_lookup(env, name) {
         Some(b) => binding_cross_class(tc, b)
         None =>
-          if tc.fns.contains(name) || tc.extern_fns.contains(name) {
+          if tc_is_named_thread_fn(tc, name) {
             CROSS_PLAIN
           } else {
             ty_cross_class(tc, t, false, Map([]))
           }
       }
     EPath(q, m, _) => {
-      let is_fn = tc.methods.contains(q + "::" + m) ||
-        (match resolve_alias_pkg(tc, q) {
-          Some(ip) => ip.tc.fns.contains(m) || ip.tc.extern_fns.contains(m)
-          None => false
-        })
-      if is_fn { CROSS_PLAIN } else { ty_cross_class(tc, t, false, Map([])) }
+      if expr_is_named_thread_fn(tc, q, m) { CROSS_PLAIN } else { ty_cross_class(tc, t, false, Map([])) }
     }
     _ => ty_cross_class(tc, t, false, Map([]))
+  }
+}
+
+///|
+fn tc_is_named_thread_fn(tc : TypeChecker, name : String) -> Bool {
+  tc.fns.contains(name) || tc.extern_fns.contains(name) || tc.static_clo_consts.contains(name)
+}
+
+///|
+fn expr_is_named_thread_fn(tc : TypeChecker, q : String, m : String) -> Bool {
+  match resolve_alias_pkg(tc, q) {
+    Some(ip) => tc_is_named_thread_fn(ip.tc, m)
+    None => tc.methods.contains(q + "::" + m)
   }
 }
 
@@ -421,6 +429,9 @@ fn check_shared_new(tc : TypeChecker, t : Ty, sp : Span, what : String) -> Unit 
 }
 
 ///|
+let MUTEX_ALIAS_DIAG : String = "cannot put this non-Send value in a `Mutex`: value may be aliased"
+
+///|
 /// Checks the value put into a `Mutex`. Only a plain function value can be vouched
 /// for by its literal: anything else may be changed in place later.
 fn check_mutex_value(tc : TypeChecker, env : Env, e : Expr, t : Ty) -> Bool {
@@ -428,7 +439,23 @@ fn check_mutex_value(tc : TypeChecker, env : Env, e : Expr, t : Ty) -> Bool {
     TFn(_, _) => expr_cross_class(tc, env, e, t)
     _ => ty_cross_class(tc, t, false, Map([]))
   }
-  check_cross_class(tc, c, t, expr_span(e), "cannot put this value in a `Mutex`")
+  if !ty_has_unresolved(t) && check_cross_class(tc, c, t, expr_span(e), "cannot put this value in a `Mutex`") {
+    return true
+  }
+  if !(t is TError) && !is_send_ty(tc, t, []) &&
+    !(env.track_unique && (env.last_expr_fresh || env.last_expr_send_clo)) {
+    tc_err(
+      tc,
+      expr_span(e),
+      "E_NOT_SEND",
+      MUTEX_ALIAS_DIAG,
+      "uniquely owned value or Send",
+      ty_to_string(t),
+      "pass a freshly created value or transfer an unaliased local with `move`",
+    )
+    return true
+  }
+  false
 }
 
 ///|
@@ -975,6 +1002,183 @@ fn ty_nonsend_parts_id(
         None => true
       }
     _ => false
+  }
+}
+
+///|
+fn check_mutex_callback(
+  tc : TypeChecker, env : Env, e : Expr, elem : Ty, want : Ty, update~ : Bool = false,
+) -> Ty {
+  let needs_check = !is_send_ty(tc, elem, [])
+  env.next_mutex_callback = (e is EClosure(_, _, _, _)) && needs_check
+  env.next_mutex_update = env.next_mutex_callback && update
+  if needs_check && update && !env.next_mutex_callback {
+    tc_err(
+      tc, expr_span(e), "E_NOT_SEND",
+      "`Mutex::update` on a non-Send payload requires a closure literal",
+      "a closure with a verifiable return value", ty_to_string(elem),
+      "return the guarded parameter or a fresh or uniquely moved value from a closure literal",
+    )
+  }
+  env.next_clo_once = update && (e is EClosure(_, _, _, _))
+  let ty = check_expr(tc, env, e, Some(want))
+  env.next_clo_once = false
+  env.next_mutex_callback = false
+  env.next_mutex_update = false
+  ty
+}
+
+///|
+fn mutex_tail_expr(stmts : Array[Stmt]) -> Option[Expr] {
+  if stmts.length() == 0 { return None }
+  match stmts[stmts.length() - 1] {
+    SExpr(e, _) => Some(e)
+    _ => None
+  }
+}
+
+///|
+fn mutex_mark_update_returns(e : Expr, returns : Map[String, Bool]) -> Unit {
+  match e {
+    EIf(_, body, Some(other), _) => {
+      match mutex_tail_expr(body) {
+        Some(tail) => mutex_mark_update_returns(tail, returns)
+        None => ()
+      }
+      mutex_mark_update_returns(other, returns)
+    }
+    EBlock(body, _) =>
+      match mutex_tail_expr(body) {
+        Some(tail) => mutex_mark_update_returns(tail, returns)
+        None => ()
+      }
+    EMatch(_, arms, _) => {
+      for arm in arms { mutex_mark_update_returns(arm.body, returns) }
+    }
+    _ => returns.set(span_key(expr_span(e)), true)
+  }
+}
+
+///|
+fn check_mutex_update_result(tc : TypeChecker, env : Env, e : Expr, ty : Ty, param : String, depth : Int) -> Unit {
+  if !is_send_ty(tc, ty, []) { mg_mark_update_return(tc, expr_span(e)) }
+  if e is EIdent(name, _) && name == param && env_lookup_depth(env, name) == depth {
+    match env_lookup(env, name) {
+      Some(b) if b.is_param && !b.is_escaped => return
+      _ => ()
+    }
+  }
+  let _ = check_mutex_value(tc, env, e, ty)
+}
+
+///|
+fn mutex_store_is_outer(env : Env, place : Expr, depth : Int) -> Bool {
+  match place {
+    EIdent(name, _) => env_lookup_depth(env, name) < depth
+    EPath(_, _, _) => true
+    EField(obj, _, _) | EIndex(obj, _, _) => mutex_store_is_outer(env, obj, depth)
+    _ => false
+  }
+}
+
+///|
+fn mutex_borrow_depth(borrows : Map[String, Int], e : Expr) -> Int {
+  borrows.get(span_key(expr_span(e))).unwrap_or(-1)
+}
+
+///|
+fn mutex_borrow_list(borrows : Map[String, Int], exprs : Array[Expr]) -> Int {
+  let mut depth = -1
+  for e in exprs { depth = int_max(depth, mutex_borrow_depth(borrows, e)) }
+  depth
+}
+
+///|
+fn mutex_borrow_tail(borrows : Map[String, Int], body : Array[Stmt]) -> Int {
+  match mutex_tail_expr(body) {
+    Some(tail) => mutex_borrow_depth(borrows, tail)
+    None => -1
+  }
+}
+
+///|
+fn mutex_borrow_ident(env : Env, name : String) -> Int {
+  match env_lookup(env, name) {
+    Some(b) if b.is_param => ()
+    _ => return -1
+  }
+  let depth = env_lookup_depth(env, name)
+  match env.mutex_borrows {
+    Some(params) => {
+      for p in params {
+        if p.0 == name && p.1 == depth { return depth }
+      }
+    }
+    None => ()
+  }
+  -1
+}
+
+///|
+/// Records the innermost lock a value can borrow from. Check the type at each
+/// step so Send projections can be mixed with unrelated mutable fields.
+fn mutex_record_borrow(tc : TypeChecker, env : Env, e : Expr, t : Ty, borrows : Map[String, Int]) -> Unit {
+  let key = span_key(expr_span(e))
+  if is_send_ty(tc, t, []) {
+    borrows.remove(key)
+    return
+  }
+  let depth = match e {
+    EIdent(name, _) | EMove(EIdent(name, _), _) => mutex_borrow_ident(env, name)
+    EField(obj, _, _) | EIndex(obj, _, _) | EAs(obj, _, _) | ETry(obj, _)
+    | ENamedArg(_, _, obj, _) => mutex_borrow_depth(borrows, obj)
+    EMethodCall(obj, method, _, _) if
+      method == "get" || method == "first" || method == "last" || method == "pop" ||
+      method == "copy" || method == "slice" || method == "view" || method == "as_view" =>
+      mutex_borrow_depth(borrows, obj)
+    ETuple(args, _) | EArrayLit(args, _) | EDotVariant(_, args, _) => mutex_borrow_list(borrows, args)
+    ECall(EIdent(name, _), args, _) if name == "Some" || name == "Ok" || name == "Err" ||
+      tc.variant_to_enum.contains(name) => mutex_borrow_list(borrows, args)
+    ECall(EPath(q, _, _), args, _) if tc_lookup_enum_info_qualified(tc, q) is Some(_) =>
+      mutex_borrow_list(borrows, args)
+    EStructLit(_, spread, fields, _) => {
+      let mut depth = match spread {
+        Some(base) => mutex_borrow_depth(borrows, base)
+        None => -1
+      }
+      for field in fields { depth = int_max(depth, mutex_borrow_depth(borrows, field.value)) }
+      depth
+    }
+    EBlock(body, _) => mutex_borrow_tail(borrows, body)
+    EIf(_, body, Some(other), _) =>
+      int_max(mutex_borrow_tail(borrows, body), mutex_borrow_depth(borrows, other))
+    EMatch(_, arms, _) => {
+      let mut depth = -1
+      for arm in arms { depth = int_max(depth, mutex_borrow_depth(borrows, arm.body)) }
+      depth
+    }
+    _ => -1
+  }
+  if depth >= 0 { borrows.set(key, depth) } else { borrows.remove(key) }
+}
+
+///|
+fn check_mutex_store(tc : TypeChecker, env : Env, dst : Expr, value : Expr, t : Ty) -> Unit {
+  let borrows = match env.mutex_borrow_exprs {
+    Some(bs) => bs
+    None => return
+  }
+  let depth = mutex_borrow_depth(borrows, value)
+  if depth >= 0 && mutex_store_is_outer(env, dst, depth) && !is_send_ty(tc, t, []) {
+    tc_err(
+      tc,
+      expr_span(value),
+      "E_NOT_SEND",
+      "cannot store this non-Send value from a Mutex callback outside the lock",
+      "Send",
+      ty_to_string(t),
+      "store only Send data from the guarded value, such as a scalar, Send field or immutable snapshot",
+    )
   }
 }
 

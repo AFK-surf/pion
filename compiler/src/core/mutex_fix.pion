@@ -581,11 +581,32 @@ fn mf_other(other : Map[String, Map[String, Int]], d : Diagnostic, delta : Int) 
 }
 
 ///|
+/// The lock-to-update rewrite replaces the unlock call at this edit.
+/// Account for its ownership error only when validating that exact rewrite.
+fn mf_replaces_unlock_alias(
+  d : Diagnostic, previews : Map[String, String], groups : Array[(Int, Array[TextEdit])],
+) -> Bool {
+  if d.code != "E_NOT_SEND" || d.message != MUTEX_ALIAS_DIAG || !previews.contains(d.file) {
+    return false
+  }
+  for group in groups {
+    let edits = group.1
+    let closing = edits[edits.length() - 1]
+    if closing.file == d.file && closing.line == d.line &&
+      closing.col <= d.col && d.col < closing.end_col {
+      return true
+    }
+  }
+  false
+}
+
+///|
 /// Count every diagnostic, including those reported outside edited files
-/// and those with no source path. Only recorded lock errors can disappear.
+/// and those with no source path. Only errors addressed by the selected edits can disappear.
 fn mf_balance(
   cr : CheckedPackage, remaining : Map[String, Int],
   other : Map[String, Map[String, Int]], delta : Int,
+  previews : Map[String, String], groups~ : Array[(Int, Array[TextEdit])] = [],
 ) -> Unit {
   let mut i = 0
   while i < cr.diagnostics.length() {
@@ -596,7 +617,7 @@ fn mf_balance(
     }
     if d.code == "E_NOT_SEND" && lock {
       remaining.set(d.file, remaining.get(d.file).unwrap_or(0) + delta)
-    } else {
+    } else if groups.length() == 0 || !mf_replaces_unlock_alias(d, previews, groups) {
       mf_other(other, d, delta)
     }
     i = i + 1
@@ -610,7 +631,7 @@ fn mf_balance(
 fn mf_validate(
   cr : CheckedPackage, sources : Array[String], imported : Array[ImportedPkg],
   aliases : Array[String], targets : Array[String], previews : Map[String, String],
-  removed : Map[String, Int],
+  removed : Map[String, Int], groups~ : Array[(Int, Array[TextEdit])] = [],
 ) -> Bool {
   let mut retry = false
   let bad : Map[String, Bool] = Map([])
@@ -630,8 +651,8 @@ fn mf_validate(
     let check = check_package_with_imports_mapped(pkg, [], imported, aliases, targets, cr.tc.multi_pkg, false)
     let remaining : Map[String, Int] = Map([])
     let other : Map[String, Map[String, Int]] = Map([])
-    mf_balance(cr, remaining, other, 1)
-    mf_balance(check, remaining, other, -1)
+    mf_balance(cr, remaining, other, 1, previews, groups=groups)
+    mf_balance(check, remaining, other, -1, previews)
     for path in previews.keys() {
       remaining.set(path, remaining.get(path).unwrap_or(0) - removed.get(path).unwrap_or(0))
     }
@@ -716,7 +737,7 @@ fn mf_attach(
     }
   }
   if groups.length() == 0 { return }
-  if !mf_validate(cr, sources, imported, aliases, targets, previews, removed) { return }
+  if !mf_validate(cr, sources, imported, aliases, targets, previews, removed, groups=groups) { return }
   for group in groups {
     let (idx, es) = group
     if previews.contains(cr.diagnostics[idx].file) {

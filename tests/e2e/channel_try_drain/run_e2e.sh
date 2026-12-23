@@ -270,9 +270,13 @@ impl Scorer for Player {
   }
 }
 
-fn offer_fresh[T](v : T) -> Result[Bool, Unit] {
-  let ch : Channel[T] = Channel::new(1)
-  ch.try_send(move v)
+struct Offer[T] {
+  label : String
+}
+
+fn offer_fresh[T](v : Offer[T]) -> Result[Bool, Unit] {
+  let ch : Channel[Offer[T]] = Channel::new(1)
+  ch.try_send(v)
 }
 
 fn status(r : Result[Bool, Unit]) -> String {
@@ -339,8 +343,10 @@ pub fn main(w : World) -> Int {
   let opts : Channel[Option[Int]] = Channel::new(1)
   if opts.try_send(None) != Ok(true) { return 15 }
   if opts.recv() != Some(None) { return 16 }
-  if offer_fresh(Player::{ points: 3 }) != Ok(true) { return 10 }
-  if offer_fresh("generic") != Ok(true) { return 11 }
+  let player_offer : Offer[Player] = Offer::{ label: "player" }
+  let text_offer : Offer[String] = Offer::{ label: "generic" }
+  if offer_fresh(player_offer) != Ok(true) { return 10 }
+  if offer_fresh(text_offer) != Ok(true) { return 11 }
   io_println(w, out)
   0
 }

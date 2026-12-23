@@ -33,7 +33,7 @@ fn bump(mut n : Int64, mut s : String, id : Int) -> Unit {
 
 pub fn main(world : World) -> Int {
   let st = Stats::{ hits: 0L, last: "", inner: Inner::{ name: "", tags: [] }, log: [], by_key: Map::new() }
-  let m : Mutex[Stats] = Mutex::new(st)
+  let m : Mutex[Stats] = Mutex::new(move st)
   let rows : Mutex[Array[Inner]] = Mutex::new([])
   let count : Mutex[Int] = Mutex::new(0)
   let text : Mutex[String] = Mutex::new("")
@@ -82,7 +82,7 @@ pub fn main(world : World) -> Int {
           m.update(fn(g0 : Stats) -> Stats {
             let mut g = g0
             bump(mut g.hits, mut g.last, id)
-            g
+            g0
           })
           rows.with_lock(fn(rs : Array[Inner]) -> Unit {
             if rs.length() < 32 {

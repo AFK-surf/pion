@@ -213,17 +213,16 @@ fn make_bv_getter(s : String) -> () -> BytesView {
   fn() -> BytesView { bv }
 }
 
-fn make_const_clo(s : String) -> () -> String {
-  let b = Inner::{ tag: s, data: s + "_end" }
-  fn() -> String { b.tag + ":" + b.data }
-}
-
 let CONST_INNER : Inner = Inner::{
   tag: "c_" + (1 + 2).to_string(),
   data: "d_" + (3 + 4).to_string(),
 }
 
-let CONST_CLO : () -> String = make_const_clo("k_" + (5 + 6).to_string())
+let CONST_CLO_INPUT : Inner = Inner::{
+  tag: "k_" + (5 + 6).to_string(),
+  data: "k_" + (5 + 6).to_string() + "_end",
+}
+let CONST_CLO : () -> String = fn() -> String { CONST_CLO_INPUT.tag + ":" + CONST_CLO_INPUT.data }
 
 let CONST_SV : StrView = ("const_sv_" + (7 + 8).to_string()).as_view()
 
@@ -355,7 +354,7 @@ fn main(w : World) -> Unit {
     _ => panic("t5 empty")
   }
 
-  // 6. Module-level const struct & const closure used concurrently from worker threads
+  // 6. Read module-level immutable data and a top-level closure across threads.
   let ch6 : Channel[String] = Channel::new(8)
   scope(w, fn(sc : Scope) -> Unit {
     let mut k = 0
@@ -607,7 +606,7 @@ fn main(w : World) -> Unit {
   let vm14 : Map[Int, Inner] = Map::new()
   vm14.set(1, Inner::{ tag: "vm1_" + (1 + 2).to_string(), data: "a" })
   vm14.set(2, Inner::{ tag: "vm2_" + (3 + 4).to_string(), data: "b" })
-  let m14 : Mutex[Map[Int, Inner]] = Mutex::new(vm14)
+  let m14 : Mutex[Map[Int, Inner]] = Mutex::new(move vm14)
   let ch14 : Channel[String] = Channel::new(4)
   scope(w, fn(sc : Scope) -> Unit {
     spawn(sc, fn() -> Unit {

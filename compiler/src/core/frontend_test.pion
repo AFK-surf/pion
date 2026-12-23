@@ -2428,9 +2428,9 @@ test "p17a: Mutex[Array[T]] and Mutex[Map[String, Array[T]]] are Send, bare cont
   let (ok1, json1, _) = check_one(ok_src)
   assert_true(ok1, json1)
   let bad_src =
-    "pub fn run(world : World, p : Ptr) -> Int {\n" +
+    "pub fn run(world : World) -> Int {\n" +
     "  let bare : Array[String] = []\n" +
-    "  let ptrs : Mutex[Array[Ptr]] = Mutex::new([p])\n" +
+    "  let ptrs : Mutex[Array[Ptr]] = Mutex::new([ptr_null()])\n" +
     "  let fns : Mutex[Map[String, Array[(Int) -> Int]]] = Mutex::new(Map::new())\n" +
     "  scope(world, fn(s : Scope) -> Unit {\n" +
     "    spawn(s, fn() -> Unit {\n" +
@@ -3234,7 +3234,7 @@ test "p27c1_intmap_and_derive_eq" {
     #|  let ks : Array[Int] = m.keys()
     #|  let m64 : Map[Int64, Int] = Map([])
     #|  m64.set(100L, 1)
-    #|  let mx : Mutex[Map[Int, String]] = Mutex::new(m)
+    #|  let mx : Mutex[Map[Int, String]] = Mutex::new(move m)
     #|  let _ = mx
     #|  let a = NodeId::{ id: 1, tag: "x" }
     #|  let b = NodeId::{ id: 1, tag: "x" }
@@ -21719,8 +21719,8 @@ test "frontend hygiene: #no_io rejects fs_mmap_ro/fs_write_atomic_bytes & String
 }
 
 ///|
-test "generic Channel::send move allows composite Send+TParam tuple/struct and rejects non-Send component" {
-  let ok_src =
+test "generic Channel::send requires ownership of composite values with unconstrained parameters" {
+  let unknown_src =
     #|val struct CauseId { id : Int }
     #|struct Env[Cmd] { cid : CauseId, cmd : Cmd }
     #|fn fwd_tuple[Cmd](ch : Channel[(CauseId, Cmd)], cid : CauseId, cmd : Cmd) -> Bool {
@@ -21731,8 +21731,8 @@ test "generic Channel::send move allows composite Send+TParam tuple/struct and r
     #|  let e = Env::{ cid: cid, cmd: cmd }
     #|  ch.send(move e)
     #|}
-  let (ok1, j1, d1) = check_one(ok_src)
-  assert_true(ok1 && d1.length() == 0, "composite Send+TParam move must pass: " + j1)
+  let (ok1, j1, d1) = check_one(unknown_src)
+  assert_true(!ok1 && d1.length() == 2 && d1[0].code == "E_NOT_SEND" && d1[1].code == "E_NOT_SEND", j1)
 
   let bad_src =
     #|struct MutEnv[Cmd] { mut cid : Int, cmd : Cmd }
@@ -25986,5 +25986,359 @@ test "builtin assert: typing, arity, named args, non-diverging guard, and user s
       }
     }
     _ => assert_true(false, "expected R6 P1-2 flip( and pick( spans")
+  }
+}
+
+///|
+test "concurrency ownership boundaries reject unverified transfers" {
+  let rejected = [
+    #|pub fn f() -> Unit {
+    #|  let a : Array[Int] = []
+    #|  let _ = Mutex::new(a)
+    #|  a.push(1)
+    #|}
+    ,
+    #|pub fn share[T](v : T) -> Mutex[T] { Mutex::new(v) }
+    ,
+    #|pub fn ship[T](ch : Channel[T], v : T) -> Bool { ch.send(move v) }
+    ,
+    #|pub fn f(m : Mutex[Array[Int]], a : Array[Int]) -> Unit { m.set(a) }
+    ,
+    #|pub fn f(m : Mutex[Array[Int]], a : Array[Int]) -> Unit { m.unlock(a) }
+    ,
+    #|pub fn f(m : Mutex[Map[String, Int]], out : Array[Map[String, Int]]) -> Unit {
+    #|  m.with_lock(fn(v) { out.push(v) })
+    #|}
+    ,
+    #|pub fn f(m : Mutex[Array[Array[Int]]]) -> Unit {
+    #|  let mut out : Array[Int] = []
+    #|  m.update(fn(v) { out = v[0]; v })
+    #|  ignore(out.length())
+    #|}
+    ,
+    #|pub struct Out { mut view : Array[Int] }
+    #|pub fn f(m : Mutex[Array[Array[Int]]], out : Out) -> Unit {
+    #|  m.with_lock(fn(v) { out.view = v[0] })
+    #|}
+    ,
+    #|#thread_local let BUF : Array[Int] = []
+    #|fn get_buf() -> Array[Int] { BUF }
+    #|pub fn f(w : World) -> Unit {
+    #|  let a = get_buf()
+    #|  scope(w, fn(s : Scope) { spawn(s, fn() { let x = move a; x.push(1) }) })
+    #|}
+    ,
+    #|fn make_callback() -> () -> Unit {
+    #|  let xs : Array[Int] = []
+    #|  fn() { xs.push(1) }
+    #|}
+    #|let GLOBAL : () -> Unit = make_callback()
+    #|pub fn f(w : World) -> Unit {
+    #|  scope(w, fn(s : Scope) { spawn(s, GLOBAL) })
+    #|}
+    ,
+    #|pub fn f(w : World) -> Unit {
+    #|  let xs : Array[Int] = []
+    #|  let fs : Array[() -> Unit] = [fn() { xs.push(1) }]
+    #|  scope(w, fn(s : Scope) { spawn(s, fs[0]) })
+    #|}
+    ,
+  ]
+  for src in rejected {
+    let (ok, json, ds) = check_one(src)
+    assert_true(!ok && ds.length() == 1 && ds[0].code == "E_NOT_SEND", src + "\n" + json)
+  }
+}
+
+///|
+test "concurrency ownership boundaries allow Send stores and owned transfers" {
+  let allowed = [
+    #|struct State { count : Int, flag : Bool, name : String, ids : ImmArray[Int], values : Array[Int] }
+    #|pub fn f(m : Mutex[State], lengths : Array[Int]) -> (Bool, String, ImmArray[Int]) {
+    #|  let mut found = false
+    #|  let mut name = ""
+    #|  let mut ids : ImmArray[Int] = []
+    #|  m.with_lock(fn(v) {
+    #|    found = v.flag
+    #|    name = v.name
+    #|    ids = v.ids
+    #|    lengths.push(v.values.length())
+    #|  })
+    #|  m.update(fn(v) { lengths.push(v.count); v })
+    #|  (found, name, ids)
+    #|}
+    ,
+    #|pub fn f() -> Unit {
+    #|  let m : Mutex[Array[Int]] = Mutex::new([])
+    #|  let a : Array[Int] = [1]
+    #|  m.set(move a)
+    #|  m.with_lock(fn(v) { v.push(2) })
+    #|}
+    ,
+    #|fn get(m~ : Mutex[Array[Int]] = Mutex::new([])) -> Int {
+    #|  m.with_lock(fn(v) { v.length() })
+    #|}
+    #|pub fn f() -> Int {
+    #|  let m = [1] |> Mutex::new
+    #|  get() + get(m=m)
+    #|}
+    ,
+    #|#thread_local let BUF : Array[Int] = []
+    #|fn read_local() -> Int { BUF.length() }
+    #|fn fresh() -> Array[Int] { [1] }
+    #|pub fn f(w : World) -> Unit {
+    #|  let a = fresh()
+    #|  scope(w, fn(s : Scope) {
+    #|    spawn(s, fn() { let x = move a; x.push(read_local()) })
+    #|  })
+    #|}
+    ,
+  ]
+  for src in allowed {
+    let (ok, json, _) = check_one(src)
+    assert_true(ok, src + "\n" + json)
+  }
+}
+
+///|
+test "concurrency ownership boundaries retain TLS provenance in stubs" {
+  let dep_src =
+    #|#thread_local let BUF : Array[Int] = []
+    #|pub fn from_tls() -> Array[Int] { BUF }
+    #|pub fn fresh() -> Array[Int] { [1] }
+  let dep = check_source_files_full("dep", ["dep.pion"], [dep_src])
+  assert_true(dep.diagnostics.length() == 0, check_result_to_json(dep.diagnostics))
+  let stub_src = emit_pion_stub_ex_tc(dep.pkg, dep.tc, "", "")
+  let stub = check_source_files_with_imports("dep", ["dep.pionstub"], [stub_src], [], true)
+  assert_true(stub.diagnostics.length() == 0, check_result_to_json(stub.diagnostics))
+  let app =
+    #|import "dep"
+    #|pub fn f(w : World) -> Unit {
+    #|  let a = dep::from_tls()
+    #|  scope(w, fn(s : Scope) { spawn(s, fn() { let x = move a; x.push(1) }) })
+    #|}
+  for owner in [dep.tc, stub.tc] {
+    let ip = imported_pkg_new("dep", owner)
+    let rejected = check_source_files_with_imports("app", ["main.pion"], [app], [ip], true)
+    let ds = rejected.diagnostics
+    assert_true(ds.length() == 1 && ds[0].code == "E_NOT_SEND", check_result_to_json(ds))
+    let allowed = check_source_files_with_imports("app", ["main.pion"], [app.replace("from_tls", "fresh")], [ip], true)
+    assert_true(allowed.diagnostics.length() == 0, check_result_to_json(allowed.diagnostics))
+  }
+}
+
+///|
+test "concurrency review rejects thread-local values at synchronous boundaries" {
+  let snippets = [
+    #|#thread_local let WORK : () -> Unit = fn() { () }
+    #|pub fn run(w : World) -> Unit { scope(w, fn(s) { spawn(s, WORK) }) }
+    ,
+    #|#thread_local let BLOCK : Array[Int] = []
+    #|pub fn run(w : World) -> Unit {
+    #|  let read = fn() -> Array[Int] { BLOCK }
+    #|  let a = read()
+    #|  scope(w, fn(s) { spawn(s, fn() { let owned = move a; owned.push(1) }) })
+    #|}
+    ,
+    #|#thread_local let BLOCK : Array[Int] = []
+    #|pub fn run() -> Unit {
+    #|  let read = fn() -> Array[Int] { BLOCK }
+    #|  let _ = Mutex::new(read())
+    #|}
+    ,
+    #|#thread_local let BLOCK : Array[Int] = []
+    #|pub fn run() -> Unit { let _ = Mutex::new((fn() -> Array[Int] { BLOCK })()) }
+    ,
+    #|#thread_local let BLOCK : Array[Int] = []
+    #|trait Source { fn get(self : Self) -> Array[Int] }
+    #|struct SourceImpl { id : Int }
+    #|impl Source for SourceImpl { fn get(self : SourceImpl) -> Array[Int] { BLOCK } }
+    #|fn share[S : Source](s : S) -> Mutex[Array[Int]] { Mutex::new(s.get()) }
+    #|pub fn run() -> Unit { let _ = share(SourceImpl::{ id: 1 }) }
+    ,
+    #|#thread_local let BLOCK : Array[Int] = []
+    #|trait Source { fn get() -> Array[Int] }
+    #|struct SourceImpl { id : Int }
+    #|impl Source for SourceImpl { fn get() -> Array[Int] { BLOCK } }
+    #|fn transfer[S : Source](w : World, src : S) -> Unit {
+    #|  ignore(src)
+    #|  let a = S::get()
+    #|  scope(w, fn(s) { spawn(s, fn() { let owned = move a; owned.push(1) }) })
+    #|}
+    #|pub fn run(w : World) -> Unit { transfer(w, SourceImpl::{ id: 1 }) }
+    ,
+  ]
+  for src in snippets {
+    let (ok, json, _) = check_one(src)
+    assert_true(!ok && json.contains("E_NOT_SEND"), json)
+  }
+
+  let (ok, json, _) = check_one(
+    #|#thread_local let BLOCK : Array[Int] = []
+    #|fn worker() -> Unit { BLOCK.push(1) }
+    #|pub fn run(w : World) -> Unit { scope(w, fn(s) { spawn(s, worker) }) }
+  )
+  assert_true(ok, json)
+
+}
+
+///|
+test "concurrency review checks each Mutex update result and wrapped stores" {
+  let snippets = [
+    #|pub fn run(m : Mutex[Array[Int]], a : Array[Int]) -> Unit { m.update(fn(_) { a }) }
+    ,
+    #|pub fn run(m : Mutex[Array[Int]], a : Array[Int]) -> Unit {
+    #|  m.update(fn(v) { let v = a; v })
+    #|}
+    ,
+    #|pub fn run(m : Mutex[Array[Int]], f : (Array[Int]) -> Array[Int]) -> Unit { m.update(f) }
+    ,
+    #|pub fn run[T](m : Mutex[T], a : T) -> Unit { m.update(fn(_) { a }) }
+    ,
+    #|#thread_local let BLOCK : Array[Int] = []
+    #|pub fn run(m : Mutex[Array[Int]]) -> Unit { m.update(fn(_) { BLOCK }) }
+    ,
+    #|let GLOBAL : Array[Int] = []
+    #|pub fn run(m : Mutex[Array[Int]]) -> Unit { m.update(fn(_) { GLOBAL }) }
+    ,
+    #|pub fn run(m : Mutex[() -> Unit], w : Weak[Int]) -> Unit {
+    #|  m.update(fn(_) { fn() { ignore(w.is_alive()) } })
+    #|}
+    ,
+    #|pub fn run(m : Mutex[Array[Int]], a : Array[Int], b : Bool) -> Unit {
+    #|  m.update(fn(v) { if b { return a }; v })
+    #|}
+    ,
+    #|pub fn run(m : Mutex[Array[Int]]) -> Unit {
+    #|  let mut out : Option[Array[Int]] = None
+    #|  m.with_lock(fn(v) { out = Some(v) })
+    #|  ignore(out)
+    #|}
+    ,
+    #|pub fn run(m : Mutex[Map[String, Array[Int]]]) -> Unit {
+    #|  let mut out : Option[Array[Int]] = None
+    #|  m.with_lock(fn(v) { out = v.get("k") })
+    #|  ignore(out)
+    #|}
+    ,
+    #|pub fn run(m : Mutex[Array[Int]], out : Array[(Int, Array[Int])]) -> Unit {
+    #|  m.with_lock(fn(v) { out.push((0, v)) })
+    #|}
+    ,
+  ]
+  for src in snippets {
+    let (ok, json, _) = check_one(src)
+    assert_true(!ok && json.contains("E_NOT_SEND"), json)
+  }
+
+  let (ok, json, _) = check_one(
+    #|pub fn run(m : Mutex[Array[Int]], out : Array[(Int, Array[Int])], b : Bool) -> Unit {
+    #|  m.update(fn(v) {
+    #|    out.push((v.length(), [1]))
+    #|    if b { v } else { [2] }
+    #|  })
+    #|}
+  )
+  assert_true(ok, json)
+}
+
+///|
+test "concurrency review checks imported static closures in source and stubs" {
+  let dep = check_source_files_full("dep", ["dep.pion"], [
+    #|pub let CLEAN : () -> Unit = fn() { () }
+    #|#thread_local pub let LOCAL : () -> Unit = fn() { () }
+  ])
+  let stub = check_source_files_with_imports("dep", ["dep.pionstub"], [emit_pion_stub_ex_tc(dep.pkg, dep.tc, "", "")], [], true)
+  for owner in [dep.tc, stub.tc] {
+    let src =
+      #|import "dep"
+      #|pub fn run(w : World) -> Unit { scope(w, fn(s) { spawn(s, dep::CLEAN) }) }
+    let ip = imported_pkg_new("dep", owner)
+    let good = check_source_files_with_imports("app", ["app.pion"], [src], [ip], true)
+    assert_eq(good.diagnostics.length(), 0)
+    let bad = check_source_files_with_imports("app", ["app.pion"], [src.replace("CLEAN", "LOCAL")], [ip], true)
+    assert_true(check_result_to_json(bad.diagnostics).contains("E_NOT_SEND"), check_result_to_json(bad.diagnostics))
+  }
+}
+
+///|
+test "concurrency review follows FixedArray fill into a thread transfer" {
+  let src =
+    #|#thread_local let BLOCK : Array[Int] = []
+    #|fn block() -> Array[Int] { BLOCK }
+    #|pub fn run(w : World) -> Unit {
+    #|  let a : FixedArray[Array[Int]] = FixedArray::make(1, [])
+    #|  a.fill(block())
+    #|  scope(w, fn(s) { spawn(s, fn() { let xs = move a; xs[0].push(1) }) })
+    #|}
+  let (ok, json, _) = check_one(src)
+  assert_true(!ok && json.contains("E_NOT_SEND") && json.contains("#thread_local"), json)
+  let (global_ok, global_json, _) = check_one(src.replace("#thread_local let BLOCK", "pub let BLOCK"))
+  assert_true(!global_ok && global_json.contains("E_NOT_SEND") && global_json.contains("`let BLOCK`"), global_json)
+}
+
+///|
+test "concurrency review checks the Mutex update result on its own" {
+  let src =
+    #|pub let METRICS : Array[Int] = [10]
+    #|#thread_local let BLOCK : Array[Int] = []
+    #|fn limit() -> Int { METRICS.length() }
+    #|fn local_block() -> Array[Int] { BLOCK }
+    #|fn global_block() -> Array[Int] { METRICS }
+    #|pub fn run(m : Mutex[Array[Int]]) -> Unit {
+    #|  m.update(fn(v) { if v.length() > limit() { [] } else { v } })
+    #|  m.update(fn(v) { let b = BLOCK; v.push(b.length()); v })
+    #|  m.update(fn(v) { let inner = fn() -> Array[Int] { return BLOCK }; v.push(inner().length()); v })
+    #|}
+  let (ok, json, _) = check_one(src)
+  assert_true(ok, json)
+
+  let rejected = [
+    "m.update(fn(v) { if v.length() > 0 { return local_block() }; v })",
+    "m.update(fn(_) { let a = local_block(); move a })",
+    "m.update(fn(_) { global_block() })",
+  ]
+  for statement in rejected {
+    let (accepted, report, _) = check_one(src + "\npub fn extra(m : Mutex[Array[Int]]) -> Unit { " + statement + " }")
+    assert_true(!accepted && report.contains("E_NOT_SEND") && report.contains("`Mutex::update`"), report)
+  }
+
+  let closure_src = src +
+    "\npub fn extra(m : Mutex[() -> Unit]) -> Unit { m.update(fn(_) { fn() { METRICS.push(1) } }) }"
+  let (closure_ok, closure_json, _) = check_one(closure_src)
+  assert_true(!closure_ok && closure_json.contains("E_NOT_SEND") && closure_json.contains("`Mutex::update`"), closure_json)
+}
+
+///|
+test "concurrency review permits Send results from generic thread-local readers" {
+  let lib =
+    #|pub trait Reader { fn count(self : Self) -> Int }
+    #|pub fn record[R : Reader](w : World, r : R) -> Unit {
+    #|  let n : Int = r.count()
+    #|  scope(w, fn(s) { spawn(s, fn() { ignore(n) }) })
+    #|  let _ = Mutex::new(r.count())
+    #|}
+    #|pub fn helper_a() -> Unit { () }
+    #|pub fn helper_b() -> Unit { () }
+    #|pub fn helper_c() -> Unit { () }
+    #|pub fn helper_d() -> Unit { () }
+  let impl_src =
+    #|#thread_local let BLOCK : Array[Int] = [1]
+    #|struct ReaderImpl { id : Int }
+    #|impl Reader for ReaderImpl { fn count(self : ReaderImpl) -> Int { BLOCK.length() } }
+    #|pub fn run(w : World) -> Unit { record(w, ReaderImpl::{ id: 1 }) }
+  let (ok, json, _) = check_one(lib + "\n" + impl_src)
+  assert_true(ok, json)
+
+  let dep = check_source_files_full("dep", ["dep.pion"], [lib])
+  assert_true(dep.diagnostics.length() == 0, check_result_to_json(dep.diagnostics))
+  let stub_src = emit_pion_stub_ex_tc(dep.pkg, dep.tc, "", "")
+  assert_true(stub_src.length() > 0, "generic fixture must produce a stub")
+  let stub = check_source_files_with_imports("dep", ["dep.pionstub"], [stub_src], [], true)
+  assert_true(stub.diagnostics.length() == 0, check_result_to_json(stub.diagnostics))
+  let app = "import \"dep\"\n" + impl_src.replace("impl Reader for", "impl dep::Reader for").replace("record(w,", "dep::record(w,")
+  for owner in [dep.tc, stub.tc] {
+    let cr = check_source_files_with_imports("app", ["main.pion"], [app], [imported_pkg_new("dep", owner)], true)
+    assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
   }
 }

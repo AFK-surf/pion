@@ -36,19 +36,6 @@ pub fn EventQueue::emit[Ev](self : EventQueue[Ev], ev : Ev) -> Unit {
   self.q.with_lock(fn(q) { q.push(ev) })
 }
 
-pub fn EventQueue::drain[Ev](self : EventQueue[Ev]) -> Array[Ev] {
-  let batch : Array[Ev] = []
-  self.q.with_lock(fn(q) {
-    let mut i = 0
-    while i < q.length() {
-      batch.push(q[i])
-      i = i + 1
-    }
-    q.clear()
-  })
-  batch
-}
-
 pub struct WorkerCtx[Cmd, Ev] {
   events : EventQueue[Ev]
 }
@@ -64,10 +51,6 @@ pub struct Worker[Cmd, Ev] {
 
 pub fn Worker::new[Cmd, Ev](events : EventQueue[Ev], cap : Int) -> Worker[Cmd, Ev] {
   Worker::{ ch: Channel::new(cap), events: events }
-}
-
-pub fn Worker::send[Cmd, Ev](self : Worker[Cmd, Ev], cmd : Cmd) -> Bool {
-  self.ch.send(move cmd)
 }
 
 pub fn Worker::recv[Cmd, Ev](self : Worker[Cmd, Ev]) -> Option[Cmd] {
@@ -167,6 +150,23 @@ enum Ev {
   NestedDone(NestedPayload)
 }
 
+fn drain(self : ui::EventQueue[Ev]) -> Array[Ev] {
+  let batch : Array[Ev] = []
+  self.q.with_lock(fn(q) {
+    let mut i = 0
+    while i < q.length() {
+      batch.push(q[i])
+      i = i + 1
+    }
+    q.clear()
+  })
+  batch
+}
+
+fn send_cmd(self : ui::Worker[Cmd, Ev], cmd : Cmd) -> Bool {
+  self.ch.send(cmd)
+}
+
 pub fn main(world : World) -> Int {
   if !check_maps(world, 7) { return 1 }
   let total_run = 500
@@ -214,7 +214,7 @@ pub fn main(world : World) -> Int {
     spawn(s, fn() -> Unit {
       let mut i = 0
       while i < total_run {
-        let ok = worker.send(Cmd::Run(i, "cmd-" + i.to_string()))
+        let ok = send_cmd(worker, Cmd::Run(i, "cmd-" + i.to_string()))
         debug_assert(ok, "worker.send Run failed")
         i = i + 1
       }
@@ -225,7 +225,7 @@ pub fn main(world : World) -> Int {
           tag: "tag-" + j.to_string(),
           note: "note-" + j.to_string(),
         }
-        let ok = worker.send(Cmd::RunNested(p))
+        let ok = send_cmd(worker, Cmd::RunNested(p))
         debug_assert(ok, "worker.send RunNested failed")
         j = j + 1
       }
@@ -236,7 +236,7 @@ pub fn main(world : World) -> Int {
     let mut got_run = 0
     let mut got_nested = 0
     while got_run + got_nested < total_all {
-      let batch = events.drain()
+      let batch = drain(events)
       let mut bi = 0
       while bi < batch.length() {
         match batch[bi] {

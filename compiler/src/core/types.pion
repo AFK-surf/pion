@@ -621,6 +621,11 @@ pub struct Env {
   mut uniq_repeat_depth : Int
   mut uniq_last_recv_ty : Ty
   mut next_clo_once : Bool
+  mut next_mutex_callback : Bool
+  mut mutex_borrows : Option[Array[(String, Int)]]
+  mut mutex_borrow_exprs : Option[Map[String, Int]]
+  mut next_mutex_update : Bool
+  mut mutex_update_returns : Option[(String, Int, Map[String, Bool])]
 }
 
 ///|
@@ -840,6 +845,7 @@ pub struct TypeChecker {
   consts : Map[String, Ty]
   const_pub : Map[String, Bool]
   thread_local_consts : Map[String, Bool]
+  opaque_clo_consts : Map[String, Bool]
   /// Top-level `let`s of function type bound to a closure literal: capture-free,
   /// so the slot holds a static immortal closure (`pir_emit_const_ref`).
   static_clo_consts : Map[String, Bool]
@@ -1145,6 +1151,11 @@ fn env_new(ret_ty : Ty, type_params : Array[String]) -> Env {
     uniq_repeat_depth: 0,
     uniq_last_recv_ty: TError,
     next_clo_once: false,
+    next_mutex_callback: false,
+    mutex_borrows: None,
+    mutex_borrow_exprs: None,
+    next_mutex_update: false,
+    mutex_update_returns: None,
   }
 }
 
@@ -1198,6 +1209,11 @@ fn env_new_pooled(
     uniq_repeat_depth: 0,
     uniq_last_recv_ty: TError,
     next_clo_once: false,
+    next_mutex_callback: false,
+    mutex_borrows: None,
+    mutex_borrow_exprs: None,
+    next_mutex_update: false,
+    mutex_update_returns: None,
   }
 }
 
@@ -8891,6 +8907,7 @@ fn check_method_call(
           }
           let arg_exp : Option[Ty] = if ty_has_unresolved(elem) { None } else { Some(elem) }
           let vty = check_expr(tc, env, args[1], arg_exp)
+          check_mutex_store(tc, env, obj, args[1], vty)
           if !ty_compat(elem, vty) {
             tc_err(
               tc,
@@ -8912,6 +8929,7 @@ fn check_method_call(
       if method_name == "push" {
         if tc_method_arity(tc, env, recv_ty, method_name, args, sp, tc_method_params1(params, elem), "value") {
           let aty = check_expr(tc, env, args[0], Some(elem))
+          check_mutex_store(tc, env, obj, args[0], aty)
           if !ty_compat(elem, aty) {
             tc_err(
               tc,
@@ -8944,6 +8962,10 @@ fn check_method_call(
           )
         } else {
           let aty = check_expr(tc, env, args[0], Some(TArray(elem)))
+          match aty {
+            TArray(actual_elem) => check_mutex_store(tc, env, obj, args[0], actual_elem)
+            _ => ()
+          }
           if !ty_compat(TArray(elem), aty) {
             tc_err(
               tc,
@@ -9217,6 +9239,7 @@ fn check_method_call(
       if method_name == "fill" {
         if tc_method_arity(tc, env, recv_ty, method_name, args, sp, tc_method_params1(params, elem), "value") {
           let aty = check_expr(tc, env, args[0], Some(elem))
+          check_mutex_store(tc, env, obj, args[0], aty)
           if !ty_compat(elem, aty) {
             tc_err(
               tc,
@@ -9267,6 +9290,7 @@ fn check_method_call(
                 filled[slot] = true
                 if slot == 0 {
                   let dty = check_expr(tc, env, inner, Some(TFixedArray(elem)))
+                  check_mutex_store(tc, env, inner, obj, elem)
                   if !ty_compat(TFixedArray(elem), dty) {
                     tc_err(
                       tc,
@@ -9313,6 +9337,7 @@ fn check_method_call(
                 filled[pos_idx] = true
                 if pos_idx == 0 {
                   let dty = check_expr(tc, env, args[ai], Some(TFixedArray(elem)))
+                  check_mutex_store(tc, env, args[ai], obj, elem)
                   if !ty_compat(TFixedArray(elem), dty) {
                     tc_err(
                       tc,
@@ -9458,7 +9483,9 @@ fn check_method_call(
       if method_name == "set" {
         if tc_method_arity(tc, env, recv_ty, method_name, args, sp, tc_method_params2(params, kty, vty), "key, value") {
           let ak = check_expr(tc, env, args[0], Some(kty))
+          check_mutex_store(tc, env, obj, args[0], ak)
           let av = check_expr(tc, env, args[1], Some(vty))
+          check_mutex_store(tc, env, obj, args[1], av)
           if !ty_compat(kty, ak) {
             tc_err(
               tc,
@@ -9565,9 +9592,7 @@ fn check_method_call(
             )
           }
           let is_allowed_move = move_ident_name.length() > 0 &&
-            (move_was_unique ||
-              move_was_send_clo ||
-              (ty_contains_tparam(aty) && is_send_ty_impl(tc, aty, [], true)))
+            (move_was_unique || move_was_send_clo)
           if !check_cross_class(tc, expr_cross_class(tc, env, arg, ty_fill_unresolved(aty, elem)), aty, expr_span(arg), "cannot send this value over `Channel`") &&
             !is_allowed_move &&
             !is_send_ty(tc, aty, []) {
@@ -9732,12 +9757,16 @@ fn check_method_call(
         return TUnit
       }
       if method_name == "update" {
+        if tc.track_mg_tys && !is_send_ty(tc, elem, []) {
+          tc.cur_decl_has_mg_boundary = true
+          tc.mg_boundaries.set(span_idx_intern_base(tc.span_idx, sp), 5)
+        }
         let _ = check_mutex_access(tc, elem, sp)
         let want = TFn([elem], elem)
         if args.length() != tc_method_params1(params, want) {
           check_mutex_arity(tc, env, method_name, args, sp)
         } else {
-          let fty = check_expr(tc, env, args[0], Some(want))
+          let fty = check_mutex_callback(tc, env, args[0], elem, want, update=true)
           if !ty_compat(want, fty) {
             tc_err(
               tc,
@@ -9762,7 +9791,7 @@ fn check_method_call(
         if args.length() != tc_method_params1(params, want) {
           check_mutex_arity(tc, env, method_name, args, sp)
         } else {
-          let fty = check_expr(tc, env, args[0], Some(want))
+          let fty = check_mutex_callback(tc, env, args[0], elem, want)
           match fty {
             TFn(_, ret) => {
               check_with_lock_ret(tc, elem, ret, expr_span(args[0]))
