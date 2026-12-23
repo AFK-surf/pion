@@ -1738,7 +1738,7 @@ All symbols use `pion_` prefix and C calling convention (`arm64_apple` / `amd64_
 - `void  pion_debug_assert(int32_t cond, void *msg_str, const char *file, int32_t line);`
 
 **Math (`Double`):**
-These seven wrappers, the runtime's only libm users, are defined in `runtime/pion_math.c`, archived as its own member `pion_math.o` of `libpionrt.a` and `libpionrt_cli.a` (`pion_math_prof.o` in `libpionrt_prof.a` / `libpionrt_cli_prof.a`), so a program links them only when it calls one.
+These seven wrappers, the runtime's only libm users, are defined in `runtime/pion_math.c`, archived as its own member `pion_math.o` of `libpionrt.a` and `libpionrt_cli.a` next to `pion_rt.o` (`-DPION_RT_CORE_ONLY`) and `pion_io.o` (`-DPION_RT_IO_ONLY`) (`pion_rt_prof.o`, `pion_io_prof.o`, and `pion_math_prof.o` in `libpionrt_prof.a` / `libpionrt_cli_prof.a`), so a program links them only when it calls one.
 ELF targets other than Windows link `-lm` as needed (`-Wl,--as-needed -lm -Wl,--no-as-needed`, or a plain `-lm` when the package's `flags` already leave `--as-needed` on): a program that never reaches libm carries no `DT_NEEDED libm.so.6`.
 The state is set and restored by hand, not with `--push-state` / `--pop-state`, which Zig's linker driver (§6.1) rejects.
 A runtime built as one object (`pionc`'s MSVC runtime object) compiles them into `pion_rt.c` with `-DPION_RT_WITH_MATH`.
@@ -2260,7 +2260,7 @@ Process `argv` and `env_get` are UTF-8 on Windows too (see `pion_world_init` / `
 
 ### 4.3 Profiler Runtime (`runtime/pion_prof.h`, `runtime/pion_prof.c` → `libpionrt_prof.a`)
 
-The profiler is a **separate runtime archive**: `libpionrt_prof.a` = `pion_rt.c` compiled with `-DPION_PROF=1 -fno-omit-frame-pointer` + `pion_prof.c` + `pion_math.c` (member `pion_math_prof.o`) (and `libpionrt_cli_prof.a` for `pionc` itself). Every hook in `pion_rt.c` sits under `#ifdef PION_PROF`, so the default `libpionrt.a` gains **0 bytes** and default `pionc build|run|test` output is bit-for-bit unchanged.
+The profiler is a **separate runtime archive**: `libpionrt_prof.a` = `pion_rt.c` compiled with `-DPION_PROF=1 -fno-omit-frame-pointer` into `pion_rt_prof.o` (`-DPION_RT_CORE_ONLY`) and `pion_io_prof.o` (`-DPION_RT_IO_ONLY`) + `pion_prof.c` + `pion_math.c` (member `pion_math_prof.o`) (and `libpionrt_cli_prof.a` for `pionc` itself). Every hook in `pion_rt.c` sits under `#ifdef PION_PROF`, so the default `libpionrt.a` gains **0 bytes** and default `pionc build|run|test` output is bit-for-bit unchanged.
 Bootstrap/gate scripts prebuild `out/libpionrt_prof.a` and `out/libpionrt_cli_prof.a`;
 `scripts/build-prof-rt.sh` is the one definition of their flags for `scripts/build-release.sh` and `scripts/install.sh`.
 Every non-Windows release package carries `lib/libpionrt_prof.a` (`scripts/package-release.sh` fails without it).
@@ -3822,7 +3822,7 @@ A self-contained, offline quick reference for agents writing Pion, compiled into
   `host_fp` keys everything the host C toolchain decides: executables' input keys (native, `benchbin` through the workspace link key) and `testbin` executables (and any `front`-keyed entry when `front == host_fp`);
   `drv_bin_key` adds the content hashes of `libpionrt.a` / `libpionrt_simd.a`, link options and the link context (`linkctx:k1a-v6`), and the content-cutoff link key keeps `pion_cli_self_image_id`.
   Every entry a host C tool produces keys on that tool's real identity, never its name or argv alone — `drv_c_toolchain_id`: the argv head, the version probe (`--version` / `zig version` output, else the binary's path, size and mtime) and the system header / SDK environment (`SDKSettings.json` hashes, `SDKROOT`, `DEVELOPER_DIR`, include-path variables) of the driver actually resolved (`CC`, `PION_ANDROID_CC`, the Android NDK clang, Zig, a cross GCC, Apple clang): `c_sources` (`cstub-v5`, the same three parts), the link context (`linkctx:k1a-v6`;
-  Apple's direct `ld` adds its path, size and mtime), `libpionrt_prof.a` (`rt_prof_v5`), cross-target runtimes (`pion-rt-cross-v7`), `rc_sources` (`rc-v3`: the RC tool and driver, sibling files, recursive local includes and literal resource files by content, falling back to linking by compiled resource digest for unresolved inputs) and objects assembled by an external assembler (`|asid:` in `nodir`).
+  Apple's direct `ld` adds its path, size and mtime), `libpionrt_prof.a` (`rt_prof_v6`), cross-target runtimes (`pion-rt-cross-v8`), `rc_sources` (`rc-v3`: the RC tool and driver, sibling files, recursive local includes and literal resource files by content, falling back to linking by compiled resource digest for unresolved inputs) and objects assembled by an external assembler (`|asid:` in `nodir`).
   The objects `pionc` writes from its own SSA next to a build (`v1/prof_bm` for `--profile`, `v1/cliid`) key on the build's `front` and the chunk policy, like every QBE chunk.
   So relinking `pionc` from changed sources misses every front key, rebuilding `qbe` from changed sources misses every native object key (`check` and Wasm32 still hit), and rebuilding only the runtime misses only executables and test binaries;
   `pionc doctor --json` `cache_fp` lists every input of both fingerprints.
@@ -3970,7 +3970,7 @@ A self-contained, offline quick reference for agents writing Pion, compiled into
     these chunk objects never enter the shared CAS (`obj/` or `testbin/`), and `PION_CAS_TRACE=1` prints `[cas] bench=<pkg> chunks=<n> private`.
     The per-unit `syms` sidecar (§5.9) is cached next to its unit.
   - Wasm32 keys (workspace, single-file, and `bench --target wasm32`) include the compiler fingerprint (`wasm_fp`), `wasm_names`, `no_main`/`entry_symbol`, `wasm_flags` (`--wasm-trap-panic` / `--wasm-plugin`), `prof_mask`, and the `wasm-opt` tag.
-  - On-demand profile runtime builds live in `$PION_CACHE_DIR/rt/`, keyed by `rt_prof_v5:<target>:<cc_ver>:<sysroot>:<flags>:<sha256 of pion_rt.{c,h}, pion_prof.{c,h} and pion_math.c>`, always compiled with `-g0 -DPION_PROF=1 -fno-omit-frame-pointer` (plus `-mno-omit-leaf-frame-pointer` where supported).
+  - On-demand profile runtime builds live in `$PION_CACHE_DIR/rt/`, keyed by `rt_prof_v6:<target>:<cc_ver>:<sysroot>:<flags>:<sha256 of pion_rt.{c,h}, pion_prof.{c,h} and pion_math.c>`, always compiled with `-g0 -DPION_PROF=1 -fno-omit-frame-pointer` (plus `-mno-omit-leaf-frame-pointer` where supported).
   - The default `libpionrt.a` never contains profiler code (0-byte delta), and no profile or bench artefact is ever written into the source worktree.
 - **Invariant**: Running `pionc check`, `pionc build`, or `pionc test` MUST leave `git status --ignored` completely clean inside the source worktree (except an explicitly requested `-o <out>` output binary path).
 
@@ -4020,7 +4020,7 @@ A self-contained, offline quick reference for agents writing Pion, compiled into
   every ELF case ends with `-ffunction-sections -fdata-sections` and every COFF case with `-ffunction-sections` (a section per COFF datum costs a header and a long name each), one section per runtime function, so a program links only the runtime functions it reaches, while Mach-O dead-strips per symbol;
   the deployment-target flag is a target flag, not a runtime flag), then `-ffp-contract=off` and `-g0` (so drivers such as `zig cc` do not emit DWARF `DW_AT_comp_dir` into runtime objects across working directories), then each of the case's probe flags the driver accepts with `-Werror` (`-mtls-dialect=gnu2`,
   `-fcf-protection=none`, `-fno-addrsig`, …), then `PION_RT_EXTRA_CFLAGS` (whitespace-split, so custom allocator hooks such as `-DPION_RT_ALLOC_HEADER=…` reach cross runtimes too). iOS and Android keep `-std=c11 -O2 -ffp-contract=off -g0 -fPIC -fno-asynchronous-unwind-tables`.
-  The `pion-rt-cross-v7` key hashes the archiver identity and invocation mode, target, C driver argv prefix and toolchain identity (§6), target C flags, canonical flags, probe flags (including early probes), `PION_RT_EXTRA_CFLAGS` and the hashes of `pion_rt.c`, `pion_rt.h` and `pion_math.c` (archived as members `pion_rt.o` and `pion_math.o`, built with the same flags).
+  The `pion-rt-cross-v8` key hashes the archiver identity and invocation mode, target, C driver argv prefix and toolchain identity (§6), target C flags, canonical flags, probe flags (including early probes), `PION_RT_EXTRA_CFLAGS` and the hashes of `pion_rt.c`, `pion_rt.h` and `pion_math.c` (archived as members `pion_rt.o`, `pion_io.o` and `pion_math.o`, built with the same flags).
   The archiver identity includes its resolved and canonical paths.
   Native Zig, GNU and LLVM archiver modes use the version fingerprint (`zig version` or `--version`, falling back to size and mtime).
   Native Apple archivers and unrecognized native tools on Darwin use size and mtime directly because Apple `ar` prints usage on `--version`.

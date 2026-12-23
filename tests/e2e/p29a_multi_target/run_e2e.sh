@@ -1109,11 +1109,13 @@ SH
   : > "$FAKE_AND_LOG"
   build_android --emit-cdylib "$TMP_DIR/repaired.so"
   build_android --emit-cdylib "$TMP_DIR/reused.so"
-  # One compile per runtime member (pion_rt.o + pion_math.o, the libm wrappers).
+  # One compile per runtime member (pion_rt.o + pion_io.o + pion_math.o, the libm wrappers).
   [ "$(grep -c '^COMPILE .*/pion_rt\.o$' "$FAKE_AND_LOG")" = 1 ] || { cat "$FAKE_AND_LOG"; exit 1; }
+  [ "$(grep -c '^COMPILE .*/pion_io\.o$' "$FAKE_AND_LOG")" = 1 ] || { cat "$FAKE_AND_LOG"; exit 1; }
   [ "$(grep -c '^COMPILE .*/pion_math\.o$' "$FAKE_AND_LOG")" = 1 ] || { cat "$FAKE_AND_LOG"; exit 1; }
-  [ "$(grep -c '^COMPILE ' "$FAKE_AND_LOG")" = 2 ] || { cat "$FAKE_AND_LOG"; exit 1; }
+  [ "$(grep -c '^COMPILE ' "$FAKE_AND_LOG")" = 3 ] || { cat "$FAKE_AND_LOG"; exit 1; }
   grep -aq 'pion_rt.o' "$1"
+  grep -aq 'pion_io.o' "$1"
   grep -aq 'pion_math.o' "$1"
 
   # Replace the archiver at the same path. First publish with a working
@@ -1132,7 +1134,7 @@ SH
   cp -p "$AR" "$AR.restored"
   mv "$AR.restored" "$AR"
   build_android --emit-cdylib "$TMP_DIR/restored.so"
-  if [ "$(grep -c '^COMPILE ' "$FAKE_AND_LOG")" != 2 ] || grep -q '^PROBE' "$FAKE_AND_LOG"; then
+  if [ "$(grep -c '^COMPILE ' "$FAKE_AND_LOG")" != 3 ] || grep -q '^PROBE' "$FAKE_AND_LOG"; then
     echo "FAIL: restored script recompiled the runtime or ran --version"; cat "$FAKE_AND_LOG"; exit 1
   fi
   # Same path, size and mtime, different contents.

@@ -1238,7 +1238,7 @@ fn drv_ensure_cross_rt_lib(
   let ar = drv_resolve_ar_tool(world, qbe_target)
   let ver_cache : Map[String, String] = Map()
   let key = sha256_hex(
-    "pion-rt-cross-v7|" +
+    "pion-rt-cross-v8|" +
     drv_ar_tool_id(world, cache_dir, ar, ver_cache) +
     "|" +
     qbe_target +
@@ -1273,17 +1273,18 @@ fn drv_ensure_cross_rt_lib(
   }
   let stamp = drv_tmp_tag(world, ar_path)
   // Compile in a private staging directory (drv_make_out_stage) under fixed
-  // file names, so the archive members are always `pion_rt.o` (+ `pion_math.o`)
-  // and two cold CAS produce the same archive.
+  // file names, so the archive members are always `pion_rt.o`, `pion_io.o`
+  // (+ `pion_math.o`) and two cold CAS produce the same archive.
   let tmp_dir = match drv_make_out_stage(world, cache_dir + "/obj") {
     Err(e) => return Err(e)
     Ok(d) => d
   }
   let obj_tmp = tmp_dir + "/pion_rt.o"
+  let io_obj_tmp = tmp_dir + "/pion_io.o"
   let ar_tmp = drv_tmp_path(ar_path, stamp)
   let rt_flags = drv_rt_resolve_cflags(world, qbe_target, cc_head, tflags, tmp_dir)
-  // The same flags for both members (`-ffp-contract=off -g0` included).
-  let compile_one = fn(src : String, dst : String) -> Int {
+  // The same flags for all members (`-ffp-contract=off -g0` included).
+  let compile_one = fn(src : String, dst : String, extra_def : String) -> Int {
     let argv : Array[String] = drv_cc_head(world, qbe_target, cc_bin, false)
     let mut fi = 0
     while fi < tflags.length() {
@@ -1295,17 +1296,23 @@ fn drv_ensure_cross_rt_lib(
       argv.push(rt_flags[fi])
       fi = fi + 1
     }
+    if extra_def.length() > 0 {
+      argv.push(extra_def)
+    }
     argv.push("-c")
     argv.push(src)
     argv.push("-o")
     argv.push(dst)
     drv_exec_quiet(world, argv, quiet)
   }
-  let objs = [obj_tmp]
-  let mut rc = compile_one(rt_c, obj_tmp)
+  let objs = [obj_tmp, io_obj_tmp]
+  let mut rc = compile_one(rt_c, obj_tmp, "-DPION_RT_CORE_ONLY")
+  if rc == 0 {
+    rc = compile_one(rt_c, io_obj_tmp, "-DPION_RT_IO_ONLY")
+  }
   if rc == 0 && math_c.length() > 0 {
     let math_obj = tmp_dir + "/pion_math.o"
-    rc = compile_one(math_c, math_obj)
+    rc = compile_one(math_c, math_obj, "")
     objs.push(math_obj)
   }
   if rc != 0 {
@@ -2167,7 +2174,7 @@ fn drv_ensure_prof_rt_lib(
   let tflags = drv_target_cc_flags(world, qbe_target, sysroot)
   let tflags_str = drv_join_char(tflags, "\n")
   let key = sha256_hex(
-    "rt_prof_v5|" +
+    "rt_prof_v6|" +
     qbe_target +
     "|" +
     drv_c_toolchain_id(world, drv_resolve_cache_dir(world), qbe_target, sysroot, cc_bin, false, Map([])) +
@@ -2201,9 +2208,10 @@ fn drv_ensure_prof_rt_lib(
     Ok(d) => d
   }
   let obj_rt = tmp_dir + "/pion_rt_prof.o"
+  let obj_io = tmp_dir + "/pion_io_prof.o"
   let obj_prof = tmp_dir + "/pion_prof.o"
   let ar_tmp = drv_tmp_path(ar_path, stamp)
-  let compile_one = fn(src : String, dst : String) -> (Int, String) {
+  let compile_one = fn(src : String, dst : String, extra_def : String) -> (Int, String) {
     let argv : Array[String] = drv_cc_head(world, qbe_target, cc_bin, false)
     let mut fi = 0
     while fi < tflags.length() {
@@ -2215,6 +2223,9 @@ fn drv_ensure_prof_rt_lib(
     argv.push("-ffp-contract=off")
     argv.push("-g0")
     argv.push("-DPION_PROF=1")
+    if extra_def.length() > 0 {
+      argv.push(extra_def)
+    }
     argv.push("-fno-omit-frame-pointer")
     argv.push("-mno-omit-leaf-frame-pointer")
     if qbe_target == "arm64" {
@@ -2230,27 +2241,52 @@ fn drv_ensure_prof_rt_lib(
     argv.push(dst)
     drv_exec_tool(world, argv, quiet)
   }
-  let (rc_rt, rt_detail) = compile_one(rt_c, obj_rt)
-  let (rc_prof, prof_detail) = if rc_rt == 0 { compile_one(prof_c, obj_prof) } else { (0, "") }
-  let objs = [obj_rt, obj_prof]
+  let (rc_rt, rt_detail) = compile_one(rt_c, obj_rt, "-DPION_RT_CORE_ONLY")
+  let (rc_io, io_detail) = if rc_rt == 0 {
+    compile_one(rt_c, obj_io, "-DPION_RT_IO_ONLY")
+  } else {
+    (0, "")
+  }
+  let (rc_prof, prof_detail) = if rc_rt == 0 && rc_io == 0 {
+    compile_one(prof_c, obj_prof, "")
+  } else {
+    (0, "")
+  }
+  let objs = [obj_rt, obj_io, obj_prof]
   let obj_math = tmp_dir + "/pion_math_prof.o"
-  let (rc_math, math_detail) = if rc_rt == 0 && rc_prof == 0 && math_c.length() > 0 {
-    compile_one(math_c, obj_math)
+  let (rc_math, math_detail) = if rc_rt == 0 && rc_io == 0 && rc_prof == 0 && math_c.length() > 0 {
+    compile_one(math_c, obj_math, "")
   } else {
     (0, "")
   }
   if math_c.length() > 0 {
     objs.push(obj_math)
   }
-  if rc_rt != 0 || rc_prof != 0 || rc_math != 0 {
+  if rc_rt != 0 || rc_io != 0 || rc_prof != 0 || rc_math != 0 {
     match drv_drop_out_stage(world, tmp_dir) {
       Err(e) => return Err(e)
       Ok(_) =>
         return Err(
           drv_tool_err(
             "failed to compile profiled runtime library (libpionrt_prof.a), exit code " +
-            (if rc_rt != 0 { rc_rt } else if rc_prof != 0 { rc_prof } else { rc_math }).to_string(),
-            if rc_rt != 0 { rt_detail } else if rc_prof != 0 { prof_detail } else { math_detail },
+            (if rc_rt != 0 {
+              rc_rt
+            } else if rc_io != 0 {
+              rc_io
+            } else if rc_prof != 0 {
+              rc_prof
+            } else {
+              rc_math
+            }).to_string(),
+            if rc_rt != 0 {
+              rt_detail
+            } else if rc_io != 0 {
+              io_detail
+            } else if rc_prof != 0 {
+              prof_detail
+            } else {
+              math_detail
+            },
           ),
         )
     }
@@ -10833,7 +10869,9 @@ fn drv_main_dispatch(world : World, exit_keep : Array[PreparedPackage]) -> Int {
         init_symbol == "pion_cur_tid" ||
         init_symbol == "pion_debug_assert" ||
         init_symbol == "pion_destroy_obj" ||
+        init_symbol == "pion_empty_str" ||
         init_symbol == "pion_memmem" ||
+        init_symbol == "pion_oom" ||
         init_symbol == "pion_panic" ||
         init_symbol == "pion_panic_oob" ||
         init_symbol == "pion_set_panic_hook" ||
