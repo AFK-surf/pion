@@ -630,7 +630,11 @@ fn drv_parse_pos_int64(s : String, fallback : Int64) -> Int64 {
   while i < s.length() {
     let c = str_code_at(s, i)
     if c >= 48 && c <= 57 {
-      acc = acc * 10L + (c - 48).to_int64()
+      let d = (c - 48).to_int64()
+      if acc > (9223372036854775807L - d) / 10L {
+        return fallback
+      }
+      acc = acc * 10L + d
     } else {
       return fallback
     }
@@ -645,9 +649,9 @@ fn drv_parse_pos_int64(s : String, fallback : Int64) -> Int64 {
 
 ///|
 fn drv_parse_pos_int(s : String, fallback : Int) -> Int {
-  let v = drv_parse_pos_int64(s, fallback.to_int64()).to_int()
-  if v > 0 {
-    v
+  let v = drv_parse_pos_int64(s, -1L)
+  if v > 0L && v <= 2147483647L {
+    v.to_int()
   } else {
     fallback
   }
@@ -8999,7 +9003,7 @@ fn drv_usage_text() -> String {
   "  pionc profile summary|diff [options] <file> [<patched>]\n" +
   "  pionc bench [--json] [--release] [--locked] [--offline] [--jobs <n>] [-l <lib>|--link <lib>] [--package <name>|-p <name>] [--filter <substr>|--filter=<substr>]... [--allow-empty] [--target <target>] [--iters <N>] [--samples <K>] [--warmup-ms <ms>] [--time-ms <ms>] [--save <path>] [--compare <base.json>] [--profile[=cpu|alloc|rc|all|counters]] [--profile-out <path>] [--sample-rate <N>] [--profile-hz <Hz>] [--retained] [path]\n" +
   "  pionc fmt [--check] [--json] [--jobs <n>] [input1 ...]\n" +
-  "  pionc test [--release|--dev] [--profile[=alloc,rc|alloc|rc|all]] [--json] [--timings] [--locked] [--offline] [--target <target>] [--workspace] [--package <name>|-p <name>]... [--exclude <name>]... [--deps|--no-deps|--only-pkg] [--filter <substr>|--filter=<substr>]... [--allow-empty] [--jobs <n>] [--isolate] [--events <path>] [--no-run [-o <out>|--output <out>]] [--write-reach <out>] [--affected-from <base> [--explain] [--allow-unverified-baseline]] [--no-test-cache] [-l <lib>|--link <lib>] [-D KEY=VALUE]... [input1 ...]\n" +
+  "  pionc test [--release|--dev] [--profile[=alloc,rc|alloc|rc|all]] [--json] [--timings] [--locked] [--offline] [--target <target>] [--workspace] [--package <name>|-p <name>]... [--exclude <name>]... [--deps|--no-deps|--only-pkg] [--filter <substr>|--filter=<substr>]... [--allow-empty] [--jobs <n>] [--run-jobs <n>] [--isolate] [--events <path>] [--no-run [-o <out>|--output <out>]] [--write-reach <out>] [--affected-from <base> [--explain] [--allow-unverified-baseline]] [--no-test-cache] [-l <lib>|--link <lib>] [-D KEY=VALUE]... [input1 ...]\n" +
   "  pionc doc [-p <pkg>|--pkg <pkg>|--package <pkg>]... [--filter <substr>] [--target <target>] [--json] [input1 ...]\n" +
   "  pionc docs [<topic> [<heading>] | <symbol> | search <words...>] [--topic <t>] [--search <q>] [--limit <n>] [--json]\n" +
   "  pionc extract-lean --out <dir> [--pkg <name>|--package <name>|-p <name>]... [--locked] [--offline] [--json] [input]\n" +
@@ -11849,6 +11853,7 @@ fn drv_main_dispatch(world : World, exit_keep : Array[PreparedPackage]) -> Int {
     let mut no_run = false
     let mut out_bin_arg = ""
     let mut jobs = drv_default_jobs(world)
+    let mut run_jobs = 0
     let libs : Array[String] = []
     let targets : Array[String] = []
     let defines : Map[String, String] = Map([])
@@ -12055,6 +12060,35 @@ fn drv_main_dispatch(world : World, exit_keep : Array[PreparedPackage]) -> Int {
           )
         }
         jobs = jv
+      } else if a == "--run-jobs" {
+        if i + 1 >= args.length() {
+          return drv_test_fail(
+            world,
+            as_json,
+            "--run-jobs requires a positive integer",
+          )
+        }
+        let rjv = drv_parse_pos_int(args[i + 1], -1)
+        if rjv < 1 {
+          return drv_test_fail(
+            world,
+            as_json,
+            "--run-jobs requires a positive integer, got `" + args[i + 1] + "`",
+          )
+        }
+        run_jobs = rjv
+        i = i + 1
+      } else if drv_starts_with(a, "--run-jobs=") {
+        let raw_rj = slice_str(a, 11, a.length())
+        let rjv = drv_parse_pos_int(raw_rj, -1)
+        if rjv < 1 {
+          return drv_test_fail(
+            world,
+            as_json,
+            "--run-jobs requires a positive integer, got `" + raw_rj + "`",
+          )
+        }
+        run_jobs = rjv
       } else if drv_starts_with(a, "-") {
         return drv_cmd_fail(world, as_json, drv_unknown_option_err(cmd, a))
       } else {
@@ -12095,6 +12129,13 @@ fn drv_main_dispatch(world : World, exit_keep : Array[PreparedPackage]) -> Int {
         world,
         as_json,
         "--timings and --no-run are mutually exclusive",
+      )
+    }
+    if run_jobs > 0 && no_run {
+      return drv_cmd_fail(
+        world,
+        as_json,
+        "--run-jobs and --no-run are mutually exclusive",
       )
     }
     if explicit_no_deps && only_pkgs.length() > 0 {
@@ -12209,6 +12250,7 @@ fn drv_main_dispatch(world : World, exit_keep : Array[PreparedPackage]) -> Int {
       timings=timings,
       all_workspace=all_workspace,
       prof_mask=prof_mask,
+      run_jobs=run_jobs,
     )
   } else if cmd == "doc" {
     let mut as_json = false
