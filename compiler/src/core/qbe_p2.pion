@@ -6162,6 +6162,8 @@ fn qbe_ensure_eq_fn_resolved(g : QbeGen, rty : Ty) -> String {
               match qbe_lookup_struct_info(g, sname) {
                 Some(sinfo) => {
                   let subst = make_subst(sinfo.decl.type_params, sargs)
+                  let has_inl = qbe_struct_has_inline_field(g, sinfo)
+                  let (offs, inlines, _) = if has_inl { qbe_struct_payload_offs(g, sinfo) } else { ([], [], 0) }
                   let sb = StringBuilder()
                   sb.write_string("function w " + fn_sym + "(l %a, l %b) {\n@start\n")
                   if !qbe_ty_no_eq_ptr_shortcut_resolved(g, rty) {
@@ -6172,13 +6174,33 @@ fn qbe_ensure_eq_fn_resolved(g : QbeGen, rty : Ty) -> String {
                   let mut fi = 0
                   while fi < sinfo.field_tys.length() {
                     let fty = subst_ty(sinfo.field_tys[fi], subst)
+                    let fis = fi.to_string()
+                    let off = if has_inl { offs[fi] } else { fi * 8 }
                     let next_lbl = if fi + 1 < sinfo.field_tys.length() {
                       "@f_" + (fi + 1).to_string()
                     } else {
                       "@ret_true"
                     }
-                    sb.write_string("@f_" + fi.to_string() + "\n")
-                    qbe_emit_eq_field_cmp(g, sb, fty, fi * 8, "s" + fi.to_string(), next_lbl)
+                    sb.write_string("@f_" + fis + "\n")
+                    if has_inl {
+                      match inlines[fi] {
+                        Some(inner) => {
+                          let tap = if off == 0 { "%a" } else { let s = "%tap_" + fis; sb.write_string("    " + s + " =l add %a, " + off.to_string() + "\n"); s }
+                          let tbp = if off == 0 { "%b" } else { let s = "%tbp_" + fis; sb.write_string("    " + s + " =l add %b, " + off.to_string() + "\n"); s }
+                          sb.write_string("    %ta_" + fis + " =l loadl " + tap + "\n")
+                          sb.write_string("    %tb_" + fis + " =l loadl " + tbp + "\n")
+                          sb.write_string("    %teq_" + fis + " =w ceql %ta_" + fis + ", %tb_" + fis + "\n")
+                          sb.write_string("    jnz %teq_" + fis + ", @tchk_" + fis + ", @ret_false\n")
+                          sb.write_string("@tchk_" + fis + "\n    %tnz_" + fis + " =w cnel %ta_" + fis + ", 0\n    jnz %tnz_" + fis + ", @fcmp_" + fis + ", " + next_lbl + "\n")
+                          sb.write_string("@fcmp_" + fis + "\n")
+                          qbe_emit_eq_field_cmp(g, sb, inner, off + 8, "s" + fis, next_lbl)
+                          fi = fi + 1
+                          continue
+                        }
+                        None => ()
+                      }
+                    }
+                    qbe_emit_eq_field_cmp(g, sb, fty, off, "s" + fis, next_lbl)
                     fi = fi + 1
                   }
                   if sinfo.field_tys.length() == 0 {

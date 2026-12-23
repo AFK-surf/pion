@@ -9620,10 +9620,10 @@ test "dead LSCall discard and Array.pop/remove fast paths" {
     let f = pir_t_extract_fn(raw, fn_name)
     assert_true(f.length() > 0 && !f.contains("$pion_box2_m0005") && !f.contains("$pion_alloc_uninit") && !f.contains("sret_rok") && f.contains("$pion_rc_dec"), fn_name + ":\n" + f)
   }
-  for fn_name in ["pop_esc_struct", "pop_esc_arr"] {
-    let f = pir_t_extract_fn(raw, fn_name)
-    assert_true(f.length() > 0 && (f.contains("$pion_box2_m0005") || f.contains("call $pion_box2")), "escaping " + fn_name + ":\n" + f)
-  }
+  let pa = pir_t_extract_fn(raw, "pop_esc_arr")
+  assert_true(pa.length() > 0 && (pa.contains("$pion_box2_m0005") || pa.contains("call $pion_box2")), "escaping pop_esc_arr:\n" + pa)
+  let ps = pir_t_extract_fn(raw, "pop_esc_struct")
+  assert_true(ps.length() > 0 && ps.contains("@pir_pops_s_") && ps.contains("pion_alloc_uninit(w 16, w 4, l 0)") && !ps.contains("$pion_box2"), "inline pop_esc_struct:\n" + ps)
   let eret = pir_t_extract_fn(raw, "pop_esc_ret")
   assert_true(eret.length() > 0 && eret.contains("%__sret") && eret.contains("@pir_pops_s_"), "sret pop_esc_ret:\n" + eret)
   let fg = pir_t_extract_fn(raw, "flat_get_disc")
@@ -12256,5 +12256,413 @@ test "pir scale=0 lut bce, static table bce, and merged vchk guards" {
   for name in ["ifbreak_rt_no_clone", "ifbreak_static_lut", "static_get_256"] {
     let wf = pir_test_extract_fn_ssa(wasm.ssa, "fn_" + name + "(")
     assert_true(!wf.contains("@wh_fast_") && (wf.contains("pion_panic_oob") || wf.contains("__pion_w_arr_get")), "wasm32 " + name + " must keep checks:\n" + wf)
+  }
+}
+
+///|
+#derive(Eq)
+val struct Io8FiveB { a : Byte; b : Byte; c : Byte; d : Byte; e : Byte }
+
+///|
+val struct Io8CustEq8 { a : Int; b : Int }
+
+///|
+impl Eq for Io8CustEq8 { fn equal(x : Io8CustEq8, y : Io8CustEq8) -> Bool { x.a != 999 && y.a != 999 && x.a == y.a } }
+
+///|
+#derive(Eq)
+struct Io8All {
+  before : String
+  mut o_i64 : Option[Int64]
+  mut mid : Array[Int]
+  mut o_u64 : Option[UInt64]
+  mut o_f64 : Option[Double]
+  mut o_pair : Option[(Int, Int)]
+  mut o_five : Option[Io8FiveB]
+  mut o_ceq : Option[Io8CustEq8]
+  mut after : String
+}
+
+///|
+#derive(Eq)
+struct Io8Imm {
+  opt : Option[Int64]
+  after : String
+}
+
+///|
+#derive(Eq)
+struct Io8Nan {
+  mut o_f64 : Option[Double]
+}
+
+///|
+#derive(Eq)
+struct Io8Ceq {
+  mut o_ceq : Option[Io8CustEq8]
+}
+
+///|
+fn io8_churn(n : Int) -> Int {
+  let mut acc = 0
+  let mut i = 0
+  while i < n {
+    let s = "churn_" + i.to_string() + "_" + (i * 7).to_string()
+    let tmp : Option[Int64] = Some(i.to_int64() + 1000L)
+    acc = acc + s.length() + (if tmp.is_some() { 1 } else { 0 })
+    i = i + 1
+  }
+  acc
+}
+
+///|
+fn io8_tail_pass(n : Int, h : Io8Imm, cur : Option[Int64]) -> Int64 {
+  if n == 0 {
+    return cur.unwrap_or(-1L)
+  }
+  let _ = io8_churn(4)
+  io8_tail_pass(n - 1, h, h.opt)
+}
+
+///|
+fn io8_pick_ite(cond : Bool, a : Io8Imm, b : Io8Imm) -> Option[Int64] {
+  if cond { a.opt } else { b.opt }
+}
+
+///|
+fn io8_pick_match(tag : Int, a : Io8Imm, b : Io8Imm) -> Option[Int64] {
+  match tag {
+    0 => a.opt
+    1 => b.opt
+    _ => None
+  }
+}
+
+///|
+fn io8_read_imm_nowrite(h : Io8Imm) -> Int64 {
+  let x = h.opt
+  let _ = io8_churn(32)
+  x.unwrap_or(-1L)
+}
+
+///|
+fn io8_read_mut_nowrite(h : Io8All) -> Int64 {
+  let x = h.o_i64
+  let _ = io8_churn(32)
+  x.unwrap_or(-1L)
+}
+
+///|
+fn io8_pick_bool_match(flag : Bool, a : Io8Imm, b : Io8Imm) -> Int64 {
+  let v = match flag {
+    true => a.opt
+    false => b.opt
+  }
+  let _ = io8_churn(32)
+  v.unwrap_or(-1L)
+}
+
+///|
+fn io8_id[T](x : T) -> T { x }
+
+///|
+fn io8_mk_opt(flag : Bool, v : Int64) -> Option[Int64] { if flag { Some(v) } else { None } }
+
+///|
+fn io8_loop_sum(m : Io8All, n : Int) -> Int {
+  let mut acc = 0
+  let mut i = 0
+  while i < n {
+    acc = acc + m.mid[i] + m.after.length()
+    i = i + 1
+  }
+  acc
+}
+
+///|
+test "inline struct Option[8B] SSA, negatives, and Wasm32 layout" {
+  let src =
+    #|#derive(Eq)
+    #|val struct FiveB { a : Byte; b : Byte; c : Byte; d : Byte; e : Byte }
+    #|val struct CustEq8 { a : Int; b : Int }
+    #|impl Eq for CustEq8 { fn equal(x : CustEq8, y : CustEq8) -> Bool { x.a == y.a } }
+    #|#derive(Eq)
+    #|pub struct Holder {
+    #|  before : String
+    #|  mut oi : Option[Int64]
+    #|  mut ou : Option[UInt64]
+    #|  mut od : Option[Double]
+    #|  mut op : Option[(Int, Int)]
+    #|  mut o5 : Option[FiveB]
+    #|  mut oc : Option[CustEq8]
+    #|  after : String
+    #|}
+    #|pub struct Boxed[T] { mut x : Option[T] }
+    #|pub val struct ValOpt { x : Option[Int64] }
+    #|pub struct NarrowOpts { mut a : Option[Int]; mut b : Option[String] }
+    #|pub struct ImmOpt { opt : Option[Int64]; after : String }
+    #|pub fn mk_holder(b : String, a : String, v : Int64, d : Double) -> Holder {
+    #|  Holder::{ before: b, oi: Some(v), ou: None, od: Some(d), op: Some((1, 2)), o5: Some(FiveB::{ a: (1).to_byte(), b: (2).to_byte(), c: (3).to_byte(), d: (4).to_byte(), e: (5).to_byte() }), oc: Some(CustEq8::{ a: 7, b: 9 }), after: a }
+    #|}
+    #|pub fn set_some(h : Holder, v : Int64) -> Unit { h.oi = Some(v) }
+    #|pub fn set_none(h : Holder) -> Unit { h.oi = None }
+    #|pub fn copy_opt(dst : Holder, src : Holder) -> Unit { dst.oi = src.oi }
+    #|pub fn match_opt(h : Holder) -> Int64 { match h.oi { Some(v) => { h.oi = None; v }; None => -1L } }
+    #|pub fn match_d(h : Holder) -> Double { match h.od { Some(d) => d; None => -9.0 } }
+    #|pub fn match_p(h : Holder) -> Int { match h.op { Some((x, y)) => x + y; None => -1 } }
+    #|pub fn is_s(h : Holder) -> Bool { h.oi.is_some() }
+    #|pub fn is_n(h : Holder) -> Bool { h.oi.is_none() }
+    #|pub fn uw_i(h : Holder, d : Int64) -> Int64 { h.oi.unwrap_or(d) }
+    #|pub fn uw_d(h : Holder, d : Double) -> Double { h.od.unwrap_or(d) }
+    #|pub fn esc_ret(h : Holder) -> Option[Int64] { h.oi }
+    #|pub fn esc_whole(h : Holder) -> Option[Int64] { match h.oi { v => v } }
+    #|pub fn let_imm_keep(h : ImmOpt) -> Int64 { let x = h.opt; let y = x.unwrap_or(-1L); y }
+    #|pub fn let_imm_nowrite(h : ImmOpt) -> Int64 { let x = h.opt; x.unwrap_or(-1L) }
+    #|pub fn let_mut_f4(h : Holder) -> Int64 { let x = h.oi; h.oi = None; x.unwrap_or(-1L) }
+    #|pub fn let_mut_nowrite(h : Holder) -> Int64 { let x = h.oi; x.unwrap_or(-1L) }
+    #|pub fn pick_ite_ret(c : Bool, a : ImmOpt, b : ImmOpt) -> Option[Int64] { if c { a.opt } else { b.opt } }
+    #|pub fn pick_match_ret(t : Int, a : ImmOpt, b : ImmOpt) -> Option[Int64] { match t { 0 => a.opt; 1 => b.opt; _ => None } }
+    #|pub fn pick_ite_local(c : Bool, a : ImmOpt, b : ImmOpt) -> Int64 { let r = if c { a.opt } else { b.opt }; r.unwrap_or(-1L) }
+    #|pub fn pick_match_local(t : Int, a : ImmOpt, b : ImmOpt) -> Int64 { let r = match t { 0 => a.opt; 1 => b.opt; _ => None }; r.unwrap_or(-1L) }
+    #|pub fn pick_bool_match_local(flag : Bool, a : ImmOpt, b : ImmOpt) -> Int64 { let v = match flag { true => a.opt; false => b.opt }; v.unwrap_or(-1L) }
+    #|pub fn pick_ite_borrow(c : Bool, a : ImmOpt, b : ImmOpt) -> Int64 { (if c { a.opt } else { b.opt }).unwrap_or(-1L) }
+    #|pub fn tco_opt(n : Int, h : ImmOpt, cur : Option[Int64]) -> Int64 { if n == 0 { cur.unwrap_or(-1L) } else { tco_opt(n - 1, h, h.opt) } }
+    #|pub fn eq_holder(a : Holder, b : Holder) -> Bool { a == b }
+    #|pub fn mk_boxed(v : Int64) -> Boxed[Int64] { Boxed::{ x: Some(v) } }
+    #|pub fn set_boxed(b : Boxed[Int64], v : Int64) -> Unit { b.x = Some(v) }
+    #|pub fn mk_valopt(v : Int64) -> ValOpt { ValOpt::{ x: Some(v) } }
+    #|pub fn mk_narrow(v : Int, s : String) -> NarrowOpts { NarrowOpts::{ a: Some(v), b: Some(s) } }
+    #|pub fn match_narrow(n : NarrowOpts) -> Int { match n.a { Some(v) => v; None => -1 } }
+  let prev = qbe_pir_is_enabled()
+  qbe_set_pir_enabled(true)
+  let cr = check_source_files_full("iopt8", ["iopt8.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let nat = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "amd64_sysv")
+  let wasm = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "wasm32")
+  qbe_set_pir_enabled(prev)
+  for pair in [("native", nat.ssa), ("wasm32", wasm.ssa)] {
+    let lbl = pair.0
+    let ssa = pair.1
+    let mk = pir_test_extract_fn_ssa(ssa, "fn_mk_holder(")
+    assert_true(mk.contains("pion_alloc_uninit(w 112,") && !pqt_has_box(mk) && !mk.contains("$pion_none_hdr"), lbl + " mk_holder:\n" + mk)
+    for fn_name in ["set_some", "set_none", "copy_opt", "is_s", "is_n", "uw_i", "uw_d"] {
+      let f = pir_test_extract_fn_ssa(ssa, "fn_" + fn_name + "(")
+      assert_true(f.length() > 0 && !f.contains("pion_alloc") && !pqt_has_box(f) && !f.contains("pion_rc_slot_set") && !f.contains("pion_rc_dec") && !f.contains("$pion_none_hdr"), lbl + " " + fn_name + ":\n" + f)
+    }
+    for fn_name in ["match_opt", "match_d", "match_p"] {
+      let f = pir_test_extract_fn_ssa(ssa, "fn_" + fn_name + "(")
+      assert_true(f.length() > 0 && f.contains("alloc8 16") && !f.contains("pion_alloc") && !pqt_has_box(f) && !f.contains("$pion_none_hdr"), lbl + " " + fn_name + ":\n" + f)
+    }
+    // Escaping reads must box into a valid Option value.
+    let er = pir_test_extract_fn_ssa(ssa, "fn_esc_ret(")
+    assert_true(er.contains("$pion_none_hdr") && (pqt_has_box(er) || er.contains("pion_alloc") || er.contains("w_box2")), lbl + " esc_ret must box:\n" + er)
+    let ew = pir_test_extract_fn_ssa(ssa, "fn_esc_whole(")
+    assert_true(ew.contains("$pion_none_hdr") && (pqt_has_box(ew) || ew.contains("pion_alloc") || ew.contains("w_box2")), lbl + " esc_whole must box:\n" + ew)
+    // P0 regression: reboxed LField must emit owned +1 directly (never drop_temps before rc_inc or deferred rc_inc).
+    for fn_name in ["let_imm_keep", "let_imm_nowrite", "let_mut_f4", "let_mut_nowrite", "pick_ite_ret", "pick_match_ret", "pick_ite_local", "pick_match_local", "pick_bool_match_local", "pick_ite_borrow", "tco_opt"] {
+      let f = pir_test_extract_fn_ssa(ssa, "fn_" + fn_name + "(")
+      assert_true(f.length() > 0 && f.contains("$pion_none_hdr") && !f.contains("pion_rc_inc"), lbl + " " + fn_name + " must not emit rc_inc:\n" + f)
+      if fn_name == "let_imm_nowrite" || fn_name == "let_mut_nowrite" || fn_name == "pick_ite_local" || fn_name == "pick_match_local" || fn_name == "pick_bool_match_local" || fn_name == "pick_ite_borrow" {
+        let end_p = match t_str_find(f, "\n@pir_uw_e_") { Some(i) => i; None => -1 }
+        let dec_p = match t_str_find(f, "pion_rc_dec") { Some(i) => i; None => -1 }
+        assert_true(end_p >= 0 && dec_p > end_p, lbl + " " + fn_name + " must drop only after unwrap_or join label:\n" + f)
+      }
+      if fn_name == "tco_opt" {
+        let call_p = match t_str_find(f, "call $pion_fn_tco_opt(") { Some(i) => i; None => -1 }
+        let dec_p = match t_str_find(f, "pion_rc_dec") { Some(i) => i; None => -1 }
+        assert_true(call_p >= 0 && dec_p > call_p, lbl + " tco_opt must drop only after recursive call:\n" + f)
+      }
+    }
+    // Negative cases: generic struct, val struct, and 1-word packed/niche options stay non-inline.
+    let mn = pir_test_extract_fn_ssa(ssa, "fn_mk_narrow(")
+    assert_true(mn.length() > 0 && (mn.contains("box2") || mn.contains("w 16")) && !mn.contains("w 24"), lbl + " mk_narrow must be 16 B:\n" + mn)
+    let man = pir_test_extract_fn_ssa(ssa, "fn_match_narrow(")
+    assert_true(man.length() > 0 && !man.contains("alloc8 16"), lbl + " match_narrow must not snapshot 16 B:\n" + man)
+    let sb = pir_test_extract_fn_ssa(ssa, "fn_set_boxed(")
+    assert_true(sb.length() > 0 && (pqt_has_box(sb) || sb.contains("pion_alloc") || sb.contains("w_box2")), lbl + " set_boxed generic must box Option:\n" + sb)
+    let mvo = pir_test_extract_fn_ssa(ssa, "fn_mk_valopt(")
+    let mvo_ok = if lbl == "native" {
+      mvo.contains("box2") && mvo.contains("pion_alloc_uninit(w 8, w 4100, l 1)")
+    } else {
+      mvo.contains("__pion_rtw2_box2") && mvo.contains("pion_alloc_uninit(w 8, w 4, l $pion_drop_slots_1)")
+    }
+    assert_true(mvo.length() > 0 && mvo_ok && !mvo.contains("pion_alloc_uninit(w 16, w 4, l 0)"), lbl + " mk_valopt must box Option inside 8 B val struct:\n" + mvo)
+  }
+}
+
+///|
+test "inline struct Option[8B] runtime soundness across mutations, escapes, updates, and Eq" {
+  let nan = 0.0 / 0.0
+  let m = Io8All::{
+    before: "pre",
+    o_i64: Some(42L),
+    mid: [10, 20, 30],
+    o_u64: Some(99UL),
+    o_f64: Some(0.0),
+    o_pair: Some((3, 4)),
+    o_five: Some(Io8FiveB::{ a: (1).to_byte(), b: (2).to_byte(), c: (3).to_byte(), d: (4).to_byte(), e: (5).to_byte() }),
+    o_ceq: Some(Io8CustEq8::{ a: 7, b: 100 }),
+    after: "post",
+  }
+  assert_true(m.o_i64.is_some() && !m.o_i64.is_none(), "is_some")
+  assert_eq(m.o_i64.unwrap_or(-1L), 42L)
+  assert_eq(m.o_f64.unwrap_or(-9.0), 0.0)
+  // Mutating scrutinee inside match arm must not corrupt bound snapshot.
+  let got1 = match m.o_i64 { Some(v) => { m.o_i64 = None; v }; None => -1L }
+  assert_eq(got1, 42L)
+  assert_true(m.o_i64.is_none(), "mutated to None")
+  assert_eq(m.o_i64.unwrap_or(-7L), -7L)
+  m.o_i64 = Some(100L)
+  let got2 = match m.o_i64 { Some(v) => { m.o_i64 = Some(999L); v }; None => -1L }
+  assert_eq(got2, 100L)
+  assert_eq(m.o_i64.unwrap_or(0L), 999L)
+  // Self-copy and general Option assignment (both Some and None).
+  m.o_i64 = m.o_i64
+  assert_eq(m.o_i64.unwrap_or(0L), 999L)
+  m.o_i64 = io8_mk_opt(false, 5L)
+  assert_true(m.o_i64.is_none(), "assign general None")
+  m.o_i64 = io8_mk_opt(true, 77L)
+  assert_eq(m.o_i64.unwrap_or(0L), 77L)
+  // Escaping reads: local, generic id, array element, whole-Option LPVar match.
+  let esc_o : Option[Int64] = m.o_i64
+  assert_eq(esc_o.unwrap_or(0L), 77L)
+  assert_eq(io8_id(m.o_i64).unwrap_or(0L), 77L)
+  let arr_o : Array[Option[Int64]] = [m.o_i64, None]
+  assert_eq(arr_o[0].unwrap_or(0L), 77L)
+  let whole_o = match m.o_i64 { v => v }
+  assert_eq(whole_o.unwrap_or(0L), 77L)
+  // Fields after inline fields + loop hoist + LSSetField rewrite.
+  assert_eq(m.before, "pre")
+  assert_eq(m.after, "post")
+  assert_eq(io8_loop_sum(m, 3), 72)
+  m.mid = [5, 6, 7]
+  m.after = "post"
+  assert_eq(io8_loop_sum(m, 3), 30)
+  // Split Eq checks: NaN / -0.0 isolated from custom Eq (incl. differing `a`).
+  let n1 = Io8Nan::{ o_f64: Some(0.0) }
+  let n2 = Io8Nan::{ o_f64: Some(-0.0) }
+  assert_true(n1 == n2, "+0.0 == -0.0")
+  n2.o_f64 = Some(nan)
+  assert_true(!(n2 == n2), "NaN != NaN")
+  n2.o_f64 = None
+  assert_true(n2 == n2 && !(n1 == n2), "NaN struct None == None and None != Some")
+  let c1 = Io8Ceq::{ o_ceq: Some(Io8CustEq8::{ a: 7, b: 1 }) }
+  let c2 = Io8Ceq::{ o_ceq: Some(Io8CustEq8::{ a: 7, b: 999 }) }
+  let c3 = Io8Ceq::{ o_ceq: Some(Io8CustEq8::{ a: 8, b: 1 }) }
+  assert_true(c1 == c1 && c1 == c2 && !(c1 == c3), "CustEq8 compares only .a")
+  let c_sent = Io8Ceq::{ o_ceq: Some(Io8CustEq8::{ a: 999, b: 1 }) }
+  assert_true(!(c_sent == c_sent), "non-reflexive custom Eq sentinel blocks ptr shortcut")
+  c2.o_ceq = None
+  assert_true(c2 == c2 && !(c1 == c2), "CustEq8 None == None and None != Some")
+  // physical_equal on inline Option[8B]: fresh box per Some read, singleton None.
+  let orig_opt : Option[Int64] = Some(77L)
+  m.o_i64 = orig_opt
+  assert_true(!physical_equal(m.o_i64, m.o_i64), "Some inline read allocates fresh boxes")
+  let pe_x = m.o_i64
+  assert_true(physical_equal(pe_x, pe_x), "bound Option keeps identity")
+  assert_true(!physical_equal(m.o_i64, orig_opt), "stored Some differs from later read")
+  m.o_i64 = None
+  assert_true(physical_equal(m.o_i64, m.o_i64), "None inline reads share singleton")
+  // P0 UAF/leak regressions: immutable let, mut Fusion-4 shape, LIte/LSIf/match, tail-rec TCO.
+  let mut h_imm = Io8Imm::{ opt: Some(1234L), after: "imm_a" }
+  let x_imm = h_imm.opt
+  let _ = io8_churn(32)
+  h_imm = Io8Imm::{ opt: None, after: "imm_b" }
+  let x_imm_n = h_imm.opt
+  let _ = io8_churn(32)
+  assert_eq(x_imm.unwrap_or(-1L), 1234L)
+  assert_true(x_imm_n.is_none(), "imm None survived overwrite")
+  m.o_i64 = Some(5678L)
+  let x_mut = m.o_i64
+  let _ = io8_churn(32)
+  assert_eq(x_mut.unwrap_or(-1L), 5678L)
+  m.o_i64 = None
+  let _ = io8_churn(32)
+  assert_eq(x_mut.unwrap_or(-1L), 5678L)
+  let ha = Io8Imm::{ opt: Some(31L), after: "a" }
+  let hb = Io8Imm::{ opt: Some(62L), after: "b" }
+  let p1 = io8_pick_ite(true, ha, hb)
+  let p2 = io8_pick_ite(false, ha, hb)
+  let p3 = io8_pick_match(0, ha, hb)
+  let p4 = io8_pick_match(1, ha, hb)
+  let p5 = (if true { ha.opt } else { hb.opt }).unwrap_or(-1L)
+  let _ = io8_churn(32)
+  assert_eq(p1.unwrap_or(-1L), 31L)
+  assert_eq(p2.unwrap_or(-1L), 62L)
+  assert_eq(p3.unwrap_or(-1L), 31L)
+  assert_eq(p4.unwrap_or(-1L), 62L)
+  assert_eq(p5, 31L)
+  assert_eq(io8_read_imm_nowrite(ha), 31L)
+  assert_eq(io8_read_imm_nowrite(Io8Imm::{ opt: None, after: "none" }), -1L)
+  m.o_i64 = Some(4321L)
+  assert_eq(io8_read_mut_nowrite(m), 4321L)
+  m.o_i64 = None
+  assert_eq(io8_read_mut_nowrite(m), -1L)
+  assert_eq(io8_pick_bool_match(true, ha, hb), 31L)
+  assert_eq(io8_pick_bool_match(false, ha, hb), 62L)
+  assert_eq(io8_tail_pass(5, ha, None), 31L)
+  let m3 = Io8All::{ ..m, o_u64: None, after: "z" }
+  assert_eq(m3.after, "z")
+  assert_true(m3.o_u64.is_none() && m3.o_pair.unwrap_or((0, 0)).1 == 4, "struct update preserves inline fields")
+  let p_sum = match m3.o_pair { Some((a, b)) => a + b; None => -1 }
+  assert_eq(p_sum, 7)
+  let f5 = match m3.o_five { Some(x) => x.a.to_int() + x.e.to_int(); None => -1 }
+  assert_eq(f5, 6)
+  m3.o_i64 = None
+  m3.o_pair = None
+  m3.o_five = None
+  m3.o_ceq = None
+  assert_true(m3.o_i64.is_none() && m3.o_pair.is_none() && m3.o_five.is_none() && m3.o_ceq.is_none(), "all cleared")
+}
+
+///|
+test "inline struct Option[8B] cross-package layout isolation and private packed val" {
+  let dep_src =
+    #|val struct SameName { x : Byte; y : Byte; z : Byte; w : Byte; q : Byte }
+    #|pub struct Remote {
+    #|  pub opt : Option[SameName]
+    #|  pub mut label : String
+    #|}
+    #|pub fn mk_remote(s : String) -> Remote {
+    #|  Remote::{
+    #|    opt: Some(SameName::{ x: (1).to_byte(), y: (2).to_byte(), z: (3).to_byte(), w: (4).to_byte(), q: (5).to_byte() }),
+    #|    label: s,
+    #|  }
+    #|}
+  let app_src =
+    #|import "io8_def"
+    #|val struct SameName { a : Int; b : Int; c : Int }
+    #|pub fn mk_local(s : String) -> SameName { SameName::{ a: 1, b: 2, c: 3 } }
+    #|pub fn set_label(r : io8_def::Remote, s : String) -> Unit { r.label = s }
+    #|pub fn get_label(r : io8_def::Remote) -> String { r.label }
+  let prev = qbe_pir_is_enabled()
+  qbe_set_pir_enabled(true)
+  let dep = check_source_files_full("io8_def", ["io8_def.pion"], [dep_src])
+  assert_true(dep.diagnostics.length() == 0, check_result_to_json(dep.diagnostics))
+  let app = check_source_files_with_imports("io8_app", ["io8_app.pion"], [app_src], [imported_pkg_new("io8_def", dep.tc)], false)
+  assert_true(app.diagnostics.length() == 0, check_result_to_json(app.diagnostics))
+  let dep_nat = emit_qbe_package_with_tc_target(dep.pkg, dep.tc, true, "amd64_sysv")
+  let dep_wasm = emit_qbe_package_with_tc_target(dep.pkg, dep.tc, true, "wasm32")
+  let app_nat = emit_qbe_package_with_tc_target(app.pkg, app.tc, true, "amd64_sysv")
+  let app_wasm = emit_qbe_package_with_tc_target(app.pkg, app.tc, true, "wasm32")
+  qbe_set_pir_enabled(prev)
+  for pair in [("native", dep_nat.ssa, app_nat.ssa), ("wasm32", dep_wasm.ssa, app_wasm.ssa)] {
+    let lbl = pair.0
+    let mk = pir_test_extract_fn_ssa(pair.1, "fn_mk_remote(")
+    let mk_ok = if lbl == "native" {
+      mk.contains("pion_alloc_uninit(w 24, w 4100, l 4)")
+    } else {
+      mk.contains("pion_alloc_uninit(w 24, w 4, l $pion_drop_slots_4)")
+    }
+    assert_true(mk.length() > 0 && mk_ok && !mk.contains("w 16,"), lbl + " io8_def::mk_remote must allocate 24 B with RC mask 4:\n" + mk)
+    let sl = pir_test_extract_fn_ssa(pair.2, "fn_set_label(")
+    let sl_ok = if lbl == "native" {
+      sl.contains("pion_rc_slot_set(l %p0, l 16,")
+    } else {
+      sl.contains("add %p0, 16")
+    }
+    assert_true(sl.length() > 0 && sl_ok && !sl.contains("l 8,") && !sl.contains("add %p0, 8"), lbl + " io8_app::set_label must write offset 16:\n" + sl)
+    let gl = pir_test_extract_fn_ssa(pair.2, "fn_get_label(")
+    assert_true(gl.length() > 0 && gl.contains("add %p0, 16") && !gl.contains("add %p0, 8"), lbl + " io8_app::get_label must read offset 16:\n" + gl)
   }
 }
