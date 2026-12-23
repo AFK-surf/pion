@@ -7,26 +7,7 @@
  * Self-contained binary format definitions (compiles cleanly on macOS, Linux, and Windows).
  */
 
-/* ---- PE/COFF ARM64 constants ---- */
-
-#define IMAGE_FILE_MACHINE_ARM64         0xaa64u
-#define IMAGE_SCN_CNT_CODE               0x00000020u
-#define IMAGE_SCN_CNT_INITIALIZED_DATA   0x00000040u
-#define IMAGE_SCN_CNT_UNINITIALIZED_DATA 0x00000080u
-#define IMAGE_SCN_LNK_REMOVE             0x00000800u
-#define IMAGE_SCN_LNK_COMDAT             0x00001000u
-#define IMAGE_SCN_LNK_NRELOC_OVFL        0x01000000u
-#define IMAGE_SCN_MEM_EXECUTE            0x20000000u
-#define IMAGE_SCN_MEM_READ               0x40000000u
-#define IMAGE_SCN_MEM_WRITE              0x80000000u
-
-#define IMAGE_SYM_CLASS_EXTERNAL         2u
-#define IMAGE_SYM_CLASS_STATIC           3u
-#define IMAGE_SYM_DTYPE_FUNCTION         0x20u
-
-#define IMAGE_COMDAT_SELECT_NODUPLICATES 1u
-#define IMAGE_COMDAT_SELECT_ANY          2u
-#define IMAGE_COMDAT_SELECT_ASSOCIATIVE  5u
+/* ---- PE/COFF ARM64 relocations ---- */
 
 #define IMAGE_REL_ARM64_ADDR32           1u
 #define IMAGE_REL_ARM64_ADDR32NB         2u
@@ -35,8 +16,6 @@
 #define IMAGE_REL_ARM64_PAGEOFFSET_12A   6u
 #define IMAGE_REL_ARM64_PAGEOFFSET_12L   7u
 #define IMAGE_REL_ARM64_ADDR64           14u
-
-#define COFF_MAX_STD_SECTIONS            65279u
 
 /* ---- Mach-O 64-bit constants & wire structures ---- */
 
@@ -181,54 +160,7 @@ pack_reloc_info(uint32_t symnum, uint32_t pcrel, uint32_t len, uint32_t ext, uin
 		| ((type & 0xfu) << 28);
 }
 
-/* ---- ELF64 AArch64 constants & wire structures (self-contained) ---- */
-
-#define ELF64_EI_NIDENT   16
-#define ELF64_CLASS64     2
-#define ELF64_DATA2LSB    1
-#define ELF64_EV_CURRENT  1
-#define ELF64_OSABI_NONE  0
-
-#define ELF64_ET_REL      1
-#define ELF64_EM_AARCH64  183
-
-#define ELF64_SHT_NULL         0u
-#define ELF64_SHT_PROGBITS     1u
-#define ELF64_SHT_SYMTAB       2u
-#define ELF64_SHT_STRTAB       3u
-#define ELF64_SHT_RELA         4u
-#define ELF64_SHT_NOBITS       8u
-#define ELF64_SHT_SYMTAB_SHNDX 18u
-#define ELF64_SHT_LLVM_ADDRSIG 0x6fff4c03u
-
-#define ELF64_SHF_WRITE     0x1ULL
-#define ELF64_SHF_ALLOC     0x2ULL
-#define ELF64_SHF_EXECINSTR 0x4ULL
-#define ELF64_SHF_INFO_LINK 0x40ULL
-#define ELF64_SHF_TLS       0x400ULL
-#define ELF64_SHF_EXCLUDE   0x80000000ULL
-
-#define ELF64_SHN_UNDEF     0u
-#define ELF64_SHN_LORESERVE 0xff00u
-#define ELF64_SHN_ABS       0xfff1u
-#define ELF64_SHN_COMMON    0xfff2u
-#define ELF64_SHN_XINDEX    0xffffu
-
-#define ELF64_STB_LOCAL   0u
-#define ELF64_STB_GLOBAL  1u
-#define ELF64_STB_WEAK    2u
-
-#define ELF64_STT_NOTYPE  0u
-#define ELF64_STT_OBJECT  1u
-#define ELF64_STT_FUNC    2u
-#define ELF64_STT_SECTION 3u
-#define ELF64_STT_FILE    4u
-#define ELF64_STT_TLS     6u
-
-#define ELF64_STV_HIDDEN  2u
-
-#define ELF64_ST_INFO(b, t) ((uint8_t)(((b) << 4) | ((t) & 0xfu)))
-#define ELF64_R_INFO(s, t)  ((((uint64_t)(s)) << 32) | ((uint64_t)(t) & 0xffffffffULL))
+/* ---- ELF64 AArch64 relocations ---- */
 
 #define R_AARCH64_ABS64                    257u
 #define R_AARCH64_ABS32                    258u
@@ -245,56 +177,6 @@ pack_reloc_info(uint32_t symnum, uint32_t pcrel, uint32_t len, uint32_t ext, uin
 #define R_AARCH64_TLSLE_ADD_TPREL_HI12     549u
 #define R_AARCH64_TLSLE_ADD_TPREL_LO12_NC  551u
 
-typedef struct {
-	uint8_t  e_ident[ELF64_EI_NIDENT];
-	uint16_t e_type;
-	uint16_t e_machine;
-	uint32_t e_version;
-	uint64_t e_entry;
-	uint64_t e_phoff;
-	uint64_t e_shoff;
-	uint32_t e_flags;
-	uint16_t e_ehsize;
-	uint16_t e_phentsize;
-	uint16_t e_phnum;
-	uint16_t e_shentsize;
-	uint16_t e_shnum;
-	uint16_t e_shstrndx;
-} A64Elf64_Ehdr;
-
-typedef struct {
-	uint32_t sh_name;
-	uint32_t sh_type;
-	uint64_t sh_flags;
-	uint64_t sh_addr;
-	uint64_t sh_offset;
-	uint64_t sh_size;
-	uint32_t sh_link;
-	uint32_t sh_info;
-	uint64_t sh_addralign;
-	uint64_t sh_entsize;
-} A64Elf64_Shdr;
-
-typedef struct {
-	uint32_t st_name;
-	uint8_t  st_info;
-	uint8_t  st_other;
-	uint16_t st_shndx;
-	uint64_t st_value;
-	uint64_t st_size;
-} A64Elf64_Sym;
-
-typedef struct {
-	uint64_t r_offset;
-	uint64_t r_info;
-	int64_t  r_addend;
-} A64Elf64_Rela;
-
-MAKESURE(a64_elf64_ehdr_size, sizeof(A64Elf64_Ehdr) == 64);
-MAKESURE(a64_elf64_shdr_size, sizeof(A64Elf64_Shdr) == 64);
-MAKESURE(a64_elf64_sym_size,  sizeof(A64Elf64_Sym)  == 24);
-MAKESURE(a64_elf64_rela_size, sizeof(A64Elf64_Rela) == 24);
-
 /* ---- Dynamic buffers, sections, symbols ---- */
 
 enum {
@@ -304,38 +186,17 @@ enum {
 };
 
 typedef struct {
-	uint8_t *data;
-	size_t len;
-	size_t cap;
-} Buf;
-
-typedef struct {
-	int32_t offset;
-	uint32_t sym_idx;   /* symbol table index (or 24-bit signed addend if type==ADDEND) */
-	uint8_t pcrel;
-	uint8_t length;
-	uint8_t is_extern;
-	uint32_t type;
-	int64_t addend;     /* ELF64 SHT_RELA explicit addend */
-} Reloc;
-
-typedef struct {
-	uint32_t offset;
-	uint8_t  is_data; /* 0 = "$x", 1 = "$d" */
-} ElfMapSym;
-
-typedef struct {
 	char segname[16];
 	char sectname[16];
 	uint32_t flags;
 	uint32_t align_log2;
 	int is_zerofill;
-	Buf buf;
+	ObjBuf buf;
 	uint64_t zf_size;
-	Reloc *relocs;
+	ObjReloc *relocs;
 	size_t nrelocs;
 	size_t cap_relocs;
-	/* Layout fields filled in finish() */
+	/* Layout fields filled in arm64_macho_finish() */
 	int out_sect_num; /* 1-based section index, 0 if skipped */
 	uint64_t vmaddr;
 	uint32_t fileoff;
@@ -344,18 +205,13 @@ typedef struct {
 	uint8_t coff_comdat_sel;   /* 0 = regular, 1 = NODUPLICATES, 5 = ASSOCIATIVE */
 	int coff_assoc_sec;        /* 0-based parent M.secs index when sel == 5 */
 	int coff_comdat_sym;       /* M.syms index of COMDAT symbol when sel == 1, else -1 */
-	uint32_t coff_sec_sym_out; /* output COFF symbol index of this section's STATIC symbol */
 	char *coff_name;           /* full COFF (>16 chars) or ELF section name (NULL -> sectname) */
 	/* ELF-only fields (zeroed in Mach-O / COFF) */
 	uint32_t elf_sh_type;
 	uint64_t elf_sh_flags;
 	int elf_has_sym;
 	int private_literal;
-	uint32_t elf_sh_name_off;
-	uint32_t elf_rela_sh_name_off;
-	uint64_t elf_fileoff;
-	uint64_t elf_rela_fileoff;
-	ElfMapSym *elf_maps;
+	ObjMapSym *elf_maps;
 	size_t n_elf_maps;
 	size_t cap_elf_maps;
 } Sec;
@@ -454,114 +310,6 @@ typedef struct {
 
 static MachO M;
 
-static void
-buf_reserve_slow(Buf *b, size_t extra)
-{
-	if (extra > SIZE_MAX - b->len)
-		die("out of memory");
-	size_t need = b->len + extra;
-	size_t ncap = b->cap ? b->cap * 2 : 256;
-	while (ncap < need) {
-		if (ncap > SIZE_MAX / 2) {
-			ncap = need;
-			break;
-		}
-		ncap *= 2;
-	}
-	b->data = realloc(b->data, ncap);
-	if (!b->data)
-		die("out of memory");
-	b->cap = ncap;
-}
-
-static inline void
-buf_reserve(Buf *b, size_t extra)
-{
-	if (extra > b->cap - b->len)
-		buf_reserve_slow(b, extra);
-}
-
-static void
-buf_put(Buf *b, const void *src, size_t n)
-{
-	if (n == 0)
-		return;
-	buf_reserve(b, n);
-	memcpy(b->data + b->len, src, n);
-	b->len += n;
-}
-
-static void
-buf_put_zeros(Buf *b, size_t n)
-{
-	if (n == 0)
-		return;
-	buf_reserve(b, n);
-	memset(b->data + b->len, 0, n);
-	b->len += n;
-}
-
-static void
-buf_put_u8(Buf *b, uint8_t v)
-{
-	buf_reserve(b, 1);
-	b->data[b->len++] = v;
-}
-
-static void
-buf_put_u16(Buf *b, uint16_t v)
-{
-	uint8_t t[2];
-	t[0] = (uint8_t)(v & 0xffu);
-	t[1] = (uint8_t)((v >> 8) & 0xffu);
-	buf_put(b, t, 2);
-}
-
-static void
-buf_put_u32(Buf *b, uint32_t v)
-{
-	uint8_t t[4];
-	t[0] = (uint8_t)(v & 0xffu);
-	t[1] = (uint8_t)((v >> 8) & 0xffu);
-	t[2] = (uint8_t)((v >> 16) & 0xffu);
-	t[3] = (uint8_t)((v >> 24) & 0xffu);
-	buf_put(b, t, 4);
-}
-
-static void
-buf_put_u64(Buf *b, uint64_t v)
-{
-	uint8_t t[8];
-	t[0] = (uint8_t)(v & 0xffu);
-	t[1] = (uint8_t)((v >> 8) & 0xffu);
-	t[2] = (uint8_t)((v >> 16) & 0xffu);
-	t[3] = (uint8_t)((v >> 24) & 0xffu);
-	t[4] = (uint8_t)((v >> 32) & 0xffu);
-	t[5] = (uint8_t)((v >> 40) & 0xffu);
-	t[6] = (uint8_t)((v >> 48) & 0xffu);
-	t[7] = (uint8_t)((v >> 56) & 0xffu);
-	buf_put(b, t, 8);
-}
-
-static uint32_t
-log2_align(uint32_t a)
-{
-	uint32_t lg = 0;
-	if (a <= 1)
-		return 0;
-	while ((1u << lg) < a && lg < 16)
-		lg++;
-	return lg;
-}
-
-static uint64_t
-align_up(uint64_t v, uint64_t a)
-{
-	if (a <= 1)
-		return v;
-	return (v + a - 1) & ~(a - 1);
-}
-
 static int
 add_sec(const char *seg, const char *sect, uint32_t flags, uint32_t align_log2, int is_zf)
 {
@@ -593,17 +341,17 @@ static void
 sec_align(int sec_idx, uint32_t align_bytes)
 {
 	Sec *s = &M.secs[sec_idx];
-	uint32_t lg = log2_align(align_bytes);
+	uint32_t lg = obj_log2_align(align_bytes, 16u);
 	if (lg > s->align_log2)
 		s->align_log2 = lg;
 	uint64_t a = 1ULL << lg;
 	uint64_t cur = sec_size(s);
-	uint64_t nxt = align_up(cur, a);
+	uint64_t nxt = obj_align_up(cur, a);
 	if (nxt > cur) {
 		if (s->is_zerofill)
 			s->zf_size = nxt;
 		else
-			buf_put_zeros(&s->buf, (size_t)(nxt - cur));
+			obj_buf_put_zeros(&s->buf, (size_t)(nxt - cur));
 	}
 }
 
@@ -617,7 +365,7 @@ sec_add_reloc_ex(int sec_idx, int32_t offset, uint32_t sym_idx, uint8_t pcrel, u
 		if (!s->relocs)
 			die("out of memory");
 	}
-	Reloc *r = &s->relocs[s->nrelocs++];
+	ObjReloc *r = &s->relocs[s->nrelocs++];
 	/* Only S + A relocations stay exact when `ld -r` moves a literal away
 	 * from offset 0 of a merged section; GOT, PLT and TLS forms resolve the
 	 * symbol itself and keep its name. */
@@ -626,11 +374,12 @@ sec_add_reloc_ex(int sec_idx, int32_t offset, uint32_t sym_idx, uint8_t pcrel, u
 	    type != R_AARCH64_LDST8_ABS_LO12_NC && type != R_AARCH64_LDST16_ABS_LO12_NC &&
 	    type != R_AARCH64_LDST32_ABS_LO12_NC && type != R_AARCH64_LDST64_ABS_LO12_NC)
 		M.syms[sym_idx].keep_name = 1;
-	r->offset = offset;
+	r->offset = (uint64_t)(uint32_t)offset;
 	r->sym_idx = sym_idx;
 	r->pcrel = pcrel;
 	r->length = len;
 	r->is_extern = is_ext;
+	r->is_direct_call = 0;
 	r->type = type;
 	r->addend = addend;
 }
@@ -642,17 +391,6 @@ sec_add_reloc(int sec_idx, int32_t offset, uint32_t sym_idx, uint8_t pcrel, uint
 }
 
 /* ---- Symbol table ---- */
-
-static uint32_t
-fnv1a(const char *s)
-{
-	uint32_t h = 2166136261u;
-	for (; *s; s++) {
-		h ^= (uint8_t)*s;
-		h *= 16777619u;
-	}
-	return h;
-}
 
 static void
 sym_ht_rehash(size_t ncap)
@@ -681,7 +419,7 @@ sym_intern(const char *name)
 		sym_ht_rehash(M.sym_ht_cap * 2);
 
 	size_t mask = M.sym_ht_cap - 1;
-	uint32_t h = fnv1a(name);
+	uint32_t h = obj_fnv1a(name);
 	size_t slot = h & mask;
 	while (M.sym_ht[slot] != 0) {
 		uint32_t idx = M.sym_ht[slot] - 1;
@@ -706,26 +444,6 @@ sym_intern(const char *name)
 	e->sec_idx = -1;
 	M.sym_ht[slot] = idx + 1;
 	return idx;
-}
-
-/* Compiler-generated, unnamed string literals in the source language. */
-static int
-a64_is_literal_label(const char *name)
-{
-	const char *digits, *end;
-	int header;
-
-	if (strncmp(name, "pion_str_", 9) == 0) {
-		digits = name + 9;
-		header = 1;
-	} else if (strncmp(name, "pion_cstr_", 10) == 0) {
-		digits = name + 10;
-		header = 0;
-	} else
-		return 0;
-	for (end = digits; *end >= '0' && *end <= '9'; end++)
-		;
-	return end != digits && (header ? strcmp(end, "_hdr") == 0 : *end == 0);
 }
 
 /* A local of a Pion unit that pionc split into QBE chunks, exported only so
@@ -819,7 +537,7 @@ freg(int r)
 static inline void
 emit_u32(uint32_t insn)
 {
-	buf_put_u32(&M.secs[M.cur_text_sec].buf, insn);
+	obj_buf_put_u32(&M.secs[M.cur_text_sec].buf, insn);
 }
 
 static inline uint32_t
@@ -2405,12 +2123,12 @@ coff_emit_fn_seh(ME *e, int text_sec)
 			}
 		}
 
-		Buf codes = { 0 };
+		ObjBuf codes = { 0 };
 		if (fstart > 0)
-			buf_put_u8(&codes, 0xe5u); /* end_c: phantom prologue for split fragment */
+			obj_buf_put_u8(&codes, 0xe5u); /* end_c: phantom prologue for split fragment */
 		for (int k = e->n_pro_ops - 1; k >= 0; k--)
-			buf_put(&codes, e->pro_ops[k].bytes, e->pro_ops[k].len);
-		buf_put_u8(&codes, 0xe4u); /* end */
+			obj_buf_put(&codes, e->pro_ops[k].bytes, e->pro_ops[k].len);
+		obj_buf_put_u8(&codes, 0xe4u); /* end */
 
 		uint32_t ep_code_idx = 0;
 		if (frag_nep > 0) {
@@ -2418,32 +2136,32 @@ coff_emit_fn_seh(ME *e, int text_sec)
 			if (ep_code_idx > 1023u)
 				die("coff: epilogue code index overflow in %s", e->fn->name);
 			for (int k = 0; k < e->n_epi_ops; k++)
-				buf_put(&codes, e->epi_ops[k].bytes, e->epi_ops[k].len);
-			buf_put_u8(&codes, 0xe4u); /* end */
+				obj_buf_put(&codes, e->epi_ops[k].bytes, e->epi_ops[k].len);
+			obj_buf_put_u8(&codes, 0xe4u); /* end */
 		}
 		while (codes.len & 3u)
-			buf_put_u8(&codes, 0xe3u); /* nop padding */
+			obj_buf_put_u8(&codes, 0xe3u); /* nop padding */
 
 		uint32_t ncw = (uint32_t)(codes.len / 4u);
 		uint32_t xoff = (uint32_t)M.secs[xdata_sec].buf.len;
 		if (frag_nep <= 31u && ncw <= 31u) {
-			buf_put_u32(&M.secs[xdata_sec].buf, flen_w | (frag_nep << 22) | (ncw << 27));
+			obj_buf_put_u32(&M.secs[xdata_sec].buf, flen_w | (frag_nep << 22) | (ncw << 27));
 		} else {
 			if (frag_nep > 0xffffu || ncw > 0xffu)
 				die("coff: ARM64 .xdata metadata overflow in %s", e->fn->name);
-			buf_put_u32(&M.secs[xdata_sec].buf, flen_w);
-			buf_put_u32(&M.secs[xdata_sec].buf, (frag_nep & 0xffffu) | ((ncw & 0xffu) << 16));
+			obj_buf_put_u32(&M.secs[xdata_sec].buf, flen_w);
+			obj_buf_put_u32(&M.secs[xdata_sec].buf, (frag_nep & 0xffffu) | ((ncw & 0xffu) << 16));
 		}
 		for (uint32_t k = 0; k < frag_nep; k++) {
 			uint32_t estart_w = (uint32_t)((e->epi_starts[frag_epi_first + k] - fstart) / 4ULL);
-			buf_put_u32(&M.secs[xdata_sec].buf, estart_w | (ep_code_idx << 22));
+			obj_buf_put_u32(&M.secs[xdata_sec].buf, estart_w | (ep_code_idx << 22));
 		}
-		buf_put(&M.secs[xdata_sec].buf, codes.data, codes.len);
+		obj_buf_put(&M.secs[xdata_sec].buf, codes.data, codes.len);
 		free(codes.data);
 
 		uint32_t poff = (uint32_t)M.secs[pdata_sec].buf.len;
-		buf_put_u32(&M.secs[pdata_sec].buf, (uint32_t)fstart);
-		buf_put_u32(&M.secs[pdata_sec].buf, xoff);
+		obj_buf_put_u32(&M.secs[pdata_sec].buf, (uint32_t)fstart);
+		obj_buf_put_u32(&M.secs[pdata_sec].buf, xoff);
 		sec_add_reloc(pdata_sec, (int32_t)poff, (uint32_t)text_sec, 0, 2, 0, IMAGE_REL_ARM64_ADDR32NB);
 		sec_add_reloc(pdata_sec, (int32_t)(poff + 4u), (uint32_t)xdata_sec, 0, 2, 0, IMAGE_REL_ARM64_ADDR32NB);
 
@@ -3044,7 +2762,7 @@ arm64_macho_fn1(Fn *fn, int far, uint64_t *gpr_out, uchar *tbzp, const TailPlan 
 						if (!ts->elf_maps)
 							die("out of memory");
 					}
-					ts->elf_maps[ts->n_elf_maps++] = (ElfMapSym){ tbl_base, 1 };
+					ts->elf_maps[ts->n_elf_maps++] = (ObjMapSym){ tbl_base, 1 };
 				}
 				for (uint32_t jk = 0; jk < b->njtbl; jk++) {
 					me_add_jtfixup(&e, text_pos(), tbl_base, b->jtbl[jk]->id);
@@ -3052,7 +2770,7 @@ arm64_macho_fn1(Fn *fn, int far, uint64_t *gpr_out, uchar *tbzp, const TailPlan 
 				}
 				if (M.obj_fmt == OBJ_ELF && !M.layout_only) {
 					Sec *ts = &M.secs[M.cur_text_sec];
-					ts->elf_maps[ts->n_elf_maps++] = (ElfMapSym){ text_pos(), 0 };
+					ts->elf_maps[ts->n_elf_maps++] = (ObjMapSym){ text_pos(), 0 };
 				}
 			}
 			break;
@@ -3309,7 +3027,7 @@ arm64_coff_fn(Fn *fn)
 static int
 elf_add_sec(const char *name, uint32_t sh_type, uint64_t sh_flags, uint32_t align_bytes, int is_nobits)
 {
-	int idx = add_sec("", "", 0, log2_align(align_bytes), is_nobits);
+	int idx = add_sec("", "", 0, obj_log2_align(align_bytes, 16u), is_nobits);
 	size_t len = strlen(name);
 	M.secs[idx].coff_name = emalloc(len + 1);
 	memcpy(M.secs[idx].coff_name, name, len + 1);
@@ -3338,31 +3056,31 @@ elf_find_or_add_custom_sec(const char *sec_str, const char *secf_str, uint32_t d
 	}
 	uint32_t sh_type = def_type;
 	uint64_t sh_flags = def_flags;
-	int is_nobits = (def_type == ELF64_SHT_NOBITS);
+	int is_nobits = (def_type == SHT_NOBITS);
 	if (secf_str) {
 		sh_flags = 0;
-		if (strchr(secf_str, 'a')) sh_flags |= ELF64_SHF_ALLOC;
-		if (strchr(secf_str, 'w')) sh_flags |= ELF64_SHF_WRITE;
-		if (strchr(secf_str, 'x')) sh_flags |= ELF64_SHF_EXECINSTR;
-		if (strchr(secf_str, 'T')) sh_flags |= ELF64_SHF_TLS;
+		if (strchr(secf_str, 'a')) sh_flags |= SHF_ALLOC;
+		if (strchr(secf_str, 'w')) sh_flags |= SHF_WRITE;
+		if (strchr(secf_str, 'x')) sh_flags |= SHF_EXECINSTR;
+		if (strchr(secf_str, 'T')) sh_flags |= SHF_TLS;
 		if (strstr(secf_str, "nobits")) {
-			sh_type = ELF64_SHT_NOBITS;
+			sh_type = SHT_NOBITS;
 			is_nobits = 1;
 		} else {
-			sh_type = ELF64_SHT_PROGBITS;
+			sh_type = SHT_PROGBITS;
 			is_nobits = 0;
 		}
 	} else if (strncmp(nm, ".rodata", 7) == 0) {
-		sh_type = ELF64_SHT_PROGBITS;
-		sh_flags = ELF64_SHF_ALLOC;
+		sh_type = SHT_PROGBITS;
+		sh_flags = SHF_ALLOC;
 		is_nobits = 0;
 	} else if (strncmp(nm, ".bss", 4) == 0) {
-		sh_type = ELF64_SHT_NOBITS;
-		sh_flags = ELF64_SHF_ALLOC | ELF64_SHF_WRITE;
+		sh_type = SHT_NOBITS;
+		sh_flags = SHF_ALLOC | SHF_WRITE;
 		is_nobits = 1;
 	} else if (strncmp(nm, ".text", 5) == 0) {
-		sh_type = ELF64_SHT_PROGBITS;
-		sh_flags = ELF64_SHF_ALLOC | ELF64_SHF_EXECINSTR;
+		sh_type = SHT_PROGBITS;
+		sh_flags = SHF_ALLOC | SHF_EXECINSTR;
 		is_nobits = 0;
 	}
 	int idx = elf_add_sec(nm, sh_type, sh_flags, def_align, is_nobits);
@@ -3378,15 +3096,15 @@ arm64_elf_fn(Fn *fn)
 	int text_sec;
 	if (fn->lnk.sec) {
 		text_sec = elf_find_or_add_custom_sec(fn->lnk.sec, fn->lnk.secf,
-			ELF64_SHT_PROGBITS, ELF64_SHF_ALLOC | ELF64_SHF_EXECINSTR, al);
+			SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR, al);
 	} else if (is_named) {
 		const char *pfx = pion_is_startup_sym(fn->name) ? ".text.startup." : ".text.";
 		size_t plen = strlen(pfx), nlen = strlen(fn->name);
 		char *sname = emalloc(plen + nlen + 1);
 		memcpy(sname, pfx, plen);
 		memcpy(sname + plen, fn->name, nlen + 1);
-		text_sec = elf_add_sec(sname, ELF64_SHT_PROGBITS,
-			ELF64_SHF_ALLOC | ELF64_SHF_EXECINSTR, al, 0);
+		text_sec = elf_add_sec(sname, SHT_PROGBITS,
+			SHF_ALLOC | SHF_EXECINSTR, al, 0);
 		free(sname);
 	} else {
 		text_sec = M.elf_text_sec;
@@ -3397,7 +3115,7 @@ arm64_elf_fn(Fn *fn)
 	M.syms[sym].is_fn = 1;
 	if (fn->lnk.weak)
 		M.syms[sym].is_weak = 1;
-	M.syms[sym].elf_type = ELF64_STT_FUNC;
+	M.syms[sym].elf_type = STT_FUNC;
 	M.secs[text_sec].elf_has_sym = 1;
 
 	M.cur_text_sec = text_sec;
@@ -3450,61 +3168,6 @@ resolve_custom_sec(const char *sec_str, const char *secf_str)
 			return (int)k;
 	}
 	return add_sec(seg, sect, S_REGULAR, 0, 0);
-}
-
-static void
-emit_ascii_str(Buf *b, const char *s)
-{
-	size_t len = strlen(s);
-	const char *p = s;
-	const char *end = s + len;
-	if (len >= 2 && s[0] == '"' && s[len - 1] == '"') {
-		p++;
-		end--;
-	}
-	while (p < end) {
-		if (*p == '\\' && p + 1 < end) {
-			p++;
-			switch (*p) {
-			case 'n': buf_put_u8(b, '\n'); p++; break;
-			case 't': buf_put_u8(b, '\t'); p++; break;
-			case 'r': buf_put_u8(b, '\r'); p++; break;
-			case 'b': buf_put_u8(b, '\b'); p++; break;
-			case 'f': buf_put_u8(b, '\f'); p++; break;
-			case 'v': buf_put_u8(b, '\v'); p++; break;
-			case 'a': buf_put_u8(b, '\a'); p++; break;
-			case '\\': buf_put_u8(b, '\\'); p++; break;
-			case '"': buf_put_u8(b, '"'); p++; break;
-			case '\'': buf_put_u8(b, '\''); p++; break;
-			case 'x': {
-				p++;
-				uint32_t v = 0;
-				while (p < end) {
-					char c = *p;
-					if (c >= '0' && c <= '9') v = (v << 4) | (uint32_t)(c - '0');
-					else if (c >= 'a' && c <= 'f') v = (v << 4) | (uint32_t)(c - 'a' + 10);
-					else if (c >= 'A' && c <= 'F') v = (v << 4) | (uint32_t)(c - 'A' + 10);
-					else break;
-					p++;
-				}
-				buf_put_u8(b, (uint8_t)v);
-				break;
-			}
-			default:
-				if (*p >= '0' && *p <= '7') {
-					uint32_t v = 0;
-					for (int d = 0; d < 3 && p < end && *p >= '0' && *p <= '7'; d++, p++)
-						v = (v << 3) | (uint32_t)(*p - '0');
-					buf_put_u8(b, (uint8_t)v);
-				} else {
-					buf_put_u8(b, (uint8_t)*p++);
-				}
-				break;
-			}
-		} else {
-			buf_put_u8(b, (uint8_t)*p++);
-		}
-	}
 }
 
 static int
@@ -3562,7 +3225,7 @@ coff_dat_open_sec(int default_sec)
 	if (M.dat_lnk.thread)
 		die("coff: thread-local data unsupported on arm64_win");
 	uint32_t al = M.dat_lnk.align > 0 ? (uint32_t)M.dat_lnk.align : 1u;
-	uint32_t alg = log2_align(al);
+	uint32_t alg = obj_log2_align(al, 16u);
 	int is_named = (M.dat_name[0] != '"' && M.dat_name[0] != '\0');
 	int is_rodata = M.dat_sec_str && !M.dat_secf_str &&
 		(strcmp(M.dat_sec_str, ".rodata") == 0 || strcmp(M.dat_sec_str, "\".rodata\"") == 0);
@@ -3623,24 +3286,24 @@ elf_dat_open_sec(int default_sec)
 			char *sname = emalloc(8 + nlen + 1);
 			memcpy(sname, ".rodata.", 8);
 			memcpy(sname + 8, M.dat_name, nlen + 1);
-			sec_idx = elf_add_sec(sname, ELF64_SHT_PROGBITS, ELF64_SHF_ALLOC, al, 0);
+			sec_idx = elf_add_sec(sname, SHT_PROGBITS, SHF_ALLOC, al, 0);
 			free(sname);
 			if (!M.dat_lnk.export && !M.dat_lnk.weak)
-				M.secs[sec_idx].private_literal = a64_is_literal_label(M.dat_name);
+				M.secs[sec_idx].private_literal = obj_is_literal_label(M.dat_name);
 		} else {
 			sec_idx = M.elf_rodata_sec;
 		}
 	} else if (M.dat_sec_str) {
-		uint32_t dt = (default_sec == SEC_BSS) ? ELF64_SHT_NOBITS : ELF64_SHT_PROGBITS;
+		uint32_t dt = (default_sec == SEC_BSS) ? SHT_NOBITS : SHT_PROGBITS;
 		sec_idx = elf_find_or_add_custom_sec(M.dat_sec_str, M.dat_secf_str,
-			dt, ELF64_SHF_ALLOC | ELF64_SHF_WRITE, al);
+			dt, SHF_ALLOC | SHF_WRITE, al);
 	} else if (default_sec == SEC_BSS) {
 		if (is_named) {
 			size_t nlen = strlen(M.dat_name);
 			char *sname = emalloc(5 + nlen + 1);
 			memcpy(sname, ".bss.", 5);
 			memcpy(sname + 5, M.dat_name, nlen + 1);
-			sec_idx = elf_add_sec(sname, ELF64_SHT_NOBITS, ELF64_SHF_ALLOC | ELF64_SHF_WRITE, al, 1);
+			sec_idx = elf_add_sec(sname, SHT_NOBITS, SHF_ALLOC | SHF_WRITE, al, 1);
 			free(sname);
 		} else {
 			sec_idx = M.elf_bss_sec;
@@ -3651,10 +3314,10 @@ elf_dat_open_sec(int default_sec)
 			char *sname = emalloc(6 + nlen + 1);
 			memcpy(sname, ".data.", 6);
 			memcpy(sname + 6, M.dat_name, nlen + 1);
-			sec_idx = elf_add_sec(sname, ELF64_SHT_PROGBITS, ELF64_SHF_ALLOC | ELF64_SHF_WRITE, al, 0);
+			sec_idx = elf_add_sec(sname, SHT_PROGBITS, SHF_ALLOC | SHF_WRITE, al, 0);
 			free(sname);
 			if (!M.dat_lnk.export && !M.dat_lnk.weak)
-				M.secs[sec_idx].private_literal = a64_is_literal_label(M.dat_name);
+				M.secs[sec_idx].private_literal = obj_is_literal_label(M.dat_name);
 		} else {
 			sec_idx = M.elf_data_sec;
 		}
@@ -3665,7 +3328,7 @@ elf_dat_open_sec(int default_sec)
 	uint32_t sym = sym_define(M.dat_name, "", sec_idx, off, M.dat_lnk.export);
 	if (M.dat_lnk.weak)
 		M.syms[sym].is_weak = 1;
-	M.syms[sym].elf_type = M.dat_lnk.thread ? ELF64_STT_TLS : ELF64_STT_OBJECT;
+	M.syms[sym].elf_type = M.dat_lnk.thread ? STT_TLS : STT_OBJECT;
 	M.secs[sec_idx].elf_has_sym = 1;
 	M.dat_sym_idx = (int)sym;
 	M.dat_sym_start = off;
@@ -3690,10 +3353,10 @@ dat_open_sec(int default_sec)
 		uint32_t boot_sym = sym_intern("__tlv_bootstrap");
 		uint32_t init_sym = sym_ref_qbe(M.dat_name, "$tlv$init");
 		sec_add_reloc(SEC_TLVVARS, (int32_t)tv_off, boot_sym, 0, 3, 1, ARM64_RELOC_UNSIGNED);
-		buf_put_u64(&M.secs[SEC_TLVVARS].buf, 0);
-		buf_put_u64(&M.secs[SEC_TLVVARS].buf, 0);
+		obj_buf_put_u64(&M.secs[SEC_TLVVARS].buf, 0);
+		obj_buf_put_u64(&M.secs[SEC_TLVVARS].buf, 0);
 		sec_add_reloc(SEC_TLVVARS, (int32_t)(tv_off + 16), init_sym, 0, 3, 1, ARM64_RELOC_UNSIGNED);
-		buf_put_u64(&M.secs[SEC_TLVVARS].buf, 0);
+		obj_buf_put_u64(&M.secs[SEC_TLVVARS].buf, 0);
 		sec_idx = SEC_TLVDATA;
 		sfx = "$tlv$init";
 	} else if (M.dat_sec_str) {
@@ -3740,12 +3403,12 @@ arm64_macho_dat(Dat *d)
 			e->is_common = 1;
 			e->is_export = 1;
 			if (M.obj_fmt == OBJ_ELF) {
-				e->elf_type = ELF64_STT_OBJECT;
+				e->elf_type = STT_OBJECT;
 				e->offset = M.dat_lnk.align > 0 ? (uint64_t)M.dat_lnk.align : 1u;
 				e->size = (uint64_t)M.dat_zero;
 			} else {
 				e->offset = (uint64_t)M.dat_zero;
-				e->common_align = log2_align(M.dat_lnk.align > 0 ? (uint32_t)M.dat_lnk.align : 1u);
+				e->common_align = obj_log2_align(M.dat_lnk.align > 0 ? (uint32_t)M.dat_lnk.align : 1u, 16u);
 			}
 		} else if (M.dat_zero != -1) {
 			int sec_idx = dat_open_sec(SEC_BSS);
@@ -3753,7 +3416,7 @@ arm64_macho_dat(Dat *d)
 			if (s->is_zerofill)
 				s->zf_size += (uint64_t)M.dat_zero;
 			else
-				buf_put_zeros(&s->buf, (size_t)M.dat_zero);
+				obj_buf_put_zeros(&s->buf, (size_t)M.dat_zero);
 			if (M.obj_fmt == OBJ_ELF && M.dat_sym_idx >= 0)
 				M.syms[M.dat_sym_idx].size = (uint64_t)M.dat_zero;
 		} else if (M.obj_fmt == OBJ_ELF && M.dat_sym_idx >= 0 && M.dat_sec_idx >= 0) {
@@ -3768,7 +3431,7 @@ arm64_macho_dat(Dat *d)
 		if (M.dat_zero != -1) {
 			M.dat_zero += d->u.num;
 		} else {
-			buf_put_zeros(&M.secs[M.dat_sec_idx].buf, (size_t)d->u.num);
+			obj_buf_put_zeros(&M.secs[M.dat_sec_idx].buf, (size_t)d->u.num);
 		}
 		break;
 
@@ -3776,44 +3439,44 @@ arm64_macho_dat(Dat *d)
 		if (M.dat_zero != -1) {
 			M.dat_sec_idx = dat_open_sec(SEC_DATA);
 			if (M.dat_zero > 0)
-				buf_put_zeros(&M.secs[M.dat_sec_idx].buf, (size_t)M.dat_zero);
+				obj_buf_put_zeros(&M.secs[M.dat_sec_idx].buf, (size_t)M.dat_zero);
 			M.dat_zero = -1;
 		}
 		if (d->isstr) {
 			if (d->type != DB)
 				err("strings only supported for 'b' currently");
-			emit_ascii_str(&M.secs[M.dat_sec_idx].buf, d->u.str);
+			obj_emit_ascii_str(&M.secs[M.dat_sec_idx].buf, d->u.str);
 		} else if (d->isref) {
 			uint32_t sym = sym_ref_qbe(d->u.ref.name, "");
 			int32_t off = (int32_t)M.secs[M.dat_sec_idx].buf.len;
 			if (M.obj_fmt == OBJ_ELF) {
 				if (d->type == DL) {
 					sec_add_reloc_ex(M.dat_sec_idx, off, sym, 0, 3, 1, R_AARCH64_ABS64, d->u.ref.off);
-					buf_put_u64(&M.secs[M.dat_sec_idx].buf, 0);
+					obj_buf_put_u64(&M.secs[M.dat_sec_idx].buf, 0);
 				} else if (d->type == DW) {
 					sec_add_reloc_ex(M.dat_sec_idx, off, sym, 0, 2, 1, R_AARCH64_ABS32, d->u.ref.off);
-					buf_put_u32(&M.secs[M.dat_sec_idx].buf, 0);
+					obj_buf_put_u32(&M.secs[M.dat_sec_idx].buf, 0);
 				} else {
 					die("elf: unsupported ref data width %d", d->type);
 				}
 			} else if (d->type == DL) {
 				sec_add_reloc(M.dat_sec_idx, off, sym, 0, 3, 1,
 					M.obj_fmt == OBJ_COFF ? IMAGE_REL_ARM64_ADDR64 : ARM64_RELOC_UNSIGNED);
-				buf_put_u64(&M.secs[M.dat_sec_idx].buf, (uint64_t)d->u.ref.off);
+				obj_buf_put_u64(&M.secs[M.dat_sec_idx].buf, (uint64_t)d->u.ref.off);
 			} else if (d->type == DW) {
 				sec_add_reloc(M.dat_sec_idx, off, sym, 0, 2, 1,
 					M.obj_fmt == OBJ_COFF ? IMAGE_REL_ARM64_ADDR32 : ARM64_RELOC_UNSIGNED);
-				buf_put_u32(&M.secs[M.dat_sec_idx].buf, (uint32_t)d->u.ref.off);
+				obj_buf_put_u32(&M.secs[M.dat_sec_idx].buf, (uint32_t)d->u.ref.off);
 			} else {
 				die("macho: unsupported ref data width %d", d->type);
 			}
 		} else {
-			Buf *b = &M.secs[M.dat_sec_idx].buf;
+			ObjBuf *b = &M.secs[M.dat_sec_idx].buf;
 			switch (d->type) {
-			case DB: buf_put_u8(b, (uint8_t)d->u.num); break;
-			case DH: buf_put_u16(b, (uint16_t)d->u.num); break;
-			case DW: buf_put_u32(b, (uint32_t)d->u.num); break;
-			case DL: buf_put_u64(b, (uint64_t)d->u.num); break;
+			case DB: obj_buf_put_u8(b, (uint8_t)d->u.num); break;
+			case DH: obj_buf_put_u16(b, (uint16_t)d->u.num); break;
+			case DW: obj_buf_put_u32(b, (uint32_t)d->u.num); break;
+			case DL: obj_buf_put_u64(b, (uint64_t)d->u.num); break;
 			default: die("macho: unexpected dat type %d", d->type);
 			}
 		}
@@ -3845,16 +3508,16 @@ emit_stash_cb(int id, bits n, int size, void *ctx)
 		int sec_idx = M.elf_rodata_sec;
 		sec_align(sec_idx, (uint32_t)size);
 		uint32_t sym = sym_define(name, "", sec_idx, sec_size(&M.secs[sec_idx]), 0);
-		M.syms[sym].elf_type = ELF64_STT_OBJECT;
+		M.syms[sym].elf_type = STT_OBJECT;
 		M.syms[sym].size = (uint64_t)size;
 		M.secs[sec_idx].elf_has_sym = 1;
 		if (size == 16) {
-			buf_put_u64(&M.secs[sec_idx].buf, (uint64_t)n);
-			buf_put_u64(&M.secs[sec_idx].buf, 0);
+			obj_buf_put_u64(&M.secs[sec_idx].buf, (uint64_t)n);
+			obj_buf_put_u64(&M.secs[sec_idx].buf, 0);
 		} else if (size == 8) {
-			buf_put_u64(&M.secs[sec_idx].buf, (uint64_t)n);
+			obj_buf_put_u64(&M.secs[sec_idx].buf, (uint64_t)n);
 		} else {
-			buf_put_u32(&M.secs[sec_idx].buf, (uint32_t)n);
+			obj_buf_put_u32(&M.secs[sec_idx].buf, (uint32_t)n);
 		}
 		return;
 	}
@@ -3864,28 +3527,28 @@ emit_stash_cb(int id, bits n, int size, void *ctx)
 		sec_align(sec_idx, (uint32_t)size);
 		sym_define(name, "", sec_idx, sec_size(&M.secs[sec_idx]), 0);
 		if (size == 16) {
-			buf_put_u64(&M.secs[sec_idx].buf, (uint64_t)n);
-			buf_put_u64(&M.secs[sec_idx].buf, 0);
+			obj_buf_put_u64(&M.secs[sec_idx].buf, (uint64_t)n);
+			obj_buf_put_u64(&M.secs[sec_idx].buf, 0);
 		} else if (size == 8) {
-			buf_put_u64(&M.secs[sec_idx].buf, (uint64_t)n);
+			obj_buf_put_u64(&M.secs[sec_idx].buf, (uint64_t)n);
 		} else {
-			buf_put_u32(&M.secs[sec_idx].buf, (uint32_t)n);
+			obj_buf_put_u32(&M.secs[sec_idx].buf, (uint32_t)n);
 		}
 		return;
 	}
 	if (size == 16) {
 		sec_align(SEC_LIT16, 16);
 		sym_define(name, "", SEC_LIT16, sec_size(&M.secs[SEC_LIT16]), 0);
-		buf_put_u64(&M.secs[SEC_LIT16].buf, (uint64_t)n);
-		buf_put_u64(&M.secs[SEC_LIT16].buf, 0);
+		obj_buf_put_u64(&M.secs[SEC_LIT16].buf, (uint64_t)n);
+		obj_buf_put_u64(&M.secs[SEC_LIT16].buf, 0);
 	} else if (size == 8) {
 		sec_align(SEC_LIT8, 8);
 		sym_define(name, "", SEC_LIT8, sec_size(&M.secs[SEC_LIT8]), 0);
-		buf_put_u64(&M.secs[SEC_LIT8].buf, (uint64_t)n);
+		obj_buf_put_u64(&M.secs[SEC_LIT8].buf, (uint64_t)n);
 	} else {
 		sec_align(SEC_LIT4, 4);
 		sym_define(name, "", SEC_LIT4, sec_size(&M.secs[SEC_LIT4]), 0);
-		buf_put_u32(&M.secs[SEC_LIT4].buf, (uint32_t)n);
+		obj_buf_put_u32(&M.secs[SEC_LIT4].buf, (uint32_t)n);
 	}
 }
 
@@ -3959,12 +3622,12 @@ arm64_elf_begin(void)
 	M.coff_bss_sec = -1;
 	M.dat_sym_idx = -1;
 
-	M.elf_text_sec   = elf_add_sec(".text",   ELF64_SHT_PROGBITS, ELF64_SHF_ALLOC | ELF64_SHF_EXECINSTR, 4, 0);
-	M.elf_rodata_sec = elf_add_sec(".rodata", ELF64_SHT_PROGBITS, ELF64_SHF_ALLOC, 1, 0);
-	M.elf_data_sec   = elf_add_sec(".data",   ELF64_SHT_PROGBITS, ELF64_SHF_ALLOC | ELF64_SHF_WRITE, 1, 0);
-	M.elf_bss_sec    = elf_add_sec(".bss",    ELF64_SHT_NOBITS,   ELF64_SHF_ALLOC | ELF64_SHF_WRITE, 1, 1);
-	M.elf_tdata_sec  = elf_add_sec(".tdata",  ELF64_SHT_PROGBITS, ELF64_SHF_ALLOC | ELF64_SHF_WRITE | ELF64_SHF_TLS, 1, 0);
-	M.elf_tbss_sec   = elf_add_sec(".tbss",   ELF64_SHT_NOBITS,   ELF64_SHF_ALLOC | ELF64_SHF_WRITE | ELF64_SHF_TLS, 1, 1);
+	M.elf_text_sec   = elf_add_sec(".text",   SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR, 4, 0);
+	M.elf_rodata_sec = elf_add_sec(".rodata", SHT_PROGBITS, SHF_ALLOC, 1, 0);
+	M.elf_data_sec   = elf_add_sec(".data",   SHT_PROGBITS, SHF_ALLOC | SHF_WRITE, 1, 0);
+	M.elf_bss_sec    = elf_add_sec(".bss",    SHT_NOBITS,   SHF_ALLOC | SHF_WRITE, 1, 1);
+	M.elf_tdata_sec  = elf_add_sec(".tdata",  SHT_PROGBITS, SHF_ALLOC | SHF_WRITE | SHF_TLS, 1, 0);
+	M.elf_tbss_sec   = elf_add_sec(".tbss",   SHT_NOBITS,   SHF_ALLOC | SHF_WRITE | SHF_TLS, 1, 1);
 	M.cur_text_sec   = M.elf_text_sec;
 }
 
@@ -4013,14 +3676,14 @@ arm64_macho_finish(FILE *outf)
 	}
 
 	/* Layout sections in vmaddr and fileoff */
-	uint64_t file_pos = align_up((uint64_t)sizeof(MachHeader64) + sizeofcmds, max_al);
+	uint64_t file_pos = obj_align_up((uint64_t)sizeof(MachHeader64) + sizeofcmds, max_al);
 	uint64_t seg_fileoff = file_pos;
 	uint64_t vm_pos = 0;
 
 	for (uint32_t oi = 0; oi < n_active; oi++) {
 		Sec *s = &M.secs[sec_order[oi]];
 		uint64_t al = 1ULL << s->align_log2;
-		vm_pos = align_up(vm_pos, al);
+		vm_pos = obj_align_up(vm_pos, al);
 		s->vmaddr = vm_pos;
 		uint64_t sz = sec_size(s);
 		if (!s->is_zerofill) {
@@ -4044,7 +3707,7 @@ arm64_macho_finish(FILE *outf)
 			s->reloff = 0;
 			continue;
 		}
-		file_pos = align_up(file_pos, 4);
+		file_pos = obj_align_up(file_pos, 4);
 		s->reloff = (uint32_t)file_pos;
 		file_pos += s->nrelocs * sizeof(RelocInfo);
 	}
@@ -4078,8 +3741,8 @@ arm64_macho_finish(FILE *outf)
 	}
 
 	/* Build string table and nlist_64 table */
-	Buf strtab = { 0 };
-	buf_put_u8(&strtab, 0); /* index 0 = "" */
+	ObjBuf strtab = { 0 };
+	obj_buf_put_u8(&strtab, 0); /* index 0 = "" */
 
 	Nlist64 *nlists = emalloc((M.nsyms ? M.nsyms : 1) * sizeof *nlists);
 	uint32_t lit_seq = 0;
@@ -4092,12 +3755,12 @@ arm64_macho_finish(FILE *outf)
 		 * -dead_strip while omitting unnamed compiler literals from the
 		 * linked executable's LC_SYMTAB. */
 		if (e->defined && !a64_sym_is_global(e) && !e->is_fn && e->name[0] == '_' &&
-		    a64_is_literal_label(e->name + 1)) {
+		    obj_is_literal_label(e->name + 1)) {
 			char lbuf[24];
 			int ln = snprintf(lbuf, sizeof lbuf, "l.p.%u", lit_seq++);
-			buf_put(&strtab, lbuf, (size_t)ln + 1);
+			obj_buf_put(&strtab, lbuf, (size_t)ln + 1);
 		} else {
-			buf_put(&strtab, e->name, strlen(e->name) + 1);
+			obj_buf_put(&strtab, e->name, strlen(e->name) + 1);
 		}
 		if (e->defined) {
 			Sec *s = &M.secs[e->sec_idx];
@@ -4119,16 +3782,16 @@ arm64_macho_finish(FILE *outf)
 		}
 	}
 	while (strtab.len & 3u)
-		buf_put_u8(&strtab, 0);
+		obj_buf_put_u8(&strtab, 0);
 
-	file_pos = align_up(file_pos, 8);
+	file_pos = obj_align_up(file_pos, 8);
 	uint32_t symoff = (uint32_t)file_pos;
 	file_pos += pos * sizeof(Nlist64);
 	uint32_t stroff = (uint32_t)file_pos;
 
 	/* Assemble output image in memory and write once */
-	Buf out = { 0 };
-	buf_reserve(&out, (size_t)(stroff + strtab.len));
+	ObjBuf out = { 0 };
+	obj_buf_reserve(&out, (size_t)(stroff + strtab.len));
 
 	MachHeader64 hdr;
 	memset(&hdr, 0, sizeof hdr);
@@ -4139,7 +3802,7 @@ arm64_macho_finish(FILE *outf)
 	hdr.ncmds = 4;
 	hdr.sizeofcmds = sizeofcmds;
 	hdr.flags = MH_SUBSECTIONS_VIA_SYMBOLS;
-	buf_put(&out, &hdr, sizeof hdr);
+	obj_buf_put(&out, &hdr, sizeof hdr);
 
 	SegmentCmd64 seg;
 	memset(&seg, 0, sizeof seg);
@@ -4152,7 +3815,7 @@ arm64_macho_finish(FILE *outf)
 	seg.maxprot = 7;
 	seg.initprot = 7;
 	seg.nsects = n_active;
-	buf_put(&out, &seg, sizeof seg);
+	obj_buf_put(&out, &seg, sizeof seg);
 
 	for (uint32_t oi = 0; oi < n_active; oi++) {
 		Sec *s = &M.secs[sec_order[oi]];
@@ -4167,7 +3830,7 @@ arm64_macho_finish(FILE *outf)
 		sh.reloff = s->reloff;
 		sh.nreloc = (uint32_t)s->nrelocs;
 		sh.flags = s->flags;
-		buf_put(&out, &sh, sizeof sh);
+		obj_buf_put(&out, &sh, sizeof sh);
 	}
 
 	BuildVerCmd bv;
@@ -4178,7 +3841,7 @@ arm64_macho_finish(FILE *outf)
 	bv.minos = M.minos_ver;
 	bv.sdk = (M.macho_platform == MACHO_PLATFORM_MACOS) ? M.minos_ver : 0u;
 	bv.ntools = 0;
-	buf_put(&out, &bv, sizeof bv);
+	obj_buf_put(&out, &bv, sizeof bv);
 
 	SymtabCmd st;
 	memset(&st, 0, sizeof st);
@@ -4188,7 +3851,7 @@ arm64_macho_finish(FILE *outf)
 	st.nsyms = pos;
 	st.stroff = stroff;
 	st.strsize = (uint32_t)strtab.len;
-	buf_put(&out, &st, sizeof st);
+	obj_buf_put(&out, &st, sizeof st);
 
 	DysymtabCmd dst;
 	memset(&dst, 0, sizeof dst);
@@ -4200,7 +3863,7 @@ arm64_macho_finish(FILE *outf)
 	dst.nextdefsym = nextdef;
 	dst.iundefsym = nlocal + nextdef;
 	dst.nundefsym = nundef;
-	buf_put(&out, &dst, sizeof dst);
+	obj_buf_put(&out, &dst, sizeof dst);
 
 	/* Write section data */
 	for (uint32_t oi = 0; oi < n_active; oi++) {
@@ -4208,8 +3871,8 @@ arm64_macho_finish(FILE *outf)
 		if (s->is_zerofill)
 			continue;
 		if (out.len < s->fileoff)
-			buf_put_zeros(&out, s->fileoff - out.len);
-		buf_put(&out, s->buf.data, s->buf.len);
+			obj_buf_put_zeros(&out, s->fileoff - out.len);
+		obj_buf_put(&out, s->buf.data, s->buf.len);
 	}
 
 	/* Write relocation tables */
@@ -4218,22 +3881,22 @@ arm64_macho_finish(FILE *outf)
 		if (s->nrelocs == 0)
 			continue;
 		if (out.len < s->reloff)
-			buf_put_zeros(&out, s->reloff - out.len);
+			obj_buf_put_zeros(&out, s->reloff - out.len);
 		for (size_t r = 0; r < s->nrelocs; r++) {
-			Reloc *rel = &s->relocs[r];
+			ObjReloc *rel = &s->relocs[r];
 			uint32_t snum = rel->is_extern ? old_to_new[rel->sym_idx] : rel->sym_idx;
 			RelocInfo ri;
-			ri.r_address = rel->offset;
+			ri.r_address = (int32_t)rel->offset;
 			ri.r_info = pack_reloc_info(snum, rel->pcrel, rel->length, rel->is_extern, rel->type);
-			buf_put(&out, &ri, sizeof ri);
+			obj_buf_put(&out, &ri, sizeof ri);
 		}
 	}
 
 	/* Write symbol table and string table */
 	if (out.len < symoff)
-		buf_put_zeros(&out, symoff - out.len);
-	buf_put(&out, nlists, pos * sizeof(Nlist64));
-	buf_put(&out, strtab.data, strtab.len);
+		obj_buf_put_zeros(&out, symoff - out.len);
+	obj_buf_put(&out, nlists, pos * sizeof(Nlist64));
+	obj_buf_put(&out, strtab.data, strtab.len);
 
 	if (fwrite(out.data, 1, out.len, outf) != out.len)
 		die("macho: failed to write object file");
@@ -4248,877 +3911,80 @@ arm64_macho_finish(FILE *outf)
 	macho_free_state();
 }
 
-/* ---- PE/COFF (standard & BIGOBJ) object writer for arm64_win ---- */
-
 static void
-coff_encode_name8(const char *name, uint8_t out[8], Buf *strtab, int is_sec)
+a64_pack_obj(ObjSec **out_secs, ObjSym **out_syms, int is_coff)
 {
-	size_t len = strlen(name);
-	memset(out, 0, 8);
-	if (len <= 8) {
-		memcpy(out, name, len);
-		return;
+	ObjSec *osecs = calloc(M.nsecs ? M.nsecs : 1, sizeof *osecs);
+	ObjSym *osyms = calloc(M.nsyms ? M.nsyms : 1, sizeof *osyms);
+	if (!osecs || !osyms)
+		die(is_coff ? "coff: out of memory" : "elf: out of memory");
+	for (size_t i = 0; i < M.nsecs; i++) {
+		const Sec *s = &M.secs[i];
+		uint32_t lg = is_coff && s->align_log2 > 13u ? 13u : s->align_log2;
+		osecs[i].name = s->coff_name ? s->coff_name : s->sectname;
+		osecs[i].buf = &s->buf;
+		osecs[i].size = sec_size(s);
+		osecs[i].sh_type = s->elf_sh_type;
+		osecs[i].flags = is_coff ? (uint64_t)s->flags : s->elf_sh_flags;
+		osecs[i].align = 1ULL << lg;
+		osecs[i].is_nobits = s->is_zerofill;
+		osecs[i].has_sym = s->elf_has_sym;
+		osecs[i].private_literal = s->private_literal;
+		osecs[i].relocs = s->relocs;
+		osecs[i].nrelocs = s->nrelocs;
+		osecs[i].maps = s->elf_maps;
+		osecs[i].nmaps = s->n_elf_maps;
+		osecs[i].comdat_sel = s->coff_comdat_sel;
+		osecs[i].comdat_sym = s->coff_comdat_sym;
+		osecs[i].assoc_sec = s->coff_assoc_sec;
 	}
-	uint32_t off = (uint32_t)strtab->len;
-	buf_put(strtab, name, len + 1);
-	if (is_sec) {
-		if (off > 9999999u)
-			die("coff: string table offset exceeds section header /offset limit");
-		char tmp[16];
-		int n = snprintf(tmp, sizeof tmp, "/%u", off);
-		memcpy(out, tmp, (size_t)(n <= 8 ? n : 8));
-	} else {
-		out[4] = (uint8_t)(off & 0xffu);
-		out[5] = (uint8_t)((off >> 8) & 0xffu);
-		out[6] = (uint8_t)((off >> 16) & 0xffu);
-		out[7] = (uint8_t)((off >> 24) & 0xffu);
+	for (size_t i = 0; i < M.nsyms; i++) {
+		const SymEnt *e = &M.syms[i];
+		osyms[i].name = e->name;
+		osyms[i].value = e->offset;
+		osyms[i].size = (is_coff && e->is_common) ? e->offset : e->size;
+		osyms[i].sec_idx = e->sec_idx;
+		osyms[i].defined = (uint8_t)e->defined;
+		osyms[i].is_export = (uint8_t)e->is_export;
+		osyms[i].is_weak = (uint8_t)e->is_weak;
+		osyms[i].is_common = (uint8_t)e->is_common;
+		osyms[i].st_type = is_coff
+			? (e->is_fn ? STT_FUNC : (e->defined ? STT_OBJECT : STT_NOTYPE))
+			: e->elf_type;
+		osyms[i].keep_name = (uint8_t)e->keep_name;
 	}
-}
-
-static void
-coff_emit_sym(Buf *sb, int is_bigobj, const uint8_t name8[8], uint32_t val,
-	int32_t sec_num, uint16_t type, uint8_t scl, uint8_t naux)
-{
-	buf_put(sb, name8, 8);
-	buf_put_u32(sb, val);
-	if (is_bigobj)
-		buf_put_u32(sb, (uint32_t)sec_num);
-	else
-		buf_put_u16(sb, (uint16_t)(int16_t)sec_num);
-	buf_put_u16(sb, type);
-	buf_put_u8(sb, scl);
-	buf_put_u8(sb, naux);
-}
-
-static void
-coff_emit_aux_sec(Buf *sb, int is_bigobj, uint32_t length, uint16_t nrel,
-	uint32_t cksum, uint32_t assoc_sec_1based, uint8_t sel)
-{
-	buf_put_u32(sb, length);
-	buf_put_u16(sb, nrel);
-	buf_put_u16(sb, 0); /* NumberOfLinenumbers */
-	buf_put_u32(sb, cksum);
-	buf_put_u16(sb, (uint16_t)(assoc_sec_1based & 0xffffu));
-	buf_put_u8(sb, sel);
-	buf_put_u8(sb, 0); /* bReserved */
-	buf_put_u16(sb, is_bigobj ? (uint16_t)((assoc_sec_1based >> 16) & 0xffffu) : 0u);
-	if (is_bigobj)
-		buf_put_u16(sb, 0); /* pad aux record from 18 to 20 bytes */
+	*out_secs = osecs;
+	*out_syms = osyms;
 }
 
 void
 arm64_coff_finish(FILE *outf)
 {
+	ObjSec *osecs;
+	ObjSym *osyms;
 	iterstash(emit_stash_cb, 0);
-
-	/* Ensure at least one section exists even for empty translation units */
 	if (M.nsecs == 0)
 		add_sec("", ".text", IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_READ, 2, 0);
-
-	/* Under --seh, emit COFF .llvm_addrsig so lld-link /OPT:SAFEICF only folds
-	 * functions not referenced by address (matching arm64 ELF SHT_LLVM_ADDRSIG). */
-	int addrsig_sec_idx = -1;
-	if (win_seh)
-		addrsig_sec_idx = add_sec("", ".llvm_addrsig", IMAGE_SCN_LNK_REMOVE, 0, 0);
-
-	uint32_t n_active = (uint32_t)M.nsecs;
-	for (size_t i = 0; i < M.nsecs; i++)
-		M.secs[i].out_sect_num = (int)(i + 1);
-
-	int is_bigobj = (n_active > COFF_MAX_STD_SECTIONS);
-
-	/* String table begins with 4-byte total byte length (patched below) */
-	Buf strtab = { 0 };
-	buf_put_u32(&strtab, 4);
-
-	/* Encode section header names up front so strtab order is deterministic */
-	uint8_t (*sec_names)[8] = emalloc(M.nsecs * sizeof *sec_names);
-	for (size_t i = 0; i < M.nsecs; i++) {
-		const char *nm = M.secs[i].coff_name ? M.secs[i].coff_name : M.secs[i].sectname;
-		coff_encode_name8(nm, sec_names[i], &strtab, 1);
-	}
-
-	/* Build COFF symbol table (18 B/entry standard, 20 B/entry BIGOBJ) */
-	uint32_t *sym_to_coff = emalloc((M.nsyms ? M.nsyms : 1) * sizeof *sym_to_coff);
-	for (size_t i = 0; i < M.nsyms; i++)
-		sym_to_coff[i] = UINT32_MAX;
-
-	Buf sym_buf = { 0 };
-	uint32_t n_coff_syms = 0;
-	uint32_t lit_seq = 0;
-	size_t addrsig_aux_off = 0;
-
-	/* Step A: emit section symbol + aux for every section, and immediately
-	 * follow primary COMDAT sections with their COMDAT symbol (PE/COFF rule). */
-	for (size_t i = 0; i < M.nsecs; i++) {
-		Sec *s = &M.secs[i];
-		const char *snm = s->coff_name ? s->coff_name : s->sectname;
-		uint8_t sname8[8];
-		coff_encode_name8(snm, sname8, &strtab, 0);
-
-		s->coff_sec_sym_out = n_coff_syms;
-		coff_emit_sym(&sym_buf, is_bigobj, sname8, 0, s->out_sect_num, 0, IMAGE_SYM_CLASS_STATIC, 1);
-		n_coff_syms++;
-
-		int is_primary_comdat = (s->coff_comdat_sel == IMAGE_COMDAT_SELECT_NODUPLICATES ||
-			s->coff_comdat_sel == IMAGE_COMDAT_SELECT_ANY);
-		uint32_t aux_num = 0;
-		if (s->coff_comdat_sel == IMAGE_COMDAT_SELECT_ASSOCIATIVE)
-			aux_num = (uint32_t)M.secs[s->coff_assoc_sec].out_sect_num;
-		else if (is_primary_comdat)
-			aux_num = (uint32_t)s->out_sect_num;
-		uint16_t aux_nrel = s->nrelocs >= 0xffffu ? 0xffffu : (uint16_t)s->nrelocs;
-		if ((int)i == addrsig_sec_idx)
-			addrsig_aux_off = sym_buf.len;
-		coff_emit_aux_sec(&sym_buf, is_bigobj, (uint32_t)sec_size(s), aux_nrel, 0,
-			aux_num, s->coff_comdat_sel);
-		n_coff_syms++;
-
-		if (is_primary_comdat && s->coff_comdat_sym >= 0) {
-			uint32_t si = (uint32_t)s->coff_comdat_sym;
-			SymEnt *e = &M.syms[si];
-			uint8_t name8[8];
-			const char *cname = e->name;
-			char lbuf[16];
-			if (!a64_sym_is_global(e) && !e->is_fn && a64_is_literal_label(e->name)) {
-				snprintf(lbuf, sizeof lbuf, ".L%u", lit_seq++);
-				cname = lbuf;
-			}
-			coff_encode_name8(cname, name8, &strtab, 0);
-			sym_to_coff[si] = n_coff_syms;
-			coff_emit_sym(&sym_buf, is_bigobj, name8, (uint32_t)e->offset, s->out_sect_num,
-				e->is_fn ? IMAGE_SYM_DTYPE_FUNCTION : 0u,
-				a64_sym_is_global(e) ? IMAGE_SYM_CLASS_EXTERNAL : IMAGE_SYM_CLASS_STATIC, 0);
-			n_coff_syms++;
-		}
-	}
-
-	/* Step B: emit all remaining defined, common, and undefined external symbols */
-	for (size_t i = 0; i < M.nsyms; i++) {
-		if (sym_to_coff[i] != UINT32_MAX)
-			continue;
-		SymEnt *e = &M.syms[i];
-		uint8_t name8[8];
-		const char *cname = e->name;
-		char lbuf[16];
-		if (e->defined && !a64_sym_is_global(e) && !e->is_fn && a64_is_literal_label(e->name)) {
-			snprintf(lbuf, sizeof lbuf, ".L%u", lit_seq++);
-			cname = lbuf;
-		}
-		coff_encode_name8(cname, name8, &strtab, 0);
-		sym_to_coff[i] = n_coff_syms;
-		if (e->defined) {
-			Sec *s = &M.secs[e->sec_idx];
-			coff_emit_sym(&sym_buf, is_bigobj, name8, (uint32_t)e->offset, s->out_sect_num,
-				e->is_fn ? IMAGE_SYM_DTYPE_FUNCTION : 0u,
-				a64_sym_is_global(e) ? IMAGE_SYM_CLASS_EXTERNAL : IMAGE_SYM_CLASS_STATIC, 0);
-		} else if (e->is_common) {
-			coff_emit_sym(&sym_buf, is_bigobj, name8, (uint32_t)e->offset, 0,
-				0, IMAGE_SYM_CLASS_EXTERNAL, 0);
-		} else {
-			coff_emit_sym(&sym_buf, is_bigobj, name8, 0, 0,
-				0, IMAGE_SYM_CLASS_EXTERNAL, 0);
-		}
-		n_coff_syms++;
-	}
-
-	/* Populate .llvm_addrsig with ULEB128 COFF symbol indices of every symbol
-	 * defined in a non-executable section, common, or referenced by a
-	 * relocation other than direct call/branch (IMAGE_REL_ARM64_BRANCH26). */
-	if (addrsig_sec_idx >= 0) {
-		Sec *as = &M.secs[addrsig_sec_idx];
-		uint8_t *sig = calloc(M.nsyms ? M.nsyms : 1, 1);
-		if (!sig)
-			die("coff: out of memory");
-		for (size_t i = 0; i < M.nsecs; i++) {
-			Sec *s = &M.secs[i];
-			for (size_t r = 0; r < s->nrelocs; r++) {
-				Reloc *rel = &s->relocs[r];
-				if (rel->is_extern && rel->type != IMAGE_REL_ARM64_BRANCH26)
-					sig[rel->sym_idx] = 1;
-			}
-		}
-		for (size_t i = 0; i < M.nsyms; i++) {
-			SymEnt *e = &M.syms[i];
-			if (e->defined) {
-				if (!(M.secs[e->sec_idx].flags & IMAGE_SCN_MEM_EXECUTE))
-					sig[i] = 1;
-			} else if (e->is_common) {
-				sig[i] = 1;
-			}
-			if (!sig[i])
-				continue;
-			uint32_t v = sym_to_coff[i];
-			do {
-				uint8_t c = (uint8_t)(v & 0x7fu);
-				v >>= 7;
-				buf_put_u8(&as->buf, v ? (uint8_t)(c | 0x80u) : c);
-			} while (v);
-		}
-		free(sig);
-		uint32_t alen = (uint32_t)as->buf.len;
-		uint8_t *ap = sym_buf.data + addrsig_aux_off;
-		ap[0] = (uint8_t)(alen & 0xffu);
-		ap[1] = (uint8_t)((alen >> 8) & 0xffu);
-		ap[2] = (uint8_t)((alen >> 16) & 0xffu);
-		ap[3] = (uint8_t)((alen >> 24) & 0xffu);
-	}
-
-	/* Patch 4-byte string table length */
-	uint32_t strtab_len = (uint32_t)strtab.len;
-	strtab.data[0] = (uint8_t)(strtab_len & 0xffu);
-	strtab.data[1] = (uint8_t)((strtab_len >> 8) & 0xffu);
-	strtab.data[2] = (uint8_t)((strtab_len >> 16) & 0xffu);
-	strtab.data[3] = (uint8_t)((strtab_len >> 24) & 0xffu);
-
-	/* Compute file layout */
-	uint64_t hdr_size = is_bigobj ? 56ULL : 20ULL;
-	uint64_t file_pos = hdr_size + (uint64_t)n_active * 40ULL;
-
-	for (size_t i = 0; i < M.nsecs; i++) {
-		Sec *s = &M.secs[i];
-		if (!s->is_zerofill && s->buf.len > 0) {
-			file_pos = align_up(file_pos, 4);
-			s->fileoff = (uint32_t)file_pos;
-			file_pos += s->buf.len;
-		} else {
-			s->fileoff = 0;
-		}
-		if (s->nrelocs > 0) {
-			file_pos = align_up(file_pos, 4);
-			s->reloff = (uint32_t)file_pos;
-			size_t n_emit = s->nrelocs + (s->nrelocs >= 0xffffu ? 1u : 0u);
-			file_pos += (uint64_t)n_emit * 10ULL;
-		} else {
-			s->reloff = 0;
-		}
-	}
-	file_pos = align_up(file_pos, 4);
-	uint32_t ptr_sym = (uint32_t)file_pos;
-	if (file_pos + sym_buf.len + strtab.len > 0xffffffffULL)
-		die("coff: object file exceeds 4GB COFF offset limit");
-
-	Buf out = { 0 };
-	buf_reserve(&out, (size_t)(file_pos + sym_buf.len + strtab.len));
-
-	/* Write COFF or BIGOBJ file header */
-	if (is_bigobj) {
-		static const uint8_t bigobj_clsid[16] = {
-			0xc7, 0xa1, 0xba, 0xd1, 0xee, 0xba, 0xa9, 0x4b,
-			0xaf, 0x20, 0xfa, 0xf6, 0x6a, 0xa4, 0xdc, 0xb8
-		};
-		buf_put_u16(&out, 0u);                         /* Sig1 */
-		buf_put_u16(&out, 0xffffu);                    /* Sig2 */
-		buf_put_u16(&out, 2u);                         /* Version */
-		buf_put_u16(&out, IMAGE_FILE_MACHINE_ARM64);   /* Machine */
-		buf_put_u32(&out, 0u);                         /* TimeDateStamp */
-		buf_put(&out, bigobj_clsid, 16);               /* ClassID */
-		buf_put_u32(&out, 0u);                         /* SizeOfData */
-		buf_put_u32(&out, 0u);                         /* Flags */
-		buf_put_u32(&out, 0u);                         /* MetaDataSize */
-		buf_put_u32(&out, 0u);                         /* MetaDataOffset */
-		buf_put_u32(&out, n_active);                   /* NumberOfSections */
-		buf_put_u32(&out, ptr_sym);                    /* PointerToSymbolTable */
-		buf_put_u32(&out, n_coff_syms);                /* NumberOfSymbols */
-	} else {
-		buf_put_u16(&out, IMAGE_FILE_MACHINE_ARM64);   /* Machine */
-		buf_put_u16(&out, (uint16_t)n_active);         /* NumberOfSections */
-		buf_put_u32(&out, 0u);                         /* TimeDateStamp */
-		buf_put_u32(&out, ptr_sym);                    /* PointerToSymbolTable */
-		buf_put_u32(&out, n_coff_syms);                /* NumberOfSymbols */
-		buf_put_u16(&out, 0u);                         /* SizeOfOptionalHeader */
-		buf_put_u16(&out, 0u);                         /* Characteristics */
-	}
-
-	/* Write 40-byte IMAGE_SECTION_HEADER entries */
-	for (size_t i = 0; i < M.nsecs; i++) {
-		Sec *s = &M.secs[i];
-		uint32_t alg = s->align_log2 > 13u ? 13u : s->align_log2;
-		uint32_t ch = s->flags | ((alg + 1u) << 20);
-		uint16_t nrel_hdr = (uint16_t)s->nrelocs;
-		if (s->nrelocs >= 0xffffu) {
-			ch |= IMAGE_SCN_LNK_NRELOC_OVFL;
-			nrel_hdr = 0xffffu;
-		}
-		buf_put(&out, sec_names[i], 8);
-		buf_put_u32(&out, 0u);                  /* VirtualSize */
-		buf_put_u32(&out, 0u);                  /* VirtualAddress */
-		buf_put_u32(&out, (uint32_t)sec_size(s)); /* SizeOfRawData */
-		buf_put_u32(&out, s->fileoff);          /* PointerToRawData */
-		buf_put_u32(&out, s->reloff);           /* PointerToRelocations */
-		buf_put_u32(&out, 0u);                  /* PointerToLinenumbers */
-		buf_put_u16(&out, nrel_hdr);            /* NumberOfRelocations */
-		buf_put_u16(&out, 0u);                  /* NumberOfLinenumbers */
-		buf_put_u32(&out, ch);                  /* Characteristics */
-	}
-
-	/* Write section data and 10-byte IMAGE_RELOCATION tables */
-	for (size_t i = 0; i < M.nsecs; i++) {
-		Sec *s = &M.secs[i];
-		if (!s->is_zerofill && s->buf.len > 0) {
-			if (out.len < s->fileoff)
-				buf_put_zeros(&out, s->fileoff - out.len);
-			buf_put(&out, s->buf.data, s->buf.len);
-		}
-		if (s->nrelocs > 0) {
-			if (out.len < s->reloff)
-				buf_put_zeros(&out, s->reloff - out.len);
-			if (s->nrelocs >= 0xffffu) {
-				buf_put_u32(&out, (uint32_t)(s->nrelocs + 1u));
-				buf_put_u32(&out, 0u);
-				buf_put_u16(&out, 0u);
-			}
-			for (size_t r = 0; r < s->nrelocs; r++) {
-				Reloc *rel = &s->relocs[r];
-				uint32_t snum = rel->is_extern
-					? sym_to_coff[rel->sym_idx]
-					: M.secs[rel->sym_idx].coff_sec_sym_out;
-				buf_put_u32(&out, (uint32_t)rel->offset);
-				buf_put_u32(&out, snum);
-				buf_put_u16(&out, (uint16_t)rel->type);
-			}
-		}
-	}
-
-	/* Write COFF symbol table and string table */
-	if (out.len < ptr_sym)
-		buf_put_zeros(&out, ptr_sym - out.len);
-	buf_put(&out, sym_buf.data, sym_buf.len);
-	buf_put(&out, strtab.data, strtab.len);
-
-	if (fwrite(out.data, 1, out.len, outf) != out.len)
-		die("coff: failed to write object file");
-
-	free(out.data);
-	free(sym_buf.data);
-	free(strtab.data);
-	free(sym_to_coff);
-	free(sec_names);
+	int addrsig_sec_idx = win_seh
+		? add_sec("", ".llvm_addrsig", IMAGE_SCN_LNK_REMOVE, 0, 0) : -1;
+	a64_pack_obj(&osecs, &osyms, 1);
+	obj_coff_finish(outf, IMAGE_FILE_MACHINE_ARM64, IMAGE_REL_ARM64_BRANCH26,
+		addrsig_sec_idx, osecs, M.nsecs, osyms, M.nsyms);
+	free(osyms);
+	free(osecs);
 	macho_free_state();
-}
-
-static uint32_t
-elf_strtab_add(Buf *st, const char *s)
-{
-	uint32_t off = (uint32_t)st->len;
-	buf_put(st, s, strlen(s) + 1);
-	return off;
-}
-
-static int
-a64_is_pion_internal_sym(const char *n)
-{
-	return strncmp(n, "pion_pkg_", 9) == 0 ||
-		strncmp(n, "pion_const_", 11) == 0 ||
-		strncmp(n, "pion_init_consts_", 17) == 0 ||
-		strncmp(n, "pion_fn_", 8) == 0 ||
-		strncmp(n, "pion_drop_", 10) == 0 ||
-		strncmp(n, "pion_wrap_", 10) == 0 ||
-		strncmp(n, "pion_vtable_", 12) == 0 ||
-		strncmp(n, "pion_eq_", 8) == 0 ||
-		strncmp(n, "pion_freeze_", 12) == 0;
 }
 
 void
 arm64_elf_finish(FILE *outf)
 {
+	ObjSec *osecs;
+	ObjSym *osyms;
 	iterstash(emit_stash_cb, 0);
-
-	Buf shstrtab = { 0 };
-	buf_put_u8(&shstrtab, 0);
-
-	uint32_t shndx = 1;
-	for (size_t i = 0; i < M.nsecs; i++) {
-		Sec *s = &M.secs[i];
-		if (sec_size(s) > 0 || s->elf_has_sym || (int)i == M.elf_text_sec) {
-			s->out_sect_num = (int)(shndx++);
-			if (s->nrelocs > 0) {
-				s->elf_rela_sh_name_off = (uint32_t)shstrtab.len;
-				buf_put(&shstrtab, ".rela", 5);
-			}
-			s->elf_sh_name_off = elf_strtab_add(&shstrtab, s->coff_name);
-		} else {
-			s->out_sect_num = 0;
-		}
-	}
-
-	uint32_t gnu_stack_shndx = shndx++;
-	uint32_t gnu_stack_name = elf_strtab_add(&shstrtab, ".note.GNU-stack");
-
-	for (size_t i = 0; i < M.nsecs; i++) {
-		Sec *s = &M.secs[i];
-		if (s->out_sect_num && s->nrelocs > 0)
-			shndx++;
-	}
-
-	uint32_t symtab_shndx = shndx++;
-	uint32_t symtab_name = elf_strtab_add(&shstrtab, ".symtab");
-	uint32_t strtab_shndx = shndx++;
-	uint32_t strtab_name = elf_strtab_add(&shstrtab, ".strtab");
-	uint32_t shstrtab_shndx = shndx++;
-	uint32_t shstrtab_name = elf_strtab_add(&shstrtab, ".shstrtab");
-	uint32_t addrsig_shndx = shndx++;
-	uint32_t addrsig_name = elf_strtab_add(&shstrtab, ".llvm_addrsig");
-
-	int need_xindex = (shndx >= ELF64_SHN_LORESERVE);
-	uint32_t symtab_shndx_sec = 0;
-	uint32_t symtab_shndx_name = 0;
-	if (need_xindex) {
-		symtab_shndx_sec = shndx++;
-		symtab_shndx_name = elf_strtab_add(&shstrtab, ".symtab_shndx");
-	}
-	uint32_t total_shnum = shndx;
-
-	/* Count AArch64 ELF mapping symbols ($x at offset 0 of every non-empty
-	 * executable section, plus $d/$x around inline jump tables) so lld's
-	 * --fix-cortex-a53-843419 (default on Android NDK) and objdump/perf
-	 * classify code vs jump-table data accurately. */
-	uint32_t n_map_syms = 0;
-	for (size_t i = 0; i < M.nsecs; i++) {
-		Sec *s = &M.secs[i];
-		if (!s->out_sect_num || !(s->elf_sh_flags & ELF64_SHF_EXECINSTR))
-			continue;
-		uint64_t ssz = sec_size(s);
-		if (ssz == 0)
-			continue;
-		n_map_syms++; /* $x at offset 0 */
-		for (size_t k = 0; k < s->n_elf_maps; k++) {
-			if (s->elf_maps[k].offset < ssz)
-				n_map_syms++;
-		}
-	}
-
-	/* Sort symbols: STB_LOCAL first (regular locals + mapping symbols),
-	 * then STB_GLOBAL (defined, common, undef). */
-	uint32_t *order = emalloc((M.nsyms ? M.nsyms : 1) * sizeof *order);
-	uint32_t *old_to_new = emalloc((M.nsyms ? M.nsyms : 1) * sizeof *old_to_new);
-	uint32_t nlocal = 0;
-	uint32_t pos = 0;
-
-	/* A local STT_FILE symbol with a fixed name heads the locals whenever there
-	 * are any: without one, GNU ld names the input object's locals after its
-	 * file name, and Pion objects are named by CAS key, so two byte-identical
-	 * objects with different keys would link into different executables. */
-	uint32_t fsym = n_map_syms > 0 ? 1u : 0u;
-	for (size_t i = 0; i < M.nsyms; i++)
-		if (M.syms[i].defined && !a64_sym_is_global(&M.syms[i]))
-			fsym = 1;
-	uint32_t base = 1u + fsym;
-
-	for (size_t i = 0; i < M.nsyms; i++) {
-		if (M.syms[i].defined && !a64_sym_is_global(&M.syms[i])) {
-			old_to_new[i] = base + pos;
-			order[pos++] = (uint32_t)i;
-			nlocal++;
-		}
-	}
-	for (size_t i = 0; i < M.nsyms; i++) {
-		if (M.syms[i].defined && a64_sym_is_global(&M.syms[i])) {
-			old_to_new[i] = base + pos + n_map_syms;
-			order[pos++] = (uint32_t)i;
-		}
-	}
-	for (size_t i = 0; i < M.nsyms; i++) {
-		if (!M.syms[i].defined) {
-			old_to_new[i] = base + pos + n_map_syms;
-			order[pos++] = (uint32_t)i;
-		}
-	}
-
-	uint32_t total_syms = base + pos + n_map_syms;
-	uint32_t first_global = base + nlocal + n_map_syms;
-
-	Buf strtab = { 0 };
-	buf_put_u8(&strtab, 0);
-
-	A64Elf64_Sym *esyms = calloc(total_syms, sizeof *esyms);
-	uint32_t *xshndx = need_xindex ? calloc(total_syms, sizeof *xshndx) : 0;
-	if (!esyms || (need_xindex && !xshndx))
-		die("elf: out of memory");
-	if (fsym) {
-		esyms[1].st_name = elf_strtab_add(&strtab, "pion");
-		esyms[1].st_info = ELF64_ST_INFO(ELF64_STB_LOCAL, ELF64_STT_FILE);
-		esyms[1].st_shndx = ELF64_SHN_ABS;
-	}
-
-	for (uint32_t ni = 0; ni < pos; ni++) {
-		SymEnt *e = &M.syms[order[ni]];
-		uint32_t out_idx = (ni < nlocal) ? (base + ni) : (base + ni + n_map_syms);
-		A64Elf64_Sym *es = &esyms[out_idx];
-		/* Mirror amd64/elf.c: a private literal owning its whole input section
-		 * can be referenced via a local STT_SECTION symbol with st_name == 0. */
-		if (e->defined && !a64_sym_is_global(e) && !e->keep_name && e->elf_type == ELF64_STT_OBJECT &&
-		    M.secs[e->sec_idx].private_literal && e->offset == 0 &&
-		    e->size == M.secs[e->sec_idx].buf.len) {
-			uint32_t sidx = (uint32_t)M.secs[e->sec_idx].out_sect_num;
-			es->st_info = ELF64_ST_INFO(ELF64_STB_LOCAL, ELF64_STT_SECTION);
-			if (sidx >= ELF64_SHN_LORESERVE) {
-				es->st_shndx = ELF64_SHN_XINDEX;
-				xshndx[out_idx] = sidx;
-			} else {
-				es->st_shndx = (uint16_t)sidx;
-			}
-			continue;
-		}
-		es->st_name = elf_strtab_add(&strtab, e->name);
-		if (e->defined) {
-			uint32_t sidx = (uint32_t)M.secs[e->sec_idx].out_sect_num;
-			uint8_t bind = e->is_weak ? ELF64_STB_WEAK : (e->is_export ? ELF64_STB_GLOBAL : ELF64_STB_LOCAL);
-			es->st_info = ELF64_ST_INFO(bind, e->elf_type);
-			/* ELF64 STB_WEAK + STV_HIDDEN pairs with per-function `.text.<sym>`
-			 * and default `--gc-sections` to reclaim unselected weak copies. */
-			if (e->is_weak || (e->is_export && a64_is_pion_internal_sym(e->name)))
-				es->st_other = ELF64_STV_HIDDEN;
-			if (sidx >= ELF64_SHN_LORESERVE) {
-				es->st_shndx = ELF64_SHN_XINDEX;
-				xshndx[out_idx] = sidx;
-			} else {
-				es->st_shndx = (uint16_t)sidx;
-			}
-			es->st_value = e->offset;
-			es->st_size = e->size;
-		} else if (e->is_common) {
-			es->st_info = ELF64_ST_INFO(ELF64_STB_GLOBAL, e->elf_type ? e->elf_type : ELF64_STT_OBJECT);
-			es->st_shndx = ELF64_SHN_COMMON;
-			es->st_value = e->offset; /* alignment in bytes */
-			es->st_size = e->size;
-		} else {
-			es->st_info = ELF64_ST_INFO(ELF64_STB_GLOBAL, ELF64_STT_NOTYPE);
-			es->st_shndx = ELF64_SHN_UNDEF;
-			es->st_value = 0;
-			es->st_size = 0;
-		}
-	}
-
-	if (n_map_syms > 0) {
-		uint32_t map_x_name = elf_strtab_add(&strtab, "$x");
-		uint32_t map_d_name = 0;
-		uint32_t mi = base + nlocal;
-		for (size_t i = 0; i < M.nsecs; i++) {
-			Sec *s = &M.secs[i];
-			if (!s->out_sect_num || !(s->elf_sh_flags & ELF64_SHF_EXECINSTR))
-				continue;
-			uint64_t ssz = sec_size(s);
-			if (ssz == 0)
-				continue;
-			uint32_t sidx = (uint32_t)s->out_sect_num;
-			A64Elf64_Sym *es = &esyms[mi];
-			es->st_name = map_x_name;
-			es->st_info = ELF64_ST_INFO(ELF64_STB_LOCAL, ELF64_STT_NOTYPE);
-			if (sidx >= ELF64_SHN_LORESERVE) {
-				es->st_shndx = ELF64_SHN_XINDEX;
-				xshndx[mi] = sidx;
-			} else {
-				es->st_shndx = (uint16_t)sidx;
-			}
-			es->st_value = 0;
-			es->st_size = 0;
-			mi++;
-			for (size_t k = 0; k < s->n_elf_maps; k++) {
-				if (s->elf_maps[k].offset >= ssz)
-					continue;
-				if (s->elf_maps[k].is_data && map_d_name == 0)
-					map_d_name = elf_strtab_add(&strtab, "$d");
-				es = &esyms[mi];
-				es->st_name = s->elf_maps[k].is_data ? map_d_name : map_x_name;
-				es->st_info = ELF64_ST_INFO(ELF64_STB_LOCAL, ELF64_STT_NOTYPE);
-				if (sidx >= ELF64_SHN_LORESERVE) {
-					es->st_shndx = ELF64_SHN_XINDEX;
-					xshndx[mi] = sidx;
-				} else {
-					es->st_shndx = (uint16_t)sidx;
-				}
-				es->st_value = s->elf_maps[k].offset;
-				es->st_size = 0;
-				mi++;
-			}
-		}
-		assert(mi == first_global);
-	}
-
-	/* Address-significance table (SHT_LLVM_ADDRSIG), as in amd64/elf.c: every
-	 * symbol defined in a non-executable section plus every symbol a
-	 * relocation other than a direct call or tail call (R_AARCH64_CALL26,
-	 * R_AARCH64_JUMP26) refers to, as
-	 * ULEB128 final .symtab indices; code reached only through calls
-	 * (including $x/$d mapping symbols) stays foldable by lld/mold
-	 * `--icf=safe`. SHF_EXCLUDE keeps it out of every linked image. */
-	Buf addrsig = { 0 };
-	{
-		uint8_t *sec_exec = calloc(total_shnum, 1);
-		uint8_t *sig = calloc(total_syms, 1);
-		if (!sec_exec || !sig)
-			die("elf: out of memory");
-		for (size_t i = 0; i < M.nsecs; i++) {
-			Sec *s = &M.secs[i];
-			if (!s->out_sect_num)
-				continue;
-			if (s->elf_sh_flags & ELF64_SHF_EXECINSTR)
-				sec_exec[s->out_sect_num] = 1;
-			for (size_t r = 0; r < s->nrelocs; r++) {
-				Reloc *rel = &s->relocs[r];
-				if (rel->type != R_AARCH64_CALL26
-				&& rel->type != R_AARCH64_JUMP26)
-					sig[old_to_new[rel->sym_idx]] = 1;
-			}
-		}
-		for (uint32_t k = 1; k < total_syms; k++) {
-			uint32_t shn = esyms[k].st_shndx;
-			if (shn == ELF64_SHN_XINDEX)
-				shn = xshndx[k];
-			else if (shn >= ELF64_SHN_LORESERVE)
-				shn = ELF64_SHN_UNDEF;
-			if (shn != ELF64_SHN_UNDEF && shn < total_shnum && !sec_exec[shn])
-				sig[k] = 1;
-			if (!sig[k])
-				continue;
-			uint32_t v = k;
-			do {
-				uint8_t c = v & 0x7f;
-				v >>= 7;
-				buf_put_u8(&addrsig, v ? (uint8_t)(c | 0x80) : c);
-			} while (v);
-		}
-		free(sig);
-		free(sec_exec);
-	}
-
-	/* File layout */
-	uint64_t file_pos = sizeof(A64Elf64_Ehdr);
-	for (size_t i = 0; i < M.nsecs; i++) {
-		Sec *s = &M.secs[i];
-		if (!s->out_sect_num)
-			continue;
-		if (s->is_zerofill) {
-			s->elf_fileoff = file_pos;
-		} else {
-			uint64_t al = 1ULL << s->align_log2;
-			file_pos = align_up(file_pos, al);
-			s->elf_fileoff = file_pos;
-			file_pos += s->buf.len;
-		}
-	}
-
-	uint64_t gnu_stack_off = file_pos;
-
-	for (size_t i = 0; i < M.nsecs; i++) {
-		Sec *s = &M.secs[i];
-		if (!s->out_sect_num || s->nrelocs == 0)
-			continue;
-		file_pos = align_up(file_pos, 8);
-		s->elf_rela_fileoff = file_pos;
-		file_pos += (uint64_t)s->nrelocs * sizeof(A64Elf64_Rela);
-	}
-
-	file_pos = align_up(file_pos, 8);
-	uint64_t symtab_off = file_pos;
-	file_pos += (uint64_t)total_syms * sizeof(A64Elf64_Sym);
-
-	uint64_t strtab_off = file_pos;
-	file_pos += strtab.len;
-
-	uint64_t shstrtab_off = file_pos;
-	file_pos += shstrtab.len;
-
-	uint64_t xshndx_off = 0;
-	if (need_xindex) {
-		file_pos = align_up(file_pos, 4);
-		xshndx_off = file_pos;
-		file_pos += (uint64_t)total_syms * sizeof(uint32_t);
-	}
-
-	uint64_t addrsig_off = file_pos;
-	file_pos += addrsig.len;
-
-	file_pos = align_up(file_pos, 8);
-	uint64_t shoff = file_pos;
-	uint64_t total_file_size = shoff + (uint64_t)total_shnum * sizeof(A64Elf64_Shdr);
-
-	Buf out = { 0 };
-	buf_reserve(&out, (size_t)total_file_size);
-
-	A64Elf64_Ehdr ehdr;
-	memset(&ehdr, 0, sizeof ehdr);
-	ehdr.e_ident[0] = 0x7f;
-	ehdr.e_ident[1] = 'E';
-	ehdr.e_ident[2] = 'L';
-	ehdr.e_ident[3] = 'F';
-	ehdr.e_ident[4] = ELF64_CLASS64;
-	ehdr.e_ident[5] = ELF64_DATA2LSB;
-	ehdr.e_ident[6] = ELF64_EV_CURRENT;
-	ehdr.e_ident[7] = ELF64_OSABI_NONE;
-	ehdr.e_type = ELF64_ET_REL;
-	ehdr.e_machine = ELF64_EM_AARCH64;
-	ehdr.e_version = ELF64_EV_CURRENT;
-	ehdr.e_shoff = shoff;
-	ehdr.e_ehsize = sizeof(A64Elf64_Ehdr);
-	ehdr.e_shentsize = sizeof(A64Elf64_Shdr);
-	ehdr.e_shnum = (total_shnum >= ELF64_SHN_LORESERVE) ? 0u : (uint16_t)total_shnum;
-	ehdr.e_shstrndx = (shstrtab_shndx >= ELF64_SHN_LORESERVE) ? ELF64_SHN_XINDEX : (uint16_t)shstrtab_shndx;
-	buf_put(&out, &ehdr, sizeof ehdr);
-
-	/* Write section contents */
-	for (size_t i = 0; i < M.nsecs; i++) {
-		Sec *s = &M.secs[i];
-		if (!s->out_sect_num || s->is_zerofill)
-			continue;
-		if (out.len < s->elf_fileoff)
-			buf_put_zeros(&out, (size_t)(s->elf_fileoff - out.len));
-		buf_put(&out, s->buf.data, s->buf.len);
-	}
-
-	/* Write .rela.* sections */
-	for (size_t i = 0; i < M.nsecs; i++) {
-		Sec *s = &M.secs[i];
-		if (!s->out_sect_num || s->nrelocs == 0)
-			continue;
-		if (out.len < s->elf_rela_fileoff)
-			buf_put_zeros(&out, (size_t)(s->elf_rela_fileoff - out.len));
-		for (size_t r = 0; r < s->nrelocs; r++) {
-			Reloc *rel = &s->relocs[r];
-			A64Elf64_Rela er;
-			er.r_offset = (uint64_t)(uint32_t)rel->offset;
-			er.r_info = ELF64_R_INFO(old_to_new[rel->sym_idx], rel->type);
-			er.r_addend = rel->addend;
-			buf_put(&out, &er, sizeof er);
-		}
-	}
-
-	/* Write .symtab, .strtab, .shstrtab, optional .symtab_shndx */
-	if (out.len < symtab_off)
-		buf_put_zeros(&out, (size_t)(symtab_off - out.len));
-	buf_put(&out, esyms, (size_t)total_syms * sizeof(A64Elf64_Sym));
-	buf_put(&out, strtab.data, strtab.len);
-	buf_put(&out, shstrtab.data, shstrtab.len);
-	if (need_xindex) {
-		if (out.len < xshndx_off)
-			buf_put_zeros(&out, (size_t)(xshndx_off - out.len));
-		buf_put(&out, xshndx, (size_t)total_syms * sizeof(uint32_t));
-	}
-	if (addrsig.len)
-		buf_put(&out, addrsig.data, addrsig.len);
-
-	/* Write Section Header Table */
-	if (out.len < shoff)
-		buf_put_zeros(&out, (size_t)(shoff - out.len));
-
-	/* [0] SHT_NULL (carries extended sh_size / sh_link when >= SHN_LORESERVE) */
-	A64Elf64_Shdr sh;
-	memset(&sh, 0, sizeof sh);
-	if (total_shnum >= ELF64_SHN_LORESERVE)
-		sh.sh_size = total_shnum;
-	if (shstrtab_shndx >= ELF64_SHN_LORESERVE)
-		sh.sh_link = shstrtab_shndx;
-	buf_put(&out, &sh, sizeof sh);
-
-	/* Active content sections */
-	for (size_t i = 0; i < M.nsecs; i++) {
-		Sec *s = &M.secs[i];
-		if (!s->out_sect_num)
-			continue;
-		memset(&sh, 0, sizeof sh);
-		sh.sh_name = s->elf_sh_name_off;
-		sh.sh_type = s->elf_sh_type;
-		sh.sh_flags = s->elf_sh_flags;
-		sh.sh_offset = s->elf_fileoff;
-		sh.sh_size = sec_size(s);
-		sh.sh_addralign = 1ULL << s->align_log2;
-		buf_put(&out, &sh, sizeof sh);
-	}
-
-	/* .note.GNU-stack */
-	memset(&sh, 0, sizeof sh);
-	sh.sh_name = gnu_stack_name;
-	sh.sh_type = ELF64_SHT_PROGBITS;
-	sh.sh_offset = gnu_stack_off;
-	sh.sh_addralign = 1;
-	buf_put(&out, &sh, sizeof sh);
-	(void)gnu_stack_shndx;
-
-	/* .rela.* sections */
-	for (size_t i = 0; i < M.nsecs; i++) {
-		Sec *s = &M.secs[i];
-		if (!s->out_sect_num || s->nrelocs == 0)
-			continue;
-		memset(&sh, 0, sizeof sh);
-		sh.sh_name = s->elf_rela_sh_name_off;
-		sh.sh_type = ELF64_SHT_RELA;
-		sh.sh_flags = ELF64_SHF_INFO_LINK;
-		sh.sh_offset = s->elf_rela_fileoff;
-		sh.sh_size = (uint64_t)s->nrelocs * sizeof(A64Elf64_Rela);
-		sh.sh_link = symtab_shndx;
-		sh.sh_info = (uint32_t)s->out_sect_num;
-		sh.sh_addralign = 8;
-		sh.sh_entsize = sizeof(A64Elf64_Rela);
-		buf_put(&out, &sh, sizeof sh);
-	}
-
-	/* .symtab */
-	memset(&sh, 0, sizeof sh);
-	sh.sh_name = symtab_name;
-	sh.sh_type = ELF64_SHT_SYMTAB;
-	sh.sh_offset = symtab_off;
-	sh.sh_size = (uint64_t)total_syms * sizeof(A64Elf64_Sym);
-	sh.sh_link = strtab_shndx;
-	sh.sh_info = first_global;
-	sh.sh_addralign = 8;
-	sh.sh_entsize = sizeof(A64Elf64_Sym);
-	buf_put(&out, &sh, sizeof sh);
-
-	/* .strtab */
-	memset(&sh, 0, sizeof sh);
-	sh.sh_name = strtab_name;
-	sh.sh_type = ELF64_SHT_STRTAB;
-	sh.sh_offset = strtab_off;
-	sh.sh_size = strtab.len;
-	sh.sh_addralign = 1;
-	buf_put(&out, &sh, sizeof sh);
-
-	/* .shstrtab */
-	memset(&sh, 0, sizeof sh);
-	sh.sh_name = shstrtab_name;
-	sh.sh_type = ELF64_SHT_STRTAB;
-	sh.sh_offset = shstrtab_off;
-	sh.sh_size = shstrtab.len;
-	sh.sh_addralign = 1;
-	buf_put(&out, &sh, sizeof sh);
-
-	/* .llvm_addrsig */
-	memset(&sh, 0, sizeof sh);
-	sh.sh_name = addrsig_name;
-	sh.sh_type = ELF64_SHT_LLVM_ADDRSIG;
-	sh.sh_flags = ELF64_SHF_EXCLUDE;
-	sh.sh_offset = addrsig_off;
-	sh.sh_size = addrsig.len;
-	sh.sh_link = symtab_shndx;
-	sh.sh_addralign = 1;
-	buf_put(&out, &sh, sizeof sh);
-	(void)addrsig_shndx;
-
-	/* Optional .symtab_shndx (when total_shnum >= 0xff00) */
-	if (need_xindex) {
-		memset(&sh, 0, sizeof sh);
-		sh.sh_name = symtab_shndx_name;
-		sh.sh_type = ELF64_SHT_SYMTAB_SHNDX;
-		sh.sh_offset = xshndx_off;
-		sh.sh_size = (uint64_t)total_syms * sizeof(uint32_t);
-		sh.sh_link = symtab_shndx;
-		sh.sh_addralign = 4;
-		sh.sh_entsize = sizeof(uint32_t);
-		buf_put(&out, &sh, sizeof sh);
-		(void)symtab_shndx_sec;
-	}
-
-	if (fwrite(out.data, 1, out.len, outf) != out.len)
-		die("elf: failed to write object file");
-
-	free(out.data);
-	free(addrsig.data);
-	free(esyms);
-	free(xshndx);
-	free(strtab.data);
-	free(shstrtab.data);
-	free(order);
-	free(old_to_new);
+	a64_pack_obj(&osecs, &osyms, 0);
+	obj_elf_finish(outf, EM_AARCH64, M.elf_text_sec, 1,
+		R_AARCH64_CALL26, R_AARCH64_JUMP26, osecs, M.nsecs, osyms, M.nsyms);
+	free(osyms);
+	free(osecs);
 	macho_free_state();
 }
