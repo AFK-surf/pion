@@ -1211,6 +1211,9 @@ version = "0.1.0"
 
 [dependencies]
 cnative = { git = "$MREPO", tag = "a-v0.1.0", subdir = "packages/cnative" }
+
+[native]
+allow_deps = ["cnative"]
 TOML
 cat > "$W/sp_cnative/src/main.pion" <<'PION'
 import "cnative"
@@ -1233,6 +1236,9 @@ version = "0.1.0"
 
 [dependencies]
 cimport = { git = "$MREPO", tag = "a-v0.1.0", subdir = "packages/cimport" }
+
+[native]
+allow_deps = ["cimport"]
 TOML
 cat > "$W/sp_cimport/src/main.pion" <<'PION'
 import "cimport"

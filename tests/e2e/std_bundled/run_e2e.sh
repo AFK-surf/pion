@@ -205,6 +205,9 @@ cat > "$DUP/pion.toml" <<EOF
 name = "dup"
 version = "0.1.0"
 
+[native]
+allow_deps = ["ioerr", "os"]
+
 [dependencies]
 os = { std = true }
 gos = { package = "os", git = "file://$PREPO", subdir = "std/os" }
