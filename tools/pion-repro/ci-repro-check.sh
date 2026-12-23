@@ -29,6 +29,7 @@ PION_CACHE_DIR="$tmp/native-cache" build --dev --target amd64_sysv \
     --sign-id org.example.app -o "$tmp/native"
 verify l1 "$tmp/native"
 verify l2 "$tmp/native"
+python3 tools/pion-repro/check_git.py "$cc"
 if [ "${1:-}" = --host-only ]; then exit 0; fi
 
 # One package, one direct QBE object. Comparing all bytes needs no linker,

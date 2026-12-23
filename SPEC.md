@@ -4294,6 +4294,29 @@ Exclude the provenance object from the compiler link identity.
 Every native binary cache lookup, including early unit and profile lookups, must incorporate the canonical manifest digest or a distinct disabled marker and the effective signing identifier into the final binary key.
 Object hashes alone can stay identical after a comment change that changes the package digest.
 
+#### Verifiable patch submission
+
+`tools/pion-repro/pion_repro.py submit-patch` verifies the original at L2 by default or L1 by explicit request before applying a Git text patch in a temporary checkout.
+Require an allowlisted HTTPS Git root matching the explicit repository and verify HEAD and all original package trees.
+Rebuild the changed tree with the same locked offline recipe.
+The new canonical manifest may differ only in the root tree digest and layer 1 digest.
+Require changed root inputs and check the new artifact digest against `--expected-new-sha256` when supplied.
+
+The JSON report's `change` object contains `verification`, `base_oid`, `result_tree_oid`, `patch_sha256` and `before` and `after` records.
+Each record contains `tree_sha256`, `layer1_sha256`, `manifest_sha256` and `artifact_sha256`.
+Use null for an unavailable layer 1 digest or the original artifact digest of a detached L1 manifest.
+Hash canonical manifest bytes without a newline and the normalized diff bytes sent to the repository.
+Include the change object as the public patch description.
+For live submission reject an existing receipt path before replay.
+Persist the private receipt after validating the commit ticket and before starting upload, retain it once upload starts and send only its digest in the metadata.
+`--dry-run` verifies a local v4 proof frame without contacting the patch API or writing a receipt and returns `dry_run`.
+Live submission returns `pending` only after checking the returned base and result tree.
+`withdraw` uses the receipt for the same repository and requires `withdrawn`.
+Patch commands exit zero only for `dry_run`, `pending` or `withdrawn`.
+Report patch, receipt and protocol errors or insufficient memory as `rejected` with a diagnostic that omits private input values.
+Replay failures retain `rejected_invalid_manifest`, `unsupported_l1` or `mismatch`.
+These operations leave the embedded `pion-prov-v1` schema unchanged.
+
 ---
 
 ## 7. Standard Library (`std/`)
