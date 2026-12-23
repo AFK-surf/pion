@@ -18,8 +18,11 @@ export PION_NO_TEST_CACHE=1
 . "$(dirname -- "$0")/../lib.sh"
 
 PIONC="${1:?usage: run_e2e.sh <pionc-bin>}"
+SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 TMP_DIR="$(mktemp -d)"
-trap 'rm -rf "$TMP_DIR"' EXIT
+FIX_DIR="$TMP_DIR"
+CR="$(printf '\r')"
+trap 'rm -rf "$FIX_DIR"' EXIT
 
 SHARD_IDX=0
 SHARD_CNT=1
@@ -52,6 +55,9 @@ shard_has() {
 echo "=== P91 E2E: pionc test single-pkg default / deps_skipped / parallel build / --version abi_rev (shard ${SHARD_IDX}/${SHARD_CNT}) ==="
 
 if shard_has 0; then
+p91_s0_a() {
+  TMP_DIR="$TMP_DIR/s0a"
+  mkdir -p "$TMP_DIR"
 # ----------------------------------------------------------------------------
 # (g) pionc --version and pionc --version --json expose version, target, abi_rev
 # ----------------------------------------------------------------------------
@@ -60,7 +66,7 @@ VER_JSON="$("$PIONC" --version --json)"
 echo "(g) --version -> $VER_TEXT"
 echo "(g) --version --json -> $VER_JSON"
 
-python3 - "$VER_TEXT" "$VER_JSON" <<'PYEOF'
+python3 -S - "$VER_TEXT" "$VER_JSON" <<'PYEOF'
 import json, sys
 ver_text, ver_json = sys.argv[1], sys.argv[2]
 d = json.loads(ver_json)
@@ -130,7 +136,7 @@ EOF
 # (a1) Default JSON: only runs app_sum, succeeds, deps_skipped == 2
 SP_JSON="$("$PIONC" test --json "$TMP_DIR/sp/app")"
 echo "(a) single-pkg default JSON -> $SP_JSON"
-python3 - "$SP_JSON" <<'PYEOF'
+python3 -S - "$SP_JSON" <<'PYEOF'
 import json, sys
 d = json.loads(sys.argv[1])
 assert d["ok"] is True, d
@@ -152,7 +158,7 @@ if "$PIONC" test --deps --json "$TMP_DIR/sp/app" > "$TMP_DIR/sp/deps.json" 2>"$T
 fi
 SP_DEPS_JSON="$(cat "$TMP_DIR/sp/deps.json")"
 echo "(b) --deps JSON -> $SP_DEPS_JSON"
-python3 - "$SP_DEPS_JSON" <<'PYEOF'
+python3 -S - "$SP_DEPS_JSON" <<'PYEOF'
 import json, sys
 d = json.loads(sys.argv[1])
 assert d["ok"] is False, d
@@ -291,7 +297,7 @@ if ! cmp -s "$TMP_DIR/ws_j1.json" "$TMP_DIR/ws_j4.json"; then
   exit 1
 fi
 
-python3 - "$TMP_DIR/ws_j1.json" "$TMP_DIR/ws_j1.trace" "$TMP_DIR/ws_j4.trace" "$CAS_J1/testbin" "$CAS_J4/testbin" <<'PYEOF'
+python3 -S - "$TMP_DIR/ws_j1.json" "$TMP_DIR/ws_j1.trace" "$TMP_DIR/ws_j4.trace" "$CAS_J1/testbin" "$CAS_J4/testbin" <<'PYEOF'
 import json, os, re, sys
 d = json.load(open(sys.argv[1]))
 assert d["ok"] is True, d
@@ -323,7 +329,7 @@ PYEOF
 # (d) --filter across workspace members
 FLT_JSON="$(PION_CACHE_DIR="$CAS_J4" "$PIONC" test --jobs 4 --filter shared_tag --json "$WS")"
 echo "(d) --filter shared_tag -> $FLT_JSON"
-python3 - "$FLT_JSON" <<'PYEOF'
+python3 -S - "$FLT_JSON" <<'PYEOF'
 import json, sys
 d = json.loads(sys.argv[1])
 assert d["ok"] is True, d
@@ -333,7 +339,7 @@ assert all("shared_tag" in n for n in names), names
 PYEOF
 # A miss must be visible even when no package produces a test job. Exercise
 # cold workers and hot metadata, then switch filters without rebuilding.
-python3 - "$PIONC" "$TMP_DIR" <<'PYEOF'
+python3 -S - "$PIONC" "$TMP_DIR" <<'PYEOF'
 import json, os, subprocess, sys
 from pathlib import Path
 
@@ -406,7 +412,7 @@ PYEOF
 echo "(d) literal filter union, zero-match diagnostics, empty shards and hot CAS -> OK"
 # A zero-match --filter that names a test file (not a test) says so, lists the
 # matching file names (at most 5) and points at `--no-run --json`.
-python3 - "$PIONC" "$TMP_DIR" <<'PYEOF'
+python3 -S - "$PIONC" "$TMP_DIR" <<'PYEOF'
 import json, os, subprocess, sys
 from pathlib import Path
 
@@ -482,6 +488,15 @@ assert len(listed) == 5 and all(n.startswith("rr_") and n.endswith("_test.pion")
 PYEOF
 echo "(d) zero-match --filter naming a test file -> file-name hint -> OK"
 echo "(c)-(e) workspace default, --filter, --jobs 1 vs 4 byte-identical -> OK"
+}
+p91_s0_b() {
+  python3 -S "$SCRIPT_DIR/timings.py" "$PIONC"
+}
+(
+  TMP_DIR="$FIX_DIR/s0"
+  mkdir -p "$TMP_DIR"
+  e2e_pair p91_s0_a p91_s0_b
+)
 fi
 
 if shard_has 1; then
@@ -490,7 +505,8 @@ if shard_has 1; then
 #     1) colliding `csrc/stub.c` filenames across packages, deterministic link order
 #     2) failing C stub propagates non-zero exit + error
 # ----------------------------------------------------------------------------
-CS="$TMP_DIR/cstub_ws"
+FIX_S1="$FIX_DIR/s1_fix"
+CS="$FIX_S1/cstub_ws"
 mkdir -p "$CS/lib_a/src" "$CS/lib_a/csrc" "$CS/lib_b/src" "$CS/lib_b/csrc" "$CS/app/src"
 
 wf > "$CS/pion.toml" <<'EOF'
@@ -569,7 +585,7 @@ EOF
 #   - deterministic per-worker FIFO arrival/release barrier (zero sleep),
 #   - adversarial output modes (`empty` 0-byte file, `symlink` relative symlink),
 #   - cross-process same-key race roles (`good` pauses after staging lib_a; `bad` fails lib_b).
-CC_WRAP="$TMP_DIR/cc_wrap.sh"
+CC_WRAP="$FIX_S1/cc_wrap.sh"
 wf > "$CC_WRAP" <<'EOF'
 #!/usr/bin/env sh
 set -eu
@@ -657,7 +673,7 @@ chmod +x "$CC_WRAP"
 # per-worker release FIFOs, bounded timeout with SIGKILL on the process group).
 # Distinguishes early child exit (rc=125) from genuine post-first-arrival
 # timeout (rc=124) and writes the observed arrival count to `arrived_path`.
-FIFO_COORD="$TMP_DIR/fifo_barrier_run.py"
+FIFO_COORD="$FIX_S1/fifo_barrier_run.py"
 wf > "$FIFO_COORD" <<'PYEOF'
 import os, select, signal, subprocess, sys, time
 
@@ -733,6 +749,12 @@ PYEOF
 
 REAL_CC_BIN="${CC:-cc}"
 REAL_CC_ABS="$(command -v "$REAL_CC_BIN")"
+
+p91_s1_a() {
+  TMP_DIR="$TMP_DIR/s1a"
+  mkdir -p "$TMP_DIR"
+  CS="$TMP_DIR/cstub_ws"
+  cp -R "$FIX_S1/cstub_ws" "$CS"
 CAS_CS1="$TMP_DIR/cas_cs1"
 CAS_CS4="$TMP_DIR/cas_cs4"
 BARRIER_DIR="$TMP_DIR/barrier"
@@ -753,7 +775,7 @@ mkfifo "$ARRIVE_FIFO" "$REL_A_FIFO" "$REL_B_FIFO"
 REAL_CC="$REAL_CC_ABS" CC="$CC_WRAP" P91_CC_LOG="$CCLOG_DIR/cc_j4.log" \
   P91_ARRIVE_FIFO="$ARRIVE_FIFO" P91_RELEASE_A_FIFO="$REL_A_FIFO" P91_RELEASE_B_FIFO="$REL_B_FIFO" \
   PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_CS4" \
-  python3 "$FIFO_COORD" "$ARRIVE_FIFO" "$REL_A_FIFO" "$REL_B_FIFO" "$BARRIER_DIR/overlap_ok" "$BARRIER_DIR/arrived.txt" 10 \
+  python3 -S "$FIFO_COORD" "$ARRIVE_FIFO" "$REL_A_FIFO" "$REL_B_FIFO" "$BARRIER_DIR/overlap_ok" "$BARRIER_DIR/arrived.txt" 10 \
   "$TMP_DIR/cs_j4.json" "$TMP_DIR/cs_j4.trace" -- "$PIONC" test --jobs 4 --json "$CS"
 
 echo "(f1) cstub colliding stub.c --jobs 4 -> $(cat "$TMP_DIR/cs_j4.json")"
@@ -777,7 +799,7 @@ set +e
 REAL_CC="$REAL_CC_ABS" CC="$CC_WRAP" \
   P91_ARRIVE_FIFO="$BARRIER_TO/arrive.fifo" P91_RELEASE_A_FIFO="$BARRIER_TO/rel_a.fifo" P91_RELEASE_B_FIFO="$BARRIER_TO/rel_b.fifo" \
   PION_CACHE_DIR="$CAS_TO" \
-  python3 "$FIFO_COORD" "$BARRIER_TO/arrive.fifo" "$BARRIER_TO/rel_a.fifo" "$BARRIER_TO/rel_b.fifo" "$BARRIER_TO/overlap_ok" "$BARRIER_TO/arrived.txt" 1 \
+  python3 -S "$FIFO_COORD" "$BARRIER_TO/arrive.fifo" "$BARRIER_TO/rel_a.fifo" "$BARRIER_TO/rel_b.fifo" "$BARRIER_TO/overlap_ok" "$BARRIER_TO/arrived.txt" 1 \
   "$TMP_DIR/to.out" "$TMP_DIR/to.err" -- "$PIONC" test --jobs 1 --json "$CS"
 TO_RC=$?
 set -e
@@ -786,7 +808,7 @@ if [ "$TO_RC" -ne 124 ] || [ -f "$BARRIER_TO/overlap_ok" ] || [ "$(cat "$BARRIER
   exit 1
 fi
 
-python3 - "$TMP_DIR/cs_j4.json" "$CCLOG_DIR/cc_j1.log" "$CCLOG_DIR/cc_j4.log" "$TMP_DIR/cs_j1.trace" "$TMP_DIR/cs_j4.trace" <<'PYEOF'
+python3 -S - "$TMP_DIR/cs_j4.json" "$CCLOG_DIR/cc_j1.log" "$CCLOG_DIR/cc_j4.log" "$TMP_DIR/cs_j1.trace" "$TMP_DIR/cs_j4.trace" <<'PYEOF'
 import glob, json, re, sys
 
 d = json.load(open(sys.argv[1]))
@@ -853,7 +875,7 @@ if PION_CACHE_DIR="$CAS_CS_FAIL" "$PIONC" test --jobs 4 --json "$CS" > "$TMP_DIR
 fi
 grep -q "failed to compile c_source" "$TMP_DIR/cs_fail.out"
 
-python3 - "$CAS_CS_FAIL/obj" <<'PYEOF'
+python3 -S - "$CAS_CS_FAIL/obj" <<'PYEOF'
 import os, sys
 obj_dir = sys.argv[1]
 if os.path.isdir(obj_dir):
@@ -867,7 +889,7 @@ wf > "$CS/lib_b/csrc/stub.c" <<'EOF'
 int64_t p91_stub_b_val(void) { return 23; }
 EOF
 PION_CACHE_DIR="$CAS_CS_FAIL" "$PIONC" test --jobs 4 --json "$CS" > "$TMP_DIR/cs_recover.json"
-python3 - "$TMP_DIR/cs_recover.json" "$CAS_CS_FAIL/obj" "$CAS_CS_FAIL/index.tsv" <<'PYEOF'
+python3 -S - "$TMP_DIR/cs_recover.json" "$CAS_CS_FAIL/obj" "$CAS_CS_FAIL/index.tsv" <<'PYEOF'
 import json, os, sys
 d = json.load(open(sys.argv[1]))
 assert d["ok"] is True and d["total"] == 3 and d["passed"] == 3 and d["failed"] == 0, d
@@ -879,66 +901,6 @@ idx_txt = open(sys.argv[3]).read()
 for f in cstubs:
     key = f[:-2]  # strip .o -> cstub_<hex>
     assert key in idx_txt, f"published {key} missing from CAS index.tsv"
-PYEOF
-
-# (f3) Directory occupying lib_b's final cstub_<key>.o path must NEVER be treated
-#      as a cache hit or concurrent-publish winner: Phase 2 fails loudly on lib_b,
-#      lib_a is already published & indexed in index.tsv, staging dir is cleaned up,
-#      and removing the placeholder dir lets the same CAS succeed on retry.
-# Obtain exact lib_a & lib_b cstub object names under default CC via PION_CAS_TRACE=1
-CAS_PROBE="$TMP_DIR/cas_probe"
-mkdir -p "$CAS_PROBE"
-PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_PROBE" "$PIONC" test --jobs 4 --json "$CS" > /dev/null 2>"$TMP_DIR/probe.trace"
-eval "$(python3 - "$CAS_PROBE/obj" "$TMP_DIR/probe.trace" <<'PYEOF'
-import os, re, sys
-objs = [f for f in os.listdir(sys.argv[1]) if f.startswith("cstub_") and f.endswith(".o")]
-pref_a = pref_b = None
-for line in open(sys.argv[2]):
-    m = re.search(r"\[cas\] cstub=(\S+) MISS key=([0-9a-f]+)", line)
-    if m:
-        if "lib_a/csrc/stub.c" in m.group(1):
-            pref_a = m.group(2)
-        elif "lib_b/csrc/stub.c" in m.group(1):
-            pref_b = m.group(2)
-obj_a = [f for f in objs if f.startswith("cstub_" + pref_a)][0]
-obj_b = [f for f in objs if f.startswith("cstub_" + pref_b)][0]
-print(f'OBJ_A="{obj_a}"')
-print(f'OBJ_B="{obj_b}"')
-PYEOF
-)"
-
-CAS_DIR_COLL="$TMP_DIR/cas_dir_coll"
-mkdir -p "$CAS_DIR_COLL/obj/$OBJ_B"
-if PION_CACHE_DIR="$CAS_DIR_COLL" "$PIONC" test --jobs 4 --json "$CS" > "$TMP_DIR/dir_coll.out" 2>&1; then
-  echo "FAIL: directory at cstub target path must fail publish!" >&2
-  exit 1
-fi
-grep -q "failed to publish c_source object" "$TMP_DIR/dir_coll.out"
-
-python3 - "$CAS_DIR_COLL/obj" "$CAS_DIR_COLL/index.tsv" "$OBJ_A" "$OBJ_B" <<'PYEOF'
-import os, sys
-obj_dir, idx_path, obj_a, obj_b = sys.argv[1:5]
-pa = os.path.join(obj_dir, obj_a)
-assert os.path.isfile(pa) and os.path.getsize(pa) > 0, f"expected {obj_a} published as regular file"
-assert os.path.isdir(os.path.join(obj_dir, obj_b)), f"expected placeholder dir {obj_b} untouched"
-idx_txt = open(idx_path).read()
-assert obj_a[:-2] in idx_txt, f"{obj_a[:-2]} missing from index.tsv after partial Phase-2 failure"
-leftovers = [f for f in os.listdir(obj_dir) if f.startswith("cstub_stage") or ".tmp." in f]
-assert len(leftovers) == 0, f"leftover staging entries after publish failure: {leftovers}"
-PYEOF
-
-rmdir "$CAS_DIR_COLL/obj/$OBJ_B"
-PION_CACHE_DIR="$CAS_DIR_COLL" "$PIONC" test --jobs 4 --json "$CS" > "$TMP_DIR/dir_coll_ok.json"
-python3 - "$TMP_DIR/dir_coll_ok.json" "$CAS_DIR_COLL/obj" "$CAS_DIR_COLL/index.tsv" "$OBJ_A" "$OBJ_B" <<'PYEOF'
-import json, os, sys
-d = json.load(open(sys.argv[1]))
-assert d["ok"] is True and d["total"] == 3 and d["passed"] == 3 and d["failed"] == 0, d
-obj_dir, idx_path, obj_a, obj_b = sys.argv[2:6]
-idx_txt = open(idx_path).read()
-for f in (obj_a, obj_b):
-    p = os.path.join(obj_dir, f)
-    assert os.path.isfile(p) and os.path.getsize(p) > 0, f"missing regular file {f}"
-    assert f[:-2] in idx_txt, f"{f[:-2]} missing from index.tsv"
 PYEOF
 
 # (f4) Adversarial 0-byte file and relative symlink produced in staging dir must
@@ -953,7 +915,7 @@ for BAD_MODE in empty symlink; do
     exit 1
   fi
   grep -q "empty or invalid c_source object" "$TMP_DIR/bad_${BAD_MODE}.out"
-  python3 - "$CAS_BAD_OUT/obj" "$CAS_BAD_OUT/index.tsv" "$TMP_DIR/cs_j4.trace" <<'PYEOF'
+  python3 -S - "$CAS_BAD_OUT/obj" "$CAS_BAD_OUT/index.tsv" "$TMP_DIR/cs_j4.trace" <<'PYEOF'
 import os, re, sys
 obj_dir, idx_path, trace_path = sys.argv[1:4]
 leftovers = [f for f in os.listdir(obj_dir) if f.startswith("cstub_stage") or ".tmp." in f]
@@ -971,10 +933,80 @@ PYEOF
 done
 REAL_CC="$REAL_CC_ABS" CC="$CC_WRAP" P91_MODE="" PION_CACHE_DIR="$CAS_BAD_OUT" \
   "$PIONC" test --jobs 4 --json "$CS" > "$TMP_DIR/bad_recover.json"
-python3 - "$TMP_DIR/bad_recover.json" <<'PYEOF'
+python3 -S - "$TMP_DIR/bad_recover.json" <<'PYEOF'
 import json, sys
 d = json.load(open(sys.argv[1]))
 assert d["ok"] is True and d["total"] == 3 and d["passed"] == 3 and d["failed"] == 0, d
+PYEOF
+}
+
+p91_s1_b() {
+  TMP_DIR="$TMP_DIR/s1b"
+  mkdir -p "$TMP_DIR"
+  CS="$TMP_DIR/cstub_ws"
+  cp -R "$FIX_S1/cstub_ws" "$CS"
+
+# (f3) Directory occupying lib_b's final cstub_<key>.o path must NEVER be treated
+#      as a cache hit or concurrent-publish winner: Phase 2 fails loudly on lib_b,
+#      lib_a is already published & indexed in index.tsv, staging dir is cleaned up,
+#      and removing the placeholder dir lets the same CAS succeed on retry.
+# Obtain exact lib_a & lib_b cstub object names under default CC via PION_CAS_TRACE=1
+CAS_PROBE="$TMP_DIR/cas_probe"
+mkdir -p "$CAS_PROBE"
+PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_PROBE" "$PIONC" test --jobs 4 --json "$CS" > /dev/null 2>"$TMP_DIR/probe.trace"
+_probe_objs="$(python3 -S - "$CAS_PROBE/obj" "$TMP_DIR/probe.trace" <<'PYEOF'
+import os, re, sys
+if hasattr(sys.stdout, "reconfigure"): sys.stdout.reconfigure(newline="\n")
+objs = [f for f in os.listdir(sys.argv[1]) if f.startswith("cstub_") and f.endswith(".o")]
+pref_a = pref_b = None
+for line in open(sys.argv[2]):
+    m = re.search(r"\[cas\] cstub=(\S+) MISS key=([0-9a-f]+)", line)
+    if m:
+        if "lib_a/csrc/stub.c" in m.group(1):
+            pref_a = m.group(2)
+        elif "lib_b/csrc/stub.c" in m.group(1):
+            pref_b = m.group(2)
+obj_a = [f for f in objs if f.startswith("cstub_" + pref_a)][0]
+obj_b = [f for f in objs if f.startswith("cstub_" + pref_b)][0]
+print(f'OBJ_A="{obj_a}"')
+print(f'OBJ_B="{obj_b}"')
+PYEOF
+)"
+_probe_objs="${_probe_objs%"$CR"}"
+eval "$_probe_objs"
+
+CAS_DIR_COLL="$TMP_DIR/cas_dir_coll"
+mkdir -p "$CAS_DIR_COLL/obj/$OBJ_B"
+if PION_CACHE_DIR="$CAS_DIR_COLL" "$PIONC" test --jobs 4 --json "$CS" > "$TMP_DIR/dir_coll.out" 2>&1; then
+  echo "FAIL: directory at cstub target path must fail publish!" >&2
+  exit 1
+fi
+grep -q "failed to publish c_source object" "$TMP_DIR/dir_coll.out"
+
+python3 -S - "$CAS_DIR_COLL/obj" "$CAS_DIR_COLL/index.tsv" "$OBJ_A" "$OBJ_B" <<'PYEOF'
+import os, sys
+obj_dir, idx_path, obj_a, obj_b = sys.argv[1:5]
+pa = os.path.join(obj_dir, obj_a)
+assert os.path.isfile(pa) and os.path.getsize(pa) > 0, f"expected {obj_a} published as regular file"
+assert os.path.isdir(os.path.join(obj_dir, obj_b)), f"expected placeholder dir {obj_b} untouched"
+idx_txt = open(idx_path).read()
+assert obj_a[:-2] in idx_txt, f"{obj_a[:-2]} missing from index.tsv after partial Phase-2 failure"
+leftovers = [f for f in os.listdir(obj_dir) if f.startswith("cstub_stage") or ".tmp." in f]
+assert len(leftovers) == 0, f"leftover staging entries after publish failure: {leftovers}"
+PYEOF
+
+rmdir "$CAS_DIR_COLL/obj/$OBJ_B"
+PION_CACHE_DIR="$CAS_DIR_COLL" "$PIONC" test --jobs 4 --json "$CS" > "$TMP_DIR/dir_coll_ok.json"
+python3 -S - "$TMP_DIR/dir_coll_ok.json" "$CAS_DIR_COLL/obj" "$CAS_DIR_COLL/index.tsv" "$OBJ_A" "$OBJ_B" <<'PYEOF'
+import json, os, sys
+d = json.load(open(sys.argv[1]))
+assert d["ok"] is True and d["total"] == 3 and d["passed"] == 3 and d["failed"] == 0, d
+obj_dir, idx_path, obj_a, obj_b = sys.argv[2:6]
+idx_txt = open(idx_path).read()
+for f in (obj_a, obj_b):
+    p = os.path.join(obj_dir, f)
+    assert os.path.isfile(p) and os.path.getsize(p) > 0, f"missing regular file {f}"
+    assert f[:-2] in idx_txt, f"{f[:-2]} missing from index.tsv"
 PYEOF
 
 # (f5) Cross-platform staging cleanup with ZERO `rm`/`chmod` on PATH (both
@@ -1008,7 +1040,7 @@ if PATH="$MIN_PATH" CC="$REAL_CC_ABS" PION_CACHE_DIR="$CAS_MIN_FAIL" \
   exit 1
 fi
 grep -q "failed to compile c_source" "$TMP_DIR/min_fail.out"
-python3 - "$TMP_DIR/min_ok.json" "$CAS_MIN_OK/obj" "$CAS_MIN_FAIL/obj" <<'PYEOF'
+python3 -S - "$TMP_DIR/min_ok.json" "$CAS_MIN_OK/obj" "$CAS_MIN_FAIL/obj" <<'PYEOF'
 import json, os, sys
 d = json.load(open(sys.argv[1]))
 assert d["ok"] is True and d["total"] == 3 and d["passed"] == 3 and d["failed"] == 0, d
@@ -1028,7 +1060,7 @@ RACE_DIR="$TMP_DIR/race"
 mkdir -p "$CAS_CONC" "$RACE_DIR"
 mkfifo "$RACE_DIR/a_ready.fifo" "$RACE_DIR/a_go.fifo"
 
-python3 - "$PIONC" "$CS" "$CC_WRAP" "$REAL_CC_ABS" "$CAS_CONC" "$RACE_DIR" <<'PYEOF'
+python3 -S - "$PIONC" "$CS" "$CC_WRAP" "$REAL_CC_ABS" "$CAS_CONC" "$RACE_DIR" <<'PYEOF'
 import json, os, select, signal, subprocess, sys, time
 
 pionc, cs_dir, cc_wrap, real_cc, cas_dir, race_dir = sys.argv[1:7]
@@ -1114,9 +1146,19 @@ finally:
     fa_err.close()
 PYEOF
 echo "(f) parallel C stub FIFO overlap + timeout + link order + lstat + no-rm PATH + same-key race -> OK"
+  python3 -S "$SCRIPT_DIR/events.py" "$PIONC"
+}
+(
+  TMP_DIR="$FIX_DIR/s1"
+  mkdir -p "$TMP_DIR"
+  e2e_pair p91_s1_a p91_s1_b
+)
 fi
 
 if shard_has 2; then
+p91_s2_a() {
+  TMP_DIR="$TMP_DIR/s2a"
+  mkdir -p "$TMP_DIR"
 # ----------------------------------------------------------------------------
 # (h) Wave 3 PR G: single-process batch runner + crash/panic isolated fallback
 #     1) Multi-test all-pass package (>10 tests, stdout output, filtered subset):
@@ -1152,7 +1194,7 @@ wf > "$BAT/src/lib.pion" <<'EOF'
 extern "C" fn p91_emit_tag(id : Int64) -> Unit
 pub fn emit_tag(id : Int64) -> Unit { p91_emit_tag(id) }
 EOF
-python3 - "$BAT/src/batch_ok_test.pion" <<'PYEOF'
+python3 -S - "$BAT/src/batch_ok_test.pion" <<'PYEOF'
 import sys
 with open(sys.argv[1], "w") as f:
     for i in range(16):
@@ -1184,7 +1226,7 @@ PION_TEST_ISOLATE=1 PION_CACHE_DIR="$CAS_BAT" "$PIONC" test --jobs 1 "$BAT" > "$
 PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_BAT" "$PIONC" test --filter sub_ --json "$BAT" > "$TMP_DIR/bat_sub_def.json" 2>"$TMP_DIR/bat_sub_def.trace"
 PION_CACHE_DIR="$CAS_BAT" "$PIONC" test --filter sub_ --isolate --json "$BAT" > "$TMP_DIR/bat_sub_iso.json"
 
-python3 - "$TMP_DIR" "$CAS_BAT/testbin" <<'PYEOF'
+python3 -S - "$TMP_DIR" "$CAS_BAT/testbin" <<'PYEOF'
 import json, os, re, subprocess, sys
 td, tb = sys.argv[1], sys.argv[2]
 
@@ -1325,7 +1367,7 @@ if PION_CACHE_DIR="$CAS_MIX" "$PIONC" test --jobs 1 "$MIX" > "$TMP_DIR/mix_human
   exit 1
 fi
 
-python3 - "$TMP_DIR" <<'PYEOF'
+python3 -S - "$TMP_DIR" <<'PYEOF'
 import json, os, sys
 td = sys.argv[1]
 def rd(name):
@@ -1376,7 +1418,7 @@ EOF
 wf > "$CHK/src/lib.pion" <<'EOF'
 pub fn id(x : Int) -> Int { x }
 EOF
-python3 - "$CHK/src/chunk_test.pion" <<'PYEOF'
+python3 -S - "$CHK/src/chunk_test.pion" <<'PYEOF'
 import sys
 with open(sys.argv[1], "w") as f:
     for i in range(260):
@@ -1388,7 +1430,7 @@ mkdir -p "$CAS_CHK"
 PION_CACHE_DIR="$CAS_CHK" "$PIONC" test --jobs 1 --filter sel_ --json "$CHK" > "$TMP_DIR/chk_cold.json"
 PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_CHK" "$PIONC" test --jobs 1 --filter sel_ --json "$CHK" > "$TMP_DIR/chk_j1.json" 2>"$TMP_DIR/chk_j1.trace"
 PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_CHK" "$PIONC" test --jobs 4 --filter sel_ --json "$CHK" > "$TMP_DIR/chk_j4.json" 2>"$TMP_DIR/chk_j4.trace"
-python3 - "$TMP_DIR/chk_j1.json" "$TMP_DIR/chk_j1.trace" "$TMP_DIR/chk_j4.json" "$TMP_DIR/chk_j4.trace" <<'PYEOF'
+python3 -S - "$TMP_DIR/chk_j1.json" "$TMP_DIR/chk_j1.trace" "$TMP_DIR/chk_j4.json" "$TMP_DIR/chk_j4.trace" <<'PYEOF'
 import json, sys
 j1 = open(sys.argv[1]).read()
 j4 = open(sys.argv[3]).read()
@@ -1415,7 +1457,7 @@ EOF
 wf > "$BCAP/src/lib.pion" <<'EOF'
 pub fn id(x : Int) -> Int { x }
 EOF
-python3 - "$BCAP/src/cap_test.pion" <<'PYEOF'
+python3 -S - "$BCAP/src/cap_test.pion" <<'PYEOF'
 import sys
 with open(sys.argv[1], "w") as f:
     for i in range(1100):
@@ -1428,7 +1470,7 @@ PION_CACHE_DIR="$CAS_BCAP" "$PIONC" test --jobs 4 --json "$BCAP" > "$TMP_DIR/bca
 PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_BCAP" "$PIONC" test --jobs 1 --json "$BCAP" > "$TMP_DIR/bcap_j1.json" 2>"$TMP_DIR/bcap_j1.trace"
 PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_BCAP" "$PIONC" test --jobs 4 --json "$BCAP" > "$TMP_DIR/bcap_j4.json" 2>"$TMP_DIR/bcap_j4.trace"
 PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_BCAP" "$PIONC" test --jobs 4 --filter sel_ --json "$BCAP" > "$TMP_DIR/bcap_sel.json" 2>"$TMP_DIR/bcap_sel.trace"
-python3 - "$TMP_DIR/bcap_j1.json" "$TMP_DIR/bcap_j1.trace" "$TMP_DIR/bcap_j4.json" "$TMP_DIR/bcap_j4.trace" "$TMP_DIR/bcap_sel.json" "$TMP_DIR/bcap_sel.trace" <<'PYEOF'
+python3 -S - "$TMP_DIR/bcap_j1.json" "$TMP_DIR/bcap_j1.trace" "$TMP_DIR/bcap_j4.json" "$TMP_DIR/bcap_j4.trace" "$TMP_DIR/bcap_sel.json" "$TMP_DIR/bcap_sel.trace" <<'PYEOF'
 import json, sys
 def summary(d):
     return {k: d.get(k) for k in ("ok", "total", "passed", "failed")}
@@ -1446,7 +1488,7 @@ assert s["ok"] is True and s["total"] == 1024 and s["passed"] == 1024 and s["fai
 ts = open(sys.argv[6]).read()
 assert "units=64 fallbacks=0" in ts, ts[-2000:]
 PYEOF
-PION_CACHE_DIR="$CAS_BCAP" python3 "$(dirname -- "$0")/schedule.py" "$PIONC" "$BCAP" "$TMP_DIR"
+PION_CACHE_DIR="$CAS_BCAP" python3 -S "$SCRIPT_DIR/schedule.py" "$PIONC" "$BCAP" "$TMP_DIR"
 echo "(h3b) large-package batch cap (1100 -> 64 units, 1024 -> 64 units, --jobs 1 == --jobs 4) -> OK ($(( $(date +%s) - H3B_T0 ))s)"
 
 # (h4) Interleaved batch-scoped bisection + --jobs determinism with shared state (70 tests -> 5 batches of 14)
@@ -1464,7 +1506,7 @@ pub fn bump() -> Int {
   shared_counter[0]
 }
 EOF
-python3 - "$SHD/src/shard_test.pion" <<'PYEOF'
+python3 -S - "$SHD/src/shard_test.pion" <<'PYEOF'
 import sys
 with open(sys.argv[1], "w") as f:
     for i in range(70):
@@ -1487,7 +1529,7 @@ for J in 1 2 4 8; do
     exit 1
   fi
 done
-python3 - "$TMP_DIR" <<'PYEOF'
+python3 -S - "$TMP_DIR" <<'PYEOF'
 import json, os, sys
 td = sys.argv[1]
 j1 = open(os.path.join(td, "shd_j1.json")).read()
@@ -1544,7 +1586,7 @@ if PION_CACHE_DIR="$CAS_EX0" "$PIONC" test --isolate --json "$EX0" > "$TMP_DIR/e
   echo "FAIL: _Exit(0) isolate test unexpectedly exited 0" >&2
   exit 1
 fi
-python3 - "$TMP_DIR/ex0_def.json" "$TMP_DIR/ex0_iso.json" "$TMP_DIR/ex0_def.trace" "$CAS_EX0/testbin" <<'PYEOF'
+python3 -S - "$TMP_DIR/ex0_def.json" "$TMP_DIR/ex0_iso.json" "$TMP_DIR/ex0_def.trace" "$CAS_EX0/testbin" <<'PYEOF'
 import json, os, subprocess, sys
 jd = open(sys.argv[1]).read()
 ji = open(sys.argv[2]).read()
@@ -1580,9 +1622,21 @@ for bad in (["-2"], ["-2", "tok"], ["-2", "tok", "-1", "0"], ["-2", "tok", "2", 
     assert r.returncode != 0, f"expected non-zero for {bad}, got 0"
 PYEOF
 echo "(h) batch runner (interleaved-16/determinism/token-guard/direct CLI) + panic/SIGABRT/exit42/_Exit(0) isolated fallback -> OK"
+}
+p91_s2_b() {
+  python3 -S "$SCRIPT_DIR/pipeline.py" "$PIONC"
+}
+(
+  TMP_DIR="$FIX_DIR/s2"
+  mkdir -p "$TMP_DIR"
+  e2e_pair p91_s2_a p91_s2_b
+)
 fi
 
 if shard_has 3; then
+p91_s3_a() {
+  TMP_DIR="$TMP_DIR/s3a"
+  mkdir -p "$TMP_DIR"
 # (h6) Deterministic interleaved 16-test batching + O(1) per-test progress token localization:
 #      (h6a) 64 tests -> 4 batches of 16; in batch 0 (i % 4 == 0), i == 4 (pos 1)
 #            mutates global state and i == 48 (pos 12) asserts clean state:
@@ -1630,7 +1684,7 @@ EOF
 "$PIONC" test --json --timings "$PAIR" > "$TMP_DIR/pair_timed.json"
 "$PIONC" test "$PAIR" > "$TMP_DIR/pair.txt"
 "$PIONC" test --json --filter mutate "$PAIR" > "$TMP_DIR/clean.json"
-python3 - "$TMP_DIR" <<'PYEOF'
+python3 -S - "$TMP_DIR" <<'PYEOF'
 import json, pathlib, sys
 root = pathlib.Path(sys.argv[1])
 for filename in ("pair.json", "pair_timed.json"):
@@ -1676,7 +1730,7 @@ EOF
 "$PIONC" test --json "$TRIO" > "$TMP_DIR/trio.json" 2> "$TMP_DIR/trio_json.err"
 "$PIONC" test "$TRIO" > "$TMP_DIR/trio.txt" 2> "$TMP_DIR/trio.err"
 "$PIONC" test --json --isolate "$TRIO" > "$TMP_DIR/trio_iso.json"
-python3 - "$TMP_DIR" <<'PYEOF'
+python3 -S - "$TMP_DIR" <<'PYEOF'
 import json, pathlib, sys
 root = pathlib.Path(sys.argv[1])
 d = json.loads((root / "trio.json").read_text())
@@ -1701,7 +1755,7 @@ for name in ("trio_json.err", "trio.err"):
 assert "test result: ok. 3 passed; 0 failed; 1 isolated rerun" in (root / "trio.txt").read_text().splitlines()
 PYEOF
 
-python3 - "$BIS_A/src/bisect_a_test.pion" <<'PYEOF'
+python3 -S - "$BIS_A/src/bisect_a_test.pion" <<'PYEOF'
 import sys
 with open(sys.argv[1], "w") as f:
     for i in range(64):
@@ -1717,7 +1771,7 @@ mkdir -p "$CAS_BISA"
 for J in 1 2 4 8; do
   PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_BISA" "$PIONC" test --jobs "$J" --json "$BIS_A" > "$TMP_DIR/bisa_j${J}.json" 2>"$TMP_DIR/bisa_j${J}.trace"
 done
-python3 - "$TMP_DIR" <<'PYEOF'
+python3 -S - "$TMP_DIR" <<'PYEOF'
 import json, os, sys
 td = sys.argv[1]
 j1 = open(os.path.join(td, "bisa_j1.json")).read()
@@ -1747,7 +1801,7 @@ EOF
 wf > "$BIS_B/src/lib.pion" <<'EOF'
 pub fn id_b(x : Int) -> Int { x }
 EOF
-python3 - "$BIS_B/src/bisect_b_test.pion" <<'PYEOF'
+python3 -S - "$BIS_B/src/bisect_b_test.pion" <<'PYEOF'
 import sys
 with open(sys.argv[1], "w") as f:
     for i in range(64):
@@ -1764,7 +1818,7 @@ for J in 1 2 4 8; do
     exit 1
   fi
 done
-python3 - "$TMP_DIR" <<'PYEOF'
+python3 -S - "$TMP_DIR" <<'PYEOF'
 import json, os, sys
 td = sys.argv[1]
 j1 = open(os.path.join(td, "bisb_j1.json")).read()
@@ -1793,7 +1847,7 @@ pub let interleave_tag : Array[Int] = [0]
 pub fn mark_tag() -> Unit { interleave_tag[0] = 1 }
 pub fn read_tag() -> Int { interleave_tag[0] }
 EOF
-python3 - "$BIS_C/src/interleave_test.pion" <<'PYEOF'
+python3 -S - "$BIS_C/src/interleave_test.pion" <<'PYEOF'
 import sys
 with open(sys.argv[1], "w") as f:
     for i in range(32):
@@ -1813,7 +1867,7 @@ PION_CACHE_DIR="$CAS_BISC" "$PIONC" test --jobs 1 --json "$BIS_C" > "$TMP_DIR/bi
 for J in 1 2 4; do
   PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_BISC" "$PIONC" test --jobs "$J" --json "$BIS_C" > "$TMP_DIR/bisc_j${J}.json" 2>"$TMP_DIR/bisc_j${J}.trace"
 done
-python3 - "$TMP_DIR" <<'PYEOF'
+python3 -S - "$TMP_DIR" <<'PYEOF'
 import json, os, sys
 td = sys.argv[1]
 j1 = open(os.path.join(td, "bisc_j1.json")).read()
@@ -1837,7 +1891,7 @@ EOF
 wf > "$BIS_D/src/lib.pion" <<'EOF'
 pub fn id_d(x : Int) -> Int { x }
 EOF
-python3 - "$BIS_D/src/bisect_d_test.pion" <<'PYEOF'
+python3 -S - "$BIS_D/src/bisect_d_test.pion" <<'PYEOF'
 import sys
 with open(sys.argv[1], "w") as f:
     for i in range(16):
@@ -1858,7 +1912,7 @@ for J in 1 2 4; do
     exit 1
   fi
 done
-python3 - "$TMP_DIR" <<'PYEOF'
+python3 -S - "$TMP_DIR" <<'PYEOF'
 import json, os, sys
 td = sys.argv[1]
 j1 = open(os.path.join(td, "bisd_j1.json")).read()
@@ -1873,6 +1927,11 @@ for j in (1, 2, 4):
     tr = open(os.path.join(td, f"bisd_j{j}.trace")).read()
     assert "units=1 fallbacks=2 bisects=2" in tr, f"(h6d) --jobs {j} trace mismatch:\n{tr}"
 PYEOF
+}
+
+p91_s3_b() {
+  TMP_DIR="$TMP_DIR/s3b"
+  mkdir -p "$TMP_DIR"
 
 BIS_E="$TMP_DIR/batch_bisect_e"
 mkdir -p "$BIS_E/src" "$BIS_E/csrc"
@@ -1893,7 +1952,7 @@ extern "C" fn p91_bise_exit0() -> Unit
 pub fn bise_exit0() -> Unit { p91_bise_exit0() }
 pub fn id_e(x : Int) -> Int { x }
 EOF
-python3 - "$BIS_E/src/bisect_e_test.pion" <<'PYEOF'
+python3 -S - "$BIS_E/src/bisect_e_test.pion" <<'PYEOF'
 import sys
 with open(sys.argv[1], "w") as f:
     for i in range(17):
@@ -1916,7 +1975,7 @@ for J in 1 4; do
     exit 1
   fi
 done
-python3 - "$TMP_DIR" <<'PYEOF'
+python3 -S - "$TMP_DIR" <<'PYEOF'
 import json, os, sys
 td = sys.argv[1]
 j1 = open(os.path.join(td, "bise_j1.json")).read()
@@ -1952,7 +2011,7 @@ EOF
 wf > "$BIS_F/src/lib.pion" <<'EOF'
 pub fn id_f(x : Int) -> Int { x }
 EOF
-python3 - "$BIS_F/src/allfail_test.pion" <<'PYEOF'
+python3 -S - "$BIS_F/src/allfail_test.pion" <<'PYEOF'
 import sys
 with open(sys.argv[1], "w") as f:
     for i in range(16):
@@ -1970,7 +2029,7 @@ for J in 1 4; do
     exit 1
   fi
 done
-python3 - "$TMP_DIR" <<'PYEOF'
+python3 -S - "$TMP_DIR" <<'PYEOF'
 import json, os, sys
 td = sys.argv[1]
 j1 = open(os.path.join(td, "bisf_j1.json")).read()
@@ -2028,7 +2087,7 @@ if PION_CACHE_DIR="$CAS_BISG" "$PIONC" test --jobs 1 --json "$BIS_G" > "$TMP_DIR
   echo "FAIL: (h6g) JSON run unexpectedly exited 0" >&2
   exit 1
 fi
-python3 - "$TMP_DIR" <<'PYEOF'
+python3 -S - "$TMP_DIR" <<'PYEOF'
 import json, os, sys
 td = sys.argv[1]
 d = json.loads(open(os.path.join(td, "bisg.json")).read())
@@ -2082,7 +2141,7 @@ if PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_BISH" "$PIONC" test --jobs 4 --json "$B
   echo "FAIL: (h6h) warm teardown crash unexpectedly exited 0 (false green!)" >&2
   exit 1
 fi
-python3 - "$TMP_DIR" <<'PYEOF'
+python3 -S - "$TMP_DIR" <<'PYEOF'
 import json, os, sys
 td = sys.argv[1]
 jc = open(os.path.join(td, "bish_cold.json")).read()
@@ -2106,7 +2165,7 @@ wf > "$TBL_PKG/pion.toml" <<'EOF'
 name = "fn_table_64"
 version = "0.1.0"
 EOF
-python3 - "$TBL_PKG/src/lib.pion" <<'PYEOF'
+python3 -S - "$TBL_PKG/src/lib.pion" <<'PYEOF'
 import sys
 lines = ['pub fn twice(x : Int) -> Int { x * 2 }']
 for i in range(64):
@@ -2119,7 +2178,7 @@ mkdir -p "$CAS_TBL"
 PION_CACHE_DIR="$CAS_TBL" "$PIONC" test --release --jobs 4 --json "$TBL_PKG" > "$TMP_DIR/tbl64_all.json"
 PION_CACHE_DIR="$CAS_TBL" "$PIONC" test --release --jobs 4 --filter case_63 --json "$TBL_PKG" > "$TMP_DIR/tbl64_flt.json"
 PION_CACHE_DIR="$CAS_TBL" "$PIONC" test --release --jobs 4 --isolate --filter case_0 --json "$TBL_PKG" > "$TMP_DIR/tbl64_iso.json"
-python3 - "$TMP_DIR" "$CAS_TBL" <<'PYEOF'
+python3 -S - "$TMP_DIR" "$CAS_TBL" <<'PYEOF'
 import json, os, subprocess, sys
 td, cas = sys.argv[1:3]
 d_all = json.load(open(os.path.join(td, "tbl64_all.json")))
@@ -2156,7 +2215,7 @@ if PION_CACHE_DIR="$CAS_TBL" "$PIONC" test --release --jobs 4 --json "$TBL_PKG" 
   echo "FAIL: (h7) expected case_64_boom failure" >&2
   exit 1
 fi
-python3 - "$TMP_DIR/tbl64_fail.json" <<'PYEOF'
+python3 -S - "$TMP_DIR/tbl64_fail.json" <<'PYEOF'
 import json, sys
 d = json.load(open(sys.argv[1]))
 assert d["ok"] is False and d["total"] == 65 and d["passed"] == 64 and d["failed"] == 1, d
@@ -2164,9 +2223,18 @@ failed = [t["name"] for t in d["tests"] if not t["ok"]]
 assert failed == ["case_64_boom"], failed
 PYEOF
 echo "(h7) O(1) \$__pion_test_fns dispatch table (64 tests, -1, token, OOB, fail) -> OK"
+}
+(
+  TMP_DIR="$FIX_DIR/s3"
+  mkdir -p "$TMP_DIR"
+  e2e_pair p91_s3_a p91_s3_b
+)
 fi
 
 if shard_has 4; then
+p91_s4_a() {
+  TMP_DIR="$TMP_DIR/s4a"
+  mkdir -p "$TMP_DIR"
 # ---------------------------------------------------------------------------
 # (i) Multi-package -p / --exclude, same-workspace dir coalescing, parallel fmt
 # ---------------------------------------------------------------------------
@@ -2445,7 +2513,7 @@ if "$PIONC" test --json --exclude core "$TMP_DIR/bare_excl.pion" > "$TMP_DIR/par
   echo "FAIL: (i) --exclude on bare .pion should fail" >&2
   exit 1
 fi
-python3 - "$TMP_DIR" <<'PYEOF'
+python3 -S - "$TMP_DIR" <<'PYEOF'
 import json, os, sys
 td = sys.argv[1]
 d_mp = json.load(open(os.path.join(td, "par_multi_p.json")))
@@ -2508,7 +2576,9 @@ assert d_bad["ok"] is False and "typo_pkg" in d_bad["error"], d_bad
 d_bare = json.load(open(os.path.join(td, "par_bare_excl.json")))
 assert d_bare["ok"] is False and "--exclude needs a pion.toml workspace" in d_bare["error"], d_bare
 PYEOF
+}
 
+p91_s4_fmt() {
 # 4. Parallel pionc fmt --check & in-place fmt (--jobs 1 vs --jobs 4 deterministic parity + symlink preservation + --jobs 1 fail-fast)
 FMT_DIR="$TMP_DIR/par_fmt"
 mkdir -p "$FMT_DIR"
@@ -2543,7 +2613,7 @@ for k in 1 2 3 4; do
 done
 for jobs in 1 4; do
   "$PIONC" fmt --check --json --jobs "$jobs" "$EOL_DIR" > "$TMP_DIR/eol.json"
-  python3 -c 'import json, sys; assert json.load(sys.stdin)["ok"] is True' < "$TMP_DIR/eol.json"
+  python3 -S -c 'import json, sys; assert json.load(sys.stdin)["ok"] is True' < "$TMP_DIR/eol.json"
 done
 "$PIONC" fmt "$EOL_DIR"
 for k in 1 2 3 4; do
@@ -2565,7 +2635,7 @@ for ending in crlf lf; do
   "$PIONC" fmt --check "$file"
 done
 
-python3 - "$TMP_DIR" "$FMT_DIR" "$PIONC" <<'PYEOF'
+python3 -S - "$TMP_DIR" "$FMT_DIR" "$PIONC" <<'PYEOF'
 import json, os, subprocess, sys
 td, fd, pionc = sys.argv[1:4]
 d_dirty = json.load(open(os.path.join(td, "fmt_j4.json")))
@@ -2777,13 +2847,15 @@ assert "typo_pkg_p91" in p_bl.stderr, p_bl.stderr
 assert not os.path.exists(ord_log), f"unknown --exclude with bad_load still executed tests: {open(ord_log).read()!r}"
 PYEOF
 echo "(i) Multi-package -p/--exclude, coalescing (broken sibling/order/dedup/xlock/stdout/mid-broken) & parallel fmt (symlink-safe/fail-fast) -> OK"
+}
 
+p91_s4_j() {
 # (j) Unified build+run work-stealing pool (zero Phase 1/2 barrier):
 #     Verify with a deterministic POSIX FIFO (zero sleep) that `fast_multi`'s
 #     SECOND batch `u1` (not just `u0`) executes and unlocks `slow_link`'s link
 #     BEFORE `slow_link` finishes building under `--jobs 4`; also verify
 #     partial-cache + link-failure parity between `--jobs 1` and `--jobs 4`.
-python3 - "$PIONC" "$TMP_DIR" <<'PYEOF'
+python3 -S - "$PIONC" "$TMP_DIR" <<'PYEOF'
 import json, os, select, shutil, stat, subprocess, sys, time
 
 pionc, tmp_dir = sys.argv[1], sys.argv[2]
@@ -2855,7 +2927,7 @@ open(gate_cc, "w").write(
     'if [ "${1:-}" = "--version" ]; then exec "$REAL_CC" --version; fi\n'
     'case "$*" in\n'
     '  *slow_link_gate*)\n'
-    '    python3 - "$P91_U1_FIFO" <<\'PY\'\n'
+    '    python3 -S - "$P91_U1_FIFO" <<\'PY\'\n'
     'import errno, os, select, sys, time\n'
     'fifo = sys.argv[1]\n'
     'fd = os.open(fifo, os.O_RDWR | os.O_NONBLOCK)\n'
@@ -2936,9 +3008,11 @@ assert p_j4_txt.returncode == 1, p_j4_txt.stdout + p_j4_txt.stderr
 assert "19 passed; 0 failed" in p_j4_txt.stdout, p_j4_txt.stdout
 PYEOF
 echo "(j) unified build+run pool FIFO u1-before-sibling-link overlap + partial-cache link-fail parity -> OK"
+}
 
+p91_s4_k() {
 # (k) Parallel failure output attribution in text and --json modes (#100)
-python3 - "$PIONC" "$TMP_DIR" <<'PYEOF'
+python3 -S - "$PIONC" "$TMP_DIR" <<'PYEOF'
 import json, os, subprocess, sys
 
 pionc, tmp_dir = sys.argv[1], sys.argv[2]
@@ -3120,18 +3194,27 @@ assert bs["ok"] is False and bs["passed"] == 0 and bs["failed"] == 1, bs
 assert bs["tests"] == [{"name": "silent_exit", "ok": False}], bs
 PYEOF
 echo "(k) parallel failure output attribution + >9 KiB batch mode 3 + UTF-8/tab/bare-silent edges -> OK"
-fi
+}
 
-if shard_has 0; then
-  python3 "$(dirname -- "$0")/timings.py" "$PIONC"
-fi
+p91_s4_pair_a() {
+  TMP_DIR="$TMP_DIR/s4a"
+  mkdir -p "$TMP_DIR"
+  p91_s4_a
+  p91_s4_k
+}
 
-if shard_has 1; then
-  python3 "$(dirname -- "$0")/events.py" "$PIONC"
-fi
+p91_s4_pair_b() {
+  TMP_DIR="$TMP_DIR/s4b"
+  mkdir -p "$TMP_DIR"
+  p91_s4_fmt
+  p91_s4_j
+}
 
-if shard_has 2; then
-  python3 "$(dirname -- "$0")/pipeline.py" "$PIONC"
+(
+  TMP_DIR="$FIX_DIR/s4"
+  mkdir -p "$TMP_DIR"
+  e2e_pair p91_s4_pair_a p91_s4_pair_b
+)
 fi
 
 echo "PASS: p91_test_runner_cli"

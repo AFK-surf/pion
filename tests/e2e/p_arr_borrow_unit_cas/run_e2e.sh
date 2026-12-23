@@ -5,9 +5,9 @@ set -eu
 PIONC="${1:?usage: run_e2e.sh <pionc>}"
 ROOT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)"
 TMP_DIR="$(mktemp -d)"
-CAS_DIR="$TMP_DIR/cas"
-mkdir -p "$CAS_DIR"
-trap 'rm -rf "$TMP_DIR"' EXIT
+FIX_DIR="$TMP_DIR"
+CR="$(printf '\r')"
+trap 'rm -rf "$FIX_DIR"' EXIT
 
 # Shared dual-mode helper for PION_J2_DISABLE=pir_borrow (same CAS: default -> pir_borrow -> default):
 # uses PION_KEEP_NATIVE_SSA=1 on real builds (never bypassing unit pipeline via --emit-ssa), verifies
@@ -38,8 +38,9 @@ verify_pir_borrow_dual_mode() {
   comm -13 "$_d/ssa1.list" "$_d/ssa_after_off.list" > "$_d/ssa2.list"
   [ -s "$_d/ssa2.list" ] || { echo "FAIL: dual[$_lbl] pir_borrow wrote no new ssa/*.ssa unit" >&2; exit 1; }
 
-  _nat_rc="$(python3 - "$_d/ssa1.list" "$_d/ssa2.list" "$_neg_fn" <<'PY'
+  _nat_rc="$(python3 -S - "$_d/ssa1.list" "$_d/ssa2.list" "$_neg_fn" <<'PY'
 import re, sys
+if hasattr(sys.stdout, "reconfigure"): sys.stdout.reconfigure(newline="\n")
 def totals(lp):
     inc = dec = 0
     for p in open(lp, encoding="utf-8").read().splitlines():
@@ -74,6 +75,7 @@ if neg != "-":
 print(f"{d_i}/{d_d}->{o_i}/{o_d}{neg_s}")
 PY
 )"
+  _nat_rc="${_nat_rc%"$CR"}"
 
   PION_CACHE_DIR="$_c" PION_CAS_TRACE=1 "$PIONC" build --release -o "$_d/def2/app.bin" "$@" 2>"$_d/def2.trace"
   _o3="$("$_d/def2/app.bin")"
@@ -88,8 +90,9 @@ PY
     [ "$(node "$ROOT_DIR/runtime/pion_wasm_rt.mjs" "$_d/w1.wasm")" = "$_exp" ] || { echo "FAIL: dual[$_lbl] wasm def1" >&2; exit 1; }
     PION_CACHE_DIR="$_c" PION_J2_DISABLE=pir_borrow "$PIONC" build --release --target wasm32 --emit-ssa "$_d/w2.ssa" -o "$_d/w2.wasm" "$@"
     [ "$(node "$ROOT_DIR/runtime/pion_wasm_rt.mjs" "$_d/w2.wasm")" = "$_exp" ] || { echo "FAIL: dual[$_lbl] wasm pir_borrow" >&2; exit 1; }
-    _wasm_rc="$(python3 - "$_d/w1.ssa" "$_d/w2.ssa" <<'PY'
+    _wasm_rc="$(python3 -S - "$_d/w1.ssa" "$_d/w2.ssa" <<'PY'
 import sys
+if hasattr(sys.stdout, "reconfigure"): sys.stdout.reconfigure(newline="\n")
 def cnt(p):
     s = open(p, encoding="utf-8", errors="ignore").read()
     return s.count("$pion_rc_inc("), s.count("$pion_rc_dec(")
@@ -99,6 +102,7 @@ assert b_i > a_i and b_d > a_d, f"wasm RC did not increase: {a_i}/{a_d} vs {b_i}
 print(f"{a_i}/{a_d}->{b_i}/{b_d}")
 PY
 )"
+    _wasm_rc="${_wasm_rc%"$CR"}"
     ! cmp -s "$_d/w1.wasm" "$_d/w2.wasm" || { echo "FAIL: dual[$_lbl] wasm pir_borrow identical to default" >&2; exit 1; }
     PION_CACHE_DIR="$_c" "$PIONC" build --release --target wasm32 --emit-ssa "$_d/w3.ssa" -o "$_d/w3.wasm" "$@"
     cmp -s "$_d/w1.ssa" "$_d/w3.ssa" || { echo "FAIL: dual[$_lbl] wasm switch-back SSA differs" >&2; exit 1; }
@@ -107,6 +111,37 @@ PY
   fi
   echo "pir_borrow dual[$_lbl] (bin=$_k1->$_k2->$_k3, nat_rc=$_nat_rc, $_wasm_s, linked image matches) -> PASS"
 }
+
+count_glob() {
+  find "$1" -maxdepth 1 -name "$2" 2>/dev/null | wc -l | tr -d ' '
+}
+
+# ASan (+ UBSan if supported) runtime & wrapper built once before e2e_pair.
+CC_BIN="${CC:-cc}"
+UNAME_S="$(uname -s)"
+if [ "$UNAME_S" = "Darwin" ]; then
+  ASAN_OPTS="detect_leaks=0:halt_on_error=1"
+else
+  ASAN_OPTS="detect_leaks=1:halt_on_error=1:${PION_ASAN_FAST_OPTS:-}"
+fi
+_asan_pre="${PION_ASAN_RT_LIB:-${PION_RT_ASAN_LIB:-}}"
+if [ -n "$_asan_pre" ] && [ -s "$_asan_pre" ] &&
+  { [ ! -f "$_asan_pre.cc" ] || [ "$(cat "$_asan_pre.cc")" = "$CC_BIN" ]; }; then
+  cp "$_asan_pre" "$FIX_DIR/libpionrt_asan.a"
+elif ! CC="$CC_BIN" sh "$ROOT_DIR/scripts/san-rt.sh" address "$FIX_DIR/libpionrt_asan.a"; then
+  echo "FAIL: cc -fsanitize=address unavailable; ASan verification required" >&2
+  exit 1
+fi
+cat > "$FIX_DIR/cc_asan.sh" <<EOF
+#!/bin/sh
+exec "$CC_BIN" -fsanitize=address "\$@"
+EOF
+chmod +x "$FIX_DIR/cc_asan.sh"
+
+p_arr_group_a() {
+  TMP_DIR="$TMP_DIR/ga"
+  CAS_DIR="$TMP_DIR/cas"
+  mkdir -p "$CAS_DIR"
 
 # Part 1: Single-file runtime E2E covering hot-loop array borrow across
 # write_var_uint_sb / StringBuilder::write_builder / take_bytes and all
@@ -694,18 +729,8 @@ if command -v node >/dev/null 2>&1; then
   [ "$WASM_OUT" = "$EXPECTED" ] || { echo "FAIL: wasm32 mismatch (expected '$EXPECTED')" >&2; exit 1; }
 fi
 
-# ASan (+ UBSan if supported) on Part 1 and Part 2
-CC_BIN="${CC:-cc}"
-UNAME_S="$(uname -s)"
-if [ "$UNAME_S" = "Darwin" ]; then
-  ASAN_OPTS="detect_leaks=0:halt_on_error=1"
-else
-  ASAN_OPTS="detect_leaks=1:halt_on_error=1:${PION_ASAN_FAST_OPTS:-}"
-fi
-
-if CC="$CC_BIN" sh "$ROOT_DIR/scripts/san-rt.sh" address "$TMP_DIR/libpionrt_asan.a"; then
   PION_CACHE_DIR="$CAS_DIR/asan1" "$PIONC" build --release --emit-obj "$TMP_DIR/arr_borrow_e2e.o" "$TMP_DIR/arr_borrow_e2e.pion"
-  "$CC_BIN" -fsanitize=address "$TMP_DIR/arr_borrow_e2e.o" "$TMP_DIR/libpionrt_asan.a" -lm -lpthread -o "$TMP_DIR/arr_borrow_asan"
+  "$CC_BIN" -fsanitize=address "$TMP_DIR/arr_borrow_e2e.o" "$FIX_DIR/libpionrt_asan.a" -lm -lpthread -o "$TMP_DIR/arr_borrow_asan"
   ASAN_OUT="$(ASAN_OPTIONS="$ASAN_OPTS" "$TMP_DIR/arr_borrow_asan")"
   echo "p_arr_borrow_unit_cas ASan ($UNAME_S) -> $ASAN_OUT"
   [ "$ASAN_OUT" = "$EXPECTED" ] || { echo "FAIL: ASan mismatch or leak (expected '$EXPECTED')" >&2; exit 1; }
@@ -782,17 +807,7 @@ pub fn helper_arr(xs : Array[Entry], sb : StringBuilder, v0 : Int) -> Unit {
 }
 EOF
 
-  count_glob() {
-    find "$1" -maxdepth 1 -name "$2" 2>/dev/null | wc -l | tr -d ' '
-  }
-
-  cat > "$TMP_DIR/cc_asan.sh" <<EOF
-#!/bin/sh
-exec "$CC_BIN" -fsanitize=address "\$@"
-EOF
-  chmod +x "$TMP_DIR/cc_asan.sh"
-
-  CC="$TMP_DIR/cc_asan.sh" PION_RT_LIB="$TMP_DIR/libpionrt_asan.a" PION_CACHE_DIR="$INC_CAS" \
+  CC="$FIX_DIR/cc_asan.sh" PION_RT_LIB="$FIX_DIR/libpionrt_asan.a" PION_CACHE_DIR="$INC_CAS" \
     "$PIONC" build --release -o "$TMP_DIR/inc_p1" "$PKG_DIR/src/a.pion" "$PKG_DIR/src/b.pion"
   P1_OUT="$(ASAN_OPTIONS="$ASAN_OPTS" "$TMP_DIR/inc_p1")"
   P1_SIGS="$(count_glob "$INC_CAS/usig" "*.sig")"
@@ -825,7 +840,7 @@ pub fn helper_arr(xs : Array[Entry], sb : StringBuilder, v0 : Int) -> Unit {
 }
 EOF
 
-  CC="$TMP_DIR/cc_asan.sh" PION_RT_LIB="$TMP_DIR/libpionrt_asan.a" PION_CACHE_DIR="$INC_CAS" \
+  CC="$FIX_DIR/cc_asan.sh" PION_RT_LIB="$FIX_DIR/libpionrt_asan.a" PION_CACHE_DIR="$INC_CAS" \
     "$PIONC" build --release -o "$TMP_DIR/inc_p1b" "$PKG_DIR/src/a.pion" "$PKG_DIR/src/b.pion"
   P1B_OUT="$(ASAN_OPTIONS="$ASAN_OPTS" "$TMP_DIR/inc_p1b")"
   P1B_OBJS="$(count_glob "$INC_CAS/obj" "*.o")"
@@ -852,7 +867,7 @@ pub fn helper_arr(xs : Array[Entry], sb : StringBuilder, v0 : Int) -> Unit {
 }
 EOF
 
-  CC="$TMP_DIR/cc_asan.sh" PION_RT_LIB="$TMP_DIR/libpionrt_asan.a" PION_CACHE_DIR="$INC_CAS" \
+  CC="$FIX_DIR/cc_asan.sh" PION_RT_LIB="$FIX_DIR/libpionrt_asan.a" PION_CACHE_DIR="$INC_CAS" \
     "$PIONC" build --release -o "$TMP_DIR/inc_p2" "$PKG_DIR/src/a.pion" "$PKG_DIR/src/b.pion"
   P2_OUT="$(ASAN_OPTIONS="$ASAN_OPTS" "$TMP_DIR/inc_p2")"
   P2_OBJS="$(count_glob "$INC_CAS/obj" "*.o")"
@@ -883,7 +898,7 @@ pub fn helper_arr(xs : Array[Entry], sb : StringBuilder, v0 : Int) -> Unit {
 }
 EOF
 
-  CC="$TMP_DIR/cc_asan.sh" PION_RT_LIB="$TMP_DIR/libpionrt_asan.a" PION_CACHE_DIR="$INC_CAS" \
+  CC="$FIX_DIR/cc_asan.sh" PION_RT_LIB="$FIX_DIR/libpionrt_asan.a" PION_CACHE_DIR="$INC_CAS" \
     "$PIONC" build --release -o "$TMP_DIR/inc_p3" "$PKG_DIR/src/a.pion" "$PKG_DIR/src/b.pion"
   P3_OUT="$(ASAN_OPTIONS="$ASAN_OPTS" "$TMP_DIR/inc_p3")"
   P3_OBJS="$(count_glob "$INC_CAS/obj" "*.o")"
@@ -897,6 +912,12 @@ EOF
   WANT_P3_OBJS=$((P2_OBJS + 2))
   [ "$P3_MANS" = "7" ] || { echo "FAIL: phase3 expected units=7 (a+b re-emitted), got $P3_MANS" >&2; exit 1; }
   [ "$P3_OBJS" = "$WANT_P3_OBJS" ] || { echo "FAIL: phase3 expected obj=$WANT_P3_OBJS (both b.o and RC-restored a.o new), got $P3_OBJS" >&2; exit 1; }
+}
+
+p_arr_group_b() {
+  TMP_DIR="$TMP_DIR/gb"
+  CAS_DIR="$TMP_DIR/cas"
+  mkdir -p "$CAS_DIR"
 
   # Phase 4 (Step 3 W2A fsum2 round-trip + incremental == cold byte-for-byte parity
   # for cross-file 24 B stack aggregates & 24 B stack closures under ASan):
@@ -942,7 +963,7 @@ pub fn run_twice(f : (Int) -> Int, n : Int) -> Int {
   f(n) + f(n + 1)
 }
 EOF
-  CC="$TMP_DIR/cc_asan.sh" PION_RT_LIB="$TMP_DIR/libpionrt_asan.a" PION_CACHE_DIR="$FSUM_INC_CAS" \
+  CC="$FIX_DIR/cc_asan.sh" PION_RT_LIB="$FIX_DIR/libpionrt_asan.a" PION_CACHE_DIR="$FSUM_INC_CAS" \
     "$PIONC" build --release -o "$TMP_DIR/fsum_p1" "$FSUM_PKG/src/a.pion" "$FSUM_PKG/src/b.pion"
   F1_OUT="$(ASAN_OPTIONS="$ASAN_OPTS" "$TMP_DIR/fsum_p1")"
   [ "$F1_OUT" = "fsum2=174" ] || { echo "FAIL: phase4 p1 mismatch ($F1_OUT)" >&2; exit 1; }
@@ -950,14 +971,14 @@ EOF
   # Edit a.pion body ONLY (sigs_hash unchanged -> fsum2 HIT on rebuild):
   sed 's/x: 3/x: 5/' "$FSUM_PKG/src/a.pion" > "$FSUM_PKG/src/a.pion.tmp"
   mv "$FSUM_PKG/src/a.pion.tmp" "$FSUM_PKG/src/a.pion"
-  PION_CAS_TRACE=1 CC="$TMP_DIR/cc_asan.sh" PION_RT_LIB="$TMP_DIR/libpionrt_asan.a" PION_CACHE_DIR="$FSUM_INC_CAS" \
+  PION_CAS_TRACE=1 CC="$FIX_DIR/cc_asan.sh" PION_RT_LIB="$FIX_DIR/libpionrt_asan.a" PION_CACHE_DIR="$FSUM_INC_CAS" \
     "$PIONC" build --release -o "$TMP_DIR/fsum_inc" "$FSUM_PKG/src/a.pion" "$FSUM_PKG/src/b.pion" > "$TMP_DIR/fsum_trace.log" 2>&1
   grep -q 'fsum.*HIT' "$TMP_DIR/fsum_trace.log" || { echo "FAIL: phase4 expected fsum HIT"; cat "$TMP_DIR/fsum_trace.log"; exit 1; }
   F2_INC="$(ASAN_OPTIONS="$ASAN_OPTS" "$TMP_DIR/fsum_inc")"
   [ "$F2_INC" = "fsum2=176" ] || { echo "FAIL: phase4 inc mismatch ($F2_INC)" >&2; exit 1; }
 
   # Fresh cold build of exact same edited source MUST produce byte-identical binary/objects!
-  CC="$TMP_DIR/cc_asan.sh" PION_RT_LIB="$TMP_DIR/libpionrt_asan.a" PION_CACHE_DIR="$FSUM_COLD_CAS" \
+  CC="$FIX_DIR/cc_asan.sh" PION_RT_LIB="$FIX_DIR/libpionrt_asan.a" PION_CACHE_DIR="$FSUM_COLD_CAS" \
     "$PIONC" build --release -o "$TMP_DIR/fsum_cold" "$FSUM_PKG/src/a.pion" "$FSUM_PKG/src/b.pion"
   F2_COLD="$(ASAN_OPTIONS="$ASAN_OPTS" "$TMP_DIR/fsum_cold")"
   [ "$F2_COLD" = "fsum2=176" ] || { echo "FAIL: phase4 cold mismatch ($F2_COLD)" >&2; exit 1; }
@@ -1093,7 +1114,7 @@ pub fn sib_step(xs : Array[Int], a : Alphas) -> Int {
   xs[0]
 }
 EOF
-  CC="$TMP_DIR/cc_asan.sh" PION_RT_LIB="$TMP_DIR/libpionrt_asan.a" PION_CACHE_DIR="$W3A_CAS" \
+  CC="$FIX_DIR/cc_asan.sh" PION_RT_LIB="$FIX_DIR/libpionrt_asan.a" PION_CACHE_DIR="$W3A_CAS" \
     "$PIONC" build --release -o "$TMP_DIR/w3a_p1" "$W3A_PKG/src/a.pion" "$W3A_PKG/src/b.pion"
   W3A_1="$(ASAN_OPTIONS="$ASAN_OPTS" "$TMP_DIR/w3a_p1")"
   [ "$W3A_1" = "w3a=243" ] || { echo "FAIL: w3a phase5 p1 mismatch ($W3A_1)" >&2; exit 1; }
@@ -1106,7 +1127,7 @@ pub fn sib_step(xs : Array[Int], a : Alphas) -> Int {
   xs[0]
 }
 EOF
-  CC="$TMP_DIR/cc_asan.sh" PION_RT_LIB="$TMP_DIR/libpionrt_asan.a" PION_CACHE_DIR="$W3A_CAS" \
+  CC="$FIX_DIR/cc_asan.sh" PION_RT_LIB="$FIX_DIR/libpionrt_asan.a" PION_CACHE_DIR="$W3A_CAS" \
     "$PIONC" build --release -o "$TMP_DIR/w3a_p2" "$W3A_PKG/src/a.pion" "$W3A_PKG/src/b.pion"
   W3A_2="$(ASAN_OPTIONS="$ASAN_OPTS" "$TMP_DIR/w3a_p2")"
   [ "$W3A_2" = "w3a=250" ] || { echo "FAIL: w3a phase5 p2 (flipped sib_step -> a.data=) mismatch ($W3A_2)" >&2; exit 1; }
@@ -1181,7 +1202,7 @@ pub fn main(w : World) -> Int {
   0
 }
 EOF
-  CC="$TMP_DIR/cc_asan.sh" PION_RT_LIB="$TMP_DIR/libpionrt_asan.a" PION_CACHE_DIR="$W3B_CAS" \
+  CC="$FIX_DIR/cc_asan.sh" PION_RT_LIB="$FIX_DIR/libpionrt_asan.a" PION_CACHE_DIR="$W3B_CAS" \
     "$PIONC" build --release -o "$TMP_DIR/w3b_p1" "$W3B_WS/app"
   W3B_1="$(ASAN_OPTIONS="$ASAN_OPTS" "$TMP_DIR/w3b_p1")"
   [ "$W3B_1" = "w3b=76:0:0" ] || { echo "FAIL: w3b phase6 p1 mismatch ($W3B_1)" >&2; exit 1; }
@@ -1216,7 +1237,7 @@ pub fn use_cb(sk : Sink, x : Int, f : (Int) -> Int) -> Int {
   f(x)
 }
 EOF
-  CC="$TMP_DIR/cc_asan.sh" PION_RT_LIB="$TMP_DIR/libpionrt_asan.a" PION_CACHE_DIR="$W3B_CAS" \
+  CC="$FIX_DIR/cc_asan.sh" PION_RT_LIB="$FIX_DIR/libpionrt_asan.a" PION_CACHE_DIR="$W3B_CAS" \
     "$PIONC" build --release -o "$TMP_DIR/w3b_p2" "$W3B_WS/app"
   W3B_2="$(ASAN_OPTIONS="$ASAN_OPTS" "$TMP_DIR/w3b_p2")"
   [ "$W3B_2" = "w3b=39:7:14" ] || { echo "FAIL: w3b phase6 p2 (flipped xpkg #feff -> ASan/LSan) mismatch ($W3B_2)" >&2; exit 1; }
@@ -1292,7 +1313,7 @@ pub fn main(w : World) -> Int {
   0
 }
 EOF
-  CC="$TMP_DIR/cc_asan.sh" PION_RT_LIB="$TMP_DIR/libpionrt_asan.a" PION_CACHE_DIR="$INTO_CAS/xpkg" \
+  CC="$FIX_DIR/cc_asan.sh" PION_RT_LIB="$FIX_DIR/libpionrt_asan.a" PION_CACHE_DIR="$INTO_CAS/xpkg" \
     "$PIONC" build --release -o "$TMP_DIR/w3b_into_xpkg" "$INTO_WS/app"
   INTO_XPKG="$(ASAN_OPTIONS="$ASAN_OPTS" "$TMP_DIR/w3b_into_xpkg")"
   [ "$INTO_XPKG" = "hello_12:25:3|world_13:26:4|orig_12:26" ] || {
@@ -1311,7 +1332,7 @@ pub fn main(w : World) -> Int {
   0
 }
 EOF
-  CC="$TMP_DIR/cc_asan.sh" PION_RT_LIB="$TMP_DIR/libpionrt_asan.a" PION_CACHE_DIR="$INTO_CAS/unit" \
+  CC="$FIX_DIR/cc_asan.sh" PION_RT_LIB="$FIX_DIR/libpionrt_asan.a" PION_CACHE_DIR="$INTO_CAS/unit" \
     "$PIONC" build --release -o "$TMP_DIR/w3b_into_unit" "$INTO_WS/unit/a.pion" "$INTO_WS/unit/b.pion"
   INTO_UNIT="$(ASAN_OPTIONS="$ASAN_OPTS" "$TMP_DIR/w3b_into_unit")"
   [ "$INTO_UNIT" = "hello_12:25:3" ] || {
@@ -1387,7 +1408,7 @@ EOF
   XF_DEV="$("$TMP_DIR/xf_dev")"
   PION_CACHE_DIR="$TMP_DIR/xf_cas/rel" "$PIONC" build --release -o "$TMP_DIR/xf_rel" "$XF_DIR/a.pion" "$XF_DIR/b.pion"
   XF_REL="$("$TMP_DIR/xf_rel")"
-  CC="$TMP_DIR/cc_asan.sh" PION_RT_LIB="$TMP_DIR/libpionrt_asan.a" PION_CACHE_DIR="$TMP_DIR/xf_cas/asan" \
+  CC="$FIX_DIR/cc_asan.sh" PION_RT_LIB="$FIX_DIR/libpionrt_asan.a" PION_CACHE_DIR="$TMP_DIR/xf_cas/asan" \
     "$PIONC" build --release -o "$TMP_DIR/xf_asan" "$XF_DIR/a.pion" "$XF_DIR/b.pion"
   XF_ASAN="$(ASAN_OPTIONS="$ASAN_OPTS" "$TMP_DIR/xf_asan")"
   for XF_OUT in "$XF_DEV" "$XF_REL" "$XF_ASAN"; do
@@ -1403,9 +1424,8 @@ EOF
     done
   fi
   echo "inc_cas_reg phase8 (unit-mode withdrawn recursion assumption vs #feff, dev/rel/Wasm32/ASan+LSan) -> $XF_ASAN (PASS)"
-else
-  echo "FAIL: cc -fsanitize=address unavailable; ASan verification required" >&2
-  exit 1
-fi
+}
+
+e2e_pair p_arr_group_a p_arr_group_b
 
 echo "p_arr_borrow_unit_cas: ALL PASSED"

@@ -46,20 +46,52 @@
 # The packages and C hosts of 4 and 6 live in fixtures.sh, shared with
 # run_windows.sh (the same hosts on Windows x64 threads, in scripts/test-windows.sh).
 set -eu
+. "$(dirname -- "$0")/../lib.sh"
 
 PIONC="${1:?usage: run_e2e.sh <pionc>}"
 SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 ROOT_DIR="$(CDPATH= cd -- "$SCRIPT_DIR/../../.." && pwd)"
 TMP_DIR="$(mktemp -d)"
-trap 'rm -rf "$TMP_DIR"' EXIT
+FIX_DIR="$TMP_DIR"
+CR="$(printf '\r')"
+trap 'rm -rf "$FIX_DIR"' EXIT
 . "$SCRIPT_DIR/fixtures.sh"
-CAS_DIR="$TMP_DIR/cas"
-mkdir -p "$CAS_DIR"
 CC_BIN="${CC:-cc}"
 RT_NATIVE="${PION_RT_LIB:-$ROOT_DIR/runtime/pion_rt.c}"
 SRC="$SCRIPT_DIR/mut_global_mt_owned.pion"
 EXPECTED="mut_global_mt_owned tot=23695341 seen=40014 total=20 names=40 hold=shared-7 log=done"
 
+# Sanitizer runtimes: reuse the gate's prebuilt archives (built by the same
+# compiler), else build them once here before e2e_pair; only an unsupported
+# sanitizer may skip.
+san_lib() {
+  PRE="$2"
+  if [ -n "$PRE" ] && [ -s "$PRE" ] &&
+    { [ ! -f "$PRE.cc" ] || [ "$(cat "$PRE.cc")" = "$CC_BIN" ]; }; then
+    cp "$PRE" "$FIX_DIR/libpionrt_$1.a"
+    return 0
+  fi
+  SAN_RC=0
+  CC="$CC_BIN" sh "$ROOT_DIR/scripts/san-rt.sh" "$1" "$FIX_DIR/libpionrt_$1.a" || SAN_RC=$?
+  if [ "$SAN_RC" -eq 77 ]; then
+    if [ "${PION_REQUIRE_SANITIZERS:-0}" = "1" ]; then
+      echo "FAIL: -fsanitize=$1 required (PION_REQUIRE_SANITIZERS=1) but unavailable" >&2
+      exit 1
+    fi
+    echo "  NOTE: -fsanitize=$1 unavailable on this toolchain; skipped"
+    return 1
+  fi
+  [ "$SAN_RC" -eq 0 ] || { echo "FAIL: san-rt.sh $1 failed (exit $SAN_RC)" >&2; exit 1; }
+}
+HAVE_ASAN=0
+HAVE_TSAN=0
+if san_lib address "${PION_RT_ASAN_LIB:-${PION_ASAN_RT_LIB:-}}"; then HAVE_ASAN=1; fi
+if san_lib thread "${PION_RT_TSAN_LIB:-${PION_TSAN_RT_LIB:-}}"; then HAVE_TSAN=1; fi
+# LeakSanitizer only exists on Linux (Apple Clang ASan rejects detect_leaks=1).
+LSAN=0
+if [ "$(uname -s)" = Linux ]; then LSAN=1; fi
+
+mgo_sec1() {
 echo "=== [1/6] mutable globals stay owned by the main thread after spawn ==="
 PION_CACHE_DIR="$CAS_DIR" "$PIONC" build -o "$TMP_DIR/dev" "$SRC"
 PION_CACHE_DIR="$CAS_DIR" "$PIONC" build --release --emit-ssa "$TMP_DIR/rel.ssa" -o "$TMP_DIR/rel" "$SRC"
@@ -107,55 +139,31 @@ fi
 echo "  release SSA: 6 mutable globals via \$__pion_mg_imm, 3 roots immortalized; Wasm32 without helper"
 
 env -u PION_RT_LIB PION_CACHE_DIR="$CAS_DIR" "$PIONC" run --profile=rc --profile-out "$TMP_DIR/rc.json" "$SRC" >/dev/null
-RC_LINE="$(python3 -c '
+RC_LINE="$(python3 -S -c '
 import json, sys
+if hasattr(sys.stdout, "reconfigure"): sys.stdout.reconfigure(newline="\n")
 rc = json.load(open(sys.argv[1]))["rc"]
 print("%d %d %d" % (rc["atomic_inc"], rc["atomic_dec"], rc["destroy"]))' "$TMP_DIR/rc.json")"
+RC_LINE="${RC_LINE%"$CR"}"
 [ "$RC_LINE" = "16 32 59959" ] || {
   echo "FAIL: --profile=rc atomic_inc/atomic_dec/destroy '$RC_LINE' (expected '16 32 59959')" >&2
   exit 1
 }
 echo "  --profile=rc: atomic_inc=16 atomic_dec=32 destroy=59959"
 
-# Sanitizer runtimes: reuse the gate's prebuilt archives (built by the same
-# compiler), else build them here; only an unsupported sanitizer may skip.
-san_lib() {
-  PRE="$2"
-  if [ -n "$PRE" ] && [ -s "$PRE" ] &&
-    { [ ! -f "$PRE.cc" ] || [ "$(cat "$PRE.cc")" = "$CC_BIN" ]; }; then
-    cp "$PRE" "$TMP_DIR/libpionrt_$1.a"
-    return 0
-  fi
-  SAN_RC=0
-  CC="$CC_BIN" sh "$ROOT_DIR/scripts/san-rt.sh" "$1" "$TMP_DIR/libpionrt_$1.a" || SAN_RC=$?
-  if [ "$SAN_RC" -eq 77 ]; then
-    if [ "${PION_REQUIRE_SANITIZERS:-0}" = "1" ]; then
-      echo "FAIL: -fsanitize=$1 required (PION_REQUIRE_SANITIZERS=1) but unavailable" >&2
-      exit 1
-    fi
-    echo "  NOTE: -fsanitize=$1 unavailable on this toolchain; skipped"
-    return 1
-  fi
-  [ "$SAN_RC" -eq 0 ] || { echo "FAIL: san-rt.sh $1 failed (exit $SAN_RC)" >&2; exit 1; }
-}
-HAVE_ASAN=0
-HAVE_TSAN=0
-if san_lib address "${PION_RT_ASAN_LIB:-${PION_ASAN_RT_LIB:-}}"; then HAVE_ASAN=1; fi
-if san_lib thread "${PION_RT_TSAN_LIB:-${PION_TSAN_RT_LIB:-}}"; then HAVE_TSAN=1; fi
-# LeakSanitizer only exists on Linux (Apple Clang ASan rejects detect_leaks=1).
-LSAN=0
-if [ "$(uname -s)" = Linux ]; then LSAN=1; fi
 for KIND in address thread; do
   if [ "$KIND" = address ] && [ "$HAVE_ASAN" = 0 ]; then continue; fi
   if [ "$KIND" = thread ] && [ "$HAVE_TSAN" = 0 ]; then continue; fi
-  "$CC_BIN" "-fsanitize=$KIND" "$TMP_DIR/rel.o" "$TMP_DIR/libpionrt_$KIND.a" -lm -lpthread \
+  "$CC_BIN" "-fsanitize=$KIND" "$TMP_DIR/rel.o" "$FIX_DIR/libpionrt_$KIND.a" -lm -lpthread \
     -o "$TMP_DIR/rel_$KIND" || { echo "FAIL: $KIND link failed" >&2; exit 1; }
   SAN_OUT="$(ASAN_OPTIONS=halt_on_error=1:detect_leaks=$LSAN TSAN_OPTIONS=halt_on_error=1 "$TMP_DIR/rel_$KIND")" ||
     { echo "FAIL: -fsanitize=$KIND run failed" >&2; exit 1; }
   [ "$SAN_OUT" = "$EXPECTED" ] || { echo "FAIL: -fsanitize=$KIND output '$SAN_OUT'" >&2; exit 1; }
   echo "  -fsanitize=$KIND: OK"
 done
+}
 
+mgo_sec2() {
 echo "=== [2/6] package initialized after host pion_enter_mt(): mutable globals immortalized ==="
 cat > "$TMP_DIR/late.pion" <<'PION'
 pub struct Payload {
@@ -186,7 +194,7 @@ pub extern "C" fn ffi_late_read(iters : Int) -> Int = "pion_mgo_late_read" {
   sum
 }
 PION
-PION_CACHE_DIR="$CAS_DIR/late" "$PIONC" build --release --no-main --emit-obj "$TMP_DIR/late.o" \
+PION_CACHE_DIR="$CAS_DIR" "$PIONC" build --release --no-main --emit-obj "$TMP_DIR/late.o" \
   --emit-ssa "$TMP_DIR/late.ssa" "$TMP_DIR/late.pion"
 [ "$(grep -c 'call \$__pion_mg_imm(l ' "$TMP_DIR/late.ssa")" = 2 ] ||
   { echo "FAIL: ITEMS and INDEX must be published via \$__pion_mg_imm" >&2; exit 1; }
@@ -232,12 +240,15 @@ LATE_OUT="$("$TMP_DIR/late_host")"
 echo "  native: $LATE_OUT"
 if [ "$HAVE_TSAN" = 1 ]; then
   "$CC_BIN" -O1 -g -fsanitize=thread -I"$ROOT_DIR/runtime" "$TMP_DIR/late_host.c" "$TMP_DIR/late.o" \
-    "$TMP_DIR/libpionrt_thread.a" -lm -lpthread -o "$TMP_DIR/late_tsan"
+    "$FIX_DIR/libpionrt_thread.a" -lm -lpthread -o "$TMP_DIR/late_tsan"
   TSAN_OUT="$(TSAN_OPTIONS=halt_on_error=1 "$TMP_DIR/late_tsan")" ||
     { echo "FAIL: late host under TSan" >&2; exit 1; }
   [ "$TSAN_OUT" = "$LATE_OUT" ] || { echo "FAIL: TSan output '$TSAN_OUT'" >&2; exit 1; }
   echo "  TSan: OK"
 fi
+}
+
+mgo_sec3() {
 echo "=== [3/6] single-threaded warm-up, then host pion_enter_mt(): Send / read-only tables stay frozen ==="
 cat > "$TMP_DIR/warm.pion" <<'PION'
 pub struct Payload {
@@ -273,7 +284,7 @@ pub extern "C" fn ffi_warm_read(iters : Int) -> Int = "pion_mgo_warm_read" {
   sum
 }
 PION
-PION_CACHE_DIR="$CAS_DIR/warm" "$PIONC" build --release --no-main --emit-obj "$TMP_DIR/warm.o" \
+PION_CACHE_DIR="$CAS_DIR" "$PIONC" build --release --no-main --emit-obj "$TMP_DIR/warm.o" \
   --emit-ssa "$TMP_DIR/warm.ssa" "$TMP_DIR/warm.pion"
 for C in TABLE NAMES FIRST; do
   case "$(awk -v slot="\$pion_const_$C" '$1 == "storel" && $3 == slot { print prev; exit } { prev = $0 }' "$TMP_DIR/warm.ssa")" in
@@ -326,15 +337,18 @@ WARM_OUT="$("$TMP_DIR/warm_host")"
 echo "  native: $WARM_OUT"
 if [ "$HAVE_TSAN" = 1 ]; then
   "$CC_BIN" -O1 -g -fsanitize=thread -I"$ROOT_DIR/runtime" "$TMP_DIR/warm_host.c" "$TMP_DIR/warm.o" \
-    "$TMP_DIR/libpionrt_thread.a" -lm -lpthread -o "$TMP_DIR/warm_tsan"
+    "$FIX_DIR/libpionrt_thread.a" -lm -lpthread -o "$TMP_DIR/warm_tsan"
   TSAN_OUT="$(TSAN_OPTIONS=halt_on_error=1 "$TMP_DIR/warm_tsan")" ||
     { echo "FAIL: warm host under TSan" >&2; exit 1; }
   [ "$TSAN_OUT" = "$WARM_OUT" ] || { echo "FAIL: TSan output '$TSAN_OUT'" >&2; exit 1; }
   echo "  TSan: OK"
 fi
+}
+
+mgo_sec4() {
 echo "=== [4/6] host thread touching a single-threaded mutable global after pion_enter_mt() aborts before reading content ==="
 mgo_write_owned "$TMP_DIR"
-PION_CACHE_DIR="$CAS_DIR/owned" "$PIONC" build --release --no-main --emit-obj "$TMP_DIR/owned.o" \
+PION_CACHE_DIR="$CAS_DIR" "$PIONC" build --release --no-main --emit-obj "$TMP_DIR/owned.o" \
   --emit-ssa "$TMP_DIR/owned.ssa" "$TMP_DIR/owned.pion"
 for C in STATE COUNTS; do
   grep -q 'call \$__pion_mg_imm(l .*l \$pion_const_'"$C"')' "$TMP_DIR/owned.ssa" ||
@@ -387,7 +401,7 @@ for KIND in address thread; do
   if [ "$KIND" = address ] && [ "$HAVE_ASAN" = 0 ]; then continue; fi
   if [ "$KIND" = thread ] && [ "$HAVE_TSAN" = 0 ]; then continue; fi
   "$CC_BIN" -O1 -g "-fsanitize=$KIND" -I"$ROOT_DIR/runtime" "$TMP_DIR/owned_host.c" "$TMP_DIR/owned.o" \
-    "$TMP_DIR/libpionrt_$KIND.a" -lm -lpthread -o "$TMP_DIR/owned_$KIND"
+    "$FIX_DIR/libpionrt_$KIND.a" -lm -lpthread -o "$TMP_DIR/owned_$KIND"
   SAN_HO="$(ASAN_OPTIONS=halt_on_error=1:detect_leaks=$LSAN TSAN_OPTIONS=halt_on_error=1 "$TMP_DIR/owned_$KIND" handoff)" ||
     { echo "FAIL: -fsanitize=$KIND handoff failed" >&2; exit 1; }
   [ "$SAN_HO" = "$HO_OUT" ] || { echo "FAIL: -fsanitize=$KIND handoff '$SAN_HO'" >&2; exit 1; }
@@ -399,6 +413,9 @@ for KIND in address thread; do
       ASAN_OPTIONS=halt_on_error=1:detect_leaks=0 TSAN_OPTIONS=halt_on_error=1
   done
 done
+}
+
+mgo_sec5() {
 echo "=== [5/6] cross-unit #any_thread export with legal concurrent host calls ==="
 mkdir -p "$TMP_DIR/xu_pkg"
 cat > "$TMP_DIR/xu_pkg/xu_data.pion" <<'PION'
@@ -438,7 +455,7 @@ pub extern "C" fn ffi_xu_any_thread(iters : Int) -> Int = "pion_mgo_xu_any_threa
   sum
 }
 PION
-PION_CACHE_DIR="$CAS_DIR/xu" "$PIONC" build --release --no-main --emit-obj "$TMP_DIR/xu.o" \
+PION_CACHE_DIR="$CAS_DIR" "$PIONC" build --release --no-main --emit-obj "$TMP_DIR/xu.o" \
   "$TMP_DIR/xu_pkg/xu_data.pion" "$TMP_DIR/xu_pkg/xu_entry.pion"
 cat > "$TMP_DIR/xu_host.c" <<'EOF'
 #include <pthread.h>
@@ -489,15 +506,18 @@ XU_OUT="$("$TMP_DIR/xu_host")"
 echo "  native: $XU_OUT"
 if [ "$HAVE_TSAN" = 1 ]; then
   "$CC_BIN" -O1 -g -fsanitize=thread -I"$ROOT_DIR/runtime" "$TMP_DIR/xu_host.c" "$TMP_DIR/xu.o" \
-    "$TMP_DIR/libpionrt_thread.a" -lm -lpthread -o "$TMP_DIR/xu_tsan"
+    "$FIX_DIR/libpionrt_thread.a" -lm -lpthread -o "$TMP_DIR/xu_tsan"
   XU_TSAN_OUT="$(TSAN_OPTIONS=halt_on_error=1 "$TMP_DIR/xu_tsan")" ||
     { echo "FAIL: xu host under TSan" >&2; exit 1; }
   [ "$XU_TSAN_OUT" = "$XU_OUT" ] || { echo "FAIL: xu TSan output '$XU_TSAN_OUT'" >&2; exit 1; }
   echo "  TSan: OK"
 fi
+}
+
+mgo_sec6() {
 echo "=== [6/6] bodied C export: borrowed object params are owner-checked before the body, without RC ==="
 mgo_write_pc "$TMP_DIR"
-PION_CACHE_DIR="$CAS_DIR/pc" "$PIONC" build --release --no-main --emit-obj "$TMP_DIR/pc.o" \
+PION_CACHE_DIR="$CAS_DIR" "$PIONC" build --release --no-main --emit-obj "$TMP_DIR/pc.o" \
   --emit-ssa "$TMP_DIR/pc.ssa" "$TMP_DIR/pc.pion"
 # SSA order: the check on %p0 precedes every load of the body; the borrowed
 # parameter is never retained/released; Int/Ptr/Double params are not checked.
@@ -516,7 +536,7 @@ if awk '/^export function w \$pion_pc_scalar\(/,/^\}/' "$TMP_DIR/pc.ssa" | grep 
   echo "FAIL: Int/Ptr/Double params must not be owner-checked" >&2
   exit 1
 fi
-PION_CACHE_DIR="$CAS_DIR/pc" "$PIONC" build --target wasm32 --release --no-main --emit-ssa "$TMP_DIR/pc_w.ssa" -o "$TMP_DIR/pc.wasm" \
+PION_CACHE_DIR="$CAS_DIR" "$PIONC" build --target wasm32 --release --no-main --emit-ssa "$TMP_DIR/pc_w.ssa" -o "$TMP_DIR/pc.wasm" \
   "$TMP_DIR/pc.pion"
 if grep -q 'pion_rc_param_owner' "$TMP_DIR/pc_w.ssa"; then
   echo "FAIL: Wasm32 must not emit pion_rc_param_owner" >&2
@@ -532,7 +552,7 @@ for KIND in address thread; do
   if [ "$KIND" = address ] && [ "$HAVE_ASAN" = 0 ]; then continue; fi
   if [ "$KIND" = thread ] && [ "$HAVE_TSAN" = 0 ]; then continue; fi
   "$CC_BIN" -O1 -g "-fsanitize=$KIND" -I"$ROOT_DIR/runtime" "$TMP_DIR/pc_host.c" "$TMP_DIR/pc.o" \
-    "$TMP_DIR/libpionrt_$KIND.a" -lm -lpthread -o "$TMP_DIR/pc_$KIND"
+    "$FIX_DIR/libpionrt_$KIND.a" -lm -lpthread -o "$TMP_DIR/pc_$KIND"
   SAN_PC="$(ASAN_OPTIONS=halt_on_error=1:detect_leaks=$LSAN TSAN_OPTIONS=halt_on_error=1 "$TMP_DIR/pc_$KIND" ok)" ||
     { echo "FAIL: -fsanitize=$KIND pc host failed" >&2; exit 1; }
   [ "$SAN_PC" = "$PC_OUT" ] || { echo "FAIL: -fsanitize=$KIND pc host '$SAN_PC'" >&2; exit 1; }
@@ -540,4 +560,25 @@ for KIND in address thread; do
   mgo_expect_param_owner "-fsanitize=$KIND" "$TMP_DIR/pc_$KIND" \
     ASAN_OPTIONS=halt_on_error=1:detect_leaks=0 TSAN_OPTIONS=halt_on_error=1
 done
+}
+
+mgo_pair_a() {
+  TMP_DIR="$TMP_DIR/mgo_a"
+  CAS_DIR="$TMP_DIR/cas"
+  mkdir -p "$CAS_DIR"
+  mgo_sec1
+  mgo_sec2
+  mgo_sec6
+}
+
+mgo_pair_b() {
+  TMP_DIR="$TMP_DIR/mgo_b"
+  CAS_DIR="$TMP_DIR/cas"
+  mkdir -p "$CAS_DIR"
+  mgo_sec3
+  mgo_sec4
+  mgo_sec5
+}
+
+e2e_pair mgo_pair_a mgo_pair_b
 echo "[PASS] mut_global_mt_owned"
