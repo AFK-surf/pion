@@ -502,6 +502,14 @@ _V2_WORKLOAD_SPECS = tuple(
             "benchmarks/tools/bench_measure.c",
             "benchmarks/v2/tools/gen_v2_data.c",
             "benchmarks/v2/moonbit/moon.mod",
+            "benchmarks/v2/moonbit/src/bytecode_vm/main.mbt",
+            "benchmarks/v2/moonbit/src/bytecode_vm/moon.pkg",
+            "benchmarks/v2/moonbit/src/json_query/host.c",
+            "benchmarks/v2/moonbit/src/json_query/main.mbt",
+            "benchmarks/v2/moonbit/src/json_query/moon.pkg",
+            "benchmarks/v2/moonbit/src/mt_log_pipeline/host.c",
+            "benchmarks/v2/moonbit/src/mt_log_pipeline/main.mbt",
+            "benchmarks/v2/moonbit/src/mt_log_pipeline/moon.pkg",
         ]
         + [
             p
@@ -600,6 +608,43 @@ SUITE_WORKLOAD_SPECS = {
         "benchmarks/cli_rosetta/pion_small/pion.lock",
         "benchmarks/cli_rosetta/pion_small/pion.toml",
         "benchmarks/cli_rosetta/pion_small/src/main.pion",
+        "benchmarks/cli_rosetta/ref/c/args.c",
+        "benchmarks/cli_rosetta/ref/c/hello.c",
+        "benchmarks/cli_rosetta/ref/c/https.c",
+        "benchmarks/cli_rosetta/ref/go_cobra/go.mod",
+        "benchmarks/cli_rosetta/ref/go_cobra/go.sum",
+        "benchmarks/cli_rosetta/ref/go_cobra/main.go",
+        "benchmarks/cli_rosetta/ref/go_flag/go.mod",
+        "benchmarks/cli_rosetta/ref/go_flag/main.go",
+        "benchmarks/cli_rosetta/ref/go_hello/go.mod",
+        "benchmarks/cli_rosetta/ref/go_hello/main.go",
+        "benchmarks/cli_rosetta/ref/go_http/go.mod",
+        "benchmarks/cli_rosetta/ref/go_http/main.go",
+        "benchmarks/cli_rosetta/ref/pion_args/pion.lock",
+        "benchmarks/cli_rosetta/ref/pion_args/pion.toml",
+        "benchmarks/cli_rosetta/ref/pion_args/src/main.pion",
+        "benchmarks/cli_rosetta/ref/pion_hello/pion.toml",
+        "benchmarks/cli_rosetta/ref/pion_hello/src/main.pion",
+        "benchmarks/cli_rosetta/ref/pion_https/pion.toml",
+        "benchmarks/cli_rosetta/ref/pion_https/src/main.pion",
+        "benchmarks/cli_rosetta/ref/rust_clap/Cargo.lock",
+        "benchmarks/cli_rosetta/ref/rust_clap/Cargo.toml",
+        "benchmarks/cli_rosetta/ref/rust_clap/src/main.rs",
+        "benchmarks/cli_rosetta/ref/rust_hello/Cargo.lock",
+        "benchmarks/cli_rosetta/ref/rust_hello/Cargo.toml",
+        "benchmarks/cli_rosetta/ref/rust_hello/src/main.rs",
+        "benchmarks/cli_rosetta/ref/rust_lexopt/Cargo.lock",
+        "benchmarks/cli_rosetta/ref/rust_lexopt/Cargo.toml",
+        "benchmarks/cli_rosetta/ref/rust_lexopt/src/main.rs",
+        "benchmarks/cli_rosetta/ref/rust_minreq/Cargo.lock",
+        "benchmarks/cli_rosetta/ref/rust_minreq/Cargo.toml",
+        "benchmarks/cli_rosetta/ref/rust_minreq/src/main.rs",
+        "benchmarks/cli_rosetta/ref/rust_ureq/Cargo.lock",
+        "benchmarks/cli_rosetta/ref/rust_ureq/Cargo.toml",
+        "benchmarks/cli_rosetta/ref/rust_ureq/src/main.rs",
+        "benchmarks/cli_rosetta/ref/zig/args.zig",
+        "benchmarks/cli_rosetta/ref/zig/hello.zig",
+        "benchmarks/cli_rosetta/ref/zig/https.zig",
         "benchmarks/cli_rosetta/run.py",
         "benchmarks/cli_rosetta/rust_clap/Cargo.lock",
         "benchmarks/cli_rosetta/rust_clap/Cargo.toml",
@@ -991,6 +1036,97 @@ def self_test(quiet=False):
                 f.write("/* drift */\n")
             ferrs, _ = check_freshness(res, td)
             assert len(ferrs) == 1 and "classic.linux-x86_64.json" in ferrs[0] and "benchmarks/c/nbody.c" in ferrs[0], ferrs
+            cases += 1
+
+        # 10. Directory completeness: every implementation file under benchmarks/v2/
+        #     (MoonBit src plus C/Go/Pion/Rust/Zig) is covered by _V2_WORKLOAD_SPECS,
+        #     and every cli_rosetta reference program file is covered by cli_rosetta.
+        skip_dirs = {"_build", "target", ".zig-cache", "zig-out"}
+
+        def _collect_files(rel_dir, pred):
+            base = os.path.join(ROOT, *rel_dir.split("/"))
+            found = set()
+            for dirpath, dirnames, filenames in os.walk(base):
+                dirnames[:] = sorted(d for d in dirnames if d not in skip_dirs)
+                for fn in filenames:
+                    if pred(fn):
+                        full = os.path.join(dirpath, fn)
+                        found.add(os.path.relpath(full, ROOT).replace(os.sep, "/"))
+            return found
+
+        v2_spec_set = set(_V2_WORKLOAD_SPECS)
+        v2_moon_files = _collect_files(
+            "benchmarks/v2/moonbit/src",
+            lambda fn: fn == "moon.pkg" or fn.endswith((".mbt", ".c", ".h")),
+        )
+        assert v2_moon_files, "no files found under benchmarks/v2/moonbit/src"
+        missing_v2_moon = sorted(v2_moon_files - v2_spec_set)
+        assert not missing_v2_moon, f"_V2_WORKLOAD_SPECS missing MoonBit file(s): {missing_v2_moon}"
+        for lang, exts in (
+            ("c", (".c", ".h")),
+            ("go", (".go",)),
+            ("pion", (".pion",)),
+            ("rust", (".rs",)),
+            ("zig", (".zig",)),
+        ):
+            lang_files = _collect_files(f"benchmarks/v2/{lang}", lambda fn, ex=exts: fn.endswith(ex))
+            assert lang_files, f"no files found under benchmarks/v2/{lang}"
+            missing_lang = sorted(lang_files - v2_spec_set)
+            assert not missing_lang, f"_V2_WORKLOAD_SPECS missing {lang} file(s): {missing_lang}"
+        cli_spec_set = set(SUITE_WORKLOAD_SPECS["cli_rosetta"])
+        cli_ref_files = _collect_files(
+            "benchmarks/cli_rosetta/ref",
+            lambda fn: fn.endswith((".c", ".h", ".go", ".mod", ".sum", ".pion", ".toml", ".lock", ".rs", ".zig")),
+        )
+        assert cli_ref_files, "no files found under benchmarks/cli_rosetta/ref"
+        missing_cli_ref = sorted(cli_ref_files - cli_spec_set)
+        assert not missing_cli_ref, f"SUITE_WORKLOAD_SPECS['cli_rosetta'] missing ref file(s): {missing_cli_ref}"
+        cases += 1
+
+        # 11. Adversarial check against real benchmarks/results/v2-sizes.darwin-arm64.json:
+        #     strip historical, bind real _V2_WORKLOAD_SPECS hashes, mutate copied
+        #     MoonBit main.mbt and host.c -> each must fail check_freshness().
+        with tempfile.TemporaryDirectory() as td:
+            res = os.path.join(td, "benchmarks", "results")
+            os.makedirs(res)
+            with open(os.path.join(saved_results, "v2-sizes.darwin-arm64.json"), encoding="utf-8") as f:
+                real_v2 = json.load(f)
+            real_v2.pop("historical", None)
+            real_v2.pop("stale_reason", None)
+            real_v2.pop("workload_hashes", None)
+            real_v2_hashes = {}
+            for rel in _V2_WORKLOAD_SPECS:
+                src_real = os.path.join(ROOT, *rel.split("/"))
+                dst_copy = os.path.join(td, *rel.split("/"))
+                os.makedirs(os.path.dirname(dst_copy), exist_ok=True)
+                with open(src_real, "rb") as rf, open(dst_copy, "wb") as wf:
+                    wf.write(rf.read())
+                real_v2_hashes[rel] = sha256_file(dst_copy)
+            v2_copy = os.path.join(res, "v2-sizes.darwin-arm64.json")
+            real_v2["workload_hashes"] = real_v2_hashes
+            _write_json(v2_copy, real_v2)
+            ferrs, hist = check_freshness(res, td)
+            assert not ferrs and not hist, (ferrs, hist)
+            for drift_rel, drift_patch in (
+                ("benchmarks/v2/moonbit/src/json_query/main.mbt", b"\n// drift\n"),
+                ("benchmarks/v2/moonbit/src/json_query/host.c", b"\n/* drift */\n"),
+            ):
+                target = os.path.join(td, *drift_rel.split("/"))
+                with open(target, "rb") as f:
+                    orig = f.read()
+                with open(target, "wb") as f:
+                    f.write(orig + drift_patch)
+                ferrs, _ = check_freshness(res, td)
+                assert (
+                    len(ferrs) == 1
+                    and "v2-sizes.darwin-arm64.json" in ferrs[0]
+                    and drift_rel in ferrs[0]
+                    and "historical" in ferrs[0]
+                ), ferrs
+                with open(target, "wb") as f:
+                    f.write(orig)
+                ferrs, hist = check_freshness(res, td)
+                assert not ferrs and not hist, (ferrs, hist)
             cases += 1
     finally:
         RESULTS = saved_results
