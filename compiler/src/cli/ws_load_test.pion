@@ -124,3 +124,175 @@ test "drv_collect_unapproved_native_deps trusts checkout root and same-rev path 
   assert_eq(findings[1].pkg_name, "git_same")
   assert_eq(findings[2].pkg_name, "other")
 }
+
+///|
+test "drv_src_may_have_extern_c rejects non-ABI and non-keyword occurrences" {
+  assert_eq(drv_src_may_have_extern_c(""), false)
+  assert_eq(drv_src_may_have_extern_c("pub fn foo() -> Int { 1 }"), false)
+  assert_eq(drv_src_may_have_extern_c("external"), false)
+  assert_eq(drv_src_may_have_extern_c("const s = \"external\""), false)
+  assert_eq(drv_src_may_have_extern_c("fn my_extern() {}"), false)
+  assert_eq(drv_src_may_have_extern_c("fn extern_fn() {}"), false)
+  assert_eq(drv_src_may_have_extern_c("fn extern0() {}"), false)
+  assert_eq(drv_src_may_have_extern_c("fn _extern() {}"), false)
+  assert_eq(drv_src_may_have_extern_c("extern \"wasm\" fn foo()"), false)
+  assert_eq(drv_src_may_have_extern_c("extern \"\" fn foo()"), false)
+  assert_eq(drv_src_may_have_extern_c("extern \"CC\" fn foo()"), false)
+  assert_eq(drv_src_may_have_extern_c("extern \"c\" fn foo()"), false)
+  assert_eq(drv_src_may_have_extern_c("extern fn foo()"), false)
+  assert_eq(drv_src_may_have_extern_c("pub fn f() -> String { \"extern\" }"), false)
+  assert_eq(drv_src_may_have_extern_c("pub fn f() -> String { \"extern \\\"C\\\" fn fake()\" }"), false)
+  assert_eq(drv_src_may_have_extern_c("extern"), false)
+  assert_eq(drv_src_may_have_extern_c("extern   \t\r\n  "), false)
+  assert_eq(drv_src_may_have_extern_c("extern \""), false)
+  assert_eq(drv_src_may_have_extern_c("extern \"C"), false)
+  assert_eq(drv_first_extern_c_in_source("a.pion", "pub fn f() -> String { \"extern \\\"C\\\" fn fake()\" }"), None)
+}
+
+///|
+test "drv_src_may_have_extern_c and drv_first_extern_c_in_source handle edge cases" {
+  let c1 = "extern \"C\" fn foo()"
+  assert_eq(drv_src_may_have_extern_c(c1), true)
+  assert_eq(drv_first_extern_c_in_source("a.pion", c1), Some((1, "foo")))
+
+  let c2 = "extern\n  \"C\" fn foo()"
+  assert_eq(drv_src_may_have_extern_c(c2), true)
+  assert_eq(drv_first_extern_c_in_source("a.pion", c2), Some((1, "foo")))
+
+  let c3 = "extern\r\n\t\"C\" fn bar()"
+  assert_eq(drv_src_may_have_extern_c(c3), true)
+  assert_eq(drv_first_extern_c_in_source("a.pion", c3), Some((1, "bar")))
+
+  let c4 = "extern\"C\" fn baz()"
+  assert_eq(drv_src_may_have_extern_c(c4), true)
+  assert_eq(drv_first_extern_c_in_source("a.pion", c4), Some((1, "baz")))
+
+  let c5 = "extern /* abi */ \"C\" fn foo()"
+  assert_eq(drv_src_may_have_extern_c(c5), true)
+  assert_eq(drv_first_extern_c_in_source("a.pion", c5), None)
+  let c5s = "extern /*@loc 1*/ \"C\" fn foo()"
+  assert_eq(drv_src_may_have_extern_c(c5s), true)
+  assert_eq(drv_first_extern_c_in_source("a.pionstub", c5s), Some((1, "foo")))
+
+  let c6 = "extern // comment\n \"C\" fn foo()"
+  assert_eq(drv_src_may_have_extern_c(c6), true)
+  assert_eq(drv_first_extern_c_in_source("a.pion", c6), Some((1, "foo")))
+
+  let c7 = "extern \"\\x43\" fn foo()"
+  assert_eq(drv_src_may_have_extern_c(c7), true)
+  assert_eq(drv_first_extern_c_in_source("a.pion", c7), Some((1, "foo")))
+
+  let c8 = "extern \"\\u{43}\" fn foo()"
+  assert_eq(drv_src_may_have_extern_c(c8), true)
+  assert_eq(drv_first_extern_c_in_source("a.pion", c8), Some((1, "foo")))
+
+  let c9 = "extern #|C\n fn foo()"
+  assert_eq(drv_src_may_have_extern_c(c9), true)
+  assert_eq(drv_first_extern_c_in_source("a.pion", c9), Some((1, "foo")))
+
+  let c10 = "extern \"wasm\" fn w()\nextern \"C\" fn real()"
+  assert_eq(drv_src_may_have_extern_c(c10), true)
+  assert_eq(drv_first_extern_c_in_source("a.pion", c10), Some((2, "real")))
+
+  let c11 = "extern_extern\nextern \"C\" fn after_ident()"
+  assert_eq(drv_src_may_have_extern_c(c11), true)
+  assert_eq(drv_first_extern_c_in_source("a.pion", c11), Some((2, "after_ident")))
+
+  let c12 = "中文extern \"C\" fn utf8_prev()"
+  assert_eq(drv_src_may_have_extern_c(c12), true)
+  assert_eq(drv_first_extern_c_in_source("a.pion", c12), Some((1, "utf8_prev")))
+
+  let fake_comment = "// extern \"C\" fn fake()\n"
+  assert_eq(drv_src_may_have_extern_c(fake_comment), true)
+  assert_eq(drv_first_extern_c_in_source("a.pion", fake_comment), None)
+
+  let fake_raw_str = "let s = #|extern \"C\" fn fake()\n"
+  assert_eq(drv_src_may_have_extern_c(fake_raw_str), true)
+  assert_eq(drv_first_extern_c_in_source("a.pion", fake_raw_str), None)
+
+  // R2: doc comments mentioning `extern "C"` without following `fn` skip lex().
+  assert_eq(drv_src_may_have_extern_c("///| Zero `extern \"C\"`, zero World\n"), false)
+  assert_eq(drv_src_may_have_extern_c("extern \"C\" fn_not_kw()"), false)
+  assert_eq(drv_first_extern_c_in_source("a.pion", "extern \"C\" fn_not_kw()"), None)
+
+  // R2: numeric literals glued immediately before `extern` (no left word boundary).
+  let g1 = "let X : Int = 1extern \"C\" fn f() -> Int"
+  assert_eq(drv_src_may_have_extern_c(g1), true)
+  assert_eq(drv_first_extern_c_in_source("a.pion", g1), Some((1, "f")))
+  let g2 = "let X : Double = 1.5extern \"C\" fn f() -> Int"
+  assert_eq(drv_src_may_have_extern_c(g2), true)
+  assert_eq(drv_first_extern_c_in_source("a.pion", g2), Some((1, "f")))
+  let g3 = "let X : Int64 = 1Lextern \"C\" fn f() -> Int"
+  assert_eq(drv_src_may_have_extern_c(g3), true)
+  assert_eq(drv_first_extern_c_in_source("a.pion", g3), Some((1, "f")))
+  let g4 = "let X : Int = 1_extern \"C\" fn f() -> Int"
+  assert_eq(drv_src_may_have_extern_c(g4), true)
+  assert_eq(drv_first_extern_c_in_source("a.pion", g4), Some((1, "f")))
+  let g5 = "let X : UInt = 0x1Uextern \"C\" fn f() -> Int"
+  assert_eq(drv_src_may_have_extern_c(g5), true)
+  assert_eq(drv_first_extern_c_in_source("a.pion", g5), Some((1, "f")))
+  assert_eq(drv_src_may_have_extern_c("my_extern \"C\" fn foo()"), true)
+  assert_eq(drv_first_extern_c_in_source("a.pion", "my_extern \"C\" fn foo()"), None)
+
+  // R2: post-"C" lookahead edge cases.
+  let p1 = "extern \"C\"fn glued()"
+  assert_eq(drv_src_may_have_extern_c(p1), true)
+  assert_eq(drv_first_extern_c_in_source("a.pion", p1), Some((1, "glued")))
+  let p2 = "extern \"C\" // comment\n fn after_c()"
+  assert_eq(drv_src_may_have_extern_c(p2), true)
+  assert_eq(drv_first_extern_c_in_source("a.pion", p2), Some((1, "after_c")))
+  let p3 = "extern \"C\" /*@loc 1*/ fn stub_c()"
+  assert_eq(drv_src_may_have_extern_c(p3), true)
+  assert_eq(drv_first_extern_c_in_source("a.pionstub", p3), Some((1, "stub_c")))
+  let p4 = "extern \"C\"extern \"C\" fn second()"
+  assert_eq(drv_src_may_have_extern_c(p4), true)
+  assert_eq(drv_first_extern_c_in_source("a.pion", p4), Some((1, "second")))
+  let p5 = "extern extern \"C\" fn second()"
+  assert_eq(drv_src_may_have_extern_c(p5), true)
+  assert_eq(drv_first_extern_c_in_source("a.pion", p5), Some((1, "second")))
+}
+
+///|
+test "drv_collect_unapproved_native_deps formats named and unnamed extern C findings" (w : World) {
+  let base = drv_canon_dir(w, cas_batch_test_dir(w))
+  let git_root = drv_join_path(base, "cache/git")
+  let root_dir = drv_join_path(base, "app")
+  let rev_a = "3333333333333333333333333333333333333333"
+  let rev_b = "4444444444444444444444444444444444444444"
+  let named_dir = drv_join_path(git_root, "checkouts/" + rev_a)
+  let anon_dir = drv_join_path(git_root, "checkouts/" + rev_b)
+  let _ = fs_mkdir_p(w, drv_join_path(root_dir, "src"))
+  let _ = fs_mkdir_p(w, drv_join_path(named_dir, "src"))
+  let _ = fs_mkdir_p(w, drv_join_path(anon_dir, "src"))
+  let auth_mf = match parse_pion_toml("[package]\nname = \"app\"\nversion = \"0.1.0\"\n") {
+    Ok(m) => m
+    Err(e) => panic("parse_pion_toml failed: " + e)
+  }
+  let ctx = ws_load_test_git_ctx(git_root, root_dir)
+  let auth_mf_path = drv_join_path(root_dir, "pion.toml")
+  let named_sid = pkg_source_id_git("file:///repo", rev_a, "", "named_ext")
+  let anon_sid = pkg_source_id_git("file:///repo", rev_b, "", "anon_ext")
+  let named_src = "extern \"C\" fn c_abs(x : Int) -> Int = \"abs\"\n"
+  let anon_src = "extern \"C\" fn ()\n"
+  let named_node = PkgNodeInput::{
+    ..pkg_node_input_new("named_ext", named_dir, [], [drv_join_path(named_dir, "src/lib.pion")], [named_src]),
+    declared_name: "named_ext",
+    source_id: named_sid,
+  }
+  let anon_node = PkgNodeInput::{
+    ..pkg_node_input_new("anon_ext", anon_dir, [], [drv_join_path(anon_dir, "src/lib.pion")], [anon_src]),
+    declared_name: "anon_ext",
+    source_id: anon_sid,
+  }
+  let findings = drv_collect_unapproved_native_deps(w, ctx, auth_mf, auth_mf_path, [named_node, anon_node], [], Map([]), false)
+  assert_eq(findings.length(), 2)
+  assert_eq(findings[0].pkg_name, "anon_ext")
+  assert_eq(findings[0].reasons.length(), 1)
+  assert_eq(findings[0].reasons[0], "extern \"C\" fn at src/lib.pion:1")
+  assert_eq(findings[1].pkg_name, "named_ext")
+  assert_eq(findings[1].reasons.length(), 1)
+  assert_eq(findings[1].reasons[0], "extern \"C\" fn c_abs at src/lib.pion:1")
+  let e_anon = "external dependency `anon_ext` (" + drv_format_source_id_human(anon_sid) + ") requires native code authorization (extern \"C\" fn at src/lib.pion:1); add \"anon_ext\" to [native] allow_deps in root pion.toml"
+  let e_named = "external dependency `named_ext` (" + drv_format_source_id_human(named_sid) + ") requires native code authorization (extern \"C\" fn c_abs at src/lib.pion:1); add \"named_ext\" to [native] allow_deps in root pion.toml"
+  assert_eq(drv_format_native_denied_error(findings), "E_EXTERNAL_NATIVE_DENIED: " + e_anon + "; " + e_named)
+}
