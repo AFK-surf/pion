@@ -24,6 +24,7 @@ WASMI = "wasm-plugin-wasmi-linux-x64-"
 WINDOWS = ("msys2-ucrt64-v2-gcc", "msys2-clangarm64-v2-clang")
 RETIRED = re.compile(
     r"msys2-pkgs-upd:(?:true|false)-conf:[0-9a-f]{8}-files:" + HEX
+    + r"|msys2-(?:ucrt64|clangarm64)-v1-(?:gcc|clang)"
     + r"|cross-zig-0\.17\.1-linux-(?:(?:x64|arm64)-dist-v4|(?:x64|x64-e2e|arm64)-v3)"
     + r"|pion-site-tc-linux-x64-" + HEX)
 ROLLING = re.compile(re.escape(ZIG) + "(" + "|".join(LANES) + ")-v5-("
