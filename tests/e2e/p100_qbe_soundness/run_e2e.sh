@@ -30,12 +30,13 @@ TMP_DIR=$(mktemp -d)
 trap 'rm -rf "$TMP_DIR"' EXIT
 export PION_CACHE_DIR="$TMP_DIR/cas"
 
-# Two halves of about the same length: sections 1 to C3, then C4 to the end
-# with p160 to p165. On Darwin e2e_pair runs them side by side, each with its
-# own work and cache directory (serially elsewhere); they share no files.
+# Two halves of about the same length: sections 1 to C3 plus p160 and p162,
+# then C4 to the end with p161 and p163 to p165. On Darwin e2e_pair runs them
+# side by side, each with its own work and cache directory (serially elsewhere);
+# they share no files.
 p100_first_half() {
 # 1. QBE-1 from pure Pion: `p & (p | 1)` of a phi, then `& 65535`.
-cat <<'PION' > "$TMP_DIR/mask.pion"
+wf > "$TMP_DIR/mask.pion" <<'PION'
 fn mask16(c : Bool, x : Int, y : Int) -> Int {
   let p = if c { x } else { y }
   (p & (p | 1)) & 65535
@@ -122,7 +123,7 @@ done
 
 # 4. rega.c pmgen() slot-involved parallel-move cycles (Reg<->Slot, Slot<->Slot,
 #    rho fan-out, bigframe alloc16 32768, w/l/s/d) across all 6 targets (asm + --obj).
-python3 - "$TMP_DIR/pm_slot_cycle.ssa" <<'PY'
+python3 -S - "$TMP_DIR/pm_slot_cycle.ssa" <<'PY'
 import sys
 lines = []
 # w: 32 live values, pairwise 2-cycles, 3-cycle, and rho fan-out (p27 <- p0)
@@ -247,7 +248,7 @@ lines.append("}")
 open(sys.argv[1], "w").write("\n".join(lines) + "\n")
 PY
 
-cat <<'C' > "$TMP_DIR/pm_drv.c"
+wf > "$TMP_DIR/pm_drv.c" <<'C'
 #include <stdint.h>
 #include <stdio.h>
 int32_t pm_slot_cycle_w(int32_t n, int32_t seed);
@@ -367,7 +368,7 @@ done
 # Verify pm_slot_cycle_l_big actually kept its >32 KiB stack frame on arm64_apple and
 # pm_slot_cycle_l_far320 actually exercised far-offset (>2048 B) RSlot<-RSlot copies
 # on rv64 (preventing silent dead-alloc/promotion false passes).
-python3 - "$TMP_DIR/pm_arm64_apple.s" "$TMP_DIR/pm_rv64.s" <<'PY'
+python3 -S - "$TMP_DIR/pm_arm64_apple.s" "$TMP_DIR/pm_rv64.s" <<'PY'
 import re, sys
 arm_s = open(sys.argv[1]).read()
 rv_s = open(sys.argv[2]).read()
@@ -393,7 +394,7 @@ PY
 # - seg.filesize <= seg.vmsize even for odd-word (4 mod 8) __text + __literal4 / align-16 / __bss / TLV
 # Use two non-fmov float constants in 1-op and 2-op variants so at least one guarantees
 # (__text.size % 8 == 4) immediately followed by __literal4 (align 2^2 = 4).
-cat <<'SSA' > "$TMP_DIR/macho_odd_lit4_a.ssa"
+wf > "$TMP_DIR/macho_odd_lit4_a.ssa" <<'SSA'
 export function s $macho_odd_lit4_a(s %a) {
 @start
 	%x =s add %a, s_1.234567
@@ -401,7 +402,7 @@ export function s $macho_odd_lit4_a(s %a) {
 }
 SSA
 
-cat <<'SSA' > "$TMP_DIR/macho_odd_lit4_b.ssa"
+wf > "$TMP_DIR/macho_odd_lit4_b.ssa" <<'SSA'
 export function s $macho_odd_lit4_b(s %a) {
 @start
 	%x =s add %a, s_1.234567
@@ -410,7 +411,7 @@ export function s $macho_odd_lit4_b(s %a) {
 }
 SSA
 
-cat <<'SSA' > "$TMP_DIR/macho_mixed_sec.ssa"
+wf > "$TMP_DIR/macho_mixed_sec.ssa" <<'SSA'
 data $m_const16 = align 16 { l 11, l 22 }
 data $m_data = align 8 { l 33 }
 data $m_bss = align 16 { z 48 }
@@ -428,7 +429,7 @@ export function l $macho_mixed_read() {
 }
 SSA
 
-cat <<'SSA' > "$TMP_DIR/macho_empty.ssa"
+wf > "$TMP_DIR/macho_empty.ssa" <<'SSA'
 SSA
 
 "$QBE" -t arm64_apple --obj -o "$TMP_DIR/macho_odd_lit4_a.o" "$TMP_DIR/macho_odd_lit4_a.ssa"
@@ -436,7 +437,7 @@ SSA
 "$QBE" -t arm64_apple --obj -o "$TMP_DIR/macho_mixed_sec.o" "$TMP_DIR/macho_mixed_sec.ssa"
 "$QBE" -t arm64_apple --obj -o "$TMP_DIR/macho_empty.o" "$TMP_DIR/macho_empty.ssa"
 
-python3 - "$TMP_DIR/macho_odd_lit4_a.o" "$TMP_DIR/macho_odd_lit4_b.o" "$TMP_DIR/macho_mixed_sec.o" "$TMP_DIR/macho_empty.o" "$TMP_DIR/pm_arm64_apple.o" <<'PY'
+python3 -S - "$TMP_DIR/macho_odd_lit4_a.o" "$TMP_DIR/macho_odd_lit4_b.o" "$TMP_DIR/macho_mixed_sec.o" "$TMP_DIR/macho_empty.o" "$TMP_DIR/pm_arm64_apple.o" <<'PY'
 import struct, sys
 
 MH_MAGIC_64 = 0xfeedfacf
@@ -518,7 +519,7 @@ if [ "$(uname -s)" = "Darwin" ]; then
     otool -l "$obj" >/dev/null
   done
   if [ "$(uname -m)" = "arm64" ]; then
-    cat <<'C' > "$TMP_DIR/macho_drv.c"
+    wf > "$TMP_DIR/macho_drv.c" <<'C'
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -540,7 +541,7 @@ fi
 # 6. RV64 >2 KiB stack-frame slot offsets in Jjnz, Jjtbl, and positive-offset Oaddr:
 #    - Jjnz / Jjtbl with spilled RSlot arg at fp offset < -2048 must fixmem() via t6
 #    - Oaddr with stack-passed aggregate arg at fp offset > 2047 must materialize via li+add
-python3 - "$TMP_DIR/rv64_bigframe.ssa" <<'PY'
+python3 -S - "$TMP_DIR/rv64_bigframe.ssa" <<'PY'
 import sys
 lines = []
 lines.append("type :rvpair = { l, l }")
@@ -630,7 +631,7 @@ lines.append("}")
 open(sys.argv[1], "w").write("\n".join(lines) + "\n")
 PY
 
-cat <<'C' > "$TMP_DIR/rv64_bigframe_drv.c"
+wf > "$TMP_DIR/rv64_bigframe_drv.c" <<'C'
 #include <stdint.h>
 #include <stdio.h>
 
@@ -731,7 +732,7 @@ int main(void) {
 C
 
 "$QBE" -t rv64 -o "$TMP_DIR/rv64_bigframe.s" "$TMP_DIR/rv64_bigframe.ssa"
-python3 - "$TMP_DIR/rv64_bigframe.s" <<'PY'
+python3 -S - "$TMP_DIR/rv64_bigframe.s" <<'PY'
 import re, sys
 asm = open(sys.argv[1]).read()
 # Every immediate offset in add rd, fp, imm and off(fp) must fit RV64 12-bit signed [-2048, 2047].
@@ -766,7 +767,7 @@ if command -v riscv64-linux-gnu-gcc >/dev/null 2>&1 && command -v qemu-riscv64 >
 fi
 
 # C3: QBE `umulh` + Pion `UInt64::mul_hi` cross-target soundness, encoding, constant folding, pressure & Wasm32 parity.
-cat <<'SSA' > "$TMP_DIR/umulh_test.ssa"
+wf > "$TMP_DIR/umulh_test.ssa" <<'SSA'
 export function l $umulh_vv(l %a, l %b) {
 @start
   %r =l umulh %a, %b
@@ -824,7 +825,7 @@ for t in amd64_sysv amd64_win arm64 arm64_apple arm64_win rv64; do
 done
 "$QBE" -K -t amd64_sysv --obj -o "$TMP_DIR/umulh_amd64_sysv.o" "$TMP_DIR/umulh_test.ssa"
 "$QBE" -K -t arm64_apple --obj -o "$TMP_DIR/umulh_arm64_apple.o" "$TMP_DIR/umulh_test.ssa"
-python3 - "$TMP_DIR" <<'PY'
+python3 -S - "$TMP_DIR" <<'PY'
 import re, struct, sys
 d = sys.argv[1]
 for t, insn in [("amd64_sysv", "mulq"), ("amd64_win", "mulq"), ("arm64", "umulh"), ("arm64_apple", "umulh"), ("arm64_win", "umulh"), ("rv64", "mulhu")]:
@@ -840,7 +841,7 @@ assert len(umulh_words) >= 8, f"expected >=8 ARM64 UMULH encodings in Mach-O, go
 print(f"p100 umulh cross-target asm + arm64 Mach-O ({len(umulh_words)} UMULH words) ok")
 PY
 
-python3 - "$TMP_DIR/umulh_drv.c" <<'PY'
+python3 -S - "$TMP_DIR/umulh_drv.c" <<'PY'
 import sys
 edges = [
     0, 1, 2, 3,
@@ -914,7 +915,7 @@ if command -v riscv64-linux-gnu-gcc >/dev/null 2>&1 && command -v qemu-riscv64 >
   echo "p100 umulh rv64 QEMU execution ok"
 fi
 
-cat <<'PION' > "$TMP_DIR/umulh_e2e.pion"
+wf > "$TMP_DIR/umulh_e2e.pion" <<'PION'
 fn next_u64(s : UInt64) -> UInt64 {
   let mut z = s + 0x9E3779B97F4A7C15UL
   z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9UL
@@ -954,7 +955,7 @@ fn main(world : World) -> Unit {
   io_println(world, acc.to_string())
 }
 PION
-WANT_MHI=$(python3 - <<'PY'
+WANT_MHI=$(python3 -S - <<'PY'
 M = 0xFFFFFFFFFFFFFFFF
 def rol(x, r): return ((x << r) | (x >> (64 - r))) & M
 def nxt(s):
@@ -992,6 +993,8 @@ for run in "dev:$TMP_DIR/umulh_dev" "release:$TMP_DIR/umulh_rel" "wasm32:node $W
   echo "p100 umulh Pion $label -> $OUT ok"
 done
 
+sh "$ROOT_DIR/tests/e2e/p160_qbe_spill_slot_color/run_e2e.sh" "$PIONC"
+PION_QBE="$QBE" sh "$ROOT_DIR/tests/e2e/p162_qbe_leaf_tco/run_e2e.sh"
 }
 
 p100_second_half() {
@@ -999,7 +1002,7 @@ p100_second_half() {
 # x86-64 bsf/bsr + cmov (no BMI1 tzcnt / ABM lzcnt), ARMv8.0 rbit/clz, RV64GC
 # SWAR (no Zbb); text + --obj encodings, constant folding, register pressure,
 # and Pion `trailing_zeros` / `leading_zeros` dev / release / Wasm32 parity.
-cat <<'SSA' > "$TMP_DIR/bitscan.ssa"
+wf > "$TMP_DIR/bitscan.ssa" <<'SSA'
 export function w $ctz_w(w %a) {
 @start
   %r =w ctz %a
@@ -1091,7 +1094,7 @@ for t in amd64_sysv amd64_win arm64 arm64_apple arm64_win rv64; do
 done
 "$QBE" -K -t amd64_sysv --obj -o "$TMP_DIR/bitscan_amd64_sysv.o" "$TMP_DIR/bitscan.ssa"
 "$QBE" -K -t arm64_apple --obj -o "$TMP_DIR/bitscan_arm64_apple.o" "$TMP_DIR/bitscan.ssa"
-python3 - "$TMP_DIR" <<'PY'
+python3 -S - "$TMP_DIR" <<'PY'
 import re, struct, sys
 d = sys.argv[1]
 fold = 17767280054116415  # ctz/clz of 0 = 32 / 64, ctz 2^63 = 63, clz 1 = 31 / 63, ctz 2^31 = 31
@@ -1120,7 +1123,7 @@ assert len(rbit) >= 4 and len(clz) >= 8, f"arm64 Mach-O RBIT={len(rbit)} CLZ={le
 print(f"p100 ctz/clz cross-target asm + amd64 ELF + arm64 Mach-O ({len(rbit)} RBIT, {len(clz)} CLZ) ok")
 PY
 
-python3 - "$TMP_DIR/bitscan_drv.c" <<'PY'
+python3 -S - "$TMP_DIR/bitscan_drv.c" <<'PY'
 import sys
 M = (1 << 64) - 1
 def ctz(v, n):
@@ -1183,7 +1186,7 @@ if command -v riscv64-linux-gnu-gcc >/dev/null 2>&1 && command -v qemu-riscv64 >
 fi
 echo "p100 ctz/clz host asm + --obj: 271 values x 5 forms, 48 pressure cases, folding ok"
 
-cat <<'PION' > "$TMP_DIR/bitscan_e2e.pion"
+wf > "$TMP_DIR/bitscan_e2e.pion" <<'PION'
 fn next_u64(s : UInt64) -> UInt64 {
   let mut z = s + 0x9E3779B97F4A7C15UL
   z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9UL
@@ -1215,7 +1218,7 @@ fn main(world : World) -> Unit {
   io_println(world, acc.to_string())
 }
 PION
-WANT_BITSCAN=$(python3 - <<'PY'
+WANT_BITSCAN=$(python3 -S - <<'PY'
 M = (1 << 64) - 1
 def ctz(v, n):
     v &= (1 << n) - 1
@@ -1279,7 +1282,7 @@ esac
 # positive jump threading removes @dispatch, negative dup-pred keeps @disp's phi.
 "$QBE" -d M -o /dev/null "$SROA_SSA" 2> "$TMP_DIR/sroa_m.txt"
 "$QBE" -d C -o /dev/null "$SROA_SSA" 2> "$TMP_DIR/sroa_c.txt"
-python3 - "$TMP_DIR/sroa_m.txt" "$TMP_DIR/sroa_c.txt" <<'PY'
+python3 -S - "$TMP_DIR/sroa_m.txt" "$TMP_DIR/sroa_c.txt" <<'PY'
 import sys
 
 def section(path, fn, header):
@@ -1325,7 +1328,7 @@ PY
 
 # Disjoint + cascading threadjmp batching + shared Phi dominator-tree boundary
 # (7 targets -K asm, 5 targets -K --obj, host asm + --obj exec, -d C IR check).
-cat <<'SSA' > "$TMP_DIR/threadjmp_batch.ssa"
+wf > "$TMP_DIR/threadjmp_batch.ssa" <<'SSA'
 export function l $tj_disjoint_and_cascade(w %sel1, w %sel2, w %sel3, l %a, l %b, l %c) {
 @start
 	jnz %sel1, @r1_t, @r1_f
@@ -1456,7 +1459,7 @@ export function l $tj_shared_phi_dom_boundary(w %c1, w %c2, w %c3, l %x, l %y) {
 }
 SSA
 
-cat <<'C' > "$TMP_DIR/threadjmp_batch_drv.c"
+wf > "$TMP_DIR/threadjmp_batch_drv.c" <<'C'
 #include <stdint.h>
 #include <stdio.h>
 
@@ -1535,7 +1538,7 @@ case "$(uname -s):$(uname -m)" in
     ;;
 esac
 "$QBE" -d C -o /dev/null "$TMP_DIR/threadjmp_batch.ssa" 2> "$TMP_DIR/tj_batch_c.txt"
-python3 - "$TMP_DIR/tj_batch_c.txt" <<'PY'
+python3 -S - "$TMP_DIR/tj_batch_c.txt" <<'PY'
 import sys
 txt = open(sys.argv[1]).read()
 fn_start = txt.index("**** Function tj_disjoint_and_cascade ****")
@@ -1551,7 +1554,7 @@ print("p100 threadjmp_batch (7-target -K + 5-target --obj + exec + IR): OK")
 PY
 
 # parse.c 64 KiB buffer boundary + float literals + --obj-batch multi-file test.
-python3 - "$TMP_DIR/parse_64k_a.ssa" "$TMP_DIR/parse_64k_b.ssa" <<'PY'
+python3 -S - "$TMP_DIR/parse_64k_a.ssa" "$TMP_DIR/parse_64k_b.ssa" <<'PY'
 import sys
 
 def pad_to(buf, target_pos, prefix="# "):
@@ -1640,7 +1643,7 @@ export function s $parse_64k_edge_s(s %x) {
 open(sys.argv[2], "w").write(b)
 PY
 
-cat <<'C' > "$TMP_DIR/parse_64k_drv.c"
+wf > "$TMP_DIR/parse_64k_drv.c" <<'C'
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -1750,9 +1753,7 @@ for bad_flt in "d_f" "d_1.0e" "d_0x" "d_+" "d_infx" "d_nan(abc" "d_," "d_  foo";
   fi
 done
 echo "p100 parse_bad_float_literals (8 negative cases): OK"
-sh "$ROOT_DIR/tests/e2e/p160_qbe_spill_slot_color/run_e2e.sh" "$PIONC"
 PION_QBE="$QBE" sh "$ROOT_DIR/tests/e2e/p161_qbe_weak_rodata/run_e2e.sh"
-PION_QBE="$QBE" sh "$ROOT_DIR/tests/e2e/p162_qbe_leaf_tco/run_e2e.sh"
 PION_QBE="$QBE" sh "$ROOT_DIR/tests/e2e/p163_qbe_tail_merge_tbz/run_e2e.sh"
 PION_QBE="$QBE" sh "$ROOT_DIR/tests/e2e/p164_qbe_arm64_rc_stubs_bti/run_e2e.sh"
 PION_QBE="$QBE" sh "$ROOT_DIR/tests/e2e/p165_qbe_amd64_rc_stubs/run_e2e.sh"
