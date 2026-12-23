@@ -76,12 +76,14 @@ typedef struct {
 } FsDispositionInfoEx;
 
 /* NTFS POSIX-semantics rename replacing a target briefly exposes
- * STATUS_DELETE_PENDING (0xC0000056), which Win32 maps to ERROR_ACCESS_DENIED
+ * STATUS_DELETE_PENDING (0xC0000056) or STATUS_FILE_DELETED (0xC0000123)
+ * while the old FCB is being torn down; Win32 maps both to ERROR_ACCESS_DENIED
  * (5). Query ntdll!RtlGetLastNtStatus (reads TEB->LastStatusValue, no syscall)
- * so transient delete-pending opens/renames retry with bounded backoff
+ * so transient delete/replace-window opens/renames retry with bounded backoff
  * (12 retries, requested Sleep backoff totaling 352 ms) while genuine
  * STATUS_ACCESS_DENIED (0xC0000022) fails immediately with 0 delay. */
 #define FS_STATUS_DELETE_PENDING 0xC0000056u
+#define FS_STATUS_FILE_DELETED 0xC0000123u
 #define FS_DELETE_PENDING_RETRIES 12
 static const DWORD k_delete_pending_delays_ms[FS_DELETE_PENDING_RETRIES] = { 0, 1, 1, 2, 4, 8, 16, 32, 32, 64, 64, 128 };
 
@@ -105,10 +107,11 @@ static FsRtlGetLastNtStatusFn resolve_rtl_last_ntstatus(void) {
     return (FsRtlGetLastNtStatusFn)(uintptr_t)p;
 }
 
-/* Test seam: `pionc test std/fs` (csrc/fs_test_win.c) installs a callback
- * invoked on each STATUS_DELETE_PENDING retry before Sleep. Always NULL in
- * normal programs. */
+/* Test seams: `pionc test std/fs` (csrc/fs_test_win.c) installs callbacks
+ * invoked on each transient retry before Sleep and to inject NTSTATUS values
+ * (such as STATUS_FILE_DELETED). Always NULL in normal programs. */
 void (*pion_fs_std_delete_pending_hook)(int attempt) = NULL;
+uint32_t (*pion_fs_std_ntstatus_hook)(void) = NULL;
 
 #define FS_DENIED_CTX_CAP 128
 
@@ -117,16 +120,23 @@ void (*pion_fs_std_delete_pending_hook)(int attempt) = NULL;
  * the caller's context on terminal failure. */
 static int retry_denied(FsRtlGetLastNtStatusFn get_ntstatus, int allow_retry, int retries,
                         const char *prefix, char ctx[FS_DENIED_CTX_CAP]) {
-    uint32_t status = get_ntstatus ? (uint32_t)get_ntstatus() : 0;
-    int pending = allow_retry && status == FS_STATUS_DELETE_PENDING;
-    if (pending && retries < FS_DELETE_PENDING_RETRIES) {
+    uint32_t (*nts_hook)(void) = pion_fs_std_ntstatus_hook;
+    int has_ntstatus = (nts_hook != NULL || get_ntstatus != NULL);
+    uint32_t status = nts_hook ? nts_hook() : (get_ntstatus ? (uint32_t)get_ntstatus() : 0);
+    int is_dp = (status == FS_STATUS_DELETE_PENDING);
+    int is_fd = (status == FS_STATUS_FILE_DELETED);
+    int transient = allow_retry && (is_dp || is_fd);
+    if (transient && retries < FS_DELETE_PENDING_RETRIES) {
         if (pion_fs_std_delete_pending_hook) pion_fs_std_delete_pending_hook(retries);
         Sleep(k_delete_pending_delays_ms[retries]);
         return 1;
     }
-    if (get_ntstatus) {
+    if (has_ntstatus) {
+        const char *tag = is_dp ? " (STATUS_DELETE_PENDING)"
+                        : is_fd ? " (STATUS_FILE_DELETED)"
+                        : "";
         snprintf(ctx, FS_DENIED_CTX_CAP, "%s%s (last_ntstatus=0x%08x, retries=%d)",
-                 prefix, pending ? " (STATUS_DELETE_PENDING)" : "", (unsigned)status, retries);
+                 prefix, tag, (unsigned)status, retries);
     } else {
         snprintf(ctx, FS_DENIED_CTX_CAP, "%s (last_ntstatus=unavailable, retries=%d)", prefix, retries);
     }

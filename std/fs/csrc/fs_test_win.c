@@ -171,7 +171,8 @@ int32_t pion_fs_test_make_junction(const char *target, const char *link) {
 }
 
 /* Deterministic Windows contrast test for STATUS_DELETE_PENDING (0xC0000056)
- * vs genuine STATUS_ACCESS_DENIED (0xC0000022) via pion_fs_std_delete_pending_hook
+ * and STATUS_FILE_DELETED (0xC0000123) vs genuine STATUS_ACCESS_DENIED
+ * (0xC0000022) via pion_fs_std_delete_pending_hook / pion_fs_std_ntstatus_hook
  * (synchronous handle control, no wall-clock thresholds):
  *  1a. pion_fs_std_open on transient delete-pending: raw CreateFileW asserts
  *      winerr=5 + ntstatus=0xC0000056; hook closes h_hold on attempt==0;
@@ -180,6 +181,13 @@ int32_t pion_fs_test_make_junction(const char *target, const char *link) {
  *      PermissionDenied (5), hook_calls==12.
  *  1c. pion_fs_std_rename(..., replace=1) over transient delete-pending target:
  *      hook closes h_hold on attempt==0 -> rename succeeds (0), hook_calls==1.
+ *  1d. pion_fs_std_open on transient STATUS_FILE_DELETED (injected 0xC0000123):
+ *      hook closes h_hold and clears ntstatus hook on attempt==0 ->
+ *      NotFound (2), hook_calls==1.
+ *  1e. pion_fs_std_open on persistent STATUS_FILE_DELETED (injected 0xC0000123):
+ *      h_held stays open and ntstatus hook keeps returning 0xC0000123 ->
+ *      PermissionDenied (5), winerr==5, hook_calls==12, diagnostic tagged
+ *      (STATUS_FILE_DELETED).
  *  2.  Genuine read-only STATUS_ACCESS_DENIED: raw CreateFileW asserts
  *      winerr=5 + ntstatus=0xC0000022; pion_fs_std_open(..., FS_O_WRITE) ->
  *      PermissionDenied (5), hook_calls==0.
@@ -189,17 +197,23 @@ extern int64_t pion_fs_std_open(const char *path, int32_t len, int32_t flags, in
 extern int32_t pion_fs_std_rename(const char *from, int32_t flen, const char *to, int32_t tlen,
                                   char *err_buf, int32_t err_cap);
 extern void (*pion_fs_std_delete_pending_hook)(int attempt);
+extern uint32_t (*pion_fs_std_ntstatus_hook)(void);
 
 typedef LONG (WINAPI *TestRtlGetLastNtStatusFn)(void);
 
 static int g_dp_hook_calls = 0;
 static HANDLE g_dp_hook_close_handle = INVALID_HANDLE_VALUE;
 
+static uint32_t fd_test_ntstatus_hook(void) {
+    return 0xC0000123u;
+}
+
 static void dp_test_hook(int attempt) {
     g_dp_hook_calls++;
     if (attempt == 0 && g_dp_hook_close_handle != INVALID_HANDLE_VALUE) {
         CloseHandle(g_dp_hook_close_handle);
         g_dp_hook_close_handle = INVALID_HANDLE_VALUE;
+        pion_fs_std_ntstatus_hook = NULL;
     }
 }
 
@@ -226,15 +240,18 @@ int32_t pion_fs_test_delete_pending_vs_denied(const char *dir) {
         return -1;
     }
 
-    char p1[1024], p2[1024], p3[1024], p4s[1024], p4d[1024];
+    char p1[1024], p2[1024], p3[1024], p4s[1024], p4d[1024], p5[1024], p6[1024];
     int n1 = snprintf(p1, sizeof p1, "%s\\dp_transient.txt", dir);
     int n2 = snprintf(p2, sizeof p2, "%s\\dp_held.txt", dir);
     int n3 = snprintf(p3, sizeof p3, "%s\\ro_denied.txt", dir);
     int n4s = snprintf(p4s, sizeof p4s, "%s\\dp_ren_src.txt", dir);
     int n4d = snprintf(p4d, sizeof p4d, "%s\\dp_ren_dst.txt", dir);
+    int n5 = snprintf(p5, sizeof p5, "%s\\fd_transient.txt", dir);
+    int n6 = snprintf(p6, sizeof p6, "%s\\fd_held.txt", dir);
     if (n1 <= 0 || n1 >= (int)sizeof p1 || n2 <= 0 || n2 >= (int)sizeof p2 ||
         n3 <= 0 || n3 >= (int)sizeof p3 || n4s <= 0 || n4s >= (int)sizeof p4s ||
-        n4d <= 0 || n4d >= (int)sizeof p4d) {
+        n4d <= 0 || n4d >= (int)sizeof p4d || n5 <= 0 || n5 >= (int)sizeof p5 ||
+        n6 <= 0 || n6 >= (int)sizeof p6) {
         return -2;
     }
 
@@ -243,12 +260,16 @@ int32_t pion_fs_test_delete_pending_vs_denied(const char *dir) {
     WCHAR *w3 = to_wide(p3);
     WCHAR *w4s = to_wide(p4s);
     WCHAR *w4d = to_wide(p4d);
-    if (!w1 || !w2 || !w3 || !w4s || !w4d) {
+    WCHAR *w5 = to_wide(p5);
+    WCHAR *w6 = to_wide(p6);
+    if (!w1 || !w2 || !w3 || !w4s || !w4d || !w5 || !w6) {
         free(w1);
         free(w2);
         free(w3);
         free(w4s);
         free(w4d);
+        free(w5);
+        free(w6);
         return -3;
     }
 
@@ -383,6 +404,98 @@ int32_t pion_fs_test_delete_pending_vs_denied(const char *dir) {
         goto done;
     }
 
+    /* 1d. pion_fs_std_open: transient STATUS_FILE_DELETED (0xC0000123) -> NotFound (2), hook_calls == 1. */
+    HANDLE h_fd_hold = CreateFileW(w5, GENERIC_READ | GENERIC_WRITE | DELETE, share_all, NULL,
+                                   CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h_fd_hold == INVALID_HANDLE_VALUE) {
+        rc = -50;
+        goto done;
+    }
+    if (!mark_delete_pending(h_fd_hold)) {
+        CloseHandle(h_fd_hold);
+        rc = -51;
+        goto done;
+    }
+    HANDLE fd_probe = CreateFileW(w5, GENERIC_READ, share_all, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (fd_probe != INVALID_HANDLE_VALUE) {
+        CloseHandle(fd_probe);
+        CloseHandle(h_fd_hold);
+        rc = -52;
+        goto done;
+    }
+    DWORD fd_raw_err = GetLastError();
+    uint32_t fd_raw_nts = (uint32_t)get_ntstatus();
+    if (fd_raw_err != ERROR_ACCESS_DENIED || fd_raw_nts != 0xC0000056u) {
+        fprintf(stderr, "std/fs test: 1d probe got winerr=%lu ntstatus=0x%08x (want 5 / 0xC0000056)\n",
+                (unsigned long)fd_raw_err, fd_raw_nts);
+        CloseHandle(h_fd_hold);
+        rc = -53;
+        goto done;
+    }
+    g_dp_hook_calls = 0;
+    g_dp_hook_close_handle = h_fd_hold;
+    pion_fs_std_ntstatus_hook = fd_test_ntstatus_hook;
+    pion_fs_std_delete_pending_hook = dp_test_hook;
+    memset(err_buf, 0, sizeof err_buf);
+    int64_t fd5 = pion_fs_std_open(p5, (int32_t)n5, 1 /* FS_O_READ */, 0644, err_buf, (int32_t)sizeof err_buf);
+    pion_fs_std_delete_pending_hook = NULL;
+    pion_fs_std_ntstatus_hook = NULL;
+    if (g_dp_hook_close_handle != INVALID_HANDLE_VALUE) {
+        CloseHandle(g_dp_hook_close_handle);
+        g_dp_hook_close_handle = INVALID_HANDLE_VALUE;
+    }
+    if (fd5 >= 0) {
+        CloseHandle((HANDLE)(uintptr_t)fd5);
+        rc = -54;
+        goto done;
+    }
+    int64_t kind5 = -1, code5 = -1;
+    read_ioerr_hdr(err_buf, &kind5, &code5);
+    fprintf(stderr, "std/fs test: 1d transient STATUS_FILE_DELETED open -> kind=%lld winerr=%lld hook_calls=%d\n",
+            (long long)kind5, (long long)code5, g_dp_hook_calls);
+    fflush(stderr);
+    if (kind5 != PION_IOERR_NOT_FOUND || code5 != ERROR_FILE_NOT_FOUND || g_dp_hook_calls != 1) {
+        rc = -55;
+        goto done;
+    }
+
+    /* 1e. pion_fs_std_open: persistent STATUS_FILE_DELETED (0xC0000123) -> PermissionDenied (5), hook_calls == 12. */
+    HANDLE h_fd_held = CreateFileW(w6, GENERIC_READ | GENERIC_WRITE | DELETE, share_all, NULL,
+                                   CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h_fd_held == INVALID_HANDLE_VALUE) {
+        rc = -60;
+        goto done;
+    }
+    if (!mark_delete_pending(h_fd_held)) {
+        CloseHandle(h_fd_held);
+        rc = -61;
+        goto done;
+    }
+    g_dp_hook_calls = 0;
+    g_dp_hook_close_handle = INVALID_HANDLE_VALUE;
+    pion_fs_std_ntstatus_hook = fd_test_ntstatus_hook;
+    pion_fs_std_delete_pending_hook = dp_test_hook;
+    memset(err_buf, 0, sizeof err_buf);
+    int64_t fd6 = pion_fs_std_open(p6, (int32_t)n6, 1 /* FS_O_READ */, 0644, err_buf, (int32_t)sizeof err_buf);
+    pion_fs_std_delete_pending_hook = NULL;
+    pion_fs_std_ntstatus_hook = NULL;
+    CloseHandle(h_fd_held);
+    if (fd6 >= 0) {
+        CloseHandle((HANDLE)(uintptr_t)fd6);
+        rc = -62;
+        goto done;
+    }
+    int64_t kind6 = -1, code6 = -1;
+    read_ioerr_hdr(err_buf, &kind6, &code6);
+    fprintf(stderr, "std/fs test: 1e persistent STATUS_FILE_DELETED open -> kind=%lld winerr=%lld hook_calls=%d\n",
+            (long long)kind6, (long long)code6, g_dp_hook_calls);
+    fflush(stderr);
+    if (kind6 != PION_IOERR_PERMISSION_DENIED || code6 != ERROR_ACCESS_DENIED || g_dp_hook_calls != 12 ||
+        !strstr(err_buf + PION_IOERR_HDR, "CreateFileW failed (STATUS_FILE_DELETED) (last_ntstatus=0xc0000123, retries=12) (winerr=5)")) {
+        rc = -63;
+        goto done;
+    }
+
     /* 2. Genuine STATUS_ACCESS_DENIED (read-only file) -> PermissionDenied (5), hook_calls == 0. */
     HANDLE h_ro = CreateFileW(w3, GENERIC_WRITE, share_all, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
     if (h_ro == INVALID_HANDLE_VALUE) {
@@ -439,6 +552,7 @@ int32_t pion_fs_test_delete_pending_vs_denied(const char *dir) {
 
 done:
     pion_fs_std_delete_pending_hook = NULL;
+    pion_fs_std_ntstatus_hook = NULL;
     if (g_dp_hook_close_handle != INVALID_HANDLE_VALUE) {
         CloseHandle(g_dp_hook_close_handle);
         g_dp_hook_close_handle = INVALID_HANDLE_VALUE;
@@ -448,6 +562,8 @@ done:
     free(w3);
     free(w4s);
     free(w4d);
+    free(w5);
+    free(w6);
     return rc;
 }
 
