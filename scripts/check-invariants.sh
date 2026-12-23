@@ -79,6 +79,22 @@ MAX_LLBC_PIR_MODE = 75            # Bounded pir_mode branches in llbc.pion
 MAX_PIREMIT_FIELDS = 41           # Do not grow PirEmit state machine during P5 retirement
 MAX_PIR_TREE_FNS = 165            # Bounded LBlock/LStmt/LExpr helper fns across pir_*.pion
 PIR_TREE_SIG_RE = re.compile(r"\b(?:LBlock|LStmt|LExpr)\b")
+LOW_HEADROOM_WARN = 250           # Non-fatal [WARN] when any tracked LOC budget has headroom < 250
+
+
+def _check_loc_budget(
+    label: str,
+    val: int,
+    limit: int,
+    err_msg: str,
+    errors: list[str],
+    warnings: list[str],
+    strict_lt: bool = False,
+) -> None:
+    if (val >= limit) if strict_lt else (val > limit):
+        errors.append(err_msg)
+    elif limit - val < LOW_HEADROOM_WARN:
+        warnings.append(f"{label} headroom < {LOW_HEADROOM_WARN} ({val} / {limit}, headroom={limit - val})")
 
 
 CLI_SIG_WRITE_RE = re.compile(r"drv_write_cas_text_atomic\(\s*world\s*,\s*[A-Za-z_.]*(sig|stub)_path\b")
@@ -1050,8 +1066,10 @@ def sh_func_env_leak_self_test() -> list:
     return errs
 
 
-def check_repo(repo_root: str, out_dir: str = "") -> list[str]:
+def check_repo(repo_root: str, out_dir: str = "", warnings: list[str] | None = None) -> list[str]:
     errors: list[str] = []
+    if warnings is None:
+        warnings = []
 
     # 1. Pure-Pion compiler source tree: no MoonBit/Rust/LLVM files or refs.
     comp_dir = os.path.join(repo_root, "compiler", "src")
@@ -1116,10 +1134,9 @@ def check_repo(repo_root: str, out_dir: str = "") -> list[str]:
                         )
 
     for pattern, limit in HOTSPOT_LIMITS.items():
-        if hotspot_loc[pattern] > limit:
-            errors.append(
-                f"[loc-budget] compiler/src/{pattern} is {hotspot_loc[pattern]} non-test LOC (limit <= {limit})"
-            )
+        val = hotspot_loc[pattern]
+        label = f"[loc-budget] compiler/src/{pattern}"
+        _check_loc_budget(label, val, limit, f"{label} is {val} non-test LOC (limit <= {limit})", errors, warnings)
 
     # 2. vendor/qbe constitution guard: no auto-vectorization / wide vector regclass / LLVM,
     # plus total vendor/qbe/**/*.{c,h}, vendor/qbe/spill.c and vendor/qbe/postopt.c LOC ceilings.
@@ -1145,18 +1162,30 @@ def check_repo(repo_root: str, out_dir: str = "") -> list[str]:
                     qbe_spill_loc = n_loc
                 if rel == "vendor/qbe/postopt.c":
                     qbe_postopt_loc = n_loc
-        if qbe_total_loc > MAX_QBE_TOTAL_LOC:
-            errors.append(
-                f"[qbe-budget] total vendor/qbe/*.{{c,h}} LOC is {qbe_total_loc} (limit <= {MAX_QBE_TOTAL_LOC})"
-            )
-        if qbe_spill_loc > MAX_QBE_SPILL_LOC:
-            errors.append(
-                f"[qbe-budget] vendor/qbe/spill.c is {qbe_spill_loc} LOC (limit <= {MAX_QBE_SPILL_LOC})"
-            )
-        if qbe_postopt_loc > MAX_QBE_POSTOPT_LOC:
-            errors.append(
-                f"[qbe-budget] vendor/qbe/postopt.c is {qbe_postopt_loc} LOC (limit <= {MAX_QBE_POSTOPT_LOC})"
-            )
+        _check_loc_budget(
+            "[qbe-budget] total vendor/qbe/*.{c,h}",
+            qbe_total_loc,
+            MAX_QBE_TOTAL_LOC,
+            f"[qbe-budget] total vendor/qbe/*.{{c,h}} LOC is {qbe_total_loc} (limit <= {MAX_QBE_TOTAL_LOC})",
+            errors,
+            warnings,
+        )
+        _check_loc_budget(
+            "[qbe-budget] vendor/qbe/spill.c",
+            qbe_spill_loc,
+            MAX_QBE_SPILL_LOC,
+            f"[qbe-budget] vendor/qbe/spill.c is {qbe_spill_loc} LOC (limit <= {MAX_QBE_SPILL_LOC})",
+            errors,
+            warnings,
+        )
+        _check_loc_budget(
+            "[qbe-budget] vendor/qbe/postopt.c",
+            qbe_postopt_loc,
+            MAX_QBE_POSTOPT_LOC,
+            f"[qbe-budget] vendor/qbe/postopt.c is {qbe_postopt_loc} LOC (limit <= {MAX_QBE_POSTOPT_LOC})",
+            errors,
+            warnings,
+        )
 
     # 3. Runtime layering guard: compiler-only helpers belong in runtime/pion_cli.c, never pion_rt.c.
     rt_c = os.path.join(repo_root, "runtime", "pion_rt.c")
@@ -1225,14 +1254,24 @@ def check_repo(repo_root: str, out_dir: str = "") -> list[str]:
                         if PIR_TREE_SIG_RE.search(sig):
                             pir_tree_fns += 1
                     li += 1
-                if fname == "pir_qbe.pion" and n_loc >= MAX_PIR_QBE_LOC:
-                    errors.append(
-                        f"[pir-budget] compiler/src/core/pir_qbe.pion is {n_loc} LOC (limit < {MAX_PIR_QBE_LOC})"
+                if fname == "pir_qbe.pion":
+                    _check_loc_budget(
+                        "[pir-budget] compiler/src/core/pir_qbe.pion",
+                        n_loc,
+                        MAX_PIR_QBE_LOC,
+                        f"[pir-budget] compiler/src/core/pir_qbe.pion is {n_loc} LOC (limit < {MAX_PIR_QBE_LOC})",
+                        errors,
+                        warnings,
+                        strict_lt=True,
                     )
-        if pir_total_loc > MAX_PIR_TOTAL_LOC:
-            errors.append(
-                f"[pir-budget] total non-test pir_*.pion LOC is {pir_total_loc} (limit <= {MAX_PIR_TOTAL_LOC})"
-            )
+        _check_loc_budget(
+            "[pir-budget] total non-test pir_*.pion",
+            pir_total_loc,
+            MAX_PIR_TOTAL_LOC,
+            f"[pir-budget] total non-test pir_*.pion LOC is {pir_total_loc} (limit <= {MAX_PIR_TOTAL_LOC})",
+            errors,
+            warnings,
+        )
         if pir_tree_fns > MAX_PIR_TREE_FNS:
             errors.append(
                 f"[pir-budget] LBlock/LStmt/LExpr fns in pir_*.pion is {pir_tree_fns} (limit <= {MAX_PIR_TREE_FNS})"
@@ -1244,10 +1283,14 @@ def check_repo(repo_root: str, out_dir: str = "") -> list[str]:
             with open(bridge_p, "r", encoding="utf-8", errors="replace") as f:
                 bridge_src = f.read()
             bridge_loc = len(bridge_src.splitlines())
-            if bridge_loc > MAX_BORROW_CERT_BRIDGE_LOC:
-                errors.append(
-                    f"[borrow-cert-boundary] compiler/src/core/borrow_cert_bridge.pion is {bridge_loc} LOC (limit <= {MAX_BORROW_CERT_BRIDGE_LOC})"
-                )
+            _check_loc_budget(
+                "[borrow-cert-boundary] compiler/src/core/borrow_cert_bridge.pion",
+                bridge_loc,
+                MAX_BORROW_CERT_BRIDGE_LOC,
+                f"[borrow-cert-boundary] compiler/src/core/borrow_cert_bridge.pion is {bridge_loc} LOC (limit <= {MAX_BORROW_CERT_BRIDGE_LOC})",
+                errors,
+                warnings,
+            )
             # Comments, `#|` lines and string / char literals are blanked (line numbers kept).
             bridge_code = _pion_code_only(bridge_src)
             for rx, what in (
@@ -1284,10 +1327,14 @@ def check_repo(repo_root: str, out_dir: str = "") -> list[str]:
                     llbc_loc += 1
                     if "pir_mode" in line:
                         pir_mode_cnt += 1
-            if llbc_loc > MAX_LLBC_LOC:
-                errors.append(
-                    f"[pir-budget] compiler/src/core/llbc.pion is {llbc_loc} LOC (limit <= {MAX_LLBC_LOC})"
-                )
+            _check_loc_budget(
+                "[pir-budget] compiler/src/core/llbc.pion",
+                llbc_loc,
+                MAX_LLBC_LOC,
+                f"[pir-budget] compiler/src/core/llbc.pion is {llbc_loc} LOC (limit <= {MAX_LLBC_LOC})",
+                errors,
+                warnings,
+            )
             if pir_mode_cnt > MAX_LLBC_PIR_MODE:
                 errors.append(
                     f"[pir-budget] compiler/src/core/llbc.pion has {pir_mode_cnt} pir_mode refs (limit <= {MAX_LLBC_PIR_MODE})"
@@ -1299,11 +1346,14 @@ def check_repo(repo_root: str, out_dir: str = "") -> list[str]:
         for fname in qbe_files:
             with open(os.path.join(core_dir, fname), "r", encoding="utf-8", errors="replace") as f:
                 qbe_loc += sum(1 for _ in f)
-        if qbe_loc > MAX_QBE_LOC:
-            errors.append(
-                f"[qbe-budget] compiler/src/core/qbe.pion is {qbe_loc} LOC summed over "
-                f"{', '.join(qbe_files)} (limit <= {MAX_QBE_LOC})"
-            )
+        _check_loc_budget(
+            "[qbe-budget] compiler/src/core/qbe.pion",
+            qbe_loc,
+            MAX_QBE_LOC,
+            f"[qbe-budget] compiler/src/core/qbe.pion is {qbe_loc} LOC summed over {', '.join(qbe_files)} (limit <= {MAX_QBE_LOC})",
+            errors,
+            warnings,
+        )
         # The legacy ceiling above only sees qbe.pion and its qbe_p<N>.pion parts;
         # this one covers every non-test qbe*.pion, so moving code into another
         # qbe_*.pion file cannot step around the budget.
@@ -1312,10 +1362,14 @@ def check_repo(repo_root: str, out_dir: str = "") -> list[str]:
             if fname.startswith("qbe") and fname.endswith(".pion") and not fname.endswith("_test.pion"):
                 with open(os.path.join(core_dir, fname), "r", encoding="utf-8", errors="replace") as f:
                     all_qbe_loc += sum(1 for _ in f)
-        if all_qbe_loc > MAX_ALL_QBE_LOC:
-            errors.append(
-                f"[qbe-budget] total non-test qbe*.pion LOC is {all_qbe_loc} (limit <= {MAX_ALL_QBE_LOC})"
-            )
+        _check_loc_budget(
+            "[qbe-budget] total non-test qbe*.pion",
+            all_qbe_loc,
+            MAX_ALL_QBE_LOC,
+            f"[qbe-budget] total non-test qbe*.pion LOC is {all_qbe_loc} (limit <= {MAX_ALL_QBE_LOC})",
+            errors,
+            warnings,
+        )
 
     # 8.-10. compiler/src/cli seams of the compile-time builtins (SPEC.md §3.3, §6).
     cli_dir = os.path.join(repo_root, "compiler", "src", "cli")
@@ -1759,6 +1813,23 @@ def run_self_test() -> int:
         if not any("[loc-budget] compiler/src/core/borrow*.pion is 4751 non-test LOC (limit <= 4750)" in e for e in errs):
             print(f"FAIL self-test: failed to catch core/borrow*.pion 4751 LOC overflow: {errs}", file=sys.stderr)
             return 1
+        # Case 15: non-fatal headroom < 250 warning (249 warns, 250 does not, neither errors).
+        with open(borrow_a_f, "w") as f:
+            f.write("\n" * 2250)
+        with open(borrow_b_f, "w") as f:
+            f.write("\n" * (4750 - 2250 - LOW_HEADROOM_WARN))
+        warns: list[str] = []
+        errs = check_repo(tmp, warnings=warns)
+        if any("[loc-budget] compiler/src/core/borrow*.pion" in e for e in errs) or any("borrow*.pion" in w for w in warns):
+            print(f"FAIL self-test: headroom == {LOW_HEADROOM_WARN} should not warn or error: errs={errs} warns={warns}", file=sys.stderr)
+            return 1
+        with open(borrow_b_f, "a") as f:
+            f.write("\n")
+        warns = []
+        errs = check_repo(tmp, warnings=warns)
+        if any("[loc-budget] compiler/src/core/borrow*.pion" in e for e in errs) or not any("borrow*.pion" in w and "headroom < 250" in w for w in warns):
+            print(f"FAIL self-test: headroom == {LOW_HEADROOM_WARN - 1} must warn without error: errs={errs} warns={warns}", file=sys.stderr)
+            return 1
         os.remove(borrow_a_f)
         os.remove(borrow_b_f)
         os.remove(borrow_test_f)
@@ -1794,7 +1865,10 @@ def main(argv: list[str]) -> int:
         i += 1
     if not repo_root:
         repo_root = os.getcwd()
-    errs = check_repo(repo_root, out_dir)
+    warnings: list[str] = []
+    errs = check_repo(repo_root, out_dir, warnings=warnings)
+    for w in warnings:
+        print(f"[WARN] {w}", file=sys.stderr)
     if errs:
         for e in errs:
             print(f"INVARIANT VIOLATION: {e}", file=sys.stderr)

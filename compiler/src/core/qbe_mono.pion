@@ -302,15 +302,18 @@ fn qbe_request_mono(
 }
 
 ///|
-fn qbe_struct_body_has_map(
+fn qbe_cached_nominal_walk(
   g : QbeGen,
-  sname : String,
+  is_struct : Bool,
+  is_map : Bool,
+  name : String,
   seen : Map[String, Bool],
   seen_list : Array[String],
   mut hit_cycle : Bool,
 ) -> Bool {
-  let ckey = "S|" + g.mono_pkg + "|" + sname
-  match g.ty_has_map_cache.get(ckey) {
+  let cache = if is_map { g.ty_has_map_cache } else { g.ty_has_array_cache }
+  let ckey = (if is_struct { "S|" } else { "E|" }) + g.mono_pkg + "|" + name
+  match cache.get(ckey) {
     Some(cached) => return cached
     None => ()
   }
@@ -318,32 +321,80 @@ fn qbe_struct_body_has_map(
     hit_cycle = true
     return false
   }
-  match qbe_lookup_struct_info_with_pkg(g, sname) {
-    Some((sinfo, sub_pkg)) => {
-      seen.set(ckey, true)
-      seen_list.push(ckey)
-      let saved_pkg = g.mono_pkg
-      g.mono_pkg = sub_pkg
-      let mut sub_cycle = false
-      let mut fi = 0
-      while fi < sinfo.field_tys.length() {
-        if qbe_ty_has_map_walk(g, sinfo.field_tys[fi], seen, seen_list, mut sub_cycle) {
-          g.mono_pkg = saved_pkg
-          g.ty_has_map_cache.set(ckey, true)
-          return true
+  let mut sub_cycle = false
+  let found = if is_struct {
+    match qbe_lookup_struct_info_with_pkg(g, name) {
+      Some((sinfo, sub_pkg)) => {
+        seen.set(ckey, true)
+        seen_list.push(ckey)
+        let saved_pkg = g.mono_pkg
+        g.mono_pkg = sub_pkg
+        let mut hit = false
+        let mut fi = 0
+        while fi < sinfo.field_tys.length() {
+          let w = if is_map {
+            qbe_ty_has_map_walk(g, sinfo.field_tys[fi], seen, seen_list, mut sub_cycle)
+          } else {
+            qbe_ty_has_array_walk(g, sinfo.field_tys[fi], seen, seen_list, mut sub_cycle)
+          }
+          if w { hit = true; break }
+          fi = fi + 1
         }
-        fi = fi + 1
+        g.mono_pkg = saved_pkg
+        hit
       }
-      g.mono_pkg = saved_pkg
-      if sub_cycle {
-        hit_cycle = true
-      } else {
-        g.ty_has_map_cache.set(ckey, false)
-      }
-      false
+      None => return false
     }
-    None => false
+  } else {
+    match qbe_lookup_enum_info_with_pkg(g, name) {
+      Some((einfo, sub_pkg)) => {
+        seen.set(ckey, true)
+        seen_list.push(ckey)
+        let saved_pkg = g.mono_pkg
+        g.mono_pkg = sub_pkg
+        let mut hit = false
+        let mut vi = 0
+        while vi < einfo.variants.length() && !hit {
+          let v = einfo.variants[vi]
+          let mut fi = 0
+          while fi < v.field_tys.length() {
+            let w = if is_map {
+              qbe_ty_has_map_walk(g, v.field_tys[fi], seen, seen_list, mut sub_cycle)
+            } else {
+              qbe_ty_has_array_walk(g, v.field_tys[fi], seen, seen_list, mut sub_cycle)
+            }
+            if w { hit = true; break }
+            fi = fi + 1
+          }
+          vi = vi + 1
+        }
+        g.mono_pkg = saved_pkg
+        hit
+      }
+      None => return false
+    }
   }
+  if found {
+    cache.set(ckey, true)
+    true
+  } else if sub_cycle {
+    hit_cycle = true
+    false
+  } else {
+    cache.set(ckey, false)
+    false
+  }
+}
+
+///|
+fn qbe_struct_body_has_map(
+  g : QbeGen,
+  sname : String,
+  seen : Map[String, Bool],
+  seen_list : Array[String],
+  mut hit_cycle : Bool,
+) -> Bool {
+  qbe_cached_nominal_walk(g, true, true, sname, seen, seen_list, mut hit_cycle)
 }
 
 ///|
@@ -354,46 +405,7 @@ fn qbe_enum_body_has_map(
   seen_list : Array[String],
   mut hit_cycle : Bool,
 ) -> Bool {
-  let ckey = "E|" + g.mono_pkg + "|" + ename
-  match g.ty_has_map_cache.get(ckey) {
-    Some(cached) => return cached
-    None => ()
-  }
-  if seen.contains(ckey) {
-    hit_cycle = true
-    return false
-  }
-  match qbe_lookup_enum_info_with_pkg(g, ename) {
-    Some((einfo, sub_pkg)) => {
-      seen.set(ckey, true)
-      seen_list.push(ckey)
-      let saved_pkg = g.mono_pkg
-      g.mono_pkg = sub_pkg
-      let mut sub_cycle = false
-      let mut vi = 0
-      while vi < einfo.variants.length() {
-        let v = einfo.variants[vi]
-        let mut fi = 0
-        while fi < v.field_tys.length() {
-          if qbe_ty_has_map_walk(g, v.field_tys[fi], seen, seen_list, mut sub_cycle) {
-            g.mono_pkg = saved_pkg
-            g.ty_has_map_cache.set(ckey, true)
-            return true
-          }
-          fi = fi + 1
-        }
-        vi = vi + 1
-      }
-      g.mono_pkg = saved_pkg
-      if sub_cycle {
-        hit_cycle = true
-      } else {
-        g.ty_has_map_cache.set(ckey, false)
-      }
-      false
-    }
-    None => false
-  }
+  qbe_cached_nominal_walk(g, false, true, ename, seen, seen_list, mut hit_cycle)
 }
 
 ///|
@@ -877,41 +889,7 @@ fn qbe_struct_body_has_array(
   seen_list : Array[String],
   mut hit_cycle : Bool,
 ) -> Bool {
-  let ckey = "S|" + g.mono_pkg + "|" + sname
-  match g.ty_has_array_cache.get(ckey) {
-    Some(cached) => return cached
-    None => ()
-  }
-  if seen.contains(ckey) {
-    hit_cycle = true
-    return false
-  }
-  match qbe_lookup_struct_info_with_pkg(g, sname) {
-    Some((sinfo, sub_pkg)) => {
-      seen.set(ckey, true)
-      seen_list.push(ckey)
-      let saved_pkg = g.mono_pkg
-      g.mono_pkg = sub_pkg
-      let mut sub_cycle = false
-      let mut fi = 0
-      while fi < sinfo.field_tys.length() {
-        if qbe_ty_has_array_walk(g, sinfo.field_tys[fi], seen, seen_list, mut sub_cycle) {
-          g.mono_pkg = saved_pkg
-          g.ty_has_array_cache.set(ckey, true)
-          return true
-        }
-        fi = fi + 1
-      }
-      g.mono_pkg = saved_pkg
-      if sub_cycle {
-        hit_cycle = true
-      } else {
-        g.ty_has_array_cache.set(ckey, false)
-      }
-      false
-    }
-    None => false
-  }
+  qbe_cached_nominal_walk(g, true, false, sname, seen, seen_list, mut hit_cycle)
 }
 
 ///|
@@ -922,46 +900,7 @@ fn qbe_enum_body_has_array(
   seen_list : Array[String],
   mut hit_cycle : Bool,
 ) -> Bool {
-  let ckey = "E|" + g.mono_pkg + "|" + ename
-  match g.ty_has_array_cache.get(ckey) {
-    Some(cached) => return cached
-    None => ()
-  }
-  if seen.contains(ckey) {
-    hit_cycle = true
-    return false
-  }
-  match qbe_lookup_enum_info_with_pkg(g, ename) {
-    Some((einfo, sub_pkg)) => {
-      seen.set(ckey, true)
-      seen_list.push(ckey)
-      let saved_pkg = g.mono_pkg
-      g.mono_pkg = sub_pkg
-      let mut sub_cycle = false
-      let mut vi = 0
-      while vi < einfo.variants.length() {
-        let v = einfo.variants[vi]
-        let mut fi = 0
-        while fi < v.field_tys.length() {
-          if qbe_ty_has_array_walk(g, v.field_tys[fi], seen, seen_list, mut sub_cycle) {
-            g.mono_pkg = saved_pkg
-            g.ty_has_array_cache.set(ckey, true)
-            return true
-          }
-          fi = fi + 1
-        }
-        vi = vi + 1
-      }
-      g.mono_pkg = saved_pkg
-      if sub_cycle {
-        hit_cycle = true
-      } else {
-        g.ty_has_array_cache.set(ckey, false)
-      }
-      false
-    }
-    None => false
-  }
+  qbe_cached_nominal_walk(g, false, false, ename, seen, seen_list, mut hit_cycle)
 }
 
 ///|
@@ -1957,20 +1896,7 @@ fn qbe_ty_has_sync_or_map(
       }
       seen.set(sk, true)
       match qbe_lookup_struct_info_with_pkg(g, sname) {
-        Some((sinfo, sub_pkg)) => {
-          let saved_pkg = g.mono_pkg
-          g.mono_pkg = sub_pkg
-          let mut fi = 0
-          while fi < sinfo.field_tys.length() {
-            if qbe_ty_has_sync_or_map(g, sinfo.field_tys[fi], depth + 1, seen) {
-              g.mono_pkg = saved_pkg
-              return true
-            }
-            fi = fi + 1
-          }
-          g.mono_pkg = saved_pkg
-          false
-        }
+        Some((sinfo, sub_pkg)) => qbe_any_struct_field_in(g, sinfo, sub_pkg, fn(ft) { qbe_ty_has_sync_or_map(g, ft, depth + 1, seen) })
         None => false
       }
     }
@@ -1988,25 +1914,7 @@ fn qbe_ty_has_sync_or_map(
       }
       seen.set(ek, true)
       match qbe_lookup_enum_info_with_pkg(g, ename) {
-        Some((einfo, sub_pkg)) => {
-          let saved_pkg = g.mono_pkg
-          g.mono_pkg = sub_pkg
-          let mut vi = 0
-          while vi < einfo.variants.length() {
-            let v = einfo.variants[vi]
-            let mut fi = 0
-            while fi < v.field_tys.length() {
-              if qbe_ty_has_sync_or_map(g, v.field_tys[fi], depth + 1, seen) {
-                g.mono_pkg = saved_pkg
-                return true
-              }
-              fi = fi + 1
-            }
-            vi = vi + 1
-          }
-          g.mono_pkg = saved_pkg
-          false
-        }
+        Some((einfo, sub_pkg)) => qbe_any_enum_field_in(g, einfo, sub_pkg, fn(ft) { qbe_ty_has_sync_or_map(g, ft, depth + 1, seen) })
         None => false
       }
     }
@@ -2044,44 +1952,7 @@ fn qbe_type_expr_has_sync_or_map(
         return false
       }
       seen.set(nk, true)
-      match qbe_lookup_struct_info_with_pkg(g, rname) {
-        Some((sinfo, sub_pkg)) => {
-          let saved_pkg = g.mono_pkg
-          g.mono_pkg = sub_pkg
-          let mut fi = 0
-          while fi < sinfo.field_tys.length() {
-            if qbe_ty_has_sync_or_map(g, sinfo.field_tys[fi], depth + 1, seen) {
-              g.mono_pkg = saved_pkg
-              return true
-            }
-            fi = fi + 1
-          }
-          g.mono_pkg = saved_pkg
-        }
-        None => ()
-      }
-      match qbe_lookup_enum_info_with_pkg(g, rname) {
-        Some((einfo, sub_pkg)) => {
-          let saved_pkg = g.mono_pkg
-          g.mono_pkg = sub_pkg
-          let mut vi = 0
-          while vi < einfo.variants.length() {
-            let v = einfo.variants[vi]
-            let mut fi = 0
-            while fi < v.field_tys.length() {
-              if qbe_ty_has_sync_or_map(g, v.field_tys[fi], depth + 1, seen) {
-                g.mono_pkg = saved_pkg
-                return true
-              }
-              fi = fi + 1
-            }
-            vi = vi + 1
-          }
-          g.mono_pkg = saved_pkg
-        }
-        None => ()
-      }
-      false
+      qbe_any_nominal_field(g, rname, fn(ft) { qbe_ty_has_sync_or_map(g, ft, depth + 1, seen) })
     }
     TyTuple(elems, _) => {
       let mut i = 0
