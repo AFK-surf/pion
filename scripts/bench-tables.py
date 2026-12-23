@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """Renders the benchmark tables of README.md and benchmarks/README.md from benchmarks/results/*.json.
 
-    python3 scripts/bench-tables.py --write                      # after replacing a results file with a new run
-    python3 scripts/bench-tables.py --check                      # self-test + checksum + freshness + table check (CI)
-    python3 scripts/bench-tables.py --check-freshness            # checksum + workload_hashes freshness checks only
-    python3 scripts/bench-tables.py --stamp-hashes <res> [paths] # record SHA-256 workload_hashes in a results JSON
-    python3 scripts/bench-tables.py --self-test                  # fast in-memory / tempdir self-test
+    python3 scripts/bench-tables.py --write                                   # after replacing a results file with a new run
+    python3 scripts/bench-tables.py --check                                   # self-test + checksum + freshness + table check (CI)
+    python3 scripts/bench-tables.py --check-freshness                         # checksum + workload_hashes freshness checks only
+    python3 scripts/bench-tables.py --stamp-hashes <res> [--suite <s>] [paths] # record SHA-256 workload_hashes in a results JSON
+    python3 scripts/bench-tables.py --self-test                               # fast in-memory / tempdir self-test
 
 A table lives between `<!-- bench-table:NAME -->` and `<!-- /bench-table -->`; everything between
 the two markers is generated, so a number in a table cannot drift from the results file. The prose
@@ -482,6 +482,158 @@ TABLE_SOURCES = {
     "packages-short": ("packages.linux-x86_64.json",),
     "v2-sizes": ("v2-sizes.darwin-arm64.json",),
 }
+TABLE_SOURCE_FILES = frozenset(src for srcs in TABLE_SOURCES.values() for src in srcs)
+
+CLASSIC_SOURCE_BENCHES = (
+    "hello",
+    "nbody",
+    "binarytrees",
+    "spectralnorm",
+    "fannkuchredux",
+    "mandelbrot_mt",
+    "hashmap_str",
+)
+V2_SOURCE_BENCHES = ("json_query", "bytecode_vm", "mt_log_pipeline")
+
+_V2_WORKLOAD_SPECS = tuple(
+    sorted(
+        [
+            "scripts/bench-v2-exec.sh",
+            "benchmarks/tools/bench_measure.c",
+            "benchmarks/v2/tools/gen_v2_data.c",
+            "benchmarks/v2/moonbit/moon.mod",
+        ]
+        + [
+            p
+            for b in V2_SOURCE_BENCHES
+            for p in (
+                f"benchmarks/v2/c/{b}.c",
+                f"benchmarks/v2/go/{b}.go",
+                f"benchmarks/v2/pion/{b}.pion",
+                f"benchmarks/v2/rust/{b}.rs",
+                f"benchmarks/v2/zig/{b}.zig",
+            )
+        ]
+    )
+)
+
+# Authoritative repo-relative workload sources, drivers, and measurement/assembly
+# scripts for each benchmark suite. Generated result JSONs stamp SHA-256 digests
+# for these files, and check_freshness() enforces them on non-historical results.
+SUITE_WORKLOAD_SPECS = {
+    "classic": tuple(
+        sorted(
+            [
+                "scripts/bench.sh",
+                "benchmarks/tools/bench_measure.c",
+                "benchmarks/tools/gen_compile_bench.c",
+                "benchmarks/moonbit/moon.mod",
+            ]
+            + [
+                p
+                for b in CLASSIC_SOURCE_BENCHES
+                for p in (
+                    f"benchmarks/c/{b}.c",
+                    f"benchmarks/go/{b}.go",
+                    f"benchmarks/pion/{b}.pion",
+                    f"benchmarks/rust/{b}.rs",
+                    f"benchmarks/zig/{b}.zig",
+                    f"benchmarks/moonbit/src/{b}/main.mbt",
+                    f"benchmarks/moonbit/src/{b}/moon.pkg",
+                )
+            ]
+        )
+    ),
+    "http_service": (
+        "benchmarks/http_service/go/go.mod",
+        "benchmarks/http_service/go/main.go",
+        "benchmarks/http_service/rust/Cargo.lock",
+        "benchmarks/http_service/rust/Cargo.toml",
+        "benchmarks/http_service/rust/src/main.rs",
+        "benchmarks/tools/bench_measure.c",
+        "examples/http_event_server/bench_c1000.c",
+        "examples/http_event_server/pion.toml",
+        "examples/http_event_server/src/kv.pion",
+        "examples/http_event_server/src/main.pion",
+        "scripts/bench-http-service.sh",
+    ),
+    "packages": (
+        "benchmarks/packages/assemble.py",
+        "benchmarks/packages/libwebp_decode_bench.c",
+        "scripts/bench-packages.sh",
+    ),
+    "ci_loop": (
+        "benchmarks/ci_loop/assemble.py",
+        "benchmarks/ci_loop/deps.py",
+        "benchmarks/ci_loop/gate.sh",
+        "benchmarks/ci_loop/loop.py",
+        "benchmarks/ci_loop/same_program.py",
+        "benchmarks/ci_loop/scale.py",
+    ),
+    "v2_sizes": _V2_WORKLOAD_SPECS,
+    "v2_exec": _V2_WORKLOAD_SPECS,
+    "v2_compile": (
+        "benchmarks/tools/bench_measure.c",
+        "benchmarks/v2/tools/gen_scale50k.c",
+        "scripts/bench-v2-compile.sh",
+    ),
+    "cli_rosetta": (
+        "benchmarks/cli_rosetta/SPEC.md",
+        "benchmarks/cli_rosetta/c/relman_min.c",
+        "benchmarks/cli_rosetta/check.py",
+        "benchmarks/cli_rosetta/go_cobra/common.go",
+        "benchmarks/cli_rosetta/go_cobra/go.mod",
+        "benchmarks/cli_rosetta/go_cobra/go.sum",
+        "benchmarks/cli_rosetta/go_cobra/main.go",
+        "benchmarks/cli_rosetta/go_flag/common.go",
+        "benchmarks/cli_rosetta/go_flag/go.mod",
+        "benchmarks/cli_rosetta/go_flag/main.go",
+        "benchmarks/cli_rosetta/launch.c",
+        "benchmarks/cli_rosetta/pion_argp/pion.lock",
+        "benchmarks/cli_rosetta/pion_argp/pion.toml",
+        "benchmarks/cli_rosetta/pion_argp/src/main.pion",
+        "benchmarks/cli_rosetta/pion_lex/pion.lock",
+        "benchmarks/cli_rosetta/pion_lex/pion.toml",
+        "benchmarks/cli_rosetta/pion_lex/src/main.pion",
+        "benchmarks/cli_rosetta/pion_noargs/pion.toml",
+        "benchmarks/cli_rosetta/pion_noargs/src/main.pion",
+        "benchmarks/cli_rosetta/pion_small/pion.lock",
+        "benchmarks/cli_rosetta/pion_small/pion.toml",
+        "benchmarks/cli_rosetta/pion_small/src/main.pion",
+        "benchmarks/cli_rosetta/run.py",
+        "benchmarks/cli_rosetta/rust_clap/Cargo.lock",
+        "benchmarks/cli_rosetta/rust_clap/Cargo.toml",
+        "benchmarks/cli_rosetta/rust_clap/src/main.rs",
+        "benchmarks/cli_rosetta/rust_lexopt/Cargo.lock",
+        "benchmarks/cli_rosetta/rust_lexopt/Cargo.toml",
+        "benchmarks/cli_rosetta/rust_lexopt/src/main.rs",
+        "benchmarks/cli_rosetta/zig/main.zig",
+        "examples/relman-min/pion.lock",
+        "examples/relman-min/pion.toml",
+        "examples/relman-min/src/main.pion",
+    ),
+}
+
+RESULT_PREFIX_SUITES = (
+    ("classic.", "classic"),
+    ("http-service.", "http_service"),
+    ("packages.", "packages"),
+    ("ci-loop.", "ci_loop"),
+    ("v2-sizes.", "v2_sizes"),
+    ("v2-exec-", "v2_exec"),
+    ("v2-compile-", "v2_compile"),
+    ("cli-rosetta-", "cli_rosetta"),
+)
+
+
+def suite_for_result(name, doc):
+    suite = doc.get("suite")
+    if isinstance(suite, str) and suite in SUITE_WORKLOAD_SPECS:
+        return suite
+    for prefix, mapped in RESULT_PREFIX_SUITES:
+        if name.startswith(prefix):
+            return mapped
+    return None
 
 
 def sha256_file(path):
@@ -527,7 +679,7 @@ def check_checksums(results_dir=RESULTS, names=CLASSIC_FILES):
 
 
 def check_freshness(results_dir=RESULTS, root_dir=ROOT):
-    """Check optional workload_hashes / historical / stale_reason metadata across results/*.json."""
+    """Enforce workload_hashes freshness for non-historical results/*.json files."""
     errs = []
     historical = {}
     for name in sorted(os.listdir(results_dir)):
@@ -548,12 +700,36 @@ def check_freshness(results_dir=RESULTS, root_dir=ROOT):
             reason = ""
         if hist:
             historical[name] = reason
+        suite = suite_for_result(name, doc)
+        required = SUITE_WORKLOAD_SPECS.get(suite, ()) if suite else ()
+        is_tracked = name in TABLE_SOURCE_FILES or bool(required)
         wh = doc.get("workload_hashes")
         if wh is None:
+            if not hist and is_tracked:
+                errs.append(
+                    f"bench-tables: {name}: missing required `workload_hashes` "
+                    '(rerun the benchmark suite to bind source hashes, or mark it "historical": true)'
+                )
             continue
         if not isinstance(wh, dict):
             errs.append(f"bench-tables: {name}: `workload_hashes` must be an object mapping repo path to sha256")
             continue
+        if not hist and is_tracked and not wh:
+            errs.append(
+                f"bench-tables: {name}: `workload_hashes` must be non-empty "
+                '(rerun the benchmark suite to bind source hashes, or mark it "historical": true)'
+            )
+            continue
+        if not hist and required:
+            missing_req = [rel for rel in required if rel not in wh]
+            if missing_req:
+                sample = ", ".join(missing_req[:5])
+                if len(missing_req) > 5:
+                    sample += f", ... ({len(missing_req)} total)"
+                errs.append(
+                    f"bench-tables: {name}: `workload_hashes` missing required {suite} file(s): {sample}; "
+                    'rerun the benchmark suite or mark it "historical": true'
+                )
         drifted = []
         for rel, want in sorted(wh.items()):
             if not isinstance(want, str) or not SHA256_RE.match(want):
@@ -599,7 +775,7 @@ def render_block(name, classic, http, historical=None):
     return body
 
 
-def stamp_hashes(result_path, file_args=None, root_dir=ROOT):
+def stamp_hashes(result_path, file_args=None, root_dir=ROOT, suite=None):
     with open(result_path, encoding="utf-8") as f:
         doc = json.load(f)
     if not isinstance(doc, dict):
@@ -614,10 +790,17 @@ def stamp_hashes(result_path, file_args=None, root_dir=ROOT):
             if not os.path.isfile(full):
                 raise ValueError(f"workload file not found: {raw}")
             rels.append(os.path.relpath(full, root_abs).replace(os.sep, "/"))
+    elif suite is not None:
+        if suite not in SUITE_WORKLOAD_SPECS:
+            raise ValueError(f"unknown suite {suite!r}; expected one of: {', '.join(sorted(SUITE_WORKLOAD_SPECS))}")
+        rels = list(SUITE_WORKLOAD_SPECS[suite])
     elif isinstance(doc.get("workload_hashes"), dict) and doc["workload_hashes"]:
         rels = sorted(doc["workload_hashes"].keys())
     else:
-        raise ValueError(f"{result_path}: no workload_hashes keys present; pass workload paths after result JSON")
+        inferred = suite_for_result(os.path.basename(result_path), doc)
+        if inferred is None:
+            raise ValueError(f"{result_path}: no workload_hashes keys present and suite unknown; pass --suite or workload paths")
+        rels = list(SUITE_WORKLOAD_SPECS[inferred])
     hashes = {}
     for rel in sorted(set(rels)):
         full = safe_rel_path(rel, root_dir)
@@ -662,27 +845,44 @@ def _sample_classic(checksum_override=None, extra=None):
     return doc
 
 
+def _populate_suite_files(root_dir, suite):
+    hashes = {}
+    for rel in SUITE_WORKLOAD_SPECS[suite]:
+        full = os.path.join(root_dir, *rel.split("/"))
+        os.makedirs(os.path.dirname(full), exist_ok=True)
+        with open(full, "w", encoding="utf-8") as f:
+            f.write(f"// fixture {rel}\n")
+        hashes[rel] = sha256_file(full)
+    return hashes
+
+
 def self_test(quiet=False):
     global RESULTS
     t0 = time.time()
     cases = 0
     saved_results = RESULTS
     try:
+        # 0. Every path in SUITE_WORKLOAD_SPECS exists in the real repository.
+        for suite, rels in sorted(SUITE_WORKLOAD_SPECS.items()):
+            assert rels, f"empty SUITE_WORKLOAD_SPECS[{suite!r}]"
+            for rel in rels:
+                full = safe_rel_path(rel, ROOT)
+                assert full is not None and os.path.isfile(full), (suite, rel)
+        cases += 1
+
         with tempfile.TemporaryDirectory() as td:
             res = os.path.join(td, "benchmarks", "results")
-            bench_dir = os.path.join(td, "benchmarks", "c")
             os.makedirs(res)
-            os.makedirs(bench_dir)
-            src = os.path.join(bench_dir, "nbody.c")
-            with open(src, "w", encoding="utf-8") as f:
-                f.write("int main(void) { return 0; }\n")
-            good_hash = sha256_file(src)
+            classic_hashes = _populate_suite_files(td, "classic")
+            nbody_rel = "benchmarks/c/nbody.c"
+            src = os.path.join(td, *nbody_rel.split("/"))
+            good_hash = classic_hashes[nbody_rel]
             c_path = os.path.join(res, "classic.linux-x86_64.json")
             z_path = os.path.join(res, "classic.linux-x86_64.zen4.json")
 
-            # 1. Valid data (including null checksum for 1T mandelbrot_4t) passes.
-            _write_json(c_path, _sample_classic(extra={"workload_hashes": {"benchmarks/c/nbody.c": good_hash}}))
-            _write_json(z_path, _sample_classic())
+            # 1. Valid data (full classic workload_hashes, null checksum for 1T mandelbrot_4t) passes.
+            _write_json(c_path, _sample_classic(extra={"suite": "classic", "workload_hashes": dict(classic_hashes)}))
+            _write_json(z_path, _sample_classic(extra={"suite": "classic", "workload_hashes": dict(classic_hashes)}))
             errs = check_checksums(res)
             ferrs, hist = check_freshness(res, td)
             assert not errs and not ferrs and not hist, (errs, ferrs, hist)
@@ -692,28 +892,55 @@ def self_test(quiet=False):
             cases += 1
 
             # 2. Cross-language checksum drift is rejected in both classic files.
-            _write_json(z_path, _sample_classic(checksum_override=("nbody", "pion", "BAD-SUM")))
+            _write_json(z_path, _sample_classic(checksum_override=("nbody", "pion", "BAD-SUM"), extra={"suite": "classic", "workload_hashes": dict(classic_hashes)}))
             errs = check_checksums(res)
             assert len(errs) == 1 and "classic.linux-x86_64.zen4.json" in errs[0] and "nbody" in errs[0] and "pion='BAD-SUM'" in errs[0], errs
-            _write_json(z_path, _sample_classic())
+            _write_json(z_path, _sample_classic(extra={"suite": "classic", "workload_hashes": dict(classic_hashes)}))
             cases += 1
 
-            # 3. Drifted workload_hashes without historical=true is rejected.
+            # 3. Non-historical TABLE_SOURCES result missing workload_hashes (or empty {}) is rejected.
+            _write_json(c_path, _sample_classic(extra={"suite": "classic"}))
+            ferrs, _ = check_freshness(res, td)
+            assert len(ferrs) == 1 and "missing required `workload_hashes`" in ferrs[0] and "classic.linux-x86_64.json" in ferrs[0], ferrs
+            _write_json(c_path, _sample_classic(extra={"suite": "classic", "workload_hashes": {}}))
+            ferrs, _ = check_freshness(res, td)
+            assert len(ferrs) == 1 and "must be non-empty" in ferrs[0] and "classic.linux-x86_64.json" in ferrs[0], ferrs
+            cases += 1
+
+            # 4. Incomplete workload_hashes missing a required suite file is rejected.
+            partial = dict(classic_hashes)
+            partial.pop(nbody_rel)
+            _write_json(c_path, _sample_classic(extra={"suite": "classic", "workload_hashes": partial}))
+            ferrs, _ = check_freshness(res, td)
+            assert len(ferrs) == 1 and "missing required classic file(s)" in ferrs[0] and nbody_rel in ferrs[0], ferrs
+            cases += 1
+
+            # 5. Drifted workload_hashes without historical=true is rejected for both classic files.
+            _write_json(c_path, _sample_classic(extra={"suite": "classic", "workload_hashes": dict(classic_hashes)}))
             with open(src, "w", encoding="utf-8") as f:
                 f.write("int main(void) { return 1; }\n")
             ferrs, hist = check_freshness(res, td)
-            assert len(ferrs) == 1 and "historical" in ferrs[0] and "benchmarks/c/nbody.c" in ferrs[0], ferrs
+            assert (
+                len(ferrs) == 2
+                and any("classic.linux-x86_64.json" in e and nbody_rel in e and "historical" in e for e in ferrs)
+                and any("classic.linux-x86_64.zen4.json" in e and nbody_rel in e and "historical" in e for e in ferrs)
+            ), ferrs
             cases += 1
 
-            # 4. Unsafe traversal and missing workload path are rejected.
-            _write_json(c_path, _sample_classic(extra={"workload_hashes": {"../escape.c": good_hash, "benchmarks/c/missing.c": good_hash}}))
+            # 6. Unsafe traversal and missing workload path are rejected.
+            with open(src, "w", encoding="utf-8") as f:
+                f.write("// fixture benchmarks/c/nbody.c\n")
+            bad_hashes = dict(classic_hashes)
+            bad_hashes["../escape.c"] = good_hash
+            bad_hashes["benchmarks/c/missing.c"] = good_hash
+            _write_json(c_path, _sample_classic(extra={"suite": "classic", "workload_hashes": bad_hashes}))
             ferrs, _ = check_freshness(res, td)
             assert len(ferrs) == 2 and any("unsafe" in e for e in ferrs) and any("missing" in e for e in ferrs), ferrs
             cases += 1
 
-            # 5. historical=true degrades cleanly and annotates only affected tables.
+            # 7. historical=true degrades cleanly (even without workload_hashes) and annotates only affected tables.
             _write_json(c_path, _sample_classic(extra={
-                "workload_hashes": {"benchmarks/c/nbody.c": good_hash},
+                "suite": "classic",
                 "historical": True,
                 "stale_reason": "nbody.c changed after run",
             }))
@@ -728,12 +955,42 @@ def self_test(quiet=False):
             assert rendered_http_note == "", rendered_http_note
             cases += 1
 
-            # 6. --stamp-hashes refreshes hashes in place and restores freshness.
-            _write_json(c_path, _sample_classic(extra={"workload_hashes": {"benchmarks/c/nbody.c": good_hash}}))
+            # 8. --stamp-hashes --suite refreshes full suite hashes in place and restores freshness.
+            _write_json(c_path, _sample_classic(extra={"suite": "classic"}))
             with redirect_stdout(io.StringIO()):
-                stamp_hashes(c_path, root_dir=td)
+                stamp_hashes(c_path, root_dir=td, suite="classic")
             ferrs, hist = check_freshness(res, td)
             assert not ferrs and not hist, (ferrs, hist)
+            cases += 1
+
+        # 9. Adversarial check against real benchmarks/results/classic.linux-x86_64.json:
+        #    strip historical, bind real workload_hashes, mutate copied nbody.c -> must fail.
+        with tempfile.TemporaryDirectory() as td:
+            res = os.path.join(td, "benchmarks", "results")
+            os.makedirs(res)
+            with open(os.path.join(saved_results, "classic.linux-x86_64.json"), encoding="utf-8") as f:
+                real_classic = json.load(f)
+            real_classic.pop("historical", None)
+            real_classic.pop("stale_reason", None)
+            real_classic.pop("workload_hashes", None)
+            real_hashes = {}
+            for rel in SUITE_WORKLOAD_SPECS["classic"]:
+                src_real = os.path.join(ROOT, *rel.split("/"))
+                dst_copy = os.path.join(td, *rel.split("/"))
+                os.makedirs(os.path.dirname(dst_copy), exist_ok=True)
+                with open(src_real, "rb") as rf, open(dst_copy, "wb") as wf:
+                    wf.write(rf.read())
+                real_hashes[rel] = sha256_file(dst_copy)
+            c_copy = os.path.join(res, "classic.linux-x86_64.json")
+            real_classic["workload_hashes"] = real_hashes
+            _write_json(c_copy, real_classic)
+            ferrs, hist = check_freshness(res, td)
+            assert not ferrs and not hist, (ferrs, hist)
+            nbody_copy = os.path.join(td, "benchmarks", "c", "nbody.c")
+            with open(nbody_copy, "a", encoding="utf-8") as f:
+                f.write("/* drift */\n")
+            ferrs, _ = check_freshness(res, td)
+            assert len(ferrs) == 1 and "classic.linux-x86_64.json" in ferrs[0] and "benchmarks/c/nbody.c" in ferrs[0], ferrs
             cases += 1
     finally:
         RESULTS = saved_results
@@ -750,8 +1007,20 @@ def main(argv=None):
         if len(args) < 2:
             sys.stderr.write(__doc__)
             return 2
+        res_path = args[1]
+        rest = args[2:]
+        suite = None
+        if len(rest) >= 2 and rest[0] == "--suite":
+            suite = rest[1]
+            rest = rest[2:]
+        elif rest and rest[0].startswith("--suite="):
+            suite = rest[0].split("=", 1)[1]
+            rest = rest[1:]
+        if suite is not None and rest:
+            sys.stderr.write("bench-tables: --suite cannot be combined with explicit workload paths\n")
+            return 2
         try:
-            return stamp_hashes(args[1], args[2:] or None, root_dir=ROOT)
+            return stamp_hashes(res_path, rest or None, root_dir=ROOT, suite=suite)
         except (OSError, ValueError) as e:
             sys.stderr.write(f"bench-tables: {e}\n")
             return 1

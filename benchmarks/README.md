@@ -27,6 +27,8 @@ How fast is the code Pion compiles, measured on 2026-12-10 with compiler `main@5
 | `mandelbrot_4t` | 649.27 | 707.39 | 1.09× | 298.57 | 288.99 | **0.97×** |
 | `hashmap_str` | 632.20 | 699.06 | 1.11× | 333.82 | 359.59 | 1.08× |
 | `hello_startup` | 0.72 | 0.75 | 1.04× | 0.37 | 0.41 | 1.11× |
+> **Historical**: `classic.linux-x86_64.json` — recorded before workload_hashes tracking; rerun benchmark suite to bind source hashes.
+> **Historical**: `classic.linux-x86_64.zen4.json` — recorded before workload_hashes tracking; rerun benchmark suite to bind source hashes.
 <!-- /bench-table -->
 
 - **Building seven libraries ported from Rust, with their tests, is 28× faster than `cargo` and leaves 275× less on disk** (`cargo` with each upstream repository's own test dependencies; on `semver`, with the same tests and no dependency on either side, 5.3× and 132×). On run time, the one pair whose two libraries do the same work is `semver` ([Build and test loop](#build-and-test-loop)).
@@ -66,6 +68,7 @@ The "Build + run tests" and "After a one-line change" columns also run the two t
 | `toml` | Go `BurntSushi/toml` v1.4.0 (`go test`) | 733 / 2471 | 270 ms / 8.09 s | 281 ms / 8.36 s | 264 ms / 1.43 s | 1.35 MB / 76.01 MB |
 | **Total, the 7 Rust libraries** |  |  | 2.67 s / 75.95 s | 14.84 s / 83.07 s | 14.70 s / 13.20 s | 9.61 MB / 2638.64 MB |
 | Total without `unicode_segment` |  |  | 1.90 s / 60.63 s | 3.27 s / 67.53 s | 3.16 s / 12.26 s | 7.89 MB / 2256.05 MB |
+> **Historical**: `ci-loop.linux-x86_64.json` — recorded before workload_hashes tracking; rerun benchmark suite to bind source hashes.
 <!-- /bench-table -->
 
 - Most of `cargo`'s time is compiling dependencies: the test-only ones (`criterion`, `quickcheck`, `snapbox`, `serde_json`) dominate `semver`, `unicode_segment` and `toml`; `url` and `glob` need large runtime ones (`idna`/`icu_*`, the `regex` crates). Pion's packages have none.
@@ -83,6 +86,7 @@ Only in `semver` do the two libraries do the same work (Pion's package is a port
 | `semver` 0.2.0 / `semver` 1.0.28 | match 2,000 requirements against 500 versions; 25 times | 656 ms | 283 ms | 0.43× |
 | `semver` 0.2.0 / `semver` 1.0.28 | parse, match and print 20,000 requirements of 32 comparators; 4 times | 520 ms | 535 ms | 1.03× |
 | `semver` 0.2.0 / `semver` 1.0.28 | reject 100,000 invalid inputs with both parsers; 10 times | 378 ms | 385 ms | 1.02× |
+> **Historical**: `ci-loop.linux-x86_64.json` — recorded before workload_hashes tracking; rerun benchmark suite to bind source hashes.
 <!-- /bench-table -->
 
 `toml`, `glob` and `unicode_segment` run faster in Pion, but not because Pion's code is faster: the Rust libraries do more work, by design.
@@ -94,6 +98,7 @@ Only in `semver` do the two libraries do the same work (Pion's package is a port
 | `glob` / `globset` 0.4.22 | match 50,000 paths against a set of 80 rules; 20 times | 312 ms | 840 ms | 2.69× |
 | `unicode_segment` / `unicode-segmentation` 1.12.0 | graphemes, words and sentences of a multilingual text; 400 times | 563 ms | 1.00 s | 1.78× |
 | `unicode_segment` / `unicode-segmentation` 1.12.0 | graphemes, words and sentences of a technical text; 400 times | 372 ms | 1.49 s | 3.99× |
+> **Historical**: `ci-loop.linux-x86_64.json` — recorded before workload_hashes tracking; rerun benchmark suite to bind source hashes.
 <!-- /bench-table -->
 
 Each Rust program was re-run with that work split apart (`why` in the results file; on a build station rather than the VM, so compare within a line only; it says where the time goes, it is not a speed ranking):
@@ -113,6 +118,7 @@ Upstream's benchmark-only dev-dependency (`criterion` and the 42 crates under it
 | The same after a one-line change | 129 ms | 474 ms | 3.7× |
 | Build the tests only, empty cache | 129 ms | 688 ms | 5.3× |
 | Build products left on disk | 408.8 KB | 52.67 MB | 132× |
+> **Historical**: `ci-loop.linux-x86_64.json` — recorded before workload_hashes tracking; rerun benchmark suite to bind source hashes.
 <!-- /bench-table -->
 
 The results file also holds 1, 5 and 10 working directories of these libraries built side by side, the full pion-packages CI gate with an empty and a warm cache, each package's correctness audit against its upstream, the crate counts and the source sizes.
@@ -141,6 +147,7 @@ Fastest round, wall ms (median / slowest), of 1 warmup + 15 timed rounds; bit-fo
 | `mandelbrot_4t` | 649.27 (650.37 / 658.86) | N/A (1T) | 645.32 (646.70 / 649.04) | **640.45** (641.10 / 647.50) | 670.01 (670.99 / 673.23) | 707.39 (708.09 / 708.66) |
 | `hashmap_str` | 632.20 (642.68 / 662.12) | 764.56 (775.72 / 793.80) | **371.88** (380.44 / 393.41) | 712.20 (724.11 / 747.33) | 620.70 (625.79 / 682.98) | 699.06 (714.85 / 744.28) |
 | `hello_startup` | **0.72** (0.75 / 0.77) | **0.72** (0.76 / 0.79) | 0.73 (0.77 / 0.85) | 0.82 (0.86 / 0.89) | 1.24 (1.35 / 1.39) | 0.75 (0.77 / 0.80) |
+> **Historical**: `classic.linux-x86_64.json` — recorded before workload_hashes tracking; rerun benchmark suite to bind source hashes.
 <!-- /bench-table -->
 
 Where Pion stands on this host: 9–15% slower than C on `spectralnorm`, both `mandelbrot` rows and `hashmap_str`, 32% slower on `fannkuchredux`, 42% slower on `nbody`, and 3% faster than C on the allocation-heavy `binarytrees` (its built-in small-object allocator against `malloc`/`free`).
@@ -161,6 +168,8 @@ That host is shared (1-min load 5–6 during the run), so only the fastest of it
 | `mandelbrot_4t` | 649.27 | 707.39 | 1.09× | 298.57 | 288.99 | **0.97×** |
 | `hashmap_str` | 632.20 | 699.06 | 1.11× | 333.82 | 359.59 | 1.08× |
 | `hello_startup` | 0.72 | 0.75 | 1.04× | 0.37 | 0.41 | 1.11× |
+> **Historical**: `classic.linux-x86_64.json` — recorded before workload_hashes tracking; rerun benchmark suite to bind source hashes.
+> **Historical**: `classic.linux-x86_64.zen4.json` — recorded before workload_hashes tracking; rerun benchmark suite to bind source hashes.
 <!-- /bench-table -->
 
 On the Ryzen Pion is within 9% of C on five of the seven kernels, 20% faster on `binarytrees` and 22% slower on `nbody`.
@@ -178,6 +187,7 @@ Load: 1,000 keep-alive connections held open for the whole run, 2,000 requests o
 | **Pion** (std `http` + `net`, event loop per worker) | 329,171 (292,868–350,930) | 2.261 | **6.339** | **3.00** | **10.77** | **142.2 KB** | **206** |
 | Rust (`tokio` + `hyper` 1.x + `serde_json`) | **347,738** (314,759–357,417) | **1.975** | 10.062 | 16.63 | 11.46 | 1.12 MB | 10,047 |
 | Go (`net/http` + `encoding/json`) | 155,547 (153,897–158,139) | 6.135 | 11.940 | 41.25 | 25.60 | 6.43 MB | 585 |
+> **Historical**: `http-service.linux-x86_64.json` — recorded before workload_hashes tracking; rerun benchmark suite to bind source hashes.
 <!-- /bench-table -->
 
 Pion serves 95% of the Rust server's throughput and 2.1× the Go server's, with the lowest P99 and the least CPU per request, 5.5× less memory than Rust and 13.8× less than Go, and a binary 8.1× smaller than Rust's and 46× smaller than Go's.
@@ -198,6 +208,7 @@ Peak RSS (MB), median of the rounds:
 | `mandelbrot_4t` | 2.12 | N/A | 3.00 | 2.25 | 2.00 | 2.12 |
 | `hashmap_str` | 60.95 | 61.77 | 45.49 | 65.50 | 62.38 | 66.93 |
 | `hello_startup` | 1.62 | 1.62 | 1.50 | 2.00 | 2.00 | 1.75 |
+> **Historical**: `classic.linux-x86_64.json` — recorded before workload_hashes tracking; rerun benchmark suite to bind source hashes.
 <!-- /bench-table -->
 
 Pion's `binarytrees` nodes cost twice C's memory (a 16-byte object header on every node).
@@ -292,6 +303,7 @@ The last column is Pion's time over the other's: below 1.00× Pion is the faster
 | `css` | count the tokens of a 1.7 MB stylesheet nested 4 levels deep, 10 times | a token walk over Rust cssparser 0.35.0 | 116.58 | 228.67 | **0.51×** (not the same work) | — |
 | `css` | parse a 2.0 MB stylesheet of custom properties into a rule tree, 10 times | an owned rule tree of the same shape built on Rust cssparser 0.35.0 (the tokenizer and rule parser of Servo / Firefox), LTO | 262.01 | 450.92 | **0.58×** | — |
 | `css` | count the tokens of a 2.0 MB stylesheet of custom properties, 10 times | a token walk over Rust cssparser 0.35.0 | 138.39 | 129.55 | 1.07× (not the same work) | — |
+> **Historical**: `packages.linux-x86_64.json` — recorded before workload_hashes tracking; rerun benchmark suite to bind source hashes.
 <!-- /bench-table -->
 
 What this shows: on the comparisons where both sides do the same work, Pion's libraries are in the same class as the native ones, ahead on some and behind on others.
@@ -340,6 +352,7 @@ Checksums identical across the 5 languages (`cold = 796114417`, `incr = 68897660
 | Rust (`cargo`) | 1,057.29 | 848.71 | 2.78 MB | 0 | 4.28 MB / 329.3 KB | 25.86 / 2.05 MB |
 | Go | — | — | — | — | 2.26 / 1.46 MB | 13.72 / 8.91 MB |
 | **Pion** | **139.60** | **71.98** | **0.00 MB** | 658.0 KB | 41.9 / 34.2 KB | 263.1 / 213.0 KB |
+> **Historical**: `classic.linux-x86_64.json` — recorded before workload_hashes tracking; rerun benchmark suite to bind source hashes.
 <!-- /bench-table -->
 
 ---

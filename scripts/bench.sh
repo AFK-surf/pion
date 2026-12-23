@@ -559,6 +559,7 @@ JSON_OUT="$OUT_DIR/bench-results.json"
   printf '  ]\n'
   printf '}\n'
 } > "$JSON_OUT"
+python3 "$ROOT_DIR/scripts/bench-tables.py" --stamp-hashes "$JSON_OUT" --suite classic
 
 # ---------------------------------------------------------------------------
 # 6. Emit Clean Markdown Summary (out/bench-summary.md + stdout)

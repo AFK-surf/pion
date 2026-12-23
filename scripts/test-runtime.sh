@@ -192,6 +192,44 @@ CEOF
     "$_CS_DIR/cli_simd_link.c" "$OUT_DIR/libpionrt_cli.a" -lm -lpthread -o "$OUT_DIR/test_cli_simd_link"
 }
 
+check_single_obj_budget() {
+_SO_DIR="$PREP_DIR/single_obj_budget"
+mkdir -p "$_SO_DIR"
+cat > "$_SO_DIR/test_budget_stub.c" <<'CEOF'
+#include "pion_rt.h"
+#include <stdint.h>
+#include <stdio.h>
+int main(void) {
+    if (pion_rt_budget_counters(NULL, 8) != 0) return 1;
+    int64_t buf[8];
+    for (int i = 0; i < 8; i++) buf[i] = 0x55aa0000LL + i;
+    if (pion_rt_budget_counters(buf, 0) != 0) return 2;
+    if (pion_rt_budget_counters(buf, -1) != 0) return 3;
+    for (int i = 0; i < 8; i++) {
+        if (buf[i] != 0x55aa0000LL + i) return 4;
+    }
+    if (pion_rt_budget_counters(buf, 3) != 0) return 5;
+    for (int i = 0; i < 3; i++) {
+        if (buf[i] != 0) return 6;
+    }
+    for (int i = 3; i < 8; i++) {
+        if (buf[i] != 0x55aa0000LL + i) return 7;
+    }
+    if (pion_rt_budget_counters(buf, 8) != 0) return 8;
+    for (int i = 0; i < 8; i++) {
+        if (buf[i] != 0) return 9;
+    }
+    return 0;
+}
+CEOF
+"$CC" -std=c11 -O2 -ffp-contract=off -Wall -Wextra -Werror ${DARWIN_MIN_FLAG:+$DARWIN_MIN_FLAG} \
+    -DPION_RT_WITH_MATH -DPION_RT_WITH_BUDGET_STUB \
+    -I"$RT_DIR" -c "$RT_DIR/pion_rt.c" -o "$_SO_DIR/pion_rt_single.o"
+"$CC" -std=c11 -O2 -Wall -Wextra -Werror ${DARWIN_MIN_FLAG:+$DARWIN_MIN_FLAG} \
+    -I"$RT_DIR" "$_SO_DIR/test_budget_stub.c" "$_SO_DIR/pion_rt_single.o" -lm -lpthread \
+    -o "$OUT_DIR/test_single_obj_budget"
+}
+
 check_hello_no_io() {
 _HN_DIR="$PREP_DIR/hello_no_io"
 mkdir -p "$_HN_DIR"
@@ -244,6 +282,7 @@ if [ "$MODE" = prep ]; then
 fi
 prep_start glob check_glob
 prep_start cli_simd check_cli_simd
+prep_start single_obj_budget check_single_obj_budget
 prep_start hello_no_io check_hello_no_io
 prep_start archive build_hooks_archive
 if [ "$HOST_OS" = Darwin ]; then
@@ -388,6 +427,9 @@ fi
 "$OUT_DIR/test_simd_o2"
 # pion_simd_find_str from libpionrt_cli.a alone, as `pionc` links it.
 "$OUT_DIR/test_cli_simd_link"
+# Single-object runtime build (`-DPION_RT_WITH_MATH -DPION_RT_WITH_BUDGET_STUB`,
+# matching the Windows MSVC path) exports pion_rt_budget_counters returning 0.
+"$OUT_DIR/test_single_obj_budget"
 if "$CC" -std=c11 -fsyntax-only -I"$RT_DIR" -DPION_RT_MALLOC=malloc "$RT_DIR/pion_rt.c" 2>/dev/null; then
     echo "FAIL: partial PION_RT_MALLOC override compiled without error" >&2
     exit 1
