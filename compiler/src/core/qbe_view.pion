@@ -217,7 +217,7 @@ fn pir_emit_view_conc_builtin(
       _ => ()
     }
   }
-  if (bname == "Pion.Mutex.with_lock" || bname == "Pion.Mutex.update") && args.length() == 2 {
+  if pir_is_mutex_scoped(bname) && args.length() == 2 {
     match args[1] {
       AVal(LClosure(cparams, _, _, cbody, _, _)) if cparams.length() == 1 => {
         let m_expr = pir_arg_expr(args[0])
@@ -245,6 +245,46 @@ fn pir_emit_view_conc_builtin(
           pir_arr_borrow_scan_stmts(g, pe.lg, cbody.stmts, 0, cbody.stmts.length(), cbody.tail, "", "", 64, TUnit, "", [], [0, 4096, 0]))
         if !elide_cur_rc {
           qbe_rc_inc(g, cur_v, elem)
+        }
+        if bname == "Pion.Mutex.replace_with" {
+          let aux_ty = pir_unqual_local_ty(g, ret_ty)
+          let etys = [elem, aux_ty]
+          let pair_ty = TTuple(etys)
+          let packed = pir_packed_val_info(g, pair_ty)
+          let pair_slots = if packed is None { pir_alloc_rc_slots(pe, etys) } else { [] }
+          let res_slot = pir_emit_inline_clo_body(
+            pe,
+            cparams[0].0,
+            elem,
+            qbe_from_l(g, cur_v, elem),
+            needs_rc,
+            cbody,
+            pair_ty,
+            "mlock_end",
+            pair_slots=pair_slots,
+          )
+          let (nv, aux) = match packed {
+            Some(info) => {
+              let pv = pir_load_slot(g, res_slot, pair_ty)
+              (
+                qbe_unpack_val_field(g, pv, info.field_offs[0], info.field_sizes[0], elem),
+                qbe_unpack_val_field(g, pv, info.field_offs[1], info.field_sizes[1], aux_ty),
+              )
+            }
+            None => (pir_load_slot(g, pair_slots[0], elem), pir_load_slot(g, pair_slots[1], aux_ty))
+          }
+          let nl = qbe_as_l(g, qval(nv, elem))
+          qbe_emit_deep_freeze(g, nl, elem)
+          qbe_emit(g, "call $pion_mutex_set_and_unlock(l " + mv.reg + ", l " + nl + ")")
+          qbe_rc_dec(g, nl, elem)
+          if !elide_cur_rc {
+            qbe_rc_dec(g, cur_v, elem)
+          }
+          pir_drop_temps(pe, m_temps)
+          return match aux_ty {
+            TUnit | TNever => qval("0", TUnit)
+            _ => qval(aux, ret_ty)
+          }
         }
         let is_upd = bname == "Pion.Mutex.update"
         let res_ty = if is_upd { elem } else { pir_unqual_local_ty(g, ret_ty) }
@@ -495,7 +535,7 @@ fn pir_emit_view_conc_builtin(
         qbe_emit(g, "call $pion_mutex_" + if m == "set" { "set" } else { "set_and_unlock" } + "(l " + obj_val + ", l " + vl + ")")
         qval("0", TUnit)
       } else {
-        // `with_lock(f)` / `update(f)`: `f` borrows the guarded value under the lock.
+        // `with_lock(f)` / `update(f)` / `replace_with(f)`: `f` borrows the guarded value under the lock.
         let cur_v = qbe_tmp(g)
         qbe_emit(g, cur_v + " =l call $pion_mutex_lock(l " + obj_val + ")")
         qbe_rc_inc(g, cur_v, elem)
@@ -506,6 +546,29 @@ fn pir_emit_view_conc_builtin(
           qbe_emit(g, "call $pion_mutex_set_and_unlock(l " + obj_val + ", l " + nl + ")")
           qbe_rc_dec(g, nl, elem)
           qval("0", TUnit)
+        } else if m == "replace_with" {
+          let aux_ty = pir_unqual_local_ty(g, ret_ty)
+          let pair_ty = TTuple([elem, aux_ty])
+          let pair = qbe_clo_call_result(g, r, arg_tys[1], pair_ty)
+          let packed = pir_packed_val_info(g, pair_ty)
+          let (nv, aux) = match packed {
+            Some(info) => (
+              qbe_unpack_val_field(g, pair, info.field_offs[0], info.field_sizes[0], elem),
+              qbe_unpack_val_field(g, pair, info.field_offs[1], info.field_sizes[1], aux_ty),
+            )
+            None => (qbe_load_heap_slot(g, pair, elem), qbe_load_heap_slot(g, pir_off_ptr(g, pair, 8), aux_ty))
+          }
+          let nl = qbe_as_l(g, qval(nv, elem))
+          qbe_emit_deep_freeze(g, nl, elem)
+          qbe_emit(g, "call $pion_mutex_set_and_unlock(l " + obj_val + ", l " + nl + ")")
+          if packed is None {
+            if pir_needs_rc(g, aux_ty) { qbe_rc_inc(g, aux, aux_ty) }
+            qbe_rc_dec(g, pair, pair_ty)
+          }
+          match aux_ty {
+            TUnit | TNever => qval("0", TUnit)
+            _ => qval(aux, ret_ty)
+          }
         } else {
           qbe_emit(g, "call $pion_mutex_unlock(l " + obj_val + ")")
           match pir_unqual_local_ty(g, ret_ty) {

@@ -26310,6 +26310,135 @@ test "concurrency review checks the Mutex update result on its own" {
 }
 
 ///|
+test "Mutex::replace_with accepts an owned new value and a Send result on every return path" {
+  let allowed = [
+    #|pub fn swap(m : Mutex[Array[Int]]) -> Int { m.replace_with(fn(v) { ([], v.length()) }) }
+    ,
+    #|pub fn keep(m : Mutex[Array[Int]]) -> Int { m.replace_with(fn(v) { v.push(1); (v, v.length()) }) }
+    ,
+    #|pub fn early(m : Mutex[Array[Int]], c : Bool, n : Option[Int]) -> String {
+    #|  m.replace_with(fn(v) {
+    #|    if c { return (v, "early") }
+    #|    let next : Array[Int] = [1]
+    #|    next.push(v.length())
+    #|    match n {
+    #|      Some(0) => (v, "zero")
+    #|      Some(k) => ([k], k.to_string())
+    #|      None => { if v.length() > 3 { (move next, "moved") } else { (if v.is_empty() { [] } else { v }, "kept") } }
+    #|    }
+    #|  })
+    #|}
+    ,
+    #|pub fn moved(m : Mutex[Array[Int]]) -> Int {
+    #|  let next = [1, 2]
+    #|  m.replace_with(fn(v) { (move next, v.length()) })
+    #|}
+    ,
+    #|#thread_local let BLOCK : Array[Int] = []
+    #|let GLOBAL : Array[Int] = []
+    #|
+    #|let LIMIT : Array[Int] = [3]
+    #|pub fn reads(m : Mutex[Array[Int]], seen : Array[Int], logs : Array[String]) -> Int {
+    #|  let mut last = ""
+    #|  let n = m.replace_with(fn(v) {
+    #|    seen.push(v.length())
+    #|    last = v.length().to_string()
+    #|    logs.push(last)
+    #|    BLOCK.push(v.length())
+    #|    if v.length() > LIMIT.length() { return ([], BLOCK.length()) }
+    #|    (v, GLOBAL.length())
+    #|  })
+    #|  n + last.length()
+    #|}
+    ,
+    #|pub fn disjoint(m : Mutex[Map[Int, Int]], out : Bytes) -> Bytes { m.replace_with(fn(v) { (v, out) }) }
+    ,
+    #|pub fn snapshot(m : Mutex[Array[Int]]) -> ImmArray[Int] { m.replace_with(fn(v) { ([], v.to_imm()) }) }
+    ,
+    #|pub fn send(m : Mutex[String], f : (String) -> (String, Int)) -> Int {
+    #|  let pair = ("a", 1)
+    #|  m.replace_with(f) + m.replace_with(fn(_) { let p = pair; p })
+    #|}
+    ,
+    #|pub fn same[T](m : Mutex[T], f : (T) -> Int) -> Int { m.replace_with(fn(v) { (v, f(v)) }) }
+    ,
+    #|pub fn stops(m : Mutex[Array[Int]]) -> Int { m.replace_with(fn(_) { panic("no") }) }
+    ,
+    #|pub fn unit(m : Mutex[Array[Int]]) -> Unit { m.replace_with(fn(v) { v.clear(); (v, ()) }) }
+    ,
+  ]
+  for src in allowed {
+    let (ok, json, _) = check_one(src)
+    assert_true(ok, src + "\n" + json)
+  }
+}
+
+///|
+test "Mutex::replace_with rejects escaping results and new values that may be shared" {
+  // Each case: a source with only ownership errors, and what their report says.
+  let rejected = [
+    ("pub fn f(m : Mutex[Array[Int]]) -> Array[Int] { m.replace_with(fn(v) { ([], v) }) }", "`Mutex::replace_with` returns a non-`Send` value"),
+    ("pub fn f(m : Mutex[Array[Int]]) -> Array[Int] { m.replace_with(fn(v) { (v, v.copy()) }) }", "`Mutex::replace_with` returns a non-`Send` value"),
+    ("pub fn f(m : Mutex[Array[Int]]) -> () -> Int { m.replace_with(fn(v) { ([], fn() { v.length() }) }) }", "`Mutex::replace_with` returns a non-`Send` value"),
+    ("pub fn f[T](m : Mutex[T], a : T) -> Unit { m.replace_with(fn(_) { (a, ()) }) }", ""),
+    ("pub fn f(m : Mutex[Array[Int]], a : Array[Int]) -> Int { m.replace_with(fn(_) { (a, 0) }) }", ""),
+    ("pub fn f(m : Mutex[Array[Int]]) -> Int {\n  let a = [1]\n  let n = m.replace_with(fn(_) { (a, 0) })\n  n + a.length()\n}", ""),
+    ("pub fn f(m : Mutex[Array[Int]], a : Array[Int], c : Bool) -> Int { m.replace_with(fn(v) { if c { return (a, 0) }; (v, 1) }) }", ""),
+    ("pub fn f(m : Mutex[Array[Int]], a : Array[Int], c : Bool) -> Int { m.replace_with(fn(v) { if c { (v, 0) } else { (a, 1) } }) }", ""),
+    ("pub fn f(m : Mutex[Array[Int]], a : Array[Int], c : Bool) -> Int { m.replace_with(fn(v) { (if c { v } else { a }, 1) }) }", ""),
+    ("pub fn f(m : Mutex[Array[Int]], a : Array[Int], n : Int) -> Int { m.replace_with(fn(v) { match n { 0 => (v, 0); _ => { let k = n; (a, k) } } }) }", ""),
+    ("pub fn f(m : Mutex[Array[Int]], a : Array[Int]) -> Int { m.replace_with(fn(v) { let v = a; (v, 0) }) }", ""),
+    ("pub fn f(m : Mutex[Array[Int]]) -> Int { m.replace_with(fn(v) { let pair = (v, 0); pair }) }", "must return a pair literal"),
+    ("fn mk(v : Array[Int]) -> (Array[Int], Int) { (v, 0) }\npub fn f(m : Mutex[Array[Int]]) -> Int { m.replace_with(fn(v) { mk(v) }) }", "must return a pair literal"),
+    ("pub fn f(m : Mutex[Array[Int]], g : (Array[Int]) -> (Array[Int], Int)) -> Int { m.replace_with(g) }", "requires a closure literal"),
+    ("#thread_local let BLOCK : Array[Int] = []\npub fn f(m : Mutex[Array[Int]]) -> Int { m.replace_with(fn(_) { (BLOCK, 0) }) }", ""),
+    ("#thread_local let BLOCK : Array[Int] = []\nfn local_block() -> Array[Int] { BLOCK }\npub fn f(m : Mutex[Array[Int]]) -> Int { m.replace_with(fn(v) { if v.is_empty() { return (local_block(), 0) }; (v, 1) }) }", "`Mutex::replace_with`"),
+    ("let GLOBAL : Array[Int] = []\nfn global_block() -> Array[Int] { GLOBAL }\npub fn f(m : Mutex[Array[Int]]) -> Int { m.replace_with(fn(_) { (global_block(), 0) }) }", "`Mutex::replace_with`"),
+    ("let GLOBAL : Array[Int] = []\npub fn f(m : Mutex[() -> Unit]) -> Int { m.replace_with(fn(_) { (fn() { GLOBAL.push(1) }, 0) }) }", "`Mutex::replace_with`"),
+    ("pub fn f(m : Mutex[() -> Unit], w : Weak[Int]) -> Int { m.replace_with(fn(_) { (fn() { ignore(w.is_alive()) }, 0) }) }", ""),
+    ("pub fn f(m : Mutex[Array[Int]], out : Array[() -> Int]) -> Int { m.replace_with(fn(v) { (v, { out.push(fn() { v.length() }); 0 }) }) }", ""),
+    ("pub fn f(m : Mutex[Array[Int]], out : Array[() -> Int]) -> Int { m.replace_with(fn(v) { out.push(fn() { v.length() }); (v, 0) }) }", ""),
+    ("pub fn f(m : Mutex[Array[Int]]) -> Int {\n  let mut out : Array[Int] = []\n  let n = m.replace_with(fn(v) { out = v; ([], 0) })\n  n + out.length()\n}", ""),
+    ("pub fn f(m : Mutex[Array[Int]], out : Array[Array[Int]]) -> Int { m.replace_with(fn(v) { ([], { out.push(v); 0 }) }) }", ""),
+    ("pub fn f(m : Mutex[Array[Int]], b : Mutex[Array[Int]]) -> Int { m.replace_with(fn(x) { ([], b.replace_with(fn(y) { (x, y.length()) })) }) }", ""),
+    ("pub fn f(m : Mutex[Array[Int]], out : Array[Array[Int]]) -> Int { m.replace_with(fn(_) { ({ let a = [1]; out.push(a); move a }, 0) }) }", ""),
+    ("pub fn f(m : Mutex[Array[Int]]) -> Int { m.replace_with(fn(_) { let a = [1]; let g = fn() { a.push(1) }; (move a, { g(); 0 }) }) }", ""),
+    ("pub fn f(m : Mutex[Array[Array[Int]]], a : Array[Int]) -> Int { m.replace_with(fn(_) { ([a], 0) }) }", ""),
+  ]
+  for case in rejected {
+    let (src, want) = case
+    let (ok, json, ds) = check_one(src)
+    assert_true(!ok && json.contains(want), src + "\n" + json)
+    for d in ds { assert_true(d.code == "E_NOT_SEND", src + "\n" + json) }
+  }
+}
+
+///|
+test "Mutex::new([]) takes its element type from a later use with a known type, and only from there" {
+  let (ok, json, _) = check_one(
+    #|struct Foo { buf : Mutex[Array[Int]], n : Int }
+    #|struct Node { v : Int }
+    #|pub fn ret() -> Mutex[Array[Int]] { let m = Mutex::new([]); return m }
+    #|pub fn tail() -> Mutex[Array[String]] { let m = Mutex::new([]); m }
+    #|pub fn field() -> Foo { let m = Mutex::new([]); Foo::{ buf: m, n: 1 } }
+    #|pub fn inner() -> Mutex[Map[String, Array[Int]]] { let m = Mutex::new(Map([])); return m }
+    #|pub fn pair() -> (Mutex[Array[Int]], Int) { let p = (Mutex::new([]), 1); return p }
+    #|pub fn some() -> Option[Mutex[Array[Int]]] { let m = Mutex::new([]); Some(m) }
+    #|pub fn chan() -> Channel[String] { let c = Channel::new(2); return c }
+    #|pub fn weak() -> Weak[Node] { let w = Weak::empty(); return w }
+    #|pub fn strong() -> Strong[Array[Int]] { let s = Strong::new([]); return s }
+  )
+  assert_true(ok, json)
+  for src in [
+    "pub fn f() -> Int { let m = Mutex::new([]); m.replace_with(fn(v) { ([], v.length()) }) }",
+    "pub fn f() -> Int { let m = Mutex::new([]); m.set([1]); m.with_lock(fn(v) { v.length() }) }",
+  ] {
+    let (accepted, report, _) = check_one(src)
+    assert_true(!accepted && report.contains("E_MISSING_TYPE"), src + "\n" + report)
+  }
+}
+
+///|
 test "concurrency review permits Send results from generic thread-local readers" {
   let lib =
     #|pub trait Reader { fn count(self : Self) -> Int }

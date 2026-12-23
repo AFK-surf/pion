@@ -1438,6 +1438,8 @@ fn qt_record_builtin_method_sig(
     TMutex(elem) => {
       if method_name == "with_lock" {
         ptys[0] = TFn([elem], rty)
+      } else if method_name == "replace_with" {
+        ptys[0] = TFn([elem], TTuple([elem, rty]))
       }
       [elem]
     }
@@ -3852,8 +3854,8 @@ fn make_default_arg_env(
     next_mutex_callback: false,
     mutex_borrows: None,
     mutex_borrow_exprs: None,
-    next_mutex_update: false,
-    mutex_update_returns: None,
+    next_mutex_store: MsNone,
+    mutex_store_returns: None,
   }
 }
 
@@ -6635,7 +6637,7 @@ fn stmts_has_move(ss : Array[Stmt]) -> Bool {
 
 ///|
 fn uniq_may_store_mutex(name : String, argc : Int) -> Bool {
-  argc == 1 && (name == "set" || name == "unlock" || name == "update")
+  argc == 1 && (name == "set" || name == "unlock" || name == "update" || name == "replace_with")
 }
 
 ///|
@@ -8558,7 +8560,9 @@ fn expr_needs_rhs_ty_hint(tc : TypeChecker, env_opt : Option[Env], e : Expr) -> 
       (n == "Some" && args.length() == 1 && expr_needs_rhs_ty_hint(tc, env_opt, args[0]))
     ECall(EPath(q, m, _), args, _) =>
       (q == "Result" && (m == "Ok" || m == "Err")) ||
-      (q == "Option" && m == "Some" && args.length() == 1 && expr_needs_rhs_ty_hint(tc, env_opt, args[0]))
+      (((q == "Option" && m == "Some") || (q == "Mutex" && m == "new")) &&
+        args.length() == 1 &&
+        expr_needs_rhs_ty_hint(tc, env_opt, args[0]))
     EStructLit(sname, spread, fields, _) => {
       if sname == "" {
         return true
@@ -9108,7 +9112,7 @@ fn uniq_method_preserves_recv(
   })
   match rty {
     TMutex(_) =>
-      return (mname == "with_lock" || mname == "update") &&
+      return (mname == "with_lock" || mname == "update" || mname == "replace_with") &&
         ty_is_pure_immut_send(tc, ret_ty, []) &&
         last_arg_pure_send_clo
     TChannel(et) => {
@@ -9456,10 +9460,9 @@ fn check_expr(
       Some(borrows) => mutex_record_borrow(tc, env, expr, ty, borrows)
       None => ()
     }
-    match env.mutex_update_returns {
-      Some((param, depth, returns)) if returns.contains(span_key(expr_span(expr))) =>
-        check_mutex_update_result(tc, env, expr, ty, param, depth)
-      _ => ()
+    match env.mutex_store_returns {
+      Some(rets) => check_mutex_store_result(tc, env, expr, ty, rets)
+      None => ()
     }
     return ty
   }

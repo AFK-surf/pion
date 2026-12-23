@@ -264,7 +264,7 @@ A thread boundary such as `spawn` or `#any_thread` cannot share mutable `!Send` 
 
 `spawn`: the closure captures a mutable or `!Send` local, or reaches a mutable `!Send` top-level `let` through the fns it calls (plain wrappers and local bodied `extern "C" fn`s included). Share through `Mutex::new(...)` / `AtomicInt::new(...)`; `move` transfers an owned value but does not make shared state safe.
 
-Mutex: a bare `m.lock()` on a `Mutex[T]` whose `T` is `!Send` (a mutable reference would escape past `unlock()`), or a `with_lock` callback returning a `!Send` value that could alias the guarded payload. Access the payload through `m.with_lock(fn(v) { ... })` / `m.update(fn(v) { ... })`.
+Mutex: a bare `m.lock()` on a `Mutex[T]` whose `T` is `!Send` (a mutable reference would escape past `unlock()`), or a `with_lock` / `replace_with` callback whose result is a `!Send` value that could alias the guarded payload. Access the payload through `m.with_lock(fn(v) { ... })` / `m.update(fn(v) { ... })`.
 
 - For a computed `spawn` target, pass a named function or a closure whose captures the compiler can check.
 - For `Mutex::new`, `set` or `unlock(v)`, construct the payload at the call site or use `move` on a uniquely owned local.
@@ -1333,7 +1333,7 @@ pub fn run(log : Array[Int], n : Int) -> Int {
 
 A bare `m.lock()` is not matched by `m.unlock()` / `m.unlock(v)` on every path, is re-locked while held, or is unlocked without holding `m`.
 
-Bare `m.lock()` is allowed on `Mutex[T]` when `T` is `Send` (non-`Send` payloads are rejected at typecheck with `E_NOT_SEND`). This lint triggers when a `return`, `?`, `continue` or the end of the body is reached while the lock is held, when `m` is locked again while already held on that path (including through `m.with_lock(...)` / `m.update(...)` or inside their callback — `Mutex` is not reentrant, so this deadlocks), or when `m.unlock()` / `m.unlock(v)` is called without holding `m` via a bare `m.lock()` (including inside `m.with_lock(...)` / `m.update(...)`). Prefer `m.with_lock(fn(v) { ... })` or `m.update(fn(v) { ... })`, which release the lock on every path.
+Bare `m.lock()` is allowed on `Mutex[T]` when `T` is `Send` (non-`Send` payloads are rejected at typecheck with `E_NOT_SEND`). This lint triggers when a `return`, `?`, `continue` or the end of the body is reached while the lock is held, when `m` is locked again while already held on that path (including through `m.with_lock(...)` / `m.update(...)` / `m.replace_with(...)` or inside their callback — `Mutex` is not reentrant, so this deadlocks), or when `m.unlock()` / `m.unlock(v)` is called without holding `m` via a bare `m.lock()` (including inside `m.with_lock(...)` / `m.update(...)` / `m.replace_with(...)`). Prefer `m.with_lock(fn(v) { ... })` or `m.update(fn(v) { ... })`, which release the lock on every path.
 
 ```pion before
 pub fn peek_nonzero(m : Mutex[Int]) -> Int {

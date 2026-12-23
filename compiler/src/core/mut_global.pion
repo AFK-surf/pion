@@ -1937,7 +1937,7 @@ fn mg_collect_edges_expr(
   unchecked_file : Bool,
 ) -> Unit {
   let sh = sb.sh
-  let return_start = if mg_is_update_return(tc, e) { edges.length() } else { -1 }
+  let return_start = if mg_store_return_kind(tc, e) != 0 { edges.length() } else { -1 }
   match e {
     EIdent(name, _) => {
       mg_emit_local_tp_edges(sb, name, edges)
@@ -2807,22 +2807,26 @@ fn mg_boundary_kind(tc : TypeChecker, sp : Span) -> Int {
 }
 
 ///|
-/// Span index bases use their low bits for tags. Keep update returns separate
+/// Span index bases use their low bits for tags. Keep stored returns separate
 /// from call sites because a returned expression can itself be a boundary.
-let MG_UPDATE_RETURN_TAG : Int64 = 1L
+let MG_STORE_RETURN_TAG : Int64 = 1L
 
 ///|
-fn mg_mark_update_return(tc : TypeChecker, sp : Span) -> Unit {
+fn mg_mark_store_return(tc : TypeChecker, sp : Span, store : MutexStore) -> Unit {
   if tc.track_mg_tys {
-    tc.mg_boundaries.set(span_idx_intern_base(tc.span_idx, sp) | MG_UPDATE_RETURN_TAG, 5)
+    tc.mg_boundaries.set(
+      span_idx_intern_base(tc.span_idx, sp) | MG_STORE_RETURN_TAG,
+      if store is MsReplace { 6 } else { 5 },
+    )
   }
 }
 
 ///|
-fn mg_is_update_return(tc : TypeChecker, e : Expr) -> Bool {
-  if tc.mg_boundaries.length() == 0 { return false }
+/// The callback (`5` update, `6` replace_with) that stores `e`, or `0`.
+fn mg_store_return_kind(tc : TypeChecker, e : Expr) -> Int {
+  if tc.mg_boundaries.length() == 0 { return 0 }
   let base = span_idx_lookup_base(tc.span_idx, expr_span(e))
-  base >= 0L && tc.mg_boundaries.contains(base | MG_UPDATE_RETURN_TAG)
+  if base < 0L { 0 } else { tc.mg_boundaries.get(base | MG_STORE_RETURN_TAG).unwrap_or(0) }
 }
 
 ///|
@@ -3059,9 +3063,13 @@ fn mg_check_boundaries_expr(
   tainted : MgTaint,
   tainted_locals : Map[String, String],
 ) -> Unit {
-  if mg_is_update_return(tc, e) && !mg_expr_is_send_ty(tc, e) {
+  let store_kind = mg_store_return_kind(tc, e)
+  if store_kind != 0 && !mg_expr_is_send_ty(tc, e) {
     match mg_find_taint_in_expr(tc, e, sh, tainted, tainted_locals, false) {
-      Some((key, hsp)) => mg_report_tainted_key(tc, hsp, tainted, key, "`Mutex::update`", passing=true)
+      Some((key, hsp)) => {
+        let boundary = if store_kind == 6 { "`Mutex::replace_with`" } else { "`Mutex::update`" }
+        mg_report_tainted_key(tc, hsp, tainted, key, boundary, passing=true)
+      }
       None => ()
     }
   }
