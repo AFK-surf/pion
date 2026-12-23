@@ -1,0 +1,379 @@
+///| Tests for `pir_bce_diff.pion`: difference-constraint BCE solver, Int32/Int64
+///| overflow guards, adversarial witness tampering, and Native/Wasm32 SSA lowering.
+
+///|
+test "pir_bce_diff: positive unit proofs and witness replay" {
+  // 1. `i + 4 <= len(buf)` with `len(buf) <= I32_MAX - 4` and `read_u32_le(i)`.
+  let g1 = pir_bce_diff_new()
+  let len_b = pir_bce_diff_len_node(g1, "buf")
+  let iv0 = pir_bce_diff_node(g1, "iv0")
+  let iv = pir_bce_diff_node(g1, "iv")
+  assert_true(pir_bce_diff_edge(g1, 0, len_b, PIR_BCE_I32_MAX - 4L), "len cap")
+  assert_true(pir_bce_diff_edge(g1, iv0, 0, 0L), "iv0>=0")
+  assert_true(pir_bce_diff_edge(g1, 0, iv0, 0L), "iv0<=0")
+  assert_true(pir_bce_diff_edge(g1, iv, iv0, 0L), "iv>=iv0")
+  pir_bce_add_cmp(g1, "<=", true, iv, 4L, len_b, 0L)
+  assert_true(pir_bce_diff_check_noov(g1, false, true, 4L, 0L, 4L, iv0, len_b), "noov u32")
+  match pir_bce_diff_prove_guard(g1, iv, len_b, 0L, 4L) {
+    Some(w) => assert_true(pir_bce_verify_witness(g1.facts, g1.num_nodes, iv, len_b, 0L, 4L, w), "verify u32")
+    None => assert_true(false, "expected i+4<=buf.length() proof")
+  }
+
+  // 2. `i < len(arr) - 2` with `arr[i]`, `arr[i+1]`, `arr[i+2]`.
+  let g2 = pir_bce_diff_new()
+  let len_a = pir_bce_diff_len_node(g2, "arr")
+  let iv0_2 = pir_bce_diff_node(g2, "iv0")
+  let iv_2 = pir_bce_diff_node(g2, "iv")
+  assert_true(pir_bce_diff_edge(g2, iv0_2, 0, 0L), "iv0>=0")
+  assert_true(pir_bce_diff_edge(g2, iv_2, iv0_2, 0L), "iv>=iv0")
+  pir_bce_add_cmp(g2, "<", true, iv_2, 0L, len_a, -2L)
+  assert_true(pir_bce_diff_check_noov(g2, false, false, 0L, -2L, 1L, iv0_2, len_a), "noov win3")
+  for off in [0L, 1L, 2L] {
+    match pir_bce_diff_prove_guard(g2, iv_2, len_a, off, 1L) {
+      Some(w) => assert_true(pir_bce_verify_witness(g2.facts, g2.num_nodes, iv_2, len_a, off, 1L, w), "verify off")
+      None => assert_true(false, "expected arr[i+" + off.to_string() + "] proof")
+    }
+  }
+
+  // 3. `if b.length() < a.length() { return }`, `0..<a.length()` -> `b[i]`.
+  let g3 = pir_bce_diff_new()
+  let la = pir_bce_diff_len_node(g3, "a")
+  let lb = pir_bce_diff_len_node(g3, "b")
+  let i0_3 = pir_bce_diff_node(g3, "iv0")
+  let i_3 = pir_bce_diff_node(g3, "iv")
+  pir_bce_add_cmp(g3, "<", false, lb, 0L, la, 0L)
+  assert_true(pir_bce_diff_edge(g3, i0_3, 0, 0L), "iv0>=0")
+  assert_true(pir_bce_diff_edge(g3, i_3, i0_3, 0L), "iv>=iv0")
+  pir_bce_add_cmp(g3, "<", true, i_3, 0L, la, 0L)
+  assert_true(pir_bce_diff_check_noov(g3, false, false, 0L, 0L, 1L, i0_3, la), "noov lt guard")
+  match pir_bce_diff_prove_guard(g3, i_3, lb, 0L, 1L) {
+    Some(w) => assert_true(pir_bce_verify_witness(g3.facts, g3.num_nodes, i_3, lb, 0L, 1L, w), "verify b[i]")
+    None => assert_true(false, "expected guarded b[i] proof")
+  }
+
+  // 4. `if a.length() != b.length() { return }`, dual-array copy.
+  let g4 = pir_bce_diff_new()
+  let la4 = pir_bce_diff_len_node(g4, "a")
+  let lb4 = pir_bce_diff_len_node(g4, "b")
+  let i0_4 = pir_bce_diff_node(g4, "iv0")
+  let i_4 = pir_bce_diff_node(g4, "iv")
+  pir_bce_add_cmp(g4, "!=", false, la4, 0L, lb4, 0L)
+  assert_true(pir_bce_diff_edge(g4, i0_4, 0, 0L), "iv0>=0")
+  assert_true(pir_bce_diff_edge(g4, i_4, i0_4, 0L), "iv>=iv0")
+  pir_bce_add_cmp(g4, "<", true, i_4, 0L, la4, 0L)
+  assert_true(pir_bce_diff_prove_guard(g4, i_4, la4, 0L, 1L) is Some(_), "a[i]")
+  assert_true(pir_bce_diff_prove_guard(g4, i_4, lb4, 0L, 1L) is Some(_), "b[i]")
+
+  // 5. Downward loop `i = arr.length() - 1` down to `k` (`k >= 0`).
+  let g5 = pir_bce_diff_new()
+  let la5 = pir_bce_diff_len_node(g5, "arr")
+  let k5 = pir_bce_diff_node(g5, "k")
+  let i0_5 = pir_bce_diff_node(g5, "iv0")
+  let i_5 = pir_bce_diff_node(g5, "iv")
+  pir_bce_add_cmp(g5, "<", false, k5, 0L, 0, 0L)
+  assert_true(pir_bce_diff_edge(g5, la5, i0_5, -1L), "iv0<=len-1")
+  assert_true(pir_bce_diff_edge(g5, i0_5, i_5, 0L), "iv<=iv0")
+  pir_bce_add_cmp(g5, ">=", true, i_5, 0L, k5, 0L)
+  assert_true(pir_bce_diff_check_noov(g5, true, true, 0L, 0L, 1L, i0_5, k5), "noov down")
+  assert_true(pir_bce_diff_prove_guard(g5, i_5, la5, 0L, 1L) is Some(_), "down a[i]")
+}
+
+///|
+test "pir_bce_diff: negative cases, overflow bounds, node cap, and negative cycle" {
+  // Checked Int64 overflow helpers.
+  assert_true(pir_bce_i64_add_checked(PIR_BCE_I64_MAX, 1L) is None, "add max")
+  assert_true(pir_bce_i64_add_checked(PIR_BCE_I64_MIN, -1L) is None, "add min")
+  assert_true(pir_bce_i64_sub_checked(PIR_BCE_I64_MIN, 1L) is None, "sub min")
+  assert_true(pir_bce_i64_sub_checked(PIR_BCE_I64_MAX, -1L) is None, "sub max")
+  assert_true(pir_bce_i64_neg_checked(PIR_BCE_I64_MIN) is None, "neg min")
+
+  // Off-by-one: `i + 3 <= len` with `read_u32_le(i)` (width=4).
+  let g1 = pir_bce_diff_new()
+  let l1 = pir_bce_diff_len_node(g1, "buf")
+  let i01 = pir_bce_diff_node(g1, "iv0")
+  let i1 = pir_bce_diff_node(g1, "iv")
+  assert_true(pir_bce_diff_edge(g1, i01, 0, 0L), "iv0>=0")
+  assert_true(pir_bce_diff_edge(g1, i1, i01, 0L), "iv>=iv0")
+  pir_bce_add_cmp(g1, "<=", true, i1, 3L, l1, 0L)
+  assert_true(pir_bce_diff_prove_guard(g1, i1, l1, 0L, 4L) is None, "off1 u32")
+
+  // Off-by-one: `i < len - 1` with `arr[i+2]`, and negative offset `i - 1`.
+  let g2 = pir_bce_diff_new()
+  let l2 = pir_bce_diff_len_node(g2, "arr")
+  let i02 = pir_bce_diff_node(g2, "iv0")
+  let i2 = pir_bce_diff_node(g2, "iv")
+  assert_true(pir_bce_diff_edge(g2, i02, 0, 0L), "iv0>=0")
+  assert_true(pir_bce_diff_edge(g2, i2, i02, 0L), "iv>=iv0")
+  pir_bce_add_cmp(g2, "<", true, i2, 0L, l2, -1L)
+  assert_true(pir_bce_diff_prove_guard(g2, i2, l2, 2L, 1L) is None, "off1 win")
+  assert_true(pir_bce_diff_prove_guard(g2, i2, l2, -1L, 1L) is None, "neg off")
+
+  // Missing guard for second array.
+  let g3 = pir_bce_diff_new()
+  let la3 = pir_bce_diff_len_node(g3, "a")
+  let lb3 = pir_bce_diff_len_node(g3, "b")
+  let i03 = pir_bce_diff_node(g3, "iv0")
+  let i3 = pir_bce_diff_node(g3, "iv")
+  assert_true(pir_bce_diff_edge(g3, i03, 0, 0L), "iv0>=0")
+  assert_true(pir_bce_diff_edge(g3, i3, i03, 0L), "iv>=iv0")
+  pir_bce_add_cmp(g3, "<", true, i3, 0L, la3, 0L)
+  assert_true(pir_bce_diff_prove_guard(g3, i3, lb3, 0L, 1L) is None, "unguarded b")
+
+  // Int32 wraparound: `i + 4 <= len` with unguarded `len <= INT32_MAX`, `iv0 + 4` overflow, `step = 2` at `INT32_MAX`.
+  let g4 = pir_bce_diff_new()
+  let l4 = pir_bce_diff_len_node(g4, "buf")
+  let i04 = pir_bce_diff_node(g4, "iv0")
+  let i4 = pir_bce_diff_node(g4, "iv")
+  assert_true(pir_bce_diff_edge(g4, i04, 0, 0L), "iv0>=0")
+  assert_true(pir_bce_diff_edge(g4, 0, i04, PIR_BCE_I32_MAX - 2L), "iv0 high")
+  assert_true(pir_bce_diff_edge(g4, i4, i04, 0L), "iv>=iv0")
+  assert_true(!pir_bce_diff_check_noov(g4, false, true, 4L, 0L, 4L, i04, l4), "i+4 wrap")
+  assert_true(!pir_bce_diff_check_noov(g4, false, false, 0L, 0L, 2L, i04, l4), "step2 wrap")
+  assert_true(!pir_bce_diff_check_noov(g4, false, false, 0L, PIR_BCE_I32_MAX, 2L, i04, 0), "lit step2 wrap")
+  assert_true(!pir_bce_diff_check_noov(g4, false, true, 0L, PIR_BCE_I32_MAX, 1L, i04, 0), "lit le wrap")
+
+  // Contradictory facts produce a negative cycle -> fail-closed.
+  let gc = pir_bce_diff_new()
+  let lc = pir_bce_diff_len_node(gc, "a")
+  let ic0 = pir_bce_diff_node(gc, "iv0")
+  let ic = pir_bce_diff_node(gc, "iv")
+  pir_bce_add_cmp(gc, "<", false, lc, 0L, 0, 10L)
+  pir_bce_add_cmp(gc, ">", false, lc, 0L, 0, 5L)
+  assert_true(pir_bce_diff_edge(gc, ic0, 0, 0L), "iv0>=0")
+  assert_true(pir_bce_diff_edge(gc, ic, ic0, 0L), "iv>=iv0")
+  pir_bce_add_cmp(gc, "<", true, ic, 0L, lc, 0L)
+  assert_true(pir_bce_diff_prove_guard(gc, ic, lc, 0L, 1L) is None, "neg cycle")
+
+  // Node cap (`> 32` nodes) triggers overflow and fails closed.
+  let go = pir_bce_diff_new()
+  let mut ni = 0
+  while ni < 33 { let _ = pir_bce_diff_node(go, "n" + ni.to_string()); ni = ni + 1 }
+  assert_true(go.overflow, "node overflow")
+  assert_true(pir_bce_diff_prove_guard(go, 1, 2, 0L, 1L) is None, "overflow reject")
+}
+
+///|
+test "pir_bce_diff: adversarial witness tampering rejected" {
+  let dg = pir_bce_diff_new()
+  let len_b = pir_bce_diff_len_node(dg, "buf")
+  let iv0 = pir_bce_diff_node(dg, "iv0")
+  let iv = pir_bce_diff_node(dg, "iv")
+  assert_true(pir_bce_diff_edge(dg, 0, len_b, PIR_BCE_I32_MAX - 4L), "len cap")
+  assert_true(pir_bce_diff_edge(dg, iv0, 0, 0L), "iv0>=0")
+  assert_true(pir_bce_diff_edge(dg, iv, iv0, 0L), "iv>=iv0")
+  pir_bce_add_cmp(dg, "<=", true, iv, 4L, len_b, 0L)
+  let valid = match pir_bce_diff_prove_guard(dg, iv, len_b, 0L, 4L) {
+    Some(w) => w
+    None => { assert_true(false, "expected valid witness"); PirBceWitness::{ lower_edges: [], upper_edges: [], lower_ok: false, upper_ok: false } }
+  }
+  assert_true(pir_bce_verify_witness(dg.facts, dg.num_nodes, iv, len_b, 0L, 4L, valid), "valid witness")
+
+  // Empty witnesses.
+  assert_true(!pir_bce_verify_witness(dg.facts, dg.num_nodes, iv, len_b, 0L, 4L, PirBceWitness::{ lower_edges: [], upper_edges: valid.upper_edges, lower_ok: true, upper_ok: true }), "empty lower")
+  assert_true(!pir_bce_verify_witness(dg.facts, dg.num_nodes, iv, len_b, 0L, 4L, PirBceWitness::{ lower_edges: valid.lower_edges, upper_edges: [], lower_ok: true, upper_ok: true }), "empty upper")
+  assert_true(!pir_bce_verify_witness(dg.facts, dg.num_nodes, iv, len_b, 0L, 4L, PirBceWitness::{ lower_edges: valid.lower_edges, upper_edges: valid.upper_edges, lower_ok: false, upper_ok: true }), "flag false")
+
+  // Out-of-bounds fact IDs.
+  assert_true(!pir_bce_verify_witness(dg.facts, dg.num_nodes, iv, len_b, 0L, 4L, PirBceWitness::{ lower_edges: [-1], upper_edges: valid.upper_edges, lower_ok: true, upper_ok: true }), "neg id")
+  assert_true(!pir_bce_verify_witness(dg.facts, dg.num_nodes, iv, len_b, 0L, 4L, PirBceWitness::{ lower_edges: valid.lower_edges, upper_edges: [dg.facts.length()], lower_ok: true, upper_ok: true }), "oob id")
+
+  // Broken telescoping link (reversed edges / wrong endpoint).
+  let rev_lower = [valid.lower_edges[1], valid.lower_edges[0]]
+  assert_true(!pir_bce_verify_witness(dg.facts, dg.num_nodes, iv, len_b, 0L, 4L, PirBceWitness::{ lower_edges: rev_lower, upper_edges: valid.upper_edges, lower_ok: true, upper_ok: true }), "rev chain")
+  assert_true(!pir_bce_verify_witness(dg.facts, dg.num_nodes, iv, len_b, 0L, 4L, PirBceWitness::{ lower_edges: [valid.lower_edges[0]], upper_edges: valid.upper_edges, lower_ok: true, upper_ok: true }), "short chain")
+
+  // Tampered edge weight (weakened bound `-4 -> -3`, and Int64 overflow).
+  let bad_facts : Array[PirBceDiffEdge] = []
+  let mut fi = 0
+  while fi < dg.facts.length() {
+    let e = dg.facts[fi]
+    bad_facts.push(if fi == valid.upper_edges[0] { PirBceDiffEdge::{ src: e.src, dst: e.dst, weight: -3L } } else { e })
+    fi = fi + 1
+  }
+  assert_true(!pir_bce_verify_witness(bad_facts, dg.num_nodes, iv, len_b, 0L, 4L, valid), "tampered weight")
+
+  let ov_facts : Array[PirBceDiffEdge] = [
+    PirBceDiffEdge::{ src: 1, dst: 2, weight: PIR_BCE_I64_MAX },
+    PirBceDiffEdge::{ src: 2, dst: 0, weight: 1L },
+  ]
+  assert_true(!pir_bce_verify_chain(ov_facts, 3, 1, 0, PIR_BCE_I64_MAX, [0, 1]), "i64 ov chain")
+  assert_true(!pir_bce_verify_witness(dg.facts, dg.num_nodes, iv, len_b, -1L, 4L, valid), "neg off")
+  assert_true(!pir_bce_verify_witness(dg.facts, dg.num_nodes, iv, len_b, 0L, 0L, valid), "zero width")
+  assert_true(!pir_bce_verify_witness(dg.facts, dg.num_nodes, iv, iv, 0L, 1L, valid), "same node")
+}
+
+///|
+test "pir_bce_diff: Native and Wasm32 static_proven SSA lowering" {
+  let src =
+    #|fn mix(a : Int, b : Int) -> Int { (a * 31) ^ b }
+    #|pub fn read_u32_guarded(b : Bytes) -> UInt {
+    #|  if b.length() > 1048576 { return 0U }
+    #|  let mut i = 0
+    #|  let mut acc = 0U
+    #|  while i + 4 <= b.length() { acc = acc + b.read_u32_le(i); i = i + 4 }
+    #|  acc
+    #|}
+    #|pub fn read_u32_minus(b : ImmBytes) -> UInt {
+    #|  let mut i = 0
+    #|  let mut acc = 0U
+    #|  while i <= b.length() - 4 { acc = acc + b.read_u32_le(i); i = i + 4 }
+    #|  acc
+    #|}
+    #|pub fn window3(a : FixedArray[Int]) -> Int {
+    #|  let mut i = 0
+    #|  let mut acc = 0
+    #|  while i < a.length() - 2 { acc = acc + a[i] + a[i + 1] + a[i + 2]; i = i + 1 }
+    #|  acc
+    #|}
+    #|pub fn copy_lt_guard(a : FixedArray[Int], b : FixedArray[Int]) -> Int {
+    #|  if b.length() < a.length() { return 0 }
+    #|  let mut i = 0
+    #|  let mut acc = 0
+    #|  while i < a.length() { b[i] = a[i]; acc = mix(acc, b[i]); i = i + 1 }
+    #|  acc
+    #|}
+    #|pub fn copy_ne_guard(a : FixedArray[Int], b : FixedArray[Int]) -> Int {
+    #|  if a.length() != b.length() { return 0 }
+    #|  let mut i = 0
+    #|  while i < a.length() { b[i] = a[i]; i = i + 1 }
+    #|  a.length()
+    #|}
+    #|pub fn slice_or_guard(a : FixedArray[Int], lo : Int, hi : Int) -> Int {
+    #|  if lo < 0 || hi > a.length() { return 0 }
+    #|  let mut i = lo
+    #|  let mut acc = 0
+    #|  while i < hi { acc = acc + a[i]; i = i + 1 }
+    #|  acc
+    #|}
+    #|pub fn down_to_k(a : FixedArray[Int], k : Int) -> Int {
+    #|  if k < 0 { return 0 }
+    #|  let mut i = a.length() - 1
+    #|  let mut acc = 0
+    #|  while i >= k { acc = acc + a[i]; i = i - 1 }
+    #|  acc
+    #|}
+    #|pub fn lit_bound_guard(a : FixedArray[Int]) -> Int {
+    #|  if a.length() < 8 { return 0 }
+    #|  let mut i = 0
+    #|  let mut acc = 0
+    #|  while i < 8 { acc = acc + a[i]; i = i + 1 }
+    #|  acc
+    #|}
+    #|pub fn neg_read_u32_unguarded(b : Bytes) -> UInt {
+    #|  let mut i = 0
+    #|  let mut acc = 0U
+    #|  while i + 4 <= b.length() { acc = acc + b.read_u32_le(i); i = i + 4 }
+    #|  acc
+    #|}
+    #|pub fn neg_read_u32_off1(b : Bytes) -> UInt {
+    #|  if b.length() > 1048576 { return 0U }
+    #|  let mut i = 0
+    #|  let mut acc = 0U
+    #|  while i + 3 <= b.length() { acc = acc + b.read_u32_le(i); i = i + 4 }
+    #|  acc
+    #|}
+    #|pub fn neg_window_off1(a : FixedArray[Int]) -> Int {
+    #|  let mut i = 0
+    #|  let mut acc = 0
+    #|  while i < a.length() - 1 { acc = acc + a[i] + a[i + 2]; i = i + 1 }
+    #|  acc
+    #|}
+    #|pub fn neg_mut_between(a : Array[Int], b : Array[Int]) -> Int {
+    #|  if b.length() < a.length() { return 0 }
+    #|  let _ = b.pop()
+    #|  let mut i = 0
+    #|  let mut acc = 0
+    #|  while i < a.length() { acc = acc + a[i] + b[i]; i = i + 1 }
+    #|  acc
+    #|}
+    #|pub fn neg_unguarded_b(a : FixedArray[Int], b : FixedArray[Int]) -> Int {
+    #|  let mut i = 0
+    #|  let mut acc = 0
+    #|  while i < a.length() { acc = acc + a[i] + b[i]; i = i + 1 }
+    #|  acc
+    #|}
+    #|pub fn neg_down_unguarded_k(a : FixedArray[Int], k : Int) -> Int {
+    #|  let mut i = a.length() - 1
+    #|  let mut acc = 0
+    #|  while i >= k { acc = acc + a[i]; i = i - 1 }
+    #|  acc
+    #|}
+    #|pub fn neg_minus_idx(a : FixedArray[Int]) -> Int {
+    #|  let mut i = 0
+    #|  let mut acc = 0
+    #|  while i < a.length() { acc = acc + a[i - 1]; i = i + 1 }
+    #|  acc
+    #|}
+    #|pub fn neg_push_in_loop(a : Array[Int]) -> Int {
+    #|  let mut i = 0
+    #|  let mut acc = 0
+    #|  while i < a.length() { acc = acc + a[i]; a.push(1); i = i + 1 }
+    #|  acc
+    #|}
+    #|pub fn neg_short_circuit_assign(a : FixedArray[Int], flag : Bool) -> Int {
+    #|  let mut hi = 0
+    #|  if hi > a.length() { return 0 }
+    #|  let _ = flag || { hi = 999999; false }
+    #|  let mut i = 0
+    #|  let mut acc = 0
+    #|  while i < hi { acc = acc + a[i]; i = i + 1 }
+    #|  acc
+    #|}
+    #|pub fn neg_boxed_mut_call(a : FixedArray[Int]) -> Int {
+    #|  let mut x = 0
+    #|  let bump = fn() -> Unit { x = 999999 }
+    #|  if x > a.length() { return 0 }
+    #|  bump()
+    #|  let hi = x
+    #|  let mut i = 0
+    #|  let mut acc = 0
+    #|  while i < hi { acc = acc + a[i]; i = i + 1 }
+    #|  acc
+    #|}
+    #|pub fn neg_shadow_bdefs(a : FixedArray[Int], lo : Int, hi : Int) -> Int {
+    #|  let cond = lo < 0 || hi > a.length()
+    #|  let hi = 999999
+    #|  if cond { return 0 }
+    #|  let mut i = lo
+    #|  let mut acc = 0
+    #|  while i < hi { acc = acc + a[i]; i = i + 1 }
+    #|  acc
+    #|}
+    #|pub fn neg_shadow_container(a : FixedArray[Int], b : FixedArray[Int]) -> Int {
+    #|  if b.length() < a.length() { return 0 }
+    #|  let b : FixedArray[Int] = [1]
+    #|  let mut i = 0
+    #|  let mut acc = 0
+    #|  while i < a.length() { acc = acc + b[i]; i = i + 1 }
+    #|  acc
+    #|}
+  let prev = qbe_pir_is_enabled()
+  qbe_set_pir_enabled(true)
+  let cr = check_source_files_full("bce_diff", ["bce_diff.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let nat = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "")
+  let wasm = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "wasm32")
+  qbe_set_pir_enabled(prev)
+
+  for name in ["read_u32_guarded", "read_u32_minus", "window3", "copy_lt_guard", "copy_ne_guard", "slice_or_guard", "down_to_k", "lit_bound_guard"] {
+    let f = pir_test_extract_fn_ssa(nat.ssa, "fn_" + name + "(")
+    assert_true(f.contains("@wh_fast_") && !f.contains("@wh_slow_") && !f.contains("@wh_vchk_") && !f.contains("pion_panic_oob"), "native " + name + " must be static_proven zero-OOB:\n" + f)
+    let wf = pir_test_extract_fn_ssa(wasm.ssa, "fn_" + name + "(")
+    assert_true(wf.contains("@wh_fast_") && !wf.contains("@wh_slow_") && !wf.contains("@wh_vchk_") && !wf.contains("pion_panic_oob") && !wf.contains("__pion_w_arr_get") && !wf.contains("__pion_w_arr_ep"), "wasm32 " + name + " must be static_proven zero-OOB:\n" + wf)
+  }
+  for name in ["neg_read_u32_unguarded", "neg_read_u32_off1", "neg_window_off1", "neg_mut_between", "neg_unguarded_b", "neg_down_unguarded_k", "neg_short_circuit_assign", "neg_boxed_mut_call", "neg_shadow_bdefs", "neg_shadow_container"] {
+    let f = pir_test_extract_fn_ssa(nat.ssa, "fn_" + name + "(")
+    assert_true(!f.contains("@wh_fast_") || (f.contains("@wh_slow_") && f.contains("pion_panic_oob")), "native " + name + " must NOT become static_proven:\n" + f)
+    let wf = pir_test_extract_fn_ssa(wasm.ssa, "fn_" + name + "(")
+    assert_true(!wf.contains("@wh_fast_") && (wf.contains("pion_panic_oob") || wf.contains("__pion_w_arr_get")), "wasm32 " + name + " must keep OOB checks:\n" + wf)
+  }
+  for name in ["neg_minus_idx", "neg_push_in_loop"] {
+    let f = pir_test_extract_fn_ssa(nat.ssa, "fn_" + name + "(")
+    assert_true(f.contains("pion_panic_oob"), "native " + name + " must keep OOB check:\n" + f)
+  }
+  let noop_stage = fn(_ : String) -> Unit { () }
+  match emit_wasm_from_ssa_units_prof_flags_checked([wasm.ssa], false, 0, 0, noop_stage) {
+    Ok(bs) => assert_true(bs.length() > 8, "wasm32 bce_diff compiles")
+    Err(e) => assert_true(false, "wasm32 bce_diff failed: " + e)
+  }
+}

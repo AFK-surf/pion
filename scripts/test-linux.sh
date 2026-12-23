@@ -1163,6 +1163,8 @@ PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p103_wave_l0_stdlib_tuple/run_e2e.sh" 
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/view_bce_hoist/run_e2e.sh" "$PIONC"  # shard 0
 # Downward counted loop BCE slow-path, 32-bit wrap, shrunk-container and early-break regression checks (--release subprocesses + SSA).
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/downward_bce/run_e2e.sh" "$PIONC"  # shard 0
+# Difference-constraint BCE with witness replay (`pir_bce_diff.pion`): zero-clone static_proven loops + negative OOB checks (Native + Wasm32 + SSA).
+PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/bce_diff/run_e2e.sh" "$PIONC"  # shard 0
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/mt_inline_rc/run_e2e.sh" "$PIONC"  # shard 0
 # Mutex[MutableStruct] + unlock(v) + update(f) under OS threads (dev, release, Wasm32, ASan, TSan) + L_MUTEX_LOCK_UNBALANCED.
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/mutex_struct_update/run_e2e.sh" "$PIONC"  # shard 1
