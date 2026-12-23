@@ -5026,11 +5026,14 @@ fn drv_resolve_apple_ld_bin(
 }
 
 ///|
-/// Cached probe returning `(has_objc_stubs_small, has_reproducible)` for the
-/// active Apple `ld` (`apple_tools.ld_bin` on direct `ld`, or resolved via
-/// `<driver> -print-prog-name=ld` on `cc`/`CXX`). Zero subprocesses on
+/// Cached probe returning `(has_objc_stubs_small, has_reproducible, probe_ok)`
+/// for the active Apple `ld` (`apple_tools.ld_bin` on direct `ld`, or resolved
+/// via `<driver> -print-prog-name=ld` on `cc`/`CXX`). Zero subprocesses on
 /// non-Apple targets, Zig, explicit linker flags, or warm cache hit.
-/// Indeterminate probe failures return `(false, false)` without caching;
+/// `probe_ok` is `true` for non-Apple/Zig/explicit-ld targets, cache hits, and
+/// confirmed probes, and `false` only on indeterminate failures (telling
+/// callers to skip publishing the linked binary to shared CAS).
+/// Indeterminate probe failures return `(false, false, false)` without caching;
 /// wrappers and `TOOLCHAINS` skip `<cache>/ccver/` disk writes.
 fn drv_probe_apple_ld_repro_flags(
   world : World,
@@ -5040,11 +5043,11 @@ fn drv_probe_apple_ld_repro_flags(
   driver : String,
   opts : DrvLinkOpts,
   cc_ver_cache : Map[String, String],
-) -> (Bool, Bool) {
+) -> (Bool, Bool, Bool) {
   if !drv_target_is_apple(qbe_target) ||
     (driver.length() > 0 && drv_is_zig_cc(world, driver)) ||
     drv_flags_has_explicit_ld(opts.flags) {
-    return (false, false)
+    return (false, false, true)
   }
   let (ld_bin, allow_disk) = drv_resolve_apple_ld_bin(
     world,
@@ -5056,13 +5059,13 @@ fn drv_probe_apple_ld_repro_flags(
     cc_ver_cache,
   )
   if ld_bin.length() == 0 {
-    return (false, false)
+    return (false, false, false)
   }
   let mem_key = "__apple_ld_repro_v1__:" + ld_bin
   match cc_ver_cache.get(mem_key) {
     Some(v) =>
       match drv_parse_apple_ld_repro_cache(v) {
-        Some(pair) => return pair
+        Some((has_objc, has_repro)) => return (has_objc, has_repro, true)
         None => ()
       }
     None => ()
@@ -5083,9 +5086,9 @@ fn drv_probe_apple_ld_repro_flags(
         match fs_read(world, disk_path) {
           Ok(txt) =>
             match drv_parse_apple_ld_repro_cache(txt) {
-              Some(pair) => {
+              Some((has_objc, has_repro)) => {
                 cc_ver_cache.set(mem_key, txt)
-                return pair
+                return (has_objc, has_repro, true)
               }
               None => ()
             }
@@ -5097,12 +5100,12 @@ fn drv_probe_apple_ld_repro_flags(
   let (objc_rc, objc_out) = drv_exec_env([ld_bin, "-objc_stubs_small"], "", 2)
   let objc_state = drv_apple_ld_probe_state(objc_rc, objc_out)
   if objc_state < 0 {
-    return (false, false)
+    return (false, false, false)
   }
   let (repro_rc, repro_out) = drv_exec_env([ld_bin, "-reproducible"], "", 2)
   let repro_state = drv_apple_ld_probe_state(repro_rc, repro_out)
   if repro_state < 0 {
-    return (false, false)
+    return (false, false, false)
   }
   let has_objc = objc_state == 1
   let has_repro = repro_state == 1
@@ -5122,7 +5125,7 @@ fn drv_probe_apple_ld_repro_flags(
     }
   }
   cc_ver_cache.set(mem_key, encoded)
-  (has_objc, has_repro)
+  (has_objc, has_repro, true)
 }
 
 ///|
@@ -7555,7 +7558,7 @@ fn drv_link_objects_with_bg(
   obj_sha_memo~ : Map[String, String] = Map::new(),
   sign_id~ : String = "",
   bg_post~ : Option[() -> Result[Unit, String]] = None,
-) -> Result[Unit, String] {
+) -> Result[Bool, String] {
   match bg_post {
     None =>
       drv_link_objects_to(
@@ -7595,7 +7598,7 @@ fn drv_link_objects_with_bg(
       let flags_imm = opts.flags.to_imm()
       let has_cxx = opts.has_cxx
       let autolink_unsafe = opts.autolink_unsafe
-      let link_ch : Channel[(Bool, String)] = Channel::new(1)
+      let link_ch : Channel[(Bool, Bool, String)] = Channel::new(1)
       let bg_res : Array[Result[Unit, String]] = [Ok(())]
       scope(world, fn(s : Scope) -> Unit {
         spawn(s, fn() -> Unit {
@@ -7636,11 +7639,11 @@ fn drv_link_objects_with_bg(
               obj_sha_memo=local_memo,
             )
           {
-            Ok(_) => {
-              let _ = link_ch.send((true, ""))
+            Ok(probe_ok) => {
+              let _ = link_ch.send((true, probe_ok, ""))
             }
             Err(e) => {
-              let _ = link_ch.send((false, e))
+              let _ = link_ch.send((false, false, e))
             }
           }
         })
@@ -7648,8 +7651,12 @@ fn drv_link_objects_with_bg(
       })
       link_ch.close()
       match link_ch.recv() {
-        Some((true, _)) => bg_res[0]
-        Some((false, e)) => Err(e)
+        Some((true, probe_ok, _)) =>
+          match bg_res[0] {
+            Ok(_) => Ok(probe_ok)
+            Err(e) => Err(e)
+          }
+        Some((false, _, e)) => Err(e)
         None => Err("linker worker exited without reporting a result")
       }
     }
@@ -7760,7 +7767,7 @@ fn drv_link_native_bin_cached(
         Ok(d) => d
       }
       let linked_tmp = stage + "/" + dst_base
-      match
+      let cacheable = match
         drv_link_objects_with_bg(
           world,
           qbe_target,
@@ -7784,7 +7791,7 @@ fn drv_link_native_bin_cached(
           drv_cas_pin_close(world, pin)
           return res
         }
-        Ok(_) => ()
+        Ok(ok) => ok
       }
       if !drv_is_nonempty_regular_file(world, linked_tmp) {
         let _ = fs_remove(world, linked_tmp)
@@ -7795,7 +7802,7 @@ fn drv_link_native_bin_cached(
         drv_cas_pin_close(world, pin)
         return res
       }
-      let cas_stored = if !fs_is_dir(world, out_dst) {
+      let cas_stored = if cacheable && !fs_is_dir(world, out_dst) {
         drv_cas_populate_native_bin(
           world,
           cache_dir,
@@ -7836,7 +7843,7 @@ fn drv_link_native_bin_cached(
       Ok(d) => d
     }
     let linked_tmp = stage + "/" + bin_name
-    match
+    let cacheable = match
       drv_link_objects_with_bg(
         world,
         qbe_target,
@@ -7860,7 +7867,7 @@ fn drv_link_native_bin_cached(
         drv_cas_pin_close(world, pin)
         return res
       }
-      Ok(_) => ()
+      Ok(ok) => ok
     }
     if !drv_is_nonempty_regular_file(world, linked_tmp) {
       let _ = fs_remove(world, linked_tmp)
@@ -7869,6 +7876,44 @@ fn drv_link_native_bin_cached(
         drv_drop_out_stage(world, stage),
       )
       drv_cas_pin_close(world, pin)
+      return res
+    }
+    if !cacheable {
+      match pin.handoff {
+        Some(cp) => {
+          cp.temp_dirs.push(stage)
+          drv_cas_post_run_evict(world, cache_dir, pin, [])
+          return Ok(linked_tmp)
+        }
+        None => ()
+      }
+      let uncached_dst = drv_linked_exe_path(
+        qbe_target,
+        cache_dir + "/bin/uncached_" + drv_cas_safe_stem(root_pkg) + "_" + bin_key16,
+      )
+      let pub_res = drv_publish_tool_output(
+        world,
+        linked_tmp,
+        uncached_dst,
+        true,
+        "linker",
+      )
+      let uncached_keep : Array[String] = match pub_res {
+        Ok(_) => {
+          let (_, ubname) = drv_split_dir_base(world, uncached_dst)
+          let ukey = "nativebin:" + ubname
+          if cas_is_safe_key(ukey) {
+            let sz = drv_cas_key_disk_bytes(world, cache_dir, ukey)
+            drv_cas_record_and_evict_pinned(world, cache_dir, ukey, sz, pin)
+            [ukey]
+          } else {
+            []
+          }
+        }
+        Err(_) => []
+      }
+      let res = drv_staged_result(pub_res, drv_drop_out_stage(world, stage))
+      drv_cas_post_run_evict(world, cache_dir, pin, uncached_keep)
       return res
     }
     let pub_st = drv_cas_publish_file_pinned_status(
@@ -8656,7 +8701,7 @@ fn drv_link_shared_lib(
   )
   let is_win_msvc = drv_is_windows_msvc_cc(world, qbe_target, driver)
   let apple_tools = drv_probe_apple_tools(world, qbe_target)
-  let (has_objc, has_repro) = drv_probe_apple_ld_repro_flags(
+  let (has_objc, has_repro, _) = drv_probe_apple_ld_repro_flags(
     world,
     cache_dir,
     qbe_target,
@@ -9063,7 +9108,7 @@ fn drv_link_objects_to(
   quiet : Bool,
   obj_sha_memo~ : Map[String, String] = Map::new(),
   sign_id~ : String = "",
-) -> Result[Unit, String] {
+) -> Result[Bool, String] {
   let obj_paths = if drv_links_pionc(rt_lib) && drv_pure_pionc_link(obj_paths, opts) {
     match drv_cli_link_id_obj(world, qbe_target, apple_tools, sysroot, obj_paths, obj_sha_memo=obj_sha_memo) {
       Err(e) => return Err(e)
@@ -9082,8 +9127,8 @@ fn drv_link_objects_to(
   let cc_ver_cache : Map[String, String] = Map()
   let oso_prefix = drv_cstub_oso_prefix(world, cache_dir, obj_paths, opts.objects)
   let prov_path = drv_prov_link_input(world, qbe_target, opts, is_win_msvc)?
-  let (rc_ld, ld_detail) = if drv_use_direct_apple_ld(apple_tools, qbe_target, sysroot, opts) {
-    let (has_objc, has_repro) = drv_probe_apple_ld_repro_flags(
+  let (rc_ld, ld_detail, probe_ok) = if drv_use_direct_apple_ld(apple_tools, qbe_target, sysroot, opts) {
+    let (has_objc, has_repro, probe_ok) = drv_probe_apple_ld_repro_flags(
       world,
       cache_dir,
       qbe_target,
@@ -9137,13 +9182,13 @@ fn drv_link_objects_to(
       li = li + 1
     }
     ld_argv.push("-lSystem")
-    let rc_apple_ld = drv_exec_tool(world, ld_argv, quiet)
+    let (rc_apple_ld, apple_detail) = drv_exec_tool(world, ld_argv, quiet)
     if ld_fl.length() > 0 {
       let _ = fs_remove(world, ld_fl)
     }
-    rc_apple_ld
+    (rc_apple_ld, apple_detail, probe_ok)
   } else {
-    let (has_objc, has_repro) = drv_probe_apple_ld_repro_flags(
+    let (has_objc, has_repro, probe_ok) = drv_probe_apple_ld_repro_flags(
       world,
       cache_dir,
       qbe_target,
@@ -9169,17 +9214,17 @@ fn drv_link_objects_to(
       has_repro,
       oso_prefix,
     )
-    let rc_cc = drv_exec_tool(world, ld_argv, quiet)
+    let (rc_cc, cc_detail) = drv_exec_tool(world, ld_argv, quiet)
     if ld_rsp.length() > 0 {
       let _ = fs_remove(world, ld_rsp)
     }
-    rc_cc
+    (rc_cc, cc_detail, probe_ok)
   }
   if prov_path != "" { let _ = fs_remove(world, prov_path) }
   if rc_ld != 0 {
     Err(drv_tool_err("linker failed with exit code " + rc_ld.to_string(), ld_detail))
   } else {
-    Ok(())
+    Ok(probe_ok)
   }
 }
 

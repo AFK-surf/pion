@@ -835,43 +835,60 @@ test "provenance hstat cache concurrent cold writes same package" (w : World) {
 }
 
 ///|
-test "provenance hstat cache rejects deterministic ABA directory swaps" (w : World) {
+test "provenance hstat cache rejects fd path mismatch and directory swaps" (w : World) {
   if c_cli_is_windows() != 0 { return }
   let d = drv_canon_dir(w, cas_batch_test_dir(w))
   let cas = d + "/cas"
   let saved_racy = env_get(w, "PION_TEST_STAT_RACY_MS")
   drv_setenv("PION_TEST_STAT_RACY_MS", "0")
 
-  // 1. Regular source read A -> B -> A ancestor directory swap.
+  // 0. drv_prov_fd_fp rejects mismatched real paths, bad shapes, and unstable fingerprints.
+  let fp_ok = "s:1:2:3:4:5"
+  let expected_fp = d + "/pkg1/active/main.pion"
+  let alt_fp = d + "/alt1/main.pion"
+  let unnorm_ok = d + "/pkg1/x/../active/main.pion"
+  assert_eq(drv_prov_fd_fp([fp_ok, expected_fp], expected_fp), Some("1:2:3:4:5"))
+  assert_eq(drv_prov_fd_fp([fp_ok, unnorm_ok], expected_fp), Some("1:2:3:4:5"))
+  assert_eq(drv_prov_fd_fp([fp_ok, alt_fp], expected_fp), None)
+  assert_eq(drv_prov_fd_fp([], expected_fp), None)
+  assert_eq(drv_prov_fd_fp([fp_ok], expected_fp), None)
+  assert_eq(drv_prov_fd_fp([fp_ok, expected_fp, "extra"], expected_fp), None)
+  assert_eq(drv_prov_fd_fp(["u:1:2:3:4:5", expected_fp], expected_fp), None)
+  assert_eq(drv_prov_fd_fp(["s:1\t2", expected_fp], expected_fp), None)
+  assert_eq(drv_prov_fd_fp(["s:1\n2", expected_fp], expected_fp), None)
+
+  // 1. Regular source real directory fs_rename swap A -> B -> A.
   let pkg1 = d + "/pkg1"
   prov_drv_test_must_write(w, pkg1 + "/pion.toml", "[package]\nname = \"aba1\"\nversion = \"0.1.0\"\n")
   prov_drv_test_must_write(w, pkg1 + "/active/main.pion", "pub fn val() -> Int { 111 }\n")
   prov_drv_test_must_write(w, d + "/alt1/main.pion", "pub fn val() -> Int { 222 }\n")
-  let want1_a = prov_drv_test_must_tree(w, pkg1, "", "aba1 A")
-  let spec1 = pkg1 + "/active/main.pion|" + pkg1 + "/active|" + d + "/alt1|" + d + "/bak1"
-  let got1_swap = match drv_prov_tree_sha256(w, pkg1, cache_dir=cas, test_aba_swap=spec1) {
-    Ok(h) => h
-    Err(e) => panic("aba1 swap: " + e)
-  }
-  assert_true(got1_swap != want1_a, "aba1 swap must read alt B")
+  let want1_a = prov_drv_test_must_tree(w, pkg1, cas, "aba1 cached A")
+  assert_true(fs_rename(w, pkg1 + "/active", d + "/bak1"), "aba1 move A to bak")
+  assert_true(fs_rename(w, d + "/alt1", pkg1 + "/active"), "aba1 move B to active")
+  let want1_b = prov_drv_test_must_tree(w, pkg1, "", "aba1 cold B")
+  assert_true(want1_b != want1_a, "aba1 B must differ from A")
+  assert_eq(prov_drv_test_must_tree(w, pkg1, cas, "aba1 cached B"), want1_b)
+  assert_true(fs_rename(w, pkg1 + "/active", d + "/alt1"), "aba1 restore B to alt")
+  assert_true(fs_rename(w, d + "/bak1", pkg1 + "/active"), "aba1 restore A to active")
   assert_eq(prov_drv_test_must_tree(w, pkg1, cas, "aba1 after restore"), want1_a)
 
-  // 2. @embed read A -> B -> A ancestor directory swap.
+  // 2. @embed real directory fs_rename swap A -> B -> A.
   let pkg2 = d + "/pkg2"
   prov_drv_test_must_write(w, pkg2 + "/pion.toml", "[package]\nname = \"aba2\"\nversion = \"0.1.0\"\n")
   prov_drv_test_must_write(w, pkg2 + "/main.pion", "pub const E : Bytes = include_bytes(\"assets/data.bin\")\n")
   prov_drv_test_must_write(w, pkg2 + "/assets/data.bin", "embed-A-payload")
   prov_drv_test_must_write(w, d + "/alt2/data.bin", "embed-B-payload")
-  let want2_a = prov_drv_test_must_tree(w, pkg2, "", "aba2 A")
-  let spec2 = pkg2 + "/assets/data.bin|" + pkg2 + "/assets|" + d + "/alt2|" + d + "/bak2"
-  let got2_swap = match drv_prov_tree_sha256(w, pkg2, cache_dir=cas, test_aba_swap=spec2) {
-    Ok(h) => h
-    Err(e) => panic("aba2 swap: " + e)
-  }
-  assert_true(got2_swap != want2_a, "aba2 swap must read alt B")
+  let want2_a = prov_drv_test_must_tree(w, pkg2, cas, "aba2 cached A")
+  assert_true(fs_rename(w, pkg2 + "/assets", d + "/bak2"), "aba2 move A to bak")
+  assert_true(fs_rename(w, d + "/alt2", pkg2 + "/assets"), "aba2 move B to assets")
+  let want2_b = prov_drv_test_must_tree(w, pkg2, "", "aba2 cold B")
+  assert_true(want2_b != want2_a, "aba2 B must differ from A")
+  assert_eq(prov_drv_test_must_tree(w, pkg2, cas, "aba2 cached B"), want2_b)
+  assert_true(fs_rename(w, pkg2 + "/assets", d + "/alt2"), "aba2 restore B to alt")
+  assert_true(fs_rename(w, d + "/bak2", pkg2 + "/assets"), "aba2 restore A to assets")
   assert_eq(prov_drv_test_must_tree(w, pkg2, cas, "aba2 after restore"), want2_a)
 
-  // 3. drv_prov_layer1_files object read A -> B -> A ancestor directory swap.
+  // 3. drv_prov_layer1_files real directory fs_rename swap A -> B -> A.
   let active3 = d + "/active_objs"
   let alt3 = d + "/alt_objs"
   let bak3 = d + "/bak_objs"
@@ -879,13 +896,14 @@ test "provenance hstat cache rejects deterministic ABA directory swaps" (w : Wor
   prov_drv_test_must_write(w, obj_a, "layer1-object-A")
   prov_drv_test_must_write(w, alt3 + "/u0.o", "layer1-object-B")
   let grps3 = [("pkg_a", 1)]
-  let want3_a = prov_drv_test_must_pl1(w, [obj_a], grps3, "", "aba3 A")
-  let spec3 = obj_a + "|" + active3 + "|" + alt3 + "|" + bak3
-  let got3_swap = match drv_prov_layer1_files(w, [obj_a], grps3, cache_dir=cas, test_aba_swap=spec3) {
-    Ok(h) => h
-    Err(e) => panic("aba3 swap: " + e)
-  }
-  assert_true(got3_swap != want3_a, "aba3 swap must read alt B")
+  let want3_a = prov_drv_test_must_pl1(w, [obj_a], grps3, cas, "aba3 cached A")
+  assert_true(fs_rename(w, active3, bak3), "aba3 move A to bak")
+  assert_true(fs_rename(w, alt3, active3), "aba3 move B to active")
+  let want3_b = prov_drv_test_must_pl1(w, [obj_a], grps3, "", "aba3 cold B")
+  assert_true(want3_b != want3_a, "aba3 B must differ from A")
+  assert_eq(prov_drv_test_must_pl1(w, [obj_a], grps3, cas, "aba3 cached B"), want3_b)
+  assert_true(fs_rename(w, active3, alt3), "aba3 restore B to alt")
+  assert_true(fs_rename(w, bak3, active3), "aba3 restore A to active")
   assert_eq(prov_drv_test_must_pl1(w, [obj_a], grps3, cas, "aba3 after restore"), want3_a)
 
   prov_drv_test_restore_env("PION_TEST_STAT_RACY_MS", saved_racy)
