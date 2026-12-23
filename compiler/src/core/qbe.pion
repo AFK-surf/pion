@@ -2480,12 +2480,10 @@ fn qbe_unbox_untyped_result_to_packed(
   qbe_emit_term(g, "jnz " + is_ok + ", " + l_ok + ", " + l_err)
   qbe_emit_lbl(g, l_ok)
   let pok = qbe_pack_res32(g, 0, pay, ok_ty)
-  qbe_emit(g, "storel " + pok + ", " + slot)
-  qbe_emit_term(g, "jmp " + l_end)
+  qbe_store_slot_jmp(g, pok, slot, l_end)
   qbe_emit_lbl(g, l_err)
   let perr = qbe_pack_res32(g, 1, pay, err_ty)
-  qbe_emit(g, "storel " + perr + ", " + slot)
-  qbe_emit_term(g, "jmp " + l_end)
+  qbe_store_slot_jmp(g, perr, slot, l_end)
   qbe_emit_lbl(g, l_end)
   if dec_old {
     qbe_emit(g, "call $pion_rc_dec(l " + reg + ")")
@@ -2528,11 +2526,36 @@ fn qbe_untyped_norm(
 }
 
 ///|
+fn qbe_store_slot_jmp(g : QbeGen, v : String, slot : String, l_end : String) -> Unit {
+  qbe_emit(g, "storel " + v + ", " + slot)
+  qbe_emit_term(g, "jmp " + l_end)
+}
+
+///|
 fn qbe_end_slot_load(g : QbeGen, l_end : String, slot : String) -> String {
   qbe_emit_lbl(g, l_end)
   let r = qbe_tmp(g)
   qbe_emit(g, r + " =l loadl " + slot)
   r
+}
+
+///|
+fn qbe_emit_alloc_uninit_tail(
+  g : QbeGen,
+  payload_sz : Int,
+  drop_arg : QbeWideDropArg,
+  prof_tag : String,
+) -> String {
+  let alloc_sz = payload_sz + drop_arg.tail_words.length() * 8
+  let obj = qbe_tmp(g)
+  let prof = if g.prof_sites { qbe_prof_site_suffix(g, prof_tag) } else { "" }
+  qbe_emit(
+    g,
+    obj + " =l call $pion_alloc_uninit(w " + alloc_sz.to_string() +
+    ", w " + (4 + drop_arg.tag_flags).to_string() + ", l " + drop_arg.drop_val + ")" + prof,
+  )
+  qbe_emit_drop_tail_stores(g, obj, payload_sz, drop_arg.tail_words)
+  obj
 }
 
 ///|
@@ -2553,11 +2576,9 @@ fn qbe_untyped_norm_niche_opt(
   qbe_emit_jnz_l(g, cur, l_some, l_none)
   qbe_emit_lbl(g, l_some)
   let np = qbe_untyped_norm(g, none_mode, cur, src_oin_opt, oin, dec_old)
-  qbe_emit(g, "storel " + np + ", " + slot)
-  qbe_emit_term(g, "jmp " + l_end)
+  qbe_store_slot_jmp(g, np, slot, l_end)
   qbe_emit_lbl(g, l_none)
-  qbe_emit(g, "storel 0, " + slot)
-  qbe_emit_term(g, "jmp " + l_end)
+  qbe_store_slot_jmp(g, "0", slot, l_end)
   qbe_end_slot_load(g, l_end, slot)
 }
 
@@ -2590,14 +2611,12 @@ fn qbe_untyped_norm_boxed_opt(
   if dec_old {
     qbe_emit(g, "call $pion_rc_dec(l " + reg + ")")
   }
-  qbe_emit(g, "storel " + nbox + ", " + slot)
-  qbe_emit_term(g, "jmp " + l_end)
+  qbe_store_slot_jmp(g, nbox, slot, l_end)
   qbe_emit_lbl(g, l_none)
   if !dec_old {
     qbe_rc_inc(g, reg, ty)
   }
-  qbe_emit(g, "storel " + reg + ", " + slot)
-  qbe_emit_term(g, "jmp " + l_end)
+  qbe_store_slot_jmp(g, reg, slot, l_end)
   qbe_end_slot_load(g, l_end, slot)
 }
 
@@ -2724,20 +2743,8 @@ fn qbe_untyped_norm_tuple(
   }
   let sz = if elems.length() == 0 { 8 } else { elems.length() * 8 }
   let drop_arg = qbe_dynamic_slot_drop_arg_wide(g, sz, obj_slots, tp_names, tp_slots)
-  let alloc_sz = sz + drop_arg.tail_words.length() * 8
-  let new_obj = qbe_tmp(g)
-  qbe_emit(
-    g,
-    new_obj +
-    " =l call $pion_alloc_uninit(w " +
-    alloc_sz.to_string() +
-    ", w " +
-    (4 + drop_arg.tag_flags).to_string() +
-    ", l " +
-    drop_arg.drop_val +
-    ")" +
-    qbe_prof_site_suffix(g, if obj_slots.length() == 0 && tp_names.length() == 0 { "alloc:scalar_tuple" } else { "alloc:tuple" }),
-  )
+  let prof_tag = if obj_slots.length() == 0 && tp_names.length() == 0 { "alloc:scalar_tuple" } else { "alloc:tuple" }
+  let new_obj = qbe_emit_alloc_uninit_tail(g, sz, drop_arg, prof_tag)
   i = 0
   while i < elems.length() {
     let p = if i == 0 {
@@ -2750,7 +2757,6 @@ fn qbe_untyped_norm_tuple(
     qbe_emit(g, "storel " + vals[i] + ", " + p)
     i = i + 1
   }
-  qbe_emit_drop_tail_stores(g, new_obj, sz, drop_arg.tail_words)
   if dec_old {
     qbe_emit(g, "call $pion_rc_dec(l " + reg + ")")
   }
@@ -2973,22 +2979,8 @@ fn qbe_alloc_sret_tuple_box(g : QbeGen, elems : Array[Ty]) -> String {
   let (obj_slots, tp_names, tp_slots) = qbe_collect_slot_drops(g, elems, 0)
   let sz = elems.length() * 8
   let drop_arg = qbe_dynamic_slot_drop_arg_wide(g, sz, obj_slots, tp_names, tp_slots)
-  let alloc_sz = sz + drop_arg.tail_words.length() * 8
-  let obj = qbe_tmp(g)
-  qbe_emit(
-    g,
-    obj +
-    " =l call $pion_alloc_uninit(w " +
-    alloc_sz.to_string() +
-    ", w " +
-    (4 + drop_arg.tag_flags).to_string() +
-    ", l " +
-    drop_arg.drop_val +
-    ")" +
-    qbe_prof_site_suffix(g, if obj_slots.length() == 0 { "alloc:scalar_tuple" } else { "alloc:tuple" }),
-  )
-  qbe_emit_drop_tail_stores(g, obj, sz, drop_arg.tail_words)
-  obj
+  let tag = if obj_slots.length() == 0 { "alloc:scalar_tuple" } else { "alloc:tuple" }
+  qbe_emit_alloc_uninit_tail(g, sz, drop_arg, tag)
 }
 
 ///|
@@ -3016,12 +3008,10 @@ fn qbe_box_sret_result(g : QbeGen, sret_buf : String, ret_ty : Ty) -> String {
   qbe_emit_term(g, "jnz " + is_ok + ", " + l_ok + ", " + l_err)
   qbe_emit_lbl(g, l_ok)
   let rok = qbe_emit_result(g, 0, pay, ok_ty, err_ty)
-  qbe_emit(g, "storel " + rok + ", " + slot)
-  qbe_emit_term(g, "jmp " + l_end)
+  qbe_store_slot_jmp(g, rok, slot, l_end)
   qbe_emit_lbl(g, l_err)
   let rerr = qbe_emit_result(g, 1, pay, ok_ty, err_ty)
-  qbe_emit(g, "storel " + rerr + ", " + slot)
-  qbe_emit_term(g, "jmp " + l_end)
+  qbe_store_slot_jmp(g, rerr, slot, l_end)
   qbe_end_slot_load(g, l_end, slot)
 }
 
@@ -3862,71 +3852,39 @@ fn qbe_generic_add_method_key(
   if qp1.prefix != "" && has_qual_sep(qp1.name) {
     let pkg_qual = qp1.prefix
     let sub_mk = qp1.name
-    if is_canonical_key {
+    let try_self = fn() {
       if g.tc.pkg_name != "" && pkg_qual == g.tc.pkg_name {
-        match g.tc.methods.get(sub_mk) {
-          Some(mi) => {
-            qbe_generic_add_callee_candidate(g, "", g.tc, mi, acc)
-            return true
-          }
-          None => ()
+        if g.tc.methods.get(sub_mk) is Some(mi) {
+          qbe_generic_add_callee_candidate(g, "", g.tc, mi, acc)
+          return true
         }
       }
-      match lookup_imported_pkg_transitive(g.tc, pkg_qual) {
-        Some(ipkg) => {
-          let callee_pkg = qbe_norm_mono_pkg(g, ipkg.name)
-          match ipkg.tc.methods.get(sub_mk) {
-            Some(mi) => {
-              qbe_generic_add_callee_candidate(g, callee_pkg, ipkg.tc, mi, acc)
-              return true
-            }
-            None => ()
-          }
-          match cur_tc.methods.get(mk) {
-            Some(mi) => {
-              qbe_generic_add_callee_candidate(g, callee_pkg, ipkg.tc, mi, acc)
-              return true
-            }
-            None => ()
-          }
-        }
-        None => ()
-      }
+      false
+    }
+    let ipkg_opt = if is_canonical_key {
+      if try_self() { return true }
+      lookup_imported_pkg_transitive(g.tc, pkg_qual)
     } else {
-      let ipkg_opt = match qbe_generic_resolve_pkg_in_tc(g, norm_pkg, cur_tc, pkg_qual) {
+      match qbe_generic_resolve_pkg_in_tc(g, norm_pkg, cur_tc, pkg_qual) {
         Some(ip) => Some(ip)
         None => lookup_imported_pkg_transitive(g.tc, pkg_qual)
       }
-      match ipkg_opt {
-        Some(ipkg) => {
-          let callee_pkg = qbe_norm_mono_pkg(g, ipkg.name)
-          match ipkg.tc.methods.get(sub_mk) {
-            Some(mi) => {
-              qbe_generic_add_callee_candidate(g, callee_pkg, ipkg.tc, mi, acc)
-              return true
-            }
-            None => ()
-          }
-          match cur_tc.methods.get(mk) {
-            Some(mi) => {
-              qbe_generic_add_callee_candidate(g, callee_pkg, ipkg.tc, mi, acc)
-              return true
-            }
-            None => ()
-          }
-        }
-        None => ()
-      }
-      if g.tc.pkg_name != "" && pkg_qual == g.tc.pkg_name {
-        match g.tc.methods.get(sub_mk) {
-          Some(mi) => {
-            qbe_generic_add_callee_candidate(g, "", g.tc, mi, acc)
-            return true
-          }
-          None => ()
-        }
-      }
     }
+    match ipkg_opt {
+      Some(ipkg) => {
+        let callee_pkg = qbe_norm_mono_pkg(g, ipkg.name)
+        match ipkg.tc.methods.get(sub_mk) {
+          Some(mi) => { qbe_generic_add_callee_candidate(g, callee_pkg, ipkg.tc, mi, acc); return true }
+          None =>
+            match cur_tc.methods.get(mk) {
+              Some(mi) => { qbe_generic_add_callee_candidate(g, callee_pkg, ipkg.tc, mi, acc); return true }
+              None => ()
+            }
+        }
+      }
+      None => ()
+    }
+    if !is_canonical_key && try_self() { return true }
   }
   match cur_tc.methods.get(mk) {
     Some(mi) => {
@@ -5846,36 +5804,29 @@ fn qbe_stmts_have_option(g : QbeGen, depth : Int, stmts : Array[Stmt]) -> Bool {
                 let mut cf_opt : Option[FnInfo] = None
                 let mut cf_pkg = g.mono_pkg
                 let mkey = qual + "::" + mem
-                if g.mono_pkg != "" {
+                let scope_tc = if g.mono_pkg != "" {
                   match lookup_imported_pkg_transitive(g.tc, g.mono_pkg) {
-                    Some(mpkg_info) =>
-                      match mpkg_info.tc.methods.get(mkey) {
-                        Some(mi) => cf_opt = Some(mi)
-                        None =>
-                          match qbe_resolve_pkg_in_scope(g, qual) {
-                            Some(ipkg) =>
-                              match ipkg.tc.fns.get(mem) {
-                                Some(fi) => { cf_opt = Some(fi); cf_pkg = ipkg.name }
-                                None => ()
-                              }
-                            None => ()
-                          }
-                      }
-                    None => ()
+                    Some(ipkg) => Some(ipkg.tc)
+                    None => None
                   }
                 } else {
-                  match g.tc.methods.get(mkey) {
-                    Some(mi) => cf_opt = Some(mi)
-                    None =>
-                      match qbe_resolve_pkg_in_scope(g, qual) {
-                        Some(ipkg) =>
-                          match ipkg.tc.fns.get(mem) {
-                            Some(fi) => { cf_opt = Some(fi); cf_pkg = ipkg.name }
-                            None => ()
-                          }
-                        None => ()
-                      }
-                  }
+                  Some(g.tc)
+                }
+                match scope_tc {
+                  Some(stc) =>
+                    match stc.methods.get(mkey) {
+                      Some(mi) => cf_opt = Some(mi)
+                      None =>
+                        match qbe_resolve_pkg_in_scope(g, qual) {
+                          Some(ipkg) =>
+                            match ipkg.tc.fns.get(mem) {
+                              Some(fi) => { cf_opt = Some(fi); cf_pkg = ipkg.name }
+                              None => ()
+                            }
+                          None => ()
+                        }
+                    }
+                  None => ()
                 }
                 match cf_opt {
                   Some(cf) =>
@@ -6189,17 +6140,16 @@ fn qbe_sync_method_key_uses(
   if qp1.prefix != "" && has_qual_sep(qp1.name) {
     let pkg_qual = qp1.prefix
     let sub_mk = qp1.name
-    if g.tc.pkg_name != "" && pkg_qual == g.tc.pkg_name {
-      match g.tc.methods.get(sub_mk) {
+    let check_mi = fn(mi_opt : Option[FnInfo], pkg : String) {
+      match mi_opt {
         Some(mi) =>
-          if mi.decl.type_params.length() > 0 &&
-            qbe_fn_uses_sync_or_container_inner(
-              g, mi, "", include_read_arr, call_depth + 1, visited,
-            ) {
-            return true
-          }
-        None => ()
+          mi.decl.type_params.length() > 0 &&
+          qbe_fn_uses_sync_or_container_inner(g, mi, pkg, include_read_arr, call_depth + 1, visited)
+        None => false
       }
+    }
+    if g.tc.pkg_name != "" && pkg_qual == g.tc.pkg_name && check_mi(g.tc.methods.get(sub_mk), "") {
+      return true
     }
     let ipkg_opt = match resolve_alias_pkg(cur_tc, pkg_qual) {
       Some(ip) => Some(ip)
@@ -6208,25 +6158,8 @@ fn qbe_sync_method_key_uses(
     match ipkg_opt {
       Some(ipkg) => {
         let callee_pkg = qbe_norm_mono_pkg(g, ipkg.name)
-        match ipkg.tc.methods.get(sub_mk) {
-          Some(mi) =>
-            if mi.decl.type_params.length() > 0 &&
-              qbe_fn_uses_sync_or_container_inner(
-                g, mi, callee_pkg, include_read_arr, call_depth + 1, visited,
-              ) {
-              return true
-            }
-          None => ()
-        }
-        match cur_tc.methods.get(mk) {
-          Some(mi) =>
-            if mi.decl.type_params.length() > 0 &&
-              qbe_fn_uses_sync_or_container_inner(
-                g, mi, callee_pkg, include_read_arr, call_depth + 1, visited,
-              ) {
-              return true
-            }
-          None => ()
+        if check_mi(ipkg.tc.methods.get(sub_mk), callee_pkg) || check_mi(cur_tc.methods.get(mk), callee_pkg) {
+          return true
         }
       }
       None => ()

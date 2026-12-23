@@ -89,23 +89,8 @@ fn pir_tco_expr_cannot_reorder(g : QbeGen, e : LExpr) -> Bool {
   match e {
     LVar(_, _) | LLit(_, _, _) | LConstRef(_, _) | LFnRef(_, _, _) => false
     LUn(_, x, _) | LTupleGet(x, _, _) => pir_tco_expr_cannot_reorder(g, x)
-    LField(obj, fname, sty, _) => {
-      let mut is_immut = false
-      match sty {
-        TStruct(sn, _) =>
-          match pir_lookup_struct_layout(g, sn) {
-            Some(si) => {
-              let fidx = l_field_index(si, fname)
-              if fidx >= 0 && !si.field_muts[fidx] {
-                is_immut = true
-              }
-            }
-            None => ()
-          }
-        _ => ()
-      }
-      !is_immut || pir_tco_expr_cannot_reorder(g, obj)
-    }
+    LField(obj, fname, sty, _) =>
+      !pir_is_immut_struct_field(g, sty, fname) || pir_tco_expr_cannot_reorder(g, obj)
     LBin(op, l, r, t) => {
       let is_int_div = (op == "/" || op == "%") &&
         (t is TInt || t is TInt64 || t is TUInt || t is TUInt64 || t is TByte || t is TInt8)
@@ -131,10 +116,8 @@ fn pir_tco_expr_cannot_reorder(g : QbeGen, e : LExpr) -> Bool {
         LPure(name, _, _) if !pir_tco_is_value_pure_builtin(name) => return true
         _ => ()
       }
-      let mut i = 0
-      while i < xs.length() {
-        if pir_tco_expr_cannot_reorder(g, xs[i]) { return true }
-        i = i + 1
+      for x in xs {
+        if pir_tco_expr_cannot_reorder(g, x) { return true }
       }
       false
     }
@@ -191,24 +174,10 @@ fn pir_tco_is_borrowed_root_expr(
 ) -> Bool {
   match e {
     LVar(v, _) => roots.contains(v) && !pre_mut_vars.contains(v)
-    LField(obj, fname, sty, _) => {
-      if pir_field_is_reboxed(g, sty, fname) {
-        return false
-      }
-      match sty {
-        TStruct(sn, _) =>
-          match pir_lookup_struct_layout(g, sn) {
-            Some(si) => {
-              let fidx = l_field_index(si, fname)
-              fidx >= 0 &&
-              !si.field_muts[fidx] &&
-              pir_tco_is_borrowed_root_expr(g, obj, roots, pre_mut_vars)
-            }
-            None => false
-          }
-        _ => false
-      }
-    }
+    LField(obj, fname, sty, _) =>
+      !pir_field_is_reboxed(g, sty, fname) &&
+      pir_is_immut_struct_field(g, sty, fname) &&
+      pir_tco_is_borrowed_root_expr(g, obj, roots, pre_mut_vars)
     LTupleGet(obj, _, tty) =>
       !pir_is_packed_val_ty(g, tty) &&
       pir_tco_is_borrowed_root_expr(g, obj, roots, pre_mut_vars)
@@ -228,10 +197,8 @@ fn pir_tco_apply_pat_roots(
     LPVar(v, _) =>
       pir_tco_root_set(roots, undo, v, is_root && !pre_mut_vars.contains(v))
     LPCtor(_, _, subs) | LPTuple(subs) | LPOr(subs) => {
-      let mut i = 0
-      while i < subs.length() {
-        pir_tco_apply_pat_roots(subs[i], is_root, roots, undo, pre_mut_vars)
-        i = i + 1
+      for s in subs {
+        pir_tco_apply_pat_roots(s, is_root, roots, undo, pre_mut_vars)
       }
     }
     LPWild | LPBool(_) => ()
@@ -645,35 +612,29 @@ fn pir_tco_emit_jump_stmts(
     }
   }
   let mut n_changed = 0
-  let mut pi = 0
-  while pi < lfn.params.length() {
+  for pi, p in lfn.params {
     if changed_params[pi] {
       let same = match m.args[pi] {
-        AVal(LVar(v, _)) => v == lfn.params[pi].name
+        AVal(LVar(v, _)) => v == p.name
         _ => false
       }
-      if !same {
-        n_changed = n_changed + 1
-      }
+      if !same { n_changed = n_changed + 1 }
     }
-    pi = pi + 1
   }
   let tmp_names : Array[String] = []
   let tmp_idxs : Array[Int] = []
-  pi = 0
-  while pi < lfn.params.length() {
+  for pi, p in lfn.params {
     if changed_params[pi] {
       match m.args[pi] {
         AVal(ae) => {
-          let same = match ae { LVar(v, _) => v == lfn.params[pi].name; _ => false }
+          let same = match ae { LVar(v, _) => v == p.name; _ => false }
           if !same {
             if n_changed <= 1 {
-              out.push(LSAssign(lfn.params[pi].name, ae))
+              out.push(LSAssign(p.name, ae))
             } else {
               let tname = pir_tco_fresh_name(used_names, "__tco_a_", tmp_counter)
-              let pty = lfn.params[pi].ty
-              lfn.var_tys.set(tname, pty)
-              out.push(LSLet(tname, pty, ae))
+              lfn.var_tys.set(tname, p.ty)
+              out.push(LSLet(tname, p.ty, ae))
               tmp_names.push(tname)
               tmp_idxs.push(pi)
             }
@@ -682,13 +643,10 @@ fn pir_tco_emit_jump_stmts(
         AMut(_) => ()
       }
     }
-    pi = pi + 1
   }
-  let mut ti = 0
-  while ti < tmp_names.length() {
+  for ti, tn in tmp_names {
     let idx = tmp_idxs[ti]
-    out.push(LSAssign(lfn.params[idx].name, LVar(tmp_names[ti], lfn.params[idx].ty)))
-    ti = ti + 1
+    out.push(LSAssign(lfn.params[idx].name, LVar(tn, lfn.params[idx].ty)))
   }
   if in_inner_loop {
     out.push(
@@ -731,11 +689,7 @@ fn pir_tco_apply_match_to_out(
   while out.length() > m.call_idx {
     let _ = out.pop()
   }
-  let mut hi = 0
-  while hi < hoisted.length() {
-    out.push(hoisted[hi])
-    hi = hi + 1
-  }
+  for h in hoisted { out.push(h) }
   pir_tco_emit_jump_stmts(ctx.lfn, m, ctx.mode, in_inner_loop, ctx.acc_name, ctx.changed_params, ctx.used_names, ctx.tmp_counter, out)
 }
 
@@ -782,16 +736,14 @@ fn pir_tco_rewrite_block(
         let scrut_is_root = pir_tco_is_borrowed_root_expr(ctx.g, scrut, ctx.roots, ctx.pre_mut_vars)
         let elem_roots_opt = pir_tco_tuple_match_elem_roots(ctx.g, scrut, ctx.tuple_elem_roots, ctx.roots, ctx.pre_mut_vars)
         let narms : Array[LArm] = []
-        let mut j = 0
-        while j < arms.length() {
+        for arm in arms {
           let amark = ctx.undo.length()
-          pir_tco_apply_match_arm_roots(arms[j].pat, scrut_is_root, elem_roots_opt, ctx.roots, ctx.undo, ctx.pre_mut_vars)
+          pir_tco_apply_match_arm_roots(arm.pat, scrut_is_root, elem_roots_opt, ctx.roots, ctx.undo, ctx.pre_mut_vars)
           narms.push(LArm::{
-            pat: arms[j].pat,
-            body: pir_tco_rewrite_block(ctx, arms[j].body, child_tail, in_inner_loop),
+            pat: arm.pat,
+            body: pir_tco_rewrite_block(ctx, arm.body, child_tail, in_inner_loop),
           })
           pir_tco_root_restore(ctx.roots, ctx.undo, amark)
-          j = j + 1
         }
         if child_tail {
           out.push(LSMatch(scrut, sty, narms, "", TUnit))
@@ -841,11 +793,7 @@ fn pir_tco_rewrite_block(
 fn pir_tco_clone_map(src : Map[String, Bool]) -> Map[String, Bool] {
   let dst : Map[String, Bool] = Map([])
   let ks = src.keys()
-  let mut i = 0
-  while i < ks.length() {
-    dst.set(ks[i], true)
-    i = i + 1
-  }
+  for k in ks { dst.set(k, true) }
   dst
 }
 
@@ -864,16 +812,12 @@ fn pir_opt_tco_block(
 ) -> Option[LBlock] {
   let roots : Map[String, Bool] = Map([])
   let changed_params : Array[Bool] = []
-  let mut pi = 0
-  while pi < lfn.params.length() {
-    if lfn.params[pi].is_mut {
-      return None
-    }
-    if pir_needs_rc(g, lfn.params[pi].ty) && !mut_vars.contains(lfn.params[pi].name) {
-      roots.set(lfn.params[pi].name, true)
+  for p in lfn.params {
+    if p.is_mut { return None }
+    if pir_needs_rc(g, p.ty) && !mut_vars.contains(p.name) {
+      roots.set(p.name, true)
     }
     changed_params.push(false)
-    pi = pi + 1
   }
   let stats = PirTcoStats::{
     has_direct: false,
@@ -902,23 +846,11 @@ fn pir_opt_tco_block(
   }
   let mode = if stats.has_trma { 2 } else { 1 }
   let used_names : Map[String, Bool] = Map([])
-  pi = 0
-  while pi < lfn.params.length() {
-    used_names.set(lfn.params[pi].name, true)
-    pi = pi + 1
-  }
+  for p in lfn.params { used_names.set(p.name, true) }
   let vt_keys = lfn.var_tys.keys()
-  let mut vi = 0
-  while vi < vt_keys.length() {
-    used_names.set(vt_keys[vi], true)
-    vi = vi + 1
-  }
+  for k in vt_keys { used_names.set(k, true) }
   let mv_keys = mut_vars.keys()
-  let mut mi = 0
-  while mi < mv_keys.length() {
-    used_names.set(mv_keys[mi], true)
-    mi = mi + 1
-  }
+  for k in mv_keys { used_names.set(k, true) }
   pir_collect_all_names_block(body, used_names)
 
   let tmp_counter : Array[Int] = [0]
@@ -928,15 +860,11 @@ fn pir_opt_tco_block(
     ""
   }
   let pre_mut_vars = pir_tco_clone_map(mut_vars)
-  pi = 0
-  while pi < lfn.params.length() {
+  for pi, p in lfn.params {
     if stats.changed_params[pi] {
-      mut_vars.set(lfn.params[pi].name, true)
-      if pir_needs_rc(g, lfn.params[pi].ty) {
-        borrowed_mut_vars.set(lfn.params[pi].name, true)
-      }
+      mut_vars.set(p.name, true)
+      if pir_needs_rc(g, p.ty) { borrowed_mut_vars.set(p.name, true) }
     }
-    pi = pi + 1
   }
   if mode == 2 {
     mut_vars.set(acc_name, true)
