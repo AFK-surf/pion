@@ -456,39 +456,6 @@ jobs:
       - name: Extract prebuilt out/
         run: tar -xf out-linux-x64.tar
 
-      - name: Enforce CI policy & constitution invariant linters
-        if: matrix.shard == 0 && env.PION_CI_CACHE_ONLY != '1'
-        run: |
-          # Checks that depend on prebuilt out/ run here in parallel (the
-          # source-only policy checks overlap linux-x86_64-bootstrap).
-          set -e
-          logs=$(mktemp -d)
-          trap 'wait; rm -rf "$logs"' EXIT
-          pids=()
-          labels=()
-          start_check() {
-            labels+=("$1")
-            "check_$1" > "$logs/$1" 2>&1 &
-            pids+=("$!")
-          }
-          check_invariants() { sh scripts/check-invariants.sh --out-dir out; }
-          check_repro() {
-            sh tools/pion-repro/ci-repro-check.sh
-          }
-          for check in repro invariants; do
-            start_check "$check"
-          done
-          failed=0
-          for i in "${!pids[@]}"; do
-            label=${labels[i]}
-            if ! wait "${pids[i]}"; then
-              echo "::error title=$label checks failed::see the log below"
-              failed=1
-            fi
-            cat "$logs/$label"
-          done
-          exit "$failed"
-
       - name: Restore Rust wasmi host cache (shard 0)
         if: >-
           matrix.shard == 0 &&
@@ -537,7 +504,7 @@ jobs:
       # first beside the E2E pool instead of after it: the Zig one used to add its
       # whole 30-45 s, the wasmi one 11-30 s, serially to its shard. Both still run
       # with PION_CI_CACHE_ONLY=1 (they are the default-branch cache producers).
-      - name: test-linux (--e2e-only --shard ${{ matrix.shard }}/2; shard 0 + wasmi host E2E, shard 1 + Zig cross E2E alongside)
+      - name: test-linux (--e2e-only --shard ${{ matrix.shard }}/2; shard 0 + wasmi/invariants/repro, shard 1 + Zig cross E2E alongside)
         id: zige2e
         env:
           PION_REQUIRE_SANITIZERS: "1"
@@ -548,6 +515,19 @@ jobs:
           SIDE_PID=""
           SIDE_LOG=""
           SIDE_NAME=""
+          INV_PID=""
+          REPRO_PID=""
+          LINT_LOGS=""
+          if [ "${{ matrix.shard }}" = 0 ] && [ "$PION_CI_CACHE_ONLY" != 1 ]; then
+            # Run read-only out/ invariants and isolated-tmp repro checks beside
+            # test-linux.sh instead of serially before it (fail-closed join below).
+            LINT_LOGS=$(mktemp -d)
+            trap 'for p in $SIDE_PID $INV_PID $REPRO_PID; do [ -z "$p" ] || wait "$p" 2>/dev/null || true; done; [ -z "$LINT_LOGS" ] || rm -rf "$LINT_LOGS"' EXIT
+            ( set -eu; T0=$(date +%s); sh scripts/check-invariants.sh --out-dir out; echo "[TIME] invariants $(( $(date +%s) - T0 ))s" ) > "$LINT_LOGS/invariants.log" 2>&1 &
+            INV_PID=$!
+            ( set -eu; T0=$(date +%s); sh tools/pion-repro/ci-repro-check.sh; echo "[TIME] repro $(( $(date +%s) - T0 ))s" ) > "$LINT_LOGS/repro.log" 2>&1 &
+            REPRO_PID=$!
+          fi
           if [ "${{ matrix.shard }}" = 0 ]; then
             NEED_SIDE=1
             if [ "$PION_CI_CACHE_ONLY" = 1 ] && [ -n "$REUSE_RUN_ID" ]; then
@@ -584,11 +564,36 @@ jobs:
           if [ -n "$SIDE_PID" ]; then
             side_rc=0
             wait "$SIDE_PID" || side_rc=$?
+            SIDE_PID=""
             echo "::group::$SIDE_NAME"
             cat "$SIDE_LOG"
             echo "::endgroup::"
             if [ "$side_rc" != 0 ]; then
               echo "::error title=Side E2E failed::$SIDE_NAME exited $side_rc (its log is in the group above)"
+              rc=1
+            fi
+          fi
+          if [ -n "$REPRO_PID" ]; then
+            repro_rc=0
+            wait "$REPRO_PID" || repro_rc=$?
+            REPRO_PID=""
+            echo "::group::repro checks (shard 0)"
+            cat "$LINT_LOGS/repro.log"
+            echo "::endgroup::"
+            if [ "$repro_rc" != 0 ]; then
+              echo "::error title=repro checks failed::repro checks exited $repro_rc (see the log above)"
+              rc=1
+            fi
+          fi
+          if [ -n "$INV_PID" ]; then
+            inv_rc=0
+            wait "$INV_PID" || inv_rc=$?
+            INV_PID=""
+            echo "::group::invariants checks (shard 0)"
+            cat "$LINT_LOGS/invariants.log"
+            echo "::endgroup::"
+            if [ "$inv_rc" != 0 ]; then
+              echo "::error title=invariants checks failed::invariants checks exited $inv_rc (see the log above)"
               rc=1
             fi
           fi
