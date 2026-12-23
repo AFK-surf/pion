@@ -430,3 +430,143 @@ test "drv_ssa_chunk preserves quoted and commented symbols and standalone braces
     "export function $plain() {\n@start\n  call $u_slow()\n  call $u_local()\n  call $other()\n  ret\n}"
   if second != want { panic("unexpected chunk symbol rewrite") }
 }
+
+///|
+test "drv_ssa_chunk preserves unchanged test chunks when inserting 2 tests at top" {
+  // Build a multi-chunk test SSA with >= 64 KiB of non-function data so
+  // `drv_ssa_chunk_plan` places functions starting in chunk 1 and cuts on
+  // content-defined `(fnv1a(name) & 63) == 0` anchors across ~4+ fn chunks.
+  let mk_ssa = fn(names : Array[String]) -> String {
+    let syms = reach_test_fn_syms(names)
+    let sb = StringBuilder()
+    let mut pad = "0123456789abcdef"
+    while pad.length() < 1024 { pad = pad + pad }
+    let mut pi = 0
+    while pi < 72 {
+      sb.write_string("data $pad_")
+      sb.write_string(pi.to_string())
+      sb.write_string(" = { b \"")
+      sb.write_string(pad)
+      sb.write_string("\" }\n")
+      pi = pi + 1
+    }
+    let mut fn_body_pad = "    %v =l add %v, 1\n"
+    while fn_body_pad.length() < 20480 { fn_body_pad = fn_body_pad + fn_body_pad }
+    let mut ti = 0
+    while ti < names.length() {
+      sb.write_string("function $")
+      sb.write_string(syms[ti])
+      sb.write_string("() {\n@start\n    %v =l copy 0\n")
+      sb.write_string(fn_body_pad)
+      sb.write_string("    ret\n}\n")
+      ti = ti + 1
+    }
+    sb.write_string("data $__pion_test_fns = align 8 {\n")
+    ti = 0
+    while ti < syms.length() {
+      sb.write_string("    l $")
+      sb.write_string(syms[ti])
+      if ti + 1 < syms.length() { sb.write_string(",\n") } else { sb.write_string("\n") }
+      ti = ti + 1
+    }
+    sb.write_string("}\nexport function w $main(w %argc, l %argv) {\n@start\n    ret 0\n}\n")
+    sb.to_string()
+  }
+  let base_names : Array[String] = []
+  let ins_names : Array[String] = ["new_top_0", "new_top_1"]
+  let mut i = 0
+  while i < 400 {
+    let nm = "case_" + i.to_string()
+    base_names.push(nm)
+    ins_names.push(nm)
+    i = i + 1
+  }
+  let ssa0 = mk_ssa(base_names)
+  let ssa1 = mk_ssa(ins_names)
+  let plan0 = drv_ssa_chunk_plan(ssa0)
+  let plan1 = drv_ssa_chunk_plan(ssa1)
+  assert(plan0.n_chunks >= 4)
+  assert(plan0.n_chunks == plan1.n_chunks)
+  let h0 : Map[String, Bool] = Map::new()
+  let mut c = 1
+  while c < plan0.n_chunks {
+    h0.set(cas_sha256_hex(drv_ssa_chunk_text(ssa0, plan0, c, "u_")), true)
+    c = c + 1
+  }
+  let mut unchanged_fn = 0
+  c = 1
+  while c < plan1.n_chunks {
+    let hc = cas_sha256_hex(drv_ssa_chunk_text(ssa1, plan1, c, "u_"))
+    if h0.contains(hc) { unchanged_fn = unchanged_fn + 1 }
+    c = c + 1
+  }
+  let total_fn = plan1.n_chunks - 1
+  assert(unchanged_fn >= total_fn - 2)
+  assert(unchanged_fn > 0)
+
+  // Verify chunk 0's $__pion_test_fns table references match 1-to-1 with the
+  // rewritten local test function definitions (u_pion_test_fn_h...) in chunks 1+.
+  let check_table_matches_defs = fn(ssa : String, plan : DrvSsaChunkPlan, want_n : Int) {
+    let c0 = drv_ssa_chunk_text(ssa, plan, 0, "u_")
+    let tbl_tag = "export data $u___pion_test_fns = align 8 {\n"
+    let tag_pos = drv_find_substr(c0, tbl_tag, 0)
+    assert(tag_pos >= 0)
+    let tbl_pos = tag_pos + tbl_tag.length()
+    let tbl_end = drv_find_substr(c0, "}", tbl_pos)
+    assert(tbl_end >= 0)
+    let tbl_refs : Map[String, Bool] = Map::new()
+    let tbl_list : Array[String] = []
+    let mut rp = tbl_pos
+    while rp < tbl_end {
+      let nl = c0.view(rp, tbl_end).index_of_byte(b'\n')
+      let line_end = if nl < 0 { tbl_end } else { rp + nl }
+      let mut lo = rp
+      let mut hi = line_end
+      while lo < hi && (c0.code_unit_at(lo) == 32 || c0.code_unit_at(lo) == 9) {
+        lo = lo + 1
+      }
+      while hi > lo && (c0.code_unit_at(hi - 1) == 32 || c0.code_unit_at(hi - 1) == 9) {
+        hi = hi - 1
+      }
+      if hi > lo {
+        let ln = c0.slice(lo, hi)
+        let entry = if drv_ends_with(ln, ",") { ln.slice(0, ln.length() - 1) } else { ln }
+        assert(drv_starts_with(entry, "l $u_pion_test_fn_h"))
+        let sym = entry.slice(3, entry.length())
+        assert(!tbl_refs.contains(sym))
+        tbl_refs.set(sym, true)
+        tbl_list.push(sym)
+      }
+      rp = if line_end < tbl_end { line_end + 1 } else { tbl_end }
+    }
+    let def_syms : Map[String, Bool] = Map::new()
+    let mut ci = 1
+    while ci < plan.n_chunks {
+      let ct = drv_ssa_chunk_text(ssa, plan, ci, "u_")
+      let mut dp = 0
+      while dp < ct.length() {
+        let nl = ct.view(dp, ct.length()).index_of_byte(b'\n')
+        let line_end = if nl < 0 { ct.length() } else { dp + nl }
+        let ln = ct.slice(dp, line_end)
+        if drv_starts_with(ln, "export function $u_pion_test_fn_h") {
+          let lp = ln.view(0, ln.length()).index_of_byte(b'(')
+          assert(lp >= 0)
+          let sym = ln.slice(17, lp)
+          assert(!def_syms.contains(sym))
+          def_syms.set(sym, true)
+        }
+        dp = if line_end < ct.length() { line_end + 1 } else { ct.length() }
+      }
+      ci = ci + 1
+    }
+    assert(tbl_refs.length() == want_n)
+    assert(def_syms.length() == want_n)
+    let mut k = 0
+    while k < tbl_list.length() {
+      assert(def_syms.contains(tbl_list[k]))
+      k = k + 1
+    }
+  }
+  check_table_matches_defs(ssa0, plan0, base_names.length())
+  check_table_matches_defs(ssa1, plan1, ins_names.length())
+}

@@ -1682,3 +1682,25 @@ extern "C" fn host_size() -> Int = "host_size_wrap"
 #wasm_import("host-mod", "log-i32")
 extern "C" fn host_log(x : Int) -> Unit = "c_log_i32"
 ```
+
+### Test function symbol colliding with `extern "C"` (`E_DUP_DEF`)
+
+Each `test` block is emitted under the content-stable symbol `$pion_test_fn_h<16hex>` (first 16 lowercase hex digits of `SHA-256("pion_test_fn_v1\0" + name + "\0" + occ)`, with `_1`, `_2`, ... appended on hash collisions). When any emitted test symbol matches an `extern "C"` binding or export symbol from the same package or an imported package (or `--entry-symbol` / `--init-symbol`), test code generation fails with `E_DUP_DEF` instead of emitting duplicate QBE definitions.
+
+This diagnostic carries no automatic `"machine"` edit because renaming either side changes external behavior: changing the `test "..."` display name changes `--filter` selectors and test output names, while changing the `extern "C"` link symbol changes the C ABI contract.
+
+Migration strategy:
+- **Fixed C ABI**: keep the `extern "C"` symbol unchanged, rename the colliding `test "..."` display name, and update any `--filter` selectors that reference it.
+- **Both sides controlled**: rename the `extern "C"` symbol (and its corresponding C binding or export) together so it no longer matches the generated `pion_test_fn_h<16hex>` symbol.
+
+Before:
+```pion
+extern "C" fn ext_clash() -> Int = "pion_test_fn_h6afccdc98adf1108"
+test "x" { assert(true) }
+```
+
+After:
+```pion
+extern "C" fn ext_clash() -> Int = "pion_test_fn_h6afccdc98adf1108"
+test "x_renamed" { assert(true) }
+```

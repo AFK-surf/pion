@@ -406,17 +406,107 @@ fn reach_trim_end_ws(s : String, start : Int, end_pos : Int) -> Int {
 }
 
 ///|
-/// True iff `sym` is `pion_test_fn_<digits>`.
+/// Returns the content-stable symbol name (without `$`) for a single test (`occ == 0`).
+pub fn reach_test_fn_sym_single(name : String) -> String {
+  "pion_test_fn_h" +
+  slice_str(cas_sha256_hex("pion_test_fn_v1\x00" + name + "\x000"), 0, 16)
+}
+
+///|
+/// Maps `test_names` 1-to-1 to content-stable symbol names (without `$`) while
+/// avoiding any symbol already present in `used`.
+pub fn reach_test_fn_syms_with_used(
+  test_names : Array[String],
+  used : Map[String, Bool],
+) -> Array[String] {
+  let seen : Map[String, Int] = Map::new()
+  let out : Array[String] = Array::with_capacity(test_names.length())
+  let mut i = 0
+  while i < test_names.length() {
+    let name = test_names[i]
+    let occ = match seen.get(name) {
+      Some(n) => n
+      None => 0
+    }
+    seen.set(name, occ + 1)
+    let base = if occ == 0 {
+      reach_test_fn_sym_single(name)
+    } else {
+      "pion_test_fn_h" +
+      slice_str(
+        cas_sha256_hex("pion_test_fn_v1\x00" + name + "\x00" + occ.to_string()),
+        0,
+        16,
+      )
+    }
+    let mut sym = base
+    let mut suffix = 1
+    while used.contains(sym) {
+      sym = base + "_" + suffix.to_string()
+      suffix = suffix + 1
+    }
+    used.set(sym, true)
+    out.push(sym)
+    i = i + 1
+  }
+  out
+}
+
+///|
+/// Maps `test_names` 1-to-1 to content-stable symbol names (without `$`):
+/// `pion_test_fn_h<16 lowercase hex>` from SHA-256 of
+/// `pion_test_fn_v1\x00<name>\x00<occ>`, probing `_1`, `_2`, ... on collision.
+pub fn reach_test_fn_syms(test_names : Array[String]) -> Array[String] {
+  reach_test_fn_syms_with_used(test_names, Map::new())
+}
+
+///|
+/// Returns the first index in `test_syms` that collides with `reserved`, or `-1`.
+pub fn reach_find_test_sym_conflict(
+  test_syms : Array[String],
+  reserved : Map[String, Bool],
+) -> Int {
+  let mut i = 0
+  while i < test_syms.length() {
+    if reserved.contains(test_syms[i]) {
+      return i
+    }
+    i = i + 1
+  }
+  -1
+}
+
+///|
+/// True iff `sym` is `pion_test_fn_h<16 lowercase hex>` (optional `_<digits>`
+/// collision suffix) or legacy `pion_test_fn_<digits>`.
 pub fn reach_is_test_fn_sym(sym : String) -> Bool {
   let pfx = "pion_test_fn_"
-  if sym.length() <= pfx.length() {
-    return false
-  }
-  if !reach_slice_starts_with(sym, 0, sym.length(), pfx) {
+  let n = sym.length()
+  if n <= pfx.length() || !reach_slice_starts_with(sym, 0, n, pfx) {
     return false
   }
   let mut i = pfx.length()
-  while i < sym.length() {
+  if sym.code_unit_at(i) == 104 {
+    if n < i + 17 {
+      return false
+    }
+    let hex_end = i + 17
+    i = i + 1
+    while i < hex_end {
+      if !reach_is_lower_hex(sym.code_unit_at(i)) {
+        return false
+      }
+      i = i + 1
+    }
+    if i == n {
+      return true
+    }
+    if sym.code_unit_at(i) != 95 || i + 1 >= n {
+      return false
+    }
+    i = i + 1
+  }
+  while i < n {
     if !reach_is_digit(sym.code_unit_at(i)) {
       return false
     }
@@ -860,8 +950,9 @@ pub fn reach_scan_ssa(
               }
             } else {
               reach_sha256_reset(h)
-              // Strip numeric index from `pion_test_fn_<i>` header so inserting
-              // a test above does not change existing tests' hashes.
+              // Normalize `pion_test_fn_h<16hex>` (optional `_<digits>`) and
+              // legacy `pion_test_fn_<digits>` headers so inserting a test
+              // above does not change existing tests' hashes.
               if reach_is_test_fn_sym(sym) {
                 reach_sha256_update_slice(h, ssa, line_start, s0)
                 reach_sha256_update_str(h, "pion_test_fn_N")
@@ -1648,7 +1739,8 @@ pub fn reach_compute_pkg_fingerprints(
   let test_lmap = local_maps[test_unit_idx]
 
   // Collect exact roots (`init_roots`, `pion_test_fn_*`, and opaque native roots).
-  // `init_roots` and `pion_test_fn_*` resolve strictly via `test_lmap` then `export_map`.
+  // `init_roots` resolves via `test_lmap` then `export_map`; `pion_test_fn_*`
+  // resolves strictly to local `F` nodes in `testobj` (`test_lmap` only).
   let roots : Array[Int] = []
   let mut ii = 0
   while ii < test_unit.init_roots.length() {
@@ -1663,16 +1755,18 @@ pub fn reach_compute_pkg_fingerprints(
     }
     ii = ii + 1
   }
+  let test_syms = reach_test_fn_syms(test_names)
   let test_nids : Array[Int] = Array::with_capacity(test_names.length())
   ti = 0
   while ti < test_names.length() {
-    let tsym = "pion_test_fn_" + ti.to_string()
-    let tnid_opt = match test_lmap.get(tsym) {
-      Some(nid) => Some(nid)
-      None => export_map.get(tsym)
-    }
-    let tnid = match tnid_opt {
-      Some(nid) => nid
+    let tsym = test_syms[ti]
+    let tnid = match test_lmap.get(tsym) {
+      Some(nid) => {
+        if test_unit.nodes[node_orig_idx[nid]].kind != "F" {
+          return Err("reach_corrupt")
+        }
+        nid
+      }
       None => return Err("reach_corrupt")
     }
     test_nids.push(tnid)
