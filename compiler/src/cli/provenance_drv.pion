@@ -87,6 +87,204 @@ fn drv_prov_c_sources(m : PackageManifest, sources : Map[String, Bool]) -> Bool 
   headers
 }
 
+fn prov_is_ident_part(c : Int) -> Bool {
+  (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95
+}
+
+fn prov_match_embed_ident(data : String, start : Int, len : Int) -> Bool {
+  if len == 11 {
+    return data.code_unit_at(start) == 105 &&
+      data.code_unit_at(start + 1) == 110 &&
+      data.code_unit_at(start + 2) == 99 &&
+      data.code_unit_at(start + 3) == 108 &&
+      data.code_unit_at(start + 4) == 117 &&
+      data.code_unit_at(start + 5) == 100 &&
+      data.code_unit_at(start + 6) == 101 &&
+      data.code_unit_at(start + 7) == 95 &&
+      data.code_unit_at(start + 8) == 115 &&
+      data.code_unit_at(start + 9) == 116 &&
+      data.code_unit_at(start + 10) == 114
+  }
+  if len == 13 {
+    return data.code_unit_at(start) == 105 &&
+      data.code_unit_at(start + 1) == 110 &&
+      data.code_unit_at(start + 2) == 99 &&
+      data.code_unit_at(start + 3) == 108 &&
+      data.code_unit_at(start + 4) == 117 &&
+      data.code_unit_at(start + 5) == 100 &&
+      data.code_unit_at(start + 6) == 101 &&
+      data.code_unit_at(start + 7) == 95 &&
+      data.code_unit_at(start + 8) == 98 &&
+      data.code_unit_at(start + 9) == 121 &&
+      data.code_unit_at(start + 10) == 116 &&
+      data.code_unit_at(start + 11) == 101 &&
+      data.code_unit_at(start + 12) == 115
+  }
+  false
+}
+
+///| Zero-allocation top-level lexer prescan for `include_str` / `include_bytes`.
+///| Follows `lexer.pion` comments, `#|` raw strings, char/byte/string literals,
+///| and `\{...}` interpolation nesting. Conservative on any unterminated
+///| literal, unexpected nesting, or deep interpolation (returns `true`).
+fn prov_may_have_top_embed(data : String) -> Bool {
+  let n = data.length()
+  let mut i = 0
+  if n >= 2 && data.code_unit_at(0) == 35 && data.code_unit_at(1) == 33 &&
+  !(n >= 3 && data.code_unit_at(2) == 91) {
+    i = 2
+    while i < n && data.code_unit_at(i) != 10 {
+      i = i + 1
+    }
+  }
+  let mut brace_depth = 0
+  // Packed stack of up to 7 nested string-interpolation brace counts (8 bits each;
+  // stays within positive Int64 bits 0..55).
+  let mut interp_stack = 0L
+  let mut interp_level = 0
+  let mut in_string = false
+  while i < n {
+    let c = data.code_unit_at(i)
+    if in_string {
+      if c == 10 { return true }
+      if c == 34 {
+        in_string = false
+        i = i + 1
+        continue
+      }
+      if c == 92 {
+        if i + 1 >= n { return true }
+        let nc = data.code_unit_at(i + 1)
+        if nc == 10 { return true }
+        if nc == 123 {
+          if interp_level >= 7 { return true }
+          interp_stack = interp_stack << 8
+          interp_level = interp_level + 1
+          brace_depth = brace_depth + 1
+          in_string = false
+          i = i + 2
+          continue
+        }
+        i = i + 2
+        continue
+      }
+      i = i + 1
+      continue
+    }
+    if c == 47 && i + 1 < n && data.code_unit_at(i + 1) == 47 {
+      i = i + 2
+      while i < n && data.code_unit_at(i) != 10 {
+        i = i + 1
+      }
+      continue
+    }
+    if c == 35 && i + 1 < n && data.code_unit_at(i + 1) == 124 {
+      while true {
+        i = i + 2
+        while i < n && data.code_unit_at(i) != 10 {
+          i = i + 1
+        }
+        if i < n && data.code_unit_at(i) == 10 {
+          let mut p = i + 1
+          while p < n && (data.code_unit_at(p) == 32 || data.code_unit_at(p) == 9) {
+            p = p + 1
+          }
+          if p + 1 < n && data.code_unit_at(p) == 35 && data.code_unit_at(p + 1) == 124 {
+            i = p
+            continue
+          }
+        }
+        break
+      }
+      continue
+    }
+    if c == 39 || (c == 98 && i + 1 < n && data.code_unit_at(i + 1) == 39) {
+      i = i + (if c == 39 { 1 } else { 2 })
+      let mut closed = false
+      while i < n {
+        let cc = data.code_unit_at(i)
+        if cc == 10 { return true }
+        if cc == 39 {
+          i = i + 1
+          closed = true
+          break
+        }
+        if cc == 92 {
+          if i + 1 >= n || data.code_unit_at(i + 1) == 10 { return true }
+          i = i + 2
+        } else {
+          i = i + 1
+        }
+      }
+      if !closed { return true }
+      continue
+    }
+    if c == 34 {
+      in_string = true
+      i = i + 1
+      continue
+    }
+    if c == 123 {
+      if interp_level > 0 {
+        let top = (interp_stack & 255L).to_int()
+        if top >= 255 { return true }
+        interp_stack = interp_stack + 1L
+      }
+      brace_depth = brace_depth + 1
+      i = i + 1
+      continue
+    }
+    if c == 125 {
+      if interp_level > 0 {
+        let top = (interp_stack & 255L).to_int()
+        if top == 0 {
+          interp_stack = interp_stack >> 8
+          interp_level = interp_level - 1
+          if brace_depth <= 0 { return true }
+          brace_depth = brace_depth - 1
+          in_string = true
+          i = i + 1
+          continue
+        }
+        interp_stack = interp_stack - 1L
+      }
+      if brace_depth <= 0 { return true }
+      brace_depth = brace_depth - 1
+      i = i + 1
+      continue
+    }
+    if prov_is_ident_part(c) {
+      let start = i
+      i = i + 1
+      while i < n && prov_is_ident_part(data.code_unit_at(i)) {
+        i = i + 1
+      }
+      if brace_depth == 0 {
+        let id_len = i - start
+        if (id_len == 11 || id_len == 13) && prov_match_embed_ident(data, start, id_len) {
+          return true
+        }
+      }
+      continue
+    }
+    i = i + 1
+  }
+  in_string || interp_level != 0 || brace_depth != 0
+}
+
+fn drv_prov_sha_frame(ctx : Ptr, key : String, data : String) -> Result[Unit, String] {
+  if c_cli_sha256_update_frame(
+    ctx,
+    str_data_ptr(key),
+    key.length().to_int64(),
+    str_data_ptr(data),
+    data.length().to_int64(),
+  ) != 0 {
+    return Err("cannot hash provenance input")
+  }
+  Ok(())
+}
+
 ///| Parse only potential embed sites. The same AST shape as the type
 ///| checker avoids matching comments, strings and ordinary method calls.
 fn drv_prov_embeds(
@@ -99,6 +297,7 @@ fn drv_prov_embeds(
   embed_cacheable~ : Array[Bool] = [],
 ) -> Result[Unit, String] {
   if !data.contains("include_str") && !data.contains("include_bytes") { return Ok(()) }
+  if !prov_may_have_top_embed(data) { return Ok(()) }
   let parsed = parse_source(path, data)
   let env = drv_embed_env(root, root, None, Map([]), false)
   for decl in parsed.file.decls {
@@ -481,7 +680,8 @@ fn drv_prov_tree_sha256(
     }
   }
   files.sort()
-  let sb = StringBuilder()
+  let ctx = c_cli_sha256_new()
+  if ptr_is_null(ctx) { return Err("cannot allocate provenance hasher") }
   let embeds : Map[String, String] = Map([])
   let file_fps : Array[(String, String)] = []
   let embed_fps : Map[String, String] = Map([])
@@ -493,19 +693,27 @@ fn drv_prov_tree_sha256(
     let input = if rel == "pion.toml" {
       manifest
     } else {
-      let read_res = drv_prov_read_source(
+      match drv_prov_read_source(
         world,
         root,
         path,
         fp_out=if cacheable { Some(src_fp_buf) } else { None },
-      )
-      read_res?
+      ) {
+        Ok(v) => v
+        Err(e) => {
+          c_cli_sha256_free(ctx)
+          return Err(e)
+        }
+      }
     }
     let data = match input {
       Some(bytes) => bytes
       None => {
         if rel == "pion.toml" { cacheable = false }
-        prov_frame(sb, "external-link\u{0}" + rel, "")
+        if drv_prov_sha_frame(ctx, "external-link\u{0}" + rel, "") is Err(e) {
+          c_cli_sha256_free(ctx)
+          return Err(e)
+        }
         continue
       }
     }
@@ -525,7 +733,10 @@ fn drv_prov_tree_sha256(
       }
     }
     if !cacheable { embed_cacheable[0] = false }
-    prov_frame(sb, rel, data)
+    if drv_prov_sha_frame(ctx, rel, data) is Err(e) {
+      c_cli_sha256_free(ctx)
+      return Err(e)
+    }
     if drv_ends_with(rel, ".pion") {
       match drv_prov_embeds(
         world,
@@ -536,13 +747,16 @@ fn drv_prov_tree_sha256(
         embed_fps=if cacheable { Some(embed_fps) } else { None },
         embed_cacheable=embed_cacheable,
       ) {
-        Err(e) => return Err(e)
+        Err(e) => {
+          c_cli_sha256_free(ctx)
+          return Err(e)
+        }
         Ok(_) => ()
       }
     }
   }
   if mf_fp != "" && !saw_manifest { cacheable = false }
-  let tree_hash = drv_prov_finish_tree(sb, embeds)?
+  let tree_hash = drv_prov_finish_tree(ctx, embeds)?
   if want_cache && cacheable && embed_cacheable[0] &&
   file_fps.length() == files.length() &&
   drv_is_obj_sha256_hex(tree_hash) {
@@ -585,16 +799,28 @@ fn drv_prov_tree_sha256(
   Ok(tree_hash)
 }
 
-fn drv_prov_finish_tree(sb : StringBuilder, embeds : Map[String, String]) -> Result[String, String] {
+fn drv_prov_finish_tree(ctx : Ptr, embeds : Map[String, String]) -> Result[String, String] {
   let keys = embeds.keys()
   keys.sort()
   for rel in keys {
     match embeds.get(rel) {
-      Some(data) => prov_frame(sb, "embed\u{0}" + rel, data)
-      None => return Err("missing provenance embed")
+      Some(data) =>
+      if drv_prov_sha_frame(ctx, "embed\u{0}" + rel, data) is Err(e) {
+        c_cli_sha256_free(ctx)
+        return Err(e)
+      }
+      None => {
+        c_cli_sha256_free(ctx)
+        return Err("missing provenance embed")
+      }
     }
   }
-  Ok(drv_sha256_str(sb.to_string()))
+  let ptr = c_cli_sha256_finish_free(ctx)
+  if ptr_is_null(ptr) { return Err("cannot finalize provenance hash") }
+  let hex = cstr_to_str(ptr)
+  ptr_free(ptr)
+  if hex.length() != 64 { return Err("cannot finalize provenance hash") }
+  Ok(hex)
 }
 
 ///| Pass active production nodes only. Even an unversioned or overridden
@@ -687,17 +913,24 @@ fn drv_run_prov_cmd(world : World, args : Array[String]) -> Int {
 ///| A loose source build has no package directory to walk. Frame just the
 ///| inputs the loader consumed (including stdin), never unrelated siblings.
 fn drv_prov_loose(world : World, loaded : DrvLoaded, targets : Array[String]) -> Result[ProvPackage, String] {
-  let sb = StringBuilder()
+  let ctx = c_cli_sha256_new()
+  if ptr_is_null(ctx) { return Err("cannot allocate provenance hasher") }
   let embeds : Map[String, String] = Map([])
   let env = drv_embed_env_manifestless(world, targets, false, Map([]), false)
   let root = drv_canon_dir(world, env.root)
   for i in 0..<loaded.paths.length() {
     let path = loaded.paths[i]
     let data = loaded.sources[i]
-    prov_frame(sb, drv_path_basename(path), data)
-    drv_prov_embeds(world, root, path, data, embeds)?
+    if drv_prov_sha_frame(ctx, drv_path_basename(path), data) is Err(e) {
+      c_cli_sha256_free(ctx)
+      return Err(e)
+    }
+    if drv_prov_embeds(world, root, path, data, embeds) is Err(e) {
+      c_cli_sha256_free(ctx)
+      return Err(e)
+    }
   }
-  let tree_sha256 = drv_prov_finish_tree(sb, embeds)?
+  let tree_sha256 = drv_prov_finish_tree(ctx, embeds)?
   let name = if manifest_valid_dep_name(loaded.pkg_name) { loaded.pkg_name } else { "main" }
   Ok(ProvPackage::{ name, role: "root", source: prov_local_source(""), tree_sha256 })
 }

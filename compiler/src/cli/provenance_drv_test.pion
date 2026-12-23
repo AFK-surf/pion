@@ -1,8 +1,12 @@
 ///|
 fn prov_drv_test_pad(seed : String, min_len : Int) -> String {
+  let step = seed.length()
+  if step == 0 || min_len <= 0 { return "" }
   let sb = StringBuilder()
-  while sb.to_string().length() < min_len {
+  let mut cur_len = 0
+  while cur_len < min_len {
     sb.write_string(seed)
+    cur_len = cur_len + step
   }
   sb.to_string()
 }
@@ -1094,4 +1098,242 @@ test "drv_embed_read_opened and provenance allow cross-package hardlinks but rej
 
   prov_drv_test_restore_env("PION_TEST_STAT_RACY_MS", saved_racy)
   drv_rm_rf(w, d)
+}
+
+///|
+fn prov_drv_test_parse_embeds_ref(w : World, root : String, path : String, data : String, embeds : Map[String, String]) -> Result[Unit, String] {
+  let parsed = parse_source(path, data)
+  let env = drv_embed_env(root, root, None, Map([]), false)
+  for decl in parsed.file.decls {
+    match decl {
+      DConst(cd) =>
+      match cd.value {
+        ECall(EIdent(name, at), args, span) => {
+          let kind = embed_builtin_kind(name)
+          if (kind == EMBED_KIND_STR || kind == EMBED_KIND_BYTES) && args.length() == 1 {
+            match args[0] {
+              EString(arg, _) => {
+                let req = EmbedReq::{ kind, arg, span, at }
+                match drv_embed_read_file(w, env, root, req, embed_resolved_empty()) {
+                  Some((real, content)) => {
+                    let rel = pkg_rebase_rel_path(root, real)
+                    if !prov_subdir_ok(rel) || prov_tree_excluded(rel) { return Err("invalid provenance embed path") }
+                    embeds.set(rel, content)
+                  }
+                  None => return Err("cannot resolve provenance embed in " + path)
+                }
+              }
+              _ => ()
+            }
+          }
+        }
+        _ => ()
+      }
+      _ => ()
+    }
+  }
+  Ok(())
+}
+
+///|
+fn prov_drv_test_assert_embeds_eq(w : World, root : String, path : String, data : String, label : String) -> Unit {
+  let got : Map[String, String] = Map([])
+  let want : Map[String, String] = Map([])
+  let rg = drv_prov_embeds(w, root, path, data, got)
+  let rw = prov_drv_test_parse_embeds_ref(w, root, path, data, want)
+  assert_true(rg == rw, label + ": result mismatch")
+  assert_eq(got.length(), want.length())
+  let keys = want.keys()
+  keys.sort()
+  for k in keys {
+    assert_eq(got.get(k), want.get(k))
+  }
+}
+
+///|
+fn prov_drv_test_assert_embeds_hit(
+  w : World,
+  root : String,
+  path : String,
+  data : String,
+  label : String,
+  exp_key : String,
+  exp_val : String,
+) -> Unit {
+  let got : Map[String, String] = Map([])
+  let want : Map[String, String] = Map([])
+  let rg = drv_prov_embeds(w, root, path, data, got)
+  let rw = prov_drv_test_parse_embeds_ref(w, root, path, data, want)
+  assert_true(rg is Ok(()), label + ": expected Ok from drv_prov_embeds")
+  assert_true(rw is Ok(()), label + ": expected Ok from reference parse_source")
+  assert_true(got.length() == 1, label + ": expected got.length() == 1, got " + got.length().to_string())
+  assert_true(want.length() == 1, label + ": expected want.length() == 1, got " + want.length().to_string())
+  assert_true(got.get(exp_key) == Some(exp_val), label + ": unexpected got embed value")
+  assert_true(want.get(exp_key) == Some(exp_val), label + ": unexpected want embed value")
+}
+
+///|
+test "prov_may_have_top_embed covers lexer edges and matches un-prescanned parse_source" (w : World) {
+  let d = drv_canon_dir(w, cas_batch_test_dir(w))
+  let pkg = d + "/pkg"
+  prov_drv_test_must_write(w, pkg + "/pion.toml", "[package]\nname = \"prescan\"\nversion = \"0.1.0\"\n")
+  prov_drv_test_must_write(w, pkg + "/t.txt", "hello-embed\n")
+  prov_drv_test_must_write(w, pkg + "/b.bin", "\u{0}\x80\xFFbin")
+  let src_path = pkg + "/main.pion"
+
+  // Cases that MUST skip parse_source (return false)
+  let skip_cases : Array[(String, String)] = [
+    ("str_lit", "pub fn f() -> String { \"include_str(\\\"t.txt\\\")\" }\n"),
+    ("byte_str_lit", "pub let S : String = b\"include_bytes(\\\"b.bin\\\")\"\n"),
+    ("line_comment", "// include_str(\"t.txt\")\n///| include_bytes(\"b.bin\")\npub fn f() -> Int { 1 }\n"),
+    ("raw_string", "pub let DOC : String = #|include_str(\"t.txt\")\n  #|include_bytes(\"b.bin\")\npub fn f() -> Int { 1 }\n"),
+    ("raw_string_with_quote", "pub let DOC : String = #|unclosed \" quote { include_str(\"t.txt\")\npub fn f() -> Int { 1 }\n"),
+    ("crlf_skip", "// include_str(\"t.txt\")\r\n#|include_str(\"t.txt\")\r\n  #|include_bytes(\"b.bin\")\r\npub fn f() -> Int { 1 }\r\n"),
+    ("non_ascii_skip", "// 中文注释 include_str(\"t.txt\")\npub let Q : String = \"你好🎉include_str(\\\"t.txt\\\")\"\npub fn f() -> Int { 1 }\n"),
+    ("fn_body", "pub fn f() -> String {\n  let x = include_str(\"t.txt\")\n  let y = include_bytes(\"b.bin\")\n  x\n}\n"),
+    ("interp_simple", "pub fn f(x : Int) -> String { \"a \\{x} include_str(\\\"t.txt\\\")\" }\n"),
+    ("interp_nested_brace_quote", "pub fn f() -> String { \"a \\{ { let q = \"}\"; q } } include_bytes(\\\"b.bin\\\")\" }\n"),
+    ("interp_nested_interp", "pub fn f() -> String { \"a \\{ \"b \\{ \"c\" } d\" } include_str(\\\"t.txt\\\")\" }\n"),
+    ("interp_top_let", "pub let S : String = \"x \\{1 + 2} include_str(\\\"t.txt\\\")\"\n"),
+    ("escaped_backslash_brace", "pub fn f() -> String { \"\\\\{include_str(\\\"t.txt\\\")}\" }\n"),
+    ("char_braces_in_fn", "pub fn f() -> Char { let _ = '}'; let _ = '{'; let _ = '\"'; let _ = b'}'; let _ = b'\\''; let _ = include_str(\"t.txt\"); 'a' }\n"),
+    ("ident_boundary", "pub fn my_include_str() -> Int { 1 }\npub fn include_str_2() -> Int { 2 }\npub fn include_bytes2() -> Int { 3 }\n"),
+    ("shebang_comment", "#!/usr/bin/env pion\n// include_str(\"t.txt\")\npub fn main() -> Int { 0 }\n"),
+    ("missing_inside_fn", "pub fn f() -> String { include_str(\"missing.txt\") }\n"),
+  ]
+  for item in skip_cases {
+    let (label, src) = item
+    assert_true(!prov_may_have_top_embed(src), "expected skip for " + label)
+    prov_drv_test_assert_embeds_eq(w, pkg, src_path, src, label)
+  }
+
+  // Valid positive cases (plus one const recovery case) that MUST hit and resolve exactly 1 embed.
+  let hit_ok_cases : Array[(String, String, String, String)] = [
+    ("top_let_str", "let S : String = include_str(\"t.txt\")\n", "t.txt", "hello-embed\n"),
+    ("top_pub_let_bytes", "pub let B : Bytes = include_bytes(\"b.bin\")\n", "b.bin", "\u{0}\x80\xFFbin"),
+    ("top_space_paren", "pub let S : String = include_str (\"t.txt\")\n", "t.txt", "hello-embed\n"),
+    ("top_paren_newline", "pub let S : String = include_str(\n  \"t.txt\"\n)\n", "t.txt", "hello-embed\n"),
+    ("after_char_lbrace", "let C1 = '{'\nlet C2 = '}'\nlet C3 = '\"'\nlet C4 = '\\''\nlet C5 = '\\\\'\npub let S : String = include_str(\"t.txt\")\n", "t.txt", "hello-embed\n"),
+    ("after_byte_chars", "let B1 = b'{'\nlet B2 = b'}'\nlet B3 = b'\"'\nlet B4 = b'\\''\nlet B5 = b'\\\\'\npub let B : Bytes = include_bytes(\"b.bin\")\n", "b.bin", "\u{0}\x80\xFFbin"),
+    ("after_escaped_quote", "let Q : String = \"a\\\"b\" + \"c\\\\\"\npub let S : String = include_str(\"t.txt\")\n", "t.txt", "hello-embed\n"),
+    ("after_raw_string", "let D : String = #|foo \" { }\n  #|bar\npub let S : String = include_str(\"t.txt\")\n", "t.txt", "hello-embed\n"),
+    ("after_interp_fn", "pub fn f() -> String { \"x \\{ { let s = \"\\{1}\"; s } } y\" }\npub let S : String = include_str(\"t.txt\")\n", "t.txt", "hello-embed\n"),
+    ("after_consecutive_interp", "pub let Q : String = \"\\{1}\\{2}\"\npub let S : String = include_str(\"t.txt\")\n", "t.txt", "hello-embed\n"),
+    ("crlf_after_comment_and_raw", "// include_str(\"b.bin\")\r\n#|raw \" {\r\n  #|cont\r\npub let S : String = include_str(\"t.txt\")\r\n", "t.txt", "hello-embed\n"),
+    ("non_ascii_comment_and_str", "// 中文注释 include_str(\"b.bin\")\nlet Q : String = \"你好🎉include_str(\\\"b.bin\\\")\"\npub let S : String = include_str(\"t.txt\")\n", "t.txt", "hello-embed\n"),
+    ("after_shebang", "#!/usr/bin/env pion\nlet S : String = include_str(\"t.txt\")\n", "t.txt", "hello-embed\n"),
+    ("digit_ident_prefix", "let X = 0\nlet S = include_str(\"t.txt\")\n", "t.txt", "hello-embed\n"),
+    ("const_recovery", "pub const S : String = include_str(\"t.txt\")\n", "t.txt", "hello-embed\n"),
+  ]
+  for item in hit_ok_cases {
+    let (label, src, exp_key, exp_val) = item
+    assert_true(prov_may_have_top_embed(src), "expected hit for " + label)
+    prov_drv_test_assert_embeds_hit(w, pkg, src_path, src, label, exp_key, exp_val)
+  }
+
+  // Conservative/malformed/missing cases that MUST trigger parse_source (return true)
+  let hit_edge_cases : Array[(String, String)] = [
+    ("top_newline_paren", "pub let S : String = include_str\n  (\"t.txt\")\n"),
+    ("unterminated_str", "let U = \"oops\npub let S : String = include_str(\"t.txt\")\n"),
+    ("unterminated_char", "let C = 'x\npub let S : String = include_str(\"t.txt\")\n"),
+    ("unmatched_rbrace", "fn f() {} }\npub let S : String = include_str(\"t.txt\")\n"),
+    ("unclosed_lbrace", "fn f() { let x = 1\npub let S : String = include_str(\"t.txt\")\n"),
+    ("deep_interp_conservative", "let S = \"\\{\"\\{\"\\{\"\\{\"\\{\"\\{\"\\{\"\\{1}\"}\"}\"}\"}\"}\"}\"}\"\n"),
+    ("missing_embed_top", "pub let S : String = include_str(\"nope.txt\")\n"),
+  ]
+  for item in hit_edge_cases {
+    let (label, src) = item
+    assert_true(prov_may_have_top_embed(src), "expected hit for " + label)
+    prov_drv_test_assert_embeds_eq(w, pkg, src_path, src, label)
+  }
+
+  drv_rm_rf(w, d)
+}
+
+///|
+fn prov_drv_test_stream_hash(frames : Array[(String, String)]) -> String {
+  let ctx = c_cli_sha256_new()
+  assert_true(!ptr_is_null(ctx), "expected non-null sha256 ctx")
+  for pair in frames {
+    let (k, v) = pair
+    match drv_prov_sha_frame(ctx, k, v) {
+      Ok(_) => ()
+      Err(e) => {
+        c_cli_sha256_free(ctx)
+        panic("drv_prov_sha_frame failed: " + e)
+      }
+    }
+  }
+  let ptr = c_cli_sha256_finish_free(ctx)
+  assert_true(!ptr_is_null(ptr), "expected non-null digest")
+  let hex = cstr_to_str(ptr)
+  ptr_free(ptr)
+  hex
+}
+
+///|
+fn prov_drv_test_ref_hash(frames : Array[(String, String)]) -> String {
+  let sb = StringBuilder()
+  for pair in frames {
+    let (k, v) = pair
+    prov_frame(sb, k, v)
+  }
+  drv_sha256_str(sb.to_string())
+}
+
+///|
+test "streaming C SHA-256 frames match prov_frame + drv_sha256_str" {
+  let b63 = prov_drv_test_pad("x", 63)
+  let b64 = prov_drv_test_pad("x", 64)
+  let b65 = prov_drv_test_pad("x", 65)
+  let b255 = prov_drv_test_pad("a", 255)
+  let b256 = prov_drv_test_pad("a", 256)
+  let b257 = prov_drv_test_pad("a", 257)
+  let b_big = "\u{0}\x80\xFF" + prov_drv_test_pad("流式你好\u{0}\x80\xFF", 65540)
+
+  let suites : Array[Array[(String, String)]] = [
+    [],
+    [("", "")],
+    [("k", "")],
+    [("", "data")],
+    [("a\u{0}b", "c\u{0}d\x80\xFF你好")],
+    [("external-link\u{0}ext/foo.pion", "")],
+    [("embed\u{0}assets/blob.bin", b_big)],
+    [
+      ("pion.toml", "[package]\nname = \"mix\"\n"),
+      ("external-link\u{0}link.pion", ""),
+      ("src/a.pion", b63),
+      ("src/b.pion", b64),
+      ("src/c.pion", b65),
+      ("src/d.pion", b255),
+      ("src/e.pion", b256),
+      ("src/f.pion", b257),
+      ("src/utf8.pion", "pub let S : String = \"你好\\u{0}é\"\n"),
+      ("embed\u{0}data.bin", b_big),
+    ],
+  ]
+  for frames in suites {
+    assert_eq(prov_drv_test_stream_hash(frames), prov_drv_test_ref_hash(frames))
+  }
+  // Null data/key pointers are allowed only when length is 0.
+  let empty_null_ctx = c_cli_sha256_new()
+  assert_true(!ptr_is_null(empty_null_ctx), "expected empty_null_ctx")
+  assert_eq(c_cli_sha256_update_frame(empty_null_ctx, ptr_null(), 0L, ptr_null(), 0L), 0)
+  assert_eq(c_cli_sha256_update_frame(empty_null_ctx, ptr_null(), 0L, str_data_ptr("v"), 0L), 0)
+  assert_eq(c_cli_sha256_update_frame(empty_null_ctx, str_data_ptr("k"), 0L, ptr_null(), 0L), 0)
+  let empty_null_ptr = c_cli_sha256_finish_free(empty_null_ctx)
+  assert_true(!ptr_is_null(empty_null_ptr), "expected non-null empty_null digest")
+  let empty_null_hex = cstr_to_str(empty_null_ptr)
+  ptr_free(empty_null_ptr)
+  assert_eq(empty_null_hex, prov_drv_test_ref_hash([("", ""), ("", ""), ("", "")]))
+
+  // Freeing an unfinished context and rejecting invalid frame args must be safe.
+  let ctx = c_cli_sha256_new()
+  assert_true(!ptr_is_null(ctx), "expected ctx")
+  assert_eq(c_cli_sha256_update_frame(ctx, str_data_ptr("k"), -1L, str_data_ptr("v"), 1L), -1)
+  assert_eq(c_cli_sha256_update_frame(ctx, str_data_ptr("k"), 1L, str_data_ptr("v"), -1L), -1)
+  assert_eq(c_cli_sha256_update_frame(ctx, ptr_null(), 1L, str_data_ptr("v"), 0L), -1)
+  assert_eq(c_cli_sha256_update_frame(ctx, str_data_ptr("k"), 0L, ptr_null(), 1L), -1)
+  assert_eq(c_cli_sha256_update_frame(ptr_null(), str_data_ptr("k"), 1L, str_data_ptr("v"), 1L), -1)
+  c_cli_sha256_free(ctx)
 }
