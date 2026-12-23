@@ -1,22 +1,32 @@
 #!/usr/bin/env python3
 """Renders the benchmark tables of README.md and benchmarks/README.md from benchmarks/results/*.json.
 
-    python3 scripts/bench-tables.py --write   # after replacing a results file with a new run
-    python3 scripts/bench-tables.py --check   # exit 1 if a table differs from the results (CI)
+    python3 scripts/bench-tables.py --write                      # after replacing a results file with a new run
+    python3 scripts/bench-tables.py --check                      # self-test + checksum + freshness + table check (CI)
+    python3 scripts/bench-tables.py --check-freshness            # checksum + workload_hashes freshness checks only
+    python3 scripts/bench-tables.py --stamp-hashes <res> [paths] # record SHA-256 workload_hashes in a results JSON
+    python3 scripts/bench-tables.py --self-test                  # fast in-memory / tempdir self-test
 
 A table lives between `<!-- bench-table:NAME -->` and `<!-- /bench-table -->`; everything between
 the two markers is generated, so a number in a table cannot drift from the results file. The prose
 around the tables is written by hand: reread it whenever --write changes a table.
 Python 3 standard library only.
 """
+import hashlib
+import io
 import json
 import os
 import re
 import sys
+import tempfile
+import time
+from contextlib import redirect_stdout
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 RESULTS = os.path.join(ROOT, "benchmarks", "results")
 FILES = ["README.md", os.path.join("benchmarks", "README.md")]
+CLASSIC_FILES = ("classic.linux-x86_64.json", "classic.linux-x86_64.zen4.json")
+SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 
 LANGS = ["c", "moonbit", "zig", "rust", "go", "pion"]
 LANG_HEAD = {
@@ -456,12 +466,319 @@ RENDER = {
 
 BLOCK = re.compile(r"(<!-- bench-table:([a-z0-9-]+) -->\n)(.*?)(<!-- /bench-table -->)", re.S)
 
+TABLE_SOURCES = {
+    "ci-loop": ("ci-loop.linux-x86_64.json",),
+    "ci-loop-run": ("ci-loop.linux-x86_64.json",),
+    "ci-loop-run-design": ("ci-loop.linux-x86_64.json",),
+    "ci-loop-semver": ("ci-loop.linux-x86_64.json",),
+    "classic-best": ("classic.linux-x86_64.json",),
+    "classic-full": ("classic.linux-x86_64.json",),
+    "classic-rss": ("classic.linux-x86_64.json",),
+    "classic-vs-c": ("classic.linux-x86_64.json", "classic.linux-x86_64.zen4.json"),
+    "compile-10k": ("classic.linux-x86_64.json",),
+    "http-service": ("http-service.linux-x86_64.json",),
+    "http-service-short": ("http-service.linux-x86_64.json",),
+    "packages": ("packages.linux-x86_64.json",),
+    "packages-short": ("packages.linux-x86_64.json",),
+    "v2-sizes": ("v2-sizes.darwin-arm64.json",),
+}
 
-def main():
-    if len(sys.argv) != 2 or sys.argv[1] not in ("--check", "--write"):
+
+def sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def safe_rel_path(rel, root_dir):
+    if not isinstance(rel, str) or not rel or os.path.isabs(rel) or "\\" in rel:
+        return None
+    parts = rel.split("/")
+    if any(p in ("", ".", "..") for p in parts):
+        return None
+    root_abs = os.path.realpath(root_dir)
+    full = os.path.realpath(os.path.join(root_dir, *parts))
+    if full != root_abs and not full.startswith(root_abs + os.sep):
+        return None
+    return full
+
+
+def check_checksums(results_dir=RESULTS, names=CLASSIC_FILES):
+    """Ensure every benchmark's non-empty language checksums agree within each classic file."""
+    errs = []
+    for name in names:
+        path = os.path.join(results_dir, name)
+        with open(path, encoding="utf-8") as f:
+            doc = json.load(f)
+        by_bench = {}
+        for e in doc.get("execution", []):
+            cs = e.get("checksum")
+            if cs is None or (isinstance(cs, str) and cs == ""):
+                continue
+            by_bench.setdefault(e["bench"], []).append((e["lang"], cs))
+        for bench, entries in by_bench.items():
+            uniq = {(type(cs).__name__, cs) for _, cs in entries}
+            if len(uniq) > 1:
+                detail = ", ".join(f"{lang}={cs!r}" for lang, cs in entries)
+                errs.append(f"bench-tables: {name}: checksum mismatch for `{bench}`: {detail}")
+    return errs
+
+
+def check_freshness(results_dir=RESULTS, root_dir=ROOT):
+    """Check optional workload_hashes / historical / stale_reason metadata across results/*.json."""
+    errs = []
+    historical = {}
+    for name in sorted(os.listdir(results_dir)):
+        if not name.endswith(".json"):
+            continue
+        path = os.path.join(results_dir, name)
+        with open(path, encoding="utf-8") as f:
+            doc = json.load(f)
+        if not isinstance(doc, dict):
+            continue
+        hist = doc.get("historical", False)
+        if not isinstance(hist, bool):
+            errs.append(f"bench-tables: {name}: `historical` must be a bool (got {hist!r})")
+            hist = False
+        reason = doc.get("stale_reason", "")
+        if not isinstance(reason, str):
+            errs.append(f"bench-tables: {name}: `stale_reason` must be a string (got {reason!r})")
+            reason = ""
+        if hist:
+            historical[name] = reason
+        wh = doc.get("workload_hashes")
+        if wh is None:
+            continue
+        if not isinstance(wh, dict):
+            errs.append(f"bench-tables: {name}: `workload_hashes` must be an object mapping repo path to sha256")
+            continue
+        drifted = []
+        for rel, want in sorted(wh.items()):
+            if not isinstance(want, str) or not SHA256_RE.match(want):
+                errs.append(f"bench-tables: {name}: invalid sha256 for `{rel}`: {want!r}")
+                continue
+            full = safe_rel_path(rel, root_dir)
+            if full is None:
+                errs.append(f"bench-tables: {name}: unsafe workload_hashes path `{rel}`")
+                continue
+            if not os.path.isfile(full):
+                drifted.append(f"{rel} (missing; recorded {want[:12]})")
+                continue
+            got = sha256_file(full)
+            if got != want:
+                drifted.append(f"{rel} (recorded {want[:12]} != current {got[:12]})")
+        if drifted and not hist:
+            errs.append(
+                f"bench-tables: {name}: workload source changed ({'; '.join(drifted)}); "
+                'rerun the benchmark or mark it "historical": true'
+            )
+    return errs, historical
+
+
+def format_historical_note(name, historical):
+    notes = []
+    for src in TABLE_SOURCES.get(name, ()):
+        if src in historical:
+            reason = historical[src].strip()
+            if reason:
+                notes.append(f"> **Historical**: `{src}` — {reason}.")
+            else:
+                notes.append(f"> **Historical**: `{src}` (workload sources changed since this run).")
+    return "\n".join(notes)
+
+
+def render_block(name, classic, http, historical=None):
+    global RESULTS
+    body = RENDER[name](classic, http)
+    if historical:
+        note = format_historical_note(name, historical)
+        if note:
+            body += "\n" + note
+    return body
+
+
+def stamp_hashes(result_path, file_args=None, root_dir=ROOT):
+    with open(result_path, encoding="utf-8") as f:
+        doc = json.load(f)
+    if not isinstance(doc, dict):
+        raise ValueError(f"{result_path}: root JSON value must be an object")
+    if file_args:
+        root_abs = os.path.realpath(root_dir)
+        rels = []
+        for raw in file_args:
+            full = os.path.realpath(raw if os.path.isabs(raw) else os.path.join(root_dir, raw))
+            if not full.startswith(root_abs + os.sep):
+                raise ValueError(f"path outside repository root: {raw}")
+            if not os.path.isfile(full):
+                raise ValueError(f"workload file not found: {raw}")
+            rels.append(os.path.relpath(full, root_abs).replace(os.sep, "/"))
+    elif isinstance(doc.get("workload_hashes"), dict) and doc["workload_hashes"]:
+        rels = sorted(doc["workload_hashes"].keys())
+    else:
+        raise ValueError(f"{result_path}: no workload_hashes keys present; pass workload paths after result JSON")
+    hashes = {}
+    for rel in sorted(set(rels)):
+        full = safe_rel_path(rel, root_dir)
+        if full is None or not os.path.isfile(full):
+            raise ValueError(f"invalid or missing workload file: {rel}")
+        hashes[rel] = sha256_file(full)
+    doc["workload_hashes"] = hashes
+    tmp = result_path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(doc, f, indent=2)
+        f.write("\n")
+    os.replace(tmp, result_path)
+    print(f"bench-tables: stamped {len(hashes)} workload hash(es) in {result_path}")
+    return 0
+
+
+def _write_json(path, obj):
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(obj, f, indent=2)
+        f.write("\n")
+
+
+def _sample_classic(checksum_override=None, extra=None):
+    rows = []
+    for b in BENCHES:
+        for l in LANGS:
+            cs = None if (b == "mandelbrot_4t" and l == "moonbit") else f"sum-{b}"
+            if checksum_override and (b, l) == (checksum_override[0], checksum_override[1]):
+                cs = checksum_override[2]
+            rows.append({
+                "bench": b,
+                "lang": l,
+                "min_ms": None if (b == "mandelbrot_4t" and l == "moonbit") else 10.0,
+                "median_ms": None if (b == "mandelbrot_4t" and l == "moonbit") else 11.0,
+                "max_ms": None if (b == "mandelbrot_4t" and l == "moonbit") else 12.0,
+                "peak_rss_mb": None if (b == "mandelbrot_4t" and l == "moonbit") else 2.0,
+                "checksum": cs,
+            })
+    doc = {"execution": rows}
+    if extra:
+        doc.update(extra)
+    return doc
+
+
+def self_test(quiet=False):
+    global RESULTS
+    t0 = time.time()
+    cases = 0
+    saved_results = RESULTS
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            res = os.path.join(td, "benchmarks", "results")
+            bench_dir = os.path.join(td, "benchmarks", "c")
+            os.makedirs(res)
+            os.makedirs(bench_dir)
+            src = os.path.join(bench_dir, "nbody.c")
+            with open(src, "w", encoding="utf-8") as f:
+                f.write("int main(void) { return 0; }\n")
+            good_hash = sha256_file(src)
+            c_path = os.path.join(res, "classic.linux-x86_64.json")
+            z_path = os.path.join(res, "classic.linux-x86_64.zen4.json")
+
+            # 1. Valid data (including null checksum for 1T mandelbrot_4t) passes.
+            _write_json(c_path, _sample_classic(extra={"workload_hashes": {"benchmarks/c/nbody.c": good_hash}}))
+            _write_json(z_path, _sample_classic())
+            errs = check_checksums(res)
+            ferrs, hist = check_freshness(res, td)
+            assert not errs and not ferrs and not hist, (errs, ferrs, hist)
+            RESULTS = res
+            rendered_ok = render_block("classic-best", load("classic.linux-x86_64.json"), {}, hist)
+            assert "Historical" not in rendered_ok, rendered_ok
+            cases += 1
+
+            # 2. Cross-language checksum drift is rejected in both classic files.
+            _write_json(z_path, _sample_classic(checksum_override=("nbody", "pion", "BAD-SUM")))
+            errs = check_checksums(res)
+            assert len(errs) == 1 and "classic.linux-x86_64.zen4.json" in errs[0] and "nbody" in errs[0] and "pion='BAD-SUM'" in errs[0], errs
+            _write_json(z_path, _sample_classic())
+            cases += 1
+
+            # 3. Drifted workload_hashes without historical=true is rejected.
+            with open(src, "w", encoding="utf-8") as f:
+                f.write("int main(void) { return 1; }\n")
+            ferrs, hist = check_freshness(res, td)
+            assert len(ferrs) == 1 and "historical" in ferrs[0] and "benchmarks/c/nbody.c" in ferrs[0], ferrs
+            cases += 1
+
+            # 4. Unsafe traversal and missing workload path are rejected.
+            _write_json(c_path, _sample_classic(extra={"workload_hashes": {"../escape.c": good_hash, "benchmarks/c/missing.c": good_hash}}))
+            ferrs, _ = check_freshness(res, td)
+            assert len(ferrs) == 2 and any("unsafe" in e for e in ferrs) and any("missing" in e for e in ferrs), ferrs
+            cases += 1
+
+            # 5. historical=true degrades cleanly and annotates only affected tables.
+            _write_json(c_path, _sample_classic(extra={
+                "workload_hashes": {"benchmarks/c/nbody.c": good_hash},
+                "historical": True,
+                "stale_reason": "nbody.c changed after run",
+            }))
+            ferrs, hist = check_freshness(res, td)
+            assert not ferrs and hist == {"classic.linux-x86_64.json": "nbody.c changed after run"}, (ferrs, hist)
+            RESULTS = res
+            rendered_hist = render_block("classic-best", load("classic.linux-x86_64.json"), {}, hist)
+            rendered_vs_c = render_block("classic-vs-c", load("classic.linux-x86_64.json"), {}, hist)
+            rendered_http_note = format_historical_note("http-service", hist)
+            assert "> **Historical**: `classic.linux-x86_64.json` — nbody.c changed after run." in rendered_hist, rendered_hist
+            assert "> **Historical**: `classic.linux-x86_64.json`" in rendered_vs_c, rendered_vs_c
+            assert rendered_http_note == "", rendered_http_note
+            cases += 1
+
+            # 6. --stamp-hashes refreshes hashes in place and restores freshness.
+            _write_json(c_path, _sample_classic(extra={"workload_hashes": {"benchmarks/c/nbody.c": good_hash}}))
+            with redirect_stdout(io.StringIO()):
+                stamp_hashes(c_path, root_dir=td)
+            ferrs, hist = check_freshness(res, td)
+            assert not ferrs and not hist, (ferrs, hist)
+            cases += 1
+    finally:
+        RESULTS = saved_results
+    if not quiet:
+        print(f"[PASS] bench-tables self-test ({cases} cases, {time.time() - t0:.3f}s)")
+    return 0
+
+
+def main(argv=None):
+    args = list(sys.argv[1:] if argv is None else argv)
+    if args == ["--self-test"]:
+        return self_test(quiet=False)
+    if args and args[0] == "--stamp-hashes":
+        if len(args) < 2:
+            sys.stderr.write(__doc__)
+            return 2
+        try:
+            return stamp_hashes(args[1], args[2:] or None, root_dir=ROOT)
+        except (OSError, ValueError) as e:
+            sys.stderr.write(f"bench-tables: {e}\n")
+            return 1
+    if args == ["--check-freshness"]:
+        errs = check_checksums()
+        ferrs, hist = check_freshness()
+        all_errs = errs + ferrs
+        if all_errs:
+            for e in all_errs:
+                sys.stderr.write(e + "\n")
+            return 1
+        extra = f" ({len(hist)} historical)" if hist else ""
+        print(f"bench-tables: checksums and workload freshness ok{extra}")
+        return 0
+    if len(args) != 1 or args[0] not in ("--check", "--write"):
         sys.stderr.write(__doc__)
         return 2
-    write = sys.argv[1] == "--write"
+    write = args[0] == "--write"
+    if not write:
+        self_test(quiet=True)
+    all_errs = check_checksums()
+    ferrs, historical = check_freshness()
+    all_errs += ferrs
+    if all_errs:
+        for e in all_errs:
+            sys.stderr.write(e + "\n")
+        return 1
     classic = load("classic.linux-x86_64.json")
     http = load("http-service.linux-x86_64.json")
     stale = []
@@ -476,7 +793,7 @@ def main():
             if name not in RENDER:
                 raise SystemExit(f"{rel}: unknown bench-table `{name}`")
             seen.add(name)
-            return m.group(1) + RENDER[name](classic, http) + "\n" + m.group(4)
+            return m.group(1) + render_block(name, classic, http, historical) + "\n" + m.group(4)
 
         new = BLOCK.sub(sub, text)
         if new != text:
