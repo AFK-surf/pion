@@ -7564,27 +7564,47 @@ PION_IO_FN int64_t pion_world_clock_ms(void *w_ptr) {
 #endif
 }
 
-#ifndef _WIN32
 PION_IO_FN static void pion_bytes_mmap_drop(void *payload) {
     PionBytes *b = (PionBytes *)payload;
     if (b->data && b->cap < 0) {
+#ifdef _WIN32
+        UnmapViewOfFile(b->data);
+#else
         munmap(b->data, (size_t)(-b->cap));
+#endif
     }
     b->data = NULL;
 }
-#endif
 
 PION_IO_FN void *pion_fs_mmap_ro(void *path_str, int32_t *ok_out) {
     if (ok_out) *ok_out = 0;
 #ifdef _WIN32
-    void *res = pion_read_file_obj(path_str, 1, ok_out);
-    if (ok_out && *ok_out) {
-        PionBytes *mb = (PionBytes *)res;
-        if (mb->len > 0) mb->cap = -mb->len;
-        return res;
+    wchar_t wbuf[PION_WBUF];
+    wchar_t *wp = pion_wpath(path_str, wbuf);
+    if (!wp) goto fail;
+    HANDLE h = CreateFileW(wp, GENERIC_READ,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    pion_wfree(wp, wbuf);
+    if (h == INVALID_HANDLE_VALUE) goto fail;
+    LARGE_INTEGER li;
+    if (GetFileType(h) != FILE_TYPE_DISK || !GetFileSizeEx(h, &li) ||
+        li.QuadPart < 0 || (uint64_t)li.QuadPart > (uint64_t)SIZE_MAX) {
+        CloseHandle(h);
+        goto fail;
     }
-    pion_rc_dec(res);
-    return pion_str_from_cstr("fs_mmap_ro failed", 17);
+    int64_t sz = (int64_t)li.QuadPart;
+    if (sz == 0) {
+        CloseHandle(h);
+        if (ok_out) *ok_out = 1;
+        return pion_bytes_alloc_uninit(0);
+    }
+    HANDLE hm = CreateFileMappingW(h, NULL, PAGE_READONLY, 0, 0, NULL);
+    CloseHandle(h);
+    if (!hm) goto fail;
+    void *addr = MapViewOfFile(hm, FILE_MAP_READ, 0, 0, (SIZE_T)sz);
+    CloseHandle(hm);
+    if (!addr) goto fail;
 #else
     const char *cpath = pion_path_cstr(path_str);
     int fd = cpath ? open(cpath, O_RDONLY | O_CLOEXEC) : -1;
@@ -7600,6 +7620,7 @@ PION_IO_FN void *pion_fs_mmap_ro(void *path_str, int32_t *ok_out) {
     void *addr = mmap(NULL, (size_t)sz, PROT_READ, MAP_PRIVATE, fd, 0);
     pion_close(fd);
     if (addr == MAP_FAILED) goto fail;
+#endif
     PionBytes *b = (PionBytes *)pion_alloc_raw((uint32_t)sizeof(PionBytes), PION_TAG_BYTES, pion_bytes_mmap_drop);
     b->len = sz;
     b->cap = -sz;
@@ -7608,7 +7629,6 @@ PION_IO_FN void *pion_fs_mmap_ro(void *path_str, int32_t *ok_out) {
     return b;
 fail:
     return pion_str_from_cstr("fs_mmap_ro failed", 17);
-#endif
 }
 
 PION_MINSIZE int64_t pion_clock_monotonic_us(void) {

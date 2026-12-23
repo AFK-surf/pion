@@ -476,7 +476,9 @@ compiler/
     all in-place mutation (`b[i] = v`, `b[i] += v`, `set`, `copy_from_string`, writable `bytes_data_ptr`) is rejected at compile time.
     `ImmBytesView` mirrors `BytesView` plus `to_imm_bytes() -> ImmBytes` and deep-freezes its `ImmBytes` owner across threads.
   - Library-mode OS primitives (no `World` required;
-    usable from `--emit-staticlib --no-main`): `fs_mmap_ro(path : String) -> Result[Bytes, String]` (read-only `mmap` backed `Bytes` with `cap = -len` and `munmap` destructor;
+    usable from `--emit-staticlib --no-main`): `fs_mmap_ro(path : String) -> Result[Bytes, String]` (read-only file-mapped `Bytes` backed by `mmap` on POSIX and `CreateFileMappingW`/`MapViewOfFile` on Windows, with `cap = -len` and `munmap`/`UnmapViewOfFile` destructor;
+    empty files return a 0-byte `Bytes` with `cap = 0`;
+    on Windows, truncating, deleting or replacing the file may fail until the last reference is dropped;
     mutation traps, `to_imm()` is O(1) zero-copy), `clock_monotonic_us() -> Int64`, and `fs_write_atomic_bytes(path : String, data : Bytes | ImmBytes) -> Result[Unit, String]` (same-directory temp file + `fsync` + atomic `rename`).
   - Multi-line raw string literals: `#|...` — consecutive lines prefixed with `#|` (separated by `\n` and optional leading spaces/tabs, stripping `\r` in `\r\n`) are joined with `\n` verbatim without escape or interpolation processing (UTF-8 preserved byte-for-byte;
     `#derive(...)` attributes remain unaffected).
@@ -1783,7 +1785,7 @@ A runtime built as one object (`pionc`'s MSVC runtime object) compiles them into
 **Bytes (`PionBytes`: `{ int64_t len; int64_t cap; uint8_t *data; }` — mutable `!Send` heap byte buffer):**
 - Storage (native C runtime): a `Bytes` the runtime allocates with at most `464` bytes (`512 - sizeof(PionHeader) - sizeof(PionBytes)`, the 512 B slab class) holds them in the same allocation, right after the `PionBytes` (`data == (uint8_t *)(b + 1)`, `drop_fn = NULL`, one allocation and one free);
   a longer one and one taken by `pion_strbuf_take_bytes` from a uniquely owned `StringBuilder` with a separate buffer
-  (a shared or inline builder's bytes are copied like any new `Bytes`) point `data` at a separate buffer released by `drop_fn = pion_bytes_drop`, and one mapped by `fs_mmap_ro` on POSIX points it at the mapping, released by its own `drop_fn`.
+  (a shared or inline builder's bytes are copied like any new `Bytes`) point `data` at a separate buffer released by `drop_fn = pion_bytes_drop`, and one mapped by `fs_mmap_ro` on POSIX and Windows points it at the mapping, released by its own `drop_fn`.
   A new `Bytes` of length `0` has `data = NULL`;
   a `take_imm` receiver that is copied rather than stolen (an inline one included) keeps its `data` with `len = 0`.
 - `void*   pion_bytes_new(int64_t len);` (`Bytes::new(len) -> Bytes`)
@@ -2033,7 +2035,7 @@ A runtime built as one object (`pionc`'s MSVC runtime object) compiles them into
 A path that is empty or holds an embedded NUL (`<prefix>\0<suffix>`) is refused while its length is still known — the call fails (`0` / `-1` / `Err` / `ok_out = 0` / empty listing) and never creates, reads, locks, renames or removes `<prefix>`;
 the `const char *` entries (`pion_fs_mkdir_excl`, `pion_fs_mkdir_excl_status`, `pion_fs_rmdir`, `pion_fs_trylock`, `pion_fs_canon_path`) refuse `NULL`, and Pion code (`pionc`) passes them `pion_fs_cpath(str_data_ptr(path), path.length())`, never a bare `str_data_ptr(path)`. On POSIX the bytes reach the OS unchanged.
 On Windows every path is converted strictly to UTF-16 (`MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS)`;
-a 512-unit stack buffer, heap beyond) and only wide APIs are used: `_wfopen`, `_wstat64`, `_wmkdir`, `CreateDirectoryW`, `_wrmdir`, `_wchmod`, `GetFileAttributesW` / `GetFileAttributesExW`, `CreateFileW` (lock files and the `FILE_FLAG_OPEN_REPARSE_POINT` nofollow range read, which still rejects reparse points), `FindFirstFileW` / `FindNextFileW`, `MoveFileExW(MOVEFILE_REPLACE_EXISTING)` (rename and the atomic-write replace), `DeleteFileW`;
+a 512-unit stack buffer, heap beyond) and only wide APIs are used: `_wfopen`, `_wstat64`, `_wmkdir`, `CreateDirectoryW`, `_wrmdir`, `_wchmod`, `GetFileAttributesW` / `GetFileAttributesExW`, `CreateFileW` (`fs_mmap_ro`, lock files and the `FILE_FLAG_OPEN_REPARSE_POINT` nofollow range read, which still rejects reparse points), `FindFirstFileW` / `FindNextFileW`, `MoveFileExW(MOVEFILE_REPLACE_EXISTING)` (rename and the atomic-write replace), `DeleteFileW`;
 `fs_mkdir_p` starts creating after `X:\` or after a UNC `\\server\share\` prefix (either slash), keeps that prefix's separator, accepts an existing directory as success, and for the share itself (`\\server\share`, with or without the trailing separator) creates nothing and only checks that the server and share names are non-empty and `GetDiskFreeSpaceExW("\\server\share\")` succeeds;
 `fs_read_range_nofollow` opens the path with `FILE_FLAG_OPEN_REPARSE_POINT` and then checks the opened handle (`GetFileInformationByHandle`: not a directory or reparse point, size equal to `expected_size`), so a junction or symbolic link is refused even for 0 bytes;
 `pion_fs_write_atomic_bytes` creates its temporary `<path>.piontmp.<pid>.<seq>` with `CreateFileW(CREATE_NEW)` (an existing file of that name is never truncated or removed;

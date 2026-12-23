@@ -1360,6 +1360,11 @@ static void test_array_and_map(void) {
         int32_t ok = 0;
         void *mm1 = pion_fs_mmap_ro(ps, &ok);
         assert(ok == 1 && pion_bytes_len(mm1) == 16 && ((PionBytes *)mm1)->cap == -16);
+#ifdef _WIN32
+        MEMORY_BASIC_INFORMATION mbi;
+        assert(VirtualQuery(((PionBytes *)mm1)->data, &mbi, sizeof(mbi)) == sizeof(mbi) &&
+               mbi.Type == MEM_MAPPED && mbi.Protect == PAGE_READONLY);
+#endif
         void *imm_mm = pion_bytes_to_imm(mm1);
         assert(imm_mm == mm1);
         assert(pion_bytes_get(imm_mm, 0) == '0' && pion_bytes_get(imm_mm, 15) == 'F');
@@ -1368,7 +1373,58 @@ static void test_array_and_map(void) {
         assert(pion_bytes_len(imm_mm) == 16 && pion_bytes_get(imm_mm, 15) == 'F');
         pion_rc_dec(imm_mm);
         pion_rc_dec(ps);
-        remove(mm_path);
+        assert(remove(mm_path) == 0);
+
+        /* fs_mmap_ro boundary cases: empty file, directory, missing path, NUL device on Windows. */
+        {
+            char mm_empty[512], mm_dir[512], mm_missing[512];
+            int mm_pid = pion_test_getpid();
+            snprintf(mm_empty, sizeof(mm_empty), "%s/pion_rt_mmap_empty_%d.bin", tmp_base, mm_pid);
+            snprintf(mm_dir, sizeof(mm_dir), "%s/pion_rt_mmap_dir_%d", tmp_base, mm_pid);
+            snprintf(mm_missing, sizeof(mm_missing), "%s/pion_rt_mmap_missing_%d.bin", tmp_base, mm_pid);
+
+            FILE *efp = fopen(mm_empty, "wb");
+            assert(efp != NULL);
+            assert(fclose(efp) == 0);
+            void *es = pion_str_from_cstr(mm_empty, (int64_t)strlen(mm_empty));
+            ok = 0;
+            void *er = pion_fs_mmap_ro(es, &ok);
+            assert(ok == 1 && pion_bytes_len(er) == 0 && ((PionBytes *)er)->cap == 0);
+            pion_rc_dec(er);
+            pion_rc_dec(es);
+            assert(remove(mm_empty) == 0);
+
+            (void)pion_test_rmdir(mm_dir);
+#ifdef _WIN32
+            assert(_mkdir(mm_dir) == 0);
+#else
+            assert(mkdir(mm_dir, 0700) == 0);
+#endif
+            void *ds = pion_str_from_cstr(mm_dir, (int64_t)strlen(mm_dir));
+            ok = 1;
+            void *dr = pion_fs_mmap_ro(ds, &ok);
+            assert(ok == 0);
+            pion_rc_dec(dr);
+            pion_rc_dec(ds);
+            assert(pion_test_rmdir(mm_dir) == 0);
+
+            (void)remove(mm_missing);
+            void *ms = pion_str_from_cstr(mm_missing, (int64_t)strlen(mm_missing));
+            ok = 1;
+            void *mr = pion_fs_mmap_ro(ms, &ok);
+            assert(ok == 0);
+            pion_rc_dec(mr);
+            pion_rc_dec(ms);
+
+#ifdef _WIN32
+            void *ns = pion_str_from_cstr("NUL", 3);
+            ok = 1;
+            void *nr = pion_fs_mmap_ro(ns, &ok);
+            assert(ok == 0);
+            pion_rc_dec(nr);
+            pion_rc_dec(ns);
+#endif
+        }
 
         /* 7. Empty & NULL */
         void *be = pion_bytes_new(0);
@@ -1444,8 +1500,8 @@ static void test_array_and_map(void) {
             pion_rc_dec(fp); /* the receiver dies before the result is read */
             assert(n == 0 || memcmp(ti->data, src, (size_t)n) == 0);
 
-            /* to_imm of a read-only (cap < 0) Bytes: the Windows fs_mmap_ro shape
-             * (read into an ordinary Bytes, then cap = -len) shares the object. */
+            /* to_imm of a synthetic read-only (cap < 0) Bytes shares the object
+             * without copying (same branch as fs_mmap_ro). */
             if (n > 0) {
                 sl->cap = -sl->len;
                 PionBytes *ro = (PionBytes *)pion_bytes_to_imm(sl);
