@@ -3568,6 +3568,7 @@ fn drv_ws_diagnostics_cached_ex(
     }
     loaded_imported[cur] = Some(ImportedPkg::{ name: node.name, tc: cr.tc })
     loaded_from_stub[cur] = false
+    let unsafe_warnings = drv_append_unsafe_warnings(pkg_diags[cur], cr.tc)
     if cr.diagnostics.length() > 0 {
       drv_push_diags(pkg_diags[cur], cr.diagnostics)
       pkg_has_err[cur] = true
@@ -3594,7 +3595,7 @@ fn drv_ws_diagnostics_cached_ex(
       }
       let pionsig = emit_pionsig_tc(cr.pkg, cr.tc)
       sig_hashes.set(node.name, drv_effective_sig_hash(pionsig, node, sig_hashes))
-      if !any_dep_err {
+      if !any_dep_err && !unsafe_warnings {
         let p_root = drv_normalize_path(drv_abs_path(world, node.dir))
         let p_cwd = drv_normalize_path(drv_abs_path(world, "."))
         match drv_emit_pion_stub(world, cr.pkg, cr.tc, p_root, p_cwd) {
@@ -4023,6 +4024,7 @@ fn drv_ws_diagnostics_cached_ex(
                   }
                 }
                 if cr.diagnostics.length() > 0 {
+                  let _ = drv_append_unsafe_warnings(cr.diagnostics, cr.tc)
                   let _ = res_ch.send(DrvCheckOut::{
                     worker_id: my_wi,
                     k: job.k,
@@ -4045,6 +4047,7 @@ fn drv_ws_diagnostics_cached_ex(
                   let pionsig = emit_pionsig_tc(cr.pkg, cr.tc)
                   match if e_diags.length() > 0 { Err("") } else { drv_emit_pion_stub(world, cr.pkg, cr.tc, job.pkg_root, job.pkg_cwd) } {
                     Err(_) if e_diags.length() > 0 => {
+                      let _ = drv_append_unsafe_warnings(e_diags, cr.tc)
                       let _ = res_ch.send(DrvCheckOut::{
                         worker_id: my_wi,
                         k: job.k,
@@ -4058,6 +4061,8 @@ fn drv_ws_diagnostics_cached_ex(
                       })
                     }
                     Err(msg) => {
+                      let ds = drv_stub_err_diags(sname, msg)
+                      let _ = drv_append_unsafe_warnings(ds, cr.tc)
                       let _ = res_ch.send(DrvCheckOut::{
                         worker_id: my_wi,
                         k: job.k,
@@ -4067,13 +4072,19 @@ fn drv_ws_diagnostics_cached_ex(
                         stub_path: "",
                         stub_size: 0L,
                         entry_size: 0L,
-                        diags: drv_diags_to_send(drv_stub_err_diags(sname, msg)),
+                        diags: drv_diags_to_send(ds),
                       })
                     }
                     Ok(pionstub) => {
                       let w_sig_path = if e_key == job.key { job.sig_path } else { job.cache_dir + "/sig/" + e_key + ".pionsig" }
                       let w_stub_path = if e_key == job.key { job.stub_path } else { job.cache_dir + "/sig/" + e_key + ".pionstub" }
-                      let (ok_sig, ok_stub) = drv_publish_sig_stub(world, job.k0, e_key, cr.tc.embed_reqs.length() > 0, w_sig_path, pionsig, w_stub_path, Some(pionstub))
+                      let warnings : Array[Diagnostic] = []
+                      let has_warnings = drv_append_unsafe_warnings(warnings, cr.tc)
+                      let (ok_sig, ok_stub) = if has_warnings {
+                        (false, false)
+                      } else {
+                        drv_publish_sig_stub(world, job.k0, e_key, cr.tc.embed_reqs.length() > 0, w_sig_path, pionsig, w_stub_path, Some(pionstub))
+                      }
                       let _ = res_ch.send(DrvCheckOut::{
                         worker_id: my_wi,
                         k: job.k,
@@ -4083,7 +4094,7 @@ fn drv_ws_diagnostics_cached_ex(
                         stub_path: if ok_sig && ok_stub { w_stub_path } else { "" },
                         stub_size: pionstub.length().to_int64(),
                         entry_size: (pionsig.length() + pionstub.length()).to_int64(),
-                        diags: ImmArray::new(),
+                        diags: drv_diags_to_send(warnings),
                       })
                     }
                   }
@@ -4446,13 +4457,8 @@ fn drv_ws_diagnostics_cached_ex(
                 ddi = ddi + 1
               }
               let node = nodes[topo.order[out.k]]
+              drv_push_diags(pkg_diags[out.k], drv_send_to_diags(out.diags))
               if !out.ok {
-                let ds = drv_send_to_diags(out.diags)
-                let mut di = 0
-                while di < ds.length() {
-                  pkg_diags[out.k].push(ds[di])
-                  di = di + 1
-                }
                 pkg_has_err[out.k] = true
               } else {
                 has_w[out.k] = true
@@ -4514,7 +4520,7 @@ fn drv_ws_diagnostics_cached_ex(
         let node = nodes[ni_k]
         let t_paths : Array[String] = []
         let t_sources : Array[String] = []
-        match drv_append_test_sources_for(world, node.dir, node.target_rules, test_target, t_paths, t_sources) {
+        match drv_append_test_sources_for(world, node.dir, node.target_rules, test_target, t_paths, t_sources, unsafe_policy=node.unsafe_policy) {
           Err(msg) => {
             drv_push_diags(pkg_diags[k], drv_stub_err_diags(node.name, msg))
             pkg_has_err[k] = true
@@ -4633,8 +4639,9 @@ fn drv_ws_diagnostics_cached_ex(
                 )
               })
               drv_push_diags(pkg_diags[k], cr_b.diagnostics)
+              let _ = drv_append_unsafe_warnings(pkg_diags[k], cr_b.tc, tests_only=true)
               pkg_has_err[k] = true
-            } else if cr_a.tc.embed_reqs.length() == 0 {
+            } else if !drv_append_unsafe_warnings(pkg_diags[k], cr_a.tc, tests_only=true) && cr_a.tc.embed_reqs.length() == 0 {
               // (Test files with compile-time builtin requests are checked
               // every time: their files are read again, never remembered.)
               let marker = "check-tests\n"
@@ -6154,14 +6161,27 @@ fn drv_collect_check_diags(
         unchecked_tests_out.push(unchecked)
       }
       if !include_tests || cr.diagnostics.length() > 0 || t_paths.length() == loaded.paths.length() {
+        let _ = drv_append_unsafe_warnings(cr.diagnostics, cr.tc)
         return Ok(cr.diagnostics)
       }
       let (cr_t, _) = drv_tc(world, Some(fn() { drv_embed_env_manifestless(world, targets, false, Map([]), false) }), None, fn() {
         check_source_files_full(loaded.pkg_name, t_paths, t_sources)
       })
+      let _ = drv_append_unsafe_warnings(cr_t.diagnostics, cr_t.tc)
       Ok(cr_t.diagnostics)
     }
   }
+}
+
+///|
+fn drv_append_unsafe_warnings(out : Array[Diagnostic], tc : TypeChecker, tests_only~ : Bool = false) -> Bool {
+  let before = out.length()
+  for d in lint_sort_and_dedup_diags(tc.unsafe_lints) {
+    if d.code == "W_UNSAFE_REQUIRED" && (!tests_only || drv_is_test_source_file(d.file)) {
+      out.push(d)
+    }
+  }
+  out.length() > before
 }
 
 ///|
@@ -6506,6 +6526,10 @@ fn drv_lint_record_absent(absent_paths : Array[String], path : String) -> Unit {
 /// `manifest_apply_no_io`.
 fn drv_lint_strip_manifest_suffix(src : String, node : PkgNodeInput) -> String {
   let mut out = src
+  let unsafe_suffix = manifest_unsafe_suffix(node.unsafe_policy, false)
+  if unsafe_suffix.length() > 0 && drv_ends_with(out, unsafe_suffix) {
+    out = slice_str(out, 0, out.length() - unsafe_suffix.length())
+  }
   let nio = "\n#![no_io]\n"
   if node.no_io_enabled && drv_ends_with(out, nio) {
     out = slice_str(out, 0, out.length() - nio.length())
@@ -7297,9 +7321,9 @@ fn drv_lint_eval(
               prod_mem_sources.push(mem_txt)
               pi = pi + 1
             }
-            let prod_check_sources = manifest_apply_no_io(
-              manifest_apply_verify(prod_mem_sources, node.verify_enabled),
-              node.no_io_enabled,
+            let prod_check_sources = manifest_apply_unsafe(
+              manifest_apply_no_io(manifest_apply_verify(prod_mem_sources, node.verify_enabled), node.no_io_enabled),
+              node.unsafe_policy,
             )
             let (cr_prod, _) = drv_tc(world, Some(fn() { drv_embed_env_node(world, node) }), None, fn() {
               check_source_files_with_imports_mapped(
@@ -7393,7 +7417,7 @@ fn drv_lint_eval(
                   None => disk_txt
                 }
                 all_paths.push(fp)
-                all_check_sources.push(mem_txt)
+                all_check_sources.push(mem_txt + manifest_unsafe_suffix(node.unsafe_policy, true))
                 raw_map.set(fp, mem_txt)
                 let rel = drv_lint_rel_to_pkg(fp, node.dir)
                 file_target_preds.set(fp, drv_lint_target_pred(node.target_rules, rel))

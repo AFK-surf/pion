@@ -287,7 +287,7 @@ def std_exports(rel_dir: str) -> list[str]:
         if not fname.endswith(".pion") or fname.endswith("_test.pion"):
             continue
         src = read(f"{rel_dir}/{fname}")
-        names.update(re.findall(r"^pub (?:fn|(?:val )?struct|enum|trait|const|let|type) ([A-Za-z_]\w*)\b(?!::)", src, flags=re.M))
+        names.update(re.findall(r"^pub (?:(?:unsafe )?fn|(?:val )?struct|enum|trait|const|let|type) ([A-Za-z_]\w*)\b(?!::)", src, flags=re.M))
     return sorted(names)
 
 

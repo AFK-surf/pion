@@ -4858,6 +4858,9 @@ test "p35a: call_arg_order preserves raw_idx when two args share a span" {
     uses: pr.file.uses,
     decls: new_decls,
     stub_locs: pr.file.stub_locs,
+    unsafe_blocks: pr.file.unsafe_blocks,
+    forbid_unsafe: false,
+    unsafe_check: UnsafeAllow,
     src_decls: [],
     handle_mask: 0,
     stub_feff_lines: [],
@@ -26469,5 +26472,99 @@ test "concurrency review permits Send results from generic thread-local readers"
   for owner in [dep.tc, stub.tc] {
     let cr = check_source_files_with_imports("app", ["main.pion"], [app], [imported_pkg_new("dep", owner)], true)
     assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  }
+}
+
+///|
+test "unsafe context preserves contextual identifiers and pointer checks" {
+  let src = "fn flag(unsafe : Bool) -> Bool { if unsafe { true } else { false } }\n" +
+    "fn flags() -> Int { let unsafe = 1; unsafe }\n" +
+    "fn read(p : Ptr) -> Int { unsafe { ptr_read_i32(p, 0L) } }\n" +
+    "fn addr(p : Ptr) -> Int64 { p as Int64 }\n" +
+    "#![deny_unsafe]\n"
+  let (ok, j, _) = check_one(src)
+  assert_true(ok, j)
+  let (_, _, ds) = check_one("fn read(p : Ptr) -> Int { ptr_read_i32(p, 0L) }\n#![deny_unsafe]")
+  assert_true(ds.length() > 0 && ds[0].code == "E_UNSAFE_REQUIRED", diagnostics_array_to_json(ds))
+}
+
+///|
+test "unsafe context does not escape into closures or parameter defaults" {
+  let cr = check_source_files_full("unsafe_test", ["unsafe_test.pion"], [
+    #|unsafe fn f(p : Ptr, i : Int = ptr_read_i32(p, 0L)) -> () -> Int {
+    #|  fn() -> Int { ptr_read_i32(p, 0L) + i }
+    #|}
+    #|#![deny_unsafe]
+  ])
+  let mut count = 0
+  for d in cr.diagnostics {
+    if d.code == "E_UNSAFE_REQUIRED" { count = count + 1 }
+  }
+  assert_eq(count, 2)
+}
+
+///|
+test "unsafe function values respect package policy" {
+  let src = "extern \"C\" fn c(x : Int) -> Int = \"c\"\nfn f() -> (Int) -> Int { c }\n"
+  let legacy = check_source_files_full("unsafe_test", ["unsafe_test.pion"], [src])
+  assert_eq(legacy.diagnostics.length(), 0)
+  assert_eq(legacy.tc.unsafe_sites.length(), 1)
+  let warn = check_source_files_full("unsafe_test", ["unsafe_test.pion"], [src + "#![warn_unsafe]"])
+  assert_eq(warn.diagnostics.length(), 0)
+  assert_eq(warn.tc.unsafe_lints.length(), 1)
+  assert_eq(warn.tc.unsafe_lints[0].code, "W_UNSAFE_REQUIRED")
+  let reject = check_source_files_full("unsafe_test", ["unsafe_test.pion"], [src + "#![deny_unsafe]"])
+  assert_true(reject.diagnostics.length() > 0 && reject.diagnostics[0].code == "E_UNSAFE_FN_VALUE", diagnostics_array_to_json(reject.diagnostics))
+  let forbid = check_source_files_full("unsafe_test", ["unsafe_test.pion"], [src + "#![forbid_unsafe]"])
+  assert_true(forbid.diagnostics.length() > 0 && forbid.diagnostics[0].code == "E_UNSAFE_FORBIDDEN", diagnostics_array_to_json(forbid.diagnostics))
+  let (_, _, explicit) = check_one("unsafe fn u(x : Int) -> Int { x }\nfn f() -> (Int) -> Int { u }")
+  assert_true(explicit.length() > 0 && explicit[0].code == "E_UNSAFE_FN_VALUE", diagnostics_array_to_json(explicit))
+}
+
+///|
+test "unsafe blocks report redundancy and reject verify" {
+  let redundant = check_source_files_full("unsafe_test", ["unsafe_test.pion"], ["fn f() -> Int { unsafe { 1 } }"])
+  assert_eq(redundant.diagnostics.length(), 0)
+  assert_eq(redundant.tc.unsafe_lints.length(), 1)
+  assert_eq(redundant.tc.unsafe_lints[0].code, "L_UNUSED_UNSAFE")
+  let (_, _, verify) = check_one("#verify\nfn f() -> Int { unsafe { 1 } }")
+  assert_true(verify.length() > 0 && verify[0].code == "E_VERIFY_UNSUPPORTED", diagnostics_array_to_json(verify))
+}
+
+///|
+test "unsafe callees are unsupported in verify even in allow and warn" {
+  let direct = "#verify_opaque\nunsafe fn raw(x : Int) -> Int { x }\n#verify\nfn f(x : Int) -> Int { raw(x) }\n"
+  let bound = "trait Read { unsafe fn get(self : Self) -> Int }\n#verify\nfn f[T : Read](x : T) -> Int { x.get() }\n"
+  for src in [direct, bound] {
+    for policy in ["", "#![warn_unsafe]\n"] {
+      let (_, _, ds) = check_one(src + policy)
+      let mut rejected = false
+      for d in ds {
+        rejected = rejected || d.code == "E_VERIFY_UNSUPPORTED" && d.message.contains("cannot call `unsafe fn`")
+      }
+      assert_true(rejected, diagnostics_array_to_json(ds))
+    }
+  }
+}
+
+///|
+test "unsafe block query range ends at the block close" {
+  let path = "range.pion"
+  let src = "fn f() -> Int {\n  unsafe { 7 }\n}\nfn later() -> Int { 9 }"
+  let pr = parse_source(path, src)
+  assert_eq(pr.diagnostics.length(), 0)
+  match pr.file.decls[0] {
+    DFn(fd) => match fd.body[0] {
+      SExpr(e, _) => {
+        let ft = qt_build_file_tokens(path, src)
+        let (start, end, _) = qt_expr_tok_range(ft, e)
+        assert_eq(ft.tokens[start].span.line, 2)
+        assert_true(ft.tokens[end].kind is RBrace, "expected the unsafe block closing brace")
+        assert_eq(ft.tokens[end].span.line, 2)
+        assert_eq(ft.tokens[end].span.col, 14)
+      }
+      _ => abort("expected the unsafe block expression")
+    }
+    _ => abort("expected f")
   }
 }

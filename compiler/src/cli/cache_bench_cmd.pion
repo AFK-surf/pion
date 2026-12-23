@@ -4358,6 +4358,7 @@ struct DrvServerSnapshot {
   /// production `files` overlay (the `base_sources` already carry them).
   verify_enabled : Bool
   no_io_enabled : Bool
+  unsafe_policy : UnsafePolicy
   /// Early cut-off state of this snapshot (`drv_cs_*`): a `reload` builds a
   /// new snapshot, so it starts empty again.
   mut cs_answers : Array[DrvCsAnswer]
@@ -4386,12 +4387,12 @@ fn drv_server_write_warnings(sb : StringBuilder, warnings : Array[String]) -> Un
 ///|
 /// Lowers the root package's manifest switches onto a `check --server` `files`
 /// overlay exactly as the loader does for on-disk sources: production files get
-/// `#![verify]` / `#![no_io]` appended, `*_test.pion` files stay unmodified.
+/// the production policy, and test files get the test-specific unsafe policy.
 fn drv_server_overlay_src(snap : DrvServerSnapshot, rel : String, src : String) -> String {
   if drv_ends_with(rel, "_test.pion") {
-    return src
+    return src + manifest_unsafe_suffix(snap.unsafe_policy, true)
   }
-  manifest_apply_no_io(manifest_apply_verify([src], snap.verify_enabled), snap.no_io_enabled)[0]
+  manifest_apply_unsafe(manifest_apply_no_io(manifest_apply_verify([src], snap.verify_enabled), snap.no_io_enabled), snap.unsafe_policy)[0]
 }
 
 ///|
@@ -4517,6 +4518,7 @@ fn drv_load_server_snapshot(
         active_target,
         test_paths,
         test_sources,
+        unsafe_policy=root_node.unsafe_policy,
       ) {
         Err(msg) => return Err(msg)
         Ok(_) => ()
@@ -4558,6 +4560,7 @@ fn drv_load_server_snapshot(
         test_parsed: Map([]),
         verify_enabled: root_node.verify_enabled,
         no_io_enabled: root_node.no_io_enabled,
+        unsafe_policy: root_node.unsafe_policy,
         cs_answers: [],
         cs_bases: [],
         cs_iface: cs_iface,
@@ -4635,6 +4638,7 @@ fn drv_load_server_snapshot(
         test_parsed: Map([]),
         verify_enabled: false,
         no_io_enabled: false,
+        unsafe_policy: unsafe_policy_default(),
         cs_answers: [],
         cs_bases: [],
         cs_iface: cs_iface,
@@ -4934,6 +4938,7 @@ struct DrvCsAnswer {
   rels : Array[String]
   srcs : Array[String]
   tc_diags : Array[Diagnostic]
+  unsafe_warnings : Array[String]
   embed_reqs : Array[EmbedReq]
   /// The `types` array (`include_types` only).
   types_json : String
@@ -5216,6 +5221,7 @@ fn drv_cs_response(
   diags : Array[Diagnostic],
   include_types : Bool,
   types_json : String,
+  unsafe_warnings~ : Array[String] = [],
 ) -> String {
   let all_diags : Array[Diagnostic] = []
   for d in snap.upstream_diags {
@@ -5235,7 +5241,13 @@ fn drv_cs_response(
   sb.write_string(if all_diags.length() == 0 { "true" } else { "false" })
   sb.write_string(",\"diagnostics\":")
   sb.write_string(diagnostics_array_to_json(all_diags))
-  drv_server_write_warnings(sb, snap.warnings)
+  if unsafe_warnings.length() == 0 {
+    drv_server_write_warnings(sb, snap.warnings)
+  } else {
+    let warnings = snap.warnings.copy()
+    for w in unsafe_warnings { warnings.push(w) }
+    drv_server_write_warnings(sb, warnings)
+  }
   if include_types {
     sb.write_string(",\"types\":")
     sb.write_string(types_json)
@@ -5404,6 +5416,10 @@ fn drv_cs_check_against(
   }
   if cr.diagnostics.length() > 0 {
     return Err("diagnostics")
+  }
+  let warning_diags : Array[Diagnostic] = []
+  if drv_append_unsafe_warnings(warning_diags, cr.tc) {
+    return Err("unsafe warnings")
   }
   if cr.tc.embed_reqs.length() > 0 {
     return Err("embed")
@@ -6045,7 +6061,7 @@ fn drv_run_check_server_cmd(
         }
         drv_cs_remember(snap, a)
         let diags = drv_cs_embed_diags(world, snap, a)
-        if !drv_write_server_line(drv_cs_response(id_raw, snap, diags, include_types, a.types_json)) {
+        if !drv_write_server_line(drv_cs_response(id_raw, snap, diags, include_types, a.types_json, unsafe_warnings=a.unsafe_warnings)) {
           exit_code = 1
           break
         }
@@ -6070,6 +6086,7 @@ fn drv_run_check_server_cmd(
           rels: sorted_rels,
           srcs: check_sources,
           tc_diags: [],
+          unsafe_warnings: [],
           embed_reqs: [],
           types_json: "",
         }
@@ -6178,6 +6195,10 @@ fn drv_run_check_server_cmd(
     } else {
       ""
     }
+    let warning_diags : Array[Diagnostic] = []
+    let has_unsafe_warnings = drv_append_unsafe_warnings(warning_diags, cr.tc)
+    let unsafe_warnings : Array[String] = []
+    for d in warning_diags { unsafe_warnings.push(diagnostic_to_json(d)) }
     let answer = DrvCsAnswer::{
       include_tests: include_tests,
       include_types: include_types,
@@ -6186,15 +6207,16 @@ fn drv_run_check_server_cmd(
       rels: sorted_rels,
       srcs: check_sources,
       tc_diags: tc_diags,
+      unsafe_warnings: unsafe_warnings,
       embed_reqs: cr.tc.embed_reqs,
       types_json: types_json,
     }
     drv_cs_remember(snap, answer)
-    if !include_types && cr.diagnostics.length() == 0 {
+    if !include_types && cr.diagnostics.length() == 0 && !has_unsafe_warnings {
       // A clean full check: the base of later selective checks.
       drv_cs_remember_base(snap, drv_cs_new_base(include_tests, sorted_rels, check_paths, check_sources, cr))
     }
-    if !drv_write_server_line(drv_cs_response(id_raw, snap, cr.diagnostics, include_types, types_json)) {
+    if !drv_write_server_line(drv_cs_response(id_raw, snap, cr.diagnostics, include_types, types_json, unsafe_warnings=unsafe_warnings)) {
       exit_code = 1
       break
     }

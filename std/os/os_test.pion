@@ -30,7 +30,7 @@ extern "C" fn c_os_test_note(line : Ptr) -> Int = "pion_os_test_note"
 extern "C" fn c_os_test_is_glibc() -> Int = "pion_os_test_is_glibc"
 
 fn note(line : String) -> Unit {
-  let _ = c_os_test_note(line.as_cstr())
+  let _ = unsafe { c_os_test_note(line.as_cstr()) }
 }
 
 extern "C" fn c_os_test_utc_offset_fixed(
@@ -43,16 +43,16 @@ extern "C" fn c_os_test_utc_offset_fixed(
 
 /// Windows: utc_offset in a fixed zone `bias_minutes` (UTC = local + bias).
 fn fixed_offset(secs : Int64, bias_minutes : Int) -> Result[Int, ioerr::IoError] {
-  let off = ptr_alloc(4L)
+  let off = unsafe { ptr_alloc(4L) }
   let err_buf = ioerr::record_new()
-  let rc = c_os_test_utc_offset_fixed(secs, bias_minutes, off, err_buf, ioerr::RECORD_CAP)
+  let rc = unsafe { c_os_test_utc_offset_fixed(secs, bias_minutes, off, err_buf, ioerr::RECORD_CAP) }
   let r = if rc == 0 {
-    ioerr::record_free(err_buf)
-    Ok(ptr_read_i32(off, 0L))
+    unsafe { ioerr::record_free(err_buf) }
+    Ok(unsafe { ptr_read_i32(off, 0L) })
   } else {
-    Err(ioerr::record_take(err_buf))
+    Err(unsafe { ioerr::record_take(err_buf) })
   }
-  ptr_free(off)
+  unsafe { ptr_free(off) }
   r
 }
 
@@ -107,7 +107,7 @@ test "POSIX user and process group IDs" (w : World) {
 }
 
 test "pid, current_exe and cwd describe this process" {
-  assert(c_os_pid() > 0, "pid > 0")
+  assert(unsafe { c_os_pid() } > 0, "pid > 0")
   match current_exe_impl() {
     Ok(p) => assert(is_absolute(p) && !p.contains("\u{0}"), "current_exe absolute: " + p)
     Err(e) => assert(false, "current_exe failed: " + e.message)
@@ -134,13 +134,13 @@ test "chdir: InvalidInput, NotFound, NotADirectory, PermissionDenied, and a roun
     Ok(exe) => expect_kind(chdir_impl(exe), ioerr::ErrorKind::NotADirectory, "a regular file")
     Err(e) => panic("current_exe: " + e.message)
   }
-  if c_os_test_perms_apply() != 0 {
+  if (unsafe { c_os_test_perms_apply() }) != 0 {
     // A directory without search permission (mode 000), POSIX non-root only.
-    let locked = "/tmp/pion-os-locked-" + c_os_pid().to_string()
-    assert(c_os_test_mkdir(locked.as_cstr(), 0) == 0, "mkdir " + locked)
+    let locked = "/tmp/pion-os-locked-" + unsafe { c_os_pid() }.to_string()
+    assert(unsafe { c_os_test_mkdir(locked.as_cstr(), 0) } == 0, "mkdir " + locked)
     expect_kind(chdir_impl(locked), ioerr::ErrorKind::PermissionDenied, "mode 000 directory")
-    let _ = c_os_test_chmod(locked.as_cstr(), 448)
-    assert(c_os_test_rmdir(locked.as_cstr()) == 0, "rmdir " + locked)
+    let _ = unsafe { c_os_test_chmod(locked.as_cstr(), 448) }
+    assert(unsafe { c_os_test_rmdir(locked.as_cstr()) } == 0, "rmdir " + locked)
   } else {
     note("std/os test: no permission checks here (Windows or root), chdir PermissionDenied case SKIPPED")
   }
@@ -155,10 +155,10 @@ test "cwd of a deleted directory is NotFound (POSIX)" {
     return
   }
   let here = here_dir()
-  let gone = "/tmp/pion-os-gone-" + c_os_pid().to_string()
-  assert(c_os_test_mkdir(gone.as_cstr(), 448) == 0, "mkdir " + gone)
+  let gone = "/tmp/pion-os-gone-" + unsafe { c_os_pid() }.to_string()
+  assert(unsafe { c_os_test_mkdir(gone.as_cstr(), 448) } == 0, "mkdir " + gone)
   expect_ok(chdir_impl(gone), "chdir into it")
-  assert(c_os_test_rmdir(gone.as_cstr()) == 0, "rmdir the current directory")
+  assert(unsafe { c_os_test_rmdir(gone.as_cstr()) } == 0, "rmdir the current directory")
   let r = cwd_impl()
   expect_ok(chdir_impl(here), "chdir back")
   expect_kind(r, ioerr::ErrorKind::NotFound, "cwd after rmdir")
@@ -166,9 +166,9 @@ test "cwd of a deleted directory is NotFound (POSIX)" {
 
 /// `stdin_read_all_impl(max)` over a stdin that holds `data` then EOF.
 fn read_all_from(data : String, max : Int64) -> Result[Bytes, ioerr::IoError] {
-  assert(c_os_test_stdin_bytes(data.as_cstr(), data.length()) == 0, "stdin pipe")
+  assert(unsafe { c_os_test_stdin_bytes(data.as_cstr(), data.length()) } == 0, "stdin pipe")
   let r = stdin_read_all_impl(max)
-  assert(c_os_test_stdin_bytes(ptr_null(), -1) == 0, "stdin restored")
+  assert(unsafe { c_os_test_stdin_bytes(ptr_null(), -1) } == 0, "stdin restored")
   r
 }
 
@@ -190,7 +190,7 @@ test "stdin_read_all_bytes: up to the limit, then FileTooLarge" {
 }
 
 test "env_set / env_unset validate keys and values" {
-  let key = "PION_OS_TEST_" + c_os_pid().to_string()
+  let key = "PION_OS_TEST_" + unsafe { c_os_pid() }.to_string()
   expect_ok(env_set_impl(key, "中文 ✓ value"), "env_set unicode")
   expect_ok(env_set_impl(key, ""), "env_set empty value")
   expect_ok(env_unset_impl(key), "env_unset")
@@ -204,29 +204,29 @@ test "env_set / env_unset validate keys and values" {
 }
 
 test "isatty rejects out-of-range fds and exit_code_for_signal follows 128 + sig" {
-  assert(c_os_isatty(-1) == 0, "fd -1")
-  assert(c_os_isatty(3) == 0, "fd 3")
-  assert(c_os_isatty(1000) == 0, "fd 1000")
+  assert(unsafe { c_os_isatty(-1) } == 0, "fd -1")
+  assert(unsafe { c_os_isatty(3) } == 0, "fd 3")
+  assert(unsafe { c_os_isatty(1000) } == 0, "fd 1000")
   assert(exit_code_for_signal(SIGINT) == 130, "SIGINT -> 130")
   assert(exit_code_for_signal(SIGTERM) == 143, "SIGTERM -> 143")
   assert(exit_code_for_signal(SIGHUP) == 129, "SIGHUP -> 129")
 }
 
 test "termination handler records the first signal and wakes wait_terminated" {
-  assert(c_os_terminated_signal() == 0, "no signal before install")
+  assert(unsafe { c_os_terminated_signal() } == 0, "no signal before install")
   expect_ok(install_terminate_impl(), "install")
   expect_ok(install_terminate_impl(), "idempotent install")
-  assert(c_os_wait_terminated(0) == 0, "poll before any signal")
-  assert(c_os_wait_terminated(20) == 0, "timeout before any signal")
+  assert(unsafe { c_os_wait_terminated(0) } == 0, "poll before any signal")
+  assert(unsafe { c_os_wait_terminated(20) } == 0, "timeout before any signal")
   // POSIX: raise(SIGTERM). Windows: the registered handler routine run with
   // CTRL_BREAK_EVENT (real console events are covered by the e2e).
-  assert(c_os_test_signal_self(SIGTERM) == 0, "deliver SIGTERM to self")
-  let first = c_os_wait_terminated(-1)
+  assert(unsafe { c_os_test_signal_self(SIGTERM) } == 0, "deliver SIGTERM to self")
+  let first = unsafe { c_os_wait_terminated(-1) }
   let expect = if is_windows() { SIGINT } else { SIGTERM }
   assert(first == expect, "wait wakes with " + expect.to_string() + ", got " + first.to_string())
-  assert(c_os_test_signal_self(SIGHUP) == 0, "deliver SIGHUP to self")
-  assert(c_os_terminated_signal() == expect, "first signal wins")
-  assert(c_os_wait_terminated(-1) == expect, "wait returns at once afterwards")
+  assert(unsafe { c_os_test_signal_self(SIGHUP) } == 0, "deliver SIGHUP to self")
+  assert(unsafe { c_os_terminated_signal() } == expect, "first signal wins")
+  assert(unsafe { c_os_wait_terminated(-1) } == expect, "wait returns at once afterwards")
 }
 
 test "trim_memory is safe and idempotent after small, medium, and large bursts" {
@@ -894,47 +894,47 @@ test "signal numbers, notify validation, arrival order, merging and reset" {
     expect_kind(signal_notify_impl([SIGHUP]), un, "SIGHUP on Windows")
     expect_kind(signal_notify_impl([winch]), un, "SIGWINCH on Windows")
     expect_io_ok(signal_notify_impl([SIGINT]), "notify SIGINT")
-    assert(c_os_signal_wait(0) == 0, "nothing queued yet")
+    assert(unsafe { c_os_signal_wait(0) } == 0, "nothing queued yet")
     // The registered handler routine run as for Ctrl+Break, twice: merged.
-    assert(c_os_test_signal_self(SIGINT) == 0, "ctrl+break 1")
-    assert(c_os_test_signal_self(SIGINT) == 0, "ctrl+break 2")
-    assert(c_os_signal_wait(-1) == SIGINT, "SIGINT delivered")
-    assert(c_os_signal_wait(0) == 0, "repeat merged")
+    assert(unsafe { c_os_test_signal_self(SIGINT) } == 0, "ctrl+break 1")
+    assert(unsafe { c_os_test_signal_self(SIGINT) } == 0, "ctrl+break 2")
+    assert(unsafe { c_os_signal_wait(-1) } == SIGINT, "SIGINT delivered")
+    assert(unsafe { c_os_signal_wait(0) } == 0, "repeat merged")
     expect_io_ok(signal_reset_impl([SIGINT]), "reset SIGINT")
     return
   }
-  assert(c_os_signal_wait(0) == 0, "nothing before notify")
+  assert(unsafe { c_os_signal_wait(0) } == 0, "nothing before notify")
   expect_io_ok(signal_notify_impl([usr1, usr2]), "notify USR1 + USR2")
   expect_io_ok(signal_notify_impl([winch]), "notify WINCH (adds up)")
   expect_io_ok(signal_notify_impl([usr1]), "notify twice is fine")
-  assert(c_os_signal_wait(0) == 0, "poll before any signal")
-  assert(c_os_signal_wait(20) == 0, "timeout before any signal")
-  assert(c_os_test_signal_self(usr2) == 0, "raise USR2")
-  assert(c_os_test_signal_self(usr1) == 0, "raise USR1")
-  assert(c_os_test_signal_self(usr2) == 0, "raise USR2 again")
-  assert(c_os_test_signal_self(winch) == 0, "raise WINCH")
-  assert(c_os_signal_wait(-1) == usr2, "USR2 first")
-  assert(c_os_signal_wait(-1) == usr1, "then USR1")
-  assert(c_os_signal_wait(-1) == winch, "repeat USR2 merged, then WINCH")
-  assert(c_os_signal_wait(0) == 0, "queue drained")
-  assert(c_os_test_signal_self(usr1) == 0, "raise USR1 after drain")
-  assert(c_os_signal_wait(1000) == usr1, "a new arrival after a take is queued again")
+  assert(unsafe { c_os_signal_wait(0) } == 0, "poll before any signal")
+  assert(unsafe { c_os_signal_wait(20) } == 0, "timeout before any signal")
+  assert(unsafe { c_os_test_signal_self(usr2) } == 0, "raise USR2")
+  assert(unsafe { c_os_test_signal_self(usr1) } == 0, "raise USR1")
+  assert(unsafe { c_os_test_signal_self(usr2) } == 0, "raise USR2 again")
+  assert(unsafe { c_os_test_signal_self(winch) } == 0, "raise WINCH")
+  assert(unsafe { c_os_signal_wait(-1) } == usr2, "USR2 first")
+  assert(unsafe { c_os_signal_wait(-1) } == usr1, "then USR1")
+  assert(unsafe { c_os_signal_wait(-1) } == winch, "repeat USR2 merged, then WINCH")
+  assert(unsafe { c_os_signal_wait(0) } == 0, "queue drained")
+  assert(unsafe { c_os_test_signal_self(usr1) } == 0, "raise USR1 after drain")
+  assert(unsafe { c_os_signal_wait(1000) } == usr1, "a new arrival after a take is queued again")
   // Reset: a queued WINCH is dropped; afterwards WINCH has its default (ignore).
-  assert(c_os_test_signal_self(winch) == 0, "raise WINCH before reset")
+  assert(unsafe { c_os_test_signal_self(winch) } == 0, "raise WINCH before reset")
   expect_io_ok(signal_reset_impl([winch]), "reset WINCH")
   expect_io_ok(signal_reset_impl([winch]), "reset twice")
-  assert(c_os_test_signal_self(winch) == 0, "raise WINCH after reset")
-  assert(c_os_signal_wait(0) == 0, "reset signal is not delivered")
+  assert(unsafe { c_os_test_signal_self(winch) } == 0, "raise WINCH after reset")
+  assert(unsafe { c_os_signal_wait(0) } == 0, "reset signal is not delivered")
   // A queued arrival dropped by reset stays dropped after notify again, and a
   // later arrival is delivered exactly once.
-  assert(c_os_test_signal_self(usr1) == 0, "raise USR1 before reset")
+  assert(unsafe { c_os_test_signal_self(usr1) } == 0, "raise USR1 before reset")
   expect_io_ok(signal_reset_impl([usr1]), "reset USR1 with an arrival queued")
   expect_io_ok(signal_notify_impl([usr1]), "notify USR1 again")
-  let ghost = c_os_signal_wait(0)
+  let ghost = unsafe { c_os_signal_wait(0) }
   assert(ghost == 0, "dropped arrival must not come back, got " + ghost.to_string())
-  assert(c_os_test_signal_self(usr1) == 0, "raise USR1 after re-notify")
-  assert(c_os_signal_wait(1000) == usr1, "new arrival delivered")
-  let dup = c_os_signal_wait(0)
+  assert(unsafe { c_os_test_signal_self(usr1) } == 0, "raise USR1 after re-notify")
+  assert(unsafe { c_os_signal_wait(1000) } == usr1, "new arrival delivered")
+  let dup = unsafe { c_os_signal_wait(0) }
   assert(dup == 0, "new arrival delivered once, got " + dup.to_string())
 }
 
@@ -968,11 +968,11 @@ test "stream writes of nothing, stdin_read bounds and BufWriter buffering" {
 test "stdout_write into a pipe whose reader is gone returns Err, without SIGPIPE" {
   // fd 1 -> a pipe with its read end closed (EPIPE on POSIX, ERROR_NO_DATA on
   // Windows); a SIGPIPE would kill this test process.
-  assert(c_os_test_stdout_closed_pipe(1) == 0, "redirect stdout")
+  assert(unsafe { c_os_test_stdout_closed_pipe(1) } == 0, "redirect stdout")
   let small = stream_write_str_impl(1, "x")
   let big = stream_write_bytes_impl(1, Bytes::new(200000))
   let empty = stream_write_str_impl(1, "")
-  assert(c_os_test_stdout_closed_pipe(0) == 0, "restore stdout")
+  assert(unsafe { c_os_test_stdout_closed_pipe(0) } == 0, "restore stdout")
   match small {
     Ok(_) => assert(false, "small write must fail")
     Err(e) => {
@@ -993,9 +993,9 @@ test "stdout_write with bytes left in the C stdout buffer and a closed reader re
   }
   // fd 1 -> closed pipe, then bytes put into the C `stdout` buffer without a
   // flush: the fflush stdout_write does first must not raise SIGPIPE either.
-  assert(c_os_test_stdout_closed_pipe(2) == 0, "redirect + buffer")
+  assert(unsafe { c_os_test_stdout_closed_pipe(2) } == 0, "redirect + buffer")
   let r = stream_write_str_impl(1, "x")
-  assert(c_os_test_stdout_closed_pipe(0) == 0, "restore stdout")
+  assert(unsafe { c_os_test_stdout_closed_pipe(0) } == 0, "restore stdout")
   match r {
     Ok(_) => assert(false, "write must fail")
     Err(e) => assert(ioerr::is_broken_pipe(e) && e.code != 0, "kind: " + e.message)
@@ -1058,10 +1058,10 @@ test "parse_environ: first occurrence wins, empty names skipped, Windows names f
 /// The termination and signal_notify handles `std/proc`'s `child_wait_event`
 /// waits on (`pion_os_signal_handles`, not part of the Pion API).
 fn signal_handles() -> (Int64, Int64) {
-  let out = ptr_alloc(16L)
-  c_os_signal_handles(out)
-  let r = (ptr_read_i64(out, 0L), ptr_read_i64(out, 8L))
-  ptr_free(out)
+  let out = unsafe { ptr_alloc(16L) }
+  unsafe { c_os_signal_handles(out) }
+  let r = (unsafe { ptr_read_i64(out, 0L) }, unsafe { ptr_read_i64(out, 8L) })
+  unsafe { ptr_free(out) }
   r
 }
 
@@ -1086,15 +1086,15 @@ test "std/proc's wait handles are stable; signal_take drops a queued arrival" {
   let c = signal_handles()
   assert(c.0 == a.0 && c.1 == a.1, "stable across install / notify again")
   // Drain anything earlier tests left queued.
-  while c_os_signal_wait(0) > 0 {}
+  while (unsafe { c_os_signal_wait(0) }) > 0 {}
   // pion_os_signal_take (std/proc's child_wait_event): drops a queued
   // arrival, keeps the subscription.
-  assert(c_os_test_signal_self(sub) == 0, "raise for take")
-  c_os_signal_take(sub)
-  assert(c_os_signal_wait(0) == 0, "taken arrival is gone")
-  c_os_signal_take(sub)
-  assert(c_os_test_signal_self(sub) == 0, "raise after take")
-  assert(c_os_signal_wait(-1) == sub, "still subscribed: a new arrival is delivered")
+  assert(unsafe { c_os_test_signal_self(sub) } == 0, "raise for take")
+  unsafe { c_os_signal_take(sub) }
+  assert(unsafe { c_os_signal_wait(0) } == 0, "taken arrival is gone")
+  unsafe { c_os_signal_take(sub) }
+  assert(unsafe { c_os_test_signal_self(sub) } == 0, "raise after take")
+  assert(unsafe { c_os_signal_wait(-1) } == sub, "still subscribed: a new arrival is delivered")
   expect_ok(signal_reset_impl([sub]), "reset")
 }
 
@@ -1221,7 +1221,7 @@ test "tune_c_allocator: opt-in, glibc only, the environment wins and is never wr
   environ_value(env, "MALLOC_MMAP_THRESHOLD_") is Some(_) ||
   environ_value(env, "MALLOC_TRIM_THRESHOLD_") is Some(_) ||
   environ_value(env, "GLIBC_TUNABLES") is Some(_)
-  let glibc = c_os_test_is_glibc() != 0
+  let glibc = unsafe { c_os_test_is_glibc() } != 0
   let all = tune_str(tune_c_allocator_impl(2, 131072, 131072))
   if !glibc {
     assert(all == "---", "not glibc: nothing applied, got " + all)

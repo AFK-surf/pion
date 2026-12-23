@@ -119,6 +119,21 @@ This spec is the **single source of truth** shared by `runtime/`, `vendor/qbe/`,
    - Entry point: `pub fn main(world : World) -> Int` (or `fn main() -> Unit` in pure test mode). Calling IO builtins (`io_println`, `fs_read`, `fs_write`, `clock_now_ms`, `proc_exec`, `env_get`, `args_get`) without a `World` value in scope is a compile-time error (`E_CAPABILITY_MISSING`).
    - Network and time primitives (`tcp_listen`, `tcp_local_port`, `tcp_accept`, `tcp_connect`, `tcp_read`, `tcp_write`, `tcp_close`, `sleep_ms`) take the `World` value as their **explicit first argument**;
      a `World` merely in scope is not enough (`E_CAPABILITY_MISSING`).
+   - `unsafe fn` and `unsafe { ... }` introduce lexical unsafe contexts.
+     The modifier precedes `fn` or `extern "C" fn`, after any `pub`.
+     An unsafe block is an ordinary block expression with this context, and the opening brace must follow `unsafe` on the same line.
+     Parenthesize a block used directly in a condition or scrutinee before a body brace.
+     `unsafe` is otherwise an ordinary identifier.
+     Closures and parameter default expressions start in a safe context.
+     A trait declaration and its implementation must agree on method safety (`E_TRAIT_METHOD_SIGNATURE`).
+     `#verify` rejects `unsafe fn` and `unsafe { ... }` with `E_VERIFY_UNSUPPORTED`.
+     A block with no unsafe operation reports `L_UNUSED_UNSAFE`.
+   - Unsafe operations include calls to explicitly unsafe functions or C ABI functions, integer-to-`Ptr` casts, raw memory allocation and access, pointer arithmetic, conversions copying data through raw pointers, and extraction of raw addresses from managed data or C function declarations.
+     Pure pointer transport, address inspection and null tests, checked container accesses, and `Int::unsafe_to_char()` are safe.
+     Explicitly unsafe functions cannot be converted to ordinary function values (`E_UNSAFE_FN_VALUE`).
+     For compatibility, unmarked non-variadic extern declarations can still be used as function values in `"allow"`.
+     In `"warn"` this produces `W_UNSAFE_REQUIRED`, in `"deny"` it produces `E_UNSAFE_FN_VALUE`, and in a forbidding file it produces `E_UNSAFE_FORBIDDEN`.
+     A closure with an explicit unsafe block can encapsulate a foreign call whose preconditions the closure establishes.
    - Function/method attributes `#no_io` / `#[no_io]` and their alias `#render_thread` / `#[render_thread]` enforce a compile-time zero-`World` boundary (intended for GUI render threads and non-blocking callbacks): annotated functions, `impl` methods, and any nested closures inside them cannot accept a parameter, or reference a binding, whose type is or carries `World` (directly, or through a struct / enum field, tuple, `Option` / `Result` / container element or callback signature), or call `World` IO builtins / runtime primitives / `scope`, or library-mode filesystem IO primitives (`fs_mmap_ro`, `fs_write_atomic_bytes`) (`E_NO_IO_VIOLATION`, with no `world : World` insertion edit). Non-`World` `extern "C"` FFI, `Channel`, `Mutex`, `AtomicInt`, and pure computation remain allowed.
      `#no_io` on a bodied `extern "C" fn` applies the same rules to its body.
      The file-level inner attribute `#![no_io]` (alias `#![render_thread]`) marks every top-level `fn`, inherent method, `impl` method, bodied `extern "C" fn` and top-level `let` initializer of its file (and thereby their nested closures) `#no_io` (body-less `extern "C" fn` imports stay allowed);
@@ -3443,6 +3458,13 @@ A self-contained, offline quick reference for agents writing Pion, compiled into
     `pionc check --server` applies the root package's `[verify]` / `[no_io]` switches to its production `files` overlays the same way.
     It applies to `pionc check`, `build`, `run`, `test`, `bench`, `lint`, `query`, `doc` and every other command that loads the package graph, for the package's production sources only: `*_test.pion` files are appended unmodified (like with `[verify]`), so tests may still use `World`. A package whose sources need `World` (`pub fn main(world : World)`, worker threads) keeps those in a separate package without the switch.
     `pionc lint` measures and edits the on-disk text with both suffixes stripped.
+  - `[unsafe]` configures the checking of explicitly unsafe operations in the package.
+    `check` accepts `"allow"`, `"warn"`, and `"deny"`, with `"allow"` as the Phase 1 default.
+    Without an unsafe context, `"warn"` emits `W_UNSAFE_REQUIRED` and `"deny"` emits `E_UNSAFE_REQUIRED`.
+    `forbid = true` forbids unsafe declarations, blocks, operations, and foreign declarations in production files.
+    `forbid_tests = true` applies that policy to test files.
+    A file may independently opt into the same prohibition with `#![forbid_unsafe]` (`E_UNSAFE_FORBIDDEN`).
+    Package policy contributes to the source-content caches and does not shift source coordinates.
   - **Multi-Package Workspaces (`[workspace]` & `[workspace.dependencies]`)**:
     - A root `pion.toml` may declare `[workspace]` with `members = ["packages/*", "cmd/*"]` (exact paths or single-segment wildcards, multiline arrays and singular `member` supported;
       unknown keys rejected with line number), optional Cargo-style `default-members = [...]`, and `[workspace.dependencies]` (same `path` / `git`+`tag|rev|branch|subdir` / `registry` / `std` syntax;
