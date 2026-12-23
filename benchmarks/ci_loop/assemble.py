@@ -18,6 +18,9 @@ Python 3 standard library only.
 """
 import argparse
 import json
+import os
+import subprocess
+import sys
 
 RUST = ["semver", "url", "toml_rs", "markdown", "unicode_segment", "csv", "glob"]
 # Run time is published as a comparison only where both libraries do the same work. `semver` is the
@@ -111,6 +114,11 @@ def main():
     with open(a.out, "w") as f:
         json.dump(doc, f, indent=1)
         f.write("\n")
+    repo_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    subprocess.run(
+        [sys.executable, os.path.join(repo_root, "scripts", "bench-tables.py"), "--stamp-hashes", a.out, "--suite", "ci_loop"],
+        check=True,
+    )
 
 
 if __name__ == "__main__":

@@ -304,6 +304,7 @@ if [ "$SIZES_ONLY" -eq 1 ]; then
     printf '  ]\n'
     printf '}\n'
   } > "$SIZES_OUT"
+  python3 "$ROOT_DIR/scripts/bench-tables.py" --stamp-hashes "$SIZES_OUT" --suite v2_sizes
   echo "Sizes and peak RSS written to: $SIZES_OUT"
   exit 0
 fi
@@ -354,6 +355,7 @@ JSON_OUT="$OUT_DIR/v2-exec-results.json"
   printf '  ]\n'
   printf '}\n'
 } > "$JSON_OUT"
+python3 "$ROOT_DIR/scripts/bench-tables.py" --stamp-hashes "$JSON_OUT" --suite v2_exec
 
 # 5. Emit Markdown summary (out/v2-exec-summary.md)
 MD_OUT="$OUT_DIR/v2-exec-summary.md"

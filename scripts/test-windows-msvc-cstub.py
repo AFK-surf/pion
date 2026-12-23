@@ -125,9 +125,33 @@ pub fn main(w : World) -> Int {
 }
 """)
     # No cc_flags: --release must supply the default optimization level.
+    # Also exercise pion_rt_budget_counters from the single-object MSVC runtime
+    # build (`-DPION_RT_WITH_MATH -DPION_RT_WITH_BUDGET_STUB`) without PION_RT_LIB.
     write("msvc_plain/plain_c.c", """\
 #include <stdint.h>
-int32_t msvc_plain_c(void) { return 99; }
+extern int32_t pion_rt_budget_counters(int64_t *out, int32_t count);
+int32_t msvc_plain_c(void) {
+  int64_t buf[8];
+  for (int i = 0; i < 8; i++) buf[i] = 100 + i;
+  if (pion_rt_budget_counters(0, 8) != 0) return -1;
+  if (pion_rt_budget_counters(buf, 0) != 0) return -2;
+  if (pion_rt_budget_counters(buf, -1) != 0) return -3;
+  for (int i = 0; i < 8; i++) {
+    if (buf[i] != 100 + i) return -4;
+  }
+  if (pion_rt_budget_counters(buf, 3) != 0) return -5;
+  for (int i = 0; i < 3; i++) {
+    if (buf[i] != 0) return -6;
+  }
+  for (int i = 3; i < 8; i++) {
+    if (buf[i] != 100 + i) return -7;
+  }
+  if (pion_rt_budget_counters(buf, 8) != 0) return -8;
+  for (int i = 0; i < 8; i++) {
+    if (buf[i] != 0) return -9;
+  }
+  return 99;
+}
 """)
     write("msvc_plain/pion.toml", """\
 [package]
@@ -436,7 +460,7 @@ def check_builds(tmp, root, pionc, qbe, llvm, msvc):
     # Check the CAS while it holds only msvc_host/msvc_app's entries, then let
     # build 6 share it: its runtime object (key: clang, MSVC environment and
     # runtime sources, not --release) hits build 1's instead of compiling
-    # pion_rt.c + pion_math.c again, while msvc_plain itself still builds cold.
+    # pion_rt.c + pion_math.c + pion_budget_stub.c again, while msvc_plain itself still builds cold.
     check_cas(cas, traces)
     plain = tmp / "win_msvc_plain_rel.exe"
     run_pionc([pionc, "build", "--release", "-o", plain, ws / "msvc_plain"],

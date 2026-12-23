@@ -124,6 +124,7 @@ The languages take turns within every round. Every version in a row does the sam
 | `mandelbrot_4t` | 649.27 | N/A (1T) | 645.32 | **640.45** | 670.01 | 707.39 |
 | `hashmap_str` | 632.20 | 764.56 | **371.88** | 712.20 | 620.70 | 699.06 |
 | `hello_startup` (process start to exit) | **0.72** | **0.72** | 0.73 | 0.82 | 1.24 | 0.75 |
+> **Historical**: `classic.linux-x86_64.json` — recorded before workload_hashes tracking; rerun benchmark suite to bind source hashes.
 <!-- /bench-table -->
 
 How far Pion is from C depends on the machine, so the same kernels were also timed on an AMD Ryzen 7 7700 (Debian clang 19.1.7; a shared host, fastest of 15 rounds). Below 1.00× Pion is the faster one:
@@ -139,6 +140,8 @@ How far Pion is from C depends on the machine, so the same kernels were also tim
 | `mandelbrot_4t` | 649.27 | 707.39 | 1.09× | 298.57 | 288.99 | **0.97×** |
 | `hashmap_str` | 632.20 | 699.06 | 1.11× | 333.82 | 359.59 | 1.08× |
 | `hello_startup` | 0.72 | 0.75 | 1.04× | 0.37 | 0.41 | 1.11× |
+> **Historical**: `classic.linux-x86_64.json` — recorded before workload_hashes tracking; rerun benchmark suite to bind source hashes.
+> **Historical**: `classic.linux-x86_64.zen4.json` — recorded before workload_hashes tracking; rerun benchmark suite to bind source hashes.
 <!-- /bench-table -->
 
 On the Xeon Pion is 9–15% slower than C on `spectralnorm`, both `mandelbrot` rows and `hashmap_str`, 32% slower on `fannkuchredux`, 42% slower on `nbody`, and 3% faster on the allocation-heavy `binarytrees`.
@@ -163,6 +166,7 @@ A Pion process starts and exits in 0.75 ms, like C (0.72 ms).
 | `webp` | decode a lossless WebP | libwebp (C) | 378.61 | 179.24 | 2.11× |
 | `texmath` | TeX math to MathML | Rust `math-core` | 545.50 | 303.46 | 1.80× |
 | `wgsl` | compile WGSL to MSL and GLSL | Rust `naga` | 878.70 | 1,007.90 | **0.87×** (not the same work) |
+> **Historical**: `packages.linux-x86_64.json` — recorded before workload_hashes tracking; rerun benchmark suite to bind source hashes.
 <!-- /bench-table -->
 
 Same class as the native implementations, ahead on some rows and behind on others; against C with hand-written SIMD (libwebp) Pion's decoder takes 2.1× as long.
@@ -176,6 +180,7 @@ The two largest leads each carry a condition: `fts` is an in-memory index agains
 | **Pion** | 329,171 | 2.261 | **6.339** | **3.00** | **142.2 KB** | **206** |
 | Rust (`tokio` + `hyper`) | **347,738** | **1.975** | 10.062 | 16.63 | 1.12 MB | 10,047 |
 | Go (`net/http`) | 155,547 | 6.135 | 11.940 | 41.25 | 6.43 MB | 585 |
+> **Historical**: `http-service.linux-x86_64.json` — recorded before workload_hashes tracking; rerun benchmark suite to bind source hashes.
 <!-- /bench-table -->
 
 Pion serves 95% of the Rust server's throughput and 2.1× the Go server's, with the lowest P99, 5.5× less memory than Rust and 13.8× less than Go. Rust leads on throughput and median latency.
@@ -190,6 +195,7 @@ Pion serves 95% of the Rust server's throughput and 2.1× the Go server's, with 
 | `bytecode_vm` peak RSS | 2.64 MB | 2.88 MB | 2.77 MB | 2.89 MB | 10.12 MB | **2.61 MB** |
 | `mt_log_pipeline_1t` peak RSS | **18.70 MB** | 19.14 MB | 18.73 MB | 19.03 MB | 39.67 MB | 18.94 MB |
 | `mt_log_pipeline_4t` peak RSS | **18.91 MB** | N/A (1T) | 18.95 MB | 19.22 MB | 40.97 MB | 19.55 MB |
+> **Historical**: `v2-sizes.darwin-arm64.json` — recorded before workload_hashes tracking; rerun benchmark suite to bind source hashes.
 <!-- /bench-table -->
 
 Pion's three binaries total 5.2× less than Rust's and 32.0× less than Go's; C's are 2.2× smaller than Pion's.

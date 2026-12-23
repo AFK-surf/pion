@@ -415,6 +415,7 @@ JSON_OUT="$OUT_DIR/v2-compile-results.json"
   printf '  ]\n'
   printf '}\n'
 } > "$JSON_OUT"
+python3 "$ROOT_DIR/scripts/bench-tables.py" --stamp-hashes "$JSON_OUT" --suite v2_compile
 
 # ---------------------------------------------------------------------------
 # 5. Emit Markdown Summary (out/v2-compile-summary.md + stdout)

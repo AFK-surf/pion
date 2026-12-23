@@ -266,6 +266,7 @@ JSON_OUT="$OUT_DIR/http-service-results.json"
   printf '\n  ]\n'
   printf '}\n'
 } > "$JSON_OUT"
+python3 "$ROOT_DIR/scripts/bench-tables.py" --stamp-hashes "$JSON_OUT" --suite http_service
 
 echo ""
 echo "| Server | Requests/s (min–max) | P50 (ms) | P99 (ms) | Peak RSS (MB) | Server CPU per request (µs) | Stripped binary | Clean build (ms) |"

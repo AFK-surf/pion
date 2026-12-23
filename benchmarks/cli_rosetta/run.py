@@ -467,7 +467,13 @@ def main():
     finally:
         srv.shutdown()
         shutil.rmtree(work, ignore_errors=True)
-    json.dump(results, open(a.out, "w", encoding="utf-8"), indent=1)
+    with open(a.out, "w", encoding="utf-8") as f:
+        json.dump(results, f, indent=1)
+        f.write("\n")
+    subprocess.run(
+        [sys.executable, os.path.join(ROOT, "scripts", "bench-tables.py"), "--stamp-hashes", a.out, "--suite", "cli_rosetta"],
+        check=True,
+    )
     print("wrote", a.out)
 
 

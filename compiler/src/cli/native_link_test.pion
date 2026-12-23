@@ -2093,3 +2093,62 @@ test "drv_ar_has_all_symbols validates BSD and GNU symbol indexes strictly" (w :
 
   drv_rm_rf(w, d)
 }
+
+///|
+test "drv_ensure_msvc_rt_obj passes budget stub define and hashes pion_budget_stub.c" (w : World) {
+  let saved_src = env_get(w, "PION_SRC")
+  let saved_cache = env_get(w, "PION_CACHE_DIR")
+  let d = cas_batch_test_dir(w)
+  let rt_dir = d + "/runtime"
+  let cas_dir = d + "/cas"
+  let _ = fs_mkdir_p(w, rt_dir)
+  let _ = fs_mkdir_p(w, cas_dir)
+  let rt_c = rt_dir + "/pion_rt.c"
+  let rt_h = rt_dir + "/pion_rt.h"
+  let math_c = rt_dir + "/pion_math.c"
+  let stub_c = rt_dir + "/pion_budget_stub.c"
+  let _ = fs_write(
+    w,
+    rt_h,
+    "#ifndef PION_RT_H\n#define PION_RT_H\n#include <stdint.h>\n#include <stddef.h>\nint32_t pion_rt_budget_counters(int64_t *out, int32_t count);\n#endif\n",
+  )
+  let _ = fs_write(
+    w,
+    rt_c,
+    "#if !defined(PION_RT_WITH_MATH) || !defined(PION_RT_WITH_BUDGET_STUB)\n#error missing runtime defines\n#endif\n#include \"pion_math.c\"\n#include \"pion_budget_stub.c\"\n",
+  )
+  let _ = fs_write(w, math_c, "int pion_dummy_math(void) { return 1; }\n")
+  let (miss_stub, miss_hash) = drv_find_pion_budget_stub_c(w, rt_c)
+  if miss_stub != "" || miss_hash != "" {
+    drv_rm_rf(w, d)
+    panic("expected empty result when pion_budget_stub.c is missing")
+  }
+  let stub_v1 = "/* v1 */\n#include \"pion_rt.h\"\nint32_t pion_rt_budget_counters(int64_t *out, int32_t count) { (void)out; (void)count; return 0; }\n"
+  let _ = fs_write(w, stub_c, stub_v1)
+  let (found_stub, found_hash) = drv_find_pion_budget_stub_c(w, rt_c)
+  if found_stub != stub_c || found_hash != sha256_hex(stub_v1) {
+    drv_rm_rf(w, d)
+    panic("drv_find_pion_budget_stub_c mismatch: " + found_stub + " " + found_hash)
+  }
+
+  drv_setenv("PION_SRC", d)
+  drv_setenv("PION_CACHE_DIR", cas_dir)
+  let host_tgt = drv_host_native_target(w)
+  let cc_bin = drv_resolve_cc_driver(w, host_tgt, false)
+  let pin = drv_cas_pin_open(w, cas_dir)
+  let r1 = drv_ensure_msvc_rt_obj(w, "amd64_win", cc_bin, true, pin)
+  let _ = fs_write(w, stub_c, stub_v1 + "/* v2 */\n")
+  let r2 = drv_ensure_msvc_rt_obj(w, "amd64_win", cc_bin, true, pin)
+  drv_cas_pin_close(w, pin)
+  nl_test_restore_env("PION_SRC", saved_src)
+  nl_test_restore_env("PION_CACHE_DIR", saved_cache)
+  drv_rm_rf(w, d)
+
+  let (p1, p2) = match (r1, r2) {
+    (Ok(Some(a)), Ok(Some(b))) => (a, b)
+    _ => panic("drv_ensure_msvc_rt_obj failed to compile fixture with -DPION_RT_WITH_MATH -DPION_RT_WITH_BUDGET_STUB")
+  }
+  if p1 == p2 {
+    panic("drv_ensure_msvc_rt_obj cache key did not change when pion_budget_stub.c changed: " + p1)
+  }
+}

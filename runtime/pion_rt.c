@@ -9401,3 +9401,6 @@ PION_IO_FN void pion_sleep_ms(void *w_ptr, int32_t ms) {
 #if defined(PION_RT_WITH_MATH) && !defined(PION_RT_IO_ONLY)
 #include "pion_math.c"
 #endif
+#if defined(PION_RT_WITH_BUDGET_STUB) && !defined(PION_RT_IO_ONLY)
+#include "pion_budget_stub.c"
+#endif

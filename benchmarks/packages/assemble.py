@@ -12,6 +12,7 @@ Python 3 standard library only.
 """
 import json
 import os
+import subprocess
 import sys
 
 # id (the report's file name), package, workload, baseline implementation, what it is,
@@ -431,6 +432,11 @@ def main():
     with open(out_path, "w") as f:
         json.dump(doc, f, indent=2)
         f.write("\n")
+    repo_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    subprocess.run(
+        [sys.executable, os.path.join(repo_root, "scripts", "bench-tables.py"), "--stamp-hashes", out_path, "--suite", "packages"],
+        check=True,
+    )
     print(f"{len(comparisons)} comparisons, {len(skipped)} skipped" + (": " + ", ".join(skipped) if skipped else ""))
     return 0
 
