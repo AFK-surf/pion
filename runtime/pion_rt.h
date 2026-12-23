@@ -137,7 +137,7 @@ typedef struct PionMap {
 #else
 #define PION_HIDDEN
 #endif
-extern PION_HIDDEN uint32_t pion_mt_flag;
+extern PION_HIDDEN pion_atomic_u32 pion_mt_flag;
 void     pion_enter_mt(void);
 void     pion_once_call(uint32_t *guard, void (*init_fn)(void));
 uint64_t pion_tl_get(uint32_t *id_cell, uint64_t (*init_fn)(void), int32_t is_obj);

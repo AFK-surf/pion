@@ -1564,15 +1564,14 @@ export function createPionRuntime(options = {}) {
 
   // --- String ---
   function pion_str_from_cstr(cstrPtr, len) {
-    const n = Number(len);
     const src = pNum(cstrPtr);
+    const n = src === 0 ? 0 : Math.max(0, Number(len)); // as the pure-Wasm version
+    if (n > 0x7FFFFFEF) pionDie("container length exceeds maximum");
     const obj = pion_alloc_uninit(8 + n + 1, TAG_STRING, 0n);
     const dst = pNum(obj);
     syncViews();
     dv.setBigInt64(dst, BigInt(n), true);
-    if (n > 0 && src !== 0) {
-      u8.copyWithin(dst + 8, src, src + n);
-    }
+    if (n > 0) u8.copyWithin(dst + 8, src, src + n);
     u8[dst + 8 + n] = 0;
     return obj;
   }
@@ -2064,12 +2063,16 @@ export function createPionRuntime(options = {}) {
 
   function pion_bytes_copy_to_ptr(b, srcOff, dstPtr, len) {
     const pb = pNum(b);
-    const dst = pNum(dstPtr);
-    const n = Math.max(0, Number(len));
-    const off = Math.max(0, Number(srcOff));
+    const n = BigInt(len), off = BigInt(srcOff), dst = BigInt(dstPtr);
     syncViews();
-    const src = Number(dv.getBigInt64(pb + 16, true));
-    if (n > 0 && dst && src) u8.copyWithin(dst, src + off, src + off + n);
+    const blen = pb ? dv.getBigInt64(pb, true) : 0n;
+    if (off < 0n || n < 0n || off > blen || n > blen - off) pion_panic_oob(off + n, blen);
+    if (n === 0n) return;
+    if (dst === 0n) pionDie("null dst in bytes_copy_to_ptr");
+    // copyWithin would count a negative dst from the end and cut a long copy short.
+    if (dst < 0n || dst > BigInt(u8.length) - n) pion_panic_oob(dst + n, BigInt(u8.length));
+    const src = Number(dv.getBigInt64(pb + 16, true) + off);
+    u8.copyWithin(Number(dst), src, src + Number(n));
   }
 
   function pion_bytes_blit(srcData, srcLen, srcOff, dstObj, dstOff, len) {
@@ -2738,7 +2741,7 @@ export function createPionRuntime(options = {}) {
   function pion_map_get(m, key) {
     const p = pNum(m);
     const slot = mapFindSlot(p, key);
-    if (slot < 0) return 0n;
+    if (slot < 0) pionDie("map key not found");
     syncViews();
     const entries = Number(dv.getBigInt64(p + 24, true));
     return dv.getBigInt64(entries + slot * 32 + 16, true);
@@ -3031,6 +3034,7 @@ export function createPionRuntime(options = {}) {
     if (p) { syncViews(); dv.setInt32(p + 20, 1, true); }
   }
 
+  const MUTEX_NOT_HELD = "pion panic: mutex unlock called without holding lock";
   function pion_mutex_new(initVal, valIsObj) {
     const obj = pion_alloc(16, TAG_MUTEX, 0n);
     const p = pNum(obj);
@@ -3044,27 +3048,29 @@ export function createPionRuntime(options = {}) {
   function pion_mutex_lock(m) {
     const p = pNum(m);
     syncViews();
+    if (dv.getInt32(p + 12, true) !== 0) pionDie("mutex reentry");
     dv.setInt32(p + 12, 1, true);
     return dv.getBigInt64(p, true);
   }
-  function pion_mutex_set(m, newVal) {
+  function mutexSet(m, newVal, unlock) {
     const p = pNum(m);
     syncViews();
+    if (unlock && dv.getInt32(p + 12, true) === 0) throw new Error(MUTEX_NOT_HELD);
     const valIsObj = dv.getInt32(p + 8, true);
     const oldVal = dv.getBigInt64(p + 0, true);
     if (valIsObj && newVal !== 0n) pion_rc_inc(newVal);
     syncViews();
     dv.setBigInt64(p + 0, BigInt(newVal), true);
+    if (unlock) dv.setInt32(p + 12, 0, true);
+    // The old value's destructor runs last, outside the lock, as in pion_rt.c.
     if (valIsObj && oldVal !== 0n) pion_rc_dec(oldVal);
   }
-  function pion_mutex_set_and_unlock(m, newVal) {
-    pion_mutex_unlock(m);
-    pion_mutex_set(m, newVal);
-  }
+  const pion_mutex_set = (m, newVal) => mutexSet(m, newVal, false);
+  const pion_mutex_set_and_unlock = (m, newVal) => mutexSet(m, newVal, true);
   function pion_mutex_unlock(m) {
     const p = pNum(m);
     syncViews();
-    if (dv.getInt32(p + 12, true) === 0) throw new Error("pion panic: mutex unlock called without holding lock");
+    if (dv.getInt32(p + 12, true) === 0) throw new Error(MUTEX_NOT_HELD);
     dv.setInt32(p + 12, 0, true);
   }
 

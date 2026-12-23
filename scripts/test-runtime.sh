@@ -293,7 +293,7 @@ prep_start rt "$CC" -std=c11 -O2 -Wall -Wextra -Werror ${DARWIN_MIN_FLAG:+$DARWI
 if [ "$HOST_OS" = "Linux" ]; then
     case "$HOST_ARCH" in
         x86_64|amd64|aarch64|arm64)
-            prep_start tpc "$CC" -std=c11 -O2 -DPION_TP_CACHE=1 -Wall -Wextra -Werror -I"$RT_DIR" \
+            prep_start tpc "$CC" -std=c11 -O2 -DPION_TP_CACHE=1 -DPION_TEST_SCOPE_REAP_HOOK -Wall -Wextra -Werror -I"$RT_DIR" \
                 "$RT_DIR/pion_rt.c" "$RT_DIR/pion_math.c" "$RT_DIR/pion_budget_stub.c" "$OUT_DIR/pion_cli.o" "$RT_DIR/test_rt.c" -lm -lpthread -o "$OUT_DIR/test_rt_tpc_o2"
             ;;
     esac
@@ -354,6 +354,7 @@ fi
 # stealing tid 1, and a recursive initializer traps with its diagnostic.
 "$OUT_DIR/test_rt_o2" --tl-st-foreign
 "$OUT_DIR/test_rt_o2" --tl-st-enter
+"$OUT_DIR/test_rt_o2" --mt-switch
 "$OUT_DIR/test_rt_o2" --tl-owner-exit
 "$OUT_DIR/test_rt_o2" --tl-mt-first-exit
 "$OUT_DIR/test_rt_o2" --tl-seq-handoff
@@ -372,6 +373,7 @@ if [ "$HOST_OS" = "Linux" ]; then
             "$OUT_DIR/test_rt_tpc_o2" --tp-cache
             "$OUT_DIR/test_rt_tpc_o2" --tl-st-foreign
             "$OUT_DIR/test_rt_tpc_o2" --tl-st-enter
+            "$OUT_DIR/test_rt_tpc_o2" --mt-switch
             "$OUT_DIR/test_rt_tpc_o2" --tl-owner-exit
             "$OUT_DIR/test_rt_tpc_o2" --tl-mt-first-exit
             "$OUT_DIR/test_rt_tpc_o2" --tl-seq-handoff
@@ -443,6 +445,7 @@ echo "=== 3. Run ThreadSanitizer (-fsanitize=thread) ==="
 PION_NO_THP=1 "$OUT_DIR/test_rt_tsan"
 "$OUT_DIR/test_rt_tsan" --tl-st-foreign
 "$OUT_DIR/test_rt_tsan" --tl-st-enter
+"$OUT_DIR/test_rt_tsan" --mt-switch
 "$OUT_DIR/test_rt_tsan" --tl-owner-exit
 "$OUT_DIR/test_rt_tsan" --tl-mt-first-exit
 "$OUT_DIR/test_rt_tsan" --tl-seq-handoff
@@ -454,11 +457,12 @@ PION_NO_THP=1 "$OUT_DIR/test_rt_tsan" --slab-thp
 if [ "$HOST_OS" = "Linux" ]; then
     case "$HOST_ARCH" in
         x86_64|amd64|aarch64|arm64)
-            "$CC" -std=c11 -O1 -ffp-contract=off -g -fsanitize=thread -DPION_TP_CACHE=1 -Wall -Wextra -Werror -I"$RT_DIR" \
+            "$CC" -std=c11 -O1 -ffp-contract=off -g -fsanitize=thread -DPION_TP_CACHE=1 -DPION_TEST_SCOPE_REAP_HOOK -Wall -Wextra -Werror -I"$RT_DIR" \
                 "$RT_DIR/pion_rt.c" "$RT_DIR/pion_math.c" "$RT_DIR/pion_budget_stub.c" "$RT_DIR/pion_cli.c" "$RT_DIR/test_rt.c" -lm -lpthread -o "$OUT_DIR/test_rt_tpc_tsan"
             "$OUT_DIR/test_rt_tpc_tsan" --tp-cache
             "$OUT_DIR/test_rt_tpc_tsan" --tl-st-foreign
             "$OUT_DIR/test_rt_tpc_tsan" --tl-st-enter
+            "$OUT_DIR/test_rt_tpc_tsan" --mt-switch
             "$OUT_DIR/test_rt_tpc_tsan" --tl-owner-exit
             "$OUT_DIR/test_rt_tpc_tsan" --tl-mt-first-exit
             "$OUT_DIR/test_rt_tpc_tsan" --tl-seq-handoff
@@ -474,6 +478,7 @@ echo "=== 4. Run AddressSanitizer (-fsanitize=address) ==="
 PION_NO_THP=1 "$OUT_DIR/test_rt_asan"
 "$OUT_DIR/test_rt_asan" --tl-st-foreign
 "$OUT_DIR/test_rt_asan" --tl-st-enter
+"$OUT_DIR/test_rt_asan" --mt-switch
 "$OUT_DIR/test_rt_asan" --tl-owner-exit
 "$OUT_DIR/test_rt_asan" --tl-mt-first-exit
 "$OUT_DIR/test_rt_asan" --tl-seq-handoff
@@ -482,11 +487,12 @@ PION_NO_THP=0 "$OUT_DIR/test_rt_asan" --slab-thp
 if [ "$HOST_OS" = "Linux" ]; then
     case "$HOST_ARCH" in
         x86_64|amd64|aarch64|arm64)
-            "$CC" -std=c11 -O1 -ffp-contract=off -g -fsanitize=address -DPION_TP_CACHE=1 -Wall -Wextra -Werror -I"$RT_DIR" \
+            "$CC" -std=c11 -O1 -ffp-contract=off -g -fsanitize=address -DPION_TP_CACHE=1 -DPION_TEST_SCOPE_REAP_HOOK -Wall -Wextra -Werror -I"$RT_DIR" \
                 "$RT_DIR/pion_rt.c" "$RT_DIR/pion_math.c" "$RT_DIR/pion_budget_stub.c" "$RT_DIR/pion_cli.c" "$RT_DIR/test_rt.c" -lm -lpthread -o "$OUT_DIR/test_rt_tpc_asan"
             "$OUT_DIR/test_rt_tpc_asan" --tp-cache
             "$OUT_DIR/test_rt_tpc_asan" --tl-st-foreign
             "$OUT_DIR/test_rt_tpc_asan" --tl-st-enter
+            "$OUT_DIR/test_rt_tpc_asan" --mt-switch
             "$OUT_DIR/test_rt_tpc_asan" --tl-owner-exit
             "$OUT_DIR/test_rt_tpc_asan" --tl-mt-first-exit
             "$OUT_DIR/test_rt_tpc_asan" --tl-seq-handoff

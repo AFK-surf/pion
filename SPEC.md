@@ -981,6 +981,9 @@ bench "bench name" {
   - `Mutex::new(v)`, `m.with_lock(fn(v : T) -> R { ... })` / `m.lock()` + `m.set(v)` + `m.unlock()` / `m.unlock(v)`, `m.update(fn(v : T) -> T { ... })`
     - `m.set(v)` stores `v` (deep-frozen): if the calling thread already holds `m` (via `m.lock()` or `m.with_lock(...)`), it updates the guarded value in place without re-locking;
       otherwise it acquires `m`, swaps in `v`, releases `m`, and drops the previous value outside the lock (so standalone `m.set(v)` is memory-safe and data-race-free, equivalent to `m.update(fn(_) { v })`).
+      Inside `with_lock` / `update` the callback keeps its own reference to the value it was given until it returns, so a `set` there (direct, through an alias or in a called function) never frees that value under it.
+    - Locking a mutex the calling thread already holds (`lock` / `with_lock` / `update` on `m` inside `m.with_lock(...)`, for example) can never succeed and aborts at once with `mutex reentry`;
+      Wasm32 traps at the inner lock too (a `spawn` body runs there at the `spawn` call, so one that locks a mutex its spawner holds traps as well).
     - `m.unlock(v)` stores `v` (deep-frozen, checked exactly like `m.set(v)`) and releases the lock in one runtime call (`pion_mutex_set_and_unlock`);
       `m.unlock()` only releases it.
       Calling `m.unlock()` or `m.unlock(v)` when the calling thread does not hold `m` traps on both native and Wasm32.
@@ -1633,7 +1636,9 @@ All symbols use `pion_` prefix and C calling convention (`arm64_apple` / `amd64_
 - `void* pion_alloc(uint32_t payload_size, uint16_t type_tag, PionDropFn drop_fn);`
 - `void  pion_rc_inc(void *obj);` (no-op if NULL or `PION_FLAG_IMMORTAL`;
   non-atomic `local_rc` when `owner_tid == pion_cur_tid()`, non-atomic `shared_rc` on frozen objects while the runtime is in single-threaded mode `g_pion_mt == 0`, else atomic `shared_rc`;
-  an unfrozen object of another thread (`owner_tid != 0`, not the caller's tid, including a foreign thread whose tid is still lazily `0`) aborts with `rc on non-owning thread` and never touches `shared_rc`, whose `1 -> 0` drop would otherwise free an object its owner still holds)
+  an unfrozen object of another thread (`owner_tid != 0`, not the caller's tid, including a foreign thread whose tid is still lazily `0`) aborts with `rc on non-owning thread` and never touches `shared_rc`, whose `1 -> 0` drop would otherwise free an object its owner still holds.
+  A count that reaches `0x80000000` aborts with `rc overflow`: every `shared_rc` increment, the multi-threaded `local_rc` increment of `pion_rc_inc`, every slot of `pion_rc_inc_mask` and the sum `pion_rc_freeze` moves are checked.
+  The single-threaded `local_rc` increment of `pion_rc_inc` and the one the compiler inlines are not: such a count aborts only if a checked step later sees it at `0x80000000` or more, so an object that is never frozen may pass the limit unnoticed)
 - `void  pion_rc_dec(void *obj);` (no-op if NULL or `PION_FLAG_IMMORTAL`;
   non-atomic `local_rc` / single-threaded frozen `shared_rc`, atomic in multi-threaded mode;
   frees + calls `drop_fn` when total RC hits 0;
@@ -1684,13 +1689,13 @@ All symbols use `pion_` prefix and C calling convention (`arm64_apple` / `amd64_
   a non-immortal object calls `pion_rc_inc` / `pion_rc_dec`, which own the frozen `shared_rc` update (plain single-threaded, atomic multi-threaded), so no site loads `pion_mt_flag`.
   A decrement that would reach zero stores nothing and calls `pion_rc_dec` on the untouched header, which owns the drop and its multi-threaded `shared_rc == 0` guard.
   `--profile=rc` (`NO_INLINE_RC`) and Wasm32 never expand.)
-- `void  pion_enter_mt(void);` (atomically publishes multi-threaded mode `g_pion_mt = 1` / `pion_mt_flag = 1` and deep-freezes all single-threaded roots deferred by `pion_rc_immortalize` before marking each root `PION_FLAG_IMMORTAL`, so every immortalized module-level global and its reachable subgraph has `owner_tid == 0` before any second thread starts while children populated during single-threaded execution are only frozen and remain reclaimable if later removed.
+- `void  pion_enter_mt(void);` (atomically publishes multi-threaded mode `g_pion_mt = 1` (switching, already read as multi-threaded) / `pion_mt_flag = 1`, deep-freezes all single-threaded roots deferred by `pion_rc_immortalize` before marking each root `PION_FLAG_IMMORTAL`, then sets `g_pion_mt = 2` (done), so every immortalized module-level global and its reachable subgraph has `owner_tid == 0` before any second thread starts while children populated during single-threaded execution are only frozen and remain reclaimable if later removed.
   External host threading contract: (1) sequential cross-thread handoffs — e.g. main-thread initialization followed by a single render/worker thread — may continue in single-threaded mode (`tid = 1`, including opaque unfrozen handles and subsequent `scope`/`spawn` launched after handoff) when no Pion frame is live and no `#thread_local` owner remains.
   If a thread has claimed tid `1` through `#thread_local`, the host must join that thread or equivalently synchronize with its full exit before resuming single-threaded work on another thread (§3.2).
   The next thread can then allocate before its first `#thread_local` read and keep tid `1` across that read and a later `pion_enter_mt()`.
   Without that synchronization, the host must complete the first `pion_enter_mt()` before handoff and before the `#thread_local` owner returns from its thread entry function or calls a thread-exit API.
   This requirement also applies to a detached `#thread_local` owner if the host has no equivalent way to synchronize with its full exit.
-  (2) before multiple external non-`scope`/`spawn` host threads **concurrently** enter Pion code or concurrently manipulate Pion objects, the host **must** call `pion_enter_mt()` once during the single-threaded phase (concurrent calls return immediately without waiting for another thread's in-progress `pion_enter_mt()`);
+  (2) before multiple external non-`scope`/`spawn` host threads **concurrently** enter Pion code or concurrently manipulate Pion objects, the host **must** call `pion_enter_mt()` once during the single-threaded phase (a call that finds another thread's `pion_enter_mt()` in progress, `g_pion_mt == 1`, yields until it is done, so every return means that all deferred roots are immortal);
   (3) once in multi-threaded mode, any handle shared across threads must be frozen via `pion_rc_freeze` before handoff;
   (4) the first single-threaded-to-multi-threaded `pion_enter_mt()` call binds tid `1` to the calling thread, unless another thread already owns it through a single-threaded `#thread_local` initialization (the caller then borrows tid `1` only to freeze the deferred roots and takes a fresh tid): if any thread currently has a live single-threaded Pion frame, that thread itself must perform the first `pion_enter_mt()` call (native release inline RC keeps `%_rc_tid = 1` cached in live single-threaded frames and unfrozen single-threaded objects held by or passed into such frames have `owner_tid == 1`, so no other thread may take tid `1` while a single-threaded Pion frame is live);
   when no Pion frame is live (for example during cold startup before the first FFI call), any host thread may make that call subject to the exit synchronization in (1).
@@ -1717,6 +1722,7 @@ All symbols use `pion_` prefix and C calling convention (`arm64_apple` / `amd64_
   POSIX: a `pthread_key_t` created once on first registration (`pthread_once`;
   a failed `pthread_key_create` / `pthread_setspecific` aborts);
   Windows: a PE TLS callback in `.CRT$XLB` on `DLL_THREAD_DETACH`, which runs only on the exiting OS thread (never for fibers).)
+- Biased-RC tids come from a 64-bit counter (`g_next_tid`) and are never reused: the thread that would get a tid above `0x7FFFFFFF` aborts with `tid exhausted` (`pion_once_call` also stores `tid + 2` in 32 bits).
 - `void  pion_once_call(uint32_t *guard, void (*init_fn)(void));` (thread-safe, same-thread-reentrant one-time initializer used by native module/unit constant init guards;
   state `0` = uninitialized, `1` = done, `tid + 2` = initializing on that thread;
   module constant initializers must not spawn another thread that re-enters an exported entry point of the same package while initialization is in progress.)
@@ -1726,6 +1732,8 @@ All symbols use `pion_` prefix and C calling convention (`arm64_apple` / `amd64_
   Wasm32 still immortalizes runtime-initialized private `Array[T]` / `FixedArray[T]` / `Bytes` lookup candidates with `Send` elements regardless of their uses.
   The call marks a module-level heap constant `PION_FLAG_FROZEN | PION_FLAG_IMMORTAL` and ensures its reachable subgraph is race-free for cross-thread reads.
   On native targets, while the runtime is still single-threaded (`g_pion_mt == 0`) and `obj->owner_tid != 0`, immortalization is deferred: `obj` keeps `owner_tid = 1` with `local_rc = 0x40000000` and `PION_FLAG_DEFERRED_IMM` (preserving the `PION_FLAG_IMMORTAL => owner_tid == 0` invariant and avoiding `pion_adopt` / `pion_rc_freeze` contagion into single-threaded mutable globals), and `pion_enter_mt()` deep-freezes each deferred root's reachable subgraph via `pion_rc_freeze` — leaving children frozen and reclaimable rather than `PION_FLAG_IMMORTAL` — before setting `PION_FLAG_IMMORTAL` on the root itself.
+  The flags are set with one atomic `fetch_or`, since threads that share an already frozen `obj` may immortalize it at once while others read its flags;
+  the first of them does the rest.
   Once `g_pion_mt != 0` (or when `obj->owner_tid == 0`, and always on Wasm32 where `pion_rc_immortalize` runs eagerly), it immediately marks `obj` and its reachable `Array`/`Map` children `PION_FLAG_FROZEN | PION_FLAG_IMMORTAL` and freezes `DROP_MASK`/`DROP_OPS`/`CLO_FREEZE` children.)
 - `uint64_t pion_rc_mg_load(const uint64_t *slot);` (private runtime read guard for native class-2 mutable `!Send` top-level global slots `{ value, st_owned }`;
   when `slot[1] != 0`, `g_pion_mt != 0`, and the calling thread's biased-RC tid is not `1`, aborts with `wrong thread for global` before reading `slot[0]` or any object header and without modifying RC;
@@ -1757,7 +1765,9 @@ A runtime built as one object (`pionc`'s MSVC runtime object) compiles them into
 - `double  pion_math_pow(double x, double y);` (compiler builtin `math_pow`)
 
 **String (`PionString`: `{ int64_t len; char data[]; }` UTF-8, NUL-terminated):**
-- `void*   pion_str_from_cstr(const char *s, int64_t len);` (with `len >= 0`, copies exactly `len` bytes, embedded NUL bytes included, into a fresh NUL-terminated string)
+- `void*   pion_str_from_cstr(const char *s, int64_t len);` (with `len >= 0`, copies exactly `len` bytes, embedded NUL bytes included, into a fresh NUL-terminated string;
+  with `len < 0`, native code copies up to the first NUL and Wasm32 returns `""`;
+  a null `s` gives `""` whatever `len` is)
 - `int64_t pion_str_len(void *s);`
 - `int32_t pion_str_byte_at(void *s, int64_t idx);`
 - `void*   pion_str_concat(void *a, void *b);`
@@ -1801,7 +1811,8 @@ A runtime built as one object (`pionc`'s MSVC runtime object) compiles them into
 - `void*   pion_bytes_slice(void *b, int64_t start, int64_t end);` (`b.slice(start, end) -> Bytes`)
 - `void*   pion_bytes_concat(void *a, void *b);` (`b.concat(other) -> Bytes`)
 - `void*   pion_bytes_from_ptr(void *p, int64_t len);` (`bytes_from_ptr(p : Ptr, len : Int) -> Bytes`, allocates `len` bytes and copies from `p`; `len <= 0` returns empty `Bytes`)
-- `void    pion_bytes_copy_to_ptr(void *b, int64_t src_off, void *dst, int64_t len);` (`bytes_copy_to_ptr(b : Bytes, src_off : Int, dst : Ptr, len : Int) -> Unit`, bounds-checked `memcpy` from `b[src_off .. src_off + len)` to `dst`)
+- `void    pion_bytes_copy_to_ptr(void *b, int64_t src_off, void *dst, int64_t len);` (`bytes_copy_to_ptr(b : Bytes, src_off : Int, dst : Ptr, len : Int) -> Unit`, bounds-checked `memcpy` from `b[src_off .. src_off + len)` to `dst`, on native code and in every Wasm32 runtime alike: a range outside `b`, a negative `src_off` or `len`, or a null `dst` with `len > 0` panics;
+  on Wasm32 so does a `dst` that is not a 32-bit address, or a copy that runs past linear memory)
 - `void    pion_bytes_blit(const uint8_t *src_data, int64_t src_len, int64_t src_off, void *dst, int64_t dst_off, int64_t len);` (`Bytes::blit_to`, `BytesView::blit_to`, `Bytes::copy_from_string`, `Bytes::copy_from_fixed_array`, overflow-safe bounds-checked `memmove` with read-only `mmap` write check)
 
 **Portable SIMD Vector & Quantized INT8 Matvec Primitives (P75-B; bounds-checked via `pion_panic_oob`, ARM64 NEON/SDOT + x86_64 AVX2/SSE2 + Wasm32 parity; lowered to 3 C/Wasm ABI entrypoints `pion_simd_i8_dot`, `pion_simd_i8_mv`, `pion_simd_f32` in optional standalone `libpionrt_simd.a` — `+0 B` in `libpionrt.a` and `+0 B` in non-SIMD binaries, auto-linked on demand when resolved, with on-demand file-local scalar QBE SSA fallback for `--emit-obj`/`--emit-staticlib`/`--emit-ssa`/`--emit-asm` or `PION_RT_SIMD_LIB=0|none`; all runtime C builds compile with `-ffp-contract=off` and zero scalar/vector FMA contraction; `pion_simd_f32` guarantees unfused bit-exact IEEE-754 parity on non-overlapping inputs across GCC/Clang ARM64 NEON, x86_64 AVX2, x86_64 SSE2, and non-profiled Wasm32 `+simd128` — `op=0` uses 4×4-lane `(a0+a2)+(a1+a3)` with optional 8-lane (`a0,a1`) and 4-lane (`a0`) remainder blocks, `(lane0+lane1)+(lane2+lane3)` horizontal sum, and sequential `((H+t0)+t1)+t2` tail; `op=5,6` use 2×4-lane `a0+a1` with optional 4-lane (`a0`) remainder block and the same horizontal sum and sequential tail; `pion_simd_i8_mv` accumulates full 32-bit integer row dot products including tail columns before single float conversion and scaling `(float)dot_i8 * (scales[r] * x_scale)` across all SIMD/Wasm32 backends when `out` and `scales` do not partially overlap (results when `out` and `scales` partially overlap are implementation-defined) — whereas scalar/JS fallbacks (such as non-SIMD targets, `PION_RT_SIMD_LIB=0`, and profiled Wasm32 host imports) have implementation-defined float reduction order):**
@@ -2001,7 +2012,7 @@ A runtime built as one object (`pionc`'s MSVC runtime object) compiles them into
 - `int64_t pion_map_len(void *m);`
 - `void    pion_map_set(void *m, void *key_str, int64_t val);` (freezes the key and object value first when the map itself is frozen)
 - `int32_t pion_map_has(void *m, void *key_str);`
-- `int64_t pion_map_get(void *m, void *key_str);` (panics if missing; compiler pairs with `has` or returns Option)
+- `int64_t pion_map_get(void *m, void *key_str);` (panics if missing, on native code and in every Wasm32 runtime alike; compiler pairs with `has` or returns Option)
 - `void    pion_map_remove(void *m, void *key_str);`
 - `void*   pion_map_copy(void *m);`
 - Native `int64_t *pion_map_scalar_entry(map, data, len, whole)` probes a String-keyed scalar map (`Map[String, Int|Int64|UInt|UInt64|Double|Float|Bool|Byte|Char]`) without inserting.
@@ -2035,9 +2046,10 @@ A runtime built as one object (`pionc`'s MSVC runtime object) compiles them into
   `pion_wasm_rt*.mjs` export it for `--profile=alloc`/`rc`.)
 - `void    pion_chan_close(void *ch);`
 - `void*   pion_mutex_new(int64_t init_val, int32_t val_is_obj);`
-- `int64_t pion_mutex_lock(void *m);`
+- `int64_t pion_mutex_lock(void *m);` (aborts with `mutex reentry` when the calling thread already holds `m`; Wasm32 traps when `m` is locked)
 - `void    pion_mutex_set(void *m, int64_t new_val);`
-- `void    pion_mutex_set_and_unlock(void *m, int64_t new_val);`
+- `void    pion_mutex_set_and_unlock(void *m, int64_t new_val);` (stores `new_val`, releases the lock, then drops the old value, so its destructor runs outside the lock;
+  aborts when the calling thread does not hold `m`)
 - `void    pion_mutex_unlock(void *m);`
 - `void*   pion_atomic_new(int64_t init_val);`
 - `int64_t pion_atomic_load(void *a);`
