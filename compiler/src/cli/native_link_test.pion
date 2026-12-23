@@ -334,17 +334,17 @@ test "static object validator accepts MSVC dual-index archives and rejects unsaf
 
 ///|
 test "Windows -Wl flag whitelist and content-only object link key" (w : World) {
-  if !drv_flag_is_safe_for_bin_cache("-Wl,/SUBSYSTEM:WINDOWS", true) {
+  if !drv_flag_is_safe_for_bin_cache("-Wl,/SUBSYSTEM:WINDOWS", true, false) {
     panic("Windows -Wl,/SUBSYSTEM:WINDOWS rejected")
   }
-  if !drv_flag_is_safe_for_bin_cache("-Wl,/SUBSYSTEM:CONSOLE,/OPT:REF", true) {
+  if !drv_flag_is_safe_for_bin_cache("-Wl,/SUBSYSTEM:CONSOLE,/OPT:REF", true, false) {
     panic("Windows combined pure -Wl flags rejected")
   }
-  if drv_flag_is_safe_for_bin_cache("-Wl,/SUBSYSTEM:WINDOWS", false) {
+  if drv_flag_is_safe_for_bin_cache("-Wl,/SUBSYSTEM:WINDOWS", false, false) {
     panic("non-Windows unexpectedly accepted -Wl,/SUBSYSTEM:WINDOWS")
   }
   for bad in ["-Wl,/LIBPATH:C:\\x", "-Wl,/DEFAULTLIB:foo.lib", "-Wl,@args.rsp", "-Wl,/SUBSYSTEM:WINDOWS,/LIBPATH:x"] {
-    if drv_flag_is_safe_for_bin_cache(bad, true) {
+    if drv_flag_is_safe_for_bin_cache(bad, true, false) {
       panic("Windows unsafe -Wl flag accepted: " + bad)
     }
   }
@@ -443,10 +443,10 @@ fn nl_test_restore_env(k : String, old : Option[String]) -> Unit {
 
 ///|
 test "Windows MSVC /OPT:REF /OPT:SAFEICF defaults, guardrails, tail order, and CAS key" (w : World) {
-  if !drv_flag_is_safe_for_bin_cache("-Wl,/OPT:SAFEICF", true) {
+  if !drv_flag_is_safe_for_bin_cache("-Wl,/OPT:SAFEICF", true, false) {
     panic("Windows -Wl,/OPT:SAFEICF rejected from bin_cache")
   }
-  if drv_flag_is_safe_for_bin_cache("-Wl,/OPT:SAFEICF", false) {
+  if drv_flag_is_safe_for_bin_cache("-Wl,/OPT:SAFEICF", false, false) {
     panic("non-Windows unexpectedly accepted -Wl,/OPT:SAFEICF")
   }
 
@@ -1671,4 +1671,112 @@ test "nativebin CAS skips publishing on indeterminate apple ld probe" (w : World
   if res_c3 != Ok(cached_c) || c3_n != 2 {
     panic("case C call 3 expected CAS HIT, links=" + c3_n.to_string())
   }
+}
+
+///|
+test "Apple ld reproducible -Wl flags in nativebin CAS whitelist and reach completeness" (w : World) {
+  let apple_ok_flags = [
+    "-Wl,-objc_stubs_small",
+    "-Wl,-objc_stubs_fast",
+    "-Wl,-reproducible",
+    "-Wl,-reproducible,-objc_stubs_small,-dead_strip",
+  ]
+  for ok_flag in apple_ok_flags {
+    if !drv_flag_is_safe_for_bin_cache(ok_flag, false, true) {
+      panic("Apple pure -Wl flag rejected from bin_cache: " + ok_flag)
+    }
+    if drv_flag_is_safe_for_bin_cache(ok_flag, false, false) {
+      panic("Linux unexpectedly accepted Apple -Wl flag: " + ok_flag)
+    }
+    if drv_flag_is_safe_for_bin_cache(ok_flag, true, false) {
+      panic("Windows unexpectedly accepted Apple -Wl flag: " + ok_flag)
+    }
+  }
+  for bad_flag in [
+    "-Wl,-oso_prefix",
+    "-Wl,-objc_stubs_small,-oso_prefix,/tmp",
+    "-Wl,-oso_prefix,/tmp",
+    "-Wl,-objc_stubs_small,/tmp/foo",
+    "-Wl,-reproducible,/tmp/x",
+    "-Xlinker",
+  ] {
+    if drv_flag_is_safe_for_bin_cache(bad_flag, false, true) {
+      panic("unsafe linker flag accepted into Apple bin_cache: " + bad_flag)
+    }
+  }
+
+  let saved_lib_path = env_get(w, "LIBRARY_PATH")
+  let saved_run_path = env_get(w, "LD_RUN_PATH")
+  drv_unsetenv("LIBRARY_PATH")
+  drv_unsetenv("LD_RUN_PATH")
+
+  for apple_flag in [
+    "-Wl,-objc_stubs_small",
+    "-Wl,-objc_stubs_fast",
+    "-Wl,-reproducible",
+  ] {
+    let opts = drv_link_opts_empty()
+    opts.flags.push(apple_flag)
+    let reason = drv_bin_cache_bypass_reason(w, "arm64_apple", opts)
+    if reason != "" {
+      nl_test_restore_env("LIBRARY_PATH", saved_lib_path)
+      nl_test_restore_env("LD_RUN_PATH", saved_run_path)
+      panic(
+        "arm64_apple bin_cache unexpectedly bypassed for " +
+        apple_flag +
+        ": " +
+        reason,
+      )
+    }
+    if drv_reach_link_inputs_incomplete(w, "arm64_apple", opts) {
+      nl_test_restore_env("LIBRARY_PATH", saved_lib_path)
+      nl_test_restore_env("LD_RUN_PATH", saved_run_path)
+      panic(
+        "arm64_apple reach link inputs unexpectedly incomplete for " +
+        apple_flag,
+      )
+    }
+    let lin_reason = drv_bin_cache_bypass_reason(w, "amd64_sysv", opts)
+    if lin_reason != "flag" {
+      nl_test_restore_env("LIBRARY_PATH", saved_lib_path)
+      nl_test_restore_env("LD_RUN_PATH", saved_run_path)
+      panic(
+        "expected flag bypass on amd64_sysv for " +
+        apple_flag +
+        ", got: " +
+        lin_reason,
+      )
+    }
+    if !drv_reach_link_inputs_incomplete(w, "amd64_sysv", opts) {
+      nl_test_restore_env("LIBRARY_PATH", saved_lib_path)
+      nl_test_restore_env("LD_RUN_PATH", saved_run_path)
+      panic(
+        "expected incomplete reach link inputs on amd64_sysv for " +
+        apple_flag,
+      )
+    }
+  }
+
+  for bad_apple_flag in [
+    "-Wl,-oso_prefix,/tmp",
+    "-Wl,-objc_stubs_small,-oso_prefix,/tmp",
+  ] {
+    let bad_opts = drv_link_opts_empty()
+    bad_opts.flags.push(bad_apple_flag)
+    let bad_reason = drv_bin_cache_bypass_reason(w, "arm64_apple", bad_opts)
+    let bad_incomplete = drv_reach_link_inputs_incomplete(w, "arm64_apple", bad_opts)
+    if bad_reason != "flag" {
+      nl_test_restore_env("LIBRARY_PATH", saved_lib_path)
+      nl_test_restore_env("LD_RUN_PATH", saved_run_path)
+      panic("expected flag bypass for " + bad_apple_flag + ", got: " + bad_reason)
+    }
+    if !bad_incomplete {
+      nl_test_restore_env("LIBRARY_PATH", saved_lib_path)
+      nl_test_restore_env("LD_RUN_PATH", saved_run_path)
+      panic("expected incomplete reach link inputs for " + bad_apple_flag)
+    }
+  }
+
+  nl_test_restore_env("LIBRARY_PATH", saved_lib_path)
+  nl_test_restore_env("LD_RUN_PATH", saved_run_path)
 }
