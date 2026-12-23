@@ -259,9 +259,11 @@ PY
 python3 - "$PIONC" "$TMP_DIR" <<'PY'
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
+import time
 
 pionc = sys.argv[1]
 tmp = sys.argv[2]
@@ -339,6 +341,22 @@ def norm(raw, d):
     return '{"ok":%s,"diagnostics":%s}' % (json.dumps(doc["ok"]), diags)
 
 
+def parse_traces(stderr_text):
+    out = []
+    for line in stderr_text.splitlines():
+        if not line.startswith("[check-server] "):
+            continue
+        m = re.match(r"^\[check-server\] (\S+)(?: \(([^)]*)\))?(.*)$", line)
+        assert m, f"unparseable trace line: {line}"
+        rec = {"path": m.group(1), "reason": m.group(2) or "", "raw": line}
+        for k, v in re.findall(r"(\w+)=(\d+)", m.group(3)):
+            rec[k] = int(v)
+        for req_key in ("parse_calls", "checked_files", "body_checked"):
+            assert req_key in rec, f"missing {req_key} in trace line: {line}"
+        out.append(rec)
+    return out
+
+
 n_cold = [0]
 
 
@@ -362,14 +380,17 @@ env["PION_CHECK_SERVER_TRACE"] = "1"
 srv = subprocess.Popen([pionc, "check", "--server", srv_dir], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                        stderr=subprocess.PIPE, text=True, env=env)
 expect = []
+expect_meta = []
 
 
-def ask(req, path, cold_files=None, cold_extra=None):
+def ask(req, path, cold_files=None, cold_extra=None, parse_calls=None, reason=None, checked_files=None):
     srv.stdin.write(json.dumps(req) + "\n")
     srv.stdin.flush()
     raw = srv.stdout.readline()
     assert raw, "server exited: " + srv.stderr.read()
     expect.append(path)
+    if path != "reload":
+        expect_meta.append((path, parse_calls, reason, checked_files))
     if cold_files is not None:
         warm = norm(raw, srv_dir)
         want = cold(cold_files, cold_extra)
@@ -389,20 +410,25 @@ def edit(**kw):
 
 
 base = render(INIT)
-assert ask({}, "full", base)["ok"] is True
-ask({}, "unchanged", base)
-# A body edit: only that file is checked.
+assert ask({}, "full", base, parse_calls=0, checked_files=5)["ok"] is True
+ask({}, "unchanged", base, parse_calls=0, checked_files=0)
+# First new body edit: only that file is parsed (once) and checked.
 st = edit(bump="x + 2")
-assert ask(overlay(st), "selective", render(st))["ok"] is True
-ask(overlay(st), "unchanged", render(st))
+assert ask(overlay(st), "selective", render(st), parse_calls=1, checked_files=1)["ok"] is True
+ask(overlay(st), "unchanged", render(st), parse_calls=0, checked_files=0)
 # Back to the clean base: answered from it.
-ask(overlay(INIT), "unchanged", base)
+ask(overlay(INIT), "unchanged", base, parse_calls=0, checked_files=0)
 # A body edit with a type error: reported by the full check, exactly.
 st = edit(bump='x + "s"')
-assert ask(overlay(st), "full", render(st))["ok"] is False
-# Fixed again: selective against the same clean base.
+assert ask(overlay(st), "full", render(st), reason="diagnostics")["ok"] is False
+# Fixed again: selective against the same clean base, parsed once.
 st = edit(bump="x + 3")
-assert ask(overlay(st), "selective", render(st))["ok"] is True
+assert ask(overlay(st), "selective", render(st), parse_calls=1, checked_files=1)["ok"] is True
+# Signature change: falls back to full (`interface`), cold/warm identical.
+st_sig = dict(INIT)
+sig_files = render(st_sig)
+sig_files["src/a.pion"] = sig_files["src/a.pion"].replace("pub fn bump(x : Int) -> Int", "pub fn bump(x : Int64) -> Int")
+assert ask({"files": sig_files}, "full", sig_files, reason="interface")["ok"] is False
 # A body that now writes a mutable global another file's `spawn` reaches.
 st = edit(bump="LOG.push(1)\n  x + LOG.length()")
 r = ask(overlay(st), "full", render(st))
@@ -419,16 +445,23 @@ assert [(d["code"], os.path.basename(d["file"])) for d in r["diagnostics"]] == [
 st = edit(ca="CB + 1", cb="CA + 1")
 r = ask(overlay(st), "full", render(st))
 assert r["ok"] is False and any(d["code"] == "E_CONST_CYCLE" for d in r["diagnostics"]), r
+# Evict `bump="x + 2"` from `cs_answers` (max 8) while keeping it in `cs_iface`,
+# then revisit it: selective must re-parse it fresh once (no cross-request AST).
+for k in range(10, 19):
+    st_ev = edit(bump=f"x + {k}")
+    assert ask(overlay(st_ev), "selective", parse_calls=1, checked_files=1)["ok"] is True
+st_old = edit(bump="x + 2")
+assert ask(overlay(st_old), "selective", render(st_old), parse_calls=1, checked_files=1)["ok"] is True
 # `include_types` is always answered by a full check, then repeated from it.
 st = edit(bump="x + 4")
 t1 = ask(dict(overlay(st), include_types=True), "full", render(st))
-t2 = ask(dict(overlay(st), include_types=True), "unchanged", render(st))
+t2 = ask(dict(overlay(st), include_types=True), "unchanged", render(st), parse_calls=0, checked_files=0)
 assert t1 == t2 and len(t1["types"]) == 5
 # `reload` starts over.
 assert ask({"reload": True}, "reload")["reloaded"] is True
-ask({}, "full", base)
+ask({}, "full", base, parse_calls=0, checked_files=5)
 st = edit(bump="x + 5")
-ask(overlay(st), "selective", render(st))
+ask(overlay(st), "selective", render(st), parse_calls=1, checked_files=1)
 
 # Compile-time builtins: a repeated request reads the embedded file again.
 emb_dir = os.path.join(root, "emb")
@@ -439,21 +472,32 @@ srv.stdin.write(json.dumps({"quit": True}) + "\n")
 srv.stdin.flush()
 srv.stdout.readline()
 srv.wait(timeout=30)
-paths = [l.split()[1] for l in srv.stderr.read().splitlines() if l.startswith("[check-server] ")]
+traces = parse_traces(srv.stderr.read())
+paths = [t["path"] for t in traces]
 want_paths = [p for p in expect if p != "reload"]
 assert paths == want_paths, "paths %s, expected %s" % (paths, want_paths)
+for idx, (t, (wp, wparse, wreason, wchecked)) in enumerate(zip(traces, expect_meta)):
+    assert t["path"] == wp, f"trace {idx}: {t}"
+    if wparse is not None:
+        assert t["parse_calls"] == wparse, f"trace {idx}: expected parse_calls={wparse}, got {t['raw']}"
+    if wreason is not None:
+        assert t["reason"] == wreason, f"trace {idx}: expected reason={wreason}, got {t['raw']}"
+    if wchecked is not None:
+        assert t["checked_files"] == wchecked, f"trace {idx}: expected checked_files={wchecked}, got {t['raw']}"
+print("  trace work counts (first selective parse_calls=1, repeat=0, eviction re-parse=1, sig/generic/err fallbacks): OK")
 
 srv_dir = emb_dir
 srv = subprocess.Popen([pionc, "check", "--server", emb_dir], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                        stderr=subprocess.PIPE, text=True, env=env)
 expect = []
+expect_meta = []
 assert ask({}, "full", EMB, {"src/t.txt": "abc\n"})["ok"] is True
 os.remove(os.path.join(emb_dir, "src", "t.txt"))
-r = ask({}, "unchanged", EMB)
+r = ask({}, "unchanged", EMB, parse_calls=0, checked_files=0)
 assert r["ok"] is False, r
 with open(os.path.join(emb_dir, "src", "t.txt"), "w") as f:
     f.write("abcd\n")
-assert ask({}, "unchanged", EMB, {"src/t.txt": "abcd\n"})["ok"] is True
+assert ask({}, "unchanged", EMB, {"src/t.txt": "abcd\n"}, parse_calls=0, checked_files=0)["ok"] is True
 # A body edit in a package with compile-time builtins: full check.
 st = dict(EMB)
 st["src/f.pion"] = "pub fn g() -> Int {\n  n() + 2\n}\n"
@@ -462,8 +506,109 @@ srv.stdin.write(json.dumps({"quit": True}) + "\n")
 srv.stdin.flush()
 srv.stdout.readline()
 srv.wait(timeout=30)
-paths = [l.split()[1] for l in srv.stderr.read().splitlines() if l.startswith("[check-server] ")]
+emb_traces = parse_traces(srv.stderr.read())
+paths = [t["path"] for t in emb_traces]
 assert paths == expect, "paths %s, expected %s" % (paths, expect)
+for idx, (t, (wp, wparse, wreason, wchecked)) in enumerate(zip(emb_traces, expect_meta)):
+    if wparse is not None:
+        assert t["parse_calls"] == wparse, f"emb trace {idx}: expected parse_calls={wparse}, got {t['raw']}"
+    if wchecked is not None:
+        assert t["checked_files"] == wchecked, f"emb trace {idx}: expected checked_files={wchecked}, got {t['raw']}"
+
+# Zero-slope work budget: fixed 2-file package at 16 vs 128 non-generic functions.
+def run_scale_case(total_fns):
+    sd = os.path.join(root, f"scale_{total_fns}")
+    edited_v0 = "pub fn target(x : Int) -> Int {\n  x + 1\n}\n"
+    edited_v1 = "pub fn target(x : Int) -> Int {\n  x + 2\n}\n"
+    bulk_lines = [f"pub fn f{i}(x : Int) -> Int {{ x + target({i}) }}" for i in range(total_fns - 1)]
+    bulk = "\n".join(bulk_lines) + "\n"
+    files_v0 = {"src/edited.pion": edited_v0, "src/bulk.pion": bulk}
+    files_v1 = {"src/edited.pion": edited_v1, "src/bulk.pion": bulk}
+    write_pkg(sd, files_v0)
+    sc_env = dict(os.environ, PION_CACHE_DIR=os.path.join(root, f"cas_scale_{total_fns}"), PION_CHECK_SERVER_TRACE="1")
+    sp = subprocess.Popen([pionc, "check", "--server", sd], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE, text=True, env=sc_env)
+    def srpc(obj):
+        sp.stdin.write(json.dumps(obj) + "\n")
+        sp.stdin.flush()
+        raw = sp.stdout.readline()
+        assert raw, f"scale server exited: {sp.stderr.read()}"
+        return raw
+    r0 = json.loads(srpc({}))
+    assert r0["ok"] is True, r0
+    raw1 = srpc({"files": {"src/edited.pion": edited_v1}})
+    assert json.loads(raw1)["ok"] is True, raw1
+    assert norm(raw1, sd) == cold(files_v1)
+    r2 = json.loads(srpc({"files": {"src/edited.pion": edited_v1}}))
+    assert r2["ok"] is True, r2
+    sp.stdin.write('{"quit":true}\n')
+    sp.stdin.flush()
+    sp.stdout.readline()
+    assert sp.wait(timeout=30) == 0
+    ts = parse_traces(sp.stderr.read())
+    assert [t["path"] for t in ts] == ["full", "selective", "unchanged"], ts
+    assert ts[2]["parse_calls"] == 0 and ts[2]["checked_files"] == 0 and ts[2]["body_checked"] == 0, ts[2]
+    return ts[1]
+
+s16 = run_scale_case(16)
+s128 = run_scale_case(128)
+assert s16["parse_calls"] == s128["parse_calls"] == 1, (s16, s128)
+assert s16["checked_files"] == s128["checked_files"] == 1, (s16, s128)
+assert s16["body_checked"] == s128["body_checked"] == 1, (s16, s128)
+print(
+    f"  zero-slope work budget (16 vs 128 fns): "
+    f"16fn=[parse={s16['parse_calls']}, files={s16['checked_files']}, bodies={s16['body_checked']}, us={s16['us']}] "
+    f"128fn=[parse={s128['parse_calls']}, files={s128['checked_files']}, bodies={s128['body_checked']}, us={s128['us']}]: OK"
+)
+
+# Error-path coverage: type error in a function called from multiple files/sites.
+ed = os.path.join(root, "err_path")
+callee_ok = "pub fn shared_fn(x : Int) -> Int {\n  x + 1\n}\n"
+callee_err = 'pub fn shared_fn(x : Int) -> Int {\n  x + "bad"\n}\n'
+callee_fix = "pub fn shared_fn(x : Int) -> Int {\n  x + 2\n}\n"
+err_files = {"src/callee.pion": callee_ok}
+for ci in range(1, 4):
+    err_files[f"src/c{ci}.pion"] = (
+        f"pub fn call_{ci}(n : Int) -> Int {{\n"
+        f"  shared_fn(n) + shared_fn(n + 1) + shared_fn(n + 2)\n"
+        f"}}\n"
+    )
+write_pkg(ed, err_files)
+err_env = dict(os.environ, PION_CACHE_DIR=os.path.join(root, "cas_err"), PION_CHECK_SERVER_TRACE="1")
+ep = subprocess.Popen([pionc, "check", "--server", ed], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                      stderr=subprocess.PIPE, text=True, env=err_env)
+def erpc(obj):
+    t0 = time.monotonic()
+    ep.stdin.write(json.dumps(obj) + "\n")
+    ep.stdin.flush()
+    raw = ep.stdout.readline()
+    dt_ms = (time.monotonic() - t0) * 1000.0
+    assert raw, f"err server exited: {ep.stderr.read()}"
+    return raw, dt_ms
+
+raw_e0, _ = erpc({})
+assert json.loads(raw_e0)["ok"] is True
+raw_err, err_ms = erpc({"files": {"src/callee.pion": callee_err}})
+err_doc = json.loads(raw_err)
+assert err_doc["ok"] is False and len(err_doc["diagnostics"]) > 0, err_doc
+err_files_bad = dict(err_files, **{"src/callee.pion": callee_err})
+assert norm(raw_err, ed) == cold(err_files_bad), f"err-path diag mismatch: {raw_err}"
+raw_fix, fix_ms = erpc({"files": {"src/callee.pion": callee_fix}})
+assert json.loads(raw_fix)["ok"] is True, raw_fix
+err_files_fix = dict(err_files, **{"src/callee.pion": callee_fix})
+assert norm(raw_fix, ed) == cold(err_files_fix)
+ep.stdin.write('{"quit":true}\n')
+ep.stdin.flush()
+ep.stdout.readline()
+assert ep.wait(timeout=30) == 0
+et = parse_traces(ep.stderr.read())
+assert [t["path"] for t in et] == ["full", "full", "selective"], et
+assert et[1]["reason"] == "diagnostics", et[1]
+assert et[2]["parse_calls"] == 1 and et[2]["checked_files"] == 1 and et[2]["body_checked"] == 1, et[2]
+print(
+    f"  error path (9 call sites across 3 files): err_wall={err_ms:.2f}ms trace=[{et[1]['raw']}] "
+    f"fix_wall={fix_ms:.2f}ms trace=[{et[2]['raw']}]: OK"
+)
 print("  early cut-off (unchanged / selective / full fallbacks, embedded files re-read): OK")
 PY
 
