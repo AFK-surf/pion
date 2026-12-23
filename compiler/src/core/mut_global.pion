@@ -690,6 +690,7 @@ fn mg_decl_file(key : Int64) -> Int {
 fn tc_begin_decl_mg(tc : TypeChecker) -> Unit {
   tc.cur_decl_in_pass3 = true
   tc.cur_decl_has_mg_boundary = false
+  tc.scope_live = false
   if tc.decl_non_send_spans.length() > 0 {
     tc.decl_non_send_spans.clear()
   }
@@ -785,9 +786,9 @@ fn mg_send_cached(tc : TypeChecker, t : Ty, name : String, cache : Map[String, B
 ///|
 fn is_send_ty_quick(tc : TypeChecker, t : Ty) -> Bool {
   match t {
-    TInt | TInt64 | TUInt | TUInt64 | TDouble | TFloat | TBool | TByte | TInt8 | TChar | TString | TStrView | TImmBytes | TImmBytesView | TUnit | TAtomicInt | TScope | TWorld | TNever | TError =>
+    TInt | TInt64 | TUInt | TUInt64 | TDouble | TFloat | TBool | TByte | TInt8 | TChar | TString | TStrView | TImmBytes | TImmBytesView | TUnit | TAtomicInt | TWorld | TNever | TError =>
     true
-    TPtr | TArray(_) | TFixedArray(_) | TBytes | TBytesView | TMap(_, _) | TStringBuilder | TDynTrait(_) | TStrong(_) | TWeak(_) | TParam(_) | TFn(_, _) =>
+    TScope | TPtr | TArray(_) | TFixedArray(_) | TBytes | TBytesView | TMap(_, _) | TStringBuilder | TDynTrait(_) | TStrong(_) | TWeak(_) | TParam(_) | TFn(_, _) =>
     false
     TImmArray(e) | TOption(e) | TChannel(e) => is_send_ty_quick(tc, e)
     TResult(ok, err) => is_send_ty_quick(tc, ok) && is_send_ty_quick(tc, err)
@@ -1937,7 +1938,7 @@ fn mg_collect_edges_expr(
   unchecked_file : Bool,
 ) -> Unit {
   let sh = sb.sh
-  let return_start = if mg_store_return_kind(tc, e) != 0 { edges.length() } else { -1 }
+  let return_start = if mg_expr_boundary(tc, e) != "" { edges.length() } else { -1 }
   match e {
     EIdent(name, _) => {
       mg_emit_local_tp_edges(sb, name, edges)
@@ -2812,21 +2813,36 @@ fn mg_boundary_kind(tc : TypeChecker, sp : Span) -> Int {
 let MG_STORE_RETURN_TAG : Int64 = 1L
 
 ///|
-fn mg_mark_store_return(tc : TypeChecker, sp : Span, store : MutexStore) -> Unit {
+/// An argument of a `move` parameter: the callee may hand it to another thread.
+let MG_MOVE_PARAM_TAG : Int64 = 2L
+
+///|
+fn mg_mark_expr_boundary(tc : TypeChecker, sp : Span, tag : Int64, kind : Int) -> Unit {
   if tc.track_mg_tys {
-    tc.mg_boundaries.set(
-      span_idx_intern_base(tc.span_idx, sp) | MG_STORE_RETURN_TAG,
-      if store is MsReplace { 6 } else { 5 },
-    )
+    tc.cur_decl_has_mg_boundary = true
+    tc.mg_boundaries.set(span_idx_intern_base(tc.span_idx, sp) | tag, kind)
   }
 }
 
 ///|
-/// The callback (`5` update, `6` replace_with) that stores `e`, or `0`.
-fn mg_store_return_kind(tc : TypeChecker, e : Expr) -> Int {
-  if tc.mg_boundaries.length() == 0 { return 0 }
+fn mg_mark_store_return(tc : TypeChecker, sp : Span, store : MutexStore) -> Unit {
+  mg_mark_expr_boundary(tc, sp, MG_STORE_RETURN_TAG, if store is MsReplace { 6 } else { 5 })
+}
+
+///|
+/// The boundary the value of `e` itself crosses (a stored `Mutex` callback result or a
+/// `move` argument), as named in diagnostics; "" when it crosses none.
+fn mg_expr_boundary(tc : TypeChecker, e : Expr) -> String {
+  if tc.mg_boundaries.length() == 0 || e is ENamedArg(_, _, _, _) { return "" }
   let base = span_idx_lookup_base(tc.span_idx, expr_span(e))
-  if base < 0L { 0 } else { tc.mg_boundaries.get(base | MG_STORE_RETURN_TAG).unwrap_or(0) }
+  if base < 0L { return "" }
+  match tc.mg_boundaries.get(base | MG_STORE_RETURN_TAG) {
+    Some(6) => return "`Mutex::replace_with`"
+    Some(_) => return "`Mutex::update`"
+    None => ()
+  }
+  if tc.mg_boundaries.contains(base | MG_MOVE_PARAM_TAG) { return "a `move` parameter" }
+  ""
 }
 
 ///|
@@ -3063,13 +3079,10 @@ fn mg_check_boundaries_expr(
   tainted : MgTaint,
   tainted_locals : Map[String, String],
 ) -> Unit {
-  let store_kind = mg_store_return_kind(tc, e)
-  if store_kind != 0 && !mg_expr_is_send_ty(tc, e) {
+  let own_boundary = mg_expr_boundary(tc, e)
+  if own_boundary != "" && !mg_expr_is_send_ty(tc, e) {
     match mg_find_taint_in_expr(tc, e, sh, tainted, tainted_locals, false) {
-      Some((key, hsp)) => {
-        let boundary = if store_kind == 6 { "`Mutex::replace_with`" } else { "`Mutex::update`" }
-        mg_report_tainted_key(tc, hsp, tainted, key, boundary, passing=true)
-      }
+      Some((key, hsp)) => mg_report_tainted_key(tc, hsp, tainted, key, own_boundary, passing=true)
       None => ()
     }
   }

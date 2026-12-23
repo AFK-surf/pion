@@ -1226,7 +1226,9 @@ fn resolve_type_expr(
         ptys.push(resolve_type_expr(tc, params[i], tparams))
         i = i + 1
       }
-      TFn(ptys, resolve_type_expr(tc, ret, tparams))
+      let rty = resolve_type_expr(tc, ret, tparams)
+      if tc_refuse_scope_in_type(tc, rty, type_expr_span(ret), "a function type cannot return a `Scope`") { return TError }
+      TFn(ptys, rty)
     }
     TyDynTrait(tname, sp) => {
       let stl = lookup_source_trait_ex(
@@ -1263,13 +1265,19 @@ fn resolve_type_expr(
         return TParam(name)
       }
       match resolve_builtin_scalar_type(name) {
-        Some(ty) => return ty
+        Some(ty) => {
+          if ty is TScope && tc.in_pass3 { tc.scope_live = true }
+          return ty
+        }
         None => ()
       }
       let rargs : Array[Ty] = []
       let mut i = 0
       while i < args.length() {
-        rargs.push(resolve_type_expr(tc, args[i], tparams))
+        let ra = resolve_type_expr(tc, args[i], tparams)
+        rargs.push(
+          if name != "Option" && tc_refuse_scope_in_type(tc, ra, sp, "`" + name + "[...]` cannot hold a `Scope`") { TError } else { ra },
+        )
         i = i + 1
       }
       // A built-in generic container takes its type arguments: a bare or
@@ -4586,8 +4594,8 @@ fn is_send_ty_count_visits(tc : TypeChecker, t : Ty) -> (Bool, Int) {
 ///|
 fn is_send_ty(tc : TypeChecker, t : Ty, _visiting : Array[String]) -> Bool {
   match t {
-    TInt | TInt64 | TUInt | TUInt64 | TDouble | TFloat | TBool | TByte | TInt8 | TChar | TString | TStrView | TImmBytes | TImmBytesView | TUnit | TAtomicInt | TScope | TWorld | TNever | TError => true
-    TPtr | TBytes | TBytesView | TStringBuilder | TArray(_) | TFixedArray(_) | TMap(_, _) | TDynTrait(_) | TStrong(_) | TWeak(_) | TParam(_) | TFn(_, _) => false
+    TInt | TInt64 | TUInt | TUInt64 | TDouble | TFloat | TBool | TByte | TInt8 | TChar | TString | TStrView | TImmBytes | TImmBytesView | TUnit | TAtomicInt | TWorld | TNever | TError => true
+    TScope | TPtr | TBytes | TBytesView | TStringBuilder | TArray(_) | TFixedArray(_) | TMap(_, _) | TDynTrait(_) | TStrong(_) | TWeak(_) | TParam(_) | TFn(_, _) => false
     TStruct(name, args) if args.length() == 0 && tc.in_pass3 => {
       let key = "S:" + name
       match tc.send_cache.get(key) {
@@ -4794,7 +4802,9 @@ fn is_send_ty_rec(
 ) -> Bool {
   match t {
     TInt | TInt64 | TUInt | TUInt64 | TDouble | TFloat | TBool | TByte | TInt8 | TChar | TString | TStrView | TImmBytes | TImmBytesView | TUnit => true
-    TAtomicInt | TScope | TNever | TError => true
+    TAtomicInt | TNever | TError => true
+    // Only valid until its `scope` callback returns (`E_SCOPE_ESCAPE`).
+    TScope => false
     // The `World` capability is a frozen, immutable handle whose IO/TCP
     // primitives are thread-safe syscalls: spawned workers may capture it.
     TWorld => true
@@ -8420,6 +8430,7 @@ fn infer_refine_binding(tc : TypeChecker, env : Env, name : String, new_ty : Ty)
       let b = env.sc.binds[slot]
       let key = span_idx_lookup_base(tc.span_idx, b.decl_span)
       if b.decl_span.line > 0 && key >= 0L && tc.infer_pending.contains(key) {
+        let new_ty = tc_check_scope_local(tc, new_ty, b.is_mut, b.decl_span, name)
         tc.infer_pending.remove(key)
         tc.let_infer.set(key, new_ty)
         env.sc.binds[slot] = VarBinding::{
@@ -9130,6 +9141,7 @@ fn check_let(
       }
     Some(_) => ()
   }
+  final_ty = tc_check_scope_local(tc, final_ty, is_mut, sp, name)
   if name != "_" {
     let ty_sp = match ty_expr {
       TyMissing(_) => span_empty()

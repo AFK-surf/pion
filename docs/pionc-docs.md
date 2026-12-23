@@ -54,6 +54,10 @@ All parameter and return types are explicit.
   bump(mut c, 2)     // place rooted at `let mut`: x, x.f, a[i]
 Written fields must be `mut`. Overlapping places in one call are `E_VERIFY_ALIASING`. `mut self` methods are called `recv.m()`.
 
+### move_params | move,transfer | §3.4 | `move` parameters
+  fn commit(m : Mutex[Array[Int]], move v : Array[Int]) -> Unit { m.set(move v) }
+Callers pass a `Send`, fresh or `move x` value (`E_NOT_SEND` otherwise); the body owns it. No `mut`/`into`/default/`self`; not a function value or `dyn`-safe. Zero ABI cost.
+
 ### #into | into,conversion | §3.4 | `into` parameters and `#into` converters
 `#into pub fn M::from_int(v : Int) -> M` lets `fn walk(into d : M)` accept `walk(5)`; single hop.
 Generic targets bind from the converter's result: `fn f[K : Eq](into k : Live[K])` takes `f("a")` (`K = String`).
@@ -107,7 +111,7 @@ Impls repeat trait labels and `opt?` (`fn fmt(self : Self, width~ : Int, pre? : 
 Trait objects; `x as dyn T`; object-safe traits only; `!Send`.
 
 ### Send | send,not_send | §1 | Send
-`!Send`: structs with `mut` fields, `Array`, `FixedArray`, `Map`, `Bytes`, `dyn Trait`, `Strong`/`Weak` (not even with `move`); everything else immutable is `Send` (`Mutex[T]`, `Channel`, `AtomicInt` too). Capturing `!Send` in `spawn` is `E_NOT_SEND`: use `Mutex::new`, `AtomicInt` or `move`.
+`!Send`: structs with `mut` fields, `Array`, `FixedArray`, `Map`, `Bytes`, `dyn Trait`, `Strong`/`Weak`/`Scope` (not even with `move`); everything else immutable is `Send` (`Mutex[T]`, `Channel`, `AtomicInt` too). Capturing `!Send` in `spawn` is `E_NOT_SEND`: use `Mutex::new`, `AtomicInt` or `move`.
 
 ## verify — `#verify` and Lean 4 extraction
 
@@ -374,7 +378,7 @@ Also under `--emit-staticlib --no-main`: `clock_monotonic_us() -> Int64`, `fs_mm
 No `World`, IO or `scope` (`E_NO_IO_VIOLATION`). Route IO via `Channel` to a worker. File: `#![no_io]` / `#![render_thread]`; package: `[no_io] enabled = true` (alias `[render_thread]`) in `pion.toml` (production only, excludes `*_test.pion`).
 
 ### scope | spawn,threads,concurrency | §3.3 | `scope` / `spawn`
-`scope(world, fn(s : Scope) -> Unit { spawn(s, fn() -> Unit { let _ = ch.send(1) }) })` runs and joins OS threads. Captures must be `Send`; synchronize with `Channel`/`Mutex`/`AtomicInt`, never `sleep_ms`.
+`scope(world, fn(s : Scope) -> Unit { spawn(s, fn() -> Unit { let _ = ch.send(1) }) })` runs and joins OS threads. Captures must be `Send`; synchronize with `Channel`/`Mutex`/`AtomicInt`, never `sleep_ms`. Pass `s : Scope` down; storing, returning or capturing it is `E_SCOPE_ESCAPE` (a nested `scope` callback may use the outer one).
 
 ### wasm-plugin | wasm,wasm32,wasm_import | §4.4 | Wasm32 plugins
 `--target wasm32 --wasm-plugin`: no JS glue; exports `memory`, `extern "C" fn` bodies, `pion_plugin_alloc`/`pion_plugin_free`; imports via `#wasm_import("host", "f")`.

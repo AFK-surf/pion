@@ -1732,6 +1732,16 @@ pub fn params_have_mut(params : Array[Param]) -> Bool {
 }
 
 ///|
+/// Whether a parameter is declared `move name : T` (default expressions that
+/// contain a `move` are `params_has_move`'s business).
+fn params_have_move(params : Array[Param]) -> Bool {
+  for p in params {
+    if p.is_move { return true }
+  }
+  false
+}
+
+///|
 fn param_at(params : Array[Param], i : Int) -> Option[Param] {
   if i >= 0 && i < params.length() {
     Some(params[i])
@@ -2153,14 +2163,15 @@ fn alias_record_receiver(env : Env, facts : Option[Map[Int, AliasArgEvidence]], 
 fn check_alias_call_arg(
   tc : TypeChecker, env : Env, param : Option[Param], e : Expr,
   expected : Option[Ty], name : String, facts : Option[Map[Int, AliasArgEvidence]], slot : Int,
+  formal~ : Ty = TError,
 ) -> Ty {
   match facts {
-    None => check_call_arg(tc, env, param, e, expected, name)
+    None => check_call_arg(tc, env, param, e, expected, name, formal~)
     Some(fs) => {
       let roots : Array[String] = []
       let pre = alias_wrapper_roots(tc, env, e, roots) &&
         roots.length() > 0 && alias_roots_unique(env, roots)
-      let ty = check_call_arg(tc, env, param, e, expected, name)
+      let ty = check_call_arg(tc, env, param, e, expected, name, formal~)
       if pre {
         for root in roots { uniq_restore_ident(env, root, true) }
         fs.set(slot, Borrow(roots))
@@ -2476,7 +2487,13 @@ fn check_mut_place(tc : TypeChecker, env : Env, e : Expr, check_index : Bool) ->
 }
 
 ///|
-/// Checks one call argument against its parameter, handling `mut <place>`.
+fn ty_at(tys : Array[Ty], i : Int) -> Ty {
+  if i >= 0 && i < tys.length() { tys[i] } else { TError }
+}
+
+///|
+/// Checks one call argument against its parameter, handling `mut <place>` and
+/// `move` parameters; `formal` is the parameter's declared (uninstantiated) type.
 fn check_call_arg(
   tc : TypeChecker,
   env : Env,
@@ -2484,6 +2501,7 @@ fn check_call_arg(
   arg : Expr,
   exp : Option[Ty],
   fn_name : String,
+  formal~ : Ty = TError,
 ) -> Ty {
   let p_is_mut = match p_opt {
     Some(p) => p.is_mut
@@ -2553,7 +2571,121 @@ fn check_call_arg(
           _ => ()
         }
       }
-      check_expr(tc, env, arg, exp)
+      match p_opt {
+        Some(p) if p.is_move => {
+          // The caller's file may contain no `move` at all: freshness is only
+          // computed while tracking is on.
+          let saved_track = env.track_unique
+          env.track_unique = true
+          let ty = check_expr(tc, env, arg, exp)
+          check_move_arg(tc, env, arg, p, formal, match exp {
+            Some(e) => ty_fill_unresolved(ty, e)
+            None => ty
+          }, fn_name)
+          env.track_unique = saved_track
+          ty
+        }
+        _ => check_expr(tc, env, arg, exp)
+      }
+    }
+  }
+}
+
+///|
+/// `None` or another variant without payload: it owns nothing that could be aliased.
+/// `e` is not a local. A top-level `let` comes before a variant of the same name, here
+/// and in an imported package.
+fn uniq_is_nullary_variant(tc : TypeChecker, env : Env, e : Expr, ty : Ty) -> Bool {
+  if !(ty is TOption(_) || ty is TEnum(_, _)) { return false }
+  let name = match e {
+    EIdent(name, _) => if tc.consts.contains(name) { return false } else { name }
+    EPath(q, name, _) =>
+      match resolve_pkg_for_lookup(tc, q, env.in_default_arg) {
+        Some(ipkg) if ipkg.tc.consts.contains(name) => return false
+        _ => name
+      }
+    _ => return false
+  }
+  match ty {
+    TEnum(en, _) =>
+      match tc_lookup_enum_info_qualified(tc, en) {
+        Some(ei) => {
+          for v in ei.variants {
+            if v.name == name { return v.field_tys.length() == 0 }
+          }
+          false
+        }
+        None => false
+      }
+    _ => name == "None"
+  }
+}
+
+///|
+/// The value `e` of type `t` passed to the `move` parameter `p`: `Send`, or
+/// uniquely owned like the operand of `Mutex::new`, since the callee may hand it
+/// to another thread. Where it comes from (`#thread_local` or mutable top-level
+/// state) is checked with the other thread boundaries in `mut_global.pion`.
+fn check_move_arg(tc : TypeChecker, env : Env, e : Expr, p : Param, formal : Ty, t : Ty, fn_name : String) -> Unit {
+  if t is TError || t is TNever || is_send_ty(tc, t, []) { return }
+  // `f(v=x)` for `move v? : T` checks a synthetic `Some(x)`: the written argument is `x`.
+  let e = match e {
+    ECall(EPath("Option", "Some", csp), args, _) if csp.line == 0 && args.length() == 1 => args[0]
+    _ => e
+  }
+  mg_mark_expr_boundary(tc, expr_span(e), MG_MOVE_PARAM_TAG, 5)
+  let what = "`move` parameter `" + p.name + "` of `" + fn_name + "`"
+  if !ty_has_unresolved(t) {
+    // `Strong` / `Weak` stay on their thread even when uniquely owned.
+    let c = match t {
+      TFn(_, _) => expr_cross_class(tc, env, e, t)
+      _ => ty_cross_class(tc, t, false, Map([]))
+    }
+    if check_cross_class(tc, c, t, expr_span(e), "cannot pass this value to " + what) { return }
+  }
+  // The callee may run a function parameter on several threads, so owning its
+  // captures is not enough: they must all be `Send`.
+  let is_fn = formal is TFn(_, _)
+  if env.last_expr_send_clo || (!is_fn && env.last_expr_fresh) { return }
+  tc_err(
+    tc,
+    expr_span(e),
+    "E_NOT_SEND",
+    if is_fn {
+      "cannot pass this function to " + what + ": it may capture a non-`Send` value"
+    } else {
+      "cannot pass this non-Send value to " + what + ": value may be aliased"
+    },
+    if is_fn { "function capturing only `Send` values" } else { "uniquely owned value or Send" },
+    ty_to_string(t),
+    if is_fn {
+      "pass a closure literal (or an immutable local bound to one) capturing only `Send` values, or a named function"
+    } else {
+      "pass a freshly created value or transfer an unaliased local with `move`"
+    },
+  )
+}
+
+///|
+/// Gives the `move` parameter `pi` the ownership its callers proved. A later
+/// default that mentions it may alias it; a raw pointer or an opaque value inside
+/// it is not covered by the callers' proof. A type parameter is: callers check the
+/// instantiated value itself.
+fn env_own_move_param(tc : TypeChecker, env : Env, params : Array[Param], pi : Int, ty : Ty) -> Unit {
+  let p = params[pi]
+  if !p.is_move || p.is_mut { return }
+  match ty {
+    TFn(_, _) => env_set_send_clo(env, p.name, true)
+    _ => {
+      for q in params {
+        match q.default_expr {
+          Some(d) => if uniq_expr_mentions_ident(d, p.name) { return }
+          None => ()
+        }
+      }
+      let known : Map[String, Ty] = Map([])
+      for tp in env.type_params { known.set(tp, TInt) }
+      if uniq_ty_no_ptr_or_opaque(tc, subst_ty(ty, known), []) { env_set_unique(env, p.name, true) }
     }
   }
 }
@@ -2660,6 +2792,7 @@ fn tc_record_call(
   tparams : Array[String],
   subst : Map[String, Ty],
 ) -> Unit {
+  if tparams.length() > 0 { tc_check_scope_targs(tc, tparams, subst, sp, target) }
   if !env.in_verify && !tc.record_analyze && !env.record_pir_tys && !(tc.track_mg_tys && tparams.length() > 0) {
     return
   }
@@ -2856,6 +2989,7 @@ fn tc_inst_fn_value(
   }
   tc_check_type_bounds(tc, env, fd, fresh, sp, has_qual_sep(callee_name))
   tc_push_eq_uses(tc, env, fd, callee_name, fresh, sp)
+  tc_check_scope_targs(tc, fd.type_params, fresh, sp, callee_name)
   let inst : Array[Ty] = []
   i = 0
   while i < ptys.length() {
@@ -3590,9 +3724,21 @@ fn tc_push_eq_uses(
 }
 
 ///|
-/// A function with `mut` parameters takes in-out pointers: it cannot become a
-/// first-class `(...) -> R` value.
-fn tc_check_fn_value_no_mut(tc : TypeChecker, fd : FnDecl, name : String, sp : Span) -> Unit {
+/// A function with `mut` parameters takes in-out pointers, and one with `move`
+/// parameters relies on every caller proving unique ownership, which the type
+/// `(...) -> R` does not record: neither can become a first-class value.
+fn tc_check_fn_value_params(tc : TypeChecker, fd : FnDecl, name : String, sp : Span) -> Unit {
+  if params_have_move(fd.params) {
+    tc_err(
+      tc,
+      sp,
+      "E_TYPE_MISMATCH",
+      "function `" + name + "` has `move` parameters and cannot be used as a value",
+      "function without `move` parameters",
+      name,
+      "call `" + name + "(...)` directly, or wrap it in a closure that builds the moved argument",
+    )
+  }
   if params_have_mut(fd.params) {
     tc_err(
       tc,
@@ -3731,10 +3877,10 @@ fn tc_err_trait_receiver(tc : TypeChecker, p : Param, what : String) -> Unit {
 }
 
 ///|
-/// `into name~` / `name?`: how a parameter is declared.
+/// `into name~` / `move name` / `name?`: how a parameter is declared.
 fn param_shape(p : Param) -> String {
   let lbl = if p.label_kind == 1 { "~" } else if p.label_kind == 2 { "?" } else { "" }
-  (if p.is_into { "into " } else { "" }) + p.name + lbl
+  (if p.is_into { "into " } else if p.is_move { "move " } else { "" }) + p.name + lbl
 }
 
 ///|
@@ -4230,6 +4376,8 @@ fn make_default_arg_env(
     uniq_repeat_depth: 0,
     uniq_last_recv_ty: TError,
     next_clo_once: false,
+    next_scope_callback: false,
+    next_spawn_scope: "",
     next_mutex_callback: false,
     mutex_borrows: None,
     mutex_borrow_exprs: None,
@@ -4422,8 +4570,8 @@ fn tc_no_io_carries_world(tc : TypeChecker, t : Ty) -> Bool {
 fn tc_check_test_params(tc : TypeChecker, env : Env, td : TestDecl) -> Unit {
   let kw = if td.is_bench { "bench" } else { "test" }
   let wname = test_decl_world_name(td)
-  let p0 = if td.params.length() > 0 { td.params[0] } else { Param::{ name: "", is_mut: false, is_into: false, ty: TyMissing(td.params_span), label_kind: 0, default_expr: None, span: td.params_span } }
-  if wname == "" || p0.is_mut || p0.is_into || p0.label_kind != 0 || p0.default_expr is Some(_) {
+  let p0 = if td.params.length() > 0 { td.params[0] } else { Param::{ name: "", is_mut: false, is_into: false, is_move: false, ty: TyMissing(td.params_span), label_kind: 0, default_expr: None, span: td.params_span } }
+  if wname == "" || p0.is_mut || p0.is_into || p0.is_move || p0.label_kind != 0 || p0.default_expr is Some(_) {
     let sp = if td.params.length() > 1 { td.params[1].span } else { p0.span }
     tc_err(
       tc,
@@ -4555,7 +4703,7 @@ fn validate_into_fn_decl(tc : TypeChecker, fd : FnDecl, finfo : FnInfo) -> Unit 
     Some(_) => true
     None => false
   }
-  if p0.is_into || p0.label_kind != 0 || has_def {
+  if p0.is_into || p0.is_move || p0.label_kind != 0 || has_def {
     tc_err(
       tc,
       p0.span,
@@ -4563,7 +4711,7 @@ fn validate_into_fn_decl(tc : TypeChecker, fd : FnDecl, finfo : FnInfo) -> Unit 
       "`#into` converter `" + full_name + "` parameter must be a plain positional parameter",
       "plain positional parameter",
       p0.name,
-      "remove `into` / `~` / `?` / default value from `" + p0.name + "`",
+      "remove `into` / `move` / `~` / `?` / default value from `" + p0.name + "`",
     )
     return
   }
@@ -6971,6 +7119,7 @@ fn exprs_has_move(es : Array[Expr]) -> Bool {
 fn params_has_move(params : Array[Param]) -> Bool {
   let mut i = 0
   while i < params.length() {
+    if params[i].is_move { return true }
     match params[i].default_expr {
       Some(def) => if expr_has_move(def) { return true }
       None => ()
@@ -7171,6 +7320,7 @@ fn check_fn_call(
         arg_exp,
         finfo.decl.name,
         facts, i,
+        formal=ty_at(finfo.param_tys, i),
       )
       if has_p {
         let pty = finfo.param_tys[i]
@@ -7484,6 +7634,7 @@ fn check_fn_call(
         arg_exp,
         finfo.decl.name,
         facts, i,
+        formal=ty_at(finfo.param_tys, i),
       )
       tc_exit_default_arg_scope(tc, saved_def_scope)
       if !is_def {
@@ -7562,6 +7713,7 @@ fn check_fn_call(
             resolved_args[i],
             arg_exp2,
             finfo.decl.name,
+            formal=ty_at(finfo.param_tys, i),
           )
           if i < fnval_exp.length() { fnval_exp[i] = tc_fnval_exp_key(arg_exp2) }
           eff_aty = aty
@@ -9202,6 +9354,9 @@ fn uniq_pure_nominal_key(t : Ty, args : Array[Ty]) -> Option[String] {
 }
 
 ///|
+/// Whether sharing a value of type `t` aliases nothing mutable. That includes a `Scope`:
+/// it is not `Send`, but nothing a callee returns or keeps can hold one, so passing it
+/// along leaves the other arguments and the result as unique as before.
 fn ty_is_pure_immut_send(tc : TypeChecker, t : Ty, visiting : Array[String]) -> Bool {
   if visiting.length() > 32 {
     return false
@@ -9889,6 +10044,7 @@ fn check_expr(
     Some(TDynTrait(_)) => check_expr_dyn_coerce(tc, env, expr, expected, ty0)
     _ => ty0
   }
+  let ty = if tc.scope_live { tc_check_scope_value(tc, expr, ty) } else { ty }
   if env.in_verify || tc.record_analyze || env.record_pir_tys {
     let rec_ty = if tc.record_analyze { ty } else { ty0 }
     let ek = span_idx_intern_base(tc.span_idx, expr_span(expr))
@@ -10080,12 +10236,14 @@ fn check_expr_slow(
     Some(TDynTrait(_)) => check_expr_dyn_coerce(tc, env, expr, expected, ty0)
     _ => ty0
   }
+  let ty = if tc.scope_live { tc_check_scope_value(tc, expr, ty) } else { ty }
   if env.track_unique {
     let u_children_fresh = env.children_all_fresh
     let u_last_child_fresh = env.last_expr_fresh
     let u_last_child_pure_sc = env.last_expr_pure_send_clo
     env.last_expr_send_clo = false
     env.last_expr_pure_send_clo = false
+    let mut u_nullary = false
     match expr {
       EIdent(name, _) => {
         match env_lookup(env, name) {
@@ -10097,9 +10255,10 @@ fn check_expr_slow(
             let is_top_fn = tc_is_named_thread_fn(tc, name)
             env.last_expr_send_clo = is_top_fn
             env.last_expr_pure_send_clo = is_top_fn
+            u_nullary = uniq_is_nullary_variant(tc, env, expr, ty)
           }
         }
-        env.last_expr_fresh = ty_is_pure_immut_send(tc, ty, [])
+        env.last_expr_fresh = u_nullary || ty_is_pure_immut_send(tc, ty, [])
       }
       EMove(_, _) => {
         env.last_expr_send_clo = u_move_was_sc
@@ -10235,7 +10394,7 @@ fn check_expr_slow(
         let named = (ty is TFn(_, _)) && expr_is_named_thread_fn(tc, q, m)
         env.last_expr_send_clo = named
         env.last_expr_pure_send_clo = named
-        env.last_expr_fresh = ty_is_pure_immut_send(tc, ty, [])
+        env.last_expr_fresh = uniq_is_nullary_variant(tc, env, expr, ty) || ty_is_pure_immut_send(tc, ty, [])
       }
       EInt(_, _) | EInt64(_, _) | EUInt(_, _) | EUInt64(_, _) | EDouble(_, _) | EFloat(_, _)
       | EBool(_, _) | EByte(_, _) | EChar(_, _) | EString(_, _) | EInterp(_, _)
@@ -10424,6 +10583,10 @@ fn check_expr_dyn_coerce(
     Some(TDynTrait(tname)) =>
       match ty {
         TDynTrait(_) | TError | TNever => ty
+        _ if ty_holds_scope(ty) => {
+          tc_err_scope_escape(tc, expr_span(expr), "`dyn " + tname + "` cannot hold a `Scope`", ty_to_string(ty), SCOPE_ESCAPE_CARRY_FIX)
+          TError
+        }
         _ => {
           let impl_key = tname + "::" + ty_base_name(ty)
           if tc.impls.contains(impl_key) {
@@ -10677,7 +10840,7 @@ fn check_ident_expr(
   }
   match tc.fns.get(name) {
     Some(finfo) => {
-      tc_check_fn_value_no_mut(tc, finfo.decl, name, sp)
+      tc_check_fn_value_params(tc, finfo.decl, name, sp)
       return tc_fn_value_ty(tc, env, finfo.decl, name, finfo.param_tys, finfo.ret_ty, expected, sp)
     }
     None => ()
@@ -10788,7 +10951,7 @@ fn check_path_expr(
               return TError
             }
             let qmi = qualify_fn_info_cached(ipkg, "m:" + q_sub + "::" + mem, mi)
-            tc_check_fn_value_no_mut(tc, mi.decl, q_sub + "::" + mem, sp)
+            tc_check_fn_value_params(tc, mi.decl, q_sub + "::" + mem, sp)
             return tc_fn_value_ty(
               tc,
               env,
@@ -10829,7 +10992,7 @@ fn check_path_expr(
             return TError
           }
           let qfi = qualify_fn_info_cached(ipkg, "f:" + mem, fi)
-          tc_check_fn_value_no_mut(tc, fi.decl, mem, sp)
+          tc_check_fn_value_params(tc, fi.decl, mem, sp)
           return tc_fn_value_ty(tc, env, qfi.decl, mem, qfi.param_tys, qfi.ret_ty, expected, sp)
         }
         None => ()
@@ -10898,7 +11061,7 @@ fn check_path_expr(
           None => ()
         }
       }
-      tc_check_fn_value_no_mut(tc, minfo.decl, key, sp)
+      tc_check_fn_value_params(tc, minfo.decl, key, sp)
       return tc_fn_value_ty(tc, env, minfo.decl, key, minfo.param_tys, minfo.ret_ty, expected, sp)
     }
     None => ()

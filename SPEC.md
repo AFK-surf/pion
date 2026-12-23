@@ -535,6 +535,7 @@ pub use alias::Symbol [as ExportName]   // explicit single-symbol re-export (see
 [#verify | #verify_opaque] [pub] fn name(mut p1 : Type1, p2 : Type2) -> RetType { ... }
 // `mut p : T` (also `mut self : Self`/`mut self : T`): second-class in-out parameter (§3.4);
 // call sites pass `mut <place>`: `f(mut x)`, `f(mut s.field)`, `f(mut arr[i])`.
+// `move p : T` / `move w~ : T` / `move opt? : T`: the caller hands over a uniquely owned or `Send` value (§3.4), so the body may put it in a `Mutex`.
 
 #verify impl Name for TypeName { ... }   // every method #verify unless it is #verify_opaque
 #![verify]                               // file-level: lowering of `[verify] enabled = true` (§6)
@@ -979,6 +980,19 @@ bench "bench name" {
     - `spawn` requires a named function or a closure whose captures can be checked for `Send` or unique ownership.
       Computed function values such as those obtained by indexing an array or reading a struct field are rejected with `E_NOT_SEND` if the frontend cannot establish that they are safe to transfer.
       Top-level function values with opaque initializers are conservatively treated as mutable shared state.
+    - **`Scope` never outlives its callback (`E_SCOPE_ESCAPE`).** `Scope` is `!Send`, and `move` does not lift that.
+      It is passed down: as a plain parameter (labeled and optional ones included), an immutable local, an `Option` or tuple of it (`Option[(World, Scope, Int)]`), or an argument of a function value (`(Scope, Int) -> Unit`).
+      A type *holds* a `Scope` when it is `Scope`, a tuple, `Option` or other generic type with an argument that holds one, or a function type whose result holds one;
+      a function type that only takes a `Scope` holds none and may be stored anywhere.
+      Refused are:
+      - a `struct` field, `enum` payload or top-level `let` whose type holds a `Scope`;
+      - every other container or handle of it (`Array`, `FixedArray`, `ImmArray`, `Map`, `Result`, `Mutex`, `Channel`, `Strong`, `Weak`), a coercion to `dyn Trait`, and any type argument of a generic type or function that holds one (`Box[Scope]`, `id(s)`), written or inferred;
+      - a function, method, function type or closure whose result holds one;
+      - a `let mut` local, `mut` parameter or `move` parameter that holds one;
+      - a closure that captures one.
+        There are two exceptions.
+        The closure literal written directly as the callback of `scope(world, fn(s2) { ... })` may use the enclosing `Scope`s, because it runs before that `scope` call returns.
+        The closure literal of `spawn(s, fn() { ... })` may use `s` itself (named by an identifier, and no other `Scope`), because `scope` waits for that task, so `s` stays valid while it runs.
   - `Channel::new(cap)`, `ch.send(v)`, `ch.recv() -> Option[T]`, `ch.close()`
     - Without an element type from context, `Channel::new(cap)` defaults to `Channel[Int]`.
       Sending a non-`Int` value or supplying an incompatible default to `unwrap_or` directly on a receive result reports `E_MISSING_TYPE` unless the channel has an explicit type such as `let ch : Channel[T] = Channel::new(cap)`.
@@ -1356,6 +1370,24 @@ Those bindings borrow from that root, which cannot be moved out while the arm ru
 Functions with `mut` parameters are never inlined.
 The emitted IL is plain QBE (the Wasm32 backend treats the passed slot as escaping);
 this ABI is part of `PION_COMPILER_ABI_REV` `pionc-v0.17`.
+
+**`move` parameters (all code).** A parameter written `move p : T` (top-level `fn`s, methods, trait methods and `impl` methods) states that every caller hands over a value nothing else can reach, so the body may transfer it to another thread:
+`fn commit(m : Mutex[Map[String, Int]], move v : Map[String, Int]) -> Unit { m.set(move v) }`.
+- `move p : T`, `move p~ : T` and `move p? : T` are allowed.
+  Combining `move` with `mut` or `into`, a default value on a `move` parameter, `move self`, and `move` on `extern "C" fn` and closure parameters are `E_PARSE`;
+  a `test` / `bench` parameter and an `#into` converter's parameter cannot be `move` either (`E_TEST_PARAMS`, `E_INVALID_INTO`).
+- **Call sites** take the operands `Mutex::new(v)` takes: a `Send` value, a freshly constructed one, or `move x` of a uniquely owned local.
+  Anything else is `E_NOT_SEND`, whether or not the calling file uses `move` itself, and so is a value that holds a `Strong` / `Weak` or may alias `#thread_local` or mutable top-level state.
+  `f(p=x)` for `move p? : T` checks `x`.
+- **Body**: `p` is a uniquely owned immutable local, so `move p` is accepted once where an owned value is required (`Mutex::new`, `m.set`, `ch.send`, a `spawn` capture, another `move` parameter);
+  any alias made before that takes the ownership away as for a local.
+  It is not owned when a later parameter's default mentions it, or when its type can hide a `Ptr`, a function value or a `dyn Trait`.
+- A `move f : (A) -> R` parameter may be run on several threads: the caller passes a named function or a closure whose captures are all `Send`.
+- **Generics**: in `fn wrap[T](move v : T) -> Mutex[T] { Mutex::new(move v) }` the caller proves the same for the instantiated `T`, including that it is no alias of thread-local or mutable top-level state reached through a trait method of `T`.
+- A function with `move` parameters cannot be used as a first-class value (`E_TYPE_MISMATCH`), and a trait with `move` parameters is not object-safe for `dyn`, since a function type does not carry the callers' obligation;
+  an `impl` method's `move` markers must match its trait's, and `Eq::equal`, which `==` calls, takes none (`E_TRAIT_METHOD_SIGNATURE`).
+- `move` is part of the interface: it is written to `.pionsig` / `.pionstub` and enters the interface hash, so adding or removing it re-checks importers.
+- **ABI**: none of its own. The argument is passed as any borrowed argument, the caller still releases its reference, and `Mutex::new` freezes the value in place.
 
 **`#verify`.** A `#verify` function / method (or every method of a `#verify impl`, or every function of a `[verify] enabled = true` package, §6;
 `#verify_opaque` opts out) is additionally checked by these rules;
