@@ -339,10 +339,14 @@ class Replay(unittest.TestCase):
             return subprocess.check_output(["git", *args], cwd=self.src, env=env).decode().strip()
 
         git("init", "-q", "--template=")
-        git("add", "src")
+        (self.src / "pkg").mkdir()
+        (self.src / "src").rename(self.src / "pkg/src")
+        (self.src / "outside").symlink_to("pkg/src")
+        git("add", "pkg/src", "outside")
+        self.assertTrue(git("ls-files", "-s", "outside").startswith("120000 "))
         git("-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", "app")
         rev = git("rev-parse", "HEAD")
-        s = dict(kind="git", url=URL, rev=rev, subdir="")
+        s = dict(kind="git", url=URL, rev=rev, subdir="pkg")
         self.m["packages"][0]["source"] = s
         self.m["packages"].append(dict(name="dep", role="dep", source=dict(s), tree_sha256=TREE))
         self.write()
@@ -366,8 +370,9 @@ class Replay(unittest.TestCase):
             return run(argv, cwd, env, capture)
 
         with patch.object(repro, "run", transport):
-            self.invoke("verified_l1", "--mode", "l1", "--allow-host", "example.org")
-        self.assertEqual(sum(cmd[0] == "tree-hash" for cmd in self.calls()), 2)
+            for mode in ("l1", "l2"):
+                self.invoke("verified_" + mode, "--mode", mode, "--allow-host", "example.org", binary=True)
+        self.assertEqual(sum(cmd[0] == "tree-hash" for cmd in self.calls()), 4)
 
 
 if __name__ == "__main__":

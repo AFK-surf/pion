@@ -2,7 +2,9 @@
 """Replay a pion-prov-v1 build. Treat manifests as untrusted until verified."""
 
 import argparse
+import copy
 import hashlib
+import http.client
 import json
 import os
 from pathlib import Path
@@ -10,9 +12,12 @@ import re
 import selectors
 import shutil
 import subprocess
+import sys
 import tempfile
 
-LIMIT = 1 << 20
+import garden_patch
+
+LIMIT = garden_patch.LIMIT
 TARGETS = ("arm64_apple", "amd64_apple", "amd64_sysv", "amd64_win", "arm64_win",
            "arm64", "rv64", "ios_arm64", "ios_sim_arm64", "android_arm64",
            "android_x64", "wasm32")
@@ -30,6 +35,10 @@ class Invalid(ValueError):
 
 class Mismatch(Exception):
     pass
+
+
+class CommandFailed(Mismatch):
+    """Diagnostics may contain paths or credentials."""
 
 
 def require(ok, field):
@@ -192,7 +201,7 @@ def run(argv, cwd, env, capture=False):
             for value in sorted(values, key=len, reverse=True):
                 errors = errors.replace(value, b"*" * len(value))
             detail = re.sub(r"[\x00-\x1f\x7f]+", " ", errors[-tail:].decode("utf-8", "replace")).strip()
-            raise Mismatch(Path(argv[0]).name + " failed" + (": " + detail if detail else ""))
+            raise CommandFailed(Path(argv[0]).name + " failed" + (": " + detail if detail else ""))
         return bytes(data) if capture else None
 
 
@@ -230,7 +239,7 @@ def local_sources(args, packages):
         if s["kind"] == "git":
             require(git_host(s["url"]) in allowed, "--allow-host for Git source")
         elif s["kind"] == "local":
-            require(p["name"] in paths, "--map-local for " + p["name"])
+            require(p["name"] in paths, "--map-local for " + ("local package" if args.action else p["name"]))
     return paths
 
 
@@ -313,7 +322,6 @@ def compiler(pionc, image, work, env):
 
 
 def rebuild(m, args, work, pionc, env):
-    b = m["build"]
     image = args.env_image
     if image is not None:
         require(image == m["link"]["env_image"], "--env-image must match link.env_image")
@@ -331,10 +339,15 @@ def rebuild(m, args, work, pionc, env):
             directory = std / p["name"]
         actual = call("tree-hash", "--", str(directory)).strip()
         if actual != p["tree_sha256"].encode():
-            raise Mismatch("tree_sha256 differs for " + p["name"])
+            raise Mismatch("package tree_sha256 differs" if args.action else "tree_sha256 differs for " + p["name"])
         if p["role"] == "root":
             project = directory
 
+    return build(m, work, project, call, env), call
+
+
+def build(m, work, project, call, env):
+    b = m["build"]
     suffix = ".exe" if m["target"].endswith("_win") else ".wasm" if m["target"] == "wasm32" else ""
     out = work / ("result" + suffix)
     cmd = ["build", "--locked", "--offline", "--target", m["target"], "-o", str(out),
@@ -356,7 +369,7 @@ def rebuild(m, args, work, pionc, env):
     call(*cmd, cwd=project, capture=False)
     if not out.is_file() or out.is_symlink():
         raise Mismatch("missing build output")
-    return out, call
+    return out
 
 
 def digest(path):
@@ -388,7 +401,8 @@ def verify(args, work, report):
         try:
             m = parse_manifest(call("provenance", "--json", "--", str(path)))
         except Mismatch as exc:
-            raise Invalid(f"cannot extract input provenance: {exc}") from exc
+            detail = "" if args.action else f": {exc}"
+            raise Invalid("cannot extract input provenance" + detail) from exc
         original = digest(path)
         if expected is not None and expected != original:
             raise Mismatch("input binary differs from --expected-sha256")
@@ -400,9 +414,39 @@ def verify(args, work, report):
         report["warnings"].append("manifest declares link.env_image but --env-image was not provided")
     l2 = args.mode != "l1"
     require(not l2 or expected is not None, "--expected-sha256 for manifest L2 (or select --mode l1)")
+    if args.action and not l2 and args.manifest:
+        require(expected is None, "detached digest needs L2")
     if not l2 and "layer1_sha256" not in m:
         return "unsupported_l1"
+    if args.action == "submit-patch":
+        source = root(m)["source"]
+        garden_patch.check(source["kind"] == "git" and source["url"].removesuffix(".git") ==
+                           args.repo.removesuffix(".git"), "root repository differs from --repo")
+        garden_patch.check(args.base_oid is None or source["rev"] == args.base_oid,
+                           "root revision differs from --base-oid")
+        with args.patch.open("rb") as f:
+            data = f.read(garden_patch.MAX_PAYLOAD + 1)
+        garden_patch.check(data, "empty patch")
+        # Git OIDs and SHA-256 digests have fixed widths. Size the input
+        # before replay, then check again with the normalized diff.
+        placeholder = "0" * 64
+        change = dict(verification="verified_l2" if l2 else "verified_l1", base_oid=source["rev"],
+                      result_tree_oid=source["rev"], patch_sha256=placeholder,
+                      before=summary(m, expected), after=summary(m, placeholder))
+        garden_patch.metadata(args, data, change, placeholder)
+        (work / "input.diff").write_bytes(data)
     out, call = rebuild(m, args, work, pionc, env)
+    status = compare(m, args, expected, l2, out, call, report)
+    if args.action == "submit-patch" and status in ("verified_l1", "verified_l2"):
+        report["verification"] = status
+        data = prepare_patch(m, work, env, call, args.expected_new_sha256, change)
+        report["change"] = change
+        report.update(garden_patch.submit(args, data, change))
+        return report["status"]
+    return status
+
+
+def compare(m, args, expected, l2, out, call, report):
     if l2:
         actual = digest(out)
         report["l2"] = {"expected": expected, "actual": actual}
@@ -420,8 +464,144 @@ def verify(args, work, report):
     return "verified_l1" if rebuilt.get("layer1_sha256") == m["layer1_sha256"] else "mismatch"
 
 
+def root(m):
+    return next(p for p in m["packages"] if p["role"] == "root")
+
+
+def summary(m, artifact):
+    return dict(tree_sha256=root(m)["tree_sha256"], layer1_sha256=m.get("layer1_sha256"),
+                manifest_sha256=hashlib.sha256(garden_patch.encode(m)).hexdigest(),
+                artifact_sha256=artifact)
+
+
+def prepare_patch(m, work, env, call, expected_new, change):
+    pkg = root(m)
+    source = pkg["source"]
+    directory = work / "src" / pkg["name"]
+    project = directory / source["subdir"]
+    path = work / "input.diff"
+
+    def git(*argv):
+        try:
+            return run(["git", *argv], directory, env, True)
+        except CommandFailed as exc:
+            op = "diff" if argv[0] == "-c" else argv[0]
+            raise garden_patch.Rejected("patch Git operation failed: " + op) from exc
+        except Invalid as exc:
+            raise garden_patch.Rejected(str(exc)) from exc
+
+    # Stage without writing through any patch-supplied link. Send only the
+    # normalized diff against HEAD, stripping mail headers and trailing prose.
+    git("apply", "--cached", "--whitespace=nowarn", "--", str(path))
+    entries = git("ls-files", "-s", "-z").split(b"\0")
+    garden_patch.check(all(entry.startswith((b"100644 ", b"100755 ")) for entry in entries if entry),
+                       "staged Git symlink or submodule")
+    tree = git("write-tree").decode().strip()
+    match(tree, REV, "Git tree")
+    patch = git("-c", "core.quotePath=false", "diff", "--cached", "--no-renames",
+                "--no-ext-diff", "--no-textconv", "--full-index", "HEAD", "--")
+    garden_patch.check(0 < len(patch) <= LIMIT and patch.startswith(b"diff --git a/")
+                       and not re.search(rb"^(?:Binary files |diff --git [^a])", patch, re.M),
+                       "expected a nonempty Git text patch")
+    garden_patch.validate_text(patch)
+    git("read-tree", "--reset", "-u", "HEAD")
+    path.write_bytes(patch)
+    git("apply", "--index", "--whitespace=nowarn", "--", str(path))
+    garden_patch.check(git("write-tree").decode().strip() == tree, "normalized diff changed Git tree")
+    git("diff-files", "--quiet")
+    updated = copy.deepcopy(m)
+    new_hash = call("tree-hash", "--", str(project)).decode().strip()
+    match(new_hash, SHA, "updated tree")
+    garden_patch.check(new_hash != pkg["tree_sha256"], "unchanged root inputs")
+    root(updated)["tree_sha256"] = new_hash
+    # Distinct output path, same locked inputs and compiler. Reject any
+    # unexpected changes to the build recipe, toolchain or dependency graph.
+    target = work / "patched"
+    target.mkdir()
+    out = build(m, target, project, call, env)
+    actual = parse_manifest(call("provenance", "--json", "--", str(out)))
+    if "layer1_sha256" in updated:
+        updated["layer1_sha256"] = actual.get("layer1_sha256")
+    garden_patch.check(actual == updated, "patched provenance differs")
+    artifact = digest(out)
+    garden_patch.check(artifact != change["before"]["artifact_sha256"], "unchanged artifact")
+    if expected_new is not None:
+        garden_patch.check(artifact == expected_new,
+                           "patched artifact differs from --expected-new-sha256")
+    change.update(result_tree_oid=tree, patch_sha256=hashlib.sha256(patch).hexdigest(),
+                  after=summary(actual, artifact))
+    return patch
+
+
 def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    action = argv.pop(0) if argv and argv[0] in ("submit-patch", "withdraw") else None
     cli = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    if action:
+        cli.add_argument("--repo", required=True, help="HTTPS Garden repository matching the root origin")
+        cli.add_argument("--receipt-file", type=Path, required=action == "withdraw")
+    if action == "submit-patch":
+        cli.add_argument("--patch", type=Path, required=True)
+        cli.add_argument("--base-oid", help="also require this exact root commit")
+        cli.add_argument("--expected-new-sha256", help="also require this patched binary digest")
+        cli.add_argument("--title", required=True)
+        cli.add_argument("--name", required=True)
+        cli.add_argument("--email", required=True)
+        cli.add_argument("--dry-run", action="store_true")
+    if action != "withdraw":
+        replay_options(cli)
+    cli.add_argument("--json", action="store_true")
+    args = cli.parse_args(argv)
+    args.action = action
+    report = {"notice": NOTICE, "warnings": []}
+    try:
+        if action:
+            garden_patch.endpoint(args.repo)
+            try:
+                git_host(args.repo)
+            except Invalid as exc:
+                raise garden_patch.Rejected("invalid --repo URL") from exc
+        if action == "withdraw":
+            report.update(garden_patch.withdraw(args.repo, args.receipt_file))
+            status = report["status"]
+        else:
+            if action:
+                if not args.dry_run:
+                    garden_patch.check(args.receipt_file, "--receipt-file is required")
+                    garden_patch.check(not os.path.lexists(args.receipt_file),
+                                       "--receipt-file already exists")
+                    parent = args.receipt_file.parent
+                    garden_patch.check(parent.is_dir() and os.access(parent, os.W_OK | os.X_OK),
+                                       "--receipt-file requires a writable parent directory")
+                garden_patch.check(not (args.binary or args.manifest).is_symlink(), "input symlink")
+                garden_patch.check(not args.patch.is_symlink(), "patch symlink")
+            with tempfile.TemporaryDirectory(prefix="pion-repro-") as tmp:
+                status = verify(args, Path(tmp).resolve(), report)
+    except garden_patch.Rejected as exc:
+        status, report["error"] = "rejected", str(exc)
+    except Invalid as exc:
+        status, report["error"] = "rejected_invalid_manifest", str(exc)
+    except Mismatch as exc:
+        status = "mismatch"
+        report["error"] = "replay command failed" if action and isinstance(exc, CommandFailed) else str(exc)
+    except MemoryError:
+        status, report["error"] = "rejected", "insufficient memory"
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError,
+            http.client.HTTPException) as exc:
+        status = "rejected" if action else "mismatch"
+        report["error"] = "operation failed: " + type(exc).__name__
+    report["status"] = status
+    if args.json or action:
+        print(json.dumps(report, sort_keys=True))
+    else:
+        print(NOTICE)
+        for warning in report["warnings"]:
+            print("warning:", warning)
+        print(status, report.get("error", ""))
+    return 0 if status in ("verified_l1", "verified_l2", "dry_run", "pending", "withdrawn") else 1
+
+
+def replay_options(cli):
     source = cli.add_mutually_exclusive_group(required=True)
     source.add_argument("binary", nargs="?", type=Path)
     source.add_argument("--manifest", type=Path)
@@ -431,27 +611,6 @@ def main(argv=None):
     cli.add_argument("--map-local", action="append", default=[], metavar="NAME=DIR")
     cli.add_argument("--mode", choices=["auto", "l2", "l1"], default="auto")
     cli.add_argument("--env-image", metavar="REF", help="trusted preloaded image matching link.env_image")
-    cli.add_argument("--json", action="store_true")
-    args = cli.parse_args(argv)
-    report = {"notice": NOTICE, "warnings": []}
-    try:
-        with tempfile.TemporaryDirectory(prefix="pion-repro-") as tmp:
-            status = verify(args, Path(tmp).resolve(), report)
-    except Invalid as exc:
-        status, report["error"] = "rejected_invalid_manifest", str(exc)
-    except Mismatch as exc:
-        status, report["error"] = "mismatch", str(exc)
-    except (OSError, ValueError, KeyError, TypeError) as exc:
-        status, report["error"] = "mismatch", "replay failed: " + type(exc).__name__
-    report["status"] = status
-    if args.json:
-        print(json.dumps(report, sort_keys=True))
-    else:
-        print(NOTICE)
-        for warning in report["warnings"]:
-            print("warning:", warning)
-        print(status, report.get("error", ""))
-    return 0 if status in ("verified_l1", "verified_l2") else 1
 
 
 if __name__ == "__main__":
