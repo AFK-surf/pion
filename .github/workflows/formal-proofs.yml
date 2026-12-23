@@ -1,0 +1,96 @@
+name: Formal proofs
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/formal-proofs.yml'
+      - 'runtime/**'
+      - 'scripts/test-model-check.sh'
+      - 'tests/model_check/**'
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/formal-proofs.yml'
+      - 'runtime/**'
+      - 'scripts/test-model-check.sh'
+      - 'tests/model_check/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: formal-proofs-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  c11-model-check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    env:
+      GENMC_REV: 29b03a66402c4453fc77901ef3be90bb55707cd4 # v0.17.0
+    steps:
+      - name: Record job start
+        run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Restore GenMC
+        id: genmc
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ runner.temp }}/genmc-cache
+          key: genmc-noble-x64-llvm18-o1-${{ env.GENMC_REV }}
+
+      - name: Install GenMC dependencies
+        env:
+          CACHE_HIT: ${{ steps.genmc.outputs.cache-hit }}
+        run: |
+          packages="clang-18 libllvm18"
+          if [ "$CACHE_HIT" != true ]; then
+            packages="$packages g++-14 llvm-18-dev libffi-dev libedit-dev ninja-build zlib1g-dev"
+          fi
+          missing=""
+          for pkg in $packages; do
+            [ "$(dpkg-query -W -f='${Status}' "$pkg" 2>/dev/null)" = "install ok installed" ] || missing="$missing $pkg"
+          done
+          if [ -n "$missing" ]; then
+            sudo apt-get update -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 -o Acquire::Retries=2 -o DPkg::Lock::Timeout=30
+            sudo apt-get install -y --no-install-recommends -o DPkg::Lock::Timeout=30 $missing
+          fi
+
+      - name: Build pinned GenMC
+        if: steps.genmc.outputs.cache-hit != 'true'
+        run: |
+          curl -fsSL "https://codeload.github.com/MPI-SWS/genmc/tar.gz/$GENMC_REV" -o "$RUNNER_TEMP/genmc.tar.gz"
+          mkdir "$RUNNER_TEMP/genmc-src"
+          tar -xzf "$RUNNER_TEMP/genmc.tar.gz" --strip-components=1 -C "$RUNNER_TEMP/genmc-src"
+          cmake -S "$RUNNER_TEMP/genmc-src" -B "$RUNNER_TEMP/genmc-build" -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_FLAGS_RELEASE='-O1 -g0 -DNDEBUG' \
+            -DCMAKE_CXX_SCAN_FOR_MODULES=OFF \
+            -DCMAKE_CXX_COMPILER=g++-14 -DCMAKE_PREFIX_PATH=/usr/lib/llvm-18 \
+            -DCMAKE_INSTALL_PREFIX="$RUNNER_TEMP/genmc-cache" -DBUILD_TESTING=OFF
+          cmake --build "$RUNNER_TEMP/genmc-build" --target genmc --parallel "$(nproc)"
+          install -Dm755 "$RUNNER_TEMP/genmc-build/bin/genmc" "$RUNNER_TEMP/genmc-cache/bin/genmc"
+          mkdir -p "$RUNNER_TEMP/genmc-cache/include/genmc/runtime"
+          cp -R "$RUNNER_TEMP/genmc-src/lli/runtime-include/c/." "$RUNNER_TEMP/genmc-cache/include/genmc/runtime/"
+
+      - name: Check C11 runtime cases and negative mutations
+        run: GENMC="$RUNNER_TEMP/genmc-cache/bin/genmc" sh scripts/test-model-check.sh --require-genmc
+
+      - name: Save GenMC
+        if: github.ref == 'refs/heads/main' && steps.genmc.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ runner.temp }}/genmc-cache
+          key: genmc-noble-x64-llvm18-o1-${{ env.GENMC_REV }}
+
+      - name: Check 60s duration target
+        if: always()
+        run: |
+          elapsed=$(($(date +%s) - JOB_START_EPOCH))
+          if [ "$elapsed" -gt 60 ]; then
+            echo "::warning title=CI duration > 60s::c11-model-check took ${elapsed}s"
+          fi

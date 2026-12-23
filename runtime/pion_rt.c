@@ -214,14 +214,14 @@ typedef struct PionTlSlot { uint64_t val; uint64_t st; } PionTlSlot;
  * (created lazily via pthread_once on POSIX; Windows uses a .CRT$XLB TLS callback). */
 static struct {
     _Atomic uint32_t next_id, st_bound;
-#ifndef _WIN32
+#if !defined(_WIN32) && !(defined(PION_MODEL_CHECK) && defined(__GENMC__))
     uint32_t key_ok;
     pthread_once_t key_once;
     pthread_key_t key;
 #endif
 } g_tl = {
     .next_id = 1u,
-#ifndef _WIN32
+#if !defined(_WIN32) && !(defined(PION_MODEL_CHECK) && defined(__GENMC__))
     .key_once = PTHREAD_ONCE_INIT,
 #endif
 };
@@ -229,7 +229,22 @@ static struct {
 PION_HIDDEN pion_atomic_u32 pion_mt_flag = 0;
 static _Atomic uint32_t g_pion_mt = 0; /* 0 ST, 1 switching (pion_enter_mt), 2 MT; nonzero reads as MT */
 static _Atomic uint64_t g_next_tid = 2;
+#if defined(PION_MODEL_CHECK) && defined(__GENMC__)
+/* GenMC 0.17 can initialize scalar TLS, but not an aggregate TLS block. */
+static _Thread_local PionThreadTLS *pion_mc_tls;
+static inline PionThreadTLS *pion_mc_tls_state(void) {
+    if (!pion_mc_tls) {
+        static const PionThreadTLS initial;
+        pion_mc_tls = mc_malloc(sizeof(*pion_mc_tls));
+        assert(pion_mc_tls);
+        *pion_mc_tls = initial;
+    }
+    return pion_mc_tls;
+}
+#define tls_state (*pion_mc_tls_state())
+#else
 static _Thread_local PionThreadTLS tls_state;
+#endif
 
 #if !PION_TP_CACHE
 static PION_NOINLINE PION_MINSIZE PionThreadTLS *pion_tls_raw(void) {
@@ -241,20 +256,25 @@ static PION_NOINLINE PION_HOT PionThreadTLS *pion_tls_raw(void);
 static inline PionHeader *pion_hdr(void *obj) {
     return ((PionHeader *)obj) - 1;
 }
+#ifdef PION_MODEL_CHECK
+#define PION_PANIC_TAIL() abort()
+#else
+#define PION_PANIC_TAIL() for (;;) __asm__ volatile("nop")
+#endif
 static void pion_finish_panic(const char *msg, const char *file, int32_t line, int print);
 PION_MINSIZE void pion_panic(const char *msg, const char *file, int32_t line) {
     pion_finish_panic(msg ? msg : "", file ? file : "<unknown>", line, 1);
-    for (;;) __asm__ volatile("nop");
+    PION_PANIC_TAIL();
 }
 /* Panic entry points end in a spin after pion_finish_panic (see there), never in
- * a call: the line numbers below are kept, pion_die's __LINE__ is in its message. */
+ * a call: the runtime panic line numbers are fixed for reproducible artifacts. */
 
 /* A fixed name, not __FILE__: the absolute build path would make
  * libpionrt.a's size (and bytes) depend on where the tree is checked out. */
 #define PION_RT_FILE "pion_rt.c"
 static inline const char *pion_error_message(unsigned offset);
 static _Noreturn PION_NOINLINE PION_MINSIZE void pion_die(unsigned offset) {
-    pion_finish_panic(pion_error_message(offset), PION_RT_FILE, __LINE__, 1); for (;;) __asm__ volatile("nop");
+    pion_finish_panic(pion_error_message(offset), PION_RT_FILE, 257, 1); PION_PANIC_TAIL();
 }
 
 /* Pass byte offsets on panic edges. A single base relocation in pion_die
@@ -326,13 +346,24 @@ PION_MINSIZE void pion_set_panic_hook(PionPanicHook hook) {
 }
 
 static PION_NOINLINE PION_MINSIZE void pion_finish_panic(const char *msg, const char *file, int32_t line, int print) {
+#if defined(PION_MODEL_CHECK) && defined(__GENMC__)
+    (void)print;
+#else
     if (print) fprintf(stderr, "pion panic at %s:%d: %s\n", file, (int)line, msg);
     fflush(stderr); PION_PROF_PANIC_FLUSH();
+#endif
     PionPanicHook hook = atomic_exchange_explicit(&g_pion_panic_hook, NULL, memory_order_acq_rel);
     if (hook) hook(msg, file, line);
+#ifdef PION_MODEL_CHECK
+#ifdef __GENMC__
+    assert(0 && "unexpected pion runtime panic");
+#endif
+    abort();
+#else
     void (*volatile do_abort)(void) = abort;
     do_abort();
     __asm__ volatile("nop");
+#endif
 }
 
 PION_MINSIZE void pion_panic_oob(int64_t idx, int64_t len) {
@@ -350,8 +381,8 @@ PION_MINSIZE void pion_panic_oob(int64_t idx, int64_t len) {
         fprintf(stderr, fmt, idx, len);
         msg = "index out of bounds";
     }
-    pion_finish_panic(msg, PION_RT_FILE, __LINE__, 0);
-    for (;;) __asm__ volatile("nop");
+    pion_finish_panic(msg, PION_RT_FILE, 353, 0);
+    PION_PANIC_TAIL();
 }
 
 PION_MINSIZE void pion_debug_assert(int32_t cond, void *msg_str, const char *file, int32_t line) {
@@ -436,6 +467,9 @@ typedef struct PionThreadExit {
 #if PION_TP_CACHE
 
 static PION_ALWAYS_INLINE uintptr_t pion_hw_tp(void) {
+#ifdef PION_MODEL_CHECK
+    return pion_mc_tp_read();
+#else
     uintptr_t tp;
 #if defined(__aarch64__) && defined(__linux__)
     __asm__("mrs %0, tpidr_el0" : "=r"(tp));
@@ -445,6 +479,7 @@ static PION_ALWAYS_INLINE uintptr_t pion_hw_tp(void) {
 #error "PION_TP_CACHE requires Linux/Android aarch64 or Linux x86_64"
 #endif
     return tp;
+#endif
 }
 
 typedef struct {
@@ -503,7 +538,7 @@ static PION_NOINLINE PION_HOT PionThreadTLS *pion_tls_raw(void) {
 
 static void pion_thread_exit(void *arg);
 
-#ifndef _WIN32
+#if !defined(_WIN32) && !(defined(PION_MODEL_CHECK) && defined(__GENMC__))
 static PION_COLD PION_MINSIZE void pion_tl_key_init(void) {
     g_tl.key_ok = pthread_key_create(&g_tl.key, pion_thread_exit) == 0;
 }
@@ -520,7 +555,7 @@ static inline void pion_tls_attach(PionThreadTLS *tls) {
 #if PION_USE_SLAB
     ed->slab = tls->slab;
 #endif
-#ifndef _WIN32
+#if !defined(_WIN32) && !(defined(PION_MODEL_CHECK) && defined(__GENMC__))
     pthread_once(&g_tl.key_once, pion_tl_key_init);
     if (!g_tl.key_ok || pthread_setspecific(g_tl.key, ed) != 0) pion_oom();
 #endif
@@ -2910,7 +2945,11 @@ static PION_NOINLINE PION_HOT void pion_rc_dec_slow(void *obj) {
 #ifdef PION_PROF
     uint16_t prof_tag = hdr->type_tag;
 #endif
+#if defined(PION_MODEL_CHECK) && MC_MUTANT == 2
+    if (atomic_fetch_sub_explicit(&hdr->shared_rc, 1, memory_order_relaxed) == 1) {
+#else
     if (atomic_fetch_sub_explicit(&hdr->shared_rc, 1, memory_order_acq_rel) == 1) {
+#endif
 #ifdef PION_PROF
         if (PION_PROF_ACTIVE(PION_PROF_RC)) pion_prof_on_rc_dec(prof_tag, 1, 0);
 #endif
@@ -2958,7 +2997,7 @@ PION_NOINLINE PION_HOT void pion_rc_dec(void *obj) {
  * section (ELF, COFF) or atom (Mach-O), so a program links only the ones it calls.
  * On ELF and Mach-O they are hidden. Lazy binding through a PLT entry
  * (glibc saves x0-x9 only) would clobber x10-x15 before the stub reads xN. */
-#if defined(__aarch64__)
+#if !defined(PION_MODEL_CHECK) && defined(__aarch64__)
 #ifdef _WIN32
 #define PION_RCSTUB(op, n) \
     PION_COFF_RCSTUB("pion_rc_" #op "_x" #n, ".p2align 2\n") \
@@ -2999,7 +3038,7 @@ __asm__(PION_RCSTUBS_BEGIN
  * On ELF they are hidden: a call never goes through a PLT entry, whose lazy
  * binding may clobber registers that carry no argument before the stub
  * reads <reg>. Only direct calls reach them, so no endbr64. */
-#if defined(__x86_64__) && defined(_WIN32)
+#if !defined(PION_MODEL_CHECK) && defined(__x86_64__) && defined(_WIN32)
 #define PION_WIN_RCSTUB(op, r) \
     PION_COFF_RCSTUB("pion_rc_" #op "_" #r, "") \
     "movq %" #r ", %rcx\njmp pion_rc_" #op "\n"
@@ -3010,7 +3049,7 @@ __asm__(
     PION_WIN_RCSTUB2(rbx) PION_WIN_RCSTUB2(r12) PION_WIN_RCSTUB2(r13) PION_WIN_RCSTUB2(r14)
     PION_WIN_RCSTUB2(r15)
     ".text\n");
-#elif defined(__x86_64__) && !defined(__APPLE__)
+#elif !defined(PION_MODEL_CHECK) && defined(__x86_64__) && !defined(__APPLE__)
 #define PION_X64_RCSTUB(op, r) \
     ".section .text.pion_rc_" #op "_" #r ",\"ax\",@progbits\n" \
     ".globl pion_rc_" #op "_" #r "\n.hidden pion_rc_" #op "_" #r "\n" \
@@ -3229,7 +3268,7 @@ PION_NOINLINE PION_COLD PION_MINSIZE void *pion_box5(uint32_t meta, uint64_t v0,
     PION_HIDDEN PION_NOINLINE PION_MINSIZE void *pion_box##n##_m##hex(PION_BOX_PARAMS##n) { \
         return target(PION_BOX_ARGS##n, meta); \
     }
-#if defined(__aarch64__)
+#if !defined(PION_MODEL_CHECK) && defined(__aarch64__)
 #ifdef _WIN32
 #define PION_BOX_ASM(n, hex, meta, target, a64, x64, w64) \
     PION_COFF_RCSTUB("pion_box" #n "_m" #hex, ".p2align 2\n") \
@@ -3254,7 +3293,7 @@ PION_NOINLINE PION_COLD PION_MINSIZE void *pion_box5(uint32_t meta, uint64_t v0,
 #define PION_BOX_ASM_END ".popsection\n"
 #endif
 __asm__(PION_BOX_ASM_BEGIN PION_BOX_SPECS(PION_BOX_ASM) PION_BOX_ASM_END);
-#elif defined(__x86_64__) && defined(_WIN32)
+#elif !defined(PION_MODEL_CHECK) && defined(__x86_64__) && defined(_WIN32)
 /* Win64: slots in rcx, rdx, r8, r9, then the stack; n = 2, 3 put meta in a
  * register and tail-branch, n = 4, 5 are C entries (meta on the stack). */
 #define PION_BOX_ASM_W2(n, hex, meta, target, a64, x64, w64) \
@@ -3272,7 +3311,7 @@ __asm__(PION_BOX_SPECS(PION_BOX_ASM_W) ".text\n");
 #define PION_BOX_C_W5 PION_BOX_C_STUB
 #define PION_BOX_C_W(n, hex, meta, target, a64, x64, w64) PION_BOX_C_W##n(n, hex, meta, target)
 PION_BOX_SPECS(PION_BOX_C_W)
-#elif defined(__x86_64__) && !defined(__APPLE__)
+#elif !defined(PION_MODEL_CHECK) && defined(__x86_64__) && !defined(__APPLE__)
 /* x86_64 ELF: hidden, so a call never goes through a PLT entry; only direct
  * calls reach them, so no endbr64. */
 #define PION_BOX_ASM(n, hex, meta, target, a64, x64, w64) \
@@ -3287,11 +3326,11 @@ __asm__(".pushsection .text\n" PION_BOX_SPECS(PION_BOX_ASM) ".popsection\n");
 PION_BOX_SPECS(PION_BOX_C)
 #undef PION_BOX_C
 #endif
-#if defined(__aarch64__)
+#if !defined(PION_MODEL_CHECK) && defined(__aarch64__)
 #undef PION_BOX_ASM
 #undef PION_BOX_ASM_BEGIN
 #undef PION_BOX_ASM_END
-#elif defined(__x86_64__) && defined(_WIN32)
+#elif !defined(PION_MODEL_CHECK) && defined(__x86_64__) && defined(_WIN32)
 #undef PION_BOX_ASM_W2
 #undef PION_BOX_ASM_W3
 #undef PION_BOX_ASM_W4
@@ -3302,7 +3341,7 @@ PION_BOX_SPECS(PION_BOX_C)
 #undef PION_BOX_C_W4
 #undef PION_BOX_C_W5
 #undef PION_BOX_C_W
-#elif defined(__x86_64__) && !defined(__APPLE__)
+#elif !defined(PION_MODEL_CHECK) && defined(__x86_64__) && !defined(__APPLE__)
 #undef PION_BOX_ASM
 #endif
 #undef PION_BOX_C_STUB
@@ -3344,6 +3383,10 @@ PION_MINSIZE void pion_enter_mt(void) {
         g_imm_roots.len = 0u;
         g_imm_roots.cap = 0u;
         void **p = roots;
+#if defined(PION_MODEL_CHECK) && MC_MUTANT == 1
+        atomic_store_explicit(&g_pion_mt, 2u, memory_order_release);
+        PION_MC_JITTER();
+#endif
         while (n--) {
             /* Deep-freeze reachable children (keeping ST-populated entries
              * reclaimable when later removed), then immortalize only the root. */
@@ -3355,18 +3398,24 @@ PION_MINSIZE void pion_enter_mt(void) {
         }
         pion_rt_free(roots);
         if (!own) tls->tid = 0u;
+#if !defined(PION_MODEL_CHECK) || MC_MUTANT != 1
         atomic_store_explicit(&g_pion_mt, 2u, memory_order_release);
+#endif
         return;
     }
     /* Another thread is switching: its roots are not all immortal yet. The
      * switch calls only freeze functions, which never enter here. */
     while (st != 2u) {
-#ifdef _WIN32
+#if defined(PION_MODEL_CHECK)
+        PION_MC_SPIN_ASSUME((st = atomic_load_explicit(&g_pion_mt, memory_order_acquire)) == 2u);
+#elif defined(_WIN32)
         Sleep(0);
 #else
         sched_yield();
 #endif
+#if !defined(PION_MODEL_CHECK) || !defined(__GENMC__)
         st = atomic_load_explicit(&g_pion_mt, memory_order_acquire);
+#endif
     }
 }
 
@@ -3514,7 +3563,9 @@ PION_MINSIZE void pion_once_call(uint32_t *guard, void (*init_fn)(void)) {
             }
             continue;
         }
-#ifdef _WIN32
+#if defined(PION_MODEL_CHECK)
+        PION_MC_SPIN_ASSUME(atomic_load_explicit(ag, memory_order_acquire) == 1u);
+#elif defined(_WIN32)
         Sleep(0);
 #else
         sched_yield();
@@ -4989,7 +5040,9 @@ static __attribute__((noinline)) PION_MINSIZE void pion_strbuf_grow(PionStrBuf *
     if (!h->drop_fn) {
         PionDropFn df = pion_strbuf_drop;
 #if defined(__GNUC__) || defined(__clang__)
+#ifndef PION_MODEL_CHECK
         __asm__("" : "+r"(df));
+#endif
 #endif
         h->drop_fn = df;
     }
@@ -5356,7 +5409,9 @@ static PION_NOINLINE PION_MINSIZE void pion_arr_reserve(PionArray *a, int64_t mi
     if (!h->drop_fn) {
         PionDropFn df = pion_arr_drop;
 #if defined(__GNUC__) || defined(__clang__)
+#ifndef PION_MODEL_CHECK
         __asm__("" : "+r"(df));
+#endif
 #endif
         h->drop_fn = df;
     }
@@ -5695,7 +5750,7 @@ static inline uint64_t pion_wymix(uint64_t a, uint64_t b) {
 #endif
 }
 
-#if defined(__GNUC__) || defined(__clang__)
+#if (defined(__GNUC__) || defined(__clang__)) && !(defined(PION_MODEL_CHECK) && defined(__GENMC__))
 static PION_MINSIZE __attribute__((constructor)) void pion_rt_init_hash_seed(void) {
     const char *env = getenv("PION_HASH_SEED");
     uint64_t s0, mix_arg;
@@ -6056,17 +6111,29 @@ typedef HANDLE pion_thread_t;
 #define pion_cv_broadcast(c) WakeAllConditionVariable(c)
 #else
 typedef pthread_mutex_t pion_mu_t;
+#if defined(PION_MODEL_CHECK) && defined(__GENMC__)
+typedef McCond pion_cv_t;
+#else
 typedef pthread_cond_t pion_cv_t;
+#endif
 typedef pthread_t pion_thread_t;
 #define pion_mu_init(m)      pthread_mutex_init((m), NULL)
 #define pion_mu_destroy(m)   pthread_mutex_destroy(m)
 #define pion_mu_lock(m)      pthread_mutex_lock(m)
 #define pion_mu_unlock(m)    pthread_mutex_unlock(m)
+#if defined(PION_MODEL_CHECK) && defined(__GENMC__)
+#define pion_cv_init(c)      mc_cv_init(c)
+#define pion_cv_destroy(c)   mc_cv_destroy(c)
+#define pion_cv_wait(c, m)   mc_cv_wait((c), (m))
+#define pion_cv_signal(c)    mc_cv_wake((c), 0)
+#define pion_cv_broadcast(c) mc_cv_wake((c), 1)
+#else
 #define pion_cv_init(c)      pthread_cond_init((c), NULL)
 #define pion_cv_destroy(c)   pthread_cond_destroy(c)
 #define pion_cv_wait(c, m)   pthread_cond_wait((c), (m))
 #define pion_cv_signal(c)    pthread_cond_signal(c)
 #define pion_cv_broadcast(c) pthread_cond_broadcast(c)
+#endif
 #endif
 
 /* Before a thread blocks (a sleep, a channel receive): flush its slab caches
@@ -6230,11 +6297,15 @@ PION_MINSIZE void pion_scope_spawn(void *scope_ptr, void (*fn)(void *env), void 
      * RLIMIT_STACK (2 MiB when unlimited), so deep recursion such as
      * pionc's parallel check+emit hit the guard page. Never fall back to a
      * smaller default stack: any attribute failure is fatal. */
+#if defined(PION_MODEL_CHECK) && defined(__GENMC__)
+    int rc = pthread_create(&th, NULL, pion_spawn_trampoline, node);
+#else
     pthread_attr_t attr;
     if (pthread_attr_init(&attr) != 0) PION_FAIL(spawn_failed);
     int rc = pthread_attr_setstacksize(&attr, 8u * 1024u * 1024u);
     if (rc == 0) rc = pthread_create(&th, &attr, pion_spawn_trampoline, node);
     pthread_attr_destroy(&attr);
+#endif
     if (rc != 0) PION_FAIL(spawn_failed);
 #endif
 
@@ -6286,7 +6357,7 @@ PION_MINSIZE static void pion_chan_drop(void *payload) {
 PION_MINSIZE void *pion_chan_new(int64_t cap, int32_t elem_is_obj) {
     PionChannel *c = (PionChannel *)pion_alloc((uint32_t)sizeof(PionChannel), PION_TAG_CHANNEL, pion_chan_drop);
     pion_mu_init(&c->mu);
-#if defined(__linux__)
+#if defined(__linux__) && !(defined(PION_MODEL_CHECK) && defined(__GENMC__))
     pthread_condattr_t attr;
     pthread_condattr_init(&attr);
     pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
@@ -6404,7 +6475,11 @@ static PION_NOINLINE PION_MINSIZE int32_t pion_chan_recv_impl(
                 uint64_t ns = (uint64_t)dl.tv_nsec + chunk_us * 1000ULL;
                 dl.tv_sec += (time_t)(ns / 1000000000ULL);
                 dl.tv_nsec = (long)(ns % 1000000000ULL);
+#if defined(PION_MODEL_CHECK) && defined(__GENMC__)
+                abort(); /* model harnesses use the blocking API */
+#else
                 (void)pthread_cond_timedwait(&c->not_empty, &c->mu, &dl);
+#endif
 #endif
             }
             c->recv_waiters--;
@@ -6475,7 +6550,11 @@ PION_MINSIZE int32_t pion_chan_try_drain(void *ch_ptr, void *arr_ptr, int64_t ma
     }
     c->count -= n;
     /* n slots freed: wake every blocked sender (one signal would strand the rest). */
+#if defined(PION_MODEL_CHECK) && MC_MUTANT == 4
+    if (c->send_waiters) pion_cv_signal(&c->not_full);
+#else
     if (c->send_waiters) pion_cv_broadcast(&c->not_full);
+#endif
     pion_mu_unlock(&c->mu);
     return (int32_t)n;
 }
@@ -6564,7 +6643,9 @@ static PION_NOINLINE PION_MINSIZE void pion_mutex_set_impl(void *m_ptr, int64_t 
     }
     m->val = new_val;
     if (unlock) {
+#if !defined(PION_MODEL_CHECK) || MC_MUTANT != 3
         atomic_store_explicit(&m->owner_tid, 0u, memory_order_relaxed);
+#endif
         pion_mu_unlock(&m->mu);
     } else if (!owned) {
         pion_mu_unlock(&m->mu);
