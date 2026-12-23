@@ -4646,6 +4646,28 @@ fn pir_emit_return_expr(pe : PirEmit, ret_e : Option[LExpr], copy_param~ : Bool 
       Some(LStruct(_, fields, _)) =>
         match qbe_sret_val_struct_info(g, ret_ty) {
           Some(si) => {
+            match pir_const_val_struct_sym(g, si, fields, ret_ty, true) {
+              Some(hdr_sym) => {
+                let iv = pir_emit_immortal_add24(g, hdr_sym, ret_ty, true)
+                pe.flat_field_vals.set("!imm:" + iv.reg, "")
+                pir_emit_ret_epilogue(pe, qbe_emit_sret_val_struct_pass_or_copy(g, iv.reg, ret_ty, si), ret_ty, moved)
+                return
+              }
+              None => ()
+            }
+            let (ub, ucopy, n_copy) = pir_struct_update_copy_slots(pe, si, fields, ret_ty)
+            let diff_i = pir_can_noop_update_val_struct(pe, si, ub, ucopy, n_copy, qbe_struct_has_inline_field(g, si))
+            if diff_i >= 0 {
+              let ub_temps : Array[(String, Ty)] = []
+              let ub_reg = pir_emit_expr_borrowed(pe, LVar(ub, ret_ty), ub_temps).reg
+              if pir_val_struct_noop_reg_ok(pe, ub_reg) {
+                let bt : Array[(String, Ty)] = []
+                let new_reg = pir_coerce_borrowed(pe, pir_emit_expr_borrowed(pe, fields[diff_i], bt), si.field_tys[diff_i], bt)
+                pir_emit_ret_epilogue(pe, pir_emit_val_struct_noop_update(pe, si, ret_ty, ub_reg, diff_i, new_reg, true, ub_temps, bt), ret_ty, moved)
+                return
+              }
+              pir_drop_temps(pe, ub_temps)
+            }
             let fregs : Array[String] = []
             let mut i = 0
             while i < fields.length() && i < si.field_tys.length() {
@@ -4662,7 +4684,7 @@ fn pir_emit_return_expr(pe : PirEmit, ret_e : Option[LExpr], copy_param~ : Bool 
           Some(si) => {
             let temps : Array[(String, Ty)] = []
             let rv = pir_emit_expr_borrowed(pe, e, temps)
-            let is_stk = g.immortal_regs.contains(rv.reg) || (match e {
+            let is_stk = (g.immortal_regs.contains(rv.reg) && !pe.flat_field_vals.contains("!imm:" + rv.reg)) || (match e {
               LVar(vn, _) => pe.noescape_local_aggs.contains(vn) || (copy_param && qbe_is_sret_val_copy_param(pe, vn))
               _ => false
             })

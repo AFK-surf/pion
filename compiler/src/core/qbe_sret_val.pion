@@ -417,6 +417,67 @@ fn qbe_emit_copy_sret_val_struct(
   }
 }
 
+///| Emits single-field `val struct` no-op update fast path (`is_sret` writes `%__sret` directly when non-null).
+fn pir_emit_val_struct_noop_update(
+  pe : PirEmit, sinfo : StructInfo, ty : Ty, ub_reg : String, diff_i : Int, new_reg : String,
+  is_sret : Bool, ub_temps : Array[(String, Ty)], bt : Array[(String, Ty)],
+) -> String {
+  let (g, n, dfty) = (pe.g, sinfo.field_names.length(), sinfo.field_tys[diff_i])
+  let (payload_sz, new_rc) = (n * 8, pir_needs_rc(g, dfty) && new_reg != "0" && !g.immortal_regs.contains(new_reg))
+  let fill = fn(dst : String) -> Unit {
+    let rc_slots : Array[Int] = []; let slot_vals : Array[String] = []
+    let mut k = 0
+    while k < n { slot_vals.push(""); k = k + 1 }
+    if n >= PIR_STRUCT_MEMCPY_MIN {
+      qbe_emit(g, if g.target_wasm { "blit " + ub_reg + ", " + dst + ", " + payload_sz.to_string() } else { "call $memcpy(l " + dst + ", l " + ub_reg + ", l " + payload_sz.to_string() + ")" })
+    } else {
+      k = 0
+      while k < n {
+        if k != diff_i {
+          let t = qbe_tmp(g)
+          qbe_emit3(g, t, " =l loadl ", pir_off_ptr(g, ub_reg, k * 8)); qbe_emit4(g, "storel ", t, ", ", pir_off_ptr(g, dst, k * 8)); slot_vals[k] = t
+        }
+        k = k + 1
+      }
+    }
+    qbe_store_heap_slot(g, new_reg, pir_off_ptr(g, dst, diff_i * 8), dfty)
+    if new_rc { slot_vals[diff_i] = new_reg }
+    k = 0
+    while k < n { if (if k == diff_i { new_rc } else { pir_needs_rc(g, sinfo.field_tys[k]) }) { rc_slots.push(k) }; k = k + 1 }
+    if g.prof_sites {
+      for s in rc_slots { let fty = sinfo.field_tys[s]; qbe_rc_inc(g, if slot_vals[s].length() > 0 { slot_vals[s] } else { qbe_load_heap_slot(g, pir_off_ptr(g, dst, s * 8), fty) }, fty) }
+    } else if rc_slots.length() > 0 { qbe_emit_rc_inc_mask_for_slots(g, dst, rc_slots, slot_vals, sinfo.field_tys) }
+  }
+  let (l_hit, l_alloc, l_done, tl_mark) = (qbe_lbl(g, "upd_hit"), qbe_lbl(g, "upd_alloc"), qbe_lbl(g, "upd_done"), g.tl_regs.length())
+  let preds : Array[String] = []; let pvals : Array[String] = []
+  if is_sret {
+    let (l_chk, l_sret, is_null) = (qbe_lbl(g, "upd_chk"), qbe_lbl(g, "upd_sret"), qbe_tmp(g))
+    qbe_emit(g, is_null + " =w ceql %__sret, 0"); qbe_emit_term_jnz(g, is_null, l_chk, l_sret)
+    qbe_emit_lbl(g, l_sret); pir_clear_oob_cache(pe); fill("%__sret"); pir_tl_trunc(g, tl_mark)
+    preds.push(g.cur_lbl); pvals.push("%__sret"); qbe_emit_term2(g, "jmp ", l_done)
+    qbe_emit_lbl(g, l_chk); pir_clear_oob_cache(pe)
+  }
+  let (off_ptr, eq) = (pir_off_ptr(g, ub_reg, diff_i * 8), qbe_tmp(g))
+  if qbe_is_double_ty(dfty) {
+    let old_l = qbe_tmp(g); qbe_emit3(g, old_l, " =l loadl ", off_ptr); qbe_emit(g, eq + " =w ceql " + old_l + ", " + qbe_as_l(g, qval(new_reg, TDouble)))
+  } else if qbe_is_float_ty(dfty) {
+    let (old_w, new_w) = (qbe_tmp(g), qbe_tmp(g))
+    let ft = if qbe_is_temp_reg(new_reg) { new_reg } else { let t = qbe_tmp(g); qbe_emit(g, t + " =s copy " + new_reg); t }
+    qbe_emit3(g, old_w, " =w loaduw ", off_ptr); qbe_emit3(g, new_w, " =w cast ", ft); qbe_emit(g, eq + " =w ceqw " + old_w + ", " + new_w)
+  } else if qbe_is_int32_ty(dfty) || qbe_is_uint32_ty(dfty) {
+    qbe_emit(g, eq + " =w ceqw " + qbe_load_heap_slot(g, off_ptr, dfty) + ", " + new_reg)
+  } else {
+    let old_l = qbe_tmp(g); qbe_emit3(g, old_l, " =l loadl ", off_ptr); qbe_emit(g, eq + " =w ceql " + old_l + ", " + new_reg)
+  }
+  qbe_emit_term_jnz(g, eq, l_hit, l_alloc)
+  qbe_emit_lbl(g, l_hit); pir_clear_oob_cache(pe); qbe_rc_inc(g, ub_reg, ty); pir_tl_trunc(g, tl_mark)
+  preds.push(g.cur_lbl); pvals.push(ub_reg); qbe_emit_term2(g, "jmp ", l_done)
+  qbe_emit_lbl(g, l_alloc); pir_clear_oob_cache(pe); let box_reg = qbe_alloc_sret_val_struct_box(g, sinfo)
+  fill(box_reg); pir_tl_trunc(g, tl_mark); preds.push(g.cur_lbl); pvals.push(box_reg); qbe_emit_term2(g, "jmp ", l_done)
+  qbe_emit_lbl(g, l_done); pir_clear_oob_cache(pe); let res = pir_emit_multi_phi(g, ty, preds, pvals)
+  pir_drop_temps(pe, bt); pir_drop_temps(pe, ub_temps); res
+}
+
 ///|
 fn qbe_emit_sret_val_struct_pass_or_copy(
   g : QbeGen,

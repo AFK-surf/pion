@@ -565,7 +565,16 @@ fn pir_can_stack_alloc_agg(
     None => ()
   }
   match e {
-    LStruct(_, _, ty) | LTuple(_, ty) if !pod_only => pir_ty_is_stack_agg_param(g, ty)
+    LTuple(_, ty) if !pod_only => pir_ty_is_stack_agg_param(g, ty)
+    LStruct(_, fields, ty) if !pod_only =>
+      pir_ty_is_stack_agg_param(g, ty) &&
+      !(match ty {
+        TStruct(sn, sargs) => match pir_lookup_struct_info_inst(g, sn, sargs) {
+          Some(si) => pir_const_val_struct_sym(g, si, fields, ty, false) is Some(_)
+          None => false
+        }
+        _ => false
+      })
     LCtor("Option", "Some", args, ty) if !pod_only => args.length() == 1 && pir_ty_is_stack_agg_param(g, ty)
     LPure("Pion.Map.get", args, ty) if !pod_only => args.length() == 2 && qbe_sret_result_tys(g, ty) is Some(_)
     LCtor(ek, vname, args, ty) =>
@@ -2243,6 +2252,100 @@ let PIR_STRUCT_COPY_MIN : Int = 4
 /// Copied slots from which one `memcpy` / `memory.copy` beats raw slot copies.
 let PIR_STRUCT_MEMCPY_MIN : Int = 11
 
+///| Emits/probes deduplicated static immortal `$__pion_imm_<pkg><hash8>_hdr` for constant non-packed `val struct`.
+fn pir_const_val_struct_sym(g : QbeGen, sinfo : StructInfo, fields : Array[LExpr], ty : Ty, emit : Bool) -> Option[String] {
+  if !sinfo.decl.is_val || g.live_tparams.length() > 0 || qbe_is_packed_val_ty(g, ty) || qbe_struct_has_inline_field(g, sinfo) { return None }
+  let n = sinfo.field_tys.length()
+  if n < 1 || fields.length() != n { return None }
+  let mut pass = if emit { 0 } else { 1 }
+  let words = StringBuilder()
+  let mut has_reloc = false
+  while pass < 2 {
+    let do_emit = emit && pass == 1
+    let mut i = 0
+    while i < n {
+      if sinfo.field_muts[i] { return None }
+      let rfty = subst_ty(sinfo.field_tys[i], g.cur_type_subst)
+      let word = match fields[i] {
+        LLit(k, raw, _) | LUn("-", LLit(k, raw, _), _) => {
+          let is_neg = fields[i] is LUn(_, _, _)
+          match pir_fmt_const_scalar(g, rfty, k, raw, is_neg, true, do_emit) {
+            Some(w) => Some(w)
+            None => match (rfty, k) {
+              (TInt8, "int8") | (TInt8, "int") => Some("l " + (((if is_neg { 0L - qbe_parse_int64_lit(raw) } else { qbe_parse_int64_lit(raw) }) << 56) >> 56).to_string())
+              (TFloat, "float") | (TFloat, "double") => {
+                let c = qbe_clean_float_lit(raw)
+                if is_neg && c.starts_with("-") { None } else { Some("s s_" + (if is_neg { "-" } else { "" }) + c + ", w 0") }
+              }
+              _ => None
+            }
+          }
+        }
+        LCtor("Option", "None", cargs, _) if cargs.length() == 0 => match rfty {
+          TOption(inner) => if qbe_is_niche_opt_inner(g, inner) || qbe_is_packed_opt_inner(g, inner) { Some("l 0") } else { if do_emit { g.need_none_const = true }; Some("l $pion_none_hdr + 24") }
+          _ => None
+        }
+        LCtor(ek, vname, cargs, _) if cargs.length() == 0 && ek != "Option" && ek != "Result" => match rfty {
+          TEnum(en, ea) => match (match pir_lookup_enum_variant_inst(g, en, ea, vname) { Some(x) => Some(x); None => pir_lookup_enum_variant_inst(g, ek, ea, vname) }) {
+            Some((einfo, tag, _)) => {
+              let layout = qbe_enum_layout_for_info(einfo)
+              if layout.is_unit_only { Some("l " + (tag + 1).to_string()) }
+              else if layout.is_niche { Some("l 0") }
+              else if do_emit { Some("l " + qbe_register_enum_const(g, pir_strip_local_pkg_name(g, en), vname, tag) + " + 24") }
+              else { Some("l $") }
+            }
+            None => None
+          }
+          _ => None
+        }
+        LStruct(_, sub_fields, _) => match rfty {
+          TStruct(sn, sargs) => match pir_lookup_struct_info_inst(g, sn, sargs) {
+            Some(sub_si) => match pir_const_val_struct_sym(g, sub_si, sub_fields, rfty, do_emit) { Some(sh) => Some("l " + sh + " + 24"); None => None }
+            None => None
+          }
+          _ => None
+        }
+        _ => None
+      }
+      match word {
+        Some(w) => if do_emit { if i > 0 { words.write_string(", ") }; words.write_string(w); if w.contains("$") { has_reloc = true } }
+        None => return None
+      }
+      i = i + 1
+    }
+    pass = pass + 1
+  }
+  if !emit { return Some("") }
+  let words_s = words.to_string()
+  let vkey = "vs|" + (if has_reloc { "d|" } else { "r|" }) + words_s
+  match g.imm_words_syms.get(vkey) { Some(existing) => return Some(existing); None => () }
+  let hdr_sym = "$" + qbe_imm_data_sym(g, vkey) + "_hdr"
+  g.i32_literal_tables.push((if has_reloc { "" } else { "section \".rodata\" " }) + "data " + hdr_sym + " = align 8 { w 0, w 0, w 1, h 4, h 11, l 0, " + words_s + " }\n")
+  g.imm_words_syms.set(vkey, hdr_sym)
+  Some(hdr_sym)
+}
+
+///| Sole overwritten field index for single-field `val struct` no-op update fast path, else `-1`.
+fn pir_can_noop_update_val_struct(pe : PirEmit, sinfo : StructInfo, ub : String, ucopy : Array[Bool], n_copy : Int, has_inline : Bool) -> Int {
+  let n = sinfo.field_names.length()
+  if !sinfo.decl.is_val || has_inline || pe.g.live_tparams.length() > 0 || ub.length() == 0 || n_copy != n - 1 || ucopy.length() != n { return -1 }
+  let root = pe.var_aliases.get(ub).unwrap_or(ub)
+  if pe.noescape_local_aggs.contains(ub) || pe.noescape_local_aggs.contains(root) ||
+    pe.flat_elem_ptrs.contains(ub) || pe.flat_elem_ptrs.contains(root) ||
+    pe.ephemeral_borrows.contains(ub) || pe.ephemeral_borrows.contains(root) ||
+    pe.mut_vars.contains(ub) || pe.mut_vars.contains(root) ||
+    pe.g.boxed_mut_vars.contains(ub) || pe.g.boxed_mut_vars.contains(root) { return -1 }
+  for p in pe.lfn.params { if p.name == ub || p.name == root { return -1 } }
+  let mut i = 0
+  while i < n { if !ucopy[i] { return if sinfo.field_tys[i] is TUnit { -1 } else { i } }; i = i + 1 }
+  -1
+}
+
+///| Guard ensuring `ub_reg` is safe to reuse (never an inline POD or stack immortal object).
+fn pir_val_struct_noop_reg_ok(pe : PirEmit, ub_reg : String) -> Bool {
+  ub_reg != "0" && !pe.g.inline_pod_regs.contains(ub_reg) && (!pe.g.immortal_regs.contains(ub_reg) || pe.flat_field_vals.contains("!imm:" + ub_reg))
+}
+
 ///|
 /// Emits a heap-allocated `LStruct` with move-elision and native chunked
 /// `$pion_rc_inc_mask` batching for borrowed RC fields.
@@ -2250,6 +2353,14 @@ fn pir_emit_heap_struct_moving(
   pe : PirEmit, sinfo : StructInfo, fields : Array[LExpr], ty : Ty, min_depth : Int, moved : Array[(Int, Int)],
 ) -> QbeVal {
   let g = pe.g
+  match pir_const_val_struct_sym(g, sinfo, fields, ty, true) {
+    Some(hdr_sym) => {
+      let v = pir_emit_immortal_add24(g, hdr_sym, ty, true)
+      pe.flat_field_vals.set("!imm:" + v.reg, "")
+      return v
+    }
+    None => ()
+  }
   let n_fields = sinfo.field_names.length()
   let has_inline = qbe_struct_has_inline_field(g, sinfo)
   let (offs, inlines, payload_sz) = if has_inline {
@@ -2270,6 +2381,12 @@ fn pir_emit_heap_struct_moving(
   // A boxed or `mut` base may come back as an owned temp: held until retained.
   let ub_temps : Array[(String, Ty)] = []
   let ub_reg = if ub.length() > 0 { pir_emit_expr_borrowed(pe, LVar(ub, ty), ub_temps).reg } else { "" }
+  let diff_i = pir_can_noop_update_val_struct(pe, sinfo, ub, ucopy, n_copy, has_inline)
+  if diff_i >= 0 && pir_val_struct_noop_reg_ok(pe, ub_reg) {
+    let bt : Array[(String, Ty)] = []
+    let new_reg = pir_coerce_borrowed(pe, pir_emit_expr_borrowed(pe, fields[diff_i], bt), sinfo.field_tys[diff_i], bt)
+    return qval(pir_emit_val_struct_noop_update(pe, sinfo, ty, ub_reg, diff_i, new_reg, false, ub_temps, bt), ty)
+  }
   let mut i = 0
   while i < n_fields {
     let fty = sinfo.field_tys[i]
