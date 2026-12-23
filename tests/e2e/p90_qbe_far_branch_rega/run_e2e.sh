@@ -10,6 +10,8 @@
 #       hot-path layout audit.
 set -eu
 
+. "$(dirname -- "$0")/../lib.sh"
+
 ROOT_DIR="$(CDPATH= cd -- "$(dirname "$0")/../../.." && pwd)"
 PIONC="${1:-$ROOT_DIR/out/pionc_linux}"
 if [ ! -x "$PIONC" ] && [ -x "$ROOT_DIR/out/pionc2" ]; then
@@ -23,14 +25,26 @@ if [ ! -x "$QBE" ]; then
   exit 1
 fi
 
-TMP_DIR="$(mktemp -d)"
-trap 'rm -rf "$TMP_DIR"' EXIT
-export PION_CACHE_DIR="$TMP_DIR/cas"
-mkdir -p "$PION_CACHE_DIR"
+FIX_DIR="$(mktemp -d)"
+trap 'rm -rf "$FIX_DIR"' EXIT
+TMP_DIR="$FIX_DIR"
+export PION_CACHE_DIR="$FIX_DIR/cas"
+mkdir -p "$PION_CACHE_DIR" "$FIX_DIR/a1" "$FIX_DIR/p1" "$FIX_DIR/p2"
+
+A1_DIR="$FIX_DIR/a1"
+UNAME_S="$(uname -s)"
+UNAME_M="$(uname -m)"
+
+# Reuse a prebuilt ASan runtime from the environment via san-rt.sh (keeps .cc ABI check).
+ASAN_RT=""
+PRE_ASAN="${PION_ASAN_RT_LIB:-${PION_RT_ASAN_LIB:-}}"
+if PION_ASAN_RT_LIB="$PRE_ASAN" CC="$CC" sh "$ROOT_DIR/scripts/san-rt.sh" address "$FIX_DIR/libpionrt_asan.a"; then
+  ASAN_RT="$FIX_DIR/libpionrt_asan.a"
+fi
 
 echo "=== P90 E2E: A1 ARM64 Far Conditional Branches (> +-1MB) ==="
 
-python3 - "$TMP_DIR" <<'PYEOF'
+python3 -S - "$FIX_DIR" <<'PYEOF'
 import os, sys
 
 out_dir = sys.argv[1]
@@ -250,23 +264,27 @@ with open(os.path.join(out_dir, "far_driver.c"), "w") as f:
 PYEOF
 
 # A1.1: arm64_apple direct Mach-O .o verification (works on both Linux and macOS!)
-# The > 1 MB far_branch.ssa takes QBE a few seconds per target: emit every
-# object/assembly file used below in parallel up front (each `wait` fails the
-# script on error).
-QBE_PIDS=""
-qbe_bg() { "$QBE" "$@" & QBE_PIDS="$QBE_PIDS $!"; }
-qbe_bg -t arm64_apple --obj -o "$TMP_DIR/far_branch_arm64.o" "$TMP_DIR/far_branch.ssa"
-qbe_bg -t arm64_apple --obj -o "$TMP_DIR/small_branch_arm64.o" "$TMP_DIR/small_branch.ssa"
-qbe_bg -t arm64 -o "$TMP_DIR/far_branch_arm64.s" "$TMP_DIR/far_branch.ssa"
-qbe_bg -t arm64 -o "$TMP_DIR/small_branch_arm64.s" "$TMP_DIR/small_branch.ssa"
-if [ "$(uname -s)" = "Linux" ] && [ "$(uname -m)" = "x86_64" ]; then
-  qbe_bg -t amd64_sysv --obj -o "$TMP_DIR/far_branch_host.o" "$TMP_DIR/far_branch.ssa"
-elif [ "$(uname -s)" = "Darwin" ] && command -v clang >/dev/null 2>&1; then
-  qbe_bg -t arm64_apple -o "$TMP_DIR/far_branch_apple.s" "$TMP_DIR/far_branch.ssa"
-fi
-for P in $QBE_PIDS; do wait "$P"; done
+# Emit every object/assembly file used below in parallel up front; on Darwin
+# overlap the independent A2 suite behind A1's emit, then overlap A1 Mach-O/ELF
+# inspection behind A1's assembler/driver checks.
+p90_a1_emit() {
+  QBE_PIDS=""
+  qbe_bg() { "$QBE" "$@" & QBE_PIDS="$QBE_PIDS $!"; }
+  qbe_bg -t arm64_apple --obj -o "$A1_DIR/far_branch_arm64.o" "$FIX_DIR/far_branch.ssa"
+  qbe_bg -t arm64_apple --obj -o "$A1_DIR/small_branch_arm64.o" "$FIX_DIR/small_branch.ssa"
+  qbe_bg -t arm64 -o "$A1_DIR/far_branch_arm64.s" "$FIX_DIR/far_branch.ssa"
+  qbe_bg -t arm64 -o "$A1_DIR/small_branch_arm64.s" "$FIX_DIR/small_branch.ssa"
+  if [ "$UNAME_S" = "Linux" ] && [ "$UNAME_M" = "x86_64" ]; then
+    qbe_bg -t amd64_sysv --obj -o "$A1_DIR/far_branch_host.o" "$FIX_DIR/far_branch.ssa"
+  elif [ "$UNAME_S" = "Darwin" ] && command -v clang >/dev/null 2>&1; then
+    qbe_bg -t arm64_apple -o "$A1_DIR/far_branch_apple.s" "$FIX_DIR/far_branch.ssa"
+  fi
+  for P in $QBE_PIDS; do wait "$P"; done
+}
 
-python3 - "$TMP_DIR/far_branch_arm64.o" "$TMP_DIR/small_branch_arm64.o" "$QBE" "$TMP_DIR" <<'PYEOF'
+p90_a1_macho_and_elf() {
+  TMP_DIR="$FIX_DIR/p1"
+  python3 -S - "$A1_DIR/far_branch_arm64.o" "$A1_DIR/small_branch_arm64.o" "$QBE" "$TMP_DIR" <<'PYEOF'
 import os, struct, subprocess, sys
 
 def parse_macho_text(path):
@@ -470,7 +488,7 @@ PYEOF
 
 # A1.2: arm64 ELF text assembly verification (emitted above)
 
-python3 - "$TMP_DIR/far_branch_arm64.s" "$TMP_DIR/small_branch_arm64.s" <<'PYEOF'
+  python3 -S - "$A1_DIR/far_branch_arm64.s" "$A1_DIR/small_branch_arm64.s" <<'PYEOF'
 import re, sys
 
 far_s = open(sys.argv[1]).read()
@@ -490,34 +508,37 @@ assert len(lfar0_defs) == 1, f"expected exactly 1 definition of user function .L
 assert "\n1:\n" not in small_s, "small function unexpectedly emitted numeric 1: far labels"
 print(f"[PASS] ELF arm64 .s far_branch: 1: labels={len(far_labels)}, direct_short_cond=0, .Lfar0 defs=1; small=0")
 PYEOF
+}
 
-# Assemble far_branch_arm64.s when an ARM64 assembler is available on host
-if command -v aarch64-linux-gnu-as >/dev/null 2>&1; then
-  aarch64-linux-gnu-as -o "$TMP_DIR/far_branch_arm64_as.o" "$TMP_DIR/far_branch_arm64.s"
-  echo "[PASS] aarch64-linux-gnu-as assembled far_branch_arm64.s cleanly"
-elif [ "$(uname -s)" = "Darwin" ] && command -v clang >/dev/null 2>&1; then
-  clang -arch arm64 -c "$TMP_DIR/far_branch_apple.s" -o "$TMP_DIR/far_branch_apple_as.o"
-  echo "[PASS] clang -arch arm64 assembled far_branch_apple.s cleanly"
-fi
+p90_a1_asm_and_driver() {
+  TMP_DIR="$FIX_DIR/p2"
+  # Assemble far_branch_arm64.s when an ARM64 assembler is available on host
+  if command -v aarch64-linux-gnu-as >/dev/null 2>&1; then
+    aarch64-linux-gnu-as -o "$TMP_DIR/far_branch_arm64_as.o" "$A1_DIR/far_branch_arm64.s"
+    echo "[PASS] aarch64-linux-gnu-as assembled far_branch_arm64.s cleanly"
+  elif [ "$UNAME_S" = "Darwin" ] && command -v clang >/dev/null 2>&1; then
+    clang -arch arm64 -c "$A1_DIR/far_branch_apple.s" -o "$TMP_DIR/far_branch_apple_as.o"
+    echo "[PASS] clang -arch arm64 assembled far_branch_apple.s cleanly"
+  fi
 
-# A1.3: Host native execution of far_branch_test
-UNAME_S="$(uname -s)"
-UNAME_M="$(uname -m)"
-if [ "$UNAME_S" = "Darwin" ] && [ "$UNAME_M" = "arm64" ]; then
-  "$CC" "$TMP_DIR/far_branch_arm64.o" "$TMP_DIR/far_driver.c" -o "$TMP_DIR/far_driver"
-elif [ "$UNAME_S" = "Linux" ] && [ "$UNAME_M" = "x86_64" ]; then
-  "$CC" "$TMP_DIR/far_branch_host.o" "$TMP_DIR/far_driver.c" -o "$TMP_DIR/far_driver"
-elif [ "$UNAME_S" = "Linux" ] && { [ "$UNAME_M" = "aarch64" ] || [ "$UNAME_M" = "arm64" ]; }; then
-  "$CC" "$TMP_DIR/far_branch_arm64.s" "$TMP_DIR/far_driver.c" -o "$TMP_DIR/far_driver"
-else
-  "$QBE" -o "$TMP_DIR/far_branch_host.s" "$TMP_DIR/far_branch.ssa"
-  "$CC" "$TMP_DIR/far_branch_host.s" "$TMP_DIR/far_driver.c" -o "$TMP_DIR/far_driver"
-fi
-"$TMP_DIR/far_driver"
+  # A1.3: Host native execution of far_branch_test
+  if [ "$UNAME_S" = "Darwin" ] && [ "$UNAME_M" = "arm64" ]; then
+    "$CC" "$A1_DIR/far_branch_arm64.o" "$FIX_DIR/far_driver.c" -o "$TMP_DIR/far_driver"
+  elif [ "$UNAME_S" = "Linux" ] && [ "$UNAME_M" = "x86_64" ]; then
+    "$CC" "$A1_DIR/far_branch_host.o" "$FIX_DIR/far_driver.c" -o "$TMP_DIR/far_driver"
+  elif [ "$UNAME_S" = "Linux" ] && { [ "$UNAME_M" = "aarch64" ] || [ "$UNAME_M" = "arm64" ]; }; then
+    "$CC" "$A1_DIR/far_branch_arm64.s" "$FIX_DIR/far_driver.c" -o "$TMP_DIR/far_driver"
+  else
+    "$QBE" -o "$TMP_DIR/far_branch_host.s" "$FIX_DIR/far_branch.ssa"
+    "$CC" "$TMP_DIR/far_branch_host.s" "$FIX_DIR/far_driver.c" -o "$TMP_DIR/far_driver"
+  fi
+  "$TMP_DIR/far_driver"
+}
 
-echo "=== P90 E2E: A2 QBE rega.c Cold-Call Seeding + Cold-Block Layout ==="
+p90_a2() {
+  echo "=== P90 E2E: A2 QBE rega.c Cold-Call Seeding + Cold-Block Layout ==="
 
-cat > "$TMP_DIR/a2_rc_layout.pion" <<'PIONEOF'
+  wf > "$TMP_DIR/a2_rc_layout.pion" <<'PIONEOF'
 val struct Box {
   tag : Int
   label : String
@@ -648,25 +669,25 @@ if [ "$OUT_DEV" != "$OUT_REL" ]; then
   exit 1
 fi
 
-# ASan/LSan check (0 UAF / 0 leaks)
-if CC="$CC" sh "$ROOT_DIR/scripts/san-rt.sh" address "$TMP_DIR/libpionrt_asan.a"; then
-  "$PIONC" build --release --emit-obj "$TMP_DIR/a2_asan.o" "$TMP_DIR/a2_rc_layout.pion"
-  "$CC" -fsanitize=address "$TMP_DIR/a2_asan.o" "$TMP_DIR/libpionrt_asan.a" -lm -lpthread -o "$TMP_DIR/a2_asan"
-  OUT_ASAN="$("$TMP_DIR/a2_asan")"
-  echo "a2 asan: $OUT_ASAN"
-  if [ "$OUT_ASAN" != "$OUT_REL" ]; then
-    echo "FAIL: asan vs release output mismatch: asan='$OUT_ASAN' rel='$OUT_REL'" >&2
-    exit 1
+  # ASan/LSan check (0 UAF / 0 leaks)
+  if [ -n "$ASAN_RT" ]; then
+    "$PIONC" build --release --emit-obj "$TMP_DIR/a2_asan.o" "$TMP_DIR/a2_rc_layout.pion"
+    "$CC" -fsanitize=address "$TMP_DIR/a2_asan.o" "$ASAN_RT" -lm -lpthread -o "$TMP_DIR/a2_asan"
+    OUT_ASAN="$("$TMP_DIR/a2_asan")"
+    echo "a2 asan: $OUT_ASAN"
+    if [ "$OUT_ASAN" != "$OUT_REL" ]; then
+      echo "FAIL: asan vs release output mismatch: asan='$OUT_ASAN' rel='$OUT_REL'" >&2
+      exit 1
+    fi
   fi
-fi
 
-# Audit amd64_sysv and arm64_apple assembly & rega stats for st_rc_high_live
-"$QBE" -t amd64_sysv -o "$TMP_DIR/a2_amd64.s" "$TMP_DIR/a2.ssa"
-"$QBE" -t arm64_apple -o "$TMP_DIR/a2_arm64.s" "$TMP_DIR/a2.ssa"
-"$QBE" -t amd64_sysv -d R "$TMP_DIR/a2.ssa" > /dev/null 2> "$TMP_DIR/a2_amd64.rega"
-"$QBE" -t arm64_apple -d R "$TMP_DIR/a2.ssa" > /dev/null 2> "$TMP_DIR/a2_arm64.rega"
+  # Audit amd64_sysv and arm64_apple assembly & rega stats for st_rc_high_live
+  "$QBE" -t amd64_sysv -o "$TMP_DIR/a2_amd64.s" "$TMP_DIR/a2.ssa"
+  "$QBE" -t arm64_apple -o "$TMP_DIR/a2_arm64.s" "$TMP_DIR/a2.ssa"
+  "$QBE" -t amd64_sysv -d R "$TMP_DIR/a2.ssa" > /dev/null 2> "$TMP_DIR/a2_amd64.rega"
+  "$QBE" -t arm64_apple -d R "$TMP_DIR/a2.ssa" > /dev/null 2> "$TMP_DIR/a2_arm64.rega"
 
-python3 - "$TMP_DIR/a2_amd64.s" "$TMP_DIR/a2_arm64.s" "$TMP_DIR/a2_amd64.rega" "$TMP_DIR/a2_arm64.rega" <<'PYEOF'
+  python3 -S - "$TMP_DIR/a2_amd64.s" "$TMP_DIR/a2_arm64.s" "$TMP_DIR/a2_amd64.rega" "$TMP_DIR/a2_arm64.rega" <<'PYEOF'
 import re, sys
 
 def audit_asm_text(body, label, is_arm64):
@@ -781,5 +802,9 @@ print(f"[PASS] A2 layout & rega audit (st_rc_high_live):")
 print(f"  amd64_sysv : cold_sunk={s64}/{s64} hot_movs={m64} hot_jmps={j64} rega_tramps={tb64} rega_moves={tm64}")
 print(f"  arm64_apple: cold_sunk={sarm}/{sarm} hot_movs={marm} hot_jmps={jarm} rega_tramps={tbarm} rega_moves={tmarm}")
 PYEOF
+}
+
+e2e_pair p90_a1_emit p90_a2
+e2e_pair p90_a1_macho_and_elf p90_a1_asm_and_driver
 
 echo "[PASS] P90 E2E: A1 ARM64 far branches + A2 rega cold-call seeding & cold-block layout"
