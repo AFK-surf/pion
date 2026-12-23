@@ -1940,6 +1940,22 @@ fn pir_emit_pure_builtin(pe : PirEmit, name : String, args : Array[LExpr], ty : 
   }
   if name == "Pion.Option.is_some" || name == "Pion.Option.is_none" || name == "Pion.Res.is_ok" || name == "Pion.Res.is_err" {
     let is_res = starts_with_str(name, "Pion.Res.")
+    let cmp = if name == "Pion.Option.is_some" || name == "Pion.Res.is_err" { "cnel" } else { "ceql" }
+    if !is_res {
+      match qbe_lfield_inline_opt8(g, args[0]) {
+        Some((base, off, _)) => {
+          let temps : Array[(String, Ty)] = []
+          let bv = pir_emit_expr_borrowed(pe, base, temps)
+          let tag = qbe_tmp(g); let w = qbe_tmp(g); let r = qbe_tmp(g)
+          qbe_emit3(g, tag, " =l loadl ", pir_off_ptr(g, bv.reg, off))
+          pir_emit6(g, w, " =w ", cmp, " ", tag, ", 0")
+          qbe_emit3(g, r, " =l extuw ", w)
+          pir_drop_temps(pe, temps)
+          return qval(r, TBool)
+        }
+        None => ()
+      }
+    }
     let temps : Array[(String, Ty)] = []
     let ov = pir_emit_expr_borrowed(pe, args[0], temps)
     let inner = match ov.ty {
@@ -1954,7 +1970,6 @@ fn pir_emit_pure_builtin(pe : PirEmit, name : String, args : Array[LExpr], ty : 
     let tag = if is_res { qbe_tmp(g) } else { "" }
     let w = qbe_tmp(g)
     let r = qbe_tmp(g)
-    let cmp = if name == "Pion.Option.is_some" || name == "Pion.Res.is_err" { "cnel" } else { "ceql" }
     pir_emit_tag_cmp(g, w, cmp, ov.reg, direct, packed, tag)
     qbe_emit3(g, r, " =l extuw ", w)
     pir_drop_temps(pe, temps)
@@ -1983,8 +1998,12 @@ fn pir_emit_pure_builtin(pe : PirEmit, name : String, args : Array[LExpr], ty : 
         _ => ()
       }
     }
+    let inline_opt = if is_opt { qbe_lfield_inline_opt8(g, args[0]) } else { None }
     let temps : Array[(String, Ty)] = []
-    let ov = pir_emit_expr_borrowed(pe, args[0], temps)
+    let ov = match inline_opt {
+      Some((base, _, _)) => pir_emit_expr_borrowed(pe, base, temps)
+      None => pir_emit_expr_borrowed(pe, args[0], temps)
+    }
     let res_packed = if is_opt {
       false
     } else {
@@ -1994,12 +2013,20 @@ fn pir_emit_pure_builtin(pe : PirEmit, name : String, args : Array[LExpr], ty : 
       }
     }
     let cond_w = qbe_tmp(g)
-    let inner = match ov.ty {
-      TOption(in_ty) | TResult(in_ty, _) => in_ty
+    let inner = match (inline_opt, ov.ty) {
+      (Some((_, _, in_ty)), _) => in_ty
+      (_, TOption(in_ty)) | (_, TResult(in_ty, _)) => in_ty
       _ => ty
     }
-    let direct = is_opt && (qbe_is_niche_opt_inner(g, inner) || qbe_is_packed_opt_inner(g, inner))
-    pir_emit_tag_cmp(g, cond_w, if is_opt { "cnel" } else { "ceql" }, ov.reg, direct, res_packed, "")
+    let direct = is_opt && inline_opt is None && (qbe_is_niche_opt_inner(g, inner) || qbe_is_packed_opt_inner(g, inner))
+    match inline_opt {
+      Some((_, off, _)) => {
+        let tag = qbe_tmp(g)
+        qbe_emit3(g, tag, " =l loadl ", pir_off_ptr(g, ov.reg, off))
+        pir_emit6(g, cond_w, " =w ", "cnel", " ", tag, ", 0")
+      }
+      None => pir_emit_tag_cmp(g, cond_w, if is_opt { "cnel" } else { "ceql" }, ov.reg, direct, res_packed, "")
+    }
     let l_some = qbe_lbl(g, "pir_uw_s")
     let l_def = qbe_lbl(g, "pir_uw_d")
     let l_end = qbe_lbl(g, "pir_uw_e")
@@ -2008,14 +2035,17 @@ fn pir_emit_pure_builtin(pe : PirEmit, name : String, args : Array[LExpr], ty : 
     // Layout follows the receiver. A partially known payload may still
     // contain boxed None values that need normalization before the join.
     let pay_ty = match inner { TError => ty; _ => inner }
-    let some_raw = if is_opt && qbe_is_niche_opt_inner(g, inner) {
-      ov.reg
-    } else if (is_opt && qbe_is_packed_opt_inner(g, inner)) || res_packed {
-      qbe_unpack_packed32(g, ov.reg, inner)
-    } else {
-      let p1 = qbe_tmp(g)
-      qbe_emit4(g, p1, " =l add ", ov.reg, ", 8")
-      qbe_load_heap_slot(g, p1, pay_ty)
+    let some_raw = match inline_opt {
+      Some((_, off, _)) => qbe_load_heap_slot(g, pir_off_ptr(g, ov.reg, off + 8), pay_ty)
+      None => if is_opt && qbe_is_niche_opt_inner(g, inner) {
+        ov.reg
+      } else if (is_opt && qbe_is_packed_opt_inner(g, inner)) || res_packed {
+        qbe_unpack_packed32(g, ov.reg, inner)
+      } else {
+        let p1 = qbe_tmp(g)
+        qbe_emit4(g, p1, " =l add ", ov.reg, ", 8")
+        qbe_load_heap_slot(g, p1, pay_ty)
+      }
     }
     let (sreg, newly_owned) = qbe_coerce_val_ex(g, qval(some_raw, pay_ty), ty, false)
     if !newly_owned && pir_needs_rc(g, ty) {
@@ -2969,16 +2999,18 @@ fn pir_emit_expr_borrowed(pe : PirEmit, e : LExpr, temps : Array[(String, Ty)]) 
       res
     }
     LField(obj, fname, sty, fty) => {
-      let (fidx, is_mut_field) = match sty {
+      let (fidx, is_mut_field, foff, inline_opt) = match sty {
         TStruct(sn, _) =>
           match pir_lookup_struct_layout(g, sn) {
-            Some(si) => {
+            Some(si0) => {
+              let si = qbe_struct_inline_si(g, sn, si0)
               let idx = l_field_index(si, fname)
-              (idx, idx >= 0 && si.field_muts[idx])
+              let inl = if idx >= 0 && idx < si.field_tys.length() { qbe_struct_field_inline_opt8(g, si, si.field_tys[idx]) } else { None }
+              (idx, idx >= 0 && si.field_muts[idx], qbe_struct_field_byte_off(g, si, idx), inl)
             }
-            None => (-1, false)
+            None => (-1, false, -8, None)
           }
-        _ => (-1, false)
+        _ => (-1, false, -8, None)
       }
       // Zero-`flat_unbox` peepholes: direct field load from a borrowed flat array element pointer
       // or pre-scalarized flat-struct field register.
@@ -3001,6 +3033,15 @@ fn pir_emit_expr_borrowed(pe : PirEmit, e : LExpr, temps : Array[(String, Ty)]) 
         }
         _ => ()
       }
+      match inline_opt {
+        Some(inner) => {
+          let ov = pir_emit_expr_borrowed_pin(pe, obj, temps, false)
+          let boxed = qbe_box_sret_option(g, pir_off_ptr(g, ov.reg, foff), inner)
+          pir_push_temp(pe, temps, boxed, fty)
+          return qval(boxed, fty)
+        }
+        None => ()
+      }
       let packed = pir_packed_val_info(g, sty)
       let need_rc = pir_needs_rc(g, fty)
       let will_pin = pe.pin_mut_fields && packed is None && is_mut_field && need_rc && bo_pin_field_hit(g, sty, fname)
@@ -3014,7 +3055,7 @@ fn pir_emit_expr_borrowed(pe : PirEmit, e : LExpr, temps : Array[(String, Ty)]) 
             fty,
           )
         None => {
-          let fp = pir_off_ptr(g, ov.reg, fidx * 8)
+          let fp = pir_off_ptr(g, ov.reg, foff)
           let fv = qbe_load_heap_slot(g, fp, fty)
           // Guard against UAF only when a `mut` RC field crosses a user call or match scrutinee.
           if will_pin {
@@ -3105,6 +3146,16 @@ fn pir_emit_expr_moving(pe : PirEmit, e : LExpr, min_depth : Int, moved : Array[
           }
         }
         _ => ()
+      }
+      match qbe_lfield_inline_opt8(g, e) {
+        Some((base, off, inner)) => {
+          let bt : Array[(String, Ty)] = []
+          let bv = pir_emit_expr_borrowed_pin(pe, base, bt, false)
+          let boxed = qbe_box_sret_option(g, pir_off_ptr(g, bv.reg, off), inner)
+          pir_drop_temps(pe, bt)
+          return qval(boxed, l_expr_ty(e))
+        }
+        None => ()
       }
       let temps : Array[(String, Ty)] = []
       let v = pir_emit_expr_borrowed(pe, e, temps)
@@ -4809,6 +4860,33 @@ fn pir_match_enter_scrutinee(
     pir_collect_pat_vars(arm.pat, pvs)
     if pvs.length() > 0 { match_binds_any = true; break }
   }
+  match qbe_lfield_inline_opt8(g, scrut) {
+    Some((base, off, _)) => {
+      let mut whole_bind = false
+      let pstk : Array[LPat] = []
+      for arm in arms { pstk.push(arm.pat) }
+      while pstk.length() > 0 && !whole_bind {
+        match pstk.pop() {
+          Some(LPVar(_, _)) => whole_bind = true
+          Some(LPOr(a)) => { for ap in a { pstk.push(ap) } }
+          _ => ()
+        }
+      }
+      if !whole_bind {
+        let bt : Array[(String, Ty)] = []
+        let bv = pir_emit_expr_borrowed_pin(pe, base, bt, false)
+        let tmp_opt = qbe_alloc_raw_stack_buf(g, 16)
+        let tag = qbe_tmp(g); let pay = qbe_tmp(g)
+        qbe_emit3(g, tag, " =l loadl ", pir_off_ptr(g, bv.reg, off))
+        qbe_emit3(g, pay, " =l loadl ", pir_off_ptr(g, bv.reg, off + 8))
+        qbe_emit4(g, "storel ", tag, ", ", tmp_opt)
+        qbe_emit4(g, "storel ", pay, ", ", pir_off_ptr(g, tmp_opt, 8))
+        pir_drop_temps(pe, bt)
+        return (tmp_opt, "", false, true)
+      }
+    }
+    None => ()
+  }
   let borrow_anchor = if match_binds_any { bo_match_anchor(pe, scrut, arms, dest) } else { None }
   let pin_scrut = match_binds_any &&
     !(borrow_anchor is None &&
@@ -5572,10 +5650,7 @@ fn pir_borrowable_let_anchor(pe : PirEmit, e : LExpr) -> Option[String] {
         }
         _ => ()
       }
-      match pir_packed_val_info(g, sty) {
-        Some(_) => return None
-        None => ()
-      }
+      if pir_field_is_reboxed(g, sty, fname) { return None }
       match sty {
         TStruct(sn, _) =>
           match pir_lookup_struct_layout(g, sn) {
@@ -5631,7 +5706,7 @@ fn pir_arr_borrow_anchor(pe : PirEmit, e : LExpr) -> (String, Bool, String, Bool
           return ("", false, "", false, "")
         _ => ()
       }
-      if pir_packed_val_info(g, sty) is Some(_) { return ("", false, "", false, "") }
+      if pir_field_is_reboxed(g, sty, fname) { return ("", false, "", false, "") }
       let (anc, hm, mv, so, mf) = pir_arr_borrow_anchor(pe, obj)
       if anc.length() == 0 { return ("", false, "", false, "") }
       let is_mut = match sty {
@@ -5791,7 +5866,8 @@ fn pir_preload_imm_scalar_flds(
         Some((idx, fty)) if pir_is_scalar_map_val_ty(g, fty) => {
           let key = tmp + "." + f
           if !pe.flat_field_vals.contains(key) {
-            pe.flat_field_vals.set(key, qbe_load_heap_slot(g, pir_off_ptr(g, reg, idx * 8), subst_ty(fty, g.cur_type_subst)))
+            let foff = qbe_struct_field_byte_off(g, qbe_struct_inline_si(g, sn, si), idx)
+            pe.flat_field_vals.set(key, qbe_load_heap_slot(g, pir_off_ptr(g, reg, foff), subst_ty(fty, g.cur_type_subst)))
             flat_cleanup.push(key)
             loaded = loaded + 1
           }
@@ -6186,7 +6262,7 @@ fn pir_expr_can_defer_rc_inc(pe : PirEmit, e : LExpr, ty : Ty, pat : LPat, root~
       }
     }
     LField(obj, _, st, _) | LTupleGet(obj, _, st) => {
-      if pir_packed_val_info(g, st) is Some(_) { return false }
+      if (match e { LField(_, f, _, _) => pir_field_is_reboxed(g, st, f); _ => pir_packed_val_info(g, st) is Some(_) }) { return false }
       if obj is LVar(n, _) {
         if pe.str_spans.contains(n) { return false }
         let key = match e { LField(_, f, _, _) => f; LTupleGet(_, i, _) => i.to_string(); _ => "" }
@@ -6491,8 +6567,14 @@ fn pir_emit_stmt(pe : PirEmit, s : LStmt, stack_enum_obj~ : String = "", defer_r
           TStruct(n, _) => n
           _ => ""
         }
-        let fidx = pir_struct_field_idx(g, sn, path[i])
-        let fp = pir_off_ptr(g, cur, fidx * 8)
+        let foff = match pir_lookup_struct_layout(g, sn) {
+          Some(si0) => {
+            let si = qbe_struct_inline_si(g, sn, si0)
+            qbe_struct_field_byte_off(g, si, l_field_index(si, path[i]))
+          }
+          None => -8
+        }
+        let fp = pir_off_ptr(g, cur, foff)
         cur = qbe_load_heap_slot(g, fp, stys[i + 1])
         i = i + 1
       }
@@ -6505,12 +6587,35 @@ fn pir_emit_stmt(pe : PirEmit, s : LStmt, stack_enum_obj~ : String = "", defer_r
         Some(pair) => pair
         None => panic("pir internal error: LSSetField unknown struct " + last_sn)
       }
+      let last_si = match pir_lookup_struct_layout(g, last_sn) {
+        Some(si0) => Some(qbe_struct_inline_si(g, last_sn, si0))
+        None => None
+      }
+      let foff = match last_si {
+        Some(si) => qbe_struct_field_byte_off(g, si, fidx)
+        None => fidx * 8
+      }
+      match last_si {
+        Some(si) if last_targs.length() == 0 && fidx >= 0 && fidx < si.field_tys.length() =>
+          match qbe_struct_field_inline_opt8(g, si, si.field_tys[fidx]) {
+            Some(inner) => {
+              let (tag, pay) = pir_eval_inline_opt8(pe, e, inner)
+              let dp = pir_off_ptr(g, cur, foff)
+              qbe_emit4(g, "storel ", tag, ", ", dp)
+              qbe_emit4(g, "storel ", pay, ", ", pir_off_ptr(g, dp, 8))
+              pir_drop_temps(pe, temps)
+              return
+            }
+            None => ()
+          }
+        _ => ()
+      }
       let nv = match mv { Some((d, m, _)) => pir_emit_expr_moving(pe, e, d, m); None => pir_emit_expr_owned(pe, e) }
       let nreg = qbe_coerce_val(g, nv, fty)
       if qbe_rc_slot_set_ok(g, fty) {
-        qbe_emit_rc_slot_set(g, cur, fidx * 8, qbe_as_l(g, qval(nreg, fty)))
+        qbe_emit_rc_slot_set(g, cur, foff, qbe_as_l(g, qval(nreg, fty)))
       } else {
-        let fp = pir_off_ptr(g, cur, fidx * 8)
+        let fp = pir_off_ptr(g, cur, foff)
         if pir_needs_rc(g, fty) {
           qbe_emit_adopt_if_frozen(g, cur, qbe_as_l(g, qval(nreg, fty)), fty, false)
           let old = qbe_load_heap_slot(g, fp, fty)
@@ -7752,10 +7857,11 @@ fn pir_lookup_immut_struct_field(
       !pe.flat_elem_ptrs.contains(v) && (allow_mut_f || !pe.ephemeral_borrows.contains(v)) &&
       !pir_is_packed_val_ty(g, sty) =>
       match (pe.ssa_vals.get(v), pir_lookup_struct_layout(g, sn)) {
-        (Some(reg), Some(si)) => {
+        (Some(reg), Some(si0)) => {
+          let si = qbe_struct_inline_si(g, sn, si0)
           let idx = l_field_index(si, f)
           if !si.decl.is_val && idx >= 0 && (!si.field_muts[idx] || (allow_mut_f && !may_write_any && !mutated_flds.contains(f))) {
-            Some((reg, idx))
+            Some((reg, qbe_struct_field_byte_off(g, si, idx)))
           } else { None }
         }
         _ => None
@@ -7832,7 +7938,7 @@ fn pir_hoist_loop_arr_hdrs(pe : PirEmit, body : LBlock) -> Array[String] {
             if cand_fidx < 0 { pe.hoisted_arr_hdrs.set(aname, ("?24", cand_reg)); hoisted.push(aname) }
           } else if kind != 0 {
             let areg = if cand_fidx >= 0 {
-              let fp = pir_off_ptr(g, cand_reg, cand_fidx * 8)
+              let fp = pir_off_ptr(g, cand_reg, cand_fidx)
               let freg = qbe_tmp(g)
               qbe_emit3(g, freg, " =l loadl ", fp)
               freg
@@ -7872,8 +7978,8 @@ fn pir_hoist_loop_arr_hdrs(pe : PirEmit, body : LBlock) -> Array[String] {
     match scalar_flds.get(k) {
       Some((v, f, sty, fty)) =>
         match pir_lookup_immut_struct_field(pe, v, f, sty, true, may_write_any, mutated_flds, disq_arrs) {
-          Some((reg, idx)) => {
-            pe.flat_field_vals.set(k, qbe_load_heap_slot(g, pir_off_ptr(g, reg, idx * 8), subst_ty(fty, g.cur_type_subst)))
+          Some((reg, off)) => {
+            pe.flat_field_vals.set(k, qbe_load_heap_slot(g, pir_off_ptr(g, reg, off), subst_ty(fty, g.cur_type_subst)))
             hoisted.push("#f:" + k)
             loaded = loaded + 1
           }

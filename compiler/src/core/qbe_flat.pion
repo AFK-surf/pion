@@ -348,6 +348,159 @@ fn qbe_enum_has_inline_field(g : QbeGen, einfo : EnumInfo) -> Bool {
 }
 
 ///|
+fn qbe_struct_may_inline_opt8(si : StructInfo) -> Bool {
+  if si.decl.is_val || si.decl.type_params.length() != 0 { return false }
+  for fty in si.field_tys { if fty is TOption(_) { return true } }
+  false
+}
+
+///|
+/// Inner type of an inline 2-word `Option[8B]` field (`[tag: l, pay: l]`, 0 RC)
+/// on a concrete non-`val`, non-generic struct (`Int64|UInt64|Double` or 5..8 B packed).
+fn qbe_struct_field_inline_opt8(g : QbeGen, si : StructInfo, fty : Ty) -> Option[Ty] {
+  if si.decl.is_val || si.decl.type_params.length() != 0 || ty_has_unresolved(fty) || qbe_ty_has_param(fty) { return None }
+  match fty {
+    TOption(inner) if !qbe_is_niche_opt_inner(g, inner) && !qbe_is_packed_opt_inner(g, inner) && !qbe_is_obj_ty(g, inner) &&
+      (match inner { TInt64 | TUInt64 | TDouble => true; TStruct(_, _) | TTuple(_) => qbe_packed_val_bytes(g, inner) > 4; _ => false }) => Some(inner)
+    _ => None
+  }
+}
+
+///|
+/// Struct layout `(byte_offs, inline_inners, payload_sz)`: inline `Option[8B]` takes 16 B, others 8 B.
+fn qbe_struct_payload_offs(g : QbeGen, si : StructInfo) -> (Array[Int], Array[Option[Ty]], Int) {
+  let offs : Array[Int] = []
+  let inlines : Array[Option[Ty]] = []
+  let mut off = 0
+  for fty in si.field_tys {
+    let inl = qbe_struct_field_inline_opt8(g, si, fty)
+    offs.push(off); inlines.push(inl)
+    off = off + (if inl is Some(_) { 16 } else { 8 })
+  }
+  (offs, inlines, if off == 0 { 8 } else { off })
+}
+
+///|
+fn qbe_struct_payload_obj_slots(g : QbeGen, ftys : Array[Ty], offs : Array[Int], inlines : Array[Option[Ty]]) -> Array[Int] {
+  let slots : Array[Int] = []
+  let mut fi = 0
+  while fi < ftys.length() {
+    if inlines[fi] is None && qbe_is_obj_ty(g, ftys[fi]) { slots.push(offs[fi] / 8) }
+    fi = fi + 1
+  }
+  slots
+}
+
+///|
+fn qbe_struct_has_inline_field(g : QbeGen, si : StructInfo) -> Bool {
+  if !qbe_struct_may_inline_opt8(si) { return false }
+  for fty in si.field_tys { if qbe_struct_field_inline_opt8(g, si, fty) is Some(_) { return true } }
+  false
+}
+
+///|
+fn qbe_struct_field_byte_off(g : QbeGen, si : StructInfo, fidx : Int) -> Int {
+  if !qbe_struct_may_inline_opt8(si) { return fidx * 8 }
+  let mut off = 0
+  let mut i = 0
+  while i < fidx && i < si.field_tys.length() {
+    off = off + (if qbe_struct_field_inline_opt8(g, si, si.field_tys[i]) is Some(_) { 16 } else { 8 })
+    i = i + 1
+  }
+  off
+}
+
+///|
+fn qbe_struct_inline_si(g : QbeGen, sn : String, si : StructInfo) -> StructInfo {
+  if !qbe_struct_may_inline_opt8(si) { return si }
+  match qbe_lookup_struct_info(g, sn) { Some(qsi) => qsi; None => si }
+}
+
+///|
+fn qbe_struct_field_inline_opt8_at(g : QbeGen, sty : Ty, fname : String) -> Option[(Int, Ty)] {
+  match sty {
+    TStruct(sn, targs) if targs.length() == 0 =>
+      match pir_lookup_struct_layout(g, sn) {
+        Some(si0) if qbe_struct_may_inline_opt8(si0) => {
+          let si = qbe_struct_inline_si(g, sn, si0)
+          let fidx = l_field_index(si, fname)
+          if fidx < 0 || fidx >= si.field_tys.length() { return None }
+          match qbe_struct_field_inline_opt8(g, si, si.field_tys[fidx]) {
+            Some(inner) => Some((qbe_struct_field_byte_off(g, si, fidx), inner))
+            None => None
+          }
+        }
+        _ => None
+      }
+    _ => None
+  }
+}
+
+///|
+fn qbe_lfield_inline_opt8(g : QbeGen, e : LExpr) -> Option[(LExpr, Int, Ty)] {
+  match e {
+    LField(obj, fname, sty, _) =>
+      match qbe_struct_field_inline_opt8_at(g, sty, fname) {
+        Some((off, inner)) => Some((obj, off, inner))
+        None => None
+      }
+    _ => None
+  }
+}
+
+///|
+/// True when projecting `sty.fname` re-materializes a value instead of yielding
+/// a stable borrowed pointer inside the parent object (packed vals or inline `Option[8B]`).
+fn pir_field_is_reboxed(g : QbeGen, sty : Ty, fname : String) -> Bool {
+  pir_packed_val_info(g, sty) is Some(_) || qbe_struct_field_inline_opt8_at(g, sty, fname) is Some(_)
+}
+
+///|
+/// Evaluates `Option[8B]` into `(tag_l, pay_l)` (`0` payload on `None`) without heap boxing.
+fn pir_eval_inline_opt8(pe : PirEmit, expr : LExpr, inner : Ty) -> (String, String) {
+  let g = pe.g
+  match expr {
+    LCtor("Option", "None", cargs, _) if cargs.length() == 0 => ("0", "0")
+    LCtor("Option", "Some", cargs, _) if cargs.length() == 1 => {
+      let vt : Array[(String, Ty)] = []
+      let v = pir_emit_expr_borrowed(pe, cargs[0], vt)
+      let vl = qbe_as_l(g, qval(qbe_coerce_val(g, v, inner), inner))
+      pir_drop_temps(pe, vt)
+      ("1", vl)
+    }
+    _ => {
+      let bt : Array[(String, Ty)] = []
+      match qbe_lfield_inline_opt8(g, expr) {
+        Some((base, src_off, src_inner)) if ty_to_string(src_inner) == ty_to_string(inner) => {
+          let bv = pir_emit_expr_borrowed(pe, base, bt)
+          let tag = qbe_tmp(g); let pay = qbe_tmp(g)
+          qbe_emit3(g, tag, " =l loadl ", pir_off_ptr(g, bv.reg, src_off))
+          qbe_emit3(g, pay, " =l loadl ", pir_off_ptr(g, bv.reg, src_off + 8))
+          pir_drop_temps(pe, bt)
+          return (tag, pay)
+        }
+        _ => ()
+      }
+      let ov = pir_emit_expr_borrowed(pe, expr, bt)
+      let tag = qbe_tmp(g); let pay = qbe_tmp(g); let lv = qbe_tmp(g)
+      let l_ld = qbe_lbl(g, "iopt_ld"); let l_z = qbe_lbl(g, "iopt_z"); let l_j = qbe_lbl(g, "iopt_j")
+      qbe_emit3(g, tag, " =l loadl ", ov.reg)
+      qbe_emit_jnz_l(g, tag, l_ld, l_z)
+      qbe_emit_lbl(g, l_ld)
+      qbe_emit3(g, lv, " =l loadl ", pir_off_ptr(g, ov.reg, 8))
+      let ld_pred = g.cur_lbl
+      qbe_emit_term2(g, "jmp ", l_j)
+      qbe_emit_lbl(g, l_z)
+      qbe_emit_term2(g, "jmp ", l_j)
+      qbe_emit_lbl(g, l_j)
+      pir_emit_phi(g, pay, "l", ld_pred, lv, l_z, "0")
+      pir_drop_temps(pe, bt)
+      (tag, pay)
+    }
+  }
+}
+
+///|
 /// Copies `n` words from `src` to `dst` (`loadl` / `storel`: inline fields are 0-RC).
 fn qbe_emit_words_copy(g : QbeGen, dst : String, src : String, n : Int) -> Unit {
   let mut w = 0
@@ -475,6 +628,18 @@ fn qbe_agg_by_value_args(g : QbeGen, e : LExpr) -> Array[Bool] {
       match found {
         Some((einfo, _, vi)) if vi.field_tys.length() == es.length() => {
           for fty in vi.field_tys { out.push(qbe_enum_field_inline_words(g, einfo, fty) > 0) }
+        }
+        _ => ()
+      }
+    }
+    LStruct(sn, es, TStruct(tn, ta)) if ta.length() == 0 => {
+      let n = if tn.length() > 0 { tn } else { sn }
+      match pir_lookup_struct_layout(g, n) {
+        Some(si0) if qbe_struct_may_inline_opt8(si0) => {
+          let si = qbe_struct_inline_si(g, n, si0)
+          if si.field_tys.length() == es.length() {
+            for fty in si.field_tys { out.push(qbe_struct_field_inline_opt8(g, si, fty) is Some(_)) }
+          }
         }
         _ => ()
       }
