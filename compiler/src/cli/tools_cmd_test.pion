@@ -1,0 +1,80 @@
+///|
+fn tools_cmd_test_dir(w : World) -> String {
+  match drv_mktemp_dir_near(w, drv_temp_dir(w) + "/lint-extra-tests") {
+    Ok(d) => d
+    Err(e) => panic(e)
+  }
+}
+
+///|
+test "standalone_extra_tests rejects same-round root entry change" (w : World) {
+  let d = tools_cmd_test_dir(w)
+  if fs_write(w, d + "/root.pion", "pub fn ok() -> Bool { true }\n") is Err(e) {
+    drv_rm_rf(w, d)
+    panic("cannot write root.pion: " + e)
+  }
+  let scanned_dirs : Array[String] = [d]
+  let dir_snapshots : Map[String, String] = Map([])
+  dir_snapshots.set(d, "a_test.pion\nroot.pion")
+  let res = drv_lint_collect_standalone_extra_tests(w, [d], scanned_dirs, dir_snapshots)
+  drv_rm_rf(w, d)
+  match res {
+    Ok(_) => panic("expected Err when root directory entries changed in same round")
+    Err(msg) => assert(msg.contains("directory contents changed"), "unexpected error: " + msg)
+  }
+}
+
+///|
+test "standalone_extra_tests rejects same-round root replaced by file" (w : World) {
+  let d = tools_cmd_test_dir(w)
+  let f = d + "/root_as_file"
+  if fs_write(w, f, "not a directory\n") is Err(e) {
+    drv_rm_rf(w, d)
+    panic("cannot write fixture file: " + e)
+  }
+  let scanned_dirs : Array[String] = [f]
+  let dir_snapshots : Map[String, String] = Map([])
+  dir_snapshots.set(f, "root.pion")
+  let res = drv_lint_collect_standalone_extra_tests(w, [f], scanned_dirs, dir_snapshots)
+  drv_rm_rf(w, d)
+  match res {
+    Ok(_) => panic("expected Err when root directory disappeared or became a file in same round")
+    Err(msg) => assert(msg.contains("directory contents changed"), "unexpected error: " + msg)
+  }
+}
+
+///|
+test "standalone_extra_tests collects root test file when snapshot matches" (w : World) {
+  let d = tools_cmd_test_dir(w)
+  if fs_write(w, d + "/root.pion", "pub fn ok() -> Bool { true }\n") is Err(e) {
+    drv_rm_rf(w, d)
+    panic("cannot write root.pion: " + e)
+  }
+  let test_path = drv_join_path(d, "a_test.pion")
+  let test_src = "test \"ok\" {\n  assert(ok(), \"ok\")\n}\n"
+  if fs_write(w, test_path, test_src) is Err(e) {
+    drv_rm_rf(w, d)
+    panic("cannot write a_test.pion: " + e)
+  }
+  let scanned_dirs : Array[String] = []
+  let dir_snapshots : Map[String, String] = Map([])
+  let loaded = drv_load_targets_with_snaps(w, [d], scanned_dirs, dir_snapshots)
+  match loaded {
+    Err(e) => {
+      drv_rm_rf(w, d)
+      panic("drv_load_targets_with_snaps failed: " + e)
+    }
+    Ok(_) => ()
+  }
+  let res = drv_lint_collect_standalone_extra_tests(w, [d], scanned_dirs, dir_snapshots)
+  drv_rm_rf(w, d)
+  match res {
+    Err(e) => panic("expected Ok when root snapshot matches, got: " + e)
+    Ok((paths, sources)) => {
+      assert(paths.length() == 1, "expected 1 test path")
+      assert(paths[0] == test_path, "unexpected test path: " + paths[0])
+      assert(sources.length() == 1, "expected 1 test source")
+      assert(sources[0] == test_src, "unexpected test source")
+    }
+  }
+}

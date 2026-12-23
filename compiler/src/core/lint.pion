@@ -1541,6 +1541,7 @@ struct LintDeclCtx {
   no_caps : Array[Int]
   tc : TypeChecker
   has_target_rules : Bool
+  check_debug_assert_in_test : Bool
   locals : Array[LintLocal]
   scopes : Array[Map[String, Int]]
   /// Conservative `EIs` bindings tracked until the end of the enclosing top-level decl.
@@ -3133,7 +3134,19 @@ fn lint_walk_stmt(ctx : LintDeclCtx, s : Stmt) -> Array[Int] {
     }
     SBreak(_) => ctx.no_caps
     SContinue(_) => ctx.no_caps
-    SDebugAssert(cond, msg, _) => {
+    SDebugAssert(cond, msg, sp) => {
+      if ctx.check_debug_assert_in_test && sp.col < DERIVE_COL_BASE {
+        ctx.out.push(
+          diag_new(
+            sp,
+            "L_DEBUG_ASSERT_IN_TEST",
+            "`debug_assert` in test is silently stripped in `--release`; consider replacing it with `assert` so checks run in both dev and release builds",
+            "assert(cond[, msg])",
+            "debug_assert(...)",
+            "verify `assert` is unshadowed and `msg` evaluation / `--release` behavior is intended, then replace `debug_assert` with `assert`",
+          ),
+        )
+      }
       lint_walk_expr(ctx, cond)
       lint_walk_expr(ctx, msg)
       ctx.no_caps
@@ -3937,6 +3950,7 @@ fn lint_finalize_decl_locals(
 fn lint_check_fn_decl(
   tc : TypeChecker,
   has_target_rules : Bool,
+  check_debug_assert_in_test : Bool,
   fd : FnDecl,
   raw_sources : Map[String, String],
   idx_cache : Map[String, LintFileIndex],
@@ -3959,6 +3973,7 @@ fn lint_check_fn_decl(
     no_caps: [],
     tc: tc,
     has_target_rules: has_target_rules,
+    check_debug_assert_in_test: check_debug_assert_in_test,
     locals: [],
     scopes: [],
     is_bindings: Map([]),
@@ -3994,6 +4009,7 @@ fn lint_check_fn_decl(
 fn lint_check_extern_fn_decl(
   tc : TypeChecker,
   has_target_rules : Bool,
+  check_debug_assert_in_test : Bool,
   ef : ExternFnDecl,
   raw_sources : Map[String, String],
   idx_cache : Map[String, LintFileIndex],
@@ -4012,6 +4028,7 @@ fn lint_check_extern_fn_decl(
     no_caps: [],
     tc: tc,
     has_target_rules: has_target_rules,
+    check_debug_assert_in_test: check_debug_assert_in_test,
     locals: [],
     scopes: [],
     is_bindings: Map([]),
@@ -4047,6 +4064,7 @@ fn lint_check_extern_fn_decl(
 fn lint_check_const_decl(
   tc : TypeChecker,
   has_target_rules : Bool,
+  check_debug_assert_in_test : Bool,
   cd : ConstDecl,
   raw_sources : Map[String, String],
   idx_cache : Map[String, LintFileIndex],
@@ -4061,6 +4079,7 @@ fn lint_check_const_decl(
     no_caps: [],
     tc: tc,
     has_target_rules: has_target_rules,
+    check_debug_assert_in_test: check_debug_assert_in_test,
     locals: [],
     scopes: [],
     is_bindings: Map([]),
@@ -4083,6 +4102,7 @@ fn lint_check_const_decl(
 fn lint_check_test_decl(
   tc : TypeChecker,
   has_target_rules : Bool,
+  check_debug_assert_in_test : Bool,
   td : TestDecl,
   raw_sources : Map[String, String],
   idx_cache : Map[String, LintFileIndex],
@@ -4096,6 +4116,7 @@ fn lint_check_test_decl(
     no_caps: [],
     tc: tc,
     has_target_rules: has_target_rules,
+    check_debug_assert_in_test: check_debug_assert_in_test,
     locals: [],
     scopes: [],
     is_bindings: Map([]),
@@ -4268,6 +4289,13 @@ fn lint_check_impl_builtin_shadow(
 // =============================================================================
 
 ///|
+/// Returns true for opt-in lint rules accepted by `pionc lint --rule <CODE>`.
+/// Default `pionc lint` never enables opt-in rules.
+pub fn lint_is_opt_in_rule(code : String) -> Bool {
+  code == "L_DEBUG_ASSERT_IN_TEST"
+}
+
+///|
 /// Runs all mandatory lint rules (`L_*`) on a type-checked package (`pkg`, `tc`).
 /// `raw_sources` maps each file path to its original on-disk source (without any
 /// injected `#![verify]` suffix). `extra_import_files` holds parsed `SourceFile`s
@@ -4286,12 +4314,14 @@ pub fn lint_package_full(
   has_target_rules : Bool,
   dep_target_derive_pkgs : Map[String, Bool],
   extra_files_incomplete : Bool,
+  enabled_rules~ : Array[String] = [],
 ) -> Array[Diagnostic] {
   // Lint what was written, not the `pub use`-resolved check view.
   let pkg = source_view_pkg(checked_pkg)
   let out : Array[Diagnostic] = []
   let idx_cache : Map[String, LintFileIndex] = Map([])
   let mut_has_target_rules = own_has_target_rules || has_target_rules
+  let rule_da_in_test = enabled_rules.contains("L_DEBUG_ASSERT_IN_TEST")
   lint_check_imports(
     pkg,
     tc,
@@ -4311,24 +4341,25 @@ pub fn lint_package_full(
   while fi < pkg.files.length() {
     let f = pkg.files[fi]
     let map_lengths : Array[(Span, Span)] = []
+    let in_test_file = rule_da_in_test && irc_ends_with(f.path, "_test.pion")
     let mut di = 0
     while di < f.decls.length() {
       match f.decls[di] {
         DStruct(_) => ()
         DEnum(_) => ()
-        DFn(fd) => lint_check_fn_decl(tc, mut_has_target_rules, fd, raw_sources, idx_cache, map_lengths, out)
-        DExternFn(ef) => lint_check_extern_fn_decl(tc, mut_has_target_rules, ef, raw_sources, idx_cache, map_lengths, out)
+        DFn(fd) => lint_check_fn_decl(tc, mut_has_target_rules, in_test_file, fd, raw_sources, idx_cache, map_lengths, out)
+        DExternFn(ef) => lint_check_extern_fn_decl(tc, mut_has_target_rules, in_test_file, ef, raw_sources, idx_cache, map_lengths, out)
         DTrait(_) => ()
         DImpl(id) => {
           lint_check_impl_builtin_shadow(tc, id, out)
           let mut mi = 0
           while mi < id.methods.length() {
-            lint_check_fn_decl(tc, mut_has_target_rules, id.methods[mi], raw_sources, idx_cache, map_lengths, out)
+            lint_check_fn_decl(tc, mut_has_target_rules, in_test_file, id.methods[mi], raw_sources, idx_cache, map_lengths, out)
             mi = mi + 1
           }
         }
-        DConst(cd) => lint_check_const_decl(tc, mut_has_target_rules, cd, raw_sources, idx_cache, map_lengths, out)
-        DTest(td) => lint_check_test_decl(tc, mut_has_target_rules, td, raw_sources, idx_cache, map_lengths, out)
+        DConst(cd) => lint_check_const_decl(tc, mut_has_target_rules, in_test_file, cd, raw_sources, idx_cache, map_lengths, out)
+        DTest(td) => lint_check_test_decl(tc, mut_has_target_rules, rule_da_in_test && !td.is_bench, td, raw_sources, idx_cache, map_lengths, out)
       }
       di = di + 1
     }
@@ -4385,6 +4416,7 @@ pub fn lint_source_files_with_imports(
   sources : Array[String],
   imported : Array[ImportedPkg],
   multi_pkg : Bool,
+  enabled_rules~ : Array[String] = [],
 ) -> Array[Diagnostic] {
   let cr = check_source_files_with_imports_mapped(
     pkg_name,
@@ -4405,5 +4437,17 @@ pub fn lint_source_files_with_imports(
     raw_sources.set(paths[i], sources[i])
     i = i + 1
   }
-  lint_package(cr.pkg, cr.tc, raw_sources, [])
+  lint_package_full(
+    cr.pkg,
+    cr.tc,
+    raw_sources,
+    [],
+    [],
+    Map([]),
+    false,
+    false,
+    Map([]),
+    false,
+    enabled_rules=enabled_rules,
+  )
 }

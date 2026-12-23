@@ -2894,10 +2894,12 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
 - JSON output: `{"ok":true,"out":"<dir>","packages":[{"name":"vlib","lean_mod":"Vlib","files":["Vlib/Types.lean",...],"types":N,"funs":N,"externals":["opaque_len",...]}]}` (`types`: structs + enums + traits;
   `funs`: functions + constants + trait dictionaries).
 
-### 5.6 `pionc lint [--fix] [--locked] [--offline] [--target <target>] [--workspace] [--json] [input1 ...]`
-- Built-in independent linter enforcing 17 mandatory, zero-configuration `L_*` rules (no `pion.toml` `[lint]` toggles, no `--disable`/`--allow`/`--max-*` flags, no inline `#allow(...)` suppressions).
+### 5.6 `pionc lint [--fix] [--rule <code>]... [--locked] [--offline] [--target <target>] [--workspace] [--json] [input1 ...]`
+- Built-in independent linter enforcing 20 mandatory, zero-configuration `L_*` rules (no `pion.toml` `[lint]` toggles, no `--disable`/`--allow`/`--max-*` flags, no inline `#allow(...)` suppressions), plus 1 explicit opt-in rule enabled via repeatable `--rule <code>` / `--rule=<code>` (passing an unknown, empty, or missing rule code fails with exit `1`).
+  Default `pionc lint` without `--rule` never enables opt-in rules.
 - **Target & package selection**:
   - Single file, flat file list, or directory without `pion.toml`: loads and lints the given files directly (same as `pionc check`).
+    When `--rule L_DEBUG_ASSERT_IN_TEST` is enabled, directory targets without `pion.toml` also discover `*_test.pion` files in `<dir>`, `<dir>/src`, and `<dir>/tests`, skipping nested `src/pion.toml` and `tests/pion.toml` sub-packages, solely to emit diagnostic-only `L_DEBUG_ASSERT_IN_TEST` findings (no `"machine"` edits).
   - No positional target: defaults to `"."` when `pion.toml` or `src/` exists.
   - Manifest root (single package or `[workspace]`): loads the dependency graph with `--locked`/`--offline`/`--target` in lockfile read-only mode (neither `pionc lint` nor `pionc lint --fix` ever creates or modifies `pion.lock`), then selects packages strictly by `--no-deps` canonical directory semantics (`[workspace]` root → expanded `default-members` when declared, else all `members`, with hybrid roots including themselves unless `default-members` omits `"."`;
     `--workspace` overrides `default-members` to load and lint all `members` (elevating from any member subdirectory to the enclosing workspace root, and failing closed on standalone packages without an enclosing `[workspace]` or bare file targets);
@@ -3000,7 +3002,17 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
     Intervening comments or grouping tokens leave the diagnostic and fix-it without an edit.
   - `L_BUILTIN_METHOD_SHADOW` (no edit): a `trait` `impl` for a built-in type (`Int`, `Int8`, `Int64`, `UInt`, `UInt64`, `Byte`, `Float`, `Double`, `String`, `Bytes`, etc.) defining a method whose name collides with a built-in method of that type (where direct calls resolve to the built-in while generic `[T : Trait]` calls dispatch to the `impl`);
     pure single-expression forwards to the same-named built-in (`self.<m>(params...)` in parameter order, or `self` for `String::to_string`) are exempt because direct and generic calls are equivalent by construction.
-  - Executable `before`/`after` examples for all 17 `L_*` codes live in `docs/diagnostics.md` and are verified by `compiler/src/core/diagnostics_doc_test.pion`.
+  - `L_REMOVE_FRONT_IN_LOOP` (no edit): calling `xs.remove(0)` (literal `0`) inside a non-fixed loop on an `Array[T]` declared outside that loop (O(N^2) element shifting);
+    constant trip-count loops, paths followed by unconditional `return`/`break`, non-zero/dynamic indices, and loop-local arrays are exempt.
+  - `L_LOOP_TRANSIENT_BUFFER` (no edit): an empty `StringBuilder`, `Array`, or `Map` created inside a non-fixed loop body that is written and read only within that iteration without escaping;
+    hoist above the loop and call `reset()`/`clear()` per iteration (`Bytes`, constant trip-count loops, escaping/captured buffers, `return`/`break` paths, and write-only/read-only buffers are exempt).
+  - `L_SILENT_TRY_DISCARD` (no edit): a `match` on a `Result` with two or more unguarded arms discarding the payload (`_`, `_*`, `Ok(_)`, `Err(_)`) and having all-empty bodies (`()` or `{}`), silently swallowing errors;
+    handle `Err(e)` explicitly or write `let _ = r` / `r |> ignore`.
+  - **Opt-in `L_*` diagnostic codes** (never enabled unless passed via `--rule <code>`):
+    - `L_DEBUG_ASSERT_IN_TEST` (no edit): flags `debug_assert` (including nested occurrences) inside `test "..." { ... }` blocks (never `bench` blocks) and declarations inside `*_test.pion` files (ordinary production functions outside `*_test.pion` are not reported).
+      Because replacing `debug_assert` with `assert` intentionally enables the check in `--release` and changes message evaluation from eager to lazy, this rule emits diagnostics only with no `"machine"` edit.
+      `--fix` leaves `debug_assert` untouched for manual or agent confirmation.
+  - Executable `before`/`after` examples for all 20 mandatory and 1 opt-in `L_*` codes live in `docs/diagnostics.md` and are verified by `compiler/src/core/diagnostics_doc_test.pion`.
 
 ### 5.7 `pionc check --server [--target <t>] [--locked] [--offline] [--include-tests] [--package <name>] <target>`
 - It refuses `--fix`, `--jobs` and `--json` (its replies are always JSON, it checks one request at a time and never edits files) instead of ignoring them (exit `1`, `error: ...` on stderr).
