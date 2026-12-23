@@ -28,6 +28,19 @@ sha256_of() { # <file> -> lower-case hex sha256 of its bytes
 fill_bytes() { # <char> <count> <file>: exactly <count> copies of <char>, no newline
   head -c "$2" /dev/zero | tr '\0' "$1" > "$3"
 }
+json_first_binary() { # <json-file>: extract binaries[0].binary (POSIX paths)
+  sed -n 's/.*"binary"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$1" | head -n 1
+}
+assert_no_uc_bins() { # <testbin-dir>: fail if any non-.o file remains
+  [ -d "$1" ] || return 0
+  for _tb_entry in "$1"/*; do
+    [ -e "$_tb_entry" ] || continue
+    case "$_tb_entry" in
+      *.o) ;;
+      *) echo "FAIL: unexpected uncacheable test binary left in $1: $_tb_entry" >&2; exit 1 ;;
+    esac
+  done
+}
 
 no_run() {
 # ---------------------------------------------------------------------------
@@ -65,23 +78,6 @@ EOF
 CAS1="$TMP/cas1"
 OUT_JSON="$TMP/pkg1_norun.json"
 PION_CACHE_DIR="$CAS1" "$PIONC" test --no-run --json "$PKG1" > "$OUT_JSON"
-python3 - "$OUT_JSON" <<'PYEOF'
-import json, os, subprocess, sys
-d = json.load(open(sys.argv[1]))
-assert d["ok"] is True and d["no_run"] is True and d["release"] is False, d
-assert d["packages"] == ["norun_pkg"], d
-assert d["deps_skipped"] == 0, d
-assert len(d["binaries"]) == 1, d
-b = d["binaries"][0]
-assert b["package"] == "norun_pkg", b
-assert b["tests"] == ["alpha", "beta_panics", "gamma"], b
-assert b["selected"] == [0, 1, 2], b
-bin_path = b["binary"]
-assert os.path.isfile(bin_path), f"missing binary {bin_path}"
-assert subprocess.run([bin_path, "0"]).returncode == 0, "idx 0 failed"
-assert subprocess.run([bin_path, "2"]).returncode == 0, "idx 2 failed"
-assert subprocess.run([bin_path, "1"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode != 0, "idx 1 did not panic"
-PYEOF
 
 # Warm second run hits testmeta CAS without rebuilding
 PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS1" "$PIONC" test --no-run --json "$PKG1" > "$TMP/pkg1_warm.json" 2>"$TMP/pkg1_warm.trace"
@@ -95,54 +91,21 @@ grep -q 'test build: ok. 1 binary(ies), 3 test(s) (not run)' "$TMP/pkg1_text.out
 # Release mode + `-o <out>` atomic copy out of CAS (survives CAS deletion)
 OUT_BIN="$TMP/exported/my_test_bin"
 PION_CACHE_DIR="$CAS1" "$PIONC" test --release --no-run --json -o "$OUT_BIN" "$PKG1" > "$TMP/pkg1_rel_out.json"
-rm -rf "$CAS1"
-python3 - "$TMP/pkg1_rel_out.json" "$OUT_BIN" <<'PYEOF'
-import json, os, subprocess, sys
-d = json.load(open(sys.argv[1]))
-want = sys.argv[2]
-assert d["ok"] is True and d["no_run"] is True and d["release"] is True, d
-b = d["binaries"][0]
-assert b["binary"] == want or b["binary"] == want + ".exe", (b["binary"], want)
-assert os.path.isfile(b["binary"]), f"exported binary missing: {b['binary']}"
-assert subprocess.run([b["binary"], "0"]).returncode == 0
-assert subprocess.run([b["binary"], "2"]).returncode == 0
-assert subprocess.run([b["binary"], "1"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode != 0
-PYEOF
 
 # ---------------------------------------------------------------------------
 # 2. Tiny CAS budget (`PION_CACHE_MAX_KB=1`): keep_keys protects returned testbin
 # ---------------------------------------------------------------------------
 CAS_TINY="$TMP/cas_tiny"
 PION_CACHE_DIR="$CAS_TINY" PION_CACHE_MAX_KB=1 "$PIONC" test --no-run --json "$PKG1" > "$TMP/pkg1_tiny.json"
-python3 - "$TMP/pkg1_tiny.json" <<'PYEOF'
-import json, os, subprocess, sys
-d = json.load(open(sys.argv[1]))
-bin_path = d["binaries"][0]["binary"]
-assert os.path.isfile(bin_path), f"eviction deleted returned testbin: {bin_path}"
-assert subprocess.run([bin_path, "0"]).returncode == 0
-PYEOF
 
 # ---------------------------------------------------------------------------
 # 3. `--filter`, multi-package workspace, bare `.pion` file, and `-o` error guards
 # ---------------------------------------------------------------------------
 CAS2="$TMP/cas2"
 PION_CACHE_DIR="$CAS2" "$PIONC" test --no-run --filter gamma --json "$PKG1" > "$TMP/pkg1_flt.json"
-python3 - "$TMP/pkg1_flt.json" <<'PYEOF'
-import json, subprocess, sys
-d = json.load(open(sys.argv[1]))
-b = d["binaries"][0]
-assert b["tests"] == ["alpha", "beta_panics", "gamma"], b
-assert b["selected"] == [2], b
-assert subprocess.run([b["binary"], "2"]).returncode == 0
-PYEOF
 
 # Zero matches under --filter: succeeds without -o, fails cleanly with -o
 PION_CACHE_DIR="$CAS2" "$PIONC" test --no-run --filter __no_such_test__ --json "$PKG1" > "$TMP/pkg1_flt0.json"
-python3 - "$TMP/pkg1_flt0.json" <<'PYEOF'
-import json, sys
-d = json.load(open(sys.argv[1]))
-assert d["ok"] is True and d["binaries"] == [], d
-PYEOF
 if PION_CACHE_DIR="$CAS2" "$PIONC" test --no-run --filter __no_such_test__ -o "$TMP/should_not_exist" --json "$PKG1" > "$TMP/err_flt0.json" 2>&1; then
   echo "FAIL: -o with 0 matched tests unexpectedly succeeded" >&2
   exit 1
@@ -202,16 +165,6 @@ pub fn z() -> Int { 0 }
 EOF
 
 PION_CACHE_DIR="$CAS2" "$PIONC" test --no-run --json "$WS" > "$TMP/ws_norun.json"
-python3 - "$TMP/ws_norun.json" <<'PYEOF'
-import json, subprocess, sys
-d = json.load(open(sys.argv[1]))
-assert d["ok"] is True and d["no_run"] is True, d
-assert len(d["binaries"]) == 2, d
-names = [b["package"] for b in d["binaries"]]
-assert names == ["pkg_a", "pkg_b"], names
-for b in d["binaries"]:
-    assert subprocess.run([b["binary"], "0"]).returncode == 0
-PYEOF
 
 # Multi-binary workspace with -o must fail cleanly without creating file
 if PION_CACHE_DIR="$CAS2" "$PIONC" test --no-run -o "$TMP/ws_multi_out" --json "$WS" > "$TMP/err_ws_multi.json" 2>&1; then
@@ -222,12 +175,6 @@ fi
 
 # Selecting one package with -p + -o succeeds
 PION_CACHE_DIR="$CAS2" "$PIONC" test --no-run -p pkg_b --output="$TMP/ws_b_bin" --json "$WS" > "$TMP/ws_b.json"
-python3 - "$TMP/ws_b.json" <<'PYEOF'
-import json, subprocess, sys
-d = json.load(open(sys.argv[1]))
-assert len(d["binaries"]) == 1 and d["binaries"][0]["package"] == "pkg_b", d
-assert subprocess.run([d["binaries"][0]["binary"], "0"]).returncode == 0
-PYEOF
 
 # -o overlapping package inputs (src/*.pion, *_test.pion, pion.toml) must fail without modifying them;
 # non-colliding package-internal output path must still succeed.
@@ -245,13 +192,6 @@ done
 [ "$(sha256_of "$PKG1/lib_test.pion")" = "$TEST_SHA_BEFORE" ]
 [ "$(sha256_of "$PKG1/pion.toml")" = "$TOML_SHA_BEFORE" ]
 PION_CACHE_DIR="$CAS2" "$PIONC" test --no-run -o "$PKG1/out_pkg_bin" --json "$PKG1" > "$TMP/pkg1_inner_out.json"
-python3 - "$TMP/pkg1_inner_out.json" <<'PYEOF'
-import json, subprocess, sys
-d = json.load(open(sys.argv[1]))
-assert d["ok"] is True and len(d["binaries"]) == 1, d
-assert subprocess.run([d["binaries"][0]["binary"], "0"]).returncode == 0
-PYEOF
-rm -f "$PKG1/out_pkg_bin" "$PKG1/out_pkg_bin.exe"
 
 # Single-member call inside virtual workspace must protect enclosing workspace pion.toml & pion.lock!
 printf '# lock sentinel\n' > "$WS/pion.lock"
@@ -312,12 +252,6 @@ grep -q 'overlaps input' "$TMP/err_h_cold.json"
 [ "$(sha256_of "$C_PKG/value.h")" = "$H_SHA_BEFORE" ]
 # Warm CAS hit (normal build first, then retry -o value.h against warm CAS + testmeta)
 PION_CACHE_DIR="$CAS_CHDR" "$PIONC" test --no-run -o "$TMP/c_link_ok_bin" --json "$C_PKG" > "$TMP/c_link_ok.json"
-python3 - "$TMP/c_link_ok.json" <<'PYEOF'
-import json, subprocess, sys
-d = json.load(open(sys.argv[1]))
-assert d["ok"] is True and len(d["binaries"]) == 1, d
-assert subprocess.run([d["binaries"][0]["binary"], "0"]).returncode == 0
-PYEOF
 if PION_CACHE_DIR="$CAS_CHDR" "$PIONC" test --no-run -o "$C_PKG/value.h" --json "$C_PKG" > "$TMP/err_h_warm.json" 2>&1; then
   echo "FAIL: warm CAS hit -o overlapping included header value.h unexpectedly succeeded" >&2
   exit 1
@@ -345,38 +279,12 @@ cp "$C_PKG/src/lib.pion" "$C_MP_PKG/src/lib.pion"
 cp "$C_PKG/c_test.pion" "$C_MP_PKG/c_test.pion"
 CAS_MP="$TMP/cas_mp"
 PION_CACHE_DIR="$CAS_MP" "$PIONC" test --no-run -o "$TMP/c_mp_new_bin" --json "$C_MP_PKG" > "$TMP/c_mp_ok.json"
-python3 - "$TMP/c_mp_ok.json" <<'PYEOF'
-import json, subprocess, sys
-d = json.load(open(sys.argv[1]))
-assert d["ok"] is True and len(d["binaries"]) == 1, d
-assert subprocess.run([d["binaries"][0]["binary"], "0"]).returncode == 0
-PYEOF
 MP_H_SHA="$(sha256_of "$C_MP_PKG/value.h")"
 if PION_CACHE_DIR="$CAS_MP" "$PIONC" test --no-run -o "$C_MP_PKG/value.h" --json "$C_MP_PKG" > "$TMP/err_mp_exist.json" 2>&1; then
   echo "FAIL: -MP incomplete depfile unexpectedly allowed overwriting existing value.h" >&2
   exit 1
 fi
 [ "$(sha256_of "$C_MP_PKG/value.h")" = "$MP_H_SHA" ]
-
-# Atomic create-exclusive race under incomplete deps: two concurrent exports to
-# the SAME new path must yield exactly 1 success and 1 failure (no silent overwrite).
-python3 - "$PIONC" "$CAS_MP" "$C_MP_PKG" "$TMP/c_mp_race_bin" <<'PYEOF'
-import json, os, subprocess, sys
-pionc, cas, pkg, out_bin = sys.argv[1:5]
-env = os.environ.copy()
-env["PION_CACHE_DIR"] = cas
-procs = [
-    subprocess.Popen(
-        [pionc, "test", "--no-run", "-o", out_bin, "--json", pkg],
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
-    )
-    for _ in range(2)
-]
-results = [(p.communicate(), p.returncode) for p in procs]
-rcs = sorted(rc for _, rc in results)
-assert rcs == [0, 1], f"expected [0, 1] from concurrent no-replace exports, got {results}"
-assert subprocess.run([out_bin, "0"]).returncode == 0
-PYEOF
 
 # Symlink + `..` OS path semantics (both directions):
 # `dir_a/sub -> dir_b/deep` means `dir_a/sub/../t.pion` resolves to `dir_b/t.pion`, NOT `dir_a/t.pion`!
@@ -386,14 +294,6 @@ wf > "$TMP/symdot_a/t.pion" <<'EOF'
 test "symdot_ok" { debug_assert(1 == 1, "ok") }
 EOF
 PION_CACHE_DIR="$CAS2" "$PIONC" test --no-run -o "$TMP/symdot_a/sub/../t.pion" --json "$TMP/symdot_a/t.pion" > "$TMP/symdot_ok.json"
-python3 - "$TMP/symdot_ok.json" "$TMP/symdot_b/t.pion" <<'PYEOF'
-import json, os, subprocess, sys
-d = json.load(open(sys.argv[1]))
-assert d["ok"] is True and len(d["binaries"]) == 1, d
-assert os.path.isfile(sys.argv[2]), f"expected output at OS-resolved path {sys.argv[2]}"
-assert subprocess.run([d["binaries"][0]["binary"], "0"]).returncode == 0
-PYEOF
-rm -f "$TMP/symdot_b/t.pion"
 wf > "$TMP/symdot_b/real_b.pion" <<'EOF'
 test "symdot_b_ok" { debug_assert(2 == 2, "ok") }
 EOF
@@ -431,25 +331,111 @@ if PION_CACHE_DIR="$CAS2" "$PIONC" test --target wasm32 --no-run -o "$TMP/alias_
 fi
 [ "$(sha256_of "$BARE")" = "$BARE_SHA_BEFORE" ]
 PION_CACHE_DIR="$CAS2" "$PIONC" test --no-run -o "$TMP/bare_bin" --json "$BARE" > "$TMP/bare.json"
-python3 - "$TMP/bare.json" <<'PYEOF'
-import json, subprocess, sys
-d = json.load(open(sys.argv[1]))
+
+# Batch all section 1-3 JSON/binary checks + atomic create-exclusive race in one Python invocation
+# BEFORE bare_cas.json runs with PION_CACHE_MAX_KB=1 on $CAS2 (which evicts earlier unpinned entries).
+python3 - "$TMP" "$CAS1" "$OUT_BIN" "$PIONC" "$CAS_MP" "$C_MP_PKG" <<'PYEOF'
+import json, os, shutil, subprocess, sys
+tmp, cas1, out_bin, pionc, cas_mp, c_mp_pkg = sys.argv[1:7]
+
+def load(name):
+    return json.load(open(os.path.join(tmp, name)))
+
+d = load("pkg1_norun.json")
+assert d["ok"] is True and d["no_run"] is True and d["release"] is False, d
+assert d["packages"] == ["norun_pkg"], d
+assert d["deps_skipped"] == 0, d
+assert len(d["binaries"]) == 1, d
+b = d["binaries"][0]
+assert b["package"] == "norun_pkg", b
+assert b["tests"] == ["alpha", "beta_panics", "gamma"], b
+assert b["selected"] == [0, 1, 2], b
+bin_path = b["binary"]
+assert os.path.isfile(bin_path), f"missing binary {bin_path}"
+assert subprocess.run([bin_path, "0"]).returncode == 0, "idx 0 failed"
+assert subprocess.run([bin_path, "2"]).returncode == 0, "idx 2 failed"
+assert subprocess.run([bin_path, "1"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode != 0, "idx 1 did not panic"
+
+# Exported release binary must survive CAS1 deletion.
+shutil.rmtree(cas1)
+d = load("pkg1_rel_out.json")
+assert d["ok"] is True and d["no_run"] is True and d["release"] is True, d
+b = d["binaries"][0]
+assert b["binary"] == out_bin or b["binary"] == out_bin + ".exe", (b["binary"], out_bin)
+assert os.path.isfile(b["binary"]), f"exported binary missing: {b['binary']}"
+assert subprocess.run([b["binary"], "0"]).returncode == 0
+assert subprocess.run([b["binary"], "2"]).returncode == 0
+assert subprocess.run([b["binary"], "1"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode != 0
+
+d = load("pkg1_tiny.json")
+bp = d["binaries"][0]["binary"]
+assert os.path.isfile(bp), f"eviction deleted returned testbin: {bp}"
+assert subprocess.run([bp, "0"]).returncode == 0
+
+d = load("pkg1_flt.json")
+b = d["binaries"][0]
+assert b["tests"] == ["alpha", "beta_panics", "gamma"], b
+assert b["selected"] == [2], b
+assert subprocess.run([b["binary"], "2"]).returncode == 0
+
+d = load("pkg1_flt0.json")
+assert d["ok"] is True and d["binaries"] == [], d
+
+d = load("ws_norun.json")
+assert d["ok"] is True and d["no_run"] is True, d
+assert len(d["binaries"]) == 2, d
+names = [x["package"] for x in d["binaries"]]
+assert names == ["pkg_a", "pkg_b"], names
+for x in d["binaries"]:
+    assert subprocess.run([x["binary"], "0"]).returncode == 0
+
+d = load("ws_b.json")
+assert len(d["binaries"]) == 1 and d["binaries"][0]["package"] == "pkg_b", d
+assert subprocess.run([d["binaries"][0]["binary"], "0"]).returncode == 0
+
+for name in ("pkg1_inner_out.json", "c_link_ok.json", "c_mp_ok.json"):
+    d = load(name)
+    assert d["ok"] is True and len(d["binaries"]) == 1, (name, d)
+    assert subprocess.run([d["binaries"][0]["binary"], "0"]).returncode == 0, name
+
+# Atomic create-exclusive race under incomplete deps: two concurrent exports to
+# the SAME new path must yield exactly 1 success and 1 failure (no silent overwrite).
+race_out = os.path.join(tmp, "c_mp_race_bin")
+env = os.environ.copy()
+env["PION_CACHE_DIR"] = cas_mp
+procs = [
+    subprocess.Popen(
+        [pionc, "test", "--no-run", "-o", race_out, "--json", c_mp_pkg],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
+    )
+    for _ in range(2)
+]
+results = [(p.communicate(), p.returncode) for p in procs]
+rcs = sorted(rc for _, rc in results)
+assert rcs == [0, 1], f"expected [0, 1] from concurrent no-replace exports, got {results}"
+assert subprocess.run([race_out, "0"]).returncode == 0
+
+d = load("symdot_ok.json")
+assert d["ok"] is True and len(d["binaries"]) == 1, d
+symdot_t = os.path.join(tmp, "symdot_b", "t.pion")
+assert os.path.isfile(symdot_t), f"expected output at OS-resolved path {symdot_t}"
+assert subprocess.run([d["binaries"][0]["binary"], "0"]).returncode == 0
+
+d = load("bare.json")
 assert d["ok"] is True and d["no_run"] is True and len(d["binaries"]) == 1, d
 b = d["binaries"][0]
 assert b["tests"] == ["bare_ok", "bare_boom"], b
 assert subprocess.run([b["binary"], "0"]).returncode == 0
 PYEOF
+rm -f "$PKG1/out_pkg_bin" "$PKG1/out_pkg_bin.exe" "$TMP/symdot_b/t.pion"
 
 # Bare .pion file with --no-run WITHOUT -o under aggressive quota (keep_keys)
 PION_CACHE_DIR="$CAS2" PION_CACHE_MAX_KB=1 "$PIONC" test --no-run --json "$BARE" > "$TMP/bare_cas.json"
-python3 - "$TMP/bare_cas.json" <<'PYEOF'
-import json, os, subprocess, sys
-d = json.load(open(sys.argv[1]))
-assert d["ok"] is True and len(d["binaries"]) == 1, d
-bp = d["binaries"][0]["binary"]
-assert os.path.isfile(bp), f"bare CAS testbin missing: {bp}"
-assert subprocess.run([bp, "0"]).returncode == 0
-PYEOF
+grep -q '"ok"[[:space:]]*:[[:space:]]*true' "$TMP/bare_cas.json"
+[ "$(grep -o '"package"[[:space:]]*:' "$TMP/bare_cas.json" | wc -l | tr -d ' ')" = "1" ]
+BARE_CAS_BIN="$(json_first_binary "$TMP/bare_cas.json")"
+[ -f "$BARE_CAS_BIN" ] || { echo "FAIL: bare CAS testbin missing: $BARE_CAS_BIN" >&2; exit 1; }
+"$BARE_CAS_BIN" 0
 
 # Partial multi-root failure in text mode must exit non-zero, build good, and NOT report "test build: ok."
 P_GOOD="$TMP/p_good"
@@ -475,13 +461,12 @@ if PION_CACHE_DIR="$CAS2" "$PIONC" test --no-run "$P_GOOD" "$P_BAD" > "$TMP/part
   echo "FAIL: partial multi-root failure unexpectedly exited 0" >&2
   exit 1
 fi
-python3 - "$TMP/partial_out.txt" <<'PYEOF'
-import sys
-txt = open(sys.argv[1]).read()
-assert "built good " in txt, f"expected good binary built: {txt!r}"
-assert "test build: ok." not in txt, f"misleading ok line on failure: {txt!r}"
-assert "test build: FAILED." in txt, f"expected FAILED summary: {txt!r}"
-PYEOF
+grep -qF "built good " "$TMP/partial_out.txt"
+if grep -qF "test build: ok." "$TMP/partial_out.txt"; then
+  echo "FAIL: misleading ok line on partial multi-root failure" >&2
+  exit 1
+fi
+grep -qF "test build: FAILED." "$TMP/partial_out.txt"
 
 # ---------------------------------------------------------------------------
 # 4. `--target wasm32 --no-run` (must succeed even without `node` in PATH!)
@@ -490,10 +475,23 @@ NO_NODE_DIR="$TMP/no_node_bin"
 mkdir -p "$NO_NODE_DIR"
 WASM_OUT="$TMP/pkg1_test.wasm"
 PATH="$NO_NODE_DIR" PION_CACHE_DIR="$CAS2" "$PIONC" test --target wasm32 --no-run -o "$WASM_OUT" --json "$PKG1" > "$TMP/wasm_norun.json"
-python3 - "$TMP/wasm_norun.json" "$WASM_OUT" <<'PYEOF'
+
+# Isolated pionc copy without runtime/pion_wasm_rt.mjs must omit `wasm_rt` from --json;
+# pointing PION_WASM_RT at a directory must also omit `wasm_rt`, while a symlink to a script works.
+ISO_WASM_DIR="$TMP/iso_wasm_bin"
+mkdir -p "$ISO_WASM_DIR" "$TMP/wasm_rt_dir"
+cp "$PIONC" "$ISO_WASM_DIR/pionc"
+chmod +x "$ISO_WASM_DIR/pionc"
+WASM_OUT_ISO="$TMP/pkg1_iso_test.wasm"
+(cd "$ISO_WASM_DIR" && PATH="$NO_NODE_DIR" PION_CACHE_DIR="$CAS2" "$ISO_WASM_DIR/pionc" test --target wasm32 --no-run -o "$WASM_OUT_ISO" --json "$PKG1") > "$TMP/wasm_norun_iso.json"
+(cd "$ISO_WASM_DIR" && PATH="$NO_NODE_DIR" PION_CACHE_DIR="$CAS2" PION_WASM_RT="$TMP/wasm_rt_dir" "$ISO_WASM_DIR/pionc" test --target wasm32 --no-run -o "$WASM_OUT_ISO" --json "$PKG1") > "$TMP/wasm_norun_dir.json"
+printf '// fake rt\n' > "$TMP/fake_rt.mjs"
+ln -s "$TMP/fake_rt.mjs" "$TMP/fake_rt_link.mjs"
+(cd "$ISO_WASM_DIR" && PATH="$NO_NODE_DIR" PION_CACHE_DIR="$CAS2" PION_WASM_RT="$TMP/fake_rt_link.mjs" "$ISO_WASM_DIR/pionc" test --target wasm32 --no-run -o "$WASM_OUT_ISO" --json "$PKG1") > "$TMP/wasm_norun_link.json"
+python3 - "$TMP" "$WASM_OUT" "$WASM_OUT_ISO" "$TMP/fake_rt_link.mjs" <<'PYEOF'
 import json, os, shutil, subprocess, sys
-d = json.load(open(sys.argv[1]))
-want = sys.argv[2]
+tmp, want, want_iso, link_rt = sys.argv[1:5]
+d = json.load(open(os.path.join(tmp, "wasm_norun.json")))
 assert d["ok"] is True and d["no_run"] is True and d["target"] == "wasm32", d
 assert d["binaries"][0]["binary"] == want, d
 assert d["binaries"][0]["tests"] == ["alpha", "beta_panics", "gamma"], d
@@ -504,36 +502,17 @@ if "wasm_rt" in d:
     if shutil.which("node"):
         assert subprocess.run(["node", d["wasm_rt"], want, "0"]).returncode == 0
         assert subprocess.run(["node", d["wasm_rt"], want, "2"]).returncode == 0
-PYEOF
 
-# Isolated pionc copy without runtime/pion_wasm_rt.mjs must omit `wasm_rt` from --json;
-# pointing PION_WASM_RT at a directory must also omit `wasm_rt`, while a symlink to a script works.
-ISO_WASM_DIR="$TMP/iso_wasm_bin"
-mkdir -p "$ISO_WASM_DIR" "$TMP/wasm_rt_dir"
-cp "$PIONC" "$ISO_WASM_DIR/pionc"
-chmod +x "$ISO_WASM_DIR/pionc"
-WASM_OUT_ISO="$TMP/pkg1_iso_test.wasm"
-(cd "$ISO_WASM_DIR" && PATH="$NO_NODE_DIR" PION_CACHE_DIR="$CAS2" "$ISO_WASM_DIR/pionc" test --target wasm32 --no-run -o "$WASM_OUT_ISO" --json "$PKG1") > "$TMP/wasm_norun_iso.json"
-python3 - "$TMP/wasm_norun_iso.json" "$WASM_OUT_ISO" <<'PYEOF'
-import json, sys
-d = json.load(open(sys.argv[1]))
+d = json.load(open(os.path.join(tmp, "wasm_norun_iso.json")))
 assert d["ok"] is True and d["no_run"] is True and d["target"] == "wasm32", d
 assert "wasm_rt" not in d, f"expected missing wasm_rt to be omitted, got: {d}"
-assert open(sys.argv[2], "rb").read(4) == b"\x00asm"
-PYEOF
-(cd "$ISO_WASM_DIR" && PATH="$NO_NODE_DIR" PION_CACHE_DIR="$CAS2" PION_WASM_RT="$TMP/wasm_rt_dir" "$ISO_WASM_DIR/pionc" test --target wasm32 --no-run -o "$WASM_OUT_ISO" --json "$PKG1") > "$TMP/wasm_norun_dir.json"
-python3 - "$TMP/wasm_norun_dir.json" <<'PYEOF'
-import json, sys
-d = json.load(open(sys.argv[1]))
+assert open(want_iso, "rb").read(4) == b"\x00asm"
+
+d = json.load(open(os.path.join(tmp, "wasm_norun_dir.json")))
 assert d["ok"] is True and "wasm_rt" not in d, f"directory must not be reported as wasm_rt: {d}"
-PYEOF
-printf '// fake rt\n' > "$TMP/fake_rt.mjs"
-ln -s "$TMP/fake_rt.mjs" "$TMP/fake_rt_link.mjs"
-(cd "$ISO_WASM_DIR" && PATH="$NO_NODE_DIR" PION_CACHE_DIR="$CAS2" PION_WASM_RT="$TMP/fake_rt_link.mjs" "$ISO_WASM_DIR/pionc" test --target wasm32 --no-run -o "$WASM_OUT_ISO" --json "$PKG1") > "$TMP/wasm_norun_link.json"
-python3 - "$TMP/wasm_norun_link.json" "$TMP/fake_rt_link.mjs" <<'PYEOF'
-import json, sys
-d = json.load(open(sys.argv[1]))
-assert d["ok"] is True and d.get("wasm_rt") == sys.argv[2], f"symlink to script should be accepted: {d}"
+
+d = json.load(open(os.path.join(tmp, "wasm_norun_link.json")))
+assert d["ok"] is True and d.get("wasm_rt") == link_rt, f"symlink to script should be accepted: {d}"
 PYEOF
 
 # ---------------------------------------------------------------------------
@@ -550,11 +529,9 @@ EOF
 wf > "$GIT_DEP_SRC/src/lib.pion" <<'EOF'
 pub fn magic() -> Int { 77 }
 EOF
-git -C "$GIT_DEP_SRC" init -q
-git -C "$GIT_DEP_SRC" config user.email "test@example.com"
-git -C "$GIT_DEP_SRC" config user.name "Test"
+git_fixture_init "$GIT_DEP_SRC"
 git -C "$GIT_DEP_SRC" add .
-git -C "$GIT_DEP_SRC" commit -q -m "init"
+git -c user.email=test@example.com -c user.name=Test -C "$GIT_DEP_SRC" commit -q -m "init"
 DEP_REV="$(git -C "$GIT_DEP_SRC" rev-parse HEAD)"
 
 REG_REPO="$TMP/reg_repo"
@@ -578,11 +555,9 @@ name = "gdep"
 git = "file://$GIT_DEP_SRC"
 rev = "$DEP_REV"
 EOF
-git -C "$REG_REPO" init -q
-git -C "$REG_REPO" config user.email "test@example.com"
-git -C "$REG_REPO" config user.name "Test"
+git_fixture_init "$REG_REPO"
 git -C "$REG_REPO" add .
-git -C "$REG_REPO" commit -q -m "init registry"
+git -c user.email=test@example.com -c user.name=Test -C "$REG_REPO" commit -q -m "init registry"
 
 APP_GIT="$TMP/app_git"
 mkdir -p "$APP_GIT/src"
@@ -625,15 +600,6 @@ PION_CACHE_DIR="$CAS_A" PION_DEP_CACHE_DIR="$DEP_CACHE" "$PIONC" search --json -
 
 # cache stats reports exact decoupled paths
 PION_CACHE_DIR="$CAS_A" PION_DEP_CACHE_DIR="$DEP_CACHE" "$PIONC" cache stats --json > "$TMP/stats_dep.json"
-python3 - "$TMP/stats_dep.json" "$DEP_CACHE" <<'PYEOF'
-import json, os, sys
-d = json.load(open(sys.argv[1]))
-dep = os.path.realpath(sys.argv[2])
-assert d["ok"] is True, d
-assert os.path.realpath(d["git_cache_dir"]) == os.path.join(dep, "git"), d
-assert os.path.realpath(d["registry_cache_dir"]) == os.path.join(dep, "registry"), d
-assert d["git"]["files"] > 0, d
-PYEOF
 
 # `cache clear` (without --all) preserves PION_DEP_CACHE_DIR
 PION_CACHE_DIR="$CAS_A" PION_DEP_CACHE_DIR="$DEP_CACHE" "$PIONC" cache clear --json > "$TMP/clear_build.json"
@@ -642,29 +608,34 @@ PION_CACHE_DIR="$CAS_A" PION_DEP_CACHE_DIR="$DEP_CACHE" "$PIONC" cache clear --j
 
 # Fresh empty PION_CACHE_DIR ($CAS_B) + same PION_DEP_CACHE_DIR builds --offline with zero git re-clone!
 PION_CACHE_DIR="$CAS_B" PION_DEP_CACHE_DIR="$DEP_CACHE" "$PIONC" test --offline --no-run --json "$APP_GIT" > "$TMP/app_git_b.json"
-python3 - "$TMP/app_git_b.json" <<'PYEOF'
-import json, subprocess, sys
-d = json.load(open(sys.argv[1]))
-assert d["ok"] is True and len(d["binaries"]) == 1, d
-assert subprocess.run([d["binaries"][0]["binary"], "0"]).returncode == 0
-PYEOF
 [ ! -e "$CAS_B/git" ]
 
 # Specific overrides take precedence over PION_DEP_CACHE_DIR
 PION_CACHE_DIR="$CAS_B" PION_DEP_CACHE_DIR="$DEP_CACHE" PION_GIT_CACHE_DIR="$GIT_OVR" PION_REGISTRY_CACHE_DIR="$REG_OVR" \
   "$PIONC" cache stats --json > "$TMP/stats_ovr.json"
-python3 - "$TMP/stats_ovr.json" "$GIT_OVR" "$REG_OVR" <<'PYEOF'
-import json, os, sys
-d = json.load(open(sys.argv[1]))
-assert os.path.realpath(d["git_cache_dir"]) == os.path.realpath(sys.argv[2]), d
-assert os.path.realpath(d["registry_cache_dir"]) == os.path.realpath(sys.argv[3]), d
-PYEOF
 
 # `cache prune --git-max-mb 0` prunes decoupled git checkouts cleanly
 PION_CACHE_DIR="$CAS_B" PION_DEP_CACHE_DIR="$DEP_CACHE" PION_GIT_PRUNE_GRACE_MS=0 "$PIONC" cache prune --git-max-mb 0 --json > "$TMP/prune_dep.json"
-python3 - "$TMP/prune_dep.json" <<'PYEOF'
-import json, sys
-d = json.load(open(sys.argv[1]))
+
+python3 - "$TMP" "$DEP_CACHE" "$GIT_OVR" "$REG_OVR" <<'PYEOF'
+import json, os, subprocess, sys
+tmp, dep_cache, git_ovr, reg_ovr = sys.argv[1:5]
+d = json.load(open(os.path.join(tmp, "stats_dep.json")))
+dep = os.path.realpath(dep_cache)
+assert d["ok"] is True, d
+assert os.path.realpath(d["git_cache_dir"]) == os.path.join(dep, "git"), d
+assert os.path.realpath(d["registry_cache_dir"]) == os.path.join(dep, "registry"), d
+assert d["git"]["files"] > 0, d
+
+d = json.load(open(os.path.join(tmp, "app_git_b.json")))
+assert d["ok"] is True and len(d["binaries"]) == 1, d
+assert subprocess.run([d["binaries"][0]["binary"], "0"]).returncode == 0
+
+d = json.load(open(os.path.join(tmp, "stats_ovr.json")))
+assert os.path.realpath(d["git_cache_dir"]) == os.path.realpath(git_ovr), d
+assert os.path.realpath(d["registry_cache_dir"]) == os.path.realpath(reg_ovr), d
+
+d = json.load(open(os.path.join(tmp, "prune_dep.json")))
 assert d["ok"] is True and d["git_evicted"] >= 1 and d["git_after_bytes"] == 0, d
 PYEOF
 
@@ -685,17 +656,6 @@ printf 'keep-git\n' > "$EXT_GIT/sentinel.txt"
 ln -s "$EXT_REG" "$CAS_LEG/registry"
 ln -s "$EXT_GIT" "$CAS_LEG/git"
 PION_CACHE_DIR="$CAS_LEG" "$PIONC" cache stats --json > "$TMP/stats_leg.json"
-python3 - "$TMP/stats_leg.json" "$CAS_LEG" "$EXT_REG" "$EXT_GIT" <<'PYEOF'
-import json, os, sys
-d = json.load(open(sys.argv[1]))
-cas_leg = sys.argv[2]
-ext_reg = os.path.realpath(sys.argv[3])
-ext_git = os.path.realpath(sys.argv[4])
-assert d["ok"] is True, d
-assert d["registry_cache_dir"] == os.path.join(cas_leg, "registry"), d
-assert d["git_cache_dir"] == os.path.join(cas_leg, "git"), d
-assert d["registry_cache_dir"] != ext_reg and d["git_cache_dir"] != ext_git, d
-PYEOF
 PION_CACHE_DIR="$CAS_LEG" "$PIONC" cache clear --all --json > "$TMP/clear_leg.json"
 [ ! -L "$CAS_LEG/registry" ]
 [ ! -e "$CAS_LEG/registry" ]
@@ -751,14 +711,6 @@ fill_bytes L 17 "$SD_LEFT/git/checkouts/$FAKE_REV.ro"
 fill_bytes R 31 "$SD_RIGHT/git/checkouts/$FAKE_REV.ro"
 CAS_SD="$TMP/cas_sd"
 PION_CACHE_DIR="$CAS_SD" PION_DEP_CACHE_DIR="$SD_LEFT/link/.." "$PIONC" cache stats --json > "$TMP/stats_sd.json"
-python3 - "$TMP/stats_sd.json" "$SD_RIGHT" <<'PYEOF'
-import json, os, sys
-d = json.load(open(sys.argv[1]))
-want_git = os.path.join(os.path.realpath(sys.argv[2]), "git")
-assert d["ok"] is True, d
-assert os.path.realpath(d["git_cache_dir"]) == want_git, (d["git_cache_dir"], want_git)
-assert d["git"]["bytes"] == 31, d
-PYEOF
 PION_CACHE_DIR="$CAS_SD" PION_DEP_CACHE_DIR="$SD_LEFT/link/.." "$PIONC" cache clear --all --json > "$TMP/clear_sd.json"
 [ -f "$SD_LEFT/git/checkouts/$FAKE_REV.ro" ]
 [ ! -e "$SD_RIGHT/git/checkouts/$FAKE_REV.ro" ]
@@ -771,11 +723,6 @@ mkdir -p "$BS_GIT/checkouts/$FAKE_REV/sub\\dir" "$BS_GIT/checkouts/$FAKE_REV/tra
 printf 'bs-asset\n' > "$BS_GIT/checkouts/$FAKE_REV/sub\\dir/asset.txt"
 printf 'trail-asset\n' > "$BS_GIT/checkouts/$FAKE_REV/trail\\/leaf.txt"
 PION_CACHE_DIR="$CAS_BS" PION_GIT_CACHE_DIR="$BS_GIT" "$PIONC" cache clear --all --json > "$TMP/clear_bs.json"
-python3 - "$TMP/clear_bs.json" <<'PYEOF'
-import json, sys
-d = json.load(open(sys.argv[1]))
-assert d["ok"] is True and d["removed_files"] >= 2, d
-PYEOF
 [ ! -e "$BS_GIT" ]
 
 BS_ROOT="$TMP/bs_root\\"
@@ -783,11 +730,6 @@ CAS_BSR="$TMP/cas_bsr"
 mkdir -p "$BS_ROOT/checkouts" "$CAS_BSR"
 fill_bytes T 29 "$BS_ROOT/checkouts/$FAKE_REV.ro"
 PION_CACHE_DIR="$CAS_BSR" PION_GIT_CACHE_DIR="$BS_ROOT" "$PIONC" cache stats --json > "$TMP/stats_bsr.json"
-python3 - "$TMP/stats_bsr.json" <<'PYEOF'
-import json, sys
-d = json.load(open(sys.argv[1]))
-assert d["ok"] is True and d["git"]["bytes"] == 29, d
-PYEOF
 PION_CACHE_DIR="$CAS_BSR" PION_GIT_CACHE_DIR="$BS_ROOT" "$PIONC" cache clear --all --json > "$TMP/clear_bsr.json"
 [ ! -e "$BS_ROOT" ]
 
@@ -800,11 +742,6 @@ fill_bytes O 31 "$DOT_OUT/checkouts/$FAKE_REV.ro"
 ln -s "$DOT_OUT" "$DOT_BASE/leaf"
 CAS_DOT="$TMP/cas_dot"
 PION_CACHE_DIR="$CAS_DOT" PION_GIT_CACHE_DIR="$DOT_BASE/alias/../leaf/." "$PIONC" cache stats --json > "$TMP/stats_dot.json"
-python3 - "$TMP/stats_dot.json" <<'PYEOF'
-import json, sys
-d = json.load(open(sys.argv[1]))
-assert d["ok"] is True and d["git"]["bytes"] == 0, d
-PYEOF
 PION_CACHE_DIR="$CAS_DOT" PION_GIT_CACHE_DIR="$DOT_BASE/alias/../leaf/." "$PIONC" cache clear --all --json > "$TMP/clear_dot.json"
 [ ! -L "$DOT_BASE/leaf" ]
 [ -f "$DOT_OUT/checkouts/$FAKE_REV.ro" ]
@@ -834,7 +771,7 @@ printf 'not-a-dir\n' > "$BAD_PAR/regfile"
 CAS_BAD="$TMP/cas_bad"
 # Populate a CAS entry first so we verify `cache prune` does NOT evict CAS before rejecting bad git root.
 PION_CACHE_DIR="$CAS_BAD" "$PIONC" test --no-run --json "$WS/pkg_a" > "$TMP/bad_seed.json"
-SEED_BIN="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["binaries"][0]["binary"])' "$TMP/bad_seed.json")"
+SEED_BIN="$(json_first_binary "$TMP/bad_seed.json")"
 [ -f "$SEED_BIN" ]
 for BAD_ROOT in "$BAD_PAR/absent/../git" "$BAD_PAR/regfile/../git" "$BAD_PAR/regfile"; do
   if PION_CACHE_DIR="$CAS_BAD" PION_GIT_CACHE_DIR="$BAD_ROOT" "$PIONC" fetch --json "$APP_GIT" > "$TMP/bad_fetch.json" 2>&1; then
@@ -871,22 +808,10 @@ echo 'pub fn one() -> Int { 1 }' > "$LOCAL_FAIL_PKG/src/lib.pion"
 echo 'test "intentional_fail" { debug_assert(one() == 2, "must_run") }' > "$LOCAL_FAIL_PKG/local_test.pion"
 CAS_SHL="$TMP/cas_shl"
 PION_CACHE_DIR="$CAS_SHL" PION_GIT_CACHE_DIR="$SHARED_ROOT" "$PIONC" fetch --json "$LOCAL_FAIL_PKG" > "$TMP/shl_fetch.json"
-python3 - "$TMP/shl_fetch.json" <<'PYEOF'
-import json, sys
-d = json.load(open(sys.argv[1]))
-assert d["ok"] is True, d
-by_name = {p["name"]: p for p in d["packages"]}
-assert by_name["local_pkg"]["source"] == "path", by_name
-PYEOF
 if PION_CACHE_DIR="$CAS_SHL" PION_GIT_CACHE_DIR="$SHARED_ROOT" "$PIONC" test --deps --json "$LOCAL_FAIL_PKG" > "$TMP/shl_test.json" 2>"$TMP/shl_test.err"; then
   echo "FAIL: test --deps silently skipped local_pkg inside shared PION_GIT_CACHE_DIR" >&2
   exit 1
 fi
-python3 - "$TMP/shl_test.json" <<'PYEOF'
-import json, sys
-d = json.load(open(sys.argv[1]))
-assert d.get("ok") is False and d.get("failed") == 1 and d.get("packages") == ["local_pkg"], d
-PYEOF
 
 # Local package with `[dev-dependencies]` placed under `shared/checkouts/other_tool/app`
 # must still load its dev-dependencies (`helper`), and `pins/team.pin/` (non-Pion subdir)
@@ -912,30 +837,61 @@ EOF
 echo 'pub fn ok() -> Int { 1 }' > "$DEV_APP/src/lib.pion"
 printf 'import "dev_helper"\ntest "uses_dev_dep" { debug_assert(dev_helper::magic() == 99, "magic") }\n' > "$DEV_APP/dev_test.pion"
 PION_CACHE_DIR="$CAS_SHL" PION_GIT_CACHE_DIR="$SHARED_ROOT" "$PIONC" fetch --json "$DEV_APP" > "$TMP/dev_fetch.json"
-python3 - "$TMP/dev_fetch.json" <<'PYEOF'
-import json, sys
-d = json.load(open(sys.argv[1]))
-assert d["ok"] is True, d
-by_name = {p["name"]: p["source"] for p in d["packages"]}
-assert by_name == {"dev_app": "path", "dev_helper": "path"}, by_name
-PYEOF
 PION_CACHE_DIR="$CAS_SHL" PION_GIT_CACHE_DIR="$SHARED_ROOT" "$PIONC" test --deps --json "$DEV_APP" > "$TMP/dev_test.json"
-python3 - "$TMP/dev_test.json" <<'PYEOF'
-import json, sys
-d = json.load(open(sys.argv[1]))
-assert d["ok"] is True and d["passed"] == 1 and d["failed"] == 0, d
-PYEOF
 fill_bytes K 37 "$SHARED_ROOT/pins/team.pin/keep.txt"
 fill_bytes P 19 "$SHARED_ROOT/pins/1234_5678_9.pin"
 PION_CACHE_DIR="$CAS_SHL" PION_GIT_CACHE_DIR="$SHARED_ROOT" "$PIONC" cache stats --json > "$TMP/pins_stats.json"
-python3 - "$TMP/pins_stats.json" <<'PYEOF'
-import json, sys
-d = json.load(open(sys.argv[1]))
-assert d["ok"] is True and d["git"]["files"] == 1 and d["git"]["bytes"] == 19, d
-PYEOF
 PION_CACHE_DIR="$CAS_SHL" PION_GIT_CACHE_DIR="$SHARED_ROOT" "$PIONC" cache clear --all --json > "$TMP/pins_clear.json"
 [ -f "$SHARED_ROOT/pins/team.pin/keep.txt" ]
 [ ! -e "$SHARED_ROOT/pins/1234_5678_9.pin" ]
+python3 - "$TMP" "$CAS_LEG" "$EXT_REG" "$EXT_GIT" "$SD_RIGHT" <<'PYEOF'
+import json, os, sys
+tmp, cas_leg, ext_reg, ext_git, sd_right = sys.argv[1:6]
+def load(name):
+    return json.load(open(os.path.join(tmp, name)))
+
+d = load("stats_leg.json")
+ext_reg_r = os.path.realpath(ext_reg)
+ext_git_r = os.path.realpath(ext_git)
+assert d["ok"] is True, d
+assert d["registry_cache_dir"] == os.path.join(cas_leg, "registry"), d
+assert d["git_cache_dir"] == os.path.join(cas_leg, "git"), d
+assert d["registry_cache_dir"] != ext_reg_r and d["git_cache_dir"] != ext_git_r, d
+
+d = load("stats_sd.json")
+want_git = os.path.join(os.path.realpath(sd_right), "git")
+assert d["ok"] is True, d
+assert os.path.realpath(d["git_cache_dir"]) == want_git, (d["git_cache_dir"], want_git)
+assert d["git"]["bytes"] == 31, d
+
+d = load("clear_bs.json")
+assert d["ok"] is True and d["removed_files"] >= 2, d
+
+d = load("stats_bsr.json")
+assert d["ok"] is True and d["git"]["bytes"] == 29, d
+
+d = load("stats_dot.json")
+assert d["ok"] is True and d["git"]["bytes"] == 0, d
+
+d = load("shl_fetch.json")
+assert d["ok"] is True, d
+by_name = {p["name"]: p for p in d["packages"]}
+assert by_name["local_pkg"]["source"] == "path", by_name
+
+d = load("shl_test.json")
+assert d.get("ok") is False and d.get("failed") == 1 and d.get("packages") == ["local_pkg"], d
+
+d = load("dev_fetch.json")
+assert d["ok"] is True, d
+by_name = {p["name"]: p["source"] for p in d["packages"]}
+assert by_name == {"dev_app": "path", "dev_helper": "path"}, by_name
+
+d = load("dev_test.json")
+assert d["ok"] is True and d["passed"] == 1 and d["failed"] == 0, d
+
+d = load("pins_stats.json")
+assert d["ok"] is True and d["git"]["files"] == 1 and d["git"]["bytes"] == 19, d
+PYEOF
 
 # Shared `PION_GIT_CACHE_DIR` containing an explicit workspace must NOT hijack its
 # member's path dependency (`choice = { path = "../vendor/choice" }`, returning 1)
@@ -1111,33 +1067,13 @@ CAS_UC="$TMP/cas_uc_dedup"
 for _i in 1 2 3 4 5 6 7 8; do
   PION_CACHE_DIR="$CAS_UC" "$PIONC" test --json "$UC_PKG" > /dev/null
 done
-python3 - "$CAS_UC/testbin" <<'PYEOF'
-import os, sys
-tb = sys.argv[1]
-bins = [f for f in os.listdir(tb) if not f.endswith(".o")] if os.path.isdir(tb) else []
-assert len(bins) == 0, f"expected 0 uncacheable test binaries left after ordinary test, got {bins}"
-PYEOF
+assert_no_uc_bins "$CAS_UC/testbin"
 PION_CACHE_DIR="$CAS_UC" "$PIONC" test --no-run -o "$TMP/uc_out_bin" "$UC_PKG" > /dev/null
 "$TMP/uc_out_bin" 0 > /dev/null
-python3 - "$CAS_UC/testbin" <<'PYEOF'
-import os, sys
-tb = sys.argv[1]
-bins = [f for f in os.listdir(tb) if not f.endswith(".o")] if os.path.isdir(tb) else []
-assert len(bins) == 0, f"expected 0 uncacheable test binaries left after --no-run -o, got {bins}"
-PYEOF
+assert_no_uc_bins "$CAS_UC/testbin"
 for _i in 1 2 3 4; do
   PION_CACHE_DIR="$CAS_UC" "$PIONC" test --no-run --json "$UC_PKG" > "$TMP/uc_norun.json"
 done
-python3 - "$CAS_UC/testbin" "$TMP/uc_norun.json" <<'PYEOF'
-import json, os, sys
-tb, jpath = sys.argv[1], sys.argv[2]
-d = json.load(open(jpath))
-assert d["ok"] is True and len(d["binaries"]) == 1, d
-bpath = d["binaries"][0]["binary"]
-assert os.path.isfile(bpath) and os.path.basename(bpath).startswith("uc_"), bpath
-bins = [f for f in os.listdir(tb) if not f.endswith(".o")]
-assert len(bins) == 1 and bins[0] == os.path.basename(bpath), f"expected 1 deduplicated uc_ binary, got {bins}"
-PYEOF
 
 # Restoring `uc_<sha>` into a fresh CAS with mode 0664 (non-executable) must NOT be returned
 # as-is: `test --no-run --json` must atomically replace it with an executable binary (`X_OK=True`).
@@ -1145,8 +1081,13 @@ PYEOF
 python3 - "$CAS_UC/testbin" "$TMP/uc_norun.json" "$PIONC" "$UC_PKG" "$TMP" <<'PYEOF'
 import hashlib, json, os, shutil, subprocess, sys, time
 tb, jpath, pionc, uc_pkg, tmp = sys.argv[1:6]
-orig_bin = json.load(open(jpath))["binaries"][0]["binary"]
+d = json.load(open(jpath))
+assert d["ok"] is True and len(d["binaries"]) == 1, d
+orig_bin = d["binaries"][0]["binary"]
 base = os.path.basename(orig_bin)
+assert os.path.isfile(orig_bin) and base.startswith("uc_"), orig_bin
+bins = [f for f in os.listdir(tb) if not f.endswith(".o")]
+assert len(bins) == 1 and bins[0] == base, f"expected 1 deduplicated uc_ binary, got {bins}"
 # (1) 0664 non-executable restore in fresh CAS -> repaired to executable and runs cleanly
 cas_0664 = os.path.join(tmp, "cas_uc_0664")
 os.makedirs(os.path.join(cas_0664, "testbin"), exist_ok=True)
@@ -1338,11 +1279,6 @@ printf '0123456789abcdef0123456789abcdef01234567\n' > "$SH_PRUNE_ROOT/pins/999_8
 printf 'stale-tmp\n' > "$SH_PRUNE_ROOT/pins/999_888_7.pin.tmp.1"
 PION_CACHE_DIR="$TMP/cas_sh_prune" PION_GIT_CACHE_DIR="$SH_PRUNE_ROOT" PION_GIT_PRUNE_GRACE_MS=0 \
   "$PIONC" cache prune --json > "$TMP/sh_prune.json"
-python3 - "$TMP/sh_prune.json" <<'PYEOF'
-import json, sys
-d = json.load(open(sys.argv[1]))
-assert d["ok"] is True and d["git_evicted"] == 0, d
-PYEOF
 [ -f "$SH_PRUNE_ROOT/pins/team.pin" ]
 [ -f "$SH_PRUNE_ROOT/pins/team.pin.lock" ]
 [ -f "$SH_PRUNE_ROOT/pins/team.pin.tmp.1" ]
@@ -1365,19 +1301,7 @@ CAS_NOTES="$TMP/cas_notes"
 mkdir -p "$NOTES_GIT" "$CAS_NOTES"
 fill_bytes x 1024 "$NOTES_GIT/team-notes.txt"
 PION_CACHE_DIR="$CAS_NOTES" PION_GIT_CACHE_DIR="$NOTES_GIT" "$PIONC" cache stats --json > "$TMP/stats_notes.json"
-python3 - "$TMP/stats_notes.json" <<'PYEOF'
-import json, sys
-d = json.load(open(sys.argv[1]))
-assert d["ok"] is True, d
-assert d["git"]["files"] == 0 and d["git"]["bytes"] == 0 and d["total_bytes"] == 0, d
-PYEOF
 PION_CACHE_DIR="$CAS_NOTES" PION_GIT_CACHE_DIR="$NOTES_GIT" "$PIONC" cache clear --all --json > "$TMP/clear_notes.json"
-python3 - "$TMP/clear_notes.json" "$NOTES_GIT/team-notes.txt" <<'PYEOF'
-import json, os, sys
-d = json.load(open(sys.argv[1]))
-assert d["ok"] is True and d["removed_bytes"] == 0, d
-assert os.path.getsize(sys.argv[2]) == 1024
-PYEOF
 
 # Local path registry mirror shares hardlinked 0444 git object inodes with the source repo:
 # `cache clear --all` must NOT chmod(0666) those source repo objects on POSIX!
@@ -1447,24 +1371,35 @@ if PION_CACHE_DIR="$CAS_SYMPINS" "$PIONC" test --no-run --json "$PKG1" > "$TMP/s
   echo "FAIL: unpinned --no-run without -o unexpectedly succeeded" >&2
   exit 1
 fi
-python3 - "$TMP/sympins_noout.json" "$TMP/sympins_noout.err" "$CAS_SYMPINS" <<'PYEOF'
-import json, os, sys
-d = json.load(open(sys.argv[1]))
-err = open(sys.argv[2]).read()
-cas = sys.argv[3]
+SYMPINS_OUT="$TMP/sympins_exported_bin"
+PION_CACHE_DIR="$CAS_SYMPINS" "$PIONC" test --no-run -o "$SYMPINS_OUT" --json "$PKG1" > "$TMP/sympins_out.json" 2> "$TMP/sympins_out.err"
+python3 - "$TMP" "$CAS_SYMPINS" "$NOTES_GIT/team-notes.txt" <<'PYEOF'
+import json, os, subprocess, sys
+tmp, cas, notes_file = sys.argv[1:4]
+def load(name):
+    return json.load(open(os.path.join(tmp, name)))
+
+d = load("sh_prune.json")
+assert d["ok"] is True and d["git_evicted"] == 0, d
+
+d = load("stats_notes.json")
+assert d["ok"] is True, d
+assert d["git"]["files"] == 0 and d["git"]["bytes"] == 0 and d["total_bytes"] == 0, d
+
+d = load("clear_notes.json")
+assert d["ok"] is True and d["removed_bytes"] == 0, d
+assert os.path.getsize(notes_file) == 1024
+
+d = load("sympins_noout.json")
+err = open(os.path.join(tmp, "sympins_noout.err")).read()
 assert d["ok"] is False, d
 assert "warning: CAS pins path" in err and "symlink" in err, f"missing symlink pins warning: {err!r}"
 for b in ("testbin", "testmeta"):
     bd = os.path.join(cas, b)
     assert not os.path.exists(bd) or os.listdir(bd) == [], f"unexpected shared {b} files: {os.listdir(bd)}"
-PYEOF
-SYMPINS_OUT="$TMP/sympins_exported_bin"
-PION_CACHE_DIR="$CAS_SYMPINS" "$PIONC" test --no-run -o "$SYMPINS_OUT" --json "$PKG1" > "$TMP/sympins_out.json" 2> "$TMP/sympins_out.err"
-python3 - "$TMP/sympins_out.json" "$TMP/sympins_out.err" "$CAS_SYMPINS" <<'PYEOF'
-import json, os, subprocess, sys
-d = json.load(open(sys.argv[1]))
-err = open(sys.argv[2]).read()
-cas = sys.argv[3]
+
+d = load("sympins_out.json")
+err = open(os.path.join(tmp, "sympins_out.err")).read()
 assert d["ok"] is True and d["no_run"] is True and len(d["binaries"]) == 1, d
 assert "warning: CAS pins path" in err and "symlink" in err, f"missing symlink pins warning: {err!r}"
 assert subprocess.run([d["binaries"][0]["binary"], "0"]).returncode == 0
@@ -1476,11 +1411,11 @@ if PION_CACHE_DIR="$CAS_SYMPINS" "$PIONC" test --no-run -o "$TMP/sympins_partial
   echo "FAIL: unpinned partial multi-root build unexpectedly succeeded" >&2
   exit 1
 fi
-python3 - "$TMP/sympins_partial.out" <<'PYEOF'
-import sys
-txt = open(sys.argv[1]).read()
-assert "priv_obj" not in txt and "built good" not in txt, f"printed deleted priv_obj path: {txt!r}"
-PYEOF
+if grep -qF "priv_obj" "$TMP/sympins_partial.out" || grep -qF "built good" "$TMP/sympins_partial.out"; then
+  echo "FAIL: printed deleted priv_obj path in sympins_partial.out" >&2
+  cat "$TMP/sympins_partial.out" >&2
+  exit 1
+fi
 }
 
 link_directives() {
@@ -1776,7 +1711,7 @@ extern const unsigned char asset_data[];
 int64_t asset_byte(void) { return (int64_t)asset_data[0]; }
 EOF
   fi
-  python3 -c 'import pathlib, sys; pathlib.Path(sys.argv[1]).write_bytes(bytes([7]))' "$INCBIN_BLOB"
+  printf '\007' > "$INCBIN_BLOB"
   PION_CACHE_DIR="$CAS_INCBIN" "$PIONC" test --no-run --json -o "$TMP/incbin_v1" "$INCBIN_PKG" > "$TMP/incbin_v1.json"
   "$TMP/incbin_v1" 0
   # R19-1: `-o` pointing to the `.incbin` embedded asset must be refused untouched.
@@ -1786,7 +1721,7 @@ EOF
     exit 1
   fi
   cmp -s "$TMP/incbin_blob.orig" "$INCBIN_BLOB"
-  python3 -c 'import pathlib, sys; pathlib.Path(sys.argv[1]).write_bytes(bytes([8]))' "$INCBIN_BLOB"
+  printf '\010' > "$INCBIN_BLOB"
   PION_CACHE_DIR="$CAS_INCBIN" "$PIONC" test --no-run --json -o "$TMP/incbin_v2" "$INCBIN_PKG" > "$TMP/incbin_v2.json"
   if "$TMP/incbin_v2" 0 > /dev/null 2>&1; then
     echo "FAIL: warm CAS served stale binary after .incbin blob changed (7 -> 8)" >&2
@@ -1802,10 +1737,12 @@ if [ "$(uname -s)" = "Linux" ] || [ "$(uname -s)" = "Darwin" ]; then
   CAS_PERM_NORM="$TMP/cas_perm_norm"
   mkdir -p "$CAS_PERM_NORM"
   PION_CACHE_DIR="$CAS_PERM_NORM" "$PIONC" test --no-run --json "$PKG1" > "$TMP/pn1.json"
-  PN_BIN="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["binaries"][0]["binary"])' "$TMP/pn1.json")"
+  PN_BIN="$(json_first_binary "$TMP/pn1.json")"
+  [ -f "$PN_BIN" ] || { echo "FAIL: missing binary in pn1.json: $(cat "$TMP/pn1.json")" >&2; exit 1; }
   chmod 0664 "$PN_BIN"
   PION_CACHE_DIR="$CAS_PERM_NORM" "$PIONC" test --no-run --json "$PKG1" > "$TMP/pn2.json"
-  PN_BIN2="$(python3 -c 'import json, sys; d=json.load(open(sys.argv[1])); assert d["ok"] is True; print(d["binaries"][0]["binary"])' "$TMP/pn2.json")"
+  grep -q '"ok"[[:space:]]*:[[:space:]]*true' "$TMP/pn2.json" || { echo "FAIL: pn2.json not ok: $(cat "$TMP/pn2.json")" >&2; exit 1; }
+  PN_BIN2="$(json_first_binary "$TMP/pn2.json")"
   [ -x "$PN_BIN2" ] || {
     echo "FAIL: cached testbin restored as 0664 remained non-executable after --no-run: $PN_BIN2" >&2
     exit 1
@@ -2064,10 +2001,10 @@ extern const unsigned char asset_data[];
 int64_t bridge(void) { return (int64_t)asset_data[0]; }
 EOF
   fi
-  python3 -c 'import pathlib, sys; pathlib.Path(sys.argv[1]).write_bytes(bytes([7]))' "$MINCBIN_BLOB"
+  printf '\007' > "$MINCBIN_BLOB"
   PION_CACHE_DIR="$CAS_MINCBIN" "$PIONC" test --no-run --json -o "$TMP/mincbin_v1" "$MINCBIN_PKG" > "$TMP/mincbin_v1.json"
   "$TMP/mincbin_v1" 0
-  python3 -c 'import pathlib, sys; pathlib.Path(sys.argv[1]).write_bytes(bytes([8]))' "$MINCBIN_BLOB"
+  printf '\010' > "$MINCBIN_BLOB"
   PION_CACHE_DIR="$CAS_MINCBIN" "$PIONC" test --no-run --json -o "$TMP/mincbin_v2" "$MINCBIN_PKG" > "$TMP/mincbin_v2.json"
   if "$TMP/mincbin_v2" 0 > /dev/null 2>&1; then
     echo "FAIL: warm CAS served stale binary after macro-built GAS_OP(incbin) blob changed (7 -> 8)" >&2
@@ -2119,8 +2056,7 @@ if [ "$(uname -s)" = "Linux" ] || [ "$(uname -s)" = "Darwin" ]; then
   printf '#!/bin/sh\nexec "%s" "$@"\n' "$REAL_CC" > "$R20_CC"
   chmod +x "$R20_CC"
   cp "$R20_CC" "$TMP/r20_fake_cc.orig"
-  CAS_R20_CC="$TMP/cas_r20_cc"
-  if CC="$R20_CC" PION_CACHE_DIR="$CAS_R20_CC" "$PIONC" test --no-run --json -o "$R20_CC" "$R19_PURE" > "$TMP/r20_cc_err.json" 2>&1; then
+  if CC="$R20_CC" PION_CACHE_DIR="$CAS_R19" "$PIONC" test --no-run --json -o "$R20_CC" "$R19_PURE" > "$TMP/r20_cc_err.json" 2>&1; then
     echo "FAIL: test --no-run -o unexpectedly overwrote active CC driver script" >&2
     exit 1
   fi
@@ -2131,8 +2067,7 @@ fi
 if [ "$(uname -s)" = "Linux" ] || [ "$(uname -s)" = "Darwin" ]; then
   R20_EXIST="$TMP/r20_lm_existing"
   printf 'caller-data\n' > "$R20_EXIST"
-  CAS_R20_LM="$TMP/cas_r20_lm"
-  if LIBRARY_PATH="" LD_RUN_PATH="" PION_CACHE_DIR="$CAS_R20_LM" "$PIONC" test --no-run --json -l m -o "$R20_EXIST" "$R19_PURE" > "$TMP/r20_lm_err.json" 2>&1; then
+  if LIBRARY_PATH="" LD_RUN_PATH="" PION_CACHE_DIR="$CAS_R19" "$PIONC" test --no-run --json -l m -o "$R20_EXIST" "$R19_PURE" > "$TMP/r20_lm_err.json" 2>&1; then
     echo "FAIL: test --no-run -l m -o unexpectedly overwrote existing file" >&2
     exit 1
   fi
@@ -2190,13 +2125,13 @@ if [ "$(uname -s)" = "Linux" ] || [ "$(uname -s)" = "Darwin" ]; then
   printf '#!/bin/sh\nexec "%s" "$@"\n' "$REAL_CC" > "$R21_EXEC_CC"
   chmod 0755 "$R21_EXEC_CC"
   cp "$R21_EXEC_CC" "$TMP/r21_exec_cc.orig"
-  if PATH="$R21_EARLY:$R21_LATE:$PATH" CC="r21-review-cc" PION_CACHE_DIR="$TMP/cas_r21_p2" \
+  if PATH="$R21_EARLY:$R21_LATE:$PATH" CC="r21-review-cc" PION_CACHE_DIR="$CAS_R19" \
     "$PIONC" test --no-run --json -o "$R21_EXEC_CC" "$R19_PURE" > "$TMP/r21_exec_err.json" 2>&1; then
     echo "FAIL: test --no-run -o unexpectedly overwrote selected executable CC in later PATH entry" >&2
     exit 1
   fi
   cmp -s "$TMP/r21_exec_cc.orig" "$R21_EXEC_CC"
-  PATH="$R21_EARLY:$R21_LATE:$PATH" CC="r21-review-cc" PION_CACHE_DIR="$TMP/cas_r21_p1" \
+  PATH="$R21_EARLY:$R21_LATE:$PATH" CC="r21-review-cc" PION_CACHE_DIR="$CAS_R19" \
     "$PIONC" test --no-run --json -o "$R21_UNUSED" "$R19_PURE" > "$TMP/r21_unused_ok.json"
   "$R21_UNUSED" 0
 fi
@@ -2211,7 +2146,7 @@ if [ "$(uname -s)" = "Linux" ] || [ "$(uname -s)" = "Darwin" ]; then
   printf '#!/bin/sh\nexec "%s" "$@"\n' "$REAL_CC" > "$R22_SEMI_CC"
   chmod 0755 "$R22_SEMI_CC"
   cp "$R22_SEMI_CC" "$TMP/r22_semi_cc.orig"
-  if PATH="$R22_SEMI_DIR:$PATH" CC="r22-review-cc" PION_CACHE_DIR="$TMP/cas_r22_semi" \
+  if PATH="$R22_SEMI_DIR:$PATH" CC="r22-review-cc" PION_CACHE_DIR="$CAS_R19" \
     "$PIONC" test --no-run --json -o "$R22_SEMI_CC" "$R19_PURE" > "$TMP/r22_semi_err.json" 2>&1; then
     echo "FAIL: test --no-run -o unexpectedly overwrote CC in POSIX PATH dir containing semicolon" >&2
     exit 1
@@ -2225,18 +2160,9 @@ R22_REL_DIR="$TMP/r22_rel_cwd"
 mkdir -p "$R22_REL_DIR"
 (
   cd "$R22_REL_DIR"
-  PION_CACHE_DIR="$TMP/cas_r22_rel" "$PIONC" test --no-run --json -o r22-suite "$R19_PURE" > "$TMP/r22_rel1.json"
-  PION_CACHE_DIR="$TMP/cas_r22_rel" "$PIONC" test --no-run --json -o ./r22-suite-dot "$R19_PURE" > "$TMP/r22_rel2.json"
+  PION_CACHE_DIR="$CAS_R19" "$PIONC" test --no-run --json -o r22-suite "$R19_PURE" > "$TMP/r22_rel1.json"
+  PION_CACHE_DIR="$CAS_R19" "$PIONC" test --no-run --json -o ./r22-suite-dot "$R19_PURE" > "$TMP/r22_rel2.json"
 )
-python3 - "$TMP/r22_rel1.json" "$TMP/r22_rel2.json" "$R22_REL_DIR" <<'PYEOF'
-import json, os, subprocess, sys
-for jpath in (sys.argv[1], sys.argv[2]):
-    d = json.load(open(jpath))
-    assert d["ok"] is True, d
-    b = d["binaries"][0]["binary"]
-    assert os.path.isabs(b), f"expected absolute binary path, got {b!r}"
-    assert subprocess.run([b, "0"], cwd=sys.argv[3]).returncode == 0
-PYEOF
 
 # R23-1 + R23-2: Relative PION_CACHE_DIR (no -o), relative PION_WASM_RT, and POSIX literal
 # filename `'C:\suite'` must all emit host-absolute manifest paths that execute from another cwd.
@@ -2249,34 +2175,41 @@ cp "$R19_WASM_RT" "$R23_ROOT/runner.mjs"
   PION_CACHE_DIR="rel_native_cas" "$PIONC" test --no-run --json "$R19_PURE" > "$TMP/r23_rel_nat.json"
   PION_CACHE_DIR="rel_wasm_cas" PION_WASM_RT="runner.mjs" "$PIONC" test --target wasm32 --no-run --json "$R19_PURE" > "$TMP/r23_rel_wasm.json"
 )
-python3 - "$TMP/r23_rel_nat.json" "$TMP/r23_rel_wasm.json" "$R23_WORKER" <<'PYEOF'
+R23_CHECK_DRV=0
+if [ "$(uname -s)" = "Linux" ] || [ "$(uname -s)" = "Darwin" ]; then
+  R23_CHECK_DRV=1
+  (
+    cd "$R23_ROOT"
+    PION_CACHE_DIR="$CAS_R19" "$PIONC" test --no-run --json -o 'C:\suite' "$R19_PURE" > "$TMP/r23_posix_drv.json"
+  )
+fi
+python3 - "$TMP" "$R22_REL_DIR" "$R23_WORKER" "$R23_CHECK_DRV" <<'PYEOF'
 import json, os, subprocess, sys
-dn = json.load(open(sys.argv[1]))
+tmp, rel_cwd, worker, check_drv = sys.argv[1:5]
+for jname in ("r22_rel1.json", "r22_rel2.json"):
+    d = json.load(open(os.path.join(tmp, jname)))
+    assert d["ok"] is True, d
+    b = d["binaries"][0]["binary"]
+    assert os.path.isabs(b), f"expected absolute binary path, got {b!r}"
+    assert subprocess.run([b, "0"], cwd=rel_cwd).returncode == 0
+dn = json.load(open(os.path.join(tmp, "r23_rel_nat.json")))
 assert dn["ok"] is True, dn
 bn = dn["binaries"][0]["binary"]
 assert os.path.isabs(bn), f"expected abs native CAS binary, got {bn!r}"
-assert subprocess.run([bn, "0"], cwd=sys.argv[3]).returncode == 0
-dw = json.load(open(sys.argv[2]))
+assert subprocess.run([bn, "0"], cwd=worker).returncode == 0
+dw = json.load(open(os.path.join(tmp, "r23_rel_wasm.json")))
 assert dw["ok"] is True, dw
 bw = dw["binaries"][0]["binary"]
 rw = dw["wasm_rt"]
 assert os.path.isabs(bw), f"expected abs wasm CAS binary, got {bw!r}"
 assert os.path.isabs(rw), f"expected abs wasm_rt, got {rw!r}"
+if check_drv == "1":
+    d = json.load(open(os.path.join(tmp, "r23_posix_drv.json")))
+    assert d["ok"] is True, d
+    b = d["binaries"][0]["binary"]
+    assert os.path.isabs(b), f"expected abs path for POSIX C:\\suite, got {b!r}"
+    assert subprocess.run([b, "0"], cwd=worker).returncode == 0
 PYEOF
-if [ "$(uname -s)" = "Linux" ] || [ "$(uname -s)" = "Darwin" ]; then
-  (
-    cd "$R23_ROOT"
-    PION_CACHE_DIR="$TMP/cas_r23_drv" "$PIONC" test --no-run --json -o 'C:\suite' "$R19_PURE" > "$TMP/r23_posix_drv.json"
-  )
-  python3 - "$TMP/r23_posix_drv.json" "$R23_WORKER" <<'PYEOF'
-import json, os, subprocess, sys
-d = json.load(open(sys.argv[1]))
-assert d["ok"] is True, d
-b = d["binaries"][0]["binary"]
-assert os.path.isabs(b), f"expected abs path for POSIX C:\\suite, got {b!r}"
-assert subprocess.run([b, "0"], cwd=sys.argv[2]).returncode == 0
-PYEOF
-fi
 }
 
 # Keep every cold/warm sequence together. The first group uses PKG1 and

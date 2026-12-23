@@ -23,7 +23,13 @@ unset PION_INSTALL_ROOT || true
 mkdir -p "$PION_CACHE_DIR"
 GIT="git -c user.email=e2e@example.com -c user.name=e2e -c init.defaultBranch=main -c commit.gpgsign=false -c tag.gpgsign=false"
 EXE=""
-case "$("$PIONC" --version --json)" in *_win*) EXE=".exe" ;; esac
+VER_JSON="$("$PIONC" --version --json)"
+case "$VER_JSON" in *_win*) EXE=".exe" ;; esac
+PKG_TMP_DIR="$TMP_DIR"
+git_init() {
+  $GIT -C "$1" init -q
+  printf '[maintenance]\n\tauto = false\n[gc]\n\tauto = 0\n' >> "$1/.git/config"
+}
 
 fail() {
   echo "FAIL: $*" >&2
@@ -46,7 +52,7 @@ name = "greet"
 version = "1.0.0"
 EOF
 printf 'pub fn greet(n : String) -> String {\n  "hello " + n\n}\n' > "$REPO/libs/greet/lib.pion"
-(cd "$REPO" && $GIT init -q && $GIT add -A && $GIT commit -q -m lib && $GIT tag v1)
+(cd "$REPO" && git_init "$REPO" && $GIT add -A && $GIT commit -q -m lib && $GIT tag v1)
 REPO_URL="$(url_of "$REPO")"
 cat > "$REPO/tools/hello/pion.toml" <<EOF
 [package]
@@ -62,12 +68,27 @@ else
   REPO_URL="https://example.invalid/pion-e2e.git"
 fi
 
-# 1. Local path, default prefix from PION_INSTALL_ROOT, idempotent.
-LOCAL="$TMP_DIR/local_tool"
+# Shared fixtures written before e2e_pair (read-only across halves).
+LOCAL="$PKG_TMP_DIR/local_tool"
 mkdir -p "$LOCAL"
 printf '[package]\nname = "local_tool"\nversion = "0.1.0"\n' > "$LOCAL/pion.toml"
 printf 'fn main(w : World) -> Unit {\n  io_println(w, "local ok")\n}\n' > "$LOCAL/main.pion"
-PFX="$TMP_DIR/prefix"
+REG="$PKG_TMP_DIR/registry"
+if [ -z "$EXE" ]; then
+  mkdir -p "$REG/index"
+  cat > "$REG/index/hello_tool.toml" <<EOF
+name = "hello_tool"
+version = "0.2.0"
+git = "$REPO_URL"
+tag = "v2"
+subdir = "tools/hello"
+EOF
+  (cd "$REG" && git_init "$REG" && $GIT add -A && $GIT commit -q -m reg)
+fi
+
+sec1_local() {
+# 1. Local path, default prefix from PION_INSTALL_ROOT, idempotent.
+PFX="$PKG_TMP_DIR/prefix"
 # Environment variables reach a native Windows pionc unconverted.
 PFX_ENV="$PFX"
 [ -z "$EXE" ] || PFX_ENV="$(cygpath -m "$PFX")"
@@ -91,24 +112,29 @@ ls -a "$PFX/bin" | grep -q '^\.pion-install-' && fail "stage directory left behi
 [ -f "$PFX/bin/local_eq$EXE" ] || fail "--bin=local_eq was not honoured"
 "$PIONC" install --help | grep -q '^usage: pionc install' || fail "--help"
 "$PIONC" install -h --json | grep -q '"usage":"usage: pionc install' || fail "-h --json"
-HOST_T="$("$PIONC" --version --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["target"])')"
+HOST_T="${VER_JSON#*\"target\":\"}"
+HOST_T="${HOST_T%%\"*}"
 case "$HOST_T" in amd64_sysv) OTHER_T=arm64 ;; *) OTHER_T=amd64_sysv ;; esac
 PION_TARGET="$OTHER_T" "$PIONC" install --root "$PFX" --bin local_envt "$LOCAL" >/dev/null || fail "install with PION_TARGET=$OTHER_T in the environment"
 [ "$("$PFX/bin/local_envt$EXE" | tr -d '\r')" = "local ok" ] || fail "PION_TARGET=$OTHER_T leaked into the installed executable"
 echo "[PASS] install from a local path (idempotent, --opt=value, --help, host target under PION_TARGET)"
+}
 
-if [ -z "$EXE" ]; then
+sec2_git() {
 # 2. Git URL + tag + subdir; the tool's own git dependency resolves too.
-J4="$("$PIONC" install --root "$PFX" --json "$REPO_URL" --tag v2 --subdir tools/hello)" || fail "git install: $J4"
+# Uses its own prefix so sec1's staging-directory check in $PKG_TMP_DIR/prefix/bin never sees transient stages.
+PFX2="$TMP_DIR/prefix2"
+export PION_GIT_CACHE_DIR="$TMP_DIR/git_cache"
+J4="$("$PIONC" install --root "$PFX2" --json "$REPO_URL" --tag v2 --subdir tools/hello)" || fail "git install: $J4"
 printf '%s' "$J4" | python3 -c '
 import json, sys
 d = json.load(sys.stdin)
 assert d["ok"] and d["package"] == "hello_tool" and d["version"] == "0.2.0" and d["source"] == "git", d
 assert len(d["rev"]) == 40, d
 ' || fail "git install json: $J4"
-[ "$("$PFX/bin/hello_tool$EXE")" = "hello install" ] || fail "installed git tool output"
-"$PIONC" install --root "$PFX" "$REPO_URL" --tag v2 --subdir tools/hello >/dev/null
-J5="$("$PIONC" install --root "$PFX" --json --offline "$REPO_URL" --tag v2 --subdir tools/hello)" || fail "offline git reinstall: $J5"
+[ "$("$PFX2/bin/hello_tool$EXE")" = "hello install" ] || fail "installed git tool output"
+"$PIONC" install --root "$PFX2" "$REPO_URL" --tag v2 --subdir tools/hello >/dev/null
+J5="$("$PIONC" install --root "$PFX2" --json --offline "$REPO_URL" --tag v2 --subdir tools/hello)" || fail "offline git reinstall: $J5"
 printf '%s' "$J5" | grep -q '"changed":false' || fail "offline reinstall rewrote the binary: $J5"
 # Keep the recorded install lock but restore only a sparse seal. The
 # diagnostic must identify the incomplete checkout, even under --offline.
@@ -117,7 +143,7 @@ BAD_CO="$BAD_CACHE/sparse/$(git -C "$REPO" rev-parse v2)"
 mkdir -p "$BAD_CO"
 BAD_CO_CANON="$(cd "$BAD_CO" && pwd -P)"
 printf 'sub:tools/hello\n' > "$BAD_CO.ro"
-if err_out=$(PION_GIT_CACHE_DIR="$BAD_CACHE" "$PIONC" install --root "$PFX" --json --offline "$REPO_URL" --tag v2 --subdir tools/hello 2>&1); then
+if err_out=$(PION_GIT_CACHE_DIR="$BAD_CACHE" "$PIONC" install --root "$PFX2" --json --offline "$REPO_URL" --tag v2 --subdir tools/hello 2>&1); then
   fail "offline install with incomplete git cache succeeded"
 fi
 for want in E_INSTALL_SOURCE "incomplete local git checkout $BAD_CO_CANON" 'missing tools/hello/pion.toml' 'from PION_GIT_CACHE_DIR' '--offline prevents fetching'; do
@@ -128,13 +154,13 @@ if find "$PION_GIT_CACHE_DIR" -name pion.lock | grep -q .; then
   fail "install wrote pion.lock into the shared git checkout"
 fi
 # --locked: the tool has no committed pion.lock, so its git dependency is unlocked.
-if "$PIONC" install --root "$PFX" --locked "$REPO_URL" --tag v2 --subdir tools/hello 2>"$TMP_DIR/locked.err"; then
+if "$PIONC" install --root "$PFX2" --locked "$REPO_URL" --tag v2 --subdir tools/hello 2>"$TMP_DIR/locked.err"; then
   fail "--locked install without the package's pion.lock succeeded"
 fi
 grep -q 'E_INSTALL_BUILD' "$TMP_DIR/locked.err" || fail "--locked: $(cat "$TMP_DIR/locked.err")"
 grep -q 'not locked in pion.lock' "$TMP_DIR/locked.err" || fail "--locked cause: $(cat "$TMP_DIR/locked.err")"
 # Failures after the checkout copy leave no copy behind.
-err_out="$("$PIONC" install --root "$PFX" --bin ../evil --json "$REPO_URL" --tag v2 --subdir tools/hello 2>/dev/null || true)"
+err_out="$("$PIONC" install --root "$PFX2" --bin ../evil --json "$REPO_URL" --tag v2 --subdir tools/hello 2>/dev/null || true)"
 printf '%s' "$err_out" | grep -q '"code":"E_INSTALL_USAGE"' || fail "--bin ../evil: $err_out"
 if ls -d "$PION_CACHE_DIR"/install/src-* 2>/dev/null | grep -v '\.\(flock\|pion\.lock\)$' | grep -q .; then
   fail "failed install left its checkout copy: $(ls "$PION_CACHE_DIR/install")"
@@ -146,38 +172,30 @@ mkdir -p "$LREPO" "$OUTSIDE"
 printf 'fn main(w : World) -> Unit {\n  io_println(w, "outside the checkout")\n}\n' > "$OUTSIDE/main.pion"
 printf '[package]\nname = "linked_tool"\nversion = "0.1.0"\n' > "$LREPO/pion.toml"
 ln -s "$OUTSIDE/main.pion" "$LREPO/main.pion"
-(cd "$LREPO" && $GIT init -q && $GIT add -A && $GIT commit -q -m l)
-if "$PIONC" install --root "$PFX" "$(url_of "$LREPO")" >/dev/null 2>&1; then
+(cd "$LREPO" && git_init "$LREPO" && $GIT add -A && $GIT commit -q -m l)
+if "$PIONC" install --root "$PFX2" "$(url_of "$LREPO")" >/dev/null 2>&1; then
   fail "install followed a symlink out of the checkout"
 fi
-[ ! -e "$PFX/bin/linked_tool" ] || fail "symlinked source produced an executable"
+[ ! -e "$PFX2/bin/linked_tool" ] || fail "symlinked source produced an executable"
 echo "[PASS] install from a git URL (tag + subdir, offline reinstall, --locked, cleanup, no symlink following)"
+}
 
+sec3_reg() {
 # 3. Registry package name (local registry), --bin rename.
-REG="$TMP_DIR/registry"
-mkdir -p "$REG/index"
-cat > "$REG/index/hello_tool.toml" <<EOF
-name = "hello_tool"
-version = "0.2.0"
-git = "$REPO_URL"
-tag = "v2"
-subdir = "tools/hello"
-EOF
-(cd "$REG" && $GIT init -q && $GIT add -A && $GIT commit -q -m reg)
-J6="$("$PIONC" install --root "$PFX" --registry "$REG" --bin hi --json hello_tool)" || fail "registry install: $J6"
+# Runs in pair_b right after sec2_git so it reuses the warm git/build cache for $REPO_URL.
+J6="$("$PIONC" install --root "$PFX2" --registry "$REG" --bin hi --json hello_tool)" || fail "registry install: $J6"
 printf '%s' "$J6" | python3 -c '
 import json, sys
 d = json.load(sys.stdin)
 assert d["ok"] and d["package"] == "hello_tool" and d["source"] == "registry" and len(d["rev"]) == 40, d
 assert d["path"].replace("\\", "/").endswith("/bin/hi" + ("" if not d["path"].endswith(".exe") else ".exe")), d
 ' || fail "registry install json: $J6"
-[ "$("$PFX/bin/hi$EXE")" = "hello install" ] || fail "installed registry tool output"
-"$PIONC" install --root "$PFX" --registry "$REG" --bin hi --offline hello_tool >/dev/null || fail "offline registry reinstall"
+[ "$("$PFX2/bin/hi$EXE")" = "hello install" ] || fail "installed registry tool output"
+"$PIONC" install --root "$PFX2" --registry "$REG" --bin hi --offline hello_tool >/dev/null || fail "offline registry reinstall"
 echo "[PASS] install from a registry name (--bin, --offline)"
-else
-  echo "[SKIP] git / registry sources (file:// git URLs are exercised on POSIX hosts)"
-fi
+}
 
+sec4_cls() {
 # 4. Source classification (one decision point, table-driven): which kind a
 # source is shows in the error it reaches without network or a build.
 # `--offline` fails uncached git sources immediately instead of sleeping through
@@ -217,6 +235,31 @@ cls_case usage ""
 cls_case usage --tag v1 --tag v2 "$REPO_URL"
 cls_case usage --root "$PFX" "$LOCAL"
 echo "[PASS] install source classification table"
+}
+
+sec7_err() {
+# 7. Errors.
+err_case() {
+  code="$1"
+  shift
+  out="$("$PIONC" install --json "$@" 2>/dev/null || true)"
+  printf '%s' "$out" | grep -q "\"code\":\"$code\"" || fail "install $* -> $out (want $code)"
+}
+err_case E_INSTALL_USAGE --root "$PFX" "$LOCAL" "$LOCAL"
+err_case E_INSTALL_USAGE --root "$PFX" --tag v1 "$LOCAL"
+err_case E_INSTALL_USAGE --root "$PFX" --tag v1 --rev abc "$REPO_URL"
+err_case E_INSTALL_USAGE --root "$PFX" --bin ../x "$LOCAL"
+[ -n "$EXE" ] || err_case E_INSTALL_SOURCE --root "$PFX" --registry "$REG" no_such_tool
+err_case E_INSTALL_SOURCE --root "$PFX" "$PKG_TMP_DIR"
+err_case E_REGISTRY_DISABLED --root "$PFX" some_registry_tool
+BROKEN="$TMP_DIR/broken"
+mkdir -p "$BROKEN"
+printf '[package]\nname = "broken"\nversion = "0.1.0"\n' > "$BROKEN/pion.toml"
+printf 'fn main(w : World) -> Unit {\n  io_println(w, 1 + "x")\n}\n' > "$BROKEN/main.pion"
+err_case E_INSTALL_BUILD --root "$PFX" "$BROKEN"
+[ ! -e "$PFX/bin/broken$EXE" ] || fail "failed build left an executable"
+echo "[PASS] install errors"
+}
 
 if [ -z "$EXE" ]; then
 install_locks() {
@@ -251,7 +294,7 @@ EOF2
     rm -f "$TMP_DIR/lk_tmp_bin" "$TMP_DIR/lk_tmp_bin.exe"
     [ -f "$r/pion.lock" ] || fail "no pion.lock at $r after build"
   fi
-  (cd "$r" && $GIT init -q && $GIT add -A && $GIT commit -q -m lk && $GIT tag t1)
+  (cd "$r" && git_init "$r" && $GIT add -A && $GIT commit -q -m lk && $GIT tag t1)
 }
 for shape in single ws; do
   for lk in lock nolock; do
@@ -304,7 +347,7 @@ put_ver() {
   printf 'fn main(w : World) -> Unit {\n  io_println(w, "%s")\n}\n' "$1" > "$TR/main.pion"
   (cd "$TR" && $GIT add -A && $GIT commit -q -m "$1")
 }
-(cd "$TR" && $GIT init -q)
+(cd "$TR" && git_init "$TR")
 put_ver v1
 (cd "$TR" && $GIT tag t1)
 V1="$(cd "$TR" && git rev-parse HEAD)"
@@ -382,28 +425,24 @@ done
 echo "[PASS] install re-resolution table (branch / default / tag / rev x online / offline x --locked)"
 }
 
-e2e_pair install_locks install_updates
-fi
-
-# 7. Errors.
-err_case() {
-  code="$1"
-  shift
-  out="$("$PIONC" install --json "$@" 2>/dev/null || true)"
-  printf '%s' "$out" | grep -q "\"code\":\"$code\"" || fail "install $* -> $out (want $code)"
+pair_a() {
+  sec1_local
+  sec4_cls
+  sec7_err
+  install_locks
 }
-err_case E_INSTALL_USAGE --root "$PFX" "$LOCAL" "$LOCAL"
-err_case E_INSTALL_USAGE --root "$PFX" --tag v1 "$LOCAL"
-err_case E_INSTALL_USAGE --root "$PFX" --tag v1 --rev abc "$REPO_URL"
-err_case E_INSTALL_USAGE --root "$PFX" --bin ../x "$LOCAL"
-[ -n "$EXE" ] || err_case E_INSTALL_SOURCE --root "$PFX" --registry "$REG" no_such_tool
-err_case E_INSTALL_SOURCE --root "$PFX" "$TMP_DIR"
-err_case E_REGISTRY_DISABLED --root "$PFX" some_registry_tool
-BROKEN="$TMP_DIR/broken"
-mkdir -p "$BROKEN"
-printf '[package]\nname = "broken"\nversion = "0.1.0"\n' > "$BROKEN/pion.toml"
-printf 'fn main(w : World) -> Unit {\n  io_println(w, 1 + "x")\n}\n' > "$BROKEN/main.pion"
-err_case E_INSTALL_BUILD --root "$PFX" "$BROKEN"
-[ ! -e "$PFX/bin/broken$EXE" ] || fail "failed build left an executable"
-echo "[PASS] install errors"
+
+pair_b() {
+  sec2_git
+  sec3_reg
+  install_updates
+}
+
+e2e_pair pair_a pair_b
+else
+  sec1_local
+  echo "[SKIP] git / registry sources (file:// git URLs are exercised on POSIX hosts)"
+  sec4_cls
+  sec7_err
+fi
 echo "[SUMMARY] pkg_install: all sections PASS"
