@@ -702,4 +702,38 @@ expect_has "$OUT" 'E_EXTERNAL_NATIVE_DENIED' "checkout root git native dep denie
 expect_has "$OUT" 'ext_c' "checkout root git native dep name reported"
 echo "[PASS] case 9: checkout root and same-rev path dep pass; other rev and git dep denied"
 
+# ---------------------------------------------------------------------------
+# Case 10: numeric literal glued directly before `extern "C" fn` in git dep
+# ---------------------------------------------------------------------------
+mkdir -p "$W/ext_glued/src"
+cat > "$W/ext_glued/pion.toml" <<'TOML'
+[package]
+name = "ext_glued"
+version = "0.1.0"
+TOML
+cat > "$W/ext_glued/src/lib.pion" <<'PION'
+let X : Int = 1extern "C" fn c_glued_probe() -> Int
+PION
+git_init_commit "$W/ext_glued"
+EXT_GLUED_REV=$(git -C "$W/ext_glued" rev-parse HEAD)
+
+mkdir -p "$W/app_glued/src"
+cat > "$W/app_glued/pion.toml" <<TOML
+[package]
+name = "app_glued"
+version = "0.1.0"
+
+[dependencies]
+ext_glued = { git = "file://$W/ext_glued", rev = "$EXT_GLUED_REV" }
+TOML
+cat > "$W/app_glued/src/main.pion" <<'PION'
+import "ext_glued"
+pub fn main() -> Int { 0 }
+PION
+OUT=$(run_fail "$PIONC" build -o "$W/app_glued_bin" "$W/app_glued")
+expect_has "$OUT" 'E_EXTERNAL_NATIVE_DENIED' "glued numeric extern C git dep denied"
+expect_has "$OUT" 'ext_glued' "glued numeric extern C dep name reported"
+expect_has "$OUT" 'c_glued_probe' "glued numeric extern C fn name reported"
+echo "[PASS] case 10: glued numeric extern \"C\" fn in git dep denied"
+
 echo "[PASS] external_native_gate"
