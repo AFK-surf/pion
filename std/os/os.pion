@@ -51,6 +51,8 @@ extern "C" fn c_os_rt_trim_thread() -> Unit = "pion_rt_trim_thread"
 
 extern "C" fn c_os_rt_allocator_stats(out : Ptr, count : Int) -> Unit = "pion_rt_allocator_stats"
 
+extern "C" fn c_os_rt_budget_counters(out : Ptr, count : Int) -> Int = "pion_rt_budget_counters"
+
 extern "C" fn c_os_rt_allocator_slab_classes(out : Ptr, max_classes : Int) -> Int = "pion_rt_allocator_slab_classes"
 
 extern "C" fn c_os_rt_allocator_slab_sample(
@@ -509,6 +511,127 @@ fn allocator_stats_impl() -> AllocatorStats {
   }
   ptr_free(buf)
   stats
+}
+
+/// Snapshot of cumulative process-wide allocation and RC counters returned by
+/// `budget_counters` and `budget_delta`.
+/// `available` is `true` only when linked against the profiling runtime with
+/// `alloc` or `rc` mode active (e.g. `pionc test --profile=alloc,rc`).
+pub val struct BudgetCounters {
+  pub available : Bool
+  pub heap_allocs : Int64
+  pub heap_alloc_bytes : Int64
+  pub backing_allocs : Int64
+  pub backing_alloc_bytes : Int64
+  pub rc_inc : Int64
+  pub rc_dec : Int64
+  pub rc_destroy : Int64
+}
+
+/// Returns a point-in-time snapshot of cumulative allocation and RC counters
+/// via `pion_rt_budget_counters` (zero overhead in default release builds,
+/// where `available` is `false` and all counts are `0`).
+pub fn budget_counters(w : World) -> BudgetCounters {
+  let _ = w
+  budget_counters_impl()
+}
+
+fn budget_counters_impl() -> BudgetCounters {
+  let buf = ptr_alloc(64L)
+  let avail = c_os_rt_budget_counters(buf, 8) != 0
+  let c = BudgetCounters::{
+    available: avail,
+    heap_allocs: ptr_read_i64(buf, 0L),
+    heap_alloc_bytes: ptr_read_i64(buf, 8L),
+    backing_allocs: ptr_read_i64(buf, 16L),
+    backing_alloc_bytes: ptr_read_i64(buf, 24L),
+    rc_inc: ptr_read_i64(buf, 32L),
+    rc_dec: ptr_read_i64(buf, 40L),
+    rc_destroy: ptr_read_i64(buf, 48L),
+  }
+  ptr_free(buf)
+  c
+}
+
+/// Returns the per-field difference `after - before`.
+/// `available` is `true` only when both snapshots are available.
+pub fn budget_delta(before : BudgetCounters, after : BudgetCounters) -> BudgetCounters {
+  BudgetCounters::{
+    available: before.available && after.available,
+    heap_allocs: after.heap_allocs - before.heap_allocs,
+    heap_alloc_bytes: after.heap_alloc_bytes - before.heap_alloc_bytes,
+    backing_allocs: after.backing_allocs - before.backing_allocs,
+    backing_alloc_bytes: after.backing_alloc_bytes - before.backing_alloc_bytes,
+    rc_inc: after.rc_inc - before.rc_inc,
+    rc_dec: after.rc_dec - before.rc_dec,
+    rc_destroy: after.rc_destroy - before.rc_destroy,
+  }
+}
+
+/// Runs `f()` bracketed directly by raw `pion_rt_budget_counters` snapshots and
+/// checks each non-negative ceiling (`-1L` disables a ceiling).
+/// Returns `Ok(delta)` when all enabled ceilings pass, or `Err(msg)` when
+/// counters (or a requested mode) are unavailable or any ceiling is exceeded.
+pub fn check_budget(
+  w : World,
+  max_heap_allocs~ : Int64 = -1L,
+  max_backing_allocs~ : Int64 = -1L,
+  max_rc_inc~ : Int64 = -1L,
+  f : () -> Unit,
+) -> Result[BudgetCounters, String] {
+  let _ = w
+  let buf0 = ptr_alloc(64L)
+  let buf1 = ptr_alloc(64L)
+  let avail0 = c_os_rt_budget_counters(buf0, 8)
+  if avail0 == 0 {
+    ptr_free(buf0)
+    ptr_free(buf1)
+    return Err("budget counters unavailable; run with pionc test --profile=alloc,rc")
+  }
+  let modes0 = ptr_read_i64(buf0, 56L)
+  if (max_heap_allocs >= 0L || max_backing_allocs >= 0L) && (modes0 & 2L) == 0L {
+    ptr_free(buf0)
+    ptr_free(buf1)
+    return Err("budget counters missing alloc mode; run with pionc test --profile=alloc,rc")
+  }
+  if max_rc_inc >= 0L && (modes0 & 4L) == 0L {
+    ptr_free(buf0)
+    ptr_free(buf1)
+    return Err("budget counters missing rc mode; run with pionc test --profile=alloc,rc")
+  }
+  f()
+  let avail1 = c_os_rt_budget_counters(buf1, 8)
+  let delta = BudgetCounters::{
+    available: avail1 != 0,
+    heap_allocs: ptr_read_i64(buf1, 0L) - ptr_read_i64(buf0, 0L),
+    heap_alloc_bytes: ptr_read_i64(buf1, 8L) - ptr_read_i64(buf0, 8L),
+    backing_allocs: ptr_read_i64(buf1, 16L) - ptr_read_i64(buf0, 16L),
+    backing_alloc_bytes: ptr_read_i64(buf1, 24L) - ptr_read_i64(buf0, 24L),
+    rc_inc: ptr_read_i64(buf1, 32L) - ptr_read_i64(buf0, 32L),
+    rc_dec: ptr_read_i64(buf1, 40L) - ptr_read_i64(buf0, 40L),
+    rc_destroy: ptr_read_i64(buf1, 48L) - ptr_read_i64(buf0, 48L),
+  }
+  ptr_free(buf0)
+  ptr_free(buf1)
+  if !delta.available {
+    return Err("budget counters unavailable; run with pionc test --profile=alloc,rc")
+  }
+  let mut bad = ""
+  if max_heap_allocs >= 0L && delta.heap_allocs > max_heap_allocs {
+    bad = "heap_allocs=" + delta.heap_allocs.to_string() + " > max=" + max_heap_allocs.to_string()
+  }
+  if max_backing_allocs >= 0L && delta.backing_allocs > max_backing_allocs {
+    let part = "backing_allocs=" + delta.backing_allocs.to_string() + " > max=" + max_backing_allocs.to_string()
+    bad = if bad.length() == 0 { part } else { bad + ", " + part }
+  }
+  if max_rc_inc >= 0L && delta.rc_inc > max_rc_inc {
+    let part = "rc_inc=" + delta.rc_inc.to_string() + " > max=" + max_rc_inc.to_string()
+    bad = if bad.length() == 0 { part } else { bad + ", " + part }
+  }
+  if bad.length() > 0 {
+    return Err("budget exceeded: " + bad)
+  }
+  Ok(delta)
 }
 
 /// One slab size class in `allocator_slab_class_stats`: its slot size, the

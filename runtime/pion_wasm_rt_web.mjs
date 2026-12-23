@@ -1235,6 +1235,15 @@ export function createPionRuntime(opts = {}) {
         sync();
         for (let i = 0; i < n; i++) s64(p + i * 8, 0n);
       },
+      pion_rt_budget_counters: (out, count) => {
+        const p = pNum(out);
+        const n = Number(count);
+        if (p && n > 0) {
+          sync();
+          for (let i = 0; i < n; i++) s64(p + i * 8, 0n);
+        }
+        return 0;
+      },
       pion_rt_allocator_slab_classes: () => 0,
       pion_rt_allocator_slab_sample: () => 0,
       pion_panic, pion_panic_oob, pion_debug_assert,

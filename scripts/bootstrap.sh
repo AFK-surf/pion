@@ -117,13 +117,14 @@ fi
 RT_SRC="$ROOT_DIR/runtime/pion_rt.c"
 RT_HDR="$ROOT_DIR/runtime/pion_rt.h"
 MATH_SRC="$ROOT_DIR/runtime/pion_math.c"
+BUDGET_SRC="$ROOT_DIR/runtime/pion_budget_stub.c"
 CLI_SRC="$ROOT_DIR/runtime/pion_cli.c"
 # PION_SKIP_RT_TEST=1 reuses a libpionrt.a that test-runtime.sh or build-runtime.sh
 # already built and size-gated, but only while it is newer than the runtime sources;
 # otherwise the full test-runtime.sh (flags, strip, runtime size gate) runs.
 if [ "${PION_SKIP_RT_TEST:-0}" = "1" ] && [ -f "$PION_RT_LIB" ] &&
   [ ! "$RT_SRC" -nt "$PION_RT_LIB" ] && [ ! "$RT_HDR" -nt "$PION_RT_LIB" ] &&
-  [ ! "$MATH_SRC" -nt "$PION_RT_LIB" ]; then
+  [ ! "$MATH_SRC" -nt "$PION_RT_LIB" ] && [ ! "$BUDGET_SRC" -nt "$PION_RT_LIB" ]; then
   echo "Using pre-verified $PION_RT_LIB (PION_SKIP_RT_TEST=1)"
   # True when archive $1 is missing or older than any of the sources after it.
   pion_rt_stale() {
@@ -148,7 +149,7 @@ if [ "${PION_SKIP_RT_TEST:-0}" = "1" ] && [ -f "$PION_RT_LIB" ] &&
     set --
   fi
   ! pion_rt_stale "$PION_RT_CLI_LIB" "$RT_SRC" "$RT_HDR" "$ROOT_DIR/runtime/pion_prof.h" \
-    "$MATH_SRC" "$CLI_SRC" "$PION_RT_LIB" "$@" || _rt_cli_fresh=0
+    "$MATH_SRC" "$BUDGET_SRC" "$CLI_SRC" "$PION_RT_LIB" "$@" || _rt_cli_fresh=0
   if [ "$_rt_cli_fresh" -eq 1 ]; then
     echo "Using pre-built $PION_RT_CLI_LIB (PION_SKIP_RT_TEST=1)"
   else

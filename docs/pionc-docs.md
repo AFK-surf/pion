@@ -288,7 +288,7 @@ Invalid ranges panic before reading. Linear worst case (Two-Way). Bytes variants
 `--json`: `code`, `fixit`, `edits`. `--fix` applies `"machine"`, leaves `"maybe"` in output. `--include-tests` checks `*_test.pion` as `pionc test` does (with `[dev-dependencies]`), else `unchecked_test_files` counts them. `--server` rejects `--fix`, `--jobs` and `--json`.
 
 ### lint | - | §5.6 | pionc lint
-17 mandatory `L_*` rules. `--fix` (`L_MAP_KEYS_LENGTH`) rewrites `m.keys().length()` to `m.length()`. See `docs/diagnostics.md`.
+20 mandatory `L_*` rules. `--fix` (`L_MAP_KEYS_LENGTH`) rewrites `m.keys().length()` to `m.length()`. See `docs/diagnostics.md`.
 
 ### query | - | §5.2 | pionc query
 `--package` is `query types` only; `--include-tests` is `query types`/`analyze` only.
@@ -324,6 +324,7 @@ Repeat `--filter` for literal OR. Zero matches fail unless `--allow-empty`, `--n
 `--affected-from X --write-reach X` runs affected tests and refreshes X on success. Omit `--filter`.
 A pure test's pass (no IO, clock, threads, mutable globals or `extern "C"` in its reach) is cached in `testres/`; an unchanged test is reported `ok` without linking or running. `--no-test-cache` (or `PION_NO_TEST_CACHE=1`) runs every test.
 `--no-run [-o <out>]` builds only (`--json`: paths and ordered names; excludes `--isolate`); it caches `testbin` only for pure-Pion packages (`c_sources`/`[link]` ones relink each time). `[test] build_bin = true` in `pion.toml` builds the package executable first and sets `PION_TEST_BIN` (`std/cmdtest`).
+`--profile[=alloc,rc|alloc|rc|all]` links `libpionrt_prof.a` for in-process `os::budget_counters` / `os::check_budget` assertions with no profile output file.
 
 ### doc | - | §5.4 | pionc doc
 

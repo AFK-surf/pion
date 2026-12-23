@@ -509,9 +509,24 @@ python3 - "$OUT" "$@" <<'PY'
 import os, sys
 out, files = sys.argv[1], sys.argv[2:]
 buf = bytearray(b'!<arch>\n')
+long_names = bytearray()
+entries = []
 for p in files:
+    base = os.path.basename(p)
+    if len(base) <= 15:
+        entries.append(((base + '/').ljust(16), p))
+    else:
+        off = len(long_names)
+        long_names.extend((base + '/\n').encode('ascii'))
+        entries.append((f'/{off}'.ljust(16), p))
+if long_names:
+    raw_len = len(long_names)
+    buf.extend(f"{'//':<16}{'0':<12}{'0':<6}{'0':<6}{'0':<8}{raw_len:<10}`\n".encode('ascii'))
+    buf.extend(long_names)
+    if raw_len & 1:
+        buf.append(10)
+for name, p in entries:
     data = open(p, 'rb').read()
-    name = (os.path.basename(p)[:15] + '/').ljust(16)
     hdr = f"{name}{'0':<12}{'0':<6}{'0':<6}{'100644':<8}{len(data):<10}`\n".encode('ascii')
     buf.extend(hdr)
     buf.extend(data)
@@ -1109,14 +1124,16 @@ SH
   : > "$FAKE_AND_LOG"
   build_android --emit-cdylib "$TMP_DIR/repaired.so"
   build_android --emit-cdylib "$TMP_DIR/reused.so"
-  # One compile per runtime member (pion_rt.o + pion_io.o + pion_math.o, the libm wrappers).
+  # One compile per runtime member (pion_rt.o + pion_io.o + pion_math.o + pion_budget_stub.o).
   [ "$(grep -c '^COMPILE .*/pion_rt\.o$' "$FAKE_AND_LOG")" = 1 ] || { cat "$FAKE_AND_LOG"; exit 1; }
   [ "$(grep -c '^COMPILE .*/pion_io\.o$' "$FAKE_AND_LOG")" = 1 ] || { cat "$FAKE_AND_LOG"; exit 1; }
   [ "$(grep -c '^COMPILE .*/pion_math\.o$' "$FAKE_AND_LOG")" = 1 ] || { cat "$FAKE_AND_LOG"; exit 1; }
-  [ "$(grep -c '^COMPILE ' "$FAKE_AND_LOG")" = 3 ] || { cat "$FAKE_AND_LOG"; exit 1; }
+  [ "$(grep -c '^COMPILE .*/pion_budget_stub\.o$' "$FAKE_AND_LOG")" = 1 ] || { cat "$FAKE_AND_LOG"; exit 1; }
+  [ "$(grep -c '^COMPILE ' "$FAKE_AND_LOG")" = 4 ] || { cat "$FAKE_AND_LOG"; exit 1; }
   grep -aq 'pion_rt.o' "$1"
   grep -aq 'pion_io.o' "$1"
   grep -aq 'pion_math.o' "$1"
+  grep -aq 'pion_budget_stub.o' "$1"
 
   # Replace the archiver at the same path. First publish with a working
   # tool, then prove a failing replacement cannot hit the previous key.
@@ -1134,7 +1151,7 @@ SH
   cp -p "$AR" "$AR.restored"
   mv "$AR.restored" "$AR"
   build_android --emit-cdylib "$TMP_DIR/restored.so"
-  if [ "$(grep -c '^COMPILE ' "$FAKE_AND_LOG")" != 3 ] || grep -q '^PROBE' "$FAKE_AND_LOG"; then
+  if [ "$(grep -c '^COMPILE ' "$FAKE_AND_LOG")" != 4 ] || grep -q '^PROBE' "$FAKE_AND_LOG"; then
     echo "FAIL: restored script recompiled the runtime or ran --version"; cat "$FAKE_AND_LOG"; exit 1
   fi
   # Same path, size and mtime, different contents.

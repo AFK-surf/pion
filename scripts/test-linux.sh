@@ -411,7 +411,7 @@ build_join "$CC_RT_PID" "$TMP_DIR/cc_rt.log" CC_RT_PID
 build_join "$CC_REAP_PID" "$TMP_DIR/cc_reap.log" CC_REAP_PID
 build_join "$CC_REAP_TEST_PID" "$TMP_DIR/cc_reap_test.log" CC_REAP_TEST_PID
 "$CC" -std=c11 -O2 -DPION_TEST_SCOPE_REAP_HOOK -Wall -Wextra -Werror -I"$RT_DIR" \
-  "$TMP_DIR/rt_reap.o" "$RT_DIR/pion_math.c" "$OUT_DIR/pion_cli.o" "$TMP_DIR/test_rt_reap.o" -lm -lpthread -Wl,--build-id=none -o "$OUT_DIR/test_rt_reap_linux"
+  "$TMP_DIR/rt_reap.o" "$RT_DIR/pion_math.c" "$RT_DIR/pion_budget_stub.c" "$OUT_DIR/pion_cli.o" "$TMP_DIR/test_rt_reap.o" -lm -lpthread -Wl,--build-id=none -o "$OUT_DIR/test_rt_reap_linux"
 build_join "$CC_HOOKS_PID" "$TMP_DIR/cc_hooks.log" CC_HOOKS_PID
 build_join "$CC_ADJ_PID" "$TMP_DIR/cc_adj.log" CC_ADJ_PID
 build_join "$CC_HOOKS_AR_PID" "$TMP_DIR/cc_hooks_ar.log" CC_HOOKS_AR_PID
@@ -1197,6 +1197,8 @@ PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p_w2b_const_jtbl/run_e2e.sh" "$PIONC" 
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/generic_arith_mono/run_e2e.sh" "$PIONC"  # shard 1
 # Last-use moves of dead same-scope RC locals into `let` aggregates and array literals (--profile=rc, ASan/LSan, Wasm32).
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/rc_last_use_move/run_e2e.sh" "$PIONC"  # shard 1
+# In-process allocation/RC budget counters (`pionc test --profile`, `std/os` `budget_counters`/`check_budget`, CAS isolation).
+PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/budget_counters/run_e2e.sh" "$PIONC"  # shard 1
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/xpkg_transitive_noescape/run_e2e.sh" "$PIONC"  # shard 0
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p74c_licm_alias_soundness/run_e2e.sh" "$PIONC"  # shard 1
 # P112: native bounded integer string format in hot loops + QBE gcm groupconverts (SSA + Native + Wasm32 + ASan, -d G order, 8 x 625 C reference).

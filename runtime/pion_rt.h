@@ -547,6 +547,8 @@ int32_t  pion_simd_find_ascii_special2_str(void *s, int32_t start, int32_t end, 
 int32_t  pion_simd_find_bytes(void *hay, int32_t start, int32_t end, void *needle);
 int32_t  pion_simd_find_str(void *hay, int32_t start, int32_t end, void *needle);
 
+int32_t  pion_rt_budget_counters(int64_t *out, int32_t count);
+
 #ifdef PION_PROF
 #include "pion_prof.h"
 #define PION_PROF_PANIC_FLUSH() pion_prof_flush()

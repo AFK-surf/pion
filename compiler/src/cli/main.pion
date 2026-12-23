@@ -987,6 +987,20 @@ fn drv_find_pion_math_c(world : World, rt_c : String) -> (String, String) {
 }
 
 ///|
+/// `pion_budget_stub.c` beside `rt_c` (cold stub for `pion_rt_budget_counters`,
+/// archived as its own member `pion_budget_stub.o`) and its SHA-256, or `("", "")`.
+fn drv_find_pion_budget_stub_c(world : World, rt_c : String) -> (String, String) {
+  let stub_c = drv_join_path(drv_parent_dir(rt_c), "pion_budget_stub.c")
+  if !fs_exists(world, stub_c) {
+    return ("", "")
+  }
+  match fs_read(world, stub_c) {
+    Ok(t) => (stub_c, sha256_hex(t))
+    Err(_) => ("", "")
+  }
+}
+
+///|
 /// The standard library root `{ std = true }` dependencies resolve in, searched
 /// in the same order as `drv_find_pion_rt_c`: `$PION_SRC/std` (a source
 /// checkout), `<exe>/../share/pion/std` (an installed prefix or release
@@ -1235,10 +1249,11 @@ fn drv_ensure_cross_rt_lib(
   // `PION_RT_EXTRA_CFLAGS` decide the probed flag list, so they key it.
   let (rt_base_fl, rt_probe_fl) = drv_rt_target_cflags(qbe_target)
   let (math_c, math_hash) = drv_find_pion_math_c(world, rt_c)
+  let (budget_c, budget_hash) = drv_find_pion_budget_stub_c(world, rt_c)
   let ar = drv_resolve_ar_tool(world, qbe_target)
   let ver_cache : Map[String, String] = Map()
   let key = sha256_hex(
-    "pion-rt-cross-v8|" +
+    "pion-rt-cross-v9|" +
     drv_ar_tool_id(world, cache_dir, ar, ver_cache) +
     "|" +
     qbe_target +
@@ -1261,7 +1276,9 @@ fn drv_ensure_cross_rt_lib(
     "|" +
     h_hash +
     "|" +
-    math_hash,
+    math_hash +
+    "|" +
+    budget_hash,
   )
   let cas_key = "pion_rt_" + qbe_target + "_" + key
   let _ = fs_mkdir_p(world, cache_dir + "/obj")
@@ -1314,6 +1331,11 @@ fn drv_ensure_cross_rt_lib(
     let math_obj = tmp_dir + "/pion_math.o"
     rc = compile_one(math_c, math_obj, "")
     objs.push(math_obj)
+  }
+  if rc == 0 && budget_c.length() > 0 {
+    let budget_obj = tmp_dir + "/pion_budget_stub.o"
+    rc = compile_one(budget_c, budget_obj, "")
+    objs.push(budget_obj)
   }
   if rc != 0 {
     // No usable cross compiler: fall back, but only after a clean stage.
@@ -8977,7 +8999,7 @@ fn drv_usage_text() -> String {
   "  pionc profile summary|diff [options] <file> [<patched>]\n" +
   "  pionc bench [--json] [--release] [--locked] [--offline] [--jobs <n>] [-l <lib>|--link <lib>] [--package <name>|-p <name>] [--filter <substr>|--filter=<substr>]... [--allow-empty] [--target <target>] [--iters <N>] [--samples <K>] [--warmup-ms <ms>] [--time-ms <ms>] [--save <path>] [--compare <base.json>] [--profile[=cpu|alloc|rc|all|counters]] [--profile-out <path>] [--sample-rate <N>] [--profile-hz <Hz>] [--retained] [path]\n" +
   "  pionc fmt [--check] [--json] [--jobs <n>] [input1 ...]\n" +
-  "  pionc test [--release|--dev] [--json] [--timings] [--locked] [--offline] [--target <target>] [--workspace] [--package <name>|-p <name>]... [--exclude <name>]... [--deps|--no-deps|--only-pkg] [--filter <substr>|--filter=<substr>]... [--allow-empty] [--jobs <n>] [--isolate] [--events <path>] [--no-run [-o <out>|--output <out>]] [--write-reach <out>] [--affected-from <base> [--explain] [--allow-unverified-baseline]] [--no-test-cache] [-l <lib>|--link <lib>] [-D KEY=VALUE]... [input1 ...]\n" +
+  "  pionc test [--release|--dev] [--profile[=alloc,rc|alloc|rc|all]] [--json] [--timings] [--locked] [--offline] [--target <target>] [--workspace] [--package <name>|-p <name>]... [--exclude <name>]... [--deps|--no-deps|--only-pkg] [--filter <substr>|--filter=<substr>]... [--allow-empty] [--jobs <n>] [--isolate] [--events <path>] [--no-run [-o <out>|--output <out>]] [--write-reach <out>] [--affected-from <base> [--explain] [--allow-unverified-baseline]] [--no-test-cache] [-l <lib>|--link <lib>] [-D KEY=VALUE]... [input1 ...]\n" +
   "  pionc doc [-p <pkg>|--pkg <pkg>|--package <pkg>]... [--filter <substr>] [--target <target>] [--json] [input1 ...]\n" +
   "  pionc docs [<topic> [<heading>] | <symbol> | search <words...>] [--topic <t>] [--search <q>] [--limit <n>] [--json]\n" +
   "  pionc extract-lean --out <dir> [--pkg <name>|--package <name>|-p <name>]... [--locked] [--offline] [--json] [input]\n" +
@@ -11818,6 +11840,7 @@ fn drv_main_dispatch(world : World, exit_keep : Array[PreparedPackage]) -> Int {
     let mut explicit_deps = false
     let mut explicit_release = false
     let mut explicit_dev = false
+    let mut prof_mask = 0
     let mut locked = false
     let mut offline = false
     let mut all_workspace = false
@@ -11855,6 +11878,24 @@ fn drv_main_dispatch(world : World, exit_keep : Array[PreparedPackage]) -> Int {
         explicit_release = true
       } else if a == "--dev" {
         explicit_dev = true
+      } else if a == "--profile" {
+        prof_mask = 6
+      } else if drv_starts_with(a, "--profile=") {
+        match drv_parse_profile_mask(slice_str(a, 10, a.length())) {
+          Ok(m) =>
+            if m != 2 && m != 4 && m != 6 && m != 7 {
+              return drv_cmd_fail(
+                world,
+                as_json,
+                "unsupported `pionc test --profile` mode `" +
+                slice_str(a, 10, a.length()) +
+                "` (expected alloc, rc, alloc,rc, or all)",
+              )
+            } else {
+              prof_mask = m
+            }
+          Err(msg) => return drv_cmd_fail(world, as_json, msg)
+        }
       } else if a == "--locked" {
         locked = true
       } else if a == "--offline" {
@@ -12167,6 +12208,7 @@ fn drv_main_dispatch(world : World, exit_keep : Array[PreparedPackage]) -> Int {
       },
       timings=timings,
       all_workspace=all_workspace,
+      prof_mask=prof_mask,
     )
   } else if cmd == "doc" {
     let mut as_json = false

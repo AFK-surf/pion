@@ -41,10 +41,12 @@ rm -f "$OUT.probe"
   -c "$ROOT_DIR/runtime/pion_rt.c" -o "$OUT.o"
 "$CC" -std=c11 -O1 -ffp-contract=off -g "-fsanitize=$KIND" -fno-omit-frame-pointer -Wall -Wextra \
   -c "$ROOT_DIR/runtime/pion_math.c" -o "$OUT.math.o"
+"$CC" -std=c11 -O1 -ffp-contract=off -g "-fsanitize=$KIND" -fno-omit-frame-pointer -Wall -Wextra \
+  -c "$ROOT_DIR/runtime/pion_budget_stub.c" -o "$OUT.budget.o"
 rm -f "$OUT"
 if [ "$(uname -s)" = "Darwin" ]; then
-  ZERO_AR_DATE=1 ar rcs "$OUT" "$OUT.o" "$OUT.math.o"
+  ZERO_AR_DATE=1 ar rcs "$OUT" "$OUT.o" "$OUT.math.o" "$OUT.budget.o"
 else
-  ar rcsD "$OUT" "$OUT.o" "$OUT.math.o"
+  ar rcsD "$OUT" "$OUT.o" "$OUT.math.o" "$OUT.budget.o"
 fi
-rm -f "$OUT.o" "$OUT.math.o"
+rm -f "$OUT.o" "$OUT.math.o" "$OUT.budget.o"

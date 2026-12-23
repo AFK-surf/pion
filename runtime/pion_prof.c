@@ -110,6 +110,10 @@ void pion_prof_hook_entries(uint64_t out[4]) {
 void pion_prof_flush_for_test(void (*after_ctrl_unlock)(void)) {
     (void)after_ctrl_unlock;
 }
+int32_t pion_rt_budget_counters(int64_t *out, int32_t count) {
+    if (out && count > 0) memset(out, 0, (size_t)count * sizeof(int64_t));
+    return 0;
+}
 
 #else /* POSIX (Linux / macOS) */
 
@@ -277,6 +281,7 @@ static int g_cpu_installed = 0;
 static struct sigaction g_old_sigprof;
 
 static uint32_t g_modes = 0;
+static int g_counters_only = 0;
 static uint32_t g_hz = 997;
 static uint64_t g_sample_rate = 1;
 /* 0 = off, 1 = every live object (`PION_PROF_RETAINED=1`), 2 = only live
@@ -1497,7 +1502,7 @@ void pion_prof_on_alloc(void *obj, uint32_t payload_size, size_t alloc_bytes,
 
         uint32_t stack_id = 0;
         uint64_t seq = atomic_fetch_add_explicit(&g_alloc_seq, 1, memory_order_relaxed);
-        if (g_sample_rate <= 1 || (seq % g_sample_rate) == 0) {
+        if (!g_counters_only && (g_sample_rate <= 1 || (seq % g_sample_rate) == 0)) {
             uintptr_t frames[PION_PROF_MAX_FRAMES];
             uint16_t depth = pion_prof_capture_stack(frames, PION_PROF_MAX_FRAMES, 1,
                                                  &g_alloc_stack_truncated);
@@ -1584,7 +1589,7 @@ void pion_prof_on_backing_alloc(void *ptr, size_t bytes) {
     atomic_fetch_add_explicit(&g_backing_alloc_count, 1, memory_order_relaxed);
     atomic_fetch_add_explicit(&g_backing_alloc_bytes, (uint64_t)bytes, memory_order_relaxed);
     uint64_t seq = atomic_fetch_add_explicit(&g_backing_seq, 1, memory_order_relaxed);
-    if (g_sample_rate <= 1 || (seq % g_sample_rate) == 0) {
+    if (!g_counters_only && (g_sample_rate <= 1 || (seq % g_sample_rate) == 0)) {
         uintptr_t frames[PION_PROF_MAX_FRAMES];
         uint16_t depth = pion_prof_capture_stack(frames, PION_PROF_MAX_FRAMES, 1,
                                                  &g_alloc_stack_truncated);
@@ -1619,7 +1624,7 @@ void pion_prof_on_backing_realloc(int had_old, size_t old_bytes,
     atomic_fetch_add_explicit(&g_backing_alloc_count, 1, memory_order_relaxed);
     atomic_fetch_add_explicit(&g_backing_alloc_bytes, (uint64_t)new_bytes, memory_order_relaxed);
     uint64_t seq = atomic_fetch_add_explicit(&g_backing_seq, 1, memory_order_relaxed);
-    if (g_sample_rate <= 1 || (seq % g_sample_rate) == 0) {
+    if (!g_counters_only && (g_sample_rate <= 1 || (seq % g_sample_rate) == 0)) {
         uintptr_t frames[PION_PROF_MAX_FRAMES];
         uint16_t depth = pion_prof_capture_stack(frames, PION_PROF_MAX_FRAMES, 1,
                                                  &g_alloc_stack_truncated);
@@ -1651,7 +1656,7 @@ void pion_prof_on_rc_inc(uint16_t type_tag, int is_atomic, int is_immortal) {
     }
     tls_prof_in_hook = 1;
     uint64_t seq = atomic_fetch_add_explicit(&g_rc_seq, 1, memory_order_relaxed);
-    if (g_sample_rate <= 1 || (seq % g_sample_rate) == 0) {
+    if (!g_counters_only && (g_sample_rate <= 1 || (seq % g_sample_rate) == 0)) {
         uintptr_t frames[PION_PROF_MAX_FRAMES];
         uint16_t depth = pion_prof_capture_stack(frames, PION_PROF_MAX_FRAMES, 1,
                                                  &g_rc_stack_truncated);
@@ -1684,7 +1689,7 @@ void pion_prof_on_rc_dec(uint16_t type_tag, int is_atomic, int is_immortal) {
     }
     tls_prof_in_hook = 1;
     uint64_t seq = atomic_fetch_add_explicit(&g_rc_seq, 1, memory_order_relaxed);
-    if (g_sample_rate <= 1 || (seq % g_sample_rate) == 0) {
+    if (!g_counters_only && (g_sample_rate <= 1 || (seq % g_sample_rate) == 0)) {
         uintptr_t frames[PION_PROF_MAX_FRAMES];
         uint16_t depth = pion_prof_capture_stack(frames, PION_PROF_MAX_FRAMES, 1,
                                                  &g_rc_stack_truncated);
@@ -1784,7 +1789,10 @@ void pion_prof_init(void) {
     char expanded[PION_PROF_PATH_CAP];
     int have_out = out && strlen(out) < sizeof(g_out_template) &&
                    pion_prof_expand_out_path(out, expanded, sizeof(expanded), (unsigned long)getpid());
+    int have_modes_only = (!out || out[0] == '\0') && modes_s && modes_s[0] != '\0';
+    int counters_only = 0;
     if (have_out) {
+        g_counters_only = 0;
         strcpy(g_out_template, out);
         const char *sec = getenv("PION_PROF_SNAPSHOT_SEC");
         if (sec && *sec && sec[strspn(sec, "0123456789")] == '\0') {
@@ -1815,6 +1823,18 @@ void pion_prof_init(void) {
                          : n > PION_PROF_MAX_STACKS_MAX ? PION_PROF_MAX_STACKS_MAX
                          : (uint32_t)n;
         }
+    } else if (have_modes_only) {
+        char *end;
+        long m = strtol(modes_s, &end, 10);
+        if (*end == '\0' && m > PION_PROF_NONE && m <= PION_PROF_ALL &&
+            ((uint32_t)m & (PION_PROF_ALLOC | PION_PROF_RC)) != 0u) {
+            g_out_template[0] = '\0';
+            g_snap_sec = 0;
+            g_retained_enabled = 0;
+            g_modes = (uint32_t)m & (PION_PROF_ALLOC | PION_PROF_RC);
+            g_counters_only = 1;
+            counters_only = 1;
+        }
     }
 
     if (!inherit) {
@@ -1843,6 +1863,11 @@ void pion_prof_init(void) {
         atomic_store_explicit(&g_enabled, 1, memory_order_release);
         pion_prof_cpu_start();
         atexit(pion_prof_atexit_cb);
+    } else if (counters_only) {
+        atomic_store_explicit(&g_paused, 0, memory_order_release);
+        atomic_store_explicit(&g_flushed, 0, memory_order_release);
+        __atomic_store_n(&pion_prof_active_modes, g_modes, __ATOMIC_RELEASE);
+        atomic_store_explicit(&g_enabled, 1, memory_order_release);
     }
 
     tls_prof_in_hook = 0;
@@ -2345,6 +2370,50 @@ void pion_prof_flush(void) {
 
 void pion_prof_flush_for_test(void (*after_ctrl_unlock)(void)) {
     pion_prof_flush_impl(after_ctrl_unlock);
+}
+
+int32_t pion_rt_budget_counters(int64_t *out, int32_t count) {
+    if (out && count > 0) {
+        memset(out, 0, (size_t)count * sizeof(int64_t));
+    }
+    uint32_t active = __atomic_load_n(&pion_prof_active_modes, __ATOMIC_RELAXED);
+    if (!atomic_load_explicit(&g_enabled, memory_order_acquire) ||
+        (active & (PION_PROF_ALLOC | PION_PROF_RC)) == 0u) {
+        return 0;
+    }
+    uint64_t heap_allocs = 0u;
+    uint64_t heap_alloc_bytes = 0u;
+    uint64_t rc_inc = 0u;
+    uint64_t rc_dec = 0u;
+    uint64_t rc_destroy = 0u;
+    for (uint32_t i = 0; i < PION_PROF_MAX_TAGS; i++) {
+        heap_allocs += atomic_load_explicit(&g_tags[i].alloc_count, memory_order_relaxed);
+        heap_alloc_bytes += atomic_load_explicit(&g_tags[i].alloc_bytes, memory_order_relaxed);
+        rc_inc += atomic_load_explicit(&g_tags[i].rc_inc, memory_order_relaxed);
+        rc_inc += atomic_load_explicit(&g_tags[i].rc_atomic_inc, memory_order_relaxed);
+        rc_dec += atomic_load_explicit(&g_tags[i].rc_dec, memory_order_relaxed);
+        rc_dec += atomic_load_explicit(&g_tags[i].rc_atomic_dec, memory_order_relaxed);
+        rc_destroy += atomic_load_explicit(&g_tags[i].rc_destroy, memory_order_relaxed);
+    }
+    uint64_t backing_allocs = atomic_load_explicit(&g_backing_alloc_count, memory_order_relaxed);
+    uint64_t backing_alloc_bytes = atomic_load_explicit(&g_backing_alloc_bytes, memory_order_relaxed);
+    if (out && count > 0) {
+        const uint64_t vals[8] = {
+            heap_allocs,
+            heap_alloc_bytes,
+            backing_allocs,
+            backing_alloc_bytes,
+            rc_inc,
+            rc_dec,
+            rc_destroy,
+            (uint64_t)active,
+        };
+        int32_t n = count < 8 ? count : 8;
+        for (int32_t k = 0; k < n; k++) {
+            out[k] = vals[k] > (uint64_t)INT64_MAX ? INT64_MAX : (int64_t)vals[k];
+        }
+    }
+    return 1;
 }
 
 #endif /* _WIN32 */

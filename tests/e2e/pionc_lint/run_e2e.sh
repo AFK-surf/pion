@@ -1414,4 +1414,92 @@ fi
 "$PIONC" check "$DERIVE_POS/app" >/dev/null || fail "derive_targets_pos: native check failed"
 "$PIONC" check --target wasm32 "$DERIVE_POS/app" >/dev/null || fail "derive_targets_pos: wasm32 check failed"
 
-echo "[PASS] pionc_lint E2E: single-file, 2-round --fix + idempotency, fmt-clean, E_* fail-fast, workspace/dep isolation, *_test.pion, [targets], [verify] 10000-line, symlink guards, alternating alias, rollback, prod/test isolation, cross-target safety, read-only pion.lock, CLI guards, examples/, dogfood, debug_assert side-effect gate"
+# Antifootgun rules: L_REMOVE_FRONT_IN_LOOP, L_LOOP_TRANSIENT_BUFFER, L_SILENT_TRY_DISCARD
+AF_POS="$TMP_DIR/af_w23_pos"
+AF_NEG="$TMP_DIR/af_w23_neg"
+mkdir -p "$AF_POS" "$AF_NEG"
+cat > "$AF_POS/pion.toml" <<'EOF'
+[package]
+name = "af_w23_pos"
+version = "0.1.0"
+EOF
+cat > "$AF_POS/main.pion" <<'EOF'
+pub fn drain(xs : Array[Int]) -> Int {
+  let mut sum = 0
+  while xs.length() > 0 {
+    sum += xs.remove(0)
+  }
+  sum
+}
+
+pub fn transient(xs : Array[String]) -> Int {
+  let mut total = 0
+  for x in xs {
+    let sb = StringBuilder()
+    sb.write_string(x)
+    total += sb.to_string().length()
+  }
+  total
+}
+
+pub fn swallow(r : Result[Int, String]) -> Unit {
+  match r {
+    Ok(_) => ()
+    Err(_) => ()
+  }
+}
+EOF
+AF_POS_OUT=$("$PIONC" lint --json "$AF_POS") || true
+python3 - "$AF_POS_OUT" <<'PYEOF'
+import json, sys
+d = json.loads(sys.argv[1])
+codes = {x["code"] for x in d.get("diagnostics", [])}
+want = {"L_REMOVE_FRONT_IN_LOOP", "L_LOOP_TRANSIENT_BUFFER", "L_SILENT_TRY_DISCARD"}
+if not want.issubset(codes):
+    sys.exit(f"FAIL: expected {want} in {codes}, full={d}")
+PYEOF
+
+cat > "$AF_NEG/pion.toml" <<'EOF'
+[package]
+name = "af_w23_neg"
+version = "0.1.0"
+EOF
+cat > "$AF_NEG/main.pion" <<'EOF'
+pub fn clean(xs : Array[Int], ys : Array[String], r : Result[Int, String], n : Int) -> Int {
+  let mut sum = 0
+  let mut i = 0
+  while i < xs.length() {
+    if i == 2 {
+      sum += xs.remove(i)
+    }
+    i += 1
+  }
+  for _ in 0..<n {
+    if xs.length() > 0 {
+      sum += xs.remove(0)
+      break
+    }
+  }
+  let sb = StringBuilder()
+  for y in ys {
+    sb.reset()
+    sb.write_string(y)
+    sum += sb.to_string().length()
+  }
+  let _ = r
+  let ok_val = match r {
+    Ok(v) => v
+    Err(_) => 0
+  }
+  sum + ok_val
+}
+EOF
+AF_NEG_OUT=$("$PIONC" lint --json "$AF_NEG") || fail "af_w23_neg: lint failed: $AF_NEG_OUT"
+python3 - "$AF_NEG_OUT" <<'PYEOF'
+import json, sys
+d = json.loads(sys.argv[1])
+if not d.get("ok") or d.get("diagnostics"):
+    sys.exit(f"FAIL: af_w23_neg expected clean lint, got {d}")
+PYEOF
+
+echo "[PASS] pionc_lint E2E: single-file, 2-round --fix + idempotency, fmt-clean, E_* fail-fast, workspace/dep isolation, *_test.pion, [targets], [verify] 10000-line, symlink guards, alternating alias, rollback, prod/test isolation, cross-target safety, read-only pion.lock, CLI guards, examples/, dogfood, debug_assert side-effect gate, antifootgun rules"

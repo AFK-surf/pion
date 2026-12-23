@@ -13976,6 +13976,24 @@ static void test_mt_slab_trim_adversarial_stress(void) {
            atomic_load(&g_adv_trim.trims), atomic_load(&g_adv_trim.consumed));
 }
 
+static void test_budget_counters_stub(void) {
+    /* Non-profiling libpionrt.a ships pion_budget_stub.c: returns 0 and
+     * zero-fills out[0..count-1] without touching hot paths. */
+    assert(pion_rt_budget_counters(NULL, 8) == 0);
+    const int64_t sentinel = (int64_t)0x55AA33CC11EE7799LL;
+    int64_t buf[8];
+    for (int i = 0; i < 8; i++) buf[i] = sentinel;
+    assert(pion_rt_budget_counters(buf, 0) == 0);
+    assert(pion_rt_budget_counters(buf, -1) == 0);
+    for (int i = 0; i < 8; i++) assert(buf[i] == sentinel);
+    assert(pion_rt_budget_counters(buf, 3) == 0);
+    for (int i = 0; i < 3; i++) assert(buf[i] == 0);
+    for (int i = 3; i < 8; i++) assert(buf[i] == sentinel);
+    for (int i = 0; i < 8; i++) buf[i] = sentinel;
+    assert(pion_rt_budget_counters(buf, 8) == 0);
+    for (int i = 0; i < 8; i++) assert(buf[i] == 0);
+}
+
 static void test_mt_trim_unlocked_syscalls_stress(void) {
     atomic_store(&g_trim_ul.stop, 0);
     atomic_store(&g_trim_ul.ready, 0);
@@ -15214,6 +15232,7 @@ int main(int argc, char **argv) {
     test_mt_doorbell_concurrent_trim_stress();
     test_mt_trim_unlocked_syscalls_stress();
     test_mt_slab_trim_adversarial_stress();
+    test_budget_counters_stub();
 #ifndef _WIN32
     test_panic_hook();
 #endif
