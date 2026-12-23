@@ -34,7 +34,8 @@
 #      A separate scalar export only touches a private Array[Int]: its owner
 #      writes and reads after entering MT, and a foreign read must abort.
 #      A public scalar FixedArray is already owned even before the first FFI call.
-#   5. A cross-unit `#any_thread` export called legally by 8 host threads.
+#   5. Concurrent first entry through a cross-unit `#any_thread` export,
+#      both from cold startup and after single-threaded warm-up.
 #   6. Borrowed managed-object parameters of bodied C exports (SPEC.md §4.2)
 #      are owner-checked on entry by `pion_rc_param_owner` before the body
 #      reads them and without RC (`String.length()` alone does no RC): same
@@ -416,7 +417,7 @@ done
 }
 
 mgo_sec5() {
-echo "=== [5/6] cross-unit #any_thread export with legal concurrent host calls ==="
+echo "=== [5/6] cross-unit #any_thread export enters MT before concurrent host calls ==="
 mkdir -p "$TMP_DIR/xu_pkg"
 cat > "$TMP_DIR/xu_pkg/xu_data.pion" <<'PION'
 pub struct XuItem {
@@ -457,8 +458,12 @@ pub extern "C" fn ffi_xu_any_thread(iters : Int) -> Int = "pion_mgo_xu_any_threa
 PION
 PION_CACHE_DIR="$CAS_DIR" "$PIONC" build --release --no-main --emit-obj "$TMP_DIR/xu.o" \
   "$TMP_DIR/xu_pkg/xu_data.pion" "$TMP_DIR/xu_pkg/xu_entry.pion"
+PION_CACHE_DIR="$CAS_DIR" "$PIONC" build --release --no-main --emit-staticlib "$TMP_DIR/libxu.a" \
+  "$TMP_DIR/xu_pkg/xu_data.pion" "$TMP_DIR/xu_pkg/xu_entry.pion"
 cat > "$TMP_DIR/xu_host.c" <<'EOF'
 #include <pthread.h>
+#include <sched.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include "pion_rt.h"
@@ -468,19 +473,26 @@ extern int32_t pion_mgo_xu_any_thread(int32_t iters);
 
 #define NTHREADS 8
 static int32_t g_xu_sum[NTHREADS];
+static uint64_t g_xu_tid[NTHREADS];
+static _Atomic int ready;
 
 static void *xu_worker(void *p) {
     int32_t *out = (int32_t *)p;
-    int32_t t = 0;
-    for (int i = 0; i < 200; i++) t += pion_mgo_xu_any_thread(20);
+    atomic_fetch_add_explicit(&ready, 1, memory_order_acq_rel);
+    while (atomic_load_explicit(&ready, memory_order_acquire) != NTHREADS)
+        sched_yield();
+    int32_t t = pion_mgo_xu_any_thread(20);
+    g_xu_tid[out - g_xu_sum] = pion_cur_tid();
+    for (int i = 1; i < 200; i++) t += pion_mgo_xu_any_thread(20);
     *out = t;
     return NULL;
 }
 
-int main(void) {
-    /* ST warm-up initializes XU_WARM (tid 1) and XU_TABLE (deferred immortal). */
-    if (pion_mgo_xu_warm() != 1 || pion_mgo_xu_any_thread(2) != 117) return 1;
-    pion_enter_mt();
+int main(int argc, char **argv) {
+    (void)argv;
+    /* In warm mode, publish a deferred root before the workers enter. */
+    if (argc > 1 && pion_mgo_xu_warm() != 1) return 1;
+    if (atomic_load(&pion_mt_flag) != 0) return 1;
     pthread_t th[NTHREADS];
     for (int i = 0; i < NTHREADS; i++) {
         if (pthread_create(&th[i], NULL, xu_worker, &g_xu_sum[i]) != 0) return 2;
@@ -490,27 +502,39 @@ int main(void) {
     }
     /* per call (20 iters): 10 * ((10+4)*3 + (20+5)*3) = 10 * (42 + 75) = 1170 */
     for (int i = 0; i < NTHREADS; i++) {
+        if (g_xu_tid[i] == 0) return 4;
+        for (int j = 0; j < i; j++) {
+            if (g_xu_tid[j] == g_xu_tid[i]) return 4;
+        }
         if (g_xu_sum[i] != 1170 * 200) {
             fprintf(stderr, "FAIL: xu worker %d sum=%d\n", i, g_xu_sum[i]);
             return 4;
         }
     }
-    printf("xu_any_thread_ok threads=%d sum=%d warm=%d\n", NTHREADS, g_xu_sum[0], pion_mgo_xu_warm());
+    if (atomic_load(&pion_mt_flag) != 1) return 5;
+    printf("xu_any_thread_ok threads=%d sum=%d\n", NTHREADS, g_xu_sum[0]);
     return 0;
 }
 EOF
 "$CC_BIN" -O2 -I"$ROOT_DIR/runtime" "$TMP_DIR/xu_host.c" "$TMP_DIR/xu.o" "$RT_NATIVE" \
   -lm -lpthread -o "$TMP_DIR/xu_host"
-XU_OUT="$("$TMP_DIR/xu_host")"
-[ "$XU_OUT" = "xu_any_thread_ok threads=8 sum=234000 warm=2" ] || { echo "FAIL: xu host '$XU_OUT'" >&2; exit 1; }
-echo "  native: $XU_OUT"
+"$CC_BIN" -O2 -I"$ROOT_DIR/runtime" "$TMP_DIR/xu_host.c" "$TMP_DIR/libxu.a" "$RT_NATIVE" \
+  -lm -lpthread -o "$TMP_DIR/xu_archive_host"
+XU_EXPECTED="xu_any_thread_ok threads=8 sum=234000"
+for HOST in "$TMP_DIR/xu_host" "$TMP_DIR/xu_archive_host"; do
+  [ "$("$HOST")" = "$XU_EXPECTED" ] || { echo "FAIL: cold concurrent entry ($HOST)" >&2; exit 1; }
+  [ "$("$HOST" warm)" = "$XU_EXPECTED" ] || { echo "FAIL: warm concurrent entry ($HOST)" >&2; exit 1; }
+done
+echo "  native (cold and warm, object and archive): $XU_EXPECTED"
 if [ "$HAVE_TSAN" = 1 ]; then
   "$CC_BIN" -O1 -g -fsanitize=thread -I"$ROOT_DIR/runtime" "$TMP_DIR/xu_host.c" "$TMP_DIR/xu.o" \
     "$FIX_DIR/libpionrt_thread.a" -lm -lpthread -o "$TMP_DIR/xu_tsan"
   XU_TSAN_OUT="$(TSAN_OPTIONS=halt_on_error=1 "$TMP_DIR/xu_tsan")" ||
     { echo "FAIL: xu host under TSan" >&2; exit 1; }
-  [ "$XU_TSAN_OUT" = "$XU_OUT" ] || { echo "FAIL: xu TSan output '$XU_TSAN_OUT'" >&2; exit 1; }
-  echo "  TSan: OK"
+  [ "$XU_TSAN_OUT" = "$XU_EXPECTED" ] || { echo "FAIL: xu TSan output '$XU_TSAN_OUT'" >&2; exit 1; }
+  [ "$(TSAN_OPTIONS=halt_on_error=1 "$TMP_DIR/xu_tsan" warm)" = "$XU_EXPECTED" ] ||
+    { echo "FAIL: warm concurrent entry under TSan" >&2; exit 1; }
+  echo "  TSan (cold and warm): OK"
 fi
 }
 

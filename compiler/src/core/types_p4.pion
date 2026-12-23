@@ -2797,7 +2797,10 @@ fn check_method_call_expr(
       _ => ()
     }
   }
+  let recv_pre = env.track_verify_alias && alias_borrow_root(obj) != "" &&
+    alias_path_unique(env, mut_place_path(obj))
   let oty = check_expr(tc, env, obj, None)
+  let recv_proof = recv_pre || (env.track_verify_alias && alias_borrow_root(obj) == "" && env.last_expr_fresh)
   tc.allow_pending_ident_span = saved_allow
   if tc.infer_hit.length() > 0 {
     tc.infer_hit.clear()
@@ -2808,7 +2811,7 @@ fn check_method_call_expr(
     tc.qt_last_call_key = ""
     tc.qt_last_call_cand = None
   }
-  let rty = check_method_call(tc, env, oty, method_name, args, expected, sp, obj, params)
+  let rty = check_method_call(tc, env, oty, method_name, args, expected, sp, obj, params, recv_pre=recv_proof)
   if tc.record_types {
     let mk = span_key(sp) + "#EMethodCall"
     if tc.qt_last_call_key != mk {
@@ -2871,42 +2874,20 @@ fn check_method_call_expr(
       return TError
     }
   }
-  let mut recv_mut = false
   match oty {
     TError => ()
     _ =>
       match method_params_for(tc, env, oty, method_name) {
         Some(mps) =>
           if mps.length() > 0 && mps[0].is_mut {
-            recv_mut = true
+            let root = if recv_pre { alias_borrow_root(obj) } else { "" }
+            let retain_unique = root != "" && alias_path_unique(env, mut_place_path(obj))
             let _ = check_mut_place(tc, env, obj, false)
+            uniq_restore_ident(env, root, retain_unique)
             tc.mut_recv_calls.set(span_idx_intern_base(tc.span_idx, sp), true)
           }
         None => ()
       }
-  }
-  let mut has_mut_arg = recv_mut
-  let mut ai = 0
-  while ai < args.length() {
-    match args[ai] {
-      EMutArg(_, _) => has_mut_arg = true
-      _ => ()
-    }
-    ai = ai + 1
-  }
-  if has_mut_arg {
-    let all_args : Array[Expr] = [obj]
-    let muts : Array[Bool] = [recv_mut]
-    ai = 0
-    while ai < args.length() {
-      all_args.push(args[ai])
-      match args[ai] {
-        EMutArg(_, _) => muts.push(true)
-        _ => muts.push(false)
-      }
-      ai = ai + 1
-    }
-    check_mut_call_aliasing(tc, all_args, muts, method_name)
   }
   env.uniq_last_recv_ty = oty
   rty
@@ -2944,6 +2925,7 @@ fn check_index_expr(
   }
   if pending_arr_name != "" {
     let ity = check_expr(tc, env, idx, Some(TInt))
+    env.uniq_last_recv_ty = oty
     if !ty_compat(TInt, ity) {
       tc_err(
         tc,
@@ -2989,7 +2971,7 @@ fn check_index_expr(
     )
     return TError
   }
-  match oty {
+  let result = match oty {
     TError => {
       let _ = check_expr(tc, env, idx, None)
       TError
@@ -3049,6 +3031,8 @@ fn check_index_expr(
       TError
     }
   }
+  env.uniq_last_recv_ty = oty
+  result
 }
 
 ///|
@@ -7715,6 +7699,52 @@ pub fn tc_finish_post_p3_serial(
 }
 
 ///|
+fn tc_has_verify_mut_local(tc : TypeChecker) -> Bool {
+  for k in tc.fns.keys() {
+    match tc.fns.get(k) { Some(f) if fn_has_verify_mut(f.decl) => return true; _ => () }
+  }
+  for k in tc.methods.keys() {
+    match tc.methods.get(k) { Some(f) if fn_has_verify_mut(f.decl) => return true; _ => () }
+  }
+  for target in tc.impls_by_target.keys() {
+    match tc.impls_by_target.get(target) {
+      Some(keys) => {
+        for k in keys {
+          match tc.impls.get(k) {
+            Some(ii) => {
+              for m in ii.method_names {
+                match ii.methods.get(m) { Some(f) if fn_has_verify_mut(f.decl) => return true; _ => () }
+              }
+            }
+            None => ()
+          }
+        }
+      }
+      None => ()
+    }
+  }
+  for k in tc.traits.keys() {
+    match tc.traits.get(k) {
+      Some(t) => { for m in t.decl.methods { if params_have_mut(m.params) { return true } } }
+      None => ()
+    }
+  }
+  false
+}
+
+///|
+fn tc_needs_verify_alias_tracking(tc : TypeChecker) -> Bool {
+  if tc_has_verify_mut_local(tc) { return true }
+  for k in tc.all_imported_pkgs.keys() {
+    match tc.all_imported_pkgs.get(k) {
+      Some(ipkg) if tc_has_verify_mut_local(ipkg.tc) => return true
+      _ => ()
+    }
+  }
+  false
+}
+
+///|
 /// Pass 3 (function bodies, constant initializers, impls, tests and trait
 /// defaults of the files `check_file` selects) and the package-wide steps
 /// after it. With `generic_decls_only`, it also checks, of every other file,
@@ -7742,6 +7772,7 @@ fn tc_check_pass3_and_finish(
 ) -> CheckedPackage {
   // Pass 3: type-check function bodies and constant initializers
   tc.in_pass3 = true
+  let track_verify_alias = tc_needs_verify_alias_tracking(tc)
   tc.track_mg_non_send = !is_stub && mg_pkg_has_potential_taint(pkg, tc)
   // Dependency-load fast path: non-generic `{ panic() }` / `= panic()` stub
   // items (with no param defaults, no `#verify`, no `#no_io`, and unshadowed
@@ -7864,7 +7895,8 @@ fn tc_check_pass3_and_finish(
                 pi = pi + 1
               }
               let body_has_move = if f.has_move_or_spawn { stmts_has_move(fd.body) } else { false }
-              env.track_unique = body_has_move
+              env.track_verify_alias = track_verify_alias && !env.in_verify
+              env.track_unique = body_has_move || env.track_verify_alias
               let body_ty = check_stmts(tc, env, fd.body, Some(finfo.ret_ty))
               if f.has_move_or_spawn && (body_has_move || params_has_move(fd.params)) {
                 tc_check_moves_fn_decl(tc, fd.params, fd.body)
@@ -8010,7 +8042,8 @@ fn tc_check_pass3_and_finish(
                   )
                 }
                 let ed_has_move = if f.has_move_or_spawn { stmts_has_move(ed.body) } else { false }
-                env.track_unique = ed_has_move
+                env.track_verify_alias = track_verify_alias && !env.in_verify
+                env.track_unique = ed_has_move || env.track_verify_alias
                 let body_ty = check_stmts(tc, env, ed.body, Some(einfo.ret_ty))
                 if f.has_move_or_spawn && (ed_has_move || params_has_move(ed.params)) {
                   tc_check_moves_fn_decl(tc, ed.params, ed.body)
@@ -8149,7 +8182,8 @@ fn tc_check_pass3_and_finish(
                       pi = pi + 1
                     }
                     let md_has_move = if f.has_move_or_spawn { stmts_has_move(md.body) } else { false }
-                    env.track_unique = md_has_move
+                    env.track_verify_alias = track_verify_alias && !env.in_verify
+                    env.track_unique = md_has_move || env.track_verify_alias
                     let body_ty = check_stmts(tc, env, md.body, Some(finfo.ret_ty))
                     if f.has_move_or_spawn && (md_has_move || params_has_move(md.params)) {
                       tc_check_moves_fn_decl(tc, md.params, md.body)
@@ -8229,7 +8263,8 @@ fn tc_check_pass3_and_finish(
             let _ = check_weak_stays_local(tc, cty, cd.span, "top-level `" + cd.name + "` is visible to every thread")
           }
           let cd_has_move = if f.has_move_or_spawn { expr_has_move(cd.value) } else { false }
-          env.track_unique = cd_has_move
+          env.track_verify_alias = track_verify_alias && !env.in_verify
+          env.track_unique = cd_has_move || env.track_verify_alias
           tc.embed_let_call = if cd.is_thread_local { span_new("", 0, 0) } else { embed_let_call_span(cd.value) }
           let embed_reqs0 = tc.embed_reqs.length()
           let vty = check_expr(tc, env, cd.value, Some(cty))
@@ -8274,7 +8309,8 @@ fn tc_check_pass3_and_finish(
             tc.pir_checked_fns.set(span_idx_intern_base(tc.span_idx, td.span), true)
           }
           let td_has_move = if f.has_move_or_spawn { stmts_has_move(td.body) } else { false }
-          env.track_unique = td_has_move
+          env.track_verify_alias = track_verify_alias && !env.in_verify
+          env.track_unique = td_has_move || env.track_verify_alias
           let _ = check_stmts_ex(tc, env, td.body, None, false)
           if td_has_move {
             let tms = move_state_new()
@@ -9051,9 +9087,14 @@ fn check_trait_call_args(
   args : Array[Expr],
   name : String,
   sp : Span,
+  recv~ : Option[Expr] = None,
+  known~ : Option[FnInfo] = None,
+  recv_pre~ : Bool = false,
+  tparam_bound~ : Bool = false,
 ) -> Unit {
   let n = if params.length() > offset { params.length() - offset } else { 0 }
   let mut order : Array[Int] = []
+  let mut resolved = args
   if !fn_need_named_resolution(false, args) && (args.length() == n || !params_need_named_resolution(params, offset, [])) {
     if args.length() != n {
       tc_err(
@@ -9072,7 +9113,9 @@ fn check_trait_call_args(
       k = k + 1
     }
   } else {
-    order = resolve_call_args_impl(Some(tc), params, offset, args, name, sp).raw_idx
+    let res = resolve_call_args_impl(Some(tc), params, offset, args, name, sp)
+    order = res.raw_idx
+    resolved = res.args
   }
   let arg_slot : Array[Int] = []
   for _ in args {
@@ -9083,7 +9126,13 @@ fn check_trait_call_args(
       arg_slot[ai] = offset + k
     }
   }
-  let muts : Array[Bool] = []
+  let has_mut = params_have_mut(params)
+  let check_bound = tparam_bound && has_mut && !env.in_verify
+  let facts = match known {
+    Some(info) => alias_facts(env, info.decl)
+    None => if check_bound && env.track_verify_alias { Some(Map([])) } else { None }
+  }
+  match recv { Some(obj) => alias_record_receiver(env, facts, obj, recv_pre); None => () }
   let mut ai = 0
   while ai < args.length() {
     let pk = arg_slot[ai]
@@ -9099,7 +9148,7 @@ fn check_trait_call_args(
     } else {
       None
     }
-    let aty = check_call_arg(tc, env, param_at(params, pk), inner, exp, name)
+    let aty = check_alias_call_arg(tc, env, param_at(params, pk), inner, exp, name, facts, pk)
     match exp {
       Some(pty) =>
         if !ty_compat(pty, aty) || (param_is_mut_at(params, pk) && !ty_compat(aty, pty)) {
@@ -9115,11 +9164,62 @@ fn check_trait_call_args(
         }
       None => ()
     }
-    muts.push(param_is_mut_at(params, pk))
     ai = ai + 1
   }
-  if params_have_mut(params) {
-    check_mut_call_aliasing(tc, args, muts, name)
+  if has_mut {
+    match known {
+      Some(info) => check_resolved_mut_call(tc, env, info, args, resolved, tc.empty_ty_map, sp,
+        raw_indices=order, recv=recv, alias_params=Some(params), concrete_ptys=Some(ptys), facts=facts)
+      None => {
+        let places : Array[Expr] = []
+        let muts : Array[Bool] = []
+        let paths : Array[Array[Array[String]]] = []
+        let noncopy : Array[Bool] = []
+        let proven : Array[Bool] = []
+        match recv {
+          Some(obj) => {
+            places.push(obj)
+            let mut_recv = param_is_mut_at(params, 0)
+            let nc = check_bound && (ptys.length() == 0 || !is_verify_copy_ty(tc, ptys[0]))
+            muts.push(mut_recv)
+            noncopy.push(nc)
+            proven.push(alias_fact(env, facts, 0))
+            paths.push(if check_bound && !mut_recv && !nc { [] } else { alias_paths_for_arg(tc, obj, true) })
+          }
+          None => ()
+        }
+        for k, raw in order {
+          let pk = k + offset
+          let arg = if raw >= 0 {
+            match args[raw] { ENamedArg(_, _, inner, _) => inner; e => e }
+          } else { EUnit(sp) }
+          let is_mut = param_is_mut_at(params, pk)
+          let nc = check_bound && (pk >= ptys.length() || !is_verify_copy_ty(tc, ptys[pk]))
+          let path = if check_bound && !is_mut && !nc { [] } else if raw >= 0 {
+            alias_paths_for_arg(tc, arg, true)
+          } else {
+            match params[pk].default_expr {
+              Some(e) => mut_default_arg_paths(tc, e, params, paths)
+              None => []
+            }
+          }
+          places.push(arg)
+          muts.push(is_mut)
+          paths.push(path)
+          noncopy.push(nc)
+          proven.push(alias_fact(env, facts, pk) ||
+            (raw < 0 && path.length() == 1 && alias_path_unique(env, path[0])))
+        }
+        let mark = tc.diagnostics.length()
+        check_mut_call_aliasing(tc, places, muts, paths, name)
+        if check_bound {
+          if tc.diagnostics.length() == mark {
+            check_verify_shared_args(tc, env, places, muts, paths, noncopy, proven, name)
+          }
+          alias_invalidate_args(env, places, facts)
+        }
+      }
+    }
   }
   tc_record_arg_order(tc, env, sp, true, order, n)
 }
@@ -9224,7 +9324,7 @@ fn check_tparam_static_call(
     ptys.push(subst_ty(tm.param_tys[pi], self_subst))
     pi = pi + 1
   }
-  check_trait_call_args(tc, env, tinfo.decl.methods[mi].params, ptys, 0, args, bound + "::" + mem, sp)
+  check_trait_call_args(tc, env, tinfo.decl.methods[mi].params, ptys, 0, args, bound + "::" + mem, sp, tparam_bound=true)
   let c_trait = canon_trait_name(tc, bound)
   let target = bound + "::" + tp_name + "::" + mem
   tc.tparam_trait_calls.set(span_idx_intern_base(tc.span_idx, sp), tp_name + "|" + c_trait + "::" + mem)
@@ -9348,7 +9448,7 @@ fn check_impl_static_call(
     }
   }
   let target = ii.trait_name + "::" + tname + "::" + mem
-  check_trait_call_args(tc, env, tc_trait_method_params(tc, ii.trait_name, mem, minfo.decl.params), minfo.param_tys, 0, args, target, sp)
+  check_trait_call_args(tc, env, tc_trait_method_params(tc, ii.trait_name, mem, minfo.decl.params), minfo.param_tys, 0, args, target, sp, known=Some(minfo))
   let rt = minfo.ret_ty
   tc_check_verify_callee(tc, env, minfo.decl, target, sp)
   if env.in_verify || tc.record_analyze || env.record_pir_tys {

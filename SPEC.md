@@ -109,7 +109,8 @@ This spec is the **single source of truth** shared by `runtime/`, `vendor/qbe/`,
        It asserts a compile-time Pion thread boundary: every parameter type and the return type must be transitively `Send` (using the same `Send` check as `spawn` / `Channel`, without treating a `!Send` `move` parameter as concurrently shareable), and the function's call chain must not reach any mutable `!Send` top-level `let` binding (directly, indirectly, or across packages, even when the package contains no `spawn`).
        Violations are rejected with `E_NOT_SEND` (with no automatic edit).
        Raw pointers (`Ptr`, which are `!Send`) and external C calls are outside Pion's type-system guarantee; `#any_thread` does not claim that arbitrary external C behavior is thread-safe.
-       `#any_thread` is a static Pion boundary check and still requires the external host to satisfy the runtime multi-threading contract (§4.2: calling `pion_enter_mt()` and freezing shared handles before concurrent entry — `Send` does not by itself permit unfrozen concurrent sharing without entering multi-threaded mode).
+       On native targets, each `#any_thread` entry completes `pion_enter_mt()` before checking parameter ownership, initializing the package or executing the body, including when linked from an object or a static archive.
+       The host must freeze shared handles and observe the single-threaded handoff rules (§4.2).
        Unmarked `extern "C" fn` declarations do not enforce `#any_thread`'s `Send` parameter/return check or entry-point taint check;
        existing thread-crossing boundaries (`spawn`, `Channel::send`, `Mutex::new`) still check transitive access through local bodied `extern "C" fn` definitions (code that previously reached mutable `!Send` top-level state from `spawn` via a local bodied `extern "C" fn` migrates by wrapping the shared state in `Mutex`, `AtomicInt`, `#thread_local`, or an immutable `ImmArray` / `ImmBytes`).
        `#render_thread` remains strictly the `#no_io` zero-`World` alias.
@@ -1311,6 +1312,14 @@ bench "bench name" {
   `mut <place>` anywhere else (an expression, a builtin's argument) is `E_TYPE_MISMATCH` (or `E_PARSE` outside an argument list).
 - Aliasing (`E_VERIFY_ALIASING`, all code): within one call (receiver included), the place of a `mut` argument must not equal, contain or be contained in the place of any other argument (`f(mut a, mut a)`, `f(mut s, mut s.x)`, `f(mut s.x, s)`, `f(mut a[i], mut a[j])` are rejected;
   distinct fields `f(mut s.x, mut s.y)` are fine), and must not be rooted at a local read by another `mut` argument's index (`f(mut a[k], mut k)`).
+  Ordinary callers of `#verify` or `#verify_opaque` functions may pass an overlapping place by value to a Copy parameter, such as `f(mut n, n)` when the second parameter is `Int`.
+  This uses the resolved parameter type after generic instantiation and applies to positional and named arguments.
+  When an omitted `#verify` or `#verify_opaque` argument defaults to a place rooted at an earlier parameter, check overlap against the earlier argument's place.
+  A borrow through a value wrapper, branch result, or inline aggregate participates in the same check.
+  When ordinary code passes multiple non-Copy arguments, each pair involving a non-Copy mutable argument must have evidence of disjoint storage.
+  A fresh value or a unique local root can establish disjointness, including distinct projections of one unique root.
+  Evaluate all arguments before relying on a borrowed root's uniqueness.
+  Ordinary calls through a type parameter's trait bound require the same evidence for pairs that may share mutable storage.
 - A function with `mut` parameters cannot be used as a first-class value (`E_TYPE_MISMATCH`);
   a trait with `mut` parameters is not object-safe for `dyn` (call it through a generic bound);
   an `impl` method's `mut` markers must match its trait's (`E_TRAIT_METHOD_SIGNATURE`).
@@ -1731,7 +1740,9 @@ All symbols use `pion_` prefix and C calling convention (`arm64_apple` / `amd64_
   The next thread can then allocate before its first `#thread_local` read and keep tid `1` across that read and a later `pion_enter_mt()`.
   Without that synchronization, the host must complete the first `pion_enter_mt()` before handoff and before the `#thread_local` owner returns from its thread entry function or calls a thread-exit API.
   This requirement also applies to a detached `#thread_local` owner if the host has no equivalent way to synchronize with its full exit.
-  (2) before multiple external non-`scope`/`spawn` host threads **concurrently** enter Pion code or concurrently manipulate Pion objects, the host **must** call `pion_enter_mt()` once during the single-threaded phase (a call that finds another thread's `pion_enter_mt()` in progress, `g_pion_mt == 1`, yields until it is done, so every return means that all deferred roots are immortal);
+  (2) native `#any_thread` entries call `pion_enter_mt()` automatically, so multiple host threads can enter them concurrently on cold startup.
+  Before any other concurrent entry or concurrent manipulation of Pion objects, the host must ensure the transition has completed.
+  A call that finds another thread's `pion_enter_mt()` in progress (`g_pion_mt == 1`) yields until it completes, so every return means that all deferred roots are immortal;
   (3) once in multi-threaded mode, any handle shared across threads must be frozen via `pion_rc_freeze` before handoff;
   (4) the first single-threaded-to-multi-threaded `pion_enter_mt()` call binds tid `1` to the calling thread, unless another thread already owns it through a single-threaded `#thread_local` initialization (the caller then borrows tid `1` only to freeze the deferred roots and takes a fresh tid): if any thread currently has a live single-threaded Pion frame, that thread itself must perform the first `pion_enter_mt()` call (native release inline RC keeps `%_rc_tid = 1` cached in live single-threaded frames and unfrozen single-threaded objects held by or passed into such frames have `owner_tid == 1`, so no other thread may take tid `1` while a single-threaded Pion frame is live);
   when no Pion frame is live (for example during cold startup before the first FFI call), any host thread may make that call subject to the exit synchronization in (1).
@@ -2258,7 +2269,7 @@ Process `argv` and `env_get` are UTF-8 on Windows too (see `pion_world_init` / `
   a foreign thread whose tid is still `0` never owns an unfrozen object), without changing any count;
   `Ptr`, scalars, packed `val struct`s/tuples/`Option`/`Result`, unit-only enums and their `Option` niches are never treated as objects, and Wasm32 (one thread) emits no check.
   The check covers only handles the C caller keeps alive and valid;
-  raw pointers, native C data, and entering multi-threaded mode before concurrent calls (§4.2 `pion_enter_mt`) remain the host's contract;
+  the host remains responsible for raw pointers, native C data and the threading contract in §4.2;
   returned heap objects transfer ownership (`RC=1`) to the C caller (non-object `UnitEnum` and `Option[UnitEnum]` values carry no RC/ownership). `c_fn_ptr(target) -> Ptr` returns the C function pointer (`%t =l copy $<c_sym>`) for any in-scope `extern "C" fn` (or imported `pub extern "C" fn`).
 - Zero-copy data pointers (inline QBE IR, 0 runtime bytes): `str_data_ptr(s : String) -> Ptr` (`s + 8`, NUL-terminated UTF-8), `bytes_data_ptr(b : Bytes) -> Ptr` (`*(b + 16)`), `array_data_ptr(a : Array[T] | FixedArray[T]) -> Ptr` (`*(a + 24)`), and `fixed_array_data_ptr(a : FixedArray[T]) -> Ptr` (`*(a + 24)`, contiguous slots: 1-byte compact slots for `Bool`/`Byte`/`Int8` and `1 B` packed `val struct`s/tuples, 4-byte compact slots for `Int`/`UInt`/`Char`/`Float` and `2..=4 B` packed `val struct`s/tuples, flat inline slots for eligible `> 8 B` / RC-bearing `val struct`s per §4.1 `Array`, and 64-bit slots — including `5..=8 B` packed `val struct`s/tuples and heap object pointers for plain `struct`s — otherwise).
   - **Static temporary-argument guard (`E_TEMP_DATA_PTR`) & slot pinning**: arguments to `*_data_ptr` must be a local variable or parameter, a recursive field-access chain rooted at one (e.g. `x.a.b`), an immortal string literal (for `str_data_ptr`), or a package/imported global constant.

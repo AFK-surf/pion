@@ -1820,6 +1820,104 @@ fn mut_place_index_idents(e : Expr, out : Array[String]) -> Unit {
 }
 
 ///|
+fn collect_alias_paths(
+  tc : TypeChecker, e : Expr, shadowed : Array[String], out : Array[Array[String]],
+) -> Unit {
+  match e {
+    EIdent(n, _) => if !str_arr_contains(shadowed, n) { out.push([n]) }
+    ENamedArg(_, _, x, _) | EMutArg(x, _) | EMove(x, _) | EAs(x, _, _) | ETry(x, _) =>
+      collect_alias_paths(tc, x, shadowed, out)
+    EField(x, f, _) => {
+      let start = out.length()
+      collect_alias_paths(tc, x, shadowed, out)
+      if mut_place_path(x).length() > 0 {
+        let mut i = start
+        while i < out.length() { out[i].push(f); i = i + 1 }
+      }
+    }
+    EIndex(x, _, _) => {
+      let start = out.length()
+      collect_alias_paths(tc, x, shadowed, out)
+      if mut_place_path(x).length() > 0 {
+        let mut i = start
+        while i < out.length() { out[i].push("[*]"); i = i + 1 }
+      }
+    }
+    EBlock(stmts, _) => {
+      let mark = shadowed.length()
+      let mut i = 0
+      while i + 1 < stmts.length() {
+        match stmts[i] {
+          SLet(n, _, _, _, _) => shadowed.push(n)
+          SLetTuple(ns, _, _, _) => { for n in ns { shadowed.push(n) } }
+          _ => ()
+        }
+        i = i + 1
+      }
+      if i < stmts.length() {
+        match stmts[i] {
+          SExpr(x, _) => collect_alias_paths(tc, x, shadowed, out)
+          _ => ()
+        }
+      }
+      shadowed.truncate(mark)
+    }
+    EIf(_, yes, no, sp) => {
+      collect_alias_paths(tc, EBlock(yes, sp), shadowed, out)
+      match no { Some(x) => collect_alias_paths(tc, x, shadowed, out); None => () }
+    }
+    EMatch(_, arms, _) => { for arm in arms {
+      let mark = shadowed.length()
+      qualify_pat_bindings(arm.pat, shadowed)
+      collect_alias_paths(tc, arm.body, shadowed, out)
+      shadowed.truncate(mark)
+    } }
+    ETuple(xs, _) | EArrayLit(xs, _) | EDotVariant(_, xs, _) =>
+      { for x in xs { collect_alias_paths(tc, x, shadowed, out) } }
+    EStructLit(_, spread, fields, _) => {
+      match spread { Some(x) => collect_alias_paths(tc, x, shadowed, out); None => () }
+      for f in fields { collect_alias_paths(tc, f.value, shadowed, out) }
+    }
+    ECall(callee, xs, _) => {
+      let ctor = alias_constructor(tc, callee)
+      if ctor { for x in xs { collect_alias_paths(tc, x, shadowed, out) } }
+    }
+    _ => ()
+  }
+}
+
+///|
+fn alias_constructor(tc : TypeChecker, callee : Expr) -> Bool {
+  match callee {
+        EIdent(n, _) => n == "Some" || n == "Ok" || n == "Err" || tc.variant_to_enum.contains(n)
+        EPath(q, m, _) => (match tc_lookup_enum_info_qualified(tc, q) {
+          Some(ei) => {
+            for v in ei.variants { if v.name == m { return true } }
+            false
+          }
+          None => false
+        }) ||
+          (match resolve_pkg_for_lookup(tc, q, true) {
+            Some(ipkg) => ipkg.tc.variant_to_enum.contains(m)
+            None => false
+          })
+        _ => false
+      }
+}
+
+///|
+fn alias_paths_for_arg(tc : TypeChecker, arg : Expr, verified : Bool) -> Array[Array[String]] {
+  let paths : Array[Array[String]] = []
+  if verified {
+    collect_alias_paths(tc, arg, [], paths)
+  } else {
+    let path = mut_place_path(arg)
+    if path.length() > 0 { paths.push(path) }
+  }
+  paths
+}
+
+///|
 /// `E_VERIFY_ALIASING`: within one call (receiver included), a `mut`
 /// argument's place must not equal, contain or be contained in any other
 /// argument's place, and must not be rooted at a local that another `mut`
@@ -1829,53 +1927,35 @@ fn check_mut_call_aliasing(
   tc : TypeChecker,
   args : Array[Expr],
   muts : Array[Bool],
+  paths : Array[Array[Array[String]]],
   fn_name : String,
 ) -> Unit {
-  let mut any_mut = false
-  let mut k = 0
-  while k < muts.length() {
-    if muts[k] {
-      any_mut = true
-    }
-    k = k + 1
-  }
-  if !any_mut {
-    return
-  }
-  let paths : Array[Array[String]] = []
-  let mut i = 0
-  while i < args.length() {
-    paths.push(mut_place_path(args[i]))
-    i = i + 1
-  }
   let mut j = 1
   while j < args.length() {
     let mut i2 = 0
     while i2 < j {
       let mi = i2 < muts.length() && muts[i2]
       let mj = j < muts.length() && muts[j]
-      if (mi || mj) &&
-        paths[i2].length() > 0 &&
-        paths[j].length() > 0 &&
-        mut_paths_overlap(paths[i2], paths[j]) {
-        let a = mut_path_to_string(paths[i2])
-        let b = mut_path_to_string(paths[j])
-        tc_err(
-          tc,
-          expr_span(args[j]),
-          "E_VERIFY_ALIASING",
-          "arguments `" + a + "` and `" + b + "` of call to `" + fn_name + "` overlap: a `mut` argument must not alias another argument of the same call",
-          "disjoint argument places",
-          a + " / " + b,
-          "pass disjoint places (distinct fields are fine), or copy one side into a local first",
-        )
-        break
+      if mi || mj {
+        for pa in paths[i2] {
+          for pb in paths[j] {
+            if mut_paths_overlap(pa, pb) {
+              let a = mut_path_to_string(pa)
+              let b = mut_path_to_string(pb)
+              tc_err(tc, expr_span(args[j]), "E_VERIFY_ALIASING",
+                "arguments `" + a + "` and `" + b + "` of call to `" + fn_name + "` overlap: a `mut` argument must not alias another argument of the same call",
+                "disjoint argument places", a + " / " + b,
+                "pass disjoint places (distinct fields are fine), or take an independent copy")
+              break
+            }
+          }
+        }
       }
       i2 = i2 + 1
     }
     j = j + 1
   }
-  i = 0
+  let mut i = 0
   while i < args.length() {
     if i < muts.length() && muts[i] {
       let idents : Array[String] = []
@@ -1884,14 +1964,14 @@ fn check_mut_call_aliasing(
         let mut j2 = 0
         while j2 < args.length() {
           if j2 != i && j2 < muts.length() && muts[j2] && paths[j2].length() > 0 {
-            if str_arr_contains(idents, paths[j2][0]) {
+            if str_arr_contains(idents, paths[j2][0][0]) {
               tc_err(
                 tc,
                 expr_span(args[j2]),
                 "E_VERIFY_ALIASING",
-                "`mut` argument `" + mut_path_to_string(paths[j2]) + "` of call to `" + fn_name + "` overlaps the index of `mut` argument `" + mut_path_to_string(paths[i]) + "`",
+                "`mut` argument `" + mut_path_to_string(paths[j2][0]) + "` of call to `" + fn_name + "` overlaps the index of `mut` argument `" + mut_path_to_string(mut_place_path(args[i])) + "`",
                 "disjoint argument places",
-                mut_path_to_string(paths[j2]),
+                mut_path_to_string(paths[j2][0]),
                 "copy the index into a separate local first",
               )
             }
@@ -1901,6 +1981,304 @@ fn check_mut_call_aliasing(
       }
     }
     i = i + 1
+  }
+}
+
+///|
+/// Resolve the root of a default's place against earlier parameter slots.
+fn mut_default_arg_paths(
+  tc : TypeChecker, expr : Expr, params : Array[Param], paths : Array[Array[Array[String]]],
+) -> Array[Array[String]] {
+  let out : Array[Array[String]] = []
+  for path in alias_paths_for_arg(tc, expr, true) {
+    let mut j = 0
+    while j < paths.length() && j < params.length() {
+      if params[j].name == path[0] {
+        for root in paths[j] {
+          let full : Array[String] = []
+          for part in root { full.push(part) }
+          let mut k = 1
+          while k < path.length() { full.push(path[k]); k = k + 1 }
+          out.push(full)
+        }
+        break
+      }
+      j = j + 1
+    }
+  }
+  out
+}
+
+///|
+fn fn_has_verify_mut(fd : FnDecl) -> Bool {
+  (fd.is_verify || fd.is_verify_opaque) && params_have_mut(fd.params)
+}
+
+///|
+enum AliasArgEvidence {
+  Fresh
+  Borrow(Array[String])
+}
+
+///|
+fn alias_facts(env : Env, fd : FnDecl) -> Option[Map[Int, AliasArgEvidence]] {
+  if env.track_verify_alias && fn_has_verify_mut(fd) { Some(Map([])) } else { None }
+}
+
+///|
+fn alias_fact(env : Env, facts : Option[Map[Int, AliasArgEvidence]], slot : Int) -> Bool {
+  match facts {
+    Some(fs) => match fs.get(slot) {
+      Some(Fresh) => true
+      Some(Borrow(roots)) => alias_roots_unique(env, roots)
+      None => false
+    }
+    None => false
+  }
+}
+
+///|
+fn alias_roots_unique(env : Env, roots : Array[String]) -> Bool {
+  for root in roots { if !alias_path_unique(env, [root]) { return false } }
+  true
+}
+
+///|
+fn alias_path_unique(env : Env, path : Array[String]) -> Bool {
+  path.length() > 0 && (match env_lookup(env, path[0]) {
+    Some(b) => b.is_unique && b.repeat_depth >= env.uniq_repeat_depth
+    None => false
+  })
+}
+
+///|
+fn alias_borrow_root(e : Expr) -> String {
+  match e {
+    EIdent(n, _) => n
+    EField(x, _, _) => alias_borrow_root(x)
+    EMutArg(x, _) => alias_mut_borrow_root(x)
+    _ => ""
+  }
+}
+
+///|
+fn alias_mut_borrow_root(e : Expr) -> String {
+  match e {
+    EIndex(x, idx, _) if mut_index_is_simple(idx) => alias_mut_borrow_root(x)
+    EField(x, _, _) => alias_mut_borrow_root(x)
+    EIdent(n, _) => n
+    _ => ""
+  }
+}
+
+///|
+/// Borrow roots of a value assembled without running user code. A failed
+/// walk keeps all invalidations made while checking the expression.
+fn alias_wrapper_roots(tc : TypeChecker, env : Env, e : Expr, roots : Array[String]) -> Bool {
+  let root = alias_borrow_root(e)
+  if root != "" {
+    if !str_arr_contains(roots, root) { roots.push(root) }
+    return true
+  }
+  if expr_is_simple_default_lit(e) { return true }
+  let children : Array[Expr] = match e {
+    EAs(x, _, _) | ENamedArg(_, _, x, _) => [x]
+    ETuple(xs, _) | EArrayLit(xs, _) | EDotVariant(_, xs, _) => xs
+    ECall(callee, xs, _) if alias_constructor(tc, callee) => {
+      match callee {
+        EIdent(n, _) if env_lookup(env, n) is Some(_) || tc.fns.contains(n) ||
+          tc.extern_fns.contains(n) => return false
+        _ => ()
+      }
+      xs
+    }
+    EStructLit(_, spread, fields, _) => {
+      let xs : Array[Expr] = []
+      match spread { Some(x) => xs.push(x); None => () }
+      for f in fields { xs.push(f.value) }
+      xs
+    }
+    EBlock(stmts, _) if stmts.length() == 1 => match stmts[0] {
+      SExpr(x, _) => [x]
+      _ => return false
+    }
+    EIf(cond, yes, Some(no), sp) => {
+      if !(cond is EIdent(_, _) || cond is EBool(_, _)) { return false }
+      let xs : Array[String] = []
+      if !alias_wrapper_roots(tc, env, EBlock(yes, sp), xs) ||
+        !alias_wrapper_roots(tc, env, no, xs) {
+        return false
+      }
+      for x in xs { if uniq_expr_mentions_ident(cond, x) { return false } }
+      for x in xs { if !str_arr_contains(roots, x) { roots.push(x) } }
+      return true
+    }
+    _ => return false
+  }
+  for child in children { if !alias_wrapper_roots(tc, env, child, roots) { return false } }
+  true
+}
+
+///|
+fn alias_invalidate_args(env : Env, args : Array[Expr], facts : Option[Map[Int, AliasArgEvidence]]) -> Unit {
+  for arg in args { uniq_invalidate_place(env, arg) }
+  match facts {
+    Some(fs) => { for slot in fs.keys() {
+      match fs.get(slot) {
+        Some(Borrow(roots)) => { for root in roots { env_set_unique(env, root, false) } }
+        _ => ()
+      }
+    } }
+    None => ()
+  }
+}
+
+///|
+fn alias_record_receiver(env : Env, facts : Option[Map[Int, AliasArgEvidence]], recv : Expr, pre : Bool) -> Unit {
+  match facts {
+    Some(fs) if pre => {
+      let root = alias_borrow_root(recv)
+      if root == "" {
+        fs.set(0, Fresh)
+      } else {
+        fs.set(0, Borrow([root]))
+        uniq_restore_ident(env, root, true)
+      }
+    }
+    _ => ()
+  }
+}
+
+///|
+fn check_alias_call_arg(
+  tc : TypeChecker, env : Env, param : Option[Param], e : Expr,
+  expected : Option[Ty], name : String, facts : Option[Map[Int, AliasArgEvidence]], slot : Int,
+) -> Ty {
+  match facts {
+    None => check_call_arg(tc, env, param, e, expected, name)
+    Some(fs) => {
+      let roots : Array[String] = []
+      let pre = alias_wrapper_roots(tc, env, e, roots) &&
+        roots.length() > 0 && alias_roots_unique(env, roots)
+      let ty = check_call_arg(tc, env, param, e, expected, name)
+      if pre {
+        for root in roots { uniq_restore_ident(env, root, true) }
+        fs.set(slot, Borrow(roots))
+      } else if env.last_expr_fresh {
+        fs.set(slot, Fresh)
+      } else {
+        fs.remove(slot)
+      }
+      ty
+    }
+  }
+}
+
+///|
+fn check_verify_shared_args(
+  tc : TypeChecker, env : Env, args : Array[Expr], muts : Array[Bool],
+  paths : Array[Array[Array[String]]], noncopy : Array[Bool],
+  proven : Array[Bool], name : String,
+) -> Unit {
+  let mut j = 1
+  while j < args.length() {
+    let mut i = 0
+    while i < j {
+      if noncopy[i] && noncopy[j] && (muts[i] || muts[j]) {
+        let mut same_root = false
+        for a in paths[i] {
+          for b in paths[j] {
+            if a[0] == b[0] { same_root = true }
+          }
+        }
+        let a_safe = proven[i]
+        let b_safe = proven[j]
+        if !(if same_root { a_safe && b_safe } else { a_safe || b_safe }) {
+          tc_err(tc, expr_span(args[j]), "E_VERIFY_ALIASING",
+            "cannot prove that arguments " + (i + 1).to_string() + " and " + (j + 1).to_string() + " of `" + name + "` are disjoint",
+            "disjoint mutable and borrowed values", "arguments may share mutable state",
+            "use a fresh value or take an independent copy before the call")
+          return
+        }
+      }
+      i = i + 1
+    }
+    j = j + 1
+  }
+}
+
+///|
+/// Align source arguments with resolved slots, including the implicit receiver
+/// and any default places rooted in earlier parameter slots.
+fn check_resolved_mut_call(
+  tc : TypeChecker,
+  env : Env,
+  info : FnInfo,
+  args : Array[Expr],
+  resolved : Array[Expr],
+  subst : Map[String, Ty],
+  sp : Span,
+  raw_indices~ : Array[Int] = [],
+  recv~ : Option[Expr] = None,
+  alias_params~ : Option[Array[Param]] = None,
+  concrete_ptys~ : Option[Array[Ty]] = None,
+  facts~ : Option[Map[Int, AliasArgEvidence]] = None,
+) -> Unit {
+  let params = match alias_params { Some(ps) => ps; None => info.decl.params }
+  if !params_have_mut(params) { return }
+  let verified = info.decl.is_verify || info.decl.is_verify_opaque
+  let ptys = match concrete_ptys { Some(ts) => ts; None => info.param_tys }
+  let noncopy : Array[Bool] = []
+  let proven : Array[Bool] = []
+  let places : Array[Expr] = []
+  let muts : Array[Bool] = []
+  let paths : Array[Array[Array[String]]] = []
+  let offset = match recv {
+    Some(obj) => {
+      places.push(obj)
+      let is_mut = param_is_mut_at(params, 0)
+      let nc = verified && !env.in_verify && (ptys.length() == 0 || !is_verify_copy_ty(tc, subst_ty(ptys[0], subst)))
+      muts.push(is_mut)
+      noncopy.push(nc)
+      proven.push(alias_fact(env, facts, 0))
+      paths.push(if !is_mut && !nc && !env.in_verify && verified { [] } else { alias_paths_for_arg(tc, obj, verified) })
+      1
+    }
+    None => 0
+  }
+  let mut i = 0
+  while i < resolved.length() {
+    let raw = if raw_indices.length() == 0 { i } else if i < raw_indices.length() { raw_indices[i] } else { -1 }
+    let slot = i + offset
+    let is_mut = param_is_mut_at(params, slot)
+    let nc = verified && !env.in_verify && (slot >= ptys.length() || !is_verify_copy_ty(tc, subst_ty(ptys[slot], subst)))
+    let is_copy = !is_mut && !env.in_verify && verified && !nc
+    let arg = if raw < 0 || raw >= args.length() { EUnit(sp) } else {
+      match args[raw] { ENamedArg(_, _, inner, _) => inner; e => e }
+    }
+    let path = if is_copy { [] } else if raw < 0 && verified {
+      mut_default_arg_paths(tc, resolved[i], params, paths)
+    } else {
+      alias_paths_for_arg(tc, arg, verified && !is_mut)
+    }
+    places.push(arg)
+    muts.push(is_mut)
+    paths.push(path)
+    noncopy.push(nc)
+    proven.push(if raw < 0 {
+      alias_fact(env, facts, slot) || (path.length() == 1 && alias_path_unique(env, path[0]))
+    } else {
+      alias_fact(env, facts, slot)
+    })
+    i = i + 1
+  }
+  let mark = tc.diagnostics.length()
+  check_mut_call_aliasing(tc, places, muts, paths, info.decl.name)
+  if verified && !env.in_verify && tc.diagnostics.length() == mark {
+    check_verify_shared_args(tc, env, places, muts, paths, noncopy, proven, info.decl.name)
+  }
+  if info.decl.is_verify_opaque && env.track_verify_alias {
+    alias_invalidate_args(env, places, facts)
   }
 }
 
@@ -3838,7 +4216,8 @@ fn make_default_arg_env(
     mut_params: Map([]),
     moved_shadow_stack: [Map([])],
     moved_shadow_pool: [],
-    track_unique: up_to < params.length() && (match params[up_to].default_expr {
+    track_verify_alias: env.track_verify_alias,
+    track_unique: env.track_verify_alias || up_to < params.length() && (match params[up_to].default_expr {
       Some(e) => expr_has_move(e)
       None => false
     }),
@@ -6756,6 +7135,7 @@ fn check_fn_call(
   sp : Span,
   target : String,
 ) -> Ty {
+  let facts = alias_facts(env, finfo.decl)
   let use_named = fn_need_named_resolution(finfo.last_named_or_default_idx >= 0, args)
   if !use_named &&
     finfo.decl.type_params.length() == 0 &&
@@ -6783,13 +7163,14 @@ fn check_fn_call(
       let has_p = i < finfo.param_tys.length()
       let exp_p : Option[Ty] = if has_p { Some(finfo.param_tys[i]) } else { None }
       let arg_exp = into_adjust_arg_expected(tc, env, args[i], exp_p, p_is_into)
-      let aty = check_call_arg(
+      let aty = check_alias_call_arg(
         tc,
         env,
         param_at(finfo.decl.params, i),
         args[i],
         arg_exp,
         finfo.decl.name,
+        facts, i,
       )
       if has_p {
         let pty = finfo.param_tys[i]
@@ -6825,15 +7206,7 @@ fn check_fn_call(
       }
       i = i + 1
     }
-    if params_have_mut(finfo.decl.params) {
-      let muts : Array[Bool] = []
-      let mut mi = 0
-      while mi < args.length() {
-        muts.push(param_is_mut_at(finfo.decl.params, mi))
-        mi = mi + 1
-      }
-      check_mut_call_aliasing(tc, args, muts, finfo.decl.name)
-    }
+    check_resolved_mut_call(tc, env, finfo, args, args, tc.empty_ty_map, sp, facts=facts)
     tc_check_verify_callee(tc, env, finfo.decl, target, sp)
     if env.in_verify || tc.record_analyze || env.record_pir_tys {
       tc_set_call_target(tc, sp, target)
@@ -7103,13 +7476,14 @@ fn check_fn_call(
       if track_cl_retry {
         tc.closure_retry_depth = tc.closure_retry_depth + 1
       }
-      let mut aty = check_call_arg(
+      let mut aty = check_alias_call_arg(
         tc,
         arg_env,
         param_at(finfo.decl.params, i),
         resolved_args[i],
         arg_exp,
         finfo.decl.name,
+        facts, i,
       )
       tc_exit_default_arg_scope(tc, saved_def_scope)
       if !is_def {
@@ -7325,15 +7699,7 @@ fn check_fn_call(
   }
   // Validate trait bounds on generic type parameters
   tc_check_type_bounds(tc, env, finfo.decl, subst, sp, finfo.is_imported)
-  if params_have_mut(finfo.decl.params) {
-    let muts : Array[Bool] = []
-    let mut mi = 0
-    while mi < resolved_args.length() {
-      muts.push(param_is_mut_at(finfo.decl.params, mi))
-      mi = mi + 1
-    }
-    check_mut_call_aliasing(tc, resolved_args, muts, finfo.decl.name)
-  }
+  check_resolved_mut_call(tc, env, finfo, args, resolved_args, subst, sp, raw_indices=raw_indices, facts=facts)
   tc_check_verify_callee(tc, env, finfo.decl, target, sp)
   tc_record_call(tc, env, sp, target, finfo.decl.type_params, subst)
   tc_record_arg_order(tc, env, sp, use_named, raw_indices, resolved_args.length())
@@ -9018,6 +9384,7 @@ fn uniq_restore_ident(env : Env, name : String, old_u : Bool) -> Unit {
 fn uniq_invalidate_place(env : Env, e : Expr) -> Unit {
   match e {
     EIdent(n, _) => env_set_unique(env, n, false)
+    EMutArg(x, _) | ENamedArg(_, _, x, _) => uniq_invalidate_place(env, x)
     EField(inner, _, _) | EIndex(inner, _, _) => uniq_invalidate_place(env, inner)
     _ => ()
   }
@@ -9292,6 +9659,13 @@ fn uniq_call_preserves_arg(
   arg_ty : Ty,
   ret_ty : Ty,
 ) -> Bool {
+  if env.track_verify_alias {
+    match callee {
+      EIdent(n, _) if env_lookup(env, n) is Some(_) || tc.fns.contains(n) || tc.extern_fns.contains(n) ||
+        tc.consts.contains(n) => return false
+      _ => ()
+    }
+  }
   match callee {
     EIdent(cname, _) =>
       if cname == "fs_write_bytes" ||
@@ -9395,6 +9769,14 @@ fn uniq_call_returns_fresh(
 ) -> Bool {
   if ty_is_pure_immut_send(tc, ret_ty, []) {
     return true
+  }
+  if env.track_verify_alias {
+    // Only builtins with no managed inputs establish freshness here.
+    return match callee {
+      EPath(q, m, _) if !tc_is_imported_pkg_alias(tc, q) && (m == "new" || m == "with_capacity") =>
+        q == "Array" || q == "Map" || q == "Bytes" || q == "StringBuilder"
+      _ => false
+    }
   }
   let is_direct_fn = match callee {
     EIdent(name, _) =>
@@ -9611,24 +9993,29 @@ fn check_expr_slow(
         u_saved_u = su
       }
       EIndex(obj, idx, _) => {
-        let (sn, su) = uniq_save_ident(env, obj)
+        let (sn, su) = if env.track_verify_alias {
+          let root = alias_mut_borrow_root(obj)
+          (root, root != "" && alias_path_unique(env, [root]))
+        } else {
+          uniq_save_ident(env, obj)
+        }
         if sn.length() > 0 && !uniq_expr_mentions_ident(idx, sn) {
           u_saved_name = sn
           u_saved_u = su
         }
       }
-      EMethodCall(obj, _, args, _) =>
-        match obj {
-          EIdent(rn, _) if !uniq_exprs_mention_ident(args, rn) =>
-            match env_lookup(env, rn) {
-              Some(rb) => {
-                u_saved_name = rn
-                u_saved_u = rb.is_unique
-              }
-              None => ()
-            }
-          _ => ()
+      EMethodCall(obj, _, args, _) => {
+        let (rn, pre) = if env.track_verify_alias {
+          let root = alias_borrow_root(obj)
+          (root, root != "" && alias_path_unique(env, [root]))
+        } else {
+          uniq_save_ident(env, obj)
         }
+        if rn != "" && !uniq_exprs_mention_ident(args, rn) {
+          u_saved_name = rn
+          u_saved_u = pre
+        }
+      }
       ECall(callee, args, _) => {
         let mut ai = 0
         while ai < args.length() {
@@ -9727,18 +10114,10 @@ fn check_expr_slow(
       }
       EIndex(obj, _, _) => {
         let send_e = ty_is_pure_immut_send(tc, ty, [])
-        let idx_safe = if send_e && u_saved_name.length() > 0 {
-          match env_lookup(env, u_saved_name) {
-            Some(ob) =>
-              match ob.ty {
-                TMap(kt, _) => uniq_ty_builtin_eq(kt)
-                _ => true
-              }
-            None => false
-          }
-        } else {
-          false
-        }
+        let idx_safe = send_e && u_saved_name != "" && (match env.uniq_last_recv_ty {
+          TMap(kt, _) => uniq_ty_builtin_eq(kt)
+          _ => true
+        })
         if idx_safe {
           uniq_restore_ident(env, u_saved_name, u_saved_u)
         } else {
@@ -9754,7 +10133,7 @@ fn check_expr_slow(
           match env_lookup(env, u_saved_name) {
             Some(rb) =>
               if uniq_method_preserves_recv(
-                tc, env, rb.ty, mname, args, ty, u_last_child_fresh, u_last_child_pure_sc,
+                tc, env, env.uniq_last_recv_ty, mname, args, ty, u_last_child_fresh, u_last_child_pure_sc,
               ) {
                 rb.is_unique = true
               }
@@ -9783,7 +10162,7 @@ fn check_expr_slow(
             _ => false
           }
         } else {
-          u_children_fresh
+          !env.track_verify_alias && u_children_fresh
         }
       }
       ECall(callee, args, _) => {
