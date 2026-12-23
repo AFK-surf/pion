@@ -13080,3 +13080,364 @@ test "flat val struct same-pointer RC skip: runtime soundness" {
   mv_arr[0] = FvspCell::{ text: mv_tmp, width: 2, style: st1 }
   assert_true(mv_arr[0].text == "mv_same" && mv_arr[0].width == 2, "owned move sameptr")
 }
+
+///|
+struct WseBox { label : String; n : Int }
+
+///|
+enum WseEv {
+  WseIdle
+  WseFlag(Bool)
+  WseNum(Int)
+  WseBig(Double)
+  WseText(String)
+  WseBoxed(WseBox)
+}
+
+///|
+enum WseFlagOnly {
+  WseOff
+  WseOn(Bool)
+  WseTri(Bool)
+}
+
+///|
+enum WsePure {
+  Wp0
+  Wp1(Int)
+  Wp2(Bool)
+}
+
+///|
+fn wse_wrap_res(x : WseEv) -> Result[WseEv, String] { Ok(x) }
+
+///|
+fn wse_wrap_opt(x : WseEv) -> Option[WseEv] { Some(x) }
+
+///|
+fn wse_wrap_pure_res(x : WsePure) -> Result[WsePure, Int] { Ok(x) }
+
+///|
+fn wse_wrap_pure_opt(x : WsePure) -> Option[WsePure] { Some(x) }
+
+///|
+fn wse_dyn(a : String, b : String) -> String { a + b }
+
+///|
+fn wse_res(k : Int, tag : String) -> Result[WseEv, String] {
+  match k {
+    0 => Ok(WseEv::WseIdle)
+    1 => Ok(WseEv::WseFlag(true))
+    2 => Ok(WseEv::WseFlag(false))
+    3 => Ok(WseEv::WseNum(42))
+    4 => Ok(WseEv::WseBig(3.5))
+    5 => Ok(WseEv::WseText(wse_dyn(tag, "_txt")))
+    6 => Ok(WseEv::WseBoxed(WseBox::{ label: wse_dyn(tag, "_box"), n: 9 }))
+    _ => Err(wse_dyn(tag, "_err"))
+  }
+}
+
+///|
+fn wse_opt(k : Int, tag : String) -> Option[WseEv] {
+  match k {
+    0 => None
+    1 => Some(WseEv::WseIdle)
+    2 => Some(WseEv::WseFlag(true))
+    3 => Some(WseEv::WseFlag(false))
+    4 => Some(WseEv::WseNum(77))
+    5 => Some(WseEv::WseText(wse_dyn(tag, "_opt")))
+    _ => Some(WseEv::WseBoxed(WseBox::{ label: wse_dyn(tag, "_obox"), n: k }))
+  }
+}
+
+///|
+fn wse_flag_res(k : Int) -> Result[WseFlagOnly, Int] {
+  match k {
+    0 => Ok(WseFlagOnly::WseOff)
+    1 => Ok(WseFlagOnly::WseOn(true))
+    2 => Ok(WseFlagOnly::WseOn(false))
+    3 => Ok(WseFlagOnly::WseTri(true))
+    _ => Err(k)
+  }
+}
+
+///|
+fn wse_fwd_res(k : Int, tag : String) -> Result[WseEv, String] {
+  if k == 99 {
+    let ev = WseEv::WseIdle
+    return Ok(ev)
+  }
+  if k == 98 {
+    let ev = WseEv::WseFlag(true)
+    return Ok(ev)
+  }
+  let ev = wse_res(k, tag)?
+  Ok(ev)
+}
+
+///|
+fn wse_fwd_opt(k : Int, tag : String) -> Option[WseEv] {
+  if k == 99 {
+    let ev = WseEv::WseIdle
+    return Some(ev)
+  }
+  match wse_opt(k, tag) {
+    Some(ev) => Some(ev)
+    None => None
+  }
+}
+
+///|
+fn wse_esc_res_ev(k : Int, tag : String) -> WseEv {
+  match wse_res(k, tag) {
+    Ok(ev) => ev
+    Err(_) => WseEv::WseIdle
+  }
+}
+
+///|
+fn wse_use_try(k : Int, tag : String) -> Result[Int, String] {
+  match wse_res(k, tag)? {
+    WseEv::WseIdle => Ok(1)
+    WseEv::WseFlag(b) => Ok(if b { 2 } else { 3 })
+    WseEv::WseNum(n) => Ok(n)
+    WseEv::WseBig(d) => Ok(d.to_int())
+    WseEv::WseText(s) => Ok(s.length())
+    WseEv::WseBoxed(bx) => Ok(bx.label.length() + bx.n)
+  }
+}
+
+///|
+test "pir_wide_enum1 lifetimes physical_equal and fnval" {
+  // Non-escaping match, ?, forwarding existing enum vars (including unit/bool).
+  assert_eq(match wse_use_try(0, "a") { Ok(n) => n; Err(_) => -1 }, 1)
+  assert_eq(match wse_use_try(1, "a") { Ok(n) => n; Err(_) => -1 }, 2)
+  assert_eq(match wse_use_try(2, "a") { Ok(n) => n; Err(_) => -1 }, 3)
+  assert_eq(match wse_use_try(3, "a") { Ok(n) => n; Err(_) => -1 }, 42)
+  assert_eq(match wse_use_try(4, "a") { Ok(n) => n; Err(_) => -1 }, 3)
+  assert_eq(match wse_use_try(5, "hello") { Ok(n) => n; Err(_) => -1 }, 9)
+  assert_eq(match wse_use_try(6, "hi") { Ok(n) => n; Err(_) => -1 }, 15)
+  assert_true(match wse_use_try(7, "bad") { Err(e) => e == "bad_err"; Ok(_) => false }, "err forward")
+  // physical_equal preserved for escaped unit and TBool static singletons.
+  let u1 = wse_esc_res_ev(0, "x")
+  let u2 = match wse_opt(1, "x") { Some(ev) => ev; None => WseEv::WseNum(0) }
+  assert_true(physical_equal(u1, u2), "unit singleton physical_equal")
+  let bt1 = match wse_fwd_res(1, "x") { Ok(ev) => ev; Err(_) => WseEv::WseIdle }
+  let bt2 = match wse_fwd_opt(2, "x") { Some(ev) => ev; None => WseEv::WseIdle }
+  let bf1 = match wse_fwd_res(2, "x") { Ok(ev) => ev; Err(_) => WseEv::WseIdle }
+  let bf2 = match wse_opt(3, "x") { Some(ev) => ev; None => WseEv::WseIdle }
+  assert_true(physical_equal(bt1, bt2), "bool true singleton physical_equal")
+  assert_true(physical_equal(bf1, bf2), "bool false singleton physical_equal")
+  assert_true(!physical_equal(bt1, bf1), "bool true != false")
+  let f_off = match wse_flag_res(0) { Ok(v) => v; Err(_) => WseFlagOnly::WseOn(false) }
+  let f_on1 = match wse_flag_res(1) { Ok(v) => v; Err(_) => WseFlagOnly::WseOff }
+  let f_on2 = match wse_flag_res(1) { Ok(v) => v; Err(_) => WseFlagOnly::WseOff }
+  let f_tri = match wse_flag_res(3) { Ok(v) => v; Err(_) => WseFlagOnly::WseOff }
+  assert_true(physical_equal(f_off, WseFlagOnly::WseOff), "flag-only Off")
+  assert_true(physical_equal(f_on1, f_on2), "flag-only On(true)")
+  assert_true(physical_equal(f_tri, WseFlagOnly::WseTri(true)), "flag-only Tri(true)")
+  assert_true(physical_equal(match wse_fwd_res(99, "z") { Ok(ev) => ev; Err(_) => WseEv::WseNum(0) }, WseEv::WseIdle), "fwd local unit")
+  assert_true(physical_equal(match wse_fwd_res(98, "z") { Ok(ev) => ev; Err(_) => WseEv::WseIdle }, WseEv::WseFlag(true)), "fwd local bool")
+  assert_true(physical_equal(match wse_fwd_opt(99, "z") { Some(ev) => ev; None => WseEv::WseNum(0) }, WseEv::WseIdle), "fwd opt local unit")
+  // P1 #1: forwarding existing heap enums preserves object identity (`w0 == 2`).
+  let h_num = WseEv::WseNum(7)
+  let h_txt = WseEv::WseText(wse_dyn("id", "_keep"))
+  let h_box = WseEv::WseBoxed(WseBox::{ label: wse_dyn("bx", "_keep"), n: 5 })
+  assert_true(physical_equal(h_num, match wse_wrap_res(h_num) { Ok(y) => y; Err(_) => WseEv::WseIdle }), "wrap_res preserves Num identity")
+  assert_true(physical_equal(h_num, match wse_wrap_opt(h_num) { Some(y) => y; None => WseEv::WseIdle }), "wrap_opt preserves Num identity")
+  assert_true(physical_equal(h_txt, match wse_wrap_res(h_txt) { Ok(y) => y; Err(_) => WseEv::WseIdle }), "wrap_res preserves Text identity")
+  assert_true(physical_equal(h_txt, match wse_wrap_opt(h_txt) { Some(y) => y; None => WseEv::WseIdle }), "wrap_opt preserves Text identity")
+  assert_true(physical_equal(h_box, match wse_wrap_res(h_box) { Ok(y) => y; Err(_) => WseEv::WseIdle }), "wrap_res preserves Boxed identity")
+  assert_true(physical_equal(u1, match wse_wrap_opt(u1) { Some(y) => y; None => WseEv::WseNum(0) }), "wrap_opt preserves unit identity")
+  assert_true(physical_equal(bt1, match wse_wrap_res(bt1) { Ok(y) => y; Err(_) => WseEv::WseIdle }), "wrap_res preserves bool identity")
+  // Match w0 == 2 directly without escaping + discard w0 == 2 on rcm == 0 enum.
+  assert_eq(match wse_wrap_res(h_num) { Ok(WseEv::WseNum(v)) => v; _ => -1 }, 7)
+  assert_eq(match wse_wrap_opt(h_txt) { Some(WseEv::WseText(s)) => s.length(); _ => -1 }, 7)
+  let p_heap = WsePure::Wp1(19)
+  assert_true(physical_equal(p_heap, match wse_wrap_pure_res(p_heap) { Ok(y) => y; Err(_) => WsePure::Wp0 }), "pure wrap_res identity")
+  assert_true(physical_equal(p_heap, match wse_wrap_pure_opt(p_heap) { Some(y) => y; None => WsePure::Wp0 }), "pure wrap_opt identity")
+  for _ in 0..<40 {
+    let _ = wse_wrap_pure_res(WsePure::Wp1(33))
+    let _ = wse_wrap_pure_opt(WsePure::Wp1(44))
+  }
+  // Discard, early return, loop reuse, RC payload, OR-pattern, mut reassign.
+  let mut acc = 0
+  let mut held = wse_res(0, "init")
+  for i in 0..<120 {
+    let _ = wse_res(i % 8, "disc")
+    let _ = wse_opt(i % 7, "odisc")
+    let r = wse_fwd_res(i % 8, "loop")
+    if i % 3 == 0 { held = r }
+    match wse_res(i % 8, "or") {
+      Ok(WseEv::WseIdle) | Ok(WseEv::WseNum(_)) => acc = acc + 1
+      Ok(WseEv::WseText(s)) => acc = acc + s.length()
+      Ok(WseEv::WseBoxed(b)) => acc = acc + b.label.length()
+      Err(e) => acc = acc + e.length()
+      _ => ()
+    }
+    match wse_fwd_opt(i % 7, "op") {
+      Some(WseEv::WseText(s)) => acc = acc + s.length()
+      Some(WseEv::WseBoxed(b)) => acc = acc + b.n
+      _ => ()
+    }
+  }
+  assert_true(acc > 0 && held.is_ok(), "loop rc balanced")
+  // Cross-branch narrow, ==, is_ok/is_some.
+  let nr = wse_res(5, "eq")
+  assert_true(nr.is_ok() && wse_opt(5, "eq").is_some() && !wse_opt(0, "eq").is_some(), "is_ok/is_some")
+  let cond_ev = if acc > 0 { wse_res(5, "br") } else { wse_res(7, "br") }
+  assert_true(match cond_ev { Ok(WseEv::WseText(s)) => s == "br_txt"; _ => false }, "cross-if escape")
+  // First-class function value wrappers.
+  let fr : (Int, String) -> Result[WseEv, String] = wse_res
+  let fo : (Int, String) -> Option[WseEv] = wse_opt
+  assert_true(match fr(5, "fn") { Ok(WseEv::WseText(s)) => s == "fn_txt"; _ => false }, "fnval result text")
+  assert_true(match fr(0, "fn") { Ok(ev) => physical_equal(ev, WseEv::WseIdle); _ => false }, "fnval result unit")
+  assert_true(match fr(7, "fn") { Err(e) => e == "fn_err"; _ => false }, "fnval result err")
+  assert_true(match fo(5, "fn") { Some(WseEv::WseText(s)) => s == "fn_opt"; _ => false }, "fnval opt text")
+  assert_true(fo(0, "fn") is None, "fnval opt none")
+}
+
+///|
+test "pir_wide_enum1 SSA exclusions and wasm32" {
+  let src =
+    #|enum Ev { Idle; Flag(Bool); Num(Int); Text(String) }
+    #|enum ViewEv { A; B(StrView); C(Int) }
+    #|enum UnitEv { X; Y }
+    #|enum NicheEv { N; P(String) }
+    #|enum TwoEv { T(Int, Int); U }
+    #|enum GenEv[T] { G(T); H }
+    #|pub fn mk_res(k : Int, s : String) -> Result[Ev, String] {
+    #|  match k {
+    #|    0 => Ok(Ev::Idle)
+    #|    1 => Ok(Ev::Flag(true))
+    #|    2 => Ok(Ev::Num(k))
+    #|    3 => Ok(Ev::Text(s))
+    #|    _ => Err(s)
+    #|  }
+    #|}
+    #|pub fn mk_opt(k : Int, s : String) -> Option[Ev] {
+    #|  match k {
+    #|    0 => None
+    #|    1 => Some(Ev::Idle)
+    #|    _ => Some(Ev::Text(s))
+    #|  }
+    #|}
+    #|pub fn wrap_ev(x : Ev) -> Result[Ev, String] { Ok(x) }
+    #|pub fn wrap_opt(x : Ev) -> Option[Ev] { Some(x) }
+    #|pub fn fwd_ev(k : Int, s : String) -> Result[Ev, String] {
+    #|  let ev = mk_res(k, s)?
+    #|  Ok(ev)
+    #|}
+    #|pub fn use_ev(k : Int, s : String) -> Int {
+    #|  match mk_res(k, s) {
+    #|    Ok(Ev::Idle) => 0
+    #|    Ok(Ev::Flag(b)) => if b { 1 } else { 2 }
+    #|    Ok(Ev::Num(n)) => n
+    #|    Ok(Ev::Text(t)) => t.length()
+    #|    Err(e) => e.length()
+    #|  }
+    #|}
+    #|pub fn esc_ev(k : Int, s : String, out : Array[Result[Ev, String]], opts : Array[Option[Ev]]) -> Unit {
+    #|  out.push(mk_res(k, s))
+    #|  opts.push(mk_opt(k, s))
+    #|}
+    #|pub fn fnval_ev(k : Int, s : String) -> Result[Ev, String] {
+    #|  let f = mk_res
+    #|  f(k, s)
+    #|}
+    #|pub fn excl_err_view(s : String) -> Result[Ev, StrView] { Ok(Ev::Text(s)) }
+  let cr = check_source_files_full("wide_enum1", ["wide_enum1.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let g_chk = qbe_new(cr.tc, true, false)
+  let ev_ty = TEnum("Ev", [])
+  assert_true(qbe_sret_wide_enum_info(g_chk, TResult(ev_ty, TString)) is Some(_), "Result[Ev, String] eligible")
+  assert_true(qbe_sret_wide_enum_info(g_chk, TOption(ev_ty)) is Some(_), "Option[Ev] eligible")
+  assert_true(qbe_sret_wide_enum_info(g_chk, TResult(ev_ty, TStrView)) is None, "StrView err excluded")
+  assert_true(qbe_sret_wide_enum_info(g_chk, TResult(TEnum("ViewEv", []), TInt)) is None, "ViewEv excluded")
+  assert_true(qbe_sret_wide_enum_info(g_chk, TResult(TEnum("UnitEv", []), TInt)) is None, "UnitEv excluded")
+  assert_true(qbe_sret_wide_enum_info(g_chk, TResult(TEnum("NicheEv", []), TInt)) is None, "NicheEv excluded")
+  assert_true(qbe_sret_wide_enum_info(g_chk, TResult(TEnum("TwoEv", []), TInt)) is None, "TwoEv excluded")
+  assert_true(qbe_sret_wide_enum_info(g_chk, TResult(TEnum("GenEv", [TInt]), TInt)) is None, "GenEv excluded")
+  assert_true(dm_is_runtime_mem("__pion_wide_box_enum_Ev") && prof_is_rt_glue_sym("__pion_wide_box_enum_Ev"), "Rule 23 demangle/profile")
+  let ssa = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "").ssa
+  for name in ["mk_res", "mk_opt", "use_ev", "wrap_ev", "wrap_opt", "fwd_ev"] {
+    let body = pir_test_extract_fn_ssa(ssa, "$pion_fn_" + name + "(")
+    assert_true(body.length() > 0 && !body.contains("$pion_alloc_uninit") && !pqt_has_box(body), name + body)
+    if name == "fwd_ev" {
+      assert_true(body.contains("%__sret") && body.contains("storel 2, %__sret") && body.contains("@sret_wnbx_") && body.contains("call $__pion_wide_box_enum_"), name + body)
+    } else {
+      assert_true(!body.contains("__pion_wide_box_enum_"), name + body)
+      if name == "use_ev" {
+        assert_true(body.contains("alloc8 24") && body.contains("call $pion_fn_mk_res(") && body.contains("cnel ") && body.contains(", 1"), body)
+      } else if name == "wrap_ev" || name == "wrap_opt" {
+        assert_true(body.contains("%__sret") && body.contains("storel 2, %__sret"), name + body)
+      } else {
+        assert_true(body.contains("%__sret"), body)
+      }
+    }
+  }
+  assert_true(ssa.contains("function l $__pion_wide_box_enum_"), ssa)
+  let excl = pir_test_extract_fn_ssa(ssa, "$pion_fn_excl_err_view(")
+  assert_true(excl.contains("$pion_box2_m0025(") && !excl.contains(", 16"), excl)
+  let pssa = emit_qbe_package_multi_entry_target_opts_syms(cr.pkg, cr.tc, false, false, [], false, "", "", true, 0, true, prof_sites=true).ssa
+  let pesc = pir_test_extract_fn_ssa(pssa, "$pion_fn_esc_ev(")
+  assert_true(!pssa.contains("function l $__pion_wide_box_enum_") && pesc.contains("$pion_alloc_uninit(w 16,"), pesc)
+  let pwasm = emit_qbe_package_multi_entry_target_opts_syms(cr.pkg, cr.tc, false, false, [], true, "wasm32", "", true, 0, true, prof_sites=true)
+  let pwbox = pir_test_extract_fn_ssa(pwasm.ssa, "function l $__pion_wide_box_enum_")
+  assert_true(pwbox.length() > 0 && !pwbox.contains("$pion_drop_enum_") && pwbox.contains("$__pion_rtw2_box2(w 37,") && pwbox.contains("$__pion_rtw2_box2(w 5,"), "wasm32 prof wide enum1 box metadata:\n" + pwbox)
+  match emit_wasm_from_ssa_units_prof_flags_checked([pwasm.ssa], false, WASM_PROF_ALLOC | WASM_PROF_RC, 0, fn(_ : String) -> Unit { () }) {
+    Ok(bs) => assert_true(bs.length() > 8, "wasm32 prof wide enum1")
+    Err(e) => assert_true(false, e)
+  }
+  let wasm = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "wasm32")
+  let wbox = pir_test_extract_fn_ssa(wasm.ssa, "function l $__pion_wide_box_enum_")
+  assert_true(wbox.length() > 0 && !wbox.contains("$pion_drop_enum_") && wbox.contains("$__pion_rtw2_box2(w 37,") && wbox.contains("$__pion_rtw2_box2(w 5,"), wbox)
+  match emit_wasm_from_ssa_units_prof_flags_checked([wasm.ssa], false, 0, 0, fn(_ : String) -> Unit { () }) {
+    Ok(bs) => assert_true(bs.length() > 8, "wasm32 wide enum1")
+    Err(e) => assert_true(false, e)
+  }
+}
+
+///|
+test "pir_wide_enum1 wrapper-only singletons and 33-bool enum" {
+  let wsrc =
+    #|enum WEv { Idle; Flag(Bool); Text(String) }
+    #|fn mk_wev(k : Int, s : String) -> Result[WEv, String] {
+    #|  match k {
+    #|    0 => Ok(WEv::Idle)
+    #|    1 => Ok(WEv::Flag(true))
+    #|    2 => Ok(WEv::Flag(false))
+    #|    _ => Ok(WEv::Text(s))
+    #|  }
+    #|}
+    #|pub fn get_mk() -> (Int, String) -> Result[WEv, String] { mk_wev }
+  let wcr = check_source_files_full("we_wrap_only", ["we_wrap_only.pion"], [wsrc])
+  assert_true(wcr.diagnostics.length() == 0, check_result_to_json(wcr.diagnostics))
+  let wssa = emit_qbe_package_with_tc_target(wcr.pkg, wcr.tc, true, "").ssa
+  assert_true(wssa.contains("data $pion_enum_u_") && wssa.contains("data $pion_enum_b_"), wssa)
+  let ww = emit_qbe_package_with_tc_target(wcr.pkg, wcr.tc, true, "wasm32")
+  assert_true(ww.ssa.contains("data $pion_enum_u_") && ww.ssa.contains("data $pion_enum_b_"), ww.ssa)
+  match emit_wasm_from_ssa_units_prof_flags_checked([ww.ssa], false, 0, 0, fn(_ : String) -> Unit { () }) {
+    Ok(bs) => assert_true(bs.length() > 8, "wrapper-only wasm32")
+    Err(e) => assert_true(false, e)
+  }
+  let bsb = StringBuilder()
+  bsb.write_string("enum B33 {\n  U\n")
+  let mut i = 0
+  while i < 33 {
+    bsb.write_string("  B" + i.to_string() + "(Bool)\n")
+    i = i + 1
+  }
+  bsb.write_string("}\npub fn mk_b33(k : Int, b : Bool) -> Result[B33, Int] {\n  if k == 0 { Ok(B33::B0(b)) } else if k == 32 { Ok(B33::B32(b)) } else { Ok(B33::U) }\n}\n")
+  bsb.write_string("pub fn esc_b33(k : Int, b : Bool, out : Array[Result[B33, Int]]) -> Unit { out.push(mk_b33(k, b)) }\n")
+  let bcr = check_source_files_full("we_b33", ["we_b33.pion"], [bsb.to_string()])
+  assert_true(bcr.diagnostics.length() == 0, check_result_to_json(bcr.diagnostics))
+  let bssa = emit_qbe_package_with_tc_target(bcr.pkg, bcr.tc, true, "").ssa
+  let bbox = pir_test_extract_fn_ssa(bssa, "function l $__pion_wide_box_enum_")
+  assert_true(bbox.length() > 0 && !bbox.contains("phi "), bbox)
+  let bpw = emit_qbe_package_multi_entry_target_opts_syms(bcr.pkg, bcr.tc, false, false, [], true, "wasm32", "", true, 0, true, prof_sites=true)
+  match emit_wasm_from_ssa_units_prof_flags_checked([bpw.ssa], false, WASM_PROF_ALLOC | WASM_PROF_RC, 0, fn(_ : String) -> Unit { () }) {
+    Ok(bs) => assert_true(bs.length() > 8, "b33 wasm32 prof")
+    Err(e) => assert_true(false, e)
+  }
+}
