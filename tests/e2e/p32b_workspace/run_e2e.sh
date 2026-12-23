@@ -491,7 +491,7 @@ assert d["diff"]["delta_init_consts_body_bytes"] == 0, d["diff"]
 assert d["diff"]["packages"] == [] and d["diff"]["top_symbol_changes"] == [], d["diff"]
 ' "$NS_DIFF"
 
-# Real modify-dep + git-rev-change (changing canon_id hash!) + rebuild --diff test
+# Real modify-dep + git-rev-change (keeping revless canon_id stable) + rebuild --diff test
 WS_V2="$TMP_DIR/ws_v2"
 cp -R "$WS" "$WS_V2"
 wf > "$EXT_REPO/crates/ext_math/src/lib.pion" <<'EOF'
@@ -516,8 +516,8 @@ new_d = json.loads(sys.argv[2])
 assert new_d["ok"] is True, new_d
 old_em = [p for p in old_d["packages"] if p.get("base_name") == "ext_math"][0]
 new_em = [p for p in new_d["packages"] if p.get("base_name") == "ext_math"][0]
-# Raw pkg ID changed across git rev bump, yet Phase-2 joint diff paired them cleanly!
-assert old_em["pkg"] != new_em["pkg"], (old_em, new_em)
+# Single-rev git bump keeps revless canon_id stable across revisions.
+assert old_em["pkg"] == new_em["pkg"], (old_em, new_em)
 diff_pkgs = {p["pkg"]: p for p in new_d["diff"]["packages"]}
 em_key = new_em["pkg"]
 assert em_key in diff_pkgs, diff_pkgs

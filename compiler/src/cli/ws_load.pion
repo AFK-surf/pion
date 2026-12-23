@@ -9803,17 +9803,16 @@ fn drv_check_dup_canon_ids(
 }
 
 ///|
-/// Re-anchors non-git local `path` dependencies that escaped `ctx.anchor_root`
-/// (`..` / `../...`) onto their own enclosing `[workspace]` root (strictly by
-/// physical `norm_dir`, non-root members only), independent of traversal order,
-/// caller depth, and host paths. Production nodes (`!test_only`) are resolved
-/// and frozen before `test_only` (`[dev-dependencies]`) nodes so test edges
-/// never perturb production identities; un-upgraded `test_only` nodes whose
-/// caller-relative identity collides with a frozen production node receive a
-/// deterministic `dev|<source_id>` prefix (or `dev2|`, ...). Standalone external
-/// packages, external/nested hybrid workspace roots (`is_workspace` or
-/// `ext_rel == "."`), and colliding candidates keep their caller-relative
-/// `../...` locator.
+/// Normalizes package identities after raw `canon_id` uniqueness checks:
+/// non-git local `path` escapes (`..` / `../...`) inside an external enclosing
+/// `[workspace]` (physical `norm_dir`, non-root member only) re-anchor both
+/// `source_id` and `name`; single-rev git nodes upgrade only `name` (`canon_id`)
+/// using `pkg_source_id_git_revless` while keeping `source_id` (with `rev`)
+/// intact for provenance and diagnostics. Production nodes (`!test_only`)
+/// resolve and freeze before `test_only` (`[dev-dependencies]`) nodes;
+/// colliding candidates (including multi-rev git diamonds) fall back
+/// symmetrically, and un-upgraded `test_only` collisions with frozen production
+/// nodes receive a deterministic `dev|` prefix (only on `name` for git nodes).
 fn drv_normalize_external_path_nodes(
   world : World,
   ctx : DrvGitCtx,
@@ -9829,84 +9828,78 @@ fn drv_normalize_external_path_nodes(
   let mut has_escape = false
   let pref_sids : Array[String] = []
   let is_escape : Array[Bool] = []
+  let is_git_revless : Array[Bool] = []
   let ws_miss : Map[String, Bool] = Map([])
   let ws_hit : Map[String, DrvExtWsCacheEntry] = Map([])
   let dir_is_ws : Map[String, Bool] = Map([])
-  let mut i = 0
-  while i < n {
+  for i in 0..<n {
     let node = out[i]
-    if drv_is_path_escape_sid(node.source_id, node.declared_name) {
-      let norm_dir = drv_canon_dir_cached(world, ctx.canon_memo, node.dir)
-      if !ctx.ws_member_canon.contains(norm_dir) &&
-        !drv_dir_is_workspace_root_cached(world, manifest_texts, dir_is_ws, node.dir, norm_dir) {
-        match drv_walk_enclosing_ws_cached(
-          world,
-          ctx.canon_memo,
-          manifest_paths,
-          manifest_texts,
-          ws_miss,
-          ws_hit,
-          norm_dir,
-        ) {
-          Some((_, ext_ws_canon)) => {
-            let ext_rel = pkg_rebase_rel_path(ext_ws_canon, norm_dir)
-            if ext_rel != "." {
-              let pref_sid = pkg_source_id_path(ext_rel, node.declared_name)
-              if pref_sid != node.source_id {
-                has_escape = true
+    let mut esc = false
+    let mut git_rl = false
+    let mut ps = node.source_id
+    match pkg_source_id_git_revless(node.source_id) {
+      Some(revless_sid) => {
+        has_escape = true
+        esc = true
+        git_rl = true
+        ps = revless_sid
+      }
+      None =>
+        if drv_is_path_escape_sid(node.source_id, node.declared_name) {
+          let norm_dir = drv_canon_dir_cached(world, ctx.canon_memo, node.dir)
+          if !ctx.ws_member_canon.contains(norm_dir) &&
+            !drv_dir_is_workspace_root_cached(world, manifest_texts, dir_is_ws, node.dir, norm_dir) {
+            match drv_walk_enclosing_ws_cached(
+              world,
+              ctx.canon_memo,
+              manifest_paths,
+              manifest_texts,
+              ws_miss,
+              ws_hit,
+              norm_dir,
+            ) {
+              Some((_, ext_ws_canon)) => {
+                let ext_rel = pkg_rebase_rel_path(ext_ws_canon, norm_dir)
+                if ext_rel != "." {
+                  ps = pkg_source_id_path(ext_rel, node.declared_name)
+                  if ps != node.source_id {
+                    has_escape = true
+                  }
+                  esc = true
+                }
               }
-              is_escape.push(true)
-              pref_sids.push(pref_sid)
-              i = i + 1
-              continue
+              None => ()
             }
           }
-          None => ()
         }
-      }
     }
-    is_escape.push(false)
-    pref_sids.push(node.source_id)
-    i = i + 1
+    is_escape.push(esc)
+    is_git_revless.push(git_rl)
+    pref_sids.push(ps)
   }
   if !has_escape {
     return
   }
   // Phase 1: production nodes (`!test_only`) only, then freeze their identities.
   let prod_sid_count : Map[String, Int] = Map([])
-  i = 0
-  while i < n {
+  for i in 0..<n {
     if !out[i].test_only {
       let sid = pref_sids[i]
-      let c = match prod_sid_count.get(sid) {
-        Some(v) => v
-        None => 0
-      }
-      prod_sid_count.set(sid, c + 1)
+      prod_sid_count.set(sid, prod_sid_count.get(sid).unwrap_or(0) + 1)
     }
-    i = i + 1
   }
   let upgrade : Array[Bool] = []
   let cand_canons : Array[String] = []
-  i = 0
-  while i < n {
+  for i in 0..<n {
     let node = out[i]
     let ps = pref_sids[i]
     let want = !node.test_only &&
       is_escape[i] &&
       ps != node.source_id &&
-      (match prod_sid_count.get(ps) {
-        Some(c) => c == 1
-        None => false
-      })
+      prod_sid_count.get(ps).unwrap_or(0) == 1
     upgrade.push(want)
-    if want {
-      // External escape nodes are never root anchors.
-      cand_canons.push(pkg_canon_id(node.declared_name, ps, false))
-    } else {
-      cand_canons.push(node.name)
-    }
-    i = i + 1
+    // Upgraded external / revless git nodes are never root anchors.
+    cand_canons.push(if want { pkg_canon_id(node.declared_name, ps, false) } else { node.name })
   }
   // Fixed-point check against rare 8-hex `canon_id` collisions (production only).
   let mut changed = true
@@ -9914,146 +9907,101 @@ fn drv_normalize_external_path_nodes(
     changed = false
     let taken : Map[String, Bool] = Map([])
     let cand_count : Map[String, Int] = Map([])
-    i = 0
-    while i < n {
+    for i in 0..<n {
       if !out[i].test_only {
         if !upgrade[i] {
           taken.set(out[i].name, true)
         } else {
           let cc = cand_canons[i]
-          let prev = match cand_count.get(cc) {
-            Some(v) => v
-            None => 0
-          }
-          cand_count.set(cc, prev + 1)
+          cand_count.set(cc, cand_count.get(cc).unwrap_or(0) + 1)
         }
       }
-      i = i + 1
     }
-    i = 0
-    while i < n {
+    for i in 0..<n {
       if !out[i].test_only && upgrade[i] {
         let cc = cand_canons[i]
-        let cc_n = match cand_count.get(cc) {
-          Some(v) => v
-          None => 0
-        }
-        if taken.contains(cc) || cc_n != 1 {
+        if taken.contains(cc) || cand_count.get(cc).unwrap_or(0) != 1 {
           upgrade[i] = false
           cand_canons[i] = out[i].name
           changed = true
         }
       }
-      i = i + 1
     }
   }
   let prod_sids : Map[String, Bool] = Map([])
   let prod_canons : Map[String, Bool] = Map([])
-  i = 0
-  while i < n {
+  for i in 0..<n {
     if !out[i].test_only {
-      let final_sid = if upgrade[i] { pref_sids[i] } else { out[i].source_id }
-      prod_sids.set(final_sid, true)
+      if is_git_revless[i] {
+        prod_sids.set(pref_sids[i], true)
+        prod_sids.set(out[i].source_id, true)
+      } else {
+        prod_sids.set(if upgrade[i] { pref_sids[i] } else { out[i].source_id }, true)
+      }
       prod_canons.set(cand_canons[i], true)
     }
-    i = i + 1
   }
   // Phase 2: `test_only` (`[dev-dependencies]`) nodes cannot perturb production.
   let dev_sid_count : Map[String, Int] = Map([])
-  i = 0
-  while i < n {
+  for i in 0..<n {
     if out[i].test_only {
       let sid = pref_sids[i]
-      let c = match dev_sid_count.get(sid) {
-        Some(v) => v
-        None => 0
-      }
-      dev_sid_count.set(sid, c + 1)
+      dev_sid_count.set(sid, dev_sid_count.get(sid).unwrap_or(0) + 1)
     }
-    i = i + 1
   }
-  i = 0
-  while i < n {
+  for i in 0..<n {
     let node = out[i]
-    if node.test_only && is_escape[i] {
-      let ps = pref_sids[i]
-      let want = ps != node.source_id &&
-        !prod_sids.contains(ps) &&
-        (match dev_sid_count.get(ps) {
-          Some(c) => c == 1
-          None => false
-        })
-      if want {
-        upgrade[i] = true
-        cand_canons[i] = pkg_canon_id(node.declared_name, ps, false)
-      }
+    let ps = pref_sids[i]
+    if node.test_only &&
+      is_escape[i] &&
+      ps != node.source_id &&
+      !prod_sids.contains(ps) &&
+      dev_sid_count.get(ps).unwrap_or(0) == 1 {
+      upgrade[i] = true
+      cand_canons[i] = pkg_canon_id(node.declared_name, ps, false)
     }
-    i = i + 1
   }
   changed = true
   while changed {
     changed = false
     let taken : Map[String, Bool] = Map([])
-    i = 0
-    while i < n {
+    let cand_count : Map[String, Int] = Map([])
+    for i in 0..<n {
       if !out[i].test_only {
         taken.set(cand_canons[i], true)
+      } else if !upgrade[i] {
+        taken.set(out[i].name, true)
+      } else {
+        let cc = cand_canons[i]
+        cand_count.set(cc, cand_count.get(cc).unwrap_or(0) + 1)
       }
-      i = i + 1
     }
-    let cand_count : Map[String, Int] = Map([])
-    i = 0
-    while i < n {
-      if out[i].test_only {
-        if !upgrade[i] {
-          taken.set(out[i].name, true)
-        } else {
-          let cc = cand_canons[i]
-          let prev = match cand_count.get(cc) {
-            Some(v) => v
-            None => 0
-          }
-          cand_count.set(cc, prev + 1)
-        }
-      }
-      i = i + 1
-    }
-    i = 0
-    while i < n {
+    for i in 0..<n {
       if out[i].test_only && upgrade[i] {
         let cc = cand_canons[i]
-        let cc_n = match cand_count.get(cc) {
-          Some(v) => v
-          None => 0
-        }
-        if taken.contains(cc) || cc_n != 1 {
+        if taken.contains(cc) || cand_count.get(cc).unwrap_or(0) != 1 {
           upgrade[i] = false
           cand_canons[i] = out[i].name
           changed = true
         }
       }
-      i = i + 1
     }
   }
-  // Phase 2b: disambiguate un-upgraded `test_only` nodes (including local
-  // non-escaping packages) whose caller-relative identity collides with a
-  // frozen re-anchored production node, using deterministic `dev|<source_id>`
-  // (or `dev2|`, ...) without perturbing production or upgraded test nodes.
+  // Phase 2b: disambiguate un-upgraded `test_only` nodes whose identity collides
+  // with a frozen production node using deterministic `dev|` (or `dev2|`, ...),
+  // keeping `source_id` intact for git nodes.
   let disambig_idxs : Array[Int] = []
-  i = 0
-  while i < n {
+  for i in 0..<n {
     let node = out[i]
     if node.test_only &&
       !upgrade[i] &&
       (prod_sids.contains(node.source_id) || prod_canons.contains(node.name)) {
       disambig_idxs.push(i)
     }
-    i = i + 1
   }
   if disambig_idxs.length() > 0 {
     // Sort by original `source_id` so multi-node `dev2|` tie-breaking is order-independent.
-    let mut si = 1
-    while si < disambig_idxs.length() {
+    for si in 1..<disambig_idxs.length() {
       let cur_idx = disambig_idxs[si]
       let cur_sid = out[cur_idx].source_id
       let mut sj = si - 1
@@ -10062,40 +10010,25 @@ fn drv_normalize_external_path_nodes(
         sj = sj - 1
       }
       disambig_idxs[sj + 1] = cur_idx
-      si = si + 1
     }
     let dev_taken_sids : Map[String, Bool] = Map([])
     let dev_taken_canons : Map[String, Bool] = Map([])
     let skip_disambig : Map[Int, Bool] = Map([])
-    let mut di = 0
-    while di < disambig_idxs.length() {
-      skip_disambig.set(disambig_idxs[di], true)
-      di = di + 1
+    for idx in disambig_idxs {
+      skip_disambig.set(idx, true)
     }
-    i = 0
-    while i < n {
-      if !out[i].test_only {
-        let psid = if upgrade[i] { pref_sids[i] } else { out[i].source_id }
-        dev_taken_sids.set(psid, true)
-        dev_taken_canons.set(cand_canons[i], true)
-      } else if !skip_disambig.contains(i) {
-        let tsid = if upgrade[i] { pref_sids[i] } else { out[i].source_id }
-        dev_taken_sids.set(tsid, true)
+    for i in 0..<n {
+      if !out[i].test_only || !skip_disambig.contains(i) {
+        let sid = if upgrade[i] && !drv_is_git_source_id(out[i].source_id) { pref_sids[i] } else { out[i].source_id }
+        dev_taken_sids.set(sid, true)
         dev_taken_canons.set(cand_canons[i], true)
       }
-      i = i + 1
     }
-    di = 0
-    while di < disambig_idxs.length() {
-      let idx = disambig_idxs[di]
+    for idx in disambig_idxs {
       let node = out[idx]
       let mut k = 1
       while true {
-        let cand_sid = if k == 1 {
-          "dev|" + node.source_id
-        } else {
-          "dev" + k.to_string() + "|" + node.source_id
-        }
+        let cand_sid = if k == 1 { "dev|" + node.source_id } else { "dev" + k.to_string() + "|" + node.source_id }
         let cand_canon = pkg_canon_id(node.declared_name, cand_sid, false)
         if !dev_taken_sids.contains(cand_sid) && !dev_taken_canons.contains(cand_canon) {
           upgrade[idx] = true
@@ -10107,20 +10040,18 @@ fn drv_normalize_external_path_nodes(
         }
         k = k + 1
       }
-      di = di + 1
     }
   }
   let canon_remap : Map[String, String] = Map([])
   let mut any_upgraded = false
-  i = 0
-  while i < n {
+  for i in 0..<n {
     if upgrade[i] {
       let node = out[i]
       let new_canon = cand_canons[i]
-      let new_sid = pref_sids[i]
+      let new_sid = if drv_is_git_source_id(node.source_id) { node.source_id } else { pref_sids[i] }
       canon_remap.set(node.name, new_canon)
       any_upgraded = true
-      if !visited_declared.contains(new_sid) {
+      if new_sid != node.source_id && !visited_declared.contains(new_sid) {
         match visited_declared.get(node.source_id) {
           Some(info) => visited_declared.set(new_sid, info)
           None => ()
@@ -10128,43 +10059,31 @@ fn drv_normalize_external_path_nodes(
       }
       out[i] = PkgNodeInput::{ ..node, name: new_canon, source_id: new_sid }
     }
-    i = i + 1
   }
   if !any_upgraded {
     return
   }
-  i = 0
-  while i < n {
+  for i in 0..<n {
     let node = out[i]
     let mut deps_changed = false
-    let mut j = 0
-    while j < node.deps.length() {
-      if canon_remap.contains(node.deps[j]) {
+    for d in node.deps {
+      if canon_remap.contains(d) {
         deps_changed = true
         break
       }
-      j = j + 1
     }
     let mut dev_changed = false
-    j = 0
-    while j < node.dev_deps.length() {
-      if canon_remap.contains(node.dev_deps[j]) {
+    for d in node.dev_deps {
+      if canon_remap.contains(d) {
         dev_changed = true
         break
       }
-      j = j + 1
     }
     if deps_changed || dev_changed {
       let new_deps = if deps_changed {
         let arr : Array[String] = []
-        j = 0
-        while j < node.deps.length() {
-          let d = node.deps[j]
-          arr.push(match canon_remap.get(d) {
-            Some(nc) => nc
-            None => d
-          })
-          j = j + 1
+        for d in node.deps {
+          arr.push(canon_remap.get(d).unwrap_or(d))
         }
         arr
       } else {
@@ -10172,14 +10091,8 @@ fn drv_normalize_external_path_nodes(
       }
       let new_dev_deps = if dev_changed {
         let arr : Array[String] = []
-        j = 0
-        while j < node.dev_deps.length() {
-          let d = node.dev_deps[j]
-          arr.push(match canon_remap.get(d) {
-            Some(nc) => nc
-            None => d
-          })
-          j = j + 1
+        for d in node.dev_deps {
+          arr.push(canon_remap.get(d).unwrap_or(d))
         }
         arr
       } else {
@@ -10187,7 +10100,6 @@ fn drv_normalize_external_path_nodes(
       }
       out[i] = PkgNodeInput::{ ..node, deps: new_deps, dev_deps: new_dev_deps }
     }
-    i = i + 1
   }
 }
 

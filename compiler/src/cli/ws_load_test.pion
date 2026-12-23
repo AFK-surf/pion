@@ -296,3 +296,226 @@ test "drv_collect_unapproved_native_deps formats named and unnamed extern C find
   let e_named = "external dependency `named_ext` (" + drv_format_source_id_human(named_sid) + ") requires native code authorization (extern \"C\" fn c_abs at src/lib.pion:1); add \"named_ext\" to [native] allow_deps in root pion.toml"
   assert_eq(drv_format_native_denied_error(findings), "E_EXTERNAL_NATIVE_DENIED: " + e_anon + "; " + e_named)
 }
+
+///|
+fn ws_load_test_git_node(
+  declared_name : String,
+  source_id : String,
+  deps : Array[String],
+  dev_deps : Array[String],
+  test_only : Bool,
+) -> PkgNodeInput {
+  let cid = pkg_canon_id(declared_name, source_id, false)
+  let node = pkg_node_input_new(cid, "/virtual/" + declared_name, deps, [], [])
+  PkgNodeInput::{ ..node, declared_name, source_id, dev_deps, test_only }
+}
+
+///|
+test "pkg_source_id_git_revless parses only 5-part rev-bearing git source_ids" {
+  let rev = "1111111111111111111111111111111111111111"
+  assert_eq(
+    pkg_source_id_git_revless("git|https://example.com/repo|" + rev + "|packages/a|pkg_a"),
+    Some("git|https://example.com/repo||packages/a|pkg_a"),
+  )
+  assert_eq(
+    pkg_source_id_git_revless("git|file:///repo|" + rev + "||root_pkg"),
+    Some("git|file:///repo|||root_pkg"),
+  )
+  assert_eq(pkg_source_id_git_revless("git|https://example.com/repo||packages/a|pkg_a"), None)
+  assert_eq(pkg_source_id_git_revless("git|https://example.com/repo|" + rev + "|pkg_a"), None)
+  assert_eq(pkg_source_id_git_revless("git|https://example.com/repo|" + rev + "|a|b|extra"), None)
+  assert_eq(pkg_source_id_git_revless("path|../a|pkg_a"), None)
+  assert_eq(pkg_source_id_git_revless("std|os"), None)
+  assert_eq(pkg_source_id_git_revless("dev|git|file:///repo|" + rev + "|a|pkg_a"), None)
+}
+
+///|
+test "drv_normalize_external_path_nodes upgrades single-rev git canon_id while preserving source_id" (w : World) {
+  let rev1 = "1111111111111111111111111111111111111111"
+  let rev2 = "2222222222222222222222222222222222222222"
+  let sid_a = pkg_source_id_git("file:///repo", rev1, "packages/a", "pkg_a")
+  let sid_b1 = pkg_source_id_git("file:///repo", rev1, "packages/b", "pkg_b")
+  let sid_b2 = pkg_source_id_git("file:///repo", rev2, "packages/b", "pkg_b")
+  let revless_a = "git|file:///repo||packages/a|pkg_a"
+  let revless_b = "git|file:///repo||packages/b|pkg_b"
+  let raw_a = pkg_canon_id("pkg_a", sid_a, false)
+  let raw_b1 = pkg_canon_id("pkg_b", sid_b1, false)
+  let raw_b2 = pkg_canon_id("pkg_b", sid_b2, false)
+  let rl_a = pkg_canon_id("pkg_a", revless_a, false)
+  let rl_b = pkg_canon_id("pkg_b", revless_b, false)
+  let ctx = ws_load_test_git_ctx("/virtual/git", "/virtual/app")
+
+  // Single-rev upgrade remaps deps/dev_deps, keeps source_id + visited_declared untouched.
+  let app1 = PkgNodeInput::{
+    ..pkg_node_input_new("app", "/virtual/app", [raw_a], [], []),
+    declared_name: "app",
+    source_id: pkg_source_id_path(".", "app"),
+    dev_deps: [raw_b1],
+  }
+  let nodes1 = [
+    app1,
+    ws_load_test_git_node("pkg_a", sid_a, [raw_b1], [], false),
+    ws_load_test_git_node("pkg_b", sid_b1, [], [], false),
+  ]
+  let vis1 : Map[String, (String, Array[String])] = Map([])
+  vis1.set(pkg_source_id_path(".", "app"), ("app", []))
+  vis1.set(sid_a, ("pkg_a", ["app"]))
+  vis1.set(sid_b1, ("pkg_b", ["app", "pkg_a"]))
+  drv_normalize_external_path_nodes(w, ctx, nodes1, vis1, [], Map([]))
+  assert_eq(nodes1[0].name, "app")
+  assert_eq(nodes1[0].deps, [rl_a])
+  assert_eq(nodes1[0].dev_deps, [rl_b])
+  assert_eq(nodes1[1].name, rl_a)
+  assert_eq(nodes1[1].source_id, sid_a)
+  assert_eq(nodes1[1].deps, [rl_b])
+  assert_eq(nodes1[2].name, rl_b)
+  assert_eq(nodes1[2].source_id, sid_b1)
+  assert_eq(vis1.contains(revless_a), false)
+  assert_eq(vis1.contains(revless_b), false)
+  assert_eq(vis1.contains(sid_a), true)
+  assert_eq(drv_check_dup_canon_ids(nodes1, vis1), Ok(()))
+
+  // Bumping pkg_b to rev2 yields identical canon_id while retaining rev2 in source_id.
+  let nodes2 = [ws_load_test_git_node("pkg_b", sid_b2, [], [], false)]
+  let vis2 : Map[String, (String, Array[String])] = Map([])
+  vis2.set(sid_b2, ("pkg_b", ["app"]))
+  drv_normalize_external_path_nodes(w, ctx, nodes2, vis2, [], Map([]))
+  assert_eq(nodes2[0].name, rl_b)
+  assert_eq(nodes2[0].source_id, sid_b2)
+  assert_eq(vis2.contains(revless_b), false)
+  assert_eq(drv_check_dup_canon_ids(nodes2, vis2), Ok(()))
+
+  // Root package name colliding with revless canon_id forces symmetric fallback.
+  let nodes_col = [
+    PkgNodeInput::{
+      ..pkg_node_input_new(rl_b, "/virtual/app", [raw_b1], [], []),
+      declared_name: rl_b,
+      source_id: pkg_source_id_path(".", rl_b),
+    },
+    ws_load_test_git_node("pkg_b", sid_b1, [], [], false),
+  ]
+  let vis_col : Map[String, (String, Array[String])] = Map([])
+  vis_col.set(pkg_source_id_path(".", rl_b), (rl_b, []))
+  vis_col.set(sid_b1, ("pkg_b", [rl_b]))
+  drv_normalize_external_path_nodes(w, ctx, nodes_col, vis_col, [], Map([]))
+  assert_eq(nodes_col[1].name, raw_b1)
+  assert_eq(nodes_col[1].source_id, sid_b1)
+  assert_eq(drv_check_dup_canon_ids(nodes_col, vis_col), Ok(()))
+}
+
+///|
+test "drv_normalize_external_path_nodes handles diamond git revs and dev isolation" (w : World) {
+  let rev1 = "1111111111111111111111111111111111111111"
+  let rev2 = "2222222222222222222222222222222222222222"
+  let rev3 = "3333333333333333333333333333333333333333"
+  let sid1 = pkg_source_id_git("file:///repo", rev1, "packages/b", "pkg_b")
+  let sid2 = pkg_source_id_git("file:///repo", rev2, "packages/b", "pkg_b")
+  let sid3 = pkg_source_id_git("file:///repo", rev3, "packages/b", "pkg_b")
+  let raw1 = pkg_canon_id("pkg_b", sid1, false)
+  let raw2 = pkg_canon_id("pkg_b", sid2, false)
+  let raw3 = pkg_canon_id("pkg_b", sid3, false)
+  let rl_b = pkg_canon_id("pkg_b", "git|file:///repo||packages/b|pkg_b", false)
+  let ctx = ws_load_test_git_ctx("/virtual/git", "/virtual/app")
+
+  // Diamond multi-rev in prod: symmetric fallback in both orders.
+  let d_ab = [
+    ws_load_test_git_node("pkg_b", sid1, [], [], false),
+    ws_load_test_git_node("pkg_b", sid2, [], [], false),
+  ]
+  drv_normalize_external_path_nodes(w, ctx, d_ab, Map([]), [], Map([]))
+  assert_eq(d_ab[0].name, raw1)
+  assert_eq(d_ab[1].name, raw2)
+
+  let d_ba = [
+    ws_load_test_git_node("pkg_b", sid2, [], [], false),
+    ws_load_test_git_node("pkg_b", sid1, [], [], false),
+  ]
+  drv_normalize_external_path_nodes(w, ctx, d_ba, Map([]), [], Map([]))
+  assert_eq(d_ba[0].name, raw2)
+  assert_eq(d_ba[1].name, raw1)
+
+  // Prod rev1 + dev rev2: prod keeps revless canon_id, dev stays at raw2.
+  let pd = [
+    ws_load_test_git_node("pkg_b", sid1, [], [], false),
+    ws_load_test_git_node("pkg_b", sid2, [], [], true),
+  ]
+  drv_normalize_external_path_nodes(w, ctx, pd, Map([]), [], Map([]))
+  assert_eq(pd[0].name, rl_b)
+  assert_eq(pd[0].source_id, sid1)
+  assert_eq(pd[1].name, raw2)
+  assert_eq(pd[1].source_id, sid2)
+
+  // Prod diamond (rev1 + rev2) + dev rev3: dev does not claim revless slot.
+  let pdd = [
+    ws_load_test_git_node("pkg_b", sid1, [], [], false),
+    ws_load_test_git_node("pkg_b", sid2, [], [], false),
+    ws_load_test_git_node("pkg_b", sid3, [], [], true),
+  ]
+  drv_normalize_external_path_nodes(w, ctx, pdd, Map([]), [], Map([]))
+  assert_eq(pdd[0].name, raw1)
+  assert_eq(pdd[1].name, raw2)
+  assert_eq(pdd[2].name, raw3)
+
+  // Dev-only single rev upgrades; dev-only diamond falls back symmetrically.
+  let dev1 = [ws_load_test_git_node("pkg_b", sid1, [], [], true)]
+  drv_normalize_external_path_nodes(w, ctx, dev1, Map([]), [], Map([]))
+  assert_eq(dev1[0].name, rl_b)
+  assert_eq(dev1[0].source_id, sid1)
+  let dev2 = [
+    ws_load_test_git_node("pkg_b", sid1, [], [], true),
+    ws_load_test_git_node("pkg_b", sid2, [], [], true),
+  ]
+  drv_normalize_external_path_nodes(w, ctx, dev2, Map([]), [], Map([]))
+  assert_eq(dev2[0].name, raw1)
+  assert_eq(dev2[1].name, raw2)
+}
+
+///|
+test "drv_normalize_external_path_nodes Phase 2b preserves git source_id with and without pipe" (w : World) {
+  let rev1 = "1111111111111111111111111111111111111111"
+  let rev2 = "2222222222222222222222222222222222222222"
+  let sid_prod = pkg_source_id_git("file:///repo", rev1, "packages/a", "pkg_a")
+  let sid_dev = pkg_source_id_git("file:///repo", rev2, "packages/a", "pkg_a")
+  let sid_pipe = pkg_source_id_git("file:///repo", rev2, "packages/a|b", "pkg_a")
+  assert_eq(pkg_source_id_git_revless(sid_pipe), None)
+  let raw_prod = pkg_canon_id("pkg_a", sid_prod, false)
+  let rl_prod = pkg_canon_id("pkg_a", "git|file:///repo||packages/a|pkg_a", false)
+  let exp_dev = pkg_canon_id("pkg_a", "dev|" + sid_dev, false)
+  let exp_pipe = pkg_canon_id("pkg_a", "dev|" + sid_pipe, false)
+  let ctx = ws_load_test_git_ctx("/virtual/git", "/virtual/app")
+
+  // Run both regular 5-part git and `|`-containing subdir cases.
+  let cases = [(sid_dev, exp_dev), (sid_pipe, exp_pipe)]
+  for pair in cases {
+    let (dev_sid, exp_canon) = pair
+    let app = PkgNodeInput::{
+      ..pkg_node_input_new("app", "/virtual/app", [raw_prod], [], []),
+      declared_name: "app",
+      source_id: pkg_source_id_path(".", "app"),
+      dev_deps: [rl_prod],
+    }
+    let prod = ws_load_test_git_node("pkg_a", sid_prod, [], [], false)
+    let dev = PkgNodeInput::{
+      ..pkg_node_input_new(rl_prod, "/virtual/dev_a", [], [], []),
+      declared_name: "pkg_a",
+      source_id: dev_sid,
+      test_only: true,
+    }
+    let nodes = [app, prod, dev]
+    let vis : Map[String, (String, Array[String])] = Map([])
+    vis.set(pkg_source_id_path(".", "app"), ("app", []))
+    vis.set(sid_prod, ("pkg_a", ["app"]))
+    vis.set(dev_sid, ("pkg_a", ["app"]))
+    assert_eq(drv_check_dup_canon_ids(nodes, vis), Ok(()))
+    drv_normalize_external_path_nodes(w, ctx, nodes, vis, [], Map([]))
+    assert_eq(nodes[0].deps, [rl_prod])
+    assert_eq(nodes[0].dev_deps, [exp_canon])
+    assert_eq(nodes[1].name, rl_prod)
+    assert_eq(nodes[1].source_id, sid_prod)
+    assert_eq(nodes[2].name, exp_canon)
+    assert_eq(nodes[2].source_id, dev_sid)
+    assert_eq(drv_is_git_source_id(nodes[2].source_id), true)
+    assert_eq(vis.contains("dev|" + dev_sid), false)
+    assert_eq(drv_check_dup_canon_ids(nodes, vis), Ok(()))
+  }
+}
