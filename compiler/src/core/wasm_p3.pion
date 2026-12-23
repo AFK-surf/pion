@@ -6468,9 +6468,9 @@ pub fn emit_wasm_from_ssa_units_prof_flags_checked_par(
     }
     zi = zi + 1
   }
-  let static_end = cur_addr
-  let slab_ctl_addr = wasm_align_up(static_end, 16)
-  let heap_base = slab_ctl_addr + 288
+  let mut static_end = cur_addr
+  let mut slab_ctl_addr = wasm_align_up(static_end, 16)
+  let mut heap_base = slab_ctl_addr + 288
 
   // 2. Register internal function names (indices will be shifted after imports are known)
   let internal_def_set : Map[String, Int] = Map([])
@@ -6994,6 +6994,7 @@ pub fn emit_wasm_from_ssa_units_prof_flags_checked_par(
   // when `prof_alloc` is active) and browser hosts (`pion_wasm_rt_web.mjs`) have no synchronous SHA-256 API.
   let use_w2_ssa = !prof_alloc && !prof_rc
   let w2_injected : Map[String, Bool] = Map([])
+  let mut w2_data_added = false
   let mut w2_changed = true
   while w2_changed {
     w2_changed = false
@@ -7042,6 +7043,40 @@ pub fn emit_wasm_from_ssa_units_prof_flags_checked_par(
         if tmpl.length() > 0 {
           w2_injected.set(sym, true)
           let parsed_w2 = wasm_parse_ssa(tmpl)
+          let mut pdi_w2 = 0
+          while pdi_w2 < parsed_w2.datas.length() {
+            let wd = parsed_w2.datas[pdi_w2]
+            if !ctx.data_addrs.contains(wd.name) {
+              let mut all_zero = true
+              let mut wii = 0
+              while wii < wd.items.length() {
+                let it = wd.items[wii]
+                if it.kind == "z" {
+                  ()
+                } else if (it.kind == "b" || it.kind == "h" || it.kind == "w" || it.kind == "l") &&
+                  it.raw == "0" {
+                  ()
+                } else {
+                  all_zero = false
+                  break
+                }
+                wii = wii + 1
+              }
+              if !all_zero {
+                return Err("non-zero data template unsupported in Wave P2: $" + wd.name)
+              }
+              cur_addr = wasm_align_up(cur_addr, wd.align)
+              wd.addr = cur_addr
+              ctx.data_addrs.set(wd.name, cur_addr)
+              let mut sii = 0
+              while sii < wd.items.length() {
+                cur_addr = cur_addr + wasm_data_item_size(wd.items[sii])
+                sii = sii + 1
+              }
+              w2_data_added = true
+            }
+            pdi_w2 = pdi_w2 + 1
+          }
           let mut pfi = 0
           while pfi < parsed_w2.funcs.length() {
             let wf = parsed_w2.funcs[pfi]
@@ -7081,6 +7116,14 @@ pub fn emit_wasm_from_ssa_units_prof_flags_checked_par(
         }
       }
       ci = ci + 1
+    }
+  }
+  if w2_data_added {
+    static_end = cur_addr
+    slab_ctl_addr = wasm_align_up(static_end, 16)
+    heap_base = slab_ctl_addr + 288
+    if pre_data_addrs.mask >= 0 {
+      pre_data_addrs = wasm_fmap_int_from_int_map(ctx.data_addrs)
     }
   }
   if w2_injected.length() > 0 {
