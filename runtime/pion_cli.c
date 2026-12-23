@@ -4451,6 +4451,50 @@ char *pion_cli_sha256_bytes(const void *data, int64_t len) {
     return pion_cli_sha256_finish_hex(&ctx);
 }
 
+void *pion_cli_sha256_new(void) {
+    PionCliSha256Ctx *ctx = (PionCliSha256Ctx *)malloc(sizeof(*ctx));
+    if (!ctx) return NULL;
+    pion_cli_sha256_init(ctx);
+    return ctx;
+}
+
+int32_t pion_cli_sha256_update_frame(void *ctx_ptr,
+                                     const void *key, int64_t key_len,
+                                     const void *data, int64_t data_len) {
+    if (!ctx_ptr || key_len < 0 || data_len < 0 ||
+        (uint64_t)key_len > (uint64_t)SIZE_MAX ||
+        (uint64_t)data_len > (uint64_t)SIZE_MAX ||
+        (!key && key_len > 0) || (!data && data_len > 0)) {
+        return -1;
+    }
+    PionCliSha256Ctx *ctx = (PionCliSha256Ctx *)ctx_ptr;
+    if (key_len > 0) {
+        pion_cli_sha256_update(ctx, (const uint8_t *)key, (size_t)key_len);
+    }
+    char hdr[32];
+    int hn = snprintf(hdr + 1, sizeof(hdr) - 2, "%llu", (unsigned long long)data_len);
+    if (hn < 0 || (size_t)hn >= sizeof(hdr) - 2) return -1;
+    hdr[0] = '\0';
+    hdr[hn + 1] = '\0';
+    pion_cli_sha256_update(ctx, (const uint8_t *)hdr, (size_t)hn + 2u);
+    if (data_len > 0) {
+        pion_cli_sha256_update(ctx, (const uint8_t *)data, (size_t)data_len);
+    }
+    return 0;
+}
+
+char *pion_cli_sha256_finish_free(void *ctx_ptr) {
+    if (!ctx_ptr) return NULL;
+    PionCliSha256Ctx *ctx = (PionCliSha256Ctx *)ctx_ptr;
+    char *hex = pion_cli_sha256_finish_hex(ctx);
+    free(ctx);
+    return hex;
+}
+
+void pion_cli_sha256_free(void *ctx_ptr) {
+    free(ctx_ptr);
+}
+
 /* Stream SHA-256 over framed file records: <key_len>:<key><path_len>:<path>.
  * Each file is opened once and checked for regular type and exact byte count
  * before hashing `key + '\0' + decimal(size) + '\0' + file_bytes`. When
