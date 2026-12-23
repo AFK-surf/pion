@@ -83,6 +83,7 @@ Usage (Python 3 stdlib only):
 """
 
 import argparse
+import concurrent.futures
 import datetime
 import hashlib
 import http.client
@@ -521,6 +522,7 @@ class GitHub:
         self.repo = repo
         self.token = token
         self.calls = 0
+        self._lock = threading.Lock()
         host = urllib.parse.urlparse(self.api).netloc
         # The only hosts the token goes to: the API, and its uploads host.
         self.hosts = {host} | ({"uploads." + host[4:]} if host.startswith("api.") else set())
@@ -542,7 +544,8 @@ class GitHub:
             data = body if isinstance(body, bytes) else json.dumps(body).encode()
             headers["Content-Type"] = ctype
         req = urllib.request.Request(url, data=data, method=method, headers=headers)
-        self.calls += 1
+        with self._lock:
+            self.calls += 1
         try:
             with AUTH_OPENER.open(req, timeout=60 if isinstance(body, bytes) else 15) as r:
                 payload, status = r.read(), r.status
@@ -565,7 +568,8 @@ class GitHub:
         req = urllib.request.Request(url, method="GET", headers={
             "Accept": "application/vnd.github+json", "Authorization": f"Bearer {self.token}",
             "User-Agent": "pion-ci-toolchain", "X-GitHub-Api-Version": "2022-11-28"})
-        self.calls += 1
+        with self._lock:
+            self.calls += 1
         try:
             with AUTH_OPENER.open(req, timeout=15) as r:
                 raise Fail(f"GET {_SP.redact_url(url)}: HTTP {r.status} without the expected redirect")
@@ -661,28 +665,32 @@ def age(x):
     return time.time() - parse_time(x["created_at"])
 
 
+def _asset_state(assets, rev, plat):
+    archive, sha_name = asset_names(rev, plat)
+    for name in (archive, sha_name):
+        x = assets.get(name)
+        if x is not None and x.get("state") != "uploaded" and age(x) < STALE_UPLOAD_S:
+            return f"busy:{name} is being uploaded by another run ({age(x):.0f}s ago)"
+    arc = assets.get(archive)
+    if arc is not None and arc.get("state") == "uploaded":
+        return "verify"
+    return "build"
+
+
 def evaluate(gh, rev, plat):
     """(release, assets, state): `verify` (archive published: nothing to build), `build` or
     `busy:<why>`."""
     rel = get_release(gh, rev)
     assets = list_assets(gh, rel)
-    archive, sha_name = asset_names(rev, plat)
-    for name in (archive, sha_name):
-        x = assets.get(name)
-        if x is not None and x.get("state") != "uploaded" and age(x) < STALE_UPLOAD_S:
-            return rel, assets, f"busy:{name} is being uploaded by another run ({age(x):.0f}s ago)"
-    arc = assets.get(archive)
-    if arc is not None and arc.get("state") == "uploaded":
-        return rel, assets, "verify"
-    return rel, assets, "build"
+    return rel, assets, _asset_state(assets, rev, plat)
 
 
-def upload(gh, rel, path, name, ctype):
+def upload(gh, rel, path, name, ctype, say=log):
     base = rel["upload_url"].split("{", 1)[0]
     with open(path, "rb") as f:
         data = f.read()
     asset = gh.request("POST", f"{base}?name={urllib.parse.quote(name)}", data, ctype=ctype)
-    log(f"uploaded {name} ({len(data)} bytes)")
+    say(f"uploaded {name} ({len(data)} bytes)")
     return asset
 
 
@@ -707,12 +715,9 @@ def checked_published_archive(asset, archive, rev, plat):
         _SP.remove_tree(work, "publisher work directory")
 
 
-def publish(gh, rel, assets, rev, plat, dist, keep):
-    """Upload what is missing (first write wins) and prune; `dist` may be None when the archive is
-    already published."""
-    t0 = time.time()
+def _upload_platform(gh, rel, assets, rev, plat, dist, say=log):
+    """Upload the missing archive and checksum for one platform (first write wins) into `assets`."""
     archive, sha_name = asset_names(rev, plat)
-    rel = rel or ensure_release(gh, rev)
 
     def usable(name):
         x = assets.get(name)
@@ -722,7 +727,7 @@ def publish(gh, rel, assets, rev, plat, dist, keep):
             raise Fail(f"{name} is being uploaded by another run ({age(x):.0f}s ago)")
         # An upload that never finished (older than STALE_UPLOAD_S) is never served: redo it.
         gh.request("DELETE", f"/releases/assets/{x['id']}", ok=(204, 404))
-        log(f"deleted the stale incomplete upload of {name} (state {x.get('state')}, {age(x):.0f}s old)")
+        say(f"deleted the stale incomplete upload of {name} (state {x.get('state')}, {age(x):.0f}s old)")
         assets.pop(name)
         return None
 
@@ -733,7 +738,7 @@ def publish(gh, rel, assets, rev, plat, dist, keep):
             raise Fail(f"{archive} is not published and there is nothing to upload")
         try:
             arc = upload(gh, rel, os.path.join(dist, archive), archive,
-                         "application/zip" if archive.endswith(".zip") else "application/gzip")
+                         "application/zip" if archive.endswith(".zip") else "application/gzip", say=say)
             assets[archive] = arc
             local_sha = sha256_file(os.path.join(dist, archive))
         except HttpStatus as e:
@@ -743,9 +748,9 @@ def publish(gh, rel, assets, rev, plat, dist, keep):
             arc = assets.get(archive)
             if arc is None or arc.get("state") != "uploaded":
                 raise
-            log(f"{archive} was published concurrently (first write wins); not replacing it")
+            say(f"{archive} was published concurrently (first write wins); not replacing it")
     else:
-        log(f"{archive} is already published (first write wins); not replacing it")
+        say(f"{archive} is already published (first write wins); not replacing it")
     have = usable(sha_name)
     if local_sha is not None:
         want = local_sha
@@ -759,15 +764,24 @@ def publish(gh, rel, assets, rev, plat, dist, keep):
         with open(tmp, "w", encoding="ascii", newline="\n") as f:
             f.write(f"{want}  {archive}\n")
         try:
-            assets[sha_name] = upload(gh, rel, tmp, sha_name, "text/plain")
+            assets[sha_name] = upload(gh, rel, tmp, sha_name, "text/plain", say=say)
         except HttpStatus as e:
             if e.status != 422:  # 422: another run uploaded it first (verify_published checks it)
                 raise
-            log(f"{sha_name} was published concurrently (first write wins); checking it")
+            say(f"{sha_name} was published concurrently (first write wins); checking it")
         finally:
             _SP.remove_tree(tmp_dir, "publisher work directory")
     else:
-        log(f"{sha_name} is already published (first write wins); checking it")
+        say(f"{sha_name} is already published (first write wins); checking it")
+    return archive, sha_name, want
+
+
+def publish(gh, rel, assets, rev, plat, dist, keep):
+    """Upload what is missing (first write wins) and prune; `dist` may be None when the archive is
+    already published."""
+    t0 = time.time()
+    rel = rel or ensure_release(gh, rev)
+    archive, sha_name, want = _upload_platform(gh, rel, assets, rev, plat, dist)
     verify_published(gh, rel, assets, archive, sha_name, want)
     # The listing verify_published took: every API call counts against the repository's
     # GITHUB_TOKEN budget of 1000 requests per hour.
@@ -776,13 +790,7 @@ def publish(gh, rel, assets, rev, plat, dist, keep):
         f"https://github.com/{gh.repo}/releases/download/{release_tag(rev)}/{archive}")
 
 
-def verify_published(gh, rel, assets, archive, sha_name, digest):
-    """Before reporting success: a fresh listing has both assets `uploaded`, and the published
-    pair passes the fetch's own rule (setup-pion-ci.py toolchain_pair_problem: the `.sha256` is one
-    line naming `archive` with the archive's digest `digest`). Anything else is a failure: a
-    downstream fetch would refuse this pair."""
-    assets.clear()
-    assets.update(list_assets(gh, rel))
+def _verify_assets(assets, archive, sha_name, digest, say=log):
     for name in (archive, sha_name):
         x = assets.get(name)
         if x is None or x.get("state") != "uploaded":
@@ -807,7 +815,17 @@ def verify_published(gh, rel, assets, archive, sha_name, digest):
             raise Fail(f"the published {archive} would be refused by setup-pion's fetch: {why}")
     finally:
         _SP.remove_tree(work, "publisher work directory")
-    log(f"verified {archive} + {sha_name} as setup-pion's fetch checks them (pair, bytes, identity)")
+    say(f"verified {archive} + {sha_name} as setup-pion's fetch checks them (pair, bytes, identity)")
+
+
+def verify_published(gh, rel, assets, archive, sha_name, digest):
+    """Before reporting success: a fresh listing has both assets `uploaded`, and the published
+    pair passes the fetch's own rule (setup-pion-ci.py toolchain_pair_problem: the `.sha256` is one
+    line naming `archive` with the archive's digest `digest`). Anything else is a failure: a
+    downstream fetch would refuse this pair."""
+    assets.clear()
+    assets.update(list_assets(gh, rel))
+    _verify_assets(assets, archive, sha_name, digest)
 
 
 def prune(gh, assets, plat, keep, rev):
@@ -1273,6 +1291,7 @@ def cmd_publish(a):
             source = publish_source(gh, run_id, rev)
             allowed_runs = {run_id, source}
             staged = {}
+            to_fetch = []
             for plat in PLATFORMS:
                 art_id = os.environ.get(artifact_env(plat), "").strip()
                 if not art_id:
@@ -1280,16 +1299,22 @@ def cmd_publish(a):
                     continue  # its stage was skipped or failed: no package this run
                 into = os.path.join(work, plat)
                 os.mkdir(into)
-                try:
-                    staged[plat] = fetch_artifact(gh, plat, art_id, rev, allowed_runs, into)
-                except Fail as e:
-                    failed.append(plat)
-                    result[plat] = f"failed: {e}"
-                    warn("toolchain publish failed", f"{plat}: {e}")
-                except Exception as e:  # anything else about one platform never stops the others
-                    failed.append(plat)
-                    result[plat] = f"failed: unexpected {e.__class__.__name__}"
-                    warn("toolchain publish failed", f"{plat}: unexpected {e.__class__.__name__}: {_SP.redact_text(str(e))}")
+                to_fetch.append((plat, art_id, into))
+            if to_fetch:
+                with concurrent.futures.ThreadPoolExecutor(max_workers=min(5, len(to_fetch))) as pool:
+                    futs = [(plat, pool.submit(fetch_artifact, gh, plat, art_id, rev, allowed_runs, into))
+                            for plat, art_id, into in to_fetch]
+                    for plat, fut in futs:
+                        try:
+                            staged[plat] = fut.result()
+                        except Fail as e:
+                            failed.append(plat)
+                            result[plat] = f"failed: {e}"
+                            warn("toolchain publish failed", f"{plat}: {e}")
+                        except Exception as e:  # anything else about one platform never stops the others
+                            failed.append(plat)
+                            result[plat] = f"failed: unexpected {e.__class__.__name__}"
+                            warn("toolchain publish failed", f"{plat}: unexpected {e.__class__.__name__}: {_SP.redact_text(str(e))}")
         if not staged and not failed:
             warn("toolchain publish", f"nothing staged for {rev} (every bootstrap job skipped or failed its stage)")
             return 1
@@ -1307,15 +1332,100 @@ def cmd_publish(a):
         if a.dry_run:
             log(f"dry run: {len(ok)} package(s) pass the static checks, nothing uploaded")
             return 1 if failed else 0
-        for plat in sorted(ok):
-            try:
-                rel, assets, state = evaluate(gh, rev, plat)
+        if not ok:
+            return 1 if failed else 0
+        t_pub = time.time()
+        to_publish = []
+        rel, shared_assets = None, {}
+        try:
+            rel = get_release(gh, rev)
+            shared_assets = list_assets(gh, rel)
+            for plat in sorted(ok):
+                state = _asset_state(shared_assets, rev, plat)
                 if state.startswith("busy:"):
                     result[plat] = f"not published: {state.split(':', 1)[1]}"
                     notice("toolchain not published", f"{plat}: {state.split(':', 1)[1]}")
-                    continue
-                publish(gh, rel, assets, rev, plat, ok[plat], a.keep)
+                else:
+                    to_publish.append(plat)
+            if rel is None and to_publish:
+                rel = ensure_release(gh, rev)
+                shared_assets = list_assets(gh, rel)
+                still_ready = []
+                for plat in to_publish:
+                    state = _asset_state(shared_assets, rev, plat)
+                    if state.startswith("busy:"):
+                        result[plat] = f"not published: {state.split(':', 1)[1]}"
+                        notice("toolchain not published", f"{plat}: {state.split(':', 1)[1]}")
+                    else:
+                        still_ready.append(plat)
+                to_publish = still_ready
+        except Exception as e:
+            why_short = e if isinstance(e, Fail) else f"unexpected {e.__class__.__name__}"
+            why = e if isinstance(e, Fail) else f"unexpected {e.__class__.__name__}: {_SP.redact_text(str(e))}"
+            for plat in sorted(ok):
+                if plat not in result:
+                    failed.append(plat)
+                    result[plat] = f"failed: {why_short}"
+                    warn("toolchain publish failed", f"{plat}: {why} (downstream fetches of this commit miss and bootstrap from source)")
+            return 1
+        uploaded = {}
+        if to_publish:
+            def do_upload(plat):
+                msgs = []
+                info = _upload_platform(gh, rel, dict(shared_assets), rev, plat, ok[plat], say=msgs.append)
+                return info, msgs
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=min(5, len(to_publish))) as pool:
+                futs = [(plat, pool.submit(do_upload, plat)) for plat in to_publish]
+                for plat, fut in futs:
+                    try:
+                        info, msgs = fut.result()
+                        for m in msgs:
+                            log(m)
+                        uploaded[plat] = info
+                    except Exception as e:  # this platform only
+                        failed.append(plat)
+                        result[plat] = f"failed: {e if isinstance(e, Fail) else 'unexpected ' + e.__class__.__name__}"
+                        why = e if isinstance(e, Fail) else f"unexpected {e.__class__.__name__}: {_SP.redact_text(str(e))}"
+                        warn("toolchain publish failed", f"{plat}: {why} (downstream fetches of this commit miss and bootstrap from source)")
+        verified = {}
+        if uploaded:
+            try:
+                fresh_assets = list_assets(gh, rel)
+            except Exception as e:
+                why_short = e if isinstance(e, Fail) else f"unexpected {e.__class__.__name__}"
+                why = e if isinstance(e, Fail) else f"unexpected {e.__class__.__name__}: {_SP.redact_text(str(e))}"
+                for plat in sorted(uploaded):
+                    failed.append(plat)
+                    result[plat] = f"failed: {why_short}"
+                    warn("toolchain publish failed", f"{plat}: {why} (downstream fetches of this commit miss and bootstrap from source)")
+                return 1
+
+            def do_verify(plat):
+                archive, sha_name, want = uploaded[plat]
+                msgs = []
+                _verify_assets(fresh_assets, archive, sha_name, want, say=msgs.append)
+                return msgs
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=min(5, len(uploaded))) as pool:
+                futs = [(plat, pool.submit(do_verify, plat)) for plat in sorted(uploaded)]
+                for plat, fut in futs:
+                    try:
+                        for m in fut.result():
+                            log(m)
+                        verified[plat] = uploaded[plat][0]
+                    except Exception as e:  # this platform only
+                        failed.append(plat)
+                        result[plat] = f"failed: {e if isinstance(e, Fail) else 'unexpected ' + e.__class__.__name__}"
+                        why = e if isinstance(e, Fail) else f"unexpected {e.__class__.__name__}: {_SP.redact_text(str(e))}"
+                        warn("toolchain publish failed", f"{plat}: {why} (downstream fetches of this commit miss and bootstrap from source)")
+        for plat in sorted(verified):
+            archive = verified[plat]
+            try:
+                pruned = prune(gh, fresh_assets, plat, a.keep, rev)
                 result[plat] = "published"
+                log(f"publish done in {time.time() - t_pub:.1f}s ({gh.calls} API calls, pruned {pruned} assets): "
+                    f"https://github.com/{gh.repo}/releases/download/{release_tag(rev)}/{archive}")
             except Exception as e:  # this platform only
                 failed.append(plat)
                 result[plat] = f"failed: {e if isinstance(e, Fail) else 'unexpected ' + e.__class__.__name__}"
