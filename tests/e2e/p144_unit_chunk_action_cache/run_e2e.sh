@@ -27,6 +27,7 @@
 #        pinned by an in-flight build paused before linking (POSIX FIFO).
 #      - Newline in `PION_CACHE_DIR` succeeds identically on `--jobs 4` (POSIX).
 set -eu
+. "$(dirname -- "$0")/../lib.sh"
 
 PIONC="${1:-}"
 if [ -z "$PIONC" ]; then
@@ -80,14 +81,16 @@ shard_has() {
 strip_cr() {
   tr -d '\r'
 }
+CR="$(printf '\r')"
 
 TMP_DIR="$(mktemp -d)"
+FIX_DIR="$TMP_DIR"
 ACTIVE_FIFO_RELEASE=""
 ACTIVE_BG_PID=""
 release_fifo_nonblock() {
   _rf="$1"
   [ -n "$_rf" ] && [ -p "$_rf" ] || return 0
-  python3 - "$_rf" <<'PYEOF' >/dev/null 2>&1 || true
+  python3 -S - "$_rf" <<'PYEOF' >/dev/null 2>&1 || true
 import errno, os, sys
 try:
     fd = os.open(sys.argv[1], os.O_WRONLY | os.O_NONBLOCK)
@@ -100,7 +103,7 @@ finally:
 PYEOF
 }
 p144_wait_fifo() {
-  python3 - "$1" "$2" <<'PYEOF'
+  python3 -S - "$1" "$2" <<'PYEOF'
 import errno, os, select, sys, time
 fifo, pid = sys.argv[1], int(sys.argv[2])
 rfd = os.open(fifo, os.O_RDONLY | os.O_NONBLOCK)
@@ -131,14 +134,17 @@ finally:
 sys.stdout.write(buf.decode("utf-8", errors="replace").splitlines()[0] + "\n")
 PYEOF
 }
-cleanup_tmp() {
+p144_sub_cleanup() {
   release_fifo_nonblock "$ACTIVE_FIFO_RELEASE"
   if [ -n "$ACTIVE_BG_PID" ]; then
     kill "$ACTIVE_BG_PID" >/dev/null 2>&1 || true
     wait "$ACTIVE_BG_PID" >/dev/null 2>&1 || true
   fi
-  chmod -R u+rwx "$TMP_DIR" 2>/dev/null || true
-  rm -rf "$TMP_DIR"
+}
+cleanup_tmp() {
+  p144_sub_cleanup
+  chmod -R u+rwx "$FIX_DIR" 2>/dev/null || true
+  rm -rf "$FIX_DIR"
 }
 trap cleanup_tmp EXIT
 export PION_CACHE_DIR="$TMP_DIR/cas"
@@ -206,7 +212,7 @@ pub fn main(world : World) -> Int {
 }
 PION
   PION_CACHE_DIR="$TMP_DIR/cas_dollar_probe" "$PIONC" build --emit-ssa "$TMP_DIR/dollar_probe.ssa" -o "$TMP_DIR/dollar_probe_bin" "$TMP_DIR/dollar_probe" > /dev/null
-  DOLLAR_LOCAL_SYM="$(python3 - "$TMP_DIR/dollar_probe.ssa" <<'PY'
+  DOLLAR_LOCAL_SYM="$(python3 -S - "$TMP_DIR/dollar_probe.ssa" <<'PY'
 import re, sys
 txt = open(sys.argv[1], "r", encoding="utf-8", errors="ignore").read()
 m = re.search(r'\bdata \$(pion_str_[0-9a-zA-Z_]+_hdr)\b', txt)
@@ -216,7 +222,7 @@ PY
 )"
 }
 
-EVICT_DIR="$TMP_DIR/evictor_pkg"
+EVICT_DIR="$FIX_DIR/evictor_pkg"
 setup_evictor_pkg() {
   if [ -f "$EVICT_DIR/pion.toml" ]; then
     return 0
@@ -235,12 +241,13 @@ pub fn main(world : World) -> Int {
 PION
 }
 
+CC_BARRIER="$FIX_DIR/cc_barrier.sh"
 setup_cc_barrier() {
-  if [ -x "$TMP_DIR/cc_barrier.sh" ]; then
+  if [ -x "$CC_BARRIER" ]; then
     return 0
   fi
   REAL_CC="${CC:-cc}"
-  cat > "$TMP_DIR/cc_barrier.sh" <<CCWRAP
+  cat > "$CC_BARRIER" <<CCWRAP
 #!/bin/sh
 if [ -n "\${UNIT_CC_BARRIER:-}" ] && [ ! -f "\$UNIT_CC_BARRIER/fired" ]; then
   for _a in "\$@"; do
@@ -256,10 +263,10 @@ if [ -n "\${UNIT_CC_BARRIER:-}" ] && [ ! -f "\$UNIT_CC_BARRIER/fired" ]; then
 fi
 exec "$REAL_CC" "\$@"
 CCWRAP
-  chmod +x "$TMP_DIR/cc_barrier.sh"
+  chmod +x "$CC_BARRIER"
 }
 
-WS_DIR="$TMP_DIR/ws"
+WS_DIR="$FIX_DIR/ws"
 setup_ws() {
   _ws_last="$1"
   _ws_early="$2"
@@ -319,7 +326,7 @@ PION
 # gen.pion: 2400 functions (half private, with their own string data) so the
 # unit's SSA is well past the 4 MiB chunk threshold.
 gen() {
-  python3 - "$1" "${2:-0}" "${3:-}" "${4:-}" <<'PY'
+  python3 -S - "$1" "${2:-0}" "${3:-}" "${4:-}" <<'PY'
 import sys
 last = int(sys.argv[1])
 early = int(sys.argv[2])
@@ -381,13 +388,18 @@ sys.stdout.write("".join(out))
 PY
 }
 
+LIB_DIR="$FIX_DIR/lib"
 setup_lib() {
-  if [ -f "$TMP_DIR/lib/extra.pion" ]; then
+  if [ -f "$LIB_DIR/extra.pion" ]; then
     return 0
   fi
-  mkdir -p "$TMP_DIR/lib"
-  gen 12345 77 > "$TMP_DIR/lib/gen.pion"
-  cat > "$TMP_DIR/lib/extra.pion" <<'PION'
+  mkdir -p "$LIB_DIR"
+  if [ "${1:-}" = "reuse-app" ] && [ -f "$FIX_DIR/app/gen.pion" ]; then
+    cp "$FIX_DIR/app/gen.pion" "$LIB_DIR/gen.pion"
+  else
+    gen 12345 77 > "$LIB_DIR/gen.pion"
+  fi
+  cat > "$LIB_DIR/extra.pion" <<'PION'
 pub fn lib_extra(x : Int) -> Int {
   gen_all(x) + 1
 }
@@ -395,7 +407,7 @@ PION
 }
 
 expected_ws_out() {
-  python3 - "$1" "$2" <<'PY'
+  python3 -S - "$1" "$2" <<'PY'
 import sys
 last, early = int(sys.argv[1]), int(sys.argv[2])
 def gen_all(l, e, mode, x=1):
@@ -454,7 +466,7 @@ build_pair "$TMP_DIR/app1"
 OUT1="$("$TMP_DIR/app1" | strip_cr)"
 REF1="$("$TMP_DIR/ref" | strip_cr)"
 [ "$OUT1" = "$REF1" ] || fail "split build output ($OUT1) != unsplit reference ($REF1)"
-python3 - "$OBJ" "$TMP_DIR" <<'PY'
+python3 -S - "$OBJ" "$TMP_DIR" <<'PY'
 import os, sys
 sys.path.insert(0, sys.argv[2])
 from objs_helper import parse_objs_v2
@@ -475,7 +487,7 @@ PY
 # package prefix like any chunk-crossing local): one chunk defines it, every
 # other chunk with an exhaustive match references it.
 if command -v nm >/dev/null 2>&1 && [ "$IS_WIN" = 0 ]; then
-  python3 - "$OBJ" "$TMP_DIR" <<'PY'
+  python3 -S - "$OBJ" "$TMP_DIR" <<'PY'
 import os, subprocess, sys
 sys.path.insert(0, sys.argv[2])
 from objs_helper import parse_objs_v2
@@ -509,7 +521,7 @@ echo "cold: $OUT1, $N1 objects"
 [ "$(nobj)" = "$N1" ] || fail "warm rebuild created objects ($N1 -> $(nobj))"
 
 # 3. Edit the last function: only the chunks whose SSA changed recompile.
-CHUNKS="$(python3 - "$OBJ" "$TMP_DIR" <<'PY'
+CHUNKS="$(python3 -S - "$OBJ" "$TMP_DIR" <<'PY'
 import os, sys
 sys.path.insert(0, sys.argv[2])
 from objs_helper import keys_of
@@ -543,7 +555,7 @@ echo "early edit: $OUT3B, $NEW3B new objects for a unit of $CHUNKS chunks"
 OUT3="$OUT3B"
 
 # 4a. A chunk object evicted behind the manifest's back is rebuilt.
-VICTIM="$(python3 - "$OBJ" "$TMP_DIR" <<'PY'
+VICTIM="$(python3 -S - "$OBJ" "$TMP_DIR" <<'PY'
 import os, sys
 sys.path.insert(0, sys.argv[2])
 from objs_helper import keys_of
@@ -568,7 +580,7 @@ for m in "$OBJ"/*.objs; do
 done
 "$PIONC" build -o "$TMP_DIR/app5" "$TMP_DIR/app"
 [ "$("$TMP_DIR/app5" | strip_cr)" = "$OUT3" ] || fail "rebuild after corrupt manifests changed the output"
-python3 - "$OBJ" "$TMP_DIR" <<'PY'
+python3 -S - "$OBJ" "$TMP_DIR" <<'PY'
 import os, sys
 sys.path.insert(0, sys.argv[2])
 from objs_helper import parse_objs_v2
@@ -584,11 +596,13 @@ for m in os.listdir(obj):
 assert len(valid) == 2, f"expected the 2 current unit manifests rewritten as objs-v2, got {valid}"
 PY
 
-# 5. No `main`: one object per unit.
-setup_lib
-LIB_CAS="$TMP_DIR/cas_lib"
-PION_CACHE_DIR="$LIB_CAS" "$PIONC" build "$TMP_DIR/lib" > /dev/null
-python3 - "$LIB_CAS/obj" "$TMP_DIR" <<'PY'
+# 5. No `main`: one object per unit (app/gen.pion already holds gen 12345 77).
+setup_lib reuse-app
+s0_lib_case() {
+  [ "$TMP_DIR" = "$FIX_DIR" ] || trap p144_sub_cleanup EXIT
+  LIB_CAS="$TMP_DIR/cas_lib"
+  PION_CACHE_DIR="$LIB_CAS" "$PIONC" build "$LIB_DIR" > /dev/null
+  python3 -S - "$LIB_CAS/obj" "$FIX_DIR" <<'PY'
 import os, sys
 sys.path.insert(0, sys.argv[2])
 from objs_helper import keys_of
@@ -599,12 +613,12 @@ for m in mans:
     keys = keys_of(os.path.join(obj, m))
     assert len(keys) == 1, f"library unit {m} was split: {keys}"
 PY
+}
 
-# 5b / 6j3-6j4. POSIX-only unit (`nw > 1`) pin protection & no-main library delivery contract.
-if [ "$IS_WIN" -eq 0 ] && command -v mkfifo >/dev/null 2>&1; then
-  setup_evictor_pkg
-  setup_cc_barrier
-
+# 5b / 6j3. POSIX-only unit (`nw > 1`) pin protection.
+s0_pin_case() {
+  [ "$IS_WIN" -eq 0 ] && command -v mkfifo >/dev/null 2>&1 || return 0
+  [ "$TMP_DIR" = "$FIX_DIR" ] || trap p144_sub_cleanup EXIT
   # 6j3. Multi-file unit (`nw > 1`, `--jobs 4`) concurrent low-quota FIFO test:
   #      pause Build A right before linking via a `CC` wrapper while Build B
   #      aggressively prunes the shared CAS at 1 MiB.
@@ -612,8 +626,8 @@ if [ "$IS_WIN" -eq 0 ] && command -v mkfifo >/dev/null 2>&1; then
   UNIT_BAR="$TMP_DIR/unit_bar"
   mkdir -p "$UNIT_PIN_CAS" "$UNIT_BAR"
   mkfifo "$UNIT_BAR/ready.fifo" "$UNIT_BAR/release.fifo"
-  UNIT_CC_CAS="$UNIT_PIN_CAS" UNIT_CC_BARRIER="$UNIT_BAR" CC="$TMP_DIR/cc_barrier.sh" PION_CACHE_DIR="$UNIT_PIN_CAS" \
-    "$PIONC" build --jobs 4 -o "$TMP_DIR/unit_pin_a" "$TMP_DIR/app" >"$TMP_DIR/unit_pin_a.out" 2>"$TMP_DIR/unit_pin_a.err" &
+  UNIT_CC_CAS="$UNIT_PIN_CAS" UNIT_CC_BARRIER="$UNIT_BAR" CC="$CC_BARRIER" PION_CACHE_DIR="$UNIT_PIN_CAS" \
+    "$PIONC" build --jobs 4 -o "$TMP_DIR/unit_pin_a" "$FIX_DIR/app" >"$TMP_DIR/unit_pin_a.out" 2>"$TMP_DIR/unit_pin_a.err" &
   UNIT_A_PID="$!"
   ACTIVE_FIFO_RELEASE="$UNIT_BAR/release.fifo"
   ACTIVE_BG_PID="$UNIT_A_PID"
@@ -632,7 +646,12 @@ if [ "$IS_WIN" -eq 0 ] && command -v mkfifo >/dev/null 2>&1; then
   ACTIVE_BG_PID=""
   [ "$("$TMP_DIR/unit_pin_a" | strip_cr)" = "$OUT3" ] || fail "multi-file unit nw>1 pinned build A output mismatch"
   echo "multi-file unit nw>1 concurrent low-quota pin protection: PASS"
+}
+if [ "$IS_WIN" -eq 0 ] && command -v mkfifo >/dev/null 2>&1; then
+  setup_evictor_pkg
+  setup_cc_barrier
 fi
+e2e_pair s0_lib_case s0_pin_case
 fi # shard_has 0
 
 if shard_has 1; then
@@ -665,7 +684,7 @@ esac
 # Verify actual worker dispatch on `--jobs 4` (2 parallel large deps),
 # exact byte-for-byte parity of ALL `.objs` manifests AND ALL `.o` objects
 # between `--jobs 4` and `--jobs 1`.
-WS_CHUNKS="$(python3 - "$WS_CAS4/obj" "$WS_CAS1/obj" "$WS_METRICS" "$TMP_DIR" <<'PY'
+WS_CHUNKS="$(python3 -S - "$WS_CAS4/obj" "$WS_CAS1/obj" "$WS_METRICS" "$TMP_DIR" <<'PY'
 import hashlib, json, os, sys
 sys.path.insert(0, sys.argv[4])
 from objs_helper import parse_objs_v2
@@ -703,7 +722,7 @@ WS_N1="$(ls -1 "$WS_CAS4/obj" | grep -c '\.o$' || true)"
 echo "ws cold: $WS_OUT4, $WS_N1 objects (2 split deps, >= $WS_CHUNKS chunks each + 1 app)"
 
 # Verify unmangled `$` C ABI symbols directly inside the split chunk objects.
-python3 - "$WS_CAS4/obj" "$DOLLAR_LOCAL_SYM" <<'PY'
+python3 -S - "$WS_CAS4/obj" "$DOLLAR_LOCAL_SYM" <<'PY'
 import os, sys
 obj = sys.argv[1]
 lsym = sys.argv[2].encode("ascii")
@@ -735,7 +754,7 @@ if grep -q ' MISS ' "$TMP_DIR/ws_warm.trace"; then
 fi
 # Capture big_a's normal-build manifest before 6c (SIMD-free packages share
 # `K0` across linked builds and `--emit-staticlib`).
-PREV_BIG_A_MAN="$(python3 - "$WS_CAS4/obj" "$TMP_DIR" "$DOLLAR_LOCAL_SYM" <<'PY'
+PREV_BIG_A_MAN="$(python3 -S - "$WS_CAS4/obj" "$TMP_DIR" "$DOLLAR_LOCAL_SYM" <<'PY'
 import os, sys
 sys.path.insert(0, sys.argv[2])
 from objs_helper import keys_of
@@ -759,7 +778,7 @@ PION_CACHE_DIR="$WS_CAS4" "$PIONC" build --jobs 1 --emit-obj "$TMP_DIR/big_a_sin
 # (harmless elsewhere).
 MallocPreScribble=1 PION_CACHE_DIR="$WS_CAS4" "$PIONC" build --jobs 4 --emit-staticlib "$TMP_DIR/lib_a2.a" "$WS_DIR/big_a"
 [ -s "$TMP_DIR/big_a_single.o" ] || fail "--emit-obj on big_a did not emit a single .o"
-python3 - "$TMP_DIR/lib_a1.a" "$TMP_DIR/lib_a2.a" <<'PY'
+python3 -S - "$TMP_DIR/lib_a1.a" "$TMP_DIR/lib_a2.a" <<'PY'
 import hashlib, sys
 b1 = open(sys.argv[1], "rb").read()
 b2 = open(sys.argv[2], "rb").read()
@@ -809,7 +828,7 @@ PY
 #     zero `*.ssa.tmp.*` files inside `obj/`.
 PION_KEEP_NATIVE_SSA=1 PION_CACHE_DIR="$WS_CAS4" "$PIONC" build --jobs 4 -o "$TMP_DIR/ws_keep_ssa" "$WS_DIR/app"
 [ "$("$TMP_DIR/ws_keep_ssa" | strip_cr)" = "$WS_OUT4" ] || fail "keep_native_ssa build output changed"
-python3 - "$WS_CAS4" <<'PY'
+python3 -S - "$WS_CAS4" <<'PY'
 import os, sys
 cas = sys.argv[1]
 ssas = [f for f in os.listdir(os.path.join(cas, "ssa")) if f.endswith(".ssa") and os.path.getsize(os.path.join(cas, "ssa", f)) > 0]
@@ -820,41 +839,38 @@ PY
 
 # 6e. Late edit in `big_a`: only changed chunk(s) of `big_a` recompile; save
 #     previous manifest to test stale-manifest swap rejection in 6f.
-PREV_MANS="$(python3 - "$WS_CAS4/obj" <<'PY'
+python3 -S - "$WS_CAS4/obj" "$PREV_BIG_A_MAN" "$FIX_DIR" <<'PY' > "$TMP_DIR/p144_meta.out"
 import os, sys
-print(" ".join(sorted(f for f in os.listdir(sys.argv[1]) if f.endswith(".objs"))))
-PY
-)"
-cp "$WS_CAS4/obj/$PREV_BIG_A_MAN" "$TMP_DIR/stale_big_a.objs"
-WS_PREV_KEYS="$(python3 - "$WS_CAS4/obj/$PREV_BIG_A_MAN" "$TMP_DIR" <<'PY'
-import sys
-sys.path.insert(0, sys.argv[2])
+sys.stdout.reconfigure(newline="\n")
+sys.path.insert(0, sys.argv[3])
 from objs_helper import keys_of
-print(" ".join(keys_of(sys.argv[1])))
+obj, man = sys.argv[1], sys.argv[2]
+print(" ".join(sorted(f for f in os.listdir(obj) if f.endswith(".objs"))))
+print(" ".join(keys_of(os.path.join(obj, man))))
 PY
-)"
+{ IFS= read -r PREV_MANS; IFS= read -r WS_PREV_KEYS; } < "$TMP_DIR/p144_meta.out"
+PREV_MANS="${PREV_MANS%"$CR"}"
+WS_PREV_KEYS="${WS_PREV_KEYS%"$CR"}"
+cp "$WS_CAS4/obj/$PREV_BIG_A_MAN" "$TMP_DIR/stale_big_a.objs"
 gen 12345 0 "$DOLLAR_LOCAL_SYM" "caller" > "$WS_DIR/big_a/src/lib.pion"
 PION_CACHE_DIR="$WS_CAS4" "$PIONC" build --jobs 4 -o "$TMP_DIR/ws_app4_edit" "$WS_DIR/app"
 WS_OUT_EDIT="$("$TMP_DIR/ws_app4_edit" | strip_cr)"
 [ "$WS_OUT_EDIT" != "$WS_OUT4" ] || fail "ws late edit did not change output"
-CUR_BIG_A_MAN="$(python3 - "$WS_CAS4/obj" "$PREV_MANS" <<'PY'
+python3 -S - "$WS_CAS4/obj" "$PREV_MANS" "$WS_PREV_KEYS" "$FIX_DIR" <<'PY' > "$TMP_DIR/p144_meta.out"
 import os, sys
-obj = sys.argv[1]
-prev = set(sys.argv[2].split())
-added = sorted(f for f in os.listdir(obj) if f.endswith(".objs") and f not in prev)
-assert len(added) == 1, f"expected 1 new .objs after editing big_a, got {added}"
-print(added[0])
-PY
-)"
-WS_NEW_EDIT="$(python3 - "$WS_CAS4/obj/$CUR_BIG_A_MAN" "$WS_PREV_KEYS" "$TMP_DIR" <<'PY'
-import sys
-sys.path.insert(0, sys.argv[3])
+sys.stdout.reconfigure(newline="\n")
+sys.path.insert(0, sys.argv[4])
 from objs_helper import keys_of
-prev = set(sys.argv[2].split())
-cur = keys_of(sys.argv[1])
-print(len([k for k in cur if k not in prev]))
+obj, prev_mans, prev_keys = sys.argv[1], set(sys.argv[2].split()), set(sys.argv[3].split())
+added = sorted(f for f in os.listdir(obj) if f.endswith(".objs") and f not in prev_mans)
+assert len(added) == 1, f"expected 1 new .objs after editing big_a, got {added}"
+cur = keys_of(os.path.join(obj, added[0]))
+print(added[0])
+print(len([k for k in cur if k not in prev_keys]))
 PY
-)"
+{ IFS= read -r CUR_BIG_A_MAN; IFS= read -r WS_NEW_EDIT; } < "$TMP_DIR/p144_meta.out"
+CUR_BIG_A_MAN="${CUR_BIG_A_MAN%"$CR"}"
+WS_NEW_EDIT="${WS_NEW_EDIT%"$CR"}"
 echo "ws late edit: $WS_OUT_EDIT, $WS_NEW_EDIT new chunks in big_a"
 [ "$WS_NEW_EDIT" -ge 1 ] && [ "$WS_NEW_EDIT" -lt "$WS_CHUNKS" ] || fail "ws late edit recompiled $WS_NEW_EDIT chunks, expected 1..$((WS_CHUNKS - 1))"
 
@@ -865,54 +881,46 @@ PION_CACHE_DIR="$WS_CAS4" "$PIONC" build --jobs 4 -o "$TMP_DIR/ws_app4_stale_swa
 [ "$("$TMP_DIR/ws_app4_stale_swap" | strip_cr)" = "$WS_OUT_EDIT" ] || fail "stale .objs manifest silently linked old code!"
 
 # 6g. Early edit in `big_a` (new string literal + closure): <= 2 chunks recompile.
-PREV_MANS2="$(python3 - "$WS_CAS4/obj" <<'PY'
+python3 -S - "$WS_CAS4/obj" "$CUR_BIG_A_MAN" "$FIX_DIR" <<'PY' > "$TMP_DIR/p144_meta.out"
 import os, sys
-print(" ".join(sorted(f for f in os.listdir(sys.argv[1]) if f.endswith(".objs"))))
-PY
-)"
-WS_PREV_KEYS2="$(python3 - "$WS_CAS4/obj/$CUR_BIG_A_MAN" "$TMP_DIR" <<'PY'
-import sys
-sys.path.insert(0, sys.argv[2])
+sys.stdout.reconfigure(newline="\n")
+sys.path.insert(0, sys.argv[3])
 from objs_helper import keys_of
-print(" ".join(keys_of(sys.argv[1])))
+obj, man = sys.argv[1], sys.argv[2]
+print(" ".join(sorted(f for f in os.listdir(obj) if f.endswith(".objs"))))
+print(" ".join(keys_of(os.path.join(obj, man))))
 PY
-)"
+{ IFS= read -r PREV_MANS2; IFS= read -r WS_PREV_KEYS2; } < "$TMP_DIR/p144_meta.out"
+PREV_MANS2="${PREV_MANS2%"$CR"}"
+WS_PREV_KEYS2="${WS_PREV_KEYS2%"$CR"}"
 gen 12345 77 "$DOLLAR_LOCAL_SYM" "caller" > "$WS_DIR/big_a/src/lib.pion"
 PION_CACHE_DIR="$WS_CAS4" "$PIONC" build --jobs 4 -o "$TMP_DIR/ws_app4_early" "$WS_DIR/app"
 WS_OUT_EARLY="$("$TMP_DIR/ws_app4_early" | strip_cr)"
 WS_EXPECTED_EARLY="$(expected_ws_out 12345 77)"
 [ "$WS_OUT_EARLY" != "$WS_OUT_EDIT" ] || fail "ws early edit did not change output"
 [ "$WS_OUT_EARLY" = "$WS_EXPECTED_EARLY" ] || fail "ws early edit ($WS_OUT_EARLY) != expected ($WS_EXPECTED_EARLY)"
-EARLY_MAN="$(python3 - "$WS_CAS4/obj" "$PREV_MANS2" <<'PY'
+python3 -S - "$WS_CAS4/obj" "$PREV_MANS2" "$WS_PREV_KEYS2" "$FIX_DIR" <<'PY' > "$TMP_DIR/p144_meta.out"
 import os, sys
-obj = sys.argv[1]
-prev = set(sys.argv[2].split())
-added = sorted(f for f in os.listdir(obj) if f.endswith(".objs") and f not in prev)
-assert len(added) == 1, f"expected 1 new .objs after early-editing big_a, got {added}"
-print(added[0])
-PY
-)"
-WS_NEW_EARLY="$(python3 - "$WS_CAS4/obj/$EARLY_MAN" "$WS_PREV_KEYS2" "$TMP_DIR" <<'PY'
-import sys
-sys.path.insert(0, sys.argv[3])
+sys.stdout.reconfigure(newline="\n")
+sys.path.insert(0, sys.argv[4])
 from objs_helper import keys_of
-prev = set(sys.argv[2].split())
-cur = keys_of(sys.argv[1])
-print(len([k for k in cur if k not in prev]))
+obj, prev_mans, prev_keys = sys.argv[1], set(sys.argv[2].split()), set(sys.argv[3].split())
+added = sorted(f for f in os.listdir(obj) if f.endswith(".objs") and f not in prev_mans)
+assert len(added) == 1, f"expected 1 new .objs after early-editing big_a, got {added}"
+cur = keys_of(os.path.join(obj, added[0]))
+print(added[0])
+print(len([k for k in cur if k not in prev_keys]))
+print(cur[-1])
 PY
-)"
+{ IFS= read -r EARLY_MAN; IFS= read -r WS_NEW_EARLY; IFS= read -r WS_VICTIM; } < "$TMP_DIR/p144_meta.out"
+EARLY_MAN="${EARLY_MAN%"$CR"}"
+WS_NEW_EARLY="${WS_NEW_EARLY%"$CR"}"
+WS_VICTIM="${WS_VICTIM%"$CR"}"
 echo "ws early edit: $WS_OUT_EARLY, $WS_NEW_EARLY new chunks in big_a"
 [ "$WS_NEW_EARLY" -ge 1 ] && [ "$WS_NEW_EARLY" -le 2 ] || fail "ws early edit recompiled $WS_NEW_EARLY chunks, expected 1..2"
 
 # 6h. Evicted chunk, 12-byte truncated chunk, AND same-size 1-byte bit-flipped
 #     chunk MUST all self-heal on the very first rebuild!
-WS_VICTIM="$(python3 - "$WS_CAS4/obj/$EARLY_MAN" "$TMP_DIR" <<'PY'
-import sys
-sys.path.insert(0, sys.argv[2])
-from objs_helper import keys_of
-print(keys_of(sys.argv[1])[-1])
-PY
-)"
 rm -f "$WS_CAS4/obj/$WS_VICTIM.o"
 PION_CACHE_DIR="$WS_CAS4" "$PIONC" build --jobs 4 -o "$TMP_DIR/ws_app4_evict" "$WS_DIR/app"
 [ "$("$TMP_DIR/ws_app4_evict" | strip_cr)" = "$WS_OUT_EARLY" ] || fail "ws rebuild after evicted chunk changed output"
@@ -922,13 +930,10 @@ PION_CACHE_DIR="$WS_CAS4" "$PIONC" build --jobs 4 -o "$TMP_DIR/ws_app4_evict" "$
 printf '123456789012' > "$WS_CAS4/obj/$WS_VICTIM.o"
 PION_CACHE_DIR="$WS_CAS4" "$PIONC" build --jobs 4 -o "$TMP_DIR/ws_app4_trunc" "$WS_DIR/app"
 [ "$("$TMP_DIR/ws_app4_trunc" | strip_cr)" = "$WS_OUT_EARLY" ] || fail "ws rebuild after 12B truncated chunk failed"
-python3 - "$WS_CAS4/obj/$WS_VICTIM.o" <<'PY'
-import os, sys
-assert os.path.getsize(sys.argv[1]) >= 64, "truncated chunk did not self-heal"
-PY
+[ "$(wc -c < "$WS_CAS4/obj/$WS_VICTIM.o" | tr -d ' \t\r')" -ge 64 ] || fail "truncated chunk did not self-heal"
 
 # Same-size 1-byte bit-flip self-heal:
-python3 - "$WS_CAS4/obj/$WS_VICTIM.o" <<'PY'
+python3 -S - "$WS_CAS4/obj/$WS_VICTIM.o" <<'PY'
 import sys
 p = sys.argv[1]
 b = bytearray(open(p, "rb").read())
@@ -940,7 +945,7 @@ PION_CACHE_DIR="$WS_CAS4" "$PIONC" build --jobs 4 -o "$TMP_DIR/ws_app4_flip" "$W
 # Verify the rewritten `objs-v2` manifest SHA matches the actual disk `.o` SHA
 # (no stale in-process sha_memo written back) AND the immediate next rebuild is
 # a 100% warm HIT (zero QBE invocations).
-python3 - "$WS_CAS4/obj" "$EARLY_MAN" "$TMP_DIR" <<'PY'
+python3 -S - "$WS_CAS4/obj" "$EARLY_MAN" "$TMP_DIR" <<'PY'
 import hashlib, os, sys
 sys.path.insert(0, sys.argv[3])
 from objs_helper import parse_objs_v2
@@ -961,7 +966,7 @@ echo "$WARM_AFTER_FLIP" | grep -q 'pkg=big_b HIT' || fail "expected big_b HIT im
 
 # 6h2. Coexisting missing chunk + same-size bit-flipped chunk under the SAME
 #      package key MUST both self-heal in a single rebuild (no `all_ok &&` short-circuit).
-python3 - "$WS_CAS4/obj" "$EARLY_MAN" "$TMP_DIR" <<'PY'
+python3 -S - "$WS_CAS4/obj" "$EARLY_MAN" "$TMP_DIR" <<'PY'
 import os, sys
 sys.path.insert(0, sys.argv[3])
 from objs_helper import keys_of
@@ -985,8 +990,9 @@ echo "$WARM_AFTER_COEXIST" | grep -q 'pkg=big_a HIT' || fail "expected big_a HIT
 #      truncating chunk 1 (>= 64 B) and then editing the LAST function of big_a
 #      changes pkg_key; `.cmeta` verification MUST reject the 128 B corrupt chunk
 #      and recompile it on the very first build instead of baking 128 into objs-v2.
-TRUNC_CHUNK="$(python3 - "$WS_CAS4/obj" "$EARLY_MAN" "$TMP_DIR" <<'PY'
+python3 -S - "$WS_CAS4/obj" "$EARLY_MAN" "$FIX_DIR" <<'PY' > "$TMP_DIR/p144_meta.out"
 import os, sys
+sys.stdout.reconfigure(newline="\n")
 sys.path.insert(0, sys.argv[3])
 from objs_helper import keys_of
 obj, man = sys.argv[1], sys.argv[2]
@@ -998,18 +1004,17 @@ assert orig_sz > 1024, f"expected large chunk, got {orig_sz}"
 with open(p, "r+b") as f:
     f.truncate(128)
 print(target)
+print(" ".join(sorted(f for f in os.listdir(obj) if f.endswith(".objs"))))
 PY
-)"
-PREV_MANS3="$(python3 - "$WS_CAS4/obj" <<'PY'
-import os, sys
-print(" ".join(sorted(f for f in os.listdir(sys.argv[1]) if f.endswith(".objs"))))
-PY
-)"
+{ IFS= read -r TRUNC_CHUNK; IFS= read -r PREV_MANS3; } < "$TMP_DIR/p144_meta.out"
+TRUNC_CHUNK="${TRUNC_CHUNK%"$CR"}"
+PREV_MANS3="${PREV_MANS3%"$CR"}"
+cp "$WS_DIR/big_a/src/lib.pion" "$TMP_DIR/big_a_12345_77.pion"
 gen 54321 77 "$DOLLAR_LOCAL_SYM" "caller" > "$WS_DIR/big_a/src/lib.pion"
 PION_CACHE_DIR="$WS_CAS4" "$PIONC" build --jobs 4 -o "$TMP_DIR/ws_app4_xpkg_trunc" "$WS_DIR/app"
 WS_OUT_XPKG="$("$TMP_DIR/ws_app4_xpkg_trunc" | strip_cr)"
 [ "$WS_OUT_XPKG" != "$WS_OUT_EARLY" ] || fail "cross-pkg-key edit did not change output"
-python3 - "$WS_CAS4/obj" "$PREV_MANS3" "$TRUNC_CHUNK" "$TMP_DIR" <<'PY'
+python3 -S - "$WS_CAS4/obj" "$PREV_MANS3" "$TRUNC_CHUNK" "$TMP_DIR" <<'PY'
 import hashlib, os, sys
 sys.path.insert(0, sys.argv[4])
 from objs_helper import parse_objs_v2
@@ -1030,7 +1035,7 @@ assert found, f"expected healed chunk {trunc_k} in new manifest {added[0]}"
 PY
 echo "ws cross-pkg-key 128B truncated chunk self-heal: PASS"
 # Restore big_a to (12345, 77) for the remaining sections expecting WS_OUT_EARLY.
-gen 12345 77 "$DOLLAR_LOCAL_SYM" "caller" > "$WS_DIR/big_a/src/lib.pion"
+mv "$TMP_DIR/big_a_12345_77.pion" "$WS_DIR/big_a/src/lib.pion"
 
 # 6i. `pionc test` and `pionc cache prune` work cleanly with split workspaces.
 PION_CACHE_DIR="$WS_CAS4" "$PIONC" test --jobs 4 "$WS_DIR/app" > /dev/null
@@ -1038,14 +1043,17 @@ PION_CACHE_DIR="$WS_CAS4" "$PIONC" cache prune > /dev/null
 fi # shard_has 1
 
 if shard_has 2; then
-# 6j. POSIX-only: concurrent low-quota build (`PION_CACHE_MAX_MB=1`) MUST NOT
-#     evict chunks published by an in-flight build paused before linking.
 if [ "$IS_WIN" -eq 0 ]; then
   setup_ws 12345 77
   [ -n "$WS_EXPECTED_EARLY" ] || WS_EXPECTED_EARLY="$(expected_ws_out 12345 77)"
+  if command -v mkfifo >/dev/null 2>&1; then
+    setup_evictor_pkg
+  fi
+  setup_lib
 fi
-if [ "$IS_WIN" -eq 0 ] && command -v mkfifo >/dev/null 2>&1; then
-  setup_evictor_pkg
+s2_half_a() {
+  [ "$TMP_DIR" = "$FIX_DIR" ] || trap p144_sub_cleanup EXIT
+  if [ "$IS_WIN" -eq 0 ] && command -v mkfifo >/dev/null 2>&1; then
   PIN_CAS="$TMP_DIR/cas_pin_race"
   BAR_DIR="$TMP_DIR/sf_barrier"
   mkdir -p "$PIN_CAS" "$BAR_DIR"
@@ -1060,7 +1068,7 @@ if [ "$IS_WIN" -eq 0 ] && command -v mkfifo >/dev/null 2>&1; then
   # Wait until Build A finishes compiling big_a & big_b chunks and pauses before `app`.
   _PA_PID="$(p144_wait_fifo "$BAR_DIR/ready.fifo" "$PIN_A_PID")" || fail "pinned build A failed before ready barrier"
   # Verify Build A already flushed its chunk keys to a live persistent pin file.
-  python3 - "$PIN_CAS/pins" <<'PY'
+  python3 -S - "$PIN_CAS/pins" <<'PY'
 import os, sys
 pdir = sys.argv[1]
 pins = [f for f in os.listdir(pdir) if f.endswith(".pin") and os.path.getsize(os.path.join(pdir, f)) > 0]
@@ -1113,7 +1121,7 @@ PY
   _RO_PID="$(p144_wait_fifo "$RO_BAR_DIR/ready.fifo" "$RO_A_PID")" || fail "unpinnable build A failed before ready barrier"
   # While Build A is paused, verify NO unpinned `.o`/`.objs` were published to shared obj/
   # and NO private `.tmp.` files were left in shared obj/.
-  python3 - "$RO_PIN_CAS" <<'PY'
+  python3 -S - "$RO_PIN_CAS" <<'PY'
 import os, sys
 cas = sys.argv[1]
 d = os.path.join(cas, "obj")
@@ -1144,7 +1152,7 @@ PY
   if [ -n "$WS_OUT_EARLY" ]; then
     [ "$WS_RO_PIN_A_OUT" = "$WS_OUT_EARLY" ] || fail "unpinnable pins build A output mismatch"
   fi
-  python3 - "$RO_PIN_CAS" <<'PY'
+  python3 -S - "$RO_PIN_CAS" <<'PY'
 import os, sys
 cas = sys.argv[1]
 d = os.path.join(cas, "obj")
@@ -1158,6 +1166,19 @@ if os.path.isdir(pdir):
 PY
   echo "ws unpinnable pins private stage under low-quota eviction: PASS"
 
+  fi
+# 6k. POSIX-only: embedded newline in `PION_CACHE_DIR` succeeds on `--jobs 4`.
+if [ "$IS_WIN" -eq 0 ]; then
+  NL_CAS="$(printf '%s/cas_nl\npart2' "$TMP_DIR")"
+  mkdir -p "$NL_CAS"
+  PION_CACHE_DIR="$NL_CAS" "$PIONC" build --jobs 4 --emit-staticlib "$TMP_DIR/lib_nl.a" "$WS_DIR/big_a"
+  [ -s "$TMP_DIR/lib_nl.a" ] || fail "newline PION_CACHE_DIR failed on --jobs 4"
+  echo "ws newline PION_CACHE_DIR --jobs 4: PASS"
+fi
+}
+s2_half_b() {
+  [ "$TMP_DIR" = "$FIX_DIR" ] || trap p144_sub_cleanup EXIT
+  if [ "$IS_WIN" -eq 0 ] && command -v mkfifo >/dev/null 2>&1; then
   # 6b-noexec. POSIX-only: copy QBE to a non-executable path with the same content SHA-256;
   # cold build primes CAS, then chmod 0444 proves warm rebuild NEVER execs QBE.
   # Runs before 6j2b so SYM_CAS can clone the primed objects instead of cold-building twice.
@@ -1196,7 +1217,7 @@ PY
   fi
   PION_CACHE_DIR="$SYM_CAS" "$PIONC" build --jobs 4 -o "$TMP_DIR/ws_sym1" "$SYM_WS/app"
   SYM_OUT1="$("$TMP_DIR/ws_sym1" | strip_cr)"
-  python3 - "$SYM_CAS/obj" <<'PY'
+  python3 -S - "$SYM_CAS/obj" <<'PY'
 import os, sys
 objs = [f for f in os.listdir(sys.argv[1]) if f.endswith(".objs")]
 assert len(objs) >= 2, f"expected >=2 split .objs manifests in primed CAS, got {objs}"
@@ -1205,7 +1226,7 @@ PY
   gen 29 0 "$DOLLAR_LOCAL_SYM" "provider" > "$SYM_WS/big_b/src/lib.pion"
   mv "$SYM_CAS/pins" "$TMP_DIR/sym_real_pins"
   ln -s "$TMP_DIR/sym_real_pins" "$SYM_CAS/pins"
-  python3 - "$PIONC" "$SYM_CAS" "$TMP_DIR/ws_sym2" "$SYM_WS/app" <<'PY'
+  python3 -S - "$PIONC" "$SYM_CAS" "$TMP_DIR/ws_sym2" "$SYM_WS/app" <<'PY'
 import os, subprocess, sys
 pionc, cas, out_bin, app_dir = sys.argv[1:5]
 env = dict(os.environ)
@@ -1228,18 +1249,16 @@ PY
   SYM_OUT2="$("$TMP_DIR/ws_sym2" | strip_cr)"
   [ -n "$SYM_OUT2" ] && [ "$SYM_OUT2" != "$SYM_OUT1" ] || fail "ws symlinked pins rebuild did not reflect edits ($SYM_OUT1 -> $SYM_OUT2)"
   echo "ws warm chunked rebuild with symlinked pins (no chunk_evicted loop): PASS"
-fi
-
+  fi
 # 6j4. POSIX-only: no-main multi-file library delivery contract:
 #      - Writable CAS succeeds and its returned `.o` path exists and is readable.
 #      - Unpinnable CAS (`pins` regular file) fails cleanly on `--jobs 1` and `--jobs 4`
 #        instead of exiting 0 after deleting the returned object, leaving 0 stage leaks.
 if [ "$IS_WIN" -eq 0 ]; then
-  setup_lib
   LIB_WR_CAS="$TMP_DIR/cas_lib_writable"
   mkdir -p "$LIB_WR_CAS"
-  PION_CACHE_DIR="$LIB_WR_CAS" "$PIONC" build --jobs 4 "$TMP_DIR/lib"
-  python3 - "$LIB_WR_CAS/obj" "$TMP_DIR" <<'PY'
+  PION_CACHE_DIR="$LIB_WR_CAS" "$PIONC" build --jobs 4 "$LIB_DIR"
+  python3 -S - "$LIB_WR_CAS/obj" "$FIX_DIR" <<'PY'
 import os, sys
 sys.path.insert(0, sys.argv[2])
 from objs_helper import parse_objs_v2
@@ -1256,11 +1275,11 @@ PY
   mkdir -p "$LIB_RO_CAS"
   printf 'not-a-dir' > "$LIB_RO_CAS/pins"
   for _j in 1 4; do
-    if PION_CACHE_DIR="$LIB_RO_CAS" "$PIONC" build --jobs "$_j" "$TMP_DIR/lib" >"$TMP_DIR/lib_ro_${_j}.out" 2>"$TMP_DIR/lib_ro_${_j}.err"; then
+    if PION_CACHE_DIR="$LIB_RO_CAS" "$PIONC" build --jobs "$_j" "$LIB_DIR" >"$TMP_DIR/lib_ro_${_j}.out" 2>"$TMP_DIR/lib_ro_${_j}.err"; then
       fail "unpinnable no-main multi-file library unexpectedly exited 0 on --jobs $_j"
     fi
   done
-  python3 - "$LIB_RO_CAS" <<'PY'
+  python3 -S - "$LIB_RO_CAS" <<'PY'
 import os, sys
 cas = sys.argv[1]
 pdir = os.path.join(cas, "priv_obj")
@@ -1271,13 +1290,9 @@ PY
   echo "no-main multi-file library delivery contract: PASS"
 fi
 
-# 6k. POSIX-only: embedded newline in `PION_CACHE_DIR` succeeds on `--jobs 4`.
+}
 if [ "$IS_WIN" -eq 0 ]; then
-  NL_CAS="$(printf '%s/cas_nl\npart2' "$TMP_DIR")"
-  mkdir -p "$NL_CAS"
-  PION_CACHE_DIR="$NL_CAS" "$PIONC" build --jobs 4 --emit-staticlib "$TMP_DIR/lib_nl.a" "$WS_DIR/big_a"
-  [ -s "$TMP_DIR/lib_nl.a" ] || fail "newline PION_CACHE_DIR failed on --jobs 4"
-  echo "ws newline PION_CACHE_DIR --jobs 4: PASS"
+  e2e_pair s2_half_a s2_half_b
 fi
 fi # shard_has 2
 
@@ -1286,7 +1301,8 @@ if [ "$IS_WIN" -eq 0 ] && command -v mkfifo >/dev/null 2>&1; then
   setup_ws 12345 77
   [ -n "$WS_EXPECTED_EARLY" ] || WS_EXPECTED_EARLY="$(expected_ws_out 12345 77)"
   setup_cc_barrier
-
+  s3_half_a() {
+    [ "$TMP_DIR" = "$FIX_DIR" ] || trap p144_sub_cleanup EXIT
   # 6j5. Warm CAS -> unpinnable `pins`:
   #      (a) Warm `--emit-staticlib` paused at `ar` survives concurrent 1 MiB
   #          `cache prune` that evicts shared `obj/` chunks (warm hits copied into
@@ -1336,7 +1352,7 @@ ARWRAP
   ACTIVE_BG_PID=""
   # Second private-fallback staticlib (now cold/partial after prune) MUST match byte-for-byte!
   AR="$AR_WRAP_DIR/ar" PION_CACHE_DIR="$WARM_RO_CAS" "$PIONC" build --jobs 4 --emit-staticlib "$TMP_DIR/warm_ro_2.a" "$WS_DIR/big_a"
-  python3 - "$TMP_DIR/ref_writable.a" "$TMP_DIR/warm_ro_1.a" "$TMP_DIR/warm_ro_2.a" "$REAL_AR" <<'PY'
+  python3 -S - "$TMP_DIR/ref_writable.a" "$TMP_DIR/warm_ro_1.a" "$TMP_DIR/warm_ro_2.a" "$REAL_AR" <<'PY'
 import hashlib, subprocess, sys
 ref_p, a1_p, a2_p, ar_bin = sys.argv[1:5]
 def sha(p):
@@ -1364,7 +1380,7 @@ PY
   ACTIVE_FIFO_RELEASE=""
   ACTIVE_BG_PID=""
   PRUNE_JSON="$(PION_CACHE_MAX_MB=1 PION_CACHE_DIR="$WARM_RO_CAS" "$PIONC" cache prune --json)"
-  python3 - "$WARM_RO_CAS" "$PRUNE_JSON" <<'PY'
+  python3 -S - "$WARM_RO_CAS" "$PRUNE_JSON" <<'PY'
 import json, os, sys
 cas, raw = sys.argv[1], sys.argv[2]
 j = json.loads(raw)
@@ -1404,13 +1420,13 @@ PY
   wait "$FB_PID" >/dev/null 2>&1 || true
   ACTIVE_FIFO_RELEASE=""
   ACTIVE_BG_PID=""
-  python3 - "$FB_TMP" <<'PY'
+  python3 -S - "$FB_TMP" <<'PY'
 import os, sys
 objs = [f for _, _, fs in os.walk(sys.argv[1]) for f in fs if f.endswith(".o")]
 assert len(objs) >= 2, f"expected >= 2 crashed .o files in fallback TEMP dir before prune, got {objs}"
 PY
   FB_PRUNE_JSON="$(TEMP="$FB_TMP" TMP="$FB_TMP" TMPDIR="$FB_TMP" PION_CACHE_MAX_MB=1 PION_CACHE_DIR="$FB_CAS" "$PIONC" cache prune --json)"
-  python3 - "$FB_TMP" "$FB_PRUNE_JSON" <<'PY'
+  python3 -S - "$FB_TMP" "$FB_PRUNE_JSON" <<'PY'
 import json, os, sys
 fb_tmp, raw = sys.argv[1], sys.argv[2]
 j = json.loads(raw)
@@ -1436,7 +1452,7 @@ PY
   wait "$FB_PID2" >/dev/null 2>&1 || true
   ACTIVE_FIFO_RELEASE=""
   ACTIVE_BG_PID=""
-  python3 - "$FB_TMP" <<'PY'
+  python3 -S - "$FB_TMP" <<'PY'
 import os, sys
 objs = [f for _, _, fs in os.walk(sys.argv[1]) for f in fs if f.endswith(".o")]
 assert len(objs) >= 2, f"expected >= 2 crashed .o files in fallback TEMP dir before ro-index prune, got {objs}"
@@ -1445,13 +1461,16 @@ PY
     "$PIONC" cache prune --json >"$TMP_DIR/fb_ro_prune.out" 2>"$TMP_DIR/fb_ro_prune.err"; then
     fail "expected cache prune to exit non-zero when index.tsv.lock is blocked"
   fi
-  python3 - "$FB_TMP" <<'PY'
+  python3 -S - "$FB_TMP" <<'PY'
 import os, sys
 objs = [f for _, _, fs in os.walk(sys.argv[1]) for f in fs if f.endswith(".o")]
 assert objs == [], f"ro-index prune failed to reclaim fallback TEMP priv_obj stages: {objs}"
 PY
   echo "system-temp fallback priv_obj crash prune reclaim (writable + blocked index): PASS"
 
+  }
+  s3_half_b() {
+    [ "$TMP_DIR" = "$FIX_DIR" ] || trap p144_sub_cleanup EXIT
   # 6j5c. Small single-object workspace package: warm CAS object truncated to 128 B
   #       (while `.cmeta` still records original size & SHA) + unpinnable `pins`
   #       MUST reject the corrupt hit, recompile cleanly, and link+run a real C consumer.
@@ -1484,7 +1503,7 @@ C
   "${CC:-cc}" "$TMP_DIR/use_small.c" "$TMP_DIR/libsmall_ok.a" -o "$TMP_DIR/use_small_ok"
   [ "$("$TMP_DIR/use_small_ok" | strip_cr)" = "42" ] || fail "small single-obj C consumer baseline failed"
   # Truncate the single cached .o to 128 B while keeping its .cmeta, and make pins unpinnable.
-  python3 - "$SM_CAS/obj" <<'PY'
+  python3 -S - "$SM_CAS/obj" <<'PY'
 import os, sys
 d = sys.argv[1]
 objs = [f for f in os.listdir(d) if f.endswith(".o")]
@@ -1532,7 +1551,7 @@ QBEWRAP
     chmod +x "$TMP_DIR/qbe_pub_barrier.sh"
     PION_QBE="$TMP_DIR/qbe_pub_barrier.sh" PION_CACHE_DIR="$PUB_CAS" \
       "$PIONC" build --jobs 4 --emit-staticlib "$TMP_DIR/pub_ref.a" "$WS_DIR/big_a"
-    PUB_TARGET_CK="$(python3 - "$PUB_CAS/obj" "$TMP_DIR" <<'PY'
+    PUB_TARGET_CK="$(python3 -S - "$PUB_CAS/obj" "$FIX_DIR" <<'PY'
 import os, sys
 sys.path.insert(0, sys.argv[2])
 from objs_helper import keys_of
@@ -1556,7 +1575,7 @@ PY
     # Hold index.tsv.lock, release QBE so pionc flushes its pin and blocks on
     # index.tsv.lock inside drv_publish_unit_objs_pinned, then prove the 128 B
     # chunk stays untouched until index.tsv.lock is released.
-    python3 - "$PUB_CAS" "$PUB_TARGET_CK" "$PUB_BAR/release.fifo" "$_PUB_QBE_PID" "$PUB_PID" <<'PY'
+    python3 -S - "$PUB_CAS" "$PUB_TARGET_CK" "$PUB_BAR/release.fifo" "$_PUB_QBE_PID" "$PUB_PID" <<'PY'
 import fcntl, os, select, sys, time
 cas, ck, rel_fifo, qbe_pid, pub_pid = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4]), int(sys.argv[5])
 lock_p = os.path.join(cas, "index.tsv.lock")
@@ -1614,7 +1633,7 @@ PY
   mkfifo "$RACE_BAR/ready.fifo" "$RACE_BAR/release.fifo"
   PION_CACHE_DIR="$RACE_CAS" "$PIONC" build --jobs 4 -o "$TMP_DIR/race_ref" "$WS_DIR/app"
   # Flip 1 byte in one indexed chunk of big_a (its key stays in index.tsv).
-  python3 - "$RACE_CAS/obj" "$TMP_DIR" <<'PY'
+  python3 -S - "$RACE_CAS/obj" "$FIX_DIR" <<'PY'
 import os, sys
 sys.path.insert(0, sys.argv[2])
 from objs_helper import keys_of
@@ -1636,7 +1655,7 @@ PY
   # asserting every prune exits 0, then release link and verify output.
   UNIT_CC_CAS="$RACE_CAS" \
   UNIT_CC_BARRIER="$RACE_BAR" \
-  CC="$TMP_DIR/cc_barrier.sh" \
+  CC="$CC_BARRIER" \
   PION_CACHE_DIR="$RACE_CAS" \
     "$PIONC" build --jobs 4 -o "$TMP_DIR/race_healed" "$WS_DIR/app" >"$TMP_DIR/race_healed.out" 2>"$TMP_DIR/race_healed.err" &
   RACE_PID="$!"
@@ -1667,6 +1686,8 @@ PY
     [ "$RACE_HEALED_OUT" = "$WS_OUT_EARLY" ] || fail "race_healed output mismatch"
   fi
   echo "writable CAS indexed-chunk republish vs deterministic prune: PASS"
+  }
+  e2e_pair s3_half_a s3_half_b
 fi
 fi # shard_has 3
 
