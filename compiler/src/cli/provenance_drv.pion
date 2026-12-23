@@ -97,7 +97,6 @@ fn drv_prov_embeds(
   embeds : Map[String, String],
   embed_fps~ : Option[Map[String, String]] = None,
   embed_cacheable~ : Array[Bool] = [],
-  test_aba_swap~ : String = "",
 ) -> Result[Unit, String] {
   if !data.contains("include_str") && !data.contains("include_bytes") { return Ok(()) }
   let parsed = parse_source(path, data)
@@ -112,14 +111,13 @@ fn drv_prov_embeds(
             match args[0] {
               EString(arg, _) => {
                 let track_fp = embed_fps is Some(_) && embed_cacheable.length() > 0 && embed_cacheable[0]
-                let epath_pre = if track_fp || test_aba_swap != "" {
+                let epath_pre = if track_fp {
                   drv_normalize_path(drv_join_path(drv_parent_dir(path), arg))
                 } else {
                   ""
                 }
                 let emb_fp_buf : Array[String] = []
                 let req = EmbedReq::{ kind, arg, span, at }
-                let swapped = drv_prov_aba_do_swap(world, test_aba_swap, epath_pre, false)
                 let read_res = drv_embed_read_file(
                   world,
                   env,
@@ -128,9 +126,6 @@ fn drv_prov_embeds(
                   embed_resolved_empty(),
                   fp_out=if track_fp { Some(emb_fp_buf) } else { None },
                 )
-                if swapped {
-                  drv_prov_aba_do_swap(world, test_aba_swap, "", true)
-                }
                 match read_res {
                   Some((real, content)) => {
                     let rel = pkg_rebase_rel_path(root, real)
@@ -175,28 +170,6 @@ fn drv_prov_embeds(
 fn drv_prov_cache_compiler_id() -> String {
   let cid = drv_self_compiler_id()
   if cid != "" { cid } else { drv_self_image_id() }
-}
-
-fn drv_prov_aba_do_swap(world : World, spec : String, target : String, restore : Bool) -> Bool {
-  if spec == "" { return false }
-  let parts = drv_split_char(spec, 124)
-  if parts.length() != 4 { return false }
-  if target != "" && parts[0] != target { return false }
-  let active = parts[1]
-  let alt = parts[2]
-  let bak = parts[3]
-  if !restore {
-    if !fs_rename(world, active, bak) { return false }
-    if !fs_rename(world, alt, active) {
-      fs_rename(world, bak, active)
-      return false
-    }
-    true
-  } else {
-    fs_rename(world, active, alt)
-    fs_rename(world, bak, active)
-    true
-  }
 }
 
 ///| Extract the body of a stable `s:<dev>:<ino>:<size>:<mtime_ns>:<ctime_ns>` fingerprint.
@@ -433,7 +406,6 @@ fn drv_prov_tree_sha256(
   world : World,
   dir : String,
   cache_dir~ : String = "",
-  test_aba_swap~ : String = "",
 ) -> Result[String, String] {
   let root = drv_canon_dir(world, dir)
   let compiler_id = if cache_dir != "" { drv_prov_cache_compiler_id() } else { "" }
@@ -460,16 +432,12 @@ fn drv_prov_tree_sha256(
   let mf_kind = drv_lstat_kind(mf)
   if mf_kind != 0 {
     let mf_fp_buf : Array[String] = []
-    let swapped = drv_prov_aba_do_swap(world, test_aba_swap, mf, false)
     let mf_res = drv_prov_read_source(
       world,
       root,
       mf,
       fp_out=if cacheable && mf_kind == 1 { Some(mf_fp_buf) } else { None },
     )
-    if swapped {
-      drv_prov_aba_do_swap(world, test_aba_swap, "", true)
-    }
     manifest = mf_res?
     if cacheable {
       if mf_kind == 1 && manifest is Some(_) {
@@ -525,16 +493,12 @@ fn drv_prov_tree_sha256(
     let input = if rel == "pion.toml" {
       manifest
     } else {
-      let swapped = drv_prov_aba_do_swap(world, test_aba_swap, path, false)
       let read_res = drv_prov_read_source(
         world,
         root,
         path,
         fp_out=if cacheable { Some(src_fp_buf) } else { None },
       )
-      if swapped {
-        drv_prov_aba_do_swap(world, test_aba_swap, "", true)
-      }
       read_res?
     }
     let data = match input {
@@ -571,7 +535,6 @@ fn drv_prov_tree_sha256(
         embeds,
         embed_fps=if cacheable { Some(embed_fps) } else { None },
         embed_cacheable=embed_cacheable,
-        test_aba_swap=test_aba_swap,
       ) {
         Err(e) => return Err(e)
         Ok(_) => ()
@@ -908,7 +871,6 @@ fn drv_prov_layer1_files(
   objects : Array[String],
   groups : Array[(String, Int)],
   cache_dir~ : String = "",
-  test_aba_swap~ : String = "",
 ) -> Result[String, String] {
   let by_key : Map[String, String] = Map([])
   let mut pos = 0
@@ -965,22 +927,10 @@ fn drv_prov_layer1_files(
       return Ok(hit)
     }
   }
-  let mut swapped = false
-  if test_aba_swap != "" {
-    for p in paths {
-      if drv_prov_aba_do_swap(world, test_aba_swap, p, false) {
-        swapped = true
-        break
-      }
-    }
-  }
   let ptr = if want_cache {
     c_cli_sha256_framed_files_with_fp(str_data_ptr(spec), spec.length().to_int64(), drv_cli_stat_racy_ms(world))
   } else {
     c_cli_sha256_framed_files(str_data_ptr(spec), spec.length().to_int64())
-  }
-  if swapped {
-    drv_prov_aba_do_swap(world, test_aba_swap, "", true)
   }
   if ptr_is_null(ptr) {
     for key in keys {

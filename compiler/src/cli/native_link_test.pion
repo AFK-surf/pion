@@ -1101,8 +1101,8 @@ test "apple ld repro probe with fake cc and ld" (w : World) {
   if driver != fake_cc {
     panic("expected drv_resolve_cc_driver to honor CC=" + fake_cc + ", got " + driver)
   }
-  if p1 != (true, true) || p1_mem != (true, true) || p1_disk != (true, true) {
-    panic("expected (true, true) for fake ld mode=both")
+  if p1 != (true, true, true) || p1_mem != (true, true, true) || p1_disk != (true, true, true) {
+    panic("expected (true, true, true) for fake ld mode=both")
   }
   if cc_log1 != 1 || cc_log1_after != 1 {
     panic("expected 1 cold cc probe and 0 warm cc probes, got " + cc_log1.to_string() + " -> " + cc_log1_after.to_string())
@@ -1113,14 +1113,14 @@ test "apple ld repro probe with fake cc and ld" (w : World) {
   if ccver1.length() != 2 || !ccver1_has_11 || !ccver1_has_ld {
     panic("expected cache1/ccver entries for ld path and '1,1', got len=" + ccver1.length().to_string())
   }
-  if p2 != (false, true) || log2 != 4 {
-    panic("expected (false, true) and 4 total probes for mode=repro_only, got log=" + log2.to_string())
+  if p2 != (false, true, true) || log2 != 4 {
+    panic("expected (false, true, true) and 4 total probes for mode=repro_only, got log=" + log2.to_string())
   }
   if ccver2.length() != 2 || !ccver2_has_01 {
     panic("expected cache2/ccver entries including '0,1', got len=" + ccver2.length().to_string())
   }
-  if p3 != (false, false) {
-    panic("expected (false, false) for fake ld mode=err")
+  if p3 != (false, false, false) {
+    panic("expected (false, false, false) for fake ld mode=err")
   }
   if ccver3.length() != 1 || ccver3_has_repro {
     panic("indeterminate fake ld probe must not write repro disk cache, got len=" + ccver3.length().to_string())
@@ -1128,7 +1128,7 @@ test "apple ld repro probe with fake cc and ld" (w : World) {
   if mem3 is Some(_) {
     panic("indeterminate fake ld probe must not populate mem cache")
   }
-  if p4 != (false, false) || ccver4.length() != 0 {
+  if p4 != (false, false, false) || ccver4.length() != 0 {
     panic("failed -print-prog-name=ld must not write disk cache, got len=" + ccver4.length().to_string())
   }
 }
@@ -1307,7 +1307,7 @@ test "apple ld repro probe skips ccver disk cache for wrapper and TOOLCHAINS" (w
   nl_test_restore_env("CC", saved_cc)
   drv_rm_rf(w, d)
 
-  if pw1 != (true, true) || pw2 != (true, true) || cw != 1 || ccver_w.length() != 0 {
+  if pw1 != (true, true, true) || pw2 != (true, true, true) || cw != 1 || ccver_w.length() != 0 {
     panic(
       "wrapper probe failed: cw=" +
       cw.to_string() +
@@ -1315,8 +1315,8 @@ test "apple ld repro probe skips ccver disk cache for wrapper and TOOLCHAINS" (w
       ccver_w.length().to_string(),
     )
   }
-  if pt1 != (true, true) ||
-    pt2 != (true, true) ||
+  if pt1 != (true, true, true) ||
+    pt2 != (true, true, true) ||
     ctc != 1 ||
     ltc != 4 ||
     ccver_tc.length() != 0 {
@@ -1338,5 +1338,337 @@ test "apple ld repro probe skips ccver disk cache for wrapper and TOOLCHAINS" (w
       " ccver_k=" +
       ccver_k.length().to_string(),
     )
+  }
+}
+
+///|
+test "nativebin CAS skips publishing on indeterminate apple ld probe" (w : World) {
+  if c_cli_is_windows() != 0 {
+    return
+  }
+  let host_cc = drv_find_tool_path(w, "cc")
+  if host_cc.length() == 0 {
+    panic("host cc not found for nativebin indeterminate ld probe test")
+  }
+  let d = cas_batch_test_dir(w)
+  let bin = d + "/bin"
+  let out_dst = d + "/app_out"
+  let dummy_obj = d + "/main.o"
+  let dummy_rt = d + "/librt.a"
+  let fake_ld_c = d + "/fake_ld.c"
+  let fake_ld = bin + "/fake-ld"
+  let fake_cc_c = d + "/fake_cc.c"
+  let fake_cc = bin + "/fake-cc"
+  let cc_log_a = d + "/cc_a.log"
+  let cc_log_b = d + "/cc_b.log"
+  let cc_log_c = d + "/cc_c.log"
+  let cache_a = d + "/cache_a"
+  let cache_b = d + "/cache_b"
+  let cache_c = d + "/cache_c"
+  fs_mkdir_p(w, bin)
+  fs_mkdir_p(w, cache_a)
+  fs_mkdir_p(w, cache_b)
+  fs_mkdir_p(w, cache_c)
+  match fs_write(w, dummy_obj, "obj") {
+    Ok(_) => ()
+    Err(e) => {
+      drv_rm_rf(w, d)
+      panic("write dummy_obj failed: " + e)
+    }
+  }
+  match fs_write(w, dummy_rt, "rt") {
+    Ok(_) => ()
+    Err(e) => {
+      drv_rm_rf(w, d)
+      panic("write dummy_rt failed: " + e)
+    }
+  }
+  let fake_ld_src =
+    "#include <stdio.h>\n" +
+    "#include <stdlib.h>\n" +
+    "#include <string.h>\n" +
+    "int main(int argc, char **argv) {\n" +
+    "  (void)argc; (void)argv;\n" +
+    "  const char *mode = getenv(\"FAKE_LD_MODE\");\n" +
+    "  if (mode && strcmp(mode, \"both\") == 0) {\n" +
+    "    fprintf(stderr, \"ld: no object files specified\\n\");\n" +
+    "    return 1;\n" +
+    "  }\n" +
+    "  fprintf(stderr, \"You have not agreed to the Xcode license agreements.\\n\");\n" +
+    "  return 69;\n" +
+    "}\n"
+  match fs_write(w, fake_ld_c, fake_ld_src) {
+    Ok(_) => ()
+    Err(e) => {
+      drv_rm_rf(w, d)
+      panic("write fake_ld.c failed: " + e)
+    }
+  }
+  let (rc_ld_cc, ld_cc_out) = drv_exec_env([host_cc, "-O1", fake_ld_c, "-o", fake_ld], "", 2)
+  if rc_ld_cc != 0 {
+    drv_rm_rf(w, d)
+    panic("compile fake_ld failed: " + ld_cc_out)
+  }
+  let fake_cc_src =
+    "#include <stdio.h>\n" +
+    "#include <stdlib.h>\n" +
+    "#include <string.h>\n" +
+    "#include <sys/stat.h>\n" +
+    "int main(int argc, char **argv) {\n" +
+    "  int i;\n" +
+    "  const char *out_path = NULL;\n" +
+    "  for (i = 1; i < argc; i++) {\n" +
+    "    if (strcmp(argv[i], \"--version\") == 0) {\n" +
+    "      printf(\"mockcc 1.0\\n\");\n" +
+    "      return 0;\n" +
+    "    }\n" +
+    "    if (strcmp(argv[i], \"-print-prog-name=ld\") == 0) {\n" +
+    "      const char *p = getenv(\"FAKE_LD_PATH\");\n" +
+    "      if (p && p[0]) { printf(\"%s\\n\", p); return 0; }\n" +
+    "      return 1;\n" +
+    "    }\n" +
+    "    if (strcmp(argv[i], \"-o\") == 0 && i + 1 < argc) {\n" +
+    "      out_path = argv[i + 1];\n" +
+    "    } else if (strncmp(argv[i], \"-o\", 2) == 0 && argv[i][2]) {\n" +
+    "      out_path = argv[i] + 2;\n" +
+    "    }\n" +
+    "  }\n" +
+    "  const char *log = getenv(\"FAKE_CC_LOG\");\n" +
+    "  if (log && log[0]) {\n" +
+    "    FILE *f = fopen(log, \"a\");\n" +
+    "    if (f) {\n" +
+    "      for (i = 1; i < argc; i++) {\n" +
+    "        fprintf(f, \"%s%s\", i > 1 ? \" \" : \"\", argv[i]);\n" +
+    "      }\n" +
+    "      fprintf(f, \"\\n\");\n" +
+    "      fclose(f);\n" +
+    "    }\n" +
+    "  }\n" +
+    "  if (!out_path) return 2;\n" +
+    "  FILE *of = fopen(out_path, \"wb\");\n" +
+    "  if (!of) return 3;\n" +
+    "  fprintf(of, \"fake-apple-bin\\n\");\n" +
+    "  fclose(of);\n" +
+    "  chmod(out_path, 0755);\n" +
+    "  return 0;\n" +
+    "}\n"
+  match fs_write(w, fake_cc_c, fake_cc_src) {
+    Ok(_) => ()
+    Err(e) => {
+      drv_rm_rf(w, d)
+      panic("write fake_cc.c failed: " + e)
+    }
+  }
+  let (rc_cc_cc, cc_cc_out) = drv_exec_env([host_cc, "-O1", fake_cc_c, "-o", fake_cc], "", 2)
+  if rc_cc_cc != 0 {
+    drv_rm_rf(w, d)
+    panic("compile fake_cc failed: " + cc_cc_out)
+  }
+
+  let saved_cc = env_get(w, "CC")
+  let saved_tc = env_get(w, "TOOLCHAINS")
+  let saved_cp = env_get(w, "COMPILER_PATH")
+  let saved_lib_path = env_get(w, "LIBRARY_PATH")
+  let saved_run_path = env_get(w, "LD_RUN_PATH")
+  let saved_strip = env_get(w, "PION_LINK_STRIP")
+  let saved_salt = env_get(w, "PION_CACHE_SALT")
+  let saved_cache = env_get(w, "PION_CACHE_DIR")
+  let saved_mode = env_get(w, "FAKE_LD_MODE")
+  let saved_ld = env_get(w, "FAKE_LD_PATH")
+  let saved_cc_log = env_get(w, "FAKE_CC_LOG")
+  drv_setenv("CC", fake_cc)
+  drv_setenv("TOOLCHAINS", "")
+  drv_setenv("COMPILER_PATH", "")
+  drv_setenv("LIBRARY_PATH", "")
+  drv_setenv("LD_RUN_PATH", "")
+  drv_setenv("PION_LINK_STRIP", "")
+  drv_setenv("PION_CACHE_SALT", "")
+  drv_setenv("FAKE_LD_PATH", fake_ld)
+
+  let empty_at : AppleTools = { ok: false, clang_bin: "", ld_bin: "", sdk_path: "", macos_ver: "" }
+  let opts = drv_link_opts_empty()
+  let objs = [dummy_obj]
+  let pkg = "reprotest"
+  let link_key = "input-key-1"
+
+  // Case A: explicit out_bin_arg != ""
+  drv_setenv("PION_CACHE_DIR", cache_a)
+  drv_setenv("FAKE_CC_LOG", cc_log_a)
+  let cc_memo_a : Map[String, String] = Map()
+  let hash_memo_a : Map[String, String] = Map()
+  let key16_a = drv_prefix16(drv_bin_key(w, pkg, cache_a, "arm64_apple", "", dummy_rt, link_key, opts, cc_memo_a, hash_memo_a))
+  let cached_a = cache_a + "/bin/" + pkg + "_" + key16_a
+
+  drv_setenv("FAKE_LD_MODE", "err")
+  let res_a1 = drv_link_native_bin_cached(
+    w, cache_a, "arm64_apple", empty_at, "15.0", "", pkg, link_key, objs, dummy_rt, opts, out_dst, false, false, cc_memo_a, hash_memo_a, drv_cas_pin_open(w, cache_a),
+  )
+  let a1_cached_exists = fs_exists(w, cached_a)
+  let a1_out_ok = drv_is_nonempty_regular_file(w, out_dst)
+  let a1_log = match fs_read(w, cc_log_a) { Ok(t) => t Err(_) => "" }
+
+  drv_setenv("FAKE_LD_MODE", "both")
+  let res_a2 = drv_link_native_bin_cached(
+    w, cache_a, "arm64_apple", empty_at, "15.0", "", pkg, link_key, objs, dummy_rt, opts, out_dst, false, false, cc_memo_a, hash_memo_a, drv_cas_pin_open(w, cache_a),
+  )
+  let a2_cached_exists = fs_exists(w, cached_a)
+  let a2_log = match fs_read(w, cc_log_a) { Ok(t) => t Err(_) => "" }
+
+  let res_a3 = drv_link_native_bin_cached(
+    w, cache_a, "arm64_apple", empty_at, "15.0", "", pkg, link_key, objs, dummy_rt, opts, out_dst, false, false, cc_memo_a, hash_memo_a, drv_cas_pin_open(w, cache_a),
+  )
+  let a3_log = match fs_read(w, cc_log_a) { Ok(t) => t Err(_) => "" }
+
+  // Case B: out_bin_arg == "", pin.handoff == None
+  drv_setenv("PION_CACHE_DIR", cache_b)
+  drv_setenv("FAKE_CC_LOG", cc_log_b)
+  let cc_memo_b : Map[String, String] = Map()
+  let hash_memo_b : Map[String, String] = Map()
+  let key16_b = drv_prefix16(drv_bin_key(w, pkg, cache_b, "arm64_apple", "", dummy_rt, link_key, opts, cc_memo_b, hash_memo_b))
+  let cached_b = cache_b + "/bin/" + pkg + "_" + key16_b
+  let uncached_b = cache_b + "/bin/uncached_" + drv_cas_safe_stem(pkg) + "_" + key16_b
+
+  drv_setenv("FAKE_LD_MODE", "err")
+  let res_b1 = drv_link_native_bin_cached(
+    w, cache_b, "arm64_apple", empty_at, "15.0", "", pkg, link_key, objs, dummy_rt, opts, "", false, false, cc_memo_b, hash_memo_b, drv_cas_pin_open(w, cache_b),
+  )
+  let b1_cached_exists = fs_exists(w, cached_b)
+  let b1_uncached_exists = drv_is_nonempty_regular_file(w, uncached_b)
+  let b1_index = match fs_read(w, cache_b + "/index.tsv") { Ok(t) => t Err(_) => "" }
+  let b1_log = match fs_read(w, cc_log_b) { Ok(t) => t Err(_) => "" }
+
+  drv_setenv("FAKE_LD_MODE", "both")
+  let res_b2 = drv_link_native_bin_cached(
+    w, cache_b, "arm64_apple", empty_at, "15.0", "", pkg, link_key, objs, dummy_rt, opts, "", false, false, cc_memo_b, hash_memo_b, drv_cas_pin_open(w, cache_b),
+  )
+  let b2_cached_exists = fs_exists(w, cached_b)
+  let b2_log = match fs_read(w, cc_log_b) { Ok(t) => t Err(_) => "" }
+
+  let res_b3 = drv_link_native_bin_cached(
+    w, cache_b, "arm64_apple", empty_at, "15.0", "", pkg, link_key, objs, dummy_rt, opts, "", false, false, cc_memo_b, hash_memo_b, drv_cas_pin_open(w, cache_b),
+  )
+  let b3_log = match fs_read(w, cc_log_b) { Ok(t) => t Err(_) => "" }
+
+  // Case C: out_bin_arg == "", pin.handoff == Some(cp)
+  drv_setenv("PION_CACHE_DIR", cache_c)
+  drv_setenv("FAKE_CC_LOG", cc_log_c)
+  let cc_memo_c : Map[String, String] = Map()
+  let hash_memo_c : Map[String, String] = Map()
+  let key16_c = drv_prefix16(drv_bin_key(w, pkg, cache_c, "arm64_apple", "", dummy_rt, link_key, opts, cc_memo_c, hash_memo_c))
+  let cached_c = cache_c + "/bin/" + pkg + "_" + key16_c
+
+  drv_setenv("FAKE_LD_MODE", "err")
+  let cp1 = drv_cas_pin_open(w, cache_c)
+  let pin_c1 = drv_cas_pin_open(w, cache_c)
+  pin_c1.handoff = Some(cp1)
+  let res_c1 = drv_link_native_bin_cached(
+    w, cache_c, "arm64_apple", empty_at, "15.0", "", pkg, link_key, objs, dummy_rt, opts, "", false, false, cc_memo_c, hash_memo_c, pin_c1,
+  )
+  let c1_cached_exists = fs_exists(w, cached_c)
+  let c1_temp_dirs = cp1.temp_dirs.length()
+  let c1_out_ok = match res_c1 { Ok(p) => p != cached_c && drv_is_nonempty_regular_file(w, p) Err(_) => false }
+  let c1_log = match fs_read(w, cc_log_c) { Ok(t) => t Err(_) => "" }
+  drv_cas_pin_close(w, cp1)
+
+  drv_setenv("FAKE_LD_MODE", "both")
+  let cp2 = drv_cas_pin_open(w, cache_c)
+  let pin_c2 = drv_cas_pin_open(w, cache_c)
+  pin_c2.handoff = Some(cp2)
+  let res_c2 = drv_link_native_bin_cached(
+    w, cache_c, "arm64_apple", empty_at, "15.0", "", pkg, link_key, objs, dummy_rt, opts, "", false, false, cc_memo_c, hash_memo_c, pin_c2,
+  )
+  let c2_cached_exists = fs_exists(w, cached_c)
+  let c2_temp_dirs = cp2.temp_dirs.length()
+  let c2_log = match fs_read(w, cc_log_c) { Ok(t) => t Err(_) => "" }
+  drv_cas_pin_close(w, cp2)
+
+  let cp3 = drv_cas_pin_open(w, cache_c)
+  let pin_c3 = drv_cas_pin_open(w, cache_c)
+  pin_c3.handoff = Some(cp3)
+  let res_c3 = drv_link_native_bin_cached(
+    w, cache_c, "arm64_apple", empty_at, "15.0", "", pkg, link_key, objs, dummy_rt, opts, "", false, false, cc_memo_c, hash_memo_c, pin_c3,
+  )
+  let c3_log = match fs_read(w, cc_log_c) { Ok(t) => t Err(_) => "" }
+  drv_cas_pin_close(w, cp3)
+
+  nl_test_restore_env("FAKE_CC_LOG", saved_cc_log)
+  nl_test_restore_env("FAKE_LD_PATH", saved_ld)
+  nl_test_restore_env("FAKE_LD_MODE", saved_mode)
+  nl_test_restore_env("PION_CACHE_DIR", saved_cache)
+  nl_test_restore_env("PION_CACHE_SALT", saved_salt)
+  nl_test_restore_env("PION_LINK_STRIP", saved_strip)
+  nl_test_restore_env("LD_RUN_PATH", saved_run_path)
+  nl_test_restore_env("LIBRARY_PATH", saved_lib_path)
+  nl_test_restore_env("COMPILER_PATH", saved_cp)
+  nl_test_restore_env("TOOLCHAINS", saved_tc)
+  nl_test_restore_env("CC", saved_cc)
+  drv_rm_rf(w, d)
+
+  let a1_lines = drv_split_lines(a1_log)
+  let a2_lines = drv_split_lines(a2_log)
+  let a1_n = nl_test_nonempty_line_count(a1_log)
+  let a2_n = nl_test_nonempty_line_count(a2_log)
+  let a3_n = nl_test_nonempty_line_count(a3_log)
+  if res_a1 != Ok(out_dst) || !a1_out_ok || a1_cached_exists || a1_n != 1 {
+    panic("case A call 1 failed: cached_exists=" + a1_cached_exists.to_string() + " out_ok=" + a1_out_ok.to_string() + " links=" + a1_n.to_string())
+  }
+  if a1_lines[0].contains("-Wl,-reproducible") || a1_lines[0].contains("-Wl,-objc_stubs_small") {
+    panic("case A call 1 must not pass repro flags: " + a1_lines[0])
+  }
+  if res_a2 != Ok(out_dst) || !a2_cached_exists || a2_n != 2 {
+    panic("case A call 2 failed: cached_exists=" + a2_cached_exists.to_string() + " links=" + a2_n.to_string())
+  }
+  if !a2_lines[1].contains("-Wl,-reproducible") || !a2_lines[1].contains("-Wl,-objc_stubs_small") {
+    panic("case A call 2 missing repro flags: " + a2_lines[1])
+  }
+  if res_a3 != Ok(out_dst) || a3_n != 2 {
+    panic("case A call 3 expected CAS HIT, links=" + a3_n.to_string())
+  }
+
+  let b1_lines = drv_split_lines(b1_log)
+  let b2_lines = drv_split_lines(b2_log)
+  let b1_n = nl_test_nonempty_line_count(b1_log)
+  let b2_n = nl_test_nonempty_line_count(b2_log)
+  let b3_n = nl_test_nonempty_line_count(b3_log)
+  let b1_ukey = "nativebin:uncached_" + drv_cas_safe_stem(pkg) + "_" + key16_b
+  let b1_ckey = "nativebin:" + pkg + "_" + key16_b
+  if res_b1 != Ok(uncached_b) || b1_cached_exists || !b1_uncached_exists || b1_n != 1 {
+    panic("case B call 1 failed: cached_exists=" + b1_cached_exists.to_string() + " uncached_exists=" + b1_uncached_exists.to_string() + " links=" + b1_n.to_string())
+  }
+  if !b1_index.contains(b1_ukey) || b1_index.contains(b1_ckey) {
+    panic("case B call 1 index.tsv mismatch: " + b1_index)
+  }
+  if b1_lines[0].contains("-Wl,-reproducible") || b1_lines[0].contains("-Wl,-objc_stubs_small") {
+    panic("case B call 1 must not pass repro flags: " + b1_lines[0])
+  }
+  if res_b2 != Ok(cached_b) || !b2_cached_exists || b2_n != 2 {
+    panic("case B call 2 failed: cached_exists=" + b2_cached_exists.to_string() + " links=" + b2_n.to_string())
+  }
+  if !b2_lines[1].contains("-Wl,-reproducible") || !b2_lines[1].contains("-Wl,-objc_stubs_small") {
+    panic("case B call 2 missing repro flags: " + b2_lines[1])
+  }
+  if res_b3 != Ok(cached_b) || b3_n != 2 {
+    panic("case B call 3 expected CAS HIT, links=" + b3_n.to_string())
+  }
+
+  let c1_lines = drv_split_lines(c1_log)
+  let c2_lines = drv_split_lines(c2_log)
+  let c1_n = nl_test_nonempty_line_count(c1_log)
+  let c2_n = nl_test_nonempty_line_count(c2_log)
+  let c3_n = nl_test_nonempty_line_count(c3_log)
+  if !c1_out_ok || c1_cached_exists || c1_temp_dirs != 1 || c1_n != 1 {
+    panic("case C call 1 failed: out_ok=" + c1_out_ok.to_string() + " cached_exists=" + c1_cached_exists.to_string() + " temp_dirs=" + c1_temp_dirs.to_string() + " links=" + c1_n.to_string())
+  }
+  if c1_lines[0].contains("-Wl,-reproducible") || c1_lines[0].contains("-Wl,-objc_stubs_small") {
+    panic("case C call 1 must not pass repro flags: " + c1_lines[0])
+  }
+  if res_c2 != Ok(cached_c) || !c2_cached_exists || c2_temp_dirs != 0 || c2_n != 2 {
+    panic("case C call 2 failed: cached_exists=" + c2_cached_exists.to_string() + " temp_dirs=" + c2_temp_dirs.to_string() + " links=" + c2_n.to_string())
+  }
+  if !c2_lines[1].contains("-Wl,-reproducible") || !c2_lines[1].contains("-Wl,-objc_stubs_small") {
+    panic("case C call 2 missing repro flags: " + c2_lines[1])
+  }
+  if res_c3 != Ok(cached_c) || c3_n != 2 {
+    panic("case C call 3 expected CAS HIT, links=" + c3_n.to_string())
   }
 }
