@@ -168,7 +168,8 @@ def toml(name, version="1.0.0", deps=""):
 
 # ---- 1. accepted: one row per pipeline ----------------------------------------------
 small = bytes(range(256))
-large = bytes(random.Random(7).getrandbits(8) for _ in range(300000)) + bytes(range(256))
+_rng7 = random.Random(7)
+large = (_rng7.randbytes(300000) if hasattr(_rng7, "randbytes") else bytes(_rng7.getrandbits(8) for _ in range(300000))) + bytes(range(256))
 text = b"h\xc3\xa9llo \"embed\"\n\\n\t\xe2\x9c\x93"
 def fnv(b):
     h = 1469598103934665603
@@ -261,7 +262,17 @@ def unit_diag(path):
 def accept_row(name):
     d = os.path.join(root, "acc", name)
     os.makedirs(d, exist_ok=True)
-    cas = os.path.join(d, "cas")
+    # Reuse a per-fixture CAS across rows that do not assert cold/warm hit counts
+    # (mu native keeps a private CAS because it checks cold miss + warm 0-miss rebuild).
+    if name.startswith("ws") or name in ("check", "lint", "check --server"):
+        cas = os.path.join(root, "acc", "_cas_ws")
+    elif name.startswith("ml"):
+        cas = os.path.join(root, "acc", "_cas_ml")
+    elif name.startswith("sp"):
+        cas = os.path.join(root, "acc", "_cas_sp")
+    else:
+        cas = os.path.join(d, "cas")
+    os.makedirs(cas, exist_ok=True)
     defs = ["-D", "GIT_SHA=abc123"]
     def build_run(target, extra, pkg, want):
         out = os.path.join(d, "bin" + (".wasm" if target else EXE))
@@ -569,7 +580,8 @@ def consumer_row(cons, kind):
         where = "ba/src/main.pion"
     line = bad_line(kind) + (2 if where == "ba/src/main.pion" else 0)
     want = (BAD[kind][1], line, BAD[kind][2])
-    cas = os.path.join(d, "cas")
+    cas = os.path.join(root, "bad", "_cas")
+    os.makedirs(cas, exist_ok=True)
     app = os.path.join(d, "ba")
     target = os.path.join(d, "ml", "main.pion") if "manifest-less" in cons else app
     if cons.startswith("build manifest-less"):
@@ -783,8 +795,16 @@ def fresh(b, state):
     fixture(d, state)
     to_b_state(d, state)
     return do(b, d, os.path.join(d, "cas"))
+def _link_or_copy(src, dst):
+    try:
+        os.link(src, dst)
+    except OSError:
+        shutil.copy2(src, dst)
+
 def after(a, state, bs):
-    # A once; then each B on its own copy of the cache A left (same paths).
+    # A once; then each B on its own hardlinked copy of the cache A left (same paths).
+    # CAS publishes files atomically via temp-file + rename, so hardlinks stay isolated
+    # while skipping byte copies and per-iteration rmtree calls.
     d = os.path.join(root, "pair", state, a.replace(" ", "_"))
     fixture(d, state)
     cas = os.path.join(d, "cas")
@@ -792,14 +812,13 @@ def after(a, state, bs):
     to_b_state(d, state)
     snap = os.path.join(d, "cas_after_a")
     if os.path.isdir(cas):
-        shutil.copytree(cas, snap)
+        os.rename(cas, snap)
     got = {}
-    for b in bs:
-        if os.path.isdir(cas):
-            rmtree(cas)
+    for bi, b in enumerate(bs):
+        cas_b = os.path.join(d, "cas_b%d" % bi)
         if os.path.isdir(snap):
-            shutil.copytree(snap, cas)
-        got[b] = do(b, d, cas)
+            shutil.copytree(snap, cas_b, copy_function=_link_or_copy)
+        got[b] = do(b, d, cas_b)
     return got
 PLAN = {(a, st): CMDS for a in CMDS for st in STATES}
 if SAMPLE:
