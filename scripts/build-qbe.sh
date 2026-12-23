@@ -6,6 +6,11 @@ QBE_DIR="$ROOT_DIR/vendor/qbe"
 OUT_BIN="${1:-$ROOT_DIR/out/qbe}"
 BUILD_DIR="$ROOT_DIR/out/qbe-build"
 
+if [ "${PION_SKIP_QBE_BUILD:-0}" = "1" ] && [ -x "$OUT_BIN" ] && [ -s "$BUILD_DIR/config.h" ] && [ -s "$BUILD_DIR/main.o" ]; then
+    echo "Using pre-built $OUT_BIN (PION_SKIP_QBE_BUILD=1)"
+    exit 0
+fi
+
 mkdir -p "$(dirname -- "$OUT_BIN")" "$BUILD_DIR"
 
 . "$ROOT_DIR/scripts/python.sh"

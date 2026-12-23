@@ -956,14 +956,15 @@ def check_main_caches(gh, prefixes):
     # Structural prefix errors fail closed (full fallback); a valid prefix that
     # is simply cold on refs/heads/main is returned so only its producer group
     # (and jobs that consume its output) re-run while unrelated jobs still reuse.
-    expected = {"x64-e2e", "arm64-prep", "wasmi", "msys2-ucrt64", "msys2-clangarm64"}
+    expected = {"x64-e2e", "arm64-prep", "wasmi", "msys2-ucrt64", "msys2-clangarm64", "qbe-darwin-arm64"}
     missing = []
     for prefix in prefixes:
         zig = re.fullmatch(r"cross-zig-[0-9.]+-linux-(x64-e2e|arm64-prep)-v[0-9]+-[0-9a-f]{64}-", prefix)
         msys2 = re.fullmatch(r"(msys2-(?:ucrt64|clangarm64))-v[0-9]+-[a-z0-9-]+", prefix)
-        if not zig and not msys2 and not re.fullmatch(r"wasm-plugin-wasmi-linux-x64-[0-9a-f]{64}", prefix):
+        qbe = re.fullmatch(r"(qbe-darwin-arm64)-v[0-9]+-[0-9a-f]{64}-", prefix)
+        if not zig and not msys2 and not qbe and not re.fullmatch(r"wasm-plugin-wasmi-linux-x64-[0-9a-f]{64}", prefix):
             raise Fail("invalid cache prefix or missing input hash")
-        group = zig[1] if zig else msys2[1] if msys2 else "wasmi"
+        group = zig[1] if zig else msys2[1] if msys2 else qbe[1] if qbe else "wasmi"
         if group not in expected:
             raise Fail(f"duplicate cache group {group}")
         expected.remove(group)
@@ -972,7 +973,7 @@ def check_main_caches(gh, prefixes):
         query = urllib.parse.urlencode({"ref": "refs/heads/main", "key": key, "per_page": 100})
         data = gh.request("GET", "/actions/caches?" + query)
         keys = [c["key"] for c in data["actions_caches"] if c.get("ref") == "refs/heads/main"]
-        hit = any(k.startswith(key) for k in keys) if zig else key in keys
+        hit = any(k.startswith(key) for k in keys) if (zig or qbe) else key in keys
         if data["total_count"] < 1 or not hit:
             missing.append(group)
     if expected:
@@ -1006,7 +1007,7 @@ def cmd_discover_reuse(a):
     Discovery failure restores the full main path."""
     try:
         source, ids, miss_caches = discover_reuse(a)
-        cache_msg = "five main caches present" if not miss_caches else f"missing main caches: {', '.join(miss_caches)}"
+        cache_msg = "all main caches present" if not miss_caches else f"missing main caches: {', '.join(miss_caches)}"
         off = os.environ.get("PION_TOOLCHAIN_PUBLISH", "").strip().lower() == "off"
         if off:
             log(f"reusing merge_group run {source} ({cache_msg}, publishing off)")

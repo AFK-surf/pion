@@ -206,7 +206,7 @@ def required_step_order(text):
     return errs
 
 
-def cache_prefix_errors(text):
+def cache_prefix_errors(text, macos_text=""):
     """Compare the literal expressions, including hashFiles arguments and their order.
     Read the same two-space job / step layout as the other workflow checks above."""
     changes = re.search(r"^  changes:\n((?:    .*\n|\n)+)", text, re.M)
@@ -217,21 +217,26 @@ def cache_prefix_errors(text):
     declared = [line.strip() for line in block[1].splitlines()]
     producers = []
     suffix = "${{ steps.zigdigest.outputs.d }}"
-    for step in re.split(r"^      - ", text, flags=re.M)[1:]:
-        if not re.search(r"^(?:        )?uses: actions/cache(?:/save)?@", step, re.M):
-            continue
-        key = re.search(r"^          key: (.+)$", step, re.M)
-        if not key:
-            continue
-        value = key[1].strip()
-        if value.startswith("cross-zig-") and value.endswith(suffix):
-            producers.append(value[:-len(suffix)])
-        elif value.startswith(("wasm-plugin-wasmi-", "msys2-")):
-            producers.append(value)
-    if (len(producers) != 5 or len(set(producers)) != 5 or sorted(declared) != sorted(producers)
+    qbe_suffix = "${{ steps.qbe_key.outputs.h }}"
+    for src in (text, macos_text):
+        for step in re.split(r"^      - ", src, flags=re.M)[1:]:
+            if not re.search(r"^(?:        )?uses: actions/cache(?:/save)?@", step, re.M):
+                continue
+            key = re.search(r"^          key: (.+)$", step, re.M)
+            if not key:
+                continue
+            value = key[1].strip()
+            if value.startswith("cross-zig-") and value.endswith(suffix):
+                producers.append(value[:-len(suffix)])
+            elif value.startswith("qbe-darwin-arm64-") and value.endswith(qbe_suffix):
+                producers.append(value[:-len(qbe_suffix)])
+            elif value.startswith(("wasm-plugin-wasmi-", "msys2-")):
+                producers.append(value)
+    if (len(producers) != 6 or len(set(producers)) != 6 or sorted(declared) != sorted(producers)
             or sum(p.startswith("cross-zig-") for p in producers) != 2
-            or sum(p.startswith("msys2-") for p in producers) != 2):
-        return ["changes.PION_CACHE_PREFIXES must match the two Zig, one wasmi and two MSYS2 producer keys "
+            or sum(p.startswith("msys2-") for p in producers) != 2
+            or sum(p.startswith("qbe-darwin-arm64-") for p in producers) != 1):
+        return ["changes.PION_CACHE_PREFIXES must match the two Zig, one wasmi, two MSYS2 and one QBE producer keys "
                 "(declared %r, produced %r)" % (declared, producers)]
     return zig_key_input_errors(text) + sparse_checkout_errors(changes[1], declared)
 
@@ -327,8 +332,10 @@ def link_line_delegation_errors(workflow_path):
 
 def check_workflow(path):
     text = open(path, encoding="utf-8").read()
+    macos_path = os.path.join(os.path.dirname(os.path.abspath(path)), "macos-lanes.yml")
+    macos_text = open(macos_path, encoding="utf-8").read() if os.path.isfile(macos_path) else ""
     f = workflow_filters(text)
-    errs = required_step_order(text) + cache_prefix_errors(text) + link_line_delegation_errors(path)
+    errs = required_step_order(text) + cache_prefix_errors(text, macos_text) + link_line_delegation_errors(path)
     got = f.get("push", {}).get("paths-ignore")
     if got != patterns():
         errs.append("on.push.paths-ignore of %s must list exactly scripts/ci-ignored-paths.txt, in order "
@@ -446,31 +453,41 @@ def self_test():
     zig = ["cross-zig-%s-${{ hashFiles(%s) }}-" % (group, zig_in) for group in ("x64-e2e", "arm64-prep")]
     wasmi = "wasm-plugin-wasmi-${{ hashFiles('lock') }}"
     sparse = "          sparse-checkout-cone-mode: false\n          sparse-checkout: |\n            /scripts/\n" \
-        "            /compiler/src/cli/cross.pion\n            /compiler/src/cli/link_line.pion\n            /lock\n"
+        "            /compiler/src/cli/cross.pion\n            /compiler/src/cli/link_line.pion\n            /lock\n" \
+        "            /vendor/qbe/\n"
     msys2 = ["msys2-ucrt64-v1-gcc", "msys2-clangarm64-v1-clang"]
-    wf = "  changes:\n" + sparse + "          PION_CACHE_PREFIXES: |\n" + "".join("            " + p + "\n" for p in zig + [wasmi] + msys2)
+    qbe = "qbe-darwin-arm64-v1-${{ hashFiles('vendor/qbe/**', 'scripts/build-qbe.sh', 'scripts/macos-version.sh') }}-"
+    wf = "  changes:\n" + sparse + "          PION_CACHE_PREFIXES: |\n" + "".join("            " + p + "\n" for p in zig + [wasmi] + msys2 + [qbe])
     wf += "  build:\n" + "".join("      - uses: actions/cache/save@v4\n          key: " + p + "${{ steps.zigdigest.outputs.d }}\n" for p in zig)
     wf += "      - uses: actions/cache@v4\n          key: " + wasmi + "\n"
     wf += "".join("      - uses: actions/cache/save@v4\n          key: " + p + "\n" for p in msys2)
+    macos_wf = "  macos-arm64-bootstrap:\n      - uses: actions/cache/save@v4\n          key: " + qbe + "${{ steps.qbe_key.outputs.h }}\n"
     swapped = zig_in.replace("'scripts/ci-zig-libcache.py', 'scripts/ci-cross-zig.sh'",
                              "'scripts/ci-cross-zig.sh', 'scripts/ci-zig-libcache.py'")
     no_link = zig_in.replace(", 'compiler/src/cli/link_line.pion'", "")
-    for sample, want_errors in ((wf, False), (wf.replace(zig_in, swapped, 1), True),
-                                (wf.replace(zig_in, no_link), True),
-                                (wf.replace(zig_in, no_link, 1), True),
-                                (wf.replace("            /compiler/src/cli/link_line.pion\n", ""), True),
-                                (wf.replace("            /scripts/\n", "            /scripts/ci-cross-zig.sh\n"), True),
-                                (wf.replace("            /lock\n", ""), True),
-                                (wf.replace("hashFiles(", "hashfiles(", 1).replace(", 'compiler/src/cli/link_line.pion'", "", 1), True),
-                                (wf.replace("  build:\n", "  build:\n      # cross-zig-x-${{ hashFiles('a') }}-\n"), False),
-                                (wf.replace("key: " + wasmi, "key: " + wasmi + "-v2"), True),
-                                (wf.replace("actions/cache/save@", "actions/cache/restore@", 1), True),
-                                # An MSYS2 producer the main-push reuse does not wait for never gets saved.
-                                (wf.replace("            msys2-ucrt64-v1-gcc\n", ""), True),
-                                (wf.replace("key: msys2-clangarm64-v1-clang", "key: msys2-clangarm64-v2-clang"), True),
-                                (wf.replace("      - uses: actions/cache/save@v4\n          key: msys2-ucrt64-v1-gcc\n", ""), True)):
-        if bool(cache_prefix_errors(sample)) != want_errors:
-            print("FAIL: ci-changes self-test: cache prefix parity %r" % sample)
+    for sample, m_sample, want_errors in (
+            (wf, macos_wf, False),
+            (wf.replace(zig_in, swapped, 1), macos_wf, True),
+            (wf.replace(zig_in, no_link), macos_wf, True),
+            (wf.replace(zig_in, no_link, 1), macos_wf, True),
+            (wf.replace("            /compiler/src/cli/link_line.pion\n", ""), macos_wf, True),
+            (wf.replace("            /scripts/\n", "            /scripts/ci-cross-zig.sh\n"), macos_wf, True),
+            (wf.replace("            /lock\n", ""), macos_wf, True),
+            (wf.replace("            /vendor/qbe/\n", ""), macos_wf, True),
+            (wf.replace("hashFiles(", "hashfiles(", 1).replace(", 'compiler/src/cli/link_line.pion'", "", 1), macos_wf, True),
+            (wf.replace("  build:\n", "  build:\n      # cross-zig-x-${{ hashFiles('a') }}-\n"), macos_wf, False),
+            (wf.replace("key: " + wasmi, "key: " + wasmi + "-v2"), macos_wf, True),
+            (wf.replace("actions/cache/save@", "actions/cache/restore@", 1), macos_wf, True),
+            # An MSYS2 or QBE producer the main-push reuse does not wait for never gets saved.
+            (wf.replace("            msys2-ucrt64-v1-gcc\n", ""), macos_wf, True),
+            (wf.replace("key: msys2-clangarm64-v1-clang", "key: msys2-clangarm64-v2-clang"), macos_wf, True),
+            (wf.replace("      - uses: actions/cache/save@v4\n          key: msys2-ucrt64-v1-gcc\n", ""), macos_wf, True),
+            (wf.replace("            " + qbe + "\n", ""), macos_wf, True),
+            (wf, "", True),
+            (wf, macos_wf.replace("actions/cache/save@", "actions/cache/restore@"), True),
+            (wf, macos_wf.replace("v1-", "v2-"), True)):
+        if bool(cache_prefix_errors(sample, m_sample)) != want_errors:
+            print("FAIL: ci-changes self-test: cache prefix parity %r / %r" % (sample, m_sample))
             bad += 1
     # link_line_delegation_errors fails closed if link_line.pion disappears or
     # native_link.pion bypasses delegation (missing native_link.pion = sparse checkout).

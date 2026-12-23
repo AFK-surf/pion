@@ -1702,11 +1702,13 @@ def reuse_tests(tmp, mock):
     wasmi = "wasm-plugin-wasmi-linux-x64-" + "b"*64
     prefixes.append(wasmi)
     msys2 = ["msys2-ucrt64-v1-gcc", "msys2-clangarm64-v1-clang"]
-    prefixes.extend(msys2)
+    qbe = "qbe-darwin-arm64-v1-" + "c"*64 + "-"
+    prefixes.extend(msys2 + [qbe])
     exact = [wasmi] + msys2
     # Newest first. A partial entry and a longer exact key cannot hide the usable entries.
     caches = {p: [p + "part-" + "0"*16, p + "full-" + "1"*16] for p in prefixes[:2]}
     caches.update({k: [k + "-newer", k] for k in exact})
+    caches[qbe] = [qbe + "2"*16, qbe + "1"*16]
     ids, files = {}, {}
     for plat in TARGETS:
         name = f"pion-{rev}-{plat}" + (".zip" if plat.startswith("windows-") else ".tar.gz")
@@ -1771,7 +1773,7 @@ def reuse_tests(tmp, mock):
     discover("complete", hit=True, PION_CACHE_PREFIXES=",".join(prefixes))
     queries = [urllib.parse.parse_qs(urllib.parse.urlparse(path).query)["key"][0]
                for _, path, _ in mock.requests if "/actions/caches?" in path]
-    check("tc.discover.preferred_keys", queries == [p + "full-" for p in prefixes[:2]] + exact, queries)
+    check("tc.discover.preferred_keys", queries == [p + "full-" for p in prefixes[:2]] + exact + [qbe], queries)
     del runs[1:]
     listing[0]["expired"] = True  # the older copy must not rescue the missing-platform cases
     for plat, aid in ids.items():
@@ -1813,11 +1815,13 @@ def reuse_tests(tmp, mock):
         item["workflow_run"][field] = wrong
         discover("artifact_" + field, hit=True, missing=(plat,))
         item["workflow_run"][field] = old
-    groups = ("x64-e2e", "arm64-prep", "wasmi", "msys2-ucrt64", "msys2-clangarm64")
+    groups = ("x64-e2e", "arm64-prep", "wasmi", "msys2-ucrt64", "msys2-clangarm64", "qbe-darwin-arm64")
     for i, key in enumerate(prefixes):
         saved, caches[key] = caches[key], []
         discover("cold_" + str(i), hit=True, miss_caches=(groups[i],))
-        caches[key] = [key + "part-" + "0"*16] if key not in exact else [key + "-other"]
+        caches[key] = ([key.replace("c"*64, "d"*64) + "1"*16] if key == qbe
+                       else [key + "part-" + "0"*16] if key not in exact
+                       else [key + "-other"])
         discover("partial_" + str(i), hit=True, off=True, miss_caches=(groups[i],))
         caches[key] = saved
     saved_all = dict(caches)
@@ -1826,9 +1830,10 @@ def reuse_tests(tmp, mock):
     discover("all_cold", hit=True, miss_caches=groups)
     caches.update(saved_all)
     discover("empty_hash", PION_CACHE_PREFIXES=",".join(prefixes).replace("a"*64, ""))
-    # The MSYS2 keys are required too (a main push must run the Windows bootstraps that save them).
-    discover("no_msys2", PION_CACHE_PREFIXES=",".join(prefixes[:-2]))
-    discover("dup_msys2", PION_CACHE_PREFIXES=",".join(prefixes[:-1] + ["msys2-ucrt64-v2-gcc"]))
+    # The MSYS2 and QBE keys are required too (a main push must run the bootstraps that save them).
+    discover("no_msys2", PION_CACHE_PREFIXES=",".join(prefixes[:-3]))
+    discover("no_qbe", PION_CACHE_PREFIXES=",".join(prefixes[:-1]))
+    discover("dup_msys2", PION_CACHE_PREFIXES=",".join(prefixes[:-2] + ["msys2-ucrt64-v2-gcc", qbe]))
     discover("queue_off", PION_MERGE_QUEUE="off")
     discover("other_branch", GITHUB_REF="refs/heads/dev")
     discover("pr", GITHUB_EVENT_NAME="pull_request")

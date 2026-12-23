@@ -69,6 +69,47 @@ jobs:
           cc --version
           python3 --version
 
+      - name: Compute macOS QBE cache key
+        id: qbe_key
+        run: |
+          h="$(
+            {
+              uname -s -m
+              "${CC:-clang}" --version
+              xcrun --show-sdk-version 2>/dev/null || true
+              printf 'MACOSX_DEPLOYMENT_TARGET=%s\n' "${MACOSX_DEPLOYMENT_TARGET:-}"
+            } | shasum -a 256 | cut -c1-16
+          )"
+          echo "h=$h" >> "$GITHUB_OUTPUT"
+
+      - name: Restore macOS ARM64 QBE cache
+        id: qbecache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            out/qbe
+            out/qbe-build
+          key: qbe-darwin-arm64-v1-${{ hashFiles('vendor/qbe/**', 'scripts/build-qbe.sh', 'scripts/macos-version.sh') }}-${{ steps.qbe_key.outputs.h }}
+
+      - name: Validate restored macOS QBE cache
+        env:
+          CACHE_HIT: ${{ steps.qbecache.outputs.cache-hit }}
+        run: |
+          if [ "$CACHE_HIT" = true ] &&
+             [ -x out/qbe ] &&
+             [ -s out/qbe-build/config.h ] &&
+             [ -s out/qbe-build/main.o ] &&
+             [ -s out/qbe-build/arm64/isel.o ]; then
+            echo "QBE cache hit validated; skipping build-qbe.sh"
+            echo "PION_SKIP_QBE_BUILD=1" >> "$GITHUB_ENV"
+          else
+            if [ "$CACHE_HIT" = true ]; then
+              echo "::warning title=Invalid QBE cache::restored out/qbe or out/qbe-build incomplete; rebuilding"
+              rm -rf out/qbe out/qbe-build
+            fi
+            echo "PION_SKIP_QBE_BUILD=0" >> "$GITHUB_ENV"
+          fi
+
       - name: verify-all (--bootstrap-only)
         env:
           PION_EMBED_GIT_REV: ${{ (github.event_name == 'merge_group' || (github.event_name == 'push' && github.ref == 'refs/heads/main')) && '1' || '0' }}
@@ -88,12 +129,29 @@ jobs:
           . scripts/ci-overlap-stage.sh
           start_stage out/pionc2
           rc=0
+          gzip_pid=""
+          if [ "$PACK_E2E" = true ]; then
+            gzip -1 -c out/stage2.ssa > out/stage2.ssa.gz &
+            gzip_pid=$!
+          fi
           sh scripts/test-macos-minos.sh || rc=$?
           if [ "$rc" = 0 ] && [ "$PACK_E2E" = true ]; then
             sh scripts/ci-pack-out.sh macos out-macos.tar out || rc=$?
           fi
+          if [ -n "$gzip_pid" ]; then
+            wait "$gzip_pid" || rc=1
+          fi
           join_stage
           exit "$rc"
+
+      - name: Save macOS ARM64 QBE cache (main only)
+        if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.qbecache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            out/qbe
+            out/qbe-build
+          key: qbe-darwin-arm64-v1-${{ hashFiles('vendor/qbe/**', 'scripts/build-qbe.sh', 'scripts/macos-version.sh') }}-${{ steps.qbe_key.outputs.h }}
 
       - name: Upload prebuilt macOS ARM64 out/
         if: inputs.e2e
@@ -109,7 +167,8 @@ jobs:
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: stage-ssa-macos-arm64
-          path: out/stage2.ssa
+          path: out/stage2.ssa.gz
+          compression-level: 0
           if-no-files-found: error
           retention-days: 1
 
@@ -142,6 +201,7 @@ jobs:
         with:
           name: toolchain-darwin-arm64
           path: ${{ runner.temp }}/pion-ci-toolchain/
+          compression-level: 0
           if-no-files-found: error
           retention-days: 1
           overwrite: true # a re-run of this job replaces its earlier attempt's package

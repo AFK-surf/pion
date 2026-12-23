@@ -22,6 +22,9 @@ LANES = ("x64-e2e", "arm64-prep")
 SITE = "pion-site-tc-v2-linux-x64-"
 WASMI = "wasm-plugin-wasmi-linux-x64-"
 WINDOWS = ("msys2-ucrt64-v2-gcc", "msys2-clangarm64-v2-clang")
+QBE = "qbe-darwin-arm64-v1-"
+QBE_PRODUCER = QBE + "${{ hashFiles('vendor/qbe/**', 'scripts/build-qbe.sh', 'scripts/macos-version.sh') }}-"
+QBE_KEY = re.compile(re.escape(QBE) + "(" + HEX + r")-[0-9a-f]{16}")
 RETIRED = re.compile(
     r"msys2-pkgs-upd:(?:true|false)-conf:[0-9a-f]{8}-files:" + HEX
     + r"|msys2-(?:ucrt64|clangarm64)-v1-(?:gcc|clang)"
@@ -43,11 +46,21 @@ def git(*args):
 def production_keys():
     # Use committed inputs only. Refuse new producer shapes until reviewed.
     ci = git("show", "HEAD:.github/workflows/ci.yml").decode()
+    macos = git("show", "HEAD:.github/workflows/macos-lanes.yml").decode()
     site = git("show", "HEAD:.github/workflows/site.yml").decode()
     block = ci.split("PION_CACHE_PREFIXES: |\n")
     require(len(block) == 2, "missing or duplicate producer list")
     lines = re.findall(r"^            (\S.*)$", block[1].split("          REPO:", 1)[0], re.M)
-    require(len(lines) == len(LANES) + 1 + len(WINDOWS) and tuple(lines[-len(WINDOWS):]) == WINDOWS, "unexpected producers")
+    win_end = len(LANES) + 1 + len(WINDOWS)
+    require(len(lines) == win_end + 1
+            and tuple(lines[len(LANES) + 1:win_end]) == WINDOWS
+            and lines[-1] == QBE_PRODUCER,
+            "unexpected producers")
+    qbe_save = re.search(
+        r"uses: actions/cache/save@[0-9a-f]+\b.*?\n\s+with:.*?\n\s+key:\s*"
+        + re.escape(QBE_PRODUCER + "${{ steps.qbe_key.outputs.h }}"),
+        macos, re.S)
+    require(qbe_save is not None, "unknown macOS QBE producer")
 
     def expand(match):
         # hashFiles folds raw SHA-256 digests in the producer's input order.
@@ -58,7 +71,7 @@ def production_keys():
             digest.update(hashlib.sha256(git("show", "HEAD:" + path)).digest())
         return digest.hexdigest()
 
-    keys = [re.sub(r"\$\{\{ hashFiles\('([^()]+)'\) \}\}", expand, line) for line in lines]
+    keys = [re.sub(r"\$\{\{ hashFiles\('([^()]+)'\) \}\}", expand, line) for line in lines[:win_end]]
     for lane, prefix in zip(LANES, keys):
         require(re.fullmatch(re.escape(ZIG + lane + "-v5-") + HEX + "-", prefix),
                 "unknown Zig producer")
@@ -131,6 +144,10 @@ def plan(rows, producers, cutoff):
             lane, generation, state = "site", key, "full"
             if key == site:
                 keep[ident] = "current site"
+        elif (qmatch := QBE_KEY.fullmatch(key)):
+            # Glob hash order is not recomputed here; keep recent (<72h), latest fallback,
+            # and the newest 2 complete generations per (lane, cache version).
+            lane, generation, state = "qbe-darwin-arm64", qmatch[1], "full"
         elif RETIRED.fullmatch(key):
             priority[ident] = 0
         else:
