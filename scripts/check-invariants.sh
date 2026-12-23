@@ -55,7 +55,9 @@ ALLOWED_TRACKED_ARTIFACTS: dict[str, str] = {}
 MAX_PIONC_BYTES = 10 * 1024 * 1024  # 10 MB runaway code-bloat ceiling
 # Match within one directory so splits stay charged to their family.
 HOTSPOT_LIMITS = {
+    "cli/native_link*.pion": 9654,
     "cli/ws_dag*.pion": 8210,
+    "cli/ws_load*.pion": 10950,
     "core/borrow*.pion": 4750,
     "core/sig_p2.pion": 9750,
     "core/sig_p3.pion": 8640,
@@ -1834,12 +1836,46 @@ def run_self_test() -> int:
         os.remove(borrow_b_f)
         os.remove(borrow_test_f)
 
+        # Case 16: HOTSPOT_LIMITS cli/ws_load*.pion and cli/native_link*.pion boundary,
+        # split files, _test.pion exemption, and non-fatal headroom < 250 warning.
+        cli_dir = os.path.join(tmp, "compiler", "src", "cli")
+        for pat, parts, test_name, limit in (
+            ("cli/ws_load*.pion", (("ws_load.pion", 9000), ("ws_load_p2.pion", 1950)), "ws_load_test.pion", 10950),
+            ("cli/native_link*.pion", (("native_link.pion", 8000), ("native_link_p2.pion", 1654)), "native_link_test.pion", 9654),
+        ):
+            created = []
+            for fname, count in parts:
+                p = os.path.join(cli_dir, fname)
+                with open(p, "w") as f:
+                    f.write("\n" * count)
+                created.append(p)
+            test_p = os.path.join(cli_dir, test_name)
+            with open(test_p, "w") as f:
+                f.write("\n" * 500)
+            created.append(test_p)
+            warns = []
+            errs = check_repo(tmp, warnings=warns)
+            if (
+                any(f"[loc-budget] compiler/src/{pat}" in e for e in errs)
+                or not any(f"[loc-budget] compiler/src/{pat} headroom < {LOW_HEADROOM_WARN} ({limit} / {limit}, headroom=0)" in w for w in warns)
+            ):
+                print(f"FAIL self-test: {pat} at exact limit {limit} must pass with headroom=0 warning: errs={errs} warns={warns}", file=sys.stderr)
+                return 1
+            with open(created[1], "a") as f:
+                f.write("\n")
+            errs = check_repo(tmp)
+            if not any(f"[loc-budget] compiler/src/{pat} is {limit + 1} non-test LOC (limit <= {limit})" in e for e in errs):
+                print(f"FAIL self-test: failed to catch {pat} {limit + 1} LOC overflow: {errs}", file=sys.stderr)
+                return 1
+            for p in created:
+                os.remove(p)
+
     seam_errs = index_writes_self_test() + cli_seams_self_test() + cas_class_self_test() + tmp_names_self_test() + pionc_build_self_test() + size_rows_self_test() + trap_exec_self_test() + sh_func_env_leak_self_test() + rc_stubs_self_test() + rc_stubs_x64_self_test()
     if seam_errs:
         for e in seam_errs:
             print("FAIL self-test: " + e, file=sys.stderr)
         return 1
-    print("[PASS] check-invariants.sh --self-test (clean + 5 indexed tables + 5 hotspot LOC boundaries + 13 violation gates + borrow cert bridge: 13 violations, 2 accepted forms + cli seams: 14 violations, 7 accepted forms + cas class: 12 violations + tmp names: 5 violations + pionc build: 4 violations + size rows: 7 violations + trap exec: 5 violations + sh func env leak: 22 violations + rc stubs: 7 violations + rc stubs x64: 12 violations)")
+    print("[PASS] check-invariants.sh --self-test (clean + 5 indexed tables + 7 hotspot LOC boundaries + 13 violation gates + borrow cert bridge: 13 violations, 2 accepted forms + cli seams: 14 violations, 7 accepted forms + cas class: 12 violations + tmp names: 5 violations + pionc build: 4 violations + size rows: 7 violations + trap exec: 5 violations + sh func env leak: 22 violations + rc stubs: 7 violations + rc stubs x64: 12 violations)")
     return 0
 
 
