@@ -928,25 +928,77 @@ jobs:
           $py = (Get-Command python.exe -ErrorAction Stop).Source
           & $py --version
           "PION_WIN_PYTHON=$py" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-          # Real-time scanning inspects every file MSYS2 unpacks, every object the
-          # bootstrap writes and every test process it starts. Exclude the build,
-          # cache and toolchain trees (before they exist, so checkout and MSYS2
-          # are covered) and turn real-time monitoring off; best effort, never fatal.
+          # Throwaway runner: call native CimCmdlets directly to avoid loading the
+          # Defender CDXML/WinCompat module on pwsh, turn real-time monitoring off
+          # first, and only add path exclusions if it is still not disabled.
+          # Best effort, never fatal (0x800106ba: Defender service stopped).
           $sw = [Diagnostics.Stopwatch]::StartNew()
-          $paths = @(
+          $paths = [string[]](@(
             $env:GITHUB_WORKSPACE, $env:RUNNER_TEMP, $env:RUNNER_TOOL_CACHE,
             (Join-Path $env:USERPROFILE '.cache'), $env:LOCALAPPDATA, 'C:\msys64',
             'C:\Program Files\LLVM', 'C:\Program Files\Microsoft Visual Studio',
             'C:\Program Files (x86)\Windows Kits'
-          ) | Where-Object { $_ }
-          # Add-/Set-MpPreference call WMI synchronously with no time limit (one run took 48 s),
-          # so they run in a runspace of their own and the step waits for them at most 12 s.
+          ) | Where-Object { $_ })
+          # Keep the 12 s async runspace cap so a stuck CIM/WMI call cannot hang the job.
           # On timeout only BeginStop: Stop() and Dispose() wait for the call to end.
           $ps = [powershell]::Create()
           [void]$ps.AddScript({
-            param($paths)
-            try { Set-MpPreference -DisableRealtimeMonitoring $true -ErrorAction Stop; 'real-time monitoring off requested' } catch { "Set-MpPreference failed: $($_.Exception.Message)" }
-            try { Add-MpPreference -ExclusionPath $paths -ErrorAction Stop; "excluded $($paths.Count) dirs" } catch { "Add-MpPreference failed: $($_.Exception.Message)" }
+            param([string[]]$paths)
+            $ns = 'root/Microsoft/Windows/Defender'
+            $tSet = [Diagnostics.Stopwatch]::StartNew()
+            $setVia = 'cim'
+            $rtp = $null
+            try {
+              $r = Invoke-CimMethod -Namespace $ns -ClassName MSFT_MpPreference -MethodName Set -Arguments @{ DisableRealtimeMonitoring = $true } -ErrorAction Stop
+              if ($null -ne $r -and $null -ne $r.ReturnValue -and $r.ReturnValue -ne 0) { throw "ReturnValue=$($r.ReturnValue)" }
+            } catch {
+              if ($_.Exception.Message -match '0x800106ba|800106ba') {
+                return "rtp=unavailable; excluded 0 dirs (set=unavailable/$($tSet.ElapsedMilliseconds)ms)"
+              }
+              $setVia = 'cmdlet'
+              try { Set-MpPreference -DisableRealtimeMonitoring $true -ErrorAction Stop } catch { $setVia = 'failed' }
+            }
+            $setMs = $tSet.ElapsedMilliseconds
+            $tStat = [Diagnostics.Stopwatch]::StartNew()
+            $statVia = 'cim'
+            $rtp = try {
+              $st = Get-CimInstance -Namespace $ns -ClassName MSFT_MpComputerStatus -ErrorAction Stop
+              if ($null -eq $st -or $null -eq $st.RealTimeProtectionEnabled) { throw 'missing RealTimeProtectionEnabled' }
+              if ($st.RealTimeProtectionEnabled) { 'enabled' } else { 'disabled' }
+            } catch {
+              $statVia = 'cmdlet'
+              try {
+                $st = Get-MpComputerStatus -ErrorAction Stop
+                if ($null -eq $st -or $null -eq $st.RealTimeProtectionEnabled) { throw 'missing RealTimeProtectionEnabled' }
+                if ($st.RealTimeProtectionEnabled) { 'enabled' } else { 'disabled' }
+              } catch {
+                $statVia = 'failed'
+                'unknown'
+              }
+            }
+            $statMs = $tStat.ElapsedMilliseconds
+            $excluded = 0
+            $addMs = 0
+            $addVia = 'skipped'
+            if ($rtp -ne 'disabled' -and $paths.Length -gt 0) {
+              $tAdd = [Diagnostics.Stopwatch]::StartNew()
+              $addVia = 'cim'
+              try {
+                $r = Invoke-CimMethod -Namespace $ns -ClassName MSFT_MpPreference -MethodName Add -Arguments @{ ExclusionPath = $paths } -ErrorAction Stop
+                if ($null -ne $r -and $null -ne $r.ReturnValue -and $r.ReturnValue -ne 0) { throw "ReturnValue=$($r.ReturnValue)" }
+                $excluded = $paths.Length
+              } catch {
+                $addVia = 'cmdlet'
+                try {
+                  Add-MpPreference -ExclusionPath $paths -ErrorAction Stop
+                  $excluded = $paths.Length
+                } catch {
+                  $addVia = 'failed'
+                }
+              }
+              $addMs = $tAdd.ElapsedMilliseconds
+            }
+            "rtp=$rtp; excluded $excluded dirs (set=$setVia/${setMs}ms status=$statVia/${statMs}ms add=$addVia/${addMs}ms)"
           }).AddArgument($paths)
           $ar = $ps.BeginInvoke()
           if ($ar.AsyncWaitHandle.WaitOne(12000)) {
@@ -957,7 +1009,7 @@ jobs:
             [void]$ps.BeginStop($null, $null)
             # Written straight to the console: Exit leaves before the pipeline would print it.
             [Console]::Out.WriteLine("Defender: timed out after $($sw.ElapsedMilliseconds) ms; continuing (best effort)")
-            # The hung WMI call must not hold pwsh open; everything the step needs is written already.
+            # The hung call must not hold pwsh open; everything the step needs is written already.
             [Console]::Out.Flush(); [Environment]::Exit(0)
           }
 
@@ -1127,26 +1179,77 @@ jobs:
           # The runner's Python (test-windows.sh's python3), in this pwsh rather than one of its own.
           $py = (Get-Command python.exe -ErrorAction Stop).Source
           "PION_WIN_PYTHON=$py" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-          # Real-time scanning inspects every file MSYS2 unpacks, every object the
-          # bootstrap writes and every test process it starts. Exclude the build,
-          # cache and toolchain trees (before they exist, so checkout and MSYS2
-          # are covered) and turn real-time monitoring off; best effort, never fatal.
-          # No Get-MpComputerStatus read-back: it only printed the state and blocked ~seconds.
+          # Throwaway runner: call native CimCmdlets directly to avoid loading the
+          # Defender CDXML/WinCompat module on pwsh, turn real-time monitoring off
+          # first, and only add path exclusions if it is still not disabled.
+          # Best effort, never fatal (0x800106ba: Defender service stopped).
           $sw = [Diagnostics.Stopwatch]::StartNew()
-          $paths = @(
+          $paths = [string[]](@(
             $env:GITHUB_WORKSPACE, $env:RUNNER_TEMP, $env:RUNNER_TOOL_CACHE,
             (Join-Path $env:USERPROFILE '.cache'), $env:LOCALAPPDATA, 'C:\msys64',
             'C:\Program Files\LLVM', 'C:\Program Files\Microsoft Visual Studio',
             'C:\Program Files (x86)\Windows Kits'
-          ) | Where-Object { $_ }
-          # Add-/Set-MpPreference call WMI synchronously with no time limit (one run took 48 s),
-          # so they run in a runspace of their own and the step waits for them at most 12 s.
+          ) | Where-Object { $_ })
+          # Keep the 12 s async runspace cap so a stuck CIM/WMI call cannot hang the job.
           # On timeout only BeginStop: Stop() and Dispose() wait for the call to end.
           $ps = [powershell]::Create()
           [void]$ps.AddScript({
-            param($paths)
-            try { Set-MpPreference -DisableRealtimeMonitoring $true -ErrorAction Stop; 'real-time monitoring off requested' } catch { "Set-MpPreference failed: $($_.Exception.Message)" }
-            try { Add-MpPreference -ExclusionPath $paths -ErrorAction Stop; "excluded $($paths.Count) dirs" } catch { "Add-MpPreference failed: $($_.Exception.Message)" }
+            param([string[]]$paths)
+            $ns = 'root/Microsoft/Windows/Defender'
+            $tSet = [Diagnostics.Stopwatch]::StartNew()
+            $setVia = 'cim'
+            $rtp = $null
+            try {
+              $r = Invoke-CimMethod -Namespace $ns -ClassName MSFT_MpPreference -MethodName Set -Arguments @{ DisableRealtimeMonitoring = $true } -ErrorAction Stop
+              if ($null -ne $r -and $null -ne $r.ReturnValue -and $r.ReturnValue -ne 0) { throw "ReturnValue=$($r.ReturnValue)" }
+            } catch {
+              if ($_.Exception.Message -match '0x800106ba|800106ba') {
+                return "rtp=unavailable; excluded 0 dirs (set=unavailable/$($tSet.ElapsedMilliseconds)ms)"
+              }
+              $setVia = 'cmdlet'
+              try { Set-MpPreference -DisableRealtimeMonitoring $true -ErrorAction Stop } catch { $setVia = 'failed' }
+            }
+            $setMs = $tSet.ElapsedMilliseconds
+            $tStat = [Diagnostics.Stopwatch]::StartNew()
+            $statVia = 'cim'
+            $rtp = try {
+              $st = Get-CimInstance -Namespace $ns -ClassName MSFT_MpComputerStatus -ErrorAction Stop
+              if ($null -eq $st -or $null -eq $st.RealTimeProtectionEnabled) { throw 'missing RealTimeProtectionEnabled' }
+              if ($st.RealTimeProtectionEnabled) { 'enabled' } else { 'disabled' }
+            } catch {
+              $statVia = 'cmdlet'
+              try {
+                $st = Get-MpComputerStatus -ErrorAction Stop
+                if ($null -eq $st -or $null -eq $st.RealTimeProtectionEnabled) { throw 'missing RealTimeProtectionEnabled' }
+                if ($st.RealTimeProtectionEnabled) { 'enabled' } else { 'disabled' }
+              } catch {
+                $statVia = 'failed'
+                'unknown'
+              }
+            }
+            $statMs = $tStat.ElapsedMilliseconds
+            $excluded = 0
+            $addMs = 0
+            $addVia = 'skipped'
+            if ($rtp -ne 'disabled' -and $paths.Length -gt 0) {
+              $tAdd = [Diagnostics.Stopwatch]::StartNew()
+              $addVia = 'cim'
+              try {
+                $r = Invoke-CimMethod -Namespace $ns -ClassName MSFT_MpPreference -MethodName Add -Arguments @{ ExclusionPath = $paths } -ErrorAction Stop
+                if ($null -ne $r -and $null -ne $r.ReturnValue -and $r.ReturnValue -ne 0) { throw "ReturnValue=$($r.ReturnValue)" }
+                $excluded = $paths.Length
+              } catch {
+                $addVia = 'cmdlet'
+                try {
+                  Add-MpPreference -ExclusionPath $paths -ErrorAction Stop
+                  $excluded = $paths.Length
+                } catch {
+                  $addVia = 'failed'
+                }
+              }
+              $addMs = $tAdd.ElapsedMilliseconds
+            }
+            "rtp=$rtp; excluded $excluded dirs (set=$setVia/${setMs}ms status=$statVia/${statMs}ms add=$addVia/${addMs}ms)"
           }).AddArgument($paths)
           $ar = $ps.BeginInvoke()
           if ($ar.AsyncWaitHandle.WaitOne(12000)) {
@@ -1157,7 +1260,7 @@ jobs:
             [void]$ps.BeginStop($null, $null)
             # Written straight to the console: Exit leaves before the pipeline would print it.
             [Console]::Out.WriteLine("Defender: timed out after $($sw.ElapsedMilliseconds) ms; continuing (best effort)")
-            # The hung WMI call must not hold pwsh open; everything the step needs is written already.
+            # The hung call must not hold pwsh open; everything the step needs is written already.
             [Console]::Out.Flush(); [Environment]::Exit(0)
           }
 
