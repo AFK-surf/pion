@@ -317,11 +317,7 @@ fn pir_emit_extern_init_prologue(
       qbe_emit_lbl(g, l_do)
       qbe_emit(g, "storew 1, " + ext_init_unit_guard)
     }
-    let mut ui = 0
-    while ui < ext_init_units.length() {
-      qbe_emit(g, "call " + ext_init_units[ui] + "()")
-      ui = ui + 1
-    }
+    for u in ext_init_units { qbe_emit(g, "call " + u + "()") }
     if g.target_wasm {
       qbe_emit_term(g, "jmp " + l_ok)
       qbe_emit_lbl(g, l_ok)
@@ -444,11 +440,7 @@ fn pir_emit_lfn_into_buffers(
   }
   let opt_body = if is_sret { qbe_sret_wide_mut_sroa(g, lfn, opt_body, mut_vars) } else { opt_body }
   let outer_param_names : Array[String] = []
-  let mut opi = 0
-  while opi < lfn.params.length() {
-    outer_param_names.push(lfn.params[opi].name)
-    opi = opi + 1
-  }
+  for p in lfn.params { outer_param_names.push(p.name) }
   let (noesc_locals, local_clo_syms) = pir_collect_local_clos(g, lg, opt_body, mut_vars, outer_param_names)
   let noesc_aggs = if g.live_tparams.length() == 0 {
     pir_collect_noescape_local_aggs(g, lg, opt_body, mut_vars, is_sret && (qbe_sret_result_tys(g, lfn.ret_ty) is Some(_) || is_sret_val || qbe_sret_wide_tuple_elems(g, lfn.ret_ty) is Some(_) || (match subst_ty(lfn.ret_ty, g.cur_type_subst) { TStrView | TBytesView | TImmBytesView => true; _ => false })), ret_ty=lfn.ret_ty, excl_mut_pod=qbe_build_mut_pod_excl(mut_vars, outer_param_names, mut_param_set, borrowed_mut_vars), mut_var_tys=lfn.var_tys)
@@ -586,6 +578,11 @@ fn pir_lower_diag_msg(lg : LG) -> String {
 }
 
 ///|
+fn pir_fn_ret_abi(g : QbeGen, is_sret : Bool, ret_ty : Ty) -> String {
+  if is_sret && !qbe_ty_is_sret_val_struct(g, ret_ty) { "" } else { qbe_abi_ty(ret_ty) }
+}
+
+///|
 fn pir_try_emit_fn_decl(g : QbeGen, fd : FnDecl, finfo : FnInfo, sym : String, out : StringBuilder) -> Bool {
   let is_poly = fd.type_params.length() > 0
   if is_poly {
@@ -629,7 +626,7 @@ fn pir_try_emit_fn_decl(g : QbeGen, fd : FnDecl, finfo : FnInfo, sym : String, o
   pir_write_qbe_fn(
     g, out, fd.is_pub || g.unit_mode || g.export_internals ||
       (g.release && fd.receiver_type == "" && g.tc.xpkg_helpers.contains(fd.name)),
-    if is_sret && !qbe_ty_is_sret_val_struct(g, finfo.ret_ty) { "" } else { qbe_abi_ty(finfo.ret_ty) },
+    pir_fn_ret_abi(g, is_sret, finfo.ret_ty),
     sym, pir_build_params_sig(is_sret, fd.params, finfo.param_tys, false, tparams=fd.type_params), rc_zeros,
   )
   let _ = QBE_PIR_HITS.fetch_add(1)
@@ -664,7 +661,7 @@ fn pir_try_emit_impl_method(
   qbe_record_sym(g, sym, c_target + "::" + md.name, "impl", md.span.file, md.span.line)
   pir_write_qbe_fn(
     g, out, g.tc.multi_pkg || g.unit_mode,
-    if is_sret && !qbe_ty_is_sret_val_struct(g, finfo.ret_ty) { "" } else { qbe_abi_ty(finfo.ret_ty) },
+    pir_fn_ret_abi(g, is_sret, finfo.ret_ty),
     sym, pir_build_params_sig(is_sret, md.params, finfo.param_tys, false), rc_zeros,
   )
   let _ = QBE_PIR_HITS.fetch_add(1)
@@ -682,19 +679,12 @@ fn pir_try_emit_mono_fn(g : QbeGen, req : QbeMonoReq, out : StringBuilder) -> Bo
     None => return false
   }
   let concrete_ptys : Array[Ty] = []
-  let mut pi = 0
-  while pi < req.finfo.param_tys.length() {
-    concrete_ptys.push(subst_ty(req.finfo.param_tys[pi], req.subst))
-    pi = pi + 1
-  }
+  for pt in req.finfo.param_tys { concrete_ptys.push(subst_ty(pt, req.subst)) }
   let concrete_ret = subst_ty(req.finfo.ret_ty, req.subst)
   let is_sret = qbe_mono_fn_uses_sret(g, req.finfo, req.subst, norm_pkg)
   let qual_subst : Map[String, Ty] = Map([])
-  let sks = req.subst.keys()
-  let mut si = 0
-  while si < sks.length() {
-    match req.subst.get(sks[si]) { Some(ty) => qual_subst.set(sks[si], l_gq_ty(g.tc.pkg_name, ty)); None => () }
-    si = si + 1
+  for sk in req.subst.keys() {
+    match req.subst.get(sk) { Some(ty) => qual_subst.set(sk, l_gq_ty(g.tc.pkg_name, ty)); None => () }
   }
   let slots = req.eq_slots
   let lfn = match pir_lower_fn_subst(lg, mono_tc, fd, req.finfo, qual_subst, "", eq_slots=slots) {
@@ -728,7 +718,7 @@ fn pir_try_emit_mono_fn(g : QbeGen, req : QbeMonoReq, out : StringBuilder) -> Bo
   g.mono_pkg = saved_mono_pkg
   pir_write_qbe_fn(
     g, out, false,
-    if is_sret && !qbe_ty_is_sret_val_struct(g, concrete_ret) { "" } else { qbe_abi_ty(concrete_ret) },
+    pir_fn_ret_abi(g, is_sret, concrete_ret),
     req.sym, pir_build_params_sig(is_sret, fd.params, concrete_ptys, false, tparams=slots),
     rc_zeros, is_weak=!g.prof_sites && (g.tc.multi_pkg || g.unit_mode),
   )
@@ -751,11 +741,7 @@ fn pir_try_emit_extern_fn_decl(
     return false
   }
   let pnames : Array[String] = []
-  let mut pi = 0
-  while pi < einfo.param_tys.length() {
-    pnames.push(ed.params[pi].name)
-    pi = pi + 1
-  }
+  for p in ed.params { pnames.push(p.name) }
   let lg = pir_get_lg(g)
   let lfn = match pir_lower_stmts_fn(lg, g.tc, ed.name, ed.body, pnames, einfo.param_tys, einfo.ret_ty) {
     Some(f) => f
@@ -867,15 +853,15 @@ fn pir_try_emit_test_fn(g : QbeGen, td : TestDecl, ti : Int, world_sig : Bool, o
 ///|
 fn pir_try_emit_bench_fn(g : QbeGen, td : TestDecl, bsym : String, prof_enabled : Bool, out : StringBuilder) -> Bool {
   let mut found_bl = false
-  let mut si = 0
-  while si < td.body.length() {
-    match td.body[si] { SBenchLoop(_, _) => { found_bl = true; break }; _ => () }
-    si = si + 1
+  for st in td.body {
+    if st is SBenchLoop(_, _) {
+      found_bl = true
+      break
+    }
   }
   let eff : Array[Stmt] = if found_bl { td.body } else { [SBenchLoop(td.body, td.span)] }
   let body_with_ret : Array[Stmt] = []
-  si = 0
-  while si < eff.length() { body_with_ret.push(eff[si]); si = si + 1 }
+  for st in eff { body_with_ret.push(st) }
   body_with_ret.push(SExpr(EInt("0", td.span), td.span))
   let lg = pir_get_lg(g)
   let wn = test_decl_world_name(td)

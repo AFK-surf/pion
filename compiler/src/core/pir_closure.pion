@@ -172,13 +172,11 @@ fn pir_var_noescape_in_block(
                     LVar(an, _) if an == v => true
                     LClosure(cparams, _, _, cbody, _, _) => {
                       let mut shadowed = false
-                      let mut pi = 0
-                      while pi < cparams.length() {
-                        if cparams[pi].0 == v {
+                      for cp in cparams {
+                        if cp.0 == v {
                           shadowed = true
                           break
                         }
-                        pi = pi + 1
                       }
                       shadowed || pir_var_noescape_in_block(cbody, v, masks, local_masks)
                     }
@@ -987,58 +985,35 @@ fn pir_emit_closure_body(
   g.inline_ret_slot = ""
   g.inline_ret_ty = TUnit
 
+  let cap_boxed : Map[String, Bool] = Map([])
+  for cap in caps {
+    if saved_boxed_mut.contains(cap.0) { cap_boxed.set(cap.0, true) }
+  }
   let pre_mut_vars : Map[String, Bool] = Map([])
   let pre_if_writes : Map[String, Int] = Map([])
   let pre_clo_caps : Map[String, Bool] = Map([])
   pir_collect_mut_vars_block(body, pre_mut_vars, pre_if_writes, pre_clo_caps)
   let clo_extra_names : Array[String] = []
-  let mut cni = 0
-  while cni < params.length() {
-    clo_extra_names.push(params[cni].0)
-    cni = cni + 1
-  }
-  cni = 0
-  while cni < caps.length() {
-    clo_extra_names.push(caps[cni].0)
-    if saved_boxed_mut.contains(caps[cni].0) {
-      pre_mut_vars.set(caps[cni].0, true)
-    }
-    cni = cni + 1
+  for p in params { clo_extra_names.push(p.0) }
+  for cap in caps {
+    clo_extra_names.push(cap.0)
+    if cap_boxed.contains(cap.0) { pre_mut_vars.set(cap.0, true) }
   }
   let inl_ctx = PirInlineCtx::{
     g: g, lg: pe.lg, caller_cost: pir_block_cost(body), next_id: 0, budget_used: 0, stack: [pe.lfn.key], self_fn_key: "",
     used_init: false, root_body: body, root_params: [], root_extra: clo_extra_names, used_names: Map([]),
   }
   let inlined_body = pir_opt_inline_block_in(inl_ctx, body, pre_mut_vars, 0, Map([]))
-  let clo_caps : Map[String, Bool] = Map([])
+  let mut clo_caps = pre_clo_caps
   let mut_vars = if inl_ctx.next_id > 0 {
     let mv : Map[String, Bool] = Map([])
     let iw : Map[String, Int] = Map([])
+    clo_caps = Map([])
     pir_collect_mut_vars_block(inlined_body, mv, iw, clo_caps)
-    cni = 0
-    while cni < caps.length() {
-      if saved_boxed_mut.contains(caps[cni].0) {
-        mv.set(caps[cni].0, true)
-      }
-      cni = cni + 1
-    }
+    for k in cap_boxed.keys() { mv.set(k, true) }
     mv
   } else {
-    let cks = pre_clo_caps.keys()
-    let mut k = 0
-    while k < cks.length() {
-      clo_caps.set(cks[k], true)
-      k = k + 1
-    }
     pre_mut_vars
-  }
-  let cap_boxed : Map[String, Bool] = Map([])
-  cni = 0
-  while cni < caps.length() {
-    if saved_boxed_mut.contains(caps[cni].0) {
-      cap_boxed.set(caps[cni].0, true)
-    }
-    cni = cni + 1
   }
   let opt_body = pir_opt_rotate_block(inlined_body, mut_vars)
   g.boxed_mut_vars = ca_build_boxed_mut_vars(g, pe.lg, opt_body, cap_boxed, mut_vars, clo_caps)
@@ -1046,11 +1021,7 @@ fn pir_emit_closure_body(
   let noesc_aggs = pir_collect_noescape_local_aggs(g, pe.lg, opt_body, mut_vars, false)
 
   let c_lparams : Array[LParam] = []
-  let mut pi = 0
-  while pi < params.length() {
-    c_lparams.push(LParam::{ name: params[pi].0, ty: params[pi].1, is_mut: false })
-    pi = pi + 1
-  }
+  for p in params { c_lparams.push(LParam::{ name: p.0, ty: p.1, is_mut: false }) }
   let c_lfn = LFnDef::{
     key: pe.lfn.key + "#" + clo_tag,
     pkg: pe.lfn.pkg,
@@ -1072,8 +1043,8 @@ fn pir_emit_closure_body(
   pir_push_rc_scope(cpe)
   // Unpack borrowed captures from `%env + 8 * (1 + i)`.
   let mut ci = 0
-  while ci < caps.length() {
-    let (cname, cty) = caps[ci]
+  for cap in caps {
+    let (cname, cty) = cap
     let off = (ci + 1) * 8
     let p = qbe_tmp(g)
     qbe_emit3(g, p, " =l add %env, ", off.to_string())
@@ -1091,12 +1062,9 @@ fn pir_emit_closure_body(
     ci = ci + 1
   }
   // Unpack uniform `l` closure parameters `%p0, %p1, ...`.
-  pi = 0
-  while pi < params.length() {
-    let (pname, pty) = params[pi]
-    let pv = qbe_from_l(g, "%p" + pi.to_string(), pty)
-    pir_bind_var(cpe, pname, pty, pv)
-    pi = pi + 1
+  for pi, p in params {
+    let pv = qbe_from_l(g, "%p" + pi.to_string(), p.1)
+    pir_bind_var(cpe, p.0, p.1, pv)
   }
 
   pir_emit_block_returning(cpe, opt_body)
@@ -1145,12 +1113,7 @@ fn pir_emit_closure_body(
     fn_sb.write_string(if weak { "weak function l " } else { "function l " })
     fn_sb.write_string(fn_sym)
     fn_sb.write_string("(l %env")
-    pi = 0
-    while pi < params.length() {
-      fn_sb.write_string(", l %p")
-      fn_sb.write_string(pi.to_string())
-      pi = pi + 1
-    }
+    for pi, _ in params { fn_sb.write_string(", l %p" + pi.to_string()) }
     fn_sb.write_string(") {\n@start\n")
     fn_sb.write_string(allocs)
     fn_sb.write_string(zeros)
@@ -1216,14 +1179,15 @@ fn pir_emit_closure_val(
 }
 
 ///|
+fn pir_store_clo_word(g : QbeGen, obj : String, idx : Int, v : String) -> Unit {
+  let p = qbe_tmp(g)
+  qbe_emit5(g, p, " =l add ", obj, ", ", (idx * 8).to_string())
+  qbe_emit4(g, "storel ", v, ", ", p)
+}
+
+///|
 fn pir_store_clo_words(g : QbeGen, obj : String, base_idx : Int, vals : Array[String], pfx : String) -> Unit {
-  let mut i = 0
-  while i < vals.length() {
-    let p = qbe_tmp(g)
-    qbe_emit5(g, p, " =l add ", obj, ", ", ((base_idx + i) * 8).to_string())
-    qbe_emit4(g, "storel ", pfx + vals[i], ", ", p)
-    i = i + 1
-  }
+  for i, v in vals { pir_store_clo_word(g, obj, base_idx + i, pfx + v) }
 }
 
 ///|
@@ -1268,9 +1232,7 @@ fn pir_emit_closure_val_sym(
         qbe_as_l(g, qval(qbe_coerce_val(g, pir_emit_expr_borrowed(pe, LVar(cname, cty), []), cty), cty))
       }
       if !g.target_wasm {
-        let p = qbe_tmp(g)
-        qbe_emit5(g, p, " =l add ", nat_obj, ", ", ((ci + 1) * 8).to_string())
-        qbe_emit4(g, "storel ", lv, ", ", p)
+        pir_store_clo_word(g, nat_obj, ci + 1, lv)
       } else { cap_lvs.push(lv) }
       ci = ci + 1
     }
@@ -1284,8 +1246,7 @@ fn pir_emit_closure_val_sym(
       let env_obj = qbe_tmp(g)
       g.fn_allocs.write_string(" " + hdr + " =l alloc8 " + total.to_string() + "\n")
       let mut cs = env_obj + " =l call $__pion_rtw2_stk_clo" + caps.length().to_string() + "(l " + hdr + ", l " + fn_sym
-      ci = 0
-      while ci < cap_lvs.length() { cs = cs + ", l " + cap_lvs[ci]; ci = ci + 1 }
+      for lv in cap_lvs { cs = cs + ", l " + lv }
       qbe_emit(g, cs + ")")
       g.immortal_regs.set(env_obj, true)
       return (qval(env_obj, fn_ty), fn_sym)
@@ -1302,10 +1263,8 @@ fn pir_emit_closure_val_sym(
   let env_obj = qbe_tmp(g)
   let n_slots = 1 + caps.length() + cap_tparams.length()
   let cap_drop_tys : Array[Ty] = []
-  let mut ci = 0
-  while ci < caps.length() {
-    cap_drop_tys.push(if g.boxed_mut_vars.contains(caps[ci].0) { TString } else { caps[ci].1 })
-    ci = ci + 1
+  for cap in caps {
+    cap_drop_tys.push(if g.boxed_mut_vars.contains(cap.0) { TString } else { cap.1 })
   }
   let (drop_slots, tp_names, tp_slots) = qbe_collect_slot_drops(g, cap_drop_tys, 1)
   let payload_sz = n_slots * 8
@@ -1320,16 +1279,14 @@ fn pir_emit_closure_val_sym(
   if meta >= 0 {
     let lslots : Array[String] = [fn_sym]
     let mut rc_mask = 0
-    ci = 0
-    while ci < caps.length() {
-      let (cname, cty) = caps[ci]
+    for ci, cap in caps {
+      let (cname, cty) = cap
       let (lv, is_cell) = pir_load_closure_cap(pe, cname, cty)
       lslots.push(lv)
       if lv != "0" && !(g.immortal_regs.length() > 0 && g.immortal_regs.contains(lv)) &&
         (is_cell || (pir_needs_rc(g, cty) && qbe_is_obj_ty(g, cty))) {
         rc_mask = rc_mask | (2 << ci)
       }
-      ci = ci + 1
     }
     qbe_emit_box_call(g, env_obj, meta | (rc_mask << 9), lslots)
     return (qval(env_obj, fn_ty), fn_sym)
@@ -1339,9 +1296,8 @@ fn pir_emit_closure_val_sym(
   let rc_slots : Array[Int] = []
   let rc_vals : Array[String] = [""]
   let rc_tys : Array[Ty] = [TInt]
-  ci = 0
-  while ci < caps.length() {
-    let (cname, cty) = caps[ci]
+  for ci, cap in caps {
+    let (cname, cty) = cap
     let (lv, is_cell) = pir_load_closure_cap(pe, cname, cty)
     rc_vals.push(lv); rc_tys.push(if is_cell { TString } else { cty })
     if g.prof_sites {
@@ -1352,10 +1308,7 @@ fn pir_emit_closure_val_sym(
     } else if is_cell || (pir_needs_rc(g, cty) && qbe_is_obj_ty(g, cty)) {
       if lv != "0" && !(g.immortal_regs.length() > 0 && g.immortal_regs.contains(lv)) { rc_slots.push(ci + 1) }
     } else if pir_needs_rc(g, cty) { qbe_rc_inc(g, lv, cty) }
-    let p = qbe_tmp(g)
-    qbe_emit5(g, p, " =l add ", env_obj, ", ", ((ci + 1) * 8).to_string())
-    qbe_emit4(g, "storel ", lv, ", ", p)
-    ci = ci + 1
+    pir_store_clo_word(g, env_obj, ci + 1, lv)
   }
   if rc_slots.length() > 0 { qbe_emit_rc_inc_mask_for_slots(g, env_obj, rc_slots, rc_vals, rc_tys) }
   pir_store_clo_words(g, env_obj, 1 + caps.length(), cap_tparams, "%tp_")
@@ -1472,11 +1425,9 @@ fn pir_emit_closure_call(pe : PirEmit, callee_e : LExpr, args : Array[LArg], ret
   sb.write_string(call_target)
   sb.write_string("(l ")
   sb.write_string(cv.reg)
-  i = 0
-  while i < l_args.length() {
+  for a in l_args {
     sb.write_string(", l ")
-    sb.write_string(l_args[i])
-    i = i + 1
+    sb.write_string(a)
   }
   sb.write_string(")")
   qbe_emit(g, sb.to_string())
