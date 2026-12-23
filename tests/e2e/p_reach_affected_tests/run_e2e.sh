@@ -1167,4 +1167,125 @@ p = d["selection"]["packages"][0]
 assert p["fallback_reason"] == "env_changed" and p["selected"] == 2 and p["skipped"] == 0, p
 PY
 
-echo "PASS: p_reach_affected_tests (all 7 sections)"
+echo "=== [8/8] --always-filter union, priority, --filter / --write-reach & validation ==="
+# CLI validation: strictly assert exit 1 and error output for all 4 negative forms.
+AF_REQ_TXT_RC=0
+AF_REQ_TXT="$(PION_CACHE_DIR="$CAS_DIR" "$PIONC" test --always-filter "app_mul" "$WS" 2>&1)" || AF_REQ_TXT_RC=$?
+[ "$AF_REQ_TXT_RC" -eq 1 ] || { echo "FAIL: expected exit 1 for --always-filter without --affected-from (got $AF_REQ_TXT_RC): $AF_REQ_TXT" >&2; exit 1; }
+case "$AF_REQ_TXT" in
+  *"--always-filter requires --affected-from"*) ;;
+  *) echo "FAIL: unexpected error text: $AF_REQ_TXT" >&2; exit 1 ;;
+esac
+
+AF_REQ_JSON_RC=0
+AF_REQ_JSON="$(PION_CACHE_DIR="$CAS_DIR" "$PIONC" test --always-filter "app_mul" --json "$WS" 2>&1)" || AF_REQ_JSON_RC=$?
+[ "$AF_REQ_JSON_RC" -eq 1 ] || { echo "FAIL: expected exit 1 for --always-filter --json without --affected-from (got $AF_REQ_JSON_RC): $AF_REQ_JSON" >&2; exit 1; }
+python3 -I - "$AF_REQ_JSON" <<'PY'
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["ok"] is False and "--always-filter requires --affected-from" in d["error"], d
+PY
+
+AF_VAL_MSG="--always-filter requires a value (use --always-filter=<substr> for values starting with '-')"
+AF_MISS_VAL_RC=0
+AF_MISS_VAL="$(PION_CACHE_DIR="$CAS_DIR" "$PIONC" test --affected-from "$SNAP" "$WS" --always-filter 2>&1)" || AF_MISS_VAL_RC=$?
+[ "$AF_MISS_VAL_RC" -eq 1 ] || { echo "FAIL: expected exit 1 for trailing --always-filter (got $AF_MISS_VAL_RC): $AF_MISS_VAL" >&2; exit 1; }
+case "$AF_MISS_VAL" in
+  *"$AF_VAL_MSG"*) ;;
+  *) echo "FAIL: unexpected missing-value error: $AF_MISS_VAL" >&2; exit 1 ;;
+esac
+
+AF_SWALLOW_JSON_RC=0
+AF_SWALLOW_JSON="$(PION_CACHE_DIR="$CAS_DIR" "$PIONC" test --affected-from "$SNAP" --always-filter --json "$WS" 2>&1)" || AF_SWALLOW_JSON_RC=$?
+[ "$AF_SWALLOW_JSON_RC" -eq 1 ] || { echo "FAIL: expected exit 1 for --always-filter --json (got $AF_SWALLOW_JSON_RC): $AF_SWALLOW_JSON" >&2; exit 1; }
+python3 -I - "$AF_SWALLOW_JSON" "$AF_VAL_MSG" <<'PY'
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["ok"] is False and sys.argv[2] in d["error"], d
+PY
+
+AF_SWALLOW_NORUN_RC=0
+AF_SWALLOW_NORUN="$(PION_CACHE_DIR="$CAS_DIR" "$PIONC" test --affected-from "$SNAP" --always-filter --no-run "$WS" 2>&1)" || AF_SWALLOW_NORUN_RC=$?
+[ "$AF_SWALLOW_NORUN_RC" -eq 1 ] || { echo "FAIL: expected exit 1 for --always-filter --no-run (got $AF_SWALLOW_NORUN_RC): $AF_SWALLOW_NORUN" >&2; exit 1; }
+case "$AF_SWALLOW_NORUN" in
+  *"$AF_VAL_MSG"*) ;;
+  *) echo "FAIL: unexpected swallow --no-run error: $AF_SWALLOW_NORUN" >&2; exit 1 ;;
+esac
+
+# Refresh verified baseline on current WS.
+PION_CACHE_DIR="$CAS_DIR" "$PIONC" test --write-reach "$SNAP" "$WS" >/dev/null
+# '=' form accepts values starting with '-' verbatim.
+AF_DASH_JSON="$(PION_CACHE_DIR="$CAS_DIR" "$PIONC" test --affected-from "$SNAP" --always-filter=--json --explain --json "$WS")"
+python3 -I - "$AF_DASH_JSON" <<'PY'
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["ok"] is True and d["total"] == 0 and d["failed"] == 0, d
+for p in d["selection"]["packages"]:
+    assert p["reasons"]["always_filter"] == 0 and p["selected"] == 0, p
+assert d["selection"]["why"] == [], d["selection"]
+PY
+
+# Without --always-filter, selection JSON must omit the key.
+AF_OMIT_JSON="$(PION_CACHE_DIR="$CAS_DIR" "$PIONC" test --affected-from "$SNAP" --json "$WS")"
+python3 -I - "$AF_OMIT_JSON" <<'PY'
+import json, sys
+d = json.loads(sys.argv[1])
+for p in d["selection"]["packages"]:
+    assert "always_filter" not in p["reasons"], p
+PY
+
+# Clear linked test binaries (keep .o and .reach) to prove 0-selected short-circuit is bypassed.
+for f in "$CAS_DIR/testbin/"*; do
+  case "$f" in
+    *.o|*.reach) ;;
+    *) rm -f "$f" ;;
+  esac
+done
+AF_ONE_JSON="$(PION_CACHE_DIR="$CAS_DIR" "$PIONC" test --affected-from "$SNAP" --always-filter "app_mul" --explain --json "$WS")"
+python3 -I - "$AF_ONE_JSON" <<'PY'
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["ok"] is True and d["total"] == 1 and d["passed"] == 1 and d["failed"] == 0, d
+by_pkg = {p["package"]: p for p in d["selection"]["packages"]}
+assert by_pkg["dep_lib"]["selected"] == 0 and by_pkg["dep_lib"]["reasons"]["always_filter"] == 0, by_pkg
+assert by_pkg["app_pkg"]["candidates"] == 2 and by_pkg["app_pkg"]["selected"] == 1 and by_pkg["app_pkg"]["skipped"] == 1, by_pkg
+assert by_pkg["app_pkg"]["reasons"] == {"changed": 0, "added": 0, "fallback": 0, "always_filter": 1}, by_pkg
+assert d["selection"]["why"] == [{"pkg": "app_pkg", "name": "app_mul", "reason": "always_filter"}], d["selection"]
+PY
+AF_LINKED_BINS="$(find "$CAS_DIR/testbin" -maxdepth 1 -type f ! -name '*.o' ! -name '*.reach' ! -name '*.tmp.*' | wc -l | tr -d ' ')"
+[ "$AF_LINKED_BINS" -ge 1 ] || { echo "FAIL: expected linked test binary for --always-filter guard test" >&2; exit 1; }
+
+# Repeatable --always-filter forms union, dedup, original order; compatible with --write-reach.
+AF_SNAP_OUT="$TMP_DIR/af_out.json"
+AF_MULTI_JSON="$(PION_CACHE_DIR="$CAS_DIR" "$PIONC" test --affected-from "$SNAP" --always-filter "app_mul" --always-filter="app_add" --always-filter "mul" --write-reach "$AF_SNAP_OUT" --explain --json "$WS")"
+python3 -I - "$AF_MULTI_JSON" "$AF_SNAP_OUT" <<'PY'
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["ok"] is True and d["total"] == 2 and d["passed"] == 2 and d["failed"] == 0, d
+assert [t["name"] for t in d["tests"]] == ["app_add", "app_mul"], d["tests"]
+by_pkg = {p["package"]: p for p in d["selection"]["packages"]}
+assert by_pkg["app_pkg"]["reasons"]["always_filter"] == 2 and by_pkg["app_pkg"]["skipped"] == 0, by_pkg
+assert d["selection"]["why"] == [
+    {"pkg": "app_pkg", "name": "app_add", "reason": "always_filter"},
+    {"pkg": "app_pkg", "name": "app_mul", "reason": "always_filter"},
+], d["selection"]
+snap = json.load(open(sys.argv[2]))
+assert snap["verified"] is True, snap
+assert {p["package"]: len(p["tests"]) for p in snap["packages"]} == {"dep_lib": 1, "app_pkg": 2}, snap
+PY
+
+# --always-filter interacts strictly within post---filter candidates.
+AF_FLT_MISS="$(PION_CACHE_DIR="$CAS_DIR" "$PIONC" test --affected-from "$SNAP" --filter "app_add" --always-filter "app_mul" --json "$WS/app_pkg")"
+AF_FLT_HIT="$(PION_CACHE_DIR="$CAS_DIR" "$PIONC" test --affected-from "$SNAP" --filter "app_add" --always-filter "app_add" --explain --json "$WS/app_pkg")"
+python3 -I - "$AF_FLT_MISS" "$AF_FLT_HIT" <<'PY'
+import json, sys
+d1 = json.loads(sys.argv[1])
+d2 = json.loads(sys.argv[2])
+p1 = d1["selection"]["packages"][0]
+p2 = d2["selection"]["packages"][0]
+assert d1["total"] == 0 and p1["candidates"] == 1 and p1["selected"] == 0 and p1["skipped"] == 1 and p1["reasons"]["always_filter"] == 0, d1
+assert d2["total"] == 1 and d2["passed"] == 1 and p2["candidates"] == 1 and p2["selected"] == 1 and p2["skipped"] == 0 and p2["reasons"]["always_filter"] == 1, d2
+assert d2["selection"]["why"] == [{"pkg": "app_pkg", "name": "app_add", "reason": "always_filter"}], d2
+PY
+
+echo "PASS: p_reach_affected_tests (all 8 sections)"

@@ -2609,7 +2609,7 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
   - Exits `0` iff `diagnostics` is empty, else `1` while still emitting best-effort JSON. Virtual workspaces require `--package <name>`.
 - `<path>` may be a file, a package directory (its `src/` included) or a `pion.toml` workspace root: `defs`/`sig`/`callers`/`analyze` then cover every package in one call.
 
-### 5.3 `pionc test [--release|--dev] [--profile[=alloc,rc|alloc|rc|all]] [--json] [--timings] [--target <t>] [--workspace] [--package <name>|-p <name>]... [--exclude <name>]... [--deps|--no-deps|--only-pkg] [--filter <substr>]... [--allow-empty] [--jobs <n>] [--run-jobs <n>] [--isolate] [--events <path>] [--no-run [-o <out>]] [--write-reach <out>] [--affected-from <base> [--explain] [--allow-unverified-baseline]] [path1 ...]`
+### 5.3 `pionc test [--release|--dev] [--profile[=alloc,rc|alloc|rc|all]] [--json] [--timings] [--target <t>] [--workspace] [--package <name>|-p <name>]... [--exclude <name>]... [--deps|--no-deps|--only-pkg] [--filter <substr>]... [--allow-empty] [--jobs <n>] [--run-jobs <n>] [--isolate] [--events <path>] [--no-run [-o <out>]] [--write-reach <out>] [--affected-from <base> [--always-filter <substr>]... [--explain] [--allow-unverified-baseline]] [path1 ...]`
 - Runs all `test "name" { ... }` blocks (active `debug_assert` by default / `--dev`). Passing `--release` (mutually exclusive with `--dev`) compiles both dependency packages and test binaries in release mode — stripping `debug_assert` to 0 bytes (while keeping `assert`, `panic`,
   `abort`, and explicit test assertions active), applying release QBE IL optimizations and native RC fast-path inlining (`inline_pion_native_rc_ssa_opts`),
   and passing `-Os` (`/O1` for `cl.exe` / `clang-cl`) to `[link] c_sources` unless `cc_flags` already specifies `-O*`/`/O*`. Release dependency `.o` and `cstub_*.o` artifacts use the exact same CAS keys as default native executable `pionc build --release` (same target,
@@ -2784,14 +2784,20 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
 - Package / workspace JSON output: `{"ok":bool,"total":N,"passed":N,"failed":M,"deps_skipped":K,"packages":["..."],"tests":[{"pkg":"...","name":"...","ok":bool[,"output":"..."]}]}` where `deps_skipped` counts skipped local `path` dependency packages (excluding git-cached packages;
   `0` under `--deps` or `--package`), once per canonical directory across all command-line roots and not at all when another root tests that package.
   When `[test] build_bin` built anything, this object and the `--no-run --json` one end with `"test_bins":[{"package":"...","env":"PION_TEST_BIN_<name>","path":"<absolute binary path>","pkg_dir":"<absolute package dir>"}]` (absent otherwise). In human-readable mode, when `deps_skipped > 0`, a trailing line `note: skipped K local path dependency package(s); pass --deps to also test them` is printed.
-- **Reachability-based affected test selection (`--write-reach <path>`, `--affected-from <path>`, `--explain`, `--allow-unverified-baseline`)**:
+- **Reachability-based affected test selection (`--write-reach <path>`, `--affected-from <path>`, `--always-filter <substr>`, `--explain`, `--allow-unverified-baseline`)**:
   - Supported for native `pion.toml` package and workspace runs only; passing `--write-reach` or `--affected-from` with `--target wasm32` or bare `.pion` file targets fails immediately.
-  - `--write-reach <path>` cannot be combined with `--filter` and is compatible with `-p` / `--exclude` / `--no-deps` / `--deps` / `--no-run`.
+  - `--write-reach <path>` cannot be combined with `--filter` and is compatible with `--always-filter` / `-p` / `--exclude` / `--no-deps` / `--deps` / `--no-run`.
   - `--affected-from <base> --write-reach <out>` reads the baseline before testing and reuses the current fingerprints to write a complete snapshot of the requested packages, including unchanged tests and packages that fell back to a full run.
     Both paths may name the same file, including through a symlink.
     Duplicate test names in the baseline force a full run of that package and allow a clean replacement.
     A missing baseline selects all candidates and a successful run initializes it when the paths coincide.
-  - `--explain` and `--allow-unverified-baseline` require `--affected-from`.
+  - `--always-filter <substr>`, `--always-filter=<substr>`, `--explain` and `--allow-unverified-baseline` require `--affected-from`.
+  - Repeat `--always-filter` to keep unchanged post-`--filter` candidate tests whose names contain any case-sensitive literal substring (an empty substring matches every candidate).
+    Matched tests run in the same invocation as the union with affected tests, without duplicate execution.
+    Values starting with `-` must use `--always-filter=<substr>`;
+    the separated form `--always-filter <substr>` rejects a next argument starting with `-` so a missing value never swallows another flag.
+    Selection priority is `fallback` > `added` > `changed` > `always_filter` > unchanged (`skipped`);
+    tests selected with reason `always_filter` are not counted as skipped, and matching at least one test bypasses the 0-selected short-circuit.
   - The pure-test result cache (`testres/`, below) also scans and writes `.reach` sidecars on every native package or workspace run that executes tests.
     With `--no-test-cache` (or `PION_NO_TEST_CACHE=1`), `--no-run`, `--events`, `--target wasm32` or a bare `.pion` target, and without `--write-reach` or `--affected-from`, zero reachability scanning and zero `.reach` sidecar writes occur.
     Compilation SSA, objects and every linked program are byte-for-byte unchanged either way (sidecars are separate CAS files).
@@ -2819,6 +2825,8 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
     Under `--no-run --affected-from --json`, binaries are still built (preserving `-o` semantics) with `binaries[].selected` carrying the selected indices (`[]` when none).
     Under `--affected-from --json`, a top-level `"selection"` object is appended while keeping top-level `"packages"` as `Array[String]`:
     `{"mode":"affected","rules":"affected-v1","hash_mode":"noline-v1","baseline":"<path>","packages":[{"package":"...","fallback_reason":null|"<reason>","candidates":N,"selected":M,"skipped":K,"reasons":{"changed":C,"added":A,"fallback":F}}],"why":[{"pkg":"...","name":"...","reason":"changed"|"added"|"fallback"}]}` (`why` is emitted only with `--explain`).
+    When at least one `--always-filter` is passed, `reasons` appends `"always_filter":<N>` and matching unchanged entries in `why` carry `"reason":"always_filter"`;
+    otherwise `reasons` omits `"always_filter"`.
   - **Fail-closed `fallback_reason` values**: `baseline_missing`, `baseline_corrupt`, `baseline_unverified` (unless `--allow-unverified-baseline` is passed), `package_missing`, `env_changed`,
     `link_input_incomplete` (unverified, unreadable, or indirect `[link].objects` such as thin archives, linker scripts, `.res`, import libraries, `/GL` LTCG, `ET_DYN`, `MH_DYLIB`, or unsafe autolink directives;
     non-system/path `libs`, `search_paths`, non-whitelisted `flags` including `-all_load`, or untrackable linker environment variables),

@@ -315,6 +315,7 @@ pub struct ReachDiffPkgResult {
   changed : Int
   added : Int
   fallback : Int
+  always_filter : Int
   selected_indices : Array[Int]
   why_names : Array[String]
   why_reasons : Array[String]
@@ -2683,6 +2684,7 @@ fn reach_fallback_result(
     changed: 0,
     added: 0,
     fallback: sel.length(),
+    always_filter: 0,
     selected_indices: sel,
     why_names: w_names,
     why_reasons: w_reasons,
@@ -2702,10 +2704,26 @@ pub fn reach_index_snap_pkgs(snap : ReachSnap) -> Map[String, ReachSnapPkg] {
 }
 
 ///|
+/// Matches a test name against literal case-sensitive substring filters (an empty filter matches every name).
+pub fn reach_name_matches_any_filter(name : String, filters : Array[String]) -> Bool {
+  let mut i = 0
+  while i < filters.length() {
+    let f = filters[i]
+    if f.length() == 0 || name.contains(f) {
+      return true
+    }
+    i = i + 1
+  }
+  false
+}
+
+///|
 /// Diffs one package against a decoded baseline snapshot (fail-closed on any
 ///| missing/corrupt/unverified baseline, missing package, env_fp mismatch,
 ///| incomplete link inputs, duplicate names, or corrupt reach sidecars).
 ///| Fallback always restores ONLY `candidate_indices` (post-`--filter`).
+///| Tests unchanged relative to baseline are still selected when matching any
+///| literal substring in `always_filters`, with reason `"always_filter"`.
 pub fn reach_diff_package(
   pkg_name : String,
   stable_id : String,
@@ -2718,6 +2736,7 @@ pub fn reach_diff_package(
   baseline_verified : Bool,
   allow_unverified : Bool,
   base_pkg_map : Map[String, ReachSnapPkg],
+  always_filters~ : Array[String] = [],
 ) -> ReachDiffPkgResult {
   if baseline_err.length() > 0 {
     return reach_fallback_result(pkg_name, baseline_err, all_test_names, candidate_indices)
@@ -2755,6 +2774,7 @@ pub fn reach_diff_package(
   let w_reasons : Array[String] = []
   let mut changed = 0
   let mut added = 0
+  let mut always_filter = 0
   let mut skipped = 0
   let mut ci = 0
   while ci < candidate_indices.length() {
@@ -2774,6 +2794,11 @@ pub fn reach_diff_package(
           w_names.push(tname)
           w_reasons.push("changed")
           changed = changed + 1
+        } else if always_filters.length() > 0 && reach_name_matches_any_filter(tname, always_filters) {
+          sel.push(idx)
+          w_names.push(tname)
+          w_reasons.push("always_filter")
+          always_filter = always_filter + 1
         } else {
           skipped = skipped + 1
         }
@@ -2789,6 +2814,7 @@ pub fn reach_diff_package(
     changed: changed,
     added: added,
     fallback: 0,
+    always_filter: always_filter,
     selected_indices: sel,
     why_names: w_names,
     why_reasons: w_reasons,
@@ -2801,6 +2827,7 @@ pub fn reach_format_selection_json(
   baseline_path : String,
   pkg_results : Array[ReachDiffPkgResult],
   explain : Bool,
+  has_always_filter~ : Bool = false,
 ) -> String {
   let sb = StringBuilder()
   sb.write_string("{\"mode\":\"affected\",\"rules\":\"affected-v1\",\"hash_mode\":\"noline-v1\",\"baseline\":")
@@ -2832,6 +2859,10 @@ pub fn reach_format_selection_json(
     sb.write_string(r.added.to_string())
     sb.write_string(",\"fallback\":")
     sb.write_string(r.fallback.to_string())
+    if has_always_filter {
+      sb.write_string(",\"always_filter\":")
+      sb.write_string(r.always_filter.to_string())
+    }
     sb.write_string("}}")
     pi = pi + 1
   }

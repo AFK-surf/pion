@@ -662,11 +662,125 @@ test "reach: mutual recursion SCC and reach-snap-v1 diff with filter and fallbac
   assert_eq(reach_verified_after_pass(false, false, d_unv.skipped), true)
   assert_eq(reach_verified_after_pass(true, true, d_chg.skipped), false)
 
-  // Selection JSON with explain=true.
+  // Selection JSON with explain=true (without --always-filter, key must be omitted).
   let sel_json = reach_format_selection_json("base.json", [d_chg], true)
   assert_true(sel_json.contains("\"mode\":\"affected\""), "mode")
   assert_true(sel_json.contains("\"rules\":\"affected-v1\""), "rules")
   assert_true(sel_json.contains("\"why\":[{\"pkg\":\"m\",\"name\":\"t_rec\",\"reason\":\"changed\"}]"), "why")
+  assert_true(!sel_json.contains("always_filter"), "omitted without --always-filter")
+
+  // --always-filter helper: case-sensitive literal substring union, empty matches all.
+  assert_eq(reach_name_matches_any_filter("guard_os", ["guard"]), true)
+  assert_eq(reach_name_matches_any_filter("guard_os", ["Guard"]), false)
+  assert_eq(reach_name_matches_any_filter("guard_os", ["a|b"]), false)
+  assert_eq(reach_name_matches_any_filter("a|b", ["a|b"]), true)
+  assert_eq(reach_name_matches_any_filter("anything", [""]), true)
+  assert_eq(reach_name_matches_any_filter("guard_os", ["miss", "os"]), true)
+  assert_eq(reach_name_matches_any_filter("guard_os", []), false)
+
+  // Multi-test snapshot for --always-filter priority, dedup, order, and counts.
+  let mf_env = reach_sha256_hex("env-af")
+  let mf_fp_a = reach_sha256_hex("fp-a")
+  let mf_fp_b = reach_sha256_hex("fp-b")
+  let mf_fp_c = reach_sha256_hex("fp-c")
+  let mf_fp_b2 = reach_sha256_hex("fp-b2")
+  let mf_snap = ReachSnap::{
+    format: "reach-snap-v1",
+    hash_mode: "noline-v1",
+    verified: true,
+    packages: [
+      ReachSnapPkg::{
+        pkg: "m",
+        stable_id: "m",
+        env_fp: mf_env,
+        tests: [
+          ReachSnapTest::{ name: "t_guard_a", fp: mf_fp_a },
+          ReachSnapTest::{ name: "t_mod_b", fp: mf_fp_b },
+          ReachSnapTest::{ name: "t_plain_c", fp: mf_fp_c },
+        ],
+        has_dup_test_name: false,
+      },
+    ],
+  }
+  let mf_pmap = reach_index_snap_pkgs(mf_snap)
+  let mf_names = ["t_guard_a", "t_mod_b", "t_plain_c", "t_added_d"]
+  let mf_same : Result[ReachPkgFingerprints, String] = Ok(ReachPkgFingerprints::{
+    test_names: ["t_guard_a", "t_mod_b", "t_plain_c"],
+    test_fps: [mf_fp_a, mf_fp_b, mf_fp_c],
+    test_pure: [true, true, true],
+    impure_reason: "",
+    init_order_fp: "",
+    opaque_exports_fp: "",
+  })
+  let mf_mixed : Result[ReachPkgFingerprints, String] = Ok(ReachPkgFingerprints::{
+    test_names: mf_names,
+    test_fps: [mf_fp_a, mf_fp_b2, mf_fp_c, reach_sha256_hex("fp-d")],
+    test_pure: [true, true, true, true],
+    impure_reason: "",
+    init_order_fp: "",
+    opaque_exports_fp: "",
+  })
+
+  // 0 changes + --always-filter matching subset -> exact counts and reason.
+  let d_af_zero = reach_diff_package(
+    "m", "m", mf_env, "", ["t_guard_a", "t_mod_b", "t_plain_c"], [0, 1, 2], mf_same, "", true, false, mf_pmap,
+    always_filters=["guard"],
+  )
+  assert_eq(d_af_zero.candidates, 3)
+  assert_eq(d_af_zero.selected, 1)
+  assert_eq(d_af_zero.skipped, 2)
+  assert_eq(d_af_zero.changed, 0)
+  assert_eq(d_af_zero.added, 0)
+  assert_eq(d_af_zero.fallback, 0)
+  assert_eq(d_af_zero.always_filter, 1)
+  assert_eq(d_af_zero.selected_indices, [0])
+  assert_eq(d_af_zero.why_names, ["t_guard_a"])
+  assert_eq(d_af_zero.why_reasons, ["always_filter"])
+  let af_json = reach_format_selection_json("base.json", [d_af_zero], true, has_always_filter=true)
+  assert_true(af_json.contains("\"always_filter\":1"), "reasons.always_filter")
+  assert_true(af_json.contains("\"why\":[{\"pkg\":\"m\",\"name\":\"t_guard_a\",\"reason\":\"always_filter\"}]"), "why always_filter")
+
+  // Priority: added > changed > always_filter; repeated filters dedup and preserve order.
+  let d_af_prio = reach_diff_package(
+    "m", "m", mf_env, "", mf_names, [0, 1, 2, 3], mf_mixed, "", true, false, mf_pmap,
+    always_filters=["_guard", "guard_a", "mod_b", "added_d"],
+  )
+  assert_eq(d_af_prio.candidates, 4)
+  assert_eq(d_af_prio.selected, 3)
+  assert_eq(d_af_prio.skipped, 1)
+  assert_eq(d_af_prio.always_filter, 1)
+  assert_eq(d_af_prio.changed, 1)
+  assert_eq(d_af_prio.added, 1)
+  assert_eq(d_af_prio.fallback, 0)
+  assert_eq(d_af_prio.selected_indices, [0, 1, 3])
+  assert_eq(d_af_prio.why_names, ["t_guard_a", "t_mod_b", "t_added_d"])
+  assert_eq(d_af_prio.why_reasons, ["always_filter", "changed", "added"])
+
+  // Fallback priority beats always_filter; JSON keeps always_filter:0 when flag is active.
+  let d_af_fb = reach_diff_package(
+    "m", "m", "other_env", "", mf_names, [0, 2], mf_mixed, "", true, false, mf_pmap,
+    always_filters=["guard"],
+  )
+  assert_eq(d_af_fb.fallback_reason, "env_changed")
+  assert_eq(d_af_fb.selected, 2)
+  assert_eq(d_af_fb.skipped, 0)
+  assert_eq(d_af_fb.fallback, 2)
+  assert_eq(d_af_fb.always_filter, 0)
+  assert_eq(d_af_fb.why_reasons, ["fallback", "fallback"])
+  let af_fb_json = reach_format_selection_json("base.json", [d_af_fb], true, has_always_filter=true)
+  assert_true(af_fb_json.contains("\"always_filter\":0"), "fallback reasons.always_filter=0")
+
+  // Empty string matches all candidate tests.
+  let d_af_empty = reach_diff_package(
+    "m", "m", mf_env, "", ["t_guard_a", "t_mod_b", "t_plain_c"], [0, 2], mf_same, "", true, false, mf_pmap,
+    always_filters=[""],
+  )
+  assert_eq(d_af_empty.candidates, 2)
+  assert_eq(d_af_empty.selected, 2)
+  assert_eq(d_af_empty.skipped, 0)
+  assert_eq(d_af_empty.always_filter, 2)
+  assert_eq(d_af_empty.selected_indices, [0, 2])
+  assert_eq(d_af_empty.why_reasons, ["always_filter", "always_filter"])
 }
 
 ///|
