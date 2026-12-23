@@ -1216,11 +1216,28 @@ jobs:
               /ucrt64/lib/gcc/x86_64-w64-mingw32/*/lto1.exe \
               /ucrt64/lib/gcc/x86_64-w64-mingw32/*/lto-wrapper.exe
           fi
-          # Fail closed whether or not the cache hit (a pipe into head would hide a missing tool).
+          # Fail closed whether or not the cache hit (run checks concurrently to cut MSYS2 forks).
+          ver_dir="$(mktemp -d)"
+          trap 'rm -rf "$ver_dir"' EXIT
+          ver_pids=""
           for t in gcc g++ windres size gzip diff cmp; do
-            v="$("$t" --version)" || { echo "::error title=UCRT64 toolchain::$t is not runnable"; exit 1; }
-            printf '%s\n' "$v" | head -n 1
+            "$t" --version >"$ver_dir/$t.out" 2>&1 &
+            ver_pids="$ver_pids $t:$!"
           done
+          ver_failed=0
+          for entry in $ver_pids; do
+            t="${entry%%:*}"
+            pid="${entry#*:}"
+            if ! wait "$pid"; then
+              [ -f "$ver_dir/$t.out" ] && cat "$ver_dir/$t.out"
+              echo "::error title=UCRT64 toolchain::$t is not runnable"
+              ver_failed=1
+            else
+              IFS= read -r first < "$ver_dir/$t.out" || first=""
+              printf '%s\n' "$first"
+            fi
+          done
+          [ "$ver_failed" -eq 0 ] || exit 1
 
       - name: Join background checkout
         shell: pwsh
@@ -1678,11 +1695,60 @@ jobs:
           $want = ($env:GITHUB_SHA).Trim().ToLowerInvariant()
           if ($head -ne $want) { throw "checkout HEAD mismatch: got '$head', want '$want'" }
           "Join checkout waited $($sw.ElapsedMilliseconds)ms (HEAD=$head)"
+          $tar = 'C:\Windows\System32\tar.exe'
+          if (-not (Test-Path -LiteralPath 'out-win-x64.tar')) { throw "missing out-win-x64.tar" }
+          if (-not (Test-Path -LiteralPath $tar)) { throw "missing native tar: $tar" }
+          $tTar = [Diagnostics.Stopwatch]::StartNew()
+          & $tar -xf out-win-x64.tar
+          if ($LASTEXITCODE -ne 0) { throw "tar -xf out-win-x64.tar failed (exit $LASTEXITCODE)" }
+          "Extracted out-win-x64.tar in $($tTar.ElapsedMilliseconds)ms"
 
       - name: test-windows (x86_64 --e2e-only)
         run: |
-          tar -xf out-win-x64.tar
-          RT="$(cygpath -u "$RUNNER_TEMP")"
+          win_to_msys() {
+            _msys=""
+            case "$1" in
+              [A-Za-z]:\\*|[A-Za-z]:/*)
+                _drv="${1%%:*}"
+                _rest="${1#?:}"
+                case "$_drv" in
+                  A) _drv=a ;; B) _drv=b ;; C) _drv=c ;; D) _drv=d ;; E) _drv=e ;; F) _drv=f ;;
+                  G) _drv=g ;; H) _drv=h ;; I) _drv=i ;; J) _drv=j ;; K) _drv=k ;; L) _drv=l ;;
+                  M) _drv=m ;; N) _drv=n ;; O) _drv=o ;; P) _drv=p ;; Q) _drv=q ;; R) _drv=r ;;
+                  S) _drv=s ;; T) _drv=t ;; U) _drv=u ;; V) _drv=v ;; W) _drv=w ;; X) _drv=x ;;
+                  Y) _drv=y ;; Z) _drv=z ;;
+                esac
+                _msys="/$_drv"
+                while [ -n "$_rest" ]; do
+                  case "$_rest" in
+                    *\\*)
+                      _seg="${_rest%%\\*}"
+                      _rest="${_rest#*\\}"
+                      ;;
+                    *)
+                      _seg="$_rest"
+                      _rest=""
+                      ;;
+                  esac
+                  _seg="${_seg#/}"
+                  if [ -n "$_seg" ]; then
+                    _msys="$_msys/$_seg"
+                  fi
+                done
+                if [ "$_msys" = "/$_drv" ]; then
+                  _msys="/$_drv/"
+                fi
+                ;;
+              /*)
+                _msys="$1"
+                ;;
+              *)
+                _msys="$(cygpath -u "$1")"
+                ;;
+            esac
+          }
+          win_to_msys "$RUNNER_TEMP"
+          RT="$_msys"
           if [ "$PION_CI_CACHE_ONLY" = 1 ]; then
             # The next step needs gcc: join the background pacman here (fails closed on a
             # non-zero exit, a vanished process without an exit code, 120 s, or gcc/openssl missing).
@@ -1690,15 +1756,21 @@ jobs:
             echo "Merge queue on, main push: test-windows ran in the queue on this commit; cross-compiled executable check only"
             exit 0
           fi
-          PY_EXE="$(cygpath -u "$PION_WIN_PYTHON")"
-          export PATH="$PATH:$(dirname "$PY_EXE")"
+          win_to_msys "$PION_WIN_PYTHON"
+          PY_EXE="$_msys"
+          PY_DIR="${PY_EXE%/*}"
+          if [ "$PY_DIR" = "$PY_EXE" ]; then
+            PY_DIR="."
+          elif [ -z "$PY_DIR" ]; then
+            PY_DIR="/"
+          fi
+          export PATH="$PATH:$PY_DIR"
           if ! command -v python3 >/dev/null 2>&1; then
             PY_SHIM="$(mktemp -d)"
             printf '#!/bin/sh\nexec "%s" "$@"\n' "$PY_EXE" > "$PY_SHIM/python3"
             chmod +x "$PY_SHIM/python3"
             export PATH="$PATH:$PY_SHIM"
           fi
-          python3 --version
           # test-windows.sh starts the steps that need none of the packages (Wave 0), then
           # joins the background pacman (scripts/ci-join-pacman.sh, same fail-closed checks).
           PION_WAIT_PACMAN_DIR="$RT" sh scripts/test-windows.sh --e2e-only
@@ -1936,11 +2008,42 @@ jobs:
             done
           fi
           [ -x /clangarm64/bin/llvm-rc.exe ] || { echo "::error title=CLANGARM64 toolchain::llvm-rc.exe missing"; exit 1; }
-          # Fail closed whether or not the cache hit (a pipe into head would hide a missing tool).
+          # Fail closed whether or not the cache hit (run checks concurrently to cut MSYS2 forks).
+          ver_dir="$(mktemp -d)"
+          trap 'rm -rf "$ver_dir"' EXIT
+          ver_pids=""
           for t in clang clang++ ld.lld llvm-ar llvm-readobj llvm-objdump llvm-size gzip diff cmp; do
-            v="$("$t" --version)" || { echo "::error title=CLANGARM64 toolchain::$t is not runnable"; exit 1; }
-            printf '%s: %s\n' "$t" "$(printf '%s\n' "$v" | grep -m 1 -i version || printf '%s\n' "$v" | head -n 1)"
+            "$t" --version >"$ver_dir/$t.out" 2>&1 &
+            ver_pids="$ver_pids $t:$!"
           done
+          ver_failed=0
+          for entry in $ver_pids; do
+            t="${entry%%:*}"
+            pid="${entry#*:}"
+            if ! wait "$pid"; then
+              [ -f "$ver_dir/$t.out" ] && cat "$ver_dir/$t.out"
+              echo "::error title=CLANGARM64 toolchain::$t is not runnable"
+              ver_failed=1
+            else
+              first=""
+              found=""
+              seen_first=0
+              while IFS= read -r line || [ -n "$line" ]; do
+                if [ "$seen_first" -eq 0 ]; then
+                  first="$line"
+                  seen_first=1
+                fi
+                case "$line" in
+                  *[Vv][Ee][Rr][Ss][Ii][Oo][Nn]*)
+                    found="$line"
+                    break
+                    ;;
+                esac
+              done < "$ver_dir/$t.out"
+              printf '%s: %s\n' "$t" "${found:-$first}"
+            fi
+          done
+          [ "$ver_failed" -eq 0 ] || exit 1
 
       - name: Download the Zig-cross-compiled Windows executables
         if: (needs.changes.outputs.reuse_run_id == '' || contains(format(',{0},', needs.changes.outputs.reuse_miss_caches), ',arm64-prep,')) && needs.linux-arm64-bootstrap.result == 'success'
