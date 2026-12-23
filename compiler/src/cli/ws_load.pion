@@ -7069,6 +7069,17 @@ fn drv_collect_transitive_local_pins(
 /// locator (a declared name never holds one); a `git` URL or subdir holding a
 /// `|` cannot be told apart from the separators and is split as written.
 fn drv_format_source_id_human(source_id : String) -> String {
+  if drv_starts_with(source_id, "dev") {
+    let mut p = 3
+    while p < source_id.length() && str_code_at(source_id, p) >= 48 && str_code_at(source_id, p) <= 57 {
+      p = p + 1
+    }
+    if p < source_id.length() && str_code_at(source_id, p) == 124 {
+      return slice_str(source_id, 0, p) +
+        " " +
+        drv_format_source_id_human(slice_str(source_id, p + 1, source_id.length()))
+    }
+  }
   if drv_starts_with(source_id, "path|") {
     let mut last = source_id.length() - 1
     while last > 4 && str_code_at(source_id, last) != 124 {
@@ -7494,6 +7505,643 @@ fn drv_lock_diff(parsed : Array[LockEntry], resolved : Array[LockEntry]) -> Stri
   drv_lock_bucket("missing", missing) +
   drv_lock_bucket("extra", extra) +
   drv_lock_bucket("changed", changed)
+}
+
+///|
+struct DrvExtWsCacheEntry {
+  ws : Option[DrvEnclosingWs]
+  ws_canon : String
+  members : Map[String, Bool]
+  mf_path : String
+  mf_text : String
+}
+
+///|
+fn drv_parent_dir_norm(cur : String) -> String {
+  let p = drv_parent_dir(cur)
+  if p.length() == 0 {
+    if drv_starts_with(cur, "/") {
+      return "/"
+    }
+    return ""
+  }
+  if p.length() == 2 && str_code_at(p, 1) == 58 {
+    return p + "/"
+  }
+  p
+}
+
+///|
+fn drv_is_fs_root_dir(cur : String) -> Bool {
+  cur == "/" || (cur.length() == 3 && str_code_at(cur, 1) == 58 && str_code_at(cur, 2) == 47)
+}
+
+///|
+fn drv_is_path_escape_sid(source_id : String, declared_name : String) -> Bool {
+  source_id == pkg_source_id_path("..", declared_name) ||
+  drv_starts_with(source_id, "path|../")
+}
+
+///|
+/// Walks strictly upward from the parent of canonical `norm_dir` (up to 16
+/// parent directories, aligning with `SPEC.md` §5.11) to find the nearest
+/// external enclosing `[workspace]` declaring `norm_dir` as a non-root member.
+/// Reuses `manifest_texts` before reading disk and returns any existing
+/// intermediate/winning `pion.toml` snapshots so callers register them when a
+/// workspace is found.
+fn drv_walk_enclosing_ws_cached(
+  world : World,
+  canon_memo : Map[String, String],
+  manifest_paths : Array[String],
+  manifest_texts : Map[String, String],
+  ws_miss : Map[String, Bool],
+  ws_hit : Map[String, DrvExtWsCacheEntry],
+  norm_dir : String,
+) -> Option[(DrvEnclosingWs, String)] {
+  let start_parent = drv_parent_dir_norm(norm_dir)
+  if start_parent.length() == 0 || start_parent == norm_dir {
+    return None
+  }
+  let mut cur = start_parent
+  let seen_mfs : Array[(String, String)] = []
+  let mut depth = 0
+  while depth < 16 {
+    if !ws_miss.contains(cur) {
+      let cached = match ws_hit.get(cur) {
+        Some(v) => Some(v)
+        None => {
+          let mf_path = drv_join_path(cur, "pion.toml")
+          let txt_opt = match manifest_texts.get(mf_path) {
+            Some(t) => Some(t)
+            None =>
+              if fs_exists(world, mf_path) {
+                match fs_read(world, mf_path) {
+                  Ok(t) => Some(t)
+                  Err(_) => None
+                }
+              } else {
+                None
+              }
+          }
+          match txt_opt {
+            Some(txt) => {
+              let entry = match parse_pion_toml(txt) {
+                Ok(mf) =>
+                  if mf.is_workspace {
+                    let ws = DrvEnclosingWs::{
+                      root_dir: cur,
+                      manifest: mf,
+                      manifest_text: txt,
+                    }
+                    let ws_canon = drv_canon_dir_cached(world, canon_memo, cur)
+                    let members = drv_ws_member_canon_set(world, cur, mf)
+                    DrvExtWsCacheEntry::{
+                      ws: Some(ws),
+                      ws_canon,
+                      members,
+                      mf_path,
+                      mf_text: txt,
+                    }
+                  } else {
+                    DrvExtWsCacheEntry::{
+                      ws: None,
+                      ws_canon: "",
+                      members: Map([]),
+                      mf_path,
+                      mf_text: txt,
+                    }
+                  }
+                Err(_) =>
+                  DrvExtWsCacheEntry::{
+                    ws: None,
+                    ws_canon: "",
+                    members: Map([]),
+                    mf_path,
+                    mf_text: txt,
+                  }
+              }
+              ws_hit.set(cur, entry)
+              Some(entry)
+            }
+            None => {
+              ws_miss.set(cur, true)
+              None
+            }
+          }
+        }
+      }
+      match cached {
+        Some(entry) => {
+          seen_mfs.push((entry.mf_path, entry.mf_text))
+          match entry.ws {
+            Some(ws) =>
+              if entry.members.contains(norm_dir) {
+                let mut si = 0
+                while si < seen_mfs.length() {
+                  let (mp, mt) = seen_mfs[si]
+                  if !manifest_texts.contains(mp) {
+                    manifest_paths.push(mp)
+                    manifest_texts.set(mp, mt)
+                  }
+                  si = si + 1
+                }
+                return Some((ws, entry.ws_canon))
+              }
+            None => ()
+          }
+        }
+        None => ()
+      }
+    }
+    if drv_is_fs_root_dir(cur) || cur == "." || cur.length() == 0 {
+      break
+    }
+    let parent = drv_parent_dir_norm(cur)
+    if parent == cur || parent.length() == 0 {
+      break
+    }
+    cur = parent
+    depth = depth + 1
+  }
+  None
+}
+
+///|
+fn drv_dir_is_workspace_root_cached(
+  world : World,
+  manifest_texts : Map[String, String],
+  dir_is_ws : Map[String, Bool],
+  raw_dir : String,
+  norm_dir : String,
+) -> Bool {
+  match dir_is_ws.get(norm_dir) {
+    Some(v) => return v
+    None => ()
+  }
+  let raw_mf = drv_join_path(raw_dir, "pion.toml")
+  let norm_mf = drv_join_path(norm_dir, "pion.toml")
+  let txt_opt = match manifest_texts.get(raw_mf) {
+    Some(t) => Some(t)
+    None =>
+      match manifest_texts.get(norm_mf) {
+        Some(t) => Some(t)
+        None =>
+          if fs_exists(world, norm_mf) {
+            match fs_read(world, norm_mf) {
+              Ok(t) => Some(t)
+              Err(_) => None
+            }
+          } else {
+            None
+          }
+      }
+  }
+  let is_ws = match txt_opt {
+    Some(txt) =>
+      match parse_pion_toml(txt) {
+        Ok(mf) => mf.is_workspace
+        Err(_) => false
+      }
+    None => false
+  }
+  dir_is_ws.set(norm_dir, is_ws)
+  is_ws
+}
+
+///|
+fn drv_check_dup_canon_ids(
+  out : Array[PkgNodeInput],
+  visited_declared : Map[String, (String, Array[String])],
+) -> Result[Unit, String] {
+  let seen_canon_src : Map[String, String] = Map([])
+  let seen_src_canon : Map[String, String] = Map([])
+  let mut dup_i = 0
+  while dup_i < out.length() {
+    let node = out[dup_i]
+    match seen_canon_src.get(node.name) {
+      Some(prev_src) => {
+        let (first, second) = if prev_src < node.source_id {
+          (prev_src, node.source_id)
+        } else {
+          (node.source_id, prev_src)
+        }
+        return Err(
+          "duplicate canonical package id '" +
+          node.name +
+          "' resolved from multiple sources:\n  1) " +
+          drv_source_with_parents(first, visited_declared) +
+          "\n  2) " +
+          drv_source_with_parents(second, visited_declared),
+        )
+      }
+      None => seen_canon_src.set(node.name, node.source_id)
+    }
+    match seen_src_canon.get(node.source_id) {
+      Some(prev_canon) =>
+        return Err(
+          "duplicate source package id '" +
+          node.source_id +
+          "' mapped to multiple canonical package ids ('" +
+          prev_canon +
+          "' and '" +
+          node.name +
+          "'):\n  1) " +
+          drv_source_with_parents(node.source_id, visited_declared),
+        )
+      None => seen_src_canon.set(node.source_id, node.name)
+    }
+    dup_i = dup_i + 1
+  }
+  Ok(())
+}
+
+///|
+/// Re-anchors non-git local `path` dependencies that escaped `ctx.anchor_root`
+/// (`..` / `../...`) onto their own enclosing `[workspace]` root (strictly by
+/// physical `norm_dir`, non-root members only), independent of traversal order,
+/// caller depth, and host paths. Production nodes (`!test_only`) are resolved
+/// and frozen before `test_only` (`[dev-dependencies]`) nodes so test edges
+/// never perturb production identities; un-upgraded `test_only` nodes whose
+/// caller-relative identity collides with a frozen production node receive a
+/// deterministic `dev|<source_id>` prefix (or `dev2|`, ...). Standalone external
+/// packages, external/nested hybrid workspace roots (`is_workspace` or
+/// `ext_rel == "."`), and colliding candidates keep their caller-relative
+/// `../...` locator.
+fn drv_normalize_external_path_nodes(
+  world : World,
+  ctx : DrvGitCtx,
+  out : Array[PkgNodeInput],
+  visited_declared : Map[String, (String, Array[String])],
+  manifest_paths : Array[String],
+  manifest_texts : Map[String, String],
+) -> Unit {
+  let n = out.length()
+  if n == 0 {
+    return
+  }
+  let mut has_escape = false
+  let pref_sids : Array[String] = []
+  let is_escape : Array[Bool] = []
+  let ws_miss : Map[String, Bool] = Map([])
+  let ws_hit : Map[String, DrvExtWsCacheEntry] = Map([])
+  let dir_is_ws : Map[String, Bool] = Map([])
+  let mut i = 0
+  while i < n {
+    let node = out[i]
+    if drv_is_path_escape_sid(node.source_id, node.declared_name) {
+      let norm_dir = drv_canon_dir_cached(world, ctx.canon_memo, node.dir)
+      if !ctx.ws_member_canon.contains(norm_dir) &&
+        !drv_dir_is_workspace_root_cached(world, manifest_texts, dir_is_ws, node.dir, norm_dir) {
+        match drv_walk_enclosing_ws_cached(
+          world,
+          ctx.canon_memo,
+          manifest_paths,
+          manifest_texts,
+          ws_miss,
+          ws_hit,
+          norm_dir,
+        ) {
+          Some((_, ext_ws_canon)) => {
+            let ext_rel = pkg_rebase_rel_path(ext_ws_canon, norm_dir)
+            if ext_rel != "." {
+              let pref_sid = pkg_source_id_path(ext_rel, node.declared_name)
+              if pref_sid != node.source_id {
+                has_escape = true
+              }
+              is_escape.push(true)
+              pref_sids.push(pref_sid)
+              i = i + 1
+              continue
+            }
+          }
+          None => ()
+        }
+      }
+    }
+    is_escape.push(false)
+    pref_sids.push(node.source_id)
+    i = i + 1
+  }
+  if !has_escape {
+    return
+  }
+  // Phase 1: production nodes (`!test_only`) only, then freeze their identities.
+  let prod_sid_count : Map[String, Int] = Map([])
+  i = 0
+  while i < n {
+    if !out[i].test_only {
+      let sid = pref_sids[i]
+      let c = match prod_sid_count.get(sid) {
+        Some(v) => v
+        None => 0
+      }
+      prod_sid_count.set(sid, c + 1)
+    }
+    i = i + 1
+  }
+  let upgrade : Array[Bool] = []
+  let cand_canons : Array[String] = []
+  i = 0
+  while i < n {
+    let node = out[i]
+    let ps = pref_sids[i]
+    let want = !node.test_only &&
+      is_escape[i] &&
+      ps != node.source_id &&
+      (match prod_sid_count.get(ps) {
+        Some(c) => c == 1
+        None => false
+      })
+    upgrade.push(want)
+    if want {
+      // External escape nodes are never root anchors.
+      cand_canons.push(pkg_canon_id(node.declared_name, ps, false))
+    } else {
+      cand_canons.push(node.name)
+    }
+    i = i + 1
+  }
+  // Fixed-point check against rare 8-hex `canon_id` collisions (production only).
+  let mut changed = true
+  while changed {
+    changed = false
+    let taken : Map[String, Bool] = Map([])
+    let cand_count : Map[String, Int] = Map([])
+    i = 0
+    while i < n {
+      if !out[i].test_only {
+        if !upgrade[i] {
+          taken.set(out[i].name, true)
+        } else {
+          let cc = cand_canons[i]
+          let prev = match cand_count.get(cc) {
+            Some(v) => v
+            None => 0
+          }
+          cand_count.set(cc, prev + 1)
+        }
+      }
+      i = i + 1
+    }
+    i = 0
+    while i < n {
+      if !out[i].test_only && upgrade[i] {
+        let cc = cand_canons[i]
+        let cc_n = match cand_count.get(cc) {
+          Some(v) => v
+          None => 0
+        }
+        if taken.contains(cc) || cc_n != 1 {
+          upgrade[i] = false
+          cand_canons[i] = out[i].name
+          changed = true
+        }
+      }
+      i = i + 1
+    }
+  }
+  let prod_sids : Map[String, Bool] = Map([])
+  let prod_canons : Map[String, Bool] = Map([])
+  i = 0
+  while i < n {
+    if !out[i].test_only {
+      let final_sid = if upgrade[i] { pref_sids[i] } else { out[i].source_id }
+      prod_sids.set(final_sid, true)
+      prod_canons.set(cand_canons[i], true)
+    }
+    i = i + 1
+  }
+  // Phase 2: `test_only` (`[dev-dependencies]`) nodes cannot perturb production.
+  let dev_sid_count : Map[String, Int] = Map([])
+  i = 0
+  while i < n {
+    if out[i].test_only {
+      let sid = pref_sids[i]
+      let c = match dev_sid_count.get(sid) {
+        Some(v) => v
+        None => 0
+      }
+      dev_sid_count.set(sid, c + 1)
+    }
+    i = i + 1
+  }
+  i = 0
+  while i < n {
+    let node = out[i]
+    if node.test_only && is_escape[i] {
+      let ps = pref_sids[i]
+      let want = ps != node.source_id &&
+        !prod_sids.contains(ps) &&
+        (match dev_sid_count.get(ps) {
+          Some(c) => c == 1
+          None => false
+        })
+      if want {
+        upgrade[i] = true
+        cand_canons[i] = pkg_canon_id(node.declared_name, ps, false)
+      }
+    }
+    i = i + 1
+  }
+  changed = true
+  while changed {
+    changed = false
+    let taken : Map[String, Bool] = Map([])
+    i = 0
+    while i < n {
+      if !out[i].test_only {
+        taken.set(cand_canons[i], true)
+      }
+      i = i + 1
+    }
+    let cand_count : Map[String, Int] = Map([])
+    i = 0
+    while i < n {
+      if out[i].test_only {
+        if !upgrade[i] {
+          taken.set(out[i].name, true)
+        } else {
+          let cc = cand_canons[i]
+          let prev = match cand_count.get(cc) {
+            Some(v) => v
+            None => 0
+          }
+          cand_count.set(cc, prev + 1)
+        }
+      }
+      i = i + 1
+    }
+    i = 0
+    while i < n {
+      if out[i].test_only && upgrade[i] {
+        let cc = cand_canons[i]
+        let cc_n = match cand_count.get(cc) {
+          Some(v) => v
+          None => 0
+        }
+        if taken.contains(cc) || cc_n != 1 {
+          upgrade[i] = false
+          cand_canons[i] = out[i].name
+          changed = true
+        }
+      }
+      i = i + 1
+    }
+  }
+  // Phase 2b: disambiguate un-upgraded `test_only` nodes (including local
+  // non-escaping packages) whose caller-relative identity collides with a
+  // frozen re-anchored production node, using deterministic `dev|<source_id>`
+  // (or `dev2|`, ...) without perturbing production or upgraded test nodes.
+  let disambig_idxs : Array[Int] = []
+  i = 0
+  while i < n {
+    let node = out[i]
+    if node.test_only &&
+      !upgrade[i] &&
+      (prod_sids.contains(node.source_id) || prod_canons.contains(node.name)) {
+      disambig_idxs.push(i)
+    }
+    i = i + 1
+  }
+  if disambig_idxs.length() > 0 {
+    // Sort by original `source_id` so multi-node `dev2|` tie-breaking is order-independent.
+    let mut si = 1
+    while si < disambig_idxs.length() {
+      let cur_idx = disambig_idxs[si]
+      let cur_sid = out[cur_idx].source_id
+      let mut sj = si - 1
+      while sj >= 0 && out[disambig_idxs[sj]].source_id > cur_sid {
+        disambig_idxs[sj + 1] = disambig_idxs[sj]
+        sj = sj - 1
+      }
+      disambig_idxs[sj + 1] = cur_idx
+      si = si + 1
+    }
+    let dev_taken_sids : Map[String, Bool] = Map([])
+    let dev_taken_canons : Map[String, Bool] = Map([])
+    let skip_disambig : Map[Int, Bool] = Map([])
+    let mut di = 0
+    while di < disambig_idxs.length() {
+      skip_disambig.set(disambig_idxs[di], true)
+      di = di + 1
+    }
+    i = 0
+    while i < n {
+      if !out[i].test_only {
+        let psid = if upgrade[i] { pref_sids[i] } else { out[i].source_id }
+        dev_taken_sids.set(psid, true)
+        dev_taken_canons.set(cand_canons[i], true)
+      } else if !skip_disambig.contains(i) {
+        let tsid = if upgrade[i] { pref_sids[i] } else { out[i].source_id }
+        dev_taken_sids.set(tsid, true)
+        dev_taken_canons.set(cand_canons[i], true)
+      }
+      i = i + 1
+    }
+    di = 0
+    while di < disambig_idxs.length() {
+      let idx = disambig_idxs[di]
+      let node = out[idx]
+      let mut k = 1
+      while true {
+        let cand_sid = if k == 1 {
+          "dev|" + node.source_id
+        } else {
+          "dev" + k.to_string() + "|" + node.source_id
+        }
+        let cand_canon = pkg_canon_id(node.declared_name, cand_sid, false)
+        if !dev_taken_sids.contains(cand_sid) && !dev_taken_canons.contains(cand_canon) {
+          upgrade[idx] = true
+          pref_sids[idx] = cand_sid
+          cand_canons[idx] = cand_canon
+          dev_taken_sids.set(cand_sid, true)
+          dev_taken_canons.set(cand_canon, true)
+          break
+        }
+        k = k + 1
+      }
+      di = di + 1
+    }
+  }
+  let canon_remap : Map[String, String] = Map([])
+  let mut any_upgraded = false
+  i = 0
+  while i < n {
+    if upgrade[i] {
+      let node = out[i]
+      let new_canon = cand_canons[i]
+      let new_sid = pref_sids[i]
+      canon_remap.set(node.name, new_canon)
+      any_upgraded = true
+      if !visited_declared.contains(new_sid) {
+        match visited_declared.get(node.source_id) {
+          Some(info) => visited_declared.set(new_sid, info)
+          None => ()
+        }
+      }
+      out[i] = PkgNodeInput::{ ..node, name: new_canon, source_id: new_sid }
+    }
+    i = i + 1
+  }
+  if !any_upgraded {
+    return
+  }
+  i = 0
+  while i < n {
+    let node = out[i]
+    let mut deps_changed = false
+    let mut j = 0
+    while j < node.deps.length() {
+      if canon_remap.contains(node.deps[j]) {
+        deps_changed = true
+        break
+      }
+      j = j + 1
+    }
+    let mut dev_changed = false
+    j = 0
+    while j < node.dev_deps.length() {
+      if canon_remap.contains(node.dev_deps[j]) {
+        dev_changed = true
+        break
+      }
+      j = j + 1
+    }
+    if deps_changed || dev_changed {
+      let new_deps = if deps_changed {
+        let arr : Array[String] = []
+        j = 0
+        while j < node.deps.length() {
+          let d = node.deps[j]
+          arr.push(match canon_remap.get(d) {
+            Some(nc) => nc
+            None => d
+          })
+          j = j + 1
+        }
+        arr
+      } else {
+        node.deps
+      }
+      let new_dev_deps = if dev_changed {
+        let arr : Array[String] = []
+        j = 0
+        while j < node.dev_deps.length() {
+          let d = node.dev_deps[j]
+          arr.push(match canon_remap.get(d) {
+            Some(nc) => nc
+            None => d
+          })
+          j = j + 1
+        }
+        arr
+      } else {
+        node.dev_deps
+      }
+      out[i] = PkgNodeInput::{ ..node, deps: new_deps, dev_deps: new_dev_deps }
+    }
+    i = i + 1
+  }
 }
 
 ///|
@@ -7983,31 +8631,24 @@ fn drv_load_workspace_core_ex(
     }
     dpi = dpi + 1
   }
-  // Guard against canonical ID collisions across distinct source identities.
-  let seen_canon_src : Map[String, String] = Map([])
-  let mut dup_i = 0
-  while dup_i < out.length() {
-    let node = out[dup_i]
-    match seen_canon_src.get(node.name) {
-      Some(prev_src) =>
-        if prev_src != node.source_id {
-          let (first, second) = if prev_src < node.source_id {
-            (prev_src, node.source_id)
-          } else {
-            (node.source_id, prev_src)
-          }
-          return Err(
-            "duplicate canonical package id '" +
-            node.name +
-            "' resolved from multiple sources:\n  1) " +
-            drv_source_with_parents(first, visited_declared) +
-            "\n  2) " +
-            drv_source_with_parents(second, visited_declared),
-          )
-        }
-      None => seen_canon_src.set(node.name, node.source_id)
-    }
-    dup_i = dup_i + 1
+  // Guard against canonical ID collisions across distinct source identities
+  // both before and after external workspace path re-anchoring so raw root/dep
+  // collisions report their original source IDs and parent chains.
+  match drv_check_dup_canon_ids(out, visited_declared) {
+    Err(e) => return Err(e)
+    Ok(_) => ()
+  }
+  drv_normalize_external_path_nodes(
+    world,
+    ctx,
+    out,
+    visited_declared,
+    manifest_paths,
+    manifest_texts,
+  )
+  match drv_check_dup_canon_ids(out, visited_declared) {
+    Err(e) => return Err(e)
+    Ok(_) => ()
   }
   let final_lock : Array[LockEntry] = []
   let mut nl_i = 0
