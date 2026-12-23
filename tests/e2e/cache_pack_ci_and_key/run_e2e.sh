@@ -53,11 +53,22 @@ case "$PIONC" in
 esac
 
 TMP_DIR="$(mktemp -d)"
+_IDX_TAB="$(printf '\t')"
+_IDX_CR="$(printf '\r')"
+age_index_1000() {
+  _ai_tmp="$1.tmp"
+  while IFS="$_IDX_TAB" read -r _ai_k _ai_sz _ai_rest || [ -n "$_ai_k$_ai_sz" ]; do
+    [ -n "$_ai_k" ] || continue
+    _ai_sz="${_ai_sz%"$_IDX_CR"}"
+    printf '%s\t%s\t1000\n' "$_ai_k" "$_ai_sz"
+  done < "$1" > "$_ai_tmp"
+  mv -f "$_ai_tmp" "$1"
+}
 HOLDER_PID=""
 cleanup() {
   # Release any wrapper `CC` / pack-ci still waiting on a handshake FIFO.
   for f in "$TMP_DIR"/s6*/go "$TMP_DIR"/s6*/reap.go; do
-    [ -p "$f" ] && python3 -c 'import os, sys; os.write(os.open(sys.argv[1], os.O_WRONLY | os.O_NONBLOCK), b"stop\n")' "$f" 2>/dev/null || true
+    [ -p "$f" ] && python3 -S -c 'import os, sys; os.write(os.open(sys.argv[1], os.O_WRONLY | os.O_NONBLOCK), b"stop\n")' "$f" 2>/dev/null || true
   done
   if [ -n "$HOLDER_PID" ]; then
     kill "$HOLDER_PID" 2>/dev/null || true
@@ -98,7 +109,7 @@ write_fifo() { python3 -S "$FIFO_WRITER" "$@"; }
 # at once if <pid> ends first (a writer fd of our own keeps the FIFO from
 # reporting EOF meanwhile).
 wait_fifo() {
-  python3 - "$1" "$2" <<'PY'
+  python3 -S - "$1" "$2" <<'PY'
 import os, select, sys, time
 fd = os.open(sys.argv[1], os.O_RDONLY | os.O_NONBLOCK)
 keep = os.open(sys.argv[1], os.O_WRONLY | os.O_NONBLOCK)
@@ -134,7 +145,7 @@ for i in range(1, len(sys.argv), 2):
 }
 
 age_all() { # age_all <dir>: every file one hour old (a restored CI cache)
-  python3 - "$1" <<'PY'
+  python3 -S - "$1" <<'PY'
 import os, sys, time
 t = time.time() - 3600
 for d, _, fs in os.walk(sys.argv[1]):
@@ -353,12 +364,12 @@ echo "[PASS] pack-ci default"
 # 3. --drop-ssa / --drop-testbin / --drop-bin / --max-mb, live pins respected
 # ============================================================================
 idx_keys() {
-  python3 - "$CAS/index.tsv" <<'PY'
-import sys
-for line in open(sys.argv[1]).read().splitlines():
-    if line.strip():
-        print(line.split("\t")[0])
-PY
+  while IFS= read -r _idx_line || [ -n "$_idx_line" ]; do
+    _idx_line="${_idx_line%"$_IDX_CR"}"
+    case "$_idx_line" in
+      *[!" $_IDX_TAB"]*) printf '%s\n' "${_idx_line%%"$_IDX_TAB"*}" ;;
+    esac
+  done < "$CAS/index.tsv"
 }
 idx_keys | grep -q '^testbin:' || fail "no testbin rows before --drop-testbin"
 idx_keys | grep -q '^testmeta:' || fail "no testmeta rows before --drop-testbin"
@@ -411,7 +422,7 @@ BIN_FILE="${BIN_KEY#nativebin:}"
 mkdir -p "$CAS/pins"
 printf '%s\n' "$BIN_KEY" > "$CAS/pins/424242_1_1.pin"
 mkfifo "$TMP_DIR/ready" "$TMP_DIR/release"
-python3 - "$CAS/pins/424242_1_1.pin.lock" "$TMP_DIR/ready" "$TMP_DIR/release" <<'PY' &
+python3 -S - "$CAS/pins/424242_1_1.pin.lock" "$TMP_DIR/ready" "$TMP_DIR/release" <<'PY' &
 import fcntl, sys
 f = open(sys.argv[1], "a+")
 fcntl.flock(f, fcntl.LOCK_EX)
@@ -426,7 +437,7 @@ H0="$(printf '%064d' 22)"
 mkdir -p "$CAS/usig"
 printf 'x' > "$CAS/usig/$H1.fsum"
 : > "$CAS/usig/$H0.sig"
-NOWMS="$(python3 -c 'import time; print(int(time.time()*1000))')"
+NOWMS="$(date +%s)000"
 printf 'fsum:%s\t1\t%s\nusig:%s\t0\t%s\n' "$H1" "$NOWMS" "$H0" "$NOWMS" >> "$CAS/index.tsv"
 OUT="$("$PIONC" cache pack-ci --json --drop-bin --max-mb 0)"
 echo "pack-ci --drop-bin --max-mb 0 (live pin) -> $OUT"
@@ -507,8 +518,28 @@ no_miss "$TR" "native rebuild after --locks"
 # Monorepo diamond: the lock pins (M, pkg_a); pkg_a needs Y; Y's root needs
 # (M, pkg_b) — the same commit as M, another package — which needs Z; pkg_a's
 # in-repo path dep ../pkg_c needs P. All of M, Y, Z, P must be kept.
-hex40() { printf '%s' "$1" | python3 -c 'import hashlib,sys; print(hashlib.sha1(sys.stdin.buffer.read()).hexdigest())'; }
-hex64() { printf '%s' "$1" | python3 -c 'import hashlib,sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())'; }
+hex40() {
+  if command -v sha1sum >/dev/null 2>&1; then
+    _h="$(printf '%s' "$1" | sha1sum)"
+    printf '%s\n' "${_h%% *}"
+  elif command -v shasum >/dev/null 2>&1; then
+    _h="$(printf '%s' "$1" | shasum -a 1)"
+    printf '%s\n' "${_h%% *}"
+  else
+    printf '%s' "$1" | python3 -S -c 'import hashlib,sys; print(hashlib.sha1(sys.stdin.buffer.read()).hexdigest())'
+  fi
+}
+hex64() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    _h="$(printf '%s' "$1" | sha256sum)"
+    printf '%s\n' "${_h%% *}"
+  elif command -v shasum >/dev/null 2>&1; then
+    _h="$(printf '%s' "$1" | shasum -a 256)"
+    printf '%s\n' "${_h%% *}"
+  else
+    printf '%s' "$1" | python3 -S -c 'import hashlib,sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())'
+  fi
+}
 M="$(hex40 mono)"; Y="$(hex64 yy)"; Z="$(hex40 zz)"; PP="$(hex64 pp)"; X="$(hex40 unref)"
 for r in "$M" "$Y" "$Z" "$PP" "$X"; do mk_co checkouts "$r"; done
 mkdir -p "$GIT/checkouts/$M/pkg_a" "$GIT/checkouts/$M/pkg_b" "$GIT/checkouts/$M/pkg_c"
@@ -577,7 +608,7 @@ printf 'x' > "$CAS9/ws_stage/.pion_ws.$$.5/f"
 printf 'x' > "$CAS9/ssa_tmp/.pion_ws.$DEAD_PID.6/f"
 printf 'k\n' > "$CAS9/pins/434343_1_1.pin"
 mkfifo "$TMP_DIR/r9" "$TMP_DIR/p9" "$TMP_DIR/q9"
-python3 - "$CAS9/ssa_tmp/.pion_ws.$DEAD_PID.6/.lock" "$CAS9/pins/434343_1_1.pin.lock" "$TMP_DIR/r9" "$TMP_DIR/p9" "$TMP_DIR/q9" <<'PY' &
+python3 -S - "$CAS9/ssa_tmp/.pion_ws.$DEAD_PID.6/.lock" "$CAS9/pins/434343_1_1.pin.lock" "$TMP_DIR/r9" "$TMP_DIR/p9" "$TMP_DIR/q9" <<'PY' &
 import fcntl, sys
 st = open(sys.argv[1], "a+")
 fcntl.flock(st, fcntl.LOCK_EX)
@@ -592,7 +623,7 @@ open(sys.argv[5]).read()
 PY
 HOLDER_PID=$!
 holder_says() { # holder_says <what>: the holder's next line on r9, failing if it exits first or within 30 s
-  python3 - "$TMP_DIR/r9" "$HOLDER_PID" "$1" <<'PY' || fail "lock holder: no '$1' (exited or timed out)"
+  python3 -S - "$TMP_DIR/r9" "$HOLDER_PID" "$1" <<'PY' || fail "lock holder: no '$1' (exited or timed out)"
 import os, select, sys, time
 fifo, pid, want = sys.argv[1], int(sys.argv[2]), sys.argv[3]
 fd = os.open(fifo, os.O_RDWR | os.O_NONBLOCK)  # also a writer: no EOF spin before the holder opens it
@@ -667,12 +698,7 @@ gen8() {
 gen8
 printf 'import "dep8"\npub fn lib8_num() -> Int64 { dep8::dep8_num() + 2L - 1L }\n' > "$W8/lib/src/lib.pion"
 gen8
-python3 - "$CAS8/index.tsv" <<'PY'
-import sys
-p = sys.argv[1]
-rows = [l.split("\t") for l in open(p).read().splitlines() if l.strip()]
-open(p, "w").write("".join("%s\t%s\t1000\n" % (r[0], r[1]) for r in rows))
-PY
+age_index_1000 "$CAS8/index.tsv"
 CUT8="$(date +%s)"
 gen8
 OUT="$(PION_CACHE_DIR="$CAS8" "$PIONC" cache pack-ci --json --drop-ssa --drop-testbin --drop-bin --used-since "$CUT8")"
@@ -680,7 +706,7 @@ echo "pack-ci (all drop flags + --used-since, two generations) -> $OUT"
 jassert "$OUT" 'd["working_set"]["removed_entries"] > 0 and d["failed_evictions"] == 0' "two-generation working set"
 # `--drop-testbin` keeps `testmeta/`, and `--used-since` still governs it: only
 # the entries this generation used stay, each with its row (no orphan file).
-python3 - "$CAS8" "$CUT8" <<'PY' || fail "testmeta/ after --drop-testbin --used-since"
+python3 -S - "$CAS8" "$CUT8" <<'PY' || fail "testmeta/ after --drop-testbin --used-since"
 import os, sys
 cas, cut_ms = sys.argv[1], int(sys.argv[2]) * 1000
 rows = {}
@@ -701,7 +727,7 @@ old = [k for k, ms in rows.items() if ms < cut_ms]
 assert not old, "rows older than --used-since kept: %s" % old
 PY
 obj_state() { # obj_state <cas>: name, inode, mtime, ctime, size and SHA-256 of every obj/ file
-  python3 - "$1" <<'PY'
+  python3 -S - "$1" <<'PY'
 import hashlib, os, sys
 b = os.path.join(sys.argv[1], "obj")
 for n in sorted(os.listdir(b)):
@@ -714,7 +740,7 @@ PY
 obj_state "$CAS8" > "$TMP_DIR/obj8.before"
 cut -f1 "$CAS8/index.tsv" | sort > "$TMP_DIR/idx8.before"
 PION_TEST_STAT_RACY_MS=0 PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS8" "$PIONC" build --release --diag-compile="$TMP_DIR/d8.json" -o "$TMP_DIR/app8" "$W8/app" > /dev/null 2> "$TMP_DIR/t8.err"
-python3 -c 'import json, sys; c = json.load(open(sys.argv[1]))["cas"]; sys.exit(0 if c["hit"] == 3 and c["miss"] == 0 else "warm after pack-ci: %s" % c)' "$TMP_DIR/d8.json" || fail "warm build after pack-ci missed: $(cat "$TMP_DIR/t8.err")"
+python3 -S -c 'import json, sys; c = json.load(open(sys.argv[1]))["cas"]; sys.exit(0 if c["hit"] == 3 and c["miss"] == 0 else "warm after pack-ci: %s" % c)' "$TMP_DIR/d8.json" || fail "warm build after pack-ci missed: $(cat "$TMP_DIR/t8.err")"
 grep -q 'cstub=.*dep8.c HIT' "$TMP_DIR/t8.err" || fail "c_source missed after pack-ci: $(cat "$TMP_DIR/t8.err")"
 [ "$("$TMP_DIR/app8")" = "41" ] || fail "relinked app8 output"
 obj_state "$CAS8" > "$TMP_DIR/obj8.after"
@@ -745,7 +771,7 @@ printf 'import "liba"\n\npub fn main(world : World) -> Int {\n  io_println(world
 printf '[package]\nname = "other5"\nversion = "0.1.0"\n\n[dependencies]\nliba = { path = "../liba" }\n' > "$P5/other/pion.toml"
 printf 'import "liba"\n\npub fn main(world : World) -> Int {\n  io_println(world, liba::a(4).to_string())\n  0\n}\n' > "$P5/other/src/main.pion"
 cas_hm() { # cas_hm <diag.json> -> "hit miss syms_missing"
-  python3 -c 'import json, sys; c = json.load(open(sys.argv[1]))["cas"]; print(c["hit"], c["miss"], c["miss_reasons"].get("profile_syms_missing", 0))' "$1"
+  python3 -S -c 'import json, sys; c = json.load(open(sys.argv[1]))["cas"]; print(c["hit"], c["miss"], c["miss_reasons"].get("profile_syms_missing", 0))' "$1"
 }
 prof_build() { # prof_build <diag.json>
   PION_CACHE_DIR="$CAS5" "$PIONC" build --release --profile=alloc --diag-compile="$1" -o "$TMP_DIR/p5bin" "$P5/app" > /dev/null
@@ -776,7 +802,7 @@ printf '%s\n' "$TR5" | grep -q 'MISS key=.* reason=profile_syms_missing' || fail
 # `obj/<key>.objs` chunk manifest: its lost sidecar is named the same way.
 mkdir -p "$P5/hlib/src" "$P5/happ/src"
 printf '[package]\nname = "hlib"\nversion = "0.1.0"\n' > "$P5/hlib/pion.toml"
-python3 -c '
+python3 -S -c '
 for i in range(2500):
     body = "\n".join("  s = s * %d + (s >> %d) + %d" % (i + j + 3, j % 7 + 1, j) for j in range(12))
     print("pub fn f%d(x : Int) -> Int {\n  let mut s = x\n%s\n  s\n}\n" % (i, body))
@@ -795,12 +821,7 @@ echo "[PASS] pack-ci --drop-ssa keeps .syms; profile_syms_missing reason"
 # --used-since: other5 ran before the cut, app5 (plain + --profile) after it.
 PION_CACHE_DIR="$CAS5" "$PIONC" build --release -o "$TMP_DIR/o5bin" "$P5/other" > /dev/null
 # Age every row as if an earlier job had used it (no sleeping across a second).
-python3 - "$CAS5/index.tsv" <<'PY'
-import sys
-p = sys.argv[1]
-rows = [l.split("\t") for l in open(p).read().splitlines() if l.strip()]
-open(p, "w").write("".join("%s\t%s\t1000\n" % (r[0], r[1]) for r in rows))
-PY
+age_index_1000 "$CAS5/index.tsv"
 CUT="$(date +%s)"
 PION_CACHE_DIR="$CAS5" "$PIONC" build --release -o "$TMP_DIR/p5plain" "$P5/app" > /dev/null
 prof_build "$TMP_DIR/d5d.json"
@@ -824,12 +845,7 @@ OUT="$(PION_CACHE_DIR="$CAS5" "$PIONC" cache pack-ci --json --used-since soon)" 
 jassert "$OUT" 'd["ok"] is False and "--used-since" in d["error"]' "bad --used-since fails closed"
 # `--used-since` failures are kept when `--max-mb N` (N > 0) runs after it.
 if [ "$(id -u)" -ne 0 ]; then
-  python3 - "$CAS5/index.tsv" <<'PY'
-import sys
-p = sys.argv[1]
-rows = [l.split("\t") for l in open(p).read().splitlines() if l.strip()]
-open(p, "w").write("".join("%s\t%s\t1000\n" % (r[0], r[1]) for r in rows))
-PY
+  age_index_1000 "$CAS5/index.tsv"
   chmod a-w "$CAS5/obj"
   RC=0
   OUT="$(PION_CACHE_DIR="$CAS5" "$PIONC" cache pack-ci --json --used-since "$(date +%s)" --max-mb 1000)" || RC=$?
@@ -866,7 +882,7 @@ for i in 1 2 3; do
 done
 printf '[workspace]\nmembers = ["t1", "t2", "t3"]\n' > "$W6/pion.toml"
 mkfifo "$S6/ready" "$S6/go" "$S6/reap.ready" "$S6/reap.go"
-cat > "$S6/cc" <<'CCEOF'
+wf > "$S6/cc" <<'CCEOF'
 #!/bin/sh
 # The third link step (an `-o`, no -c/-S/-E) reports on $T6/ready and waits on
 # $T6/go: `go` links, anything else fails; every other call runs the real compiler.
@@ -971,7 +987,7 @@ RC6=$?
 set -e
 write_fifo "$S6/go" stop
 [ "$RC6" = 137 ] || fail "6b: pionc exited $RC6, not by SIGKILL"
-python3 - "$CAS6" <<'PY' || fail "6b: a testmeta written on a binary HIT does not name its test object"
+python3 -S - "$CAS6" <<'PY' || fail "6b: a testmeta written on a binary HIT does not name its test object"
 import os, sys
 cas = sys.argv[1]
 metas = [f for f in os.listdir(os.path.join(cas, "testmeta")) if f.endswith(".tsv")]
@@ -1002,7 +1018,7 @@ OUT="$(PION_CACHE_DIR="$CAS6P" "$PIONC" cache prune --json)"
 jassert "$OUT" 'd["orphans_removed"] == 1' "prune sweeps only the uctmp_ link"
 [ -f "$CAS6P/sig/p$H6.pionsig" ] && [ ! -e "$CAS6P/testbin/uctmp_$H6" ] || fail "empty .pionsig swept or uctmp_ link kept"
 # The rest of a partly adopted key: re-sized on the next pass, so the budget sees it.
-python3 -c 'import sys; open(sys.argv[1], "wb").write(b"o" * 2097152)' "$CAS6P/obj/$H6.o"
+python3 -S -c 'import sys; open(sys.argv[1], "wb").write(b"o" * 2097152)' "$CAS6P/obj/$H6.o"
 OUT="$(PION_CACHE_MAX_MB=1 PION_CACHE_DIR="$CAS6P" "$PIONC" cache prune --json)"
 [ ! -e "$CAS6P/obj/$H6.o" ] || fail "a 2 MiB file of a partly adopted key escaped a 1 MB budget: $OUT"
 # (A single-file Wasm32 binary keeps its own `nativebin:` key when its index is
@@ -1010,12 +1026,12 @@ OUT="$(PION_CACHE_MAX_MB=1 PION_CACHE_DIR="$CAS6P" "$PIONC" cache prune --json)"
 # `pionc doctor --target` probes the C compiler in a private directory whose name
 # no sweep takes for a transient: a pack-ci that runs while a probe is held
 # (wrapper `CC`, FIFO) cannot change the result.
-HT="$(PION_CACHE_DIR="$TMP_DIR/cas6d" "$PIONC" doctor --json | python3 -c 'import json, sys; print(json.load(sys.stdin)["host_target"])')"
-RT0="$(PION_CACHE_DIR="$TMP_DIR/cas6d" "$PIONC" doctor --json --target "$HT" | python3 -c 'import json, sys; print(json.load(sys.stdin)["targets"][0]["rt_cflags"])')"
+HT="$(PION_CACHE_DIR="$TMP_DIR/cas6d" "$PIONC" doctor --json | python3 -S -c 'import json, sys; print(json.load(sys.stdin)["host_target"])')"
+RT0="$(PION_CACHE_DIR="$TMP_DIR/cas6d" "$PIONC" doctor --json --target "$HT" | python3 -S -c 'import json, sys; print(json.load(sys.stdin)["targets"][0]["rt_cflags"])')"
 S6D="$TMP_DIR/s6d"
 mkdir -p "$S6D"
 mkfifo "$S6D/ready" "$S6D/go"
-cat > "$S6D/cc" <<'CCEOF'
+wf > "$S6D/cc" <<'CCEOF'
 #!/bin/sh
 for a in "$@"; do
   case "$a" in
@@ -1041,7 +1057,7 @@ wait_fifo "$S6D/ready" "$DPID" || fail "doctor: no C probe held: $(cat "$TMP_DIR
 PION_CACHE_DIR="$TMP_DIR/cas6d" "$PIONC" cache pack-ci --json > /dev/null
 write_fifo "$S6D/go" go
 wait "$DPID" || fail "doctor failed: $(cat "$TMP_DIR/d6.out")"
-RT1="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["targets"][0]["rt_cflags"])' "$TMP_DIR/d6.out")"
+RT1="$(python3 -S -c 'import json, sys; print(json.load(open(sys.argv[1]))["targets"][0]["rt_cflags"])' "$TMP_DIR/d6.out")"
 [ "$RT1" = "$RT0" ] || fail "doctor probed other flags across a concurrent pack-ci: $RT0 -> $RT1"
 
 # `prune` removes a transient only once it is 10 min old (pack-ci at once).
@@ -1049,7 +1065,7 @@ CAS6T="$TMP_DIR/cas6t"
 mkdir -p "$CAS6T/obj"
 printf 'x' > "$CAS6T/obj/young.o.tmp.1796000000000_0123456789ab"
 printf 'x' > "$CAS6T/obj/old.o.tmp.1796000000000_0123456789ab"
-python3 -c 'import os, sys, time; t = time.time(); os.utime(sys.argv[1], (t - 120, t - 120)); os.utime(sys.argv[2], (t - 660, t - 660))' "$CAS6T/obj/young.o.tmp.1796000000000_0123456789ab" "$CAS6T/obj/old.o.tmp.1796000000000_0123456789ab"
+python3 -S -c 'import os, sys, time; t = time.time(); os.utime(sys.argv[1], (t - 120, t - 120)); os.utime(sys.argv[2], (t - 660, t - 660))' "$CAS6T/obj/young.o.tmp.1796000000000_0123456789ab" "$CAS6T/obj/old.o.tmp.1796000000000_0123456789ab"
 PION_CACHE_DIR="$CAS6T" "$PIONC" cache prune --json > /dev/null
 [ -e "$CAS6T/obj/young.o.tmp.1796000000000_0123456789ab" ] && [ ! -e "$CAS6T/obj/old.o.tmp.1796000000000_0123456789ab" ] || fail "prune: a 2-min-old transient must stay and an 11-min-old one go: $(ls -A "$CAS6T/obj")"
 # Package names that merely contain a temporary-looking part are artifacts: their
@@ -1076,7 +1092,7 @@ done
 # be listed.
 ghost_case() { # ghost_case <dir> <indexed: 1|0>
   mkdir -p "$1/testbin"
-  python3 - "$1" "$2" <<'PY'
+  python3 -S - "$1" "$2" <<'PY'
 import os, sys, time
 cas, indexed = sys.argv[1], sys.argv[2] == "1"
 real = "a" * 64 + ".o"
@@ -1113,7 +1129,7 @@ CAS6S="$TMP_DIR/cas6s"
 mkdir -p "$CAS6S/obj" "$CAS6S/sig"
 K6A="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 K6B="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
-python3 -c 'import sys; [open(p, "wb").write(b"o" * 999) for p in sys.argv[1:3]]; open(sys.argv[3], "wb").write(b"s")' "$CAS6S/obj/$K6A.o" "$CAS6S/obj/$K6B.o" "$CAS6S/sig/$K6B.pionsig"
+python3 -S -c 'import sys; [open(p, "wb").write(b"o" * 999) for p in sys.argv[1:3]]; open(sys.argv[3], "wb").write(b"s")' "$CAS6S/obj/$K6A.o" "$CAS6S/obj/$K6B.o" "$CAS6S/sig/$K6B.pionsig"
 printf '%s\t999\t1\n%s\t1000\t1\n' "$K6A" "$K6B" > "$CAS6S/index.tsv"
 chmod 444 "$CAS6S/obj"
 OUT="$(PION_CACHE_DIR="$CAS6S" "$PIONC" cache prune --json)"
@@ -1140,7 +1156,7 @@ echo "[PASS] killed pools keep their progress; adoption by file ownership and fo
 WS7="$TMP_DIR/ws7"
 CAS7="$TMP_DIR/cas7"
 mkdir -p "$WS7/dep/src" "$WS7/dep/csrc" "$WS7/app/src" "$CAS7"
-cat > "$WS7/dep/pion.toml" <<'EOF'
+wf > "$WS7/dep/pion.toml" <<'EOF'
 [package]
 name = "dep7"
 version = "0.1.0"
@@ -1148,19 +1164,19 @@ version = "0.1.0"
 [link]
 c_sources = ["csrc/dep7.c"]
 EOF
-cat > "$WS7/dep/csrc/dep7.h" <<'EOF'
+wf > "$WS7/dep/csrc/dep7.h" <<'EOF'
 #define DEP7_BASE 40
 EOF
-cat > "$WS7/dep/csrc/dep7.c" <<'EOF'
+wf > "$WS7/dep/csrc/dep7.c" <<'EOF'
 #include <stdint.h>
 #include "dep7.h"
 int64_t dep7_c_val(void) { return DEP7_BASE + 2; }
 EOF
-cat > "$WS7/dep/src/lib.pion" <<'EOF'
+wf > "$WS7/dep/src/lib.pion" <<'EOF'
 extern "C" fn dep7_c_val() -> Int64
 pub fn dep7_num() -> Int64 { dep7_c_val() }
 EOF
-cat > "$WS7/app/pion.toml" <<'EOF'
+wf > "$WS7/app/pion.toml" <<'EOF'
 [package]
 name = "app7"
 version = "0.1.0"
@@ -1168,11 +1184,11 @@ version = "0.1.0"
 [dependencies]
 dep7 = { path = "../dep" }
 EOF
-cat > "$WS7/app/src/lib.pion" <<'EOF'
+wf > "$WS7/app/src/lib.pion" <<'EOF'
 import "dep7"
 pub fn app7_num() -> Int64 { dep7::dep7_num() + 1L }
 EOF
-cat > "$WS7/app/src/app7_test.pion" <<'EOF'
+wf > "$WS7/app/src/app7_test.pion" <<'EOF'
 test "app7_ok" { debug_assert(app7_num() == 43L, "app7_ok") }
 EOF
 
@@ -1182,7 +1198,7 @@ PION_CACHE_DIR="$CAS7" "$PIONC" test "$WS7/app" --json > /dev/null
 # (7a) Verify testbin share > 30% of max_bytes while total <= max_bytes ->
 #      0 evictions on post-run `pionc test` (via PION_CACHE_MAX_KB) and on
 #      `pack-ci --max-mb 1`.
-BUDGET_KB="$(python3 - "$CAS7" <<'PY'
+BUDGET_KB="$(python3 -S - "$CAS7" <<'PY'
 import math, os, sys
 cas = sys.argv[1]
 total = 0
@@ -1216,7 +1232,7 @@ grep -q "bins built=0" "$T7A_ERR" || fail "7a: expected bins built=0: $(cat "$T7
 
 # Also verify `pack-ci --max-mb 1` with total <= 1 MB and bin_total > 30% (400 KB).
 PAD_BIN="padbin0000000000000000000000000000000000000000000000000000000001"
-python3 - "$CAS7" "$PAD_BIN" <<'PY'
+python3 -S - "$CAS7" "$PAD_BIN" <<'PY'
 import os, sys, time
 cas, pb = sys.argv[1], sys.argv[2]
 p = os.path.join(cas, "testbin", pb)
@@ -1229,7 +1245,7 @@ OUT7A="$(PION_CACHE_DIR="$CAS7" "$PIONC" cache pack-ci --max-mb "$BUDGET_MB" --j
 jassert "$OUT7A" 'd["ok"] is True and d["evicted_entries"] == 0 and d["failed_evictions"] == 0' "7a: pack-ci under-budget (>30% bin) 0 evictions"
 [ -f "$CAS7/testbin/$PAD_BIN" ] || fail "7a: pack-ci under-budget removed pad testbin"
 # Remove pad entry before 7b/7c.
-python3 - "$CAS7" "$PAD_BIN" <<'PY'
+python3 -S - "$CAS7" "$PAD_BIN" <<'PY'
 import os, sys
 cas, pb = sys.argv[1], sys.argv[2]
 os.remove(os.path.join(cas, "testbin", pb))
@@ -1245,7 +1261,7 @@ grep -q "testmeta=app7 HIT" "$T7A2_ERR" && grep -q "test=app7 HIT bin=" "$T7A2_E
 # (7b) Over budget with old dead `.o` + hot `testbin`: pack-ci --max-mb evicts old dead `.o`
 #      first and preserves hot `testbin`, so the next `pionc test` is still 100% warm HIT.
 DEAD_KEY="dead000000000000000000000000000000000000000000000000000000000001"
-python3 - "$CAS7" "$DEAD_KEY" "$BUDGET_MB" <<'PY'
+python3 -S - "$CAS7" "$DEAD_KEY" "$BUDGET_MB" <<'PY'
 import os, sys
 cas, dk, bmb = sys.argv[1], sys.argv[2], int(sys.argv[3])
 sz = bmb * 1024 * 1024 + 65536
@@ -1269,7 +1285,7 @@ grep -q "bins built=0" "$T7B_ERR" || fail "7b: expected bins built=0: $(cat "$T7
 #      refreshes `last_access_ms` on every used entry so `pack-ci --used-since` keeps
 #      100% of the working set and drops only stale unused entries.
 STALE_KEY="stale00000000000000000000000000000000000000000000000000000000001"
-CUT7="$(python3 - "$CAS7" "$STALE_KEY" <<'PY'
+CUT7="$(python3 -S - "$CAS7" "$STALE_KEY" <<'PY'
 import os, sys, time
 cas, sk = sys.argv[1], sys.argv[2]
 now_s = int(time.time())
@@ -1335,7 +1351,7 @@ jassert "$OUT7D" 'd["ok"] is True and d["removed_files"] >= 1 and d["failed_evic
 #      granted no later than Step 0's unlock, while Phase 2 waits for it.
 CAS7E="$TMP_DIR/cas7e"
 UCTMP_LIVE="uctmp_fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
-python3 - "$CAS7E" "$PIONC" "$UCTMP_LIVE" <<'PY'
+python3 -S - "$CAS7E" "$PIONC" "$UCTMP_LIVE" <<'PY'
 import fcntl, json, os, shutil, subprocess, sys, time
 cas, pionc, uctmp = sys.argv[1], sys.argv[2], sys.argv[3]
 env = os.environ.copy()

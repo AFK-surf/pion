@@ -76,12 +76,13 @@ assert_ssa_empty() {
   _label="$1"
   _cdir="$2"
   if [ -d "$_cdir/ssa" ]; then
-    _cnt=$(ls -A "$_cdir/ssa" | wc -l | tr -d ' ')
-    if [ "$_cnt" != "0" ]; then
-      echo "FAIL [$_label]: expected 0 files in $_cdir/ssa, found $_cnt:" >&2
+    for _e in "$_cdir/ssa"/* "$_cdir/ssa"/.*; do
+      [ -e "$_e" ] || [ -L "$_e" ] || continue
+      case "${_e##*/}" in .|..) continue ;; esac
+      echo "FAIL [$_label]: expected 0 files in $_cdir/ssa, found:" >&2
       ls -la "$_cdir/ssa" >&2
       exit 1
-    fi
+    done
   fi
 }
 
@@ -99,17 +100,17 @@ trap cleanup EXIT
 # --- Build diamond workspace fixture ---
 WS_D="$TMP_DIR/ws_diamond"
 mkdir -p "$WS_D/base/src" "$WS_D/left/src" "$WS_D/right/src" "$WS_D/app/src"
-cat <<'EOF' > "$WS_D/base/pion.toml"
+wf > "$WS_D/base/pion.toml" <<'EOF'
 [package]
 name = "base"
 version = "0.1.0"
 EOF
-cat <<'EOF' > "$WS_D/base/src/lib.pion"
+wf > "$WS_D/base/src/lib.pion" <<'EOF'
 pub fn seed(x : Int) -> Int {
   x * 3 + 7
 }
 EOF
-cat <<'EOF' > "$WS_D/left/pion.toml"
+wf > "$WS_D/left/pion.toml" <<'EOF'
 [package]
 name = "left"
 version = "0.1.0"
@@ -117,7 +118,7 @@ version = "0.1.0"
 [dependencies]
 b = { package = "base", path = "../base" }
 EOF
-cat <<'EOF' > "$WS_D/left/src/lib.pion"
+wf > "$WS_D/left/src/lib.pion" <<'EOF'
 import "b"
 
 fn priv_adj(v : Int) -> Int {
@@ -128,7 +129,7 @@ pub fn calc_left(x : Int) -> Int {
   priv_adj(b::seed(x))
 }
 EOF
-cat <<'EOF' > "$WS_D/right/pion.toml"
+wf > "$WS_D/right/pion.toml" <<'EOF'
 [package]
 name = "right"
 version = "0.1.0"
@@ -136,14 +137,14 @@ version = "0.1.0"
 [dependencies]
 b2 = { package = "base", path = "../base" }
 EOF
-cat <<'EOF' > "$WS_D/right/src/lib.pion"
+wf > "$WS_D/right/src/lib.pion" <<'EOF'
 import "b2"
 
 pub fn calc_right(x : Int) -> Int {
   b2::seed(x) * 2 + 5
 }
 EOF
-cat <<'EOF' > "$WS_D/app/pion.toml"
+wf > "$WS_D/app/pion.toml" <<'EOF'
 [package]
 name = "app"
 version = "0.1.0"
@@ -152,7 +153,7 @@ version = "0.1.0"
 l = { package = "left", path = "../left" }
 r = { package = "right", path = "../right" }
 EOF
-cat <<'EOF' > "$WS_D/app/src/main.pion"
+wf > "$WS_D/app/src/main.pion" <<'EOF'
 import "l"
 import "r"
 
@@ -163,14 +164,14 @@ pub fn main(w : World) -> Int {
 }
 EOF
 
-# 0. Check 1/1 linker determinism baseline on this host
-CAS_B1="$TMP_DIR/cas_base1"
+# 0. Check 1/1 linker determinism baseline (reusing CAS_A1_J1/a1_j1 for A.1)
+CAS_A1_J1="$TMP_DIR/cas_a1_j1"
 CAS_B2="$TMP_DIR/cas_base2"
-mkdir -p "$CAS_B1" "$CAS_B2"
-PION_CACHE_DIR="$CAS_B1" "$PIONC" build --jobs 1 -o "$TMP_DIR/bin_b1" "$WS_D/app"
+mkdir -p "$CAS_A1_J1" "$CAS_B2"
+PION_CACHE_DIR="$CAS_A1_J1" "$PIONC" build --jobs 1 -o "$TMP_DIR/a1_j1" "$WS_D/app"
 PION_CACHE_DIR="$CAS_B2" "$PIONC" build --jobs 1 -o "$TMP_DIR/bin_b2" "$WS_D/app"
 LINKER_DET=0
-if cmp -s "$TMP_DIR/bin_b1" "$TMP_DIR/bin_b2"; then
+if cmp -s "$TMP_DIR/a1_j1" "$TMP_DIR/bin_b2"; then
   LINKER_DET=1
 else
   [ "$?" -eq 1 ] || exit 1
@@ -178,10 +179,8 @@ fi
 echo "ws_parallel_build: host linker 1/1 determinism=$LINKER_DET"
 
 # --- Contract A.1: Cold empty CAS build (Native + Wasm32) ---
-CAS_A1_J1="$TMP_DIR/cas_a1_j1"
 CAS_A1_J4="$TMP_DIR/cas_a1_j4"
-mkdir -p "$CAS_A1_J1" "$CAS_A1_J4"
-PION_CACHE_DIR="$CAS_A1_J1" "$PIONC" build --jobs 1 -o "$TMP_DIR/a1_j1" "$WS_D/app"
+mkdir -p "$CAS_A1_J4"
 PION_CACHE_DIR="$CAS_A1_J4" "$PIONC" build --jobs 4 -o "$TMP_DIR/a1_j4" "$WS_D/app"
 assert_cas_parity "A.1-native-cold" "$CAS_A1_J1" "$CAS_A1_J4"
 if [ "$LINKER_DET" -eq 1 ]; then
@@ -221,7 +220,7 @@ pub fn select[T](x : T, key : Int) -> Int {
   f(if key > 0 { Key::A } else { Key::B })
 }
 EOF
-cat > "$WS_OR/app/src/main.pion" <<'EOF'
+wf > "$WS_OR/app/src/main.pion" <<'EOF'
 import "l"
 import "r"
 pub fn main(w : World) -> Int {
@@ -247,7 +246,7 @@ test "$("$TMP_DIR/a2_j4")" = "diamond=126"
 echo "Contract A.2 (full hot CAS): OK"
 
 # --- Contract A.3: Single-package private edit semi-hot rebuild ---
-cat <<'EOF' > "$WS_D/left/src/lib.pion"
+wf > "$WS_D/left/src/lib.pion" <<'EOF'
 import "b"
 
 fn priv_adj(v : Int) -> Int {
@@ -266,14 +265,14 @@ test "$("$TMP_DIR/a3_j4")" = "diamond=136"
 echo "Contract A.3 (single-package private edit): OK"
 
 # --- Contract A.4: Public interface change ---
-cat <<'EOF' > "$WS_D/left/src/lib.pion"
+wf > "$WS_D/left/src/lib.pion" <<'EOF'
 import "b"
 
 pub fn calc_left(x : Int, y : Int) -> Int {
   b::seed(x) + y
 }
 EOF
-cat <<'EOF' > "$WS_D/app/src/main.pion"
+wf > "$WS_D/app/src/main.pion" <<'EOF'
 import "l"
 import "r"
 
@@ -293,37 +292,37 @@ echo "Contract A.4 (public interface change): OK"
 # --- Contract A.5: Legitimate empty .pionstub (pub generic fn) + empty .pionsig ---
 WS_E="$TMP_DIR/ws_empty_stub"
 mkdir -p "$WS_E/g1/src" "$WS_E/g2/src" "$WS_E/nopub/src" "$WS_E/app/src"
-cat <<'EOF' > "$WS_E/g1/pion.toml"
+wf > "$WS_E/g1/pion.toml" <<'EOF'
 [package]
 name = "g1"
 version = "0.1.0"
 EOF
-cat <<'EOF' > "$WS_E/g1/src/lib.pion"
+wf > "$WS_E/g1/src/lib.pion" <<'EOF'
 pub fn id1[T](x : T) -> T {
   x
 }
 EOF
-cat <<'EOF' > "$WS_E/g2/pion.toml"
+wf > "$WS_E/g2/pion.toml" <<'EOF'
 [package]
 name = "g2"
 version = "0.1.0"
 EOF
-cat <<'EOF' > "$WS_E/g2/src/lib.pion"
+wf > "$WS_E/g2/src/lib.pion" <<'EOF'
 pub fn id2[T](x : T) -> T {
   x
 }
 EOF
-cat <<'EOF' > "$WS_E/nopub/pion.toml"
+wf > "$WS_E/nopub/pion.toml" <<'EOF'
 [package]
 name = "nopub"
 version = "0.1.0"
 EOF
-cat <<'EOF' > "$WS_E/nopub/src/lib.pion"
+wf > "$WS_E/nopub/src/lib.pion" <<'EOF'
 fn internal_only() -> Int {
   42
 }
 EOF
-cat <<'EOF' > "$WS_E/app/pion.toml"
+wf > "$WS_E/app/pion.toml" <<'EOF'
 [package]
 name = "app_empty"
 version = "0.1.0"
@@ -333,7 +332,7 @@ g1 = { path = "../g1" }
 g2 = { path = "../g2" }
 nopub = { path = "../nopub" }
 EOF
-cat <<'EOF' > "$WS_E/app/src/main.pion"
+wf > "$WS_E/app/src/main.pion" <<'EOF'
 import "g1"
 import "g2"
 import "nopub"
@@ -352,7 +351,7 @@ PION_CACHE_DIR="$CAS_E4" "$PIONC" build --jobs 4 -o "$TMP_DIR/e_j4" "$WS_E/app"
 assert_cas_parity "A.5-empty-stub-and-sig" "$CAS_E1" "$CAS_E4"
 test "$("$TMP_DIR/e_j4")" = "empty=42"
 # Confirm 0-byte .pionstub files (pub generic fns g1/g2 + private-only nopub) and all .pionsig files were legitimately published.
-python3 - "$CAS_E4/sig" <<'PY'
+python3 -S - "$CAS_E4/sig" <<'PY'
 import os, sys
 d = sys.argv[1]
 zero_stubs = [f for f in os.listdir(d) if f.endswith(".pionstub") and os.path.getsize(os.path.join(d, f)) == 0]
@@ -375,12 +374,12 @@ echo "Contract A.5 (empty .pionstub & .pionsig + pre-populated 0-byte .pionsig):
 # --- Contract A.6 & A.7: P96 Case 6 (cold, hot, AND forced 2 worker MISS upstreams -> sole ready downstream in parent) ---
 WS_P96="$TMP_DIR/ws_p96"
 mkdir -p "$WS_P96/safe_helper/src" "$WS_P96/keep_helper/src" "$WS_P96/bridge/src" "$WS_P96/app/src"
-cat <<'EOF' > "$WS_P96/safe_helper/pion.toml"
+wf > "$WS_P96/safe_helper/pion.toml" <<'EOF'
 [package]
 name = "safe_helper"
 version = "0.1.0"
 EOF
-cat <<'EOF' > "$WS_P96/safe_helper/src/lib.pion"
+wf > "$WS_P96/safe_helper/src/lib.pion" <<'EOF'
 pub fn inspect(v : StrView) -> Int {
   let mut acc = 0
   let mut i = 0
@@ -391,12 +390,12 @@ pub fn inspect(v : StrView) -> Int {
   acc + v.length()
 }
 EOF
-cat <<'EOF' > "$WS_P96/keep_helper/pion.toml"
+wf > "$WS_P96/keep_helper/pion.toml" <<'EOF'
 [package]
 name = "keep_helper"
 version = "0.1.0"
 EOF
-cat <<'EOF' > "$WS_P96/keep_helper/src/lib.pion"
+wf > "$WS_P96/keep_helper/src/lib.pion" <<'EOF'
 pub fn inspect(v : StrView) -> StrView {
   let mut acc = 0
   let mut i = 0
@@ -410,7 +409,7 @@ pub fn inspect(v : StrView) -> StrView {
   v
 }
 EOF
-cat <<'EOF' > "$WS_P96/bridge/pion.toml"
+wf > "$WS_P96/bridge/pion.toml" <<'EOF'
 [package]
 name = "bridge"
 version = "0.1.0"
@@ -418,14 +417,14 @@ version = "0.1.0"
 [dependencies]
 x = { package = "keep_helper", path = "../keep_helper" }
 EOF
-cat <<'EOF' > "$WS_P96/bridge/src/lib.pion"
+wf > "$WS_P96/bridge/src/lib.pion" <<'EOF'
 import "x"
 
 pub fn forward(v : StrView) -> StrView {
   x::inspect(v)
 }
 EOF
-cat <<'EOF' > "$WS_P96/app/pion.toml"
+wf > "$WS_P96/app/pion.toml" <<'EOF'
 [package]
 name = "app_p96"
 version = "0.1.0"
@@ -434,7 +433,7 @@ version = "0.1.0"
 x = { package = "safe_helper", path = "../safe_helper" }
 bridge = { path = "../bridge" }
 EOF
-cat <<'EOF' > "$WS_P96/app/src/main.pion"
+wf > "$WS_P96/app/src/main.pion" <<'EOF'
 import "x"
 import "bridge"
 
@@ -486,14 +485,14 @@ echo "Contract A.6 & A.7 (P96 Case 6 cold/hot + 2-worker-MISS-to-parent): OK"
 # --- Contract A.9: Simultaneous dual compile errors (minimum topo-index arbitration) ---
 WS_ERR="$TMP_DIR/ws_dual_err"
 mkdir -p "$WS_ERR/aa_first/src" "$WS_ERR/zz_second/src" "$WS_ERR/app/src"
-cat <<'EOF' > "$WS_ERR/aa_first/pion.toml"
+wf > "$WS_ERR/aa_first/pion.toml" <<'EOF'
 [package]
 name = "aa_first"
 version = "0.1.0"
 EOF
 # Make aa_first slightly larger so zz_second finishes faster in parallel,
 # proving parent waits for aa_first and returns aa_first's diagnostic!
-python3 - "$WS_ERR/aa_first/src/lib.pion" <<'PY'
+python3 -S - "$WS_ERR/aa_first/src/lib.pion" <<'PY'
 import sys
 lines = []
 for i in range(400):
@@ -502,17 +501,17 @@ lines.append('pub fn first_bad() -> Int { "not_an_int_first" }')
 with open(sys.argv[1], "w") as f:
     f.write("\n".join(lines) + "\n")
 PY
-cat <<'EOF' > "$WS_ERR/zz_second/pion.toml"
+wf > "$WS_ERR/zz_second/pion.toml" <<'EOF'
 [package]
 name = "zz_second"
 version = "0.1.0"
 EOF
-cat <<'EOF' > "$WS_ERR/zz_second/src/lib.pion"
+wf > "$WS_ERR/zz_second/src/lib.pion" <<'EOF'
 pub fn second_bad() -> Int {
   "not_an_int_second"
 }
 EOF
-cat <<'EOF' > "$WS_ERR/app/pion.toml"
+wf > "$WS_ERR/app/pion.toml" <<'EOF'
 [package]
 name = "app_err"
 version = "0.1.0"
@@ -521,7 +520,7 @@ version = "0.1.0"
 aa_first = { path = "../aa_first" }
 zz_second = { path = "../zz_second" }
 EOF
-cat <<'EOF' > "$WS_ERR/app/src/main.pion"
+wf > "$WS_ERR/app/src/main.pion" <<'EOF'
 import "aa_first"
 import "zz_second"
 
@@ -581,11 +580,10 @@ echo "Contract A.11 (UTF-8 non-ASCII cache dir parity): OK"
 
 # --- Contract A.12: SIGCHLD=SIG_IGN regression (graceful serial fallback, byte-identical Wasm32) ---
 if command -v node >/dev/null 2>&1; then
-  CAS_SIG1="$TMP_DIR/cas_sigchld_1"
   CAS_SIG4="$TMP_DIR/cas_sigchld_4"
-  mkdir -p "$CAS_SIG1" "$CAS_SIG4"
-  PION_CACHE_DIR="$CAS_SIG1" "$PIONC" build --jobs 1 --target wasm32 -o "$TMP_DIR/sig1.wasm" "$WS_D/app"
-  python3 - "$PIONC" "$CAS_SIG4" "$TMP_DIR/sig4.wasm" "$WS_D/app" <<'PY'
+  mkdir -p "$CAS_SIG4"
+  # Reuse wm1_cold.wasm from A.10 (same mutated WS_D/app, --jobs 1 --target wasm32).
+  python3 -S - "$PIONC" "$CAS_SIG4" "$TMP_DIR/sig4.wasm" "$WS_D/app" <<'PY'
 import os, signal, subprocess, sys
 pionc, cas_dir, out_wasm, app_dir = sys.argv[1:5]
 signal.signal(signal.SIGCHLD, signal.SIG_IGN)
@@ -594,7 +592,7 @@ env["PION_CACHE_DIR"] = cas_dir
 p = subprocess.run([pionc, "build", "--jobs", "4", "--target", "wasm32", "-o", out_wasm, app_dir], env=env, capture_output=True, text=True)
 assert p.returncode == 0, f"FAIL [A.12 SIGCHLD=SIG_IGN]: rc={p.returncode}\nSTDOUT:{p.stdout}\nSTDERR:{p.stderr}"
 PY
-  cmp "$TMP_DIR/sig1.wasm" "$TMP_DIR/sig4.wasm"
+  cmp "$TMP_DIR/wm1_cold.wasm" "$TMP_DIR/sig4.wasm"
   test "$(node "$WASM_RT" "$TMP_DIR/sig4.wasm")" = "diamond=119"
   echo "Contract A.12 (SIGCHLD=SIG_IGN graceful fallback parity): OK"
 fi
@@ -640,7 +638,7 @@ printf 'active\n' > "$ACTIVE_STAGE/keep.txt"
 : > "$UNLOCKED_SAME_PID_STAGE/.lock"
 printf 'stale\n' > "$UNLOCKED_SAME_PID_STAGE/stale.txt"
 
-python3 - "$ACTIVE_STAGE/.lock" "$BDIR/lock_ready.fifo" "$BDIR/lock_stop.fifo" <<'PY' &
+python3 -S - "$ACTIVE_STAGE/.lock" "$BDIR/lock_ready.fifo" "$BDIR/lock_stop.fifo" <<'PY' &
 import fcntl, os, sys
 lock_path, ready_fifo, stop_fifo = sys.argv[1], sys.argv[2], sys.argv[3]
 fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o644)
@@ -652,7 +650,7 @@ with open(stop_fifo, "r") as f:
 os.close(fd)
 PY
 LOCK_HOLDER_PID=$!
-python3 - "$BDIR/lock_ready.fifo" "$LOCK_HOLDER_PID" <<'PY'
+python3 -S - "$BDIR/lock_ready.fifo" "$LOCK_HOLDER_PID" <<'PY'
 import errno, os, select, sys, time
 fifo, pid_s = sys.argv[1], sys.argv[2]
 pid = int(pid_s)
@@ -690,7 +688,7 @@ PARENT_PID=$!
 
 # Wait on ready.fifo with O_NONBLOCK + select timeout & parent-liveness check (zero sleep, never hangs),
 # then SIGKILL parent and verify worker exits promptly via pidfd/kqueue.
-python3 - "$BDIR/ready.fifo" "$PARENT_PID" "$CAS_KILL" <<'PY'
+python3 -S - "$BDIR/ready.fifo" "$PARENT_PID" "$CAS_KILL" <<'PY'
 import errno, os, select, signal, sys, time
 ready_fifo, ppid_s, cas_dir = sys.argv[1], sys.argv[2], sys.argv[3]
 ppid = int(ppid_s)
@@ -750,7 +748,7 @@ PY
 wait "$PARENT_PID" 2>/dev/null || true
 
 # Verify ZERO CAS files were published by the killed workers!
-python3 - "$CAS_KILL" <<'PY'
+python3 -S - "$CAS_KILL" <<'PY'
 import os, sys
 cas = sys.argv[1]
 for sub in ("sig", "ssa", "obj"):
@@ -764,7 +762,7 @@ PY
 # while preserving the flock-held ACTIVE_STAGE!
 PION_CACHE_DIR="$CAS_KILL" "$PIONC" build --jobs 1 -o "$TMP_DIR/post_kill_out" "$WS_E/app"
 test "$("$TMP_DIR/post_kill_out")" = "empty=42"
-python3 - "$CAS_KILL/ws_stage" "$PARENT_PID" "$$" <<'PY'
+python3 -S - "$CAS_KILL/ws_stage" "$PARENT_PID" "$$" <<'PY'
 import os, sys
 ws_stage, dead_pid, live_pid = sys.argv[1], sys.argv[2], sys.argv[3]
 ents = os.listdir(ws_stage)
@@ -781,15 +779,13 @@ LOCK_HOLDER_PID=""
 echo "Contract B.2 (parent SIGKILL barrier, zero partial CAS, .lock-based stale stage GC + active kept): OK"
 
 # --- Contract B.3: .gc.lock fail-closed (both stage creation and GC fail closed when .gc.lock is a directory) ---
-CAS_FC1="$TMP_DIR/cas_gc_fc1"
+# Reuse CAS_U1 (read-only) from A.11 (same mutated WS_D/app, cold --jobs 1).
 CAS_FC4="$TMP_DIR/cas_gc_fc4"
-mkdir -p "$CAS_FC1" "$CAS_FC4/ws_stage/.gc.lock" "$CAS_FC4/ws_stage/.pion_ws.999999.0"
+mkdir -p "$CAS_FC4/ws_stage/.gc.lock" "$CAS_FC4/ws_stage/.pion_ws.999999.0"
 : > "$CAS_FC4/ws_stage/.pion_ws.999999.0/.lock"
 printf 'preserve_me\n' > "$CAS_FC4/ws_stage/.pion_ws.999999.0/keep.txt"
-PION_CACHE_DIR="$CAS_FC1" "$PIONC" build --jobs 1 -o "$TMP_DIR/fc_j1" "$WS_D/app"
 PION_CACHE_DIR="$CAS_FC4" "$PIONC" build --jobs 4 -o "$TMP_DIR/fc_j4" "$WS_D/app"
-assert_cas_parity "B.3-gc-lock-fail-closed" "$CAS_FC1" "$CAS_FC4"
-test "$("$TMP_DIR/fc_j1")" = "diamond=119"
+assert_cas_parity "B.3-gc-lock-fail-closed" "$CAS_U1" "$CAS_FC4"
 test "$("$TMP_DIR/fc_j4")" = "diamond=119"
 test -f "$CAS_FC4/ws_stage/.pion_ws.999999.0/keep.txt"
 echo "Contract B.3 (.gc.lock fail-closed on stage create & GC, serial fallback parity): OK"
@@ -808,12 +804,12 @@ echo "Default threshold small-pkg in-process fast-path: OK"
 # --- Contract A.13: Cross-package cold vs hot `.pionstub` runtime parity (generic fns, escapes, ECall(EField), SForIn, SLetTuple, generic method & generic impl) ---
 WS_STUB="$TMP_DIR/ws_stub_fidelity"
 mkdir -p "$WS_STUB/up/src" "$WS_STUB/app/src"
-cat <<'EOF' > "$WS_STUB/up/pion.toml"
+wf > "$WS_STUB/up/pion.toml" <<'EOF'
 [package]
 name = "up"
 version = "0.1.0"
 EOF
-cat <<'EOF' > "$WS_STUB/up/src/lib.pion"
+wf > "$WS_STUB/up/src/lib.pion" <<'EOF'
 pub struct Holder {
   f : (Int) -> Int
 }
@@ -896,7 +892,7 @@ pub fn WBox::add_tag[T](self : WBox, y : Int, t : T) -> Int {
   self.tag + y
 }
 EOF
-cat <<'EOF' > "$WS_STUB/app/pion.toml"
+wf > "$WS_STUB/app/pion.toml" <<'EOF'
 [package]
 name = "app_stub"
 version = "0.1.0"
@@ -904,7 +900,7 @@ version = "0.1.0"
 [dependencies]
 up = { path = "../up" }
 EOF
-cat <<'EOF' > "$WS_STUB/app/src/main.pion"
+wf > "$WS_STUB/app/src/main.pion" <<'EOF'
 import "up"
 
 pub fn main(w : World) -> Int {
@@ -957,7 +953,7 @@ test "$("$TMP_DIR/c1_cold")" = "$("$TMP_DIR/c1_hot")"
 # C.2: Single-package single-file & multi-file Native builds leave 0 bytes in cas/ssa/
 CAS_C2S="$TMP_DIR/cas_c2_single"
 mkdir -p "$CAS_C2S"
-cat <<'EOF' > "$TMP_DIR/c2_single.pion"
+wf > "$TMP_DIR/c2_single.pion" <<'EOF'
 pub fn main(w : World) -> Int {
   io_println(w, "c2_single_ok")
   0
@@ -971,10 +967,10 @@ test "$("$TMP_DIR/c2_single_bin2")" = "c2_single_ok"
 
 CAS_C2M="$TMP_DIR/cas_c2_multi"
 mkdir -p "$CAS_C2M" "$TMP_DIR/c2_multi"
-cat <<'EOF' > "$TMP_DIR/c2_multi/a.pion"
+wf > "$TMP_DIR/c2_multi/a.pion" <<'EOF'
 pub fn helper_a(x : Int) -> Int { x + 40 }
 EOF
-cat <<'EOF' > "$TMP_DIR/c2_multi/b.pion"
+wf > "$TMP_DIR/c2_multi/b.pion" <<'EOF'
 pub fn main(w : World) -> Int {
   io_println(w, "c2_multi=" + helper_a(2).to_string())
   0
@@ -1020,12 +1016,12 @@ test "$("$TMP_DIR/c5_p1")" = "$("$TMP_DIR/c5_p2")"
 # and unskipped leaf package error detection)
 WS_TP="$TMP_DIR/ws_test_par"
 mkdir -p "$WS_TP/tbase/src" "$WS_TP/tleft/src" "$WS_TP/tright/src" "$WS_TP/tapp/src"
-cat <<'EOF' > "$WS_TP/tbase/pion.toml"
+wf > "$WS_TP/tbase/pion.toml" <<'EOF'
 [package]
 name = "tbase"
 version = "0.1.0"
 EOF
-cat <<'EOF' > "$WS_TP/tbase/src/lib.pion"
+wf > "$WS_TP/tbase/src/lib.pion" <<'EOF'
 // test "commented_out" { panic() }
 fn priv_noise(a : Array[Int]) -> Int { a.length() }
 pub fn base_val() -> Int {
@@ -1043,37 +1039,37 @@ pub fn tpad2() -> Int { 2 }
 pub fn tpad3() -> Int { 3 }
 pub fn tpad4() -> Int { 4 }
 EOF
-cat <<'EOF' > "$WS_TP/tleft/pion.toml"
+wf > "$WS_TP/tleft/pion.toml" <<'EOF'
 [package]
 name = "tleft"
 version = "0.1.0"
 [dependencies]
 tbase = { path = "../tbase" }
 EOF
-cat <<'EOF' > "$WS_TP/tleft/src/lib.pion"
+wf > "$WS_TP/tleft/src/lib.pion" <<'EOF'
 import "tbase"
 pub fn left_val() -> Int { tbase::base_val() + 1 }
 test "left_inline_ok" {
   if left_val() != 22 { panic() }
 }
 EOF
-cat <<'EOF' > "$WS_TP/tright/pion.toml"
+wf > "$WS_TP/tright/pion.toml" <<'EOF'
 [package]
 name = "tright"
 version = "0.1.0"
 [dependencies]
 tbase = { path = "../tbase" }
 EOF
-cat <<'EOF' > "$WS_TP/tright/src/lib.pion"
+wf > "$WS_TP/tright/src/lib.pion" <<'EOF'
 import "tbase"
 pub fn right_val() -> Int { tbase::base_val() + 2 }
 EOF
-cat <<'EOF' > "$WS_TP/tright/src/right_test.pion"
+wf > "$WS_TP/tright/src/right_test.pion" <<'EOF'
 test "right_file_ok" {
   if right_val() != 23 { panic() }
 }
 EOF
-cat <<'EOF' > "$WS_TP/tapp/pion.toml"
+wf > "$WS_TP/tapp/pion.toml" <<'EOF'
 [package]
 name = "tapp_par"
 version = "0.1.0"
@@ -1081,7 +1077,7 @@ version = "0.1.0"
 tleft = { path = "../tleft" }
 tright = { path = "../tright" }
 EOF
-cat <<'EOF' > "$WS_TP/tapp/src/lib.pion"
+wf > "$WS_TP/tapp/src/lib.pion" <<'EOF'
 import "tleft"
 import "tright"
 pub fn total() -> Int { tleft::left_val() + tright::right_val() }
@@ -1111,12 +1107,12 @@ assert_cas_parity "C.10-pionc-test-dag-parity" "$CAS_C10_1" "$CAS_C10_4"
 # Leaf 0-test package with a type error must NOT be skipped by 0-test optimization
 WS_TERR="$TMP_DIR/ws_test_leaf_err"
 mkdir -p "$WS_TERR/leaf/src"
-cat <<'EOF' > "$WS_TERR/leaf/pion.toml"
+wf > "$WS_TERR/leaf/pion.toml" <<'EOF'
 [package]
 name = "leaf_err"
 version = "0.1.0"
 EOF
-cat <<'EOF' > "$WS_TERR/leaf/src/lib.pion"
+wf > "$WS_TERR/leaf/src/lib.pion" <<'EOF'
 pub fn bad() -> Int { "not_int" }
 EOF
 CAS_C10_ERR="$TMP_DIR/cas_c10_err"
@@ -1129,12 +1125,12 @@ fi
 # C.10b: Minimal private stub diagnostic parity across check, cold/hot build, and test --jobs 1/4
 WS_PRIV="$TMP_DIR/ws_priv_diag"
 mkdir -p "$WS_PRIV/pdep/src" "$WS_PRIV/pwarm/src" "$WS_PRIV/papp/src"
-cat <<'EOF' > "$WS_PRIV/pdep/pion.toml"
+wf > "$WS_PRIV/pdep/pion.toml" <<'EOF'
 [package]
 name = "pdep"
 version = "0.1.0"
 EOF
-cat <<'EOF' > "$WS_PRIV/pdep/src/lib.pion"
+wf > "$WS_PRIV/pdep/src/lib.pion" <<'EOF'
 pub struct Box { v : Int }
 fn helper(xs : Array[Int], k : Int) -> Int { xs.length() + k }
 fn Box::secret(self : Box, k : Int) -> Int { self.v + k }
@@ -1144,25 +1140,25 @@ pub fn p2() -> Int { 2 }
 pub fn p3() -> Int { 3 }
 pub fn p4() -> Int { 4 }
 EOF
-cat <<'EOF' > "$WS_PRIV/pwarm/pion.toml"
+wf > "$WS_PRIV/pwarm/pion.toml" <<'EOF'
 [package]
 name = "pwarm"
 version = "0.1.0"
 [dependencies]
 pdep = { path = "../pdep" }
 EOF
-cat <<'EOF' > "$WS_PRIV/pwarm/src/main.pion"
+wf > "$WS_PRIV/pwarm/src/main.pion" <<'EOF'
 import "pdep"
 pub fn main() -> Int { pdep::p1() }
 EOF
-cat <<'EOF' > "$WS_PRIV/papp/pion.toml"
+wf > "$WS_PRIV/papp/pion.toml" <<'EOF'
 [package]
 name = "papp"
 version = "0.1.0"
 [dependencies]
 pdep = { path = "../pdep" }
 EOF
-cat <<'EOF' > "$WS_PRIV/papp/src/main.pion"
+wf > "$WS_PRIV/papp/src/main.pion" <<'EOF'
 import "pdep"
 pub fn main() -> Int {
   let b = pdep::Box::{ v: 1 }
@@ -1185,7 +1181,7 @@ D_BLD_COLD="$(PION_CACHE_DIR="$TMP_DIR/cas_priv_bcold" "$PIONC" build --release 
 D_BLD_HOT="$(PION_CACHE_DIR="$CAS_PRIV_HOT" PION_WS_PAR_MIN_PKG_BYTES=0 "$PIONC" build --release --jobs 4 -o "$TMP_DIR/papp_bh" "$WS_PRIV/papp" 2>&1 || true)"
 D_TST_1="$(PION_CACHE_DIR="$CAS_PRIV_T1" "$PIONC" test --release --jobs 1 --json "$WS_PRIV/papp" 2>&1 || true)"
 D_TST_4="$(PION_CACHE_DIR="$CAS_PRIV_T4" PION_WS_PAR_MIN_PKG_BYTES=0 "$PIONC" test --release --jobs 4 --json "$WS_PRIV/papp" 2>&1 || true)"
-python3 - "$D_CHK" "$D_BLD_COLD" "$D_BLD_HOT" "$D_TST_1" "$D_TST_4" <<'PY'
+python3 -S - "$D_CHK" "$D_BLD_COLD" "$D_BLD_HOT" "$D_TST_1" "$D_TST_4" <<'PY'
 import json, sys
 names = ["check", "build_cold", "build_hot", "test_j1", "test_j4"]
 sigs = []
@@ -1209,7 +1205,7 @@ PY
 # (exit 86) when a cached ancestor .pionstub fails to typecheck, rather than silently loading
 # an empty package and emitting bogus E_UNKNOWN_SYMBOL diagnostics (both `build` and `test`).
 mkdir -p "$WS_TP/tbin/src"
-cat <<'EOF' > "$WS_TP/tbin/pion.toml"
+wf > "$WS_TP/tbin/pion.toml" <<'EOF'
 [package]
 name = "tbin_par"
 version = "0.1.0"
@@ -1217,7 +1213,7 @@ version = "0.1.0"
 tleft = { path = "../tleft" }
 tright = { path = "../tright" }
 EOF
-cat <<'EOF' > "$WS_TP/tbin/src/main.pion"
+wf > "$WS_TP/tbin/src/main.pion" <<'EOF'
 import "tleft"
 import "tright"
 pub fn main() -> Int {
@@ -1307,7 +1303,7 @@ test "$(find "$CAS_QOV_ERR/obj" -maxdepth 1 -type f 2>/dev/null | wc -l | tr -d 
 # `maybe_spawn_qbe_workers` reaps the last pkg worker (`pkg_in_flight == 0`),
 # fills all `max_workers` slots with QBE batches, and a fallback package hits `continue`.
 WS_QOV_LL="$TMP_DIR/ws_qov_livelock"
-python3 - "$WS_QOV_LL" <<'PY'
+python3 -S - "$WS_QOV_LL" <<'PY'
 import os, sys
 root = sys.argv[1]
 def write_pkg(name, deps, n_fns, compact=False, pad=0):
@@ -1375,7 +1371,7 @@ mkdir -p "$CAS_QOV_LL1"
 env -u LIBRARY_PATH PION_CACHE_DIR="$CAS_QOV_LL1" PION_WS_PAR_MIN_PKG_BYTES=52000 "$PIONC" build --release --jobs 1 -o "$TMP_DIR/qov_ll_j1" "$WS_QOV_LL/app"
 QOV_LL_REF="$("$TMP_DIR/qov_ll_j1")"
 
-python3 - "$PIONC" "$WS_QOV_LL/app" "$TMP_DIR" "$QOV_LL_REF" <<'PY'
+python3 -S - "$PIONC" "$WS_QOV_LL/app" "$TMP_DIR" "$QOV_LL_REF" <<'PY'
 import json, os, platform, subprocess, sys
 pionc, app_dir, tmp_dir, ref_out = sys.argv[1:5]
 cpus = os.cpu_count() or 1
@@ -1466,7 +1462,7 @@ EOF
     "$PIONC" build --release --emit-asm "$TMP_DIR/mac_asm.s" --emit-obj "$TMP_DIR/mac_asm.o" "$MAC_SF"
   env -u PION_NO_DIRECT_OBJ MACOSX_DEPLOYMENT_TARGET=13.0 PION_CACHE_DIR="$CAS_MAC_OBJ_ASM" \
     "$PIONC" build --release --emit-obj "$TMP_DIR/mac_cross.o" "$MAC_SF"
-  python3 - "$CAS_MAC_OBJ_DIR" "$CAS_MAC_OBJ_ASM" "$TMP_DIR/mac_dir.o" "$TMP_DIR/mac_cross.o" <<'PY'
+  python3 -S - "$CAS_MAC_OBJ_DIR" "$CAS_MAC_OBJ_ASM" "$TMP_DIR/mac_dir.o" "$TMP_DIR/mac_cross.o" <<'PY'
 import glob, hashlib, os, sys
 c_dir, c_asm, o_dir, o_cross = sys.argv[1:5]
 k_dir = sorted(os.path.basename(p) for p in glob.glob(os.path.join(c_dir, "obj", "*.o")))
@@ -1517,7 +1513,7 @@ PY
       exit 1
     fi
   done
-  python3 - "$CAS_MAC_PATCH_CC" <<'PY'
+  python3 -S - "$CAS_MAC_PATCH_CC" <<'PY'
 import glob, os, sys
 bins = sorted(os.path.basename(p) for p in glob.glob(os.path.join(sys.argv[1], "bin", "*")))
 if len(bins) != 2:
@@ -1547,7 +1543,7 @@ exec /usr/bin/clang "$@"
 EOF
   chmod +x "$CC_NO_ENV"
   RT_MAC14="$TMP_DIR/libpionrt_mac14.a"
-  CC="$CC_NO_ENV" MACOSX_DEPLOYMENT_TARGET=14.0 sh "$ROOT_DIR/scripts/build-runtime.sh" --rt-lib "$RT_MAC14" >/dev/null
+  CC="$CC_NO_ENV" MACOSX_DEPLOYMENT_TARGET=14.0 sh "$ROOT_DIR/scripts/build-runtime.sh" --no-size-gate --rt-lib "$RT_MAC14" >/dev/null
   if ! otool -l "$RT_MAC14" | grep -Eq "minos 14\.0($|[[:space:]])"; then
     echo "FAIL [D.4-macos-rt-deploy-target]: expected minos 14.0 in $RT_MAC14" >&2
     otool -l "$RT_MAC14" | grep -A 4 LC_BUILD_VERSION >&2 || true
@@ -1559,8 +1555,8 @@ EOF
   # catches any unnormalized env leak into compiler flag probes as well.
   RT_MAC1351_A="$TMP_DIR/libpionrt_mac1351_a.a"
   RT_MAC1351_B="$TMP_DIR/libpionrt_mac1351_b.a"
-  CC=/usr/bin/clang MACOSX_DEPLOYMENT_TARGET="13.5.1" sh "$ROOT_DIR/scripts/build-runtime.sh" --rt-lib "$RT_MAC1351_A" >/dev/null
-  CC=/usr/bin/clang MACOSX_DEPLOYMENT_TARGET="$(printf '\n 13.5.1 \n14.0')" sh "$ROOT_DIR/scripts/build-runtime.sh" --rt-lib "$RT_MAC1351_B" >/dev/null
+  CC=/usr/bin/clang MACOSX_DEPLOYMENT_TARGET="13.5.1" sh "$ROOT_DIR/scripts/build-runtime.sh" --no-size-gate --rt-lib "$RT_MAC1351_A" >/dev/null
+  CC=/usr/bin/clang MACOSX_DEPLOYMENT_TARGET="$(printf '\n 13.5.1 \n14.0')" sh "$ROOT_DIR/scripts/build-runtime.sh" --no-size-gate --rt-lib "$RT_MAC1351_B" >/dev/null
   if ! cmp -s "$RT_MAC1351_A" "$RT_MAC1351_B"; then
     echo "FAIL [D.4-macos-rt-ws-parity]: padded/multiline MACOSX_DEPLOYMENT_TARGET diverged from clean 13.5.1" >&2
     ls -l "$RT_MAC1351_A" "$RT_MAC1351_B" >&2
@@ -2168,7 +2164,7 @@ chmod +x "$D7_QBE_WRAP"
 # Bound the build with a kernel-wait deadline (zero sleep) so a lockstep-batch regression fails fast.
 D7_RC=0
 PION_NO_DIRECT_OBJ=1 PION_QBE="$D7_QBE_WRAP" PION_CACHE_DIR="$D7_CAS" \
-  python3 -c '
+  python3 -S -c '
 import os, signal, subprocess, sys
 p = subprocess.Popen(sys.argv[1:], start_new_session=True)
 try:
@@ -2334,37 +2330,37 @@ c_sources_and_ssa_cases() {
 # C.6: Parallel workspace c_sources compilation (--jobs 1 vs --jobs 4 across 3 packages)
 WS_CS="$TMP_DIR/ws_cstub_par"
 mkdir -p "$WS_CS/c1/src" "$WS_CS/c2/src" "$WS_CS/app/src"
-cat <<'EOF' > "$WS_CS/c1/pion.toml"
+wf > "$WS_CS/c1/pion.toml" <<'EOF'
 [package]
 name = "c1"
 version = "0.1.0"
 [link]
 c_sources = ["c1.c"]
 EOF
-cat <<'EOF' > "$WS_CS/c1/c1.c"
+wf > "$WS_CS/c1/c1.c" <<'EOF'
 #include <stdint.h>
 int64_t c1_val(int64_t x) { return x * 3 + 1; }
 EOF
-cat <<'EOF' > "$WS_CS/c1/src/lib.pion"
+wf > "$WS_CS/c1/src/lib.pion" <<'EOF'
 extern "C" fn c1_val(x : Int) -> Int
 pub fn get1(x : Int) -> Int { c1_val(x) }
 EOF
-cat <<'EOF' > "$WS_CS/c2/pion.toml"
+wf > "$WS_CS/c2/pion.toml" <<'EOF'
 [package]
 name = "c2"
 version = "0.1.0"
 [link]
 c_sources = ["c2.c"]
 EOF
-cat <<'EOF' > "$WS_CS/c2/c2.c"
+wf > "$WS_CS/c2/c2.c" <<'EOF'
 #include <stdint.h>
 int64_t c2_val(int64_t x) { return x * 5 + 2; }
 EOF
-cat <<'EOF' > "$WS_CS/c2/src/lib.pion"
+wf > "$WS_CS/c2/src/lib.pion" <<'EOF'
 extern "C" fn c2_val(x : Int) -> Int
 pub fn get2(x : Int) -> Int { c2_val(x) }
 EOF
-cat <<'EOF' > "$WS_CS/app/pion.toml"
+wf > "$WS_CS/app/pion.toml" <<'EOF'
 [package]
 name = "app_cs"
 version = "0.1.0"
@@ -2372,7 +2368,7 @@ version = "0.1.0"
 c1 = { path = "../c1" }
 c2 = { path = "../c2" }
 EOF
-cat <<'EOF' > "$WS_CS/app/src/main.pion"
+wf > "$WS_CS/app/src/main.pion" <<'EOF'
 import "c1"
 import "c2"
 pub fn main(w : World) -> Int {
@@ -2393,22 +2389,22 @@ test "$("$TMP_DIR/c6_j4")" = "cs=45"
 # C.7: Downstream package type error leaves cas/ssa/ empty (and no leaked temp SSA)
 WS_ERR="$TMP_DIR/ws_err_ssa"
 mkdir -p "$WS_ERR/ok_dep/src" "$WS_ERR/bad_app/src"
-cat <<'EOF' > "$WS_ERR/ok_dep/pion.toml"
+wf > "$WS_ERR/ok_dep/pion.toml" <<'EOF'
 [package]
 name = "ok_dep"
 version = "0.1.0"
 EOF
-cat <<'EOF' > "$WS_ERR/ok_dep/src/lib.pion"
+wf > "$WS_ERR/ok_dep/src/lib.pion" <<'EOF'
 pub fn ok_val(x : Int) -> Int { x + 1 }
 EOF
-cat <<'EOF' > "$WS_ERR/bad_app/pion.toml"
+wf > "$WS_ERR/bad_app/pion.toml" <<'EOF'
 [package]
 name = "bad_app"
 version = "0.1.0"
 [dependencies]
 ok_dep = { path = "../ok_dep" }
 EOF
-cat <<'EOF' > "$WS_ERR/bad_app/src/main.pion"
+wf > "$WS_ERR/bad_app/src/main.pion" <<'EOF'
 import "ok_dep"
 pub fn main(w : World) -> Int {
   let _ : String = ok_dep::ok_val(1)
@@ -2426,22 +2422,22 @@ assert_ssa_empty "C.7-type-err" "$CAS_C7"
 # C.8: `pionc test` leaves cas/ssa/ empty
 WS_T="$TMP_DIR/ws_test_ssa"
 mkdir -p "$WS_T/tdep/src" "$WS_T/tapp/src"
-cat <<'EOF' > "$WS_T/tdep/pion.toml"
+wf > "$WS_T/tdep/pion.toml" <<'EOF'
 [package]
 name = "tdep"
 version = "0.1.0"
 EOF
-cat <<'EOF' > "$WS_T/tdep/src/lib.pion"
+wf > "$WS_T/tdep/src/lib.pion" <<'EOF'
 pub fn dbl(x : Int) -> Int { x * 2 }
 EOF
-cat <<'EOF' > "$WS_T/tapp/pion.toml"
+wf > "$WS_T/tapp/pion.toml" <<'EOF'
 [package]
 name = "tapp"
 version = "0.1.0"
 [dependencies]
 tdep = { path = "../tdep" }
 EOF
-cat <<'EOF' > "$WS_T/tapp/src/lib.pion"
+wf > "$WS_T/tapp/src/lib.pion" <<'EOF'
 import "tdep"
 pub fn quad(x : Int) -> Int { tdep::dbl(tdep::dbl(x)) }
 test "quad_ok" {
@@ -2461,7 +2457,7 @@ assert_ssa_empty "C.8-pionc-test" "$CAS_C8"
 # plus orphan ssa_tmp/.pion_ws.* crash-reaping check
 WS_BIG="$TMP_DIR/ws_big_anc"
 mkdir -p "$WS_BIG/anc/src" "$WS_BIG/s1/src" "$WS_BIG/s2/src" "$WS_BIG/app/src"
-python3 - "$WS_BIG" <<'PYBIG'
+python3 -S - "$WS_BIG" <<'PYBIG'
 import os, sys
 root = sys.argv[1]
 open(os.path.join(root, "anc/pion.toml"), "w").write('[package]\nname = "anc"\nversion = "0.1.0"\n')
@@ -2507,7 +2503,7 @@ echo "Contract C.6-C.9 (parallel c_sources, downstream type error, pionc test an
 WS_FP="$TMP_DIR/ws_fork_pool"
 fork_pool_cases() {
 mkdir -p "$WS_FP"
-python3 - "$WS_FP" <<'PY'
+python3 -S - "$WS_FP" <<'PY'
 import os, sys
 root = sys.argv[1]
 
@@ -2584,7 +2580,7 @@ if ! cmp -s "$TMP_DIR/fp_j1/app" "$TMP_DIR/fp_j4/app"; then
 fi
 assert_cas_parity "E.1-fork-pool-small-pkgs" "$CAS_FP_J1" "$CAS_FP_J4"
 
-python3 - "$METRICS_FP_J4" "$CAS_FP_J4" <<'PY'
+python3 -S - "$METRICS_FP_J4" "$CAS_FP_J4" <<'PY'
 import json, os, platform, sys
 metrics_path, cas_dir = sys.argv[1:3]
 cpus = os.cpu_count() or 1
@@ -2661,7 +2657,7 @@ if ! cmp -s "$TMP_DIR/fp_j1.wasm" "$TMP_DIR/fp_j4.wasm"; then
   echo "FAIL [E.3]: Wasm32 --jobs 1 vs --jobs 4 .wasm not byte-identical under fork pool" >&2
   exit 1
 fi
-python3 - "$METRICS_FP_W4" <<'PY'
+python3 -S - "$METRICS_FP_W4" <<'PY'
 import json, os, platform, sys
 cpus = os.cpu_count() or 1
 is_posix = platform.system() in ("Linux", "Darwin")
@@ -2681,7 +2677,7 @@ PY
 # E.4: 3-package isolation + E_PRIVATE_SYMBOL --json determinism (--jobs 1 == --jobs 4)
 WS_PRIV="$TMP_DIR/ws_fp_priv_sym"
 mkdir -p "$WS_PRIV"
-python3 - "$WS_PRIV" <<'PY'
+python3 -S - "$WS_PRIV" <<'PY'
 import os, sys
 root = sys.argv[1]
 def wp(name, deps, src):
@@ -2740,7 +2736,7 @@ if ! cmp -s "$TMP_DIR/fp_priv_j1.out" "$TMP_DIR/fp_priv_j4.out" || ! cmp -s "$TM
 fi
 
 # E.5: Fault injection — SIGKILL 1 fork worker (no deadlock) & SIGKILL all fork workers (no SIGPIPE)
-python3 - "$PIONC" "$TMP_DIR" <<'PY'
+python3 -S - "$PIONC" "$TMP_DIR" <<'PY'
 import json, os, platform, select, signal, subprocess, sys, time
 from contextlib import ExitStack
 

@@ -32,6 +32,7 @@
 # Usage: sh tests/e2e/p97_stage_dir_race/run_e2e.sh <pionc>
 set -eu
 unset LIBRARY_PATH
+. "$(dirname -- "$0")/../lib.sh"
 
 PIONC=$(CDPATH= cd -- "$(dirname -- "$1")" && pwd)/$(basename -- "$1")
 REAL_CC="${CC:-cc}"
@@ -48,13 +49,20 @@ expect() {
 # Every `.pion_ld.*` under $1 except the planted leftovers (owner file "planted").
 stray_stages() {
   find "$1" -name '.pion_ld.*' 2>/dev/null | while IFS= read -r p; do
-    if [ -f "$p/owner" ] && [ "$(cat "$p/owner")" = "planted" ]; then continue; fi
-    if [ -f "$p" ] && [ "$(cat "$p")" = "planted-file" ]; then continue; fi
+    _ov=""
+    if [ -f "$p/owner" ]; then
+      IFS= read -r _ov < "$p/owner" || _ov=""
+      [ "$_ov" = "planted" ] && continue
+    fi
+    if [ -f "$p" ]; then
+      IFS= read -r _ov < "$p" || _ov=""
+      [ "$_ov" = "planted-file" ] && continue
+    fi
     echo "$p"
   done
 }
 
-cat > "$W/fakecc" <<'EOF'
+wf > "$W/fakecc" <<'EOF'
 #!/bin/sh
 # Link steps (an `-o`, no -c/-S/-E) append the output's directory to
 # $FAKE_LD_LOG (one short O_APPEND line per link), then run the real compiler.
@@ -67,21 +75,26 @@ out=""; link=1; prev=""; role=""
 for a in "$@"; do
   case "$a" in
     -c|-S|-E) link=0 ;;
-    *.o)
-      if [ -f "$a" ]; then
-        if LC_ALL=C grep -qa 'il_a_ok' "$a"; then role=a;
-        elif LC_ALL=C grep -qa 'il_b_ok' "$a"; then role=b; fi
-      fi
-      ;;
   esac
   if [ "$prev" = "-o" ]; then out="$a"; fi
   prev="$a"
 done
 if [ "$link" = 1 ] && [ -n "$out" ] && [ -n "${FAKE_LD_LOG:-}" ]; then
-  echo "$(dirname "$out")" >> "$FAKE_LD_LOG"
+  case "$out" in */*) _ld="${out%/*}" ;; *) _ld="." ;; esac
+  echo "$_ld" >> "$FAKE_LD_LOG"
 fi
 if [ "$link" = 1 ] && [ -n "$out" ] && [ -n "${P97_IL:-}" ]; then
-  stage=$(dirname "$out")
+  for a in "$@"; do
+    case "$a" in
+      *.o)
+        if [ -f "$a" ]; then
+          if LC_ALL=C grep -qa 'il_a_ok' "$a"; then role=a; break
+          elif LC_ALL=C grep -qa 'il_b_ok' "$a"; then role=b; break; fi
+        fi
+        ;;
+    esac
+  done
+  case "$out" in */*) stage="${out%/*}" ;; *) stage="." ;; esac
   case "$role" in
     a)
       echo a > "$stage/.sentinel_a"
@@ -111,7 +124,7 @@ export FAKE_REAL_CC="$REAL_CC"
 # --- 8-package workspace (alpha <- beta, gamma, ...) ---------------------------
 WS="$W/ws"
 mkdir -p "$WS"
-cat > "$WS/pion.toml" <<'EOF'
+wf > "$WS/pion.toml" <<'EOF'
 [workspace]
 members = ["pkgs/*"]
 EOF
@@ -120,7 +133,7 @@ i=0
 for name in p0 p1 p2 p3 p4 p5 p6 p7; do
   mkdir -p "$WS/pkgs/$name/src"
   if [ "$name" = "p0" ]; then
-    cat > "$WS/pkgs/p0/pion.toml" <<'EOF'
+    wf > "$WS/pkgs/p0/pion.toml" <<'EOF'
 [package]
 name = "p0"
 version = "0.1.0"
@@ -128,11 +141,11 @@ version = "0.1.0"
 [link]
 flags = ["-pthread"]
 EOF
-    cat > "$WS/pkgs/p0/src/lib.pion" <<'EOF'
+    wf > "$WS/pkgs/p0/src/lib.pion" <<'EOF'
 pub fn base() -> Int { 7 }
 EOF
   else
-    cat > "$WS/pkgs/$name/pion.toml" <<EOF
+    wf > "$WS/pkgs/$name/pion.toml" <<EOF
 [package]
 name = "$name"
 version = "0.1.0"
@@ -143,19 +156,19 @@ p0 = { path = "../p0" }
 [link]
 flags = ["-pthread"]
 EOF
-    cat > "$WS/pkgs/$name/src/lib.pion" <<EOF
+    wf > "$WS/pkgs/$name/src/lib.pion" <<EOF
 import "p0"
 pub fn pval() -> Int { p0::base() * $i }
 EOF
   fi
   if [ "$name" = "p0" ]; then
-    cat > "$WS/pkgs/p0/src/p0_test.pion" <<'EOF'
+    wf > "$WS/pkgs/p0/src/p0_test.pion" <<'EOF'
 test "p0_base" {
   debug_assert(base() == 7, "p0_base")
 }
 EOF
   else
-    cat > "$WS/pkgs/$name/src/${name}_test.pion" <<EOF
+    wf > "$WS/pkgs/$name/src/${name}_test.pion" <<EOF
 test "${name}_val" {
   debug_assert(pval() == 7 * $i, "${name}_val")
 }
@@ -187,18 +200,27 @@ check_leftovers() {
   d=$1; pid=$2
   k=0
   while [ $k -lt 64 ]; do
-    [ "$(cat "$d/.pion_ld.$pid.$k/owner" 2>/dev/null)" = planted ] || fail "$3: leftover $d/.pion_ld.$pid.$k was touched"
-    [ "$(ls -A "$d/.pion_ld.$pid.$k")" = owner ] || fail "$3: leftover $d/.pion_ld.$pid.$k gained entries"
+    _ld="$d/.pion_ld.$pid.$k"
+    _ow=""
+    [ -f "$_ld/owner" ] && { IFS= read -r _ow < "$_ld/owner" || _ow=""; }
+    [ "$_ow" = planted ] || fail "$3: leftover $_ld was touched"
+    for _e in "$_ld"/* "$_ld"/.*; do
+      [ -e "$_e" ] || [ -L "$_e" ] || continue
+      case "${_e##*/}" in .|..|owner) continue ;; esac
+      fail "$3: leftover $_ld gained entries"
+    done
     k=$((k + 1))
   done
-  [ -f "$d/.pion_ld.$pid.64" ] && [ "$(cat "$d/.pion_ld.$pid.64")" = planted-file ] || fail "$3: leftover file .pion_ld.$pid.64 was touched"
+  _pf=""
+  [ -f "$d/.pion_ld.$pid.64" ] && { IFS= read -r _pf < "$d/.pion_ld.$pid.64" || _pf=""; }
+  [ "$_pf" = planted-file ] || fail "$3: leftover file .pion_ld.$pid.64 was touched"
   left=$(stray_stages "$d")
   [ -z "$left" ] || fail "$3: staging directories left behind: $left"
 }
 
 # --- 1) Leftovers with pionc's own pid are skipped and kept -------------------
 mkdir -p "$W/app"
-cat > "$W/app/main.pion" <<'EOF'
+wf > "$W/app/main.pion" <<'EOF'
 pub fn main(world : World) -> Int {
   io_println(world, "p97 ok")
   0
@@ -271,7 +293,7 @@ echo "p97 file as output directory fails at once (no retries): OK"
 # --- 4) One `test --jobs 4`: A paused mid-link, B fails and is cleaned up ----
 WS2="$W/ws2"
 mkdir -p "$WS2"
-cat > "$WS2/pion.toml" <<'EOF'
+wf > "$WS2/pion.toml" <<'EOF'
 [workspace]
 members = ["pkgs/*"]
 EOF
@@ -280,7 +302,7 @@ for role in a b; do
   # `fakecc` runs on both Linux and macOS; `fakecc` tells A and B apart from
   # the test object's `il_a_ok` / `il_b_ok` payload.
   mkdir -p "$WS2/pkgs/$role/src"
-  cat > "$WS2/pkgs/$role/pion.toml" <<EOF
+  wf > "$WS2/pkgs/$role/pion.toml" <<EOF
 [package]
 name = "il_$role"
 version = "0.1.0"
@@ -288,10 +310,10 @@ version = "0.1.0"
 [link]
 flags = ["-pthread"]
 EOF
-  cat > "$WS2/pkgs/$role/src/lib.pion" <<EOF
+  wf > "$WS2/pkgs/$role/src/lib.pion" <<EOF
 pub fn ${role}_num() -> Int { 41 }
 EOF
-  cat > "$WS2/pkgs/$role/src/${role}_test.pion" <<EOF
+  wf > "$WS2/pkgs/$role/src/${role}_test.pion" <<EOF
 test "il_${role}_ok" {
   debug_assert(${role}_num() + 1 == 42, "il_${role}_ok")
 }
@@ -310,7 +332,7 @@ done
 # removed while A is paused, so the sentinel assertion must fail).
 # Exit: 0 all coordinated assertions held (pionc's rc in pionc.rc), 3 an
 # assertion or the deadline failed, 4 a process of the group outlived it.
-cat > "$W/il_coord.py" <<'PYEOF'
+wf > "$W/il_coord.py" <<'PYEOF'
 import os, select, signal, subprocess, sys, time
 
 il, mode, timeout_s = sys.argv[1], sys.argv[2], float(sys.argv[3])
@@ -456,7 +478,7 @@ mkdir -p "$IL"
 mkfifo "$IL/a_ready" "$IL/a_go" "$IL/b_ready" "$IL/b_go"
 IL_RC=0
 P97_IL="$IL" CC="$W/fakecc" PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_IL" \
-  python3 "$W/il_coord.py" "$IL" full 60 "$PIONC" test --jobs 4 --json "$WS2" 2> "$IL/coord.err" || IL_RC=$?
+  python3 -S "$W/il_coord.py" "$IL" full 60 "$PIONC" test --jobs 4 --json "$WS2" 2> "$IL/coord.err" || IL_RC=$?
 [ "$IL_RC" = 0 ] || fail "interleave: coordinator rc=$IL_RC: $(cat "$IL/coord.err")"
 A_OUT=$(cat "$IL/a.out")
 B_OUT=$(cat "$IL/b.out")
@@ -494,7 +516,7 @@ mkdir -p "$ILE"
 mkfifo "$ILE/a_ready" "$ILE/a_go" "$ILE/b_ready" "$ILE/b_go"
 E_RC=0
 P97_IL="$ILE" CC="$W/fakecc" PION_CACHE_DIR="$W/cas_il_early" \
-  python3 "$W/il_coord.py" "$ILE" early 5 "$PIONC" test --jobs 4 --json "$W/no_such_project" 2> "$ILE/coord.err" || E_RC=$?
+  python3 -S "$W/il_coord.py" "$ILE" early 5 "$PIONC" test --jobs 4 --json "$W/no_such_project" 2> "$ILE/coord.err" || E_RC=$?
 [ "$E_RC" = 3 ] || fail "coordinator early exit: expected rc 3, got $E_RC: $(cat "$ILE/coord.err")"
 expect "$(cat "$ILE/coord.err")" 'pionc exited (rc=[1-9][0-9]*) before a_ready' "coordinator early exit"
 echo "p97 coordinator: pionc exiting before A arrives fails at once (rc=$E_RC): OK"
@@ -504,7 +526,7 @@ mkdir -p "$ILS"
 mkfifo "$ILS/a_ready" "$ILS/a_go" "$ILS/b_ready" "$ILS/b_go"
 S_RC=0
 P97_IL="$ILS" CC="$W/fakecc" PION_CACHE_DIR="$W/cas_il_sentinel" \
-  python3 "$W/il_coord.py" "$ILS" bad_sentinel 5 "$PIONC" test --jobs 4 --json "$WS2" 2> "$ILS/coord.err" || S_RC=$?
+  python3 -S "$W/il_coord.py" "$ILS" bad_sentinel 5 "$PIONC" test --jobs 4 --json "$WS2" 2> "$ILS/coord.err" || S_RC=$?
 [ "$S_RC" = 3 ] || fail "coordinator sentinel failure: expected rc 3, got $S_RC: $(cat "$ILS/coord.err")"
 expect "$(cat "$ILS/coord.err")" "A's sentinel was removed" "coordinator sentinel failure"
 A_PID=$(cat "$ILS/a.pid")
