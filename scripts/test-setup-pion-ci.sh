@@ -620,6 +620,7 @@ class MockGitHub:
         self.upload_stall = set()
         self.stalled_uploads = 0  # uploads that reached a stall (the case's ready point)
         self.upload_422 = set()  # names whose upload answers 422 without storing anything
+        self.upload_hook = None  # optional callable(name) invoked before upload lock
         self.actions = None
         self.api_garbage = False
         self.commits = []
@@ -769,6 +770,9 @@ class MockGitHub:
                     mock.stalled_uploads += 1
                     mock.stall.wait(30)
                     return
+                if parts[:1] == ["upload"] and parts[-1] == "assets" and mock.upload_hook is not None:
+                    if not mock.upload_hook(urllib.parse.parse_qs(u.query)["name"][0]):
+                        return self.js(500, {"message": "upload barrier failed"})
                 with mock.lock:
                     if parts == ["api", "repos", "o", "r", "releases"]:
                         req = json.loads(data)
@@ -1890,6 +1894,72 @@ def reuse_tests(tmp, mock):
     want_files[rerun_name + ".sha256"] = sha_line(rerun_pkg, rerun_name)
     check("tc.queue.publish_mixed", r.returncode == 0 and children == [] and len(want_files) == 10
           and all(mock.blob(n) == b for n, b in want_files.items()), (r.stdout, r.stderr, children))
+
+    # Parallel publish: 4 valid platforms must reach the upload barrier concurrently (a serial
+    # loop deadlocks it), while 1 failing platform stays isolated and logs stay sorted.
+    rev_p = "9f" * 20
+    pub_p, _ = pub_repo(tmp, rev_p)
+    fail_plat = "windows-x86_64"
+    ok_plats = [p for p in TARGETS if p != fail_plat]
+    p_arts, p_files = {}, {}
+    for plat in TARGETS:
+        name = f"pion-{rev_p}-{plat}" + (".zip" if plat.startswith("windows-") else ".tar.gz")
+        pkg = commit_pkg(rev_p, plat)
+        blob = zip_of([(name, pkg), (name + ".sha256", sha_line(pkg, name))])
+        aid = mock.add_artifact("toolchain-" + plat, blob, run_id=PUBLISH_RUN_ID, head_sha=rev_p)
+        if plat == fail_plat:
+            mock.artifacts[aid]["expired"] = True
+        else:
+            p_files[name] = pkg
+            p_files[name + ".sha256"] = sha_line(pkg, name)
+        p_arts[plat] = aid
+    ok_archives = {f"pion-{rev_p}-{p}" + (".zip" if p.startswith("windows-") else ".tar.gz") for p in ok_plats}
+    barrier = threading.Barrier(len(ok_plats), timeout=10)
+    barrier_ok = []
+
+    def upload_barrier(name):
+        if name not in ok_archives:
+            return True
+        try:
+            barrier.wait()
+            barrier_ok.append(name)
+            return True
+        except threading.BrokenBarrierError:
+            return False
+
+    p_sum = os.path.join(tmp, "parallel-summary.md")
+    req_start = len(mock.requests)
+    mock.upload_hook = upload_barrier
+    try:
+        r_p, children_p = run_publish(tmp, pub_p, mock, rev_p, artifacts=p_arts,
+                                      extra_env={"GITHUB_STEP_SUMMARY": p_sum})
+    finally:
+        mock.upload_hook = None
+    p_reqs = mock.requests[req_start:]
+    rel_creates = [x for x in p_reqs if x[0] == "POST" and x[1] == "/api/repos/o/r/releases"]
+    asset_lists = [x for x in p_reqs if x[0] == "GET" and "/releases/" in x[1] and "/assets?" in x[1]]
+    out_lines = r_p.stdout.splitlines()
+    up_lines = [ln for ln in out_lines if ln.startswith(f"uploaded pion-{rev_p}-") and ".sha256" not in ln]
+    ver_lines = [ln for ln in out_lines if ln.startswith(f"verified pion-{rev_p}-")]
+    done_lines = [ln for ln in out_lines if ln.startswith("publish done in ")]
+    summ_p = open(p_sum, encoding="utf-8").read() if os.path.exists(p_sum) else ""
+    check("tc.publish.parallel_barrier_and_isolation",
+          r_p.returncode == 1 and children_p == [] and len(barrier_ok) == len(ok_plats)
+          and all(mock.blob(n) == b for n, b in p_files.items())
+          and mock.blob(f"pion-{rev_p}-{fail_plat}.zip") is None,
+          (barrier_ok, r_p.returncode, children_p, r_p.stdout[-800:], r_p.stderr[-400:]))
+    check("tc.publish.parallel_shared_release_api",
+          len(rel_creates) == 1 and len(asset_lists) == 2,
+          (rel_creates, asset_lists))
+    want_order = sorted(ok_plats)
+    check("tc.publish.parallel_deterministic_output",
+          len(up_lines) == len(want_order) and len(ver_lines) == len(want_order) and len(done_lines) == len(want_order)
+          and all(want_order[i] in up_lines[i] for i in range(len(want_order)))
+          and all(want_order[i] in ver_lines[i] for i in range(len(want_order)))
+          and all(want_order[i] in done_lines[i] for i in range(len(want_order)))
+          and all(f"| {p} | yes | yes | yes |  |" in summ_p for p in ok_plats)
+          and f"| {fail_plat} | yes | yes | no | failed:" in summ_p,
+          (up_lines, ver_lines, done_lines, summ_p))
 
 
 def alive_identity_tests(tmp):
