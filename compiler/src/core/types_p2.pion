@@ -6287,7 +6287,7 @@ fn bind_pattern(
     PIdent(name, psp) => {
       env_define_line(env, name, scrut_ty, false, psp.line)
       if env.track_unique && env.pat_bind_fresh {
-        env_set_unique(env, name, true)
+        env_set_fresh(env, name, env.pat_bind_weak)
       }
       if env.in_verify || env.record_pir_tys {
         tc.expr_tys.set(span_idx_intern_base(tc.span_idx, psp), scrut_ty)
@@ -6990,12 +6990,16 @@ fn check_stmts_ex(
         }
       _ => {
         env.in_bench_top = is_bench_top_list
+        let mut tail_weak = false
         let tail_local_u = if env.track_unique && is_last && tail_used {
           match stmts[i] {
             SExpr(EIdent(tn, _), _) =>
               if env_binding_depth(env, tn) >= env_depth(env) - 1 {
                 match env_lookup(env, tn) {
-                  Some(tb) => tb.is_unique
+                  Some(tb) => {
+                    tail_weak = tb.is_weak
+                    tb.is_unique
+                  }
                   None => false
                 }
               } else {
@@ -7009,6 +7013,7 @@ fn check_stmts_ex(
         last_ty = check_stmt(tc, env, stmts[i], exp)
         if tail_local_u {
           env.last_expr_fresh = true
+          env.last_expr_weak = tail_weak
         }
       }
     }
@@ -8460,6 +8465,7 @@ fn infer_refine_binding(tc : TypeChecker, env : Env, name : String, new_ty : Ty)
           init_span: b.init_span,
           init_end_col: b.init_end_col,
           is_unique: b.is_unique,
+          is_weak: b.is_weak,
           is_send_clo: b.is_send_clo,
           is_escaped: b.is_escaped,
           repeat_depth: b.repeat_depth,
@@ -9026,6 +9032,7 @@ fn check_cond_with_bindings(
           let sty = check_is_scrut(tc, env, scrut, pat)
           tc_check_dup_pattern_bindings(tc, pat)
           bind_pattern(tc, env, pat, sty)
+          region_bind_pattern(tc, env, pat, scrut)
           if tc.record_types {
             qt_record_expr(tc, env, isp, "EIs", TBool, false, TError)
           }
@@ -9102,6 +9109,7 @@ fn check_let(
   note_closure_let(tc, env, init, is_mut, sp)
   let init_ty = check_expr(tc, env, init, exp)
   let init_fresh = env.last_expr_fresh
+  let init_weak = env.last_expr_weak
   let init_send_clo = env.last_expr_send_clo
   let init_had_err = tc_has_err_since(tc, init_diag_mark)
   let mut final_ty = match ann_opt {
@@ -9181,9 +9189,10 @@ fn check_let(
       expr_span(init),
       expr_end_col(init),
     )
+    region_bind_expr(tc, env, name, init, is_mut=is_mut)
     if env.track_unique {
       if init_fresh {
-        env_set_unique(env, name, true)
+        env_set_fresh(env, name, init_weak)
       }
       if init_send_clo && !is_mut {
         env_set_send_clo(env, name, true)
@@ -9688,6 +9697,7 @@ fn check_stmt(
       }
       let init_ty = check_expr(tc, env, init, ann_opt)
       let init_fresh = env.last_expr_fresh
+      let init_weak = env.last_expr_weak
       let init_had_err = tc.diagnostics.length() > diag_before
       let final_ty = match ann_opt {
         Some(ann) => {
@@ -9741,8 +9751,9 @@ fn check_stmt(
             while ni < names.length() {
               if names[ni] != "_" {
                 env_define_line(env, names[ni], elem_tys[ni], false, sp.line)
+                region_bind_expr(tc, env, names[ni], init, part=true)
                 if env.track_unique && tuple_elem_fresh {
-                  env_set_unique(env, names[ni], true)
+                  env_set_fresh(env, names[ni], init_weak)
                 }
                 if tc.record_types {
                   qt_record_binding(tc, env, sp, "let_tuple", ni, names[ni], elem_tys[ni])
@@ -9811,9 +9822,10 @@ fn check_stmt(
               let is_pending = tc_is_infer_pending(tc, b.decl_span)
               let a_err_mark = tc.diagnostics.length()
               let rty = check_expr(tc, env, rhs, if is_pending { None } else { Some(b.ty) })
-              check_mutex_store(tc, env, lhs, rhs, rty)
+              check_mutex_store(tc, env, lhs, rhs, rty, assign=true)
               if env.track_unique {
                 let r_fresh = env.last_expr_fresh
+                b.is_weak = env.last_expr_weak || b.is_weak && env.branch_depth != 0
                 b.is_unique = if !b.is_escaped && env.branch_depth == 0 && env.uniq_repeat_depth == b.repeat_depth {
                   r_fresh
                 } else {
@@ -9903,9 +9915,9 @@ fn check_stmt(
         EIndex(EIdent(mname, _), kexpr, lsp) if infer_map_pending(tc, env, mname) => {
           let a_err_mark = tc.diagnostics.length()
           let kty = check_expr(tc, env, kexpr, None)
-          check_mutex_store(tc, env, lhs, kexpr, kty)
+          check_mutex_store(tc, env, lhs, kexpr, kty, assign=true)
           let rty = check_expr(tc, env, rhs, None)
-          check_mutex_store(tc, env, lhs, rhs, rty)
+          check_mutex_store(tc, env, lhs, rhs, rty, assign=true)
           infer_refine_binding(tc, env, mname, TMap(kty, rty))
           if infer_map_pending(tc, env, mname) {
             match env_lookup(env, mname) {
@@ -9950,7 +9962,7 @@ fn check_stmt(
             )
           }
           let rty = check_expr(tc, env, rhs, None)
-          check_mutex_store(tc, env, lhs, rhs, rty)
+          check_mutex_store(tc, env, lhs, rhs, rty, assign=true)
           if infer_arr_pending(tc, env, aname) &&
             !ty_has_unresolved(rty) &&
             !ty_contains_never(rty) {
@@ -10059,7 +10071,7 @@ fn check_stmt(
                               }
                               let a_err_mark = tc.diagnostics.length()
                               let rty = check_expr(tc, env, rhs, rhs_exp)
-                              check_mutex_store(tc, env, lhs, rhs, rty)
+                              check_mutex_store(tc, env, lhs, rhs, rty, assign=true)
                               let subst : Map[String, Ty] = Map([])
                               let subst_modes : Map[String, Int] = Map([])
                               let tp_tys : Array[Ty] = []
@@ -10152,10 +10164,8 @@ fn check_stmt(
             let lty = check_field_assign_target(tc, env, obj, fname, lsp)
             uniq_restore_ident(env, sv_n, sv_u)
             let rty = check_expr(tc, env, rhs, Some(lty))
-            check_mutex_store(tc, env, lhs, rhs, rty)
-            if env.track_unique && !env.last_expr_fresh {
-              uniq_invalidate_place(env, obj)
-            }
+            check_mutex_store(tc, env, lhs, rhs, rty, assign=true)
+            uniq_note_stored(env, obj)
             if !ty_compat(lty, rty) {
               tc_err(
                 tc,
@@ -10218,7 +10228,7 @@ fn check_stmt(
             }
             TMap(kty, vty) => {
               let ity = check_expr(tc, env, idx, Some(kty))
-              check_mutex_store(tc, env, lhs, idx, ity)
+              check_mutex_store(tc, env, lhs, idx, ity, assign=true)
               if env.track_unique && (!uniq_ty_builtin_eq(kty) || !ty_is_pure_immut_send(tc, kty, [])) {
                 uniq_invalidate_place(env, obj)
               }
@@ -10277,10 +10287,8 @@ fn check_stmt(
             qt_record_expr(tc, env, lsp, "EIndex", lty, false, TError)
           }
           let rty = check_expr(tc, env, rhs, Some(lty))
-          check_mutex_store(tc, env, lhs, rhs, rty)
-          if env.track_unique && !env.last_expr_fresh {
-            uniq_invalidate_place(env, obj)
-          }
+          check_mutex_store(tc, env, lhs, rhs, rty, assign=true)
+          uniq_note_stored(env, obj)
           if !ty_compat(lty, rty) {
             tc_err(
               tc,
@@ -10739,6 +10747,7 @@ fn check_stmt(
         }
       }
       env_define_line(env, vname, elem_ty, false, sp.line)
+      region_bind_expr(tc, env, vname, iter_e, part=true)
       if tc.record_types && vname != "_" {
         let vidx = if idx_name != "" { 1 } else { 0 }
         qt_record_binding(tc, env, sp, "for_in", vidx, vname, elem_ty)
@@ -10786,7 +10795,14 @@ fn check_stmt(
             Some(rets) => mutex_mark_store_returns(e, rets)
             None => ()
           }
-          check_expr(tc, env, e, exp_r)
+          let ret_ty = check_expr(tc, env, e, exp_r)
+          match env.region_st {
+            Some(st) if st.ret >= 0 && env.mutex_store_returns is None => {
+              let _ = reg_edge(st, st.ret, reg_of(tc, env, st, e))
+            }
+            _ => ()
+          }
+          ret_ty
         }
         None => TUnit
       }

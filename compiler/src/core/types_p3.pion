@@ -2057,7 +2057,7 @@ fn alias_roots_unique(env : Env, roots : Array[String]) -> Bool {
 ///|
 fn alias_path_unique(env : Env, path : Array[String]) -> Bool {
   path.length() > 0 && (match env_lookup(env, path[0]) {
-    Some(b) => b.is_unique && b.repeat_depth >= env.uniq_repeat_depth
+    Some(b) => b.is_unique && !b.is_weak && b.repeat_depth >= env.uniq_repeat_depth
     None => false
   })
 }
@@ -2176,7 +2176,7 @@ fn check_alias_call_arg(
       if pre {
         for root in roots { uniq_restore_ident(env, root, true) }
         fs.set(slot, Borrow(roots))
-      } else if env.last_expr_fresh {
+      } else if env.last_expr_fresh && !env.last_expr_weak {
         fs.set(slot, Fresh)
       } else {
         fs.remove(slot)
@@ -2538,6 +2538,14 @@ fn check_call_arg(
           _ => ()
         }
         tc_record_ty(tc, env, arg, ty)
+        match env.region_st {
+          Some(st) => {
+            env.last_expr_fresh = false
+            env.last_expr_send_clo = false
+            region_record(tc, env, st, arg, ty)
+          }
+          None => ()
+        }
         if env.track_unique {
           let pf = ty_is_pure_immut_send(tc, ty, [])
           env.last_expr_fresh = pf
@@ -4294,6 +4302,7 @@ fn make_default_arg_env(
         init_span: empty_sp,
         init_end_col: 0,
         is_unique: false,
+        is_weak: false,
         is_send_clo: false,
         is_escaped: false,
         repeat_depth: 0,
@@ -4388,6 +4397,9 @@ fn make_default_arg_env(
     last_expr_pure_send_clo: false,
     children_all_fresh: true,
     pat_bind_fresh: false,
+    last_expr_weak: false,
+    children_weak: false,
+    pat_bind_weak: false,
     branch_depth: 0,
     uniq_repeat_depth: 0,
     uniq_last_recv_ty: TError,
@@ -4395,10 +4407,10 @@ fn make_default_arg_env(
     next_scope_callback: false,
     next_spawn_scope: "",
     next_mutex_callback: false,
-    mutex_borrows: None,
-    mutex_borrow_exprs: None,
+    region_st: None,
     next_mutex_store: MsNone,
     mutex_store_returns: None,
+    mutex_takes: false,
   }
 }
 
@@ -7186,7 +7198,8 @@ fn stmts_has_move(ss : Array[Stmt]) -> Bool {
 
 ///|
 fn uniq_may_store_mutex(name : String, argc : Int) -> Bool {
-  argc == 1 && (name == "set" || name == "unlock" || name == "update" || name == "replace_with")
+  argc == 1 && (name == "set" || name == "unlock" || name == "update" || name == "with_lock" ||
+    name == "replace" || name == "replace_with")
 }
 
 ///|
@@ -9570,6 +9583,29 @@ fn uniq_invalidate_place(env : Env, e : Expr) -> Unit {
 }
 
 ///|
+/// The value just checked was stored into `place`.
+fn uniq_note_stored(env : Env, place : Expr) -> Unit {
+  if !env.track_unique { return }
+  if !env.last_expr_fresh { uniq_invalidate_place(env, place) }
+  if env.last_expr_weak {
+    match env_lookup(env, alias_borrow_root(place)) {
+      Some(b) => b.is_weak = true
+      None => ()
+    }
+  }
+}
+
+///|
+/// The local a place starts at, and whether it is unique now.
+fn uniq_save_root(env : Env, e : Expr, root : String) -> (String, Bool) {
+  if !env.track_verify_alias { return uniq_save_ident(env, e) }
+  match env_lookup(env, root) {
+    Some(b) => (root, b.is_unique)
+    None => (root, false)
+  }
+}
+
+///|
 fn uniq_expr_mentions_ident(e : Expr, target : String) -> Bool {
   match e {
     EIdent(n, _) => n == target
@@ -9837,8 +9873,9 @@ fn uniq_call_preserves_arg(
   arg_idx : Int,
   arg_ty : Ty,
   ret_ty : Ty,
+  strict~ : Bool = false,
 ) -> Bool {
-  if env.track_verify_alias {
+  if strict {
     match callee {
       EIdent(n, _) if env_lookup(env, n) is Some(_) || tc.fns.contains(n) || tc.extern_fns.contains(n) ||
         tc.consts.contains(n) => return false
@@ -9945,11 +9982,12 @@ fn uniq_call_returns_fresh(
   args : Array[Expr],
   ret_ty : Ty,
   children_fresh : Bool,
+  strict~ : Bool = false,
 ) -> Bool {
   if ty_is_pure_immut_send(tc, ret_ty, []) {
     return true
   }
-  if env.track_verify_alias {
+  if strict {
     // Only builtins with no managed inputs establish freshness here.
     return match callee {
       EPath(q, m, _) if !tc_is_imported_pkg_alias(tc, q) && (m == "new" || m == "with_capacity") =>
@@ -10015,10 +10053,10 @@ fn check_expr(
   expr : Expr,
   expected : Option[Ty],
 ) -> Ty {
-  if env.track_unique || tc.record_types || env.mutex_borrow_exprs is Some(_) {
+  if env.track_unique || tc.record_types || env.region_st is Some(_) {
     let ty = check_expr_slow(tc, env, expr, expected)
-    match env.mutex_borrow_exprs {
-      Some(borrows) => mutex_record_borrow(tc, env, expr, ty, borrows)
+    match env.region_st {
+      Some(st) => region_record(tc, env, st, expr, ty)
       None => ()
     }
     match env.mutex_store_returns {
@@ -10116,12 +10154,17 @@ fn check_expr_slow(
   let mut u_saved_r_u = false
   let mut u_call_idxs : Option[Array[Int]] = None
   let u_parent_children_fresh = env.children_all_fresh
+  let u_parent_weak = env.children_weak
+  // What only the rules for threads take for unowned.
+  let mut u_weak = false
   if env.track_unique {
     env.children_all_fresh = true
+    env.children_weak = false
     match expr {
       EMove(EIdent(mn, _), _) =>
         match env_lookup(env, mn) {
           Some(mb) => {
+            u_weak = mb.is_weak
             u_move_was_u = mb.is_unique && mb.repeat_depth >= env.uniq_repeat_depth
             u_move_was_sc = mb.is_send_clo
           }
@@ -10173,24 +10216,14 @@ fn check_expr_slow(
         u_saved_u = su
       }
       EIndex(obj, idx, _) => {
-        let (sn, su) = if env.track_verify_alias {
-          let root = alias_mut_borrow_root(obj)
-          (root, root != "" && alias_path_unique(env, [root]))
-        } else {
-          uniq_save_ident(env, obj)
-        }
+        let (sn, su) = uniq_save_root(env, obj, alias_mut_borrow_root(obj))
         if sn.length() > 0 && !uniq_expr_mentions_ident(idx, sn) {
           u_saved_name = sn
           u_saved_u = su
         }
       }
       EMethodCall(obj, _, args, _) => {
-        let (rn, pre) = if env.track_verify_alias {
-          let root = alias_borrow_root(obj)
-          (root, root != "" && alias_path_unique(env, [root]))
-        } else {
-          uniq_save_ident(env, obj)
-        }
+        let (rn, pre) = uniq_save_root(env, obj, alias_borrow_root(obj))
         if rn != "" && !uniq_exprs_mention_ident(args, rn) {
           u_saved_name = rn
           u_saved_u = pre
@@ -10273,6 +10306,10 @@ fn check_expr_slow(
         match env_lookup(env, name) {
           Some(b) => {
             env.last_expr_send_clo = b.is_send_clo
+            match env.region_st {
+              Some(st) => st.ident_unique = b.is_unique
+              None => ()
+            }
             b.is_unique = false
           }
           None => {
@@ -10319,6 +10356,7 @@ fn check_expr_slow(
                 tc, env, env.uniq_last_recv_ty, mname, args, ty, u_last_child_fresh, u_last_child_pure_sc,
               ) {
                 rb.is_unique = true
+                if env.children_weak { rb.is_weak = true }
               }
             None => ()
           }
@@ -10333,8 +10371,12 @@ fn check_expr_slow(
         }
         let copy_m = builtin_copy_recv && (mname == "copy" || mname == "slice" ||
           mname == "concat" || mname == "to_array" || mname == "to_bytes" ||
-          mname == "take_bytes")
+          mname == "take_bytes" || mname == "keys")
         env.last_expr_fresh = if ty_is_pure_immut_send(tc, ty, []) {
+          true
+        } else if (mname == "replace" || (mname == "replace_with" && env.mutex_takes)) && env.uniq_last_recv_ty is TMutex(_) {
+          // The value taken out has no other owner left, but its parts may alias each other.
+          u_weak = true
           true
         } else if non_fresh_m {
           false
@@ -10345,7 +10387,8 @@ fn check_expr_slow(
             _ => false
           }
         } else {
-          !env.track_verify_alias && u_children_fresh
+          u_weak = true
+          u_children_fresh
         }
       }
       ECall(callee, args, _) => {
@@ -10355,8 +10398,12 @@ fn check_expr_slow(
               match args[idx] {
                 EIdent(name, _) =>
                   match env_lookup(env, name) {
-                    Some(ab) if uniq_call_preserves_arg(tc, env, callee, args, idx, ab.ty, ty) =>
+                    Some(ab) if uniq_call_preserves_arg(tc, env, callee, args, idx, ab.ty, ty) => {
                       ab.is_unique = true
+                      if env.track_verify_alias && !uniq_call_preserves_arg(tc, env, callee, args, idx, ab.ty, ty, strict=true) {
+                        ab.is_weak = true
+                      }
+                    }
                     _ => ()
                   }
                 _ => ()
@@ -10385,6 +10432,7 @@ fn check_expr_slow(
         env.last_expr_fresh = if is_ctor_call {
           ty_is_pure_immut_send(tc, ty, []) || u_children_fresh
         } else {
+          u_weak = env.track_verify_alias && !uniq_call_returns_fresh(tc, env, callee, args, ty, u_children_fresh, strict=true)
           uniq_call_returns_fresh(tc, env, callee, args, ty, u_children_fresh)
         }
       }
@@ -10427,6 +10475,14 @@ fn check_expr_slow(
       _ => env.last_expr_fresh = ty_is_pure_immut_send(tc, ty, [])
     }
     env.children_all_fresh = u_parent_children_fresh && env.last_expr_fresh
+    if env.track_verify_alias {
+      env.last_expr_weak = (u_weak || (if expr is EBlock(_, _) || expr is EIf(_, _, _, _) || expr is EMatch(_, _, _) {
+        env.last_expr_weak
+      } else {
+        env.children_weak
+      })) && !ty_is_pure_immut_send(tc, ty, [])
+      env.children_weak = u_parent_weak || env.last_expr_weak
+    }
   }
   if env.in_verify || tc.record_analyze || env.record_pir_tys {
     let rec_ty = if tc.record_analyze { ty } else { ty0 }

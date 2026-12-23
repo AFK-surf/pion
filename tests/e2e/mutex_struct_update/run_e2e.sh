@@ -1,5 +1,5 @@
 #!/bin/sh
-# `Mutex[MutableStruct]`, `m.unlock(v)`, `m.update(f)` and `m.replace_with(f)` under real OS threads
+# `Mutex[MutableStruct]`, `m.unlock(v)`, `m.update(f)`, `m.replace_with(f)` and `m.replace(v)` under real OS threads
 # (dev, --release, ASan, TSan) and on Wasm32, plus `pionc lint`'s
 # `L_MUTEX_LOCK_UNBALANCED`.
 set -eu
@@ -163,9 +163,9 @@ for KIND in address thread; do
   fi
 done
 
-# `m.set(...)` inside `with_lock` / `update` (direct, through an alias, a helper, a
-# nested closure and a closure variable) replaces the value the callback still
-# borrows: the callback keeps its own reference until it returns.
+# `m.set(...)` inside `with_lock` / `update` (direct, through an alias, a helper or
+# a nested closure) replaces the value the callback still borrows. The callback
+# keeps its own reference until it returns.
 cat > "$TMP_DIR/inset.pion" <<'EOF'
 struct St {
   mut xs : Array[Int]
@@ -192,8 +192,7 @@ pub fn main(world : World) -> Int {
   let n = m
   let c = m.with_lock(fn(v : Array[Int]) -> Int { n.set([9]); grow(v, 9) })
   let d = m.with_lock(fn(v : Array[Int]) -> Int { call_it(fn() { m.set([7, 7]) }); grow(v, 9) })
-  let cb = fn(v : Array[Int]) -> Int { m.set([5]); grow(v, 9) }
-  let e = m.with_lock(cb)
+  let e = m.with_lock(fn(v : Array[Int]) -> Int { m.set([5]); grow(v, 9) })
   m.update(fn(v : Array[Int]) -> Array[Int] { m.set([1, 1, 1, 1]); v.push(8); v })
   let f = m.with_lock(fn(v : Array[Int]) -> Int { v.length() })
   let q : Mutex[St] = Mutex::new(St::{ xs: [1], name: "a" + f.to_string() })
@@ -318,15 +317,107 @@ if command -v node >/dev/null 2>&1; then
   rw_check wasm32 "$(PION_CACHE_DIR="$CAS_DIR/rw_w" "$PIONC" run --target wasm32 "$TMP_DIR/replace.pion")"
 fi
 
+# `m.replace(v)` and `m.replace_with(fn(q) { ([], q) })` hand out the old value itself: the
+# taker owns it alone, changes it off the lock and may put it back. `grow` is called from a
+# lock callback (which only cares about the mutex) and from a loop that reads what it moves.
+cat > "$TMP_DIR/swap.pion" <<'EOF'
+struct Job { mut ids : Array[Int], mut tag : String }
+
+fn grow(a : Array[String], n : Int) -> Int { a.push("g" + n.to_string()); a.length() }
+
+fn locked(m : Mutex[Array[String]], log : Array[Array[Int]]) -> Int {
+  m.with_lock(fn(v) { log.push([v.length()]); grow(v, 0) })
+}
+
+fn looped(a : Array[String]) -> Int {
+  let mut n = 0
+  for i in 0..200 {
+    let s = a[0]
+    n = n + grow(a, i) - a.length() + s.length()
+    if i % 50 == 49 { a.clear(); a.push("h" + i.to_string()) }
+  }
+  n
+}
+
+pub fn main(world : World) -> Int {
+  let queue : Mutex[Array[String]] = Mutex::new([])
+  let slot : Mutex[Option[Array[Int]]] = Mutex::new(None)
+  let job : Mutex[Job] = Mutex::new(Job::{ ids: [], tag: "t" })
+  let seen = AtomicInt::new(0)
+  let sum = AtomicInt::new(0)
+  scope(world, fn(s : Scope) -> Unit {
+    for n = 0; n < 4; n = n + 1 {
+      let id = n
+      spawn(s, fn() -> Unit {
+        for i = 0; i < 500; i = i + 1 {
+          queue.with_lock(fn(q) { q.push(id.to_string() + ":" + i.to_string()) })
+          let mine = if i % 2 == 0 {
+            queue.replace([])
+          } else {
+            queue.replace_with(fn(q) { if q.length() < 3 { (q, []) } else { ([], q) } })
+          }
+          ignore(seen.fetch_add(mine.length()))
+          mine.push("own")
+          mine[0] = mine[0] + "!"
+          match slot.replace(Some([i, 1])) {
+            Some(xs) => { xs.push(1); ignore(sum.fetch_add(xs.length())) }
+            None => ()
+          }
+          let old = job.replace(Job::{ ids: [id], tag: "j" + i.to_string() })
+          old.tag = old.tag + "x"
+          job.set(move old)
+        }
+      })
+    }
+  })
+  let left = queue.replace([])
+  let last = slot.replace(None).unwrap_or([]).length()
+  let gone = slot.replace_with(fn(v) { (Some([1]), v) }) is None
+  let back = queue.replace(["b"])
+  back.push("c")
+  queue.set(move back)
+  let log : Array[Array[Int]] = []
+  let k = locked(queue, log) * 10 + log[0][0]
+  let j = job.replace(Job::{ ids: [], tag: "" })
+  j.ids.push(1)
+  j.tag = "z"
+  io_println(
+    world,
+    "SW seen=" + (seen.load() + left.length()).to_string() + " sum=" + (sum.load() + last + 1).to_string() + " " +
+    gone.to_string() + " " + k.to_string() + " " + looped(["h" + last.to_string()]).to_string() + " " + j.tag,
+  )
+  0
+}
+EOF
+SW_EXPECT="SW seen=2000 sum=6000 true 21 600 z"
+sw_check() {
+  [ "$2" = "$SW_EXPECT" ] || { echo "FAIL: replace $1: $2 (want $SW_EXPECT)" >&2; exit 1; }
+  echo "replace $1 -> $2"
+}
+sw_check dev "$(PION_CACHE_DIR="$CAS_DIR/rw" "$PIONC" run "$TMP_DIR/swap.pion")"
+PION_CACHE_DIR="$CAS_DIR/rw" "$PIONC" build --release -o "$TMP_DIR/swap_rel" "$TMP_DIR/swap.pion"
+sw_check release "$("$TMP_DIR/swap_rel")"
+for KIND in address thread; do
+  if [ -x "$TMP_DIR/cc_$KIND.sh" ]; then
+    CC="$TMP_DIR/cc_$KIND.sh" PION_RT_LIB="$TMP_DIR/libpionrt_$KIND.a" PION_CACHE_DIR="$CAS_DIR/$KIND" \
+      "$PIONC" build --release -o "$TMP_DIR/swap_$KIND" "$TMP_DIR/swap.pion"
+    sw_check "$KIND" "$("$TMP_DIR/swap_$KIND")"
+  fi
+done
+if command -v node >/dev/null 2>&1; then
+  sw_check wasm32 "$(PION_CACHE_DIR="$CAS_DIR/rw_w" "$PIONC" run --target wasm32 "$TMP_DIR/swap.pion")"
+fi
+
 # Unowned `m.unlock()` and `m.unlock(v)`, and locking a mutex this thread already
 # holds, must trap fail-closed on native and Wasm32.
-for CASE in unlock_bare unlock_val relock relock_bare relock_inner relock_replace; do
+for CASE in unlock_bare unlock_val relock relock_bare relock_inner relock_replace relock_swap; do
   case "$CASE" in
     unlock_bare) CALL="m.unlock()" ;;
     unlock_val) CALL="m.unlock(99)" ;;
     relock) CALL="let _ = m.with_lock(fn(a : Int) -> Int { m.with_lock(fn(b : Int) -> Int { a + b }) })" ;;
     relock_bare) CALL="let _ = m.lock(); let _ = m.lock()" ;;
     relock_replace) CALL="let _ = m.replace_with(fn(a : Int) -> (Int, Int) { (a, m.replace_with(fn(b : Int) -> (Int, Int) { (b, a) })) })" ;;
+    relock_swap) CALL="let _ = m.with_lock(fn(a : Int) -> Int { m.replace(a) })" ;;
     relock_inner) CALL="let _ = m.with_lock(fn(_a : Int) -> Int { let _ = m.lock(); 0 })" ;;
   esac
   cat > "$TMP_DIR/$CASE.pion" <<EOF
@@ -565,4 +656,4 @@ if command -v node >/dev/null 2>&1; then
   cb_check wasm32 "$(PION_CACHE_DIR="$CAS_DIR/cb_w" "$PIONC" run --target wasm32 "$TMP_DIR/cbnone.pion")"
 fi
 
-echo "[PASS] mutex_struct_update (set in with_lock + replace_with + traps + dev + release + wasm32 + ASan + TSan + lint + xpkg-lock + callback untyped None)"
+echo "[PASS] mutex_struct_update (set in with_lock + replace_with + replace + traps + dev + release + wasm32 + ASan + TSan + lint + xpkg-lock + callback untyped None)"

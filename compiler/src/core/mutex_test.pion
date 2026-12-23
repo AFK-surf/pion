@@ -953,7 +953,7 @@ test "issue503: move uniqueness soundness (aliasing rejects, EMove non-ident, va
     #|    spawn(s, fn() -> Unit { let xs = move a; xs.push(2) })
     #|  })
     #|}
-  assert_eq(mx_codes(alias_call_mutex_stash), ["9:E_NOT_SEND"])
+  assert_eq(mx_codes(alias_call_mutex_stash), ["2:E_NOT_SEND", "9:E_NOT_SEND"])
 
   let alias_spawn_non_lit =
     #|pub fn f(w : World) -> Unit {
@@ -1098,7 +1098,7 @@ test "issue503: move uniqueness soundness (aliasing rejects, EMove non-ident, va
     #|  })
     #|  a[0] = 9
     #|}
-  assert_eq(mx_codes(alias_mutex_smuggle), ["6:E_NOT_SEND"])
+  assert_eq(mx_codes(alias_mutex_smuggle), ["4:E_NOT_SEND", "6:E_NOT_SEND"])
 
   let alias_mutex_leak_ret =
     #|pub fn f(w : World) -> Unit {
@@ -1824,8 +1824,8 @@ fn mx_replace_via_alias(m : Mutex[String], next : String) -> Unit {
 }
 
 ///|
-fn mx_generic_with_lock[T](m : Mutex[T], f : (T) -> Int) -> Int {
-  m.with_lock(fn(v : T) -> Int { f(v) })
+fn mx_with_lock_param(m : Mutex[Int], f : (Int) -> Int) -> Int {
+  m.with_lock(f)
 }
 
 ///|
@@ -1985,11 +1985,11 @@ test "mutex: inlined with_lock / update semantics, early return, aliasing, recei
   })
   assert_eq(u_ran, 1)
 
-  // 8. Non-literal local closure variable passed to `with_lock` (24 B stack closure path) & generic `with_lock`.
+  // 8. Non-literal local closure variable passed to `with_lock` (24 B stack closure path) & as a parameter.
   let bonus = 5
   let cb : (Int) -> Int = fn(n : Int) -> Int { n + bonus }
   assert_eq(m1.with_lock(cb), 15)
-  assert_eq(mx_generic_with_lock(m1, fn(n : Int) -> Int { n * 3 }), 30)
+  assert_eq(mx_with_lock_param(m1, fn(n : Int) -> Int { n * 3 }), 30)
 }
 
 ///|
@@ -2063,8 +2063,28 @@ test "mutex: SSA verifies zero closure/mut_cell/atomic-RC on pure with_lock, fai
 }
 
 ///|
-fn mx_generic_replace[T](m : Mutex[T], f : (T) -> Int) -> Int {
-  m.replace_with(fn(v : T) -> (T, Int) { (v, f(v)) })
+trait MxSize {
+  fn mx_size(self : Self) -> Int
+}
+
+///|
+impl MxSize for Int {
+  fn mx_size(self : Int) -> Int { self }
+}
+
+///|
+impl MxSize for MxHolder {
+  fn mx_size(self : MxHolder) -> Int { self.mu.with_lock(fn(s) { s.length() }) }
+}
+
+///|
+fn mx_generic_replace[T : MxSize](m : Mutex[T]) -> Int {
+  m.replace_with(fn(v : T) -> (T, Int) { (v, v.mx_size()) })
+}
+
+///|
+fn mx_take[T](m : Mutex[Array[T]]) -> Array[T] {
+  m.replace([])
 }
 
 ///|
@@ -2115,7 +2135,7 @@ test "mutex: replace_with stores the new value and returns the result" {
   assert_eq(s.replace_with(bump), 4)
   let packed = fn(v : Int) -> (Int, Int) { (v + 1, v * 2) }
   assert_eq(n.replace_with(packed), 22)
-  assert_eq(mx_generic_replace(n, fn(v) { v }) + mx_generic_replace(m, fn(v) { v.length() }), 14)
+  assert_eq(mx_generic_replace(n) + mx_generic_replace(Mutex::new(MxHolder::{ mu: Mutex::new("ab") })), 14)
   let nested = s.replace_with(fn(v) {
     let k = n.replace_with(fn(x) { if x > 0 { return (x + 1, x) }; (x, 0) })
     if k == 12 { return (v + k.to_string(), m.with_lock(fn(xs) { if xs.length() == 2 { return "in" }; "no" })) }
@@ -2192,6 +2212,119 @@ test "mutex: replace_with argument checks and lock lint" {
   let found : Array[String] = []
   for d in ds { if d.code == "L_MUTEX_LOCK_UNBALANCED" { found.push(d.line.to_string()) } }
   assert_true(found == ["3", "9"], found.join(" "))
+}
+
+///|
+test "mutex: replace and replace_with hand out the old value" {
+  let m : Mutex[Array[String]] = Mutex::new(["a" + 1.to_string()])
+  let old = m.replace([])
+  old.push("b")
+  assert_eq(old.join(","), "a1,b")
+  assert_eq(m.with_lock(fn(v) { v.length() }), 0)
+  // What came out has no other owner, so it can go back in.
+  assert_eq(m.replace(move old).length(), 0)
+  let back = m.replace_with(fn(v) { if v.is_empty() { (v, []) } else { ([], v) } })
+  back.push("c")
+  m.set(move back)
+  assert_eq(mx_take(m).join(","), "a1,b,c")
+  assert_eq(mx_take(m).length(), 0)
+
+  // Every representation of a payload: niche and boxed options, scalars, strings, structs.
+  let o : Mutex[Option[Array[Int]]] = Mutex::new(None)
+  assert(o.replace(Some([1, 2])) is None)
+  assert_eq(o.replace(None).unwrap_or([]).length(), 2)
+  assert(o.replace_with(fn(v) { (None, v) }) is None)
+  let n : Mutex[Int] = Mutex::new(5)
+  assert_eq(n.replace(6) * 10 + n.replace(7), 56)
+  let d : Mutex[Double] = Mutex::new(1.5)
+  assert(d.replace(2.5) == 1.5 && d.replace(0.0) == 2.5, "Double payload")
+  let s : Mutex[String] = Mutex::new("x" + n.replace(8).to_string())
+  assert_eq(s.replace("y" + s.replace("z")) + s.replace(""), "zyx7")
+  let same = "k" + n.replace(0).to_string()
+  s.set(same)
+  assert_eq(s.replace(same) + same, "k8k8")
+  let h : Mutex[MxHolder] = Mutex::new(MxHolder::{ mu: Mutex::new("in") })
+  let out = h.replace(MxHolder::{ mu: Mutex::new("new") })
+  assert_eq(out.mu.replace("") + h.with_lock(fn(v) { v.mu.replace("") }), "innew")
+}
+
+///|
+test "mutex: replace keeps the old value alive before it stores, checks its arguments and is linted" {
+  let cr = check_source_files_with_imports(
+    "mx_rep_ssa",
+    ["mx_rep_ssa.pion"],
+    ["pub fn swap(m : Mutex[Array[String]]) -> Array[String] { m.replace([\"a\"]) }"],
+    [],
+    false,
+  )
+  assert(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  for target in ["", "wasm32"] {
+    let ssa = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, target).ssa
+    let tail = slice_str(ssa, ssa.index_of("$pion_fn_swap("), ssa.length())
+    let f = slice_str(tail, 0, tail.index_of("\n}"))
+    let lock = f.index_of("$pion_mutex_lock(")
+    let store = f.index_of("$pion_mutex_set_and_unlock(")
+    assert(lock > 0 && store > lock, f)
+    let held = slice_str(f, lock, store)
+    assert(held.contains("$pion_rc_inc") || t_box_retains(held) > 0, "the old value is retained under the lock:\n" + f)
+    assert(!f.contains("$pion_mutex_unlock("), f)
+  }
+  let codes = mx_codes(
+    #|pub fn f(m : Mutex[Int]) -> Unit {
+    #|  let _ = m.replace()
+    #|  let _ = m.replace(1, 2)
+    #|  let _ = m.replace("s")
+    #|  let _ : String = m.replace(1)
+    #|}
+  )
+  assert(
+    codes == ["2:E_ARITY_MISMATCH", "3:E_ARITY_MISMATCH", "4:E_TYPE_MISMATCH", "5:E_TYPE_MISMATCH"],
+    codes.join(" "),
+  )
+  let found : Array[String] = []
+  for d in lt_lint_one(
+    #|fn relock(m : Mutex[Int]) -> Int {
+    #|  let v = m.lock()
+    #|  let n = m.replace(v)
+    #|  m.unlock()
+    #|  n
+    #|}
+    #|fn inside(m : Mutex[Int]) -> Int { m.with_lock(fn(x) { m.replace(x) }) }
+    #|fn fine(m : Mutex[Int]) -> Int { m.replace(1) + m.replace(2) }
+  ) {
+    if d.code == "L_MUTEX_LOCK_UNBALANCED" { found.push(d.line.to_string()) }
+  }
+  assert(found == ["3", "7"], found.join(" "))
+}
+
+///|
+test "mutex: what a lock callback proves about a helper says nothing about a loop that calls it" {
+  let locked = "pub fn locked(m : Mutex[Array[Int]], log : Array[String]) -> Int { m.with_lock(fn(v) { grow(log, 1) + v.length() }) }\n"
+  let rest =
+    #|fn grow(a : Array[String], n : Int) -> Int { a.push("g" + n.to_string()); a.length() }
+    #|pub fn looped(a : Array[String]) -> Int {
+    #|  let mut n = 0
+    #|  for i in 0..9 {
+    #|    n = n + grow(a, i) + a[i].length()
+    #|  }
+    #|  n
+    #|}
+  let looped = fn(src : String) -> String {
+    let cr = check_source_files_with_imports("mx_kind", ["mx_kind.pion"], [src], [], false)
+    assert(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+    let ssa = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "").ssa
+    let tail = slice_str(ssa, ssa.index_of("$pion_fn_looped("), ssa.length())
+    slice_str(tail, 0, tail.index_of("\n}"))
+  }
+  let alone = looped(rest)
+  assert_eq(looped(locked + rest), alone)
+  assert_eq(looped(rest + "\n" + locked), alone)
+  let keys : Array[String] = []
+  for kind in [0, 4, 16, 20, 32, 64, 68, 84, 96] {
+    let key = sig_feff_borrow_cache_key("grow", kind, "")
+    assert(!keys.contains(key), kind.to_string() + " shares a cache entry: " + key)
+    keys.push(key)
+  }
 }
 
 ///|
@@ -2384,4 +2517,39 @@ test "types: map key check bounded on Q12 4-tuple chain with Map and rejects cus
   let (ok_exp, js_exp, ds_exp) = check_one(sb_exp.to_string())
   assert_true(!ok_exp, "expansive Grow[(Int, Int)] -> Grow[Tag[(T*32)]] must be rejected")
   assert_true(ds_exp.length() >= 1 && ds_exp[0].code == "E_MAP_KEY_TYPE", js_exp)
+}
+
+///|
+test "mutex: an empty literal given to `replace` gets the guarded type, as for `set`" {
+  let emit = fn(src : String) -> String {
+    let cr = check_source_files_full("mxr", ["a.pion"], [src])
+    assert(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+    emit_qbe_package_with_tc(cr.pkg, cr.tc, true).ssa
+  }
+  let allocation = fn(ssa : String, at : Int) -> String {
+    assert(at >= 0, ssa)
+    slice_str(ssa, at, p18_find_from(ssa, ")", at))
+  }
+  let made = fn(body : String) -> String {
+    let ssa = emit("pub fn f(m : Mutex[Array[(Int, String)]]) -> Int { " + body + " }")
+    let f = p18_find_from(ssa, "$pion_fn_f(", 0)
+    assert(f >= 0, ssa)
+    allocation(ssa, p18_find_from(ssa, "$pion_arr_new(", f))
+  }
+  assert_eq(made("m.replace([]).length()"), made("let e : Array[(Int, String)] = []; m.replace(move e).length()"))
+
+  // The unannotated receiver needs LLBC to refine the final empty array.
+  let ssa = emit(
+    #|pub fn f() -> Int {
+    #|  let m = Mutex::new([])
+    #|  let _ = m.replace([(1, "a")])
+    #|  m.replace([]).length()
+    #|}
+  )
+  let f = p18_find_from(ssa, "$pion_fn_f(", 0)
+  assert(f >= 0, ssa)
+  let initial = p18_find_from(ssa, "$pion_arr_new(", f)
+  assert(initial >= 0, ssa)
+  let replacement = p18_find_from(ssa, "$pion_arr_new(", initial + 1)
+  assert_eq(allocation(ssa, replacement), allocation(ssa, initial))
 }

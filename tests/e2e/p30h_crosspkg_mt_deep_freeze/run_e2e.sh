@@ -32,16 +32,16 @@ pub fn EventQueue::new[Ev]() -> EventQueue[Ev] {
   EventQueue::{ q: Mutex::new([]) }
 }
 
-pub fn EventQueue::emit[Ev](self : EventQueue[Ev], ev : Ev) -> Unit {
-  self.q.with_lock(fn(q) { q.push(ev) })
+pub fn EventQueue::take[Ev](self : EventQueue[Ev]) -> Array[Ev] {
+  self.q.replace([])
 }
 
 pub struct WorkerCtx[Cmd, Ev] {
   events : EventQueue[Ev]
 }
 
-pub fn WorkerCtx::emit[Cmd, Ev](self : WorkerCtx[Cmd, Ev], ev : Ev) -> Unit {
-  self.events.emit(ev)
+pub fn WorkerCtx::take[Cmd, Ev](self : WorkerCtx[Cmd, Ev]) -> Array[Ev] {
+  self.events.take()
 }
 
 pub struct Worker[Cmd, Ev] {
@@ -150,8 +150,12 @@ enum Ev {
   NestedDone(NestedPayload)
 }
 
+fn emit(self : ui::WorkerCtx[Cmd, Ev], ev : Ev) -> Unit {
+  self.events.q.with_lock(fn(q) { q.push(ev) })
+}
+
 fn drain(self : ui::EventQueue[Ev]) -> Array[Ev] {
-  let batch : Array[Ev] = []
+  let batch : Array[Ev] = self.take()
   self.q.with_lock(fn(q) {
     let mut i = 0
     while i < q.length() {
@@ -190,7 +194,7 @@ pub fn main(world : World) -> Int {
                 let want = "cmd-" + id.to_string()
                 debug_assert(label == want, "cmd string mismatch")
                 let _ = cmd_ok.fetch_add(1)
-                ctx.emit(Ev::JobDone(id, "done-" + id.to_string()))
+                emit(ctx, Ev::JobDone(id, "done-" + id.to_string()))
               }
               Cmd::RunNested(p) => {
                 let want_tag = "tag-" + p.id.to_string()
@@ -202,7 +206,7 @@ pub fn main(world : World) -> Int {
                   tag: "out-tag-" + p.id.to_string(),
                   note: "out-note-" + p.id.to_string(),
                 }
-                ctx.emit(Ev::NestedDone(out_p))
+                emit(ctx, Ev::NestedDone(out_p))
               }
             }
           None => break
