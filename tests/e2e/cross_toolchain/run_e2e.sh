@@ -34,7 +34,7 @@ fail() {
   exit 1
 }
 
-HOST_TARGET="$("$PIONC" --version --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["target"])')"
+HOST_TARGET="$("$PIONC" --version --json | python3 -S -c 'import json,sys; print(json.load(sys.stdin)["target"])')"
 case "$HOST_TARGET" in
   amd64_sysv) FOREIGN=arm64 ;;
   *) FOREIGN=amd64_sysv ;;
@@ -74,7 +74,7 @@ EOF
 # ---------------------------------------------------------------- 1. specs
 EMPTY_BIN="$TMP_DIR/empty_bin"
 mkdir -p "$EMPTY_BIN"
-python3 - "$PIONC" "$EMPTY_BIN" "$PKG" "$TMP_DIR" <<'PYEOF' || fail "target specs and triple aliases"
+python3 -S - "$PIONC" "$EMPTY_BIN" "$PKG" "$TMP_DIR" <<'PYEOF' || fail "target specs and triple aliases"
 from concurrent.futures import ThreadPoolExecutor
 import json, os, subprocess, sys
 
@@ -146,7 +146,7 @@ if CC=cc PATH="$EMPTY_BIN" "$PIONC" build --target "$FOREIGN-gnu.2.28" -o "$TMP_
 fi
 grep -q 'E_TARGET_LIBC_NEEDS_ZIG' "$NO_TC_ERR" || fail "CC=cc + gnu.2.28: $(cat "$NO_TC_ERR")"
 MT_OUT="$(env -u CC -u CXX -u PION_ZIG PATH="$EMPTY_BIN" "$PIONC" build --target "$FOREIGN,$FOREIGN-musl" --out-dir "$TMP_DIR/mt_fail" --json "$PKG" 2>/dev/null || true)"
-printf '%s' "$MT_OUT" | python3 -c '
+printf '%s' "$MT_OUT" | python3 -S -c '
 import json, sys
 d = json.load(sys.stdin)
 assert d["ok"] is False, d
@@ -182,7 +182,7 @@ echo "[PASS] missing cross toolchain diagnostics"
 # ------------------------------------------------------- 3. option errors
 # --json / --out-dir make even one target a list of one.
 ONE="$("$PIONC" build --target "$HOST_TARGET" --json --out-dir "$TMP_DIR/one" "$PKG")" || fail "one-target --json: $ONE"
-printf '%s' "$ONE" | python3 -c '
+printf '%s' "$ONE" | python3 -S -c '
 import json, sys
 d = json.load(sys.stdin)
 assert d["ok"] and len(d["targets"]) == 1 and d["targets"][0]["ok"] and d["targets"][0]["output"] == "", d
@@ -195,7 +195,7 @@ MIXED_RC=$?
 set -e
 [ "$MIXED_RC" = 1 ] || fail "mixed multi-target build exit $MIXED_RC"
 [ "$(wc -l < "$TMP_DIR/mixed.out" | tr -d ' ')" = "1" ] || fail "mixed --json stdout is not one line: $(cat "$TMP_DIR/mixed.out")"
-python3 - "$TMP_DIR/mixed.out" "$HOST_TARGET" "$FOREIGN" <<'PYEOF' || fail "mixed --json: $(cat "$TMP_DIR/mixed.out")"
+python3 -S - "$TMP_DIR/mixed.out" "$HOST_TARGET" "$FOREIGN" <<'PYEOF' || fail "mixed --json: $(cat "$TMP_DIR/mixed.out")"
 import json, sys
 d = json.load(open(sys.argv[1]))
 host, foreign = d["targets"]
@@ -264,7 +264,7 @@ EOF
 printf '#include <xnosuch_e2e_header.h>\nint nat_glue(void) { return 1; }\n' > "$NAT/csrc/glue.c"
 printf 'fn main(w : World) -> Unit {\n  io_println(w, "nat")\n}\n' > "$NAT/main.pion"
 DJ="$(env -u CC -u CXX "$PIONC" doctor --target "$FOREIGN" --json "$NAT" || true)"
-printf '%s' "$DJ" | python3 -c '
+printf '%s' "$DJ" | python3 -S -c '
 import json, sys
 t = json.load(sys.stdin)["targets"][0]
 assert "link_flags" in t, t
@@ -322,7 +322,7 @@ CLEOF
     printf '[package]\nname = "plain"\nversion = "0.1.0"\n\n[link]\nc_sources = ["csrc/glue.c"]\n' > "$OL/plain/pion.toml"
     # olvl <log> <the one -O*/ /O* flag of every glue.c compile, "" for none> <flag never present> [<flag always present>]
     olvl() {
-      python3 - "$@" <<'PYEOF' || fail "c_sources optimization level ($1): $(head -3 "$1" 2>/dev/null)"
+      python3 -S - "$@" <<'PYEOF' || fail "c_sources optimization level ($1): $(head -3 "$1" 2>/dev/null)"
 import sys
 log, want, never = sys.argv[1], sys.argv[2], sys.argv[3]
 always = sys.argv[4] if len(sys.argv) > 4 else ""
@@ -374,7 +374,7 @@ case " \$* " in *" -c "*) echo "\$*" >> "\$MX_LOG" ;; esac
 exit 1
 FCEOF
     chmod +x "$OL/drv/fakecc"
-    python3 - "$PIONC" "$MX" "$OL/drv/fakecc" "$HOST_TARGET" <<'PYEOF' || fail "c_sources unwind-table matrix"
+    python3 -S - "$PIONC" "$MX" "$OL/drv/fakecc" "$HOST_TARGET" <<'PYEOF' || fail "c_sources unwind-table matrix"
 import os, subprocess, sys
 pionc, template, fake, host = sys.argv[1:5]
 UNW = {"linux": ["-fno-unwind-tables", "-fno-asynchronous-unwind-tables"], "apple": ["-fno-asynchronous-unwind-tables"]}
@@ -422,7 +422,7 @@ PYEOF
     # drv_rt_resolve_cflags); Apple targets do not.
     for at in android_arm64 android_x64; do
       ADJ="$(CC="$OL/drv/cc" "$PIONC" doctor --target "$at" --json)"
-      printf '%s' "$ADJ" | python3 -c '
+      printf '%s' "$ADJ" | python3 -S -c '
 import json, sys
 t = json.load(sys.stdin)["targets"][0]
 fl = t["rt_cflags"]
@@ -430,7 +430,7 @@ assert t["ready"] and "-ffunction-sections" in fl and "-fdata-sections" in fl, (
 ' || fail "Android runtime flags for $at: $ADJ"
     done
     IDJ="$(CC="$OL/drv/cc" "$PIONC" doctor --target ios_arm64 --json)"
-    printf '%s' "$IDJ" | python3 -c '
+    printf '%s' "$IDJ" | python3 -S -c '
 import json, sys
 t = json.load(sys.stdin)["targets"][0]
 fl = t["rt_cflags"]
@@ -459,7 +459,7 @@ EOF_CC
 chmod +x "$TMP_DIR/win-cc"
 CC="$TMP_DIR/win-cc" "$PIONC" build --target arm64_win --emit-staticlib "$TMP_DIR/win.a" \
   "$ROOT_DIR/benchmarks/pion/hello.pion"
-python3 - "$TMP_DIR/win.a" <<'PYEOF'
+python3 -S - "$TMP_DIR/win.a" <<'PYEOF'
 import sys
 a = open(sys.argv[1], 'rb').read()
 assert a[8:10] == b'/ '
@@ -472,7 +472,7 @@ PYEOF
 DIST="$TMP_DIR/dist"
 TARGETS="${PION_CROSS_E2E_TARGETS:-amd64_sysv-gnu.2.28,arm64-gnu.2.28,amd64_sysv-musl,amd64_win,arm64_win}"
 MULTI_JSON="$("$PIONC" build --target "$TARGETS" --out-dir "$DIST" --json "$PKG")" || fail "multi-target build: $MULTI_JSON"
-printf '%s' "$MULTI_JSON" | python3 -c '
+printf '%s' "$MULTI_JSON" | python3 -S -c '
 import json, sys
 d = json.load(sys.stdin)
 assert d["ok"] is True, d
@@ -481,7 +481,7 @@ assert names == sys.argv[1].split(","), names
 for t in d["targets"]:
     assert t["ok"] and t["bytes"] > 0 and t["exit_code"] == 0, t
 ' "$TARGETS" || fail "multi-target json: $MULTI_JSON"
-python3 - "$DIST" <<'PYEOF' || fail "artifact headers"
+python3 -S - "$DIST" <<'PYEOF' || fail "artifact headers"
 import os, struct, sys
 d = sys.argv[1]
 def elf(path, machine, static):
@@ -644,7 +644,7 @@ _flag_pids=""
 for t in $FLAG_TARGETS; do
   (
     DJ="$("$PIONC" doctor --target "$t" --json)"
-    printf '%s' "$DJ" | python3 -c '
+    printf '%s' "$DJ" | python3 -S -c '
 import json, sys
 t = json.load(sys.stdin)["targets"][0]
 assert t["ready"], t
@@ -695,7 +695,7 @@ case "$HOST_TARGET" in
     # and a `-gnu.2.28` floor binds the pre-2.29 symbol versions of
     # exp/log/pow and the SVID-wrapper asin/acos.
     libm_only_diff() {
-      python3 - "$1" "$2" <<'PYEOF'
+      python3 -S - "$1" "$2" <<'PYEOF'
 import re, sys
 a = open(sys.argv[1]).read().splitlines()
 b = open(sys.argv[2]).read().splitlines()
@@ -738,7 +738,7 @@ case "$HOST_TARGET" in
       fail "std/fetch probe: $HOST_TARGET-gnu.2.28 build"
     "$PIONC" build --target "$HOST_TARGET-musl" -o "$TMP_DIR/tls-musl" "$PROBE" ||
       fail "std/fetch probe: $HOST_TARGET-musl build"
-    python3 - "$TMP_DIR/tls-gnu" "$TMP_DIR/tls-musl" <<'PYEOF' || fail "std/fetch probe NEEDED entries"
+    python3 -S - "$TMP_DIR/tls-gnu" "$TMP_DIR/tls-musl" <<'PYEOF' || fail "std/fetch probe NEEDED entries"
 import struct, sys
 def needed(path):
     b = open(path, "rb").read()
@@ -803,7 +803,7 @@ PYEOF
     # The ports arrive through a FIFO the shell opens before Python starts: a
     # server that dies early closes it and `read` sees EOF.
     mkfifo "$TMP_DIR/tls_ports"
-    python3 -I "$TMP_DIR/tls_srv.py" "$TMP_DIR/tls_cert.pem" "$TMP_DIR/tls_key.pem" > "$TMP_DIR/tls_ports" &
+    python3 -SI "$TMP_DIR/tls_srv.py" "$TMP_DIR/tls_cert.pem" "$TMP_DIR/tls_key.pem" > "$TMP_DIR/tls_ports" &
     TLS_SRV=$!
     trap 'kill "$TLS_SRV" 2>/dev/null || true; rm -rf "$TMP_DIR"' EXIT
     HP="" TP=""

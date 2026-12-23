@@ -58,44 +58,18 @@ check_asm_target() {
   echo "  [asm OK] --target $tgt ($(wc -l < "$out_s" | tr -d ' ') lines)"
 }
 
-wait_bg_logs() {
-  _w_rc=0
-  _w_pids="$1"
-  _w_logs="$2"
-  for _w_pid in $_w_pids; do
-    if ! wait "$_w_pid"; then
-      _w_rc=1
-    fi
-  done
-  for _w_log in $_w_logs; do
-    cat "$_w_log"
-  done
-  return "$_w_rc"
-}
-
 echo "=== P29-A/B [1/4] --emit-asm across all 11 native targets ==="
-ASM_PIDS=""
-ASM_LOGS=""
-spawn_asm_target() {
-  _t="$1"
-  _p="$2"
-  _l="$TMP_DIR/asm_${_t}.log"
-  check_asm_target "$_t" "$_p" > "$_l" 2>&1 &
-  ASM_PIDS="$ASM_PIDS $!"
-  ASM_LOGS="$ASM_LOGS $_l"
-}
-spawn_asm_target arm64_apple   '(^|[[:space:]])ret($|[[:space:]])'
-spawn_asm_target amd64_apple   '(^|[[:space:]])(ret|retq)($|[[:space:]])'
-spawn_asm_target amd64_sysv    '(^|[[:space:]])(ret|retq)($|[[:space:]])'
-spawn_asm_target amd64_win     '(^|[[:space:]])(ret|retq)($|[[:space:]])'
-spawn_asm_target arm64_win     '(^|[[:space:]])ret($|[[:space:]])'
-spawn_asm_target arm64         '(^|[[:space:]])ret($|[[:space:]])'
-spawn_asm_target rv64          '(^|[[:space:]])(sd|ret)($|[[:space:]])'
-spawn_asm_target ios_arm64     '(^|[[:space:]])ret($|[[:space:]])'
-spawn_asm_target ios_sim_arm64 '(^|[[:space:]])ret($|[[:space:]])'
-spawn_asm_target android_arm64 '(^|[[:space:]])ret($|[[:space:]])'
-spawn_asm_target android_x64   '(^|[[:space:]])(ret|retq)($|[[:space:]])'
-wait_bg_logs "$ASM_PIDS" "$ASM_LOGS" || exit 1
+check_asm_target arm64_apple   '(^|[[:space:]])ret($|[[:space:]])'
+check_asm_target amd64_apple   '(^|[[:space:]])(ret|retq)($|[[:space:]])'
+check_asm_target amd64_sysv    '(^|[[:space:]])(ret|retq)($|[[:space:]])'
+check_asm_target amd64_win     '(^|[[:space:]])(ret|retq)($|[[:space:]])'
+check_asm_target arm64_win     '(^|[[:space:]])ret($|[[:space:]])'
+check_asm_target arm64         '(^|[[:space:]])ret($|[[:space:]])'
+check_asm_target rv64          '(^|[[:space:]])(sd|ret)($|[[:space:]])'
+check_asm_target ios_arm64     '(^|[[:space:]])ret($|[[:space:]])'
+check_asm_target ios_sim_arm64 '(^|[[:space:]])ret($|[[:space:]])'
+check_asm_target android_arm64 '(^|[[:space:]])ret($|[[:space:]])'
+check_asm_target android_x64   '(^|[[:space:]])(ret|retq)($|[[:space:]])'
 
 # ---------------------------------------------------------------------------
 # 2. --emit-staticlib (workspace package with Pion + c_sources) + C host call
@@ -228,51 +202,35 @@ IOS_O_174="$TMP_DIR/kernel_ios174.o"
 IOSSIM_O_16="$TMP_DIR/kernel_iossim16.o"
 IOSSIM_O_1821="$TMP_DIR/kernel_iossim1821.o"
 
-IOS_PIDS=""
-IOS_LOGS=""
-(
-  env -u PION_IOS_DEPLOYMENT_TARGET -u IPHONEOS_DEPLOYMENT_TARGET \
-    CC=/nonexistent-cc-must-not-run PION_RT_LIB="$RT_LIB" PION_CACHE_DIR="$CAS_DIR" \
-    "$PIONC" build --target ios_arm64 --emit-obj "$IOS_O_16" "$TMP_DIR/kernel.pion" &&
-  check_ios_macho "$IOS_O_16" 2 16.0
-) > "$TMP_DIR/ios_16.log" 2>&1 &
-IOS_PIDS="$IOS_PIDS $!"; IOS_LOGS="$IOS_LOGS $TMP_DIR/ios_16.log"
+env -u PION_IOS_DEPLOYMENT_TARGET -u IPHONEOS_DEPLOYMENT_TARGET \
+  CC=/nonexistent-cc-must-not-run PION_RT_LIB="$RT_LIB" PION_CACHE_DIR="$CAS_DIR" \
+  "$PIONC" build --target ios_arm64 --emit-obj "$IOS_O_16" "$TMP_DIR/kernel.pion"
+check_ios_macho "$IOS_O_16" 2 16.0
 
-(
-  env -u IPHONEOS_DEPLOYMENT_TARGET \
-    PION_IOS_DEPLOYMENT_TARGET=17.4 \
-    CC=/nonexistent-cc-must-not-run PION_RT_LIB="$RT_LIB" PION_CACHE_DIR="$CAS_DIR" \
-    "$PIONC" build --target ios_arm64 --emit-obj "$IOS_O_174" "$TMP_DIR/kernel.pion" &&
-  check_ios_macho "$IOS_O_174" 2 17.4
-) > "$TMP_DIR/ios_174.log" 2>&1 &
-IOS_PIDS="$IOS_PIDS $!"; IOS_LOGS="$IOS_LOGS $TMP_DIR/ios_174.log"
+env -u IPHONEOS_DEPLOYMENT_TARGET \
+  PION_IOS_DEPLOYMENT_TARGET=17.4 \
+  CC=/nonexistent-cc-must-not-run PION_RT_LIB="$RT_LIB" PION_CACHE_DIR="$CAS_DIR" \
+  "$PIONC" build --target ios_arm64 --emit-obj "$IOS_O_174" "$TMP_DIR/kernel.pion"
+check_ios_macho "$IOS_O_174" 2 17.4
 
-(
-  env -u PION_IOS_DEPLOYMENT_TARGET -u IPHONEOS_DEPLOYMENT_TARGET \
-    CC=/nonexistent-cc-must-not-run PION_RT_LIB="$RT_LIB" PION_CACHE_DIR="$CAS_DIR" \
-    "$PIONC" build --target ios_sim_arm64 --emit-obj "$IOSSIM_O_16" "$TMP_DIR/kernel.pion" &&
-  check_ios_macho "$IOSSIM_O_16" 7 16.0
-) > "$TMP_DIR/iossim_16.log" 2>&1 &
-IOS_PIDS="$IOS_PIDS $!"; IOS_LOGS="$IOS_LOGS $TMP_DIR/iossim_16.log"
+env -u PION_IOS_DEPLOYMENT_TARGET -u IPHONEOS_DEPLOYMENT_TARGET \
+  CC=/nonexistent-cc-must-not-run PION_RT_LIB="$RT_LIB" PION_CACHE_DIR="$CAS_DIR" \
+  "$PIONC" build --target ios_sim_arm64 --emit-obj "$IOSSIM_O_16" "$TMP_DIR/kernel.pion"
+check_ios_macho "$IOSSIM_O_16" 7 16.0
 
-(
-  env -u PION_IOS_DEPLOYMENT_TARGET \
-    IPHONEOS_DEPLOYMENT_TARGET=18.2.1 \
-    CC=/nonexistent-cc-must-not-run PION_RT_LIB="$RT_LIB" PION_CACHE_DIR="$CAS_DIR" \
-    "$PIONC" build --target ios_sim_arm64 --emit-obj "$IOSSIM_O_1821" "$TMP_DIR/kernel.pion" &&
-  check_ios_macho "$IOSSIM_O_1821" 7 18.2.1
-) > "$TMP_DIR/iossim_1821.log" 2>&1 &
-IOS_PIDS="$IOS_PIDS $!"; IOS_LOGS="$IOS_LOGS $TMP_DIR/iossim_1821.log"
+env -u PION_IOS_DEPLOYMENT_TARGET \
+  IPHONEOS_DEPLOYMENT_TARGET=18.2.1 \
+  CC=/nonexistent-cc-must-not-run PION_RT_LIB="$RT_LIB" PION_CACHE_DIR="$CAS_DIR" \
+  "$PIONC" build --target ios_sim_arm64 --emit-obj "$IOSSIM_O_1821" "$TMP_DIR/kernel.pion"
+check_ios_macho "$IOSSIM_O_1821" 7 18.2.1
 
 # Malformed iOS deployment target MUST fail fast instead of silently writing 16.0.
 if env -u IPHONEOS_DEPLOYMENT_TARGET PION_IOS_DEPLOYMENT_TARGET=garbage \
   CC=/nonexistent-cc-must-not-run PION_RT_LIB="$RT_LIB" PION_CACHE_DIR="$CAS_DIR" \
   "$PIONC" build --target ios_arm64 --emit-obj "$TMP_DIR/kernel_bad.o" "$TMP_DIR/kernel.pion" 2>/dev/null; then
-  wait_bg_logs "$IOS_PIDS" "$IOS_LOGS" || true
   echo "FAIL: malformed PION_IOS_DEPLOYMENT_TARGET=garbage unexpectedly succeeded" >&2
   exit 1
 fi
-wait_bg_logs "$IOS_PIDS" "$IOS_LOGS" || exit 1
 echo "  [direct Mach-O OK] ios_arm64 (16.0, 17.4) & ios_sim_arm64 (16.0, 18.2.1) with CC=/nonexistent + bad-ver rejected"
 
 # Verify multi-package parallel workspace (--jobs 2, DrvWsQbeOverlap + --obj-batch)

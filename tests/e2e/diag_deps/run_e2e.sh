@@ -24,15 +24,31 @@ fail() {
   exit 1
 }
 
+# Synthetic ELF/Mach-O/PE fixtures, readelf/objdump differentials and mutation
+# tests depend only on pionc's binary parsers; move them to Linux and the daily
+# macOS backstop. The merge queue keeps the host executable gate and std C glue
+# attribution (native-size).
+RUN_FORMAT=1
+RUN_HOST=1
+if [ "$(uname -s)" = Darwin ]; then
+  if [ "${PION_OFFLOAD_ONLY:-0}" = 1 ]; then
+    RUN_HOST=0
+  elif [ "${PION_DIAG_DEPS_ALL:-0}" != 1 ]; then
+    RUN_FORMAT=0
+  fi
+fi
+
 # Generate the shared inputs once. The host builds use a separate directory.
 FIXTURES="$TMP_DIR"
-python3 "$HERE/gen_bins.py" "$FIXTURES"
+if [ "$RUN_FORMAT" = 1 ]; then
+  python3 -S "$HERE/gen_bins.py" "$FIXTURES"
+fi
 
 format_cases() {
 TMP_DIR="$FIXTURES"
 
 E="$TMP_DIR/elf_dyn"
-python3 - "$PIONC" "$TMP_DIR" <<'PYEOF' || fail "diag deps format/gate cases"
+python3 -S - "$PIONC" "$TMP_DIR" <<'PYEOF' || fail "diag deps format/gate cases"
 import json, os, subprocess, sys
 
 pionc, tmp = sys.argv[1], sys.argv[2]
@@ -135,12 +151,12 @@ for args in "--max-bytes 1000 $TMP_DIR/not_a_binary.txt" "--max-bytes 100000 --d
 done
 # Structural mutations of real executables against readelf (Linux hosts with
 # readelf and a C compiler; a spread sample here, every variant locally).
-python3 "$HERE/diff_readelf.py" "$PIONC" "$TMP_DIR/diffre" "${PION_DIAG_DIFF_N:-400}" || fail "diag deps vs readelf"
-python3 "$HERE/diff_objdump_pe.py" "$PIONC" "$TMP_DIR/diffpe" "$TMP_DIR/pe_x64.exe" || fail "diag deps vs objdump (PE)"
+python3 -S "$HERE/diff_readelf.py" "$PIONC" "$TMP_DIR/diffre" "${PION_DIAG_DIFF_N:-400}" || fail "diag deps vs readelf"
+python3 -S "$HERE/diff_objdump_pe.py" "$PIONC" "$TMP_DIR/diffpe" "$TMP_DIR/pe_x64.exe" || fail "diag deps vs objdump (PE)"
 echo "[PASS] malformed ELF / Mach-O / PE inputs fail closed"
 
 NS="$("$PIONC" diag native-size --json "$TMP_DIR/pe_x64.exe")"
-printf '%s' "$NS" | python3 -c '
+printf '%s' "$NS" | python3 -S -c '
 import json, sys
 d = json.load(sys.stdin)
 assert d["ok"] and d["format"] == "pe32+" and d["symbol_bounds"] == "next_symbol", d
@@ -150,7 +166,7 @@ assert [(s["name"], s["bytes"]) for s in d["top_symbols"]] == [("aux_fn", 128), 
 printf '%s' "$NS" | grep -q '"analysis":"full"' || fail "native-size PE analysis kind: $NS"
 # A PE without a COFF symbol table (every Zig link): sections only, partial, with the reason.
 NS2="$("$PIONC" diag native-size --json "$TMP_DIR/pe_nosym.exe")" || fail "native-size PE without symbols: $NS2"
-printf '%s' "$NS2" | python3 -c '
+printf '%s' "$NS2" | python3 -S -c '
 import json, sys
 d = json.load(sys.stdin)
 assert d["ok"] and d["analysis"] == "partial" and "COFF symbol table" in d["reason"] and d["packages"] == [] and d["text_bytes"] == 256, d
@@ -176,7 +192,7 @@ ERR3="$("$PIONC" diag native-size --max-bytes 10 "$TMP_DIR/pe_x64.exe" 2>&1 >/de
 RC3=$?
 set -e
 [ "$RC" = 1 ] && printf '%s' "$OUT" | grep -q '^{"ok":false,"code":"E_DIAG_SIZE_BUDGET"' || fail "--max-bytes over budget: rc=$RC $OUT"
-[ "$RC2" = 1 ] && printf '%s' "$OUT2" | python3 -c '
+[ "$RC2" = 1 ] && printf '%s' "$OUT2" | python3 -S -c '
 import json, sys
 d = json.load(sys.stdin)
 assert d["ok"] is False and d["code"] == "E_DIAG_SIZE_BUDGET" and d["analysis"] == "unavailable" and d["max_bytes"] == 10 and d["total_bytes"] > 10, d
@@ -184,10 +200,10 @@ assert d["ok"] is False and d["code"] == "E_DIAG_SIZE_BUDGET" and d["analysis"] 
 [ "$RC3" = 1 ] && printf '%s' "$ERR3" | grep -q "^error\[E_DIAG_SIZE_BUDGET\]: .* is $PE_SIZE bytes, over --max-bytes 10" || fail "--max-bytes text: $ERR3"
 echo "[PASS] diag native-size --max-bytes gate (symbols present and stripped)"
 
+python3 -S "$HERE/mutate.py" "$PIONC" "$FIXTURES" || fail "diag mutation test"
 }
 
 host_cases() {
-python3 "$HERE/mutate.py" "$PIONC" "$FIXTURES" || fail "diag mutation test"
 # A real host executable passes the system-only gate.
 mkdir -p "$TMP_DIR/app"
 printf 'fn main(w : World) -> Unit {\n  io_println(w, "hi")\n}\n' > "$TMP_DIR/app/main.pion"
@@ -196,17 +212,17 @@ printf 'fn main(w : World) -> Unit {\n  io_println(w, "hi")\n}\n' > "$TMP_DIR/ap
 BIN="$TMP_DIR/app/hi.exe"
 [ -f "$BIN" ] || BIN="$TMP_DIR/app/hi"
 HOST_JSON="$("$PIONC" diag deps --json --allow-system "$BIN")" || fail "host build vs --allow-system: $HOST_JSON"
-printf '%s' "$HOST_JSON" | python3 -c '
+printf '%s' "$HOST_JSON" | python3 -S -c '
 import json, sys
 d = json.load(sys.stdin)
 assert d["ok"] and len(d["needed"]) >= 1, d
 if d["format"] == "elf64":
     assert d["glibc_max"] is None or d["glibc_max"].count(".") >= 1, d
 ' || fail "host deps: $HOST_JSON"
-case "$(printf '%s' "$HOST_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin)["format"])')" in
+case "$(printf '%s' "$HOST_JSON" | python3 -S -c 'import json,sys; print(json.load(sys.stdin)["format"])')" in
   pe32+) "$PIONC" diag native-size --json "$BIN" >/dev/null || fail "native-size on a MinGW PE build" ;;
 esac
-echo "[PASS] host executable: $(printf '%s' "$HOST_JSON" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d["format"], d["machine"], ",".join(d["needed"]), d["glibc_max"] or "")')"
+echo "[PASS] host executable: $(printf '%s' "$HOST_JSON" | python3 -S -c 'import json,sys; d=json.load(sys.stdin); print(d["format"], d["machine"], ",".join(d["needed"]), d["glibc_max"] or "")')"
 
 # native-size places the standard library's C glue (std/<pkg>/csrc) under
 # `<pkg> (native)`, never `<runtime>` / `<root>` / `<external>` (Linux and
@@ -244,7 +260,7 @@ fn main(w : World) -> Unit {
 PIONEOF
     "$PIONC" build --release -o "$TMP_DIR/glue/glue" "$TMP_DIR/glue" || fail "std glue app build"
     "$PIONC" diag native-size --json --top 100000 "$TMP_DIR/glue/glue" > "$TMP_DIR/glue/ns.json" || fail "native-size of the std glue app"
-    python3 - "$TMP_DIR/glue/ns.json" "$ROOT_DIR/std" <<'PYEOF' || fail "std C glue attribution"
+    python3 -S - "$TMP_DIR/glue/ns.json" "$ROOT_DIR/std" <<'PYEOF' || fail "std C glue attribution"
 import json, os, re, sys
 d = json.load(open(sys.argv[1]))
 # Every function name std/<pkg>/csrc defines (column-0 definitions).
@@ -288,5 +304,11 @@ PYEOF
 esac
 }
 
-e2e_pair format_cases host_cases
+if [ "$RUN_FORMAT" = 1 ] && [ "$RUN_HOST" = 1 ]; then
+  e2e_pair format_cases host_cases
+elif [ "$RUN_FORMAT" = 1 ]; then
+  format_cases
+else
+  host_cases
+fi
 echo "[SUMMARY] diag_deps: all sections PASS"

@@ -85,7 +85,7 @@ if command -v cygpath >/dev/null 2>&1; then
   PY_WASM_RT=${_w#*"$NL"}
 fi
 # The directories and generated files of 4.-11. (and the cache directory).
-python3 -E "$CHECKS_PY" fixtures "$PY_TMP"
+python3 -SE "$CHECKS_PY" fixtures "$PY_TMP"
 
 # Host abilities (each detected on its own).
 SYMLINKS=1
@@ -104,7 +104,7 @@ HAVE_NODE=0
 command -v node >/dev/null 2>&1 && HAVE_NODE=1
 
 # --- 1.-3. and 11. a)-d): the tables (Python, in the background, beside 4.-10.) ---
-python3 - "$PY_PIONC" "$PY_TMP" "$HAVE_NODE" "$PY_WASM_RT" "$SYMLINKS" > "$TMP_DIR/tables.log" 2>&1 <<'PY' &
+python3 -S - "$PY_PIONC" "$PY_TMP" "$HAVE_NODE" "$PY_WASM_RT" "$SYMLINKS" > "$TMP_DIR/tables.log" 2>&1 <<'PY' &
 import concurrent.futures as cf, hashlib, json, os, random, re, shutil, subprocess, sys
 pionc, tmp, have_node, wasm_rt = sys.argv[1], sys.argv[2], sys.argv[3] == "1", sys.argv[4]
 root = os.path.join(tmp, "tables")
@@ -1405,7 +1405,7 @@ text_of "$TMP_DIR/x1.out"
 [ "$OUT" = "one" ] || fail "request record fixture"
 # Truncated, altered or of another version: a plain miss that is rebuilt
 # (each mode on every record of the cache, then a build and run).
-python3 -E "$CHECKS_PY" damage "$PY_TMP" "$PY_PIONC" || fail "damaged request records"
+python3 -SE "$CHECKS_PY" damage "$PY_TMP" "$PY_PIONC" || fail "damaged request records"
 printf 'three' > "$XP/lib/src/word.txt"
 set +e
 IJ="$(PION_TEST_EMBED_REQS_MISMATCH=1 "$PIONC" build -o "$TMP_DIR/xi" "$XP/app" 2>&1)"
@@ -1483,7 +1483,7 @@ else
 fi
 
 # --- 4.-10.: the queued checks (7. included), then the ok lines -----------------------------
-python3 -E "$CHECKS_PY" verify "$PY_TMP" "$PY_PIONC" checks.tsv || fail "queued checks of 4.-10."
+python3 -SE "$CHECKS_PY" verify "$PY_TMP" "$PY_PIONC" checks.tsv || fail "queued checks of 4.-10."
 
 # --- 1.-3. and 11. a)-d): join the tables --------------------------------------------------
 if wait "$PY_PID"; then

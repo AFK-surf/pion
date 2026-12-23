@@ -908,6 +908,8 @@ sh "$ROOT_DIR/tests/e2e/p108_read_pair_and_byte_scan/run_e2e.sh" "$PIONC2"
 PION_P118_ALL=1 sh "$ROOT_DIR/tests/e2e/p118_qbe_jtbl_idx_and_widecmp/run_e2e.sh" "$PIONC2"
 # offload split: P29A fixed-target ELF and COFF objects. Keep the Darwin AR override, cross archives and Xcode links above.
 PION_P29A_ALL=1 sh "$ROOT_DIR/tests/e2e/p29a_multi_target/run_e2e.sh" "$PIONC2"
+# offload split: synthetic ELF/Mach-O/PE format, readelf/objdump differential, and mutation checks (PION_DIAG_DEPS_ALL). Host executable --allow-system and std C glue attribution stay above.
+PION_DIAG_DEPS_ALL=1 sh "$ROOT_DIR/tests/e2e/diag_deps/run_e2e.sh" "$PIONC2"
 # offload S: run_e2e.sh:454-526,7133-7143,8568-8594 check Bool conversions, trait dispatch SSA and shadowed constructor results across edits.
 PION_SHARD=3/6 sh "$ROOT_DIR/tests/e2e/wave_j1_soundness/run_e2e.sh" "$PIONC2"
 # P134: QBE generic eq/arith single-scan O(V+E) reverse propagation, canonical mono_pkg normalization & fail-closed ICE on unresolved bindings (4-mode native/wasm32 dev/release + frontend diag + backend ICE).
@@ -1059,7 +1061,7 @@ case "$MODE" in
     # site/run_e2e.sh is not in E2E_OFFLOAD (Chrome layout runs in site.yml),
     # so drop SITE_SKIP_LAYOUT=1 here to run the full site suite locally.
     awk '
-      FNR == NR { key = $0; sub(/^PION_P[0-9]+[A-Z]?_ALL=1 /, "", key); full[key] = 1; next }
+      FNR == NR { key = $0; sub(/^PION_(P[0-9]+[A-Z]?|DIAG_DEPS)_ALL=1 /, "", key); full[key] = 1; next }
       {
         line = $0
         sub(/^SITE_SKIP_LAYOUT=1 /, "", line)

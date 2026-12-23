@@ -58,7 +58,7 @@ fail() {
 [ -x "$QBE" ] || fail "QBE binary not found at $QBE"
 
 F="$TMP_DIR/fix"
-python3 -E "$DIR/gen_il.py" "$F"
+python3 -SE "$DIR/gen_il.py" "$F"
 [ "$(wc -l < "$F/expect.txt" | tr -d ' ')" -eq 14 ] || fail "expect.txt length"
 TARGETS="arm64_apple arm64 amd64_sysv amd64_win amd64_apple rv64"
 
@@ -68,7 +68,7 @@ check_targets() { # input SSA, output prefix, expectations
     "$QBE" -t "$T" -o "${2}_$T.s" "$1"
   done
   "$QBE" -t arm64_apple --obj -o "$2.o" "$1"
-  python3 -EB - "$DIR" "$2" "$3" $TARGETS <<'PYEOF'
+  python3 -SEB - "$DIR" "$2" "$3" $TARGETS <<'PYEOF'
 import sys
 directory, prefix, expect = sys.argv[1:4]
 sys.path.insert(0, directory)
@@ -82,7 +82,7 @@ PYEOF
 check_targets "$F/dispatch.ssa" "$TMP_DIR/d" "$F/expect.txt"
 "$QBE" -t amd64_sysv --obj -o "$TMP_DIR/d_sysv.o" "$F/dispatch.ssa"
 # The checker must reject tampered output.
-python3 -E - "$TMP_DIR/d_arm64_apple.s" "$TMP_DIR/d.o" "$TMP_DIR/d_rv64.s" "$TMP_DIR" <<'PYEOF'
+python3 -SE - "$TMP_DIR/d_arm64_apple.s" "$TMP_DIR/d.o" "$TMP_DIR/d_rv64.s" "$TMP_DIR" <<'PYEOF'
 import re, sys
 text, obj, rv64_text, out = open(sys.argv[1]).read(), open(sys.argv[2], 'rb').read(), open(sys.argv[3]).read(), sys.argv[4]
 s = text.index('\n_guarded:\n')
@@ -110,7 +110,7 @@ if not jt_m:
     raise SystemExit('FAIL: p122 no Ljt label in guarded')
 open(f'{out}/mut_e.s', 'w').write(text[:s] + body[:jt_m.start()] + jt_m.group(0) + 'Ljt999999:\n' + body[jt_m.end():] + text[e:])
 PYEOF
-python3 -EB - "$DIR" "$F/expect.txt" "$TMP_DIR" <<'PYEOF'
+python3 -SEB - "$DIR" "$F/expect.txt" "$TMP_DIR" <<'PYEOF'
 import sys
 directory, expect_path, tmp = sys.argv[1:4]
 sys.path.insert(0, directory)
@@ -164,7 +164,7 @@ else
     echo "NOTE: $CC_BIN -fsanitize=address,undefined unavailable; mutants unsanitized, no sanitized replay"
     mkdir -p "$Q/obj"
     printf '#define Deftgt T_amd64_sysv\n' > "$Q/config.h"
-    python3 -E - "$CC_BIN" "$ROOT_DIR/vendor/qbe" "$Q" <<'PYEOF'
+    python3 -SE - "$CC_BIN" "$ROOT_DIR/vendor/qbe" "$Q" <<'PYEOF'
 import glob, os, subprocess, sys
 from concurrent.futures import ThreadPoolExecutor
 cc, qbe_dir, out_dir = sys.argv[1:4]
@@ -207,9 +207,9 @@ fi
 [ "$(ls "$Q_OBJ_DIR"/*.o | wc -l | tr -d ' ')" -ge 20 ] || fail "sanitized QBE: objects missing"
 
 # 2. Compile once, then run each mutation in its own process.
-MUTS=$(python3 -E "$DIR/mk_mutants.py" "$ROOT_DIR/vendor/qbe/main.c" "$Q")
+MUTS=$(python3 -SE "$DIR/mk_mutants.py" "$ROOT_DIR/vendor/qbe/main.c" "$Q")
 qbe_with "$Q/main_mutants.c" "$Q/qbe_mutants"
-python3 -EB - "$DIR" "$Q/qbe_mutants" "$TMP_DIR" "$F" $MUTS <<'PYEOF'
+python3 -SEB - "$DIR" "$Q/qbe_mutants" "$TMP_DIR" "$F" $MUTS <<'PYEOF'
 import os, subprocess, sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -316,7 +316,7 @@ check_targets "$IN" "$TMP_DIR/vm" "$TMP_DIR/vm_expect.txt"
 
 # 5. ASan + UBSan QBE replay (bounded parallel).
 if [ -n "$SAN" ]; then
-  python3 -E - "$QBE" "$Q_BIN" "$TMP_DIR" "$F/dispatch.ssa" "$F/vm_dev.ssa" "$F/vm_release.ssa" <<'PYEOF'
+  python3 -SE - "$QBE" "$Q_BIN" "$TMP_DIR" "$F/dispatch.ssa" "$F/vm_dev.ssa" "$F/vm_release.ssa" <<'PYEOF'
 import os, subprocess, sys
 from concurrent.futures import ThreadPoolExecutor
 

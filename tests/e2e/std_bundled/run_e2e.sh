@@ -29,7 +29,7 @@ expect_not() {
 }
 # cas_counts <diag.json> -> "hit miss" of the native package objects.
 cas_counts() {
-  python3 -c 'import json, sys; c = json.load(open(sys.argv[1]))["cas"]; print(c["hit"], c["miss"])' "$1"
+  python3 -S -c 'import json, sys; c = json.load(open(sys.argv[1]))["cas"]; print(c["hit"], c["miss"])' "$1"
 }
 # run_cli <args...>: stdout, stderr and exit code into $W/c.out, c.err, c.rc.
 run_cli() {
@@ -148,7 +148,7 @@ set -e
 expect "$TB" '"failed":1' "test binary rebuilt against the upgraded std (no stale testbin hit)"
 FETCH_B="$(PION_SRC="$W/srcB" "$PIONC" fetch --json "$APP")"
 expect "$FETCH_B" "\"dir\":\"$W/srcB/std/os\"" "PION_SRC/std takes precedence"
-OS_A="$(printf '%s' "$FETCH" | python3 -c 'import json,sys; print([p["canon_id"] for p in json.load(sys.stdin)["packages"] if p["name"]=="os"][0])')"
+OS_A="$(printf '%s' "$FETCH" | python3 -S -c 'import json,sys; print([p["canon_id"] for p in json.load(sys.stdin)["packages"] if p["name"]=="os"][0])')"
 expect "$FETCH_B" "\"canon_id\":\"$OS_A\"" "canon_id of std os is independent of the std location"
 PION_SRC="$W/srcB" "$PIONC" build --locked --offline --diag-compile="$W/d4.json" -o "$W/c4" "$APP"
 set -- $(cas_counts "$W/d4.json"); [ "$2" = 0 ] || fail "rebuilt std: expected 0 miss, got $2"
@@ -255,7 +255,7 @@ printf 'import "zz"\nimport "zb"\n\npub fn f() -> Int {\n  zz::z() + zb::z()\n}\
 for order in "$PDUP/app $DUP" "$DUP $PDUP/app"; do
   # shellcheck disable=SC2086
   MT="$("$PIONC" check --json $order)"
-  printf '%s' "$MT" | python3 -c '
+  printf '%s' "$MT" | python3 -S -c '
 import json, sys
 ws = json.loads(sys.stdin.read()).get("warnings") or []
 got = [(w["code"], w["package"]) for w in ws]
@@ -344,7 +344,7 @@ set -e
 expect "$MJ" '"code":"E_TYPE_MISMATCH"' "std vs git http mismatch"
 expect "$MJ" 'std http' "mismatch names the std source"
 expect_not "$MJ" 'std|http' "mismatch does not print the raw source id"
-MFIX="$(printf '%s' "$MJ" | python3 -c 'import json, sys; print(" ".join(d.get("fixit", "") for d in json.load(sys.stdin)["diagnostics"]))')"
+MFIX="$(printf '%s' "$MJ" | python3 -S -c 'import json, sys; print(" ".join(d.get("fixit", "") for d in json.load(sys.stdin)["diagnostics"]))')"
 expect "$MFIX" 'http = { std = true }' "mismatch fixit suggests std = true"
 echo "std_bundled 12) update std dep, std root validation and fallback, std mismatch fixit: OK"
 }
@@ -389,7 +389,7 @@ pub fn main(world : World) -> Int {
 EOF
 CHK="$("$PIONC" check --json "$TLSAPP")"
 [ "$CHK" = '{"ok":true,"diagnostics":[]}' ] || fail "tls/http type interop: $CHK"
-HTTP_NODES="$("$PIONC" fetch --json "$TLSAPP" | python3 -c 'import json,sys; print(sum(1 for p in json.load(sys.stdin)["packages"] if p["name"]=="http"))')"
+HTTP_NODES="$("$PIONC" fetch --json "$TLSAPP" | python3 -S -c 'import json,sys; print(sum(1 for p in json.load(sys.stdin)["packages"] if p["name"]=="http"))')"
 [ "$HTTP_NODES" = 1 ] || fail "tls's ../http and http = { std = true } must be one node, got $HTTP_NODES"
 echo "std_bundled 4) tls -> http unified (std|http), types interoperate: OK"
 
@@ -578,14 +578,14 @@ case "$(uname -s)" in
     [ "$GRC" = 1 ] && [ "$GJRC" = 1 ] || fail "cli cwd in a deleted directory must exit 1, got $GRC / $GJRC"
     [ ! -s "$W/g.out" ] && [ ! -s "$W/gj.out" ] || fail "cli cwd failure wrote stdout"
     expect "$(cat "$W/g.err")" '^error: ..*' "cli cwd error goes to stderr as 'error: <message>'"
-    python3 -c 'import json, sys; d = json.loads(open(sys.argv[1], encoding="utf-8").read()); assert set(d) == {"error", "kind"} and d["kind"] == "not_found", d' "$W/gj.err" || fail "cli --json cwd error: $(cat "$W/gj.err")"
+    python3 -S -c 'import json, sys; d = json.loads(open(sys.argv[1], encoding="utf-8").read()); assert set(d) == {"error", "kind"} and d["kind"] == "not_found", d' "$W/gj.err" || fail "cli --json cwd error: $(cat "$W/gj.err")"
     # stdout is a pipe whose read end is closed before the program starts, so
     # its first write fails: a reader that went away is not an error (exit 0,
     # stderr empty), for a result and for the help text alike.
     # Any other failure to write stdout after a successful parse is reported
     # like the others: stdout a descriptor opened read-only gives EBADF ->
     # exit 1, and with --json one JSON object (kind "other") on stderr.
-    python3 - "$B" <<'PY' || fail "cli stdout write failures"
+    python3 -S - "$B" <<'PY' || fail "cli stdout write failures"
 import json, os, subprocess, sys
 b = sys.argv[1]
 def run(args, out):

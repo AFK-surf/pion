@@ -109,7 +109,7 @@ check_matrix() { # $1 asm, $2 label
   echo "[PASS] $2: matrix has $n negative-offset accesses"
 }
 
-python3 -I "$HERE/matrix.py" gen "$TMP_DIR/matrix.ssa"
+python3 -SI "$HERE/matrix.py" gen "$TMP_DIR/matrix.ssa"
 for t in arm64 arm64_apple; do
   "$QBE" -t "$t" -o "$TMP_DIR/addr_$t.s" "$HERE/addr.ssa"
   check_asm "$TMP_DIR/addr_$t.s" "$t text asm"
@@ -128,8 +128,8 @@ check_run() { # $1 label, $2 output
   echo "[PASS] $1 execution"
 }
 same_text() { # $1 obj a, $2 obj b, $3 label[, $4 text-nobti: a's text without its ELF bti c words]
-  python3 -I "$HERE/matrix.py" "${4:-text}" "$1" "$TMP_DIR/a.bin"
-  python3 -I "$HERE/matrix.py" text "$2" "$TMP_DIR/b.bin"
+  python3 -SI "$HERE/matrix.py" "${4:-text}" "$1" "$TMP_DIR/a.bin"
+  python3 -SI "$HERE/matrix.py" text "$2" "$TMP_DIR/b.bin"
   if ! cmp -s "$TMP_DIR/a.bin" "$TMP_DIR/b.bin"; then
     echo "FAIL: $3: executable bytes differ ($(wc -c < "$TMP_DIR/a.bin") vs $(wc -c < "$TMP_DIR/b.bin") B)" >&2
     cmp "$TMP_DIR/a.bin" "$TMP_DIR/b.bin" >&2 || true
@@ -138,8 +138,8 @@ same_text() { # $1 obj a, $2 obj b, $3 label[, $4 text-nobti: a's text without i
   echo "[PASS] $3: $(wc -c < "$TMP_DIR/a.bin" | tr -d ' ') B identical"
 }
 imm9_words() { # $1 obj
-  python3 -I "$HERE/matrix.py" text "$1" "$TMP_DIR/w.bin"
-  python3 -I "$HERE/matrix.py" imm9 "$TMP_DIR/w.bin"
+  python3 -SI "$HERE/matrix.py" text "$1" "$TMP_DIR/w.bin"
+  python3 -SI "$HERE/matrix.py" imm9 "$TMP_DIR/w.bin"
 }
 
 UNAME_M="$(uname -m)"
@@ -173,7 +173,7 @@ fi
 # Constant materialization (loadcon): every W/X logical immediate as
 # `orr rd, zr, #imm`, and the movz/movn edges; `w -65536` must be spelled
 # `movn w0, #65535` (a `mov` alias may assemble as movz ..., lsl #16).
-python3 -I "$HERE/matrix.py" consts "$TMP_DIR/consts.ssa"
+python3 -SI "$HERE/matrix.py" consts "$TMP_DIR/consts.ssa"
 for t in arm64 arm64_apple; do
   "$QBE" -t "$t" -o "$TMP_DIR/consts_$t.s" "$TMP_DIR/consts.ssa"
   if ! grep -qE 'movn[[:space:]]+w0, #65535$' "$TMP_DIR/consts_$t.s"; then
