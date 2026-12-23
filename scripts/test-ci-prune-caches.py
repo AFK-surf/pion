@@ -109,6 +109,23 @@ class Protection(unittest.TestCase):
         self.execute()
         self.assertEqual(self.fake.deleted, [7])
 
+    def test_retired_msys2_v1(self):
+        self.rows[30] = entry(30, "msys2-ucrt64-v1-gcc")
+        self.rows[31] = entry(31, "msys2-clangarm64-v1-clang")
+        self.rows[32] = entry(32, "msys2-ucrt64-v1-gcc", last_accessed_at=NEW)
+        self.rows[33] = entry(33, "msys2-clangarm64-v1-clang", ref="refs/pull/1/merge")
+        self.rows[34] = entry(34, "msys2-ucrt64-v1-other")
+        self.rows[35] = entry(35, "msys2-clangarm64-v3-clang")
+        candidates, keep = p.plan(self.rows, self.keys, CUTOFF)
+        self.assertEqual(set(candidates), {7, 30, 31})
+        self.assertEqual(keep[32], "recent")
+        self.assertEqual(keep[33], "other ref")
+        self.assertEqual(keep[34], "outside allowlist")
+        self.assertEqual(keep[35], "outside allowlist")
+        # Current v2 caches remain protected.
+        for i in (4, 5):
+            self.assertEqual(keep[i], "current toolchain")
+
     def test_generations(self):
         prefix = p.ZIG + "x64-e2e-v5-"
         for i in range(8, 12):
