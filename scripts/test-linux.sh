@@ -933,6 +933,8 @@ PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/wasm_test_batch/run_e2e.sh" "$PIONC"  
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/qbe_bswap_bytes/run_e2e.sh" "$PIONC"  # shard 0
 # pionc add / update against an offline git-index registry.
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/pkg_cli/run_e2e.sh" "$PIONC"  # shard 1
+# W2-2: external git/registry native code ([link*] / extern "C") denied by default unless allowed in root [native] allow_deps.
+PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/external_native_gate/run_e2e.sh" "$PIONC"  # shard 0
 PION_SHARD=2/5 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p91_test_runner_cli/run_e2e.sh" "$PIONC"  # shard 1
 # pionc install (path / git / registry).
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/pkg_install/run_e2e.sh" "$PIONC"  # shard 1

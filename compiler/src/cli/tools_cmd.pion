@@ -4944,7 +4944,13 @@ fn drv_run_add_cmd(world : World, args : Array[String]) -> Int {
   } else {
     None
   }
-  let ws = match drv_load_workspace_unlock_dep(world, lock_base, false, unlock_dep) {
+  let ws = match drv_load_workspace_unlock_dep(
+    world,
+    lock_base,
+    false,
+    unlock_dep,
+    enforce_native=false,
+  ) {
     Err(e) => {
       let mut msg = e
       if changed && !drv_restore_file(world, mf_path, true, text) {
@@ -4996,6 +5002,7 @@ fn drv_run_add_cmd(world : World, args : Array[String]) -> Int {
   } else {
     ""
   }
+  let native_req = ws.native_deps_requiring_approval
   if as_json {
     let sb = StringBuilder()
     sb.write_string("{\"ok\":true,\"action\":\"add\",\"package\":")
@@ -5012,7 +5019,32 @@ fn drv_run_add_cmd(world : World, args : Array[String]) -> Int {
     sb.write_string(if dev { "true" } else { "false" })
     sb.write_string(",\"changed\":")
     sb.write_string(if changed { "true" } else { "false" })
-    sb.write_string("}")
+    sb.write_string(",\"native_deps_requiring_approval\":[")
+    let mut nri = 0
+    while nri < native_req.length() {
+      if nri > 0 {
+        sb.write_string(",")
+      }
+      let f = native_req[nri]
+      sb.write_string("{\"package\":")
+      sb.write_string(json_quote(f.pkg_name))
+      sb.write_string(",\"source\":")
+      drv_json_write_str(sb, drv_format_source_id_human(f.source_id))
+      sb.write_string(",\"reasons\":")
+      drv_json_write_strs(sb, f.reasons)
+      if f.ignored_allow_manifests.length() > 0 {
+        sb.write_string(",\"ignored_allow_manifests\":")
+        drv_json_write_strs(sb, f.ignored_allow_manifests)
+      }
+      sb.write_string(",\"fix\":")
+      drv_json_write_str(
+        sb,
+        "add \"" + f.pkg_name + "\" to [native] allow_deps in root pion.toml",
+      )
+      sb.write_string("}")
+      nri = nri + 1
+    }
+    sb.write_string("]}")
     io_println(world, sb.to_string())
   } else {
     io_println(
@@ -5026,6 +5058,36 @@ fn drv_run_add_cmd(world : World, args : Array[String]) -> Int {
       (if locked.length() > 0 { " @ " + locked } else { "" }) +
       ")",
     )
+    if native_req.length() > 0 {
+      io_eprintln(
+        world,
+        "warning: external dependency native code requires explicit approval in root pion.toml (not written automatically):",
+      )
+      let allow_names : Array[String] = []
+      let mut nri = 0
+      while nri < native_req.length() {
+        let f = native_req[nri]
+        push_unique_lib(allow_names, f.pkg_name)
+        let mut line = "  - `" + f.pkg_name + "` (" + drv_format_source_id_human(f.source_id) + "): " + drv_join_char(f.reasons, ", ")
+        if f.ignored_allow_manifests.length() > 0 {
+          line = line + " [ignoring [native].allow_deps in non-root manifest " + drv_join_char(f.ignored_allow_manifests, ", ") + "]"
+        }
+        io_eprintln(world, line)
+        nri = nri + 1
+      }
+      let qsb = StringBuilder()
+      qsb.write_string("[")
+      let mut qi = 0
+      while qi < allow_names.length() {
+        if qi > 0 {
+          qsb.write_string(", ")
+        }
+        qsb.write_string(json_quote(allow_names[qi]))
+        qi = qi + 1
+      }
+      qsb.write_string("]")
+      io_eprintln(world, "add to root pion.toml:\n[native]\nallow_deps = " + qsb.to_string())
+    }
   }
   0
 }

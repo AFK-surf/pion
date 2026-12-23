@@ -2181,3 +2181,124 @@ test "isolated reruns preserve clean reports and annotate only recovered tests" 
     }
   }
 }
+
+///|
+test "[native] allow_deps parsing and LinkSpec native trigger detection" {
+  // Normal package root (deduplicates repeated entries in first-seen order).
+  let ok_pkg =
+    #|[package]
+    #|name = "app"
+    #|version = "0.1.0"
+    #|
+    #|[native]
+    #|allow_deps = ["ext_a", "ext_b", "ext_a"]
+  match parse_pion_toml(ok_pkg) {
+    Ok(m) => {
+      mf_check(m.native_allow_deps.length() == 2, "deduped allow_deps length")
+      mf_check(m.native_allow_deps[0] == "ext_a" && m.native_allow_deps[1] == "ext_b", "deduped allow_deps order")
+    }
+    Err(e) => panic("expected valid [native] on package root, got: " + e)
+  }
+
+  // Virtual workspace root (no [package]) is allowed to declare [native].
+  let ok_ws =
+    #|[workspace]
+    #|members = ["crates/app"]
+    #|
+    #|[native]
+    #|allow_deps = [
+    #|  "sqlite_ext",
+    #|  "zlib_ext",
+    #|]
+  match parse_pion_toml(ok_ws) {
+    Ok(m) => {
+      mf_check(m.is_workspace && m.name.length() == 0, "virtual workspace root")
+      mf_check(m.native_allow_deps.length() == 2 && m.native_allow_deps[0] == "sqlite_ext" && m.native_allow_deps[1] == "zlib_ext", "virtual ws allow_deps")
+    }
+    Err(e) => panic("expected valid [native] on virtual workspace root, got: " + e)
+  }
+
+  // Empty allow_deps list is valid.
+  match parse_pion_toml("[package]\nname = \"app\"\n[native]\nallow_deps = []\n") {
+    Ok(m) => mf_check(m.native_allow_deps.length() == 0, "empty allow_deps")
+    Err(e) => panic("expected empty allow_deps to parse, got: " + e)
+  }
+
+  // Reject wildcards, invalid names, empty strings, unknown keys, non-arrays, duplicate keys.
+  let bad_cases : Array[(String, String)] = [
+    ("[package]\nname = \"a\"\n[native]\nallow_deps = [\"*\"]\n", "wildcard"),
+    ("[package]\nname = \"a\"\n[native]\nallow_deps = [\"ext_*\"]\n", "wildcard"),
+    ("[package]\nname = \"a\"\n[native]\nallow_deps = [\"\"]\n", "invalid package name"),
+    ("[package]\nname = \"a\"\n[native]\nallow_deps = [\"bad/name\"]\n", "invalid package name"),
+    ("[package]\nname = \"a\"\n[native]\nother = [\"x\"]\n", "unknown key"),
+    ("[package]\nname = \"a\"\n[native]\nallow_deps = \"ext_a\"\n", "string array"),
+    ("[package]\nname = \"a\"\n[native]\nallow_deps = [\"a\"]\nallow_deps = [\"b\"]\n", "duplicate key"),
+    ("[package]\nname = \"a\"\n[native]\nallow_deps = [\"a\"]\n[native]\nallow_deps = [\"b\"]\n", "duplicate key"),
+  ]
+  let mut bi = 0
+  while bi < bad_cases.length() {
+    let (doc, needle) = bad_cases[bi]
+    match parse_pion_toml(doc) {
+      Ok(_) => panic("expected parse error containing `" + needle + "` for:\n" + doc)
+      Err(e) => mf_check(mf_has(e, needle), "expected `" + needle + "` in: " + e)
+    }
+    bi = bi + 1
+  }
+
+  // LinkSpec native trigger detection checks all 9 fields, target tables, test tables, and link.dep.*.
+  let empty_node = pkg_node_input_new("ext", "/tmp/ext", [], [], [])
+  mf_check(pkg_node_link_native_reasons(empty_node, true).length() == 0, "empty node has no triggers")
+
+  let full_spec = LinkSpec::{
+    libs: ["z"],
+    frameworks: ["CoreFoundation"],
+    search_paths: ["./lib"],
+    rpaths: ["@loader_path"],
+    objects: ["a.o"],
+    flags: ["-Wl,--as-needed"],
+    c_sources: ["c.c"],
+    cc_flags: ["-O2"],
+    rc_sources: ["r.rc"],
+  }
+  let all_reasons : Array[String] = []
+  link_spec_native_reasons(full_spec, "[link]", all_reasons)
+  mf_check(all_reasons.length() == 9, "all 9 LinkSpec fields trigger")
+
+  let mf_node_src =
+    #|[package]
+    #|name = "ext"
+    #|
+    #|[link.amd64_sysv]
+    #|flags = ["-lm"]
+    #|
+    #|[link.test]
+    #|libs = ["dl"]
+    #|
+    #|[link.dep.other]
+    #|cc_flags = ["-DFOO=1"]
+  let mf_node = match parse_pion_toml(mf_node_src) {
+    Ok(m) => m
+    Err(e) => panic("unexpected parse err: " + e)
+  }
+  let probe_node = PkgNodeInput::{
+    ..empty_node,
+    link_targets: mf_node.link_targets,
+    link_test_common: mf_node.link_test_common,
+    link_dep_cc_flags: mf_node.link_dep_cc_flags,
+  }
+  let prod_reasons = pkg_node_link_native_reasons(probe_node, false)
+  mf_check(
+    prod_reasons.length() == 2 &&
+    prod_reasons[0] == "[link.amd64_sysv].flags" &&
+    prod_reasons[1] == "[link.dep.other].cc_flags",
+    "prod reasons should exclude link.test",
+  )
+  let test_reasons = pkg_node_link_native_reasons(probe_node, true)
+  mf_check(
+    test_reasons.length() == 3 &&
+    test_reasons[0] == "[link.amd64_sysv].flags" &&
+    test_reasons[1] == "[link.test].libs" &&
+    test_reasons[2] == "[link.dep.other].cc_flags",
+    "test reasons should include link.test",
+  )
+}

@@ -136,6 +136,104 @@ pub fn link_spec_empty() -> LinkSpec {
 }
 
 ///|
+/// Appends every non-empty native link/compile field of `spec` under `section`
+/// (e.g. `[link].c_sources`) to `out` in fixed field order.
+pub fn link_spec_native_reasons(
+  spec : LinkSpec,
+  section : String,
+  out : Array[String],
+) -> Unit {
+  if spec.c_sources.length() > 0 {
+    out.push(section + ".c_sources")
+  }
+  if spec.rc_sources.length() > 0 {
+    out.push(section + ".rc_sources")
+  }
+  if spec.libs.length() > 0 {
+    out.push(section + ".libs")
+  }
+  if spec.frameworks.length() > 0 {
+    out.push(section + ".frameworks")
+  }
+  if spec.search_paths.length() > 0 {
+    out.push(section + ".search_paths")
+  }
+  if spec.rpaths.length() > 0 {
+    out.push(section + ".rpaths")
+  }
+  if spec.objects.length() > 0 {
+    out.push(section + ".objects")
+  }
+  if spec.flags.length() > 0 {
+    out.push(section + ".flags")
+  }
+  if spec.cc_flags.length() > 0 {
+    out.push(section + ".cc_flags")
+  }
+}
+
+///|
+/// Collects manifest-level native capability triggers for `node` across all
+/// `[link*]` tables (including `[link.test*]` when `include_test_links` is true)
+/// and non-empty `[link.dep.*]` `cc_flags`, in deterministic order.
+pub fn pkg_node_link_native_reasons(
+  node : PkgNodeInput,
+  include_test_links : Bool,
+) -> Array[String] {
+  let out : Array[String] = []
+  link_spec_native_reasons(node.link_common, "[link]", out)
+  link_spec_native_reasons(node.link_macos, "[link.macos]", out)
+  link_spec_native_reasons(node.link_linux, "[link.linux]", out)
+  link_spec_native_reasons(node.link_ios, "[link.ios]", out)
+  link_spec_native_reasons(node.link_android, "[link.android]", out)
+  link_spec_native_reasons(node.link_windows, "[link.windows]", out)
+  link_spec_native_reasons(node.link_wasm, "[link.wasm]", out)
+  let tks = node.link_targets.keys()
+  tks.sort()
+  let mut i = 0
+  while i < tks.length() {
+    match node.link_targets.get(tks[i]) {
+      Some(sp) => link_spec_native_reasons(sp, "[link." + tks[i] + "]", out)
+      None => ()
+    }
+    i = i + 1
+  }
+  if include_test_links {
+    link_spec_native_reasons(node.link_test_common, "[link.test]", out)
+    link_spec_native_reasons(node.link_test_macos, "[link.test.macos]", out)
+    link_spec_native_reasons(node.link_test_linux, "[link.test.linux]", out)
+    link_spec_native_reasons(node.link_test_ios, "[link.test.ios]", out)
+    link_spec_native_reasons(node.link_test_android, "[link.test.android]", out)
+    link_spec_native_reasons(node.link_test_windows, "[link.test.windows]", out)
+    link_spec_native_reasons(node.link_test_wasm, "[link.test.wasm]", out)
+    let ttks = node.link_test_targets.keys()
+    ttks.sort()
+    i = 0
+    while i < ttks.length() {
+      match node.link_test_targets.get(ttks[i]) {
+        Some(sp) => link_spec_native_reasons(sp, "[link.test." + ttks[i] + "]", out)
+        None => ()
+      }
+      i = i + 1
+    }
+  }
+  let dks = node.link_dep_cc_flags.keys()
+  dks.sort()
+  i = 0
+  while i < dks.length() {
+    match node.link_dep_cc_flags.get(dks[i]) {
+      Some(flags) =>
+        if flags.length() > 0 {
+          out.push("[link.dep." + dks[i] + "].cc_flags")
+        }
+      None => ()
+    }
+    i = i + 1
+  }
+  out
+}
+
+///|
 pub struct PackageManifest {
   name : String
   version : String
@@ -184,6 +282,10 @@ pub struct PackageManifest {
   /// `[targets]` file-level conditional compilation rules: normalized relative
   /// path -> non-empty array of valid target/group predicates (OR semantics).
   target_rules : Map[String, Array[String]]
+  /// `[native] allow_deps = [...]`: exact canonical `[package].name` allowlist
+  /// permitting external (`git` / registry) dependencies to use `[link*]` or
+  /// `extern "C"`. Effective only on the root (or root workspace) manifest.
+  native_allow_deps : Array[String]
 }
 
 ///|
@@ -1733,6 +1835,8 @@ pub fn parse_pion_toml(text : String) -> Result[PackageManifest, String] {
   let mut no_io_section = ""
   let mut saw_package = false
   let target_rules : Map[String, Array[String]] = Map([])
+  let native_allow_deps : Array[String] = []
+  let mut saw_native_allow_deps = false
   let mut is_workspace = false
   let workspace_members : Array[String] = []
   let workspace_default_members : Array[String] = []
@@ -1978,6 +2082,69 @@ pub fn parse_pion_toml(text : String) -> Result[PackageManifest, String] {
         return Err("pion.toml line " + start_line.to_string() + ": `build_bin` in [test] must be `true` or `false`")
       }
       test_build_bin = raw_val == "true"
+    } else if section == "native" {
+      if key != "allow_deps" {
+        return Err(
+          "pion.toml line " +
+          start_line.to_string() +
+          ": unknown key `" +
+          key +
+          "` in [native] (expected `allow_deps`)",
+        )
+      }
+      if saw_native_allow_deps {
+        return Err(
+          "pion.toml line " +
+          start_line.to_string() +
+          ": duplicate key `allow_deps` in [native]",
+        )
+      }
+      saw_native_allow_deps = true
+      if raw_val.length() == 0 || str_code_at(raw_val, 0) != 91 {
+        return Err(
+          "pion.toml line " +
+          start_line.to_string() +
+          ": [native].allow_deps must be a string array `[\"...\", ...]`",
+        )
+      }
+      match toml_parse_str_array(raw_val) {
+        Ok(vs) => {
+          let mut vi = 0
+          while vi < vs.length() {
+            let entry = vs[vi]
+            let mut has_wild = false
+            let mut ci = 0
+            while ci < entry.length() {
+              if str_code_at(entry, ci) == 42 {
+                has_wild = true
+                break
+              }
+              ci = ci + 1
+            }
+            if has_wild {
+              return Err(
+                "pion.toml line " +
+                start_line.to_string() +
+                ": wildcard `" +
+                entry +
+                "` is not allowed in [native].allow_deps; list exact package names",
+              )
+            }
+            if !manifest_valid_dep_name(entry) {
+              return Err(
+                "pion.toml line " +
+                start_line.to_string() +
+                ": invalid package name `" +
+                entry +
+                "` in [native].allow_deps",
+              )
+            }
+            push_unique_lib(native_allow_deps, entry)
+            vi = vi + 1
+          }
+        }
+        Err(e) => return Err("pion.toml line " + start_line.to_string() + ": " + e)
+      }
     } else if section == "link" {
       match toml_apply_link_key(link_common, section, key, raw_val) {
         Ok(_) => ()
@@ -2179,6 +2346,8 @@ pub fn parse_pion_toml(text : String) -> Result[PackageManifest, String] {
   if pkg_name.length() == 0 && !is_workspace {
     return Err("pion.toml: missing `[package]` `name = \"...\"`")
   }
+  // Note: `[native]` is intentionally allowed in a virtual workspace root so
+  // the workspace root holds the single `allow_deps` authorization list.
   if test_line > 0 && is_workspace && !saw_package {
     return Err(
       "pion.toml line " +
@@ -2266,6 +2435,7 @@ pub fn parse_pion_toml(text : String) -> Result[PackageManifest, String] {
     no_io_enabled: no_io_enabled,
     test_build_bin: test_build_bin,
     target_rules: target_rules,
+    native_allow_deps: native_allow_deps,
   })
 }
 

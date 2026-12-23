@@ -6689,6 +6689,15 @@ fn drv_load_workspace_dfs(
 }
 
 ///|
+struct DrvNativeDepFinding {
+  pkg_name : String
+  source_id : String
+  dir : String
+  reasons : Array[String]
+  ignored_allow_manifests : Array[String]
+}
+
+///|
 struct DrvWsLoad {
   nodes : Array[PkgNodeInput]
   lock : Array[LockEntry]
@@ -6700,6 +6709,189 @@ struct DrvWsLoad {
   manifest_texts : Map[String, String]
   scanned_dirs : Array[String]
   dir_snapshots : Map[String, String]
+  native_deps_requiring_approval : Array[DrvNativeDepFinding]
+}
+
+///|
+/// Scans a source file with the lexer to detect `extern "C" fn` declarations
+/// without matching comments or string literals. Guarded by a substring check
+/// so pure-Pion files pay zero lexing cost.
+fn drv_first_extern_c_in_source(path : String, src : String) -> Option[(Int, String)] {
+  if !src.contains("extern") {
+    return None
+  }
+  let toks = lex(path, src).tokens
+  let mut i = 0
+  while i + 2 < toks.length() {
+    match toks[i].kind {
+      KwExtern =>
+        match toks[i + 1].kind {
+          StringLit(abi) if abi == "C" =>
+            match toks[i + 2].kind {
+              KwFn => {
+                let fn_name = if i + 3 < toks.length() {
+                  match toks[i + 3].kind {
+                    Ident(nm) => nm
+                    _ => ""
+                  }
+                } else {
+                  ""
+                }
+                return Some((toks[i].span.line, fn_name))
+              }
+              _ => ()
+            }
+          _ => ()
+        }
+      _ => ()
+    }
+    i = i + 1
+  }
+  None
+}
+
+///|
+/// Collects every unapproved external (`git` / registry / external cache)
+/// dependency in `nodes` that declares `[link*]` / `[link.dep.*]` settings or
+/// any `extern "C" fn` in its compiled sources. Only `authority_mf` (the root
+/// package or enclosing root workspace manifest) may authorize entries via
+/// `[native].allow_deps`; entries on any other manifest are recorded as ignored.
+fn drv_collect_unapproved_native_deps(
+  world : World,
+  ctx : DrvGitCtx,
+  authority_mf : PackageManifest,
+  authority_mf_path : String,
+  nodes : Array[PkgNodeInput],
+  manifest_paths : Array[String],
+  manifest_texts : Map[String, String],
+  include_test_links : Bool,
+) -> Array[DrvNativeDepFinding] {
+  let findings : Array[DrvNativeDepFinding] = []
+  let auth_dir_canon = drv_canon_dir_cached(world, ctx.canon_memo, drv_parent_dir(authority_mf_path))
+  let mut parsed_nonroot = false
+  let nonroot_allows : Array[(String, Array[String])] = []
+  let mut ni = 0
+  while ni < nodes.length() {
+    let node = nodes[ni]
+    ni = ni + 1
+    if drv_starts_with(node.source_id, "std|") {
+      continue
+    }
+    let node_canon = drv_canon_dir_cached(world, ctx.canon_memo, node.dir)
+    let is_external = drv_starts_with(node.source_id, "git|") ||
+      drv_is_external_pkg(world, ctx, node_canon)
+    if !is_external {
+      continue
+    }
+    let pkg_name = node.declared_name
+    if drv_str_arr_contains(authority_mf.native_allow_deps, pkg_name) {
+      continue
+    }
+    let reasons = pkg_node_link_native_reasons(node, include_test_links)
+    let mut si = 0
+    while si < node.sources.length() && si < node.paths.length() {
+      match drv_first_extern_c_in_source(node.paths[si], node.sources[si]) {
+        Some((line, fn_name)) => {
+          let rel = pkg_rebase_rel_path(node.dir, node.paths[si])
+          let shown = if rel.length() > 0 { rel } else { node.paths[si] }
+          let label = if fn_name.length() > 0 {
+            "extern \"C\" fn " + fn_name + " at " + shown + ":" + line.to_string()
+          } else {
+            "extern \"C\" fn at " + shown + ":" + line.to_string()
+          }
+          reasons.push(label)
+          break
+        }
+        None => ()
+      }
+      si = si + 1
+    }
+    if reasons.length() == 0 {
+      continue
+    }
+    if !parsed_nonroot {
+      parsed_nonroot = true
+      let seen_mf : Map[String, Bool] = Map([])
+      let mut mi = 0
+      while mi < manifest_paths.length() {
+        let mp = drv_normalize_path(manifest_paths[mi])
+        let mp_dir_canon = drv_canon_dir_cached(world, ctx.canon_memo, drv_parent_dir(mp))
+        if mp_dir_canon != auth_dir_canon && !seen_mf.contains(mp) {
+          seen_mf.set(mp, true)
+          match drv_read_manifest_cached(world, manifest_texts, manifest_paths[mi]) {
+            Some(mmf) =>
+              if mmf.native_allow_deps.length() > 0 {
+                nonroot_allows.push((mp, mmf.native_allow_deps))
+              }
+            None => ()
+          }
+        }
+        mi = mi + 1
+      }
+    }
+    let ignored : Array[String] = []
+    let mut ai = 0
+    while ai < nonroot_allows.length() {
+      let (mp, allow_list) = nonroot_allows[ai]
+      if drv_str_arr_contains(allow_list, pkg_name) {
+        push_unique_lib(ignored, mp)
+      }
+      ai = ai + 1
+    }
+    drv_sort_strings_in_place(ignored)
+    findings.push(DrvNativeDepFinding::{
+      pkg_name: pkg_name,
+      source_id: node.source_id,
+      dir: node.dir,
+      reasons: reasons,
+      ignored_allow_manifests: ignored,
+    })
+  }
+  // Sort deterministically by (pkg_name, source_id).
+  let mut i = 1
+  while i < findings.length() {
+    let cur = findings[i]
+    let mut j = i - 1
+    while j >= 0 &&
+      (findings[j].pkg_name > cur.pkg_name ||
+      (findings[j].pkg_name == cur.pkg_name && findings[j].source_id > cur.source_id)) {
+      findings[j + 1] = findings[j]
+      j = j - 1
+    }
+    findings[j + 1] = cur
+    i = i + 1
+  }
+  findings
+}
+
+///|
+fn drv_format_native_denied_error(findings : Array[DrvNativeDepFinding]) -> String {
+  let sb = StringBuilder()
+  sb.write_string("E_EXTERNAL_NATIVE_DENIED: ")
+  let mut i = 0
+  while i < findings.length() {
+    if i > 0 {
+      sb.write_string("; ")
+    }
+    let f = findings[i]
+    sb.write_string("external dependency `")
+    sb.write_string(f.pkg_name)
+    sb.write_string("` (")
+    sb.write_string(drv_format_source_id_human(f.source_id))
+    sb.write_string(") requires native code authorization (")
+    sb.write_string(drv_join_char(f.reasons, ", "))
+    sb.write_string(")")
+    if f.ignored_allow_manifests.length() > 0 {
+      sb.write_string(" [ignoring [native].allow_deps in non-root manifest ")
+      sb.write_string(drv_join_char(f.ignored_allow_manifests, ", "))
+      sb.write_string("]")
+    }
+    sb.write_string("; add \"")
+    sb.write_string(f.pkg_name)
+    sb.write_string("\" to [native] allow_deps in root pion.toml")
+    i = i + 1
+  }
+  sb.to_string()
 }
 
 ///|
@@ -6814,8 +7006,22 @@ fn drv_load_workspace_unlock_dep(
   root_dir : String,
   unlock_all : Bool,
   unlock_dep : Option[ManifestDep],
+  enforce_native~ : Bool = true,
 ) -> Result[DrvWsLoad, String] {
-  drv_load_workspace_core(world, root_dir, unlock_all, "", unlock_dep, "", false, false, "", false, 2)
+  drv_load_workspace_core(
+    world,
+    root_dir,
+    unlock_all,
+    "",
+    unlock_dep,
+    "",
+    false,
+    false,
+    "",
+    false,
+    2,
+    enforce_native=enforce_native,
+  )
 }
 
 ///|
@@ -6861,6 +7067,7 @@ fn drv_load_workspace_core(
   no_write_lock : Bool,
   dev_mode : Int,
   all_ws_members~ : Bool = true,
+  enforce_native~ : Bool = true,
 ) -> Result[DrvWsLoad, String] {
   drv_load_workspace_core_ex(
     world,
@@ -6876,6 +7083,7 @@ fn drv_load_workspace_core(
     no_write_lock,
     dev_mode,
     all_ws_members=all_ws_members,
+    enforce_native=enforce_native,
   )
 }
 
@@ -7511,6 +7719,7 @@ fn drv_load_workspace_core_ex(
   no_write_lock : Bool,
   dev_mode : Int,
   all_ws_members~ : Bool = true,
+  enforce_native~ : Bool = true,
 ) -> Result[DrvWsLoad, String] {
   let root_mf_path = drv_join_path(drv_normalize_path(root_dir), "pion.toml")
   if !fs_exists(world, root_mf_path) {
@@ -8009,6 +8218,23 @@ fn drv_load_workspace_core_ex(
     }
     dup_i = dup_i + 1
   }
+  let (authority_mf, authority_mf_path) = match enclosing_ws {
+    Some(ws) => (ws.manifest, drv_normalize_path(drv_join_path(ws.root_dir, "pion.toml")))
+    None => (root_mf, drv_normalize_path(root_mf_path))
+  }
+  let native_deps_requiring_approval = drv_collect_unapproved_native_deps(
+    world,
+    ctx,
+    authority_mf,
+    authority_mf_path,
+    out,
+    manifest_paths,
+    manifest_texts,
+    dev_mode > 0,
+  )
+  if enforce_native && native_deps_requiring_approval.length() > 0 {
+    return Err(drv_format_native_denied_error(native_deps_requiring_approval))
+  }
   let final_lock : Array[LockEntry] = []
   let mut nl_i = 0
   while nl_i < ctx.new_lock.length() {
@@ -8093,6 +8319,7 @@ fn drv_load_workspace_core_ex(
     manifest_texts: manifest_texts,
     scanned_dirs: scanned_dirs,
     dir_snapshots: dir_snapshots,
+    native_deps_requiring_approval: native_deps_requiring_approval,
   })
 }
 

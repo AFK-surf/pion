@@ -348,6 +348,25 @@ pub fn greet(world : World) -> Unit {
 }
 ```
 
+### E_EXTERNAL_NATIVE_DENIED
+
+An external (`git` or registry) dependency declares native link/compile settings (`[link*]`, `[link.dep.*]`, or `[link.test*]` in test/lint/fetch/add loads) or an `extern "C" fn` declaration without being listed in the root `pion.toml` `[native] allow_deps`.
+
+Only the root package (or root workspace) manifest may grant native dependency authorization; `[native] allow_deps` entries inside transitive dependencies or workspace member manifests are ignored, and wildcards (`*`) are rejected. Review the dependency's native code and add its exact canonical `[package].name` to `[native] allow_deps` in root `pion.toml` (`std/*`, workspace members, and non-external local `path` dependencies are allowed without listing).
+
+```toml before
+[dependencies]
+ext_c = { git = "https://example.com/ext_c.git", rev = "0123456789abcdef0123456789abcdef01234567" }
+```
+
+```toml after
+[dependencies]
+ext_c = { git = "https://example.com/ext_c.git", rev = "0123456789abcdef0123456789abcdef01234567" }
+
+[native]
+allow_deps = ["ext_c"]
+```
+
 ### E_NO_IO_VIOLATION
 
 A `#no_io` / `#render_thread` function or closure inside it accepts `World` or calls a `World`-gated or filesystem IO operation.

@@ -2781,6 +2781,8 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
   - `E_UNKNOWN_PACKAGE`: importing or depending on an undeclared package (including a `[dev-dependencies]` entry imported under `build` / `run` / `check`, which never load them, and imported by a production file under `check --include-tests`).
   - `E_DEV_DEPENDENCY_IMPORT`: a non-`*_test.pion` file imports a `[dev-dependencies]` entry (reported by `pionc test` / `pionc lint`; the fix is moving it to `[dependencies]`).
   - `E_DUPLICATE_C_SYMBOL`: two `extern "C" fn ... { ... }` definitions across packages export the same C symbol name.
+  - `E_EXTERNAL_NATIVE_DENIED`: an external (`git` or registry) dependency declares native link/compile settings (`[link*]`, `[link.dep.*]`, or `[link.test*]` in test/lint/fetch/add loads) or an `extern "C" fn` declaration without being listed in the root `pion.toml` `[native] allow_deps`.
+    Only the root package (or root workspace) manifest may grant authorization; `[native] allow_deps` in non-root manifests is ignored.
   - `E_RESERVED_RUNTIME_SYM`: an `extern "C" fn` declaration (or `#wasm_import("pion_rt", ...)`) attempts to bind or export a reserved `libpionrt.a` World/OS I/O, clock, RC, managed allocation, concurrency, TLS, or raw string ABI symbol (`pion_world_*`, `pion_tcp_*`, `pion_poll_*`, `pion_sleep_ms`, `pion_fs_mmap_ro`, `pion_fs_write_atomic_bytes`, `pion_clock_monotonic_us`, `pion_rc_*`, `pion_destroy_obj`, `pion_alloc`, `pion_alloc_uninit`, `pion_str_from_cstr`, `pion_tl_*`, `pion_enter_mt`, `pion_once_call`, `pion_scope_*`, `pion_spawn*`, `pion_mutex_*`, `pion_chan_*`, `pion_vmap_*`).
     `pion_rt_trim`, `pion_rt_trim_thread`, `pion_rt_allocator_stats`, `pion_rt_allocator_slab_classes`, `pion_rt_allocator_slab_sample`, `pion_ptr_alloc`, and `pion_ptr_free` remain allowed as public runtime contracts.
   - `E_DUP_DEF`: duplicate top-level declaration, struct field, enum variant, trait/impl method, type parameter, non-wildcard (`_`) parameter name in a function, inherent/trait/impl method, `extern "C"` function, or closure, or duplicate non-wildcard (`_`) binding in a single `let (...)` tuple destructuring, `for idx, val in ...` loop, `match` arm pattern, or `is` pattern.
@@ -3258,6 +3260,9 @@ A self-contained, offline quick reference for agents writing Pion, compiled into
   [no_io]                       # alias: [render_thread]
   enabled = true                # every fn / method / impl method of the production sources is #no_io (default false)
 
+  [native]                      # root (or root workspace) allowlist for external git/registry native deps
+  allow_deps = ["ext_c"]        # exact canonical [package].name entries; wildcards (`*`) rejected
+
   [targets]
   "src/platform_native.pion" = ["native"]
   "src/platform_wasm.pion" = ["wasm32"]
@@ -3293,6 +3298,13 @@ A self-contained, offline quick reference for agents writing Pion, compiled into
   - `[test]` accepts only `build_bin = true|false` (default `false`;
     other keys or values are rejected with the line number);
     in a virtual workspace root (no `[package]`) it is an error, like `[no_io]` (each member declares its own). `build_bin = true` makes `pionc test` build the package's executable first and export its path to the tests (`PION_TEST_BIN`, §5.3). It changes no test binary and no CAS key (the executable has its own `bin/` key, as for `pionc build`).
+  - `[native]` authorizes external (`git` or registry, and their transitive subpackages inside the same checkout) dependencies that declare any non-empty `[link*]` field (`c_sources`, `rc_sources`, `libs`, `frameworks`, `search_paths`, `rpaths`, `objects`, `flags`, `cc_flags`), `[link.dep.*]` `cc_flags`, `[link.test*]` (in test/lint/fetch/add loads), or any `extern "C" fn` in their compiled sources.
+    Only `allow_deps` is accepted (a TOML string array; duplicate keys, non-arrays, invalid package names, and wildcards containing `*` are manifest errors; repeated entries are deduplicated).
+    It is permitted in a virtual workspace root (no `[package]`).
+    Only the root package (or enclosing root workspace) manifest grants authorization; `[native] allow_deps` declared in transitive dependencies or workspace member manifests is ignored.
+    Entries match the dependency's canonical `[package].name` (`declared_name`), not a local dependency alias.
+    `std/*`, the root package, workspace members, and non-external local `path` dependencies are always allowed without listing.
+    Missing authorization fails closed at workspace load time (before compilation, linking, or cache hits) with `E_EXTERNAL_NATIVE_DENIED` and the fix hint `add "<pkg>" to [native] allow_deps in root pion.toml`.
   - `[no_io]` (and its exact alias `[render_thread]`, which sets the same switch) accepts only `enabled = true|false` (other keys / values are rejected with the line number);
     declaring the table twice, or both `[no_io]` and `[render_thread]`, is an error, and so is declaring it in a virtual workspace root (no `[package]`), where it would apply to no package (each member declares its own). The driver lowers `enabled = true` exactly like `[verify]`, appending `#![no_io]` after the last line of each production source (after any `#![verify]`;
     no line / column shift;
@@ -3469,7 +3481,11 @@ A self-contained, offline quick reference for agents writing Pion, compiled into
   a bare `C:` is the drive root `C:/`, while `g:repo.git` is an scp-style remote). An empty `--registry ""` is `E_INVALID_ARGS`. Local paths are made absolute and normalized (`.`/`..` folded, byte for byte so UTF-8 directory names survive) before keying the mirror, so the same registry reached through a `pion.toml`-relative and a working-directory-relative path shares one mirror.
   `pionc update` keeps using the `registry` each dependency recorded in `pion.toml`.
 - **`pionc add [--json] [--dev] <name> (--std | --path <p> | --git <url> [--tag <t>|--rev <r>|--branch <b>] [--subdir <s>] | [--registry <url_or_path>]) [dir]`**: sets `[dependencies] <name>` (with `--dev`: `[dev-dependencies] <name>`) in `pion.toml` in place (only that line changes;
-  idempotent), resolves it into the shared cache and `pion.lock`, and prints `{"ok":true,"action":"add","package":"...","source":"path|git|registry|std","location":"...","version":"...","rev":"...","dev":bool,"changed":bool}`. Adding a name that already sits in the other table is an error (run `pionc remove` first). `--std` writes `<name> = { std = true }` (no network;
+  idempotent), resolves it into the shared cache and `pion.lock`, and prints `{"ok":true,"action":"add","package":"...","source":"path|git|registry|std","location":"...","version":"...","rev":"...","dev":bool,"changed":bool,"native_deps_requiring_approval":[...]}`.
+  Each entry of `native_deps_requiring_approval` names an unapproved external dependency requiring `[native] allow_deps` authorization (`package`, `source`, `reasons`, optional `ignored_allow_manifests`, `fix`);
+  human mode prints a warning with the exact `[native]` snippet on stderr, and `pionc add` never writes `allow_deps` automatically.
+  Adding a name that already sits in the other table is an error (run `pionc remove` first).
+  `--std` writes `<name> = { std = true }` (no network;
   `"location"` is the standard library package directory, `"version"` and `"rev"` are empty) and is exclusive with `--path` / `--git` / `--registry` (`E_INVALID_ARGS`);
   an unknown name or a missing standard library fails with `E_STD_UNKNOWN_PACKAGE` / `E_STD_NOT_FOUND` and restores `pion.toml`. Without `--path`/`--git` the registry is chosen as above (with `$PION_REGISTRY=off` and no other source: `{"ok":false,"code":"E_REGISTRY_DISABLED","error":"no source for ..."}`). A git source whose `pion.toml` declares another package name, an unknown registry package or a failed fetch print `{"ok":false,"error":"..."}` and restore `pion.toml` and `pion.lock` byte for byte.
 - **`pionc search [--json] [--offline] [--refresh] [--registry <url_or_path>] [--category <cat>] [query...]`**: lists the registry's packages.
