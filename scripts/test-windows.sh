@@ -435,8 +435,6 @@ echo "Windows ${WIN_ARCH} native self-host Stage 4: build=$((T_S4_1 - T_S4_0))ms
 
 S4_VER="$("$TMP_DIR/pionc_win_s4.exe" --version | tr -d '\r')"
 echo "$S4_VER"
-python3 "$ROOT_DIR/scripts/test-repro.py" "$TMP_DIR/pionc_win_s4.exe"
-CC="$CC" python3 "$ROOT_DIR/scripts/test-provenance.py" "$TMP_DIR/pionc_win_s4.exe"
 case "$S4_VER" in
   *"($WIN_QBE_T,"*) ;;
   *) echo "FAIL: Stage 4 pionc does not detect its host as $WIN_QBE_T: $S4_VER" >&2; exit 1 ;;
@@ -454,27 +452,9 @@ if ! cmp -s "$TMP_DIR/win_stage3.ssa" "$TMP_DIR/win_stage4.ssa"; then
   FP_B=5
 fi
 cmp "$TMP_DIR/win_stage${FP_A}.ssa" "$TMP_DIR/win_stage${FP_B}.ssa"
-# The text assembly of both stages must be identical too: two more QBE runs over
-# the whole compiler, overlapped with [5/5] and joined at its end.
-bg_task fp_asm "Stage ${FP_A} == Stage ${FP_B} assembly" sh -euc '
-  "$1" -t "$4" -o "$2.s" "$2.ssa" &
-  PA=$!
-  "$1" -t "$4" -o "$3.s" "$3.ssa" &
-  PB=$!
-  wait "$PA"
-  wait "$PB"
-  test -s "$2.s"
-  cmp "$2.s" "$3.s"
-' fp_asm "$OUT_DIR/qbe.exe" "$TMP_DIR/win_stage${FP_A}" "$TMP_DIR/win_stage${FP_B}" "$WIN_QBE_T"
 
 seg_mark "[4/5] Stage 4 (+ Stage 5 when the seed is stale)"
 echo "[PASS] Windows ${WIN_ARCH} (${WIN_QBE_T}) Native Self-Hosting Fixed-Point (Stage ${FP_A} == Stage ${FP_B} SSA BIT-FOR-BIT IDENTICAL)!"
-bg_task_join test_rt
-seg_mark "test_rt join"
-bg_task_join s3_smoke
-
-# p124 (arm64_win) joins here on both the --bootstrap-only and the full path
-bg_task_join p124
 
 cp "$TMP_DIR/pionc_win_s4.exe" "$OUT_DIR/pionc_win.exe"
 PIONC="$OUT_DIR/pionc_win.exe"
@@ -486,6 +466,24 @@ if [ "$MODE" = "bootstrap" ] && [ "${STAGE_TOOLCHAIN:-}" = true ]; then
   . "$ROOT_DIR/scripts/ci-overlap-stage.sh"
   start_stage "$OUT_DIR/pionc_win.exe"
 fi
+
+# The text assembly of both stages must be identical too: two more QBE runs over
+# the whole compiler, overlapped with [4.5/5] / [5/5] and joined before exit.
+bg_task fp_asm "Stage ${FP_A} == Stage ${FP_B} assembly" sh -euc '
+  "$1" -t "$4" -o "$2.s" "$2.ssa" &
+  PA=$!
+  "$1" -t "$4" -o "$3.s" "$3.ssa" &
+  PB=$!
+  wait "$PA"
+  wait "$PB"
+  test -s "$2.s"
+  cmp "$2.s" "$3.s"
+' fp_asm "$OUT_DIR/qbe.exe" "$TMP_DIR/win_stage${FP_A}" "$TMP_DIR/win_stage${FP_B}" "$WIN_QBE_T"
+
+# Both Stage 4 checks run in isolated temporary directories with private caches,
+# so overlap them with private staging, fp_asm and [4.5/5] (joined before exit).
+bg_task s4_repro "Stage 4 reproducibility" python3 "$ROOT_DIR/scripts/test-repro.py" "$TMP_DIR/pionc_win_s4.exe"
+bg_task s4_prov "Stage 4 provenance" env CC="$CC" python3 "$ROOT_DIR/scripts/test-provenance.py" "$TMP_DIR/pionc_win_s4.exe"
 
 echo "=== [4.5/5] Windows Multi-Unit Parallel direct_obj build --release (no --emit-ssa) ==="
 # Exercises the parallel `direct_obj && jobs > 1` `ssa_tmp/.pion_ws.*` write + concurrent
@@ -531,6 +529,12 @@ echo "[PASS] Windows ${WIN_ARCH} (${WIN_QBE_T}) multi-unit parallel direct_obj b
 seg_mark "[4.5/5] multi-unit parallel build"
 
 if [ "$MODE" = "bootstrap" ]; then
+  bg_task_join test_rt
+  seg_mark "test_rt join"
+  bg_task_join s3_smoke
+  bg_task_join p124
+  bg_task_join s4_repro
+  bg_task_join s4_prov
   bg_task_join fp_asm
   if [ "${PION_WIN_BOOTSTRAP_E2E:-0}" = 1 ]; then
     start_x64_package_tests
