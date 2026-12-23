@@ -4528,9 +4528,12 @@ fn drv_load_server_snapshot(
         ti = ti + 1
       }
       let base_parsed : Map[String, ParseResult] = Map([])
+      let cs_iface : Map[String, DrvCsIface] = Map([])
       let mut pi = 0
       while pi < base_rels.length() {
-        base_parsed.set(base_rels[pi], parse_source(base_paths[pi], base_sources[pi]))
+        let pr = parse_source(base_paths[pi], base_sources[pi])
+        base_parsed.set(base_rels[pi], pr)
+        cs_iface.set(base_paths[pi] + "\n" + base_sources[pi], drv_cs_iface_of_parse(pr))
         pi = pi + 1
       }
       Ok(DrvServerSnapshot::{
@@ -4557,7 +4560,7 @@ fn drv_load_server_snapshot(
         no_io_enabled: root_node.no_io_enabled,
         cs_answers: [],
         cs_bases: [],
-        cs_iface: Map([]),
+        cs_iface: cs_iface,
       })
     }
     None => {
@@ -4602,9 +4605,12 @@ fn drv_load_server_snapshot(
         }
       }
       let base_parsed : Map[String, ParseResult] = Map([])
+      let cs_iface : Map[String, DrvCsIface] = Map([])
       let mut pi = 0
       while pi < base_rels.length() {
-        base_parsed.set(base_rels[pi], parse_source(loaded.paths[pi], loaded.sources[pi]))
+        let pr = parse_source(loaded.paths[pi], loaded.sources[pi])
+        base_parsed.set(base_rels[pi], pr)
+        cs_iface.set(loaded.paths[pi] + "\n" + loaded.sources[pi], drv_cs_iface_of_parse(pr))
         pi = pi + 1
       }
       Ok(DrvServerSnapshot::{
@@ -4631,7 +4637,7 @@ fn drv_load_server_snapshot(
         no_io_enabled: false,
         cs_answers: [],
         cs_bases: [],
-        cs_iface: Map([]),
+        cs_iface: cs_iface,
       })
     }
   }
@@ -5040,25 +5046,98 @@ fn drv_cs_remember(snap : DrvServerSnapshot, a : DrvCsAnswer) -> Unit {
 }
 
 ///|
+/// Per-request work counters emitted when `PION_CHECK_SERVER_TRACE=1`.
+struct DrvCsStats {
+  mut parse_calls : Int
+  mut checked_files : Int
+  mut body_checked : Int
+}
+
+///|
+fn drv_cs_stats_new() -> DrvCsStats {
+  DrvCsStats::{ parse_calls: 0, checked_files: 0, body_checked: 0 }
+}
+
+///|
+fn drv_cs_parse_source(stats : Option[DrvCsStats], path : String, src : String) -> ParseResult {
+  match stats {
+    Some(s) => s.parse_calls = s.parse_calls + 1
+    None => ()
+  }
+  parse_source(path, src)
+}
+
+///|
+fn drv_cs_stats_suffix(stats : Option[DrvCsStats]) -> String {
+  match stats {
+    Some(s) =>
+      " parse_calls=" +
+      s.parse_calls.to_string() +
+      " checked_files=" +
+      s.checked_files.to_string() +
+      " body_checked=" +
+      s.body_checked.to_string()
+    None => ""
+  }
+}
+
+///|
+fn drv_cs_iface_of_parse(pr : ParseResult) -> DrvCsIface {
+  if pr.diagnostics.length() > 0 {
+    DrvCsIface::{ parse_ok: false, sig: "", extra: "" }
+  } else {
+    DrvCsIface::{ parse_ok: true, sig: emit_file_sig_entries(pr.file), extra: file_interface_extra(pr.file) }
+  }
+}
+
+///|
+fn drv_cs_iface_store(snap : DrvServerSnapshot, key : String, c : DrvCsIface) -> Unit {
+  if snap.cs_iface.length() > 4 * (snap.base_rels.length() + snap.test_rels.length() + 8) {
+    snap.cs_iface = Map([])
+  }
+  snap.cs_iface.set(key, c)
+}
+
+///|
+/// Records the interface strings of a freshly parsed, not-yet-checked file
+/// (never the AST) so comparing against a later clean base needs no re-parse.
+fn drv_cs_iface_seed(snap : DrvServerSnapshot, path : String, src : String, pr : ParseResult) -> Unit {
+  let key = path + "\n" + src
+  if snap.cs_iface.contains(key) {
+    return
+  }
+  drv_cs_iface_store(snap, key, drv_cs_iface_of_parse(pr))
+}
+
+///|
 /// The interface of `src` as file `path` (`DrvCsIface`), parsed once per
 /// path and text: the cache keeps the versions a session alternates between
 /// and starts over when it holds more than a few versions per file.
-fn drv_cs_iface(snap : DrvServerSnapshot, path : String, src : String) -> DrvCsIface {
+/// When `fresh_out` is `Some(m)` and this call parses `src` (cache miss),
+/// the fresh unchecked `SourceFile` is placed in `m` for the current request
+/// only so `drv_cs_check_against` can reuse it without parsing a second time.
+fn drv_cs_iface(
+  snap : DrvServerSnapshot,
+  path : String,
+  src : String,
+  stats : Option[DrvCsStats],
+  fresh_out : Option[Map[String, SourceFile]],
+) -> DrvCsIface {
   let key = path + "\n" + src
   match snap.cs_iface.get(key) {
     Some(c) => return c
     None => ()
   }
-  if snap.cs_iface.length() > 4 * (snap.base_rels.length() + snap.test_rels.length() + 8) {
-    snap.cs_iface = Map([])
+  let pr = drv_cs_parse_source(stats, path, src)
+  let c = drv_cs_iface_of_parse(pr)
+  drv_cs_iface_store(snap, key, c)
+  match fresh_out {
+    Some(m) =>
+      if c.parse_ok {
+        m.set(key, pr.file)
+      }
+    None => ()
   }
-  let pr = parse_source(path, src)
-  let c = if pr.diagnostics.length() > 0 {
-    DrvCsIface::{ parse_ok: false, sig: "", extra: "" }
-  } else {
-    DrvCsIface::{ parse_ok: true, sig: emit_file_sig_entries(pr.file), extra: file_interface_extra(pr.file) }
-  }
-  snap.cs_iface.set(key, c)
   c
 }
 
@@ -5168,9 +5247,11 @@ fn drv_cs_response(
 ///|
 /// The parse of active file `r` (path `p`, source `s`): a `files` overlay is
 /// parsed now, a file of the loaded package comes from the snapshot.
-fn drv_cs_parse(snap : DrvServerSnapshot, overlay_set : Map[String, Bool], r : String, p : String, s : String) -> ParseResult {
+fn drv_cs_parse(snap : DrvServerSnapshot, overlay_set : Map[String, Bool], r : String, p : String, s : String, stats : Option[DrvCsStats]) -> ParseResult {
   if overlay_set.contains(r) {
-    return parse_source(p, s)
+    let fresh = drv_cs_parse_source(stats, p, s)
+    drv_cs_iface_seed(snap, p, s, fresh)
+    return fresh
   }
   match snap.base_parsed.get(r) {
     Some(cached) => cached
@@ -5178,8 +5259,9 @@ fn drv_cs_parse(snap : DrvServerSnapshot, overlay_set : Map[String, Bool], r : S
       match snap.test_parsed.get(r) {
         Some(cached_t) => cached_t
         None => {
-          let fresh = parse_source(p, s)
+          let fresh = drv_cs_parse_source(stats, p, s)
           snap.test_parsed.set(r, fresh)
+          drv_cs_iface_seed(snap, p, s, fresh)
           fresh
         }
       }
@@ -5207,6 +5289,7 @@ fn drv_cs_try_selective(
   rels : Array[String],
   paths : Array[String],
   srcs : Array[String],
+  stats : Option[DrvCsStats],
 ) -> Result[Int, String] {
   if include_types {
     return Err("include_types")
@@ -5216,6 +5299,9 @@ fn drv_cs_try_selective(
   }
   let n = rels.length()
   let mut why = ""
+  // Request-local map of freshly parsed, unchecked dirty `SourceFile`s from
+  // `drv_cs_iface` misses; never stored in `snap` or reused across requests.
+  let fresh_files : Map[String, SourceFile] = Map([])
   for base in snap.cs_bases {
     if base.include_tests != include_tests || !drv_cs_same_strs(base.rels, rels) || !drv_cs_same_strs(base.paths, paths) {
       why = "file set"
@@ -5246,11 +5332,11 @@ fn drv_cs_try_selective(
     i = 0
     while i < n && same {
       if dirty[i] {
-        let now = drv_cs_iface(snap, paths[i], srcs[i])
+        let now = drv_cs_iface(snap, paths[i], srcs[i], stats, Some(fresh_files))
         if !now.parse_ok {
           return Err("parse")
         }
-        let was = drv_cs_iface(snap, paths[i], base.srcs[i])
+        let was = drv_cs_iface(snap, paths[i], base.srcs[i], stats, None)
         same = was.parse_ok && now.sig == was.sig && now.extra == was.extra
       }
       i = i + 1
@@ -5259,7 +5345,7 @@ fn drv_cs_try_selective(
       why = "interface"
       continue
     }
-    return drv_cs_check_against(world, snap, base, paths, srcs, dirty, n_dirty)
+    return drv_cs_check_against(world, snap, base, paths, srcs, dirty, n_dirty, stats, fresh_files)
   }
   Err(why)
 }
@@ -5274,14 +5360,27 @@ fn drv_cs_check_against(
   srcs : Array[String],
   dirty : Array[Bool],
   n_dirty : Int,
+  stats : Option[DrvCsStats],
+  fresh_files : Map[String, SourceFile],
 ) -> Result[Int, String] {
   let n = paths.length()
   let files : Array[SourceFile] = []
   let mut i = 0
   while i < n {
     // A fresh parse even of a file of the loaded package: a checked one may
-    // carry expansions of an earlier check.
-    files.push(if dirty[i] { parse_source(paths[i], srcs[i]).file } else { base.files[i] })
+    // carry expansions of an earlier check. Reuse the unchecked `SourceFile`
+    // parsed by `drv_cs_iface` in this same request when available.
+    files.push(
+      if dirty[i] {
+        let key = paths[i] + "\n" + srcs[i]
+        match fresh_files.get(key) {
+          Some(f) => f
+          None => drv_cs_parse_source(stats, paths[i], srcs[i]).file
+        }
+      } else {
+        base.files[i]
+      },
+    )
     i = i + 1
   }
   let (cr, _) = drv_tc(world, Some(fn() { drv_server_embed_env(world, snap) }), None, fn() {
@@ -5296,6 +5395,13 @@ fn drv_cs_check_against(
       base.peff,
     )
   })
+  match stats {
+    Some(s) => {
+      s.checked_files = s.checked_files + n_dirty
+      s.body_checked = s.body_checked + cr.tc.scale_p3_bodies.to_int()
+    }
+    None => ()
+  }
   if cr.diagnostics.length() > 0 {
     return Err("diagnostics")
   }
@@ -5929,12 +6035,13 @@ fn drv_run_check_server_cmd(
     let filter_sorted = if filter_mode == 2 { drv_merge_sort_strs(filter_list) } else { [] }
     let cs_trace = drv_env_str(world, "PION_CHECK_SERVER_TRACE") == "1"
     let cs_t0 = if cs_trace { clock_monotonic_us() } else { 0L }
+    let cs_stats : Option[DrvCsStats] = if cs_trace { Some(drv_cs_stats_new()) } else { None }
 
     // Early cut-off, level 0: the same request as an answered one.
     match drv_cs_find_answer(snap, include_tests, include_types, filter_mode, filter_sorted, sorted_rels, check_sources) {
       Some(a) => {
         if cs_trace {
-          io_eprintln(world, "[check-server] unchanged files=" + sorted_rels.length().to_string() + " us=" + (clock_monotonic_us() - cs_t0).to_string())
+          io_eprintln(world, "[check-server] unchanged files=" + sorted_rels.length().to_string() + " us=" + (clock_monotonic_us() - cs_t0).to_string() + drv_cs_stats_suffix(cs_stats))
         }
         drv_cs_remember(snap, a)
         let diags = drv_cs_embed_diags(world, snap, a)
@@ -5948,10 +6055,12 @@ fn drv_run_check_server_cmd(
     }
 
     // Early cut-off, level 1: only bodies changed against the last clean check.
-    match drv_cs_try_selective(world, snap, include_tests, include_types, sorted_rels, check_paths, check_sources) {
+    let mut cs_full_why = ""
+    let mut cs_after_us = 0L
+    match drv_cs_try_selective(world, snap, include_tests, include_types, sorted_rels, check_paths, check_sources, cs_stats) {
       Ok(n_dirty) => {
         if cs_trace {
-          io_eprintln(world, "[check-server] selective dirty=" + n_dirty.to_string() + " files=" + sorted_rels.length().to_string() + " us=" + (clock_monotonic_us() - cs_t0).to_string())
+          io_eprintln(world, "[check-server] selective dirty=" + n_dirty.to_string() + " files=" + sorted_rels.length().to_string() + " us=" + (clock_monotonic_us() - cs_t0).to_string() + drv_cs_stats_suffix(cs_stats))
         }
         let a = DrvCsAnswer::{
           include_tests: include_tests,
@@ -5971,10 +6080,12 @@ fn drv_run_check_server_cmd(
         }
         continue
       }
-      Err(why) =>
+      Err(why) => {
+        cs_full_why = why
         if cs_trace {
-          io_eprintln(world, "[check-server] full (" + why + ") files=" + sorted_rels.length().to_string() + " after_us=" + (clock_monotonic_us() - cs_t0).to_string())
+          cs_after_us = clock_monotonic_us() - cs_t0
         }
+      }
     }
 
     let parsed_files : Array[SourceFile] = []
@@ -5984,7 +6095,7 @@ fn drv_run_check_server_cmd(
     while si < sorted_rels.length() {
       let r = sorted_rels[si]
       let p = check_paths[si]
-      let pr = drv_cs_parse(snap, overlay_set, r, p, check_sources[si])
+      let pr = drv_cs_parse(snap, overlay_set, r, p, check_sources[si], cs_stats)
       let mut pdi = 0
       while pdi < pr.diagnostics.length() {
         parse_diags.push(pr.diagnostics[pdi])
@@ -6031,6 +6142,26 @@ fn drv_run_check_server_cmd(
       }
       c
     })
+
+    match cs_stats {
+      Some(s) => {
+        s.checked_files = s.checked_files + sorted_rels.length()
+        s.body_checked = s.body_checked + cr.tc.scale_p3_bodies.to_int()
+      }
+      None => ()
+    }
+    if cs_trace {
+      io_eprintln(
+        world,
+        "[check-server] full (" +
+        cs_full_why +
+        ") files=" +
+        sorted_rels.length().to_string() +
+        " after_us=" +
+        cs_after_us.to_string() +
+        drv_cs_stats_suffix(cs_stats),
+      )
+    }
 
     let types_json = if include_types {
       let tsb = StringBuilder()
