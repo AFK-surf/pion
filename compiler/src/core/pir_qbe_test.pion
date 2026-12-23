@@ -5295,10 +5295,13 @@ test "pir_rc_inc_mask_closure_and_tuple_batch" {
   // Generic closure with TParam capture: concrete object slots batched; `x : T` keeps `%tp_T` guarded per-slot retain.
   let gc6 = pir_test_extract_fn_ssa(nat, "$pion_fn_make_gen_clo6(")
   assert_true(gc6.contains("call $pion_rc_inc_mask(l %t") && gc6.contains("%tp_T") && gc6.contains("call $pion_rc_inc("), gc6)
-  // Ownership-transfer sites: flat array copy (`qbe_emit_flat_load_slots_rc`, slots {0, 1} = 3),
+  // Ownership-transfer sites: flat array copy uses two-phase same-pointer skip (`qbe_emit_flat_copy_slots_rc`),
   // sret tuple return (`qbe_emit_store_sret_val`, slots {0, 1} = 3), and branch-into-tuple-slots (slots {0, 1} = 3).
   let fc = pir_test_extract_fn_ssa(nat, "$pion_fn_flat_copy(")
-  assert_true(fc.contains("call $pion_rc_inc_mask(l %t") && fc.contains(", l 3)"), fc)
+  assert_true(!fc.contains(" =l xor ") && !fc.contains("rc_inc_mask(") && fc.contains(" =w ceql ") && fc.contains("@flat_i_do") && fc.contains("@flat_d_do"), fc)
+  let fc_inc = fc.index_of("call $pion_rc_inc(")
+  let fc_dec = fc.index_of("call $pion_rc_dec(")
+  assert_true(fc_inc >= 0 && fc_dec >= 0 && fc_dec > fc_inc, fc)
   let st = pir_test_extract_fn_ssa(nat, "$pion_fn_make_sret_tup(")
   assert_true(st.contains("call $pion_rc_inc_mask(l %__sret, l 3)"), st)
   let bt = pir_test_extract_fn_ssa(nat, "$pion_fn_branch_tup(")
@@ -12665,4 +12668,415 @@ test "inline struct Option[8B] cross-package layout isolation and private packed
     let gl = pir_test_extract_fn_ssa(pair.2, "fn_get_label(")
     assert_true(gl.length() > 0 && gl.contains("add %p0, 16") && !gl.contains("add %p0, 8"), lbl + " io8_app::get_label must read offset 16:\n" + gl)
   }
+}
+
+///|
+struct FvspStyle {
+  name : String
+  fg : Int
+}
+
+///|
+struct FvspHost {
+  mut style : FvspStyle
+}
+
+///|
+val struct FvspCell {
+  text : String
+  width : Int
+  style : FvspStyle
+}
+
+///|
+val struct FvspOneRc {
+  text : String
+  width : Int
+}
+
+///|
+val struct FvspFiveRc {
+  a : String
+  b : String
+  c : String
+  d : String
+  e : String
+}
+
+///|
+struct FvspBox {
+  child : String
+  tag : Int
+}
+
+///|
+val struct FvspAliasPair {
+  a : FvspBox
+  b : String
+}
+
+///|
+fn fvsp_mutate_host(h : FvspHost, repl : FvspStyle) -> Int {
+  h.style = repl
+  7
+}
+
+///|
+fn fvsp_side_effect_pair(a : String, b : String) -> Int {
+  (a + b).length()
+}
+
+///|
+fn fvsp_dyn(a : String, b : String) -> String {
+  let sb = StringBuilder::new()
+  sb.write_string(a)
+  sb.write_string(b)
+  sb.to_string()
+}
+
+///|
+val struct FvspEqCell {
+  text : String
+  flag : Bool
+}
+
+///|
+struct FvspEqTrig {
+  arr : Array[FvspEqCell]
+  id : Int
+  grow : Bool
+}
+
+///|
+impl Eq for FvspEqTrig {
+  fn equal(a : FvspEqTrig, b : FvspEqTrig) -> Bool {
+    if a.grow {
+      let mut i = 0
+      while i < 64 {
+        a.arr.push(FvspEqCell::{ text: fvsp_dyn("p_", i.to_string()), flag: false })
+        i = i + 1
+      }
+    }
+    a.id == b.id
+  }
+}
+
+///|
+test "flat val struct same-pointer RC skip: dual-target SSA + negative side-effect/owned guards" {
+  let src =
+    #|pub struct Style { name : String; fg : Int }
+    #|pub struct Host { mut style : Style }
+    #|pub val struct Cell { text : String; width : Int; style : Style }
+    #|pub val struct OneRc { text : String; width : Int }
+    #|pub val struct FiveRc { a : String; b : String; c : String; d : String; e : String }
+    #|pub val struct EqCell { text : String; flag : Bool }
+    #|pub val struct OptCell { text : String; width : Int; tag : Option[Int] }
+    #|pub val struct ScalarPt { x : Int; y : Int }
+    #|pub struct EqTrig { arr : Array[EqCell]; id : Int }
+    #|impl Eq for EqTrig { fn equal(a : EqTrig, b : EqTrig) -> Bool { a.arr.clear(); a.id == b.id } }
+    #|pub fn mutate_host(h : Host, r : Style) -> Int { h.style = r; 3 }
+    #|pub fn path_a_2(arr : Array[Cell], i : Int, v : Cell) -> Unit {
+    #|  arr[i] = v
+    #|}
+    #|pub fn path_a_1(arr : Array[OneRc], i : Int, v : OneRc) -> Unit {
+    #|  arr[i] = v
+    #|}
+    #|pub fn path_a_5(arr : Array[FiveRc], i : Int, v : FiveRc) -> Unit {
+    #|  arr[i] = v
+    #|}
+    #|pub fn path_b_lit(arr : Array[Cell], i : Int, s : String, st : Style) -> Unit {
+    #|  arr[i] = Cell::{ text: s, width: 1, style: st }
+    #|}
+    #|pub fn path_b_field(arr : Array[Cell], i : Int, ch : String, h : Host) -> Unit {
+    #|  arr[i] = Cell::{ text: ch, width: 1, style: h.style }
+    #|}
+    #|pub fn path_b_neg_se(arr : Array[Cell], i : Int, h : Host, r : Style, st : Style) -> Unit {
+    #|  arr[i] = Cell::{ text: h.style.name, width: mutate_host(h, r), style: st }
+    #|}
+    #|pub fn path_b_neg_concat(arr : Array[Cell], i : Int, s : String, s1 : String, s2 : String, st : Style) -> Unit {
+    #|  arr[i] = Cell::{ text: s, width: (s1 + s2).length(), style: st }
+    #|}
+    #|pub fn path_b_owned_mix(arr : Array[Cell], i : Int, s1 : String, s2 : String, st : Style) -> Unit {
+    #|  arr[i] = Cell::{ text: s1 + s2, width: 1, style: st }
+    #|}
+    #|pub fn path_b_p1_eq(arr : Array[EqCell], x : EqTrig, y : EqTrig, s : String) -> Int {
+    #|  let prev = arr[0].text.length()
+    #|  arr[0] = EqCell::{ text: s, flag: x == y }
+    #|  prev
+    #|}
+    #|pub fn path_b_p1_form_a(arr : Array[EqCell], i : Int, x : EqTrig, y : EqTrig, s : String) -> Int {
+    #|  let prev = arr[i].text.length()
+    #|  let b = x == y
+    #|  arr[i] = EqCell::{ text: s, flag: b }
+    #|  prev
+    #|}
+    #|pub fn path_b_p1_form_b(arr : Array[EqCell], x : EqTrig, y : EqTrig, s : String) -> Int {
+    #|  let prev = arr[5].text.length()
+    #|  arr[0] = EqCell::{ text: s, flag: x == y }
+    #|  arr[5] = EqCell::{ text: s, flag: false }
+    #|  prev
+    #|}
+    #|pub fn hot_loop_bce_rc(arr : Array[OptCell], s : String) -> Unit {
+    #|  let mut i = 0
+    #|  while i < arr.length() {
+    #|    let w = if i % 2 == 0 { 1 } else { i.to_int64().to_int() }
+    #|    arr[i] = OptCell::{ text: s, width: w, tag: Some(i) }
+    #|    i = i + 1
+    #|  }
+    #|}
+    #|pub fn hot_loop_bce_scalar(arr : Array[ScalarPt]) -> Unit {
+    #|  let mut i = 0
+    #|  while i < arr.length() {
+    #|    arr[i] = ScalarPt::{ x: if i % 2 == 0 { i } else { i + 1 }, y: i.to_byte().to_int() }
+    #|    i = i + 1
+    #|  }
+    #|}
+  let prev = qbe_pir_is_enabled()
+  qbe_set_pir_enabled(true)
+  let cr = check_source_files_full("fvsp_ssa", ["fvsp_ssa.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let nat = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "amd64_sysv").ssa
+  let wasm = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "wasm32").ssa
+  qbe_set_pir_enabled(prev)
+  for pair in [("native", nat), ("wasm32", wasm)] {
+    let lbl = pair.0
+    let ssa = pair.1
+    // Path A (2 RC slots): no redundant xor/@flat_rc_chg; per-slot ceql + Phase 1 rc_inc before Phase 3 rc_dec.
+    let pa2 = pir_test_extract_fn_ssa(ssa, "fn_path_a_2(")
+    assert_true(!pa2.contains(" =l xor ") && !pa2.contains("@flat_rc_chg") && !pa2.contains("rc_inc_mask("), lbl + " path_a_2:\n" + pa2)
+    assert_true(pa2.contains(" =w ceql ") && pa2.contains("@flat_i_do") && pa2.contains("@flat_d_do"), lbl + " path_a_2:\n" + pa2)
+    let pa2_inc = pa2.index_of("call $pion_rc_inc(")
+    let pa2_dec = pa2.index_of("call $pion_rc_dec(")
+    assert_true(pa2_inc >= 0 && pa2_dec >= 0 && pa2_dec > pa2_inc, lbl + " path_a_2 Phase 1 inc must precede Phase 3 dec:\n" + pa2)
+    if lbl == "native" {
+      assert_true(pa2.contains(" =l sub %p0, 24") && pa2.contains(" =w loaduw ") && pa2.contains(" =w ceqw ") && pa2.contains("call $pion_rc_freeze("), lbl + " path_a_2 freeze guard:\n" + pa2)
+    }
+    // Path A (1 RC slot): single @flat_rc_chg branch skips inc/freeze/storel/dec.
+    let pa1 = pir_test_extract_fn_ssa(ssa, "fn_path_a_1(")
+    assert_true(pa1.contains(" =w ceql ") && !pa1.contains(" =l xor ") && !pa1.contains("@flat_i_do") && !pa1.contains("@flat_d_do"), lbl + " path_a_1:\n" + pa1)
+    assert_true(pa1.contains("\n@flat_rc_chg") && pa1.contains("\n@flat_rc_done"), lbl + " path_a_1:\n" + pa1)
+    let pa1_chg = pa1.split("\n@flat_rc_chg")[1]
+    let pa1_inc = pa1_chg.index_of("call $pion_rc_inc(")
+    let pa1_st = pa1_chg.index_of("storel ")
+    let pa1_dec = pa1_chg.index_of("call $pion_rc_dec(")
+    assert_true(pa1_inc >= 0 && pa1_st >= 0 && pa1_dec >= 0 && pa1_st > pa1_inc && pa1_dec > pa1_st, lbl + " path_a_1 inc < storel < dec inside @flat_rc_chg:\n" + pa1)
+    if lbl == "native" {
+      assert_true(pa1_chg.contains(" =l sub %p0, 24") && pa1_chg.contains(" =w loaduw ") && pa1_chg.contains(" =w ceqw ") && pa1_chg.contains("call $pion_rc_freeze("), lbl + " path_a_1 freeze guard:\n" + pa1)
+    }
+    // Path A (> 4 RC slots): no outer xor fast-skip, still per-slot ceql + inc before dec.
+    let pa5 = pir_test_extract_fn_ssa(ssa, "fn_path_a_5(")
+    assert_true(!pa5.contains(" =l xor ") && !pa5.contains("@flat_rc_chg") && pa5.contains(" =w ceql "), lbl + " path_a_5:\n" + pa5)
+    let pa5_inc = pa5.index_of("call $pion_rc_inc(")
+    let pa5_dec = pa5.index_of("call $pion_rc_dec(")
+    assert_true(pa5_inc >= 0 && pa5_dec >= 0 && pa5_dec > pa5_inc && pa5.split("call $pion_rc_dec(")[0].split("call $pion_rc_inc(").length() == 6, lbl + " path_a_5 all 5 inc < first dec:\n" + pa5)
+    // Path B (2 deferred RC slots): no redundant xor/@flat_rc_chg; per-slot ceql + inc before dec + native freeze guard.
+    for fn_nm in ["fn_path_b_lit(", "fn_path_b_field("] {
+      let pb = pir_test_extract_fn_ssa(ssa, fn_nm)
+      assert_true(!pb.contains(" =l xor ") && !pb.contains("@flat_rc_chg") && !pb.contains("rc_inc_mask("), lbl + " " + fn_nm + ":\n" + pb)
+      assert_true(pb.contains(" =w ceql ") && pb.contains("@flat_i_do") && pb.contains("@flat_d_do"), lbl + " " + fn_nm + ":\n" + pb)
+      let p_inc = pb.index_of("call $pion_rc_inc(")
+      let p_dec = pb.index_of("call $pion_rc_dec(")
+      assert_true(p_inc >= 0 && p_dec >= 0 && p_dec > p_inc, lbl + " " + fn_nm + " inc < dec:\n" + pb)
+      if lbl == "native" {
+        assert_true(pb.contains(" =l sub %p0, 24") && pb.contains(" =w loaduw ") && pb.contains(" =w ceqw ") && pb.contains("call $pion_rc_freeze("), lbl + " " + fn_nm + " freeze guard:\n" + pb)
+      }
+    }
+    // Negative: later side effect (mutating call or String concat) prevents deferring `text` before it, while trailing `style` stays deferred.
+    let nse = pir_test_extract_fn_ssa(ssa, "fn_path_b_neg_se(")
+    let nse_call = if nse.index_of("call $pion_fn_mutate_host(") >= 0 {
+      nse.index_of("call $pion_fn_mutate_host(")
+    } else if lbl == "native" {
+      nse.index_of("call $pion_rc_slot_set(")
+    } else {
+      nse.index_of("storel %p3, %p2")
+    }
+    let nse_inc0 = nse.index_of("call $pion_rc_inc(")
+    assert_true(nse_call >= 0 && nse_inc0 >= 0 && nse_inc0 < nse_call, lbl + " path_b_neg_se must retain text before mutate_host:\n" + nse)
+    assert_true(nse.contains(" =w ceql ") && !nse.contains("@flat_rc_chg") && nse.contains("@flat_d_do"), lbl + " path_b_neg_se trailing style deferred without whole-elem skip:\n" + nse)
+    let ncc = pir_test_extract_fn_ssa(ssa, "fn_path_b_neg_concat(")
+    let ncc_cat = ncc.index_of("call $pion_str_concat(")
+    let ncc_ok_tok = if lbl == "native" { "\n@pir_ok_1" } else { "$__pion_w_arr_epn(" }
+    let ncc_ok = ncc.index_of(ncc_ok_tok)
+    assert_true(ncc_cat >= 0 && ncc_ok >= 0 && ncc_ok > ncc_cat, lbl + " path_b_neg_concat hoists str_concat before store:\n" + ncc)
+    assert_true(!ncc.contains(" =l xor ") && !ncc.contains("@flat_rc_chg") && ncc.contains("@flat_i_do") && ncc.contains("@flat_d_do"), lbl + " path_b_neg_concat:\n" + ncc)
+    let ncc_body = ncc.split(ncc_ok_tok)[1]
+    let ncc_inc = ncc_body.index_of("call $pion_rc_inc(")
+    let ncc_dec = ncc_body.index_of("call $pion_rc_dec(")
+    assert_true(ncc_inc >= 0 && ncc_dec >= 0 && ncc_dec > ncc_inc, lbl + " path_b_neg_concat inc < dec:\n" + ncc)
+    // Owned + deferred mix: no @flat_rc_chg; slot 0 dec is unconditional strictly after RC storel and before @flat_d_do; slot 2 deferred.
+    let om = pir_test_extract_fn_ssa(ssa, "fn_path_b_owned_mix(")
+    assert_true(!om.contains(" =l xor ") && !om.contains("@flat_rc_chg") && om.contains("@flat_d_do"), lbl + " path_b_owned_mix:\n" + om)
+    let om_rc_st = om.index_of("storel %p4, ")
+    let om_dec = om.index_of("call $pion_rc_dec(")
+    let om_ddo = om.index_of("@flat_d_do")
+    assert_true(om_rc_st >= 0 && om_dec >= 0 && om_ddo >= 0 && om_rc_st < om_dec && om_dec < om_ddo, lbl + " path_b_owned_mix slot 0 dec must follow RC storel and precede @flat_d_do:\n" + om)
+    // P1: custom Eq after primed arr[0] read must re-check bounds and reload dp strictly after Eq call.
+    let p1 = pir_test_extract_fn_ssa(ssa, "fn_path_b_p1_eq(")
+    let p1_eq = p1.index_of("call $pion_eq_st_EqTrig(")
+    assert_true(p1_eq >= 0, lbl + " path_b_p1_eq must contain Eq call:\n" + p1)
+    let p1_after = slice_str(p1, p1_eq, p1.length())
+    if lbl == "native" {
+      let p1_ld = p1_after.index_of(" =l loadl %p0")
+      let p1_oob = p1_after.index_of("cugel ")
+      assert_true(p1_ld >= 0 && p1_oob >= 0 && p1_oob > p1_ld, lbl + " path_b_p1_eq must reload len & bounds-check after Eq:\n" + p1)
+    } else {
+      assert_true(p1_after.index_of("$__pion_w_arr_epn(") >= 0, lbl + " path_b_p1_eq wasm32 must call $__pion_w_arr_epn after Eq:\n" + p1)
+    }
+    // P1 Form A: primed arr[i] -> let b = x == y -> arr[i] = EqCell::{ ..., flag: b }.
+    let p1a = pir_test_extract_fn_ssa(ssa, "fn_path_b_p1_form_a(")
+    let p1a_eq = p1a.index_of("call $pion_eq_st_EqTrig(")
+    assert_true(p1a_eq >= 0, lbl + " path_b_p1_form_a must contain Eq call:\n" + p1a)
+    let p1a_after = slice_str(p1a, p1a_eq, p1a.length())
+    if lbl == "native" {
+      let p1a_ld = p1a_after.index_of(" =l loadl %p0")
+      let p1a_oob = p1a_after.index_of("cugel ")
+      assert_true(p1a_ld >= 0 && p1a_oob >= 0 && p1a_oob > p1a_ld, lbl + " path_b_p1_form_a must reload len & bounds-check after Eq:\n" + p1a)
+    } else {
+      assert_true(p1a_after.index_of("$__pion_w_arr_epn(") >= 0, lbl + " path_b_p1_form_a wasm32 must call $__pion_w_arr_epn after Eq:\n" + p1a)
+    }
+    // P1 Form B: primed arr[5] -> arr[0] = EqCell::{ ..., flag: x == y } -> arr[5] = ... (both stores re-check after Eq).
+    let p1b = pir_test_extract_fn_ssa(ssa, "fn_path_b_p1_form_b(")
+    let p1b_eq = p1b.index_of("call $pion_eq_st_EqTrig(")
+    assert_true(p1b_eq >= 0, lbl + " path_b_p1_form_b must contain Eq call:\n" + p1b)
+    let p1b_after = slice_str(p1b, p1b_eq, p1b.length())
+    if lbl == "native" {
+      assert_true(p1b_after.split(" =l loadl %p0").length() >= 3 && p1b_after.split("cugel ").length() >= 3, lbl + " path_b_p1_form_b must reload len & bounds-check for both arr[0] and arr[5] after Eq:\n" + p1b)
+    } else {
+      assert_true(p1b_after.split("$__pion_w_arr_epn(").length() >= 3, lbl + " path_b_p1_form_b wasm32 must call $__pion_w_arr_epn twice after Eq:\n" + p1b)
+    }
+    // Hot-loop BCE non-regression: LIte, Some(...), scalar cast, and pure scalar flat struct keep hoisted header / BCE.
+    let hrc = pir_test_extract_fn_ssa(ssa, "fn_hot_loop_bce_rc(")
+    let hsc = pir_test_extract_fn_ssa(ssa, "fn_hot_loop_bce_scalar(")
+    if lbl == "native" {
+      assert_true(!hrc.contains("cugel ") && !hrc.contains("pion_panic_oob"), lbl + " hot_loop_bce_rc must preserve BCE:\n" + hrc)
+      assert_true(!hsc.contains("cugel ") && !hsc.contains("pion_panic_oob"), lbl + " hot_loop_bce_scalar must preserve BCE:\n" + hsc)
+    } else {
+      assert_true(!hrc.contains("$__pion_w_arr_epn("), lbl + " hot_loop_bce_rc wasm32 must preserve hoisted BCE:\n" + hrc)
+      assert_true(!hsc.contains("$__pion_w_arr_epn("), lbl + " hot_loop_bce_scalar wasm32 must preserve hoisted BCE:\n" + hsc)
+    }
+  }
+  assert_true(emit_wasm_from_ssa(wasm).length() > 8, "Wasm32 binary must validate/build")
+}
+
+///|
+test "flat val struct same-pointer RC skip: runtime soundness" {
+  let st1 = FvspStyle::{ name: fvsp_dyn("base", "_one"), fg: 1 }
+  let st2 = FvspStyle::{ name: fvsp_dyn("alt", "_two"), fg: 2 }
+  let sp = " "
+  let t1 = fvsp_dyn("alpha", "_1")
+  let t2 = fvsp_dyn("beta", "_22")
+  let c1 = FvspCell::{ text: t1, width: 1, style: st1 }
+  let c2 = FvspCell::{ text: t2, width: 2, style: st2 }
+  let arr : Array[FvspCell] = [c1, c2, FvspCell::{ text: sp, width: 1, style: st1 }]
+  // (a) Repeated same-pointer overwrites (Path A, Path B, immortal literal).
+  let mut k = 0
+  while k < 16 {
+    arr[0] = c1
+    arr[1] = FvspCell::{ text: t2, width: 2, style: st2 }
+    arr[2] = FvspCell::{ text: " ", width: 1, style: st1 }
+    k = k + 1
+  }
+  assert_eq(arr[0].text, "alpha_1")
+  assert_eq(arr[1].style.fg, 2)
+  assert_eq(arr[2].text, " ")
+  // (b) Partial equality (text changes, style changes, scalar-only changes).
+  arr[0] = FvspCell::{ text: t2, width: 1, style: st1 }
+  assert_true(arr[0].text == "beta_22" && arr[0].style.fg == 1 && arr[0].width == 1, "text-only change")
+  arr[0] = FvspCell::{ text: t2, width: 1, style: st2 }
+  assert_true(arr[0].text == "beta_22" && arr[0].style.fg == 2 && arr[0].width == 1, "style-only change")
+  arr[0] = FvspCell::{ text: t2, width: 9, style: st2 }
+  assert_true(arr[0].text == "beta_22" && arr[0].style.fg == 2 && arr[0].width == 9, "scalar-only change")
+  // Single RC slot & >4 RC slots (Path A & Path B).
+  let ones : Array[FvspOneRc] = [FvspOneRc::{ text: t1, width: 1 }, FvspOneRc::{ text: t2, width: 2 }]
+  ones[0] = ones[0]
+  ones[0] = FvspOneRc::{ text: t1, width: 5 }
+  assert_true(ones[0].text == "alpha_1" && ones[0].width == 5, "one-rc")
+  ones[0] = FvspOneRc::{ text: " ", width: 6 }
+  ones[0] = FvspOneRc::{ text: " ", width: 7 }
+  assert_true(ones[0].text == " " && ones[0].width == 7, "one-rc immortal")
+  let fives : Array[FvspFiveRc] = [
+    FvspFiveRc::{ a: t1, b: t2, c: fvsp_dyn("c", "_x"), d: fvsp_dyn("d", "_y"), e: fvsp_dyn("e", "_z") },
+    FvspFiveRc::{ a: t2, b: t1, c: fvsp_dyn("c", "_2"), d: fvsp_dyn("d", "_2"), e: fvsp_dyn("e", "_2") },
+  ]
+  fives[0] = fives[0]
+  let fv_same = fives[0]
+  fives[0] = fv_same
+  fives[0] = fives[1]
+  assert_true(fives[0].a == "beta_22" && fives[0].e == "e_2", "five-rc")
+  // (c) Self-overwrite and nested aliasing (old_0 holds sole ref to new_1).
+  arr[0] = arr[0]
+  let pairs : Array[FvspAliasPair] = [
+    FvspAliasPair::{ a: FvspBox::{ child: fvsp_dyn("sole", "_child"), tag: 1 }, b: fvsp_dyn("old", "_b") },
+  ]
+  let next_a = FvspBox::{ child: fvsp_dyn("new", "_child"), tag: 2 }
+  pairs[0] = FvspAliasPair::{ a: next_a, b: pairs[0].a.child }
+  assert_true(pairs[0].a.tag == 2 && pairs[0].b == "sole_child", "nested alias Path B")
+  let pairs2 : Array[FvspAliasPair] = [
+    FvspAliasPair::{ a: FvspBox::{ child: fvsp_dyn("sole", "_path_a"), tag: 3 }, b: fvsp_dyn("old", "_a") },
+  ]
+  let repl_a = FvspAliasPair::{ a: FvspBox::{ child: fvsp_dyn("fresh", "_a"), tag: 4 }, b: pairs2[0].a.child }
+  pairs2[0] = repl_a
+  assert_true(pairs2[0].a.tag == 4 && pairs2[0].b == "sole_path_a", "nested alias Path A")
+  // (d) Frozen container adopt-freeze (mix of sameptr and fresh dynamic heap objects).
+  let m : Mutex[Array[FvspCell]] = Mutex::new([
+    FvspCell::{ text: fvsp_dyn("fz", "_0"), width: 1, style: st1 },
+    FvspCell::{ text: fvsp_dyn("fz", "_1"), width: 2, style: st2 },
+    FvspCell::{ text: fvsp_dyn("fz", "_2"), width: 3, style: st1 },
+  ])
+  m.with_lock(fn(frozen_arr : Array[FvspCell]) -> Unit {
+    let fresh_st = FvspStyle::{ name: fvsp_dyn("frozen", "_st"), fg: 9 }
+    frozen_arr[0] = FvspCell::{ text: frozen_arr[0].text, width: 10, style: st2 }
+    frozen_arr[1] = FvspCell::{ text: fvsp_dyn("fz", "_new"), width: 11, style: fresh_st }
+    let fz_copy = FvspCell::{ text: fvsp_dyn("fz", "_pa"), width: 12, style: fresh_st }
+    frozen_arr[2] = fz_copy
+  })
+  let sum = m.with_lock(fn(xs : Array[FvspCell]) -> Int { xs[0].width + xs[1].style.fg + xs[2].width })
+  assert_eq(sum, 31)
+  let fz_txt = m.with_lock(fn(xs : Array[FvspCell]) -> String { xs[0].text + ":" + xs[1].text + ":" + xs[2].text })
+  assert_eq(fz_txt, "fz_0:fz_new:fz_pa")
+  // (e) Owned field overwriting equal dynamic string value must not leak old value.
+  let own_s = fvsp_dyn("own", "_eq")
+  let own_arr : Array[FvspCell] = [FvspCell::{ text: own_s, width: 1, style: st1 }]
+  own_arr[0] = FvspCell::{ text: fvsp_dyn("own", "_eq"), width: 2, style: st1 }
+  own_arr[0] = FvspCell::{ text: fvsp_dyn("", ""), width: 3, style: st1 }
+  own_arr[0] = FvspCell::{ text: fvsp_dyn("", ""), width: 4, style: st1 }
+  assert_true(own_arr[0].text == "" && own_arr[0].width == 4, "owned overwrite")
+  // (f) Side-effect field mutating borrowed host must not UAF earlier field.
+  let host = FvspHost::{ style: FvspStyle::{ name: fvsp_dyn("before", "_mut"), fg: 5 } }
+  let repl_st = FvspStyle::{ name: fvsp_dyn("after", "_mut"), fg: 6 }
+  let se_arr : Array[FvspCell] = [FvspCell::{ text: fvsp_dyn("init", "_0"), width: 0, style: st1 }]
+  se_arr[0] = FvspCell::{ text: host.style.name, width: fvsp_mutate_host(host, repl_st), style: host.style }
+  assert_true(se_arr[0].text == "before_mut" && se_arr[0].width == 7 && se_arr[0].style.name == "after_mut", "side-effect host mutation")
+  se_arr[0] = FvspCell::{ text: host.style.name, width: fvsp_side_effect_pair(fvsp_dyn("x", "1"), fvsp_dyn("y", "2")), style: host.style }
+  assert_true(se_arr[0].text == "after_mut" && se_arr[0].width == 4, "concat side-effect")
+  // (g) P1 custom Eq triggering push/realloc must write to the new buffer.
+  let eq_arr : Array[FvspEqCell] = [FvspEqCell::{ text: fvsp_dyn("old", "_eq"), flag: false }]
+  let _ = eq_arr[0].text.length()
+  let et1 = FvspEqTrig::{ arr: eq_arr, id: 7, grow: true }
+  let et2 = FvspEqTrig::{ arr: eq_arr, id: 7, grow: false }
+  eq_arr[0] = FvspEqCell::{ text: fvsp_dyn("new", "_after_grow"), flag: et1 == et2 }
+  assert_true(eq_arr.length() == 65 && eq_arr[0].text == "new_after_grow" && eq_arr[0].flag, "P1 push realloc")
+  // Form A & Form B with grow/realloc.
+  let eq_a : Array[FvspEqCell] = [FvspEqCell::{ text: fvsp_dyn("old", "_a"), flag: false }]
+  let _ = eq_a[0].text.length()
+  let eq_ba = FvspEqTrig::{ arr: eq_a, id: 8, grow: true } == FvspEqTrig::{ arr: eq_a, id: 8, grow: false }
+  eq_a[0] = FvspEqCell::{ text: fvsp_dyn("new", "_a"), flag: eq_ba }
+  assert_true(eq_a.length() == 65 && eq_a[0].text == "new_a" && eq_a[0].flag, "P1 Form A grow")
+  let eq_b : Array[FvspEqCell] = [
+    FvspEqCell::{ text: fvsp_dyn("b", "0"), flag: false },
+    FvspEqCell::{ text: fvsp_dyn("b", "1"), flag: false },
+    FvspEqCell::{ text: fvsp_dyn("b", "2"), flag: false },
+    FvspEqCell::{ text: fvsp_dyn("b", "3"), flag: false },
+    FvspEqCell::{ text: fvsp_dyn("b", "4"), flag: false },
+    FvspEqCell::{ text: fvsp_dyn("b", "5"), flag: false },
+  ]
+  let _ = eq_b[5].text.length()
+  eq_b[0] = FvspEqCell::{ text: fvsp_dyn("new", "_b0"), flag: FvspEqTrig::{ arr: eq_b, id: 9, grow: true } == FvspEqTrig::{ arr: eq_b, id: 9, grow: false } }
+  eq_b[5] = FvspEqCell::{ text: fvsp_dyn("new", "_b5"), flag: false }
+  assert_true(eq_b.length() == 70 && eq_b[0].text == "new_b0" && eq_b[0].flag && eq_b[5].text == "new_b5", "P1 Form B grow")
+  // (h) Owned/moved new value pointer == old slot must stay alive with balanced RC.
+  let mv_arr : Array[FvspCell] = [FvspCell::{ text: fvsp_dyn("mv", "_same"), width: 1, style: st1 }]
+  let mv_tmp = mv_arr[0].text
+  mv_arr[0] = FvspCell::{ text: mv_tmp, width: 2, style: st1 }
+  assert_true(mv_arr[0].text == "mv_same" && mv_arr[0].width == 2, "owned move sameptr")
 }
