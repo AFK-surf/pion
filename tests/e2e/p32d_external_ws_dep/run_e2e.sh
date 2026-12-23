@@ -1410,4 +1410,231 @@ assert h_inner in nest_ssa and h_outer not in nest_ssa, f"nested ws did not pick
 print(f"  [cas_anchor] P1 symlink diamond (order-independent key={e_ab[0][1]}), inward symlink (HIT {ws_a[0][1]}), nested ws (inner_ws): OK")
 PY
 
-echo "p32d_external_ws_dep: ALL PASSED (nested, sibling, single, orphan x2, git, symlinked member, check --server reload, cas_anchor)"
+# 9. CAS-GIT-REV-1: single-rev git deps drop `rev` from `canon_id` (keeping `source_id`
+#    intact for provenance and diagnostics); multi-rev diamonds fall back symmetrically;
+#    prod vs `[dev-dependencies]` dual-rev stays isolated.
+S9="$TMP_DIR/s9"
+mkdir -p "$S9/git_repo/packages/pkg_a/src" "$S9/git_repo/packages/pkg_b/src"
+write_pkg "$S9/git_repo/packages/pkg_b" pkg_b 'pub struct BTag { v : Int }
+pub fn mk(v : Int) -> BTag { BTag::{ v: v + 10 } }
+pub fn get(t : BTag) -> Int { t.v }'
+write_pkg "$S9/git_repo/packages/pkg_a" pkg_a 'import "pkg_b" as b
+pub fn run(x : Int) -> Int { b::get(b::mk(x)) + 1 }' 'pkg_b = { path = "../pkg_b" }'
+git -C "$S9/git_repo" init -q
+git -C "$S9/git_repo" config user.name "pion-test"
+git -C "$S9/git_repo" config user.email "pion-test@example.com"
+git -C "$S9/git_repo" add .
+git -C "$S9/git_repo" commit -q -m "rev1"
+G9_REV1="$(git -C "$S9/git_repo" rev-parse HEAD)"
+
+# Only edit pkg_a; pkg_b is byte-for-byte unchanged in rev2.
+write_pkg "$S9/git_repo/packages/pkg_a" pkg_a 'import "pkg_b" as b
+pub fn run(x : Int) -> Int { b::get(b::mk(x)) + 2 }' 'pkg_b = { path = "../pkg_b" }'
+git -C "$S9/git_repo" add packages/pkg_a/src/lib.pion
+git -C "$S9/git_repo" commit -q -m "rev2 edit pkg_a only"
+G9_REV2="$(git -C "$S9/git_repo" rev-parse HEAD)"
+G9_URL="https://example.invalid/cas_git_rev.git"
+CAS9="$S9/cas"
+mkdir -p "$CAS9"
+g9_run() {
+  env GIT_CONFIG_COUNT=1 \
+    GIT_CONFIG_KEY_0="url.file://$S9/git_repo.insteadOf" \
+    GIT_CONFIG_VALUE_0="$G9_URL" \
+    "$@"
+}
+
+# 9a. Single-rev bump rev1 -> rev2: pkg_b keeps canon_id and HITs CAS; provenance records rev2.
+write_app_g9() {
+  mkdir -p "$1/src"
+  cat > "$1/pion.toml" <<EOF
+[package]
+name = "g9_app"
+version = "0.1.0"
+
+[dependencies]
+pkg_a = { git = "$G9_URL", rev = "$2", subdir = "packages/pkg_a" }
+pkg_b = { git = "$G9_URL", rev = "$2", subdir = "packages/pkg_b" }
+EOF
+  cat > "$1/src/main.pion" <<'EOF'
+import "pkg_a" as a
+import "pkg_b" as b
+pub fn main(world : World) -> Int {
+  io_println(world, "g9=" + a::run(5).to_string() + "," + b::get(b::mk(5)).to_string())
+  0
+}
+EOF
+}
+write_app_g9 "$S9/app_r1" "$G9_REV1"
+write_app_g9 "$S9/app_r2" "$G9_REV2"
+g9_run env PION_CACHE_DIR="$CAS9" PION_CAS_TRACE=1 "$PIONC" build -o "$S9/bin_r1" "$S9/app_r1" >"$S9/r1.out" 2>"$S9/r1.trace"
+[ "$("$S9/bin_r1")" = "g9=16,15" ] || fail "cas_git_rev 9a rev1 output mismatch"
+g9_run env PION_CACHE_DIR="$CAS9" "$PIONC" build --emit-ssa "$S9/r1.ssa" "$S9/app_r1"
+g9_run env PION_CACHE_DIR="$CAS9" PION_CAS_TRACE=1 "$PIONC" build -o "$S9/bin_r2" "$S9/app_r2" >"$S9/r2.out" 2>"$S9/r2.trace"
+[ "$("$S9/bin_r2")" = "g9=17,15" ] || fail "cas_git_rev 9a rev2 output mismatch"
+g9_run env PION_CACHE_DIR="$CAS9" "$PIONC" build --emit-ssa "$S9/r2.ssa" "$S9/app_r2"
+"$PIONC" provenance --json "$S9/bin_r2" >"$S9/r2.prov.json"
+
+# 9b. Diamond dual-rev (rev1 + rev2 coexist): distinct canon_ids, runs cleanly, W_DUPLICATE_PACKAGE lists both revs.
+mkdir -p "$S9/diamond/src"
+cat > "$S9/diamond/pion.toml" <<EOF
+[package]
+name = "g9_diamond"
+version = "0.1.0"
+
+[dependencies]
+a1 = { package = "pkg_a", git = "$G9_URL", rev = "$G9_REV1", subdir = "packages/pkg_a" }
+a2 = { package = "pkg_a", git = "$G9_URL", rev = "$G9_REV2", subdir = "packages/pkg_a" }
+EOF
+cat > "$S9/diamond/src/main.pion" <<'EOF'
+import "a1"
+import "a2"
+pub fn main(world : World) -> Int {
+  io_println(world, "dm=" + a1::run(5).to_string() + "," + a2::run(5).to_string())
+  0
+}
+EOF
+g9_run env PION_CACHE_DIR="$CAS9" "$PIONC" check --json "$S9/diamond" >"$S9/dm.check.json"
+g9_run env PION_CACHE_DIR="$CAS9" "$PIONC" build -o "$S9/bin_dm" "$S9/diamond"
+[ "$("$S9/bin_dm")" = "dm=16,17" ] || fail "cas_git_rev 9b diamond output mismatch"
+g9_run env PION_CACHE_DIR="$CAS9" "$PIONC" build --emit-ssa "$S9/dm.ssa" "$S9/diamond"
+
+# 9c. Prod pins rev1 + [dev-dependencies] pins rev2: prod canon_id & CAS key stay byte-identical to prod-only.
+mkdir -p "$S9/prod_only/src" "$S9/prod_dev/src"
+cat > "$S9/prod_only/pion.toml" <<EOF
+[package]
+name = "g9_pd"
+version = "0.1.0"
+
+[dependencies]
+pkg_a = { git = "$G9_URL", rev = "$G9_REV1", subdir = "packages/pkg_a" }
+EOF
+cat > "$S9/prod_only/src/main.pion" <<'EOF'
+import "pkg_a" as a
+pub fn main(world : World) -> Int { io_println(world, "pd=" + a::run(5).to_string()); 0 }
+EOF
+cat > "$S9/prod_dev/pion.toml" <<EOF
+[package]
+name = "g9_pd"
+version = "0.1.0"
+
+[dependencies]
+pkg_a = { git = "$G9_URL", rev = "$G9_REV1", subdir = "packages/pkg_a" }
+
+[dev-dependencies]
+pkg_a_new = { package = "pkg_a", git = "$G9_URL", rev = "$G9_REV2", subdir = "packages/pkg_a" }
+EOF
+cp "$S9/prod_only/src/main.pion" "$S9/prod_dev/src/main.pion"
+cat > "$S9/prod_dev/src/app_test.pion" <<'EOF'
+import "pkg_a"
+import "pkg_a_new"
+test "prod_dev_git_iso" {
+  assert(pkg_a::run(5) == 16)
+  assert(pkg_a_new::run(5) == 17)
+}
+EOF
+CAS9_PD="$S9/cas_pd"
+mkdir -p "$CAS9_PD"
+g9_run env PION_CACHE_DIR="$CAS9_PD" PION_CAS_TRACE=1 "$PIONC" build -o "$S9/bin_pd_only" "$S9/prod_only" >"$S9/pd_only.out" 2>"$S9/pd_only.trace"
+g9_run env PION_CACHE_DIR="$CAS9_PD" "$PIONC" build --emit-ssa "$S9/pd_only.ssa" "$S9/prod_only"
+g9_run env PION_CACHE_DIR="$CAS9_PD" PION_CAS_TRACE=1 "$PIONC" test --json "$S9/prod_dev" >"$S9/pd_dev.test.json" 2>"$S9/pd_dev.trace"
+g9_run env PION_CACHE_DIR="$CAS9_PD" "$PIONC" build --emit-ssa "$S9/pd_dev.ssa" "$S9/prod_dev"
+
+# 9d. Prod dual-rev (rev1 + rev2) + dev 3rd rev (rev3): `pionc fetch --json` reports
+#     exact rev-bearing `canon_id`s for all 3 revs (dev must not claim revless slot).
+write_pkg "$S9/git_repo/packages/pkg_a" pkg_a 'import "pkg_b" as b
+pub fn run(x : Int) -> Int { b::get(b::mk(x)) + 3 }' 'pkg_b = { path = "../pkg_b" }'
+git -C "$S9/git_repo" add packages/pkg_a/src/lib.pion
+git -C "$S9/git_repo" commit -q -m "rev3 edit pkg_a only"
+G9_REV3="$(git -C "$S9/git_repo" rev-parse HEAD)"
+mkdir -p "$S9/prod_dm_dev/src"
+cat > "$S9/prod_dm_dev/pion.toml" <<EOF
+[package]
+name = "g9_pdd"
+version = "0.1.0"
+
+[dependencies]
+a1 = { package = "pkg_a", git = "$G9_URL", rev = "$G9_REV1", subdir = "packages/pkg_a" }
+a2 = { package = "pkg_a", git = "$G9_URL", rev = "$G9_REV2", subdir = "packages/pkg_a" }
+
+[dev-dependencies]
+a3 = { package = "pkg_a", git = "$G9_URL", rev = "$G9_REV3", subdir = "packages/pkg_a" }
+EOF
+cat > "$S9/prod_dm_dev/src/main.pion" <<'EOF'
+import "a1"
+import "a2"
+pub fn main(world : World) -> Int {
+  io_println(world, "pdd=" + a1::run(5).to_string() + "," + a2::run(5).to_string())
+  0
+}
+EOF
+g9_run env PION_CACHE_DIR="$CAS9" "$PIONC" fetch --json "$S9/prod_dm_dev" >"$S9/pdd.fetch.json"
+
+python3 - "$S9" "$G9_URL" "$G9_REV1" "$G9_REV2" "$G9_REV3" <<'PY'
+import hashlib, json, os, re, sys
+s9, url, r1, r2, r3 = sys.argv[1:6]
+def h8(sid):
+    return hashlib.sha256(sid.encode()).hexdigest()[:8]
+def ev(name, pkg):
+    tr = open(os.path.join(s9, name)).read()
+    return re.findall(rf"\[cas\] pkg={re.escape(pkg)} (HIT|MISS) key=([A-Za-z0-9_]+)", tr), tr
+
+# 9a checks
+ha_rl = h8(f"git|{url}||packages/pkg_a|pkg_a")
+hb_rl = h8(f"git|{url}||packages/pkg_b|pkg_b")
+ha_r1 = h8(f"git|{url}|{r1}|packages/pkg_a|pkg_a")
+ha_r2 = h8(f"git|{url}|{r2}|packages/pkg_a|pkg_a")
+hb_r1 = h8(f"git|{url}|{r1}|packages/pkg_b|pkg_b")
+hb_r2 = h8(f"git|{url}|{r2}|packages/pkg_b|pkg_b")
+ssa1 = open(os.path.join(s9, "r1.ssa")).read()
+ssa2 = open(os.path.join(s9, "r2.ssa")).read()
+assert ha_rl in ssa1 and hb_rl in ssa1 and ha_r1 not in ssa1 and hb_r1 not in ssa1, "9a r1 did not use revless canon_id"
+assert ha_rl in ssa2 and hb_rl in ssa2 and ha_r2 not in ssa2 and hb_r2 not in ssa2, "9a r2 did not use revless canon_id"
+b1, t1 = ev("r1.trace", "pkg_b")
+b2, t2 = ev("r2.trace", "pkg_b")
+assert len(b1) == 1 and b1[0][0] == "MISS", t1
+assert b2 == [("HIT", b1[0][1])], f"9a pkg_b did not HIT CAS on rev bump: r1={b1} r2={b2}\n{t2}"
+a1, _ = ev("r1.trace", "pkg_a")
+a2, _ = ev("r2.trace", "pkg_a")
+assert len(a1) == 1 and a1[0][0] == "MISS" and len(a2) == 1 and a2[0][0] == "MISS", f"9a pkg_a expected rebuild: a1={a1} a2={a2}"
+prov = json.load(open(os.path.join(s9, "r2.prov.json")))
+git_pkgs = {p["name"]: p["source"] for p in prov["packages"] if p["source"]["kind"] == "git"}
+assert git_pkgs["pkg_a"]["rev"] == r2 and git_pkgs["pkg_b"]["rev"] == r2, f"9a provenance lost rev2: {git_pkgs}"
+
+# 9b checks
+dm_chk = json.load(open(os.path.join(s9, "dm.check.json")))
+assert dm_chk["ok"] is True, dm_chk
+dups = [w for w in dm_chk.get("warnings", []) if w.get("code") == "W_DUPLICATE_PACKAGE" and w.get("package") == "pkg_a"]
+assert len(dups) == 1, f"9b missing W_DUPLICATE_PACKAGE for pkg_a: {dm_chk.get('warnings')}"
+srcs = " ".join(dups[0].get("sources", []))
+assert f"@{r1[:12]}" in srcs and f"@{r2[:12]}" in srcs, f"9b W_DUPLICATE_PACKAGE missing revs: {dups[0]}"
+dm_ssa = open(os.path.join(s9, "dm.ssa")).read()
+assert ha_r1 in dm_ssa and ha_r2 in dm_ssa and ha_rl not in dm_ssa, "9b diamond did not fall back symmetrically to rev'd canon_ids"
+assert hb_r1 in dm_ssa and hb_r2 in dm_ssa and hb_rl not in dm_ssa, "9b diamond pkg_b did not fall back symmetrically"
+
+# 9c checks
+pd_res = json.load(open(os.path.join(s9, "pd_dev.test.json")))
+assert pd_res["ok"] is True and pd_res["passed"] == 1 and pd_res["failed"] == 0, pd_res
+pd_o_ssa = open(os.path.join(s9, "pd_only.ssa")).read()
+pd_d_ssa = open(os.path.join(s9, "pd_dev.ssa")).read()
+assert ha_rl in pd_o_ssa and ha_rl in pd_d_ssa and hb_rl in pd_o_ssa and hb_rl in pd_d_ssa, "9c prod did not stay revless"
+assert ha_r1 not in pd_d_ssa and ha_r2 not in pd_d_ssa and hb_r1 not in pd_d_ssa and hb_r2 not in pd_d_ssa, "9c dev perturbed prod SSA"
+pa_o, _ = ev("pd_only.trace", "pkg_a")
+pa_d, td = ev("pd_dev.trace", "pkg_a")
+assert len(pa_o) == 1 and pa_o[0][0] == "MISS"
+assert ("HIT", pa_o[0][1]) in pa_d, f"9c prod pkg_a did not HIT CAS with dev rev2 present: o={pa_o} d={pa_d}\n{td}"
+
+# 9d checks: prod dual-rev + dev 3rd rev via `pionc fetch --json`
+pdd_fetch = json.load(open(os.path.join(s9, "pdd.fetch.json")))
+assert pdd_fetch["ok"] is True, pdd_fetch
+ha_r3 = h8(f"git|{url}|{r3}|packages/pkg_a|pkg_a")
+hb_r3 = h8(f"git|{url}|{r3}|packages/pkg_b|pkg_b")
+got_a = {p["canon_id"] for p in pdd_fetch["packages"] if p["name"] == "pkg_a"}
+got_b = {p["canon_id"] for p in pdd_fetch["packages"] if p["name"] == "pkg_b"}
+exp_a = {f"pkg_a__{ha_r1}", f"pkg_a__{ha_r2}", f"pkg_a__{ha_r3}"}
+exp_b = {f"pkg_b__{hb_r1}", f"pkg_b__{hb_r2}", f"pkg_b__{hb_r3}"}
+assert got_a == exp_a, f"9d pkg_a canon_ids mismatch: got={got_a} exp={exp_a}"
+assert got_b == exp_b, f"9d pkg_b canon_ids mismatch: got={got_b} exp={exp_b}"
+print(f"  [cas_git_rev] 9a single-rev HIT ({b1[0][1]}) + prov rev2, 9b diamond fallback + W_DUPLICATE_PACKAGE, 9c prod/dev isolation, 9d fetch 3-rev exact canon_ids: OK")
+PY
+
+echo "p32d_external_ws_dep: ALL PASSED (nested, sibling, single, orphan x2, git, symlinked member, check --server reload, cas_anchor, cas_git_rev)"
