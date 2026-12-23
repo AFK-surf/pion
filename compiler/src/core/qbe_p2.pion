@@ -3938,13 +3938,8 @@ fn qbe_emit_flat_materialize(
   box_p
 }
 
-///| Outlined 2-slot flat array literal helper `$__pion_arr_f<0..3>_<1..6>`.
-fn qbe_ensure_arr_f2_helper(g : QbeGen, mask : Int, n : Int) -> String {
-  let bit = 1 << (mask * 6 + (n - 1))
-  let name = "$__pion_arr_f" + mask.to_string() + "_" + n.to_string()
-  if (g.arr_f2_emitted & bit) != 0 { return name }
-  g.arr_f2_emitted = g.arr_f2_emitted | bit
-  let eo = 16 | (mask << 8)
+///|
+fn qbe_synth_fn_head(g : QbeGen, name : String, n : Int, extra : String) -> String {
   let sb = StringBuilder::new()
   sb.write_string(qbe_synth_fn_kw(g) + "l " + name + "(")
   let mut i = 0
@@ -3953,8 +3948,21 @@ fn qbe_ensure_arr_f2_helper(g : QbeGen, mask : Int, n : Int) -> String {
     sb.write_string("l %a" + i.to_string())
     i = i + 1
   }
-  sb.write_string(") {\n@start\n    %r =l call $pion_arr_new(l " + n.to_string() + ", w " + eo.to_string() + ")\n    %dp =l add %r, 24\n    %d =l loadl %dp\n")
-  i = 0
+  sb.write_string(extra + ") {\n@start\n")
+  sb.to_string()
+}
+
+///| Outlined 2-slot flat array literal helper `$__pion_arr_f<0..3>_<1..6>`.
+fn qbe_ensure_arr_f2_helper(g : QbeGen, mask : Int, n : Int) -> String {
+  let bit = 1 << (mask * 6 + (n - 1))
+  let name = "$__pion_arr_f" + mask.to_string() + "_" + n.to_string()
+  if (g.arr_f2_emitted & bit) != 0 { return name }
+  g.arr_f2_emitted = g.arr_f2_emitted | bit
+  let eo = 16 | (mask << 8)
+  let sb = StringBuilder::new()
+  sb.write_string(qbe_synth_fn_head(g, name, n, ""))
+  sb.write_string("    %r =l call $pion_arr_new(l " + n.to_string() + ", w " + eo.to_string() + ")\n    %dp =l add %r, 24\n    %d =l loadl %dp\n")
+  let mut i = 0
   while i < n {
     let k = i.to_string()
     let dst = if i == 0 { "%d" } else { sb.write_string("    %p" + k + " =l add %d, " + (i * 16).to_string() + "\n"); "%p" + k }
@@ -3977,15 +3985,9 @@ fn qbe_ensure_arr_lit_helper(g : QbeGen, kind : Int, n : Int) -> String {
   if (g.pir_helpers_emitted & bit) != 0 { return name }
   g.pir_helpers_emitted = g.pir_helpers_emitted | bit
   let sb = StringBuilder::new()
-  sb.write_string(qbe_synth_fn_kw(g) + "l " + name + "(")
+  sb.write_string(qbe_synth_fn_head(g, name, n, ""))
+  sb.write_string("    %r =l call $pion_arr_new(l " + n.to_string() + ", w " + eo + ")\n    %dp =l add %r, 24\n    %d =l loadl %dp\n")
   let mut i = 0
-  while i < n {
-    if i > 0 { sb.write_string(", ") }
-    sb.write_string("l %a" + i.to_string())
-    i = i + 1
-  }
-  sb.write_string(") {\n@start\n    %r =l call $pion_arr_new(l " + n.to_string() + ", w " + eo + ")\n    %dp =l add %r, 24\n    %d =l loadl %dp\n")
-  i = 0
   while i < n {
     let k = i.to_string()
     let dst = if i == 0 { "%d" } else { sb.write_string("    %p" + k + " =l add %d, " + (i * step).to_string() + "\n"); "%p" + k }
@@ -5173,84 +5175,59 @@ fn qbe_ty_prop_cache_key(g : QbeGen, rty : Ty) -> String {
 }
 
 ///|
-fn qbe_ty_may_contain_float_walk(
+fn qbe_ty_prop_walk(
   g : QbeGen,
   rty : Ty,
   visited : Map[String, Bool],
   depth : Int,
+  is_eq : Bool,
 ) -> Bool {
   if depth > 64 {
     return true
   }
   match rty {
-    TDouble | TFloat | TParam(_) => true
+    TDouble | TFloat if !is_eq => true
+    TParam(_) => true
     TArray(e) | TFixedArray(e) | TImmArray(e) | TOption(e) =>
-      qbe_ty_may_contain_float_walk(g, e, visited, depth + 1)
+      qbe_ty_prop_walk(g, e, visited, depth + 1, is_eq)
     TResult(a, b) =>
-      qbe_ty_may_contain_float_walk(g, a, visited, depth + 1) ||
-      qbe_ty_may_contain_float_walk(g, b, visited, depth + 1)
+      qbe_ty_prop_walk(g, a, visited, depth + 1, is_eq) ||
+      qbe_ty_prop_walk(g, b, visited, depth + 1, is_eq)
     TTuple(es) => {
-      let mut i = 0
-      while i < es.length() {
-        if qbe_ty_may_contain_float_walk(g, es[i], visited, depth + 1) {
-          return true
-        }
-        i = i + 1
+      for e in es {
+        if qbe_ty_prop_walk(g, e, visited, depth + 1, is_eq) { return true }
       }
       false
     }
     TStruct(sname, sargs) => {
+      if is_eq && qbe_lookup_builtin_eq_impl(g, rty) is Some(_) { return true }
       let key = ty_to_string(rty)
-      if visited.contains(key) {
-        return false
-      }
+      if visited.contains(key) { return false }
       visited.set(key, true)
       match qbe_lookup_struct_info(g, sname) {
         None => true
         Some(sinfo) => {
           let subst = make_subst(sinfo.decl.type_params, sargs)
-          let mut fi = 0
-          while fi < sinfo.field_tys.length() {
-            if qbe_ty_may_contain_float_walk(
-              g,
-              subst_ty(sinfo.field_tys[fi], subst),
-              visited,
-              depth + 1,
-            ) {
-              return true
-            }
-            fi = fi + 1
+          for ft in sinfo.field_tys {
+            if qbe_ty_prop_walk(g, subst_ty(ft, subst), visited, depth + 1, is_eq) { return true }
           }
           false
         }
       }
     }
     TEnum(ename, eargs) => {
+      if is_eq && qbe_lookup_builtin_eq_impl(g, rty) is Some(_) { return true }
       let key = ty_to_string(rty)
-      if visited.contains(key) {
-        return false
-      }
+      if visited.contains(key) { return false }
       visited.set(key, true)
       match qbe_lookup_enum_info(g, ename) {
         None => true
         Some(einfo) => {
           let subst = make_subst(einfo.decl.type_params, eargs)
-          let mut vi = 0
-          while vi < einfo.variants.length() {
-            let v = einfo.variants[vi]
-            let mut fi = 0
-            while fi < v.field_tys.length() {
-              if qbe_ty_may_contain_float_walk(
-                g,
-                subst_ty(v.field_tys[fi], subst),
-                visited,
-                depth + 1,
-              ) {
-                return true
-              }
-              fi = fi + 1
+          for v in einfo.variants {
+            for ft in v.field_tys {
+              if qbe_ty_prop_walk(g, subst_ty(ft, subst), visited, depth + 1, is_eq) { return true }
             }
-            vi = vi + 1
           }
           false
         }
@@ -5264,166 +5241,36 @@ fn qbe_ty_may_contain_float_walk(
 /// Depth-0 memoized entry point. Only caches whole depth-0 queries for concrete
 /// (non-TParam) composite/nominal types so nested depth > 64 cutoffs and
 /// mutual-recursion semantics remain 100% identical to unmemoized traversal.
+fn qbe_ty_prop_fast(g : QbeGen, rty : Ty, depth : Int, is_eq : Bool) -> Bool {
+  if depth > 64 { return true }
+  match rty {
+    TDouble | TFloat if !is_eq => true
+    TParam(_) => true
+    TArray(_) | TFixedArray(_) | TImmArray(_) | TOption(_)
+    | TResult(_, _) | TTuple(_) | TStruct(_, _) | TEnum(_, _) => {
+      if depth == 0 && !qbe_ty_has_param(rty) {
+        let cache = if is_eq { g.custom_eq_cache } else { g.may_float_cache }
+        let ckey = qbe_ty_prop_cache_key(g, rty)
+        if cache.get(ckey) is Some(v) { return v }
+        let res = qbe_ty_prop_walk(g, rty, Map([]), 0, is_eq)
+        cache.set(ckey, res)
+        res
+      } else {
+        qbe_ty_prop_walk(g, rty, Map([]), depth, is_eq)
+      }
+    }
+    _ => false
+  }
+}
+
+///|
 fn qbe_ty_may_contain_float_fast(g : QbeGen, rty : Ty, depth : Int) -> Bool {
-  if depth > 64 {
-    return true
-  }
-  match rty {
-    TDouble | TFloat | TParam(_) => true
-    TArray(_)
-    | TFixedArray(_)
-    | TImmArray(_)
-    | TOption(_)
-    | TResult(_, _)
-    | TTuple(_)
-    | TStruct(_, _)
-    | TEnum(_, _) => {
-      if depth == 0 && !qbe_ty_has_param(rty) {
-        let ckey = qbe_ty_prop_cache_key(g, rty)
-        match g.may_float_cache.get(ckey) {
-          Some(v) => return v
-          None => ()
-        }
-        let res = qbe_ty_may_contain_float_walk(g, rty, Map([]), 0)
-        g.may_float_cache.set(ckey, res)
-        res
-      } else {
-        qbe_ty_may_contain_float_walk(g, rty, Map([]), depth)
-      }
-    }
-    _ => false
-  }
+  qbe_ty_prop_fast(g, rty, depth, false)
 }
 
 ///|
-fn qbe_ty_has_custom_eq_walk(
-  g : QbeGen,
-  rty : Ty,
-  visited : Map[String, Bool],
-  depth : Int,
-) -> Bool {
-  if depth > 64 {
-    return true
-  }
-  match rty {
-    TParam(_) => true
-    TArray(e) | TFixedArray(e) | TImmArray(e) | TOption(e) =>
-      qbe_ty_has_custom_eq_walk(g, e, visited, depth + 1)
-    TResult(a, b) =>
-      qbe_ty_has_custom_eq_walk(g, a, visited, depth + 1) ||
-      qbe_ty_has_custom_eq_walk(g, b, visited, depth + 1)
-    TTuple(es) => {
-      let mut i = 0
-      while i < es.length() {
-        if qbe_ty_has_custom_eq_walk(g, es[i], visited, depth + 1) {
-          return true
-        }
-        i = i + 1
-      }
-      false
-    }
-    TStruct(sname, sargs) => {
-      match qbe_lookup_builtin_eq_impl(g, rty) {
-        Some(_) => return true
-        None => ()
-      }
-      let key = ty_to_string(rty)
-      if visited.contains(key) {
-        return false
-      }
-      visited.set(key, true)
-      match qbe_lookup_struct_info(g, sname) {
-        None => true
-        Some(sinfo) => {
-          let subst = make_subst(sinfo.decl.type_params, sargs)
-          let mut fi = 0
-          while fi < sinfo.field_tys.length() {
-            if qbe_ty_has_custom_eq_walk(
-              g,
-              subst_ty(sinfo.field_tys[fi], subst),
-              visited,
-              depth + 1,
-            ) {
-              return true
-            }
-            fi = fi + 1
-          }
-          false
-        }
-      }
-    }
-    TEnum(ename, eargs) => {
-      match qbe_lookup_builtin_eq_impl(g, rty) {
-        Some(_) => return true
-        None => ()
-      }
-      let key = ty_to_string(rty)
-      if visited.contains(key) {
-        return false
-      }
-      visited.set(key, true)
-      match qbe_lookup_enum_info(g, ename) {
-        None => true
-        Some(einfo) => {
-          let subst = make_subst(einfo.decl.type_params, eargs)
-          let mut vi = 0
-          while vi < einfo.variants.length() {
-            let v = einfo.variants[vi]
-            let mut fi = 0
-            while fi < v.field_tys.length() {
-              if qbe_ty_has_custom_eq_walk(
-                g,
-                subst_ty(v.field_tys[fi], subst),
-                visited,
-                depth + 1,
-              ) {
-                return true
-              }
-              fi = fi + 1
-            }
-            vi = vi + 1
-          }
-          false
-        }
-      }
-    }
-    _ => false
-  }
-}
-
-///|
-/// Depth-0 memoized entry point. Only caches whole depth-0 queries for concrete
-/// (non-TParam) composite/nominal types so nested depth > 64 cutoffs and
-/// mutual-recursion semantics remain 100% identical to unmemoized traversal.
 fn qbe_ty_has_custom_eq_fast(g : QbeGen, rty : Ty, depth : Int) -> Bool {
-  if depth > 64 {
-    return true
-  }
-  match rty {
-    TParam(_) => true
-    TArray(_)
-    | TFixedArray(_)
-    | TImmArray(_)
-    | TOption(_)
-    | TResult(_, _)
-    | TTuple(_)
-    | TStruct(_, _)
-    | TEnum(_, _) => {
-      if depth == 0 && !qbe_ty_has_param(rty) {
-        let ckey = qbe_ty_prop_cache_key(g, rty)
-        match g.custom_eq_cache.get(ckey) {
-          Some(v) => return v
-          None => ()
-        }
-        let res = qbe_ty_has_custom_eq_walk(g, rty, Map([]), 0)
-        g.custom_eq_cache.set(ckey, res)
-        res
-      } else {
-        qbe_ty_has_custom_eq_walk(g, rty, Map([]), depth)
-      }
-    }
-    _ => false
-  }
+  qbe_ty_prop_fast(g, rty, depth, true)
 }
 
 ///|
@@ -6852,15 +6699,10 @@ fn qbe_select_drop_by_tparam(
   let l_end = qbe_lbl(g, "dp_end")
   qbe_emit_jnz_l(g, "%tp_" + tn, l_obj, l_prim)
   qbe_emit_lbl(g, l_obj)
-  qbe_emit(g, "storel " + sym_when_obj + ", " + slot)
-  qbe_emit_term(g, "jmp " + l_end)
+  qbe_store_slot_jmp(g, sym_when_obj, slot, l_end)
   qbe_emit_lbl(g, l_prim)
-  qbe_emit(g, "storel 0, " + slot)
-  qbe_emit_term(g, "jmp " + l_end)
-  qbe_emit_lbl(g, l_end)
-  let r = qbe_tmp(g)
-  qbe_emit(g, r + " =l loadl " + slot)
-  r
+  qbe_store_slot_jmp(g, "0", slot, l_end)
+  qbe_end_slot_load(g, l_end, slot)
 }
 
 ///|
@@ -6906,15 +6748,10 @@ fn qbe_emit_dynamic_slot_drop(
     let l_end = qbe_lbl(g, "sdp_end")
     qbe_emit_jnz_l(g, "%tp_" + tp_names[0], l_obj, l_prim)
     qbe_emit_lbl(g, l_obj)
-    qbe_emit(g, "storel " + s_obj + ", " + slot)
-    qbe_emit_term(g, "jmp " + l_end)
+    qbe_store_slot_jmp(g, s_obj, slot, l_end)
     qbe_emit_lbl(g, l_prim)
-    qbe_emit(g, "storel " + s_prim + ", " + slot)
-    qbe_emit_term(g, "jmp " + l_end)
-    qbe_emit_lbl(g, l_end)
-    let r = qbe_tmp(g)
-    qbe_emit(g, r + " =l loadl " + slot)
-    return r
+    qbe_store_slot_jmp(g, s_prim, slot, l_end)
+    return qbe_end_slot_load(g, l_end, slot)
   }
   let m0 = tp_slots[0]
   let m1 = tp_slots[1]
@@ -6937,23 +6774,16 @@ fn qbe_emit_dynamic_slot_drop(
   qbe_emit_lbl(g, l_1)
   qbe_emit_jnz_l(g, "%tp_" + tp_names[1], l_11, l_10)
   qbe_emit_lbl(g, l_11)
-  qbe_emit(g, "storel " + s11 + ", " + slot)
-  qbe_emit_term(g, "jmp " + l_end)
+  qbe_store_slot_jmp(g, s11, slot, l_end)
   qbe_emit_lbl(g, l_10)
-  qbe_emit(g, "storel " + s10 + ", " + slot)
-  qbe_emit_term(g, "jmp " + l_end)
+  qbe_store_slot_jmp(g, s10, slot, l_end)
   qbe_emit_lbl(g, l_0)
   qbe_emit_jnz_l(g, "%tp_" + tp_names[1], l_01, l_00)
   qbe_emit_lbl(g, l_01)
-  qbe_emit(g, "storel " + s01 + ", " + slot)
-  qbe_emit_term(g, "jmp " + l_end)
+  qbe_store_slot_jmp(g, s01, slot, l_end)
   qbe_emit_lbl(g, l_00)
-  qbe_emit(g, "storel " + s00 + ", " + slot)
-  qbe_emit_term(g, "jmp " + l_end)
-  qbe_emit_lbl(g, l_end)
-  let r = qbe_tmp(g)
-  qbe_emit(g, r + " =l loadl " + slot)
-  r
+  qbe_store_slot_jmp(g, s00, slot, l_end)
+  qbe_end_slot_load(g, l_end, slot)
 }
 
 ///|
@@ -7880,17 +7710,10 @@ fn qbe_emit_str_parse(
   let l_end = qbe_lbl(g, "sp_end")
   qbe_emit_term(g, "jnz " + ok_final + ", " + l_some + ", " + l_none)
   qbe_emit_lbl(g, l_some)
-  let some_obj = qbe_emit_some(g, payload, inner)
-  qbe_emit(g, "storel " + some_obj + ", " + res_slot)
-  qbe_emit_term(g, "jmp " + l_end)
+  qbe_store_slot_jmp(g, qbe_emit_some(g, payload, inner), res_slot, l_end)
   qbe_emit_lbl(g, l_none)
-  let none_obj = qbe_emit_none(g, inner)
-  qbe_emit(g, "storel " + none_obj + ", " + res_slot)
-  qbe_emit_term(g, "jmp " + l_end)
-  qbe_emit_lbl(g, l_end)
-  let r = qbe_tmp(g)
-  qbe_emit(g, r + " =l loadl " + res_slot)
-  qval(r, TOption(inner))
+  qbe_store_slot_jmp(g, qbe_emit_none(g, inner), res_slot, l_end)
+  qval(qbe_end_slot_load(g, l_end, res_slot), TOption(inner))
 }
 
 ///|
@@ -7935,17 +7758,10 @@ fn qbe_emit_strview_to_double(g : QbeGen, obj_val : String) -> QbeVal {
   let l_end = qbe_lbl(g, "sv_end")
   qbe_emit_term(g, "jnz " + okw + ", " + l_some + ", " + l_none)
   qbe_emit_lbl(g, l_some)
-  let some_obj = qbe_emit_some(g, payload, TDouble)
-  qbe_emit(g, "storel " + some_obj + ", " + res_slot)
-  qbe_emit_term(g, "jmp " + l_end)
+  qbe_store_slot_jmp(g, qbe_emit_some(g, payload, TDouble), res_slot, l_end)
   qbe_emit_lbl(g, l_none)
-  let none_obj = qbe_emit_none(g, TDouble)
-  qbe_emit(g, "storel " + none_obj + ", " + res_slot)
-  qbe_emit_term(g, "jmp " + l_end)
-  qbe_emit_lbl(g, l_end)
-  let r = qbe_tmp(g)
-  qbe_emit(g, r + " =l loadl " + res_slot)
-  qval(r, TOption(TDouble))
+  qbe_store_slot_jmp(g, qbe_emit_none(g, TDouble), res_slot, l_end)
+  qval(qbe_end_slot_load(g, l_end, res_slot), TOption(TDouble))
 }
 
 ///|
