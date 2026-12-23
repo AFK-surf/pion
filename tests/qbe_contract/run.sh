@@ -2077,3 +2077,122 @@ int main(void) {
     run_oracle(None, 'slot-')
     print('[PASS] slot copy execution oracle')
 PY
+
+# Custom 15/16/17-byte section names: COFF (arm64_win, amd64_win) must store
+# exact NUL-terminated names without overflowing a 16-byte sectname field into
+# flags (0x40='@') and must deduplicate repeated 16-byte section declarations.
+# Mach-O (arm64_apple) keeps fixed 16-byte non-NUL-terminated sectname fields.
+python3 - "$TMP" "$QBE" <<'PY'
+import pathlib, struct, subprocess, sys
+
+tmp = pathlib.Path(sys.argv[1])
+qbe = sys.argv[2]
+
+s15 = '.0123456789abcd'
+s16 = '.0123456789abcde'
+s17 = '.0123456789abcdef'
+assert (len(s15), len(s16), len(s17)) == (15, 16, 17)
+
+coff_ssa = tmp / 'coff_sec16.ssa'
+coff_ssa.write_text(
+    f'section "{s15}"\n'
+    'export data $s15 = { w 1 }\n'
+    f'section "{s16}"\n'
+    'export data $s16_a = { w 2 }\n'
+    f'section "{s16}"\n'
+    'export data $s16_b = { w 3 }\n'
+    f'section "{s17}"\n'
+    'export data $s17 = { w 4 }\n'
+)
+
+def parse_coff(path, want_machine):
+    data = path.read_bytes()
+    machine, nsec, _ts, symtab_off, nsyms, opt_sz, _ch = struct.unpack_from('<HHIIIHH', data, 0)
+    assert machine == want_machine, (path.name, hex(machine), hex(want_machine))
+    strtab_off = symtab_off + nsyms * 18
+    strtab_sz = struct.unpack_from('<I', data, strtab_off)[0]
+    strtab = data[strtab_off:strtab_off + strtab_sz]
+    def sec_name(raw8):
+        if raw8.startswith(b'/'):
+            off = int(raw8[1:].split(b'\0', 1)[0])
+            return strtab[off:strtab.index(b'\0', off)]
+        return raw8.rstrip(b'\0')
+    def sym_name(raw8):
+        if raw8[:4] == b'\0\0\0\0':
+            off = struct.unpack_from('<I', raw8, 4)[0]
+            return strtab[off:strtab.index(b'\0', off)]
+        return raw8.rstrip(b'\0')
+    secs = []
+    for i in range(nsec):
+        off = 20 + opt_sz + 40 * i
+        secs.append(sec_name(data[off:off + 8]))
+    sec_syms = []
+    exp_syms = {}
+    i = 0
+    while i < nsyms:
+        off = symtab_off + 18 * i
+        name = sym_name(data[off:off + 8])
+        val, sec_num, _typ, scl, naux = struct.unpack_from('<IhHBB', data, off + 8)
+        if scl == 3 and naux == 1:
+            sec_syms.append((sec_num, name))
+        elif scl == 2:
+            exp_syms[name] = (sec_num, val)
+        i += 1 + naux
+    return secs, sec_syms, exp_syms
+
+want_secs = [s15.encode(), s16.encode(), s17.encode()]
+for target, want_machine in (('arm64_win', 0xaa64), ('amd64_win', 0x8664)):
+    obj = tmp / f'sec16_{target}.o'
+    subprocess.run([qbe, '-K', '-t', target, '--obj', '-o', str(obj), str(coff_ssa)], check=True)
+    secs, sec_syms, exp_syms = parse_coff(obj, want_machine)
+    assert secs == want_secs, (target, secs, want_secs)
+    assert sec_syms == [(1, want_secs[0]), (2, want_secs[1]), (3, want_secs[2])], (target, sec_syms)
+    assert exp_syms[b's15'][0] == 1, (target, exp_syms)
+    assert exp_syms[b's16_a'][0] == 2 and exp_syms[b's16_b'][0] == 2, (target, exp_syms)
+    assert exp_syms[b's16_a'][1] != exp_syms[b's16_b'][1], (target, exp_syms)
+    assert exp_syms[b's17'][0] == 3, (target, exp_syms)
+    print('[PASS]', target, 'COFF custom section names 15/16/17B exact + 16B dedup')
+
+macho_ssa = tmp / 'macho_sec16.ssa'
+macho_ssa.write_text(
+    f'section "__DATA,{s16}"\n'
+    'export data $m16_a = { w 1 }\n'
+    f'section "__DATA,{s16}"\n'
+    'export data $m16_b = { w 2 }\n'
+)
+macho_obj = tmp / 'sec16_arm64_apple.o'
+subprocess.run([qbe, '-K', '-t', 'arm64_apple', '--obj', '-o', str(macho_obj), str(macho_ssa)], check=True)
+data = macho_obj.read_bytes()
+assert data[:4] == b'\xcf\xfa\xed\xfe', data[:4]
+ncmds = struct.unpack_from('<I', data, 16)[0]
+p = 32
+sect_idx = 0
+matched_sects = []
+symtab = None
+for _ in range(ncmds):
+    cmd, cmdsize = struct.unpack_from('<II', data, p)
+    if cmd == 0x19:  # LC_SEGMENT_64
+        nsects = struct.unpack_from('<I', data, p + 64)[0]
+        for i in range(nsects):
+            sect_idx += 1
+            sec = p + 72 + 80 * i
+            sectname = data[sec:sec + 16]
+            segname = data[sec + 16:sec + 32].rstrip(b'\0')
+            if sectname == s16.encode():
+                assert segname == b'__DATA', (segname, sectname)
+                matched_sects.append(sect_idx)
+    elif cmd == 0x2:  # LC_SYMTAB
+        symtab = struct.unpack_from('<IIII', data, p + 8)
+    p += cmdsize
+assert len(matched_sects) == 1, matched_sects
+assert symtab is not None
+symoff, nsyms, stroff, strsize = symtab
+syms = {}
+for i in range(nsyms):
+    strx, n_type, n_sect, n_desc, n_value = struct.unpack_from('<IBBHQ', data, symoff + 16 * i)
+    end = data.index(b'\0', stroff + strx)
+    syms[data[stroff + strx:end]] = (n_sect, n_value)
+assert syms[b'_m16_a'][0] == matched_sects[0] and syms[b'_m16_b'][0] == matched_sects[0], syms
+assert syms[b'_m16_a'][1] != syms[b'_m16_b'][1], syms
+print('[PASS] arm64_apple Mach-O 16B custom section name exact + dedup')
+PY
