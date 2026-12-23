@@ -56,7 +56,7 @@ same_linked_image() {
     cmp -s "$1" "$2"
     return $?
   fi
-  python3 - "$1" "$2" <<'PY'
+  python3 -S - "$1" "$2" <<'PY'
 import struct, sys
 
 def macho_sig(path):

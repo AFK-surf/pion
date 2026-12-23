@@ -121,7 +121,7 @@ mkdir -p "$CAS_A"
 
 # Cold test under PION_CACHE_MAX_KB=1 (1024 B budget)
 PION_CACHE_DIR="$CAS_A" PION_CACHE_MAX_KB=1 "$PIONC" test --jobs 4 --json "$WS_A" > "$TMP_DIR/a_cold.json"
-python3 - "$TMP_DIR/a_cold.json" "$CAS_A/index.tsv" <<'PYEOF'
+python3 -S - "$TMP_DIR/a_cold.json" "$CAS_A/index.tsv" <<'PYEOF'
 import json, os, sys
 d = json.load(open(sys.argv[1]))
 assert d["ok"] is True and d["total"] == 11 and d["passed"] == 11 and d["failed"] == 0, d
@@ -138,7 +138,7 @@ PYEOF
 
 # Warm/repeat test under PION_CACHE_MAX_KB=1
 PION_CACHE_DIR="$CAS_A" PION_CACHE_MAX_KB=1 "$PIONC" test --jobs 4 --json "$WS_A" > "$TMP_DIR/a_hot.json"
-python3 - "$TMP_DIR/a_hot.json" <<'PYEOF'
+python3 -S - "$TMP_DIR/a_hot.json" <<'PYEOF'
 import json, sys
 d = json.load(open(sys.argv[1]))
 assert d["ok"] is True and d["total"] == 11 and d["passed"] == 11 and d["failed"] == 0, d
@@ -241,7 +241,7 @@ EOF
 touch -r "$TMP_DIR/win_compat.ref" "$WS_B/native/win_compat.h"
 
 # Verify size and mtime truly match
-python3 - "$TMP_DIR/win_compat.ref" "$WS_B/native/win_compat.h" <<'PYEOF'
+python3 -S - "$TMP_DIR/win_compat.ref" "$WS_B/native/win_compat.h" <<'PYEOF'
 import os, sys
 s1, s2 = os.stat(sys.argv[1]), os.stat(sys.argv[2])
 assert s1.st_size == s2.st_size, f"size changed: {s1.st_size} vs {s2.st_size}"
@@ -256,7 +256,7 @@ test "fetch_val_200" {
 EOF
 PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_B" "$PIONC" test --jobs 2 --json "$WS_B/pkg" > "$TMP_DIR/b_test2.json" 2>"$TMP_DIR/b_test2.trace"
 grep -q "cstub=.*fetch\.c MISS key=" "$TMP_DIR/b_test2.trace" || fail "expected test cstub MISS after ../win_compat.h edit"
-python3 - "$TMP_DIR/b_test2.json" <<'PYEOF'
+python3 -S - "$TMP_DIR/b_test2.json" <<'PYEOF'
 import json, sys
 d = json.load(open(sys.argv[1]))
 assert d["ok"] is True and d["passed"] == 1 and d["failed"] == 0, d
@@ -298,7 +298,7 @@ test "fetch_val_300" {
 EOF
 PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_B" "$PIONC" test --jobs 2 --json "$WS_B/pkg" > "$TMP_DIR/b_test3.json" 2>"$TMP_DIR/b_test3.trace"
 grep -q "cstub=.*fetch\.c MISS key=" "$TMP_DIR/b_test3.trace" || fail "expected test cstub MISS after transitive sub.h edit"
-python3 - "$TMP_DIR/b_test3.json" <<'PYEOF'
+python3 -S - "$TMP_DIR/b_test3.json" <<'PYEOF'
 import json, sys
 d = json.load(open(sys.argv[1]))
 assert d["ok"] is True and d["passed"] == 1 and d["failed"] == 0, d
@@ -407,7 +407,7 @@ mkdir -p "$CAS_C"
 PION_CACHE_DIR="$CAS_C" "$PIONC" build -o "$TMP_DIR/c_bin1" "$WS_C/app"
 [ "$("$TMP_DIR/c_bin1")" = "mtime_sum=57" ] || fail "Scenario C cold build mismatch"
 PION_CACHE_DIR="$CAS_C" "$PIONC" test --jobs 2 --json "$WS_C" > "$TMP_DIR/c_test1.json"
-python3 - "$TMP_DIR/c_test1.json" <<'PYEOF'
+python3 -S - "$TMP_DIR/c_test1.json" <<'PYEOF'
 import json, sys
 d = json.load(open(sys.argv[1]))
 assert d["ok"] is True and d["total"] == 2 and d["passed"] == 2 and d["failed"] == 0, d
@@ -424,7 +424,7 @@ PION_CAS_TRACE=1 PION_TRACE_CAS=1 PION_CACHE_DIR="$CAS_C" \
 PION_CAS_TRACE=1 PION_TRACE_CAS=1 PION_CACHE_DIR="$CAS_C" \
   "$PIONC" test --jobs 2 --json "$WS_C" > "$TMP_DIR/c_test2.json" 2>"$TMP_DIR/c_test_hot.trace"
 
-python3 - "$TMP_DIR/c_test2.json" "$TMP_DIR/c_build_hot.trace" "$TMP_DIR/c_test_hot.trace" <<'PYEOF'
+python3 -S - "$TMP_DIR/c_test2.json" "$TMP_DIR/c_build_hot.trace" "$TMP_DIR/c_test_hot.trace" <<'PYEOF'
 import json, sys
 d = json.load(open(sys.argv[1]))
 assert d["ok"] is True and d["total"] == 2 and d["passed"] == 2 and d["failed"] == 0, d
@@ -457,7 +457,7 @@ printf '%s\n' "$PEER_OBJ_KEY" > "$CAS_D/pins/stale_99999_0.pin"
 : > "$CAS_D/pins/stale_99999_0.pin.lock"
 
 # Hold an active flock on peer_live.pin.lock while Process B runs with PION_CACHE_MAX_KB=1
-python3 - "$CAS_D" "$PEER_OBJ_KEY" "$PEER_OBJ_FILE" "$PIONC" "$WS_C" <<'PYEOF'
+python3 -S - "$CAS_D" "$PEER_OBJ_KEY" "$PEER_OBJ_FILE" "$PIONC" "$WS_C" <<'PYEOF'
 import fcntl, json, os, subprocess, sys
 
 cas_dir, peer_key, peer_obj, pionc, ws_c = sys.argv[1:6]
@@ -585,7 +585,7 @@ cp -p "$WS_C/app/libext_mtime.a" "$TMP_DIR/libext_mtime.ref"
 # Ensure hot default build & hot testbin exist in CAS_C before rewriting .a
 PION_CACHE_DIR="$CAS_C" "$PIONC" build "$WS_C/app"
 PION_CACHE_DIR="$CAS_C" "$PIONC" test --jobs 2 --json "$WS_C" > "$TMP_DIR/f_test_before.json"
-python3 - "$TMP_DIR/f_test_before.json" <<'PYEOF'
+python3 -S - "$TMP_DIR/f_test_before.json" <<'PYEOF'
 import json, sys
 d = json.load(open(sys.argv[1]))
 assert d["ok"] is True and d["passed"] == 2 and d["failed"] == 0, d
@@ -598,7 +598,7 @@ EOF
 rm -f "$WS_C/app/libext_mtime.a"
 ar rcs "$WS_C/app/libext_mtime.a" "$WS_C/ext_obj.o"
 # Restore nanosecond-exact atime/mtime and verify BOTH st_size & st_mtime_ns match!
-python3 - "$TMP_DIR/libext_mtime.ref" "$WS_C/app/libext_mtime.a" <<'PYEOF'
+python3 -S - "$TMP_DIR/libext_mtime.ref" "$WS_C/app/libext_mtime.a" <<'PYEOF'
 import os, sys
 ref_p, cur_p = sys.argv[1], sys.argv[2]
 s1 = os.stat(ref_p)
@@ -612,7 +612,7 @@ PYEOF
 if PION_CACHE_DIR="$CAS_C" "$PIONC" test --jobs 2 --json "$WS_C" > "$TMP_DIR/f_test_after.json"; then
   fail "Scenario F expected hot pionc test to relink and fail stale 57 expectation"
 fi
-python3 - "$TMP_DIR/f_test_after.json" <<'PYEOF'
+python3 -S - "$TMP_DIR/f_test_after.json" <<'PYEOF'
 import json, sys
 d = json.load(open(sys.argv[1]))
 assert d["ok"] is False and d["passed"] == 1 and d["failed"] == 1, d
@@ -938,7 +938,7 @@ PION_CACHE_DIR="$CAS_K1" "$PIONC" build -o "$TMP_DIR/k1_bin1" "$WS_K1/pkg"
 # K2: Truncate the .deps manifest -> MUST MISS and self-heal!
 DEPS_FILE="$(ls "$CAS_K1/obj/"cstub_dep_*.deps | head -n 1)"
 [ -n "$DEPS_FILE" ] || fail "Scenario K2 expected .deps file in $CAS_K1/obj"
-python3 - "$DEPS_FILE" <<'PYEOF'
+python3 -S - "$DEPS_FILE" <<'PYEOF'
 import sys
 p = sys.argv[1]
 txt = open(p).read()
@@ -1618,7 +1618,7 @@ EOF
   [ "$("$TMP_DIR/n2_out")" = "77" ] || fail "Scenario N2 expected 77"
   N2_DEPS="$(find "$CAS_N2/obj" -maxdepth 1 -name 'cstub_dep_*.deps' | head -n 1)"
   [ -n "$N2_DEPS" ] && [ -f "$N2_DEPS" ] || fail "Scenario N2 expected .deps file"
-  python3 - "$N2_DEPS" "$SYS_INC_N2" <<'PYEOF'
+  python3 -S - "$N2_DEPS" "$SYS_INC_N2" <<'PYEOF'
 import sys
 deps_path, sys_inc = sys.argv[1], sys.argv[2].rstrip("/")
 in_absent = False
@@ -1753,7 +1753,7 @@ CAS_O2="$TMP_DIR/cas_o2"
 mkdir -p "$CAS_O2"
 # Fast linker probes also populate ccver/ (ldv1), independently of the CC memo.
 env -u TOOLCHAINS PION_NO_FAST_LD=1 PION_CACHE_DIR="$CAS_O2" \
-  python3 - "$PIONC" "$WS_O1/proj" "$O1_SIB_CC" "$REAL_CC_ABS" <<'PYEOF'
+  python3 -S - "$PIONC" "$WS_O1/proj" "$O1_SIB_CC" "$REAL_CC_ABS" <<'PYEOF'
 import hashlib, json, os, re, subprocess, sys
 from pathlib import Path
 
@@ -1901,7 +1901,7 @@ test "t_app" {
 }
 EOF
 p_wait_fifo() {
-  python3 - "$1" "$2" <<'PYEOF'
+  python3 -S - "$1" "$2" <<'PYEOF'
 import errno, os, select, sys, time
 fifo, pid = sys.argv[1], int(sys.argv[2])
 rfd = os.open(fifo, os.O_RDONLY | os.O_NONBLOCK)
@@ -1935,7 +1935,7 @@ PYEOF
 # writer closes before the reader resumes. Retry until the reader closes.
 # Python ignores SIGPIPE by default if the reader closes during a retry.
 p_release_fifo() {
-  python3 - "$1" "$2" <<'PYEOF'
+  python3 -S - "$1" "$2" <<'PYEOF'
 import errno, os, sys, time
 fifo, pid = sys.argv[1], int(sys.argv[2])
 deadline = time.monotonic() + 30.0
@@ -2229,7 +2229,7 @@ PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_R" "$PIONC" build -o "$TMP_DIR/r_bin1" "$W
 [ "$("$TMP_DIR/r_bin1")" = "10" ] || fail "Scenario R1 cold expected 10"
 R_DEPS_DEF="$(find "$CAS_R/obj" -maxdepth 1 -name 'cstub_dep_*.deps' | head -n 1)"
 [ -n "$R_DEPS_DEF" ] && [ -f "$R_DEPS_DEF" ] || fail "Scenario R1 expected .deps file"
-python3 - "$R_DEPS_DEF" <<'PYEOF'
+python3 -S - "$R_DEPS_DEF" <<'PYEOF'
 import sys
 lines = [l.strip() for l in open(sys.argv[1])]
 assert lines[0] == "v5" and lines[1].startswith("scope:"), lines[:4]
@@ -2273,7 +2273,7 @@ grep -q "cstub=.*stub\.c MISS key=" "$TMP_DIR/r3.trace" || fail "Scenario R2 exp
 R_DEPS_COUNT="$(find "$CAS_R/obj" -maxdepth 1 -name 'cstub_dep_*.deps' | wc -l | tr -d ' ')"
 [ "$R_DEPS_COUNT" = "2" ] || fail "Scenario R2 expected 2 distinct .deps manifests, got $R_DEPS_COUNT"
 R_DEPS_SYS="$(find "$CAS_R/obj" -maxdepth 1 -name 'cstub_dep_*.deps' | grep -v -F "$R_DEPS_DEF" | head -n 1)"
-python3 - "$R_DEPS_SYS" <<'PYEOF'
+python3 -S - "$R_DEPS_SYS" <<'PYEOF'
 import sys
 lines = [l.strip() for l in open(sys.argv[1])]
 assert lines[0] == "v5" and lines[1].startswith("scope:"), lines[:4]

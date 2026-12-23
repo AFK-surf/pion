@@ -58,18 +58,44 @@ check_asm_target() {
   echo "  [asm OK] --target $tgt ($(wc -l < "$out_s" | tr -d ' ') lines)"
 }
 
+wait_bg_logs() {
+  _w_rc=0
+  _w_pids="$1"
+  _w_logs="$2"
+  for _w_pid in $_w_pids; do
+    if ! wait "$_w_pid"; then
+      _w_rc=1
+    fi
+  done
+  for _w_log in $_w_logs; do
+    cat "$_w_log"
+  done
+  return "$_w_rc"
+}
+
 echo "=== P29-A/B [1/4] --emit-asm across all 11 native targets ==="
-check_asm_target arm64_apple   '(^|[[:space:]])ret($|[[:space:]])'
-check_asm_target amd64_apple   '(^|[[:space:]])(ret|retq)($|[[:space:]])'
-check_asm_target amd64_sysv    '(^|[[:space:]])(ret|retq)($|[[:space:]])'
-check_asm_target amd64_win     '(^|[[:space:]])(ret|retq)($|[[:space:]])'
-check_asm_target arm64_win     '(^|[[:space:]])ret($|[[:space:]])'
-check_asm_target arm64         '(^|[[:space:]])ret($|[[:space:]])'
-check_asm_target rv64          '(^|[[:space:]])(sd|ret)($|[[:space:]])'
-check_asm_target ios_arm64     '(^|[[:space:]])ret($|[[:space:]])'
-check_asm_target ios_sim_arm64 '(^|[[:space:]])ret($|[[:space:]])'
-check_asm_target android_arm64 '(^|[[:space:]])ret($|[[:space:]])'
-check_asm_target android_x64   '(^|[[:space:]])(ret|retq)($|[[:space:]])'
+ASM_PIDS=""
+ASM_LOGS=""
+spawn_asm_target() {
+  _t="$1"
+  _p="$2"
+  _l="$TMP_DIR/asm_${_t}.log"
+  check_asm_target "$_t" "$_p" > "$_l" 2>&1 &
+  ASM_PIDS="$ASM_PIDS $!"
+  ASM_LOGS="$ASM_LOGS $_l"
+}
+spawn_asm_target arm64_apple   '(^|[[:space:]])ret($|[[:space:]])'
+spawn_asm_target amd64_apple   '(^|[[:space:]])(ret|retq)($|[[:space:]])'
+spawn_asm_target amd64_sysv    '(^|[[:space:]])(ret|retq)($|[[:space:]])'
+spawn_asm_target amd64_win     '(^|[[:space:]])(ret|retq)($|[[:space:]])'
+spawn_asm_target arm64_win     '(^|[[:space:]])ret($|[[:space:]])'
+spawn_asm_target arm64         '(^|[[:space:]])ret($|[[:space:]])'
+spawn_asm_target rv64          '(^|[[:space:]])(sd|ret)($|[[:space:]])'
+spawn_asm_target ios_arm64     '(^|[[:space:]])ret($|[[:space:]])'
+spawn_asm_target ios_sim_arm64 '(^|[[:space:]])ret($|[[:space:]])'
+spawn_asm_target android_arm64 '(^|[[:space:]])ret($|[[:space:]])'
+spawn_asm_target android_x64   '(^|[[:space:]])(ret|retq)($|[[:space:]])'
+wait_bg_logs "$ASM_PIDS" "$ASM_LOGS" || exit 1
 
 # ---------------------------------------------------------------------------
 # 2. --emit-staticlib (workspace package with Pion + c_sources) + C host call
@@ -166,7 +192,7 @@ check_ios_macho() {
   obj_path="$1"
   exp_plat="$2"
   exp_ver="$3"
-  python3 - "$obj_path" "$exp_plat" "$exp_ver" <<'PYEOF'
+  python3 -S - "$obj_path" "$exp_plat" "$exp_ver" <<'PYEOF'
 import struct, sys
 path, exp_plat, exp_ver = sys.argv[1], int(sys.argv[2]), sys.argv[3]
 parts = [int(x) for x in exp_ver.split('.')]
@@ -202,35 +228,51 @@ IOS_O_174="$TMP_DIR/kernel_ios174.o"
 IOSSIM_O_16="$TMP_DIR/kernel_iossim16.o"
 IOSSIM_O_1821="$TMP_DIR/kernel_iossim1821.o"
 
-env -u PION_IOS_DEPLOYMENT_TARGET -u IPHONEOS_DEPLOYMENT_TARGET \
-  CC=/nonexistent-cc-must-not-run PION_RT_LIB="$RT_LIB" PION_CACHE_DIR="$CAS_DIR" \
-  "$PIONC" build --target ios_arm64 --emit-obj "$IOS_O_16" "$TMP_DIR/kernel.pion"
-check_ios_macho "$IOS_O_16" 2 16.0
+IOS_PIDS=""
+IOS_LOGS=""
+(
+  env -u PION_IOS_DEPLOYMENT_TARGET -u IPHONEOS_DEPLOYMENT_TARGET \
+    CC=/nonexistent-cc-must-not-run PION_RT_LIB="$RT_LIB" PION_CACHE_DIR="$CAS_DIR" \
+    "$PIONC" build --target ios_arm64 --emit-obj "$IOS_O_16" "$TMP_DIR/kernel.pion" &&
+  check_ios_macho "$IOS_O_16" 2 16.0
+) > "$TMP_DIR/ios_16.log" 2>&1 &
+IOS_PIDS="$IOS_PIDS $!"; IOS_LOGS="$IOS_LOGS $TMP_DIR/ios_16.log"
 
-env -u IPHONEOS_DEPLOYMENT_TARGET \
-  PION_IOS_DEPLOYMENT_TARGET=17.4 \
-  CC=/nonexistent-cc-must-not-run PION_RT_LIB="$RT_LIB" PION_CACHE_DIR="$CAS_DIR" \
-  "$PIONC" build --target ios_arm64 --emit-obj "$IOS_O_174" "$TMP_DIR/kernel.pion"
-check_ios_macho "$IOS_O_174" 2 17.4
+(
+  env -u IPHONEOS_DEPLOYMENT_TARGET \
+    PION_IOS_DEPLOYMENT_TARGET=17.4 \
+    CC=/nonexistent-cc-must-not-run PION_RT_LIB="$RT_LIB" PION_CACHE_DIR="$CAS_DIR" \
+    "$PIONC" build --target ios_arm64 --emit-obj "$IOS_O_174" "$TMP_DIR/kernel.pion" &&
+  check_ios_macho "$IOS_O_174" 2 17.4
+) > "$TMP_DIR/ios_174.log" 2>&1 &
+IOS_PIDS="$IOS_PIDS $!"; IOS_LOGS="$IOS_LOGS $TMP_DIR/ios_174.log"
 
-env -u PION_IOS_DEPLOYMENT_TARGET -u IPHONEOS_DEPLOYMENT_TARGET \
-  CC=/nonexistent-cc-must-not-run PION_RT_LIB="$RT_LIB" PION_CACHE_DIR="$CAS_DIR" \
-  "$PIONC" build --target ios_sim_arm64 --emit-obj "$IOSSIM_O_16" "$TMP_DIR/kernel.pion"
-check_ios_macho "$IOSSIM_O_16" 7 16.0
+(
+  env -u PION_IOS_DEPLOYMENT_TARGET -u IPHONEOS_DEPLOYMENT_TARGET \
+    CC=/nonexistent-cc-must-not-run PION_RT_LIB="$RT_LIB" PION_CACHE_DIR="$CAS_DIR" \
+    "$PIONC" build --target ios_sim_arm64 --emit-obj "$IOSSIM_O_16" "$TMP_DIR/kernel.pion" &&
+  check_ios_macho "$IOSSIM_O_16" 7 16.0
+) > "$TMP_DIR/iossim_16.log" 2>&1 &
+IOS_PIDS="$IOS_PIDS $!"; IOS_LOGS="$IOS_LOGS $TMP_DIR/iossim_16.log"
 
-env -u PION_IOS_DEPLOYMENT_TARGET \
-  IPHONEOS_DEPLOYMENT_TARGET=18.2.1 \
-  CC=/nonexistent-cc-must-not-run PION_RT_LIB="$RT_LIB" PION_CACHE_DIR="$CAS_DIR" \
-  "$PIONC" build --target ios_sim_arm64 --emit-obj "$IOSSIM_O_1821" "$TMP_DIR/kernel.pion"
-check_ios_macho "$IOSSIM_O_1821" 7 18.2.1
+(
+  env -u PION_IOS_DEPLOYMENT_TARGET \
+    IPHONEOS_DEPLOYMENT_TARGET=18.2.1 \
+    CC=/nonexistent-cc-must-not-run PION_RT_LIB="$RT_LIB" PION_CACHE_DIR="$CAS_DIR" \
+    "$PIONC" build --target ios_sim_arm64 --emit-obj "$IOSSIM_O_1821" "$TMP_DIR/kernel.pion" &&
+  check_ios_macho "$IOSSIM_O_1821" 7 18.2.1
+) > "$TMP_DIR/iossim_1821.log" 2>&1 &
+IOS_PIDS="$IOS_PIDS $!"; IOS_LOGS="$IOS_LOGS $TMP_DIR/iossim_1821.log"
 
 # Malformed iOS deployment target MUST fail fast instead of silently writing 16.0.
 if env -u IPHONEOS_DEPLOYMENT_TARGET PION_IOS_DEPLOYMENT_TARGET=garbage \
   CC=/nonexistent-cc-must-not-run PION_RT_LIB="$RT_LIB" PION_CACHE_DIR="$CAS_DIR" \
   "$PIONC" build --target ios_arm64 --emit-obj "$TMP_DIR/kernel_bad.o" "$TMP_DIR/kernel.pion" 2>/dev/null; then
+  wait_bg_logs "$IOS_PIDS" "$IOS_LOGS" || true
   echo "FAIL: malformed PION_IOS_DEPLOYMENT_TARGET=garbage unexpectedly succeeded" >&2
   exit 1
 fi
+wait_bg_logs "$IOS_PIDS" "$IOS_LOGS" || exit 1
 echo "  [direct Mach-O OK] ios_arm64 (16.0, 17.4) & ios_sim_arm64 (16.0, 18.2.1) with CC=/nonexistent + bad-ver rejected"
 
 # Verify multi-package parallel workspace (--jobs 2, DrvWsQbeOverlap + --obj-batch)
@@ -420,7 +462,7 @@ check_arm64_elf() {
   obj_path="$1"
   exp_hidden="${2:-}"
   exp_default="${3:-}"
-  python3 - "$obj_path" "$exp_hidden" "$exp_default" <<'PYEOF'
+  python3 -S - "$obj_path" "$exp_hidden" "$exp_default" <<'PYEOF'
 import struct, sys
 path, exp_h, exp_d = sys.argv[1], sys.argv[2], sys.argv[3]
 data = open(path, 'rb').read()
@@ -505,7 +547,7 @@ if [ "$1" = --format=gnu ]; then shift; fi
 shift
 OUT="$1"
 shift
-python3 - "$OUT" "$@" <<'PY'
+python3 -S - "$OUT" "$@" <<'PY'
 import os, sys
 out, files = sys.argv[1], sys.argv[2:]
 buf = bytearray(b'!<arch>\n')
@@ -557,7 +599,7 @@ if [ "$ELF_WS_COUNT" -lt 2 ]; then
   echo "FAIL: expected >= 2 ELF64 AArch64 .o files in $ELF_WS_CAS/obj, got $ELF_WS_COUNT" >&2
   exit 1
 fi
-python3 - "$ELF_WS_LIB" "$ELF_WS_CAS"/obj/*.o <<'PY'
+python3 -S - "$ELF_WS_LIB" "$ELF_WS_CAS"/obj/*.o <<'PY'
 import pathlib, sys
 archive, *objects = map(pathlib.Path, sys.argv[1:])
 data = archive.read_bytes()
@@ -622,7 +664,7 @@ pub extern "C" fn a64_jtbl_map(k : Int, first : Int) -> Int = "a64_jtbl_map" {
 EOF
 CC=/nonexistent-cc-must-not-run PION_RT_LIB="$RT_LIB" PION_CACHE_DIR="$CAS_DIR" \
   "$PIONC" build --target arm64 --emit-obj "$TMP_DIR/a64_jtbl.o" "$TMP_DIR/a64_jtbl.pion"
-python3 - "$TMP_DIR/a64_edge.o" "$TMP_DIR/a64_jtbl.o" <<'PYEOF'
+python3 -S - "$TMP_DIR/a64_edge.o" "$TMP_DIR/a64_jtbl.o" <<'PYEOF'
 import struct, sys
 def count_maps(path):
     buf = open(path, 'rb').read()
@@ -653,7 +695,7 @@ for sh, lst in m_jtbl.items():
         found_jtbl_seq = True
 assert found_jtbl_seq, f"expected $x -> $d -> $x jump-table mapping symbols, got {m_jtbl}"
 PYEOF
-python3 - "$QBE_BIN" "$TMP_DIR/a64_big.ssa" "$TMP_DIR/a64_big.o" <<'PYEOF'
+python3 -S - "$QBE_BIN" "$TMP_DIR/a64_big.ssa" "$TMP_DIR/a64_big.o" <<'PYEOF'
 import struct, subprocess, sys
 qbe, ssa, obj = sys.argv[1], sys.argv[2], sys.argv[3]
 with open(ssa, 'w') as f:
@@ -672,7 +714,7 @@ echo "  [direct ELF64 QBE OK] vararg + TLS (.tdata/.tbss) + common + \$x/\$d map
 # Direct QBE ELF64 x86_64 extended section numbering (SHN_XINDEX + SHT_SYMTAB_SHNDX):
 # covers >65,280 content sections (both STT_FUNC and private-literal STT_SECTION) plus
 # the 0xff00 boundary where .rela.* pushes total_shnum >= 0xff00.
-python3 - "$QBE_BIN" "$TMP_DIR/x64_big.ssa" "$TMP_DIR/x64_big.o" "$TMP_DIR/x64_edge.ssa" "$TMP_DIR/x64_edge.o" <<'PYEOF'
+python3 -S - "$QBE_BIN" "$TMP_DIR/x64_big.ssa" "$TMP_DIR/x64_big.o" "$TMP_DIR/x64_edge.ssa" "$TMP_DIR/x64_edge.o" <<'PYEOF'
 import struct, subprocess, sys
 qbe, big_ssa, big_obj, edge_ssa, edge_obj = sys.argv[1:6]
 with open(big_ssa, 'w') as f:
@@ -811,7 +853,7 @@ PION_WIN_ABI=msvc CC=/nonexistent-cc-must-not-run PION_RT_LIB="$RT_LIB" PION_CAC
 CC=/nonexistent-cc-must-not-run PION_RT_LIB="$RT_LIB" PION_CACHE_DIR="$CAS_DIR" \
   "$PIONC" build --target android_x64 --emit-obj "$ANDROID_X64_O" "$TMP_DIR/kernel.pion"
 
-python3 - "$AMD64_WIN_O" "$AMD64_WIN_SEH_O" "$ANDROID_X64_O" <<'PYEOF'
+python3 -S - "$AMD64_WIN_O" "$AMD64_WIN_SEH_O" "$ANDROID_X64_O" <<'PYEOF'
 import struct, sys
 
 def check_coff_x64(path, expect_seh):
@@ -891,7 +933,7 @@ CC=/nonexistent-cc-must-not-run PION_RT_LIB="$RT_LIB" PION_CACHE_DIR="$CAS_DIR" 
   "$PIONC" build --target amd64_sysv --emit-obj "$X64_JT_ELF" "$TMP_DIR/x64_jtbl_loop.pion"
 PION_WIN_ABI=msvc CC=/nonexistent-cc-must-not-run PION_RT_LIB="$RT_LIB" PION_CACHE_DIR="$CAS_DIR" \
   "$PIONC" build --target amd64_win --emit-obj "$X64_JT_WIN" "$TMP_DIR/x64_jtbl_loop.pion"
-python3 - "$X64_JT_ELF" "$X64_JT_WIN" <<'PYEOF'
+python3 -S - "$X64_JT_ELF" "$X64_JT_WIN" <<'PYEOF'
 import struct, sys
 
 def verify_relaxed_jtbl(code, label):
@@ -1030,7 +1072,7 @@ if [ "$IS_COMPILE" -eq 1 ]; then
   fi
   printf 'COMPILE %s\n' "$OUT" >> "$FAKE_AND_LOG"
   # Emit a minimal valid ELF64 EM_X86_64 object carrying NUL-delimited __errno (Android Bionic ABI)
-  python3 - "$OUT" <<'PY'
+  python3 -S - "$OUT" <<'PY'
 import struct, sys
 hdr = bytearray(64)
 hdr[0:4] = b'\x7fELF'
