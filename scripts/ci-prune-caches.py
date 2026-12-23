@@ -21,7 +21,7 @@ ZIG = "cross-zig-0.17.1-linux-"
 LANES = ("x64-e2e", "arm64-prep")
 SITE = "pion-site-tc-v2-linux-x64-"
 WASMI = "wasm-plugin-wasmi-linux-x64-"
-WINDOWS = ("msys2-ucrt64-v1-gcc", "msys2-clangarm64-v1-clang")
+WINDOWS = ("msys2-ucrt64-v2-gcc", "msys2-clangarm64-v2-clang")
 RETIRED = re.compile(
     r"msys2-pkgs-upd:(?:true|false)-conf:[0-9a-f]{8}-files:" + HEX
     + r"|cross-zig-0\.17\.1-linux-(?:(?:x64|arm64)-dist-v4|(?:x64|x64-e2e|arm64)-v3)"

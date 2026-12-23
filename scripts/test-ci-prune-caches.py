@@ -99,7 +99,7 @@ class Protection(unittest.TestCase):
                 p.pages(bad, "actions_caches")
 
     def test_protection(self):
-        for i, key in enumerate(("new-tool", "msys2-clangarm64-v2-clang", p.SITE + "X",
+        for i, key in enumerate(("new-tool", "msys2-clangarm64-v3-clang", p.SITE + "X",
                                  p.ZIG + "x64-e2e-v5-unknown", LEGACY + "e" * 65,
                                  "msys2-pkgs-upd:false-malformed", "wasm-plugin-wasmi-new"), 8):
             self.rows[i] = entry(i, key)
