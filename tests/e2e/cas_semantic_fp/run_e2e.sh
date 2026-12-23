@@ -433,6 +433,12 @@ int32_t pion_simd_i8_dot(void *a, int32_t a_is_bytes, int32_t a_off, void *b, in
   (void)a; (void)a_is_bytes; (void)a_off; (void)b; (void)b_off; (void)len;
   return 999999;
 }
+void pion_simd_fill_rgba8(void *dst, int32_t d_off, int32_t n, uint32_t rgba) { (void)dst; (void)d_off; (void)n; (void)rgba; }
+int32_t pion_simd_strip_line4(void *loc, void *acc, void *lines, int32_t line_off, float tx, float ty) { (void)loc; (void)acc; (void)lines; (void)line_off; (void)tx; (void)ty; return 0; }
+void pion_simd_lerp_f32(void *dst, void *a, void *b, void *w, int32_t n) { (void)dst; (void)a; (void)b; (void)w; (void)n; }
+int32_t pion_simd_find_byte_bytes(void *b, int32_t start, int32_t end, int32_t byte) { (void)b; (void)start; (void)end; (void)byte; return -1; }
+uint32_t pion_simd_crc32_ieee_bytes(uint32_t crc, void *b, int32_t start, int32_t end) { (void)b; (void)start; (void)end; return crc; }
+uint32_t pion_simd_crc32c_bytes(uint32_t crc, void *b, int32_t start, int32_t end) { (void)b; (void)start; (void)end; return crc; }
 C
 cc -c "$T/fake/fake.c" -o "$T/fake/fake.o"
 rm -f "$T/fake/libpionrt_simd.a"

@@ -1856,6 +1856,15 @@ A runtime built as one object (`pionc`'s MSVC runtime object) compiles them into
   Native links `pion_simd_crc32.o` on demand (PCLMULQDQ + SSE4.1, ARM CRC32 or slicing-by-8).
   Wasm32 injects a lazy-initialized 8 KiB `.bss` slicing-by-8 scalar table (`+0 B` initialized data, zero extra imports), and Native without the SIMD archive uses stateless scalar SSA without extra imports.
 
+**Streaming Castagnoli CRC-32C** (reflected polynomial `0x82F63B78U`, as in SCTP/iSCSI):
+- `simd_crc32c_bytes(crc : UInt, b : Bytes, start : Int, end : Int) -> UInt` also accepts `ImmBytes`.
+- `simd_crc32c_imm_bytes(crc : UInt, b : ImmBytes, start : Int, end : Int) -> UInt` shares the same read-only, non-escaping ABI (`pion_simd_crc32c_bytes`).
+- Start with `0U` and pass the previous result unchanged for each subsequent slice (ASCII `123456789` gives `0xE3069283U`).
+  The checked slice `[start,end)` follows `simd_find_byte_bytes` bounds and panic rules, returning `crc` unchanged for an empty slice.
+  Native links `pion_simd_crc32c.o` on demand (SSE4.2 `crc32q`/`crc32b`, ARM CRC32C or slicing-by-8).
+  Wasm32 injects a lazy-initialized 8 KiB `.bss` slicing-by-8 scalar table (`+0 B` initialized data, zero extra imports, sharing the table initializer with IEEE CRC-32 when both appear in one module).
+  Native without the SIMD archive uses stateless scalar SSA without extra imports.
+
 **Byte / Substring Search Primitives (same on-demand zero-`libpionrt.a`-bloat lowering: separate `pion_simd_bytes.o` member (`runtime/pion_simd_bytes.c`) inside `libpionrt_simd.a` — `+0 B` in `libpionrt.a` and `+0 B` in binaries that do not call them — with x86_64 SSE2 16-byte + runtime-detected AVX2 32-byte, ARM64 NEON 16-byte and C11 scalar kernels, plus file-local scalar QBE SSA fallbacks (`memchr` / `memcmp`) on Native; on Wasm32 the same SSA is injected once per module as a Wave P2 runtime template whose inner loops are fixed-width `+simd128` (`i8x16.eq` + `i8x16.bitmask`, no `relaxed-simd`) internal functions with 0 host imports, emitted only when the module calls a primitive):**
 - `simd_find_byte_bytes(b : Bytes, start : Int, end : Int, byte : Int) -> Int` (`pion_simd_find_byte_bytes`) and `simd_find_byte_str(s : String, start : Int, end : Int, byte : Int) -> Int` (`pion_simd_find_byte_str`): the leftmost index in `[start, end)` holding `byte & 0xFF`, else `-1`.
 - `simd_find_any2_bytes(b : Bytes, start : Int, end : Int, b0 : Int, b1 : Int) -> Int` (`pion_simd_find_any2_bytes`) and `simd_find_any2_str(s : String, start : Int, end : Int, b0 : Int, b1 : Int) -> Int` (`pion_simd_find_any2_str`): the leftmost index holding `b0 & 0xFF` or `b1 & 0xFF`, else `-1`.
@@ -3567,7 +3576,7 @@ A self-contained, offline quick reference for agents writing Pion, compiled into
   `--json` prints `{"ok":true,"prefix":…,"slot":…,"os_arch":…,"pion_id":…,"cc_abi":…,"locks_hash":…,"key":…,"restore_prefix":…}`.
 - **Relocatable Zero-Env Layout & Default Target `"."`**: `pionc` locates itself via `argv[0]` / `$PATH`, resolves every symlink on that path (`pion_fs_canon_path`, falling back to the path as found;
   relative, absolute and multi-hop links) to the real executable, and resolves `<prefix>/bin/{pionc,qbe}`, `<prefix>/lib/{libpionrt.a,libpionrt_simd.a}`,
-  and `<prefix>/share/pion/{pion_wasm_rt.mjs,runtime/{pion_rt.{c,h},pion_math.c,pion_simd.c,pion_simd_strip.c,pion_simd_f32.c,pion_simd_bytes.c,pion_simd_crc32.c}}` automatically without requiring `PION_*` environment variables (while still honouring explicit env overrides and in-tree `out/`). Optional Native RGBA8 SIMD runtime lookup order (disabled on `wasm32`,
+  and `<prefix>/share/pion/{pion_wasm_rt.mjs,runtime/{pion_rt.{c,h},pion_math.c,pion_simd.c,pion_simd_strip.c,pion_simd_f32.c,pion_simd_bytes.c,pion_simd_crc32.c,pion_simd_crc32c.c}}` automatically without requiring `PION_*` environment variables (while still honouring explicit env overrides and in-tree `out/`). Optional Native RGBA8 SIMD runtime lookup order (disabled on `wasm32`,
   Windows MSVC ABI, or non-linking `--emit-obj`/`--emit-staticlib`/`--emit-ssa`/`--emit-asm` builds, which emit self-contained scalar QBE SSA fallbacks): `$PION_RT_SIMD_LIB` (`0` or `none` disables) → `dirname(rt_lib)/libpionrt_simd.a` → `dirname($PION_RT_LIB)/libpionrt_simd.a` → (host target only) `<exe_dir>/../lib/libpionrt_simd.a` → `<exe_dir>/libpionrt_simd.a` → `out/libpionrt_simd.a` → `../out/libpionrt_simd.a`,
   verified against the target object format before linking ahead of `libpionrt.a`. When `check`, `build`, `run`, `test`, `fmt`,
   or `doc` is invoked without a path argument and the current directory contains `pion.toml` or `src/`,

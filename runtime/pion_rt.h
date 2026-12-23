@@ -533,6 +533,7 @@ void     pion_simd_add_scaled_sum_f32(void *dst, void *base, void *l, void *r, f
 void     pion_simd_floor_sum_update_f32(void *dst, void *base, void *l, void *r, float bias, float k,
                                         int32_t subtract, int32_t n);
 uint32_t pion_simd_crc32_ieee_bytes(uint32_t crc, void *b, int32_t start, int32_t end);
+uint32_t pion_simd_crc32c_bytes(uint32_t crc, void *b, int32_t start, int32_t end);
 int32_t  pion_simd_find_byte_bytes(void *b, int32_t start, int32_t end, int32_t byte);
 int32_t  pion_simd_find_byte_str(void *s, int32_t start, int32_t end, int32_t byte);
 int32_t  pion_simd_find_any2_bytes(void *b, int32_t start, int32_t end, int32_t b0, int32_t b1);

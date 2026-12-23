@@ -304,6 +304,11 @@ static void run_oob_case(int id) {
         case 60: g_exp_idx = 65; g_exp_len = 64; (void)pion_simd_crc32_ieee_bytes(0, &bd, 65, 65); break;
         case 61: g_exp_idx = 3; g_exp_len = 64; (void)pion_simd_crc32_ieee_bytes(0, &bd, 4, 3); break;
         case 62: g_exp_idx = 65; g_exp_len = 64; (void)pion_simd_crc32_ieee_bytes(0, &bd, 0, 65); break;
+        case 63: g_exp_idx = 3; g_exp_len = 0; (void)pion_simd_crc32c_bytes(0, NULL, 3, 4); break;
+        case 64: g_exp_idx = -1; g_exp_len = 64; (void)pion_simd_crc32c_bytes(0, &bd, -1, 5); break;
+        case 65: g_exp_idx = 65; g_exp_len = 64; (void)pion_simd_crc32c_bytes(0, &bd, 65, 65); break;
+        case 66: g_exp_idx = 3; g_exp_len = 64; (void)pion_simd_crc32c_bytes(0, &bd, 4, 3); break;
+        case 67: g_exp_idx = 65; g_exp_len = 64; (void)pion_simd_crc32c_bytes(0, &bd, 0, 65); break;
         default: fprintf(stderr, "FAIL: unknown oob case %d\n", id); _Exit(96);
     }
     fprintf(stderr, "FAIL: expected OOB panic for case %d\n", id);
@@ -1309,15 +1314,24 @@ static void test_simd_bytes_parity(void) {
 }
 
 extern int32_t pion_simd_crc32_level;
+extern int32_t pion_simd_crc32c_level;
 
-static uint32_t crc_reference(uint32_t crc, const uint8_t *p, int n) {
+static uint32_t crc_reference_poly(uint32_t crc, const uint8_t *p, int n, uint32_t poly) {
     uint32_t r = ~crc;
     while (n--) {
         r ^= *p++;
         for (int k = 0; k < 8; k++)
-            r = (r >> 1) ^ ((r & 1) ? 0xedb88320u : 0);
+            r = (r >> 1) ^ ((r & 1) ? poly : 0);
     }
     return ~r;
+}
+
+static uint32_t crc_reference(uint32_t crc, const uint8_t *p, int n) {
+    return crc_reference_poly(crc, p, n, 0xedb88320u);
+}
+
+static uint32_t crc32c_reference(uint32_t crc, const uint8_t *p, int n) {
+    return crc_reference_poly(crc, p, n, 0x82f63b78u);
 }
 
 static void test_crc32(void) {
@@ -1354,6 +1368,42 @@ static void test_crc32(void) {
     }
     pion_simd_crc32_level = -1;
     printf("CRC-32 IEEE parity: levels 0..%d\n", top);
+}
+
+static void test_crc32c(void) {
+    static uint8_t data[1048576 + 67];
+    static const int sizes[] = {1, 3, 15, 16, 63, 64, 65, 127, 128, 256, 4096, 1048576};
+    PionBytes b = { sizeof(data), sizeof(data), data };
+    PionBytes digits = { 9, 9, (uint8_t *)"123456789" };
+    uint32_t seed = 123;
+    for (size_t i = 0; i < sizeof(data); i++) data[i] = (uint8_t)rng_next(&seed);
+    assert(pion_simd_crc32c_bytes(0, &digits, 0, 9) == 0xe3069283u);
+    int top = pion_simd_crc32c_level;
+    assert(top == 0 || top == 1);
+    for (int level = 0; level <= top; level++) {
+        pion_simd_crc32c_level = level;
+        assert(pion_simd_crc32c_bytes(0, &digits, 0, 0) == 0);
+        assert(pion_simd_crc32c_bytes(0, &digits, 0, 9) == 0xe3069283u);
+        for (int off = 0; off <= 67; off++) {
+            uint32_t want = seed;
+            for (int n = 0; n <= 320; n++) {
+                assert(pion_simd_crc32c_bytes(seed, &b, off, off + n) == want);
+                want = crc32c_reference(want, data + off + n, 1);
+            }
+        }
+        for (size_t i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++) {
+            int n = sizes[i];
+            uint32_t want = crc32c_reference(seed, data + 67, n);
+            assert(pion_simd_crc32c_bytes(seed, &b, 67, 67 + n) == want);
+            for (size_t j = 0; j <= i; j++) {
+                int cut = 67 + sizes[j];
+                uint32_t r = pion_simd_crc32c_bytes(seed, &b, 67, cut);
+                assert(pion_simd_crc32c_bytes(r, &b, cut, 67 + n) == want);
+            }
+        }
+    }
+    pion_simd_crc32c_level = -1;
+    printf("CRC-32C Castagnoli parity: levels 0..%d\n", top);
 }
 
 int main(int argc, char **argv) {
@@ -1455,7 +1505,7 @@ int main(int argc, char **argv) {
     pion_simd_fill_rgba8(&empty, 0, 0, 0x11223344u);
     pion_simd_fill_rgba8_bytes(&empty_b, 0, 0, 0x11223344u);
 
-    for (int id = 1; id <= 62; id++) {
+    for (int id = 1; id <= 67; id++) {
         check_oob_case(argv[0], id);
     }
 
@@ -1464,6 +1514,7 @@ int main(int argc, char **argv) {
     test_simd_f32v_parity();
     test_simd_bytes_parity();
     test_crc32();
+    test_crc32c();
     printf("PASS test_simd (all 5 RGBA8 + P75-B i8/f32 + strip4 + f32v no-FMA kernels + byte/substring search + OOB/overlap parity)\n");
     return 0;
 }
