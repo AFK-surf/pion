@@ -295,7 +295,7 @@ bg_task test_rt "test_rt (runtime unit + MT + TCP loopback)" sh -euc '
   "$CC" -std=c11 -O2 -Wall -Wextra -Werror -I"$RT_DIR" \
     "$RT_DIR/test_rt.c" "$OUT_DIR/pion_cli.o" "$OUT_DIR/libpionrt_cli.a" -lm -lws2_32 -o "$TMP_DIR/test_rt_win.exe" > "$TMP_DIR/rt.log" 2>&1 &
   rt_pid=$!
-  "$CC" -std=c11 -O2 -DPION_TEST_SCOPE_REAP_HOOK -Wall -Wextra -Werror -I"$RT_DIR" \
+  "$CC" -std=c11 -O2 -DPION_TEST_SCOPE_REAP_HOOK -DPION_TEST_IMMORTAL_ASCII_HOOK -Wall -Wextra -Werror -I"$RT_DIR" \
     "$RT_DIR/pion_rt.c" "$RT_DIR/pion_math.c" "$RT_DIR/pion_budget_stub.c" "$OUT_DIR/pion_cli.o" "$RT_DIR/test_rt.c" "$OUT_DIR/libpionrt_cli.a" -lm -lws2_32 -o "$TMP_DIR/test_rt_reap_win.exe" > "$TMP_DIR/reap.log" 2>&1 &
   reap_pid=$!
   "$CC" -std=c11 -O2 -Wall -Wextra -Werror -I"$RT_DIR" \
@@ -343,8 +343,11 @@ bg_task test_rt "test_rt (runtime unit + MT + TCP loopback)" sh -euc '
   }
   python3 "$RT_DIR/../scripts/test-image-id.py" "$TMP_DIR/test_rt_win.exe"
   "$TMP_DIR/test_rt_win.exe" --slab-subpage
+  "$TMP_DIR/test_rt_win.exe" --immortal-ascii-mt
   "$TMP_DIR/test_rt_reap_win.exe" --scope-reap
   "$TMP_DIR/test_rt_reap_win.exe" --slab-subpage
+  "$TMP_DIR/test_rt_reap_win.exe" --immortal-ascii-mt
+  "$TMP_DIR/test_rt_reap_win.exe" --immortal-ascii-state1-fallback
   "$TMP_DIR/test_alloc_hooks_win.exe"
   "$TMP_DIR/test_alloc_hooks_archive_win.exe"
   "$TMP_DIR/test_simd_win.exe" || { echo "FAIL: test_simd_win.exe exited $?" >&2; exit 1; }

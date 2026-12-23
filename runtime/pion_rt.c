@@ -3856,11 +3856,74 @@ PION_RT_SHARED_FN PION_NOINLINE PION_MINSIZE PionString *pion_str_alloc_checked(
     return out;
 }
 
+/* Relies on the supported native target ABI layout matching PionHeader and
+ * PION_STATIC_STRING_DEF (runtime/pion_rt.h:120-132, SPEC.md §4.1); not a
+ * guarantee of strict UB-freeness on arbitrary C11 implementations. */
+typedef struct PionImmStr {
+    PionHeader hdr;
+    int64_t len;
+    char data[8];
+} PionImmStr;
+
+_Static_assert(offsetof(PionImmStr, len) == sizeof(PionHeader),
+               "PionImmStr.len must follow PionHeader");
+_Static_assert(offsetof(PionImmStr, data) == sizeof(PionHeader) + offsetof(PionString, data),
+               "PionImmStr.data must match PionString.data");
+
+static const PionImmStr g_pion_empty_str = {
+    { 0u, 1u, 1u, PION_TAG_STRING,
+      (uint16_t)(PION_FLAG_FROZEN | PION_FLAG_IMMORTAL | PION_FLAG_DEEP_FROZEN), NULL },
+    0,
+    { '\0' }
+};
+static PionImmStr g_pion_ascii_strs[128];
+static _Atomic uint32_t g_pion_ascii_init;
+
+#ifdef PION_TEST_IMMORTAL_ASCII_HOOK
+void (*pion_test_immortal_ascii_init_hook)(void);
+#endif
+
+static PION_NOINLINE PION_COLD PION_MINSIZE void *pion_ascii_str_init_slow(unsigned char c) {
+    uint32_t expected = 0u;
+    if (!atomic_compare_exchange_strong_explicit(
+            &g_pion_ascii_init, &expected, 1u,
+            memory_order_acq_rel, memory_order_acquire)) {
+        if (expected != 2u) return NULL;
+    } else {
+        for (uint32_t i = 0u; i < 128u; i++) {
+            PionImmStr *entry = &g_pion_ascii_strs[i];
+            memcpy(&entry->hdr, &g_pion_empty_str.hdr, sizeof(PionHeader));
+            atomic_init(&entry->hdr.shared_rc, 1u);
+            entry->len = 1;
+            entry->data[0] = (char)i;
+            entry->data[1] = '\0';
+        }
+#ifdef PION_TEST_IMMORTAL_ASCII_HOOK
+        if (pion_test_immortal_ascii_init_hook) pion_test_immortal_ascii_init_hook();
+#endif
+        atomic_store_explicit(&g_pion_ascii_init, 2u, memory_order_release);
+    }
+    return (void *)&g_pion_ascii_strs[c].len;
+}
+
 PION_NOINLINE PION_HOT void *pion_str_from_cstr(const char *s, int64_t len) {
     if (!s) {
         len = 0;
     } else if (len < 0) {
         len = (int64_t)strlen(s);
+    }
+    if (len == 0) {
+        return (void *)&g_pion_empty_str.len;
+    }
+    if (len == 1 && (unsigned char)s[0] < 128u) {
+        unsigned char c = (unsigned char)s[0];
+        void *imm = __builtin_expect(
+                        atomic_load_explicit(&g_pion_ascii_init, memory_order_acquire) == 2u, 1)
+                        ? (void *)&g_pion_ascii_strs[c].len
+                        : pion_ascii_str_init_slow(c);
+        if (__builtin_expect(imm != NULL, 1)) {
+            return imm;
+        }
     }
 #if defined(__OPTIMIZE_SIZE__) && !defined(__clang__)
     PionString *str = pion_str_alloc_checked(len);
@@ -3883,7 +3946,7 @@ PION_NOINLINE PION_HOT void *pion_str_from_cstr(const char *s, int64_t len) {
 }
 
 PION_RT_SHARED_FN PION_NOINLINE PION_MINSIZE void *pion_empty_str(void) {
-    return pion_str_from_cstr("", 0);
+    return (void *)&g_pion_empty_str.len;
 }
 
 PION_MINSIZE int64_t pion_str_len(void *s) {
@@ -3913,6 +3976,9 @@ PION_HOT void *pion_str_concat(void *a, void *b) {
         pion_die_len();
     }
     int64_t total = la + lb;
+    if (__builtin_expect(total == 0, 0)) {
+        return pion_empty_str();
+    }
 #if defined(__OPTIMIZE_SIZE__) && !defined(__clang__)
     PionString *out = pion_str_alloc_checked(total);
 #else
@@ -4681,7 +4747,7 @@ PION_HOT void *pion_str_split(void *s, void *sep) {
         int64_t tok_len = end - pos;
         void *part;
 #if PION_USE_SLAB && !defined(PION_PROF)
-        if (__builtin_expect(!mt && tok_len <= 7, 1)) {
+        if (__builtin_expect(!mt && tok_len >= 2 && tok_len <= 7, 1)) {
             PionHeader *hdr = (PionHeader *)g_main_slab.local_free[1];
             if (__builtin_expect(hdr != NULL, 0)) {
                 g_main_slab.local_free[1] = pion_slab_get_next(hdr);
@@ -4711,13 +4777,11 @@ PION_HOT void *pion_str_split(void *s, void *sep) {
                     memcpy(&w1, src + tok_len - 4, 4);
                     memcpy(dst, &w0, 4);
                     memcpy(dst + tok_len - 4, &w1, 4);
-                } else if (tok_len >= 2) {
+                } else {
                     uint16_t h0;
                     memcpy(&h0, src, 2);
                     memcpy(dst, &h0, 2);
                     dst[tok_len - 1] = src[tok_len - 1];
-                } else if (tok_len == 1) {
-                    dst[0] = src[0];
                 }
                 dst[tok_len] = '\0';
                 part = str;

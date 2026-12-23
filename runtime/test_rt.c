@@ -15284,6 +15284,295 @@ static void test_panic_hook(void) {
 }
 #endif
 
+static void test_immortal_str_hdr(void *obj, int64_t expected_len, unsigned char expected_byte) {
+    assert(obj != NULL);
+    const PionHeader *h = ((const PionHeader *)obj) - 1;
+    const uint16_t want_flags =
+        (uint16_t)(PION_FLAG_FROZEN | PION_FLAG_IMMORTAL | PION_FLAG_DEEP_FROZEN);
+    assert(h->owner_tid == 0u);
+    assert(h->local_rc == 1u);
+    assert(atomic_load_explicit(&h->shared_rc, memory_order_relaxed) == 1u);
+    assert(h->type_tag == PION_TAG_STRING);
+    assert(h->flags == want_flags);
+    assert(h->drop_fn == NULL);
+    const PionString *s = (const PionString *)obj;
+    assert(s->len == expected_len);
+    if (expected_len == 0) {
+        assert(s->data[0] == '\0');
+    } else {
+        assert(expected_len == 1);
+        assert((unsigned char)s->data[0] == expected_byte);
+        assert(s->data[1] == '\0');
+    }
+}
+
+static void test_immortal_empty_and_ascii_strs(void) {
+    const uint16_t want_flags =
+        (uint16_t)(PION_FLAG_FROZEN | PION_FLAG_IMMORTAL | PION_FLAG_DEEP_FROZEN);
+    /* 1. Empty string singletons (len == 0, s == NULL, concat/slice/trim/strbuf) */
+    void *e0 = pion_str_from_cstr("", 0);
+    test_immortal_str_hdr(e0, 0, 0);
+    assert(pion_str_from_cstr("", -1) == e0);
+    assert(pion_str_from_cstr("abc", 0) == e0);
+    assert(pion_str_from_cstr(NULL, 0) == e0);
+    assert(pion_str_from_cstr(NULL, 5) == e0);
+    assert(pion_str_from_cstr(NULL, -1) == e0);
+    assert(pion_str_concat(e0, e0) == e0);
+    assert(pion_str_concat(NULL, NULL) == e0);
+    void *sample = pion_str_from_cstr("hello", 5);
+    assert(pion_str_slice(sample, 2, 2) == e0);
+    void *ws = pion_str_from_cstr(" \t\r\n ", 5);
+    assert(pion_str_trim(ws) == e0);
+    void *sb_empty = pion_strbuf_new(8);
+    assert(pion_strbuf_to_str(sb_empty) == e0);
+
+    /* RC/freeze/immortalize/param_owner must not crash or write to .rodata. */
+    void *slots[2] = { e0, e0 };
+    for (int i = 0; i < 64; i++) {
+        pion_rc_inc(e0);
+        pion_rc_dec(e0);
+        pion_rc_inc_mask(slots, 3u);
+        pion_rc_dec_mask(slots, 3u);
+        pion_rc_freeze(e0);
+        pion_rc_immortalize(e0);
+        pion_rc_param_owner(e0);
+    }
+    test_immortal_str_hdr(e0, 0, 0);
+
+    /* 2. All 0..127 single-byte ASCII strings */
+    void *ascii[128];
+    for (int c = 0; c < 128; c++) {
+        char ch = (char)c;
+        ascii[c] = pion_str_from_cstr(&ch, 1);
+        test_immortal_str_hdr(ascii[c], 1, (unsigned char)c);
+        assert(pion_str_from_cstr(&ch, 1) == ascii[c]);
+        if (c > 0) {
+            char zbuf[2] = { ch, '\0' };
+            assert(pion_str_from_cstr(zbuf, -1) == ascii[c]);
+            assert(ascii[c] != ascii[c - 1]);
+        }
+        assert(ascii[c] != e0);
+        void *aslots[1] = { ascii[c] };
+        pion_rc_inc(ascii[c]);
+        pion_rc_dec(ascii[c]);
+        pion_rc_inc_mask(aslots, 1u);
+        pion_rc_dec_mask(aslots, 1u);
+        pion_rc_freeze(ascii[c]);
+        pion_rc_immortalize(ascii[c]);
+        pion_rc_param_owner(ascii[c]);
+        test_immortal_str_hdr(ascii[c], 1, (unsigned char)c);
+    }
+    /* Entry points routing through pion_str_from_cstr */
+    for (int d = 0; d < 10; d++) {
+        assert(pion_int_to_str(d) == ascii['0' + d]);
+    }
+    assert(pion_str_slice(sample, 1, 2) == ascii['e']);
+    pion_strbuf_push_byte(sb_empty, 'Z');
+    assert(pion_strbuf_to_str(sb_empty) == ascii['Z']);
+
+    /* pion_str_split returns singletons for len 0 and ASCII len 1, heap otherwise */
+    void *sp_in = pion_str_from_cstr(",a,,\x80,bc,", -1);
+    void *sp_parts = pion_str_split(sp_in, ascii[',']);
+    assert(pion_arr_len(sp_parts) == 6);
+    assert((void *)(uintptr_t)pion_arr_get(sp_parts, 0) == e0);
+    assert((void *)(uintptr_t)pion_arr_get(sp_parts, 1) == ascii['a']);
+    assert((void *)(uintptr_t)pion_arr_get(sp_parts, 2) == e0);
+    void *sp_hi = (void *)(uintptr_t)pion_arr_get(sp_parts, 3);
+    void *sp_bc = (void *)(uintptr_t)pion_arr_get(sp_parts, 4);
+    assert((((const PionHeader *)sp_hi) - 1)->flags != want_flags);
+    assert(((((const PionHeader *)sp_hi) - 1)->flags & PION_FLAG_IMMORTAL) == 0u);
+    assert(((const PionString *)sp_hi)->len == 1 && (unsigned char)((const PionString *)sp_hi)->data[0] == 0x80u);
+    assert(((((const PionHeader *)sp_bc) - 1)->flags & PION_FLAG_IMMORTAL) == 0u);
+    assert(((const PionString *)sp_bc)->len == 2 && memcmp(((const PionString *)sp_bc)->data, "bc", 2) == 0);
+    assert((void *)(uintptr_t)pion_arr_get(sp_parts, 5) == e0);
+
+    /* 3. Non-ASCII single bytes 0x80..0xFF and len >= 2 stay heap-allocated */
+    for (int c = 128; c < 256; c++) {
+        char ch = (char)c;
+        void *s1 = pion_str_from_cstr(&ch, 1);
+        void *s2 = pion_str_from_cstr(&ch, 1);
+        assert(s1 != s2);
+        const PionHeader *h1 = ((const PionHeader *)s1) - 1;
+        assert((h1->flags & PION_FLAG_IMMORTAL) == 0u);
+        assert(h1->owner_tid != 0u);
+        assert(((const PionString *)s1)->len == 1);
+        assert((unsigned char)((const PionString *)s1)->data[0] == (unsigned char)c);
+        assert(((const PionString *)s1)->data[1] == '\0');
+        pion_rc_dec(s1);
+        pion_rc_dec(s2);
+    }
+    void *two1 = pion_str_from_cstr("ab", 2);
+    void *two2 = pion_str_from_cstr("ab", 2);
+    assert(two1 != two2);
+    assert(((((const PionHeader *)two1) - 1)->flags & PION_FLAG_IMMORTAL) == 0u);
+    assert((((const PionHeader *)two1) - 1)->owner_tid != 0u);
+    pion_rc_dec(two1);
+    pion_rc_dec(two2);
+
+    pion_rc_dec(sp_parts);
+    pion_rc_dec(sp_in);
+    pion_rc_dec(sb_empty);
+    pion_rc_dec(ws);
+    pion_rc_dec(sample);
+    printf("[PASS] immortal_empty_and_ascii_strs\n");
+}
+
+static _Atomic uint32_t g_ascii_mt_id;
+static _Atomic uint32_t g_ascii_mt_ready;
+static _Atomic uint32_t g_ascii_mt_go;
+static _Atomic uint32_t g_ascii_mt_imm_seen;
+
+static void ascii_mt_worker(void *arg) {
+    (void)arg;
+    uint32_t id = atomic_fetch_add_explicit(&g_ascii_mt_id, 1u, memory_order_relaxed);
+    atomic_fetch_add_explicit(&g_ascii_mt_ready, 1u, memory_order_release);
+    while (!atomic_load_explicit(&g_ascii_mt_go, memory_order_acquire)) {
+#ifdef _WIN32
+        SwitchToThread();
+#else
+        sched_yield();
+#endif
+    }
+    uint32_t local_imm_seen = 0u;
+    for (int round = 0; round < 64; round++) {
+        void *e = pion_str_from_cstr("", 0);
+        void *en = pion_str_from_cstr(NULL, 7);
+        assert(e == en);
+        test_immortal_str_hdr(e, 0, 0);
+        for (int k = 0; k < 128; k++) {
+            int c = (int)((id * 17u + (uint32_t)k) & 127u);
+            char ch = (char)c;
+            void *s = pion_str_from_cstr(&ch, 1);
+            assert(s != NULL);
+            const PionString *ps = (const PionString *)s;
+            assert(ps->len == 1 && (unsigned char)ps->data[0] == (unsigned char)c && ps->data[1] == '\0');
+            const PionHeader *h = ((const PionHeader *)s) - 1;
+            if ((h->flags & PION_FLAG_IMMORTAL) != 0u) {
+                test_immortal_str_hdr(s, 1, (unsigned char)c);
+                pion_rc_immortalize(s);
+                local_imm_seen++;
+            }
+            pion_rc_inc(s);
+            pion_rc_dec(s);
+            pion_rc_freeze(s);
+            pion_rc_dec(s);
+        }
+        char hi = (char)(0x80u + (id & 0x7Fu));
+        void *hs = pion_str_from_cstr(&hi, 1);
+        const PionHeader *hh = ((const PionHeader *)hs) - 1;
+        assert((hh->flags & PION_FLAG_IMMORTAL) == 0u);
+        assert(((const PionString *)hs)->len == 1 && (unsigned char)((const PionString *)hs)->data[0] == (unsigned char)hi);
+        pion_rc_dec(hs);
+    }
+    if (local_imm_seen > 0u) {
+        atomic_fetch_add_explicit(&g_ascii_mt_imm_seen, local_imm_seen, memory_order_release);
+    }
+}
+
+static int test_immortal_ascii_mt(void) {
+    /* Must run in a fresh process before any 1-byte ASCII pion_str_from_cstr call. */
+    const uint32_t nthreads = 8u;
+    atomic_store_explicit(&g_ascii_mt_id, 0u, memory_order_relaxed);
+    atomic_store_explicit(&g_ascii_mt_ready, 0u, memory_order_relaxed);
+    atomic_store_explicit(&g_ascii_mt_go, 0u, memory_order_relaxed);
+    atomic_store_explicit(&g_ascii_mt_imm_seen, 0u, memory_order_relaxed);
+    void *sc = pion_scope_begin();
+    for (uint32_t i = 0; i < nthreads; i++) {
+        pion_scope_spawn(sc, ascii_mt_worker, NULL);
+    }
+    while (atomic_load_explicit(&g_ascii_mt_ready, memory_order_acquire) < nthreads) {
+#ifdef _WIN32
+        SwitchToThread();
+#else
+        sched_yield();
+#endif
+    }
+    atomic_store_explicit(&g_ascii_mt_go, 1u, memory_order_release);
+    pion_scope_end(sc);
+    /* The CAS winner always returns an immortal singleton, so workers must have seen > 0 before join. */
+    uint32_t imm_seen = atomic_load_explicit(&g_ascii_mt_imm_seen, memory_order_acquire);
+    assert(imm_seen > 0u);
+    for (int c = 0; c < 128; c++) {
+        char ch = (char)c;
+        void *s = pion_str_from_cstr(&ch, 1);
+        test_immortal_str_hdr(s, 1, (unsigned char)c);
+        assert(pion_str_from_cstr(&ch, 1) == s);
+    }
+    printf("[PASS] immortal_ascii_mt (8 threads concurrent first init, worker_imm_seen=%u)\n", imm_seen);
+    return 0;
+}
+
+#ifdef PION_TEST_IMMORTAL_ASCII_HOOK
+extern void (*pion_test_immortal_ascii_init_hook)(void);
+static _Atomic uint32_t g_ascii_s1_entered;
+static _Atomic uint32_t g_ascii_s1_release;
+static _Atomic uintptr_t g_ascii_s1_a_ret;
+static _Atomic uintptr_t g_ascii_s1_a_after;
+
+static void ascii_state1_pause_hook(void) {
+    atomic_store_explicit(&g_ascii_s1_entered, 1u, memory_order_release);
+    while (!atomic_load_explicit(&g_ascii_s1_release, memory_order_acquire)) {
+#ifdef _WIN32
+        SwitchToThread();
+#else
+        sched_yield();
+#endif
+    }
+}
+
+static void ascii_state1_worker_a(void *arg) {
+    (void)arg;
+    void *s = pion_str_from_cstr("a", 1);
+    atomic_store_explicit(&g_ascii_s1_a_ret, (uintptr_t)s, memory_order_release);
+    void *s2 = pion_str_from_cstr("a", 1);
+    atomic_store_explicit(&g_ascii_s1_a_after, (uintptr_t)s2, memory_order_release);
+}
+
+static int test_immortal_ascii_state1_fallback(void) {
+    /* Must run in a fresh process before any 1-byte ASCII pion_str_from_cstr call. */
+    atomic_store_explicit(&g_ascii_s1_entered, 0u, memory_order_relaxed);
+    atomic_store_explicit(&g_ascii_s1_release, 0u, memory_order_relaxed);
+    atomic_store_explicit(&g_ascii_s1_a_ret, 0u, memory_order_relaxed);
+    atomic_store_explicit(&g_ascii_s1_a_after, 0u, memory_order_relaxed);
+    pion_test_immortal_ascii_init_hook = ascii_state1_pause_hook;
+
+    void *sc = pion_scope_begin();
+    pion_scope_spawn(sc, ascii_state1_worker_a, NULL);
+    while (!atomic_load_explicit(&g_ascii_s1_entered, memory_order_acquire)) {
+#ifdef _WIN32
+        SwitchToThread();
+#else
+        sched_yield();
+#endif
+    }
+    /* State is deterministically 1 here: thread B must take the wait-free heap fallback. */
+    void *fb = pion_str_from_cstr("a", 1);
+    assert(fb != NULL);
+    const PionHeader *fh = ((const PionHeader *)fb) - 1;
+    assert((fh->flags & PION_FLAG_IMMORTAL) == 0u);
+    assert(fh->owner_tid != 0u);
+    assert(((const PionString *)fb)->len == 1);
+    assert(((const PionString *)fb)->data[0] == 'a');
+    assert(((const PionString *)fb)->data[1] == '\0');
+
+    atomic_store_explicit(&g_ascii_s1_release, 1u, memory_order_release);
+    pion_scope_end(sc);
+    pion_test_immortal_ascii_init_hook = NULL;
+
+    void *a_ret = (void *)atomic_load_explicit(&g_ascii_s1_a_ret, memory_order_acquire);
+    void *a_after = (void *)atomic_load_explicit(&g_ascii_s1_a_after, memory_order_acquire);
+    void *b_after = pion_str_from_cstr("a", 1);
+    test_immortal_str_hdr(a_ret, 1, (unsigned char)'a');
+    assert(a_after == a_ret);
+    assert(b_after == a_ret);
+    assert(fb != a_ret);
+    assert(((const PionString *)fb)->len == 1 && ((const PionString *)fb)->data[0] == 'a');
+    pion_rc_dec(fb);
+    printf("[PASS] immortal_ascii_state1_fallback\n");
+    return 0;
+}
+#endif
+
 int main(int argc, char **argv) {
     int run_bench = 0;
     for (int i = 1; i < argc; i++) {
@@ -15384,6 +15673,12 @@ int main(int argc, char **argv) {
             test_slab_remote_bounded_pop(1);
             test_slab_most_full_first_compaction(1);
             return 0;
+        } else if (strcmp(argv[i], "--immortal-ascii-mt") == 0) {
+            return test_immortal_ascii_mt();
+#ifdef PION_TEST_IMMORTAL_ASCII_HOOK
+        } else if (strcmp(argv[i], "--immortal-ascii-state1-fallback") == 0) {
+            return test_immortal_ascii_state1_fallback();
+#endif
         } else if (strcmp(argv[i], "--st-frozen-recycle") == 0) {
             test_st_fresh_frozen_and_local_recycle();
             return 0;
@@ -15408,6 +15703,7 @@ int main(int argc, char **argv) {
     test_box_spec_stubs("st");
     test_rc_slot_set();
     test_string_and_strbuf();
+    test_immortal_empty_and_ascii_strs();
     test_short_str_and_hash_edges();
     test_stdlib_string_bytes_math();
     test_array_and_map();

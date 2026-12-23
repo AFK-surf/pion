@@ -835,9 +835,12 @@ got = sorted((f["file"].replace("\\", "/").split("/")[-1], f["line"], f["alloc_c
 # `g` (`to_string()` as its last call) leaves through a tail jump (Linux and
 # macOS, where this runs), so it is not on the stack when the runtime
 # allocates: its allocations count to its caller, beside the caller's own 2.
+# Single-byte ASCII `"0".."9"` strings reuse the immortal table (0 allocs):
+# app_make skips 10 (`i = 0..9`: 302 -> 292) and dep_make skips 5
+# (`i = 0..4` -> `0,2,4,6,8`: 502 -> 497).
 want = sorted([("main.pion", 5, 300), ("lib.pion", 3, 500)])
 mk = {f["name"]: f["alloc_count"] for f in d["top_functions"] if f["name"] in ("app_make", "dep_make")}
-assert mk == {"app_make": 302, "dep_make": 502}, "tail-called closure attribution: %s" % mk
+assert mk == {"app_make": 292, "dep_make": 497}, "tail-called closure attribution: %s" % mk
 assert got == want, "cross-package closure attribution: got %s want %s" % (got, want)
 fns = {f["name"]: f["file"].replace("\\", "/").split("/")[-1] for f in d["top_functions"] if f["name"] in ("dep_make", "app_make")}
 assert fns == {"dep_make": "lib.pion", "app_make": "main.pion"}, "dependency functions lost file:line: %s" % (fns,)
