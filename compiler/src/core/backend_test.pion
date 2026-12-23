@@ -25362,3 +25362,272 @@ test "emit_qbe_package tracks used_ext_simd across scalar fallback, ext simd, sl
   }
   assert_eq(simd_slices, 1)
 }
+
+///|
+test "builtin assert: kept in release, lazy msg branch, stub loc, shadowing, wasm trap-panic" {
+  let src =
+    #|fn mk_msg(n : Int) -> String { "lazy-boom-" + n.to_string() }
+    #|pub fn a1(c : Bool) -> Int { assert(c); 0 }
+    #|pub fn a2(c : Bool) -> Int { assert(c, "lit-boom"); 0 }
+    #|pub fn a3(c : Bool, s : String) -> Int { assert(c, s); 0 }
+    #|pub fn a_lazy(c : Bool, n : Int) -> Int { assert(c, mk_msg(n)); 0 }
+    #|pub fn a_branch_msg(c : Bool, n : Int, hits : Array[Int]) -> Int {
+    #|  assert(c, {
+    #|    hits[0] = hits[0] + 1
+    #|    if n > 0 { "pos-" + n.to_string() } else { "neg" }
+    #|  })
+    #|  0
+    #|}
+    #|pub fn d1(c : Bool) -> Int { debug_assert(c, "dbg-only"); 0 }
+    #|pub fn gen_assert[T](_t : T, x : Int) -> Unit {
+    #|  assert(x > 0, "gen-pos")
+    #|}
+  let cr = qso_chk("assertpkg", src, [], [])
+  assert_true(sig_feff_is_safe_builtin_callee(cr.tc, "assert"), "assert must be safe in sig_feff")
+  let dev = emit_qbe_package_with_tc(cr.pkg, cr.tc, false).ssa
+  let rel = emit_qbe_package_with_tc(cr.pkg, cr.tc, true).ssa
+  assert_true(dev.contains("pion_debug_assert"), "dev SSA must keep debug_assert")
+  assert_true(!rel.contains("pion_debug_assert"), "release SSA must strip debug_assert")
+  for nm in ["a1", "a2", "a3", "a_lazy", "a_branch_msg"] {
+    let fn_ssa = j2_extract_fn(rel, "function w $pion_pkg_assertpkg_fn_" + nm + "(")
+    assert_true(fn_ssa.contains("call $pion_panic("), "release SSA must keep assert in " + nm + ":\n" + fn_ssa)
+    assert_true(fn_ssa.contains("jnz "), "assert must branch before panicking in " + nm + ":\n" + fn_ssa)
+  }
+  assert_true(rel.contains("assertion failed"), "1-arg assert default message missing")
+  assert_true(rel.contains("lit-boom"), "2-arg literal assert message missing")
+  let lazy_ssa = j2_extract_fn(rel, "function w $pion_pkg_assertpkg_fn_a_lazy(")
+  let jnz_pos = lazy_ssa.index_of("jnz ")
+  let panic_pos = lazy_ssa.index_of("call $pion_panic(")
+  let first_call_pos = lazy_ssa.index_of("call $")
+  let mut msg_pos = lazy_ssa.index_of("call $pion_pkg_assertpkg_fn_mk_msg(")
+  if msg_pos < 0 {
+    msg_pos = lazy_ssa.index_of("call $__pion_str_m2(")
+  }
+  assert_true(jnz_pos >= 0 && first_call_pos > jnz_pos && msg_pos > jnz_pos && panic_pos > msg_pos, "lazy msg call must occur strictly between jnz and $pion_panic with no earlier calls:\n" + lazy_ssa)
+
+  let br_ssa = j2_extract_fn(rel, "function w $pion_pkg_assertpkg_fn_a_branch_msg(")
+  let br_jnz = br_ssa.index_of("jnz ")
+  let br_panic = br_ssa.index_of("call $pion_panic(")
+  let br_first_call = br_ssa.index_of("call $")
+  let br_store = br_ssa.index_of("storew ")
+  let br_tail = if br_jnz >= 0 { slice_str(br_ssa, br_jnz + 4, br_ssa.length()) } else { "" }
+  assert_true(br_jnz >= 0 && br_panic > br_jnz && br_first_call > br_jnz, "branching msg must stay after jnz:\n" + br_ssa)
+  assert_true(br_store > br_jnz && br_store < br_panic, "branching msg side-effect store must sit between jnz and $pion_panic:\n" + br_ssa)
+  assert_true(br_tail.contains("jnz "), "branching msg control-flow jnz must sit inside cold branch:\n" + br_ssa)
+
+  match emit_pion_stub_checked_tc(cr.pkg, cr.tc, "", "") {
+    Ok(stub) =>
+      assert_true(stub.contains("/*@loc") && stub.contains("gen_assert"), "generic assert must keep stub /*@loc*/:\n" + stub)
+    Err(e) => assert_true(false, "emit_pion_stub_checked_tc failed: " + e)
+  }
+
+  let wasm_res = emit_qbe_package_multi_entry_target_opts_syms(
+    cr.pkg, cr.tc, true, false, [], true, "wasm32", "", true, 0, false,
+  )
+  assert_eq(wasm_res.error_json, "")
+  let wasm_trap = emit_wasm_from_ssa_prof_flags(wasm_res.ssa, false, 0, WASM_FLAG_TRAP_PANIC)
+  let imps = wp_parse_import_names(wasm_trap)
+  for imp in imps {
+    assert_true(!imp.contains("pion_panic"), "wasm --wasm-trap-panic must not import pion_panic: " + imp)
+  }
+
+  let shadow_src =
+    #|pub fn assert(x : Int) -> Int { x + 1 }
+    #|pub fn call_shadow(x : Int) -> Int { assert(x) }
+  let scr = qso_chk("assertshadow", shadow_src, [], [])
+  let sdev = emit_qbe_package_with_tc(scr.pkg, scr.tc, false).ssa
+  let csd = j2_extract_fn(sdev, "function w $pion_pkg_assertshadow_fn_call_shadow(")
+  assert_true(!csd.contains("pion_panic"), "dev shadowed fn assert must not lower to pion_panic:\n" + csd)
+  assert_true(csd.contains("_fn_assert(") || csd.contains("add %p0, 1"), "dev shadowed fn assert must call or inline user fn:\n" + csd)
+  let srel = emit_qbe_package_with_tc(scr.pkg, scr.tc, true).ssa
+  let cs = j2_extract_fn(srel, "function w $pion_pkg_assertshadow_fn_call_shadow(")
+  assert_true(!cs.contains("pion_panic"), "shadowed fn assert must not lower to pion_panic:\n" + cs)
+  assert_true(cs.contains("_fn_assert(") || cs.contains("add %p0, 1"), "shadowed fn assert must call or inline user fn:\n" + cs)
+
+  // P1-4: lowercase enum ctor `assert` stays a ctor in dev/release and never shadows imported default args.
+  let ctor_dep = qso_chk("assertdep", "pub fn g(x : Bool = { assert(false, \"dep-def-boom\"); true }) -> Bool { x }\n", [], [])
+  let ctor_caller_src =
+    #|import "assertdep"
+    #|pub enum Event { assert(Bool) }
+    #|pub fn make(b : Bool) -> Event { assert(b) }
+    #|pub fn call_dep() -> Bool { assertdep::g() }
+  let ccr = qso_chk("assertctor", ctor_caller_src, [ctor_dep], ["assertdep"])
+  for is_rel in [false, true] {
+    let cssa = emit_qbe_package_with_tc(ccr.pkg, ccr.tc, is_rel).ssa
+    let mk_fn = j2_extract_fn(cssa, "function l $pion_pkg_assertctor_fn_make(")
+    assert_true(mk_fn != "" && mk_fn.contains("Event") && !mk_fn.contains("pion_panic"), "enum ctor assert must emit Event ctor without pion_panic:\n" + mk_fn)
+    let dep_fn = j2_extract_fn(cssa, "function l $pion_pkg_assertctor_fn_call_dep(")
+    assert_true(dep_fn != "" && dep_fn.contains("call $pion_panic(") && cssa.contains("dep-def-boom"), "imported default arg assert must not be shadowed by caller enum ctor:\n" + dep_fn)
+  }
+
+  // R4 P1-1 & P1-2: same-filename ["lib.pion"] imported default arg must not suppress
+  // caller `assert(false)` panic or hijack caller local closure `let assert = fn(...)`.
+  let r4_dep_src =
+    #|pub fn g(z : Bool = true, w : Bool = {
+    #|  let _ = 0
+    #|  let _ = 0
+    #|        assert(z, panic())
+    #|  z
+    #|}) -> Bool {
+    #|  let mut r = w
+    #|  let mut i = 0
+    #|  while i < 1 {
+    #|    r = w
+    #|    i = i + 1
+    #|  }
+    #|  r
+    #|}
+  let r4_dep = check_source_files_with_imports("r4bdep", ["lib.pion"], [r4_dep_src], [], true)
+  assert_true(r4_dep.diagnostics.length() == 0, check_result_to_json(r4_dep.diagnostics))
+  let r4_c1_src =
+    #|import "r4bdep"
+    #|pub fn f() -> Unit {
+    #|  let _ = r4bdep::g()
+    #|  assert(              false)
+    #|}
+  let r4_c1 = check_source_files_with_imports(
+    "r4bc1", ["lib.pion"], [r4_c1_src], [ImportedPkg::{ name: "r4bdep", tc: r4_dep.tc }], true,
+  )
+  assert_true(r4_c1.diagnostics.length() == 0, check_result_to_json(r4_c1.diagnostics))
+  let mut r4b_dep_psp : Option[Span] = None
+  match r4_dep.pkg.files[0].decls[0] {
+    DFn(gd) =>
+      match gd.params[1].default_expr {
+        Some(EBlock(stmts, _)) =>
+          match stmts[2] {
+            SExpr(ECall(_, args, _), _) =>
+              match args[1] {
+                ECall(_, _, psp) => r4b_dep_psp = Some(psp)
+                _ => ()
+              }
+            _ => ()
+          }
+        _ => ()
+      }
+    _ => ()
+  }
+  let mut r4b_c1_fsp : Option[Span] = None
+  match r4_c1.pkg.files[0].decls[0] {
+    DFn(fd) =>
+      match fd.body[1] {
+        SExpr(ECall(_, args, _), _) => r4b_c1_fsp = Some(expr_span(args[0]))
+        _ => ()
+      }
+    _ => ()
+  }
+  match (r4b_dep_psp, r4b_c1_fsp) {
+    (Some(psp), Some(fsp)) =>
+      assert_true(
+        psp.line == fsp.line && psp.col == fsp.col,
+        "R4 P2 backend: expected dep panic( span == caller false span, got " +
+          psp.line.to_string() + ":" + psp.col.to_string() + " vs " +
+          fsp.line.to_string() + ":" + fsp.col.to_string(),
+      )
+    _ => assert_true(false, "expected R4 P2 backend dep panic( and caller false spans")
+  }
+  let r4_c2_src =
+    #|import "r4bdep"
+    #|pub fn f() -> Unit {
+    #|  let assert = fn(x : Bool) -> Unit { let _ = x }; let _ = r4bdep::g()
+    #|        assert(false)
+    #|}
+  let r4_c2 = check_source_files_with_imports(
+    "r4bc2", ["lib.pion"], [r4_c2_src], [ImportedPkg::{ name: "r4bdep", tc: r4_dep.tc }], true,
+  )
+  assert_true(r4_c2.diagnostics.length() == 0, check_result_to_json(r4_c2.diagnostics))
+  for is_rel in [false, true] {
+    let ssa1 = emit_qbe_package_with_tc(r4_c1.pkg, r4_c1.tc, is_rel).ssa
+    let f1 = j2_extract_fn(ssa1, "function l $pion_pkg_r4bc1_fn_f(")
+    let f1_parts = f1.split("call $pion_pkg_r4bdep_fn_g(")
+    assert_true(
+      f1 != "" && f1_parts.length() == 2 && f1_parts[1].contains("call $pion_panic("),
+      "R4 P1-1: caller assert(false) must still call $pion_panic after r4bdep::g():\n" + f1,
+    )
+    let ssa2 = emit_qbe_package_with_tc(r4_c2.pkg, r4_c2.tc, is_rel).ssa
+    let f2 = j2_extract_fn(ssa2, "function l $pion_pkg_r4bc2_fn_f(")
+    let f2_parts = f2.split("call $pion_pkg_r4bdep_fn_g(")
+    assert_true(
+      f2 != "" && f2_parts.length() == 2 && !f2_parts[1].contains("call $pion_panic("),
+      "R4 P1-2: caller local closure assert must not call $pion_panic after r4bdep::g():\n" + f2,
+    )
+    if !is_rel {
+      assert_true(
+        f2_parts[0].contains("call $pion_panic("),
+        "R4 P1-2: dep default arg assert(z, panic()) should stay intact before r4bdep::g():\n" + f2,
+      )
+    }
+  }
+
+  // R5 P1-1 backend: check_binary_chain inside imported default arg must not
+  // overwrite caller `false` expr_ty at lib.pion:3:11 and drop `assert( false)`.
+  let r5p1_bdep_src =
+    #|pub fn g(z : Bool = true, w : Bool = {
+    #|  assert(z,
+    #|  panic() + panic())
+    #|  z
+    #|}) -> Bool {
+    #|  let mut r = w
+    #|  let mut i = 0
+    #|  while i < 1 {
+    #|    r = w
+    #|    i = i + 1
+    #|  }
+    #|  r
+    #|}
+  let r5p1_bdep = check_source_files_with_imports("r5p1bdep", ["lib.pion"], [r5p1_bdep_src], [], true)
+  assert_true(r5p1_bdep.diagnostics.length() == 0, check_result_to_json(r5p1_bdep.diagnostics))
+  let r5p1_bc_src =
+    #|import "r5p1bdep"
+    #|pub fn f() -> Unit {
+    #|  assert( false); let _ = r5p1bdep::g()
+    #|}
+  let r5p1_bc = check_source_files_with_imports(
+    "r5p1bc", ["lib.pion"], [r5p1_bc_src], [ImportedPkg::{ name: "r5p1bdep", tc: r5p1_bdep.tc }], true,
+  )
+  assert_true(r5p1_bc.diagnostics.length() == 0, check_result_to_json(r5p1_bc.diagnostics))
+  let mut r5p1b_plus_sp : Option[Span] = None
+  match r5p1_bdep.pkg.files[0].decls[0] {
+    DFn(gd) =>
+      match gd.params[1].default_expr {
+        Some(EBlock(stmts, _)) =>
+          match stmts[0] {
+            SExpr(ECall(_, args, _), _) =>
+              match args[1] {
+                EBinary(_, _, _, psp) => r5p1b_plus_sp = Some(psp)
+                _ => ()
+              }
+            _ => ()
+          }
+        _ => ()
+      }
+    _ => ()
+  }
+  let mut r5p1b_false_sp : Option[Span] = None
+  match r5p1_bc.pkg.files[0].decls[0] {
+    DFn(fd) =>
+      match fd.body[0] {
+        SExpr(ECall(_, args, _), _) => r5p1b_false_sp = Some(expr_span(args[0]))
+        _ => ()
+      }
+    _ => ()
+  }
+  match (r5p1b_plus_sp, r5p1b_false_sp) {
+    (Some(psp), Some(fsp)) =>
+      assert_true(
+        psp.line == fsp.line && psp.col == fsp.col,
+        "R5 P1-1 backend: expected dep `+` span == caller `false` span, got " +
+          psp.line.to_string() + ":" + psp.col.to_string() + " vs " +
+          fsp.line.to_string() + ":" + fsp.col.to_string(),
+      )
+    _ => assert_true(false, "expected R5 P1-1 backend `+` and `false` spans")
+  }
+  for is_rel in [false, true] {
+    let ssa = emit_qbe_package_with_tc(r5p1_bc.pkg, r5p1_bc.tc, is_rel).ssa
+    let f = j2_extract_fn(ssa, "function l $pion_pkg_r5p1bc_fn_f(")
+    let f_parts = f.split("call $pion_pkg_r5p1bdep_fn_g(")
+    assert_true(
+      f != "" && f_parts.length() == 2 && f_parts[0].contains("call $pion_panic("),
+      "R5 P1-1 backend: caller assert( false) must still call $pion_panic before r5p1bdep::g():\n" + f,
+    )
+  }
+}

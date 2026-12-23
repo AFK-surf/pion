@@ -432,4 +432,273 @@ assert_no_tmp_ssa "$CAS_WS"
 assert_no_tmp_ssa "$CAS_J2_T_ALL"
 assert_no_tmp_ssa "$CAS_J2_T_DEDUP"
 
-echo "[PASS] E2E pionc test --release / --dev (help, mutex, debug_assert, wasm32, testmeta isolation, build --release CAS sharing, -O3 c_sources, PION_J2_DISABLE parity, --isolate, multi-manifest, parallel==serial)"
+# ----------------------------------------------------------------------------
+# 6. Builtin assert: kept in --release, lazy msg, dynamic msg, user shadowing,
+#    and wasm32 (including --wasm-trap-panic)
+# ----------------------------------------------------------------------------
+cat > "$TMP_DIR/assert_test.pion" <<'EOF'
+fn bump_msg(hits : Array[Int]) -> String {
+  hits[0] = hits[0] + 1
+  "should-not-run"
+}
+fn dyn_msg(n : Int) -> String {
+  "assert-dyn-\{n}"
+}
+test "assert_ok_lazy" {
+  let hits = [0]
+  assert(true)
+  assert(true, "unused")
+  assert(true, bump_msg(hits))
+  if hits[0] != 0 {
+    panic("assert evaluated msg on true condition")
+  }
+}
+test "assert_fail_default" {
+  assert(false)
+}
+test "assert_fail_lit" {
+  assert(false, "assert_lit_boom")
+}
+test "assert_fail_dyn" {
+  assert(false, dyn_msg(7))
+}
+EOF
+
+cat > "$TMP_DIR/assert_shadow_test.pion" <<'EOF'
+fn assert(x : Int) -> Int {
+  x + 10
+}
+test "assert_user_shadow" {
+  if assert(5) != 15 {
+    panic("user fn assert was hijacked")
+  }
+}
+EOF
+
+CAS_ASSERT="$TMP_DIR/cas_assert"
+mkdir -p "$CAS_ASSERT"
+
+for mode in --dev --release; do
+  PION_CACHE_DIR="$CAS_ASSERT" "$PIONC" test "$mode" --filter assert_ok_lazy --json "$TMP_DIR/assert_test.pion" > "$TMP_DIR/assert_ok.json"
+  python3 - "$TMP_DIR/assert_ok.json" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+assert d["ok"] is True and d["passed"] == 1 and d["failed"] == 0, d
+PY
+
+  set +e
+  PION_CACHE_DIR="$CAS_ASSERT" "$PIONC" test "$mode" --filter assert_fail_default --json "$TMP_DIR/assert_test.pion" > "$TMP_DIR/assert_def.json"
+  rc=$?
+  set -e
+  [ "$rc" -ne 0 ] || fail "assert(false) must fail in $mode"
+  grep -Fq "assertion failed" "$TMP_DIR/assert_def.json" || fail "missing default message in $mode: $(cat "$TMP_DIR/assert_def.json")"
+
+  set +e
+  PION_CACHE_DIR="$CAS_ASSERT" "$PIONC" test "$mode" --filter assert_fail_lit --json "$TMP_DIR/assert_test.pion" > "$TMP_DIR/assert_lit.json"
+  rc=$?
+  set -e
+  [ "$rc" -ne 0 ] || fail "assert(false, lit) must fail in $mode"
+  grep -Fq "assert_lit_boom" "$TMP_DIR/assert_lit.json" || fail "missing lit message in $mode: $(cat "$TMP_DIR/assert_lit.json")"
+
+  set +e
+  PION_CACHE_DIR="$CAS_ASSERT" "$PIONC" test "$mode" --filter assert_fail_dyn --json "$TMP_DIR/assert_test.pion" > "$TMP_DIR/assert_dyn.json"
+  rc=$?
+  set -e
+  [ "$rc" -ne 0 ] || fail "assert(false, dyn) must fail in $mode"
+  grep -Fq "assert-dyn-7" "$TMP_DIR/assert_dyn.json" || fail "missing dyn message in $mode: $(cat "$TMP_DIR/assert_dyn.json")"
+
+  PION_CACHE_DIR="$CAS_ASSERT" "$PIONC" test "$mode" --json "$TMP_DIR/assert_shadow_test.pion" > "$TMP_DIR/assert_shadow.json"
+  python3 - "$TMP_DIR/assert_shadow.json" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+assert d["ok"] is True and d["passed"] == 1 and d["failed"] == 0, d
+PY
+done
+
+if command -v node >/dev/null 2>&1; then
+  PION_CACHE_DIR="$CAS_ASSERT" "$PIONC" test --release --target wasm32 --filter assert_ok_lazy --json "$TMP_DIR/assert_test.pion" > "$TMP_DIR/assert_wasm_ok.json"
+  python3 - "$TMP_DIR/assert_wasm_ok.json" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+assert d["ok"] is True and d["passed"] == 1 and d["failed"] == 0, d
+PY
+  set +e
+  PION_CACHE_DIR="$CAS_ASSERT" "$PIONC" test --release --target wasm32 --filter assert_fail_lit --json "$TMP_DIR/assert_test.pion" > "$TMP_DIR/assert_wasm_fail.json"
+  rc=$?
+  set -e
+  [ "$rc" -ne 0 ] || fail "wasm32 release assert(false, lit) must fail"
+  python3 - "$TMP_DIR/assert_wasm_fail.json" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+assert d.get("ok") is False and d.get("failed") == 1, d
+failed_names = [t.get("name") for t in d.get("tests", []) if not t.get("ok")]
+assert failed_names == ["assert_fail_lit"], (failed_names, d)
+PY
+  PION_CACHE_DIR="$CAS_ASSERT" "$PIONC" test --release --target wasm32 --json "$TMP_DIR/assert_shadow_test.pion" > "$TMP_DIR/assert_wasm_shadow.json"
+  python3 - "$TMP_DIR/assert_wasm_shadow.json" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+assert d["ok"] is True and d["passed"] == 1 and d["failed"] == 0, d
+PY
+
+  cat > "$TMP_DIR/assert_trap.pion" <<'EOF'
+pub extern "C" fn check_trap(flag : Int) -> Int = "check_trap" {
+  assert(flag != 0, "trap-boom")
+  42
+}
+EOF
+  PION_CACHE_DIR="$CAS_ASSERT" "$PIONC" build --release --target wasm32 --wasm-plugin --no-main --wasm-trap-panic -o "$TMP_DIR/assert_trap.wasm" "$TMP_DIR/assert_trap.pion"
+  node -e '
+const fs = require("node:fs");
+const bytes = fs.readFileSync(process.argv[1]);
+const mod = new WebAssembly.Module(bytes);
+const imps = WebAssembly.Module.imports(mod).map((i) => i.module + "." + i.name);
+if (imps.some((n) => n.includes("pion_panic"))) {
+  console.error("unexpected pion_panic import:", imps);
+  process.exit(1);
+}
+if (bytes.includes(Buffer.from("trap-boom"))) {
+  console.error("dead trap-boom string survived --wasm-trap-panic");
+  process.exit(1);
+}
+const inst = new WebAssembly.Instance(mod, {});
+const okVal = inst.exports.check_trap(1);
+if ((okVal | 0) !== 42) {
+  console.error("expected check_trap(1) === 42, got:", okVal);
+  process.exit(1);
+}
+let trapped = false;
+try {
+  inst.exports.check_trap(0);
+} catch (e) {
+  if (e instanceof WebAssembly.RuntimeError && /unreachable/i.test(String(e))) {
+    trapped = true;
+  } else {
+    console.error("unexpected error on check_trap(0):", e);
+    process.exit(1);
+  }
+}
+if (!trapped) {
+  console.error("check_trap(0) did not trap with unreachable");
+  process.exit(1);
+}
+' "$TMP_DIR/assert_trap.wasm"
+fi
+assert_no_tmp_ssa "$CAS_ASSERT"
+
+# R4 P1-1 & P1-2 runtime checks: same-filename lib.pion imported default arg
+# must not drop caller assert(false) or hijack caller local closure `assert`.
+mkdir -p "$TMP_DIR/r4_sdep" "$TMP_DIR/r4_c1" "$TMP_DIR/r4_c2"
+cat > "$TMP_DIR/r4_sdep/pion.toml" <<'EOF'
+[package]
+name = "r4_sdep"
+version = "0.1.0"
+EOF
+cat > "$TMP_DIR/r4_sdep/lib.pion" <<'EOF'
+pub fn g(z : Bool = true, w : Bool = {
+  let _ = 0
+  let _ = 0
+        assert(z, panic())
+  z
+}) -> Bool { w }
+EOF
+cat > "$TMP_DIR/r4_c1/pion.toml" <<'EOF'
+[package]
+name = "r4_c1"
+version = "0.1.0"
+[dependencies]
+r4_sdep = { path = "../r4_sdep" }
+EOF
+cat > "$TMP_DIR/r4_c1/lib.pion" <<'EOF'
+import "r4_sdep"
+pub fn f() -> Unit {
+  let _ = r4_sdep::g()
+  assert(              false)
+}
+test "r4_c1_panics" {
+  f()
+}
+EOF
+cat > "$TMP_DIR/r4_c2/pion.toml" <<'EOF'
+[package]
+name = "r4_c2"
+version = "0.1.0"
+[dependencies]
+r4_sdep = { path = "../r4_sdep" }
+EOF
+cat > "$TMP_DIR/r4_c2/lib.pion" <<'EOF'
+import "r4_sdep"
+pub fn f() -> Unit {
+  let assert = fn(x : Bool) -> Unit { let _ = x }; let _ = r4_sdep::g()
+        assert(false)
+}
+test "r4_c2_shadow_ok" {
+  f()
+}
+EOF
+for flag in "" "--release"; do
+  set +e
+  PION_CACHE_DIR="$CAS_ASSERT" "$PIONC" test $flag --json "$TMP_DIR/r4_c1" > "$TMP_DIR/r4_c1.json"
+  rc1=$?
+  set -e
+  [ "$rc1" -ne 0 ] || fail "R4 P1-1 ($flag): caller assert(false) must panic"
+  python3 - "$TMP_DIR/r4_c1.json" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+assert d.get("ok") is False and d.get("failed") == 1, d
+PY
+  PION_CACHE_DIR="$CAS_ASSERT" "$PIONC" test $flag --json "$TMP_DIR/r4_c2" > "$TMP_DIR/r4_c2.json"
+  python3 - "$TMP_DIR/r4_c2.json" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+assert d.get("ok") is True and d.get("passed") == 1 and d.get("failed") == 0, d
+PY
+done
+assert_no_tmp_ssa "$CAS_ASSERT"
+
+# R5 P1-1 runtime check: check_binary_chain `panic() + panic()` at lib.pion:3:11
+# in imported default arg must not overwrite caller `assert( false)` at lib.pion:3:11.
+mkdir -p "$TMP_DIR/r5p1_sdep" "$TMP_DIR/r5p1_c"
+cat > "$TMP_DIR/r5p1_sdep/pion.toml" <<'EOF'
+[package]
+name = "r5p1_sdep"
+version = "0.1.0"
+EOF
+cat > "$TMP_DIR/r5p1_sdep/lib.pion" <<'EOF'
+pub fn g(z : Bool = true, w : Bool = {
+  assert(z,
+  panic() + panic())
+  z
+}) -> Bool { w }
+EOF
+cat > "$TMP_DIR/r5p1_c/pion.toml" <<'EOF'
+[package]
+name = "r5p1_c"
+version = "0.1.0"
+[dependencies]
+r5p1_sdep = { path = "../r5p1_sdep" }
+EOF
+cat > "$TMP_DIR/r5p1_c/lib.pion" <<'EOF'
+import "r5p1_sdep"
+pub fn f() -> Unit {
+  assert( false); let _ = r5p1_sdep::g()
+}
+test "r5p1_c_panics" {
+  f()
+}
+EOF
+for flag in "" "--release"; do
+  set +e
+  PION_CACHE_DIR="$CAS_ASSERT" "$PIONC" test $flag --json "$TMP_DIR/r5p1_c" > "$TMP_DIR/r5p1_c.json"
+  rc=$?
+  set -e
+  [ "$rc" -ne 0 ] || fail "R5 P1-1 ($flag): caller assert( false) must panic"
+  python3 - "$TMP_DIR/r5p1_c.json" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+assert d.get("ok") is False and d.get("failed") == 1, d
+PY
+done
+assert_no_tmp_ssa "$CAS_ASSERT"
+
+echo "[PASS] E2E pionc test --release / --dev (help, mutex, debug_assert, assert, wasm32, testmeta isolation, build --release CAS sharing, -O3 c_sources, PION_J2_DISABLE parity, --isolate, multi-manifest, parallel==serial)"

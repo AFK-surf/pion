@@ -35,7 +35,7 @@ fn check_variant_ctor(
     }
     if vname == "None" {
       if tc.record_analyze {
-        tc.call_targets.set(span_idx_intern_base(tc.span_idx, sp), "Option::None")
+        tc_set_call_target(tc, sp, "Option::None")
       }
       let rty = match exp_inner {
         Some(t) => TOption(t)
@@ -56,7 +56,7 @@ fn check_variant_ctor(
       TError
     }
     if tc.record_analyze {
-      tc.call_targets.set(span_idx_intern_base(tc.span_idx, sp), "Option::" + vname)
+      tc_set_call_target(tc, sp, "Option::" + vname)
     }
     let rty = TOption(aty)
     if tc.record_types {
@@ -102,7 +102,7 @@ fn check_variant_ctor(
         None => TError
       }
       if tc.record_analyze {
-        tc.call_targets.set(span_idx_intern_base(tc.span_idx, sp), "Result::Ok")
+        tc_set_call_target(tc, sp, "Result::Ok")
       }
       let rty = TResult(oty, ety)
       if tc.record_types {
@@ -120,7 +120,7 @@ fn check_variant_ctor(
         None => TError
       }
       if tc.record_analyze {
-        tc.call_targets.set(span_idx_intern_base(tc.span_idx, sp), "Result::Err")
+        tc_set_call_target(tc, sp, "Result::Err")
       }
       let rty = TResult(oty, ety)
       if tc.record_types {
@@ -305,7 +305,7 @@ fn check_variant_ctor(
       }
       let ctor_target = tc_qualify_local_name(tc, resolved_enum) + "::" + vname
       if tc.record_analyze {
-        tc.call_targets.set(span_idx_intern_base(tc.span_idx, sp), ctor_target)
+        tc_set_call_target(tc, sp, ctor_target)
       }
       let targs : Array[Ty] = []
       let mut ti = 0
@@ -1654,6 +1654,14 @@ fn qt_record_builtin_call_sig(
         Some([TPtr])
       } else if name == "assert_true" {
         Some([TBool])
+      } else if name == "assert" {
+        if args.length() == 1 {
+          Some([TBool])
+        } else if args.length() == 2 {
+          Some([TBool, TString])
+        } else {
+          None
+        }
       } else if name == "debug_assert" {
         Some([TBool, TString])
       } else if name == "slice_str" {
@@ -6347,6 +6355,19 @@ fn tc_check_moves_in_expr(
         }
       }
     ECall(callee, args, csp) => {
+      if tc_is_builtin_assert_call(tc, csp) {
+        if args.length() > 0 {
+          tc_check_moves_in_expr(tc, ms, args[0])
+        }
+        if !ms.diverged && args.length() >= 2 {
+          let saved_m = moved_clone(ms.env.moved)
+          let saved_div = ms.diverged
+          tc_check_moves_in_expr(tc, ms, args[1])
+          moved_set_from(ms.env.moved, saved_m)
+          ms.diverged = saved_div
+        }
+        return
+      }
       let skip_callee = match callee {
         EIdent(_, _) =>
           rm_contains(tc.resolved_method_calls, csp, RM_TAG_CALL_NONLOCAL) ||
@@ -6799,13 +6820,13 @@ fn check_fn_call(
     }
     tc_check_verify_callee(tc, env, finfo.decl, target, sp)
     if env.in_verify || tc.record_analyze || env.record_pir_tys {
-      tc.call_targets.set(span_idx_intern_base(tc.span_idx, sp), target)
+      tc_set_call_target(tc, sp, target)
     }
     if env.in_verify {
       tc_record_arg_order(tc, env, sp, false, [], args.length())
     }
     if fn_statically_diverges(finfo) {
-      tc.never_calls.set(span_idx_intern_base(tc.span_idx, sp), true)
+      tc_mark_never_call(tc, sp)
     }
     if tc.record_types {
       qt_record_call(tc, env, sp, "ECall", target, "pkg_fn", [], finfo.param_tys, finfo.ret_ty)
@@ -7061,14 +7082,7 @@ fn check_fn_call(
       } else {
         into_adjust_arg_expected(tc, env, resolved_args[i], exp_p, p_is_into)
       }
-      let saved_tc_def = tc.in_default_arg_expansion
-      let saved_tc_imp_def = tc.in_imported_default_arg
-      if is_def {
-        tc.in_default_arg_expansion = true
-        if finfo.is_imported {
-          tc.in_imported_default_arg = true
-        }
-      }
+      let saved_def_scope = tc_enter_default_arg_scope(tc, is_def, finfo.is_imported)
       let track_cl_retry = unbound_param_tps.length() > 0
       if track_cl_retry {
         tc.closure_retry_depth = tc.closure_retry_depth + 1
@@ -7081,8 +7095,7 @@ fn check_fn_call(
         arg_exp,
         finfo.decl.name,
       )
-      tc.in_default_arg_expansion = saved_tc_def
-      tc.in_imported_default_arg = saved_tc_imp_def
+      tc_exit_default_arg_scope(tc, saved_def_scope)
       if !is_def {
         if i < fnval_exp.length() { fnval_exp[i] = tc_fnval_exp_key(arg_exp) }
       }
@@ -7319,7 +7332,7 @@ fn check_fn_call(
   tc_record_gcall(tc, finfo.decl, subst, sp)
   let diverges = fn_statically_diverges(finfo)
   if diverges {
-    tc.never_calls.set(span_idx_intern_base(tc.span_idx, sp), true)
+    tc_mark_never_call(tc, sp)
   }
   if !diverges && !tc_has_err_since(tc, call_diag_mark) {
     tc_record_pending_gcall(

@@ -897,7 +897,7 @@ pub struct TypeChecker {
   /// Shared compact Int64 encoder for `(Span, tag)` side-table keys.
   span_idx : SpanIndex
   /// `span_idx` of a method call on a `TParam` with trait bounds -> canonical bound trait name.
-  resolved_trait_methods : Map[Int64, String]
+  mut resolved_trait_methods : Map[Int64, String]
   /// Dedup keys of machine-applicable edits already attached.
   edit_keys : Map[String, Bool]
   /// Allocated only on a bare non-Send lock error, indexed by its dot.
@@ -917,7 +917,7 @@ pub struct TypeChecker {
   /// `span_idx` of a closure expression -> its inferred `TFn(params, ret)` type.
   closure_infer : Map[Int64, Ty]
   /// `span_idx` of a leading-dot `.Variant` expression -> canonical enum name.
-  dot_variant_resolve : Map[Int64, String]
+  mut dot_variant_resolve : Map[Int64, String]
   /// `span_idx`s of such `let`s whose element type is still unknown.
   infer_pending : Map[Int64, Bool]
   /// Initializer expressions of pending generic `let` bindings for deferred
@@ -942,15 +942,15 @@ pub struct TypeChecker {
   /// ResolvedInfo side tables, recorded for every expression / call inside a
   /// `#verify` or PIR-eligible function (consumed by the Lean extractor & PIR):
   /// `span_idx(expr_span(e))` -> the expression's final type.
-  expr_tys : ExprTyMap
+  mut expr_tys : ExprTyMap
   /// `span_idx(fn.span)` -> true for functions whose bodies had PIR side tables
   /// recorded during type-checking.
   pir_checked_fns : Map[Int64, Bool]
   /// `span_idx(call span)` -> canonical callee (`pkg::fn`, `pkg::Type::method`,
   /// `Trait::Type::method`, `builtin::...`, `closure::name`).
-  call_targets : Map[Int64, String]
+  mut call_targets : Map[Int64, String]
   /// `span_idx(call span)` -> instantiated type arguments of a generic callee.
-  call_type_args : Map[Int64, Array[Ty]]
+  mut call_type_args : Map[Int64, Array[Ty]]
   /// Memo of `lg_decl_holds_strong` for this package's structs and enums, and of
   /// `lg_uses_handles` under `""`.
   holds_strong : Map[String, Bool]
@@ -960,10 +960,10 @@ pub struct TypeChecker {
   uses_handles : Bool
   /// `span_idx(call span)` -> for each resolved parameter slot, the index of
   /// the written argument that fills it (-1: default value / implicit `None`).
-  call_arg_order : Map[Int64, Array[Int]]
+  mut call_arg_order : Map[Int64, Array[Int]]
   /// `span_idx(method-call span)` of every `recv.m(...)` whose method takes
   /// `mut self` (codegen passes `recv` as an in-out place).
-  mut_recv_calls : Map[Int64, Bool]
+  mut mut_recv_calls : Map[Int64, Bool]
   /// True only during `pionc query analyze`: records `call_targets` for every
   /// function/method/closure and captures for every `EClosure`.
   record_analyze : Bool
@@ -974,13 +974,15 @@ pub struct TypeChecker {
   mut stub_def_clo_sites : Map[String, Array[(Span, String)]]
   mut stub_enum_by_global : Map[String, EnumInfo]
   /// `span_key(call span) + "#" + raw_arg_index` -> `#into` conversion for that argument.
-  call_into_convs : Map[String, IntoConv]
+  mut call_into_convs : Map[String, IntoConv]
   /// `span_idx(ETry span)` -> `#into` error conversion for `?`.
-  try_into_convs : Map[Int64, IntoConv]
+  mut try_into_convs : Map[Int64, IntoConv]
   /// `span_idx(EMethodCall span) | RM_TAG_*` -> exact resolved symbol (`RecvType::method`, ctor, st, fw, pat_const, etc.).
-  resolved_method_calls : ResolvedMethodMap
+  mut resolved_method_calls : ResolvedMethodMap
   /// `span_idx(ECall/EMethodCall span)` -> true when the call statically diverges (`-> Never` or uninhabited unconstrained `TParam`).
-  never_calls : Map[Int64, Bool]
+  mut never_calls : Map[Int64, Bool]
+  /// `span_idx(ECall span)` -> true when resolved to the non-keyword builtin `assert`.
+  mut builtin_assert_calls : Map[Int64, Bool]
   /// True while checking a callee's expanded default argument at a call site.
   mut in_default_arg_expansion : Bool
   /// True while checking an imported callee's expanded default argument (canonical pkg names must not be hijacked by caller aliases).
@@ -1057,7 +1059,7 @@ pub struct TypeChecker {
   mg_non_send_spans : Map[Int64, Bool]
   mg_boundaries : Map[Int64, Int]
   dyn_method_calls : Map[Int64, String]
-  tparam_trait_calls : Map[Int64, String]
+  mut tparam_trait_calls : Map[Int64, String]
   mg_tp_obligs : Map[String, Array[String]]
   mg_tp_inst_tys : Array[Ty]
   /// Package-wide memo for non-generic `TStruct`/`TEnum` `is_send_ty` during Pass 3.
@@ -3969,12 +3971,118 @@ pub fn tc_dot_variant_get(tc : TypeChecker, sp : Span) -> Option[String] {
 }
 
 ///|
+struct ImportedDefaultArgScope {
+  in_default_arg_expansion : Bool
+  in_imported_default_arg : Bool
+  swapped : Bool
+  expr_tys : ExprTyMap
+  call_targets : Map[Int64, String]
+  resolved_method_calls : ResolvedMethodMap
+  never_calls : Map[Int64, Bool]
+  builtin_assert_calls : Map[Int64, Bool]
+  call_arg_order : Map[Int64, Array[Int]]
+  call_type_args : Map[Int64, Array[Ty]]
+  mut_recv_calls : Map[Int64, Bool]
+  call_into_convs : Map[String, IntoConv]
+  try_into_convs : Map[Int64, IntoConv]
+  dot_variant_resolve : Map[Int64, String]
+  resolved_trait_methods : Map[Int64, String]
+  tparam_trait_calls : Map[Int64, String]
+}
+
+///|
+fn tc_enter_default_arg_scope(
+  tc : TypeChecker,
+  is_def : Bool,
+  is_imported : Bool,
+) -> ImportedDefaultArgScope {
+  let saved = ImportedDefaultArgScope::{
+    in_default_arg_expansion: tc.in_default_arg_expansion,
+    in_imported_default_arg: tc.in_imported_default_arg,
+    swapped: is_def && is_imported,
+    expr_tys: tc.expr_tys,
+    call_targets: tc.call_targets,
+    resolved_method_calls: tc.resolved_method_calls,
+    never_calls: tc.never_calls,
+    builtin_assert_calls: tc.builtin_assert_calls,
+    call_arg_order: tc.call_arg_order,
+    call_type_args: tc.call_type_args,
+    mut_recv_calls: tc.mut_recv_calls,
+    call_into_convs: tc.call_into_convs,
+    try_into_convs: tc.try_into_convs,
+    dot_variant_resolve: tc.dot_variant_resolve,
+    resolved_trait_methods: tc.resolved_trait_methods,
+    tparam_trait_calls: tc.tparam_trait_calls,
+  }
+  if is_def {
+    tc.in_default_arg_expansion = true
+    if is_imported {
+      tc.in_imported_default_arg = true
+      tc.expr_tys = expr_ty_map_new()
+      tc.call_targets = Map([])
+      tc.resolved_method_calls = resolved_method_map_new(tc.span_idx)
+      tc.never_calls = Map([])
+      tc.builtin_assert_calls = Map([])
+      tc.call_arg_order = Map([])
+      tc.call_type_args = Map([])
+      tc.mut_recv_calls = Map([])
+      tc.call_into_convs = Map([])
+      tc.try_into_convs = Map([])
+      tc.dot_variant_resolve = Map([])
+      tc.resolved_trait_methods = Map([])
+      tc.tparam_trait_calls = Map([])
+    }
+  }
+  saved
+}
+
+///|
+fn tc_exit_default_arg_scope(tc : TypeChecker, saved : ImportedDefaultArgScope) -> Unit {
+  tc.in_default_arg_expansion = saved.in_default_arg_expansion
+  tc.in_imported_default_arg = saved.in_imported_default_arg
+  if saved.swapped {
+    tc.expr_tys = saved.expr_tys
+    tc.call_targets = saved.call_targets
+    tc.resolved_method_calls = saved.resolved_method_calls
+    tc.never_calls = saved.never_calls
+    tc.builtin_assert_calls = saved.builtin_assert_calls
+    tc.call_arg_order = saved.call_arg_order
+    tc.call_type_args = saved.call_type_args
+    tc.mut_recv_calls = saved.mut_recv_calls
+    tc.call_into_convs = saved.call_into_convs
+    tc.try_into_convs = saved.try_into_convs
+    tc.dot_variant_resolve = saved.dot_variant_resolve
+    tc.resolved_trait_methods = saved.resolved_trait_methods
+    tc.tparam_trait_calls = saved.tparam_trait_calls
+  }
+}
+
+///|
+fn tc_mark_never_call(tc : TypeChecker, sp : Span) -> Unit {
+  tc.never_calls.set(span_idx_intern_base(tc.span_idx, sp), true)
+}
+
+///|
+fn tc_set_call_target(tc : TypeChecker, sp : Span, target : String) -> Unit {
+  tc.call_targets.set(span_idx_intern_base(tc.span_idx, sp), target)
+}
+
+///|
 pub fn tc_is_never_call(tc : TypeChecker, sp : Span) -> Bool {
   if tc.never_calls.length() == 0 {
     return false
   }
   let base = span_idx_lookup_base(tc.span_idx, sp)
   base >= 0L && tc.never_calls.contains(base)
+}
+
+///|
+pub fn tc_is_builtin_assert_call(tc : TypeChecker, sp : Span) -> Bool {
+  if tc.builtin_assert_calls.length() == 0 {
+    return false
+  }
+  let base = span_idx_lookup_base(tc.span_idx, sp)
+  base >= 0L && tc.builtin_assert_calls.contains(base)
 }
 
 ///|
@@ -9801,12 +9909,12 @@ fn check_method_call(
             rm_set(tc.resolved_method_calls, sp, RM_TAG_BARE, key)
             let mdiverges = fn_statically_diverges(minfo)
             if mdiverges {
-              tc.never_calls.set(span_idx_intern_base(tc.span_idx, sp), true)
+              tc_mark_never_call(tc, sp)
             }
             let mtarget = tc_qualify_local_name(tc, sname) + "::" + method_name
             tc_check_verify_callee(tc, env, minfo.decl, mtarget, sp)
             if env.in_verify || tc.record_analyze || env.record_pir_tys {
-              tc.call_targets.set(span_idx_intern_base(tc.span_idx, sp), mtarget)
+              tc_set_call_target(tc, sp, mtarget)
             }
             if env.in_verify {
               tc_record_arg_order(tc, env, sp, false, [], args.length())
@@ -10116,14 +10224,7 @@ fn check_method_call(
               } else {
                 into_adjust_arg_expected(tc, env, resolved_args[i], exp_p, p_is_into)
               }
-              let saved_tc_def = tc.in_default_arg_expansion
-              let saved_tc_imp_def = tc.in_imported_default_arg
-              if is_def {
-                tc.in_default_arg_expansion = true
-                if minfo.is_imported {
-                  tc.in_imported_default_arg = true
-                }
-              }
+              let saved_def_scope = tc_enter_default_arg_scope(tc, is_def, minfo.is_imported)
               let track_cl_retry = unbound_param_tps.length() > 0
               if track_cl_retry {
                 tc.closure_retry_depth = tc.closure_retry_depth + 1
@@ -10136,8 +10237,7 @@ fn check_method_call(
                 arg_exp,
                 key,
               )
-              tc.in_default_arg_expansion = saved_tc_def
-              tc.in_imported_default_arg = saved_tc_imp_def
+              tc_exit_default_arg_scope(tc, saved_def_scope)
               if !is_def {
                 if i < fnval_exp.length() { fnval_exp[i] = tc_fnval_exp_key(arg_exp) }
               }
@@ -10368,7 +10468,7 @@ fn check_method_call(
           rm_set(tc.resolved_method_calls, sp, RM_TAG_BARE, sname + "::" + method_name)
           let mdiverges = fn_statically_diverges(minfo)
           if mdiverges {
-            tc.never_calls.set(span_idx_intern_base(tc.span_idx, sp), true)
+            tc_mark_never_call(tc, sp)
           }
           let mtarget = tc_qualify_local_name(tc, sname) + "::" + method_name
           tc_check_verify_callee(tc, env, minfo.decl, mtarget, sp)
@@ -10511,7 +10611,7 @@ fn check_method_call(
                         ai = ai + 1
                       }
                       match rty {
-                        TNever => tc.never_calls.set(span_idx_intern_base(tc.span_idx, sp), true)
+                        TNever => tc_mark_never_call(tc, sp)
                         _ => ()
                       }
                       rm_set(tc.resolved_method_calls, sp, RM_TAG_BARE, "@field::" + sname + "::" + method_name)
@@ -10547,7 +10647,7 @@ fn check_method_call(
               }
               check_trait_call_args(tc, env, tinfo.decl.methods[mi].params, tm.param_tys, 1, args, "dyn " + tname + "::" + method_name, sp)
               match tm.ret_ty {
-                TNever => tc.never_calls.set(span_idx_intern_base(tc.span_idx, sp), true)
+                TNever => tc_mark_never_call(tc, sp)
                 _ => ()
               }
               if tc.record_types {
@@ -10592,14 +10692,15 @@ fn check_method_call(
                     tc.resolved_trait_methods.set(sp_base, c_bound_tr)
                     tc.tparam_trait_calls.set(sp_base, tp_name + "|" + c_bound_tr + "::" + method_name)
                     if env.in_verify || tc.record_analyze || env.record_pir_tys {
-                      tc.call_targets.set(
-                        span_idx_intern_base(tc.span_idx, sp),
+                      tc_set_call_target(
+                        tc,
+                        sp,
                         bound_traits[bi] + "::" + tp_name + "::" + method_name,
                       )
                     }
                     let subst_rt = subst_ty(tm.ret_ty, self_subst)
                     match subst_rt {
-                      TNever => tc.never_calls.set(span_idx_intern_base(tc.span_idx, sp), true)
+                      TNever => tc_mark_never_call(tc, sp)
                       _ => ()
                     }
                     if tc.record_types {
@@ -10644,11 +10745,11 @@ fn check_method_call(
       check_trait_call_args(tc, env, tparams, minfo.param_tys, 1, args, itarget, sp)
       rm_set(tc.resolved_method_calls, sp, RM_TAG_BARE, ty_base_name(recv_ty) + "::" + method_name)
       if fn_statically_diverges(minfo) {
-        tc.never_calls.set(span_idx_intern_base(tc.span_idx, sp), true)
+        tc_mark_never_call(tc, sp)
       }
       tc_check_verify_callee(tc, env, minfo.decl, itarget, sp)
       if env.in_verify || tc.record_analyze || env.record_pir_tys {
-        tc.call_targets.set(span_idx_intern_base(tc.span_idx, sp), itarget)
+        tc_set_call_target(tc, sp, itarget)
       }
       if tc.record_types {
         let ptys : Array[Ty] = []
