@@ -647,4 +647,767 @@ PYEOF
   echo "  [git_resilience] real git TCP blackhole hard timeout (${elapsed}s): OK"
 fi
 
-echo "p32d_external_ws_dep: ALL PASSED (nested, sibling, single, orphan x2, git, symlinked member, check --server reload)"
+# 8. CAS-ANCHOR-1: External local `path` dependencies belonging to an external
+#    enclosing `[workspace]` (non-root members, resolved from physical norm_dir)
+#    re-anchor onto that workspace root, with production-before-dev layering,
+#    order-independent collision fallback, and matching SSA/CAS identity.
+S8="$TMP_DIR/s8"
+mkdir -p "$S8/ws_lib/packages/a/src" "$S8/ws_lib/packages/b/src"
+cat > "$S8/ws_lib/pion.toml" <<'EOF'
+[workspace]
+members = ["packages/*"]
+EOF
+write_pkg "$S8/ws_lib/packages/a" ext_a 'pub fn base() -> Int {
+  19
+}'
+write_pkg "$S8/ws_lib/packages/b" ext_b 'import "ext_a" as a
+
+pub fn value() -> Int {
+  a::base() * 2 + 4
+}' 'ext_a = { path = "../a" }'
+
+CAS8="$S8/cas"
+mkdir -p "$CAS8"
+
+# 8a. Warm ws_lib first; external depth1 and depth3 apps must add 0 new .o / .sig
+#     for ext_a and ext_b and match ws_lib's SSA symbol prefixes byte-for-byte.
+mkdir -p "$S8/ws_lib/packages/runner/src"
+cat > "$S8/ws_lib/packages/runner/pion.toml" <<'EOF'
+[package]
+name = "ws_runner"
+version = "0.1.0"
+
+[dependencies]
+ext_b = { path = "../b" }
+EOF
+cat > "$S8/ws_lib/packages/runner/src/main.pion" <<'EOF'
+import "ext_b" as b
+
+pub fn main(world : World) -> Int {
+  io_println(world, "v=" + b::value().to_string())
+  0
+}
+EOF
+PION_CACHE_DIR="$CAS8" PION_CAS_TRACE=1 "$PIONC" build -o "$S8/bin_ws" "$S8/ws_lib/packages/runner" >"$S8/ws_lib.out" 2>"$S8/ws_lib.trace"
+[ "$("$S8/bin_ws")" = "v=42" ] || fail "cas_anchor_ws runner: unexpected output"
+PION_CACHE_DIR="$CAS8" "$PIONC" build --emit-ssa "$S8/ws_runner.ssa" "$S8/ws_lib/packages/runner"
+count_cas_objs() {
+  find "$CAS8" -type f \( -name '*.o' -o -name '*.sig' -o -name '*.pionsig' \) | sort
+}
+count_cas_objs > "$S8/cas_after_ws.txt"
+
+mkdir -p "$S8/depth1/app/src" "$S8/depth3/x/y/app/src"
+cat > "$S8/depth1/app/pion.toml" <<'EOF'
+[package]
+name = "depth_app"
+version = "0.1.0"
+
+[dependencies]
+ext_b = { path = "../../ws_lib/packages/b" }
+EOF
+cp "$S8/ws_lib/packages/runner/src/main.pion" "$S8/depth1/app/src/main.pion"
+cat > "$S8/depth3/x/y/app/pion.toml" <<'EOF'
+[package]
+name = "depth_app"
+version = "0.1.0"
+
+[dependencies]
+ext_b = { path = "../../../../ws_lib/packages/b" }
+EOF
+cp "$S8/depth1/app/src/main.pion" "$S8/depth3/x/y/app/src/main.pion"
+
+PION_CACHE_DIR="$CAS8" PION_CAS_TRACE=1 "$PIONC" build -o "$S8/bin_d1" "$S8/depth1/app" >"$S8/d1.out" 2>"$S8/d1.trace"
+[ "$("$S8/bin_d1")" = "v=42" ] || fail "cas_anchor_ws depth1: unexpected output"
+count_cas_objs > "$S8/cas_after_d1.txt"
+
+PION_CACHE_DIR="$CAS8" PION_CAS_TRACE=1 "$PIONC" build -o "$S8/bin_d3" "$S8/depth3/x/y/app" >"$S8/d3.out" 2>"$S8/d3.trace"
+[ "$("$S8/bin_d3")" = "v=42" ] || fail "cas_anchor_ws depth3: unexpected output"
+count_cas_objs > "$S8/cas_after_d3.txt"
+
+PION_CACHE_DIR="$CAS8" "$PIONC" build --emit-ssa "$S8/d1.ssa" "$S8/depth1/app"
+PION_CACHE_DIR="$CAS8" "$PIONC" build --emit-ssa "$S8/d3.ssa" "$S8/depth3/x/y/app"
+
+python3 - "$S8" <<'PY'
+import hashlib, os, re, sys
+
+s8 = sys.argv[1]
+def h8(sid):
+    return hashlib.sha256(sid.encode()).hexdigest()[:8]
+
+def parse_events(name):
+    tr = open(os.path.join(s8, name)).read()
+    ev = {}
+    for m in re.finditer(r"\[cas\] pkg=([A-Za-z0-9_]+) (HIT|MISS) key=([A-Za-z0-9_]+)", tr):
+        ev.setdefault(m.group(1), []).append((m.group(2), m.group(3)))
+    return ev, tr
+
+ws_ev, ws_tr = parse_events("ws_lib.trace")
+d1_ev, d1_tr = parse_events("d1.trace")
+d3_ev, d3_tr = parse_events("d3.trace")
+
+for pkg in ("ext_a", "ext_b"):
+    assert len(ws_ev.get(pkg, [])) == 1 and ws_ev[pkg][0][0] == "MISS", f"ws_lib {pkg} expected single MISS:\n{ws_tr}"
+    ws_key = ws_ev[pkg][0][1]
+    assert d1_ev.get(pkg) == [("HIT", ws_key)], f"d1 {pkg} expected [('HIT', {ws_key})], got {d1_ev.get(pkg)}\n{d1_tr}"
+    assert d3_ev.get(pkg) == [("HIT", ws_key)], f"d3 {pkg} expected [('HIT', {ws_key})], got {d3_ev.get(pkg)}\n{d3_tr}"
+
+def read_set(name):
+    return set(open(os.path.join(s8, name)).read().splitlines())
+
+ws_files = read_set("cas_after_ws.txt")
+d1_files = read_set("cas_after_d1.txt")
+d3_files = read_set("cas_after_d3.txt")
+d1_new = sorted(d1_files - ws_files)
+d3_new = sorted(d3_files - d1_files)
+assert not d3_new, f"d3 unexpectedly created new CAS objects: {d3_new}"
+d1_new_o = [p for p in d1_new if p.endswith(".o")]
+assert len(d1_ev.get("depth_app", [])) == 1 and d1_ev["depth_app"][0][0] == "MISS", f"d1 depth_app expected single MISS:\n{d1_tr}"
+app_key = d1_ev["depth_app"][0][1]
+ext_keys = [ws_ev["ext_a"][0][1], ws_ev["ext_b"][0][1]]
+d1_new_sig = [p for p in d1_new if p.endswith(".sig")]
+d1_new_pionsig = [p for p in d1_new if p.endswith(".pionsig")]
+assert len(d1_new_o) == 1 and app_key in os.path.basename(d1_new_o[0]), f"d1 new .o must belong to depth_app ({app_key}): {d1_new_o}"
+assert len(d1_new_sig) <= 1 and len(d1_new_pionsig) <= 1, f"d1 added unexpected sig files: sig={d1_new_sig} pionsig={d1_new_pionsig}"
+for p in d1_new:
+    bn = os.path.basename(p)
+    assert "ext_a" not in p and "ext_b" not in p, f"d1 added ext artifact: {p}"
+    for ek in ext_keys:
+        assert ek not in bn, f"d1 artifact unexpectedly carries ext key {ek}: {p}"
+    if p.endswith(".o") or p.endswith(".sig") or p.endswith(".pionsig"):
+        assert bn.startswith(app_key), f"d1 artifact does not match depth_app key {app_key}: {p}"
+
+# Verify SSA canon_id hashes match ws_runner byte-for-byte. Note: `--emit-ssa`
+# emits unsplit package SSA and `drv_ssa_chunk_plan` only prefixes chunk-split
+# locals (`pion_pkg_u<h8(canon_id|0)>_`) for units >= 64 KiB, so matching the
+# exact `canon_id` symbols across ws_runner/d1/d3 guarantees identical
+# `drv_chunk_prefix(canon_id, 0)` values as well.
+cid_a = f"ext_a__{h8('path|packages/a|ext_a')}"
+cid_b = f"ext_b__{h8('path|packages/b|ext_b')}"
+for ssa_name in ("ws_runner.ssa", "d1.ssa", "d3.ssa"):
+    txt = open(os.path.join(s8, ssa_name)).read()
+    assert h8("path|packages/a|ext_a") in txt, f"{ssa_name} missing canonical hash for {cid_a}"
+    assert h8("path|packages/b|ext_b") in txt, f"{ssa_name} missing canonical hash for {cid_b}"
+
+ha = h8("path|packages/a|ext_a")
+hb = h8("path|packages/b|ext_b")
+sym_re = re.compile(rf"\$([A-Za-z0-9_]*(?:{ha}|{hb})[A-Za-z0-9_]*)")
+def ext_syms(name):
+    txt = open(os.path.join(s8, name)).read()
+    return sorted(set(sym_re.findall(txt)))
+
+ws_s = ext_syms("ws_runner.ssa")
+d1_s = ext_syms("d1.ssa")
+d3_s = ext_syms("d3.ssa")
+assert ws_s and ws_s == d1_s == d3_s, f"SSA ext symbols differ: ws={ws_s} d1={d1_s} d3={d3_s}"
+print(f"  [cas_anchor] ws_lib shared across depth1/depth3 (0 ext MISS, matching keys & SSA {cid_a}, {cid_b}): OK")
+PY
+
+# 8b. Negative invariant: standalone external packages (no [workspace]) are NOT
+#     re-anchored (keep caller-relative rel_loc), and adding/removing a same-named
+#     standalone sibling never flips canon_id or CAS key (SPEC.md:353).
+write_pkg "$S8/ext_solo" solo 'pub fn num() -> Int {
+  77
+}'
+write_pkg "$S8/ext_solo2" solo 'pub fn num() -> Int {
+  99
+}'
+mkdir -p "$S8/solo_d1/app/src" "$S8/solo_d1_two/app/src" "$S8/solo_d3/x/y/app/src"
+cat > "$S8/solo_d1/app/pion.toml" <<'EOF'
+[package]
+name = "solo_app"
+version = "0.1.0"
+
+[dependencies]
+solo = { path = "../../ext_solo" }
+EOF
+cat > "$S8/solo_d1/app/src/main.pion" <<'EOF'
+import "solo" as solo
+
+pub fn main(world : World) -> Int {
+  io_println(world, "s=" + solo::num().to_string())
+  0
+}
+EOF
+cat > "$S8/solo_d1_two/app/pion.toml" <<'EOF'
+[package]
+name = "solo_app"
+version = "0.1.0"
+
+[dependencies]
+solo = { path = "../../ext_solo" }
+solo2 = { package = "solo", path = "../../ext_solo2" }
+EOF
+cat > "$S8/solo_d1_two/app/src/main.pion" <<'EOF'
+import "solo" as solo
+import "solo2" as solo2
+
+pub fn main(world : World) -> Int {
+  io_println(world, "s=" + solo::num().to_string() + "," + solo2::num().to_string())
+  0
+}
+EOF
+cat > "$S8/solo_d3/x/y/app/pion.toml" <<'EOF'
+[package]
+name = "solo_app"
+version = "0.1.0"
+
+[dependencies]
+solo = { path = "../../../../ext_solo" }
+EOF
+cp "$S8/solo_d1/app/src/main.pion" "$S8/solo_d3/x/y/app/src/main.pion"
+
+CAS_SOLO="$S8/cas_solo"
+mkdir -p "$CAS_SOLO"
+PION_CACHE_DIR="$CAS_SOLO" PION_CAS_TRACE=1 "$PIONC" build -o "$S8/solo_bin1" "$S8/solo_d1/app" >"$S8/s1.out" 2>"$S8/s1.trace"
+[ "$("$S8/solo_bin1")" = "s=77" ] || fail "cas_anchor_solo depth1: unexpected output"
+PION_CACHE_DIR="$CAS_SOLO" PION_CAS_TRACE=1 "$PIONC" build -o "$S8/solo_bin2" "$S8/solo_d1_two/app" >"$S8/s2.out" 2>"$S8/s2.trace"
+[ "$("$S8/solo_bin2")" = "s=77,99" ] || fail "cas_anchor_solo sibling: unexpected output"
+mkdir -p "$S8/solo_d1_back/app/src"
+cp "$S8/solo_d1/app/pion.toml" "$S8/solo_d1_back/app/pion.toml"
+cp "$S8/solo_d1/app/src/main.pion" "$S8/solo_d1_back/app/src/main.pion"
+PION_CACHE_DIR="$CAS_SOLO" PION_CAS_TRACE=1 "$PIONC" build -o "$S8/solo_bin_back" "$S8/solo_d1_back/app" >"$S8/s2b.out" 2>"$S8/s2b.trace"
+[ "$("$S8/solo_bin_back")" = "s=77" ] || fail "cas_anchor_solo delete-back: unexpected output"
+PION_CACHE_DIR="$CAS_SOLO" PION_CAS_TRACE=1 "$PIONC" build -o "$S8/solo_bin3" "$S8/solo_d3/x/y/app" >"$S8/s3.out" 2>"$S8/s3.trace"
+[ "$("$S8/solo_bin3")" = "s=77" ] || fail "cas_anchor_solo depth3: unexpected output"
+PION_CACHE_DIR="$CAS_SOLO" "$PIONC" build --emit-ssa "$S8/solo_d1.ssa" "$S8/solo_d1/app"
+PION_CACHE_DIR="$CAS_SOLO" "$PIONC" build --emit-ssa "$S8/solo_d1_two.ssa" "$S8/solo_d1_two/app"
+PION_CACHE_DIR="$CAS_SOLO" "$PIONC" build --emit-ssa "$S8/solo_d3.ssa" "$S8/solo_d3/x/y/app"
+python3 - "$S8" <<'PY'
+import hashlib, os, re, sys
+s8 = sys.argv[1]
+def h8(sid):
+    return hashlib.sha256(sid.encode()).hexdigest()[:8]
+
+def events(name):
+    tr = open(os.path.join(s8, name)).read()
+    return re.findall(r"\[cas\] pkg=solo (HIT|MISS) key=([A-Za-z0-9_]+)", tr), tr
+
+h_dot = h8("path|.|solo")
+h_base = h8("path|ext_solo|solo")
+h_d1 = h8("path|../../ext_solo|solo")
+h_d1_two = h8("path|../../ext_solo2|solo")
+h_d3 = h8("path|../../../../ext_solo|solo")
+
+ssa1 = open(os.path.join(s8, "solo_d1.ssa")).read()
+ssa2 = open(os.path.join(s8, "solo_d1_two.ssa")).read()
+ssa3 = open(os.path.join(s8, "solo_d3.ssa")).read()
+assert h_d1 in ssa1 and h_dot not in ssa1 and h_base not in ssa1, "solo_d1 did not keep ../../ext_solo"
+assert h_d1 in ssa2 and h_d1_two in ssa2 and h_dot not in ssa2 and h_base not in ssa2, "solo_d1_two flipped solo"
+assert h_d3 in ssa3 and h_d1 not in ssa3 and h_dot not in ssa3 and h_base not in ssa3, "solo_d3 did not keep ../../../../ext_solo"
+
+e1, t1 = events("s1.trace")
+e2, t2 = events("s2.trace")
+e2b, t2b = events("s2b.trace")
+assert len(e1) == 1 and e1[0][0] == "MISS", t1
+k_solo = e1[0][1]
+assert len(e2) == 2 and ("HIT", k_solo) in e2 and sum(1 for st, _ in e2 if st == "MISS") == 1, f"unexpected s2 events: {e2}\n{t2}"
+assert e2b == [("HIT", k_solo)], f"delete-back flipped ext_solo: {e2b}\n{t2b}"
+print(f"  [cas_anchor] standalone ext_solo stays caller-relative & stable under sibling add+delete (key={k_solo}): OK")
+PY
+
+# 8c. Collision isolation 3a: two external workspaces both exporting packages/core.
+mkdir -p "$S8/ws1/packages/core/src" "$S8/ws2/packages/core/src" "$S8/col3a_ab/src" "$S8/col3a_ba/src"
+cat > "$S8/ws1/pion.toml" <<'EOF'
+[workspace]
+members = ["packages/*"]
+EOF
+cat > "$S8/ws2/pion.toml" <<'EOF'
+[workspace]
+members = ["packages/*"]
+EOF
+write_pkg "$S8/ws1/packages/core" core 'pub struct Tag { x : Int }
+pub fn make(n : Int) -> Tag { Tag::{ x: n + 1 } }
+pub fn get(t : Tag) -> Int { t.x }'
+write_pkg "$S8/ws2/packages/core" core 'pub struct Tag { x : Int }
+pub fn make(n : Int) -> Tag { Tag::{ x: n + 100 } }
+pub fn get(t : Tag) -> Int { t.x }'
+
+cat > "$S8/col3a_ab/pion.toml" <<'EOF'
+[package]
+name = "col3a"
+version = "0.1.0"
+
+[dependencies]
+c1 = { package = "core", path = "../ws1/packages/core" }
+c2 = { package = "core", path = "../ws2/packages/core" }
+EOF
+cat > "$S8/col3a_ba/pion.toml" <<'EOF'
+[package]
+name = "col3a"
+version = "0.1.0"
+
+[dependencies]
+c2 = { package = "core", path = "../ws2/packages/core" }
+c1 = { package = "core", path = "../ws1/packages/core" }
+EOF
+cat > "$S8/col3a_ab/src/main.pion" <<'EOF'
+import "c1"
+import "c2"
+
+pub fn main(world : World) -> Int {
+  io_println(world, "c=" + c1::get(c1::make(5)).to_string() + "," + c2::get(c2::make(5)).to_string())
+  0
+}
+EOF
+cp "$S8/col3a_ab/src/main.pion" "$S8/col3a_ba/src/main.pion"
+PION_CACHE_DIR="$S8/cas_3a" "$PIONC" build -o "$S8/bin_3a_ab" "$S8/col3a_ab"
+PION_CACHE_DIR="$S8/cas_3a" "$PIONC" build -o "$S8/bin_3a_ba" "$S8/col3a_ba"
+[ "$("$S8/bin_3a_ab")" = "c=6,105" ] || fail "cas_anchor col3a_ab mismatch"
+[ "$("$S8/bin_3a_ba")" = "c=6,105" ] || fail "cas_anchor col3a_ba mismatch"
+PION_CACHE_DIR="$S8/cas_3a" "$PIONC" build --emit-ssa "$S8/col3a_ab.ssa" "$S8/col3a_ab"
+PION_CACHE_DIR="$S8/cas_3a" "$PIONC" build --emit-ssa "$S8/col3a_ba.ssa" "$S8/col3a_ba"
+python3 - "$S8" <<'PY'
+import hashlib, os, re, sys
+s8 = sys.argv[1]
+h1 = hashlib.sha256(b"path|../ws1/packages/core|core").hexdigest()[:8]
+h2 = hashlib.sha256(b"path|../ws2/packages/core|core").hexdigest()[:8]
+h_pref = hashlib.sha256(b"path|packages/core|core").hexdigest()[:8]
+assert h1 != h2 and h1 != h_pref and h2 != h_pref
+for name in ("col3a_ab.ssa", "col3a_ba.ssa"):
+    txt = open(os.path.join(s8, name)).read()
+    assert h1 in txt and h2 in txt, f"{name} missing fallback hashes {h1}, {h2}"
+    assert h_pref not in txt, f"{name} unexpectedly upgraded colliding core to {h_pref}"
+print(f"  [cas_anchor] collision 3a (ws1 vs ws2 fallback, order-independent): OK")
+PY
+
+# 8d. Collision isolation 3b: local ./packages/core vs external ../ws1/packages/core.
+mkdir -p "$S8/col3b_le/packages/core/src" "$S8/col3b_le/src" \
+         "$S8/col3b_el/packages/core/src" "$S8/col3b_el/src"
+write_pkg "$S8/col3b_le/packages/core" core 'pub struct Tag { x : Int }
+pub fn make(n : Int) -> Tag { Tag::{ x: n + 10 } }
+pub fn get(t : Tag) -> Int { t.x }'
+cp -R "$S8/col3b_le/packages" "$S8/col3b_el/"
+cat > "$S8/col3b_le/pion.toml" <<'EOF'
+[package]
+name = "col3b"
+version = "0.1.0"
+
+[dependencies]
+local_c = { package = "core", path = "packages/core" }
+ext_c = { package = "core", path = "../ws1/packages/core" }
+EOF
+cat > "$S8/col3b_el/pion.toml" <<'EOF'
+[package]
+name = "col3b"
+version = "0.1.0"
+
+[dependencies]
+ext_c = { package = "core", path = "../ws1/packages/core" }
+local_c = { package = "core", path = "packages/core" }
+EOF
+cat > "$S8/col3b_le/src/main.pion" <<'EOF'
+import "local_c"
+import "ext_c"
+
+pub fn main(world : World) -> Int {
+  io_println(world, "c=" + local_c::get(local_c::make(5)).to_string() + "," + ext_c::get(ext_c::make(5)).to_string())
+  0
+}
+EOF
+cp "$S8/col3b_le/src/main.pion" "$S8/col3b_el/src/main.pion"
+PION_CACHE_DIR="$S8/cas_3b" "$PIONC" build -o "$S8/bin_3b_le" "$S8/col3b_le"
+PION_CACHE_DIR="$S8/cas_3b" "$PIONC" build -o "$S8/bin_3b_el" "$S8/col3b_el"
+[ "$("$S8/bin_3b_le")" = "c=15,6" ] || fail "cas_anchor col3b_le mismatch"
+[ "$("$S8/bin_3b_el")" = "c=15,6" ] || fail "cas_anchor col3b_el mismatch"
+PION_CACHE_DIR="$S8/cas_3b" "$PIONC" build --emit-ssa "$S8/col3b_le.ssa" "$S8/col3b_le"
+PION_CACHE_DIR="$S8/cas_3b" "$PIONC" build --emit-ssa "$S8/col3b_el.ssa" "$S8/col3b_el"
+python3 - "$S8" <<'PY'
+import hashlib, os, sys
+s8 = sys.argv[1]
+h_local = hashlib.sha256(b"path|packages/core|core").hexdigest()[:8]
+h_ext = hashlib.sha256(b"path|../ws1/packages/core|core").hexdigest()[:8]
+assert h_local != h_ext
+for name in ("col3b_le.ssa", "col3b_el.ssa"):
+    txt = open(os.path.join(s8, name)).read()
+    assert h_local in txt and h_ext in txt, f"{name} missing expected hashes {h_local}, {h_ext}"
+print(f"  [cas_anchor] collision 3b (local vs ext fallback, order-independent): OK")
+PY
+
+# 8e. External hybrid [workspace]: root package (ext_rel == ".") keeps caller-relative
+#     locator (never collides with bare root name or promotes to a fake root), while
+#     non-root member packages/sub re-anchors and hits hybrid_ws's own CAS.
+mkdir -p "$S8/hybrid_ws/src" "$S8/hybrid_ws/packages/sub/src" "$S8/hyb_app/src"
+cat > "$S8/hybrid_ws/pion.toml" <<'EOF'
+[package]
+name = "hroot"
+version = "0.1.0"
+
+[workspace]
+members = [".", "packages/sub"]
+EOF
+cat > "$S8/hybrid_ws/src/lib.pion" <<'EOF'
+pub fn root_val() -> Int { 31 }
+EOF
+write_pkg "$S8/hybrid_ws/packages/sub" hsub 'pub fn sub_val() -> Int { 11 }'
+cat > "$S8/hybrid_ws/src/main.pion" <<'EOF'
+import "hsub" as hsub
+pub fn main(world : World) -> Int {
+  io_println(world, "h=" + (root_val() + hsub::sub_val()).to_string())
+  0
+}
+EOF
+cat > "$S8/hybrid_ws/pion.toml" <<'EOF'
+[package]
+name = "hroot"
+version = "0.1.0"
+
+[workspace]
+members = [".", "packages/sub"]
+
+[dependencies]
+hsub = { path = "packages/sub" }
+EOF
+CAS_HYB="$S8/cas_hyb"
+mkdir -p "$CAS_HYB"
+PION_CACHE_DIR="$CAS_HYB" PION_CAS_TRACE=1 "$PIONC" build -o "$S8/bin_hyb_ws" "$S8/hybrid_ws" >"$S8/hyb_ws.out" 2>"$S8/hyb_ws.trace"
+[ "$("$S8/bin_hyb_ws")" = "h=42" ] || fail "cas_anchor hybrid_ws mismatch"
+cat > "$S8/hyb_app/pion.toml" <<'EOF'
+[package]
+name = "hyb_consumer"
+version = "0.1.0"
+
+[dependencies]
+hroot = { path = "../hybrid_ws" }
+hsub = { path = "../hybrid_ws/packages/sub" }
+EOF
+cat > "$S8/hyb_app/src/main.pion" <<'EOF'
+import "hroot" as hroot
+import "hsub" as hsub
+pub fn main(world : World) -> Int {
+  io_println(world, "hc=" + (hroot::root_val() + hsub::sub_val()).to_string())
+  0
+}
+EOF
+PION_CACHE_DIR="$CAS_HYB" PION_CAS_TRACE=1 "$PIONC" build -o "$S8/bin_hyb_app" "$S8/hyb_app" >"$S8/hyb_app.out" 2>"$S8/hyb_app.trace"
+[ "$("$S8/bin_hyb_app")" = "hc=42" ] || fail "cas_anchor hyb_app mismatch"
+PION_CACHE_DIR="$CAS_HYB" "$PIONC" build --emit-ssa "$S8/hyb_app.ssa" "$S8/hyb_app"
+python3 - "$S8" <<'PY'
+import hashlib, os, re, sys
+s8 = sys.argv[1]
+def h8(sid):
+    return hashlib.sha256(sid.encode()).hexdigest()[:8]
+h_root_fb = h8("path|../hybrid_ws|hroot")
+h_root_dot = h8("path|.|hroot")
+h_sub_ws = h8("path|packages/sub|hsub")
+ssa = open(os.path.join(s8, "hyb_app.ssa")).read()
+assert h_root_fb in ssa and h_root_dot not in ssa, f"hybrid root did not keep ../hybrid_ws ({h_root_fb}, dot={h_root_dot})"
+assert h_sub_ws in ssa, f"hybrid sub did not re-anchor to packages/sub ({h_sub_ws})"
+ws_tr = open(os.path.join(s8, "hyb_ws.trace")).read()
+app_tr = open(os.path.join(s8, "hyb_app.trace")).read()
+m_ws = re.findall(r"\[cas\] pkg=hsub (HIT|MISS) key=([A-Za-z0-9_]+)", ws_tr)
+m_app = re.findall(r"\[cas\] pkg=hsub (HIT|MISS) key=([A-Za-z0-9_]+)", app_tr)
+assert len(m_ws) == 1 and m_ws[0][0] == "MISS" and m_app == [("HIT", m_ws[0][1])], f"hsub CAS mismatch: ws={m_ws} app={m_app}"
+print(f"  [cas_anchor] hybrid workspace (root stays ../hybrid_ws, sub HITs key={m_ws[0][1]}): OK")
+PY
+
+# Also verify nested hybrid workspace root (outer_hyb declares inner_hyb as a
+# member, while inner_hyb is itself a hybrid [workspace]): external consumers
+# referencing inner_hyb keep caller-relative path|../outer_hyb/inner_hyb|nhroot
+# (not path|inner_hyb|nhroot), while inner_hyb/packages/sub re-anchors onto
+# inner_hyb and hits inner_hyb's own CAS.
+mkdir -p "$S8/outer_hyb/inner_hyb/src" "$S8/outer_hyb/inner_hyb/packages/sub/src" "$S8/nhyb_app/src"
+cat > "$S8/outer_hyb/pion.toml" <<'EOF'
+[workspace]
+members = ["inner_hyb"]
+EOF
+cat > "$S8/outer_hyb/inner_hyb/pion.toml" <<'EOF'
+[package]
+name = "nhroot"
+version = "0.1.0"
+
+[workspace]
+members = [".", "packages/sub"]
+
+[dependencies]
+nhsub = { path = "packages/sub" }
+EOF
+cat > "$S8/outer_hyb/inner_hyb/src/lib.pion" <<'EOF'
+pub fn root_num() -> Int { 40 }
+EOF
+write_pkg "$S8/outer_hyb/inner_hyb/packages/sub" nhsub 'pub fn sub_num() -> Int { 2 }'
+cat > "$S8/outer_hyb/inner_hyb/src/main.pion" <<'EOF'
+import "nhsub" as nhsub
+pub fn main(world : World) -> Int {
+  io_println(world, "nh=" + (root_num() + nhsub::sub_num()).to_string())
+  0
+}
+EOF
+CAS_NHYB="$S8/cas_nhyb"
+mkdir -p "$CAS_NHYB"
+PION_CACHE_DIR="$CAS_NHYB" PION_CAS_TRACE=1 "$PIONC" build -o "$S8/bin_nhyb_ws" "$S8/outer_hyb/inner_hyb" >"$S8/nhyb_ws.out" 2>"$S8/nhyb_ws.trace"
+[ "$("$S8/bin_nhyb_ws")" = "nh=42" ] || fail "cas_anchor nested hybrid_ws mismatch"
+cat > "$S8/nhyb_app/pion.toml" <<'EOF'
+[package]
+name = "nhyb_consumer"
+version = "0.1.0"
+
+[dependencies]
+nhroot = { path = "../outer_hyb/inner_hyb" }
+nhsub = { path = "../outer_hyb/inner_hyb/packages/sub" }
+EOF
+cat > "$S8/nhyb_app/src/main.pion" <<'EOF'
+import "nhroot" as nhroot
+import "nhsub" as nhsub
+pub fn main(world : World) -> Int {
+  io_println(world, "nhc=" + (nhroot::root_num() + nhsub::sub_num()).to_string())
+  0
+}
+EOF
+PION_CACHE_DIR="$CAS_NHYB" PION_CAS_TRACE=1 "$PIONC" build -o "$S8/bin_nhyb_app" "$S8/nhyb_app" >"$S8/nhyb_app.out" 2>"$S8/nhyb_app.trace"
+[ "$("$S8/bin_nhyb_app")" = "nhc=42" ] || fail "cas_anchor nhyb_app mismatch"
+PION_CACHE_DIR="$CAS_NHYB" "$PIONC" build --emit-ssa "$S8/nhyb_app.ssa" "$S8/nhyb_app"
+python3 - "$S8" <<'PY'
+import hashlib, os, re, sys
+s8 = sys.argv[1]
+def h8(sid):
+    return hashlib.sha256(sid.encode()).hexdigest()[:8]
+h_root_fb = h8("path|../outer_hyb/inner_hyb|nhroot")
+h_root_outer = h8("path|inner_hyb|nhroot")
+h_root_dot = h8("path|.|nhroot")
+h_sub_inner = h8("path|packages/sub|nhsub")
+ssa = open(os.path.join(s8, "nhyb_app.ssa")).read()
+assert h_root_fb in ssa, f"nested hybrid root did not keep ../outer_hyb/inner_hyb ({h_root_fb})"
+assert h_root_outer not in ssa, f"nested hybrid root wrongly re-anchored to outer_hyb ({h_root_outer})"
+assert h_root_dot not in ssa, f"nested hybrid root wrongly promoted to dot ({h_root_dot})"
+assert h_sub_inner in ssa, f"nested hybrid sub did not re-anchor to inner_hyb packages/sub ({h_sub_inner})"
+m_ws = re.findall(r"\[cas\] pkg=nhsub (HIT|MISS) key=([A-Za-z0-9_]+)", open(os.path.join(s8, "nhyb_ws.trace")).read())
+m_app = re.findall(r"\[cas\] pkg=nhsub (HIT|MISS) key=([A-Za-z0-9_]+)", open(os.path.join(s8, "nhyb_app.trace")).read())
+assert len(m_ws) == 1 and m_ws[0][0] == "MISS" and m_app == [("HIT", m_ws[0][1])], f"nhsub CAS mismatch: ws={m_ws} app={m_app}"
+print(f"  [cas_anchor] nested hybrid workspace (root stays ../outer_hyb/inner_hyb, sub HITs key={m_ws[0][1]}): OK")
+PY
+
+# 8f. P0 regression: raw canon_id collision between root package named
+#     `core__<h8("path|../ws1/packages/core|core")>` and external `../ws1/packages/core`
+#     (reached via helper -> ..) must fail before re-anchoring with original source_ids.
+P0_ROOT_NAME="$(python3 -c 'import hashlib; print("core__" + hashlib.sha256(b"path|../ws1/packages/core|core").hexdigest()[:8])')"
+mkdir -p "$S8/col_p0/src" "$S8/col_p0/helper/src"
+cat > "$S8/col_p0/pion.toml" <<EOF
+[package]
+name = "$P0_ROOT_NAME"
+version = "0.1.0"
+
+[dependencies]
+core = { path = "../ws1/packages/core" }
+helper = { path = "helper" }
+EOF
+cat > "$S8/col_p0/src/main.pion" <<'EOF'
+pub fn main(world : World) -> Int { io_println(world, "no"); 0 }
+EOF
+cat > "$S8/col_p0/helper/pion.toml" <<EOF
+[package]
+name = "helper"
+version = "0.1.0"
+
+[dependencies]
+back = { package = "$P0_ROOT_NAME", path = ".." }
+EOF
+cat > "$S8/col_p0/helper/src/lib.pion" <<'EOF'
+pub fn noop() -> Int { 0 }
+EOF
+set +e
+P0_ERR="$(PION_CACHE_DIR="$S8/cas_p0" "$PIONC" build -o "$S8/bin_p0" "$S8/col_p0" 2>&1)"
+P0_RC=$?
+set -e
+[ "$P0_RC" -ne 0 ] || fail "cas_anchor P0 collision unexpectedly succeeded"
+printf '%s' "$P0_ERR" | grep -Fq "duplicate canonical package id '$P0_ROOT_NAME'" || fail "cas_anchor P0 missing dup error: $P0_ERR"
+printf '%s' "$P0_ERR" | grep -Fq "path|.|${P0_ROOT_NAME}" || fail "cas_anchor P0 missing root source_id: $P0_ERR"
+printf '%s' "$P0_ERR" | grep -Fq "path|../ws1/packages/core|core" || fail "cas_anchor P0 missing original ext source_id: $P0_ERR"
+echo "  [cas_anchor] P0 raw canon_id collision caught before re-anchor: OK"
+
+# 8g. P1 regression: dev-dependencies (test_only) layering never perturbs
+#     production source_id / canon_id / CAS key, including when a LOCAL
+#     non-escaping dev-dependency shares `path|packages/core|core` with a
+#     frozen re-anchored external production dependency (`dev|` disambiguation),
+#     while non-colliding dev-deps still re-anchor and hit external workspace CAS.
+mkdir -p "$S8/dev_layer/src" "$S8/dev_layer/packages/core/src"
+write_pkg "$S8/dev_layer/packages/core" core 'pub struct Tag { x : Int }
+pub fn make(n : Int) -> Tag { Tag::{ x: n + 20 } }
+pub fn get(t : Tag) -> Int { t.x }'
+cat > "$S8/dev_layer/pion.toml" <<'EOF'
+[package]
+name = "dev_layer_app"
+version = "0.1.0"
+
+[dependencies]
+c1 = { package = "core", path = "../ws1/packages/core" }
+
+[dev-dependencies]
+c2_local = { package = "core", path = "packages/core" }
+c2_ext = { package = "core", path = "../ws2/packages/core" }
+d_a = { package = "ext_a", path = "../ws_lib/packages/a" }
+EOF
+cat > "$S8/dev_layer/src/main.pion" <<'EOF'
+import "c1"
+pub fn main(world : World) -> Int {
+  io_println(world, "p=" + c1::get(c1::make(5)).to_string())
+  0
+}
+EOF
+cat > "$S8/dev_layer/src/app_test.pion" <<'EOF'
+import "c1"
+import "c2_local"
+import "c2_ext"
+import "d_a"
+test "dev_layer_ok" {
+  debug_assert(c1::get(c1::make(5)) == 6, "c1")
+  debug_assert(c2_local::get(c2_local::make(5)) == 25, "c2_local")
+  debug_assert(c2_ext::get(c2_ext::make(5)) == 105, "c2_ext")
+  debug_assert(d_a::base() == 19, "d_a")
+}
+EOF
+# Warm c1 via normal production build into CAS8 (which already holds ws_lib's ext_a).
+PION_CACHE_DIR="$CAS8" PION_CAS_TRACE=1 "$PIONC" build -o "$S8/bin_dev_prod" "$S8/dev_layer" >"$S8/dev_prod.out" 2>"$S8/dev_prod.trace"
+[ "$("$S8/bin_dev_prod")" = "p=6" ] || fail "cas_anchor dev_layer prod output mismatch"
+PION_CACHE_DIR="$CAS8" "$PIONC" check --include-tests --json "$S8/dev_layer" >"$S8/dev_check.json" 2>"$S8/dev_check.err"
+PION_CACHE_DIR="$CAS8" PION_CAS_TRACE=1 "$PIONC" test --json "$S8/dev_layer" >"$S8/dev_test.json" 2>"$S8/dev_test.trace"
+python3 - "$S8" <<'PY'
+import json, os, re, sys
+s8 = sys.argv[1]
+dc = json.load(open(os.path.join(s8, "dev_check.json")))
+assert dc.get("ok") is True, dc
+d = json.load(open(os.path.join(s8, "dev_test.json")))
+assert d["ok"] is True and d["passed"] == 1 and d["failed"] == 0, d
+def ev(name, pkg):
+    tr = open(os.path.join(s8, name)).read()
+    return re.findall(rf"\[cas\] pkg={re.escape(pkg)} (HIT|MISS) key=([A-Za-z0-9_]+)", tr), tr
+ws_a, _ = ev("ws_lib.trace", "ext_a")
+prod_c, pt = ev("dev_prod.trace", "core")
+test_c, tt = ev("dev_test.trace", "core")
+test_a, _ = ev("dev_test.trace", "ext_a")
+assert len(prod_c) == 1 and prod_c[0][0] == "MISS", pt
+c1_key = prod_c[0][1]
+assert ("HIT", c1_key) in test_c and sum(1 for st, _ in test_c if st == "MISS") == 2, f"c1 perturbed or local/ext dev core collided: prod={prod_c} test={test_c}\n{tt}"
+assert test_a == [("HIT", ws_a[0][1])], f"non-colliding dev-dep d_a did not hit ws_lib CAS: ws={ws_a} test={test_a}\n{tt}"
+print(f"  [cas_anchor] P1 dev-dep layering (c1 HIT {c1_key}, local c2_local disambiguated, c2_ext isolated, d_a HIT {ws_a[0][1]}): OK")
+PY
+
+# 8h. P1 symlink diamond (physical norm_dir only), inward symlink, nested workspace,
+#     and intermediate pion.toml registration. Place consumers one level deeper
+#     (sym_deep/ab, sym_deep/ba) so caller-relative path is ../../ext_plain/ma
+#     and cannot be confused with ../ext_plain/ma.
+mkdir -p "$S8/ext_plain/ma/src" "$S8/ws_sym" "$S8/sym_deep/ab/src" "$S8/sym_deep/ba/src"
+write_pkg "$S8/ext_plain/ma" ma 'pub fn num() -> Int { 53 }'
+cat > "$S8/ws_sym/pion.toml" <<'EOF'
+[workspace]
+members = ["ma"]
+EOF
+ln -s ../ext_plain/ma "$S8/ws_sym/ma"
+cat > "$S8/sym_deep/ab/pion.toml" <<'EOF'
+[package]
+name = "sym_d"
+version = "0.1.0"
+
+[dependencies]
+m1 = { package = "ma", path = "../../ws_sym/ma" }
+m2 = { package = "ma", path = "../../ext_plain/ma" }
+EOF
+cat > "$S8/sym_deep/ba/pion.toml" <<'EOF'
+[package]
+name = "sym_d"
+version = "0.1.0"
+
+[dependencies]
+m2 = { package = "ma", path = "../../ext_plain/ma" }
+m1 = { package = "ma", path = "../../ws_sym/ma" }
+EOF
+cat > "$S8/sym_deep/ab/src/main.pion" <<'EOF'
+import "m1"
+import "m2"
+pub fn main(world : World) -> Int {
+  io_println(world, "sd=" + (m1::num() + m2::num()).to_string())
+  0
+}
+EOF
+cp "$S8/sym_deep/ab/src/main.pion" "$S8/sym_deep/ba/src/main.pion"
+PION_CACHE_DIR="$S8/cas_sym" PION_CAS_TRACE=1 "$PIONC" build -o "$S8/bin_sym_ab" "$S8/sym_deep/ab" >"$S8/sym_ab.out" 2>"$S8/sym_ab.trace"
+PION_CACHE_DIR="$S8/cas_sym" PION_CAS_TRACE=1 "$PIONC" build -o "$S8/bin_sym_ba" "$S8/sym_deep/ba" >"$S8/sym_ba.out" 2>"$S8/sym_ba.trace"
+[ "$("$S8/bin_sym_ab")" = "sd=106" ] || fail "cas_anchor sym_ab mismatch"
+[ "$("$S8/bin_sym_ba")" = "sd=106" ] || fail "cas_anchor sym_ba mismatch"
+PION_CACHE_DIR="$S8/cas_sym" "$PIONC" build --emit-ssa "$S8/sym_ab.ssa" "$S8/sym_deep/ab"
+PION_CACHE_DIR="$S8/cas_sym" "$PIONC" build --emit-ssa "$S8/sym_ba.ssa" "$S8/sym_deep/ba"
+
+# Inward symlink view_in/a -> ws_lib/packages/a hits ws_lib CAS.
+mkdir -p "$S8/view_in" "$S8/in_app/src"
+ln -s ../ws_lib/packages/a "$S8/view_in/a"
+cat > "$S8/in_app/pion.toml" <<'EOF'
+[package]
+name = "in_app"
+version = "0.1.0"
+
+[dependencies]
+ext_a = { path = "../view_in/a" }
+EOF
+cat > "$S8/in_app/src/main.pion" <<'EOF'
+import "ext_a" as a
+pub fn main(world : World) -> Int {
+  io_println(world, "in=" + a::base().to_string())
+  0
+}
+EOF
+PION_CACHE_DIR="$CAS8" PION_CAS_TRACE=1 "$PIONC" build -o "$S8/bin_in_app" "$S8/in_app" >"$S8/in_app.out" 2>"$S8/in_app.trace"
+[ "$("$S8/bin_in_app")" = "in=19" ] || fail "cas_anchor inward symlink mismatch"
+
+# Nested workspace outer_ws/inner_ws/packages/n re-anchors to nearest inner_ws.
+mkdir -p "$S8/outer_ws/inner_ws/packages/n/src" "$S8/nest_app/src"
+cat > "$S8/outer_ws/pion.toml" <<'EOF'
+[workspace]
+members = ["inner_ws/packages/*"]
+EOF
+cat > "$S8/outer_ws/inner_ws/pion.toml" <<'EOF'
+[workspace]
+members = ["packages/*"]
+EOF
+write_pkg "$S8/outer_ws/inner_ws/packages" mid_pkg 'pub fn mid() -> Int { 0 }'
+write_pkg "$S8/outer_ws/inner_ws/packages/n" nested_n 'pub fn num() -> Int { 88 }'
+cat > "$S8/nest_app/pion.toml" <<'EOF'
+[package]
+name = "nest_app"
+version = "0.1.0"
+
+[dependencies]
+nested_n = { path = "../outer_ws/inner_ws/packages/n" }
+EOF
+cat > "$S8/nest_app/src/main.pion" <<'EOF'
+import "nested_n" as n
+pub fn main(world : World) -> Int {
+  io_println(world, "n=" + n::num().to_string())
+  0
+}
+EOF
+PION_CACHE_DIR="$S8/cas_nest" "$PIONC" build -o "$S8/bin_nest" "$S8/nest_app"
+[ "$("$S8/bin_nest")" = "n=88" ] || fail "cas_anchor nested workspace mismatch"
+PION_CACHE_DIR="$S8/cas_nest" "$PIONC" build --emit-ssa "$S8/nest.ssa" "$S8/nest_app"
+
+python3 - "$S8" <<'PY'
+import hashlib, os, re, sys
+s8 = sys.argv[1]
+def h8(sid):
+    return hashlib.sha256(sid.encode()).hexdigest()[:8]
+
+# Outward symlink diamond order independence
+h_sym_ws = h8("path|ma|ma")
+h_phys_shallow = h8("path|../ext_plain/ma|ma")
+h_phys = h8("path|../../ext_plain/ma|ma")
+ssa_ab = open(os.path.join(s8, "sym_ab.ssa")).read()
+ssa_ba = open(os.path.join(s8, "sym_ba.ssa")).read()
+assert h_phys in ssa_ab and h_phys in ssa_ba, f"symlink diamond missing physical fallback hash {h_phys}"
+assert h_phys_shallow not in ssa_ab and h_phys_shallow not in ssa_ba, f"symlink diamond unexpectedly carried shallow hash {h_phys_shallow}"
+assert h_sym_ws not in ssa_ab and h_sym_ws not in ssa_ba, "symlink diamond wrongly anchored to ws_sym"
+e_ab = re.findall(r"\[cas\] pkg=ma (HIT|MISS) key=([A-Za-z0-9_]+)", open(os.path.join(s8, "sym_ab.trace")).read())
+e_ba = re.findall(r"\[cas\] pkg=ma (HIT|MISS) key=([A-Za-z0-9_]+)", open(os.path.join(s8, "sym_ba.trace")).read())
+assert len(e_ab) == 1 and e_ab[0][0] == "MISS" and e_ba == [("HIT", e_ab[0][1])], f"symlink diamond CAS mismatch: ab={e_ab} ba={e_ba}"
+
+# Inward symlink hits ws_lib CAS
+ws_a = re.findall(r"\[cas\] pkg=ext_a (HIT|MISS) key=([A-Za-z0-9_]+)", open(os.path.join(s8, "ws_lib.trace")).read())
+in_a = re.findall(r"\[cas\] pkg=ext_a (HIT|MISS) key=([A-Za-z0-9_]+)", open(os.path.join(s8, "in_app.trace")).read())
+assert in_a == [("HIT", ws_a[0][1])], f"inward symlink missed ws_lib CAS: ws={ws_a} in={in_a}"
+
+# Nested workspace uses nearest inner_ws
+h_inner = h8("path|packages/n|nested_n")
+h_outer = h8("path|inner_ws/packages/n|nested_n")
+nest_ssa = open(os.path.join(s8, "nest.ssa")).read()
+assert h_inner in nest_ssa and h_outer not in nest_ssa, f"nested ws did not pick inner_ws ({h_inner} vs {h_outer})"
+print(f"  [cas_anchor] P1 symlink diamond (order-independent key={e_ab[0][1]}), inward symlink (HIT {ws_a[0][1]}), nested ws (inner_ws): OK")
+PY
+
+echo "p32d_external_ws_dep: ALL PASSED (nested, sibling, single, orphan x2, git, symlinked member, check --server reload, cas_anchor)"
