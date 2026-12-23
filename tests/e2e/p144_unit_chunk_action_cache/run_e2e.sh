@@ -1301,6 +1301,39 @@ if [ "$IS_WIN" -eq 0 ] && command -v mkfifo >/dev/null 2>&1; then
   setup_ws 12345 77
   [ -n "$WS_EXPECTED_EARLY" ] || WS_EXPECTED_EARLY="$(expected_ws_out 12345 77)"
   setup_cc_barrier
+  # Pre-warm big_a (12345, 77) once for the warm/republish cases (6j5 WARM_RO_CAS,
+  # 6j6 PUB_CAS, and RACE_CAS). Cold-fallback FB_CAS (6j5b) and small SM_CAS (6j5c)
+  # stay completely isolated on empty CAS directories.
+  REAL_QBE="${PION_QBE:-}"
+  if [ -z "$REAL_QBE" ] && [ -x "$(dirname "$PIONC")/qbe" ]; then
+    REAL_QBE="$(dirname "$PIONC")/qbe"
+  fi
+  SEED_QBE_WRAP=""
+  if [ -n "$REAL_QBE" ] && [ -x "$REAL_QBE" ]; then
+    SEED_QBE_WRAP="$FIX_DIR/qbe_pub_barrier.sh"
+    cat > "$SEED_QBE_WRAP" <<QBEWRAP
+#!/bin/sh
+"$REAL_QBE" "\$@"
+_rc=\$?
+if [ "\$_rc" -eq 0 ] && [ -n "\${QBE_PUB_BARRIER:-}" ] && [ ! -f "\$QBE_PUB_BARRIER/fired" ]; then
+  : > "\$QBE_PUB_BARRIER/fired"
+  printf '%s\n' "\$\$" > "\$QBE_PUB_BARRIER/ready.fifo"
+  cat "\$QBE_PUB_BARRIER/release.fifo" > /dev/null
+fi
+exit \$_rc
+QBEWRAP
+    chmod +x "$SEED_QBE_WRAP"
+  fi
+  SEED_CAS="$FIX_DIR/cas_seed_big_a"
+  SEED_AR_A="$FIX_DIR/seed_big_a.a"
+  mkdir -p "$SEED_CAS"
+  if [ -n "$SEED_QBE_WRAP" ]; then
+    PION_QBE="$SEED_QBE_WRAP" PION_CACHE_DIR="$SEED_CAS" \
+      "$PIONC" build --jobs 4 --emit-staticlib "$SEED_AR_A" "$WS_DIR/big_a"
+  else
+    PION_CACHE_DIR="$SEED_CAS" \
+      "$PIONC" build --jobs 4 --emit-staticlib "$SEED_AR_A" "$WS_DIR/big_a"
+  fi
   s3_half_a() {
     [ "$TMP_DIR" = "$FIX_DIR" ] || trap p144_sub_cleanup EXIT
   # 6j5. Warm CAS -> unpinnable `pins`:
@@ -1316,7 +1349,9 @@ if [ "$IS_WIN" -eq 0 ] && command -v mkfifo >/dev/null 2>&1; then
   WARM_RO_CAS="$TMP_DIR/cas_warm_ro"
   AR_WRAP_DIR="$TMP_DIR/ar_wrap_bin"
   AR_BAR="$TMP_DIR/ar_bar"
-  mkdir -p "$WARM_RO_CAS" "$AR_WRAP_DIR" "$AR_BAR"
+  mkdir -p "$AR_WRAP_DIR" "$AR_BAR"
+  cp -R "$SEED_CAS" "$WARM_RO_CAS"
+  cp "$SEED_AR_A" "$TMP_DIR/ref_writable.a"
   mkfifo "$AR_BAR/ready.fifo" "$AR_BAR/release.fifo"
   REAL_AR="$(command -v ar)"
   cat > "$AR_WRAP_DIR/ar" <<ARWRAP
@@ -1330,12 +1365,16 @@ fi
 exec "$REAL_AR" "\$@"
 ARWRAP
   chmod +x "$AR_WRAP_DIR/ar"
-  AR="$AR_WRAP_DIR/ar" PION_CACHE_DIR="$WARM_RO_CAS" "$PIONC" build --jobs 4 --emit-staticlib "$TMP_DIR/ref_writable.a" "$WS_DIR/big_a"
   # Replace writable pins/ with regular file (unpinnable, root-safe) while warm obj/ remains.
   rm -rf "$WARM_RO_CAS/pins"
   printf 'not-a-dir' > "$WARM_RO_CAS/pins"
-  AR="$AR_WRAP_DIR/ar" AR_BARRIER_DIR="$AR_BAR" PION_CACHE_DIR="$WARM_RO_CAS" \
-    "$PIONC" build --jobs 4 --emit-staticlib "$TMP_DIR/warm_ro_1.a" "$WS_DIR/big_a" >"$TMP_DIR/warm_ro_1.out" 2>"$TMP_DIR/warm_ro_1.err" &
+  if [ -n "$SEED_QBE_WRAP" ]; then
+    PION_QBE="$SEED_QBE_WRAP" AR="$AR_WRAP_DIR/ar" AR_BARRIER_DIR="$AR_BAR" PION_CACHE_DIR="$WARM_RO_CAS" \
+      "$PIONC" build --jobs 4 --emit-staticlib "$TMP_DIR/warm_ro_1.a" "$WS_DIR/big_a" >"$TMP_DIR/warm_ro_1.out" 2>"$TMP_DIR/warm_ro_1.err" &
+  else
+    AR="$AR_WRAP_DIR/ar" AR_BARRIER_DIR="$AR_BAR" PION_CACHE_DIR="$WARM_RO_CAS" \
+      "$PIONC" build --jobs 4 --emit-staticlib "$TMP_DIR/warm_ro_1.a" "$WS_DIR/big_a" >"$TMP_DIR/warm_ro_1.out" 2>"$TMP_DIR/warm_ro_1.err" &
+  fi
   WRO_PID="$!"
   ACTIVE_FIFO_RELEASE="$AR_BAR/release.fifo"
   ACTIVE_BG_PID="$WRO_PID"
@@ -1351,7 +1390,11 @@ ARWRAP
   fi
   ACTIVE_BG_PID=""
   # Second private-fallback staticlib (now cold/partial after prune) MUST match byte-for-byte!
-  AR="$AR_WRAP_DIR/ar" PION_CACHE_DIR="$WARM_RO_CAS" "$PIONC" build --jobs 4 --emit-staticlib "$TMP_DIR/warm_ro_2.a" "$WS_DIR/big_a"
+  if [ -n "$SEED_QBE_WRAP" ]; then
+    PION_QBE="$SEED_QBE_WRAP" AR="$AR_WRAP_DIR/ar" PION_CACHE_DIR="$WARM_RO_CAS" "$PIONC" build --jobs 4 --emit-staticlib "$TMP_DIR/warm_ro_2.a" "$WS_DIR/big_a"
+  else
+    AR="$AR_WRAP_DIR/ar" PION_CACHE_DIR="$WARM_RO_CAS" "$PIONC" build --jobs 4 --emit-staticlib "$TMP_DIR/warm_ro_2.a" "$WS_DIR/big_a"
+  fi
   python3 -S - "$TMP_DIR/ref_writable.a" "$TMP_DIR/warm_ro_1.a" "$TMP_DIR/warm_ro_2.a" "$REAL_AR" <<'PY'
 import hashlib, subprocess, sys
 ref_p, a1_p, a2_p, ar_bin = sys.argv[1:5]
@@ -1528,29 +1571,13 @@ PY
   #          the full chunk publishes cleanly and matches the cold staticlib).
   #      (b) Pauses before linking and runs 6 asserted `PION_CACHE_MAX_MB=1`
   #          `pionc cache prune` calls to verify pinned repair survival.
-  REAL_QBE="${PION_QBE:-}"
-  if [ -z "$REAL_QBE" ] && [ -x "$(dirname "$PIONC")/qbe" ]; then
-    REAL_QBE="$(dirname "$PIONC")/qbe"
-  fi
-  if [ -n "$REAL_QBE" ] && [ -x "$REAL_QBE" ]; then
+  if [ -n "$SEED_QBE_WRAP" ]; then
     PUB_CAS="$TMP_DIR/cas_pub_lock"
     PUB_BAR="$TMP_DIR/pub_lock_bar"
-    mkdir -p "$PUB_CAS" "$PUB_BAR"
+    mkdir -p "$PUB_BAR"
+    cp -R "$SEED_CAS" "$PUB_CAS"
+    cp "$SEED_AR_A" "$TMP_DIR/pub_ref.a"
     mkfifo "$PUB_BAR/ready.fifo" "$PUB_BAR/release.fifo"
-    cat > "$TMP_DIR/qbe_pub_barrier.sh" <<QBEWRAP
-#!/bin/sh
-"$REAL_QBE" "\$@"
-_rc=\$?
-if [ "\$_rc" -eq 0 ] && [ -n "\${QBE_PUB_BARRIER:-}" ] && [ ! -f "\$QBE_PUB_BARRIER/fired" ]; then
-  : > "\$QBE_PUB_BARRIER/fired"
-  printf '%s\n' "\$\$" > "\$QBE_PUB_BARRIER/ready.fifo"
-  cat "\$QBE_PUB_BARRIER/release.fifo" > /dev/null
-fi
-exit \$_rc
-QBEWRAP
-    chmod +x "$TMP_DIR/qbe_pub_barrier.sh"
-    PION_QBE="$TMP_DIR/qbe_pub_barrier.sh" PION_CACHE_DIR="$PUB_CAS" \
-      "$PIONC" build --jobs 4 --emit-staticlib "$TMP_DIR/pub_ref.a" "$WS_DIR/big_a"
     PUB_TARGET_CK="$(python3 -S - "$PUB_CAS/obj" "$FIX_DIR" <<'PY'
 import os, sys
 sys.path.insert(0, sys.argv[2])
@@ -1566,7 +1593,7 @@ with open(p, "r+b") as f:
 print(ck)
 PY
 )"
-    QBE_PUB_BARRIER="$PUB_BAR" PION_QBE="$TMP_DIR/qbe_pub_barrier.sh" PION_CACHE_DIR="$PUB_CAS" \
+    QBE_PUB_BARRIER="$PUB_BAR" PION_QBE="$SEED_QBE_WRAP" PION_CACHE_DIR="$PUB_CAS" \
       "$PIONC" build --jobs 4 --emit-staticlib "$TMP_DIR/pub_healed.a" "$WS_DIR/big_a" >"$TMP_DIR/pub_heal.out" 2>"$TMP_DIR/pub_heal.err" &
     PUB_PID="$!"
     ACTIVE_FIFO_RELEASE="$PUB_BAR/release.fifo"
@@ -1629,9 +1656,14 @@ PY
   fi
   RACE_CAS="$TMP_DIR/cas_repub_race"
   RACE_BAR="$TMP_DIR/race_bar"
-  mkdir -p "$RACE_CAS" "$RACE_BAR"
+  mkdir -p "$RACE_BAR"
+  cp -R "$SEED_CAS" "$RACE_CAS"
   mkfifo "$RACE_BAR/ready.fifo" "$RACE_BAR/release.fifo"
-  PION_CACHE_DIR="$RACE_CAS" "$PIONC" build --jobs 4 -o "$TMP_DIR/race_ref" "$WS_DIR/app"
+  if [ -n "$SEED_QBE_WRAP" ]; then
+    PION_QBE="$SEED_QBE_WRAP" PION_CACHE_DIR="$RACE_CAS" "$PIONC" build --jobs 4 -o "$TMP_DIR/race_ref" "$WS_DIR/app"
+  else
+    PION_CACHE_DIR="$RACE_CAS" "$PIONC" build --jobs 4 -o "$TMP_DIR/race_ref" "$WS_DIR/app"
+  fi
   # Flip 1 byte in one indexed chunk of big_a (its key stays in index.tsv).
   python3 -S - "$RACE_CAS/obj" "$FIX_DIR" <<'PY'
 import os, sys
@@ -1653,11 +1685,20 @@ PY
   # Pause rebuild right before linking (after big_a repairs & republishes its
   # already-indexed bit-flipped chunk), run 6 deterministic low-quota prunes
   # asserting every prune exits 0, then release link and verify output.
-  UNIT_CC_CAS="$RACE_CAS" \
-  UNIT_CC_BARRIER="$RACE_BAR" \
-  CC="$CC_BARRIER" \
-  PION_CACHE_DIR="$RACE_CAS" \
-    "$PIONC" build --jobs 4 -o "$TMP_DIR/race_healed" "$WS_DIR/app" >"$TMP_DIR/race_healed.out" 2>"$TMP_DIR/race_healed.err" &
+  if [ -n "$SEED_QBE_WRAP" ]; then
+    PION_QBE="$SEED_QBE_WRAP" \
+    UNIT_CC_CAS="$RACE_CAS" \
+    UNIT_CC_BARRIER="$RACE_BAR" \
+    CC="$CC_BARRIER" \
+    PION_CACHE_DIR="$RACE_CAS" \
+      "$PIONC" build --jobs 4 -o "$TMP_DIR/race_healed" "$WS_DIR/app" >"$TMP_DIR/race_healed.out" 2>"$TMP_DIR/race_healed.err" &
+  else
+    UNIT_CC_CAS="$RACE_CAS" \
+    UNIT_CC_BARRIER="$RACE_BAR" \
+    CC="$CC_BARRIER" \
+    PION_CACHE_DIR="$RACE_CAS" \
+      "$PIONC" build --jobs 4 -o "$TMP_DIR/race_healed" "$WS_DIR/app" >"$TMP_DIR/race_healed.out" 2>"$TMP_DIR/race_healed.err" &
+  fi
   RACE_PID="$!"
   ACTIVE_FIFO_RELEASE="$RACE_BAR/release.fifo"
   ACTIVE_BG_PID="$RACE_PID"
