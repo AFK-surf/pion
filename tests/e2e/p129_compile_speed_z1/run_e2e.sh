@@ -26,6 +26,7 @@
 #      not at all when the target is given. Runs with any PION_TARGET in the
 #      caller's environment (it is unset first).
 set -eu
+. "$(dirname -- "$0")/../lib.sh"
 
 PIONC="${1:?usage: run_e2e.sh <pionc>}"
 ROOT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)
@@ -36,7 +37,8 @@ HELLO="$ROOT_DIR/tests/e2e/hello.pion"
 # PION_TARGET set it, for themselves.
 unset PION_TARGET || true
 TMP_DIR=$(mktemp -d)
-trap 'rm -rf "$TMP_DIR"' EXIT
+FIX_DIR="$TMP_DIR"
+trap 'rm -rf "$FIX_DIR"' EXIT
 CC_BIN="${CC:-cc}"
 UNAME_S=$(uname -s)
 
@@ -65,13 +67,14 @@ same() {
   fi
 }
 
-python3 -E "$DIR/gen_deep.py" "$TMP_DIR"
-[ "$(wc -l < "$TMP_DIR/deep.expected")" -eq 38 ] || { echo "FAIL: p129 gen_deep.py reference" >&2; exit 1; }
-[ "$(wc -c < "$TMP_DIR/deep.pion")" -gt 50000 ] || { echo "FAIL: p129 gen_deep.py source" >&2; exit 1; }
-cp "$DIR/binary.expected" "$DIR/scan.expected" "$TMP_DIR/"
+python3 -S -E "$DIR/gen_deep.py" "$FIX_DIR"
+[ "$(wc -l < "$FIX_DIR/deep.expected")" -eq 38 ] || { echo "FAIL: p129 gen_deep.py reference" >&2; exit 1; }
+[ "$(wc -c < "$FIX_DIR/deep.pion")" -gt 50000 ] || { echo "FAIL: p129 gen_deep.py source" >&2; exit 1; }
+cp "$DIR/binary.expected" "$DIR/scan.expected" "$FIX_DIR/"
 
 ASAN=0
-if CC="$CC_BIN" sh "$ROOT_DIR/scripts/san-rt.sh" address "$TMP_DIR/libpionrt_asan.a"; then
+PRE_ASAN="${PION_ASAN_RT_LIB:-${PION_RT_ASAN_LIB:-}}"
+if PION_ASAN_RT_LIB="$PRE_ASAN" CC="$CC_BIN" sh "$ROOT_DIR/scripts/san-rt.sh" address "$FIX_DIR/libpionrt_asan.a"; then
   ASAN=1
 elif [ "${PION_REQUIRE_SANITIZERS:-0}" = "1" ]; then
   echo "FAIL: p129 ASan required by PION_REQUIRE_SANITIZERS=1" >&2
@@ -85,13 +88,13 @@ fi
 HAVE_NODE=0
 command -v node >/dev/null 2>&1 && HAVE_NODE=1
 
-N=0
-for PROG in binary deep scan; do
+run_prog() {
+  PROG="$1"
   case "$PROG" in
-    deep) SRC="$TMP_DIR/deep.pion" ;;
+    deep) SRC="$FIX_DIR/deep.pion" ;;
     *) SRC="$DIR/$PROG.pion" ;;
   esac
-  REF="$TMP_DIR/$PROG.expected"
+  REF="$FIX_DIR/$PROG.expected"
   for MODE in dev release; do
     FLAG=""
     [ "$MODE" = "release" ] && FLAG="--release"
@@ -104,7 +107,7 @@ for PROG in binary deep scan; do
     if [ "$ASAN" -eq 1 ]; then
       fresh_cas
       "$PIONC" build $FLAG --emit-obj "$BASE.o" "$SRC"
-      "$CC_BIN" -fsanitize=address "$BASE.o" "$TMP_DIR/libpionrt_asan.a" -lm -lpthread -o "$BASE.asan"
+      "$CC_BIN" -fsanitize=address "$BASE.o" "$FIX_DIR/libpionrt_asan.a" -lm -lpthread -o "$BASE.asan"
       ASAN_OPTIONS="$ASAN_OPTS" "$BASE.asan" > "$BASE.asan.out" 2> "$BASE.asan.err" || { RC=$?; cat "$BASE.asan.err" >&2; echo "FAIL: p129 $PROG $MODE ASan exited $RC" >&2; exit 1; }
       no_stderr "$BASE.asan.err" "$PROG $MODE ASan"
       same "$REF" "$BASE.asan.out" "$PROG $MODE ASan"
@@ -118,44 +121,23 @@ for PROG in binary deep scan; do
     fi
     echo "p129 $PROG $MODE: native$( [ "$ASAN" -eq 1 ] && echo ' + ASan')$( [ "$HAVE_NODE" -eq 1 ] && [ "$PROG" != deep ] && echo ' + Wasm32') output equals the reference"
   done
-  N=$((N + 1))
-done
-[ "$N" -eq 3 ]
+}
 
-# 3. Target reuse. A `uname` shim on PATH counts host probes (`uname -sm`).
-mkdir -p "$TMP_DIR/shim" "$TMP_DIR/web" "$TMP_DIR/ws/src"
+# Hoist read-only fixtures for section 3 (target reuse).
 REAL_UNAME=$(command -v uname)
-cat > "$TMP_DIR/shim/uname" <<EOF
-#!/bin/sh
-[ "\$*" = "-sm" ] && echo probe >> "$TMP_DIR/uname.log"
-exec "$REAL_UNAME" "\$@"
+printf 'hello pion\n' > "$FIX_DIR/hello.expected"
+mkdir -p "$FIX_DIR/ws/src"
+cat > "$FIX_DIR/ws/pion.toml" <<'EOF'
+[package]
+name = "p129ws"
+version = "0.1.0"
 EOF
-chmod +x "$TMP_DIR/shim/uname"
-printf 'hello pion\n' > "$TMP_DIR/hello.expected"
-# probe <max> <label> <command...>: runs the command in a fresh CAS with the
-# shim first on PATH (its stdout in $TMP_DIR/probe.out) and fails when it
-# probed the host more than <max> times.
-probe() {
-  MAX=$1
-  LABEL=$2
-  shift 2
-  : > "$TMP_DIR/uname.log"
-  fresh_cas
-  PATH="$TMP_DIR/shim:$PATH" "$@" > "$TMP_DIR/probe.out"
-  PROBES=$(wc -l < "$TMP_DIR/uname.log" | tr -d ' ')
-  case "$PROBES" in
-    '' | *[!0-9]*) echo "FAIL: p129 $LABEL: bad probe count '$PROBES'" >&2; exit 1 ;;
-  esac
-  if [ "$PROBES" -gt "$MAX" ]; then
-    echo "FAIL: p129 $LABEL: $PROBES host probes, want at most $MAX" >&2
-    exit 1
-  fi
+cat > "$FIX_DIR/ws/src/main.pion" <<'EOF'
+pub fn main(world : World) -> Int {
+  io_println(world, "hello pion")
+  0
 }
-# run_hello <binary> <label>: the binary prints exactly the hello reference.
-run_hello() {
-  "$1" > "$1.out"
-  same "$TMP_DIR/hello.expected" "$1.out" "$2"
-}
+EOF
 
 # On POSIX, host detection uses in-process uname(2) (`pion_cli_uname_sm`), so
 # any `uname -sm` subprocess spawn is a regression. Only a Windows-built `pionc`
@@ -164,33 +146,6 @@ HOST_PROBE_MAX=0
 case "$("$REAL_UNAME" -s)" in
   MINGW* | MSYS* | CYGWIN*) HOST_PROBE_MAX=1 ;;
 esac
-
-probe "$HOST_PROBE_MAX" "build (host target)" "$PIONC" build -o "$TMP_DIR/h_default" "$HELLO"
-run_hello "$TMP_DIR/h_default" "build (host target)"
-probe "$HOST_PROBE_MAX" "build --release (host target)" "$PIONC" build --release -o "$TMP_DIR/h_release" "$HELLO"
-run_hello "$TMP_DIR/h_release" "build --release (host target)"
-probe "$HOST_PROBE_MAX" "run (host target)" "$PIONC" run "$HELLO"
-same "$TMP_DIR/hello.expected" "$TMP_DIR/probe.out" "run (host target)"
-
-# A package with pion.toml goes through the workspace build path.
-cat > "$TMP_DIR/ws/pion.toml" <<'EOF'
-[package]
-name = "p129ws"
-version = "0.1.0"
-EOF
-cat > "$TMP_DIR/ws/src/main.pion" <<'EOF'
-pub fn main(world : World) -> Int {
-  io_println(world, "hello pion")
-  0
-}
-EOF
-probe "$HOST_PROBE_MAX" "workspace build (host target)" "$PIONC" build -o "$TMP_DIR/h_ws" "$TMP_DIR/ws"
-run_hello "$TMP_DIR/h_ws" "workspace build (host target)"
-probe "$HOST_PROBE_MAX" "workspace run (host target)" "$PIONC" run "$TMP_DIR/ws"
-same "$TMP_DIR/hello.expected" "$TMP_DIR/probe.out" "workspace run (host target)"
-
-# The host target named explicitly and through PION_TARGET: no host
-# detection at all.
 HOST_T=$("$REAL_UNAME" -sm)
 case "$HOST_T" in
   Darwin*x86_64*) HOST_T=amd64_apple ;;
@@ -200,62 +155,130 @@ case "$HOST_T" in
   Linux*) HOST_T=amd64_sysv ;;
   *) HOST_T="" ;;
 esac
-if [ -n "$HOST_T" ]; then
-  probe 0 "build --target $HOST_T" "$PIONC" build --target "$HOST_T" -o "$TMP_DIR/h_explicit" "$HELLO"
-  run_hello "$TMP_DIR/h_explicit" "build --target $HOST_T"
-  probe 0 "PION_TARGET=$HOST_T build" env PION_TARGET="$HOST_T" "$PIONC" build -o "$TMP_DIR/h_env" "$HELLO"
-  run_hello "$TMP_DIR/h_env" "PION_TARGET=$HOST_T build"
-  probe 0 "workspace build --target $HOST_T" "$PIONC" build --target "$HOST_T" -o "$TMP_DIR/h_ws_explicit" "$TMP_DIR/ws"
-  run_hello "$TMP_DIR/h_ws_explicit" "workspace build --target $HOST_T"
-fi
 
-# --target wasm32 and PION_TARGET=wasm32 produce Wasm modules.
-probe 0 "build --target wasm32" "$PIONC" build --target wasm32 -o "$TMP_DIR/h.wasm" "$HELLO"
-probe 0 "PION_TARGET=wasm32 build" env PION_TARGET=wasm32 "$PIONC" build -o "$TMP_DIR/h_env.wasm" "$HELLO"
-probe 0 "workspace build --target wasm32" "$PIONC" build --target wasm32 -o "$TMP_DIR/h_ws.wasm" "$TMP_DIR/ws"
-for W in h.wasm h_env.wasm h_ws.wasm; do
-  if [ "$(od -An -tx1 -N4 "$TMP_DIR/$W" | tr -d ' \n')" != "0061736d" ]; then
-    echo "FAIL: p129 $W is not a Wasm module" >&2
-    exit 1
+# 3. Target reuse. A `uname` shim on PATH counts host probes (`uname -sm`),
+# isolated inside this group's $TMP_DIR.
+run_target_reuse() {
+  mkdir -p "$TMP_DIR/shim" "$TMP_DIR/web"
+  cat > "$TMP_DIR/shim/uname" <<EOF
+#!/bin/sh
+[ "\$*" = "-sm" ] && echo probe >> "$TMP_DIR/uname.log"
+exec "$REAL_UNAME" "\$@"
+EOF
+  chmod +x "$TMP_DIR/shim/uname"
+  # probe <max> <label> <command...>: runs the command in a fresh CAS with the
+  # shim first on PATH (its stdout in $TMP_DIR/probe.out) and fails when it
+  # probed the host more than <max> times.
+  probe() {
+    MAX=$1
+    LABEL=$2
+    shift 2
+    : > "$TMP_DIR/uname.log"
+    fresh_cas
+    PATH="$TMP_DIR/shim:$PATH" "$@" > "$TMP_DIR/probe.out"
+    PROBES=$(wc -l < "$TMP_DIR/uname.log" | tr -d ' ')
+    case "$PROBES" in
+      '' | *[!0-9]*) echo "FAIL: p129 $LABEL: bad probe count '$PROBES'" >&2; exit 1 ;;
+    esac
+    if [ "$PROBES" -gt "$MAX" ]; then
+      echo "FAIL: p129 $LABEL: $PROBES host probes, want at most $MAX" >&2
+      exit 1
+    fi
+  }
+  # run_hello <binary> <label>: the binary prints exactly the hello reference.
+  run_hello() {
+    "$1" > "$1.out"
+    same "$FIX_DIR/hello.expected" "$1.out" "$2"
+  }
+
+  probe "$HOST_PROBE_MAX" "build (host target)" "$PIONC" build -o "$TMP_DIR/h_default" "$HELLO"
+  run_hello "$TMP_DIR/h_default" "build (host target)"
+  probe "$HOST_PROBE_MAX" "build --release (host target)" "$PIONC" build --release -o "$TMP_DIR/h_release" "$HELLO"
+  run_hello "$TMP_DIR/h_release" "build --release (host target)"
+  probe "$HOST_PROBE_MAX" "run (host target)" "$PIONC" run "$HELLO"
+  same "$FIX_DIR/hello.expected" "$TMP_DIR/probe.out" "run (host target)"
+
+  # A package with pion.toml goes through the workspace build path.
+  probe "$HOST_PROBE_MAX" "workspace build (host target)" "$PIONC" build -o "$TMP_DIR/h_ws" "$FIX_DIR/ws"
+  run_hello "$TMP_DIR/h_ws" "workspace build (host target)"
+  probe "$HOST_PROBE_MAX" "workspace run (host target)" "$PIONC" run "$FIX_DIR/ws"
+  same "$FIX_DIR/hello.expected" "$TMP_DIR/probe.out" "workspace run (host target)"
+
+  # The host target named explicitly and through PION_TARGET: no host
+  # detection at all.
+  if [ -n "$HOST_T" ]; then
+    probe 0 "build --target $HOST_T" "$PIONC" build --target "$HOST_T" -o "$TMP_DIR/h_explicit" "$HELLO"
+    run_hello "$TMP_DIR/h_explicit" "build --target $HOST_T"
+    probe 0 "PION_TARGET=$HOST_T build" env PION_TARGET="$HOST_T" "$PIONC" build -o "$TMP_DIR/h_env" "$HELLO"
+    run_hello "$TMP_DIR/h_env" "PION_TARGET=$HOST_T build"
+    probe 0 "workspace build --target $HOST_T" "$PIONC" build --target "$HOST_T" -o "$TMP_DIR/h_ws_explicit" "$FIX_DIR/ws"
+    run_hello "$TMP_DIR/h_ws_explicit" "workspace build --target $HOST_T"
   fi
-done
-if [ "$HAVE_NODE" -eq 1 ]; then
-  for W in h h_env h_ws; do
-    node "$WASM_RT" "$TMP_DIR/$W.wasm" > "$TMP_DIR/$W.wout" 2> "$TMP_DIR/$W.werr" || { RC=$?; cat "$TMP_DIR/$W.werr" >&2; echo "FAIL: p129 $W.wasm exited $RC" >&2; exit 1; }
-    no_stderr "$TMP_DIR/$W.werr" "$W.wasm"
-    same "$TMP_DIR/hello.expected" "$TMP_DIR/$W.wout" "$W.wasm"
+
+  # --target wasm32 and PION_TARGET=wasm32 produce Wasm modules.
+  probe 0 "build --target wasm32" "$PIONC" build --target wasm32 -o "$TMP_DIR/h.wasm" "$HELLO"
+  probe 0 "PION_TARGET=wasm32 build" env PION_TARGET=wasm32 "$PIONC" build -o "$TMP_DIR/h_env.wasm" "$HELLO"
+  probe 0 "workspace build --target wasm32" "$PIONC" build --target wasm32 -o "$TMP_DIR/h_ws.wasm" "$FIX_DIR/ws"
+  for W in h.wasm h_env.wasm h_ws.wasm; do
+    if [ "$(od -An -tx1 -N4 "$TMP_DIR/$W" | tr -d ' \n')" != "0061736d" ]; then
+      echo "FAIL: p129 $W is not a Wasm module" >&2
+      exit 1
+    fi
   done
-  probe 0 "run --target wasm32" "$PIONC" run --target wasm32 "$HELLO"
-  same "$TMP_DIR/hello.expected" "$TMP_DIR/probe.out" "run --target wasm32"
-fi
+  if [ "$HAVE_NODE" -eq 1 ]; then
+    for W in h h_env h_ws; do
+      node "$WASM_RT" "$TMP_DIR/$W.wasm" > "$TMP_DIR/$W.wout" 2> "$TMP_DIR/$W.werr" || { RC=$?; cat "$TMP_DIR/$W.werr" >&2; echo "FAIL: p129 $W.wasm exited $RC" >&2; exit 1; }
+      no_stderr "$TMP_DIR/$W.werr" "$W.wasm"
+      same "$FIX_DIR/hello.expected" "$TMP_DIR/$W.wout" "$W.wasm"
+    done
+    probe 0 "run --target wasm32" "$PIONC" run --target wasm32 "$HELLO"
+    same "$FIX_DIR/hello.expected" "$TMP_DIR/probe.out" "run --target wasm32"
+  fi
 
-# --emit-web-rt with a non-wasm target is rejected before anything is written.
-cp "$HELLO" "$TMP_DIR/web/hello.pion"
-for T in "" "${HOST_T:-amd64_sysv}" amd64_sysv; do
+  # --emit-web-rt with a non-wasm target is rejected before anything is written.
+  cp "$HELLO" "$TMP_DIR/web/hello.pion"
+  for T in "" "${HOST_T:-amd64_sysv}" amd64_sysv; do
+    fresh_cas
+    set +e
+    if [ -n "$T" ]; then
+      (cd "$TMP_DIR/web" && "$PIONC" build --target "$T" --emit-web-rt -o out hello.pion) > "$TMP_DIR/web.out" 2> "$TMP_DIR/web.err"
+    else
+      (cd "$TMP_DIR/web" && "$PIONC" build --emit-web-rt -o out hello.pion) > "$TMP_DIR/web.out" 2> "$TMP_DIR/web.err"
+    fi
+    RC=$?
+    set -e
+    if [ "$RC" -ne 1 ] || [ "$(cat "$TMP_DIR/web.err")" != "error: --emit-web-rt requires --target wasm32" ]; then
+      cat "$TMP_DIR/web.err" >&2
+      echo "FAIL: p129 --emit-web-rt with target '${T:-host}' exited $RC, want 1 and the wasm32 diagnostic" >&2
+      exit 1
+    fi
+    if [ "$(ls "$TMP_DIR/web")" != "hello.pion" ]; then
+      ls -la "$TMP_DIR/web" >&2
+      echo "FAIL: p129 rejected --emit-web-rt wrote files" >&2
+      exit 1
+    fi
+  done
   fresh_cas
-  set +e
-  if [ -n "$T" ]; then
-    (cd "$TMP_DIR/web" && "$PIONC" build --target "$T" --emit-web-rt -o out hello.pion) > "$TMP_DIR/web.out" 2> "$TMP_DIR/web.err"
-  else
-    (cd "$TMP_DIR/web" && "$PIONC" build --emit-web-rt -o out hello.pion) > "$TMP_DIR/web.out" 2> "$TMP_DIR/web.err"
-  fi
-  RC=$?
-  set -e
-  if [ "$RC" -ne 1 ] || [ "$(cat "$TMP_DIR/web.err")" != "error: --emit-web-rt requires --target wasm32" ]; then
-    cat "$TMP_DIR/web.err" >&2
-    echo "FAIL: p129 --emit-web-rt with target '${T:-host}' exited $RC, want 1 and the wasm32 diagnostic" >&2
-    exit 1
-  fi
-  if [ "$(ls "$TMP_DIR/web")" != "hello.pion" ]; then
-    ls -la "$TMP_DIR/web" >&2
-    echo "FAIL: p129 rejected --emit-web-rt wrote files" >&2
-    exit 1
-  fi
-done
-fresh_cas
-(cd "$TMP_DIR/web" && env PION_TARGET=wasm32 "$PIONC" build --emit-web-rt -o out.wasm hello.pion)
-test -s "$TMP_DIR/web/out.wasm" || { echo "FAIL: p129 PION_TARGET=wasm32 --emit-web-rt wrote no module" >&2; exit 1; }
-test -s "$TMP_DIR/web/pion_wasm_rt_web.mjs" || { echo "FAIL: p129 PION_TARGET=wasm32 --emit-web-rt wrote no runtime" >&2; exit 1; }
-echo "p129 target reuse: host / explicit / PION_TARGET / wasm32 build and run (single file and pion.toml package), --emit-web-rt accept and reject paths, host probes bounded"
+  (cd "$TMP_DIR/web" && env PION_TARGET=wasm32 "$PIONC" build --emit-web-rt -o out.wasm hello.pion)
+  test -s "$TMP_DIR/web/out.wasm" || { echo "FAIL: p129 PION_TARGET=wasm32 --emit-web-rt wrote no module" >&2; exit 1; }
+  test -s "$TMP_DIR/web/pion_wasm_rt_web.mjs" || { echo "FAIL: p129 PION_TARGET=wasm32 --emit-web-rt wrote no runtime" >&2; exit 1; }
+  echo "p129 target reuse: host / explicit / PION_TARGET / wasm32 build and run (single file and pion.toml package), --emit-web-rt accept and reject paths, host probes bounded"
+}
+
+p129_group_a() {
+  N=0
+  for PROG in deep scan; do
+    run_prog "$PROG"
+    N=$((N + 1))
+  done
+  [ "$N" -eq 2 ]
+}
+
+p129_group_b() {
+  run_prog binary
+  run_target_reuse
+}
+
+e2e_pair p129_group_a p129_group_b
 
 echo "PASS: p129_compile_speed_z1"

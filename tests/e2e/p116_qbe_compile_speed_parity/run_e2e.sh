@@ -42,6 +42,7 @@
 #      Darwin (ld64 gives every link a new LC_UUID), the same binary, printing ref.py's
 #      output; Wasm32 and ASan dev / --release print it too.
 set -eu
+. "$(dirname -- "$0")/../lib.sh"
 
 PIONC="${1:?usage: run_e2e.sh <pionc>}"
 ROOT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)
@@ -49,9 +50,10 @@ DIR="$ROOT_DIR/tests/e2e/p116_qbe_compile_speed_parity"
 QBE="${PION_QBE:-$ROOT_DIR/out/qbe}"
 CC_BIN="${CC:-cc}"
 TMP_DIR=$(mktemp -d)
-trap 'rm -rf "$TMP_DIR"' EXIT
-export PION_CACHE_DIR="$TMP_DIR/cas"
-mkdir -p "$PION_CACHE_DIR"
+FIX_DIR="$TMP_DIR"
+trap 'rm -rf "$FIX_DIR"' EXIT
+export PION_CACHE_DIR="$FIX_DIR/cas"
+mkdir -p "$PION_CACHE_DIR" "$FIX_DIR/fix" "$FIX_DIR/cfg" "$FIX_DIR/pre"
 
 if [ ! -x "$QBE" ]; then
   echo "FAIL: QBE binary not found at $QBE" >&2
@@ -62,8 +64,13 @@ fail() {
   exit 1
 }
 
-F="$TMP_DIR/fix"
-python3 -E "$DIR/gen_il.py" "$F"
+F="$FIX_DIR/fix"
+PROG="$DIR/prog"
+python3 -S -E "$DIR/gen_il.py" "$F"
+python3 -S -E "$ROOT_DIR/tests/e2e/p114_qbe_jtbl_edge_spill/gen_cfg.py" "$FIX_DIR/cfg"
+cp "$FIX_DIR/cfg/cfg.ssa" "$F/jtbl_cfg.ssa"
+python3 -S -E "$DIR/ref.py" > "$FIX_DIR/prog.want"
+[ "$(wc -l < "$FIX_DIR/prog.want" | tr -d ' ')" -eq 7 ] || fail "ref.py output has the wrong length"
 
 HOST_S="$(uname -s)"
 HOST_M="$(uname -m)"
@@ -80,41 +87,247 @@ if [ "$HT" = arm64_apple ] && [ "${PION_OFFLOAD_ONLY:-0}" = 1 ]; then
   HOST_CHECKS=0
 fi
 
+HAVE_NODE=0
+command -v node >/dev/null 2>&1 && HAVE_NODE=1
+
+# Hoist many_phis.ssa generation so section 3 always sees it.
+python3 -S -E - "$F" <<'PYEOF'
+import os, sys
+fdir = sys.argv[1]
+lines = [
+    "export function l $many_phis(l %n, l %seed) {",
+    "@start",
+]
+N = 72
+for k in range(N):
+    lines.append(f"\t%init{k} =l add %seed, {k + 1}")
+lines += [
+    "\tjmp @loop",
+    "@loop",
+    "\t%i =l phi @start 0, @body %i1",
+]
+for k in range(N):
+    lines.append(f"\t%v{k} =l phi @start %init{k}, @body %u{k}")
+lines += [
+    "\t%cond =w csltl %i, %n",
+    "\tjnz %cond, @body, @done",
+    "@body",
+    "\t%i1 =l add %i, 1",
+]
+for k in range(N):
+    nxt = (k + 1) % N
+    lines.append(f"\t%u{k} =l add %v{k}, %v{nxt}")
+lines += [
+    "\tjmp @loop",
+    "@done",
+    "\t%acc0 =l copy %v0",
+]
+for k in range(1, N):
+    lines.append(f"\t%acc{k} =l add %acc{k-1}, %v{k}")
+lines += [
+    f"\tret %acc{N-1}",
+    "}",
+]
+open(os.path.join(fdir, "many_phis.ssa"), "w").write("\n".join(lines) + "\n")
+PYEOF
+
+# Hoist sanitizer probes and ASan runtime archive once before e2e_pair.
+DRV_SAN=""
 if [ "$HOST_CHECKS" = 1 ]; then
-# 1a. Rejected inputs: exit status 1 and exactly one diagnostic line.
-NERR=0
-while IFS="$(printf '\t')" read -r name want; do
-  [ -n "$name" ] || continue
-  set +e
-  (cd "$F" && "$QBE" -o /dev/null "$name") > "$TMP_DIR/err.out" 2> "$TMP_DIR/err.txt"
-  rc=$?
-  set -e
-  [ "$rc" -eq 1 ] || fail "$name: exit $rc, want 1"
-  [ ! -s "$TMP_DIR/err.out" ] || fail "$name: unexpected stdout"
-  printf '%s\n' "$want" > "$TMP_DIR/err.want"
-  if ! cmp -s "$TMP_DIR/err.want" "$TMP_DIR/err.txt"; then
-    diff -u "$TMP_DIR/err.want" "$TMP_DIR/err.txt" >&2 || true
-    fail "$name: wrong diagnostic"
+  if printf 'int main(void){return 0;}\n' | "$CC_BIN" -x c - -fsanitize=undefined,alignment -fno-sanitize-recover=all \
+    -o "$FIX_DIR/drv_probe" 2>/dev/null && "$FIX_DIR/drv_probe"; then
+    DRV_SAN="-fsanitize=undefined,alignment -fno-sanitize-recover=all"
+  elif [ "${PION_REQUIRE_SANITIZERS:-0}" = 1 ]; then
+    fail "needs UBSan for the C driver (PION_REQUIRE_SANITIZERS=1) but $CC_BIN cannot build one"
   fi
-  NERR=$((NERR + 1))
-done < "$F/err_expect.txt"
-[ "$NERR" -eq 4 ] || fail "checked $NERR rejected inputs, want 4"
-echo "p116 lexer: 4 rejected inputs, exact diagnostics"
+fi
+ASAN=0
+if printf 'int main(void){return 0;}\n' | "$CC_BIN" -x c - -fsanitize=address -o "$FIX_DIR/asan_probe" 2>/dev/null \
+  && "$FIX_DIR/asan_probe"; then
+  ASAN=1
+elif [ "${PION_REQUIRE_SANITIZERS:-0}" = 1 ]; then
+  fail "needs ASan (PION_REQUIRE_SANITIZERS=1) but $CC_BIN cannot build one"
+else
+  echo "NOTE: $CC_BIN -fsanitize=address unavailable; skipping p116 ASan checks"
+fi
+SAN_FLAGS=""
+if [ "$ASAN" = 1 ] && printf 'int main(void){return 0;}\n' | "$CC_BIN" -x c - -fsanitize=address,undefined \
+  -fno-sanitize-recover=all -o "$FIX_DIR/ubsan_probe" 2>/dev/null && "$FIX_DIR/ubsan_probe"; then
+  SAN_FLAGS="-fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer"
+elif [ "${PION_REQUIRE_SANITIZERS:-0}" = 1 ]; then
+  fail "needs ASan+UBSan (PION_REQUIRE_SANITIZERS=1) but $CC_BIN cannot build one"
+fi
+if [ "$HOST_CHECKS" = 1 ] && [ "$ASAN" = 1 ]; then
+  PRE_ASAN="${PION_ASAN_RT_LIB:-${PION_RT_ASAN_LIB:-}}"
+  PION_ASAN_RT_LIB="$PRE_ASAN" CC="$CC_BIN" sh "$ROOT_DIR/scripts/san-rt.sh" address "$FIX_DIR/libpionrt_asan.a"
+fi
 
-# 1b. --obj-batch == one --obj run per file (the lookahead is per input).
-for T in amd64_sysv arm64_apple; do
-  "$QBE" -t "$T" --obj-batch "$F/lexa.ssa" "$TMP_DIR/ba_$T.o" "$F/lexb.ssa" "$TMP_DIR/bb_$T.o" "$F/lex.ssa" "$TMP_DIR/bl_$T.o"
-  "$QBE" -t "$T" --obj -o "$TMP_DIR/sa_$T.o" "$F/lexa.ssa"
-  "$QBE" -t "$T" --obj -o "$TMP_DIR/sb_$T.o" "$F/lexb.ssa"
-  "$QBE" -t "$T" --obj -o "$TMP_DIR/sl_$T.o" "$F/lex.ssa"
-  for x in a b l; do
-    cmp "$TMP_DIR/b${x}_$T.o" "$TMP_DIR/s${x}_$T.o" || fail "$T --obj-batch object $x differs from --obj"
+check_prog() { # $1 label, $2 output
+  if ! cmp -s "$FIX_DIR/prog.want" "$2"; then
+    diff -u "$FIX_DIR/prog.want" "$2" >&2 || true
+    fail "prog $1"
+  fi
+}
+cas_digest() { # every SSA unit and object of a CAS: relative path, size, SHA-256
+  python3 -S -E - "$1" <<'PYEOF'
+import hashlib, os, sys
+root = sys.argv[1]
+rows = []
+for sub in ('ssa', 'obj'):
+    for dp, _, fs in os.walk(os.path.join(root, sub)):
+        for f in fs:
+            if '.tmp.' in f:
+                raise SystemExit(f"FAIL: p116 temporary file left in the CAS: {f}")
+            p = os.path.join(dp, f)
+            rows.append((os.path.relpath(p, root), os.path.getsize(p), hashlib.sha256(open(p, 'rb').read()).hexdigest()))
+n_ssa = sum(r[0].startswith('ssa' + os.sep) for r in rows)
+n_obj = sum(r[0].startswith('obj' + os.sep) and r[0].endswith('.o') for r in rows)
+n_man = sum(r[0].startswith('obj' + os.sep) and r[0].endswith('.objs') for r in rows)
+if n_ssa != 4 or n_obj != 4 or n_man != 4:
+    raise SystemExit(f"FAIL: p116 CAS holds {[r[0] for r in rows]}, want 4 SSA units, 4 objects and 4 unit manifests")
+for r in sorted(rows):
+    print(*r)
+PYEOF
+}
+
+run_prog_mode() {
+  MODE="$1"
+  FLAG=""
+  [ "$MODE" = release ] && FLAG="--release"
+  if [ "$HOST_CHECKS" = 0 ]; then
+    "$PIONC" build $FLAG --emit-ssa "$F/prog_$MODE.ssa" -o "$TMP_DIR/prog_ssa_$MODE" "$PROG"
+    return 0
+  fi
+  for J in 1 2 4 8; do
+    rm -rf "$TMP_DIR/cas_j"
+    mkdir -p "$TMP_DIR/cas_j"
+    PION_KEEP_NATIVE_SSA=1 PION_CACHE_DIR="$TMP_DIR/cas_j" "$PIONC" build $FLAG --jobs "$J" -o "$TMP_DIR/prog_${MODE}_$J" "$PROG"
+    N=$(find "$TMP_DIR/cas_j/ssa" -name '*.ssa' -type f | wc -l | tr -d ' ')
+    [ "$N" -eq 4 ] || fail "prog $MODE --jobs $J: $N CAS SSA units, want 4"
+    "$TMP_DIR/prog_${MODE}_$J" > "$TMP_DIR/prog_${MODE}_$J.out"
+    check_prog "$MODE --jobs $J" "$TMP_DIR/prog_${MODE}_$J.out"
+    cas_digest "$TMP_DIR/cas_j" > "$TMP_DIR/cas_${MODE}_$J.txt"
+    cmp "$TMP_DIR/cas_${MODE}_1.txt" "$TMP_DIR/cas_${MODE}_$J.txt" || fail "prog $MODE: --jobs $J CAS units differ from --jobs 1"
+    # Two ld64 links of the same objects differ (LC_UUID); ELF links are byte-stable.
+    if [ "$HOST_S" != Darwin ]; then
+      cmp "$TMP_DIR/prog_${MODE}_1" "$TMP_DIR/prog_${MODE}_$J" || fail "prog $MODE: --jobs $J binary differs from --jobs 1"
+    fi
   done
-done
-echo "p116 lexer: --obj-batch == per-file --obj (amd64_sysv, arm64_apple)"
+  if [ "$HOST_S" != Darwin ]; then
+    echo "p116 prog native $MODE: --jobs 1/2/4/8 identical binaries and CAS units (4 SSA + 4 objects + 4 manifests), output == ref.py"
+  else
+    echo "p116 prog native $MODE: --jobs 1/2/4/8 identical CAS units (4 SSA + 4 objects + 4 manifests), output == ref.py"
+  fi
+  "$PIONC" build $FLAG --emit-ssa "$F/prog_$MODE.ssa" -o "$TMP_DIR/prog_ssa_$MODE" "$PROG"
+  "$TMP_DIR/prog_ssa_$MODE" > "$TMP_DIR/prog_ssa_$MODE.out"
+  check_prog "$MODE --emit-ssa" "$TMP_DIR/prog_ssa_$MODE.out"
+  grep -q '^[[:space:]]*jtbl ' "$F/prog_$MODE.ssa" || fail "prog $MODE SSA has no jtbl"
+  if [ "$HAVE_NODE" = 1 ]; then
+    "$PIONC" build $FLAG --target wasm32 -o "$TMP_DIR/prog_$MODE.wasm" "$PROG"
+    node "$ROOT_DIR/runtime/pion_wasm_rt.mjs" "$TMP_DIR/prog_$MODE.wasm" > "$TMP_DIR/prog_w$MODE.out"
+    check_prog "wasm32 $MODE" "$TMP_DIR/prog_w$MODE.out"
+    echo "p116 prog wasm32 $MODE: output == ref.py"
+  else
+    echo "NOTE: node unavailable; skipping p116 Wasm32 $MODE check"
+  fi
+  if [ "$ASAN" = 1 ]; then
+    "$PIONC" build $FLAG --emit-obj "$TMP_DIR/prog.o" "$PROG"
+    "$CC_BIN" -fsanitize=address "$TMP_DIR/prog.o" "$FIX_DIR/libpionrt_asan.a" -lm -lpthread -o "$TMP_DIR/prog_asan"
+    ASAN_OPTIONS=detect_leaks=0 "$TMP_DIR/prog_asan" > "$TMP_DIR/prog_asan.out"
+    check_prog "ASan $MODE" "$TMP_DIR/prog_asan.out"
+    echo "p116 prog ASan $MODE: output == ref.py"
+  fi
+}
 
-# 1b2. Adjacent / whitespace float literals, pipe streaming, and loadopt rollback tmp-relocation alias parity.
-python3 -E - "$QBE" "$TMP_DIR" "$HOST_S" <<'PYEOF'
+build_checking_qbe() {
+  python3 -S -E "$DIR/mkcheck.py" "$ROOT_DIR/vendor/qbe" "$FIX_DIR/cq"
+  printf '#define Deftgt T_amd64_sysv\n' > "$FIX_DIR/cq/config.h"
+  echo "p116 checking QBE sanitizers: ${SAN_FLAGS:-<none>}"
+  if [ -n "$SAN_FLAGS" ] && [ -n "${PION_QBE_SAN_DIR:-}" ] && [ -d "$PION_QBE_SAN_DIR/obj" ]; then
+    # mkcheck.py modifies only live.c, ssa.c and arm64/macho.c: compile those 3
+    # and link with the prebuilt ASan+UBSan QBE objects for all other units.
+    CQ_CC="$CC_BIN"
+    [ -f "$PION_QBE_SAN_DIR/qbe.cc" ] && CQ_CC="$(cat "$PION_QBE_SAN_DIR/qbe.cc")"
+    CQ_OBJS=""
+    for O in "$PION_QBE_SAN_DIR"/obj/*.o; do
+      case "$O" in
+        */live.c.o|*/ssa.c.o|*/arm64_macho.c.o) continue ;;
+      esac
+      CQ_OBJS="$CQ_OBJS $O"
+    done
+    # The three compiles are independent: run them side by side (3 processes,
+    # each waited for by its own PID; any failure fails the suite).
+    CQ_PIDS=""
+    for f in live.c ssa.c arm64/macho.c; do
+      O="$FIX_DIR/cq/$(printf '%s' "$f" | tr / _).o"
+      "$CQ_CC" -std=c99 -O0 -g -w $SAN_FLAGS -I "$PION_QBE_SAN_DIR" -I "$FIX_DIR/cq" -c "$FIX_DIR/cq/$f" -o "$O" &
+      CQ_PIDS="$CQ_PIDS $!"
+      CQ_OBJS="$CQ_OBJS $O"
+    done
+    CQ_RC=0
+    for P in $CQ_PIDS; do wait "$P" || CQ_RC=1; done
+    [ "$CQ_RC" = 0 ] || fail "checking QBE: a compile failed"
+    "$CQ_CC" $SAN_FLAGS $CQ_OBJS -o "$FIX_DIR/cq/qbe"
+  else
+    python3 -S -E - "$CC_BIN" "$SAN_FLAGS" "$FIX_DIR/cq" <<'PYEOF'
+import glob, os, subprocess, sys
+from concurrent.futures import ThreadPoolExecutor
+cc, san_str, cq = sys.argv[1:4]
+san = san_str.split() if san_str else []
+srcs = sorted(os.path.relpath(p, cq) for pat in ("*.c", "amd64/*.c", "arm64/*.c", "rv64/*.c")
+              for p in glob.glob(os.path.join(cq, pat)))
+jobs = min(os.cpu_count() or 1, 8)
+def build(f):
+    o = os.path.join(cq, f.replace("/", "_") + ".o")
+    r = subprocess.run([cc, "-std=c99", "-O0", "-g", "-w", *san, "-I", cq, "-c", os.path.join(cq, f), "-o", o])
+    if r.returncode != 0:
+        raise SystemExit(1)
+    return o
+with ThreadPoolExecutor(max_workers=jobs) as pool:
+    objs = list(pool.map(build, srcs))
+r = subprocess.run([cc, *san, *objs, "-o", os.path.join(cq, "qbe")])
+if r.returncode != 0:
+    raise SystemExit(1)
+PYEOF
+  fi
+}
+
+p116_group_a() {
+  if [ "$HOST_CHECKS" = 1 ]; then
+    # 1a. Rejected inputs: exit status 1 and exactly one diagnostic line.
+    NERR=0
+    while IFS="$(printf '\t')" read -r name want; do
+      [ -n "$name" ] || continue
+      set +e
+      (cd "$F" && "$QBE" -o /dev/null "$name") > "$TMP_DIR/err.out" 2> "$TMP_DIR/err.txt"
+      rc=$?
+      set -e
+      [ "$rc" -eq 1 ] || fail "$name: exit $rc, want 1"
+      [ ! -s "$TMP_DIR/err.out" ] || fail "$name: unexpected stdout"
+      printf '%s\n' "$want" > "$TMP_DIR/err.want"
+      if ! cmp -s "$TMP_DIR/err.want" "$TMP_DIR/err.txt"; then
+        diff -u "$TMP_DIR/err.want" "$TMP_DIR/err.txt" >&2 || true
+        fail "$name: wrong diagnostic"
+      fi
+      NERR=$((NERR + 1))
+    done < "$F/err_expect.txt"
+    [ "$NERR" -eq 4 ] || fail "checked $NERR rejected inputs, want 4"
+    echo "p116 lexer: 4 rejected inputs, exact diagnostics"
+
+    # 1b. --obj-batch == one --obj run per file (the lookahead is per input).
+    for T in amd64_sysv arm64_apple; do
+      "$QBE" -t "$T" --obj-batch "$F/lexa.ssa" "$TMP_DIR/ba_$T.o" "$F/lexb.ssa" "$TMP_DIR/bb_$T.o" "$F/lex.ssa" "$TMP_DIR/bl_$T.o"
+      "$QBE" -t "$T" --obj -o "$TMP_DIR/sa_$T.o" "$F/lexa.ssa"
+      "$QBE" -t "$T" --obj -o "$TMP_DIR/sb_$T.o" "$F/lexb.ssa"
+      "$QBE" -t "$T" --obj -o "$TMP_DIR/sl_$T.o" "$F/lex.ssa"
+      for x in a b l; do
+        cmp "$TMP_DIR/b${x}_$T.o" "$TMP_DIR/s${x}_$T.o" || fail "$T --obj-batch object $x differs from --obj"
+      done
+    done
+    echo "p116 lexer: --obj-batch == per-file --obj (amd64_sysv, arm64_apple)"
+
+    # 1b2. Adjacent / whitespace float literals, pipe streaming, and loadopt rollback tmp-relocation alias parity.
+    python3 -S -E - "$QBE" "$TMP_DIR" "$HOST_S" <<'PYEOF'
 import os, select, subprocess, sys, time
 
 qbe, tmp, host_s = sys.argv[1], sys.argv[2], sys.argv[3]
@@ -207,50 +420,10 @@ if host_s in ("Linux", "Darwin"):
 print("p116 extra: adjacent/ws floats, loadopt tmp-reloc alias parity (5 targets), pipe streaming OK")
 PYEOF
 
-fi
-
-# 1b3. >64 live phis on a loop header (union_succ_in fallback) + -d L/-d S/-d R smoke across 5 targets.
-python3 -E - "$QBE" "$TMP_DIR" "$HOST_CHECKS" <<'PYEOF'
+    # 1b3. >64 live phis on a loop header (union_succ_in fallback) + -d L/-d S/-d R smoke across 5 targets.
+    python3 -S -E - "$QBE" "$F/many_phis.ssa" "$TMP_DIR" <<'PYEOF'
 import os, subprocess, sys
-qbe, tmp, host_checks = sys.argv[1:]
-lines = [
-    "export function l $many_phis(l %n, l %seed) {",
-    "@start",
-]
-N = 72
-for k in range(N):
-    lines.append(f"\t%init{k} =l add %seed, {k + 1}")
-lines += [
-    "\tjmp @loop",
-    "@loop",
-    "\t%i =l phi @start 0, @body %i1",
-]
-for k in range(N):
-    lines.append(f"\t%v{k} =l phi @start %init{k}, @body %u{k}")
-lines += [
-    "\t%cond =w csltl %i, %n",
-    "\tjnz %cond, @body, @done",
-    "@body",
-    "\t%i1 =l add %i, 1",
-]
-for k in range(N):
-    nxt = (k + 1) % N
-    lines.append(f"\t%u{k} =l add %v{k}, %v{nxt}")
-lines += [
-    "\tjmp @loop",
-    "@done",
-    "\t%acc0 =l copy %v0",
-]
-for k in range(1, N):
-    lines.append(f"\t%acc{k} =l add %acc{k-1}, %v{k}")
-lines += [
-    f"\tret %acc{N-1}",
-    "}",
-]
-p = os.path.join(tmp, "many_phis.ssa")
-open(p, "w").write("\n".join(lines) + "\n")
-if host_checks == "0":
-    sys.exit(0)
+qbe, p, tmp = sys.argv[1:4]
 for tgt in ("amd64_sysv", "arm64_apple", "arm64", "amd64_win", "arm64_win"):
     r = subprocess.run([qbe, "-t", tgt, "--obj", p, "-o", os.path.join(tmp, f"mp_{tgt}.o")],
                        capture_output=True, text=True)
@@ -264,159 +437,56 @@ for flag in ("L", "S", "R"):
 print("p116 many_phis: 72 live loop phis (5 --obj targets + -d L/S/R) OK")
 PYEOF
 
-if [ "$HOST_CHECKS" = 1 ]; then
-# 1c + 2. Host execution against the C references.
-EXPECT_RUN="lex 40
+    # 1c + 2. Host execution against the C references.
+    EXPECT_RUN="lex 40
 multifile 59
 flow 14673
 total 14772 bad 0"
-# The C driver itself runs under UBSan (alignment included, first report fatal) when available.
-DRV_SAN=""
-if printf 'int main(void){return 0;}\n' | "$CC_BIN" -x c - -fsanitize=undefined,alignment -fno-sanitize-recover=all \
-  -o "$TMP_DIR/drv_probe" 2>/dev/null && "$TMP_DIR/drv_probe"; then
-  DRV_SAN="-fsanitize=undefined,alignment -fno-sanitize-recover=all"
-elif [ "${PION_REQUIRE_SANITIZERS:-0}" = 1 ]; then
-  fail "needs UBSan for the C driver (PION_REQUIRE_SANITIZERS=1) but $CC_BIN cannot build one"
-fi
-echo "p116 C driver sanitizers: ${DRV_SAN:-<none>}"
-host_run() { # $1 label, then objects / assembly files
-  label=$1
-  shift
-  "$CC_BIN" -O1 -ffp-contract=off $DRV_SAN "$TMP_DIR/check.o" "$@" -o "$TMP_DIR/check_$label"
-  UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 "$TMP_DIR/check_$label" > "$TMP_DIR/check_$label.out" || {
-    cat "$TMP_DIR/check_$label.out" >&2
-    fail "host $label: C driver reported failures"
-  }
-  printf '%s\n' "$EXPECT_RUN" > "$TMP_DIR/check.want"
-  if ! cmp -s "$TMP_DIR/check.want" "$TMP_DIR/check_$label.out"; then
-    diff -u "$TMP_DIR/check.want" "$TMP_DIR/check_$label.out" >&2 || true
-    fail "host $label: unexpected driver output"
-  fi
-  echo "p116 host $label: 14772 checks, bad 0"
-}
-if [ -n "$HT" ]; then
-  "$CC_BIN" -O1 -ffp-contract=off $DRV_SAN -c "$F/check.c" -o "$TMP_DIR/check.o"
-  "$QBE" -t "$HT" -o "$TMP_DIR/h_lex.s" "$F/lex.ssa"
-  (cd "$F" && "$QBE" -t "$HT" -o "$TMP_DIR/h_mf.s" lexa.ssa lexb.ssa)
-  "$QBE" -t "$HT" -o "$TMP_DIR/h_flow.s" "$F/flow.ssa"
-  host_run text "$TMP_DIR/h_lex.s" "$TMP_DIR/h_mf.s" "$TMP_DIR/h_flow.s"
-  if [ "$OBJ" = 1 ]; then
-    "$QBE" -t "$HT" --obj -o "$TMP_DIR/h_lex.o" "$F/lex.ssa"
-    (cd "$F" && "$QBE" -t "$HT" --obj -o "$TMP_DIR/h_mf.o" lexa.ssa lexb.ssa)
-    "$QBE" -t "$HT" --obj -o "$TMP_DIR/h_flow.o" "$F/flow.ssa"
-    host_run obj "$TMP_DIR/h_lex.o" "$TMP_DIR/h_mf.o" "$TMP_DIR/h_flow.o"
-  else
-    echo "NOTE: no direct object route on $HOST_S/$HOST_M; text assembly only"
-  fi
-else
-  echo "NOTE: no QBE target for $HOST_S/$HOST_M; skipping host execution"
-fi
-
-# 5. prog/: --jobs 1 / 2 / 4 / 8 from empty CASes, dev and --release.
-PROG="$DIR/prog"
-python3 -E "$DIR/ref.py" > "$TMP_DIR/prog.want"
-[ "$(wc -l < "$TMP_DIR/prog.want" | tr -d ' ')" -eq 7 ] || fail "ref.py output has the wrong length"
-check_prog() { # $1 label, $2 output
-  if ! cmp -s "$TMP_DIR/prog.want" "$2"; then
-    diff -u "$TMP_DIR/prog.want" "$2" >&2 || true
-    fail "prog $1"
-  fi
-}
-cas_digest() { # every SSA unit and object of a CAS: relative path, size, SHA-256
-  python3 -E - "$1" <<'PYEOF'
-import hashlib, os, sys
-root = sys.argv[1]
-rows = []
-for sub in ('ssa', 'obj'):
-    for dp, _, fs in os.walk(os.path.join(root, sub)):
-        for f in fs:
-            if '.tmp.' in f:
-                raise SystemExit(f"FAIL: p116 temporary file left in the CAS: {f}")
-            p = os.path.join(dp, f)
-            rows.append((os.path.relpath(p, root), os.path.getsize(p), hashlib.sha256(open(p, 'rb').read()).hexdigest()))
-n_ssa = sum(r[0].startswith('ssa' + os.sep) for r in rows)
-n_obj = sum(r[0].startswith('obj' + os.sep) and r[0].endswith('.o') for r in rows)
-n_man = sum(r[0].startswith('obj' + os.sep) and r[0].endswith('.objs') for r in rows)
-if n_ssa != 4 or n_obj != 4 or n_man != 4:
-    raise SystemExit(f"FAIL: p116 CAS holds {[r[0] for r in rows]}, want 4 SSA units, 4 objects and 4 unit manifests")
-for r in sorted(rows):
-    print(*r)
-PYEOF
-}
-for MODE in dev release; do
-  FLAG=""
-  [ "$MODE" = release ] && FLAG="--release"
-  for J in 1 2 4 8; do
-    rm -rf "$TMP_DIR/cas_j"
-    mkdir -p "$TMP_DIR/cas_j"
-    PION_KEEP_NATIVE_SSA=1 PION_CACHE_DIR="$TMP_DIR/cas_j" "$PIONC" build $FLAG --jobs "$J" -o "$TMP_DIR/prog_${MODE}_$J" "$PROG"
-    N=$(find "$TMP_DIR/cas_j/ssa" -name '*.ssa' -type f | wc -l | tr -d ' ')
-    [ "$N" -eq 4 ] || fail "prog $MODE --jobs $J: $N CAS SSA units, want 4"
-    "$TMP_DIR/prog_${MODE}_$J" > "$TMP_DIR/prog_${MODE}_$J.out"
-    check_prog "$MODE --jobs $J" "$TMP_DIR/prog_${MODE}_$J.out"
-    cas_digest "$TMP_DIR/cas_j" > "$TMP_DIR/cas_${MODE}_$J.txt"
-    cmp "$TMP_DIR/cas_${MODE}_1.txt" "$TMP_DIR/cas_${MODE}_$J.txt" || fail "prog $MODE: --jobs $J CAS units differ from --jobs 1"
-    # Two ld64 links of the same objects differ (LC_UUID); ELF links are byte-stable.
-    if [ "$HOST_S" != Darwin ]; then
-      cmp "$TMP_DIR/prog_${MODE}_1" "$TMP_DIR/prog_${MODE}_$J" || fail "prog $MODE: --jobs $J binary differs from --jobs 1"
+    echo "p116 C driver sanitizers: ${DRV_SAN:-<none>}"
+    host_run() { # $1 label, then objects / assembly files
+      label=$1
+      shift
+      "$CC_BIN" -O1 -ffp-contract=off $DRV_SAN "$TMP_DIR/check.o" "$@" -o "$TMP_DIR/check_$label"
+      UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 "$TMP_DIR/check_$label" > "$TMP_DIR/check_$label.out" || {
+        cat "$TMP_DIR/check_$label.out" >&2
+        fail "host $label: C driver reported failures"
+      }
+      printf '%s\n' "$EXPECT_RUN" > "$TMP_DIR/check.want"
+      if ! cmp -s "$TMP_DIR/check.want" "$TMP_DIR/check_$label.out"; then
+        diff -u "$TMP_DIR/check.want" "$TMP_DIR/check_$label.out" >&2 || true
+        fail "host $label: unexpected driver output"
+      fi
+      echo "p116 host $label: 14772 checks, bad 0"
+    }
+    if [ -n "$HT" ]; then
+      "$CC_BIN" -O1 -ffp-contract=off $DRV_SAN -c "$F/check.c" -o "$TMP_DIR/check.o"
+      "$QBE" -t "$HT" -o "$FIX_DIR/pre/h_lex.s" "$F/lex.ssa"
+      (cd "$F" && "$QBE" -t "$HT" -o "$TMP_DIR/h_mf.s" lexa.ssa lexb.ssa)
+      "$QBE" -t "$HT" -o "$FIX_DIR/pre/h_flow.s" "$F/flow.ssa"
+      host_run text "$FIX_DIR/pre/h_lex.s" "$TMP_DIR/h_mf.s" "$FIX_DIR/pre/h_flow.s"
+      if [ "$OBJ" = 1 ]; then
+        "$QBE" -t "$HT" --obj -o "$FIX_DIR/pre/h_lex.o" "$F/lex.ssa"
+        (cd "$F" && "$QBE" -t "$HT" --obj -o "$TMP_DIR/h_mf.o" lexa.ssa lexb.ssa)
+        "$QBE" -t "$HT" --obj -o "$FIX_DIR/pre/h_flow.o" "$F/flow.ssa"
+        host_run obj "$FIX_DIR/pre/h_lex.o" "$TMP_DIR/h_mf.o" "$FIX_DIR/pre/h_flow.o"
+      else
+        echo "NOTE: no direct object route on $HOST_S/$HOST_M; text assembly only"
+      fi
+    else
+      echo "NOTE: no QBE target for $HOST_S/$HOST_M; skipping host execution"
     fi
-  done
-  if [ "$HOST_S" != Darwin ]; then
-    echo "p116 prog native $MODE: --jobs 1/2/4/8 identical binaries and CAS units (4 SSA + 4 objects + 4 manifests), output == ref.py"
-  else
-    echo "p116 prog native $MODE: --jobs 1/2/4/8 identical CAS units (4 SSA + 4 objects + 4 manifests), output == ref.py"
   fi
-  "$PIONC" build $FLAG --emit-ssa "$TMP_DIR/prog_$MODE.ssa" -o "$TMP_DIR/prog_ssa_$MODE" "$PROG"
-  "$TMP_DIR/prog_ssa_$MODE" > "$TMP_DIR/prog_ssa_$MODE.out"
-  check_prog "$MODE --emit-ssa" "$TMP_DIR/prog_ssa_$MODE.out"
-  grep -q '^[[:space:]]*jtbl ' "$TMP_DIR/prog_$MODE.ssa" || fail "prog $MODE SSA has no jtbl"
-done
-if command -v node >/dev/null 2>&1; then
-  for MODE in dev release; do
-    FLAG=""
-    [ "$MODE" = release ] && FLAG="--release"
-    "$PIONC" build $FLAG --target wasm32 -o "$TMP_DIR/prog_$MODE.wasm" "$PROG"
-    node "$ROOT_DIR/runtime/pion_wasm_rt.mjs" "$TMP_DIR/prog_$MODE.wasm" > "$TMP_DIR/prog_w$MODE.out"
-    check_prog "wasm32 $MODE" "$TMP_DIR/prog_w$MODE.out"
-  done
-  echo "p116 prog wasm32 dev / release: output == ref.py"
-else
-  echo "NOTE: node unavailable; skipping p116 Wasm32 checks"
-fi
+  run_prog_mode dev
+}
 
-else
-  # Section 3 compares these two SSA inputs too, without running the binaries.
-  "$PIONC" build --emit-ssa "$TMP_DIR/prog_dev.ssa" -o "$TMP_DIR/prog_ssa_dev" "$DIR/prog"
-  "$PIONC" build --release --emit-ssa "$TMP_DIR/prog_release.ssa" -o "$TMP_DIR/prog_ssa_release" "$DIR/prog"
-fi
+p116_group_b() {
+  run_prog_mode release
+  build_checking_qbe
+}
 
-# Sanitizer probes (a missing sanitizer only skips with PION_REQUIRE_SANITIZERS unset).
-ASAN=0
-if printf 'int main(void){return 0;}\n' | "$CC_BIN" -x c - -fsanitize=address -o "$TMP_DIR/asan_probe" 2>/dev/null \
-  && "$TMP_DIR/asan_probe"; then
-  ASAN=1
-elif [ "${PION_REQUIRE_SANITIZERS:-0}" = 1 ]; then
-  fail "needs ASan (PION_REQUIRE_SANITIZERS=1) but $CC_BIN cannot build one"
-else
-  echo "NOTE: $CC_BIN -fsanitize=address unavailable; skipping p116 ASan checks"
-fi
-SAN_FLAGS=""
-if [ "$ASAN" = 1 ] && printf 'int main(void){return 0;}\n' | "$CC_BIN" -x c - -fsanitize=address,undefined \
-  -fno-sanitize-recover=all -o "$TMP_DIR/ubsan_probe" 2>/dev/null && "$TMP_DIR/ubsan_probe"; then
-  SAN_FLAGS="-fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer"
-elif [ "${PION_REQUIRE_SANITIZERS:-0}" = 1 ]; then
-  fail "needs ASan+UBSan (PION_REQUIRE_SANITIZERS=1) but $CC_BIN cannot build one"
-fi
-if [ "$HOST_CHECKS" = 1 ] && [ "$ASAN" = 1 ]; then
-  CC="$CC_BIN" sh "$ROOT_DIR/scripts/san-rt.sh" address "$TMP_DIR/libpionrt_asan.a"
-  for MODE in "" --release; do
-    "$PIONC" build $MODE --emit-obj "$TMP_DIR/prog.o" "$PROG"
-    "$CC_BIN" -fsanitize=address "$TMP_DIR/prog.o" "$TMP_DIR/libpionrt_asan.a" -lm -lpthread -o "$TMP_DIR/prog_asan"
-    ASAN_OPTIONS=detect_leaks=0 "$TMP_DIR/prog_asan" > "$TMP_DIR/prog_asan.out"
-    check_prog "ASan ${MODE:-dev}" "$TMP_DIR/prog_asan.out"
-  done
-  echo "p116 prog ASan dev / release: output == ref.py"
-fi
+TMP_DIR="$FIX_DIR/p1"
+mkdir -p "$TMP_DIR"
+e2e_pair p116_group_a p116_group_b
 
 # 3. The checking QBE's non-Apple target replays are host independent.
 # Keep the complete Mach-O oracle, both liveness paths, and the system
@@ -431,73 +501,19 @@ elif [ "$HT" = arm64_apple ] && [ "${PION_P116_ALL:-0}" != 1 ]; then
   CHECK_TARGETS=arm64_apple
   EXPECTED=12  # 6 inputs x (Apple text + object)
 fi
-mkdir -p "$TMP_DIR/cfg"
-python3 -E "$ROOT_DIR/tests/e2e/p114_qbe_jtbl_edge_spill/gen_cfg.py" "$TMP_DIR/cfg"
-cp "$TMP_DIR/cfg/cfg.ssa" "$F/jtbl_cfg.ssa"
-cp "$TMP_DIR/prog_dev.ssa" "$F/prog_dev.ssa"
-cp "$TMP_DIR/prog_release.ssa" "$F/prog_release.ssa"
-cp "$TMP_DIR/many_phis.ssa" "$F/many_phis.ssa"
 INPUTS="lex.ssa flow.ssa jtbl_cfg.ssa prog_dev.ssa prog_release.ssa many_phis.ssa"
-python3 -E "$DIR/mkcheck.py" "$ROOT_DIR/vendor/qbe" "$TMP_DIR/cq"
-printf '#define Deftgt T_amd64_sysv\n' > "$TMP_DIR/cq/config.h"
-echo "p116 checking QBE sanitizers: ${SAN_FLAGS:-<none>}"
-if [ -n "$SAN_FLAGS" ] && [ -n "${PION_QBE_SAN_DIR:-}" ] && [ -d "$PION_QBE_SAN_DIR/obj" ]; then
-  # mkcheck.py modifies only live.c, ssa.c and arm64/macho.c: compile those 3
-  # and link with the prebuilt ASan+UBSan QBE objects for all other units.
-  CQ_CC="$CC_BIN"
-  [ -f "$PION_QBE_SAN_DIR/qbe.cc" ] && CQ_CC="$(cat "$PION_QBE_SAN_DIR/qbe.cc")"
-  CQ_OBJS=""
-  for O in "$PION_QBE_SAN_DIR"/obj/*.o; do
-    case "$O" in
-      */live.c.o|*/ssa.c.o|*/arm64_macho.c.o) continue ;;
-    esac
-    CQ_OBJS="$CQ_OBJS $O"
-  done
-  # The three compiles are independent: run them side by side (3 processes,
-  # each waited for by its own PID; any failure fails the suite).
-  CQ_PIDS=""
-  for f in live.c ssa.c arm64/macho.c; do
-    O="$TMP_DIR/cq/$(printf '%s' "$f" | tr / _).o"
-    "$CQ_CC" -std=c99 -O0 -g -w $SAN_FLAGS -I "$PION_QBE_SAN_DIR" -I "$TMP_DIR/cq" -c "$TMP_DIR/cq/$f" -o "$O" &
-    CQ_PIDS="$CQ_PIDS $!"
-    CQ_OBJS="$CQ_OBJS $O"
-  done
-  CQ_RC=0
-  for P in $CQ_PIDS; do wait "$P" || CQ_RC=1; done
-  [ "$CQ_RC" = 0 ] || fail "checking QBE: a compile failed"
-  "$CQ_CC" $SAN_FLAGS $CQ_OBJS -o "$TMP_DIR/cq/qbe"
-else
-  python3 -E - "$CC_BIN" "$SAN_FLAGS" "$TMP_DIR/cq" <<'PYEOF'
-import glob, os, subprocess, sys
-from concurrent.futures import ThreadPoolExecutor
-cc, san_str, cq = sys.argv[1:4]
-san = san_str.split() if san_str else []
-srcs = sorted(os.path.relpath(p, cq) for pat in ("*.c", "amd64/*.c", "arm64/*.c", "rv64/*.c")
-              for p in glob.glob(os.path.join(cq, pat)))
-jobs = min(os.cpu_count() or 1, 8)
-def build(f):
-    o = os.path.join(cq, f.replace("/", "_") + ".o")
-    r = subprocess.run([cc, "-std=c99", "-O0", "-g", "-w", *san, "-I", cq, "-c", os.path.join(cq, f), "-o", o])
-    if r.returncode != 0:
-        raise SystemExit(1)
-    return o
-with ThreadPoolExecutor(max_workers=jobs) as pool:
-    objs = list(pool.map(build, srcs))
-r = subprocess.run([cc, *san, *objs, "-o", os.path.join(cq, "qbe")])
-if r.returncode != 0:
-    raise SystemExit(1)
-PYEOF
-fi
-CQ="$TMP_DIR/cq/qbe"
-export ASAN_OPTIONS="detect_leaks=0:halt_on_error=1:detect_stack_use_after_return=0:fast_unwind_on_malloc=0:quarantine_size_mb=16"
-export UBSAN_OPTIONS="halt_on_error=1:print_stacktrace=1"
-STATS="$TMP_DIR/stats.txt"
-: > "$STATS"
-python3 -E - "$QBE" "$CQ" "$F" "$TMP_DIR" "$STATS" "$EXPECTED" "$HT" "$OBJ" "$HOST_CHECKS" "$CHECK_TARGETS" "$INPUTS" <<'PYEOF'
+CQ="$FIX_DIR/cq/qbe"
+
+p116_sec3() {
+  export ASAN_OPTIONS="detect_leaks=0:halt_on_error=1:detect_stack_use_after_return=0:fast_unwind_on_malloc=0:quarantine_size_mb=16"
+  export UBSAN_OPTIONS="halt_on_error=1:print_stacktrace=1"
+  STATS="$TMP_DIR/stats.txt"
+  : > "$STATS"
+  python3 -S -E - "$QBE" "$CQ" "$F" "$TMP_DIR" "$FIX_DIR/pre" "$STATS" "$EXPECTED" "$HT" "$OBJ" "$HOST_CHECKS" "$CHECK_TARGETS" "$INPUTS" <<'PYEOF'
 import os, re, subprocess, sys
 from concurrent.futures import ThreadPoolExecutor
 
-qbe, cq, fdir, tmp, stats_path, expected_s, ht, obj_s, host_checks_s, targets_s, inputs_s = sys.argv[1:12]
+qbe, cq, fdir, tmp, pre_dir, stats_path, expected_s, ht, obj_s, host_checks_s, targets_s, inputs_s = sys.argv[1:13]
 expected = int(expected_s)
 has_obj = obj_s == "1"
 host_checks = host_checks_s == "1"
@@ -508,11 +524,11 @@ inputs = inputs_s.split()
 pre_emitted = {}
 if host_checks and ht:
     for stem in ("lex", "flow"):
-        s_ref = os.path.join(tmp, f"h_{stem}.s")
+        s_ref = os.path.join(pre_dir, f"h_{stem}.s")
         if os.path.isfile(s_ref):
             pre_emitted[(ht, f"{stem}.ssa", False)] = s_ref
         if has_obj:
-            o_ref = os.path.join(tmp, f"h_{stem}.o")
+            o_ref = os.path.join(pre_dir, f"h_{stem}.o")
             if os.path.isfile(o_ref):
                 pre_emitted[(ht, f"{stem}.ssa", True)] = o_ref
 
@@ -614,7 +630,7 @@ with open(stats_path, "w") as sf:
 for t in targets:
     print(f"p116 checking QBE {t}: outputs == out/qbe (also with general phi liveness), sunk homes {sunk_by_t[t]}")
 PYEOF
-python3 -E - "$STATS" "$EXPECTED" "$CHECK_TARGETS" <<'PYEOF'
+  python3 -S -E - "$STATS" "$EXPECTED" "$CHECK_TARGETS" <<'PYEOF'
 import sys
 tot = {}
 lines = [ln.split() for ln in open(sys.argv[1]).read().split('\n') if ln.strip()]
@@ -638,15 +654,16 @@ if zero or tot.get('phi_general', -1) != 0:
     raise SystemExit(f"FAIL: p116 checking QBE counters {tot}: {zero} must be > 0, phi_general must be 0")
 print("p116 oracles: " + ", ".join(f"{k} {tot[k]}" for k in need + ['phi_general']))
 PYEOF
+}
 
-if [ "$HOST_CHECKS" = 1 ]; then
-# 4. Text outputs assemble for every target clang can assemble for.
-printf '\t.text\n\tnop\n' > "$TMP_DIR/probe.s"
-python3 -E - "$QBE" "$F" "$TMP_DIR" "$CHECK_TARGETS" "$TARGETS" "$INPUTS" <<'PYEOF'
+p116_sec4() {
+  # 4. Text outputs assemble for every target clang can assemble for.
+  printf '\t.text\n\tnop\n' > "$TMP_DIR/probe.s"
+  python3 -S -E - "$QBE" "$F" "$TMP_DIR" "$FIX_DIR/pre" "$CHECK_TARGETS" "$TARGETS" "$INPUTS" "$HT" <<'PYEOF'
 import os, shutil, subprocess, sys
 from concurrent.futures import ThreadPoolExecutor
 
-qbe, fdir, tmp, check_targets_s, targets_s, inputs_s = sys.argv[1:7]
+qbe, fdir, tmp, pre_dir, check_targets_s, targets_s, inputs_s, ht = sys.argv[1:9]
 targets = targets_s.split()
 inputs = inputs_s.split()
 triples = {
@@ -677,10 +694,14 @@ def asm_one(item):
     t, tr, inp = item
     stem = inp[:-4] if inp.endswith(".ssa") else inp
     s_path = os.path.join(tmp, f"r_{stem}_{t}.s")
-    if check_targets_s == "arm64_apple" and t != "arm64_apple":
-        r0 = subprocess.run([qbe, "-t", t, "-o", s_path, os.path.join(fdir, inp)])
-        if r0.returncode != 0:
-            raise SystemExit(f"FAIL: p116 {t} {inp}: qbe emit failed")
+    if not os.path.isfile(s_path):
+        pre_s = os.path.join(pre_dir, f"h_{stem}.s") if t == ht and stem in ("lex", "flow") else ""
+        if pre_s and os.path.isfile(pre_s):
+            s_path = pre_s
+        else:
+            r0 = subprocess.run([qbe, "-t", t, "-o", s_path, os.path.join(fdir, inp)])
+            if r0.returncode != 0:
+                raise SystemExit(f"FAIL: p116 {t} {inp}: qbe emit failed")
     o_path = os.path.join(tmp, f"a_{stem}_{t}.o")
     r = subprocess.run([clang, f"--target={tr}", "-c", s_path, "-o", o_path])
     if r.returncode != 0:
@@ -693,7 +714,14 @@ for t, tr in supported:
     print(f"p116 {t} text assembles with clang --target={tr}")
 print(f"p116 assembled {len(asm_tasks)} text outputs")
 PYEOF
+}
 
+TMP_DIR="$FIX_DIR/p2"
+mkdir -p "$TMP_DIR"
+if [ "$HOST_CHECKS" = 1 ]; then
+  e2e_pair p116_sec3 p116_sec4
+else
+  p116_sec3
 fi
 
 echo "PASS: p116_qbe_compile_speed_parity"

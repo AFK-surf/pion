@@ -34,6 +34,7 @@
 #      --obj) with halt_on_error, with the same expansions and the same host
 #      output as the regular QBE.
 set -eu
+. "$(dirname -- "$0")/../lib.sh"
 
 PIONC="${1:?usage: run_e2e.sh <pionc>}"
 ROOT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)
@@ -41,18 +42,45 @@ DIR="$ROOT_DIR/tests/e2e/p117_qbe_counted_loop_unroll"
 QBE="${PION_QBE:-$ROOT_DIR/out/qbe}"
 CC_BIN="${CC:-cc}"
 TMP_DIR=$(mktemp -d)
-trap 'rm -rf "$TMP_DIR"' EXIT
-export PION_CACHE_DIR="$TMP_DIR/cas"
-mkdir -p "$PION_CACHE_DIR"
+FIX_DIR="$TMP_DIR"
+trap 'rm -rf "$FIX_DIR"' EXIT
+export PION_CACHE_DIR="$FIX_DIR/cas"
+mkdir -p "$PION_CACHE_DIR" "$FIX_DIR/fk"
 
 if [ ! -x "$QBE" ]; then
   echo "FAIL: QBE binary not found at $QBE" >&2
   exit 1
 fi
 
-# expansions DUMP TARGET: the `-d G` expansions of loops.ssa against the table.
+HOST="$(uname -s)/$(uname -m)"
+OBJ=0
+case "$HOST" in
+  Linux/x86_64|Linux/amd64|Darwin/arm64|Darwin/aarch64) OBJ=1 ;;
+esac
+
+# Hoist ASan+UBSan QBE resolution once before e2e_pair.
+SAN_QBE=""
+if [ -n "${PION_QBE_SAN:-}" ] && [ -x "$PION_QBE_SAN" ]; then
+  SAN_QBE="$PION_QBE_SAN"
+else
+  mkdir -p "$FIX_DIR/sanq"
+  SAN_RC=0
+  CC="$CC_BIN" sh "$ROOT_DIR/scripts/build-qbe-san.sh" "$FIX_DIR/sanq" || SAN_RC=$?
+  if [ "$SAN_RC" -eq 0 ]; then
+    SAN_QBE="$FIX_DIR/sanq/qbe"
+  elif [ "$SAN_RC" -ne 77 ]; then
+    echo "FAIL: p117 ASan+UBSan QBE build failed (exit $SAN_RC)" >&2
+    exit 1
+  fi
+fi
+if [ -z "$SAN_QBE" ] && [ "${PION_REQUIRE_SANITIZERS:-0}" = 1 ]; then
+  echo "FAIL: p117 needs ASan+UBSan (PION_REQUIRE_SANITIZERS=1) but $CC_BIN cannot build one" >&2
+  exit 1
+fi
+
+# expansions [DUMP TARGET]...: the `-d G` expansions of loops.ssa against the table.
 expansions() {
-  python3 -E - "$1" "$2" <<'PYEOF'
+  python3 -S -E - "$@" <<'PYEOF'
 import re, sys
 WANT = {
     'up4': [('body', 4)], 'down4': [('body', 4)], 'falseback5': [('body', 5)],
@@ -64,36 +92,29 @@ WANT = {
     'callbody': [], 'divbody': [], 'varstart': [], 'twophi': [],
     'overbudget': [('b0', 8), ('b1', 8), ('b2', 8), ('b3', 8)],
 }
-text = open(sys.argv[1]).read()
-parts = re.split(r'\*\*\*\* Function (\S+) \*\*\*\*', text)
-got = {}
-for name, body in zip(parts[1::2], parts[2::2]):
-    if name in got:
-        raise SystemExit(f"FAIL: p117 {sys.argv[2]}: {name} dumped twice")
-    got[name] = [(b, int(n)) for b, n in re.findall(r'> Expanded counted loop @(\S+): (\d+) trips, \d+ ins', body)]
-if got != WANT:
-    raise SystemExit(f"FAIL: p117 {sys.argv[2]} expansions\n got  {got}\n want {WANT}")
-n = sum(1 for v in WANT.values() if v)
-print(f"p117 {sys.argv[2]}: {n} functions expanded ({sum(len(v) for v in WANT.values())} loops), "
-      f"{len(WANT) - n} kept, as expected")
+args = sys.argv[1:]
+for path, target in zip(args[0::2], args[1::2]):
+    text = open(path).read()
+    parts = re.split(r'\*\*\*\* Function (\S+) \*\*\*\*', text)
+    got = {}
+    for name, body in zip(parts[1::2], parts[2::2]):
+        if name in got:
+            raise SystemExit(f"FAIL: p117 {target}: {name} dumped twice")
+        got[name] = [(b, int(n)) for b, n in re.findall(r'> Expanded counted loop @(\S+): (\d+) trips, \d+ ins', body)]
+    if got != WANT:
+        raise SystemExit(f"FAIL: p117 {target} expansions\n got  {got}\n want {WANT}")
+    n = sum(1 for v in WANT.values() if v)
+    print(f"p117 {target}: {n} functions expanded ({sum(len(v) for v in WANT.values())} loops), "
+          f"{len(WANT) - n} kept, as expected")
 PYEOF
 }
 
-# 1. Expansions on every target.
-for T in amd64_sysv amd64_apple arm64 arm64_apple rv64; do
-  "$QBE" -t "$T" -d G -o /dev/null "$DIR/loops.ssa" 2> "$TMP_DIR/g_$T.txt"
-  expansions "$TMP_DIR/g_$T.txt" "$T"
-done
-
-# 2. Host differential through text assembly and --obj.
-"$CC_BIN" -O0 -c "$DIR/oracle.c" -o "$TMP_DIR/oracle.o"
-"$CC_BIN" -O1 -c "$DIR/driver.c" -o "$TMP_DIR/driver.o"
 run_driver() { # $1 label, $2 object
   "$CC_BIN" "$TMP_DIR/driver.o" "$TMP_DIR/oracle.o" "$2" -o "$TMP_DIR/run_$1"
   # A failing run is reported by the exact-output check below (which prints
   # the MISMATCH lines), never by a silent `set -e` exit.
   "$TMP_DIR/run_$1" > "$TMP_DIR/$1.out" || echo "exit status $?" >> "$TMP_DIR/$1.out"
-  python3 -E - "$TMP_DIR/$1.out" "$1" <<'PYEOF'
+  python3 -S -E - "$TMP_DIR/$1.out" "$1" <<'PYEOF'
 import sys
 NAMES = ['up4', 'down4', 'falseback5', 'wrap3', 'signcross2', 'udown4', 'extsw5',
          'extuw3', 'once1', 'eight8', 'nine9', 'alias6', 'multi', 'nested',
@@ -105,6 +126,7 @@ if got != want or len(NAMES) != 20:
 print(f"p117 {sys.argv[2]}: 20 functions x 40 layouts = 800 calls equal the C oracle")
 PYEOF
 }
+
 asm() { # $1 qbe, $2 input, $3 output object (fails on any assembler message)
   "$1" -o "$3.s" "$2"
   if ! "$CC_BIN" -c "$3.s" -o "$3" 2> "$3.log" || [ -s "$3.log" ]; then
@@ -113,27 +135,81 @@ asm() { # $1 qbe, $2 input, $3 output object (fails on any assembler message)
     exit 1
   fi
 }
-asm "$QBE" "$DIR/loops.ssa" "$TMP_DIR/text.o"
-run_driver text "$TMP_DIR/text.o"
-HOST="$(uname -s)/$(uname -m)"
-OBJ=0
-case "$HOST" in
-  Linux/x86_64|Linux/amd64|Darwin/arm64|Darwin/aarch64) OBJ=1 ;;
-esac
-if [ "$OBJ" = 1 ]; then
-  "$QBE" --obj -o "$TMP_DIR/direct.o" "$DIR/loops.ssa"
-  run_driver obj "$TMP_DIR/direct.o"
-  cmp "$TMP_DIR/text.out" "$TMP_DIR/obj.out"
-else
-  echo "NOTE: no direct object route on $HOST; text assembly only"
-fi
 
-# 3. Linux x86-64: --obj == as (byte for byte, or canonically), and no back edge left.
-case "$HOST" in
-  Linux/x86_64|Linux/amd64)
-  objdump -d --no-show-raw-insn "$TMP_DIR/direct.o" > "$TMP_DIR/direct.dis"
-  objdump -d --no-show-raw-insn "$TMP_DIR/text.o" > "$TMP_DIR/text.dis"
-  python3 -E - "$TMP_DIR/direct.o" "$TMP_DIR/text.o" "$TMP_DIR/direct.dis" "$TMP_DIR/text.dis" <<'PYEOF'
+SAN_ENV="ASAN_OPTIONS=halt_on_error=1:detect_stack_use_after_return=0:fast_unwind_on_malloc=0:quarantine_size_mb=16 UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1"
+san_replay_input() { # $1 input ssa path
+  IN="$1"
+  mkdir -p "$TMP_DIR/sanq"
+  san() {
+    if ! env $SAN_ENV "$SAN_QBE" "$@" 2> "$TMP_DIR/sanq/err" || [ -s "$TMP_DIR/sanq/err" ]; then
+      cat "$TMP_DIR/sanq/err" >&2
+      echo "FAIL: p117 sanitized QBE $*" >&2
+      exit 1
+    fi
+  }
+  san_dump() {
+    if ! env $SAN_ENV "$SAN_QBE" "$@" 2> "$TMP_DIR/sanq/err"; then
+      tail -40 "$TMP_DIR/sanq/err" >&2
+      echo "FAIL: p117 sanitized QBE $*" >&2
+      exit 1
+    fi
+    if grep -q 'Sanitizer\|runtime error' "$TMP_DIR/sanq/err"; then
+      grep -A20 'Sanitizer\|runtime error' "$TMP_DIR/sanq/err" >&2
+      echo "FAIL: p117 sanitized QBE $*" >&2
+      exit 1
+    fi
+    cat "$TMP_DIR/sanq/err"
+  }
+  RUNS=0
+  for T in amd64_sysv amd64_apple arm64 arm64_apple; do
+    san -t "$T" -o "$TMP_DIR/sanq/out.s" "$IN"
+    san_dump -t "$T" -d G -o /dev/null "$IN" > "$TMP_DIR/sanq/g_$T.txt"
+    RUNS=$((RUNS + 2))
+    case "$T" in
+      amd64_sysv|arm64_apple)
+        san -t "$T" --obj -o "$TMP_DIR/sanq/out.o" "$IN"
+        RUNS=$((RUNS + 1))
+        ;;
+    esac
+    "$QBE" -t "$T" -o "$TMP_DIR/sanq/plain.s" "$IN"
+    cmp "$TMP_DIR/sanq/out.s" "$TMP_DIR/sanq/plain.s"
+    "$QBE" -t "$T" -d G -o /dev/null "$IN" 2> "$TMP_DIR/sanq/plain_g.txt"
+    cmp "$TMP_DIR/sanq/g_$T.txt" "$TMP_DIR/sanq/plain_g.txt"
+    if [ "$IN" = "$DIR/loops.ssa" ]; then
+      expansions "$TMP_DIR/sanq/g_$T.txt" "ASan+UBSan $T" > /dev/null
+    fi
+  done
+  [ "$RUNS" -eq 10 ] || { echo "FAIL: p117 sanitized replay count $RUNS != 10 for $IN" >&2; exit 1; }
+}
+
+p117_p1_a() {
+  # 1. Expansions on every target (single Python check across all 5 dumps).
+  EXP_ARGS=""
+  for T in amd64_sysv amd64_apple arm64 arm64_apple rv64; do
+    "$QBE" -t "$T" -d G -o /dev/null "$DIR/loops.ssa" 2> "$TMP_DIR/g_$T.txt"
+    EXP_ARGS="$EXP_ARGS $TMP_DIR/g_$T.txt $T"
+  done
+  expansions $EXP_ARGS
+
+  # 2. Host differential through text assembly and --obj.
+  "$CC_BIN" -O0 -c "$DIR/oracle.c" -o "$TMP_DIR/oracle.o"
+  "$CC_BIN" -O1 -c "$DIR/driver.c" -o "$TMP_DIR/driver.o"
+  asm "$QBE" "$DIR/loops.ssa" "$TMP_DIR/text.o"
+  run_driver text "$TMP_DIR/text.o"
+  if [ "$OBJ" = 1 ]; then
+    "$QBE" --obj -o "$TMP_DIR/direct.o" "$DIR/loops.ssa"
+    run_driver obj "$TMP_DIR/direct.o"
+    cmp "$TMP_DIR/text.out" "$TMP_DIR/obj.out"
+  else
+    echo "NOTE: no direct object route on $HOST; text assembly only"
+  fi
+
+  # 3. Linux x86-64: --obj == as (byte for byte, or canonically), and no back edge left.
+  case "$HOST" in
+    Linux/x86_64|Linux/amd64)
+    objdump -d --no-show-raw-insn "$TMP_DIR/direct.o" > "$TMP_DIR/direct.dis"
+    objdump -d --no-show-raw-insn "$TMP_DIR/text.o" > "$TMP_DIR/text.dis"
+    python3 -S -E - "$TMP_DIR/direct.o" "$TMP_DIR/text.o" "$TMP_DIR/direct.dis" "$TMP_DIR/text.dis" <<'PYEOF'
 import re, struct, sys
 # Canonicalize padding (including direct ELF backedge guards) and the
 # flags-dead mov/add to lea rewrite. Compare branch targets by instruction
@@ -344,7 +420,7 @@ for fn, pos in guards.items():
 print(f"p117 --obj == as: {len(a)} function sections ({total} bytes, {nrel} relocations): {exact} byte-identical, "
       f"{len(rewritten)} equal up to NOP padding / the --obj lea rewrite ({', '.join(rewritten) or '-'})")
 PYEOF
-  python3 -E - "$TMP_DIR/direct.dis" <<'PYEOF'
+    python3 -S -E - "$TMP_DIR/direct.dis" <<'PYEOF'
 import re, sys
 BACK = {'nine9': 1, 'multi': 1, 'callbody': 1, 'divbody': 1, 'varstart': 1, 'twophi': 1, 'overbudget': 1}
 FUNCS = ['up4', 'down4', 'falseback5', 'wrap3', 'signcross2', 'udown4', 'extsw5', 'extuw3',
@@ -368,103 +444,58 @@ if bad:
 print(f"p117 --obj: {len(FUNCS) - len(BACK)} expanded functions without a back edge, "
       f"{len(BACK)} with exactly one")
 PYEOF
-  ;;
-  *) echo "NOTE: p117 byte and back-edge checks need Linux x86-64 (host $HOST)" ;;
-esac
+    ;;
+    *) echo "NOTE: p117 byte and back-edge checks need Linux x86-64 (host $HOST)" ;;
+  esac
 
-# 4. fannkuchredux: dev and --release equal C, and its loops expand.
-FK="$ROOT_DIR/benchmarks/pion/fannkuchredux.pion"
-"$CC_BIN" -O2 -o "$TMP_DIR/fk_c" "$ROOT_DIR/benchmarks/c/fannkuchredux.c"
-"$TMP_DIR/fk_c" > "$TMP_DIR/fk_c.out"
-if [ "$(cat "$TMP_DIR/fk_c.out")" != "73196 38" ]; then
-  echo "FAIL: p117 C fannkuchredux printed '$(cat "$TMP_DIR/fk_c.out")'" >&2
-  exit 1
-fi
-for MODE in dev release; do
-  FLAG=""
-  [ "$MODE" = "release" ] && FLAG="--release"
-  "$PIONC" build $FLAG --emit-ssa "$TMP_DIR/fk_$MODE.ssa" -o "$TMP_DIR/fk_$MODE" "$FK"
-  "$TMP_DIR/fk_$MODE" > "$TMP_DIR/fk_$MODE.out"
-  if ! diff -u "$TMP_DIR/fk_c.out" "$TMP_DIR/fk_$MODE.out" >&2; then
-    echo "FAIL: p117 fannkuchredux $MODE differs from C" >&2
+  # 5a. ASan + UBSan QBE replay for loops.ssa + host driver.
+  if [ -n "$SAN_QBE" ]; then
+    san_replay_input "$DIR/loops.ssa"
+    asm "$SAN_QBE" "$DIR/loops.ssa" "$TMP_DIR/san_text.o"
+    run_driver "asan-ubsan-text" "$TMP_DIR/san_text.o"
+  fi
+}
+
+p117_p1_b() {
+  # 4. fannkuchredux: dev and --release equal C, and its loops expand.
+  FK="$ROOT_DIR/benchmarks/pion/fannkuchredux.pion"
+  "$CC_BIN" -O2 -o "$TMP_DIR/fk_c" "$ROOT_DIR/benchmarks/c/fannkuchredux.c"
+  "$TMP_DIR/fk_c" > "$TMP_DIR/fk_c.out"
+  if [ "$(cat "$TMP_DIR/fk_c.out")" != "73196 38" ]; then
+    echo "FAIL: p117 C fannkuchredux printed '$(cat "$TMP_DIR/fk_c.out")'" >&2
     exit 1
   fi
-  "$QBE" -d G -o /dev/null "$TMP_DIR/fk_$MODE.ssa" 2> "$TMP_DIR/fk_$MODE.g"
-  N=$(grep -c '^> Expanded counted loop ' "$TMP_DIR/fk_$MODE.g" || true)
-  echo "p117 fannkuchredux $MODE: $(cat "$TMP_DIR/fk_$MODE.out") (= C), $N loops expanded"
-done
-if [ "$N" -lt 1 ]; then
-  echo "FAIL: p117 fannkuchredux --release expands no loop" >&2
-  exit 1
-fi
-
-# 5. ASan + UBSan QBE over every QBE input above.
-SAN_QBE=""
-mkdir -p "$TMP_DIR/sanq"
-if [ -n "${PION_QBE_SAN:-}" ] && [ -x "$PION_QBE_SAN" ]; then
-  SAN_QBE="$PION_QBE_SAN"
-else
-  SAN_RC=0
-  CC="$CC_BIN" sh "$ROOT_DIR/scripts/build-qbe-san.sh" "$TMP_DIR/sanq" || SAN_RC=$?
-  if [ "$SAN_RC" -eq 0 ]; then
-    SAN_QBE="$TMP_DIR/sanq/qbe"
-  elif [ "$SAN_RC" -ne 77 ]; then
-    echo "FAIL: p117 ASan+UBSan QBE build failed (exit $SAN_RC)" >&2
-    exit 1
-  fi
-fi
-if [ -n "$SAN_QBE" ]; then
-  SAN_ENV="ASAN_OPTIONS=halt_on_error=1:detect_stack_use_after_return=0:fast_unwind_on_malloc=0:quarantine_size_mb=16 UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1"
-  # san ARGS: run the sanitized QBE; any exit status or diagnostic fails.
-  san() {
-    if ! env $SAN_ENV "$SAN_QBE" "$@" 2> "$TMP_DIR/sanq/err" || [ -s "$TMP_DIR/sanq/err" ]; then
-      cat "$TMP_DIR/sanq/err" >&2
-      echo "FAIL: p117 sanitized QBE $*" >&2
+  for MODE in dev release; do
+    FLAG=""
+    [ "$MODE" = "release" ] && FLAG="--release"
+    "$PIONC" build $FLAG --emit-ssa "$FIX_DIR/fk/fk_$MODE.ssa" -o "$TMP_DIR/fk_$MODE" "$FK"
+    "$TMP_DIR/fk_$MODE" > "$TMP_DIR/fk_$MODE.out"
+    if ! diff -u "$TMP_DIR/fk_c.out" "$TMP_DIR/fk_$MODE.out" >&2; then
+      echo "FAIL: p117 fannkuchredux $MODE differs from C" >&2
       exit 1
     fi
-  }
-  # san_dump ARGS: same with a -d dump on stderr (printed to stdout); a
-  # sanitizer report ends the process with a non-zero status.
-  san_dump() {
-    if ! env $SAN_ENV "$SAN_QBE" "$@" 2> "$TMP_DIR/sanq/err"; then
-      tail -40 "$TMP_DIR/sanq/err" >&2
-      echo "FAIL: p117 sanitized QBE $*" >&2
-      exit 1
-    fi
-    if grep -q 'Sanitizer\|runtime error' "$TMP_DIR/sanq/err"; then
-      grep -A20 'Sanitizer\|runtime error' "$TMP_DIR/sanq/err" >&2
-      echo "FAIL: p117 sanitized QBE $*" >&2
-      exit 1
-    fi
-    cat "$TMP_DIR/sanq/err"
-  }
-  RUNS=0
-  for IN in "$DIR/loops.ssa" "$TMP_DIR/fk_dev.ssa" "$TMP_DIR/fk_release.ssa"; do
-    for T in amd64_sysv amd64_apple arm64 arm64_apple; do
-      san -t "$T" -o "$TMP_DIR/sanq/out.s" "$IN"
-      san_dump -t "$T" -d G -o /dev/null "$IN" > "$TMP_DIR/sanq/g_$T.txt"
-      RUNS=$((RUNS + 2))
-      case "$T" in
-        amd64_sysv|arm64_apple)
-          san -t "$T" --obj -o "$TMP_DIR/sanq/out.o" "$IN"
-          RUNS=$((RUNS + 1))
-          ;;
-      esac
-      "$QBE" -t "$T" -o "$TMP_DIR/sanq/plain.s" "$IN"
-      cmp "$TMP_DIR/sanq/out.s" "$TMP_DIR/sanq/plain.s"
-      "$QBE" -t "$T" -d G -o /dev/null "$IN" 2> "$TMP_DIR/sanq/plain_g.txt"
-      cmp "$TMP_DIR/sanq/g_$T.txt" "$TMP_DIR/sanq/plain_g.txt"
-      if [ "$IN" = "$DIR/loops.ssa" ]; then
-        expansions "$TMP_DIR/sanq/g_$T.txt" "ASan+UBSan $T" > /dev/null
-      fi
-    done
+    "$QBE" -d G -o /dev/null "$FIX_DIR/fk/fk_$MODE.ssa" 2> "$TMP_DIR/fk_$MODE.g"
+    N=$(grep -c '^> Expanded counted loop ' "$TMP_DIR/fk_$MODE.g" || true)
+    echo "p117 fannkuchredux $MODE: $(cat "$TMP_DIR/fk_$MODE.out") (= C), $N loops expanded"
   done
-  asm "$SAN_QBE" "$DIR/loops.ssa" "$TMP_DIR/san_text.o"
-  run_driver "asan-ubsan-text" "$TMP_DIR/san_text.o"
-  echo "p117 ASan+UBSan QBE: 3 inputs x 4 targets, $RUNS runs clean (same expansions and assembly as the plain QBE)"
-elif [ "${PION_REQUIRE_SANITIZERS:-0}" = 1 ]; then
-  echo "FAIL: p117 needs ASan+UBSan (PION_REQUIRE_SANITIZERS=1) but $CC_BIN cannot build one" >&2
-  exit 1
+  if [ "$N" -lt 1 ]; then
+    echo "FAIL: p117 fannkuchredux --release expands no loop" >&2
+    exit 1
+  fi
+}
+
+TMP_DIR="$FIX_DIR/p1"
+mkdir -p "$TMP_DIR"
+e2e_pair p117_p1_a p117_p1_b
+
+# 5b. ASan + UBSan QBE replay for fk_dev.ssa and fk_release.ssa.
+if [ -n "$SAN_QBE" ]; then
+  p117_p2_dev() { san_replay_input "$FIX_DIR/fk/fk_dev.ssa"; }
+  p117_p2_rel() { san_replay_input "$FIX_DIR/fk/fk_release.ssa"; }
+  TMP_DIR="$FIX_DIR/p2"
+  mkdir -p "$TMP_DIR"
+  e2e_pair p117_p2_dev p117_p2_rel
+  echo "p117 ASan+UBSan QBE: 3 inputs x 4 targets, 30 runs clean (same expansions and assembly as the plain QBE)"
 else
   echo "NOTE: $CC_BIN -fsanitize=address,undefined unavailable; skipping the sanitized QBE replay"
 fi
