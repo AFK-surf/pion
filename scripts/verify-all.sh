@@ -43,49 +43,185 @@ if [ "${1:-}" = "--group" ]; then
     std_tests)
       # Every std/<pkg> (scripts/std-pkgs.sh holds the exclusions and why).
       STD_UNIT=$(sh "$ROOT_DIR/scripts/std-pkgs.sh" unit-macos)
+      STD_DOC=$(sh "$ROOT_DIR/scripts/std-pkgs.sh" doc-macos)
       # Stress knobs (std/proc's child_communicate loop among them): scripts/e2e-stress-env.sh.
       . "$ROOT_DIR/scripts/e2e-stress-env.sh"
       pion_e2e_stress_env
-      for TPKG in examples/text_stats $STD_UNIT; do
-        _rc=0
-        if [ "$TPKG" = "examples/text_stats" ]; then
-          # PION_VERIFY_MONO_CANON=1: cross-unit shared-function ABI check (SPEC.md).
-          TEST_OUT=$(PION_STRICT_STUB=1 PION_VERIFY_MONO_CANON=1 "$PIONC2" test --deps --json "$ROOT_DIR/$TPKG") || _rc=$?
-        elif [ "$TPKG" = "std/tls" ] || [ "$TPKG" = "std/fetch" ]; then
-          TEST_OUT=$(PION_STRICT_STUB=1 "$PIONC2" test --json "$ROOT_DIR/$TPKG") || _rc=$?
-        else
-          TEST_OUT=$("$PIONC2" test --json "$ROOT_DIR/$TPKG") || _rc=$?
-        fi
-        printf 'pionc2 test --json %s -> %s\n' "$TPKG" "$TEST_OUT"
-        if [ "$_rc" -ne 0 ] || ! printf '%s' "$TEST_OUT" | grep -q '"ok":true' || ! printf '%s' "$TEST_OUT" | grep -q '"failed":0'; then
-          echo "FAIL: pionc2 test --json $TPKG failed (rc=$_rc)" >&2
-          exit 1
-        fi
-        if [ "$TPKG" = "std/regex" ]; then
-          # std/regex: 15 tests, three of them linear-time ReDoS guards ((a?){n}a{n}, nested quantifiers, literal prefixes).
-          REGEX_PASSED=$(printf '%s' "$TEST_OUT" | python3 -c 'import json, sys; d = json.load(sys.stdin); print("%d/%d" % (d["passed"], len(d["tests"])))')
-          if [ "$REGEX_PASSED" != "15/15" ] || ! printf '%s' "$TEST_OUT" | grep -q '"name":"ReDoS: (a?){n}a{n} is linear","ok":true'; then
-            echo "FAIL: std/regex expected 15/15 incl. ReDoS guards, got $REGEX_PASSED" >&2
-            exit 1
-          fi
-          echo "std/regex: $REGEX_PASSED passed (ReDoS guards included)"
-        fi
-      done
-      # `pionc init` scaffolds a package that is check/test/run/fmt-clean as is.
-      "$PIONC2" init --json "$G_TMP/demo"
-      "$PIONC2" check --json "$G_TMP/demo" | grep -q '"ok":true'
-      INIT_TEST=$("$PIONC2" test --json "$G_TMP/demo")
-      printf 'pionc2 test --json <init demo> -> %s\n' "$INIT_TEST"
-      printf '%s' "$INIT_TEST" | grep -q '"ok":true'
-      printf '%s' "$INIT_TEST" | grep -q '"failed":0'
-      "$PIONC2" run "$G_TMP/demo"
-      "$PIONC2" fmt --check --json "$G_TMP/demo" | grep -q '"ok":true'
-      # std/ioerr: every error code pion_ioerr.h maps is documented in SPEC.md.
-      sh "$ROOT_DIR/scripts/check-ioerr-spec.sh"
-      STD_DOC=$(sh "$ROOT_DIR/scripts/std-pkgs.sh" doc-macos)
-      for DPKG in $STD_DOC; do
-        "$PIONC2" doc --json "$ROOT_DIR/$DPKG" | python3 -c 'import json, sys; d = json.load(sys.stdin); print("pionc2 doc --json %s -> valid JSON, %d package(s), %d public item(s)" % (sys.argv[1], len(d["packages"]), sum(len(p["items"]) for p in d["packages"])))' "$DPKG"
-      done
+      # Overlap I/O-bound std/* unit tests (std/proc, std/dial, ...) with the
+      # remaining unit tests, init scaffold, ioerr spec check, and doc --json
+      # inside one python3 -S process (shared PION_CACHE_DIR: CAS uses flock +
+      # atomic no-clobber rename + pin files).
+      python3 -S - "$ROOT_DIR" "$PIONC2" "$G_TMP" "$STD_UNIT" "$STD_DOC" <<'PYEOF'
+import json
+import os
+import subprocess
+import sys
+import tempfile
+from concurrent.futures import ThreadPoolExecutor
+
+root_dir, pionc2, g_tmp, std_unit_raw, std_doc_raw = sys.argv[1:6]
+std_unit = std_unit_raw.replace("\r", "").split()
+std_doc = std_doc_raw.replace("\r", "").split()
+base_env = os.environ.copy()
+
+def run_cmd(cmd, extra_env=None):
+    env = base_env if not extra_env else {**base_env, **extra_env}
+    with tempfile.TemporaryFile() as out_f, tempfile.TemporaryFile() as err_f:
+        rc = subprocess.run(cmd, env=env, stdin=subprocess.DEVNULL, stdout=out_f, stderr=err_f).returncode
+        out_f.seek(0)
+        err_f.seek(0)
+        return rc, out_f.read().decode("utf-8", "replace"), err_f.read().decode("utf-8", "replace")
+
+def parse_json_obj(text, label):
+    try:
+        data = json.loads(text)
+    except ValueError as exc:
+        raise RuntimeError(f"FAIL: {label} emitted invalid JSON: {exc}\n{text[:400]}")
+    if not isinstance(data, dict):
+        raise RuntimeError(f"FAIL: {label} expected JSON object\n{text[:400]}")
+    return data
+
+def check_test_pkg(pkg):
+    extra = None
+    cmd = [pionc2, "test", "--json", f"{root_dir}/{pkg}"]
+    if pkg == "examples/text_stats":
+        # PION_VERIFY_MONO_CANON=1: cross-unit shared-function ABI check (SPEC.md).
+        cmd = [pionc2, "test", "--deps", "--json", f"{root_dir}/{pkg}"]
+        extra = {"PION_STRICT_STUB": "1", "PION_VERIFY_MONO_CANON": "1"}
+    elif pkg in ("std/tls", "std/fetch"):
+        extra = {"PION_STRICT_STUB": "1"}
+    rc, out, err = run_cmd(cmd, extra)
+    lines = [f"pionc2 test --json {pkg} -> {out.rstrip()}"]
+    if err:
+        lines.append(err.rstrip())
+    if rc != 0:
+        raise RuntimeError("\n".join(lines) + f"\nFAIL: pionc2 test --json {pkg} failed (rc={rc})")
+    data = parse_json_obj(out, f"pionc2 test --json {pkg}")
+    if data.get("ok") is not True or data.get("failed") != 0:
+        raise RuntimeError("\n".join(lines) + f"\nFAIL: pionc2 test --json {pkg} failed (rc={rc})")
+    if pkg == "std/regex":
+        # std/regex: 15 tests, three of them linear-time ReDoS guards ((a?){n}a{n}, nested quantifiers, literal prefixes).
+        tests = data.get("tests")
+        passed = data.get("passed")
+        if not isinstance(tests, list) or not isinstance(passed, int):
+            raise RuntimeError("\n".join(lines) + "\nFAIL: std/regex missing passed/tests fields")
+        ratio = f"{passed}/{len(tests)}"
+        has_redos = any(
+            isinstance(t, dict) and t.get("name") == "ReDoS: (a?){n}a{n} is linear" and t.get("ok") is True
+            for t in tests
+        )
+        if ratio != "15/15" or not has_redos:
+            raise RuntimeError("\n".join(lines) + f"\nFAIL: std/regex expected 15/15 incl. ReDoS guards, got {ratio}")
+        lines.append(f"std/regex: {ratio} passed (ReDoS guards included)")
+    return lines
+
+def check_init_demo():
+    # `pionc init` scaffolds a package that is check/test/run/fmt-clean as is.
+    demo = os.path.join(g_tmp, "demo")
+    lines = []
+    rc, out, err = run_cmd([pionc2, "init", "--json", demo])
+    if out:
+        lines.append(out.rstrip())
+    if err:
+        lines.append(err.rstrip())
+    if rc != 0:
+        raise RuntimeError("\n".join(lines) + f"\nFAIL: pionc2 init --json failed (rc={rc})")
+    rc, out, err = run_cmd([pionc2, "check", "--json", demo])
+    if err:
+        lines.append(err.rstrip())
+    if rc != 0 or parse_json_obj(out, "init check").get("ok") is not True:
+        raise RuntimeError("\n".join(lines) + f"\nFAIL: pionc2 check --json <init demo> failed (rc={rc}): {out}")
+    rc, out, err = run_cmd([pionc2, "test", "--json", demo])
+    lines.append(f"pionc2 test --json <init demo> -> {out.rstrip()}")
+    if err:
+        lines.append(err.rstrip())
+    if rc != 0:
+        raise RuntimeError("\n".join(lines) + f"\nFAIL: pionc2 test --json <init demo> failed (rc={rc})")
+    data = parse_json_obj(out, "init test")
+    if data.get("ok") is not True or data.get("failed") != 0:
+        raise RuntimeError("\n".join(lines) + f"\nFAIL: pionc2 test --json <init demo> failed (rc={rc})")
+    rc, out, err = run_cmd([pionc2, "run", demo])
+    if out:
+        lines.append(out.rstrip())
+    if err:
+        lines.append(err.rstrip())
+    if rc != 0:
+        raise RuntimeError("\n".join(lines) + f"\nFAIL: pionc2 run <init demo> failed (rc={rc})")
+    rc, out, err = run_cmd([pionc2, "fmt", "--check", "--json", demo])
+    if err:
+        lines.append(err.rstrip())
+    if rc != 0 or parse_json_obj(out, "init fmt").get("ok") is not True:
+        raise RuntimeError("\n".join(lines) + f"\nFAIL: pionc2 fmt --check --json <init demo> failed (rc={rc}): {out}")
+    return lines
+
+def check_ioerr_spec():
+    # std/ioerr: every error code pion_ioerr.h maps is documented in SPEC.md.
+    rc, out, err = run_cmd(["sh", f"{root_dir}/scripts/check-ioerr-spec.sh"])
+    lines = []
+    if out:
+        lines.append(out.rstrip())
+    if err:
+        lines.append(err.rstrip())
+    if rc != 0:
+        raise RuntimeError("\n".join(lines) + f"\nFAIL: check-ioerr-spec.sh failed (rc={rc})")
+    return lines
+
+def check_docs():
+    lines = []
+    for dpkg in std_doc:
+        rc, out, err = run_cmd([pionc2, "doc", "--json", f"{root_dir}/{dpkg}"])
+        if err:
+            lines.append(err.rstrip())
+        if rc != 0:
+            raise RuntimeError("\n".join(lines) + f"\nFAIL: pionc2 doc --json {dpkg} failed (rc={rc})")
+        d = parse_json_obj(out, f"pionc2 doc --json {dpkg}")
+        pkgs = d.get("packages")
+        if not isinstance(pkgs, list):
+            raise RuntimeError("\n".join(lines) + f"\nFAIL: pionc2 doc --json {dpkg} missing packages list")
+        lines.append(
+            "pionc2 doc --json %s -> valid JSON, %d package(s), %d public item(s)"
+            % (dpkg, len(pkgs), sum(len(p["items"]) for p in pkgs))
+        )
+    return lines
+
+# Schedule longest / I/O-wait-heavy packages first so they overlap with CPU work
+# and warm shared std/* deps in CAS before std/fetch and std/cmdtest run.
+first = ["std/proc", "std/dial", "std/fs", "std/tls", "std/os", "examples/text_stats", "std/json", "std/http", "std/regex", "std/ioerr", "std/net"]
+late = ["std/fetch", "std/cmdtest"]
+unit_all = ["examples/text_stats"] + std_unit
+unit_set = set(unit_all)
+ordered = [p for p in first if p in unit_set]
+seen = set(ordered) | set(late)
+ordered.extend(p for p in unit_all if p not in seen)
+ordered.extend(p for p in late if p in unit_set)
+
+jobs = min(3, os.cpu_count() or 1)
+if jobs < 1:
+    jobs = 1
+
+tasks = [(f"test:{p}", lambda pkg=p: check_test_pkg(pkg)) for p in ordered]
+tasks.insert(min(7, len(tasks)), ("init", check_init_demo))
+tasks.insert(min(8, len(tasks)), ("ioerr_spec", check_ioerr_spec))
+tasks.insert(min(9, len(tasks)), ("docs", check_docs))
+
+errors = []
+results = [None] * len(tasks)
+with ThreadPoolExecutor(max_workers=jobs) as pool:
+    futs = [pool.submit(fn) for _, fn in tasks]
+    for i, fut in enumerate(futs):
+        try:
+            results[i] = fut.result()
+        except Exception as exc:
+            errors.append((tasks[i][0], str(exc)))
+
+for lines in results:
+    if lines:
+        print("\n".join(lines))
+if errors:
+    for name, msg in errors:
+        print(msg, file=sys.stderr)
+    sys.exit(1)
+PYEOF
       echo "[SUMMARY] std_tests (std/*, text_stats, regex 15/15 ReDoS, init, doc): OK"
       ;;
     strict_stub)
