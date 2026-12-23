@@ -996,35 +996,43 @@ fn qbe_emit_i64_const_div_rem(
 }
 
 ///|
+fn qbe_field_ty_of(g : QbeGen, base_ty : Ty, fname : String) -> Option[Ty] {
+  match base_ty {
+    TStruct(sname, sargs) =>
+      match qbe_lookup_struct_info(g, sname) {
+        Some(sinfo) => {
+          let subst = make_subst(sinfo.decl.type_params, sargs)
+          let mut i = 0
+          while i < sinfo.field_names.length() {
+            if sinfo.field_names[i] == fname {
+              return Some(subst_ty(sinfo.field_tys[i], subst))
+            }
+            i = i + 1
+          }
+          None
+        }
+        None => None
+      }
+    TTuple(elems) => {
+      let tidx = parse_tuple_index(fname)
+      if tidx >= 0 && tidx < elems.length() {
+        Some(elems[tidx])
+      } else {
+        None
+      }
+    }
+    _ => None
+  }
+}
+
+///|
 fn qbe_peek_expr_ty(g : QbeGen, e : Expr) -> Option[Ty] {
   match e {
     EIdent(name, _) => qbe_lookup_const_ty(g, name)
     EField(base, fname, _) =>
       match qbe_peek_expr_ty(g, base) {
-        Some(TStruct(sname, sargs)) =>
-          match qbe_lookup_struct_info(g, sname) {
-            Some(sinfo) => {
-              let subst = make_subst(sinfo.decl.type_params, sargs)
-              let mut i = 0
-              while i < sinfo.field_names.length() {
-                if sinfo.field_names[i] == fname {
-                  return Some(subst_ty(sinfo.field_tys[i], subst))
-                }
-                i = i + 1
-              }
-              None
-            }
-            None => None
-          }
-        Some(TTuple(elems)) => {
-          let tidx = parse_tuple_index(fname)
-          if tidx >= 0 && tidx < elems.length() {
-            Some(elems[tidx])
-          } else {
-            None
-          }
-        }
-        _ => None
+        Some(bt) => qbe_field_ty_of(g, bt, fname)
+        None => None
       }
     EMove(inner, _) => qbe_peek_expr_ty(g, inner)
     _ => None
@@ -1414,30 +1422,8 @@ fn qbe_probe_expr_ty_with(
       }
     EField(base, fname, _) =>
       match qbe_probe_expr_ty_with(g, base, hints) {
-        Some(TStruct(sname, sargs)) =>
-          match qbe_lookup_struct_info(g, sname) {
-            Some(sinfo) => {
-              let subst = make_subst(sinfo.decl.type_params, sargs)
-              let mut i = 0
-              while i < sinfo.field_names.length() {
-                if sinfo.field_names[i] == fname {
-                  return Some(subst_ty(sinfo.field_tys[i], subst))
-                }
-                i = i + 1
-              }
-              None
-            }
-            None => None
-          }
-        Some(TTuple(elems)) => {
-          let tidx = parse_tuple_index(fname)
-          if tidx >= 0 && tidx < elems.length() {
-            Some(elems[tidx])
-          } else {
-            None
-          }
-        }
-        _ => None
+        Some(bt) => qbe_field_ty_of(g, bt, fname)
+        None => None
       }
     EArrayLit(elems, _) => {
       if elems.length() == 0 {
@@ -3897,6 +3883,15 @@ fn qbe_emit_rc_inc_mask_obj_slots(g : QbeGen, base_reg : String, slot_vals : Arr
 }
 
 ///|
+fn qbe_emit_slot_drop_one(out : StringBuilder, slot_idx : Int) -> Unit {
+  let ss = slot_idx.to_string()
+  out.write_string("    %a" + ss + " =l add %p, " + (slot_idx * 8).to_string())
+  out.write_string("\n    %v" + ss + " =l loadl %a" + ss)
+  out.write_string("\n    %vnz" + ss + " =w cnel %v" + ss + ", 0\n    jnz %vnz" + ss + ", @d" + ss + ", @n" + ss)
+  out.write_string("\n@d" + ss + "\n    call $pion_rc_dec(l %v" + ss + ")\n@n" + ss + "\n")
+}
+
+///|
 /// Emit `$pion_drop_slots_<key>` body: chunked `$pion_rc_dec_mask` for native
 /// chunks with >= 3 RC slots, direct null-checked `$pion_rc_dec` for 1..2 slots
 /// or Wasm32 (required by Wasm32 P47-A slot-mask decoder).
@@ -3908,34 +3903,7 @@ fn qbe_emit_slot_drop_body(
   if g.target_wasm || slots.length() < 3 {
     let mut si = 0
     while si < slots.length() {
-      let slot_idx = slots[si]
-      let off = slot_idx * 8
-      let ss = slot_idx.to_string()
-      out.write_string("    %a")
-      out.write_string(ss)
-      out.write_string(" =l add %p, ")
-      out.write_string(off.to_string())
-      out.write_string("\n    %v")
-      out.write_string(ss)
-      out.write_string(" =l loadl %a")
-      out.write_string(ss)
-      out.write_string("\n    %vnz")
-      out.write_string(ss)
-      out.write_string(" =w cnel %v")
-      out.write_string(ss)
-      out.write_string(", 0\n    jnz %vnz")
-      out.write_string(ss)
-      out.write_string(", @d")
-      out.write_string(ss)
-      out.write_string(", @n")
-      out.write_string(ss)
-      out.write_string("\n@d")
-      out.write_string(ss)
-      out.write_string("\n    call $pion_rc_dec(l %v")
-      out.write_string(ss)
-      out.write_string(")\n@n")
-      out.write_string(ss)
-      out.write_string("\n")
+      qbe_emit_slot_drop_one(out, slots[si])
       si = si + 1
     }
     return
@@ -3994,34 +3962,7 @@ fn qbe_emit_slot_drop_body(
     } else {
       let mut j = 0
       while j < cslots.length() {
-        let slot_idx = cslots[j]
-        let off = slot_idx * 8
-        let ss = slot_idx.to_string()
-        out.write_string("    %a")
-        out.write_string(ss)
-        out.write_string(" =l add %p, ")
-        out.write_string(off.to_string())
-        out.write_string("\n    %v")
-        out.write_string(ss)
-        out.write_string(" =l loadl %a")
-        out.write_string(ss)
-        out.write_string("\n    %vnz")
-        out.write_string(ss)
-        out.write_string(" =w cnel %v")
-        out.write_string(ss)
-        out.write_string(", 0\n    jnz %vnz")
-        out.write_string(ss)
-        out.write_string(", @d")
-        out.write_string(ss)
-        out.write_string(", @n")
-        out.write_string(ss)
-        out.write_string("\n@d")
-        out.write_string(ss)
-        out.write_string("\n    call $pion_rc_dec(l %v")
-        out.write_string(ss)
-        out.write_string(")\n@n")
-        out.write_string(ss)
-        out.write_string("\n")
+        qbe_emit_slot_drop_one(out, cslots[j])
         j = j + 1
       }
     }
@@ -6180,40 +6121,7 @@ fn qbe_emit_init_consts_block(
     }
     qbe_clear_block_caches(g)
     qbe_emit_term(g, "ret")
-    if !g.target_wasm {
-      let body_sym = init_sym + "__body"
-      csb.write_string("function ")
-      csb.write_string(body_sym)
-      csb.write_string("() {\n@start\n")
-      csb.write_builder(g.fn_allocs)
-      csb.write_builder(g.fn_body)
-      csb.write_string("}\n\n")
-      if export_init {
-        csb.write_string("export ")
-      }
-      csb.write_string("function ")
-      csb.write_string(init_sym)
-      csb.write_string("() {\n@start\n    call $pion_once_call(l ")
-      csb.write_string(init_guard_sym)
-      csb.write_string(", l ")
-      csb.write_string(body_sym)
-      csb.write_string(")\n    ret\n}\n\n")
-    } else {
-      if export_init {
-        csb.write_string("export ")
-      }
-      csb.write_string("function ")
-      csb.write_string(init_sym)
-      csb.write_string("() {\n@start\n")
-      csb.write_builder(g.fn_allocs)
-      csb.write_string("    %_ic_done =w loaduw ")
-      csb.write_string(init_guard_sym)
-      csb.write_string("\n    jnz %_ic_done, @_ic_ret, @_ic_run\n@_ic_run\n    storew 1, ")
-      csb.write_string(init_guard_sym)
-      csb.write_string("\n")
-      csb.write_builder(g.fn_body)
-      csb.write_string("@_ic_ret\n    ret\n}\n\n")
-    }
+    qbe_emit_init_wrapper(g, csb, init_sym, init_guard_sym, export_init, g.fn_allocs, g.fn_body, false)
     return (csb.to_string(), static_rhs, runtime_consts.length() > 0, true)
   }
 
@@ -6236,67 +6144,25 @@ fn qbe_emit_init_consts_block(
     let is_wasm_pure = g.target_wasm && qbe_const_expr_is_pure_d(g, cd.value, 0)
     if is_wasm_pure {
       if chunk_open {
-        qbe_clear_block_caches(g)
-        qbe_emit_term(g, "ret")
-        let ch_sym = "$pion_" + g.pkg_prefix + "init_chunk_" + chunk_idx.to_string()
-        chunk_idx = chunk_idx + 1
-        helper_fns.write_string("function ")
-        helper_fns.write_string(ch_sym)
-        helper_fns.write_string("() {\n@start\n")
-        helper_fns.write_builder(g.fn_allocs)
-        helper_fns.write_builder(g.fn_body)
-        helper_fns.write_string("}\n\n")
-        top_calls.write_string("    call ")
-        top_calls.write_string(ch_sym)
-        top_calls.write_string("()\n")
+        chunk_idx = qbe_flush_init_chunk(g, helper_fns, top_calls, "$pion_" + g.pkg_prefix + "init_chunk_" + chunk_idx.to_string(), chunk_idx)
         chunk_open = false
         chunk_cnt = 0
       }
       let icp_sym = "$pion_icp_" + g.pkg_prefix + "const_" + cd.name
       qbe_reset_init_const_fn_state(g, "@start", icp_sym)
       qbe_emit_one_const_init(g, tc, cd)
-      qbe_clear_block_caches(g)
-      qbe_emit_term(g, "ret")
-      helper_fns.write_string("function ")
-      helper_fns.write_string(icp_sym)
-      helper_fns.write_string("() {\n@start\n")
-      helper_fns.write_builder(g.fn_allocs)
-      helper_fns.write_builder(g.fn_body)
-      helper_fns.write_string("}\n\n")
-      top_calls.write_string("    call ")
-      top_calls.write_string(icp_sym)
-      top_calls.write_string("()\n")
+      let _ = qbe_flush_init_chunk(g, helper_fns, top_calls, icp_sym, chunk_idx)
     } else {
       if !chunk_open {
-        qbe_reset_init_const_fn_state(
-          g,
-          "@start",
-          "$pion_" + g.pkg_prefix + "init_chunk_" + chunk_idx.to_string(),
-        )
+        qbe_reset_init_const_fn_state(g, "@start", "$pion_" + g.pkg_prefix + "init_chunk_" + chunk_idx.to_string())
         chunk_open = true
         chunk_cnt = 0
       }
       let batch_end = qbe_try_emit_str1_const_batch(g, tc, runtime_consts, ri, true)
-      if batch_end >= ri {
-        ri = batch_end
-      } else {
-        qbe_emit_one_const_init(g, tc, cd)
-      }
+      if batch_end >= ri { ri = batch_end } else { qbe_emit_one_const_init(g, tc, cd) }
       chunk_cnt = chunk_cnt + 1
       if chunk_cnt >= 16 || g.fn_body.length() >= 8192 {
-        qbe_clear_block_caches(g)
-        qbe_emit_term(g, "ret")
-        let ch_sym = "$pion_" + g.pkg_prefix + "init_chunk_" + chunk_idx.to_string()
-        chunk_idx = chunk_idx + 1
-        helper_fns.write_string("function ")
-        helper_fns.write_string(ch_sym)
-        helper_fns.write_string("() {\n@start\n")
-        helper_fns.write_builder(g.fn_allocs)
-        helper_fns.write_builder(g.fn_body)
-        helper_fns.write_string("}\n\n")
-        top_calls.write_string("    call ")
-        top_calls.write_string(ch_sym)
-        top_calls.write_string("()\n")
+        chunk_idx = qbe_flush_init_chunk(g, helper_fns, top_calls, "$pion_" + g.pkg_prefix + "init_chunk_" + chunk_idx.to_string(), chunk_idx)
         chunk_open = false
         chunk_cnt = 0
       }
@@ -6304,54 +6170,55 @@ fn qbe_emit_init_consts_block(
     ri = ri + 1
   }
   if chunk_open {
-    qbe_clear_block_caches(g)
-    qbe_emit_term(g, "ret")
-    let ch_sym = "$pion_" + g.pkg_prefix + "init_chunk_" + chunk_idx.to_string()
-    chunk_idx = chunk_idx + 1
-    helper_fns.write_string("function ")
-    helper_fns.write_string(ch_sym)
-    helper_fns.write_string("() {\n@start\n")
-    helper_fns.write_builder(g.fn_allocs)
-    helper_fns.write_builder(g.fn_body)
-    helper_fns.write_string("}\n\n")
-    top_calls.write_string("    call ")
-    top_calls.write_string(ch_sym)
-    top_calls.write_string("()\n")
+    let _ = qbe_flush_init_chunk(g, helper_fns, top_calls, "$pion_" + g.pkg_prefix + "init_chunk_" + chunk_idx.to_string(), chunk_idx)
   }
 
   csb.write_builder(helper_fns)
+  qbe_emit_init_wrapper(g, csb, init_sym, init_guard_sym, export_init, StringBuilder(), top_calls, true)
+  (csb.to_string(), static_rhs, runtime_consts.length() > 0, true)
+}
+
+///|
+fn qbe_flush_init_chunk(g : QbeGen, helper_fns : StringBuilder, top_calls : StringBuilder, sym : String, chunk_idx : Int) -> Int {
+  qbe_clear_block_caches(g)
+  qbe_emit_term(g, "ret")
+  helper_fns.write_string("function " + sym + "() {\n@start\n")
+  helper_fns.write_builder(g.fn_allocs)
+  helper_fns.write_builder(g.fn_body)
+  helper_fns.write_string("}\n\n")
+  top_calls.write_string("    call " + sym + "()\n")
+  chunk_idx + 1
+}
+
+///|
+fn qbe_emit_init_wrapper(
+  g : QbeGen,
+  csb : StringBuilder,
+  init_sym : String,
+  init_guard_sym : String,
+  export_init : Bool,
+  allocs : StringBuilder,
+  body : StringBuilder,
+  emit_ret : Bool,
+) -> Unit {
   if !g.target_wasm {
     let body_sym = init_sym + "__body"
-    csb.write_string("function ")
-    csb.write_string(body_sym)
-    csb.write_string("() {\n@start\n")
-    csb.write_builder(top_calls)
-    csb.write_string("    ret\n}\n\n")
-    if export_init {
-      csb.write_string("export ")
-    }
-    csb.write_string("function ")
-    csb.write_string(init_sym)
-    csb.write_string("() {\n@start\n    call $pion_once_call(l ")
-    csb.write_string(init_guard_sym)
-    csb.write_string(", l ")
-    csb.write_string(body_sym)
-    csb.write_string(")\n    ret\n}\n\n")
+    csb.write_string("function " + body_sym + "() {\n@start\n")
+    csb.write_builder(allocs)
+    csb.write_builder(body)
+    if emit_ret { csb.write_string("    ret\n") }
+    csb.write_string("}\n\n")
+    if export_init { csb.write_string("export ") }
+    csb.write_string("function " + init_sym + "() {\n@start\n    call $pion_once_call(l " + init_guard_sym + ", l " + body_sym + ")\n    ret\n}\n\n")
   } else {
-    if export_init {
-      csb.write_string("export ")
-    }
-    csb.write_string("function ")
-    csb.write_string(init_sym)
-    csb.write_string("() {\n@start\n    %_ic_done =w loaduw ")
-    csb.write_string(init_guard_sym)
-    csb.write_string("\n    jnz %_ic_done, @_ic_ret, @_ic_run\n@_ic_run\n    storew 1, ")
-    csb.write_string(init_guard_sym)
-    csb.write_string("\n")
-    csb.write_builder(top_calls)
-    csb.write_string("    ret\n@_ic_ret\n    ret\n}\n\n")
+    if export_init { csb.write_string("export ") }
+    csb.write_string("function " + init_sym + "() {\n@start\n")
+    csb.write_builder(allocs)
+    csb.write_string("    %_ic_done =w loaduw " + init_guard_sym + "\n    jnz %_ic_done, @_ic_ret, @_ic_run\n@_ic_run\n    storew 1, " + init_guard_sym + "\n")
+    csb.write_builder(body)
+    if emit_ret { csb.write_string("    ret\n") }
+    csb.write_string("@_ic_ret\n    ret\n}\n\n")
   }
-  (csb.to_string(), static_rhs, runtime_consts.length() > 0, true)
 }
 
 ///|
@@ -7353,27 +7220,12 @@ pub struct QbeTestEmitResult {
 }
 
 ///|
-pub fn qbe_test_emit_empty() -> QbeTestEmitResult {
-  QbeTestEmitResult::{ error_json: "", ssa: "", test_names: [] }
-}
-
-///|
 pub fn emit_qbe_test_package(
   pkg : Package,
   tc : TypeChecker,
   dep_pkg_names : Array[String],
 ) -> QbeTestEmitResult {
   emit_qbe_test_package_target_release(pkg, tc, dep_pkg_names, "", false)
-}
-
-///|
-pub fn emit_qbe_test_package_target(
-  pkg : Package,
-  tc : TypeChecker,
-  dep_pkg_names : Array[String],
-  target_name : String,
-) -> QbeTestEmitResult {
-  emit_qbe_test_package_target_release(pkg, tc, dep_pkg_names, target_name, false)
 }
 
 ///|
@@ -7385,6 +7237,37 @@ pub fn emit_qbe_test_package_target_release(
   release : Bool,
 ) -> QbeTestEmitResult {
   emit_qbe_test_package_target_release_opts(pkg, tc, dep_pkg_names, target_name, release, 0)
+}
+
+///|
+fn qbe_emit_pkg_init_and_fns(
+  g : QbeGen,
+  pkg : Package,
+  tc : TypeChecker,
+  const_decls : Array[ConstDecl],
+  tl_decls : Array[ConstDecl],
+  dep_pkg_names : Array[String],
+  fns_buf : StringBuilder,
+) -> (String, String, Map[String, String], Bool, Bool, String, Bool) {
+  let init_sym = "$pion_" + g.pkg_prefix + "init_consts"
+  let init_guard_sym = "$pion_" + g.pkg_prefix + "consts_inited"
+  let has_init = const_decls.length() > 0 || tc.multi_pkg
+  let (init_consts_code, const_static_rhs, has_runtime_consts, needs_guard) = if has_init {
+    qbe_emit_init_consts_block(g, tc, const_decls, dep_pkg_names, init_sym, init_guard_sym, false)
+  } else {
+    ("", Map([]), false, false)
+  }
+  let ext_init_sym = if has_init { init_sym } else { "" }
+  let ext_guard_sym = if has_init { init_guard_sym } else { "" }
+  let mut fi = 0
+  while fi < pkg.files.length() {
+    g.cur_file_idx = fi
+    qbe_emit_file_fns(g, pkg.files[fi], ext_init_sym, ext_guard_sym, [], "", fns_buf)
+    fi = fi + 1
+  }
+  qbe_emit_tl_decls(g, tc, tl_decls, fns_buf, tc.multi_pkg)
+  qbe_drain_mono_queue(g, fns_buf)
+  (init_consts_code, init_guard_sym, const_static_rhs, has_runtime_consts, needs_guard, init_sym, has_init)
 }
 
 ///|
@@ -7411,26 +7294,9 @@ pub fn emit_qbe_test_package_target_release_opts(
     test_names.push(td.name)
   }
 
-  let init_sym = "$pion_" + g.pkg_prefix + "init_consts"
-  let init_guard_sym = "$pion_" + g.pkg_prefix + "consts_inited"
-  let has_init = const_decls.length() > 0 || tc.multi_pkg
-  let (init_consts_code, const_static_rhs, has_runtime_consts, needs_guard) = if has_init {
-    qbe_emit_init_consts_block(g, tc, const_decls, dep_pkg_names, init_sym, init_guard_sym, false)
-  } else {
-    ("", Map([]), false, false)
-  }
-
-  let ext_init_sym = if has_init { init_sym } else { "" }
-  let ext_guard_sym = if has_init { init_guard_sym } else { "" }
   let fns_buf = StringBuilder()
-  let mut fi = 0
-  while fi < pkg.files.length() {
-    g.cur_file_idx = fi
-    qbe_emit_file_fns(g, pkg.files[fi], ext_init_sym, ext_guard_sym, [], "", fns_buf)
-    fi = fi + 1
-  }
-  qbe_emit_tl_decls(g, tc, tl_decls, fns_buf, tc.multi_pkg)
-  qbe_drain_mono_queue(g, fns_buf)
+  let (init_consts_code, init_guard_sym, const_static_rhs, has_runtime_consts, needs_guard, init_sym, has_init) =
+    qbe_emit_pkg_init_and_fns(g, pkg, tc, const_decls, tl_decls, dep_pkg_names, fns_buf)
   if g.mono_error != "" {
     qbe_release_pools(g)
     return QbeTestEmitResult::{ error_json: g.mono_error, ssa: "", test_names: [] }
@@ -7729,26 +7595,9 @@ pub fn emit_qbe_benches_target(
     bench_names.push(td.name)
   }
 
-  let init_sym = "$pion_" + g.pkg_prefix + "init_consts"
-  let init_guard_sym = "$pion_" + g.pkg_prefix + "consts_inited"
-  let has_init = const_decls.length() > 0 || tc.multi_pkg
-  let (init_consts_code, const_static_rhs, has_runtime_consts, needs_guard) = if has_init {
-    qbe_emit_init_consts_block(g, tc, const_decls, dep_pkg_names, init_sym, init_guard_sym, false)
-  } else {
-    ("", Map([]), false, false)
-  }
-
-  let ext_init_sym = if has_init { init_sym } else { "" }
-  let ext_guard_sym = if has_init { init_guard_sym } else { "" }
   let fns_buf = StringBuilder()
-  let mut fi = 0
-  while fi < pkg.files.length() {
-    g.cur_file_idx = fi
-    qbe_emit_file_fns(g, pkg.files[fi], ext_init_sym, ext_guard_sym, [], "", fns_buf)
-    fi = fi + 1
-  }
-  qbe_emit_tl_decls(g, tc, tl_decls, fns_buf, tc.multi_pkg)
-  qbe_drain_mono_queue(g, fns_buf)
+  let (init_consts_code, init_guard_sym, const_static_rhs, has_runtime_consts, needs_guard, init_sym, has_init) =
+    qbe_emit_pkg_init_and_fns(g, pkg, tc, const_decls, tl_decls, dep_pkg_names, fns_buf)
   if g.mono_error != "" {
     qbe_release_pools(g)
     return QbeBenchEmitResult::{ error_json: g.mono_error, ssa: "", bench_names: [], syms_sidecar: "" }

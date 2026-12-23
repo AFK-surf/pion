@@ -1387,35 +1387,32 @@ fn pir_emit_stack_agg_val(
 ) -> QbeVal {
   let g = pe.g
   match e {
-    LStruct(_, fields, TStruct(sn, targs)) =>
-      match pir_lookup_struct_info_inst(g, sn, targs) {
-        Some(sinfo) => {
+    LStruct(_, _, _) | LTuple(_, _) => {
+      let spec = match e {
+        LStruct(_, fields, TStruct(sn, targs)) =>
+          match pir_lookup_struct_info_inst(g, sn, targs) {
+            Some(sinfo) => Some((fields, sinfo.field_tys, TStruct(sn, targs)))
+            None => None
+          }
+        LTuple(elems, TTuple(etys)) => Some((elems, etys, TTuple(etys)))
+        _ => None
+      }
+      match spec {
+        Some((exprs, ftys, out_ty)) => {
           let vals : Array[String] = []
           let mut is_pod = true
           let mut i = 0
-          while i < sinfo.field_names.length() {
-            if pir_needs_rc(g, sinfo.field_tys[i]) { is_pod = false }
-            vals.push(pir_emit_stack_agg_field(pe, fields[i], sinfo.field_tys[i], use_call_temps, call_temps))
+          while i < ftys.length() {
+            if pir_needs_rc(g, ftys[i]) { is_pod = false }
+            vals.push(pir_emit_stack_agg_field(pe, exprs[i], ftys[i], use_call_temps, call_temps))
             i = i + 1
           }
-          let obj = pir_emit_stack_fields_obj(g, 4, if is_pod { 11 } else { 3 }, vals, sinfo.field_tys)
+          let obj = pir_emit_stack_fields_obj(g, 4, if is_pod { 11 } else { 3 }, vals, ftys)
           g.immortal_regs.set(obj, true)
-          qval(obj, TStruct(sn, targs))
+          qval(obj, out_ty)
         }
         None => pir_emit_expr_owned(pe, e)
       }
-    LTuple(elems, TTuple(etys)) => {
-      let vals : Array[String] = []
-      let mut is_pod = true
-      let mut i = 0
-      while i < etys.length() {
-        if pir_needs_rc(g, etys[i]) { is_pod = false }
-        vals.push(pir_emit_stack_agg_field(pe, elems[i], etys[i], use_call_temps, call_temps))
-        i = i + 1
-      }
-      let obj = pir_emit_stack_fields_obj(g, 4, if is_pod { 11 } else { 3 }, vals, etys)
-      g.immortal_regs.set(obj, true)
-      qval(obj, TTuple(etys))
     }
     LPure("Pion.Map.get", args, ty) => qbe_emit_map_get(pe, args, ty, true, call_temps, use_call_temps=use_call_temps)
     LCtor("Option", "Some", args, TOption(inner)) if shared_obj.length() == 0 && !in_branch => {
@@ -2466,23 +2463,7 @@ fn pir_emit_heap_struct_moving(
     pir_drop_temps(pe, ub_temps)
     return qval(obj, ty)
   }
-  let alloc_sz = payload_sz + drop_arg.tail_words.length() * 8
-  qbe_emit(
-    g,
-    obj +
-    " =l call $pion_alloc_uninit(w " +
-    alloc_sz.to_string() +
-    ", w " +
-    (4 + drop_arg.tag_flags).to_string() +
-    ", l " +
-    drop_arg.drop_val +
-    ")" +
-    (if g.prof_sites {
-      qbe_prof_site_suffix(g, if sinfo.decl.is_val { "alloc:val_struct" } else { "alloc:struct" })
-    } else {
-      ""
-    }),
-  )
+  pir_emit_alloc_uninit(g, obj, payload_sz, 4, drop_arg, if g.prof_sites { if sinfo.decl.is_val { "alloc:val_struct" } else { "alloc:struct" } } else { "" })
   if n_copy >= PIR_STRUCT_MEMCPY_MIN {
     if g.target_wasm {
       qbe_emit(g, "blit " + ub_reg + ", " + obj + ", " + payload_sz.to_string())

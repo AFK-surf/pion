@@ -2526,6 +2526,14 @@ fn qbe_untyped_norm(
 }
 
 ///|
+fn qbe_end_slot_load(g : QbeGen, l_end : String, slot : String) -> String {
+  qbe_emit_lbl(g, l_end)
+  let r = qbe_tmp(g)
+  qbe_emit(g, r + " =l loadl " + slot)
+  r
+}
+
+///|
 /// Normalizes the payload of a niche `Option` (the pointer `cur` itself) when it is non-null.
 fn qbe_untyped_norm_niche_opt(
   g : QbeGen,
@@ -2548,10 +2556,7 @@ fn qbe_untyped_norm_niche_opt(
   qbe_emit_lbl(g, l_none)
   qbe_emit(g, "storel 0, " + slot)
   qbe_emit_term(g, "jmp " + l_end)
-  qbe_emit_lbl(g, l_end)
-  let r = qbe_tmp(g)
-  qbe_emit(g, r + " =l loadl " + slot)
-  r
+  qbe_end_slot_load(g, l_end, slot)
 }
 
 ///|
@@ -2591,10 +2596,7 @@ fn qbe_untyped_norm_boxed_opt(
   }
   qbe_emit(g, "storel " + reg + ", " + slot)
   qbe_emit_term(g, "jmp " + l_end)
-  qbe_emit_lbl(g, l_end)
-  let r = qbe_tmp(g)
-  qbe_emit(g, r + " =l loadl " + slot)
-  r
+  qbe_end_slot_load(g, l_end, slot)
 }
 
 ///|
@@ -2662,10 +2664,7 @@ fn qbe_untyped_norm_boxed_result(
   qbe_untyped_norm_result_arm(g, none_mode, reg, slot, l_end, needs.0, srcs.0, 0, ty, ok_ty, err_ty, dec_old)
   qbe_emit_lbl(g, l_err)
   qbe_untyped_norm_result_arm(g, none_mode, reg, slot, l_end, needs.1, srcs.1, 1, ty, ok_ty, err_ty, dec_old)
-  qbe_emit_lbl(g, l_end)
-  let r = qbe_tmp(g)
-  qbe_emit(g, r + " =l loadl " + slot)
-  r
+  qbe_end_slot_load(g, l_end, slot)
 }
 
 ///|
@@ -3021,10 +3020,7 @@ fn qbe_box_sret_result(g : QbeGen, sret_buf : String, ret_ty : Ty) -> String {
   let rerr = qbe_emit_result(g, 1, pay, ok_ty, err_ty)
   qbe_emit(g, "storel " + rerr + ", " + slot)
   qbe_emit_term(g, "jmp " + l_end)
-  qbe_emit_lbl(g, l_end)
-  let r = qbe_tmp(g)
-  qbe_emit(g, r + " =l loadl " + slot)
-  r
+  qbe_end_slot_load(g, l_end, slot)
 }
 
 ///|
@@ -3130,10 +3126,7 @@ fn qbe_normalize_untyped_none(g : QbeGen, reg : String) -> String {
   qbe_emit_lbl(g, l_keep)
   qbe_emit(g, "storel " + reg + ", " + slot)
   qbe_emit_term(g, "jmp " + l_end)
-  qbe_emit_lbl(g, l_end)
-  let r = qbe_tmp(g)
-  qbe_emit(g, r + " =l loadl " + slot)
-  r
+  qbe_end_slot_load(g, l_end, slot)
 }
 
 ///|
@@ -5585,6 +5578,49 @@ fn qbe_vmap_key_call_args(ka : QbeVMapKeyArgs) -> String {
 }
 
 ///|
+fn qbe_any_struct_field_in(g : QbeGen, sinfo : StructInfo, sub_pkg : String, pred : (Ty) -> Bool) -> Bool {
+  let saved_pkg = g.mono_pkg
+  g.mono_pkg = sub_pkg
+  let mut fi = 0
+  while fi < sinfo.field_tys.length() {
+    if pred(sinfo.field_tys[fi]) { g.mono_pkg = saved_pkg; return true }
+    fi = fi + 1
+  }
+  g.mono_pkg = saved_pkg
+  false
+}
+
+///|
+fn qbe_any_enum_field_in(g : QbeGen, einfo : EnumInfo, sub_pkg : String, pred : (Ty) -> Bool) -> Bool {
+  let saved_pkg = g.mono_pkg
+  g.mono_pkg = sub_pkg
+  let mut vi = 0
+  while vi < einfo.variants.length() {
+    let v = einfo.variants[vi]
+    let mut fi = 0
+    while fi < v.field_tys.length() {
+      if pred(v.field_tys[fi]) { g.mono_pkg = saved_pkg; return true }
+      fi = fi + 1
+    }
+    vi = vi + 1
+  }
+  g.mono_pkg = saved_pkg
+  false
+}
+
+///|
+fn qbe_any_nominal_field(g : QbeGen, rname : String, pred : (Ty) -> Bool) -> Bool {
+  match qbe_lookup_struct_info_with_pkg(g, rname) {
+    Some((sinfo, sub_pkg)) => if qbe_any_struct_field_in(g, sinfo, sub_pkg, pred) { return true }
+    None => ()
+  }
+  match qbe_lookup_enum_info_with_pkg(g, rname) {
+    Some((einfo, sub_pkg)) => qbe_any_enum_field_in(g, einfo, sub_pkg, pred)
+    None => false
+  }
+}
+
+///|
 /// Generic fns are monomorphized when bounded, or when their body uses
 /// `==` / `!=` and every type argument is concrete: the erased body would
 /// compare `T` values by pointer, while `String` must compare bytes and
@@ -5631,19 +5667,7 @@ fn qbe_ty_has_option(g : QbeGen, ty : Ty, depth : Int) -> Bool {
       }
       if sargs.length() > 0 {
         match qbe_lookup_struct_info_with_pkg(g, sname) {
-          Some((sinfo, sub_pkg)) => {
-            let saved_pkg = g.mono_pkg
-            g.mono_pkg = sub_pkg
-            let mut fi = 0
-            while fi < sinfo.field_tys.length() {
-              if qbe_ty_has_option(g, sinfo.field_tys[fi], depth + 1) {
-                g.mono_pkg = saved_pkg
-                return true
-              }
-              fi = fi + 1
-            }
-            g.mono_pkg = saved_pkg
-          }
+          Some((sinfo, sub_pkg)) => return qbe_any_struct_field_in(g, sinfo, sub_pkg, fn(ft) { qbe_ty_has_option(g, ft, depth + 1) })
           None => ()
         }
       }
@@ -5659,24 +5683,7 @@ fn qbe_ty_has_option(g : QbeGen, ty : Ty, depth : Int) -> Bool {
       }
       if eargs.length() > 0 {
         match qbe_lookup_enum_info_with_pkg(g, ename) {
-          Some((einfo, sub_pkg)) => {
-            let saved_pkg = g.mono_pkg
-            g.mono_pkg = sub_pkg
-            let mut vi = 0
-            while vi < einfo.variants.length() {
-              let v = einfo.variants[vi]
-              let mut fi = 0
-              while fi < v.field_tys.length() {
-                if qbe_ty_has_option(g, v.field_tys[fi], depth + 1) {
-                  g.mono_pkg = saved_pkg
-                  return true
-                }
-                fi = fi + 1
-              }
-              vi = vi + 1
-            }
-            g.mono_pkg = saved_pkg
-          }
+          Some((einfo, sub_pkg)) => return qbe_any_enum_field_in(g, einfo, sub_pkg, fn(ft) { qbe_ty_has_option(g, ft, depth + 1) })
           None => ()
         }
       }
@@ -6092,22 +6099,9 @@ fn qbe_ty_has_sync_or_container(
         i = i + 1
       }
       match qbe_lookup_struct_info_with_pkg(g, sname) {
-        Some((sinfo, sub_pkg)) => {
-          let saved_pkg = g.mono_pkg
-          g.mono_pkg = sub_pkg
-          let mut fi = 0
-          while fi < sinfo.field_tys.length() {
-            if qbe_ty_has_sync_or_container(g, sinfo.field_tys[fi], depth + 1, include_read_arr) {
-              g.mono_pkg = saved_pkg
-              return true
-            }
-            fi = fi + 1
-          }
-          g.mono_pkg = saved_pkg
-        }
-        None => ()
+        Some((sinfo, sub_pkg)) => qbe_any_struct_field_in(g, sinfo, sub_pkg, fn(ft) { qbe_ty_has_sync_or_container(g, ft, depth + 1, include_read_arr) })
+        None => false
       }
-      false
     }
     TEnum(ename, eargs) => {
       let mut i = 0
@@ -6118,27 +6112,9 @@ fn qbe_ty_has_sync_or_container(
         i = i + 1
       }
       match qbe_lookup_enum_info_with_pkg(g, ename) {
-        Some((einfo, sub_pkg)) => {
-          let saved_pkg = g.mono_pkg
-          g.mono_pkg = sub_pkg
-          let mut vi = 0
-          while vi < einfo.variants.length() {
-            let v = einfo.variants[vi]
-            let mut fi = 0
-            while fi < v.field_tys.length() {
-              if qbe_ty_has_sync_or_container(g, v.field_tys[fi], depth + 1, include_read_arr) {
-                g.mono_pkg = saved_pkg
-                return true
-              }
-              fi = fi + 1
-            }
-            vi = vi + 1
-          }
-          g.mono_pkg = saved_pkg
-        }
-        None => ()
+        Some((einfo, sub_pkg)) => qbe_any_enum_field_in(g, einfo, sub_pkg, fn(ft) { qbe_ty_has_sync_or_container(g, ft, depth + 1, include_read_arr) })
+        None => false
       }
-      false
     }
     _ => false
   }
@@ -6172,44 +6148,7 @@ fn qbe_type_expr_has_sync_or_container(
         }
         i = i + 1
       }
-      match qbe_lookup_struct_info_with_pkg(g, rname) {
-        Some((sinfo, sub_pkg)) => {
-          let saved_pkg = g.mono_pkg
-          g.mono_pkg = sub_pkg
-          let mut fi = 0
-          while fi < sinfo.field_tys.length() {
-            if qbe_ty_has_sync_or_container(g, sinfo.field_tys[fi], depth + 1, include_read_arr) {
-              g.mono_pkg = saved_pkg
-              return true
-            }
-            fi = fi + 1
-          }
-          g.mono_pkg = saved_pkg
-        }
-        None => ()
-      }
-      match qbe_lookup_enum_info_with_pkg(g, rname) {
-        Some((einfo, sub_pkg)) => {
-          let saved_pkg = g.mono_pkg
-          g.mono_pkg = sub_pkg
-          let mut vi = 0
-          while vi < einfo.variants.length() {
-            let v = einfo.variants[vi]
-            let mut fi = 0
-            while fi < v.field_tys.length() {
-              if qbe_ty_has_sync_or_container(g, v.field_tys[fi], depth + 1, include_read_arr) {
-                g.mono_pkg = saved_pkg
-                return true
-              }
-              fi = fi + 1
-            }
-            vi = vi + 1
-          }
-          g.mono_pkg = saved_pkg
-        }
-        None => ()
-      }
-      false
+      qbe_any_nominal_field(g, rname, fn(ft) { qbe_ty_has_sync_or_container(g, ft, depth + 1, include_read_arr) })
     }
     TyTuple(elems, _) => {
       let mut i = 0
