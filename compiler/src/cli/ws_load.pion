@@ -964,11 +964,22 @@ fn drv_git_timeout(
 /// hard wall-clock timeout (`drv_git_timeout_ms`) and bounded retry (up to 2
 /// retries = 3 attempts, 1000 ms / 2000 ms backoff by default) on transient
 /// network failures.
-fn drv_git_remote(world : World, args : Array[String]) -> Result[String, String] {
+fn drv_git_remote_ex(
+  world : World,
+  args : Array[String],
+  clear_dir : Option[String],
+  err_msg : String,
+) -> Result[String, String] {
   let base_ms = drv_git_retry_base_ms(world)
   let timeout_ms = drv_git_timeout_ms(world)
   let mut attempt = 0
   while true {
+    if attempt > 0 {
+      match clear_dir {
+        Some(dir) => drv_rm_rf(world, dir)
+        None => ()
+      }
+    }
     match drv_git_timeout(world, args, timeout_ms) {
       Ok(out) => return Ok(out)
       Err(e) => {
@@ -984,7 +995,12 @@ fn drv_git_remote(world : World, args : Array[String]) -> Result[String, String]
       }
     }
   }
-  Err("git remote command failed")
+  Err(err_msg)
+}
+
+///|
+fn drv_git_remote(world : World, args : Array[String]) -> Result[String, String] {
+  drv_git_remote_ex(world, args, None, "git remote command failed")
 }
 
 ///|
@@ -996,29 +1012,7 @@ fn drv_git_remote_clone(
   args : Array[String],
   dest_dir : String,
 ) -> Result[String, String] {
-  let base_ms = drv_git_retry_base_ms(world)
-  let timeout_ms = drv_git_timeout_ms(world)
-  let mut attempt = 0
-  while true {
-    if attempt > 0 {
-      drv_rm_rf(world, dest_dir)
-    }
-    match drv_git_timeout(world, args, timeout_ms) {
-      Ok(out) => return Ok(out)
-      Err(e) => {
-        if attempt >= 2 || !drv_git_is_transient_net_err(e) {
-          return Err(e)
-        }
-        let delay_ms = base_ms * (attempt + 1)
-        if delay_ms > 0 {
-          let capped = if delay_ms > 5000 { 5000 } else { delay_ms }
-          sleep_ms(world, capped)
-        }
-        attempt = attempt + 1
-      }
-    }
-  }
-  Err("git clone failed")
+  drv_git_remote_ex(world, args, Some(dest_dir), "git clone failed")
 }
 
 ///|
@@ -1759,6 +1753,22 @@ fn drv_abs_path(world : World, path : String) -> String {
 }
 
 ///|
+fn drv_ws_expand_member_pat(
+  world : World,
+  norm_root : String,
+  norm_pat : String,
+) -> Array[String] {
+  if !drv_str_has_star(norm_pat) {
+    return [drv_resolve_rel_path(norm_root, norm_pat)]
+  }
+  let seen : Map[String, Bool] = Map([])
+  let matched : Array[String] = []
+  let pat_segs = drv_split_rel_segs(norm_pat)
+  drv_glob_member_dirs(world, norm_root, "", 0, pat_segs, norm_pat, seen, matched)
+  matched
+}
+
+///|
 fn drv_ws_declares_member(
   world : World,
   ws_root : String,
@@ -1787,33 +1797,13 @@ fn drv_ws_declares_member(
   }
   i = 0
   while i < ws_mf.workspace_members.length() {
-    let norm_pat = drv_normalize_path(ws_mf.workspace_members[i])
-    if drv_str_has_star(norm_pat) {
-      let seen : Map[String, Bool] = Map([])
-      let matched : Array[String] = []
-      let pat_segs = drv_split_rel_segs(norm_pat)
-      drv_glob_member_dirs(
-        world,
-        norm_root,
-        "",
-        0,
-        pat_segs,
-        norm_pat,
-        seen,
-        matched,
-      )
-      let mut mi = 0
-      while mi < matched.length() {
-        if drv_canon_dir(world, matched[mi]) == target_canon {
-          return true
-        }
-        mi = mi + 1
-      }
-    } else {
-      let cand = drv_resolve_rel_path(norm_root, norm_pat)
-      if drv_canon_dir(world, cand) == target_canon {
+    let matched = drv_ws_expand_member_pat(world, norm_root, drv_normalize_path(ws_mf.workspace_members[i]))
+    let mut mi = 0
+    while mi < matched.length() {
+      if drv_canon_dir(world, matched[mi]) == target_canon {
         return true
       }
+      mi = mi + 1
     }
     i = i + 1
   }
@@ -1831,33 +1821,41 @@ fn drv_ws_member_canon_set(
   members.set(drv_canon_dir(world, norm_root), true)
   let mut i = 0
   while i < ws_mf.workspace_members.length() {
-    let norm_pat = drv_normalize_path(ws_mf.workspace_members[i])
-    if drv_str_has_star(norm_pat) {
-      let seen : Map[String, Bool] = Map([])
-      let matched : Array[String] = []
-      let pat_segs = drv_split_rel_segs(norm_pat)
-      drv_glob_member_dirs(
-        world,
-        norm_root,
-        "",
-        0,
-        pat_segs,
-        norm_pat,
-        seen,
-        matched,
-      )
-      let mut mi = 0
-      while mi < matched.length() {
-        members.set(drv_canon_dir(world, matched[mi]), true)
-        mi = mi + 1
-      }
-    } else {
-      let cand = drv_resolve_rel_path(norm_root, norm_pat)
-      members.set(drv_canon_dir(world, cand), true)
+    let matched = drv_ws_expand_member_pat(world, norm_root, drv_normalize_path(ws_mf.workspace_members[i]))
+    let mut mi = 0
+    while mi < matched.length() {
+      members.set(drv_canon_dir(world, matched[mi]), true)
+      mi = mi + 1
     }
     i = i + 1
   }
   members
+}
+
+///|
+fn drv_read_parsed_manifest(
+  world : World,
+  mf_path : String,
+) -> Result[(String, PackageManifest), String] {
+  let txt = match fs_read(world, mf_path) {
+    Err(e) => return Err("failed to read " + mf_path + ": " + e)
+    Ok(t) => t
+  }
+  match parse_pion_toml(txt) {
+    Err(e) => Err(e)
+    Ok(m) => Ok((txt, m))
+  }
+}
+
+///|
+fn drv_read_manifest_opt(
+  world : World,
+  mf_path : String,
+) -> Option[(String, PackageManifest)] {
+  match drv_read_parsed_manifest(world, mf_path) {
+    Ok(v) => Some(v)
+    Err(_) => None
+  }
 }
 
 ///|
@@ -1871,17 +1869,13 @@ fn drv_walk_enclosing_workspace(
   while depth < 16 {
     let mf_path = drv_join_path(cur, "pion.toml")
     if fs_exists(world, mf_path) {
-      match fs_read(world, mf_path) {
-        Ok(txt) =>
-          match parse_pion_toml(txt) {
-            Ok(mf) =>
-              if mf.is_workspace &&
-                drv_ws_declares_member(world, cur, mf, target_canon) {
-                return Some(DrvEnclosingWs::{ root_dir: cur, manifest: mf, manifest_text: txt })
-              }
-            Err(_) => ()
+      match drv_read_manifest_opt(world, mf_path) {
+        Some((txt, mf)) =>
+          if mf.is_workspace &&
+            drv_ws_declares_member(world, cur, mf, target_canon) {
+            return Some(DrvEnclosingWs::{ root_dir: cur, manifest: mf, manifest_text: txt })
           }
-        Err(_) => ()
+        None => ()
       }
     }
     if cur == "/" || cur == "." || cur.length() == 0 {
@@ -1912,13 +1906,9 @@ fn drv_lock_base_of(root_dir : String, enclosing_ws : Option[DrvEnclosingWs]) ->
 /// `root_dir` has no readable manifest).
 fn drv_lock_path_for(world : World, root_dir : String) -> Option[String] {
   let mf_path = drv_join_path(drv_normalize_path(root_dir), "pion.toml")
-  let txt = match fs_read(world, mf_path) {
-    Ok(t) => t
-    Err(_) => return None
-  }
-  let mf = match parse_pion_toml(txt) {
-    Ok(m) => m
-    Err(_) => return None
+  let (txt, mf) = match drv_read_manifest_opt(world, mf_path) {
+    Some(v) => v
+    None => return None
   }
   let ws = if mf.is_workspace {
     Some(DrvEnclosingWs::{ root_dir: drv_abs_path(world, root_dir), manifest: mf, manifest_text: txt })
@@ -2150,6 +2140,32 @@ fn drv_expand_workspace_default_members(
   }
   let seen_canon : Map[String, Bool] = Map([])
   let out : Array[String] = []
+  let add_member = fn(pat : String, cand : String, is_glob : Bool) -> Result[Unit, String] {
+    let cc = drv_canon_dir(world, cand)
+    match all_canon_to_path.get(cc) {
+      None =>
+        Err(
+          if is_glob {
+            "workspace default-member `" +
+            pat +
+            "` matched `" +
+            cand +
+            "`, which is not a member of [workspace].members"
+          } else {
+            "workspace default-member `" +
+            pat +
+            "` is not a member of [workspace].members"
+          },
+        )
+      Some(canon_member) => {
+        if !seen_canon.contains(cc) {
+          seen_canon.set(cc, true)
+          out.push(canon_member)
+        }
+        Ok(())
+      }
+    }
+  }
   let mut i = 0
   while i < ws_mf.workspace_default_members.length() {
     let pat = ws_mf.workspace_default_members[i]
@@ -2162,19 +2178,7 @@ fn drv_expand_workspace_default_members(
     }
     let norm_pat = drv_normalize_path(pat)
     if drv_str_has_star(norm_pat) {
-      let gseen : Map[String, Bool] = Map([])
-      let gmatched : Array[String] = []
-      let pat_segs = drv_split_rel_segs(norm_pat)
-      drv_glob_member_dirs(
-        world,
-        norm_root,
-        "",
-        0,
-        pat_segs,
-        norm_pat,
-        gseen,
-        gmatched,
-      )
+      let gmatched = drv_ws_expand_member_pat(world, norm_root, norm_pat)
       if gmatched.length() == 0 {
         return Err(
           "workspace default-member `" + pat + "` matched no workspace members",
@@ -2182,22 +2186,9 @@ fn drv_expand_workspace_default_members(
       }
       let mut gi = 0
       while gi < gmatched.length() {
-        let gm = gmatched[gi]
-        let gc = drv_canon_dir(world, gm)
-        match all_canon_to_path.get(gc) {
-          None =>
-            return Err(
-              "workspace default-member `" +
-              pat +
-              "` matched `" +
-              gm +
-              "`, which is not a member of [workspace].members",
-            )
-          Some(canon_member) =>
-            if !seen_canon.contains(gc) {
-              seen_canon.set(gc, true)
-              out.push(canon_member)
-            }
+        match add_member(pat, gmatched[gi], true) {
+          Err(e) => return Err(e)
+          Ok(_) => ()
         }
         gi = gi + 1
       }
@@ -2208,19 +2199,9 @@ fn drv_expand_workspace_default_members(
           "workspace default-member `" + pat + "` has no pion.toml at " + cand,
         )
       }
-      let cc = drv_canon_dir(world, cand)
-      match all_canon_to_path.get(cc) {
-        None =>
-          return Err(
-            "workspace default-member `" +
-            pat +
-            "` is not a member of [workspace].members",
-          )
-        Some(canon_member) =>
-          if !seen_canon.contains(cc) {
-            seen_canon.set(cc, true)
-            out.push(canon_member)
-          }
+      match add_member(pat, cand, false) {
+        Err(e) => return Err(e)
+        Ok(_) => ()
       }
     }
     i = i + 1
@@ -2243,13 +2224,9 @@ fn drv_resolve_workspace_root_for_flag(
 ) -> Result[String, String] {
   let mf_path = drv_join_path(drv_normalize_path(dir), "pion.toml")
   if fs_exists(world, mf_path) {
-    let mf_txt = match fs_read(world, mf_path) {
-      Err(e) => return Err("failed to read " + mf_path + ": " + e)
-      Ok(t) => t
-    }
-    let mf = match parse_pion_toml(mf_txt) {
+    let (_, mf) = match drv_read_parsed_manifest(world, mf_path) {
       Err(e) => return Err(e)
-      Ok(m) => m
+      Ok(v) => v
     }
     if mf.is_workspace {
       return Ok(dir)
@@ -2294,13 +2271,9 @@ fn drv_ws_group_load_roots(
   if !fs_exists(world, root_mf_path) {
     return Ok([])
   }
-  let root_txt = match fs_read(world, root_mf_path) {
-    Err(e) => return Err("failed to read " + root_mf_path + ": " + e)
-    Ok(t) => t
-  }
-  let root_mf = match parse_pion_toml(root_txt) {
+  let (_, root_mf) = match drv_read_parsed_manifest(world, root_mf_path) {
     Err(e) => return Err(e)
-    Ok(m) => m
+    Ok(v) => v
   }
   if !root_mf.is_workspace {
     return Ok([])
@@ -2318,6 +2291,7 @@ fn drv_ws_group_load_roots(
       roots.push(dir)
     }
   }
+  let mut need_defaults = only_pkgs.length() == 0
   if only_pkgs.length() > 0 {
     let all_members = match drv_expand_workspace_members(world, ws_abs, root_mf) {
       Err(e) => return Err(e)
@@ -2331,29 +2305,24 @@ fn drv_ws_group_load_roots(
       let mdir = all_members[mi]
       let mf_path = drv_join_path(mdir, "pion.toml")
       if fs_exists(world, mf_path) {
-        match fs_read(world, mf_path) {
-          Ok(mt) =>
-            match parse_pion_toml(mt) {
-              Ok(mmf) =>
-                if mmf.name.length() > 0 {
-                  let norm_dir = drv_canon_dir(world, mdir)
-                  let rel_loc = pkg_rebase_rel_path(ws_canon, norm_dir)
-                  let src_id = pkg_source_id_path(rel_loc, mmf.name)
-                  let cid = pkg_canon_id(mmf.name, src_id, rel_loc == ".")
-                  by_cid.set(cid, mdir)
-                  match by_name.get(mmf.name) {
-                    Some(arr) => arr.push(mdir)
-                    None => by_name.set(mmf.name, [mdir])
-                  }
-                }
-              Err(_) => ()
+        match drv_read_manifest_opt(world, mf_path) {
+          Some((_, mmf)) =>
+            if mmf.name.length() > 0 {
+              let norm_dir = drv_canon_dir(world, mdir)
+              let rel_loc = pkg_rebase_rel_path(ws_canon, norm_dir)
+              let src_id = pkg_source_id_path(rel_loc, mmf.name)
+              let cid = pkg_canon_id(mmf.name, src_id, rel_loc == ".")
+              by_cid.set(cid, mdir)
+              match by_name.get(mmf.name) {
+                Some(arr) => arr.push(mdir)
+                None => by_name.set(mmf.name, [mdir])
+              }
             }
-          Err(_) => ()
+          None => ()
         }
       }
       mi = mi + 1
     }
-    let mut need_defaults = false
     let mut pi = 0
     while pi < only_pkgs.length() {
       let p = only_pkgs[pi]
@@ -2373,14 +2342,8 @@ fn drv_ws_group_load_roots(
       }
       pi = pi + 1
     }
-    if need_defaults {
-      let mut di = 0
-      while di < default_members.length() {
-        add_root(default_members[di])
-        di = di + 1
-      }
-    }
-  } else {
+  }
+  if need_defaults {
     let mut di = 0
     while di < default_members.length() {
       add_root(default_members[di])
@@ -2452,13 +2415,9 @@ fn drv_resolve_build_pkg_dir(
   active_target : String,
 ) -> Result[String, String] {
   let mf_path = drv_join_path(drv_normalize_path(root_dir), "pion.toml")
-  let mf_txt = match fs_read(world, mf_path) {
-    Err(e) => return Err("failed to read " + mf_path + ": " + e)
-    Ok(t) => t
-  }
-  let mf = match parse_pion_toml(mf_txt) {
+  let (_, mf) = match drv_read_parsed_manifest(world, mf_path) {
     Err(e) => return Err(e)
-    Ok(m) => m
+    Ok(v) => v
   }
   if only_pkg.length() > 0 {
     if mf.is_workspace {
@@ -2477,20 +2436,16 @@ fn drv_resolve_build_pkg_dir(
       let mut i = 0
       while i < members.length() {
         let mdir = members[i]
-        match fs_read(world, drv_join_path(mdir, "pion.toml")) {
-          Ok(mt) =>
-            match parse_pion_toml(mt) {
-              Ok(mmf) => {
-                if mmf.name == only_pkg {
-                  return Ok(mdir)
-                }
-                if mmf.name.length() > 0 {
-                  avail.push(mmf.name)
-                }
-              }
-              Err(_) => ()
+        match drv_read_manifest_opt(world, drv_join_path(mdir, "pion.toml")) {
+          Some((_, mmf)) => {
+            if mmf.name == only_pkg {
+              return Ok(mdir)
             }
-          Err(_) => ()
+            if mmf.name.length() > 0 {
+              avail.push(mmf.name)
+            }
+          }
+          None => ()
         }
         i = i + 1
       }
@@ -2543,21 +2498,16 @@ fn drv_resolve_build_pkg_dir(
   let mut i = 0
   while i < members.length() {
     let mdir = members[i]
-    match fs_read(world, drv_join_path(mdir, "pion.toml")) {
-      Ok(mt) =>
-        match parse_pion_toml(mt) {
-          Ok(mmf) => {
-            if mmf.name.length() > 0 {
-              all_names.push(mmf.name)
-              if drv_pkg_dir_has_main(world, mdir, mmf.name, mmf.target_rules, active_target) {
-                main_dirs.push(mdir)
-                main_names.push(mmf.name)
-              }
-            }
+    match drv_read_manifest_opt(world, drv_join_path(mdir, "pion.toml")) {
+      Some((_, mmf)) =>
+        if mmf.name.length() > 0 {
+          all_names.push(mmf.name)
+          if drv_pkg_dir_has_main(world, mdir, mmf.name, mmf.target_rules, active_target) {
+            main_dirs.push(mdir)
+            main_names.push(mmf.name)
           }
-          Err(_) => ()
         }
-      Err(_) => ()
+      None => ()
     }
     i = i + 1
   }
@@ -4855,9 +4805,9 @@ fn drv_git_nat_fetch_sib_dirs(
     }
     i = i + 1
   }
-  if has_root {
-    match drv_git_raw(world, ["--git-dir", repo, "ls-tree", "-t", "-z", rev]) {
-      Err(_) => return false
+  let load_sibs = fn(argv : Array[String]) -> Bool {
+    match drv_git_raw(world, argv) {
+      Err(_) => false
       Ok(out) => {
         let ents = drv_parse_ls_tree_z(out)
         let mut j = 0
@@ -4869,25 +4819,15 @@ fn drv_git_nat_fetch_sib_dirs(
           }
           j = j + 1
         }
+        true
       }
     }
   }
-  if sub_n > 0 {
-    match drv_git_raw(world, sub_argv) {
-      Err(_) => return false
-      Ok(out) => {
-        let ents = drv_parse_ls_tree_z(out)
-        let mut j = 0
-        while j < ents.length() {
-          let nm = ents[j].name
-          if !ext_sib_seen.contains(nm) {
-            ext_sib_seen.set(nm, true)
-            drv_git_nat_lower_inc(ext_sib_lower, nm)
-          }
-          j = j + 1
-        }
-      }
-    }
+  if has_root && !load_sibs(["--git-dir", repo, "ls-tree", "-t", "-z", rev]) {
+    return false
+  }
+  if sub_n > 0 && !load_sibs(sub_argv) {
+    return false
   }
   true
 }
@@ -5151,52 +5091,46 @@ fn drv_git_nat_verify_all(
   let ext_sib_seen : Map[String, Bool] = Map([])
   let ext_sib_lower : Map[String, Int] = Map([])
   let ext_par_count : Array[Int] = [0]
+  let case_ok = fn(t : String, exact_hit : Bool) -> Bool {
+    drv_git_nat_check_case(view, t, exact_hit) &&
+    drv_git_nat_check_sib_case(view, t, exact_hit, ext_sib_lower)
+  }
+  let visit_pkg_paths = fn(f : (DrvGitNatPkg, String) -> Unit) -> Unit {
+    let mut k = 0
+    while k < nat_pkgs.length() {
+      let np = nat_pkgs[k]
+      let mut ci = 0
+      while ci < np.c_sources.length() {
+        f(np, np.c_sources[ci])
+        ci = ci + 1
+      }
+      let mut ii = 0
+      while ii < np.rel_inc_dirs.length() {
+        f(np, np.rel_inc_dirs[ii])
+        ii = ii + 1
+      }
+      k = k + 1
+    }
+  }
   let ext_list : Array[String] = []
   let ext_seen : Map[String, Bool] = Map([])
-  let queue_ext = fn(d : String, t : String) -> Unit {
-    if !drv_git_path_within(t, d) {
+  visit_pkg_paths(fn(np, t) {
+    if !drv_git_path_within(t, np.dir) {
       if !ext_seen.contains(t) && !drv_git_view_covers(view, t) {
         ext_seen.set(t, true)
         ext_list.push(t)
       }
       drv_git_nat_push_anc_attrs_to_list(t, view, ext_seen, ext_list)
     }
-  }
-  let mut pi = 0
-  while pi < nat_pkgs.length() {
-    let np = nat_pkgs[pi]
-    let mut ci = 0
-    while ci < np.c_sources.length() {
-      queue_ext(np.dir, np.c_sources[ci])
-      ci = ci + 1
-    }
-    let mut ii = 0
-    while ii < np.rel_inc_dirs.length() {
-      queue_ext(np.dir, np.rel_inc_dirs[ii])
-      ii = ii + 1
-    }
-    pi = pi + 1
-  }
+  })
   if ext_list.length() > 0 && !drv_git_view_list_tree_only(world, repo, rev, view, ext_list) {
     return false
   }
   let init_sib_set : Map[String, Bool] = Map([])
   let init_sib_list : Array[String] = []
-  pi = 0
-  while pi < nat_pkgs.length() {
-    let np = nat_pkgs[pi]
-    let mut ci = 0
-    while ci < np.c_sources.length() {
-      drv_git_nat_collect_sib_dirs(view, np.c_sources[ci], ext_par_checked, init_sib_set, init_sib_list)
-      ci = ci + 1
-    }
-    let mut ii = 0
-    while ii < np.rel_inc_dirs.length() {
-      drv_git_nat_collect_sib_dirs(view, np.rel_inc_dirs[ii], ext_par_checked, init_sib_set, init_sib_list)
-      ii = ii + 1
-    }
-    pi = pi + 1
-  }
+  visit_pkg_paths(fn(_, t) {
+    drv_git_nat_collect_sib_dirs(view, t, ext_par_checked, init_sib_set, init_sib_list)
+  })
   if !drv_git_nat_fetch_sib_dirs(world, repo, rev, init_sib_list, ext_par_checked, ext_sib_seen, ext_sib_lower, ext_par_count) {
     return false
   }
@@ -5209,27 +5143,26 @@ fn drv_git_nat_verify_all(
       world, repo, rev, view, t, attr_paths, seen_attrs, anc_attr_checked,
     )
   }
+  let check_entry = fn(t : String, want_kind : String, require_present : Bool) -> Bool {
+    if require_present && !drv_git_view_covers(view, t) {
+      return false
+    }
+    match view.ents.get(t) {
+      Some(e) => e.mode != "120000" && e.kind == want_kind && case_ok(t, true)
+      None => !require_present && case_ok(t, false)
+    }
+  }
   let pkg_seen : Array[Map[String, Bool]] = []
   let mut frontier : Array[(Int, String)] = []
-  pi = 0
+  let mut pi = 0
   while pi < nat_pkgs.length() {
     let np = nat_pkgs[pi]
     let seen_m : Map[String, Bool] = Map([])
     let mut ci = 0
     while ci < np.c_sources.length() {
       let t = np.c_sources[ci]
-      if !drv_git_view_covers(view, t) {
+      if !check_entry(t, "blob", true) {
         return false
-      }
-      match view.ents.get(t) {
-        Some(e) =>
-          if e.kind != "blob" ||
-            e.mode == "120000" ||
-            !drv_git_nat_check_case(view, t, true) ||
-            !drv_git_nat_check_sib_case(view, t, true, ext_sib_lower) {
-            return false
-          }
-        None => return false
       }
       if !drv_git_path_within(t, np.dir) {
         add_ext_path(t)
@@ -5243,36 +5176,12 @@ fn drv_git_nat_verify_all(
     let mut ii = 0
     while ii < np.rel_inc_dirs.length() {
       let t = np.rel_inc_dirs[ii]
-      if !drv_git_path_within(t, np.dir) {
-        if !drv_git_view_covers(view, t) {
-          return false
-        }
-        match view.ents.get(t) {
-          Some(e) =>
-            if e.kind != "tree" ||
-              e.mode == "120000" ||
-              !drv_git_nat_check_case(view, t, true) ||
-              !drv_git_nat_check_sib_case(view, t, true, ext_sib_lower) {
-              return false
-            }
-          None => return false
-        }
+      let outside = !drv_git_path_within(t, np.dir)
+      if !check_entry(t, "tree", outside) {
+        return false
+      }
+      if outside {
         add_ext_path(t)
-      } else {
-        match view.ents.get(t) {
-          Some(e) =>
-            if e.mode == "120000" ||
-              e.kind != "tree" ||
-              !drv_git_nat_check_case(view, t, true) ||
-              !drv_git_nat_check_sib_case(view, t, true, ext_sib_lower) {
-              return false
-            }
-          None =>
-            if !drv_git_nat_check_case(view, t, false) ||
-              !drv_git_nat_check_sib_case(view, t, false, ext_sib_lower) {
-              return false
-            }
-        }
       }
       ii = ii + 1
     }
@@ -5425,71 +5334,47 @@ fn drv_git_nat_verify_all(
     }
     // Substep C: inspect all resolved candidates with case-insensitive checks and build next wave.
     let next_frontier : Array[(Int, String)] = []
+    let check_cand = fn(np_idx : Int, np : DrvGitNatPkg, seen_m : Map[String, Bool], t : String, reject_missing_outside : Bool) -> Bool {
+      if !drv_git_view_covers(view, t) {
+        return false
+      }
+      match view.ents.get(t) {
+        Some(e) => {
+          if e.mode == "120000" || e.kind != "blob" || !case_ok(t, true) {
+            return false
+          }
+          if !drv_git_path_within(t, np.dir) {
+            add_ext_path(t)
+          }
+          if !seen_m.contains(t) {
+            seen_m.set(t, true)
+            next_frontier.push((np_idx, t))
+          }
+        }
+        None => {
+          if !case_ok(t, false) {
+            return false
+          }
+          if reject_missing_outside && !drv_git_path_within(t, np.dir) {
+            return false
+          }
+        }
+      }
+      true
+    }
     let mut ri = 0
     while ri < rec_pkg.length() {
       let np_idx = rec_pkg[ri]
       let np = nat_pkgs[np_idx]
       let seen_m = pkg_seen[np_idx]
-      if rec_self_valid[ri] {
-        let c1 = rec_self[ri]
-        if !drv_git_view_covers(view, c1) {
-          return false
-        }
-        match view.ents.get(c1) {
-          Some(e) => {
-            if e.mode == "120000" ||
-              e.kind != "blob" ||
-              !drv_git_nat_check_case(view, c1, true) ||
-              !drv_git_nat_check_sib_case(view, c1, true, ext_sib_lower) {
-              return false
-            }
-            if !drv_git_path_within(c1, np.dir) {
-              add_ext_path(c1)
-            }
-            if !seen_m.contains(c1) {
-              seen_m.set(c1, true)
-              next_frontier.push((np_idx, c1))
-            }
-          }
-          None => {
-            if !drv_git_nat_check_case(view, c1, false) ||
-              !drv_git_nat_check_sib_case(view, c1, false, ext_sib_lower) {
-              return false
-            }
-            if !drv_git_path_within(c1, np.dir) {
-              return false
-            }
-          }
-        }
+      if rec_self_valid[ri] && !check_cand(np_idx, np, seen_m, rec_self[ri], true) {
+        return false
       }
       let cjs = rec_incs[ri]
       let mut ji = 0
       while ji < cjs.length() {
-        let cj = cjs[ji]
-        if !drv_git_view_covers(view, cj) {
+        if !check_cand(np_idx, np, seen_m, cjs[ji], false) {
           return false
-        }
-        match view.ents.get(cj) {
-          Some(e) => {
-            if e.mode == "120000" ||
-              e.kind != "blob" ||
-              !drv_git_nat_check_case(view, cj, true) ||
-              !drv_git_nat_check_sib_case(view, cj, true, ext_sib_lower) {
-              return false
-            }
-            if !drv_git_path_within(cj, np.dir) {
-              add_ext_path(cj)
-            }
-            if !seen_m.contains(cj) {
-              seen_m.set(cj, true)
-              next_frontier.push((np_idx, cj))
-            }
-          }
-          None =>
-            if !drv_git_nat_check_case(view, cj, false) ||
-              !drv_git_nat_check_sib_case(view, cj, false, ext_sib_lower) {
-              return false
-            }
         }
         ji = ji + 1
       }
@@ -6087,19 +5972,11 @@ fn drv_git_compute_sparse_plan(
   // Combine package dirs + extra paths, sort, and prune paths already covered by a parent dir.
   drv_sort_strings(attr_paths)
   let raw_paths : Array[String] = []
-  let mut i = 0
-  while i < queue.length() {
-    raw_paths.push(queue[i])
-    i = i + 1
-  }
-  i = 0
-  while i < extra_paths.length() {
-    raw_paths.push(extra_paths[i])
-    i = i + 1
-  }
+  drv_push_all_str(raw_paths, queue)
+  drv_push_all_str(raw_paths, extra_paths)
   drv_sort_strings(raw_paths)
   let paths : Array[String] = []
-  i = 0
+  let mut i = 0
   while i < raw_paths.length() {
     let p = raw_paths[i]
     let mut covered = false
@@ -6119,16 +5996,8 @@ fn drv_git_compute_sparse_plan(
   // Fail-safe: if any symlink exists anywhere in the sparse closure or its ancestors,
   // fall back to full checkout so relative symlink targets always resolve.
   let sym_check : Array[String] = []
-  i = 0
-  while i < attr_paths.length() {
-    sym_check.push(attr_paths[i])
-    i = i + 1
-  }
-  i = 0
-  while i < paths.length() {
-    sym_check.push(paths[i])
-    i = i + 1
-  }
+  drv_push_all_str(sym_check, attr_paths)
+  drv_push_all_str(sym_check, paths)
   // Every path checked was listed recursively; one the view does not cover
   // (never for clean paths) sends the whole check to `git ls-tree -r`.
   let mut all_covered = true
@@ -6624,20 +6493,26 @@ fn drv_git_fetch_locked_revs(
     bi = bi + 1
   }
   let start = clock_monotonic_us()
-  let mut ok = match drv_git_remote(world, argv) {
-    Ok(_) => drv_git_has_commit(world, target, want_rev)
-    Err(e) => {
-      if drv_git_is_transient_net_err(e) || drv_git_is_fatal_remote_err(e) {
-        if is_tmp {
-          drv_rm_rf(world, target)
+  let try_fetch = fn(fetch_argv : Array[String]) -> Result[Bool, String] {
+    match drv_git_remote(world, fetch_argv) {
+      Ok(_) => Ok(drv_git_has_commit(world, target, want_rev))
+      Err(e) =>
+        if drv_git_is_transient_net_err(e) || drv_git_is_fatal_remote_err(e) {
+          if is_tmp {
+            drv_rm_rf(world, target)
+          }
+          Err(drv_git_dep_error(world, ctx, dep, want_rev, "fetch", drv_git_fetch_ms(start), "git fetch " + url + " failed: " + e))
+        } else {
+          Ok(false)
         }
-        return Err(drv_git_dep_error(world, ctx, dep, want_rev, "fetch", drv_git_fetch_ms(start), "git fetch " + url + " failed: " + e))
-      }
-      false
     }
   }
+  let mut ok = match try_fetch(argv) {
+    Ok(v) => v
+    Err(e) => return Err(e)
+  }
   if !ok && batch.length() > 1 {
-    ok = match drv_git_remote(world, [
+    ok = match try_fetch([
       "--git-dir",
       target,
       "fetch",
@@ -6648,16 +6523,8 @@ fn drv_git_fetch_locked_revs(
       url,
       "+" + want_rev + ":refs/pion/keep/" + want_rev,
     ]) {
-      Ok(_) => drv_git_has_commit(world, target, want_rev)
-      Err(e) => {
-        if drv_git_is_transient_net_err(e) || drv_git_is_fatal_remote_err(e) {
-          if is_tmp {
-            drv_rm_rf(world, target)
-          }
-          return Err(drv_git_dep_error(world, ctx, dep, want_rev, "fetch", drv_git_fetch_ms(start), "git fetch " + url + " failed: " + e))
-        }
-        false
-      }
+      Ok(v) => v
+      Err(e) => return Err(e)
     }
   }
   if !ok && !ctx.fetched.contains(repo) {
@@ -6717,47 +6584,17 @@ fn drv_git_fetch_unlocked_dep(
   let start = clock_monotonic_us()
   let mut shallow_ok = false
   let mut shallow_sha = ""
-  if dep.tag.length() > 0 {
-    let refspec = "+refs/tags/" + dep.tag + ":refs/tags/" + dep.tag
-    match drv_git_remote(world, ["--git-dir", target, "fetch", "--quiet", "--no-tags", "--depth=1", "--", url, refspec]) {
-      Ok(_) =>
-        match drv_git_resolve_rev(world, target, dep) {
-          Ok(sha) => {
-            shallow_ok = true
-            shallow_sha = sha
-          }
-          Err(_) => ()
-        }
-      Err(e) =>
-        if drv_git_is_transient_net_err(e) || drv_git_is_fatal_remote_err(e) {
-          if is_tmp {
-            drv_rm_rf(world, target)
-          }
-          return Err(drv_git_dep_error(world, ctx, dep, "", "fetch", drv_git_fetch_ms(start), "git fetch " + url + " failed: " + e))
-        }
+  if dep.tag.length() > 0 || dep.branch.length() > 0 || dep.rev.length() > 0 {
+    let refspec = if dep.tag.length() > 0 {
+      "+refs/tags/" + dep.tag + ":refs/tags/" + dep.tag
+    } else if dep.branch.length() > 0 {
+      "+refs/heads/" + dep.branch + ":refs/heads/" + dep.branch
+    } else if lock_is_hex_oid(dep.rev) {
+      "+" + dep.rev + ":refs/pion/keep/" + dep.rev
+    } else {
+      ""
     }
-  } else if dep.branch.length() > 0 {
-    let refspec = "+refs/heads/" + dep.branch + ":refs/heads/" + dep.branch
-    match drv_git_remote(world, ["--git-dir", target, "fetch", "--quiet", "--no-tags", "--depth=1", "--", url, refspec]) {
-      Ok(_) =>
-        match drv_git_resolve_rev(world, target, dep) {
-          Ok(sha) => {
-            shallow_ok = true
-            shallow_sha = sha
-          }
-          Err(_) => ()
-        }
-      Err(e) =>
-        if drv_git_is_transient_net_err(e) || drv_git_is_fatal_remote_err(e) {
-          if is_tmp {
-            drv_rm_rf(world, target)
-          }
-          return Err(drv_git_dep_error(world, ctx, dep, "", "fetch", drv_git_fetch_ms(start), "git fetch " + url + " failed: " + e))
-        }
-    }
-  } else if dep.rev.length() > 0 {
-    if lock_is_hex_oid(dep.rev) {
-      let refspec = "+" + dep.rev + ":refs/pion/keep/" + dep.rev
+    if refspec.length() > 0 {
       match drv_git_remote(world, ["--git-dir", target, "fetch", "--quiet", "--no-tags", "--depth=1", "--", url, refspec]) {
         Ok(_) =>
           match drv_git_resolve_rev(world, target, dep) {
@@ -7931,13 +7768,9 @@ fn drv_git_workspace_member(
   root : String,
   member_rel : String,
 ) -> Option[DrvEnclosingWs] {
-  let txt = match fs_read(world, drv_join_path(root, "pion.toml")) {
-    Ok(t) => t
-    Err(_) => return None
-  }
-  let mf = match parse_pion_toml(txt) {
-    Ok(m) => m
-    Err(_) => return None
+  let (txt, mf) = match drv_read_manifest_opt(world, drv_join_path(root, "pion.toml")) {
+    Some(v) => v
+    None => return None
   }
   if mf.is_workspace {
     for pat in mf.workspace_members {
@@ -9378,35 +9211,28 @@ fn drv_build_split_pkg_notes(nodes : Array[PkgNodeInput]) -> Map[String, String]
       si = si + 1
     }
     let has_diff_git_repos = git_repo_counts.length() >= 2
-    if has_std_src {
-      sb.write_string(
-        "); the standard library copy and the other copy are distinct packages with distinct types; depend on it only as `" +
-        dk +
-        " = { std = true }` (also in the packages that pull in the other copy)",
-      )
-    } else if has_diff_git_repos && !has_same_repo_multi && !has_path_src {
-      sb.write_string(
-        "); these are distinct packages from different repositories; check which one is imported or alias one in [dependencies]",
-      )
-    } else if has_diff_git_repos && has_path_src {
-      sb.write_string(
-        "); packages from different repositories are distinct; for copies from the same repository, align their git rev/tag or pin one version in [workspace.dependencies] (to develop an external git repo locally, switch all consumed packages from that repo to local path dependencies)",
-      )
-    } else if has_diff_git_repos {
-      sb.write_string(
-        "); packages from different repositories are distinct; for copies from the same repository, align their git rev/tag or pin one version in [workspace.dependencies]",
-      )
-    } else if has_git_src && has_path_src {
-      sb.write_string(
-        "); align their git rev/tag or pin one version in [workspace.dependencies] (to develop an external git repo locally, switch all consumed packages from that repo to local path dependencies)",
-      )
-    } else if !has_git_src && has_path_src {
-      sb.write_string(
-        "); these packages come from different paths and have distinct types; check which one is imported, align their path, or alias one in [dependencies]",
-      )
+    let align_msg = "align their git rev/tag or pin one version in [workspace.dependencies]"
+    let local_msg = if has_path_src {
+      " (to develop an external git repo locally, switch all consumed packages from that repo to local path dependencies)"
     } else {
-      sb.write_string("); align their git rev/tag or pin one version in [workspace.dependencies]")
+      ""
     }
+    let note_tail = if has_std_src {
+      "); the standard library copy and the other copy are distinct packages with distinct types; depend on it only as `" +
+      dk +
+      " = { std = true }` (also in the packages that pull in the other copy)"
+    } else if has_diff_git_repos && !has_same_repo_multi && !has_path_src {
+      "); these are distinct packages from different repositories; check which one is imported or alias one in [dependencies]"
+    } else if has_diff_git_repos {
+      "); packages from different repositories are distinct; for copies from the same repository, " +
+      align_msg +
+      local_msg
+    } else if !has_git_src && has_path_src {
+      "); these packages come from different paths and have distinct types; check which one is imported, align their path, or alias one in [dependencies]"
+    } else {
+      "); " + align_msg + local_msg
+    }
+    sb.write_string(note_tail)
     let aliases = drv_collect_split_pkg_aliases(nodes, dk, dk_cids)
     split_notes.set(dk, pkg_split_note_encode(has_root_anchor, aliases, sb.to_string()))
     ski = ski + 1
@@ -9901,33 +9727,38 @@ fn drv_normalize_external_path_nodes(
     // Upgraded external / revless git nodes are never root anchors.
     cand_canons.push(if want { pkg_canon_id(node.declared_name, ps, false) } else { node.name })
   }
-  // Fixed-point check against rare 8-hex `canon_id` collisions (production only).
-  let mut changed = true
-  while changed {
-    changed = false
-    let taken : Map[String, Bool] = Map([])
-    let cand_count : Map[String, Int] = Map([])
-    for i in 0..<n {
-      if !out[i].test_only {
-        if !upgrade[i] {
+  // Fixed-point check against rare 8-hex `canon_id` collisions.
+  let resolve_collisions = fn(is_dev : Bool) -> Unit {
+    let mut changed = true
+    while changed {
+      changed = false
+      let taken : Map[String, Bool] = Map([])
+      let cand_count : Map[String, Int] = Map([])
+      for i in 0..<n {
+        if out[i].test_only != is_dev {
+          if is_dev {
+            taken.set(cand_canons[i], true)
+          }
+        } else if !upgrade[i] {
           taken.set(out[i].name, true)
         } else {
           let cc = cand_canons[i]
           cand_count.set(cc, cand_count.get(cc).unwrap_or(0) + 1)
         }
       }
-    }
-    for i in 0..<n {
-      if !out[i].test_only && upgrade[i] {
-        let cc = cand_canons[i]
-        if taken.contains(cc) || cand_count.get(cc).unwrap_or(0) != 1 {
-          upgrade[i] = false
-          cand_canons[i] = out[i].name
-          changed = true
+      for i in 0..<n {
+        if out[i].test_only == is_dev && upgrade[i] {
+          let cc = cand_canons[i]
+          if taken.contains(cc) || cand_count.get(cc).unwrap_or(0) != 1 {
+            upgrade[i] = false
+            cand_canons[i] = out[i].name
+            changed = true
+          }
         }
       }
     }
   }
+  resolve_collisions(false)
   let prod_sids : Map[String, Bool] = Map([])
   let prod_canons : Map[String, Bool] = Map([])
   for i in 0..<n {
@@ -9961,32 +9792,7 @@ fn drv_normalize_external_path_nodes(
       cand_canons[i] = pkg_canon_id(node.declared_name, ps, false)
     }
   }
-  changed = true
-  while changed {
-    changed = false
-    let taken : Map[String, Bool] = Map([])
-    let cand_count : Map[String, Int] = Map([])
-    for i in 0..<n {
-      if !out[i].test_only {
-        taken.set(cand_canons[i], true)
-      } else if !upgrade[i] {
-        taken.set(out[i].name, true)
-      } else {
-        let cc = cand_canons[i]
-        cand_count.set(cc, cand_count.get(cc).unwrap_or(0) + 1)
-      }
-    }
-    for i in 0..<n {
-      if out[i].test_only && upgrade[i] {
-        let cc = cand_canons[i]
-        if taken.contains(cc) || cand_count.get(cc).unwrap_or(0) != 1 {
-          upgrade[i] = false
-          cand_canons[i] = out[i].name
-          changed = true
-        }
-      }
-    }
-  }
+  resolve_collisions(true)
   // Phase 2b: disambiguate un-upgraded `test_only` nodes whose identity collides
   // with a frozen production node using deterministic `dev|` (or `dev2|`, ...),
   // keeping `source_id` intact for git nodes.
@@ -10063,44 +9869,45 @@ fn drv_normalize_external_path_nodes(
   if !any_upgraded {
     return
   }
+  let remap_arr = fn(src : Array[String]) -> (Array[String], Bool) {
+    let mut hit = false
+    for d in src {
+      if canon_remap.contains(d) {
+        hit = true
+        break
+      }
+    }
+    if !hit {
+      return (src, false)
+    }
+    let arr : Array[String] = []
+    for d in src {
+      arr.push(canon_remap.get(d).unwrap_or(d))
+    }
+    (arr, true)
+  }
   for i in 0..<n {
     let node = out[i]
-    let mut deps_changed = false
-    for d in node.deps {
-      if canon_remap.contains(d) {
-        deps_changed = true
-        break
-      }
-    }
-    let mut dev_changed = false
-    for d in node.dev_deps {
-      if canon_remap.contains(d) {
-        dev_changed = true
-        break
-      }
-    }
+    let (new_deps, deps_changed) = remap_arr(node.deps)
+    let (new_dev_deps, dev_changed) = remap_arr(node.dev_deps)
     if deps_changed || dev_changed {
-      let new_deps = if deps_changed {
-        let arr : Array[String] = []
-        for d in node.deps {
-          arr.push(canon_remap.get(d).unwrap_or(d))
-        }
-        arr
-      } else {
-        node.deps
-      }
-      let new_dev_deps = if dev_changed {
-        let arr : Array[String] = []
-        for d in node.dev_deps {
-          arr.push(canon_remap.get(d).unwrap_or(d))
-        }
-        arr
-      } else {
-        node.dev_deps
-      }
       out[i] = PkgNodeInput::{ ..node, deps: new_deps, dev_deps: new_dev_deps }
     }
   }
+}
+
+///|
+fn drv_lock_entry_key_eq(
+  e : LockEntry,
+  name : String,
+  git : String,
+  subdir : String,
+  reference : String,
+) -> Bool {
+  lock_entry_pkg_name(e) == name &&
+  pkg_normalize_git_url(e.git) == pkg_normalize_git_url(git) &&
+  pkg_normalize_subdir(e.subdir) == pkg_normalize_subdir(subdir) &&
+  e.reference == reference
 }
 
 ///|
@@ -10124,13 +9931,9 @@ fn drv_load_workspace_core_ex(
   if !fs_exists(world, root_mf_path) {
     return Err("missing pion.toml in " + drv_normalize_path(root_dir))
   }
-  let root_mf_txt = match fs_read(world, root_mf_path) {
-    Err(e) => return Err("failed to read " + root_mf_path + ": " + e)
-    Ok(t) => t
-  }
-  let root_mf = match parse_pion_toml(root_mf_txt) {
+  let (root_mf_txt, root_mf) = match drv_read_parsed_manifest(world, root_mf_path) {
     Err(e) => return Err(e)
-    Ok(m) => m
+    Ok(v) => v
   }
   let enclosing_ws = if root_mf.is_workspace {
     Some(DrvEnclosingWs::{
@@ -10182,10 +9985,7 @@ fn drv_load_workspace_core_ex(
       let le = parsed_lock[li]
       let drop_it = match unlock_dep {
         Some(ud) =>
-          lock_entry_pkg_name(le) == manifest_dep_pkg_name(ud) &&
-          pkg_normalize_git_url(le.git) == pkg_normalize_git_url(ud.git) &&
-          pkg_normalize_subdir(le.subdir) == pkg_normalize_subdir(ud.subdir) &&
-          le.reference == manifest_dep_ref(ud)
+          drv_lock_entry_key_eq(le, manifest_dep_pkg_name(ud), ud.git, ud.subdir, manifest_dep_ref(ud))
         None => unlock_name.length() > 0 && lock_entry_pkg_name(le) == unlock_name
       }
       if !drop_it {
@@ -10248,14 +10048,20 @@ fn drv_load_workspace_core_ex(
   // member/root names > tier 2: direct unaliased deps of all workspace members
   // or standalone root > tier 3: reachable in-workspace/non-external local deps).
   let seen_pin_dirs : Map[String, Bool] = Map([])
+  let add_tier1 = fn(dir : String, mf : PackageManifest) -> Unit {
+    if mf.name.length() > 0 {
+      drv_add_pin_candidate(ctx.tier1_pins, mf.name, PinPath(dir))
+    }
+  }
+  let collect_t3 = fn(dir : String, mf : PackageManifest) -> Unit {
+    drv_collect_transitive_local_pins(world, ctx, dir, mf, seen_pin_dirs, manifest_texts)
+  }
   match enclosing_ws {
     Some(ws) => {
       let ws_canon = drv_canon_dir_cached(world, ctx.canon_memo, ws.root_dir)
       ctx.ws_member_canon.set(ws_canon, true)
       seen_pin_dirs.set(ws_canon, true)
-      if ws.manifest.name.length() > 0 {
-        drv_add_pin_candidate(ctx.tier1_pins, ws.manifest.name, PinPath(ws_canon))
-      }
+      add_tier1(ws_canon, ws.manifest)
       let ws_member_mfs : Array[(String, PackageManifest)] = []
       match drv_expand_workspace_members(world, ws.root_dir, ws.manifest) {
         Ok(ws_members) => {
@@ -10269,9 +10075,7 @@ fn drv_load_workspace_core_ex(
               manifest_paths.push(mmf_path)
               match drv_read_manifest_cached(world, manifest_texts, mmf_path) {
                 Some(mmf) => {
-                  if mmf.name.length() > 0 {
-                    drv_add_pin_candidate(ctx.tier1_pins, mmf.name, PinPath(mdir))
-                  }
+                  add_tier1(mdir, mmf)
                   ws_member_mfs.push((mdir, mmf))
                 }
                 None => ()
@@ -10316,26 +10120,12 @@ fn drv_load_workspace_core_ex(
       }
       // Tier 3: reachable in-workspace / non-external transitive local path deps.
       if ws.manifest.deps.length() > 0 {
-        drv_collect_transitive_local_pins(
-          world,
-          ctx,
-          ws_canon,
-          ws.manifest,
-          seen_pin_dirs,
-          manifest_texts,
-        )
+        collect_t3(ws_canon, ws.manifest)
       }
       let mut t3i = 0
       while t3i < ws_member_mfs.length() {
         let (mdir, mmf) = ws_member_mfs[t3i]
-        drv_collect_transitive_local_pins(
-          world,
-          ctx,
-          mdir,
-          mmf,
-          seen_pin_dirs,
-          manifest_texts,
-        )
+        collect_t3(mdir, mmf)
         t3i = t3i + 1
       }
       // Include any non-member explicit roots (rare multi-dir invocations).
@@ -10347,18 +10137,9 @@ fn drv_load_workspace_core_ex(
           let er_mf_path = drv_join_path(er_canon, "pion.toml")
           match drv_read_manifest_cached(world, manifest_texts, er_mf_path) {
             Some(er_mf) => {
-              if er_mf.name.length() > 0 {
-                drv_add_pin_candidate(ctx.tier1_pins, er_mf.name, PinPath(er_canon))
-              }
+              add_tier1(er_canon, er_mf)
               drv_record_deps_into_tier(world, ctx, ctx.tier2_pins, er_canon, er_mf)
-              drv_collect_transitive_local_pins(
-                world,
-                ctx,
-                er_canon,
-                er_mf,
-                seen_pin_dirs,
-                manifest_texts,
-              )
+              collect_t3(er_canon, er_mf)
             }
             None => ()
           }
@@ -10373,15 +10154,11 @@ fn drv_load_workspace_core_ex(
         while eri < explicit_roots.length() {
           let er_dir = explicit_roots[eri]
           let er_mf_path = drv_join_path(drv_normalize_path(er_dir), "pion.toml")
-          let er_txt = match fs_read(world, er_mf_path) {
-            Err(e) => return Err("failed to read " + er_mf_path + ": " + e)
-            Ok(t) => t
+          let (er_txt, er_mf) = match drv_read_parsed_manifest(world, er_mf_path) {
+            Err(e) => return Err(e)
+            Ok(v) => v
           }
           manifest_texts.set(er_mf_path, er_txt)
-          let er_mf = match parse_pion_toml(er_txt) {
-            Err(e) => return Err(e)
-            Ok(m) => m
-          }
           let er_canon = drv_canon_dir_cached(world, ctx.canon_memo, er_dir)
           seen_pin_dirs.set(er_canon, true)
           standalone_roots.push((er_canon, er_mf))
@@ -10395,23 +10172,14 @@ fn drv_load_workspace_core_ex(
       let mut si = 0
       while si < standalone_roots.length() {
         let (sdir, smf) = standalone_roots[si]
-        if smf.name.length() > 0 {
-          drv_add_pin_candidate(ctx.tier1_pins, smf.name, PinPath(sdir))
-        }
+        add_tier1(sdir, smf)
         drv_record_deps_into_tier(world, ctx, ctx.tier2_pins, sdir, smf)
         si = si + 1
       }
       si = 0
       while si < standalone_roots.length() {
         let (sdir, smf) = standalone_roots[si]
-        drv_collect_transitive_local_pins(
-          world,
-          ctx,
-          sdir,
-          smf,
-          seen_pin_dirs,
-          manifest_texts,
-        )
+        collect_t3(sdir, smf)
         si = si + 1
       }
     }
@@ -10431,11 +10199,7 @@ fn drv_load_workspace_core_ex(
       if all_ws_members {
         ctx.dev_roots.set(drv_canon_dir_cached(world, ctx.canon_memo, ws_abs), true)
       }
-      let dev_members_res = if all_ws_members {
-        drv_expand_workspace_members(world, ws_abs, root_mf)
-      } else {
-        drv_expand_workspace_default_members(world, ws_abs, root_mf)
-      }
+      let dev_members_res = drv_ws_select_members(world, ws_abs, root_mf, all_ws_members)
       match dev_members_res {
         Ok(ms) => {
           let mut dri = 0
@@ -10460,27 +10224,29 @@ fn drv_load_workspace_core_ex(
       Ok(_) => ()
     }
   }
+  let load_root = fn(start_dir : String) -> Result[String, String] {
+    drv_load_workspace_dfs(
+      world,
+      ctx,
+      start_dir,
+      "",
+      "",
+      None,
+      visited_canon,
+      visited_declared,
+      out,
+      manifest_paths,
+      manifest_texts,
+      scanned_dirs,
+      dir_snapshots,
+      no_write_lock,
+      false,
+    )
+  }
   if explicit_roots.length() > 0 {
     let mut eri = 0
     while eri < explicit_roots.length() {
-      let start_dir = drv_abs_path(world, explicit_roots[eri])
-      match drv_load_workspace_dfs(
-        world,
-        ctx,
-        start_dir,
-        "",
-        "",
-        None,
-        visited_canon,
-        visited_declared,
-        out,
-        manifest_paths,
-        manifest_texts,
-        scanned_dirs,
-        dir_snapshots,
-        no_write_lock,
-        false,
-      ) {
+      match load_root(drv_abs_path(world, explicit_roots[eri])) {
         Err(e) => return Err(e)
         Ok(_) => ()
       }
@@ -10488,34 +10254,13 @@ fn drv_load_workspace_core_ex(
     }
   } else if root_mf.is_workspace {
     let ws_abs = drv_abs_path(world, root_dir)
-    let members_res = if all_ws_members {
-      drv_expand_workspace_members(world, ws_abs, root_mf)
-    } else {
-      drv_expand_workspace_default_members(world, ws_abs, root_mf)
-    }
-    let members = match members_res {
+    let members = match drv_ws_select_members(world, ws_abs, root_mf, all_ws_members) {
       Err(e) => return Err(e)
       Ok(ms) => ms
     }
     let mut mi = 0
     while mi < members.length() {
-      match drv_load_workspace_dfs(
-        world,
-        ctx,
-        members[mi],
-        "",
-        "",
-        None,
-        visited_canon,
-        visited_declared,
-        out,
-        manifest_paths,
-        manifest_texts,
-        scanned_dirs,
-        dir_snapshots,
-        no_write_lock,
-        false,
-      ) {
+      match load_root(members[mi]) {
         Err(e) => return Err(e)
         Ok(_) => ()
       }
@@ -10536,24 +10281,7 @@ fn drv_load_workspace_core_ex(
       wi = wi + 1
     }
   } else {
-    let start_dir = drv_abs_path(world, root_dir)
-    match drv_load_workspace_dfs(
-      world,
-      ctx,
-      start_dir,
-      "",
-      "",
-      None,
-      visited_canon,
-      visited_declared,
-      out,
-      manifest_paths,
-      manifest_texts,
-      scanned_dirs,
-      dir_snapshots,
-      no_write_lock,
-      false,
-    ) {
+    match load_root(drv_abs_path(world, root_dir)) {
       Err(e) => return Err(e)
       Ok(_) => ()
     }
@@ -10649,10 +10377,7 @@ fn drv_load_workspace_core_ex(
       let mut fl_i = 0
       while fl_i < final_lock.length() {
         let fe = final_lock[fl_i]
-        if lock_entry_pkg_name(fe) == lock_entry_pkg_name(oe) &&
-          pkg_normalize_git_url(fe.git) == pkg_normalize_git_url(oe.git) &&
-          pkg_normalize_subdir(fe.subdir) == pkg_normalize_subdir(oe.subdir) &&
-          fe.reference == oe.reference {
+        if drv_lock_entry_key_eq(fe, lock_entry_pkg_name(oe), oe.git, oe.subdir, oe.reference) {
           present = true
           break
         }
@@ -10713,6 +10438,20 @@ fn drv_load_workspace_core_ex(
     dir_snapshots: dir_snapshots,
     native_deps_requiring_approval: native_deps_requiring_approval,
   })
+}
+
+///|
+fn drv_ws_select_members(
+  world : World,
+  ws_abs : String,
+  root_mf : PackageManifest,
+  all_ws_members : Bool,
+) -> Result[Array[String], String] {
+  if all_ws_members {
+    drv_expand_workspace_members(world, ws_abs, root_mf)
+  } else {
+    drv_expand_workspace_default_members(world, ws_abs, root_mf)
+  }
 }
 
 ///|
