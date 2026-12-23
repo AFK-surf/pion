@@ -1640,6 +1640,272 @@ fn drv_ar_has_member(world : World, path : String, target : String) -> Bool {
 }
 
 ///|
+fn drv_ar_word_le_i64(b : Bytes, off : Int, w : Int) -> Int64 {
+  if w == 4 {
+    return drv_rt_lib_u32_le(b, off).to_int64() & 4294967295L
+  }
+  if (b[off + 7].to_int() & 128) != 0 {
+    return -1L
+  }
+  let mut v = 0L
+  let mut i = 7
+  while i >= 0 {
+    v = (v << 8) | (b[off + i].to_int() & 255).to_int64()
+    i = i - 1
+  }
+  v
+}
+
+///|
+fn drv_ar_word_be_i64(b : Bytes, off : Int, w : Int) -> Int64 {
+  if w == 8 && (b[off].to_int() & 128) != 0 {
+    return -1L
+  }
+  let mut v = 0L
+  let mut i = 0
+  while i < w {
+    v = (v << 8) | (b[off + i].to_int() & 255).to_int64()
+    i = i + 1
+  }
+  v
+}
+
+///|
+fn drv_ar_push_unique_i64(xs : Array[Int64], v : Int64) -> Unit {
+  let mut i = 0
+  while i < xs.length() {
+    if xs[i] == v {
+      return
+    }
+    i = i + 1
+  }
+  xs.push(v)
+}
+
+///|
+fn drv_ar_sym_match(
+  b : Bytes,
+  off : Int,
+  nul : Int,
+  syms : Array[String],
+  found : Array[Bool],
+) -> Int {
+  let slen = nul - off
+  let mut hits = 0
+  let mut si = 0
+  while si < syms.length() {
+    if !found[si] {
+      let want = syms[si]
+      let wl = want.length()
+      if (slen == wl && drv_ar_name_is(b, off, wl, want)) ||
+        (slen == wl + 1 && (b[off].to_int() & 255) == 95 && drv_ar_name_is(b, off + 1, wl, want)) {
+        found[si] = true
+        hits = hits + 1
+      }
+    }
+    si = si + 1
+  }
+  hits
+}
+
+///|
+/// Checks whether an archive's leading symbol index defines every symbol in
+/// `syms` (exact match with or without a leading `_`). Reads only the first
+/// archive member and matched member headers via `fs_read_range_nofollow`;
+/// malformed, truncated, or index-less archives return `false`.
+fn drv_ar_has_all_symbols(world : World, path : String, syms : Array[String]) -> Bool {
+  if syms.length() == 0 {
+    return true
+  }
+  let n = fs_size(world, path)
+  if n < 68L {
+    return false
+  }
+  let hlen = if n > 88L { 88 } else { n.to_int() }
+  let hdr = match fs_read_range_nofollow(world, path, 0L, hlen, n) {
+    Err(_) => return false
+    Ok(buf) => buf
+  }
+  if hdr.length() < 68 || !drv_ar_magic(hdr) ||
+    (hdr[66].to_int() & 255) != 96 || (hdr[67].to_int() & 255) != 10 {
+    return false
+  }
+  let msz = drv_rt_lib_parse_dec(hdr, 56, 10)
+  if msz < 0 || msz.to_int64() > n - 68L || msz > 67108864 {
+    return false
+  }
+  let pay_end = 68 + msz
+  let min_off = (pay_end + pay_end % 2).to_int64()
+  if min_off > n - 60L {
+    return false
+  }
+  let b = match fs_read_range_nofollow(world, path, 0L, pay_end, n) {
+    Err(_) => return false
+    Ok(buf) => buf
+  }
+  if b.length() != pay_end {
+    return false
+  }
+  let mut ext = 0
+  let mut name_off = 8
+  let mut name_len = 16
+  let mut pay = 68
+  if drv_ar_name_is(b, 8, 3, "#1/") {
+    ext = drv_rt_lib_parse_dec(b, 11, 13)
+    if ext < 0 || ext > msz {
+      return false
+    }
+    name_off = 68
+    name_len = ext
+    pay = 68 + ext
+  }
+  let found : Array[Bool] = []
+  let matched_offs : Array[Int64] = []
+  let mut rem = syms.length()
+  let mut fi = 0
+  while fi < syms.length() {
+    found.push(false)
+    fi = fi + 1
+  }
+  let bsd_w = drv_ar_symdef_width(b, name_off, name_len)
+  let bw = if bsd_w > 0 {
+    bsd_w
+  } else if ext == 0 && drv_ar_name_is(b, name_off, 10, "__.SYMDEF/") {
+    4
+  } else if ext == 0 && drv_ar_name_is(b, name_off, 13, "__.SYMDEF_64/") {
+    8
+  } else {
+    0
+  }
+  if bw > 0 {
+    if pay + bw > pay_end {
+      return false
+    }
+    let ents = drv_ar_word_le(b, pay, bw)
+    if ents < 0 || ents > pay_end - pay - bw || ents % (2 * bw) != 0 {
+      return false
+    }
+    let tab = pay + bw + ents
+    if tab + bw > pay_end {
+      return false
+    }
+    let str_sz = drv_ar_word_le(b, tab, bw)
+    let str0 = tab + bw
+    if str_sz < 0 || str_sz > pay_end - str0 {
+      return false
+    }
+    let str_end = str0 + str_sz
+    let mut e = pay + bw
+    while e < tab {
+      let sx = drv_ar_word_le(b, e, bw)
+      if sx < 0 || sx >= str_sz {
+        return false
+      }
+      let moff = drv_ar_word_le_i64(b, e + bw, bw)
+      if moff < min_off || moff % 2L != 0L || moff > n - 60L {
+        return false
+      }
+      let off = str0 + sx
+      let mut nul = off
+      while nul < str_end && (b[nul].to_int() & 255) != 0 {
+        nul = nul + 1
+      }
+      if nul >= str_end {
+        return false
+      }
+      if rem > 0 {
+        let hits = drv_ar_sym_match(b, off, nul, syms, found)
+        if hits > 0 {
+          rem = rem - hits
+          drv_ar_push_unique_i64(matched_offs, moff)
+        }
+      }
+      e = e + 2 * bw
+    }
+  } else {
+    let gw = if ext == 0 && drv_ar_name_is(b, 8, 2, "/ ") {
+      4
+    } else if ext == 0 && drv_ar_name_is(b, 8, 7, "/SYM64/") {
+      8
+    } else {
+      0
+    }
+    if gw == 0 || pay + gw > pay_end {
+      return false
+    }
+    let nsyms = drv_ar_word_be_i64(b, pay, gw)
+    let avail = (pay_end - pay - gw).to_int64()
+    if nsyms < 0L || nsyms > avail / gw.to_int64() {
+      return false
+    }
+    let off_tab = pay + gw
+    let mut sp = off_tab + (nsyms * gw.to_int64()).to_int()
+    let mut k = 0L
+    while k < nsyms {
+      let moff = drv_ar_word_be_i64(b, off_tab + (k * gw.to_int64()).to_int(), gw)
+      if moff < min_off || moff % 2L != 0L || moff > n - 60L {
+        return false
+      }
+      if sp >= pay_end {
+        return false
+      }
+      let mut nul = sp
+      while nul < pay_end && (b[nul].to_int() & 255) != 0 {
+        nul = nul + 1
+      }
+      if nul >= pay_end {
+        return false
+      }
+      if rem > 0 {
+        let hits = drv_ar_sym_match(b, sp, nul, syms, found)
+        if hits > 0 {
+          rem = rem - hits
+          drv_ar_push_unique_i64(matched_offs, moff)
+        }
+      }
+      sp = nul + 1
+      k = k + 1L
+    }
+  }
+  if rem != 0 {
+    return false
+  }
+  let mut mi = 0
+  while mi < matched_offs.length() {
+    let moff = matched_offs[mi]
+    let avail_m = n - moff
+    let rlen = if avail_m > 88L { 88 } else { avail_m.to_int() }
+    let mb = match fs_read_range_nofollow(world, path, moff, rlen, n) {
+      Err(_) => return false
+      Ok(buf) => buf
+    }
+    if mb.length() < 60 {
+      return false
+    }
+    let rem_cap = if avail_m > 2147483647L { 2147483647 } else { avail_m.to_int() }
+    match drv_ar_member(mb, 0, rem_cap) {
+      Some((_, sz, meta)) => if meta || sz <= 0 { return false }
+      None => return false
+    }
+    mi = mi + 1
+  }
+  true
+}
+
+///|
+fn drv_simd_rt_lib_complete(world : World, path : String) -> Bool {
+  drv_ar_has_all_symbols(world, path, [
+    "pion_simd_i8_dot",
+    "pion_simd_fill_rgba8",
+    "pion_simd_strip_line4",
+    "pion_simd_lerp_f32",
+    "pion_simd_find_byte_bytes",
+    "pion_simd_crc32_ieee_bytes",
+    "pion_simd_crc32c_bytes",
+  ])
+}
+
+///|
 /// Inspects an archive (`.a`) or single object (`.o`/`.obj`) to identify the
 /// target format/architecture. A well-formed archive with no nonempty
 /// ordinary member returns `"empty archive"`. Unknown object formats and
@@ -2083,7 +2349,8 @@ fn drv_resolve_simd_rt_lib(
   if env_simd.length() > 0 {
     if fs_exists(world, env_simd) &&
       drv_rt_lib_tag_matches(drv_rt_lib_detect_target(world, env_simd), qbe_target) &&
-      drv_rt_excess_minos(world, env_simd, target) == 0 {
+      drv_rt_excess_minos(world, env_simd, target) == 0 &&
+      drv_simd_rt_lib_complete(world, env_simd) {
       return env_simd
     }
     return ""
@@ -2114,7 +2381,8 @@ fn drv_resolve_simd_rt_lib(
     let cand = cands[i]
     if fs_exists(world, cand) &&
       drv_rt_lib_tag_matches(drv_rt_lib_detect_target(world, cand), qbe_target) &&
-      drv_rt_excess_minos(world, cand, target) == 0 {
+      drv_rt_excess_minos(world, cand, target) == 0 &&
+      drv_simd_rt_lib_complete(world, cand) {
       return cand
     }
     i = i + 1

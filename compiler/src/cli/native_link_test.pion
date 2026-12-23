@@ -1780,3 +1780,316 @@ test "Apple ld reproducible -Wl flags in nativebin CAS whitelist and reach compl
   nl_test_restore_env("LIBRARY_PATH", saved_lib_path)
   nl_test_restore_env("LD_RUN_PATH", saved_run_path)
 }
+
+///|
+fn nl_test_put_word_le(b : Bytes, off : Int, w : Int, v : Int) -> Unit {
+  nl_test_put_u32_le(b, off, v)
+  if w == 8 {
+    nl_test_put_u32_le(b, off + 4, 0)
+  }
+}
+
+///|
+fn nl_test_bsd_symdef_ar(
+  name16 : String,
+  ext_name : String,
+  ext_len : Int,
+  w : Int,
+  syms : Array[String],
+  unreferenced : String,
+  slack : String,
+  drop_last_nul : Bool,
+) -> Bytes {
+  let mut str_sz = 0
+  let mut i = 0
+  while i < syms.length() {
+    str_sz = str_sz + syms[i].length() + 1
+    i = i + 1
+  }
+  if unreferenced.length() > 0 {
+    str_sz = str_sz + unreferenced.length() + 1
+  }
+  if drop_last_nul && str_sz > 0 {
+    str_sz = str_sz - 1
+  }
+  let ents = syms.length() * 2 * w
+  let msz = ext_len + w + ents + w + str_sz + slack.length()
+  let pay_end = 68 + msz
+  let min_off = pay_end + pay_end % 2
+  let b = Bytes::new(min_off + 64)
+  nl_test_put_bytes(b, 0, "!<arch>\n")
+  nl_test_ar_hdr(b, 8, name16, msz)
+  if ext_len > 0 {
+    nl_test_put_bytes(b, 68, ext_name)
+  }
+  let pay = 68 + ext_len
+  nl_test_put_word_le(b, pay, w, ents)
+  let str0 = pay + w + ents + w
+  nl_test_put_word_le(b, pay + w + ents, w, str_sz)
+  let mut cur = 0
+  i = 0
+  while i < syms.length() {
+    nl_test_put_word_le(b, pay + w + i * 2 * w, w, cur)
+    nl_test_put_word_le(b, pay + w + i * 2 * w + w, w, min_off)
+    nl_test_put_bytes(b, str0 + cur, syms[i])
+    cur = cur + syms[i].length() + 1
+    i = i + 1
+  }
+  if unreferenced.length() > 0 {
+    nl_test_put_bytes(b, str0 + cur, unreferenced)
+  }
+  if slack.length() > 0 {
+    nl_test_put_bytes(b, str0 + str_sz, slack)
+  }
+  nl_test_ar_hdr(b, min_off, "m.o/            ", 4)
+  nl_test_put_bytes(b, min_off + 60, "abcd")
+  b
+}
+
+///|
+fn nl_test_gnu_symtab_ar(
+  name16 : String,
+  w : Int,
+  syms : Array[String],
+  nsyms_hi : Int,
+  nsyms_lo : Int,
+  drop_last_nul : Bool,
+) -> Bytes {
+  let mut str_sz = 0
+  let mut i = 0
+  while i < syms.length() {
+    str_sz = str_sz + syms[i].length() + 1
+    i = i + 1
+  }
+  if drop_last_nul && str_sz > 0 {
+    str_sz = str_sz - 1
+  }
+  let msz = w + syms.length() * w + str_sz
+  let pay_end = 68 + msz
+  let min_off = pay_end + pay_end % 2
+  let b = Bytes::new(min_off + 64)
+  nl_test_put_bytes(b, 0, "!<arch>\n")
+  nl_test_ar_hdr(b, 8, name16, msz)
+  if w == 8 {
+    nl_test_put_u32_be(b, 68, nsyms_hi)
+    nl_test_put_u32_be(b, 72, nsyms_lo)
+  } else {
+    nl_test_put_u32_be(b, 68, nsyms_lo)
+  }
+  let off_tab = 68 + w
+  let mut sp = off_tab + syms.length() * w
+  i = 0
+  while i < syms.length() {
+    if w == 8 {
+      nl_test_put_u32_be(b, off_tab + i * 8, 0)
+      nl_test_put_u32_be(b, off_tab + i * 8 + 4, min_off)
+    } else {
+      nl_test_put_u32_be(b, off_tab + i * 4, min_off)
+    }
+    nl_test_put_bytes(b, sp, syms[i])
+    sp = sp + syms[i].length() + 1
+    i = i + 1
+  }
+  nl_test_ar_hdr(b, min_off, "m.o/            ", 4)
+  nl_test_put_bytes(b, min_off + 60, "abcd")
+  b
+}
+
+///|
+test "drv_ar_has_all_symbols validates BSD and GNU symbol indexes strictly" (w : World) {
+  let d = cas_batch_test_dir(w)
+  let path = d + "/libpionrt_simd.a"
+  let full_syms = [
+    "pion_simd_i8_dot",
+    "pion_simd_fill_rgba8",
+    "pion_simd_strip_line4",
+    "pion_simd_lerp_f32",
+    "pion_simd_find_byte_bytes",
+    "pion_simd_crc32_ieee_bytes",
+    "pion_simd_crc32c_bytes",
+  ]
+  let full8_syms = [
+    "pion_simd_i8_dot",
+    "pion_simd_fill_rgba8",
+    "pion_simd_strip_line4",
+    "pion_simd_lerp_f32",
+    "pion_simd_find_byte_bytes",
+    "pion_simd_crc32_ieee_bytes",
+    "pion_simd_crc32c_bytes",
+    "extra_sym",
+  ]
+  let full_us : Array[String] = []
+  let mut i = 0
+  while i < full_syms.length() {
+    full_us.push("_" + full_syms[i])
+    i = i + 1
+  }
+  let miss_crc32c = [
+    "pion_simd_i8_dot",
+    "pion_simd_fill_rgba8",
+    "pion_simd_strip_line4",
+    "pion_simd_lerp_f32",
+    "pion_simd_find_byte_bytes",
+    "pion_simd_crc32_ieee_bytes",
+  ]
+  let sub_prefix = [
+    "pion_simd_i8_dot",
+    "pion_simd_fill_rgba8",
+    "pion_simd_strip_line4",
+    "pion_simd_lerp_f32",
+    "pion_simd_find_byte_bytes",
+    "pion_simd_crc32_ieee_bytes",
+    "xpion_simd_crc32c_bytes",
+  ]
+  let sub_suffix = [
+    "pion_simd_i8_dot",
+    "pion_simd_fill_rgba8",
+    "pion_simd_strip_line4",
+    "pion_simd_lerp_f32",
+    "pion_simd_find_byte_bytes",
+    "pion_simd_crc32_ieee_bytes",
+    "pion_simd_crc32c_bytes_x",
+  ]
+
+  // BSD __.SYMDEF with leading '_' prefix.
+  nl_test_write_bytes(w, path, nl_test_bsd_symdef_ar("__.SYMDEF       ", "", 0, 4, full_us, "", "", false))
+  if !drv_simd_rt_lib_complete(w, path) { panic("BSD __.SYMDEF with _ prefix rejected") }
+
+  // BSD #1/20 __.SYMDEF SORTED (4-byte LE).
+  nl_test_write_bytes(w, path, nl_test_bsd_symdef_ar("#1/20           ", "__.SYMDEF SORTED", 20, 4, full_us, "", "", false))
+  if !drv_simd_rt_lib_complete(w, path) { panic("BSD #1/20 __.SYMDEF SORTED rejected") }
+
+  // BSD #1/20 missing crc32c, with name hidden in unreferenced table bytes and trailing slack.
+  nl_test_write_bytes(w, path, nl_test_bsd_symdef_ar("#1/20           ", "__.SYMDEF SORTED", 20, 4, miss_crc32c, "pion_simd_crc32c_bytes", "pion_simd_crc32c_bytes", false))
+  if drv_simd_rt_lib_complete(w, path) { panic("BSD slack/unreferenced symbol falsely matched") }
+
+  // BSD ext=0 __.SYMDEF/ (32-bit) and __.SYMDEF_64/ (64-bit).
+  nl_test_write_bytes(w, path, nl_test_bsd_symdef_ar("__.SYMDEF/      ", "", 0, 4, full_syms, "", "", false))
+  if !drv_simd_rt_lib_complete(w, path) { panic("BSD __.SYMDEF/ rejected") }
+  nl_test_write_bytes(w, path, nl_test_bsd_symdef_ar("__.SYMDEF_64/   ", "", 0, 8, full_us, "", "", false))
+  if !drv_simd_rt_lib_complete(w, path) { panic("BSD __.SYMDEF_64/ rejected") }
+
+  // BSD substring and missing-NUL rejection.
+  nl_test_write_bytes(w, path, nl_test_bsd_symdef_ar("__.SYMDEF       ", "", 0, 4, sub_prefix, "", "", false))
+  if drv_simd_rt_lib_complete(w, path) { panic("BSD prefix substring falsely matched") }
+  nl_test_write_bytes(w, path, nl_test_bsd_symdef_ar("__.SYMDEF       ", "", 0, 4, sub_suffix, "", "", false))
+  if drv_simd_rt_lib_complete(w, path) { panic("BSD suffix substring falsely matched") }
+  nl_test_write_bytes(w, path, nl_test_bsd_symdef_ar("__.SYMDEF       ", "", 0, 4, full_syms, "", "", true))
+  if drv_simd_rt_lib_complete(w, path) { panic("BSD missing-NUL symbol falsely matched") }
+
+  // BSD member-offset validation (before index, unaligned, past EOF, bad header, metadata, empty).
+  let bsd_base = nl_test_bsd_symdef_ar("__.SYMDEF       ", "", 0, 4, full_syms, "", "", false)
+  let bsd_min = bsd_base.length() - 64
+  let bsd_only_idx = Bytes::new(bsd_min)
+  bsd_base.blit_to(bsd_only_idx, 0, 0, bsd_min)
+  nl_test_write_bytes(w, path, bsd_only_idx)
+  if drv_simd_rt_lib_complete(w, path) { panic("BSD index-only archive accepted") }
+  for bad_off in [0, bsd_min + 1, bsd_base.length() + 16] {
+    let b = Bytes::new(bsd_base.length())
+    bsd_base.blit_to(b, 0, 0, bsd_base.length())
+    nl_test_put_u32_le(b, 76, bad_off)
+    nl_test_write_bytes(w, path, b)
+    if drv_simd_rt_lib_complete(w, path) { panic("BSD bad moff accepted: " + bad_off.to_string()) }
+  }
+  let bsd_bad_hdr = Bytes::new(bsd_base.length())
+  bsd_base.blit_to(bsd_bad_hdr, 0, 0, bsd_base.length())
+  bsd_bad_hdr[bsd_min + 58] = 0.to_byte()
+  nl_test_write_bytes(w, path, bsd_bad_hdr)
+  if drv_simd_rt_lib_complete(w, path) { panic("BSD corrupt member header accepted") }
+  let bsd_meta = Bytes::new(bsd_base.length())
+  bsd_base.blit_to(bsd_meta, 0, 0, bsd_base.length())
+  nl_test_put_bytes(bsd_meta, bsd_min, "//              ")
+  nl_test_write_bytes(w, path, bsd_meta)
+  if drv_simd_rt_lib_complete(w, path) { panic("BSD metadata member accepted") }
+  let bsd_empty = Bytes::new(bsd_base.length())
+  bsd_base.blit_to(bsd_empty, 0, 0, bsd_base.length())
+  nl_test_put_bytes(bsd_empty, bsd_min + 48, "0         ")
+  nl_test_write_bytes(w, path, bsd_empty)
+  if drv_simd_rt_lib_complete(w, path) { panic("BSD empty member accepted") }
+  let bsd64_hi = nl_test_bsd_symdef_ar("__.SYMDEF_64/   ", "", 0, 8, full_us, "", "", false)
+  bsd64_hi[91] = 128.to_byte()
+  nl_test_write_bytes(w, path, bsd64_hi)
+  if drv_simd_rt_lib_complete(w, path) { panic("BSD __.SYMDEF_64/ high-bit moff accepted") }
+
+  // BSD trailing 8th record corrupt after first 7 match all required symbols.
+  let bsd8_sx = nl_test_bsd_symdef_ar("__.SYMDEF       ", "", 0, 4, full8_syms, "", "", false)
+  let bsd8_str_sz = drv_rt_lib_u32_le(bsd8_sx, 72 + 8 * 8)
+  nl_test_put_u32_le(bsd8_sx, 72 + 7 * 8, bsd8_str_sz)
+  nl_test_write_bytes(w, path, bsd8_sx)
+  if drv_simd_rt_lib_complete(w, path) { panic("BSD corrupt 8th sx accepted after early match") }
+  let bsd8_moff = nl_test_bsd_symdef_ar("__.SYMDEF       ", "", 0, 4, full8_syms, "", "", false)
+  nl_test_put_u32_le(bsd8_moff, 72 + 7 * 8 + 4, bsd8_moff.length() + 16)
+  nl_test_write_bytes(w, path, bsd8_moff)
+  if drv_simd_rt_lib_complete(w, path) { panic("BSD corrupt 8th moff accepted after early match") }
+
+  // GNU "/ " (32-bit BE) and "/SYM64/" (64-bit BE).
+  nl_test_write_bytes(w, path, nl_test_gnu_symtab_ar("/               ", 4, full_syms, 0, full_syms.length(), false))
+  if !drv_simd_rt_lib_complete(w, path) { panic("GNU '/ ' rejected") }
+  nl_test_write_bytes(w, path, nl_test_gnu_symtab_ar("/SYM64/         ", 8, full_syms, 0, full_syms.length(), false))
+  if !drv_simd_rt_lib_complete(w, path) { panic("GNU '/SYM64/' rejected") }
+
+  // GNU missing crc32c, substring, missing NUL, and overflowing nsyms.
+  nl_test_write_bytes(w, path, nl_test_gnu_symtab_ar("/               ", 4, miss_crc32c, 0, miss_crc32c.length(), false))
+  if drv_simd_rt_lib_complete(w, path) { panic("GNU archive missing crc32c accepted") }
+  nl_test_write_bytes(w, path, nl_test_gnu_symtab_ar("/               ", 4, sub_prefix, 0, sub_prefix.length(), false))
+  if drv_simd_rt_lib_complete(w, path) { panic("GNU prefix substring falsely matched") }
+  nl_test_write_bytes(w, path, nl_test_gnu_symtab_ar("/               ", 4, full_syms, 0, full_syms.length(), true))
+  if drv_simd_rt_lib_complete(w, path) { panic("GNU missing-NUL symbol falsely matched") }
+  nl_test_write_bytes(w, path, nl_test_gnu_symtab_ar("/SYM64/         ", 8, full_syms, -2147483648, 7, false))
+  if drv_simd_rt_lib_complete(w, path) { panic("GNU /SYM64/ high-bit nsyms accepted") }
+  nl_test_write_bytes(w, path, nl_test_gnu_symtab_ar("/SYM64/         ", 8, full_syms, 0, 1000, false))
+  if drv_simd_rt_lib_complete(w, path) { panic("GNU /SYM64/ overflowing nsyms accepted") }
+
+  // GNU member-offset validation (index-only, before index, unaligned, past EOF, bad header, metadata, empty).
+  let gnu_base = nl_test_gnu_symtab_ar("/               ", 4, full_syms, 0, full_syms.length(), false)
+  let gnu_min = gnu_base.length() - 64
+  let gnu_only_idx = Bytes::new(gnu_min)
+  gnu_base.blit_to(gnu_only_idx, 0, 0, gnu_min)
+  nl_test_write_bytes(w, path, gnu_only_idx)
+  if drv_simd_rt_lib_complete(w, path) { panic("GNU index-only archive accepted") }
+  for bad_off in [0, gnu_min + 1, gnu_base.length() + 16] {
+    let b = Bytes::new(gnu_base.length())
+    gnu_base.blit_to(b, 0, 0, gnu_base.length())
+    nl_test_put_u32_be(b, 72, bad_off)
+    nl_test_write_bytes(w, path, b)
+    if drv_simd_rt_lib_complete(w, path) { panic("GNU bad moff accepted: " + bad_off.to_string()) }
+  }
+  let gnu_bad_hdr = Bytes::new(gnu_base.length())
+  gnu_base.blit_to(gnu_bad_hdr, 0, 0, gnu_base.length())
+  gnu_bad_hdr[gnu_min + 58] = 0.to_byte()
+  nl_test_write_bytes(w, path, gnu_bad_hdr)
+  if drv_simd_rt_lib_complete(w, path) { panic("GNU corrupt member header accepted") }
+  let gnu_meta = Bytes::new(gnu_base.length())
+  gnu_base.blit_to(gnu_meta, 0, 0, gnu_base.length())
+  nl_test_put_bytes(gnu_meta, gnu_min, "//              ")
+  nl_test_write_bytes(w, path, gnu_meta)
+  if drv_simd_rt_lib_complete(w, path) { panic("GNU metadata member accepted") }
+  let gnu_empty = Bytes::new(gnu_base.length())
+  gnu_base.blit_to(gnu_empty, 0, 0, gnu_base.length())
+  nl_test_put_bytes(gnu_empty, gnu_min + 48, "0         ")
+  nl_test_write_bytes(w, path, gnu_empty)
+  if drv_simd_rt_lib_complete(w, path) { panic("GNU empty member accepted") }
+  let gnu64_hi = nl_test_gnu_symtab_ar("/SYM64/         ", 8, full_syms, 0, full_syms.length(), false)
+  gnu64_hi[76] = 128.to_byte()
+  nl_test_write_bytes(w, path, gnu64_hi)
+  if drv_simd_rt_lib_complete(w, path) { panic("GNU /SYM64/ high-bit moff accepted") }
+
+  // GNU trailing 8th record corrupt after first 7 match all required symbols.
+  nl_test_write_bytes(w, path, nl_test_gnu_symtab_ar("/               ", 4, full8_syms, 0, full8_syms.length(), true))
+  if drv_simd_rt_lib_complete(w, path) { panic("GNU missing-NUL 8th record accepted after early match") }
+  let gnu8_moff = nl_test_gnu_symtab_ar("/               ", 4, full8_syms, 0, full8_syms.length(), false)
+  nl_test_put_u32_be(gnu8_moff, 72 + 7 * 4, gnu8_moff.length() + 16)
+  nl_test_write_bytes(w, path, gnu8_moff)
+  if drv_simd_rt_lib_complete(w, path) { panic("GNU corrupt 8th moff accepted after early match") }
+
+  // Archive with no leading symbol index.
+  let no_idx = Bytes::new(68 + 24)
+  nl_test_put_bytes(no_idx, 0, "!<arch>\n")
+  nl_test_ar_hdr(no_idx, 8, "foo.o/          ", 24)
+  nl_test_put_bytes(no_idx, 68, "pion_simd_crc32c_bytes\x00\x00")
+  nl_test_write_bytes(w, path, no_idx)
+  if drv_simd_rt_lib_complete(w, path) { panic("index-less archive accepted") }
+  if !drv_ar_has_all_symbols(w, path, []) { panic("empty symbol list rejected") }
+
+  drv_rm_rf(w, d)
+}

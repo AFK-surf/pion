@@ -50,7 +50,7 @@ esac
 
 RT_LIB_E2E="${PION_RT_LIB:-$ROOT_DIR/out/libpionrt.a}"
 SIMD_LIB_E2E="$(dirname "$RT_LIB_E2E")/libpionrt_simd.a"
-SYMS="crc32_ieee_bytes find_byte_bytes find_byte_str find_any2_bytes find_any2_str find_any3_bytes find_any3_str find_any4_bytes find_any4_str find_ascii_special2_bytes find_ascii_special2_str find_bytes find_str"
+SYMS="crc32_ieee_bytes crc32c_bytes find_byte_bytes find_byte_str find_any2_bytes find_any2_str find_any3_bytes find_any3_str find_any4_bytes find_any4_str find_ascii_special2_bytes find_ascii_special2_str find_bytes find_str"
 if [ -s "$SIMD_LIB_E2E" ]; then
   if ! grep -Eq 'call \$pion_simd_find_bytes\(' "$TMP_DIR/cas_simd/ssa/"*.ssa 2>/dev/null ||
      grep -Eq '^function w \$pion_simd_find_bytes\(' "$TMP_DIR/cas_simd/ssa/"*.ssa 2>/dev/null; then
@@ -90,7 +90,65 @@ if [ -s "$SIMD_LIB_E2E" ] && command -v nm >/dev/null 2>&1; then
     echo "FAIL: simd_bytes-only binary pulled in other libpionrt_simd.a members" >&2
     exit 1
   fi
-  echo "PASS: pion_simd_bytes.o linked only on demand (+0 B elsewhere)"
+  cat > "$TMP_DIR/only_ieee.pion" <<'EOF'
+fn main(world : World) -> Unit {
+  let b = ImmBytes::from_string("123456789")
+  io_println(world, simd_crc32_ieee_imm_bytes(0U, b, 0, 9).to_string())
+}
+EOF
+  cat > "$TMP_DIR/only_crc32c.pion" <<'EOF'
+fn main(world : World) -> Unit {
+  let b = ImmBytes::from_string("123456789")
+  io_println(world, simd_crc32c_imm_bytes(0U, b, 0, 9).to_string())
+}
+EOF
+  "$PIONC" build --release -o "$TMP_DIR/only_ieee" "$TMP_DIR/only_ieee.pion"
+  "$PIONC" build --release -o "$TMP_DIR/only_crc32c" "$TMP_DIR/only_crc32c.pion"
+  IEEE_NM="$(nm "$TMP_DIR/only_ieee")"
+  CRC32C_NM="$(nm "$TMP_DIR/only_crc32c")"
+  printf '%s\n' "$IEEE_NM" | grep -Eq ' [Tt] _?pion_simd_crc32_ieee_bytes$' ||
+    { echo "FAIL: only_ieee missing pion_simd_crc32_ieee_bytes" >&2; exit 1; }
+  printf '%s\n' "$IEEE_NM" | grep -Eq ' [BbDdGgSs] _?pion_simd_crc32_level$' ||
+    { echo "FAIL: only_ieee missing pion_simd_crc32_level (not from pion_simd_crc32.o)" >&2; exit 1; }
+  if printf '%s\n' "$IEEE_NM" | grep -Eq ' _?pion_simd_crc32c_(bytes|level)$'; then
+    echo "FAIL: IEEE-only binary pulled in pion_simd_crc32c symbols" >&2
+    exit 1
+  fi
+  IEEE_OUT="$("$TMP_DIR/only_ieee")"
+  [ "$IEEE_OUT" = "3421780262" ] || { echo "FAIL: only_ieee output=$IEEE_OUT, want 3421780262" >&2; exit 1; }
+  printf '%s\n' "$CRC32C_NM" | grep -Eq ' [Tt] _?pion_simd_crc32c_bytes$' ||
+    { echo "FAIL: only_crc32c missing pion_simd_crc32c_bytes" >&2; exit 1; }
+  printf '%s\n' "$CRC32C_NM" | grep -Eq ' [BbDdGgSs] _?pion_simd_crc32c_level$' ||
+    { echo "FAIL: only_crc32c missing pion_simd_crc32c_level (not from pion_simd_crc32c.o)" >&2; exit 1; }
+  if printf '%s\n' "$CRC32C_NM" | grep -Eq ' _?pion_simd_crc32_(ieee_bytes|level)$'; then
+    echo "FAIL: CRC32C-only binary pulled in pion_simd_crc32 IEEE symbols" >&2
+    exit 1
+  fi
+  CRC32C_OUT="$("$TMP_DIR/only_crc32c")"
+  [ "$CRC32C_OUT" = "3808858755" ] || { echo "FAIL: only_crc32c output=$CRC32C_OUT, want 3808858755" >&2; exit 1; }
+  if command -v ar >/dev/null 2>&1; then
+    cp "$SIMD_LIB_E2E" "$TMP_DIR/stale_simd.a"
+    ar d "$TMP_DIR/stale_simd.a" pion_simd_crc32c.o
+    ar s "$TMP_DIR/stale_simd.a"
+    STALE_MEMBERS="$(ar t "$TMP_DIR/stale_simd.a")"
+    if printf '%s\n' "$STALE_MEMBERS" | grep -Eq '^pion_simd_crc32c\.o$'; then
+      echo "FAIL: stale_simd.a still contains pion_simd_crc32c.o" >&2
+      exit 1
+    fi
+    PION_CACHE_DIR="$TMP_DIR/cas_stale_simd" PION_RT_SIMD_LIB="$TMP_DIR/stale_simd.a" \
+      "$PIONC" build --release -o "$TMP_DIR/only_crc32c_stale" "$TMP_DIR/only_crc32c.pion"
+    STALE_OUT="$("$TMP_DIR/only_crc32c_stale")"
+    [ "$STALE_OUT" = "3808858755" ] || { echo "FAIL: only_crc32c_stale output=$STALE_OUT, want 3808858755" >&2; exit 1; }
+    STALE_NM="$(nm "$TMP_DIR/only_crc32c_stale")"
+    printf '%s\n' "$STALE_NM" | grep -Eq ' [Tt] _?pion_simd_crc32c_bytes$' ||
+      { echo "FAIL: only_crc32c_stale missing scalar pion_simd_crc32c_bytes" >&2; exit 1; }
+    if printf '%s\n' "$STALE_NM" | grep -Eq ' _?pion_simd_crc32c_level$'; then
+      echo "FAIL: stale_simd.a build unexpectedly referenced pion_simd_crc32c_level" >&2
+      exit 1
+    fi
+    echo "PASS: stale libpionrt_simd.a without pion_simd_crc32c.o falls back to QBE scalar"
+  fi
+  echo "PASS: pion_simd_bytes.o / pion_simd_crc32.o / pion_simd_crc32c.o linked only on demand (+0 B elsewhere)"
 fi
 
 if command -v node >/dev/null 2>&1; then
@@ -104,7 +162,7 @@ if command -v node >/dev/null 2>&1; then
 fi
 
 echo "=== 2. Bad ranges fail closed ==="
-for expr in 'simd_find_bytes(b, 3, 11, Bytes::new(2))' 'simd_crc32_ieee_bytes(0U, b, 3, 11)' 'simd_crc32_ieee_imm_bytes(0U, b.to_imm(), 3, 11)'; do
+for expr in 'simd_find_bytes(b, 3, 11, Bytes::new(2))' 'simd_crc32_ieee_bytes(0U, b, 3, 11)' 'simd_crc32_ieee_imm_bytes(0U, b.to_imm(), 3, 11)' 'simd_crc32c_bytes(0U, b, 3, 11)' 'simd_crc32c_imm_bytes(0U, b.to_imm(), 3, 11)'; do
 cat > "$TMP_DIR/sb_oob.pion" <<EOF
 fn main(world : World) -> Unit {
   let b = Bytes::new(10)
@@ -135,6 +193,11 @@ cat > "$TMP_DIR/sb_0imp.pion" <<'EOF'
 pub extern "C" fn run_crc(end : Int) -> UInt {
   let b = ImmBytes::from_string("123456789")
   simd_crc32_ieee_imm_bytes(0U, b, 0, end)
+}
+
+pub extern "C" fn run_crc32c(end : Int) -> UInt {
+  let b = ImmBytes::from_string("123456789")
+  simd_crc32c_imm_bytes(0U, b, 0, end)
 }
 
 pub extern "C" fn run_find(mode : Int) -> Int {
@@ -285,9 +348,13 @@ for (const p of mods) {
   }
   const inst = new WebAssembly.Instance(new WebAssembly.Module(bytes), {});
   if ((inst.exports.run_crc(9) >>> 0) !== 0xcbf43926) throw new Error(p + ': CRC-32 mismatch');
+  if ((inst.exports.run_crc32c(9) >>> 0) !== 0xe3069283) throw new Error(p + ': CRC-32C mismatch');
   let crcTrap = false;
   try { inst.exports.run_crc(10); } catch (e) { crcTrap = e instanceof WebAssembly.RuntimeError; }
   if (!crcTrap) throw new Error(p + ': bad CRC-32 range did not trap');
+  let crc32cTrap = false;
+  try { inst.exports.run_crc32c(10); } catch (e) { crc32cTrap = e instanceof WebAssembly.RuntimeError; }
+  if (!crc32cTrap) throw new Error(p + ': bad CRC-32C range did not trap');
   const r0 = inst.exports.run_find(0);
   if (r0 !== expect) throw new Error(p + ': run_find(0) = ' + r0 + ', want ' + expect);
   let trapped = false;
