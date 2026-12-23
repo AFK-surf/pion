@@ -1176,7 +1176,7 @@ bench "bench name" {
       `Int64`/`UInt64`/`Byte`/`Int8`/`Bool`/`Char`/`Ptr` 64-bit `ceql`;
       `Double`/`Float` bitwise cast then `ceql`/`ceqw`, so `+0.0`/`-0.0` is `false`, identical-bit-pattern `NaN` is `true`, distinct-payload `NaN` is `false`);
       `Unit` is always `true`;
-      whether constant `String`, `ImmArray`, or `ImmBytes` literals share static immortal storage is implementation-unspecified.
+      whether constant `String`, `ImmArray`, or `ImmBytes` literals — or dynamically constructed empty and 1-byte ASCII (`0x00..0x7F`) `String` values — share static immortal storage is implementation-unspecified (so `physical_equal` may return `true` for them).
   - `s.to_int() -> Option[Int]`, `s.to_int64() -> Option[Int64]`, `s.to_double() -> Option[Double]` on `String` (`None` on any malformed or out-of-range input; no exceptions, no partial parses)
   - `o.is_some()`, `o.is_none()`, `o.unwrap_or(default)` on `Option[T]`
   - `r.is_ok()`, `r.is_err()`, `r.unwrap_or(default)` on `Result[T, E]`
@@ -1854,7 +1854,8 @@ A runtime built as one object (`pionc`'s MSVC runtime object) compiles them into
 - `double  pion_math_pow(double x, double y);` (compiler builtin `math_pow`)
 
 **String (`PionString`: `{ int64_t len; char data[]; }` UTF-8, NUL-terminated):**
-- `void*   pion_str_from_cstr(const char *s, int64_t len);` (with `len >= 0`, copies exactly `len` bytes, embedded NUL bytes included, into a fresh NUL-terminated string;
+- `void*   pion_str_from_cstr(const char *s, int64_t len);` (with `len >= 0`, returns a NUL-terminated string holding exactly `len` bytes, embedded NUL bytes included;
+  on native targets, `len == 0` and 1-byte ASCII (`0x00..0x7F`) strings may return shared static immortal singletons (`PION_FLAG_FROZEN | PION_FLAG_IMMORTAL | PION_FLAG_DEEP_FROZEN`) with zero heap allocation, relying on the supported native target ABI layout matching `runtime/pion_rt.h` (`PionHeader` / `PION_STATIC_STRING_DEF`) and §4.1 rather than arbitrary C11 implementations;
   with `len < 0`, native code copies up to the first NUL and Wasm32 returns `""`;
   a null `s` gives `""` whatever `len` is)
 - `int64_t pion_str_len(void *s);`

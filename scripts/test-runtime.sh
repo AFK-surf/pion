@@ -359,6 +359,7 @@ fi
 "$OUT_DIR/test_rt_o2" --tl-mt-first-exit
 "$OUT_DIR/test_rt_o2" --tl-seq-handoff
 "$OUT_DIR/test_rt_o2" --tp-cache
+"$OUT_DIR/test_rt_o2" --immortal-ascii-mt
 PION_NO_THP=1 "$OUT_DIR/test_rt_o2" --slab-subpage
 if [ "$HOST_OS" = "Linux" ]; then
     # test_rt links pion_cli.o, whose constructor opts into THP like pionc:
@@ -440,7 +441,7 @@ fi
 
 step_tsan() {
 echo "=== 3. Run ThreadSanitizer (-fsanitize=thread) ==="
-"$CC" -std=c11 -O1 -ffp-contract=off -g -fsanitize=thread -DPION_TEST_SCOPE_REAP_HOOK -Wall -Wextra -Werror -I"$RT_DIR" \
+"$CC" -std=c11 -O1 -ffp-contract=off -g -fsanitize=thread -DPION_TEST_SCOPE_REAP_HOOK -DPION_TEST_IMMORTAL_ASCII_HOOK -Wall -Wextra -Werror -I"$RT_DIR" \
     "$RT_DIR/pion_rt.c" "$RT_DIR/pion_math.c" "$RT_DIR/pion_budget_stub.c" "$RT_DIR/pion_cli.c" "$RT_DIR/test_rt.c" -lm -lpthread -o "$OUT_DIR/test_rt_tsan"
 PION_NO_THP=1 "$OUT_DIR/test_rt_tsan"
 "$OUT_DIR/test_rt_tsan" --tl-st-foreign
@@ -450,6 +451,8 @@ PION_NO_THP=1 "$OUT_DIR/test_rt_tsan"
 "$OUT_DIR/test_rt_tsan" --tl-mt-first-exit
 "$OUT_DIR/test_rt_tsan" --tl-seq-handoff
 "$OUT_DIR/test_rt_tsan" --tp-cache
+"$OUT_DIR/test_rt_tsan" --immortal-ascii-mt
+"$OUT_DIR/test_rt_tsan" --immortal-ascii-state1-fallback
 PION_NO_THP=1 "$OUT_DIR/test_rt_tsan" --scope-reap
 PION_NO_THP=1 "$OUT_DIR/test_rt_tsan" --slab-subpage
 PION_NO_THP=0 "$OUT_DIR/test_rt_tsan" --slab-thp
@@ -473,7 +476,7 @@ fi
 
 step_asan() {
 echo "=== 4. Run AddressSanitizer (-fsanitize=address) ==="
-"$CC" -std=c11 -O1 -ffp-contract=off -g -fsanitize=address -DPION_TEST_SCOPE_REAP_HOOK -Wall -Wextra -Werror -I"$RT_DIR" \
+"$CC" -std=c11 -O1 -ffp-contract=off -g -fsanitize=address -DPION_TEST_SCOPE_REAP_HOOK -DPION_TEST_IMMORTAL_ASCII_HOOK -Wall -Wextra -Werror -I"$RT_DIR" \
     "$RT_DIR/pion_rt.c" "$RT_DIR/pion_math.c" "$RT_DIR/pion_budget_stub.c" "$RT_DIR/pion_cli.c" "$RT_DIR/test_rt.c" -lm -lpthread -o "$OUT_DIR/test_rt_asan"
 PION_NO_THP=1 "$OUT_DIR/test_rt_asan"
 "$OUT_DIR/test_rt_asan" --tl-st-foreign
@@ -483,6 +486,8 @@ PION_NO_THP=1 "$OUT_DIR/test_rt_asan"
 "$OUT_DIR/test_rt_asan" --tl-mt-first-exit
 "$OUT_DIR/test_rt_asan" --tl-seq-handoff
 "$OUT_DIR/test_rt_asan" --tp-cache
+"$OUT_DIR/test_rt_asan" --immortal-ascii-mt
+"$OUT_DIR/test_rt_asan" --immortal-ascii-state1-fallback
 PION_NO_THP=0 "$OUT_DIR/test_rt_asan" --slab-thp
 if [ "$HOST_OS" = "Linux" ]; then
     case "$HOST_ARCH" in
