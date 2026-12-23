@@ -234,6 +234,18 @@ pub fn pkg_node_link_native_reasons(
 }
 
 ///|
+pub struct UnsafePolicy {
+  check : UnsafeCheck
+  forbid : Bool
+  forbid_tests : Bool
+}
+
+///|
+pub fn unsafe_policy_default() -> UnsafePolicy {
+  UnsafePolicy::{ check: UnsafeAllow, forbid: false, forbid_tests: false }
+}
+
+///|
 pub struct PackageManifest {
   name : String
   version : String
@@ -275,6 +287,7 @@ pub struct PackageManifest {
   /// `[no_io] enabled = true` (alias `[render_thread]`): every fn / method /
   /// impl method of the package's production sources is `#no_io`.
   no_io_enabled : Bool
+  unsafe_policy : UnsafePolicy
   /// `[test] build_bin = true`: `pionc test` first builds this package's
   /// executable and exports its path as `PION_TEST_BIN_<name>` (and
   /// `PION_TEST_BIN` when it is the only such package of the run).
@@ -325,6 +338,7 @@ pub struct PkgNodeInput {
   link_dep_cc_flags : Map[String, Array[String]]
   verify_enabled : Bool
   no_io_enabled : Bool
+  unsafe_policy : UnsafePolicy
   test_build_bin : Bool
   target_rules : Map[String, Array[String]]
   /// `[package] version` of `pion.toml` (`None` without one): `pkg_version()`.
@@ -375,6 +389,7 @@ pub fn pkg_node_input_new(
     link_dep_cc_flags: Map([]),
     verify_enabled: false,
     no_io_enabled: false,
+    unsafe_policy: unsafe_policy_default(),
     test_build_bin: false,
     target_rules: Map([]),
     pkg_version: None,
@@ -852,6 +867,29 @@ pub fn manifest_apply_no_io(sources : Array[String], enabled : Bool) -> Array[St
     out.push(sources[i] + "\n#![no_io]\n")
     i = i + 1
   }
+  out
+}
+
+///|
+pub fn manifest_unsafe_suffix(policy : UnsafePolicy, is_test : Bool) -> String {
+  if (if is_test { policy.forbid_tests } else { policy.forbid }) {
+    return "\n#![forbid_unsafe]\n"
+  }
+  match policy.check {
+    UnsafeAllow => ""
+    UnsafeWarn => "\n#![warn_unsafe]\n"
+    UnsafeDeny => "\n#![deny_unsafe]\n"
+  }
+}
+
+///|
+pub fn manifest_apply_unsafe(sources : Array[String], policy : UnsafePolicy) -> Array[String] {
+  let suffix = manifest_unsafe_suffix(policy, false)
+  if suffix.length() == 0 {
+    return sources
+  }
+  let out : Array[String] = []
+  for src in sources { out.push(src + suffix) }
   out
 }
 
@@ -1850,6 +1888,8 @@ pub fn parse_pion_toml(text : String) -> Result[PackageManifest, String] {
   let mut registry = ""
   let mut verify_enabled = false
   let mut no_io_enabled = false
+  let mut unsafe_policy = unsafe_policy_default()
+  let mut unsafe_line = 0
   let mut test_build_bin = false
   let mut test_line = 0
   // Header line of `[no_io]` / `[render_thread]` (0 = absent) and whether a
@@ -1895,6 +1935,12 @@ pub fn parse_pion_toml(text : String) -> Result[PackageManifest, String] {
       }
       if section == "test" && test_line == 0 {
         test_line = i + 1
+      }
+      if section == "unsafe" {
+        if unsafe_line > 0 {
+          return Err("pion.toml line " + (i + 1).to_string() + ": duplicate `[unsafe]` section")
+        }
+        unsafe_line = i + 1
       }
       if section == "no_io" || section == "render_thread" {
         if no_io_line > 0 {
@@ -2070,6 +2116,28 @@ pub fn parse_pion_toml(text : String) -> Result[PackageManifest, String] {
           key +
           "` in [verify]",
         )
+      }
+    } else if section == "unsafe" {
+      let prefix = "pion.toml line " + start_line.to_string() + ": "
+      if key == "check" {
+        let mode = match raw_val {
+          "\"allow\"" | "'allow'" => UnsafeAllow
+          "\"warn\"" | "'warn'" => UnsafeWarn
+          "\"deny\"" | "'deny'" => UnsafeDeny
+          _ => return Err(prefix + "`check` in [unsafe] must be `allow`, `warn`, or `deny`")
+        }
+        unsafe_policy = UnsafePolicy::{ ..unsafe_policy, check: mode }
+      } else if key == "forbid" || key == "forbid_tests" {
+        if raw_val != "true" && raw_val != "false" {
+          return Err(prefix + "`" + key + "` in [unsafe] must be `true` or `false`")
+        }
+        unsafe_policy = if key == "forbid" {
+          UnsafePolicy::{ ..unsafe_policy, forbid: raw_val == "true" }
+        } else {
+          UnsafePolicy::{ ..unsafe_policy, forbid_tests: raw_val == "true" }
+        }
+      } else {
+        return Err(prefix + "unknown key `" + key + "` in [unsafe]")
       }
     } else if section == "no_io" || section == "render_thread" {
       if key == "enabled" {
@@ -2456,6 +2524,7 @@ pub fn parse_pion_toml(text : String) -> Result[PackageManifest, String] {
     workspace_deps: workspace_deps,
     verify_enabled: verify_enabled,
     no_io_enabled: no_io_enabled,
+    unsafe_policy: unsafe_policy,
     test_build_bin: test_build_bin,
     target_rules: target_rules,
     native_allow_deps: native_allow_deps,

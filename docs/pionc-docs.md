@@ -374,6 +374,12 @@ IO needs an explicit `World`: `pub fn main(world : World) -> Int { io_println(wo
 ### os-primitives | clock_monotonic_us,fs_mmap_ro,fs_write_atomic_bytes,monotonic,mmap | §3.1 | Library-mode OS primitives (no `World`)
 Also under `--emit-staticlib --no-main`: `clock_monotonic_us() -> Int64`, `fs_mmap_ro(path : String) -> Result[Bytes, String]` (read-only `mmap`-backed `Bytes`, mutation traps), `fs_write_atomic_bytes(path : String, data : Bytes) -> Result[Unit, String]` (temp file + `fsync` + atomic `rename`).
 
+### unsafe | ffi,pointer,forbid_unsafe | §1 | Unsafe operations
+
+Use `unsafe { ... }` around a raw pointer operation or a foreign call whose preconditions have been checked.
+`unsafe fn` puts those preconditions on callers.
+Set `[unsafe] check = "warn"` or `"deny"` in `pion.toml` to check unmarked operations, or use `#![forbid_unsafe]` to prohibit them in a file.
+
 ### #no_io | no_io,render_thread | §1 | `#no_io` / `#render_thread`
 No `World`, IO or `scope` (`E_NO_IO_VIOLATION`). Route IO via `Channel` to a worker. File: `#![no_io]` / `#![render_thread]`; package: `[no_io] enabled = true` (alias `[render_thread]`) in `pion.toml` (production only, excludes `*_test.pion`).
 

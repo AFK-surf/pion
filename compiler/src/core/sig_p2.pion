@@ -4170,6 +4170,7 @@ pub fn generic_body_digest(f : SourceFile) -> String {
   // Positions of this file are written as lines alone: its path is taken as
   // the current file already (`stub_write_loc` names a file only on a change).
   let loc = StubLocCtx::{
+    unsafe_blocks: Map([]),
     enabled: true,
     generic_symbol_lines: true,
     pkg_name: "",
@@ -5524,6 +5525,7 @@ fn stub_write_pat(sb : StringBuilder, pat : Pattern) -> Unit {
 
 ///|
 struct StubLocCtx {
+  mut unsafe_blocks : Map[Int64, Bool]
   enabled : Bool
   /// Declaration and closure lines for same-package generic symbol sidecars.
   generic_symbol_lines : Bool
@@ -5548,6 +5550,7 @@ struct StubLocCtx {
 ///|
 fn stub_loc_disabled() -> StubLocCtx {
   StubLocCtx::{
+    unsafe_blocks: Map([]),
     enabled: false,
     generic_symbol_lines: false,
     pkg_name: "",
@@ -5835,10 +5838,11 @@ fn stub_write_expr_loc(sb : StringBuilder, loc : StubLocCtx, e : Expr) -> Unit {
       }
       sb.write_string(")")
     }
-    EBlock(stmts, _) => {
-      sb.write_string("{\n")
+    EBlock(stmts, sp) => {
+      let marked = loc.unsafe_blocks.contains(stub_loc_key(sp.line, sp.col))
+      sb.write_string(if marked { "(unsafe {\n" } else { "{\n" })
       stub_write_stmts_loc(sb, loc, stmts)
-      sb.write_string("}")
+      sb.write_string(if marked { "})" } else { "}" })
     }
     EIf(cond, then_stmts, else_opt, _) => {
       sb.write_string("if ")
@@ -6622,6 +6626,7 @@ fn emit_file_stub_with_syms(
   lookup : Option[(TypeChecker, Map[String, String])],
   exports_internals~ : Bool = false,
 ) -> String {
+  loc.unsafe_blocks = f.unsafe_blocks
   let sb = StringBuilder()
   let mut di = 0
   while di < f.decls.length() {
@@ -6732,7 +6737,7 @@ fn emit_file_stub_with_syms(
           // Minimal name-only stub preserves E_PRIVATE_SYMBOL diagnostics while
           // avoiding complex parameter/return type resolution for unreachable privates.
           let dest = if !exports_internals && !stub_shadows_lookup(lookup, f.decls[di]) { diag } else { sb }
-          dest.write_string("fn ")
+          dest.write_string(if fd.is_unsafe { "unsafe fn " } else { "fn " })
           if fd.receiver_type != "" {
             dest.write_string(fd.receiver_type)
             dest.write_string("::")
@@ -6764,7 +6769,7 @@ fn emit_file_stub_with_syms(
         if fd.is_pub {
           sb.write_string("pub ")
         }
-        sb.write_string("fn ")
+        sb.write_string(if fd.is_unsafe { "unsafe fn " } else { "fn " })
         if fd.receiver_type != "" {
           sb.write_string(fd.receiver_type)
           sb.write_string("::")
@@ -6804,6 +6809,9 @@ fn emit_file_stub_with_syms(
         }
         if ed.is_pub {
           sb.write_string("pub ")
+        }
+        if ed.is_unsafe {
+          sb.write_string("unsafe ")
         }
         sb.write_string("extern \"")
         sb.write_string(ed.abi)
@@ -6852,7 +6860,7 @@ fn emit_file_stub_with_syms(
         let mut i = 0
         while i < td.methods.length() {
           let m = td.methods[i]
-          sb.write_string("  fn ")
+          sb.write_string(if m.is_unsafe { "  unsafe fn " } else { "  fn " })
           sb.write_string(m.name)
           sb.write_string("(")
           let mut j = 0
@@ -6906,7 +6914,7 @@ fn emit_file_stub_with_syms(
             stub_write_loc(sb, loc, m.span)
           }
           sb.write_string("  ")
-          sb.write_string("fn ")
+          sb.write_string(if m.is_unsafe { "unsafe fn " } else { "fn " })
           sb.write_string(m.name)
           sb.write_string(format_type_params_with_bounds(m.type_params, m.type_bounds))
           sb.write_string("(")
@@ -7413,6 +7421,7 @@ fn stub_pre_mg(
   body.write_string(imp_sb.to_string())
   body.write_string(rx_lines.to_string())
   let loc = StubLocCtx::{
+    unsafe_blocks: Map([]),
     enabled: true,
     generic_symbol_lines: false,
     pkg_name: pkg.name,
@@ -9290,7 +9299,7 @@ fn iface_extra_put_params(sb : StringBuilder, params : Array[Param]) -> Unit {
 
 ///|
 fn iface_extra_put_fn(sb : StringBuilder, fd : FnDecl) -> Unit {
-  sb.write_string("fn ")
+  sb.write_string(if fd.is_unsafe { "unsafe fn " } else { "fn " })
   sb.write_string(fd.receiver_type)
   sb.write_string("::")
   sb.write_string(fd.name)
@@ -9332,6 +9341,12 @@ fn iface_extra_put_json_defaults(sb : StringBuilder, attrs : Array[Option[JsonAt
 /// bodies.
 pub fn file_interface_extra(f : SourceFile) -> String {
   let sb = StringBuilder()
+  if f.forbid_unsafe { sb.write_string("forbid_unsafe\n") }
+  match f.unsafe_check {
+    UnsafeAllow => ()
+    UnsafeWarn => sb.write_string("warn_unsafe\n")
+    UnsafeDeny => sb.write_string("deny_unsafe\n")
+  }
   for im in f.imports {
     sb.write_string("import ")
     sb.write_string(json_quote(im.path))
@@ -9373,6 +9388,9 @@ pub fn file_interface_extra(f : SourceFile) -> String {
       }
       DFn(fd) => iface_extra_put_fn(sb, fd)
       DExternFn(ed) => {
+        if ed.is_unsafe {
+          sb.write_string("unsafe ")
+        }
         sb.write_string("extern " + ed.name + " ")
         iface_extra_put_flag(sb, ed.is_pub)
         iface_extra_put_flag(sb, ed.no_io)
@@ -9384,7 +9402,7 @@ pub fn file_interface_extra(f : SourceFile) -> String {
         sb.write_string("trait " + td.name + " ")
         iface_extra_put_flag(sb, td.is_pub)
         for m in td.methods {
-          sb.write_string(" " + m.name)
+          sb.write_string(if m.is_unsafe { " unsafe " + m.name } else { " " + m.name })
           iface_extra_put_params(sb, m.params)
         }
         sb.write_string("\n")

@@ -665,6 +665,7 @@ fn check_extern_fn_call(
   args : Array[Expr],
   sp : Span,
 ) -> Ty {
+  tc_require_unsafe(tc, env, sp, "extern_call", einfo.decl.name)
   if args.length() != einfo.param_tys.length() {
     tc_err(
       tc,
@@ -2725,8 +2726,16 @@ fn tc_record_arg_order(
 /// `E_VERIFY_UNVERIFIED_CALLEE`: `#verify` code may only call `#verify` /
 /// `#verify_opaque` functions and methods (plus extern "C" functions,
 /// builtins, closures and trait-bound methods).
+fn tc_verify_unsafe_call(tc : TypeChecker, sp : Span, target : String) -> Unit {
+  tc_err(tc, sp, "E_VERIFY_UNSUPPORTED", "`#verify` function cannot call `unsafe fn` `" + target + "`",
+    "safe verified callee", target, "call a safe `#verify` or `#verify_opaque` function")
+}
+
+///|
 fn tc_check_verify_callee(tc : TypeChecker, env : Env, fd : FnDecl, target : String, sp : Span) -> Unit {
-  if env.in_verify && !fd.is_verify && !fd.is_verify_opaque {
+  if env.in_verify && fd.is_unsafe {
+    tc_verify_unsafe_call(tc, sp, target)
+  } else if env.in_verify && !fd.is_verify && !fd.is_verify_opaque {
     tc_err(
       tc,
       sp,
@@ -2760,6 +2769,8 @@ fn tc_check_verify_impl(
   let mut i = 0
   while i < ii.method_names.length() {
     match ii.methods.get(ii.method_names[i]) {
+      Some(mi) if env.in_verify && mi.decl.is_unsafe =>
+        tc_verify_unsafe_call(tc, sp, trait_name + "::" + type_name + "::" + ii.method_names[i])
       Some(mi) =>
         if !mi.decl.is_verify && !mi.decl.is_verify_opaque {
           let target = trait_name + "::" + type_name + "::" + ii.method_names[i]
@@ -2920,6 +2931,9 @@ fn tc_fn_value_ty(
   expected : Option[Ty],
   sp : Span,
 ) -> Ty {
+  if fd.is_unsafe && tc_unsafe_fn_value(tc, env, sp, callee_name, true) {
+    return TError
+  }
   if fd.type_params.length() == 0 {
     return TFn(ptys, rty)
   }
@@ -4337,6 +4351,8 @@ fn make_default_arg_env(
     mb
   }
   Env::{
+    in_unsafe: false,
+    unsafe_block_hit: false,
     sc: def_scope,
     moved: Map([]),
     has_world: env.has_world,
@@ -4649,6 +4665,11 @@ fn validate_into_fn_decl(tc : TypeChecker, fd : FnDecl, finfo : FnInfo) -> Unit 
     fd.receiver_type + "::" + fd.name
   } else {
     fd.name
+  }
+  if fd.is_unsafe {
+    tc_err(tc, fd.span, "E_INVALID_INTO", "an unsafe function cannot be an implicit converter",
+      "safe converter", full_name, "remove `#into` and call the function in an unsafe context")
+    return
   }
   if fd.receiver_type == "" {
     tc_err(
@@ -7284,6 +7305,9 @@ fn check_fn_call(
   sp : Span,
   target : String,
 ) -> Ty {
+  if finfo.decl.is_unsafe {
+    tc_require_unsafe(tc, env, sp, "unsafe_call", target)
+  }
   let facts = alias_facts(env, finfo.decl)
   let use_named = fn_need_named_resolution(finfo.last_named_or_default_idx >= 0, args)
   if !use_named &&
@@ -10722,10 +10746,32 @@ fn check_expr_inner(
       }
       TTuple(out)
     }
-    EBlock(stmts, _) => {
+    EBlock(stmts, sp) => {
+      let marked = tc.unsafe_blocks.length() > 0 &&
+        !env.in_default_arg && tc.unsafe_blocks.contains(stub_loc_key(sp.line, sp.col))
+      let saved_unsafe = env.in_unsafe
+      let saved_hit = env.unsafe_block_hit
+      if marked {
+        if tc.forbid_unsafe {
+          tc_unsafe_forbidden(tc, sp, "`unsafe` block")
+        }
+        if env.in_verify {
+          tc_err(tc, sp, "E_VERIFY_UNSUPPORTED", "`#verify` does not allow `unsafe` blocks",
+            "verified safe code", "unsafe block", "use a verified safe operation")
+        }
+        env.in_unsafe = true
+        env.unsafe_block_hit = false
+      }
       env_push(env)
       let t = check_stmts(tc, env, stmts, expected)
       env_pop(env)
+      if marked {
+        if !env.unsafe_block_hit && tc.in_pass3 && !tc.forbid_unsafe && !env.in_verify {
+          tc.unsafe_lints.push(lint_unused_unsafe(sp))
+        }
+        env.in_unsafe = saved_unsafe
+        env.unsafe_block_hit = saved_hit
+      }
       t
     }
     EIf(cond, then_stmts, else_opt, sp) =>
@@ -10857,6 +10903,9 @@ fn check_ident_expr(
           name,
           "wrap `" + name + "` in a closure that supplies concrete arguments",
         )
+        return TError
+      }
+      if tc_unsafe_fn_value(tc, env, sp, name, einfo.decl.is_unsafe) {
         return TError
       }
       return TFn(einfo.param_tys, einfo.ret_ty)
@@ -11016,6 +11065,9 @@ fn check_path_expr(
               ipkg.name + "::" + mem,
               "wrap `" + ipkg.name + "::" + mem + "` in a closure that supplies concrete arguments",
             )
+            return TError
+          }
+          if tc_unsafe_fn_value(tc, env, sp, ipkg.name + "::" + mem, ei.decl.is_unsafe) {
             return TError
           }
           let qei = qualify_extern_fn_info(ipkg, ei)

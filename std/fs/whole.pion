@@ -157,7 +157,7 @@ fn set_permissions_impl(path : String, mode : Int) -> Result[Unit, ioerr::IoErro
     Err(e) => return Err(e)
   }
   let err_buf = new_err_buf()
-  match ok_unit(c_fs_chmod(path.as_cstr(), path.length(), mode, err_buf, ERR_BUF_CAP), err_buf) {
+  match ok_unit((unsafe { c_fs_chmod(path.as_cstr(), path.length(), mode, err_buf, ERR_BUF_CAP) }), err_buf) {
     Ok(_) => Ok(())
     Err(e) => Err(ctx(e, ": " + path))
   }
@@ -176,12 +176,12 @@ pub fn read_link(w : World, path : String) -> Result[String, ioerr::IoError] {
 fn read_link_impl(path : String) -> Result[String, ioerr::IoError] {
   let p = entry_path(path)
   let err_buf = new_err_buf()
-  let r = c_fs_readlink(p.as_cstr(), p.length(), err_buf, ERR_BUF_CAP)
+  let r = unsafe { c_fs_readlink(p.as_cstr(), p.length(), err_buf, ERR_BUF_CAP) }
   if ptr_is_null(r) {
     return Err(ctx(take_err(err_buf), ": " + path))
   }
-  let s = cstr_to_str(r)
-  ptr_free(r)
+  let s = unsafe { cstr_to_str(r) }
+  unsafe { ptr_free(r) }
   free_err_buf(err_buf)
   Ok(s)
 }
@@ -228,17 +228,17 @@ fn too_large() -> ioerr::IoError {
 
 /// Everything from the current offset to end of file.
 fn read_to_end(f : File) -> Result[Bytes, ioerr::IoError] {
-  let out = new_meta_buf()
+  let out = unsafe { new_meta_buf() }
   let err_buf = new_err_buf()
-  if c_fs_fstat(f.handle, out, err_buf, ERR_BUF_CAP) != 0 {
-    free_meta_buf(out)
+  if (unsafe { c_fs_fstat(f.handle, out, err_buf, ERR_BUF_CAP) }) != 0 {
+    unsafe { free_meta_buf(out) }
     return Err(take_err(err_buf))
   }
-  let hint = match kind_of(ptr_read_i64(out, 0L).to_int()) {
-    File => ptr_read_i64(out, 8L)
+  let hint = match kind_of((unsafe { ptr_read_i64(out, 0L) }).to_int()) {
+    File => unsafe { ptr_read_i64(out, 8L) }
     _ => 0L
   }
-  free_meta_buf(out)
+  unsafe { free_meta_buf(out) }
   free_err_buf(err_buf)
   read_with_hint(f, hint)
 }
@@ -256,21 +256,21 @@ fn read_with_hint(f : File, hint : Int64) -> Result[Bytes, ioerr::IoError] {
     if n == cap {
       // A zero hint starts full too. Borrow the 16 Int64 metadata slots
       // as scratch so neither an empty file nor EOF needs a read buffer.
-      let probe = new_meta_buf()
+      let probe = unsafe { new_meta_buf() }
       let err_buf = new_err_buf()
-      let got = c_fs_read(f.handle, probe, 128, err_buf, ERR_BUF_CAP)
+      let got = unsafe { c_fs_read(f.handle, probe, 128, err_buf, ERR_BUF_CAP) }
       if got < 0 {
-        free_meta_buf(probe)
+        unsafe { free_meta_buf(probe) }
         return Err(take_err(err_buf))
       }
       free_err_buf(err_buf)
       if got == 0 {
-        free_meta_buf(probe)
+        unsafe { free_meta_buf(probe) }
         return Ok(buf)
       }
       let need = n.to_int64() + got.to_int64()
       if need > MAX_BYTES.to_int64() {
-        free_meta_buf(probe)
+        unsafe { free_meta_buf(probe) }
         return Err(too_large())
       }
       let mut grown = 8192L
@@ -289,17 +289,17 @@ fn read_with_hint(f : File, hint : Int64) -> Result[Bytes, ioerr::IoError] {
       }
       let mut i = 0
       while i < got {
-        nb[n + i] = ptr_read_u8(probe, i.to_int64()).to_byte()
+        nb[n + i] = unsafe { ptr_read_u8(probe, i.to_int64()) }.to_byte()
         i = i + 1
       }
-      free_meta_buf(probe)
+      unsafe { free_meta_buf(probe) }
       n = need.to_int()
       buf = nb
       cap = grown.to_int()
       continue
     }
     let err_buf = new_err_buf()
-    let got = c_fs_read(f.handle, ptr_offset(bytes_data_ptr(buf), n.to_int64()), cap - n, err_buf, ERR_BUF_CAP)
+    let got = unsafe { c_fs_read(f.handle, ptr_offset(bytes_data_ptr(buf), n.to_int64()), cap - n, err_buf, ERR_BUF_CAP) }
     if got < 0 {
       return Err(take_err(err_buf))
     }
@@ -470,41 +470,43 @@ fn atomic_create_impl(path : String) -> Result[AtomicFile, ioerr::IoError] {
   let mut tries = 0
   while tries < 100 {
     let name = atomic_temp_name(last, random_hex16())
-    let cells = ptr_alloc(24L)
+    let cells = unsafe { ptr_alloc(24L) }
     let err_buf = new_err_buf()
-    let tp = c_fs_atomic_create(
-      path.as_cstr(),
-      path.length(),
-      name.as_cstr(),
-      name.length(),
-      cells,
-      ptr_offset(cells, 8L),
-      ptr_offset(cells, 16L),
-      err_buf,
-      ERR_BUF_CAP,
-    )
+    let tp = unsafe {
+      c_fs_atomic_create(
+        path.as_cstr(),
+        path.length(),
+        name.as_cstr(),
+        name.length(),
+        cells,
+        ptr_offset(cells, 8L),
+        ptr_offset(cells, 16L),
+        err_buf,
+        ERR_BUF_CAP,
+      )
+    }
     if ptr_is_null(tp) {
-      let taken = ptr_read_i64(cells, 0L) == -2L
-      ptr_free(cells)
+      let taken = unsafe { ptr_read_i64(cells, 0L) } == -2L
+      unsafe { ptr_free(cells) }
       if !taken {
         return Err(ctx(take_err(err_buf), ": " + path))
       }
-      c_fs_err_release(err_buf, 1) // Discard the collision error before retrying.
+      unsafe { c_fs_err_release(err_buf, 1) } // Discard the collision error before retrying.
       tries = tries + 1
       continue
     }
     free_err_buf(err_buf)
-    let tmp = cstr_to_str(tp)
-    ptr_free(tp)
+    let tmp = unsafe { cstr_to_str(tp) }
+    unsafe { ptr_free(tp) }
     let af = AtomicFile::{
-      file: File::{ append: false, locks: 0, handle: ptr_read_i64(cells, 0L), path: tmp },
+      file: File::{ append: false, locks: 0, handle: unsafe { ptr_read_i64(cells, 0L) }, path: tmp },
       temp_path: tmp,
       target: path,
-      dir: ptr_read_i64(cells, 8L),
-      keep_mode: ptr_read_i64(cells, 16L),
+      dir: unsafe { ptr_read_i64(cells, 8L) },
+      keep_mode: unsafe { ptr_read_i64(cells, 16L) },
       finished: false,
     }
-    ptr_free(cells)
+    unsafe { ptr_free(cells) }
     return Ok(af)
   }
   Err(ioerr::new(ioerr::ErrorKind::AlreadyExists, "too many temporary name collisions beside " + path))
@@ -516,7 +518,7 @@ let HEX_DIGITS : String = "0123456789abcdef"
 
 /// 64 random bits as 16 lowercase hex digits.
 fn random_hex16() -> String {
-  let v = c_fs_random()
+  let v = unsafe { c_fs_random() }
   let sb = StringBuilder()
   let mut shift = 60L
   while shift >= 0L {
@@ -619,17 +621,19 @@ fn atomic_commit_impl(af : AtomicFile) -> Result[Unit, ioerr::IoError] {
   let d = af.dir
   af.dir = -1L
   let err_buf = new_err_buf()
-  let rc = c_fs_atomic_commit(
-    h,
-    d,
-    af.temp_path.as_cstr(),
-    af.temp_path.length(),
-    af.target.as_cstr(),
-    af.target.length(),
-    af.keep_mode,
-    err_buf,
-    ERR_BUF_CAP,
-  )
+  let rc = unsafe {
+    c_fs_atomic_commit(
+      h,
+      d,
+      af.temp_path.as_cstr(),
+      af.temp_path.length(),
+      af.target.as_cstr(),
+      af.target.length(),
+      af.keep_mode,
+      err_buf,
+      ERR_BUF_CAP,
+    )
+  }
   match ok_unit(rc, err_buf) {
     Ok(_) => Ok(())
     Err(e) => Err(ctx(e, ": " + af.target))
@@ -654,7 +658,7 @@ fn atomic_abort_impl(af : AtomicFile) -> Result[Unit, ioerr::IoError] {
   let d = af.dir
   af.dir = -1L
   let err_buf = new_err_buf()
-  match ok_unit(c_fs_atomic_abort(h, d, af.temp_path.as_cstr(), af.temp_path.length(), err_buf, ERR_BUF_CAP), err_buf) {
+  match ok_unit((unsafe { c_fs_atomic_abort(h, d, af.temp_path.as_cstr(), af.temp_path.length(), err_buf, ERR_BUF_CAP) }), err_buf) {
     Ok(_) => Ok(())
     Err(e) => Err(ctx(e, ": " + af.temp_path))
   }
@@ -769,17 +773,17 @@ fn move_impl(from : String, to : String, force_copy : Bool) -> Result[Unit, ioer
         Ok(af) => af
         Err(e) => return Err(ctx(e, where_))
       }
-      let mode_cell = ptr_alloc(8L)
+      let mode_cell = unsafe { ptr_alloc(8L) }
       let err_buf = new_err_buf()
-      let n = c_fs_copy_into(src.as_cstr(), src.length(), af.file.handle, mode_cell, err_buf, ERR_BUF_CAP)
+      let n = unsafe { c_fs_copy_into(src.as_cstr(), src.length(), af.file.handle, mode_cell, err_buf, ERR_BUF_CAP) }
       if n < 0L {
-        ptr_free(mode_cell)
+        unsafe { ptr_free(mode_cell) }
         let e = take_err(err_buf)
         return Err(ctx(with_cleanup(e, af.temp_path, atomic_abort_impl(af)), where_))
       }
       free_err_buf(err_buf)
-      let mode = ptr_read_i64(mode_cell, 0L)
-      ptr_free(mode_cell)
+      let mode = unsafe { ptr_read_i64(mode_cell, 0L) }
+      unsafe { ptr_free(mode_cell) }
       // The source's permission bits, not those of whatever `to` was.
       af.keep_mode = mode
       match atomic_commit_impl(af) {
@@ -988,7 +992,7 @@ fn copy_all_impl(src : String, dst : String) -> Result[Unit, ioerr::IoError] {
     _ => ()
   }
   let err_buf = new_err_buf()
-  match ok_unit(c_fs_copy_all(s.as_cstr(), s.length(), d.as_cstr(), d.length(), err_buf, ERR_BUF_CAP), err_buf) {
+  match ok_unit((unsafe { c_fs_copy_all(s.as_cstr(), s.length(), d.as_cstr(), d.length(), err_buf, ERR_BUF_CAP) }), err_buf) {
     Ok(_) => Ok(())
     Err(e) => Err(ctx(e, where_))
   }

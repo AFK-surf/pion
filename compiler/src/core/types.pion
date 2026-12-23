@@ -568,6 +568,8 @@ pub struct EnvScopes {
 
 ///|
 pub struct Env {
+  mut in_unsafe : Bool
+  mut unsafe_block_hit : Bool
   /// Lexical scopes as one flat table (see `EnvScopes`).
   sc : EnvScopes
   moved : Map[String, Span]
@@ -777,7 +779,20 @@ fn emit_pkg_cache_new() -> EmitPkgCache {
   }
 }
 
+pub struct UnsafeSite {
+  span : Span
+  kind : String
+  symbol : String
+  covered : Bool
+}
+
+///|
 pub struct TypeChecker {
+  unsafe_sites : Array[UnsafeSite]
+  unsafe_lints : Array[Diagnostic]
+  mut unsafe_check : UnsafeCheck
+  mut forbid_unsafe : Bool
+  mut unsafe_blocks : Map[Int64, Bool]
   /// Accepted compile-time builtin calls (`embed.pion`), resolved by the driver.
   embed_reqs : Array[EmbedReq]
   /// The call that is the whole initializer of the top-level `let` being
@@ -1117,6 +1132,69 @@ fn str_arr_contains(arr : Array[String], target : String) -> Bool {
 }
 
 ///|
+fn tc_unsafe_forbidden(tc : TypeChecker, sp : Span, subject : String) -> Unit {
+  tc_err(tc, sp, "E_UNSAFE_FORBIDDEN", subject + " is forbidden by `#![forbid_unsafe]`",
+    "safe code", subject, "use a safe API")
+}
+
+///|
+fn tc_require_unsafe(tc : TypeChecker, env : Env, sp : Span, kind : String, sym : String) -> Unit {
+  if !tc.in_pass3 || env.in_default_arg {
+    return
+  }
+  tc.unsafe_sites.push(UnsafeSite::{ span: sp, kind: kind, symbol: sym, covered: env.in_unsafe })
+  if tc.forbid_unsafe {
+    tc_unsafe_forbidden(tc, sp, "`" + sym + "`")
+  } else if env.in_unsafe {
+    env.unsafe_block_hit = true
+  } else {
+    match tc.unsafe_check {
+      UnsafeAllow => ()
+      UnsafeWarn => tc.unsafe_lints.push(diag_new(sp, "W_UNSAFE_REQUIRED",
+        "`" + sym + "` requires an unsafe context", "unsafe context", sym, "wrap this operation in `unsafe { ... }`"))
+      UnsafeDeny => tc_err(tc, sp, "E_UNSAFE_REQUIRED",
+        "`" + sym + "` requires an unsafe context", "unsafe context", sym, "wrap this operation in `unsafe { ... }`")
+    }
+  }
+}
+
+///|
+fn tc_unsafe_fn_value(tc : TypeChecker, env : Env, sp : Span, sym : String, explicit : Bool) -> Bool {
+  if env.in_default_arg {
+    return false
+  }
+  let fixit = "wrap the call in a closure such as `fn(x) { unsafe { " + sym + "(x) } }`"
+  if tc.in_pass3 {
+    tc.unsafe_sites.push(UnsafeSite::{ span: sp, kind: "function_value", symbol: sym, covered: false })
+  }
+  if tc.forbid_unsafe {
+    tc_unsafe_forbidden(tc, sp, "function value `" + sym + "`")
+    return true
+  }
+  if explicit || tc.unsafe_check is UnsafeDeny {
+    tc_err(tc, sp, "E_UNSAFE_FN_VALUE", "`" + sym + "` cannot be used as a safe function value",
+      "safe function value", sym, fixit)
+    return true
+  }
+  if tc.unsafe_check is UnsafeWarn {
+    tc.unsafe_lints.push(diag_new(sp, "W_UNSAFE_REQUIRED", "`" + sym + "` cannot carry its unsafe contract as a function value",
+      "safe function value", sym, fixit))
+  }
+  false
+}
+
+///|
+fn tc_check_unsafe_decl(tc : TypeChecker, sp : Span, is_unsafe : Bool, is_verify : Bool) -> Unit {
+  if is_unsafe && tc.forbid_unsafe {
+    tc_unsafe_forbidden(tc, sp, "`unsafe fn`")
+  }
+  if is_unsafe && is_verify {
+    tc_err(tc, sp, "E_VERIFY_UNSUPPORTED", "`#verify` cannot apply to an `unsafe fn`",
+      "verified safe function", "unsafe function", "remove `unsafe` after making the body safe")
+  }
+}
+
+///|
 fn env_scopes_new() -> EnvScopes {
   EnvScopes::{ vars: Map([]), binds: [], prev: [], marks: [0], peak: 0, mut_let_cnt: 0 }
 }
@@ -1124,6 +1202,8 @@ fn env_scopes_new() -> EnvScopes {
 ///|
 fn env_new(ret_ty : Ty, type_params : Array[String]) -> Env {
   Env::{
+    in_unsafe: false,
+    unsafe_block_hit: false,
     sc: env_scopes_new(),
     moved: Map([]),
     has_world: false,
@@ -1185,6 +1265,8 @@ fn env_new_pooled(
     None => Map([])
   }
   Env::{
+    in_unsafe: false,
+    unsafe_block_hit: false,
     sc: sc0,
     moved: Map([]),
     has_world: false,
@@ -2804,6 +2886,7 @@ fn qualify_fn_info(ipkg : ImportedPkg, fi : FnInfo) -> FnInfo {
     }
     FnDecl::{
       is_pub: d.is_pub,
+      is_unsafe: d.is_unsafe,
       no_io: d.no_io,
       is_into: d.is_into,
       is_verify: d.is_verify,
@@ -8049,6 +8132,7 @@ fn check_method_call(
         return TBytes
       }
       if method_name == "as_cstr" {
+        tc_require_unsafe(tc, env, sp, "pointer", "String::as_cstr")
         check_no_args(tc, env, method_name, args, sp)
         return TPtr
       }
@@ -9911,6 +9995,9 @@ fn check_method_call(
       let key = sname + "::" + method_name
       match tc.methods.get(key) {
         Some(minfo) => {
+          if minfo.decl.is_unsafe {
+            tc_require_unsafe(tc, env, sp, "unsafe_call", key)
+          }
           let facts = alias_facts(env, minfo.decl)
           alias_record_receiver(env, facts, obj, recv_pre)
           let use_named = fn_need_named_resolution(minfo.last_named_or_default_idx >= 1, args)
@@ -10746,7 +10833,7 @@ fn check_method_call(
                   canon_trait_name(tc, tname) + "::" + method_name,
                 )
               }
-              check_trait_call_args(tc, env, tinfo.decl.methods[mi].params, tm.param_tys, 1, args, "dyn " + tname + "::" + method_name, sp, recv=Some(obj))
+              check_trait_call_args(tc, env, tinfo.decl.methods[mi].params, tm.param_tys, 1, args, "dyn " + tname + "::" + method_name, sp, recv=Some(obj), is_unsafe=tinfo.decl.methods[mi].is_unsafe)
               match tm.ret_ty {
                 TNever => tc_mark_never_call(tc, sp)
                 _ => ()
@@ -10787,7 +10874,7 @@ fn check_method_call(
                       tm_ptys.push(subst_ty(tm.param_tys[pi], self_subst))
                       pi = pi + 1
                     }
-                    check_trait_call_args(tc, env, tinfo.decl.methods[mi].params, tm_ptys, 1, args, bound_traits[bi] + "::" + method_name, sp, recv=Some(obj), recv_pre=recv_pre, tparam_bound=true)
+                    check_trait_call_args(tc, env, tinfo.decl.methods[mi].params, tm_ptys, 1, args, bound_traits[bi] + "::" + method_name, sp, recv=Some(obj), recv_pre=recv_pre, tparam_bound=true, is_unsafe=tinfo.decl.methods[mi].is_unsafe)
                     let c_bound_tr = canon_trait_name(tc, bound_traits[bi])
                     let sp_base = span_idx_intern_base(tc.span_idx, sp)
                     tc.resolved_trait_methods.set(sp_base, c_bound_tr)

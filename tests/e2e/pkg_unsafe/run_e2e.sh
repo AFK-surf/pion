@@ -1,0 +1,108 @@
+#!/bin/sh
+set -eu
+
+PIONC=${1:?usage: run_e2e.sh pionc}
+TMP_DIR=$(mktemp -d)
+trap 'rm -rf "$TMP_DIR"' EXIT
+export PION_CACHE_DIR="$TMP_DIR/cas"
+mkdir -p "$TMP_DIR/lib/src" "$TMP_DIR/app/src"
+
+cat > "$TMP_DIR/lib/pion.toml" <<'TOML'
+[package]
+name = "unsafe_lib"
+
+[unsafe]
+check = "deny"
+TOML
+
+cat > "$TMP_DIR/lib/src/lib.pion" <<'PION'
+pub unsafe fn offset_zero(p : Ptr) -> Ptr {
+  ptr_offset(p, 0L)
+}
+PION
+
+write_app_policy() {
+  cat > "$TMP_DIR/app/pion.toml" <<TOML
+[package]
+name = "unsafe_app"
+
+[dependencies]
+unsafe_lib = { path = "../lib" }
+
+[unsafe]
+check = "$1"
+forbid = $2
+TOML
+}
+
+cat > "$TMP_DIR/app/src/app.pion" <<'PION'
+import "unsafe_lib"
+
+pub fn offset_zero(p : Ptr) -> Ptr {
+  unsafe_lib::offset_zero(p)
+}
+PION
+
+# Reuse the CAS throughout so each policy change must invalidate prior checks.
+write_app_policy allow false
+"$PIONC" check --json "$TMP_DIR/app" | grep -q '"ok":true'
+write_app_policy warn false
+for attempt in 1 2; do
+  out=$("$PIONC" check --json "$TMP_DIR/app")
+  printf '%s\n' "$out" | grep -q '"ok":true'
+  printf '%s\n' "$out" | grep -q '"code":"W_UNSAFE_REQUIRED"'
+done
+"$PIONC" lint --json "$TMP_DIR/app" | grep -q '"ok":true'
+"$PIONC" lint --fix --json "$TMP_DIR/app" | grep -q '"ok":true'
+
+# Start from a clean two-file server base, then introduce an unsafe call in
+# one body. The selective check must fall through, and the warm answer must
+# retain the warning in its separate field.
+printf 'fn other() -> Int { 0 }\n' > "$TMP_DIR/app/src/other.pion"
+python3 - "$PIONC" "$TMP_DIR/app" <<'PY_TEST'
+import json
+import pathlib
+import subprocess
+import sys
+
+pionc, app = sys.argv[1:]
+src = (pathlib.Path(app) / "src/app.pion").read_text()
+clean = src.replace("unsafe_lib::offset_zero(p)", "unsafe { unsafe_lib::offset_zero(p) }")
+requests = [{"id": 1, "files": {"src/app.pion": clean}}, {"id": 2}, {"id": 3}, {"quit": True}]
+out = subprocess.run([pionc, "check", "--server", app], input="".join(json.dumps(r) + "\n" for r in requests),
+                     capture_output=True, check=True, text=True)
+clean, first, warm = map(json.loads, out.stdout.splitlines()[:3])
+assert clean["ok"] and not clean.get("warnings"), clean
+for answer in [first, warm]:
+    assert answer["ok"] and answer["diagnostics"] == [], answer
+    assert [w["code"] for w in answer["warnings"]] == ["W_UNSAFE_REQUIRED"], answer
+PY_TEST
+
+mkdir -p "$TMP_DIR/peer/src"
+printf '[workspace]\nmembers = ["app", "lib", "peer"]\n' > "$TMP_DIR/pion.toml"
+printf '[package]\nname = "unsafe_peer"\n[unsafe]\ncheck = "warn"\n' > "$TMP_DIR/peer/pion.toml"
+cat > "$TMP_DIR/peer/src/peer.pion" <<'PION'
+fn sample(p : Ptr) -> Int {
+  let n = ptr_read_i32(p, 0L)
+  n + "bad"
+}
+PION
+if out=$("$PIONC" check --json -j 2 --workspace "$TMP_DIR"); then exit 1; fi
+printf '%s\n' "$out" | grep -q '"code":"E_TYPE_MISMATCH"'
+printf '%s\n' "$out" | grep -q '"code":"W_UNSAFE_REQUIRED"[^}]*peer.pion\|"file":"[^"]*peer.pion"[^}]*"code":"W_UNSAFE_REQUIRED"'
+
+write_app_policy deny false
+if out=$("$PIONC" check --json "$TMP_DIR/app"); then exit 1; fi
+printf '%s\n' "$out" | grep -q '"code":"E_UNSAFE_REQUIRED"'
+
+cat > "$TMP_DIR/app/src/app.pion" <<'PION'
+import "unsafe_lib"
+
+pub fn offset_zero(p : Ptr) -> Ptr {
+  unsafe { unsafe_lib::offset_zero(p) }
+}
+PION
+"$PIONC" check --json "$TMP_DIR/app" | grep -q '"ok":true'
+write_app_policy deny true
+if out=$("$PIONC" check --json "$TMP_DIR/app"); then exit 1; fi
+printf '%s\n' "$out" | grep -q '"code":"E_UNSAFE_FORBIDDEN"'

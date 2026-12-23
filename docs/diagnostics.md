@@ -408,6 +408,22 @@ ext_c = { git = "https://example.com/ext_c.git", rev = "0123456789abcdef01234567
 allow_deps = ["ext_c"]
 ```
 
+### E_UNSAFE_REQUIRED
+
+The operation requires an unsafe context under `[unsafe] check = "deny"`.
+Check its preconditions, then place the operation in an explicit `unsafe { ... }` block.
+The same operation reports `W_UNSAFE_REQUIRED` in warn mode.
+
+### E_UNSAFE_FORBIDDEN
+
+The file prohibits unsafe declarations and operations with `#![forbid_unsafe]` or the package's `[unsafe]` policy.
+Call a safe API that establishes the operation's preconditions.
+
+### E_UNSAFE_FN_VALUE
+
+The function's unsafe call contract cannot be represented by an ordinary function type.
+Call it directly within an unsafe context, or provide a closure that establishes the preconditions and explicitly wraps the call.
+
 ### E_NO_IO_VIOLATION
 
 A `#no_io` / `#render_thread` function or closure inside it accepts `World` or calls a `World`-gated or filesystem IO operation.
@@ -1228,6 +1244,11 @@ pub fn compute(x : Int) -> Int {
   x * 2
 }
 ```
+
+### L_UNUSED_UNSAFE
+
+The block contains no operation that needs its unsafe context.
+The machine edit removes the `unsafe` prefix.
 
 ### L_UNUSED_MUT
 

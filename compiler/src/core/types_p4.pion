@@ -694,6 +694,7 @@ fn check_call_expr(
         return TInt64
       }
       if name == "c_fn_ptr" {
+        tc_require_unsafe(tc, env, sp, "pointer", name)
         if args.length() != 1 {
           tc_err(
             tc,
@@ -771,6 +772,7 @@ fn check_call_expr(
         return TPtr
       }
       if name == "str_data_ptr" {
+        tc_require_unsafe(tc, env, sp, "pointer", name)
         if args.length() != 1 {
           tc_err(
             tc,
@@ -814,6 +816,7 @@ fn check_call_expr(
         return TPtr
       }
       if name == "bytes_data_ptr" {
+        tc_require_unsafe(tc, env, sp, "pointer", name)
         if args.length() != 1 {
           tc_err(
             tc,
@@ -857,6 +860,7 @@ fn check_call_expr(
         return TPtr
       }
       if name == "array_data_ptr" {
+        tc_require_unsafe(tc, env, sp, "pointer", name)
         if args.length() != 1 {
           tc_err(
             tc,
@@ -898,6 +902,7 @@ fn check_call_expr(
         return TPtr
       }
       if name == "fixed_array_data_ptr" {
+        tc_require_unsafe(tc, env, sp, "pointer", name)
         if args.length() != 1 {
           tc_err(
             tc,
@@ -939,6 +944,7 @@ fn check_call_expr(
         return TPtr
       }
       if name == "ptr_read_f64" || name == "ptr_read_f32" || name == "ptr_read_float" {
+        tc_require_unsafe(tc, env, sp, "pointer", name)
         if args.length() != 2 {
           tc_err(
             tc,
@@ -986,6 +992,7 @@ fn check_call_expr(
         return if name == "ptr_read_float" { TFloat } else { TDouble }
       }
       if name == "ptr_write_f64" || name == "ptr_write_f32" || name == "ptr_write_float" {
+        tc_require_unsafe(tc, env, sp, "pointer", name)
         if args.length() != 3 {
           tc_err(
             tc,
@@ -4043,6 +4050,8 @@ fn check_closure_expr(
   let saved_in_bench_top = env.in_bench_top
   let saved_in_bench_loop = env.in_bench_loop
   let saved_in_def_expr = env.in_default_expr
+  let saved_unsafe = env.in_unsafe
+  let saved_unsafe_hit = env.unsafe_block_hit
   env.ret_ty = match ret_opt {
     Some(r) => r
     None => TError
@@ -4056,6 +4065,8 @@ fn check_closure_expr(
   env.in_bench_top = false
   env.in_bench_loop = false
   env.in_default_expr = false
+  env.in_unsafe = false
+  env.unsafe_block_hit = false
   env_push(env)
   let refine_param_idxs : Array[Int] = []
   let refine_param_keys : Array[Int64] = []
@@ -4205,6 +4216,8 @@ fn check_closure_expr(
   env.in_bench_top = saved_in_bench_top
   env.in_bench_loop = saved_in_bench_loop
   env.in_default_expr = saved_in_def_expr
+  env.in_unsafe = saved_unsafe
+  env.unsafe_block_hit = saved_unsafe_hit
   env.ret_ty = saved_ret_ty
   env.inferred_ret = saved_inferred_ret
   let eff_body_ty = match body_ty {
@@ -4617,6 +4630,9 @@ fn check_as_expr(
     TDynTrait(_) => check_expr(tc, env, inner, Some(rty))
     _ => {
       let ity = check_expr(tc, env, inner, if rty is TStrong(_) || rty is TWeak(_) { Some(rty) } else { None })
+      if rty is TPtr && (ity is TInt || ity is TInt64 || ity is TUInt || ity is TUInt64) {
+        tc_require_unsafe(tc, env, sp, "pointer_cast", "integer as Ptr")
+      }
       let rty_err = match rty {
         TError => true
         _ => false
@@ -5548,6 +5564,11 @@ fn check_package_with_imports_mapped_plan_qt(
     (Map([]), true)
   }
   let tc = TypeChecker::{
+    unsafe_sites: [],
+    unsafe_lints: [],
+    unsafe_check: UnsafeAllow,
+    forbid_unsafe: false,
+    unsafe_blocks: Map([]),
     embed_reqs: [],
     embed_let_call: span_new("", 0, 0),
     pkg_name: pkg.name,
@@ -6555,6 +6576,11 @@ fn check_package_with_imports_mapped_plan_qt(
             let mut has_verify_attr = id.is_verify
             let mut vmi = 0
             while vmi < id.methods.length() {
+              if id.methods[vmi].is_unsafe {
+                tc_err(tc, id.methods[vmi].span, "E_TRAIT_METHOD_SIGNATURE",
+                  "built-in `Eq` requires a safe equality method",
+                  "safe equality method", "unsafe equality method", "remove `unsafe` after making equality safe")
+              }
               if id.methods[vmi].is_verify || id.methods[vmi].is_verify_opaque {
                 has_verify_attr = true
               }
@@ -6946,6 +6972,7 @@ fn check_package_with_imports_mapped_plan_qt(
                     let md_for_fi = if id.type_params.length() > 0 {
                       FnDecl::{
                         is_pub: md.is_pub,
+                        is_unsafe: md.is_unsafe,
                         no_io: md.no_io,
                         is_into: md.is_into,
                         is_verify: md.is_verify,
@@ -7273,6 +7300,11 @@ fn check_package_with_imports_mapped_plan_qt(
                           "rename the trait method or the variant",
                         )
                       }
+                    }
+                    if tmi < tinfo.decl.methods.length() && impl_fi.decl.is_unsafe != tinfo.decl.methods[tmi].is_unsafe {
+                      tc_err(tc, impl_fi.decl.span, "E_TRAIT_METHOD_SIGNATURE",
+                        "the unsafe modifier of `" + tm.name + "` must match its trait declaration",
+                        "matching trait method", tm.name, "match the trait method's `unsafe` modifier")
                     }
                     let mut mq = 0
                     while mq < impl_fi.decl.params.length() && mq < tm_decl_params.length() {
@@ -7833,6 +7865,9 @@ fn tc_check_pass3_and_finish(
       continue
     }
     let f = pkg.files[fi]
+    tc.unsafe_check = f.unsafe_check
+    tc.forbid_unsafe = f.forbid_unsafe
+    tc.unsafe_blocks = f.unsafe_blocks
     let mut di = 0
     while di < f.decls.length() {
       match f.decls[di] {
@@ -7842,6 +7877,7 @@ fn tc_check_pass3_and_finish(
         DTest(_) if gen_only => ()
         DImpl(id) if gen_only && !impl_decl_is_generic(id) => ()
         DFn(fd) => {
+          tc_check_unsafe_decl(tc, fd.span, fd.is_unsafe, fd.is_verify)
           if dep_stub_fast &&
             fd.type_params.length() == 0 &&
             !fd.is_verify &&
@@ -7940,6 +7976,7 @@ fn tc_check_pass3_and_finish(
               let body_has_move = f.has_move_or_spawn && (stmts_has_move(fd.body) || params_have_move(fd.params))
               env.track_verify_alias = track_verify_alias && !env.in_verify
               env.track_unique = body_has_move || env.track_verify_alias
+              env.in_unsafe = fd.is_unsafe
               let body_ty = check_stmts(tc, env, fd.body, Some(finfo.ret_ty))
               if f.has_move_or_spawn && (body_has_move || params_has_move(fd.params)) {
                 tc_check_moves_fn_decl(tc, fd.params, fd.body)
@@ -8024,6 +8061,8 @@ fn tc_check_pass3_and_finish(
             None => ()
           }
         }
+        DExternFn(ed) if tc.forbid_unsafe =>
+          tc_unsafe_forbidden(tc, ed.span, "`extern fn`")
         DExternFn(ed) =>
           if ed.has_body &&
             !(dep_stub_fast &&
@@ -8087,6 +8126,7 @@ fn tc_check_pass3_and_finish(
                 let ed_has_move = if f.has_move_or_spawn { stmts_has_move(ed.body) } else { false }
                 env.track_verify_alias = track_verify_alias && !env.in_verify
                 env.track_unique = ed_has_move || env.track_verify_alias
+                env.in_unsafe = ed.is_unsafe
                 let body_ty = check_stmts(tc, env, ed.body, Some(einfo.ret_ty))
                 if f.has_move_or_spawn && (ed_has_move || params_has_move(ed.params)) {
                   tc_check_moves_fn_decl(tc, ed.params, ed.body)
@@ -8122,6 +8162,7 @@ fn tc_check_pass3_and_finish(
                   mi = mi + 1
                   continue
                 }
+                tc_check_unsafe_decl(tc, md.span, md.is_unsafe, md.is_verify)
                 if dep_stub_fast &&
                   id.type_params.length() == 0 &&
                   md.type_params.length() == 0 &&
@@ -8229,6 +8270,7 @@ fn tc_check_pass3_and_finish(
                     let md_has_move = f.has_move_or_spawn && (stmts_has_move(md.body) || params_have_move(md.params))
                     env.track_verify_alias = track_verify_alias && !env.in_verify
                     env.track_unique = md_has_move || env.track_verify_alias
+                    env.in_unsafe = md.is_unsafe
                     let body_ty = check_stmts(tc, env, md.body, Some(finfo.ret_ty))
                     if f.has_move_or_spawn && (md_has_move || params_has_move(md.params)) {
                       tc_check_moves_fn_decl(tc, md.params, md.body)
@@ -8364,13 +8406,21 @@ fn tc_check_pass3_and_finish(
           tc_end_decl_mg(tc, fi, di, 0)
           env_release(tc, env)
         }
-        DTrait(td) => tc_check_trait_defaults(tc, td)
+        DTrait(td) => {
+          for m in td.methods {
+            tc_check_unsafe_decl(tc, m.span, m.is_unsafe, false)
+          }
+          tc_check_trait_defaults(tc, td)
+        }
         _ => ()
       }
       di = di + 1
     }
     fi = fi + 1
   }
+  tc.unsafe_check = UnsafeAllow
+  tc.forbid_unsafe = false
+  tc.unsafe_blocks = Map([])
 
   if !defer_post_p3 && !skip_const_plan && check_file.length() == 0 {
     let plan = if const_spans.length() == 0 { tc_empty_const_plan() } else { compute_const_init_plan_from_pkg_tc(pkg, tc) }
@@ -9136,7 +9186,15 @@ fn check_trait_call_args(
   known~ : Option[FnInfo] = None,
   recv_pre~ : Bool = false,
   tparam_bound~ : Bool = false,
+  is_unsafe~ : Bool = false,
 ) -> Unit {
+  if is_unsafe || (match known { Some(fi) => fi.decl.is_unsafe; None => false }) {
+    tc_require_unsafe(tc, env, sp, "unsafe_call", name)
+    // A resolved impl is checked by tc_check_verify_callee at the call site.
+    if env.in_verify && known is None {
+      tc_verify_unsafe_call(tc, sp, name)
+    }
+  }
   let n = if params.length() > offset { params.length() - offset } else { 0 }
   let mut order : Array[Int] = []
   let mut resolved = args
@@ -9369,7 +9427,7 @@ fn check_tparam_static_call(
     ptys.push(subst_ty(tm.param_tys[pi], self_subst))
     pi = pi + 1
   }
-  check_trait_call_args(tc, env, tinfo.decl.methods[mi].params, ptys, 0, args, bound + "::" + mem, sp, tparam_bound=true)
+  check_trait_call_args(tc, env, tinfo.decl.methods[mi].params, ptys, 0, args, bound + "::" + mem, sp, tparam_bound=true, is_unsafe=tinfo.decl.methods[mi].is_unsafe)
   let c_trait = canon_trait_name(tc, bound)
   let target = bound + "::" + tp_name + "::" + mem
   tc.tparam_trait_calls.set(span_idx_intern_base(tc.span_idx, sp), tp_name + "|" + c_trait + "::" + mem)

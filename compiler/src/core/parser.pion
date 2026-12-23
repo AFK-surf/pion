@@ -18,6 +18,9 @@ pub struct Parser {
   mut jsx_next_id : Int
   mut or_group_next_id : Int
   mut in_match_guard : Bool
+  mut unsafe_head_depth : Int
+  mut unsafe_head_stack : Int
+  unsafe_blocks : Map[Int64, Bool]
   mut pending_gt : Bool
   mut pending_gt_span : Span
   bin_is_paren : Array[Bool]
@@ -79,6 +82,9 @@ fn parser_new(
     jsx_next_id: 0,
     or_group_next_id: 0,
     in_match_guard: false,
+    unsafe_head_depth: -1,
+    unsafe_head_stack: 0,
+    unsafe_blocks: Map([]),
     pending_gt: false,
     pending_gt_span: span_empty(),
     bin_is_paren: [],
@@ -2436,11 +2442,26 @@ fn p_parse_fn_type_params(p : Parser) -> ParsedTypeParams {
 }
 
 ///|
+fn p_parse_unsafe_modifier(p : Parser, allow_extern : Bool) -> Bool {
+  if !(p_peek_kind(p) is TIdent) || p_peek_val(p) != "unsafe" || p_peek_nl_at(p, 1) {
+    return false
+  }
+  let next = p_peek_kind_at(p, 1)
+  if next is TKwFn || allow_extern && next is TKwExtern {
+    p_skip(p)
+    true
+  } else {
+    false
+  }
+}
+
+///|
 fn p_parse_fn_decl(
   p : Parser,
   is_pub : Bool,
   attrs : DeclAttrs,
   start_span : Span,
+  is_unsafe : Bool,
 ) -> Decl {
   p_skip(p) // consume 'fn'
   let mut tp = p_parse_fn_type_params(p)
@@ -2463,6 +2484,7 @@ fn p_parse_fn_decl(
   }
   let body = p_parse_block_stmts(p)
   DFn(FnDecl::{
+    is_unsafe: is_unsafe,
     is_pub: is_pub,
     no_io: attrs.no_io,
     is_into: attrs.into_attr,
@@ -2602,7 +2624,7 @@ fn p_parse_extern_params(p : Parser) -> ParsedExternParams {
 }
 
 ///|
-fn p_parse_extern_fn_decl(p : Parser, is_pub : Bool, attrs : DeclAttrs, start_span : Span) -> Decl {
+fn p_parse_extern_fn_decl(p : Parser, is_pub : Bool, attrs : DeclAttrs, start_span : Span, is_unsafe : Bool) -> Decl {
   p_skip(p) // consume 'extern'
   let abi = match p_peek_kind(p) {
     TStringLit => {
@@ -2753,6 +2775,7 @@ fn p_parse_extern_fn_decl(p : Parser, is_pub : Bool, attrs : DeclAttrs, start_sp
     )
   }
   DExternFn(ExternFnDecl::{
+    is_unsafe: is_unsafe,
     is_pub: is_pub,
     abi: abi,
     name: name,
@@ -2789,6 +2812,7 @@ fn p_parse_trait_decl(p : Parser, is_pub : Bool, start_span : Span) -> Decl {
       }
       _ => {
         let mspan = p_peek_span(p)
+        let is_unsafe = p_parse_unsafe_modifier(p, false)
         match p_peek_kind(p) {
           TKwFn => {
             p_skip(p)
@@ -2803,6 +2827,7 @@ fn p_parse_trait_decl(p : Parser, is_pub : Bool, start_span : Span) -> Decl {
           TyMissing(p_peek_span(p))
         }
         methods.push(TraitMethodDecl::{
+          is_unsafe: is_unsafe,
           name: mname,
           params: mparams,
           ret_ty: mret,
@@ -2910,7 +2935,7 @@ fn p_parse_impl_decl(
             "remove `#json(...)`",
           )
         }
-        if m_attrs.file_no_io || m_attrs.file_verify {
+        if m_attrs.file_no_io || m_attrs.file_verify || m_attrs.forbid_unsafe || !(m_attrs.unsafe_check is UnsafeAllow) {
           p_err(
             p,
             m_attrs.file_attr_span,
@@ -2947,6 +2972,7 @@ fn p_parse_impl_decl(
           }
           _ => ()
         }
+        let is_unsafe = p_parse_unsafe_modifier(p, false)
         match p_peek_kind(p) {
           TKwFn => {
             p_skip(p)
@@ -2974,6 +3000,7 @@ fn p_parse_impl_decl(
         }
         let mbody = p_parse_block_stmts(p)
         methods.push(FnDecl::{
+          is_unsafe: is_unsafe,
           is_pub: true,
           no_io: m_attrs.no_io,
           is_into: m_attrs.into_attr,
@@ -3210,13 +3237,13 @@ fn p_parse_stmt(p : Parser) -> Stmt {
         p_skip(p) // consume ','
         let var_name = p_expect_ident_at(p, "loop variable", BindLoop)
         p_skip(p) // consume 'in'
-        let iter_expr = p_parse_expr(p)
+        let iter_expr = p_parse_brace_head(p)
         let body = p_parse_block_stmts(p)
         SForIn(idx_name, var_name, iter_expr, body, tok_span)
       } else if is_for_in {
         let var_name = p_expect_ident_at(p, "loop variable", BindLoop)
         p_skip(p) // consume 'in'
-        let first_expr = p_parse_expr(p)
+        let first_expr = p_parse_brace_head(p)
         let range_mode = match p_peek_kind(p) {
           TDotDot | TDotDotLt => 1
           TDotDotEq => 2
@@ -3224,7 +3251,7 @@ fn p_parse_stmt(p : Parser) -> Stmt {
         }
         if range_mode > 0 {
           p_skip(p) // consume '..', '..<', or '..='
-          let end_expr = p_parse_expr(p)
+          let end_expr = p_parse_brace_head(p)
           let body = p_parse_block_stmts(p)
           SForRange(var_name, first_expr, end_expr, range_mode == 2, body, tok_span)
         } else {
@@ -3276,7 +3303,7 @@ fn p_parse_stmt(p : Parser) -> Stmt {
             p_skip(p)
             skip_n = skip_n - 1
           }
-          let first_expr = p_parse_expr(p)
+          let first_expr = p_parse_brace_head(p)
           let range_mode = match p_peek_kind(p) {
             TDotDot | TDotDotLt => 1
             TDotDotEq => 2
@@ -3284,7 +3311,7 @@ fn p_parse_stmt(p : Parser) -> Stmt {
           }
           if range_mode > 0 {
             p_skip(p) // consume '..', '..<', or '..='
-            let end_expr = p_parse_expr(p)
+            let end_expr = p_parse_brace_head(p)
             let body = p_parse_block_stmts(p)
             SForRange("_", first_expr, end_expr, range_mode == 2, body, tok_span)
           } else {
@@ -3296,7 +3323,7 @@ fn p_parse_stmt(p : Parser) -> Stmt {
           p_skip_semis(p)
           let cond = p_parse_expr(p)
           p_skip_semis(p)
-          let step_stmt = p_parse_for_clause_stmt(p)
+          let step_stmt = p_parse_for_clause_stmt(p, brace_head=true)
           let body = p_parse_block_stmts(p)
           SFor(init_stmt, cond, step_stmt, body, tok_span)
         }
@@ -3518,19 +3545,19 @@ fn p_parse_for_init_stmt(p : Parser) -> Stmt {
 }
 
 ///|
-fn p_parse_for_clause_stmt(p : Parser) -> Stmt {
+fn p_parse_for_clause_stmt(p : Parser, brace_head~ : Bool = false) -> Stmt {
   let tok_span = p_peek_span(p)
   match p_peek_kind(p) {
     TKwLet => p_parse_stmt(p)
     _ => {
-      let lhs = p_parse_expr(p)
+      let lhs = if brace_head { p_parse_brace_head(p) } else { p_parse_expr(p) }
       if p_match_kind_eq(p) {
-        let rhs = p_parse_expr(p)
+        let rhs = if brace_head { p_parse_brace_head(p) } else { p_parse_expr(p) }
         SAssign(lhs, rhs, tok_span)
       } else {
         let cop = p_match_compound_assign_op(p)
         if cop != "" {
-          let rhs = p_parse_expr(p)
+          let rhs = if brace_head { p_parse_brace_head(p) } else { p_parse_expr(p) }
           SCompoundAssign(cop, lhs, rhs, tok_span)
         } else {
           SExpr(lhs, tok_span)
@@ -3830,7 +3857,12 @@ fn p_parse_unary_operand(p : Parser) -> Expr {
   if !p_nest_enter(p) {
     return EUnit(p_peek_span(p))
   }
+  let saved_depth = p.unsafe_head_depth
+  if saved_depth == p.nest_depth - 1 {
+    p.unsafe_head_depth = p.nest_depth
+  }
   let e = p_parse_unary_expr(p)
+  p.unsafe_head_depth = saved_depth
   p_nest_leave(p)
   e
 }
@@ -4056,9 +4088,31 @@ fn p_looks_like_struct_lit(p : Parser) -> Bool {
 
 ///|
 ///|
+fn p_parse_brace_head(p : Parser) -> Expr {
+  p_parse_brace_head_with_let(p, false)
+}
+
+///|
 fn p_parse_cond_expr(p : Parser) -> Expr {
+  p_parse_brace_head_with_let(p, true)
+}
+
+///|
+fn p_parse_brace_head_with_let(p : Parser, allow_let : Bool) -> Expr {
+  let saved_depth = p.unsafe_head_depth
+  let saved_stack = p.unsafe_head_stack
+  p.unsafe_head_depth = p.nest_depth + 1
+  p.unsafe_head_stack = p.bin_is_paren.length()
+  let expr = p_parse_brace_head_inner(p, allow_let)
+  p.unsafe_head_depth = saved_depth
+  p.unsafe_head_stack = saved_stack
+  expr
+}
+
+///|
+fn p_parse_brace_head_inner(p : Parser, allow_let : Bool) -> Expr {
   match p_peek_kind(p) {
-    TKwLet => {
+    TKwLet if allow_let => {
       let let_span = p_advance_span(p)
       let pat = p_parse_pattern(p)
       if !p_match_kind_eq(p) {
@@ -4353,7 +4407,7 @@ fn p_parse_pattern_args(p : Parser) -> Array[Pattern] {
 ///|
 fn p_parse_match_expr(p : Parser) -> Expr {
   let tok_span = p_advance_span(p) // consume 'match'
-  let scrut = p_parse_expr(p)
+  let scrut = p_parse_brace_head(p)
   p_expect_lbrace(p)
   let arms : Array[MatchArm] = []
   while true {
@@ -4929,6 +4983,21 @@ fn p_looks_like_js_fn_expr(p : Parser) -> Bool {
 }
 
 ///|
+fn p_allows_unsafe_block(p : Parser) -> Bool {
+  if p.unsafe_head_depth != p.nest_depth {
+    return true
+  }
+  let mut i = p.unsafe_head_stack
+  while i < p.bin_is_paren.length() {
+    if p.bin_is_paren[i] {
+      return true
+    }
+    i = i + 1
+  }
+  false
+}
+
+///|
 fn p_parse_primary_expr(p : Parser) -> Expr {
   match p_peek_kind(p) {
     TIntLit => {
@@ -5230,6 +5299,12 @@ fn p_parse_primary_expr(p : Parser) -> Expr {
     TIdent => {
       let name = p_peek_val(p)
       let sp = p_peek_span(p)
+      if name == "unsafe" && p_peek_kind_at(p, 1) is TLBrace &&
+        !p_peek_nl_at(p, 1) && p_allows_unsafe_block(p) {
+        p_skip(p)
+        p.unsafe_blocks.set(stub_loc_key(sp.line, sp.col), true)
+        return EBlock(p_parse_block_stmts(p), sp)
+      }
       if name == "function" && p_looks_like_js_fn_expr(p) {
         p_skip(p)
         p_err_code(
@@ -5596,6 +5671,8 @@ pub struct DeclAttrs {
   file_verify : Bool
   /// File-level inner attribute `#![no_io]` / `#![render_thread]`.
   file_no_io : Bool
+  forbid_unsafe : Bool
+  unsafe_check : UnsafeCheck
   /// Span of the last file-level inner attribute (`#![verify]` / `#![no_io]`).
   file_attr_span : Span
   /// Index of the last token of the last inner attribute `#![...]` before
@@ -5636,6 +5713,8 @@ fn p_parse_decl_attrs(p : Parser) -> DeclAttrs {
   let mut verify_opaque = false
   let mut file_verify = false
   let mut file_no_io = false
+  let mut forbid_unsafe = false
+  let mut unsafe_check = UnsafeAllow
   let mut file_attr_span = EMPTY_SPAN
   let mut inner_attr_end_tok = -1
   let mut seen_outer = false
@@ -5676,7 +5755,10 @@ fn p_parse_decl_attrs(p : Parser) -> DeclAttrs {
           attr_name == "verify" ||
           attr_name == "verify_opaque" ||
           attr_name == "wasm_import" ||
-          attr_name == "thread_local"
+          attr_name == "thread_local" ||
+          attr_name == "forbid_unsafe" ||
+          attr_name == "warn_unsafe" ||
+          attr_name == "deny_unsafe"
         // Fail closed: an attribute that is not applied must never be ignored
         // silently (a misspelt `#thread_locl` would otherwise compile as if absent).
         // Rust-style `#[...]` / `#![...]` with an unknown name keep their
@@ -5725,6 +5807,39 @@ fn p_parse_decl_attrs(p : Parser) -> DeclAttrs {
             "`#!" + attr_name + "`",
             "replace `#!" + attr_name + "` with `#" + attr_name + "` directly above the declaration it applies to",
           )
+        }
+        if attr_name == "forbid" && has_bracket &&
+          p_peek_kind(p) is TLParen && p_peek_kind_at(p, 1) is TIdent &&
+          (p_peek_val_at(p, 1) == "unsafe" || p_peek_val_at(p, 1) == "unsafe_code") &&
+          p_peek_kind_at(p, 2) is TRParen && p_peek_kind_at(p, 3) is TRBracket {
+          let close = p_peek_at(p, 3).span
+          p_err_code(p, hash_sp, "E_HABIT_RUST_ATTR",
+            "Pion forbids unsafe code with `#![forbid_unsafe]`",
+            "`#![forbid_unsafe]`", "`forbid(...)`", "replace the attribute with `#![forbid_unsafe]`")
+          p_add_edit(p, text_edit_replace(hash_sp.file, hash_sp.line, hash_sp.col,
+            close.line, close.col + 1, "#![forbid_unsafe]", "machine"))
+          p_skip(p)
+          p_skip(p)
+          p_skip(p)
+          p_skip(p)
+          p_skip_semis(p)
+          continue
+        }
+        if attr_name == "forbid_unsafe" || attr_name == "warn_unsafe" || attr_name == "deny_unsafe" {
+          if !(is_inner && has_bracket && p_peek_kind(p) is TRBracket) {
+            p_err(p, hash_sp, "unsafe policy must be a file attribute",
+              "`#![" + attr_name + "]`", attr_name, "write `#![" + attr_name + "]`")
+            attr_bad = true
+          } else {
+            if attr_name == "forbid_unsafe" {
+              forbid_unsafe = true
+            } else if attr_name == "deny_unsafe" {
+              unsafe_check = UnsafeDeny
+            } else if !(unsafe_check is UnsafeDeny) {
+              unsafe_check = UnsafeWarn
+            }
+            file_attr_span = hash_sp
+          }
         }
         if attr_name == "wasm_import" {
           if is_inner {
@@ -6070,6 +6185,8 @@ fn p_parse_decl_attrs(p : Parser) -> DeclAttrs {
     verify_opaque: verify_opaque,
     file_verify: file_verify,
     file_no_io: file_no_io,
+    forbid_unsafe: forbid_unsafe,
+    unsafe_check: unsafe_check,
     file_attr_span: file_attr_span,
     inner_attr_end_tok: inner_attr_end_tok,
     has_wasm_import: has_wasm_import,
@@ -6394,6 +6511,8 @@ fn parse_source_nest_limit(path : String, source : String, nest_limit : Int) -> 
   let decls : Array[Decl] = []
   let mut file_verify = false
   let mut file_no_io = false
+  let mut forbid_unsafe = false
+  let mut unsafe_check = UnsafeAllow
   // The token a new `import` line goes after (`p_import_line`): the last one
   // of the file's last `import`, else of the file-level attributes before the
   // first declaration, else a line-1 shebang (§3.1).
@@ -6446,6 +6565,10 @@ fn parse_source_nest_limit(path : String, source : String, nest_limit : Int) -> 
     }
     if attrs.file_no_io {
       file_no_io = true
+    }
+    forbid_unsafe = forbid_unsafe || attrs.forbid_unsafe
+    if attrs.unsafe_check is UnsafeDeny || unsafe_check is UnsafeAllow {
+      unsafe_check = attrs.unsafe_check
     }
     if p_is_eof(p) {
       if attrs.has_wasm_import {
@@ -6554,6 +6677,7 @@ fn parse_source_nest_limit(path : String, source : String, nest_limit : Int) -> 
       }
       continue
     }
+    let is_unsafe = p_parse_unsafe_modifier(p, true)
     let mut is_val = false
     match p_peek_kind(p) {
       TKwVal => {
@@ -6652,8 +6776,8 @@ fn parse_source_nest_limit(path : String, source : String, nest_limit : Int) -> 
         }
         decls.push(p_parse_enum_decl(p, is_pub, derive_eq, attrs, start_span))
       }
-      TKwFn => decls.push(p_parse_fn_decl(p, is_pub, attrs, start_span))
-      TKwExtern => decls.push(p_parse_extern_fn_decl(p, is_pub, attrs, start_span))
+      TKwFn => decls.push(p_parse_fn_decl(p, is_pub, attrs, start_span, is_unsafe))
+      TKwExtern => decls.push(p_parse_extern_fn_decl(p, is_pub, attrs, start_span, is_unsafe))
       TKwTrait => decls.push(p_parse_trait_decl(p, is_pub, start_span))
       TKwImpl => decls.push(p_parse_impl_decl(p, is_pub, attrs.verify, start_span))
       TKwLet => decls.push(p_parse_const_decl(p, is_pub, attrs.thread_local, start_span))
@@ -6717,7 +6841,7 @@ fn parse_source_nest_limit(path : String, source : String, nest_limit : Int) -> 
               "machine",
             ),
           )
-          decls.push(p_parse_fn_decl(p, is_pub, attrs, start_span))
+          decls.push(p_parse_fn_decl(p, is_pub, attrs, start_span, false))
         } else {
           let tok = p_peek(p)
           p_err(
@@ -6784,6 +6908,9 @@ fn parse_source_nest_limit(path : String, source : String, nest_limit : Int) -> 
       uses: uses,
       decls: decls,
       stub_locs: lex_res.stub_locs,
+      unsafe_blocks: p.unsafe_blocks,
+      forbid_unsafe: forbid_unsafe,
+      unsafe_check: unsafe_check,
       src_decls: [],
       handle_mask: p.handle_mask | handle_mark_at(source, 0),
       stub_feff_lines: feff_marks_at(path, source),
