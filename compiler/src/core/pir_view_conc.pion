@@ -41,7 +41,7 @@ fn lb_pir_view_conc_bname(rt : Ty, m : String, nargs : Int) -> String {
     TChannel(_) =>
       if (nargs == 0 && (m == "recv" || m == "try_recv" || m == "close")) || (nargs == 1 && (m == "send" || m == "try_send" || m == "recv_timeout")) || (nargs == 2 && m == "try_drain") { "Pion.Channel." + m } else { "" }
     TMutex(_) =>
-      if (nargs == 0 && (m == "lock" || m == "unlock")) || (nargs == 1 && (m == "set" || m == "with_lock" || m == "unlock" || m == "update")) { "Pion.Mutex." + m } else { "" }
+      if (nargs == 0 && (m == "lock" || m == "unlock")) || (nargs == 1 && (m == "set" || m == "with_lock" || m == "unlock" || m == "update" || m == "replace_with")) { "Pion.Mutex." + m } else { "" }
     TStrong(_) | TWeak(_) => lb_weak_method_bname(rt, m, nargs)
     TAtomicInt =>
       if (nargs == 0 && m == "load") || (nargs == 1 && (m == "store" || m == "fetch_add")) { "Pion.AtomicInt." + m } else { "" }
@@ -129,7 +129,7 @@ fn pir_is_view_conc_builtin(name : String, nargs : Int) -> Bool {
   if starts_with_str(name, "Pion.Mutex.") {
     let m = slice_str(name, 11, name.length())
     return (nargs == 1 && (m == "new" || m == "lock" || m == "unlock")) ||
-      (nargs == 2 && (m == "set" || m == "with_lock" || m == "unlock" || m == "update"))
+      (nargs == 2 && (m == "set" || m == "with_lock" || m == "unlock" || m == "update" || m == "replace_with"))
   }
   if starts_with_str(name, "Pion.AtomicInt.") {
     let m = slice_str(name, 15, name.length())
@@ -146,6 +146,15 @@ fn pir_is_view_conc_builtin(name : String, nargs : Int) -> Bool {
 }
 
 ///|
+/// `Mutex` builtins that run a callback on the guarded value under the lock.
+fn pir_is_mutex_scoped(bname : String) -> Bool {
+  bname == "Pion.Mutex.with_lock" || bname == "Pion.Mutex.update" || bname == "Pion.Mutex.replace_with"
+}
+
+///|
+/// Emits a literal callback in place and returns the slot of its result (`""` for none).
+/// With `pair_slots`, `res_ty` is a pair whose items go to those slots instead: no tuple
+/// is built.
 fn pir_emit_inline_clo_body(
   pe : PirEmit,
   p0_name : String,
@@ -155,15 +164,17 @@ fn pir_emit_inline_clo_body(
   cbody : LBlock,
   res_ty : Ty,
   lbl_pfx : String,
+  pair_slots~ : Array[String] = [],
 ) -> String {
   let g = pe.g
-  let want_res = !(res_ty is TUnit) && !(res_ty is TNever) && !(res_ty is TError)
+  let want_res = pair_slots.length() == 0 && !(res_ty is TUnit) && !(res_ty is TNever) && !(res_ty is TError)
   let res_slot = if want_res { qbe_alloc_slot(g) } else { "" }
   let l_end = qbe_lbl(g, lbl_pfx)
   let saved_rlbl = g.inline_ret_lbl
   let saved_rdep = g.inline_ret_scope_depth
   let saved_rslot = g.inline_ret_slot
   let saved_rty = g.inline_ret_ty
+  let saved_rpair = g.inline_ret_pair
   let saved_in_bce = pe.bce_iv
   pir_push_rc_scope(pe)
   let body_depth = pe.rc_scopes.length() - 1
@@ -171,6 +182,7 @@ fn pir_emit_inline_clo_body(
   g.inline_ret_scope_depth = body_depth
   g.inline_ret_slot = res_slot
   g.inline_ret_ty = res_ty
+  g.inline_ret_pair = pair_slots
   pe.bce_iv = ""
   pe.bce_lin_env = Map([])
   let bound_p0 = p0_name.length() > 0 && p0_name != "_"
@@ -183,8 +195,21 @@ fn pir_emit_inline_clo_body(
   let sc_flat : Array[String] = []
   let sc_eph : Array[String] = []
   let tl_mark = g.tl_regs.length() // an early `return` jumps to `l_end` past the tail's reads
-  let tail_flat = pir_emit_stmts_seq(pe, cbody.stmts, cbody.tail, sc_flat, sc_eph)
-  if !g.block_term {
+  let pair_tys = match res_ty {
+    TTuple(etys) if pair_slots.length() > 0 => etys
+    _ => []
+  }
+  let tail_flat = if pair_tys.length() > 0 {
+    pir_emit_block_into_tuple_slots(pe, cbody, pair_tys, pair_slots)
+    None
+  } else {
+    pir_emit_stmts_seq(pe, cbody.stmts, cbody.tail, sc_flat, sc_eph)
+  }
+  if pair_tys.length() > 0 {
+    let fell = !g.block_term
+    pir_pop_rc_scope_skip(pe, [])
+    if fell { qbe_emit_term2(g, "jmp ", l_end) }
+  } else if !g.block_term {
     let moved : Array[(Int, Int)] = []
     match cbody.tail {
       Some(te) =>
@@ -216,6 +241,7 @@ fn pir_emit_inline_clo_body(
   g.inline_ret_scope_depth = saved_rdep
   g.inline_ret_slot = saved_rslot
   g.inline_ret_ty = saved_rty
+  g.inline_ret_pair = saved_rpair
   pe.bce_iv = saved_in_bce
   qbe_emit_lbl(g, l_end)
   pir_clear_oob_cache(pe)

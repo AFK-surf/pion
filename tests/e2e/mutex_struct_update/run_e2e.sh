@@ -1,5 +1,5 @@
 #!/bin/sh
-# `Mutex[MutableStruct]`, `m.unlock(v)` and `m.update(f)` under real OS threads
+# `Mutex[MutableStruct]`, `m.unlock(v)`, `m.update(f)` and `m.replace_with(f)` under real OS threads
 # (dev, --release, ASan, TSan) and on Wasm32, plus `pionc lint`'s
 # `L_MUTEX_LOCK_UNBALANCED`.
 set -eu
@@ -230,14 +230,103 @@ if command -v node >/dev/null 2>&1; then
   inset_check wasm32 "$(PION_CACHE_DIR="$CAS_DIR/inset_w" "$PIONC" run --target wasm32 "$TMP_DIR/inset.pion")"
 fi
 
+# `m.replace_with(f)`: each call hands out exactly the value it replaced, under
+# contention and on every return path, and a `set` in the callback keeps it alive.
+cat > "$TMP_DIR/replace.pion" <<'EOF'
+struct Job {
+  mut ids : Array[Int]
+  name : String
+}
+
+fn poke(m : Mutex[Job]) -> Unit { m.set(Job::{ ids: [], name: "poked" }) }
+
+fn fresh() -> Mutex[Array[String]] { let m = Mutex::new([]); return m }
+
+fn via(m : Mutex[String], f : (String) -> (String, String)) -> String { m.replace_with(f) }
+
+pub fn main(world : World) -> Int {
+  let queue = fresh()
+  let ticket : Mutex[String] = Mutex::new("t0")
+  let job : Mutex[Job] = Mutex::new(Job::{ ids: [], name: "j" })
+  let drained = AtomicInt::new(0)
+  let links = AtomicInt::new(0)
+  let jobs = AtomicInt::new(0)
+  scope(world, fn(s : Scope) -> Unit {
+    for n = 0; n < 4; n = n + 1 {
+      let id = n
+      spawn(s, fn() -> Unit {
+        for i = 0; i < 1000; i = i + 1 {
+          queue.with_lock(fn(q) { q.push(id.to_string() + ":" + i.to_string()) })
+          if i % 3 == 0 {
+            let got = queue.replace_with(fn(q) {
+              if q.is_empty() { return (q, 0) }
+              ([], q.length())
+            })
+            ignore(drained.fetch_add(got))
+          }
+          let old = ticket.replace_with(fn(t) { ("t" + (t.length() % 9).to_string() + t.slice(0, 1), t) })
+          if old.starts_with("t") { ignore(links.fetch_add(1)) }
+          let done = job.replace_with(fn(j) {
+            match j.ids.length() {
+              0 => (Job::{ ids: [id], name: j.name + "" }, 0)
+              8 => (Job::{ ids: [], name: "j" }, 8)
+              k => { j.ids.push(k); (j, 0) }
+            }
+          })
+          ignore(jobs.fetch_add(done))
+        }
+      })
+    }
+  })
+  let left = queue.replace_with(fn(q) { ([], q.length()) })
+  let jobs_left = job.with_lock(fn(j) { j.ids.length() })
+  let kept = job.replace_with(fn(j) {
+    poke(job)
+    j.ids.push(1)
+    (j, j.name + j.ids.length().to_string())
+  })
+  let gone = job.replace_with(fn(j) { job.set(Job::{ ids: [9], name: "x" }); (Job::{ ids: [1, 2], name: j.name + "!" }, j.name) })
+  let last = job.with_lock(fn(j) { j.name + j.ids.length().to_string() })
+  let f = fn(t : String) -> (String, String) { ("[" + t.length().to_string() + "]", "f" + t.length().to_string()) }
+  let g = via(ticket, f) + ticket.with_lock(fn(t) { t })
+  let step : Mutex[Int] = Mutex::new(7)
+  let p = step.replace_with(fn(x) { if x == 7 { return (x + 1, x * 2) }; (0, 0) }) * 100 + step.replace_with(fn(x) { (x + 1, x) })
+  io_println(
+    world,
+    "RW drained=" + (drained.load() + left).to_string() + " links=" + links.load().to_string() + " jobs=" +
+    ((jobs.load() / 8 * 9) + jobs_left).to_string() + " " + (kept.length() - jobs_left.to_string().length()).to_string() + " " + gone + " " + last + " " + g + " " + p.to_string(),
+  )
+  0
+}
+EOF
+RW_EXPECT="RW drained=4000 links=4000 jobs=4000 1 j j!2 f3[3] 1408"
+rw_check() {
+  [ "$2" = "$RW_EXPECT" ] || { echo "FAIL: replace_with $1: $2 (want $RW_EXPECT)" >&2; exit 1; }
+  echo "replace_with $1 -> $2"
+}
+rw_check dev "$(PION_CACHE_DIR="$CAS_DIR/rw" "$PIONC" run "$TMP_DIR/replace.pion")"
+PION_CACHE_DIR="$CAS_DIR/rw" "$PIONC" build --release -o "$TMP_DIR/replace_rel" "$TMP_DIR/replace.pion"
+rw_check release "$("$TMP_DIR/replace_rel")"
+for KIND in address thread; do
+  if [ -x "$TMP_DIR/cc_$KIND.sh" ]; then
+    CC="$TMP_DIR/cc_$KIND.sh" PION_RT_LIB="$TMP_DIR/libpionrt_$KIND.a" PION_CACHE_DIR="$CAS_DIR/$KIND" \
+      "$PIONC" build --release -o "$TMP_DIR/replace_$KIND" "$TMP_DIR/replace.pion"
+    rw_check "$KIND" "$("$TMP_DIR/replace_$KIND")"
+  fi
+done
+if command -v node >/dev/null 2>&1; then
+  rw_check wasm32 "$(PION_CACHE_DIR="$CAS_DIR/rw_w" "$PIONC" run --target wasm32 "$TMP_DIR/replace.pion")"
+fi
+
 # Unowned `m.unlock()` and `m.unlock(v)`, and locking a mutex this thread already
 # holds, must trap fail-closed on native and Wasm32.
-for CASE in unlock_bare unlock_val relock relock_bare relock_inner; do
+for CASE in unlock_bare unlock_val relock relock_bare relock_inner relock_replace; do
   case "$CASE" in
     unlock_bare) CALL="m.unlock()" ;;
     unlock_val) CALL="m.unlock(99)" ;;
     relock) CALL="let _ = m.with_lock(fn(a : Int) -> Int { m.with_lock(fn(b : Int) -> Int { a + b }) })" ;;
     relock_bare) CALL="let _ = m.lock(); let _ = m.lock()" ;;
+    relock_replace) CALL="let _ = m.replace_with(fn(a : Int) -> (Int, Int) { (a, m.replace_with(fn(b : Int) -> (Int, Int) { (b, a) })) })" ;;
     relock_inner) CALL="let _ = m.with_lock(fn(_a : Int) -> Int { let _ = m.lock(); 0 })" ;;
   esac
   cat > "$TMP_DIR/$CASE.pion" <<EOF
@@ -476,4 +565,4 @@ if command -v node >/dev/null 2>&1; then
   cb_check wasm32 "$(PION_CACHE_DIR="$CAS_DIR/cb_w" "$PIONC" run --target wasm32 "$TMP_DIR/cbnone.pion")"
 fi
 
-echo "[PASS] mutex_struct_update (set in with_lock + traps + dev + release + wasm32 + ASan + TSan + lint + xpkg-lock + callback untyped None)"
+echo "[PASS] mutex_struct_update (set in with_lock + replace_with + traps + dev + release + wasm32 + ASan + TSan + lint + xpkg-lock + callback untyped None)"

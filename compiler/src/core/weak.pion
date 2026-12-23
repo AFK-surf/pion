@@ -472,7 +472,7 @@ fn check_mutex_access(tc : TypeChecker, elem : Ty, sp : Span) -> Bool {
 
 ///|
 /// Reports a `Mutex` method called with the wrong number of arguments (`lock()`,
-/// `unlock()` / `unlock(v)`, `set(v)`, `update(f)`, `with_lock(f)`).
+/// `unlock()` / `unlock(v)`, `set(v)`, `update(f)`, `replace_with(f)`, `with_lock(f)`).
 fn check_mutex_arity(tc : TypeChecker, env : Env, m : String, args : Array[Expr], sp : Span) -> Unit {
   tc_check_arg_values(tc, env, args, 0)
   let want = if m == "lock" { "0" } else if m == "unlock" { "0 or 1" } else { "1" }
@@ -483,7 +483,7 @@ fn check_mutex_arity(tc : TypeChecker, env : Env, m : String, args : Array[Expr]
     "`Mutex::" + m + "` expects " + want + " argument(s), found " + args.length().to_string(),
     want + " args",
     args.length().to_string() + " args",
-    "call `m.lock()`, `m.unlock()` / `m.unlock(v)`, `m.set(v)`, `m.update(f)` or `m.with_lock(f)`",
+    "call `m.lock()`, `m.unlock()` / `m.unlock(v)`, `m.set(v)`, `m.update(f)`, `m.replace_with(f)` or `m.with_lock(f)`",
   )
 }
 
@@ -1006,25 +1006,72 @@ fn ty_nonsend_parts_id(
 }
 
 ///|
+/// Which lock callback stores what it returns: none (`with_lock`), its whole result
+/// (`update`), or the first item of the pair it returns (`replace_with`).
+enum MutexStore {
+  MsNone
+  MsUpdate
+  MsReplace
+}
+
+///|
+fn mutex_store_name(store : MutexStore) -> String {
+  match store {
+    MsNone => "with_lock"
+    MsUpdate => "update"
+    MsReplace => "replace_with"
+  }
+}
+
+///|
+/// What a return leaf of an `update` / `replace_with` callback is.
+enum MutexLeaf {
+  /// The value stored in the mutex.
+  MlValue
+  /// Such a value that is the guarded parameter itself.
+  MlParam
+  /// The pair literal of `replace_with`.
+  MlPair
+  /// A `replace_with` result that is not a pair literal.
+  MlOpaque
+}
+
+///|
+/// Return leaves (by span key) of the storing callback being checked, whose guarded
+/// parameter is `param` in scope `depth`.
+struct MutexReturns {
+  param : String
+  depth : Int
+  store : MutexStore
+  leaves : Map[String, MutexLeaf]
+}
+
+///|
 fn check_mutex_callback(
-  tc : TypeChecker, env : Env, e : Expr, elem : Ty, want : Ty, update~ : Bool = false,
+  tc : TypeChecker, env : Env, e : Expr, elem : Ty, want : Ty, store~ : MutexStore = MsNone,
 ) -> Ty {
   let needs_check = !is_send_ty(tc, elem, [])
-  env.next_mutex_callback = (e is EClosure(_, _, _, _)) && needs_check
-  env.next_mutex_update = env.next_mutex_callback && update
-  if needs_check && update && !env.next_mutex_callback {
+  let is_lit = e is EClosure(_, _, _, _)
+  let stores = !(store is MsNone)
+  env.next_mutex_callback = is_lit && needs_check
+  env.next_mutex_store = if env.next_mutex_callback { store } else { MsNone }
+  if needs_check && stores && !is_lit {
     tc_err(
       tc, expr_span(e), "E_NOT_SEND",
-      "`Mutex::update` on a non-Send payload requires a closure literal",
+      "`Mutex::" + mutex_store_name(store) + "` on a non-Send payload requires a closure literal",
       "a closure with a verifiable return value", ty_to_string(elem),
-      "return the guarded parameter or a fresh or uniquely moved value from a closure literal",
+      if store is MsReplace {
+        "return `(new_value, result)` from a closure literal, where `new_value` is the guarded parameter or a fresh or uniquely moved value"
+      } else {
+        "return the guarded parameter or a fresh or uniquely moved value from a closure literal"
+      },
     )
   }
-  env.next_clo_once = update && (e is EClosure(_, _, _, _))
+  env.next_clo_once = stores && is_lit
   let ty = check_expr(tc, env, e, Some(want))
   env.next_clo_once = false
   env.next_mutex_callback = false
-  env.next_mutex_update = false
+  env.next_mutex_store = MsNone
   ty
 }
 
@@ -1038,37 +1085,106 @@ fn mutex_tail_expr(stmts : Array[Stmt]) -> Option[Expr] {
 }
 
 ///|
-fn mutex_mark_update_returns(e : Expr, returns : Map[String, Bool]) -> Unit {
+/// Return leaves of `e`: the tails of its `if` / `match` branches and blocks.
+fn mutex_each_leaf(e : Expr, f : (Expr) -> Unit) -> Unit {
   match e {
     EIf(_, body, Some(other), _) => {
       match mutex_tail_expr(body) {
-        Some(tail) => mutex_mark_update_returns(tail, returns)
+        Some(tail) => mutex_each_leaf(tail, f)
         None => ()
       }
-      mutex_mark_update_returns(other, returns)
+      mutex_each_leaf(other, f)
     }
     EBlock(body, _) =>
       match mutex_tail_expr(body) {
-        Some(tail) => mutex_mark_update_returns(tail, returns)
+        Some(tail) => mutex_each_leaf(tail, f)
         None => ()
       }
     EMatch(_, arms, _) => {
-      for arm in arms { mutex_mark_update_returns(arm.body, returns) }
+      for arm in arms { mutex_each_leaf(arm.body, f) }
     }
-    _ => returns.set(span_key(expr_span(e)), true)
+    _ => f(e)
   }
 }
 
 ///|
-fn check_mutex_update_result(tc : TypeChecker, env : Env, e : Expr, ty : Ty, param : String, depth : Int) -> Unit {
-  if !is_send_ty(tc, ty, []) { mg_mark_update_return(tc, expr_span(e)) }
-  if e is EIdent(name, _) && name == param && env_lookup_depth(env, name) == depth {
-    match env_lookup(env, name) {
-      Some(b) if b.is_param && !b.is_escaped => return
-      _ => ()
+fn mutex_mark_store_returns(e : Expr, rets : MutexReturns) -> Unit {
+  let mark = fn(leaf : Expr, kind : MutexLeaf) -> Unit { rets.leaves.set(span_key(expr_span(leaf)), kind) }
+  let replace = rets.store is MsReplace
+  mutex_each_leaf(e, fn(leaf : Expr) -> Unit {
+    match leaf {
+      ETuple(es, _) if replace && es.length() == 2 => {
+        mark(leaf, MlPair)
+        mutex_each_leaf(es[0], fn(v : Expr) -> Unit { mark(v, MlValue) })
+      }
+      _ => mark(leaf, if replace { MlOpaque } else { MlValue })
     }
+  })
+}
+
+///|
+/// Checks a return leaf right after its own check, while the freshness of the last
+/// expression still describes it. Only `replace_with` evaluates more after the stored
+/// value (its result), so there the guarded parameter's escape is judged at the pair.
+fn check_mutex_store_result(tc : TypeChecker, env : Env, e : Expr, ty : Ty, rets : MutexReturns) -> Unit {
+  let key = span_key(expr_span(e))
+  let kind = match rets.leaves.get(key) {
+    Some(k) => k
+    None => return
   }
-  let _ = check_mutex_value(tc, env, e, ty)
+  match kind {
+    MlValue | MlParam => {
+      if !is_send_ty(tc, ty, []) { mg_mark_store_return(tc, expr_span(e), rets.store) }
+      if e is EIdent(name, _) && name == rets.param && env_lookup_depth(env, name) == rets.depth {
+        if rets.store is MsReplace {
+          rets.leaves.set(key, MlParam)
+          return
+        }
+        if !mutex_param_escaped(env, name) { return }
+      }
+      let _ = check_mutex_value(tc, env, e, ty)
+    }
+    MlPair =>
+      match e {
+        ETuple(es, _) if mutex_param_escaped(env, rets.param) =>
+          mutex_each_leaf(es[0], fn(v : Expr) -> Unit {
+            if rets.leaves.get(span_key(expr_span(v))) is Some(MlParam) {
+              tc_err(
+                tc,
+                expr_span(v),
+                "E_NOT_SEND",
+                MUTEX_ALIAS_DIAG,
+                "uniquely owned value or Send",
+                "guarded value captured by a closure",
+                "do not capture the guarded value in a closure that can outlive the callback, or return a fresh value",
+              )
+            }
+          })
+        _ => ()
+      }
+    MlOpaque =>
+      match ty {
+        TTuple(ts) if ts.length() == 2 =>
+          tc_err(
+            tc,
+            expr_span(e),
+            "E_NOT_SEND",
+            "`Mutex::replace_with` on a non-Send payload must return a pair literal",
+            "`(new_value, result)`",
+            ty_to_string(ty),
+            "write the pair where it is returned, so that its new value can be checked for unique ownership",
+          )
+        _ => ()
+      }
+  }
+}
+
+///|
+fn mutex_param_escaped(env : Env, name : String) -> Bool {
+  match env_lookup(env, name) {
+    Some(b) => !b.is_param || b.is_escaped
+    None => true
+  }
 }
 
 ///|
@@ -1183,17 +1299,18 @@ fn check_mutex_store(tc : TypeChecker, env : Env, dst : Expr, value : Expr, t : 
 }
 
 ///|
-/// `with_lock` releases the lock when its callback returns, so its result must not
-/// reach the guarded value. A non-`Send` result is rejected when it is opaque (a
-/// closure, `dyn Trait`, type parameter or `Ptr` may capture anything) or when one
-/// of its mutable parts has a type that also occurs inside the guarded value.
-fn check_with_lock_ret(tc : TypeChecker, elem : Ty, ret : Ty, sp : Span) -> Unit {
+/// `with_lock` / `replace_with` release the lock when their callback returns, so the
+/// result they hand out must not reach the guarded value. A non-`Send` result is
+/// rejected when it is opaque (a closure, `dyn Trait`, type parameter or `Ptr` may
+/// capture anything) or when one of its mutable parts has a type that also occurs
+/// inside the guarded value.
+fn check_with_lock_ret(tc : TypeChecker, elem : Ty, ret : Ty, sp : Span, method_name : String) -> Unit {
   match ret {
     TError => return
     _ => ()
   }
   if is_send_ty(tc, ret, []) ||
-    check_weak_stays_local(tc, ret, sp, "`Mutex::with_lock` cannot return this value") {
+    check_weak_stays_local(tc, ret, sp, "`Mutex::" + method_name + "` cannot return this value") {
     return
   }
   let intern = ty_intern_new()
@@ -1219,14 +1336,14 @@ fn check_with_lock_ret(tc : TypeChecker, elem : Ty, ret : Ty, sp : Span) -> Unit
       tc,
       sp,
       "E_NOT_SEND",
-      "`Mutex::with_lock` returns a non-`Send` value that may be " +
+      "`Mutex::" + method_name + "` returns a non-`Send` value that may be " +
       (if opaque || elem_opaque { "or capture " } else { "" }) +
       "part of the locked value" +
       (if shared != "" { " (`" + shared + "`)" } else { "" }) +
       ", which would escape the lock",
       "Send",
       ty_intern_display(intern, ret_id),
-      "return only `Send` data from `with_lock`: a scalar or `Send` field (e.g. `v.length()`), or an immutable snapshot such as `v.to_imm()`; a `.copy()` keeps the container's type and is rejected too",
+      "return only `Send` data from `" + method_name + "`: a scalar or `Send` field (e.g. `v.length()`), or an immutable snapshot such as `v.to_imm()`; a `.copy()` keeps the container's type and is rejected too",
     )
   }
 }

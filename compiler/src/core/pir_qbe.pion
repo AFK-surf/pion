@@ -5354,6 +5354,27 @@ fn pir_emit_expr_into_tuple_slots(pe : PirEmit, e : LExpr, etys : Array[Ty], ele
 }
 
 ///|
+/// `pir_emit_expr_into_tuple_slots`, moving the RC locals of a tuple literal out of the
+/// scopes at depth `>= min_depth` (see `pir_emit_expr_moving`).
+fn pir_emit_expr_into_tuple_slots_moving(
+  pe : PirEmit, e : LExpr, etys : Array[Ty], elem_slots : Array[String], min_depth : Int, moved : Array[(Int, Int)],
+) -> Unit {
+  let g = pe.g
+  match e {
+    LTuple(elems, _) if elems.length() == etys.length() => {
+      let vals : Array[String] = []
+      let mut k = 0
+      while k < elems.length() {
+        vals.push(qbe_coerce_val(g, pir_emit_expr_moving(pe, elems[k], min_depth, moved), etys[k]))
+        k = k + 1
+      }
+      pir_store_tuple_vals(g, elem_slots, etys, vals)
+    }
+    _ => pir_emit_expr_into_tuple_slots(pe, e, etys, elem_slots)
+  }
+}
+
+///|
 fn pir_lin_env_restore(pe : PirEmit, saved : Map[String, (String, Int64, Int64)]) -> Unit { if saved.length() > 0 { pir_lin_env_keep(saved, pe.bce_lin_env); pe.bce_lin_env = saved } else { pe.bce_lin_env.clear() } }
 
 ///|
@@ -5419,16 +5440,7 @@ fn pir_emit_block_into_tuple_slots(
   let top_depth = pe.rc_scopes.length() - 1
   let moved : Array[(Int, Int)] = []
   match tail {
-    Some(LTuple(elems, _)) if elems.length() == etys.length() => {
-      let vals : Array[String] = []
-      let mut k = 0
-      while k < elems.length() {
-        vals.push(qbe_coerce_val(g, pir_emit_expr_moving(pe, elems[k], top_depth, moved), etys[k]))
-        k = k + 1
-      }
-      pir_store_tuple_vals(g, elem_slots, etys, vals)
-    }
-    Some(other) => pir_emit_expr_into_tuple_slots(pe, other, etys, elem_slots)
+    Some(te) => pir_emit_expr_into_tuple_slots_moving(pe, te, etys, elem_slots, top_depth, moved)
     None => qbe_emit_term(g, "hlt") // a tuple-typed block without a value diverges
   }
   pir_end_block_borrows(pe, tail_flat_opt, flat_cleanup, eph_cleanup, !g.block_term)
@@ -7038,7 +7050,17 @@ fn pir_emit_stmt(pe : PirEmit, s : LStmt, stack_enum_obj~ : String = "", defer_r
       }
     LSReturn(e) =>
       if g.inline_ret_lbl.length() > 0 {
-        if g.inline_ret_slot.length() > 0 {
+        if g.inline_ret_pair.length() > 0 {
+          let moved : Array[(Int, Int)] = []
+          match g.inline_ret_ty {
+            TTuple(etys) => pir_emit_expr_into_tuple_slots_moving(pe, e, etys, g.inline_ret_pair, g.inline_ret_scope_depth, moved)
+            _ => ()
+          }
+          if !g.block_term {
+            pir_emit_rc_drops_down_to_skip(pe, g.inline_ret_scope_depth, true, moved)
+            qbe_emit_term2(g, "jmp ", g.inline_ret_lbl)
+          }
+        } else if g.inline_ret_slot.length() > 0 {
           let moved : Array[(Int, Int)] = []
           let rv = pir_emit_expr_moving(pe, e, g.inline_ret_scope_depth, moved)
           if !g.block_term {

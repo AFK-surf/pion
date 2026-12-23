@@ -624,8 +624,8 @@ pub struct Env {
   mut next_mutex_callback : Bool
   mut mutex_borrows : Option[Array[(String, Int)]]
   mut mutex_borrow_exprs : Option[Map[String, Int]]
-  mut next_mutex_update : Bool
-  mut mutex_update_returns : Option[(String, Int, Map[String, Bool])]
+  mut next_mutex_store : MutexStore
+  mut mutex_store_returns : Option[MutexReturns]
 }
 
 ///|
@@ -1154,8 +1154,8 @@ fn env_new(ret_ty : Ty, type_params : Array[String]) -> Env {
     next_mutex_callback: false,
     mutex_borrows: None,
     mutex_borrow_exprs: None,
-    next_mutex_update: false,
-    mutex_update_returns: None,
+    next_mutex_store: MsNone,
+    mutex_store_returns: None,
   }
 }
 
@@ -1212,8 +1212,8 @@ fn env_new_pooled(
     next_mutex_callback: false,
     mutex_borrows: None,
     mutex_borrow_exprs: None,
-    next_mutex_update: false,
-    mutex_update_returns: None,
+    next_mutex_store: MsNone,
+    mutex_store_returns: None,
   }
 }
 
@@ -9766,7 +9766,7 @@ fn check_method_call(
         if args.length() != tc_method_params1(params, want) {
           check_mutex_arity(tc, env, method_name, args, sp)
         } else {
-          let fty = check_mutex_callback(tc, env, args[0], elem, want, update=true)
+          let fty = check_mutex_callback(tc, env, args[0], elem, want, store=MsUpdate)
           if !ty_compat(want, fty) {
             tc_err(
               tc,
@@ -9794,10 +9794,44 @@ fn check_method_call(
           let fty = check_mutex_callback(tc, env, args[0], elem, want)
           match fty {
             TFn(_, ret) => {
-              check_with_lock_ret(tc, elem, ret, expr_span(args[0]))
+              check_with_lock_ret(tc, elem, ret, expr_span(args[0]), "with_lock")
               return ret
             }
             _ => ()
+          }
+        }
+        return match expected {
+          Some(t) => t
+          None => TUnit
+        }
+      }
+      if method_name == "replace_with" {
+        if tc.track_mg_tys && !is_send_ty(tc, elem, []) {
+          tc.cur_decl_has_mg_boundary = true
+          tc.mg_boundaries.set(span_idx_intern_base(tc.span_idx, sp), 5)
+        }
+        let _ = check_mutex_access(tc, elem, sp)
+        let want = TFn([elem], TTuple([elem, expected.unwrap_or(TError)]))
+        if args.length() != tc_method_params1(params, want) {
+          check_mutex_arity(tc, env, method_name, args, sp)
+        } else {
+          let fty = check_mutex_callback(tc, env, args[0], elem, want, store=MsReplace)
+          match fty {
+            TFn(_, TTuple(rs)) if rs.length() == 2 && ty_compat(want, fty) => {
+              check_with_lock_ret(tc, elem, rs[1], expr_span(args[0]), "replace_with")
+              return rs[1]
+            }
+            TFn(_, TNever) if ty_compat(want, fty) => ()
+            _ =>
+              tc_err(
+                tc,
+                expr_span(args[0]),
+                "E_TYPE_MISMATCH",
+                "`Mutex::replace_with` expects a function from the guarded value to a pair of its new value and a result",
+                "(" + ty_to_string(elem) + ") -> (" + ty_to_string(elem) + ", R)",
+                ty_to_string(fty),
+                "pass `fn(v : " + ty_to_string(elem) + ") { ...; (new_value, result) }`",
+              )
           }
         }
         return match expected {
@@ -10908,7 +10942,7 @@ fn tc_builtin_method_names(recv_ty : Ty) -> Array[String] {
     TOption(_) => ["is_none", "is_some", "unwrap_or"]
     TResult(_, _) => ["is_err", "is_ok", "unwrap_or"]
     TChannel(_) => ["close", "recv", "recv_timeout", "send", "try_drain", "try_recv", "try_send"]
-    TMutex(_) => ["lock", "set", "unlock", "update", "with_lock"]
+    TMutex(_) => ["lock", "replace_with", "set", "unlock", "update", "with_lock"]
     TAtomicInt => ["fetch_add", "load", "store"]
     TStrong(_) => ["downgrade", "get"]
     TWeak(_) => ["is_alive", "upgrade"]

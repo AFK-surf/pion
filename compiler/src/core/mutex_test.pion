@@ -2063,6 +2063,138 @@ test "mutex: SSA verifies zero closure/mut_cell/atomic-RC on pure with_lock, fai
 }
 
 ///|
+fn mx_generic_replace[T](m : Mutex[T], f : (T) -> Int) -> Int {
+  m.replace_with(fn(v : T) -> (T, Int) { (v, f(v)) })
+}
+
+///|
+test "mutex: replace_with stores the new value and returns the result" {
+  // Every return path of a literal callback: early `return`, `match`, block tail.
+  let m : Mutex[Array[Int]] = Mutex::new([])
+  let step = fn(stop : Bool) -> Int {
+    m.replace_with(fn(v) {
+      if stop { return (v, 100 + v.length()) }
+      match v.length() {
+        0 => ([7], -1)
+        1 => { v.push(8); (v, v.length()) }
+        n => {
+          let next : Array[Int] = []
+          for x in v { next.push(x * 2) }
+          (move next, n * 10)
+        }
+      }
+    })
+  }
+  assert_eq(step(false), -1)
+  assert_eq(step(true), 101)
+  assert_eq(step(false), 2)
+  assert_eq(step(false), 20)
+  assert_eq(m.with_lock(fn(v) { v[0] * 100 + v[1] }), 1416)
+
+  // The result may be the previous value when it is `Send`.
+  let s : Mutex[String] = Mutex::new("a" + m.with_lock(fn(v) { v.length() }).to_string())
+  assert_eq(s.replace_with(fn(v) { (v + "!", v) }), "a2")
+  assert_eq(s.replace_with(fn(v) { if v.length() == 3 { return ("x" + v, Some(v)) }; (v, None) }).unwrap_or(""), "a2!")
+  assert_eq(s.with_lock(fn(v) { v }), "xa2!")
+
+  // Results of every register class, `Unit`, and scalar pairs that pack into one word.
+  let n : Mutex[Int] = Mutex::new(5)
+  assert_eq(n.replace_with(fn(v) { if v == 5 { return (v + 1, v * 10) }; (0, 0) }), 50)
+  assert_eq(n.replace_with(fn(v) { (v + 1, v == 6) }), true)
+  assert_eq(n.replace_with(fn(v) { (v + 1, 1L << 40) }), 1L << 40)
+  assert_true(n.replace_with(fn(v) { (v + 1, 1.5) }) == 1.5, "Double result")
+  n.replace_with(fn(v) { (v + 1, ()) })
+  let (a, b) = n.replace_with(fn(v) { (v + 1, (v, "t" + v.to_string())) })
+  assert_eq(b + a.to_string(), "t1010")
+  assert_eq(n.with_lock(fn(v) { v }), 11)
+  let d : Mutex[Double] = Mutex::new(2.0)
+  assert_true(d.replace_with(fn(v) { (v * 2.0, v) }) == 2.0 && d.with_lock(fn(v) { v }) == 4.0, "Double payload")
+
+  // Function values, generic callers and nested locks with early returns.
+  let bump = fn(v : String) -> (String, Int) { (v + "?", v.length()) }
+  assert_eq(s.replace_with(bump), 4)
+  let packed = fn(v : Int) -> (Int, Int) { (v + 1, v * 2) }
+  assert_eq(n.replace_with(packed), 22)
+  assert_eq(mx_generic_replace(n, fn(v) { v }) + mx_generic_replace(m, fn(v) { v.length() }), 14)
+  let nested = s.replace_with(fn(v) {
+    let k = n.replace_with(fn(x) { if x > 0 { return (x + 1, x) }; (x, 0) })
+    if k == 12 { return (v + k.to_string(), m.with_lock(fn(xs) { if xs.length() == 2 { return "in" }; "no" })) }
+    (v, "never")
+  })
+  assert_eq(nested + s.with_lock(fn(v) { v }), "inxa2!?12")
+}
+
+///|
+test "mutex: replace_with builds no pair, frees the old value after unlocking and pins it when the body may set" {
+  let src =
+    #|fn helper(m : Mutex[String]) -> Unit { m.set("x") }
+    #|pub fn swap(m : Mutex[Array[String]], c : Bool) -> Int {
+    #|  m.replace_with(fn(v) {
+    #|    if c { return (v, 0) }
+    #|    let next : Array[String] = []
+    #|    (move next, v.length())
+    #|  })
+    #|}
+    #|pub fn next_name(m : Mutex[String]) -> String { m.replace_with(fn(v) { (v + "!", "n" + v) }) }
+    #|pub fn may_set(m : Mutex[String]) -> Int { m.replace_with(fn(v) { helper(m); (v + "!", v.length()) }) }
+  let cr = check_source_files_with_imports("mx_replace_ssa", ["mx_replace_ssa.pion"], [src], [], false)
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let ssa_w = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "wasm32").ssa
+  assert_true(emit_wasm_from_ssa(ssa_w).length() > 8, "Wasm32 replace_with compiles")
+  for ssa in [emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "").ssa, ssa_w] {
+    let body = fn(name : String) -> String {
+      let tail = slice_str(ssa, ssa.index_of("$pion_fn_" + name + "("), ssa.length())
+      slice_str(tail, 0, tail.index_of("\n}"))
+    }
+    for name in ["swap", "next_name"] {
+      let f = body(name)
+      assert_true(!f.contains("$pion_alloc") && !f.contains("$pion_box") && !f.contains("$__pion_rtw2_box") && !f.contains("$pion_clo_"), f)
+      let unlock = f.index_of("$pion_mutex_set_and_unlock(")
+      assert_true(unlock > 0 && f.contains("@mlock_end_"), f)
+      assert_true(!slice_str(f, 0, unlock).contains("$pion_rc_dec"), "nothing is released under the lock:\n" + f)
+    }
+    assert_true(!body("next_name").contains("$pion_rc_inc") && t_box_retains(body("next_name")) == 0, body("next_name"))
+    let pinned = body("may_set")
+    assert_true(pinned.contains("$pion_rc_inc") || t_box_retains(pinned) > 0, "a body that may set keeps its value:\n" + pinned)
+  }
+}
+
+///|
+test "mutex: replace_with argument checks and lock lint" {
+  let src =
+    #|pub fn f(m : Mutex[Int]) -> Unit {
+    #|  m.replace_with()
+    #|  let _ = m.replace_with(fn(v : Int) -> Int { v })
+    #|  let _ = m.replace_with(fn(v : Int) -> (String, Int) { ("", v) })
+    #|  let _ = m.replace_with(fn(v : Int) -> (Int, Int, Int) { (v, v, v) })
+    #|  let _ : Int = m.replace_with(fn(v) { (v, "s") })
+    #|}
+  let codes = mx_codes(src)
+  assert_true(
+    codes == ["2:E_ARITY_MISMATCH", "3:E_TYPE_MISMATCH", "4:E_TYPE_MISMATCH", "5:E_TYPE_MISMATCH", "6:E_TYPE_MISMATCH"],
+    codes.join(" "),
+  )
+  let ds = lt_lint_one(
+    #|fn relock(m : Mutex[Int]) -> Int {
+    #|  let v = m.lock()
+    #|  let n = m.replace_with(fn(x : Int) -> (Int, Int) { (x + v, x) })
+    #|  m.unlock()
+    #|  n
+    #|}
+    #|fn inside(m : Mutex[Int]) -> Int {
+    #|  m.replace_with(fn(x : Int) -> (Int, Int) {
+    #|    m.unlock()
+    #|    (x, x)
+    #|  })
+    #|}
+    #|fn fine(m : Mutex[Int]) -> Int { m.replace_with(fn(x : Int) -> (Int, Int) { (x + 1, x) }) }
+  )
+  let found : Array[String] = []
+  for d in ds { if d.code == "L_MUTEX_LOCK_UNBALANCED" { found.push(d.line.to_string()) } }
+  assert_true(found == ["3", "9"], found.join(" "))
+}
+
+///|
 test "mutex: standalone set (unowned) and in-lock set both update safely" {
   let ms : Mutex[String] = Mutex::new("init")
   // Standalone unlocked set on heap String
