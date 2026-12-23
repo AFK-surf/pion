@@ -2673,7 +2673,10 @@ fn drv_exec_test_jobs(
   out_phase_ms~ : Array[Int64] = [],
   testres_done~ : Array[DrvTestresDone] = [],
   prof_mask~ : Int = 0,
+  run_par~ : Int = 0,
 ) -> Result[Bool, String] {
+  let nw_max = if par > 0 { par } else { drv_default_jobs(world) }
+  let run_nw = if run_par > 0 { run_par } else { nw_max }
   let emit_cached = fn(label : String, tname : String) {
     drv_testres_emit(world, as_json, timings, label, tname, out_pkgs, out_names, out_oks, out_outputs, out_dur_us, out_iso_kind, out_iso_prior, out_iso_prior_names, out_iso_err, out_iso_ms)
   }
@@ -2709,7 +2712,7 @@ fn drv_exec_test_jobs(
       out_phase_ms[1] = 0L
     }
     if streaming {
-      let log = drv_events_start(world, events_path, build_start, events_incomplete, [], "native", par, isolate)?
+      let log = drv_events_start(world, events_path, build_start, events_incomplete, [], "native", run_nw, isolate)?
       let err = drv_events_summary(world, log, out_oks, true)
       if err.length() > 0 {
         return Err(err)
@@ -2856,7 +2859,6 @@ fn drv_exec_test_jobs(
   }
   let file_hash_memo : Map[String, String] = Map::new()
   let trace_cas = drv_env_str(world, "PION_CAS_TRACE") == "1"
-  let nw_max = if par > 0 { par } else { drv_default_jobs(world) }
   let qbe_seh = drv_win_seh(world, qbe_target)
   let chunk_fp = if !all_cached {
     drv_make_chunk_fp(compiler_fp, qbe_target, qbe_macos_ver, qbe_seh, direct_obj)
@@ -2878,8 +2880,12 @@ fn drv_exec_test_jobs(
   // Each job's test object key (`""` until computed), kept by `--no-run`.
   let job_okeys : Array[String] = []
   // run_start must precede every child and follow the last link. Keep the
-  // existing build/run overlap (including inline u0) for the default path.
-  let overlap = nw_max > 1 && !no_run && !streaming
+  // existing build/run overlap (including inline u0) for the default path;
+  // disable overlap when `--run-jobs` differs from `--jobs` so compile/link
+  // and test memory never stack, `--run-jobs 1` stays strictly serial,
+  // `--run-jobs > --jobs` runs every unit at full `run_nw`, and `--timings`
+  // keeps `build_ms` and `run_ms` separate.
+  let overlap = nw_max > 1 && run_nw == nw_max && !no_run && !streaming
 
   let usep = drv_unit_sep()
   let rs_sb = StringBuilder()
@@ -2958,7 +2964,7 @@ fn drv_exec_test_jobs(
     let mut hint_path = ""
     let mut hint_key = ""
     let mut offset = -1
-    if !use_priv_tb && nw_max > 1 && !isolate_eff && job_units.length() >= 64 {
+    if !use_priv_tb && run_nw > 1 && !isolate_eff && job_units.length() >= 64 {
       let _ = fs_mkdir_p(world, history_dir)
       if drv_lstat_kind(history_dir) == 2 {
         hint_path = history_dir + "/" + sha256_hex(if job.label == "" { job.pkg_dir } else { job.label })
@@ -3633,7 +3639,7 @@ fn drv_exec_test_jobs(
   let history : Option[DrvTestHistory] = if history_count == 0 { None } else {
     Some(DrvTestHistory::{ offsets: history_offsets.to_imm(), elapsed: Mutex::new(Array::make(history_count, -1L)) })
   }
-  // Phase 1 (+ unified Phase 2 overlap when `nb > 0 && nw_max > 1`): compile
+  // Phase 1 (+ unified Phase 2 overlap when `nb > 0 && overlap`): compile
   // and link missing test binaries in LPT (largest-first) order so heavy
   // packages start at t=0. Each worker enqueues a newly built binary's extra
   // units (u1..uK-1) into the shared `run_ch` BEFORE running `u0` inline, and
@@ -4590,7 +4596,7 @@ fn drv_exec_test_jobs(
     for job in jobs_list {
       packages.push(DrvEventPackage::{ label: job.label, names: job.names.to_imm(), count: job.run_idx.length() })
     }
-    match drv_events_start(world, events_path, build_start, events_incomplete, packages, "native", nw_max, isolate_eff) {
+    match drv_events_start(world, events_path, build_start, events_incomplete, packages, "native", run_nw, isolate_eff) {
       Err(e) => {
         drv_remove_temp_files(world, ephemeral_bins)
         return Err(e)
@@ -4602,7 +4608,7 @@ fn drv_exec_test_jobs(
   }
   // Phase 2: run every remaining planned unit (batches in default mode,
   // individual tests in --isolate mode), in parallel. On multi-job runs
-  // (`nw_max > 1`), dispatch remaining jobs in descending binary-size LPT
+  // (`run_nw > 1`), dispatch remaining jobs in descending binary-size LPT
   // order so heavy single-batch packages start at t=0 rather than tail-stalling.
   let t_run0 = clock_now_ms(world)
   if timings && out_phase_ms.length() >= 2 {
@@ -4613,7 +4619,7 @@ fn drv_exec_test_jobs(
     out_phase_ms[0] = if bms > 0L { bms } else { 0L }
   }
   let run_lines : Array[String] = []
-  let run_job_order : Array[Int] = if nw_max > 1 && jobs_list.length() > 1 {
+  let run_job_order : Array[Int] = if run_nw > 1 && jobs_list.length() > 1 {
     let rjw : Array[Int64] = []
     let mut rji = 0
     while rji < jobs_list.length() {
@@ -4666,7 +4672,7 @@ fn drv_exec_test_jobs(
   let nr = run_lines.length()
   let mut n_bisects = 0
   let mut n_inline_fb = 0
-  if nr == 1 || nw_max <= 1 {
+  if nr == 1 || run_nw <= 1 {
     let mut ri = 0
     while ri < nr {
       let f = drv_split_char(run_lines[ri], 9)
@@ -4695,9 +4701,9 @@ fn drv_exec_test_jobs(
           dcsv,
           out,
         )
-        if nw_max <= 1 {
+        if run_nw <= 1 {
           // Complete this unit's continuation batches and isolated fallbacks
-          // before starting the next CLI target so `--jobs 1` execution order
+          // before starting the next CLI target so serial execution order
           // strictly follows CLI directory order even after batch failures.
           while cont_batches.length() > 0 {
             let next_cont : Array[DrvContBatch] = []
@@ -4755,7 +4761,7 @@ fn drv_exec_test_jobs(
     }
   } else if nr > 1 {
     let spec = drv_join_char(run_lines, "\n")
-    let nw = if nr < nw_max { nr } else { nw_max }
+    let nw = if nr < run_nw { nr } else { run_nw }
     let cursor = AtomicInt::new(0)
     let res_ch : Channel[String] = Channel::new(nr + 1)
     scope(world, fn(s : Scope) -> Unit {
@@ -4845,7 +4851,7 @@ fn drv_exec_test_jobs(
       sub_errs.push("")
       si = si + 1
     }
-    if ns == 1 || nw_max <= 1 {
+    if ns == 1 || run_nw <= 1 {
       si = 0
       while si < ns {
         let f = drv_split_char(sub_lines[si], 9)
@@ -4857,7 +4863,7 @@ fn drv_exec_test_jobs(
       }
     } else {
       let spec = drv_join_char(sub_lines, "\n")
-      let nw = if ns < nw_max { ns } else { nw_max }
+      let nw = if ns < run_nw { ns } else { run_nw }
       let cursor = AtomicInt::new(0)
       let res_ch : Channel[String] = Channel::new(ns + 1)
       scope(world, fn(s : Scope) -> Unit {
@@ -4941,7 +4947,7 @@ fn drv_exec_test_jobs(
     j = j + 1
   }
   let nf = fb_lines.length()
-  if nf == 1 || (nf > 1 && nw_max <= 1) {
+  if nf == 1 || (nf > 1 && run_nw <= 1) {
     let mut fi = 0
     while fi < nf {
       let f = drv_split_char(fb_lines[fi], 9)
@@ -4959,7 +4965,7 @@ fn drv_exec_test_jobs(
     }
   } else if nf > 1 {
     let spec = drv_join_char(fb_lines, "\n")
-    let nw = if nf < nw_max { nf } else { nw_max }
+    let nw = if nf < run_nw { nf } else { run_nw }
     let cursor = AtomicInt::new(0)
     let res_ch : Channel[String] = Channel::new(nf + 1)
     scope(world, fn(s : Scope) -> Unit {
@@ -10837,7 +10843,9 @@ fn drv_run_tests_cmd(
   timings~ : Bool = false,
   all_workspace~ : Bool = false,
   prof_mask~ : Int = 0,
+  run_jobs~ : Int = 0,
 ) -> Int {
+  let eff_run_jobs = if run_jobs > 0 { run_jobs } else { jobs }
   let active_target = drv_pick_target(world, target_override)
   let want_reach = drv_reach_active(reach_opts)
   let streaming0 = events_path.length() > 0
@@ -11691,7 +11699,7 @@ fn drv_run_tests_cmd(
           wjob.ssa_units,
           wjob.names,
           wjob.run_idx,
-          jobs,
+          eff_run_jobs,
           isolate,
           as_json,
           release,
@@ -11726,7 +11734,7 @@ fn drv_run_tests_cmd(
         wi = wi + 1
       }
       if streaming {
-        match drv_run_wasm_events(world, events_path, build_start, inputs_incomplete[0], built_bins, jobs, isolate, as_json, all_pkgs, all_names, all_oks, test_env, timings=timings, out_dur_us=all_dur_us, out_phase_ms=ws_phase_ms) {
+        match drv_run_wasm_events(world, events_path, build_start, inputs_incomplete[0], built_bins, eff_run_jobs, isolate, as_json, all_pkgs, all_names, all_oks, test_env, timings=timings, out_dur_us=all_dur_us, out_phase_ms=ws_phase_ms) {
           Err(e) => {
             drv_cas_pin_close(world, pin)
             return drv_test_fail(world, as_json, e)
@@ -11775,6 +11783,7 @@ fn drv_run_tests_cmd(
         out_phase_ms=ws_phase_ms,
         testres_done=testres_done,
         prof_mask=prof_mask,
+        run_par=run_jobs,
       ) {
         Err(e) => {
           drv_remove_temp_files(world, ws_ephemeral_bins)
@@ -12075,7 +12084,7 @@ fn drv_run_tests_cmd(
         [cleanup_wasm32_rc_ssa_opts(test_res.ssa, j2_mask)],
         tnames,
         run_idx,
-        jobs,
+        eff_run_jobs,
         isolate,
         as_json,
         release,
@@ -12102,7 +12111,7 @@ fn drv_run_tests_cmd(
       }
     }
     if streaming {
-      match drv_run_wasm_events(world, events_path, build_start, single_inputs_incomplete, built_bins, jobs, isolate, as_json, out_pkgs, out_names, out_oks, Map([]), timings=timings, out_dur_us=out_dur_us, out_phase_ms=single_phase_ms) {
+      match drv_run_wasm_events(world, events_path, build_start, single_inputs_incomplete, built_bins, eff_run_jobs, isolate, as_json, out_pkgs, out_names, out_oks, Map([]), timings=timings, out_dur_us=out_dur_us, out_phase_ms=single_phase_ms) {
         Err(e) => {
           drv_cas_pin_close(world, pin)
           return drv_test_fail(world, as_json, e)
@@ -12232,6 +12241,7 @@ fn drv_run_tests_cmd(
       out_iso_ms=iso_ms,
       out_phase_ms=single_phase_ms,
       prof_mask=prof_mask,
+      run_par=run_jobs,
     ) {
       Err(e) => {
         drv_remove_temp_files(world, single_ephemeral_bins)
