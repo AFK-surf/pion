@@ -545,6 +545,90 @@ pub fn reach_is_chunk_promoted_sym(sym : String) -> Bool {
 }
 
 ///|
+/// True iff `sym` is a compiler-internal symbol (`pion_pkg_*`, `pion_const_*`,
+///| `pion_consts_inited*`) outside the FFI boundary contract for native C stubs.
+pub fn reach_is_pion_internal_data(sym : String) -> Bool {
+  reach_slice_starts_with(sym, 0, sym.length(), "pion_pkg_") ||
+  reach_slice_starts_with(sym, 0, sym.length(), "pion_const_") ||
+  reach_slice_starts_with(sym, 0, sym.length(), "pion_consts_inited")
+}
+
+///|
+fn reach_bytes_match_ascii(b : Bytes, off : Int, pat : String) -> Bool {
+  let plen = pat.length()
+  if off + plen > b.length() {
+    return false
+  }
+  let mut k = 0
+  while k < plen {
+    if (b[off + k].to_int() & 255) != pat.code_unit_at(k) {
+      return false
+    }
+    k = k + 1
+  }
+  true
+}
+
+///|
+fn reach_bytes_is_chunk_promoted_at(b : Bytes, off : Int) -> Bool {
+  if off + 19 > b.length() {
+    return false
+  }
+  if (b[off + 9].to_int() & 255) != 117 {
+    return false
+  }
+  let mut k = 0
+  while k < 8 {
+    if !reach_is_lower_hex(b[off + 10 + k].to_int() & 255) {
+      return false
+    }
+    k = k + 1
+  }
+  (b[off + 18].to_int() & 255) == 95
+}
+
+///|
+/// Whether a native object or archive may name a compiler-internal symbol:
+/// it holds `pion_pkg_` (excluding chunk-promoted `pion_pkg_u<8hex>_`),
+/// `pion_const_` or `pion_consts_inited` anywhere (so a Mach-O leading `_` and
+/// `dlsym` strings count), or it holds LTO data, whose strings are compressed
+/// or bit-packed: a GCC `.gnu.lto_*` section name or the LLVM bitcode magic,
+/// at any offset since an archive member or a bitcode wrapper holds it too.
+pub fn reach_bytes_may_name_internal_sym(b : Bytes) -> Bool {
+  let n = b.length()
+  let mut i = 0
+  let limit = n - 9
+  while i <= limit {
+    let c = b[i].to_int() & 255
+    if c == 112 &&
+      (b[i + 1].to_int() & 255) == 105 &&
+      (b[i + 2].to_int() & 255) == 111 &&
+      (b[i + 3].to_int() & 255) == 110 &&
+      (b[i + 4].to_int() & 255) == 95 {
+      if reach_bytes_match_ascii(b, i, "pion_pkg_") {
+        if !reach_bytes_is_chunk_promoted_at(b, i) {
+          return true
+        }
+      } else if reach_bytes_match_ascii(b, i, "pion_const_") ||
+        reach_bytes_match_ascii(b, i, "pion_consts_inited") {
+        return true
+      }
+    } else if c == 46 {
+      if reach_bytes_match_ascii(b, i, ".gnu.lto_") {
+        return true
+      }
+    } else if c == 66 &&
+      (b[i + 1].to_int() & 255) == 67 &&
+      (b[i + 2].to_int() & 255) == 0xC0 &&
+      (b[i + 3].to_int() & 255) == 0xDE {
+      return true
+    }
+    i = i + 1
+  }
+  false
+}
+
+///|
 /// Scans `s[start..end_pos]` for QBE `$sym` references outside `"..."` strings
 ///| and records unique symbol names into `edges` via `seen`.
 fn reach_scan_line_edges(
@@ -1631,6 +1715,8 @@ pub fn reach_compute_pkg_fingerprints(
   has_opaque_native : Bool,
   extra_exported_c_syms : Array[String],
   opaque_exports_incomplete : Bool,
+  cstub_ref_internal~ : Bool = false,
+  out_stats~ : Array[Int] = [],
   hash_str~ : (String) -> String = reach_sha256_hex,
 ) -> Result[ReachPkgFingerprints, String] {
   if has_opaque_native && opaque_exports_incomplete {
@@ -1658,6 +1744,7 @@ pub fn reach_compute_pkg_fingerprints(
   let export_data_syms : Array[String] = []
   let c_export_seen : Map[String, Bool] = Map::new()
   let c_export_syms : Array[String] = []
+  let mut dropped_internal_data = 0
 
   // Validate symbol uniqueness across every unit (including unreachable ones)
   // before lazy traversal so all error codes stay identical to full-graph scan.
@@ -1679,7 +1766,11 @@ pub fn reach_compute_pkg_fingerprints(
           nd.kind == "D" &&
           !reach_is_test_framework_data(nd.sym) &&
           !reach_is_chunk_promoted_sym(nd.sym) {
-          export_data_syms.push(nd.sym)
+          if !cstub_ref_internal && reach_is_pion_internal_data(nd.sym) {
+            dropped_internal_data = dropped_internal_data + 1
+          } else {
+            export_data_syms.push(nd.sym)
+          }
         }
       } else if nd.is_weak {
         match unit_weak_seen {
@@ -2103,12 +2194,19 @@ pub fn reach_compute_pkg_fingerprints(
   }
   let init_order_fp = hash_str(h.to_string())
 
-  // Opaque native export roots: tc.exported_c_sym_names + non-framework export data.
+  // Opaque native export roots: tc.exported_c_sym_names + non-framework,
+  // non-internal export data (unless a C-stub `.o` referenced internal prefixes).
+  if out_stats.length() >= 3 {
+    out_stats[0] = export_data_syms.length()
+    out_stats[1] = dropped_internal_data
+    out_stats[2] = c_export_syms.length()
+  }
   let opaque_exports_fp = if has_opaque_native {
     sig_sort_strs_fast(c_export_syms)
     sig_sort_strs_fast(export_data_syms)
     h.reset()
-    reach_fp_lp(h, "c-exports-v1")
+    reach_fp_lp(h, "c-exports-v2")
+    reach_fp_lp(h, if cstub_ref_internal { "F" } else { "C" })
     reach_fp_u32(h, c_export_syms.length())
     let mut ci = 0
     while ci < c_export_syms.length() {
