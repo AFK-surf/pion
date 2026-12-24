@@ -62,6 +62,7 @@ struct DrvReachPkgInfo {
   reach_err : String
   has_opaque_native : Bool
   opaque_exports_incomplete : Bool
+  cstub_ref_internal : Bool
   env_fp_base : String
   link_input_incomplete : Bool
   /// `testres_key` inputs (`drv_testres_key`).
@@ -89,6 +90,7 @@ fn drv_reach_pkg_info_empty(pkg_name : String, stable_id : String, pkg_dir : Str
     reach_err: "",
     has_opaque_native: false,
     opaque_exports_incomplete: false,
+    cstub_ref_internal: false,
     env_fp_base: "",
     link_input_incomplete: false,
     host_fp: "",
@@ -394,6 +396,107 @@ fn drv_reach_has_opaque_native(
   opts.frameworks.length() > 0 ||
   opts.flags.length() > 0 ||
   opts.search_paths.length() > 0
+}
+
+///|
+fn drv_reach_cstub_scan_enabled(world : World) -> Bool {
+  match env_get(world, "PION_REACH_NO_CSTUB_SCAN") {
+    Some(v) => v != "1"
+    None => true
+  }
+}
+
+///|
+fn drv_reach_trace_exports(world : World) -> Bool {
+  match env_get(world, "PION_REACH_TRACE_EXPORTS") {
+    Some(v) => v == "1"
+    None => false
+  }
+}
+
+///|
+/// Scans one C-stub `.o` or `[link].objects` file
+/// (`reach_bytes_may_name_internal_sym`), caching a keyed C stub's
+/// verdict beside the object (`<cache_dir>/obj/cstub_<key>.pionscan`). Fails
+/// closed (`true`) when the object is missing, non-regular, or unreadable.
+fn drv_cstub_scan_obj_cached(
+  world : World,
+  cache_dir : String,
+  obj_path : String,
+  cstub_key : String,
+  memo : Map[String, Bool],
+) -> Bool {
+  if drv_lstat_kind(obj_path) != 1 {
+    return true
+  }
+  let mkey = if cstub_key.length() > 0 { "k:" + cstub_key } else { "p:" + obj_path }
+  match memo.get(mkey) {
+    Some(v) => return v
+    None => ()
+  }
+  let sc_path = if cstub_key.length() > 0 {
+    cache_dir + "/obj/cstub_" + cstub_key + ".pionscan"
+  } else {
+    ""
+  }
+  if sc_path.length() > 0 && drv_lstat_kind(sc_path) == 1 {
+    match fs_read(world, sc_path) {
+      Ok(txt) =>
+        if txt == "pscan-v2:0\n" {
+          memo.set(mkey, false)
+          return false
+        } else if txt == "pscan-v2:1\n" {
+          memo.set(mkey, true)
+          return true
+        }
+      Err(_) => ()
+    }
+  }
+  let hit = match fs_read_bytes(world, obj_path) {
+    Ok(bytes) => reach_bytes_may_name_internal_sym(bytes)
+    Err(_) => true
+  }
+  if sc_path.length() > 0 {
+    let _ = drv_write_cas_text_atomic(world, sc_path, if hit { "pscan-v2:1\n" } else { "pscan-v2:0\n" })
+  }
+  memo.set(mkey, hit)
+  hit
+}
+
+///|
+/// Scans every C-stub `.o` and `[link].objects` file of the link. Returns
+/// `(any_hit, hit_count, elapsed_ms)`.
+fn drv_reach_scan_cstubs(
+  world : World,
+  cache_dir : String,
+  cstub_objs : Array[String],
+  cstub_keys : Array[String],
+  memo : Map[String, Bool],
+  scan_enabled : Bool,
+  trace_exports : Bool,
+) -> (Bool, Int, Int64) {
+  // `PION_REACH_NO_CSTUB_SCAN=1` is a rollback switch: skip the scan and keep
+  // the full legacy `export data` root set (fail closed, never narrower).
+  if !scan_enabled {
+    return (true, 0, 0L)
+  }
+  if cstub_objs.length() == 0 {
+    return (false, 0, 0L)
+  }
+  let t0 = clock_now_ms(world)
+  let mut hits = 0
+  let mut i = 0
+  while i < cstub_objs.length() {
+    let ck = if i < cstub_keys.length() { cstub_keys[i] } else { "" }
+    if drv_cstub_scan_obj_cached(world, cache_dir, cstub_objs[i], ck, memo) {
+      hits = hits + 1
+      if !trace_exports {
+        return (true, hits, clock_now_ms(world) - t0)
+      }
+    }
+    i = i + 1
+  }
+  (hits > 0, hits, clock_now_ms(world) - t0)
 }
 
 ///|
@@ -883,15 +986,30 @@ fn drv_reach_eval_pkg_fingerprints(
     chunk_idx: 0,
     unit: tu,
   })
-  reach_compute_pkg_fingerprints(
+  let stats : Array[Int] = if drv_reach_trace_exports(world) { [0, 0, 0] } else { [] }
+  let res = reach_compute_pkg_fingerprints(
     units,
     test_unit_idx,
     info.all_test_names,
     info.has_opaque_native,
     [],
     info.opaque_exports_incomplete,
+    cstub_ref_internal=info.cstub_ref_internal,
+    out_stats=stats,
     hash_str=drv_sha256_bytes_str,
   )
+  if stats.length() >= 3 {
+    io_eprintln(
+      world,
+      "[reach-audit] pkg=" + info.pkg_name +
+      " has_opaque=" + (if info.has_opaque_native { "1" } else { "0" }) +
+      " cstub_hit=" + (if info.cstub_ref_internal { "1" } else { "0" }) +
+      " export_data_kept=" + stats[0].to_string() +
+      " export_data_dropped=" + stats[1].to_string() +
+      " c_exports=" + stats[2].to_string(),
+    )
+  }
+  res
 }
 
 ///|
@@ -928,7 +1046,7 @@ fn drv_reachfp_key(info : DrvReachPkgInfo) -> String {
     return ""
   }
   let sb = StringBuilder()
-  drv_reachfp_lp(sb, "reachfp-v3")
+  drv_reachfp_lp(sb, "reachfp-v4")
   drv_reachfp_lp(sb, info.host_fp)
   drv_reachfp_lp(sb, info.stable_id)
   drv_reachfp_lp(sb, "testobj")
@@ -953,6 +1071,7 @@ fn drv_reachfp_key(info : DrvReachPkgInfo) -> String {
   }
   drv_reachfp_lp(sb, if info.has_opaque_native { "1" } else { "0" })
   drv_reachfp_lp(sb, if info.opaque_exports_incomplete { "1" } else { "0" })
+  drv_reachfp_lp(sb, if info.cstub_ref_internal { "1" } else { "0" })
   drv_sha256_str(sb.to_string())
 }
 
@@ -971,7 +1090,7 @@ fn drv_reachfp_format(fps : ReachPkgFingerprints) -> String {
     return ""
   }
   let sb = StringBuilder()
-  sb.write_string("reachfp-v3\n")
+  sb.write_string("reachfp-v4\n")
   sb.write_string(fps.init_order_fp)
   sb.write_char('\n')
   sb.write_string(fps.opaque_exports_fp)
@@ -997,7 +1116,7 @@ fn drv_reachfp_format(fps : ReachPkgFingerprints) -> String {
 }
 
 ///|
-/// Parses and strictly validates a `reachfp-v3` entry against `expected_names`.
+/// Parses and strictly validates a `reachfp-v4` entry against `expected_names`.
 fn drv_reachfp_parse(
   txt : String,
   expected_names : Array[String],
@@ -1024,7 +1143,7 @@ fn drv_reachfp_parse(
     nlines = nlines - 1
   }
   let n = expected_names.length()
-  if nlines != 5 + n || lines[0] != "reachfp-v3" {
+  if nlines != 5 + n || lines[0] != "reachfp-v4" {
     return None
   }
   let init_order_fp = lines[1]

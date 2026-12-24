@@ -834,6 +834,202 @@ assert int(sys.argv[2]) != 0, d
 p = d["selection"]["packages"][0]
 assert p["fallback_reason"] is None and p["selected"] == 2, p
 PY
+# Case (g) is the first internal-symbol guard: helper.c reads the compiler-internal
+# data symbol, so the C-stub scan restores the internal export data roots.
+
+# The cases below pin the internal-symbol rule (SPEC.md, FFI boundary contract):
+# compiler-internal `export data` roots leave `opaque_exports_fp` only while no
+# C stub of the link names `pion_pkg_*`, `pion_const_*` or `pion_consts_inited*`.
+# Each runs `app_c` (t_cb calls C, which calls back `pion_c_cb`; t_other is pure
+# Pion) against a fresh baseline, then edits only `depc`.
+# nat_case <helper.c body> <depc lib.pion body> <app_c main.pion body> <edited depc lib.pion body>
+nat_case() {
+  printf '%s\n' "$1" > "$NAT/app_c/helper.c"
+  printf '%s\n' "$2" > "$NAT/depc/lib.pion"
+  printf '%s\n' "$3" > "$NAT/app_c/main.pion"
+  PION_CACHE_DIR="$CAS_DIR" "$PIONC" test --write-reach "$NAT_SNAP" "$NAT/app_c" > /dev/null
+  printf '%s\n' "$4" > "$NAT/depc/lib.pion"
+  NAT_CASE_RC=0
+  NAT_CASE="$(PION_CACHE_DIR="$CAS_DIR" "$PIONC" test --affected-from "$NAT_SNAP" --explain --json "$NAT/app_c")" || NAT_CASE_RC=$?
+}
+# nat_check <expected rc: 0|nonzero> <expected selected> <expected why names, comma-separated>
+nat_check() {
+  python3 -I - "$NAT_CASE" "$NAT_CASE_RC" "$1" "$2" "$3" <<'PY'
+import json, sys
+d = json.loads(sys.argv[1])
+rc, want_rc, want_sel, want_why = int(sys.argv[2]), sys.argv[3], int(sys.argv[4]), sys.argv[5]
+assert (rc == 0) == (want_rc == "0"), (rc, d)
+p = d["selection"]["packages"][0]
+assert p["fallback_reason"] is None and p["selected"] == want_sel, p
+names = sorted(w["name"] for w in d["selection"]["why"])
+assert names == sorted(n for n in want_why.split(",") if n), (names, want_why)
+PY
+}
+NAT_MAIN_CB='import "depc"
+
+extern "C" fn c_call_pion() -> Int64 = "c_call_pion"
+
+pub extern "C" fn pion_c_cb() -> Int64 = "pion_c_cb" {
+  42L
+}
+
+pub fn other_fn() -> Int { depc::dep_val() }
+
+test "t_cb" {
+  if (unsafe { c_call_pion() }) != 52L { panic("bad") }
+}
+
+test "t_other" {
+  if other_fn() != 7 { panic("bad") }
+}'
+NAT_CLEAN_C='#include <stdint.h>
+extern int64_t pion_c_cb(void);
+int64_t c_call_pion(void) { return pion_c_cb() + 10; }'
+nat_depc() {
+  printf 'pub let SHARED_MAGIC : Int64 = %s\npub fn dep_val() -> Int { 7 }\ntest "depc_t" { if dep_val() != 7 { panic("bad") } }' "$1"
+}
+
+# (h) A stub that only names the internal symbol in a string (a `dlsym` key) and
+# never reads it -> the scan still restores the internal roots: both tests run.
+nat_case "#include <stdint.h>
+extern int64_t pion_c_cb(void);
+const char *app_c_lookup_key = \"${EXP_DATA_SYM}\";
+int64_t c_call_pion(void) { return pion_c_cb() + 10; }" "$(nat_depc 10L)" "$NAT_MAIN_CB" "$(nat_depc 30L)"
+nat_check 0 2 "t_cb,t_other"
+
+# (i) Clean stub, edit an internal constant no test reaches -> nothing selected.
+nat_case "$NAT_CLEAN_C" "$(nat_depc 10L)" "$NAT_MAIN_CB" "$(nat_depc 40L)"
+nat_check 0 0 ""
+
+# (j) Clean stub, a test reaches an internal constant through two Pion packages
+# (app_c -> mid -> depc) -> that test is selected and goes red; t_cb is not.
+mkdir -p "$NAT/mid"
+cat > "$NAT/pion.toml" <<'EOF'
+[workspace]
+members = ["depc", "mid", "app_c"]
+EOF
+cat > "$NAT/mid/pion.toml" <<'EOF'
+[package]
+name = "mid"
+version = "0.1.0"
+
+[dependencies]
+depc = { path = "../depc" }
+EOF
+cat > "$NAT/mid/lib.pion" <<'EOF'
+import "depc"
+pub fn mid_val() -> Int64 { depc::LAYER_K + 1L }
+EOF
+cat > "$NAT/app_c/pion.toml" <<'EOF'
+[package]
+name = "app_c"
+version = "0.1.0"
+
+[dependencies]
+depc = { path = "../depc" }
+mid = { path = "../mid" }
+
+[link]
+c_sources = ["helper.c"]
+EOF
+NAT_MAIN_MID='import "depc"
+import "mid"
+
+extern "C" fn c_call_pion() -> Int64 = "c_call_pion"
+
+pub extern "C" fn pion_c_cb() -> Int64 = "pion_c_cb" {
+  42L
+}
+
+test "t_cb" {
+  if (unsafe { c_call_pion() }) != 52L { panic("bad") }
+}
+
+test "t_other" {
+  if mid::mid_val() != 6L { panic("bad") }
+}'
+nat_case "$NAT_CLEAN_C" "pub let LAYER_K : Int64 = 5L
+pub fn dep_val() -> Int { 7 }" "$NAT_MAIN_MID" "pub let LAYER_K : Int64 = 6L
+pub fn dep_val() -> Int { 7 }"
+nat_check nonzero 1 "t_other"
+
+# (k) Clean stub, the `extern "C" fn` callback C calls reads the edited constant ->
+# the callback root carries it to every test of the link; t_cb goes red.
+NAT_MAIN_KCB='import "depc"
+
+extern "C" fn c_call_pion() -> Int64 = "c_call_pion"
+
+pub extern "C" fn pion_c_cb() -> Int64 = "pion_c_cb" {
+  depc::CB_K
+}
+
+test "t_cb" {
+  if (unsafe { c_call_pion() }) != 52L { panic("bad") }
+}
+
+test "t_other" {
+  if 1 + 1 != 2 { panic("bad") }
+}'
+nat_case "$NAT_CLEAN_C" "pub let LAYER_K : Int64 = 5L
+pub let CB_K : Int64 = 42L
+pub fn dep_val() -> Int { 7 }" "$NAT_MAIN_KCB" "pub let LAYER_K : Int64 = 5L
+pub let CB_K : Int64 = 43L
+pub fn dep_val() -> Int { 7 }"
+nat_check nonzero 2 "t_cb,t_other"
+
+# (l) Clean stub, edit a constant read only by another top-level `let`'s run-time
+# initializer (no test reads either) -> the init order root selects every test.
+NAT_MAIN_PURE='import "depc"
+
+extern "C" fn c_call_pion() -> Int64 = "c_call_pion"
+
+pub extern "C" fn pion_c_cb() -> Int64 = "pion_c_cb" {
+  42L
+}
+
+test "t_cb" {
+  if (unsafe { c_call_pion() }) != 52L { panic("bad") }
+}
+
+test "t_other" {
+  if 1 + 1 != 2 { panic("bad") }
+}'
+nat_case "$NAT_CLEAN_C" "pub let LAYER_K : Int64 = 5L
+let INIT_K : Int64 = 3L
+let INIT_TABLE : Array[Int64] = [INIT_K, 2L]
+pub fn dep_val() -> Int { 7 }" "$NAT_MAIN_PURE" "pub let LAYER_K : Int64 = 5L
+let INIT_K : Int64 = 4L
+let INIT_TABLE : Array[Int64] = [INIT_K, 2L]
+pub fn dep_val() -> Int { 7 }"
+nat_check 0 2 "t_cb,t_other"
+
+# (m) Clean stub, but a `[link].objects` archive holds a GCC slim LTO object
+# (`-flto`) that names the symbol only in a string. The string is compressed, so
+# the LTO section names alone must restore the internal roots. Nothing pulls the
+# member in: lld cannot link GCC LTO objects. Linux only, where `cc` is GCC (the
+# LLVM bitcode rule is in the core unit tests).
+if [ "$(uname -s)" = Linux ]; then
+  printf 'const char *app_c_lookup_key = "%s";\n' "$EXP_DATA_SYM" > "$NAT/app_c/lookup.c"
+  "${CC:-cc}" -flto -c "$NAT/app_c/lookup.c" -o "$NAT/app_c/lookup.o"
+  ar rcs "$NAT/app_c/liblookup.a" "$NAT/app_c/lookup.o"
+  printf 'objects = ["liblookup.a"]\n' >> "$NAT/app_c/pion.toml"
+  NAT_LAYER="pub let LAYER_K : Int64 = 5L"  # `mid` reads it
+  rm -f "$NAT_SNAP"  # `--write-reach` never replaces a file once `objects` is set
+  nat_case "$NAT_CLEAN_C" "$NAT_LAYER
+$(nat_depc 10L)" "$NAT_MAIN_CB" "$NAT_LAYER
+$(nat_depc 30L)"
+  nat_check 0 2 "t_cb,t_other"
+  # The same archive without LTO data (and without the name) is no match.
+  printf 'const char *app_c_lookup_key = "plain";\n' > "$NAT/app_c/lookup.c"
+  "${CC:-cc}" -fno-lto -c "$NAT/app_c/lookup.c" -o "$NAT/app_c/lookup.o"
+  rm -f "$NAT/app_c/liblookup.a"
+  ar rcs "$NAT/app_c/liblookup.a" "$NAT/app_c/lookup.o"
+  rm -f "$NAT_SNAP"  # `--write-reach` never replaces a file once `objects` is set
+  nat_case "$NAT_CLEAN_C" "$NAT_LAYER
+$(nat_depc 10L)" "$NAT_MAIN_CB" "$NAT_LAYER
+$(nat_depc 30L)"
+  nat_check 0 0 ""
+fi
 
 # ==============================================================================
 echo "=== [7/7] R1 regressions: C transitive header, include_str embed, -Wl,--whole-archive, duplicate multi-root names ==="

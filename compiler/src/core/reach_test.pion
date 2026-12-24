@@ -320,21 +320,24 @@ test "reach: opaque native C export roots (including pion_* prefix) and export d
     #|}
     #|
   let csyms = ["pion_user_cb"]
-  let run_fp = fn(ssa : String) -> String {
+  let run_fp = fn(ssa : String, cstub_hit : Bool) -> String {
     let u = reach_scan_ssa(ssa, "kc", exported_c_syms=csyms)
     let bu = [ReachBoundUnit::{ stable_pkg_id: "p", logical_unit_id: "testobj", chunk_idx: 0, unit: u }]
-    match reach_compute_pkg_fingerprints(bu, 0, ["t0"], true, [], false) {
+    match reach_compute_pkg_fingerprints(bu, 0, ["t0"], true, [], false, cstub_ref_internal=cstub_hit) {
       Ok(v) => v.test_fps[0]
       Err(e) => panic(e)
     }
   }
-  let fp0 = run_fp(ssa0)
-  let fp_cb = run_fp(ssa_cb_mod)
-  let fp_data = run_fp(ssa_data_mod)
-  let fp_unrel = run_fp(ssa_unrel_mod)
+  let fp0 = run_fp(ssa0, false)
+  let fp_cb = run_fp(ssa_cb_mod, false)
+  let fp_data = run_fp(ssa_data_mod, false)
+  let fp_unrel = run_fp(ssa_unrel_mod, false)
   assert_true(fp0 != fp_cb, "pion_* extern C callback change must alter test_fp")
-  assert_true(fp0 != fp_data, "export data change under opaque native must alter test_fp")
+  assert_eq(fp0, fp_data)
   assert_eq(fp0, fp_unrel)
+  let fp0_fb = run_fp(ssa0, true)
+  let fp_data_fb = run_fp(ssa_data_mod, true)
+  assert_true(fp0_fb != fp_data_fb, "export data change under C-stub fallback must alter test_fp")
 
   // Incomplete opaque native exports -> fail-closed.
   let u0 = reach_scan_ssa(ssa0, "kc", exported_c_syms=csyms)
@@ -1108,22 +1111,23 @@ test "reach: opaque native excludes chunk-promoted hidden data roots but preserv
     #|    ret 0
     #|}
     #|
-  let run_opaque_fp = fn(ssa : String) -> String {
+  let run_opaque_fp = fn(ssa : String, cstub_hit : Bool) -> String {
     let u = reach_scan_ssa(ssa, "ko")
     let bu = [ReachBoundUnit::{ stable_pkg_id: "p", logical_unit_id: "testobj", chunk_idx: 0, unit: u }]
-    match reach_compute_pkg_fingerprints(bu, 0, ["t0"], true, [], false) {
+    match reach_compute_pkg_fingerprints(bu, 0, ["t0"], true, [], false, cstub_ref_internal=cstub_hit) {
       Ok(v) => v.test_fps[0]
       Err(e) => panic("unexpected err: " + e)
     }
   }
-  let fp_base = run_opaque_fp(ssa_base)
-  let fp_unreached_mod = run_opaque_fp(ssa_unreached_str_mod)
-  let fp_exported_mod = run_opaque_fp(ssa_exported_str_mod)
+  let fp_base = run_opaque_fp(ssa_base, true)
+  let fp_unreached_mod = run_opaque_fp(ssa_unreached_str_mod, true)
+  let fp_exported_mod = run_opaque_fp(ssa_exported_str_mod, true)
   assert_eq(fp_base, fp_unreached_mod)
   assert_true(
     fp_base != fp_exported_mod,
     "chunk-promoted data referenced by real export data must still propagate under opaque native",
   )
+  assert_eq(run_opaque_fp(ssa_base, false), run_opaque_fp(ssa_exported_str_mod, false))
 }
 
 ///|
@@ -2138,4 +2142,122 @@ test "reach: reach_decode_snap_json decodes UTF-16 surrogate pairs and rejects l
     }
     bi = bi + 1
   }
+}
+
+///|
+test "reach: internal export data is a native root only when a native object may name it" {
+  let dep_v1 =
+    #|export data $pion_pkg_dep_const_x = align 8 { l 100 }
+    #|export data $pion_const_y = align 8 { l 10 }
+    #|export data $pion_consts_inited = align 4 { z 4 }
+    #|export data $pion_pkg_u1234abcd_internal = align 8 { l 1 }
+    #|export data $dead_pub_data = align 8 { l 1 }
+    #|export function l $dead_c_cb() {
+    #|@start
+    #|    ret 1
+    #|}
+    #|
+  let dep_v2_internal =
+    #|export data $pion_pkg_dep_const_x = align 8 { l 999 }
+    #|export data $pion_const_y = align 8 { l 20 }
+    #|export data $pion_consts_inited = align 4 { w 1 }
+    #|export data $pion_pkg_u1234abcd_internal = align 8 { l 2 }
+    #|export data $dead_pub_data = align 8 { l 1 }
+    #|export function l $dead_c_cb() {
+    #|@start
+    #|    ret 1
+    #|}
+    #|
+  let dep_v3_noninternal =
+    #|export data $pion_pkg_dep_const_x = align 8 { l 100 }
+    #|export data $pion_const_y = align 8 { l 10 }
+    #|export data $pion_consts_inited = align 4 { z 4 }
+    #|export data $pion_pkg_u1234abcd_internal = align 8 { l 1 }
+    #|export data $dead_pub_data = align 8 { l 2 }
+    #|export function l $dead_c_cb() {
+    #|@start
+    #|    ret 1
+    #|}
+    #|
+  let dep_v4_c_cb =
+    #|export data $pion_pkg_dep_const_x = align 8 { l 100 }
+    #|export data $pion_const_y = align 8 { l 10 }
+    #|export data $pion_consts_inited = align 4 { z 4 }
+    #|export data $pion_pkg_u1234abcd_internal = align 8 { l 1 }
+    #|export data $dead_pub_data = align 8 { l 1 }
+    #|export function l $dead_c_cb() {
+    #|@start
+    #|    ret 2
+    #|}
+    #|
+  let tsym = reach_test_fn_sym_single("t0")
+  let test_ssa = "export function w $main() {\n@start\n    %r =w call $" +
+    tsym +
+    "()\n    ret %r\n}\nfunction w $" +
+    tsym +
+    "() {\n@start\n    ret 0\n}\n"
+  let mk_dep = fn(ssa : String, k : String) -> ReachBoundUnit {
+    let u = reach_scan_ssa(ssa, k, exported_c_syms=["dead_c_cb"])
+    ReachBoundUnit::{ stable_pkg_id: "dep", logical_unit_id: "pkg", chunk_idx: 0, unit: u }
+  }
+  let t_unit = ReachBoundUnit::{
+    stable_pkg_id: "app",
+    logical_unit_id: "testobj",
+    chunk_idx: 0,
+    unit: reach_scan_ssa(test_ssa, "kt"),
+  }
+  let stats : Array[Int] = [0, 0, 0]
+  let a1 = match reach_compute_pkg_fingerprints([mk_dep(dep_v1, "k1"), t_unit], 1, ["t0"], true, [], false, cstub_ref_internal=false, out_stats=stats) {
+    Ok(v) => v
+    Err(e) => panic(e)
+  }
+  assert_eq(stats[0], 1)
+  assert_eq(stats[1], 3)
+  assert_eq(stats[2], 1)
+  let a2 = match reach_compute_pkg_fingerprints([mk_dep(dep_v2_internal, "k2"), t_unit], 1, ["t0"], true, [], false, cstub_ref_internal=false) {
+    Ok(v) => v
+    Err(e) => panic(e)
+  }
+  let a3 = match reach_compute_pkg_fingerprints([mk_dep(dep_v3_noninternal, "k3"), t_unit], 1, ["t0"], true, [], false, cstub_ref_internal=false) {
+    Ok(v) => v
+    Err(e) => panic(e)
+  }
+  let a4 = match reach_compute_pkg_fingerprints([mk_dep(dep_v4_c_cb, "k4"), t_unit], 1, ["t0"], true, [], false, cstub_ref_internal=false) {
+    Ok(v) => v
+    Err(e) => panic(e)
+  }
+  assert_eq(a1.test_fps[0], a2.test_fps[0])
+  assert_true(a1.test_fps[0] != a3.test_fps[0], "non-internal export data must still affect test_fp")
+  assert_true(a1.test_fps[0] != a4.test_fps[0], "c_export_syms must still affect test_fp")
+  let f1 = match reach_compute_pkg_fingerprints([mk_dep(dep_v1, "k1"), t_unit], 1, ["t0"], true, [], false, cstub_ref_internal=true) {
+    Ok(v) => v
+    Err(e) => panic(e)
+  }
+  let f2 = match reach_compute_pkg_fingerprints([mk_dep(dep_v2_internal, "k2"), t_unit], 1, ["t0"], true, [], false, cstub_ref_internal=true) {
+    Ok(v) => v
+    Err(e) => panic(e)
+  }
+  assert_true(f1.test_fps[0] != f2.test_fps[0], "fallback must restore internal export data roots")
+  assert_true(!reach_bytes_may_name_internal_sym("clean object bytes".to_bytes()), "clean bytes")
+  assert_true(!reach_bytes_may_name_internal_sym("pion_pkg_u1234abcd_helper".to_bytes()), "chunk-promoted excluded")
+  assert_true(reach_bytes_may_name_internal_sym("_pion_pkg_dep_const_x".to_bytes()), "mach-o leading underscore")
+  assert_true(reach_bytes_may_name_internal_sym("dlsym:pion_pkg_0L9_demo_ulib_uinit_consts".to_bytes()), "dlsym key inside a longer string")
+  assert_true(reach_bytes_may_name_internal_sym("pion_const_foo".to_bytes()), "pion_const_ substring")
+  assert_true(reach_bytes_may_name_internal_sym("pion_consts_inited".to_bytes()), "pion_consts_inited substring")
+  assert_true(reach_bytes_may_name_internal_sym("pion_pkg_".to_bytes()), "short dlsym prefix")
+
+  // LTO data hides string literals: its presence alone counts, at any offset.
+  let around = fn(magic : Array[Int]) -> Bytes {
+    let b = Bytes::new(64)
+    let mut mi = 0
+    while mi < magic.length() {
+      b[24 + mi] = magic[mi].to_byte()
+      mi = mi + 1
+    }
+    b
+  }
+  assert_true(reach_bytes_may_name_internal_sym(".gnu.lto_.decls.0123456789abcdef".to_bytes()), "GCC LTO section")
+  assert_true(!reach_bytes_may_name_internal_sym(".gnu.linkonce.t.f .gnu.hash".to_bytes()), "other .gnu sections")
+  assert_true(reach_bytes_may_name_internal_sym(around([0x42, 0x43, 0xC0, 0xDE])), "LLVM bitcode in an archive or wrapper")
+  assert_true(!reach_bytes_may_name_internal_sym(around([0x42, 0x43, 0xC0, 0xDF])), "not the bitcode magic")
 }
