@@ -482,6 +482,13 @@ PION_RT_SHARED_FN PION_NOINLINE PION_COLD PION_MINSIZE void pion_rt_free(void *p
 }
 #endif
 
+static PION_NOINLINE PION_COLD PION_MINSIZE void *pion_heap_alloc(size_t bytes, int zero) {
+    pion_heap_charge(bytes);
+    void *p = zero ? PION_RT_CALLOC(1, bytes) : PION_RT_MALLOC(bytes);
+    if (__builtin_expect(!p, 0)) pion_oom();
+    return p;
+}
+
 /* What the thread-exit hook needs, on the heap: macOS may free the
  * _Thread_local block before other pthread key destructors run. */
 typedef struct PionThreadExit {
@@ -1836,11 +1843,7 @@ static PION_NOINLINE PION_COLD PION_MINSIZE PionHeader *pion_slab_alloc_slow(Pio
 #else
     uint32_t slot_sz = pion_slab_sizes[cls];
     if (__builtin_expect((uintptr_t)s->chunk_end - (uintptr_t)s->chunk_cur < slot_sz, 0)) {
-        pion_heap_charge(PION_SLAB_CHUNK_BYTES);
-        char *chunk = (char *)PION_RT_MALLOC(PION_SLAB_CHUNK_BYTES);
-        if (__builtin_expect(!chunk, 0)) {
-            pion_oom();
-        }
+        char *chunk = (char *)pion_heap_alloc(PION_SLAB_CHUNK_BYTES, 0);
 #ifdef PION_PROF
         pion_prof_on_reserved_add(PION_SLAB_CHUNK_BYTES);
 #endif
@@ -1880,11 +1883,7 @@ static PION_COLD PION_MINSIZE void *pion_med_alloc(uint32_t mcls) {
         atomic_store_explicit(&s->med_count[mcls], (uint8_t)(cnt - 1u), memory_order_relaxed);
     } else {
         size_t sz = (size_t)PION_MED_BASE_BYTES << mcls;
-        pion_heap_charge(sz);
-        mp = PION_RT_MALLOC(sz);
-        if (__builtin_expect(!mp, 0)) {
-            pion_oom();
-        }
+        mp = pion_heap_alloc(sz, 0);
 #ifdef PION_PROF
         pion_prof_on_reserved_add(sz);
 #endif
@@ -2366,13 +2365,12 @@ static PION_NOINLINE PION_MINSIZE void *pion_slab_raw_alloc_slow(size_t bytes, i
 #endif
 #ifdef PION_LARGE_VM
     void *p = pion_large_vm_op(zero ? PION_LVM_OP_ALLOC_ZERO : PION_LVM_OP_ALLOC, bytes);
-#else
-    pion_heap_charge(bytes);
-    void *p = zero ? PION_RT_CALLOC(1, bytes) : PION_RT_MALLOC(bytes);
-#endif
     if (__builtin_expect(!p, 0)) {
         pion_oom();
     }
+#else
+    void *p = pion_heap_alloc(bytes, zero);
+#endif
 #if defined(PION_PROF) && !defined(PION_LARGE_VM)
     /* Large-VM blocks count as reserved from mmap to munmap (cached included). */
     pion_prof_on_reserved_add(bytes);
@@ -2572,31 +2570,35 @@ static PION_NOINLINE PION_MINSIZE void *pion_alloc_uninit_slow(
 #endif
     {
         size_t total = sizeof(PionHeader) + (size_t)payload_size;
+        int is_med = 0;
 #if PION_USE_SLAB
-        if (total <= PION_MED_MAX_BYTES) {
-            hdr = (PionHeader *)pion_slab_raw_alloc_slow(total, 0);
+        is_med = (total <= PION_MED_MAX_BYTES);
+        if (is_med) {
             uint32_t mcls = pion_med_cls_for(total);
             flags = (uint16_t)(PION_FLAG_MED_CACHE | (mcls << PION_FLAG_MED_CLS_SHIFT));
 #ifdef PION_PROF
             prof_alloc_bytes = (size_t)PION_MED_BASE_BYTES << mcls;
 #endif
-        } else
+        }
 #endif
-        {
-#if defined(PION_LARGE_VM) || defined(PION_TEST_NO_SLAB) || defined(PION_MODEL_CHECK) || (SIZE_MAX <= 0xFFFFFFFFu)
-            hdr = (PionHeader *)pion_slab_raw_alloc_slow(total, 0);
-#else
+#if !(defined(PION_LARGE_VM) || defined(PION_TEST_NO_SLAB) || defined(PION_MODEL_CHECK) || (SIZE_MAX <= 0xFFFFFFFFu))
+        if (!is_med) {
             if (__builtin_expect(total > SIZE_MAX - 16u, 0)) pion_oom();
             total += 16u;
-            char *raw = (char *)pion_slab_raw_alloc_slow(total, 0);
+        }
+#endif
+        char *raw = (char *)pion_slab_raw_alloc_slow(total, 0);
+        if (!is_med) {
+#if !(defined(PION_LARGE_VM) || defined(PION_TEST_NO_SLAB) || defined(PION_MODEL_CHECK) || (SIZE_MAX <= 0xFFFFFFFFu))
             *(size_t *)raw = total;
-            hdr = (PionHeader *)(raw + 16);
+            raw += 16;
 #endif
 #ifdef PION_PROF
             prof_alloc_bytes = total;
             prof_is_large = 1;
 #endif
         }
+        hdr = (PionHeader *)raw;
     }
     uint16_t extra_flags = (uint16_t)(type_tag & (PION_FLAG_DROP_MASK | PION_FLAG_DROP_OPS));
     uint16_t raw_tag = (uint16_t)(type_tag & (uint16_t)~(PION_FLAG_DROP_MASK | PION_FLAG_DROP_OPS));
@@ -4253,101 +4255,54 @@ static inline int pion_clz64(uint64_t x) {
 #endif
 }
 
-/* Shared compressed 2-level 128-bit 5^q table for q in [-348, 324] (901 B).
- * Used by both Schubfach shortest formatting and Eisel-Lemire fast parsing. */
-static const uint64_t kPionPow5Coarse[43][2] = {
-    { 0xcd42a11346f34f7dULL, 0x0092757bf2623727ULL }, /* 5^-352 */
-    { 0xe3e27a444d8d98b7ULL, 0xfd1b1b2308169b25ULL }, /* 5^-336 */
-    { 0xfd00b897478238d0ULL, 0x8920b098955522b4ULL }, /* 5^-320 */
-    { 0x8c71dcd9ba0b4925ULL, 0x9ff0c08b7f1d0b14ULL }, /* 5^-304 */
-    { 0x9becce62836ac577ULL, 0x4ee367f9430aec32ULL }, /* 5^-288 */
-    { 0xad1c8eab5ee43b66ULL, 0xda3243650005eecfULL }, /* 5^-272 */
-    { 0xc0314325637a1939ULL, 0xfa911155fefb5308ULL }, /* 5^-256 */
-    { 0xd5605fcdcf32e1d6ULL, 0xfb1e4a9a90880a64ULL }, /* 5^-240 */
-    { 0xece53cec4a314ebdULL, 0xa4f8bf5635246428ULL }, /* 5^-224 */
-    { 0x8380dea93da4bc60ULL, 0x4247cb9e59f71e6dULL }, /* 5^-208 */
-    { 0x91ff83775423cc06ULL, 0x7b6306a34627ddcfULL }, /* 5^-192 */
-    { 0xa21727db38cb002fULL, 0xb8ada00e5a506a7cULL }, /* 5^-176 */
-    { 0xb3f4e093db73a093ULL, 0x59ed216765690f56ULL }, /* 5^-160 */
-    { 0xc7caba6e7c5382c8ULL, 0xfe64a52ee96b8fc0ULL }, /* 5^-144 */
-    { 0xddd0467c64bce4a0ULL, 0xac7cb3f6d05ddbdeULL }, /* 5^-128 */
-    { 0xf64335bcf065d37dULL, 0x4d4617b5ff4a16d5ULL }, /* 5^-112 */
-    { 0x88b402f7fd75539bULL, 0x11dbcb0218ebb414ULL }, /* 5^-96 */
-    { 0x97c560ba6b0919a5ULL, 0xdccd879fc967d41aULL }, /* 5^-80 */
-    { 0xa87fea27a539e9a5ULL, 0x3f2398d747b36224ULL }, /* 5^-64 */
-    { 0xbb127c53b17ec159ULL, 0x5560c018580d5d52ULL }, /* 5^-48 */
-    { 0xcfb11ead453994baULL, 0x67de18eda5814af2ULL }, /* 5^-32 */
-    { 0xe69594bec44de15bULL, 0x4c2ebe687989a9b3ULL }, /* 5^-16 */
-    { 0x8000000000000000ULL, 0x0000000000000000ULL }, /* 5^0 */
-    { 0x8e1bc9bf04000000ULL, 0x0000000000000000ULL }, /* 5^16 */
-    { 0x9dc5ada82b70b59dULL, 0xf020000000000000ULL }, /* 5^32 */
-    { 0xaf298d050e4395d6ULL, 0x9670b12b7f410000ULL }, /* 5^48 */
-    { 0xc2781f49ffcfa6d5ULL, 0x3cbf6b71c76b25fbULL }, /* 5^64 */
-    { 0xd7e77a8f87daf7fbULL, 0xdc33745ec97be906ULL }, /* 5^80 */
-    { 0xefb3ab16c59b14a2ULL, 0xc5cfe94ef3ea101eULL }, /* 5^96 */
-    { 0x850fadc09923329eULL, 0x03e2cf6bc604ddb0ULL }, /* 5^112 */
-    { 0x93ba47c980e98cdfULL, 0xc66f336c36b10137ULL }, /* 5^128 */
-    { 0xa402b9c5a8d3a6e7ULL, 0x5f16206c9c6209a6ULL }, /* 5^144 */
-    { 0xb616a12b7fe617aaULL, 0x577b986b314d6009ULL }, /* 5^160 */
-    { 0xca28a291859bbf93ULL, 0x7d7b8f7503cfdcfeULL }, /* 5^176 */
-    { 0xe070f78d3927556aULL, 0x85bbe253f47b1417ULL }, /* 5^192 */
-    { 0xf92e0c3537826145ULL, 0xa7709a56ccdf8a82ULL }, /* 5^208 */
-    { 0x8a5296ffe33cc92fULL, 0x82bd6b70d99aaa6fULL }, /* 5^224 */
-    { 0x9991a6f3d6bf1765ULL, 0xacca6da1e0a8ef29ULL }, /* 5^240 */
-    { 0xaa7eebfb9df9de8dULL, 0xddbb901b98feeab7ULL }, /* 5^256 */
-    { 0xbd49d14aa79dbc82ULL, 0x4b2d8644d8a74e18ULL }, /* 5^272 */
-    { 0xd226fc195c6a2f8cULL, 0x73832eec6fff3111ULL }, /* 5^288 */
-    { 0xe950df20247c83fdULL, 0x47c6b82ef32a2069ULL }, /* 5^304 */
-    { 0x81842f29f2cce375ULL, 0xe6a1158300d46640ULL }, /* 5^320 */
-};
-
-static const uint64_t kPionPow5Fine[16] = {
-    1ULL, 5ULL, 25ULL, 125ULL,
-    625ULL, 3125ULL, 15625ULL, 78125ULL,
-    390625ULL, 1953125ULL, 9765625ULL, 48828125ULL,
-    244140625ULL, 1220703125ULL, 6103515625ULL, 30517578125ULL,
-};
-
-static const uint8_t kPionPow5Corr[85] = {
-    0x36u, 0x4au, 0x00u, 0xc0u, 0x5eu, 0xccu, 0xefu, 0xe1u, 0xf6u, 0x0eu, 0x00u, 0x80u,
-    0xe1u, 0xa7u, 0xf7u, 0x0bu, 0x00u, 0x43u, 0xa4u, 0x0du, 0xc2u, 0xa0u, 0xffu, 0xaeu,
-    0xe1u, 0x81u, 0x71u, 0xebu, 0x3eu, 0x0bu, 0x88u, 0x0du, 0xe0u, 0x0bu, 0x00u, 0x00u,
-    0x81u, 0x01u, 0x40u, 0x00u, 0x00u, 0xe0u, 0x34u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u,
-    0x00u, 0x00u, 0x00u, 0x20u, 0x29u, 0x84u, 0x01u, 0x03u, 0x06u, 0x84u, 0xceu, 0x0fu,
-    0x00u, 0x00u, 0x02u, 0x00u, 0x01u, 0x64u, 0xfbu, 0x49u, 0x08u, 0x80u, 0xa1u, 0xecu,
-    0xffu, 0x05u, 0x00u, 0xe0u, 0xc3u, 0x46u, 0xc6u, 0xa7u, 0xb9u, 0x0fu, 0x34u, 0x0cu,
-    0x00u,
-};
-
-/* Exact floor(5^q * 2^s) normalized to [2^127, 2^128) for q in [-348, 324]. */
-static PION_NOINLINE PION_HOT PionU128 pion_pow5_128_floor(int32_t q) {
-    if (__builtin_expect((uint32_t)q < 16u, 0)) {
-        uint64_t f = kPionPow5Fine[q];
-        PionU128 r = { f << pion_clz64(f), 0ULL };
-        return r;
+/* Exact floor(5^q * 2^s) normalized to [2^127, 2^128) for q in [-348, 324].
+ * Derived from four 192-bit floor seeds (-348, -186, -27, 162; 0 is 2^191)
+ * with <= 6 steps of 5^27 (max 1 step on [-27, 27]); bit-exact over the full
+ * range while keeping read-only tables at 104 B (down from 901 B). */
+static PION_NOINLINE PION_MINSIZE PionU128 pion_pow5_128_floor(int32_t q) {
+    static const uint64_t kSeeds[4][3] = {
+        { 0xfa8fd5a0081c0288ULL, 0x1732c869cd60e453ULL, 0xb03a73cf2ab376f2ULL }, /* 5^-348 */
+        { 0x8b3c113c38f9f37eULL, 0xde83bc408dd3dd04ULL, 0x9826023bbfa880caULL }, /* 5^-186 */
+        { 0x9e74d1b791e07e48ULL, 0x775ea264cf55347dULL, 0xca49f1c05120c9c7ULL }, /* 5^-27  */
+        { 0x8e41ade9fbebc27dULL, 0x14588f13be847307ULL, 0x23bd6a2059c002f5ULL }, /* 5^162  */
+    };
+    static const int16_t kBase[4] = { -348, -186, -27, 162 };
+    uint64_t w[3];
+    uint32_t r;
+    if (q >= 0 && q < 162) {
+        w[0] = 1ULL << 63; w[1] = 0ULL; w[2] = 0ULL;
+        r = (uint32_t)q;
+    } else {
+        int32_t si = (q >= 162) ? 3 : (q >= -27) ? 2 : (q >= -186) ? 1 : 0;
+        w[0] = kSeeds[si][0]; w[1] = kSeeds[si][1]; w[2] = kSeeds[si][2];
+        r = (uint32_t)(q - kBase[si]);
     }
-    int32_t idx = q + 352;
-    int32_t ci = idx >> 4;
-    int32_t fi = idx & 15;
-    uint64_t hi = kPionPow5Coarse[ci][0];
-    uint64_t lo = kPionPow5Coarse[ci][1];
-    if (fi != 0) {
-        uint64_t f = kPionPow5Fine[fi];
-        PionU128 ph = pion_umul128(hi, f);
-        PionU128 pl = pion_umul128(lo, f);
-        ph.lo += pl.hi;
-        if (ph.lo < pl.hi) ph.hi++;
-        int sh = 64 - pion_clz64(ph.hi);
-        hi = (ph.hi << (64 - sh)) | (ph.lo >> sh);
-        lo = (ph.lo << (64 - sh)) | (pl.lo >> sh);
-        int32_t qi = q + 348;
-        uint64_t corr = (uint64_t)((kPionPow5Corr[qi >> 3] >> (qi & 7)) & 1u);
-        if (q == -233 || q == -174 || q == 239 || q == 298) corr = 2u;
-        lo += corr;
-        if (lo < corr) hi++;
+    while (r > 0u) {
+        uint64_t f = 7450580596923828125ULL; /* 5^27 */
+        if (r < 27u) {
+            f = 1ULL;
+            for (uint64_t b = 5ULL; ; b *= b) {
+                if (r & 1u) f *= b;
+                r >>= 1;
+                if (!r) break;
+            }
+        } else {
+            r -= 27u;
+        }
+        PionU128 p0 = pion_umul128(w[2], f);
+        PionU128 p1 = pion_umul128(w[1], f);
+        p1.lo += p0.hi;
+        if (p1.lo < p0.hi) p1.hi++;
+        PionU128 p2 = pion_umul128(w[0], f);
+        p2.lo += p1.hi;
+        if (p2.lo < p1.hi) p2.hi++;
+        int sh = 64 - pion_clz64(p2.hi);
+        w[0] = (p2.hi << (64 - sh)) | (p2.lo >> sh);
+        w[1] = (p2.lo << (64 - sh)) | (p1.lo >> sh);
+        w[2] = (p1.lo << (64 - sh)) | (p0.lo >> sh);
     }
-    PionU128 r = { hi, lo };
-    return r;
+    PionU128 out = { w[0], w[1] };
+    return out;
 }
 
 static inline uint64_t pion_schubfach_rop(PionU128 g, uint64_t cp) {
@@ -4360,7 +4315,7 @@ static inline uint64_t pion_schubfach_rop(PionU128 g, uint64_t cp) {
 
 /* Shortest round-trip IEEE-754 double formatter (Schubfach).
  * Writes into `buf` (caller must provide >= 48 bytes), NUL-terminates, returns length. */
-static PION_NOINLINE PION_MINSIZE_OS int pion_fmt_double_buf(double v, char *buf) {
+static PION_NOINLINE PION_MINSIZE int pion_fmt_double_buf(double v, char *buf) {
     uint64_t bits;
     memcpy(&bits, &v, sizeof(bits));
     uint64_t neg = bits >> 63;
@@ -4535,39 +4490,33 @@ static PION_NOINLINE PION_MINSIZE double pion_parse_double_span(const char *p, s
     else if (p[i] == '+') { i++; }
     if (i >= len) return 0.0;
 
-    size_t dstart = i;
     uint64_t w = 0;
     int truncated = 0;
     int64_t exp_adj = 0;
-
-    while (i < len && (unsigned char)(p[i] - '0') <= 9u) {
-        uint32_t d = (uint32_t)(p[i] - '0');
-        if (w < 1000000000000000000ULL) {
-            w = w * 10ULL + d;
-        } else {
-            if (d != 0) truncated = 1;
-            if (exp_adj < 1000000LL) exp_adj++;
-            else truncated = 1;
+    int saw_digit = 0;
+    for (int frac = 0; frac < 2; frac++) {
+        if (frac) {
+            if (i >= len || p[i] != '.') break;
+            i++;
         }
-        i++;
-    }
-    int saw_digit = (i > dstart);
-
-    if (i < len && p[i] == '.') {
-        i++;
-        size_t fstart = i;
         while (i < len && (unsigned char)(p[i] - '0') <= 9u) {
+            saw_digit = 1;
             uint32_t d = (uint32_t)(p[i] - '0');
             if (w < 1000000000000000000ULL) {
                 w = w * 10ULL + d;
-                if (exp_adj > -1000000LL) exp_adj--;
-                else if (w != 0) truncated = 1;
+                if (frac) {
+                    if (exp_adj > -1000000LL) exp_adj--;
+                    else if (w != 0) truncated = 1;
+                }
             } else {
                 if (d != 0) truncated = 1;
+                if (!frac) {
+                    if (exp_adj < 1000000LL) exp_adj++;
+                    else truncated = 1;
+                }
             }
             i++;
         }
-        saw_digit |= (i > fstart);
     }
 
     if (!saw_digit) return 0.0;
@@ -6412,9 +6361,7 @@ PION_MINSIZE void pion_scope_spawn(void *scope_ptr, void (*fn)(void *env), void 
         pion_rc_freeze(env);
         pion_rc_inc(env);
     }
-    pion_heap_charge(sizeof(PionScopeNode));
-    PionScopeNode *node = (PionScopeNode *)PION_RT_MALLOC(sizeof(PionScopeNode));
-    if (!node) pion_oom();
+    PionScopeNode *node = (PionScopeNode *)pion_heap_alloc(sizeof(PionScopeNode), 0);
     node->next = NULL;
     node->fn = fn;
     node->env = env;
@@ -6510,9 +6457,7 @@ PION_MINSIZE void *pion_chan_new(int64_t cap, int32_t elem_is_obj) {
     c->cap = cap > 0 ? cap : 16;
     if (__builtin_expect((uint64_t)c->cap > SIZE_MAX / sizeof(int64_t), 0)) PION_FAIL(length);
     size_t bsz = (size_t)c->cap * sizeof(int64_t);
-    pion_heap_charge(bsz);
-    c->buf = (int64_t *)PION_RT_MALLOC(bsz);
-    if (!c->buf) pion_oom();
+    c->buf = (int64_t *)pion_heap_alloc(bsz, 0);
     c->elem_is_obj = elem_is_obj ? 1 : 0;
     pion_rc_freeze(c);
     return c;
@@ -7880,10 +7825,16 @@ PION_IO_FN void *pion_world_fs_read_range_nofollow(void *w_ptr, void *path_str,
     PionBytes *out = NULL;
 #ifdef _WIN32
     HANDLE h = INVALID_HANDLE_VALUE;
+#else
+    int fd = -1;
+    struct stat st;
+    const char *cpath = NULL;
+#endif
     if (expected_size < 0 || (uint64_t)offset > (uint64_t)expected_size ||
         (uint64_t)length > (uint64_t)(expected_size - offset)) {
         goto changed;
     }
+#ifdef _WIN32
     /* Open the link itself (never its target), then check the opened object:
      * no TOCTOU window between the check and the read. */
     wchar_t wb[PION_WBUF];
@@ -7919,12 +7870,8 @@ changed:
     if (out) pion_rc_dec(out);
     return pion_str_from_cstr("changed", 7);
 #else
-    int fd = -1;
-    struct stat st;
-    const char *cpath = pion_path_cstr(path_str);
-    if (!cpath || expected_size < 0 || (uint64_t)offset > (uint64_t)expected_size ||
-        (uint64_t)length > (uint64_t)(expected_size - offset) ||
-        lstat(cpath, &st) != 0 || !pion_stat_is_reg_size(&st, expected_size)) {
+    cpath = pion_path_cstr(path_str);
+    if (!cpath || lstat(cpath, &st) != 0 || !pion_stat_is_reg_size(&st, expected_size)) {
         goto changed;
     }
     fd = open(cpath, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
