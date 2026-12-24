@@ -426,6 +426,74 @@ fn tc_push_custom_eq_cross_uses(tc : TypeChecker, caller_key : String, t : Ty, s
 }
 
 ///|
+/// Whether no `Channel`/`Mutex` is written in the fields of the declared type
+/// `name` or of any type they name. Type arguments are left to
+/// `ty_has_no_shared_container`.
+fn decl_has_no_shared_container(tc : TypeChecker, name : String) -> Bool {
+  if !tc.in_pass3 { return false }
+  if tc.no_shared_container_cache.get(name) is Some(r) { return r }
+  let names = [name]
+  let seen : Map[String, Bool] = Map([(name, true)])
+  let mut i = 0
+  let mut none = true
+  while none && i < names.length() {
+    let tys : Array[Ty] = []
+    if tc_lookup_struct_info(tc, names[i]) is Some(si) { for x in si.field_tys { tys.push(x) } }
+    if tc_lookup_enum_info_qualified(tc, names[i]) is Some(ei) {
+      for v in ei.variants { for x in v.field_tys { tys.push(x) } }
+    }
+    while none && tys.length() > 0 {
+      match tys.pop() {
+        Some(TChannel(_)) | Some(TMutex(_)) => none = false
+        Some(TArray(e)) | Some(TFixedArray(e)) | Some(TImmArray(e)) | Some(TOption(e)) | Some(TStrong(e)) | Some(TWeak(e)) => tys.push(e)
+        Some(TMap(a, b)) | Some(TResult(a, b)) => { tys.push(a); tys.push(b) }
+        Some(TFn(ps, ret)) => { for x in ps { tys.push(x) }; tys.push(ret) }
+        Some(TTuple(es)) => { for x in es { tys.push(x) } }
+        Some(TStruct(n, args)) | Some(TEnum(n, args)) => {
+          for x in args { tys.push(x) }
+          if tc.no_shared_container_cache.get(n) is Some(r) {
+            none = r
+          } else if !seen.contains(n) {
+            seen.set(n, true)
+            names.push(n)
+          }
+        }
+        _ => ()
+      }
+    }
+    i = i + 1
+  }
+  // Every type reached is as clean as `name`; only `name` is known to hold one.
+  if none { for n in names { tc.no_shared_container_cache.set(n, true) } } else { tc.no_shared_container_cache.set(name, false) }
+  none
+}
+
+///|
+/// Whether no `Channel`/`Mutex` can be reached from `t`: none in it, in its type
+/// arguments, or in the fields of any declared type either names.
+fn ty_has_no_shared_container(tc : TypeChecker, t : Ty) -> Bool {
+  match t {
+    TChannel(_) | TMutex(_) => false
+    TArray(e) | TFixedArray(e) | TImmArray(e) | TOption(e) | TStrong(e) | TWeak(e) => ty_has_no_shared_container(tc, e)
+    TMap(a, b) | TResult(a, b) => ty_has_no_shared_container(tc, a) && ty_has_no_shared_container(tc, b)
+    TFn(ps, ret) => {
+      for p in ps { if !ty_has_no_shared_container(tc, p) { return false } }
+      ty_has_no_shared_container(tc, ret)
+    }
+    TTuple(es) => {
+      for e in es { if !ty_has_no_shared_container(tc, e) { return false } }
+      true
+    }
+    TStruct(name, args) | TEnum(name, args) => {
+      if !decl_has_no_shared_container(tc, name) { return false }
+      for a in args { if !ty_has_no_shared_container(tc, a) { return false } }
+      true
+    }
+    _ => true
+  }
+}
+
+///|
 /// Check shared containers even when an annotation or a constructor did not
 /// supply their final element type at the point where it was first checked.
 fn check_shared_containers_in_ty(tc : TypeChecker, t : Ty, sp : Span, seen : Map[String, Bool], active~ : Map[String, Bool] = Map([])) -> Unit {
@@ -447,6 +515,11 @@ fn check_shared_containers_in_ty(tc : TypeChecker, t : Ty, sp : Span, seen : Map
       for e in es { check_shared_containers_in_ty(tc, e, sp, seen, active=active) }
     }
     TStruct(name, args) | TEnum(name, args) => {
+      // Nothing below such a type can report or record anything, so leaving it
+      // out of `seen` cannot change the walk of a type that does. A clean
+      // declaration with an unclean argument is walked in full: what it puts in
+      // `seen`, and when, decides where the `active` cut below falls.
+      if ty_has_no_shared_container(tc, t) { return }
       let key = tc_eq_ty_key(t)
       if seen.contains(key) { return }
       for arg in args { check_shared_containers_in_ty(tc, arg, sp, seen, active=active) }
