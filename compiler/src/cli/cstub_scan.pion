@@ -1,0 +1,1199 @@
+///| What a C compile reads without naming it in its depfile (`SPEC.md`, "C/C++/ObjC
+///| stub compilation"): `.incbin` and assembler `.include` files, response files,
+///| precompiled headers, and the answer of `__has_include`. A `cstub` object is
+///| published only when each of them is recorded in its manifest or absent.
+
+///|
+/// One C, C++ or Objective-C file as the scan sees it. `reason` is non-empty
+/// when the file may read something that cannot be named. An include is
+/// `(name, quoted)`; `aliases` are its macros for `__has_include`.
+struct DrvCstubScan {
+  text : Bytes
+  mut reason : String
+  mut asm : Bool
+  includes : Array[(String, Bool)]
+  /// Some `#include` of a macro.
+  mut computed : Bool
+  has_includes : Array[(String, Bool)]
+  aliases : Array[String]
+}
+
+///|
+fn drv_cstub_scan_at(b : Bytes, i : Int) -> Int {
+  if i < 0 || i >= b.length() { -1 } else { b[i].to_int() & 255 }
+}
+
+///|
+fn drv_cstub_scan_is_word(c : Int) -> Bool {
+  (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || c == 95 || (c >= 97 && c <= 122) || c >= 128
+}
+
+///|
+fn drv_cstub_scan_is_blank(c : Int) -> Bool {
+  c == 32 || c == 9 || c == 11 || c == 12 || c == 13
+}
+
+///|
+fn drv_cstub_scan_skip_blanks(b : Bytes, i : Int, step : Int) -> Int {
+  let mut p = i
+  while drv_cstub_scan_is_blank(drv_cstub_scan_at(b, p)) {
+    p = p + step
+  }
+  p
+}
+
+///|
+/// `"name"` or `<name>` at `i`, closed on the same line.
+fn drv_cstub_scan_literal(b : Bytes, i : Int) -> Option[(String, Bool)] {
+  let open = drv_cstub_scan_at(b, i)
+  if open != 34 && open != 60 {
+    return None
+  }
+  let close = if open == 34 { 34 } else { 62 }
+  let mut p = i + 1
+  while true {
+    let c = drv_cstub_scan_at(b, p)
+    if c == close {
+      break
+    }
+    if c < 0 || c == 10 || c == 13 {
+      return None
+    }
+    p = p + 1
+  }
+  if p == i + 1 { None } else { Some((b.slice(i + 1, p).to_string(), open == 34)) }
+}
+
+///|
+/// The word that ends just before `i`, blanks and one `(` skipped.
+fn drv_cstub_scan_word_before(b : Bytes, i : Int) -> String {
+  let mut e = drv_cstub_scan_skip_blanks(b, i - 1, -1)
+  if drv_cstub_scan_at(b, e) == 40 {
+    e = drv_cstub_scan_skip_blanks(b, e - 1, -1)
+  }
+  let mut s = e
+  while drv_cstub_scan_is_word(drv_cstub_scan_at(b, s)) {
+    s = s - 1
+  }
+  if s == e { "" } else { b.slice(s + 1, e + 1).to_string() }
+}
+
+///|
+/// Without `\` line continuations, which may split any name.
+fn drv_cstub_scan_unsplice(b : Bytes) -> Bytes {
+  let n = b.length()
+  let nl = "\n".to_bytes()
+  let sb = StringBuilder()
+  let mut from = 0
+  let mut p = simd_find_bytes(b, 0, n, nl)
+  while p >= 0 {
+    // GCC and Clang take blanks after the backslash too.
+    let mut q = p - 1
+    while q >= from && drv_cstub_scan_is_blank(drv_cstub_scan_at(b, q)) {
+      q = q - 1
+    }
+    if q >= from && drv_cstub_scan_at(b, q) == 92 {
+      sb.write_string(b.slice(from, q).to_string())
+      from = p + 1
+    }
+    p = simd_find_bytes(b, p + 1, n, nl)
+  }
+  if from == 0 {
+    return b
+  }
+  sb.write_string(b.slice(from, n).to_string())
+  sb.to_string().to_bytes()
+}
+
+///|
+/// Whether `#embed` or `#pragma GCC dependency` stands in `b`: `word` after
+/// `before`, or after a comment that may follow it.
+fn drv_cstub_scan_has_directive(b : Bytes, before : String, word : String) -> Bool {
+  let w = word.to_bytes()
+  let mut p = simd_find_bytes(b, 0, b.length(), w)
+  while p >= 0 {
+    let e = drv_cstub_scan_skip_blanks(b, p - 1, -1) + 1
+    let k = before.length()
+    if !drv_cstub_scan_is_word(drv_cstub_scan_at(b, p + w.length())) &&
+    ((e >= k && b.slice(e - k, e).to_string() == before) ||
+      (e >= 2 && b.slice(e - 2, e).to_string() == "*/") ||
+      (word == "embed" && e >= 2 && b.slice(e - 2, e).to_string() == "%:")) {
+      return true
+    }
+    p = simd_find_bytes(b, p + 1, b.length(), w)
+  }
+  false
+}
+
+///|
+/// Whether the keyword `asm`, `__asm` or `__asm__` stands in `b`.
+fn drv_cstub_scan_has_asm(b : Bytes) -> Bool {
+  let w = "asm".to_bytes()
+  let mut p = simd_find_bytes(b, 0, b.length(), w)
+  while p >= 0 {
+    let mut s = p - 1
+    while drv_cstub_scan_at(b, s) == 95 {
+      s = s - 1
+    }
+    let mut e = p + 3
+    while drv_cstub_scan_at(b, e) == 95 {
+      e = e + 1
+    }
+    // Not `<asm/unistd.h>`.
+    if !drv_cstub_scan_is_word(drv_cstub_scan_at(b, s)) &&
+    !drv_cstub_scan_is_word(drv_cstub_scan_at(b, e)) &&
+    drv_cstub_scan_at(b, e) != 47 {
+      return true
+    }
+    p = simd_find_bytes(b, p + 3, b.length(), w)
+  }
+  false
+}
+
+///|
+/// Whether `b` spells the assembler's `.include` or `.incbin`, or a part.
+fn drv_cstub_scan_names_asm_file(b : Bytes) -> Bool {
+  let low = cas_ascii_lower(b.to_string())
+  simd_find_str(low, 0, low.length(), ".inc") >= 0 || simd_find_str(low, 0, low.length(), "incbin") >= 0
+}
+
+///|
+/// Start of the line of `i` when a preprocessor condition or definition may
+/// stand there, else -1: only those ask `__has_include`.
+fn drv_cstub_scan_directive_line(b : Bytes, i : Int) -> Int {
+  let mut s = i
+  while s > 0 && drv_cstub_scan_at(b, s - 1) != 10 {
+    s = s - 1
+  }
+  // A comment may start the line, or carry the directive over from the last.
+  if simd_find_bytes(b, s, i, "*/".to_bytes()) >= 0 {
+    return s
+  }
+  let mut p = drv_cstub_scan_skip_blanks(b, s, 1)
+  let c = drv_cstub_scan_at(b, p)
+  if c == 35 {
+    p = p + 1
+  } else if c == 37 && drv_cstub_scan_at(b, p + 1) == 58 {
+    p = p + 2
+  } else if c == 63 && drv_cstub_scan_at(b, p + 1) == 63 {
+    return s
+  } else {
+    return -1
+  }
+  match drv_cstub_scan_word_at(b, drv_cstub_scan_skip_blanks(b, p, 1)) {
+    "endif" | "else" | "error" | "warning" => -1
+    _ => s
+  }
+}
+
+///|
+fn drv_cstub_scan_word_at(b : Bytes, i : Int) -> String {
+  let mut e = i
+  while drv_cstub_scan_is_word(drv_cstub_scan_at(b, e)) {
+    e = e + 1
+  }
+  if e == i { "" } else { b.slice(i, e).to_string() }
+}
+
+///|
+/// `M` when the line at `line` is `#define M <word>` or
+/// `#define M(x) <word>(x)`, whose `word` stands at `at`; else `""`.
+fn drv_cstub_scan_alias(b : Bytes, line : Int, at : Int, word : String) -> String {
+  let mut p = drv_cstub_scan_skip_blanks(b, line, 1)
+  if drv_cstub_scan_at(b, p) != 35 {
+    return ""
+  }
+  p = drv_cstub_scan_skip_blanks(b, p + 1, 1)
+  if drv_cstub_scan_word_at(b, p) != "define" {
+    return ""
+  }
+  p = drv_cstub_scan_skip_blanks(b, p + 6, 1)
+  let name = drv_cstub_scan_word_at(b, p)
+  p = p + name.length()
+  // `(x)` from `i` on: the position after it and `x`.
+  let param = fn(i : Int) -> (Int, String) {
+    if drv_cstub_scan_at(b, i) != 40 {
+      return (i, "")
+    }
+    let q = drv_cstub_scan_skip_blanks(b, i + 1, 1)
+    let x = drv_cstub_scan_word_at(b, q)
+    let e = drv_cstub_scan_skip_blanks(b, q + x.length(), 1)
+    if x == "" || drv_cstub_scan_at(b, e) != 41 { (i, "") } else { (e + 1, x) }
+  }
+  let (body, x) = param(p)
+  if name == "" || drv_cstub_scan_skip_blanks(b, body, 1) != at {
+    return ""
+  }
+  let (end, y) = param(drv_cstub_scan_skip_blanks(b, at + word.length(), 1))
+  let mut rest = drv_cstub_scan_skip_blanks(b, end, 1)
+  if drv_cstub_scan_at(b, rest) == 47 && drv_cstub_scan_at(b, rest + 1) == 42 {
+    let close = simd_find_bytes(b, rest + 2, b.length(), "*/".to_bytes())
+    rest = if close < 0 { rest } else { drv_cstub_scan_skip_blanks(b, close + 2, 1) }
+  } else if drv_cstub_scan_at(b, rest) == 47 && drv_cstub_scan_at(b, rest + 1) == 47 {
+    return if x == y { name } else { "" }
+  }
+  let c = drv_cstub_scan_at(b, rest)
+  if x == y && (c < 0 || c == 10) { name } else { "" }
+}
+
+///|
+/// Finds what `word` (`__has_include` or a macro for it) asks in `b`: literal
+/// names go to `names`, macros that stand for it to `aliases`. False when it
+/// may ask for a name that is not in the text.
+fn drv_cstub_scan_asks(
+  b : Bytes,
+  word : String,
+  names : Array[(String, Bool)],
+  aliases : Array[String],
+) -> Bool {
+  let w = word.to_bytes()
+  let n = b.length()
+  let mut from = 0
+  while true {
+    let at = simd_find_bytes(b, from, n, w)
+    if at < 0 {
+      return true
+    }
+    from = at + w.length()
+    let line = drv_cstub_scan_directive_line(b, at)
+    if line < 0 ||
+    drv_cstub_scan_is_word(drv_cstub_scan_at(b, at - 1)) ||
+    drv_cstub_scan_is_word(drv_cstub_scan_at(b, from)) {
+      continue
+    }
+    let next = drv_cstub_scan_skip_blanks(b, from, 1)
+    if drv_cstub_scan_at(b, next) == 35 && drv_cstub_scan_at(b, next + 1) == 35 {
+      return false
+    }
+    let before = drv_cstub_scan_word_before(b, at)
+    let is_test = match before {
+      "defined" | "ifdef" | "ifndef" | "elifdef" | "elifndef" | "define" | "undef" => true
+      _ => false
+    }
+    // `M(defined(__has_include))("x")` may still ask.
+    let mut then = next
+    while drv_cstub_scan_at(b, then) == 41 {
+      then = drv_cstub_scan_skip_blanks(b, then + 1, 1)
+    }
+    if is_test && (before == "define" || drv_cstub_scan_at(b, then) != 40) {
+      continue
+    }
+    let alias = drv_cstub_scan_alias(b, line, at, word)
+    if alias != "" {
+      if alias != word && !aliases.contains(alias) {
+        aliases.push(alias)
+      }
+      continue
+    }
+    if drv_cstub_scan_at(b, next) != 40 {
+      return false
+    }
+    let arg = drv_cstub_scan_skip_blanks(b, next + 1, 1)
+    match drv_cstub_scan_literal(b, arg) {
+      Some(l) => names.push(l)
+      // `__has_include()` in a comment: no compiler takes it.
+      None => if drv_cstub_scan_at(b, arg) != 41 { return false }
+    }
+  }
+  true
+}
+
+///|
+/// Whether a directive of `b` has a first piece of `__has_include`, for `##`
+/// to complete.
+fn drv_cstub_scan_has_piece(b : Bytes) -> Bool {
+  let n = b.length()
+  let w = "__".to_bytes()
+  let mut p = simd_find_bytes(b, 0, n, w)
+  while p >= 0 {
+    if !drv_cstub_scan_is_word(drv_cstub_scan_at(b, p - 1)) {
+      let word = drv_cstub_scan_word_at(b, p)
+      if word.length() < 13 && drv_starts_with("__has_include", word) && drv_cstub_scan_directive_line(b, p) >= 0 {
+        return true
+      }
+    }
+    p = simd_find_bytes(b, p + 2, n, w)
+  }
+  false
+}
+
+///|
+/// Whether the escape at `p` (a backslash) may be a letter of `.include` or
+/// `.incbin`.
+fn drv_cstub_scan_is_letter_escape(b : Bytes, p : Int) -> Bool {
+  let digit = fn(i : Int) -> Int {
+    let c = drv_cstub_scan_at(b, i)
+    if c >= 48 && c <= 57 {
+      c - 48
+    } else if c >= 65 && c <= 70 {
+      c - 55
+    } else if c >= 97 && c <= 102 {
+      c - 87
+    } else {
+      99
+    }
+  }
+  let c = drv_cstub_scan_at(b, p + 1)
+  let braced = drv_cstub_scan_at(b, p + 2) == 123
+  let mut v = 0
+  if c == 120 || c == 117 || c == 85 {
+    // `\x2e`, `\u002e`, `\U0000002e`.
+    let mut i = p + 2
+    let end = if c == 120 { b.length() } else if c == 117 { p + 6 } else { p + 10 }
+    while i < end && digit(i) < 16 {
+      v = if v > 65535 { v } else { v * 16 + digit(i) }
+      i = i + 1
+    }
+  } else if digit(p + 1) < 8 {
+    let mut i = p + 1
+    while i < p + 4 && digit(i) < 8 {
+      v = v * 8 + digit(i)
+      i = i + 1
+    }
+  } else {
+    return braced && (c == 78 || c == 111) // `\N{FULL STOP}`, `\o{56}`
+  }
+  // `\x{2e}`, `\u{2e}`; else one of `.bcdeilnuBCDEILNU`.
+  let low = if v >= 65 && v <= 90 { v + 32 } else { v }
+  braced || low == 46 || (low >= 98 && low <= 101) || low == 105 || low == 108 || low == 110 || low == 117
+}
+
+///|
+/// Looks for bytes, not tokens: comments and inactive branches count, and the
+/// language standard does not matter. A file too many is compiled again, one
+/// too few serves a stale object.
+fn drv_cstub_scan_source(raw : Bytes) -> DrvCstubScan {
+  let b = drv_cstub_scan_unsplice(raw)
+  let scan = DrvCstubScan::{ text: b, reason: "", asm: false, includes: [], computed: false, has_includes: [], aliases: [] }
+  let n = b.length()
+  let has = fn(word : String) -> Bool { simd_find_bytes(b, 0, n, word.to_bytes()) >= 0 }
+  // A trigraph backslash, `#embed`, and pragmas that name a file.
+  if has("??/") ||
+  drv_cstub_scan_has_directive(b, "#", "embed") ||
+  drv_cstub_scan_has_directive(b, "GCC", "dependency") ||
+  has("include_alias") {
+    scan.reason = "directive"
+    return scan
+  }
+  // `__has_embed`, `__has_include_next`, and a name that is put together.
+  let mut p = simd_find_bytes(b, 0, n, "_has_".to_bytes())
+  while p >= 0 {
+    let at = p
+    p = simd_find_bytes(b, at + 5, n, "_has_".to_bytes())
+    let whole = drv_cstub_scan_at(b, at - 1) == 95
+    if drv_cstub_scan_is_word(drv_cstub_scan_at(b, if whole { at - 2 } else { at - 1 })) ||
+    drv_cstub_scan_directive_line(b, at) < 0 {
+      continue
+    }
+    let name = drv_cstub_scan_word_at(b, at + 5)
+    let next = drv_cstub_scan_skip_blanks(b, at + 5 + name.length(), 1)
+    let pasted = drv_cstub_scan_at(b, next) == 35 && drv_cstub_scan_at(b, next + 1) == 35
+    if pasted ||
+    ((name == "" || drv_starts_with(name, "inc") || drv_starts_with(name, "emb")) && (name != "include" || !whole)) {
+      scan.reason = "has_include"
+      return scan
+    }
+  }
+  if !drv_cstub_scan_asks(b, "__has_include", scan.has_includes, scan.aliases) {
+    scan.reason = "has_include"
+    return scan
+  }
+  let needle = "include".to_bytes()
+  p = simd_find_bytes(b, 0, n, needle)
+  while p >= 0 {
+    if drv_cstub_scan_at(b, drv_cstub_scan_skip_blanks(b, p - 1, -1)) == 35 {
+      let mut e = p + 7
+      if drv_cstub_scan_at(b, e) == 95 {
+        e = e + 5 // `include_next`
+      }
+      match drv_cstub_scan_literal(b, drv_cstub_scan_skip_blanks(b, e, 1)) {
+        Some(l) => scan.includes.push(l)
+        None => {
+          let c = drv_cstub_scan_at(b, drv_cstub_scan_skip_blanks(b, e, 1))
+          scan.computed = scan.computed || drv_cstub_scan_is_word(c) || c == 47
+        }
+      }
+    }
+    p = simd_find_bytes(b, p + 7, n, needle)
+  }
+  scan.asm = drv_cstub_scan_has_asm(b)
+  scan
+}
+
+///|
+/// The assembly in the string literals of every `asm` of `b`, the output of
+/// the preprocessor, one per line. `None` when an `asm` holds anything else.
+fn drv_cstub_asm_text(b : Bytes) -> Option[String] {
+  let out = StringBuilder()
+  let n = b.length()
+  let skip = fn(from : Int) -> Int {
+    let mut p = drv_cstub_scan_skip_blanks(b, from, 1)
+    while drv_cstub_scan_at(b, p) == 10 {
+      p = drv_cstub_scan_skip_blanks(b, p + 1, 1)
+    }
+    p
+  }
+  let mut line_start = true
+  let mut p = 0
+  while p < n {
+    let c = drv_cstub_scan_at(b, p)
+    if c == 10 {
+      line_start = true
+      p = p + 1
+      continue
+    }
+    if drv_cstub_scan_is_blank(c) {
+      p = p + 1
+      continue
+    }
+    if c == 35 && line_start {
+      // `#pragma`, and `#define` under `-g3`.
+      let e = simd_find_bytes(b, p, n, "\n".to_bytes())
+      p = if e < 0 { n } else { e }
+      continue
+    }
+    line_start = false
+    if c == 34 || c == 39 {
+      p = p + 1
+      while drv_cstub_scan_at(b, p) != c {
+        let d = drv_cstub_scan_at(b, p)
+        if d < 0 || d == 10 {
+          return None
+        }
+        p = if d == 92 { p + 2 } else { p + 1 }
+      }
+      p = p + 1
+      continue
+    }
+    if !drv_cstub_scan_is_word(c) {
+      p = p + 1
+      continue
+    }
+    let mut e = p
+    // The quote in `1'000` starts no character.
+    while drv_cstub_scan_is_word(drv_cstub_scan_at(b, e)) ||
+    (c >= 48 && c <= 57 && drv_cstub_scan_at(b, e) == 39) {
+      e = e + 1
+    }
+    if drv_cstub_scan_at(b, e) == 34 && drv_cstub_scan_at(b, e - 1) == 82 && e - p <= 3 {
+      // `R"tag(...)tag"`
+      let open = simd_find_bytes(b, e, n, "(".to_bytes())
+      if open < 0 || open - e > 17 {
+        return None
+      }
+      let close = simd_find_bytes(b, open, n, (")" + b.slice(e + 1, open).to_string() + "\"").to_bytes())
+      if close < 0 {
+        return None
+      }
+      p = close + open - e + 1
+      continue
+    }
+    let word = if e - p > 7 { "" } else { b.slice(p, e).to_string() }
+    p = e
+    if word != "asm" && word != "__asm" && word != "__asm__" {
+      continue
+    }
+    p = skip(p)
+    while drv_cstub_scan_is_word(drv_cstub_scan_at(b, p)) {
+      p = skip(p + drv_cstub_scan_word_at(b, p).length()) // `volatile`, `goto`
+    }
+    if drv_cstub_scan_at(b, p) != 40 {
+      return None
+    }
+    p = skip(p + 1)
+    if drv_cstub_scan_at(b, p) != 34 {
+      return None
+    }
+    while drv_cstub_scan_at(b, p) == 34 {
+      p = p + 1
+      let mut from = p
+      while drv_cstub_scan_at(b, p) != 34 {
+        let d = drv_cstub_scan_at(b, p)
+        if d < 0 || d == 10 {
+          return None
+        }
+        if d != 92 {
+          p = p + 1
+          continue
+        }
+        if drv_cstub_scan_is_letter_escape(b, p) {
+          return None
+        }
+        out.write_string(b.slice(from, p).to_string())
+        out.write_string(
+          match drv_cstub_scan_at(b, p + 1) {
+            92 => "\\"
+            110 => "\n"
+            116 => " "
+            34 => "\""
+            _ => "?"
+          },
+        )
+        p = p + 2
+        from = p
+      }
+      out.write_string(b.slice(from, p).to_string())
+      p = skip(p + 1)
+    }
+    out.write_string("\n")
+    let end = drv_cstub_scan_at(b, p)
+    if end != 41 && end != 58 {
+      return None
+    }
+  }
+  Some(out.to_string())
+}
+
+///|
+/// Whether assembly names a file with `.include` or `.incbin`, or may put such
+/// a directive together: with a macro, or from an operand of C's `asm`
+/// (`.%c0ncbin`).
+fn drv_cstub_asm_reads_file(asm_text : String) -> Bool {
+  let low = cas_ascii_lower(asm_text)
+  for word in [".inc", "incbin", ".macro", ".irp", ".altmacro", "\\"] {
+    if simd_find_str(low, 0, low.length(), word) >= 0 {
+      return true
+    }
+  }
+  let b = low.to_bytes()
+  let n = b.length()
+  let percent = "%".to_bytes()
+  let mut p = simd_find_bytes(b, 0, n, percent)
+  while p >= 0 {
+    let mut from = p
+    while drv_cstub_scan_is_word(drv_cstub_scan_at(b, from - 1)) {
+      from = from - 1
+    }
+    if drv_cstub_scan_at(b, from - 1) == 46 {
+      let start = b.slice(from, p).to_string()
+      if drv_starts_with("include", start) || drv_starts_with("incbin", start) {
+        return true
+      }
+    }
+    p = simd_find_bytes(b, p + 1, n, percent)
+  }
+  false
+}
+
+///|
+/// Why the assembly of a compile keeps its object out of the cache, or `""`.
+/// Macros are the preprocessor's work: it runs again with the same flags, and
+/// its output is read.
+fn drv_cstub_asm_hides_input(world : World, src : String, argv : Array[String], is_cl : Bool) -> String {
+  if drv_ends_with(src, ".s") {
+    return match fs_read(world, src) {
+      Ok(t) => if drv_cstub_asm_reads_file(t) { "asm_include" } else { "" }
+      Err(_) => "unreadable"
+    }
+  }
+  // `argv` ends in `-c <source>`.
+  let cmd = argv.copy()
+  let _ = cmd.pop()
+  let _ = cmd.pop()
+  drv_push_all_str(cmd, if is_cl { ["/EP", src] } else { ["-E", "-P", src] })
+  let (rc, text) = drv_exec_env(cmd, "", 3)
+  if rc != 0 {
+    return "asm_unread"
+  }
+  let asm_text = if drv_ends_with(src, ".S") { Some(text) } else { drv_cstub_asm_text(text.to_bytes()) }
+  match asm_text {
+    Some(t) => if drv_cstub_asm_reads_file(t) { "asm_include" } else { "" }
+    None => "asm_unread"
+  }
+}
+
+///|
+/// Whether a compile flag is known to read no file that the depfile leaves
+/// out, and to add no header directory but `-I`, `-isystem` and `-iquote`:
+/// how many arguments it takes, itself included, or 0.
+fn drv_cstub_known_flag(fl : String, is_cl : Bool) -> Int {
+  let any = fn(s : String, pre : Array[String]) -> Bool {
+    for x in pre {
+      if drv_starts_with(s, x) {
+        return true
+      }
+    }
+    false
+  }
+  if is_cl && (drv_starts_with(fl, "/") || drv_starts_with(fl, "-")) {
+    let s = slice_str(fl, 1, fl.length())
+    match s {
+      "I" | "D" | "U" => return 2
+      "c" | "J" | "TC" | "TP" | "MT" | "MD" | "MTd" | "MDd" | "Z7" | "Zi" | "Zl" | "nologo" | "utf-8" | "bigobj" | "sdl" | "Brepro" | "Qpar" =>
+      return 1
+      _ => ()
+    }
+    if drv_starts_with(s, "clang:") {
+      return if drv_cstub_known_flag(slice_str(s, 6, s.length()), false) == 1 { 1 } else { 0 }
+    }
+    if any(
+      s,
+      [
+        "I", "D", "U", "O", "W", "w", "std:", "EH", "G", "MP", "Zc:", "permissive", "arch:", "fp:",
+        "source-charset:", "execution-charset:", "diagnostics:", "RTC", "guard:", "volatile:", "external:W", "Qspectre",
+      ],
+    ) &&
+    !any(s, ["Wa,", "Wp,", "Wl,"]) {
+      return 1
+    }
+    if drv_starts_with(fl, "/") {
+      return 0
+    }
+  }
+  match fl {
+    "-I" | "-isystem" | "-iquote" | "-include" | "-imacros" | "-D" | "-U" | "-arch" | "-target" | "--param" => return 2
+    "-c" | "-w" | "-ansi" | "-pipe" | "-pthread" | "-undef" | "-nostdinc" | "-nostdinc++" |
+    "-no-canonical-prefixes" | "-Qunused-arguments" | "-traditional-cpp" => return 1
+    _ => ()
+  }
+  if drv_starts_with(fl, "-Wa,") {
+    // `-Wa,@file`, `-Wa,more.s`: whatever is no option names a file.
+    for part in drv_split_char(slice_str(fl, 4, fl.length()), 44) {
+      if part != "" && !drv_starts_with(part, "-") {
+        return 0
+      }
+    }
+    return 1
+  }
+  if drv_starts_with(fl, "-Wp,") {
+    return 0
+  }
+  if any(fl, ["-ffile-prefix-map=", "-fdebug-prefix-map=", "-fmacro-prefix-map=", "-fuse-ld=", "-Wl,"]) {
+    return 1
+  }
+  if drv_starts_with(fl, "-f") {
+    if any(
+      fl,
+      [
+        "-fprofile-use", "-fprofile-instr-use", "-fprofile-sample-use", "-fauto-profile", "-fbranch-probabilities",
+        "-fplugin", "-fpass-plugin", "-fmodule", "-fcxx-modules", "-fimplicit-module", "-fpch", "-fpreprocessed",
+        "-fdirectives-only",
+      ],
+    ) {
+      return 0
+    }
+    // A value that may be a path.
+    let eq = simd_find_str(fl, 0, fl.length(), "=")
+    if eq >= 0 {
+      for c in [".", "/", "\\"] {
+        if simd_find_str(fl, eq, fl.length(), c) >= 0 {
+          return 0
+        }
+      }
+    }
+    return 1
+  }
+  if drv_starts_with(fl, "-m") {
+    return if fl == "-mllvm" || simd_find_str(fl, 0, fl.length(), "/") >= 0 { 0 } else { 1 }
+  }
+  if any(fl, ["-I", "-isystem", "-iquote", "-D", "-U", "-O", "-g", "-std=", "-stdlib=", "--target=", "--param=", "-W", "-pedantic", "-l", "-L"]) {
+    1
+  } else {
+    0
+  }
+}
+
+///|
+/// The first argument of a compile that may read a file no depfile lists, or
+/// `""`. The first `own_argc` are `CC` and the flags of the target. `defs`
+/// gets the `-D` flags as C.
+fn drv_cstub_unknown_flag(argv : Array[String], own_argc : Int, is_cl : Bool, defs : StringBuilder) -> String {
+  let mut i = 1
+  while i < argv.length() - 2 {
+    let fl = argv[i]
+    let own = i < own_argc
+    if own && (!drv_starts_with(fl, "-") || drv_starts_with(fl, "--sysroot=")) && !drv_starts_with(fl, "@") && !drv_starts_with(fl, "/") {
+      i = i + 1 // the `gcc` of `CC="ccache gcc"`
+      continue
+    }
+    if own && (fl == "-isysroot" || fl == "--sysroot") {
+      i = i + 2
+      continue
+    }
+    let n = drv_cstub_known_flag(fl, is_cl)
+    if n == 0 || i + n > argv.length() - 2 {
+      return fl
+    }
+    let add = fn(d : String) -> Unit {
+      let eq = simd_find_str(d, 0, d.length(), "=")
+      let (name, value) = if eq < 0 { (d, "1") } else { (slice_str(d, 0, eq), slice_str(d, eq + 1, d.length())) }
+      defs.write_string("#define " + name + " " + value + "\n")
+    }
+    if n == 2 && (fl == "-D" || fl == "/D") {
+      add(argv[i + 1])
+    } else if drv_starts_with(fl, "-D") || (is_cl && drv_starts_with(fl, "/D")) {
+      add(slice_str(fl, 2, fl.length()))
+    }
+    i = i + n
+  }
+  ""
+}
+
+///|
+/// Where a compile looks for headers, from the compiler's own `-v` output.
+struct DrvCstubSearch {
+  /// In search order, quoted names first.
+  dirs : Array[String]
+  /// On the list but not there.
+  missing : Array[String]
+  /// Files with flags of their own that it read: specs and configurations.
+  configs : Array[String]
+  clang : Bool
+}
+
+///|
+/// A compile as `drv_cstub_ask_compiler` finds it. `own_dirs` are the
+/// compiler's directories, those it has without the flags and the environment
+/// of the caller, and `own_missing` the ones of them that are not there.
+struct DrvCstubCompiler {
+  dirs : Array[String]
+  missing : Array[String]
+  own_dirs : Array[String]
+  own_missing : Array[String]
+  configs : Array[String]
+  /// Clang takes no `.gch` for an `#include`.
+  clang : Bool
+  /// What its own headers ask `__has_include`.
+  asks : Map[String, Array[(String, Bool)]]
+}
+
+///|
+/// Asks a compiler where it looks for headers in a compile of `src`. With
+/// `clean`, without the header directories of the flags and the environment.
+fn drv_cstub_ask_search(
+  argv_head : Array[String],
+  src : String,
+  clean : Bool,
+  memo : Map[String, Option[DrvCstubSearch]],
+) -> Option[DrvCstubSearch] {
+  let windows = unsafe { c_cli_is_windows() } != 0
+  let clang_cl = drv_is_clang_cl_driver(argv_head[0])
+  let argv : Array[String] = []
+  let mut i = 0
+  // The last two are `-c <source>`.
+  while i < argv_head.length() - 2 {
+    let fl = argv_head[i]
+    let body = if clang_cl && drv_starts_with(fl, "/") { "-" + slice_str(fl, 1, fl.length()) } else { fl }
+    let two = body == "-D" || body == "-U" || body == "-include" || body == "-imacros"
+    let dir_two = body == "-I" || body == "-isystem" || body == "-iquote"
+    if two || (clean && dir_two) {
+      i = i + 1
+    } else if i > 0 &&
+    (drv_starts_with(body, "-D") ||
+      drv_starts_with(body, "-U") ||
+      (clean && (drv_starts_with(body, "-I") || drv_starts_with(body, "-isystem") || drv_starts_with(body, "-iquote")))) {
+      ()
+    } else {
+      argv.push(fl)
+      if dir_two {
+        i = i + 1
+        argv.push(argv_head[i])
+      }
+    }
+    i = i + 1
+  }
+  if clang_cl {
+    drv_push_all_str(argv, ["-v", "/E", if drv_is_cxx_source(src) { "/TP" } else { "/TC" }])
+    drv_push_all_str(argv, if windows { ["NUL"] } else { ["--", "/dev/null"] })
+  } else {
+    let lang = if drv_ends_with(src, ".mm") {
+      "objective-c++"
+    } else if drv_ends_with(src, ".m") {
+      "objective-c"
+    } else if drv_is_cxx_source(src) {
+      "c++"
+    } else {
+      "c"
+    }
+    drv_push_all_str(argv, ["-E", "-v", "-x", lang, if windows { "NUL" } else { "/dev/null" }])
+  }
+  let key = (if clean { "clean\n" } else { "\n" }) + argv.join("\n")
+  match memo.get(key) {
+    Some(v) => return v
+    None => ()
+  }
+  let env = ["LC_ALL=C"]
+  if clean {
+    drv_push_all_str(env, ["CPATH", "C_INCLUDE_PATH", "CPLUS_INCLUDE_PATH", "OBJC_INCLUDE_PATH", "OBJCPLUS_INCLUDE_PATH"])
+  }
+  let (rc, text) = drv_exec_env(argv, drv_nul_blob(env), 7)
+  let res = if rc == 0 { drv_cstub_parse_search(text) } else { None }
+  memo.set(key, res)
+  res
+}
+
+///|
+/// What GCC and Clang print for `-v`; `None` without a search list.
+fn drv_cstub_parse_search(text : String) -> Option[DrvCstubSearch] {
+  let res = DrvCstubSearch::{ dirs: [], missing: [], configs: [], clang: simd_find_str(text, 0, text.length(), "clang version") >= 0 }
+  let mut on = false
+  for line in drv_split_char(text, 10) {
+    let l = drv_trim_ws(line)
+    if drv_starts_with(l, "#include ") && drv_ends_with(l, " search starts here:") {
+      on = true
+    } else if drv_starts_with(l, "End of search list") {
+      return if res.dirs.length() > 0 { Some(res) } else { None }
+    } else if on && l != "" {
+      let fw = " (framework directory)"
+      if drv_ends_with(l, " (headermap)") {
+        return None
+      }
+      res.dirs.push(if drv_ends_with(l, fw) { slice_str(l, 0, l.length() - fw.length()) } else { l })
+    } else if drv_starts_with(l, "ignoring nonexistent directory ") {
+      let open = simd_find_str(l, 0, l.length(), "\"")
+      if open >= 0 && drv_ends_with(l, "\"") && open + 1 < l.length() {
+        res.missing.push(slice_str(l, open + 1, l.length() - 1))
+      }
+    } else {
+      for pre in ["Configuration file: ", "Reading specs from "] {
+        if drv_starts_with(l, pre) {
+          res.configs.push(slice_str(l, pre.length(), l.length()))
+        }
+      }
+    }
+  }
+  None
+}
+
+///|
+/// Where the compile `argv_head` of `src` looks for headers. `cl.exe` has no
+/// list to print: it looks into `flag_dirs`, then into `INCLUDE`. `None` when
+/// the compiler does not say.
+fn drv_cstub_ask_compiler(
+  world : World,
+  argv_head : Array[String],
+  src : String,
+  flag_dirs : Array[String],
+  is_cl_exe : Bool,
+  memo : DrvCstubAskMemo,
+) -> Option[DrvCstubCompiler] {
+  let abs = fn(ds : Array[String]) -> Array[String] {
+    let out : Array[String] = []
+    for d in ds {
+      let a = drv_cstub_abs_lexical_path(world, d)
+      if !out.contains(a) {
+        out.push(a)
+      }
+    }
+    out
+  }
+  let (full, own) = if is_cl_exe {
+    let env_dirs : Array[String] = []
+    for k in ["INCLUDE", "EXTERNAL_INCLUDE"] {
+      for d in drv_split_char(drv_env_str(world, k), 59) {
+        if d != "" {
+          env_dirs.push(d)
+        }
+      }
+    }
+    let all = flag_dirs.copy()
+    drv_push_all_str(all, env_dirs)
+    (
+      DrvCstubSearch::{ dirs: all, missing: [], configs: [], clang: false },
+      DrvCstubSearch::{ dirs: env_dirs, missing: [], configs: [], clang: false },
+    )
+  } else {
+    match (drv_cstub_ask_search(argv_head, src, false, memo.search), drv_cstub_ask_search(argv_head, src, true, memo.search)) {
+      (Some(f), Some(o)) => (f, o)
+      _ => {
+        if !memo.asks.contains("") {
+          memo.asks.set("", [])
+          io_eprintln(
+            world,
+            "note: `" + argv_head[0] + "` does not say where it looks for headers, so its C files are compiled again on every run",
+          )
+        }
+        return None
+      }
+    }
+  }
+  let own_missing = abs(own.missing)
+  let missing : Array[String] = []
+  for d in abs(full.missing) {
+    if !own_missing.contains(d) {
+      missing.push(d)
+    }
+  }
+  Some(DrvCstubCompiler::{
+    dirs: abs(full.dirs),
+    missing: missing,
+    own_dirs: abs(own.dirs),
+    own_missing: own_missing,
+    configs: abs(full.configs),
+    clang: full.clang,
+    asks: memo.asks,
+  })
+}
+
+///|
+/// What one run has asked its compilers, so that it asks once.
+struct DrvCstubAskMemo {
+  search : Map[String, Option[DrvCstubSearch]]
+  /// By header (`drv_cstub_own_asks`).
+  asks : Map[String, Array[(String, Bool)]]
+}
+
+///|
+fn drv_cstub_ask_memo() -> DrvCstubAskMemo {
+  DrvCstubAskMemo::{ search: Map([]), asks: Map([]) }
+}
+
+///|
+/// Literal names that a header of the compiler asks `__has_include` for:
+/// libstdc++ looks for TBB that way.
+fn drv_cstub_own_asks(world : World, h : String, cc : DrvCstubCompiler) -> Array[(String, Bool)] {
+  match cc.asks.get(h) {
+    Some(v) => return v
+    None => ()
+  }
+  let names : Array[(String, Bool)] = []
+  match fs_read_bytes(world, h) {
+    Ok(raw) =>
+    if simd_find_bytes(raw, 0, raw.length(), "__has_include".to_bytes()) >= 0 {
+      let b = drv_cstub_scan_unsplice(raw)
+      let words = ["__has_include"]
+      let mut i = 0
+      while i < words.length() {
+        let _ = drv_cstub_scan_asks(b, words[i], names, words)
+        i = i + 1
+      }
+    }
+    Err(_) => ()
+  }
+  cc.asks.set(h, names)
+  names
+}
+
+///|
+fn drv_cstub_in_dirs(path : String, dirs : Array[String]) -> Bool {
+  for d in dirs {
+    if drv_cstub_path_has_prefix(path, drv_cstub_prefix_slash(d)) {
+      return true
+    }
+  }
+  false
+}
+
+///|
+/// Starts the reason of an object left out of the cache for a hidden input.
+fn drv_cstub_hidden_tag() -> String {
+  "hidden_input="
+}
+
+///|
+/// Why a compile may read what no depfile lists by its flags and environment
+/// alone, or `""`. `defs` gets the `-D` flags as C.
+fn drv_cstub_unknown_input(
+  world : World,
+  argv : Array[String],
+  own_argc : Int,
+  is_cl : Bool,
+  defs : StringBuilder,
+) -> String {
+  let unknown = drv_cstub_unknown_flag(argv, own_argc, is_cl, defs)
+  if unknown != "" {
+    return "flag " + unknown
+  }
+  let env = ["COMPILER_PATH", "GCC_EXEC_PREFIX", "CCC_OVERRIDE_OPTIONS"]
+  if is_cl {
+    drv_push_all_str(env, ["CL", "_CL_"])
+  }
+  for k in env {
+    if drv_env_str(world, k) != "" {
+      return "env " + k
+    }
+  }
+  ""
+}
+
+///|
+/// Looks for inputs of a compile that its depfile leaves out. `files` are the
+/// source and its headers that are not the compiler's `own_headers`, `defs`
+/// the `-D` flags as C. What can be recorded goes to `out_found` (headers
+/// `__has_include` found) and `out_absent` (paths whose appearance changes the
+/// result). Returns why the object must not be cached, or `""`.
+fn drv_cstub_hidden_inputs(
+  world : World,
+  files : Array[String],
+  argv : Array[String],
+  defs : String,
+  is_cl : Bool,
+  cc : DrvCstubCompiler,
+  own_headers : Array[String],
+  out_found : Array[String],
+  out_absent : Array[String],
+) -> String {
+  // GCC reads `<header>.gch` in place of a header, and then leaves the header
+  // out of the depfile.
+  let gch = !is_cl && !cc.clang
+  let search_dirs = cc.dirs.copy()
+  drv_push_all_str(search_dirs, cc.missing)
+  drv_push_all_str(out_found, cc.configs)
+  let candidates = fn(name : String, first : String) -> Array[String] {
+    if drv_is_host_abs_path(name) {
+      return [name]
+    }
+    let out : Array[String] = []
+    if first != "" {
+      out.push(drv_join_path(first, name))
+    }
+    let at = simd_find_str(name, 0, name.length(), "/")
+    for d in search_dirs {
+      out.push(drv_join_path(d, name))
+      if at > 0 && drv_ends_with(d, "Frameworks") {
+        // `<Name/x.h>` in `Name.framework`.
+        let fw = slice_str(name, 0, at) + ".framework/Headers" + slice_str(name, at, name.length())
+        out.push(drv_join_path(d, fw))
+      }
+    }
+    out
+  }
+  let mut i = 1
+  while i < argv.length() - 2 {
+    if argv[i] == "-include" || argv[i] == "-imacros" {
+      // From the working directory, then like a quoted name.
+      for cand in candidates(argv[i + 1], drv_cstub_abs_lexical_path(world, ".")) {
+        if !fs_exists(world, cand) {
+          out_absent.push(cand)
+        }
+        for ext in [".gch", ".pch"] {
+          if drv_lstat_kind(cand + ext) != 0 {
+            return "pch"
+          }
+          out_absent.push(cand + ext)
+        }
+      }
+      i = i + 1
+    }
+    i = i + 1
+  }
+  let looked : Map[String, Bool] = Map([])
+  let look = fn(name : String, first : String) -> Unit {
+    for h in candidates(name, first) {
+      if !looked.contains(h) {
+        looked.set(h, true)
+        if fs_exists(world, h) && !fs_is_dir(world, h) {
+          out_found.push(h)
+        } else {
+          out_absent.push(h)
+        }
+      }
+    }
+  }
+  let is_asm = drv_ends_with(files[0], ".s") || drv_ends_with(files[0], ".S")
+  let mut has_asm = is_asm
+  let scans : Array[DrvCstubScan] = []
+  let aliases : Array[String] = []
+  let mut pastes = false
+  let mut piece = false
+  let mut computed = false
+  for fi in 0..=files.length() {
+    // The flags come last, as one more file.
+    let b = if fi == files.length() {
+      defs.to_bytes()
+    } else {
+      match fs_read_bytes(world, files[fi]) {
+        Ok(v) => v
+        Err(_) => return "unreadable"
+      }
+    }
+    let scan = drv_cstub_scan_source(b)
+    for paste in ["##", "%:%:"] {
+      pastes = pastes || simd_find_bytes(scan.text, 0, scan.text.length(), paste.to_bytes()) >= 0
+    }
+    piece = piece || drv_cstub_scan_has_piece(scan.text)
+    computed = computed || scan.computed
+    if scan.reason != "" {
+      return scan.reason
+    }
+    // The macro with the `asm` may be one of the compiler's own headers'.
+    has_asm = has_asm || scan.asm || drv_cstub_scan_names_asm_file(scan.text)
+    for a in scan.aliases {
+      if !aliases.contains(a) {
+        aliases.push(a)
+      }
+    }
+    scans.push(scan)
+  }
+  if pastes && piece {
+    return "has_include"
+  }
+  if gch && computed && drv_cstub_misses_header(world, argv, out_found) {
+    return "pch"
+  }
+  // One file may define the macro and another one ask with it.
+  let mut ai = 0
+  while ai < aliases.length() {
+    for scan in scans {
+      if !drv_cstub_scan_asks(scan.text, aliases[ai], scan.has_includes, aliases) {
+        return "has_include"
+      }
+    }
+    ai = ai + 1
+  }
+  if has_asm {
+    let why = drv_cstub_asm_hides_input(world, files[0], argv, is_cl)
+    if why != "" {
+      return why
+    }
+  }
+  let gch_seen : Map[String, Bool] = Map([])
+  for fi in 0..<files.length() {
+    let f = files[fi]
+    let scan = scans[fi]
+    let dir = drv_file_dir(world, f)
+    if gch {
+      for inc in scan.includes {
+        for h in candidates(inc.0, dir) {
+          if !gch_seen.contains(h) {
+            gch_seen.set(h, true)
+            if drv_lstat_kind(h + ".gch") != 0 {
+              return "pch"
+            }
+          }
+        }
+      }
+      if fi > 0 {
+        if drv_lstat_kind(f + ".gch") != 0 {
+          return "pch"
+        }
+        out_absent.push(f + ".gch")
+      }
+    }
+    for inc in scan.has_includes {
+      look(inc.0, dir)
+    }
+  }
+  for h in own_headers {
+    for ask in drv_cstub_own_asks(world, h, cc) {
+      look(ask.0, if ask.1 { drv_file_dir(world, h) } else { "" })
+    }
+  }
+  ""
+}
+
+///|
+/// Whether the compile of `argv` includes a header that its depfile `deps`
+/// lacks, as when GCC took a precompiled one: `-M` never does.
+fn drv_cstub_misses_header(world : World, argv : Array[String], deps : Array[String]) -> Bool {
+  let cmd = argv.copy()
+  let src = cmd.pop().unwrap_or("")
+  let _ = cmd.pop()
+  drv_push_all_str(cmd, ["-M", src])
+  let (rc, text) = drv_exec_env(cmd, "", 3)
+  let listed : Map[String, Bool] = Map([])
+  for d in deps {
+    listed.set(drv_cstub_abs_lexical_path(world, d), true)
+  }
+  match cas_parse_depfile(text) {
+    Some((_, all)) if rc == 0 => {
+      for d in all {
+        if !listed.contains(drv_cstub_abs_lexical_path(world, d)) {
+          return true
+        }
+      }
+      false
+    }
+    _ => true
+  }
+}

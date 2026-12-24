@@ -2598,7 +2598,7 @@ test "drv_probe_linux_fast_ld retries on mid-probe symlink retarget" (w : World)
 }
 
 ///|
-test "reach: test --no-run with want_reach matches normal env_fp_base without norun_local" (w : World) {
+test "reach: test --no-run with want_reach matches normal env_fp_base" (w : World) {
   let d = cas_batch_test_dir(w)
   let pkg = d + "/pkg"
   let cas_a = d + "/cas_a"
@@ -2833,7 +2833,7 @@ fn nl_test_shadow_headers() -> Array[String] {
 ///|
 /// Panics unless the candidates include every one the old function gave.
 fn nl_test_no_candidate_lost(hdrs : Array[String], dirs : Array[String]) -> Unit {
-  let now = drv_cstub_shadow_candidates(hdrs, dirs)
+  let now = drv_cstub_shadow_candidates(hdrs, dirs, [])
   for c in nl_test_old_shadow_candidates(hdrs, dirs) {
     let one = c.replace("//", "/")
     if !now.contains(one) {
@@ -2886,7 +2886,7 @@ test "a search dir above a system header's include dir hides no candidate of ano
     for d in dirs {
       if d.length() + 1 < inc_off || inc_off < 0 || d == dirs[0] {
         for order in [[d, inc], [inc, d]] {
-          assert_true(drv_cstub_shadow_candidates([h], order).contains(want), want + " in " + order.join(" "))
+          assert_true(drv_cstub_shadow_candidates([h], order, []).contains(want), want + " in " + order.join(" "))
           n = n + 1
         }
       }
@@ -2899,7 +2899,7 @@ test "a search dir above a system header's include dir hides no candidate of ano
 test "shadow candidates of system headers without an include segment, of roots and of the include dir itself" {
   // GCC's include-fixed/ and a framework's Headers/ have no `/include/`.
   assert_eq(
-    drv_cstub_shadow_candidates(["/usr/lib/gcc/13/include-fixed/limits.h"], ["/usr", "/inc"]),
+    drv_cstub_shadow_candidates(["/usr/lib/gcc/13/include-fixed/limits.h"], ["/usr", "/inc"], []),
     [
       "/inc/limits.h",
       "/usr/lib/gcc/13/include-fixed/lib/gcc/13/include-fixed/limits.h",
@@ -2908,22 +2908,22 @@ test "shadow candidates of system headers without an include segment, of roots a
     ],
   )
   assert_eq(
-    drv_cstub_shadow_candidates(["/System/Library/Frameworks/IOKit.framework/Headers/IOTypes.h"], ["/", "/inc"]),
+    drv_cstub_shadow_candidates(["/System/Library/Frameworks/IOKit.framework/Headers/IOTypes.h"], ["/", "/inc"], []),
     ["/IOTypes.h", "/inc/IOTypes.h"],
   )
   let h = "/usr/include/stdint.h"
-  assert_eq(drv_cstub_shadow_candidates([h], ["/", "/inc"]), ["/inc/stdint.h", "/stdint.h"])
+  assert_eq(drv_cstub_shadow_candidates([h], ["/", "/inc"], []), ["/inc/stdint.h", "/stdint.h"])
   assert_eq(
-    drv_cstub_shadow_candidates(["C:/msys64/ucrt64/include/stdint.h"], ["C:/", "C:/inc"]),
+    drv_cstub_shadow_candidates(["C:/msys64/ucrt64/include/stdint.h"], ["C:/", "C:/inc"], []),
     ["C:/inc/stdint.h", "C:/stdint.h"],
   )
   // Only the dirs before the include dir itself can shadow.
-  assert_eq(drv_cstub_shadow_candidates([h], ["/inc", "/usr/include", "/late"]), ["/inc/stdint.h"])
+  assert_eq(drv_cstub_shadow_candidates([h], ["/inc", "/usr/include", "/late"], []), ["/inc/stdint.h"])
   // A project header at a root, and one below it: no `//`, and none missed.
   for root in ["X:/", "/"] {
-    assert_eq(drv_cstub_shadow_candidates([root + "a.h"], [root + "inc", root]), [root + "a.h", root + "inc/a.h"])
+    assert_eq(drv_cstub_shadow_candidates([root + "a.h"], [root + "inc", root], []), [root + "a.h", root + "inc/a.h"])
     assert_true(
-      drv_cstub_shadow_candidates([root + "sub/a.h"], [root + "inc", root]).contains(root + "inc/sub/a.h"),
+      drv_cstub_shadow_candidates([root + "sub/a.h"], [root + "inc", root], []).contains(root + "inc/sub/a.h"),
       root,
     )
   }
@@ -2944,4 +2944,200 @@ test "prebuilt: sizes in the list of an archive" {
     let (line, size) = case
     assert_eq(drv_prebuilt_entry_size(line), size)
   }
+}
+
+///|
+/// `reason|includes|has_includes` of a source, names in `<>` or `""`, macros
+/// for `__has_include` followed like in `drv_cstub_hidden_inputs`.
+fn nl_test_scan(src : String) -> String {
+  let r = drv_cstub_scan_source(src.to_bytes())
+  let mut i = 0
+  while i < r.aliases.length() {
+    if !drv_cstub_scan_asks(r.text, r.aliases[i], r.has_includes, r.aliases) {
+      r.reason = "has_include"
+    }
+    i = i + 1
+  }
+  let show = fn(xs : Array[(String, Bool)]) -> String {
+    let mut out = ""
+    for x in xs {
+      out = out + (if x.1 { "\"" + x.0 + "\"" } else { "<" + x.0 + ">" })
+    }
+    out
+  }
+  if r.reason != "" { r.reason } else { (if r.asm { "asm" } else { "" }) + "|" + show(r.includes) + "|" + show(r.has_includes) }
+}
+
+///|
+fn nl_test_scans(cases : Array[(String, String)]) -> Unit {
+  for c in cases {
+    let got = nl_test_scan(c.0)
+    if got != c.1 {
+      panic("scan of `" + c.0 + "`: " + got + ", want " + c.1)
+    }
+  }
+}
+
+///|
+test "cstub scan: names a C source gives" {
+  nl_test_scans([
+    ("#include <a.h>\n#  include\t\"b/c.h\"\n#include_next <d.h>\nint x;", "|<a.h>\"b/c.h\"<d.h>|"),
+    ("#if __has_include(<a/b.h>) || __has_include ( \"c.h\" )\n#endif", "||<a/b.h>\"c.h\""),
+    ("#if __has_\\\ninclude(\"c.h\")\n#endif", "||\"c.h\""),
+    ("/* c */ #if __has_include(\"c.h\")\n%: if __has_include(\"d.h\")\n#endif", "||\"c.h\"\"d.h\""),
+    ("#if defined(__has_include) && 1\n#ifdef __has_include\n#ifndef __has_include\n#define __has_include(x) 0\n", "||"),
+    ("#if __has_feature(x) && __has_builtin(y) && my_has_include\n#endif", "||"),
+    ("int my__has_include; // include, embedded, dependencies, a\\0b", "||"),
+    ("// embed the dependency\n#include <asm/unistd.h>\nint hasm = a##b;", "|<asm/unistd.h>|"),
+    ("#include \"open.h\n#include <x.h", "||"),
+    // Only a directive asks.
+    ("/* no __has_include(), or\n * __has_include(HDR) */\n#endif // __has_include\n#error use __has_include(X)", "||"),
+    ("#if X // or __has_include()\n#endif", "||"),
+    // Macros that stand for it.
+    ("#define HAS __has_include\n#if HAS(<a.h>)\n#endif", "||<a.h>"),
+    ("# define HAS( x ) __has_include( x ) /* c */\n#define H2(y) HAS(y)\n#if H2(\"b.h\")\n#endif", "||\"b.h\""),
+    ("#define HAS __has_include\n#else\n#define HAS(x) 0\n#if defined(HAS)\n#endif", "||"),
+    ("", "||"),
+  ])
+}
+
+///|
+test "cstub scan: whatever may read a file it cannot name" {
+  nl_test_scans([
+    ("#embed \"x\"", "directive"),
+    ("# /* c */ embed \"x\"", "directive"),
+    ("#pragma GCC dependency \"x\"", "directive"),
+    ("#pragma include_alias(\"a.h\", \"b.h\")", "directive"),
+    ("#define X ??/\n", "directive"),
+    ("#pragma GCC /* c */ dependency \"x\"", "directive"),
+    ("%: embed \"x\"", "directive"),
+    ("#if __has_embed(\"x\")\n#endif", "has_include"),
+    ("#if __has_include(HDR)\n#endif", "has_include"),
+    ("#if /*\n*/ __has_include(HDR)\n#endif", "has_include"),
+    ("??=if __has_include(HDR)\n#endif", "has_include"),
+    ("#if __has_include_next(<a.h>)\n#endif", "has_include"),
+    ("#define HAS __has_include\n#if HAS(HDR)\n#endif", "has_include"),
+    ("#define HAS __has_include\n#if M(HAS)(\"a.h\")\n#endif", "has_include"),
+    ("#define HAS(x) __has_include(y)\n", "has_include"),
+    ("#define HAS(x) (defined(__has_include) && __has_include(x))\n", "has_include"),
+    ("#define HAS 1 && __has_include\n", "has_include"),
+    ("#define S_(x) S_##x\n#if S_(defined)(__has_include)(\"a.h\")\n#endif", "has_include"),
+    ("#if M(defined(__has_include))(\"a.h\")\n#endif", "has_include"),
+    ("#if M(defined __has_include)(\"a.h\")\n#endif", "has_include"),
+    ("#define P __has_##K\n", "has_include"),
+    ("#define P(k) __has_inc ## k\n", "has_include"),
+    ("#if CAT(_, _has_include)(\"a.h\")\n#endif", "has_include"),
+  ])
+}
+
+///|
+test "cstub scan: sources whose assembly is looked at" {
+  nl_test_scans([
+    ("__asm__(\"nop\");", "asm||"),
+    ("#define A __asm\\\n__", "asm||"),
+    ("asm volatile (\"nop\");", "asm||"),
+    ("int plasma, asm_x, my__asm__;", "||"),
+  ])
+  for c in [("S(.InC) \"bin\"", true), ("a \"incbin\"", true), ("#include <in.h>", false)] {
+    debug_assert(drv_cstub_scan_names_asm_file(c.0.to_bytes()) == c.1, c.0)
+  }
+}
+
+///|
+test "cstub: assembly in preprocessed C that reads a file" {
+  // The text of the `asm`s, `-` when one is not only strings; `!` when it may read a file.
+  for c in [
+    ("int x = '\\''; char *s = \".incbin asm(\\\"x\\\")\"; int n = 1'000;", ""),
+    ("asm(\"nop\\n\\tret\" : \"=r\"(x) : \"i\"(\".incbin\"));", "nop\n ret\n"),
+    ("__asm__ __volatile__ goto (\n \"a\"\n \"b\" ::::l); asm(\"r0\");", "ab\nr0\n"),
+    ("#pragma it's\n#define Q '\nasm(\"nop\");", "nop\n"),
+    ("char *r = R\"x(\" asm(\".incbin\") )\")x\"; char *q = LR\"(a\\)\"; asm(\"nop\");", "nop\n"),
+    ("asm(\".in\" \"cbin \\\"x\\\"\");", "!"),
+    ("asm(\"nop\\n.INCLUDE \\\"x\\\"\");", "!"),
+    ("asm(\".macro m op\\n.\\\\op \\\"x\\\"\\n.endm\");", "!"),
+    ("asm(\"\\x2eincbin x\");", "-"),
+    ("asm(\"\\056\" \"incb\" \"in x\");", "-"),
+    ("asm(\"\\N{FULL STOP}incb\" \"in x\");", "-"),
+    ("asm(\"nop\\x1f\\0x\");", "nop?1f?x\n"),
+    ("asm((text()));", "-"),
+    ("asm(R\"(.incbin \"x\")\");", "-"),
+    ("asm(\"nop\" text);", "-"),
+    ("__asm { mov eax, 1 }", "-"),
+    ("asm(\"nop", "-"),
+  ] {
+    let got = match drv_cstub_asm_text(c.0.to_bytes()) {
+      Some(t) => if drv_cstub_asm_reads_file(t) { "!" } else { t }
+      None => "-"
+    }
+    if got != c.1 {
+      panic("asm of `" + c.0 + "`: " + got + ", want " + c.1)
+    }
+  }
+}
+
+///|
+test "cstub: assembly that may read a file" {
+  for t in [
+    ".INCBIN \"x\"", " .include \"x\"", ".macro m op", ".irpc c, ab", ".altmacro", "\\a\\b \"x\"", ".%c0ncbin \"x\"",
+    "nop; .in%c[k]bin x",
+  ] {
+    debug_assert(drv_cstub_asm_reads_file(t), t)
+  }
+  for t in ["mov %0, %1", "jmp .L%=x", ".p2align %c0", ".rept 4", "vaddps %ymm0, %ymm1, %ymm2"] {
+    debug_assert(!drv_cstub_asm_reads_file(t), t)
+  }
+}
+
+///|
+test "cstub: compile flags that are known to hide no input" {
+  for fl in [
+    "@a.rsp", "-Wa,--noexecstack,@a", "-Wa,more.s", "-Xassembler", "-include-pch", "-fprofile-use=p", "-fplugin=x.so",
+    "--config=c", "-ivfsoverlay", "-iprefix", "-iwithprefix", "-iwithprefixbefore", "-idirafter", "-Wp,-I,x", "-Wp,-DX", "-B/t",
+    "--include-directory=/i", "--include=x.h", "--sysroot=/s", "-isysroot", "-F/f", "-Xpreprocessor", "-Xclang", "-x", "-specs=s",
+    "-fmodule-file=m", "-fopt-info=/x", "-mllvm", "x.o",
+  ] {
+    debug_assert(drv_cstub_known_flag(fl, false) == 0, fl)
+  }
+  for fl in ["-I/a@b", "-isystem/i", "-Wa,--noexecstack", "-fprofile-generate", "-Os", "-DX=@", "-fPIC", "-mavx2", "-std=c11", "-Wall", "-pthread"] {
+    debug_assert(drv_cstub_known_flag(fl, false) == 1, fl)
+  }
+  for fl in ["-I", "-isystem", "-iquote", "-include", "-imacros", "-D", "-arch", "-target"] {
+    debug_assert(drv_cstub_known_flag(fl, false) == 2, fl)
+  }
+  for c in [("/O2", 1), ("/I", 2), ("/Iinc", 1), ("/std:c11", 1), ("/external:I", 0), ("/FIx.h", 0), ("/Yux.h", 0), ("/clang:-O2", 1), ("/clang:-Bx", 0)] {
+    debug_assert(drv_cstub_known_flag(c.0, true) == c.1, c.0)
+  }
+}
+
+///|
+test "cstub: the header directories a compiler reports" {
+  let list = "Using built-in specs.\nignoring duplicate directory \"/usr/include\"\nignoring nonexistent directory \"/no\"\n#include \"...\" search starts here:\n /mine\n" +
+    "#include <...> search starts here:\n /usr/lib/gcc/14/include\r\n /S/Frameworks (framework directory)\nEnd of search list.\n /late\n"
+  match drv_cstub_parse_search("Configuration file: /c.cfg\nDebian clang version 19\n" + list) {
+    Some(r) => {
+      assert_eq(r.dirs, ["/mine", "/usr/lib/gcc/14/include", "/S/Frameworks"])
+      assert_eq(r.missing, ["/no"])
+      assert_eq(r.configs, ["/c.cfg"])
+      debug_assert(r.clang, "clang")
+    }
+    None => panic("no search list")
+  }
+  for t in ["cc: error\n", list.replace(" (framework directory)", " (headermap)"), list.replace("End of", "")] {
+    debug_assert(drv_cstub_parse_search(t) is None, t)
+  }
+  debug_assert(drv_cstub_in_dirs("/usr/include/a.h", ["/usr/include"]), "/usr/include/a.h")
+  debug_assert(!drv_cstub_in_dirs("/p/usr/include/a.h", ["/usr/include"]), "/p/usr/include/a.h")
+  debug_assert(!drv_cstub_in_dirs("/usr/include2/a.h", ["/usr/include"]), "/usr/include2/a.h")
+}
+
+///|
+test "cstub: what was absent before a compile" {
+  let snap : Map[String, String] = Map([])
+  snap.set("/p/inc/gone", "missing")
+  snap.set("names:/p/inc", "\na.h\nopt.h\n")
+  debug_assert(drv_cstub_absent_before(snap, "/p", "/p/inc/gone"), "a missing directory of the flags")
+  debug_assert(drv_cstub_absent_before(snap, "/p/inc", "/p/inc/new.h"), "not in the names")
+  debug_assert(!drv_cstub_absent_before(snap, "/p/inc", "/p/inc/opt.h"), "removed meanwhile")
+  debug_assert(!drv_cstub_absent_before(snap, "/p/inc", "/p/inc/Opt.h"), "a name in another case")
+  debug_assert(!drv_cstub_absent_before(snap, "/p", "/p/x.h"), "a directory that was not read")
 }

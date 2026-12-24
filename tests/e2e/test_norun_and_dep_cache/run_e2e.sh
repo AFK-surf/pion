@@ -2325,6 +2325,267 @@ if check_drv == "1":
 PYEOF
 }
 
+# C objects are cached alike by `pionc test`, `pionc test --no-run` and
+# `pionc build`: unchanged ones are not compiled again, and an input the
+# compiler does not list in its depfile never leaves an old one in use.
+c_objects() {
+CO_PKG="$TMP/c_objects_pkg"
+CAS_CO="$TMP/cas_c_objects"
+mkdir -p "$CO_PKG/src"
+wf > "$CO_PKG/pion.toml" <<'EOF'
+[package]
+name = "c_objects_pkg"
+version = "0.1.0"
+
+[link]
+c_sources = ["one.c", "two.c"]
+EOF
+wf > "$CO_PKG/src/main.pion" <<'EOF'
+extern "C" fn one() -> Int = "one"
+extern "C" fn two() -> Int = "two"
+fn main(w : World) -> Unit { io_println(w, unsafe { one() + two() }.to_string()) }
+test "sum" (w : World) { io_println(w, unsafe { one() + two() }.to_string()) }
+EOF
+printf '#include "one.h"\nint one(void) { return ONE; }\n' > "$CO_PKG/one.c"
+# Neither the compiler's own headers nor what mbedTLS, SQLite and zstd do with
+# `asm`, `#`, `##` and `__has_include` keeps an object out of the cache.
+wf > "$CO_PKG/two.c" <<'EOF'
+#include <limits.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#ifdef __has_include
+#define HAS_INCLUDE __has_include
+#else
+#define HAS_INCLUDE(x) 0
+#endif
+#if defined(NEVER) && HAS_INCLUDE(<no_such_header.h>) /* or __has_include() */
+#include <no_such_header.h>
+#endif
+#define asm __asm__
+#define STR(x) #x
+#define JOIN(a, b) a##b
+#define NOP(what) asm volatile("" STR(what) : : : "memory")
+int JOIN(tw, o)(void) { NOP(); return 2; }
+EOF
+printf '#define ONE 1\n' > "$CO_PKG/one.h"
+co_run() { # <want: "misses hits"> <what> <pionc args...>
+  _want=$1
+  _what=$2
+  shift 2
+  PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_CO" "$PIONC" "$@" "$CO_PKG" > "$TMP/co.out" 2> "$TMP/co.trace" || {
+    cat "$TMP/co.out" "$TMP/co.trace" >&2
+    exit 1
+  }
+  _got="$(grep -c 'cstub=.* MISS' "$TMP/co.trace" || true) $(grep -c 'cstub=.* HIT' "$TMP/co.trace" || true)"
+  [ "$_got" = "$_want" ] || {
+    echo "FAIL: $_what: C objects compiled and reused: $_got, want $_want" >&2
+    cat "$TMP/co.trace" >&2
+    exit 1
+  }
+}
+co_run "2 0" "first --no-run" test --no-run --json
+co_run "0 2" "second --no-run" test --no-run --json
+co_run "0 2" "test after --no-run" test
+printf '#define ONE 5\n' > "$CO_PKG/one.h"
+co_run "1 1" "--no-run after a header change" test --no-run --json
+[ "$("$(json_first_binary "$TMP/co.out")" 0)" = 7 ] || { echo "FAIL: --no-run used a stale C object" >&2; exit 1; }
+co_run "0 2" "test after the header change" test
+
+if [ "$(uname -s)" != "Linux" ] && [ "$(uname -s)" != "Darwin" ]; then
+  return 0
+fi
+HI_PKG="$TMP/hidden_inputs_pkg"
+mkdir -p "$HI_PKG/src" "$TMP/hidden_rsp"
+wf > "$HI_PKG/pion.toml" <<EOF
+[package]
+name = "hidden_inputs_pkg"
+version = "0.1.0"
+[dependencies]
+flagged = { path = "flagged" }
+
+[link]
+c_sources = ["data.c", "asm.c", "probe.c", "pch.c", "own.c", "shade.c", "spelled.c", "alias.c"]
+cc_flags = ["-Iinc1", "-Iinc2"]
+EOF
+mkdir -p "$HI_PKG/flagged/src"
+wf > "$HI_PKG/flagged/pion.toml" <<EOF
+[package]
+name = "flagged"
+version = "0.1.0"
+
+[link]
+c_sources = ["flagged.c"]
+cc_flags = ["@$TMP/hidden_rsp/flags.rsp"]
+EOF
+wf > "$HI_PKG/flagged/src/lib.pion" <<'EOF'
+extern "C" fn c_flagged() -> Int = "c_flagged"
+pub fn flagged() -> Int { unsafe { c_flagged() } }
+EOF
+wf > "$HI_PKG/src/main.pion" <<'EOF'
+import "flagged"
+extern "C" fn c_data() -> Int = "c_data"
+extern "C" fn c_asm() -> Int = "c_asm"
+extern "C" fn c_probe() -> Int = "c_probe"
+extern "C" fn c_pch() -> Int = "c_pch"
+extern "C" fn c_own() -> Int = "c_own"
+extern "C" fn c_shade() -> Int = "c_shade"
+extern "C" fn c_spelled() -> Int = "c_spelled"
+extern "C" fn c_alias() -> Int = "c_alias"
+fn values() -> String {
+  "values " + unsafe { c_data() }.to_string() + unsafe { c_asm() }.to_string() +
+    unsafe { c_probe() }.to_string() + unsafe { c_pch() }.to_string() + flagged::flagged().to_string() +
+    unsafe { c_own() }.to_string() + unsafe { c_shade() }.to_string() +
+    unsafe { c_spelled() }.to_string() + unsafe { c_alias() }.to_string()
+}
+fn main(w : World) -> Unit { io_println(w, values()) }
+test "values" (w : World) { io_println(w, values()) }
+EOF
+if [ "$(uname -s)" = "Darwin" ]; then
+  _sec=".const_data"; _end=".text"; _us="_"
+else
+  _sec=".pushsection .rodata"; _end=".popsection"; _us=""
+fi
+for _k in data asm; do
+  _op='.incbin'
+  [ "$_k" = data ] || _op='.include'
+  printf '__asm__("%s\\n%sblob_%s:\\n%s \\"%s\\"\\n%s\\n");\nextern const unsigned char blob_%s[];\nint c_%s(void) { return blob_%s[0]; }\n' \
+    "$_sec" "$_us" "$_k" "$_op" "$HI_PKG/$_k.in" "$_end" "$_k" "$_k" "$_k" > "$HI_PKG/$_k.c"
+done
+printf '#if __has_include("made.h")\n#include "made.h"\n#else\n#define MADE 7\n#endif\nint c_probe(void) { return MADE; }\n' > "$HI_PKG/probe.c"
+# `.incbin` put together by macros of a header, and a macro for `__has_include`.
+printf '#define S_(x) #x\n#define S(x) S_(x)\n#define J(a, b) a##b\n#define A __asm__\n#define BLOB(f) A("%s\\n%sblob_spelled:\\n" S(J(.in, cbin)) " \\"" f "\\"\\n%s\\n")\n#define HAS __has_include\n' \
+  "$_sec" "$_us" "$_end" > "$HI_PKG/macros.h"
+printf '#include "macros.h"\nBLOB("%s");\nextern const unsigned char blob_spelled[];\nint c_spelled(void) { return blob_spelled[0]; }\n' \
+  "$HI_PKG/data.in" > "$HI_PKG/spelled.c"
+printf '#include "macros.h"\n#if HAS("alias_made.h")\n#include "alias_made.h"\n#else\n#define ALIASED 7\n#endif\nint c_alias(void) { return ALIASED; }\n' > "$HI_PKG/alias.c"
+printf '#include "pch.h"\nint c_pch(void) { return PCH; }\n' > "$HI_PKG/pch.c"
+printf 'int c_flagged(void) { return FLAG; }\n' > "$HI_PKG/flagged/flagged.c"
+# A header of the package that is named like one of the compiler's.
+printf '#if __has_include("own_made.h")\n#include "own_made.h"\n#else\n#define OWN 7\n#endif\n' > "$HI_PKG/stdint.h"
+printf '#include "stdint.h"\nint c_own(void) { return OWN; }\n' > "$HI_PKG/own.c"
+# A header that appears in an earlier `-I` directory.
+mkdir -p "$HI_PKG/inc1" "$HI_PKG/inc2"
+printf '#define SHADE 7\n' > "$HI_PKG/inc2/shade.h"
+printf '#include <shade.h>\nint c_shade(void) { return SHADE; }\n' > "$HI_PKG/shade.c"
+hidden_inputs() { # <digit>
+  printf "\\00$1" > "$HI_PKG/data.in"
+  printf '.byte %s\n' "$1" > "$HI_PKG/asm.in"
+  printf '#define PCH %s\n' "$1" > "$HI_PKG/pch.h"
+  printf -- '-DFLAG=%s\n' "$1" > "$TMP/hidden_rsp/flags.rsp"
+  if [ "$1" != 7 ]; then
+    printf '#define MADE %s\n' "$1" > "$HI_PKG/made.h"
+    printf '#define OWN %s\n' "$1" > "$HI_PKG/own_made.h"
+    printf '#define SHADE %s\n' "$1" > "$HI_PKG/inc1/shade.h"
+    printf '#define ALIASED %s\n' "$1" > "$HI_PKG/alias_made.h"
+  fi
+  # GCC loads `pch.h.gch` for `#include "pch.h"` and lists neither.
+  if [ "$(uname -s)" = "Linux" ] && command -v gcc > /dev/null 2>&1; then
+    gcc -O0 -x c-header "$HI_PKG/pch.h" -o "$HI_PKG/pch.h.gch"
+  fi
+}
+hidden_values() { # <digit>: `pionc build` and `pionc test` both see it
+  PION_CACHE_DIR="$TMP/cas_hidden" "$PIONC" build -o "$TMP/hidden_bin" "$HI_PKG" > "$TMP/hidden_build.out" 2>&1 || { cat "$TMP/hidden_build.out" >&2; exit 1; }
+  "$TMP/hidden_bin" > "$TMP/hidden.out"
+  PION_CACHE_DIR="$TMP/cas_hidden" "$PIONC" test "$HI_PKG" >> "$TMP/hidden.out" 2>&1 || { cat "$TMP/hidden.out" >&2; exit 1; }
+  [ "$(grep -c "values [0-9]" "$TMP/hidden.out")" = 2 ] || { cat "$TMP/hidden.out" >&2; exit 1; }
+  # One digit per input, each reported by its name.
+  _bad=0
+  _pos=0
+  for _name in .incbin .include __has_include precompiled-header @file package-header-named-like-a-system-one earlier-include-dir .incbin-spelled-by-macros macro-for-__has_include; do
+    _pos=$((_pos + 1))
+    [ "$(sed -n 's/.*values \([0-9][0-9]*\).*/\1/p' "$TMP/hidden.out" | cut -c$_pos | tr -d '\n')" = "$1$1" ] || {
+      echo "FAIL: $_name: build or test used a C object compiled from old inputs" >&2
+      _bad=1
+    }
+  done
+  [ "$_bad" = 0 ] || { cat "$TMP/hidden.out" >&2; exit 1; }
+}
+hidden_inputs 7
+hidden_values 7
+hidden_inputs 6
+hidden_values 6
+
+# A compiler behind a script is asked too, and its headers are known.
+printf '#!/bin/sh\nexec %s "$@"\n' "${CC:-cc}" > "$TMP/wrapped_cc"
+chmod +x "$TMP/wrapped_cc"
+(
+  export CC="$TMP/wrapped_cc"
+  co_run "2 0" "first --no-run with a wrapped compiler" test --no-run --json
+  co_run "0 2" "second --no-run with a wrapped compiler" test --no-run --json
+)
+
+# A header that `__has_include` did not find turns up in a dependency: made in
+# place, or brought by the next revision of a git dependency.
+late_pkg() { # <dir> <name> <dependency line>
+  mkdir -p "$1/src"
+  printf '[package]\nname = "%s"\nversion = "0.1.0"\n%s\n' "$2" "$3" > "$1/pion.toml"
+}
+late_lib() { # <dir> <name>
+  late_pkg "$1" "$2" '
+[link]
+c_sources = ["opt.c"]'
+  printf '#if __has_include("opt.h")\n#include "opt.h"\n#else\n#define OPT 7\n#endif\nint c_%s(void) { return OPT; }\n' "$2" > "$1/opt.c"
+  printf 'extern "C" fn c_%s() -> Int = "c_%s"\npub fn %s() -> Int { unsafe { c_%s() } }\n' "$2" "$2" "$2" "$2" > "$1/src/lib.pion"
+}
+late_app() { # <dep> <dependency line>
+  late_pkg "$TMP/late_$1_app" "late_$1_app" "[dependencies]
+$2"
+  printf 'import "%s"\nfn main(w : World) -> Unit { io_println(w, "opt " + %s::%s().to_string()) }\ntest "opt" (w : World) { io_println(w, "opt " + %s::%s().to_string()) }\n' \
+    "$1" "$1" "$1" "$1" "$1" > "$TMP/late_$1_app/src/main.pion"
+}
+late_value() { # <dep> <want>: `run`, `build` and `test` see it
+  for _cmd in run build test; do
+    # Each command has a cache of its own, so none uses what another compiled.
+    export PION_CACHE_DIR="$TMP/cas_late_$1_$_cmd"
+    case $_cmd in
+      build) "$PIONC" build -o "$TMP/late_bin" "$TMP/late_$1_app" > "$TMP/late.out" 2>&1 && "$TMP/late_bin" >> "$TMP/late.out" ;;
+      *) "$PIONC" $_cmd "$TMP/late_$1_app" > "$TMP/late.out" 2>&1 ;;
+    esac || { cat "$TMP/late.out" >&2; exit 1; }
+    grep -q "opt $2" "$TMP/late.out" || {
+      echo "FAIL: __has_include in a $1: $_cmd used a stale C object, want $2" >&2
+      cat "$TMP/late.out" >&2
+      exit 1
+    }
+  done
+}
+(
+  export PION_DEP_CACHE_DIR="$TMP/late_deps"
+  late_lib "$TMP/late_lib" path_dep
+  late_app path_dep 'path_dep = { path = "../late_lib" }'
+  late_value path_dep 7
+  printf '#define OPT 5\n' > "$TMP/late_lib/opt.h"
+  late_value path_dep 5
+
+  late_git() { git -c user.email=test@example.com -c user.name=Test -C "$TMP/late_repo" "$@"; }
+  late_lib "$TMP/late_repo" git_dep
+  late_git init -q
+  for _opt in 7 5; do
+    [ "$_opt" = 7 ] || printf '#define OPT %s\n' "$_opt" > "$TMP/late_repo/opt.h"
+    late_git add .
+    late_git commit -q -m "opt $_opt"
+    late_app git_dep "git_dep = { git = \"file://$TMP/late_repo\", rev = \"$(late_git rev-parse HEAD)\" }
+[native]
+allow_deps = [\"git_dep\"]"
+    late_value git_dep "$_opt"
+  done
+)
+
+# The compiler, not `pionc`, says where it looks: a header that turns up in an
+# earlier directory of `CPATH` is seen too.
+(
+  export CPATH="$TMP/cpath1:$TMP/cpath2"
+  mkdir -p "$TMP/cpath1" "$TMP/cpath2"
+  late_lib "$TMP/late_env" env_dep
+  printf '#include <opt_env.h>\nint c_env_dep(void) { return OPT; }\n' > "$TMP/late_env/opt.c"
+  late_app env_dep 'env_dep = { path = "../late_env" }'
+  printf '#define OPT 7\n' > "$TMP/cpath2/opt_env.h"
+  late_value env_dep 7
+  printf '#define OPT 5\n' > "$TMP/cpath1/opt_env.h"
+  late_value env_dep 5
+)
+}
+
 # Keep every cold/warm sequence together. The first group uses PKG1 and
 # the git fixture. The second reuses LIB_PKG and the two payload objects.
 package_cases() {
@@ -2332,6 +2593,7 @@ package_cases() {
   no_run
   shared_cache
   testbin_restore
+  c_objects
 }
 
 link_cases() {

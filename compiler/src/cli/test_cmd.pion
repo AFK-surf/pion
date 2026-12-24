@@ -52,6 +52,7 @@ struct DrvTestJobDeps {
   dep_obj_keys : Array[String]
   link_opts : DrvLinkOpts
   has_local_cstub : Bool
+  has_cstub : Bool
   dep_ssa_labels : Array[String]
   dep_ssa_paths : Array[String]
 }
@@ -335,6 +336,7 @@ fn drv_collect_test_job_deps(
   let dep_ssa_paths : Array[String] = []
   let job_opts = drv_link_opts_empty()
   let mut has_local_cstub = false
+  let mut has_cstub = pkg_cstub_objs[tk].length() + pkg_test_cstub_objs[tk].length() > 0
   let mut u = 0
   while u < td.length() {
     let tu = td[u]
@@ -354,6 +356,7 @@ fn drv_collect_test_job_deps(
     let cslot = drv_test_cstub_slot(pkg_dep_variant, tk, tu)
     let dcstubs = pkg_cstub_objs[cslot]
     let dcstub_keys = pkg_cstub_keys[cslot]
+    has_cstub = has_cstub || dcstubs.length() > 0
     drv_note_autolink_objs(world, dcstubs, job_opts, autolink_memo)
     let mut ci = 0
     while ci < dcstubs.length() {
@@ -433,6 +436,7 @@ fn drv_collect_test_job_deps(
     dep_obj_keys: dep_obj_keys,
     link_opts: job_opts,
     has_local_cstub: has_local_cstub,
+    has_cstub: has_cstub,
     dep_ssa_labels: dep_ssa_labels,
     dep_ssa_paths: dep_ssa_paths,
   }
@@ -1253,8 +1257,9 @@ fn drv_test_exec(argv : Array[String], env : String, capture : Bool) -> (Int, Re
 /// `pion_cli_exec_env` (stdin on the null device, NUL-separated environment
 /// edits `env`) with capture `mode` 0 (inherit stdout and stderr), 1 (capture
 /// stdout), 2 (capture stdout and stderr together, 8 KiB cap), 3 (capture
-/// stdout unbounded and redirect stderr to the null device) or 6 (mode 2, all of
-/// it also written to stderr as it comes): the exit code and the captured text.
+/// stdout unbounded and redirect stderr to the null device), 6 (mode 2, all of
+/// it also written to stderr as it comes) or 7 (capture stdout and stderr
+/// together, unbounded): the exit code and the captured text.
 fn drv_exec_env(argv : Array[String], env : String, mode : Int) -> (Int, String) {
   let ab = drv_nul_blob(argv)
   let ap = unsafe { str_data_ptr(ab) }
@@ -6766,7 +6771,6 @@ fn drv_cstub_queue_group(
   bf_miss : Array[Int],
   bf_is_test : Array[Bool],
   out_consumed : Array[String],
-  bypass_cache : Bool,
 ) -> Result[Bool, String] {
   if c_sources.length() == 0 {
     return Ok(false)
@@ -6783,7 +6787,6 @@ fn drv_cstub_queue_group(
     cc_flags.push(user_cc_flags[i])
     i = i + 1
   }
-  let cstub_cache_ok = !bypass_cache
   let node_env_fp = sys_env_fp + drv_git_trees_key(world, node.dir, user_cc_flags)
   let mut any_cxx = false
   let mut si = 0
@@ -6843,22 +6846,20 @@ fn drv_cstub_queue_group(
       src_hash,
     )
     let mut hit_final_key = ""
-    if cstub_cache_ok {
-      match drv_cstub_try_hit(world, cache_dir, src_path, key_src, map_root, rt_inc_dirs, base_key, trace_cas, file_hash_memo, absent_memo, out_consumed) {
-        Some(fk) => {
-          let obj_path = cache_dir + "/obj/cstub_" + fk + ".o"
-          if drv_cas_pin_and_verify(
-            world,
-            cache_dir,
-            pin,
-            ["cstub_" + fk, drv_cstub_dep_key(base_key, key_src)],
-            [obj_path],
-          ) {
-            hit_final_key = fk
-          }
+    match drv_cstub_try_hit(world, cache_dir, src_path, key_src, map_root, rt_inc_dirs, base_key, trace_cas, file_hash_memo, absent_memo, out_consumed) {
+      Some(fk) => {
+        let obj_path = cache_dir + "/obj/cstub_" + fk + ".o"
+        if drv_cas_pin_and_verify(
+          world,
+          cache_dir,
+          pin,
+          ["cstub_" + fk, drv_cstub_dep_key(base_key, key_src)],
+          [obj_path],
+        ) {
+          hit_final_key = fk
         }
-        None => ()
       }
+      None => ()
     }
     if hit_final_key.length() > 0 {
       let obj_path = cache_dir + "/obj/cstub_" + hit_final_key + ".o"
@@ -6871,7 +6872,7 @@ fn drv_cstub_queue_group(
       out_objs.push(obj_path)
       out_keys.push("cstub_" + hit_final_key)
     } else {
-      let mi = match (if cstub_cache_ok { seen_miss_base.get(drv_cstub_dep_key(base_key, key_src)) } else { None }) {
+      let mi = match seen_miss_base.get(drv_cstub_dep_key(base_key, key_src)) {
         Some(idx) => idx
         None => {
           // Snapshot ancestor identities strictly BEFORE pre_hash_ms and
@@ -6887,26 +6888,21 @@ fn drv_cstub_queue_group(
           let compile_key_src = drv_cstub_key_src(world, map_root, src_path, compile_norm_src)
           let compile_key_cc_flags = drv_cstub_key_cc_flags(world, map_root, compile_key_src, rt_inc_dirs, eff_cc_flags)
           let compile_key_rt_joined = drv_cstub_key_rt_inc_dirs_joined(world, map_root, compile_key_src, rt_inc_dirs)
-          let compile_base_key = if cstub_cache_ok {
-            drv_cstub_base_key(
-              qbe_target,
-              node.name,
-              drv_cc_identity(world, qbe_target, compiler, is_cxx),
-              cc_ver_fp,
-              node_env_fp,
-              compile_key_cc_flags,
-              compile_key_rt_joined,
-              compile_key_src,
-              compile_src_hash,
-            )
-          } else {
-            ""
-          }
+          let compile_base_key = drv_cstub_base_key(
+            qbe_target,
+            node.name,
+            drv_cc_identity(world, qbe_target, compiler, is_cxx),
+            cc_ver_fp,
+            node_env_fp,
+            compile_key_cc_flags,
+            compile_key_rt_joined,
+            compile_key_src,
+            compile_src_hash,
+          )
           let idx = misses.length()
-          if cstub_cache_ok {
-            seen_miss_base.set(drv_cstub_dep_key(base_key, key_src), idx)
-          }
+          seen_miss_base.set(drv_cstub_dep_key(base_key, key_src), idx)
           let argv : Array[String] = drv_cc_head(world, qbe_target, compiler, is_cxx)
+          let own_argc = argv.length() + base_cc_flags.length()
           let mut fi = 0
           while fi < eff_cc_flags.length() {
             argv.push(eff_cc_flags[fi])
@@ -6936,6 +6932,7 @@ fn drv_cstub_queue_group(
             pre_snap: pre_snap,
             search_dirs: search_dirs,
             argv_head: argv,
+            own_argc: own_argc,
             argv: argv,
           })
           idx
@@ -7057,7 +7054,6 @@ fn drv_plan_test_c_sources(
   pkg_test_cstub_cxx : Array[Bool],
   pin : DrvCasPinSession,
   out_consumed : Array[String],
-  bypass_cache : Bool,
 ) -> Result[DrvTestCstubPlan, String] {
   let os = drv_target_os(qbe_target)
   let rt_inc_dirs = drv_cstub_rt_inc_dirs(world, rt_lib, cache_dir)
@@ -7215,7 +7211,6 @@ fn drv_plan_test_c_sources(
             bf_miss,
             bf_is_test,
             out_consumed,
-            bypass_cache,
           ) {
             Err(e) => return Err(e)
             Ok(any_cxx) => {
@@ -7280,7 +7275,6 @@ fn drv_plan_test_c_sources(
             bf_miss,
             bf_is_test,
             out_consumed,
-            bypass_cache,
           ) {
             Err(e) => return Err(e)
             Ok(any_cxx) => {
@@ -7351,7 +7345,6 @@ fn drv_plan_test_c_sources(
           bf_miss,
           bf_is_test,
           out_consumed,
-          bypass_cache,
         ) {
           Err(e) => return Err(e)
           Ok(any_cxx) => {
@@ -7529,6 +7522,7 @@ fn drv_finish_test_c_sources(
   let resolved_objs : Array[String] = []
   let resolved_keys : Array[String] = []
   let mut keep_stage = false
+  let ask_memo = drv_cstub_ask_memo()
   let mut mi = 0
   while mi < nm {
     let m = ws.misses[mi]
@@ -7558,6 +7552,9 @@ fn drv_finish_test_c_sources(
         pin,
         out_consumed,
         out_inputs_incomplete,
+        m.argv_head,
+        m.own_argc,
+        ask_memo,
       )
     {
       Err(e) => return drv_cstub_fail_with_cleanup(world, stage_dir, e)
@@ -7622,7 +7619,6 @@ fn drv_compile_ws_c_sources_parallel(
   quiet : Bool,
   out_consumed : Array[String],
   out_inputs_incomplete : Array[Bool],
-  bypass_cache : Bool,
 ) -> Result[Unit, String] {
   let plan = drv_plan_test_c_sources(
     world,
@@ -7647,7 +7643,6 @@ fn drv_compile_ws_c_sources_parallel(
     pkg_test_cstub_cxx,
     pin,
     out_consumed,
-    bypass_cache,
   )?
   drv_exec_test_c_sources(world, plan.ws, jobs, quiet)?
   drv_finish_test_c_sources(
@@ -9143,7 +9138,6 @@ fn drv_prepare_ws_tests_loaded(
   let mut cstub_plan_err = ""
   let mut cstub_overlap : Option[DrvWsCstubOverlap] = None
   let cstub_eff_jobs = if jobs > 0 { jobs } else { drv_default_jobs(world) }
-  let cstub_bypass = no_run && !want_reach
   let t_diag_cplan0 = if diag_on { clock_monotonic_us() / 1000L } else { 0L }
   if cstub_eff_jobs > 1 &&
     (unsafe { c_cli_can_reap_children() }) != 0 &&
@@ -9182,7 +9176,6 @@ fn drv_prepare_ws_tests_loaded(
             pkg_test_cstub_cxx,
             pin,
             pre_inputs,
-            cstub_bypass,
           )
         {
           Err(e) => cstub_plan_err = e
@@ -9313,7 +9306,6 @@ fn drv_prepare_ws_tests_loaded(
           as_json,
           out_input_paths,
           out_inputs_incomplete,
-          cstub_bypass,
         )
       }
   }
@@ -9353,7 +9345,6 @@ fn drv_prepare_ws_tests_loaded(
         false,
         out_input_paths,
         out_inputs_incomplete,
-        cstub_bypass,
       ) {
         Err(msg) => {
           if cstub_new_keys.length() > 0 {
@@ -9388,7 +9379,6 @@ fn drv_prepare_ws_tests_loaded(
           true,
           out_input_paths,
           out_inputs_incomplete,
-          cstub_bypass,
         ) {
           Err(msg) => {
             if cstub_new_keys.length() > 0 {
@@ -9550,7 +9540,10 @@ fn drv_prepare_ws_tests_loaded(
       cli_libs,
     )
     let pkg_root = drv_normalize_path(drv_abs_path(world, node.dir))
+    // `--no-run -o` never replaces a file of a package with C sources, cached
+    // or not.
     let has_ext_inputs = deps.has_local_cstub ||
+      (no_run && !want_reach && deps.has_cstub) ||
       drv_link_opts_has_external_inputs(world, qbe_target, deps.link_opts)
     if has_ext_inputs && out_inputs_incomplete.length() > 0 {
       out_inputs_incomplete[0] = true

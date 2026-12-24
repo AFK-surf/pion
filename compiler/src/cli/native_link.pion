@@ -1269,6 +1269,9 @@ fn drv_cstub_sys_env_fp(
     "CPLUS_INCLUDE_PATH",
     "OBJC_INCLUDE_PATH",
     "OBJCPLUS_INCLUDE_PATH",
+    "SOURCE_DATE_EPOCH",
+    "MACOSX_DEPLOYMENT_TARGET",
+    "IPHONEOS_DEPLOYMENT_TARGET",
     "SDKROOT",
     "DEVELOPER_DIR",
     "TOOLCHAINS",
@@ -1449,7 +1452,7 @@ fn drv_cstub_hash_dep_headers_ex(
     sb.write_string("\n")
     i = i + 1
   }
-  Some(sha256_hex(sb.to_string()))
+  Some(drv_sha256_str(sb.to_string()))
 }
 
 ///|
@@ -1614,9 +1617,11 @@ fn drv_cstub_dir_covers(h : String, dir : String) -> Bool {
 /// `absent:` negative cache — giving 0 false positives on pre-existing dual
 /// headers (`#include_next`, MinGW, vendored configs) and 0 false negatives on
 /// newly introduced shadowing headers.
+/// Headers in one of the compiler's `own_dirs` are no project headers.
 fn drv_cstub_shadow_candidates(
   hdrs : Array[String],
   search_dirs : Array[String],
+  own_dirs : Array[String],
 ) -> Array[String] {
   let proj_hdr_dirs : Array[String] = []
   let seen_hdir : Map[String, Bool] = Map([])
@@ -1627,6 +1632,7 @@ fn drv_cstub_shadow_candidates(
     let mut di = 0
     while di < search_dirs.length() {
       if !cas_is_toolchain_include_root(search_dirs[di]) &&
+        !own_dirs.contains(search_dirs[di]) &&
         !drv_cstub_is_root_dir(search_dirs[di]) &&
         drv_cstub_path_has_prefix(h, drv_cstub_prefix_slash(search_dirs[di])) {
         in_search = true
@@ -1730,6 +1736,17 @@ fn drv_cstub_resolve_symlink_hop(
 }
 
 ///|
+/// The key of `path` in the snapshot taken before a compile: `cl.exe` lists
+/// headers in lower case.
+fn drv_cstub_snap_key(path : String) -> String {
+  if (unsafe { c_cli_is_windows() }) != 0 {
+    drv_ascii_lower(path)
+  } else {
+    path
+  }
+}
+
+///|
 /// Snapshots pre-compile `(dev, ino)` (or Windows volume+file-index) identities
 /// and symlink targets for `path` and all of its ancestor prefixes before `cc -c`
 /// runs. Ordinary non-symlink ancestor directories can then be verified by
@@ -1751,23 +1768,23 @@ fn drv_cstub_snapshot_path(
     if drv_cstub_is_drive_root(cur) {
       break
     }
-    if snap.contains(cur) {
+    if snap.contains(drv_cstub_snap_key(cur)) {
       break
     }
     match drv_cli_lpath_identity(cur) {
-      None => snap.set(cur, "missing")
+      None => snap.set(drv_cstub_snap_key(cur), "missing")
       Some(id_str) => {
         if str_code_at(id_str, 0) == 108 {
           match drv_fs_readlink(cur) {
             Some(raw_target) => {
-              snap.set(cur, id_str + "|" + raw_target)
+              snap.set(drv_cstub_snap_key(cur), id_str + "|" + raw_target)
               let hop = drv_cstub_resolve_symlink_hop(world, cur, raw_target)
               drv_cstub_snapshot_path(world, hop, snap, depth + 1)
             }
-            None => snap.set(cur, id_str)
+            None => snap.set(drv_cstub_snap_key(cur), id_str)
           }
         } else {
-          snap.set(cur, id_str)
+          snap.set(drv_cstub_snap_key(cur), id_str)
         }
       }
     }
@@ -1796,7 +1813,29 @@ fn drv_cstub_snapshot_pre(
     drv_cstub_snapshot_path(world, search_dirs[i], snap, 0)
     i = i + 1
   }
+  // What is in them, for `drv_cstub_absent_before`.
+  let dirs = search_dirs.copy()
+  dirs.push(drv_file_dir(world, src_path))
+  for d in dirs {
+    let dir = drv_strip_trailing_slash(drv_cstub_abs_lexical_path(world, d))
+    if !snap.contains(drv_cstub_snap_key("names:" + dir)) && fs_is_dir(world, dir) {
+      snap.set(drv_cstub_snap_key("names:" + dir), "\n" + drv_ascii_lower(fs_list_dir(world, dir).join("\n")) + "\n")
+    }
+  }
   snap
+}
+
+///|
+/// Whether `path` in `dir` is known to have been absent before the compile:
+/// other files that turn up in a `-I` directory meanwhile do not matter then.
+fn drv_cstub_absent_before(pre_snap : Map[String, String], dir : String, path : String) -> Bool {
+  if pre_snap.get(drv_cstub_snap_key(path)).unwrap_or("") == "missing" {
+    return true
+  }
+  match pre_snap.get(drv_cstub_snap_key("names:" + dir)) {
+    Some(names) => simd_find_str(names, 0, names.length(), "\n" + drv_ascii_lower(drv_path_basename(path)) + "\n") < 0
+    None => false
+  }
 }
 
 fn drv_strip_trailing_slash(p : String) -> String {
@@ -1902,7 +1941,7 @@ fn drv_cstub_racy_ancestors(
       match drv_fs_readlink(cur) {
         None => return true
         Some(raw_target) => {
-          match pre_snap.get(cur) {
+          match pre_snap.get(drv_cstub_snap_key(cur)) {
             Some(pre_val) =>
               if cur_id + "|" + raw_target != pre_val {
                 return true
@@ -1931,7 +1970,7 @@ fn drv_cstub_racy_ancestors(
       }
       checked_paths.set(cur, true)
       if !drv_cstub_is_shared_os_root(world, cur) {
-        match pre_snap.get(cur) {
+        match pre_snap.get(drv_cstub_snap_key(cur)) {
           Some(pre_val) =>
             if cur_id != pre_val {
               return true
@@ -1943,7 +1982,7 @@ fn drv_cstub_racy_ancestors(
         }
       }
     } else {
-      match pre_snap.get(cur) {
+      match pre_snap.get(drv_cstub_snap_key(cur)) {
         Some(pre_val) =>
           if cur_id != pre_val {
             return true
@@ -1987,7 +2026,7 @@ fn drv_cstub_racy_search_dir(
     if drv_lstat_kind(cur) != 0 {
       return drv_cstub_racy_file(world, cur, start_ms, pre_snap, checked_paths)
     }
-    match pre_snap.get(cur) {
+    match pre_snap.get(drv_cstub_snap_key(cur)) {
       Some(pre_val) =>
         if pre_val != "missing" {
           return true
@@ -2065,6 +2104,11 @@ fn drv_cstub_read_dep_manifest(
   } else if !drv_cstub_path_eq(manifest_scope, src_path) {
     return None
   }
+  let digest = lines[lines.length() - 1]
+  let body = slice_str(txt, 0, txt.length() - digest.length() - 1)
+  if digest != "sha256:" + drv_sha256_str(body) {
+    return None
+  }
   let hcount = drv_cstub_parse_nonneg_int(lines[2])
   if hcount < 0 || lines.length() < hcount + 6 {
     return None
@@ -2085,12 +2129,6 @@ fn drv_cstub_read_dep_manifest(
   if acount < 0 || lines.length() != hcount + scount + acount + 6 {
     return None
   }
-  let body_sb = StringBuilder()
-  body_sb.write_string("v5\n")
-  body_sb.write_string(lines[1])
-  body_sb.write_string("\n")
-  body_sb.write_string(lines[2])
-  body_sb.write_string("\n")
   let read_sec = fn(start : Int, count : Int, out_keys : Option[Array[String]], out_abs : Array[String]) -> Bool {
     let mut i = 0
     while i < count {
@@ -2098,9 +2136,10 @@ fn drv_cstub_read_dep_manifest(
       if l.length() == 0 {
         return false
       }
-      let exp = if is_reloc {
-        match drv_cstub_expand_dep_path(world, map_root, rt_inc_dirs, l) {
-          Some(v) => v
+      let exp = if is_reloc && !drv_cstub_is_absent_rule(l) {
+        let plain = drv_strip_trailing_slash(l)
+        match drv_cstub_expand_dep_path(world, map_root, rt_inc_dirs, plain) {
+          Some(v) => if plain == l { v } else { v + "/" }
           None => return false
         }
       } else {
@@ -2111,8 +2150,6 @@ fn drv_cstub_read_dep_manifest(
         None => ()
       }
       out_abs.push(exp)
-      body_sb.write_string(l)
-      body_sb.write_string("\n")
       i = i + 1
     }
     true
@@ -2122,21 +2159,13 @@ fn drv_cstub_read_dep_manifest(
   if !read_sec(3, hcount, Some(key_hdrs), abs_hdrs) {
     return None
   }
-  body_sb.write_string(sdir_hdr)
-  body_sb.write_string("\n")
   let key_sys_dirs : Array[String] = []
   let abs_sys_dirs : Array[String] = []
   if !read_sec(hcount + 4, scount, Some(key_sys_dirs), abs_sys_dirs) {
     return None
   }
-  body_sb.write_string(abs_hdr)
-  body_sb.write_string("\n")
   let abs_absent : Array[String] = []
   if !read_sec(hcount + scount + 5, acount, None, abs_absent) {
-    return None
-  }
-  let expected_tail = "sha256:" + sha256_hex(body_sb.to_string())
-  if lines[hcount + scount + acount + 5] != expected_tail {
     return None
   }
   Some((key_hdrs, abs_hdrs, key_sys_dirs, abs_sys_dirs, abs_absent))
@@ -2168,7 +2197,23 @@ fn drv_cstub_format_dep_manifest(
   write_sec("sysdirs:", sys_dirs)
   write_sec("absent:", absent)
   let body = sb.to_string()
-  body + "sha256:" + sha256_hex(body) + "\n"
+  body + "sha256:" + drv_sha256_str(body) + "\n"
+}
+
+///|
+/// Two lines of `absent:` are no path: `*.gch` for the missing `.gch` beside
+/// every path of the manifest, and `names:<sha256>:<dir>` for a directory of
+/// the compiler's in which a name that turns up may be found first.
+fn drv_cstub_is_absent_rule(l : String) -> Bool {
+  l == "*.gch" || drv_starts_with(l, "names:")
+}
+
+///|
+/// The `names:` line of `dir` as it is now.
+fn drv_cstub_names_line(world : World, dir : String) -> String {
+  let names = fs_list_dir(world, dir)
+  drv_sort_strings(names)
+  "names:" + drv_sha256_str(names.join("\n")) + ":" + dir
 }
 
 ///|
@@ -2209,13 +2254,39 @@ fn drv_cstub_try_hit(
     }
     sdi = sdi + 1
   }
-  let mut ai = 0
+  // `*` sorts before every path.
+  let gch = absent.length() > 0 && absent[0] == "*.gch"
+  if gch {
+    for h in abs_hdrs {
+      let mk = h + ".gch"
+      let found = match absent_memo.get(mk) {
+        Some(v) => v
+        None => {
+          let v = fs_exists(world, mk)
+          absent_memo.set(mk, v)
+          v
+        }
+      }
+      if found {
+        return None
+      }
+    }
+  }
+  let mut ai = if gch { 1 } else { 0 }
   while ai < absent.length() {
     let cand = absent[ai]
     let exists_non_dir = match absent_memo.get(cand) {
       Some(v) => v
       None => {
-        let v = fs_exists(world, cand) && !fs_is_dir(world, cand)
+        // GCC looks into a directory `x.h.gch/`; `<dir>/` stands for all below it.
+        let v = if drv_starts_with(cand, "names:") {
+          drv_cstub_names_line(world, slice_str(cand, 71, cand.length())) != cand
+        } else if drv_ends_with(cand, "/") {
+          fs_exists(world, drv_strip_trailing_slash(cand))
+        } else {
+          (fs_exists(world, cand) && (drv_ends_with(cand, ".gch") || !fs_is_dir(world, cand))) ||
+            (gch && fs_exists(world, cand + ".gch"))
+        }
         absent_memo.set(cand, v)
         v
       }
@@ -2260,10 +2331,15 @@ fn drv_cstub_append_dep_args(
   if drv_is_cl_exe_driver(compiler) {
     argv.push("/sourceDependencies")
     argv.push(dep_tmp)
+    argv.push("/Fo" + obj_tmp)
+    return
   } else if drv_is_clang_cl_driver(compiler) {
     argv.push("/clang:-MD")
     argv.push("/clang:-MF")
     argv.push("/clang:" + dep_tmp)
+    // In this mode it names the target after the source, not after `-o`.
+    argv.push("/clang:-MQ")
+    argv.push("/clang:" + obj_tmp)
   } else {
     argv.push("-MD")
     argv.push("-MF")
@@ -2289,6 +2365,9 @@ fn drv_cstub_parse_and_hash_deps(
   search_dirs : Array[String],
   hash_sys_hdrs : Bool,
   sys_drive : String,
+  argv_head : Array[String],
+  own_argc : Int,
+  ask_memo : DrvCstubAskMemo,
 ) -> Result[(String, Array[String], Array[String], Array[String], String), String] {
   match drv_lstat_regular_size(world, dep_tmp) {
     Some(_) => ()
@@ -2335,12 +2414,41 @@ fn drv_cstub_parse_and_hash_deps(
       None => return Err("depfile_parse")
     }
   }
+  // What the compile read without listing it: recorded, or the object is not
+  // cached (`drv_cstub_hidden_inputs`).
+  let is_cl = is_cl_exe || drv_is_clang_cl_driver(argv_head[0])
+  let defs = StringBuilder()
+  let unknown = drv_cstub_unknown_input(world, argv_head, own_argc, is_cl, defs)
+  if unknown != "" {
+    return Err(drv_cstub_hidden_tag() + unknown)
+  }
+  let cc = match drv_cstub_ask_compiler(world, argv_head, src_path, search_dirs, is_cl_exe, ask_memo) {
+    Some(v) => v
+    None => return Err(drv_cstub_hidden_tag() + "search_dirs")
+  }
+  let is_immutable = fn(p : String) -> Bool { cas_is_immutable_sys_header_path(p, sys_drive) }
+  let scan_files : Array[String] = [src_path]
+  let own_headers : Array[String] = []
+  let mut i = 0
+  while i < raw_deps.length() {
+    let lp = drv_cstub_abs_lexical_path(world, raw_deps[i])
+    if lp.length() > 0 && !drv_cstub_path_eq(lp, src_path) {
+      let own = drv_cstub_in_dirs(lp, cc.own_dirs) || (is_immutable(lp) && is_immutable(drv_cstub_canon_path(world, lp)))
+      (if own { own_headers } else { scan_files }).push(lp)
+    }
+    i = i + 1
+  }
+  let hidden_absent : Array[String] = []
+  let hidden = drv_cstub_hidden_inputs(world, scan_files, argv_head, defs.to_string(), is_cl, cc, own_headers, raw_deps, hidden_absent)
+  if hidden != "" {
+    return Err(drv_cstub_hidden_tag() + hidden)
+  }
   let all_hdrs : Array[String] = []
   let seen_all : Map[String, Bool] = Map([])
   let hdrs : Array[String] = []
   let sys_dirs : Array[String] = []
   let seen_sys_dirs : Map[String, Bool] = Map([])
-  let mut i = 0
+  i = 0
   while i < raw_deps.length() {
     let cp = drv_cstub_canon_path(world, raw_deps[i])
     if drv_cstub_path_eq(cp, norm_src) {
@@ -2378,18 +2486,62 @@ fn drv_cstub_parse_and_hash_deps(
   // 1. Sample negative-cache shadow candidates across ALL included headers
   //    (including skipped immutable OS/SDK headers) so newly added project
   //    shadow headers (e.g. `-Iinc/stdint.h`) always trigger MISS.
-  let cands = drv_cstub_shadow_candidates(all_hdrs, search_dirs)
+  //    A dir that is missing now goes first, since the compiler does not say
+  //    where it would stand.
+  let order = cc.missing.copy()
+  order.push(drv_cstub_abs_lexical_path(world, drv_file_dir(world, src_path)))
+  drv_push_all_str(order, cc.dirs)
+  let cands = drv_cstub_shadow_candidates(all_hdrs, order, cc.own_dirs)
+  drv_push_all_str(cands, hidden_absent)
   let absent : Array[String] = []
   let existing_cands : Array[String] = []
-  let mut ci = 0
-  while ci < cands.length() {
-    let cand = cands[ci]
-    if !fs_exists(world, cand) {
-      absent.push(cand)
-    } else {
-      existing_cands.push(cand)
+  let seen_cands : Map[String, Bool] = Map([])
+  let add_absent = fn(c : String) -> Unit {
+    if !seen_cands.contains(c) {
+      seen_cands.set(c, true)
+      absent.push(c)
     }
-    ci = ci + 1
+  }
+  for d in cc.own_missing {
+    if !is_immutable(d) {
+      add_absent(d + "/")
+    }
+  }
+  let names_lines : Map[String, String] = Map([])
+  // GCC takes `<dir>/x.h.gch` without a `<dir>/x.h`.
+  let gch_rule = !is_cl && !cc.clang
+  if gch_rule {
+    add_absent("*.gch")
+  }
+  for cand in cands {
+    if seen_cands.contains(cand) || is_immutable(cand) || (gch_rule && drv_ends_with(cand, ".gch")) {
+      continue
+    }
+    if fs_exists(world, cand) && !fs_is_dir(world, cand) {
+      seen_cands.set(cand, true)
+      existing_cands.push(cand)
+      continue
+    }
+    // Below a missing directory, that directory is enough. A name that is new
+    // in a directory of the compiler's shows in the list of its names.
+    let mut line = cand
+    let mut up = drv_parent_dir(cand)
+    if drv_lstat_kind(cand) == 0 {
+      while up.length() > 3 && (seen_cands.contains(up + "/") || drv_lstat_kind(up) == 0) {
+        line = up + "/"
+        up = drv_parent_dir(up)
+      }
+      if drv_cstub_in_dirs(cand, cc.own_dirs) &&
+        fs_is_dir(world, up) &&
+        !(map_root != "" && drv_cstub_path_has_prefix(up, drv_cstub_prefix_slash(map_root))) {
+        line = names_lines.get(up).unwrap_or("")
+        if line == "" {
+          line = drv_cstub_names_line(world, up)
+          names_lines.set(up, line)
+        }
+      }
+    }
+    add_absent(line)
   }
   // 2. Relativize manifest paths if src, every header, sysdir, and absent
   //    candidate stay safely inside `map_root` / mappable `rt_inc_dirs[i]`.
@@ -2403,11 +2555,12 @@ fn drv_cstub_parse_and_hash_deps(
   let relativize = fn(src : Array[String], out_keys : Array[String], out_abs : Option[Array[String]]) -> Bool {
     let mut ri = 0
     while ri < src.length() {
-      let (kp, bad) = drv_cstub_key_path_checked(world, map_root, rt_inc_dirs, src[ri])
+      let plain = drv_strip_trailing_slash(src[ri])
+      let (kp, bad) = drv_cstub_key_path_checked(world, map_root, rt_inc_dirs, plain)
       if bad {
         return false
       }
-      out_keys.push(kp)
+      out_keys.push(if plain == src[ri] { kp } else { kp + "/" })
       match out_abs {
         Some(abs_arr) => abs_arr.push(src[ri])
         None => ()
@@ -2472,6 +2625,37 @@ fn drv_cstub_parse_and_hash_deps(
       return Err("racy_search_dir")
     }
     i = i + 1
+  }
+  // The dirs that only the compiler knew of, and what `__has_include` did not
+  // find: neither was looked at before the compile.
+  for d in cc.dirs {
+    if !pre_snap.contains(drv_cstub_snap_key(d)) && drv_cstub_racy_file(world, d, pre_hash_ms, pre_snap, checked_paths) {
+      return Err("racy_search_dir")
+    }
+  }
+  let parents : Map[String, Bool] = Map([])
+  for dir in names_lines.keys() {
+    if drv_cstub_lpath_ts_is_racy(drv_cstub_canon_path(world, dir), pre_hash_ms) {
+      return Err("racy_absent")
+    }
+  }
+  for list in [cc.missing, cc.own_missing, hidden_absent] {
+    for p in list {
+      if !drv_ends_with(p, ".gch") && !drv_ends_with(p, ".pch") && !is_immutable(p) {
+        let mut gone = p
+        let mut up = drv_parent_dir(p)
+        while up.length() > 3 && drv_lstat_kind(up) == 0 {
+          gone = up
+          up = drv_parent_dir(up)
+        }
+        if up.length() > 3 && !parents.contains(up) && !drv_cstub_absent_before(pre_snap, up, gone) {
+          parents.set(up, true)
+          if drv_cstub_lpath_ts_is_racy(drv_cstub_canon_path(world, up), pre_hash_ms) {
+            return Err("racy_absent")
+          }
+        }
+      }
+    }
   }
   if any_racy(existing_cands) {
     return Err("racy_shadow_cand")
@@ -2558,6 +2742,9 @@ fn drv_cstub_publish_one(
   pin : DrvCasPinSession,
   out_consumed : Array[String],
   out_inputs_incomplete : Array[Bool],
+  argv_head : Array[String],
+  own_argc : Int,
+  ask_memo : DrvCstubAskMemo,
 ) -> Result[(String, String, Bool), String] {
   match drv_lstat_regular_size(world, obj_tmp) {
     Some(_) => ()
@@ -2568,26 +2755,19 @@ fn drv_cstub_publish_one(
       out_inputs_incomplete[0] = true
     }
   }
-  let local_fallback = fn(bk : String, suffix : String) -> (String, String, Bool) {
+  let local_fallback = fn(suffix : String) -> (String, String, Bool) {
     let obj_hash = match drv_cas_sha256_file_uncached(obj_tmp) {
       Some(h) => h
       None => drv_tmp_tag(world, obj_tmp)
     }
-    let local_key = drv_cstub_final_key(bk, "local:" + obj_hash)
+    let local_key = drv_cstub_final_key(base_key, "local:" + obj_hash)
     if trace_cas {
       io_eprintln(
         world,
-        if bk == "norun_local" {
-          "[cas] cstub=" + src_path + " BYPASS (test --no-run)"
-        } else {
-          "[cas] cstub=" + src_path + " MISS key=" + drv_prefix16(local_key) + suffix
-        },
+        "[cas] cstub=" + src_path + " MISS key=" + drv_prefix16(local_key) + suffix,
       )
     }
     (local_key, obj_tmp, true)
-  }
-  if base_key.length() == 0 {
-    return Ok(local_fallback("norun_local", ""))
   }
   // Re-hash `src_path` uncached after compile: if it changed since `src_hash`
   // or we cannot pin CAS entries, skip CAS publishing completely and link
@@ -2597,7 +2777,7 @@ fn drv_cstub_publish_one(
     None => false
   }
   if !post_src_ok || pin.lock_handle < 0L {
-    return Ok(local_fallback(base_key, ""))
+    return Ok(local_fallback(""))
   }
   let (manifest_scope, hdrs, sys_dirs, absent, hdrs_fp) = match
     drv_cstub_parse_and_hash_deps(
@@ -2615,14 +2795,18 @@ fn drv_cstub_publish_one(
       search_dirs,
       hash_sys_hdrs,
       sys_drive,
+      argv_head,
+      own_argc,
+      ask_memo,
     )
   {
     Ok(v) => v
     Err(reason) => {
-      if out_inputs_incomplete.length() > 0 {
+      // A compile with a hidden input is not cached; its depfile is complete.
+      if out_inputs_incomplete.length() > 0 && !drv_starts_with(reason, drv_cstub_hidden_tag()) {
         out_inputs_incomplete[0] = true
       }
-      return Ok(local_fallback(base_key, " (local: " + reason + ")"))
+      return Ok(local_fallback(" (local: " + reason + ")"))
     }
   }
   let final_key = drv_cstub_final_key(base_key, hdrs_fp)
@@ -2695,7 +2879,7 @@ fn drv_c_source_section_flags(
     }
     false
   }
-  let (fn_flags, data_flags, bigobj_flags) = if drv_is_clang_cl_driver(compiler) {
+  let (fn_flags, data_flags, bigobj_flags) = if drv_is_clang_cl_driver(compiler) || drv_is_cl_exe_driver(compiler) {
     (["/Gy", "/Gy-", "-Gy", "-Gy-"], ["/Gw", "/Gw-", "-Gw", "-Gw-"], ["/bigobj", "-bigobj"])
   } else {
     (["-ffunction-sections", "-fno-function-sections"], ["-fdata-sections", "-fno-data-sections"], ["-Wa,-mbig-obj"])
@@ -2733,6 +2917,8 @@ struct DrvWsCstubMiss {
   /// The compile command without its output arguments (`argv` is `argv_head`
   /// plus `drv_cstub_append_dep_args` for `obj_tmp` / `dep_tmp`).
   argv_head : Array[String]
+  /// How many of `argv_head` are `CC` and the flags of the target.
+  own_argc : Int
   argv : Array[String]
 }
 
@@ -3106,6 +3292,7 @@ fn drv_plan_ws_c_sources(
         let obj_tmp = stage_dir + "/obj_" + miss_idx.to_string() + ".o"
         let dep_tmp = stage_dir + "/dep_" + miss_idx.to_string() + ".d"
         let argv : Array[String] = drv_cc_head(world, qbe_target, compiler, is_cxx)
+        let own_argc = argv.length() + base_target_flags.length()
         drv_push_all_str(argv, eff_cc_flags)
         drv_cstub_append_rt_prefix_maps_and_incs(world, argv, compiler, map_root, rt_inc_dirs)
         argv.push("-c")
@@ -3143,6 +3330,7 @@ fn drv_plan_ws_c_sources(
           pre_snap: pre_snap,
           search_dirs: search_dirs,
           argv_head: argv_head,
+          own_argc: own_argc,
           argv: argv,
         })
       }
@@ -3381,6 +3569,7 @@ fn drv_finish_ws_c_sources(
   let slot_objs = plan.slot_objs
   let slot_keys = plan.slot_keys
   let mut keep_stage = false
+  let ask_memo = drv_cstub_ask_memo()
   let mut mi = 0
   while mi < plan.misses.length() {
     let m = plan.misses[mi]
@@ -3410,6 +3599,9 @@ fn drv_finish_ws_c_sources(
       pin,
       [],
       [],
+      m.argv_head,
+      m.own_argc,
+      ask_memo,
     )
     {
       Err(e) => {
@@ -3735,6 +3927,7 @@ fn drv_ws_cstub_restage(world : World, plan : DrvWsCstubPlan, cache_dir : String
       pre_snap: m.pre_snap,
       search_dirs: m.search_dirs,
       argv_head: m.argv_head,
+      own_argc: m.own_argc,
       argv: argv,
     })
     mi = mi + 1
@@ -4160,7 +4353,6 @@ fn drv_compile_pkg_rc_sources(
   test_only : Bool,
   out_consumed : Array[String],
   out_inputs_incomplete : Array[Bool],
-  bypass_cache : Bool,
 ) -> Result[Unit, String] {
   if !drv_target_is_windows(qbe_target) {
     return Ok(())
@@ -4230,7 +4422,7 @@ fn drv_compile_pkg_rc_sources(
       out_inputs_incomplete[0] = true
     }
     let res_fp = drv_rc_inputs_fp(world, rc_path, rc_dir, rc_txt, file_hash_memo).unwrap_or("")
-    let rc_bypass = bypass_cache || res_fp == ""
+    let rc_bypass = res_fp == ""
     let abi = if is_msvc { "msvc" } else { "mingw" }
     let mut key = sha256_hex(drv_join_char(
       ["rc-v3", qbe_target, abi, rc_bin, rc_tool_id, rc_path, rc_hash, res_fp], "|",
