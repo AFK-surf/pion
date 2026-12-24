@@ -907,7 +907,7 @@ typedef struct {
   int established;
   /* The caller's file status flags, restored when the handshake fails: the
    * relay runs both sockets with O_NONBLOCK (send(2) with MSG_DONTWAIT can
-   * still block on Darwin; see relay_send_all). */
+   * still block on Darwin; see relay_send_some). */
   int user_fl;
   pthread_t thread;
   int started;
@@ -1088,10 +1088,10 @@ static int relay_stopped(FdRelay *r) {
   return __atomic_load_n(&r->stop, __ATOMIC_ACQUIRE);
 }
 
-/* Sends all of buf to `to` without ever blocking past a stop request: the
- * socket is non-blocking and waited for with poll together with the wake
- * pipe, so a peer that stops reading cannot hold the relay, and so the wrap
- * that waits for it, beyond the handshake deadline. 0 sent, -1 not.
+/* Sends what `to` takes now of buf[*off..len]; the relay's poll waits to send
+ * the rest, together with the other direction and the wake pipe. So a peer that
+ * stops reading holds neither the other direction nor the wrap that waits for
+ * the relay beyond the handshake deadline. 0 going on, -1 the socket failed.
  *
  * Why O_NONBLOCK and not send(..., MSG_DONTWAIT): on macOS 27.0.1 (Darwin
  * 27.0.0, ARM64) a minimal C probe -- a blocking loopback TCP socket whose
@@ -1100,34 +1100,14 @@ static int relay_stopped(FdRelay *r) {
  * full (killed after 20 s), while the same loop on an O_NONBLOCK socket got
  * EAGAIN at once. Here that showed as a wrap past its deadline (5.1 s for a
  * 500 ms handshake, or hung for over a minute). Do not go back to MSG_DONTWAIT. */
-static int relay_send_all(FdRelay *r, int to, const uint8_t *buf, size_t n) {
-  size_t off = 0;
-  while (off < n) {
-    if (relay_stopped(r)) {
-      return -1;
-    }
-    ssize_t w = send(to, buf + off, n - off, 0);
+static int relay_send_some(int to, const uint8_t *buf, size_t *off, size_t len) {
+  while (*off < len) {
+    ssize_t w = send(to, buf + *off, len - *off, 0);
     if (w > 0) {
-      off += (size_t)w;
-      continue;
+      *off += (size_t)w;
+    } else if (w == 0 || errno != EINTR) {
+      return w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) ? 0 : -1;
     }
-    if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
-      struct pollfd p[2];
-      p[0].fd = to;
-      p[0].events = POLLOUT;
-      p[0].revents = 0;
-      p[1].fd = r->wake_r;
-      p[1].events = POLLIN;
-      p[1].revents = 0;
-      if (poll(p, 2, -1) < 0 && errno != EINTR) {
-        return -1;
-      }
-      if (p[1].revents & (POLLIN | POLLHUP | POLLERR)) {
-        return -1;
-      }
-      continue;
-    }
-    return -1;
   }
   return 0;
 }
@@ -1166,33 +1146,38 @@ static void *relay_thread_main(void *arg) {
     return NULL;
   }
 
-  uint8_t buf[16384];
+  /* Each direction holds what it read until the other socket has taken it, and
+   * only that direction stops reading meanwhile: a caller that writes without
+   * reading fills `in`, and its own data must still reach the peer. */
+  uint8_t out[16384], in[16384];
+  size_t out_off = 0, out_len = 0, in_off = 0, in_len = 0;
+  int in_open = 1;
   struct pollfd pfds[3];
   while (!relay_stopped(r)) {
-    pfds[0].fd = local_fd;
-    pfds[0].events = POLLIN;
-    pfds[0].revents = 0;
-    pfds[1].fd = r->user_fd;
-    pfds[1].events = POLLIN;
-    pfds[1].revents = 0;
+    int out_held = out_off < out_len;
+    int in_held = in_off < in_len;
+    pfds[0].events = (short)((out_held ? 0 : POLLIN) | (in_held ? POLLOUT : 0));
+    pfds[1].events = (short)((in_open && !in_held ? POLLIN : 0) | (out_held ? POLLOUT : 0));
+    /* Not polled with nothing to wait for: a hang-up is reported regardless. */
+    pfds[0].fd = pfds[0].events ? local_fd : -1;
+    pfds[1].fd = pfds[1].events ? r->user_fd : -1;
     pfds[2].fd = r->wake_r;
     pfds[2].events = POLLIN;
-    pfds[2].revents = 0;
+    pfds[0].revents = pfds[1].revents = pfds[2].revents = 0;
 
-    int pr = poll(pfds, 3, -1);
-    if (pr < 0) {
+    if (poll(pfds, 3, -1) < 0) {
       if (errno == EINTR) continue;
       break;
     }
-    if (pfds[2].revents & (POLLIN | POLLHUP | POLLERR)) {
+    if (pfds[2].revents) {
       break;
     }
-    if (pfds[0].revents & (POLLIN | POLLHUP | POLLERR)) {
-      ssize_t n = recv(local_fd, buf, sizeof(buf), 0);
-      if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
-        continue;
-      }
-      if (n <= 0) {
+    if (!out_held && pfds[0].revents) {
+      ssize_t n = recv(local_fd, out, sizeof(out), 0);
+      if (n > 0) {
+        out_off = 0;
+        out_len = (size_t)n;
+      } else if (n == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
         /* Network.framework closed its side. After a failed handshake (it
          * cancels the connection before wrap returns) the socket is still the
          * caller's: leave it as it is. */
@@ -1201,22 +1186,23 @@ static void *relay_thread_main(void *arg) {
         }
         break;
       }
-      if (relay_send_all(r, r->user_fd, buf, (size_t)n) != 0) {
-        break;
+    }
+    if (in_open && !in_held && pfds[1].revents) {
+      ssize_t n = recv(r->user_fd, in, sizeof(in), 0);
+      if (n > 0) {
+        in_off = 0;
+        in_len = (size_t)n;
+      } else if (n == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
+        /* The peer sends no more; what the caller writes still goes out.
+         * Closing local_fd here would reset it under a pending write, and
+         * Network.framework would drop what it has not read yet. */
+        in_open = 0;
+        shutdown(local_fd, SHUT_WR);
       }
     }
-    if (!relay_stopped(r) && (pfds[1].revents & (POLLIN | POLLHUP | POLLERR))) {
-      ssize_t n = recv(r->user_fd, buf, sizeof(buf), 0);
-      if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
-        continue;
-      }
-      if (n <= 0) {
-        shutdown(local_fd, SHUT_WR);
-        break;
-      }
-      if (relay_send_all(r, local_fd, buf, (size_t)n) != 0) {
-        break;
-      }
+    if (relay_send_some(r->user_fd, out, &out_off, out_len) != 0 ||
+        relay_send_some(local_fd, in, &in_off, in_len) != 0) {
+      break;
     }
   }
   close(local_fd);

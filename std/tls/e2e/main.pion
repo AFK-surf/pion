@@ -346,6 +346,10 @@ fn run(world : World, port : Int, want_proto : String, stall_port : Int) -> Resu
   if r8.status != 200 || r8.body != "gated-ok" {
     return Err("post-timeout response mismatch: " + r8.body)
   }
+  // The stream ends with the peer's last byte: its close_notify is no data.
+  if !sb8.to_string().ends_with("\r\n\r\ngated-ok") {
+    return Err("bytes after the response: " + sb8.length().to_string() + " in all")
+  }
   io_println(world, "deterministic gated Timeout + reuse + timeout_ms=-1 + sticky Eof ok")
 
   // 9. Large 128 KiB POST /echo through https_request (O(N) framing + bounded 64 KiB write scratch).
@@ -1169,6 +1173,100 @@ fn server_close(world : World, cert : String, key : String, count : Int) -> Resu
   Ok(())
 }
 
+/// One piece of the streams of `duplex`; its odd length keeps a lost or
+/// repeated buffer from lining up with the pattern.
+fn duplex_piece() -> Bytes {
+  let b = Bytes::new(65521)
+  let mut i = 0
+  while i < b.length() {
+    b[i] = ((i * 31 + i / 251) % 256).to_byte()
+    i = i + 1
+  }
+  b
+}
+
+/// Reads `pieces` pieces and compares every byte.
+fn duplex_read(world : World, c : tls::TlsConn, piece : Bytes, pieces : Int) -> Result[Unit, String] {
+  let n = piece.length()
+  let want = pieces * n
+  let mut got = 0
+  while got < want {
+    match tls::tls_read_bytes_result(world, c, 65536, 10000) {
+      tls::TlsReadResult::Data(b) => {
+        let mut off = 0
+        while off < b.length() {
+          let at = (got + off) % n
+          let take = if b.length() - off < n - at { b.length() - off } else { n - at }
+          if b.view(off, off + take) != piece.view(at, at + take) {
+            return Err("wrong bytes received near offset " + (got + off).to_string())
+          }
+          off = off + take
+        }
+        got = got + b.length()
+      }
+      tls::TlsReadResult::Eof => return Err("end of stream after " + got.to_string() + " of " + want.to_string() + " bytes")
+      tls::TlsReadResult::Timeout => return Err("no data for 10 s after " + got.to_string() + " of " + want.to_string() + " bytes")
+      tls::TlsReadResult::Woken => return Err("read unexpectedly woken")
+      tls::TlsReadResult::Error(e) => return Err("read after " + got.to_string() + " of " + want.to_string() + " bytes: " + e)
+    }
+  }
+  if got != want {
+    return Err("received " + got.to_string() + " bytes, expected " + want.to_string())
+  }
+  Ok(())
+}
+
+fn duplex_write(world : World, c : tls::TlsConn, piece : Bytes, pieces : Int) -> Result[Unit, String] {
+  let mut i = 0
+  while i < pieces {
+    match tls::tls_write_bytes(world, c, piece) {
+      Ok(_) => ()
+      Err(e) => return Err("write " + i.to_string() + " of " + pieces.to_string() + ": " + e)
+    }
+    i = i + 1
+  }
+  Ok(())
+}
+
+/// Wrapped sockets under load, one connection per mode:
+///   both   each side sends all of its data at once, and this side reads none
+///          before all of its own is written: what the peer sends meanwhile
+///          must not keep the writes from it.
+///   half   the peer sends one piece and ends its side, then reads on: what
+///          this side writes after that end still arrives. This side closes
+///          once a line on stdin says so.
+///   close  the peer sends, then closes: every byte arrives, then the end.
+fn duplex(world : World, port : Int, mode : String, pieces : Int) -> Result[Unit, String] {
+  let cfg = tls::TlsConfig::{ ..tls::tls_config_default(), connect_timeout_ms: 10000, write_timeout_ms: 10000 }
+  let fd = tcp_connect(world, "127.0.0.1", port)
+  if fd < 0 {
+    return Err("connect failed")
+  }
+  let c = tls::tls_wrap_fd_with(world, fd, "localhost", port, cfg)?
+  let piece = duplex_piece()
+  let t0 = clock_monotonic_us()
+  if mode == "both" {
+    duplex_write(world, c, piece, pieces)?
+  }
+  duplex_read(world, c, piece, if mode == "half" { 1 } else { pieces })?
+  match tls::tls_read_bytes_result(world, c, 64, 10000) {
+    tls::TlsReadResult::Eof => ()
+    tls::TlsReadResult::Error(e) => return Err(mode + ": no clean end of stream: " + e)
+    tls::TlsReadResult::Data(b) => return Err(mode + ": " + b.length().to_string() + " bytes after the last one")
+    tls::TlsReadResult::Timeout => return Err(mode + ": no end of stream for 10 s after the last byte")
+    tls::TlsReadResult::Woken => return Err(mode + ": read unexpectedly woken")
+  }
+  if mode == "half" {
+    duplex_write(world, c, piece, pieces)?
+    // The peer has no way left to say here that it has everything.
+    let _ = io_read_line(world)
+  }
+  tls::tls_close(world, c)
+  let ms = (clock_monotonic_us() - t0) / 1000L
+  io_println(world, "duplex " + mode + ": " + (pieces * piece.length()).to_string() + " bytes ok in " + ms.to_string() + " ms")
+  Ok(())
+}
+
 extern "C" fn c_tls_test_fail_load(sym : Ptr) -> Int = "pion_tls_test_fail_load"
 
 pub fn main(world : World) -> Int {
@@ -1221,6 +1319,15 @@ pub fn main(world : World) -> Int {
       }
       Err(e) => {
         io_eprintln(world, "tls loadfail FAILED: " + e)
+        return 1
+      }
+    }
+  }
+  if args.length() == 5 && args[1] == "duplex" {
+    match duplex(world, parse_port(args[2]), args[3], parse_port(args[4])) {
+      Ok(_) => return 0
+      Err(e) => {
+        io_eprintln(world, "tls duplex FAILED: " + e)
         return 1
       }
     }

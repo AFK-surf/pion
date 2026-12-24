@@ -610,6 +610,126 @@ fi
 
 }
 
+duplex() {
+# A wrapped socket with both directions under load, a peer that ends its side
+# and reads on, and a peer that closes right after its last byte (`duplex` in
+# main.pion). The peer of `both` sends and receives on one non-blocking socket,
+# so only the client can stall.
+cat > "$work/peer.py" <<'PYEOF'
+import os, select, socket, ssl, subprocess, sys, time
+exe, cert, key = sys.argv[1:]
+piece = bytes((i * 31 + i // 251) % 256 for i in range(65521))
+ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+ctx.load_cert_chain(cert, key)
+srv = socket.create_server(("127.0.0.1", 0))
+srv.settimeout(30)
+env = os.environ.copy()
+env["SSL_CERT_FILE"] = cert
+if sys.platform in ("msys", "cygwin"):
+    env["SSL_CERT_FILE"] = subprocess.check_output(["cygpath", "-w", cert], text=True).strip()
+
+def check(b, got):
+    at = got % len(piece)
+    if b != (piece + piece)[at:at + len(b)]:
+        sys.exit("wrong bytes from the client near offset %d" % got)
+    return got + len(b)
+
+def half(raw, total):
+    # Through memory: close_notify goes out without looking for the client's,
+    # which would fail on data that comes first.
+    inp, out = ssl.MemoryBIO(), ssl.MemoryBIO()
+    s = ctx.wrap_bio(inp, out, server_side=True)
+    def run(f, *a):
+        while True:
+            try:
+                return f(*a)
+            except ssl.SSLWantReadError:
+                if out.pending:
+                    raw.sendall(out.read())
+                b = raw.recv(65536)
+                inp.write(b) if b else inp.write_eof()
+    run(s.do_handshake)
+    s.write(piece)
+    try:
+        s.unwrap()
+    except ssl.SSLWantReadError:
+        pass
+    raw.sendall(out.read())
+    raw.shutdown(socket.SHUT_WR)
+    got = 0
+    while got < total:
+        b = run(s.read, 65536)
+        if not b:
+            sys.exit("client ended after %d of %d bytes" % (got, total))
+        got = check(b, got)
+
+def pump(s, total, recv_total):
+    sent = got = 0
+    while sent < total or got < recv_total:
+        moved = False
+        if got < recv_total:
+            try:
+                b = s.recv(65536)
+                if not b:
+                    sys.exit("client ended after %d of %d bytes" % (got, recv_total))
+                got = check(b, got)
+                moved = True
+            except (ssl.SSLWantReadError, ssl.SSLWantWriteError):
+                pass
+        if sent < total:
+            try:
+                sent += s.send(memoryview(piece)[sent % len(piece):][:16384])
+                moved = True
+            except (ssl.SSLWantReadError, ssl.SSLWantWriteError):
+                pass
+        if not moved and not any(select.select([s] if got < recv_total else [], [s] if sent < total else [], [], 30)):
+            sys.exit("stalled for 30 s: sent %d of %d, received %d of %d" % (sent, total, got, recv_total))
+
+for mode, pieces in (("both", int(os.environ.get("DUPLEX_PIECES", "1024"))), ("half", 256), ("close", 1), ("close", 256)):
+    t0 = time.monotonic()
+    child = subprocess.Popen([exe, "duplex", str(srv.getsockname()[1]), mode, str(pieces)], env=env, stdin=subprocess.PIPE)
+    lost = None
+    try:
+        raw = srv.accept()[0]
+        raw.settimeout(30)
+        total = pieces * len(piece)
+        try:
+            if mode == "half":
+                half(raw, total)
+                child.stdin.close()
+                child.wait(timeout=60)
+                raw.close()
+            else:
+                s = ctx.wrap_socket(raw, server_side=True)
+                s.setblocking(False)
+                pump(s, total, total if mode == "both" else 0)
+                while True:  # sends close_notify; the client's is not waited for
+                    try:
+                        s.unwrap()
+                    except ssl.SSLWantWriteError:
+                        if select.select([], [s], [], 30)[1]:
+                            continue
+                        sys.exit("no room for close_notify in 30 s")
+                    except ssl.SSLWantReadError:
+                        pass
+                    break
+                s.close()
+        except OSError as e:
+            lost = e
+            print("peer: %s: %s" % (mode, e), flush=True)
+            raw.close()
+            child.stdin.close()
+        if child.wait(timeout=60) or lost:
+            sys.exit("FAIL: std/tls duplex %s, %d bytes" % (mode, total))
+    finally:
+        if child.poll() is None:
+            child.kill()
+            child.wait()
+    print("std/tls duplex %s: %d bytes, %.2f s" % (mode, total, time.monotonic() - t0), flush=True)
+PYEOF
+"$PYTHON" "$work/peer.py" "$TMP/tls_e2e" "$TMP/cert.pem" "$TMP/key.pem"
+}
+
 ios_link() {
 # iOS (`[link.ios]`): the same client links for the iOS device and the iOS Simulator, each binary stamped with its
 # platform. Built and linked only (no simulator is booted here); `PION_TLS_IOS_SIM_RUN=1` also runs the Simulator
@@ -676,6 +796,7 @@ for VER in $TLS_VERSIONS; do
   start "tls$n" host_round "$VER"
 done
 start checks checks
+start duplex duplex
 start coexist coexist
 if [ "$(uname -s)" = Darwin ]; then
   for T in ios_sim_arm64 ios_arm64; do
