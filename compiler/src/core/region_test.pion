@@ -674,6 +674,8 @@ let CLO_HEAD : String =
   #|let GB : Array[Bag] = []
   #|#thread_local let TB : Array[Bag] = []
   #|fn nb() -> Bag { Bag::{ m: Map::new() } }
+  #|fn link(a : Bag, b : Bag) -> Unit { a.m = b.m }
+  #|fn both(f : () -> Unit, h : () -> Unit) -> Unit { f(); h(); f(); h(); f() }
   #|fn Bag::with(self : Bag, f : (Bag) -> Unit) -> Unit { f(self) }
   #|fn Bag::two(self : Bag, o : Bag, f : (Bag, Bag) -> Unit) -> Unit { f(self, o) }
   #|fn Bag::map(self : Bag, f : (Bag) -> Map[String, Int]) -> Map[String, Int] { f(self) }
@@ -1103,5 +1105,237 @@ test "lock regions: a trait method that calls its closure with top-level state, 
     let (t, want) = case
     let (ok, json, _) = check_one(head + "pub fn q(g : Mutex[Array[" + t + "]]) -> Unit { fill(g) }")
     assert(ok == want, t + "\n" + json)
+  }
+}
+
+///|
+test "lock regions: a later round of a loop, or a later call of a closure, finds other objects" {
+  let m = "Map[String, Int]"
+  for case in [
+    (m, "let mut c = nb(); for _i in 0..<2 { c.m = v; c = o }"),
+    (m, "let mut c = nb(); let mut j = 0; while j < 2 { c.m = v; c = o; j = j + 1 }"),
+    (m, "let mut c = nb(); let mut j = 0; while { c.m = v; j < 2 } { c = o; j = j + 1 }"),
+    (m, "let mut c = nb(); for j in 0..<3 { if j > 0 { c.m = v; continue }; c = o }"),
+    (m, "let mut c = nb(); for x in os { c.m = v; c = x }"),
+    (m, "let mut c = nb(); for _i in 0..<2 { for _j in 0..<2 { c.m = v }; c = o }"),
+    (m, "let mut c = nb(); let mut e = nb(); for _i in 0..<3 { c.m = v; c = e; e = o }"),
+    (m, "let mut c = nb(); for _i in 0..<2 { c.with(fn(b : Bag) { b.m = v }); c = o }"),
+    (m, "let mut c = nb(); for _i in 0..<2 { put(c, v); c = o }"),
+    // The third round is the first to store in `o`.
+    (m, "let x : Array[Bag] = []; let mut e : Array[Bag] = []; for _i in 0..<3 { for k in x { k.m = v }; e.push(o); e = x }"),
+    (m, "let x : Array[Bag] = []; let mut e : Array[Bag] = []; both(fn() { for k in x { k.m = v }; e = x }, fn() { e.push(o) })"),
+    (m, "let x : Array[Bag] = []; let mut e : Array[Bag] = []; both(fn() { e.push(o) }, fn() { for k in x { k.m = v }; e = x })"),
+    // Fields, elements and what is taken out of them.
+    (m, "let t = Pair::{ a: nb(), b: nb(), xs: [] }; for _i in 0..<2 { t.a.m = v; t.a = o }"),
+    (m, "let a = [nb()]; for _i in 0..<2 { a[0].m = v; a[0] = o }"),
+    (m, "let a = [nb()]; for _i in 0..<2 { for x in a { x.m = v }; a.push(o) }"),
+    (m, "let mut c : Option[Bag] = None; for _i in 0..<2 { match c { Some(x) => { x.m = v }; None => () }; c = Some(o) }"),
+    // Closures: called twice, one that stores and one that rebinds, kept, one calling another.
+    (m, "let mut c = nb(); let step = fn() { c.m = v; c = o }; step(); step()"),
+    (m, "let mut c = nb(); let a = fn() { c.m = v }; let b = fn() { c = o }; b(); a()"),
+    (m, "let mut c = nb(); let a = fn() { c.m = v }; let b = fn() { a() }; c = o; b()"),
+    (m, "let n = Mutex::new(0); let mut c = nb(); for _i in 0..<2 { n.with_lock(fn(_x) { c.m = v; c = o }) }"),
+    (m, "let n = Mutex::new(0); let mut c = nb(); let k = fn(_x : Int) { c.m = v }; c = o; n.with_lock(k)"),
+    (m, "let mut c = nb(); for _i in 0..<2 { let d = move c; os.push(d); c = nb(); c.m = v }"),
+    (m, "let fs : Array[() -> Unit] = []; for _i in 0..<2 { let mut c = nb(); fs.push(fn() { c.m = v }); c = o }; fs[0]()"),
+    (m, "let mut c = nb(); let step = fn(b : Bag) { b.m = v }; for _i in 0..<2 { step(c); c = o }"),
+    // One that calls itself.
+    (m, "let mut c = nb(); let mut f = fn() { () }; f = fn() { c.m = v; c = o; f() }; f()"),
+    (m, "let mut c = nb(); let mut f = fn() { () }; let h = fn() { c.m = v; f() }; f = fn() { c = o; h() }; f()"),
+    // Inward: an outside object stored in what later is part of the guarded value.
+    ("Bag", "let mut c = nb(); for _i in 0..<2 { c.m = o.m; c = v }"),
+    ("Bag", "let mut c = nb(); let a = fn() { c.m = o.m }; c = v; a()"),
+  ] {
+    let (t, body) = case
+    clo_rejects(t, body)
+  }
+}
+
+///|
+test "lock regions: running again keeps fresh and same-lock places legal" {
+  for body in [
+    "for _i in 0..<2 { let c = nb(); link(c, v) }",
+    "let mut c = nb(); c.m = v.m; c = o",
+    "let mut c = nb(); let a = fn() { c.m = v.m }; a(); c = o",
+    "let n = Mutex::new(0); let mut c = nb(); n.with_lock(fn(_x) { c.m = v.m; c = o })",
+    "let mut c = nb(); for _i in 0..<2 { c.m = v.m; c = nb() }",
+    "let mut c = v; for _i in 0..<2 { c.m = v.m; c = v }",
+    "let mut c = nb(); let mut e = nb(); for _i in 0..<2 { c.m = v.m; let t = c; c = e; e = t }",
+    "let mut best : Option[Bag] = None; for x in os { match best { Some(b) => b.m.set(\"a\", 1); None => () }; best = Some(x) }; ignore(v.m.length())",
+    "let mut f = fn() { () }; f = fn() { let mut c = nb(); c.m = v.m; f(); f() }; f()",
+    "let step = fn(b : Bag) { b.m = v.m }; for _i in 0..<2 { let c = nb(); step(c) }",
+  ] {
+    let src = CLO_HEAD + "pub fn q(g : Mutex[Bag], o : Bag, os : Array[Bag]) -> Unit { g.with_lock(fn(v) { " + body + " }) }"
+    let (ok, json, _) = check_one(src)
+    assert(ok, src + "\n" + json)
+  }
+}
+
+///|
+test "lock regions: a report for code that runs again says so, once, and nesting stays cheap" {
+  let sig = CLO_HEAD + "pub fn q(g : Mutex[Bag], o : Bag, n : Int) -> Unit { g.with_lock(fn(v) { let mut c = nb(); "
+  let (_, json, ds) = check_one(sig + "for _i in 0..<n { c.m = v.m; c = o } }) }")
+  assert(ds.length() == 1 && ds[0].message.contains("when this code runs again"), json)
+  // One that is wrong in the first round already is reported as such.
+  let (_, json2, ds2) = check_one(sig + "for _i in 0..<n { o.m = v.m; c = o } }) }")
+  assert(ds2.length() == 1 && !ds2[0].message.contains("runs again"), json2)
+  // Each closure calls the one before twice: 2^40 calls.
+  let mut chain = "let a0 = fn() { c.m = v.m }; "
+  for i in 1..<40 { chain = chain + "let a\{i} = fn() { a\{i - 1}(); a\{i - 1}() }; " }
+  for case in [("a39()", true), ("a39(); c = o; a39()", false)] {
+    let (end, want) = case
+    let (ok, json3, _) = check_one(sig + chain + end + " }) }")
+    assert(ok == want, end + "\n" + json3)
+  }
+}
+
+///|
+test "lock regions: rebind leak forms and controls" {
+  let head = RM_HEAD + "struct W { mut inner : Bag }\nfn twice(f : () -> Unit) -> Unit { f(); f() }\n"
+  for case in [
+    // 18 rebind leak forms
+    ("let mut t = nb(); let mut i = 0; while i < 2 { t.m = v.a.m; t = o; i = i + 1 }", false),
+    ("let mut t = nb(); for i in 0..<2 { ignore(i); t.m = v.a.m; t = o }", false),
+    ("let mut t = nb(); let mut i = 0; while i < 2 { put(t, v.a.m); t = o; i = i + 1 }", false),
+    ("let mut t = nb(); let mut i = 0; while i < 2 { t.kids.push(v.a); t = o; i = i + 1 }", false),
+    ("let mut t = nb(); let k = fn(b : Bag) { b.m = v.a.m }; let mut i = 0; while i < 2 { k(t); t = o; i = i + 1 }", false),
+    ("let mut t = nb(); let mut i = 0; while i < 2 { t.m = v.a.m; if i == 0 { t = o }; i = i + 1 }", false),
+    ("let mut a = nb(); let mut b = o; let mut i = 0; while i < 2 { a.m = v.a.m; let tmp = a; a = b; b = tmp; i = i + 1 }", false),
+    ("let ts = [nb()]; let mut i = 0; while i < 2 { ts[0].m = v.a.m; ts[0] = o; i = i + 1 }", false),
+    ("let mut t = Some(nb()); let mut i = 0; while i < 2 { match t { Some(x) => x.m = v.a.m; None => () }; t = Some(o); i = i + 1 }", false),
+    ("let mut t = nb(); let mut i = 0; while i < 2 { let mut j = 0; while j < 1 { t.m = v.a.m; j = j + 1 }; t = o; i = i + 1 }", false),
+    ("let mut t = nb(); let k = fn() { t.m = v.a.m }; t = o; k()", false),
+    ("let h = W::{ inner: nb() }; let k = fn() { h.inner.m = v.a.m }; h.inner = o; k()", false),
+    ("let h = W::{ inner: nb() }; let k = fn() { put(h.inner, v.a.m) }; h.inner = o; k()", false),
+    ("let h = W::{ inner: nb() }; let mut i = 0; while i < 2 { h.inner.m = v.a.m; h.inner = o; i = i + 1 }", false),
+    ("let ts = [nb()]; let k = fn() { ts[0].m = v.a.m }; ts[0] = o; k()", false),
+    ("let ts : Array[Bag] = []; let k = fn() { for x in ts { x.m = v.a.m } }; ts.push(o); k()", false),
+    ("let mut t = nb(); let k = fn() { t.m = v.a.m }; k(); t = o; k()", false),
+    ("let h = W::{ inner: nb() }; twice(fn() { h.inner.m = v.a.m; h.inner = o })", false),
+    // 9 rejecting controls
+    ("let mut s = nb(); let mut i = 0; while i < 2 { v.a.kids.push(s); s = o; i = i + 1 }", false),
+    ("let mut s = nb(); let mut i = 0; while i < 2 { v.a.m = s.m; s = o; i = i + 1 }", false),
+    ("let mut s = nb(); let mut i = 0; while i < 2 { put(v.a, s.m); s = o; i = i + 1 }", false),
+    ("let mut t = nb(); let mut i = 0; while i < 2 { o.kids.push(t); t = v.a; i = i + 1 }", false),
+    ("let mut t = nb(); t = o; t.m = v.a.m", false),
+    ("let mut s = nb(); let k = fn() { v.a.kids.push(s) }; s = o; k()", false),
+    ("let h = W::{ inner: nb() }; let k = fn() { v.a.kids.push(h.inner) }; h.inner = o; k()", false),
+    ("let h = W::{ inner: nb() }; let k = fn() -> Bag { h.inner }; h.inner = v.a; o.kids.push(k())", false),
+    ("for x in [nb(), o] { x.m = v.a.m }", false),
+    // 3 accepting controls
+    ("let h = W::{ inner: nb() }; let k = fn() { h.inner.m = v.a.m }; h.inner = nb(); k()", true),
+    ("let mut t = nb(); let mut i = 0; while i < 2 { t.m = v.a.m; t = nb(); i = i + 1 }", true),
+    ("let mut t = nb(); let mut i = 0; while i < 2 { t.m = v.a.m; t = v.b; i = i + 1 }", true),
+    // Nested repeating blocks: outer container carrying inner-round objects across inner rounds.
+    ("let mut box_out = nb(); for _i in 0..<2 { let xs : Array[W] = []; for _j in 0..<2 { let y = W::{ inner: nb() }; if xs.length() > 0 { xs[0].inner.m = v.a.m }; y.inner = box_out; xs.push(y) }; box_out = o }", false),
+    ("let mut box_out = nb(); let mut i = 0; while i < 2 { let h = W2::{ w: W::{ inner: nb() } }; let mut j = 0; while j < 2 { if j > 0 { h.w.inner.m = v.a.m }; let y = W::{ inner: nb() }; y.inner = box_out; h.w = y; j = j + 1 }; box_out = o; i = i + 1 }", false),
+    ("let mut box_out = nb(); for _i in 0..<2 { let mut slot : Option[W] = None; for _j in 0..<2 { match slot { Some(w) => w.inner.m = v.a.m; None => () }; let y = W::{ inner: nb() }; y.inner = box_out; slot = Some(y) }; box_out = o }", false),
+    ("let mut box_out = nb(); for _i in 0..<2 { let mp : Map[Int, W] = Map::new(); for _j in 0..<2 { match mp.get(0) { Some(w) => w.inner.m = v.a.m; None => () }; let y = W::{ inner: nb() }; y.inner = box_out; mp.set(0, y) }; box_out = o }", false),
+    ("let mut box_out = nb(); let k = fn() { let xs : Array[W] = []; for _j in 0..<2 { let y = W::{ inner: nb() }; if xs.length() > 0 { xs[0].inner.m = v.a.m }; y.inner = box_out; xs.push(y) } }; box_out = o; k()", false),
+    ("let mut box_out = nb(); for _i in 0..<2 { let xs : Array[W] = []; let k = fn() { let y = W::{ inner: nb() }; if xs.length() > 0 { xs[0].inner.m = v.a.m }; y.inner = box_out; xs.push(y) }; k(); k(); box_out = o }", false),
+    ("let mut box_out = nb(); for _i in 0..<2 { for _m in 0..<1 { let xs : Array[W] = []; for _j in 0..<2 { let y = W::{ inner: nb() }; if xs.length() > 0 { xs[0].inner.m = v.a.m }; y.inner = box_out; xs.push(y) } }; box_out = o }", false),
+    ("let mut box_out = nb(); for _i in 0..<2 { let mut slot = W::{ inner: nb() }; for let mut j = 0; j < 1; slot.inner.m = v.a.m { let y = W::{ inner: nb() }; y.inner = box_out; slot = y; j = j + 1 }; box_out = o }", false),
+    ("for _i in 0..<2 { let xs : Array[W] = []; for _j in 0..<2 { let y = W::{ inner: nb() }; if xs.length() > 0 { xs[0].inner.m = v.a.m }; y.inner = nb(); xs.push(y) } }", true),
+    // Late factory closure defined inside a loop body.
+    ("let mut mk : () -> W = fn() -> W { W::{ inner: nb() } }; for _i in 0..<2 { let w = mk(); w.inner.m = v.a.m; mk = fn() -> W { let y = W::{ inner: nb() }; y.inner = o; y } }", false),
+    ("let mut mk : () -> W = fn() -> W { W::{ inner: nb() } }; for _i in 0..<2 { let w = mk(); v.a.kids.push(w.inner); mk = fn() -> W { let y = W::{ inner: nb() }; y.inner = o; y } }", false),
+    ("let mut mk : () -> W = fn() -> W { W::{ inner: nb() } }; let mut i = 0; while i < 2 { let w = mk(); w.inner.m = v.a.m; mk = fn() -> W { let y = W::{ inner: nb() }; y.inner = o; y }; i = i + 1 }", false),
+    ("let mut mk : () -> W = fn() -> W { W::{ inner: nb() } }; for _i in 0..<2 { let run = fn() { let w = mk(); w.inner.m = v.a.m }; run(); mk = fn() -> W { let y = W::{ inner: nb() }; y.inner = o; y } }", false),
+    // Late hooks mutating loop-local or closure-local wrapper passed to named helper (flow-insensitive replay).
+    ("let mut cur_w = W::{ inner: nb() }; let mut hook : () -> Unit = fn() {}; for _i in 0..<2 { let y = W::{ inner: nb() }; cur_w = y; hook(); take_w(o, y); hook = fn() { cur_w.inner = v.a } }", false),
+    ("let mut cur_w = W::{ inner: nb() }; let mut hook : () -> Unit = fn() {}; for _i in 0..<2 { let y = W::{ inner: nb() }; cur_w = y; hook(); take_w(v.a, y); hook = fn() { cur_w.inner = o } }", false),
+    ("let mut cur_w = W::{ inner: nb() }; let mut hook : () -> Unit = fn() {}; let k = fn() { let y = W::{ inner: nb() }; cur_w = y; hook(); take_w(o, y) }; hook = fn() { cur_w.inner = v.a }; k()", false),
+    ("let mut cur_w = W::{ inner: nb() }; let mut hook : () -> Unit = fn() {}; let k = fn() { let y = W::{ inner: nb() }; cur_w = y; hook(); take_w(o, y) }; hook = fn() { cur_w.inner = v.a }; hook(); k()", false),
+    ("for _i in 0..<2 { let mut cur_w = W::{ inner: nb() }; let mut hook : () -> Unit = fn() {}; for _j in 0..<2 { let y = W::{ inner: nb() }; cur_w = y; hook(); take_w(o, y); hook = fn() { cur_w.inner = v.a } } }", false),
+    ("for _i in 0..<2 { let mut cur_w = W::{ inner: nb() }; let mut hook : () -> Unit = fn() {}; for _j in 0..<2 { let y = W::{ inner: nb() }; cur_w = y; hook(); take_w(v.a, y); hook = fn() { cur_w.inner = o } } }", false),
+    // Send Mutex.{with_lock, replace_with} with rebound closure variable returning thread-local state.
+    ("let n = Mutex::new(0); let mut k : (Int) -> Bag = fn(_x : Int) -> Bag { nb() }; for _i in 0..<2 { let b = n.with_lock(k); b.m = v.a.m; k = fn(_x : Int) -> Bag { TB[0] } }", false),
+    ("let n = Mutex::new(0); let mut k : (Int) -> Bag = fn(_x : Int) -> Bag { v.b }; for _i in 0..<2 { let b = n.with_lock(k); v.a.kids.push(b); k = fn(_x : Int) -> Bag { TB[0] } }", false),
+    ("let n = Mutex::new(0); let mut k : (Int) -> (Int, Bag) = fn(_x : Int) -> (Int, Bag) { (0, nb()) }; for _i in 0..<2 { let b = n.replace_with(k); b.m = v.a.m; k = fn(_x : Int) -> (Int, Bag) { (0, TB[0]) } }", false),
+    ("let n = Mutex::new(0); let mut k : (Int) -> Bag = fn(_x : Int) -> Bag { nb() }; for _i in 0..<2 { let b = n.with_lock(k); b.m = v.a.m; k = fn(_x : Int) -> Bag { nb() } }", true),
+    // False-positive controls: self-store in replay and non-calling built-ins (`ignore`, `Some`, `push`).
+    ("let t = nb(); let c = fn(b : Bag) { t.kids.push(b) }; c(v.a)", true),
+    ("let mut t = nb(); let k = fn() { t.m = v.a.m }; k(); t = o; ignore(k)", true),
+    ("let mut t = nb(); let k = fn() { t.m = v.a.m }; k(); t = o; let opt = Some(k); ignore(opt.is_some())", true),
+    ("let mut t = nb(); let k = fn() { t.m = v.a.m }; k(); t = o; let fs : Array[() -> Unit] = []; fs.push(k); ignore(fs.length())", true),
+    ("let mut t = nb(); for _i in 0..<2 { let opt = Some(fn() { t.m = v.a.m }); ignore(opt.is_some()); t = o }", true),
+  ] {
+    let (body, want) = case
+    let src = head + "struct W2 { mut w : W }\n#thread_local let TB : Array[Bag] = []\nfn take_w(dst : Bag, w : W) -> Unit { dst.kids.push(w.inner) }\npub fn q(g : Mutex[Pair], o : Bag) -> Unit { ignore(o.m.length()); g.with_lock(fn(v) { " + body + " }) }"
+    let (ok, json, ds) = check_one(src)
+    assert(ok == want, body + "\n" + json)
+    for d in ds { assert(d.code == "E_NOT_SEND", body + "\n" + json) }
+  }
+  // Inner non-Send lock re-entered by an outer loop or closure replay (`EvLock` + `active_locks`).
+  let inner_head = head + "#thread_local let TB : Array[Bag] = []\nfn take_w(dst : Bag, w : W) -> Unit { dst.kids.push(w.inner) }\n"
+  for case in [
+    ("let mut hook : (W) -> Unit = fn(_w : W) {}; for _i in 0..<2 { g2.with_lock(fn(v2) { let y = W::{ inner: nb() }; hook(y); y.inner.m = v2.a.m }); hook = fn(w : W) { w.inner = o } }", false),
+    ("let mut hook : (W) -> Unit = fn(_w : W) {}; for _i in 0..<2 { g2.with_lock(fn(v2) { let y = W::{ inner: nb() }; hook(y); take_w(v2.a, y) }); hook = fn(w : W) { w.inner = o } }", false),
+    ("let mut hook : (W) -> Unit = fn(_w : W) {}; let step = fn() { g2.with_lock(fn(v2) { let y = W::{ inner: nb() }; hook(y); y.inner.m = v2.a.m }) }; hook = fn(w : W) { w.inner = o }; step()", false),
+    ("let mut hook : (W) -> Unit = fn(_w : W) {}; for _i in 0..<2 { g2.with_lock(fn(v2) { let y = W::{ inner: nb() }; hook(y); y.inner.m = v2.a.m }); hook = fn(w : W) { w.inner = TB[0] } }", false),
+    ("let mut hook : (W) -> Unit = fn(_w : W) {}; for _i in 0..<2 { g2.with_lock(fn(v2) { let y = W::{ inner: nb() }; let z = W::{ inner: nb() }; hook(z); y.inner.m = v2.a.m }); hook = fn(w : W) { ignore(w.inner.m.length()) } }", true),
+  ] {
+    let (body, want) = case
+    let src = inner_head + "pub fn q(g1 : Mutex[Array[Int]], g2 : Mutex[Pair], o : Bag) -> Unit { ignore(o.m.length()); g1.with_lock(fn(v1) { v1.push(1); " + body + " }) }"
+    let (ok, json, ds) = check_one(src)
+    assert(ok == want, body + "\n" + json)
+    for d in ds { assert(d.code == "E_NOT_SEND", body + "\n" + json) }
+  }
+  // Function-valued variable rebound or merged with a guarded function field.
+  let fn_head = RM_HEAD + "struct GFn { mut a : Bag, mut fg : () -> Bag }\nstruct GSink { mut a : Bag, mut fk : (Bag) -> Unit }\n"
+  for case in [
+    ("GFn", "let mut h : () -> Bag = fn() -> Bag { nb() }; for _i in 0..<2 { o.kids.push(h()); h = v.fg }"),
+    ("GFn", "let mut h : () -> Bag = fn() -> Bag { nb() }; let k = fn() { o.kids.push(h()) }; h = v.fg; k()"),
+    ("GSink", "let mut s : (Bag) -> Unit = fn(_x : Bag) {}; for _i in 0..<2 { s(o); s = v.fk }"),
+    ("GSink", "let mut s : (Bag) -> Unit = fn(_x : Bag) {}; let k = fn() { s(o) }; s = v.fk; k()"),
+    ("GSink", "let s : (Bag) -> Unit = if flag { v.fk } else { fn(_x : Bag) {} }; s(o)"),
+  ] {
+    let (ty, body) = case
+    let src = fn_head + "pub fn q(g : Mutex[" + ty + "], o : Bag, flag : Bool) -> Unit { ignore(flag); g.with_lock(fn(v) { " + body + " }) }"
+    let (ok, json, ds) = check_one(src)
+    assert(!ok, body + "\n" + json)
+    for d in ds { assert(d.code == "E_NOT_SEND", body + "\n" + json) }
+  }
+  // Replay return-edge reporting (`out = h()`, `out = n.with_lock(get_k())`), shallow `to_imm`/`ImmArray::copy`,
+  // dynamic `reg_clo_locks` across nested locks, and `k >= 30` fail-closed without panic.
+  let extra_head = head + "#thread_local let TB : Array[Bag] = []\n" +
+    "fn get_tl_arr() -> Array[Bag] { [TB[0]] }\n" +
+    "fn get_tl_fa() -> FixedArray[Bag] { [TB[0]] }\n" +
+    "fn get_tl_im() -> ImmArray[Bag] { [TB[0]].to_imm() }\n"
+  for case in [
+    ("let mut out = nb(); g.with_lock(fn(v) { let mut h : () -> Bag = fn() -> Bag { nb() }; for _i in 0..<2 { out = h(); h = fn() -> Bag { v.a } } }); o.kids.push(out)", false),
+    ("let mut out = nb(); g.with_lock(fn(v) { let mut h : () -> Bag = fn() -> Bag { nb() }; let step = fn() { out = h() }; h = fn() -> Bag { v.a }; step() }); o.kids.push(out)", false),
+    ("let mut out = nb(); g.with_lock(fn(v) { let mut h : () -> Bag = fn() -> Bag { nb() }; let mut i = 0; while i < 2 { out = h(); h = fn() -> Bag { v.a }; i = i + 1 } }); o.kids.push(out)", false),
+    ("let mut out = nb(); g.with_lock(fn(v) { let n = Mutex::new(0); let mut get_k : () -> ((Int) -> Bag) = fn() -> ((Int) -> Bag) { fn(_x : Int) -> Bag { nb() } }; for _i in 0..<2 { out = n.with_lock(get_k()); get_k = fn() -> ((Int) -> Bag) { fn(_x : Int) -> Bag { v.a } } } }); o.kids.push(out)", false),
+    ("let mut out = nb(); g.with_lock(fn(v) { let n = Mutex::new(0); let mut get_k : () -> ((Int) -> (Int, Bag)) = fn() -> ((Int) -> (Int, Bag)) { fn(_x : Int) -> (Int, Bag) { (0, nb()) } }; for _i in 0..<2 { out = n.replace_with(get_k()); get_k = fn() -> ((Int) -> (Int, Bag)) { fn(_x : Int) -> (Int, Bag) { (0, v.a) } } } }); o.kids.push(out)", false),
+    ("let mut out = nb(); g.with_lock(fn(v) { ignore(v.a.m.length()); let mut h : () -> Bag = fn() -> Bag { nb() }; for _i in 0..<2 { out = h(); h = fn() -> Bag { nb() } } }); o.kids.push(out)", true),
+    ("g.with_lock(fn(v) { let im = get_tl_arr().to_imm(); im[0].m = v.a.m })", false),
+    ("g.with_lock(fn(v) { let im = get_tl_fa().to_imm(); im[0].m = v.a.m })", false),
+    ("g.with_lock(fn(v) { let im = get_tl_im().copy(); im[0].m = v.a.m })", false),
+  ] {
+    let (body, want) = case
+    let src = extra_head + "pub fn q(g : Mutex[Pair], o : Bag) -> Unit { ignore(o.m.length()); " + body + " }"
+    let (ok, json, ds) = check_one(src)
+    assert(ok == want, body + "\n" + json)
+    for d in ds { assert(d.code == "E_NOT_SEND", body + "\n" + json) }
+  }
+  for case in [
+    ("let box_g1 = nb(); let sink_g1 = fn(b : Bag) { box_g1.kids.push(b) }; g2.with_lock(fn(v2) { let mut f : (Bag) -> Unit = fn(_b : Bag) {}; for _i in 0..<2 { f(v2.a); f = sink_g1 } }); ignore(box_g1.kids.length())", false),
+    ("let box_g1 = nb(); let sink_g1 = fn(b : Bag) { box_g1.kids.push(b) }; g2.with_lock(fn(v2) { let mut f : (Bag) -> Unit = fn(_b : Bag) {}; let run = fn() { f(v2.a) }; f = sink_g1; run() }); ignore(box_g1.kids.length())", false),
+    ("g2.with_lock(fn(v2) { let box_g2 = nb(); let sink_g2 = fn(b : Bag) { box_g2.kids.push(b) }; let mut f : (Bag) -> Unit = fn(_b : Bag) {}; for _i in 0..<2 { f(v2.a); f = sink_g2 }; ignore(box_g2.kids.length()) })", true),
+  ] {
+    let (body, want) = case
+    let src = head + "pub fn q(g1 : Mutex[Array[Int]], g2 : Mutex[Pair]) -> Unit { g1.with_lock(fn(v1) { v1.push(1); " + body + " }) }"
+    let (ok, json, ds) = check_one(src)
+    assert(ok == want, body + "\n" + json)
+    for d in ds { assert(d.code == "E_NOT_SEND", body + "\n" + json) }
+  }
+  let mut locks29 = ""
+  for _n in 0..<29 { locks29 = locks29 + "g2.with_lock(fn(_v) { () }); " }
+  for tail in ["g2.with_lock(fn(_v) { let x = nb(); ignore(x) })", "let _ = g2.replace_with(fn(v) { (v, nb()) })"] {
+    let src = head + "pub fn q(g1 : Mutex[Array[Int]], g2 : Mutex[Pair]) -> Unit { g1.with_lock(fn(v1) { v1.push(1); for _i in 0..<2 { " + locks29 + tail + " } }) }"
+    let (ok, json, ds) = check_one(src)
+    assert(!ok && ds.length() > 0, tail + "\n" + json)
+    for d in ds { assert(d.code == "E_NOT_SEND" && d.line > 0, tail + "\n" + json) }
   }
 }

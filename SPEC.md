@@ -1193,6 +1193,7 @@ bench "bench name" {
         If the closure is called by another closure, the same is asked of the calls of that one.
         A closure that only reads its parameter, or stores `Send` data in it, may be called with anything.
         A function value that is itself part of a guarded value may only be given parts of the same value, `Send` data and new objects.
+        *Running again*: a loop body, and a closure that may be called more than once or after a later assignment, is checked as a whole until nothing changes: in `for .. { c.m = v; c = o }` the second round stores in `o`, so reusing the same place for a guarded value and an outside object inside a repeating body is rejected (use a separate variable for each).
       A callback of these methods must be a closure literal when the payload is non-`Send` (a type parameter counts as such), since a function value was checked where it was written, without a lock (`E_NOT_SEND`).
     - Bare `lock()` / `unlock()` pairs (on `Send` payloads) are checked by `pionc lint` (`L_MUTEX_LOCK_UNBALANCED`, §5.6) statically within one body: a helper that returns while holding the lock, an `unlock()` / `unlock(v)` when `m` is not held by a bare `lock()` on any reaching path (or is owned by an enclosing `with_lock` / `update` / `replace_with`), or a lock released in another function or inside a closure is reported.
   - `AtomicInt::new(v)`, `a.load()`, `a.store(v)`, `a.fetch_add(d)`

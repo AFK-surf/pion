@@ -1599,7 +1599,7 @@ struct RegNode {
   mut foreign : Bool
   /// Its type, interned. While that is not settled, it may be of any.
   mut ty : Option[Int]
-  /// `REG_WHOLE`, `REG_LITERAL` or `REG_FILLED`.
+  /// `REG_WHOLE`, `REG_LITERAL`, or `REG_FILLED`.
   mut filled : Int
   children : Array[Int]
   parents : Array[Int]
@@ -1637,6 +1637,9 @@ struct RegClo {
   mut node : Int
   /// The call that may pass it a value from elsewhere, for the report.
   mut call : String
+  /// Its events in `RegionState.log`.
+  from : Int
+  mut to : Int
 }
 
 ///|
@@ -1675,6 +1678,9 @@ struct RegionState {
   lock_parts : Array[RegParts]
   /// The guarded parameter of each, for reports.
   lock_names : Array[String]
+  /// Indices of currently held locks, outermost first, and their bitmask.
+  lock_stack : Array[Int]
+  mut active_locks : Int
   clos : Array[RegClo]
   /// Calls of named functions and `dyn` methods, for `region_ask_calls`.
   calls : Array[RegCall]
@@ -1685,6 +1691,20 @@ struct RegionState {
   shared : Array[(Int64, Int)]
   refed : Array[Int]
   mut feeding : Bool
+  /// Stores and calls so far. While one is checked again (`region_repeat`): its index; else `-1`.
+  log : Array[RegEvent]
+  mut now : Int
+  /// The first event of each body being checked again, outermost first.
+  running : Array[Int]
+  /// Depth of enclosing loops and closures currently open on the first pass.
+  mut in_repeat : Int
+  /// The stores being checked are part of a call in the log.
+  mut quiet : Bool
+  /// Grows with each new fact. `ran`: its value when a block was last checked again.
+  mut ver : Int
+  ran : Map[Int64, Int]
+  /// Checking something again gave an error.
+  mut stopped : Bool
   /// Each checked expression, by span base.
   exprs : Map[Int64, RegExpr]
   /// Region of each binding that may not be `Send`, by `name#depth`, once there is one.
@@ -1739,13 +1759,14 @@ fn reg_settle(st : RegionState, work : Array[Int]) -> Bool {
     n.borrow_lock_mask = n.borrow_lock_mask | n.in_lock_mask
     let mut k = 0
     while k < st.lock_depths.length() {
-      if reg_link_store(
+      if (st.active_locks & (1 << k)) != 0 && reg_link_store(
         false, false, n.escaped_below_depth < st.lock_depths[k], (n.borrow_lock_mask & (1 << k)) != 0,
         false, false, false,
       ) != 0 { ok = false }
       k = k + 1
     }
-    if n.param_mask != 0L && n.owner_mask != 0 { st.shared.push((n.param_mask, n.owner_mask)) }
+    let owners = n.owner_mask & st.active_locks
+    if n.param_mask != 0L && owners != 0 { st.shared.push((n.param_mask, owners)) }
     // Calling a closure calls none of those it captures, unless it returns one.
     let fed = if n.clo >= 0 && !st.clos[n.clo].ret_holds { 0 } else { n.fed }
     for c in (if n.detached { [] } else { n.children }) {
@@ -1761,6 +1782,7 @@ fn reg_settle(st : RegionState, work : Array[Int]) -> Bool {
           cn.fed = cn.fed | fed
           if cn.clo >= 0 { st.refed.push(c) }
         }
+        st.ver = st.ver + 1
         work.push(c)
       }
     }
@@ -1769,6 +1791,7 @@ fn reg_settle(st : RegionState, work : Array[Int]) -> Bool {
       if (n.borrow_lock_mask & pn.borrow_lock_mask.lnot()) != 0 || (n.has_external_nonsend && !pn.has_external_nonsend) {
         pn.borrow_lock_mask = pn.borrow_lock_mask | n.borrow_lock_mask
         pn.has_external_nonsend = pn.has_external_nonsend || n.has_external_nonsend
+        st.ver = st.ver + 1
         work.push(p)
       }
     }
@@ -1785,12 +1808,16 @@ fn reg_min(a : Int, b : Int) -> Int {
 fn reg_edge(st : RegionState, from : Int, to : Int) -> Bool {
   let f = from / 8
   let t = to / 8
-  if f == t { return true }
   let n = st.nodes[f]
-  if (to & REG_VIEW) != 0 { n.part = true }
+  if (to & REG_VIEW) != 0 && !n.part {
+    n.part = true
+    st.ver = st.ver + 1
+  }
+  if f == t { return true }
   if !n.children.contains(t) {
     n.children.push(t)
     st.nodes[t].parents.push(f)
+    st.ver = st.ver + 1
   }
   reg_settle(st, [f, t])
 }
@@ -1819,11 +1846,13 @@ fn reg_each(st : RegionState, r : Int, all : Bool, f : (Int) -> Unit) -> Unit {
   while work.pop() is Some(x) {
     if seen.contains(x) { continue }
     seen.set(x, true)
-    let n = st.nodes[x / 8]
+    let id = x / 8
+    let n = st.nodes[id]
     let part = (x & REG_VIEW) != 0 || (n.link && n.part)
-    if !n.link || all { f(x / 8) }
-    if n.link || part || all {
-      for c in n.children { work.push(c * 8 + (if part { REG_VIEW } else { 0 })) }
+    if !n.link || all { f(id) }
+    if !n.detached && (n.link || part || all) {
+      let view = if part { REG_VIEW } else { 0 }
+      for c in n.children { work.push(c * 8 + view) }
     }
   }
 }
@@ -1831,7 +1860,7 @@ fn reg_each(st : RegionState, r : Int, all : Bool, f : (Int) -> Unit) -> Unit {
 ///|
 /// Locks (`1 << k`) the value of `e` may hold a part of.
 fn region_expr_locks(tc : TypeChecker, env : Env, st : RegionState, e : Expr) -> Int {
-  match reg_of(tc, env, st, e) { Some(r) => st.nodes[r / 8].borrow_lock_mask; None => 0 }
+  match reg_of(tc, env, st, e) { Some(r) => st.nodes[r / 8].borrow_lock_mask & st.active_locks; None => 0 }
 }
 
 ///|
@@ -1974,12 +2003,22 @@ fn region_state_new(tc : TypeChecker) -> RegionState {
     lock_depths: [],
     lock_parts: [],
     lock_names: [],
+    lock_stack: [],
+    active_locks: 0,
     clos: [],
     calls: [],
     last_clo: -1,
     shared: [],
     refed: [],
     feeding: false,
+    log: [],
+    now: -1,
+    running: [],
+    in_repeat: 0,
+    quiet: false,
+    ver: 0,
+    ran: Map([]),
+    stopped: false,
     exprs: Map([]),
     var_reg: Map([]),
     intern: ty_intern_new(),
@@ -1995,7 +2034,7 @@ fn region_state_new(tc : TypeChecker) -> RegionState {
 
 ///|
 /// Enters the callback of a lock on a non-`Send` value: `name` is the guarded parameter.
-fn region_enter_lock(tc : TypeChecker, env : Env, name : String, t : Ty) -> Unit {
+fn region_enter_lock(tc : TypeChecker, env : Env, name : String, t : Ty, sp~ : Span = EMPTY_SPAN) -> Unit {
   let st = match env.region_st {
     Some(s) => s
     None => {
@@ -2005,10 +2044,19 @@ fn region_enter_lock(tc : TypeChecker, env : Env, name : String, t : Ty) -> Unit
     }
   }
   let k = st.lock_depths.length()
-  if k >= 30 { panic("too many nested `Mutex` callbacks") }
+  if k >= 30 {
+    tc_err(tc, sp, "E_NOT_SEND", "too many nested or repeated `Mutex` callbacks in one lock", "at most 30", "more than 30", "move some `Mutex` callbacks into separate functions")
+    st.stopped = true
+    st.lock_stack.push(-1)
+    return
+  }
   st.lock_depths.push(env_depth(env) - 1)
   st.lock_parts.push(reg_parts(tc, st, t))
   st.lock_names.push(name)
+  st.lock_stack.push(k)
+  st.active_locks = st.active_locks | (1 << k)
+  if st.in_repeat > 0 { reg_log(st, EvLock(k, true)) }
+  st.ver = st.ver + 1
   let r = reg_new(st)
   reg_typed(tc, st, r, t)
   st.nodes[r / 8].in_lock_mask = 1 << k
@@ -2020,19 +2068,26 @@ fn region_enter_lock(tc : TypeChecker, env : Env, name : String, t : Ty) -> Unit
 ///|
 /// Leaves it: the lock is released, so nothing borrows from it any more.
 fn region_leave_lock(tc : TypeChecker, env : Env, st : RegionState) -> Unit {
-  region_ask_calls(tc, st, 1 << (st.lock_depths.length() - 1))
-  let _ = st.lock_parts.pop()
-  let _ = st.lock_names.pop()
-  let _ = st.lock_depths.pop()
-  let k = st.lock_depths.length()
-  if k == 0 {
+  let k = match st.lock_stack.pop() { Some(k) => k; None => -1 }
+  if k < 0 { return }
+  let bit = 1 << k
+  region_ask_calls(tc, st, bit)
+  st.active_locks = st.active_locks & bit.lnot()
+  if st.lock_stack.length() == 0 {
     env.region_st = None
     return
   }
+  if st.in_repeat > 0 || k != st.lock_depths.length() - 1 {
+    reg_log(st, EvLock(k, false))
+    return
+  }
+  let _ = st.lock_parts.pop()
+  let _ = st.lock_names.pop()
+  let _ = st.lock_depths.pop()
   for n in st.nodes {
-    n.borrow_lock_mask = n.borrow_lock_mask & (1 << k).lnot()
-    n.in_lock_mask = n.in_lock_mask & (1 << k).lnot()
-    n.owner_mask = n.owner_mask & (1 << k).lnot()
+    n.borrow_lock_mask = n.borrow_lock_mask & bit.lnot()
+    n.in_lock_mask = n.in_lock_mask & bit.lnot()
+    n.owner_mask = n.owner_mask & bit.lnot()
   }
 }
 
@@ -2040,11 +2095,15 @@ fn region_leave_lock(tc : TypeChecker, env : Env, st : RegionState) -> Unit {
 /// A nested closure may be given any part of a guarded value its parameters can be, and
 /// anything from outside. Returns its index in `st.clos`; its results go to `st.ret`.
 fn region_enter_closure(tc : TypeChecker, env : Env, st : RegionState, params : Array[Param], tys : Array[Ty]) -> Int {
+  st.log.push(EvBlock(0))
+  let from = st.log.length()
+  st.in_repeat = st.in_repeat + 1
   let ret = reg_new(st, link=true)
   st.ret = Some(ret)
   let clo = st.clos.length()
   st.clos.push(RegClo::{
     params: [], param_tys: [], param_at: [], debts: [], given: [], ret, ret_holds: false, node: -1, call: "",
+    from, to: 0,
   })
   let mut i = 0
   while i < params.length() {
@@ -2054,7 +2113,9 @@ fn region_enter_closure(tc : TypeChecker, env : Env, st : RegionState, params : 
       let parts = reg_parts(tc, st, tys[i])
       let mut k = 0
       while k < st.lock_parts.length() {
-        if reg_parts_meet(parts, st.lock_parts[k]) { st.nodes[r / 8].in_lock_mask = st.nodes[r / 8].in_lock_mask | (1 << k) }
+        if (st.active_locks & (1 << k)) != 0 && reg_parts_meet(parts, st.lock_parts[k]) {
+          st.nodes[r / 8].in_lock_mask = st.nodes[r / 8].in_lock_mask | (1 << k)
+        }
         k = k + 1
       }
       let n = st.nodes[r / 8]
@@ -2172,7 +2233,8 @@ fn reg_top_level(st : RegionState, name : String) -> Int {
   match st.var_reg.get(key) {
     Some(r) => r
     None => {
-      let r = reg_outside(st)
+      let r = reg_new(st, ext=true)
+      st.nodes[r / 8].escaped_below_depth = -1
       st.var_reg.set(key, r)
       r
     }
@@ -2305,7 +2367,8 @@ fn region_record(tc : TypeChecker, env : Env, st : RegionState, e : Expr, t : Ty
     EIdent(name, _) =>
       if env_lookup(env, name) is Some(_) {
         let v = reg_held(st, reg_var(tc, env, st, name))
-        if unique && env_lookup_depth(env, name) >= st.lock_depths[st.lock_depths.length() - 1] { v | REG_LOCAL } else { v }
+        let top = st.lock_stack[st.lock_stack.length() - 1]
+        if unique && top >= 0 && env_lookup_depth(env, name) >= st.lock_depths[top] { v | REG_LOCAL } else { v }
       } else if tc.consts.contains(name) {
         reg_top_level(st, name)
       } else if t is TFn(_, _) {
@@ -2324,7 +2387,7 @@ fn region_record(tc : TypeChecker, env : Env, st : RegionState, e : Expr, t : Ty
         reg_top_level(st, q + "::" + m)
       }
     // A moved value nobody else holds leaves its binding.
-    EMove(x, _) if fresh && st.nodes[of(x) / 8].borrow_lock_mask == 0 => reg_new(st)
+    EMove(x, _) if fresh && (st.nodes[of(x) / 8].borrow_lock_mask & st.active_locks) == 0 => reg_new(st)
     EMove(x, _) | EAs(x, _, _) | ENamedArg(_, _, x, _) | EMutArg(x, _) => reg_strip(of(x))
     ETry(x, _) | EField(x, _, _) | EIndex(x, _, _) =>
       match reg_of(tc, env, st, x) { Some(v) => reg_part(v); None => reg_outside(st) }
@@ -2352,7 +2415,7 @@ fn region_record(tc : TypeChecker, env : Env, st : RegionState, e : Expr, t : Ty
           match reg_var(tc, env, st, name) { Some(x) => refs.push(x); None => () }
         }
       }
-      let c = reg_group(st, refs, clo_locks=(1 << st.lock_depths.length()) - 1)
+      let c = reg_group(st, refs, clo_locks=st.active_locks)
       let n = st.nodes[c / 8]
       for x in refs { n.borrow_lock_mask = n.borrow_lock_mask | st.nodes[x / 8].in_lock_mask }
       if st.last_clo >= 0 {
@@ -2402,17 +2465,24 @@ fn region_link_store(
   tc : TypeChecker, env : Env, st : RegionState, dst : Int, rhs : Int, value : Expr, t : Ty, slot~ : Bool = false,
   into~ : Option[Array[Int]] = None,
 ) -> Bool {
+  if !slot { reg_log(st, EvStore(dst, rhs, value, t, env.last_expr_fresh, env.last_expr_send_clo)) }
   let targets = match into { Some(ids) => ids; None => [] }
   if into is None { if slot { targets.push(dst / 8) } else { reg_each(st, dst, false, fn(id) { targets.push(id) }) } }
   let mut locks = 0
-  if !slot { for id in targets { locks = locks | st.nodes[id].in_lock_mask } }
+  if !slot {
+    for id in targets {
+      // One that got this value before was checked then; by now it holds the value itself.
+      if st.now >= 0 && (id == rhs / 8 || st.nodes[id].children.contains(rhs / 8)) { continue }
+      locks = locks | (st.nodes[id].in_lock_mask & st.active_locks)
+    }
+  }
   if locks != 0 && !region_check_inward(tc, env, st, locks, rhs, value, t, into is Some(_)) { return false }
-  let borrow = st.nodes[rhs / 8].borrow_lock_mask
+  let borrow = reg_borrow(st, rhs)
   let mut ok = true
   for id in targets {
     let mut k = 0
     while k < st.lock_depths.length() {
-      if reg_link_store(
+      if (st.active_locks & (1 << k)) != 0 && reg_link_store(
         false, false, st.nodes[id].escaped_below_depth < st.lock_depths[k], (borrow & (1 << k)) != 0,
         false, false, false,
       ) != 0 { ok = false }
@@ -2444,8 +2514,8 @@ fn region_check_inward(
   let fresh = env.last_expr_fresh
   let send_clo = env.last_expr_send_clo
   let n = st.nodes[rhs / 8]
-  let same_guard = (locks & (locks - 1)) == 0 && n.borrow_lock_mask == locks && !n.has_external_nonsend
-  env.last_expr_fresh = !reg_shares(st, rhs, -1) && ((rhs & REG_FRESH) != 0 || ((rhs & REG_LOCAL) != 0 && n.borrow_lock_mask == 0))
+  let same_guard = (locks & (locks - 1)) == 0 && (n.borrow_lock_mask & st.active_locks) == locks && !n.has_external_nonsend
+  env.last_expr_fresh = !reg_shares(st, rhs, st.active_locks) && ((rhs & REG_FRESH) != 0 || ((rhs & REG_LOCAL) != 0 && (n.borrow_lock_mask & st.active_locks) == 0))
   env.last_expr_send_clo = false
   let bad = check_mutex_value(tc, env, value, t, same_guard=same_guard, by_call=by_call)
   env.last_expr_fresh = fresh
@@ -2478,7 +2548,9 @@ fn check_mutex_store(tc : TypeChecker, env : Env, dst : Expr, value : Expr, t : 
 /// may leave the lock, but only when nothing of it stays: either the guarded value is kept
 /// and the result holds no part of it, or the new value holds no part of it.
 fn region_check_replace(tc : TypeChecker, env : Env, st : RegionState, es : Array[Expr], keeps : Bool) -> Unit {
-  let lock = 1 << (st.lock_depths.length() - 1)
+  let top = st.lock_stack[st.lock_stack.length() - 1]
+  if top < 0 { return }
+  let lock = 1 << top
   let r = match reg_of(tc, env, st, es[1]) { Some(r) => r; None => return }
   let mut bad = false
   if keeps {

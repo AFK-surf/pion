@@ -1,0 +1,228 @@
+// What a store or a call inside a `Mutex` callback means when it runs again. Its first check
+// sees the objects its places refer to at that point; a loop body or a closure that runs once
+// more may find other ones there, which something later in it, or in another closure, put
+// there. `RegionState.log` keeps the stores and calls in order, and the end of a loop and
+// each call that may run a closure check those of its body once more, until nothing changes.
+
+///|
+enum RegEvent {
+  /// Start of a loop body or a closure: goes on at that event.
+  EvBlock(Int)
+  /// End of a loop body: its first event.
+  EvLoop(Int)
+  /// The value, region and type stored in a place, and whether the value is unique.
+  EvStore(Int, Int, Expr, Ty, Bool, Bool)
+  /// A built-in that may run closures among these values, its result region if non-`Send`, and call span.
+  EvRun(Array[Int], Option[Int], Span)
+  /// Entering or leaving an inner lock while inside a repeating block.
+  EvLock(Int, Bool)
+  EvCall(RegCall)
+}
+
+///|
+/// Events of a loop body or closure that runs again.
+struct RegBlock {
+  from : Int
+  to : Int
+}
+
+///|
+fn reg_log(st : RegionState, ev : RegEvent) -> Unit {
+  if st.now < 0 && !st.quiet { st.log.push(ev) }
+}
+
+///|
+/// Locks (`1 << k`) whose guarded value `r` may hold a part of at this point.
+fn reg_borrow(st : RegionState, r : Int) -> Int {
+  if r < 0 { 0 } else { st.nodes[r / 8].borrow_lock_mask & st.active_locks }
+}
+
+///|
+/// The bodies of the closures that code given `roots` can call.
+fn reg_bodies(st : RegionState, roots : Array[Int]) -> Array[RegBlock] {
+  let out : Array[RegBlock] = []
+  for q in reg_reached(st, roots) {
+    let clo = st.clos[q]
+    if clo.to > clo.from { out.push(RegBlock::{ from: clo.from, to: clo.to }) }
+  }
+  out
+}
+
+///|
+/// Checks the events of `blocks` again, as run in any order and any number of times, until
+/// that adds nothing.
+///
+/// This ends. Checking an event again makes no event or closure, and no node but the one of
+/// `reg_outside`, once. It only adds an edge between two nodes there are, marks a container
+/// `REG_FILLED`, or sets a bit in the masks of a node: finitely many facts, none undone
+/// meanwhile, and `ver` grows only with a new one, so some pass leaves it as it was. An error
+/// ends it too. A body that is run by itself, however indirectly, is not entered again, so
+/// passes nest no deeper than there are bodies, and `st.ran` skips any body already checked at
+/// the current `st.ver`.
+fn region_repeat(tc : TypeChecker, env : Env, st : RegionState, blocks : Array[RegBlock]) -> Unit {
+  if blocks.length() == 0 || st.stopped { return }
+  let now = st.now
+  let saved_locks = st.active_locks
+  let fresh = env.last_expr_fresh
+  let send_clo = env.last_expr_send_clo
+  let before = tc.diagnostics.length()
+  let mut ver = -1
+  while ver != st.ver && !st.stopped {
+    ver = st.ver
+    for b in blocks {
+      let mut running = false
+      for from in st.running { running = running || from == b.from }
+      let rkey = st.active_locks.to_int64() * 4294967296L + b.from.to_int64()
+      if running || st.stopped || st.ran.get(rkey) == Some(st.ver) { continue }
+      st.ran.set(rkey, st.ver)
+      st.running.push(b.from)
+      let mut i = b.from
+      while i < b.to && !st.stopped {
+        st.now = i
+        i = region_redo(tc, env, st, i)
+        if tc.diagnostics.length() > before { st.stopped = true }
+      }
+      let _ = st.running.pop()
+      st.active_locks = saved_locks
+    }
+  }
+  if now < 0 && tc.diagnostics.length() > before {
+    let found : Array[Diagnostic] = []
+    while tc.diagnostics.length() > before {
+      if tc.diagnostics.pop() is Some(d) { found.push(d) }
+    }
+    while found.pop() is Some(d) {
+      // The first check may have reported it already.
+      let mut known = false
+      for x in tc.diagnostics { known = known || (x.line == d.line && x.col == d.col && x.code == d.code && x.file == d.file) }
+      if known { continue }
+      tc.diagnostics.push(
+        Diagnostic::{ ..d, message: d.message + ", when this code runs again (in a later round of a loop, or a later call of a closure)" },
+      )
+    }
+  }
+  st.now = now
+  st.active_locks = saved_locks
+  env.last_expr_fresh = fresh
+  env.last_expr_send_clo = send_clo
+}
+
+///|
+/// Checks event `i` again, and gives the one after it.
+fn region_redo(tc : TypeChecker, env : Env, st : RegionState, i : Int) -> Int {
+  match st.log[i] {
+    EvBlock(to) => return to
+    EvLoop(from) => region_repeat(tc, env, st, [RegBlock::{ from, to: i }])
+    EvStore(dst, rhs, value, t, fresh, send_clo) => {
+      env.last_expr_fresh = fresh
+      env.last_expr_send_clo = send_clo
+      let _ = region_link_store(tc, env, st, dst, rhs, value, t)
+    }
+    EvRun(roots, ret, sp) => {
+      region_run_ret(tc, st, roots, ret, sp)
+      region_repeat(tc, env, st, reg_bodies(st, roots))
+      region_run_ret(tc, st, roots, ret, sp)
+    }
+    EvLock(k, enter) => {
+      let bit = 1 << k
+      if enter {
+        st.active_locks = st.active_locks | bit
+      } else {
+        region_ask_calls(tc, st, bit)
+        st.active_locks = st.active_locks & bit.lnot()
+      }
+    }
+    EvCall(c) => { let _ = region_args_at(tc, env, st, c, false) }
+  }
+  i + 1
+}
+
+///|
+/// Connects results of closures reachable from `roots` to `ret`.
+fn region_run_ret(tc : TypeChecker, st : RegionState, roots : Array[Int], ret : Option[Int], sp : Span) -> Unit {
+  if ret is Some(dst) {
+    let mut ok = true
+    let foreign = st.nodes[dst / 8].foreign
+    for r in roots {
+      for x in reg_returns(st, r) {
+        if foreign {
+          if reg_borrow(st, x) != 0 { ok = false }
+        } else {
+          ok = reg_edge(st, dst, reg_part(x)) && ok
+        }
+      }
+    }
+    let before = tc.diagnostics.length()
+    region_debts(tc, st, sp)
+    if !ok && tc.diagnostics.length() == before {
+      tc_err(
+        tc,
+        sp,
+        "E_NOT_SEND",
+        "cannot store this non-Send value from a Mutex callback outside the lock",
+        "Send",
+        "non-Send",
+        "store only Send data from the guarded value, such as a scalar, Send field or immutable snapshot",
+      )
+    }
+  }
+}
+
+///|
+/// Closures among the arguments of a built-in, which runs each at most once. One written in
+/// place ran as it was checked: its body is part of the code around it from now on.
+fn region_run_args(
+  tc : TypeChecker, env : Env, st : RegionState, args : Array[Expr], refs : Array[Option[RegVal]], ret : Option[Int], sp : Span,
+) -> Unit {
+  let roots : Array[Int] = []
+  for i in 0..<args.length() {
+    let v = match refs[i] { Some(v) => v; None => continue }
+    if args[i] is EClosure(_, _, _, _) {
+      let q = st.nodes[v.at / 8].clo
+      if q >= 0 { st.log[st.clos[q].from - 1] = EvBlock(st.clos[q].from) }
+    } else if reg_holds_fn(tc, st, v.ty) {
+      roots.push(v.at)
+    }
+  }
+  if roots.length() == 0 { return }
+  reg_log(st, EvRun(roots, ret, sp))
+  region_repeat(tc, env, st, reg_bodies(st, roots))
+  region_run_ret(tc, st, roots, ret, sp)
+}
+
+///|
+fn region_leave_closure(st : RegionState, i : Int) -> Unit {
+  let clo = st.clos[i]
+  clo.to = st.log.length()
+  st.in_repeat = st.in_repeat - 1
+  st.log[clo.from - 1] = EvBlock(clo.to)
+}
+
+///|
+/// Before the parts of a loop that run in each round; gives the mark for `region_leave_loop`.
+fn region_enter_loop(env : Env) -> Int {
+  match env.region_st {
+    Some(st) => {
+      st.log.push(EvBlock(0))
+      st.in_repeat = st.in_repeat + 1
+      st.log.length() - 1
+    }
+    None => -1
+  }
+}
+
+///|
+fn region_leave_loop(tc : TypeChecker, env : Env, mark : Int) -> Unit {
+  if mark < 0 { return }
+  match env.region_st {
+    Some(st) => {
+      st.in_repeat = st.in_repeat - 1
+      let end = st.log.length()
+      st.log[mark] = EvBlock(end)
+      if end == mark + 1 { return }
+      st.log.push(EvLoop(mark + 1))
+      region_repeat(tc, env, st, [RegBlock::{ from: mark + 1, to: end }])
+    }
+    None => ()
+  }
+}
