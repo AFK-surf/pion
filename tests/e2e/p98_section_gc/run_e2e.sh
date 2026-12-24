@@ -558,6 +558,11 @@ pub fn main(world : World) -> Int {
   0
 }
 EOF
+# What decides a pure package's binary key, printed when a bin count is wrong.
+ab_dump() {
+  echo "  LIBRARY_PATH='${LIBRARY_PATH-<unset>}' CC='${CC-<unset>}' (ORIG_CC='$ORIG_CC'); $CAS_AB/bin:" >&2
+  for _e in "$CAS_AB/bin"/*; do echo "    ${_e##*/}" >&2; done
+}
 ORIG_CC="${CC:-cc}"
 put "$TMP/cc_wrap_b.c" <<'EOF'
 #include <stdio.h>
@@ -645,6 +650,7 @@ n_lines "$CC_WRAP_LOG"
 WLOG_B2=$N_LINES
 if [ "$N_BIN_A" -ne 1 ] || [ "$N_BIN_B1" -ne 2 ] || [ "$N_BIN_B2" -ne 2 ]; then
   echo "FAIL: shared CAS A->B->B bin counts expected 1->2->2, got ${N_BIN_A}->${N_BIN_B1}->${N_BIN_B2}" >&2
+  ab_dump
   exit 1
 fi
 if [ "$WLOG_B1" -ne 1 ] || [ "$WLOG_B2" -ne 1 ]; then
@@ -659,6 +665,7 @@ if [ "$UNAME_S" = "Darwin" ]; then
   N_BIN_C=$N_ENTRIES
   if [ "$OUT_C" != "pure_ab_ok" ] || [ "$N_BIN_C" -ne 3 ]; then
     echo "FAIL: macOS unset CC (apple_ld) vs CC=cc expected 3rd bin key, got ${N_BIN_C}" >&2
+    ab_dump
     exit 1
   fi
 fi

@@ -881,6 +881,125 @@ test "apple reproducible linker flag helpers and argv ordering" (w : World) {
 }
 
 ///|
+test "direct Apple ld argv under LIBRARY_PATH" (w : World) {
+  let d = cas_batch_test_dir(w)
+  let bin = d + "/tc/usr/bin"
+  let rt_dir = d + "/tc/usr/lib/clang/21/lib/darwin"
+  let sdk_lib = d + "/sdk/usr/lib"
+  let old_rt = d + "/tc/usr/lib/clang/17/lib/darwin"
+  for dir in [bin, rt_dir, old_rt, sdk_lib, d + "/tc/usr/lib/clang/9"] {
+    let _ = fs_mkdir_p(w, dir)
+  }
+  let _ = fs_write(w, rt_dir + "/libclang_rt.osx.a", "x")
+  let _ = fs_write(w, old_rt + "/libclang_rt.osx.a", "x")
+  let _ = fs_write(w, sdk_lib + "/libSystem.tbd", "x")
+  let tools : AppleTools = { ok: true, clang_bin: "", ld_bin: bin + "/ld", sdk_path: d + "/sdk", macos_ver: "15.0" }
+  let opts = drv_link_opts_empty()
+  opts.libs.push("foo")
+  let saved = env_get(w, "LIBRARY_PATH")
+  let argv = fn() -> String {
+    let (a, _) = drv_build_apple_ld_argv(
+      w, "arm64_apple", tools, "15.0", ["/o/a.o"], "/rt/libx.a", opts, "", "/o/out", "", false, false, "",
+    )
+    drv_join_char(a, " ")
+  }
+  drv_unsetenv("LIBRARY_PATH")
+  let unset = argv()
+  drv_setenv("LIBRARY_PATH", "")
+  let empty = argv()
+  drv_setenv("LIBRARY_PATH", "/a::rel:/a:")
+  let set = argv()
+  let _ = fs_remove(w, rt_dir + "/libclang_rt.osx.a")
+  let _ = fs_remove(w, old_rt + "/libclang_rt.osx.a")
+  let _ = fs_remove(w, sdk_lib + "/libSystem.tbd")
+  let bare = argv()
+  nl_test_restore_env("LIBRARY_PATH", saved)
+  drv_rm_rf(w, d)
+  let head = bin + "/ld -arch arm64 -platform_version macos 15.0 15.0 -syslibroot " + d + "/sdk -dead_strip -o /o/out"
+  let dirs = " -L/a -L. -Lrel -L/a -L. -L/usr/local/lib"
+  let simd = drv_resolve_simd_rt_lib(w, "arm64_apple", "/rt/libx.a")
+  let objs = " /o/a.o " + (if simd.length() > 0 { simd + " " } else { "" }) + "/rt/libx.a -lfoo "
+  debug_assert(unset == head + objs + "-lSystem", unset)
+  debug_assert(empty == unset, empty)
+  debug_assert(set == head + dirs + objs + sdk_lib + "/libSystem.tbd " + rt_dir + "/libclang_rt.osx.a", set)
+  debug_assert(bare == head + dirs + objs + "-lSystem", bare)
+}
+
+///|
+test "LIBRARY_PATH scan: a library only the trailing directory holds" (w : World) {
+  let d = cas_batch_test_dir(w)
+  let _ = fs_mkdir_p(w, d)
+  let none = drv_libpath_local_lib(w, "", "foo")
+  let missing = drv_libpath_local_lib(w, d, "foo")
+  let _ = fs_write(w, d + "/libfoo.a", "!<arch>\n")
+  let arch = drv_libpath_local_lib(w, d, "foo")
+  let _ = fs_write(w, d + "/libbar.a", "INPUT(x)")
+  let script = drv_libpath_local_lib(w, d, "bar")
+  let _ = fs_write(w, d + "/libfoo.dylib", "x")
+  let dylib = drv_libpath_local_lib(w, d, "foo")
+  let _ = fs_write(w, d + "/libstub.tbd", "x")
+  let stub = drv_libpath_local_lib(w, d, "stub")
+  drv_rm_rf(w, d)
+  debug_assert(none.unwrap_or("") == "sys" && missing.unwrap_or("") == "sys", "a missing library is the system's")
+  debug_assert(drv_starts_with(arch.unwrap_or(""), "local:"), "an archive is keyed by content")
+  debug_assert(script is None && dylib is None && stub is None, "anything else is not provable")
+}
+
+///|
+test "LIBRARY_PATH scan: only macOS links search /usr/local/lib after the entries" (w : World) {
+  let d = cas_batch_test_dir(w)
+  let _ = fs_mkdir_p(w, d + "/x/e")
+  let opts = drv_link_opts_empty()
+  opts.libs.push("pion_no_such_lib")
+  let saved = env_get(w, "LIBRARY_PATH")
+  drv_setenv("LIBRARY_PATH", d + "/x/e")
+  let scan = fn(target : String) -> String { drv_library_path_scan(w, target, opts).unwrap_or("") }
+  let mac = scan("arm64_apple")
+  let linux = scan("amd64_sysv")
+  nl_test_restore_env("LIBRARY_PATH", saved)
+  drv_rm_rf(w, d)
+  debug_assert(mac == "n=1+/usr/local/lib|pion_no_such_lib=sys", mac)
+  debug_assert(linux == "n=1|pion_no_such_lib=sys", linux)
+}
+
+///|
+test "LIBRARY_PATH scan: a sibling's library does not hide the trailing directory" (w : World) {
+  let d = cas_batch_test_dir(w)
+  for sub in ["/x/e", "/x/lib", "/local"] {
+    let _ = fs_mkdir_p(w, d + sub)
+  }
+  // A one-member archive (an empty symbol index) told apart by its date field.
+  let archive = fn(date : String) -> String {
+    "!<arch>\n/               " + date + "           0     0     0       4         `\n\u{0}\u{0}\u{0}\u{0}"
+  }
+  for v in ["1", "2", "3"] {
+    let _ = fs_mkdir_p(w, d + "/local" + v)
+  }
+  let _ = fs_write(w, d + "/x/lib/libfoo.a", archive("0"))
+  let _ = fs_write(w, d + "/local1/libfoo.a", archive("1"))
+  let _ = fs_write(w, d + "/local2/libfoo.a", archive("2"))
+  let _ = fs_write(w, d + "/local3/libfoo.dylib", "x")
+  let opts = drv_link_opts_empty()
+  opts.libs.push("foo")
+  // One directory per version: a process reads an archive path once.
+  let scan = fn(v : String) -> String {
+    drv_library_path_scan_uncached(w, d + "/x/e", d + "/local" + v, opts).unwrap_or("")
+  }
+  let none = scan("")
+  let v1 = scan("1")
+  let v2 = scan("2")
+  let dylib = scan("3")
+  let _ = fs_write(w, d + "/x/e/libfoo.a", archive("4"))
+  let held = scan("3")
+  drv_rm_rf(w, d)
+  debug_assert(drv_find_substr(none, "e0/lib:", 0) >= 0 && drv_ends_with(none, ",sys"), none)
+  debug_assert(drv_find_substr(v1, "e0/lib:", 0) >= 0 && drv_find_substr(v1, ",local:", 0) >= 0, v1)
+  debug_assert(drv_find_substr(v2, ",local:", 0) >= 0 && v1 != v2, "the archive's content is keyed")
+  debug_assert(dylib == "", "a dynamic library bypasses: " + dylib)
+  debug_assert(drv_find_substr(held, ",e0:", 0) >= 0, "an entry that holds the name wins: " + held)
+}
+
+///|
 fn nl_test_nonempty_line_count(txt : String) -> Int {
   let lines = drv_split_lines(txt)
   let mut n = 0

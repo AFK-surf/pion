@@ -16,7 +16,11 @@
 #      member, unreadable directory, an `ar` size field with trailing bytes,
 #      an odd last member without its `\n` pad (or another pad byte);
 #   5c. an empty directory (and an empty working directory) still caches;
-#   6. a dynamic library of another name beside the archive still caches.
+#   6. a dynamic library of another name beside the archive still caches;
+#   7. macOS, `CC` unset: links run `ld` directly, never `cc`, and agree with
+#      `cc` on every entry form; a package without `libs` shares the binary of
+#      a build without `LIBRARY_PATH`; `libSystem.*` there shadows nothing;
+#      an archive that needs the compiler runtime links.
 #
 # Usage: sh tests/e2e/libpath_bin_cache/run_e2e.sh <pionc>
 set -eu
@@ -470,5 +474,97 @@ fi
 # (The archive is the one of scenario 1: its entry still hits.)
 build s6 "$OT"
 expect_bin s6 HIT 7
+
+# --- 7. direct Apple `ld` ---------------------------------------------------------
+if [ "$OS" = "Darwin" ] && [ "$(uname -m)" = "arm64" ]; then
+  # A `cc` / `c++` that fails: nothing below may start one.
+  NOCC="$TMP_DIR/nocc"
+  mkdir -p "$NOCC"
+  printf '#!/bin/sh\necho "cc started: $*" >&2\nexit 1\n' > "$NOCC/cc"
+  chmod +x "$NOCC/cc"
+  cp "$NOCC/cc" "$NOCC/c++"
+  # ld_build <tag> <LIBRARY_PATH|-> <app dir>: `-` leaves the variable unset.
+  ld_build() {
+    (
+      cd "$CWD"
+      if [ "$2" = - ]; then unset LIBRARY_PATH; else export LIBRARY_PATH="$2"; fi
+      unset CC
+      PATH="$NOCC:$PATH" PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS" \
+        "$PIONC" build -o "$TMP_DIR/$1.bin" "$3" 2>"$TMP_DIR/$1.trace"
+    ) || { cat "$TMP_DIR/$1.trace" >&2; fail "$1: build failed"; }
+  }
+
+  # 7a. `libs`: each entry form resolves as `cc` resolves it.
+  mk_lib "$TMP_DIR/ld a" 71
+  mk_lib "$TMP_DIR/ld_b" 72
+  mk_lib "$CWD/rel" 73
+  mk_lib "$CWD" 74
+  printf 'int lpx_val(void);\n#include <stdio.h>\nint main(void) { printf("%%d\\n", lpx_val()); return 0; }\n' > "$TMP_DIR/ref.c"
+  "$CC_BIN" -c "$TMP_DIR/ref.c" -o "$TMP_DIR/ref.o"
+  n=0
+  for lp in "$TMP_DIR/ld a:$TMP_DIR/ld_b" "$TMP_DIR/ld_b:$TMP_DIR/ld a" \
+    "$TMP_DIR/missing:$TMP_DIR/ld_b" "$TMP_DIR/ref.c:$TMP_DIR/ld_b" \
+    ":$TMP_DIR/ld_b" "$TMP_DIR/ld_b:" "$TMP_DIR/missing::$TMP_DIR/ld_b" ":" \
+    "rel:$TMP_DIR/ld_b" "$TMP_DIR/ld_b/../ld a/"; do
+    n=$((n + 1))
+    (cd "$CWD" && LIBRARY_PATH="$lp" "$CC_BIN" "$TMP_DIR/ref.o" -llpx -o "$TMP_DIR/ref_$n") 2>/dev/null ||
+      fail "s7a_$n: cc cannot link with LIBRARY_PATH=$lp"
+    want="$("$TMP_DIR/ref_$n")"
+    ld_build "s7a_$n" "$lp" "$APP"
+    got="$("$TMP_DIR/s7a_$n.bin")"
+    [ "$got" = "$want" ] || fail "s7a_$n: LIBRARY_PATH=$lp links $got, cc links $want"
+  done
+  rm -rf "$CWD/rel" "$CWD/liblpx.a"
+
+  # 7b. no `libs`: one binary, with and without the variable.
+  PURE="$TMP_DIR/pure"
+  mkdir -p "$PURE/src"
+  printf '[package]\nname = "lpx_pure"\nversion = "0.1.0"\n' > "$PURE/pion.toml"
+  printf 'fn main(world : World) -> Unit { io_println(world, "pure") }\n' > "$PURE/src/main.pion"
+  ld_build s7b_unset - "$PURE"
+  grep -q '^\[cas\] bin=lpx_pure MISS ' "$TMP_DIR/s7b_unset.trace" || fail "s7b_unset: expected nativebin MISS"
+  for lp in "$TMP_DIR/ld_b" "$TMP_DIR/missing" ":"; do
+    ld_build s7b_set "$lp" "$PURE"
+    grep -q '^\[cas\] bin=lpx_pure HIT ' "$TMP_DIR/s7b_set.trace" ||
+      { cat "$TMP_DIR/s7b_set.trace" >&2; fail "s7b: LIBRARY_PATH=$lp should share the binary built without it"; }
+  done
+  # The bytes agree too (`PION_CACHE_SALT` makes it link again).
+  PION_CACHE_SALT=s7b
+  export PION_CACHE_SALT
+  ld_build s7b_relink "$TMP_DIR/ld_b" "$PURE"
+  unset PION_CACHE_SALT
+  grep -q '^\[cas\] bin=lpx_pure MISS ' "$TMP_DIR/s7b_relink.trace" || fail "s7b_relink: expected nativebin MISS"
+  cmp "$TMP_DIR/s7b_unset.bin" "$TMP_DIR/s7b_relink.bin" ||
+    fail "s7b: the binary linked under LIBRARY_PATH differs from the one linked without it"
+
+  # 7c. a `libSystem` there, archive, dylib or stub, shadows nothing (and is
+  # never cached: the scan refuses the directory).
+  for k in a dylib tbd; do
+    SY="$TMP_DIR/sys_$k"
+    mk_lib "$SY" 7
+    case "$k" in
+      a) cp "$SY/liblpx.a" "$SY/libSystem.a" ;;
+      dylib) "$CC_BIN" -dynamiclib -o "$SY/libSystem.dylib" "$TMP_DIR/lpx_src.c" ;;
+      tbd) printf 'not a stub\n' > "$SY/libSystem.tbd" ;;
+    esac
+    ld_build "s7c_pure_$k" "$SY" "$PURE"
+    [ "$("$TMP_DIR/s7c_pure_$k.bin")" = pure ] || fail "s7c_pure_$k: wrong output"
+    ld_build "s7c_$k" "$SY" "$APP"
+    [ "$("$TMP_DIR/s7c_$k.bin")" = 7 ] || fail "s7c_$k: wrong output"
+    grep -q '^\[cas\] bin=.* HIT ' "$TMP_DIR/s7c_pure_$k.trace" "$TMP_DIR/s7c_$k.trace" &&
+      fail "s7c_$k: expected the nativebin cache bypassed"
+  done
+
+  # 7d. `__builtin_available` calls into the compiler runtime, which `cc` adds.
+  AV="$TMP_DIR/avail"
+  mkdir -p "$AV"
+  printf '#include <stdint.h>\nint64_t lpx_val(void) { if (__builtin_available(macOS 11.3, *)) return 75; return 0; }\n' > "$TMP_DIR/lpx_av.c"
+  "$CC_BIN" -mmacosx-version-min=11.0 -c "$TMP_DIR/lpx_av.c" -o "$TMP_DIR/lpx_av.o"
+  nm -u "$TMP_DIR/lpx_av.o" | grep -q isPlatformVersionAtLeast || fail "s7d: the archive should need the compiler runtime"
+  ar rcs "$AV/liblpx.a" "$TMP_DIR/lpx_av.o"
+  ld_build s7d "$AV" "$APP"
+  [ "$("$TMP_DIR/s7d.bin")" = 75 ] || fail "s7d: wrong output"
+  echo "  (7) direct Apple ld: $n entry forms as cc, shared pure binary, libSystem not shadowed, compiler runtime -> OK"
+fi
 
 echo "(libpath_bin_cache) LIBRARY_PATH static archives: content-keyed HIT/MISS, cwd entry, order, fail-closed bypasses -> OK"

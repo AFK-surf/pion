@@ -4380,7 +4380,7 @@ fn drv_link_opts_key_memo(
     // (Windows targets never cache under `LIBRARY_PATH`: no scan).
     if !drv_target_is_windows(qbe_target) && drv_env_str(world, "LIBRARY_PATH").length() > 0 {
       sb.write_string("|lpath:")
-      match drv_library_path_scan(world, opts) {
+      match drv_library_path_scan(world, qbe_target, opts) {
         Some(fp) => sb.write_string(fp)
         None => sb.write_string("unsafe")
       }
@@ -5918,7 +5918,7 @@ fn drv_bin_cache_bypass_reason(
     if is_win {
       return "LIBRARY_PATH"
     }
-    match drv_library_path_scan(world, opts) {
+    match drv_library_path_scan(world, qbe_target, opts) {
       Some(_) => ()
       None => return "LIBRARY_PATH"
     }
@@ -6497,13 +6497,26 @@ fn drv_libpath_scan_dir(
 /// archives under other absolute paths (another worktree) share it. An
 /// object's embedded library name never resolves through these directories
 /// (`drv_autolink_lib_is_safe`), so `libs` names are all the linker asks for.
-fn drv_library_path_scan(world : World, opts : DrvLinkOpts) -> Option[String] {
+///
+/// `-L/usr/local/lib`, which macOS's `cc` and the direct `ld` search after the
+/// entries (`drv_apple_ld_env_args`), matters only for a name no entry itself
+/// holds (one in a sibling does not count: they never search it): that archive
+/// is recorded as `local:<sha>`, and anything else the linker could take there
+/// for the name is not provable.
+fn drv_library_path_scan(
+  world : World,
+  qbe_target : String,
+  opts : DrvLinkOpts,
+) -> Option[String] {
   let lp = drv_env_str(world, "LIBRARY_PATH")
   if lp.length() == 0 {
     return Some("")
   }
   let mk = StringBuilder()
   mk.write_string(lp)
+  mk.write_string("\u{0}")
+  let local_dir = if drv_target_os(qbe_target) == "macos" { "/usr/local/lib" } else { "" }
+  mk.write_string(local_dir)
   mk.write_string("\u{0}")
   mk.write_string(drv_abs_path(world, "."))
   let mut li = 0
@@ -6513,19 +6526,22 @@ fn drv_library_path_scan(world : World, opts : DrvLinkOpts) -> Option[String] {
     li = li + 1
   }
   let memo_key = mk.to_string()
-  drv_libpath_memo_get_or(memo_key, fn() { drv_library_path_scan_uncached(world, lp, opts) })
+  drv_libpath_memo_get_or(memo_key, fn() { drv_library_path_scan_uncached(world, lp, local_dir, opts) })
 }
 
 ///|
 fn drv_library_path_scan_uncached(
   world : World,
   lp : String,
+  local_dir : String,
   opts : DrvLinkOpts,
 ) -> Option[String] {
   // Two names that differ only in case would make the file the linker
   // opens depend on the file system: fail closed.
   let want : Map[String, String] = Map([])
-  let rec : Map[String, String] = Map([])
+  // Archives in the entries themselves and in their siblings.
+  let own : Map[String, String] = Map([])
+  let sib : Map[String, String] = Map([])
   let mut li = 0
   while li < opts.libs.length() {
     let lib = opts.libs[li]
@@ -6544,12 +6560,12 @@ fn drv_library_path_scan_uncached(
   while ei < entries.length() {
     let d = if entries[ei].length() == 0 { "." } else { entries[ei] }
     let tag = "e" + ei.to_string()
-    if !drv_libpath_scan_dir(world, d, tag, want, rec, true) {
+    if !drv_libpath_scan_dir(world, d, tag, want, own, true) {
       return None
     }
     let mut si = 0
     while si < sibs.length() {
-      if !drv_libpath_scan_dir(world, d + sibs[si], tag + slice_str(sibs[si], 3, sibs[si].length()), want, rec, true) {
+      if !drv_libpath_scan_dir(world, d + sibs[si], tag + slice_str(sibs[si], 3, sibs[si].length()), want, sib, true) {
         return None
       }
       si = si + 1
@@ -6559,19 +6575,56 @@ fn drv_library_path_scan_uncached(
   let sb = StringBuilder()
   sb.write_string("n=")
   sb.write_string(entries.length().to_string())
+  if local_dir.length() > 0 {
+    sb.write_string("+")
+    sb.write_string(local_dir)
+  }
   li = 0
   while li < opts.libs.length() {
     let lib = opts.libs[li]
     sb.write_string("|")
     sb.write_string(lib)
     sb.write_string("=")
-    match rec.get(lib) {
+    match sib.get(lib) {
+      Some(v) => {
+        sb.write_string(v)
+        sb.write_string(",")
+      }
+      None => ()
+    }
+    match own.get(lib) {
       Some(v) => sb.write_string(v)
-      None => sb.write_string("sys")
+      None =>
+        match drv_libpath_local_lib(world, local_dir, lib) {
+          Some(v) => sb.write_string(v)
+          None => return None
+        }
     }
     li = li + 1
   }
   Some(sb.to_string())
+}
+
+///|
+/// What `-l<lib>` finds in `dir`, searched after every `LIBRARY_PATH` entry:
+/// `local:<sha>` for a plain static archive, `sys` when the directory (or an
+/// empty `dir`) holds no file for the name, `None` for a dynamic library, a
+/// stub or an archive that is not provable.
+fn drv_libpath_local_lib(world : World, dir : String, lib : String) -> Option[String] {
+  if dir.length() == 0 {
+    return Some("sys")
+  }
+  let base = dir + "/lib" + lib
+  if drv_lstat_kind(base + ".dylib") != 0 || drv_lstat_kind(base + ".tbd") != 0 {
+    return None
+  }
+  if drv_lstat_kind(base + ".a") == 0 {
+    return Some("sys")
+  }
+  match drv_libpath_static_archive_sha(world, base + ".a") {
+    Some(h) => Some("local:" + h)
+    None => None
+  }
 }
 
 ///|
@@ -8799,51 +8852,21 @@ fn drv_link_objects_to(
       opts,
       cc_ver_cache,
     )
-    let ld_argv : Array[String] = [
-      apple_tools.ld_bin,
-      "-arch",
-      "arm64",
-      "-platform_version",
-      "macos",
+    let (ld_argv, ld_fl) = drv_build_apple_ld_argv(
+      world,
+      qbe_target,
+      apple_tools,
       ld_ver,
-      ld_ver,
-      "-syslibroot",
-      apple_tools.sdk_path,
-      "-dead_strip",
-      "-o",
+      obj_paths,
+      rt_lib,
+      opts,
+      prov_path,
       final_bin,
-    ]
-    if has_repro {
-      ld_argv.push("-reproducible")
-    }
-    if has_objc {
-      ld_argv.push("-objc_stubs_small")
-    }
-    if oso_prefix.length() > 0 {
-      ld_argv.push("-oso_prefix")
-      ld_argv.push(oso_prefix)
-    }
-    if sign_id != "" {
-      ld_argv.push("-final_output")
-      ld_argv.push(sign_id)
-    }
-    if drv_link_strip(world) {
-      ld_argv.push("-x")
-      ld_argv.push("-S")
-    }
-    drv_prov_link_args(ld_argv, qbe_target, prov_path, true, false)
-    let ld_fl = drv_append_apple_ld_objs_or_filelist(world, ld_argv, obj_paths, final_bin)
-    let simd_rt = drv_resolve_simd_rt_lib(world, qbe_target, rt_lib)
-    if simd_rt.length() > 0 {
-      ld_argv.push(simd_rt)
-    }
-    ld_argv.push(rt_lib)
-    let mut li = 0
-    while li < opts.libs.length() {
-      ld_argv.push("-l" + opts.libs[li])
-      li = li + 1
-    }
-    ld_argv.push("-lSystem")
+      sign_id,
+      has_objc,
+      has_repro,
+      oso_prefix,
+    )
     let (rc_apple_ld, apple_detail) = drv_exec_tool(world, ld_argv, quiet)
     if ld_fl.length() > 0 {
       let _ = fs_remove(world, ld_fl)
