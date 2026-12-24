@@ -1135,6 +1135,14 @@ Every declaration that reuses the name is reported, and so are other syntax erro
 A use that could also be the keyword's own syntax is read as that syntax and may report again, for example a call `scope(x)` or `match - 1`.
 There is no automatic edit because the new name is a choice.
 
+### Variable named `unsafe` before a body (`E_PARSE`)
+
+`unsafe {` on one line always starts an unsafe block, also in an `if`, `while`, `match` or `for` head.
+After `if unsafe { a } else { b }` the head has no body left, and the diagnostic points at `unsafe`.
+
+- For a variable of that name, write `if (unsafe) { a } else { b }`. The attached edit does this. It is `"maybe"` because the body could be missing instead.
+- For an unsafe block as the condition, add the body: `if unsafe { ready(p) } { a } else { b }`.
+
 ### E_PARSE: nesting budget
 
 The parser would recurse deeper than 256 units in one file (`SPEC.md` §3.3).
