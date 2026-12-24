@@ -8,6 +8,7 @@ pub struct ParseResult {
 struct ParseEditRange {
   start : Int
   end : Int
+  first : Int
   parenthesize : Bool
 }
 
@@ -32,8 +33,6 @@ pub struct Parser {
   mut jsx_next_id : Int
   mut or_group_next_id : Int
   mut in_match_guard : Bool
-  mut unsafe_head_depth : Int
-  mut unsafe_head_stack : Int
   unsafe_blocks : Map[Int64, Bool]
   edit_ranges : Option[ParseEditRanges]
   mut pending_gt : Bool
@@ -102,8 +101,6 @@ fn parser_new(
     jsx_next_id: 0,
     or_group_next_id: 0,
     in_match_guard: false,
-    unsafe_head_depth: -1,
-    unsafe_head_stack: 0,
     unsafe_blocks: Map([]),
     edit_ranges: edit_ranges,
     pending_gt: false,
@@ -678,7 +675,10 @@ fn p_misnamed_use(p : Parser, site : NameUseSite) -> Unit {
     TQuestion => !(p_peek_kind_at(p, 2) is TEq)
     TFatArrow => p.in_match_guard
     // `if type {`, but not `let t = spawn { ... }`, which lacks its `(`.
-    TLBrace => !own && !p_allows_unsafe_block(p)
+    TLBrace => !own && (!(k is TKwFn || k is TKwScope || k is TKwSpawn || k is TKwDebugAssert) || match p.tokens[p.pos - 1].tag {
+      TKwIf | TKwWhile | TKwMatch | TKwIn | TBang | TDotDot | TDotDotLt | TDotDotEq => true
+      before => bin_prec(before) > 0
+    })
     // These may also start an expression.
     TLParen | TMinus | TAmp | TLBracket | TLt => !own
     // The next statement: `let a = match` cannot go on with these.
@@ -3194,8 +3194,45 @@ fn p_parse_block_stmts(p : Parser) -> Array[Stmt] {
 }
 
 ///|
+/// `if unsafe { a } else { b }`: the braces became an unsafe block, so the head
+/// has no body left. Reports that instead of the missing `{` and of the
+/// diagnostics from index `from` on: match arms misread as statements.
+fn p_unsafe_took_body(p : Parser, from : Int) -> Bool {
+  if p.pos < 3 || !(p.tokens[p.pos - 1].tag is TRBrace) {
+    return false
+  }
+  let mut i = p.pos - 2
+  let mut depth = 1
+  while depth > 0 && i > 0 {
+    match p.tokens[i].tag {
+      TRBrace => depth = depth + 1
+      TLBrace => depth = depth - 1
+      _ => ()
+    }
+    i = i - 1
+  }
+  let tok = p.tokens[i]
+  if !(tok.tag is TIdent) || tok.val_str != "unsafe" {
+    return false
+  }
+  while p.nest_overflow_diag < 0 && p.diagnostics.length() > from {
+    let _ = p.diagnostics.pop()
+  }
+  let sp = span_new(p.file, raw_tok_line(tok.pos_nl), raw_tok_col(tok.pos_nl))
+  p_err(p, sp, "`unsafe { ... }` is a block here, so its `{` does not open the body", "`{` after the condition",
+    "unsafe block", "add the body after the block, or write `(unsafe)` for a variable of that name")
+  p_add_edit(p, text_edit_replace(sp.file, sp.line, sp.col, sp.line, sp.col + 6, "(unsafe)", "maybe"))
+  true
+}
+
+///|
 fn p_parse_block_stmts_open(p : Parser) -> Array[Stmt] {
-  p_expect_lbrace(p)
+  if !p_match_kind_lbrace(p) {
+    if p_unsafe_took_body(p, p.diagnostics.length()) {
+      return []
+    }
+    p_expect_lbrace(p)
+  }
   let outer_misnamed = p.misnamed_mask
   let stmts : Array[Stmt] = []
   while true {
@@ -4007,12 +4044,7 @@ fn p_parse_unary_operand(p : Parser) -> Expr {
   if !p_nest_enter(p) {
     return EUnit(p_peek_span(p))
   }
-  let saved_depth = p.unsafe_head_depth
-  if saved_depth == p.nest_depth - 1 {
-    p.unsafe_head_depth = p.nest_depth
-  }
   let e = p_parse_unary_expr(p)
-  p.unsafe_head_depth = saved_depth
   p_nest_leave(p)
   e
 }
@@ -4252,13 +4284,9 @@ fn p_parse_cond_expr(p : Parser) -> Expr {
 
 ///|
 fn p_parse_brace_head_with_let(p : Parser, allow_let : Bool) -> Expr {
-  let saved_depth = p.unsafe_head_depth
-  let saved_stack = p.unsafe_head_stack
-  p.unsafe_head_depth = p.nest_depth + 1
-  p.unsafe_head_stack = p.bin_is_paren.length()
+  let start = p.pos
   let expr = p_parse_brace_head_inner(p, allow_let)
-  p.unsafe_head_depth = saved_depth
-  p.unsafe_head_stack = saved_stack
+  if p.edit_ranges is Some(trace) { p_mark_head_ranges(p, trace, start) }
   expr
 }
 
@@ -4300,7 +4328,7 @@ fn p_parse_brace_head_inner(p : Parser, allow_let : Bool) -> Expr {
               }
               _ => scrut = ECall(rhs, [scrut], op_span)
             }
-            if p.edit_ranges is Some(trace) { p_record_edit_range(p, trace, start, expr_span(scrut), head=true) }
+            if p.edit_ranges is Some(trace) { p_record_edit_range(p, trace, start, expr_span(scrut)) }
           }
           _ => break
         }
@@ -4562,8 +4590,14 @@ fn p_parse_pattern_args(p : Parser) -> Array[Pattern] {
 ///|
 fn p_parse_match_expr(p : Parser) -> Expr {
   let tok_span = p_advance_span(p) // consume 'match'
+  let seen = p.diagnostics.length()
   let scrut = p_parse_brace_head(p)
-  p_expect_lbrace(p)
+  if !p_match_kind_lbrace(p) {
+    if p_unsafe_took_body(p, seen) {
+      return EMatch(scrut, [], tok_span)
+    }
+    p_expect_lbrace(p)
+  }
   let arms : Array[MatchArm] = []
   while true {
     p_skip_semis(p)
@@ -5149,7 +5183,7 @@ fn p_looks_like_js_fn_expr(p : Parser) -> Bool {
 ///|
 // Only lint's migration pass supplies a trace. Site locations come from the
 // type checker, while the parser supplies the complete source token range.
-fn p_record_edit_range(p : Parser, trace : ParseEditRanges, start : Int, sp : Span, head~ : Bool = false) -> Unit {
+fn p_record_edit_range(p : Parser, trace : ParseEditRanges, start : Int, sp : Span) -> Unit {
   let key = stub_loc_key(sp.line, sp.col)
   if !trace.wanted.contains(key) || p.pos <= start {
     return
@@ -5160,22 +5194,27 @@ fn p_record_edit_range(p : Parser, trace : ParseEditRanges, start : Int, sp : Sp
   let lo = starts[raw_tok_line(first.pos_nl) - 1] + raw_tok_col(first.pos_nl) - 1
   let hi = starts[raw_tok_line(last.pos_nl) - 1] + raw_tok_col(last.pos_nl) - 1 +
     raw_tok_display_raw_indexed(p.source, starts, last.tag, last.pos_nl, last.val_str).length()
-  trace.ranges.set(key, ParseEditRange::{ start: lo, end: hi, parenthesize: head || !p_allows_unsafe_block(p) })
+  trace.ranges.set(key, ParseEditRange::{ start: lo, end: hi, first: start, parenthesize: false })
 }
 
 ///|
-fn p_allows_unsafe_block(p : Parser) -> Bool {
-  if p.unsafe_head_depth != p.nest_depth {
-    return true
-  }
-  let mut i = p.unsafe_head_stack
-  while i < p.bin_is_paren.length() {
-    if p.bin_is_paren[i] {
-      return true
+// The migration keeps parentheses around a block that a head's own `{` follows,
+// so its output also builds with compilers that do not read it bare there.
+fn p_mark_head_ranges(p : Parser, trace : ParseEditRanges, start : Int) -> Unit {
+  for key in trace.ranges.keys() {
+    guard trace.ranges.get(key) is Some(r) else { continue }
+    let mut depth = 0
+    for i in start..<r.first {
+      match p.tokens[i].tag {
+        TLParen | TLBracket | TLBrace | TInterpStart => depth = depth + 1
+        TRParen | TRBracket | TRBrace | TInterpEnd => depth = depth - 1
+        _ => ()
+      }
     }
-    i = i + 1
+    if r.first >= start && depth == 0 {
+      trace.ranges.set(key, ParseEditRange::{ ..r, parenthesize: true })
+    }
   }
-  false
 }
 
 ///|
@@ -5486,7 +5525,7 @@ fn p_parse_primary_expr(p : Parser) -> Expr {
       let name = p_peek_val(p)
       let sp = p_peek_span(p)
       if name == "unsafe" && p_peek_kind_at(p, 1) is TLBrace &&
-        !p_peek_nl_at(p, 1) && p_allows_unsafe_block(p) {
+        !p_peek_nl_at(p, 1) {
         p_skip(p)
         p.unsafe_blocks.set(stub_loc_key(sp.line, sp.col), true)
         return EBlock(p_parse_block_stmts(p), sp)

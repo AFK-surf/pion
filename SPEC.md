@@ -122,8 +122,8 @@ This spec is the **single source of truth** shared by `runtime/`, `vendor/qbe/`,
    - `unsafe fn` and `unsafe { ... }` introduce lexical unsafe contexts.
      The modifier precedes `fn` or `extern "C" fn`, after any `pub`.
      An unsafe block is an ordinary block expression with this context, and the opening brace must follow `unsafe` on the same line.
-     Parenthesize a block used directly in a condition or scrutinee before a body brace.
-     `unsafe` is otherwise an ordinary identifier.
+     This also holds in a condition, scrutinee or `for` header: `match unsafe { f(p) } { ... }` needs no parentheses.
+     `unsafe` is otherwise an ordinary identifier; where a body brace would follow it, write `(unsafe)`: `if (unsafe) { ... }`.
      Closures and parameter default expressions start in a safe context.
      Under the default `"deny"` policy, a safe function, trait method, impl method, or closure cannot accept a bare `Ptr` parameter.
      The rule checks the declared type before wrapping an optional parameter in `Option`.
