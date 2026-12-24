@@ -1276,3 +1276,493 @@ test "verify: trait-bound mutation requires disjoint non-Copy arguments" {
   assert_true(vt_count(cross_diag, "E_VERIFY_ALIASING") == 1, cross_diag)
   assert_true(vt_count(cross_diag, "\"code\"") == 1, cross_diag)
 }
+
+///|
+test "verify: H8 disjoint mutable heap types, flat loop uniqueness, cross-file fresh/preserve and selective invalidation" {
+  // 1. Disjoint mutable heap types: FixedArray[Int] vs Bytes passes; Bytes vs BytesView must fail.
+  let hetero =
+    #|#verify
+    #|fn decode_poly(mut dst : FixedArray[Int], src : Bytes) -> Unit {
+    #|  dst[0] = src[0].to_int()
+    #|}
+    #|#verify
+    #|fn mix_view(mut dst : Bytes, src : BytesView) -> Unit {
+    #|  dst[0] = src[0]
+    #|}
+    #|fn good_hetero(mut p : FixedArray[Int], b : Bytes) -> Unit {
+    #|  decode_poly(mut p, b)
+    #|}
+  let h_good = vt_json(hetero)
+  assert_true(h_good.contains("\"ok\":true"), h_good)
+  let h_bad = vt_json(hetero + "\nfn bad_view(mut b : Bytes, v : BytesView) -> Unit { mix_view(mut b, v) }\n")
+  assert_true(h_bad.contains("E_VERIFY_ALIASING"), h_bad)
+
+  // 2. While loop accumulator with poly_new() + poly_basemul_acc passes; reassignment a = b must fail.
+  let loop_common =
+    #|fn poly_new() -> FixedArray[Int] { FixedArray::make(4, 0) }
+    #|#verify
+    #|fn poly_basemul_acc(mut acc : FixedArray[Int], a : FixedArray[Int], b : FixedArray[Int]) -> Unit {
+    #|  acc[0] = acc[0] + a[0] + b[0]
+    #|}
+    #|#verify
+    #|fn poly_pair(mut a : FixedArray[Int], mut b : FixedArray[Int]) -> Unit {
+    #|  a[0] = b[0]
+    #|}
+  let loop_good = vt_json(loop_common +
+    #|
+    #|fn good_acc(xs : Array[FixedArray[Int]], ys : Array[FixedArray[Int]]) -> FixedArray[Int] {
+    #|  let mut acc = poly_new()
+    #|  let mut i = 0
+    #|  while i < xs.length() {
+    #|    poly_basemul_acc(mut acc, xs[i], ys[i])
+    #|    i = i + 1
+    #|  }
+    #|  poly_basemul_acc(mut acc, xs[0], ys[0])
+    #|  acc
+    #|}
+  )
+  assert_true(loop_good.contains("\"ok\":true"), loop_good)
+  let loop_bad = vt_json(loop_common +
+    #|
+    #|fn bad_reassign(c : Bool) -> Unit {
+    #|  let mut a = poly_new()
+    #|  let mut b = poly_new()
+    #|  while c {
+    #|    poly_pair(mut a, mut b)
+    #|    a = b
+    #|  }
+    #|}
+  )
+  assert_true(loop_bad.contains("E_VERIFY_ALIASING"), loop_bad)
+
+  // 3. Cross-file order (kem.pion before pke.pion): bytes_sub (.blit_to) + inv_ntt wrapper pass;
+  //    top-level STASH getter must fail.
+  let kem_src =
+    #|#verify
+    #|fn ct_select(mut out : Bytes, src : Bytes) -> Unit { out[0] = src[0] }
+    #|#verify
+    #|fn poly_add(mut dst : FixedArray[Int], src : FixedArray[Int]) -> Unit { dst[0] = dst[0] + src[0] }
+    #|fn kem_ok(src : Bytes, other : FixedArray[Int]) -> Unit {
+    #|  let mut sub = bytes_sub(src, 0, 4)
+    #|  ct_select(mut sub, src)
+    #|  let mut p = poly_new()
+    #|  inv_ntt(mut p)
+    #|  poly_add(mut p, other)
+    #|}
+  let pke_v1 =
+    #|fn poly_new() -> FixedArray[Int] { FixedArray::make(4, 0) }
+    #|#verify
+    #|fn verify_inv_ntt(mut a : FixedArray[Int]) -> Unit { a[0] = a[0] + 1 }
+    #|fn inv_ntt(mut a : FixedArray[Int]) -> Unit {
+    #|  let mut f = a
+    #|  verify_inv_ntt(mut f)
+    #|}
+    #|fn bytes_sub(b : Bytes, off : Int, len : Int) -> Bytes {
+    #|  let out = Bytes::new(len)
+    #|  b.blit_to(out, off, 0, len)
+    #|  out
+    #|}
+  let pke_v2 =
+    #|fn poly_new() -> FixedArray[Int] { FixedArray::make(4, 0) }
+    #|#verify
+    #|fn verify_inv_ntt(mut a : FixedArray[Int]) -> Unit { a[0] = a[0] + 1 }
+    #|fn inv_ntt(mut a : FixedArray[Int]) -> Unit {
+    #|  let mut f = a
+    #|  verify_inv_ntt(mut f)
+    #|}
+    #|fn bytes_sub(b : Bytes, _off : Int, _len : Int) -> Bytes { b }
+  let cr_ok = check_source_files_with_imports("mlkem_t", ["kem.pion", "pke.pion"], [kem_src, pke_v1], [], false)
+  assert_true(cr_ok.diagnostics.length() == 0, check_result_to_json(cr_ok.diagnostics))
+
+  let stash_bad = vt_json(
+    #|let STASH : Bytes = Bytes::new(32)
+    #|fn get_stash() -> Bytes { STASH }
+    #|#verify
+    #|fn touch_bytes(mut dst : Bytes, src : Bytes) -> Unit { dst[0] = src[0] }
+    #|fn bad_stash(mut b : Bytes) -> Unit { touch_bytes(mut b, get_stash()) }
+  )
+  assert_true(stash_bad.contains("E_VERIFY_ALIASING"), stash_bad)
+
+  // 4. Non-Copy element FixedArray::make(2, [1]) must remain weak and be rejected.
+  let nested_bad = vt_json(
+    #|#verify
+    #|fn pair_nested(mut a : FixedArray[Array[Int]], mut b : FixedArray[Array[Int]]) -> Unit {
+    #|  a[0].clear()
+    #|  b[0].clear()
+    #|}
+    #|fn bad_nested() -> Unit {
+    #|  let mut a = FixedArray::make(2, [1])
+    #|  let mut b = FixedArray::make(2, [2])
+    #|  pair_nested(mut a, mut b)
+    #|}
+  )
+  assert_true(nested_bad.contains("E_VERIFY_ALIASING"), nested_bad)
+
+  // 5. check_package_selective + interface fingerprint sync: editing pke.pion bytes_sub
+  //    to return param `b` invalidates file_interface_extra & #feff, and rechecking
+  //    unchanged kem.pion reports E_VERIFY_ALIASING.
+  let pr_kem = parse_source("kem.pion", kem_src)
+  let pr_pke1 = parse_source("pke.pion", pke_v1)
+  let pr_pke2 = parse_source("pke.pion", pke_v2)
+  assert_eq(pr_kem.diagnostics.length(), 0)
+  assert_eq(pr_pke1.diagnostics.length(), 0)
+  assert_eq(pr_pke2.diagnostics.length(), 0)
+  assert_true(file_interface_extra(pr_pke1.file) != file_interface_extra(pr_pke2.file),
+    "file_interface_extra must change when bytes_sub stops returning fresh")
+  assert_true(emit_file_sig_entries(pr_pke1.file) != emit_file_sig_entries(pr_pke2.file),
+    "emit_file_sig_entries (#feff) must change when bytes_sub stops returning fresh")
+  assert_true(emit_file_sig_entries_lite(pr_pke1.file) != emit_file_sig_entries_lite(pr_pke2.file),
+    "emit_file_sig_entries_lite (#feff) must change when bytes_sub stops returning fresh")
+  let sel_v1 = check_package_selective(Package::{ name: "mlkem_sel", files: [pr_kem.file, pr_pke1.file] }, [true, false])
+  assert_true(sel_v1.diagnostics.length() == 0, check_result_to_json(sel_v1.diagnostics))
+  let sel_v2 = check_package_selective(Package::{ name: "mlkem_sel", files: [pr_kem.file, pr_pke2.file] }, [true, true])
+  let sel_v2_json = check_result_to_json(sel_v2.diagnostics)
+  assert_true(sel_v2_json.contains("E_VERIFY_ALIASING"), sel_v2_json)
+
+  // P0-1: subexpression return, shadowed ret_cand in match/guard/if, must be rejected.
+  let p0_1_base =
+    #|let STASH : Bytes = Bytes::new(4)
+    #|#verify
+    #|fn touch_b(mut a : Bytes, b : Bytes) -> Unit { a[0] = b[0] }
+  for bad_fn in [
+    "fn mk(c : Bool) -> Bytes { let _ = if c { return STASH } else { 0 }; Bytes::new(4) }",
+    "fn mk(opt : Option[Bytes]) -> Bytes { let out = Bytes::new(4); match opt { Some(out) => return out; None => () }; out }",
+    "fn mk(opt : Option[Bytes]) -> Bytes { let out = Bytes::new(4); guard opt is Some(out) else { return Bytes::new(4) }; out }",
+    "fn mk(opt : Option[Bytes]) -> Bytes { let out = Bytes::new(4); if opt is Some(out) { return out }; out }",
+  ] {
+    let d = vt_json(p0_1_base + "\n" + bad_fn + "\nfn caller(mut x : Bytes, c : Bool, o : Option[Bytes]) -> Unit { touch_b(mut x, mk(" +
+      (if bad_fn.contains("c : Bool") { "c" } else { "o" }) + ")) }\n")
+    assert_true(d.contains("E_VERIFY_ALIASING"), bad_fn + ": " + d)
+  }
+
+  // P0-2: #verify multi-mut-param stash, custom Evil::blit_to, and default_expr escape must be rejected.
+  let p0_2_verify_stash = vt_json(
+    #|let SLOT : Array[Bytes] = []
+    #|#verify
+    #|fn stash_it(mut slot : Array[Bytes], b : Bytes) -> Unit { slot.push(b) }
+    #|#verify
+    #|fn touch_b(mut a : Bytes, b : Bytes) -> Unit { a[0] = b[0] }
+    #|fn mk() -> Bytes {
+    #|  let out = Bytes::new(4)
+    #|  let mut s = SLOT
+    #|  stash_it(mut s, out)
+    #|  out
+    #|}
+    #|fn bad(mut x : Bytes) -> Unit { touch_b(mut x, mk()) }
+  )
+  assert_true(p0_2_verify_stash.contains("E_VERIFY_ALIASING"), p0_2_verify_stash)
+
+  let p0_2_evil_blit = vt_json(
+    #|struct Evil { slot : Array[Bytes] }
+    #|fn Evil::blit_to(self : Evil, dst : Bytes) -> Unit { self.slot.push(dst) }
+    #|#verify
+    #|fn touch_b(mut a : Bytes, b : Bytes) -> Unit { a[0] = b[0] }
+    #|fn mk(e : Evil) -> Bytes {
+    #|  let out = Bytes::new(4)
+    #|  e.blit_to(out)
+    #|  out
+    #|}
+    #|fn bad(e : Evil, mut x : Bytes) -> Unit { touch_b(mut x, mk(e)) }
+  )
+  assert_true(p0_2_evil_blit.contains("E_VERIFY_ALIASING"), p0_2_evil_blit)
+
+  let p0_2_named_shift = vt_json(
+    #|let SINK : Array[Bytes] = []
+    #|#verify
+    #|fn touch_b(mut a : Bytes, b : Bytes) -> Unit { a[0] = b[0] }
+    #|fn helper(a~ : Bytes = Bytes::new(1), b~ : Bytes = Bytes::new(1)) -> Unit { SINK.push(b) }
+    #|fn bad(other : Bytes) -> Unit {
+    #|  let mut x = Bytes::new(4)
+    #|  helper(b=x)
+    #|  touch_b(mut x, other)
+    #|}
+  )
+  assert_true(p0_2_named_shift.contains("E_VERIFY_ALIASING"), p0_2_named_shift)
+
+  // P0-3: unit .stub ({ panic() }) bidirectional soundness + .peff persistence + type alias/callee invalidation.
+  let stub_kem =
+    #|#verify
+    #|fn ct_sel(mut out : Bytes, src : Bytes) -> Unit { out[0] = src[0] }
+    #|fn ok_case(src : Bytes) -> Unit {
+    #|  let mut sub = bytes_sub(src, 0, 4)
+    #|  ct_sel(mut sub, src)
+    #|}
+    #|fn bad_leak_case(src : Bytes) -> Unit {
+    #|  let mut sub = Bytes::new(4)
+    #|  leak_buf(sub)
+    #|  ct_sel(mut sub, src)
+    #|}
+  let stub_pke =
+    #|let STASH : Array[Bytes] = []
+    #|fn bytes_sub(b : Bytes, off : Int, len : Int) -> Bytes {
+    #|  let out = Bytes::new(len)
+    #|  b.blit_to(out, off, 0, len)
+    #|  out
+    #|}
+    #|fn leak_buf(p : Bytes) -> Unit { STASH.push(p) }
+  let pr_sk = parse_source("kem.pion", stub_kem)
+  let pr_sp = parse_source("pke.pion", stub_pke)
+  let full_st = check_package_full(Package::{ name: "stub_vflat", files: [pr_sk.file, pr_sp.file] })
+  let peff_st = collect_pkg_mg_peff_per_file(full_st.pkg, full_st.tc, [])
+  assert_true(feff_peff_rows_ok(peff_st[1]), "vflat peff rows must validate")
+  let pke_stub_txt = emit_file_stub(pr_sp.file)
+  let pr_pke_stub = parse_source("pke.pion", pke_stub_txt)
+  assert_true(pr_pke_stub.file.is_unit_stub, "emit_file_stub must mark is_unit_stub")
+  // With cached .peff: ok_case passes (bytes_sub restored), bad_leak_case fails (leak_buf NOT trusted from { panic() }).
+  let sel_stub = check_package_selective(
+    Package::{ name: "stub_vflat", files: [pr_sk.file, pr_pke_stub.file] },
+    [true, false],
+    cached_peff=peff_st,
+  )
+  let sel_stub_json = check_result_to_json(sel_stub.diagnostics)
+  assert_true(vt_count(sel_stub_json, "E_VERIFY_ALIASING") == 1, sel_stub_json)
+  assert_true(sel_stub_json.contains("\"line\":10"), sel_stub_json)
+  // Without cached .peff: unit stub fails closed on both bytes_sub and leak_buf.
+  let sel_stub_nocache = check_package_selective(
+    Package::{ name: "stub_vflat", files: [pr_sk.file, pr_pke_stub.file] },
+    [true, false],
+  )
+  assert_true(vt_count(check_result_to_json(sel_stub_nocache.diagnostics), "E_VERIFY_ALIASING") == 2,
+    check_result_to_json(sel_stub_nocache.diagnostics))
+
+  // Type alias + callee change invalidation (a -> b -> c / good() -> bad()).
+  let pr_ta1 = parse_source("b.pion", "type Poly = FixedArray[Int]\nfn wrap() -> Poly { good() }\n")
+  let pr_ta2 = parse_source("b.pion", "type Poly = FixedArray[Int]\nfn wrap() -> Poly { bad() }\n")
+  assert_true(file_interface_extra(pr_ta1.file) != file_interface_extra(pr_ta2.file),
+    "callee switch good()->bad() on type alias must invalidate file_interface_extra")
+  assert_true(emit_file_sig_entries(pr_ta1.file) != emit_file_sig_entries(pr_ta2.file),
+    "callee switch good()->bad() on type alias must invalidate emit_file_sig_entries")
+  assert_true(emit_file_sig_entries_lite(pr_ta1.file) != emit_file_sig_entries_lite(pr_ta2.file),
+    "callee switch good()->bad() on type alias must invalidate emit_file_sig_entries_lite")
+
+  // P0-4: nested loop where outer loop reassigns x = STASH must reject inner loop.
+  let p0_4_nested = vt_json(
+    #|let STASH : Bytes = Bytes::new(4)
+    #|#verify
+    #|fn touch_b(mut a : Bytes, b : Bytes) -> Unit { a[0] = b[0] }
+    #|fn bad_nested_loop(c1 : Bool, c2 : Bool) -> Unit {
+    #|  let mut x = Bytes::new(4)
+    #|  while c1 {
+    #|    while c2 { touch_b(mut x, STASH) }
+    #|    x = STASH
+    #|  }
+    #|}
+  )
+  assert_true(p0_4_nested.contains("E_VERIFY_ALIASING"), p0_4_nested)
+
+  // P0-5: phantom TParam struct must fail-closed in tys_cannot_alias.
+  let p0_5_phantom = vt_json(
+    #|struct MutPhantom[T] { mut x : Int }
+    #|#verify
+    #|fn mix_ph[T](mut a : MutPhantom[T], b : Bytes) -> Unit { a.x = b[0].to_int() }
+    #|fn bad_ph[T](mut a : MutPhantom[T], b : Bytes) -> Unit { mix_ph(mut a, b) }
+  )
+  assert_true(p0_5_phantom.contains("E_VERIFY_ALIASING"), p0_5_phantom)
+
+  // P2: SForRange flat loop uniqueness positive + reassignment negative.
+  let p2_head =
+    #|let SHARED : Array[Int] = [1]
+    #|fn make() -> Array[Int] { SHARED }
+    #|#verify
+    #|fn two(mut a : Array[Int], b : Array[Int]) -> Unit { a.push(b.length()) }
+  let p2_good = vt_json(p2_head + "\nfn ok_for() -> Unit { let mut xs = [1]; for i in 0..<2 { two(mut xs, make()) } }\n")
+  assert_true(p2_good.contains("\"ok\":true"), p2_good)
+  let p2_bad = vt_json(p2_head + "\nfn bad_for() -> Unit { let mut xs = [1]; for i in 0..<2 { two(mut xs, make()); xs = make() } }\n")
+  assert_true(p2_bad.contains("E_VERIFY_ALIASING"), p2_bad)
+
+  // R3 P0-1: return inside fresh-init arg, && is-shadow, match guard is-shadow, param-shadow before let_idx.
+  for bad_r3 in [
+    "fn mk(c : Bool) -> Bytes { Bytes::new(if c { return STASH } else { 4 }) }",
+    "fn mk(opt : Option[Bytes]) -> Bytes { let out = Bytes::new(4); if opt is Some(out) && { return out } { () }; out }",
+    "fn mk(opt : Option[Bytes]) -> Bytes { let out = Bytes::new(4); match 1 { _ if opt is Some(out) => return out; _ => () }; out }",
+  ] {
+    let d = vt_json(p0_1_base + "\n" + bad_r3 + "\nfn caller(mut x : Bytes, c : Bool, o : Option[Bytes]) -> Unit { touch_b(mut x, mk(" +
+      (if bad_r3.contains("c : Bool") { "c" } else { "o" }) + ")) }\n")
+    assert_true(d.contains("E_VERIFY_ALIASING"), bad_r3 + ": " + d)
+  }
+
+  // R3 P0-2: TFn pseudo-Copy (call_clo, FixedArray::make(2, fn() -> Bytes)) and #verify -> #verify_opaque trampoline.
+  let r3_clo_escape = vt_json(
+    #|let STASH : Bytes = Bytes::new(4)
+    #|let SINK : Array[Bytes] = []
+    #|#verify
+    #|fn touch_b(mut a : Bytes, b : Bytes) -> Unit { a[0] = b[0] }
+    #|fn call_clo(b : Bytes) -> () -> Unit { fn() { SINK.push(b) } }
+    #|fn bad_clo() -> Unit {
+    #|  let mut x = Bytes::new(4)
+    #|  let _ = call_clo(x)
+    #|  touch_b(mut x, STASH)
+    #|}
+  )
+  assert_true(r3_clo_escape.contains("E_VERIFY_ALIASING"), r3_clo_escape)
+
+  let r3_make_fn = vt_json(
+    #|let STASH : Bytes = Bytes::new(4)
+    #|#verify
+    #|fn pair_fns(mut a : FixedArray[() -> Bytes], b : FixedArray[() -> Bytes]) -> Unit { let _ = a.length() + b.length() }
+    #|fn bad_fn_arr() -> Unit {
+    #|  let mut a = FixedArray::make(2, fn() -> Bytes { STASH })
+    #|  let mut b = FixedArray::make(2, fn() -> Bytes { STASH })
+    #|  pair_fns(mut a, b)
+    #|}
+  )
+  assert_true(r3_make_fn.contains("E_VERIFY_ALIASING"), r3_make_fn)
+
+  let r3_opaque_tramp = vt_json(
+    #|let SINK : Array[Bytes] = []
+    #|#verify_opaque
+    #|fn leak_opaque(b : Bytes) -> Unit { SINK.push(b) }
+    #|#verify
+    #|fn relay_opaque(b : Bytes) -> Unit { leak_opaque(b) }
+    #|#verify
+    #|fn touch_b(mut a : Bytes, b : Bytes) -> Unit { a[0] = b[0] }
+    #|fn mk() -> Bytes {
+    #|  let out = Bytes::new(4)
+    #|  relay_opaque(out)
+    #|  out
+    #|}
+    #|fn bad_tramp(mut x : Bytes) -> Unit { touch_b(mut x, mk()) }
+  )
+  assert_true(r3_opaque_tramp.contains("E_VERIFY_ALIASING"), r3_opaque_tramp)
+
+  // R3 P0-3: prefix-name #vflat ordering (`foo` vs `foo_bar`) & named-arg label switch fingerprint invalidation.
+  let pfx_a = "fn main_u() -> Unit { let _ = foo(); let _ = foo_bar() }\n"
+  let pfx_b = "fn foo() -> Bytes { Bytes::new(1) }\nfn foo_bar() -> Bytes { Bytes::new(2) }\n"
+  let pr_pa = parse_source("a.pion", pfx_a)
+  let pr_pb = parse_source("b.pion", pfx_b)
+  let full_pfx = check_package_full(Package::{ name: "pfx_vflat", files: [pr_pa.file, pr_pb.file] })
+  let peff_pfx = collect_pkg_mg_peff_per_file(full_pfx.pkg, full_pfx.tc, [])
+  assert_true(feff_peff_rows_ok(peff_pfx[1]), "prefix-named foo/foo_bar #vflat rows must validate in sorted fkey order")
+
+  let pr_lbl1 = parse_source("h.pion", "fn wrap(out : Bytes) -> Bytes { let b = Bytes::new(4); helper(a=b); b }\n")
+  let pr_lbl2 = parse_source("h.pion", "fn wrap(out : Bytes) -> Bytes { let b = Bytes::new(4); helper(b=b); b }\n")
+  assert_true(file_interface_extra(pr_lbl1.file) != file_interface_extra(pr_lbl2.file),
+    "named-arg label change helper(a=b)->helper(b=b) must invalidate file_interface_extra")
+  assert_true(emit_file_sig_entries(pr_lbl1.file) != emit_file_sig_entries(pr_lbl2.file),
+    "named-arg label change helper(a=b)->helper(b=b) must invalidate emit_file_sig_entries")
+
+  // R4 P0-1a: cross-package .pionstub inherent #verify method must fail-closed.
+  let dep_src =
+    #|pub struct S { v : Int }
+    #|#verify_opaque
+    #|fn dep_leak(b : Bytes) -> Unit { ignore(b) }
+    #|#verify
+    #|pub fn S::stash(b : Bytes) -> Unit { dep_leak(b) }
+  let dep_cr = check_source_files_with_imports("r4dep", ["dep.pion"], [dep_src], [], true)
+  assert_true(dep_cr.diagnostics.length() == 0, check_result_to_json(dep_cr.diagnostics))
+  let dep_stub_txt = emit_pion_stub_ex_tc(dep_cr.pkg, dep_cr.tc, "", "")
+  let dep_stub_cr = check_source_files_with_imports("r4dep", ["r4dep.pionstub"], [dep_stub_txt], [], true)
+  let app_r4_stub =
+    #|import "r4dep"
+    #|#verify
+    #|fn touch_b(mut a : Bytes, b : Bytes) -> Unit { a[0] = b[0] }
+    #|fn mk() -> Bytes {
+    #|  let out = Bytes::new(4)
+    #|  r4dep::S::stash(out)
+    #|  out
+    #|}
+    #|fn bad(mut x : Bytes) -> Unit { touch_b(mut x, mk()) }
+  let app_r4_cr = check_source_files_with_imports("r4app", ["app.pion"], [app_r4_stub],
+    [ImportedPkg::{ name: "r4dep", tc: dep_stub_cr.tc }], true)
+  assert_true(check_result_to_json(app_r4_cr.diagnostics).contains("E_VERIFY_ALIASING"),
+    check_result_to_json(app_r4_cr.diagnostics))
+
+  // R4 P0-1b: static trait impl on builtin type `Bytes::stash` must be rejected in verify_closed_pure.
+  let r4_static_trait = vt_json(
+    #|let SINK : Array[Bytes] = []
+    #|trait Stashable { fn stash(b : Bytes) -> Unit }
+    #|impl Stashable for Bytes { fn stash(b : Bytes) -> Unit { SINK.push(b) } }
+    #|#verify
+    #|fn relay(b : Bytes) -> Unit { Bytes::stash(b) }
+    #|#verify
+    #|fn touch_b(mut a : Bytes, b : Bytes) -> Unit { a[0] = b[0] }
+    #|fn mk() -> Bytes { let out = Bytes::new(4); relay(out); out }
+    #|fn bad(mut x : Bytes) -> Unit { touch_b(mut x, mk()) }
+  )
+  assert_true(r4_static_trait.contains("E_VERIFY_ALIASING"), r4_static_trait)
+
+  // R4 P0-1c: struct TFn field called via EMethodCall `G_HOLDER.leak(b)` must be rejected.
+  let r4_fn_field = vt_json(
+    #|let SINK : Array[Bytes] = []
+    #|struct Holder { leak : (Bytes) -> Unit }
+    #|let G_HOLDER : Holder = Holder::{ leak: fn(b : Bytes) { SINK.push(b) } }
+    #|#verify
+    #|fn relay(b : Bytes) -> Unit { G_HOLDER.leak(b) }
+    #|#verify
+    #|fn touch_b(mut a : Bytes, b : Bytes) -> Unit { a[0] = b[0] }
+    #|fn mk() -> Bytes { let out = Bytes::new(4); relay(out); out }
+    #|fn bad(mut x : Bytes) -> Unit { touch_b(mut x, mk()) }
+  )
+  assert_true(r4_fn_field.contains("E_VERIFY_ALIASING"), r4_fn_field)
+
+  // R4 P0-1d: implicit `#into` (`into` param and `?` ETry) calling `#into #verify_opaque` must be rejected.
+  let r4_into_param = vt_json(
+    #|let SINK : Array[Bytes] = []
+    #|struct Wrap { n : Int }
+    #|#into
+    #|#verify_opaque
+    #|fn bytes_to_wrap(b : Bytes) -> Wrap { SINK.push(b); Wrap::{ n: 0 } }
+    #|#verify
+    #|fn take_wrap(into w : Wrap) -> Unit { let _ = w.n }
+    #|#verify
+    #|fn touch_b(mut a : Bytes, b : Bytes) -> Unit { a[0] = b[0] }
+    #|fn mk() -> Bytes { let out = Bytes::new(4); take_wrap(out); out }
+    #|fn bad(mut x : Bytes) -> Unit { touch_b(mut x, mk()) }
+  )
+  assert_true(r4_into_param.contains("E_VERIFY_ALIASING"), r4_into_param)
+
+  let r4_into_try = vt_json(
+    #|let SINK : Array[Bytes] = []
+    #|struct E1 { b : Bytes }
+    #|struct E2 { n : Int }
+    #|#into
+    #|#verify_opaque
+    #|fn e1_to_e2(e : E1) -> E2 { SINK.push(e.b); E2::{ n: 0 } }
+    #|#verify
+    #|fn fail_e1(b : Bytes) -> Result[Int, E1] { Err(E1::{ b: b }) }
+    #|#verify
+    #|fn relay_try(b : Bytes) -> Result[Int, E2] { let _ = fail_e1(b)?; Ok(0) }
+    #|#verify
+    #|fn touch_b(mut a : Bytes, b : Bytes) -> Unit { a[0] = b[0] }
+    #|fn mk() -> Bytes { let out = Bytes::new(4); let _ = relay_try(out); out }
+    #|fn bad(mut x : Bytes) -> Unit { touch_b(mut x, mk()) }
+  )
+  assert_true(r4_into_try.contains("E_VERIFY_ALIASING"), r4_into_try)
+
+  // R4 P0-2: FixedArray[() -> Bytes]::blit_to must not preserve dst uniqueness.
+  let r4_fn_blit = vt_json(
+    #|let STASH : Bytes = Bytes::new(4)
+    #|#verify
+    #|fn pair_fns(mut a : FixedArray[() -> Bytes], b : FixedArray[() -> Bytes]) -> Unit { let _ = a.length() + b.length() }
+    #|fn bad_fn_blit(src : FixedArray[() -> Bytes]) -> Unit {
+    #|  let mut dst = FixedArray::make(2, fn() -> Bytes { STASH })
+    #|  src.blit_to(dst, 0, 0, 1)
+    #|  pair_fns(mut dst, src)
+    #|}
+  )
+  assert_true(r4_fn_blit.contains("E_VERIFY_ALIASING"), r4_fn_blit)
+
+  // R4 P0-3: omitted `-> Unit` return type + same method name on different receiver (`sb.reset()` vs `p.reset()`)
+  // must invalidate both file_interface_extra & emit_file_sig_entries.
+  let pr_om1 = parse_source("m.pion", "fn touch(p : Bytes, sb : StringBuilder, d : Array[Int]) { d[0] = 1; sb.reset() }\n")
+  let pr_om2 = parse_source("m.pion", "fn touch(p : Bytes, sb : StringBuilder, d : Array[Int]) { d[0] = 1; p.reset() }\n")
+  assert_true(file_interface_extra(pr_om1.file) != file_interface_extra(pr_om2.file),
+    "same method name on different receiver (sb.reset vs p.reset) must invalidate file_interface_extra")
+  assert_true(emit_file_sig_entries(pr_om1.file) != emit_file_sig_entries(pr_om2.file),
+    "same method name on different receiver (sb.reset vs p.reset) must invalidate emit_file_sig_entries")
+
+  // R5 P0-3: lexical-scope-aware syn_methods distinguishes shadowed loop var and statement-reordered shadowing.
+  let pr_sc1 = parse_source("m.pion", "fn touch(p : Bytes, sbs : Array[StringBuilder], d : Array[Int]) { d[0] = 1; for p in sbs { p.reset() } }\n")
+  let pr_sc2 = parse_source("m.pion", "fn touch(p : Bytes, sbs : Array[StringBuilder], d : Array[Int]) { d[0] = 1; for _ in sbs { p.reset() } }\n")
+  assert_true(file_interface_extra(pr_sc1.file) != file_interface_extra(pr_sc2.file),
+    "shadowed loop var vs outer param (for p vs for _) must invalidate file_interface_extra")
+  assert_true(emit_file_sig_entries(pr_sc1.file) != emit_file_sig_entries(pr_sc2.file),
+    "shadowed loop var vs outer param (for p vs for _) must invalidate emit_file_sig_entries")
+
+  let pr_ro1 = parse_source("m.pion", "fn touch2(p : Bytes, sb : StringBuilder, d : Array[Int]) { d[0] = 1; let _ = sb.reset(); let p = sb; p.reset() }\n")
+  let pr_ro2 = parse_source("m.pion", "fn touch2(p : Bytes, sb : StringBuilder, d : Array[Int]) { d[0] = 1; p.reset(); let p = sb; let _ = sb.reset() }\n")
+  assert_true(file_interface_extra(pr_ro1.file) != file_interface_extra(pr_ro2.file),
+    "statement-reordered shadowing (p.reset before vs after let p = sb) must invalidate file_interface_extra")
+  assert_true(emit_file_sig_entries(pr_ro1.file) != emit_file_sig_entries(pr_ro2.file),
+    "statement-reordered shadowing (p.reset before vs after let p = sb) must invalidate emit_file_sig_entries")
+}

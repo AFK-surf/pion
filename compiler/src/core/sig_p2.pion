@@ -3236,7 +3236,10 @@ pub fn collect_pkg_feff_lines(checked_pkg : Package) -> Array[String] {
           } else {
             fd.name
           }
-          out.push(format_feff_effect_line(fkey, sig_compute_fn_effect_with_acc(acc, fd, fd.receiver_type, [], fa, fe, ft, pkg_tl)))
+          let feff = sig_compute_fn_effect_with_acc(acc, fd, fd.receiver_type, [], fa, fe, ft, pkg_tl)
+          out.push(format_feff_effect_line(fkey, feff))
+          let vline = sig_format_vflat_line(fkey, fd)
+          if vline.length() > 0 { out.push(vline) }
         }
         DImpl(id) => {
           let mut mi = 0
@@ -3367,6 +3370,57 @@ pub fn parse_feff_lines(lines : Array[String]) -> Map[String, SigFnEffect] {
 }
 
 ///|
+let UNIT_STUB_MARK : String = "// @pion-unit-stub"
+
+///|
+fn unit_stub_mark_at(text : String) -> Bool {
+  if !lex_eq_at(text, 0, "// @pion-") {
+    return false
+  }
+  let n = text.length()
+  let mut pos = 0
+  while pos < n {
+    let mut eol = pos
+    while eol < n && text.code_unit_at(eol) != 10 {
+      eol = eol + 1
+    }
+    if lex_eq_at(text, pos, UNIT_STUB_MARK) {
+      return true
+    }
+    if lex_eq_at(text, pos, "// @pion-") {
+      pos = if eol < n { eol + 1 } else { n }
+      continue
+    }
+    break
+  }
+  false
+}
+
+///|
+fn parse_vflat_peff_row(line : String) -> Option[(String, Bool, Int64, Bool)] {
+  if !starts_with_str(line, "#vflat ") { return None }
+  let rest = slice_str(line, 7, line.length())
+  let p1 = sig_find_char(rest, 124, 0)
+  if p1 <= 0 { return None }
+  let p2 = sig_find_char(rest, 124, p1 + 1)
+  if p2 <= p1 + 1 { return None }
+  let p3 = sig_find_char(rest, 124, p2 + 1)
+  if p3 <= p2 + 1 || p3 + 1 >= rest.length() { return None }
+  let name = slice_str(rest, 0, p1)
+  if !feff_fn_key_ok(name) { return None }
+  let f_s = slice_str(rest, p1 + 1, p2)
+  let fresh = if f_s == "1" { true } else if f_s == "0" { false } else { return None }
+  let m_s = slice_str(rest, p2 + 1, p3)
+  let p_s = slice_str(rest, p3 + 1, rest.length())
+  let vpure = if p_s == "1" { true } else if p_s == "0" { false } else { return None }
+  match m_s.to_int64() {
+    Some(mask) if mask >= 0L && (fresh || mask != 0L || vpure) && mask.to_string() == m_s =>
+      Some((name, fresh, mask, vpure))
+    _ => None
+  }
+}
+
+///|
 fn feff_marks_at(path : String, text : String) -> Array[String] {
   if !path.ends_with(".pionstub") || !lex_eq_at(text, 0, "// @pion-") {
     return []
@@ -3477,6 +3531,8 @@ fn feff_canonical_line(line : String) -> Option[(String, SigFnEffect)] {
 /// function effects, including when a function has the same name.
 pub fn feff_peff_rows_ok(lines : Array[String]) -> Bool {
   let keys : Map[String, Bool] = Map([])
+  let mut saw_vflat = false
+  let mut last_vflat = ""
   let mut saw_mg = false
   let mut last_global = ""
   let mut i = 0
@@ -3496,7 +3552,19 @@ pub fn feff_peff_rows_ok(lines : Array[String]) -> Bool {
       i = i + 1
       continue
     }
-    if saw_mg || last_global != "" || !starts_with_str(lines[i], "#feff ") {
+    if starts_with_str(lines[i], "#vflat ") {
+      if saw_mg || last_global != "" { return false }
+      match parse_vflat_peff_row(lines[i]) {
+        Some((vname, _, _, _)) if last_vflat < vname => {
+          saw_vflat = true
+          last_vflat = vname
+          i = i + 1
+          continue
+        }
+        _ => return false
+      }
+    }
+    if saw_vflat || saw_mg || last_global != "" || !starts_with_str(lines[i], "#feff ") {
       return false
     }
     match feff_canonical_line(lines[i]) {
@@ -4241,8 +4309,11 @@ fn emit_file_sig_entries_impl(
           fd.name
         }
         sig_emit_fn_dep_line(sb, fkey, fd, resolved_methods, has_tc, fn_scratch)
-        write_feff_effect_line(sb, "#feff ", fkey, sig_compute_fn_effect_with_acc(feff_acc, fd, fd.receiver_type, [], file_aliases, file_enums, file_types, file_tl))
+        let feff = sig_compute_fn_effect_with_acc(feff_acc, fd, fd.receiver_type, [], file_aliases, file_enums, file_types, file_tl)
+        write_feff_effect_line(sb, "#feff ", fkey, feff)
         sb.write_string("\n")
+        let vline = sig_format_vflat_line(fkey, fd)
+        if vline.length() > 0 { sb.write_string(vline); sb.write_string("\n") }
       }
       DExternFn(ed) => {
         sb.write_string(format_extern_fn_sig(ed))
@@ -4353,8 +4424,11 @@ pub fn emit_file_sig_entries_lite(f : SourceFile, generic_digest~ : Option[Strin
         } else {
           fd.name
         }
-        write_feff_effect_line(sb, "#feff ", fkey, sig_compute_fn_effect_with_acc(feff_acc, fd, fd.receiver_type, [], file_aliases, file_enums, file_types, file_tl))
+        let feff = sig_compute_fn_effect_with_acc(feff_acc, fd, fd.receiver_type, [], file_aliases, file_enums, file_types, file_tl)
+        write_feff_effect_line(sb, "#feff ", fkey, feff)
         sb.write_string("\n")
+        let vline = sig_format_vflat_line(fkey, fd)
+        if vline.length() > 0 { sb.write_string(vline); sb.write_string("\n") }
       }
       DExternFn(ed) => {
         sb.write_string(format_extern_fn_sig(ed))
@@ -6536,6 +6610,7 @@ fn stub_collect_reachable_priv_deps(
 /// (structs, enums, const types, and fn signatures with `{ panic() }` bodies).
 pub fn emit_file_stub(f : SourceFile) -> String {
   handle_mark_line(f.handle_mask) +
+  UNIT_STUB_MARK + "\n" +
   emit_file_stub_with_syms(f, None, Map([]), Map([]), false, stub_loc_disabled(), StringBuilder(), None)
 }
 
@@ -9300,6 +9375,122 @@ fn iface_extra_put_params(sb : StringBuilder, params : Array[Param]) -> Unit {
 }
 
 ///|
+fn sig_ty_is_primitive_scalar(t : TypeExpr) -> Bool {
+  match t {
+    TyName(n, args, _) if args.length() == 0 =>
+      n == "Int" || n == "Int64" || n == "UInt" || n == "UInt64" || n == "Bool" ||
+        n == "Byte" || n == "Int8" || n == "Char" || n == "String" || n == "StrView" ||
+        n == "ImmBytes" || n == "ImmBytesView" || n == "Unit" || n == "Double" || n == "Float" ||
+        n == "Never"
+    _ => false
+  }
+}
+
+///|
+fn sig_ty_may_be_flat(t : TypeExpr) -> Bool {
+  match t {
+    TyName(n, args, _) =>
+      if n == "Bytes" || n == "StringBuilder" {
+        args.length() == 0
+      } else if n == "Array" || n == "FixedArray" {
+        args.length() == 1
+      } else if n == "Map" || n == "Option" || n == "Result" || n == "Channel" ||
+        n == "Mutex" || n == "Strong" || n == "Weak" || n == "World" ||
+        n == "Scope" || n == "AtomicInt" || n == "Ptr" || n == "ImmArray" ||
+        n == "BytesView" || sig_ty_is_primitive_scalar(t) {
+        false
+      } else {
+        true
+      }
+    _ => false
+  }
+}
+
+///|
+fn sig_verify_flat_hints(fd : FnDecl) -> (Bool, Int64, String) {
+  if fd.type_params.length() > 0 || fd.body.length() == 0 {
+    return (false, 0L, "")
+  }
+  let is_ver_cand = fd.is_verify && !fd.is_verify_opaque
+  let mut ret_fresh = false
+  let mut pres_mask : Int64 = 0L
+  let methods : Array[String] = []
+  if fd.receiver_type.length() == 0 {
+    let empty_tys : Map[String, Ty] = Map([])
+    if sig_ty_may_be_flat(fd.ret_ty) {
+      let cand_r : Array[String] = []
+      if flat_body_returns_fresh(None, fd, empty_tys, TError, syn_methods=Some(("r.", cand_r))) {
+        ret_fresh = true
+        for m in cand_r { if !str_arr_contains(methods, m) { methods.push(m) } }
+      }
+    }
+    let ret_may_be_copy = match fd.ret_ty {
+      TyName(_, _, _) | TyTuple(_, _) | TyMissing(_) => true
+      _ => false
+    }
+    if ret_may_be_copy {
+      let mut pi = 0
+      while pi < fd.params.length() && pi < 63 {
+        if sig_ty_may_be_flat(fd.params[pi].ty) {
+          let cand_p : Array[String] = []
+          if flat_body_preserves_param(None, fd, pi, empty_tys, syn_methods=Some((pi.to_string() + ".", cand_p))) {
+            pres_mask = pres_mask | (1L << pi.to_int64())
+            for m in cand_p { if !str_arr_contains(methods, m) { methods.push(m) } }
+          }
+        }
+        pi = pi + 1
+      }
+    }
+  }
+  if !ret_fresh && pres_mask == 0L && !is_ver_cand {
+    return (false, 0L, "")
+  }
+  let body_tag = if is_ver_cand || flat_decl_needs_body_hash(fd) {
+    let hsb = StringBuilder()
+    for p in fd.params {
+      write_param_sig_ex(hsb, p, true, true)
+      hsb.write_string(",")
+    }
+    hsb.write_string("{")
+    stub_write_stmts_loc(hsb, stub_loc_disabled(), fd.body)
+    hsb.write_string("}")
+    "vb:" + slice_str(cas_sha256_hex(hsb.to_string()), 0, 16)
+  } else if methods.length() > 0 {
+    sig_sort_strs_fast(methods)
+    let msb = StringBuilder()
+    msb.write_string("vm:")
+    let mut mi = 0
+    while mi < methods.length() {
+      if mi > 0 { msb.write_string(";") }
+      msb.write_string(methods[mi])
+      mi = mi + 1
+    }
+    msb.to_string()
+  } else {
+    ""
+  }
+  (ret_fresh, pres_mask, body_tag)
+}
+
+///|
+fn sig_format_vflat_line(fkey : String, fd : FnDecl) -> String {
+  let (ret_fresh, pres_mask, body_tag) = sig_verify_flat_hints(fd)
+  if !ret_fresh && pres_mask == 0L && body_tag.length() == 0 { return "" }
+  let sb = StringBuilder()
+  sb.write_string("#vflat ")
+  sb.write_string(fkey)
+  sb.write_string("|")
+  sb.write_string(if ret_fresh { "1" } else { "0" })
+  sb.write_string("|")
+  sb.write_string(pres_mask.to_string())
+  if body_tag.length() > 0 {
+    sb.write_string("|")
+    sb.write_string(body_tag)
+  }
+  sb.to_string()
+}
+
+///|
 fn iface_extra_put_fn(sb : StringBuilder, fd : FnDecl) -> Unit {
   sb.write_string(if fd.is_unsafe { "unsafe fn " } else { "fn " })
   sb.write_string(fd.receiver_type)
@@ -9313,6 +9504,16 @@ fn iface_extra_put_fn(sb : StringBuilder, fd : FnDecl) -> Unit {
   iface_extra_put_flag(sb, fd.is_verify_opaque)
   iface_extra_put_params(sb, fd.params)
   sb.write_string(type_expr_to_string(fd.ret_ty))
+  let (ret_fresh, pres_mask, body_tag) = sig_verify_flat_hints(fd)
+  if ret_fresh { sb.write_string(" vf") }
+  if pres_mask != 0L {
+    sb.write_string(" vp")
+    sb.write_string(pres_mask.to_string())
+  }
+  if body_tag.length() > 0 {
+    sb.write_string(" ")
+    sb.write_string(body_tag)
+  }
   sb.write_string("\n")
 }
 
