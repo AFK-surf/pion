@@ -8630,9 +8630,15 @@ static void scope_reap_box_drop(void *p) {
 #define PION_TEST_UNDER_SAN 1
 #endif
 
+
+/* A test, or a check inside one, that needs the runtime's test hooks: a build
+ * without them says that it was skipped. */
 #ifdef PION_TEST_SCOPE_REAP_HOOK
 extern pion_atomic_u32 pion_test_scope_done_total;
 extern pion_atomic_u32 pion_test_scope_reaped_total;
+#define HOOK_ONLY(what) ((void)0)
+#else
+#define HOOK_ONLY(what) printf("[SKIP] %s (needs -DPION_TEST_SCOPE_REAP_HOOK)\n", what)
 #endif
 
 static void test_mt_scope_auto_reap(void) {
@@ -8703,6 +8709,7 @@ static void test_mt_scope_auto_reap(void) {
     }
     pion_scope_end(sc);
     pion_rc_dec(ch);
+    HOOK_ONLY("mt_scope_auto_reap: threads joined before scope_end");
     printf("[PASS] mt_scope_auto_reap (160 sequential threads in one open scope)\n");
 #endif
 }
@@ -10209,6 +10216,7 @@ static void test_mt_slab_exit_handoff(void) {
     size_t pages_final = pion_test_slab_vm_page_count();
     assert(pages_final <= pages_base);
 #endif
+    HOOK_ONLY("mt_slab_exit_handoff: mapped page count");
     printf("[PASS] mt_slab_exit_handoff (remote list + partial page exit handoff + trim reclaim)\n");
 }
 
@@ -10372,6 +10380,7 @@ static void test_mt_slab_short_lived_bounded(int total_rounds) {
     pion_rc_dec(ready_ch);
     pion_rc_dec(go_ch);
     pion_rt_trim();
+    HOOK_ONLY("mt_slab_short_lived_bounded: mapped page count, before and after the anti-hoard waves");
     printf("[PASS] mt_slab_short_lived_bounded (%d rounds x 2 workers + 8->1->7 anti-hoard)\n", total_rounds);
 }
 
@@ -10511,6 +10520,7 @@ static void test_mt_slab_partial_page_trim(int expect_zero) {
         assert(pages_final <= pages_base);
     }
 #endif
+    HOOK_ONLY("mt_slab_partial_page_trim: mapped page count");
     printf("[PASS] mt_slab_partial_page_trim (partial pages released on trim + post-trim alloc OK)\n");
 }
 
@@ -11445,7 +11455,10 @@ static void test_zero_copy_fs_read_and_chan_closed(int argc, char **argv) {
         }
         assert(pion_world_fs_remove(w, gpath) == 1);
         pion_rc_dec(gpath);
+        printf("[PASS] fs_read_grown_file (offset 0 and 100, String/Bytes)\n");
     }
+#else
+    HOOK_ONLY("fs_read_grown_file");
 #endif
 
 #ifndef _WIN32
@@ -11610,20 +11623,37 @@ static void rc_owner_run_foreign(const char *mode) {
 #endif
 }
 
-#if defined(PION_TEST_SCOPE_REAP_HOOK) && !defined(_WIN32)
+#ifdef PION_TEST_SCOPE_REAP_HOOK
 void pion_test_set_next_tid(uint64_t tid);
 
+static uint64_t rt_limit_tid;
+#ifdef _WIN32
+static DWORD WINAPI rt_limit_tid_thread(LPVOID arg) {
+    (void)arg;
+    rt_limit_tid = pion_cur_tid();
+    return 0;
+}
+#else
 static void *rt_limit_tid_thread(void *arg) {
     (void)arg;
-    return (void *)(uintptr_t)pion_cur_tid();
+    rt_limit_tid = pion_cur_tid();
+    return NULL;
 }
+#endif
 
+/* The tid of a new thread, joined here. */
 static uint64_t rt_limit_thread_tid(void) {
+#ifdef _WIN32
+    HANDLE th = CreateThread(NULL, 0, rt_limit_tid_thread, NULL, 0, NULL);
+    assert(th != NULL);
+    assert(WaitForSingleObject(th, INFINITE) == WAIT_OBJECT_0);
+    CloseHandle(th);
+#else
     pthread_t th;
-    void *tid = NULL;
     assert(pthread_create(&th, NULL, rt_limit_tid_thread, NULL) == 0);
-    assert(pthread_join(th, &tid) == 0);
-    return (uint64_t)(uintptr_t)tid;
+    assert(pthread_join(th, NULL) == 0);
+#endif
+    return rt_limit_tid;
 }
 #endif
 
@@ -11683,7 +11713,7 @@ static void rt_limit_death_child(const char *mode) {
         }
         (void)pion_mutex_lock(mu);
         (void)pion_mutex_lock(mu);
-#if defined(PION_TEST_SCOPE_REAP_HOOK) && !defined(_WIN32)
+#ifdef PION_TEST_SCOPE_REAP_HOOK
     } else if (strcmp(op, "tid") == 0) {
         pion_enter_mt();
         pion_test_set_next_tid(last);
@@ -11940,8 +11970,10 @@ static void test_rc_owner_cross_thread(const char *argv0) {
     }
     rt_expect_child(argv0, "limit_relock_st", "mutex reentry");
     rt_expect_child(argv0, "limit_relock_mt", "mutex reentry");
-#if defined(PION_TEST_SCOPE_REAP_HOOK) && !defined(_WIN32)
+#ifdef PION_TEST_SCOPE_REAP_HOOK
     rt_expect_child(argv0, "limit_tid", "tid exhausted");
+#else
+    HOOK_ONLY("rc_owner_cross_thread: tid exhausted");
 #endif
     /* Verify ST sequential handoff and MT tid-1 owner reads succeed in a fresh ST child. */
 #ifdef _WIN32
@@ -12381,6 +12413,7 @@ static void test_mt_slab_thread_owned_pages(void) {
         assert(p[0] == 0x7272u + (uint64_t)c);
         pion_rc_dec(p);
     }
+    HOOK_ONLY("mt_slab_thread_owned_pages: mapped page count");
     printf("[PASS] mt_slab_thread_owned_pages (no cross-thread page reuse, exit orphaning, trim_pending_threads)\n");
 }
 
@@ -12843,6 +12876,7 @@ static void test_tp_cache_st_to_mt(void) {
 #ifdef PION_TEST_SCOPE_REAP_HOOK
     assert(pion_test_tp_cache_stale() == 0); /* an exited thread leaves no TLS pointer */
 #endif
+    HOOK_ONLY("tp_cache_st_to_mt: no stale slot after thread exit");
     printf("[PASS] tp_cache_st_to_mt (ST -> MT attach + churn + exit-alloc + foreign pthread)\n");
 }
 
@@ -13375,6 +13409,7 @@ static void test_mt_destroy_free_slow_epoch_flush(void) {
 
     pion_rc_dec(flushed_ch);
     pion_rc_dec(exit_ch);
+    HOOK_ONLY("mt_destroy_free_slow_epoch_flush: page count against allocator_stats");
     printf("[PASS] mt_destroy_free_slow_epoch_flush (vm=%d base=%" PRId64 " before=%" PRId64 " after=%" PRId64 ")\n",
            has_slab_vm, st_base[0], st_before[0], st_after[0]);
 }
@@ -13460,6 +13495,7 @@ static void test_mt_auto_trim_bounded_without_manual_trim(void) {
     pion_rt_trim();
     pion_rc_dec(done_ch);
     pion_rc_dec(exit_ch);
+    HOOK_ONLY("mt_auto_trim_bounded_without_manual_trim: page count against allocator_stats");
     printf("[PASS] mt_auto_trim_bounded_without_manual_trim (vm=%d epoch_delta=%" PRId64 " mapped=%" PRId64 ")\n",
            has_slab_vm, st_after[6] - st_base[6], st_after[0]);
 }
@@ -13502,6 +13538,7 @@ static void test_auto_trim_live_heap_geometric_backoff(void) {
     if (has_slab_vm) {
         assert(st_reclaimed[0] <= st_base[0] + 1);
     }
+    HOOK_ONLY("auto_trim_live_heap_geometric_backoff: page count against allocator_stats");
     printf("[PASS] auto_trim_live_heap_geometric_backoff (vm=%d live_mapped=%" PRId64 " trim_delta=%" PRId64 " reclaimed=%" PRId64 ")\n",
            has_slab_vm, st_live[0], trim_delta, st_reclaimed[0]);
 }
@@ -14218,7 +14255,7 @@ static void test_slab_dirty_skip_and_readvise(void) {
            gran, adv0, adv1, adv3, adv4, adv0, hits1);
     test_slab_retired_bump_shrink_dirty(gran);
 #else
-    printf("[SKIP] slab_dirty_skip_and_readvise (no reap hook)\n");
+    HOOK_ONLY("slab_dirty_skip_and_readvise");
 #endif
 }
 
@@ -14475,8 +14512,10 @@ static void test_slab_trim_thread(void) {
         test_mt_inbox_runs();
         return;
     }
+    printf("[SKIP] slab_trim_thread (no VM slab pages)\n");
+#else
+    HOOK_ONLY("slab_trim_thread");
 #endif
-    printf("[SKIP] slab_trim_thread\n");
 }
 
 typedef struct {
@@ -14652,6 +14691,7 @@ static void test_mt_slab_trim_adversarial_stress(void) {
     size_t pages_end = pion_test_slab_vm_page_count();
     assert(pages_end <= pages0 + 1u);
 #endif
+    HOOK_ONLY("mt_slab_trim_adversarial_stress: mapped page count");
     printf("[PASS] mt_slab_trim_adversarial_stress (%d trims, %d batches vs 4 prod + 2 cons + 48 short-lived)\n",
            atomic_load(&g_adv_trim.trims), atomic_load(&g_adv_trim.consumed));
 }
@@ -14702,6 +14742,7 @@ static void test_mt_trim_unlocked_syscalls_stress(void) {
     int64_t st[13] = {0};
     pion_rt_allocator_stats(st, 13);
     assert(st[12] == 0); /* the last trim drained the large-block cache */
+    HOOK_ONLY("mt_trim_unlocked_syscalls_stress: every full page is handed back");
     printf("[PASS] mt_trim_unlocked_syscalls_stress (%d trims vs %d pinners + 48 exiting threads)\n",
            atomic_load(&g_trim_ul.trims), TRIM_UL_PINNERS);
 }
@@ -14780,6 +14821,7 @@ static void test_slab_subpage_all_hidden(uint32_t gran) {
     int64_t st3[7] = {0};
     pion_rt_allocator_stats(st3, 7);
     assert(st3[0] <= st0[0]);
+    HOOK_ONLY("slab_subpage_all_hidden: advised granule count");
     printf("[PASS] slab_subpage_all_hidden (granule=%u kept=%d refilled=%d mapped %" PRId64 "->%" PRId64 "->%" PRId64 ")\n",
            gran, kept, hidden, st1[0], st2[0], st3[0]);
 }
@@ -14881,6 +14923,7 @@ static void test_slab_subpage_incremental(uint32_t gran) {
     int64_t st2[7] = {0};
     pion_rt_allocator_stats(st2, 7);
     assert(st2[0] <= st0[0]);
+    HOOK_ONLY("slab_subpage_incremental: advised granule count");
     printf("[PASS] slab_subpage_incremental (granule=%u advised %zu->%zu mapped %" PRId64 "->%" PRId64 ")\n",
            gran, adv1, adv2, st1[0], st2[0]);
 }
@@ -15286,6 +15329,7 @@ static void test_slab_live_stats(void) {
     pion_rt_trim();
     slab_live_check(st, row);
     assert(row[3] == row0[3] && row[2] == 0 && row[1] <= row0[1]);
+    HOOK_ONLY("slab_live_stats: advised bytes against the page scan");
     printf("[PASS] slab_live_stats (pre-trim=%d pins=%d mapped=%" PRId64 " B advised=%" PRId64 " B live=%" PRId64 " B)\n",
            pre, pins, mapped_bytes, advised_bytes, (int64_t)64 * pins);
 }
@@ -15440,6 +15484,7 @@ static void test_slab_subpage_reclaim(void) {
     int64_t st5[7] = {0};
     pion_rt_allocator_stats(st5, 7);
     assert(st5[0] <= st0[0]);
+    HOOK_ONLY("slab_subpage_reclaim: advised granule count");
     printf("[PASS] slab_subpage_reclaim (os_page=%u granule=%u pinned_pages=%zu advised_granules=%zu mapped=%" PRId64 "->%" PRId64
            " resident base=%" PRId64 " %" PRId64 "->%" PRId64 " B (-%.1f%%) refill_mapped=%" PRId64
            " re-advised_mapped=%" PRId64 " final_mapped=%" PRId64 ")\n",
@@ -15465,6 +15510,7 @@ static void test_slab_subpage_reclaim(void) {
 #ifdef PION_TEST_SCOPE_REAP_HOOK
     if (sub) assert(atomic_load(&g_subpage_mt_advised) > 0);
 #endif
+    HOOK_ONLY("slab_subpage_reclaim_mt: advised granule count");
     printf("[PASS] slab_subpage_reclaim_mt (%d workers x %d rounds, max advised_granules=%zu, mapped %" PRId64 "->%" PRId64 ")\n",
            SUBPAGE_MT_WORKERS, SUBPAGE_MT_ROUNDS, (size_t)atomic_load(&g_subpage_mt_advised), st6[0], st7[0]);
 }

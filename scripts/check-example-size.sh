@@ -28,6 +28,24 @@
 # it hints to lower it for a linked program but not for `libpionrt`, and the
 # over / under messages of each kind of row (Windows `hello` included) hold.
 # PION_EXAMPLE_SIZE_TSV overrides the table (used by --self-test).
+#
+# macOS `libpionrt` before CI: the runners have Apple clang 17, a Mac may have a
+# newer one, and the two can disagree on what a change saves (931 B with clang 21,
+# 619 B on the runner). LLVM 19 agrees with the runners on the difference between
+# two trees, not on the total (88 B less), so measure the base commit as well.
+# On a Mac, preprocess each tree:
+#   for k in CORE IO; do
+#     cc -E -std=c11 -Os -mmacosx-version-min=15.0 -DPION_RT_${k}_ONLY -Iruntime runtime/pion_rt.c -o $k.i
+#   done
+#   cc -E -std=c11 -Os -mmacosx-version-min=15.0 runtime/pion_math.c -o M.i
+# Then on any host with LLVM 19 (Debian / Ubuntu: clang-19 and llvm-19):
+#   for f in CORE IO M; do
+#     clang-19 -target arm64-apple-macosx15.0 -std=c11 -Os -fno-asynchronous-unwind-tables \
+#       -ffp-contract=off -fno-jump-tables -g0 -Wno-everything -c $f.i -o $f.o
+#   done
+#   llvm-size-19 -m CORE.o IO.o M.o | awk '/Section \(__TEXT/ { s += $NF } END { print s }'
+# Keep the flags in step with the Darwin ones of scripts/build-runtime.sh. The
+# figure that counts is still the runner's.
 set -eu
 
 ROOT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
