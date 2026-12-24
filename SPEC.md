@@ -3075,7 +3075,7 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
     `edits` are stripped for non-committable targets such as symlinks).
   - `--fix`: `{"ok":bool,"fixed":N,"files":[...],"diagnostics":[...]}` (on load/argument/commit failure under `--json`: `{"ok":false,"error":"...","fixed":0,"files":[],"diagnostics":[]}`).
   - Exit code is `0` iff `diagnostics` is empty, otherwise `1`.
-- **Transactional `--fix`**: collects only `L_*` edits with `applicability == "machine"` targeting non-symlink regular files physically owned by a selected package directory,
+- **Transactional `--fix`** (`--wrap-unsafe` differs as described in §5.6.1): collects only `L_*` edits with `applicability == "machine"` targeting non-symlink regular files physically owned by a selected package directory,
   accumulates non-overlapping edits in memory across up to 3 rounds with full production + test verification on every round,
   aborts with 0 disk writes (`fixed: 0, files: []`) if any round produces `E_*` or detects read-set drift across rounds,
   acquires the CAS-directory exclusive commit lock (`$PION_CACHE_DIR/lint-fix.lock`, failing closed if the lock cannot be acquired), verifies the full read set (selected files, manifests, `pion.lock`,
@@ -3172,10 +3172,25 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
 
 #### 5.6.1 Unsafe migration and audit
 
-`pionc lint --fix --wrap-unsafe` adds machine edits for unguarded operations found by the type checker.
+`pionc lint --fix --wrap-unsafe` wraps the unguarded operations found by the type checker, and does nothing else: it applies only `L_WRAP_UNSAFE` edits and neither fixes nor reports other lints (run `pionc lint --fix` for those).
+It cannot be combined with `--rule`.
 Where an operation encloses another unguarded operation, a single unsafe block wraps the enclosing call or expression.
 Unparenthesized control-flow heads receive parentheses around the new block.
-Function-value conversions and function signatures are left for manual migration.
+Function-value conversions, function signatures, `#![forbid_unsafe]` files and `#verify` bodies are left for manual migration.
+
+Unlike plain `--fix`, it goes on past errors it cannot fix.
+Every site that can be wrapped is wrapped, also in a file, package or dependency graph with other errors.
+Errors in files it may not write (external dependencies, symlinks) are only listed.
+A syntax error in a file checked for the selected target, a package graph that does not load, or a source file or manifest that cannot be read still aborts with 0 disk writes.
+A missing `include_str` file is an ordinary error: it is listed, and the rest is wrapped.
+Production files are edited from the check without test files, and test files from the check with them.
+Rounds go on while each leaves fewer operations to wrap than the one before.
+Before writing, the errors after the edits are compared with those before them, counted per file, code and message.
+If any count grew, nothing is written and `error` names the first added error.
+An older error that the checker withheld because the same call also lacked an unsafe context is not an added one: it is listed with the rest.
+The output is that of `--fix`: `fixed` is the number of blocks added and `diagnostics` holds the errors left to fix by hand, never `L_WRAP_UNSAFE`, so `ok` is true and the exit code `0` only when none remain.
+Without `--json`, a line on stderr also gives both counts.
+Running it again reports `fixed: 0` and the same errors.
 
 `pionc audit [--json] [--workspace] [--include-tests] [--include-deps] [--locked] [--offline] [--target <target>] [path]` reports unsafe operations and trust boundaries for the selected active packages.
 By default it audits production files in the selected package or workspace default members.
