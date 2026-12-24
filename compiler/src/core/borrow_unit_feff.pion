@@ -197,12 +197,14 @@ fn unit_typed_feff_wanted(
 /// syntactic `#feff` map).
 /// When `include_file` is empty, all files in `pkg` are scanned; otherwise only
 /// files with `include_file[i] == true` are scanned (unchecked files yield `[]`).
+/// `rows` are the syntactic rows of the same package (`collect_pkg_feff_lines`).
 /// Never recurses into `pir_get_lg`.
 pub fn collect_pkg_typed_feff_per_file(
   pkg : Package,
   tc : TypeChecker,
   include_file : Array[Bool],
   old_effects : Map[String, SigFnEffect],
+  rows~ : Array[Array[SigFnRow]] = [],
 ) -> Array[Array[String]] {
   let n = pkg.files.length()
   let out : Array[Array[String]] = []
@@ -231,17 +233,21 @@ pub fn collect_pkg_typed_feff_per_file(
       i = i + 1
     }
   }
-  vflat_peff_append_rows(pkg, tc, include_file, out)
+  vflat_peff_append_rows(pkg, tc, include_file, out, rows)
   mg_peff_append_rows(pkg, tc, include_file, out)
   out
 }
 
 ///|
+/// Where `rows` has the syntactic hints of a function, only what they leave
+/// open is asked of the typed walk: a hint is never `false` where the typed
+/// verdict can be true (`sig_verify_flat_hints`).
 fn vflat_peff_append_rows(
   pkg : Package,
   tc : TypeChecker,
   include_file : Array[Bool],
   out : Array[Array[String]],
+  rows : Array[Array[SigFnRow]],
 ) -> Unit {
   let n = pkg.files.length()
   let mut i = 0
@@ -249,18 +255,32 @@ fn vflat_peff_append_rows(
     if include_file.length() == 0 || (i < include_file.length() && include_file[i]) {
       let fkeys : Array[String] = []
       let row_map : Map[String, String] = Map([])
+      let file_rows = if i < rows.length() { rows[i] } else { [] }
+      let mut next = 0
       for decl in pkg.files[i].decls {
+        let ri = next
+        match decl {
+          DFn(_) => next = next + 1
+          DImpl(id) => next = next + id.methods.length()
+          _ => ()
+        }
         match decl {
           DFn(fd) if fd.type_params.length() == 0 => {
+            let (may_fresh, may_keep) = if ri < file_rows.length() {
+              (file_rows[ri].fresh, file_rows[ri].preserved)
+            } else {
+              (true, -1L)
+            }
+            if !may_fresh && may_keep == 0L && !fd.is_verify { continue }
             let fkey = stub_fn_key(fd)
             if row_map.contains(fkey) { continue }
             let is_free = fd.receiver_type.length() == 0
-            let fresh = fn_returns_verify_fresh(tc, fkey)
+            let fresh = may_fresh && fn_returns_verify_fresh(tc, fkey)
             let mut mask : Int64 = 0L
             if is_free {
               let mut pi = 0
               while pi < fd.params.length() && pi < 63 {
-                if fn_preserves_flat_arg(tc, fd.name, pi) {
+                if ((may_keep >> pi.to_int64()) & 1L) != 0L && fn_preserves_flat_arg(tc, fd.name, pi) {
                   mask = mask | (1L << pi.to_int64())
                 }
                 pi = pi + 1
@@ -364,7 +384,7 @@ pub fn collect_pkg_mg_peff_per_file(
     i = i + 1
   }
   if n >= 2 {
-    vflat_peff_append_rows(pkg, tc, include_file, out)
+    vflat_peff_append_rows(pkg, tc, include_file, out, [])
     mg_peff_append_rows(pkg, tc, include_file, out)
   }
   out
