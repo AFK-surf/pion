@@ -10,7 +10,8 @@
 #   3. Cold and warm runs, and `--jobs 1` / `--jobs 4`, print the same bytes; a
 #      clean test view is remembered (`[cas-check] tests ... HIT`).
 #   4. `--package` / `--exclude` select whose tests are checked; a package whose
-#      production files fail is reported without its tests.
+#      production files fail is reported without its tests, and `check` and
+#      `audit` say that the tests were left out.
 #   5. `--fix --include-tests` applies machine edits in test files; `--fix` alone
 #      leaves them alone.
 #   6. A manifest-less directory target checks its `*_test.pion` files too.
@@ -105,7 +106,20 @@ run 1 "$PIONC" check --include-tests
 has "$OUT" 'other.pion"'
 has "$OUT" E_UNKNOWN_PACKAGE
 hasnt "$OUT" main_test.pion
+has "$OUT" '"unchecked_test_files":1}'
+has "$ERR" "note: 1 *_test.pion file(s) not checked, since the sources"
+run 1 "$PIONC" audit --include-tests --json app
+has "$OUT" '"tests_skipped":[{"name":"app","files":["'
+has "$OUT" 'main_test.pion"]}]}'
+run 1 "$PIONC" audit --include-tests app
+has "$ERR" "note: app: 1 *_test.pion file(s) not checked"
+run 1 "$PIONC" audit --json app
+hasnt "$OUT" tests_skipped
 rm app/src/other.pion
+# With clean sources the audit reports the test's own error.
+run 1 "$PIONC" audit --include-tests --json app
+has "$OUT" main_test.pion
+hasnt "$OUT" tests_skipped
 
 # 5. --fix reaches test files only with --include-tests.
 printf 'import "fixtures"\n\ntest "run" {\n  let n : Int = run()\n  debug_assert(@fixtures.sample() == n)\n}\n' > app/src/main_test.pion
@@ -132,6 +146,13 @@ run 0 "$PIONC" check "$D"
 [ "$OUT" = '{"ok":true,"diagnostics":[],"unchecked_test_files":1}' ] || fail "bare default: $OUT"
 run 1 "$PIONC" check --include-tests "$D"
 has "$OUT" 'one_test.pion","line":2'
+printf 'pub fn two() -> Int {\n  "2"\n}\n' > "$D/two.pion"
+run 1 "$PIONC" check --include-tests "$D"
+has "$OUT" '"unchecked_test_files":1}'
+run 1 "$PIONC" audit --include-tests --json "$D"
+has "$OUT" '"tests_skipped":[{'
+has "$OUT" 'one_test.pion"]}]}'
+rm "$D/two.pion"
 
 # 7. E_DERIVE_NO_PROVIDER's import edit, through a real pion.toml.
 DV="$TMP/derived"

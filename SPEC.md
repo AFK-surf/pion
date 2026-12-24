@@ -1087,7 +1087,7 @@ bench "bench name" {
         For the other arguments, the call counts as storing one argument into another whenever their types allow it: the receiver has a mutable slot (a container element, a `mut` field, or the variable itself for a `mut` argument) of a non-`Send` type that also occurs in the stored argument's type.
         A guarded argument whose type can be kept by mutable top-level state the function uses is rejected too, also when that state is in another package, or is reached through a function value given to the call or through `==`.
         For a trait method of a type parameter this is checked where the generic function is used with a concrete type.
-        A non-`Send` result counts as holding every argument it shares a non-`Send` type with.
+        A non-`Send` result counts as holding every argument it shares a non-`Send` type with, unless the call is proved to return a fresh value (the `E_VERIFY_ALIASING` rules, §3.4): then it holds none of them, so a copy made from fresh parts can be stored outside.
         A function value of unknown origin and a `dyn Trait` method cannot receive guarded values, because they could keep them; a closure written inside the callback can.
       - *Closures*: a closure that captures a guarded value may be called or passed to a named function, but not stored outside, returned or spawned.
       A callback of these methods must be a closure literal when the payload is non-`Send` (a type parameter counts as such), since a function value was checked where it was written, without a lock (`E_NOT_SEND`).
@@ -1393,6 +1393,16 @@ bench "bench name" {
   A borrow through a value wrapper, branch result, or inline aggregate participates in the same check.
   When ordinary code passes multiple non-Copy arguments, each pair involving a non-Copy mutable argument must have evidence of disjoint storage.
   A fresh value or a unique local root can establish disjointness, including distinct projections of one unique root.
+  A struct literal (its `..base` included), a tuple, an array literal and an enum constructor, whether written `.V(..)`, `E::V(..)` or `pkg::E::V(..)`, are fresh when every part of them is.
+  A call to a non-generic function or static method is fresh when every value it returns is built from fresh parts: constructors, new storage, other such calls, and locals that it moves into the result without keeping, passing on or reusing them.
+  A parameter, a global, a captured variable, a pattern binding and a part that occurs twice are not fresh parts, and nothing is proved for a function that calls a closure or parameter named like a package function.
+  Only a call where that binding is in scope counts: in `let size = size(q)` the call is the package function's.
+  `T::make()` of a type parameter `T` is the trait method of the type it stands for, also when a type of the package is named `T`, and is not fresh.
+  A generic function whose body only returns the payload of its first argument (`fn[T] ok(r : Result[T, E]) -> T { match r { Ok(v) => v; Err(_) => panic("..") } }`) returns a value as fresh as that argument.
+  A built-in method that copies its receiver (such as `Bytes::slice` or `Array::copy`) returns new storage; a trait method of the same name on a type without that built-in does not count as one.
+  A top-level `let` comes before an enum variant of the same name, so calling it does not count as a constructor.
+  What cannot be proved this way, the result of a closure or of a method with `self` included, is reported.
+  For the `pub` functions of a dependency the answer comes from the `// @pion-fresh` lines of its interface files (§6).
   Evaluate all arguments before relying on a borrowed root's uniqueness.
   Ordinary calls through a type parameter's trait bound require the same evidence for pairs that may share mutable storage.
 - A function with `mut` parameters cannot be used as a first-class value (`E_TYPE_MISMATCH`);
@@ -2553,7 +2563,7 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
   Option values, search terms after `search --` and program arguments after a `run` input, evaluation or `--` retain their meaning.
 - **Coded driver errors**: a driver error whose message starts with a stable code (`E_XXX: ...`, e.g. `E_STD_NOT_FOUND`, `E_PROFILE_STRIPPED`) is printed as `{"ok":false,"code":"E_XXX","error":"..."}` (the message without the prefix) under `--json` and as `error[E_XXX]: ...` on stderr otherwise, by every command that reports it (`check`, `lint`, `test`, `doc`, `bench`, `add`, `build`, `run`, `fetch`, ...).
 - **Source path inputs**: `.pionstub` and `.pionsig` are compiler-internal CAS artefacts (§6);
-  their file suffix unlocks stub-only behaviour (`from_stub`, the `// @pion-feff` / `// @pion-mut-global` / `// @pion-pure` / `// @pion-no-runtime-init` header lines), so they are never accepted as user source.
+  their file suffix unlocks stub-only behaviour (`from_stub`, the `// @pion-feff` / `// @pion-mut-global` / `// @pion-pure` / `// @pion-fresh` / `// @pion-no-runtime-init` header lines), so they are never accepted as user source.
   Every path argument of `check`, `lint`, `query`, `emit-sig`, `build`, `run`, `fmt`, `test`, `doc`, `bench` and `extract-lean` ending in `.pionstub` or `.pionsig` (ASCII case-insensitively, ignoring trailing `/`, `\`, `.` and spaces) fails with `E_INTERNAL_ARTIFACT_INPUT` (exit `1`;
   `{"ok":false,"code":"E_INTERNAL_ARTIFACT_INPUT","error":"..."}` under `--json`, `error[E_INTERNAL_ARTIFACT_INPUT]: ...` otherwise) before anything is read, parsed or type-checked;
   program arguments after the `run` target are not paths and are not checked.
@@ -2588,7 +2598,7 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
   A package's test files are checked after its production files and its test closure (`[dev-dependencies]` and their production closures) check clean, so a production error is reported once, without the tests behind it.
   The production diagnostics, keys and order are those of a plain `check`; the test files' diagnostics follow their package's.
   `--fix` takes it too and then applies edits in test files.
-- `unchecked_test_files` (optional, present only when non-zero, never affecting `ok` or the exit code): without `--include-tests`, how many `*_test.pion` files those packages and directories have that this run did not check;
+- `unchecked_test_files` (optional, present only when non-zero, never affecting `ok` or the exit code): how many `*_test.pion` files those packages and directories have that this run did not check (without `--include-tests` all of them, with it those left out because the sources of their package or test closure have errors);
   without `--json` a `note:` line on stderr says the same.
 - `E_PARSE` noise control: parser `E_PARSE` diagnostics at a `(line, col)` already reported by the lexer (or exact duplicate `(line, col, message)` parser diagnostics) are deduplicated;
   a reserved keyword used as the name of a parameter, `let` or tuple binding, loop variable or closure parameter is reported at that declaration, and its uses within the scope of the binding are read as an identifier instead of being reported again, except where the spelling could be the keyword's own syntax (`scope(`, `guard (`, `match -x`), which keeps that meaning;
@@ -3218,6 +3228,9 @@ Foreign declarations appear in file declaration order with `kind`, `symbol`, `ab
 `extern_decls` counts `c_import`, `wasm_import`, `c_export`, and `c_export_any_thread` separately.
 Status is `NEEDS_MIGRATION(n)` when there are unguarded operations, `GUARDED` when the report contains unsafe constructs or trusted declarations, and otherwise `FORBID_CLEAN` or `ZERO_UNSAFE` according to `forbid_unsafe`.
 An audit with a migration count succeeds; package loading and type-check errors fail the command.
+A package's test files are checked together with its sources, so while the sources have errors `--include-tests` leaves them unchecked instead of repeating those errors.
+The failure output then names every such package: JSON adds `"tests_skipped":[{"name","files"}]` (present only when non-empty) to `{"ok":false,"diagnostics":[...]}`, and text output prints one `note:` line per package on stderr.
+Its diagnostics are therefore not all the work there is: fix the sources and audit again.
 
 ### 5.7 `pionc check --server [--target <t>] [--locked] [--offline] [--include-tests] [--package <name>] <target>`
 - It refuses `--fix`, `--jobs` and `--json` (its replies are always JSON, it checks one request at a time and never edits files) instead of ignoring them (exit `1`, `error: ...` on stderr).
@@ -3958,6 +3971,8 @@ A self-contained, offline quick reference for agents writing Pion, compiled into
   Private layout marks are omitted from `.pionsig` and from stubs that drop the binding.
   After the `// @pion-mut-global` lines, sorted `// @pion-pure <fkey>|P[R]` lines record the `L_UNUSED_RESULT` purity summaries (§5.6) of the stub's pure `pub` and kept private non-generic functions and methods (`P` pure, `R` every return value fresh), computed from source when the stub is emitted;
   they follow the same `.pionstub`-only parsing and round-trip rules, absent entries are impure, and they are lint-only: `drv_stub_hash` hashes the stub without them.
+  Then sorted `// @pion-fresh <fkey>` lines name the `pub` non-generic functions and static methods whose result is fresh for the aliasing check (§3.4), computed from source when the stub is emitted and kept on round-trip;
+  `drv_stub_hash` leaves them out too, while the `.pionsig` ends with the same lines, so a change of the answer checks the dependents again, and a reader of the `.pionsig` interface skips them.
   Then a `// @pion-no-runtime-init` line, when the package initializes no constant of its own at run time (§1, top-level `let`; computed from source when the stub is emitted, kept on round-trip):
   importers leave its `init_consts` out of theirs and out of `main`.
   It follows the same `.pionstub`-only parsing rule, its absence fails closed (the call stays), and since it changes importers' code `drv_stub_hash` hashes it.
@@ -3984,7 +3999,10 @@ A self-contained, offline quick reference for agents writing Pion, compiled into
   So an edit that moves no marked node of a carried body (a comment or a line above a generic function that reports no position, below every reported position, or in a non-generic body) keeps the stub, and with it every importer's key.
   Conservative boundaries: the stub does not depend on the build mode or target types, so moving a `debug_assert` that `--release` erases, or a `#verify` `/ % << >>` with a non-literal constant, a wider-type-only safe constant (`>= 128` for `/ %`, `>= 8` for `<< >>`, or negative), or a floating-point operand, still changes importers' keys.
   A `--profile` build's importers always read their upstreams' sources (`.syms` and sample sites need every function's and statement's position), and their keys hash those sources (`drv_stub_hash`).
-- **Cross-Package Incremental Isolation**: `pionc check` CAS keys depend on upstream packages' `.pionsig` SHA-256 hashes including lookup shadow names (never upstream function bodies or `.pionstub` `// @pion-feff` lines), while downstream codegen CAS keys (Native `.o` and multi-package `--target wasm32` `.ssa`/`.wasm`) also incorporate upstream `.pionstub` content hashes (`drv_stub_hash`, which leaves out the lint-only `// @pion-pure` lines and validated diagnostic suffixes) so body edits that leave `pub` signatures, inlined bodies, and resolved `// @pion-feff` summaries unchanged still yield 100% CAS hit, whereas edits that flip an exported function's resolved `#feff` summary automatically invalidate downstream codegen without spurious `pionc check` misses.
+- **Cross-Package Incremental Isolation**: `pionc check` CAS keys depend on upstream packages' `.pionsig` SHA-256 hashes including lookup shadow names (never upstream function bodies or `.pionstub` `// @pion-feff` lines),
+  while downstream codegen CAS keys (Native `.o` and multi-package `--target wasm32` `.ssa`/`.wasm`) also incorporate upstream `.pionstub` content hashes (`drv_stub_hash`,
+  which leaves out the lint-only `// @pion-pure` lines, the check-only `// @pion-fresh` lines and validated diagnostic suffixes) so body edits that leave `pub` signatures, inlined bodies,
+  and resolved `// @pion-feff` summaries unchanged still yield 100% CAS hit, whereas edits that flip an exported function's resolved `#feff` summary automatically invalidate downstream codegen without spurious `pionc check` misses.
 - **Incremental `pionc check` & Multi-Package `wasm32` CAS**:
   - `pionc check [--jobs <n>] [--package <name>|-p <name>]... [--exclude <name>]... [path...]` and `pionc check --fix` cache clean packages' `.pionsig` and `.pionstub` in `$PION_CACHE_DIR/sig/` keyed by `(pkg_sources, upstream_.pionsig_hashes, "check", self_fp)` (using only the running `pionc` binary fingerprint without probing `qbe`/`libpionrt.a`). Packages that emit diagnostics or depend on an errored upstream are never cached.
     With `--include-tests` a clean test view (production plus `*_test.pion` files) is remembered under its own key `(pkg_sources + test sources, test closure .pionsig hashes and aliases, "check-tests", self_fp)`, except when its files make compile-time builtin requests;

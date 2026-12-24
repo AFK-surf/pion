@@ -289,13 +289,13 @@ Invalid ranges panic before reading. Linear worst case (Two-Way). Bytes variants
 ## cli — `pionc` commands
 
 ### check | - | §5.1 | pionc check
-`--json`: `code`, `fixit`, `edits`. `--fix` applies `"machine"`, leaves `"maybe"` in output. `--include-tests` checks `*_test.pion` as `pionc test` does (with `[dev-dependencies]`), else `unchecked_test_files` counts them. `--server` rejects `--fix`, `--jobs` and `--json`.
+`--json`: `code`, `fixit`, `edits`. `--fix` applies `"machine"`, leaves `"maybe"` in output. `--include-tests` checks `*_test.pion` as `pionc test` does (with `[dev-dependencies]`), else `unchecked_test_files` counts them (with it: those left out behind source errors). `--server` rejects `--fix`, `--jobs` and `--json`.
 
 ### lint | - | §5.6 | pionc lint
 20 mandatory `L_*` rules plus diagnostic-only opt-in `--rule L_DEBUG_ASSERT_IN_TEST` (no `"machine"` edit). `--fix` applies `"machine"` edits from mandatory rules (e.g. `L_MAP_KEYS_LENGTH`). `--fix --wrap-unsafe` applies no other edit: it wraps unguarded operations in lexical unsafe blocks and lists the errors left to fix by hand. See `docs/diagnostics.md`.
 
 ### audit | unsafe,trust | §5.6.1 | pionc audit
-Reports unsafe operations and trust boundaries per package and file. `--json` emits structured counts and locations. `--workspace`, `--include-tests` and `--include-deps` expand the report.
+Reports unsafe operations and trust boundaries per package and file. `--json` emits structured counts and locations. `--workspace`, `--include-tests` and `--include-deps` expand the report. `tests_skipped` names packages whose tests were not checked because their sources have errors: fix those and audit again.
 
 ### query | - | §5.2 | pionc query
 `--package` is `query types` only; `--include-tests` is `query types`/`analyze` only.

@@ -3207,6 +3207,13 @@ fn drv_imm_to_local_str_array(xs : ImmArray[String]) -> Array[String] {
 }
 
 ///|
+fn drv_add_unchecked_tests(out : Array[Int], n : Int) -> Unit {
+  if n == 0 { return }
+  if out.length() == 0 { out.push(0) }
+  out[0] = out[0] + n
+}
+
+///|
 fn drv_ws_diagnostics_cached_ex(
   world : World,
   nodes : Array[PkgNodeInput],
@@ -3216,6 +3223,7 @@ fn drv_ws_diagnostics_cached_ex(
   out_pkg_diags : Option[Array[Array[Diagnostic]]],
   test_sel : Array[Bool],
   test_target : String,
+  unchecked_tests_out : Array[Int],
 ) -> Array[Diagnostic] {
   let names : Array[String] = []
   let dep_lists : Array[Array[String]] = []
@@ -4516,7 +4524,12 @@ fn drv_ws_diagnostics_cached_ex(
     k = 0
     while k < n {
       let ni_k = topo.order[k]
-      if ni_k < test_sel.length() && test_sel[ni_k] && is_needed(k) && !pkg_has_err[k] {
+      if ni_k < test_sel.length() && test_sel[ni_k] && is_needed(k) && pkg_has_err[k] {
+        let node = nodes[ni_k]
+        drv_add_unchecked_tests(
+          unchecked_tests_out, drv_count_test_sources_for(world, node.dir, node.target_rules, test_target),
+        )
+      } else if ni_k < test_sel.length() && test_sel[ni_k] && is_needed(k) {
         let node = nodes[ni_k]
         let t_paths : Array[String] = []
         let t_sources : Array[String] = []
@@ -4536,6 +4549,7 @@ fn drv_ws_diagnostics_cached_ex(
           }
           ci = ci + 1
         }
+        if closure_err && !pkg_has_err[k] { drv_add_unchecked_tests(unchecked_tests_out, t_paths.length()) }
         if t_paths.length() > 0 && !pkg_has_err[k] && !closure_err {
           let tview = drv_node_test_view(node)
           let all_paths : Array[String] = []
@@ -4716,7 +4730,7 @@ fn drv_ws_diagnostics_cached(
   world : World,
   nodes : Array[PkgNodeInput],
 ) -> Array[Diagnostic] {
-  drv_ws_diagnostics_cached_ex(world, nodes, 0, None, None, None, [], "")
+  drv_ws_diagnostics_cached_ex(world, nodes, 0, None, None, None, [], "", [])
 }
 
 ///|
@@ -5830,12 +5844,7 @@ fn drv_collect_check_diags(
             }
             tni = tni + 1
           }
-          if unchecked > 0 {
-            if unchecked_tests_out.length() == 0 {
-              unchecked_tests_out.push(0)
-            }
-            unchecked_tests_out[0] = unchecked_tests_out[0] + unchecked
-          }
+          drv_add_unchecked_tests(unchecked_tests_out, unchecked)
           let g_topo : Array[Int] = []
           let g_pdiags : Array[Array[Diagnostic]] = []
           let g_flat = drv_ws_diagnostics_cached_ex(
@@ -5847,6 +5856,7 @@ fn drv_collect_check_diags(
             Some(g_pdiags),
             if include_tests { test_sel } else { [] },
             active_target,
+            unchecked_tests_out,
           )
           let em : Array[Bool] = []
           let mut ek = 0
@@ -6154,9 +6164,8 @@ fn drv_collect_check_diags(
         }
         ti = ti + 1
       }
-      if unchecked > 0 {
-        unchecked_tests_out.push(unchecked)
-      }
+      if include_tests && cr.diagnostics.length() > 0 { unchecked = t_paths.length() - loaded.paths.length() }
+      drv_add_unchecked_tests(unchecked_tests_out, unchecked)
       if !include_tests || cr.diagnostics.length() > 0 || t_paths.length() == loaded.paths.length() {
         let _ = drv_append_unsafe_warnings(cr.diagnostics, cr.tc)
         return Ok(cr.diagnostics)
@@ -7448,6 +7457,23 @@ fn drv_lint_eval(
               if wrap_unsafe && drv_lint_has_syntax_error(prod_diags, all_prod_paths, prod_check_sources) {
                 has_syntax_err = true
               }
+              // The tests are checked together with the sources, so errors of
+              // the sources would come back once more: say they were left out.
+              if audit is Some(opts) && opts.include_tests && is_root {
+                let skipped : Array[String] = []
+                match drv_append_test_sources_for_snap(
+                  world, node.dir, node.target_rules, active_target, skipped, [], scanned_dirs, dir_snapshots,
+                ) {
+                  Err(msg) => {
+                    drv_cas_pin_close(world, lint_pin)
+                    return Err(msg)
+                  }
+                  Ok(_) => ()
+                }
+                if skipped.length() > 0 {
+                  opts.tests_skipped.push(DrvAuditSkipped::{ name: node.declared_name, files: skipped })
+                }
+              }
             }
             if prod_diags.length() == 0 || wrap_unsafe {
               if prod_diags.length() == 0 {
@@ -7926,6 +7952,11 @@ fn drv_lint_eval(
     })
     if cr.diagnostics.length() > 0 &&
       (!wrap_unsafe || drv_lint_has_syntax_error(cr.diagnostics, loaded.paths, mem_sources)) {
+      if audit is Some(opts) && has_extra_tests {
+        let skipped : Array[String] = []
+        for fp in extra_test_paths { if !loaded.paths.contains(fp) { skipped.push(fp) } }
+        opts.tests_skipped.push(DrvAuditSkipped::{ name: loaded.pkg_name, files: skipped })
+      }
       return Ok(DrvLintEval::{
         warnings: lint_warnings,
         wrap_sites: wrap_sites,
