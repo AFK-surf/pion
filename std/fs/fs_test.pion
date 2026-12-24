@@ -4192,61 +4192,60 @@ test "threads never reach another file through a handle that is being closed" (w
   must(write_file(w, other, bytes_of(size, b'B')), "other")
   let before = next_handles(w, mine, 32)
   let rw = OpenOptions::{ ..open_options(), write: true }
-  let done = AtomicInt::new(0)
-  scope(w, fn(s : Scope) -> Unit {
-    // Take every freed number at once.
-    let mut k = 0
-    while k < 2 {
-      spawn(s, fn() -> Unit {
-        let buf = Bytes::new(size)
-        while done.load() == 0 {
-          let o = must(open(w, other, rw), "open other")
-          check(must(read_at(w, o, 0L, buf), "read other") == size && all_bytes(buf, size, b'B'), "other is intact")
-          must(close(w, o), "close other")
-        }
-      })
-      k = k + 1
-    }
-    let mut round = 0
-    while round < 300 {
-      let f = must(open(w, mine, rw), "open mine")
-      let running = AtomicInt::new(0)
-      scope(w, fn(t : Scope) -> Unit {
-        let mut j = 0
-        while j < 3 {
-          let writes = j == 0
-          spawn(t, fn() -> Unit {
-            let buf = bytes_of(size, b'A')
-            let mut calls = 0
-            while true {
-              match if writes { write_at(w, f, 0L, buf) } else { read_at(w, f, 0L, buf) } {
-                Ok(n) => check(n == size && all_bytes(buf, size, b'A'), "only this file's bytes")
-                Err(e) => {
-                  check(ioerr::is_kind(e, ioerr::ErrorKind::InvalidInput), "closed: " + e.message)
-                  break
-                }
-              }
-              calls = calls + 1
-              if calls == 2 {
-                running.fetch_add(1)
+  let mut round = 0
+  while round < 300 {
+    let f = must(open(w, mine, rw), "open mine")
+    // Each worker in full swing tells both closers, which sleep until then.
+    let started : Channel[Int] = Channel::new(3)
+    let started_too : Channel[Int] = Channel::new(3)
+    let held : Channel[File] = Channel::new(2)
+    scope(w, fn(t : Scope) -> Unit {
+      let mut j = 0
+      while j < 3 {
+        let writes = j == 0
+        spawn(t, fn() -> Unit {
+          let buf = bytes_of(size, b'A')
+          let mut calls = 0
+          while true {
+            match if writes { write_at(w, f, 0L, buf) } else { read_at(w, f, 0L, buf) } {
+              Ok(n) => check(n == size && all_bytes(buf, size, b'A'), "only this file's bytes")
+              Err(e) => {
+                check(ioerr::is_kind(e, ioerr::ErrorKind::InvalidInput), "closed: " + e.message)
+                break
               }
             }
-          })
-          j = j + 1
-        }
-        j = 0
-        while j < 2 {
-          spawn(t, fn() -> Unit {
-            await_users(running, 3)
-            must(close(w, f), "close")
-          })
-          j = j + 1
-        }
-      })
-      round = round + 1
+            calls = calls + 1
+            if calls == 2 {
+              let _ = started.send(1)
+              let _ = started_too.send(1)
+            }
+          }
+        })
+        j = j + 1
+      }
+      j = 0
+      while j < 2 {
+        let go = if j == 0 { started } else { started_too }
+        spawn(t, fn() -> Unit {
+          let mut n = 0
+          while n < 3 {
+            check(go.recv() is Some(_), "a worker started")
+            n = n + 1
+          }
+          must(close(w, f), "close")
+          // Takes the number the close freed, and keeps it until all are done.
+          let _ = held.send(must(open(w, other, rw), "open other"))
+        })
+        j = j + 1
+      }
+    })
+    while held.try_recv() is Ok(Some(o)) {
+      let buf = Bytes::new(size)
+      check(must(read_at(w, o, 0L, buf), "read other") == size && all_bytes(buf, size, b'B'), "other is intact")
+      must(close(w, o), "close other")
     }
-    done.store(1)
-  })
+    round = round + 1
+  }
   if !is_windows() {
     check(next_handles(w, mine, 32) == before, "no handle leaked")
   }
