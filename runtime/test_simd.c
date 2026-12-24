@@ -309,6 +309,14 @@ static void run_oob_case(int id) {
         case 65: g_exp_idx = 65; g_exp_len = 64; (void)pion_simd_crc32c_bytes(0, &bd, 65, 65); break;
         case 66: g_exp_idx = 3; g_exp_len = 64; (void)pion_simd_crc32c_bytes(0, &bd, 4, 3); break;
         case 67: g_exp_idx = 65; g_exp_len = 64; (void)pion_simd_crc32c_bytes(0, &bd, 0, 65); break;
+        case 68: g_exp_idx = 3; g_exp_len = 0; (void)pion_simd_mismatch_bytes(NULL, 3, 4, &bd, 0, 1); break;
+        case 69: g_exp_idx = 65; g_exp_len = 64; (void)pion_simd_mismatch_bytes(&bd, 0, 65, &bd, -1, 1); break;
+        case 70: g_exp_idx = -1; g_exp_len = 64; (void)pion_simd_mismatch_bytes(&bd, 0, 0, &bd, -1, 1); break;
+        case 71: g_exp_idx = 2; g_exp_len = 0; (void)pion_simd_cmp_bytes(&bd, 0, 1, NULL, 2, 4); break;
+        case 72: g_exp_idx = 65; g_exp_len = 64; (void)pion_simd_cmp_bytes(&bd, 65, 65, &bd, 0, 1); break;
+        case 73: g_exp_idx = 3; g_exp_len = 64; (void)pion_simd_cmp_bytes(&bd, 4, 3, &bd, 0, 1); break;
+        case 74: g_exp_idx = -3; g_exp_len = 64; (void)pion_simd_cmp_bytes(&bd, -3, -2, &bd, 0, 1); break;
+        case 75: g_exp_idx = 65; g_exp_len = 64; (void)pion_simd_cmp_bytes(&bd, 0, 64, &bd, 64, 65); break;
         default: fprintf(stderr, "FAIL: unknown oob case %d\n", id); _Exit(96);
     }
     fprintf(stderr, "FAIL: expected OOB panic for case %d\n", id);
@@ -1113,7 +1121,8 @@ static void test_simd_bytes_parity(void) {
     pion_simd_bytes_level = -1;
     PionBytes probe_b = { 1, 1, (uint8_t *)"x" };
     (void)pion_simd_find_byte_bytes(&probe_b, 0, 1, 'x');
-    int32_t top = pion_simd_bytes_level < 0 ? 0 : pion_simd_bytes_level;
+    /* Without a runtime probe (NEON) the level stays -1 and 1 is the vector path. */
+    int32_t top = pion_simd_bytes_level < 0 ? 1 : pion_simd_bytes_level;
     enum { CAP = 4096 + 64 };
     static uint8_t hay[CAP];
     static int64_t hstore[CAP / 8 + 4];
@@ -1313,6 +1322,96 @@ static void test_simd_bytes_parity(void) {
     printf("simd_bytes parity: levels 0..%d, %ld checks\n", (int)top, checks);
 }
 
+static void cmp_check(int level, const uint8_t *p, int32_t as, int32_t an, const uint8_t *q, int32_t bs, int32_t bn) {
+    PionBytes a = { as + an, as + an, (uint8_t *)(uintptr_t)p }, b = { bs + bn, bs + bn, (uint8_t *)(uintptr_t)q };
+    int32_t n = an < bn ? an : bn, i = 0;
+    while (i < n && p[as + i] == q[bs + i]) i++;
+    int32_t want = i < n ? (p[as + i] < q[bs + i] ? -1 : 1) : (an > bn) - (an < bn);
+    int32_t mm = pion_simd_mismatch_bytes(&a, as, as + an, &b, bs, bs + bn);
+    if (mm != i) sb_fail("mismatch_bytes", level, mm, i, an, bn);
+    int32_t c = pion_simd_cmp_bytes(&a, as, as + an, &b, bs, bs + bn);
+    if (c != want) sb_fail("cmp_bytes", level, c, want, an, bn);
+    c = pion_simd_cmp_bytes(&b, bs, bs + bn, &a, as, as + an);
+    if (c != -want) sb_fail("cmp_bytes swapped", level, c, -want, an, bn);
+}
+
+static void test_simd_cmp_parity(void) {
+    static const uint8_t vals[] = { 0x00, 0x01, 0x7F, 0x80, 0xFE, 0xFF };
+    enum { NV = 6, MAXN = 100 };
+    _Alignas(64) uint8_t a[MAXN + 32], b[MAXN + 32];
+    pion_simd_bytes_level = -1;
+    static const uint8_t zeros[32];
+    PionBytes z = { 32, 32, (uint8_t *)(uintptr_t)zeros };
+    (void)pion_simd_mismatch_bytes(&z, 0, 32, &z, 0, 32);
+    int32_t top = pion_simd_bytes_level < 0 ? 1 : pion_simd_bytes_level;
+    uint32_t seed = 0xC2B2AE35u;
+    long checks = 0;
+    for (int32_t level = 0; level <= top; level++) {
+        pion_simd_bytes_level = level;
+        uint32_t turn = 0;
+        /* Every pair of alignments mod 32, every length; one differing position each. */
+        for (int32_t oa = 0; oa < 32; oa++) {
+            for (int32_t ob = 0; ob < 32; ob++) {
+                for (int32_t n = 0; n <= MAXN; n++) {
+                    if (n) a[oa + n - 1] = b[ob + n - 1] = (uint8_t)rng_next(&seed);
+                    cmp_check(level, a, oa, n, b, ob, n);
+                    if (n) {
+                        int32_t at = (int32_t)(turn++ % (uint32_t)n);
+                        uint8_t keep = b[ob + at];
+                        b[ob + at] = (uint8_t)(keep ^ 0x80u);
+                        cmp_check(level, a, oa, n, b, ob, n);
+                        b[ob + at] = keep;
+                    }
+                    checks += 2;
+                }
+            }
+        }
+        /*
+         * Every length and differing position with every pair of edge values,
+         * a decoy of the opposite sign after it, and both ranges ending
+         * exactly at the end of their heap block (ASan sees any overread).
+         */
+        for (int32_t n = 0; n <= MAXN; n++) {
+            int32_t oa = n % 9, ob = (n * 5 + 3) % 11;
+            uint8_t *p = (uint8_t *)malloc((size_t)(oa + n) + (oa + n == 0));
+            uint8_t *q = (uint8_t *)malloc((size_t)(ob + n) + (ob + n == 0));
+            assert(p && q);
+            for (int32_t i = 0; i < oa; i++) p[i] = 0xAA;
+            for (int32_t i = 0; i < ob; i++) q[i] = 0x55;
+            for (int32_t i = 0; i < n; i++) p[oa + i] = q[ob + i] = (uint8_t)rng_next(&seed);
+            cmp_check(level, p, oa, n, q, ob, n);
+            for (int32_t at = 0; at < n; at++) {
+                uint8_t keep = p[oa + at], keep_l = p[oa + n - 1];
+                for (int x = 0; x < NV; x++) {
+                    for (int y = 0; y < NV; y++) {
+                        p[oa + n - 1] = (uint8_t)(x < y ? 0xFF : 0x00);
+                        q[ob + n - 1] = (uint8_t)(x < y ? 0x00 : 0xFF);
+                        p[oa + at] = vals[x];
+                        q[ob + at] = vals[y];
+                        cmp_check(level, p, oa, n, q, ob, n);
+                        checks++;
+                    }
+                }
+                p[oa + at] = q[ob + at] = keep;
+                p[oa + n - 1] = q[ob + n - 1] = keep_l;
+            }
+            /* Different lengths: a proper prefix is smaller; each block ends at its own range. */
+            for (int32_t m = 0; m < n; m++) {
+                uint8_t *r = (uint8_t *)malloc((size_t)(ob + m) + (ob + m == 0));
+                assert(r);
+                memcpy(r, q, (size_t)(ob + m));
+                cmp_check(level, p, oa, n, r, ob, m);
+                free(r);
+                checks++;
+            }
+            free(p);
+            free(q);
+        }
+    }
+    pion_simd_bytes_level = -1;
+    printf("simd_{mismatch,cmp}_bytes parity: levels 0..%d, %ld checks\n", (int)top, checks);
+}
+
 extern int32_t pion_simd_crc32_level;
 extern int32_t pion_simd_crc32c_level;
 
@@ -1505,7 +1604,7 @@ int main(int argc, char **argv) {
     pion_simd_fill_rgba8(&empty, 0, 0, 0x11223344u);
     pion_simd_fill_rgba8_bytes(&empty_b, 0, 0, 0x11223344u);
 
-    for (int id = 1; id <= 67; id++) {
+    for (int id = 1; id <= 75; id++) {
         check_oob_case(argv[0], id);
     }
 
@@ -1514,6 +1613,7 @@ int main(int argc, char **argv) {
     test_simd_f32v_parity();
     test_simd_bytes_parity();
     test_crc32();
+    test_simd_cmp_parity();
     test_crc32c();
     printf("PASS test_simd (all 5 RGBA8 + P75-B i8/f32 + strip4 + f32v no-FMA kernels + byte/substring search + OOB/overlap parity)\n");
     return 0;

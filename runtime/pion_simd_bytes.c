@@ -4,8 +4,9 @@
  *
  * Compiled as a separate archive member so programs that do not call
  * `simd_find_byte_{bytes,str}` / `simd_find_any{2,3,4}_{bytes,str}` /
- * `simd_find_ascii_special2_{bytes,str}` / `simd_find_{bytes,str}` (including
- * every other SIMD caller) link +0 B of this code.
+ * `simd_find_ascii_special2_{bytes,str}` / `simd_find_{bytes,str}` /
+ * `simd_{mismatch,cmp}_bytes` (including every other SIMD caller) link +0 B of
+ * this code.
  *
  * Contract (SPEC.md §4.2), identical on every backend (this file, the Native
  * QBE scalar fallback and the Wasm32 `+simd128` kernels in
@@ -24,7 +25,11 @@
  *     first/last-byte SIMD prefilter with an exact check of each candidate,
  *     and once the candidate checks cost more than `4 * scanned + 256` bytes
  *     it finishes the rest with the linear Two-Way algorithm (Crochemore and
- *     Perrin), so the worst case stays O(n + m) with O(1) extra memory.
+ *     Perrin), so the worst case stays O(n + m) with O(1) extra memory;
+ *   - `mismatch` / `cmp` compare `a[a_start .. a_end)` with
+ *     `b[b_start .. b_end)`, checking the range of `a` first and then that of
+ *     `b`: the length of the common prefix, and -1 / 0 / 1 for the unsigned
+ *     lexicographic order (a proper prefix is smaller).
  */
 #include "pion_rt.h"
 
@@ -62,7 +67,11 @@ static inline uint32_t pion_sb_ctz64(uint64_t x) {
     _BitScanForward64(&r, x);
     return (uint32_t)r;
 }
+#define pion_sb_bswap32(x) _byteswap_ulong(x)
+#define pion_sb_bswap64(x) _byteswap_uint64(x)
 #else
+#define pion_sb_bswap32(x) __builtin_bswap32(x)
+#define pion_sb_bswap64(x) __builtin_bswap64(x)
 #define pion_sb_ctz32(x) ((uint32_t)__builtin_ctz(x))
 #define pion_sb_ctz64(x) ((uint32_t)__builtin_ctzll(x))
 #endif
@@ -716,6 +725,121 @@ static int64_t pion_sb_find_sub(const uint8_t *h, int64_t n, const uint8_t *nd, 
     return pion_sb_sub_scalar(h, n, nd, m, done);
 }
 
+/* ---- common prefix / lexicographic order ---------------------------------- */
+
+static inline uint32_t pion_sb_le32(const uint8_t *p) {
+    uint32_t v;
+    memcpy(&v, p, 4);
+    return v;
+}
+
+static inline uint64_t pion_sb_le64(const uint8_t *p) {
+    uint64_t v;
+    memcpy(&v, p, 8);
+    return v;
+}
+
+/*
+ * The vector kernels take `n >= 16` (`n >= 32` for AVX2) and finish on one
+ * block that ends at `n` and overlaps the previous one, so no byte loop.
+ */
+#if defined(PION_SB_AVX2_RUNTIME)
+__attribute__((target("avx2")))
+static int64_t pion_sb_mismatch_avx2(const uint8_t *p, const uint8_t *q, int64_t n) {
+    int64_t i = 0;
+    for (;;) {
+        __m256i eq = _mm256_cmpeq_epi8(_mm256_loadu_si256((const __m256i *)(p + i)),
+                                       _mm256_loadu_si256((const __m256i *)(q + i)));
+        uint32_t m = ~(uint32_t)_mm256_movemask_epi8(eq);
+        if (m) return i + pion_sb_ctz32(m);
+        i += 32;
+        if (i == n) return n;
+        if (i > n - 32) i = n - 32;
+    }
+}
+#endif
+
+#if defined(PION_SB_SSE2) || defined(PION_SB_NEON)
+static int64_t pion_sb_mismatch_v16(const uint8_t *p, const uint8_t *q, int64_t n) {
+    int64_t i = 0;
+    for (;;) {
+#if defined(PION_SB_SSE2)
+        __m128i eq = _mm_cmpeq_epi8(_mm_loadu_si128((const __m128i *)(p + i)), _mm_loadu_si128((const __m128i *)(q + i)));
+        uint32_t m = 0xFFFFu ^ (uint32_t)_mm_movemask_epi8(eq);
+        if (m) return i + pion_sb_ctz32(m);
+#else
+        uint64_t m = ~pion_sb_neon_mask(vceqq_u8(vld1q_u8(p + i), vld1q_u8(q + i)));
+        if (m) return i + (pion_sb_ctz64(m) >> 2);
+#endif
+        i += 16;
+        if (i == n) return n;
+        if (i > n - 16) i = n - 16;
+    }
+}
+#endif
+
+/* Length of the common prefix of `p[0 .. n)` and `q[0 .. n)`. */
+static inline int64_t pion_sb_mismatch(const uint8_t *p, const uint8_t *q, int64_t n) {
+    int64_t i = 0;
+    if (n >= 8) {
+        uint64_t x = pion_sb_le64(p) ^ pion_sb_le64(q);
+        if (x) return pion_sb_ctz64(x) >> 3;
+        if (n > 16) {
+            int32_t lv = pion_sb_level();
+#if defined(PION_SB_AVX2_RUNTIME)
+            if (lv >= 2 && n >= 32) return pion_sb_mismatch_avx2(p, q, n);
+#endif
+#if defined(PION_SB_SSE2) || defined(PION_SB_NEON)
+            if (lv >= 1) return pion_sb_mismatch_v16(p, q, n);
+#endif
+            (void)lv;
+            for (i = 8; i < n - 8; i += 8) {
+                x = pion_sb_le64(p + i) ^ pion_sb_le64(q + i);
+                if (x) return i + (pion_sb_ctz64(x) >> 3);
+            }
+        }
+        x = pion_sb_le64(p + n - 8) ^ pion_sb_le64(q + n - 8);
+        return x ? n - 8 + (pion_sb_ctz64(x) >> 3) : n;
+    }
+    if (n >= 4) {
+        uint64_t x = (pion_sb_le32(p) | (uint64_t)pion_sb_le32(p + n - 4) << 32) ^
+                     (pion_sb_le32(q) | (uint64_t)pion_sb_le32(q + n - 4) << 32);
+        if (!x) return n;
+        i = pion_sb_ctz64(x) >> 3;
+        return i < 4 ? i : i + n - 8;
+    }
+    while (i < n && p[i] == q[i]) i++;
+    return i;
+}
+
+/*
+ * Order of `p[0 .. n)` and `q[0 .. n)`: negative, 0 or positive. Up to 16
+ * bytes (the usual index key) it is decided on big-endian words; longer ranges
+ * whose first 8 bytes agree go to `memcmp`, which no kernel here beats.
+ */
+static inline int32_t pion_sb_order(const uint8_t *p, const uint8_t *q, int64_t n) {
+    uint64_t x, y;
+    if (n >= 8) {
+        x = pion_sb_bswap64(pion_sb_le64(p));
+        y = pion_sb_bswap64(pion_sb_le64(q));
+        if (x == y) {
+            if (n > 16) return memcmp(p + 8, q + 8, (size_t)(n - 8));
+            x = pion_sb_bswap64(pion_sb_le64(p + n - 8));
+            y = pion_sb_bswap64(pion_sb_le64(q + n - 8));
+        }
+    } else if (n >= 4) {
+        x = (uint64_t)pion_sb_bswap32(pion_sb_le32(p)) << 32 | pion_sb_bswap32(pion_sb_le32(p + n - 4));
+        y = (uint64_t)pion_sb_bswap32(pion_sb_le32(q)) << 32 | pion_sb_bswap32(pion_sb_le32(q + n - 4));
+    } else if (n > 0) {
+        /* 1: b0 b0 b0, 2: b0 b1 b1, 3: b0 b1 b2. */
+        x = (uint64_t)p[0] << 16 | (uint64_t)p[n >> 1] << 8 | p[n - 1];
+        y = (uint64_t)q[0] << 16 | (uint64_t)q[n >> 1] << 8 | q[n - 1];
+    } else {
+        return 0;
+    }
+    return (x > y) - (x < y);
+}
+
 /* ---- entry points ------------------------------------------------------- */
 
 static inline int32_t pion_sb_ret(int64_t r, int32_t start) {
@@ -802,4 +926,28 @@ int32_t pion_simd_find_str(void *hay, int32_t start, int32_t end, void *needle) 
     if (m == 0) return start;
     if (m > (int64_t)end - start) return -1;
     return pion_sb_ret(pion_sb_find_sub(p + start, (int64_t)end - start, (const uint8_t *)ns->data, m), start);
+}
+
+/* Both checks of a range in one branch; `pion_sb_bytes` names the bad bound. */
+static inline const uint8_t *pion_sb_operand(void *obj, int32_t start, int32_t end) {
+    const PionBytes *b = (const PionBytes *)obj;
+    if (__builtin_expect(!b || (uint64_t)(int64_t)start > (uint64_t)(int64_t)end || (uint64_t)(int64_t)end > (uint64_t)b->len, 0)) {
+        (void)pion_sb_bytes(obj, start, end);
+    }
+    return b->data + start;
+}
+
+int32_t pion_simd_mismatch_bytes(void *a, int32_t a_start, int32_t a_end, void *b, int32_t b_start, int32_t b_end) {
+    const uint8_t *p = pion_sb_operand(a, a_start, a_end);
+    const uint8_t *q = pion_sb_operand(b, b_start, b_end);
+    int64_t an = (int64_t)a_end - a_start, bn = (int64_t)b_end - b_start;
+    return (int32_t)pion_sb_mismatch(p, q, an < bn ? an : bn);
+}
+
+int32_t pion_simd_cmp_bytes(void *a, int32_t a_start, int32_t a_end, void *b, int32_t b_start, int32_t b_end) {
+    const uint8_t *p = pion_sb_operand(a, a_start, a_end);
+    const uint8_t *q = pion_sb_operand(b, b_start, b_end);
+    int64_t an = (int64_t)a_end - a_start, bn = (int64_t)b_end - b_start;
+    int32_t c = pion_sb_order(p, q, an < bn ? an : bn);
+    return c ? (c > 0) - (c < 0) : (an > bn) - (an < bn);
 }

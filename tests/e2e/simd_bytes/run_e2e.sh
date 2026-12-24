@@ -1,15 +1,17 @@
 #!/bin/sh
 # End-to-end verification for the byte / substring search primitives
 # `simd_find_byte_{bytes,str}`, `simd_find_any2_{bytes,str}`, `simd_find_{bytes,str}`
-# (SPEC.md §4.2). Verifies:
+# and the range comparisons `simd_{mismatch,cmp}_bytes` (SPEC.md §4.2). Verifies:
 #   1. `sb.pion` (every result checked against a plain Pion loop: lengths
 #      0..257, three alignments, 2- / 4- / 256-letter alphabets, both byte
 #      extremes, needles of 0..64 bytes, periodic inputs that hand over to
-#      Two-Way) prints the same hash on Native libpionrt_simd.a (release),
+#      Two-Way; for the comparisons lengths 0..100 with a difference at every
+#      position and every operand type) prints the same hash on Native libpionrt_simd.a (release),
 #      the Native QBE scalar fallback (PION_RT_SIMD_LIB=0), Native dev, and
 #      Wasm32 dev and --release.
 #   2. A bad range panics with pion_panic_oob before any read (libpionrt_simd.a
-#      and QBE fallback), and traps on Wasm32.
+#      and QBE fallback), and traps on Wasm32. Every operand type of the
+#      comparisons, views made in the call included, costs 0 allocations and 0 RC.
 #   3. Separate archive member: only callers link pion_simd_bytes.o (a binary
 #      without the primitives, and one that only uses std/fs, carry none of
 #      it); Wasm32 0 imports with --wasm-trap-panic, decoded i8x16.eq /
@@ -50,7 +52,7 @@ esac
 
 RT_LIB_E2E="${PION_RT_LIB:-$ROOT_DIR/out/libpionrt.a}"
 SIMD_LIB_E2E="$(dirname "$RT_LIB_E2E")/libpionrt_simd.a"
-SYMS="crc32_ieee_bytes crc32c_bytes find_byte_bytes find_byte_str find_any2_bytes find_any2_str find_any3_bytes find_any3_str find_any4_bytes find_any4_str find_ascii_special2_bytes find_ascii_special2_str find_bytes find_str"
+SYMS="crc32_ieee_bytes crc32c_bytes find_byte_bytes find_byte_str find_any2_bytes find_any2_str find_any3_bytes find_any3_str find_any4_bytes find_any4_str find_ascii_special2_bytes find_ascii_special2_str find_bytes find_str mismatch_bytes cmp_bytes"
 if [ -s "$SIMD_LIB_E2E" ]; then
   if ! grep -Eq 'call \$pion_simd_find_bytes\(' "$TMP_DIR/cas_simd/ssa/"*.ssa 2>/dev/null ||
      grep -Eq '^function w \$pion_simd_find_bytes\(' "$TMP_DIR/cas_simd/ssa/"*.ssa 2>/dev/null; then
@@ -162,7 +164,7 @@ if command -v node >/dev/null 2>&1; then
 fi
 
 echo "=== 2. Bad ranges fail closed ==="
-for expr in 'simd_find_bytes(b, 3, 11, Bytes::new(2))' 'simd_crc32_ieee_bytes(0U, b, 3, 11)' 'simd_crc32_ieee_imm_bytes(0U, b.to_imm(), 3, 11)' 'simd_crc32c_bytes(0U, b, 3, 11)' 'simd_crc32c_imm_bytes(0U, b.to_imm(), 3, 11)'; do
+for expr in 'simd_find_bytes(b, 3, 11, Bytes::new(2))' 'simd_crc32_ieee_bytes(0U, b, 3, 11)' 'simd_crc32_ieee_imm_bytes(0U, b.to_imm(), 3, 11)' 'simd_crc32c_bytes(0U, b, 3, 11)' 'simd_crc32c_imm_bytes(0U, b.to_imm(), 3, 11)' 'simd_mismatch_bytes(b, 0, 10, b.to_imm(), 3, 11)' 'simd_cmp_bytes(b.view(0, 10), 3, 11, "abc", 9, 9)'; do
 cat > "$TMP_DIR/sb_oob.pion" <<EOF
 fn main(world : World) -> Unit {
   let b = Bytes::new(10)
@@ -188,6 +190,37 @@ done
 done
 echo "PASS: end > length -> pion_panic_oob(end, len) (libpionrt_simd.a and QBE fallback)"
 
+cat > "$TMP_DIR/sb_rc.pion" <<'EOF'
+fn cmp_all(a : Bytes, i : ImmBytes, s : String, v : BytesView, w : StrView) -> Int {
+  let t = i.view(3, 23)
+  simd_cmp_bytes(a, 0, 20, i, 0, 20) + simd_cmp_bytes(s, 0, 20, v, 0, 20) + simd_mismatch_bytes(w, 0, 20, a, 0, 20) +
+    simd_cmp_bytes(t, 0, t.length(), a.view(3, 23), 0, 20) + simd_mismatch_bytes(s.view(0, 9), 0, 9, w.subview(0, 9), 0, 9)
+}
+
+bench "cmp_all" {
+  let s = "abcdefghijklmnopqrstuvwxyz"
+  let a = s.to_bytes()
+  let i = a.to_imm()
+  let v = a.view(0, 26)
+  let w = s.view(0, 26)
+  bench_loop {
+    let r = black_box(cmp_all(a, i, s, v, w))
+    if r != 29 { panic("cmp_all: got " + r.to_string()) }
+  }
+}
+EOF
+if command -v python3 >/dev/null 2>&1; then
+  env -u PION_RT_LIB -u PION_RT_SIMD_LIB "$PIONC" bench --release --iters 1 --samples 1 --profile=alloc,rc --json "$TMP_DIR/sb_rc.pion" > "$TMP_DIR/sb_rc.json"
+  python3 -I - "$TMP_DIR/sb_rc.json" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+got = (d["managed"]["alloc_count"], d["rc"]["inc"], d["rc"]["dec"])
+if got != (0, 0, 0):
+    sys.exit(f"FAIL: simd_{{mismatch,cmp}}_bytes operands cost (alloc, inc, dec) = {got}, want 0")
+PY
+  echo "PASS: every operand type of simd_{mismatch,cmp}_bytes costs 0 allocations and 0 RC"
+fi
+
 echo "=== 3. Wasm32 0-import +simd128 module, no relaxed-simd, traps ==="
 cat > "$TMP_DIR/sb_0imp.pion" <<'EOF'
 pub extern "C" fn run_crc(end : Int) -> UInt {
@@ -198,6 +231,14 @@ pub extern "C" fn run_crc(end : Int) -> UInt {
 pub extern "C" fn run_crc32c(end : Int) -> UInt {
   let b = ImmBytes::from_string("123456789")
   simd_crc32c_imm_bytes(0U, b, 0, end)
+}
+
+pub extern "C" fn run_cmp(end : Int) -> Int {
+  let a = Bytes::new(40)
+  let b = Bytes::new(40)
+  b[33] = (200).to_byte()
+  let v = b.view(1, 40)
+  simd_mismatch_bytes(a, 1, end, v, 0, 39) * 100 + simd_cmp_bytes(a, 1, end, v, 0, 39) * 10 + simd_cmp_bytes(v, 0, 5, a, 1, 5)
 }
 
 pub extern "C" fn run_find(mode : Int) -> Int {
@@ -355,6 +396,11 @@ for (const p of mods) {
   let crc32cTrap = false;
   try { inst.exports.run_crc32c(10); } catch (e) { crc32cTrap = e instanceof WebAssembly.RuntimeError; }
   if (!crc32cTrap) throw new Error(p + ': bad CRC-32C range did not trap');
+  // first difference at b[33] (32 into the ranges), 0 < 200, and 5 zero bytes against 4
+  if (inst.exports.run_cmp(40) !== 32 * 100 - 10 + 1) throw new Error(p + ': run_cmp(40) = ' + inst.exports.run_cmp(40));
+  let cmpTrap = false;
+  try { inst.exports.run_cmp(41); } catch (e) { cmpTrap = e instanceof WebAssembly.RuntimeError; }
+  if (!cmpTrap) throw new Error(p + ': bad simd_mismatch_bytes range did not trap');
   const r0 = inst.exports.run_find(0);
   if (r0 !== expect) throw new Error(p + ': run_find(0) = ' + r0 + ', want ' + expect);
   let trapped = false;
