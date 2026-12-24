@@ -1010,3 +1010,90 @@ test "typed_oob validation checks layout, scale and all prior field effects" {
   irctv_checked_pair(triple.replace("%ptr =", pad + "%ptr ="), true)
   irctv_checked_pair(triple.replace("%ptr =", pad + "%extra =l copy %idx\n    %ptr ="), false)
 }
+
+///|
+test "inline_rc_tv: independent TCB allowlist and debt-window enforcement" {
+  // Direct TCB table checks: pure-reg excludes side-effecting/vararg/alloc ops.
+  for bad_op in ["call", "alloc4", "alloc8", "alloc16", "blit", "storel", "storew", "vastart", "vaarg"] {
+    assert_true(!irc_tv_is_pure_reg_op(bad_op), bad_op + " must not be pure reg op")
+    assert_true(!irc_tv_is_load_op(bad_op), bad_op + " must not be load op")
+  }
+  for ld in ["loadl", "loadw", "loadsw", "loaduw", "loadsh", "loaduh", "loadsb", "loadub", "loads", "loadd"] {
+    assert_true(irc_tv_is_load_op(ld), ld + " must be load op")
+  }
+
+  let safe_addrs : Map[String, Bool] = Map([("%safe_p", true)])
+  assert_true(
+    irc_tv_def_allowed(119, "call $pion_str_eq(l %a, l %b)", "call", 4, safe_addrs, true, true),
+    "call $pion_str_eq returning w must be allowed",
+  )
+  assert_true(
+    !irc_tv_def_allowed(108, "call $pion_str_eq(l %a, l %b)", "call", 4, safe_addrs, true, true),
+    "call $pion_str_eq returning l must be rejected",
+  )
+  assert_true(
+    irc_tv_def_allowed(119, "call $pion_str_cmp(l %a, l %b)", "call", 4, safe_addrs, true, true),
+    "call $pion_str_cmp returning w must be allowed",
+  )
+  assert_true(
+    !irc_tv_def_allowed(119, "call $pion_arr_get(l %a, l 0)", "call", 4, safe_addrs, true, true),
+    "spoofed call $pion_arr_get must be rejected",
+  )
+  assert_true(
+    !irc_tv_def_allowed(119, "call $custom_pure(l %a)", "call", 4, safe_addrs, true, true),
+    "spoofed call $custom_pure must be rejected",
+  )
+  assert_true(
+    !irc_tv_def_allowed(108, "div %a, %b", "div", 3, safe_addrs, true, false),
+    "!allow_trap must reject div",
+  )
+  assert_true(
+    !irc_tv_def_allowed(119, "urem %a, %b", "urem", 4, safe_addrs, true, false),
+    "!allow_trap must reject urem",
+  )
+  assert_true(
+    irc_tv_def_allowed(108, "div %a, %b", "div", 3, safe_addrs, true, true),
+    "allow_trap must accept div",
+  )
+  assert_true(
+    irc_tv_def_allowed(108, "loadl %safe_p", "loadl", 5, safe_addrs, true, true),
+    "loadl from safe_addrs must be allowed when allow_safe_load=true",
+  )
+  assert_true(
+    !irc_tv_def_allowed(108, "loadl %safe_p", "loadl", 5, safe_addrs, false, true),
+    "loadl must be rejected when allow_safe_load=false",
+  )
+  assert_true(
+    !irc_tv_def_allowed(108, "loadl %unsafe_p", "loadl", 5, safe_addrs, true, true),
+    "loadl outside safe_addrs must be rejected",
+  )
+
+  // End-to-end open RC-debt window checks through `irc_tv_check_pair_dels`.
+  let base_ssa =
+    #|export function l $tv_wl(l %x, l %y, l %n, l %d) {
+    #|@start
+    #|    call $pion_rc_inc(l %x)
+    #|    MID
+    #|    call $pion_rc_dec(l %x)
+    #|    ret 0
+    #|}
+  let check_mid = fn(mid : String, disable_mask : Int) -> Int {
+    let (hdr, code) = irctv_code(base_ssa.replace("MID", mid))
+    let m = irctv_mask_of(code, ["call $pion_rc_inc(l %x)", "call $pion_rc_dec(l %x)"])
+    irc_tv_check_pair_dels(
+      code, m, disable_mask, irc_collect_safe_load_info_code(hdr, code), irc_build_cfg_code(code),
+    )
+  }
+  assert_eq(check_mid("%eq =w call $pion_str_eq(l %x, l %y)", 0), 0)
+  let r_arr = check_mid("%v =w call $pion_arr_get(l %x, l 0)", 0)
+  assert_eq(r_arr % 32, irc_tv_r_unproven_op)
+  let r_cust = check_mid("%v =w call $custom_pure(l %x)", 0)
+  assert_eq(r_cust % 32, irc_tv_r_unproven_op)
+  assert_eq(check_mid("%q =l div %n, %d", 0), 0)
+  let r_div = check_mid("%q =l div %n, %d", 8)
+  assert_eq(r_div % 32, irc_tv_r_unproven_op)
+  let r_urem = check_mid("%r =w urem %n, %d", 8)
+  assert_eq(r_urem % 32, irc_tv_r_unproven_op)
+  let r_ld = check_mid("%v =l loadl %y", 0)
+  assert_eq(r_ld % 32, irc_tv_r_unproven_op)
+}

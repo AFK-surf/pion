@@ -8,9 +8,10 @@
 // reachability, private-slot access widths, bounds proofs and RC balances
 // independently. It never uses a cancellation decision as its proof. A
 // rejected phase keeps all of its lines.
-// Review both proofs when changing shared primitives or their allowlists:
-// irc_is_pure_reg_op, irc_is_load_op, irc_safe_def_is_unique,
-// irc_parse_typed_def and mg_parse_nonneg_range.
+// The opcode/definition allowlists (`irc_tv_is_load_op`, `irc_tv_is_pure_reg_op`,
+// `irc_tv_def_allowed`) are frozen independently inside this TV TCB.
+// Review both proofs when changing shared parsing primitives:
+// irc_safe_def_is_unique, irc_parse_typed_def and mg_parse_nonneg_range.
 // - Pair phases (same-block, cross-block): every deleted line must be an
 //   `rc_inc` / `rc_dec` of a temporary, inside code the dataflow walks.
 //   Deleted increments open a debt on their root object and deleted
@@ -617,7 +618,7 @@ fn irc_tv_step(ctx : IrcTvCtx, t : String, i : Int, deleted : Bool, st : IrcTvSt
         Some((_, ty_c, rhs)) => {
           let op_end = irc_tv_op_end(rhs)
           let op = irc_slice(rhs, 0, op_end)
-          if irc_is_load_op(op) {
+          if irc_tv_is_load_op(op) {
             let addr = irc_trim_slice(rhs, op_end, rhs.length())
             match ctx.priv.get(addr) {
               None => ()
@@ -645,14 +646,77 @@ fn irc_tv_step(ctx : IrcTvCtx, t : String, i : Int, deleted : Bool, st : IrcTvSt
           if !owing || op == "phi" {
             return 0
           }
-          match irc_whitelist_def_lhs_ex(t, ctx.safe_addrs, ctx.allow_safe_load, ctx.allow_trap) {
-            Some(_) => 0
-            None => irc_tv_fail(irc_tv_r_unproven_op, i)
+          if irc_tv_def_allowed(ty_c, rhs, op, op_end, ctx.safe_addrs, ctx.allow_safe_load, ctx.allow_trap) {
+            0
+          } else {
+            irc_tv_fail(irc_tv_r_unproven_op, i)
           }
         }
       }
     }
   }
+}
+
+///|
+/// Independent TV-TCB table of QBE load opcodes (10 opcodes), decoupled from `inline_rc.pion`.
+fn irc_tv_is_load_op(op : String) -> Bool {
+  op == "loadl" || op == "loadw" || op == "loadsw" || op == "loaduw" ||
+  op == "loadsh" || op == "loaduh" || op == "loadsb" || op == "loadub" ||
+  op == "loads" || op == "loadd"
+}
+
+///|
+/// Independent TV-TCB table of QBE pure register opcodes (73 opcodes), decoupled from `inline_rc.pion`.
+/// Explicitly excludes `call`, `alloc*`, `blit`, `store*`, `vastart`, and `vaarg`.
+fn irc_tv_is_pure_reg_op(op : String) -> Bool {
+  op == "copy" || op == "neg" || op == "add" || op == "sub" || op == "mul" ||
+  op == "udiv" || op == "div" || op == "urem" || op == "rem" ||
+  op == "and" || op == "or" || op == "xor" || op == "shl" || op == "shr" || op == "sar" || op == "ror" ||
+  op == "extsb" || op == "extub" || op == "extsh" || op == "extuh" ||
+  op == "extsw" || op == "extuw" || op == "exts" || op == "truncd" ||
+  op == "sqrt" || op == "floor" || op == "ceil" || op == "trunc" ||
+  op == "stosi" || op == "stoui" || op == "dtosi" || op == "dtoui" ||
+  op == "swtof" || op == "uwtof" || op == "sltof" || op == "ultof" || op == "cast" ||
+  op == "ceqw" || op == "cnew" || op == "cslew" || op == "csltw" || op == "csgew" ||
+  op == "csgtw" || op == "culew" || op == "cultw" || op == "cugew" || op == "cugtw" ||
+  op == "ceql" || op == "cnel" || op == "cslel" || op == "csltl" || op == "csgel" ||
+  op == "csgtl" || op == "culel" || op == "cultl" || op == "cugel" || op == "cugtl" ||
+  op == "ceqs" || op == "cnes" || op == "cles" || op == "clts" ||
+  op == "cges" || op == "cgts" || op == "cos" || op == "cuos" ||
+  op == "ceqd" || op == "cned" || op == "cled" || op == "cltd" ||
+  op == "cged" || op == "cgtd" || op == "cod" || op == "cuod"
+}
+
+///|
+/// Independent TV-TCB definition allowlist for open RC-debt windows.
+fn irc_tv_def_allowed(
+  ty_c : Int,
+  rhs : String,
+  op : String,
+  op_end : Int,
+  safe_addrs : Map[String, Bool],
+  allow_safe_load : Bool,
+  allow_trap : Bool,
+) -> Bool {
+  if op == "call" {
+    return ty_c == 119 &&
+      irc_ends_with(rhs, ")") &&
+      (irc_starts_with(rhs, "call $pion_str_eq(") ||
+        irc_starts_with(rhs, "call $pion_str_cmp("))
+  }
+  if irc_tv_is_pure_reg_op(op) {
+    if !allow_trap &&
+      (ty_c == 119 || ty_c == 108) &&
+      (op == "div" || op == "udiv" || op == "rem" || op == "urem") {
+      return false
+    }
+    return true
+  }
+  if allow_safe_load && irc_tv_is_load_op(op) {
+    let addr = irc_trim_slice(rhs, op_end, rhs.length())
+    return irc_is_valid_qbe_tmp(addr) && safe_addrs.contains(addr)
+  }
+  false
 }
 
 ///|
@@ -784,7 +848,7 @@ fn irc_tv_checked_load(code : Array[String], cfg : IrcCfg, safe : IrcSafeInfo, b
         if inst == "call" {
           if kind != 119 || !irc_ends_with(expr, ")") ||
             !(expr.starts_with("call $pion_str_eq(") || expr.starts_with("call $pion_str_cmp(")) { return false }
-        } else if !irc_is_load_op(inst) && !irc_is_pure_reg_op(inst) {
+        } else if !irc_tv_is_load_op(inst) && !irc_tv_is_pure_reg_op(inst) {
           return false
         }
         if rhs == op + " " + v {
