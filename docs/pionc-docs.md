@@ -99,13 +99,13 @@ No `mut` fields, all fields `Send`; stored flat in arrays (no per-element alloca
   impl Show for Item { fn show(self : Item) -> String { self.id.to_string() } }
 `E_TRAIT_NOT_IMPLEMENTED` (edit adds an `impl` skeleton), `E_TRAIT_METHOD_MISSING`, `E_TRAIT_METHOD_SIGNATURE`, `E_UNKNOWN_TRAIT`. `#derive(Eq)` gives structural `==`.
 Static methods (no `self`): `trait FromArg { fn parse_arg(s : String) -> Option[Self] }`. Call by path via bound (`[T : FromArg]`) or impl target. Neither values (wrap in closure) nor `dyn`-safe.
-Impls repeat trait labels and `opt?` (`fn fmt(self : Self, width~ : Int, pre? : String)`). Concrete, bound, `dyn` and static calls take named args. Omitted `opt?` is `None`. No default arguments on trait methods (`E_TRAIT_METHOD_SIGNATURE`): use `opt?` and `unwrap_or` in impl.
+Impls repeat trait labels and `opt?` (`fn fmt(self : Self, width~ : Int, pre? : String)`). All trait calls take named args. Omitted `opt?` is `None`. No default arguments on trait methods (`E_TRAIT_METHOD_SIGNATURE`): use `opt?` and `unwrap_or`.
 
 ### derive | json,show,serialize,deserialize,debug,#json | §3.2 | `#derive(Json)` / `#derive(Show)`
-  import "json"   // json = { std = true }; `#derive(Show)` needs `import "fmt"`
+  import "json"   // json = { std = true }; Show: `import "fmt"`
   #derive(Json, Show)
   pub struct Conf { #json(rename = "listen-addr") addr : String  #json(default = 8080) port : Int  verbose : Option[Bool] }
-`json::to_string(c)` / `let c : Conf = json::from_str(text)?` (`$.port: expected integer (Int), found string (byte 12)`), `fmt::show(c)`. Field `rename`, `default = <expr>`, `skip`; type `rename_all`, `tag`, `content`. Enums: `"Empty"`, `{"Circle":1.5}`, `{"Rect":[1.0,2.0]}`. Generic: `v.to_json_string()` / `T::from_json_str(text)` / `v.show_string()`; arrays `json::array_to_string` / `array_from_str`. `E_DERIVE_*`.
+`json::to_string(c)` / `let c : Conf = json::from_str(text)?` (`$.port: expected integer (Int), found string (byte 12)`), `fmt::show(c)`. Field `rename`, `default = <expr>`, `skip`, `omit_default` (no key at the default/`None`); type `rename_all`, `omit_default`, `tag`, `content`. Enums: `"Empty"`, `{"Circle":1.5}`, `{"Rect":[1.0,2.0]}`. Generic: `v.to_json_string()` / `T::from_json_str(text)` / `v.show_string()`; arrays `json::array_to_string` / `array_from_str`. `E_DERIVE_*`.
 
 ### dyn | dyn_trait | §3.2 | `dyn Trait`
 Trait objects; `x as dyn T`; object-safe traits only; `!Send`.

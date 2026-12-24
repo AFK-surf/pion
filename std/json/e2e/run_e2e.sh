@@ -168,6 +168,7 @@ fi
 mkdir -p "$W/xp/lib" "$W/xp/b" "$W/xp/c" "$W/xp/app/src" "$W/xp/tiny" "$W/xp/tapp/src" \
   "$W/xp/dlib" "$W/xp/dapp/src" "$W/xp/dstub/src" "$W/xp/alt" "$W/xp/plib" "$W/xp/papp/src" \
   "$W/xp/alt2" "$W/xp/qlib" "$W/xp/qlibapp/src" "$W/xp/glib" "$W/xp/glibapp/src" \
+  "$W/xp/olib" "$W/xp/oapp/src" "$W/xp/iapp/src" \
   "$W/p/src" "$W/bad/src" "$W/ver/src"
 # put <file>: `cat > file` for a here-document, in the shell.
 put() {
@@ -473,6 +474,327 @@ if command -v node >/dev/null 2>&1; then
   "$PIONC" build --target wasm32 -o "$W/dapp.wasm" "$W/xp/dapp" || fail "generic #json(default) wasm32 build"
   [ "$(out_of node "$ROOT_DIR/runtime/pion_wasm_rt.mjs" "$W/dapp.wasm")" = "$DA_WANT" ] || fail "generic #json(default) wasm32 output"
 fi
+# `omit_default` across packages: what the encoder leaves out is what the
+# decoder puts back, for generic and non-generic types, whether the attribute
+# is on the field or on the type, and wherever the omitted fields stand (the
+# `,` rules). `-0.0` and NaN are not lost next to a `0.0` default, alone or
+# inside another type. The JSON decides, not `==`: `Map`, a type without `Eq`
+# and a type parameter have none, and `Loose`'s says yes to everything. `Id` has hand-written inherent `write_json` /
+# `read_json`: derived code uses them as the field's codec.
+write_toml olib
+put "$W/xp/olib/a.pion" <<'EOF'
+import "json"
+
+fn seven() -> Int {
+  7
+}
+
+pub struct Id {
+  pub n : Int
+}
+
+pub fn Id::write_json(self : Id, sb : StringBuilder) -> Unit {
+  json::write_json_string(sb, if self.n == 1 { "i" } else { "ii" })
+}
+
+pub fn Id::read_json(r : json::Reader) -> Result[Id, json::DecodeError] {
+  let s = r.read_string()?
+  Ok(Id::{ n: s.length() })
+}
+
+#derive(Json, Eq)
+pub struct At {
+  pub x : Double
+}
+
+/// Leading, middle and last fields may all be left out.
+#derive(Json)
+#json(rename_all = "camelCase", omit_default)
+pub struct Opt[T] {
+  pub first : Option[T]
+  #json(default = seven())
+  pub num_a : Int
+  pub id : Id
+  #json(default = [])
+  pub tags : ImmArray[String]
+  #json(default = Some(1))
+  pub one : Option[Int]
+  pub last : Option[Array[T]]
+}
+
+/// Its `==` cannot tell two values apart.
+#derive(Json)
+pub struct Loose {
+  pub n : Int
+}
+
+impl Eq for Loose {
+  fn equal(self : Loose, other : Loose) -> Bool {
+    true
+  }
+}
+
+#derive(Json)
+pub struct NoEq {
+  pub n : Int
+}
+
+fn one_entry() -> Map[String, UInt] {
+  Map([("k", 1U)])
+}
+
+/// Types with no `==`, or one that does not say what JSON does. The type
+/// parameter `Int` is not the built-in type.
+#derive(Json)
+#json(omit_default)
+pub struct Any[T, Int] {
+  #json(default = Map([]))
+  pub m : Map[String, UInt]
+  #json(default = one_entry())
+  pub m1 : Map[String, UInt]
+  #json(default = NoEq::{ n: 1 })
+  pub no_eq : NoEq
+  #json(default = Loose::{ n: 1 })
+  pub loose : Loose
+  #json(default = [Loose::{ n: 1 }])
+  pub looses : Array[Loose]
+  #json(default = [])
+  pub ts : Array[T]
+  #json(default = [])
+  pub its : ImmArray[Option[T]]
+  #json(default = Some([]))
+  pub ot : Option[Array[Int]]
+}
+
+/// Every field may be left out: `{}`.
+#derive(Json)
+pub struct All {
+  #json(omit_default, default = 0.0)
+  pub d : Double
+  #json(default = At::{ x: 0.0 }, omit_default)
+  pub at : At
+  #json(omit_default, default = [0.0])
+  pub ds : Array[Double]
+}
+EOF
+write_toml oapp olib
+put "$W/xp/oapp/src/main.pion" <<'EOF'
+import "olib"
+import "json"
+
+#derive(Json)
+#json(omit_default)
+struct Pay {
+  a : Option[Int]
+  #json(skip)
+  hidden : Option[Int]
+  #json(default = Double::from_bits(0x7ff8000000000000L))
+  nan : Double
+}
+
+/// The tag is spliced into a payload object that may be empty.
+#derive(Json)
+#json(tag = "t")
+enum Ev {
+  P(Pay)
+  Q
+}
+
+fn show_opt(world : World, v : olib::Opt[Int]) -> Unit {
+  let t = v.to_json_string()
+  let back : Result[olib::Opt[Int], json::DecodeError] = olib::Opt::from_json_str(t)
+  let same = match back {
+    Ok(w) => w.to_json_string() == t && w.num_a == v.num_a && w.tags == v.tags && w.one == v.one && w.first == v.first && w.last == v.last
+    Err(_) => false
+  }
+  let tree = match json::parse(t) {
+    Ok(j) => json::stringify(j) == t
+    Err(_) => false
+  }
+  io_println(world, t + (if same { " back" } else { " LOST" }) + (if tree { " tree" } else { " TREE" }))
+}
+
+fn show_all(world : World, d : Double, x : Double, y : Double) -> Unit {
+  let v = olib::All::{ d: d, at: olib::At::{ x: x }, ds: [y] }
+  let t = json::to_string(v)
+  let back : Result[olib::All, json::DecodeError] = json::from_str(t)
+  let same = match back {
+    Ok(w) => w.d.to_bits() == d.to_bits() && w.at.x.to_bits() == x.to_bits() && w.ds[0].to_bits() == y.to_bits()
+    Err(_) => false
+  }
+  io_println(world, t + (if same { " back" } else { " LOST" }))
+}
+
+fn show_any(world : World, v : olib::Any[olib::NoEq, Double]) -> Unit {
+  let t = v.to_json_string()
+  let back : Result[olib::Any[olib::NoEq, Double], json::DecodeError] = olib::Any::from_json_str(t)
+  let same = match back {
+    Ok(w) => w.to_json_string() == t && w.m.length() == v.m.length() && w.m1.length() == v.m1.length() && w.no_eq.n == v.no_eq.n && w.loose.n == v.loose.n && w.looses[0].n == v.looses[0].n && w.ts.length() == v.ts.length() && w.its.length() == v.its.length() && w.ot == v.ot
+    Err(_) => false
+  }
+  io_println(world, t + (if same { " back" } else { " LOST" }))
+}
+
+pub fn main(world : World) -> Int {
+  show_opt(world, olib::Opt::{ first: None, num_a: 7, id: olib::Id::{ n: 2 }, tags: [], one: Some(1), last: None })
+  show_opt(world, olib::Opt::{ first: Some(4), num_a: 8, id: olib::Id::{ n: 1 }, tags: ["a"], one: None, last: Some([1, 2]) })
+  show_opt(world, olib::Opt::{ first: None, num_a: 0, id: olib::Id::{ n: 2 }, tags: [], one: Some(2), last: Some([]) })
+  show_all(world, 0.0, 0.0, 0.0)
+  show_all(world, -0.0, 0.0, 0.0)
+  show_all(world, 0.0, -0.0, 0.0)
+  show_all(world, 0.0, 0.0, -0.0)
+  show_all(world, 1.5, 2.5, 3.5)
+  let nan = Double::from_bits(0x7ff8000000000000L)
+  let evs = [Ev::P(Pay::{ a: None, hidden: Some(1), nan: nan }), Ev::P(Pay::{ a: None, hidden: None, nan: 0.5 }), Ev::Q]
+  io_println(world, json::array_to_string(evs))
+  let l1 = olib::Loose::{ n: 1 }
+  let l2 = olib::Loose::{ n: 2 }
+  show_any(world, olib::Any::{ m: Map([]), m1: Map([("k", 1U)]), no_eq: olib::NoEq::{ n: 1 }, loose: l1, looses: [l1], ts: [], its: [], ot: Some([]) })
+  show_any(world, olib::Any::{ m: Map([("a", 2U)]), m1: Map([("k", 2U)]), no_eq: olib::NoEq::{ n: 2 }, loose: l2, looses: [l2], ts: [olib::NoEq::{ n: 3 }], its: [None], ot: Some([-0.0]) })
+  show_any(world, olib::Any::{ m: Map([]), m1: Map([]), no_eq: olib::NoEq::{ n: 1 }, loose: l2, looses: [l1], ts: [], its: [], ot: None })
+  0
+}
+EOF
+OA_WANT='{"id":"ii"} back tree
+{"first":4,"numA":8,"id":"i","tags":["a"],"one":null,"last":[1,2]} back tree
+{"numA":0,"id":"ii","one":2,"last":[]} back tree
+{} back
+{"d":-0.0} back
+{"at":{"x":-0.0}} back
+{"ds":[-0.0]} back
+{"d":1.5,"at":{"x":2.5},"ds":[3.5]} back
+[{"t":"P"},{"t":"P","nan":0.5},{"t":"Q"}]
+{} back
+{"m":{"a":2},"m1":{"k":2},"no_eq":{"n":2},"loose":{"n":2},"looses":[{"n":2}],"ts":[{"n":3}],"its":[null],"ot":[-0.0]} back
+{"m1":{},"loose":{"n":2},"ot":null} back'
+OUT=$(PION_STRICT_STUB=1 PION_CACHE_DIR="$W/cas_omit" "$PIONC" build --release -o "$W/oapp.exe" "$W/xp/oapp" 2>&1) ||
+  fail "omit_default PION_STRICT_STUB=1 --release build: $OUT"
+[ "$(out_of "$W/oapp.exe")" = "$OA_WANT" ] || fail "omit_default output: $(out_of "$W/oapp.exe")"
+STUB=$(grep -l 'pub struct Opt\[T\]' "$W/cas_omit"/sig/*.pionstub 2>/dev/null | head -1 || true)
+[ -n "$STUB" ] || fail "olib has no .pionstub"
+STUB_TXT=$(cat "$STUB")
+expect "$STUB_TXT" '#json(rename_all = "camelCase", omit_default)' "stub keeps a container omit_default"
+expect "$STUB_TXT" '#json(default = 0.0, omit_default)' "stub keeps a field omit_default"
+expect "$STUB_TXT" 'fn seven() -> Int {' "stub keeps what an omitted default reaches"
+if command -v node >/dev/null 2>&1; then
+  "$PIONC" build --target wasm32 -o "$W/oapp.wasm" "$W/xp/oapp" || fail "omit_default wasm32 build"
+  [ "$(out_of node "$ROOT_DIR/runtime/pion_wasm_rt.mjs" "$W/oapp.wasm")" = "$OA_WANT" ] || fail "omit_default wasm32 output"
+fi
+# Turning the attribute off in the library changes what dependents print.
+subst "$W/xp/olib/a.pion" '#json(rename_all = "camelCase", omit_default)' '#json(rename_all = "camelCase")'
+"$PIONC" build -o "$W/oapp2.exe" "$W/xp/oapp" || fail "rebuild without omit_default"
+expect "$(out_of "$W/oapp2.exe")" '{"first":null,"numA":7,"id":"ii"' "dependents see omit_default removed"
+# What `omit_default` left out reads back as it was, and so does the `null` of
+# data written before (`Kept`); without the attribute the output is as before
+# (`Old`). `ImmArray`: empty, nested, and an error in the middle of one names
+# the element, as for `Array`.
+write_toml iapp
+put "$W/xp/iapp/src/main.pion" <<'EOF'
+import "json"
+
+#derive(Json)
+#json(omit_default)
+struct Kept {
+  a : Option[Int]
+  #json(default = [])
+  xs : ImmArray[Int]
+  b : Option[ImmArray[Int]]
+}
+
+/// `==` decides here, so `None` is not taken for the default `Some(None)`.
+#derive(Json)
+struct Two {
+  #json(omit_default, default = Some(None))
+  o : Option[Option[Int]]
+}
+
+#derive(Json)
+struct Old {
+  a : Option[Int]
+  xs : ImmArray[Int]
+  b : Option[ImmArray[Int]]
+}
+
+#derive(Json)
+struct Cell {
+  n : Int
+  tags : ImmArray[String]
+}
+
+#derive(Json)
+struct Grid {
+  rows : ImmArray[ImmArray[Cell]]
+}
+
+fn kept(text : String) -> String {
+  let got : Result[Kept, json::DecodeError] = json::from_str(text)
+  match got {
+    Ok(v) => json::to_string(v) + " a=" + (if v.a.is_some() { "some" } else { "none" }) + " xs=" + v.xs.length().to_string() + " b=" + (if v.b.is_some() { "some" } else { "none" })
+    Err(e) => e.path() + ": " + e.reason
+  }
+}
+
+fn two(o : Option[Option[Int]]) -> String {
+  let t = json::to_string(Two::{ o: o })
+  let got : Result[Two, json::DecodeError] = json::from_str(t)
+  match got {
+    Ok(v) => t + (if v.o == o { " back" } else { " LOST" })
+    Err(e) => e.path() + ": " + e.reason
+  }
+}
+
+fn old(text : String) -> String {
+  let got : Result[Old, json::DecodeError] = json::from_str(text)
+  match got {
+    Ok(v) => json::to_string(v)
+    Err(e) => e.path() + ": " + e.reason
+  }
+}
+
+fn grid(text : String) -> String {
+  let got : Result[Grid, json::DecodeError] = json::from_str(text)
+  match got {
+    Ok(v) => json::to_string(v)
+    Err(e) => e.path() + ": " + e.reason
+  }
+}
+
+pub fn main(world : World) -> Int {
+  for t in ["{}", "{\"a\":null,\"xs\":[],\"b\":null}", "{\"b\":[]}", "{\"a\":1,\"xs\":[1,2],\"b\":[3]}", "{\"xs\":null}", "{\"xs\":[1,\"x\",3]}", "{\"b\":[1,2"] {
+    io_println(world, kept(t))
+  }
+  for t in ["{\"a\":null,\"xs\":[],\"b\":null}", "{\"xs\":[]}", "{\"a\":null}"] {
+    io_println(world, old(t))
+  }
+  for t in ["{\"rows\":[]}", "{\"rows\":[[],[{\"n\":1,\"tags\":[]},{\"n\":2,\"tags\":[\"a\",\"b\"]}]]}", "{\"rows\":[[{\"n\":1,\"tags\":[]}],[{\"n\":2,\"tags\":[\"a\",7]}]]}", "{\"rows\":[[{\"n\":1,\"tags\":[]},{\"tags\":[]}]]}", "{\"rows\":[[{\"n\":1,\"tags\":[]}]"] {
+    io_println(world, grid(t))
+  }
+  for o in [None, Some(None), Some(Some(3))] {
+    io_println(world, two(o))
+  }
+  0
+}
+EOF
+IA_WANT='{} a=none xs=0 b=none
+{} a=none xs=0 b=none
+{"b":[]} a=none xs=0 b=some
+{"a":1,"xs":[1,2],"b":[3]} a=some xs=2 b=some
+$.xs: expected array, found null
+$.xs[1]: expected integer (Int), found string
+$.b: expected '\'','\'' or '\'']'\'' in array
+{"a":null,"xs":[],"b":null}
+{"a":null,"xs":[],"b":null}
+$: missing key `xs`
+{"rows":[]}
+{"rows":[[],[{"n":1,"tags":[]},{"n":2,"tags":["a","b"]}]]}
+$.rows[1][0].tags[1]: expected string, found number
+$.rows[0][1]: missing key `n`
+$.rows: expected '\'','\'' or '\'']'\'' in array
+{"o":null} back
+{} back
+{"o":3} back'
+"$PIONC" build --release -o "$W/iapp.exe" "$W/xp/iapp" || fail "ImmArray and null build"
+[ "$(out_of "$W/iapp.exe")" = "$IA_WANT" ] || fail "ImmArray and null output: $(out_of "$W/iapp.exe")"
 # One file derives `Show` from `fmt`, a sibling file imports `alt` (another
 # `Show` provider) for something else: the merged `.pionstub` has both imports,
 # `// @pion-derive-imports` keeps the type's own, and under PION_STRICT_STUB=1

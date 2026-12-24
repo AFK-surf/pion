@@ -1311,7 +1311,7 @@ fn p_json_attr_err(p : Parser, sp : Span, msg : String, found : String, fixit : 
     sp,
     "E_DERIVE_ATTR",
     msg,
-    "`#json(rename = \"...\", default = <expr>, skip)`",
+    "`#json(rename = \"...\", default = <expr>, skip, omit_default)`",
     found,
     fixit,
   )
@@ -1384,6 +1384,7 @@ fn p_parse_member_json_attr(p : Parser, derive_json : Bool, is_field : Bool) -> 
     let mut rename : Option[String] = None
     let mut dflt : Option[Expr] = None
     let mut skip = false
+    let mut omit = false
     let mut bad = false
     while !p_list_eof(p, TRParen) {
       match p_peek_kind(p) {
@@ -1406,7 +1407,7 @@ fn p_parse_member_json_attr(p : Parser, derive_json : Bool, is_field : Bool) -> 
           "`" + raw
         }
       }
-      let allowed = if is_field { ["rename", "default", "skip"] } else { ["rename"] }
+      let allowed = if is_field { ["rename", "default", "skip", "omit_default"] } else { ["rename"] }
       let mut known = false
       let mut ai = 0
       while ai < allowed.length() {
@@ -1417,12 +1418,12 @@ fn p_parse_member_json_attr(p : Parser, derive_json : Bool, is_field : Bool) -> 
       }
       if !known {
         bad = true
-        let hint = if !is_field && (key == "default" || key == "skip") {
+        let hint = if !is_field && (key == "default" || key == "skip" || key == "omit_default") {
           "an enum variant only takes `rename`; remove `" + key + "`"
         } else {
           match find_closest_name(key, allowed, 2) {
             Some(c) => "did you mean `" + c + "`?"
-            None => "use " + (if is_field { "`rename`, `default` or `skip`" } else { "`rename`" })
+            None => "use " + (if is_field { "`rename`, `default`, `skip` or `omit_default`" } else { "`rename`" })
           }
         }
         p_json_attr_err(p, ksp, "unknown `#json` key `" + key + "` on a " + member, "`" + key + "`", hint)
@@ -1450,6 +1451,12 @@ fn p_parse_member_json_attr(p : Parser, derive_json : Bool, is_field : Bool) -> 
           p_json_attr_err(p, ksp, "duplicate `#json` key `skip`", "`skip`", "remove the repeated `skip`")
         }
         skip = true
+      } else if key == "omit_default" {
+        if omit {
+          bad = true
+          p_json_attr_err(p, ksp, "duplicate `#json` key `omit_default`", "`omit_default`", "remove the repeated `omit_default`")
+        }
+        omit = true
       } else {
         let seen = if key == "rename" { rename is Some(_) } else { dflt is Some(_) }
         if seen {
@@ -1517,18 +1524,18 @@ fn p_parse_member_json_attr(p : Parser, derive_json : Bool, is_field : Bool) -> 
       }
     }
     p_skip_semis(p)
-    if !bad && rename is None && dflt is None && !skip {
+    if !bad && rename is None && dflt is None && !skip && !omit {
       bad = true
       p_json_attr_err(
         p,
         sp,
         "empty `#json()` would be ignored",
         "`#json()`",
-        "write a key (`rename = \"...\"`, `default = <expr>`, `skip`) or remove `#json()`",
+        "write a key (`rename = \"...\"`, `default = <expr>`, `skip`, `omit_default`) or remove `#json()`",
       )
     }
     if !bad && out is None {
-      out = Some(JsonAttr::{ rename: rename, default_expr: dflt, skip: skip, span: sp })
+      out = Some(JsonAttr::{ rename: rename, default_expr: dflt, skip: skip, omit_default: omit, span: sp })
     }
   }
   out
@@ -1544,7 +1551,8 @@ fn p_type_expr_is_option(t : TypeExpr) -> Bool {
 
 ///|
 /// Per-type `#json` checks that need every member: `skip` without a value,
-/// and two members serialized under the same JSON key.
+/// `omit_default` where a missing key would not decode, and two members
+/// serialized under the same JSON key.
 fn p_check_json_keys_unique(
   p : Parser,
   cattr : Option[JsonContainerAttr],
@@ -1578,11 +1586,29 @@ fn p_check_json_keys_unique(
               "write `#json(skip, default = <expr>)`",
             )
           }
+          if a.omit_default {
+            p_json_attr_err(
+              p,
+              a.span,
+              "`#json(skip, omit_default)` on field `" + name + "`: a skipped field is never written, so there is nothing to omit",
+              "`omit_default` with `skip`",
+              "remove `omit_default`",
+            )
+          }
           continue
         }
         match a.rename {
           Some(r) => key = r
           None => ()
+        }
+        if a.omit_default && a.default_expr is None && i <= fields.length() && !p_type_expr_is_option(fields[i - 1].ty) {
+          p_json_attr_err(
+            p,
+            a.span,
+            "`#json(omit_default)` on field `" + name + "` has no value to omit: a missing key only decodes for an `Option[_]` field or one with `default = <expr>`",
+            "`omit_default` without `default`",
+            "add `default = <expr>`, make the field `Option[_]`, or remove `omit_default`",
+          )
         }
       }
       None => ()
@@ -1723,7 +1749,7 @@ fn p_json_cattr_err(p : Parser, sp : Span, msg : String, found : String, fixit :
     sp,
     "E_DERIVE_ATTR",
     msg,
-    "`#json(rename_all = \"...\", tag = \"...\", content = \"...\")` above a `#derive(Json)` struct or enum",
+    "`#json(rename_all = \"...\", tag = \"...\", content = \"...\", omit_default)` above a `#derive(Json)` struct or enum",
     found,
     fixit,
   )
@@ -1759,9 +1785,10 @@ fn p_json_cattr_sync(p : Parser) -> Unit {
 ///|
 /// The arguments of a container-level `#json(...)` (`#json` already read,
 /// `hash_sp` its `#`): `rename_all`, `tag` and `content`, each a non-empty
-/// plain UTF-8 string literal at most once. Fails closed: `None` after
-/// reporting anything else. Whether the keys fit the declaration (`tag` /
-/// `content` only on an enum) is checked once it is known.
+/// plain UTF-8 string literal, and the bare `omit_default`, each at most once.
+/// Fails closed: `None` after reporting anything else. Whether the keys fit
+/// the declaration (`tag` / `content` only on an enum, `omit_default` only on
+/// a struct) is checked once it is known.
 fn p_parse_container_json_attr(p : Parser, hash_sp : Span) -> Option[JsonContainerAttr] {
   if !p_match_kind_lparen(p) {
     p_json_cattr_err(
@@ -1773,10 +1800,11 @@ fn p_parse_container_json_attr(p : Parser, hash_sp : Span) -> Option[JsonContain
     )
     return None
   }
-  let allowed = ["rename_all", "tag", "content"]
+  let allowed = ["rename_all", "tag", "content", "omit_default"]
   let mut rename_all = ""
   let mut tag = ""
   let mut content = ""
+  let mut omit = false
   let mut bad = false
   let mut n = 0
   while !p_list_eof(p, TRParen) {
@@ -1808,7 +1836,7 @@ fn p_parse_container_json_attr(p : Parser, hash_sp : Span) -> Option[JsonContain
       } else {
         match find_closest_name(key, allowed, 2) {
           Some(c) => "did you mean `" + c + "`?"
-          None => "use `rename_all`, `tag` or `content`"
+          None => "use `rename_all`, `tag`, `content` or `omit_default`"
         }
       }
       p_json_cattr_err(p, ksp, "unknown `#json` key `" + key + "` on a type", "`" + key + "`", hint)
@@ -1829,6 +1857,12 @@ fn p_parse_container_json_attr(p : Parser, hash_sp : Span) -> Option[JsonContain
         }
         p_skip(p)
       }
+    } else if key == "omit_default" {
+      if omit {
+        bad = true
+        p_json_cattr_err(p, ksp, "duplicate `#json` key `omit_default`", "`omit_default`", "remove the repeated `omit_default`")
+      }
+      omit = true
     } else {
       let prev = if key == "rename_all" { rename_all } else if key == "tag" { tag } else { content }
       if prev.length() > 0 {
@@ -1907,7 +1941,7 @@ fn p_parse_container_json_attr(p : Parser, hash_sp : Span) -> Option[JsonContain
     }
   }
   if n == 0 {
-    p_json_cattr_err(p, hash_sp, "empty `#json()` would be ignored", "`#json()`", "write a key (`rename_all = \"...\"`, `tag = \"...\"`, `content = \"...\"`) or remove `#json()`")
+    p_json_cattr_err(p, hash_sp, "empty `#json()` would be ignored", "`#json()`", "write a key (`rename_all = \"...\"`, `tag = \"...\"`, `content = \"...\"`, `omit_default`) or remove `#json()`")
     return None
   }
   if bad {
@@ -1933,7 +1967,7 @@ fn p_parse_container_json_attr(p : Parser, hash_sp : Span) -> Option[JsonContain
     )
     return None
   }
-  Some(JsonContainerAttr::{ rename_all, tag, content, span: hash_sp })
+  Some(JsonContainerAttr::{ rename_all, tag, content, omit_default: omit, span: hash_sp })
 }
 
 ///|
@@ -2049,7 +2083,7 @@ fn p_parse_struct_decl(
       p_json_cattr_err(
         p,
         ca.span,
-        "`#json(" + (if ca.tag.length() > 0 { "tag" } else { "content" }) + " = ...)` only applies to an enum; a struct takes `rename_all`",
+        "`#json(" + (if ca.tag.length() > 0 { "tag" } else { "content" }) + " = ...)` only applies to an enum; a struct takes `rename_all` and `omit_default`",
         "`tag` / `content` on struct `" + name + "`",
         "remove `tag` / `content` (an enum variant with this struct as payload can be tagged instead)",
       )
@@ -2144,7 +2178,21 @@ fn p_parse_enum_decl(
       p_skip(p)
     }
   }
-  let cjson = if attrs.derive_json { attrs.json } else { None }
+  let mut cjson = if attrs.derive_json { attrs.json } else { None }
+  match cjson {
+    Some(ca) =>
+    if ca.omit_default {
+      p_json_cattr_err(
+        p,
+        ca.span,
+        "`#json(omit_default)` only applies to a struct; the payloads of enum `" + name + "` have no key to leave out",
+        "`omit_default` on enum `" + name + "`",
+        "remove `omit_default` (write it on the struct a variant carries instead)",
+      )
+      cjson = None
+    }
+    None => ()
+  }
   if attrs.derive_json {
     p_check_json_keys_unique(p, cjson, [], variants)
   }

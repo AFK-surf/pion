@@ -8,7 +8,8 @@ writes
                       {0, 1, 2 type parameters} x {fields using all / some of
                       them} x {field kind: plain, Option, Array, nested Array,
                       Array of Option, Option of Array, Map, Map of Array,
-                      tuples, Option of tuple, Array of tuple} x {element:
+                      tuples, Option of tuple, Array of tuple, ImmArray alone,
+                      nested, in an Option and in an Array} x {element:
                       Int, String, a derived struct, a type parameter}, plus
                       enums with such payloads; `main` round-trips every value
                       (encode -> decode -> encode, and `Show`) and prints
@@ -26,6 +27,7 @@ TOML = '[package]\nname = "%s"\nversion = "0.1.0"\n\n[dependencies]\njson = { st
 KINDS = [
     "{X}", "Option[{X}]", "Array[{X}]", "Array[Array[{X}]]", "Array[Option[{X}]]", "Option[Array[{X}]]",
     "Map[String, {X}]", "Map[String, Array[{X}]]", "({X}, Int)", "Option[({X}, String)]", "Array[(Int, {X})]",
+    "ImmArray[{X}]", "ImmArray[ImmArray[{X}]]", "Option[ImmArray[{X}]]", "Array[ImmArray[Option[{X}]]]",
 ]
 CONCRETE = {"A": "Int", "B": "String"}
 
@@ -41,8 +43,8 @@ def value(t):
         return 'Item::{ id: 1, name: "n" }'
     if t.startswith("Option[") and t.endswith("]"):
         return "Some(" + value(t[7:-1]) + ")"
-    if t.startswith("Array[") and t.endswith("]"):
-        v = value(t[6:-1])
+    if (t.startswith("Array[") or t.startswith("ImmArray[")) and t.endswith("]"):
+        v = value(t[t.index("[") + 1 : -1])
         return "[" + v + ", " + v + "]"
     if t.startswith("Map[String, ") and t.endswith("]"):
         inner = t[12:-1]
@@ -181,6 +183,16 @@ ATTR_CASES = [
     ("skip_dup", 'struct S {\n  #json(skip, skip, default = 0)\n  a : Int\n}', "E_DERIVE_ATTR"),
     ("skip_unsupported_ok", 'struct S {\n  a : Int\n  #json(skip, default = Bytes::new(0))\n  raw : Bytes\n}', "ok"),
     ("skip_float_ok", 'struct S {\n  a : Int\n  #json(skip, default = 0.0f)\n  f : Float\n}', "ok"),
+    ("omit_option_ok", 'struct S {\n  #json(omit_default)\n  a : Option[Int]\n}', "ok"),
+    ("omit_default_ok", 'struct S {\n  #json(omit_default, default = 1)\n  a : Int\n}', "ok"),
+    ("omit_imm_ok", 'struct S {\n  #json(omit_default, default = [])\n  a : ImmArray[Int]\n}', "ok"),
+    ("omit_nodefault", 'struct S {\n  #json(omit_default)\n  a : Int\n}', "E_DERIVE_ATTR"),
+    ("omit_dup", 'struct S {\n  #json(omit_default, omit_default)\n  a : Option[Int]\n}', "E_DERIVE_ATTR"),
+    ("omit_value", 'struct S {\n  #json(omit_default = true)\n  a : Option[Int]\n}', "E_DERIVE_ATTR"),
+    ("omit_skip", 'struct S {\n  a : Int\n  #json(skip, omit_default)\n  b : Option[Int]\n}', "E_DERIVE_ATTR"),
+    ("omit_variant", 'enum S {\n  #json(omit_default)\n  On\n}', "E_DERIVE_ATTR"),
+    ("omit_no_eq", 'struct S {\n  #json(omit_default, default = Map([]))\n  a : Map[String, Int]\n}', "ok"),
+    ("omit_no_eq_option_ok", 'struct S {\n  #json(omit_default)\n  a : Option[Map[String, Int]]\n}', "ok"),
     ("skip_variant", 'enum S {\n  #json(skip)\n  On\n}', "E_DERIVE_ATTR"),
     ("empty", 'struct S {\n  #json()\n  a : Int\n}', "E_DERIVE_ATTR"),
     ("bare", 'struct S {\n  #json\n  a : Int\n}', "E_DERIVE_ATTR"),
@@ -188,6 +200,7 @@ ATTR_CASES = [
     ("two_attrs", 'struct S {\n  #json(rename = "x")\n  #json(skip, default = 1)\n  a : Int\n}', "E_DERIVE_ATTR"),
     ("other_attr", 'struct S {\n  #verify\n  a : Int\n}', "E_DERIVE_ATTR"),
     ("unsupported_field", 'struct S {\n  f : Float\n}', "E_DERIVE_UNSUPPORTED"),
+    ("unsupported_fixed", 'struct S {\n  f : FixedArray[Int]\n}', "E_DERIVE_UNSUPPORTED"),
     ("map_int_key", 'struct S {\n  m : Map[Int, Int]\n}', "E_DERIVE_UNSUPPORTED"),
 ]
 NO_DERIVE = [("json_without_derive", 'struct S {\n  #json(rename = "x")\n  a : Int\n}', "E_DERIVE_ATTR")]
