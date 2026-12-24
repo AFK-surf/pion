@@ -12458,9 +12458,11 @@ test "inline struct Option[8B] SSA, negatives, and Wasm32 layout" {
     }
     // Escaping reads must box into a valid Option value.
     let er = pir_test_extract_fn_ssa(ssa, "fn_esc_ret(")
-    assert_true(er.contains("$pion_none_hdr") && (pqt_has_box(er) || er.contains("pion_alloc") || er.contains("w_box2")), lbl + " esc_ret must box:\n" + er)
+    assert_true(er.contains("$pion_none_hdr") && er.contains("call $__pion_opt8_box(") && !pqt_has_box(er), lbl + " esc_ret must box through the shared helper:\n" + er)
     let ew = pir_test_extract_fn_ssa(ssa, "fn_esc_whole(")
-    assert_true(ew.contains("$pion_none_hdr") && (pqt_has_box(ew) || ew.contains("pion_alloc") || ew.contains("w_box2")), lbl + " esc_whole must box:\n" + ew)
+    assert_true(ew.contains("$pion_none_hdr") && ew.contains("call $__pion_opt8_box(") && !pqt_has_box(ew), lbl + " esc_whole must box through the shared helper:\n" + ew)
+    let bx = pir_test_extract_fn_ssa(ssa, "function l $__pion_opt8_box(")
+    assert_true(ssa.split("function l $__pion_opt8_box(").length() == 2 && bx.contains(if lbl == "native" { "call $pion_box2_m0005(l 1, l %v)" } else { "call $__pion_rtw2_box2(w 5, l 1, l %v)" }), lbl + " one box helper per unit:\n" + bx)
     // P0 regression: reboxed LField must emit owned +1 directly (never drop_temps before rc_inc or deferred rc_inc).
     for fn_name in ["let_imm_keep", "let_imm_nowrite", "let_mut_f4", "let_mut_nowrite", "pick_ite_ret", "pick_match_ret", "pick_ite_local", "pick_match_local", "pick_bool_match_local", "pick_ite_borrow", "tco_opt"] {
       let f = pir_test_extract_fn_ssa(ssa, "fn_" + fn_name + "(")
@@ -12491,6 +12493,80 @@ test "inline struct Option[8B] SSA, negatives, and Wasm32 layout" {
     }
     assert_true(mvo.length() > 0 && mvo_ok && !mvo.contains("pion_alloc_uninit(w 16, w 4, l 0)"), lbl + " mk_valopt must box Option inside 8 B val struct:\n" + mvo)
   }
+}
+
+///|
+test "inline struct Option[8B]: struct update block copy, tag-only match, shared box helper" {
+  // Slots: a 0, x 1-2, b 3, c 4, y 5-6, d 7, e 8, z 9-10, f 11, g 12 (104 B); RC slots {0, 3, 8} = 265.
+  let src =
+    #|pub struct Big { a : String; x : Option[Double]; b : Array[Int]; c : Int; y : Option[Int64]; d : Int; e : String; z : Option[(Int, Int)]; f : Int; g : Int }
+    #|pub struct Mid { x : Option[Double]; a : String; c : Int; b : String; d : Int }
+    #|pub struct One { x : Option[Double]; c : Int; a : String; d : Int; e : Int }
+    #|pub struct Few { x : Option[Double]; a : String; b : String }
+    #|pub fn big_clone(p : Big) -> Big { Big::{ ..p } }
+    #|pub fn big_set(p : Big, n : Int) -> Big { Big::{ ..p, b: [n] } }
+    #|pub fn big_none(p : Big) -> Big { Big::{ ..p, y: None } }
+    #|pub fn mid_set(p : Mid, n : Int) -> Mid { Mid::{ ..p, c: n } }
+    #|pub fn one_set(p : One, n : Int) -> One { One::{ ..p, c: n } }
+    #|pub fn few_set(p : Few, s : String) -> Few { Few::{ ..p, a: s } }
+    #|pub fn t_none(p : Big) -> Int { if p.x is None { 1 } else { 2 } }
+    #|pub fn t_some(p : Big) -> Int { if p.y is Some(_) { 1 } else { 2 } }
+    #|pub fn t_match(p : Big) -> Int { match p.x { None => 1; _ => 2 } }
+    #|pub fn t_bind(p : Big) -> Double { match p.x { Some(v) => v; None => 0.0 } }
+    #|pub fn mk(n : Int) -> Big { Big::{ a: n.to_string(), x: None, b: [n], c: n, y: None, d: n, e: "e", z: None, f: n, g: n } }
+    #|pub fn t_temp(f : (Int) -> Big, n : Int) -> Int { if f(n).x is None { 1 } else { 2 } }
+    #|pub fn t_cell(p : Big) -> Int { let mut b = p; let f = fn() -> Unit { b = mk(2) }; f(); if b.x is None { 1 } else { 2 } }
+    #|pub fn read(p : Big) -> Option[Double] { p.x }
+  let prev = qbe_pir_is_enabled()
+  qbe_set_pir_enabled(true)
+  let cr = check_source_files_full("iopt8u", ["iopt8u.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let nat = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "amd64_sysv").ssa
+  let wasm = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "wasm32").ssa
+  let prof = emit_qbe_package_multi_entry_target_opts_syms(cr.pkg, cr.tc, false, false, [], false, "", "", true, 0, true, prof_sites=true).ssa
+  let plain = check_source_files_full("iopt8n", ["iopt8n.pion"], ["pub struct P { a : Option[Int]; b : String }\npub fn read(p : P) -> Option[Int] { p.a }\n"])
+  let none_nat = emit_qbe_package_with_tc_target(plain.pkg, plain.tc, true, "amd64_sysv").ssa
+  qbe_set_pir_enabled(prev)
+  let of = fn(ssa : String, f : String) -> String { pir_test_extract_fn_ssa(ssa, "$pion_fn_" + f + "(") }
+  for pair in [("native", nat, "call $pion_rc_inc_mask(l %t", "call $memcpy(l %t", ", l %p0, l 104)"), ("wasm32", wasm, "call $__pion_rtw2_rc_inc_mask(l %t", "blit %p0, %t", ", 104\n")] {
+    let (lbl, ssa, mask, copy, copy_end) = pair
+    let bc = of(ssa, "big_clone")
+    assert_true(bc.contains(copy) && bc.contains(copy_end) && !bc.contains("loadl") && bc.contains(mask) && bc.contains(", l 265)"), lbl + " big_clone:\n" + bc)
+    // The replaced `b` (slot 3) is owned: slots 0 and 8 only.
+    let bs = of(ssa, "big_set")
+    assert_true(bs.contains(copy) && !bs.contains("loadl %p0") && bs.contains(mask) && bs.contains(", l 257)"), lbl + " big_set:\n" + bs)
+    // Both words of the replaced `y` (+40, +48) are written over the copy.
+    let bn = of(ssa, "big_none")
+    assert_true(bn.contains(copy) && bn.contains(", 40\n") && bn.contains(", 48\n") && bn.split("storel 0, ").length() == 3 && bn.contains(", l 265)"), lbl + " big_none:\n" + bn)
+    let os = of(ssa, "one_set")
+    if lbl == "native" {
+      // One retained slot: a direct retain, no mask call.
+      assert_true(!os.contains("memcpy") && !os.contains("rc_inc_mask") && os.split(" =l loadl ").length() == 6 && os.split("$pion_rc_inc(").length() == 2, "one_set:\n" + os)
+      let ms = of(ssa, "mid_set")
+      assert_true(!ms.contains("memcpy") && ms.split(" =l loadl ").length() == 6 && ms.contains(mask) && ms.contains(", l 20)"), "mid_set:\n" + ms)
+    } else {
+      assert_true(!os.contains("blit") && !os.contains("rc_inc_mask"), "wasm32 one_set keeps the per-field path:\n" + os)
+    }
+    let fs = of(ssa, "few_set")
+    assert_true(!fs.contains(copy) && !fs.contains("rc_inc_mask"), lbl + " few_set keeps the per-field path:\n" + fs)
+    for f in ["t_none", "t_some", "t_match"] {
+      let s = of(ssa, f)
+      assert_true(s.length() > 0 && !s.contains("alloc8") && !s.contains("storel") && !s.contains("$pion_rc_"), lbl + " " + f + " must test the field in place:\n" + s)
+    }
+    assert_true(of(ssa, "t_bind").contains("alloc8 16"), lbl + " t_bind keeps its snapshot")
+    // A temporary base is evaluated once, tested in place and released in the arm taken.
+    let tt = of(ssa, "t_temp")
+    assert_true(!tt.contains("alloc8") && tt.split("(l %p0, l %t").length() == 2 && tt.split("$pion_rc_dec").length() == 3, lbl + " t_temp:\n" + tt)
+    // A base retained only for the read (a captured `let mut`): both words leave it before the release.
+    let tc = of(ssa, "t_cell").split("rc_inc(")
+    let held = tc[tc.length() - 1].split("rc_dec(")[0]
+    assert_true(tc.length() > 1 && held.split(" =l loadl ").length() == 3 && held.split("storel ").length() == 3, lbl + " t_cell:\n" + of(ssa, "t_cell"))
+  }
+  // `--profile=rc` retains each copied slot in place, at its byte offset.
+  let pc = of(prof, "big_clone")
+  assert_true(pc.contains("memcpy") && !pc.contains("rc_inc_mask") && pc.split("$pion_rc_inc").length() == 4 && pc.contains(", 24\n") && pc.contains(", 64\n"), pc)
+  assert_true(!prof.contains("__pion_opt8_box") && !none_nat.contains("__pion_opt8_box"), "no helper under site profiling or without such a field")
+  assert_true(emit_wasm_from_ssa(wasm).length() > 8, "Wasm32 binary must build")
 }
 
 ///|

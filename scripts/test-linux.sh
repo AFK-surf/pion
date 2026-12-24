@@ -1124,6 +1124,8 @@ PATH="$ORIG_PATH" sh "$ROOT_DIR/scripts/test-tv.sh" "$PIONC" "$OUT_DIR/qbe"  # s
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/soundness/run_mutations.sh" "$PIONC" "$OUT_DIR/qbe"  # shard 1
 # Concrete enums storing 2..=8-word 0-RC `val struct` fields inline (SSA layout, 0 key boxes under --profile=alloc, ASan/LSan + Wasm32).
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/inline_pod_enum_payload/run_e2e.sh" "$PIONC"  # shard 0
+# Structs with inline `Option[8B]` fields: `..b` block copies, tag-only tests and escaping reads (`Weak` probes, --profile, ASan/LSan + Wasm32).
+PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/inline_option_fields/run_e2e.sh" "$PIONC"  # shard 0
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/diag_compile/run_e2e.sh" "$PIONC"  # shard 0
 # E2E: `[dev-dependencies]` (test-only loading, production exclusion, E_DEV_DEPENDENCY_IMPORT, pion.lock, add --dev/update/remove).
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p_dev_dependencies/run_e2e.sh" "$PIONC"  # shard 0
