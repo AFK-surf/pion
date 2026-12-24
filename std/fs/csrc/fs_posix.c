@@ -29,6 +29,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/file.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <sys/types.h>
@@ -39,6 +40,7 @@
 #include "fs_scratch.h"
 #include "fs_list.h"
 #include "fs_lock_range.h"
+#include "fs_shared_map.h"
 
 #ifdef __APPLE__
 #include <copyfile.h>
@@ -1572,6 +1574,49 @@ int32_t pion_fs_std_lock_owner(int64_t h, int64_t *out_pid, char *err_buf, int32
         return -1;
     }
     return pion_fs_std_lock_owner_range(h, 0, 0, 0, out_pid, err_buf, err_cap);
+}
+
+/* ---- shared mappings ---------------------------------------------------- */
+
+/* The address of byte `offset` of the file, mapped readable, writable and
+ * shared for `len` bytes, or 0 on error. The kernel wants a page boundary, so
+ * the mapping starts at the one at or before `offset`. Opens, duplicates and
+ * closes no descriptor (closing one would drop the process's record locks). */
+int64_t pion_fs_std_map_shared(int64_t h, int64_t offset, int32_t len, char *err_buf, int32_t err_cap) {
+    if (h < 0 || !fs_map_range_ok(offset, len)) {
+        set_err(err_buf, err_cap, PION_IOERR_INVALID_INPUT, h < 0 ? fs_map_closed : fs_map_range);
+        return 0;
+    }
+    struct stat st;
+    if (fstat((int)h, &st) != 0) {
+        set_errno_err(err_buf, err_cap, "fstat failed", errno);
+        return 0;
+    }
+    if (!S_ISREG(st.st_mode)) {
+        set_err(err_buf, err_cap, PION_IOERR_INVALID_INPUT, fs_map_kind);
+        return 0;
+    }
+    if (st.st_size < offset + len) {
+        set_err(err_buf, err_cap, PION_IOERR_UNEXPECTED_EOF, fs_map_short);
+        return 0;
+    }
+    int64_t skew = offset & (sysconf(_SC_PAGESIZE) - 1);
+    void *p = mmap(NULL, (size_t)(len + skew), PROT_READ | PROT_WRITE, MAP_SHARED, (int)h, (off_t)(offset - skew));
+    if (p == MAP_FAILED) {
+        set_errno_err(err_buf, err_cap, "mmap failed", errno);
+        return 0;
+    }
+    return (int64_t)((uintptr_t)p + (uintptr_t)skew);
+}
+
+/* `at` and `len` as `pion_fs_std_map_shared` returned and took them. */
+int32_t pion_fs_std_unmap(int64_t at, int32_t len, char *err_buf, int32_t err_cap) {
+    int64_t skew = at & (sysconf(_SC_PAGESIZE) - 1);
+    if (munmap((void *)(uintptr_t)(at - skew), (size_t)(len + skew)) != 0) {
+        set_errno_err(err_buf, err_cap, "munmap failed", errno);
+        return -1;
+    }
+    return 0;
 }
 
 /* ---- atomic exchange, symlinks ------------------------------------------ */

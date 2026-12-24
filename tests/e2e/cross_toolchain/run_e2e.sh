@@ -355,11 +355,12 @@ PYEOF
     done
     # Unwind-table default, one assertion per row of
     # language (C / C++ / ObjC++) x target (this host; Linux glibc / musl and
-    # Windows through a Zig stand-in) x mode (debug / release / release
+    # Windows through a Zig stand-in, Windows also with each ABI) x mode (debug / release / release
     # --profile (host only) / the package's own -funwind-tables / -fsanitize=address):
-    # only release builds of plain C for non-Windows targets get the
-    # runtime's flags (scripts/build-runtime.sh: Linux -fno-unwind-tables
-    # -fno-asynchronous-unwind-tables, macOS -fno-asynchronous-unwind-tables).
+    # only release builds of plain C get the runtime's flags
+    # (scripts/build-runtime.sh: Linux and x86_64 MinGW -fno-unwind-tables
+    # -fno-asynchronous-unwind-tables, macOS -fno-asynchronous-unwind-tables),
+    # and none for the MSVC ABI and Windows ARM64.
     MX="$OL/mx"
     mkdir -p "$MX/csrc"
     printf 'int mx_c(void) { return 1; }\n' > "$MX/csrc/g.c"
@@ -378,9 +379,12 @@ FCEOF
 import os, subprocess, sys
 pionc, template, fake, host = sys.argv[1:5]
 UNW = {"linux": ["-fno-unwind-tables", "-fno-asynchronous-unwind-tables"], "apple": ["-fno-asynchronous-unwind-tables"]}
+UNW["mingw"] = UNW["linux"]
 host_kind = "apple" if host.endswith("_apple") else "linux"
 targets = [("host", host_kind, []), ("amd64_sysv-gnu.2.28", "linux", ["--target", "amd64_sysv-gnu.2.28"]),
-           ("arm64-musl", "linux", ["--target", "arm64-musl"]), ("amd64_win", "windows", ["--target", "amd64_win"])]
+           ("arm64-musl", "linux", ["--target", "arm64-musl"]), ("amd64_win", "mingw", ["--target", "amd64_win"]),
+           ("amd64_win mingw", "mingw", ["--target", "amd64_win"]), ("amd64_win msvc", "msvc", ["--target", "amd64_win"]),
+           ("arm64_win mingw", "msvc", ["--target", "arm64_win"])]
 modes = [("debug", [], []), ("release", ["--release"], []), ("release --profile", ["--release", "--profile"], []),
          ("own -funwind-tables", ["--release"], ["-funwind-tables"]), ("-fsanitize=address", ["--release"], ["-fsanitize=address"])]
 from concurrent.futures import ThreadPoolExecutor
@@ -397,6 +401,8 @@ def check(row):
     env = dict(os.environ, MX_LOG=log, PION_ZIG=fake, PION_CACHE_DIR=os.path.join(mx, "cas"))
     if tname == "host":
         env.update(CC=fake, CXX=fake)
+    if " " in tname:
+        env.update(CC=fake, CXX=fake, PION_WIN_ABI=tname.split()[1])
     subprocess.run([pionc, "build"] + margs + targs + ["-o", os.path.join(mx, "o"), mx], env=env,
                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     seen = {}
@@ -407,7 +413,7 @@ def check(row):
             seen[os.path.basename(src)] = [x for x in t if "unwind-tables" in x and x not in own]
     for src, lang in (("g.c", "C"), ("x.cc", "C++"), ("y.mm", "ObjC++")):
         assert src in seen, (tname, mname, src, "not compiled")
-        want = UNW.get(tkind, []) if (lang == "C" and margs and not own and tkind != "windows") else []
+        want = UNW.get(tkind, []) if (lang == "C" and margs and not own) else []
         assert seen[src] == want, (tname, mname, lang, seen[src], want)
     return len(seen)
 

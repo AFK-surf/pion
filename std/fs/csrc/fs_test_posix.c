@@ -8,6 +8,7 @@
 #include <stdint.h>
 #include <time.h>
 #include <stdio.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <errno.h>
@@ -151,4 +152,10 @@ int32_t pion_fs_test_umask(void) {
 int32_t pion_fs_test_delete_pending_vs_denied(const char *dir) {
     (void)dir;
     return 0;
+}
+
+/* Whether the page holding `at` is mapped. */
+int32_t pion_fs_test_is_mapped(int64_t at) {
+    int64_t page = sysconf(_SC_PAGESIZE);
+    return msync((void *)(uintptr_t)(at & ~(page - 1)), (size_t)page, MS_ASYNC) == 0;
 }

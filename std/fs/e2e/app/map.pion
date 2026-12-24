@@ -1,0 +1,276 @@
+///| Two processes on one shared file mapping: the peers `ping` / `pong` and
+///| `hdr-write` / `hdr-read`, which `std/fs/e2e/map_peer.c` implements too, so
+///| map_stress.sh pairs Pion with Pion and Pion with C. The range is the second
+///| 32 KiB of the file, as a wal-index region that starts in the middle of a
+///| Windows 64 KiB unit:
+///|     0  header, copy 1 (12 words)        48  header, copy 2
+///|    96  payload the header announces (4 words)
+///|   128  stop: the reader is done
+///|   132  ping (u32)   136  pong (u32)   140  ping's u16   142  pong's u16
+///|   144  ping's block (16 bytes)        160  pong's block
+import "fs"
+import "ioerr"
+
+let MAP_AT : Int64 = 32768L
+
+let MAP_LEN : Int = 32768
+
+let HDR : Int = 48
+
+let PAYLOAD : Int = 96
+
+let STOP : Int = 128
+
+let ROUNDS : Int = 300
+
+fn open_rw(w : World, path : String) -> fs::File {
+  mustf(fs::open(w, path, fs::OpenOptions::{ ..fs::open_options(), write: true, create: true }), "open " + path)
+}
+
+fn map_peer(w : World, path : String) -> fs::SharedMap {
+  let f = open_rw(w, path)
+  let m = mustf(fs::map_shared(w, f, MAP_AT, MAP_LEN), "map_shared")
+  mustf(fs::close(w, f), "close")
+  m
+}
+
+/// `map-init PATH`: a new file of both regions, all zero.
+fn tool_map_init(w : World, path : String) -> Unit {
+  let f = open_rw(w, path)
+  mustf(fs::set_len(w, f, 0L), "set_len")
+  mustf(fs::set_len(w, f, MAP_AT + MAP_LEN.to_int64()), "set_len")
+  mustf(fs::close(w, f), "close")
+}
+
+/// Runs `ready` until it holds; a peer that died must not hang the test.
+fn await_peer(w : World, what : String, ready : () -> Bool) -> Unit {
+  let deadline = clock_monotonic_us() + 30000000L
+  let mut n = 0
+  while !ready() {
+    n = n + 1
+    if n % 5000 == 0 {
+      check(clock_monotonic_us() < deadline, what + ": the peer does not answer")
+      sleep_ms(w, 1)
+    }
+  }
+}
+
+/// Word `i` of a block that belongs to number `n`: no two numbers share one.
+fn block_word(n : Int, i : Int) -> Int {
+  n * 16 + i
+}
+
+fn fill(b : Bytes, n : Int) -> Unit {
+  let mut i = 0
+  while i * 4 < b.length() {
+    b.write_i32_le(i * 4, block_word(n, i))
+    i = i + 1
+  }
+}
+
+fn is_filled(b : Bytes, n : Int) -> Bool {
+  let mut i = 0
+  while i * 4 < b.length() {
+    if b.read_i32_le(i * 4) != block_word(n, i) {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+/// `map-peer ping|pong PATH`: they take turns, each checking what the other
+/// wrote before the word that hands over.
+fn tool_ping_pong(w : World, path : String, ping : Bool) -> Unit {
+  let m = map_peer(w, path)
+  let (mine, theirs) = if ping { (0, 1) } else { (1, 0) }
+  let block = Bytes::new(16)
+  let mut n = 1
+  while n <= ROUNDS {
+    if ping {
+      say(w, m, mine, n, block)
+    }
+    let want = n.reinterpret_as_uint()
+    await_peer(w, "ping-pong", fn() { fs::map_load_u32(w, m, 132 + 4 * theirs) == want })
+    fs::map_read(w, m, 144 + 16 * theirs, block, 0, 16)
+    check(is_filled(block, n), "block of round " + n.to_string())
+    check(fs::map_load_u16(w, m, 140 + 2 * theirs) == 65535 - n, "u16 of round " + n.to_string())
+    if !ping {
+      say(w, m, mine, n, block)
+    }
+    n = n + 1
+  }
+  mustf(fs::unmap(w, m), "unmap")
+}
+
+fn say(w : World, m : fs::SharedMap, who : Int, n : Int, block : Bytes) -> Unit {
+  fill(block, n)
+  fs::map_write(w, m, 144 + 16 * who, block, 0, 16)
+  fs::map_store_u16(w, m, 140 + 2 * who, 65535 - n)
+  fs::map_store_u32(w, m, 132 + 4 * who, n.reinterpret_as_uint())
+}
+
+/// `walIndexWriteHdr` of SQLite: copy 2, barrier, copy 1.
+fn hdr_write(w : World, m : fs::SharedMap, hdr : Bytes) -> Unit {
+  fs::map_write(w, m, HDR, hdr, 0, HDR)
+  fs::memory_barrier()
+  fs::map_write(w, m, 0, hdr, 0, HDR)
+}
+
+/// `walIndexTryHdr` of SQLite: copy 1, barrier, copy 2.
+fn hdr_read(w : World, m : fs::SharedMap, h1 : Bytes, h2 : Bytes) -> Bool {
+  fs::map_read(w, m, 0, h1, 0, HDR)
+  fs::memory_barrier()
+  fs::map_read(w, m, HDR, h2, 0, HDR)
+  h1 == h2
+}
+
+/// `map-peer hdr-write PATH`: header after header until the reader is done.
+fn tool_hdr_write(w : World, path : String) -> Unit {
+  let m = map_peer(w, path)
+  let hdr = Bytes::new(HDR)
+  let payload = Bytes::new(16)
+  let deadline = clock_monotonic_us() + 60000000L
+  let mut n = 1
+  while fs::map_load_u32(w, m, STOP) == 0U {
+    fill(payload, n)
+    fill(hdr, n)
+    fs::map_write(w, m, PAYLOAD, payload, 0, 16)
+    hdr_write(w, m, hdr)
+    if n % 4096 == 0 {
+      check(clock_monotonic_us() < deadline, "hdr-write: the reader does not finish")
+    }
+    // Leave the reader a moment without a write.
+    let mut i = 0
+    while i < n % 64 {
+      let _ = fs::map_load_u32(w, m, STOP)
+      i = i + 1
+    }
+    n = n + 1
+  }
+  mustf(fs::unmap(w, m), "unmap")
+}
+
+/// `map-peer hdr-read PATH`: a header whose copies agree must come whole from
+/// one write, without a checksum to help (every word names its write), and the
+/// payload written before it must be there. Prints what it saw.
+fn tool_hdr_read(w : World, path : String) -> Unit {
+  let m = map_peer(w, path)
+  let h1 = Bytes::new(HDR)
+  let h2 = Bytes::new(HDR)
+  let payload = Bytes::new(16)
+  let deadline = clock_monotonic_us() + 30000000L
+  let mut accepted = 0
+  let mut refused = 0
+  let mut distinct = 0
+  let mut last = 0
+  let mut torn = 0
+  while accepted < 200000 || distinct < 50 {
+    if (accepted + refused) % 4096 == 4095 {
+      check(clock_monotonic_us() < deadline, "hdr-read: the writer does not write")
+    }
+    if hdr_read(w, m, h1, h2) {
+      accepted = accepted + 1
+      let n = h1.read_i32_le(0) / 16
+      if n > 0 {
+        fs::memory_barrier()
+        fs::map_read(w, m, PAYLOAD, payload, 0, 16)
+        if n < last || !is_filled(h1, n) || !payload_since(payload, n) {
+          torn = torn + 1
+        }
+        if n != last {
+          distinct = distinct + 1
+        }
+        last = n
+      }
+    } else {
+      refused = refused + 1
+    }
+  }
+  fs::map_store_u32(w, m, STOP, 1U)
+  mustf(fs::unmap(w, m), "unmap")
+  let seen = accepted.to_string() + " headers accepted (" + distinct.to_string() + " different), " + refused.to_string() + " refused, " + torn.to_string() + " torn"
+  io_println(w, seen)
+  check(torn == 0, seen)
+}
+
+/// The payload may already be a later one, never an earlier one.
+fn payload_since(b : Bytes, n : Int) -> Bool {
+  let mut i = 0
+  while i < 4 {
+    if b.read_i32_le(i * 4) < block_word(n, i) {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+fn tool_map_peer(w : World, role : String, path : String) -> Unit {
+  if role == "ping" || role == "pong" {
+    tool_ping_pong(w, path, role == "ping")
+  } else if role == "hdr-write" {
+    tool_hdr_write(w, path)
+  } else if role == "hdr-read" {
+    tool_hdr_read(w, path)
+  } else {
+    panic("map-peer: unknown role " + role)
+  }
+}
+
+/// `map-misuse CASE PATH`: must end in a panic.
+fn tool_map_misuse(w : World, what : String, path : String) -> Unit {
+  let f = open_rw(w, path)
+  mustf(fs::set_len(w, f, 8192L), "set_len")
+  let m = mustf(fs::map_shared(w, f, 4096L, 4096), "map_shared")
+  let b = Bytes::new(8)
+  if what == "past-end" {
+    let _ = fs::map_load_u32(w, m, 4096)
+  } else if what == "before-start" {
+    let _ = fs::map_load_u32(w, m, -4)
+  } else if what == "store-past-end" {
+    fs::map_store_u16(w, m, 4096, 1)
+  } else if what == "unaligned-u32" {
+    let _ = fs::map_load_u32(w, m, 2)
+  } else if what == "unaligned-u16" {
+    fs::map_store_u16(w, m, 1, 1)
+  } else if what == "u16-value" {
+    fs::map_store_u16(w, m, 0, 65536)
+  } else if what == "copy-past-end" {
+    fs::map_write(w, m, 4089, b, 0, 8)
+  } else if what == "copy-overflow" {
+    fs::map_read(w, m, 2147483647, b, 0, 8)
+  } else if what == "copy-past-buffer" {
+    fs::map_read(w, m, 0, b, 1, 8)
+  } else if what == "copy-negative" {
+    fs::map_write(w, m, 0, b, 0, -1)
+  } else if what == "read-only-buffer" {
+    match fs_mmap_ro(path) {
+      Ok(ro) => fs::map_read(w, m, 0, ro, 0, 8)
+      Err(e) => io_println(w, "fs_mmap_ro: " + e)
+    }
+  } else if what == "after-unmap" {
+    mustf(fs::unmap(w, m), "unmap")
+    let _ = fs::map_load_u32(w, m, 0)
+  } else if what == "copy-after-unmap" {
+    mustf(fs::unmap(w, m), "unmap")
+    fs::map_write(w, m, 0, b, 0, 0)
+  }
+  io_println(w, "map-misuse " + what + ": not refused")
+}
+
+/// `try-range PATH` / `try-lock PATH`: whether this process gets the lock.
+fn tool_try(w : World, path : String, range : Bool) -> Unit {
+  let f = open_rw(w, path)
+  let got = mustf(if range { fs::try_lock_range(w, f, 120L, 8L) } else { fs::try_lock(w, f) }, "try lock")
+  io_println(w, if got { "free" } else { "held" })
+}
+
+/// `map-bump PATH`: adds one to word 0 as it sees it, unmaps and exits.
+fn tool_map_bump(w : World, path : String) -> Unit {
+  let m = map_peer(w, path)
+  let v = fs::map_load_u32(w, m, 0) + 1U
+  fs::map_store_u32(w, m, 0, v)
+  mustf(fs::unmap(w, m), "unmap")
+  io_println(w, v.to_string())
+}

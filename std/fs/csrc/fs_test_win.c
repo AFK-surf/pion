@@ -567,4 +567,10 @@ done:
     return rc;
 }
 
+/* Whether the page holding `at` is mapped. */
+int32_t pion_fs_test_is_mapped(int64_t at) {
+    MEMORY_BASIC_INFORMATION mi;
+    return VirtualQuery((void *)(uintptr_t)at, &mi, sizeof mi) != 0 && mi.State == MEM_COMMIT;
+}
+
 #endif

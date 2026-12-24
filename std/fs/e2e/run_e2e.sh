@@ -4,7 +4,7 @@ set -eu
 # std/fs cross-process E2E (Linux, macOS, Windows MSYS2). Steps 1-6 live in
 # std/fs/e2e/app/main_test.pion as `test "..." (w : World)` blocks that drive
 # the package's own executable (`[test] build_bin = true`) through std/cmdtest;
-# steps 7-15 are driven below.
+# steps 7-17 are driven below.
 PIONC="${1:-}"
 if [ -z "$PIONC" ] || [ ! -x "$PIONC" ]; then
   echo "usage: $0 <path-to-pionc>" >&2
@@ -13,7 +13,13 @@ fi
 ROOT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)
 # Steps 1-6 (find, cp -r, rm -rf, hash, locks, IoError callers) are
 # `test "..." (w : World)` blocks in std/fs/e2e/app/main_test.pion.
-"$PIONC" test "$ROOT_DIR/std/fs/e2e/app"
+TESTS=$("$PIONC" test "$ROOT_DIR/std/fs/e2e/app" 2>&1) || {
+  printf '%s\n' "$TESTS"
+  exit 1
+}
+printf '%s\n' "$TESTS"
+# A passing suite shows only its [SUMMARY] lines in the CI log.
+printf '%s\n' "$TESTS" | tr -d '\r' | sed -n '/^test .*mapping.* ok$/s/^/[SUMMARY] /p; /still mapped/s/^/[SUMMARY] /p'
 
 # Steps 7-13 (#591) stay in shell for now: process races, ulimit, FIFOs and
 # a second filesystem; step 14 needs a named pipe server (Python on Windows).
@@ -279,4 +285,80 @@ fi
 PYTHON=$(python3 -c 'import sys; sys.stdout.write(sys.executable)')
 "$APP" drive-sqlite-lock "$TMP_DIR/locks.db" "$PYTHON" "$ROOT_DIR/std/fs/e2e/sqlite_lock.py"
 
-echo "[PASS] std/fs e2e (World tests: find / find -L loop-safe / -maxdepth / prune, cp -r incl. read-only + links, rm -rf without leaving the tree, streaming hash, cross-process locks incl. killed holder, IoError kinds + ? in Result[_, String] callers; shell: copy_all, mv via move_path (rename / copy + remove across devices), create_dir_all and write_atomic raced between processes, write_atomic past RLIMIT_FSIZE, read_file of a FIFO, a named pipe client on Windows, SQLite byte-range lock interoperability)"
+# 16. Shared mappings: two processes, Pion with Pion and Pion with C, hand
+#     blocks to each other and race a double-written header (SQLite's
+#     walIndexWriteHdr / walIndexTryHdr); misuse ends the process.
+PION_FS_E2E_APP="$APP" sh "$ROOT_DIR/std/fs/e2e/map_stress.sh" "$PIONC"
+
+# misuse <case> <text of the panic>
+misuse() {
+  _rc=0
+  _out=$("$APP" map-misuse "$1" "$TMP_DIR/misuse" 2>&1) || _rc=$?
+  [ "$_rc" != 0 ] || fail "map-misuse $1: exited 0: $_out"
+  case "$_out" in
+    *"$2"*) ;;
+    *) fail "map-misuse $1: exit $_rc: $_out" ;;
+  esac
+}
+(
+  ulimit -c 0 2>/dev/null || true
+  OUTSIDE="is outside the SharedMap of 4096 bytes or not aligned to"
+  misuse past-end "4 bytes at 4096 $OUTSIDE 4"
+  misuse before-start "4 bytes at -4 $OUTSIDE 4"
+  misuse store-past-end "2 bytes at 4096 $OUTSIDE 2"
+  misuse unaligned-u32 "4 bytes at 2 $OUTSIDE 4"
+  misuse unaligned-u16 "2 bytes at 1 $OUTSIDE 2"
+  misuse u16-value "map_store_u16 of 65536"
+  misuse copy-past-end "8 bytes at 4089 $OUTSIDE 1"
+  misuse copy-overflow "8 bytes at 2147483647 $OUTSIDE 1"
+  misuse copy-past-buffer "copy of 8 bytes at 1 of a buffer of 8 bytes"
+  misuse copy-negative "copy of -1 bytes"
+  misuse read-only-buffer "cannot mutate read-only mmap Bytes"
+  misuse after-unmap "4 bytes at 0 of a SharedMap of 4096 bytes after unmap"
+  misuse copy-after-unmap "0 bytes at 0 of a SharedMap of 4096 bytes after unmap"
+)
+echo "[SUMMARY] std/fs shared mapping: 13 misuses refused"
+
+# 17. A program that imports fs but maps nothing pays nothing for mappings:
+#     its sections are as large as with a copy of fs that has none.
+for V in with lean; do
+  mkdir -p "$TMP_DIR/$V/use/src"
+  cp -r "$ROOT_DIR/std/fs" "$ROOT_DIR/std/ioerr" "$TMP_DIR/$V"
+  printf '[package]\nname = "use"\nversion = "0.1.0"\n\n[dependencies]\nfs = { path = "../fs" }\n' > "$TMP_DIR/$V/use/pion.toml"
+  cat > "$TMP_DIR/$V/use/src/main.pion" <<'PION'
+import "fs"
+
+pub fn main(w : World) -> Int {
+  match fs::open_read(w, "none") {
+    Ok(f) => {
+      let _ = fs::try_lock_range_shared(w, f, 0L, 1L)
+      let _ = fs::close(w, f)
+    }
+    Err(e) => io_println(w, e.message)
+  }
+  0
+}
+PION
+done
+rm "$TMP_DIR/lean/fs/shared_map.pion" "$TMP_DIR/lean/fs/csrc/fs_shared_map.h"
+for F in fs_posix.c fs_win.c; do
+  awk '/^\/\* ---- /{ skip = /shared mappings/ } !skip && !/fs_shared_map\.h/' "$ROOT_DIR/std/fs/csrc/$F" > "$TMP_DIR/lean/fs/csrc/$F"
+  if grep -q pion_fs_std_unmap "$TMP_DIR/lean/fs/csrc/$F"; then fail "the lean $F still has mappings"; fi
+done
+sections() {
+  "$PIONC" build --release -o "$TMP_DIR/$1.exe" "$TMP_DIR/$1/use" >&2
+  _size=size
+  command -v size >/dev/null 2>&1 || _size=llvm-size
+  if [ "$(uname -s)" = Darwin ]; then
+    "$_size" -m "$TMP_DIR/$1.exe" | awk '$1 == "Section" { printf "%s %s ", $2, $3 }'
+  else
+    "$_size" -B "$TMP_DIR/$1.exe" | awk 'NR == 2 { print "text", $1, "data", $2, "bss", $3 }'
+  fi
+}
+WITH=$(sections with)
+LEAN=$(sections lean)
+[ -n "$WITH" ] || fail "no section sizes"
+expect_eq "sections of a program without mappings" "$WITH" "$LEAN"
+echo "[SUMMARY] std/fs e2e: a program without mappings: $WITH (the same without std/fs/shared_map.pion)"
+
+echo "[PASS] std/fs e2e (World tests: find / find -L loop-safe / -maxdepth / prune, cp -r incl. read-only + links, rm -rf without leaving the tree, streaming hash, cross-process locks incl. killed holder, IoError kinds + ? in Result[_, String] callers; shell: copy_all, mv via move_path (rename / copy + remove across devices), create_dir_all and write_atomic raced between processes, write_atomic past RLIMIT_FSIZE, read_file of a FIFO, a named pipe client on Windows, SQLite byte-range lock interoperability, shared mappings between Pion and C processes)"
