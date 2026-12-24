@@ -1,0 +1,246 @@
+///|
+/// `owner_names.pion`: ownership is tracked in a body only when it can put a value into a
+/// `Mutex` or pass one to a `move` parameter. Every program is also checked with tracking
+/// forced wherever a store is named, and both must report the same.
+
+///|
+let MN_DEP : String =
+#|pub struct Hold { pub m : Mutex[Array[Array[Int]]] }
+#|pub struct Wrap { pub h : Hold }
+#|pub struct Box[T] { pub v : T }
+#|pub enum Slot { Full(Mutex[Array[Array[Int]]]); Empty }
+#|pub fn make() -> Mutex[Array[Array[Int]]] { Mutex::new([]) }
+#|pub fn each(ms : Array[Mutex[Array[Array[Int]]]], f : (Mutex[Array[Array[Int]]]) -> Unit) -> Unit {
+#|  for m in ms { f(m) }
+#|}
+
+///|
+fn mn_check(source : String) -> CheckedPackage {
+  let dep = alias_gate_test_compare("dep", MN_DEP)
+  assert_true(dep.diagnostics.length() == 0, check_result_to_json(dep.diagnostics))
+  alias_gate_test_compare("mn", "import \"dep\"\n" + source, imports=[ImportedPkg::{ name: "dep", tc: dep.tc }])
+}
+
+///|
+fn mn_tracked(cr : CheckedPackage, name : String) -> Bool {
+  match cr.tc.fns.get(name) {
+    Some(fi) => stmts_track_owner(cr.tc, fi.decl.body, fi.param_tys, fi.ret_ty, false)
+    None => abort("no fn " + name)
+  }
+}
+
+///|
+test "owner names: a fresh value is accepted however the Mutex is reached" {
+  // Each program reaches the `Mutex` by as few listed names as it can. The names of `MN_DEP`
+  // are listed too, so no local may be called `m`: that alone would track the body.
+  let sources = [
+    "fn f(x : Mutex[Array[Int]]) -> Unit { x.set([1]) }",
+    "fn f(h : dep::Hold) -> Unit { h.m.set([[1]]) }",
+    "fn f(w : dep::Wrap) -> Unit { w.h.m.set([[1]]) }",
+    "fn f(b : dep::Box[Mutex[Array[Int]]]) -> Unit { b.v.set([1]) }",
+    "struct Keep { b : dep::Box[Mutex[Array[Int]]] }\nfn f(k : Keep) -> Unit { k.b.v.set([1]) }",
+    "struct Keep { ms : Array[Mutex[Array[Array[Int]]]] }\nfn f(k : Keep) -> Unit { dep::each(k.ms, fn(x) { x.set([[1]]) }) }",
+    "fn f(h : dep::Hold) -> Unit { dep::each([h.m], fn(x) { x.set([[1]]) }) }",
+    "struct Keep { ms : Array[Mutex[Array[Int]]] }\nfn f(k : Keep) -> Unit { for x in k.ms { x.set([1]) } }",
+    "fn f() -> Unit { dep::make().set([[1]]) }",
+    "fn f() -> Unit { let x = dep::make(); x.set([[1]]) }",
+    "trait Store { fn set(self : Self, x : Array[Int]) -> Unit }\nstruct Log { mut last : Int, cell : Mutex[Array[Int]] }\n" +
+    "impl Store for Log { fn set(self : Log, x : Array[Int]) -> Unit { self.cell.set([x.length()]) } }\nfn f(l : Log) -> Unit { l.set([1]) }",
+    "fn put(x : Mutex[Array[Int]], n : Int = { m0().set([1]); 1 }) -> Int { n }\nfn m0() -> Mutex[Array[Int]] { Mutex::new([]) }\nfn f() -> Int { put(m0()) }",
+    "let G : Mutex[Array[Int]] = Mutex::new([])\nlet put : () -> Unit = fn() { G.set([1]) }\nfn f() -> Unit { put() }",
+    "fn some[T](x : T) -> T { x }\nfn f() -> Unit { some(dep::make()).set([[1]]) }",
+    "fn f() -> Unit { let g = fn(x : Mutex[Array[Int]]) -> Unit { x.set([1]) }; g(Mutex::new([])) }",
+    // Only the type of a closure's parameter.
+    "fn f() -> Unit { let g = fn(x : Mutex[Array[Int]]) -> Unit { x.set([1]) }; ignore(g) }",
+    "fn f(t : (Int, Mutex[Array[Int]])) -> Unit { let (_, x) = t; x.set([1]) }",
+    // Only a variant's name, in a `match` and in an `is`.
+    "fn f(s : dep::Slot) -> Unit { match s { Full(x) => x.set([[1]]); Empty => () } }",
+    "fn f(s : dep::Slot) -> Unit { if s is Full(x) { x.set([[1]]) } }",
+    // Only the type of a `let`.
+    "fn f() -> Unit { let xs : Array[Mutex[Array[Int]]] = []; for x in xs { x.set([1]) } }",
+    "fn f() -> Unit { let (xs, _) : (Array[Mutex[Array[Int]]], Int) = ([], 1); for x in xs { x.set([1]) } }",
+    // Only a trait method, which no type implements.
+    "trait Src { fn lock_of(self : Self) -> Mutex[Array[Int]] }\nfn f[T : Src](x : T) -> Unit { x.lock_of().set([1]) }",
+    "trait Lend { fn lend(self : Self, f : (Mutex[Array[Int]]) -> Unit) -> Unit }\nfn f[T : Lend](x : T) -> Unit { x.lend(fn(y) { y.set([1]) }) }",
+    // The body of a `test` block has no signature to go by.
+    "test \"t\" { dep::make().set([[1]]) }",
+  ]
+  for source in sources {
+    let cr = mn_check(source)
+    assert_true(cr.diagnostics.length() == 0, source + "\n" + check_result_to_json(cr.diagnostics))
+  }
+  let shared = mn_check("test \"t\" { let a = [[1]]; let keep = [a]; dep::make().set(a); ignore(keep.length()) }")
+  assert_true(check_result_to_json(shared.diagnostics).contains("E_NOT_SEND"), "a `test` block must be checked")
+}
+
+///|
+test "owner names: an aliased value is rejected for every store and receiver" {
+  // `a` is held by `keep` too. `T` is `Array[Array[Int]]`.
+  let stores = [
+    ("", ".set(a)"),
+    ("", ".unlock(a)"),
+    ("", ".update(fn(_o) { a })"),
+    ("let _ = ", ".replace(a)"),
+    ("", ".with_lock(fn(q) { q.push(a[0]) })"),
+    ("let _ = ", ".replace_with(fn(_o) { (a, 0) })"),
+  ]
+  for i, store in stores {
+    let (pre, post) = store
+    let programs = [
+      "fn f(m : Mutex[Array[Array[Int]]], keep : Array[Array[Array[Int]]]) -> Unit { let a = [[1]]; keep.push(a); " +
+      pre + "m" + post + " }",
+      "fn f(h : dep::Hold, keep : Array[Array[Array[Int]]]) -> Unit { let a = [[1]]; keep.push(a); " + pre + "h.m" + post + " }",
+      "fn f[T](m : Mutex[Array[T]], keep : Array[Array[T]], x : T) -> Unit { let a = [x]; keep.push(a); " + pre + "m" + post + " }",
+      "struct Keep { ms : Array[Mutex[Array[Array[Int]]]] }\nfn f(k : Keep, keep : Array[Array[Array[Int]]]) -> Unit { let a = [[1]]; keep.push(a); dep::each(k.ms, fn(m) { " +
+      pre + "m" + post + " }) }",
+      "fn f(keep : Array[Array[Array[Int]]]) -> Unit { let a = [[1]]; keep.push(a); " + pre + "dep::make()" + post + " }",
+    ]
+    for source in programs {
+      let cr = mn_check(source)
+      assert_true(check_result_to_json(cr.diagnostics).contains("E_NOT_SEND"), i.to_string() + " " + source + "\n" + check_result_to_json(cr.diagnostics))
+    }
+  }
+}
+
+///|
+/// Each body has a `set` that is not a `Mutex` store. `CAP` is what the closure `f` reads: an
+/// `AtomicInt`, which is `Send`, or an array, which is not.
+fn mn_check_move_calls(check : (String) -> CheckedPackage, decls : String, calls : Array[(String, String)]) -> Unit {
+  let head = "struct Cell { mut v : Array[Int] }\nfn Cell::set(self : Cell, v : Array[Int]) -> Unit { self.v = v }\n" + decls
+  for call in calls {
+    let (params, body) = call
+    for send in [true, false] {
+      let source = head + "fn f" + params + " -> Unit { let n = AtomicInt::new(0); let q = [1]; let g = fn() { let _ = " +
+        (if send { "n.fetch_add(1)" } else { "q.length()" }) + " }; c.set([1]); " + body + " }"
+      let cr = check(source)
+      let json = check_result_to_json(cr.diagnostics)
+      assert_true(mn_tracked(cr, "f"), "must be tracked: " + source)
+      if send {
+        assert_true(cr.diagnostics.length() == 0, source + "\n" + json)
+      } else {
+        assert_true(cr.diagnostics.length() == 1 && json.contains("E_NOT_SEND"), source + "\n" + json)
+      }
+    }
+  }
+}
+
+///|
+test "owner names: a closure bound before a call to a `move` parameter keeps its proof" {
+  mn_check_move_calls(mn_check,
+    "fn begin(move f : () -> Unit) -> Unit { f() }\nstruct Pool { n : Int }\n" +
+    "fn Pool::launch(self : Pool, move f : () -> Unit) -> Unit { f() }\nfn Pool::with(move f : () -> Unit) -> Pool { f(); Pool::{ n: 1 } }\n" +
+    "trait Runner { fn perform(self : Self, move f : () -> Unit) -> Unit }\nimpl Runner for Pool { fn perform(self : Pool, move f : () -> Unit) -> Unit { f() } }\n" +
+    "trait Duty { fn discharge(self : Self, move f : () -> Unit) -> Unit }\n",
+    [
+      ("(c : Cell)", "begin(g)"),
+      ("(c : Cell)", "begin(fn() { g() })"),
+      ("(c : Cell)", "let h = g; begin(h)"),
+      ("(c : Cell, p : Pool)", "p.launch(g)"),
+      ("(c : Cell, p : Pool)", "p.launch(fn() { g() })"),
+      ("(c : Cell, p : Pool)", "Pool::launch(p, g)"),
+      ("(c : Cell)", "let _ = Pool::with(g)"),
+      ("(c : Cell, p : Pool)", "p.perform(g)"),
+      ("[R : Runner](c : Cell, r : R)", "r.perform(g)"),
+      ("[D : Duty](c : Cell, d : D)", "d.discharge(g)"),
+    ])
+}
+
+///|
+test "owner names: every store name and every capture keeps a closure's proof" {
+  let head = "struct Cell { mut v : Array[Int] }\nfn begin(move f : () -> Unit) -> Unit { f() }\n"
+  let captures = [
+    ("n : AtomicInt", "let g = fn() { let _ = n.fetch_add(1) }; ", "g", true),
+    ("n : Array[Int]", "let g = fn() { let _ = n.length() }; ", "g", false),
+    ("n : AtomicInt", "let h = fn() { let _ = n.fetch_add(1) }; let g = fn() { h() }; ", "g", true),
+    ("n : Array[Int]", "let h = fn() { let _ = n.length() }; let g = fn() { h() }; ", "g", false),
+    ("n : AtomicInt", "let g = fn() { let _ = n.fetch_add(1) }; let k = g; ", "k", true),
+    ("n : Array[Int]", "let g = fn() { let _ = n.length() }; let k = g; ", "k", false),
+    ("n : AtomicInt", "", "fn() { let _ = n.fetch_add(1) }", true),
+    ("n : Array[Int]", "", "fn() { let _ = n.length() }", false),
+  ]
+  for store in ["set", "unlock", "update", "with_lock", "replace", "replace_with"] {
+    for capture in captures {
+      let (param, bind, arg, send) = capture
+      let source = head + "fn Cell::" + store + "(self : Cell, v : Array[Int]) -> Unit { self.v = v }\nfn f(c : Cell, " + param + ") -> Unit { " +
+        bind + "c." + store + "([1]); begin(" + arg + ") }"
+      let cr = mn_check(source)
+      let json = check_result_to_json(cr.diagnostics)
+      assert_true(mn_tracked(cr, "f"), "must be tracked: " + source)
+      assert_true(if send { cr.diagnostics.length() == 0 } else { cr.diagnostics.length() == 1 && json.contains("E_NOT_SEND") }, source + "\n" + json)
+    }
+  }
+}
+
+///|
+test "owner names: `move` parameters of dependencies are seen where no file writes `Mutex`" {
+  let job = alias_gate_test_compare("job",
+    "pub struct Crew { pub n : Int }\npub fn begin(move f : () -> Unit) -> Unit { f() }\npub fn Crew::launch(self : Crew, move f : () -> Unit) -> Unit { f() }\n")
+  let imports = [ImportedPkg::{ name: "job", tc: job.tc }]
+  let bridge = alias_gate_test_compare("bridge", "import \"job\"\npub use job::begin as go\npub fn crew() -> job::Crew { job::Crew::{ n: 1 } }\n", imports~)
+  assert_true(job.diagnostics.length() == 0 && bridge.diagnostics.length() == 0, check_result_to_json(bridge.diagnostics))
+  imports.push(ImportedPkg::{ name: "bridge", tc: bridge.tc })
+  mn_check_move_calls(fn(source) { alias_gate_test_compare("mn", "import \"job\"\nimport \"bridge\"\n" + source, imports~) }, "", [
+    ("(c : Cell)", "job::begin(g)"),
+    ("(c : Cell)", "job::begin(fn() { g() })"),
+    ("(c : Cell, p : job::Crew)", "p.launch(g)"),
+    ("(c : Cell)", "bridge::go(g)"),
+    ("(c : Cell)", "bridge::crew().launch(g)"),
+  ])
+}
+
+///|
+test "owner names: no body is tracked for one argument only" {
+  // `take` checks its argument with tracking on. `b` becomes the only owner there and is
+  // then shared: were the rest of the body untracked, the sharing would go unseen.
+  let head = "struct Cell { mut v : Array[Int] }\nfn Cell::set(self : Cell, v : Array[Int]) -> Unit { self.v = v }\nfn take(move x : Array[Int]) -> Unit { let _ = x }\n" +
+    "fn f(c : Cell, keep : Array[Array[Int]]) -> Unit { let mut b = [0]; c.set([1]); take({ b = [1]; [2] }); "
+  let shared = mn_check(head + "keep.push(b) }")
+  assert_true(shared.diagnostics.length() == 0, check_result_to_json(shared.diagnostics))
+  assert_true(mn_tracked(shared, "f"), "a call to `take` must track the whole body")
+  // The same last call, with and without the store that shares `b`.
+  let kept = mn_check(head + "keep.push(b); take(move b) }")
+  assert_true(check_result_to_json(kept.diagnostics).contains("value may be aliased"), check_result_to_json(kept.diagnostics))
+  let owned = mn_check(head + "take(move b) }")
+  assert_true(owned.diagnostics.length() == 0, check_result_to_json(owned.diagnostics))
+}
+
+///|
+test "owner names: only bodies a Mutex can reach are tracked" {
+  let cr = mn_check(
+    "struct Signal { mut v : Array[Int] }\nfn Signal::set(self : Signal, v : Array[Int]) -> Unit { self.v = v }\n" +
+    "fn plain(s : Signal, by : Map[Int, Int]) -> Unit { s.set([1]); by.set(1, 2) }\n" +
+    "fn field(h : dep::Hold, s : Signal) -> Unit { s.set([1]); let _ = h.m }\n" +
+    "fn moved(s : Signal) -> Unit { let a = [1]; s.set(move a) }\n",
+  )
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  assert_true(!mn_tracked(cr, "plain"), "a `set` of another type must not track")
+  assert_true(mn_tracked(cr, "field"), "a field that holds a Mutex must track")
+  assert_true(mn_tracked(cr, "moved"), "`move` must track")
+}
+
+///|
+test "owner names: a dependency's new Mutex field and a renamed export are seen" {
+  let source = "import \"dep\"\nfn f(h : dep::Hold) -> Unit { h.cell.set([1]) }"
+  let of = fn(field : String) -> CheckedPackage {
+    let dep = alias_gate_test_compare("dep",
+      "pub struct Cell { pub mut v : Array[Int] }\npub fn Cell::set(self : Cell, v : Array[Int]) -> Unit { self.v = v }\npub struct Hold { pub cell : " + field + " }")
+    alias_gate_test_compare("mn", source, imports=[ImportedPkg::{ name: "dep", tc: dep.tc }])
+  }
+  let before = of("Cell")
+  let after = of("Mutex[Array[Int]]")
+  assert_true(before.diagnostics.length() == 0 && after.diagnostics.length() == 0, check_result_to_json(after.diagnostics))
+  assert_true(!mn_tracked(before, "f") && mn_tracked(after, "f"), "the field's type decides")
+  let dep = alias_gate_test_compare("dep", MN_DEP)
+  let bridge = alias_gate_test_compare("bridge", "import \"dep\"\npub use dep::make as fresh\n", imports=[ImportedPkg::{ name: "dep", tc: dep.tc }])
+  assert_true(bridge.tc.owner_names.contains("fresh"), "a renamed export must be listed")
+}
+
+///|
+test "owner names: an untracked body vouches for no parameter" {
+  let env = env_new(TUnit, [])
+  env_define_param(env, "v", TUnit, false, 1)
+  env.track_unique = false
+  assert_true(mutex_param_escaped(env, "v"), "untracked: nothing noted captures")
+  env.track_unique = true
+  assert_true(!mutex_param_escaped(env, "v"), "tracked: no capture was noted")
+}
