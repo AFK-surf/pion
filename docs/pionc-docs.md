@@ -183,15 +183,15 @@ Non-owning parent/callback link. `upgrade() -> Option[T]`, `is_alive() -> Bool`,
 `Ok(v)` / `Err(e)`; `?` propagates; `unwrap_or(d)`.
 
 ### simd_f32 | simd,simd_lerp_f32,simd_add_scaled_sum_f32,simd_floor_sum_update_f32,lerp | §4.2 | Batch `Float` SIMD over `Ptr`
-`simd_lerp_f32(dst,a,b,w,n)` computes `(a+a*-w)+b*w`, `simd_add_scaled_sum_f32(dst,base,l,r,k,n)` computes `base+(l+r)*k`. `simd_floor_sum_update_f32(dst,base,l,r,bias,k,subtract,n)` computes `base +/- floor(((l+r)+bias)*k)` (skip zero bias).
+`simd_lerp_f32(dst,a,b,w,n)`: `(a+a*-w)+b*w`, `simd_add_scaled_sum_f32(dst,base,l,r,k,n)`: `base+(l+r)*k`. `simd_floor_sum_update_f32(dst,base,l,r,bias,k,subtract,n)`: `base +/- floor(((l+r)+bias)*k)` (skip zero bias).
 Use `fixed_array_data_ptr(a)`, n floats (negative traps). IEEE, no FMA, NaN `0x7fc00000`. In-place allowed; partial overlap runs forward.
 
 ### simd_crc32 | simd,crc32,crc32c,simd_crc32_ieee_bytes,simd_crc32_ieee_imm_bytes,simd_crc32c_bytes,simd_crc32c_imm_bytes | §4.2 | CRC-32 (IEEE, Castagnoli)
 `simd_crc32_ieee_bytes` (`0xEDB88320U`) and `simd_crc32c_bytes` (`0x82F63B78U`) update a UInt over `[start,end)`. Start at `0U`, pass the result on. `_imm_bytes` takes ImmBytes.
 
-### simd_find | simd,simd_find_byte_bytes,simd_find_byte_str,simd_find_any2_bytes,simd_find_any2_str,simd_find_any3_bytes,simd_find_any3_str,simd_find_any4_bytes,simd_find_any4_str,simd_find_ascii_special2_bytes,simd_find_ascii_special2_str,simd_find_bytes,simd_find_str,simd_mismatch_bytes,simd_cmp_bytes,memchr,memmem,memcmp,find | §4.2 | SIMD byte search, compare
-`simd_find_*_{bytes,str}(data, start, end, ...)`: first match in `[start,end)` or -1. `byte` tests one byte, `any2/3/4` any input byte, `ascii_special2` either byte or <32 or >=128. `simd_find_{bytes,str}(..., needle)`: substring, linear, empty matches at start.
-`simd_mismatch_bytes(a, a0, a1, b, b0, b1)`: common prefix length; `simd_cmp_bytes`: unsigned order -1/0/1. Takes any bytes, String or view.
+### simd_find | simd,simd_find_byte_bytes,simd_find_byte_str,simd_find_any2_bytes,simd_find_any2_str,simd_find_any3_bytes,simd_find_any3_str,simd_find_any4_bytes,simd_find_any4_str,simd_find_ascii_special2_bytes,simd_find_ascii_special2_str,simd_find_bytes,simd_find_str,simd_mismatch_bytes,simd_cmp_bytes,simd_count_chars_bytes,memchr,memmem,memcmp,find | §4.2 | SIMD byte search, compare
+`simd_find_*_{bytes,str}(data, start, end, ...)`: first match in `[start,end)` or -1. `byte`, `any2/3/4`: any given byte, `ascii_special2` also <32 or >=128. `simd_find_{bytes,str}(..., needle)`: substring, empty matches at start.
+`simd_mismatch_bytes(a, a0, a1, b, b0, b1)`: common prefix length; `simd_cmp_bytes`: unsigned order -1/0/1; `simd_count_chars_bytes(a, a0, a1)`: UTF-8 characters. Take any bytes, String or view.
 Bad ranges panic. `_bytes` takes ImmBytes.
 
 
@@ -362,7 +362,7 @@ Reuse registry packages before writing parsers or codecs.
 
 ### cache | - | §6 | pionc cache
 Build CAS: `$PION_CACHE_DIR`. Git/registry: `$PION_DEP_CACHE_DIR` or `$PION_GIT_CACHE_DIR`/`$PION_REGISTRY_CACHE_DIR`. Remote HTTP CAS: `$PION_REMOTE_CAS_URL` (`*_TOKEN`, `*_READONLY=1`, `*_TIMEOUT_MS`; off with `--offline`).
-CI: `KEY=$(pionc cache key --slot linux --locks pion.lock)`. Restore via `pionc cache key --json` → `restore_prefix`. Before saving run `pionc cache pack-ci --locks pion.lock [--drop-testbin] [--drop-testmeta] [--drop-testres] [--drop-reachfp] [--drop-bin] [--used-since <restore time>] [--max-mb N]` to avoid manual cache pruning.
+CI: `KEY=$(pionc cache key --slot linux --locks pion.lock)`. Restore via `pionc cache key --json` → `restore_prefix`. Before saving run `pionc cache pack-ci --locks pion.lock [--drop-testbin] [--drop-testmeta] [--drop-testres] [--drop-reachfp] [--drop-bin] [--used-since <restore time>] [--max-mb N]`.
 
 ### clean | - | §6 | pionc clean
 

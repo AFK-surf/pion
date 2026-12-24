@@ -5,8 +5,8 @@
  * Compiled as a separate archive member so programs that do not call
  * `simd_find_byte_{bytes,str}` / `simd_find_any{2,3,4}_{bytes,str}` /
  * `simd_find_ascii_special2_{bytes,str}` / `simd_find_{bytes,str}` /
- * `simd_{mismatch,cmp}_bytes` (including every other SIMD caller) link +0 B of
- * this code.
+ * `simd_{mismatch,cmp}_bytes` / `simd_count_chars_bytes` (including every other
+ * SIMD caller) link +0 B of this code.
  *
  * Contract (SPEC.md §4.2), identical on every backend (this file, the Native
  * QBE scalar fallback and the Wasm32 `+simd128` kernels in
@@ -29,7 +29,9 @@
  *   - `mismatch` / `cmp` compare `a[a_start .. a_end)` with
  *     `b[b_start .. b_end)`, checking the range of `a` first and then that of
  *     `b`: the length of the common prefix, and -1 / 0 / 1 for the unsigned
- *     lexicographic order (a proper prefix is smaller).
+ *     lexicographic order (a proper prefix is smaller);
+ *   - `count_chars` is the number of bytes outside `0x80 .. 0xBF` in
+ *     `[start, end)`, whatever the bytes are.
  */
 #include "pion_rt.h"
 
@@ -51,8 +53,10 @@
 /* Paths that only adversarial or tiny inputs reach: optimized for size. */
 #if defined(__GNUC__) || defined(__clang__)
 #define PION_SB_COLD __attribute__((cold, noinline))
+#define PION_SB_NOINLINE __attribute__((noinline))
 #else
 #define PION_SB_COLD
+#define PION_SB_NOINLINE
 #endif
 
 #if defined(_MSC_VER) && !defined(__clang__)
@@ -840,6 +844,106 @@ static inline int32_t pion_sb_order(const uint8_t *p, const uint8_t *q, int64_t 
     return (x > y) - (x < y);
 }
 
+/*
+ * Continuation bytes (`0x80 .. 0xBF`) in `x`. The masked bits are one per
+ * byte, so a multiply sums them: baseline x86-64 has no `popcnt`.
+ */
+static inline int64_t pion_sb_cont8(uint64_t x) {
+    const uint64_t ones = 0x0101010101010101ull;
+    return (int64_t)((((x >> 7) & ~(x >> 6) & ones) * ones) >> 56);
+}
+
+/*
+ * Up to 16 bytes, on one or two words. The second load may overlap the first:
+ * shifting it past the overlap leaves zero bytes, which are not counted.
+ */
+static inline int64_t pion_sb_chars_short(const uint8_t *p, int64_t n) {
+    if (n >= 8) {
+        int64_t c = n - pion_sb_cont8(pion_sb_le64(p));
+        return n == 8 ? c : c - pion_sb_cont8(pion_sb_le64(p + n - 8) >> (8 * (16 - n)));
+    }
+    if (n >= 4) {
+        uint64_t hi = (uint64_t)pion_sb_le32(p + n - 4) >> (8 * (8 - n));
+        return n - pion_sb_cont8(pion_sb_le32(p) | hi << 32);
+    }
+    int64_t c = 0;
+    for (int64_t i = 0; i < n; i++) c += (int8_t)p[i] > -65;
+    return c;
+}
+
+/* As signed bytes, `0x80 .. 0xBF` are the ones up to -65. A lane holds 255 blocks. */
+#if defined(PION_SB_AVX2_RUNTIME)
+__attribute__((target("avx2")))
+static int64_t pion_sb_chars_avx2(const uint8_t *p, int64_t n) {
+    const __m256i zero = _mm256_setzero_si256(), last = _mm256_set1_epi8(-65);
+    __m256i sum = zero;
+    const uint8_t *e = p + n;
+    while (e - p >= 32) {
+        int64_t k = (e - p) >> 5;
+        __m256i a = zero;
+        if (k > 255) k = 255;
+        do {
+            a = _mm256_sub_epi8(a, _mm256_cmpgt_epi8(_mm256_loadu_si256((const __m256i *)p), last));
+            p += 32;
+        } while (--k);
+        sum = _mm256_add_epi64(sum, _mm256_sad_epu8(a, zero));
+    }
+    __m128i s = _mm_add_epi64(_mm256_castsi256_si128(sum), _mm256_extracti128_si256(sum, 1));
+    if (e - p >= 16) {
+        __m128i a = _mm_cmpgt_epi8(_mm_loadu_si128((const __m128i *)p), _mm256_castsi256_si128(last));
+        s = _mm_add_epi64(s, _mm_sad_epu8(_mm_sub_epi8(_mm_setzero_si128(), a), _mm_setzero_si128()));
+        p += 16;
+    }
+    int64_t c = _mm_cvtsi128_si64(_mm_add_epi64(s, _mm_unpackhi_epi64(s, s)));
+    return c + pion_sb_chars_short(p, e - p);
+}
+#endif
+
+#if defined(PION_SB_SSE2) || defined(PION_SB_NEON)
+static int64_t pion_sb_chars_v16(const uint8_t *p, int64_t n) {
+    const uint8_t *e = p + n;
+    int64_t c = 0;
+    while (e - p >= 16) {
+        int64_t k = (e - p) >> 4;
+        if (k > 255) k = 255;
+#if defined(PION_SB_SSE2)
+        const __m128i last = _mm_set1_epi8(-65);
+        __m128i a = _mm_setzero_si128();
+        do {
+            a = _mm_sub_epi8(a, _mm_cmpgt_epi8(_mm_loadu_si128((const __m128i *)p), last));
+            p += 16;
+        } while (--k);
+        a = _mm_sad_epu8(a, _mm_setzero_si128());
+        c += _mm_cvtsi128_si64(_mm_add_epi64(a, _mm_unpackhi_epi64(a, a)));
+#else
+        const int8x16_t last = vdupq_n_s8(-65);
+        uint8x16_t a = vdupq_n_u8(0);
+        do {
+            a = vsubq_u8(a, vcgtq_s8(vreinterpretq_s8_u8(vld1q_u8(p)), last));
+            p += 16;
+        } while (--k);
+        c += vaddlvq_u8(a);
+#endif
+    }
+    return c + pion_sb_chars_short(p, e - p);
+}
+#endif
+
+/* More than 16 bytes; out of line so that short ranges need no stack frame. */
+PION_SB_NOINLINE static int64_t pion_sb_chars_long(const uint8_t *p, int64_t n) {
+    int32_t lv = pion_sb_level();
+#if defined(PION_SB_AVX2_RUNTIME)
+    if (lv >= 2 && n >= 64) return pion_sb_chars_avx2(p, n);
+#endif
+#if defined(PION_SB_SSE2) || defined(PION_SB_NEON)
+    if (lv >= 1) return pion_sb_chars_v16(p, n);
+#endif
+    (void)lv;
+    int64_t c = 0;
+    for (; n > 16; p += 8, n -= 8) c += 8 - pion_sb_cont8(pion_sb_le64(p));
+    return c + pion_sb_chars_short(p, n);
+}
+
 /* ---- entry points ------------------------------------------------------- */
 
 static inline int32_t pion_sb_ret(int64_t r, int32_t start) {
@@ -950,4 +1054,10 @@ int32_t pion_simd_cmp_bytes(void *a, int32_t a_start, int32_t a_end, void *b, in
     int64_t an = (int64_t)a_end - a_start, bn = (int64_t)b_end - b_start;
     int32_t c = pion_sb_order(p, q, an < bn ? an : bn);
     return c ? (c > 0) - (c < 0) : (an > bn) - (an < bn);
+}
+
+int32_t pion_simd_count_chars_bytes(void *b, int32_t start, int32_t end) {
+    const uint8_t *p = pion_sb_operand(b, start, end);
+    int64_t n = (int64_t)end - start;
+    return (int32_t)(n <= 16 ? pion_sb_chars_short(p, n) : pion_sb_chars_long(p, n));
 }

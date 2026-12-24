@@ -1,6 +1,7 @@
 ///| Byte / substring search primitives (`simd_find_byte_{bytes,str}`,
 ///| `simd_find_any{2,3,4}_{bytes,str}`, `simd_find_ascii_special2_{bytes,str}`,
-///| `simd_find_{bytes,str}`) and range comparison (`simd_{mismatch,cmp}_bytes`).
+///| `simd_find_{bytes,str}`) and range comparison (`simd_{mismatch,cmp}_bytes`),
+///| UTF-8 character count (`simd_count_chars_bytes`).
 ///|
 ///| On-demand emission with zero `libpionrt.a` bloat (`+0 B`):
 ///| - Native targets: link the `pion_simd_bytes.o` member of `libpionrt_simd.a`
@@ -9,7 +10,7 @@
 ///|   byte, `memcmp` for candidate checks).
 ///| - Wasm32: the same SSA (entry points, argument checks and the Two-Way
 ///|   fallback) is injected once per module as a Wave P2 runtime template, and
-///|   its inner loops (`__pion_rtw2_sbv_{f1,f2,f3,f4,as2,pre,mm}`) are `+simd128`
+///|   its inner loops (`__pion_rtw2_sbv_{f1,f2,f3,f4,as2,pre,mm,cc}`) are `+simd128`
 ///|   internal functions with 0 host imports (no `relaxed-simd`).
 ///|
 ///| Every backend returns the same index (SPEC.md §4.2): the leftmost match in
@@ -25,6 +26,7 @@ fn qbe_is_sbytes_sym(sym : String) -> Bool {
   sym == "pion_simd_crc32c_bytes" ||
   sym == "pion_simd_mismatch_bytes" ||
   sym == "pion_simd_cmp_bytes" ||
+  sym == "pion_simd_count_chars_bytes" ||
   sym == "pion_simd_find_byte_bytes" ||
   sym == "pion_simd_find_byte_str" ||
   sym == "pion_simd_find_any2_bytes" ||
@@ -50,6 +52,10 @@ fn sb_pieces(sym : String, native : Bool) -> Array[String] {
   if sym == "pion_simd_mismatch_bytes" || sym == "pion_simd_cmp_bytes" {
     if native {
       out.push("__pion_rtw2_sbv_mm")
+    }
+  } else if sym == "pion_simd_count_chars_bytes" {
+    if native {
+      out.push("__pion_rtw2_sbv_cc")
     }
   } else if sym == "pion_simd_find_byte_bytes" || sym == "pion_simd_find_byte_str" {
     out.push("__pion_rtw2_sb_one")
@@ -280,6 +286,23 @@ fn sb_cmp_tail_ssa() -> String {
 }
 
 ///|
+fn sb_entry_count_chars_ssa() -> String {
+  #|function w $pion_simd_count_chars_bytes(l %b, w %start, w %end) {
+  #|@start
+  #|    %d =l call $__pion_rtw2_sb_chk(l %b, w %start, w %end, w 0)
+  #|    %s64 =l extsw %start
+  #|    %e64 =l extsw %end
+  #|    %p =l add %d, %s64
+  #|    %n =l sub %e64, %s64
+  #|    %c =l call $__pion_rtw2_sbv_cc(l %p, l %n)
+  #|    %r =w copy %c
+  #|    ret %r
+  #|}
+  #|
+  #|
+}
+
+///|
 fn sb_piece_ssa(name : String) -> String {
   if name == "pion_simd_crc32_ieee_bytes" {
     simd_crc32_ssa()
@@ -291,6 +314,10 @@ fn sb_piece_ssa(name : String) -> String {
     sb_entry_ranges_ssa(name, sb_cmp_tail_ssa())
   } else if name == "__pion_rtw2_sbv_mm" {
     sbv_mm_native_ssa()
+  } else if name == "pion_simd_count_chars_bytes" {
+    sb_entry_count_chars_ssa()
+  } else if name == "__pion_rtw2_sbv_cc" {
+    sbv_cc_native_ssa()
   } else if name == "pion_simd_find_byte_bytes" {
     sb_entry_byte_ssa(name, "0", "__pion_rtw2_sb_one")
   } else if name == "pion_simd_find_byte_str" {
@@ -871,6 +898,71 @@ fn sbv_mm_native_ssa() -> String {
 }
 
 ///|
+/// Native scalar: bytes of `p[0 .. n)` outside `0x80 .. 0xBF`, as `n` minus the
+/// continuation bytes. In a word those become one bit per byte, summed by a
+/// multiply (baseline x86-64 has no `popcnt`); the last word is shifted past the
+/// bytes already counted. Fewer than 8 bytes go one at a time.
+fn sbv_cc_native_ssa() -> String {
+  #|function l $__pion_rtw2_sbv_cc(l %p, l %n) {
+  #|@start
+  #|    %e =l add %p, %n
+  #|    %last =l sub %e, 8
+  #|    %short =w csltl %n, 8
+  #|    jnz %short, @bytes, @words
+  #|@words
+  #|    %q =l phi @start %p, @word %q1
+  #|    %c =l phi @start 0, @word %c1
+  #|    %more =w cultl %q, %last
+  #|    jnz %more, @word, @tail
+  #|@word
+  #|    %x =l loadl %q
+  #|    %xa =l shr %x, 7
+  #|    %xb =l shr %x, 6
+  #|    %xc =l xor %xb, -1
+  #|    %xd =l and %xa, %xc
+  #|    %xe =l and %xd, 72340172838076673
+  #|    %xf =l mul %xe, 72340172838076673
+  #|    %k =l shr %xf, 56
+  #|    %c1 =l add %c, %k
+  #|    %q1 =l add %q, 8
+  #|    jmp @words
+  #|@tail
+  #|    %y0 =l loadl %last
+  #|    %ov =l sub %q, %last
+  #|    %ov8 =l mul %ov, 8
+  #|    %ovw =w copy %ov8
+  #|    %y =l shr %y0, %ovw
+  #|    %ya =l shr %y, 7
+  #|    %yb =l shr %y, 6
+  #|    %yc =l xor %yb, -1
+  #|    %yd =l and %ya, %yc
+  #|    %ye =l and %yd, 72340172838076673
+  #|    %yf =l mul %ye, 72340172838076673
+  #|    %ky =l shr %yf, 56
+  #|    %ct =l add %c, %ky
+  #|    jmp @done
+  #|@bytes
+  #|    %bq =l phi @start %p, @byte %bq1
+  #|    %bc =l phi @start 0, @byte %bc1
+  #|    %bm =w cultl %bq, %e
+  #|    jnz %bm, @byte, @done
+  #|@byte
+  #|    %bv =w loadsb %bq
+  #|    %bi =w csltw %bv, -64
+  #|    %bl =l extuw %bi
+  #|    %bc1 =l add %bc, %bl
+  #|    %bq1 =l add %bq, 1
+  #|    jmp @bytes
+  #|@done
+  #|    %cn =l phi @tail %ct, @bytes %bc
+  #|    %r =l sub %n, %cn
+  #|    ret %r
+  #|}
+  #|
+  #|
+}
+
+///|
 /// Native scalar: first `a` or `b` in `p[0 .. n)`, offset or -1.
 fn sbv_f2_native_ssa() -> String {
   #|function l $__pion_rtw2_sbv_f2(l %p, l %n, w %a, w %b) {
@@ -1275,6 +1367,132 @@ fn wasm_build_sbv_mm_body() -> Array[Int] {
   b.push(0xAD) // i64.extend_i32_u
   b.push(0x0B)
   b
+}
+
+///|
+/// `__pion_rtw2_sbv_cc(p: i64, n: i64) -> i64`: bytes of `p[0 .. n)` outside
+/// `0x80 .. 0xBF`, as `n` minus the continuation bytes: `i8x16.lt_s` +
+/// `bitmask` + `popcnt` on 16-byte blocks. The last block (from 8 bytes on, the
+/// last 8 bytes) overlaps the ones before it; the shift drops what they counted.
+fn wasm_build_sbv_cc_body() -> Array[Int] {
+  // Params: 0=p, 1=n (i64)
+  // Locals: i32 2=cur 3=last 4=cont; v128 5=splat(-64)
+  let b : Array[Int] = [2, 3, 0x7F, 1, WASM_VALTYPE_V128]
+  wsb_wrap(b, 0, 2)
+  wsimd_i32_const(b, -64)
+  wasm_simd_op(b, WASM_SIMD_I8X16_SPLAT)
+  wsimd_local_set(b, 5)
+  wsimd_local_get(b, 1)
+  b.push(0x42) // i64.const
+  wasm_push_s64(b, 16L)
+  b.push(0x59) // i64.ge_s
+  b.push(0x04)
+  b.push(0x40)
+  wsb_cc_last(b, 16)
+  b.push(0x02)
+  b.push(0x40)
+  b.push(0x03)
+  b.push(0x40)
+  wsimd_local_get(b, 2)
+  wsimd_local_get(b, 3)
+  b.push(0x4F) // i32.ge_u
+  b.push(0x0D)
+  wasm_push_u32(b, 1)
+  wsb_cc_mask(b, 2, WASM_SIMD_V128_LOAD)
+  wsb_cc_add(b)
+  wsb_inc(b, 2, 16)
+  b.push(0x0C)
+  wasm_push_u32(b, 0)
+  b.push(0x0B)
+  b.push(0x0B)
+  wsb_cc_tail(b, WASM_SIMD_V128_LOAD)
+  b.push(0x05) // else
+  wsimd_local_get(b, 1)
+  b.push(0x42)
+  wasm_push_s64(b, 8L)
+  b.push(0x59)
+  b.push(0x04)
+  b.push(0x40)
+  wsb_cc_last(b, 8)
+  wsb_cc_mask(b, 2, WASM_SIMD_V128_LOAD64_ZERO)
+  wsb_cc_add(b)
+  wsb_inc(b, 2, 8)
+  wsb_cc_tail(b, WASM_SIMD_V128_LOAD64_ZERO)
+  b.push(0x05)
+  wsb_cc_last(b, 0)
+  b.push(0x02)
+  b.push(0x40)
+  b.push(0x03)
+  b.push(0x40)
+  wsimd_local_get(b, 2)
+  wsimd_local_get(b, 3)
+  b.push(0x46) // i32.eq
+  b.push(0x0D)
+  wasm_push_u32(b, 1)
+  wsimd_local_get(b, 4)
+  wsimd_local_get(b, 2)
+  b.push(0x2C) // i32.load8_s
+  wasm_push_u32(b, 0)
+  wasm_push_u32(b, 0)
+  wsimd_i32_const(b, -64)
+  b.push(0x48) // i32.lt_s
+  b.push(0x6A)
+  wsimd_local_set(b, 4)
+  wsb_inc(b, 2, 1)
+  b.push(0x0C)
+  wasm_push_u32(b, 0)
+  b.push(0x0B)
+  b.push(0x0B)
+  b.push(0x0B)
+  b.push(0x0B)
+  wsimd_local_get(b, 1)
+  wsimd_local_get(b, 4)
+  b.push(0xAD) // i64.extend_i32_u
+  b.push(0x7D) // i64.sub
+  b.push(0x0B)
+  b
+}
+
+///|
+/// `last = cur + n - width`.
+fn wsb_cc_last(b : Array[Int], width : Int) -> Unit {
+  wsimd_local_get(b, 2)
+  wsimd_local_get(b, 1)
+  b.push(0xA7) // i32.wrap_i64
+  b.push(0x6A)
+  wsimd_i32_const(b, width)
+  b.push(0x6B)
+  wsimd_local_set(b, 3)
+}
+
+///|
+/// Push one bit per continuation byte of the block at `local[at]`.
+fn wsb_cc_mask(b : Array[Int], at : Int, load : Int) -> Unit {
+  wsimd_local_get(b, at)
+  wasm_simd_mem(b, load, 0, 0)
+  wsimd_local_get(b, 5)
+  wasm_simd_op(b, WASM_SIMD_I8X16_LT_S)
+  wasm_simd_op(b, WASM_SIMD_I8X16_BITMASK)
+}
+
+///|
+/// `cont += popcnt(mask)`.
+fn wsb_cc_add(b : Array[Int]) -> Unit {
+  b.push(0x69) // i32.popcnt
+  wsimd_local_get(b, 4)
+  b.push(0x6A)
+  wsimd_local_set(b, 4)
+}
+
+///|
+/// The block at `last`, without its first `cur - last` bytes.
+fn wsb_cc_tail(b : Array[Int], load : Int) -> Unit {
+  wsb_cc_mask(b, 3, load)
+  wsimd_local_get(b, 2)
+  wsimd_local_get(b, 3)
+  b.push(0x6B)
+  b.push(0x76) // i32.shr_u
+  wsb_cc_add(b)
 }
 
 ///|
