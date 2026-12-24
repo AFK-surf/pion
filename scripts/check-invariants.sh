@@ -72,6 +72,7 @@ HOTSPOT_LIMITS = {
     "core/pkg_check.pion": 370,
     "core/pkg_groups.pion": 660,
     "core/pkg_keys.pion": 260,
+    "core/region_repeat.pion": 350,
     "core/sig_p2.pion": 9750,
     "core/sig_p3.pion": 8640,
     "core/sig*.pion": 26950,

@@ -64,6 +64,7 @@ let RM_HEAD : String =
   #|fn viag[T](xs : Array[Int], h : () -> T, f : (T) -> Unit) -> Unit { ignore(xs.length()); f(h()) }
   #|fn viac(xs : Array[Int], h : () -> Bag, c : Cb) -> Unit { ignore(xs.length()); (c.f)(h()) }
   #|trait Via { fn viat(self : Self, h : () -> Bag, f : (Bag) -> Unit) -> Unit }
+  #|fn rep(f : () -> Unit) -> Unit { f(); f() }
   #|impl Via for Pair { fn viat(self : Pair, h : () -> Bag, f : (Bag) -> Unit) -> Unit { ignore(self.xs.length()); f(h()) } }
   #|let GP : Pair = Pair::{ a: nb(), b: nb(), xs: [] }
   #|struct One { b : Bag }
@@ -428,4 +429,63 @@ test "lock regions: generated programs that give a function a closure" {
     let (head, cases) = rm_held_cases(true, wrapped)
     rm_check_accepted(cases, head=head)
   }
+}
+
+///|
+/// A place that first refers to a new object, then to another one: name, declaration, place.
+let RM_PLACE : Array[(String, String, String)] = [
+  ("variable", "let mut cur = nb()", "cur"),
+  ("field", "let p = Pair::{ a: nb(), b: nb(), xs: [] }", "p.b"),
+  ("element", "let cs = [nb()]", "cs[0]"),
+]
+
+///|
+/// Ways to run `S`, which stores in the place, and then `R`, which makes it refer to the other
+/// object; whether `S` may run after `R`.
+let RM_AGAIN : Array[(String, String, Bool)] = [
+  ("once", "S; R", false),
+  ("once, after", "R; S", true),
+  ("for", "for _i in 0..<2 { S; R }", true),
+  ("while, continue", "let mut n = 0; while n < 3 { n = n + 1; if n < 3 { S; R; continue }; ignore(n) }", true),
+  ("closure called twice", "let k = fn() { S; R }; k(); k()", true),
+  ("closure given to a function", "rep(fn() { S; R })", true),
+  ("two closures", "let k = fn() { S }; let r = fn() { R }; r(); k()", true),
+]
+
+///|
+/// Stores in a place that refers to another object when the store runs again: 1,260 programs,
+/// all in the lock callback itself (a function that gets both goes by types, see above).
+fn rm_again_cases(want : Bool) -> Array[RmCase] {
+  let out : Array[RmCase] = []
+  for from in RM_FROM {
+    let (from_name, x, inside) = from
+    for store in RM_STORE {
+      let (store_name, body, leaves) = store
+      for again in RM_AGAIN {
+        let (again_name, form, later) = again
+        if (inside || !leaves || !later) != want { continue }
+        for place in RM_PLACE {
+          let (place_name, decl, at) = place
+          let code = decl + "; " + form.replace("S", "let b = " + at + "; " + body).replace("R", at + " = " + x)
+          let code = if x == "w" { "g2.with_lock(fn(w) { " + code + " })" } else { code }
+          let param = match x { "o" => ", o : Bag"; "w" => ", g2 : Mutex[Bag]"; _ => "" }
+          out.push(RmCase::{
+            name: from_name + " | " + store_name + " | " + again_name + " | " + place_name,
+            src: "\npub fn q" + out.length().to_string() + "(g : Mutex[Pair]" + param + ") -> Unit { g.with_lock(fn(v) { " + code + " }) }\n",
+            // A copy made in the callback still counts as part of what it was made from when stored
+            // outside the lock; storing a fresh copy into another lock is accepted.
+            false_report: store_name == "copy" && !inside && later && x != "w",
+          })
+        }
+      }
+    }
+  }
+  out
+}
+
+///|
+test "lock regions: generated programs that store in another object when they run again" {
+  let accepted = rm_accepted(rm_again_cases(false))
+  assert(accepted.length() == 0, "accepted:\n" + accepted.join("\n"))
+  rm_check_accepted(rm_again_cases(true))
 }

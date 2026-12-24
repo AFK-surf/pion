@@ -42,11 +42,9 @@ fn reg_unknown_fn(st : RegionState, foreign~ : Bool = false) -> Int {
 }
 
 ///|
-/// An object that code outside the lock can reach.
+/// Any object that code outside the lock can reach: one node, as a call checked again makes none.
 fn reg_outside(st : RegionState) -> Int {
-  let r = reg_new(st, ext=true)
-  st.nodes[r / 8].escaped_below_depth = -1
-  r
+  reg_top_level(st, "?")
 }
 
 ///|
@@ -57,15 +55,15 @@ fn reg_given(st : RegionState, r : Int) -> Array[Int] {
   let seen : Map[Int, Bool] = Map([])
   let work = [r / 8]
   while work.pop() is Some(id) {
-    let n = st.nodes[id]
     if seen.contains(id) { continue }
     seen.set(id, true)
+    let n = st.nodes[id]
     if n.clo >= 0 {
       if st.clos[n.clo].ret_holds { work.push(st.clos[n.clo].ret / 8) }
       continue
     }
     if !n.link { out.push(id) }
-    if !n.detached { for x in n.children { work.push(x) } }
+    if !n.detached { for c in n.children { work.push(c) } }
   }
   out
 }
@@ -74,7 +72,7 @@ fn reg_given(st : RegionState, r : Int) -> Array[Int] {
 /// Whether `r` holds part of a guarded value for certain, not only by its type.
 fn reg_owned(st : RegionState, r : Int) -> Bool {
   let mut owned = false
-  reg_each(st, r, true, fn(id) { owned = owned || st.nodes[id].owner_mask != 0 })
+  reg_each(st, r, true, fn(id) { owned = owned || (st.nodes[id].owner_mask & st.active_locks) != 0 })
   owned
 }
 
@@ -91,8 +89,9 @@ fn reg_elsewhere(st : RegionState, refs : Array[Int]) -> Int {
     if seen.contains(id) { continue }
     seen.set(id, true)
     let n = st.nodes[id]
-    if n.owner_mask != 0 {
-      owners = owners | n.owner_mask
+    let om = n.owner_mask & st.active_locks
+    if om != 0 {
+      owners = owners | om
       continue
     }
     if n.foreign { return REG_FED_OUTSIDE }
@@ -110,7 +109,7 @@ fn reg_elsewhere(st : RegionState, refs : Array[Int]) -> Int {
   } else {
     REG_FED_OUTSIDE & owners.lnot()
   }
-  for k in 0..<st.lock_depths.length() { if depth < st.lock_depths[k] { bad = bad | (1 << k) } }
+  for k in 0..<st.lock_depths.length() { if (st.active_locks & (1 << k)) != 0 && depth < st.lock_depths[k] { bad = bad | (1 << k) } }
   bad
 }
 
@@ -134,7 +133,7 @@ fn region_feed(
         srcs.push(v.at)
         if reg_holds_fn(tc, st, v.ty) {
           roots.push(v.at)
-          shown = shown || st.nodes[v.at / 8].owner_mask != 0
+          shown = shown || (st.nodes[v.at / 8].owner_mask & st.active_locks) != 0
         } else {
           shown = true
         }
@@ -147,13 +146,16 @@ fn region_feed(
   // passed along with this one: that call sees what this one gives it.
   for r in roots {
     let mask = st.nodes[r / 8].param_mask
-    if mask == 0L { continue }
+    if mask == 0L || st.now >= 0 { continue }
     for q in 0..<st.clos.length() {
       let clo = st.clos[q]
       if clo.node >= 0 || (mask & (1L << reg_min(q, REG_CLO_BITS))) == 0L { continue }
       for i in 0..<args.length() {
         match refs[i] {
-          Some(v) if v.at / 8 != r / 8 => clo.given.push(RegGiven::{ reg: v.at, ty: v.ty, value: args[i] })
+          Some(v) if v.at / 8 != r / 8 => {
+            st.ver = st.ver + 1
+            clo.given.push(RegGiven::{ reg: v.at, ty: v.ty, value: args[i] })
+          }
           _ => ()
         }
       }
@@ -195,6 +197,7 @@ fn region_feed(
   let feed = fn(fed : Int) -> Bool {
     for id in callees {
       let n = st.nodes[id]
+      if (fed & n.fed.lnot()) != 0 { st.ver = st.ver + 1 }
       n.fed = n.fed | fed
       if n.clo >= 0 { st.refed.push(id) }
     }
@@ -208,13 +211,14 @@ fn region_feed(
     let targets : Array[Int] = []
     for r in srcs { for id in reg_given(st, r) { targets.push(id) } }
     for id in targets {
-      let owners = st.nodes[id].owner_mask
+      let owners = st.nodes[id].owner_mask & st.active_locks
       if owners == 0 {
         ok = feed(REG_FED_NEW) && ok
         for x in kept.stored { ok = reg_edge(st, id * 8, x) && ok }
       } else {
         for x in kept.stored {
           let n = st.nodes[x / 8]
+          if (owners & (n.owner_mask & n.in_lock_mask).lnot()) != 0 { st.ver = st.ver + 1 }
           n.owner_mask = n.owner_mask | owners
           n.in_lock_mask = n.in_lock_mask | owners
           ok = reg_settle(st, [x / 8]) && ok
@@ -247,7 +251,7 @@ fn region_debts(tc : TypeChecker, st : RegionState, at : Span) -> Unit {
     for q in 0..<st.clos.length() {
       if (params & (1L << reg_min(q, REG_CLO_BITS))) == 0L { continue }
       for k in 0..<st.lock_depths.length() {
-        if (owners & (1 << k)) == 0 { continue }
+        if (st.active_locks & (1 << k)) == 0 || (owners & (1 << k)) == 0 { continue }
         let clo = st.clos[q]
         let mut known = false
         for d in clo.debts { known = known || d.lock == k }

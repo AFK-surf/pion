@@ -120,6 +120,7 @@ let RB_FN_SEND : Array[String] = [
 ///|
 test "lock regions: every built-in function is in the table, or takes only `Send` values" {
   let names = rb_names()
+  names.push("Map")
   let calls : Array[String] = []
   for m in names { calls.push(m + "()") }
   let missing : Array[String] = []
@@ -155,6 +156,55 @@ test "lock regions: every static function of a built-in type is in the table" {
     }
   }
   assert(missing.length() == 0, missing.join(" "))
+}
+
+///|
+/// Whether a container or scalar of type `t` holds only `Send` elements (so `RbNew` cannot hand
+/// back a non-`Send` element of the receiver).
+fn rb_elems_send(tc : TypeChecker, t : Ty) -> Bool {
+  match t {
+    TBytes | TImmBytes | TBytesView | TStringBuilder => true
+    TArray(e) | TFixedArray(e) | TImmArray(e) | TOption(e) => is_send_ty(tc, e, [])
+    TMap(k, v) | TResult(k, v) => is_send_ty(tc, k, []) && is_send_ty(tc, v, [])
+    _ => is_send_ty(tc, t, [])
+  }
+}
+
+///|
+test "lock regions: every `RbNew` method returns only `Send` elements" {
+  let names = rb_names()
+  let mut checked = 0
+  for recv in rb_recvs() {
+    let (tname, ty) = recv
+    for m in names {
+      if !(reg_builtin_method(ty, m) is RbNew) { continue }
+      checked = checked + 1
+      let src = "struct Bag { mut n : Int }\nfn f(x : " + tname + ") -> Unit { let r = x." + m + "(); ignore((r, 1)) }\n"
+      let res = check_source_files_with_imports("testpkg", ["test.pion"], [src], [], true)
+      let err_msg = if res.tc.diagnostics.length() > 0 { res.tc.diagnostics[0].message } else { "" }
+      assert(res.tc.diagnostics.length() == 0, tname + "." + m + ": " + err_msg)
+      let mut rty : Option[Ty] = None
+      for fm in res.tc.expr_tys.files {
+        for k in fm.keys() {
+          match fm.get(k) {
+            Some(TTuple(ts)) => if ts.length() == 2 { rty = Some(ts[0]) }
+            _ => ()
+          }
+        }
+      }
+      for k in res.tc.expr_tys.other.keys() {
+        match res.tc.expr_tys.other.get(k) {
+          Some(TTuple(ts)) => if ts.length() == 2 { rty = Some(ts[0]) }
+          _ => ()
+        }
+      }
+      match rty {
+        Some(t) => assert(rb_elems_send(res.tc, t), tname + "." + m + " returns " + ty_to_string(t))
+        None => assert(false, tname + "." + m + " had no result type")
+      }
+    }
+  }
+  assert(checked >= 2, "too few RbNew methods: " + checked.to_string())
 }
 
 ///|
