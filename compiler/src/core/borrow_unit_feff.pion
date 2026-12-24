@@ -239,9 +239,39 @@ pub fn collect_pkg_typed_feff_per_file(
 }
 
 ///|
-/// Where `rows` has the syntactic hints of a function, only what they leave
-/// open is asked of the typed walk: a hint is never `false` where the typed
-/// verdict can be true (`sig_verify_flat_hints`).
+/// Whether a type is a built-in one without mutable storage, written bare:
+/// `agg_ty_is_copy` always holds for it. It says nothing of a container or a
+/// tuple, whatever it is made of: `Float` is no `Copy` type inside one.
+fn sig_ty_is_bare_scalar(t : TypeExpr) -> Bool {
+  match t {
+    TyName(n, args, _) =>
+      args.length() == 0 &&
+        (n == "Int" || n == "Int64" || n == "UInt" || n == "UInt64" || n == "Bool" || n == "Byte" || n == "Int8" ||
+          n == "Char" || n == "String" || n == "StrView" || n == "Unit" || n == "Double" || n == "Float" ||
+          n == "Float32" || n == "Never" || n == "ImmBytes" || n == "ImmBytesView")
+    _ => false
+  }
+}
+
+///|
+/// `(may return fresh, parameters it may preserve)`: never `false` where the
+/// typed verdict can be true, so only what this leaves open is asked of it.
+/// Takes the function's hints and adds what they miss. Those stay as they are:
+/// a row that names more functions changes `.sig`, and so checks every file
+/// again, on edits which change no verdict.
+fn sig_verify_flat_may(fd : FnDecl, fresh : Bool, preserved : Int64) -> (Bool, Int64) {
+  if fd.type_params.length() > 0 { return (false, 0L) }
+  if fd.body.length() == 0 { return (true, -1L) }
+  let may_fresh = fresh || !fn_has_self(fd) && (
+    fd.receiver_type.length() > 0 && sig_ty_may_be_flat(fd.ret_ty) ||
+      !sig_ty_is_bare_scalar(fd.ret_ty) && !sig_ty_may_have_storage(fd.ret_ty) && agg_fresh_tag(fd) != ""
+  )
+  (may_fresh, preserved)
+}
+
+///|
+/// Where `rows` has what the text tells of a function, only what that leaves
+/// open is asked of the typed walk (`sig_verify_flat_may`).
 fn vflat_peff_append_rows(
   pkg : Package,
   tc : TypeChecker,
@@ -267,7 +297,7 @@ fn vflat_peff_append_rows(
         match decl {
           DFn(fd) if fd.type_params.length() == 0 => {
             let (may_fresh, may_keep) = if ri < file_rows.length() {
-              (file_rows[ri].fresh, file_rows[ri].preserved)
+              (file_rows[ri].may_fresh, file_rows[ri].may_keep)
             } else {
               (true, -1L)
             }

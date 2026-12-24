@@ -1471,6 +1471,56 @@ grep -o '"code":"[A-Z_]*"' "$TMP_DIR/summary.log" | cmp - "$TMP_DIR/summary.warm
 grep -q E_VERIFY_ALIASING "$TMP_DIR/summary.warm" || { cat "$TMP_DIR/summary.log" >&2; fail "Option[Float] summary: wrong error"; }
 echo "  .peff summary rows cold==warm, an ended summary rechecks its reader (OK)"
 
+# An edit inside a body whose result is a container or a tuple changes no
+# signature: only the edited file gets a new object list (`.objs`, one per file
+# whose inputs changed), none of the four others.
+F14B="$TMP_DIR/body_only"
+CAS14B="$TMP_DIR/cas14_body"
+mkdir -p "$F14B"
+body_a() {
+  {
+    printf 'fn label(n : Int) -> String { n.to_string() }\n'
+    printf 'pub fn name_of(n : Int) -> Option[String] {\n  ignore(n * %s)\n  let r = label(n)\n  if n > 90 { return None }\n  Some(r)\n}\n' "$1"
+    printf 'pub fn pair_of(n : Int) -> (Int, Float) {\n  ignore(n * %s)\n  let half = Float::from_int(n)\n  let r = (n, half)\n  r\n}\n' "$2"
+    printf 'pub fn both_of(n : Int) -> Result[Int, String] {\n  ignore(n * %s)\n  let r = label(n)\n  if n > 0 { return Ok(n) }\n  Err(r)\n}\n' "$3"
+  } > "$F14B/a.pion"
+}
+for f14 in b c d; do
+  printf 'pub fn %s_len(n : Int) -> Int { n * 2 + 1 }\n' "$f14" > "$F14B/$f14.pion"
+done
+cat > "$F14B/main.pion" <<'PION'
+pub fn main(w : World) -> Unit {
+  let (n, _) = pair_of(b_len(1) + c_len(1) + d_len(1))
+  let name = match name_of(n) { Some(s) => s; None => "-" }
+  let ok = match both_of(n) { Ok(v) => v; Err(_) => 0 }
+  io_println(w, name + "," + ok.to_string())
+}
+PION
+body_build() {
+  env PION_CACHE_DIR="$1" "$PIONC" build --release -o "$2" "$F14B/a.pion" "$F14B/b.pion" "$F14B/c.pion" "$F14B/d.pion" "$F14B/main.pion" \
+    >"$TMP_DIR/body.log" 2>&1 || { cat "$TMP_DIR/body.log" >&2; fail "body edit build failed"; }
+  [ "$("$2")" = "9,9" ] || fail "body edit: wrong output"
+}
+body_lists() { find "$CAS14B/obj" -type f -name '*.objs' | wc -l | tr -d ' '; }
+body_a 2 2 2
+body_build "$CAS14B" "$TMP_DIR/body_warm"
+lists14=$(body_lists)
+[ "$lists14" = 5 ] || fail "body edit: $lists14 object lists of a cold build, want 5"
+for step14 in Option tuple Result; do
+  case "$step14" in
+    Option) body_a 3 2 2 ;;
+    tuple) body_a 3 3 2 ;;
+    Result) body_a 3 3 3 ;;
+  esac
+  body_build "$CAS14B" "$TMP_DIR/body_warm"
+  now14=$(body_lists)
+  [ $((now14 - lists14)) -le 1 ] || fail "body edit ($step14 result): $((now14 - lists14)) files compiled again, at most 1 expected"
+  lists14=$now14
+done
+body_build "$TMP_DIR/cas14_body_cold" "$TMP_DIR/body_cold"
+same_linked_image "$TMP_DIR/body_warm" "$TMP_DIR/body_cold" || fail "body edit warm != cold"
+echo "  body edits of functions returning a container or a tuple: one file each (OK)"
+
 # A generic body and a transitive sibling effect both contribute to the caller
 # object. Change one input at a time and restore both in reverse order.
 F14M="$TMP_DIR/generic_peff"
