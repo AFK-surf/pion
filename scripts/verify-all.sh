@@ -681,7 +681,7 @@ sh "$ROOT_DIR/tests/e2e/wave_l1b_eq_targets/run_e2e.sh" "$PIONC2"  # shard 2
 # P121: Opt-Track T byte-identical cold frontend (#fmutlink dedup rows, checked ConstInitPlan reuse, call-free #cdep row replay, carried loop fingerprints; fan-out mut slots, const-init fast/fallback/cycle/type-error plans, 5 loop kinds with multi-pass fixed points + 64-pass fallback, QBE >64-copy parallel move, cold SSA + binary parity).
 sh "$ROOT_DIR/tests/e2e/p121_frontend_cold_speed_opts/run_e2e.sh" "$PIONC2"  # shard 0
 # Built-in profiler (`--profile`, `pionc profile summary|diff`) and benchmark harness (`pionc bench`).
-sh "$ROOT_DIR/tests/e2e/test_prof_bench.sh" "$PIONC2"  # shard 1
+sh "$ROOT_DIR/tests/e2e/test_prof_bench.sh" "$PIONC2"  # shard 0
 # Wave J0: symlinked pionc self-location + atomic (temp + rename) native/Wasm32 link publishing.
 sh "$ROOT_DIR/tests/e2e/p93_cli_link_symlink/run_e2e.sh" "$PIONC2"  # shard 1
 # Wave H-2 Track H4: unboxed 1-based C-style unit enums + Option[UnitEnum] null niche (dev + release + ASan/LSan + Wasm32 + xpkg).

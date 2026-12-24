@@ -2209,6 +2209,8 @@ A runtime built as one object (`pionc`'s MSVC runtime object) compiles them into
   every `spawn` worker thread gets an 8 MiB stack on all platforms, matching the main thread — an explicit `pthread_attr_setstacksize` on every POSIX system (macOS secondary pthreads default to 512 KiB, glibc to `RLIMIT_STACK`, 2 MiB when unlimited;
   a failing `pthread_attr_init`/`setstacksize`/`pthread_create` is fatal, never a silent smaller stack), and an 8 MiB `_beginthreadex` reservation (`STACK_SIZE_PARAM_IS_A_RESERVATION`) on Windows)
 - `void    pion_scope_end(void *scope);` (joins all spawned threads deterministically before returning!)
+  The `pion_scope_*` entries are for compiler-generated code only: a package's or a host's C code may not call them either, and their signatures and behaviour may change without notice.
+  C code that needs a thread running Pion code calls `std/thread`, or creates the thread itself and enters Pion through `#any_thread` exports, the export that creates it included.
 - `void*   pion_chan_new(int64_t cap, int32_t elem_is_obj);`
 - `int32_t pion_chan_send(void *ch, int64_t val);` (returns 1 if sent, 0 if closed; freezes obj before enqueue)
 - `int32_t pion_chan_try_send(void *ch, int64_t val);` (1 sent, 0 closed, -1 open and full, retains objects only on success)
@@ -4773,6 +4775,29 @@ each has `*_test.pion` tests and is `pionc fmt --check` clean.
   `wq_flush_result` writes a pending tail directly via `tcp_write_sb_nb` without sealing when it drains in one call, and `wq_send`/`wq_send_sb` fast-path an empty queue directly via `tcp_write_nb`/`tcp_write_sb_nb` before queueing any unsent tail), `wq_pending` is `O(1)`, `wq_advance` releases sent segments immediately and compacts the slot array into a right-sized one once its sent prefix is `>= 32` slots and at least half of it (a fully drained queue keeps at most 64 slots), so a queue under sustained backpressure stays linear.
   Enum wrappers replace the `IO_AGAIN`/`0`/`-1` codes for exhaustive `match`: `poller_wait_result -> WaitResult` (`Ready(Int)` / `Timeout` / `Error`), `tcp_read_nb_result`/`tcp_write_nb_result`/`tcp_write_sb_nb_result`/`tcp_write_bytes_nb_result`/`tcp_write_imm_bytes_nb_result -> IoResult` (`Bytes(Int)` / `WouldBlock` / `Eof` (reads only) / `Error`;
   `max_bytes <= 0` is `Error`), `wq_flush_result -> FlushResult` (`Flushed` / `WouldBlock` / `Error`) and `tcp_accept_nb_result -> AcceptResult` (`Accepted(Int)` / `WouldBlock` / `Error`), all `#derive(Eq)` (`Error`, not `Err`, so the variants never shadow `Result::Err`). Cross-thread wakeups: `waker_new(w) -> Result[WakeHandle, String]` opens a `Send` handle not yet bound to a poller (to hand to worker threads, e.g. in an `ImmArray[WakeHandle]`), `poller_attach_waker(w, p, h) -> Bool` registers it with `EV_READ`, `poller_waker_new(w, p)` does both, `waker_wake`/`waker_drain`/`waker_fd` signal and consume it, and `waker_close(w, p, h)` / `waker_close_unattached(w, h)` close it (idempotent, one shared closed flag).
+- **`std/thread`**: OS threads that outlive the call that starts them, for Pion code built as a library.
+  A host calls one export to start a worker and another, later, to stop it, with no `main(world)` in between.
+  Where the thread can end before the function that starts it returns, use `scope` / `spawn` (§3.3), which joins on every path and needs no handle.
+  The package adds `+0 B` to `libpionrt.a`, and its C glue (`std/thread/csrc/`) is linked only into programs that use it.
+  - `start(move f : () -> Unit) -> Result[Thread, IoError]` takes no `World` and runs `f` on a new thread with the same 8 MiB stack as `spawn`.
+    What `f` captures must be `Send` (`E_NOT_SEND`), as for any `move` function parameter.
+    `Err` means the system could not create the thread, and everything `f` captured has been released.
+    A panic in `f` ends the process, as under `spawn`.
+    There is no name or priority parameter: `f` sets them for its own thread through the application's C code.
+  - `Thread::join(self)` waits until the thread has ended and has released what it captured.
+    Any thread may call it, several may at once, and after the first it returns immediately.
+    It panics on a detached thread and when a thread joins itself.
+  - `Thread::detach(self)` gives the thread up: the system frees it as soon as it ends, and nothing can wait for it any more.
+    It does nothing on a thread already detached or joined, or while a `join` waits for it.
+  - `Thread` is `Send`, and copies are the same thread.
+    Every one must reach `join` or `detach`.
+    A bare `start(f)` statement is `E_UNHANDLED_RESULT`, but the compiler does not find a handle that is stored or discarded and then forgotten: the thread runs all the same, and what the system keeps for it is never freed (LeakSanitizer reports it on Linux).
+  - `start` switches the runtime to multi-threaded mode itself, on the calling thread and before the new one exists, so an export that calls it needs no mark for that.
+    An export the host calls from several threads still needs `#any_thread`.
+  - When `main` returns, the process ends without waiting for these threads.
+    A host must not unload a Pion library while one of its threads runs.
+  - CPU and allocation profiles cover these threads with their call stacks, as under `spawn`.
+  - On Wasm32, which has one thread, `f` runs to its end inside `start`, as under `spawn`, so a worker that waits for messages sent after `start` finds none and ends.
 - **`std/udp`**: IPv4 and IPv6 datagrams, multicast, broadcast and local interface addresses.
   The package supports macOS, iOS, Linux, Android and Windows.
   Its link tables compile `std/udp/csrc/` on demand, with `libpionrt.a` `+0 B` and no native sources in `std/net`.

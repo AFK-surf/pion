@@ -644,6 +644,9 @@ static PION_NOINLINE PION_COLD PION_MINSIZE PionThreadTLS *pion_tls_mt(void) {
             if (__builtin_expect(t > 0x7FFFFFFFu, 0)) PION_FAIL(tid_exhausted);
             tls->tid = (uint32_t)t;
         }
+#ifdef PION_PROF
+        pion_prof_thread_init(); /* CPU samples of a thread without it have no callers */
+#endif
         pion_tls_attach(tls);
     }
     return tls;
@@ -6311,9 +6314,6 @@ static PION_COLD PION_MINSIZE unsigned __stdcall pion_spawn_trampoline(void *arg
 }
 #else
 static PION_COLD PION_MINSIZE void *pion_spawn_trampoline(void *arg) {
-#ifdef PION_PROF
-    pion_prof_thread_init();
-#endif
     (void)pion_tls_mt();
     PionScopeNode *node = (PionScopeNode *)arg;
     node->fn(node->env);

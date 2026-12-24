@@ -1,0 +1,75 @@
+///| std/thread: a thread that outlives the call that starts it, for Pion code
+///| built as a library: a host calls one export to start a worker and another,
+///| later, to stop it, with no `main(world)` in between. Where the thread can
+///| end before the function that starts it returns, use `scope` / `spawn`,
+///| which joins on every path and needs no handle.
+///|
+///| `start` needs nothing set up first: it switches the runtime to
+///| multi-threaded mode itself, on the calling thread, before the new thread
+///| exists. An export the host calls from several threads still needs
+///| `#any_thread`. A library must not be unloaded while a thread runs.
+
+import "ioerr"
+
+/// A started thread. Every handle must reach `join` or `detach`: one that gets
+/// neither runs all the same, but what the system keeps for it is never freed.
+/// Copies are the same thread, and any thread may use them.
+pub struct Thread {
+  /// The system's handle, or JOINED / DETACHED.
+  sys : Mutex[Int64]
+  /// Held while a `join` waits, so every other `join` waits as well. Never
+  /// taken by `detach`, which the thread may call on itself.
+  joining : Mutex[Unit]
+  /// The system's id of the thread while `f` runs, 0 before and after.
+  running : Mutex[Int64]
+}
+
+let JOINED : Int64 = 0L
+
+let DETACHED : Int64 = -1L
+
+/// Runs `f` on a new system thread with an 8 MiB stack, as `spawn` does; what
+/// it captures must be `Send`. `Err` when the system cannot create the thread,
+/// with everything `f` captured released. A panic in `f` ends the process.
+/// When `main` returns the process ends without waiting for the thread.
+/// On Wasm32, which has one thread, `f` runs to its end inside `start`, so
+/// a worker that waits for messages sent after `start` finds none and ends.
+pub fn start(move f : () -> Unit) -> Result[Thread, ioerr::IoError] {
+  let running = Mutex::new(0L)
+  let h = sys_start(fn() {
+    running.set(sys_self())
+    f()
+    running.set(0L)
+  })?
+  Ok(Thread::{ sys: Mutex::new(h), joining: Mutex::new(()), running })
+}
+
+/// Waits until the thread has ended and released what it captured. Any thread
+/// may call it, and again: after the first it returns at once. Panics on a
+/// detached thread, and when a thread joins itself.
+pub fn Thread::join(self : Thread) -> Unit {
+  if self.running.with_lock(fn(id) { id }) == sys_self() {
+    panic("thread::join: a thread cannot join itself")
+  }
+  self.joining.with_lock(fn(_) {
+    let h = take(self, JOINED)
+    if h == DETACHED { panic("thread::join: the thread is detached") }
+    if h != JOINED { sys_join(h) }
+  })
+}
+
+/// Gives the thread up: the system frees it as soon as it ends, and nothing
+/// can wait for it any more. Does nothing when it is already detached or
+/// joined, or while a `join` waits for it.
+pub fn Thread::detach(self : Thread) -> Unit {
+  let h = take(self, DETACHED)
+  if h != JOINED && h != DETACHED { sys_detach(h) }
+}
+
+/// The system's handle for the one caller that gets it, leaving `next`; or the
+/// state another caller left, unchanged.
+fn take(t : Thread, next : Int64) -> Int64 {
+  t.sys.replace_with(fn(h) {
+    if h == JOINED || h == DETACHED { (h, h) } else { (next, h) }
+  })
+}

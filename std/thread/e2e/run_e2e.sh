@@ -1,0 +1,603 @@
+#!/bin/sh
+set -eu
+
+# std/thread under a C host (host.c, with its own `main`) that calls the library
+# in lib/ (Linux, macOS, Windows MSYS2):
+#   1. start from an entry that is not `#any_thread`, before anything else
+#      entered the runtime, with both threads working on shared strings; start,
+#      send, stop and restart through `#any_thread` entries, also from another
+#      host thread; detach; the host's `main` returning over a waiting thread
+#      and over threads that allocate, free and lock;
+#      a system that refuses every thread (`Err`, no abort).
+#   2. joining oneself, and joining a detached thread, panic.
+#   3. Thousands of detached threads under a limit on the address space that
+#      holds the stacks of a few hundred (Linux).
+#   4. 1 under ASan (with LSan on Linux) and TSan. A thread neither
+#      joined nor detached is a leak LSan reports.
+#   5. What a thread must not have is E_NOT_SEND, through `thread::start` as
+#      through `spawn`.
+#   6. `--profile=cpu` shows the samples of such a thread and those of `main`
+#      with their callers (prof/; Linux and macOS).
+# PION_THREAD_E2E_STRESS=<n> repeats the runs of 1 that end with threads alive
+# or just ended, n times each, checking the exit code and all output
+# (scripts/e2e-stress-env.sh; default 1).
+PIONC="${1:-}"
+if [ -z "$PIONC" ] || [ ! -x "$PIONC" ]; then
+  echo "usage: $0 <path-to-pionc>" >&2
+  exit 1
+fi
+
+ROOT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)
+E2E_DIR="$ROOT_DIR/std/thread/e2e"
+TMP_DIR=$(mktemp -d)
+trap 'rm -rf "$TMP_DIR"' EXIT
+
+fail() {
+  echo "FAIL: std/thread e2e: $1" >&2
+  exit 1
+}
+
+OS=$(uname -s)
+case "$OS" in
+  MINGW* | MSYS* | CYGWIN*) CC_BIN="${CC:-gcc}" SYS_LIBS="-lws2_32 -lm" ;;
+  *) CC_BIN="${CC:-cc}" SYS_LIBS="-lm -lpthread" ;;
+esac
+RT="${PION_RT_LIB:-$ROOT_DIR/out/libpionrt.a}"
+[ -s "$RT" ] || fail "no runtime archive at $RT (set PION_RT_LIB)"
+
+"$PIONC" build --release --no-main --emit-staticlib "$TMP_DIR/libhost.a" "$E2E_DIR/lib"
+
+# link <name> <runtime archive> <cc flags...>: <name>.exe and <name>_refuse.exe
+link() {
+  _name=$1
+  _rt=$2
+  shift 2
+  # shellcheck disable=SC2086
+  "$CC_BIN" -O1 -g -Wall -Wextra -Werror "$@" "$E2E_DIR/host.c" "$TMP_DIR/libhost.a" "$_rt" $SYS_LIBS \
+    -o "$TMP_DIR/$_name.exe"
+  # shellcheck disable=SC2086
+  "$CC_BIN" -O1 -g -Wall -Wextra -Werror -DREFUSE "$@" "$E2E_DIR/host.c" "$TMP_DIR/libhost.a" "$_rt" $SYS_LIBS \
+    -o "$TMP_DIR/${_name}_refuse.exe"
+}
+
+# ok <name> <mode> [n]: the mode's own checks pass.
+ok() {
+  _exe="$TMP_DIR/$1.exe"
+  shift
+  _rc=0
+  _out=$("$_exe" "$@" 2>&1) || _rc=$?
+  [ "$_rc:$(printf '%s' "$_out" | tr -d '\r')" = "0:$1 ok" ] || fail "$_exe $*: exit $_rc: $_out"
+}
+
+# exits3 <name> <mode> [n]: `main` returned 3 over running threads, silently.
+exits3() {
+  _exe="$TMP_DIR/$1.exe"
+  shift
+  _rc=0
+  _out=$("$_exe" "$@" 2>&1) || _rc=$?
+  [ "$_rc" = 3 ] && [ -z "$_out" ] || fail "$_exe $*: exit $_rc: $_out"
+}
+
+# Everything but the panics, with n threads or rounds.
+modes() {
+  ok "$1" churn "$2"
+  ok "$1" restart
+  ok "$1" detached "$3"
+  exits3 "$1" running
+  exits3 "$1" busy 4
+  _out=$("$TMP_DIR/$1_refuse.exe" 2>&1 | tr -d '\r') || true
+  [ "$_out" = "refused ok" ] || fail "$1 refuse: $_out"
+}
+
+echo "=== [1/6] a C host ==="
+link plain "$RT"
+# A start that leaves the switch to the new thread fails about every second
+# run of `churn`.
+for _ in 1 2 3 4 5 6 7 8 9 10; do ok plain churn 100000; done
+modes plain 100000 200
+
+echo "=== [2/6] joins that cannot be ==="
+panics() {
+  _rc=0
+  _out=$("$TMP_DIR/plain.exe" "$1" 2>&1) || _rc=$?
+  [ "$_rc" != 0 ] || fail "$1: exited 0: $_out"
+  case "$_out" in
+    *"$2"*) ;;
+    *) fail "$1: exit $_rc: $_out" ;;
+  esac
+}
+(
+  ulimit -c 0 2>/dev/null || true
+  panics join-self "thread::join: a thread cannot join itself"
+  panics join-detached "thread::join: the thread is detached"
+)
+
+if [ "$OS" = Linux ]; then
+  echo "=== [3/6] detached threads are freed as they end ==="
+  # 3000 stacks of 8 MiB need 24 GB.
+  (
+    ulimit -v 4000000
+    ok plain detached 3000
+  )
+else
+  echo "=== [3/6] skipped: no address space limit on $OS ==="
+fi
+
+STRESS="${PION_THREAD_E2E_STRESS:-1}"
+echo "=== [4/6] exits, detaches and first starts, $STRESS times each ==="
+# stress <exit code> <all output of a run> <mode> [n]: no process but the runs
+# themselves in the loop (a fork is slow on Windows).
+stress() {
+  _want=$1
+  _line=$2
+  shift 2
+  _log="$TMP_DIR/stress_$1.log"
+  _i=0
+  while [ "$_i" -lt "$STRESS" ]; do
+    _rc=0
+    "$TMP_DIR/plain.exe" "$@" >>"$_log" 2>&1 || _rc=$?
+    [ "$_rc" = "$_want" ] || fail "run $_i of $*: exit $_rc: $(tail -n 5 "$_log")"
+    _i=$((_i + 1))
+  done
+  if [ -z "$_line" ]; then
+    [ ! -s "$_log" ] || fail "$*: printed $(head -n 5 "$_log")"
+  else
+    _out=$(tr -d '\r' <"$_log" | sort | uniq -c | sed 's/^ *//')
+    [ "$_out" = "$STRESS $_line" ] || fail "$*: printed $_out"
+  fi
+}
+PIDS=""
+stress 0 "churn ok" churn 5000 & PIDS="$PIDS $!"
+stress 0 "detached ok" detached 20 & PIDS="$PIDS $!"
+stress 3 "" running & PIDS="$PIDS $!"
+stress 3 "" busy 4 & PIDS="$PIDS $!"
+for _p in $PIDS; do wait "$_p" || fail "stress"; done
+
+echo "=== [5/6] what a thread must not have ==="
+THREAD_TOML_PATH="$ROOT_DIR/std/thread"
+if command -v cygpath >/dev/null 2>&1; then THREAD_TOML_PATH=$(cygpath -m "$THREAD_TOML_PATH"); fi
+REJECT="$TMP_DIR/reject"
+mkdir -p "$REJECT/dep"
+cat > "$REJECT/pion.toml" <<EOF
+[package]
+name = "thread_reject"
+version = "0.1.0"
+
+[dependencies]
+thread = { path = "$THREAD_TOML_PATH" }
+dep = { path = "dep" }
+EOF
+cat > "$REJECT/dep/pion.toml" <<EOF
+[package]
+name = "dep"
+version = "0.1.0"
+
+[dependencies]
+thread = { path = "$THREAD_TOML_PATH" }
+EOF
+cat > "$REJECT/dep/dep.pion" <<'EOF'
+import "thread"
+
+let seen : Array[Int] = []
+
+/// Changes a mutable top-level `let` of this package.
+pub fn touch() -> Unit {
+  seen.push(1)
+}
+
+pub fn go(move f : () -> Unit) -> Unit {
+  let _ = thread::start(f)
+}
+EOF
+cat > "$REJECT/main.pion" <<'EOF'
+// Every line marked `// no` hands a thread something it must not have, once
+// through `thread::start` and once through `spawn`: `pionc check` must report
+// E_NOT_SEND on each of them and nothing else (run_e2e.sh compares the lines).
+
+import "dep"
+import "thread"
+
+let hits : Array[Int] = []
+
+let total : AtomicInt = AtomicInt::new(0)
+
+fn work() -> Unit {
+  hits.push(1)
+}
+
+fn twice() -> Unit {
+  work()
+  work()
+}
+
+fn go(move f : () -> Unit) -> Unit {
+  let _ = thread::start(f)
+}
+
+fn go_spawn(world : World, move f : () -> Unit) -> Unit {
+  scope(world, fn(s : Scope) -> Unit { spawn(s, f) })
+}
+
+/// The caller owes that `f` may run on another thread, so it may be captured.
+fn go_wrapped(move f : () -> Unit) -> Unit {
+  let _ = thread::start(fn() { f() })
+}
+
+/// Hands `f` on twice.
+fn go_wrapped_twice(move f : () -> Unit) -> Unit {
+  go_wrapped(fn() { f() })
+}
+
+/// What a thread may have: nothing here is reported.
+fn allowed(world : World) -> Unit {
+  let n = AtomicInt::new(0)
+  let m = Mutex::new([1])
+  let _ = thread::start(fn() {
+    let _ = n.fetch_add(total.load())
+    m.with_lock(fn(a) { a.push(1) })
+  })
+  go(fn() { n.store(1) })
+  dep::go(fn() { n.store(2) })
+  go_spawn(world, fn() { n.store(3) })
+  go_wrapped(fn() { n.store(4) })
+  // A closure in a closure passes for what it captures (`spawn` refuses any).
+  // The checker only looks into the local in a function with a `move`.
+  let set = fn() { n.store(5) }
+  let own = [1]
+  let taken = move own
+  n.store(taken.length())
+  let _ = thread::start(fn() { set() })
+}
+
+fn start_array() -> Unit {
+  let a = [1]
+  let _ = thread::start(fn() { a.push(1) }) // no
+}
+
+fn spawn_array(world : World) -> Unit {
+  let a = [1]
+  scope(world, fn(s : Scope) -> Unit {
+    spawn(s, fn() { a.push(1) }) // no
+  })
+}
+
+fn start_map() -> Unit {
+  let m : Map[String, Int] = Map::new()
+  let _ = thread::start(fn() { m.set("a", 1) }) // no
+}
+
+fn spawn_map(world : World) -> Unit {
+  let m : Map[String, Int] = Map::new()
+  scope(world, fn(s : Scope) -> Unit {
+    spawn(s, fn() { m.set("a", 1) }) // no
+  })
+}
+
+fn start_closure_with_array() -> Unit {
+  let a = [1]
+  let add = fn() { a.push(1) }
+  let _ = thread::start(fn() { add() }) // no
+}
+
+fn spawn_closure_with_array(world : World) -> Unit {
+  let a = [1]
+  let add = fn() { a.push(1) }
+  scope(world, fn(s : Scope) -> Unit {
+    spawn(s, fn() { add() }) // no
+  })
+}
+
+fn start_closure_with_map() -> Unit {
+  let m : Map[String, Int] = Map::new()
+  let add = fn() { m.set("a", 1) }
+  let _ = thread::start(fn() { add() }) // no
+}
+
+fn spawn_closure_with_map(world : World) -> Unit {
+  let m : Map[String, Int] = Map::new()
+  let add = fn() { m.set("a", 1) }
+  scope(world, fn(s : Scope) -> Unit {
+    spawn(s, fn() { add() }) // no
+  })
+}
+
+fn start_global() -> Unit {
+  let _ = thread::start(fn() { hits.push(1) }) // no
+}
+
+fn spawn_global(world : World) -> Unit {
+  scope(world, fn(s : Scope) -> Unit {
+    spawn(s, fn() { hits.push(1) }) // no
+  })
+}
+
+fn start_global_via_fn() -> Unit {
+  let _ = thread::start(fn() { twice() }) // no
+}
+
+fn spawn_global_via_fn(world : World) -> Unit {
+  scope(world, fn(s : Scope) -> Unit {
+    spawn(s, fn() { twice() }) // no
+  })
+}
+
+fn start_global_via_package() -> Unit {
+  let _ = thread::start(fn() { dep::touch() }) // no
+}
+
+fn spawn_global_via_package(world : World) -> Unit {
+  scope(world, fn(s : Scope) -> Unit {
+    spawn(s, fn() { dep::touch() }) // no
+  })
+}
+
+fn start_named_fn() -> Unit {
+  let _ = thread::start(work) // no
+}
+
+fn spawn_named_fn(world : World) -> Unit {
+  scope(world, fn(s : Scope) -> Unit {
+    spawn(s, work) // no
+  })
+}
+
+fn start_named_fn_of_package() -> Unit {
+  let _ = thread::start(dep::touch) // no
+}
+
+fn spawn_named_fn_of_package(world : World) -> Unit {
+  scope(world, fn(s : Scope) -> Unit {
+    spawn(s, dep::touch) // no
+  })
+}
+
+fn start_local_with_array() -> Unit {
+  let a = [1]
+  let f = fn() { a.push(1) }
+  let _ = thread::start(f) // no
+}
+
+fn spawn_local_with_array(world : World) -> Unit {
+  let a = [1]
+  let f = fn() { a.push(1) }
+  scope(world, fn(s : Scope) -> Unit {
+    spawn(s, f) // no
+  })
+}
+
+fn start_local_with_global() -> Unit {
+  let f = fn() { hits.push(1) }
+  let _ = thread::start(f) // no
+}
+
+fn spawn_local_with_global(world : World) -> Unit {
+  let f = fn() { hits.push(1) }
+  scope(world, fn(s : Scope) -> Unit {
+    spawn(s, f) // no
+  })
+}
+
+fn start_local_named_fn() -> Unit {
+  let f = work
+  let _ = thread::start(f) // no
+}
+
+fn spawn_local_named_fn(world : World) -> Unit {
+  let f = work
+  scope(world, fn(s : Scope) -> Unit {
+    spawn(s, f) // no
+  })
+}
+
+fn own_fn_array() -> Unit {
+  let a = [1]
+  go(fn() { a.push(1) }) // no
+}
+
+fn own_fn_global() -> Unit {
+  go(fn() { hits.push(1) }) // no
+}
+
+fn own_fn_named_fn() -> Unit {
+  go(work) // no
+}
+
+fn own_fn_local_with_array() -> Unit {
+  let a = [1]
+  let f = fn() { a.push(1) }
+  go(f) // no
+}
+
+fn other_package_array() -> Unit {
+  let a = [1]
+  dep::go(fn() { a.push(1) }) // no
+}
+
+fn other_package_global() -> Unit {
+  dep::go(fn() { hits.push(1) }) // no
+}
+
+fn other_package_named_fn() -> Unit {
+  dep::go(work) // no
+}
+
+fn other_package_local_with_array() -> Unit {
+  let a = [1]
+  let f = fn() { a.push(1) }
+  dep::go(f) // no
+}
+
+fn own_fn_spawn_array(world : World) -> Unit {
+  let a = [1]
+  go_spawn(world, fn() { a.push(1) }) // no
+}
+
+fn own_fn_spawn_global(world : World) -> Unit {
+  go_spawn(world, fn() { hits.push(1) }) // no
+}
+
+fn own_fn_spawn_named_fn(world : World) -> Unit {
+  go_spawn(world, work) // no
+}
+
+fn own_fn_spawn_local_with_array(world : World) -> Unit {
+  let a = [1]
+  let f = fn() { a.push(1) }
+  go_spawn(world, f) // no
+}
+
+fn go_wrapped_array() -> Unit {
+  let a = [1]
+  go_wrapped(fn() { a.push(1) }) // no
+}
+
+fn go_wrapped_global() -> Unit {
+  go_wrapped(fn() { hits.push(1) }) // no
+}
+
+fn go_wrapped_named_fn() -> Unit {
+  go_wrapped(work) // no
+}
+
+fn go_wrapped_local() -> Unit {
+  let a = [1]
+  let f = fn() { a.push(1) }
+  go_wrapped(f) // no
+}
+
+fn go_wrapped_twice_array() -> Unit {
+  let a = [1]
+  go_wrapped_twice(fn() { a.push(1) }) // no
+}
+
+fn go_wrapped_twice_global() -> Unit {
+  go_wrapped_twice(fn() { hits.push(1) }) // no
+}
+
+fn go_wrapped_twice_named_fn() -> Unit {
+  go_wrapped_twice(work) // no
+}
+
+fn go_wrapped_twice_local() -> Unit {
+  let a = [1]
+  let f = fn() { a.push(1) }
+  go_wrapped_twice(f) // no
+}
+
+fn nested_array() -> Unit {
+  let own = [1]
+  let taken = move own
+  total.store(taken.length())
+  let a = [1]
+  let k = fn() { a.push(1) }
+  let _ = thread::start(fn() { k() }) // no
+}
+
+fn nested_global() -> Unit {
+  let own = [1]
+  let taken = move own
+  total.store(taken.length())
+  let k = fn() { hits.push(1) }
+  let _ = thread::start(fn() { k() }) // no
+}
+
+fn nested_global_via_fn() -> Unit {
+  let own = [1]
+  let taken = move own
+  total.store(taken.length())
+  let k = fn() { work() }
+  let _ = thread::start(fn() { k() }) // no
+}
+
+fn nested_let_mut() -> Unit {
+  let own = [1]
+  let taken = move own
+  total.store(taken.length())
+  let mut n = 0
+  let k = fn() { n = n + 1 }
+  let _ = thread::start(fn() { k() }) // no
+  n = 2
+}
+
+fn nested_two_deep() -> Unit {
+  let own = [1]
+  let taken = move own
+  total.store(taken.length())
+  let a = [1]
+  let j = fn() { a.push(1) }
+  let k = fn() { j() }
+  let _ = thread::start(fn() { k() }) // no
+}
+
+fn nested_replaced() -> Unit {
+  let own = [1]
+  let taken = move own
+  total.store(taken.length())
+  let a = [1]
+  let mut k = fn() { () }
+  if a.length() > 0 { k = fn() { a.push(1) } }
+  let _ = thread::start(fn() { k() }) // no
+}
+
+pub fn main(world : World) -> Int {
+  allowed(world)
+  0
+}
+EOF
+_rc=0
+"$PIONC" check --json "$REJECT" >"$TMP_DIR/reject.json" || _rc=$?
+[ "$_rc" != 0 ] || fail "reject/: accepted"
+tr '{' '\n' <"$TMP_DIR/reject.json" | sed -n 's/.*"line":\([0-9]*\),.*"code":"\([A-Z_]*\)".*/\1 \2/p' | sort -u >"$TMP_DIR/got"
+grep -n '// no' "$REJECT/main.pion" | sed -n 's/^\([0-9]*\):.*) \/\/ no$/\1 E_NOT_SEND/p' | sort -u >"$TMP_DIR/want"
+[ -s "$TMP_DIR/want" ] && cmp -s "$TMP_DIR/want" "$TMP_DIR/got" ||
+  fail "reject/main.pion: lines reported (>) are not those marked (<): $(diff "$TMP_DIR/want" "$TMP_DIR/got")"
+
+case "$OS" in
+  MINGW* | MSYS* | CYGWIN*)
+    echo "=== [6/6] skipped: no CPU profile on $OS; no sanitizers either ==="
+    echo "std/thread e2e ok"
+    exit 0
+    ;;
+esac
+echo "=== [6/6] CPU profile, sanitizers ==="
+(
+  unset PION_RT_LIB
+  "$PIONC" run --profile=cpu --json --profile-out "$TMP_DIR/cpu.json" "$E2E_DIR/prof" >/dev/null 2>&1 || fail "run --profile=cpu"
+)
+# All the time goes to a function both call, so the C function every such thread
+# begins in and `main` are only seen as callers.
+grep -q '"name": *"thread_main"' "$TMP_DIR/cpu.json" || fail "the CPU profile has no callers in a thread"
+grep -q '"name": *"main"' "$TMP_DIR/cpu.json" || fail "the CPU profile has no callers in main"
+LSAN=0
+if [ "$OS" = Linux ]; then LSAN=1; fi
+export ASAN_OPTIONS="halt_on_error=1:detect_leaks=$LSAN" TSAN_OPTIONS="halt_on_error=1"
+# san <address|thread> <prebuilt runtime or "">: 1 when the toolchain has none.
+san() {
+  _lib="$TMP_DIR/libpionrt_$1.a"
+  _rc=0
+  if [ -n "$2" ] && [ -s "$2" ] && { [ ! -f "$2.cc" ] || [ "$(cat "$2.cc")" = "$CC_BIN" ]; }; then
+    cp "$2" "$_lib"
+  else
+    CC="$CC_BIN" sh "$ROOT_DIR/scripts/san-rt.sh" "$1" "$_lib" || _rc=$?
+  fi
+  if [ "$_rc" = 77 ]; then
+    [ "${PION_REQUIRE_SANITIZERS:-0}" != 1 ] || fail "-fsanitize=$1 is required but unavailable"
+    echo "NOTE: no -fsanitize=$1 toolchain; skipped"
+    return 1
+  fi
+  [ "$_rc" = 0 ] || fail "san-rt.sh $1 (exit $_rc)"
+  link "$1" "$_lib" "-fsanitize=$1" -fno-omit-frame-pointer
+  modes "$1" 20000 50
+}
+if san address "${PION_RT_ASAN_LIB:-${PION_ASAN_RT_LIB:-}}" && [ "$LSAN" = 1 ]; then
+  _rc=0
+  _out=$("$TMP_DIR/address.exe" dropped 10 2>&1) || _rc=$?
+  case "$_rc:$_out" in
+    0:*) fail "threads neither joined nor detached went unreported" ;;
+    *"detected memory leaks"*pion_thread_start*) ;;
+    *) fail "dropped: exit $_rc: $_out" ;;
+  esac
+fi
+san thread "${PION_RT_TSAN_LIB:-${PION_TSAN_RT_LIB:-}}" || true
+
+echo "std/thread e2e ok"

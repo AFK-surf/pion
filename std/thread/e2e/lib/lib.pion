@@ -1,0 +1,151 @@
+// The library host.c drives: no `main`, no `World`.
+
+import "ioerr"
+import "thread"
+
+let words : Mutex[Array[String]] = Mutex::new([])
+
+let queue : Channel[Int] = Channel::new(8)
+
+let sum : AtomicInt = AtomicInt::new(0)
+
+let worker : Mutex[Option[thread::Thread]] = Mutex::new(None)
+
+/// Allocates, locks and counts references on shared strings; the length of
+/// all it read.
+fn churn(n : Int) -> Int {
+  let mut read = 0
+  for i in 0..n {
+    let s = "w\{i % 7}"
+    words.with_lock(fn(ws) { if ws.length() < 64 { ws.push(s) } else { ws[i % 64] = s } })
+    read = read + words.with_lock(fn(ws) { ws[i % ws.length()] }).length()
+  }
+  read
+}
+
+fn must(r : Result[thread::Thread, ioerr::IoError]) -> thread::Thread {
+  match r {
+    Ok(t) => t
+    Err(e) => panic(e.message)
+  }
+}
+
+/// Not `#any_thread`, and the first call into the library: the runtime is
+/// still single-threaded when `start` runs. Both threads then work on `words`,
+/// which only comes out right if `start` made the switch before the new thread
+/// existed.
+pub extern "C" fn lib_churn(n : Int) -> Int {
+  let t = must(thread::start(fn() { let _ = churn(n) }))
+  let read = churn(n)
+  t.join()
+  read
+}
+
+/// Adds what `queue` brings to `sum`, until a 0.
+fn work() -> Unit {
+  while true {
+    match queue.recv() {
+      Some(0) => break
+      Some(v) => {
+        let _ = sum.fetch_add(v)
+      }
+      None => break
+    }
+  }
+}
+
+#any_thread
+pub extern "C" fn lib_start() -> Unit {
+  worker.set(Some(must(thread::start(work))))
+}
+
+#any_thread
+pub extern "C" fn lib_send(v : Int) -> Unit {
+  let _ = queue.send(v)
+}
+
+/// Stops the worker; the sum so far.
+#any_thread
+pub extern "C" fn lib_stop() -> Int {
+  let _ = queue.send(0)
+  match worker.replace_with(fn(t) { (None, t) }) {
+    Some(t) => t.join()
+    None => ()
+  }
+  sum.load()
+}
+
+/// Starts and detaches `n` threads, one after the other; how many ran.
+pub extern "C" fn lib_detached(n : Int) -> Int {
+  let done : Channel[Int] = Channel::new(1)
+  let mut ran = 0
+  for i in 0..n {
+    let name = ["thread \{i}"].to_imm()
+    must(thread::start(fn() { let _ = done.send(name[0].length()) })).detach()
+    if done.recv() is Some(_) { ran = ran + 1 }
+  }
+  ran
+}
+
+/// Starts `n` threads that allocate, free and lock until the process ends, and
+/// returns once each has begun.
+pub extern "C" fn lib_busy(n : Int) -> Unit {
+  let begun : Channel[Int] = Channel::new(n)
+  for _i in 0..n {
+    must(thread::start(fn() {
+      churn(100)
+      let _ = begun.send(1)
+      while true {
+        churn(1000)
+      }
+    })).detach()
+  }
+  for _i in 0..n { begun.recv() }
+}
+
+/// Ends `n` threads that were neither joined nor detached.
+pub extern "C" fn lib_dropped(n : Int) -> Int {
+  let done : Channel[Int] = Channel::new(1)
+  for _i in 0..n {
+    must(thread::start(fn() { let _ = done.send(1) }))
+    done.recv()
+  }
+  n
+}
+
+/// `n` starts the system refuses; the sum of the errors' codes, or -1 when one
+/// succeeded. Each closure holds a heap value `start` has to release.
+pub extern "C" fn lib_refused(n : Int) -> Int {
+  let mut codes = 0
+  for i in 0..n {
+    let name = ["thread \{i}"].to_imm()
+    match thread::start(fn() { let _ = name[0].length() }) {
+      Ok(_) => return -1
+      Err(e) => {
+        if !e.message.starts_with("start thread: ") { return -2 }
+        codes = codes + e.code
+      }
+    }
+  }
+  codes
+}
+
+/// Panics on the new thread.
+pub extern "C" fn lib_join_self() -> Unit {
+  let own : Channel[thread::Thread] = Channel::new(1)
+  let t = must(thread::start(fn() {
+    match own.recv() {
+      Some(me) => me.join()
+      None => ()
+    }
+  }))
+  let _ = own.send(t)
+  t.join()
+}
+
+/// Panics.
+pub extern "C" fn lib_join_detached() -> Unit {
+  let t = must(thread::start(fn() {}))
+  t.detach()
+  t.join()
+}
