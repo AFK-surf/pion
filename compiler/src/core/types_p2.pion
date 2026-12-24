@@ -517,6 +517,27 @@ fn tc_check_generic_call_expansive(tc : TypeChecker) -> Bool {
 }
 
 ///|
+fn tc_check_eq_send_bound(
+  tc : TypeChecker,
+  caller_key : String,
+  callee_name : String,
+  ty : Ty,
+  sp : Span,
+) -> Bool {
+  let saved = tc.cur_send_tparams
+  tc.cur_send_tparams = tc.fn_send_tparams.get(caller_key).unwrap_or([])
+  let ok = is_send_ty(tc, ty, [])
+  tc.cur_send_tparams = saved
+  if !ok {
+    let actual = ty_to_string(ty)
+    tc_err(tc, sp, "E_NOT_SEND",
+      "`Eq` comparison in `" + callee_name + "` requires `" + actual + " : Send`",
+      actual + " : Send", actual, "pass a Send type or add a Send bound to the caller")
+  }
+  ok
+}
+
+///|
 /// Closes the generic `==` / `!=` check: a type parameter compared in a
 /// generic body must be instantiated with a value-comparable type.
 /// Requirements propagate through generic callers before reporting.
@@ -656,7 +677,19 @@ fn resolve_eq_uses(tc : TypeChecker) -> Unit {
   let mut i = 0
   while i < tc.eq_uses.length() {
     let u = tc.eq_uses[i]
-    if eq_tparams_has(tc, u.callee_key, u.tparam) && !eq_comparable(tc, u.concrete) {
+    let needs_eq = eq_tparams_has(tc, u.callee_key, u.tparam)
+    let mut send_ok = true
+    if needs_eq && ty_has_nominal(u.concrete) {
+      let obs : Array[TraitObligation] = []
+      collect_eq_trait_obligations_rec(tc, u.concrete, obs, Map([]))
+      for ob in obs {
+        if ob.trait_name == "@builtin:Send" &&
+          !tc_check_eq_send_bound(tc, u.caller_key, u.callee_name, ob.target_ty, u.span) {
+          send_ok = false
+        }
+      }
+    }
+    if needs_eq && send_ok && !eq_comparable(tc, u.concrete) {
       let cname = ty_to_string(u.concrete)
       tc_err(
         tc,
@@ -897,7 +930,9 @@ fn resolve_eq_uses(tc : TypeChecker) -> Unit {
         while oi < obs.length() {
           let ob = obs[oi]
           let nty = subst_ty(ob.target_ty, cs.subst)
-          if ty_top_is_concrete(nty) && !tc.impls.contains(ob.trait_name + "::" + ty_base_name(nty)) {
+          if ob.trait_name == "@builtin:Send" {
+            let _ = tc_check_eq_send_bound(tc, cs.caller_key, cs.callee_name, nty, cs.span)
+          } else if ty_top_is_concrete(nty) && !tc.impls.contains(ob.trait_name + "::" + ty_base_name(nty)) {
             let cname = ty_to_string(nty)
             let disp_tr = display_trait_name(ob.trait_name)
             let (mi_fixit, _) = tc_missing_impl_fixit(tc, ob.trait_name, nty)
@@ -1279,6 +1314,11 @@ fn resolve_type_expr(
       TFn(ptys, rty)
     }
     TyDynTrait(tname, sp) => {
+      if canon_trait_name(tc, tname) == "@builtin:Send" {
+        tc_err(tc, sp, "E_UNKNOWN_TRAIT", "`Send` is a built-in bound and cannot be used as a `dyn` type",
+          "object-safe trait", "Send", "use a generic parameter with a Send bound")
+        return TError
+      }
       let stl = lookup_source_trait_ex(
         tc,
         tname,
@@ -4417,7 +4457,11 @@ fn send_abstract_arg(
   match arg {
     TInt | TString | TBytes | TPtr => return arg
     TChannel(TInt) => return arg
-    TParam(_) => return if allow_tparam { TParam("_") } else { TPtr }
+    TParam(tp) => {
+      if allow_tparam { return TParam("_") }
+      if str_arr_contains(tc.cur_send_tparams, tp) { return TChannel(TInt) }
+      return TPtr
+    }
     _ => ()
   }
   let cls = send_classify_ty(tc, arg, allow_tparam, st, mut min_depth)
@@ -4643,7 +4687,8 @@ fn is_send_ty_count_visits(tc : TypeChecker, t : Ty) -> (Bool, Int) {
 fn is_send_ty(tc : TypeChecker, t : Ty, _visiting : Array[String]) -> Bool {
   match t {
     TInt | TInt64 | TUInt | TUInt64 | TDouble | TFloat | TBool | TByte | TInt8 | TChar | TString | TStrView | TImmBytes | TImmBytesView | TUnit | TAtomicInt | TWorld | TNever | TError => true
-    TScope | TPtr | TBytes | TBytesView | TStringBuilder | TArray(_) | TFixedArray(_) | TMap(_, _) | TDynTrait(_) | TStrong(_) | TWeak(_) | TParam(_) | TFn(_, _) => false
+    TScope | TPtr | TBytes | TBytesView | TStringBuilder | TArray(_) | TFixedArray(_) | TMap(_, _) | TDynTrait(_) | TStrong(_) | TWeak(_) | TFn(_, _) => false
+    TParam(tp) => str_arr_contains(tc.cur_send_tparams, tp)
     TStruct(name, args) if args.length() == 0 && tc.in_pass3 => {
       let key = "S:" + name
       match tc.send_cache.get(key) {
@@ -4860,7 +4905,7 @@ fn is_send_ty_rec(
     TDynTrait(_) => false
     // Single-threaded handles with unsynchronized control blocks.
     TStrong(_) | TWeak(_) => false
-    TParam(_) => allow_tparam
+    TParam(tp) => allow_tparam || str_arr_contains(tc.cur_send_tparams, tp)
     TImmArray(e) => is_send_ty_rec(tc, e, allow_tparam, st, mut min_depth)
     TOption(e) => is_send_ty_rec(tc, e, allow_tparam, st, mut min_depth)
     TResult(ok, err) =>
@@ -8794,6 +8839,17 @@ fn eq_comparable_path(
                   all_ok = false
                   break
                 }
+              } else if tr == "@builtin:Send" {
+                let mut d = 999999
+                let ok = if ty_has_tparam(sargs[ai]) {
+                  is_send_ty_rec(tc, sargs[ai], true, send_state_new(), mut d)
+                } else {
+                  is_send_ty(tc, sargs[ai], [])
+                }
+                if !ok {
+                  all_ok = false
+                  break
+                }
               } else {
                 let ok_tr = match sargs[ai] {
                   TParam(_) | TError | TNever => true
@@ -8894,6 +8950,17 @@ fn eq_comparable_path(
               let tr = btrs[bi]
               if tr == "@builtin:Eq" {
                 if !eq_comparable_path(tc, eargs[ai], depth + 1, stack_keys, stack_mut, ok_cache, sub_back) {
+                  all_ok = false
+                  break
+                }
+              } else if tr == "@builtin:Send" {
+                let mut d = 999999
+                let ok = if ty_has_tparam(eargs[ai]) {
+                  is_send_ty_rec(tc, eargs[ai], true, send_state_new(), mut d)
+                } else {
+                  is_send_ty(tc, eargs[ai], [])
+                }
+                if !ok {
                   all_ok = false
                   break
                 }

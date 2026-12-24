@@ -739,6 +739,7 @@ fn mg_pkg_has_potential_taint(pkg : Package, tc : TypeChecker) -> Bool {
           }
         DFn(fd) if fd.type_bounds.length() > 0 => return true
         DImpl(id) => {
+          if id.type_bounds.length() > 0 { return true }
           for md in id.methods {
             if md.type_bounds.length() > 0 { return true }
           }
@@ -788,8 +789,9 @@ fn is_send_ty_quick(tc : TypeChecker, t : Ty) -> Bool {
   match t {
     TInt | TInt64 | TUInt | TUInt64 | TDouble | TFloat | TBool | TByte | TInt8 | TChar | TString | TStrView | TImmBytes | TImmBytesView | TUnit | TAtomicInt | TWorld | TNever | TError =>
     true
-    TScope | TPtr | TArray(_) | TFixedArray(_) | TBytes | TBytesView | TMap(_, _) | TStringBuilder | TDynTrait(_) | TStrong(_) | TWeak(_) | TParam(_) | TFn(_, _) =>
+    TScope | TPtr | TArray(_) | TFixedArray(_) | TBytes | TBytesView | TMap(_, _) | TStringBuilder | TDynTrait(_) | TStrong(_) | TWeak(_) | TFn(_, _) =>
     false
+    TParam(tp) => str_arr_contains(tc.cur_send_tparams, tp)
     TImmArray(e) | TOption(e) | TChannel(e) => is_send_ty_quick(tc, e)
     TResult(ok, err) => is_send_ty_quick(tc, ok) && is_send_ty_quick(tc, err)
     TTuple(elems) => {
@@ -3988,6 +3990,8 @@ fn tc_check_mut_globals_concurrency(
     while di < f.decls.length() {
       match f.decls[di] {
         DFn(fd) => {
+          let saved_send_tparams = tc.cur_send_tparams
+          tc.cur_send_tparams = tc.fn_send_tparams.get(span_key(fd.span)).unwrap_or([])
           let key = if fd.receiver_type != "" {
             "m:" + fd.receiver_type + "::" + fd.name
           } else {
@@ -4025,6 +4029,7 @@ fn tc_check_mut_globals_concurrency(
             pi = pi + 1
           }
           mg_collect_edges_stmts(tc, fd.body, sb, edges, unchecked_file)
+          tc.cur_send_tparams = saved_send_tparams
           mg_shadow_buf_reset(sb)
           node_keys.push(key)
           node_edges.push(edges)
@@ -4051,6 +4056,8 @@ fn tc_check_mut_globals_concurrency(
           let mut mi = 0
           while mi < id.methods.length() {
             let md = id.methods[mi]
+            let saved_send_tparams = tc.cur_send_tparams
+            tc.cur_send_tparams = tc.fn_send_tparams.get(span_key(md.span)).unwrap_or([])
             // Key each impl method by full canonical `(trait, target, method)` so
             // implementing two traits with the same method name on the same type
             // never overwrites or swaps trait identity regardless of declaration order.
@@ -4088,6 +4095,7 @@ fn tc_check_mut_globals_concurrency(
               pi = pi + 1
             }
             mg_collect_edges_stmts(tc, md.body, sb, edges, unchecked_file)
+            tc.cur_send_tparams = saved_send_tparams
             mg_shadow_buf_reset(sb)
             node_keys.push(key)
             node_edges.push(edges)
@@ -4848,6 +4856,8 @@ fn mg_check_boundary_decls(
       match f.decls[di] {
         DFn(fd) =>
         if tc.mg_boundary_decls.contains(mg_decl_key(fi, di, 0)) {
+          let saved_send_tparams = tc.cur_send_tparams
+          tc.cur_send_tparams = tc.fn_send_tparams.get(span_key(fd.span)).unwrap_or([])
           let bsh : Map[String, Int] = Map([])
           let tl : Map[String, String] = Map([])
           let mut pi = 0
@@ -4860,6 +4870,7 @@ fn mg_check_boundary_decls(
             pi = pi + 1
           }
           mg_check_boundaries_stmts(tc, fd.body, bsh, paths, tl)
+          tc.cur_send_tparams = saved_send_tparams
         }
         DExternFn(ed) if ed.has_body =>
         if tc.mg_boundary_decls.contains(mg_decl_key(fi, di, 0)) {
@@ -4877,6 +4888,8 @@ fn mg_check_boundary_decls(
           while mi < id.methods.length() {
             if tc.mg_boundary_decls.contains(mg_decl_key(fi, di, mi)) {
               let md = id.methods[mi]
+              let saved_send_tparams = tc.cur_send_tparams
+              tc.cur_send_tparams = tc.fn_send_tparams.get(span_key(md.span)).unwrap_or([])
               let bsh : Map[String, Int] = Map([])
               let tl : Map[String, String] = Map([])
               let mut pi = 0
@@ -4889,6 +4902,7 @@ fn mg_check_boundary_decls(
                 pi = pi + 1
               }
               mg_check_boundaries_stmts(tc, md.body, bsh, paths, tl)
+              tc.cur_send_tparams = saved_send_tparams
             }
             mi = mi + 1
           }

@@ -398,6 +398,8 @@ fn is_c_abi_ret_ty(t : Ty) -> Bool {
 fn display_trait_name(name : String) -> String {
   if name == "@builtin:Eq" {
     "Eq"
+  } else if name == "@builtin:Send" {
+    "Send"
   } else if starts_with_str(name, "@canon:") {
     slice_str(name, 7, name.length())
   } else {
@@ -407,6 +409,9 @@ fn display_trait_name(name : String) -> String {
 
 ///|
 fn canon_trait_name(tc : TypeChecker, name : String) -> String {
+  if name == "Send" || name == "@builtin:Send" {
+    return "@builtin:Send"
+  }
   if name == "@builtin:Eq" {
     return "@builtin:Eq"
   }
@@ -4310,54 +4315,17 @@ fn make_default_arg_env(
     )
     j = j + 1
   }
-  let merged_tparams : Array[String] = if extra_type_params.length() == 0 && decl.type_params.length() == 0 {
-    env.type_params
-  } else {
-    let mt : Array[String] = Array::with_capacity(env.type_params.length() + extra_type_params.length() + decl.type_params.length())
-    let mut ti = 0
-    while ti < env.type_params.length() {
-      mt.push(env.type_params[ti])
-      ti = ti + 1
-    }
-    ti = 0
-    while ti < extra_type_params.length() {
-      if !str_arr_contains(mt, extra_type_params[ti]) {
-        mt.push(extra_type_params[ti])
-      }
-      ti = ti + 1
-    }
-    ti = 0
-    while ti < decl.type_params.length() {
-      if !str_arr_contains(mt, decl.type_params[ti]) {
-        mt.push(decl.type_params[ti])
-      }
-      ti = ti + 1
-    }
-    mt
+  let tparams : Array[String] = extra_type_params.copy()
+  for tp in decl.type_params {
+    if !str_arr_contains(tparams, tp) { tparams.push(tp) }
   }
-  let merged_bounds : Map[String, Array[String]] = if decl.type_bounds.length() == 0 {
-    env.type_bounds
-  } else {
-    let mb = env.type_bounds.copy()
-    let mut bi = 0
-    while bi < decl.type_bounds.length() {
-      let tb = decl.type_bounds[bi]
-      let ctrs : Array[String] = []
-      let mut ci = 0
-      while ci < tb.traits.length() {
-        let raw_tr = tb.traits[ci]
-        let tr_n = if starts_with_str(raw_tr, "@canon:") || !is_imported {
-          canon_trait_name(tc, raw_tr)
-        } else {
-          raw_tr
-        }
-        ctrs.push(tr_n)
-        ci = ci + 1
-      }
-      mb.set(tb.param, ctrs)
-      bi = bi + 1
+  let bounds : Map[String, Array[String]] = Map([])
+  for tb in decl.type_bounds {
+    let ctrs : Array[String] = []
+    for tr in tb.traits {
+      ctrs.push(if starts_with_str(tr, "@canon:") || !is_imported { canon_trait_name(tc, tr) } else { tr })
     }
-    mb
+    bounds.set(tb.param, ctrs)
   }
   Env::{
     in_unsafe: false,
@@ -4366,8 +4334,8 @@ fn make_default_arg_env(
     moved: Map([]),
     has_world: env.has_world,
     ret_ty: env.ret_ty,
-    type_params: merged_tparams,
-    type_bounds: merged_bounds,
+    type_params: tparams,
+    type_bounds: bounds,
     fn_key: env.fn_key,
     fn_lparen_span: env.fn_lparen_span,
     fn_has_params: env.fn_has_params,
@@ -4816,16 +4784,20 @@ fn into_check_type_bounds(
             let mut ti = 0
             while ti < tb.traits.length() {
               let raw_tr = tb.traits[ti]
-              let req_tr = if raw_tr == "@builtin:Eq" {
-                "@builtin:Eq"
+              let req_tr = if raw_tr == "@builtin:Eq" || raw_tr == "@builtin:Send" {
+                raw_tr
               } else if starts_with_str(raw_tr, "@canon:") || !is_imported {
                 canon_trait_name(tc, raw_tr)
               } else {
                 raw_tr
               }
-              let has_bound = match env.type_bounds.get(other_tp) {
-                Some(btrs) => str_arr_contains(btrs, req_tr)
-                None => false
+              let has_bound = if req_tr == "@builtin:Send" {
+                is_send_ty(tc, concrete_ty, [])
+              } else {
+                match env.type_bounds.get(other_tp) {
+                  Some(btrs) => str_arr_contains(btrs, req_tr)
+                  None => false
+                }
               }
               if !has_bound {
                 return false
@@ -4838,14 +4810,16 @@ fn into_check_type_bounds(
             let mut ti = 0
             while ti < tb.traits.length() {
               let raw_tr = tb.traits[ti]
-              let req_tr = if raw_tr == "@builtin:Eq" {
-                "@builtin:Eq"
+              let req_tr = if raw_tr == "@builtin:Eq" || raw_tr == "@builtin:Send" {
+                raw_tr
               } else if starts_with_str(raw_tr, "@canon:") || !is_imported {
                 canon_trait_name(tc, raw_tr)
               } else {
                 raw_tr
               }
-              if req_tr == "@builtin:Eq" {
+              if req_tr == "@builtin:Send" {
+                if !is_send_ty(tc, concrete_ty, []) { return false }
+              } else if req_tr == "@builtin:Eq" {
                 if !eq_comparable(tc, concrete_ty) {
                   return false
                 }
@@ -4868,14 +4842,18 @@ fn into_check_type_bounds(
                 let mut tri = 0
                 while tri < eq_tr_obs.length() {
                   let ob = eq_tr_obs[tri]
-                  let ok_tr = match ob.target_ty {
-                    TParam(etp) =>
-                      match env.type_bounds.get(etp) {
-                        Some(btrs) => str_arr_contains(btrs, ob.trait_name)
-                        None => false
-                      }
-                    TError | TNever => true
-                    _ => tc.impls.contains(ob.trait_name + "::" + ty_base_name(ob.target_ty))
+                  let ok_tr = if ob.trait_name == "@builtin:Send" {
+                    is_send_ty(tc, ob.target_ty, [])
+                  } else {
+                    match ob.target_ty {
+                      TParam(etp) =>
+                        match env.type_bounds.get(etp) {
+                          Some(btrs) => str_arr_contains(btrs, ob.trait_name)
+                          None => false
+                        }
+                      TError | TNever => true
+                      _ => tc.impls.contains(ob.trait_name + "::" + ty_base_name(ob.target_ty))
+                    }
                   }
                   if !ok_tr {
                     return false
@@ -5712,19 +5690,31 @@ fn tc_check_type_bounds(
   while bi < decl.type_bounds.length() {
     let tb = decl.type_bounds[bi]
     match subst.get(tb.param) {
-      Some(concrete_ty) =>
+      Some(concrete_ty) => {
+        if str_arr_contains(tb.traits, "@builtin:Send") || str_arr_contains(tb.traits, "Send") {
+          if !is_send_ty(tc, concrete_ty, []) {
+            let actual = ty_to_string(concrete_ty)
+            tc_err(tc, sp, "E_NOT_SEND",
+              "type argument `" + tb.param + " = " + actual + "` does not satisfy `Send` required by `" + decl.name + "`",
+              tb.param + " : Send", actual, "use a Send type, or add a Send bound if the argument is a type parameter")
+          }
+        }
         match concrete_ty {
           TError | TNever => ()
           TParam(other_tp) => {
             let mut ti = 0
             while ti < tb.traits.length() {
               let raw_tr = tb.traits[ti]
-              let req_tr = if raw_tr == "@builtin:Eq" {
-                "@builtin:Eq"
+              let req_tr = if raw_tr == "@builtin:Eq" || raw_tr == "@builtin:Send" {
+                raw_tr
               } else if starts_with_str(raw_tr, "@canon:") || !is_imported {
                 canon_trait_name(tc, raw_tr)
               } else {
                 raw_tr
+              }
+              if req_tr == "@builtin:Send" {
+                ti = ti + 1
+                continue
               }
               let disp_tr = display_trait_name(req_tr)
               let has_bound = match env.type_bounds.get(other_tp) {
@@ -5756,12 +5746,16 @@ fn tc_check_type_bounds(
             let mut ti = 0
             while ti < tb.traits.length() {
               let raw_tr = tb.traits[ti]
-              let req_tr = if raw_tr == "@builtin:Eq" {
-                "@builtin:Eq"
+              let req_tr = if raw_tr == "@builtin:Eq" || raw_tr == "@builtin:Send" {
+                raw_tr
               } else if starts_with_str(raw_tr, "@canon:") || !is_imported {
                 canon_trait_name(tc, raw_tr)
               } else {
                 raw_tr
+              }
+              if req_tr == "@builtin:Send" {
+                ti = ti + 1
+                continue
               }
               let disp_tr = display_trait_name(req_tr)
               if req_tr == "@builtin:Eq" {
@@ -5843,6 +5837,7 @@ fn tc_check_type_bounds(
             }
           }
         }
+      }
       None => ()
     }
     bi = bi + 1
@@ -7679,7 +7674,7 @@ fn check_fn_call(
       } else {
         into_adjust_arg_expected(tc, env, resolved_args[i], exp_p, p_is_into)
       }
-      let saved_def_scope = tc_enter_default_arg_scope(tc, is_def, finfo.is_imported)
+      let saved_def_scope = tc_enter_default_arg_scope(tc, is_def, finfo.is_imported, arg_env)
       let track_cl_retry = unbound_param_tps.length() > 0
       if track_cl_retry {
         tc.closure_retry_depth = tc.closure_retry_depth + 1

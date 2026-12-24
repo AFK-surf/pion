@@ -1,4 +1,16 @@
 ///|
+fn send_bound_params(env : Env) -> Array[String] {
+  let out : Array[String] = []
+  for tp in env.type_bounds.keys() {
+    match env.type_bounds.get(tp) {
+      Some(bounds) if str_arr_contains(bounds, "@builtin:Send") => out.push(tp)
+      _ => ()
+    }
+  }
+  out
+}
+
+///|
 /// `check_expr_inner` arm for `EDotVariant`, outlined so the dispatcher keeps a small
 /// stack frame (deep `else if` / nested-expression recursion re-enters it per level).
 fn check_dot_variant_expr(
@@ -5694,6 +5706,8 @@ fn check_package_with_imports_mapped_plan_qt(
     cross_params: Map([]),
     cross_param_keys: [],
     cur_fn_key: "",
+    cur_send_tparams: [],
+    fn_send_tparams: Map([]),
     in_pass3: false,
     scope_live: false,
     expansive_ready: false,
@@ -5949,7 +5963,10 @@ fn check_package_with_imports_mapped_plan_qt(
             vi = vi + 1
           }
         }
-        DTrait(td) if !type_decl_lost(lost_types, td.span) => {
+        DTrait(td) if td.name == "Send" =>
+          tc_err(tc, td.span, "E_DUP_DEF", "`Send` is a built-in bound and cannot name a user trait",
+            "user trait name", td.name, "rename the trait")
+        DTrait(td) if td.name != "Send" && !type_decl_lost(lost_types, td.span) => {
           if !tc.traits.contains(td.name) {
             tc.trait_names.push(td.name)
           }
@@ -6081,7 +6098,8 @@ fn check_package_with_imports_mapped_plan_qt(
             let mut ti = 0
             while ti < tb.traits.length() {
               let tr_name = tb.traits[ti]
-              if tr_name == "@builtin:Eq" || (tr_name == "Eq" && !tc.traits.contains("Eq")) {
+              if tr_name == "Send" || tr_name == "@builtin:Send" ||
+                tr_name == "@builtin:Eq" || (tr_name == "Eq" && !tc.traits.contains("Eq")) {
                 ti = ti + 1
                 continue
               }
@@ -6467,7 +6485,7 @@ fn check_package_with_imports_mapped_plan_qt(
             }
           }
         }
-        DTrait(td) if !type_decl_lost(lost_types, td.span) => {
+        DTrait(td) if td.name != "Send" && !type_decl_lost(lost_types, td.span) => {
           tc_check_dup_trait_methods(tc, td)
           let tmethods : Array[TraitMethodInfo] = []
           let self_tp : Array[String] = ["Self"]
@@ -6601,6 +6619,13 @@ fn check_package_with_imports_mapped_plan_qt(
             imi = imi + 1
           }
           let c_trait = canon_trait_name(tc, id.trait_name)
+          if c_trait == "@builtin:Send" {
+            tc_err(tc, id.span, "E_UNKNOWN_TRAIT", "`Send` is a built-in bound and cannot be implemented",
+              "user trait or Eq", "Send", "remove the impl; the compiler determines whether a type is Send")
+            tc.rejected_impls.set(span_key(id.span), true)
+            di = di + 1
+            continue
+          }
           let c_target = canon_target_type_name(tc, id.target_type)
           let impl_key = c_trait + "::" + c_target
           if c_trait == "@builtin:Eq" {
@@ -6732,7 +6757,7 @@ fn check_package_with_imports_mapped_plan_qt(
                 while ti < tb.traits.length() {
                   let raw_tr = tb.traits[ti]
                   let ctr = canon_trait_name(tc, raw_tr)
-                  if ctr != "@builtin:Eq" {
+                  if ctr != "@builtin:Eq" && ctr != "@builtin:Send" {
                     let stl_b = lookup_source_trait_ex(tc, raw_tr, id.span, false)
                     match stl_b.info {
                       None =>
@@ -7617,7 +7642,7 @@ fn check_package_with_imports_mapped_plan_qt(
             Some(cty) => tc_check_custom_eq_map_keys_in_ty(tc, cty, cd.span)
             None => ()
           }
-        DTrait(td) if !type_decl_lost(lost_types, td.span) =>
+        DTrait(td) if td.name != "Send" && !type_decl_lost(lost_types, td.span) =>
           match tc.traits.get(td.name) {
             Some(tinfo) => {
               let mut mi = 0
@@ -7950,7 +7975,7 @@ fn tc_check_pass3_and_finish(
               }
               let saved_fn_key = tc.cur_fn_key
               tc.cur_fn_key = env.fn_key
-              if env.fn_key != "" { check_generic_shared_signature(tc, finfo) }
+              let saved_send_tparams = tc.cur_send_tparams
               let mut bi = 0
               while bi < fd.type_bounds.length() {
                 let tb = fd.type_bounds[bi]
@@ -7962,6 +7987,11 @@ fn tc_check_pass3_and_finish(
                 }
                 env.type_bounds.set(tb.param, ctrs)
                 bi = bi + 1
+              }
+              tc.cur_send_tparams = send_bound_params(env)
+              if env.fn_key != "" {
+                if tc.cur_send_tparams.length() > 0 { tc.fn_send_tparams.set(env.fn_key, tc.cur_send_tparams) }
+                check_generic_shared_signature(tc, finfo)
               }
               let mut pi = 0
               while pi < fd.params.length() && pi < finfo.param_tys.length() {
@@ -8088,6 +8118,7 @@ fn tc_check_pass3_and_finish(
                 }
               }
               tc.cur_fn_key = saved_fn_key
+              tc.cur_send_tparams = saved_send_tparams
               tc_end_decl_mg(tc, fi, di, 0)
               env_release(tc, env)
             }
@@ -8220,7 +8251,7 @@ fn tc_check_pass3_and_finish(
                     env.fn_key = span_key(md.span)
                     let saved_fn_key = tc.cur_fn_key
                     tc.cur_fn_key = env.fn_key
-                    if impl_tps.length() > 0 { check_generic_shared_signature(tc, finfo) }
+                    let saved_send_tparams = tc.cur_send_tparams
                     let mut bi = 0
                     while bi < id.type_bounds.length() {
                       let tb = id.type_bounds[bi]
@@ -8244,6 +8275,11 @@ fn tc_check_pass3_and_finish(
                       }
                       env.type_bounds.set(tb.param, ctrs)
                       bi = bi + 1
+                    }
+                    tc.cur_send_tparams = send_bound_params(env)
+                    if impl_tps.length() > 0 {
+                      if tc.cur_send_tparams.length() > 0 { tc.fn_send_tparams.set(env.fn_key, tc.cur_send_tparams) }
+                      check_generic_shared_signature(tc, finfo)
                     }
                     env.in_no_io = md.no_io
                     env.no_io_fn_name = if md.receiver_type != "" {
@@ -8348,6 +8384,7 @@ fn tc_check_pass3_and_finish(
                       )
                     }
                     tc.cur_fn_key = saved_fn_key
+                    tc.cur_send_tparams = saved_send_tparams
                     tc_end_decl_mg(tc, fi, di, mi)
                     env_release(tc, env)
                   }
@@ -8440,7 +8477,7 @@ fn tc_check_pass3_and_finish(
           tc_end_decl_mg(tc, fi, di, 0)
           env_release(tc, env)
         }
-        DTrait(td) => {
+        DTrait(td) if td.name != "Send" => {
           for m in td.methods {
             tc_check_unsafe_decl(tc, m.span, m.is_unsafe, false)
           }
@@ -8489,7 +8526,19 @@ fn tc_check_pass3_and_finish(
             id.type_params.length() > 0 &&
             id.methods.length() == 1 {
             let md = id.methods[0]
-            match tc.eq_tparams.get(span_key(md.span)) {
+            let key = span_key(md.span)
+            let saved = tc.cur_send_tparams
+            tc.cur_send_tparams = tc.fn_send_tparams.get(key).unwrap_or([])
+            for ob in tc.eq_trait_obligations.get(key).unwrap_or([]) {
+              if ob.trait_name == "@builtin:Send" && !is_send_ty(tc, ob.target_ty, []) {
+                let actual = ty_to_string(ob.target_ty)
+                tc_err(tc, md.span, "E_NOT_SEND",
+                  "`impl Eq for " + id.target_type + "` requires `" + actual + " : Send`",
+                  actual + " : Send", actual, "add the required Send bound to the `impl[...]` header")
+              }
+            }
+            tc.cur_send_tparams = saved
+            match tc.eq_tparams.get(key) {
               Some(used_tps) => {
                 let mut ui = 0
                 while ui < used_tps.length() {
@@ -9413,7 +9462,7 @@ fn check_tparam_static_call(
         }
       }
       // An unknown bound was already reported where it is declared.
-      None => unknown_bound = true
+      None => if bounds[bi] != "@builtin:Send" { unknown_bound = true }
     }
     bi = bi + 1
   }
