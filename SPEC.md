@@ -2507,9 +2507,17 @@ Windows packages do not yet (a known difference): they carry `share/pion/runtime
   linear probe ≤ 32, overflow counted in `dropped_cpu`) and walks the interrupted frame-pointer chain (≤ 128 frames, return addresses PAC stripped, `- 1`) into a static lock-free 8,192-slot stack table whose frames are bump-allocated from a static 524,288-frame pool (`STACK cpu 0 <count> 0 <frames>`, `frames[0]` = the PC;
   both are zero-filled BSS, resident only as far as samples touch them). It never allocates or locks.
   macOS does not sample by signal: the kernel hands an `ITIMER_PROF` signal to a thread only when that thread next enters the kernel, so a computing thread's samples piled up on the instructions that touch fresh pages.
-  The sampler thread looks once in every period, at a random instant of it (an uncoalesced `kqueue` timer), and counts one sample for each thread that is running then: it suspends the thread, reads its registers and stack and resumes it.
-  Code so gets its CPU time divided by the period in expectation, whether it runs in one piece or in bursts, and even when the program itself runs on a timer of that frequency.
-  With more busy threads than cores the kernel does not tell which of them have one, so a look counts each with the probability cores / threads (cores taken by other programs are not known, and make the count too high).
+  The sampler thread looks once in every period, at a random instant of it (an uncoalesced `kqueue` timer), and counts one sample for each thread that computes then: it suspends the thread, reads its registers and stack and resumes it.
+  Code so gets about its CPU time divided by the period, whether it runs in one piece or in bursts, and on a busy machine too.
+  The kernel also calls a thread running that waits for a core; the sampler tells it by its CPU time, which has not grown once it is stopped.
+  Such a thread gets no sample right after a system call, where it has only just woken; elsewhere it lost its core while it computed, often to the sampler itself, and counts.
+  The interrupt of the sampler's timer also fires timers of the program that macOS may fire early (those of `usleep` for instance), so threads wake just when the sampler looks.
+  A thread therefore gets at most its CPU time divided by the period, plus 4 samples; a pause or a reset, however short, starts that count again.
+  The limit cuts chance off on one side, so a thread that computes only part of the time gets slightly too few samples even without timers: 1 % to 5 % in simulations, the more the fewer periods it runs (computing half the time, 2.4 % in 200 periods and 1 % in 5,000).
+  It holds for the thread as a whole: samples that one phase of a thread did not use up, because looks came late or the cores were busy, can go to a later phase that waits on timers, which then counts too often.
+  With more computing threads than cores a window of a few looks is uneven between them: a look starts at a random thread and takes as many samples as there are cores, so the threads that follow a row of idle ones are sampled first.
+  This makes the number of samples of a thread right, not their place: in a thread that waits on timers, the code that runs first after such a wait still counts too often against the rest of the thread.
+  Very short bursts count a little too seldom: about a fifth for 15 µs of work after each timed wait, where the return from the wait takes a share of the thread's samples.
   The sampler asks to be a real-time thread, because busy cores make the looks of an ordinary one late.
   A look that comes late all the same is not made up for (`observed_cpu_interval_us` shows it).
   A thread is stopped only right after it was seen running, no `SIGPROF` handler or `ITIMER_PROF` is installed, and the profiler's own threads are left out.

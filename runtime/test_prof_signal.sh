@@ -1,16 +1,25 @@
 #!/bin/sh
-# Check the machine code linked from libpionrt_prof.a. pthread and TLS
+# Check the machine code of a program, or on macOS of libpionrt_prof.a, whose calls
+# test_prof does not show: it defines thread_info itself. pthread and TLS
 # resolution are allowed during normal stack registration and forbidden in
 # the SIGPROF handler (macOS: in what runs while a sampled thread is stopped)
 # and all helpers it uses, including when compiled out of line.
 set -eu
+bin="$1"
+case "$bin" in
+    *.a)
+        tmp=$(mktemp -d)
+        trap 'rm -rf "$tmp"' EXIT
+        bin="$tmp/prof.dylib"
+        cc -dynamiclib -Wl,-force_load,"$1" -Wl,-undefined,dynamic_lookup -o "$bin" ;;
+esac
 case "$(uname -s)" in
     # otool can join the padding before an x86-64 function to its first
     # instruction and lose the label.
     Darwin)
-        asm=$(xcrun llvm-objdump --macho --disassemble --no-show-raw-insn "$1" 2>/dev/null) || asm=$(otool -tvV "$1")
+        asm=$(xcrun llvm-objdump --macho --disassemble --no-show-raw-insn "$bin" 2>/dev/null) || asm=$(otool -tvV "$bin")
         entry=pion_prof_sample_thread ;;
-    Linux) asm=$(objdump -d "$1"); entry=pion_prof_sigprof_handler ;;
+    Linux) asm=$(objdump -d "$bin"); entry=pion_prof_sigprof_handler ;;
     *) exit 0 ;;
 esac
 
@@ -20,7 +29,7 @@ printf '%s\n' "$asm" | awk -v entry="$entry" '
         if (handler) found = 1
         sampler = handler || /pion_prof_(signal_stack|extract_(pc|fp_sp)|record_cpu(_stack)?|strip_pac|mix64)/
         # what runs while the thread is stopped, and what binds its imports
-        stopped = handler || /pion_prof_signal_stack/
+        stopped = handler || /pion_prof_(signal_stack|thread_runs)/
         binder = /pion_prof_sample_bind/
         next
     }

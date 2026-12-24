@@ -550,7 +550,7 @@ fi
 
 # Run sampling and multicore measurements without background CPU load.
 "$OUT_DIR/test_prof"
-sh "$ROOT_DIR/runtime/test_prof_signal.sh" "$OUT_DIR/test_prof"
+sh "$ROOT_DIR/runtime/test_prof_signal.sh" "$OUT_DIR/libpionrt_prof.a"
 if [ "${PION_SKIP_BENCH:-0}" != "1" ]; then
   PION_BENCH_ONLY=1 PION_SKIP_RT_TEST=1 PION_SKIP_QBE_BUILD=1 sh "$ROOT_DIR/scripts/bootstrap.sh"
 fi
