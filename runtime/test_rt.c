@@ -11285,6 +11285,28 @@ static void *zc_blocked_send_thread(void *arg) {
 }
 #endif
 
+#ifdef PION_TEST_SCOPE_REAP_HOOK
+extern void (*pion_test_read_hook)(int fd);
+static char g_grow_path[512];
+static int g_grow_start, g_grow_reads;
+
+/* Bytes [from, to) of the pattern. */
+static void grow_append(const char *mode, int from, int to) {
+    FILE *f = fopen(g_grow_path, mode);
+    assert(f != NULL);
+    for (int i = from; i < to; i++) assert(fputc('!' + i % 90, f) != EOF);
+    assert(fclose(f) == 0);
+}
+
+/* First read: the offset is moved, as if shared with a descriptor that has
+ * already read g_grow_start bytes. Second read: the file has grown. */
+static void grow_before_read(int fd) {
+    if (g_grow_reads == 0) assert(lseek(fd, g_grow_start, SEEK_SET) == g_grow_start);
+    if (g_grow_reads == 1) grow_append("ab", 200, 400);
+    g_grow_reads++;
+}
+#endif
+
 static void test_zero_copy_fs_read_and_chan_closed(int argc, char **argv) {
     void *w = pion_world_init(argc, argv);
     char dir[440], fpath[512];
@@ -11343,7 +11365,7 @@ static void test_zero_copy_fs_read_and_chan_closed(int argc, char **argv) {
 
 
     /* Concurrent grow/truncate stress exercising both EOF-probe growth fallback
-     * (pion_read_fd_all_prefixed) and early-EOF shrink copy under O2/ASan/TSan. */
+     * (pion_read_fd_all) and early-EOF shrink copy under O2/ASan/TSan. */
     {
         char spath[512];
         snprintf(spath, sizeof(spath), "%s/grow_trunc.dat", dir);
@@ -11397,6 +11419,34 @@ static void test_zero_copy_fs_read_and_chan_closed(int argc, char **argv) {
         assert(pion_world_fs_remove(w, s_spath) == 1);
         pion_rc_dec(s_spath);
     }
+
+#ifdef PION_TEST_SCOPE_REAP_HOOK
+    /* A file that grows during the read is read again from where this read
+     * began, not from the start of the file. */
+    {
+        snprintf(g_grow_path, sizeof(g_grow_path), "%s/grow_mid.dat", dir);
+        void *gpath = pion_str_from_cstr(g_grow_path, -1);
+        for (int start = 0; start <= 100; start += 100) {
+            for (int as_bytes = 0; as_bytes < 2; as_bytes++) {
+                grow_append("wb", 0, 200);
+                g_grow_start = start;
+                g_grow_reads = 0;
+                pion_test_read_hook = grow_before_read;
+                int32_t st = 0;
+                void *o = pion_world_fs_read_strict(w, gpath, as_bytes, &st);
+                pion_test_read_hook = NULL;
+                assert(st == 1 && o != NULL);
+                int64_t len = as_bytes ? ((PionBytes *)o)->len : ((PionString *)o)->len;
+                const char *d = as_bytes ? (const char *)((PionBytes *)o)->data : ((PionString *)o)->data;
+                assert(len == 400 - start);
+                for (int i = 0; i < 400 - start; i++) assert(d[i] == (char)('!' + (start + i) % 90));
+                pion_rc_dec(o);
+            }
+        }
+        assert(pion_world_fs_remove(w, gpath) == 1);
+        pion_rc_dec(gpath);
+    }
+#endif
 
 #ifndef _WIN32
     /* Bounded-channel object send racing with close must roll back RC to exact 1
