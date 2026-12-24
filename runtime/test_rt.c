@@ -12420,7 +12420,23 @@ static void test_allocator_live_and_large_stats(void) {
     pion_rc_dec(nolvm);
 #endif
 
-    /* 4. Four threads allocate, free and trim concurrently: both live counters
+    /* Live blocks above the slab classes (out[14]), whatever their size or the
+     * platform: one each, unchanged by growing in place, gone when freed. */
+    int64_t big0[15], big1[15];
+    pion_rt_allocator_stats(big0, 15);
+    void *bigs[3] = { pion_bytes_new(8192), pion_bytes_new(131072), pion_bytes_new(512 * 1024) };
+    pion_rt_allocator_stats(big1, 15);
+    assert(big1[14] == big0[14] + 3);
+    for (int i = 0; i < 3; i++) pion_rc_dec(bigs[i]);
+    void *grown = pion_arr_new(0, 0);
+    for (int64_t i = 0; i < 200000; i++) pion_arr_push(grown, i);
+    pion_rt_allocator_stats(big1, 15);
+    assert(big1[14] == big0[14] + 1);
+    pion_rc_dec(grown);
+    pion_rt_allocator_stats(big1, 15);
+    assert(big1[14] == big0[14]);
+
+    /* 4. Four threads allocate, free and trim concurrently: the live counters
      *    come back to the baseline once every block is freed. */
     void *sc = pion_scope_begin();
     for (int w = 0; w < 4; w++) {
@@ -12430,6 +12446,8 @@ static void test_allocator_live_and_large_stats(void) {
     pion_rt_trim();
     live_stats(st1);
     assert(st1[10] == st0[10] && st1[11] == st0[11] && st1[12] == 0);
+    pion_rt_allocator_stats(big1, 15);
+    assert(big1[14] == big0[14]);
     printf("[PASS] allocator_live_and_large_stats (medium live/cached, large live/cached/reuse/trim%s, >16 MiB uncached, 4-thread churn)\n",
 #if defined(__linux__) && !defined(PION_TEST_HAS_SAN)
            " + RSS"

@@ -634,6 +634,86 @@ pub fn check_budget(
   Ok(delta)
 }
 
+/// Runs `f()` `rounds` times and fails when at least `rounds` more objects are
+/// live afterwards, as when every call leaks one: a strong reference cycle (Pion
+/// has no cycle collector) or a list that only grows. How the objects stay alive
+/// does not matter, so cycles built across functions, packages or closures count
+/// too.
+/// `f` first runs twice uncounted, so caches filled on first use do not count,
+/// nor does replacing what a cache holds. Growth below one object per round
+/// passes. `rounds` below 1 counts as 1; keep it well above what `f` may cache.
+/// `Err(msg)` lists what grew, and is also returned where live objects are not
+/// counted (Wasm32, non-slab runtimes).
+/// Works in default builds, no `--profile` needed. Call it while no other
+/// thread allocates or frees, and not from inside a drop callback: it trims.
+pub fn check_live_growth(w : World, rounds~ : Int = 100, f : () -> Unit) -> Result[Unit, String] {
+  let _ = w
+  check_live_growth_impl(rounds, f)
+}
+
+fn check_live_growth_impl(rounds : Int, f : () -> Unit) -> Result[Unit, String] {
+  let n = if rounds < 1 { 1 } else { rounds }
+  let cap = unsafe { c_os_rt_allocator_slab_classes(ptr_null(), 0) }
+  if cap <= 0 {
+    return Err("live objects are not counted on this runtime")
+  }
+  f()
+  f()
+  // Raw buffers: the snapshots themselves add no live object.
+  let classes = cap.to_int64() * 40L
+  let size = classes + 120L
+  let b0 = unsafe { ptr_alloc(size) }
+  let b1 = unsafe { ptr_alloc(size) }
+  // A runtime older than `big_live_objects` writes 0 there whatever is live.
+  let probe = Bytes::new(4096)
+  unsafe { c_os_rt_allocator_stats(b0, 15) }
+  let counted = probe.length() == 4096 && unsafe { ptr_read_i64(b0, 112L) } > 0L
+  if !counted {
+    unsafe { ptr_free(b0) }
+    unsafe { ptr_free(b1) }
+    return Err("live objects are not counted on this runtime")
+  }
+  unsafe { live_snapshot(b0, cap, classes) }
+  let mut i = 0
+  while i < n {
+    f()
+    i = i + 1
+  }
+  unsafe { live_snapshot(b1, cap, classes) }
+  let big = unsafe { ptr_read_i64(b1, classes + 112L) } - unsafe { ptr_read_i64(b0, classes + 112L) }
+  let mut objects = big
+  let sb = StringBuilder()
+  let mut c = 0
+  while c < cap {
+    let o = c.to_int64() * 40L
+    let d = unsafe { ptr_read_i64(b1, o + 24L) } - unsafe { ptr_read_i64(b0, o + 24L) }
+    objects = objects + d
+    if d > 0L {
+      sb.write_string(", " + unsafe { ptr_read_i64(b0, o) }.to_string() + " B class +" + d.to_string())
+    }
+    c = c + 1
+  }
+  unsafe { ptr_free(b0) }
+  unsafe { ptr_free(b1) }
+  if objects < n.to_int64() {
+    return Ok(())
+  }
+  if big > 0L {
+    sb.write_string(", larger blocks +" + big.to_string())
+  }
+  Err(
+    objects.to_string() + " more live objects after " + n.to_string() + " rounds" + sb.to_string() + "; each round leaves something reachable or in a strong reference cycle",
+  )
+}
+
+/// Trims, then writes the slab class rows and, at `at`, 15 allocator counters.
+/// `buf` must hold `at + 120` bytes with `at == cap * 40`.
+unsafe fn live_snapshot(buf : Ptr, cap : Int, at : Int64) -> Unit {
+  unsafe { c_os_rt_trim() }
+  let _ = unsafe { c_os_rt_allocator_slab_classes(buf, cap) }
+  unsafe { c_os_rt_allocator_stats(ptr_offset(buf, at), 15) }
+}
+
 /// One slab size class in `allocator_slab_class_stats`: its slot size, the
 /// pages it maps, their bytes handed back to the kernel, and its live objects
 /// and bytes (same counting as the `AllocatorStats` fields of those names).
