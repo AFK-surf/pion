@@ -73,6 +73,7 @@ extern SecIdentityRef SecIdentityCreate(
 
 #define PION_MAC_FW_SYMS(X) \
   X(NW, _nw_content_context_default_message) \
+  X(NW, _nw_content_context_final_send) \
   X(NW, _nw_data_transfer_report_all_paths) \
   X(NW, _nw_parameters_configure_protocol_disable) \
   X(NW, nw_connection_cancel) \
@@ -81,6 +82,7 @@ extern SecIdentityRef SecIdentityCreate(
   X(NW, nw_connection_copy_protocol_metadata) \
   X(NW, nw_connection_create) \
   X(NW, nw_connection_create_new_data_transfer_report) \
+  X(NW, nw_connection_force_cancel) \
   X(NW, nw_connection_receive) \
   X(NW, nw_connection_send) \
   X(NW, nw_connection_set_queue) \
@@ -88,6 +90,7 @@ extern SecIdentityRef SecIdentityCreate(
   X(NW, nw_connection_start) \
   X(NW, nw_data_transfer_report_collect) \
   X(NW, nw_data_transfer_report_get_sent_transport_byte_count) \
+  X(NW, nw_data_transfer_report_get_sent_transport_retransmitted_byte_count) \
   X(NW, nw_endpoint_create_host) \
   X(NW, nw_endpoint_get_address) \
   X(NW, nw_endpoint_get_type) \
@@ -256,6 +259,7 @@ static int fw_ready(char *err_buf, int32_t err_cap) {
 
 /* From here on, every use of a framework symbol goes through the table. */
 #define _nw_content_context_default_message (*p__nw_content_context_default_message)
+#define _nw_content_context_final_send (*p__nw_content_context_final_send)
 #define _nw_data_transfer_report_all_paths (*p__nw_data_transfer_report_all_paths)
 #define _nw_parameters_configure_protocol_disable (*p__nw_parameters_configure_protocol_disable)
 #define nw_connection_cancel (*p_nw_connection_cancel)
@@ -264,6 +268,7 @@ static int fw_ready(char *err_buf, int32_t err_cap) {
 #define nw_connection_copy_protocol_metadata (*p_nw_connection_copy_protocol_metadata)
 #define nw_connection_create (*p_nw_connection_create)
 #define nw_connection_create_new_data_transfer_report (*p_nw_connection_create_new_data_transfer_report)
+#define nw_connection_force_cancel (*p_nw_connection_force_cancel)
 #define nw_connection_receive (*p_nw_connection_receive)
 #define nw_connection_send (*p_nw_connection_send)
 #define nw_connection_set_queue (*p_nw_connection_set_queue)
@@ -271,6 +276,7 @@ static int fw_ready(char *err_buf, int32_t err_cap) {
 #define nw_connection_start (*p_nw_connection_start)
 #define nw_data_transfer_report_collect (*p_nw_data_transfer_report_collect)
 #define nw_data_transfer_report_get_sent_transport_byte_count (*p_nw_data_transfer_report_get_sent_transport_byte_count)
+#define nw_data_transfer_report_get_sent_transport_retransmitted_byte_count (*p_nw_data_transfer_report_get_sent_transport_retransmitted_byte_count)
 #define nw_endpoint_create_host (*p_nw_endpoint_create_host)
 #define nw_endpoint_get_address (*p_nw_endpoint_get_address)
 #define nw_endpoint_get_type (*p_nw_endpoint_get_type)
@@ -911,6 +917,10 @@ typedef struct {
    * when the relay must have ended (monotonic us). Until then it sends on what
    * Network.framework had written. */
   int64_t stop_at;
+  /* Atomic: the thread ended; on a sound close the peer has everything. */
+  int ended;
+  /* Atomic: the stream is cut short, so the peer must see a reset, not an end. */
+  int cut;
   /* Set (release) once the handshake succeeded and the caller's socket
    * belongs to the TLS connection. Before that the relay never shuts the
    * caller's socket down: a failed handshake hands it back untouched. */
@@ -944,7 +954,7 @@ typedef struct PionMacAsk {
   uint64_t sent;
 } PionMacAsk;
 
-typedef struct {
+typedef struct PionMacConn {
   nw_connection_t conn;
   dispatch_queue_t queue;
   pthread_mutex_t mu;
@@ -998,6 +1008,22 @@ typedef struct {
   char *host_copy;
   char *ca_copy;
   char *alpn_csv_copy;
+  struct {
+    int phase; /* MAC_CLOSE_* */
+    int sound; /* what was written may still arrive */
+    int fin;   /* the end of the stream is written, too */
+    int cut;   /* given up: the peer gets a reset */
+    int over;  /* no room for it: to be given up */
+    uint64_t mark;   /* what had gone out ... */
+    int64_t mark_at; /* ... and since when (monotonic us) */
+    struct PionMacFlow *flow; /* without a relay: what TCP sends meanwhile */
+    uint64_t flow_mark;
+    int64_t flow_at;
+#ifdef PION_TLS_TEST
+    int64_t busy_at;
+#endif
+    struct PionMacConn *next;
+  } close;
 } PionMacConn;
 
 static void mac_set_io_error(nw_error_t error, int32_t *out_kind, int32_t *out_code) {
@@ -1028,6 +1054,16 @@ static int64_t mac_now_ms(void) {
   struct timespec ts;
   clock_gettime(CLOCK_MONOTONIC, &ts);
   return (int64_t)ts.tv_sec * 1000LL + (int64_t)(ts.tv_nsec / 1000000L);
+}
+
+static int mac_cond_wait_us(pthread_cond_t *cv, pthread_mutex_t *mu, int64_t rem_us) {
+  if (rem_us <= 0) {
+    return ETIMEDOUT;
+  }
+  struct timespec rel;
+  rel.tv_sec = (time_t)(rem_us / 1000000LL);
+  rel.tv_nsec = (long)((rem_us % 1000000LL) * 1000LL);
+  return pthread_cond_timedwait_relative_np(cv, mu, &rel);
 }
 
 static int mac_cond_wait_ms(pthread_cond_t *cv, pthread_mutex_t *mu, int64_t rem_ms) {
@@ -1133,7 +1169,7 @@ static int relay_wait_ms(FdRelay *r) {
     return -1;
   }
   int64_t rem = at - mac_now_us();
-  return rem > 0 ? (int)((rem + 999) / 1000) : 0;
+  return rem <= 0 ? 0 : rem < 1000000000LL ? (int)((rem + 999) / 1000) : 1000000;
 }
 
 /* Sends what `to` takes now of buf[*off..len]; the relay's poll waits to send
@@ -1191,20 +1227,23 @@ void pion_tls_test_close_limit(int32_t ms) {
 #endif
 
 /* Ends the sending direction of the caller's socket, then discards what still
- * arrives until the peer has acknowledged everything, for at most 500 ms.
+ * arrives until the peer has acknowledged everything, or until the relay must
+ * have ended: how long a slow peer may take is up to `mac_close_going`.
  * Closing with data unread, or getting some afterwards, resets the connection,
  * and what was not acknowledged is lost. */
 static void relay_end_sending(FdRelay *r, uint8_t *sink, size_t cap) {
   struct pollfd p = {r->user_fd, POLLIN, 0};
-  int64_t until = mac_now_us() + MAC_CLOSE_LIMIT_US;
+  int step_ms = 1;
   shutdown(r->user_fd, SHUT_WR);
-  while (fd_unacked_bytes(r->user_fd) > 0 && relay_wait_ms(r) != 0 && mac_now_us() < until) {
-    /* Nothing tells of an acknowledgement: look again after 1 ms. */
-    if (poll(&p, 1, 1) > 0) {
+  while (fd_unacked_bytes(r->user_fd) > 0 && relay_wait_ms(r) != 0) {
+    /* Nothing tells of an acknowledgement: look again soon. */
+    if (poll(&p, 1, step_ms) > 0) {
       ssize_t n = recv(p.fd, sink, cap, 0);
       if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
         p.fd = -1;
       }
+    } else if (step_ms < 16) {
+      step_ms *= 2;
     }
   }
 }
@@ -1269,11 +1308,13 @@ static void *relay_thread_main(void *arg) {
   close(r->listen_fd);
   r->listen_fd = -1;
   if (local_fd < 0) {
+    __atomic_store_n(&r->ended, 1, __ATOMIC_RELEASE);
     return NULL;
   }
   int lfl = fcntl(local_fd, F_GETFL);
   if (lfl < 0 || fcntl(local_fd, F_SETFL, lfl | O_NONBLOCK) != 0) {
     close(local_fd);
+    __atomic_store_n(&r->ended, 1, __ATOMIC_RELEASE);
     return NULL;
   }
 
@@ -1294,13 +1335,18 @@ static void *relay_thread_main(void *arg) {
     /* Not polled with nothing to wait for: a hang-up is reported regardless. */
     pfds[0].fd = pfds[0].events ? local_fd : -1;
     pfds[1].fd = pfds[1].events ? r->user_fd : -1;
-    pfds[2].fd = wait_ms < 0 ? r->wake_r : -1; /* read once: it told of stop_at */
+    pfds[2].fd = r->wake_r;
     pfds[2].events = POLLIN;
     pfds[0].revents = pfds[1].revents = pfds[2].revents = 0;
 
     if (poll(pfds, 3, wait_ms) < 0) {
       if (errno == EINTR) continue;
       break;
+    }
+    if (pfds[2].revents & POLLIN) {
+      uint8_t b; /* `stop_at` has changed */
+      ssize_t unused = read(r->wake_r, &b, 1);
+      (void)unused;
     }
     if (!out_held && pfds[0].revents) {
       ssize_t n = recv(local_fd, out, sizeof(out), 0);
@@ -1311,7 +1357,7 @@ static void *relay_thread_main(void *arg) {
         /* Network.framework closed its side. After a failed handshake (it
          * cancels the connection before wrap returns) the socket is still the
          * caller's: leave it as it is. */
-        if (out_open && __atomic_load_n(&r->established, __ATOMIC_ACQUIRE)) {
+        if (out_open && __atomic_load_n(&r->established, __ATOMIC_ACQUIRE) && !__atomic_load_n(&r->cut, __ATOMIC_ACQUIRE)) {
           relay_end_sending(r, in, sizeof(in));
         }
         break;
@@ -1359,20 +1405,27 @@ static void *relay_thread_main(void *arg) {
     }
   }
   close(local_fd);
+  __atomic_store_n(&r->ended, 1, __ATOMIC_RELEASE);
   return NULL;
 }
 
-static void stop_relay(PionMacConn *c, int64_t deadline) {
-  if (!c->has_relay || !c->relay) {
-    return;
-  }
-  FdRelay *r = c->relay;
-  __atomic_store_n(&r->stop_at, deadline, __ATOMIC_RELEASE);
+/* Tells the relay when it must have ended (monotonic us; 1: at once). */
+static void relay_stop_at(FdRelay *r, int64_t at) {
+  __atomic_store_n(&r->stop_at, at, __ATOMIC_RELEASE);
   if (r->wake_w >= 0) {
     uint8_t b = 1;
     ssize_t unused = write(r->wake_w, &b, 1);
     (void)unused;
   }
+}
+
+/* Ends the relay at once and closes the caller's socket. */
+static void stop_relay(PionMacConn *c) {
+  if (!c->has_relay || !c->relay) {
+    return;
+  }
+  FdRelay *r = c->relay;
+  relay_stop_at(r, 1);
   if (r->started) {
     pthread_join(r->thread, NULL);
     r->started = 0;
@@ -1390,6 +1443,10 @@ static void stop_relay(PionMacConn *c, int64_t deadline) {
     r->wake_w = -1;
   }
   if (c->owns_user_fd && r->user_fd >= 0) {
+    if (__atomic_load_n(&r->cut, __ATOMIC_ACQUIRE)) {
+      struct linger lg = {1, 0};
+      setsockopt(r->user_fd, SOL_SOCKET, SO_LINGER, &lg, sizeof(lg));
+    }
     close(r->user_fd);
     r->user_fd = -1;
   }
@@ -1455,13 +1512,357 @@ static void populate_tls_metadata(PionMacConn *c) {
 
 static void mac_start_receive_locked(PionMacConn *c);
 static void mac_snapshot_tx_base_locked(PionMacConn *c);
-static int64_t mac_drain_conn(PionMacConn *c);
+static int64_t mac_undelivered_bytes(PionMacConn *c);
 static void mac_ask_release(PionMacAsk *a);
 static void mac_detach_framer(PionMacConn *c);
 static uint64_t fr_next_lid(void);
 struct PionMacTuple;
 static struct PionMacFrState *fr_map_add(uint64_t lid, const struct PionMacTuple *t);
 static nw_parameters_t mac_tls_params(uint64_t lid, nw_protocol_options_t tls_opts);
+
+/* Frees what is left once the connection and its relay have ended. */
+static void free_conn(PionMacConn *c) {
+  mac_detach_framer(c);
+  if (c->queue) {
+    dispatch_release(c->queue);
+    c->queue = NULL;
+  }
+  stop_relay(c);
+  free(c->rx_buf);
+  free(c->host_copy);
+  free(c->ca_copy);
+  free(c->alpn_csv_copy);
+  pthread_cond_destroy(&c->cv);
+  pthread_mutex_destroy(&c->mu);
+  free(c);
+}
+
+/* ------------------------------------------------------------------------- */
+/* Close without losing what was written (clients and servers)               */
+/* ------------------------------------------------------------------------- */
+
+/* `tls_close` keeps its caller 500 ms at most. What a slower peer has not taken by
+ * then goes out behind the caller's back, from one thread for all such
+ * connections; `exit` waits for that thread. A peer that stops taking it is given
+ * up and gets a reset, so that a stream cut short never looks complete:
+ *
+ * - below 16 KB in 60 s;
+ * - below 16 KB in 5 s once the process exits.
+ *
+ * Do not shorten these. They count what the peer's system takes, and that comes in
+ * steps: it may hold hundreds of KB that the peer has yet to read, and takes no
+ * more until then. A macOS peer that read 16 KB/s all the time took nothing for
+ * 24 s, one that read 7.5 KB/s was given up.
+ *
+ * At most 256 connections wait, each with its unsent data in memory. One more
+ * makes the thread give up the one whose peer has taken nothing for longest: the
+ * caller never waits for that, or peers that do not read could stop a server. */
+enum { MAC_CLOSE_SENDING, MAC_CLOSE_ENDING, MAC_CLOSE_RELAY };
+#define MAC_CLOSE_MIN_BYTES 16384ULL
+#define MAC_CLOSE_EXIT_US 5000000LL
+#ifdef PION_TLS_TEST
+static int64_t g_close_stall_us = 60000000LL;
+static int g_close_max = 256;
+static int g_close_answer_us; /* how late the connection's queue answers */
+/* Before any close: how long a peer may take too little before it is given up,
+ * how many connections may wait, and how late the system says what TCP sent. */
+void pion_tls_test_close_limits(int32_t stall_ms, int32_t max_waiting, int32_t answer_ms) {
+  g_close_stall_us = (int64_t)stall_ms * 1000LL;
+  g_close_max = max_waiting;
+  g_close_answer_us = answer_ms * 1000;
+}
+#define MAC_CLOSE_STALL_US g_close_stall_us
+#define MAC_CLOSE_MAX g_close_max
+#else
+#define MAC_CLOSE_STALL_US 60000000LL
+#define MAC_CLOSE_MAX 256
+#endif
+
+static pthread_mutex_t g_close_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_close_cv = PTHREAD_COND_INITIALIZER;
+static PionMacConn *g_close_head; /* the thread alone takes entries out */
+static int g_close_count;
+static int g_close_running;
+static pid_t g_close_pid; /* a forked child has the list, not the thread */
+static int64_t g_close_exit_at; /* atomic: when `exit` was called, or 0 */
+
+/* What TCP has sent since the first look, for connections without a relay. What
+ * is left does not show it: while the send buffer is refilled from above, that
+ * number can stand still for 10 s with 260 KB sent. */
+typedef struct PionMacFlow {
+  int refs;
+  uint64_t sent;
+  nw_data_transfer_report_t rep;
+} PionMacFlow;
+
+static void mac_flow_release(PionMacFlow *f) {
+  if (f && __atomic_sub_fetch(&f->refs, 1, __ATOMIC_ACQ_REL) == 0) {
+    free(f);
+  }
+}
+
+static void mac_flow_drop(PionMacConn *c) {
+  PionMacFlow *f = c->close.flow;
+  c->close.flow = NULL;
+  if (f && f->rep) {
+    nw_release(f->rep);
+    f->rep = NULL;
+  }
+  mac_flow_release(f);
+}
+
+static uint64_t mac_flow_sent(PionMacConn *c, int64_t now) {
+  PionMacFlow *f = c->close.flow;
+  if (!c->has_relay && c->conn && now - c->close.flow_at >= 1000000LL) {
+    c->close.flow_at = now;
+    if (!f) {
+      f = (PionMacFlow *)calloc(1, sizeof(*f));
+      if (!f) {
+        return 0;
+      }
+      f->refs = 1;
+      c->close.flow = f;
+    }
+    /* The next one first, so that nothing falls between the two. */
+    nw_data_transfer_report_t last = f->rep;
+    f->rep = nw_connection_create_new_data_transfer_report(c->conn);
+    if (last) {
+      __atomic_add_fetch(&f->refs, 1, __ATOMIC_RELAXED);
+      nw_data_transfer_report_collect(last, c->queue, ^(nw_data_transfer_report_t r) {
+        uint64_t all = nw_data_transfer_report_get_sent_transport_byte_count(r, NW_ALL_PATHS);
+        uint64_t again = nw_data_transfer_report_get_sent_transport_retransmitted_byte_count(r, NW_ALL_PATHS);
+        if (all > again) {
+          __atomic_add_fetch(&f->sent, all - again, __ATOMIC_RELAXED);
+        }
+        mac_flow_release(f);
+      });
+      nw_release(last);
+    }
+  }
+  return f ? __atomic_load_n(&f->sent, __ATOMIC_RELAXED) : 0;
+}
+
+/* Whether the peer still takes what was written, fast enough: less is left, or
+ * TCP could send more. */
+static int mac_close_going(PionMacConn *c, uint64_t left, int64_t now) {
+  if (c->close.over) {
+    return 0;
+  }
+  uint64_t gone = UINT64_MAX - left;
+  uint64_t flow = mac_flow_sent(c, now);
+  if (gone < c->close.mark) {
+    /* `left` was too low before, or bytes count twice now: from here on. */
+    c->close.mark = gone;
+  }
+  if (gone - c->close.mark >= MAC_CLOSE_MIN_BYTES || flow - c->close.flow_mark >= MAC_CLOSE_MIN_BYTES) {
+    c->close.mark = gone;
+    c->close.flow_mark = flow;
+    c->close.mark_at = now;
+  }
+  int64_t exit_at = __atomic_load_n(&g_close_exit_at, __ATOMIC_ACQUIRE);
+  if (exit_at != 0 && now - (exit_at > c->close.mark_at ? exit_at : c->close.mark_at) >= MAC_CLOSE_EXIT_US) {
+    return 0;
+  }
+  return now - c->close.mark_at < MAC_CLOSE_STALL_US;
+}
+
+/* The end of the stream as a message of its own: a cancel alone drops the
+ * `close_notify` when TCP cannot take it at once. */
+static void mac_send_end(PionMacConn *c) {
+  c->close.fin = 1;
+  pthread_mutex_lock(&c->mu);
+  c->tx_inflight++;
+  pthread_mutex_unlock(&c->mu);
+  nw_connection_send(c->conn, NULL, NW_CONNECTION_FINAL_MESSAGE_CONTEXT, true, ^(nw_error_t error) {
+    (void)error; /* the peer went first */
+    pthread_mutex_lock(&c->mu);
+    c->tx_inflight--;
+    pthread_cond_broadcast(&c->cv);
+    pthread_mutex_unlock(&c->mu);
+  });
+}
+
+/* Takes a closing connection as far as it goes without waiting; 1 when it has
+ * ended and `c` is gone. */
+static int mac_close_step(PionMacConn *c, int64_t now) {
+  if (c->close.phase == MAC_CLOSE_SENDING) {
+    if (c->close.sound) {
+      pthread_mutex_lock(&c->mu);
+      int up = !c->cancelled && !c->rx_err;
+      if (up && !c->rx_pending && !c->eof) {
+        mac_start_receive_locked(c);
+      }
+      int busy = c->tx_inflight != 0;
+      pthread_mutex_unlock(&c->mu);
+#ifdef PION_TLS_TEST
+      int busy_us = g_close_answer_us;
+      if (busy_us > 0 && now - c->close.busy_at >= 2LL * busy_us) {
+        /* As on a busy machine: the connection's queue answers late. */
+        c->close.busy_at = now;
+        dispatch_async(c->queue, ^{ usleep((useconds_t)busy_us); });
+      }
+#endif
+      uint64_t left = up ? (uint64_t)mac_undelivered_bytes(c) : 0;
+      if (up && left == 0 && !c->close.fin) {
+        /* The end has the whole time to itself, however slow the last bytes were. */
+        c->close.mark_at = now;
+        mac_send_end(c);
+        busy = 1;
+      }
+      left += up && busy;
+      if (left != 0 && mac_close_going(c, left, now)) {
+        return 0;
+      }
+      c->close.cut = left != 0;
+    }
+    if (c->close.cut && c->relay) {
+      __atomic_store_n(&c->relay->cut, 1, __ATOMIC_RELEASE);
+    }
+    if (c->conn) {
+      if (c->close.cut) {
+        nw_connection_force_cancel(c->conn);
+      } else {
+        nw_connection_cancel(c->conn);
+      }
+    }
+    c->close.phase = MAC_CLOSE_ENDING;
+  }
+  if (c->close.phase == MAC_CLOSE_ENDING) {
+    if (c->conn) {
+      pthread_mutex_lock(&c->mu);
+      int ended = c->cancelled && !c->rx_pending && c->tx_inflight == 0;
+      pthread_mutex_unlock(&c->mu);
+      if (!ended) {
+        return 0;
+      }
+      mac_ask_release(c->tcp_ask);
+      c->tcp_ask = NULL;
+      mac_flow_drop(c);
+      nw_release(c->conn);
+      c->conn = NULL;
+    }
+    if (c->relay) {
+      relay_stop_at(c->relay, c->close.sound && !c->close.cut ? INT64_MAX : 1);
+    }
+    c->close.phase = MAC_CLOSE_RELAY;
+  }
+  if (c->relay && !__atomic_load_n(&c->relay->ended, __ATOMIC_ACQUIRE)) {
+    if (c->close.sound && !c->close.cut && !mac_close_going(c, (uint64_t)mac_undelivered_bytes(c), now)) {
+      c->close.cut = 1;
+      __atomic_store_n(&c->relay->cut, 1, __ATOMIC_RELEASE);
+      relay_stop_at(c->relay, 1);
+    }
+    return 0;
+  }
+  free_conn(c);
+  return 1;
+}
+
+/* Picks the connections to give up while more than MAC_CLOSE_MAX wait. Those from
+ * `first` on belong to the thread alone. */
+static void mac_close_make_room(PionMacConn *first) {
+  int n = 0;
+  for (PionMacConn *c = first; c; c = c->close.next) {
+    n += !c->close.over && !c->close.cut;
+  }
+  for (; n > MAC_CLOSE_MAX; n--) {
+    PionMacConn *worst = NULL;
+    for (PionMacConn *c = first; c; c = c->close.next) {
+      if (!c->close.over && !c->close.cut && (!worst || c->close.mark_at < worst->close.mark_at)) {
+        worst = c;
+      }
+    }
+    worst->close.over = 1;
+  }
+}
+
+static void *mac_close_main(void *arg) {
+  (void)arg;
+  pthread_mutex_lock(&g_close_mu);
+  while (g_close_head) {
+    PionMacConn *first = g_close_head;
+    pthread_mutex_unlock(&g_close_mu);
+    mac_close_make_room(first);
+    PionMacConn *prev = NULL;
+    for (PionMacConn *c = first; c;) {
+      PionMacConn *next = c->close.next;
+      if (!mac_close_step(c, mac_now_us())) {
+        prev = c;
+      } else {
+        pthread_mutex_lock(&g_close_mu);
+        if (!prev && g_close_head != c) {
+          /* Others came in front of it meanwhile. */
+          for (prev = g_close_head; prev->close.next != c;) {
+            prev = prev->close.next;
+          }
+        }
+        if (prev) {
+          prev->close.next = next;
+        } else {
+          g_close_head = next;
+        }
+        g_close_count--;
+        pthread_mutex_unlock(&g_close_mu);
+      }
+      c = next;
+    }
+    pthread_mutex_lock(&g_close_mu);
+    if (g_close_head) {
+      /* A look at one connection takes some 60 us. */
+      mac_cond_wait_us(&g_close_cv, &g_close_mu, __atomic_load_n(&g_close_exit_at, __ATOMIC_ACQUIRE) ? 10000LL : 100000LL);
+    }
+  }
+  g_close_running = 0;
+  pthread_cond_broadcast(&g_close_cv);
+  pthread_mutex_unlock(&g_close_mu);
+  return NULL;
+}
+
+static void mac_close_at_exit(void) {
+  if (g_close_pid != getpid()) {
+    return;
+  }
+  __atomic_store_n(&g_close_exit_at, mac_now_us(), __ATOMIC_RELEASE);
+  pthread_mutex_lock(&g_close_mu);
+  pthread_cond_broadcast(&g_close_cv);
+  while (g_close_running) {
+    pthread_cond_wait(&g_close_cv, &g_close_mu);
+  }
+  pthread_mutex_unlock(&g_close_mu);
+}
+
+/* Gives a closing connection to the thread; 0 when there can be none. */
+static int mac_close_hand_over(PionMacConn *c) {
+  static int registered;
+  pthread_t t;
+  pthread_mutex_lock(&g_close_mu);
+  if (g_close_pid != getpid()) {
+    g_close_pid = getpid();
+    g_close_head = NULL;
+    g_close_count = 0;
+    g_close_running = 0;
+  }
+  if (!registered) {
+    registered = atexit(mac_close_at_exit) == 0;
+  }
+  int ok = registered;
+  if (ok && !g_close_running) {
+    ok = pthread_create(&t, NULL, mac_close_main, NULL) == 0;
+    if (ok) {
+      pthread_detach(t);
+      g_close_running = 1;
+    }
+  }
+  if (ok) {
+    c->close.next = g_close_head;
+    g_close_head = c;
+    if (++g_close_count > MAC_CLOSE_MAX) {
+      pthread_cond_signal(&g_close_cv); /* it makes room at once */
+    }
+  }
+  pthread_mutex_unlock(&g_close_mu);
+  return ok;
+}
 
 static void destroy_conn(PionMacConn *c) {
   if (!c) {
@@ -1471,37 +1872,34 @@ static void destroy_conn(PionMacConn *c) {
     pion_tls_wake_reg_remove(c->wake_token);
     c->wake_token = 0;
   }
-  int64_t deadline = 1;
-  if (c->conn) {
-    deadline = mac_drain_conn(c);
-    nw_connection_cancel(c->conn);
-    pthread_mutex_lock(&c->mu);
-    while (!c->cancelled || c->rx_pending || c->tx_inflight > 0) {
-      pthread_cond_wait(&c->cv, &c->mu);
+  int64_t now = mac_now_us();
+  int64_t until = now + MAC_CLOSE_LIMIT_US;
+  pthread_mutex_lock(&c->mu);
+  c->closing = 1;
+  c->close.sound = c->conn && c->hs_ok && c->tx_wrote && !c->tx_failed && !c->cancelled && !c->rx_err &&
+                   c->tx_inflight == 0;
+  pthread_mutex_unlock(&c->mu);
+  c->close.mark_at = now;
+  c->close.flow_at = now;
+  int64_t step_us = 200LL;
+  int phase = c->close.phase;
+  while (!mac_close_step(c, now)) {
+    if (now >= until) {
+      if (mac_close_hand_over(c)) {
+        return;
+      }
+      c->close.over = 1;
     }
+    if (phase != c->close.phase) {
+      phase = c->close.phase;
+      step_us = 200LL;
+    }
+    pthread_mutex_lock(&c->mu);
+    mac_cond_wait_us(&c->cv, &c->mu, step_us);
     pthread_mutex_unlock(&c->mu);
-    mac_ask_release(c->tcp_ask);
-    c->tcp_ask = NULL;
-    nw_release(c->conn);
-    c->conn = NULL;
+    step_us = step_us < 1000LL ? step_us * 2LL : 2000LL;
+    now = mac_now_us();
   }
-  mac_detach_framer(c);
-  if (c->queue) {
-    dispatch_release(c->queue);
-    c->queue = NULL;
-  }
-  stop_relay(c, deadline);
-  free(c->rx_buf);
-  c->rx_buf = NULL;
-  free(c->host_copy);
-  c->host_copy = NULL;
-  free(c->ca_copy);
-  c->ca_copy = NULL;
-  free(c->alpn_csv_copy);
-  c->alpn_csv_copy = NULL;
-  pthread_cond_destroy(&c->cv);
-  pthread_mutex_destroy(&c->mu);
-  free(c);
 }
 
 static void attach_state_handler(PionMacConn *c) {
@@ -2173,7 +2571,11 @@ int32_t pion_tls_write_ex(
     pthread_mutex_lock(&c->mu);
     c->tx_failed = 1;
     pthread_mutex_unlock(&c->mu);
-    nw_connection_cancel(c->conn);
+    /* Part of the stream is lost: a reset, not an end. */
+    if (c->relay) {
+      __atomic_store_n(&c->relay->cut, 1, __ATOMIC_RELEASE);
+    }
+    nw_connection_force_cancel(c->conn);
     set_err(err_buf, err_cap, "TLS write timed out");
     return -1;
   }
@@ -2377,7 +2779,7 @@ void pion_tls_close(void *h) {
 }
 
 /* ------------------------------------------------------------------------- */
-/* Close without losing what was written (clients and servers)               */
+/* How much of what was written is still on its way                          */
 /* ------------------------------------------------------------------------- */
 
 /* A nw_connection_send completion only says that TLS has the plaintext, not that
@@ -2431,16 +2833,6 @@ typedef struct PionMacFrNode {
 static pthread_mutex_t g_fr_mu = PTHREAD_MUTEX_INITIALIZER;
 static uint64_t g_fr_next_id = 1;
 static PionMacFrNode *g_fr_head = NULL;
-
-static int mac_cond_wait_us(pthread_cond_t *cv, pthread_mutex_t *mu, int64_t rem_us) {
-  if (rem_us <= 0) {
-    return ETIMEDOUT;
-  }
-  struct timespec rel;
-  rel.tv_sec = (time_t)(rem_us / 1000000LL);
-  rel.tv_nsec = (long)((rem_us % 1000000LL) * 1000LL);
-  return pthread_cond_timedwait_relative_np(cv, mu, &rel);
-}
 
 static PionMacFrState *fr_state_new(void) {
   PionMacFrState *fs = (PionMacFrState *)calloc(1, sizeof(PionMacFrState));
@@ -2759,45 +3151,6 @@ static int64_t mac_undelivered_bytes(PionMacConn *c) {
   uint64_t missing = in_tls == 0 && passed > 0 && !mac_tcp_idle(c, passed);
   uint32_t unacked = mac_tcp_unacked_bytes(c->conn);
   return (int64_t)(in_tls + missing) + (unacked == UINT32_MAX ? 0 : unacked);
-}
-
-/* Waits until the peer's system has what was written, at most 500 ms. Returns
- * when that time is up (monotonic us), for what is left to do after it, or 1
- * (long past) when there is nothing to wait for. */
-static int64_t mac_drain_conn(PionMacConn *c) {
-  pthread_mutex_lock(&c->mu);
-  c->closing = 1;
-  int graceful = c->hs_ok && c->tx_wrote && !c->tx_failed &&
-                 !c->cancelled && !c->rx_err && c->tx_inflight == 0;
-  if (!graceful) {
-    pthread_mutex_unlock(&c->mu);
-    return 1;
-  }
-
-  int64_t deadline = mac_now_us() + MAC_CLOSE_LIMIT_US;
-  int64_t step_us = 200LL;
-  while (!c->cancelled && !c->rx_err) {
-    /* Unread data would hold the peer up, and reset the connection at the end. */
-    if (!c->rx_pending && !c->eof) {
-      mac_start_receive_locked(c);
-    }
-    pthread_mutex_unlock(&c->mu);
-    int64_t left = mac_undelivered_bytes(c);
-    pthread_mutex_lock(&c->mu);
-    int64_t rem = deadline - mac_now_us();
-    if (left == 0 || rem <= 0 || c->cancelled || c->rx_err) {
-      break;
-    }
-    mac_cond_wait_us(&c->cv, &c->mu, rem < step_us ? rem : step_us);
-    if (step_us < 2000LL) {
-      step_us *= 2LL;
-      if (step_us > 2000LL) {
-        step_us = 2000LL;
-      }
-    }
-  }
-  pthread_mutex_unlock(&c->mu);
-  return deadline;
 }
 
 static void mac_detach_framer(PionMacConn *c) {

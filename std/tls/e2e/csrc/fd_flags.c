@@ -29,9 +29,21 @@ int32_t tls_e2e_close_limit(int32_t ms) {
   pion_tls_test_close_limit(ms);
   return ms;
 }
+
+/* The limits of the background delivery: see tls_macos.c. */
+void pion_tls_test_close_limits(int32_t stall_ms, int32_t max_waiting, int32_t answer_ms);
+void tls_e2e_close_limits(int32_t stall_ms, int32_t max_waiting, int32_t answer_ms) {
+  pion_tls_test_close_limits(stall_ms, max_waiting, answer_ms);
+}
 #else
 int32_t tls_e2e_close_limit(int32_t ms) {
   (void)ms;
   return 500;
+}
+
+void tls_e2e_close_limits(int32_t stall_ms, int32_t max_waiting, int32_t answer_ms) {
+  (void)stall_ms;
+  (void)max_waiting;
+  (void)answer_ms;
 }
 #endif
