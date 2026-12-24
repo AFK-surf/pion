@@ -2709,3 +2709,224 @@ test "reach: test --no-run with want_reach matches normal env_fp_base without no
     panic("env_fp_base mismatch: norun=" + info_norun.env_fp_base + " run=" + info_run.env_fp_base)
   }
 }
+
+///|
+/// `drv_cstub_shadow_candidates` as it was before roots and the parents of
+/// system include dirs were told apart, kept to compare against.
+fn nl_test_old_shadow_candidates(
+  hdrs : Array[String],
+  search_dirs : Array[String],
+) -> Array[String] {
+  let proj_hdr_dirs : Array[String] = []
+  let seen_hdir : Map[String, Bool] = Map([])
+  let mut hi = 0
+  while hi < hdrs.length() {
+    let h = hdrs[hi]
+    let mut in_search = false
+    let mut di = 0
+    while di < search_dirs.length() {
+      if !cas_is_toolchain_include_root(search_dirs[di]) &&
+        drv_cstub_path_has_prefix(h, search_dirs[di] + "/") {
+        in_search = true
+        break
+      }
+      di = di + 1
+    }
+    if in_search || !drv_cstub_is_system_header(h) {
+      let pd = drv_parent_dir(h)
+      if pd.length() > 0 && !seen_hdir.contains(pd) {
+        seen_hdir.set(pd, true)
+        proj_hdr_dirs.push(pd)
+      }
+    }
+    hi = hi + 1
+  }
+  let out : Array[String] = []
+  let seen : Map[String, Bool] = Map([])
+  let add_cand = fn(c : String) -> Unit {
+    if c.length() > 0 && !seen.contains(c) {
+      seen.set(c, true)
+      out.push(c)
+    }
+  }
+  let add_rel = fn(rel : String, limit : Int) -> Unit {
+    if rel.length() == 0 {
+      return
+    }
+    let mut j = 0
+    while j < limit {
+      add_cand(search_dirs[j] + "/" + rel)
+      j = j + 1
+    }
+    let mut hdi = 0
+    while hdi < proj_hdr_dirs.length() {
+      add_cand(proj_hdr_dirs[hdi] + "/" + rel)
+      hdi = hdi + 1
+    }
+  }
+  hi = 0
+  while hi < hdrs.length() {
+    let h = hdrs[hi]
+    let mut matched_any = false
+    let mut di = 0
+    while di < search_dirs.length() {
+      let pref = search_dirs[di] + "/"
+      if drv_cstub_path_has_prefix(h, pref) {
+        matched_any = true
+        add_rel(slice_str(h, search_dirs[di].length() + 1, h.length()), di)
+      }
+      di = di + 1
+    }
+    if !matched_any {
+      let inc_off = drv_cstub_after_include_seg(h)
+      let rel = if inc_off >= 0 {
+        slice_str(h, inc_off, h.length())
+      } else {
+        drv_path_basename(h)
+      }
+      add_rel(rel, search_dirs.length())
+    }
+    hi = hi + 1
+  }
+  drv_sort_strings(out)
+  out
+}
+
+///|
+/// The root of `h`, every directory above it and two unrelated ones.
+fn nl_test_shadow_dirs(h : String) -> Array[String] {
+  let root = if h.starts_with("/") { "/" } else { slice_str(h, 0, 3) }
+  let dirs : Array[String] = [root, root + "inc", root + "other/include"]
+  let mut i = root.length()
+  while i < h.length() {
+    if str_code_at(h, i) == 47 {
+      dirs.push(slice_str(h, 0, i))
+    }
+    i = i + 1
+  }
+  dirs
+}
+
+///|
+fn nl_test_shadow_headers() -> Array[String] {
+  [
+    "/usr/include/x.h",
+    "/usr/include/sys/x.h",
+    "/usr/local/include/foo/v1/x.h",
+    "/usr/lib/gcc/x86_64-linux-gnu/13/include-fixed/limits.h",
+    "/usr/lib/gcc/13/include/stddef.h",
+    "/System/Library/Frameworks/IOKit.framework/Headers/IOTypes.h",
+    "/opt/foo/sub/a.h",
+    "/opt/foo/include/a.h",
+    "/usr/src/app/a.h",
+    "/home/me/proj/src/a.h",
+    "/a.h",
+    "C:/msys64/ucrt64/include/x.h",
+    "C:/msys64/ucrt64/include/sys/x.h",
+    "C:/msys64/ucrt64/lib/gcc/13/include-fixed/limits.h",
+    "C:/Program Files/Kits/Include/um/x.h",
+    "C:/foo/sub/a.h",
+    "C:/foo/include/a.h",
+    "C:/proj/src/a.h",
+    "C:/a.h",
+  ]
+}
+
+///|
+/// Panics unless the candidates include every one the old function gave.
+fn nl_test_no_candidate_lost(hdrs : Array[String], dirs : Array[String]) -> Unit {
+  let now = drv_cstub_shadow_candidates(hdrs, dirs)
+  for c in nl_test_old_shadow_candidates(hdrs, dirs) {
+    let one = c.replace("//", "/")
+    if !now.contains(one) {
+      panic("lost " + one + " for " + hdrs.join(" ") + " in " + dirs.join(" "))
+    }
+  }
+}
+
+///|
+test "shadow candidates are never fewer than before, for any one to three search dirs in any order" {
+  let mut n = 0
+  for h in nl_test_shadow_headers() {
+    let dirs = nl_test_shadow_dirs(h)
+    let root = dirs[0]
+    // Alone, and with a project header whose directory is searched too.
+    for hdrs in [[h], [root + "w/p/q.h", h]] {
+      for a in dirs {
+        nl_test_no_candidate_lost(hdrs, [a])
+        n = n + 1
+        for b in dirs {
+          if b == a {
+            continue
+          }
+          nl_test_no_candidate_lost(hdrs, [a, b])
+          n = n + 1
+          for c in dirs {
+            if c != a && c != b {
+              nl_test_no_candidate_lost(hdrs, [a, b, c])
+              n = n + 1
+            }
+          }
+        }
+      }
+    }
+  }
+  assert_eq(n, 8594)
+}
+
+///|
+test "a search dir above a system header's include dir hides no candidate of another dir" {
+  let mut n = 0
+  for h in nl_test_shadow_headers() {
+    if !drv_cstub_is_system_header(h) {
+      continue
+    }
+    let inc_off = drv_cstub_after_include_seg(h)
+    let dirs = nl_test_shadow_dirs(h)
+    let inc = dirs[1]
+    let want = inc + "/" + (if inc_off >= 0 { slice_str(h, inc_off, h.length()) } else { drv_path_basename(h) })
+    for d in dirs {
+      if d.length() + 1 < inc_off || inc_off < 0 || d == dirs[0] {
+        for order in [[d, inc], [inc, d]] {
+          assert_true(drv_cstub_shadow_candidates([h], order).contains(want), want + " in " + order.join(" "))
+          n = n + 1
+        }
+      }
+    }
+  }
+  assert_true(n > 0, "no system header")
+}
+
+///|
+test "shadow candidates of system headers without an include segment, of roots and of the include dir itself" {
+  // GCC's include-fixed/ and a framework's Headers/ have no `/include/`.
+  assert_eq(
+    drv_cstub_shadow_candidates(["/usr/lib/gcc/13/include-fixed/limits.h"], ["/usr", "/inc"]),
+    [
+      "/inc/limits.h",
+      "/usr/lib/gcc/13/include-fixed/lib/gcc/13/include-fixed/limits.h",
+      "/usr/lib/gcc/13/include-fixed/limits.h",
+      "/usr/limits.h",
+    ],
+  )
+  assert_eq(
+    drv_cstub_shadow_candidates(["/System/Library/Frameworks/IOKit.framework/Headers/IOTypes.h"], ["/", "/inc"]),
+    ["/IOTypes.h", "/inc/IOTypes.h"],
+  )
+  let h = "/usr/include/stdint.h"
+  assert_eq(drv_cstub_shadow_candidates([h], ["/", "/inc"]), ["/inc/stdint.h", "/stdint.h"])
+  assert_eq(
+    drv_cstub_shadow_candidates(["C:/msys64/ucrt64/include/stdint.h"], ["C:/", "C:/inc"]),
+    ["C:/inc/stdint.h", "C:/stdint.h"],
+  )
+  // Only the dirs before the include dir itself can shadow.
+  assert_eq(drv_cstub_shadow_candidates([h], ["/inc", "/usr/include", "/late"]), ["/inc/stdint.h"])
+  // A project header at a root, and one below it: no `//`, and none missed.
+  for root in ["X:/", "/"] {
+    assert_eq(drv_cstub_shadow_candidates([root + "a.h"], [root + "inc", root]), [root + "a.h", root + "inc/a.h"])
+    assert_true(
+      drv_cstub_shadow_candidates([root + "sub/a.h"], [root + "inc", root]).contains(root + "inc/sub/a.h"),
+      root,
+    )
+  }
+}

@@ -435,9 +435,9 @@ fn drv_resolve_rel_path(base_dir : String, rel : String) -> String {
 
 ///|
 fn drv_detect_manifest_dir(world : World, target : String) -> Option[String] {
-  if target == "pion.toml" || drv_ends_with(target, "/pion.toml") {
-    let pd = drv_parent_dir(target)
-    return Some(if pd.length() == 0 { "." } else { pd })
+  let (dir, base) = drv_split_dir_base(world, target)
+  if base == "pion.toml" {
+    return Some(dir)
   }
   if fs_is_dir(world, target) {
     let mf = drv_join_path(target, "pion.toml")
@@ -1935,7 +1935,7 @@ fn drv_walk_enclosing_workspace(
       break
     }
     let parent = drv_parent_dir_norm(cur)
-    if parent == cur || parent == "/" || parent.length() == 0 {
+    if parent == cur || parent.length() == 0 {
       break
     }
     cur = parent
@@ -8590,7 +8590,7 @@ fn drv_collect_unapproved_native_deps(
   world : World,
   ctx : DrvGitCtx,
   authority_mf : PackageManifest,
-  authority_mf_path : String,
+  authority_dir : String,
   nodes : Array[PkgNodeInput],
   manifest_paths : Array[String],
   manifest_texts : Map[String, String],
@@ -8598,7 +8598,7 @@ fn drv_collect_unapproved_native_deps(
   lazy_err_out~ : Option[Array[String]] = None,
 ) -> Array[DrvNativeDepFinding] {
   let findings : Array[DrvNativeDepFinding] = []
-  let auth_dir_canon = drv_canon_dir_cached(world, ctx.canon_memo, drv_parent_dir(authority_mf_path))
+  let auth_dir_canon = drv_canon_dir_cached(world, ctx.canon_memo, authority_dir)
   let is_win = unsafe { c_cli_is_windows() } != 0
   let ng = drv_slash_key(is_win, ctx.git_root_canon)
   let auth_key = drv_slash_key(is_win, auth_dir_canon)
@@ -8655,7 +8655,7 @@ fn drv_collect_unapproved_native_deps(
       let mut mi = 0
       while mi < manifest_paths.length() {
         let mp = drv_normalize_path(manifest_paths[mi])
-        let mp_dir_canon = drv_canon_dir_cached(world, ctx.canon_memo, drv_parent_dir(mp))
+        let mp_dir_canon = drv_canon_dir_cached(world, ctx.canon_memo, drv_file_dir(world, mp))
         if mp_dir_canon != auth_dir_canon && !seen_mf.contains(mp) {
           seen_mf.set(mp, true)
           match drv_read_manifest_cached(world, manifest_texts, manifest_paths[mi]) {
@@ -8685,7 +8685,7 @@ fn drv_collect_unapproved_native_deps(
       dir: node.dir,
       reasons: reasons,
       ignored_allow_manifests: ignored,
-      root_manifest: authority_mf_path,
+      root_manifest: drv_normalize_path(drv_join_path(authority_dir, "pion.toml")),
     })
   }
   // Sort deterministically by (pkg_name, source_id).
@@ -9553,16 +9553,7 @@ fn drv_lock_diff(parsed : Array[LockEntry], resolved : Array[LockEntry]) -> Stri
 ///|
 fn drv_parent_dir_norm(cur : String) -> String {
   let p = drv_parent_dir(cur)
-  if p.length() == 0 {
-    if drv_starts_with(cur, "/") {
-      return "/"
-    }
-    return ""
-  }
-  if p.length() == 2 && str_code_at(p, 1) == 58 {
-    return p + "/"
-  }
-  p
+  if p.length() == 0 && drv_starts_with(cur, "/") { "/" } else { p }
 }
 
 ///|
@@ -10466,16 +10457,16 @@ fn drv_load_workspace_core_ex(
     Err(e) => return Err(e)
     Ok(_) => ()
   }
-  let (authority_mf, authority_mf_path) = match enclosing_ws {
-    Some(ws) => (ws.manifest, drv_normalize_path(drv_join_path(ws.root_dir, "pion.toml")))
-    None => (root_mf, drv_normalize_path(root_mf_path))
+  let (authority_mf, authority_dir) = match enclosing_ws {
+    Some(ws) => (ws.manifest, ws.root_dir)
+    None => (root_mf, drv_normalize_path(root_dir))
   }
   let lazy_native_errs : Array[String] = []
   let native_deps_requiring_approval = drv_collect_unapproved_native_deps(
     world,
     ctx,
     authority_mf,
-    authority_mf_path,
+    authority_dir,
     out,
     manifest_paths,
     manifest_texts,

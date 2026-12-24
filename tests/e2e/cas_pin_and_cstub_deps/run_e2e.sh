@@ -796,7 +796,35 @@ EOF
 PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_H" "$PIONC" build -o "$TMP_DIR/h_bin2" "$WS_H/pkg" 2>"$TMP_DIR/h_shadow.trace"
 grep -q "cstub=.*stub\.c MISS key=" "$TMP_DIR/h_shadow.trace" || fail "Scenario H expected MISS on nested -I shadowing"
 [ "$("$TMP_DIR/h_bin2")" = "88" ] || fail "Scenario H expected 88 after nested -I shadowing"
-echo "(H) nested -I dir -I dir/sub header shadowing -> OK"
+# A system header below the first -I: that dir lies above the header's include dir, so a later -I can still shadow it
+H2_SYS="$(printf '#include <errno.h>\n' | cc -E -xc - | sed -n 's|^# [0-9]* "\(/.*\)/include/errno\.h".*|\1|p' | head -n 1)"
+[ -n "$H2_SYS" ] || fail "Scenario H2 found no system errno.h"
+mkdir -p "$WS_H/inc2"
+wf > "$WS_H/pkg/stub.c" <<'EOF'
+#include <errno.h>
+#include <stdint.h>
+#ifndef NESTED_VAL
+#define NESTED_VAL 21
+#endif
+int64_t nested_val(void) { return NESTED_VAL; }
+EOF
+wf > "$WS_H/pkg/pion.toml" <<EOF
+[package]
+name = "nested_shadow_pkg"
+version = "0.1.0"
+
+[link]
+c_sources = ["stub.c"]
+cc_flags = ["-I$H2_SYS", "-I../inc2"]
+EOF
+PION_CACHE_DIR="$CAS_H" "$PIONC" build -o "$TMP_DIR/h2_bin1" "$WS_H/pkg"
+[ "$("$TMP_DIR/h2_bin1")" = "21" ] || fail "Scenario H2 cold expected 21"
+wf > "$WS_H/inc2/errno.h" <<'EOF'
+#define NESTED_VAL 98
+EOF
+PION_CACHE_DIR="$CAS_H" "$PIONC" build -o "$TMP_DIR/h2_bin2" "$WS_H/pkg"
+[ "$("$TMP_DIR/h2_bin2")" = "98" ] || fail "Scenario H2 expected 98 after a later -I shadows a system header below the first -I"
+echo "(H) nested -I dir -I dir/sub and -I above a system include dir: header shadowing -> OK"
 
 # ============================================================================
 # Scenario I (Round 3): Header symlink retargeting (inc/h.h -> v1.h => v2.h)

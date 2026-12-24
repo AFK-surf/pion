@@ -90,7 +90,6 @@ test "drv_collect_unapproved_native_deps trusts checkout root and same-rev path 
     Err(e) => panic("parse_pion_toml failed: " + e)
   }
   let ctx = ws_load_test_git_ctx(git_root, worker_dir)
-  let auth_mf_path = drv_join_path(worker_dir, "pion.toml")
   let nodes = [
     ws_load_test_native_node("worker", worker_dir, pkg_source_id_path(".", "worker")),
     ws_load_test_native_node("sub", same_sub_dir, pkg_source_id_path("../sub", "sub")),
@@ -114,7 +113,7 @@ test "drv_collect_unapproved_native_deps trusts checkout root and same-rev path 
     w,
     ctx,
     auth_mf,
-    auth_mf_path,
+    worker_dir,
     nodes,
     [],
     Map([]),
@@ -285,7 +284,7 @@ test "drv_collect_unapproved_native_deps formats named and unnamed extern C find
     declared_name: "anon_ext",
     source_id: anon_sid,
   }
-  let findings = drv_collect_unapproved_native_deps(w, ctx, auth_mf, auth_mf_path, [named_node, anon_node], [], Map([]), false)
+  let findings = drv_collect_unapproved_native_deps(w, ctx, auth_mf, root_dir, [named_node, anon_node], [], Map([]), false)
   assert_eq(findings.length(), 2)
   assert_eq(findings[0].pkg_name, "anon_ext")
   assert_eq(findings[0].reasons.length(), 1)
@@ -646,7 +645,35 @@ test "drv_ws_glob_rel yields only paths a member glob can reach" {
 }
 
 ///|
-test "a workspace at a Windows drive root is `X:/` in both walks and in their cache" (w : World) {
+test "drv_parent_dir keeps the root of a Windows drive and ends there" {
+  for c in [
+    ("X:/a", "X:/"), ("X:\\a", "X:\\"), ("X:/a/b", "X:/a"), ("X:/", ""), ("X:\\", ""), ("X:", ""), ("X:a", ""),
+    ("/a/b", "/a"), ("/a", ""), ("/", ""), ("a/b", "a"), ("a", ""), ("", ""), ("xy/a", "xy"),
+  ] {
+    let (path, want) = c
+    assert_eq((path, drv_parent_dir(path)), (path, want))
+  }
+}
+
+///|
+test "drv_file_dir is never empty: a root is not the working directory" (w : World) {
+  let win = unsafe { c_cli_is_windows() } != 0
+  for c in [
+    ("pion.toml", "."), ("a/pion.toml", "a"), ("/a/pion.toml", "/a"), ("/pion.toml", "/"), ("X:/pion.toml", "X:/"),
+    ("X:/a/pion.toml", "X:/a"), ("a\\b/pion.toml", "a\\b"),
+    // A backslash is part of the name except on Windows.
+    ("\\pion.toml", if win { "\\" } else { "." }), ("X:\\pion.toml", if win { "X:\\" } else { "." }),
+    ("a\\pion.toml", if win { "a" } else { "." }),
+  ] {
+    let (path, want) = c
+    assert_eq((path, drv_file_dir(w, path)), (path, want))
+    let named = win || drv_find_substr(path, "\\pion", 0) < 0
+    assert_eq((path, drv_detect_manifest_dir(w, path)), (path, if named { Some(want) } else { None }))
+  }
+}
+
+///|
+test "a workspace at `/` or at a Windows drive root is found by both walks and in their cache" (w : World) {
   let txt = "[workspace]\nmembers = [\"a\"]\n"
   for dir in ["X:", "X:/", "X:\\"] {
     match drv_ws_walk_entry(w, dir, "X:/pion.toml", txt).ws {
@@ -654,21 +681,26 @@ test "a workspace at a Windows drive root is `X:/` in both walks and in their ca
       None => panic("fixture is not a workspace")
     }
   }
-  // Both walks find the one entry of the drive root, whatever drive `X:` is here.
+  // Both walks find the one entry of a root, whatever drive `X:` is here.
   let cache : Map[String, DrvWsWalkEntry] = Map([])
   let mf = match parse_pion_toml(txt) {
     Ok(mf) => mf
     Err(_) => panic("fixture does not parse")
   }
-  let ws = DrvEnclosingWs::{ root_dir: "X:/", manifest: mf, manifest_text: txt }
-  let members : Map[String, Bool] = Map([("X:/", true), ("X:/a", true)])
-  cache.set("X:/", DrvWsWalkEntry::{ ws: Some(ws), ws_canon: "X:/", members, mf_path: "X:/pion.toml", mf_text: txt })
-  for c in [("X:/a", true), ("X:/unlisted", false), ("X:/unlisted/a", false)] {
+  for root in ["X:/", "/"] {
+    let ws = DrvEnclosingWs::{ root_dir: root, manifest: mf, manifest_text: txt }
+    let members : Map[String, Bool] = Map([(root, true), (root + "a", true)])
+    cache.set(root, DrvWsWalkEntry::{ ws: Some(ws), ws_canon: root, members, mf_path: root + "pion.toml", mf_text: txt })
+  }
+  for c in [
+    ("X:/a", true), ("X:/unlisted", false), ("X:/unlisted/a", false),
+    ("/a", true), ("/unlisted", false), ("/unlisted/a", false),
+  ] {
     let (dir, want) = c
     assert_eq((dir, drv_walk_enclosing_workspace(w, dir, dir, cache) is Some(_)), (dir, want))
     assert_eq((dir, drv_walk_enclosing_ws_cached(w, [], Map([]), Map([]), cache, dir) is Some(_)), (dir, want))
   }
-  assert_eq(cache.length(), 1)
+  assert_eq(cache.length(), 2)
 }
 
 ///|
