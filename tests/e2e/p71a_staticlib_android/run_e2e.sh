@@ -249,16 +249,18 @@ if [ "$UNAME_S" = "Linux" ]; then
 
   if command -v readelf >/dev/null 2>&1; then
     OBJ_SYMS="$(readelf -Ws "$TMP_DIR/t4_shared/pion_rt.o" "$TMP_DIR/t4_shared/libapp.a")"
-    echo "$OBJ_SYMS" | grep -E "HIDDEN[[:space:]]+[0-9]+[[:space:]]+pion_mt_flag$" >/dev/null
+    for RT_SYM in pion_mt_flag pion_rc_key; do
+      echo "$OBJ_SYMS" | grep -E "HIDDEN[[:space:]]+[0-9]+[[:space:]]+${RT_SYM}$" >/dev/null
+    done
     echo "$OBJ_SYMS" | grep -E "HIDDEN[[:space:]]+[0-9]+[[:space:]]+pion_pkg_(dep(__[0-9a-f]{8})?|0L[0-9]+_dep_u_u[0-9a-f]{8})_const_base_items$" >/dev/null
     echo "$OBJ_SYMS" | grep -E "DEFAULT[[:space:]]+[0-9]+[[:space:]]+push_and_count$" >/dev/null
     DYN_SYMS="$(readelf --dyn-syms -W "$TMP_DIR/t4_shared/libp71a.so")"
     echo "$DYN_SYMS" | grep -E "DEFAULT[[:space:]]+[0-9]+[[:space:]]+push_and_count$" >/dev/null
-    if echo "$DYN_SYMS" | grep -E "pion_mt_flag$|pion_pkg_(dep(__[0-9a-f]{8})?|0L[0-9]+_dep_u_u[0-9a-f]{8})_const_base_items$" >/dev/null; then
+    if echo "$DYN_SYMS" | grep -E "pion_(mt_flag|rc_key)$|pion_pkg_(dep(__[0-9a-f]{8})?|0L[0-9]+_dep_u_u[0-9a-f]{8})_const_base_items$" >/dev/null; then
       echo "FAIL: internal hidden symbols leaked into .dynsym" >&2
       exit 1
     fi
-    echo "T4b/4c readelf visibility (HIDDEN pion_mt_flag & pion_pkg_*, DEFAULT push_and_count) -> OK"
+    echo "T4b/4c readelf visibility (HIDDEN pion_mt_flag, pion_rc_key & pion_pkg_*, DEFAULT push_and_count) -> OK"
   fi
 
   wf > "$TMP_DIR/t4_shared/dl_host.c" <<'EOF'
@@ -447,7 +449,7 @@ for BAD_PFX in pion_const_boot pion_eq_boot pion_freeze_boot pion_consts_inited 
   grep -q "reserved compiler-internal prefix" "$TMP_DIR/t6_init/err_$BAD_PFX"
 done
 
-for BAD_RT in pion_enter_mt pion_mt_flag; do
+for BAD_RT in pion_enter_mt pion_mt_flag pion_rc_key; do
   if "$PIONC" build --no-main --init-symbol "$BAD_RT" "$FIX_DIR/fixtures/t5_entry/app.pion" -o "$TMP_DIR/t6_init/bad_rt_$BAD_RT" 2>"$TMP_DIR/t6_init/err_rt_$BAD_RT"; then
     echo "FAIL: --init-symbol $BAD_RT should fail" >&2; exit 1
   fi

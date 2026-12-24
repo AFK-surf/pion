@@ -333,7 +333,7 @@ This spec is the **single source of truth** shared by `runtime/`, `vendor/qbe/`,
        or a no-op `ret` when there are no runtime constants or dependencies) so `--no-main --emit-staticlib` / `--emit-cdylib` / `--target wasm32` hosts never depend on internal mangled `$pion_<prefix>init_consts` names even when the package moves into or out of a `[workspace]`. `--init-symbol` requires a valid C identifier (`[A-Za-z_][A-Za-z0-9_]*`),
        rejects compiler-internal symbols/prefixes (strict superset of QBE's hidden-symbol table and generated guards: `pion_consts_inited`, `pion_none_hdr`, `pion_pkg_`, `pion_const_`, `pion_consts_inited_`,
        `pion_init_consts_`, `pion_init_const_`, `pion_unit_init_`, `pion_fn_`, `pion_m_`, `pion_drop_`, `pion_clo_`, `pion_wrap_`, `pion_dyn_wrap_`, `pion_enum_`, `pion_impl_`, `pion_trait_`, `pion_vtable_`,
-       `pion_eq_`, `pion_freeze_`, `pion_ops_`, `pion_vmap_`, `pion_str_`, `pion_cstr_`, `pion_i32_literal_`, `pion_icp_`, `__pion_`) and `libpionrt*.a` runtime symbol namespaces (including `pion_mt_flag`,
+       `pion_eq_`, `pion_freeze_`, `pion_ops_`, `pion_vmap_`, `pion_str_`, `pion_cstr_`, `pion_i32_literal_`, `pion_icp_`, `__pion_`) and `libpionrt*.a` runtime symbol namespaces (including `pion_mt_flag`, `pion_rc_key`,
        `pion_prof_*`, `pion_cli_*`), rejects collisions with the active entry symbol, any `extern "C"` export or import (including `#wasm_import`) in the root package or any transitive dependency (across normal,
        unit-mode, workspace DAG, and `--profile` builds), and Wasm32 reserved exports (`memory`, `__indirect_function_table`, `__heap_base`, `_start`, `__pion_*`,
        plus `pion_plugin_alloc`/`pion_plugin_free` under `--wasm-plugin`), and is reserved in `qbe_extern_c_syms` and included in CAS keys (`__pion_init_sym__:<name>`, unit-0 `:init:<name>`,
@@ -1784,9 +1784,10 @@ All symbols use `pion_` prefix and C calling convention (`arm64_apple` / `amd64_
 - `void  pion_rc_inc(void *obj);` (no-op if NULL or `PION_FLAG_IMMORTAL`;
   non-atomic `local_rc` when `owner_tid == pion_cur_tid()`, non-atomic `shared_rc` on frozen objects while the runtime is in single-threaded mode `g_pion_mt == 0`, else atomic `shared_rc`;
   an unfrozen object of another thread (`owner_tid != 0`, not the caller's tid, including a foreign thread whose tid is still lazily `0`) aborts with `rc on non-owning thread` and never touches `shared_rc`, whose `1 -> 0` drop would otherwise free an object its owner still holds.
-  A count that reaches `0x80000000` aborts with `rc overflow`: every `shared_rc` increment, the multi-threaded `local_rc` increment of `pion_rc_inc`, every slot of `pion_rc_inc_mask` and the sum `pion_rc_freeze` moves are checked.
-  The single-threaded `local_rc` increment of `pion_rc_inc` and the one the compiler inlines are unchecked.
-  At the default 16 GiB heap limit, an object has fewer than `2^31` incoming heap references because each reference occupies eight bytes and the object itself occupies at least 32 bytes.
+  The runtime checks all reference count increments and the sum moved by `pion_rc_freeze`, aborting with `rc overflow` at `0x80000000`.
+  On 64-bit native targets only a confirmed heap limit of at most 16 GiB enables unchecked inline `local_rc` updates.
+  Lifting the limit or setting it above 16 GiB keeps those updates on the checked runtime path.
+  At a heap limit of at most 16 GiB, an object has fewer than `2^31` incoming heap references because each reference occupies eight bytes and the object itself occupies at least 32 bytes.
   For a balanced count with fewer than `2^31` additional stack and temporary references, `local_rc + 1` stays below `2^32` and cannot wrap.
   `pion_rc_freeze` rejects the combined count at or above `2^31`)
 - `void  pion_rc_dec(void *obj);` (no-op if NULL or `PION_FLAG_IMMORTAL`;
@@ -1834,10 +1835,18 @@ All symbols use `pion_` prefix and C calling convention (`arm64_apple` / `amd64_
   a slot holding another thread's unfrozen object aborts with `rc on non-owning thread`, as `pion_rc_dec` does)
 - `uint64_t pion_cur_tid(void);` (`1` while single-threaded (`g_pion_mt == 0`);
   otherwise the calling thread's non-zero biased-RC tid, lazily assigned to a foreign thread on first call.
-  Native release inline RC (`inline_native_rc_ssa`) calls it at most once per invocation of a function with expanded RC sites, from an entry-block prologue that caches `%_rc_tid = pion_mt_flag ? pion_cur_tid() : 1`. Each expanded `pion_rc_inc` / `pion_rc_dec` site updates `local_rc` non-atomically iff `owner_tid == %_rc_tid` (thread-owned objects, single- and multi-threaded alike);
+  Native release inline RC (`inline_native_rc_ssa`) loads the hidden 32-bit `pion_rc_key` once with `loadw` in a function's entry block.
+  A nonzero key becomes `%_rc_tid`.
+  A zero key calls `pion_cur_tid()` and caches the low 32 bits of its result.
+  Before the heap limit is confirmed, the key is `0xFFFFFFFF` in ST and `0xFFFFFFFE` in MT, both outside the valid owner tid range.
+  A 32-bit native runtime starts with key `1`.
+  Confirming a safe heap limit clears the sentinel bits, leaving key `1` in ST and `0` in MT.
+  The winning thread in `pion_enter_mt()` clears the low bit.
+  A frame that cached a sentinel before the first allocation keeps using the runtime path for its lifetime.
+  Each expanded `pion_rc_inc` / `pion_rc_dec` site updates `local_rc` non-atomically iff `owner_tid == %_rc_tid` (thread-owned objects, single- and multi-threaded alike);
   the hit block addresses `local_rc` at a fixed offset from the object (no `phi` between counters), so the backend folds it into the load and store.
   Otherwise it first tests `PION_FLAG_IMMORTAL` (`flags`, in the same header as `owner_tid`) and skips immortal objects — string literals, `None`, unit enum variants, immortalized globals — with no call in single- and multi-threaded mode alike (the bit is monotonic, and this is the same plain read `pion_rc_inc` / `pion_rc_dec` make right after the same `owner_tid` miss);
-  a non-immortal object calls `pion_rc_inc` / `pion_rc_dec`, which own the frozen `shared_rc` update (plain single-threaded, atomic multi-threaded), so no site loads `pion_mt_flag`.
+  a non-immortal object calls `pion_rc_inc` / `pion_rc_dec`, which own the frozen `shared_rc` update (plain single-threaded, atomic multi-threaded), so no site loads `pion_rc_key`.
   A decrement that would reach zero stores nothing and calls `pion_rc_dec` on the untouched header, which owns the drop and its multi-threaded `shared_rc == 0` guard.
   `--profile=rc` (`NO_INLINE_RC`) and Wasm32 never expand.)
 - `void  pion_enter_mt(void);` (atomically publishes multi-threaded mode `g_pion_mt = 1` (switching, already read as multi-threaded) / `pion_mt_flag = 1`, deep-freezes all single-threaded roots deferred by `pion_rc_immortalize` before marking each root `PION_FLAG_IMMORTAL`, then sets `g_pion_mt = 2` (done), so every immortalized module-level global and its reachable subgraph has `owner_tid == 0` before any second thread starts while children populated during single-threaded execution are only frozen and remain reclaimable if later removed.
@@ -2948,7 +2957,7 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
   the entry is `$PION_CACHE_DIR/reachfp/<reachfp_key>` (index key `reachfp:<reachfp_key>`), published atomically via `drv_write_cas_text_atomic` only on `Ok(...)` and verified on read as a regular file (never a symlink) with header `reachfp-v3`, matching trailing SHA-256 checksum, escaped `impure_reason` line, exact test count, hex-64 fingerprints, and exact `all_test_names` match (any mismatch fails closed as a miss).
   `PION_CAS_TRACE=1` prints `[cas] reachfp=<pkg> hit=1|0` per probed package.
 - **Pure-test result cache (`testres/`)**: on a native package or workspace run that executes tests, a test whose verdict is a function of its code alone records its pass, and an unchanged pass is reported again without linking the test binary or starting a process.
-  - **Static purity (`test_pure`, fail-closed)**: over the same Tarjan SCC DAG as `test_fp`, bottom-up, an SCC is pure when every successor SCC is pure and every external leaf symbol (defined in no bound unit) is on an exact allowlist of deterministic runtime entry points: allocation and RC, `String`/`StringBuilder`/`Array`/`Bytes`/`Map`/box helpers, number formatting and parsing, `pion_sha256_hex`, `pion_panic`/`pion_panic_oob`/`pion_debug_assert`, the `pion_simd_*` kernels, `pion_math_*` and libm, `mem*` (including `memchr`), and the compiler-only runtime entries `pion_mt_flag`, `pion_cur_tid`, and `pion_once_call` (all barred from user binding by `E_RESERVED_RUNTIME_SYM`;
+  - **Static purity (`test_pure`, fail-closed)**: over the same Tarjan SCC DAG as `test_fp`, bottom-up, an SCC is pure when every successor SCC is pure and every external leaf symbol (defined in no bound unit) is on an exact allowlist of deterministic runtime entry points: allocation and RC, `String`/`StringBuilder`/`Array`/`Bytes`/`Map`/box helpers, number formatting and parsing, `pion_sha256_hex`, `pion_panic`/`pion_panic_oob`/`pion_debug_assert`, the `pion_simd_*` kernels, `pion_math_*` and libm, `mem*` (including `memchr`), and the compiler-only runtime entries `pion_mt_flag`, `pion_rc_key`, `pion_cur_tid`, and `pion_once_call` (all barred from user binding by `E_RESERVED_RUNTIME_SYM`;
     `pion_once_call`'s initializer is an edge, so it is checked too).
     Additionally, compiler-synthesized `$pion_vmap_*` helper functions (also barred from user binding by `E_RESERVED_RUNTIME_SYM`) are permitted to call `pion_ptr_alloc` and `pion_ptr_free` on a per-node basis for their hash-bucket buffers, while direct calls to `pion_ptr_alloc`/`pion_ptr_free` from user code remain impure.
     Every other leaf is impure: the clock (`pion_clock_monotonic_us`), `World` IO (`pion_world_*`), files, sockets, polling, sleep, `scope`/`spawn`, mutexes, channels, atomics, thread-locals (`pion_tl_get`), raw pointers, allocator statistics, panic hooks, reads of a mutable `!Send` top-level global (`pion_rc_mg_load`, so state one test leaves for another is never cached) and any user `extern "C"` symbol.

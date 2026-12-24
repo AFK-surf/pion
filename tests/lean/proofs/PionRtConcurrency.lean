@@ -53,7 +53,7 @@ theorem finite_heap_rc_below_max {objBytes heapRefs : Nat}
   unfold PION_RC_MAX
   omega
 
-/-- In single-threaded mode an unchecked increment of a balanced local count
+/-- An unchecked increment of a balanced local count
     agrees with the machine word increment, under the heap and temporary bounds. -/
 theorem finite_heap_local_rc_no_u32_wrap {s : Rc} {t : Tid} {objBytes heapRefs stackAndTempRefs : Nat}
     (wf : s.wellFormed) (mortal : s.immortal = false) (owned : s.owner = some t)
@@ -70,6 +70,37 @@ theorem finite_heap_local_rc_no_u32_wrap {s : Rc} {t : Tid} {objBytes heapRefs s
     unfold UINT32_MOD
     omega
   exact ⟨noWrap, UInt32.toNat_ofNat_of_lt' noWrap⟩
+
+/-- The pre-increment count fits below the abort threshold. The increment
+    itself therefore cannot wrap, including the step that aborts. -/
+theorem checked_local_rc_inc_no_u32_wrap (rc : Nat) (valid : rc < PION_RC_MAX) :
+    (UInt32.ofNat (rc + 1)).toNat = rc + 1 := by
+  apply UInt32.toNat_ofNat_of_lt'
+  change rc + 1 < 2 ^ 32
+  unfold PION_RC_MAX at valid
+  omega
+
+/-- A matching owner can only use the unchecked path with a confirmed cap.
+    With an unconfirmed cap the cached tid is outside the owner range. -/
+theorem inline_local_rc_no_u32_wrap {s : Rc} {t : Tid}
+    {cap objBytes heapRefs stackAndTempRefs owner cached : Nat}
+    (hit : owner = cached)
+    (validOwner : owner < PION_RC_MAX)
+    (unconfirmed : PION_HEAP_SOFT_CAP_BYTES < cap → PION_RC_MAX ≤ cached)
+    (wf : s.wellFormed) (mortal : s.immortal = false) (owned : s.owner = some t)
+    (balanced : s.counted = heapRefs + stackAndTempRefs)
+    (objMin : PION_MIN_OBJ_BYTES ≤ objBytes)
+    (fits : objBytes + PION_PTR_SLOT_BYTES * heapRefs ≤ cap)
+    (tempBound : stackAndTempRefs < PION_RC_MAX) :
+    cap ≤ PION_HEAP_SOFT_CAP_BYTES ∧
+    s.localRc + 1 < UINT32_MOD ∧ (UInt32.ofNat (s.localRc + 1)).toNat = s.localRc + 1 := by
+  have hcap : cap ≤ PION_HEAP_SOFT_CAP_BYTES := by
+    by_cases h : cap ≤ PION_HEAP_SOFT_CAP_BYTES
+    · exact h
+    · have := unconfirmed (Nat.lt_of_not_ge h)
+      omega
+  exact ⟨hcap, finite_heap_local_rc_no_u32_wrap wf mortal owned balanced objMin
+    (Nat.le_trans fits hcap) tempBound⟩
 
 def Rc.empty : Rc := ⟨.unallocated, none, 0, 0, 0, false, fun _ => false, fun _ => 0⟩
 

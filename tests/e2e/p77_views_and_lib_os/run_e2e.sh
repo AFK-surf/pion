@@ -644,8 +644,8 @@ audit_fn_ssa() {
     exit 1
   fi
 }
-audit_fn_ssa "pion_fn_cmp_view" "pion_rc_inc|pion_rc_dec|pion_mt_flag|pion_alloc_uninit|pion_box"
-audit_fn_ssa "pion_fn_cmp_bview" "pion_rc_inc|pion_rc_dec|pion_mt_flag|pion_alloc_uninit|pion_box"
+audit_fn_ssa "pion_fn_cmp_view" "pion_rc_inc|pion_rc_dec|pion_mt_flag|pion_rc_key|pion_alloc_uninit|pion_box"
+audit_fn_ssa "pion_fn_cmp_bview" "pion_rc_inc|pion_rc_dec|pion_mt_flag|pion_rc_key|pion_alloc_uninit|pion_box"
 audit_fn_ssa "pion_fn_find_line" "pion_alloc_uninit|pion_box|pion_rc_inc|pion_rc_dec"
 audit_fn_ssa "pion_fn_find_line_direct_arg" "pion_alloc_uninit|pion_box|pion_rc_inc|pion_rc_dec"
 audit_fn_ssa "pion_fn_find_line_bytes" "pion_alloc_uninit|pion_box|pion_rc_inc|pion_rc_dec"

@@ -6,7 +6,7 @@
 #        (frozen, owner_tid == 0) checks the immortal flag, then calls the runtime,
 #        which owns the plain single-threaded shared_rc update
 #      - release disassembly of hot_frozen_loop has 0 atomic RMW (lock xadd / ldadd)
-#        and keeps the inlined %_rc_tid prologue (references pion_mt_flag)
+#        and keeps the inlined %_rc_tid prologue (references pion_rc_key)
 #      - ASan + LSan: 0 leaks, 0 UAF, 0 errors
 #   2. C FFI extern "C" serial handoff + opaque unfrozen handle + post-handoff scope/spawn:
 #      - Thread A (ST, tid=1, mt=0) creates unfrozen Array[Payload] handle and hands to Thread B
@@ -106,7 +106,7 @@ printf '%s\n' "$HOT_SSA" | grep -qE '^    jnz %_rc[id]_im_[0-9]+, @_rc[id]_end_[
   printf '%s\n' "$HOT_SSA" >&2
   exit 1
 }
-printf '%s\n' "$HOT_SSA" | grep -q 'loaduw \$pion_mt_flag' || {
+printf '%s\n' "$HOT_SSA" | grep -q 'loadw \$pion_rc_key' || {
   echo "FAIL: hot_frozen_loop SSA missing the inlined %_rc_tid prologue" >&2
   exit 1
 }
@@ -123,7 +123,7 @@ if command -v objdump >/dev/null 2>&1; then
     printf '%s\n' "$DISASM" >&2
     exit 1
   fi
-  if ! printf '%s\n' "$DISASM" | grep -q 'pion_mt_flag'; then
+  if ! printf '%s\n' "$DISASM" | grep -q 'pion_rc_key'; then
     echo "FAIL: hot_frozen_loop disassembly missing the inlined %_rc_tid prologue!" >&2
     printf '%s\n' "$DISASM" >&2
     exit 1

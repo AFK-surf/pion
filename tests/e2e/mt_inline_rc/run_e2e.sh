@@ -1,8 +1,9 @@
 #!/bin/sh
 # MT inline RC fast path (`compiler/src/core/inline_rc.pion`):
 #   Every release function with expanded RC sites caches `%_rc_tid` once in its
-#   entry block (1 while single-threaded, `pion_cur_tid()` after
-#   `pion_enter_mt()`), and each site takes the non-atomic `local_rc` path when
+#   entry block from `pion_rc_key`: 1 in ST, `pion_cur_tid()` in MT, or
+#   an unmatchable sentinel until the cap is confirmed. Each site takes the
+#   non-atomic `local_rc` path when
 #   `owner_tid == %_rc_tid` in ST and MT alike. Covers:
 #   - thread-owned objects churned on 7 spawned threads and the main thread in MT;
 #   - frozen `ImmArray` elements shared across threads and objects sent over a
@@ -45,6 +46,11 @@ while [ "$i" -lt 3 ]; do
   i=$((i + 1))
 done
 echo "  dev == release x3: $REL_OUT"
+for LIMIT in 0 32768; do
+  REL_OUT="$(PION_HEAP_MAX_MB="$LIMIT" "$TMP_DIR/rel")"
+  [ "$REL_OUT" = "$DEV_OUT" ] || { echo "FAIL: release output at heap limit $LIMIT: '$REL_OUT'" >&2; exit 1; }
+done
+echo "  dev == release with unlimited and 32 GiB heap caps"
 
 # Only a shared root freezes its records on MT entry. Match the value stored in g_shared.
 awk '
@@ -59,7 +65,7 @@ awk '
 for FN in churn mid_enter; do
   BODY="$(FN_HEAD="\$pion_fn_$FN(" awk 'index($0, "function") && index($0, ENVIRON["FN_HEAD"]) {f=1} f{print} f && /^}/{exit}' "$TMP_DIR/rel.ssa")"
   [ -n "$BODY" ] || { echo "FAIL: $FN missing from release SSA" >&2; exit 1; }
-  [ "$(printf '%s\n' "$BODY" | grep -c '%_rc_tid =l phi @_rct_mt %_rc_tm, @_rct_st 1')" = 1 ] || {
+  [ "$(printf '%s\n' "$BODY" | grep -c '%_rc_tid =w phi @_rct_mt %_rc_tm, @_rct_st %_rc_key')" = 1 ] || {
     echo "FAIL: $FN must cache %_rc_tid exactly once" >&2; printf '%s\n' "$BODY" >&2; exit 1; }
   printf '%s\n' "$BODY" | grep -qE '%_rc[id]_hit_[0-9]+ =w ceqw %_rc[id]_ot_[0-9]+, %_rc_tid' || {
     echo "FAIL: $FN sites must compare owner_tid with %_rc_tid" >&2; exit 1; }
@@ -78,7 +84,7 @@ IMM_OUT="$("$TMP_DIR/imm_dev")"
 IMM_OUT="$("$TMP_DIR/imm_rel")"
 [ "$IMM_OUT" = "$IMM_EXPECTED" ] || { echo "FAIL: mt_immortal release output '$IMM_OUT'" >&2; exit 1; }
 # Every expanded site of the five loops: miss -> immortal check -> end, else the
-# runtime call (which owns frozen shared_rc); no site loads pion_mt_flag.
+# runtime call (which owns frozen shared_rc); no site loads pion_rc_key.
 for FN in word_loop lit_loop opt_loop mode_loop frozen_loop; do
   BODY="$(FN_HEAD="\$pion_fn_$FN(" awk 'index($0, "function") && index($0, ENVIRON["FN_HEAD"]) {f=1} f{print} f && /^}/{exit}' "$TMP_DIR/imm.ssa")"
   NSITE="$(printf '%s\n' "$BODY" | grep -cE '^@_rc[id]_miss_[0-9]+$' || true)"
@@ -91,28 +97,42 @@ for FN in word_loop lit_loop opt_loop mode_loop frozen_loop; do
     want == 4 { if ($0 == "    jnz %_rc" k "_im_" id ", @_rc" k "_end_" id ", @_rc" k "_slow_" id) n++; want = 0; next }
     END { print n + 0 }')"
   [ "$NIMM" = "$NSITE" ] || { echo "FAIL: $FN: $NIMM of $NSITE miss blocks start with the immortal check" >&2; printf '%s\n' "$BODY" >&2; exit 1; }
-  NMT="$(printf '%s\n' "$BODY" | grep -c 'loaduw \$pion_mt_flag$' || true)"
+  NMT="$(printf '%s\n' "$BODY" | grep -c 'loadw \$pion_rc_key$' || true)"
   [ "$NMT" = 1 ] || {
-    echo "FAIL: $FN: pion_mt_flag must be loaded once, by the %_rc_tid prologue ($NMT loads, $NSITE sites)" >&2; exit 1; }
+    echo "FAIL: $FN: pion_rc_key must be loaded once, by the %_rc_tid prologue ($NMT loads, $NSITE sites)" >&2; exit 1; }
 done
 echo "  mt_immortal dev == release: $IMM_OUT; miss -> immortal -> end / runtime call (OK)"
 
 # Count the runtime calls of the release object (GNU ld `--wrap`; other linkers
 # skip): MT immortal traffic stays inline (~216k calls before the immortal
-# check moved ahead of pion_mt_flag), frozen non-immortal records keep calling.
+# check moved ahead of pion_rc_key), frozen non-immortal records keep calling.
 cat > "$TMP_DIR/rc_count.c" <<'CEOF'
 #include <stdatomic.h>
 #include <stdio.h>
 #include "pion_rt.h"
+#include "pion_prof.h"
 void __real_pion_rc_inc(void *o);
 void __real_pion_rc_dec(void *o);
 static _Atomic unsigned long n_imm, n_other;
 static void count(void *o) {
-    if (o && (((PionHeader *)o - 1)->flags & PION_FLAG_IMMORTAL)) atomic_fetch_add(&n_imm, 1);
+    if (!o) return;
+    if (((PionHeader *)o - 1)->flags & PION_FLAG_IMMORTAL) atomic_fetch_add(&n_imm, 1);
     else atomic_fetch_add(&n_other, 1);
 }
 void __wrap_pion_rc_inc(void *o) { count(o); __real_pion_rc_inc(o); }
 void __wrap_pion_rc_dec(void *o) { count(o); __real_pion_rc_dec(o); }
+/* --profile=rc disables expansion and labels surviving calls. Forward those
+ * calls to the same counter and uninstrumented runtime as the release object. */
+void pion_prof_rc_inc_site(void *o, uint64_t site) { (void)site; __wrap_pion_rc_inc(o); }
+void pion_prof_rc_dec_site(void *o, uint64_t site) { (void)site; __wrap_pion_rc_dec(o); }
+void *pion_prof_alloc_uninit_site(uint32_t n, uint16_t tag, PionDropFn drop, uint64_t site) {
+    (void)site;
+    return pion_alloc_uninit(n, tag, drop);
+}
+void *pion_prof_alloc_site(uint32_t n, uint16_t tag, PionDropFn drop, uint64_t site) {
+    (void)site;
+    return pion_alloc(n, tag, drop);
+}
 __attribute__((destructor)) static void report(void) {
     fprintf(stderr, "rc_calls immortal=%lu other=%lu\n", atomic_load(&n_imm), atomic_load(&n_other));
 }
@@ -134,16 +154,27 @@ if "$CC_BIN" "$TMP_DIR/wrap_probe.c" -Wl,--wrap=probe -o "$TMP_DIR/wrap_probe" >
   # internal to the runtime object and may bypass GNU ld --wrap (an
   # intra-object branch): wrap every stub the
   # object calls too, with the same move ahead of the counting wrapper.
+  set -- "$TMP_DIR/imm.o"
+  case "$(uname -s):$(uname -m)" in
+    Linux:x86_64|Linux:aarch64|Linux:arm64)
+      PION_CACHE_DIR="$CAS_DIR" "$PIONC" build --release --profile=rc \
+        --emit-obj "$TMP_DIR/no_inline.o" --emit-ssa "$TMP_DIR/no_inline.ssa" "$SRC"
+      if grep -q '\$pion_rc_key' "$TMP_DIR/no_inline.ssa"; then
+        echo "FAIL: no-inline control contains an inline RC prologue" >&2; exit 1
+      fi
+      set -- "$@" "$TMP_DIR/no_inline.o" "$TMP_DIR/rel.o"
+      ;;
+  esac
   STUB_WRAPS=""
   arg=rdi
   case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) arg=rcx ;; esac
-  for STUB in $(nm -u "$TMP_DIR/imm.o" | awk '{print $NF}' | grep -E '^pion_rc_(inc|dec)_x[0-9]+$' | sort -u); do
+  for STUB in $(nm -u "$@" | awk '{print $NF}' | grep -E '^pion_rc_(inc|dec)_x[0-9]+$' | sort -u); do
     STUB_WRAPS="$STUB_WRAPS -Wl,--wrap=$STUB"
     printf '__asm__(".text\\n.p2align 2\\n.globl __wrap_%s\\n__wrap_%s:\\nmov x0, x%s\\nb __wrap_%s\\n");\n' \
       "$STUB" "$STUB" "${STUB##*_x}" "${STUB%_x*}" >> "$TMP_DIR/rc_count.c"
   done
   # x86_64 passes the first argument in rdi on ELF, rcx on Win64.
-  for STUB in $(nm -u "$TMP_DIR/imm.o" | awk '{print $NF}' | grep -E '^pion_rc_(inc|dec)_(rax|rbx|rcx|rdx|rsi|rdi|r8|r9|r10|r11|r12|r13|r14|r15)$' | sort -u); do
+  for STUB in $(nm -u "$@" | awk '{print $NF}' | grep -E '^pion_rc_(inc|dec)_(rax|rbx|rcx|rdx|rsi|rdi|r8|r9|r10|r11|r12|r13|r14|r15)$' | sort -u); do
     STUB_WRAPS="$STUB_WRAPS -Wl,--wrap=$STUB"
     printf '__asm__(".text\\n.p2align 4\\n.globl __wrap_%s\\n__wrap_%s:\\nmovq %%%s, %%%s\\njmp __wrap_%s\\n");\n' \
       "$STUB" "$STUB" "${STUB##*_}" "$arg" "${STUB%_*}" >> "$TMP_DIR/rc_count.c"
@@ -164,6 +195,33 @@ if "$CC_BIN" "$TMP_DIR/wrap_probe.c" -Wl,--wrap=probe -o "$TMP_DIR/wrap_probe" >
   # frozen_loop alone: 2 * ceil(20000 / 3) frozen calls in MT.
   [ "$N_OTHER" -ge 13334 ] || { echo "FAIL: only $N_OTHER calls on non-immortal objects (frozen path skipped?)" >&2; exit 1; }
   echo "  mt_immortal runtime calls: immortal=$N_IMM (< 1000), non-immortal=$N_OTHER (>= 13334) (OK)"
+  if [ -f "$TMP_DIR/no_inline.o" ]; then
+    COUNT_EXPECTED="$("$TMP_DIR/dev" rc-count)"
+    for OBJ in no_inline rel; do
+      # shellcheck disable=SC2086
+      "$CC_BIN" -I"$ROOT_DIR/runtime" "$TMP_DIR/$OBJ.o" "$TMP_DIR/rc_count.c" "$RT_NATIVE" \
+        -Wl,--wrap=pion_rc_inc -Wl,--wrap=pion_rc_dec $STUB_WRAPS -lm -lpthread -o "$TMP_DIR/${OBJ}_wrap"
+      WRAP_OUT="$(PION_HEAP_MAX_MB=0 "$TMP_DIR/${OBJ}_wrap" rc-count 2>"$TMP_DIR/${OBJ}_wrap.err")"
+      [ "$WRAP_OUT" = "$COUNT_EXPECTED" ] || { echo "FAIL: $OBJ --wrap output '$WRAP_OUT'" >&2; exit 1; }
+    done
+    # Immortal and null values can still bypass the runtime at expanded sites.
+    # Count only non-null, non-immortal objects for the no-inline comparison.
+    NO_INLINE_COUNTS="$(sed -n 's/^rc_calls .* other=\([0-9]*\)$/\1/p' "$TMP_DIR/no_inline_wrap.err")"
+    REL_COUNTS="$(sed -n 's/^rc_calls .* other=\([0-9]*\)$/\1/p' "$TMP_DIR/rel_wrap.err")"
+    [ -n "$NO_INLINE_COUNTS" ] && [ "$NO_INLINE_COUNTS" = "$REL_COUNTS" ] || {
+      echo "FAIL: unlimited heap RC calls differ (no-inline=$NO_INLINE_COUNTS, release=$REL_COUNTS)" >&2; exit 1; }
+    WRAP_OUT="$(PION_HEAP_MAX_MB=16385 "$TMP_DIR/rel_wrap" rc-count 2>"$TMP_DIR/over_cap_wrap.err")"
+    [ "$WRAP_OUT" = "$COUNT_EXPECTED" ] || { echo "FAIL: 16385 MiB --wrap output '$WRAP_OUT'" >&2; exit 1; }
+    OVER_CAP_COUNTS="$(sed -n 's/^rc_calls .* other=\([0-9]*\)$/\1/p' "$TMP_DIR/over_cap_wrap.err")"
+    [ "$NO_INLINE_COUNTS" = "$OVER_CAP_COUNTS" ] || {
+      echo "FAIL: 16385 MiB heap RC calls differ (no-inline=$NO_INLINE_COUNTS, release=$OVER_CAP_COUNTS)" >&2; exit 1; }
+    WRAP_OUT="$(PION_HEAP_MAX_MB=16384 "$TMP_DIR/rel_wrap" rc-count 2>"$TMP_DIR/bounded_wrap.err")"
+    [ "$WRAP_OUT" = "$COUNT_EXPECTED" ] || { echo "FAIL: bounded heap --wrap output '$WRAP_OUT'" >&2; exit 1; }
+    BOUNDED_COUNTS="$(sed -n 's/^rc_calls .* other=\([0-9]*\)$/\1/p' "$TMP_DIR/bounded_wrap.err")"
+    [ -n "$BOUNDED_COUNTS" ] && [ "$BOUNDED_COUNTS" -lt "$REL_COUNTS" ] || {
+      echo "FAIL: bounded heap did not elide RC calls (bounded=$BOUNDED_COUNTS, unlimited=$REL_COUNTS)" >&2; exit 1; }
+    echo "  non-immortal RC calls: no-inline=$NO_INLINE_COUNTS unlimited=$REL_COUNTS over-cap=$OVER_CAP_COUNTS bounded=$BOUNDED_COUNTS (OK)"
+  fi
 else
   echo "  NOTE: linker without --wrap; mt_immortal call counts skipped"
 fi
