@@ -3783,3 +3783,207 @@ test "selective check preserves allow_unsafe on an unchanged unit stub" {
   let check = check_package_selective(Package::{ name: "stub_policy", files: [a.file, b.file] }, [false, true])
   assert_true(check.diagnostics.length() == 0, check_result_to_json(check.diagnostics))
 }
+
+///|
+test "sig: rows kept from the package walk equal the rows made again" {
+  let a = "#thread_local\nlet Depth : Array[Int] = []\n\npub struct P { xs : Array[Int]; n : Int }\n\npub fn P::make(n : Int) -> P { P::{ xs: [n], n: n } }\n\npub fn P::raw(n : Int) -> StringBuilder { let b = StringBuilder()\n  b.write_string(n.to_string())\n  b }\n\npub fn keep(b : Bytes, xs : Array[Int]) -> Int { b.length() + xs.length() }\n\npub fn leak(xs : Array[Int]) -> Array[Int] { xs }\n\nfn[T] first(xs : Array[T]) -> T { xs[0] }\n"
+  let b = "#derive(Eq)\npub struct Q { s : String }\n\npub trait Size { fn size(self : Self) -> Int }\n\nimpl Size for Q { fn size(self : Q) -> Int { self.s.length() } }\n\n#verify\nfn total(xs : Array[Int]) -> Int { let mut t = 0\n  for x in xs { t = t + x }\n  t }\n\npub fn build(n : Int) -> Array[Int] { let out : Array[Int] = []\n  out.push(n)\n  out }\n\npub fn deep() -> Int { P::make(1).n + build(2).length() + total([1]) + first([3]) }\n"
+  for srcs in [[a, b], [a.replace("#thread_local\nlet Depth : Array[Int] = []\n", ""), b]] {
+    let cr = check_source_files_full("rows", ["a.pion", "b.pion"], srcs)
+    assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+    let rows : Array[Array[SigFnRow]] = []
+    let lines = collect_pkg_feff_lines(cr.pkg, rows=rows)
+    assert_eq(lines, collect_pkg_feff_lines(cr.pkg))
+    assert_eq(rows.length(), 2)
+    let mut fi = 0
+    while fi < 2 {
+      assert_true(rows[fi].length() > 2, "rows")
+      assert_eq(emit_file_sig_entries_lite(cr.pkg.files[fi], rows=rows[fi]), emit_file_sig_entries_lite(cr.pkg.files[fi]))
+      fi = fi + 1
+    }
+    let effects = parse_feff_lines(lines)
+    let typed = collect_pkg_typed_feff_per_file(cr.pkg, cr.tc, [], effects)
+    let again = check_source_files_full("rows", ["a.pion", "b.pion"], srcs)
+    assert_eq(collect_pkg_typed_feff_per_file(again.pkg, again.tc, [], effects, rows=rows), typed)
+    let all = StringBuilder()
+    for f in typed { for l in f { all.write_string(l + "\n") } }
+    for want in ["#vflat P::make|1|", "#vflat P::raw|1|", "#vflat keep|0|3|", "#vflat build|1|", "#vflat total|0|0|1"] {
+      assert_true(all.to_string().contains(want), want + "\n" + all.to_string())
+    }
+    assert_true(!all.to_string().contains("#vflat leak|"), all.to_string())
+  }
+}
+
+///|
+/// Functions a typed summary holds for although `sig_verify_flat_hints` rules it
+/// out: their callers would not be checked again when the summary changes. Also
+/// how many results and parameters the typed summaries hold for.
+fn vflat_hint_gaps(files : Array[SourceFile]) -> (Array[String], Int, Int) {
+  let pkg = Package::{ name: "hints", files: files }
+  // The summaries need the declarations only, no checked body.
+  let tc = check_package_selective(pkg, Array::make(files.length(), false)).tc
+  let gaps : Array[String] = []
+  let mut n_fresh = 0
+  let mut n_kept = 0
+  for f in files {
+    for d in f.decls {
+      match d {
+        DFn(fd) => {
+          let k = stub_fn_key(fd)
+          let (fresh, kept, tag) = sig_verify_flat_hints(fd)
+          if fn_returns_verify_fresh(tc, k) {
+            n_fresh = n_fresh + 1
+            if !fresh { gaps.push(k + ": result") }
+          }
+          let mut pi = 0
+          while pi < fd.params.length() {
+            if fd.receiver_type == "" && fn_preserves_flat_arg(tc, k, pi) {
+              n_kept = n_kept + 1
+              if ((kept >> pi.to_int64()) & 1L) == 0L { gaps.push(k + ": parameter " + pi.to_string()) }
+            }
+            pi = pi + 1
+          }
+          let info = if fd.receiver_type == "" { tc.fns.get(k) } else { tc.methods.get(k) }
+          match info {
+            Some(fi) => if verify_fn_is_closed_pure(tc, k, fi) && tag == "" { gaps.push(k + ": pure") }
+            None => ()
+          }
+        }
+        _ => ()
+      }
+    }
+  }
+  (gaps, n_fresh, n_kept)
+}
+
+///|
+test "sig: the text never rules out a summary the types prove, small functions" {
+  let tys = [
+    ("Unit", "()"), ("Int", "1"), ("Array[Int]", "[1]"), ("Bytes", "Bytes::new(1)"), ("StringBuilder", "StringBuilder()"),
+    ("FixedArray[Int]", "FixedArray::make(1, 0)"), ("Map[String, Int]", "Map([])"), ("Option[Array[Int]]", "Some([1])"),
+    ("(Int, Bytes)", "(1, Bytes::new(1))"), ("Array[Bytes]", "[Bytes::new(1)]"), ("C", "C::{ n: 1 }"), ("U", "U::{ id: 1, data: Bytes::new(1) }"),
+  ]
+  let sb = StringBuilder()
+  sb.write_string("struct C { n : Int }\nstruct U { id : Int; data : Bytes }\nstruct S { x : Int }\nfn[T] use_it(x : T) -> Unit { }\n")
+  let mut n = 0
+  for ret in tys {
+    let (rty, e) = ret
+    let bodies = [
+      e, "return " + e, "let out : " + rty + " = " + e + "\n  out", "let out : " + rty + " = " + e + "\n  ignore(out)\n  out",
+      "if 1 > 0 { " + e + " } else { " + e + " }", "let mk = fn() -> " + rty + " { " + e + " }\n  mk()", "let q = p\n  ignore(q)\n  " + e,
+      "let p : " + rty + " = " + e + "\n  p",
+    ]
+    if rty == "Unit" { bodies.push("") }
+    if rty == "Array[Int]" { bodies.push("let out : Array[Int] = []\n  out.push(1)\n  out") }
+    for par in tys {
+      let (pty, _) = par
+      for body in bodies {
+        // A binding named like the parameter hides it.
+        for pname in ["p", "out"] {
+          let b = if pname == "p" { body } else { body.replace("let q = p\n  ignore(q)", "ignore(out)") }
+          for kind in ["fn f", "fn S::m", "fn S::i", "#verify\nfn f", "#verify\nfn S::m"] {
+            let self_p = if kind == "fn S::i" { "self : S, " } else { "" }
+            sb.write_string(kind + n.to_string() + "(" + self_p + pname + " : " + pty + ") -> " + rty + " {\n  " + b + "\n}\n")
+            n = n + 1
+          }
+        }
+      }
+    }
+  }
+  let src = parse_source("small.pion", sb.to_string())
+  assert_eq(src.diagnostics.length(), 0)
+  let (gaps, n_fresh, n_kept) = vflat_hint_gaps([src.file])
+  assert_true(gaps.length() == 0, gaps.length().to_string() + " of " + n.to_string() + ": " + gaps.join("; "))
+  assert_true(n_fresh > 1000 && n_kept > 200, n_fresh.to_string() + " fresh, " + n_kept.to_string() + " kept of " + n.to_string())
+}
+
+///|
+/// Every built-in type without mutable storage of its own, bare and as each part
+/// of a built-in container, with an expression of that type.
+fn sig_scalar_shapes() -> Array[(String, String)] {
+  let out : Array[(String, String)] = []
+  for scalar in [
+    "Int", "Int8", "Int64", "UInt", "UInt64", "Byte", "Char", "Bool", "Float", "Float32", "Double", "String", "StrView",
+    "BytesView", "ImmBytes", "ImmBytesView", "Unit",
+  ] {
+    let x = if scalar == "Int" { "1" } else if scalar == "Float" || scalar == "Float32" { "1.0f" } else { "x" }
+    out.push((scalar, x))
+    out.push(("Option[" + scalar + "]", "Some(" + x + ")"))
+    out.push(("Result[" + scalar + ", Int]", "Ok(" + x + ")"))
+    out.push(("Result[Int, " + scalar + "]", "Err(" + x + ")"))
+    out.push(("ImmArray[" + scalar + "]", "[" + x + "]"))
+    out.push(("(Int, " + scalar + ")", "(1, " + x + ")"))
+    out.push(("(" + scalar + ", Option[" + scalar + "])", "(" + x + ", None)"))
+  }
+  out
+}
+
+///|
+test "sig: the text never rules out a summary the types prove, every built-in type" {
+  let shapes = sig_scalar_shapes()
+  // The types alone: no storage by the text means none by the types.
+  let tys = StringBuilder()
+  for shape in shapes { let (ty, _) = shape; tys.write_string("fn t" + tys.length().to_string() + "(p : " + ty + ") -> Unit { }\n") }
+  let decls = parse_source("tys.pion", tys.to_string())
+  assert_eq(decls.diagnostics.length(), 0)
+  let tc = check_package_selective(Package::{ name: "hints", files: [decls.file] }, [false]).tc
+  for d in decls.file.decls {
+    match d {
+      DFn(fd) =>
+        match tc.fns.get(fd.name) {
+          Some(fi) => assert_true(sig_ty_may_have_storage(fd.params[0].ty) || agg_ty_is_copy(tc, fi.param_tys[0]), type_expr_to_string(fd.params[0].ty))
+          None => panic(fd.name)
+        }
+      _ => ()
+    }
+  }
+  let sb = StringBuilder()
+  let mut n = 0
+  for shape in shapes {
+    let (rty, e) = shape
+    for body in [
+      e, "return " + e, "let out : " + rty + " = " + e + "\n  out", "let out : " + rty + " = " + e + "\n  let out = out\n  out",
+      "if 1 > 0 { " + e + " } else { " + e + " }", "let q = p\n  ignore(q)\n  " + e,
+    ] {
+      for pty in ["Bytes", "Int", rty] {
+        for pname in ["p", "out"] {
+          let b = if pname == "p" { body } else { body.replace("let q = p\n  ignore(q)", "ignore(out)") }
+          for kind in ["fn f", "fn S::m", "#verify\nfn f"] {
+            sb.write_string(kind + n.to_string() + "(" + pname + " : " + pty + ") -> " + rty + " {\n  " + b + "\n}\n")
+            n = n + 1
+          }
+        }
+      }
+    }
+  }
+  let src = parse_source("scalars.pion", "struct S { x : Int }\n" + sb.to_string())
+  assert_eq(src.diagnostics.length(), 0)
+  let (gaps, n_fresh, n_kept) = vflat_hint_gaps([src.file])
+  assert_true(gaps.length() == 0, gaps.length().to_string() + " of " + n.to_string() + ": " + gaps.join("; "))
+  assert_true(n_fresh > 50 && n_kept > 200, n_fresh.to_string() + " fresh, " + n_kept.to_string() + " kept of " + n.to_string())
+}
+
+///|
+test "sig: a body edit that ends a summary changes the file's rows" {
+  for case in [
+    ("empty body", "pub fn noop(xs : Array[Int]) -> Unit { }", "pub fn noop(xs : Array[Int]) -> Unit { SINK.push(xs) }"),
+    (
+      "static method, a local named like the parameter",
+      "pub fn S::make(out : Int) -> Array[Int] { let out : Array[Int] = []\n  out.push(1)\n  out }",
+      "pub fn S::make(out : Int) -> Array[Int] { let out : Array[Int] = KEPT\n  out.push(1)\n  out }",
+    ),
+    ("an option of `Float`", "pub fn opt(k : Option[Float]) -> Option[Float] { Some(1.0f) }", "pub fn opt(k : Option[Float]) -> Option[Float] { k }"),
+    ("empty `#verify` body", "#verify\npub fn v(xs : Array[Int]) -> Unit { }", "#verify_opaque\npub fn v(xs : Array[Int]) -> Unit { }"),
+  ] {
+    let (what, before, after) = case
+    let head = "pub struct S { x : Int }\nlet SINK : Array[Array[Int]] = []\nlet KEPT : Array[Int] = [7]\n"
+    let row = fn(src : String) -> String {
+      let out = StringBuilder()
+      for l in emit_file_sig_entries_lite(parse_source("a.pion", head + src + "\n").file).split("\n") {
+        if l.starts_with("#vflat ") { out.write_string(l + "\n") }
+      }
+      out.to_string()
+    }
+    assert_true(row(before) != "" && row(before) != row(after), what + ": " + row(before) + " / " + row(after))
+  }
+}

@@ -1412,6 +1412,65 @@ env PION_CACHE_DIR="$TMP_DIR/cas14_cold3" "$PIONC" build --release -o "$TMP_DIR/
 same_linked_image "$TMP_DIR/out14_4/app.bin" "$TMP_DIR/out14_cold3/app.bin" || fail "peff pure edit warm != cold"
 echo "  .peff sidecars recorded, leaf-only body edit & damaged sidecar recovery cold==warm (OK)"
 
+# Rows made again one file at a time equal the cold build's, and an edit that
+# ends a summary (`make` returned a new array) reaches the file resting on it.
+F14V="$TMP_DIR/peff_summary"
+CAS14V="$TMP_DIR/cas14_summary"
+mkdir -p "$F14V"
+summary_make() {
+  printf 'pub struct S { x : Int }\npub let KEPT : Array[Int] = [7]\npub fn noop(xs : Array[Int]) -> Unit { }\npub fn S::make(out : Int) -> Array[Int] {\n  let out : Array[Int] = %s\n  out.push(1)\n  out\n}\n' "$1" > "$F14V/a.pion"
+}
+cat > "$F14V/b.pion" <<'PION'
+#verify
+fn touch(mut a : Array[Int], b : Array[Int]) -> Unit { a[0] = b[0] }
+pub fn main(w : World) -> Unit {
+  let mut a = S::make(3)
+  noop(a)
+  let k : Array[Int] = KEPT
+  touch(mut a, k)
+  io_println(w, a[0].to_string())
+}
+PION
+summary_build() {
+  env PION_CACHE_DIR="$1" "$PIONC" build --release -o "$TMP_DIR/out14_v" "$F14V/a.pion" "$F14V/b.pion" >"$TMP_DIR/summary.log" 2>&1
+}
+summary_make '[]'
+summary_build "$CAS14V" || { cat "$TMP_DIR/summary.log" >&2; fail "summary cold failed"; }
+pa=$(grep -l '^file 0:' "$CAS14V"/usig/*.peff)
+cp "$pa" "$TMP_DIR/pa.ok"
+rm -f "$pa" "$CAS14V"/obj/*.o
+summary_build "$CAS14V" || { cat "$TMP_DIR/summary.log" >&2; fail "summary warm failed"; }
+cmp "$pa" "$TMP_DIR/pa.ok" || fail "summary rows warm != cold"
+summary_make 'KEPT'
+if summary_build "$CAS14V"; then fail "a stale summary kept b.pion unchecked"; fi
+grep -q E_VERIFY_ALIASING "$TMP_DIR/summary.log" || { cat "$TMP_DIR/summary.log" >&2; fail "summary edit: wrong error"; }
+# The same for a type that is not `Copy` though it holds no storage (`Float` in
+# a container): the incremental build says what a cold one says.
+summary_opt() {
+  printf 'pub let KEPT : Array[Int] = [7]\npub fn opt(k : Option[Float]) -> Option[Float] { %s }\n' "$1" > "$F14V/a.pion"
+}
+cat > "$F14V/b.pion" <<'PION'
+struct Box { o : Option[Float]; mut xs : Array[Int] }
+#verify
+fn touch(mut a : Array[Int], b : Array[Int]) -> Unit { a[0] = b[0] }
+fn mk(k : Option[Float]) -> Box { Box::{ o: opt(k), xs: [1] } }
+pub fn main(w : World) -> Unit {
+  let mut s = mk(None)
+  let k : Array[Int] = KEPT
+  touch(mut s.xs, k)
+  io_println(w, s.xs[0].to_string())
+}
+PION
+summary_opt 'Some(1.0f)'
+summary_build "$CAS14V" || { cat "$TMP_DIR/summary.log" >&2; fail "Option[Float] summary cold failed"; }
+summary_opt 'let v : Option[Float] = Some(1.0f); let v = v; v'
+if summary_build "$CAS14V"; then fail "a stale Option[Float] summary kept b.pion unchecked"; fi
+grep -o '"code":"[A-Z_]*"' "$TMP_DIR/summary.log" > "$TMP_DIR/summary.warm" || true
+if summary_build "$TMP_DIR/cas14_summary_cold"; then fail "Option[Float] summary: a cold build accepts the edit"; fi
+grep -o '"code":"[A-Z_]*"' "$TMP_DIR/summary.log" | cmp - "$TMP_DIR/summary.warm" || fail "Option[Float] summary: warm and cold report different errors"
+grep -q E_VERIFY_ALIASING "$TMP_DIR/summary.warm" || { cat "$TMP_DIR/summary.log" >&2; fail "Option[Float] summary: wrong error"; }
+echo "  .peff summary rows cold==warm, an ended summary rechecks its reader (OK)"
+
 # A generic body and a transitive sibling effect both contribute to the caller
 # object. Change one input at a time and restore both in reverse order.
 F14M="$TMP_DIR/generic_peff"
