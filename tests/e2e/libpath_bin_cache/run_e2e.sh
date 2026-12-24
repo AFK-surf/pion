@@ -20,7 +20,7 @@
 #   7. macOS, `CC` unset: links run `ld` directly, never `cc`, and agree with
 #      `cc` on every entry form; a package without `libs` shares the binary of
 #      a build without `LIBRARY_PATH`; `libSystem.*` there shadows nothing;
-#      an archive that needs the compiler runtime links.
+#      code that needs the compiler runtime links with and without it.
 #
 # Usage: sh tests/e2e/libpath_bin_cache/run_e2e.sh <pionc>
 set -eu
@@ -564,6 +564,19 @@ if [ "$OS" = "Darwin" ] && [ "$(uname -m)" = "arm64" ]; then
   ar rcs "$AV/liblpx.a" "$TMP_DIR/lpx_av.o"
   ld_build s7d "$AV" "$APP"
   [ "$("$TMP_DIR/s7d.bin")" = 75 ] || fail "s7d: wrong output"
+  # The same from `c_sources`, with and without `LIBRARY_PATH`: here `cc`
+  # compiles, and still fails when asked to link.
+  printf '#!/bin/sh\ncase " $* " in *" -c "* | " --version ") exec "%s" "$@" ;; esac\necho "cc started: $*" >&2\nexit 1\n' \
+    "$(command -v "$CC_BIN")" > "$NOCC/cc"
+  AVC="$TMP_DIR/avail_c"
+  mkdir -p "$AVC/src"
+  cp "$TMP_DIR/lpx_av.c" "$AVC/av.c"
+  cp "$APP/src/main.pion" "$AVC/src/main.pion"
+  printf '[package]\nname = "lpx_av"\nversion = "0.1.0"\n\n[link]\nc_sources = ["av.c"]\ncc_flags = ["-mmacosx-version-min=11.0"]\n' > "$AVC/pion.toml"
+  for lp in - "$TMP_DIR/missing"; do
+    ld_build s7d_c "$lp" "$AVC"
+    [ "$("$TMP_DIR/s7d_c.bin")" = 75 ] || fail "s7d: wrong output from c_sources (LIBRARY_PATH=$lp)"
+  done
   echo "  (7) direct Apple ld: $n entry forms as cc, shared pure binary, libSystem not shadowed, compiler runtime -> OK"
 fi
 
