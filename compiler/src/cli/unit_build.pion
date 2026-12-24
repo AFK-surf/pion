@@ -1305,7 +1305,7 @@ fn drv_usig_peff_encode(
   lines : Array[String],
 ) -> String {
   let body = StringBuilder()
-  body.write_string("peff2\n")
+  body.write_string("peff3\n")
   body.write_string("fp ")
   body.write_string(compiler_fp)
   body.write_string("\n")
@@ -1354,7 +1354,7 @@ fn drv_usig_peff_decode(
   if n < 8 {
     return None
   }
-  if raw_lines[0] != "peff2" {
+  if raw_lines[0] != "peff3" {
     return None
   }
   if raw_lines[1] != "fp " + compiler_fp {
@@ -2219,7 +2219,7 @@ fn drv_emit_isolated_unit(
 }
 
 ///|
-fn drv_unit_fn_rows(fn_rows : Array[Array[SigFnRow]], ui : Int) -> Array[SigFnRow] {
+fn drv_unit_fn_rows(fn_rows : Array[Array[String]], ui : Int) -> Array[String] {
   if ui < fn_rows.length() { fn_rows[ui] } else { [] }
 }
 
@@ -2233,7 +2233,7 @@ fn drv_write_unit_usig(
   usig_base : String,
   file : SourceFile,
   digest : String,
-  rows : Array[SigFnRow],
+  rows : Array[String],
   in_worker~ : Bool = false,
 ) -> Bool {
   let usig_p = cache_dir + "/usig/" + usig_base + ".sig"
@@ -2605,6 +2605,18 @@ fn drv_tcset_hit(world : World, cache_dir : String, pin : DrvCasPinSession, pkg_
 }
 
 ///|
+/// Traces how many of a package's files one type check read the bodies of.
+fn drv_checked_trace(world : World, pkg_name : String, checked : Array[Bool]) -> Unit {
+  if drv_env_str(world, "PION_CAS_TRACE") == "1" {
+    let mut k = 0
+    for c in checked {
+      if c { k = k + 1 }
+    }
+    io_eprintln(world, "[cas] checked=" + pkg_name + " files=" + k.to_string() + "/" + checked.length().to_string())
+  }
+}
+
+///|
 /// Publishes the `drv_tcset_key` record after the whole input set passed a
 /// complete source type check (a cold build or the full prepare path, never a
 /// selective check). A damaged record is replaced.
@@ -2726,7 +2738,7 @@ fn drv_finish_unit_usigs(
   pin : DrvCasPinSession,
   usig_bases : Array[String],
   files : Array[SourceFile],
-  fn_rows : Array[Array[SigFnRow]],
+  fn_rows : Array[Array[String]],
   usig_todo : Array[(Int, String)],
   usig_state : Array[Int],
   tier2 : Bool,
@@ -3251,6 +3263,7 @@ fn drv_p3_pool_check(
   nw : Int,
   on_phase : Option[(String) -> Unit],
   pools : Array[DrvP3Pool],
+  recorded : Array[Array[String]],
 ) -> Option[PreparedPackage] {
   let n = paths.length()
   let feff_lines : Array[String] = []
@@ -3344,7 +3357,7 @@ fn drv_p3_pool_check(
         own.push(pool.owner[fi] == w)
         fi = fi + 1
       }
-      let rc = drv_p3_worker(world, prep, w, own, ctl_rd, events_wr, stage.dir)
+      let rc = drv_p3_worker(world, prep, w, own, ctl_rd, events_wr, stage.dir, recorded)
       unsafe { c_cli_exit_worker(rc) }
     }
     unsafe { c_cli_fd_close(ctl_rd) }
@@ -3432,6 +3445,7 @@ fn drv_p3_pool_check(
   }
   let typed : Array[Array[String]] = []
   let reqs : Array[Array[EmbedReq]] = []
+  let facts : Array[(Int, String)] = []
   fi = 0
   while fi < n {
     typed.push([])
@@ -3451,7 +3465,8 @@ fn drv_p3_pool_check(
       let m = drv_p3_int(r)
       let mut h = 0
       while r.ok && h < m {
-        typed[f].push(drv_p3_str(r))
+        let row = drv_p3_str(r)
+        if peff_row_is_fact(row) { facts.push((f, row)) } else { typed[f].push(row) }
         h = h + 1
       }
       let nrm = drv_p3_int(r)
@@ -3476,6 +3491,11 @@ fn drv_p3_pool_check(
       }
       j = j + 1
     }
+    while r.ok {
+      let f = drv_p3_int(r)
+      if f < 0 { break }
+      facts.push((f, drv_p3_str(r)))
+    }
     if !r.ok {
       return abort("barrier2")
     }
@@ -3484,6 +3504,9 @@ fn drv_p3_pool_check(
     if !s {
       return abort("barrier2")
     }
+  }
+  if !fn_facts_merge(typed, facts) {
+    return abort("facts")
   }
   // A thread boundary and a mutable global (possibly in different files)
   // need the complete source set checked at once (`peff_needs_mg_tcset`).
@@ -3519,8 +3542,8 @@ fn drv_p3_pool_check(
 /// The body of one forked Pass 3 worker (`drv_p3_pool_check`): Pass 3 of its
 /// own files, its files' mutable-global writes (report `p1_<w>`), then on
 /// `0` the package-wide concurrency check with every file's writes, its
-/// files' typed `#feff` rows, method-call resolutions and builtin requests
-/// (report `p2_<w>`), then on `1` its share of the unit emission
+/// files' `.peff` rows, method-call resolutions and builtin requests, then
+/// the answers it read from the other files (report `p2_<w>`), then on `1` its share of the unit emission
 /// (`drv_unit_emit_worker`): the tasks of its own files, in the order the
 /// `go` file lists. `1` is the last thing its control pipe carries, so the
 /// build process never writes to a worker that may already have exited.
@@ -3533,6 +3556,7 @@ fn drv_p3_worker(
   ctl : Int64,
   events : Int64,
   dir : String,
+  recorded : Array[Array[String]],
 ) -> Int {
   let n = prep.pkg.files.length()
   let embed_base = prep.tc.embed_reqs.length()
@@ -3594,7 +3618,7 @@ fn drv_p3_worker(
     Err(_) => false
   }
   if p2_ok {
-    let typed = qbe_par_typed_feff(prep, own)
+    let typed = qbe_par_typed_feff(prep, own, recorded)
     let rm_rows = match qbe_par_rm_export_all(prep) {
       Some(m) => m
       None => return 1
@@ -3649,6 +3673,18 @@ fn drv_p3_worker(
       }
       fi = fi + 1
     }
+    // Answers this worker read from functions of the other files.
+    fi = 0
+    while fi < n {
+      if !own[fi] {
+        for row in typed[fi] {
+          drv_p3_put(sb2, fi.to_string())
+          drv_p3_put(sb2, row)
+        }
+      }
+      fi = fi + 1
+    }
+    drv_p3_put(sb2, "-1")
   } else {
     drv_p3_put(sb2, "DIAG")
   }
@@ -4843,7 +4879,7 @@ fn drv_build_targets_with_pin_pools(
       }
       drv_diag_phase(world, diag, "parse", selective_parse_started)
       let check_started = drv_diag_now(world, diag)
-      let pre_sel = match drv_tc_units(fn() {
+      let pre_sel = drv_tc_units(fn() {
         cli_prepare_qbe_units_selective(
           pkg_name,
           peff_files,
@@ -4854,21 +4890,32 @@ fn drv_build_targets_with_pin_pools(
           unit_fn_effects,
           typed_per_file,
         )
-      }) {
-        Err(diag_json) => return Err(diag_json)
-        Ok(p) => p
-      }
+      })
       drv_diag_phase(world, diag, "typecheck", check_started)
-      let fresh_per_file = collect_pkg_typed_feff_per_file(pre_sel.pkg, pre_sel.tc, peff_check, unit_fn_effects)
-      ui = 0
-      while ui < n_units {
-        if peff_check[ui] {
-          typed_per_file[ui] = fresh_per_file[ui]
+      match pre_sel {
+        Ok(sel) => {
+          let fresh_per_file = collect_pkg_typed_feff_per_file(sel.pkg, sel.tc, peff_check, unit_fn_effects, cached=typed_per_file)
+          ui = 0
+          while ui < n_units {
+            if peff_check[ui] {
+              typed_per_file[ui] = fresh_per_file[ui]
+            }
+            ui = ui + 1
+          }
+          drv_checked_trace(world, pkg_name, peff_check)
+          pre_sel_opt = Some(sel)
+          pre_checked = peff_check
         }
-        ui = ui + 1
+        Err("") => need_full = true
+        Err(diag_json) => return Err(diag_json)
       }
-      pre_sel_opt = Some(pre_sel)
-      pre_checked = peff_check
+    }
+    // Every file was accepted beside other bodies than these: the answers it
+    // rests on must be the ones these give.
+    if !need_full && n_units > 1 && !fn_facts_agree(typed_per_file) {
+      need_full = true
+      pre_sel_opt = None
+      pre_checked = []
     }
     // A generic check record covers only the generic bodies. Thread
     // boundaries reaching mutable globals also need the exact source set.
@@ -4900,21 +4947,23 @@ fn drv_build_targets_with_pin_pools(
       for src in sources {
         p3_bytes = p3_bytes + src.length()
       }
+      let recorded = fn_facts_recorded(typed_per_file)
       let par = if direct_obj && p3_nw >= 2 && (p3_nw >= 8 || p3_bytes >= 16384) &&
         (unsafe { c_cli_is_windows() }) == 0 && (unsafe { c_cli_can_reap_children() }) != 0 &&
         drv_env_str(world, "PION_NO_FORK_EMIT") != "1" && drv_env_str(world, "PION_NO_PAR_PASS3") != "1" {
-        drv_p3_pool_check(world, cache_dir, pin, pkg_name, paths, sources, p3_pool_n, on_phase, p3_pools)
+        drv_p3_pool_check(world, cache_dir, pin, pkg_name, paths, sources, p3_pool_n, on_phase, p3_pools, recorded)
       } else {
         None
       }
       let prep = match par {
         Some(p) => p
         None =>
-          match drv_tc_units(fn() { cli_prepare_qbe_units(pkg_name, paths, sources, on_phase=on_phase) }) {
+          match drv_tc_units(fn() { cli_prepare_qbe_units(pkg_name, paths, sources, on_phase=on_phase, recorded=recorded) }) {
             Err(diag_json) => return Err(diag_json)
             Ok(p) => p
           }
       }
+      drv_checked_trace(world, pkg_name, Array::make(n_units, true))
       let body_extern = drv_pkg_has_body_extern(prep.pkg.files)
       if obj_sig_base == "" {
         let (units, digests) = drv_pkg_generic_units(prep.pkg.files)
@@ -5484,7 +5533,7 @@ fn drv_build_targets_with_pin_pools(
               }
               drv_diag_phase(world, diag, "parse", selective_parse_started)
               let check_started = drv_diag_now(world, diag)
-              let built_sel = match drv_tc_units(fn() {
+              let built_sel = match (match drv_tc_units(fn() {
                 cli_prepare_qbe_units_selective(
                   pkg_name,
                   files,
@@ -5496,6 +5545,25 @@ fn drv_build_targets_with_pin_pools(
                   typed_per_file,
                   unit_typed_fn_effects=unit_typed_fn_effects,
                 )
+              }) {
+                // The answers of all files are recorded anew, or the next
+                // build would find the same ones missing.
+                Err("") =>
+                  match drv_tc_units(fn() { cli_prepare_qbe_units(pkg_name, paths, sources, recorded=fn_facts_recorded(typed_per_file)) }) {
+                    Ok(full) => {
+                      drv_checked_trace(world, pkg_name, Array::make(n_units, true))
+                      let _ = drv_write_usig_peffs(
+                        world, cache_dir, pin, usig_bases_all, compiler_fp, pkg_name, paths, src_hashes,
+                        sigs_hash, full.unit_typed_feff_per_file, Array::make(n_units, true), unit_new_keys, unit_new_sizes,
+                      )
+                      Ok(full)
+                    }
+                    e => e
+                  }
+                r => {
+                  drv_checked_trace(world, pkg_name, check_file)
+                  r
+                }
               }) {
                 Err(diag_json) => return Err(diag_json)
                 Ok(p) => p

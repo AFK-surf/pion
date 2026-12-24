@@ -1414,21 +1414,16 @@ test "verify: H8 disjoint mutable heap types, flat loop uniqueness, cross-file f
   )
   assert_true(nested_bad.contains("E_VERIFY_ALIASING"), nested_bad)
 
-  // 5. check_package_selective + interface fingerprint sync: editing pke.pion bytes_sub
-  //    to return param `b` invalidates file_interface_extra & #feff, and rechecking
-  //    unchanged kem.pion reports E_VERIFY_ALIASING.
+  // 5. Editing pke.pion's bytes_sub to return param `b` ends an answer unchanged
+  //    kem.pion rests on: the incremental check reports what a full one does.
+  let (kem_how, kem_json, _) = ff_edit([kem_src, pke_v1], [kem_src, pke_v2.replace("_off", "off").replace("_len", "len")])
+  assert_true(kem_how == "full" && kem_json.contains("E_VERIFY_ALIASING"), kem_how + kem_json)
   let pr_kem = parse_source("kem.pion", kem_src)
   let pr_pke1 = parse_source("pke.pion", pke_v1)
   let pr_pke2 = parse_source("pke.pion", pke_v2)
   assert_eq(pr_kem.diagnostics.length(), 0)
   assert_eq(pr_pke1.diagnostics.length(), 0)
   assert_eq(pr_pke2.diagnostics.length(), 0)
-  assert_true(file_interface_extra(pr_pke1.file) != file_interface_extra(pr_pke2.file),
-    "file_interface_extra must change when bytes_sub stops returning fresh")
-  assert_true(emit_file_sig_entries(pr_pke1.file) != emit_file_sig_entries(pr_pke2.file),
-    "emit_file_sig_entries (#feff) must change when bytes_sub stops returning fresh")
-  assert_true(emit_file_sig_entries_lite(pr_pke1.file) != emit_file_sig_entries_lite(pr_pke2.file),
-    "emit_file_sig_entries_lite (#feff) must change when bytes_sub stops returning fresh")
   let sel_v1 = check_package_selective(Package::{ name: "mlkem_sel", files: [pr_kem.file, pr_pke1.file] }, [true, false])
   assert_true(sel_v1.diagnostics.length() == 0, check_result_to_json(sel_v1.diagnostics))
   let sel_v2 = check_package_selective(Package::{ name: "mlkem_sel", files: [pr_kem.file, pr_pke2.file] }, [true, true])
@@ -1518,15 +1513,15 @@ test "verify: H8 disjoint mutable heap types, flat loop uniqueness, cross-file f
     #|fn leak_buf(p : Bytes) -> Unit { STASH.push(p) }
   let pr_sk = parse_source("kem.pion", stub_kem)
   let pr_sp = parse_source("pke.pion", stub_pke)
-  let full_st = check_package_full(Package::{ name: "stub_vflat", files: [pr_sk.file, pr_sp.file] })
+  let full_st = check_package_full(Package::{ name: "stub_facts", files: [pr_sk.file, pr_sp.file] })
   let peff_st = collect_pkg_mg_peff_per_file(full_st.pkg, full_st.tc, [])
-  assert_true(feff_peff_rows_ok(peff_st[1]), "vflat peff rows must validate")
+  assert_true(feff_peff_rows_ok(peff_st[1]), "fact rows must validate")
   let pke_stub_txt = emit_file_stub(pr_sp.file)
   let pr_pke_stub = parse_source("pke.pion", pke_stub_txt)
   assert_true(pr_pke_stub.file.is_unit_stub, "emit_file_stub must mark is_unit_stub")
   // With cached .peff: ok_case passes (bytes_sub restored), bad_leak_case fails (leak_buf NOT trusted from { panic() }).
   let sel_stub = check_package_selective(
-    Package::{ name: "stub_vflat", files: [pr_sk.file, pr_pke_stub.file] },
+    Package::{ name: "stub_facts", files: [pr_sk.file, pr_pke_stub.file] },
     [true, false],
     cached_peff=peff_st,
   )
@@ -1535,107 +1530,26 @@ test "verify: H8 disjoint mutable heap types, flat loop uniqueness, cross-file f
   assert_true(sel_stub_json.contains("\"line\":10"), sel_stub_json)
   // Without cached .peff: unit stub fails closed on both bytes_sub and leak_buf.
   let sel_stub_nocache = check_package_selective(
-    Package::{ name: "stub_vflat", files: [pr_sk.file, pr_pke_stub.file] },
+    Package::{ name: "stub_facts", files: [pr_sk.file, pr_pke_stub.file] },
     [true, false],
   )
   assert_true(vt_count(check_result_to_json(sel_stub_nocache.diagnostics), "E_VERIFY_ALIASING") == 2,
     check_result_to_json(sel_stub_nocache.diagnostics))
 
-  // Real flat return type + callee change invalidation (Pion has no `type` alias syntax).
-  let pr_ta1 = parse_source("b.pion", "fn wrap() -> FixedArray[Int] { good() }\n")
-  let pr_ta2 = parse_source("b.pion", "fn wrap() -> FixedArray[Int] { bad() }\n")
-  assert_true(file_interface_extra(pr_ta1.file) != file_interface_extra(pr_ta2.file),
-    "callee switch good()->bad() on FixedArray[Int] must invalidate file_interface_extra")
-  assert_true(emit_file_sig_entries(pr_ta1.file) != emit_file_sig_entries(pr_ta2.file),
-    "callee switch good()->bad() on FixedArray[Int] must invalidate emit_file_sig_entries")
-  assert_true(emit_file_sig_entries_lite(pr_ta1.file) != emit_file_sig_entries_lite(pr_ta2.file),
-    "callee switch good()->bad() on FixedArray[Int] must invalidate emit_file_sig_entries_lite")
-  // Known/cross-file struct params and non-copy builtin returns must NOT trigger #vflat hints.
-  let pr_st = parse_source("s.pion", "struct LocalBox { n : Int }\nfn f1(a : LocalBox, b : CrossStruct) -> Unit { good(a, b) }\nfn f2(a : Bytes) -> Bytes { a }\n")
-  assert_true(!emit_file_sig_entries_lite(pr_st.file).contains("#vflat "),
-    "struct params and non-copy Bytes return must skip #vflat hints: " + emit_file_sig_entries_lite(pr_st.file))
+  let st_head = "let STASH : Bytes = Bytes::new(1)\nlet STASHF : FixedArray[Int] = FixedArray::make(1, 0)\nlet SINK : Array[Bytes] = []\n#verify\nfn touch(mut a : Bytes, b : Bytes) -> Unit { a[0] = b[0] }\n#verify\nfn touchf(mut a : FixedArray[Int], b : FixedArray[Int]) -> Unit { a[0] = b[0] }\n"
+  let ends = fn(user : String, before : String, after : String) -> Unit {
+    let (how, json, _) = ff_edit([user, before, st_head], [user, after, st_head])
+    assert_true(how == "full" && json.contains("E_VERIFY_ALIASING"), how + after + json)
+  }
+  // A body edit that switches the called function.
+  let ta_rest = "fn good() -> FixedArray[Int] { FixedArray::make(1, 0) }\nfn bad() -> FixedArray[Int] { STASHF }\n"
+  ends("fn app(mut x : FixedArray[Int]) -> Unit { touchf(mut x, wrap()) }\n",
+    "fn wrap() -> FixedArray[Int] { good() }\n" + ta_rest, "fn wrap() -> FixedArray[Int] { bad() }\n" + ta_rest)
   // Both names can denote a package-local Copy struct (SPEC, weak references).
   for ty in ["Strong", "Weak"] {
-    let head = "struct " + ty + " { n : Int }\nlet SINK : Array[Bytes] = []\nfn keep(b : Bytes) -> " +
-      ty + " { let t = Bytes::new(4); SINK.push("
+    let head = "struct " + ty + " { n : Int }\nfn keep(b : Bytes) -> " + ty + " { let t = Bytes::new(4); SINK.push("
     let tail = "); " + ty + "::{ n: 0 } }\n"
-    let keep = parse_source("shadow.pion", head + "t" + tail)
-    let leak = parse_source("shadow.pion", head + "b" + tail)
-    assert_eq(keep.diagnostics.length(), 0)
-    assert_eq(leak.diagnostics.length(), 0)
-    assert_true(file_interface_extra(keep.file) != file_interface_extra(leak.file), ty + " extra")
-    assert_true(emit_file_sig_entries(keep.file) != emit_file_sig_entries(leak.file), ty + " full")
-    assert_true(emit_file_sig_entries_lite(keep.file) != emit_file_sig_entries_lite(leak.file), ty + " lite")
-  }
-  // Single-pass flat_body_preserves_params_mask matches per-param flat_body_preserves_param and AST hash covers mutations.
-  let mp_srcs = [
-    "fn mp1(a : Bytes, b : Array[Int], c : StringBuilder) -> Int { let x = a; sink(b); c.reset(); x.length() }",
-    "fn mp2(a : Bytes, b : Bytes) -> Int { a.blit_to(b, 0, 0, 1); 0 }",
-    "fn mp3(a : Bytes) -> Int { let x = a; a.blit_to(x, 0, 0, 1); 0 }",
-    "fn mp4(a : Bytes, b : Bytes) -> Int { let x = a; f(a, x); f(b, 0); 0 }",
-    "fn mp5(a : Bytes, b : Bytes, c~ : Int = a.length()) -> Int { f(a); f(b); c }",
-    "fn mp6(a : Bytes, b : Bytes) -> Int { let b = a; f(b); 0 }",
-    "fn mp7(a : Bytes, b : Bytes) -> Int { let f = fn() -> Int { a.length() }; b.length() }",
-    "fn mp8(a : Bytes, b : Bytes) -> Int { if o is Some(a) && a > 0 { sink(a, a) }; b.length() }",
-    "fn mp9(a : Bytes, b : Bytes) -> Int { while o is Some(b) && b > 0 { sink(b, b); break }; a.length() }",
-    "fn mp10(a : Bytes, b : Bytes) -> Int { guard o is Some(a) else { return b.length() }; sink(a, a); b.length() }",
-    "fn mp11(a : Bytes, b : Bytes) -> Int { match o { Some(a) if a > 0 => f(a, a); _ => b.length() } }",
-    "fn mp12(a : Bytes, b : Bytes) -> Int { for a = 0; a < 2; a = a + 1 { f(a, a) }; b.length() }",
-    "fn mp13(a : Bytes, b : Bytes) -> Int { for b in 0..<3 { f(b, b) }; a.length() }",
-    "fn mp14(a : Bytes, b : Bytes) -> Int { for a in xs { f(a, a) }; b.length() }",
-    "fn mp15(a : Bytes, b : Bytes) -> Int { let a = b; let c = a; c.length() }",
-    "fn mp16(a : Bytes, b : Bytes) -> Int { f(a.length(), a); b.length() }",
-    "fn mp17(a : Bytes, b : Bytes) -> Int { b.length(); a.is_empty(); b.length(); a.length() }",
-    "fn dup(a : Bytes, a : Bytes) -> Int { a.length() }",
-  ]
-  for mps in mp_srcs {
-    let mpr = parse_source("mp.pion", mps)
-    assert_true(mpr.diagnostics.length() == 0, mps)
-    match mpr.file.decls[0] {
-      DFn(fd) => {
-        let want_m : Array[String] = []
-        let mut want : Int64 = 0L
-        let mut cand : Int64 = 0L
-        let mut pi = 0
-        while pi < fd.params.length() {
-          if sig_ty_may_be_flat(fd.params[pi].ty) {
-            cand = cand | (1L << pi.to_int64())
-            let ms : Array[String] = []
-            if flat_body_preserves_param(None, fd, pi, Map([]), syn_methods=Some((pi.to_string() + ".", ms))) {
-              want = want | (1L << pi.to_int64())
-              for m in ms { if !str_arr_contains(want_m, m) { want_m.push(m) } }
-            }
-          }
-          pi = pi + 1
-        }
-        assert_eq(flat_body_preserves_params_mask(fd, cand, None), want)
-        let got_m : Array[String] = []
-        assert_eq(flat_body_preserves_params_mask(fd, cand, Some(got_m)), want)
-        sig_sort_strs_fast(want_m)
-        sig_sort_strs_fast(got_m)
-        assert_eq(got_m.join(";"), want_m.join(";"))
-      }
-      _ => assert_true(false, "expected DFn")
-    }
-  }
-  let ah_pairs = [
-    ("fn h(a : Bytes) -> Int { for i in 0..<4 { f(a, i) }; 0 }", "fn h(a : Bytes) -> Int { for i in 0..=4 { f(a, i) }; 0 }"),
-    ("fn h(a : Bytes) -> Int { let x = 1; f(a, x) }", "fn h(a : Bytes) -> Int { let mut x = 1; f(a, x) }"),
-    ("fn h(a : Bytes) -> Int { f(a, \"x\") }", "fn h(a : Bytes) -> Int { f(a, \"y\") }"),
-    ("fn h(a : Bytes) -> Int { f(k=a) }", "fn h(a : Bytes) -> Int { f(m=a) }"),
-    ("fn h(mut a : Bytes) -> Int { f(a) }", "fn h(a : Bytes) -> Int { f(a) }"),
-  ]
-  for pair in ah_pairs {
-    let (s1, s2) = pair
-    let p1 = parse_source("h.pion", s1)
-    let p2 = parse_source("h.pion", s2)
-    assert_eq(p1.diagnostics.length(), 0)
-    assert_eq(p2.diagnostics.length(), 0)
-    match (p1.file.decls[0], p2.file.decls[0]) {
-      (DFn(fd1), DFn(fd2)) =>
-        assert_true(flat_decl_body_hash_tag(fd1) != flat_decl_body_hash_tag(fd2), s1 + " vs " + s2)
-      _ => assert_true(false, "expected two function declarations")
-    }
+    ends("fn app(x : Bytes) -> Unit { let mut b = Bytes::new(1); let _ = keep(b); touch(mut b, x) }\n", head + "t" + tail, head + "b" + tail)
   }
   // Only the last binding determines whether the returned value is fresh.
   let r_rebind = vt_json(
@@ -1753,21 +1667,20 @@ test "verify: H8 disjoint mutable heap types, flat loop uniqueness, cross-file f
   )
   assert_true(r3_opaque_tramp.contains("E_VERIFY_ALIASING"), r3_opaque_tramp)
 
-  // R3 P0-3: prefix-name #vflat ordering (`foo` vs `foo_bar`) & named-arg label switch fingerprint invalidation.
-  let pfx_a = "fn main_u() -> Unit { let _ = foo(); let _ = foo_bar() }\n"
+  // R3 P0-3: prefix-name row ordering (`foo` vs `foo_bar`) & named-arg label switch.
+  let pfx_a = st_head + "fn main_u(mut x : Bytes) -> Unit { touch(mut x, foo()); touch(mut x, foo_bar()) }\n"
   let pfx_b = "fn foo() -> Bytes { Bytes::new(1) }\nfn foo_bar() -> Bytes { Bytes::new(2) }\n"
   let pr_pa = parse_source("a.pion", pfx_a)
   let pr_pb = parse_source("b.pion", pfx_b)
-  let full_pfx = check_package_full(Package::{ name: "pfx_vflat", files: [pr_pa.file, pr_pb.file] })
+  let full_pfx = check_package_full(Package::{ name: "pfx_facts", files: [pr_pa.file, pr_pb.file] })
   let peff_pfx = collect_pkg_mg_peff_per_file(full_pfx.pkg, full_pfx.tc, [])
-  assert_true(feff_peff_rows_ok(peff_pfx[1]), "prefix-named foo/foo_bar #vflat rows must validate in sorted fkey order")
+  assert_true(peff_pfx[1] == ["#fact foo|r=2|k=?|a=?|i=?|p=?|", "#fact foo_bar|r=2|k=?|a=?|i=?|p=?|"], peff_pfx[1].join("\n"))
+  assert_true(feff_peff_rows_ok(peff_pfx[1]) && fn_facts_agree(peff_pfx), "prefix-named foo/foo_bar rows are in order")
+  let (pfx_how, pfx_json, _) = ff_edit([pfx_a, pfx_b], [pfx_a, pfx_b.replace("Bytes::new(2)", "STASH")])
+  assert_true(pfx_how == "full" && vt_count(pfx_json, "E_VERIFY_ALIASING") == 1, pfx_how + pfx_json)
 
-  let pr_lbl1 = parse_source("h.pion", "fn wrap(out : Bytes) -> Bytes { let b = Bytes::new(4); helper(a=b); b }\n")
-  let pr_lbl2 = parse_source("h.pion", "fn wrap(out : Bytes) -> Bytes { let b = Bytes::new(4); helper(b=b); b }\n")
-  assert_true(file_interface_extra(pr_lbl1.file) != file_interface_extra(pr_lbl2.file),
-    "named-arg label change helper(a=b)->helper(b=b) must invalidate file_interface_extra")
-  assert_true(emit_file_sig_entries(pr_lbl1.file) != emit_file_sig_entries(pr_lbl2.file),
-    "named-arg label change helper(a=b)->helper(b=b) must invalidate emit_file_sig_entries")
+  let lbl = "fn wrap() -> Bytes { let t = Bytes::new(4); helper(a=t); t }\nfn helper(a~ : Bytes = Bytes::new(1), b~ : Bytes = Bytes::new(1)) -> Unit { ignore(a.length()); SINK.push(b) }\n"
+  ends("fn app(mut x : Bytes) -> Unit { touch(mut x, wrap()) }\n", lbl, lbl.replace("helper(a=t)", "helper(b=t)"))
 
   // R4 P0-1a: cross-package .pionstub inherent #verify method must fail-closed.
   let dep_src =
@@ -1870,29 +1783,18 @@ test "verify: H8 disjoint mutable heap types, flat loop uniqueness, cross-file f
   )
   assert_true(r4_fn_blit.contains("E_VERIFY_ALIASING"), r4_fn_blit)
 
-  // R4 P0-3: omitted `-> Unit` return type + same method name on different receiver (`sb.reset()` vs `p.reset()`)
-  // must invalidate both file_interface_extra & emit_file_sig_entries.
-  let pr_om1 = parse_source("m.pion", "fn touch(p : Bytes, sb : StringBuilder, d : Array[Int]) { d[0] = 1; sb.reset() }\n")
-  let pr_om2 = parse_source("m.pion", "fn touch(p : Bytes, sb : StringBuilder, d : Array[Int]) { d[0] = 1; p.reset() }\n")
-  assert_true(file_interface_extra(pr_om1.file) != file_interface_extra(pr_om2.file),
-    "same method name on different receiver (sb.reset vs p.reset) must invalidate file_interface_extra")
-  assert_true(emit_file_sig_entries(pr_om1.file) != emit_file_sig_entries(pr_om2.file),
-    "same method name on different receiver (sb.reset vs p.reset) must invalidate emit_file_sig_entries")
-
-  // R5 P0-3: lexical-scope-aware syn_methods distinguishes shadowed loop var and statement-reordered shadowing.
-  let pr_sc1 = parse_source("m.pion", "fn touch(p : Bytes, sbs : Array[StringBuilder], d : Array[Int]) { d[0] = 1; for p in sbs { p.reset() } }\n")
-  let pr_sc2 = parse_source("m.pion", "fn touch(p : Bytes, sbs : Array[StringBuilder], d : Array[Int]) { d[0] = 1; for _ in sbs { p.reset() } }\n")
-  assert_true(file_interface_extra(pr_sc1.file) != file_interface_extra(pr_sc2.file),
-    "shadowed loop var vs outer param (for p vs for _) must invalidate file_interface_extra")
-  assert_true(emit_file_sig_entries(pr_sc1.file) != emit_file_sig_entries(pr_sc2.file),
-    "shadowed loop var vs outer param (for p vs for _) must invalidate emit_file_sig_entries")
-
-  let pr_ro1 = parse_source("m.pion", "fn touch2(p : Bytes, sb : StringBuilder, d : Array[Int]) { d[0] = 1; let _ = sb.reset(); let p = sb; p.reset() }\n")
-  let pr_ro2 = parse_source("m.pion", "fn touch2(p : Bytes, sb : StringBuilder, d : Array[Int]) { d[0] = 1; p.reset(); let p = sb; let _ = sb.reset() }\n")
-  assert_true(file_interface_extra(pr_ro1.file) != file_interface_extra(pr_ro2.file),
-    "statement-reordered shadowing (p.reset before vs after let p = sb) must invalidate file_interface_extra")
-  assert_true(emit_file_sig_entries(pr_ro1.file) != emit_file_sig_entries(pr_ro2.file),
-    "statement-reordered shadowing (p.reset before vs after let p = sb) must invalidate emit_file_sig_entries")
+  // R4 P0-3 / R5 P0-3: the same method name on another receiver, a loop variable
+  // that no longer hides the parameter, a statement moved before the shadowing.
+  let recv_user = "fn app(x : Bytes, d : Array[Int]) -> Unit { let mut b = Bytes::new(1); hold(b, x, [x], d); touch(mut b, x) }\n"
+  for bodies in [
+    ("d[0] = 1; let v = q.as_view(); ignore(v.length())", "d[0] = 1; let v = p.as_view(); ignore(v.length())"),
+    ("d[0] = 1; for p in qs { let v = p.as_view(); ignore(v.length()) }", "d[0] = 1; for _ in qs { let v = p.as_view(); ignore(v.length()) }"),
+    ("d[0] = 1; let p = q; let v = p.as_view(); ignore(v.length())", "d[0] = 1; let v = p.as_view(); ignore(v.length()); let p = q; ignore(p.length())"),
+  ] {
+    let (keeps, loses) = bodies
+    let hold = "fn hold(p : Bytes, q : Bytes, qs : Array[Bytes], d : Array[Int]) -> Unit {"
+    ends(recv_user, hold + keeps + " }\n", hold + loses + " }\n")
+  }
 }
 
 ///|
@@ -2881,40 +2783,39 @@ test "verify: constructors and factories of another package" {
 }
 
 ///|
-test "verify: a file's rows follow what makes its aggregates fresh" {
-  let rows = fn(src : String) -> String {
-    let f = parse_source("m.pion", "struct U { id : Int; data : Bytes }\n" + src + "\n").file
-    file_interface_extra(f)
+test "verify: a file's edit reaches what rests on its aggregates being fresh" {
+  let head = "struct U { id : Int; data : Bytes }\nstruct S { mut at : Bytes }\nlet STASH : Bytes = Bytes::new(1)\nlet STASH_U : U = U::{ id: 1, data: STASH }\nlet SINK : Array[Bytes] = []\n#verify\nfn S::u(mut self : S, m : U) -> Int { m.id }\n#verify\nfn S::b(mut self : S, m : Bytes) -> Int { m.length() }\nfn chk(n : Int) -> Option[Int] { if n > 0 { Some(n) } else { None } }\nfn pat(n : Int) -> Bytes { if n > 0 { STASH } else { Bytes::new(1) } }\n"
+  let user = "fn app(mut s : S) -> Int { s.u(mk(1)) }\n"
+  let edit = fn(user : String, before : String, after : String) -> String {
+    let (how, json, _) = ff_edit([head, user, before + "\n"], [head, user, after + "\n"])
+    assert_true(json.contains("E_VERIFY_ALIASING") == (how == "full"), how + after + json)
+    how
   }
   let base = "fn mk(n : Int) -> U { let k = n + 1; U::{ id: k + 2, data: Bytes::new(n) } }"
-  assert_true(rows(base).contains(" vf va:"), rows(base))
-  // What the verdict does not read keeps the rows.
-  assert_eq(rows(base), rows("fn mk(n : Int) -> U { let k = n + 1; U::{ id: k * 7, data: Bytes::new(n + 9) } }"))
-  assert_eq(rows(base), rows("fn mk(n : Int) -> U { let k = n * 5; ignore(k); U::{ id: k + 2, data: Bytes::new(n) } }"))
+  // What the verdict does not read checks no other file again.
+  for other in [
+    "fn mk(n : Int) -> U { let k = n + 1; U::{ id: k * 7, data: Bytes::new(n + 9) } }",
+    "fn mk(n : Int) -> U { let k = n * 5; ignore(k); U::{ id: k + 2, data: Bytes::new(n) } }",
+  ] {
+    assert_true(edit(user, base, other) == "selective", other)
+  }
   for other in [
     "fn mk(n : Int) -> U { let k = n + 1; U::{ id: k + 2, data: STASH } }",
     "fn mk(n : Int) -> U { let k = n + 1; U::{ id: k + 2, data: pat(n) } }",
     "fn mk(n : Int) -> U { let k = n + 1; if k > 3 { return STASH_U }; U::{ id: k + 2, data: Bytes::new(n) } }",
-    "fn mk(n : Int) -> U { let k = chk(n)?; U::{ id: k + 2, data: Bytes::new(n) } }",
+    "fn mk(n : Int) -> U { let d = Bytes::new(1); SINK.push(d); U::{ id: n, data: d } }",
   ] {
-    assert_true(rows(base) != rows(other), other)
+    assert_true(edit(user, base, other) == "full", other)
   }
-  // A local the result takes over ties the rows to the whole body.
-  let moved = "fn mk() -> U { let d = Bytes::new(1); U::{ id: 1, data: d } }"
-  assert_true(rows(moved) != rows("fn mk() -> U { let d = Bytes::new(1); SINK.push(d); U::{ id: 1, data: d } }"), "escape before the move")
   // Whether a called closure hides a package function is up to its name.
-  assert_true(
-    rows("fn mk() -> Bytes { let out = Bytes::new(1); let a = fn(b : Bytes) -> Unit { SINK.push(b) }; a(out); out }") !=
-      rows("fn mk() -> Bytes { let out = Bytes::new(1); let b = fn(b : Bytes) -> Unit { SINK.push(b) }; b(out); out }"), "the closure's name")
+  let clo = "fn mb() -> Bytes { let out = Bytes::new(1); let a = fn(b : Bytes) -> Unit { SINK.push(b) }; ignore(1); out }\nfn b_(b : Bytes) -> Unit { ignore(b.length()) }"
+  assert_true(edit("fn app(mut s : S) -> Int { s.b(mb()) }\n", clo, clo.replace("ignore(1)", "a(out)")) == "full", "the closure's name")
   // Types that are not `Copy` though they hold no storage of their own.
-  for case in [("Option[() -> Int]", "Some(G)"), ("Option[BytesView]", "Some(STASH.as_view())"), ("Option[dyn Sh]", "Some(D)"), ("(Int, Option[Ptr])", "(1, P)")] {
-    let (ty, other) = case
-    let none = if ty.starts_with("(") { "(1, None)" } else { "None" }
-    assert_true(rows("fn mk() -> " + ty + " { " + none + " }") != rows("fn mk() -> " + ty + " { " + other + " }"), ty)
-  }
-  // Never fresh, whatever the types are: no row.
-  assert_true(!rows("fn id(u : U) -> U { u }").contains(" vf"), "a parameter returned as it is")
-  assert_true(!rows("fn f(u : Option[U]) -> U { match u { Some(x) => x; None => panic(\"\") } }").contains(" vf"), "a pattern binding")
+  let sh = "trait Sh { fn sh(self : Self) -> Int }\nstruct D1 { n : Int }\nimpl Sh for D1 { fn sh(self : D1) -> Int { self.n } }\nlet G : () -> Int = fn() -> Int { 1 }\n"
+  let opt = "#verify\nfn S::o(mut self : S, m : Option[BytesView]) -> Int { 1 }\n"
+  let ouser = "fn app(mut s : S) -> Int { s.o(mo()) }\n"
+  let (ohow, ojson, _) = ff_edit([head + sh + opt, ouser, "fn mo() -> Option[BytesView] { None }\n"], [head + sh + opt, ouser, "fn mo() -> Option[BytesView] { Some(STASH.as_view()) }\n"])
+  assert_true(ohow == "full" && ojson.contains("E_VERIFY_ALIASING"), ohow + ojson)
 
   // An edit in a file two calls away reaches the caller through the rows, and
   // summaries restored from the cache decide like the ones computed.
@@ -2925,10 +2826,10 @@ test "verify: a file's rows follow what makes its aggregates fresh" {
   ] })
   assert_true(full.diagnostics.length() == 0, check_result_to_json(full.diagnostics))
   let peff = collect_pkg_mg_peff_per_file(full.pkg, full.tc, [])
-  assert_true(peff[0].contains("#vflat U::mk|1|0|0") && feff_peff_rows_ok(peff[0]), peff[0].join("\n"))
-  assert_true(
-    emit_file_sig_entries(parse_source("b.pion", "fn leaf() -> Bytes { Bytes::new(1) }\n").file) !=
-      emit_file_sig_entries(parse_source("b.pion", "fn leaf() -> Bytes { STASH }\n").file), "the leaf's row")
+  assert_true(peff[0].contains("#fact U::mk|r=2|k=?|a=?|i=?|p=?|r<leaf:r") && feff_peff_rows_ok(peff[0]), peff[0].join("\n"))
+  let leaf = "fn leaf() -> Bytes { Bytes::new(1) }\n"
+  let (how, json, _) = ff_edit([types, leaf, user], [types, leaf.replace("Bytes::new(1)", "STASH"), user])
+  assert_true(how == "full" && json.contains("E_VERIFY_ALIASING"), how + json)
 }
 
 ///|

@@ -1,0 +1,663 @@
+///|
+fn ff_files(srcs : Array[String]) -> Array[SourceFile] {
+  let out : Array[SourceFile] = []
+  let mut i = 0
+  while i < srcs.length() {
+    let pr = parse_source("f" + i.to_string() + ".pion", srcs[i])
+    if pr.diagnostics.length() > 0 { panic(check_result_to_json(pr.diagnostics)) }
+    out.push(pr.file)
+    i = i + 1
+  }
+  out
+}
+
+///|
+/// What a full check of `srcs` reports, and the `.peff` rows it records.
+fn ff_full(srcs : Array[String], recorded : Array[Array[String]]) -> (String, Array[Array[String]]) {
+  let cr = check_package_full(Package::{ name: "ff", files: ff_files(srcs) })
+  let rows = collect_pkg_mg_peff_per_file(cr.pkg, cr.tc, [], cached=recorded)
+  for r in rows { if !feff_peff_rows_ok(r) { panic(r.join("\n")) } }
+  (check_result_to_json(cr.diagnostics), rows)
+}
+
+///|
+/// Checks `after` as a build does that finds `recorded` for the files of
+/// `before`: only the changed files, the others as stubs, then the whole package
+/// where the answers no longer fit. Compares the result with a full check of
+/// `after`; gives how it was reached, the diagnostics and the rows left behind.
+fn ff_edit(before : Array[String], after : Array[String], recorded~ : Array[Array[String]] = []) -> (String, String, Array[Array[String]]) {
+  let (was, made) = ff_full(before, [])
+  if was != "{\"ok\":true,\"diagnostics\":[]}" { panic(was) }
+  let rows = if recorded.length() > 0 { recorded } else { made }
+  let (full, full_rows) = ff_full(after, [])
+  if !fn_facts_agree(full_rows) { panic("a full check disagrees with itself") }
+  let old_files = ff_files(before)
+  let new_files = ff_files(after)
+  let whole = fn(why : String) -> (String, String, Array[Array[String]]) {
+    let (json, again) = ff_full(after, fn_facts_recorded(rows))
+    assert_eq(json, full)
+    // Checking everything once settles it.
+    assert_true(fn_facts_agree(again), "rows of the full check")
+    (why, json, again)
+  }
+  if emit_all_sigs(Package::{ name: "ff", files: old_files }) != emit_all_sigs(Package::{ name: "ff", files: new_files }) {
+    return whole("declarations")
+  }
+  let files : Array[SourceFile] = []
+  let dirty : Array[Bool] = []
+  let cached : Array[Array[String]] = []
+  let mut i = 0
+  while i < after.length() {
+    dirty.push(before[i] != after[i])
+    cached.push(if dirty[i] { [] } else { rows[i] })
+    files.push(if dirty[i] { new_files[i] } else { parse_source(new_files[i].path, emit_file_stub(new_files[i])).file })
+    i = i + 1
+  }
+  let sel = check_package_selective(Package::{ name: "ff", files: files }, dirty, cached_peff=cached)
+  if !fn_facts_selective_ok(sel.pkg, sel.tc, dirty, cached) { return whole("full") }
+  let json = check_result_to_json(sel.diagnostics)
+  assert_eq(json, full)
+  let fresh = collect_pkg_mg_peff_per_file(sel.pkg, sel.tc, dirty, cached=cached)
+  i = 0
+  while i < after.length() {
+    if dirty[i] { cached[i] = fresh[i] }
+    i = i + 1
+  }
+  assert_true(fn_facts_agree(cached), "rows of the selective check")
+  ("selective", json, cached)
+}
+
+///|
+let FF_HEAD : String =
+  #|let KEPT : Bytes = Bytes::new(1)
+  #|let SINK : Array[Bytes] = []
+  #|#verify
+  #|fn touch(mut a : Bytes, b : Bytes) -> Unit { a[0] = b[0] }
+
+///|
+/// An edit of the second of three files: the file asking, the one edited, the
+/// declarations. The first is accepted only while the second answers yes.
+fn ff_mid(user : String, before : String, after : String) -> (String, String) {
+  let (how, json, _) = ff_edit([user, before, FF_HEAD], [user, after, FF_HEAD])
+  let (how_back, json_back, _) = if json == "{\"ok\":true,\"diagnostics\":[]}" {
+    ff_edit([user, after, FF_HEAD], [user, before, FF_HEAD])
+  } else {
+    (how, "", [])
+  }
+  if json_back != "" { assert_eq(how_back, how); assert_eq(json_back, json) }
+  (how, json)
+}
+
+///|
+test "facts: an answer that turns false reaches the file that asked" {
+  let user = "fn app(mut x : Bytes) -> Unit { touch(mut x, mk()) }\nfn use(x : Bytes) -> Unit { let mut b = Bytes::new(1); see(b, 1); touch(mut b, x) }\n"
+  let mk = "fn mk() -> Bytes { let out = Bytes::new(2); out[0] = b'a'; out }\n"
+  let see = "fn see(b : Bytes, n : Int) -> Int { b.length() + n }\n"
+  assert_eq(ff_mid(user, mk + see, mk.replace("b'a'", "b'b'") + see), ("selective", "{\"ok\":true,\"diagnostics\":[]}"))
+  assert_eq(ff_mid(user, mk + see, mk + see.replace("+ n", "* n")), ("selective", "{\"ok\":true,\"diagnostics\":[]}"))
+  for after in [
+    "fn mk() -> Bytes { let out = Bytes::new(2); SINK.push(out); out }\n" + see,
+    "fn mk() -> Bytes { KEPT }\n" + see,
+    mk + "fn see(b : Bytes, n : Int) -> Int { SINK.push(b); n }\n",
+  ] {
+    let (how, json) = ff_mid(user, mk + see, after)
+    assert_eq(how, "full")
+    assert_true(json.contains("E_VERIFY_ALIASING"), after + json)
+  }
+}
+
+///|
+test "facts: an answer that turns true is asked for again" {
+  // `h` reads `g`, which gives its answer away and then does not.
+  let user = "fn app(mut x : Bytes) -> Unit { let mut b = Bytes::new(1); let mut i = 0; while i < 2 { h(b); i = i + 1 }; touch(mut x, x.slice(0, 1)) }\n"
+  let before = "fn h(b : Bytes) -> Int { g(b) }\nfn g(b : Bytes) -> Int { SINK.push(b); 1 }\n"
+  let after = "fn h(b : Bytes) -> Int { g(b) }\nfn g(b : Bytes) -> Int { b.length() }\n"
+  let (_, rows) = ff_full([user, before, FF_HEAD], [])
+  assert_true(rows[0].contains("#asked h|k=0|a=0|i=0"), rows[0].join("\n"))
+  assert_eq(ff_mid(user, before, after), ("full", "{\"ok\":true,\"diagnostics\":[]}"))
+}
+
+///|
+test "facts: an edit two files away reaches the caller through the one between" {
+  let user = "fn app(mut x : Bytes) -> Unit { touch(mut x, mid()) }\n"
+  let mid = "fn mid() -> Bytes { let b = leaf(); keep(b); b }\n"
+  let leaf = "fn leaf() -> Bytes { Bytes::new(1) }\nfn keep(b : Bytes) -> Unit { ignore(b.length()) }\n"
+  let (_, rows) = ff_full([user, mid, leaf, FF_HEAD], [])
+  assert_eq(rows[1].join("\n"), "#fact mid|r=2|k=?|a=?|i=?|p=?|r<keep:a0,keep:i0,keep:k0,leaf:r")
+  for edit in [
+    ("selective", "Bytes::new(1)", "Bytes::new(3)"), ("full", "Bytes::new(1)", "KEPT"),
+    ("selective", "b.length()", "b.length() + 1"), ("full", "ignore(b.length())", "SINK.push(b)"),
+  ] {
+    let (how, a, b) = edit
+    let (got, json, _) = ff_edit([user, mid, leaf, FF_HEAD], [user, mid, leaf.replace(a, b), FF_HEAD])
+    assert_eq(got, how)
+    assert_eq(json.contains("E_VERIFY_ALIASING"), how == "full")
+  }
+}
+
+///|
+test "facts: an edited file finds again what its noes read as a yes" {
+  let user = "fn app(mut x : Bytes) -> Unit { let mut b = Bytes::new(1); let mut i = 0; while i < 2 { ignore(put(b)); i = i + 1 }; touch(mut x, x.slice(0, 1)) }\n"
+  // `put` keeps its argument in `far`, after `near` and `by` have not.
+  let put = "fn put(b : Bytes) -> Int { let n = near(b); n + by(b) + far(b) }\nfn by(b : Bytes) -> Int { leaf(b) + 1 }\n"
+  let rest = "fn near(b : Bytes) -> Int { b.length() }\nfn leaf(b : Bytes) -> Int { b.length() }\nfn far(b : Bytes) -> Int { SINK.push(b); 1 }\n"
+  let (_, rows) = ff_full([user, put, rest, FF_HEAD], [])
+  assert_true(rows[1].contains("#fact put|r=?|k=0|a=0|i=0|p=?|k0<far:a0,far:i0,far:k0"), rows[1].join("\n"))
+  assert_true(rows[1].contains("#asked near|k=1|a=1|i=1"), rows[1].join("\n"))
+  let put2 = put.replace("n + by", "n + 1 + by")
+  let (how, _, again) = ff_edit([user, put, rest, FF_HEAD], [user, put2, rest, FF_HEAD])
+  assert_eq(how, "selective")
+  assert_eq(again, rows)
+  // The other file answers for them when it is the one edited.
+  let (how2, _, again2) = ff_edit([user, put, rest, FF_HEAD], [user, put, rest.replace("; 1 }", "; 2 }"), FF_HEAD])
+  assert_eq(how2, "selective")
+  assert_eq(again2, rows)
+}
+
+///|
+test "facts: edits one after another leave the rows of a check from nothing" {
+  let user = "fn app(mut x : Bytes) -> Unit { let mut b = Bytes::new(1); let mut i = 0; while i < 2 { ignore(put(b)); i = i + 1 }; touch(mut x, x.slice(0, 1)) }\n"
+  let put = fn(n : Int, by : String) -> String { "fn put(b : Bytes) -> Int { let n = near(b) + " + n.to_string() + "; n + " + by + " + far(b) }\n" }
+  let rest = "fn near(b : Bytes) -> Int { b.length() }\nfn leaf(b : Bytes) -> Int { b.length() }\nfn far(b : Bytes) -> Int { SINK.push(b); 1 }\n"
+  let mut now = [user, put(0, "leaf(b)"), rest, FF_HEAD]
+  let (_, first) = ff_full(now, [])
+  let mut rows = first
+  for n in 1..<7 {
+    let next = [user, put(n, "leaf(b)"), rest, FF_HEAD]
+    let (how, _, left) = ff_edit(now, next, recorded=rows)
+    assert_eq(how, "selective")
+    assert_eq(left, first)
+    now = next
+    rows = left
+  }
+  // `leaf` is no longer asked about: gone from the file that asked. Its own file
+  // keeps the answer, for another worktree at the version before, until edited.
+  let without = [user, put(7, "1"), rest, FF_HEAD]
+  let (dropped, _, left) = ff_edit(now, without, recorded=rows)
+  assert_eq(dropped, "selective")
+  let (_, scratch) = ff_full(without, [])
+  assert_eq(left[1], scratch[1])
+  assert_true(!left[1].join("\n").contains("leaf") && left[2].join("\n").contains("#fact leaf"), left[2].join("\n"))
+  // The row it keeps is in no object key.
+  assert_true(left != scratch, "a row more")
+  assert_eq(typed_feff_digest(left), typed_feff_digest(scratch))
+  let edited = [user, without[1], rest.replace("; 1 }", "; 2 }"), FF_HEAD]
+  let (how, _, last) = ff_edit(without, edited, recorded=left)
+  assert_eq(how, "selective")
+  assert_eq(last, scratch)
+}
+
+///|
+test "facts: one of two functions that call each other is edited" {
+  let user = "fn app(mut x : Bytes) -> Unit { touch(mut x, even(3)) }\n"
+  let even = "fn even(n : Int) -> Bytes { let b = Bytes::new(1); if n > 0 { ignore(odd(n - 1)) }; b }\n"
+  let odd = "fn odd(n : Int) -> Bytes { let b = even(n - 1); b }\n"
+  for edit in [
+    (even, even.replace("n > 0", "n > 1"), odd, odd), (even, even, odd, odd.replace("n - 1", "n - 2")),
+    (even, even.replace("; b }", "; KEPT }"), odd, odd), (even, even, odd, odd.replace("; b }", "; KEPT }")),
+    (even, even.replace("ignore(odd(n - 1))", "return odd(n - 1)"), odd, odd),
+    (even, even, odd, odd.replace("even(n - 1)", "odd(n - 1)")),
+  ] {
+    let (a1, a2, b1, b2) = edit
+    let _ = ff_edit([user, a1, b1, FF_HEAD], [user, a2, b2, FF_HEAD])
+  }
+  // Neither proves the other: asked from either side, both are false.
+  let loop_a = "fn pa(b : Bytes, n : Int) -> Int { if n == 0 { 0 } else { pb(b, n - 1) } }\n"
+  let loop_b = "fn pb(b : Bytes, n : Int) -> Int { if n == 0 { 0 } else { pa(b, n - 1) } }\n"
+  for first in ["pa", "pb"] {
+    let u = "fn app(mut x : Bytes) -> Unit { let mut b = Bytes::new(1); let mut i = 0; while i < 2 { " + first + "(b, 1); i = i + 1 }; touch(mut x, x.slice(0, 1)) }\n"
+    let (json, rows) = ff_full([u, loop_a, loop_b, FF_HEAD], [])
+    assert_eq(json, "{\"ok\":true,\"diagnostics\":[]}")
+    assert_true(rows[1].contains("#fact pa|r=?|k=0|a=0|i=0|p=?|k0<pb:a0,pb:i0,pb:k0"), rows[0].join("\n") + "\n--\n" + rows[1].join("\n"))
+    let _ = ff_edit([u, loop_a, loop_b, FF_HEAD], [u, loop_a, loop_b.replace("pa(b, n - 1)", "b.length()"), FF_HEAD])
+  }
+}
+
+///|
+test "facts: an asked function is deleted or renamed" {
+  let user = "fn app(mut x : Bytes) -> Unit { touch(mut x, mk()) }\n"
+  let mk = "fn mk() -> Bytes { Bytes::new(2) }\n"
+  for after in ["", "fn make() -> Bytes { Bytes::new(2) }\n"] {
+    let (how, json, _) = ff_edit([user, mk, FF_HEAD], [user, after, FF_HEAD])
+    assert_eq(how, "declarations")
+    assert_true(json.contains("mk"), json)
+  }
+  let (_, json, _) = ff_edit([user, mk, FF_HEAD], [user.replace("mk()", "make()"), "fn make() -> Bytes { KEPT }\n", FF_HEAD])
+  assert_true(json.contains("E_VERIFY_ALIASING"), json)
+}
+
+///|
+test "facts: the answer changes only through what a call puts into its argument" {
+  let user = "fn app() -> Unit { let mut b = [1]; fill(b); both(mut b, NUMS) }\n"
+  let head = "let NUMS : Array[Int] = [1]\n#verify\nfn both(mut a : Array[Int], b : Array[Int]) -> Unit { a.push(b[0]) }\n"
+  let before = "fn fill(a : Array[Int]) -> Unit { a.push(1) }\n"
+  for after in ["fn fill(a : Array[Int]) -> Unit { a.push(2) }\n", "fn fill(a : Array[Int]) -> Unit { SINKS.push(a) }\n"] {
+    let h = head + "let SINKS : Array[Array[Int]] = []\n"
+    let (how, json, _) = ff_edit([user, before, h], [user, after, h])
+    assert_true((how == "full") == after.contains("SINKS") && json.contains("E_VERIFY_ALIASING") == after.contains("SINKS"), how + after + json)
+  }
+  // Each of the three marks alone takes the answer away.
+  for marks in ["k=0|a=1|i=1", "k=1|a=0|i=1", "k=1|a=1|i=0"] {
+    let row = match fact_row_parse("#asked fill|" + marks, true) { Some(r) => r; None => panic(marks) }
+    assert_eq(fact_row_get(row, "k0"), Some(false))
+    assert_true(!fn_facts_agree([["#asked fill|k=1|a=1|i=1"], ["#fact fill|r=?|" + marks + "|p=?|"]]), marks)
+  }
+  assert_true(fn_facts_agree([["#asked fill|k=1|a=1|i=1"], ["#fact fill|r=0|k=1|a=1|i=1|p=?|"]]), "agrees")
+  assert_true(!fn_facts_agree([["#asked fill|k=1|a=1|i=1"], ["#fact fill|r=0|k=1|a=1|i=?|p=?|"]]), "not answered")
+  assert_true(!fn_facts_agree([["#asked fill|k=1|a=1|i=1"], []]), "no answer at all")
+}
+
+///|
+test "facts: a parameter asked about later has no answer yet" {
+  let see = "fn see(a : Bytes, b : Bytes, c : Bytes) -> Int { a.length() + b.length() + c.length() }\n"
+  let user = "fn app(x : Bytes) -> Unit { let mut b = Bytes::new(1); see(b, x, x); touch(mut b, x) }\n"
+  let (_, rows) = ff_full([user, see, FF_HEAD], [])
+  assert_true(rows[1].contains("#fact see|r=?|k=1|a=1|i=1|p=?|"), rows[1].join("\n"))
+  let (how, json, again) = ff_edit([user, see, FF_HEAD], [user.replace("see(b, x, x)", "see(x, x, b)"), see, FF_HEAD])
+  assert_eq(how, "full")
+  assert_eq(json, "{\"ok\":true,\"diagnostics\":[]}")
+  // Both answers stay: another worktree at the first version finds its own.
+  assert_eq(again[1], ["#fact see|r=?|k=1?1|a=1?1|i=1?1|p=?|"])
+}
+
+///|
+test "facts: a generic body is checked again beside a stub of its own file" {
+  let gen = "fn mk() -> Bytes { Bytes::new(1) }\nfn[T] twice(x : T, mut a : Bytes) -> T { touch(mut a, mk()); x }\n"
+  let user = "fn app(mut x : Bytes) -> Int { twice(1, mut x) }\n"
+  let (how, json, _) = ff_edit([user, gen, FF_HEAD], [user.replace("1,", "2,"), gen, FF_HEAD])
+  assert_eq(how, "selective")
+  assert_eq(json, "{\"ok\":true,\"diagnostics\":[]}")
+  let (how2, json2, _) = ff_edit([user, gen, FF_HEAD], [user, gen.replace("Bytes::new(1)", "KEPT"), FF_HEAD])
+  assert_eq(how2, "selective")
+  assert_true(json2.contains("E_VERIFY_ALIASING"), json2)
+}
+
+///|
+test "facts: rows read back as they were written, anything else is void" {
+  for line in [
+    "#fact f|r=?|k=?|a=?|i=?|p=?|", "#fact S::m|r=2|k=?|a=?|i=?|p=1|", "#fact f|r=1|k=?|a=?|i=?|p=?|",
+    "#fact g|r=0|k=?1|a=01|i=?1|p=?|r<T::m:r,v:p;k1<h:a2,h:i2,h:k2",
+  ] {
+    let row = match fact_row_parse(line, false) { Some(r) => r; None => panic(line) }
+    assert_eq(fact_row_text(row, false), line)
+    assert_true(feff_peff_rows_ok([line]), line)
+  }
+  for line in ["#asked f|r=1", "#asked S::m|r=0|k=?1|a=?1|i=?1", "#asked v|p=1"] {
+    let row = match fact_row_parse(line, true) { Some(r) => r; None => panic(line) }
+    assert_eq(fact_row_text(row, true), line)
+    assert_true(feff_peff_rows_ok([line]), line)
+  }
+  // `1` is less than fresh: no check may read it as an answer.
+  match fact_row_parse("#fact f|r=1|k=?|a=?|i=?|p=?|", false) { Some(r) => assert_eq(fact_row_get(r, "r"), Some(false)); None => panic("r=1") }
+  assert_true(!fn_facts_agree([["#asked f|r=2"], ["#fact f|r=1|k=?|a=?|i=?|p=?|"]]), "good enough for a lock is not fresh")
+  let marks = StringBuilder()
+  for _ in 0..<64 { marks.write_string("1") }
+  for line in [
+    "#fact f|r=3|k=?|a=?|i=?|p=?|", "#fact f|r=2|k=2|a=?|i=?|p=?|", "#fact f|r=2|k=?|a=?|i=?|p=2|", "#fact f|r=2|k=?|a=?|i=?|p=?",
+    "#fact f|r=2|k=?|a=?|i=?|p=?|z=1|", "#fact f|r=2|a=?|k=?|i=?|p=?|", "#fact f|r=2|k=?|a=?|i=?|p=?|g", "#fact f|r=2|k=?|a=?|i=?|p=?|g:k63",
+    "#fact f|r=2|k=?|a=?|i=?|p=?|r<g:k01", "#fact f|r=2|k=?|a=?|i=?|p=?|r<g:k63", "#fact f|r=2|k=?|a=?|i=?|p=?|r<",
+    "#fact f|r=2|k=?|a=?|i=?|p=?|g:r", "#fact f|r=2|k=?|a=?|i=?|p=?|p<g:r", "#fact f|r=2|k=?|a=?|i=?|p=1|p<g:r;r<g:r",
+    "#fact f|r=2|k=?|a=?|i=?|p=?|r<g:r;r<h:r", "#fact |r=2|k=?|a=?|i=?|p=?|", "#asked f", "#asked f|z=1", "#asked f|r=2|r=2", "#asked f|r=2|",
+    "#fact f|r=2|k=" + marks.to_string() + "|a=?|i=?|p=?|", "#vflat f|1|0|0",
+  ] {
+    assert_true(!feff_peff_rows_ok([line]), line)
+  }
+  let f = "#fact f|r=2|k=?|a=?|i=?|p=?|"
+  let g = "#fact g|r=2|k=?|a=?|i=?|p=?|"
+  for rows in [[g, f], [f, f], ["#asked f|r=2", f], ["#mg B", f], ["#asked g|r=2", "#asked f|r=2"]] {
+    assert_true(!feff_peff_rows_ok(rows), rows.join("\n"))
+  }
+  assert_true(feff_peff_rows_ok([f, g, "#asked f|r=2", "#asked g|r=2", "#mg B"]), "in order")
+}
+
+///|
+test "facts: the answers of parallel workers put together are the serial ones" {
+  let srcs = [
+    "fn app(mut x : Bytes) -> Unit { touch(mut x, mid()) }\n", "fn mid() -> Bytes { let b = leaf(); keep(b); b }\nfn other(mut x : Bytes) -> Unit { touch(mut x, leaf()) }\n",
+    "fn leaf() -> Bytes { Bytes::new(1) }\nfn keep(b : Bytes) -> Unit { ignore(b.length()) }\n", FF_HEAD,
+  ]
+  let (_, serial) = ff_full(srcs, [])
+  for owners in [[0, 1, 0, 1], [0, 0, 1, 1], [0, 1, 2, 3]] {
+    let typed : Array[Array[String]] = [[], [], [], []]
+    let more : Array[(Int, String)] = []
+    for w in 0..<4 {
+      let own = Array::make(4, false)
+      for i in 0..<4 { own[i] = owners[i] == w }
+      if !own.contains(true) { continue }
+      let cr = check_package_selective(Package::{ name: "ff", files: ff_files(srcs) }, own)
+      let rows = collect_pkg_mg_peff_per_file(cr.pkg, cr.tc, own)
+      for i in 0..<4 { for l in rows[i] { if peff_row_is_fact(l) { more.push((i, l)) } else { typed[i].push(l) } } }
+    }
+    assert_true(fn_facts_merge(typed, more), "merge")
+    assert_eq(typed, serial)
+  }
+  let f = "#fact f|r=2|k=?|a=?|i=?|p=?|"
+  assert_true(!fn_facts_merge([[]], [(0, f), (0, "#fact f|r=0|k=?|a=?|i=?|p=?|")]), "two answers")
+  // Two workers proved `f` and `g` starting from either: the first one's way.
+  let g = "#fact g|r=2|k=?|a=?|i=?|p=?|"
+  let both : Array[Array[String]] = [[], []]
+  assert_true(fn_facts_merge(both, [(1, g + "r<f:r"), (0, f), (0, f + "r<g:r"), (1, g)]), "merge")
+  assert_eq(both, [[f], [g + "r<f:r"]])
+  assert_true(fn_facts_agree(both) && !fn_facts_agree([[f + "r<g:r"], [g + "r<f:r"]]), "no circle")
+}
+
+///|
+/// A function that calls `n` others, each of which calls it back; `every`th one
+/// needs an answer that comes late.
+fn ff_star(n : Int, late : Bool) -> String {
+  let sb = StringBuilder()
+  sb.write_string("fn hub(b : Bytes, n : Int) -> Int {\n  if n == 0 { return b.length() }\n  let mut t = 0\n")
+  for i in 0..<n { sb.write_string("  t = t + s" + i.to_string() + "(b, n - 1)\n") }
+  sb.write_string("  t\n}\n")
+  for i in 0..<n {
+    let back = if late { "s" + ((i + 1) % n).to_string() } else { "hub" }
+    sb.write_string("fn s" + i.to_string() + "(b : Bytes, n : Int) -> Int { if n > 9 { return b.length() }; " + back + "(b, n) }\n")
+  }
+  sb.write_string("fn app(x : Bytes) -> Int { let b = Bytes::new(1); let mut i = 0; while i < 2 { hub(b, 1); i = i + 1 }; x.length() }\n")
+  sb.to_string()
+}
+
+///|
+test "facts: many functions calling each other are evaluated once or twice" {
+  for late in [false, true] {
+    for n in [40, 80] {
+      let cr = check_package_full(Package::{ name: "ff", files: ff_files([ff_star(n, late), FF_HEAD]) })
+      assert_eq(cr.diagnostics.length(), 0)
+      assert_true(!fact_holds(cr.tc, "hub:k0"), "nothing proves the group")
+      assert_true(cr.tc.fn_facts.evals <= 2 * n + 4, n.to_string() + ": " + cr.tc.fn_facts.evals.to_string())
+    }
+  }
+}
+
+///|
+/// `n` functions, each calling the next; the last one is `end`.
+fn ff_chain(n : Int, end : String) -> String {
+  let sb = StringBuilder()
+  for i in 0..<n { sb.write_string("fn c" + i.to_string() + "(b : Bytes) -> Int { c" + (i + 1).to_string() + "(b) }\n") }
+  sb.write_string("fn c" + n.to_string() + "(b : Bytes) -> Int { " + end + " }\n")
+  sb.to_string()
+}
+
+///|
+test "facts: a long call chain costs no stack and at most two evaluations each" {
+  let user = "fn app(x : Bytes) -> Unit { let mut b = Bytes::new(1); ignore(c0(b)); touch(mut b, x) }\n"
+  for n in [60, 1500] {
+    for ending in [("b.length()", true), ("SINK.push(b); 1", false), ("c0(b)", false)] {
+      let (end, good) = ending
+      let cr = check_package_full(Package::{ name: "ff", files: ff_files([user, ff_chain(n, end), FF_HEAD]) })
+      assert_eq(check_result_to_json(cr.diagnostics).contains("E_VERIFY_ALIASING"), !good)
+      for i in [0, 50, n] { assert_eq(fact_holds(cr.tc, "c" + i.to_string() + ":k0"), good) }
+      let most = if n < FACT_DEPTH_MAX { n + 2 } else { 2 * n + 3 }
+      assert_true(cr.tc.fn_facts.evals <= most, n.to_string() + end + ": " + cr.tc.fn_facts.evals.to_string())
+    }
+  }
+}
+
+///|
+test "facts: a long chain through files present only as stubs is not a missing answer" {
+  // Every call goes to the other file: each answer rests on one there.
+  let n = 2 * FACT_DEPTH_MAX + 50
+  let halves = [StringBuilder(), StringBuilder()]
+  for i in 0..<n { halves[i % 2].write_string("fn c" + i.to_string() + "(b : Bytes) -> Int { c" + (i + 1).to_string() + "(b) }\n") }
+  let last = "fn c" + n.to_string() + "(b : Bytes) -> Int { b.length() }\n"
+  let user = "fn app(x : Bytes) -> Unit { let mut b = Bytes::new(1); ignore(c0(b)); touch(mut b, x) }\n"
+  let srcs = [user, halves[0].to_string(), halves[1].to_string(), last, FF_HEAD]
+  let edit = fn(at : Int, text : String) -> String {
+    let after = srcs.copy()
+    after[at] = text
+    let (how, json, _) = ff_edit(srcs, after)
+    assert_eq(json.contains("E_VERIFY_ALIASING"), how == "full")
+    how
+  }
+  assert_eq(edit(0, user.replace("new(1)", "new(2)")), "selective")
+  assert_eq(edit(3, last.replace("b.length()", "b.length() + 1")), "selective")
+  assert_eq(edit(3, last.replace("b.length()", "SINK.push(b); 1")), "full")
+}
+
+///|
+/// Every answer for `names`, found anew with `depth` evaluations at most open
+/// inside each other. Every body, evaluated again with all of them known, must
+/// give the same: a yes elsewhere never takes one away (`fn_facts.pion`).
+fn ff_answers(tc : TypeChecker, names : Array[String], depth : Int, backwards : Bool) -> String {
+  let fs = tc.fn_facts
+  for k in fs.known.keys() { fs.known.remove(k) }
+  fs.missing = false
+  fs.depth_max = depth
+  for i in 0..<names.length() { ignore(fact_holds(tc, names[if backwards { names.length() - 1 - i } else { i }])) }
+  let out : Array[String] = []
+  for n in names {
+    match fs.known.get(n) {
+      Some(f) => { assert_true(f.settled && !f.queued, n);
+        let (fkey, kind) = fact_split(n)
+        if !tc.unit_stub_fns.contains(fkey) { assert_eq(fact_from_body(tc, fkey, kind), f.holds) }
+        for d in f.deps { assert_true(fs.known.get(d) is Some(x) && x.holds == f.holds, n + " rests on " + d) }
+        out.push(n + "=" + f.holds.to_string())
+      }
+      None => panic(n)
+    }
+  }
+  fs.depth_max = FACT_DEPTH_MAX
+  out.join("\n") + "\nmissing " + fs.missing.to_string()
+}
+
+///|
+/// Three files of functions of each kind that call others anywhere, themselves
+/// included, with bodies chosen by `seed`; the first file asks about all of them.
+fn ff_tangle(seed : Int, n : Int) -> (Array[String], Array[String]) {
+  let mut state = seed * 7919 % 1000003
+  let next = fn(m : Int) -> Int { state = (state * 1103 + 12345) % 1000003; state / 7 % m }
+  let files = [StringBuilder(), StringBuilder(), StringBuilder(), StringBuilder()]
+  let names : Array[String] = []
+  for i in 0..<n {
+    let s = i.to_string()
+    let at = 1 + i % 3
+    let keeps = StringBuilder()
+    for _ in 0..<next(4) { keeps.write_string("t = t + k" + next(n).to_string() + "(b, n - 1); ") }
+    if next(9) == 0 { keeps.write_string("SINK.push(b); ") }
+    files[at].write_string("fn k" + s + "(b : Bytes, n : Int) -> Int { let mut t = b.length(); if n < 1 { return t }; " + keeps.to_string() + "t }\n")
+    let made = if next(9) == 0 { "KEPT" } else if next(3) == 0 { "Bytes::new(1)" } else { "r" + next(n).to_string() + "(n - 1)" }
+    let use_ = if next(2) == 0 { "ignore(k" + next(n).to_string() + "(b, n)); " } else { "" }
+    let tail = if next(3) == 0 { "if n < 1 { Bytes::new(1) } else { " + made + " }" } else { "let b = " + made + "; " + use_ + "b" }
+    files[1 + (i + i / 3) % 3].write_string("fn r" + s + "(n : Int) -> Bytes { " + tail + " }\n")
+    let call = if next(4) == 0 { "n" } else { "v" + next(n).to_string() + "(n - 1)" }
+    files[at].write_string("#verify\nfn v" + s + "(n : Int) -> Int { if n < 1 { 0 } else { " + call + " } }\n")
+    files[0].write_string("fn a" + s + "(x : Bytes) -> Unit { let mut b = Bytes::new(1); ignore(k" + s + "(b, 1)); touch(mut b, x); let mut c = r" + s + "(1); touch(mut c, x) }\n")
+    names.push("k" + s + ":k0")
+    names.push("r" + s + ":r")
+    names.push("v" + s + ":p")
+  }
+  let out : Array[String] = []
+  for f in files { out.push(f.to_string()) }
+  out.push(FF_HEAD)
+  (out, names)
+}
+
+///|
+test "facts: the answers do not depend on how deep evaluations nest" {
+  let mut yes = 0
+  let mut no = 0
+  let mut missing = 0
+  let depths = [1, 2, 3, 1000000]
+  for seed in 1..<25 {
+    for n in [6, 40] {
+      let (srcs, names) = ff_tangle(seed, n)
+      let cr = check_package_full(Package::{ name: "ff", files: ff_files(srcs) })
+      let want = ff_answers(cr.tc, names, FACT_DEPTH_MAX, false)
+      assert_true(fn_facts_agree(collect_pkg_mg_peff_per_file(cr.pkg, cr.tc, [])), "a full check disagrees with itself")
+      yes = yes + want.split("=true").length() - 1
+      no = no + want.split("=false").length() - 1
+      for depth in depths { for back in [false, true] { assert_eq(ff_answers(cr.tc, names, depth, back), want) } }
+      // One file is checked, as it was or as another seed has it; the others are stubs.
+      let rows = collect_pkg_mg_peff_per_file(cr.pkg, cr.tc, [])
+      let (others, _) = ff_tangle(seed + 100, n)
+      for edited in [srcs[2], srcs[2].replace("SINK.push(b); ", ""), srcs[2].replace("KEPT", "Bytes::new(1)"), others[2]] {
+        let after = srcs.copy()
+        after[2] = edited
+        let files = ff_files(after)
+        let cached = rows.copy()
+        cached[2] = []
+        for i in 0..<files.length() { if i != 2 { files[i] = parse_source(files[i].path, emit_file_stub(files[i])).file } }
+        let sel = check_package_selective(Package::{ name: "ff", files: files }, [false, false, true, false, false], cached_peff=cached)
+        let there : Array[String] = []
+        for q in names { let (fkey, _) = fact_split(q); if sel.tc.fns.contains(fkey) && fkey.code_unit_at(0) != 118 { there.push(q) } }
+        let sel_want = ff_answers(sel.tc, there, FACT_DEPTH_MAX, false)
+        if sel_want.contains("missing true") { missing = missing + 1 }
+        if edited == srcs[2] {
+          assert_true(sel_want.contains("missing false"), "nothing changed")
+          for l in sel_want.split("\n") { if l.contains("=") { assert_true(want.contains(l.split(" ")[0]), l) } }
+        }
+        for depth in depths { for back in [false, true] { assert_eq(ff_answers(sel.tc, there, depth, back), sel_want) } }
+      }
+    }
+  }
+  assert_true(yes > 300 && no > 300 && missing > 10, yes.to_string() + " " + no.to_string() + " " + missing.to_string())
+}
+
+///|
+/// A build of `srcs` over what earlier ones left in `cache` (text of a file to
+/// its rows), errors not in the way of recording: how it was reached, its rows.
+fn ff_warm(cache : Map[String, Array[String]], srcs : Array[String]) -> (String, Array[Array[String]]) {
+  let rows : Array[Array[String]] = []
+  let dirty : Array[Bool] = []
+  for s in srcs { rows.push(match cache.get(s) { Some(r) => r; None => [] }); dirty.push(!cache.contains(s)) }
+  let mut how = "cached"
+  if dirty.contains(false) && dirty.contains(true) {
+    let files = ff_files(srcs)
+    for i in 0..<files.length() { if !dirty[i] { files[i] = parse_source(files[i].path, emit_file_stub(files[i])).file } }
+    let sel = check_package_selective(Package::{ name: "ff", files: files }, dirty, cached_peff=rows)
+    how = if fn_facts_selective_ok(sel.pkg, sel.tc, dirty, rows) { "selective" } else { "full" }
+    if how == "selective" {
+      let fresh = collect_pkg_mg_peff_per_file(sel.pkg, sel.tc, dirty, cached=rows)
+      for i in 0..<rows.length() { if dirty[i] { rows[i] = fresh[i] } }
+    }
+  }
+  if !dirty.contains(false) || how == "full" || !fn_facts_agree(rows) {
+    how = "full"
+    let (_, all) = ff_full(srcs, fn_facts_recorded(rows))
+    for i in 0..<rows.length() { rows[i] = all[i] }
+  }
+  for i in 0..<rows.length() { cache.set(srcs[i], rows[i]) }
+  (how, rows)
+}
+
+///|
+fn ff_value(rows : Array[Array[String]], name : String) -> Option[Bool] {
+  let (fkey, kind) = fact_split(name)
+  for ls in rows {
+    for l in ls { match fact_row_parse(l, false) { Some(r) if r.fkey == fkey => return fact_row_get(r, kind); _ => () } }
+  }
+  None
+}
+
+///|
+test "facts: files recorded beside different versions cannot prove each other" {
+  // Two files, then three, that call each other in a circle.
+  for n in [2, 3] {
+    let sb = StringBuilder()
+    for i in 0..<n { sb.write_string("fn app" + i.to_string() + "(mut x : Bytes) -> Unit { touch(mut x, f" + i.to_string() + "(3)) }\n") }
+    let user = sb.to_string()
+    let version = fn(calls : Int) -> Array[String] {
+      let out = [user]
+      for i in 0..<n {
+        let next = "f" + ((i + 1) % n).to_string() + "(n - 1)"
+        let tail = if calls == i || calls == n { "ignore(n); " + next } else { "ignore(" + next + "); Bytes::new(1)" }
+        out.push("fn f" + i.to_string() + "(n : Int) -> Bytes { if n == 0 { Bytes::new(1) } else { " + tail + " } }\n")
+      }
+      out.push(FF_HEAD)
+      out
+    }
+    let cache : Map[String, Array[String]] = Map([])
+    for i in 0..<n {
+      let (_, rows) = ff_warm(cache, version(i))
+      assert_eq(ff_value(rows, "f" + i.to_string() + ":r"), Some(true))
+    }
+    // Every file is known, and every answer equals the one that was read.
+    let (how, rows) = ff_warm(cache, version(n))
+    assert_true(how == "full", how)
+    for i in 0..<n { assert_eq(ff_value(rows, "f" + i.to_string() + ":r"), Some(false)) }
+    let (json, _) = ff_full(version(n), [])
+    assert_true(json.split("E_VERIFY_ALIASING").length() == n + 1, json)
+    // Settled: known again now, and so are the older versions after one check.
+    let (again, _) = ff_warm(cache, version(n))
+    assert_true(again == "cached", "again " + again)
+    let (back, _) = ff_warm(cache, version(0))
+    assert_true(back == "full", "back " + back)
+    let (back2, rows2) = ff_warm(cache, version(0))
+    assert_eq(back2, "cached")
+    assert_eq(ff_value(rows2, "f0:r"), Some(true))
+  }
+}
+
+///|
+test "facts: versions of files put together in any way give the answers of a full check" {
+  let counts : Map[String, Int] = Map([])
+  for seed in 1..<13 {
+    let versions : Array[Array[String]] = []
+    let mut names : Array[String] = []
+    for v in 0..<3 { let (srcs, ns) = ff_tangle(seed * 10 + v, 9); versions.push(srcs); names = ns }
+    let cache : Map[String, Array[String]] = Map([])
+    let mut state = seed * 911
+    // Per file its version, then a change of its text that changes no answer.
+    let mut pick = [0, 0, 0, 0, 0, 0]
+    let before : Array[Array[Int]] = []
+    for step in 0..<30 {
+      state = (state * 1103 + 12345) % 1000003
+      // One file edited (to a new text half of the times), all mixed anew, or an earlier state again.
+      let roll = state / 7 % 27
+      let then = pick.copy()
+      if step % 3 == 0 { if step % 2 == 0 { then[roll % 3] = roll / 3 % 3 } else { then[3 + roll % 3] = step } } else if step % 3 == 1 { then[0] = roll % 3; then[1] = roll / 3 % 3; then[2] = roll / 9 % 3 }
+      else { let old = before[roll % before.length()]; for i in 0..<6 { then[i] = old[i] } }
+      pick = then
+      before.push(pick)
+      let srcs = [versions[0][0]]
+      for i in 0..<3 { srcs.push(versions[pick[i]][i + 1].replace("t = b.length();", "t = b.length() + " + pick[3 + i].to_string() + ";")) }
+      srcs.push(FF_HEAD)
+      let (how, rows) = ff_warm(cache, srcs)
+      counts.set(how, 1 + (match counts.get(how) { Some(c) => c; None => 0 }))
+      let (_, cold) = ff_full(srcs, [])
+      for q in names { if !q.ends_with(":p") { assert_eq(ff_value(rows, q), ff_value(cold, q)); assert_true(ff_value(cold, q) is Some(_), q) } }
+    }
+  }
+  for how in ["cached", "selective", "full"] {
+    let c = match counts.get(how) { Some(x) => x; None => 0 }
+    assert_true(c >= 15, how + " " + c.to_string())
+  }
+}
+
+///|
+test "facts: a function that calls many others reads each once" {
+  for n in [500, 2000] {
+    let sb = StringBuilder()
+    sb.write_string("fn hub(b : Bytes) -> Int {\n  let mut t = 0\n")
+    for i in 0..<n { sb.write_string("  t = t + s" + i.to_string() + "(b)\n") }
+    sb.write_string("  t\n}\n")
+    for i in 0..<n { sb.write_string("fn s" + i.to_string() + "(b : Bytes) -> Int { b.length() }\n") }
+    let user = "fn app(x : Bytes) -> Unit { let mut b = Bytes::new(1); ignore(hub(b)); touch(mut b, x) }\n"
+    let cr = check_package_full(Package::{ name: "ff", files: ff_files([user, sb.to_string(), FF_HEAD]) })
+    assert_eq(cr.diagnostics.length(), 0)
+    assert_true(cr.tc.fn_facts.evals <= n + 2, cr.tc.fn_facts.evals.to_string())
+    let mut reads = 0
+    for k in cr.tc.fn_facts.known.keys() { match cr.tc.fn_facts.known.get(k) { Some(f) => reads = reads + f.deps.length(); None => () } }
+    assert_eq(reads, n)
+  }
+}
+
+///|
+test "facts: a function proved in two ways does not come to rest on what was proved from it" {
+  // `f` is new whatever `g` gives, as its first `b` is hidden; `g` gives what `f` does.
+  let f = "fn f(n : Int) -> Bytes { let b = g(n - 1); let b = Bytes::new(1); b }\n"
+  let g = "fn g(n : Int) -> Bytes { if n < 1 { Bytes::new(1) } else { f(n - 1) } }\n"
+  for first in ["f", "g"] {
+    let user = "fn app(mut x : Bytes) -> Unit { touch(mut x, " + first + "(1)); touch(mut x, f(2)); touch(mut x, g(2)) }\n"
+    let cache : Map[String, Array[String]] = Map([])
+    let (_, rows) = ff_warm(cache, [user, f, g, FF_HEAD])
+    assert_eq((ff_value(rows, "f:r"), ff_value(rows, "g:r")), (Some(true), Some(true)))
+    assert_true(fn_facts_agree(rows), rows[1].join("\n") + "\n" + rows[2].join("\n"))
+    for n in 3..<6 {
+      let (how, again) = ff_warm(cache, [user.replace("f(2)", "f(" + n.to_string() + ")"), f, g, FF_HEAD])
+      assert_true(how == "selective" && again[1] == rows[1] && again[2] == rows[2], how)
+      let (edited, _) = ff_warm(cache, [user, f.replace("new(1)", "new(" + n.to_string() + ")"), g, FF_HEAD])
+      assert_true(edited == "selective", "f edited: " + edited)
+    }
+  }
+}

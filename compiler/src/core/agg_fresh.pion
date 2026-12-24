@@ -16,10 +16,6 @@
 //     not reachable from anywhere else when it is moved into the result.
 // Everything else (a parameter, a pattern binding, a global, a captured or
 // reassigned local, a field or element read) keeps the result unproven.
-//
-// `agg_fresh_tag` is the untyped side of the same walk. It records in a file's
-// interface rows what the typed verdict reads from the body, so a sibling file
-// is checked again when the verdict may change.
 
 ///|
 /// Compiler-only `.pionstub` / `.pionsig` line naming a `pub` function whose
@@ -342,16 +338,14 @@ fn agg_scan_new() -> AggScan {
 
 ///|
 /// A call of a name some binding hides goes to the closure, not to a package
-/// function of that name. With `tc`, only names such a function has.
-fn agg_scan_hides_callee(s : AggScan, tc : Option[TypeChecker]) -> Bool {
-  for n in s.hidden.keys() {
-    if match tc { Some(t) => t.fns.contains(n); None => true } { return true }
-  }
+/// function of that name.
+fn agg_scan_hides_callee(s : AggScan, tc : TypeChecker) -> Bool {
+  for n in s.hidden.keys() { if tc.fns.contains(n) { return true } }
   false
 }
 
 ///|
-fn fn_hides_callee(tc : Option[TypeChecker], fd : FnDecl) -> Bool {
+fn fn_hides_callee(tc : TypeChecker, fd : FnDecl) -> Bool {
   let s = agg_scan_new()
   for p in fd.params { agg_scan_name(s, p.name) }
   agg_scan_stmts(s, fd.body, false)
@@ -366,7 +360,7 @@ fn loop_hides_callee(tc : TypeChecker, cond : Option[Expr], step : Option[Stmt],
   match cond { Some(c) => agg_scan_cond(s, c, false); None => () }
   match step { Some(st) => agg_scan_stmt(s, st, false); None => () }
   agg_scan_stmts(s, body, false)
-  agg_scan_hides_callee(s, Some(tc))
+  agg_scan_hides_callee(s, tc)
 }
 
 ///|
@@ -400,7 +394,7 @@ fn agg_fn_returns_fresh(tc : TypeChecker, fd : FnDecl, params : Map[String, Ty],
   if agg_ty_is_copy(tc, ret_ty) { return false }
   let tail = match agg_tail(fd.body) { Some(e) => e; None => return false }
   // Most bodies fail on the shape of what they return: before the walk.
-  if !agg_shape_may_build(fd, None, tail) { return false }
+  if !agg_shape_may_build(fd, tail) { return false }
   let s = agg_scan_fn(fd, tail)
   if s.has_try {
     // `?` returns the operand's error as it is.
@@ -434,7 +428,7 @@ fn agg_built_at(
   }
   for x in c.rest {
     if flat_expr_mentions_any(x, other) ||
-      !flat_expr_safe(Some(tc), None, known, x, flat, false, "", []) {
+      !flat_expr_safe(tc, None, known, x, flat, false, "", []) {
       return false
     }
   }
@@ -674,7 +668,7 @@ fn agg_local_moves(c : AggFresh, n : String, ty : Ty) -> Bool {
         let ok = if ty_is_flat_verify_unique(c.tc, ty) {
           let known = agg_known_tys(c)
           known.set(n, ty)
-          flat_stmts_safe(Some(c.tc), None, known, between, [n], false, "", [])
+          flat_stmts_safe(c.tc, None, known, between, [n], false, "", [])
         } else {
           !flat_stmts_mention_any(between, [n])
         }
@@ -737,33 +731,6 @@ fn agg_diverges(tc : TypeChecker, e : Expr) -> Bool {
 }
 
 ///|
-/// Tag over what `agg_fn_returns_fresh` reads from the body of `fd`, `""` when
-/// it is false whatever the types are. A body the result takes locals from is
-/// hashed whole; otherwise only the shape of the returned values counts, so
-/// editing anything else keeps the tag.
-fn agg_fresh_tag(fd : FnDecl) -> String {
-  let tail = match agg_tail(fd.body) { Some(e) => e; None => return "" }
-  if !agg_shape_may_build(fd, None, tail) { return "" }
-  let s = agg_scan_fn(fd, tail)
-  let names = Some(s.names)
-  if !agg_shape_may_build(fd, names, tail) { return "" }
-  for r in s.rets { if !agg_shape_may_build(fd, names, r) { return "" } }
-  let h = AstHash::{ h1: -3750763034362895579L, h2: -7046029254386353131L }
-  ah_bool(h, s.has_try)
-  ah_mix(h, s.rets.length().to_int64())
-  let mut whole = agg_scan_hides_callee(s, None)
-  for r in s.rets { if agg_shape(h, fd, s, r) { whole = true } }
-  if agg_shape(h, fd, s, tail) { whole = true }
-  if whole { return flat_decl_body_hash_tag(fd) }
-  let o1 = ah_sm64(h.h1 ^ (h.h2 * (-7046029254386353131L)))
-  let sb = StringBuilder()
-  sb.write_string("va:")
-  ah_write_hex64(sb, o1)
-  ah_write_hex64(sb, ah_sm64(h.h2 ^ o1))
-  sb.to_string()
-}
-
-///|
 fn agg_top_let(fd : FnDecl, n : String) -> Option[Expr] {
   for st in fd.body { match st { SLet(ln, _, _, init, _) if ln == n => return Some(init); _ => () } }
   None
@@ -771,25 +738,21 @@ fn agg_top_let(fd : FnDecl, n : String) -> Option[Expr] {
 
 ///|
 /// `false` when no typing of `e` as a value with mutable storage is fresh.
-/// `names`, once known, tells a name the body binds from a constructor;
 /// `in_let` stops at the initializer of a local.
-fn agg_shape_may_build(fd : FnDecl, names : Option[Map[String, Int]], e : Expr, in_let~ : Bool = false) -> Bool {
+fn agg_shape_may_build(fd : FnDecl, e : Expr, in_let~ : Bool = false) -> Bool {
   match e {
     EIdent(n, _) | EMove(EIdent(n, _), _) => {
       for p in fd.params { if p.name == n { return false } }
       if in_let { return true }
-      match agg_top_let(fd, n) {
-        Some(init) => agg_shape_may_build(fd, names, init, in_let=true)
-        None => match names { Some(m) => !m.contains(n); None => true }
-      }
+      match agg_top_let(fd, n) { Some(init) => agg_shape_may_build(fd, init, in_let=true); None => true }
     }
     EPath(_, _, _) | EDotVariant(_, _, _) | EArrayLit(_, _) | ETuple(_, _) | EStructLit(_, _, _, _)
     | ECall(_, _, _) => true
     EMethodCall(_, m, _, _) => method_may_copy_flat(m)
-    EBlock(stmts, _) => agg_shape_block_may_build(fd, names, stmts, in_let)
-    EIf(_, yes, Some(no), _) => agg_shape_block_may_build(fd, names, yes, in_let) && agg_shape_may_build(fd, names, no, in_let=in_let)
+    EBlock(stmts, _) => agg_shape_block_may_build(fd, stmts, in_let)
+    EIf(_, yes, Some(no), _) => agg_shape_block_may_build(fd, yes, in_let) && agg_shape_may_build(fd, no, in_let=in_let)
     EMatch(_, arms, _) => {
-      for arm in arms { if !agg_shape_may_build(fd, names, arm.body, in_let=in_let) { return false } }
+      for arm in arms { if !agg_shape_may_build(fd, arm.body, in_let=in_let) { return false } }
       true
     }
     _ => false
@@ -797,104 +760,11 @@ fn agg_shape_may_build(fd : FnDecl, names : Option[Map[String, Int]], e : Expr, 
 }
 
 ///|
-fn agg_shape_block_may_build(fd : FnDecl, names : Option[Map[String, Int]], stmts : Array[Stmt], in_let : Bool) -> Bool {
+fn agg_shape_block_may_build(fd : FnDecl, stmts : Array[Stmt], in_let : Bool) -> Bool {
   if stmts.length() == 0 { return false }
   match stmts[stmts.length() - 1] {
-    SExpr(x, _) => agg_shape_may_build(fd, names, x, in_let=in_let)
+    SExpr(x, _) => agg_shape_may_build(fd, x, in_let=in_let)
     SReturn(Some(_), _) => true
     _ => false
-  }
-}
-
-///|
-fn agg_shapes(h : AstHash, fd : FnDecl, s : AggScan, es : Array[Expr]) -> Bool {
-  ah_mix(h, es.length().to_int64())
-  let mut whole = false
-  for x in es { if agg_shape(h, fd, s, x) { whole = true } }
-  whole
-}
-
-///|
-fn agg_shape_name(h : AstHash, s : AggScan, n : String) -> Unit {
-  ah_str(h, n)
-  ah_mix(h, match s.names.get(n) { Some(c) => c.to_int64(); None => 0L })
-}
-
-///|
-/// Mixes what `agg_built` looks at in `e`; `true` when a local may move into it.
-fn agg_shape(h : AstHash, fd : FnDecl, s : AggScan, e : Expr) -> Bool {
-  match e {
-    EIdent(n, _) | EMove(EIdent(n, _), _) => {
-      ah_mix(h, 101L)
-      agg_shape_name(h, s, n)
-      s.names.get(n) is Some(1) && (match agg_top_let(fd, n) { Some(init) => agg_shape_may_build(fd, None, init, in_let=true); None => false })
-    }
-    EPath(q, m, _) => { ah_mix(h, 102L); ah_str(h, q); ah_str(h, m); false }
-    EDotVariant(m, es, _) => { ah_mix(h, 103L); ah_str(h, m); agg_shapes(h, fd, s, es) }
-    EArrayLit(es, _) => { ah_mix(h, 104L); agg_shapes(h, fd, s, es) }
-    ETuple(es, _) => { ah_mix(h, 105L); agg_shapes(h, fd, s, es) }
-    EStructLit(n, base, fields, _) => {
-      ah_mix(h, 106L)
-      ah_str(h, n)
-      let mut whole = match base { Some(b) => agg_shape(h, fd, s, b); None => { ah_mix(h, 0L); false } }
-      for f in fields {
-        ah_str(h, f.name)
-        if agg_shape(h, fd, s, f.value) { whole = true }
-      }
-      whole
-    }
-    ECall(callee, args, _) => {
-      ah_mix(h, 107L)
-      match callee {
-        EIdent(n, _) => agg_shape_name(h, s, n)
-        EPath(q, m, _) => {
-          ah_str(h, q)
-          ah_str(h, m)
-          if q == "Bytes" || q == "StringBuilder" || q == "Array" || q == "FixedArray" { return false }
-        }
-        _ => { ah_mix(h, 0L); return false }
-      }
-      agg_shapes(h, fd, s, args)
-    }
-    EMethodCall(recv, m, _, _) => {
-      ah_mix(h, 108L)
-      ah_str(h, m)
-      let mut r = recv
-      while r is EField(_, _, _) {
-        match r { EField(x, f, _) => { ah_str(h, f); r = x }; _ => break }
-      }
-      match r {
-        EIdent(n, _) => agg_shape_name(h, s, n)
-        EString(_, _) | EInterp(_, _) => ah_mix(h, 1L)
-        _ => ah_mix(h, 2L)
-      }
-      false
-    }
-    EBlock(stmts, _) => agg_shape_block(h, fd, s, stmts)
-    EIf(_, yes, Some(no), _) => {
-      ah_mix(h, 109L)
-      let a = agg_shape_block(h, fd, s, yes)
-      let b = agg_shape(h, fd, s, no)
-      a || b
-    }
-    EMatch(_, arms, _) => {
-      ah_mix(h, 110L)
-      ah_mix(h, arms.length().to_int64())
-      let mut whole = false
-      for arm in arms { if agg_shape(h, fd, s, arm.body) { whole = true } }
-      whole
-    }
-    _ => { ah_mix(h, 111L); false }
-  }
-}
-
-///|
-fn agg_shape_block(h : AstHash, fd : FnDecl, s : AggScan, stmts : Array[Stmt]) -> Bool {
-  ah_mix(h, 112L)
-  if stmts.length() == 0 { return false }
-  match stmts[stmts.length() - 1] {
-    SExpr(x, _) => agg_shape(h, fd, s, x)
-    SReturn(_, _) => { ah_mix(h, 1L); false }
-    _ => { ah_mix(h, 2L); false }
   }
 }

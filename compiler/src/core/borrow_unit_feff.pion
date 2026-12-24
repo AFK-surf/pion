@@ -197,14 +197,14 @@ fn unit_typed_feff_wanted(
 /// syntactic `#feff` map).
 /// When `include_file` is empty, all files in `pkg` are scanned; otherwise only
 /// files with `include_file[i] == true` are scanned (unchecked files yield `[]`).
-/// `rows` are the syntactic rows of the same package (`collect_pkg_feff_lines`).
+/// `cached` are the rows recorded before, for `collect_pkg_fact_rows`.
 /// Never recurses into `pir_get_lg`.
 pub fn collect_pkg_typed_feff_per_file(
   pkg : Package,
   tc : TypeChecker,
   include_file : Array[Bool],
   old_effects : Map[String, SigFnEffect],
-  rows~ : Array[Array[SigFnRow]] = [],
+  cached~ : Array[Array[String]] = [],
 ) -> Array[Array[String]] {
   let n = pkg.files.length()
   let out : Array[Array[String]] = []
@@ -233,118 +233,25 @@ pub fn collect_pkg_typed_feff_per_file(
       i = i + 1
     }
   }
-  vflat_peff_append_rows(pkg, tc, include_file, out, rows)
+  peff_append_fact_rows(pkg, tc, include_file, out, cached)
   mg_peff_append_rows(pkg, tc, include_file, out)
   out
 }
 
 ///|
-/// Whether a type is a built-in one without mutable storage, written bare:
-/// `agg_ty_is_copy` always holds for it. It says nothing of a container or a
-/// tuple, whatever it is made of: `Float` is no `Copy` type inside one.
-fn sig_ty_is_bare_scalar(t : TypeExpr) -> Bool {
-  match t {
-    TyName(n, args, _) =>
-      args.length() == 0 &&
-        (n == "Int" || n == "Int64" || n == "UInt" || n == "UInt64" || n == "Bool" || n == "Byte" || n == "Int8" ||
-          n == "Char" || n == "String" || n == "StrView" || n == "Unit" || n == "Double" || n == "Float" ||
-          n == "Float32" || n == "Never" || n == "ImmBytes" || n == "ImmBytesView")
-    _ => false
-  }
-}
-
-///|
-/// `(may return fresh, parameters it may preserve)`: never `false` where the
-/// typed verdict can be true, so only what this leaves open is asked of it.
-/// Takes the function's hints and adds what they miss. Those stay as they are:
-/// a row that names more functions changes `.sig`, and so checks every file
-/// again, on edits which change no verdict.
-fn sig_verify_flat_may(fd : FnDecl, fresh : Bool, preserved : Int64) -> (Bool, Int64) {
-  if fd.type_params.length() > 0 { return (false, 0L) }
-  if fd.body.length() == 0 { return (true, -1L) }
-  let may_fresh = fresh || !fn_has_self(fd) && (
-    fd.receiver_type.length() > 0 && sig_ty_may_be_flat(fd.ret_ty) ||
-      !sig_ty_is_bare_scalar(fd.ret_ty) && !sig_ty_may_have_storage(fd.ret_ty) && agg_fresh_tag(fd) != ""
-  )
-  (may_fresh, preserved)
-}
-
-///|
-/// Where `rows` has what the text tells of a function, only what that leaves
-/// open is asked of the typed walk (`sig_verify_flat_may`).
-fn vflat_peff_append_rows(
+/// With them the rows of files not selected: the answers the selected ones
+/// asked of those (`fn_facts_merge`).
+fn peff_append_fact_rows(
   pkg : Package,
   tc : TypeChecker,
   include_file : Array[Bool],
   out : Array[Array[String]],
-  rows : Array[Array[SigFnRow]],
+  cached : Array[Array[String]],
 ) -> Unit {
-  let n = pkg.files.length()
+  let rows = collect_pkg_fact_rows(pkg, tc, include_file, cached)
   let mut i = 0
-  while i < n {
-    if include_file.length() == 0 || (i < include_file.length() && include_file[i]) {
-      let fkeys : Array[String] = []
-      let row_map : Map[String, String] = Map([])
-      let file_rows = if i < rows.length() { rows[i] } else { [] }
-      let mut next = 0
-      for decl in pkg.files[i].decls {
-        let ri = next
-        match decl {
-          DFn(_) => next = next + 1
-          DImpl(id) => next = next + id.methods.length()
-          _ => ()
-        }
-        match decl {
-          DFn(fd) if fd.type_params.length() == 0 => {
-            let (may_fresh, may_keep) = if ri < file_rows.length() {
-              (file_rows[ri].may_fresh, file_rows[ri].may_keep)
-            } else {
-              (true, -1L)
-            }
-            if !may_fresh && may_keep == 0L && !fd.is_verify { continue }
-            let fkey = stub_fn_key(fd)
-            if row_map.contains(fkey) { continue }
-            let is_free = fd.receiver_type.length() == 0
-            let fresh = may_fresh && fn_returns_verify_fresh(tc, fkey)
-            let mut mask : Int64 = 0L
-            if is_free {
-              let mut pi = 0
-              while pi < fd.params.length() && pi < 63 {
-                if ((may_keep >> pi.to_int64()) & 1L) != 0L && fn_preserves_flat_arg(tc, fd.name, pi) {
-                  mask = mask | (1L << pi.to_int64())
-                }
-                pi = pi + 1
-              }
-            }
-            let vpure = if fd.is_verify && !fd.is_verify_opaque {
-              let fi_opt = if is_free { tc.fns.get(fd.name) } else { tc.methods.get(fkey) }
-              match fi_opt {
-                Some(fi) => verify_fn_is_closed_pure(tc, fkey, fi)
-                None => false
-              }
-            } else {
-              false
-            }
-            if fresh || mask != 0L || vpure {
-              fkeys.push(fkey)
-              row_map.set(
-                fkey,
-                "#vflat " + fkey + "|" + (if fresh { "1" } else { "0" }) + "|" +
-                  mask.to_string() + "|" + (if vpure { "1" } else { "0" }),
-              )
-            }
-          }
-          _ => ()
-        }
-      }
-      sig_sort_strs_fast(fkeys)
-      for fk in fkeys {
-        match row_map.get(fk) {
-          Some(r) => out[i].push(r)
-          None => ()
-        }
-      }
-    }
+  while i < rows.length() {
+    for l in rows[i] { out[i].push(l) }
     i = i + 1
   }
 }
@@ -397,7 +304,7 @@ fn mg_peff_append_rows(
 }
 
 ///|
-/// The mutable-global rows of `collect_pkg_typed_feff_per_file` alone (no
+/// The fact and mutable-global rows of `collect_pkg_typed_feff_per_file` alone (no
 /// typed PIR `#feff` lines, so no lowering): what a selective check of the
 /// other files reads as their `cached_peff`, and what decides whether a
 /// thread boundary meets a mutable global (`peff_needs_mg_tcset`).
@@ -405,6 +312,7 @@ pub fn collect_pkg_mg_peff_per_file(
   pkg : Package,
   tc : TypeChecker,
   include_file : Array[Bool],
+  cached~ : Array[Array[String]] = [],
 ) -> Array[Array[String]] {
   let n = pkg.files.length()
   let out : Array[Array[String]] = []
@@ -414,7 +322,7 @@ pub fn collect_pkg_mg_peff_per_file(
     i = i + 1
   }
   if n >= 2 {
-    vflat_peff_append_rows(pkg, tc, include_file, out, [])
+    peff_append_fact_rows(pkg, tc, include_file, out, cached)
     mg_peff_append_rows(pkg, tc, include_file, out)
   }
   out
@@ -456,7 +364,8 @@ pub fn merge_typed_feff_per_file(
 
 ///|
 /// Digest the validated rows in unit order, including empty units. This is
-/// all a cache lookup needs, even when no unit will go through codegen.
+/// all a cache lookup needs, even when no unit will go through codegen. The
+/// facts decide what the check accepts, never the code (`fn_facts_agree`).
 pub fn typed_feff_digest(per_file : Array[Array[String]]) -> String {
   let sb = StringBuilder()
   sb.write_string("tfeff1\n")
@@ -470,7 +379,7 @@ pub fn typed_feff_digest(per_file : Array[Array[String]]) -> String {
     while li < lines.length() {
       let line = lines[li]
       // Keep private writes bound to their file, excluding diagnostic bits.
-      if !starts_with_str(line, "#mg ") {
+      if !starts_with_str(line, "#mg ") && !peff_row_is_fact(line) {
         sb.write_string(line)
         sb.write_string("\n")
       }

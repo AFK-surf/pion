@@ -10900,21 +10900,6 @@ fn flat_method_is_non_view_for_ty(tc : TypeChecker, rty : Ty, mname : String) ->
 }
 
 ///|
-fn flat_method_is_non_view_syn(mname : String) -> Bool {
-  mname == "length" || mname == "is_empty" || mname == "clear" || mname == "reset" ||
-    mname == "push" || mname == "insert" || mname == "pop" || mname == "remove" ||
-    mname == "truncate" || mname == "fill" || mname == "reverse" || mname == "swap" ||
-    mname == "join" || mname == "contains" || mname == "index_of" || mname == "sort" ||
-    mname == "copy" || mname == "extend" || mname == "slice" || mname == "concat" ||
-    mname == "blit_to" || mname == "copy_from_string" || mname == "copy_from_fixed_array" ||
-    mname == "to_string" || mname == "to_bytes" || mname == "to_imm" ||
-    mname == "take_imm" || mname == "take_bytes" || mname == "take_imm_bytes" ||
-    mname == "write_string" || mname == "write_substring" || mname == "write_byte" ||
-    mname == "write_char" || mname == "write_double" || mname == "write_bytes" ||
-    mname == "write_builder" || is_bytes_read_method(mname) || is_bytes_write_method(mname)
-}
-
-///|
 fn flat_ty_is_builtin_blit_recv(tc : TypeChecker, rty : Ty) -> Bool {
   match rty {
     TBytes | TBytesView | TImmBytes | TImmBytesView => true
@@ -11108,102 +11093,37 @@ fn flat_resolve_arg_param_slot(
 }
 
 ///|
-fn flat_expr_has_call_or_blit(e : Expr) -> Bool {
-  match e {
-    ECall(_, _, _) => true
-    EMethodCall(obj, mname, args, _) => {
-      if mname == "blit_to" || flat_expr_has_call_or_blit(obj) { return true }
-      for a in args { if flat_expr_has_call_or_blit(a) { return true } }
-      false
-    }
-    EClosure(_, _, body, _) => flat_stmts_have_call_or_blit(body)
-    EMove(x, _) | EUnary(_, x, _) | EField(x, _, _) | EIs(x, _, _) | EAs(x, _, _)
-    | ETry(x, _) | ENamedArg(_, _, x, _) | EMutArg(x, _) => flat_expr_has_call_or_blit(x)
-    EBinary(_, l, r, _) | EIndex(l, r, _) | EScope(l, r, _) | ESpawn(l, r, _) =>
-      flat_expr_has_call_or_blit(l) || flat_expr_has_call_or_blit(r)
-    EDotVariant(_, es, _) | EArrayLit(es, _) | ETuple(es, _) | EInterp(es, _) => {
-      for x in es { if flat_expr_has_call_or_blit(x) { return true } }
-      false
-    }
-    EStructLit(_, sp_opt, fields, _) => {
-      match sp_opt { Some(se) => if flat_expr_has_call_or_blit(se) { return true }; None => () }
-      for f in fields { if flat_expr_has_call_or_blit(f.value) { return true } }
-      false
-    }
-    EBlock(stmts, _) => flat_stmts_have_call_or_blit(stmts)
-    EIf(c, yes, no_opt, _) =>
-      flat_expr_has_call_or_blit(c) || flat_stmts_have_call_or_blit(yes) ||
-        (match no_opt { Some(ne) => flat_expr_has_call_or_blit(ne); None => false })
-    EMatch(sc, arms, _) => {
-      if flat_expr_has_call_or_blit(sc) { return true }
-      for arm in arms {
-        match arm.guard_expr { Some(ge) => if flat_expr_has_call_or_blit(ge) { return true }; None => () }
-        if flat_expr_has_call_or_blit(arm.body) { return true }
-      }
-      false
-    }
-    _ => false
-  }
-}
-
-///|
-fn flat_stmts_have_call_or_blit(stmts : Array[Stmt]) -> Bool {
-  for s in stmts {
-    match s {
-      SLet(_, _, _, init, _) | SLetTuple(_, _, init, _) => if flat_expr_has_call_or_blit(init) { return true }
-      SAssign(l, r, _) | SCompoundAssign(_, l, r, _) | SDebugAssert(l, r, _) =>
-        if flat_expr_has_call_or_blit(l) || flat_expr_has_call_or_blit(r) { return true }
-      SGuard(c, body, _) | SWhile(c, body, _) =>
-        if flat_expr_has_call_or_blit(c) || flat_stmts_have_call_or_blit(body) { return true }
-      SBenchLoop(body, _) => if flat_stmts_have_call_or_blit(body) { return true }
-      SFor(is_, c, ss, body, _) =>
-        if flat_stmts_have_call_or_blit([is_]) || flat_expr_has_call_or_blit(c) ||
-          flat_stmts_have_call_or_blit([ss]) || flat_stmts_have_call_or_blit(body) {
-          return true
-        }
-      SForRange(_, se, ee, _, body, _) =>
-        if flat_expr_has_call_or_blit(se) || flat_expr_has_call_or_blit(ee) ||
-          flat_stmts_have_call_or_blit(body) {
-          return true
-        }
-      SForIn(_, _, ie, body, _) =>
-        if flat_expr_has_call_or_blit(ie) || flat_stmts_have_call_or_blit(body) { return true }
-      SReturn(Some(e), _) | SExpr(e, _) => if flat_expr_has_call_or_blit(e) { return true }
-      _ => ()
+fn tc_has_impure_into_fn(tc : TypeChecker) -> Bool {
+  if !tc.in_pass3 || tc.impure_into_state == 0 { tc.impure_into_state = if tc_impure_into_decl(tc) { 2 } else { 1 } }
+  if tc.impure_into_state == 2 { return true }
+  for k in tc.verify_into_fns {
+    match (match tc.fns.get(k) { Some(fi) => Some(fi); None => tc.methods.get(k) }) {
+      Some(fi) => if !verify_fn_is_closed_pure(tc, k, fi) { return true }
+      None => ()
     }
   }
   false
 }
 
 ///|
-fn flat_decl_needs_body_hash(fd : FnDecl) -> Bool {
-  for p in fd.params {
-    if p.default_expr is Some(_) { return true }
-  }
-  flat_stmts_have_call_or_blit(fd.body)
-}
-
-///|
-fn tc_has_impure_into_fn(tc : TypeChecker) -> Bool {
-  if tc.in_pass3 && tc.impure_into_state != 0 {
-    return tc.impure_into_state == 2
-  }
+/// Whether some conversion is impure by its declaration alone. Lists those it
+/// takes a body to tell in `verify_into_fns`.
+fn tc_impure_into_decl(tc : TypeChecker) -> Bool {
+  while tc.verify_into_fns.length() > 0 { let _ = tc.verify_into_fns.pop() }
   for fn_name in tc.fns.keys() {
     match tc.fns.get(fn_name) {
-      Some(fi) if fi.decl.is_into &&
-        (fi.decl.is_verify_opaque || fi.is_imported || (fi.decl.is_verify && !verify_fn_is_closed_pure(tc, fn_name, fi))) => {
-        if tc.in_pass3 { tc.impure_into_state = 2 }
-        return true
+      Some(fi) if fi.decl.is_into => {
+        if fi.decl.is_verify_opaque || fi.is_imported { return true }
+        if fi.decl.is_verify { tc.verify_into_fns.push(fn_name) }
       }
       _ => ()
     }
   }
   for mkey in tc.method_names {
     match tc.methods.get(mkey) {
-      Some(fi) if fi.decl.is_into &&
-        (fi.decl.is_verify_opaque || fi.is_imported || (fi.decl.is_verify && !verify_fn_is_closed_pure(tc, mkey, fi))) => {
-        if tc.in_pass3 { tc.impure_into_state = 2 }
-        return true
+      Some(fi) if fi.decl.is_into => {
+        if fi.decl.is_verify_opaque || fi.is_imported { return true }
+        if fi.decl.is_verify { tc.verify_into_fns.push(mkey) }
       }
       _ => ()
     }
@@ -11213,19 +11133,13 @@ fn tc_has_impure_into_fn(tc : TypeChecker) -> Bool {
       Some(ipkg) => {
         for fn_name in ipkg.tc.fns.keys() {
           match ipkg.tc.fns.get(fn_name) {
-            Some(fi) if fi.decl.is_into => {
-              if tc.in_pass3 { tc.impure_into_state = 2 }
-              return true
-            }
+            Some(fi) if fi.decl.is_into => return true
             _ => ()
           }
         }
         for mkey in ipkg.tc.method_names {
           match ipkg.tc.methods.get(mkey) {
-            Some(fi) if fi.decl.is_into => {
-              if tc.in_pass3 { tc.impure_into_state = 2 }
-              return true
-            }
+            Some(fi) if fi.decl.is_into => return true
             _ => ()
           }
         }
@@ -11233,7 +11147,6 @@ fn tc_has_impure_into_fn(tc : TypeChecker) -> Bool {
       None => ()
     }
   }
-  if tc.in_pass3 { tc.impure_into_state = 1 }
   false
 }
 
@@ -11466,34 +11379,24 @@ fn verify_closed_pure_stmts(tc : TypeChecker, stmts : Array[Stmt], locals : Arra
 
 ///|
 fn verify_fn_is_closed_pure(tc : TypeChecker, fkey : String, fi : FnInfo) -> Bool {
-  if tc.unit_stub_fns.contains(fkey) {
-    return match tc.cached_vflat_pure.get(fkey) { Some(v) => v; None => false }
-  }
-  match tc.verify_closed_pure_cache.get(fkey) {
-    Some(3) => return true
-    Some(_) => return false
-    None => ()
-  }
   if tc.from_stub || fi.is_imported || !fi.decl.is_verify || fi.decl.is_verify_opaque || fi.decl.type_params.length() > 0 {
-    tc.verify_closed_pure_cache.set(fkey, 2)
     return false
   }
-  tc.verify_closed_pure_cache.set(fkey, 1)
+  for p in fi.decl.params { if p.is_into { return false } }
+  fact_holds(tc, fkey + ":p")
+}
+
+///|
+fn verify_body_is_closed_pure(tc : TypeChecker, fi : FnInfo) -> Bool {
   let locals : Array[String] = []
-  let mut ok = true
   for p in fi.decl.params {
-    if p.is_into { ok = false; break }
     match p.default_expr {
-      Some(de) => if !verify_closed_pure_expr(tc, de, locals) { ok = false; break }
+      Some(de) => if !verify_closed_pure_expr(tc, de, locals) { return false }
       None => ()
     }
     locals.push(p.name)
   }
-  if ok {
-    ok = verify_closed_pure_stmts(tc, fi.decl.body, locals)
-  }
-  tc.verify_closed_pure_cache.set(fkey, if ok { 3 } else { 2 })
-  ok
+  verify_closed_pure_stmts(tc, fi.decl.body, locals)
 }
 
 ///|
@@ -11530,62 +11433,54 @@ fn flat_verify_callee_preserves_slot(
 
 ///|
 fn flat_call_arg_allowed(
-  tc_opt : Option[TypeChecker],
+  tc : TypeChecker,
   env : Option[Env],
   callee : Expr,
   args : Array[Expr],
   arg_idx : Int,
   targets : Array[String],
 ) -> Bool {
-  match tc_opt {
-    None =>
-      match callee {
-        EIdent(_, _) | EPath(_, _, _) => true
-        _ => false
+  match callee {
+    EIdent(fn_name, _) => {
+      match env {
+        Some(e) if env_lookup(e, fn_name) is Some(_) => return false
+        _ => ()
       }
-    Some(tc) =>
-      match callee {
-        EIdent(fn_name, _) => {
-          match env {
-            Some(e) if env_lookup(e, fn_name) is Some(_) => return false
-            _ => ()
-          }
-          match tc.fns.get(fn_name) {
+      match tc.fns.get(fn_name) {
+        Some(fi) => {
+          let slot = flat_resolve_arg_param_slot(fi.decl.params, args, arg_idx, targets)
+          if slot < 0 { return false }
+          flat_verify_callee_preserves_slot(tc, fn_name, fi, slot) || fn_preserves_flat_arg(tc, fn_name, slot)
+        }
+        None => false
+      }
+    }
+    EPath(q, m, _) => {
+      match env {
+        Some(e) if str_arr_contains(e.type_params, q) => return false
+        _ => ()
+      }
+      match resolve_pkg_for_lookup(tc, q, false) {
+        Some(_) => false
+        None => {
+          let mkey = q + "::" + m
+          match tc.methods.get(mkey) {
             Some(fi) => {
               let slot = flat_resolve_arg_param_slot(fi.decl.params, args, arg_idx, targets)
-              if slot < 0 { return false }
-              flat_verify_callee_preserves_slot(tc, fn_name, fi, slot) || fn_preserves_flat_arg(tc, fn_name, slot)
+              slot >= 0 && flat_verify_callee_preserves_slot(tc, mkey, fi, slot)
             }
             None => false
           }
         }
-        EPath(q, m, _) => {
-          match env {
-            Some(e) if str_arr_contains(e.type_params, q) => return false
-            _ => ()
-          }
-          match resolve_pkg_for_lookup(tc, q, false) {
-            Some(_) => false
-            None => {
-              let mkey = q + "::" + m
-              match tc.methods.get(mkey) {
-                Some(fi) => {
-                  let slot = flat_resolve_arg_param_slot(fi.decl.params, args, arg_idx, targets)
-                  slot >= 0 && flat_verify_callee_preserves_slot(tc, mkey, fi, slot)
-                }
-                None => false
-              }
-            }
-          }
-        }
-        _ => false
       }
+    }
+    _ => false
   }
 }
 
 ///|
 fn flat_expr_safe(
-  tc_opt : Option[TypeChecker],
+  tc : TypeChecker,
   env : Option[Env],
   known_tys : Map[String, Ty],
   e : Expr,
@@ -11593,7 +11488,6 @@ fn flat_expr_safe(
   check_ret : Bool,
   ret_cand : String,
   locals : Array[String],
-  syn_methods~ : Option[(String, Array[String])] = None,
 ) -> Bool {
   if !check_ret && targets.length() == 0 { return true }
   match e {
@@ -11606,34 +11500,21 @@ fn flat_expr_safe(
     EIndex(obj, idx, _) =>
       match obj {
         EIdent(n, _) if str_arr_contains(targets, n) =>
-          flat_expr_safe(tc_opt, env, known_tys, idx, targets, check_ret, ret_cand, locals, syn_methods~)
+          flat_expr_safe(tc, env, known_tys, idx, targets, check_ret, ret_cand, locals)
         _ =>
-          flat_expr_safe(tc_opt, env, known_tys, obj, targets, check_ret, ret_cand, locals, syn_methods~) &&
-            flat_expr_safe(tc_opt, env, known_tys, idx, targets, check_ret, ret_cand, locals, syn_methods~)
+          flat_expr_safe(tc, env, known_tys, obj, targets, check_ret, ret_cand, locals) &&
+            flat_expr_safe(tc, env, known_tys, idx, targets, check_ret, ret_cand, locals)
       }
     EMethodCall(obj, mname, args, _) => {
       match obj {
         EIdent(n, _) if str_arr_contains(targets, n) => {
-          let m_ok = match tc_opt {
-            Some(tc) =>
-              match known_tys.get(n) {
-                Some(rty) => flat_method_is_non_view_for_ty(tc, rty, mname)
-                None => false
-              }
-            None => flat_method_is_non_view_syn(mname)
+          let m_ok = match known_tys.get(n) {
+            Some(rty) => flat_method_is_non_view_for_ty(tc, rty, mname)
+            None => false
           }
           if !m_ok { return false }
-          if tc_opt is None {
-            match syn_methods {
-              Some((pfx, out)) => {
-                let key = pfx + mname
-                if !str_arr_contains(out, key) { out.push(key) }
-              }
-              None => ()
-            }
-          }
           for a in args {
-            if !flat_expr_safe(tc_opt, env, known_tys, a, targets, check_ret, ret_cand, locals, syn_methods~) { return false }
+            if !flat_expr_safe(tc, env, known_tys, a, targets, check_ret, ret_cand, locals) { return false }
           }
           return true
         }
@@ -11646,37 +11527,33 @@ fn flat_expr_safe(
           _ => ""
         }
         if dst_name != "" && str_arr_contains(targets, dst_name) {
-          let recv_ok = match tc_opt {
-            Some(tc) =>
-              match obj {
-                EIdent(src, _) =>
-                  match known_tys.get(src) {
-                    Some(rty) => flat_ty_is_builtin_blit_recv(tc, rty)
-                    None => false
-                  }
-                _ => false
+          let recv_ok = match obj {
+            EIdent(src, _) =>
+              match known_tys.get(src) {
+                Some(rty) => flat_ty_is_builtin_blit_recv(tc, rty)
+                None => false
               }
-            None => true
+            _ => false
           }
-          if !recv_ok || !flat_expr_safe(tc_opt, env, known_tys, obj, targets, check_ret, ret_cand, locals, syn_methods~) {
+          if !recv_ok || !flat_expr_safe(tc, env, known_tys, obj, targets, check_ret, ret_cand, locals) {
             return false
           }
           let mut ai = 1
           while ai < args.length() {
-            if !flat_expr_safe(tc_opt, env, known_tys, args[ai], targets, check_ret, ret_cand, locals, syn_methods~) { return false }
+            if !flat_expr_safe(tc, env, known_tys, args[ai], targets, check_ret, ret_cand, locals) { return false }
             ai = ai + 1
           }
           return true
         }
       }
-      if !flat_expr_safe(tc_opt, env, known_tys, obj, targets, check_ret, ret_cand, locals, syn_methods~) { return false }
+      if !flat_expr_safe(tc, env, known_tys, obj, targets, check_ret, ret_cand, locals) { return false }
       for a in args {
-        if !flat_expr_safe(tc_opt, env, known_tys, a, targets, check_ret, ret_cand, locals, syn_methods~) { return false }
+        if !flat_expr_safe(tc, env, known_tys, a, targets, check_ret, ret_cand, locals) { return false }
       }
       true
     }
     ECall(callee, args, _) => {
-      if !flat_expr_safe(tc_opt, env, known_tys, callee, targets, check_ret, ret_cand, locals, syn_methods~) { return false }
+      if !flat_expr_safe(tc, env, known_tys, callee, targets, check_ret, ret_cand, locals) { return false }
       let mut direct_idx = -1
       let mut ai = 0
       while ai < args.length() {
@@ -11688,12 +11565,12 @@ fn flat_expr_safe(
         ai = ai + 1
       }
       if direct_idx >= 0 {
-        if !flat_call_arg_allowed(tc_opt, env, callee, args, direct_idx, targets) { return false }
+        if !flat_call_arg_allowed(tc, env, callee, args, direct_idx, targets) { return false }
         ai = 0
         while ai < args.length() {
           if ai != direct_idx {
             if flat_expr_mentions_any(args[ai], targets) { return false }
-            if check_ret && !flat_expr_safe(tc_opt, env, known_tys, args[ai], targets, true, ret_cand, locals, syn_methods~) {
+            if check_ret && !flat_expr_safe(tc, env, known_tys, args[ai], targets, true, ret_cand, locals) {
               return false
             }
           }
@@ -11702,61 +11579,61 @@ fn flat_expr_safe(
         return true
       }
       for a in args {
-        if !flat_expr_safe(tc_opt, env, known_tys, a, targets, check_ret, ret_cand, locals, syn_methods~) { return false }
+        if !flat_expr_safe(tc, env, known_tys, a, targets, check_ret, ret_cand, locals) { return false }
       }
       true
     }
     EMove(x, _) | EUnary(_, x, _) | EField(x, _, _) | EIs(x, _, _) | EAs(x, _, _)
     | ETry(x, _) | ENamedArg(_, _, x, _) | EMutArg(x, _) =>
-      flat_expr_safe(tc_opt, env, known_tys, x, targets, check_ret, ret_cand, locals, syn_methods~)
+      flat_expr_safe(tc, env, known_tys, x, targets, check_ret, ret_cand, locals)
     EBinary(op, l, r, _) => {
-      if !flat_expr_safe(tc_opt, env, known_tys, l, targets, check_ret, ret_cand, locals, syn_methods~) { return false }
+      if !flat_expr_safe(tc, env, known_tys, l, targets, check_ret, ret_cand, locals) { return false }
       if op == "&&" {
         let is_names = flat_cond_is_names(l)
         let r_targets = flat_filter_targets(targets, is_names)
         let r_rc = if ret_cand != "" && str_arr_contains(is_names, ret_cand) { "" } else { ret_cand }
         let r_locals = if check_ret { flat_extend_locals(locals, is_names) } else { locals }
         let r_tys = flat_shadow_known_tys(known_tys, is_names)
-        flat_expr_safe(tc_opt, env, r_tys, r, r_targets, check_ret, r_rc, r_locals, syn_methods~)
+        flat_expr_safe(tc, env, r_tys, r, r_targets, check_ret, r_rc, r_locals)
       } else {
-        flat_expr_safe(tc_opt, env, known_tys, r, targets, check_ret, ret_cand, locals, syn_methods~)
+        flat_expr_safe(tc, env, known_tys, r, targets, check_ret, ret_cand, locals)
       }
     }
     EScope(l, r, _) | ESpawn(l, r, _) =>
-      flat_expr_safe(tc_opt, env, known_tys, l, targets, check_ret, ret_cand, locals, syn_methods~) &&
-        flat_expr_safe(tc_opt, env, known_tys, r, targets, check_ret, ret_cand, locals, syn_methods~)
+      flat_expr_safe(tc, env, known_tys, l, targets, check_ret, ret_cand, locals) &&
+        flat_expr_safe(tc, env, known_tys, r, targets, check_ret, ret_cand, locals)
     EDotVariant(_, es, _) | EArrayLit(es, _) | ETuple(es, _) | EInterp(es, _) => {
       for x in es {
-        if !flat_expr_safe(tc_opt, env, known_tys, x, targets, check_ret, ret_cand, locals, syn_methods~) { return false }
+        if !flat_expr_safe(tc, env, known_tys, x, targets, check_ret, ret_cand, locals) { return false }
       }
       true
     }
     EStructLit(_, sp_opt, fields, _) => {
       match sp_opt {
-        Some(se) => if !flat_expr_safe(tc_opt, env, known_tys, se, targets, check_ret, ret_cand, locals, syn_methods~) { return false }
+        Some(se) => if !flat_expr_safe(tc, env, known_tys, se, targets, check_ret, ret_cand, locals) { return false }
         None => ()
       }
       for f in fields {
-        if !flat_expr_safe(tc_opt, env, known_tys, f.value, targets, check_ret, ret_cand, locals, syn_methods~) { return false }
+        if !flat_expr_safe(tc, env, known_tys, f.value, targets, check_ret, ret_cand, locals) { return false }
       }
       true
     }
-    EBlock(stmts, _) => flat_stmts_safe(tc_opt, env, known_tys, stmts, targets, check_ret, ret_cand, locals, syn_methods~)
+    EBlock(stmts, _) => flat_stmts_safe(tc, env, known_tys, stmts, targets, check_ret, ret_cand, locals)
     EIf(cond, yes, no_opt, _) => {
-      if !flat_expr_safe(tc_opt, env, known_tys, cond, targets, check_ret, ret_cand, locals, syn_methods~) { return false }
+      if !flat_expr_safe(tc, env, known_tys, cond, targets, check_ret, ret_cand, locals) { return false }
       let is_names = flat_cond_is_names(cond)
       let yes_targets = flat_filter_targets(targets, is_names)
       let yes_rc = if ret_cand != "" && str_arr_contains(is_names, ret_cand) { "" } else { ret_cand }
       let yes_locals = if check_ret { flat_extend_locals(locals, is_names) } else { locals }
       let yes_tys = flat_shadow_known_tys(known_tys, is_names)
-      flat_stmts_safe(tc_opt, env, yes_tys, yes, yes_targets, check_ret, yes_rc, yes_locals, syn_methods~) &&
+      flat_stmts_safe(tc, env, yes_tys, yes, yes_targets, check_ret, yes_rc, yes_locals) &&
         (match no_opt {
-          Some(ne) => flat_expr_safe(tc_opt, env, known_tys, ne, targets, check_ret, ret_cand, locals, syn_methods~)
+          Some(ne) => flat_expr_safe(tc, env, known_tys, ne, targets, check_ret, ret_cand, locals)
           None => true
         })
     }
     EMatch(scrut, arms, _) => {
-      if !flat_expr_safe(tc_opt, env, known_tys, scrut, targets, check_ret, ret_cand, locals, syn_methods~) { return false }
+      if !flat_expr_safe(tc, env, known_tys, scrut, targets, check_ret, ret_cand, locals) { return false }
       for arm in arms {
         let pnames : Array[String] = []
         mg_pat_collect_names(arm.pat, pnames)
@@ -11766,7 +11643,7 @@ fn flat_expr_safe(
         let mut arm_tys = flat_shadow_known_tys(known_tys, pnames)
         match arm.guard_expr {
           Some(ge) => {
-            if !flat_expr_safe(tc_opt, env, arm_tys, ge, rem, check_ret, arm_rc, arm_locals, syn_methods~) { return false }
+            if !flat_expr_safe(tc, env, arm_tys, ge, rem, check_ret, arm_rc, arm_locals) { return false }
             let g_names = flat_cond_is_names(ge)
             if g_names.length() > 0 {
               rem = flat_filter_targets(rem, g_names)
@@ -11777,7 +11654,7 @@ fn flat_expr_safe(
           }
           None => ()
         }
-        if !flat_expr_safe(tc_opt, env, arm_tys, arm.body, rem, check_ret, arm_rc, arm_locals, syn_methods~) { return false }
+        if !flat_expr_safe(tc, env, arm_tys, arm.body, rem, check_ret, arm_rc, arm_locals) { return false }
       }
       true
     }
@@ -11789,7 +11666,7 @@ fn flat_expr_safe(
 /// When `check_ret == true`, every `SReturn` must return `EIdent(ret_cand)` (while unshadowed)
 /// or a fresh flat init; shadowing `ret_cand` clears `ret_cand` while keeping `check_ret = true`.
 fn flat_stmt_safe(
-  tc_opt : Option[TypeChecker],
+  tc : TypeChecker,
   env : Option[Env],
   known_tys : Map[String, Ty],
   s : Stmt,
@@ -11797,36 +11674,35 @@ fn flat_stmt_safe(
   check_ret : Bool,
   ret_cand : String,
   locals : Array[String],
-  syn_methods~ : Option[(String, Array[String])] = None,
 ) -> Bool {
   if !check_ret && targets.length() == 0 { return true }
   match s {
     SLet(_, _, _, init, _) | SLetTuple(_, _, init, _) =>
-      flat_expr_safe(tc_opt, env, known_tys, init, targets, check_ret, ret_cand, locals, syn_methods~)
+      flat_expr_safe(tc, env, known_tys, init, targets, check_ret, ret_cand, locals)
     SAssign(lhs, rhs, _) | SCompoundAssign(_, lhs, rhs, _) => {
       let lhs_ok = match lhs {
         EIdent(n, _) if str_arr_contains(targets, n) => false
         EIndex(EIdent(n, _), idx, _) if str_arr_contains(targets, n) =>
-          flat_expr_safe(tc_opt, env, known_tys, idx, targets, check_ret, ret_cand, locals, syn_methods~)
-        _ => flat_expr_safe(tc_opt, env, known_tys, lhs, targets, check_ret, ret_cand, locals, syn_methods~)
+          flat_expr_safe(tc, env, known_tys, idx, targets, check_ret, ret_cand, locals)
+        _ => flat_expr_safe(tc, env, known_tys, lhs, targets, check_ret, ret_cand, locals)
       }
-      lhs_ok && flat_expr_safe(tc_opt, env, known_tys, rhs, targets, check_ret, ret_cand, locals, syn_methods~)
+      lhs_ok && flat_expr_safe(tc, env, known_tys, rhs, targets, check_ret, ret_cand, locals)
     }
     SGuard(cond, body, _) =>
-      flat_expr_safe(tc_opt, env, known_tys, cond, targets, check_ret, ret_cand, locals, syn_methods~) &&
-        flat_stmts_safe(tc_opt, env, known_tys, body, targets, check_ret, ret_cand, locals, syn_methods~)
+      flat_expr_safe(tc, env, known_tys, cond, targets, check_ret, ret_cand, locals) &&
+        flat_stmts_safe(tc, env, known_tys, body, targets, check_ret, ret_cand, locals)
     SWhile(cond, body, _) => {
-      if !flat_expr_safe(tc_opt, env, known_tys, cond, targets, check_ret, ret_cand, locals, syn_methods~) { return false }
+      if !flat_expr_safe(tc, env, known_tys, cond, targets, check_ret, ret_cand, locals) { return false }
       let is_names = flat_cond_is_names(cond)
       let b_targets = flat_filter_targets(targets, is_names)
       let b_rc = if ret_cand != "" && str_arr_contains(is_names, ret_cand) { "" } else { ret_cand }
       let b_locals = if check_ret { flat_extend_locals(locals, is_names) } else { locals }
       let b_tys = flat_shadow_known_tys(known_tys, is_names)
-      flat_stmts_safe(tc_opt, env, b_tys, body, b_targets, check_ret, b_rc, b_locals, syn_methods~)
+      flat_stmts_safe(tc, env, b_tys, body, b_targets, check_ret, b_rc, b_locals)
     }
-    SBenchLoop(body, _) => flat_stmts_safe(tc_opt, env, known_tys, body, targets, check_ret, ret_cand, locals, syn_methods~)
+    SBenchLoop(body, _) => flat_stmts_safe(tc, env, known_tys, body, targets, check_ret, ret_cand, locals)
     SFor(init_s, cond, step_s, body, _) => {
-      if !flat_stmt_safe(tc_opt, env, known_tys, init_s, targets, check_ret, ret_cand, locals, syn_methods~) { return false }
+      if !flat_stmt_safe(tc, env, known_tys, init_s, targets, check_ret, ret_cand, locals) { return false }
       let sh : Array[String] = match init_s {
         SLet(n, _, _, _, _) => [n]
         SLetTuple(ns, _, _, _) => ns
@@ -11836,13 +11712,13 @@ fn flat_stmt_safe(
       let next_rc = if ret_cand != "" && str_arr_contains(sh, ret_cand) { "" } else { ret_cand }
       let next_locals = if check_ret { flat_extend_locals(locals, sh) } else { locals }
       let next_tys = flat_shadow_known_tys(known_tys, sh)
-      flat_expr_safe(tc_opt, env, next_tys, cond, rem, check_ret, next_rc, next_locals, syn_methods~) &&
-        flat_stmt_safe(tc_opt, env, next_tys, step_s, rem, check_ret, next_rc, next_locals, syn_methods~) &&
-        flat_stmts_safe(tc_opt, env, next_tys, body, rem, check_ret, next_rc, next_locals, syn_methods~)
+      flat_expr_safe(tc, env, next_tys, cond, rem, check_ret, next_rc, next_locals) &&
+        flat_stmt_safe(tc, env, next_tys, step_s, rem, check_ret, next_rc, next_locals) &&
+        flat_stmts_safe(tc, env, next_tys, body, rem, check_ret, next_rc, next_locals)
     }
     SForRange(vn, s_e, e_e, _, body, _) => {
-      if !flat_expr_safe(tc_opt, env, known_tys, s_e, targets, check_ret, ret_cand, locals, syn_methods~) ||
-        !flat_expr_safe(tc_opt, env, known_tys, e_e, targets, check_ret, ret_cand, locals, syn_methods~) {
+      if !flat_expr_safe(tc, env, known_tys, s_e, targets, check_ret, ret_cand, locals) ||
+        !flat_expr_safe(tc, env, known_tys, e_e, targets, check_ret, ret_cand, locals) {
         return false
       }
       let sh = [vn]
@@ -11850,42 +11726,42 @@ fn flat_stmt_safe(
       let next_rc = if ret_cand == vn { "" } else { ret_cand }
       let next_locals = if check_ret { flat_extend_locals(locals, sh) } else { locals }
       let next_tys = flat_shadow_known_tys(known_tys, sh)
-      flat_stmts_safe(tc_opt, env, next_tys, body, rem, check_ret, next_rc, next_locals, syn_methods~)
+      flat_stmts_safe(tc, env, next_tys, body, rem, check_ret, next_rc, next_locals)
     }
     SForIn(idx_n, vn, iter_e, body, _) => {
-      if !flat_expr_safe(tc_opt, env, known_tys, iter_e, targets, check_ret, ret_cand, locals, syn_methods~) { return false }
+      if !flat_expr_safe(tc, env, known_tys, iter_e, targets, check_ret, ret_cand, locals) { return false }
       let sh = [idx_n, vn]
       let rem = flat_filter_targets(targets, sh)
       let next_rc = if ret_cand != "" && str_arr_contains(sh, ret_cand) { "" } else { ret_cand }
       let next_locals = if check_ret { flat_extend_locals(locals, sh) } else { locals }
       let next_tys = flat_shadow_known_tys(known_tys, sh)
-      flat_stmts_safe(tc_opt, env, next_tys, body, rem, check_ret, next_rc, next_locals, syn_methods~)
+      flat_stmts_safe(tc, env, next_tys, body, rem, check_ret, next_rc, next_locals)
     }
     SReturn(opt, _) =>
       if check_ret {
         match opt {
           Some(EIdent(n, _)) => ret_cand != "" && n == ret_cand
-          Some(e) => flat_expr_is_fresh_init(tc_opt, env, known_tys, e, ret_cand, locals)
+          Some(e) => flat_expr_is_fresh_init(tc, env, known_tys, e, ret_cand, locals)
           None => false
         }
       } else {
         match opt {
-          Some(e) => flat_expr_safe(tc_opt, env, known_tys, e, targets, false, "", locals, syn_methods~)
+          Some(e) => flat_expr_safe(tc, env, known_tys, e, targets, false, "", locals)
           None => true
         }
       }
     SDebugAssert(c, m, _) =>
-      flat_expr_safe(tc_opt, env, known_tys, c, targets, check_ret, ret_cand, locals, syn_methods~) &&
-        flat_expr_safe(tc_opt, env, known_tys, m, targets, check_ret, ret_cand, locals, syn_methods~)
+      flat_expr_safe(tc, env, known_tys, c, targets, check_ret, ret_cand, locals) &&
+        flat_expr_safe(tc, env, known_tys, m, targets, check_ret, ret_cand, locals)
     SExpr(e, _) =>
-      flat_expr_safe(tc_opt, env, known_tys, e, targets, check_ret, ret_cand, locals, syn_methods~)
+      flat_expr_safe(tc, env, known_tys, e, targets, check_ret, ret_cand, locals)
     SBreak(_) | SContinue(_) => true
   }
 }
 
 ///|
 fn flat_stmts_safe(
-  tc_opt : Option[TypeChecker],
+  tc : TypeChecker,
   env : Option[Env],
   known_tys : Map[String, Ty],
   stmts : Array[Stmt],
@@ -11894,7 +11770,6 @@ fn flat_stmts_safe(
   ret_cand : String,
   locals : Array[String],
   top_cand_must_survive~ : Bool = false,
-  syn_methods~ : Option[(String, Array[String])] = None,
 ) -> Bool {
   let mut cur = targets
   let mut rc = ret_cand
@@ -11902,7 +11777,7 @@ fn flat_stmts_safe(
   let mut locals_owned = false
   let mut cur_tys = known_tys
   for s in stmts {
-    if !flat_stmt_safe(tc_opt, env, cur_tys, s, cur, check_ret, rc, cur_locals, syn_methods~) { return false }
+    if !flat_stmt_safe(tc, env, cur_tys, s, cur, check_ret, rc, cur_locals) { return false }
     let sh : Array[String] = match s {
       SLet(n, _, _, _, _) => [n]
       SLetTuple(ns, _, _, _) => ns
@@ -11927,7 +11802,7 @@ fn flat_stmts_safe(
 
 ///|
 fn flat_expr_is_fresh_init(
-  tc_opt : Option[TypeChecker],
+  tc : TypeChecker,
   env : Option[Env],
   known_tys : Map[String, Ty],
   e : Expr,
@@ -11937,31 +11812,26 @@ fn flat_expr_is_fresh_init(
   match e {
     EArrayLit(es, _) => {
       for x in es {
-        if !flat_expr_safe(tc_opt, env, known_tys, x, [], true, ret_cand, locals) { return false }
+        if !flat_expr_safe(tc, env, known_tys, x, [], true, ret_cand, locals) { return false }
       }
       true
     }
     ECall(callee, args, _) => {
       let callee_ok = match callee {
         EPath(q, m, _) => {
-          let pkg_alias = match tc_opt { Some(tc) => tc_is_imported_pkg_alias(tc, q); None => false }
-          !pkg_alias && (
+          !tc_is_imported_pkg_alias(tc, q) && (
             (q == "Bytes" && (m == "new" || m == "with_capacity" || m == "from_array" || m == "from_fixed_array" || m == "from_string")) ||
               (q == "StringBuilder" && (m == "new" || m == "with_capacity")) ||
               (q == "Array" && (m == "new" || m == "with_capacity")) ||
               (q == "FixedArray" && (m == "make" || m == "from_array"))
           )
         }
-        EIdent(fn_name, _) if !str_arr_contains(locals, fn_name) =>
-          match tc_opt {
-            Some(tc) => fn_returns_verify_fresh(tc, fn_name)
-            None => true
-          }
+        EIdent(fn_name, _) if !str_arr_contains(locals, fn_name) => fn_returns_verify_fresh(tc, fn_name)
         _ => false
       }
       if !callee_ok { return false }
       for a in args {
-        if !flat_expr_safe(tc_opt, env, known_tys, a, [], true, ret_cand, locals) { return false }
+        if !flat_expr_safe(tc, env, known_tys, a, [], true, ret_cand, locals) { return false }
       }
       true
     }
@@ -11971,11 +11841,10 @@ fn flat_expr_is_fresh_init(
 
 ///|
 fn flat_body_returns_fresh(
-  tc_opt : Option[TypeChecker],
+  tc : TypeChecker,
   fd : FnDecl,
   param_known_tys : Map[String, Ty],
   ret_ty : Ty,
-  syn_methods~ : Option[(String, Array[String])] = None,
 ) -> Bool {
   let body = fd.body
   if body.length() == 0 { return false }
@@ -12017,11 +11886,11 @@ fn flat_body_returns_fresh(
       }
       i = i + 1
     }
-    if flat_expr_is_fresh_init(tc_opt, None, prefix_tys, last_e, "", prefix_locals) {
+    if flat_expr_is_fresh_init(tc, None, prefix_tys, last_e, "", prefix_locals) {
       let prefix : Array[Stmt] = []
       i = 0
       while i + 1 < body.length() { prefix.push(body[i]); i = i + 1 }
-      if flat_stmts_safe(tc_opt, None, param_known_tys, prefix, [], true, "", locals) { return true }
+      if flat_stmts_safe(tc, None, param_known_tys, prefix, [], true, "", locals) { return true }
     }
     return false
   }
@@ -12035,7 +11904,7 @@ fn flat_body_returns_fresh(
     match body[i] {
       SLet(n, _, _, init, _) => {
         if n == ret_name {
-          if flat_expr_is_fresh_init(tc_opt, None, cur_tys, init, "", prior_locals) {
+          if flat_expr_is_fresh_init(tc, None, cur_tys, init, "", prior_locals) {
             let_idx = i
             after_locals = prior_locals.copy()
             after_locals.push(n)
@@ -12069,27 +11938,21 @@ fn flat_body_returns_fresh(
   while i < let_idx { before.push(body[i]); i = i + 1 }
   i = let_idx + 1
   while i + 1 < body.length() { after.push(body[i]); i = i + 1 }
-  let after_tys = if tc_opt is Some(_) {
-    let m : Map[String, Ty] = Map([])
-    for k in after_base_tys.keys() {
-      match after_base_tys.get(k) { Some(t) => m.set(k, t); None => () }
-    }
-    m.set(ret_name, ret_ty)
-    m
-  } else {
-    after_base_tys
+  let after_tys : Map[String, Ty] = Map([])
+  for k in after_base_tys.keys() {
+    match after_base_tys.get(k) { Some(t) => after_tys.set(k, t); None => () }
   }
-  flat_stmts_safe(tc_opt, None, param_known_tys, before, [], true, "", locals) &&
-    flat_stmts_safe(tc_opt, None, after_tys, after, [ret_name], true, ret_name, after_locals, top_cand_must_survive=true, syn_methods~)
+  after_tys.set(ret_name, ret_ty)
+  flat_stmts_safe(tc, None, param_known_tys, before, [], true, "", locals) &&
+    flat_stmts_safe(tc, None, after_tys, after, [ret_name], true, ret_name, after_locals, top_cand_must_survive=true)
 }
 
 ///|
 fn flat_body_preserves_param(
-  tc_opt : Option[TypeChecker],
+  tc : TypeChecker,
   fd : FnDecl,
   idx : Int,
   param_known_tys : Map[String, Ty],
-  syn_methods~ : Option[(String, Array[String])] = None,
 ) -> Bool {
   let pname = fd.params[idx].name
   for p in fd.params {
@@ -12118,7 +11981,7 @@ fn flat_body_preserves_param(
         }
       }
       _ => {
-        if !flat_stmt_safe(tc_opt, None, cur_tys, s, targets, false, "", [], syn_methods~) { return false }
+        if !flat_stmt_safe(tc, None, cur_tys, s, targets, false, "", []) { return false }
         let sh : Array[String] = match s {
           SLet(n, _, _, _, _) => if str_arr_contains(targets, n) || cur_tys.contains(n) { [n] } else { [] }
           SLetTuple(ns, _, _, _) => ns
@@ -12133,644 +11996,6 @@ fn flat_body_preserves_param(
     }
   }
   true
-}
-
-///|
-struct AstHash {
-  mut h1 : Int64
-  mut h2 : Int64
-}
-
-///|
-fn ah_mix(h : AstHash, v : Int64) -> Unit {
-  h.h1 = (h.h1 ^ v) * 1099511628211L
-  h.h2 = (h.h2 ^ (v + 7809847782465536322L)) * (-4417276706812531889L)
-}
-
-///|
-fn ah_bool(h : AstHash, b : Bool) -> Unit {
-  ah_mix(h, if b { 1L } else { 0L })
-}
-
-///|
-fn ah_str(h : AstHash, s : String) -> Unit {
-  let n = s.length()
-  ah_mix(h, 83L)
-  ah_mix(h, n.to_int64())
-  let mut i = 0
-  while i < n {
-    ah_mix(h, s.code_unit_at(i).to_int64())
-    i = i + 1
-  }
-}
-
-///|
-fn ah_type(h : AstHash, t : TypeExpr) -> Unit {
-  match t {
-    TyName(n, args, _) => {
-      ah_mix(h, 1L); ah_str(h, n); ah_mix(h, args.length().to_int64())
-      for a in args { ah_type(h, a) }
-    }
-    TyFn(ps, ret, _) => {
-      ah_mix(h, 2L); ah_mix(h, ps.length().to_int64())
-      for p in ps { ah_type(h, p) }
-      ah_type(h, ret)
-    }
-    TyTuple(es, _) => {
-      ah_mix(h, 3L); ah_mix(h, es.length().to_int64())
-      for e in es { ah_type(h, e) }
-    }
-    TyDynTrait(n, _) => { ah_mix(h, 4L); ah_str(h, n) }
-    TyMissing(_) => ah_mix(h, 5L)
-  }
-}
-
-///|
-fn ah_pat(h : AstHash, p : Pattern) -> Unit {
-  match p {
-    PWild(_) => ah_mix(h, 10L)
-    PIdent(n, _) => { ah_mix(h, 11L); ah_str(h, n) }
-    PBool(b, _) => { ah_mix(h, 12L); ah_bool(h, b) }
-    PInt(s, _) => { ah_mix(h, 13L); ah_str(h, s) }
-    PString(s, _) => { ah_mix(h, 14L); ah_str(h, s) }
-    PChar(s, _) => { ah_mix(h, 15L); ah_str(h, s) }
-    PVariant(en, vn, ps, rest, _) => {
-      ah_mix(h, 16L); ah_str(h, en); ah_str(h, vn); ah_bool(h, rest)
-      ah_mix(h, ps.length().to_int64())
-      for sp in ps { ah_pat(h, sp) }
-    }
-    PTuple(ps, _) => {
-      ah_mix(h, 17L); ah_mix(h, ps.length().to_int64())
-      for sp in ps { ah_pat(h, sp) }
-    }
-  }
-}
-
-///|
-fn ah_param(h : AstHash, p : Param) -> Unit {
-  ah_str(h, p.name)
-  ah_bool(h, p.is_mut)
-  ah_bool(h, p.is_into)
-  ah_bool(h, p.is_move)
-  ah_mix(h, p.label_kind.to_int64())
-  ah_type(h, p.ty)
-  ah_opt_expr(h, p.default_expr)
-}
-
-///|
-fn ah_opt_expr(h : AstHash, opt : Option[Expr]) -> Unit {
-  match opt {
-    Some(e) => { ah_mix(h, 21L); ah_expr(h, e) }
-    None => ah_mix(h, 20L)
-  }
-}
-
-///|
-fn ah_stmts(h : AstHash, stmts : Array[Stmt]) -> Unit {
-  ah_mix(h, stmts.length().to_int64())
-  for s in stmts { ah_stmt(h, s) }
-}
-
-///|
-fn ah_exprs(h : AstHash, es : Array[Expr]) -> Unit {
-  ah_mix(h, es.length().to_int64())
-  for e in es { ah_expr(h, e) }
-}
-
-///|
-fn ah_stmt(h : AstHash, s : Stmt) -> Unit {
-  match s {
-    SLet(n, is_mut, ty, init, _) => {
-      ah_mix(h, 30L); ah_str(h, n); ah_bool(h, is_mut); ah_type(h, ty); ah_expr(h, init)
-    }
-    SLetTuple(ns, ty, init, _) => {
-      ah_mix(h, 31L); ah_mix(h, ns.length().to_int64())
-      for n in ns { ah_str(h, n) }
-      ah_type(h, ty); ah_expr(h, init)
-    }
-    SAssign(l, r, _) => { ah_mix(h, 32L); ah_expr(h, l); ah_expr(h, r) }
-    SCompoundAssign(op, l, r, _) => { ah_mix(h, 33L); ah_str(h, op); ah_expr(h, l); ah_expr(h, r) }
-    SGuard(c, body, _) => { ah_mix(h, 34L); ah_expr(h, c); ah_stmts(h, body) }
-    SWhile(c, body, _) => { ah_mix(h, 35L); ah_expr(h, c); ah_stmts(h, body) }
-    SBenchLoop(body, _) => { ah_mix(h, 36L); ah_stmts(h, body) }
-    SFor(is_, c, ss, body, _) => {
-      ah_mix(h, 37L); ah_stmt(h, is_); ah_expr(h, c); ah_stmt(h, ss); ah_stmts(h, body)
-    }
-    SForRange(vn, se, ee, incl, body, _) => {
-      ah_mix(h, 38L); ah_str(h, vn); ah_bool(h, incl); ah_expr(h, se); ah_expr(h, ee); ah_stmts(h, body)
-    }
-    SForIn(in_, vn, ie, body, _) => {
-      ah_mix(h, 39L); ah_str(h, in_); ah_str(h, vn); ah_expr(h, ie); ah_stmts(h, body)
-    }
-    SReturn(opt, _) => { ah_mix(h, 40L); ah_opt_expr(h, opt) }
-    SBreak(_) => ah_mix(h, 41L)
-    SContinue(_) => ah_mix(h, 42L)
-    SDebugAssert(c, m, _) => { ah_mix(h, 43L); ah_expr(h, c); ah_expr(h, m) }
-    SExpr(e, _) => { ah_mix(h, 44L); ah_expr(h, e) }
-  }
-}
-
-///|
-fn ah_expr(h : AstHash, e : Expr) -> Unit {
-  match e {
-    EInt(s, _) => { ah_mix(h, 60L); ah_str(h, s) }
-    EInt64(s, _) => { ah_mix(h, 61L); ah_str(h, s) }
-    EUInt(s, _) => { ah_mix(h, 62L); ah_str(h, s) }
-    EUInt64(s, _) => { ah_mix(h, 63L); ah_str(h, s) }
-    EDouble(s, _) => { ah_mix(h, 64L); ah_str(h, s) }
-    EFloat(s, _) => { ah_mix(h, 65L); ah_str(h, s) }
-    EBool(b, _) => { ah_mix(h, 66L); ah_bool(h, b) }
-    EByte(s, _) => { ah_mix(h, 67L); ah_str(h, s) }
-    EChar(s, _) => { ah_mix(h, 68L); ah_str(h, s) }
-    EString(s, _) => { ah_mix(h, 69L); ah_str(h, s) }
-    EIdent(s, _) => { ah_mix(h, 70L); ah_str(h, s) }
-    EPath(q, m, _) => { ah_mix(h, 71L); ah_str(h, q); ah_str(h, m) }
-    EDotVariant(n, es, _) => { ah_mix(h, 72L); ah_str(h, n); ah_exprs(h, es) }
-    EUnary(op, x, _) => { ah_mix(h, 73L); ah_str(h, op); ah_expr(h, x) }
-    EBinary(op, l, r, _) => { ah_mix(h, 74L); ah_str(h, op); ah_expr(h, l); ah_expr(h, r) }
-    ECall(c, args, _) => { ah_mix(h, 75L); ah_expr(h, c); ah_exprs(h, args) }
-    EField(obj, f, _) => { ah_mix(h, 76L); ah_expr(h, obj); ah_str(h, f) }
-    EMethodCall(obj, m, args, _) => { ah_mix(h, 77L); ah_expr(h, obj); ah_str(h, m); ah_exprs(h, args) }
-    EIndex(l, r, _) => { ah_mix(h, 78L); ah_expr(h, l); ah_expr(h, r) }
-    EArrayLit(es, _) => { ah_mix(h, 79L); ah_exprs(h, es) }
-    EStructLit(n, sp_opt, fields, _) => {
-      ah_mix(h, 80L); ah_str(h, n); ah_opt_expr(h, sp_opt); ah_mix(h, fields.length().to_int64())
-      for f in fields { ah_str(h, f.name); ah_expr(h, f.value) }
-    }
-    ETuple(es, _) => { ah_mix(h, 81L); ah_exprs(h, es) }
-    EBlock(stmts, _) => { ah_mix(h, 82L); ah_stmts(h, stmts) }
-    EIf(c, yes, no_opt, _) => { ah_mix(h, 83L); ah_expr(h, c); ah_stmts(h, yes); ah_opt_expr(h, no_opt) }
-    EMatch(sc, arms, _) => {
-      ah_mix(h, 84L); ah_expr(h, sc); ah_mix(h, arms.length().to_int64())
-      for arm in arms {
-        ah_pat(h, arm.pat); ah_opt_expr(h, arm.guard_expr); ah_expr(h, arm.body); ah_mix(h, arm.or_group.to_int64())
-      }
-    }
-    EIs(x, p, _) => { ah_mix(h, 85L); ah_expr(h, x); ah_pat(h, p) }
-    EClosure(ps, ret, body, _) => {
-      ah_mix(h, 86L); ah_mix(h, ps.length().to_int64())
-      for p in ps { ah_param(h, p) }
-      ah_type(h, ret); ah_stmts(h, body)
-    }
-    EScope(l, r, _) => { ah_mix(h, 87L); ah_expr(h, l); ah_expr(h, r) }
-    ESpawn(l, r, _) => { ah_mix(h, 88L); ah_expr(h, l); ah_expr(h, r) }
-    EMove(x, _) => { ah_mix(h, 89L); ah_expr(h, x) }
-    EAs(x, ty, _) => { ah_mix(h, 90L); ah_expr(h, x); ah_type(h, ty) }
-    ETry(x, _) => { ah_mix(h, 91L); ah_expr(h, x) }
-    EInterp(es, _) => { ah_mix(h, 92L); ah_exprs(h, es) }
-    ENamedArg(label, shorthand, x, _) => { ah_mix(h, 93L); ah_str(h, label); ah_bool(h, shorthand); ah_expr(h, x) }
-    EMutArg(x, _) => { ah_mix(h, 94L); ah_expr(h, x) }
-    EUnit(_) => ah_mix(h, 95L)
-  }
-}
-
-///|
-fn ah_sm64(x0 : Int64) -> Int64 {
-  let mut x = (x0 ^ ((x0 >> 30) & 17179869183L)) * (-4658895280553007687L)
-  x = (x ^ ((x >> 27) & 137438953471L)) * (-7723592293110705685L)
-  x ^ ((x >> 31) & 8589934591L)
-}
-
-///|
-fn ah_write_hex64(sb : StringBuilder, x : Int64) -> Unit {
-  let mut sh = 60
-  while sh >= 0 {
-    sb.write_char(hex_digit(((x >> sh.to_int64()) & 15L).to_int()))
-    sh = sh - 4
-  }
-}
-
-///|
-fn flat_decl_body_hash_tag(fd : FnDecl) -> String {
-  let h = AstHash::{ h1: -3750763034362895579L, h2: -7046029254386353131L }
-  ah_bool(h, fd.is_unsafe)
-  ah_bool(h, fd.is_into)
-  ah_bool(h, fd.is_verify)
-  ah_bool(h, fd.is_verify_opaque)
-  ah_mix(h, fd.params.length().to_int64())
-  for p in fd.params { ah_param(h, p) }
-  ah_type(h, fd.ret_ty)
-  ah_stmts(h, fd.body)
-  let o1 = ah_sm64(h.h1 ^ (h.h2 * (-7046029254386353131L)))
-  let o2 = ah_sm64(h.h2 ^ o1)
-  let sb = StringBuilder()
-  sb.write_string("vb:")
-  ah_write_hex64(sb, o1)
-  ah_write_hex64(sb, o2)
-  sb.to_string()
-}
-
-///|
-struct FlatMaskCtx {
-  mut alive : Int64
-  mut alias_used : Int64
-  rec : Bool
-  rec_pis : Array[Int]
-  rec_ms : Array[String]
-}
-
-///|
-fn fmp_bit_of(names : Array[String], bits : Array[Int64], alive : Int64, n : String) -> Int64 {
-  let mut i = 0
-  while i < names.length() {
-    if names[i] == n {
-      let b = bits[i]
-      return if (alive & b) != 0L { b } else { 0L }
-    }
-    i = i + 1
-  }
-  0L
-}
-
-///|
-fn fmp_kill(ctx : FlatMaskCtx, bit : Int64) -> Unit {
-  if bit != 0L { ctx.alive = ctx.alive & (-1L ^ bit) }
-}
-
-///|
-fn fmp_shadow(names : Array[String], bits : Array[Int64], sh : Array[String]) -> (Array[String], Array[Int64]) {
-  if sh.length() == 0 || names.length() == 0 { return (names, bits) }
-  let mut hit = false
-  let mut i = 0
-  while i < names.length() {
-    if str_arr_contains(sh, names[i]) { hit = true; break }
-    i = i + 1
-  }
-  if !hit { return (names, bits) }
-  let nn : Array[String] = []
-  let nb : Array[Int64] = []
-  i = 0
-  while i < names.length() {
-    if !str_arr_contains(sh, names[i]) { nn.push(names[i]); nb.push(bits[i]) }
-    i = i + 1
-  }
-  (nn, nb)
-}
-
-///|
-fn fmp_names_for_bit(names : Array[String], bits : Array[Int64], bit : Int64) -> Array[String] {
-  let out : Array[String] = []
-  let mut i = 0
-  while i < names.length() {
-    if bits[i] == bit { out.push(names[i]) }
-    i = i + 1
-  }
-  out
-}
-
-///|
-fn fmp_bit_to_pi(bit : Int64) -> Int {
-  let mut pi = 0
-  while pi < 63 {
-    if ((bit >> pi.to_int64()) & 1L) != 0L { return pi }
-    pi = pi + 1
-  }
-  -1
-}
-
-///|
-fn fmp_expr(ctx : FlatMaskCtx, names : Array[String], bits : Array[Int64], e : Expr) -> Unit {
-  if ctx.alive == 0L || names.length() == 0 { return }
-  match e {
-    EIdent(n, _) => fmp_kill(ctx, fmp_bit_of(names, bits, ctx.alive, n))
-    EClosure(params, _, body, _) => {
-      let pnames : Array[String] = []
-      for p in params { pnames.push(p.name) }
-      let mut i = 0
-      while i < names.length() {
-        let b = bits[i]
-        if (ctx.alive & b) != 0L && !str_arr_contains(pnames, names[i]) &&
-          flat_stmts_mention_any(body, [names[i]]) {
-          fmp_kill(ctx, b)
-        }
-        i = i + 1
-      }
-    }
-    EIndex(obj, idx, _) => {
-      match obj {
-        EIdent(n, _) if fmp_bit_of(names, bits, ctx.alive, n) != 0L => {
-          fmp_expr(ctx, names, bits, idx)
-          return
-        }
-        _ => ()
-      }
-      fmp_expr(ctx, names, bits, obj)
-      fmp_expr(ctx, names, bits, idx)
-    }
-    EMethodCall(obj, mname, args, _) => {
-      let recv = match obj {
-        EIdent(n, _) => fmp_bit_of(names, bits, ctx.alive, n)
-        _ => 0L
-      }
-      if recv == 0L {
-        fmp_expr(ctx, names, bits, obj)
-      } else if !flat_method_is_non_view_syn(mname) {
-        fmp_kill(ctx, recv)
-      } else if ctx.rec {
-        ctx.rec_pis.push(fmp_bit_to_pi(recv))
-        ctx.rec_ms.push(mname)
-      }
-      // A distinct blit destination is safe. An alias of the receiver still
-      // counts as passing that receiver to its own method.
-      let mut ai = 0
-      if mname == "blit_to" && args.length() > 0 {
-        let dst = match args[0] {
-          EIdent(n, _) | ENamedArg(_, _, EIdent(n, _), _) => fmp_bit_of(names, bits, ctx.alive, n)
-          _ => 0L
-        }
-        if dst != 0L && dst != recv { ai = 1 }
-      }
-      while ai < args.length() { fmp_expr(ctx, names, bits, args[ai]); ai = ai + 1 }
-    }
-    ECall(callee, args, _) => {
-      fmp_expr(ctx, names, bits, callee)
-      let callee_ok = match callee { EIdent(_, _) | EPath(_, _, _) => true; _ => false }
-      let mut ai = 0
-      while ai < args.length() {
-        let a = args[ai]
-        if callee_ok {
-          let dn = flat_direct_arg_name(a)
-          let db = if dn != "" { fmp_bit_of(names, bits, ctx.alive, dn) } else { 0L }
-          if db != 0L {
-            let dnames = fmp_names_for_bit(names, bits, db)
-            let mut aj = 0
-            while aj < args.length() {
-              if aj != ai && flat_expr_mentions_any(args[aj], dnames) {
-                fmp_kill(ctx, db)
-                break
-              }
-              aj = aj + 1
-            }
-            ai = ai + 1
-            continue
-          }
-        }
-        fmp_expr(ctx, names, bits, a)
-        ai = ai + 1
-      }
-    }
-    EMove(x, _) | EUnary(_, x, _) | EField(x, _, _) | EIs(x, _, _) | EAs(x, _, _)
-    | ETry(x, _) | ENamedArg(_, _, x, _) | EMutArg(x, _) => fmp_expr(ctx, names, bits, x)
-    EBinary(op, l, r, _) => {
-      fmp_expr(ctx, names, bits, l)
-      if op == "&&" {
-        let (rn, rb) = fmp_shadow(names, bits, flat_cond_is_names(l))
-        fmp_expr(ctx, rn, rb, r)
-      } else {
-        fmp_expr(ctx, names, bits, r)
-      }
-    }
-    EScope(l, r, _) | ESpawn(l, r, _) => { fmp_expr(ctx, names, bits, l); fmp_expr(ctx, names, bits, r) }
-    EDotVariant(_, es, _) | EArrayLit(es, _) | ETuple(es, _) | EInterp(es, _) => {
-      for x in es { fmp_expr(ctx, names, bits, x) }
-    }
-    EStructLit(_, sp_opt, fields, _) => {
-      match sp_opt { Some(se) => fmp_expr(ctx, names, bits, se); None => () }
-      for f in fields { fmp_expr(ctx, names, bits, f.value) }
-    }
-    EBlock(stmts, _) => fmp_stmts(ctx, names, bits, stmts)
-    EIf(cond, yes, no_opt, _) => {
-      fmp_expr(ctx, names, bits, cond)
-      let (yn, yb) = fmp_shadow(names, bits, flat_cond_is_names(cond))
-      fmp_stmts(ctx, yn, yb, yes)
-      match no_opt { Some(ne) => fmp_expr(ctx, names, bits, ne); None => () }
-    }
-    EMatch(scrut, arms, _) => {
-      fmp_expr(ctx, names, bits, scrut)
-      for arm in arms {
-        let pnames : Array[String] = []
-        mg_pat_collect_names(arm.pat, pnames)
-        let (an0, ab0) = fmp_shadow(names, bits, pnames)
-        let mut an = an0
-        let mut ab = ab0
-        match arm.guard_expr {
-          Some(ge) => {
-            fmp_expr(ctx, an, ab, ge)
-            let (an1, ab1) = fmp_shadow(an, ab, flat_cond_is_names(ge))
-            an = an1
-            ab = ab1
-          }
-          None => ()
-        }
-        fmp_expr(ctx, an, ab, arm.body)
-      }
-    }
-    _ => ()
-  }
-}
-
-///|
-fn fmp_stmt(ctx : FlatMaskCtx, names : Array[String], bits : Array[Int64], s : Stmt) -> Unit {
-  if ctx.alive == 0L || names.length() == 0 { return }
-  match s {
-    SLet(_, _, _, init, _) | SLetTuple(_, _, init, _) => fmp_expr(ctx, names, bits, init)
-    SAssign(lhs, rhs, _) | SCompoundAssign(_, lhs, rhs, _) => {
-      match lhs {
-        EIndex(EIdent(n, _), idx, _) if fmp_bit_of(names, bits, ctx.alive, n) != 0L =>
-          fmp_expr(ctx, names, bits, idx)
-        _ => fmp_expr(ctx, names, bits, lhs)
-      }
-      fmp_expr(ctx, names, bits, rhs)
-    }
-    SGuard(cond, body, _) => { fmp_expr(ctx, names, bits, cond); fmp_stmts(ctx, names, bits, body) }
-    SWhile(cond, body, _) => {
-      fmp_expr(ctx, names, bits, cond)
-      let (bn, bb) = fmp_shadow(names, bits, flat_cond_is_names(cond))
-      fmp_stmts(ctx, bn, bb, body)
-    }
-    SBenchLoop(body, _) => fmp_stmts(ctx, names, bits, body)
-    SFor(init_s, cond, step_s, body, _) => {
-      fmp_stmt(ctx, names, bits, init_s)
-      let sh : Array[String] = match init_s {
-        SLet(n, _, _, _, _) => [n]
-        SLetTuple(ns, _, _, _) => ns
-        _ => []
-      }
-      let (nn, nb) = fmp_shadow(names, bits, sh)
-      fmp_expr(ctx, nn, nb, cond)
-      fmp_stmt(ctx, nn, nb, step_s)
-      fmp_stmts(ctx, nn, nb, body)
-    }
-    SForRange(vn, s_e, e_e, _, body, _) => {
-      fmp_expr(ctx, names, bits, s_e)
-      fmp_expr(ctx, names, bits, e_e)
-      let (nn, nb) = fmp_shadow(names, bits, [vn])
-      fmp_stmts(ctx, nn, nb, body)
-    }
-    SForIn(idx_n, vn, iter_e, body, _) => {
-      fmp_expr(ctx, names, bits, iter_e)
-      let (nn, nb) = fmp_shadow(names, bits, [idx_n, vn])
-      fmp_stmts(ctx, nn, nb, body)
-    }
-    SReturn(Some(e), _) | SExpr(e, _) => fmp_expr(ctx, names, bits, e)
-    SDebugAssert(c, m, _) => { fmp_expr(ctx, names, bits, c); fmp_expr(ctx, names, bits, m) }
-    _ => ()
-  }
-}
-
-///|
-fn fmp_stmts(ctx : FlatMaskCtx, names : Array[String], bits : Array[Int64], stmts : Array[Stmt]) -> Unit {
-  let mut cn = names
-  let mut cb = bits
-  for s in stmts {
-    if ctx.alive == 0L || cn.length() == 0 { return }
-    fmp_stmt(ctx, cn, cb, s)
-    let sh : Array[String] = match s {
-      SLet(n, _, _, _, _) => if fmp_bit_of(cn, cb, ctx.alive, n) != 0L { [n] } else { [] }
-      SLetTuple(ns, _, _, _) => ns
-      SGuard(c, _, _) => flat_cond_is_names(c)
-      _ => []
-    }
-    if sh.length() > 0 {
-      let (nn, nb) = fmp_shadow(cn, cb, sh)
-      cn = nn
-      cb = nb
-    }
-  }
-}
-
-///|
-fn flat_body_preserves_params_mask(fd : FnDecl, cand_mask : Int64, methods_out : Option[Array[String]]) -> Int64 {
-  if cand_mask == 0L { return 0L }
-  let seen_names : Array[String] = []
-  let mut dup = false
-  for p in fd.params {
-    if str_arr_contains(seen_names, p.name) { dup = true; break }
-    seen_names.push(p.name)
-  }
-  if dup {
-    let empty_tys : Map[String, Ty] = Map([])
-    let mut res : Int64 = 0L
-    let mut pi = 0
-    while pi < fd.params.length() && pi < 63 {
-      let bit = 1L << pi.to_int64()
-      if (cand_mask & bit) != 0L {
-        let cand_p : Array[String] = []
-        let syn = match methods_out { Some(_) => Some((pi.to_string() + ".", cand_p)); None => None }
-        if flat_body_preserves_param(None, fd, pi, empty_tys, syn_methods=syn) {
-          res = res | bit
-          match methods_out {
-            Some(out) => { for m in cand_p { if !str_arr_contains(out, m) { out.push(m) } } }
-            None => ()
-          }
-        }
-      }
-      pi = pi + 1
-    }
-    return res
-  }
-  let mut alive = cand_mask
-  let mut names : Array[String] = []
-  let mut bits : Array[Int64] = []
-  let orig_names : Array[String] = []
-  let orig_bits : Array[Int64] = []
-  let mut pi = 0
-  while pi < fd.params.length() && pi < 63 {
-    let bit = 1L << pi.to_int64()
-    if (alive & bit) != 0L {
-      let pn = fd.params[pi].name
-      let mut bad = false
-      for p2 in fd.params {
-        match p2.default_expr {
-          Some(de) if flat_expr_mentions_any(de, [pn]) => { bad = true; break }
-          _ => ()
-        }
-      }
-      if bad {
-        alive = alive & (-1L ^ bit)
-      } else {
-        names.push(pn); bits.push(bit)
-        orig_names.push(pn); orig_bits.push(bit)
-      }
-    }
-    pi = pi + 1
-  }
-  if alive == 0L { return 0L }
-  let ctx = FlatMaskCtx::{ alive: alive, alias_used: 0L, rec: methods_out is Some(_), rec_pis: [], rec_ms: [] }
-  for s in fd.body {
-    if ctx.alive == 0L || names.length() == 0 { break }
-    match s {
-      SLet(an, _, _, EIdent(pn, _), _) => {
-        let orig_b = fmp_bit_of(orig_names, orig_bits, ctx.alive, pn)
-        if orig_b != 0L && (ctx.alias_used & orig_b) == 0L && an != pn &&
-          fmp_bit_of(names, bits, ctx.alive, pn) == orig_b {
-          ctx.alias_used = ctx.alias_used | orig_b
-          let (sn, sb) = fmp_shadow(names, bits, [an])
-          names = sn.copy()
-          bits = sb.copy()
-          names.push(an)
-          bits.push(orig_b)
-        } else {
-          fmp_stmt(ctx, names, bits, s)
-          if fmp_bit_of(names, bits, ctx.alive, an) != 0L {
-            let (nn, nb) = fmp_shadow(names, bits, [an])
-            names = nn; bits = nb
-          }
-        }
-      }
-      _ => {
-        fmp_stmt(ctx, names, bits, s)
-        let sh : Array[String] = match s {
-          SLet(n, _, _, _, _) => if fmp_bit_of(names, bits, ctx.alive, n) != 0L { [n] } else { [] }
-          SLetTuple(ns, _, _, _) => ns
-          SGuard(c, _, _) => flat_cond_is_names(c)
-          _ => []
-        }
-        if sh.length() > 0 {
-          let (nn, nb) = fmp_shadow(names, bits, sh)
-          names = nn; bits = nb
-        }
-      }
-    }
-  }
-  match methods_out {
-    Some(out) => {
-      let mut mi = 0
-      while mi < ctx.rec_pis.length() {
-        let rpi = ctx.rec_pis[mi]
-        if ((ctx.alive >> rpi.to_int64()) & 1L) != 0L {
-          let key = rpi.to_string() + "." + ctx.rec_ms[mi]
-          if !str_arr_contains(out, key) { out.push(key) }
-        }
-        mi = mi + 1
-      }
-    }
-    None => ()
-  }
-  ctx.alive
-}
-
-///|
-fn tc_seed_unit_stub_vflat(
-  pkg : Package,
-  tc : TypeChecker,
-  cached_peff : Array[Array[String]],
-) -> Unit {
-  let mut fi = 0
-  while fi < pkg.files.length() {
-    let f = pkg.files[fi]
-    if f.is_unit_stub {
-      for d in f.decls {
-        match d {
-          DFn(fd) => tc.unit_stub_fns.set(stub_fn_key(fd), true)
-          _ => ()
-        }
-      }
-      if fi < cached_peff.length() {
-        for row in cached_peff[fi] {
-          match parse_vflat_peff_row(row) {
-            Some((name, fresh, mask, vpure)) => {
-              if fresh { tc.cached_vflat_fresh.set(name, true) }
-              if mask != 0L { tc.cached_vflat_preserve.set(name, mask) }
-              if vpure { tc.cached_vflat_pure.set(name, true) }
-            }
-            None => ()
-          }
-        }
-      }
-    }
-    fi = fi + 1
-  }
 }
 
 ///|
@@ -12793,61 +12018,39 @@ fn fn_has_self(fd : FnDecl) -> Bool {
 /// Whether the package function or static method (`Type::name`) `name` returns
 /// a value whose mutable storage nothing else reaches and no two parts share.
 fn fn_returns_verify_fresh(tc : TypeChecker, name : String) -> Bool {
-  if tc.unit_stub_fns.contains(name) {
-    return match tc.cached_vflat_fresh.get(name) { Some(v) => v; None => false }
-  }
-  match tc.verify_fresh_fn_cache.get(name) {
-    Some(3) => return true
-    Some(_) => return false
-    None => ()
-  }
   let info = match tc.fns.get(name) {
     Some(fi) => fi
     None => match tc.methods.get(name) { Some(mi) => mi; None => return false }
   }
-  if info.is_imported || info.decl.type_params.length() > 0 || fn_has_self(info.decl) {
-    tc.verify_fresh_fn_cache.set(name, 2)
-    return false
-  }
-  tc.verify_fresh_fn_cache.set(name, 1)
+  if info.is_imported || info.decl.type_params.length() > 0 || fn_has_self(info.decl) { return false }
+  fact_holds(tc, name + ":r")
+}
+
+///|
+fn fn_body_returns_fresh(tc : TypeChecker, info : FnInfo) -> Bool {
   let params = fn_known_param_tys(info)
-  let ok = ((ty_is_flat_verify_unique(tc, info.ret_ty) && flat_body_returns_fresh(Some(tc), info.decl, params, info.ret_ty)) ||
-    agg_fn_returns_fresh(tc, info.decl, params, info.ret_ty)) && !fn_hides_callee(Some(tc), info.decl)
-  tc.verify_fresh_fn_cache.set(name, if ok { 3 } else { 2 })
-  ok
+  ((ty_is_flat_verify_unique(tc, info.ret_ty) && flat_body_returns_fresh(tc, info.decl, params, info.ret_ty)) ||
+    agg_fn_returns_fresh(tc, info.decl, params, info.ret_ty)) && !fn_hides_callee(tc, info.decl)
 }
 
 ///|
 fn fn_preserves_flat_arg(tc : TypeChecker, name : String, idx : Int) -> Bool {
-  if idx < 0 || idx >= 63 { return false }
-  if tc.unit_stub_fns.contains(name) {
-    return match tc.cached_vflat_preserve.get(name) {
-      Some(mask) => ((mask >> idx.to_int64()) & 1L) != 0L
-      None => false
-    }
-  }
-  let key = name + "#" + idx.to_string()
-  match tc.verify_preserve_arg_cache.get(key) {
-    Some(3) => return true
-    Some(_) => return false
-    None => ()
-  }
   let info = match tc.fns.get(name) {
     Some(fi) => fi
     None => return false
   }
-  if info.is_imported || info.decl.type_params.length() > 0 ||
+  if idx < 0 || idx >= 63 || info.is_imported || info.decl.type_params.length() > 0 ||
     !is_verify_copy_ty(tc, info.ret_ty) || ty_has_fn_ty(tc, info.ret_ty, []) ||
     idx >= info.param_tys.length() || idx >= info.decl.params.length() ||
     !ty_is_flat_verify_unique(tc, info.param_tys[idx]) {
-    tc.verify_preserve_arg_cache.set(key, 2)
     return false
   }
-  tc.verify_preserve_arg_cache.set(key, 1)
-  let ok = flat_body_preserves_param(Some(tc), info.decl, idx, fn_known_param_tys(info)) &&
-    !fn_hides_callee(Some(tc), info.decl)
-  tc.verify_preserve_arg_cache.set(key, if ok { 3 } else { 2 })
-  ok
+  fact_holds(tc, name + ":k" + idx.to_string())
+}
+
+///|
+fn fn_body_preserves_flat_arg(tc : TypeChecker, info : FnInfo, idx : Int) -> Bool {
+  flat_body_preserves_param(tc, info.decl, idx, fn_known_param_tys(info)) && !fn_hides_callee(tc, info.decl)
 }
 
 ///|
@@ -12860,7 +12063,6 @@ fn loop_enter_flat_unique(
   shadowed : Array[String],
 ) -> Option[Array[Int]] {
   let added : Array[Int] = []
-  let tc_opt = Some(tc)
   let known_tys : Map[String, Ty] = Map([])
   let locals : Array[String] = []
   for k in env.sc.vars.keys() {
@@ -12879,14 +12081,14 @@ fn loop_enter_flat_unique(
         if b.is_unique && !b.is_weak && b.repeat_depth >= env.uniq_repeat_depth && ty_is_flat_verify_unique(tc, b.ty) {
           let targets = [name]
           let cond_ok = match cond {
-            Some(c) => flat_expr_safe(tc_opt, Some(env), known_tys, c, targets, false, "", locals)
+            Some(c) => flat_expr_safe(tc, Some(env), known_tys, c, targets, false, "", locals)
             None => true
           }
           let step_ok = match step {
-            Some(st) => flat_stmt_safe(tc_opt, Some(env), known_tys, st, targets, false, "", locals)
+            Some(st) => flat_stmt_safe(tc, Some(env), known_tys, st, targets, false, "", locals)
             None => true
           }
-          if cond_ok && step_ok && flat_stmts_safe(tc_opt, Some(env), known_tys, body, targets, false, "", locals) {
+          if cond_ok && step_ok && flat_stmts_safe(tc, Some(env), known_tys, body, targets, false, "", locals) {
             env.loop_preserved_unique.set(slot, true)
             added.push(slot)
           }

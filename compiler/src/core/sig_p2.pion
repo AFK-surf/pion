@@ -3219,22 +3219,12 @@ pub fn sig_feff_borrow_safe_vis(
 }
 
 ///|
-/// The `.sig` rows of one function, kept by `collect_pkg_feff_lines` for the
-/// later steps of the same build. `feff` is empty where the row of the file
-/// alone may differ (a `#thread_local` of another file is not visible to it).
-/// `may_fresh` and `may_keep` are `sig_verify_flat_may`.
-pub struct SigFnRow {
-  feff : String
-  vflat : String
-  may_fresh : Bool
-  may_keep : Int64
-}
-
-///|
-/// The sorted `#feff` / `#vflat` rows of the package. `rows` also gets them per
-/// file, in declaration order (functions and `impl` methods): none for a file
-/// whose references were rewritten, since its `.sig` is made from the new ones.
-pub fn collect_pkg_feff_lines(checked_pkg : Package, rows~ : Array[Array[SigFnRow]] = []) -> Array[String] {
+/// The sorted `#feff` rows of the package. `rows` also gets them per file, in
+/// declaration order (functions and `impl` methods): none for a file whose
+/// references were rewritten, since its `.sig` is made from the new ones, and
+/// `""` where the row of the file alone may differ (a `#thread_local` of
+/// another file is not visible to it).
+pub fn collect_pkg_feff_lines(checked_pkg : Package, rows~ : Array[Array[String]] = []) -> Array[String] {
   let pkg = source_view_pkg(checked_pkg)
   let pkg_tl = sig_feff_pkg_tl_consts(pkg)
   let out : Array[String] = []
@@ -3244,7 +3234,7 @@ pub fn collect_pkg_feff_lines(checked_pkg : Package, rows~ : Array[Array[SigFnRo
     let f = pkg.files[fi]
     let fa = sig_feff_file_aliases(f)
     let (fe, ft) = sig_feff_file_decl_sets(f)
-    let file_rows : Array[SigFnRow] = []
+    let file_rows : Array[String] = []
     let mut di = 0
     while di < f.decls.length() {
       match f.decls[di] {
@@ -3257,11 +3247,7 @@ pub fn collect_pkg_feff_lines(checked_pkg : Package, rows~ : Array[Array[SigFnRo
           let feff = sig_compute_fn_effect_with_acc(acc, fd, fd.receiver_type, [], fa, fe, ft, pkg_tl)
           let line = format_feff_effect_line(fkey, feff)
           out.push(line)
-          let (fresh, preserved, tag) = sig_verify_flat_hints(fd)
-          let vline = sig_format_vflat_line(fkey, fresh, preserved, tag)
-          if vline.length() > 0 { out.push(vline) }
-          let (may_fresh, may_keep) = sig_verify_flat_may(fd, fresh, preserved)
-          file_rows.push(SigFnRow::{ feff: if pkg_tl is None { line } else { "" }, vflat: vline, may_fresh: may_fresh, may_keep: may_keep })
+          file_rows.push(if pkg_tl is None { line } else { "" })
         }
         DImpl(id) => {
           let mut mi = 0
@@ -3272,7 +3258,7 @@ pub fn collect_pkg_feff_lines(checked_pkg : Package, rows~ : Array[Array[SigFnRo
               sig_compute_fn_effect_with_acc(acc, md, id.target_type, id.type_params, fa, fe, ft, pkg_tl),
             )
             out.push(line)
-            file_rows.push(SigFnRow::{ feff: if pkg_tl is None { line } else { "" }, vflat: "", may_fresh: false, may_keep: 0L })
+            file_rows.push(if pkg_tl is None { line } else { "" })
             mi = mi + 1
           }
         }
@@ -3420,30 +3406,6 @@ fn unit_stub_mark_at(text : String) -> Bool {
 }
 
 ///|
-fn parse_vflat_peff_row(line : String) -> Option[(String, Bool, Int64, Bool)] {
-  if !starts_with_str(line, "#vflat ") { return None }
-  let rest = slice_str(line, 7, line.length())
-  let p1 = sig_find_char(rest, 124, 0)
-  if p1 <= 0 { return None }
-  let p2 = sig_find_char(rest, 124, p1 + 1)
-  if p2 <= p1 + 1 { return None }
-  let p3 = sig_find_char(rest, 124, p2 + 1)
-  if p3 <= p2 + 1 || p3 + 1 >= rest.length() { return None }
-  let name = slice_str(rest, 0, p1)
-  if !feff_fn_key_ok(name) { return None }
-  let f_s = slice_str(rest, p1 + 1, p2)
-  let fresh = if f_s == "1" { true } else if f_s == "0" { false } else { return None }
-  let m_s = slice_str(rest, p2 + 1, p3)
-  let p_s = slice_str(rest, p3 + 1, rest.length())
-  let vpure = if p_s == "1" { true } else if p_s == "0" { false } else { return None }
-  match m_s.to_int64() {
-    Some(mask) if mask >= 0L && (fresh || mask != 0L || vpure) && mask.to_string() == m_s =>
-      Some((name, fresh, mask, vpure))
-    _ => None
-  }
-}
-
-///|
 fn feff_marks_at(path : String, text : String) -> Array[String] {
   if !path.ends_with(".pionstub") || !lex_eq_at(text, 0, "// @pion-") {
     return []
@@ -3549,13 +3511,15 @@ fn feff_canonical_line(line : String) -> Option[(String, SigFnEffect)] {
 /// them is parsed by `parse_feff_lines`: every row is canonical (`feff_canonical_line`),
 /// keys are unique, callee keys are `stub_fn_key`-shaped and unique, and no row carries an `F`/`E`/`C` flag or a noescape mask (local rows only
 /// describe `A` and written fields). Any violation rejects the whole sidecar.
+/// The `#fact` rows, then the `#asked` rows (`fact_row_parse`), follow them,
+/// each in strictly increasing order of its function.
 /// One optional boundary/declaration row and a strictly increasing suffix
 /// of private global names are separate from
 /// function effects, including when a function has the same name.
 pub fn feff_peff_rows_ok(lines : Array[String]) -> Bool {
   let keys : Map[String, Bool] = Map([])
-  let mut saw_vflat = false
-  let mut last_vflat = ""
+  let mut last_fact = ""
+  let mut last_asked = ""
   let mut saw_mg = false
   let mut last_global = ""
   let mut i = 0
@@ -3575,19 +3539,18 @@ pub fn feff_peff_rows_ok(lines : Array[String]) -> Bool {
       i = i + 1
       continue
     }
-    if starts_with_str(lines[i], "#vflat ") {
+    if peff_row_is_fact(lines[i]) {
       if saw_mg || last_global != "" { return false }
-      match parse_vflat_peff_row(lines[i]) {
-        Some((vname, _, _, _)) if last_vflat < vname => {
-          saw_vflat = true
-          last_vflat = vname
-          i = i + 1
-          continue
-        }
+      let asked = starts_with_str(lines[i], ASKED_MARK)
+      match fact_row_parse(lines[i], asked) {
+        Some(row) if asked && last_asked < row.fkey => last_asked = row.fkey
+        Some(row) if !asked && last_asked == "" && last_fact < row.fkey => last_fact = row.fkey
         _ => return false
       }
+      i = i + 1
+      continue
     }
-    if saw_vflat || saw_mg || last_global != "" || !starts_with_str(lines[i], "#feff ") {
+    if last_fact != "" || last_asked != "" || saw_mg || last_global != "" || !starts_with_str(lines[i], "#feff ") {
       return false
     }
     match feff_canonical_line(lines[i]) {
@@ -4336,9 +4299,6 @@ fn emit_file_sig_entries_impl(
         let feff = sig_compute_fn_effect_with_acc(feff_acc, fd, fd.receiver_type, [], file_aliases, file_enums, file_types, file_tl)
         write_feff_effect_line(sb, "#feff ", fkey, feff)
         sb.write_string("\n")
-        let (fresh, preserved, tag) = sig_verify_flat_hints(fd)
-        let vline = sig_format_vflat_line(fkey, fresh, preserved, tag)
-        if vline.length() > 0 { sb.write_string(vline); sb.write_string("\n") }
       }
       DExternFn(ed) => {
         sb.write_string(format_extern_fn_sig(ed))
@@ -4406,7 +4366,7 @@ pub fn emit_file_sig_entries(f : SourceFile) -> String {
 pub fn emit_file_sig_entries_lite(
   f : SourceFile,
   generic_digest~ : Option[String] = None,
-  rows~ : Array[SigFnRow] = [],
+  rows~ : Array[String] = [],
 ) -> String {
   let mut ri = 0
   let mut has_fns = false
@@ -4455,21 +4415,14 @@ pub fn emit_file_sig_entries_lite(
         } else {
           fd.name
         }
-        if ri < rows.length() && rows[ri].feff != "" {
-          sb.write_string(rows[ri].feff)
+        if ri < rows.length() && rows[ri] != "" {
+          sb.write_string(rows[ri])
         } else {
           let feff = sig_compute_fn_effect_with_acc(feff_acc, fd, fd.receiver_type, [], file_aliases, file_enums, file_types, file_tl)
           write_feff_effect_line(sb, "#feff ", fkey, feff)
         }
         sb.write_string("\n")
-        let vline = if ri < rows.length() {
-          rows[ri].vflat
-        } else {
-          let (fresh, preserved, tag) = sig_verify_flat_hints(fd)
-          sig_format_vflat_line(fkey, fresh, preserved, tag)
-        }
         ri = ri + 1
-        if vline.length() > 0 { sb.write_string(vline); sb.write_string("\n") }
       }
       DExternFn(ed) => {
         sb.write_string(format_extern_fn_sig(ed))
@@ -4489,8 +4442,8 @@ pub fn emit_file_sig_entries_lite(
           sb.write_string("#fnm ")
           sb.write_string(mkey)
           sb.write_string("\n")
-          if ri < rows.length() && rows[ri].feff != "" {
-            sb.write_string(rows[ri].feff)
+          if ri < rows.length() && rows[ri] != "" {
+            sb.write_string(rows[ri])
           } else {
             write_feff_effect_line(
               sb,
@@ -9462,127 +9415,6 @@ fn iface_extra_put_params(sb : StringBuilder, params : Array[Param]) -> Unit {
 }
 
 ///|
-fn sig_ty_may_be_flat(t : TypeExpr) -> Bool {
-  match t {
-    TyName(n, args, _) =>
-      ((n == "Bytes" || n == "StringBuilder") && args.length() == 0) ||
-        ((n == "Array" || n == "FixedArray") && args.length() == 1)
-    _ => false
-  }
-}
-
-///|
-/// `false` for built-in types without mutable storage and what is made of them:
-/// built-in names are reserved, so each names its type.
-fn sig_ty_may_have_storage(t : TypeExpr) -> Bool {
-  match t {
-    TyName(n, args, _) =>
-      if args.length() == 0 {
-        !(n == "Int" || n == "Int64" || n == "UInt" || n == "UInt64" || n == "Bool" || n == "Byte" || n == "Int8" ||
-          n == "Char" || n == "String" || n == "StrView" || n == "Unit" || n == "Double" || n == "Float" ||
-          n == "Float32" || n == "Never" || n == "ImmBytes" || n == "ImmBytesView")
-      } else if n == "Option" || n == "Result" || n == "ImmArray" {
-        for a in args { if sig_ty_may_have_storage(a) { return true } }
-        false
-      } else {
-        true
-      }
-    TyTuple(ts, _) => {
-      for x in ts { if sig_ty_may_have_storage(x) { return true } }
-      false
-    }
-    _ => true
-  }
-}
-
-///|
-/// `(returns fresh, preserved parameters, body tag)` as far as the text alone
-/// tells: the function's `#vflat` row. The verdict itself is always the typed one
-/// (`fn_returns_verify_fresh`, `fn_preserves_flat_arg`), kept in the `.peff` row.
-fn sig_verify_flat_hints(fd : FnDecl) -> (Bool, Int64, String) {
-  if fd.type_params.length() > 0 || fd.body.length() == 0 {
-    return (false, 0L, "")
-  }
-  let is_ver_cand = fd.is_verify && !fd.is_verify_opaque
-  let mut ret_fresh = false
-  let mut pres_mask : Int64 = 0L
-  let methods : Array[String] = []
-  let need_hash = is_ver_cand || flat_decl_needs_body_hash(fd)
-  let agg_tag = if fn_has_self(fd) || !sig_ty_may_have_storage(fd.ret_ty) { "" } else { agg_fresh_tag(fd) }
-  if fd.receiver_type.length() == 0 {
-    let empty_tys : Map[String, Ty] = Map([])
-    if sig_ty_may_be_flat(fd.ret_ty) {
-      let cand_r : Array[String] = []
-      let syn_r = if need_hash { None } else { Some(("r.", cand_r)) }
-      if flat_body_returns_fresh(None, fd, empty_tys, TError, syn_methods=syn_r) {
-        ret_fresh = true
-        if !need_hash { for m in cand_r { if !str_arr_contains(methods, m) { methods.push(m) } } }
-      }
-    }
-    let ret_may_be_copy = match fd.ret_ty {
-      TyName(n, _, _) =>
-        n != "Array" && n != "FixedArray" && n != "Bytes" && n != "StringBuilder" &&
-          n != "Map" && n != "BytesView" && n != "World" && n != "Scope" &&
-          n != "Mutex" && n != "Channel" &&
-          n != "AtomicInt" && n != "Ptr" && n != "Float" && n != "Float32"
-      TyTuple(_, _) | TyMissing(_) => true
-      _ => false
-    }
-    if ret_may_be_copy {
-      let mut cand_mask : Int64 = 0L
-      let mut pi = 0
-      while pi < fd.params.length() && pi < 63 {
-        if sig_ty_may_be_flat(fd.params[pi].ty) { cand_mask = cand_mask | (1L << pi.to_int64()) }
-        pi = pi + 1
-      }
-      if cand_mask != 0L {
-        let m_out = if need_hash { None } else { Some(methods) }
-        pres_mask = flat_body_preserves_params_mask(fd, cand_mask, m_out)
-      }
-    }
-  }
-  if !ret_fresh && pres_mask == 0L && !is_ver_cand {
-    return (agg_tag != "", 0L, agg_tag)
-  }
-  let body_tag = if need_hash || fn_hides_callee(None, fd) {
-    flat_decl_body_hash_tag(fd)
-  } else if methods.length() > 0 {
-    sig_sort_strs_fast(methods)
-    let msb = StringBuilder()
-    msb.write_string("vm:")
-    let mut mi = 0
-    while mi < methods.length() {
-      if mi > 0 { msb.write_string(";") }
-      msb.write_string(methods[mi])
-      mi = mi + 1
-    }
-    msb.to_string()
-  } else {
-    ""
-  }
-  // The whole body is in `vb:` already.
-  if need_hash || agg_tag == "" { return (ret_fresh || agg_tag != "", pres_mask, body_tag) }
-  (true, pres_mask, if body_tag == "" { agg_tag } else { body_tag + "|" + agg_tag })
-}
-
-///|
-fn sig_format_vflat_line(fkey : String, ret_fresh : Bool, pres_mask : Int64, body_tag : String) -> String {
-  if !ret_fresh && pres_mask == 0L && body_tag.length() == 0 { return "" }
-  let sb = StringBuilder()
-  sb.write_string("#vflat ")
-  sb.write_string(fkey)
-  sb.write_string("|")
-  sb.write_string(if ret_fresh { "1" } else { "0" })
-  sb.write_string("|")
-  sb.write_string(pres_mask.to_string())
-  if body_tag.length() > 0 {
-    sb.write_string("|")
-    sb.write_string(body_tag)
-  }
-  sb.to_string()
-}
-
-///|
 fn iface_extra_put_fn(sb : StringBuilder, fd : FnDecl) -> Unit {
   sb.write_string(if fd.is_unsafe { "unsafe fn " } else { "fn " })
   sb.write_string(fd.receiver_type)
@@ -9596,16 +9428,6 @@ fn iface_extra_put_fn(sb : StringBuilder, fd : FnDecl) -> Unit {
   iface_extra_put_flag(sb, fd.is_verify_opaque)
   iface_extra_put_params(sb, fd.params)
   sb.write_string(type_expr_to_string(fd.ret_ty))
-  let (ret_fresh, pres_mask, body_tag) = sig_verify_flat_hints(fd)
-  if ret_fresh { sb.write_string(" vf") }
-  if pres_mask != 0L {
-    sb.write_string(" vp")
-    sb.write_string(pres_mask.to_string())
-  }
-  if body_tag.length() > 0 {
-    sb.write_string(" ")
-    sb.write_string(body_tag)
-  }
   sb.write_string("\n")
 }
 
