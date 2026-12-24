@@ -133,13 +133,16 @@ class Protection(unittest.TestCase):
             self.rows[i] = entry(i, key, created_at=f"2026-12-{i:02d}T00:00:00Z")
             self.rows[i + 10] = entry(i + 10, p.SITE + f"{i:064x}")
         self.rows[22] = entry(22, self.keys[2])
-        self.rows[23] = entry(23, prefix + "b" * 64 + "-part-" + "1" * 16)
+        # Within the 168h orphan window (144h old), past the 72h recent cutoff.
+        self.rows[23] = entry(23, prefix + "b" * 64 + "-part-" + "1" * 16,
+                              last_accessed_at="2026-12-15T00:00:00Z")
         self.rows[24] = entry(24, prefix + "c" * 64 + "-" + "1" * 16,
                               created_at="2026-12-12T00:00:00Z")
         self.rows[25] = entry(25, self.rows[8]["key"], version="b" * 64)
-        candidates, keep = p.plan(self.rows, self.keys, CUTOFF)
+        candidates, keep = p.plan(self.rows, self.keys, CUTOFF, now=NOW)
         self.assertEqual(candidates[0], 7)
         self.assertEqual(set(candidates), {7, 8, 9, 18, 19, 20})
+        self.assertEqual(keep[23], "incomplete fallback")
         self.assertTrue({1, 10, 11, 21, 22, 23, 24, 25} <= keep.keys())
 
     def test_qbe_darwin_arm64_generations(self):
@@ -159,6 +162,66 @@ class Protection(unittest.TestCase):
         self.assertEqual(keep[14], "other ref")
         self.assertEqual(keep[15], "outside allowlist")
         self.assertEqual(keep[16], "outside allowlist")
+
+    def test_qbe_windows_x86_64_generations(self):
+        for i in range(8, 12):
+            self.rows[i] = entry(i, p.QBE_WIN_X64 + f"{i:064x}-" + "1" * 16,
+                                 created_at=f"2026-12-{i:02d}T00:00:00Z")
+        self.rows[12] = entry(12, p.QBE_WIN_X64 + f"{11:064x}-" + "2" * 16, created_at="2026-12-10T00:00:00Z")
+        self.rows[13] = entry(13, p.QBE_WIN_X64 + f"{8:064x}-" + "3" * 16, last_accessed_at=NEW)
+        self.rows[14] = entry(14, p.QBE_WIN_X64 + f"{8:064x}-" + "4" * 16, ref="refs/pull/1/merge")
+        self.rows[15] = entry(15, p.QBE_WIN_X64 + "e" * 63 + "-" + "1" * 16)
+        self.rows[16] = entry(16, "qbe-windows-x86_64-v2-" + "e" * 64 + "-" + "1" * 16)
+        candidates, keep = p.plan(self.rows, self.keys, CUTOFF, now=NOW)
+        self.assertEqual(set(candidates), {7, 8, 9, 12})
+        self.assertTrue({10, 11, 13, 14, 15, 16} <= keep.keys())
+        self.assertEqual(keep[13], "recent")
+        self.assertEqual(keep[14], "other ref")
+        self.assertEqual(keep[15], "outside allowlist")
+        self.assertEqual(keep[16], "outside allowlist")
+
+    def test_lean_cas_hard_cap(self):
+        # 11 fresh entries (<4h old): strictly capped to newest LEAN_CAS_KEEP (2).
+        lc_pre = p.LEAN_CAS + "Linux-X64-" + "4" * 64 + "-"
+        for i in range(1, 12):
+            ident = 40 + i
+            ts = f"2026-12-21T0{i // 2}:{(i % 2) * 30:02d}:00Z"
+            self.rows[ident] = entry(ident, lc_pre + f"{ident:064x}", created_at=ts, last_accessed_at=ts)
+        self.rows[60] = entry(60, lc_pre + "a" * 64, ref="refs/pull/1/merge", created_at=NEW, last_accessed_at=NEW)
+        self.rows[61] = entry(61, lc_pre + "short", created_at=NEW, last_accessed_at=NEW)
+        candidates, keep = p.plan(self.rows, self.keys, CUTOFF, now=NOW)
+        self.assertEqual(set(candidates), {7, *range(41, 50)})
+        self.assertTrue({50, 51} <= keep.keys())
+        self.assertEqual(keep[60], "other ref")
+        self.assertEqual(keep[61], "outside allowlist")
+
+    def test_aged_orphan_part(self):
+        prefix = p.ZIG + "arm64-prep-v5-"
+        # Newer complete generation in the same (arm64-prep, version) group.
+        self.rows[30] = entry(30, prefix + "1" * 64 + "-full-" + "1" * 16,
+                              created_at="2026-12-20T00:00:00Z", last_accessed_at="2026-12-20T00:00:00Z")
+        # >168h (222h) superseded orphan -part- -> candidate.
+        self.rows[31] = entry(31, prefix + "2" * 64 + "-part-" + "2" * 16,
+                              created_at="2026-12-11T00:00:00Z", last_accessed_at="2026-12-12T00:00:00Z")
+        # <=168h (144h) superseded orphan -part- -> kept.
+        self.rows[32] = entry(32, prefix + "3" * 64 + "-part-" + "3" * 16,
+                              created_at="2026-12-15T00:00:00Z", last_accessed_at="2026-12-15T00:00:00Z")
+        # >168h created, recently accessed (144h) -> kept.
+        self.rows[33] = entry(33, prefix + "4" * 64 + "-part-" + "4" * 16,
+                              created_at="2026-12-01T00:00:00Z", last_accessed_at="2026-12-15T00:00:00Z")
+        # >168h other ref -> kept.
+        self.rows[34] = entry(34, prefix + "5" * 64 + "-part-" + "5" * 16,
+                              created_at="2026-12-01T00:00:00Z", last_accessed_at="2026-12-01T00:00:00Z",
+                              ref="refs/pull/1/merge")
+        # >168h orphan -part- in another cache version with NO newer -full- -> kept.
+        self.rows[35] = entry(35, prefix + "6" * 64 + "-part-" + "6" * 16, version="b" * 64,
+                              created_at="2026-12-01T00:00:00Z", last_accessed_at="2026-12-01T00:00:00Z")
+        candidates, keep = p.plan(self.rows, self.keys, CUTOFF, now=NOW)
+        self.assertEqual(set(candidates), {7, 31})
+        self.assertEqual(keep[32], "incomplete fallback")
+        self.assertEqual(keep[33], "incomplete fallback")
+        self.assertEqual(keep[34], "other ref")
+        self.assertEqual(keep[35], "latest fallback")
 
     def test_retired_x64_prep_v5(self):
         h = "a" * 64
@@ -351,11 +414,12 @@ def replay(path):
                 for r in csv.DictReader(stream)]
     rows = p.pages(listing(data), "actions_caches")
     keys = p.production_keys()
-    candidates, keep = p.plan(rows, keys, CUTOFF)
+    candidates, keep = p.plan(rows, keys, CUTOFF, now=NOW)
     for i in candidates:
         row = rows[i]
         assert row["ref"] == p.MAIN
-        assert max(p.timestamp(row[k]) for k in ("created_at", "last_accessed_at")) < CUTOFF
+        if not row["key"].startswith(p.LEAN_CAS):
+            assert max(p.timestamp(row[k]) for k in ("created_at", "last_accessed_at")) < CUTOFF
         assert not row["key"].startswith(tuple(keys[0] + keys[1] + [keys[2]]))
     for prefix in [p.ZIG + lane + "-v5-" for lane in p.LANES] + [p.SITE]:
         matching = [r for r in data if r["ref"] == p.MAIN and r["key"].startswith(prefix)]
