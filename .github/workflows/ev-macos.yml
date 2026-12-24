@@ -6,50 +6,33 @@ permissions:
   contents: read
 jobs:
   ev:
-    name: crash ${{ matrix.n }}
+    name: tsan ${{ matrix.n }}
     runs-on: macos-15
-    timeout-minutes: 11
+    timeout-minutes: 8
     strategy:
       fail-fast: false
       matrix:
-        n: [0, 1, 2, 3]
+        n: [0, 1]
     env:
       MACOSX_DEPLOYMENT_TARGET: "12.0"
-      PION_EMBED_GIT_REV: "1"
-      PION_REQUIRE_SANITIZERS: "1"
       PION_SKIP_QBE_BUILD: "1"
     steps:
-      - run: |
-          touch "$RUNNER_TEMP/.metadata_never_index" 2>/dev/null || true
-          sudo -n -b mdutil -a -i off >/dev/null 2>&1 </dev/null || true
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with: { persist-credentials: false, path: ev }
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with: { persist-credentials: false, path: plain, ref: b283c7d92a4d269cde244d52e2c652976c3fd02e }
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with: { persist-credentials: false, path: server, ref: b283c7d92a4d269cde244d52e2c652976c3fd02e }
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with: { persist-credentials: false, path: bootout, ref: b283c7d92a4d269cde244d52e2c652976c3fd02e }
-      - name: build both qbe first, as a restored cache gives them
-        run: |
-          p=/opt/homebrew/bin:/usr/bin:/bin:$PATH; d=$(PATH=$p; dirname "$(xcrun --find clang)")
-          PATH="$d:$p" SDKROOT="$(xcrun --show-sdk-path)"; export PATH SDKROOT
-          for v in plain server bootout; do (cd $v; sh scripts/build-qbe.sh "$PWD/out/qbe"; sh scripts/build-qbe-san.sh "$PWD/out/qbe-san"); done
-          cc -O1 ev/scripts/ev-exc.c -o "$RUNNER_TEMP/exc"
+        with: { persist-credentials: false, path: src, ref: b283c7d92a4d269cde244d52e2c652976c3fd02e }
       - name: measure
         run: |
-          reps() { for d in "$HOME/Library/Logs/DiagnosticReports" /Library/Logs/DiagnosticReports; do sudo -n ls "$d" 2>/dev/null; done | grep -cE '^(test_|contracts)' | sed "s/^/[REP] $1 /" || true; }
-          order="plain server bootout"; [ $(( ${{ matrix.n }} % 2 )) = 0 ] || order="server plain bootout"
-          bad=0
-          for v in $order; do
-            w=env; [ $v = server ] && w="$RUNNER_TEMP/exc"
-            if [ $v = bootout ]; then launchctl bootout "gui/$(id -u)/com.apple.ReportCrash" || true; sudo -n launchctl bootout system/com.apple.ReportCrash.Root || true; fi
-            sleep 6; reps "before-$v"; echo "[EV] begin $v"
-            python3 ev/scripts/ev-sample.py "$RUNNER_TEMP/$v.txt" & sp=$!
-            t=$(python3 -c 'import time;print(time.time())'); r=0
-            (cd $v; "$w" sh scripts/verify-all.sh --bootstrap-only) || r=$?
-            echo "[EV] end $v rc=$r wall=$(python3 -c "import time;print('%.1f'%(time.time()-$t))")"; [ $r = 0 ] || bad=1
-            kill "$sp" || true; wait "$sp" || true
-            sed "s/^/[SAMPLE] /" "$RUNNER_TEMP/$v.txt"; reps "after-$v"
-          done
-          exit $bad
+          cc -O1 ev/scripts/ev-exc.c -o "$RUNNER_TEMP/exc"; G="$PWD/ev/scripts/ev-gap.py"; X="$RUNNER_TEMP/exc"
+          cd src; R=runtime; O="$RUNNER_TEMP"; F="$R/pion_rt.c $R/pion_math.c $R/pion_budget_stub.c $R/pion_cli.c $R/test_rt.c -lm -lpthread"
+          D="-ffp-contract=off -g -DPION_TEST_SCOPE_REAP_HOOK -DPION_TEST_IMMORTAL_ASCII_HOOK -I$R"
+          cc -std=c11 -O1 -fsanitize=thread $D $F -o "$O/t" & cc -std=c11 -O1 $D $F -o "$O/p" & sh scripts/build-prof-rt.sh --out-dir "$PWD/out" & wait
+          run() { "$X" python3 "$G" "$@" || true; }
+          echo "== plain build"; PION_NO_THP=1 run "$O/p"
+          echo "== default"; export PION_NO_THP=1; run "$O/t"
+          for a in --tl-st-foreign --tl-st-enter --mt-switch --tl-owner-exit --tl-mt-first-exit --tl-seq-handoff --tp-cache --immortal-ascii-mt --immortal-ascii-state1-fallback --scope-reap --slab-subpage --slab-thp; do run "$O/t" $a; done
+          echo "== atexit_sleep_ms=0"; TSAN_OPTIONS=atexit_sleep_ms=0 run "$O/t"
+          echo "== no crash port"; python3 "$G" "$O/t" || true
+          echo "== stacks"; EV_STK=1 run "$O/t"
+          echo "== prof"; cc -std=c11 -O2 -DPION_PROF=1 -I$R $R/test_prof.c out/libpionrt_prof.a -lm -lpthread -o "$O/tp" || sed -n '1,200p' scripts/build-prof-rt.sh | grep -n test_prof
+          [ -x "$O/tp" ] && run "$O/tp"; t=$(date +%s); python3 "$G" /bin/sh runtime/test_prof_signal.sh "$PWD/out/libpionrt_prof.a"
