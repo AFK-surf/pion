@@ -78,6 +78,46 @@ PION_CAS_TRACE=1 PION_CACHE_DIR="$WIN_CSTUB_CAS" "$PIONC" build -o "$TMP_DIR/win
 grep -q "cstub=.*win_stub\.c MISS key=" "$TMP_DIR/win_cstub_3.trace" || { echo "FAIL: Windows cstub header-edit build did not MISS:" >&2; cat "$TMP_DIR/win_cstub_3.trace" >&2; exit 1; }
 WIN_CSTUB_OUT3="$("$TMP_DIR/win_cstub_3.exe" | tr -d '\r')"
 [ "$WIN_CSTUB_OUT3" = "win_cstub=207,half=5" ] || { echo "FAIL: Windows cstub header-edit output mismatch: '$WIN_CSTUB_OUT3'" >&2; exit 1; }
+
+# `test --no-run` shares the objects of `build` and sees a header that
+# `__has_include` missed before.
+cat <<'EOF' > "$WIN_CSTUB_WS/pkg/csrc/win_probe.c"
+#include <stdint.h>
+#include <stdio.h>
+#if __has_include("win_made.h")
+#include "win_made.h"
+#else
+#define WIN_MADE 1
+#endif
+int32_t win_probe(void) { return WIN_MADE; }
+EOF
+sed -i 's|"csrc/win_stub.c"|"csrc/win_stub.c", "csrc/win_probe.c"|' "$WIN_CSTUB_WS/pkg/pion.toml"
+cat <<'EOF' > "$WIN_CSTUB_WS/pkg/src/probe_test.pion"
+extern "C" fn win_probe() -> Int = "win_probe"
+test "win_probe" (w : World) { io_println(w, "win_probe=" + unsafe { win_probe() }.to_string()) }
+EOF
+win_norun() { # <case> <"misses hits"> <probe> <pionc args...>
+  _case=$1; _want=$2; _probe=$3
+  shift 3
+  PION_CAS_TRACE=1 PION_CACHE_DIR="$WIN_CSTUB_CAS" "$PIONC" test "$@" "$WIN_CSTUB_WS/pkg" >"$TMP_DIR/win_norun.out" 2>"$TMP_DIR/win_norun.trace" || {
+    cat "$TMP_DIR/win_norun.out" "$TMP_DIR/win_norun.trace" >&2
+    exit 1
+  }
+  _got="$(grep -c 'cstub=.* MISS' "$TMP_DIR/win_norun.trace" || true) $(grep -c 'cstub=.* HIT' "$TMP_DIR/win_norun.trace" || true)"
+  if [ "$_got" != "$_want" ] || { [ "$_probe" != - ] && ! grep -q "win_probe=$_probe" "$TMP_DIR/win_norun.out"; }; then
+    echo "FAIL: WIN_NORUN_CSTUB gcc: $_case: C objects compiled and reused: $_got, want $_want, win_probe=$_probe" >&2
+    cat "$TMP_DIR/win_norun.out" "$TMP_DIR/win_norun.trace" >&2
+    exit 1
+  fi
+  echo "[PASS] WIN_NORUN_CSTUB gcc: $_case: compiled and reused: $_got"
+}
+win_norun "first --no-run after build" "1 1" - --no-run --json
+win_norun "second --no-run" "0 2" - --no-run --json
+win_norun "test after --no-run" "0 2" 1
+printf '#define WIN_MADE 2\n' > "$WIN_CSTUB_WS/pkg/csrc/win_made.h"
+win_norun "header found by __has_include added" "1 1" 2
+printf '#define WIN_MADE 3\n' > "$WIN_CSTUB_WS/pkg/csrc/win_made.h"
+win_norun "header changed" "1 1" 3
 echo "[PASS] Windows cstub CAS (cold -> warm HIT -> header edit MISS) + extern \"C\" fn value smoke"
 
 # Multi-file parallel (--jobs 2) Windows cstub CAS E2E:

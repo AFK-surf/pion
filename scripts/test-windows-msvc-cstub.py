@@ -3,9 +3,11 @@
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import datetime
 import io
+import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import threading
@@ -414,9 +416,9 @@ def check_cas(cas, traces):
 
 
 def check_builds(tmp, root, pionc, qbe, llvm, msvc):
-    # The std C sources check (independent of every build here) overlaps
-    # builds 2..6 once the cold build is done.
-    csrc = None
+    # The checks that need no later build (std C sources, `cl.exe` and
+    # `clang-cl`) overlap builds 2..6 once the cold build is done.
+    checks = []
     ws = tmp / "win_msvc_cstub_ws"
     cas = tmp / "cas_win_msvc_cstub"
     custom = tmp / "custom_win_lib"
@@ -448,7 +450,14 @@ def check_builds(tmp, root, pionc, qbe, llvm, msvc):
         timer(stamp)
         outputs.append((exe, "msvc_cstub=936"))
         if i == 1:
-            csrc = CsrcCheck(tmp, root, llvm / "clang.exe", env)
+            checks.append(Background(check_csrc, tmp, root, llvm / "clang.exe", env))
+            # Linked with this build's runtime: `cl.exe` cannot compile it.
+            rt_obj = next((cas / "obj").glob("pion_rt_msvc_*.o"))
+            cl = shutil.which("cl.exe", path=env["PATH"])
+            if not cl or not (llvm / "clang-cl.exe").is_file():
+                sys.exit(f"FAIL: WIN_NORUN_CSTUB needs cl.exe and clang-cl.exe (cl={cl})")
+            for cc in (llvm / "clang-cl.exe", Path(cl)):
+                checks.append(Background(check_driver, tmp, pionc, cc, rt_obj, env))
             check_abort(tmp, ws, cas, pionc, env)
             timer("after_abort")
         if i == 2:
@@ -471,7 +480,10 @@ def check_builds(tmp, root, pionc, qbe, llvm, msvc):
         actual = subprocess.check_output([exe], encoding="utf-8").rstrip("\n")
         if actual != expected:
             sys.exit(f"FAIL: WIN_CSTUB_PAR MSVC {exe.name} expected {expected}, got {actual!r}")
-    csrc.join()
+    failed = [check.join() for check in checks]
+    for e in failed:
+        if e is not None:
+            raise e
 
 
 def check_abort(tmp, ws, cas, pionc, env):
@@ -497,33 +509,112 @@ def check_abort(tmp, ws, cas, pionc, env):
     print("[PASS] Windows cstub overlap abort: type error alone, runner job killed, no staging left")
 
 
-class CsrcCheck:
-    """check_csrc on a background thread; its output is buffered and printed,
-    and its failure raised, by join()."""
+class Background:
+    """`check(*args, out=, err=)` on a background thread; its output is buffered
+    and printed, and its failure returned, by join()."""
 
-    def __init__(self, tmp, root, clang, env):
+    def __init__(self, check, *args):
+        self.check = check
         self.out = io.StringIO()
         self.err = io.StringIO()
         self.exit = None
-        self.thread = threading.Thread(target=self.run, args=(tmp, root, clang, env),
-                                       name="check_csrc", daemon=True)
+        self.thread = threading.Thread(target=self.run, args=args, name=check.__name__, daemon=True)
         self.thread.start()
 
     def run(self, *args):
         try:
-            check_csrc(*args, out=self.out, err=self.err)
+            self.check(*args, out=self.out, err=self.err)
         except SystemExit as e:
             self.exit = e
         except BaseException as e:  # noqa: BLE001 - re-raised on the main thread
-            self.exit = SystemExit(f"FAIL: std/*/csrc MSVC compile check raised {e!r}")
+            self.exit = SystemExit(f"FAIL: {self.check.__name__} raised {e!r}")
 
     def join(self):
         self.thread.join()
         print(self.out.getvalue(), end="", flush=True)
         print(self.err.getvalue(), end="", file=sys.stderr, flush=True)
         if self.exit is not None:
-            raise self.exit
-        timer("after_csrc_join")
+            print(self.exit, file=sys.stderr, flush=True)
+        timer(f"after_{self.check.__name__}")
+        return self.exit
+
+
+def check_driver(tmp, pionc, cc, rt_obj, env, out=sys.stdout, err=sys.stderr):
+    """`pionc test --no-run` with `cc` (`cl.exe` or `clang-cl`): C objects are
+    reused, by `pionc test` too, and compiled again when a header changes or one
+    that `__has_include` missed appears."""
+    name = cc.stem.lower()
+    pkg = tmp / f"win_norun_{name}"
+    (pkg / "src").mkdir(parents=True)
+
+    def write(path, text):
+        (pkg / path).write_bytes(text.encode("utf-8"))
+
+    write("pion.toml", """\
+[package]
+name = "win_norun"
+version = "0.1.0"
+
+[link]
+c_sources = ["one.c", "two.c", "probe.c"]
+""")
+    write("one.h", "#define ONE 1\n")
+    write("one.c", '#include "one.h"\nint one(void) { return ONE; }\n')
+    write("two.c", """\
+#include <limits.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+int two(void) { return 20; }
+""")
+    write("probe.c", """\
+#if __has_include("made.h")
+#include "made.h"
+#else
+#define MADE 100
+#endif
+int probe(void) { return MADE; }
+""")
+    write("src/main.pion", """\
+extern "C" fn one() -> Int = "one"
+extern "C" fn two() -> Int = "two"
+extern "C" fn probe() -> Int = "probe"
+fn sum() -> String { "sum=" + unsafe { one() + two() + probe() }.to_string() }
+fn main(w : World) -> Unit { io_println(w, sum()) }
+test "sum" (w : World) { io_println(w, sum()) }
+""")
+    env = dict(env, CC=str(cc), PION_RT_LIB=str(rt_obj), PION_CACHE_DIR=str(tmp / f"cas_norun_{name}"))
+
+    def step(case, args, want, total):
+        r = subprocess.run([pionc, "test", *args, pkg], env=env, capture_output=True)
+        text = r.stdout.decode("utf-8", "replace")
+        trace = r.stderr.decode("utf-8", "replace")
+
+        def fail(why):
+            print(text, trace, sep="\n", file=err)
+            sys.exit(f"FAIL: WIN_NORUN_CSTUB {name}: {case}: {why}")
+
+        if r.returncode:
+            fail(f"rc={r.returncode}")
+        got = tuple(len(re.findall(rf"\[cas\] cstub=.* {k} ", trace)) for k in ("MISS", "HIT"))
+        if got != want:
+            fail(f"C objects compiled and reused: {got}, want {want}")
+        if "--no-run" in args:
+            exe = json.loads(text)["binaries"][0]["binary"]
+            text = subprocess.check_output([exe, "0"], env=env, encoding="utf-8")
+        if f"sum={total}" not in text:
+            fail(f"want sum={total}")
+        print(f"[PASS] WIN_NORUN_CSTUB {name}: {case}: {got[0]} compiled, {got[1]} reused", file=out)
+
+    norun = ["--no-run", "--json"]
+    step("first --no-run", norun, (3, 0), 121)
+    step("second --no-run", norun, (0, 3), 121)
+    step("test after --no-run", [], (0, 3), 121)
+    write("one.h", "#define ONE 5\n")
+    step("header changed", norun, (1, 2), 125)
+    write("made.h", "#define MADE 300\n")
+    step("header found by __has_include added", norun, (1, 2), 325)
+    step("test after both", [], (0, 3), 325)
 
 
 # The std e2e tests link MinGW. Also compile every Windows C source for the

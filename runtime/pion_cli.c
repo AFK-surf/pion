@@ -798,7 +798,7 @@ static uint8_t *pion_cli_exec_core_win(const char *argv_blob, int64_t argv_len, 
     if (piped && capture) SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
     if (piped && in_ok && ((capture != 3 && capture != 5) || nul_err != INVALID_HANDLE_VALUE)) {
         HANDLE h_out = capture ? wr : GetStdHandle(STD_OUTPUT_HANDLE);
-        HANDLE h_err = (capture == 2 || capture == 4) ? wr
+        HANDLE h_err = (capture == 2 || capture == 4 || capture == 7) ? wr
             : capture == 5 && err_file != INVALID_HANDLE_VALUE ? err_file
             : (capture == 3 || capture == 5) ? nul_err : GetStdHandle(STD_ERROR_HANDLE);
         STARTUPINFOEXW siex;
@@ -3471,7 +3471,8 @@ char *pion_fs_readlink(const char *path) {
  * the limit marks dropped output; the rest is read and discarded so the
  * child never blocks), 3 pipes stdout unbounded into the returned buffer and
  * redirects stderr to the null device (`/dev/null` / `NUL`), 5 is 3 with
- * stderr's tail appended (see `PION_CLI_ERR_TAIL`), and 0 inherits
+ * stderr's tail appended (see `PION_CLI_ERR_TAIL`), 7 is 2 without the
+ * limit, and 0 inherits
  * stdout and returns NULL. `*exit_code_out` is the exit code,
  * 128 + signal, or 127 when the child could not be started (then NULL). */
 #if !defined(__linux__) && !defined(__APPLE__)
@@ -3678,7 +3679,7 @@ static uint8_t *pion_cli_exec_core_posix(const char *argv_blob, int64_t argv_len
         }
         if (frc == 0 && sflags != 0) frc = posix_spawnattr_setflags(&attr, sflags);
         if (frc == 0 && capture) frc = posix_spawn_file_actions_adddup2(&fa, pfd[1], STDOUT_FILENO);
-        if (frc == 0 && (capture == 2 || capture == 4)) frc = posix_spawn_file_actions_adddup2(&fa, pfd[1], STDERR_FILENO);
+        if (frc == 0 && (capture == 2 || capture == 4 || capture == 7)) frc = posix_spawn_file_actions_adddup2(&fa, pfd[1], STDERR_FILENO);
         if (frc == 0 && (capture == 3 || (capture == 5 && err_fd < 0))) {
             frc = posix_spawn_file_actions_addopen(&fa, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
         }

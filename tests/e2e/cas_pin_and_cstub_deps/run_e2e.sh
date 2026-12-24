@@ -1684,6 +1684,9 @@ touch -t 202001010000 "$WS_O1/inc/o1.h" "$WS_O1/inc_v2/o1.h" "$WS_O1/inc" "$WS_O
 wf > "$WS_O1/proj/csrc/stub.c" <<'EOF'
 #include <stdint.h>
 #include "o1.h"
+#if __has_include("o1_none.h") || __has_include("sub/o1_none.h")
+#include "o1_none.h"
+#endif
 int64_t o1_val(void) { return O1_VAL; }
 EOF
 wf > "$WS_O1/proj/pion.toml" <<'EOF'
@@ -2207,7 +2210,7 @@ grep -q "cstub=.*q_stub\.c MISS key=.*(local: racy_search_dir)" "$TMP_DIR/q6.tra
 echo "(Q) multi-level absent -I search dirs cache cleanly + shadow/mid-dir/leaf/delete/ancestor-swap fail-closed -> OK"
 
 # ============================================================================
-# Scenario R: Versioned immutable OS/SDK/toolchain headers omitted from cstub-v5
+# Scenario R: Versioned immutable OS/SDK/toolchain headers omitted from cstub-v6
 #   per-file content hashing (recording canonical parent dirs in `sysdirs:` and
 #   still computing `absent:` shadow candidates from the full depfile list, while
 #   keeping `/usr/include`, user `-isystem`, `CPATH`, project symlinks, and
