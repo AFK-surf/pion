@@ -306,7 +306,8 @@ static _Noreturn PION_NOINLINE PION_MINSIZE void pion_die(unsigned offset) {
     X(mg_owner, "wrong thread for global") \
     X(rc_overflow, "rc overflow") \
     X(tid_exhausted, "tid exhausted") \
-    X(mutex_reentrant, "mutex reentry")
+    X(mutex_reentrant, "mutex reentry") \
+    X(heap_limit, "heap limit exceeded")
 
 struct PionErrors {
 #define PION_ERROR_FIELD(key, message) char key[sizeof(message)];
@@ -329,6 +330,42 @@ static inline const char *pion_error_message(unsigned offset) {
 PION_RT_SHARED_FN _Noreturn PION_NOINLINE PION_MINSIZE void pion_oom(void) {
     PION_FAIL(oom);
 }
+
+#ifndef PION_RT_HEAP_MAX_BYTES
+#define PION_RT_HEAP_MAX_BYTES ((uint64_t)16ULL << 30)
+#endif
+
+#if defined(PION_MODEL_CHECK) || defined(PION_TEST_NO_SLAB) || (SIZE_MAX <= 0xFFFFFFFFu)
+#define pion_heap_charge(add)   ((void)(add))
+#define pion_heap_uncharge(sub) ((void)(sub))
+#else
+static _Atomic(uint64_t) g_pion_heap_used;
+static _Atomic(uint64_t) g_pion_heap_max;
+
+static PION_NOINLINE PION_COLD PION_MINSIZE void pion_heap_charge(size_t add) {
+    uint64_t max = atomic_load_explicit(&g_pion_heap_max, memory_order_relaxed);
+    if (__builtin_expect(!max, 0)) {
+        max = PION_RT_HEAP_MAX_BYTES ? (uint64_t)PION_RT_HEAP_MAX_BYTES : UINT64_MAX;
+        const char *env = getenv("PION_HEAP_MAX_MB");
+        if (env && (unsigned)(*env - '0') <= 9u) {
+            char *end;
+            unsigned long long mb = strtoull(env, &end, 10);
+            if (!*end) max = (mb && mb <= (UINT64_MAX >> 20)) ? ((uint64_t)mb << 20) : UINT64_MAX;
+        }
+        atomic_store_explicit(&g_pion_heap_max, max, memory_order_relaxed);
+    }
+    uint64_t used = atomic_fetch_add_explicit(&g_pion_heap_used, add, memory_order_relaxed);
+    uint64_t next = used + add;
+    if (__builtin_expect(next < used || next > max, 0)) {
+        atomic_fetch_sub_explicit(&g_pion_heap_used, add, memory_order_relaxed);
+        PION_FAIL(heap_limit);
+    }
+}
+
+static PION_NOINLINE PION_COLD PION_MINSIZE void pion_heap_uncharge(size_t sub) {
+    atomic_fetch_sub_explicit(&g_pion_heap_used, sub, memory_order_relaxed);
+}
+#endif
 
 /* Optional embedder hook (e.g. a Windows GUI process, which has no stderr): called
  * once, after the stderr line and before abort(). Taking it clears it, so a panic
@@ -1011,10 +1048,12 @@ static PION_NOINLINE PION_COLD PION_MINSIZE void *pion_large_vm_op(void *ptr, si
             slab_pages_unlock();
         }
         if (evict) {
-            (void)munmap(evict, esz);
+            if (munmap(evict, esz) == 0) {
+                pion_heap_uncharge(esz);
 #ifdef PION_PROF
-            pion_prof_on_reserved_sub(esz);
+                pion_prof_on_reserved_sub(esz);
 #endif
+            }
         }
         return NULL;
     }
@@ -1049,8 +1088,12 @@ static PION_NOINLINE PION_COLD PION_MINSIZE void *pion_large_vm_op(void *ptr, si
             memset(base + 16, 0, bytes);
         }
     } else {
+        pion_heap_charge(need);
         void *p = mmap(NULL, need, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-        if (p == MAP_FAILED) return NULL;
+        if (p == MAP_FAILED) {
+            pion_heap_uncharge(need);
+            return NULL;
+        }
         base = (char *)p;
         *(size_t *)base = need;
         atomic_fetch_add_explicit(&g_lvm_live, (int64_t)need, memory_order_relaxed);
@@ -1129,6 +1172,7 @@ fail_unmap:
 /* Under slab_pages_lock(): maps a fresh page of cls owned by `owner`. */
 static PION_NOINLINE PION_COLD PION_MINSIZE PionSlabPage *pion_slab_map_page(uint32_t cls, PionSlabTLS *owner) {
     PionSlabPage *page;
+    pion_heap_charge(PION_SLAB_CHUNK_BYTES);
 #ifdef _WIN32
     page = VirtualAlloc(NULL, PION_SLAB_CHUNK_BYTES, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
     if (!page) pion_oom();
@@ -1585,6 +1629,7 @@ static PION_NOINLINE PION_COLD PION_MINSIZE void pion_slab_clear_med(PionSlabTLS
             pion_prof_on_reserved_sub((size_t)PION_MED_BASE_BYTES << mcls);
 #endif
             pion_rt_free(mcur);
+            pion_heap_uncharge((size_t)PION_MED_BASE_BYTES << mcls);
             mcur = mnxt;
         }
     }
@@ -1791,6 +1836,7 @@ static PION_NOINLINE PION_COLD PION_MINSIZE PionHeader *pion_slab_alloc_slow(Pio
 #else
     uint32_t slot_sz = pion_slab_sizes[cls];
     if (__builtin_expect((uintptr_t)s->chunk_end - (uintptr_t)s->chunk_cur < slot_sz, 0)) {
+        pion_heap_charge(PION_SLAB_CHUNK_BYTES);
         char *chunk = (char *)PION_RT_MALLOC(PION_SLAB_CHUNK_BYTES);
         if (__builtin_expect(!chunk, 0)) {
             pion_oom();
@@ -1833,12 +1879,14 @@ static PION_COLD PION_MINSIZE void *pion_med_alloc(uint32_t mcls) {
         uint8_t cnt = atomic_load_explicit(&s->med_count[mcls], memory_order_relaxed);
         atomic_store_explicit(&s->med_count[mcls], (uint8_t)(cnt - 1u), memory_order_relaxed);
     } else {
-        mp = PION_RT_MALLOC((size_t)PION_MED_BASE_BYTES << mcls);
+        size_t sz = (size_t)PION_MED_BASE_BYTES << mcls;
+        pion_heap_charge(sz);
+        mp = PION_RT_MALLOC(sz);
         if (__builtin_expect(!mp, 0)) {
             pion_oom();
         }
 #ifdef PION_PROF
-        pion_prof_on_reserved_add((size_t)PION_MED_BASE_BYTES << mcls);
+        pion_prof_on_reserved_add(sz);
 #endif
     }
     atomic_fetch_add_explicit(&g_med_live, (int64_t)PION_MED_BASE_BYTES << mcls, memory_order_relaxed);
@@ -1864,6 +1912,7 @@ static PION_COLD PION_MINSIZE void pion_med_free(void *ptr, uint32_t mcls, int i
     pion_prof_on_reserved_sub((size_t)PION_MED_BASE_BYTES << mcls);
 #endif
     pion_rt_free(ptr);
+    pion_heap_uncharge((size_t)PION_MED_BASE_BYTES << mcls);
 }
 
 #else /* !PION_USE_SLAB */
@@ -2055,6 +2104,7 @@ static PION_NOINLINE PION_COLD PION_MINSIZE int pion_slab_trim_run(PionSlabTLS *
             pion_vm_release(first, bytes, PION_SLAB_MADV_FREE);
             continue;
         }
+        pion_heap_uncharge(bytes);
 #ifdef PION_PROF
         pion_prof_on_reserved_sub(bytes);
 #endif
@@ -2317,6 +2367,7 @@ static PION_NOINLINE PION_MINSIZE void *pion_slab_raw_alloc_slow(size_t bytes, i
 #ifdef PION_LARGE_VM
     void *p = pion_large_vm_op(zero ? PION_LVM_OP_ALLOC_ZERO : PION_LVM_OP_ALLOC, bytes);
 #else
+    pion_heap_charge(bytes);
     void *p = zero ? PION_RT_CALLOC(1, bytes) : PION_RT_MALLOC(bytes);
 #endif
     if (__builtin_expect(!p, 0)) {
@@ -2395,6 +2446,7 @@ static PION_NOINLINE PION_MINSIZE void pion_slab_raw_free_slow(void *ptr, size_t
     pion_large_vm_free(ptr);
 #else
     pion_rt_free(ptr);
+    pion_heap_uncharge(bytes);
 #endif
 }
 
@@ -2430,8 +2482,11 @@ PION_RT_SHARED_FN PION_NOINLINE PION_MINSIZE void *pion_slab_raw_realloc(
 #ifdef PION_PROF
         int had_old = (old_ptr != NULL);
 #endif
+        size_t old_actual = old_ptr ? old_bytes : 0;
+        if (new_bytes > old_actual) pion_heap_charge(new_bytes - old_actual);
         void *nd = PION_RT_REALLOC(old_ptr, new_bytes);
         if (!nd) pion_oom();
+        if (new_bytes < old_actual) pion_heap_uncharge(old_actual - new_bytes);
 #ifdef PION_PROF
         pion_prof_on_backing_realloc(had_old, old_bytes, nd, new_bytes);
 #endif
@@ -2458,8 +2513,11 @@ PION_RT_SHARED_FN PION_NOINLINE PION_MINSIZE void *pion_slab_raw_realloc(
 #ifdef PION_PROF
     int had_old = (old_ptr != NULL);
 #endif
+    size_t old_actual = old_ptr ? old_bytes : 0;
+    if (new_bytes > old_actual) pion_heap_charge(new_bytes - old_actual);
     void *nd = PION_RT_REALLOC(old_ptr, new_bytes);
     if (!nd) pion_oom();
+    if (new_bytes < old_actual) pion_heap_uncharge(old_actual - new_bytes);
 #ifdef PION_PROF
     pion_prof_on_backing_realloc(had_old, old_bytes, nd, new_bytes);
 #endif
@@ -2514,9 +2572,9 @@ static PION_NOINLINE PION_MINSIZE void *pion_alloc_uninit_slow(
 #endif
     {
         size_t total = sizeof(PionHeader) + (size_t)payload_size;
-        hdr = (PionHeader *)pion_slab_raw_alloc_slow(total, 0);
 #if PION_USE_SLAB
         if (total <= PION_MED_MAX_BYTES) {
+            hdr = (PionHeader *)pion_slab_raw_alloc_slow(total, 0);
             uint32_t mcls = pion_med_cls_for(total);
             flags = (uint16_t)(PION_FLAG_MED_CACHE | (mcls << PION_FLAG_MED_CLS_SHIFT));
 #ifdef PION_PROF
@@ -2525,6 +2583,15 @@ static PION_NOINLINE PION_MINSIZE void *pion_alloc_uninit_slow(
         } else
 #endif
         {
+#if defined(PION_LARGE_VM) || defined(PION_TEST_NO_SLAB) || defined(PION_MODEL_CHECK) || (SIZE_MAX <= 0xFFFFFFFFu)
+            hdr = (PionHeader *)pion_slab_raw_alloc_slow(total, 0);
+#else
+            if (__builtin_expect(total > SIZE_MAX - 16u, 0)) pion_oom();
+            total += 16u;
+            char *raw = (char *)pion_slab_raw_alloc_slow(total, 0);
+            *(size_t *)raw = total;
+            hdr = (PionHeader *)(raw + 16);
+#endif
 #ifdef PION_PROF
             prof_alloc_bytes = total;
             prof_is_large = 1;
@@ -2701,12 +2768,13 @@ static PION_NOINLINE PION_MINSIZE void pion_destroy_free_slow(PionHeader *hdr) {
         return;
     }
 #endif
-#if PION_USE_SLAB && !defined(PION_PROF)
-    pion_slab_raw_free_slow(hdr, PION_MED_MAX_BYTES + 1u, 0);
-#elif defined(PION_LARGE_VM)
+#if defined(PION_LARGE_VM)
     pion_large_vm_free(hdr);
-#else
+#elif defined(PION_TEST_NO_SLAB) || defined(PION_MODEL_CHECK) || (SIZE_MAX <= 0xFFFFFFFFu)
     pion_rt_free(hdr);
+#else
+    char *raw = (char *)hdr - 16;
+    pion_slab_raw_free_slow(raw, *(size_t *)raw, 0);
 #endif
 }
 
@@ -3446,6 +3514,7 @@ static PION_MINSIZE void pion_thread_exit(void *arg) {
         if (ed->tl[i].st == 3u) pion_rc_dec((void *)(uintptr_t)ed->tl[i].val);
     }
     pion_rt_free(ed->tl);
+    if (ed->tl_cap) pion_heap_uncharge((size_t)ed->tl_cap * sizeof(PionTlSlot));
 #if PION_TP_CACHE
     tls->ed = NULL;
 #endif
@@ -3515,6 +3584,7 @@ static PION_NOINLINE PION_COLD PION_MINSIZE uint64_t pion_tl_slow(uint32_t *id_c
             (void)pion_tls_mt();
         }
         uint32_t ncap = (id + 7u) & ~7u;
+        pion_heap_charge((size_t)(ncap - cap) * sizeof(PionTlSlot));
         s = (PionTlSlot *)PION_RT_REALLOC(s, (size_t)ncap * sizeof(PionTlSlot));
         if (!s) pion_oom();
         memset(s + cap, 0, (size_t)(ncap - cap) * sizeof(PionTlSlot));
@@ -6309,6 +6379,7 @@ static PION_NOINLINE PION_MINSIZE int pion_scope_reap_pass(PionScope *s, int all
         pthread_join(reap->th, NULL);
 #endif
         pion_rt_free(reap);
+        pion_heap_uncharge(sizeof(PionScopeNode));
 #ifdef PION_TEST_SCOPE_REAP_HOOK
         atomic_fetch_add_explicit(&pion_test_scope_reaped_total, 1u, memory_order_release);
 #endif
@@ -6341,6 +6412,7 @@ PION_MINSIZE void pion_scope_spawn(void *scope_ptr, void (*fn)(void *env), void 
         pion_rc_freeze(env);
         pion_rc_inc(env);
     }
+    pion_heap_charge(sizeof(PionScopeNode));
     PionScopeNode *node = (PionScopeNode *)PION_RT_MALLOC(sizeof(PionScopeNode));
     if (!node) pion_oom();
     node->next = NULL;
@@ -6412,7 +6484,10 @@ PION_MINSIZE static void pion_chan_drop(void *payload) {
             if (++pos == c->cap) pos = 0;
         }
     }
-    pion_rt_free(c->buf);
+    if (c->buf) {
+        pion_rt_free(c->buf);
+        pion_heap_uncharge((size_t)c->cap * sizeof(int64_t));
+    }
     pion_cv_destroy(&c->not_empty);
     pion_cv_destroy(&c->not_full);
     pion_mu_destroy(&c->mu);
@@ -6433,7 +6508,10 @@ PION_MINSIZE void *pion_chan_new(int64_t cap, int32_t elem_is_obj) {
     pion_cv_init(&c->not_full);
     c->bounded = cap > 0 ? 1 : 0;
     c->cap = cap > 0 ? cap : 16;
-    c->buf = (int64_t *)PION_RT_MALLOC((size_t)c->cap * sizeof(int64_t));
+    if (__builtin_expect((uint64_t)c->cap > SIZE_MAX / sizeof(int64_t), 0)) PION_FAIL(length);
+    size_t bsz = (size_t)c->cap * sizeof(int64_t);
+    pion_heap_charge(bsz);
+    c->buf = (int64_t *)PION_RT_MALLOC(bsz);
     if (!c->buf) pion_oom();
     c->elem_is_obj = elem_is_obj ? 1 : 0;
     pion_rc_freeze(c);
@@ -6463,7 +6541,12 @@ static PION_NOINLINE PION_MINSIZE int32_t pion_chan_send_impl(
         goto unlock;
     }
     if (__builtin_expect(!c->bounded && c->count == c->cap, 0)) {
+        if (__builtin_expect((uint64_t)c->cap > SIZE_MAX / (2u * sizeof(int64_t)), 0)) {
+            pion_mu_unlock(&c->mu);
+            PION_FAIL(length);
+        }
         int64_t ncap = c->cap * 2;
+        pion_heap_charge((size_t)c->cap * sizeof(int64_t));
         int64_t *nb = (int64_t *)PION_RT_MALLOC((size_t)ncap * sizeof(int64_t));
         if (!nb) pion_oom();
         int64_t pos = c->head;

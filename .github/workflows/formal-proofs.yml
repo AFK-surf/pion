@@ -2,23 +2,7 @@ name: Formal proofs
 
 on:
   pull_request:
-    paths:
-      - '.github/workflows/formal-proofs.yml'
-      - 'runtime/**'
-      - 'scripts/test-model-check.sh'
-      - 'tests/model_check/**'
-      - '.github/actions/setup-pion/**'
-      - 'compiler/src/**'
-      - 'lean/**'
-      - 'scripts/build-qbe.sh'
-      - 'scripts/build-runtime.sh'
-      - 'scripts/lean-lock.sh'
-      - 'scripts/test-lean.sh'
-      - 'tests/e2e/p35a_verify_mut/vlib/**'
-      - 'tests/lean/**'
-      - 'tests/soundness/**'
-      - 'tools/qbe_tv/**'
-      - 'vendor/qbe/**'
+  merge_group:
   push:
     branches: [main]
     paths:
@@ -27,6 +11,7 @@ on:
       - 'scripts/test-model-check.sh'
       - 'tests/model_check/**'
       - '.github/actions/setup-pion/**'
+      - 'bootstrap/pionc-seed.ssa.gz'
       - 'compiler/src/**'
       - 'lean/**'
       - 'scripts/build-qbe.sh'
@@ -60,8 +45,33 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
+          fetch-depth: 2
+
+      - name: Detect relevant changes
+        id: changes
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+        run: |
+          run=true
+          case "$GITHUB_EVENT_NAME" in
+            pull_request|merge_group)
+              # A queue batch may be deeper than the checkout. If the base
+              # remains unavailable, run the full check.
+              if [ -n "$BASE_SHA" ]; then
+                git cat-file -e "$BASE_SHA^{commit}" 2>/dev/null ||
+                  git fetch --no-tags --depth=1 origin "$BASE_SHA" || :
+                if changed=$(git diff --name-only "$BASE_SHA" HEAD -- \
+                  .github/workflows/formal-proofs.yml runtime/ scripts/test-model-check.sh \
+                  tests/model_check/); then
+                  [ -n "$changed" ] || run=false
+                fi
+              fi
+              ;;
+          esac
+          echo "run=$run" >> "$GITHUB_OUTPUT"
 
       - name: Restore GenMC
+        if: steps.changes.outputs.run == 'true'
         id: genmc
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
@@ -69,6 +79,7 @@ jobs:
           key: genmc-noble-x64-llvm18-o1-${{ env.GENMC_REV }}
 
       - name: Install GenMC dependencies
+        if: steps.changes.outputs.run == 'true'
         env:
           CACHE_HIT: ${{ steps.genmc.outputs.cache-hit }}
         run: |
@@ -86,7 +97,7 @@ jobs:
           fi
 
       - name: Build pinned GenMC
-        if: steps.genmc.outputs.cache-hit != 'true'
+        if: steps.changes.outputs.run == 'true' && steps.genmc.outputs.cache-hit != 'true'
         run: |
           curl -fsSL "https://codeload.github.com/MPI-SWS/genmc/tar.gz/$GENMC_REV" -o "$RUNNER_TEMP/genmc.tar.gz"
           mkdir "$RUNNER_TEMP/genmc-src"
@@ -102,10 +113,11 @@ jobs:
           cp -R "$RUNNER_TEMP/genmc-src/lli/runtime-include/c/." "$RUNNER_TEMP/genmc-cache/include/genmc/runtime/"
 
       - name: Check C11 runtime cases and negative mutations
+        if: steps.changes.outputs.run == 'true'
         run: GENMC="$RUNNER_TEMP/genmc-cache/bin/genmc" sh scripts/test-model-check.sh --require-genmc
 
       - name: Save GenMC
-        if: github.ref == 'refs/heads/main' && steps.genmc.outputs.cache-hit != 'true'
+        if: github.ref == 'refs/heads/main' && steps.changes.outputs.run == 'true' && steps.genmc.outputs.cache-hit != 'true'
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ${{ runner.temp }}/genmc-cache
@@ -140,8 +152,36 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
+          fetch-depth: 2
+
+      - name: Detect relevant changes
+        id: changes
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+        run: |
+          run=true
+          case "$GITHUB_EVENT_NAME" in
+            pull_request|merge_group)
+              # A queue batch may be deeper than the checkout. If the base
+              # remains unavailable, run the full check.
+              if [ -n "$BASE_SHA" ]; then
+                git cat-file -e "$BASE_SHA^{commit}" 2>/dev/null ||
+                  git fetch --no-tags --depth=1 origin "$BASE_SHA" || :
+                if changed=$(git diff --name-only "$BASE_SHA" HEAD -- \
+                  .github/workflows/formal-proofs.yml runtime/ .github/actions/setup-pion/ \
+                  bootstrap/pionc-seed.ssa.gz compiler/src/ lean/ \
+                  scripts/build-qbe.sh scripts/build-runtime.sh scripts/lean-lock.sh \
+                  scripts/test-lean.sh tests/e2e/p35a_verify_mut/vlib/ tests/lean/ \
+                  tests/soundness/ tools/qbe_tv/ vendor/qbe/); then
+                  [ -n "$changed" ] || run=false
+                fi
+              fi
+              ;;
+          esac
+          echo "run=$run" >> "$GITHUB_OUTPUT"
 
       - name: Fetch bootstrap Pion
+        if: steps.changes.outputs.run == 'true'
         id: bootstrap
         uses: ./.github/actions/setup-pion
         with:
@@ -152,6 +192,7 @@ jobs:
           add-to-path: false
 
       - name: Compute Linux QBE cache key
+        if: steps.changes.outputs.run == 'true'
         id: qbe_key
         run: |
           h="$(
@@ -163,6 +204,7 @@ jobs:
           echo "h=$h" >> "$GITHUB_OUTPUT"
 
       - name: Restore Linux x86_64 QBE cache
+        if: steps.changes.outputs.run == 'true'
         id: qbecache
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
@@ -172,6 +214,7 @@ jobs:
           key: qbe-linux-x86_64-v1-${{ hashFiles('vendor/qbe/**', 'scripts/build-qbe.sh') }}-${{ steps.qbe_key.outputs.h }}
 
       - name: Validate restored Linux QBE cache
+        if: steps.changes.outputs.run == 'true'
         env:
           CACHE_HIT: ${{ steps.qbecache.outputs.cache-hit }}
         run: |
@@ -191,6 +234,7 @@ jobs:
           fi
 
       - name: Restore Lean toolchain and dependencies
+        if: steps.changes.outputs.run == 'true'
         id: lean-seed
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
@@ -198,6 +242,7 @@ jobs:
           key: lean-proof-v3-${{ env.LEAN_SEED_SHA256 }}-${{ env.LEAN_PROOFS_SEED_SHA256 }}-${{ runner.os }}-${{ runner.arch }}-${{ env.ELAN_VERSION }}-${{ env.AENEAS_REV }}-${{ hashFiles('lean/lean-toolchain', 'lean/lake-manifest.json', 'lean/PionLean.lean', 'lean/PionLean/**') }}
 
       - name: Restore Pion build cache
+        if: steps.changes.outputs.run == 'true'
         id: pion-cas
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
@@ -206,6 +251,7 @@ jobs:
           restore-keys: lean-pion-cas-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('bootstrap/pionc-seed.ssa.gz', 'vendor/qbe/**', 'runtime/**') }}-
 
       - name: Build the candidate extractor and run the proofs
+        if: steps.changes.outputs.run == 'true'
         env:
           LEAN_SEED_CACHE_HIT: ${{ steps.lean-seed.outputs.cache-hit }}
           BOOTSTRAP_PIONC: ${{ steps.bootstrap.outputs.pionc }}
@@ -277,7 +323,7 @@ jobs:
           cmp "$RUNNER_TEMP/lean-tree.before" "$RUNNER_TEMP/lean-tree.after"
 
       - name: Save Linux x86_64 QBE cache
-        if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.qbecache.outputs.cache-hit != 'true'
+        if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.changes.outputs.run == 'true' && steps.qbecache.outputs.cache-hit != 'true'
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: |
@@ -286,20 +332,20 @@ jobs:
           key: qbe-linux-x86_64-v1-${{ hashFiles('vendor/qbe/**', 'scripts/build-qbe.sh') }}-${{ steps.qbe_key.outputs.h }}
 
       - name: Collect the warmed package cache
-        if: github.ref == 'refs/heads/main' && steps.lean-seed.outputs.cache-hit != 'true'
+        if: github.ref == 'refs/heads/main' && steps.changes.outputs.run == 'true' && steps.lean-seed.outputs.cache-hit != 'true'
         run: |
           mv "$LEAN_WORK/proj/.lake/packages" "$RUNNER_TEMP/lean-seed/packages"
           mv "$LEAN_WORK/proj/.lake/build" "$RUNNER_TEMP/lean-seed/build"
 
       - name: Save Lean toolchain and dependencies
-        if: github.ref == 'refs/heads/main' && steps.lean-seed.outputs.cache-hit != 'true'
+        if: github.ref == 'refs/heads/main' && steps.changes.outputs.run == 'true' && steps.lean-seed.outputs.cache-hit != 'true'
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ${{ runner.temp }}/lean-seed
           key: ${{ steps.lean-seed.outputs.cache-primary-key }}
 
       - name: Save Pion build cache
-        if: github.ref == 'refs/heads/main' && steps.pion-cas.outputs.cache-hit != 'true'
+        if: github.ref == 'refs/heads/main' && steps.changes.outputs.run == 'true' && steps.pion-cas.outputs.cache-hit != 'true'
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ${{ runner.temp }}/lean-pion-cas
