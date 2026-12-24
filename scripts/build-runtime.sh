@@ -283,7 +283,7 @@ case "$UNAME_S:$UNAME_M" in
     MACOSX_DEPLOYMENT_TARGET="$_mac_ver"
     export MACOSX_DEPLOYMENT_TARGET
     RT_FLAGS="$RT_FLAGS -mmacosx-version-min=$_mac_ver"
-    RT_PROBE_FLAGS="-mno-outline -fno-jump-tables"
+    RT_PROBE_FLAGS="-fno-jump-tables"
     # Apple Clang enables cold-code splitting by default, outlining 15 tiny
     # `pion_die` tail stubs plus 4 larger cold blocks into `.cold.*` local
     # Mach-O symbols (~0.9 KB on Xcode 16.4 / ~1.2 KB on Clang 21 of symbol/
