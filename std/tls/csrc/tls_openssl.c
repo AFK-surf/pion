@@ -4,6 +4,7 @@
 #include "tls_abi.h"
 #include "tls_linger.h"
 #include "tls_wake_reg.h"
+#include "tls_listener_reg.h"
 #include "pion_ioerr.h"
 
 #include <arpa/inet.h>
@@ -377,6 +378,7 @@ typedef struct {
 } PionTlsConn;
 
 typedef struct {
+  PionTlsListenerRef ref; /* first: see tls_listener_reg.h */
   SSL_CTX *ctx;
   int fd;
   int port;
@@ -1525,7 +1527,7 @@ void pion_tls_close(void *h) {
   free(c);
 }
 
-void *pion_tls_listen_ex(
+int64_t pion_tls_listen_ex(
     const char *host,
     int32_t port,
     const char *cert_pem,
@@ -1542,7 +1544,7 @@ void *pion_tls_listen_ex(
     *out_port = 0;
   }
   if (!ossl_ready(err_buf, err_cap)) {
-    return NULL;
+    return 0;
   }
   pthread_once(&g_sigpipe_once, ignore_sigpipe);
   drain_openssl_errors(NULL, 0);
@@ -1550,7 +1552,7 @@ void *pion_tls_listen_ex(
   uint8_t *alpn_wire = NULL;
   size_t alpn_wire_len = 0;
   if (encode_alpn_wire(alpn_csv, &alpn_wire, &alpn_wire_len, err_buf, err_cap) != 0) {
-    return NULL;
+    return 0;
   }
 
   SSL_CTX *ctx = SSL_CTX_new(TLS_server_method());
@@ -1559,7 +1561,7 @@ void *pion_tls_listen_ex(
     drain_openssl_errors(errs, sizeof(errs));
     free(alpn_wire);
     set_err(err_buf, err_cap, "SSL_CTX_new failed: %s", errs);
-    return NULL;
+    return 0;
   }
   SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION);
 
@@ -1569,7 +1571,7 @@ void *pion_tls_listen_ex(
     free(alpn_wire);
     set_err(err_buf, err_cap, "loading certificate chain `%s` failed: %s", cert_pem, errs);
     SSL_CTX_free(ctx);
-    return NULL;
+    return 0;
   }
   if (SSL_CTX_use_PrivateKey_file(ctx, key_pem, SSL_FILETYPE_PEM) != 1) {
     char errs[256];
@@ -1577,7 +1579,7 @@ void *pion_tls_listen_ex(
     free(alpn_wire);
     set_err(err_buf, err_cap, "loading private key `%s` failed: %s", key_pem, errs);
     SSL_CTX_free(ctx);
-    return NULL;
+    return 0;
   }
   if (SSL_CTX_check_private_key(ctx) != 1) {
     char errs[256];
@@ -1591,7 +1593,7 @@ void *pion_tls_listen_ex(
         cert_pem,
         errs);
     SSL_CTX_free(ctx);
-    return NULL;
+    return 0;
   }
 
   int fd = socket(AF_INET, SOCK_STREAM, 0);
@@ -1599,7 +1601,7 @@ void *pion_tls_listen_ex(
     free(alpn_wire);
     set_err(err_buf, err_cap, "listen on %s:%d failed: %s", host ? host : "", (int)port, strerror(errno));
     SSL_CTX_free(ctx);
-    return NULL;
+    return 0;
   }
   int yes = 1;
   setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
@@ -1617,7 +1619,7 @@ void *pion_tls_listen_ex(
     free(alpn_wire);
     SSL_CTX_free(ctx);
     set_err(err_buf, err_cap, "listen on %s:%d failed: invalid bind address", host, (int)port);
-    return NULL;
+    return 0;
   }
 
   if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0 || listen(fd, 128) != 0) {
@@ -1626,7 +1628,7 @@ void *pion_tls_listen_ex(
     free(alpn_wire);
     SSL_CTX_free(ctx);
     set_err(err_buf, err_cap, "listen on %s:%d failed: %s", host ? host : "", (int)port, strerror(e));
-    return NULL;
+    return 0;
   }
 
   struct sockaddr_in bound;
@@ -1642,7 +1644,7 @@ void *pion_tls_listen_ex(
     free(alpn_wire);
     SSL_CTX_free(ctx);
     set_err(err_buf, err_cap, "out of memory");
-    return NULL;
+    return 0;
   }
   l->ctx = ctx;
   l->fd = fd;
@@ -1658,10 +1660,10 @@ void *pion_tls_listen_ex(
   if (out_port) {
     *out_port = bound_port;
   }
-  return l;
+  return pion_tls_listener_add(&l->ref);
 }
 
-void *pion_tls_listen(
+int64_t pion_tls_listen(
     const char *host,
     int32_t port,
     const char *cert_pem,
@@ -1673,28 +1675,59 @@ void *pion_tls_listen(
   return pion_tls_listen_ex(host, port, cert_pem, key_pem, NULL, out_fd, out_port, err_buf, err_cap);
 }
 
-void *pion_tls_accept(
-    void *lh,
+/* Waits for `events` on `fd` (none when -1). 1: ready, 0: the time is over, -1:
+ * the listener was closed, or an error. `shutdown` on a listening socket ends its
+ * wait for connections, and poll reports it as hung up from then on. */
+static int wait_fd_or_stop(PionTlsListener *l, int fd, short events, int64_t deadline_ms) {
+  for (;;) {
+    int64_t left = deadline_ms > 0 ? deadline_ms - now_ms() : -1;
+    if (deadline_ms > 0 && left <= 0) {
+      return 0;
+    }
+    struct pollfd p[2] = {{l->fd, 0, 0}, {fd, events, 0}};
+    int pr = poll(p, 2, (int)left);
+    if (pr < 0 && errno != EINTR) {
+      return -1;
+    }
+    if (pr > 0) {
+      return p[0].revents ? -1 : 1;
+    }
+  }
+}
+
+/* Closed, or `l->fd` is no listening socket any more. */
+static int listener_stopped(PionTlsListener *l) {
+  struct pollfd p = {l->fd, 0, 0};
+  return poll(&p, 1, 0) > 0;
+}
+
+static void free_listener(PionTlsListener *l) {
+  SSL_CTX_free(l->ctx);
+  drain_openssl_errors(NULL, 0);
+  close(l->fd);
+  free(l->alpn_wire);
+  free(l);
+}
+
+static void *accept_on(
+    PionTlsListener *l,
     int32_t *out_fd,
     char *sni_buf,
     int32_t sni_cap,
     char *err_buf,
     int32_t err_cap) {
-  if (out_fd) {
-    *out_fd = -1;
-  }
-  if (sni_buf && sni_cap > 0) {
-    sni_buf[0] = '\0';
-  }
-  if (!lh) {
-    set_err(err_buf, err_cap, "accept on closed listener");
-    return NULL;
-  }
-  PionTlsListener *l = (PionTlsListener *)lh;
-  int cfd = accept(l->fd, NULL, NULL);
-  if (cfd < 0) {
-    set_err(err_buf, err_cap, "accept on listener fd %d failed: %s", l->fd, strerror(errno));
-    return NULL;
+  int cfd;
+  while ((cfd = accept(l->fd, NULL, NULL)) < 0) {
+    int e = errno;
+    if (listener_stopped(l)) {
+      set_err(err_buf, err_cap, "accept on closed listener");
+      return NULL;
+    }
+    if (e != EINTR && e != ECONNABORTED) {
+      /* Out of descriptors or memory: the connection stays in the queue, and
+       * without a pause this would spin. */
+      wait_fd_or_stop(l, -1, 0, now_ms() + 100);
+    }
   }
 
   drain_openssl_errors(NULL, 0);
@@ -1721,6 +1754,8 @@ void *pion_tls_accept(
     return NULL;
   }
   int rc = 0;
+  int waited = 1;
+  int64_t deadline = now_ms() + PION_TLS_ACCEPT_HANDSHAKE_MS;
   for (;;) {
     errno = 0;
     rc = SSL_accept(ssl);
@@ -1729,12 +1764,10 @@ void *pion_tls_accept(
     }
     int ssl_err = SSL_get_error(ssl, rc);
     if (ssl_err == SSL_ERROR_WANT_READ || ssl_err == SSL_ERROR_WANT_WRITE) {
-      int pr = wait_fd_deadline(
-          cfd, ssl_err == SSL_ERROR_WANT_WRITE ? POLLOUT : POLLIN, 0);
-      if (pr < 0) {
-        break;
+      waited = wait_fd_or_stop(l, cfd, ssl_err == SSL_ERROR_WANT_WRITE ? POLLOUT : POLLIN, deadline);
+      if (waited > 0) {
+        continue;
       }
-      continue;
     }
     break;
   }
@@ -1744,6 +1777,10 @@ void *pion_tls_accept(
     drain_openssl_errors(errs, sizeof(errs));
     SSL_free(ssl);
     close(cfd);
+    if (waited <= 0) {
+      set_err(err_buf, err_cap, "TLS server handshake %s", waited == 0 ? "timed out" : "failed: listener closed");
+      return NULL;
+    }
     set_err(
         err_buf,
         err_cap,
@@ -1794,20 +1831,43 @@ void *pion_tls_accept(
   return c;
 }
 
-void pion_tls_listener_close(void *lh) {
-  if (!lh) {
+void *pion_tls_accept(
+    int64_t id,
+    int32_t *out_fd,
+    char *sni_buf,
+    int32_t sni_cap,
+    char *err_buf,
+    int32_t err_cap) {
+  if (out_fd) {
+    *out_fd = -1;
+  }
+  if (sni_buf && sni_cap > 0) {
+    sni_buf[0] = '\0';
+  }
+  PionTlsListener *l = (PionTlsListener *)pion_tls_listener_acquire(id, 0);
+  if (!l) {
+    set_err(err_buf, err_cap, "accept on closed listener");
+    return NULL;
+  }
+  void *c = accept_on(l, out_fd, sni_buf, sni_cap, err_buf, err_cap);
+  if (pion_tls_listener_release(&l->ref)) {
+    free_listener(l);
+  }
+  return c;
+}
+
+/* Does not wait for the threads in `pion_tls_accept`; the last one to leave frees
+ * the listener. Until then its descriptor stays open, so that no other file gets
+ * the same number while a thread may still use it. */
+void pion_tls_listener_close(int64_t id) {
+  PionTlsListener *l = (PionTlsListener *)pion_tls_listener_acquire(id, 1);
+  if (!l) {
     return;
   }
-  PionTlsListener *l = (PionTlsListener *)lh;
-  if (l->ctx) {
-    SSL_CTX_free(l->ctx);
+  shutdown(l->fd, SHUT_RDWR); /* ends every wait: see wait_fd_or_stop */
+  if (pion_tls_listener_release(&l->ref)) {
+    free_listener(l);
   }
-  drain_openssl_errors(NULL, 0);
-  if (l->fd >= 0) {
-    close(l->fd);
-  }
-  free(l->alpn_wire);
-  free(l);
 }
 
 void pion_tls_android_set_vm(void *vm) {

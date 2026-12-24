@@ -283,7 +283,7 @@ int main(int argc, char **argv) {
     int ok1 = !h1 && strncmp(err, "TLS unavailable: ", 17) == 0;
     void *h2 = pion_tls_wrap_fd(sv[0], "localhost", 1, err, sizeof(err));
     int ok2 = !h2 && strncmp(err, "TLS unavailable: ", 17) == 0 && write(sv[0], "x", 1) == 1;
-    void *h3 = pion_tls_listen_ex("127.0.0.1", 0, "c.pem", "k.pem", NULL, &fd, &port, err, sizeof(err));
+    int64_t h3 = pion_tls_listen_ex("127.0.0.1", 0, "c.pem", "k.pem", NULL, &fd, &port, err, sizeof(err));
     int ok3 = !h3 && strncmp(err, "TLS unavailable: ", 17) == 0;
     int kept = pipe_handler_is(on_pipe);
     printf("connect=%d wrap_fd=%d listen=%d sigpipe_handler_kept=%d\n", ok1, ok2, ok3, kept);

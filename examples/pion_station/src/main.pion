@@ -3,6 +3,12 @@
 ///|
 ///|   pion_station --cert <pem> --key <pem> [--db <path>] [--port <p>] [--port-file <fifo>] [--workers <n>]
 ///|   pion_station --self-test --cert <pem> --key <pem> [--db <path>] [--port <p>] [--expect-proto TLSv1.3]
+///|
+///| 8 threads share the listener; each accepts, serves and closes one connection
+///| after the other. A client has 10 s for the TLS handshake and 10 s for its
+///| request; with all 8 threads busy, new connections wait in the system's queue.
+///| `GET /events` streams run on threads of their own, at most 64 at a time; one
+///| more gets a 503.
 
 import "store"
 import "router"
@@ -159,7 +165,29 @@ fn serve_sse(world : World, hub : SseHub, conn : tls::TlsConn, query : String) -
   tls::tls_close(world, conn)
 }
 
-/// Runs the HTTPS accept loop + background worker pool inside a single `scope`.
+let HTTP_THREADS : Int = 8
+let REQUEST_MS : Int = 10000
+let MAX_STREAMS : Int = 64
+
+fn station_router(st : router::StationState, workers : Int) -> Result[router::Router, String] {
+  let rt = router::build_station_router(st)?
+  router::router_add(rt, "GET", "^/info$", "", "", StationInfoHandler::{ version: "1.0", workers: workers })?
+  Ok(rt)
+}
+
+/// What the HTTP threads share.
+struct Server {
+  st : router::StationState
+  hub : SseHub
+  listener : tls::TlsListener
+  workers : Int
+  streams : AtomicInt
+  /// HTTP threads that still accept.
+  accepting : AtomicInt
+  rc : AtomicInt
+}
+
+/// Runs the HTTPS threads + background worker pool inside a single `scope`.
 fn run_server(
   world : World,
   st : router::StationState,
@@ -167,39 +195,61 @@ fn run_server(
   listener : tls::TlsListener,
   workers : Int,
 ) -> Int {
-  let rt = match router::build_station_router(st) {
-    Ok(r) => r
-    Err(e) => {
-      io_eprintln(world, "router init failed: " + e)
-      return 1
-    }
+  let srv = Server::{
+    st: st,
+    hub: hub,
+    listener: listener,
+    workers: workers,
+    streams: AtomicInt::new(0),
+    accepting: AtomicInt::new(HTTP_THREADS),
+    rc: AtomicInt::new(0),
   }
-  match router::router_add(rt, "GET", "^/info$", "", "", StationInfoHandler::{ version: "1.0", workers: workers }) {
-    Ok(_) => ()
-    Err(e) => {
-      io_eprintln(world, "info route init failed: " + e)
-      return 1
-    }
-  }
-  let accept_rc = AtomicInt::new(0)
   scope(world, fn(s : Scope) -> Unit {
     let mut w = 0
     while w < workers {
-      spawn(s, fn() -> Unit {
-        worker_loop(world, st, hub)
-      })
+      spawn(s, fn() -> Unit { worker_loop(world, st, hub) })
       w = w + 1
     }
-    while true {
-      match tls::tls_accept(world, listener) {
-        Ok(conn) =>
-        match tls::tls_read_http_request(world, conn) {
-          Err(e) => {
-            let _ = st.counters.total_reqs.fetch_add(1)
-            let r = router::err_resp(st.counters, 400, e)
-            let _ = tls::tls_write_http_response(world, conn, r.status, r.content_type, r.body)
-            tls::tls_close(world, conn)
-          }
+    let mut h = 0
+    while h < HTTP_THREADS {
+      spawn(s, fn() -> Unit { http_thread(world, srv) })
+      h = h + 1
+    }
+  })
+  srv.rc.load()
+}
+
+/// One HTTP thread. The streams it starts end with its scope; `accept_loop` ends
+/// once the listener is closed.
+fn http_thread(world : World, srv : Server) -> Unit {
+  scope(world, fn(s : Scope) -> Unit {
+    match station_router(srv.st, srv.workers) {
+      Ok(rt) => accept_loop(world, srv, rt, s)
+      Err(e) => {
+        io_eprintln(world, "router init failed: " + e)
+        srv.rc.store(1)
+        tls::tls_listener_close(world, srv.listener)
+      }
+    }
+    // The last thread to stop: no request can add a job or a stream any more.
+    // Gracefully drain all queued jobs before releasing SSE streams and exiting scope.
+    if srv.accepting.fetch_add(-1) == 1 {
+      srv.st.job_tx.close()
+      sse_close_all(srv.hub)
+    }
+  })
+}
+
+fn accept_loop(world : World, srv : Server, rt : router::Router, s : Scope) -> Unit {
+  let st = srv.st
+  let hub = srv.hub
+  while true {
+    match tls::tls_accept(world, srv.listener) {
+      Ok(conn) => {
+        // The answer, too, may not wait for a client without an end.
+        let _ = tls::tls_set_timeout(world, conn, 0, REQUEST_MS)
+        match tls::tls_read_http_request_timeout(world, conn, REQUEST_MS) {
+          Err(e) => refuse(world, st, conn, 400, e)
           Ok(req) =>
           if req.path != "/events" {
             let resp = router::router_dispatch(
@@ -218,38 +268,47 @@ fn run_server(
             }
             tls::tls_close(world, conn)
             if resp.quit {
-              break
+              tls::tls_listener_close(world, srv.listener)
             }
           } else if req.method != "GET" {
-            let _ = st.counters.total_reqs.fetch_add(1)
-            let r = router::err_resp(st.counters, 405, "use GET for /events")
-            let _ = tls::tls_write_http_response(world, conn, r.status, r.content_type, r.body)
-            tls::tls_close(world, conn)
+            refuse(world, st, conn, 405, "use GET for /events")
+          } else if srv.streams.fetch_add(1) >= MAX_STREAMS {
+            let _ = srv.streams.fetch_add(-1)
+            refuse(world, st, conn, 503, "too many streams")
           } else {
             let _ = st.counters.total_reqs.fetch_add(1)
             let _ = st.counters.sse_reqs.fetch_add(1)
             let q = req.query
+            let streams = srv.streams
             spawn(s, fn() -> Unit {
               serve_sse(world, hub, move conn, q)
+              let _ = streams.fetch_add(-1)
             })
           }
         }
-        Err(e) => {
-          if e.starts_with("accept") {
-            io_eprintln(world, "server: " + e)
-            accept_rc.store(1)
-            break
-          }
-          let _ = st.counters.handshake_failures.fetch_add(1)
-          io_eprintln(world, "server: handshake refused: " + e)
+      }
+      Err(e) => {
+        if tls::tls_listener_is_closed(srv.listener) {
+          break
         }
+        if e.starts_with("accept") {
+          io_eprintln(world, "server: " + e)
+          srv.rc.store(1)
+          tls::tls_listener_close(world, srv.listener)
+          break
+        }
+        let _ = st.counters.handshake_failures.fetch_add(1)
+        io_eprintln(world, "server: handshake refused: " + e)
       }
     }
-    // Gracefully drain all queued jobs before releasing SSE streams and exiting scope.
-    st.job_tx.close()
-    sse_close_all(hub)
-  })
-  accept_rc.load()
+  }
+}
+
+fn refuse(world : World, st : router::StationState, conn : tls::TlsConn, status : Int, why : String) -> Unit {
+  let _ = st.counters.total_reqs.fetch_add(1)
+  let r = router::err_resp(st.counters, status, why)
+  let _ = tls::tls_write_http_response(world, conn, r.status, r.content_type, r.body)
+  tls::tls_close(world, conn)
 }
 
 fn serve(world : World, opts : Options) -> Int {

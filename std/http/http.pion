@@ -1141,7 +1141,67 @@ fn stream_http_message(
   }
 }
 
-/// Reads one request from `fd` (head plus `content-length` or chunked body) and parses it.
+/// Streams one HTTP message from `fd` through `poll`, returning an `Err` once
+/// `until` has passed.
+fn stream_http_message_timeout(
+  w : World,
+  fd : Int,
+  poll : Int,
+  until : Int64,
+  seed : String,
+  seed_off : Int,
+  is_request : Bool,
+) -> Result[HttpStreamResult, String] {
+  let f = http_framer_new(is_request)
+  if seed_off < seed.length() {
+    let init = if seed_off == 0 { seed } else { seed.slice(seed_off, seed.length()) }
+    match http_framer_feed(f, init) {
+      HttpFrameStep::NeedMore => ()
+      HttpFrameStep::Complete(raw, tail) => return Ok(HttpStreamResult::Complete(raw, tail))
+      HttpFrameStep::Error(e) => return Err(e)
+    }
+  }
+  while true {
+    let chunk = read_until(w, fd, poll, until)?
+    if chunk.length() == 0 {
+      break
+    }
+    match http_framer_feed(f, chunk) {
+      HttpFrameStep::NeedMore => ()
+      HttpFrameStep::Complete(raw, tail) => return Ok(HttpStreamResult::Complete(raw, tail))
+      HttpFrameStep::Error(e) => return Err(e)
+    }
+  }
+  match http_framer_finish_eof(f) {
+    HttpEof::Empty => Ok(HttpStreamResult::EofEmpty)
+    HttpEof::Complete(raw) => Ok(HttpStreamResult::Complete(raw, ""))
+    HttpEof::Truncated(raw) => Ok(HttpStreamResult::EofTruncated(raw))
+  }
+}
+
+/// Reads from `fd` once `poll`, which watches only that, says that it can be read;
+/// an `Err` once `until` has passed.
+fn read_until(w : World, fd : Int, poll : Int, until : Int64) -> Result[String, String] {
+  let fds : Array[Int] = []
+  let events : Array[Int] = []
+  while true {
+    let left = until - clock_monotonic_us()
+    if left <= 0L {
+      break
+    }
+    let n = poll_wait(w, poll, fds, events, 1, ((left + 999L) / 1000L).to_int())
+    if n > 0 {
+      return Ok(tcp_read(w, fd, 65536))
+    }
+    if n < 0 {
+      return Err("waiting for the socket failed")
+    }
+  }
+  Err("read timed out")
+}
+
+/// Reads one request from `fd` (head plus `content-length` or chunked body) and
+/// parses it. It has no time limit; `conn_read_request_timeout` on `new_conn(fd)` has.
 pub fn read_http_request(w : World, fd : Int) -> Result[HttpRequest, String] {
   match stream_http_message(w, fd, "", 0, true)? {
     HttpStreamResult::Complete(raw, _) => parse_request(raw)
@@ -1213,7 +1273,9 @@ fn conn_advance(conn : HttpConn, next_off : Int) -> Unit {
 
 /// Next request on the connection: `Ok(None)` when the peer closed cleanly
 /// between requests, `Err` for a malformed, oversized or truncated request.
-/// Callers should close `conn` after any `Err`.
+/// Callers should close `conn` after any `Err`. It waits without a limit for a
+/// client that sends nothing, or a byte now and then: a public server uses
+/// `conn_read_request_timeout`.
 pub fn conn_read_request(w : World, conn : HttpConn) -> Result[Option[HttpRequest], String] {
   if conn.off < conn.buf.length() {
     let (exp, body_at) = inspect_http_framing_from(conn.buf, conn.off, true)
@@ -1250,6 +1312,87 @@ pub fn conn_read_request(w : World, conn : HttpConn) -> Result[Option[HttpReques
     }
   }
   match stream_http_message(w, conn.fd, conn.buf, conn.off, true)? {
+    HttpStreamResult::EofEmpty => {
+      conn.buf = ""
+      conn.off = 0
+      Ok(None)
+    }
+    HttpStreamResult::EofTruncated(_) => Err("connection closed mid-request")
+    HttpStreamResult::Complete(raw, tail) => {
+      let req = parse_request(raw)?
+      conn.buf = tail
+      conn.off = 0
+      Ok(Some(req))
+    }
+  }
+}
+
+/// `conn_read_request` with `timeout_ms` (`<= 0`: no limit) from the call to the
+/// last byte of the request, however many pieces it arrives in; on a kept
+/// connection that includes the wait for the next request. Past it the `Err`
+/// contains `timed out`.
+pub fn conn_read_request_timeout(w : World, conn : HttpConn, timeout_ms : Int) -> Result[Option[HttpRequest], String] {
+  if timeout_ms <= 0 {
+    return conn_read_request(w, conn)
+  }
+  if conn_buffered_request(conn)? is Some(req) {
+    return Ok(Some(req))
+  }
+  let until = clock_monotonic_us() + timeout_ms.to_int64() * 1000L
+  let fd = conn.fd
+  let poll = poll_create(w)
+  if poll < 0 {
+    return Err("cannot wait for the socket with a time limit")
+  }
+  let r = if poll_ctl(w, poll, 1, fd, 1) {
+    stream_http_message_timeout(w, fd, poll, until, conn.buf, conn.off, true)
+  } else {
+    Err("cannot wait for the socket with a time limit")
+  }
+  poll_close(w, poll)
+  conn_finish_request(conn, r?)
+}
+
+fn conn_buffered_request(conn : HttpConn) -> Result[Option[HttpRequest], String] {
+  if conn.off < conn.buf.length() {
+    let (exp, body_at) = inspect_http_framing_from(conn.buf, conn.off, true)
+    if exp >= 0 {
+      let start = skip_blank_lines_from(conn.buf, conn.off)
+      if exp - start > MAX_MESSAGE_BYTES {
+        return Err("request too large")
+      }
+      if conn.buf.length() >= exp {
+        let raw = conn.buf.slice(start, exp)
+        let req = parse_request(raw)?
+        conn_advance(conn, exp)
+        return Ok(Some(req))
+      }
+    } else if exp == -4 {
+      let start = skip_blank_lines_from(conn.buf, conn.off)
+      return Err(head_error_message(conn.buf.slice(start, body_at), true))
+    } else if exp == -2 {
+      let st = chunked_framing_new()
+      let r = chunked_framing_feed(st, conn.buf, body_at)
+      if r == 1 {
+        let start = skip_blank_lines_from(conn.buf, conn.off)
+        let end = body_at + st.consumed
+        if end - start > MAX_MESSAGE_BYTES {
+          return Err("request too large")
+        }
+        let raw = conn.buf.slice(start, end)
+        let req = parse_request(raw)?
+        conn_advance(conn, end)
+        return Ok(Some(req))
+      } else if r < 0 {
+        return Err(chunked_error_message(conn.buf.slice(body_at, conn.buf.length())))
+      }
+    }
+  }
+  Ok(None)
+}
+
+fn conn_finish_request(conn : HttpConn, res : HttpStreamResult) -> Result[Option[HttpRequest], String] {
+  match res {
     HttpStreamResult::EofEmpty => {
       conn.buf = ""
       conn.off = 0

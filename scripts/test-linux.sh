@@ -988,6 +988,8 @@ STATION_LIB_PATH="${LIBRARY_PATH:-}"
 if command -v openssl >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; then
   printf '%s\n' 'sh "$ROOT_DIR/scripts/test-linux.sh" --group tls_client' >> "$E2E_CMDS"
   printf '%s\n' 'sh "$ROOT_DIR/scripts/test-linux.sh" --group https_server' >> "$E2E_CMDS"
+  # Several threads accept on one TLS listener, with silent clients: waits for the 10 s of a handshake.
+  printf '%s\n' 'PION_E2E_IDLE=1 PATH="$ORIG_PATH" sh "$ROOT_DIR/std/tls/e2e/run_accept_e2e.sh" "$PIONC"' >> "$E2E_CMDS"
   printf '%s\n' 'sh "$ROOT_DIR/scripts/test-linux.sh" --group fetch' >> "$E2E_CMDS"
   if { [ -f /usr/include/sqlite3.h ] || pkg-config --exists sqlite3 2>/dev/null || [ -f "${MULTIARCH_LIB_DIR}/libsqlite3.so.0" ]; } \
     && command -v sqlite3 >/dev/null 2>&1; then

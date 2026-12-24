@@ -642,6 +642,8 @@ sh "$ROOT_DIR/tests/e2e/test_norun_and_dep_cache/run_e2e.sh" "$PIONC2"  # shard 
 sh "$ROOT_DIR/std/tls/e2e/run_e2e.sh" "$PIONC2"  # shard 2
 # A TLS peer that stops reading for 10.6 s: only waits, so it runs beside the shard's jobs.
 PION_E2E_IDLE=1 sh "$ROOT_DIR/std/tls/e2e/run_stall_e2e.sh" "$PIONC2"  # shard 2
+# Several threads accept on one TLS listener, with silent clients: waits for the 10 s of a handshake.
+PION_E2E_IDLE=1 sh "$ROOT_DIR/std/tls/e2e/run_accept_e2e.sh" "$PIONC2"  # shard 0
 # E2E: testmeta CAS fast path, streaming test SSA, and invalidation soundness.
 sh "$ROOT_DIR/tests/e2e/testmeta_cas/run_e2e.sh" "$PIONC2"  # shard 1
 # Folded [4/6] std/* + text_stats + regex 13/13 ReDoS + init + doc, strict .pionstub, dogfood release apps, [5/6] standalone e2e, and [6/6] TLS/flagship.

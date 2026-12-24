@@ -1892,7 +1892,7 @@ void pion_tls_close(void *h) {
   conn_free(env, c);
 }
 
-void *pion_tls_listen_ex(
+int64_t pion_tls_listen_ex(
     const char *host,
     int32_t port,
     const char *cert_pem,
@@ -1910,10 +1910,10 @@ void *pion_tls_listen_ex(
   if (out_fd) *out_fd = -1;
   if (out_port) *out_port = 0;
   set_err(err_buf, err_cap, "unsupported: no TLS server on Android");
-  return NULL;
+  return 0;
 }
 
-void *pion_tls_listen(
+int64_t pion_tls_listen(
     const char *host,
     int32_t port,
     const char *cert_pem,
@@ -1926,19 +1926,19 @@ void *pion_tls_listen(
 }
 
 void *pion_tls_accept(
-    void *lh,
+    int64_t id,
     int32_t *out_fd,
     char *sni_buf,
     int32_t sni_cap,
     char *err_buf,
     int32_t err_cap) {
-  (void)lh;
+  (void)id;
   if (out_fd) *out_fd = -1;
   if (sni_buf && sni_cap > 0) sni_buf[0] = '\0';
   set_err(err_buf, err_cap, "unsupported: no TLS server on Android");
   return NULL;
 }
 
-void pion_tls_listener_close(void *lh) {
-  (void)lh;
+void pion_tls_listener_close(int64_t id) {
+  (void)id;
 }

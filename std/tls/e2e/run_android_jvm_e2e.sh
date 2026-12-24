@@ -240,11 +240,11 @@ int main(int argc, char **argv) {
   }
   if (!strstr(err, "unsupported")) die("expected unsupported error for verify_cert=0");
   int32_t lport = 0;
-  if (pion_tls_listen("127.0.0.1", 0, cert_pem, cert_pem, &fd, &lport, err, sizeof err) != NULL) {
+  if (pion_tls_listen("127.0.0.1", 0, cert_pem, cert_pem, &fd, &lport, err, sizeof err) != 0) {
     die("tls_listen unexpectedly succeeded");
   }
   if (!strstr(err, "unsupported")) die("expected unsupported error for tls_listen");
-  if (pion_tls_accept(NULL, &fd, err, sizeof err, err, sizeof err) != NULL) {
+  if (pion_tls_accept(0, &fd, err, sizeof err, err, sizeof err) != NULL) {
     die("tls_accept unexpectedly succeeded");
   }
 

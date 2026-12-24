@@ -1,0 +1,87 @@
+///| A server for `run_accept_e2e.sh`: 4 threads share one listener, without
+///| `unsafe`.
+///|
+///|   tls_serve tls <cert.pem> <key.pem>
+///|   tls_serve plain                    HTTP without TLS (`conn_read_request_timeout`)
+///|
+///| Prints the port. Every thread accepts a connection, reads one request within
+///| 3 s, answers with its path and closes. With `tls`, a line on stdin closes the
+///| listener from the main thread, and every other thread has to come back;
+///| `plain` runs until it is killed.
+
+import "http"
+import "tls"
+
+let THREADS : Int = 4
+let REQUEST_MS : Int = 3000
+
+fn serve_tls(world : World, listener : tls::TlsListener) -> Unit {
+  while true {
+    match tls::tls_accept(world, listener) {
+      Ok(c) => {
+        match tls::tls_read_http_request_timeout(world, c, REQUEST_MS) {
+          Ok(req) => {
+            let _ = tls::tls_write_http_response(world, c, 200, "text/plain", req.path)
+          }
+          Err(e) => io_eprintln(world, "request: " + e)
+        }
+        tls::tls_close(world, c)
+      }
+      Err(e) => {
+        io_eprintln(world, "refused: " + e)
+        if e.starts_with("accept") {
+          return
+        }
+      }
+    }
+  }
+}
+
+fn serve_plain(world : World, listener : Int) -> Unit {
+  while true {
+    let fd = tcp_accept(world, listener)
+    match http::conn_read_request_timeout(world, http::new_conn(fd), REQUEST_MS) {
+      Ok(Some(req)) => {
+        let _ = http::write_http_response(world, fd, http::ok_json(req.path))
+      }
+      Ok(None) => ()
+      Err(e) => io_eprintln(world, "request: " + e)
+    }
+    tcp_close(world, fd)
+  }
+}
+
+pub fn main(world : World) -> Int {
+  let args = world_args(world)
+  if args[1] == "plain" {
+    let fd = tcp_listen(world, "127.0.0.1", 0)
+    scope(world, fn(s : Scope) -> Unit {
+      let mut i = 0
+      while i < THREADS {
+        spawn(s, fn() -> Unit { serve_plain(world, fd) })
+        i = i + 1
+      }
+      io_println(world, tcp_local_port(world, fd).to_string())
+    })
+    return 0
+  }
+  let listener = match tls::tls_listen(world, "127.0.0.1", 0, args[2], args[3]) {
+    Ok(l) => l
+    Err(e) => {
+      io_eprintln(world, "tls_serve: " + e)
+      return 1
+    }
+  }
+  scope(world, fn(s : Scope) -> Unit {
+    let mut i = 0
+    while i < THREADS {
+      spawn(s, fn() -> Unit { serve_tls(world, listener) })
+      i = i + 1
+    }
+    io_println(world, listener.port.to_string())
+    let _ = io_read_line(world)
+    tls::tls_listener_close(world, listener)
+  })
+  io_println(world, "closed")
+  0
+}

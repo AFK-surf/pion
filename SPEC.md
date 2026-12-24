@@ -5048,7 +5048,7 @@ each has `*_test.pion` tests and is `pionc fmt --check` clean.
   `show(v) -> String`, `write(sb, v)`, `show_array(xs)`, `write_array`, `write_option`, `write_map`, `sorted_keys`, `write_string_lit`.
 - **`std/http`**: HTTP/1.1 over `World` TCP — `parse_request`/`parse_response` (with `Transfer-Encoding: chunked` bodies via `decode_chunked`, rejecting stray CR in chunk-size lines), `parse_query` (`a=1&b=x%20y` → `Map[String, String]`, percent and `+` decoding), framing helpers `request_len`/`response_len`, transport-agnostic O(N) incremental framer `HttpFramer` (`http_framer_new`, `http_framer_feed -> HttpFrameStep` (`NeedMore` / `Complete(raw, tail)` / `Error(String)`), `http_framer_finish_eof -> HttpEof` (`Empty` / `Complete(raw)` / `Truncated(raw)`), all `#derive(Eq)`, shared by `std/http` and `std/tls`;
   strips leading blank lines on requests, rejects `Content-Length > MAX_MESSAGE_BYTES` and malformed chunked framing immediately without waiting for body bytes or EOF), `read_http_request`/`read_http_response`, keep-alive (`should_keep_alive`, where HTTP/1.0 defaults to close;
-  `format_response_ka`/`format_request_ka`/`write_http_response_ka`) and cursor-buffered `HttpConn` (`new_conn`, `conn_buffered`, `conn_read_request`, `conn_read_response`), which keeps pipelined bytes between requests in O(1) amortized space (preserving pre-existing buffered bytes on `Err`;
+  `format_response_ka`/`format_request_ka`/`write_http_response_ka`) and cursor-buffered `HttpConn` (`new_conn`, `conn_buffered`, `conn_read_request`, `conn_read_request_timeout(w, conn, timeout_ms)` (a limit for the whole request, the wait for it included), `conn_read_response`), which keeps pipelined bytes between requests in O(1) amortized space (preserving pre-existing buffered bytes on `Err`;
   callers should close `HttpConn` after framing/parse errors). Existing `Connection: close` APIs are unchanged.
   For clients that stream bodies of any size (`std/fetch`): `parse_response_head(head) -> Result[ResponseHead, String]` parses a response head without its final blank line strictly — `HTTP/1.1` or `HTTP/1.0`, a 3-digit status `>= 100`, optional reason phrase, `token ":" value` header lines (no whitespace before the colon, no obsolete line folding;
   no byte 0x00–0x1F other than HTAB and no 0x7F in a value or in the reason phrase, RFC 9110 §5.5;
@@ -6476,7 +6476,13 @@ each has `*_test.pion` tests and is `pionc fmt --check` clean.
     non-Android targets no-op), `is_ipv4_literal`, and streaming O(N) `https_request` (Content-Length & incremental chunked framing,
     returning immediately on malformed chunks) on top of `std/http`. Server: `tls_listen_with_alpn(w, host, port, cert_pem, key_pem, alpn) -> Result[TlsListener, String]`,
     `tls_listen(w, host, port, cert_pem, key_pem) -> Result[TlsListener, String]`, `tls_accept(w, listener) -> Result[TlsConn, String]` (client SNI in `conn.host`),
-    idempotent `tls_listener_close` (`tls_listener_is_closed`), streaming O(N) `tls_read_http_request`, `tls_write_http_response`.
+    idempotent `tls_listener_close` (`tls_listener_is_closed`), streaming O(N) `tls_read_http_request` and `tls_read_http_request_timeout(w, conn, timeout_ms)` (a limit for the whole request), `tls_write_http_response`.
+    `TlsListener` is `Send`: several threads may wait in `tls_accept` on one listener, and each does the whole handshake of the connection it took, with 10 s for all of it;
+    past them the connection is closed and the `Err` contains `timed out`.
+    An `Err` that starts with `accept` is about the listener, any other one about that connection only.
+    A connection that is gone before it was accepted is skipped, and without free descriptors or memory `tls_accept` tries again every 100 ms.
+    About 128 new connections wait while no thread accepts (256 on macOS).
+    `tls_listener_close` may be called from any thread and waits for none: every `tls_accept` returns an `Err` at once, also during a handshake.
     On Linux, Android and Windows, `tls_close` waits for at most about 500 ms until the peer's system has acknowledged what was written, and only when a plain close could lose it: data from the peer is unread, or (not on a Linux server) something written is not acknowledged yet.
     The waits of connections closed one after another in one thread add up.
     `std/tls/e2e/run_e2e.sh <pionc>` exercises loopback TLS 1.3/1.2 handshakes,

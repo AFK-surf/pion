@@ -117,7 +117,7 @@ extern "C" fn c_tls_listen(
   out_port : Ptr,
   err_buf : Ptr,
   err_cap : Int,
-) -> Ptr = "pion_tls_listen"
+) -> Int64 = "pion_tls_listen"
 extern "C" fn c_tls_listen_ex(
   host : Ptr,
   port : Int,
@@ -128,16 +128,16 @@ extern "C" fn c_tls_listen_ex(
   out_port : Ptr,
   err_buf : Ptr,
   err_cap : Int,
-) -> Ptr = "pion_tls_listen_ex"
+) -> Int64 = "pion_tls_listen_ex"
 extern "C" fn c_tls_accept(
-  lh : Ptr,
+  id : Int64,
   out_fd : Ptr,
   sni_buf : Ptr,
   sni_cap : Int,
   err_buf : Ptr,
   err_cap : Int,
 ) -> Ptr = "pion_tls_accept"
-extern "C" fn c_tls_listener_close(lh : Ptr) -> Unit = "pion_tls_listener_close"
+extern "C" fn c_tls_listener_close(id : Int64) -> Unit = "pion_tls_listener_close"
 extern "C" fn c_tls_android_set_vm(vm : Ptr) -> Unit = "pion_tls_android_set_vm"
 
 /// Client TLS connection options: certificate verification, connect/read/write
@@ -228,9 +228,10 @@ pub struct TlsWaker {
 }
 
 /// A listening TLS server socket. `port` is the bound port (the ephemeral one
-/// when `tls_listen` was given 0). Closing via `tls_listener_close` is idempotent.
+/// when `tls_listen` was given 0). It is `Send`: several threads may share it, each
+/// in its own `tls_accept`. Closing via `tls_listener_close` is idempotent.
 pub struct TlsListener {
-  handle : Ptr
+  id : Int64
   pub fd : Int
   pub port : Int
   closed : AtomicInt
@@ -243,7 +244,7 @@ pub fn tls_is_closed(conn : TlsConn) -> Bool {
 
 /// True after `tls_listener_close` has been called on `listener`.
 pub fn tls_listener_is_closed(listener : TlsListener) -> Bool {
-  listener.closed.load() != 0 || ptr_is_null(listener.handle)
+  listener.closed.load() != 0 || listener.id == 0L
 }
 
 /// Validates and encodes an ALPN protocol list into the comma-separated C ABI
@@ -897,10 +898,10 @@ pub fn tls_set_timeout(
   Ok(())
 }
 
-/// Computes the remaining millisecond budget for the next 64 KiB write chunk:
-/// returns `0` when no write timeout is configured, `> 0` remaining ms, or `-1`
+/// Computes the remaining millisecond budget for the next 64 KiB write chunk, or
+/// the next read of a request: returns `0` when no timeout is configured, `> 0` remaining ms, or `-1`
 /// when `deadline_us` has already expired.
-fn tls_write_chunk_timeout_ms(wt : Int, deadline_us : Int64) -> Int {
+fn remaining_timeout_ms(wt : Int, deadline_us : Int64) -> Int {
   if wt <= 0 {
     return 0
   }
@@ -957,7 +958,7 @@ pub fn tls_write_bytes(w : World, conn : TlsConn, data : Bytes) -> Result[Int, S
   unsafe { ptr_write_i32(err_buf, 0L, 0) }
   let mut off = 0
   while off < n {
-    let chunk_tmo = tls_write_chunk_timeout_ms(wt, deadline_us)
+    let chunk_tmo = remaining_timeout_ms(wt, deadline_us)
     if chunk_tmo < 0 {
       unsafe { ptr_free(buf) }
       unsafe { ptr_free(err_buf) }
@@ -998,7 +999,7 @@ pub fn tls_write_imm_bytes(w : World, conn : TlsConn, data : ImmBytes) -> Result
   unsafe { ptr_write_i32(err_buf, 0L, 0) }
   let mut off = 0
   while off < n {
-    let chunk_tmo = tls_write_chunk_timeout_ms(wt, deadline_us)
+    let chunk_tmo = remaining_timeout_ms(wt, deadline_us)
     if chunk_tmo < 0 {
       unsafe { ptr_free(buf) }
       unsafe { ptr_free(err_buf) }
@@ -1039,7 +1040,7 @@ pub fn tls_write_bytes_view(w : World, conn : TlsConn, data : BytesView) -> Resu
   unsafe { ptr_write_i32(err_buf, 0L, 0) }
   let mut off = 0
   while off < n {
-    let chunk_tmo = tls_write_chunk_timeout_ms(wt, deadline_us)
+    let chunk_tmo = remaining_timeout_ms(wt, deadline_us)
     if chunk_tmo < 0 {
       unsafe { ptr_free(err_buf) }
       return Err("TLS write timed out")
@@ -1081,7 +1082,7 @@ pub fn tls_write_imm_bytes_view(
   unsafe { ptr_write_i32(err_buf, 0L, 0) }
   let mut off = 0
   while off < n {
-    let chunk_tmo = tls_write_chunk_timeout_ms(wt, deadline_us)
+    let chunk_tmo = remaining_timeout_ms(wt, deadline_us)
     if chunk_tmo < 0 {
       unsafe { ptr_free(err_buf) }
       return Err("TLS write timed out")
@@ -1265,10 +1266,15 @@ pub fn tls_close(w : World, conn : TlsConn) -> Unit {
 
 /// Reads one HTTP message (request if `is_request`, else response) from `conn`
 /// in O(N) total copies via `http::HttpFramer`.
-fn tls_read_http_raw(w : World, conn : TlsConn, is_request : Bool) -> Result[String, String] {
+fn tls_read_http_raw(w : World, conn : TlsConn, is_request : Bool, timeout_ms : Int) -> Result[String, String] {
+  let until = clock_monotonic_us() + timeout_ms.to_int64() * 1000L
   let framer = http::http_framer_new(is_request)
   while true {
-    let chunk = match tls_read_result(w, conn, 65536, 0) {
+    let left = remaining_timeout_ms(timeout_ms, until)
+    if left < 0 {
+      return Err("TLS read timed out")
+    }
+    let chunk = match tls_read_result(w, conn, 65536, left) {
       TlsTextReadResult::Data(s) => s
       TlsTextReadResult::Eof => break
       TlsTextReadResult::Timeout => return Err("TLS read timed out")
@@ -1316,7 +1322,7 @@ pub fn https_request(
       return Err(e)
     }
   }
-  let raw = match tls_read_http_raw(w, conn, false) {
+  let raw = match tls_read_http_raw(w, conn, false, 0) {
     Ok(r) => r
     Err(e) => {
       tls_close(w, conn)
@@ -1389,7 +1395,7 @@ pub fn tls_listen_with_alpn(
   let bound_port = unsafe { ptr_read_i32(out_port, 0L) }
   unsafe { ptr_free(out_fd) }
   unsafe { ptr_free(out_port) }
-  if ptr_is_null(lh) {
+  if lh == 0L {
     let msg = unsafe { cstr_to_str(err_buf) }
     unsafe { ptr_free(err_buf) }
     return Err(
@@ -1401,7 +1407,7 @@ pub fn tls_listen_with_alpn(
     )
   }
   unsafe { ptr_free(err_buf) }
-  Ok(TlsListener::{ handle: lh, fd: fd, port: bound_port, closed: AtomicInt::new(0) })
+  Ok(TlsListener::{ id: lh, fd: fd, port: bound_port, closed: AtomicInt::new(0) })
 }
 
 /// Listens on `host:port` (`""` = any address, port 0 = ephemeral) as a TLS
@@ -1418,9 +1424,25 @@ pub fn tls_listen(
 }
 
 /// Accepts the next TCP connection and completes its server-side TLS
-/// handshake. A failed handshake (a client that rejected the certificate, a
-/// non-TLS peer) closes that connection and returns `Err`; the listener stays
-/// usable. Only a failing `accept` itself starts its message with `accept`.
+/// handshake, which has 10 s in all. A failed or late handshake (a client that
+/// rejected the certificate, a non-TLS peer, one that says nothing) closes that
+/// connection and returns `Err`; the listener stays usable. Only an `Err` about
+/// the listener itself, such as a closed one, starts its message with `accept`.
+/// A connection that is gone before it was accepted is skipped, and while the
+/// process is out of descriptors or memory the call tries again every 100 ms.
+///
+/// The calling thread does all of this, so one silent client holds it for 10 s.
+/// A server lets several threads share the listener, each accepting, serving
+/// and closing one connection after the other:
+///
+/// ```
+/// spawn(s, fn() -> Unit { serve(world, listener) })  // N times
+/// ```
+///
+/// N threads withstand N - 1 such clients. When all of them are busy, about
+/// 128 new connections wait (256 on macOS), and a client that keeps N silent connections open
+/// makes everyone else wait. Reads have no limit of their own: a public server
+/// uses `tls_read_http_request_timeout`, or `tls_set_timeout`, for each connection.
 pub fn tls_accept(w : World, listener : TlsListener) -> Result[TlsConn, String] {
   let _ = w
   if tls_listener_is_closed(listener) {
@@ -1432,7 +1454,7 @@ pub fn tls_accept(w : World, listener : TlsListener) -> Result[TlsConn, String] 
   unsafe { ptr_write_i32(sni_buf, 0L, 0) }
   let err_buf = unsafe { ptr_alloc(512L) }
   unsafe { ptr_write_i32(err_buf, 0L, 0) }
-  let h = unsafe { c_tls_accept(listener.handle, out_fd, sni_buf, 256, err_buf, 512) }
+  let h = unsafe { c_tls_accept(listener.id, out_fd, sni_buf, 256, err_buf, 512) }
   let fd = unsafe { ptr_read_i32(out_fd, 0L) }
   unsafe { ptr_free(out_fd) }
   if ptr_is_null(h) {
@@ -1454,18 +1476,29 @@ pub fn tls_accept(w : World, listener : TlsListener) -> Result[TlsConn, String] 
   })
 }
 
-/// Closes the TLS listener and releases its resources (idempotent).
+/// Closes the TLS listener (idempotent), from any thread. It does not wait for
+/// the threads in `tls_accept`: each returns `Err` at once, also from the middle
+/// of a handshake. Connections that were accepted before are not touched.
 pub fn tls_listener_close(w : World, listener : TlsListener) -> Unit {
   let _ = w
-  if listener.closed.fetch_add(1) == 0 && !ptr_is_null(listener.handle) {
-    unsafe { c_tls_listener_close(listener.handle) }
+  if listener.closed.fetch_add(1) == 0 {
+    unsafe { c_tls_listener_close(listener.id) }
   }
 }
 
 /// Reads one HTTP/1.x request (head plus `content-length` or chunked body, at
-/// most `http::MAX_MESSAGE_BYTES`) from a TLS connection and parses it.
+/// most `http::MAX_MESSAGE_BYTES`) from a TLS connection and parses it. It waits
+/// without a limit for a client that sends nothing, or a byte now and then:
+/// a public server uses `tls_read_http_request_timeout`.
 pub fn tls_read_http_request(w : World, conn : TlsConn) -> Result[http::HttpRequest, String] {
-  let raw = tls_read_http_raw(w, conn, true)?
+  tls_read_http_request_timeout(w, conn, 0)
+}
+
+/// `tls_read_http_request` with `timeout_ms` (`<= 0`: no limit) for the whole
+/// request, however many pieces it arrives in. Past it the `Err` contains `timed
+/// out`; what was read is lost, so close the connection.
+pub fn tls_read_http_request_timeout(w : World, conn : TlsConn, timeout_ms : Int) -> Result[http::HttpRequest, String] {
+  let raw = tls_read_http_raw(w, conn, true, timeout_ms)?
   http::parse_request(raw)
 }
 
