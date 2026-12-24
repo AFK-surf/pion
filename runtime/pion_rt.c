@@ -350,24 +350,30 @@ PION_RT_SHARED_FN _Noreturn PION_NOINLINE PION_MINSIZE void pion_oom(void) {
 static _Atomic(uint64_t) g_pion_heap_used;
 static _Atomic(uint64_t) g_pion_heap_max;
 
+/* First charge only. Kept out of pion_heap_charge because `end` has its address
+ * taken: in an ASan build every call of a function with such a local claims a
+ * fake stack frame, which with GCC on Linux ARM64 was 90% of the run time. */
+static PION_NOINLINE PION_COLD PION_MINSIZE uint64_t pion_heap_max_init(void) {
+    uint64_t max = PION_RT_HEAP_MAX_BYTES ? (uint64_t)PION_RT_HEAP_MAX_BYTES : UINT64_MAX;
+    const char *env = getenv("PION_HEAP_MAX_MB");
+    if (env && (unsigned)(*env - '0') <= 9u) {
+        char *end;
+        unsigned long long mb = strtoull(env, &end, 10);
+        if (!*end) max = (mb && mb <= (UINT64_MAX >> 20)) ? ((uint64_t)mb << 20) : UINT64_MAX;
+    }
+    atomic_store_explicit(&g_pion_heap_max, max, memory_order_relaxed);
+    /* The host threading contract serializes ST allocation with enter_mt.
+     * Concurrent first charges in MT all clear the same bits. */
+    if (((max - 1u) >> 34) == 0) {
+        uint32_t key = atomic_load_explicit(&pion_rc_key, memory_order_relaxed);
+        atomic_store_explicit(&pion_rc_key, key & 1u, memory_order_relaxed);
+    }
+    return max;
+}
+
 static PION_NOINLINE PION_COLD PION_MINSIZE void pion_heap_charge(size_t add) {
     uint64_t max = atomic_load_explicit(&g_pion_heap_max, memory_order_relaxed);
-    if (__builtin_expect(!max, 0)) {
-        max = PION_RT_HEAP_MAX_BYTES ? (uint64_t)PION_RT_HEAP_MAX_BYTES : UINT64_MAX;
-        const char *env = getenv("PION_HEAP_MAX_MB");
-        if (env && (unsigned)(*env - '0') <= 9u) {
-            char *end;
-            unsigned long long mb = strtoull(env, &end, 10);
-            if (!*end) max = (mb && mb <= (UINT64_MAX >> 20)) ? ((uint64_t)mb << 20) : UINT64_MAX;
-        }
-        atomic_store_explicit(&g_pion_heap_max, max, memory_order_relaxed);
-        /* The host threading contract serializes ST allocation with enter_mt.
-         * Concurrent first charges in MT all clear the same bits. */
-        if (((max - 1u) >> 34) == 0) {
-            uint32_t key = atomic_load_explicit(&pion_rc_key, memory_order_relaxed);
-            atomic_store_explicit(&pion_rc_key, key & 1u, memory_order_relaxed);
-        }
-    }
+    if (__builtin_expect(!max, 0)) max = pion_heap_max_init();
     uint64_t used = atomic_fetch_add_explicit(&g_pion_heap_used, add, memory_order_relaxed);
     uint64_t next = used + add;
     if (__builtin_expect(next < used || next > max, 0)) {
