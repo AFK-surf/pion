@@ -1,0 +1,64 @@
+name: ev-macos
+on:
+  push:
+    branches: [ci/ev-macos-bootstrap]
+permissions:
+  contents: read
+jobs:
+  ev:
+    name: ev ${{ matrix.mode }} ${{ matrix.n }}
+    runs-on: macos-15
+    timeout-minutes: 5
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        mode: [now, sanhit, solo]
+        n: [1, 2]
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "12.0"
+      PION_EMBED_GIT_REV: "1"
+      PION_REQUIRE_SANITIZERS: "1"
+    steps:
+      - run: |
+          touch "$RUNNER_TEMP/.metadata_never_index" 2>/dev/null || true
+          sudo -n -b mdutil -a -i off >/dev/null 2>&1 </dev/null || true
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: build qbe first, as the restored cache gives it
+        run: |
+          sysctl -n machdep.cpu.brand_string hw.ncpu hw.memsize
+          sh scripts/build-qbe.sh out/qbe
+          if [ "${{ matrix.mode }}" = sanhit ]; then sh scripts/build-qbe-san.sh out/qbe-san; fi
+      - name: verify-all with a sampler
+        if: matrix.mode != 'solo'
+        env:
+          PION_SKIP_QBE_BUILD: "1"
+        run: |
+          python3 scripts/ev-sample.py "$RUNNER_TEMP/s.txt" & sp=$!
+          iostat -w 1 -n 0 > "$RUNNER_TEMP/io.txt" & ip=$!
+          date +%s
+          /usr/bin/time -p sh scripts/verify-all.sh --bootstrap-only
+          kill "$sp" "$ip" || true
+          sed 's/^/[SAMPLE] /' "$RUNNER_TEMP/s.txt"; sed 's/^/[IO] /' "$RUNNER_TEMP/io.txt"
+      - name: every step alone
+        if: matrix.mode == 'solo'
+        run: |
+          T() { n=$1; shift; /usr/bin/time -p "$@" > "$RUNNER_TEMP/o" 2> "$RUNNER_TEMP/e"; rc=$?; echo "[SOLO] $n rc=$rc $(tail -3 "$RUNNER_TEMP/e" | tr '\n' ' ')"; }
+          O=$PWD/out; export PION_QBE=$O/qbe
+          T prep sh scripts/test-runtime.sh --prep-only
+          T rt_o2_bench env PION_NO_THP=1 out/test_rt_o2 --bench
+          export PION_SKIP_BENCH=1
+          T stage0 env PION_STAGE0_ONLY=1 PION_SKIP_RT_TEST=1 PION_SKIP_QBE_BUILD=1 sh scripts/bootstrap.sh
+          export PION_RT_LIB=$O/libpionrt_cli.a PION_NO_PROVENANCE=1
+          T stage1 env PION_CACHE_DIR=$RUNNER_TEMP/c1 out/pionc0 build --emit-ssa out/stage1.ssa -o out/pionc1 compiler/src/core compiler/src/cli
+          T stage2 env PION_CACHE_DIR=$RUNNER_TEMP/c2 out/pionc1 build --emit-ssa out/stage2.ssa -o out/pionc2 compiler/src/core compiler/src/cli
+          unset PION_RT_LIB PION_NO_PROVENANCE
+          T smoke sh scripts/test-runtime.sh --step smoke
+          T san_qbe sh scripts/build-qbe-san.sh out/qbe-san
+          T san_rt sh -c 'sh scripts/san-rt.sh address out/libpionrt_asan.a; sh scripts/san-rt.sh thread out/libpionrt_tsan.a; sh scripts/build-prof-rt.sh --out-dir out'
+          T asan sh scripts/test-runtime.sh --step asan
+          T asan_run env PION_NO_THP=1 out/test_rt_asan
+          T tsan sh scripts/test-runtime.sh --step tsan
+          T tsan_run env PION_NO_THP=1 out/test_rt_tsan
