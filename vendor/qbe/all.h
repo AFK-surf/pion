@@ -1181,6 +1181,7 @@ void obj_buf_reserve_slow(ObjBuf *, size_t);
 void obj_buf_put(ObjBuf *, const void *, size_t);
 void obj_buf_put_zeros(ObjBuf *, size_t);
 uint32_t obj_log2_align(uint64_t, uint32_t);
+int macho_dat_is_common(const Lnk *, int64_t);
 uint32_t obj_fnv1a(const char *);
 uint32_t obj_strtab_add(ObjBuf *, const char *);
 void obj_uleb128(ObjBuf *, uint32_t);

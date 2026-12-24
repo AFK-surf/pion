@@ -1759,6 +1759,7 @@ Mach-O objects name them with the linker-private `l` prefix, still coalesced by 
 COFF has no folding by content, so the COMDAT keeps a global name, shortened to `.s` and the 128-bit key in 22 base-64 digits.
 Folding is an optimization: under a linker that does not fold (`lld -O0`), or between objects that name a literal differently, the program carries more than one copy of it and behaves the same, since whether equal `String` literals share storage is unspecified (`physical_equal`, §3.3).
 `vendor/qbe` accepts `weak` data only in the default or a flagless `.rodata` section, never with `export`, `thread`, `common` or a quoted name.
+Weak data that is all zeros is a hidden weak symbol in `.bss.<sym>` on ELF, a `SELECT_ANY` COMDAT `.bss` on COFF, and a private common symbol on Mach-O, where Apple's linker up to Xcode 16 rejects a second weak definition in a zerofill section.
 The same builds emit the deterministic compiler-synthesized helpers as `weak function` (same linkage per object format), so a program carries one copy however many objects use them:
 the value-key map helpers `$pion_vmap_{get_or,drop,freeze,new,grow,set,try_get,get,has,remove,clear,copy,keys}_vm_<K>_<V>`, `$__pion_int_to_str_radix`, `$__pion_wide_enum_rc_ptr`, `$__pion_opt8_box`, and canonical `$__pion_wide_box_enum_<canon>`, without a package prefix.
 Unit and `Bool` static enum headers (`$pion_enum_u_*_hdr`, `$pion_enum_b_*_hdr`) are likewise package-qualified and emitted as `weak section ".rodata" data` in native multi-package and per-unit builds so `$__pion_wide_box_enum_<canon>` shares one copy of both code and read-only headers across units.
@@ -2090,7 +2091,10 @@ A runtime built as one object (`pionc`'s MSVC runtime object) compiles them into
 - Start with `0U` and pass the previous result unchanged for each subsequent slice (ASCII `123456789` gives `0xCBF43926U`).
   The checked slice `[start,end)` follows `simd_find_byte_bytes` bounds and panic rules, returning `crc` unchanged for an empty slice.
   Native links `pion_simd_crc32.o` on demand (PCLMULQDQ + SSE4.1, ARM CRC32 or slicing-by-8).
-  Wasm32 injects a lazy-initialized 8 KiB `.bss` slicing-by-8 scalar table (`+0 B` initialized data, zero extra imports), and Native without the SIMD archive uses stateless scalar SSA without extra imports.
+  Wasm32 injects a lazy-initialized 8 KiB `.bss` slicing-by-8 scalar table (`+0 B` initialized data, zero extra imports).
+  Native without the SIMD archive uses the same scalar algorithm and 8 KiB `.bss` table: the first call with a non-empty slice fills it.
+  Any threads may make that call together, C threads included: each one that finds the table not yet marked full fills all of it with the same values, then marks it with a release store that later calls load with acquire, so no call waits for another.
+  A program has one table per polynomial, however many of its packages use the primitive.
 
 **Streaming Castagnoli CRC-32C** (reflected polynomial `0x82F63B78U`, as in SCTP/iSCSI):
 - `simd_crc32c_bytes(crc : UInt, b : Bytes, start : Int, end : Int) -> UInt` also accepts `ImmBytes`.
@@ -2099,7 +2103,7 @@ A runtime built as one object (`pionc`'s MSVC runtime object) compiles them into
   The checked slice `[start,end)` follows `simd_find_byte_bytes` bounds and panic rules, returning `crc` unchanged for an empty slice.
   Native links `pion_simd_crc32c.o` on demand (SSE4.2 `crc32q`/`crc32b`, ARM CRC32C or slicing-by-8).
   Wasm32 injects a lazy-initialized 8 KiB `.bss` slicing-by-8 scalar table (`+0 B` initialized data, zero extra imports, sharing the table initializer with IEEE CRC-32 when both appear in one module).
-  Native without the SIMD archive uses stateless scalar SSA without extra imports.
+  Native without the SIMD archive uses the same algorithm with a table of its own, filled by the same rule and the same shared initializer.
 
 **Byte / Substring Search, Range Comparison and Character Count Primitives (same on-demand zero-`libpionrt.a`-bloat lowering: separate `pion_simd_bytes.o` member (`runtime/pion_simd_bytes.c`) inside `libpionrt_simd.a` — `+0 B` in `libpionrt.a` and `+0 B` in binaries that do not call them — with x86_64 SSE2 16-byte + runtime-detected AVX2 32-byte, ARM64 NEON 16-byte and C11 scalar kernels, plus file-local scalar QBE SSA fallbacks (`memchr` / `memcmp`) on Native; on Wasm32 the same SSA is injected once per module as a Wave P2 runtime template whose inner loops are fixed-width `+simd128` (`i8x16.eq` + `i8x16.bitmask`, no `relaxed-simd`) internal functions with 0 host imports, emitted only when the module calls a primitive):**
 - `simd_find_byte_bytes(b : Bytes, start : Int, end : Int, byte : Int) -> Int` (`pion_simd_find_byte_bytes`) and `simd_find_byte_str(s : String, start : Int, end : Int, byte : Int) -> Int` (`pion_simd_find_byte_str`): the leftmost index in `[start, end)` holding `byte & 0xFF`, else `-1`.
