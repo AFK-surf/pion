@@ -1203,7 +1203,9 @@ static void pion_prof_publish_thread_stack(void) {
 }
 
 void pion_prof_thread_init(void) {
-    if (tls_stack_ready) return;
+    /* Before pion_prof_init (from an earlier constructor of the program) there
+     * is nothing to register with yet: leave it to the call made there. */
+    if (tls_stack_ready || g_modes == 0u) return;
 #if defined(__linux__)
     pthread_attr_t attr;
     if (pthread_getattr_np(pthread_self(), &attr) == 0) {

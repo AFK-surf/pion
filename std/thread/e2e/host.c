@@ -13,6 +13,9 @@
 #include <windows.h>
 #else
 #include <pthread.h>
+#include <spawn.h>
+#include <sys/wait.h>
+extern char **environ;
 #endif
 
 int32_t lib_churn(int32_t n);
@@ -84,6 +87,20 @@ static void on_second_thread(void) {
 }
 #endif
 
+/* Runs a program to its end: its exit code, or below 0 when it could not start
+ * or was killed. Not from the shell, whose fork is slow on Windows. */
+static int run(char **argv) {
+#ifdef _WIN32
+    return (int)_spawnv(_P_WAIT, argv[0], (const char *const *)argv);
+#else
+    pid_t pid;
+    int st;
+    if (posix_spawn(&pid, argv[0], NULL, NULL, argv, environ) != 0) return -1;
+    if (waitpid(pid, &st, 0) != pid) return -1;
+    return WIFEXITED(st) ? WEXITSTATUS(st) : -WTERMSIG(st);
+#endif
+}
+
 static void expect(const char *what, int32_t got, int32_t want) {
     if (got == want) return;
     fprintf(stderr, "%s: got %d, want %d\n", what, (int)got, (int)want);
@@ -93,6 +110,13 @@ static void expect(const char *what, int32_t got, int32_t want) {
 int main(int argc, char **argv) {
     const char *mode = argc > 1 ? argv[1] : "";
     int32_t n = argc > 2 ? atoi(argv[2]) : 0;
+    if (strcmp(mode, "times") == 0 && argc > 4) {
+        /* times <n> <exit code> <mode> [n]: that many runs, each ending so. */
+        int want = atoi(argv[3]);
+        argv[3] = argv[0];
+        for (int32_t i = 0; i < n; i++) expect("exit code", run(argv + 3), want);
+        return 0;
+    }
     if (strcmp(mode, "churn") == 0) {
         expect("churn", lib_churn(n), 2 * n);
     } else if (strcmp(mode, "restart") == 0) {

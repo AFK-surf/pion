@@ -125,20 +125,13 @@ fi
 
 STRESS="${PION_THREAD_E2E_STRESS:-1}"
 echo "=== [4/6] exits, detaches and first starts, $STRESS times each ==="
-# stress <exit code> <all output of a run> <mode> [n]: no process but the runs
-# themselves in the loop (a fork is slow on Windows).
+# stress <exit code> <all output of a run> <mode> [n]
 stress() {
   _want=$1
   _line=$2
   shift 2
   _log="$TMP_DIR/stress_$1.log"
-  _i=0
-  while [ "$_i" -lt "$STRESS" ]; do
-    _rc=0
-    "$TMP_DIR/plain.exe" "$@" >>"$_log" 2>&1 || _rc=$?
-    [ "$_rc" = "$_want" ] || fail "run $_i of $*: exit $_rc: $(tail -n 5 "$_log")"
-    _i=$((_i + 1))
-  done
+  "$TMP_DIR/plain.exe" times "$STRESS" "$_want" "$@" >"$_log" 2>&1 || fail "$*: $(tail -n 5 "$_log")"
   if [ -z "$_line" ]; then
     [ ! -s "$_log" ] || fail "$*: printed $(head -n 5 "$_log")"
   else
@@ -560,14 +553,22 @@ case "$OS" in
     ;;
 esac
 echo "=== [6/6] CPU profile, sanitizers ==="
-(
-  unset PION_RT_LIB
-  "$PIONC" run --profile=cpu --json --profile-out "$TMP_DIR/cpu.json" "$E2E_DIR/prof" >/dev/null 2>&1 || fail "run --profile=cpu"
-)
-# All the time goes to a function both call, so the C function every such thread
-# begins in and `main` are only seen as callers.
-grep -q '"name": *"thread_main"' "$TMP_DIR/cpu.json" || fail "the CPU profile has no callers in a thread"
-grep -q '"name": *"main"' "$TMP_DIR/cpu.json" || fail "the CPU profile has no callers in main"
+# prof <what>: both work side by side in a function they call, so the C function
+# every such thread begins in and `main` are only seen as callers.
+prof() {
+  _p="$TMP_DIR/cpu.json"
+  (
+    unset PION_RT_LIB
+    "$PIONC" run --profile=cpu --json --profile-out "$_p" "$E2E_DIR/prof" >/dev/null 2>&1
+  ) || fail "run --profile=cpu, $1"
+  grep -q '"name": *"thread_main"' "$_p" || fail "the CPU profile has no callers in a thread, $1"
+  grep -q '"name": *"main"' "$_p" || fail "the CPU profile has no callers in main, $1"
+}
+prof "started in main"
+# The main thread is in multi-threaded mode before the profiler starts.
+export PROF_EARLY=1
+prof "switched by a constructor"
+unset PROF_EARLY
 LSAN=0
 if [ "$OS" = Linux ]; then LSAN=1; fi
 export ASAN_OPTIONS="halt_on_error=1:detect_leaks=$LSAN" TSAN_OPTIONS="halt_on_error=1"
