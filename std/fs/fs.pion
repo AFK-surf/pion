@@ -316,11 +316,19 @@ pub fn open_options() -> OpenOptions {
 /// An open file (POSIX descriptor / Windows `HANDLE`, close-on-exec / not
 /// inheritable). Copies of a `File` share the one handle; `close` is
 /// idempotent across all of them. `path` is the path it was opened with.
+/// A `File` is `Send`: threads may use and close one handle at the same time
+/// (see `close`). They share one cursor, so use `read_at` / `write_at` for
+/// independent transfers.
 pub struct File {
-  mut handle : Int64
+  handle : Int64
   append : Bool
-  // Windows lock ranges held by this handle: byte zero (1), whole file (2).
-  mut locks : Int
+  // Operations using the handle now, plus HANDLE_CLOSED once closed.
+  users : AtomicInt
+  // Windows lock ranges held by this handle (byte zero 1, whole file 2), plus
+  // HANDLE_RELEASED. `close` takes it, so it is never held across a system call.
+  gate : Mutex[Int]
+  // Windows only: held by the positioned transfer in progress.
+  turn : Option[Mutex[Int]]
   pub path : String
 }
 
@@ -528,6 +536,123 @@ fn last_component(p : String) -> String {
   b.view(start, b.length()).to_string()
 }
 
+// ---- handle lifetime ------------------------------------------------------
+//
+// The OS reuses the number of a closed handle at once, so a handle must not be
+// closed while another thread is in a call on it. Every call therefore runs in
+// `with_file` / `with_dir`, which counts it in `users`. Closing adds
+// HANDLE_CLOSED, which turns later calls away. Whoever then brings the count to
+// zero closes the handle: the closing thread, or the last call to return.
+// Calls turned away stay out of the count, or a stream of them could keep a
+// closed handle open for ever.
+
+let HANDLE_CLOSED : Int = 1 << 30
+
+let HANDLE_RELEASED : Int = 4
+
+let LOCK_RANGES : Int = 3
+
+/// Marks a handle closed. `true`: nothing uses it and the caller must release
+/// it now; `false`: already closed, or the last call in flight releases it.
+fn retire(users : AtomicInt, gate : Mutex[Int]) -> Bool {
+  gate.replace_with(fn(v) {
+    if users.load() >= HANDLE_CLOSED {
+      (v, false)
+    } else if users.fetch_add(HANDLE_CLOSED) == 0 {
+      (v | HANDLE_RELEASED, true)
+    } else {
+      (v, false)
+    }
+  })
+}
+
+/// After the last call on a closed handle returned: `true` for the one caller
+/// that must release it. A call that `admit_file` takes back can drain the
+/// count a second time.
+fn claim_release(gate : Mutex[Int]) -> Bool {
+  gate.replace_with(fn(v) { (v | HANDLE_RELEASED, (v & HANDLE_RELEASED) == 0) })
+}
+
+/// Runs `op` on the handle of `f`, or on `-1` when `f` is closed. The handle
+/// stays open until `op` returns.
+fn with_file[T](f : File, op : (Int64) -> T) -> T {
+  let h = enter_file(f)
+  let r = op(h)
+  leave_file(f, h)
+  r
+}
+
+/// The two halves of `with_file`; only `io_at`, the hottest call, pairs them
+/// itself (its closure would be too large for the stack). `leave_file` takes
+/// what `enter_file` returned: a call that got `-1` was never counted.
+fn enter_file(f : File) -> Int64 {
+  if is_closed(f) {
+    -1L
+  } else {
+    admit_file(f)
+  }
+}
+
+/// Counts a call in, or takes it back when a close came after the check in
+/// `enter_file`.
+fn admit_file(f : File) -> Int64 {
+  if f.users.fetch_add(1) < HANDLE_CLOSED {
+    return f.handle
+  }
+  leave_file(f, f.handle)
+  -1L
+}
+
+fn leave_file(f : File, h : Int64) -> Unit {
+  if h >= 0L && f.users.fetch_add(-1) == HANDLE_CLOSED + 1 {
+    file_drained(f)
+  }
+}
+
+/// The deferred close has nobody to report an error to.
+fn file_drained(f : File) -> Unit {
+  if claim_release(f.gate) {
+    let _ = release_file(f)
+  }
+}
+
+fn release_file(f : File) -> Result[Unit, ioerr::IoError] {
+  let ranges = take_ranges(f)
+  let err_buf = new_err_buf()
+  unsafe { ok_unit(unsafe { c_fs_close(f.handle, ranges, err_buf, ERR_BUF_CAP) }, err_buf) }
+}
+
+/// Records a lock range `f` acquired. Only Windows has to name what it unlocks.
+fn note_range(f : File, span : Int) -> Unit {
+  if is_windows() {
+    f.gate.update(fn(v) { v | span })
+  }
+}
+
+/// The recorded lock ranges, forgotten.
+fn take_ranges(f : File) -> Int {
+  if is_windows() {
+    f.gate.replace_with(fn(v) { (v & HANDLE_RELEASED, v & LOCK_RANGES) })
+  } else {
+    0
+  }
+}
+
+/// Closes `f` but leaves its handle to the caller, who must release it; `-1`
+/// when `f` is already closed or another thread is still using it.
+fn detach_handle(f : File) -> Int64 {
+  if retire(f.users, f.gate) {
+    f.handle
+  } else {
+    -1L
+  }
+}
+
+fn new_file(handle : Int64, append : Bool, path : String) -> File {
+  let turn : Option[Mutex[Int]] = if is_windows() { Some(Mutex::new(0)) } else { None }
+  File::{ handle, append, users: AtomicInt::new(0), gate: Mutex::new(0), turn, path }
+}
+
 // ---- file handles ---------------------------------------------------------
 
 /// Opens `path` as `opts` says. `Err` for an empty path, an embedded NUL,
@@ -594,7 +719,7 @@ fn open_raw(path : String, flags : Int, mode : Int) -> Result[File, ioerr::IoErr
     return Err(ctx(unsafe { take_err(err_buf) }, ": " + path))
   }
   unsafe { free_err_buf(err_buf) }
-  Ok(File::{ handle: h, append: (flags & O_APPEND) != 0, locks: 0, path })
+  Ok(new_file(h, (flags & O_APPEND) != 0, path))
 }
 
 /// Opens an existing file for reading.
@@ -655,20 +780,56 @@ pub fn write_at(w : World, f : File, offset : Int64, data : Bytes) -> Result[Int
   io_at(f, offset, data, true)
 }
 
-fn io_at(f : File, offset : Int64, buf : Bytes, writing : Bool) -> Result[Int, ioerr::IoError] {
-  if offset < 0L || f.handle < 0L {
-    return Err(invalid("positioned I/O: negative offset or closed file"))
+unsafe fn io_at_raw(h : Int64, offset : Int64, buf : Bytes, writing : Bool, err_buf : Ptr) -> Int {
+  unsafe { c_fs_io_at(h, offset, bytes_data_ptr(buf), buf.length(), if writing { 1 } else { 0 }, err_buf, ERR_BUF_CAP) }
+}
+
+/// Windows moves the shared cursor and puts it back: one transfer at a time.
+fn in_file_turn[T](f : File, op : () -> T) -> T {
+  match f.turn {
+    Some(m) => in_turn(m, op)
+    None => op()
   }
-  if buf.length() == 0 {
+}
+
+fn in_turn[T](turn : Mutex[Int], op : () -> T) -> T {
+  turn.lock()
+  let r = op()
+  turn.unlock()
+  r
+}
+
+fn io_at(f : File, offset : Int64, buf : Bytes, writing : Bool) -> Result[Int, ioerr::IoError] {
+  let empty = buf.length() == 0
+  if offset < 0L || (empty && is_closed(f)) {
+    return io_at_refused()
+  }
+  if empty {
     return Ok(0)
   }
   let err_buf = new_err_buf()
-  let n = unsafe { c_fs_io_at(f.handle, offset, bytes_data_ptr(buf), buf.length(), if writing { 1 } else { 0 }, err_buf, ERR_BUF_CAP) }
-  if n < 0 {
-    return Err(ctx(unsafe { take_err(err_buf) }, ": " + f.path))
+  let h = enter_file(f)
+  let n = if h < 0L {
+    -2
+  } else if is_windows() {
+    in_file_turn(f, fn() { unsafe { io_at_raw(h, offset, buf, writing, err_buf) } })
+  } else {
+    unsafe { io_at_raw(h, offset, buf, writing, err_buf) }
   }
-  unsafe { free_err_buf(err_buf) }
-  Ok(n)
+  leave_file(f, h)
+  if n >= 0 {
+    unsafe { free_err_buf(err_buf) }
+    Ok(n)
+  } else if n == -2 {
+    unsafe { free_err_buf(err_buf) }
+    io_at_refused()
+  } else {
+    Err(ctx(unsafe { take_err(err_buf) }, ": " + f.path))
+  }
+}
+
+fn io_at_refused() -> Result[Int, ioerr::IoError] {
+  Err(invalid("positioned I/O: negative offset or closed file"))
 }
 
 /// Reads up to `max_bytes` (> 0) bytes at the current offset: `Data` with
@@ -686,7 +847,7 @@ fn read_impl(f : File, max_bytes : Int) -> Result[ReadChunk, ioerr::IoError] {
   // a short one is cut to `n` with one copy (`Bytes` cannot shrink in place).
   let buf = Bytes::new(max_bytes)
   let err_buf = new_err_buf()
-  let n = unsafe { c_fs_read(f.handle, bytes_data_ptr(buf), max_bytes, err_buf, ERR_BUF_CAP) }
+  let n = with_file(f, fn(h) { unsafe { c_fs_read(h, bytes_data_ptr(buf), max_bytes, err_buf, ERR_BUF_CAP) } })
   if n < 0 {
     return Err(unsafe { take_err(err_buf) })
   }
@@ -727,13 +888,13 @@ fn read_into_impl(f : File, buf : Bytes, off : Int, max_bytes : Int) -> Result[I
   // A zero-length write: traps on a read-only mapping, touches nothing else.
   buf.copy_from_string(off, "", 0, 0)
   if max_bytes == 0 {
-    if f.handle < 0L {
+    if is_closed(f) {
       return Err(invalid("read_into: file is closed"))
     }
     return Ok(0)
   }
   let err_buf = new_err_buf()
-  let n = unsafe { c_fs_read(f.handle, ptr_offset(bytes_data_ptr(buf), off.to_int64()), max_bytes, err_buf, ERR_BUF_CAP) }
+  let n = with_file(f, fn(h) { unsafe { c_fs_read(h, ptr_offset(bytes_data_ptr(buf), off.to_int64()), max_bytes, err_buf, ERR_BUF_CAP) } })
   if n < 0 {
     return Err(unsafe { take_err(err_buf) })
   }
@@ -751,13 +912,13 @@ pub fn write_all(w : World, f : File, data : Bytes) -> Result[Unit, ioerr::IoErr
 fn write_all_impl(f : File, data : Bytes) -> Result[Unit, ioerr::IoError] {
   let len = data.length()
   if len == 0 {
-    if f.handle < 0L {
+    if is_closed(f) {
       return Err(invalid("write: file is closed"))
     }
     return Ok(())
   }
   let err_buf = new_err_buf()
-  unsafe { ok_unit(unsafe { c_fs_write_all(f.handle, bytes_data_ptr(data), len.to_int64(), err_buf, ERR_BUF_CAP) }, err_buf) }
+  unsafe { ok_unit(with_file(f, fn(h) { unsafe { c_fs_write_all(h, bytes_data_ptr(data), len.to_int64(), err_buf, ERR_BUF_CAP) } }), err_buf) }
 }
 
 /// Writes the UTF-8 bytes of `s` (see `write_all`).
@@ -769,13 +930,13 @@ pub fn write_str(w : World, f : File, s : String) -> Result[Unit, ioerr::IoError
 fn write_str_impl(f : File, s : String) -> Result[Unit, ioerr::IoError] {
   let len = s.length()
   if len == 0 {
-    if f.handle < 0L {
+    if is_closed(f) {
       return Err(invalid("write: file is closed"))
     }
     return Ok(())
   }
   let err_buf = new_err_buf()
-  unsafe { ok_unit(unsafe { c_fs_write_all(f.handle, s.as_cstr(), len.to_int64(), err_buf, ERR_BUF_CAP) }, err_buf) }
+  unsafe { ok_unit(with_file(f, fn(h) { unsafe { c_fs_write_all(h, s.as_cstr(), len.to_int64(), err_buf, ERR_BUF_CAP) } }), err_buf) }
 }
 
 fn whence_code(wh : Whence) -> Int {
@@ -796,7 +957,7 @@ pub fn seek(w : World, f : File, offset : Int64, whence : Whence) -> Result[Int6
 
 fn seek_impl(f : File, offset : Int64, whence : Whence) -> Result[Int64, ioerr::IoError] {
   let err_buf = new_err_buf()
-  let r = unsafe { c_fs_seek(f.handle, offset, whence_code(whence), err_buf, ERR_BUF_CAP) }
+  let r = with_file(f, fn(h) { unsafe { c_fs_seek(h, offset, whence_code(whence), err_buf, ERR_BUF_CAP) } })
   if r < 0L {
     return Err(unsafe { take_err(err_buf) })
   }
@@ -822,7 +983,7 @@ fn set_len_impl(f : File, size : Int64) -> Result[Unit, ioerr::IoError] {
     return Err(invalid("set_len: size must be >= 0"))
   }
   let err_buf = new_err_buf()
-  unsafe { ok_unit(unsafe { c_fs_set_len(f.handle, size, err_buf, ERR_BUF_CAP) }, err_buf) }
+  unsafe { ok_unit(with_file(f, fn(h) { unsafe { c_fs_set_len(h, size, err_buf, ERR_BUF_CAP) } }), err_buf) }
 }
 
 /// Sets the low 12 mode bits on the open handle. Windows validates only
@@ -830,7 +991,7 @@ fn set_len_impl(f : File, size : Int64) -> Result[Unit, ioerr::IoError] {
 pub fn file_set_permissions(w : World, f : File, mode : Int) -> Result[Unit, ioerr::IoError] {
   let _ = w
   let err_buf = new_err_buf()
-  unsafe { ok_unit(unsafe { c_fs_fchmod(f.handle, mode, err_buf, ERR_BUF_CAP) }, err_buf) }
+  unsafe { ok_unit(with_file(f, fn(h) { unsafe { c_fs_fchmod(h, mode, err_buf, ERR_BUF_CAP) } }), err_buf) }
 }
 
 /// Syncs a directory on POSIX. Windows only checks that it is a directory.
@@ -852,7 +1013,7 @@ pub fn sync(w : World, f : File) -> Result[Unit, ioerr::IoError] {
 
 fn sync_impl(f : File) -> Result[Unit, ioerr::IoError] {
   let err_buf = new_err_buf()
-  unsafe { ok_unit(unsafe { c_fs_sync(f.handle, err_buf, ERR_BUF_CAP) }, err_buf) }
+  unsafe { ok_unit(with_file(f, fn(h) { unsafe { c_fs_sync(h, err_buf, ERR_BUF_CAP) } }), err_buf) }
 }
 
 /// Requests a device-cache flush on macOS / iOS (`F_FULLFSYNC`).
@@ -861,31 +1022,33 @@ fn sync_impl(f : File) -> Result[Unit, ioerr::IoError] {
 pub fn sync_full(w : World, f : File) -> Result[Unit, ioerr::IoError] {
   let _ = w
   let err_buf = new_err_buf()
-  unsafe { ok_unit(unsafe { c_fs_sync_full(f.handle, err_buf, ERR_BUF_CAP) }, err_buf) }
+  unsafe { ok_unit(with_file(f, fn(h) { unsafe { c_fs_sync_full(h, err_buf, ERR_BUF_CAP) } }), err_buf) }
 }
 
-/// Closes the handle (releasing any lock it holds). Idempotent: closing a
+/// Closes the handle (and so releases its locks). Idempotent: closing a
 /// closed `File` (or a copy of one) is `Ok`. Later calls on it are `Err`.
+///
+/// While other threads are still in calls on this handle, `close` does not
+/// wait for them or wake them: it returns `Ok`, later calls are `Err`, and the
+/// last of those calls to return closes the handle, and only that releases its
+/// locks; a close error is dropped. A lock call that was waiting and acquires
+/// its lock after `close` returns `InvalidInput`.
 pub fn close(w : World, f : File) -> Result[Unit, ioerr::IoError] {
   let _ = w
   close_impl(f)
 }
 
 fn close_impl(f : File) -> Result[Unit, ioerr::IoError] {
-  let h = f.handle
-  if h < 0L {
-    return Ok(())
+  if retire(f.users, f.gate) {
+    release_file(f)
+  } else {
+    Ok(())
   }
-  let locks = f.locks
-  f.handle = -1L
-  f.locks = 0
-  let err_buf = new_err_buf()
-  unsafe { ok_unit(unsafe { c_fs_close(h, locks, err_buf, ERR_BUF_CAP) }, err_buf) }
 }
 
 /// Whether `close` has been called on this `File` (or a copy).
 pub fn is_closed(f : File) -> Bool {
-  f.handle < 0L
+  f.users.load() >= HANDLE_CLOSED
 }
 
 // ---- metadata -------------------------------------------------------------
@@ -992,7 +1155,7 @@ pub fn file_metadata(w : World, f : File) -> Result[Metadata, ioerr::IoError] {
 fn file_metadata_impl(f : File) -> Result[Metadata, ioerr::IoError] {
   let out = unsafe { new_meta_buf() }
   let err_buf = new_err_buf()
-  if (unsafe { c_fs_fstat(f.handle, out, err_buf, ERR_BUF_CAP) }) != 0 {
+  if with_file(f, fn(h) { unsafe { c_fs_fstat(h, out, err_buf, ERR_BUF_CAP) } }) != 0 {
     unsafe { free_meta_buf(out) }
     return Err(unsafe { take_err(err_buf) })
   }
@@ -1089,11 +1252,13 @@ extern "C" fn c_file_set_times(handle : Int64, atime_ms : Int64, mtime_ms : Int6
 /// Set epoch milliseconds on an open file. Windows requires write attributes.
 pub fn file_set_times(w : World, f : File, atime_ms : Int64, mtime_ms : Int64) -> Result[Unit, ioerr::IoError] {
   let _ = w
-  if is_closed(f) {
-    return Err(invalid("file_set_times: closed file"))
-  }
-  let err = new_err_buf()
-  unsafe { ok_unit(unsafe { c_file_set_times(f.handle, atime_ms, mtime_ms, err, ERR_BUF_CAP) }, err) }
+  with_file(f, fn(h) {
+    if h < 0L {
+      return Err(invalid("file_set_times: closed file"))
+    }
+    let err = new_err_buf()
+    unsafe { ok_unit(unsafe { c_file_set_times(h, atime_ms, mtime_ms, err, ERR_BUF_CAP) }, err) }
+  })
 }
 
 extern "C" fn c_set_times_ns(path : Ptr, len : Int, nofollow : Int, atime_sec : Int64, atime_nsec : Int, mtime_sec : Int64, mtime_nsec : Int, err : Ptr, cap : Int) -> Int = "pion_fs_std_set_times_ns"
@@ -1118,11 +1283,13 @@ pub fn set_times_nofollow_ns(w : World, path : String, atime_sec : Int64, atime_
 /// Set Unix seconds and nanosecond fractions through an open file.
 pub fn file_set_times_ns(w : World, f : File, atime_sec : Int64, atime_nsec : Int, mtime_sec : Int64, mtime_nsec : Int) -> Result[Unit, ioerr::IoError] {
   let _ = w
-  if is_closed(f) {
-    return Err(invalid("file_set_times_ns: closed file"))
-  }
-  let err = new_err_buf()
-  unsafe { ok_unit(unsafe { c_file_set_times_ns(f.handle, atime_sec, atime_nsec, mtime_sec, mtime_nsec, err, ERR_BUF_CAP) }, err) }
+  with_file(f, fn(h) {
+    if h < 0L {
+      return Err(invalid("file_set_times_ns: closed file"))
+    }
+    let err = new_err_buf()
+    unsafe { ok_unit(unsafe { c_file_set_times_ns(h, atime_sec, atime_nsec, mtime_sec, mtime_nsec, err, ERR_BUF_CAP) }, err) }
+  })
 }
 
 extern "C" fn c_reflink(src : Ptr, slen : Int, dst : Ptr, dlen : Int, err : Ptr, cap : Int) -> Int = "pion_fs_std_reflink"
@@ -1141,11 +1308,15 @@ extern "C" fn c_file_reflink(dst : Int64, src : Int64, err : Ptr, cap : Int) -> 
 /// Clone extents into an open destination with Linux FICLONE.
 pub fn file_reflink(w : World, dst : File, src : File) -> Result[Unit, ioerr::IoError] {
   let _ = w
-  if is_closed(dst) || is_closed(src) {
-    return Err(invalid("file_reflink: closed file"))
-  }
-  let err = new_err_buf()
-  unsafe { ok_unit(unsafe { c_file_reflink(dst.handle, src.handle, err, ERR_BUF_CAP) }, err) }
+  with_file(dst, fn(to) {
+    with_file(src, fn(from) {
+      if to < 0L || from < 0L {
+        return Err(invalid("file_reflink: closed file"))
+      }
+      let err = new_err_buf()
+      unsafe { ok_unit(unsafe { c_file_reflink(to, from, err, ERR_BUF_CAP) }, err) }
+    })
+  })
 }
 
 extern "C" fn c_file_has_extra_metadata(handle : Int64, err : Ptr, cap : Int) -> Int = "pion_fs_file_has_extra_metadata"
@@ -1153,16 +1324,18 @@ extern "C" fn c_file_has_extra_metadata(handle : Int64, err : Ptr, cap : Int) ->
 /// Check special mode bits, visible xattrs, Apple flags and macOS extended ACLs.
 pub fn file_has_extra_metadata(w : World, f : File) -> Result[Bool, ioerr::IoError] {
   let _ = w
-  if is_closed(f) {
-    return Err(invalid("file_has_extra_metadata: closed file"))
-  }
-  let err = new_err_buf()
-  let rc = unsafe { c_file_has_extra_metadata(f.handle, err, ERR_BUF_CAP) }
-  if rc < 0 {
-    return Err(unsafe { take_err(err) })
-  }
-  unsafe { free_err_buf(err) }
-  Ok(rc != 0)
+  with_file(f, fn(h) {
+    if h < 0L {
+      return Err(invalid("file_has_extra_metadata: closed file"))
+    }
+    let err = new_err_buf()
+    let rc = unsafe { c_file_has_extra_metadata(h, err, ERR_BUF_CAP) }
+    if rc < 0 {
+      return Err(unsafe { take_err(err) })
+    }
+    unsafe { free_err_buf(err) }
+    Ok(rc != 0)
+  })
 }
 
 /// Returns capacity and free space for the filesystem containing `path`
@@ -1453,7 +1626,7 @@ fn create_temp_impl(dir : String, pattern : String) -> Result[File, ioerr::IoErr
     let h = unsafe { c_fs_open(path.as_cstr(), path.length(), O_READ | O_WRITE | O_CREATE_NEW, 384, err_buf, ERR_BUF_CAP) }
     if h >= 0L {
       unsafe { free_err_buf(err_buf) }
-      return Ok(File::{ handle: h, append: false, locks: 0, path })
+      return Ok(new_file(h, false, path))
     }
     if h != -2L {
       return Err(ctx(unsafe { take_err(err_buf) }, ": " + path))
@@ -1691,11 +1864,38 @@ fn lock_impl(f : File, shared : Bool, nonblock : Bool) -> Result[Bool, ioerr::Io
   lock_file_impl(f, shared, nonblock, 1)
 }
 
+/// `how` of a lock request: LOCK_IS_SHARED | LOCK_IS_TRY.
+fn lock_mode(shared : Bool, nonblock : Bool) -> Int {
+  (if shared { LOCK_IS_SHARED } else { 0 }) | (if nonblock { LOCK_IS_TRY } else { 0 })
+}
+
+let LOCK_IS_SHARED : Int = 1
+
+let LOCK_IS_TRY : Int = 2
+
+unsafe fn lock_raw(h : Int64, span : Int, how : Int, err_buf : Ptr) -> Int {
+  unsafe { c_fs_lock(h, span, how & LOCK_IS_SHARED, how & LOCK_IS_TRY, err_buf, ERR_BUF_CAP) }
+}
+
+unsafe fn lock_range_raw(h : Int64, offset : Int64, len : Int64, how : Int, err_buf : Ptr) -> Int {
+  unsafe { c_fs_lock_range(h, offset, len, how & LOCK_IS_SHARED, how & LOCK_IS_TRY, err_buf, ERR_BUF_CAP) }
+}
+
 fn lock_file_impl(f : File, shared : Bool, nonblock : Bool, span : Int) -> Result[Bool, ioerr::IoError] {
   let err_buf = new_err_buf()
-  let rc = unsafe { c_fs_lock(f.handle, span, if shared { 1 } else { 0 }, if nonblock { 1 } else { 0 }, err_buf, ERR_BUF_CAP) }
+  let how = lock_mode(shared, nonblock)
+  let mut rc = with_file(f, fn(h) {
+    let got = unsafe { lock_raw(h, span, how, err_buf) }
+    if got == 0 {
+      note_range(f, span)
+    }
+    got
+  })
+  // Closed while waiting: the lock goes with the handle, so report the close.
+  if rc == 0 && is_closed(f) {
+    rc = unsafe { lock_raw(-1L, span, how, err_buf) }
+  }
   if rc == 0 {
-    f.locks = f.locks | span
     unsafe { free_err_buf(err_buf) }
     Ok(true)
   } else if rc == 1 {
@@ -1782,7 +1982,12 @@ pub fn unlock(w : World, f : File) -> Result[Unit, ioerr::IoError] {
 pub fn mark_lock_owner(w : World, f : File) -> Result[Unit, ioerr::IoError] {
   let _ = w
   let err_buf = new_err_buf()
-  match (unsafe { ok_unit((unsafe { c_fs_mark_lock_owner(f.handle, err_buf, ERR_BUF_CAP) }), err_buf) }) {
+  let mut rc = with_file(f, fn(h) { unsafe { c_fs_mark_lock_owner(h, err_buf, ERR_BUF_CAP) } })
+  // Closed during the call: the lock goes with the handle, so report the close.
+  if rc == 0 && is_closed(f) {
+    rc = unsafe { c_fs_mark_lock_owner(-1L, err_buf, ERR_BUF_CAP) }
+  }
+  match (unsafe { ok_unit(rc, err_buf) }) {
     Ok(_) => Ok(())
     Err(e) => Err(ctx(e, ": " + f.path))
   }
@@ -1797,7 +2002,7 @@ pub fn lock_owner(w : World, f : File) -> Result[LockOwner, ioerr::IoError] {
   let _ = w
   let err_buf = new_err_buf()
   let out = unsafe { new_meta_buf() }
-  let rc = unsafe { c_fs_lock_owner(f.handle, out, err_buf, ERR_BUF_CAP) }
+  let rc = with_file(f, fn(h) { unsafe { c_fs_lock_owner(h, out, err_buf, ERR_BUF_CAP) } })
   unsafe { take_lock_owner(rc, out, err_buf, f.path) }
 }
 
@@ -1817,7 +2022,12 @@ unsafe fn take_lock_owner(rc : Int, out : Ptr, err_buf : Ptr, path : String) -> 
 
 fn lock_range_impl(f : File, offset : Int64, len : Int64, shared : Bool, nonblock : Bool) -> Result[Bool, ioerr::IoError] {
   let err_buf = new_err_buf()
-  let rc = unsafe { c_fs_lock_range(f.handle, offset, len, if shared { 1 } else { 0 }, if nonblock { 1 } else { 0 }, err_buf, ERR_BUF_CAP) }
+  let how = lock_mode(shared, nonblock)
+  let mut rc = with_file(f, fn(h) { unsafe { lock_range_raw(h, offset, len, how, err_buf) } })
+  // Closed while waiting: the lock goes with the handle, so report the close.
+  if rc == 0 && is_closed(f) {
+    rc = unsafe { lock_range_raw(-1L, offset, len, how, err_buf) }
+  }
   if rc < 0 {
     return Err(ctx(unsafe { take_err(err_buf) }, ": " + f.path))
   }
@@ -1866,7 +2076,7 @@ pub fn try_lock_range_shared(w : World, f : File, offset : Int64, len : Int64) -
 pub fn unlock_range(w : World, f : File, offset : Int64, len : Int64) -> Result[Unit, ioerr::IoError] {
   let _ = w
   let err_buf = new_err_buf()
-  match (unsafe { ok_unit((unsafe { c_fs_unlock_range(f.handle, offset, len, err_buf, ERR_BUF_CAP) }), err_buf) }) {
+  match (unsafe { ok_unit(with_file(f, fn(h) { unsafe { c_fs_unlock_range(h, offset, len, err_buf, ERR_BUF_CAP) } }), err_buf) }) {
     Ok(_) => Ok(())
     Err(e) => Err(ctx(e, ": " + f.path))
   }
@@ -1879,17 +2089,21 @@ pub fn lock_owner_range(w : World, f : File, offset : Int64, len : Int64, shared
   let _ = w
   let err_buf = new_err_buf()
   let out = unsafe { new_meta_buf() }
-  let rc = unsafe { c_fs_lock_owner_range(f.handle, offset, len, if shared { 1 } else { 0 }, out, err_buf, ERR_BUF_CAP) }
+  let rc = with_file(f, fn(h) { unsafe { c_fs_lock_owner_range(h, offset, len, if shared { 1 } else { 0 }, out, err_buf, ERR_BUF_CAP) } })
   unsafe { take_lock_owner(rc, out, err_buf, f.path) }
 }
 
 fn unlock_impl(f : File) -> Result[Unit, ioerr::IoError] {
   let err_buf = new_err_buf()
-  match (unsafe { ok_unit((unsafe { c_fs_unlock(f.handle, f.locks, err_buf, ERR_BUF_CAP) }), err_buf) }) {
-    Ok(_) => {
-      f.locks = 0
-      Ok(())
+  let rc = with_file(f, fn(h) {
+    // Forget the ranges first: a lock taken right after the release must stay
+    // recorded.
+    let held = if h < 0L { 0 } else { take_ranges(f) }
+    let rc = unsafe { c_fs_unlock(h, held, err_buf, ERR_BUF_CAP) }
+    if rc != 0 {
+      note_range(f, held)
     }
-    Err(e) => Err(e)
-  }
+    rc
+  })
+  unsafe { ok_unit(rc, err_buf) }
 }

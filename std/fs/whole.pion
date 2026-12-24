@@ -230,7 +230,7 @@ fn too_large() -> ioerr::IoError {
 fn read_to_end(f : File) -> Result[Bytes, ioerr::IoError] {
   let out = unsafe { new_meta_buf() }
   let err_buf = new_err_buf()
-  if (unsafe { c_fs_fstat(f.handle, out, err_buf, ERR_BUF_CAP) }) != 0 {
+  if with_file(f, fn(h) { unsafe { c_fs_fstat(h, out, err_buf, ERR_BUF_CAP) } }) != 0 {
     unsafe { free_meta_buf(out) }
     return Err(unsafe { take_err(err_buf) })
   }
@@ -258,7 +258,7 @@ fn read_with_hint(f : File, hint : Int64) -> Result[Bytes, ioerr::IoError] {
       // as scratch so neither an empty file nor EOF needs a read buffer.
       let probe = unsafe { new_meta_buf() }
       let err_buf = new_err_buf()
-      let got = unsafe { c_fs_read(f.handle, probe, 128, err_buf, ERR_BUF_CAP) }
+      let got = with_file(f, fn(h) { unsafe { c_fs_read(h, probe, 128, err_buf, ERR_BUF_CAP) } })
       if got < 0 {
         unsafe { free_meta_buf(probe) }
         return Err(unsafe { take_err(err_buf) })
@@ -299,7 +299,7 @@ fn read_with_hint(f : File, hint : Int64) -> Result[Bytes, ioerr::IoError] {
       continue
     }
     let err_buf = new_err_buf()
-    let got = unsafe { c_fs_read(f.handle, ptr_offset(bytes_data_ptr(buf), n.to_int64()), cap - n, err_buf, ERR_BUF_CAP) }
+    let got = with_file(f, fn(h) { unsafe { c_fs_read(h, ptr_offset(bytes_data_ptr(buf), n.to_int64()), cap - n, err_buf, ERR_BUF_CAP) } })
     if got < 0 {
       return Err(unsafe { take_err(err_buf) })
     }
@@ -499,7 +499,7 @@ fn atomic_create_impl(path : String) -> Result[AtomicFile, ioerr::IoError] {
     let tmp = unsafe { cstr_to_str(tp) }
     unsafe { ptr_free(tp) }
     let af = AtomicFile::{
-      file: File::{ append: false, locks: 0, handle: unsafe { ptr_read_i64(cells, 0L) }, path: tmp },
+      file: new_file(unsafe { ptr_read_i64(cells, 0L) }, false, tmp),
       temp_path: tmp,
       target: path,
       dir: unsafe { ptr_read_i64(cells, 8L) },
@@ -605,7 +605,9 @@ pub fn is_atomic_temp(name : String) -> Bool {
 /// Any failure before the rename removes the temporary and leaves the target
 /// alone; if only the final directory flush fails, the new content is in
 /// place and the `Err` says so. Committing a second time, or after
-/// `atomic_abort`, or after the caller closed `file`, is `InvalidInput`.
+/// `atomic_abort`, or after the caller closed `file`, is `InvalidInput`, and
+/// so is committing while another thread is still in a call on `file` (the
+/// content may be incomplete): the temporary is removed.
 pub fn atomic_commit(w : World, af : AtomicFile) -> Result[Unit, ioerr::IoError] {
   let _ = w
   atomic_commit_impl(af)
@@ -616,8 +618,7 @@ fn atomic_commit_impl(af : AtomicFile) -> Result[Unit, ioerr::IoError] {
     return Err(invalid("already committed or aborted: " + af.target))
   }
   af.finished = true
-  let h = af.file.handle
-  af.file.handle = -1L
+  let h = detach_handle(af.file)
   let d = af.dir
   af.dir = -1L
   let err_buf = new_err_buf()
@@ -653,8 +654,7 @@ fn atomic_abort_impl(af : AtomicFile) -> Result[Unit, ioerr::IoError] {
     return Ok(())
   }
   af.finished = true
-  let h = af.file.handle
-  af.file.handle = -1L
+  let h = detach_handle(af.file)
   let d = af.dir
   af.dir = -1L
   let err_buf = new_err_buf()
@@ -775,7 +775,7 @@ fn move_impl(from : String, to : String, force_copy : Bool) -> Result[Unit, ioer
       }
       let mode_cell = unsafe { ptr_alloc(8L) }
       let err_buf = new_err_buf()
-      let n = unsafe { c_fs_copy_into(src.as_cstr(), src.length(), af.file.handle, mode_cell, err_buf, ERR_BUF_CAP) }
+      let n = with_file(af.file, fn(h) { unsafe { c_fs_copy_into(src.as_cstr(), src.length(), h, mode_cell, err_buf, ERR_BUF_CAP) } })
       if n < 0L {
         unsafe { ptr_free(mode_cell) }
         let e = unsafe { take_err(err_buf) }

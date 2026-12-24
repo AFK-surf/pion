@@ -49,11 +49,11 @@ if [ "$IS_WIN" = 0 ]; then
 import json, sys
 with open(sys.argv[1]) as f:
     m = json.load(f)["managed"]
-# File + Ok, LineReader + Bytes, EOF Ok and close Ok. Each non-empty text line
+# File (with its AtomicInt and Mutex) + Ok, LineReader + Bytes, EOF Ok and close Ok. Each non-empty text line
 # adds its String, Line::Text and Ok (no intermediate BytesView); the empty
 # line `""` in `"alpha\nbeta\r\n\ntail"` reuses the immortal empty singleton
 # (only Line::Text and Ok).
-assert m["alloc_count"] == 6 + 3 * 3 + 2 and m["inuse_count"] == 0, m
+assert m["alloc_count"] == 8 + 3 * 3 + 2 and m["inuse_count"] == 0, m
 PYTHON
 fi
 
