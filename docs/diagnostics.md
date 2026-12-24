@@ -401,7 +401,7 @@ pub fn greet(world : World) -> Unit {
 
 An external (`git` or registry) dependency declares native link/compile settings (`[link*]`, `[link.dep.*]`, or `[link.test*]` in test/lint/fetch/add loads) or an `extern "C" fn` declaration without being listed in the root `pion.toml` `[native] allow_deps`.
 
-Only the root package (or root workspace) manifest may grant native dependency authorization; `[native] allow_deps` entries inside transitive dependencies or workspace member manifests are ignored, and wildcards (`*`) are rejected. Review the dependency's native code and add its exact canonical `[package].name` to `[native] allow_deps` in root `pion.toml` (`std/*`, workspace members, and non-external local `path` dependencies are allowed without listing).
+Only the root package (or root workspace) manifest may grant native dependency authorization; `[native] allow_deps` entries inside transitive dependencies or workspace member manifests are ignored, and wildcards (`*`) are rejected. Review the dependency's native code and add its exact canonical `[package].name` to `[native] allow_deps` in root `pion.toml`, whose path the message ends with (`std/*`, workspace members, and non-external local `path` dependencies are allowed without listing).
 
 ```toml before
 [dependencies]

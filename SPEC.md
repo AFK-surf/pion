@@ -3536,7 +3536,7 @@ A self-contained, offline quick reference for agents writing Pion, compiled into
     Only the root package (or enclosing root workspace) manifest grants authorization; `[native] allow_deps` declared in transitive dependencies or workspace member manifests is ignored.
     Entries match the dependency's canonical `[package].name` (`declared_name`), not a local dependency alias.
     `std/*`, the root package, workspace members, and non-external local `path` dependencies are always allowed without listing.
-    Missing authorization fails closed at workspace load time (before compilation, linking, or cache hits) with `E_EXTERNAL_NATIVE_DENIED` and the fix hint `add "<pkg>" to [native] allow_deps in root pion.toml`.
+    Missing authorization fails closed at workspace load time (before compilation, linking, or cache hits) with `E_EXTERNAL_NATIVE_DENIED` and the fix hint `add "<pkg>" to [native] allow_deps in root pion.toml (<path>)`, where `<path>` is the manifest that grants authorization for this load (the workspace root's when a member is loaded on its own).
   - `[no_io]` (and its exact alias `[render_thread]`, which sets the same switch) accepts only `enabled = true|false` (other keys / values are rejected with the line number);
     declaring the table twice, or both `[no_io]` and `[render_thread]`, is an error, and so is declaring it in a virtual workspace root (no `[package]`), where it would apply to no package (each member declares its own). The driver lowers `enabled = true` exactly like `[verify]`, appending `#![no_io]` after the last line of each production source (after any `#![verify]`;
     no line / column shift;
