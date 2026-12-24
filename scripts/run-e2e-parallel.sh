@@ -21,6 +21,10 @@
 # the hash of its name (deterministic, e.g. for a local --shard 0/2); under
 # GitHub Actions that mismatch is an error instead.
 #
+# A line that starts with PION_E2E_IDLE=1 only waits (for a system timer, say) and
+# takes next to no CPU: it runs from the start beside the N jobs, not as one of
+# them, and is reported and counted like any other. Never mark one that computes.
+#
 # Jobs: -j N, else $PION_E2E_JOBS, else min(usable CPUs, 8).
 # PION_E2E_VERBOSE=1 also prints the log of passing commands.
 #
@@ -275,8 +279,11 @@ signal.signal(signal.SIGTERM, kill_all)
 t0 = time.time()
 print("run-e2e-parallel: %d command(s), -j %d%s" % (len(cmds), jobs, " (TMPDIR=/dev/shm)" if shm_tmp else ""), flush=True)
 try:
-    with ThreadPoolExecutor(max_workers=jobs) as pool:
-        results = list(pool.map(run, enumerate(cmds)))
+    idle = [x for x in enumerate(cmds) if x[1].startswith("PION_E2E_IDLE=1 ")]
+    busy = [x for x in enumerate(cmds) if x not in idle]
+    with ThreadPoolExecutor(max_workers=max(1, len(idle))) as beside, ThreadPoolExecutor(max_workers=jobs) as pool:
+        waiting = beside.map(run, idle)
+        results = list(pool.map(run, busy)) + list(waiting)
 finally:
     shutil.rmtree(log_dir, ignore_errors=True)
     if shm_tmp:

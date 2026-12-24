@@ -6340,7 +6340,10 @@ each has `*_test.pion` tests and is `pionc fmt --check` clean.
     non-Android targets no-op), `is_ipv4_literal`, and streaming O(N) `https_request` (Content-Length & incremental chunked framing,
     returning immediately on malformed chunks) on top of `std/http`. Server: `tls_listen_with_alpn(w, host, port, cert_pem, key_pem, alpn) -> Result[TlsListener, String]`,
     `tls_listen(w, host, port, cert_pem, key_pem) -> Result[TlsListener, String]`, `tls_accept(w, listener) -> Result[TlsConn, String]` (client SNI in `conn.host`),
-    idempotent `tls_listener_close` (`tls_listener_is_closed`), streaming O(N) `tls_read_http_request`, `tls_write_http_response`. `std/tls/e2e/run_e2e.sh <pionc>` exercises loopback TLS 1.3/1.2 handshakes,
+    idempotent `tls_listener_close` (`tls_listener_is_closed`), streaming O(N) `tls_read_http_request`, `tls_write_http_response`.
+    On Linux, Android and Windows, `tls_close` waits for at most about 500 ms until the peer's system has acknowledged what was written, and only when a plain close could lose it: data from the peer is unread, or (not on a Linux server) something written is not acknowledged yet.
+    The waits of connections closed one after another in one thread add up.
+    `std/tls/e2e/run_e2e.sh <pionc>` exercises loopback TLS 1.3/1.2 handshakes,
     hostname rejection, a table of nine bad host names × every connecting entry and `tls_preflight` (the same error as `tls_check_host`, against fd `-1` and port `1`;
     the script fails when the table, or the loader probe's, misses a public function with a `host` parameter), the C wrap called directly with an empty host, a wrap whose peer never reads (send buffer full) ending at its deadline with the fd the caller's, `tls_wrap_fd` + `Bytes`/`ImmBytes`/`BytesView` I/O, full-length 255-byte ALPN negotiation, deterministic gated read timeouts + reuse + `timeout_ms=-1` override, cross-thread `TlsWaker` (pre-armed coalesced wake, blocked infinite-read wake, session reuse, concurrent wake/close stress), sticky `close_notify` EOF, idempotent double-close, and streaming O(N) Content-Length & chunked `https_request`;
     `std/tls/e2e/run_server_e2e.sh <pionc>` drives `examples/https_server` (4 concurrent verified clients, cert/key error paths, server-side ALPN + double listener close, Python `ssl` + `curl` clients, exact `/stats`).

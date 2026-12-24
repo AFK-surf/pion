@@ -15,6 +15,9 @@ PYTHON="${PYTHON:-python3}"
 if [ -z "${TLS_VERSIONS:-}" ]; then
   if "$PYTHON" -c 'import ssl, sys; sys.exit(0 if ssl.HAS_TLSv1_3 else 1)' 2>/dev/null; then
     TLS_VERSIONS="1.3 1.2"
+  elif [ "${GITHUB_ACTIONS:-}" = true ]; then
+    echo "FAIL: $PYTHON has no TLS 1.3, so CI would only test TLS 1.2" >&2
+    exit 1
   else
     TLS_VERSIONS="1.2"
   fi
@@ -613,14 +616,17 @@ fi
 
 duplex() {
 # A wrapped socket with both directions under load, a peer that ends its side
-# and reads on, and a peer that closes right after its last byte (`duplex` in
-# main.pion). The peer of `both` sends and receives on one non-blocking socket,
-# so only the client can stall.
+# and reads on, a peer that closes right after its last byte, and on macOS one
+# that answers and closes while the client still sends (`duplex` in main.pion).
+# The peer of `both` sends and receives on one non-blocking socket, so only the
+# client can stall.
 cat > "$work/peer.py" <<'PYEOF'
-import os, select, socket, ssl, subprocess, sys, time
+import os, select, socket, ssl, struct, subprocess, sys, time
 exe, cert, key = sys.argv[1:]
 piece = bytes((i * 31 + i // 251) % 256 for i in range(65521))
+versions = [ssl.TLSVersion.TLSv1_3] * ssl.HAS_TLSv1_3 + [ssl.TLSVersion.TLSv1_2]
 ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+ctx.maximum_version = versions[0]
 ctx.load_cert_chain(cert, key)
 srv = socket.create_server(("127.0.0.1", 0))
 srv.settimeout(30)
@@ -629,15 +635,31 @@ env["SSL_CERT_FILE"] = cert
 if sys.platform in ("msys", "cygwin"):
     env["SSL_CERT_FILE"] = subprocess.check_output(["cygpath", "-w", cert], text=True).strip()
 
+def settled(s):  # what the connection really runs, not what was asked for
+    if s.version() != s.context.maximum_version.name.replace("_", "."):
+        sys.exit("negotiated %s, not %s" % (s.version(), s.context.maximum_version.name))
+    done.setdefault(s.version(), []).append(what)
+done = {}
+
 def check(b, got):
     at = got % len(piece)
     if b != (piece + piece)[at:at + len(b)]:
         sys.exit("wrong bytes from the client near offset %d" % got)
     return got + len(b)
 
-def half(raw, total):
-    # Through memory: close_notify goes out without looking for the client's,
-    # which would fail on data that comes first.
+def arrived(raw):  # waits until the client's system has everything
+    SO_NWRITE = 0x1024
+    t0 = time.monotonic()
+    while raw.getsockopt(socket.SOL_SOCKET, SO_NWRITE):
+        if time.monotonic() - t0 > 10:
+            sys.exit("the client's system did not take the answer in 10 s")
+        select.select([], [], [], 0.001)
+
+def answer(raw, pieces, split=lambda data, end: [data + end], ctx=ctx, last=0):
+    # Sends these pieces, their final `last` bytes in a record of their own, and
+    # close_notify, divided by `split` into what arrives at once. Through memory:
+    # close_notify goes out without looking for the client's, which would fail on
+    # data that comes first.
     inp, out = ssl.MemoryBIO(), ssl.MemoryBIO()
     s = ctx.wrap_bio(inp, out, server_side=True)
     def run(f, *a):
@@ -650,12 +672,38 @@ def half(raw, total):
                 b = raw.recv(65536)
                 inp.write(b) if b else inp.write_eof()
     run(s.do_handshake)
-    s.write(piece)
+    settled(s)
+    data = piece * pieces
+    s.write(data[:len(data) - last])
+    if last:
+        s.write(data[-last:])
+    data = out.read()
     try:
         s.unwrap()
-    except ssl.SSLWantReadError:
+    except ssl.SSLError:  # close_notify is out: only the wait for the client's failed
         pass
-    raw.sendall(out.read())
+    first, *more = split(data, out.read())
+    raw.sendall(first)
+    for part in more:
+        arrived(raw)
+        time.sleep(0.01)  # the client's relay reads the parts one by one
+        raw.sendall(part)
+    return s, run
+
+def early(raw, child, mode, name, version, split, last=0):
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.maximum_version = version
+    ctx.load_cert_chain(cert, key)
+    answer(raw, 3, split, ctx, last)
+    arrived(raw)
+    if mode in ("cut", "torn") or last:  # a reset, never an orderly end
+        raw.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+    raw.close()
+    child.stdin.write(b"\n")
+    child.stdin.flush()
+
+def half(raw, total):
+    s, run = answer(raw, 1)
     raw.shutdown(socket.SHUT_WR)
     got = 0
     while got < total:
@@ -686,7 +734,29 @@ def pump(s, total, recv_total):
         if not moved and not any(select.select([s] if got < recv_total else [], [s] if sent < total else [], [], 30)):
             sys.exit("stalled for 30 s: sent %d of %d, received %d of %d" % (sent, total, got, recv_total))
 
-for mode, pieces in (("both", int(os.environ.get("DUPLEX_PIECES", "1024"))), ("half", 256), ("close", 1), ("close", 256)):
+jobs = [("both", int(os.environ.get("DUPLEX_PIECES", "1024"))), ("half", 256), ("close", 1), ("close", 256)]
+if sys.platform == "darwin":
+    for version in versions:
+        # The peer's close_notify makes the end clean although a reset follows,
+        # in whatever parts it arrives: with the data before it, alone, or with
+        # its header or its body divided.
+        jobs += [(mode, 256, name, version, split) for mode, name, split in (
+            ("early", "whole", lambda data, end: [data + end]),
+            ("late", "whole", lambda data, end: [data + end]),
+            ("late", "close_notify alone", lambda data, end: [data, end]),
+            ("late", "its header divided", lambda data, end: [data + end[:3], end[3:]]),
+            ("late", "its body divided", lambda data, end: [data + end[:9], end[9:]]),
+            ("cut", "no close_notify", lambda data, end: [data]),
+            ("cut", "half its header", lambda data, end: [data + end[:3]]),
+            ("cut", "its last byte missing", lambda data, end: [data, end[:-1]]),
+            ("torn", "half the answer", lambda data, end: [data[:len(data) // 2]]))]
+    # A known limit, not what is wanted: in TLS 1.3 a record with 2 bytes of data
+    # looks like a close_notify, so a reset right behind one is taken for a clean
+    # end, as `late` expects. TLS 1.2 tells them apart.
+    jobs += [(mode, 256, "2 bytes in the last record, no close_notify", version, lambda data, end: [data], 2)
+             for version, mode in zip(versions, ("late", "cut") if ssl.HAS_TLSv1_3 else ("cut",))]
+for mode, pieces, *how in jobs:
+    what = mode + (" (%s)" % how[0] if how else " %d" % pieces)
     t0 = time.monotonic()
     child = subprocess.Popen([exe, "duplex", str(srv.getsockname()[1]), mode, str(pieces)], env=env, stdin=subprocess.PIPE)
     lost = None
@@ -700,8 +770,11 @@ for mode, pieces in (("both", int(os.environ.get("DUPLEX_PIECES", "1024"))), ("h
                 child.stdin.close()
                 child.wait(timeout=60)
                 raw.close()
+            elif how:
+                early(raw, child, mode, *how)
             else:
                 s = ctx.wrap_socket(raw, server_side=True)
+                settled(s)
                 s.setblocking(False)
                 pump(s, total, total if mode == "both" else 0)
                 while True:  # sends close_notify; the client's is not waited for
@@ -717,16 +790,18 @@ for mode, pieces in (("both", int(os.environ.get("DUPLEX_PIECES", "1024"))), ("h
                 s.close()
         except OSError as e:
             lost = e
-            print("peer: %s: %s" % (mode, e), flush=True)
+            print("peer: %s: %s" % (what, e), flush=True)
             raw.close()
             child.stdin.close()
         if child.wait(timeout=60) or lost:
-            sys.exit("FAIL: std/tls duplex %s, %d bytes" % (mode, total))
+            sys.exit("FAIL: std/tls duplex %s, %d bytes" % (what, total))
     finally:
         if child.poll() is None:
             child.kill()
             child.wait()
-    print("std/tls duplex %s: %d bytes, %.2f s" % (mode, total, time.monotonic() - t0), flush=True)
+    print("std/tls duplex %s: %d bytes, %.2f s" % (what, total, time.monotonic() - t0), flush=True)
+for version, names in done.items():
+    print("[SUMMARY] std/tls duplex ok, negotiated %s: %s" % (version, "; ".join(names)))
 PYEOF
 "$PYTHON" "$work/peer.py" "$TMP/tls_e2e" "$TMP/cert.pem" "$TMP/key.pem"
 }
@@ -734,7 +809,8 @@ PYEOF
 sendclose() {
 # A client that closes right after its last write (`send_close` in main.pion):
 # every byte arrives, then the clean end. Only a close that reached its limit,
-# on a machine too busy to read in time, may cut the stream. A peer that never
+# on a machine too busy to read in time, may cut the stream. On macOS that limit
+# is 5 s here for a peer that reads, and no close may reach it. A peer that never
 # reads must not hold the close up either.
 cat > "$work/peer.py" <<'PYEOF'
 import os, socket, ssl, subprocess, sys, threading, time
@@ -750,7 +826,9 @@ windows = sys.platform in ("msys", "cygwin", "win32")
 
 def run(version, way, pieces, count, reads, peer="", ciphers=None, at_once=1):
     # `peer`: "unread" sends 64 KB before the client writes, "slow" takes 0.5 ms
-    # to read a record, and "reply" does so and answers each with a byte.
+    # to read a record, "reply" does so and answers each with a byte, and
+    # "refuse" reads a little, answers, ends its side and closes with the rest
+    # unread, which resets the connection.
     unread = peer == "unread"
     total = pieces * len(piece) or 16
     what = "%s %s %d bytes%s%s" % (version.name, way, total, ", " + (peer or "never reads") if peer or not reads else "", ", " + ciphers if ciphers else "") + (", %d at once" % at_once if at_once > 1 else "")
@@ -765,20 +843,45 @@ def run(version, way, pieces, count, reads, peer="", ciphers=None, at_once=1):
     # it is slow) is reset and loses what it has not read. Only a client that waits
     # for the peer's end avoids that, so there it says when it has sent everything.
     told = unread or windows
+    refusals = []
     srv = socket.socket()
-    if mac or windows and not reads:
+    if mac and peer != "refuse" or windows and not reads:
         # A small window keeps the end of the stream with the client when it closes.
         # Windows would otherwise widen it, and take in the rest unread.
         srv.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
     srv.bind(("127.0.0.1", 0))
     srv.listen(8)
     srv.settimeout(30)
-    child = children[what] = subprocess.Popen([exe, "sendclose", str(srv.getsockname()[1]), way, str(pieces), str(count // at_once), "unread" if told else "read", str(at_once)], env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    child = children[what] = subprocess.Popen([exe, "sendclose", str(srv.getsockname()[1]), way, str(pieces), str(count // at_once), "unread" if told else "refuse" if peer == "refuse" else "read", str(at_once)], env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     def serve(i, raw):
         raw.settimeout(30)
+        s = None
         got = b""
         try:
-            s = ctx.wrap_socket(raw, server_side=True, suppress_ragged_eofs=False)
+            if peer == "reply":
+                # OpenSSL 4 reads nothing more once a write to the socket failed,
+                # although the rest is there. So it does not get the socket.
+                inp, out = ssl.MemoryBIO(), ssl.MemoryBIO()
+                s = ctx.wrap_bio(inp, out, server_side=True)
+                def step(f, *args):
+                    while True:
+                        try:
+                            result, done = f(*args), True
+                        except ssl.SSLWantReadError:
+                            done = False
+                        try:
+                            raw.sendall(out.read())
+                        except OSError:  # the client is gone; what it sent is still read
+                            pass
+                        if done:
+                            return result
+                        b = raw.recv(65536)
+                        inp.write(b) if b else inp.write_eof()
+                step(s.do_handshake)
+            else:
+                s = ctx.wrap_socket(raw, server_side=True, suppress_ragged_eofs=False)
+            if s.version() != version.name.replace("_", "."):
+                failed.append("%s: negotiated %s" % (what, s.version()))
             if unread:
                 s.sendall(piece)
             if told:
@@ -788,27 +891,42 @@ def run(version, way, pieces, count, reads, peer="", ciphers=None, at_once=1):
                 child.wait(timeout=30)
                 s.close()
                 return
+            if peer == "refuse":
+                s.recv(1)
+                s.sendall(b"no")
+                s.setblocking(False)
+                try:
+                    s.unwrap()  # sends close_notify; the client's is not waited for
+                except ssl.SSLError:
+                    pass
+                # The client gets the answer and its end before the reset.
+                until = time.monotonic() + 5
+                while s.getsockopt(socket.SOL_SOCKET, 0x1024) > 0 and time.monotonic() < until:  # SO_NWRITE
+                    time.sleep(0.0005)
+                s.close()
+                return
             while True:
-                b = s.recv(65536)
+                b = step(s.read, 65536) if peer == "reply" else s.recv(65536)
                 if not b:
                     break
                 got += b
                 if peer in ("slow", "reply"):
                     time.sleep(0.0005)
                 if peer == "reply":
-                    try:
-                        s.sendall(b"k")
-                    except OSError:  # the client is gone; what it sent is still read
-                        pass
+                    step(s.write, b"k")
             end = "end"
         except OSError as e:
             end = str(e)
+            if peer == "refuse":  # the client's end of it is what counts
+                refusals.append(end)
+                raw.close()
+                return
         # Closing with data unread may reset the connection right after the
         # last byte: the end is then lost, but nothing before it.
         if reads and (got != want or end != "end" and peer not in ("unread", "reply")):
             bad[i] = ("%d of %d bytes%s, %s" % (len(got), total, "" if want.startswith(got) else " (wrong)", end))
         raw.close()
-        if reads:
+        if s and reads and peer != "reply":
             s.close()
     peers = []
     try:
@@ -816,6 +934,9 @@ def run(version, way, pieces, count, reads, peer="", ciphers=None, at_once=1):
             raw = srv.accept()[0]
             if at_once == 1:
                 serve(i, raw)
+                if peer == "refuse":  # the reset is there
+                    child.stdin.write("\n")
+                    child.stdin.flush()
             else:
                 peers.append(threading.Thread(target=serve, args=(i, raw)))
                 peers[-1].start()
@@ -826,48 +947,55 @@ def run(version, way, pieces, count, reads, peer="", ciphers=None, at_once=1):
         srv.close()
         if child.poll() is None:
             child.kill()
-            child.wait()
+            print("std/tls sendclose %s: gave up on the client, which said: %s" % (what, child.communicate()[0].strip()), flush=True)
     if not reads and out.endswith("limit: 0"):
         waited.add(way)
     late = [int(i) for line in out.splitlines() for i in line.rpartition("limit:")[2].split()] if child.returncode == 0 else []
-    if at_once == 1:
+    if mac and reads:  # with 5 s, a busy machine is no excuse
+        bad.update((i, bad.get(i, "every byte, but the close") + " waited until the limit") for i in late)
+    elif at_once == 1:
         for i in late:
             bad.pop(i, None)
     else:  # the order of the connections says nothing here, so only the number counts
         for i in list(bad)[:len(late)]:
             bad.pop(i)
     ok = not bad and child.returncode == 0
-    lines.append("std/tls sendclose %s: %s%s; %s" % (what, "ok" if ok else "FAIL", " %d of %d cut short, first: %s" % (len(bad), count, next(iter(bad.values()))) if bad else "", out.replace("\n", " | ")))
+    lines.append("std/tls sendclose %s: %s%s%s" % (what, "ok" if ok else "FAIL", " %d of %d cut short, first: %s" % (len(bad), count, next(iter(bad.values()))) if bad else "", (", %d refusals went wrong, first: %s" % (len(refusals), refusals[0]) if refusals else "") + "; " + out.replace("\n", " | ")))
     failed.extend([] if ok else [what])
 
 lines, failed, waited, children = [], [], set(), {}
 work = []
 # Only macOS connects by itself; elsewhere both ways are one.
 ways = ("native", "wrap") if mac else ("wrap",)
-for version in (ssl.TLSVersion.TLSv1_3, ssl.TLSVersion.TLSv1_2):
+versions = [ssl.TLSVersion.TLSv1_3] * ssl.HAS_TLSv1_3 + [ssl.TLSVersion.TLSv1_2]
+newest = versions[0]
+for version in versions:
     for way in ways:
         work += [(version, way, 0, 40, True), (version, way, 16, 40, True)]
 # What the peer sent and nobody read must not cost it the end of the stream.
 # (With TLS 1.3 its session tickets are unread in the groups above, too.)
-work += [(ssl.TLSVersion.TLSv1_3, way, n, 40, True, "unread") for way in ways for n in (0, 16)]
+work += [(newest, way, n, 40, True, "unread") for way in ways for n in (0, 16)]
 if mac:
     # These closes take 50 to 150 ms, far from the limit. Side by side they leave
     # more often a moment in which TCP has nothing to send while the last records
     # are still above it; the peer's bytes keep coming in as the socket goes away;
     # and the records of a CBC suite do not tell how many bytes they hold.
-    work += [(ssl.TLSVersion.TLSv1_3, "wrap", 16, 160, True, "slow", None, 8)]
-    work += [(ssl.TLSVersion.TLSv1_3, way, 16, 40, True, "reply", None, 8) for way in ("native", "wrap")]
+    work += [(newest, "wrap", 16, 160, True, "slow", None, 8)]
+    work += [(newest, way, 16, 40, True, "reply", None, 8) for way in ("native", "wrap")]
+    # The client reads the answer to its end and closes once it is told that the
+    # reset came, with part of what it wrote not acknowledged.
+    work += [(version, "wrap", 4, 6, True, "refuse") for version in versions for _ in range(4)]
     work += [(ssl.TLSVersion.TLSv1_2, way, 16, 80, True, "slow", "ECDHE-ECDSA-AES128-SHA", 8) for way in ("native", "wrap")]
 else:
     # No "reply" on Windows: a peer there that sends once the client is gone loses
     # what it received and has not read, whatever the client's close waited for.
-    work += [(ssl.TLSVersion.TLSv1_3, "wrap", 16, 10, True, peer) for peer in (("slow",) if windows else ("slow", "reply"))]
+    work += [(newest, "wrap", 16, 10, True, peer) for peer in (("slow",) if windows else ("slow", "reply"))]
 # How much a peer that never reads takes before a write blocks depends on the
 # system. The most that still fits leaves the close something to wait for, so
 # one of these sizes reaches the limit.
 fill = range(3, 11) if mac else (1, 2, 4, 16, 64)
 for way in ways:
-    work += [(ssl.TLSVersion.TLSv1_3, way, n, 1, False) for n in fill]
+    work += [(newest, way, n, 1, False) for n in fill]
 def guarded(job):
     try:
         run(*job)
@@ -889,6 +1017,9 @@ if stuck or any(t.is_alive() for t in threads):
 failed += ["%s: no close waited for a peer that never reads" % w for w in ways if w not in waited]
 if failed:
     sys.exit("FAIL: std/tls sendclose: " + "; ".join(failed))
+for version in versions:  # `serve` checked what each connection negotiated
+    names = dict.fromkeys("%s %s" % (way, peer[0] if peer else "%d pieces" % n if reads else "never reads") for v, way, n, _, reads, *peer in work if v == version)
+    print("[SUMMARY] std/tls sendclose ok, negotiated %s: %s" % (version.name.replace("_", "."), "; ".join(names)))
 print("std/tls sendclose: %d connections, %.2f s" % (sum(j[3] for j in work), time.monotonic() - t0))
 PYEOF
 "$PYTHON" "$work/peer.py" "$TMP/tls_e2e" "$TMP/cert.pem" "$TMP/key.pem"
@@ -964,7 +1095,6 @@ start duplex duplex
 start sendclose sendclose
 start coexist coexist
 if [ "$(uname -s)" = Darwin ]; then
-  start stall "$PYTHON" "$HERE/stall_peer.py" "$TMP/tls_e2e" "$TMP/cert.pem" "$TMP/key.pem"
   for T in ios_sim_arm64 ios_arm64; do
     start "$T" ios_link "$T"
   done
@@ -1009,4 +1139,4 @@ for entry in $pending; do
   fi
 done
 [ "$failed" = 0 ] || exit 1
-echo "std/tls e2e PASSED (server max TLS: $TLS_VERSIONS)"
+echo "[SUMMARY] std/tls e2e PASSED (server max TLS: $TLS_VERSIONS)"

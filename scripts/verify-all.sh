@@ -599,6 +599,11 @@ echo "=== [4-6/6] Parallel Test Runner, E2E Suites, Cross ELF64 .o & Flagship Do
 # (each in its own mktemp -d + CAS, ephemeral ports, nothing written to the source
 # tree or out/) run concurrently; see scripts/run-e2e-parallel.sh.
 export ROOT_DIR OUT_DIR PIONC2
+# Xcode's python3 comes first on PATH (above), and its LibreSSL has no TLS 1.3. The
+# suites with a Python peer take $PYTHON.
+if [ -z "${PYTHON:-}" ] && [ -x /opt/homebrew/bin/python3 ]; then
+  export PYTHON=/opt/homebrew/bin/python3
+fi
 if [ "$MODE" = "full" ]; then
   # One ASan/TSan build of the runtime + ASan+UBSan QBE for all suites (see scripts/san-rt.sh).
   . "$ROOT_DIR/scripts/san-rt-env.sh"
@@ -635,6 +640,8 @@ PION_SHARD=1/4 sh "$ROOT_DIR/tests/e2e/p144_unit_chunk_action_cache/run_e2e.sh" 
 # E2E: `pionc test --no-run [-o <out>]` and decoupled dependency cache (`PION_DEP_CACHE_DIR`/`PION_GIT_CACHE_DIR`/`PION_REGISTRY_CACHE_DIR`).
 sh "$ROOT_DIR/tests/e2e/test_norun_and_dep_cache/run_e2e.sh" "$PIONC2"  # shard 2
 sh "$ROOT_DIR/std/tls/e2e/run_e2e.sh" "$PIONC2"  # shard 2
+# A TLS peer that stops reading for 10.6 s: only waits, so it runs beside the shard's jobs.
+PION_E2E_IDLE=1 sh "$ROOT_DIR/std/tls/e2e/run_stall_e2e.sh" "$PIONC2"  # shard 2
 # E2E: testmeta CAS fast path, streaming test SSA, and invalidation soundness.
 sh "$ROOT_DIR/tests/e2e/testmeta_cas/run_e2e.sh" "$PIONC2"  # shard 1
 # Folded [4/6] std/* + text_stats + regex 13/13 ReDoS + init + doc, strict .pionstub, dogfood release apps, [5/6] standalone e2e, and [6/6] TLS/flagship.

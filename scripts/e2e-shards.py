@@ -211,13 +211,18 @@ def job_view(job, script, n, j, env, table):
 
 def predict(rows, n, j, assign=None):
     """Predicted pool wall per shard, commands in list order; `assign` overrides
-    the shard of static rows by index."""
+    the shard of static rows by index. A PION_E2E_IDLE=1 line runs beside the
+    pool from its start, so a shard only has to last as long as it."""
     per = [[] for _ in range(n)]
+    idle = [0.0] * n
     for i, (c, nm, wt, k, static) in enumerate(rows):
         k = assign.get(i, k) if assign else k
         if k is not None and 0 <= k < n:
-            per[k].append(wt)
-    return [pool_wall(x, j) for x in per]
+            if c.startswith("PION_E2E_IDLE=1 "):
+                idle[k] = max(idle[k], wt)
+            else:
+                per[k].append(wt)
+    return [max(pool_wall(x, j), w) for x, w in zip(per, idle)]
 
 
 def ok_walls(walls, budget=BUDGET, max_spread=MAX_SPREAD):

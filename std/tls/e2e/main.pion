@@ -941,6 +941,8 @@ fn c_level_fail_closed(world : World) -> Result[Unit, String] {
 
 extern "C" fn c_fd_flags(fd : Int) -> Int = "tls_e2e_fd_flags"
 
+extern "C" fn c_close_limit(ms : Int) -> Int = "tls_e2e_close_limit"
+
 /// A failed wrap hands the socket back as it came: a blocking and a
 /// non-blocking socket whose peer never answers time out, keep their file
 /// status flags (POSIX; Windows has none to read, Schannel hands the socket
@@ -1236,6 +1238,12 @@ fn duplex_write(world : World, c : tls::TlsConn, piece : Bytes, pieces : Int) ->
 ///          this side writes after that end still arrives. This side closes
 ///          once a line on stdin says so.
 ///   close  the peer sends, then closes: every byte arrives, then the end.
+///   early  the peer answers with 3 pieces and closes while this side is
+///          still sending: a write fails, and the answer can still be read
+///          up to its clean end.
+///   late   as `early`, read only when the reset has long arrived.
+///   cut    as `early`, without close_notify: the end must not look clean.
+///   torn   as `cut`, with only half of the answer.
 fn duplex(world : World, port : Int, mode : String, pieces : Int) -> Result[Unit, String] {
   let cfg = tls::TlsConfig::{ ..tls::tls_config_default(), connect_timeout_ms: 10000, write_timeout_ms: 10000 }
   let fd = tcp_connect(world, "127.0.0.1", port)
@@ -1245,13 +1253,46 @@ fn duplex(world : World, port : Int, mode : String, pieces : Int) -> Result[Unit
   let c = tls::tls_wrap_fd_with(world, fd, "localhost", port, cfg)?
   let piece = duplex_piece()
   let t0 = clock_monotonic_us()
+  let early = mode == "early" || mode == "late" || mode == "cut" || mode == "torn"
   if mode == "both" {
     duplex_write(world, c, piece, pieces)?
   }
-  duplex_read(world, c, piece, if mode == "half" { 1 } else { pieces })?
+  if early {
+    duplex_write(world, c, piece, 1)?
+    let _ = io_read_line(world)
+    match duplex_write(world, c, piece, pieces) {
+      Ok(_) => return Err(mode + ": the peer is gone and no write failed")
+      Err(e) => if e.contains("timed out") {
+        return Err(e)
+      }
+    }
+  }
+  if mode == "late" {
+    sleep_ms(world, 50)
+  }
+  if mode == "torn" {
+    let mut got = 0
+    let mut more = true
+    while more {
+      match tls::tls_read_bytes_result(world, c, 65536, 10000) {
+        tls::TlsReadResult::Data(b) => got = got + b.length()
+        tls::TlsReadResult::Error(_) => more = false
+        _ => return Err("torn: no error after " + got.to_string() + " bytes")
+      }
+    }
+    if got < piece.length() {
+      return Err("torn: only " + got.to_string() + " bytes read")
+    }
+  } else {
+    duplex_read(world, c, piece, if early { 3 } else if mode == "half" { 1 } else { pieces })?
+  }
   match tls::tls_read_bytes_result(world, c, 64, 10000) {
-    tls::TlsReadResult::Eof => ()
-    tls::TlsReadResult::Error(e) => return Err(mode + ": no clean end of stream: " + e)
+    tls::TlsReadResult::Eof => if mode == "cut" || mode == "torn" {
+      return Err(mode + ": clean end of stream after a reset")
+    }
+    tls::TlsReadResult::Error(e) => if mode != "cut" && mode != "torn" {
+      return Err(mode + ": no clean end of stream: " + e)
+    }
     tls::TlsReadResult::Data(b) => return Err(mode + ": " + b.length().to_string() + " bytes after the last one")
     tls::TlsReadResult::Timeout => return Err(mode + ": no end of stream for 10 s after the last byte")
     tls::TlsReadResult::Woken => return Err(mode + ": read unexpectedly woken")
@@ -1269,15 +1310,22 @@ fn duplex(world : World, port : Int, mode : String, pieces : Int) -> Result[Unit
 
 /// Connects, writes `pieces` pieces (16 bytes for 0) and closes at once,
 /// `count` times. The peer compares what arrives, and is told which closes
-/// reached the 500 ms limit. `native` connects through `tls_connect_with`,
-/// `wrap` hands a connected socket over. No close may take 2 s. With a `count`
-/// of 1 the peer may not read: a write that blocks is given up after 1 s, and
-/// the close still has to return. With `unread` the peer sends first, says so
-/// with a line on stdin, and none of it is read before the close.
+/// reached the limit: 500 ms, but on macOS 5 s for a peer that reads. A close
+/// asks the system several times there, which can take 500 ms on a busy machine;
+/// only one that waits for what never comes takes 5 s. No close may take 1.5 s
+/// longer than the limit. `native` connects through `tls_connect_with`, `wrap`
+/// hands a connected socket over. With a `count` of 1 the peer may not read: a
+/// write that blocks is given up after 1 s, and the close still has to return.
+/// With `unread` the peer sends first, says so with a line on stdin, and none of
+/// it is read before the close.
+/// With `refuse` the peer answers and resets the connection: a write may fail,
+/// the answer `no` is read to its end, and a line on stdin says that the reset came.
 /// With `tell` the client says on stderr when a connection's writes are done.
 fn send_close(world : World, port : Int, way : String, pieces : Int, count : Int, peer : String) -> Result[Unit, String] {
   let cfg = tls::TlsConfig::{ ..tls::tls_config_default(), connect_timeout_ms: 10000, write_timeout_ms: if count == 1 { 1000 } else { 20000 } }
   let piece = if pieces == 0 { duplex_piece().slice(0, 16) } else { duplex_piece() }
+  let limit = unsafe { c_close_limit(if count > 1 { 5000 } else { 0 }) }.to_int64() * 1000L
+  let mut slow = 0
   let mut sum = 0L
   let mut longest = 0L
   let late = StringBuilder()
@@ -1297,21 +1345,36 @@ fn send_close(world : World, port : Int, way : String, pieces : Int, count : Int
     }
     match duplex_write(world, c, piece, if pieces == 0 { 1 } else { pieces }) {
       Ok(_) => ()
-      Err(e) => if count > 1 || !e.contains("timed out") {
+      Err(e) => if peer != "refuse" && (count > 1 || !e.contains("timed out")) {
         return Err(e)
       }
     }
     if peer == "tell" {
       io_eprintln(world, "written")
     }
+    if peer == "refuse" {
+      let answer = StringBuilder()
+      let mut part = tls::tls_read(world, c, 4096)
+      while part != "" {
+        answer.write_string(part)
+        part = tls::tls_read(world, c, 4096)
+      }
+      if answer.to_string() != "no" {
+        return Err("refuse: read `" + answer.to_string() + "`, not `no`")
+      }
+      let _ = io_read_line(world)
+    }
     let t0 = clock_monotonic_us()
     tls::tls_close(world, c)
     let us = clock_monotonic_us() - t0
-    if us >= 2000000L {
+    if us >= limit + 1500000L {
       return Err("tls_close took " + (us / 1000L).to_string() + " ms")
     }
-    // The limit is kept in whole milliseconds.
     if us >= 499000L {
+      slow = slow + 1
+    }
+    // The limit is kept in whole milliseconds.
+    if us >= limit - 1000L {
       late.write_string(" " + i.to_string())
     }
     sum = sum + us
@@ -1320,7 +1383,7 @@ fn send_close(world : World, port : Int, way : String, pieces : Int, count : Int
     }
     i = i + 1
   }
-  io_println(world, "close: mean " + (sum / count.to_int64()).to_string() + " us, longest " + longest.to_string() + " us, at the limit:" + late.to_string())
+  io_println(world, "close: mean " + (sum / count.to_int64()).to_string() + " us, longest " + longest.to_string() + " us, " + slow.to_string() + " over 500 ms, at the limit:" + late.to_string())
   Ok(())
 }
 

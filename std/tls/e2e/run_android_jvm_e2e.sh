@@ -759,6 +759,10 @@ PYEOF
 
 TLS_VERSIONS="1.3 1.2"
 if ! "$PYTHON" -c 'import ssl, sys; sys.exit(0 if ssl.HAS_TLSv1_3 else 1)' 2>/dev/null; then
+  if [ "${GITHUB_ACTIONS:-}" = true ]; then
+    echo "FAIL: $PYTHON has no TLS 1.3, so CI would only test TLS 1.2" >&2
+    exit 1
+  fi
   TLS_VERSIONS="1.2"
 fi
 
