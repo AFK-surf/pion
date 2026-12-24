@@ -251,6 +251,8 @@ fn qualify_impl_param_bounds(
       let tr = row[j]
       if tr == "@builtin:Eq" {
         qrow.push("@builtin:Eq")
+      } else if tr == "@builtin:Send" || tr == "Send" {
+        qrow.push("@builtin:Send")
       } else if !has_qual_sep(tr) && ipkg.tc.traits.contains(tr) {
         qrow.push(ipkg.name + "::" + tr)
       } else {
@@ -922,6 +924,8 @@ pub struct TypeChecker {
   /// Generic call sites with full `Map[String, Ty]` substitution for obligation propagation.
   generic_call_sites : Array[GenericCallSite]
   mut cur_fn_key : String
+  mut cur_send_tparams : Array[String]
+  fn_send_tparams : Map[String, Array[String]]
   mut in_pass3 : Bool
   /// The declaration being checked has mentioned a type that holds a `Scope`: a parameter,
   /// a written type or an inferred local. Never goes back to `false` inside a declaration.
@@ -2902,7 +2906,9 @@ fn qualify_fn_info(ipkg : ImportedPkg, fi : FnInfo) -> FnInfo {
         let mut ti = 0
         while ti < tb.traits.length() {
           let tn = tb.traits[ti]
-          if tn == "@builtin:Eq" {
+          if tn == "Send" || tn == "@builtin:Send" {
+            qtrs.push("@builtin:Send")
+          } else if tn == "@builtin:Eq" {
             qtrs.push("@builtin:Eq")
           } else if starts_with_str(tn, "@canon:") {
             qtrs.push(tn)
@@ -4140,6 +4146,7 @@ pub fn tc_dot_variant_get(tc : TypeChecker, sp : Span) -> Option[String] {
 
 ///|
 struct ImportedDefaultArgScope {
+  cur_send_tparams : Array[String]
   in_default_arg_expansion : Bool
   in_imported_default_arg : Bool
   swapped : Bool
@@ -4181,8 +4188,10 @@ fn tc_enter_default_arg_scope(
   tc : TypeChecker,
   is_def : Bool,
   is_imported : Bool,
+  arg_env : Env,
 ) -> ImportedDefaultArgScope {
   let saved = ImportedDefaultArgScope::{
+    cur_send_tparams: tc.cur_send_tparams,
     in_default_arg_expansion: tc.in_default_arg_expansion,
     in_imported_default_arg: tc.in_imported_default_arg,
     swapped: is_def && is_imported,
@@ -4219,6 +4228,7 @@ fn tc_enter_default_arg_scope(
     decl_non_send_spans: tc.decl_non_send_spans,
   }
   if is_def {
+    tc.cur_send_tparams = send_bound_params(arg_env)
     tc.in_default_arg_expansion = true
     if is_imported {
       tc.in_imported_default_arg = true
@@ -4298,6 +4308,7 @@ fn tc_exit_default_arg_scope(tc : TypeChecker, saved : ImportedDefaultArgScope) 
     tc.mg_non_send_spans = saved.mg_non_send_spans
     tc.decl_non_send_spans = saved.decl_non_send_spans
   }
+  tc.cur_send_tparams = saved.cur_send_tparams
   tc.in_default_arg_expansion = saved.in_default_arg_expansion
   tc.in_imported_default_arg = saved.in_imported_default_arg
 }
@@ -10554,7 +10565,7 @@ fn check_method_call(
               } else {
                 into_adjust_arg_expected(tc, env, resolved_args[i], exp_p, p_is_into)
               }
-              let saved_def_scope = tc_enter_default_arg_scope(tc, is_def, minfo.is_imported)
+              let saved_def_scope = tc_enter_default_arg_scope(tc, is_def, minfo.is_imported, arg_env)
               let track_cl_retry = unbound_param_tps.length() > 0
               if track_cl_retry {
                 tc.closure_retry_depth = tc.closure_retry_depth + 1

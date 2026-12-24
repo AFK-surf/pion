@@ -1015,6 +1015,11 @@ bench "bench name" {
     - Without an element type from context, `Channel::new(cap)` defaults to `Channel[Int]`.
       Sending a non-`Int` value or supplying an incompatible default to `unwrap_or` directly on a receive result reports `E_MISSING_TYPE` unless the channel has an explicit type such as `let ch : Channel[T] = Channel::new(cap)`.
     - An unconstrained type parameter does not prove `Send` or unique ownership.
+    - A generic bound `[T : Send]` lets the body use `T` as a `Send` type, including when forwarding it to another constrained generic.
+      Every type argument must satisfy the ordinary `Send` classification or the call reports `E_NOT_SEND`.
+      The compiler determines this bound and reserves the name `Send`.
+      A user trait named `Send`, `impl Send`, and `dyn Send` are rejected.
+      A `Send` bound alone does not establish that `T` is a valid `Map` key.
       In particular, `ch.send(move v)` inside a generic function must satisfy the same checks as a concrete call.
     - `Channel::try_send(v : T) -> Result[Bool, Unit]` never waits for space and follows the same Send and move rules as `send`.
       It returns `Ok(true)` after enqueueing, `Ok(false)` if closed (even when full), and `Err(())` only for an open, full bounded channel.

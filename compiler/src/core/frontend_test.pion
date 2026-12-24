@@ -26632,3 +26632,178 @@ test "unsafe block query range ends at the block close" {
     _ => abort("expected f")
   }
 }
+
+///|
+test "Send bound permits generic thread-safe queues and workers" {
+  let (ok, json, _) = check_one(
+    #|struct EventQueue[Ev] { buf : Mutex[Array[(Int, Ev)]] }
+    #|struct FrameOutbox[T] { pending : Mutex[Array[T]] }
+    #|fn EventQueue::emit[Ev : Send](self : EventQueue[Ev], ev : Ev) -> Unit {
+    #|  self.buf.with_lock(fn(q : Array[(Int, Ev)]) { q.push((0, ev)) })
+    #|}
+    #|fn EventQueue::dispatch[Ev : Send](self : EventQueue[Ev], cmd : Int, run : (Int, (Ev) -> Unit) -> Unit) -> Unit {
+    #|  run(cmd, fn(ev : Ev) -> Unit { self.emit(ev) })
+    #|}
+    #|fn FrameOutbox::take[T : Send](self : FrameOutbox[T], most : Int) -> Array[T] {
+    #|  let taken : Array[T] = []
+    #|  self.pending.with_lock(fn(pending : Array[T]) -> Unit {
+    #|    let rest : Array[T] = []
+    #|    let mut i = 0
+    #|    while i < pending.length() {
+    #|      if i < most { taken.push(pending[i]) } else { rest.push(pending[i]) }
+    #|      i = i + 1
+    #|    }
+    #|    pending.clear()
+    #|    for x in rest { pending.push(x) }
+    #|  })
+    #|  taken
+    #|}
+    #|fn inner[T : Send](x : T) -> Mutex[T] { Mutex::new(x) }
+    #|fn outer[U : Send](x : U) -> Mutex[U] { inner(x) }
+    #|fn worker[T : Send](w : World, q : EventQueue[T], ch : Channel[T], x : T) -> Unit {
+    #|  ignore(outer(x))
+    #|  scope(w, fn(s) { spawn(s, fn() { q.emit(x); ch.send(x) }) })
+    #|}
+    #|struct Box[T] { v : T }
+    #|impl[T : Send] Eq for Box[T] {
+    #|  fn equal(self : Box[T], other : Box[T]) -> Bool {
+    #|    ignore(Mutex::new(self.v))
+    #|    true
+    #|  }
+    #|}
+    #|fn compare[U : Send](a : Box[U], b : Box[U]) -> Bool { a == b }
+  )
+  assert_true(ok, json)
+}
+
+///|
+test "Send bound rejects non-Send type arguments and marker objects" {
+  for ty in ["Array[Int]", "Strong[Int]", "Weak[Int]", "() -> Unit", "Channel[() -> Unit]"] {
+    let src = "fn need[T : Send](x : T) -> Unit { () }\nfn run(x : " + ty + ") -> Unit { need(x) }"
+    let (ok, json, _) = check_one(src)
+    assert_true(!ok && json.contains("E_NOT_SEND"), json)
+  }
+  let cases = [
+    ("fn need[T : Send](x : T) -> Unit { () }\nfn run(w : World) -> Unit { scope(w, fn(s) { need(s) }) }", "E_NOT_SEND"),
+    ("fn need[T : Send](x : T) -> Unit { () }\nfn run[U](x : U) -> Unit { need(x) }", "E_NOT_SEND"),
+    ("fn need[T : Send](x : T) -> Unit { () }\nfn run() -> (Array[Int]) -> Unit { need }", "E_NOT_SEND"),
+    ("struct Item { n : Int }\nimpl Send for Item {}", "cannot be implemented"),
+    ("fn run(x : dyn Send) -> Unit { () }", "cannot be used as a"),
+    ("fn run[T : Send]() -> Int { T::missing() }", "no trait bound"),
+    ("struct Index[T] { items : Map[T, Int] }\nfn run[T : Send](x : Index[T]) -> Mutex[Index[T]] { Mutex::new(x) }", "E_NOT_SEND"),
+  ]
+  for item in cases {
+    let (src, expected) = item
+    let (ok, json, _) = check_one(src)
+    assert_true(!ok && json.contains(expected), src + "\n" + json)
+  }
+}
+
+///|
+test "Send bound survives imported source and stub reload" {
+  let dep = check_source_files_full("dep", ["dep.pion"], [
+    #|pub fn push[T : Send](ch : Channel[T], v : T) -> Unit { ch.send(v) }
+    #|pub fn helper_a() -> Unit { () }
+    #|pub fn helper_b() -> Unit { () }
+    #|pub fn helper_c() -> Unit { () }
+    #|pub fn helper_d() -> Unit { () }
+  ])
+  assert_eq(dep.diagnostics.length(), 0)
+  let stub_src = emit_pion_stub_ex_tc(dep.pkg, dep.tc, "", "")
+  let stub = check_source_files_with_imports("dep", ["dep.pionstub"], [stub_src], [], true)
+  assert_eq(stub.diagnostics.length(), 0)
+  for owner in [dep.tc, stub.tc] {
+    let ip = imported_pkg_new("dep", owner)
+    let src =
+      #|import "dep"
+      #|pub fn relay[U : Send](ch : Channel[U], v : U) -> Unit { dep::push(ch, v) }
+    let good = check_source_files_with_imports("app", ["app.pion"], [src], [ip], true)
+    assert_true(good.diagnostics.length() == 0, check_result_to_json(good.diagnostics))
+    let bad = check_source_files_with_imports("app", ["app.pion"], [src.replace("U : Send", "U")], [ip], true)
+    let json = check_result_to_json(bad.diagnostics)
+    assert_true(json.contains("E_NOT_SEND"), json)
+  }
+}
+
+///|
+test "Send bound is scoped to the callee in omitted defaults" {
+  let src =
+    #|struct Factory { tag : Int }
+    #|fn make_q[T : Send](x : T, q : Mutex[T] = Mutex::new(x)) -> Mutex[T] { q }
+    #|fn Factory::make[T : Send](self : Factory, x : T, q : Mutex[T] = make_q(x)) -> Mutex[T] { q }
+    #|fn forward[U : Send](x : U) -> Mutex[U] {
+    #|  let f = Factory::{ tag: 1 }
+    #|  f.make(x)
+    #|}
+    #|fn run() -> Unit { ignore(make_q(1)); ignore(forward("ok")) }
+  let (ok, json, _) = check_one(src)
+  assert_true(ok, json)
+  let (bad, report, _) = check_one(src.replace("U : Send", "U"))
+  assert_true(!bad && report.contains("E_NOT_SEND"), report)
+
+  let dep = check_source_files_full("dep", ["dep.pion"], [
+    #|pub fn make_q[T : Send](x : T, q : Mutex[T] = Mutex::new(x)) -> Mutex[T] { q }
+    #|pub fn helper_a() -> Unit { () }
+    #|pub fn helper_b() -> Unit { () }
+    #|pub fn helper_c() -> Unit { () }
+    #|pub fn helper_d() -> Unit { () }
+  ])
+  let stub_src = emit_pion_stub_ex_tc(dep.pkg, dep.tc, "", "")
+  let stub = check_source_files_with_imports("dep", ["dep.pionstub"], [stub_src], [], true)
+  for owner in [dep.tc, stub.tc] {
+    let ip = imported_pkg_new("dep", owner)
+    let app = "import \"dep\"\npub fn f[T : Send](x : T) -> Mutex[T] { dep::make_q(x) }"
+    let good = check_source_files_with_imports("app", ["app.pion"], [app], [ip], true)
+    assert_true(good.diagnostics.length() == 0, check_result_to_json(good.diagnostics))
+  }
+}
+
+///|
+test "Send bound reserves the name of the marker trait" {
+  let (ok, json, _) = check_one("trait Send { fn m(self : Self) -> Int }")
+  assert_true(!ok && json.contains("E_DUP_DEF") && json.contains("cannot name a user trait"), json)
+  let (ordinary_ok, ordinary_json, _) = check_one("trait Ordinary { fn m(self : Self) -> Int }")
+  assert_true(ordinary_ok, ordinary_json)
+}
+
+///|
+test "Send bound propagates through custom and derived equality" {
+  let src =
+    #|struct Box[T] { value : T }
+    #|impl[T : Send] Eq for Box[T] {
+    #|  fn equal(self : Box[T], other : Box[T]) -> Bool { true }
+    #|}
+    #|#derive(Eq)
+    #|struct Wrap[U] { box : Box[U] }
+    #|struct Outer[U] { box : Box[U] }
+    #|fn same[V](a : V, b : V) -> Bool { a == b }
+    #|fn cmp_ok[U : Send](a : Wrap[U], b : Wrap[U]) -> Bool { same(a, b) }
+    #|impl[U : Send] Eq for Outer[U] {
+    #|  fn equal(self : Outer[U], other : Outer[U]) -> Bool { self.box == other.box }
+    #|}
+  let (ok, json, _) = check_one(src)
+  assert_true(ok, json)
+  let (bad_call, call_json, _) = check_one(src.replace("cmp_ok[U : Send]", "cmp_ok[U]"))
+  assert_true(!bad_call && call_json.contains("E_NOT_SEND") && call_json.contains("same"), call_json)
+  let (bad_impl, impl_json, _) = check_one(src.replace("impl[U : Send]", "impl[U]"))
+  assert_true(!bad_impl && impl_json.contains("E_NOT_SEND") && impl_json.contains("Outer"), impl_json)
+}
+
+///|
+test "Send bound distinguishes thread-local reads from escaping aliases" {
+  let src =
+    #|#thread_local let LOCAL : Array[Int] = [1]
+    #|fn relay[T : Send](ch : Channel[T], x : T) -> Unit {
+    #|  let value = if LOCAL.length() > 0 { x } else { x }
+    #|  ch.send(value)
+    #|}
+    #|pub fn run(ch : Channel[Int]) -> Unit { relay(ch, LOCAL[0]) }
+  let (ok, json, _) = check_one(src)
+  assert_true(ok, json)
+  let (bad, bad_json, _) = check_one(src + "\nfn leaked() -> Mutex[Array[Int]] { Mutex::new(LOCAL) }")
+  assert_true(!bad && bad_json.contains("E_NOT_SEND"), bad_json)
+  let cr = check_source_files_full("thread_local_send", ["t.pion"], [src])
+  assert_true(!is_send_ty_quick(cr.tc, TParam("T")), "an unconstrained T is not Send")
+  cr.tc.cur_send_tparams = ["T"]
+  assert_true(is_send_ty_quick(cr.tc, TOption(TParam("T"))), "a Send T remains Send inside Option")
+}
