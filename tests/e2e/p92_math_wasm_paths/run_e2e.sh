@@ -396,7 +396,6 @@ pub fn main(w : World) -> Int {
     -0.0,
     1.0 / zero,
     -1.0 / zero,
-    zero / zero,
     Double::from_bits(-2251799813685248L),
     Double::from_bits(9221120237041090560L),
     0.00009999999999999999,
@@ -415,6 +414,21 @@ pub fn main(w : World) -> Int {
   for x in xs {
     io_println(w, x.to_string())
   }
+  // Its sign differs between machines (and wasm-opt), so its bits are not written below.
+  io_println(w, (zero / zero).to_string())
+  // The same numbers written into one buffer, which grows many times on the way.
+  let sb = StringBuilder::new()
+  for x in xs {
+    sb.write_double(x)
+    sb.write_string("é ")
+    sb.write_string(x.to_bits().to_string())
+    sb.write_byte(b'\n')
+  }
+  for n in [0L, -1L, 9L, 10L, 9223372036854775807L, -9223372036854775808L] {
+    sb.write_string(n.to_string())
+    sb.write_byte(b'\n')
+  }
+  io_print(w, sb.to_string())
   0
 }
 EOF
@@ -434,11 +448,35 @@ node --input-type=module -e '
 
 cmp "$TMP_DIR/dbl_str_native.out" "$TMP_DIR/dbl_str_node.out" || { echo "FAIL: Double::to_string Native != Wasm Node" >&2; diff -u "$TMP_DIR/dbl_str_native.out" "$TMP_DIR/dbl_str_node.out"; exit 1; }
 cmp "$TMP_DIR/dbl_str_native.out" "$TMP_DIR/dbl_str_web.out" || { echo "FAIL: Double::to_string Native != Wasm Web" >&2; diff -u "$TMP_DIR/dbl_str_native.out" "$TMP_DIR/dbl_str_web.out"; exit 1; }
+# Integers reach the host only in a profile build, when the buffer is full: count those calls, or this checks nothing.
+"$PIONC" build --target wasm32 --profile=alloc -o "$TMP_DIR/dbl_str_prof.wasm" "$TMP_DIR/dbl_str.pion"
+node --input-type=module -e '
+  import fs from "node:fs";
+  import { pathToFileURL } from "node:url";
+  const [wasm, want, ...rts] = process.argv.slice(1);
+  const mod = await WebAssembly.compile(fs.readFileSync(wasm));
+  for (const path of rts) {
+    const { createPionRuntime } = await import(pathToFileURL(path).href);
+    let out = "";
+    const rt = createPionRuntime({ print: (s) => { out += s; }, println: (s) => { out += s + "\n"; } });
+    const calls = { pion_strbuf_push_int: 0, pion_strbuf_push_double: 0 };
+    for (const ns of Object.values(rt.imports)) for (const k of Object.keys(calls)) {
+      const f = ns[k];
+      if (f) ns[k] = (...a) => { calls[k]++; return f(...a); };
+    }
+    const { exports } = await WebAssembly.instantiate(mod, rt.imports);
+    rt.bindExports(exports);
+    if (exports.main(0, 0n) !== 0) throw new Error(`${path}: exit`);
+    if ((out || rt.getStdout()) !== fs.readFileSync(want, "utf8")) throw new Error(`${path}: profile build output differs from native`);
+    if (!calls.pion_strbuf_push_int || !calls.pion_strbuf_push_double) throw new Error(`${path}: host not reached ${JSON.stringify(calls)}`);
+    console.log(`[PASS] ${path.split("/").pop()}: host number writes ${JSON.stringify(calls)}`);
+  }
+' "$TMP_DIR/dbl_str_prof.wasm" "$TMP_DIR/dbl_str_native.out" "$WASM_RT" "$WASM_RT_WEB"
 if grep -q -- '-nan' "$TMP_DIR/dbl_str_native.out"; then
   echo "FAIL: Native Double::to_string emitted -nan instead of canonical nan" >&2
   exit 1
 fi
-echo "[PASS] Double::to_string() Native == Wasm32 (Node) == Wasm32 (Web) byte-for-byte (incl. canonical nan for negative qNaN)"
+echo "[PASS] Double::to_string() and StringBuilder number writes Native == Wasm32 (Node) == Wasm32 (Web) byte-for-byte (incl. canonical nan for negative qNaN)"
 
 # ---------------------------------------------------------------------------
 # 3. Artifact panic/assert source path sanitization + diagnostics preservation
