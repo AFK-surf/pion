@@ -1589,3 +1589,189 @@ test "borrow_cert_lite_lconstref_nested_owned_and_overflow" {
   }
   assert_true(borrow_cert_check(q_wr_ovf) == Reject(BudgetExceeded), "watched_roots overflow must reject BudgetExceeded")
 }
+
+///|
+test "borrow_cert_root_early_drop_noescape_dual_roots_and_pinned_tail" {
+  let src =
+  #|pub struct NoEscBox {
+  #|  pub f : String
+  #|  pub n : Int
+  #|}
+  #|pub struct EarlyBox {
+  #|  pub mut f : String
+  #|  pub n : Int
+  #|}
+  #|pub struct BytesBox {
+  #|  pub mut f : String
+  #|  pub raw : Bytes
+  #|  pub n : Int
+  #|}
+  #|fn mk_early(n : Int, pfx : String) -> EarlyBox {
+  #|  EarlyBox::{ f: pfx + n.to_string(), n }
+  #|}
+  #|fn use_s(s : String) -> Int {
+  #|  let mut acc = s.length()
+  #|  let mut i = 0
+  #|  while i < 2 {
+  #|    acc = acc + i
+  #|    i = i + 1
+  #|  }
+  #|  acc
+  #|}
+  #|fn use_b(b : Bytes) -> Int {
+  #|  let mut acc = b.length()
+  #|  let mut i = 0
+  #|  while i < 2 {
+  #|    acc = acc + i
+  #|    i = i + 1
+  #|  }
+  #|  acc
+  #|}
+  #|pub fn neg_noescape_agg_early_drop(s0 : String, n : Int, c : Bool) -> Int {
+  #|  let bx = NoEscBox::{ f: s0 + "!", n }
+  #|  let s = if c { bx.f } else { "fallback" }
+  #|  let r = use_s(s)
+  #|  r + 1
+  #|}
+  #|pub fn neg_dual_root_nested_return(n : Int, c : Bool, early : Bool) -> EarlyBox {
+  #|  let a = mk_early(n, "a")
+  #|  let b = mk_early(n, "b")
+  #|  let s = if c { a.f } else { b.f }
+  #|  if early {
+  #|    return a
+  #|  }
+  #|  let r = use_s(s)
+  #|  EarlyBox::{ f: s, n: r + a.n + b.n }
+  #|}
+  #|pub fn neg_dual_root_rebind_base(n : Int, c : Bool) -> Int {
+  #|  let a = mk_early(n, "a")
+  #|  let b = mk_early(n, "b")
+  #|  let s = if c { a.f } else { b.f }
+  #|  let r = use_s(s)
+  #|  r + a.n + b.n
+  #|}
+  #|pub fn neg_dual_root_take_imm(c : Bool) -> Int {
+  #|  let a = Bytes::new(4)
+  #|  let b = Bytes::new(4)
+  #|  let s = if c { a } else { b }
+  #|  let _ = a.take_imm()
+  #|  let r = use_b(s)
+  #|  r + a.length() + b.length()
+  #|}
+  #|pub fn pos_pinned_single_root_to_tail(n : Int) -> Int {
+  #|  let a = mk_early(n, "pinned")
+  #|  let s = a.f
+  #|  let k = n + 1
+  #|  s.length() + k
+  #|}
+  let cr = check_source_files_full("bcert_early_drop", ["p.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let ssa = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "amd64_sysv").ssa
+
+  // (1) noescape_local_aggs root unmentioned after borrow_idx with subsequent call:
+  // steps[0].root_early_drop == true, Reject(RootNotLive), emitted SSA retains call $pion_rc_inc.
+  let ne_pe0 = borrow_cert_test_pe(cr, "neg_noescape_agg_early_drop")
+  let (ne_i, ne_tmp, ne_expr) = borrow_cert_test_find_lite_let(ne_pe0.lfn.body.stmts)
+  let ne_pe = borrow_cert_test_lite_pe(cr, "neg_noescape_agg_early_drop", ne_i)
+  ne_pe.noescape_local_aggs = pir_collect_noescape_local_aggs(ne_pe.g, ne_pe.lg, ne_pe.lfn.body, ne_pe.mut_vars, false)
+  assert_true(ne_pe.noescape_local_aggs.contains("bx"), "bx must be classified in noescape_local_aggs")
+  let ne_q = borrow_cert_build_query(
+    ne_pe, ne_pe.lfn.body.stmts, ne_i, -1, ne_pe.lfn.body.tail, ne_tmp, ne_expr, FieldOrLocal, None, [], [], [],
+  )
+  assert_true(ne_q.steps.length() >= 1 && ne_q.steps[0].root_early_drop, "noescape agg must set steps[0].root_early_drop")
+  let ne_eph : Array[String] = []
+  let ne_v = borrow_cert_pin_and_verify(
+    ne_pe, ne_pe.lfn.body.stmts, ne_i, -1, ne_pe.lfn.body.tail, ne_tmp, ne_expr, FieldOrLocal, None, [], [], [], ne_eph,
+  )
+  assert_true(ne_v == Reject(RootNotLive), "noescape agg early drop must reject RootNotLive, got " + borrow_cert_test_verdict(ne_v))
+  assert_true(ne_eph.length() == 0 && !ne_pe.pinned_borrow_anchors.contains("bx"), "rejected noescape agg must roll back pin")
+  let ne_ssa = borrow_oi_test_fn_ssa(ssa, "neg_noescape_agg_early_drop")
+  assert_true(ne_ssa.contains("call $pion_rc_inc("), "neg_noescape_agg_early_drop must retain call $pion_rc_inc:\n" + ne_ssa)
+
+  // (2a) Dual local roots `if c { a.f } else { b.f }`: embedded `return a` moves one arm's root.
+  let ret_pe0 = borrow_cert_test_pe(cr, "neg_dual_root_nested_return")
+  let (ret_i, ret_tmp, ret_e) = borrow_cert_test_find_lite_let(ret_pe0.lfn.body.stmts)
+  let ret_pe = borrow_cert_test_lite_pe(cr, "neg_dual_root_nested_return", ret_i)
+  let ret_q = borrow_cert_build_query(
+    ret_pe, ret_pe.lfn.body.stmts, ret_i, -1, ret_pe.lfn.body.tail, ret_tmp, ret_e, FieldOrLocal, None, [], [], [],
+  )
+  assert_true(ret_q.steps.length() >= 1 && ret_q.steps[0].root_early_drop, "embedded return of arm root must set root_early_drop")
+  let ret_v = borrow_cert_pin_and_verify(
+    ret_pe, ret_pe.lfn.body.stmts, ret_i, -1, ret_pe.lfn.body.tail, ret_tmp, ret_e, FieldOrLocal, None, [], [], [], [],
+  )
+  assert_true(ret_v == Reject(RootNotLive), "embedded return of arm root must reject RootNotLive, got " + borrow_cert_test_verdict(ret_v))
+
+  // (2b) Dual local roots: lexical `LSLet` rebinding of arm root `a` before `use_s(s)`.
+  let rb_pe0 = borrow_cert_test_pe(cr, "neg_dual_root_rebind_base")
+  let (rb_i, rb_tmp, rb_e) = borrow_cert_test_find_lite_let(rb_pe0.lfn.body.stmts)
+  let rb_pe = borrow_cert_test_lite_pe(cr, "neg_dual_root_rebind_base", rb_i)
+  let rb_stmts : Array[LStmt] = []
+  let mut si = 0
+  while si < rb_pe.lfn.body.stmts.length() {
+    rb_stmts.push(rb_pe.lfn.body.stmts[si])
+    if si == rb_i {
+      rb_stmts.push(LSLet("a", TInt, LLit("int", "0", TInt)))
+    }
+    si = si + 1
+  }
+  let rb_q = borrow_cert_build_query(
+    rb_pe, rb_stmts, rb_i, -1, rb_pe.lfn.body.tail, rb_tmp, rb_e, FieldOrLocal, None, [], [], [],
+  )
+  assert_true(rb_q.steps.length() >= 1 && rb_q.steps[0].root_early_drop, "LSLet rebind of arm root must set root_early_drop")
+  let rb_v = borrow_cert_pin_and_verify(
+    rb_pe, rb_stmts, rb_i, -1, rb_pe.lfn.body.tail, rb_tmp, rb_e, FieldOrLocal, None, [], [], [], [],
+  )
+  assert_true(rb_v == Reject(RootNotLive), "LSLet rebind of arm root must reject RootNotLive, got " + borrow_cert_test_verdict(rb_v))
+
+  // (2c) Dual local roots: destructive `Bytes::take_imm` consumption of arm root `a`.
+  let tk_pe0 = borrow_cert_test_pe(cr, "neg_dual_root_take_imm")
+  let (tk_i, tk_tmp, tk_e) = borrow_cert_test_find_lite_let(tk_pe0.lfn.body.stmts)
+  let tk_pe = borrow_cert_test_lite_pe(cr, "neg_dual_root_take_imm", tk_i)
+  let tk_q = borrow_cert_build_query(
+    tk_pe, tk_pe.lfn.body.stmts, tk_i, -1, tk_pe.lfn.body.tail, tk_tmp, tk_e, FieldOrLocal, None, [], [], [],
+  )
+  assert_true(tk_q.steps.length() >= 1 && tk_q.steps[0].root_early_drop, "Bytes::take_imm on arm root must set root_early_drop")
+  let tk_v = borrow_cert_pin_and_verify(
+    tk_pe, tk_pe.lfn.body.stmts, tk_i, -1, tk_pe.lfn.body.tail, tk_tmp, tk_e, FieldOrLocal, None, [], [], [], [],
+  )
+  assert_true(tk_v == Reject(RootNotLive), "Bytes::take_imm on arm root must reject RootNotLive, got " + borrow_cert_test_verdict(tk_v))
+
+  // (3) Pinned single root crossing ordinary statement to `tail`:
+  // every step has root_early_drop == false and borrow_cert_pin_and_verify approves.
+  let pin_pe = borrow_cert_test_pe(cr, "pos_pinned_single_root_to_tail")
+  pin_pe.noescape_local_aggs = pir_collect_noescape_local_aggs(pin_pe.g, pin_pe.lg, pin_pe.lfn.body, pin_pe.mut_vars, false)
+  assert_true(!pin_pe.noescape_local_aggs.contains("a"), "a returned from mk_early must not be in noescape_local_aggs")
+  let mut pin_i = -1
+  let mut pin_tmp = ""
+  let mut pin_expr = LLit("unit", "", TUnit)
+  let mut idx = 0
+  while idx < pin_pe.lfn.body.stmts.length() {
+    match pin_pe.lfn.body.stmts[idx] {
+      LSLet(n, _, e) if e is LField(_, _, _, _) => {
+        pin_i = idx
+        pin_tmp = n
+        pin_expr = e
+        break
+      }
+      _ => ()
+    }
+    idx = idx + 1
+  }
+  assert_true(pin_i >= 0, "pos_pinned_single_root_to_tail must have field borrow LSLet")
+  let pin_eph : Array[String] = []
+  let pin_v = borrow_cert_pin_and_verify(
+    pin_pe, pin_pe.lfn.body.stmts, pin_i, -1, pin_pe.lfn.body.tail, pin_tmp, pin_expr, FieldOrLocal, None, [], [], [], pin_eph,
+  )
+  assert_true(pin_v == Approve, "pinned single root to tail must approve, got " + borrow_cert_test_verdict(pin_v))
+  assert_true(pin_eph.length() == 1 && pin_eph[0] == "__pin:a", "pinned single root must record __pin:a")
+  let pin_q = borrow_cert_build_query(
+    pin_pe, pin_pe.lfn.body.stmts, pin_i, -1, pin_pe.lfn.body.tail, pin_tmp, pin_expr, FieldOrLocal, None, [], [], [],
+  )
+  assert_true(pin_q.steps.length() >= 2, "pinned single root query must cover stmt and tail")
+  let mut st_i = 0
+  while st_i < pin_q.steps.length() {
+    assert_true(!pin_q.steps[st_i].root_early_drop, "pinned single root must keep root_early_drop == false across all steps")
+    st_i = st_i + 1
+  }
+  pir_clear_ephemeral_borrows(pin_pe, pin_eph)
+}

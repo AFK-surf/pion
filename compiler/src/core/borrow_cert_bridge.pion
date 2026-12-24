@@ -5,7 +5,7 @@
 ///| - This file projects typed PIR statements/expressions, the real `PirEmit`
 ///|   ownership/pinning state, and PIR effect summaries (`borrow_oi_stmt_eff` /
 ///|   `borrow_oi_expr_eff`) into a bounded `BorrowCertQuery`.
-///| - It never consults the `#feff` permission verdicts (`sig_feff_*` / `no_arr_mut_cache`).
+///| - It never consults the function-effect permission verdicts (`sig_feff_*` / `no_arr_mut_cache`).
 ///|   Same-file callees use bounded Tarjan summaries. Direct and transitive
 ///|   sibling calls use merged typed PIR effects. Direct cross-package calls
 ///|   and cross-package leaf edges inside Tarjan (packages form a DAG) use the
@@ -608,21 +608,125 @@ fn borrow_cert_is_param(pe : PirEmit, v : String) -> Bool {
 }
 
 ///|
+fn borrow_cert_push_var(dst : Array[String], v : String) -> Unit {
+  if v.length() > 0 && !str_arr_contains(dst, v) { dst.push(v) }
+}
+
+///|
+fn borrow_cert_blk_touches_root(b : LBlock, root_vars : Array[String], unpinned : Array[String]) -> Bool {
+  let mut i = 0
+  while i < b.stmts.length() {
+    if borrow_cert_stmt_touches_root(b.stmts[i], root_vars, unpinned) { return true }
+    i = i + 1
+  }
+  false
+}
+
+///|
+fn borrow_cert_stmt_touches_root(s : LStmt, root_vars : Array[String], unpinned : Array[String]) -> Bool {
+  match s {
+    LSLet(n, _, _) => str_arr_contains(root_vars, n)
+    LSLetTuple(ns, _, _) => {
+      let mut i = 0
+      while i < ns.length() {
+        if str_arr_contains(root_vars, ns[i]) { return true }
+        i = i + 1
+      }
+      false
+    }
+    LSReturn(e) => {
+      let mut i = 0
+      while i < unpinned.length() {
+        if l_expr_mentions(e, unpinned[i]) { return true }
+        i = i + 1
+      }
+      false
+    }
+    LSCall(dest, _, callee, args, _, is_assign, _) => {
+      if !is_assign && str_arr_contains(root_vars, dest) { return true }
+      let is_take = match callee {
+        CBuiltin(b) => starts_with_str(borrow_oi_after_dot(b), "take")
+        _ => false
+      }
+      if is_take {
+        let mut ai = 0
+        while ai < args.length() {
+          let x = match args[ai] { AVal(e) => e; AMut(e) => e }
+          let mut ri = 0
+          while ri < root_vars.length() {
+            if l_expr_mentions(x, root_vars[ri]) { return true }
+            ri = ri + 1
+          }
+          ai = ai + 1
+        }
+      }
+      false
+    }
+    LSIf(_, tb, eb, dest, _) =>
+      str_arr_contains(root_vars, dest) ||
+      borrow_cert_blk_touches_root(tb, root_vars, unpinned) ||
+      borrow_cert_blk_touches_root(eb, root_vars, unpinned)
+    LSMatch(_, _, arms, dest, _) => {
+      if str_arr_contains(root_vars, dest) { return true }
+      let mut ki = 0
+      while ki < arms.length() {
+        let mut ri = 0
+        while ri < root_vars.length() {
+          if pir_pat_binds_var(arms[ki].pat, root_vars[ri]) { return true }
+          ri = ri + 1
+        }
+        if borrow_cert_blk_touches_root(arms[ki].body, root_vars, unpinned) { return true }
+        ki = ki + 1
+      }
+      false
+    }
+    LSLoop(body) => borrow_cert_blk_touches_root(body, root_vars, unpinned)
+    LSAssign(_, _) | LSSetField(_, _, _, _, _) | LSAssert(_, _, _) | LSBreak | LSContinue | LSPanic(_, _) => false
+  }
+}
+
+///|
+fn borrow_cert_stmt_drops_root(
+  pe : PirEmit, stmts : Array[LStmt], borrow_idx : Int, tail : Option[LExpr],
+  mention_cache : Array[Map[String, Int]], def_cache : Array[Map[String, Int]],
+  root_vars : Array[String], k : Int,
+) -> Bool {
+  let unpinned : Array[String] = []
+  let mut i = 0
+  while i < root_vars.length() {
+    let r = root_vars[i]
+    let r_last = pir_block_last_mention_cached(stmts, borrow_idx + 1, tail, r, mention_cache)
+    if pe.noescape_local_aggs.contains(r) && k > r_last {
+      return true
+    }
+    let is_outer_eph = pe.ephemeral_borrows.contains(r) &&
+      borrow_oi_def_map(stmts, def_cache).get(r) is None && !pe.mut_vars.contains(r)
+    let is_unpinned_local = !borrow_cert_is_param(pe, r) && !is_outer_eph &&
+      !pe.g.boxed_mut_vars.contains(r) && !pe.borrowed_mut_vars.contains(r) &&
+      !pe.borrow_anchors.contains(r) && (!pir_is_pinned_owner(pe, r) || pe.ephemeral_borrows.contains(r))
+    if is_unpinned_local {
+      if k >= stmts.length() || k >= r_last { return true }
+      unpinned.push(r)
+    }
+    i = i + 1
+  }
+  if k < stmts.length() { borrow_cert_stmt_touches_root(stmts[k], root_vars, unpinned) } else { false }
+}
+
+///|
+fn borrow_cert_step(
+  point : Int, coverage : BorrowCertCoverage, borrow_rebind : Bool, borrow_mut_use : Bool,
+  root_early_drop : Bool, escape : BorrowCertEscape, effects : Array[BorrowCertEffect],
+) -> BorrowCertStep {
+  BorrowCertStep::{ point, coverage, borrow_rebind, borrow_mut_use, root_early_drop, escape, effects }
+}
+
+///|
 fn borrow_cert_walk_path(
-  pe : PirEmit,
-  e : LExpr,
-  stmts : Array[LStmt],
-  borrow_idx : Int,
-  pin_end_excl : Int,
-  tail : Option[LExpr],
-  mention_cache : Array[Map[String, Int]],
-  def_cache : Array[Map[String, Int]],
-  ids : BorrowCertIds,
-  watched_fields : Array[Int],
-  watched_field_names : Map[String, Bool],
-  wf_ovf : Array[Bool],
-  watched_roots : Array[Int],
-  wr_ovf : Array[Bool],
+  pe : PirEmit, e : LExpr, stmts : Array[LStmt], borrow_idx : Int, pin_end_excl : Int,
+  tail : Option[LExpr], mention_cache : Array[Map[String, Int]], def_cache : Array[Map[String, Int]],
+  ids : BorrowCertIds, watched_fields : Array[Int], watched_field_names : Map[String, Bool],
+  wf_ovf : Array[Bool], watched_roots : Array[Int], wr_ovf : Array[Bool], root_vars : Array[String],
 ) -> BorrowCertRoot {
   match e {
     LConstRef(_, _) | LLit("string", _, _) => Immortal
@@ -631,15 +735,14 @@ fn borrow_cert_walk_path(
         return Missing
       }
       if pe.g.boxed_mut_vars.contains(r) {
-        // Heap-boxed `mut` cell (captured by a closure): lives until scope exit,
-        // but any write to the root, any field write, or any unknown/closure effect
-        // must invalidate the borrow.
+        borrow_cert_push_var(root_vars, r)
         let rid = borrow_cert_intern(ids.root_ids, ids.next_id, r)
         borrow_cert_push_watched(watched_roots, wr_ovf, rid)
         borrow_cert_push_watched(watched_fields, wf_ovf, 0)
         return if borrow_cert_is_param(pe, r) { OuterOwned(rid) } else { LocalOwned(rid, pin_end_excl) }
       }
       if pe.borrowed_mut_vars.contains(r) {
+        borrow_cert_push_var(root_vars, r)
         let rid = borrow_cert_intern(ids.root_ids, ids.next_id, r)
         borrow_cert_push_watched(watched_roots, wr_ovf, rid)
         return OuterOwned(rid)
@@ -652,6 +755,8 @@ fn borrow_cert_walk_path(
         None => r
         Some(anc) => if anc == "<const>" { return Immortal } else { anc }
       }
+      borrow_cert_push_var(root_vars, r)
+      borrow_cert_push_var(root_vars, owner)
       if owner != r && (pe.mut_vars.contains(owner) || pe.mut_param_set.contains(owner)) {
         let oid = borrow_cert_intern(ids.root_ids, ids.next_id, owner)
         borrow_cert_push_watched(watched_roots, wr_ovf, oid)
@@ -661,16 +766,11 @@ fn borrow_cert_walk_path(
         return OuterOwned(owner_id)
       }
       if pe.ephemeral_borrows.contains(owner) {
-        // An ephemeral root has no retain to pin. A live outer borrow covers the
-        // entire enclosing statement, including loop effects. Names are unique
-        // per function and block cleanup removes only that block's registrations.
         let defs = borrow_oi_def_map(stmts, def_cache)
         if defs.get(owner) is None && !pe.mut_vars.contains(owner) {
           return OuterOwned(owner_id)
         }
-      } else if pir_is_pinned_owner(pe, owner) {
-        // A real pin prevents moves of a local in this or an enclosing block.
-        // Without it, rely only on the owner's last mention in this block.
+      } else if pir_is_pinned_owner(pe, owner) && !pe.noescape_local_aggs.contains(owner) {
         return LocalOwned(owner_id, pin_end_excl)
       }
       let owner_last = pir_block_last_mention_cached(stmts, borrow_idx + 1, tail, owner, mention_cache)
@@ -708,17 +808,17 @@ fn borrow_cert_walk_path(
       }
       borrow_cert_walk_path(
         pe, x, stmts, borrow_idx, pin_end_excl, tail, mention_cache, def_cache,
-        ids, watched_fields, watched_field_names, wf_ovf, watched_roots, wr_ovf,
+        ids, watched_fields, watched_field_names, wf_ovf, watched_roots, wr_ovf, root_vars,
       )
     }
     LIte(_, t, el, ty) if pir_expr_can_defer_rc_inc(pe, e, ty, LPWild) => {
       let rt = borrow_cert_walk_path(
         pe, t, stmts, borrow_idx, pin_end_excl, tail, mention_cache, def_cache,
-        ids, watched_fields, watched_field_names, wf_ovf, watched_roots, wr_ovf,
+        ids, watched_fields, watched_field_names, wf_ovf, watched_roots, wr_ovf, root_vars,
       )
       let re = borrow_cert_walk_path(
         pe, el, stmts, borrow_idx, pin_end_excl, tail, mention_cache, def_cache,
-        ids, watched_fields, watched_field_names, wf_ovf, watched_roots, wr_ovf,
+        ids, watched_fields, watched_field_names, wf_ovf, watched_roots, wr_ovf, root_vars,
       )
       match (rt, re) {
         (Missing, _) | (_, Missing) => Missing
@@ -743,7 +843,7 @@ fn borrow_cert_walk_path(
       } else {
         borrow_cert_walk_path(
           pe, x, stmts, borrow_idx, pin_end_excl, tail, mention_cache, def_cache,
-          ids, watched_fields, watched_field_names, wf_ovf, watched_roots, wr_ovf,
+          ids, watched_fields, watched_field_names, wf_ovf, watched_roots, wr_ovf, root_vars,
         )
       }
     _ => Missing
@@ -752,40 +852,22 @@ fn borrow_cert_walk_path(
 
 ///|
 fn borrow_cert_build_query(
-  pe : PirEmit,
-  stmts : Array[LStmt],
-  i : Int,
-  limit : Int,
-  tail : Option[LExpr],
-  tmp : String,
-  path_expr : LExpr,
-  kind_base : BorrowCertKind,
-  elem_ty_opt : Option[Ty],
-  mention_cache : Array[Map[String, Int]],
-  def_cache : Array[Map[String, Int]],
+  pe : PirEmit, stmts : Array[LStmt], i : Int, limit : Int, tail : Option[LExpr], tmp : String,
+  path_expr : LExpr, kind_base : BorrowCertKind, elem_ty_opt : Option[Ty],
+  mention_cache : Array[Map[String, Int]], def_cache : Array[Map[String, Int]],
   eff_cache : Array[Map[Int, Array[String]]],
 ) -> BorrowCertQuery {
   borrow_cert_build_query_span(
-    pe, stmts, i, limit, tail, tmp, path_expr, kind_base, elem_ty_opt,
-    mention_cache, def_cache, eff_cache, 1,
+    pe, stmts, i, limit, tail, tmp, path_expr, kind_base, elem_ty_opt, mention_cache, def_cache, eff_cache, 1,
   )
 }
 
 ///|
 fn borrow_cert_build_query_span(
-  pe : PirEmit,
-  stmts : Array[LStmt],
-  i : Int,
-  limit : Int,
-  tail : Option[LExpr],
-  tmp : String,
-  path_expr : LExpr,
-  kind_base : BorrowCertKind,
-  elem_ty_opt : Option[Ty],
-  mention_cache : Array[Map[String, Int]],
-  def_cache : Array[Map[String, Int]],
-  eff_cache : Array[Map[Int, Array[String]]],
-  slot_span : Int,
+  pe : PirEmit, stmts : Array[LStmt], i : Int, limit : Int, tail : Option[LExpr], tmp : String,
+  path_expr : LExpr, kind_base : BorrowCertKind, elem_ty_opt : Option[Ty],
+  mention_cache : Array[Map[String, Int]], def_cache : Array[Map[String, Int]],
+  eff_cache : Array[Map[Int, Array[String]]], slot_span : Int,
 ) -> BorrowCertQuery {
   let g = pe.g
   let ids = borrow_cert_ids_new()
@@ -800,8 +882,6 @@ fn borrow_cert_build_query_span(
   let has_tail = match tail { Some(_) => true; None => false }
   let total_pts = if has_tail { stmts_len + 1 } else { stmts_len }
   let emit_end = if limit >= 0 && limit < stmts_len { limit } else { total_pts }
-  // A slot pin ends after its certified slot_span (1 adjacent stmt, or 2 for a flat pair call),
-  // even if a tail follows it. Keep the entire block and tail visible for uses and aliases.
   let is_slot = kind is ArrSlotPtr(_)
   let slot_end = i + 1 + slot_span
   let limit_excl = if is_slot && slot_end < emit_end { slot_end } else { emit_end }
@@ -820,9 +900,10 @@ fn borrow_cert_build_query_span(
   let wf_ovf : Array[Bool] = [false]
   let watched_roots : Array[Int] = []
   let wr_ovf : Array[Bool] = [false]
+  let root_vars : Array[String] = []
   let root = borrow_cert_walk_path(
     pe, path_expr, stmts, i, pin_end_excl, tail, mention_cache, def_cache,
-    ids, watched_fields, watched_field_names, wf_ovf, watched_roots, wr_ovf,
+    ids, watched_fields, watched_field_names, wf_ovf, watched_roots, wr_ovf, root_vars,
   )
   let steps : Array[BorrowCertStep] = []
   let use_budget : Array[Int] = [BORROW_OI_MAX_TU_NODES]
@@ -843,138 +924,65 @@ fn borrow_cert_build_query_span(
         }
         let eff_strs = borrow_oi_stmt_eff_cached(g, pe.lg, stmts, k, eff_cache)
         let effs = borrow_cert_proj_effs(eff_strs, ids, watched_field_names)
-        steps.push(BorrowCertStep::{
-          point: k,
-          coverage: cov,
-          borrow_rebind: rebind,
-          borrow_mut_use: mut_use,
-          root_early_drop: false,
-          escape: esc,
-          effects: effs,
-        })
+        let early = borrow_cert_stmt_drops_root(pe, stmts, i, tail, mention_cache, def_cache, root_vars, k)
+        steps.push(borrow_cert_step(k, cov, rebind, mut_use, early, esc, effs))
       } else {
-        // Tail expression at program point `stmts_len`.
         match tail {
           Some(te) => {
-            let esc = if borrow_oi_cap_expr(te, tmp) {
-              BorrowCertEscape::Unretained
-            } else {
-              NoEscape
-            }
+            let esc = if borrow_oi_cap_expr(te, tmp) { BorrowCertEscape::Unretained } else { NoEscape }
             let eff_strs : Array[String] = []
             borrow_oi_expr_eff(g, te, eff_strs)
             let effs = borrow_cert_proj_effs(eff_strs, ids, watched_field_names)
-            steps.push(BorrowCertStep::{
-              point: k,
-              coverage: Complete,
-              borrow_rebind: false,
-              borrow_mut_use: false,
-              root_early_drop: false,
-              escape: esc,
-              effects: effs,
-            })
+            let early = borrow_cert_stmt_drops_root(pe, stmts, i, tail, mention_cache, def_cache, root_vars, k)
+            steps.push(borrow_cert_step(k, Complete, false, false, early, esc, effs))
           }
-          None =>
-            steps.push(BorrowCertStep::{
-              point: k,
-              coverage: Incomplete,
-              borrow_rebind: false,
-              borrow_mut_use: false,
-              root_early_drop: false,
-              escape: NoEscape,
-              effects: [Unknown],
-            })
+          None => steps.push(borrow_cert_step(k, Incomplete, false, false, true, NoEscape, [Unknown]))
         }
       }
       k = k + 1
     }
   }
   BorrowCertQuery::{
-    stmts_len,
-    has_tail,
-    limit_excl,
-    borrow_idx: i,
-    start_idx,
-    end_excl,
-    actual_last_use,
-    kind,
-    root,
-    watched_fields,
-    watched_fields_overflow: wf_ovf[0],
-    watched_roots,
-    watched_roots_overflow: wr_ovf[0],
-    max_sub_borrows: BORROW_CERT_MAX_SUB_BORROWS,
-    max_steps: BORROW_OI_MAX_REGION_STMTS,
-    max_effs_per_step: BORROW_OI_MAX_SUMMARY_EFFS,
-    max_watched: BORROW_OI_MAX_SUMMARY_EFFS,
-    steps,
+    stmts_len, has_tail, limit_excl, borrow_idx: i, start_idx, end_excl, actual_last_use,
+    kind, root, watched_fields, watched_fields_overflow: wf_ovf[0], watched_roots,
+    watched_roots_overflow: wr_ovf[0], max_sub_borrows: BORROW_CERT_MAX_SUB_BORROWS,
+    max_steps: BORROW_OI_MAX_REGION_STMTS, max_effs_per_step: BORROW_OI_MAX_SUMMARY_EFFS,
+    max_watched: BORROW_OI_MAX_SUMMARY_EFFS, steps,
   }
 }
 
 ///|
 /// Checks a borrow candidate against the current, real `pe.pinned_borrow_anchors`
-/// without changing any state. Fusion 2 uses `ArrSlotPtr(_)` with the flat element
-/// type. `kind_base` is `ArrElemObj(_)` with `Some(ety)` for
-/// Fusion 3 / Fusion 3 (OI) array-element borrows and `FieldOrLocal` with `None`
-/// for Fusion 4 `mut`-field / `mut`-local borrows.
+/// without changing any state.
 fn borrow_cert_check_current(
-  pe : PirEmit,
-  stmts : Array[LStmt],
-  i : Int,
-  limit : Int,
-  tail : Option[LExpr],
-  tmp : String,
-  path_expr : LExpr,
-  kind_base : BorrowCertKind,
-  elem_ty_opt : Option[Ty],
-  mention_cache : Array[Map[String, Int]],
-  def_cache : Array[Map[String, Int]],
+  pe : PirEmit, stmts : Array[LStmt], i : Int, limit : Int, tail : Option[LExpr], tmp : String,
+  path_expr : LExpr, kind_base : BorrowCertKind, elem_ty_opt : Option[Ty],
+  mention_cache : Array[Map[String, Int]], def_cache : Array[Map[String, Int]],
   eff_cache : Array[Map[Int, Array[String]]],
 ) -> BorrowCertVerdict {
-  let q = borrow_cert_build_query(
-    pe, stmts, i, limit, tail, tmp, path_expr, kind_base, elem_ty_opt,
-    mention_cache, def_cache, eff_cache,
-  )
-  borrow_cert_check(q)
+  borrow_cert_check(borrow_cert_build_query(
+    pe, stmts, i, limit, tail, tmp, path_expr, kind_base, elem_ty_opt, mention_cache, def_cache, eff_cache,
+  ))
 }
 
 ///|
-/// The single production entry for Fusion 3, Fusion 3 (OI) and Fusion 4.
-/// It installs the real pin of the path owner (`borrow_cert_pin_owner`) when it is not
-/// pinned yet, checks the candidate against that real state, and then either commits
-/// (records `__pin:<owner>` in `eph_cleanup` for a pin it added) or rolls back (removes
-/// only the pin it added; a pin that was already present stays). The caller emits the
-/// borrowed read only when this returns `Approve`.
+/// Single production entry for Fusion 3, Fusion 3 (OI) and Fusion 4.
+/// Installs the real pin of the path owner when not pinned yet, verifies, and commits or rolls back.
 fn borrow_cert_pin_and_verify(
-  pe : PirEmit,
-  stmts : Array[LStmt],
-  i : Int,
-  limit : Int,
-  tail : Option[LExpr],
-  tmp : String,
-  path_expr : LExpr,
-  kind_base : BorrowCertKind,
-  elem_ty_opt : Option[Ty],
-  mention_cache : Array[Map[String, Int]],
-  def_cache : Array[Map[String, Int]],
-  eff_cache : Array[Map[Int, Array[String]]],
-  eph_cleanup : Array[String],
+  pe : PirEmit, stmts : Array[LStmt], i : Int, limit : Int, tail : Option[LExpr], tmp : String,
+  path_expr : LExpr, kind_base : BorrowCertKind, elem_ty_opt : Option[Ty],
+  mention_cache : Array[Map[String, Int]], def_cache : Array[Map[String, Int]],
+  eff_cache : Array[Map[Int, Array[String]]], eph_cleanup : Array[String],
 ) -> BorrowCertVerdict {
   let owner = borrow_cert_pin_owner(pe, path_expr)
-  // An ephemeral borrow root is never pinned: a pin cannot add a holder to it.
   let added = owner.length() > 0 && !pe.ephemeral_borrows.contains(owner) &&
     !pe.pinned_borrow_anchors.contains(owner)
-  if added {
-    pe.pinned_borrow_anchors.set(owner, true)
-  }
+  if added { pe.pinned_borrow_anchors.set(owner, true) }
   let v = borrow_cert_check_current(
-    pe, stmts, i, limit, tail, tmp, path_expr, kind_base, elem_ty_opt,
-    mention_cache, def_cache, eff_cache,
+    pe, stmts, i, limit, tail, tmp, path_expr, kind_base, elem_ty_opt, mention_cache, def_cache, eff_cache,
   )
   if v == Approve {
-    if added {
-      eph_cleanup.push("__pin:" + owner)
-    }
+    if added { eph_cleanup.push("__pin:" + owner) }
   } else if added {
     pe.pinned_borrow_anchors.remove(owner)
   }
@@ -982,20 +990,11 @@ fn borrow_cert_pin_and_verify(
 }
 
 ///|
-/// Certify a Fusion 2 slot in the current state. Retry with a real pin only
-/// if the owner would otherwise die before the projection.
+/// Certify a Fusion 2 slot in the current state; retry with a real pin only if RootNotLive.
 fn borrow_cert_slot_ptr(
-  pe : PirEmit,
-  stmts : Array[LStmt],
-  i : Int,
-  limit : Int,
-  tail : Option[LExpr],
-  tmp : String,
-  arg : LArg,
-  flat_ty : Ty,
-  mention_cache : Array[Map[String, Int]],
-  def_cache : Array[Map[String, Int]],
-  eff_cache : Array[Map[Int, Array[String]]],
+  pe : PirEmit, stmts : Array[LStmt], i : Int, limit : Int, tail : Option[LExpr], tmp : String,
+  arg : LArg, flat_ty : Ty, mention_cache : Array[Map[String, Int]],
+  def_cache : Array[Map[String, Int]], eff_cache : Array[Map[Int, Array[String]]],
   eph_cleanup : Array[String],
 ) -> BorrowCertVerdict {
   borrow_cert_slot_ptr_span(
@@ -1005,45 +1004,27 @@ fn borrow_cert_slot_ptr(
 
 ///|
 fn borrow_cert_slot_ptr_span(
-  pe : PirEmit,
-  stmts : Array[LStmt],
-  i : Int,
-  limit : Int,
-  tail : Option[LExpr],
-  tmp : String,
-  arg : LArg,
-  flat_ty : Ty,
-  mention_cache : Array[Map[String, Int]],
-  def_cache : Array[Map[String, Int]],
-  eff_cache : Array[Map[Int, Array[String]]],
-  eph_cleanup : Array[String],
-  slot_span : Int,
+  pe : PirEmit, stmts : Array[LStmt], i : Int, limit : Int, tail : Option[LExpr], tmp : String,
+  arg : LArg, flat_ty : Ty, mention_cache : Array[Map[String, Int]],
+  def_cache : Array[Map[String, Int]], eff_cache : Array[Map[Int, Array[String]]],
+  eph_cleanup : Array[String], slot_span : Int,
 ) -> BorrowCertVerdict {
-  let path_expr = match arg {
-    AVal(ae) => ae
-    AMut(_) => return Reject(UnknownEffect)
-  }
+  let path_expr = match arg { AVal(ae) => ae; AMut(_) => return Reject(UnknownEffect) }
   let v = borrow_cert_check(borrow_cert_build_query_span(
     pe, stmts, i, limit, tail, tmp, path_expr, ArrSlotPtr(0), Some(flat_ty),
     mention_cache, def_cache, eff_cache, slot_span,
   ))
-  if v != Reject(RootNotLive) {
-    return v
-  }
+  if v != Reject(RootNotLive) { return v }
   let owner = borrow_cert_pin_owner(pe, path_expr)
   let added = owner.length() > 0 && !pe.ephemeral_borrows.contains(owner) &&
     !pe.pinned_borrow_anchors.contains(owner)
-  if added {
-    pe.pinned_borrow_anchors.set(owner, true)
-  }
+  if added { pe.pinned_borrow_anchors.set(owner, true) }
   let vp = borrow_cert_check(borrow_cert_build_query_span(
     pe, stmts, i, limit, tail, tmp, path_expr, ArrSlotPtr(0), Some(flat_ty),
     mention_cache, def_cache, eff_cache, slot_span,
   ))
   if vp == Approve {
-    if added {
-      eph_cleanup.push("__pin:" + owner)
-    }
+    if added { eph_cleanup.push("__pin:" + owner) }
   } else if added {
     pe.pinned_borrow_anchors.remove(owner)
   }
