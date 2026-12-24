@@ -1291,3 +1291,32 @@ test "ws_dag lazy 3-tier C->B->A keeps B stub on corrupt A stub and propagates A
   ws_test_restore_env("PION_TEST_STAT_RACY_MS", saved_racy)
   drv_rm_rf(w, root)
 }
+
+///|
+test "drv_inline_rc_ssa expands slot_set-only >1MB module identically across jobs 1/2/4/8" (w : World) {
+  let sb = StringBuilder()
+  sb.write_string("export function w $ss_hot(l %p0, w %n) {\n@entry\n    jmp @hdr\n@hdr\n    %i =w phi @entry 0, @body %i1\n    %lt =w csltw %i, %n\n    jnz %lt, @body, @exit\n@body\n    %im =l add $pion_str_0_hdr, 24\n    call $pion_rc_slot_set(l %p0, l 160, l %im)\n    %i1 =w add %i, 1\n    jmp @hdr\n@exit\n    ret 0\n}\n")
+  let chunk = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  let mut k = 0
+  while k < 1100 {
+    sb.write_string("data $pad_" + k.to_string() + " = { b \"")
+    let mut j = 0
+    while j < 10 {
+      sb.write_string(chunk)
+      j = j + 1
+    }
+    sb.write_string("\" }\n")
+    k = k + 1
+  }
+  let raw = sb.to_string()
+  assert_true(raw.length() > 1048576, "fixture must exceed 1 MiB")
+  assert_true(!raw.contains("$pion_rc_inc") && !raw.contains("$pion_rc_dec"), "fixture must contain no inc/dec")
+  let out1 = drv_inline_rc_ssa(w, raw, 0, 1)
+  assert_true(out1.contains("@_ss_do_0"), "expected @_ss_do_0 expansion in jobs=1 output")
+  assert_true(!out1.contains("call $pion_rc_slot_set(l %p0, l 160,"), "hot slot_set call must be replaced")
+  assert_true(!out1.contains("%_rc_tid"), "slot_set-only module must not insert %_rc_tid")
+  for jobs in [2, 4, 8] {
+    let outj = drv_inline_rc_ssa(w, raw, 0, jobs)
+    assert_true(outj == out1, "drv_inline_rc_ssa parity mismatch for jobs=" + jobs.to_string())
+  }
+}

@@ -6489,10 +6489,101 @@ fn irc_is_flat_rc_label(line : String) -> Bool {
 }
 
 ///|
+fn irc_parse_slot_set_call(t : String) -> Option[(String, String, String)] {
+  let pre = "call $pion_rc_slot_set("
+  let n = t.length()
+  if n < 34 || t.code_unit_at(0) != 99 || t.code_unit_at(n - 1) != 41 || !irc_starts_with(t, pre) {
+    return None
+  }
+  let p0 = pre.length()
+  let c1 = irc_find_char_unquoted(t, p0, 44)
+  if c1 < 0 { return None }
+  let c2 = irc_find_char_unquoted(t, c1 + 1, 44)
+  if c2 < 0 || irc_find_char_unquoted(t, c2 + 1, 44) >= 0 { return None }
+  let a1 = irc_trim_slice(t, p0, c1)
+  let a2 = irc_trim_slice(t, c1 + 1, c2)
+  let a3 = irc_trim_slice(t, c2 + 1, n - 1)
+  if !irc_starts_with(a1, "l ") || !irc_starts_with(a2, "l ") || !irc_starts_with(a3, "l ") {
+    return None
+  }
+  let obj = irc_trim_slice(a1, 2, a1.length())
+  let off = irc_trim_slice(a2, 2, a2.length())
+  let vl = irc_trim_slice(a3, 2, a3.length())
+  if !irc_is_valid_qbe_tmp(obj) ||
+    off.length() > 10 ||
+    !irc_is_nonneg_int_lit_range(off, 0, off.length()) ||
+    (vl != "0" && !irc_is_valid_qbe_tmp(vl)) {
+    return None
+  }
+  Some((obj, off, vl))
+}
+
+///|
+fn irc_code_has_ss_prefix(code : Array[String]) -> Bool {
+  let mut i = 0
+  while i < code.length() {
+    let t = code[i]
+    if t.contains("%_ss_") || t.contains("@_ss_") {
+      return true
+    }
+    i = i + 1
+  }
+  false
+}
+
+///|
+fn irc_has_expandable_slot_set(
+  code : Array[String],
+  cfg : IrcCfg,
+  loop_info : IrcLoopInfo,
+  imm_regs : Map[String, Bool],
+) -> Bool {
+  let nblk = cfg.blk_starts.length()
+  let mut bi = 0
+  while bi < nblk {
+    let bs = cfg.blk_starts[bi]
+    let be = cfg.blk_ends[bi]
+    let blk_reach = bi < loop_info.reachable.length() && loop_info.reachable[bi]
+    let is_cln = bs < be && irc_starts_with(code[bs], "@cln_")
+    if blk_reach && !is_cln {
+      let mut li = bs
+      while li < be {
+        match irc_parse_slot_set_call(code[li]) {
+          Some((_, _, vl)) =>
+            if vl == "0" || irc_is_immortal_arg(vl, imm_regs) {
+              return true
+            }
+          None => ()
+        }
+        li = li + 1
+      }
+    }
+    bi = bi + 1
+  }
+  false
+}
+
+///|
+fn irc_write_slot_set_site(
+  id_s : String,
+  obj : String,
+  off : String,
+  vl : String,
+  out : StringBuilder,
+) -> Unit {
+  irc_write_tpl(
+    out,
+    "    %_ss_p_` =l add " + obj + ", " + off + "\n    %_ss_o_` =l loadl %_ss_p_`\n    %_ss_eq_` =w ceql %_ss_o_`, ~\n    jnz %_ss_eq_`, @_ss_end_`, @_ss_do_`\n@_ss_do_`\n    storel ~, %_ss_p_`\n    call $pion_rc_dec(l %_ss_o_`)\n@_ss_end_`\n",
+    id_s,
+    vl,
+  )
+}
+
+///|
 /// Build per-line RC expansion mask from reachable CFG loop membership,
 /// whole-function hot-callee override, optional hot-callee `@flat_i_do_`/
-/// `@flat_d_do_` override, and deterministic per-function site budget for
-/// large functions (`eff_insts > 128`).
+/// `@flat_d_do_` override, static-immortal `pion_rc_slot_set` fast paths, and
+/// deterministic per-function site budget for large functions (`eff_insts > 128`).
 /// Returns `(expand_mask, selected_count)`.
 /// When `cfg.disable_cfg` is true, conservatively returns all-false (`selected_count = 0`).
 fn irc_build_expand_mask_code(
@@ -6504,6 +6595,9 @@ fn irc_build_expand_mask_code(
   eff_insts : Int,
   large_fn_site_cap : Int,
   flat_site_cap : Int,
+  imm_regs : Map[String, Bool],
+  expand_ss_whole : Bool,
+  ss_site_cap : Int,
 ) -> (Array[Bool], Int) {
   let n = code.length()
   let mask = Array::make(n, false)
@@ -6516,6 +6610,7 @@ fn irc_build_expand_mask_code(
   let cand_ranks : Array[Int] = []
   let mut fixed_sel = 0
   let mut flat_sel = 0
+  let mut ss_sel = 0
   let mut bi = 0
   while bi < nblk {
     let bs = cfg.blk_starts[bi]
@@ -6528,7 +6623,9 @@ fn irc_build_expand_mask_code(
     let want_blk = blk_reach &&
       !is_cln_blk &&
       (expand_whole_fn || blk_in_loop || is_flat_blk)
-    if want_blk {
+    let want_ss_blk = ss_site_cap > 0 && blk_reach && !is_cln_blk &&
+      (expand_ss_whole || blk_in_loop)
+    if want_blk || want_ss_blk {
       let blk_uncap = !need_cap ||
         (bi < loop_info.block_uncapped.length() && loop_info.block_uncapped[bi])
       let rank = if expand_whole_fn {
@@ -6542,19 +6639,31 @@ fn irc_build_expand_mask_code(
       while li < be {
         let t = code[li]
         if t.length() >= 20 && t.code_unit_at(0) == 99 {
-          let kind = irc_match_rc_call(t)
-          if kind != 0 && irc_is_valid_qbe_val(irc_extract_rc_arg(t)) {
-            if is_flat_blk {
-              if flat_sel < flat_site_cap {
+          if want_blk {
+            let kind = irc_match_rc_call(t)
+            if kind != 0 && irc_is_valid_qbe_val(irc_extract_rc_arg(t)) {
+              if is_flat_blk {
+                if flat_sel < flat_site_cap {
+                  mask[li] = true
+                  flat_sel = flat_sel + 1
+                }
+              } else if blk_uncap {
                 mask[li] = true
-                flat_sel = flat_sel + 1
+                fixed_sel = fixed_sel + 1
+              } else {
+                cand_lines.push(li)
+                cand_ranks.push(rank)
               }
-            } else if blk_uncap {
-              mask[li] = true
-              fixed_sel = fixed_sel + 1
-            } else {
-              cand_lines.push(li)
-              cand_ranks.push(rank)
+            }
+          }
+          if want_ss_blk && ss_sel < ss_site_cap && t.length() >= 34 {
+            match irc_parse_slot_set_call(t) {
+              Some((_, _, vl)) =>
+                if vl == "0" || irc_is_immortal_arg(vl, imm_regs) {
+                  mask[li] = true
+                  ss_sel = ss_sel + 1
+                }
+              None => ()
             }
           }
         }
@@ -6565,7 +6674,7 @@ fn irc_build_expand_mask_code(
   }
   let total_cands = cand_lines.length()
   if total_cands == 0 {
-    return (mask, fixed_sel + flat_sel)
+    return (mask, fixed_sel + flat_sel + ss_sel)
   }
   if total_cands <= large_fn_site_cap {
     let mut ci = 0
@@ -6573,7 +6682,7 @@ fn irc_build_expand_mask_code(
       mask[cand_lines[ci]] = true
       ci = ci + 1
     }
-    return (mask, fixed_sel + flat_sel + total_cands)
+    return (mask, fixed_sel + flat_sel + ss_sel + total_cands)
   }
   // Deterministically select the `large_fn_site_cap` capped sites with smallest
   // `hot_rank` (tightest/innermost loop first), breaking ties by source order.
@@ -6597,7 +6706,7 @@ fn irc_build_expand_mask_code(
     mask[cand_lines[best_idx]] = true
     picked = picked + 1
   }
-  (mask, fixed_sel + flat_sel + picked)
+  (mask, fixed_sel + flat_sel + ss_sel + picked)
 }
 
 ///|
@@ -6617,6 +6726,7 @@ fn irc_within_inline_budget_mask_code(
   let mut ntmp = nparams.to_int64()
   let mut ninc = 0L
   let mut ndec = 0L
+  let mut nss = 0L
 
   let mut i = 0
   while i < code.length() {
@@ -6633,6 +6743,8 @@ fn irc_within_inline_budget_mask_code(
         if irc_is_valid_qbe_val_range(t, 20, t.length() - 1) {
           ndec = ndec + 1L
         }
+      } else if irc_parse_slot_set_call(t) is Some(_) {
+        nss = nss + 1L
       }
     } else if t.length() >= 3 && t.code_unit_at(0) == 37 && irc_has_def_lhs(t) {
       ntmp = ntmp + 1L
@@ -6643,11 +6755,13 @@ fn irc_within_inline_budget_mask_code(
     nblk = 1L
   }
   // Per expanded site (`irc_write_rc_site`): inc adds 5 blocks + 10 temps,
-  // dec adds 6 blocks + 10 temps; the `%_rc_tid` prologue
-  // (`irc_write_rc_prologue`) adds 3 blocks + 3 temps once per function.
+  // dec adds 6 blocks + 10 temps; `irc_write_slot_set_site` adds 2 blocks
+  // (`@_ss_do_`, `@_ss_end_`) + 3 temps (`%_ss_p_`, `%_ss_o_`, `%_ss_eq_`); the
+  // `%_rc_tid` prologue (`irc_write_rc_prologue`) adds 3 blocks + 3 temps once
+  // per function when any `inc`/`dec` site is expanded.
   let prologue = if ninc + ndec > 0L { 3L } else { 0L }
-  let est_blk = nblk + prologue + 5L * ninc + 6L * ndec
-  let est_tmp = ntmp + prologue + 10L * (ninc + ndec)
+  let est_blk = nblk + prologue + 5L * ninc + 6L * ndec + 2L * nss
+  let est_tmp = ntmp + prologue + 10L * (ninc + ndec) + 3L * nss
   let limit = 268435456L
   est_blk <= limit && est_tmp <= limit && est_blk * est_tmp <= limit
 }
@@ -6952,6 +7066,10 @@ fn irc_expand_fn_body_mask_spans(
           rc_id = rc_id + 1
           cur_tail = if kind == 1 { "@_rci_end_" + id_s } else { "@_rcd_end_" + id_s }
         }
+      } else if irc_parse_slot_set_call(t) is Some(_) {
+        let id_s = rc_id.to_string()
+        rc_id = rc_id + 1
+        cur_tail = "@_ss_end_" + id_s
       }
     }
     i = i + 1
@@ -6985,6 +7103,17 @@ fn irc_expand_fn_body_mask_spans(
           irc_write_rc_site(kind, id_s, arg, out)
           i = i + 1
           continue
+        }
+      } else {
+        match irc_parse_slot_set_call(t) {
+          Some((obj, off, vl)) => {
+            let id_s = rc_id.to_string()
+            rc_id = rc_id + 1
+            irc_write_slot_set_site(id_s, obj, off, vl, out)
+            i = i + 1
+            continue
+          }
+          None => ()
         }
       }
     }
@@ -7079,6 +7208,20 @@ fn irc_expand_fn_body_mask_code(
             i = i + 1
             continue
           }
+        } else {
+          match irc_parse_slot_set_call(t) {
+            Some((obj, off, vl)) => {
+              let id_s = rc_id.to_string()
+              rc_id = rc_id + 1
+              let sb = StringBuilder()
+              irc_write_slot_set_site(id_s, obj, off, vl, sb)
+              irc_push_sb_lines(sb, out_lines)
+              cur_tail = "@_ss_end_" + id_s
+              i = i + 1
+              continue
+            }
+            None => ()
+          }
         }
       }
       out_lines.push(line)
@@ -7117,6 +7260,9 @@ let IRC_MAX_HOT_CALLEE_INSTS : Int = 48
 let IRC_MAX_HOT_CALLEE_FLAT_SITES : Int = 12
 
 ///|
+let IRC_MAX_HOT_IMM_SLOT_SET_SITES : Int = 6
+
+///|
 let IRC_MAX_FLAT_CALLEE_HOPS : Int = 3
 
 ///|
@@ -7129,6 +7275,8 @@ struct IrcExpansion {
   eff_insts : Int
   hot_self : Bool
   has_flat_rc : Bool
+  has_imm_ss : Bool
+  imm_regs : Map[String, Bool]
 }
 
 ///|
@@ -7255,7 +7403,7 @@ fn irc_analyze_fn_body_code(
   loop_callees : Array[String],
   edge_callers : Array[String],
   edge_callees : Array[String],
-) -> (Int, Int, Bool, Bool) {
+) -> (Int, Int, Bool, Bool, Bool) {
   let seen_loop : Map[String, Bool] = Map::new()
   let seen_edges : Map[String, Bool] = Map::new()
   let reachable = loop_info.reachable
@@ -7265,6 +7413,7 @@ fn irc_analyze_fn_body_code(
   let mut rc_count = 0
   let mut is_self_rec = false
   let mut has_flat_rc = false
+  let mut saw_slot_set = false
   let nblk = cfg.blk_starts.length()
   let mut bi = 0
   while bi < nblk {
@@ -7274,6 +7423,7 @@ fn irc_analyze_fn_body_code(
     let blk_hot = blk_reach && bi < in_loop.length() && in_loop[bi]
     let blk_in_cycle = blk_reach && bi < in_any_cycle.length() && in_any_cycle[bi]
     let blk_flat = blk_reach && !blk_in_cycle && bs < be && irc_is_flat_rc_label(code[bs])
+    let blk_not_cln = bs >= be || !irc_starts_with(code[bs], "@cln_")
     let mut li = bs
     while li < be {
       let t = code[li]
@@ -7289,16 +7439,22 @@ fn irc_analyze_fn_body_code(
             }
           }
         } else if blk_reach && (c0 == 99 || c0 == 37) && t.contains("call") {
-          let callee = irc_extract_direct_call_target(t)
-          if callee.length() > 0 {
-            if fn_name.length() > 0 && callee == fn_name {
-              is_self_rec = true
-            } else {
-              irc_push_call_edge(fn_name, callee, seen_edges, edge_callers, edge_callees)
+          if c0 == 99 && irc_starts_with(t, "call $pion_rc_slot_set(") {
+            if blk_not_cln {
+              saw_slot_set = true
             }
-            if blk_hot && !seen_loop.contains(callee) {
-              seen_loop.set(callee, true)
-              loop_callees.push(callee)
+          } else {
+            let callee = irc_extract_direct_call_target(t)
+            if callee.length() > 0 {
+              if fn_name.length() > 0 && callee == fn_name {
+                is_self_rec = true
+              } else {
+                irc_push_call_edge(fn_name, callee, seen_edges, edge_callers, edge_callees)
+              }
+              if blk_hot && !seen_loop.contains(callee) {
+                seen_loop.set(callee, true)
+                loop_callees.push(callee)
+              }
             }
           }
         }
@@ -7307,7 +7463,7 @@ fn irc_analyze_fn_body_code(
     }
     bi = bi + 1
   }
-  (eff_insts, rc_count, is_self_rec, has_flat_rc)
+  (eff_insts, rc_count, is_self_rec, has_flat_rc, saw_slot_set)
 }
 
 ///|
@@ -7327,6 +7483,11 @@ fn irc_process_ssa(ssa : String, do_inline : Bool, disable_mask : Int) -> String
 }
 
 ///|
+pub fn irc_release_has_rc(ssa : String) -> Bool {
+  ssa.contains("$pion_rc_inc") || ssa.contains("$pion_rc_dec") || ssa.contains("$pion_rc_slot_set")
+}
+
+///|
 fn irc_process_ssa_metrics(
   ssa : String,
   do_inline : Bool,
@@ -7334,7 +7495,8 @@ fn irc_process_ssa_metrics(
   metrics : Array[Int64],
 ) -> String {
   let track_metrics = metrics.length() >= 2
-  if !ssa.contains("$pion_rc_inc") && !ssa.contains("$pion_rc_dec") {
+  if (do_inline && !irc_release_has_rc(ssa)) ||
+    (!do_inline && !ssa.contains("$pion_rc_inc") && !ssa.contains("$pion_rc_dec")) {
     return ssa
   }
   let n = ssa.length()
@@ -7890,7 +8052,7 @@ fn irc_release_pass1(
           max_inner_loop_blocks,
           max_inner_loop_insts,
         )
-        let (eff_insts, _, _, _) = irc_analyze_fn_body_code(
+        let (eff_insts, _, _, _, _) = irc_analyze_fn_body_code(
           fn_name,
           body_code,
           cfg,
@@ -7932,7 +8094,7 @@ fn irc_release_pass1(
         max_inner_loop_blocks,
         max_inner_loop_insts,
       )
-      let (eff_insts, rc_count, is_self_rec, has_flat_rc) = irc_analyze_fn_body_code(
+      let (eff_insts, rc_count, is_self_rec, has_flat_rc, saw_slot_set) = irc_analyze_fn_body_code(
         fn_name,
         cleaned_code,
         cfg,
@@ -7945,12 +8107,21 @@ fn irc_release_pass1(
         st.eff_names.push(fn_name)
         st.eff_vals.push(eff_insts)
       }
+      let ss_ok = saw_slot_set && !cfg.disable_cfg && !fn_hdr.contains("%_ss_") && !irc_code_has_ss_prefix(cleaned_code)
+      let imm_regs : Map[String, Bool] = if ss_ok {
+        irc_collect_immortal_regs_code(fn_hdr, cleaned_code)
+      } else {
+        Map::new()
+      }
+      let has_imm_ss = ss_ok && irc_has_expandable_slot_set(cleaned_code, cfg, loop_info, imm_regs)
       // Pass 2 can select only a compact hot callee, bounded recursion,
-      // a hot callee's `@flat_i_do_`/`@flat_d_do_` blocks, or a loop site.
+      // a hot callee's `@flat_i_do_`/`@flat_d_do_` blocks, a loop site, or an
+      // expandable static-immortal `pion_rc_slot_set` site.
       // Keep just the spans when cleanup alone changed text.
       let hot_self = is_self_rec && eff_insts <= 128 && rc_count <= 8
-      let can_expand = rc_count > 0 && !cfg.disable_cfg &&
-        (eff_insts <= IRC_MAX_HOT_CALLEE_INSTS || hot_self || has_flat_rc || irc_any_loop(loop_info))
+      let can_expand = !cfg.disable_cfg &&
+        ((rc_count > 0 && (eff_insts <= IRC_MAX_HOT_CALLEE_INSTS || hot_self || has_flat_rc || irc_any_loop(loop_info))) ||
+          has_imm_ss)
       if !can_expand && clean.raw_starts.length() == body_lines {
         pos = fn_end
         continue
@@ -7965,6 +8136,8 @@ fn irc_release_pass1(
           eff_insts: eff_insts,
           hot_self: hot_self,
           has_flat_rc: has_flat_rc,
+          has_imm_ss: has_imm_ss,
+          imm_regs: if has_imm_ss { imm_regs } else { Map::new() },
         })
       } else {
         None
@@ -8167,10 +8340,10 @@ fn irc_emit_mod_fns(
       None => irc_emit_spans(ssa, mf.raw_starts, mf.raw_ends, out)
       Some(ex) => {
         let is_hot = ex.hot_self || (ex.fn_name.length() > 0 && hot_callees.contains(ex.fn_name))
-        let is_flat_hot = !is_hot &&
-          ex.has_flat_rc &&
-          ex.fn_name.length() > 0 &&
-          flat_callees.contains(ex.fn_name)
+        let in_flat = ex.fn_name.length() > 0 && flat_callees.contains(ex.fn_name)
+        let is_flat_hot = !is_hot && ex.has_flat_rc && in_flat
+        let expand_ss_whole = ex.has_imm_ss && (is_hot || in_flat)
+        let ss_cap = if ex.has_imm_ss { IRC_MAX_HOT_IMM_SLOT_SET_SITES } else { 0 }
         let (expand_mask, sel_count) = irc_build_expand_mask_code(
           ex.code,
           ex.cfg,
@@ -8180,10 +8353,13 @@ fn irc_emit_mod_fns(
           ex.eff_insts,
           large_fn_site_cap,
           IRC_MAX_HOT_CALLEE_FLAT_SITES,
+          ex.imm_regs,
+          expand_ss_whole,
+          ss_cap,
         )
         if sel_count > 0 && irc_within_inline_budget_mask_code(ex.fn_hdr, ex.code, expand_mask) {
           irc_expand_fn_body_mask_spans(ssa, mf.raw_starts, mf.raw_ends, ex.code, expand_mask, out)
-        } else if is_flat_hot && sel_count > 0 {
+        } else if (is_flat_hot || ss_cap > 0) && sel_count > 0 {
           let (base_mask, base_sel) = irc_build_expand_mask_code(
             ex.code,
             ex.cfg,
@@ -8193,6 +8369,9 @@ fn irc_emit_mod_fns(
             ex.eff_insts,
             large_fn_site_cap,
             IRC_MAX_HOT_CALLEE_FLAT_SITES,
+            ex.imm_regs,
+            false,
+            0,
           )
           if base_sel > 0 && irc_within_inline_budget_mask_code(ex.fn_hdr, ex.code, base_mask) {
             irc_expand_fn_body_mask_spans(ssa, mf.raw_starts, mf.raw_ends, ex.code, base_mask, out)

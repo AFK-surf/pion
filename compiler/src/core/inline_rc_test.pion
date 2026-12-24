@@ -2786,3 +2786,204 @@ test "inline_rc: inline_rc_tv remains green with flat RC labels present" {
     #|
   irctv_accepts(ssa, 0, 0, 0)
 }
+
+///|
+fn irct_make_padded_ss_fn(name : String, pad_insts : Int, extra_body : String, next_call : String) -> String {
+  let sb = StringBuilder()
+  sb.write_string("export function w " + name + "(l %p0, l %dyn) {\n@start\n")
+  sb.write_string("    %imm =l add $pion_str_1_hdr, 24\n")
+  let mut p = 0
+  while p < pad_insts {
+    sb.write_string("    %q" + p.to_string() + " =w add " + p.to_string() + ", 1\n")
+    p = p + 1
+  }
+  sb.write_string(extra_body)
+  if next_call.length() > 0 {
+    sb.write_string("    %nc =w call " + next_call + "(l %p0, l %dyn)\n")
+  }
+  sb.write_string("    ret 0\n}\n")
+  sb.to_string()
+}
+
+///|
+test "inline_rc: static-immortal pion_rc_slot_set expands in hot loop and 1-3 hop loop callees" {
+  let ssa =
+    #|export function w $driver(l %p0, l %dyn, w %n) {
+    #|@entry
+    #|    jmp @hdr
+    #|@hdr
+    #|    %i =w phi @entry 0, @body %i1
+    #|    %lt =w csltw %i, %n
+    #|    jnz %lt, @body, @exit
+    #|@body
+    #|    %im0 =l add $pion_str_0_hdr, 24
+    #|    call $pion_rc_slot_set(l %p0, l 160, l %im0)
+    #|    call $pion_rc_slot_set(l %p0, l 168, l 0)
+    #|    call $pion_rc_slot_set(l %p0, l 176, l %dyn)
+    #|    %r1 =w call $ss_h1(l %p0, l %dyn)
+    #|    %i1 =w add %i, 1
+    #|    jmp @hdr
+    #|@exit
+    #|    ret 0
+    #|}
+    #|export function w $ss_h1(l %p0, l %dyn) {
+    #|@start
+    #|    %im =l add $pion_none_hdr, 24
+    #|    call $pion_rc_slot_set(l %p0, l 8, l %im)
+    #|    call $pion_rc_slot_set(l %p0, l 16, l %dyn)
+    #|    %r2 =w call $ss_h2(l %p0, l %dyn)
+    #|    ret %r2
+    #|}
+    #|
+  let h2 = irct_make_padded_ss_fn(
+    "$ss_h2",
+    50,
+    "    call $pion_rc_slot_set(l %p0, l 24, l %imm)\n    call $pion_rc_slot_set(l %p0, l 32, l %dyn)\n",
+    "$ss_h3",
+  )
+  let h3 = irct_make_padded_ss_fn(
+    "$ss_h3",
+    50,
+    "    jnz %p0, @ok, @cln_0\n@cln_0\n    call $pion_rc_slot_set(l %p0, l 40, l %imm)\n    ret 0\n@ok\n    call $pion_rc_slot_set(l %p0, l 48, l %imm)\n",
+    "",
+  )
+  let cold =
+    #|export function w $ss_cold(l %p0, l %dyn) {
+    #|@start
+    #|    %imm =l add $pion_str_2_hdr, 24
+    #|    call $pion_rc_slot_set(l %p0, l 8, l %imm)
+    #|    call $pion_rc_slot_set(l %p0, l 16, l 0)
+    #|    ret 0
+    #|}
+    #|export function w $ss_clash(l %p0, l %dyn) {
+    #|@entry
+    #|    %_ss_p_0 =l add %p0, 0
+    #|    jmp @lp
+    #|@lp
+    #|    %im =l add $pion_str_3_hdr, 24
+    #|    call $pion_rc_slot_set(l %p0, l 8, l %im)
+    #|    jnz %dyn, @lp, @done
+    #|@done
+    #|    ret 0
+    #|}
+    #|export function w $ss_hdr_clash(l %p0, d %_ss_p_0) {
+    #|@entry
+    #|    jmp @lp
+    #|@lp
+    #|    %im =l add $pion_str_4_hdr, 24
+    #|    call $pion_rc_slot_set(l %p0, l 8, l %im)
+    #|    jnz %p0, @lp, @done
+    #|@done
+    #|    ret 0
+    #|}
+    #|
+  let all = ssa + h2 + h3 + cold
+  // Phase 1 cleanup must leave pion_rc_slot_set completely untouched.
+  let clean = cleanup_native_rc_ssa(all)
+  assert_true(clean == all, "cleanup_native_rc_ssa must not modify pion_rc_slot_set")
+  let rel = irc_release_ssa(all, 0)
+  // Driver loop: "" and 0 expand to compact 2-block form (no %_rc_tid needed), %dyn stays call.
+  let f_drv = irct_fn_body(rel, "export function w $driver(")
+  assert_true(!f_drv.contains("%_rc_tid"), f_drv)
+  assert_true(f_drv.contains("@_ss_do_0") && f_drv.contains("%_ss_eq_0 =w ceql %_ss_o_0, %im0") && f_drv.contains("storel %im0, %_ss_p_0") && f_drv.contains("call $pion_rc_dec(l %_ss_o_0)"), f_drv)
+  assert_true(f_drv.contains("@_ss_do_1") && f_drv.contains("%_ss_eq_1 =w ceql %_ss_o_1, 0") && f_drv.contains("storel 0, %_ss_p_1") && f_drv.contains("call $pion_rc_dec(l %_ss_o_1)") && !f_drv.contains("@_rcd_fast_"), f_drv)
+  assert_true(f_drv.contains("call $pion_rc_slot_set(l %p0, l 176, l %dyn)"), f_drv)
+  assert_true(!f_drv.contains("call $pion_rc_slot_set(l %p0, l 160,"), f_drv)
+  // 1-hop hot callee ($ss_h1, 0 direct inc/dec): expands compactly without %_rc_tid, keeps %dyn.
+  let f_h1 = irct_fn_body(rel, "export function w $ss_h1(")
+  assert_true(!f_h1.contains("%_rc_tid") && f_h1.contains("@_ss_do_0") && f_h1.contains("%_ss_eq_0 =w ceql %_ss_o_0, %im") && f_h1.contains("call $pion_rc_dec(l %_ss_o_0)"), f_h1)
+  assert_true(f_h1.contains("call $pion_rc_slot_set(l %p0, l 16, l %dyn)"), f_h1)
+  // 2-hop & 3-hop flat callees (0 direct inc/dec): expand compactly without %_rc_tid, keep %dyn and @cln_0.
+  let f_h2 = irct_fn_body(rel, "export function w $ss_h2(")
+  assert_true(!f_h2.contains("%_rc_tid") && f_h2.contains("@_ss_do_0") && f_h2.contains("call $pion_rc_dec(l %_ss_o_0)"), f_h2)
+  assert_true(f_h2.contains("call $pion_rc_slot_set(l %p0, l 32, l %dyn)"), f_h2)
+  let f_h3 = irct_fn_body(rel, "export function w $ss_h3(")
+  assert_true(!f_h3.contains("%_rc_tid") && f_h3.contains("@_ss_do_0") && f_h3.contains("call $pion_rc_dec(l %_ss_o_0)"), f_h3)
+  let f_h3_cln = irct_blk_body(f_h3, "@cln_0")
+  assert_true(f_h3_cln.contains("call $pion_rc_slot_set(l %p0, l 40, l %imm)"), f_h3_cln)
+  // Cold function and %_ss_ prefix collision (body or header param) stay untouched.
+  let f_cold = irct_fn_body(rel, "export function w $ss_cold(")
+  assert_true(!f_cold.contains("@_ss_do_") && f_cold.contains("call $pion_rc_slot_set(l %p0, l 8, l %imm)"), f_cold)
+  let f_clash = irct_fn_body(rel, "export function w $ss_clash(")
+  assert_true(!f_clash.contains("@_ss_do_") && f_clash.contains("call $pion_rc_slot_set(l %p0, l 8, l %im)"), f_clash)
+  let f_hclash = irct_fn_body(rel, "export function w $ss_hdr_clash(")
+  assert_true(!f_hclash.contains("@_ss_do_") && f_hclash.contains("call $pion_rc_slot_set(l %p0, l 8, l %im)"), f_hclash)
+  // Standalone SSA with only pion_rc_slot_set and zero inc/dec stays unchanged when cold.
+  let solo = "export function w $solo(l %p0) {\n@s\n    call $pion_rc_slot_set(l %p0, l 8, l 0)\n    ret 0\n}\n"
+  assert_eq(irc_release_ssa(solo, 0), solo)
+}
+
+///|
+test "inline_rc: static-immortal pion_rc_slot_set enforces 6-site cap and budget fallback" {
+  let sb = StringBuilder()
+  sb.write_string("export function w $ss_cap(l %p0) {\n@entry\n    jmp @lp\n@lp\n    %im =l add $pion_str_0_hdr, 24\n")
+  let mut k = 0
+  while k < 8 {
+    sb.write_string("    call $pion_rc_slot_set(l %p0, l " + (k * 8).to_string() + ", l %im)\n")
+    k = k + 1
+  }
+  sb.write_string("    jnz %p0, @lp, @done\n@done\n    ret 0\n}\n")
+  let rel_cap = irc_release_ssa(sb.to_string(), 0)
+  assert_eq(irct_count_sub(rel_cap, "\n@_ss_do_"), 6)
+  assert_eq(irct_count_sub(rel_cap, "call $pion_rc_slot_set("), 2)
+
+  // Budget overflow fallback: 1057 loop blocks (12691 * 21145 <= 2^28) plus
+  // 2 slot_set sites (+4 blks, +6 tmps -> 12695 * 21151 > 2^28) keeps base RC expanded.
+  let bs = StringBuilder()
+  bs.write_string("function w $ss_budget(l %x, l %p) {\n@start\n")
+  bs.write_string("    jnz %x, @flat_i_ok_0, @flat_i_do_0\n")
+  bs.write_string("@flat_i_do_0\n    call $pion_rc_inc(l %x)\n    jmp @flat_i_ok_0\n")
+  bs.write_string("@flat_i_ok_0\n")
+  let mut bi = 0
+  while bi < 1057 {
+    bs.write_string("@b" + bi.to_string() + "\n    call $pion_rc_inc(l %x)\n    storel %x, %p\n    call $pion_rc_dec(l %x)\n")
+    if bi == 0 {
+      bs.write_string("    call $pion_rc_slot_set(l %p, l 8, l 0)\n")
+      bs.write_string("    call $pion_rc_slot_set(l %p, l 16, l 0)\n")
+    }
+    bi = bi + 1
+  }
+  bs.write_string("    jnz %x, @b0, @done\n@done\n    ret 0\n}\n")
+  let rel_b = irc_release_ssa(bs.to_string(), 0)
+  assert_true(rel_b.contains("call $pion_rc_slot_set(l %p, l 8, l 0)") && rel_b.contains("call $pion_rc_slot_set(l %p, l 16, l 0)") && !rel_b.contains("@_ss_do_"), rel_b)
+  assert_eq(irct_count_sub(rel_b, "\n@_rci_fast_"), 1057)
+  assert_eq(irct_count_sub(rel_b, "\n@_rcd_fast_"), 1057)
+}
+
+///|
+test "inline_rc: spans and line expanders match byte-for-byte for pion_rc_slot_set" {
+  let ssa =
+    #|export function w $ss_par(l %p0) {
+    #|@entry
+    #|    jnz %p0, @start, @alt
+    #|@start
+    #|    call $pion_rc_slot_set(l %p0, l 8, l 0)
+    #|    jmp @join
+    #|@alt
+    #|    jmp @join
+    #|@join
+    #|    %v =l phi @start 1, @alt 2
+    #|    ret %v
+    #|}
+    #|
+  let bstart = ssa.index_of("@entry")
+  let bend = ssa.index_of("}\n")
+  let (raw_s, raw_e, code) = irc_split_body_spans_and_code(ssa, bstart, bend, true)
+  let (lines, code2) = irc_split_body_and_code_range(ssa, bstart, bend, true)
+  let mask = Array::make(code.length(), false)
+  let mut i = 0
+  while i < code.length() {
+    if irc_parse_slot_set_call(code[i]) is Some(_) {
+      mask[i] = true
+    }
+    i = i + 1
+  }
+  let sb_span = StringBuilder()
+  irc_expand_fn_body_mask_spans(ssa, raw_s, raw_e, code, mask, sb_span)
+  let sb_line = StringBuilder()
+  irc_expand_fn_body_mask_code(lines, code2, mask, sb_line)
+  let out_s = sb_span.to_string()
+  assert_eq(out_s, sb_line.to_string())
+  assert_true(!out_s.contains("%_rc_tid"), out_s)
+  assert_true(out_s.contains("phi @_ss_end_0 1, @alt 2"), out_s)
+}

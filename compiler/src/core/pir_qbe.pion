@@ -639,6 +639,67 @@ fn pir_same_file_allowed(g : QbeGen, cpkg : String, item : String) -> Bool {
 }
 
 ///|
+/// Fail-closed same-package/unit-safe check proving a `fn:` callee only returns literal strings.
+fn pir_callee_returns_immortal_str(g : QbeGen, lg : LG, key : String) -> Bool {
+  if !starts_with_str(key, "fn:") { return false }
+  match g.immortal_str_ret_cache.get(key) { Some(v) => return v; None => () }
+  g.immortal_str_ret_cache.set(key, false)
+  let ok = match pir_lookup_citem_fn(g, lg, key) {
+    Some((cpkg, item, ctc, fi)) =>
+      cpkg == g.tc.pkg_name && !ctc.from_stub && pir_same_file_allowed(g, cpkg, item) &&
+        fi.decl.type_params.length() == 0 && fi.decl.type_bounds.length() == 0 &&
+        fi.ret_ty is TString && pir_stmts_return_immortal_str(fi.decl.body)
+    None => false
+  }
+  g.immortal_str_ret_cache.set(key, ok); ok
+}
+fn pir_stmts_return_immortal_str(ss : Array[Stmt]) -> Bool {
+  let n = ss.length()
+  if n == 0 { return false }
+  for i in 0..<(n - 1) { if !pir_stmt_immortal_returns_only(ss[i]) { return false } }
+  match ss[n - 1] { SReturn(Some(e), _) | SExpr(e, _) => pir_expr_is_immortal_str(e); _ => false }
+}
+fn pir_expr_is_immortal_str(e : Expr) -> Bool {
+  match e {
+    EString(_, _) => true
+    EBlock(ss, _) => pir_stmts_return_immortal_str(ss)
+    EIf(c, ts, Some(ee), _) => pir_expr_immortal_returns_only(c) && pir_stmts_return_immortal_str(ts) && pir_expr_is_immortal_str(ee)
+    EMatch(sc, arms, _) => {
+      if arms.length() == 0 || !pir_expr_immortal_returns_only(sc) { return false }
+      for a in arms { if (a.guard_expr is Some(ge) && !pir_expr_immortal_returns_only(ge)) || !pir_expr_is_immortal_str(a.body) { return false } }; true
+    }
+    EMove(x, _) => pir_expr_is_immortal_str(x)
+    _ => false
+  }
+}
+fn pir_stmt_immortal_returns_only(s : Stmt) -> Bool {
+  match s {
+    SReturn(Some(e), _) => pir_expr_is_immortal_str(e)
+    SReturn(None, _) | SBenchLoop(_, _) => false
+    SBreak(_) | SContinue(_) => true
+    SLet(_, _, _, e, _) | SLetTuple(_, _, e, _) | SExpr(e, _) => pir_expr_immortal_returns_only(e)
+    SAssign(a, b, _) | SCompoundAssign(_, a, b, _) | SDebugAssert(a, b, _) => pir_expr_immortal_returns_only(a) && pir_expr_immortal_returns_only(b)
+    SGuard(c, ss, _) | SWhile(c, ss, _) | SForIn(_, _, c, ss, _) => { if !pir_expr_immortal_returns_only(c) { return false }; for x in ss { if !pir_stmt_immortal_returns_only(x) { return false } }; true }
+    SFor(i, c, st, ss, _) => { if !pir_stmt_immortal_returns_only(i) || !pir_expr_immortal_returns_only(c) || !pir_stmt_immortal_returns_only(st) { return false }; for x in ss { if !pir_stmt_immortal_returns_only(x) { return false } }; true }
+    SForRange(_, lo, hi, _, ss, _) => { if !pir_expr_immortal_returns_only(lo) || !pir_expr_immortal_returns_only(hi) { return false }; for x in ss { if !pir_stmt_immortal_returns_only(x) { return false } }; true }
+  }
+}
+fn pir_expr_immortal_returns_only(e : Expr) -> Bool {
+  match e {
+    EInt(_, _) | EInt64(_, _) | EUInt(_, _) | EUInt64(_, _) | EDouble(_, _) | EFloat(_, _) | EBool(_, _) | EByte(_, _) | EChar(_, _) | EString(_, _) | EIdent(_, _) | EPath(_, _, _) | EUnit(_) => true
+    EClosure(_, _, _, _) | EScope(_, _, _) | ESpawn(_, _, _) | ETry(_, _) => false
+    EDotVariant(_, es, _) | EArrayLit(es, _) | ETuple(es, _) | EInterp(es, _) => { for x in es { if !pir_expr_immortal_returns_only(x) { return false } }; true }
+    EUnary(_, a, _) | EField(a, _, _) | EIs(a, _, _) | EMove(a, _) | EAs(a, _, _) | ENamedArg(_, _, a, _) | EMutArg(a, _) => pir_expr_immortal_returns_only(a)
+    EBinary(_, a, b, _) | EIndex(a, b, _) => pir_expr_immortal_returns_only(a) && pir_expr_immortal_returns_only(b)
+    ECall(f, es, _) | EMethodCall(f, _, es, _) => { if !pir_expr_immortal_returns_only(f) { return false }; for x in es { if !pir_expr_immortal_returns_only(x) { return false } }; true }
+    EStructLit(_, base, fs, _) => { if base is Some(b) && !pir_expr_immortal_returns_only(b) { return false }; for fi in fs { if !pir_expr_immortal_returns_only(fi.value) { return false } }; true }
+    EBlock(ss, _) => { for x in ss { if !pir_stmt_immortal_returns_only(x) { return false } }; true }
+    EIf(c, ts, ee, _) => { if !pir_expr_immortal_returns_only(c) { return false }; for x in ts { if !pir_stmt_immortal_returns_only(x) { return false } }; match ee { Some(x) => pir_expr_immortal_returns_only(x); None => true } }
+    EMatch(sc, arms, _) => { if !pir_expr_immortal_returns_only(sc) { return false }; for a in arms { if (a.guard_expr is Some(ge) && !pir_expr_immortal_returns_only(ge)) || !pir_expr_immortal_returns_only(a.body) { return false } }; true }
+  }
+}
+
+///|
 /// Cached per-package PIR lowering helper so callees referenced from many
 /// callers are lowered at most once per `QbeGen`.
 fn pir_lower_fn_cached(lg : LG, tc : TypeChecker, fd : FnDecl, fi : FnInfo, key : String) -> Option[LFnDef] {
@@ -3325,6 +3386,9 @@ fn pir_emit_lite(pe : PirEmit, c : LExpr, t : LExpr, el : LExpr, ty : Ty, owned 
   pir_clear_oob_cache(pe)
   let res = qbe_tmp(g)
   pir_emit_phi(g, res, qbe_abi_ty(ty), t_pred, treg, e_pred, ereg)
+  if g.release && ty is TString && !g.target_wasm && g.immortal_regs.contains(treg) && g.immortal_regs.contains(ereg) {
+    g.immortal_regs.set(res, true)
+  }
   if owned && borrow_arms { qbe_rc_inc(g, res, ty) }
   qval(res, ty)
 }
@@ -6825,6 +6889,9 @@ fn pir_emit_stmt(pe : PirEmit, s : LStmt, stack_enum_obj~ : String = "", defer_r
               } else if spec.is_poly_ret {
                 qval(qbe_coerce_val(g, qval(r, spec.ret_abi_ty), spec.ret_ty), spec.ret_ty)
               } else {
+                if g.release && !g.target_wasm && spec.ret_ty is TString && pir_callee_returns_immortal_str(g, pe.lg, key) {
+                  g.immortal_regs.set(r, true)
+                }
                 qval(r, spec.ret_ty)
               }
             }
@@ -6931,7 +6998,9 @@ fn pir_emit_stmt(pe : PirEmit, s : LStmt, stack_enum_obj~ : String = "", defer_r
             pir_emit_phi(g, t, qbe_abi_ty(ty), then_pred, then_reg, else_pred, else_reg)
             t
           }
-          if stack_pod_enum { g.immortal_regs.set(p, true) }
+          if stack_pod_enum || (g.release && ty is TString && !g.target_wasm &&
+            (!then_fell || g.immortal_regs.contains(then_reg)) &&
+            (!else_fell || g.immortal_regs.contains(else_reg))) { g.immortal_regs.set(p, true) }
           if can_defer { qbe_rc_inc(g, p, ty) }
           pir_bind_var(pe, dest, ty, p)
           if !stack_pod_enum && !defer_rc_inc { pir_register_rc_local(pe, dest, ty, p) }
@@ -7184,11 +7253,12 @@ fn pir_try_emit_lite_int_switch(pe : PirEmit, cond : LExpr, te : LExpr, ee : LEx
   }
   let n = keys.length()
   if n < 4 && !(n >= 2 && dup_flag[0]) { return None }
-  let res_slot = pir_alloc_rc_slot(pe, ty)
   let sv = pir_emit_expr_borrowed(pe, LVar(root_var, root_ty), [])
   let sreg = pir_coerce_switch_w(g, sv, root_ty)
-  pir_emit_int_switch_dispatch(pe, sreg, keys, arm_idxs, arm_bodies, LBlock::{ stmts: [], tail: Some(cur_e) }, "", res_slot, ty)
-  Some(qval(pir_load_slot(g, res_slot, ty), ty))
+  match pir_emit_int_switch_dispatch(pe, sreg, keys, arm_idxs, arm_bodies, LBlock::{ stmts: [], tail: Some(cur_e) }, "", "", ty, direct_ret=true) {
+    Some(r) => Some(qval(r, ty))
+    None => Some(qval(qbe_zero_reg(ty), ty))
+  }
 }
 
 ///|
@@ -7306,25 +7376,34 @@ fn pir_try_emit_int_switch_with_alias(
     }
     if pir_block_mentions_from(def_blk.stmts, 0, def_blk.tail, init_alias_k) { return false }
   }
-  let slot_override = if dest.length() > 0 {
+  let direct_immut = dest.length() > 0 && !pe.mut_vars.contains(dest) && !g.boxed_mut_vars.contains(dest)
+  let slot_override = if !direct_immut && dest.length() > 0 {
     if g.boxed_mut_vars.contains(dest) {
       pir_ensure_boxed_cell(pe, dest, ty)
       ""
     } else {
-      let s = pir_get_slot(pe, dest, ty)
-      if pe.mut_vars.contains(dest) { "" } else { s }
+      let _ = pir_get_slot(pe, dest, ty)
+      ""
     }
   } else {
     ""
   }
   let sv = pir_emit_expr_borrowed(pe, LVar(root_var, root_ty), [])
   let sreg = pir_coerce_switch_w(g, sv, root_ty)
-  pir_emit_int_switch_dispatch(pe, sreg, keys, arm_idxs, arm_bodies, def_blk, if slot_override.length() > 0 { "" } else { dest }, slot_override, ty)
+  let dir_res = pir_emit_int_switch_dispatch(
+    pe, sreg, keys, arm_idxs, arm_bodies, def_blk,
+    if direct_immut { "" } else { dest },
+    slot_override, ty, direct_ret=direct_immut,
+  )
   if !g.block_term {
-    if slot_override.length() > 0 {
-      let r = pir_load_slot(g, slot_override, ty)
-      pir_bind_var(pe, dest, ty, r)
-      pir_register_rc_local(pe, dest, ty, r)
+    if direct_immut {
+      match dir_res {
+        Some(r) => {
+          pir_bind_var(pe, dest, ty, r)
+          pir_register_rc_local(pe, dest, ty, r)
+        }
+        None => ()
+      }
     } else if dest.length() > 0 {
       pir_register_rc_local(pe, dest, ty, "")
     }
@@ -7348,9 +7427,8 @@ fn pir_try_emit_dense_const_lut(
   dest : String,
   slot : String,
   ty : Ty,
-) -> Bool {
+) -> Option[String] {
   let g = pe.g
-  if dest == "" && slot == "" { return false }
   let tags = match ty {
     TEnum(_, _) => qbe_is_unboxed_unit_enum(g, ty)
     TOption(t) => qbe_is_unboxed_unit_enum(g, t) && qbe_is_niche_opt_inner(g, t)
@@ -7362,7 +7440,7 @@ fn pir_try_emit_dense_const_lut(
     TInt64 | TUInt64 | TString => "l"
     TFloat => "s"
     TDouble => "d"
-    _ => if tags { "b" } else { return false }
+    _ => if tags { "b" } else { return None }
   }
   let vals : Array[String] = []
   // Only a table with holes needs a literal default. A full interval
@@ -7371,20 +7449,20 @@ fn pir_try_emit_dense_const_lut(
   let count = arms.length() + (if holes { 1 } else { 0 })
   for ai in 0..<count {
     let arm = if ai < arms.length() { arms[ai] } else {
-      match def { Some(db) => db; None => return false }
+      match def { Some(db) => db; None => return None }
     }
     // LLBC can wrap a wildcard result as let tmp = value; tmp.
     // Only unwrap the exact forwarding binding and still prove the RHS below.
     let e = if arm.stmts.length() == 0 {
-      match arm.tail { Some(x) => x; None => return false }
+      match arm.tail { Some(x) => x; None => return None }
     } else if arm.stmts.length() == 1 {
       match (arm.stmts[0], arm.tail) {
         (LSLet(tmp, t, rhs), Some(LVar(v, vt))) if tmp == v && ty_exact_eq(t, ty) &&
           ty_exact_eq(vt, ty) && !pe.mut_vars.contains(tmp) && !g.boxed_mut_vars.contains(tmp) => rhs
-        _ => return false
+        _ => return None
       }
-    } else { return false }
-    if !ty_exact_eq(l_expr_ty(e), ty) { return false }
+    } else { return None }
+    if !ty_exact_eq(l_expr_ty(e), ty) { return None }
     let v = match e {
       LCtor("Option", "None", _, _) if tags => "0"
       LCtor(_, _, _, _) if tags => {
@@ -7394,9 +7472,9 @@ fn pir_try_emit_dense_const_lut(
         }
         let tag = match ctor {
           LCtor(ek, vn, args, _) if args.length() == 0 => pir_unit_enum_abi_val(g, ek, vn)
-          _ => return false
+          _ => return None
         }
-        if tag <= 0 { return false }
+        if tag <= 0 { return None }
         if tag > 255 { kind = "w" }
         tag.to_string()
       }
@@ -7408,7 +7486,7 @@ fn pir_try_emit_dense_const_lut(
       LUn("-", LLit("double", txt, _), _) => "d_-" + qbe_clean_float_lit(txt)
       LLit("uint64", txt, _) => qbe_parse_int64_lit(txt).to_string()
       LLit(_, txt, _) => txt
-      _ => return false
+      _ => return None
     }
     vals.push(v)
   }
@@ -7502,7 +7580,7 @@ fn pir_try_emit_dense_const_lut(
     }
     if scrut is Some(_) { pir_finish_match_dest(pe, dest, ty, immut, immut, result) }
   }
-  true
+  Some(result)
 }
 
 ///|
@@ -7516,7 +7594,8 @@ fn pir_emit_int_switch_dispatch(
   dest : String,
   slot_override : String,
   ty : Ty,
-) -> Unit {
+  direct_ret~ : Bool = false,
+) -> Option[String] {
   let g = pe.g
   let n = keys.length()
   let arm_lbl_pfx = if n >= 4 { "sw_arm" } else { "match_arm" }
@@ -7568,9 +7647,17 @@ fn pir_emit_int_switch_dispatch(
     let max_k = skeys[n - 1]
     let span_i64 = max_k.to_int64() - min_k.to_int64() + 1L
     let dense = span_i64 > 0L && span_i64 <= 256L && n.to_int64() * 2L >= span_i64
-    if dense && pir_try_emit_dense_const_lut(
-      pe, sreg, None, skeys, sarms, arm_bodies, Some(def_blk), min_k, span_i64.to_int(), dest, slot_override, ty,
-    ) { return }
+    if dense && (direct_ret || dest != "" || slot_override != "") {
+      match pir_try_emit_dense_const_lut(
+        pe, sreg, None, skeys, sarms, arm_bodies, Some(def_blk), min_k, span_i64.to_int(),
+        if direct_ret { "" } else { dest },
+        if direct_ret { "" } else { slot_override },
+        ty,
+      ) {
+        Some(r) => return Some(r)
+        None => ()
+      }
+    }
     if !g.target_wasm && dense {
       let span = span_i64.to_int()
       let idx_reg = if min_k == 0 {
@@ -7586,7 +7673,8 @@ fn pir_emit_int_switch_dispatch(
     }
   }
 
-  let want_owned = dest.length() > 0 || slot_override.length() > 0
+  let slot_eff = if direct_ret { pir_alloc_rc_slot(pe, ty) } else { slot_override }
+  let want_owned = dest.length() > 0 || slot_eff.length() > 0
   let mut any_fell = false
   ai = 0
   while ai <= arm_bodies.length() {
@@ -7594,9 +7682,9 @@ fn pir_emit_int_switch_dispatch(
     qbe_emit_lbl(g, if is_def { def_lbl } else { arm_lbls[ai] })
     let v_opt = pir_emit_block(pe, if is_def { def_blk } else { arm_bodies[ai] }, dest, ty, want_owned)
     if !g.block_term {
-      if slot_override.length() > 0 {
+      if slot_eff.length() > 0 {
         let reg = match v_opt { Some(v) => qbe_coerce_val(g, v, ty); None => qbe_zero_reg(ty) }
-        pir_store_slot(g, slot_override, ty, reg)
+        pir_store_slot(g, slot_eff, ty, reg)
       }
       any_fell = true
       qbe_emit_term2(g, "jmp ", end_lbl)
@@ -7605,9 +7693,11 @@ fn pir_emit_int_switch_dispatch(
   }
   if any_fell {
     qbe_emit_lbl(g, end_lbl)
+    if direct_ret { return Some(pir_load_slot(g, slot_eff, ty)) }
   } else {
     g.block_term = true
   }
+  None
 }
 
 ///|
@@ -7715,7 +7805,7 @@ fn pir_try_emit_unit_enum_jtbl(
   }
   let span = max_t - min_t + 1
   if span <= 0 || span > 256 || n * 2 < span { return false }
-  if pir_try_emit_dense_const_lut(pe, "", Some(scrut), tags, arm_idxs, arm_bodies, def_blk, min_t, span, dest, "", ty) { return true }
+  if dest != "" && pir_try_emit_dense_const_lut(pe, "", Some(scrut), tags, arm_idxs, arm_bodies, def_blk, min_t, span, dest, "", ty) is Some(_) { return true }
   if g.target_wasm { return false }
   let immut_dest = dest.length() > 0 && !pe.mut_vars.contains(dest) && !g.boxed_mut_vars.contains(dest)
   let use_phi = immut_dest && arm_bodies.length() <= 61
