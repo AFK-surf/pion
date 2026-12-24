@@ -30,25 +30,34 @@ def mutate_file(kind, src, dst):
         i = first(r'^\tmovups %xmm15, \d+\(%rsp\)$')
         del lines[i:i + (2 if lines[i + 1].startswith('\t.seh_savexmm') else 1)]
     elif kind == 'moved':        # one restore from the wrong cell
-        i = first(r'^\tmovups \d+\(%r[sb]p\), %xmm7$')
-        m = re.match(r'^\tmovups (\d+)\((%r[sb]p)\), %xmm7$', lines[i])
+        i = first(r'^\tmovups -?\d+\(%r[sb]p\), %xmm7$')
+        m = re.match(r'^\tmovups (-?\d+)\((%r[sb]p)\), %xmm7$', lines[i])
         lines[i] = f'\tmovups {int(m.group(1)) + 16}({m.group(2)}), %xmm7'
     elif kind == 'overlap':      # 0, 16, 0: xmm8 saved over xmm6's cell
-        a, b = func('p120_leaf')
+        a, b = func('p120_nonleaf')
         off6 = re.match(r'^\tmovups %xmm6, (\d+)', lines[first(r'^\tmovups %xmm6, ', a, b)]).group(1)
         for i in range(a, b):
             lines[i] = re.sub(r'^(\tmovups %xmm8, )\d+(\(%rsp\))$', rf'\g<1>{off6}\2', lines[i])
             lines[i] = re.sub(r'^(\t\.seh_savexmm %xmm8, )\d+$', rf'\g<1>{off6}', lines[i])
             lines[i] = re.sub(r'^(\tmovups )\d+(\(%rsp\), %xmm8)$', rf'\g<1>{off6}\2', lines[i])
     elif kind == 'badadd':       # epilogue frees 16 bytes too many
-        a, b = func('p120_leaf')
+        a, b = func('p120_nonleaf')
         i = first(r'^\taddq \$\d+, %rsp$', a, b)
         n = int(re.search(r'\d+', lines[i]).group(0))
         lines[i] = f'\taddq ${n + 16}, %rsp'
+    elif kind == 'badlea':       # the same for an epilogue relative to %rbp
+        a, b = func('p120_leaf')
+        i = first(r'^\tleaq -?\d+\(%rbp\), %rsp$', a, b)
+        n = int(re.search(r'-?\d+', lines[i]).group(0))
+        lines[i] = f'\tleaq {n + 16}(%rbp), %rsp'
+    elif kind == 'fplie':        # .seh_setframe offset differs from the leaq
+        a, b = func('p120_leaf')
+        i = first(r'^\t\.seh_setframe %rbp, 112$', a, b)
+        lines[i] = '\t.seh_setframe %rbp, 96'
     elif kind == 'nodynreset':   # dynalloc function returns without resetting %rsp
         a, b = func('p120_dyn')
-        i = first(r'^\tleaq \d+\(%rbp\), %rsp$', a, b)
-        n = int(re.search(r'\d+', lines[i]).group(0))
+        i = first(r'^\tleaq -?\d+\(%rbp\), %rsp$', a, b)
+        n = int(re.search(r'-?\d+', lines[i]).group(0)) + 112
         lines[i] = f'\taddq ${n}, %rsp'
     elif kind == 'nosehpush':    # a push the unwinder does not know about
         a, b = func('p120_dynpush9')

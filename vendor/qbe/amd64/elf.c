@@ -582,10 +582,9 @@ slot(Ref r, EF *e)
 	int64_t s = rsval(r);
 	assert(s <= e->fn->slot);
 	if (E0.is_coff) {
-		if (s < 0)
-			return 4LL * -s - 8LL + (int64_t)e->fsz
-				+ 8LL * ((int64_t)e->nclob + (e->fp == RBP));
-		return 4LL * s;
+		s = s >= 0 ? 4LL * s : 4LL * -s - 8LL + (int64_t)e->fsz
+			+ 8LL * ((int64_t)e->nclob + (e->fp == RBP));
+		return e->fp == RBP ? s - WinFpOff : s;
 	}
 	if (s < 0) {
 		if (e->fp == RSP)
@@ -2148,7 +2147,8 @@ winabi_xmmsave(EF *e, int restore)
 		uint8_t x = hw_reg(*r);
 		if (restore) {
 			/* movups off(%fp), %xmmN */
-			emit_modrm(0, 0, 0, 0x0f, 0x10, x, rm_base_disp((int)hw_reg(e->fp), off), 0, 0);
+			emit_modrm(0, 0, 0, 0x0f, 0x10, x, rm_base_disp((int)hw_reg(e->fp),
+				off - (e->fp == RBP ? WinFpOff : 0)), 0, 0);
 		} else {
 			/* movups %xmmN, off(%rsp) */
 			emit_modrm(0, 0, 0, 0x0f, 0x11, x, rm_base_disp((int)hw_reg(RSP), off), 0, 0);
@@ -2217,8 +2217,8 @@ winabi_prologue(Fn *fn, EF *e)
 		}
 	}
 	if (e->fp == RBP) {
-		/* movq %rsp, %rbp */
-		emit_modrm(0, 1, 0, 0x89, -1, hw_reg(RSP), rm_reg(hw_reg(RBP)), 0, 0);
+		/* leaq WinFpOff(%rsp), %rbp */
+		emit_modrm(0, 1, 0, 0x8d, -1, hw_reg(RBP), rm_base_disp((int)hw_reg(RSP), WinFpOff), 0, 0);
 		winabi_add_uop(e, UWOP_SET_FPREG, hw_reg(RBP), 0);
 	}
 	winabi_xmmsave(e, 0);
@@ -2233,9 +2233,9 @@ winabi_epilogue(Fn *fn, EF *e)
 {
 	winabi_xmmsave(e, 1);
 	if (e->fp == RBP) {
-		/* leaq fsz(%rbp), %rsp */
+		/* leaq fsz-WinFpOff(%rbp), %rsp */
 		emit_modrm(0, 1, 0, 0x8d, -1, hw_reg(RSP),
-			rm_base_disp((int)hw_reg(RBP), (int64_t)e->fsz), 0, 0);
+			rm_base_disp((int)hw_reg(RBP), (int64_t)e->fsz - WinFpOff), 0, 0);
 	} else if (e->fsz) {
 		/* addq $fsz, %rsp */
 		enc_alu_imm(1, 0, rm_reg(hw_reg(RSP)), (int64_t)e->fsz);
@@ -2322,7 +2322,7 @@ coff_emit_fn_seh(EF *e, int text_sec, uint64_t fn_start, uint64_t fn_size)
 	obj_buf_put_u8(xb, 0x01u); /* Version=1, Flags=0 */
 	obj_buf_put_u8(xb, (uint8_t)e->prolog_end);
 	obj_buf_put_u8(xb, (uint8_t)ncodes);
-	obj_buf_put_u8(xb, (e->fp == RBP) ? 0x05u : 0x00u); /* FrameReg=RBP(5), FrameOff=0 */
+	obj_buf_put_u8(xb, (e->fp == RBP) ? 0x05u | WinFpOff : 0x00u); /* FrameReg=RBP(5), FrameOff=WinFpOff/16 */
 	for (uint32_t k = 0; k < ncodes; k++)
 		obj_buf_put_u16(xb, codes[k]);
 	if (ncodes & 1u)
@@ -2596,8 +2596,12 @@ amd64_elf_fn(Fn *fn)
 		E0.secs[E0.cur_text_sec].coff_comdat_sym = (int)fn_sym;
 
 	if (E0.is_coff) {
-		e.fp = (fn->vararg || fn->dynalloc) ? RBP : RSP;
+		e.fp = RSP;
 		winabi_framesz(&e);
+		if (amd64_winabi_rbp(fn, (int64_t)e.fsz + 8*e.nclob)) {
+			e.fp = RBP;
+			winabi_framesz(&e);
+		}
 		winabi_prologue(fn, &e);
 	} else {
 		amd64_sysv_tailcost(fn, &tc);

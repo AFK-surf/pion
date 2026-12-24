@@ -152,9 +152,9 @@ def seh_minus_unwind_equals_default(winseh_s, win_s):
 def checker_mutants(tmp, expect):
     batches = [
         (os.path.join(tmp, 'win.s'), '', [],
-         ['norestore', 'nosave15', 'moved', 'overlap', 'badadd', 'nodynreset', 'misalign', 'nosave']),
+         ['norestore', 'nosave15', 'moved', 'overlap', 'badadd', 'badlea', 'nodynreset', 'misalign', 'nosave']),
         (os.path.join(tmp, 'winseh.s'), '_seh', ['--seh'],
-         ['norestore', 'nosave15', 'moved', 'overlap', 'badadd', 'nodynreset', 'nosehpush', 'misalign', 'sehlie', 'nosave']),
+         ['norestore', 'nosave15', 'moved', 'overlap', 'badadd', 'badlea', 'nodynreset', 'nosehpush', 'misalign', 'sehlie', 'fplie', 'nosave']),
     ]
     nmut = 0
     for src, sfx, mode_flags, kinds in batches:
@@ -180,7 +180,7 @@ def runtime_mutant(win_s, out_s):
             s = ln.rstrip('\r\n')
             if s == 'p120_leaf:':
                 on = True
-            if on and not dropped and re.fullmatch(r'\tmovups -?\d+\(%rsp\), %xmm6', s):
+            if on and not dropped and re.fullmatch(r'\tmovups -?\d+\(%rbp\), %xmm6', s):
                 dropped = True
                 continue
             out.append(ln)
@@ -309,14 +309,14 @@ def adv_layout(adv_s):
     for off in (32, 40, 48, 56):
         if f'{off}(%rsp)' not in sr:
             raise SystemExit(f"adv_small_structs_rsp missing {off}(%rsp) stack slot")
-    # 2. Both 24-byte indirect copies in adv_agg24_rsp (%rsp) and adv_agg24_vararg (%rbp)
-    #    must be 16-byte aligned relative to the frame base: the copies passed to
-    #    ext_agg24_stack (stored into 32/40(%base)).
-    for fn, base in (('adv_agg24_rsp', 'rsp'), ('adv_agg24_vararg', 'rbp')):
+    # 2. Both 24-byte indirect copies in adv_agg24_rsp and adv_agg24_vararg (%rbp = %rsp + 112)
+    #    must be 16-byte aligned: the copies passed to ext_agg24_stack (stored into
+    #    32/40(%rsp)).
+    for fn in ('adv_agg24_rsp', 'adv_agg24_vararg'):
         b = body(fn)
         call_idx = b.index('callq ext_agg24_stack')
         pre = b[max(0, call_idx - 500):call_idx]
-        copy_offs = [int(x) for x in re.findall(rf'leaq (\d+)\(%{base}\), %r\w+\n\tmovq %r\w+, (?:32|40)\(%{base}\)', pre)]
+        copy_offs = [int(x) for x in re.findall(r'leaq (-?\d+)\(%rbp\), %r\w+\n\tmovq %r\w+, (?:-80|-72)\(%rbp\)', pre)]
         if len(copy_offs) < 2 or any(o % 16 != 0 for o in copy_offs):
             raise SystemExit(f"{fn} indirect aggregate copy offsets misaligned: {copy_offs}")
 
@@ -579,8 +579,8 @@ def _static(pool, p120_dir, tmp, qbe, pionc, root, clang, skip_seed, san_qbe, ru
                 sys.stderr.write(e.code + '\n')
             fail('mutants batch')
         raise
-    if nmut != 18:
-        fail(f'{nmut} mutants, want 18')
+    if nmut != 21:
+        fail(f'{nmut} mutants, want 21')
     print(f'p120 check_frames: default + --seh fixture OK, {nmut} mutants rejected')
 
     # 2. (the runtime mutants run_e2e.sh executes on x86-64 hosts) one xmm6

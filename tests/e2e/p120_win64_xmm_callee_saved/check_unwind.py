@@ -14,8 +14,8 @@ Modes:
          the matching `.xdata` section at offset 8.
        - The decoded `UNWIND_INFO` must match the prologue instructions of
          `WIN.s` in reverse order, with strictly decreasing code offsets inside
-         `PrologSize`, `FrameOffset == 0`, and `FrameRegister == rbp` iff the
-         prologue has `movq %rsp, %rbp`.
+         `PrologSize`, `FrameRegister == rbp` at `FrameOffset == 112` iff the
+         prologue has `leaq 112(%rsp), %rbp`, else no frame register.
        - Unframed functions must have no `.pdata` / `.xdata`.
 
   2. Zero-unwind check (for default non-`--seh` objects):
@@ -86,8 +86,8 @@ def expected_prologues(paths):
                 n = int(m.group(1))
                 kind = 'small' if n <= 128 else 'large'
                 codes.append(f'alloc {kind} area: rsp = rsp - 0x{n:x}')
-            elif line == 'movq %rsp, %rbp':
-                codes.append('FPReg: rbp = rsp + 0x0')
+            elif line == 'leaq 112(%rsp), %rbp':
+                codes.append('FPReg: rbp = rsp + 0x70')
             elif (m := re.match(r'^movups %xmm(\d+), (\d+)\(%rsp\)$', line)):
                 codes.append(f'save xmm{m.group(1)} at rsp + 0x{int(m.group(2)):x}')
     return exp
@@ -157,7 +157,7 @@ def verify_unwind_matches(fn, decoded, exp_codes):
     if decoded['codes'] != want:
         fail(f'{fn}: unwind codes {decoded["codes"]} != {want}')
     rbp = any(c.startswith('FPReg') for c in exp_codes)
-    if decoded['freg'] != ('rbp' if rbp else 'none') or decoded['foff'] != 0:
+    if (decoded['freg'], decoded['foff']) != (('rbp', 112) if rbp else ('none', 0)):
         fail(f'{fn}: frame reg {decoded["freg"]} offset {decoded["foff"]}')
     pcs = decoded['pc']
     if any(a <= b for a, b in zip(pcs, pcs[1:])) or (pcs and pcs[0] > decoded['size']):
@@ -408,8 +408,7 @@ def check_pe_link(pe_path, map_path, win_s_paths, live_specs, dead_names, expect
             rbp = any(c.startswith('FPReg') for c in cand)
             pcs = dec['pc']
             if (dec['codes'] == want
-                    and dec['freg'] == ('rbp' if rbp else 'none')
-                    and dec['foff'] == 0
+                    and (dec['freg'], dec['foff']) == (('rbp', 112) if rbp else ('none', 0))
                     and not any(a <= b_ for a, b_ in zip(pcs, pcs[1:]))
                     and not (pcs and pcs[0] > dec['size'])):
                 ok = True

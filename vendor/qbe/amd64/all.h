@@ -198,6 +198,11 @@ void amd64_sysv_abi(Fn *);
 /* winabi.c */
 extern int amd64_winabi_rsave[];
 extern int amd64_winabi_rclob[];
+/* amd64_win: %rbp, when it is the frame register, is %rsp + WinFpOff after
+ * the prologue, so one-byte displacements reach the slots 0..239. A multiple
+ * of 16, at most 240 (UNWIND_INFO.FrameOffset). */
+enum { WinFpOff = 112 };
+int amd64_winabi_rbp(Fn *, int64_t);
 extern int amd64_winabi_xclob[];
 bits amd64_winabi_retregs(Ref, int[2]);
 bits amd64_winabi_argregs(Ref, int[2]);

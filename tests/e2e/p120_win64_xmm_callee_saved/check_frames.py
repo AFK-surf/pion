@@ -13,7 +13,7 @@ A framed function (one with pushes, a frame, saved xmm or %rbp) must be
     {pushq %R; .seh_pushreg %R}                            GPRs
     [probe loop on %r10 / %r11 (frames >= 4096)]
     [subq $F, %rsp; .seh_stackalloc F; [orq $0, (%rsp)]]   orq iff F >= 4000
-    [movq %rsp, %rbp; .seh_setframe %rbp, 0]               iff %rbp pushed
+    [leaq 112(%rsp), %rbp; .seh_setframe %rbp, 112]        iff %rbp pushed
     {movups %xmmN, OFF(%rsp); .seh_savexmm %xmmN, OFF}
     .seh_endprologue
     ... body ...
@@ -25,7 +25,7 @@ disjoint 16-byte cells inside [0, F); the saved set equal to the xmm6..xmm15
 the body uses (nothing missing, nothing redundant); no body access to the
 frame base overlapping a save cell (access widths from the mnemonic,
 implicit zero and indexed displacements); before every `ret`: the same
-register / offset restores from the frame base, then `leaq F(%rbp), %rsp`
+register / offset restores from the frame base, then `leaq F-112(%rbp), %rsp`
 (rbp frames; the only way out after a dynamic `subq %R, %rsp`) or
 `addq $F, %rsp` (equal to the prologue's F), the pops mirroring the pushes,
 `popq %rbp`. A frameless function has none of it and touches no xmm6..15.
@@ -37,6 +37,7 @@ import re
 import sys
 
 HI = set(range(6, 16))
+FP = 112  # %rbp - %rsp after the prologue of an %rbp frame (WinFpOff)
 GPR = {'rbx', 'r12', 'r13', 'r14', 'r15', 'rsi', 'rdi'}
 FN_LABEL_RE = re.compile(r'^([A-Za-z_][\w.]*):$')
 VARARG_RE = re.compile(r'^movq %(rcx|rdx|r8|r9), 0x[0-9a-f]+\(%rsp\)$')
@@ -107,7 +108,7 @@ def accesses(line, base):
     for disp, b in MEM.findall(line):
         if b != base:
             continue
-        d = int(disp, 0) if disp else 0
+        d = (int(disp, 0) if disp else 0) + (FP if base == 'rbp' else 0)
         yield d, d + w
 
 
@@ -174,9 +175,9 @@ def check(fn, ins, need):
     if fsz >= 4096 and not chk:
         fail(fn, f'frame {fsz} without stack probe')
     if base == 'rbp':
-        if at(k) != 'movq %rsp, %rbp':
-            fail(fn, 'rbp frame without movq %rsp, %rbp')
-        k = seh(k + 1, '.seh_setframe %rbp, 0', 'movq %rsp, %rbp without .seh_setframe')
+        if at(k) != f'leaq {FP}(%rsp), %rbp':
+            fail(fn, f'rbp frame without leaq {FP}(%rsp), %rbp')
+        k = seh(k + 1, f'.seh_setframe %rbp, {FP}', 'leaq to %rbp without .seh_setframe')
     saves = []
     while SAVE.match(at(k)):
         r, off = (int(x) for x in SAVE.match(at(k)).groups())
@@ -275,8 +276,8 @@ def check(fn, ins, need):
         if pops != pushes:
             fail(fn, f'pops {pops} do not mirror pushes {pushes}')
         if base == 'rbp':
-            if body[j] != f'leaq {fsz}(%rbp), %rsp':
-                fail(fn, f'epilogue {body[j]!r} is not leaq {fsz}(%rbp), %rsp')
+            if body[j] != f'leaq {fsz - FP}(%rbp), %rsp':
+                fail(fn, f'epilogue {body[j]!r} is not leaq {fsz - FP}(%rbp), %rsp')
             j -= 1
         elif fsz:
             if body[j] != add_fsz:
@@ -290,7 +291,7 @@ def check(fn, ins, need):
             off, b, r = lm.groups()
             if b != base:
                 fail(fn, f'restore relative to %{b} in a %{base} frame')
-            loads.append((int(r), int(off)))
+            loads.append((int(r), int(off) + (FP if base == 'rbp' else 0)))
             j -= 1
         if sorted(loads) != sorted(saves):
             fail(fn, f'restore before ret #{rets.index(i)} {sorted(loads)} '
