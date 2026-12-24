@@ -12254,12 +12254,29 @@ static _Atomic(int) g_stats_race_stop;
 
 static _Atomic(int) g_stats_race_reads;
 
+/* Several readers: the runtime builds a snapshot in static buffers, which only
+ * a second reader can overwrite. */
+enum { STATS_RACE_READERS = 3 };
+static _Atomic(int) g_stats_race_started;
+
+static void stats_race_wait(_Atomic(int) *count, int n) {
+    while (atomic_load_explicit(count, memory_order_acquire) < n) {
+#ifdef _WIN32
+        SwitchToThread();
+#else
+        sched_yield();
+#endif
+    }
+}
+
 /* Each snapshot comes from one critical section, concurrent trims included:
  * live counts (as of the trim named by trim_epoch, or the pre-trim bound)
  * and advised bytes never exceed the pages mapped at that moment. */
 static void stats_race_reader(void *arg) {
     (void)arg;
     int64_t st[10], cls[18 * 5];
+    atomic_fetch_add_explicit(&g_stats_race_started, 1, memory_order_relaxed);
+    stats_race_wait(&g_stats_race_started, STATS_RACE_READERS);
     do {
         pion_rt_allocator_stats(st, 10);
         assert(st[4] >= 0 && st[5] >= 0 && st[6] >= 0);
@@ -12283,16 +12300,6 @@ static void stats_race_churn_worker(void *arg) {
     pion_rc_dec(b);
     pion_rc_dec(a);
     pion_rt_trim_thread();
-}
-
-static void stats_race_wait_reads(int n) {
-    while (atomic_load_explicit(&g_stats_race_reads, memory_order_acquire) < n) {
-#ifdef _WIN32
-        SwitchToThread();
-#else
-        sched_yield();
-#endif
-    }
 }
 
 /* Thread-owned slab pages: a thread never hands out slots of a page another
@@ -12421,9 +12428,10 @@ static void test_mt_allocator_stats_concurrent_race(void) {
     atomic_store_explicit(&g_stats_race_stop, 0, memory_order_relaxed);
     atomic_store_explicit(&g_stats_race_reads, 0, memory_order_relaxed);
     void *reader_sc = pion_scope_begin();
-    pion_scope_spawn(reader_sc, stats_race_reader, NULL);
-    /* Handshake: the churn and trims below overlap a running reader. */
-    stats_race_wait_reads(1);
+    atomic_store_explicit(&g_stats_race_started, 0, memory_order_relaxed);
+    for (int i = 0; i < STATS_RACE_READERS; i++) pion_scope_spawn(reader_sc, stats_race_reader, NULL);
+    /* Handshake: the churn and trims below overlap running readers. */
+    stats_race_wait(&g_stats_race_reads, 1);
     for (int round = 0; round < 16; round++) {
         void *sc = pion_scope_begin();
         for (int w = 0; w < 4; w++) {
@@ -12434,7 +12442,7 @@ static void test_mt_allocator_stats_concurrent_race(void) {
     }
     /* At least one snapshot taken after the reader started overlapping the
      * churn, whatever the scheduler did meanwhile. */
-    stats_race_wait_reads(2);
+    stats_race_wait(&g_stats_race_reads, 2);
     atomic_store_explicit(&g_stats_race_stop, 1, memory_order_release);
     pion_scope_end(reader_sc);
     pion_rt_trim();
