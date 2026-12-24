@@ -211,3 +211,18 @@ OUT="$("$TMP_DIR/app_bin" | tr -d '\r')"
   exit 1
 }
 echo "PASS: extern_fn_value ($OUT)"
+
+# A `Bool` from C is 0 or 1 whatever the bits above its low 8 hold (c_bool/src/main.pion).
+HERE="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+RUNTIME="$HERE/../../../runtime/pion_wasm_rt.mjs"
+WANT="$(printf '0 0 0 0 0 0 0 0\n255 255 255 255 255 255 255 255')"
+for m in "" --release; do
+  PION_CACHE_DIR="$CAS" "$PIONC" build $m -o "$TMP_DIR/c_bool" "$HERE/c_bool"
+  GOT="$("$TMP_DIR/c_bool" | tr -d '\r')"
+  [ "$GOT" = "$WANT" ] || { echo "FAIL: c_bool ${m:-dev}: $GOT" >&2; exit 1; }
+  command -v node >/dev/null 2>&1 || continue
+  PION_CACHE_DIR="$CAS" "$PIONC" build $m --target wasm32 -o "$TMP_DIR/c_bool.wasm" "$HERE/c_bool/src/main.pion"
+  GOT="$(node "$HERE/c_bool/host.mjs" "$RUNTIME" "$TMP_DIR/c_bool.wasm")"
+  [ "$GOT" = "$WANT" ] || { echo "FAIL: c_bool wasm32 ${m:-dev}: $GOT" >&2; exit 1; }
+done
+echo "PASS: c_bool"

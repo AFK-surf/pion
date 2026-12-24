@@ -8,7 +8,8 @@
 # ASan/LSan dev/release and Wasm32 dev/release.
 # const_ok.pion: a boxed `Ok` of a `Unit`, a `Bool` or a payload-less enum constant is a
 # static object, so function values returning it allocate nothing, on any thread.
-# c_bool.pion: a `Bool` from C may be any word and still picks one of the two boxes.
+# c_bool.pion: a `Bool` from C (the low 8 bits of a register, or a byte C wrote into an array)
+# picks one of the two boxes.
 #
 # Usage: sh tests/e2e/sret_scalar_option_result/run_e2e.sh <pionc>
 set -eu
@@ -99,7 +100,7 @@ done
 echo "const_ok dev/release: OK"
 
 RT="${PION_RT_LIB:-$ROOT_DIR/out/libpionrt.a}"
-C_BOOL_OUT="$(printf 'false false 0 false false\ntrue true 1 true true\ntrue true 1 true true\ntrue true 1 true true\ntrue true 1 true true')"
+C_BOOL_OUT="$(printf 'false false 0 false false\ntrue true 1 true true\ntrue true 1 true true\nfalse false 0 true true\ntrue true 1 true true')"
 if [ -f "$RT" ]; then
   for m in "" --release; do
     "$PIONC" build $m --emit-obj "$TMP_DIR/b.o" "$HERE/c_bool.pion"
