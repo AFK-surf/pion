@@ -5568,7 +5568,7 @@ each has `*_test.pion` tests and is `pionc fmt --check` clean.
   the same for all three here — and `NotFound` when the parent is missing too), and `write_atomic` / `atomic_create` refuse it (`InvalidInput`). Option structs (`OpenOptions`, `WalkOptions`) have immutable fields, so they are `Send`: build them from their constructor with struct update syntax, e.g. `fs::OpenOptions::{ ..fs::open_options(), write: true, create: true }` or `fs::WalkOptions::{ ..fs::walk_options(), follow_symlinks: true }` (assigning a field is `cannot assign to immutable field`). On Wasm32, as with `std/os`, the package compiles but its glue symbols stay unresolved `extern "C"` imports that the stock `pion_wasm_rt*.mjs` hosts do not provide.
   - Built-ins and `std/fs`: the `World` built-ins `fs_mkdir_p`, `fs_rename`, `fs_chmod`, `fs_readlink`, `fs_read_bytes` / `fs_write_bytes` and `fs_write_atomic_bytes` do the jobs of `create_dir_all`, `rename`, `set_permissions`, `read_link`, `read_file` / `write_file` and `write_atomic` below but report failure as `Bool` or `Result[_, String]`, which loses what went wrong: use the `std/fs` functions whenever a caller branches on the error (e.g. falling back to a copy only on `CrossesDevices`, as `move_path` does). They also differ where noted below: `read_link` returns a Windows link's stored target (the built-in returns the fully resolved final path);
     `write_atomic` keeps the target's permission bits and flushes the directory.
-    Built-ins with no `std/fs` counterpart stay as they are: `fs_exists`, `fs_is_dir`, `fs_size`, `fs_mtime_ms` (`try_exists` / `stat` when errors matter), `fs_read` / `fs_write` (`String` whole files), `fs_append` (one-shot append), `fs_list_dir` (bare sorted names);
+    Built-ins with no `std/fs` counterpart stay as they are: `fs_exists`, `fs_is_dir`, `fs_size`, `fs_mtime_ms` (`try_exists` / `try_stat` when errors matter), `fs_read` / `fs_write` (`String` whole files), `fs_append` (one-shot append), `fs_list_dir` (bare sorted names);
     `fs_symlink` is superseded by `symlink` below, since it always fails on Windows.
     Whether a directory is writable is answered by creating and removing a probe (`create_temp(w, dir, ".probe-*")` + `close` + `remove_file`), not `access(2)`, which is wrong under ACLs, read-only mounts and Windows attributes;
     a regular file's executability is `stat(...).is_exec`.
@@ -5671,6 +5671,7 @@ each has `*_test.pion` tests and is `pionc fmt --check` clean.
     With `nofollow`, Windows checks the opened entry's direct parent before truncation.
     `dir_metadata(w, d)` inspects the directory handle itself.
     `dir_metadata_at(w, d, name)` follows a final link and `dir_symlink_metadata_at(w, d, name)` examines the link itself.
+    `dir_try_metadata_at(w, d, name)` and `dir_try_symlink_metadata_at(w, d, name)`, `-> Result[Option[Metadata], IoError]`, are the same with `Ok(None)` for `NotFound`.
     Following links (including the default file open) can reach outside the directory.
     `dir_read_dir(w, d)` returns `Array[DirEntry]` in filesystem order like `read_dir_unsorted`, starting afresh on every call.
     `dir_read_dir_meta(w, d) -> Result[Array[DirMetaEntry], IoError]` has the same order and restart behavior and rejects a closed handle with `InvalidInput`.
@@ -5705,6 +5706,8 @@ each has `*_test.pion` tests and is `pionc fmt --check` clean.
     Windows adds `FILE_FLAG_OPEN_REPARSE_POINT` and reports `Symlink` for `IO_REPARSE_TAG_SYMLINK` / `IO_REPARSE_TAG_MOUNT_POINT`;
     other reparse points, e.g. cloud placeholders, report their file / directory kind). A missing path is `Err`;
     directories report `size = 0` on Windows.
+    `try_stat(w, path)` and `try_lstat(w, path)`, `-> Result[Option[Metadata], IoError]`, are the same queries with `Ok(None)` for `NotFound`, so one system call answers whether the entry is there and what it is, and no error text is built for a missing one.
+    Every other failure is the `Err` that `stat` / `lstat` returns, with the same message.
   - Directories: `create_dir(w, path) -> Result[Bool, IoError]` creates one level (`mkdir(path, MODE_DIR)` / `CreateDirectoryW`): `Ok(true)` created by this call, `Ok(false)` something — directory, file or link — already exists there (`EEXIST` / `ERROR_ALREADY_EXISTS`;
     the `pion_fs_mkdir_excl_status` contract), `Err` otherwise (missing parent, permission, ...).
     `create_dir_mode(w, path, mode : Int) -> Result[Bool, IoError]` validates `mode` in `0..=0o7777` (else `InvalidInput`) and creates one directory with that mode in a single `mkdir(path, mode)` call (Windows validates `mode` and calls `CreateDirectoryW`): `Ok(true)` created, `Ok(false)` a directory already exists there, `AlreadyExists` when a non-directory occupies `path`.
@@ -5868,6 +5871,7 @@ each has `*_test.pion` tests and is `pionc fmt --check` clean.
     a moved file is.
   - `try_exists(w, path) -> Result[Bool, IoError]` (Rust `Path::try_exists`) follows symbolic links like `stat`: `Ok(true)` when it succeeds, `Ok(false)` only for `NotFound` (a dangling link included);
     every other failure — `PermissionDenied` below an unreadable directory, `FilesystemLoop`, `NotADirectory` for a path through a file, `InvalidInput` — is `Err`, never a guessed `false`.
+    It asks as `try_stat` does and builds no `Metadata`.
   - Temporary files: `temp_dir(w) -> String` (`$TMPDIR` without trailing `/`, else `/tmp`, Android `/data/local/tmp`;
     Windows `GetTempPath2W` resolved at run time, else `GetTempPathW`, trailing `\` removed;
     not checked for existence). `create_temp(w, dir, pattern) -> Result[File, IoError]` (Go `os.CreateTemp`): `dir == ""` means `temp_dir`, the last `*` of `pattern` is replaced by a random decimal string (appended when there is none;
@@ -5968,7 +5972,7 @@ each has `*_test.pion` tests and is `pionc fmt --check` clean.
     It follows the same read-only and PID rules as `lock_owner`.
     The range operations use the native locks that SQLite's default POSIX and Win32 VFS use for rollback-journal locking, including the pending and reserved bytes at `0x40000000` and `0x40000001`.
   - Error kinds (asserted by kind, never by text, in `std/fs/fs_test.pion` on macOS, Linux and Windows): `NotFound` — a missing path or parent for every path-taking API (`open*`, `create`, `stat`, `lstat`, `remove_*`, `read_dir`, `copy_file` source or destination directory, `create_temp*` directory, the walk root, `rename_exchange` sides, `set_permissions`, `read_link`, `read_file`, the directory of `write_file` / `write_atomic` / `atomic_create`, either side of `copy_all` / `move_path`;
-    `try_exists` answers `Ok(false)` and `create_dir_all` creates);
+    `try_exists` answers `Ok(false)`, `try_stat` / `try_lstat` / `dir_try_*metadata_at` answer `Ok(None)` and `create_dir_all` creates);
     `AlreadyExists` — `create_new` (and `create_temp*` after 10,000 collisions) when anything exists there, `rename_noreplace` when another entry is at its target, `symlink` onto an existing name (Windows answers `ERROR_ACCESS_DENIED` onto a directory;
     reported as `AlreadyExists`) (`create_dir` keeps `Ok(false)`);
     `IsADirectory` — opening a directory for writing / appending / truncating (Windows: `ERROR_ACCESS_DENIED` or, for `CREATE_ALWAYS`, `ERROR_FILE_EXISTS` on a directory without `create_new`, or a backup-semantics directory handle opened for writing, is reported as `IsADirectory`), `read` on a directory handle (Windows: any `ReadFile` failure on a directory handle), `remove_file` on a directory (macOS `EPERM` and Linux `EISDIR` both become `IsADirectory`), `copy_file` of a directory;

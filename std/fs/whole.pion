@@ -56,17 +56,15 @@ fn create_dir_all_impl(path : String) -> Result[Unit, ioerr::IoError] {
   let todo : Array[String] = []
   let mut cur = p
   while true {
-    match stat_raw(cur, true).1 {
-      Ok(m) => {
+    match try_stat_raw(cur, true) {
+      Ok(Some(m)) => {
         match m.kind {
           Dir => break
           _ => return Err(not_a_dir(cur))
         }
       }
-      Err(e) => {
-        if !ioerr::is_not_found(e) {
-          return Err(e)
-        }
+      Err(e) => return Err(e)
+      Ok(None) => {
         todo.push(cur)
         let parent = parent_path(cur)
         if parent == "" || parent == cur {
@@ -83,19 +81,15 @@ fn create_dir_all_impl(path : String) -> Result[Unit, ioerr::IoError] {
       Ok(true) => ()
       Ok(false) => {
         // Something appeared there meanwhile: fine if it is a directory.
-        match stat_raw(d, true).1 {
-          Ok(m) => {
+        match try_stat_raw(d, true) {
+          Ok(Some(m)) => {
             match m.kind {
               Dir => ()
               _ => return Err(not_a_dir(d))
             }
           }
-          Err(e) => {
-            if ioerr::is_not_found(e) {
-              return Err(ioerr::new(ioerr::ErrorKind::AlreadyExists, "a dangling symbolic link is in the way: " + d))
-            }
-            return Err(e)
-          }
+          Ok(None) => return Err(ioerr::new(ioerr::ErrorKind::AlreadyExists, "a dangling symbolic link is in the way: " + d))
+          Err(e) => return Err(e)
         }
       }
       Err(e) => return Err(e)
@@ -129,7 +123,7 @@ fn check_dir_suffix(path : String, missing_is_dir : Bool) -> Result[Unit, ioerr:
       // says EISDIR); a missing parent stays NotFound.
       if ioerr::is_not_found(e) && missing_is_dir {
         let parent = parent_path(p)
-        let parent_ok = parent == "" || stat_raw(parent, true).0 == 0
+        let parent_ok = parent == "" || try_exists_impl(parent).unwrap_or(false)
         if parent_ok {
           return Err(ioerr::new(ioerr::ErrorKind::IsADirectory, "the path ends in a separator, so it names a directory: " + path))
         }
@@ -698,16 +692,14 @@ pub fn try_exists(w : World, path : String) -> Result[Bool, ioerr::IoError] {
 }
 
 fn try_exists_impl(path : String) -> Result[Bool, ioerr::IoError] {
-  match stat_raw(path, true).1 {
-    Ok(_) => Ok(true)
-    Err(e) => {
-      if ioerr::is_not_found(e) {
-        Ok(false)
-      } else {
-        Err(e)
-      }
-    }
+  // Only whether it is there: no `Metadata`, and no error text for a no.
+  let err_buf = new_err_buf()
+  let rc = unsafe { c_fs_stat(path.as_cstr(), path.length(), STAT_FOLLOW | STAT_TRY, ptr_null(), err_buf, ERR_BUF_CAP) }
+  if rc == 0 || rc == STAT_MISSING {
+    unsafe { free_err_buf(err_buf) }
+    return Ok(rc == 0)
   }
+  unsafe { try_failed(err_buf, false, ": " + path) }
 }
 
 /// Moves `from` to `to` (Python `shutil.move`, `mv`): first `rename`. Only
@@ -967,13 +959,13 @@ fn copy_all_impl(src : String, dst : String) -> Result[Unit, ioerr::IoError] {
     Err(e) => return Err(ctx(e, where_))
   }
   // The same entry under two names: by file identity, links not followed.
-  match stat_raw(d, false).1 {
-    Ok(dm) => {
+  match try_stat_raw(d, false) {
+    Ok(Some(dm)) => {
       if same_file_id(sm, dm) {
         return Err(invalid("source and destination are the same" + where_))
       }
     }
-    Err(_) => ()
+    _ => ()
   }
   match sm.kind {
     Dir => {

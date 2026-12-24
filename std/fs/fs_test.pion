@@ -2516,6 +2516,98 @@ test "try_exists: only NotFound is false" {
   must(remove_all_impl(root), "cleanup")
 }
 
+/// A file name longer than any file system takes.
+fn long_name() -> String {
+  let sb = StringBuilder()
+  for _ in 0..300 {
+    sb.write_string("n")
+  }
+  sb.to_string()
+}
+
+/// `got` answers as `want` does, except that `NotFound` is `Ok(None)`: the
+/// same entry, or the same error to the last byte of its message.
+fn same_answer(
+  want : Result[Metadata, ioerr::IoError],
+  got : Result[Option[Metadata], ioerr::IoError],
+  what : String,
+) -> Unit {
+  let same = match (want, got) {
+    (Ok(m), Ok(Some(g))) => {
+      m.kind == g.kind && m.size == g.size && m.mode == g.mode && m.mtime_ms == g.mtime_ms && m.dev == g.dev && m.ino == g.ino
+    }
+    (Err(e), Ok(None)) => ioerr::is_not_found(e)
+    (Err(e), Err(g)) => !ioerr::is_not_found(e) && e == g
+    _ => false
+  }
+  check(same, what)
+}
+
+test "try_stat, try_lstat, try_exists: stat and lstat, with NotFound as an answer" {
+  let root = tmp_root("trystat")
+  let f = join(root, "f")
+  put_file(f, "abc")
+  let shut = join(root, "shut")
+  check(must(create_dir_impl(shut, MODE_DIR), "mkdir"), "mkdir")
+  put_file(join(shut, "inner"), "x")
+  let paths = [
+    f, root, f + "/", root + "/", join(root, "missing"), join(join(root, "missing"), "x"), join(f, "x"),
+    join(shut, "inner"), join(shut, "missing"), join(root, long_name()), "", "a\u{0}b",
+  ]
+  if mklink(join(root, "nowhere"), join(root, "dangling")) {
+    check(mklink(f, join(root, "link")) && mklink(join(root, "b"), join(root, "a")) && mklink(join(root, "a"), join(root, "b")), "links")
+    for n in ["dangling", "link", "a", "b"] {
+      paths.push(join(root, n))
+      paths.push(join(join(root, n), "x"))
+    }
+    check(try_stat_raw(join(root, "dangling"), true) is Ok(None), "try_stat follows a dangling link to nothing")
+    check(try_stat_raw(join(root, "dangling"), false) is Ok(Some(_)), "try_lstat sees the dangling link")
+  }
+  if !is_windows() {
+    must(set_permissions_impl(shut, 0), "chmod 000")
+  }
+  for p in paths {
+    same_answer(stat_raw(p, true).1, try_stat_raw(p, true), "try_stat " + p)
+    same_answer(stat_raw(p, false).1, try_stat_raw(p, false), "try_lstat " + p)
+    check(
+      match (try_stat_raw(p, true), try_exists_impl(p)) {
+        (Ok(Some(_)), Ok(true)) => true
+        (Ok(None), Ok(false)) => true
+        (Err(a), Err(b)) => a == b
+        _ => false
+      },
+      "try_exists " + p,
+    )
+  }
+  if !is_windows() {
+    must(set_permissions_impl(shut, MODE_DIR), "chmod back")
+  }
+  check(try_stat_raw(join(root, "missing"), false) is Ok(None), "missing is None")
+  must(remove_all_impl(root), "cleanup")
+}
+
+test "dir_try_metadata_at, dir_try_symlink_metadata_at: NotFound as an answer" (w : World) {
+  let root = w_root(w, "dirtry")
+  let d = must(open_dir(w, root), "root")
+  w_write(w, join(root, "f"), "abc")
+  let names = ["f", "missing", long_name(), "", "..", "a/b"]
+  if mklink(join(root, "nowhere"), join(root, "dangling")) {
+    check(mklink(join(root, "a"), join(root, "a")), "loop")
+    names.push("dangling")
+    names.push("a")
+    check(dir_try_metadata_at(w, d, "dangling") is Ok(None), "followed to nothing")
+    check(dir_try_symlink_metadata_at(w, d, "dangling") is Ok(Some(_)), "the link itself")
+  }
+  for n in names {
+    same_answer(dir_metadata_at(w, d, n), dir_try_metadata_at(w, d, n), "stat " + n)
+    same_answer(dir_symlink_metadata_at(w, d, n), dir_try_symlink_metadata_at(w, d, n), "lstat " + n)
+  }
+  check(dir_try_metadata_at(w, d, "missing") is Ok(None), "missing is None")
+  must(dir_close(w, d), "close")
+  let _ = must_kind(dir_try_metadata_at(w, d, "f"), ioerr::ErrorKind::InvalidInput, "closed")
+  must(remove_all(w, root), "cleanup")
+}
+
 fn other_fs_dir() -> Option[String] {
   if is_windows() {
     return None

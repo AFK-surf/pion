@@ -52,6 +52,12 @@
 #define FS_K_LINK 2
 #define FS_K_OTHER 3
 
+/* See fs_posix.c. */
+#define FS_STAT_FOLLOW 1
+#define FS_STAT_TRY 2
+#define FS_STAT_MISSING 2
+#define FS_DIR_STAT_TRY 4
+
 #ifndef IO_REPARSE_TAG_SYMLINK
 #define IO_REPARSE_TAG_SYMLINK 0xA000000CL
 #endif
@@ -697,8 +703,17 @@ static int fill_from_handle(HANDLE h, int64_t *out, DWORD *err) {
     return 1;
 }
 
-int32_t pion_fs_std_stat(const char *path, int32_t len, int32_t follow, int64_t *out,
+/* Whether `e` is the error `ioerr` calls NotFound. */
+static int is_missing(DWORD e) {
+    return pion_ioerr_kind_from_win32((uint32_t)e) == PION_IOERR_NOT_FOUND;
+}
+
+/* See fs_posix.c. */
+int32_t pion_fs_std_stat(const char *path, int32_t len, int32_t mode, int64_t *out,
                          char *err_buf, int32_t err_cap) {
+    int64_t unused[16];
+    if (!out) out = unused;
+    int follow = mode & FS_STAT_FOLLOW;
     WCHAR *wp = wpath(path, len, err_buf, err_cap);
     if (!wp) return -1;
     DWORD flags = FILE_FLAG_BACKUP_SEMANTICS | (follow ? 0 : FILE_FLAG_OPEN_REPARSE_POINT);
@@ -718,9 +733,10 @@ int32_t pion_fs_std_stat(const char *path, int32_t len, int32_t follow, int64_t 
     }
     DWORD e = GetLastError();
     if (e != ERROR_SHARING_VIOLATION) {
-        set_win_err(err_buf, err_cap, follow ? "stat failed" : "lstat failed", e);
         int32_t below = e == ERROR_PATH_NOT_FOUND ? wpath_not_found_kind(wp) : -1;
         free(wp);
+        if ((mode & FS_STAT_TRY) && below < 0 && is_missing(e)) return FS_STAT_MISSING;
+        set_win_err(err_buf, err_cap, follow ? "stat failed" : "lstat failed", e);
         if (below >= 0) {
             pion_ioerr_tag(err_buf, err_cap, below, (int64_t)e);
             return -1;
@@ -3048,14 +3064,18 @@ int64_t pion_fs_dir_file(int64_t h, const char *name, int32_t flags, int32_t mod
     return wp ? open_wide(wp, d->h, flags, mode, err, cap) : -1;
 }
 
-/* Open the entry itself and keep it in place through the mutation. */
-static HANDLE child_handle(WinDir *d, const char *name, DWORD access, char *err, int32_t cap) {
+/* Open the entry itself and keep it in place through the mutation. With
+ * `missing`, a name that is not there sets it instead of the error. */
+static HANDLE child_handle_try(WinDir *d, const char *name, DWORD access, int *missing, char *err, int32_t cap) {
     WCHAR *wp = child_path(d, name, err, cap);
     if (!wp) return INVALID_HANDLE_VALUE;
     HANDLE h = CreateFileW(wp, access | FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE,
                            NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
-    if (h == INVALID_HANDLE_VALUE) set_win_err(err, cap, "open child failed", GetLastError());
-    else if (!verify_under(h, d->h, err, cap)) {
+    if (h == INVALID_HANDLE_VALUE) {
+        DWORD e = GetLastError();
+        if (missing && is_missing(e)) *missing = 1;
+        else set_win_err(err, cap, "open child failed", e);
+    } else if (!verify_under(h, d->h, err, cap)) {
         CloseHandle(h);
         h = INVALID_HANDLE_VALUE;
     }
@@ -3063,18 +3083,28 @@ static HANDLE child_handle(WinDir *d, const char *name, DWORD access, char *err,
     return h;
 }
 
+static HANDLE child_handle(WinDir *d, const char *name, DWORD access, char *err, int32_t cap) {
+    return child_handle_try(d, name, access, NULL, err, cap);
+}
+
 int32_t pion_fs_dir_stat(int64_t h, const char *name, int32_t kind, int64_t *out, char *err, int32_t cap) {
     WinDir *d = dir_ptr(h);
     HANDLE file = d->h;
+    int quiet = kind & FS_DIR_STAT_TRY;
+    kind &= ~FS_DIR_STAT_TRY;
     if (kind == 1) {
         WCHAR *wp = child_path(d, name, err, cap);
         if (!wp) return -1;
         file = CreateFileW(wp, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                            NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
-        if (file == INVALID_HANDLE_VALUE) set_win_err(err, cap, "stat child failed", GetLastError());
+        DWORD e = file == INVALID_HANDLE_VALUE ? GetLastError() : 0;
         free(wp);
+        if (e && quiet && is_missing(e)) return FS_STAT_MISSING;
+        if (e) set_win_err(err, cap, "stat child failed", e);
     } else if (kind) {
-        file = child_handle(d, name, 0, err, cap);
+        int missing = 0;
+        file = child_handle_try(d, name, 0, quiet ? &missing : NULL, err, cap);
+        if (missing) return FS_STAT_MISSING;
     }
     if (file == INVALID_HANDLE_VALUE) return -1;
     DWORD e = 0;
