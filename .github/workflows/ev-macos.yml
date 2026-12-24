@@ -4,7 +4,7 @@ permissions: { contents: read, actions: read }
 jobs:
   ev:
     runs-on: macos-15
-    timeout-minutes: 14
+    timeout-minutes: 16
     strategy: { fail-fast: false, matrix: { n: [0, 1] } }
     name: trace ${{ matrix.n }}
     env: { PION_REQUIRE_SANITIZERS: 1, GH_TOKEN: "${{ github.token }}" }
@@ -19,28 +19,23 @@ jobs:
         run: |
           set +e; mkdir -p log; L="$PWD/log"; EV="$PWD/ev/scripts"; cd base
           P2="$PWD/out/pionc2"
-          bash "$EV/ev-exec.sh"
-          alone() { n=$1; shift; python3 "$EV/ev-daemons.py" "$n" & d=$!; sleep 1
-            t=$(python3 -c 'import time;print(time.time())')
-            env "$@" 2>&1 | python3 -u "$EV/ev-ts.py" > "$L/$n.txt"
-            echo "[EV] $n wall=$(python3 -c "import time;print('%.1f'%(time.time()-$t))")"; kill $d; wait $d; }
-          alone p144-1 PION_SHARD=1/4 PION_RT_LIB="$PWD/out/libpionrt.a" PION_QBE="$PWD/out/qbe" sh -x tests/e2e/p144_unit_chunk_action_cache/run_e2e.sh "$P2"
-          alone norun PION_RT_LIB="$PWD/out/libpionrt.a" PION_QBE="$PWD/out/qbe" sh -x tests/e2e/test_norun_and_dep_cache/run_e2e.sh "$P2"
-          alone p29a PION_RT_LIB="$PWD/out/libpionrt.a" PION_QBE="$PWD/out/qbe" sh -x tests/e2e/p29a_multi_target/run_e2e.sh "$P2"
-          # the whole shard, these two traced in place
-          cp scripts/verify-all.sh /tmp/va.sh
-          python3 - "$EV" "$L" <<'PY'
-          import re,sys
-          ev,L=sys.argv[1:]; p='scripts/verify-all.sh'; s=open(p).read()
-          for k,n in (('PION_SHARD=1/4 sh "$ROOT_DIR/tests/e2e/p144_unit_chunk_action_cache/run_e2e.sh" "$PIONC2"  # shard 2','p144'),('sh "$ROOT_DIR/tests/e2e/test_norun_and_dep_cache/run_e2e.sh" "$PIONC2"  # shard 2','norun')):
-              assert k in s
-              c=k.replace('sh "$ROOT','sh -x "$ROOT').replace('  # shard 2','')
-              s=s.replace(k,"{ %s; } 2>&1 | python3 -u %s/ev-ts.py > %s/pool-%s.txt  # shard 2"%(c,ev,L,n))
-          open(p,'w').write(s)
+          export PION_RT_LIB="$PWD/out/libpionrt.a" PION_QBE="$PWD/out/qbe"
+          V="old=7f7f dup=3c90845b16a6d6fbd029727d8ca0c1e7622e61b3 now=6b774e78e7cfe400f02e268f4296918322d49d12 pr=refs/pull/1396/head"
+          V=$(echo "$V" | sed 's/7f7f/a79524b4b7c27e3011187c96999238a89bfa2526/')
+          for x in $V; do n=${x%%=*}; git fetch -q --depth 1 origin "${x#*=}" && mkdir -p ../t/$n && git archive FETCH_HEAD std scripts tests/e2e/lib.sh examples | tar -x -C ../t/$n
+            perl -pi -e 's/^    "\$\@"$/    "\$\@"; echo "[GRP] \$TMPDIR"; times/' ../t/$n/std/tls/e2e/run_e2e.sh; grep -c GRP ../t/$n/std/tls/e2e/run_e2e.sh; done; ls ../t
+          one() { python3 - "$@" <<'PY'
+          import sys,subprocess,resource,time,os
+          n=sys.argv[1];f=open(sys.argv[2],'w');t=time.time()
+          r=subprocess.run(sys.argv[3:],stdout=f,stderr=subprocess.STDOUT).returncode;u=resource.getrusage(resource.RUSAGE_CHILDREN)
+          print('[EV] %s rc=%d wall=%.1f cpu=%.1f'%(n,r,time.time()-t,u.ru_utime+u.ru_stime),flush=True)
           PY
-          python3 "$EV/ev-daemons.py" shard2 & d=$!
-          sh scripts/verify-all.sh --e2e-only --shard 2/3 > "$L/shard2.txt" 2>&1; echo "[EV] shard2 rc=$? $(grep 'run-e2e-parallel: .*wall' "$L/shard2.txt")"; kill $d; wait $d
-          grep -E '^\[FAIL\]' "$L/shard2.txt"; tail -3 "$L/p144-1.txt" "$L/norun.txt" "$L/p29a.txt"
+          }
+          for k in 1 2; do for n in old dup now pr; do one "tls-$n" "$L/tls-$n-$k.txt" sh ../t/$n/std/tls/e2e/run_e2e.sh "$P2"; done; done
+          cp scripts/verify-all.sh /tmp/va.sh
+          for v in full notls notls full; do k=$((${k:-0}+1)); cp /tmp/va.sh scripts/verify-all.sh
+            [ $v = notls ] && perl -ni -e 'print unless m{^sh "\$ROOT_DIR/std/tls/e2e/run_e2e.sh" "\$PIONC2"  # shard 2}' scripts/verify-all.sh
+            sh scripts/verify-all.sh --e2e-only --shard 2/3 > "$L/shard2-$k-$v.txt" 2>&1; echo "[EV] shard2 $v rc=$? $(grep -E 'run-e2e-parallel: .*wall|p144_unit.*1/4|test_norun|tls/e2e/run_e2e' "$L/shard2-$k-$v.txt" | sed 's/.*tests.e2e.//' | tr '\n' ' ')"; done
           exit 0
       - if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
