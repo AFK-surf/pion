@@ -2175,3 +2175,614 @@ test "typed_oob rejects invalid widths, scales and non-temporary retained increm
     }
   }
 }
+
+///|
+fn irct_make_large_flat_fn(name : String, n_flat : Int, pad_insts : Int, extra_call : String) -> String {
+  let sb = StringBuilder()
+  sb.write_string("function l " + name + "(l %a, l %b, l %cold, l %flag) {\n@entry\n")
+  let mut p = 0
+  while p < pad_insts {
+    sb.write_string("    %p" + p.to_string() + " =w add " + p.to_string() + ", 1\n")
+    p = p + 1
+  }
+  sb.write_string("    jnz %flag, @cold_blk, @unreach_flat\n")
+  sb.write_string("@cold_blk\n")
+  sb.write_string("    call $pion_rc_inc(l %cold)\n")
+  if extra_call.length() > 0 {
+    sb.write_string("    call " + extra_call + "(l %a, l %b, l %cold, l %flag)\n")
+  }
+  sb.write_string("    call $pion_rc_dec(l %cold)\n")
+  sb.write_string("    jmp @after_cold\n")
+  sb.write_string("@unreach_flat\n")
+  sb.write_string("    jmp @after_cold\n")
+  sb.write_string("@flat_i_do_999\n")
+  sb.write_string("    call $pion_rc_inc(l %b)\n")
+  sb.write_string("    jmp @after_cold\n")
+  sb.write_string("@cln_0\n")
+  sb.write_string("    call $pion_rc_inc(l %b)\n")
+  sb.write_string("    jmp @after_cold\n")
+  sb.write_string("@after_cold\n")
+  sb.write_string("    jnz %flag, @flat_i_do_custom, @flat_i_ok_custom\n")
+  sb.write_string("@flat_i_do_custom\n")
+  sb.write_string("    call $pion_rc_inc(l %b)\n")
+  sb.write_string("    jmp @flat_i_ok_custom\n")
+  sb.write_string("@flat_i_ok_custom\n")
+  sb.write_string("    jnz %flag, @flat_i_ok_0, @flat_i_do_0\n")
+  let mut i = 0
+  while i < n_flat {
+    let is_inc = (i % 2) == 0
+    let lbl = if is_inc { "@flat_i_do_" + i.to_string() } else { "@flat_d_do_" + i.to_string() }
+    let ok = if is_inc { "@flat_i_ok_" + i.to_string() } else { "@flat_d_ok_" + i.to_string() }
+    let op = if is_inc { "call $pion_rc_inc(l %a)" } else { "call $pion_rc_dec(l %a)" }
+    if i > 0 {
+      sb.write_string("    jnz %flag, " + ok + ", " + lbl + "\n")
+    }
+    sb.write_string(lbl + "\n    " + op + "\n    jmp " + ok + "\n")
+    sb.write_string(ok + "\n")
+    i = i + 1
+  }
+  sb.write_string("    jmp @done\n@done\n    ret %a\n}\n")
+  sb.to_string()
+}
+
+///|
+fn irct_count_sub(s : String, needle : String) -> Int {
+  let mut cnt = 0
+  let mut pos = 0
+  let n = s.length()
+  let m = needle.length()
+  while pos + m <= n {
+    let idx = s.slice(pos, n).index_of(needle)
+    if idx < 0 {
+      break
+    }
+    cnt = cnt + 1
+    pos = pos + idx + m
+  }
+  cnt
+}
+
+///|
+fn irct_fn_body(ssa : String, sig : String) -> String {
+  let at = ssa.index_of(sig)
+  assert_true(at >= 0, "missing " + sig + " in:\n" + ssa)
+  let tail = ssa.slice(at, ssa.length())
+  let end = tail.index_of("\n}\n")
+  if end < 0 { tail } else { tail.slice(0, end + 3) }
+}
+
+///|
+fn irct_blk_body(fn_ssa : String, lbl : String) -> String {
+  let at = fn_ssa.index_of("\n" + lbl + "\n")
+  assert_true(at >= 0, "missing " + lbl + " in:\n" + fn_ssa)
+  let tail = fn_ssa.slice(at + 1, fn_ssa.length())
+  let after_lbl = tail.slice(lbl.length() + 1, tail.length())
+  let end = after_lbl.index_of("\n@")
+  if end < 0 { after_lbl } else { after_lbl.slice(0, end + 1) }
+}
+
+///|
+test "inline_rc: loop callee flat RC expands only reachable non-cln flat_i_do/flat_d_do blocks" {
+  let driver =
+    #|export function l $driver(l %a, l %b, l %c, l %f, w %n) {
+    #|@entry
+    #|    jmp @hdr
+    #|@hdr
+    #|    %i =w phi @entry 0, @body %i1
+    #|    %lt =w csltw %i, %n
+    #|    jnz %lt, @body, @exit
+    #|@body
+    #|    %r =l call $put_1hop(l %a, l %b, l %c, l %f)
+    #|    %i1 =w add %i, 1
+    #|    jmp @hdr
+    #|@exit
+    #|    ret %a
+    #|}
+    #|
+  // Include a clean cold call so %cold calls stay alive after cleanup.
+  let put_1 = irct_make_large_flat_fn("$put_1hop", 4, 60, "$side_effect")
+  let put_cold = irct_make_large_flat_fn("$put_cold", 4, 60, "$side_effect")
+  let put_dead = irct_make_large_flat_fn("$put_unreach", 4, 60, "$side_effect")
+  let cold_caller =
+    #|export function l $cold_caller(l %a, l %b, l %c, l %f) {
+    #|@entry
+    #|    %r =l call $put_cold(l %a, l %b, l %c, l %f)
+    #|    ret %r
+    #|}
+    #|
+  let ssa = driver + put_1 + put_cold + put_dead + cold_caller
+  let rel = irc_release_ssa(ssa, 0)
+  let b1 = irct_fn_body(rel, "function l $put_1hop(")
+  assert_eq(irct_count_sub(b1, "\n@_rci_fast_"), 2)
+  assert_eq(irct_count_sub(b1, "\n@_rcd_fast_"), 2)
+  // Cold block RC calls (inc+dec), dead @flat_i_do_999, @flat_i_do_custom, and @cln_0 remain unexpanded.
+  let cold_b = irct_blk_body(b1, "@cold_blk")
+  assert_true(cold_b.contains("call $pion_rc_inc(l %cold)"), cold_b)
+  assert_true(cold_b.contains("call $pion_rc_dec(l %cold)"), cold_b)
+  assert_true(!cold_b.contains("@_rci_fast_") && !cold_b.contains("@_rcd_fast_"), cold_b)
+  assert_true(!irct_blk_body(b1, "@cln_0").contains("@_rci_nn_"), b1)
+  assert_true(!irct_blk_body(b1, "@flat_i_do_999").contains("@_rci_nn_"), b1)
+  let custom_b = irct_blk_body(b1, "@flat_i_do_custom")
+  assert_true(custom_b.contains("call $pion_rc_inc(l %b)") && !custom_b.contains("@_rci_nn_"), custom_b)
+  // Non-loop callee and uncalled function stay completely unexpanded.
+  let bc = irct_fn_body(rel, "function l $put_cold(")
+  assert_eq(irct_count_sub(bc, "\n@_rci_fast_"), 0)
+  assert_eq(irct_count_sub(bc, "\n@_rcd_fast_"), 0)
+  let bd = irct_fn_body(rel, "function l $put_unreach(")
+  assert_eq(irct_count_sub(bd, "\n@_rci_fast_"), 0)
+  assert_eq(irct_count_sub(bd, "\n@_rcd_fast_"), 0)
+  // Cleanup-only (--profile=rc) never expands @flat_* blocks.
+  let dev = cleanup_native_rc_ssa(ssa)
+  assert_eq(irct_count_sub(dev, "\n@_rci_fast_"), 0)
+  assert_eq(irct_count_sub(dev, "\n@_rcd_fast_"), 0)
+  // Also make sure a @cln_ block with flat prefix is never expanded.
+  let cln_flat = put_1.replace("@flat_i_do_0", "@cln_flat_i_do_0")
+  let cln_rel = irc_release_ssa(driver + cln_flat, 0)
+  let cb = irct_fn_body(cln_rel, "function l $put_1hop(")
+  assert_eq(irct_count_sub(cb, "\n@_rci_fast_"), 1)
+  assert_eq(irct_count_sub(cb, "\n@_rcd_fast_"), 2)
+}
+
+///|
+test "inline_rc: bounded transitive loop-callee flat RC hits hop 3, rejects hop 4, caps at 12, and matches cuts" {
+  let driver =
+    #|export function l $feed(l %a, l %b, l %c, l %f, w %n) {
+    #|@entry
+    #|    jmp @hdr
+    #|@hdr
+    #|    %i =w phi @entry 0, @body %i1
+    #|    %lt =w csltw %i, %n
+    #|    jnz %lt, @body, @exit
+    #|@body
+    #|    %r =l call $byte(l %a, l %b, l %c, l %f)
+    #|    %i1 =w add %i, 1
+    #|    jmp @hdr
+    #|@exit
+    #|    ret %a
+    #|}
+    #|
+  // Straight-line no-RC no-jump wrapper -> hop 2 with jump -> hop 3 flat callee -> hop 4 flat callee.
+  let byte_fn =
+    #|function l $byte(l %a, l %b, l %c, l %f) {
+    #|@entry
+    #|    %r =l call $"ground:a>b"(l %a, l %b, l %c, l %f)
+    #|    ret %r
+    #|}
+    #|
+  let ground_fn =
+    #|function l $"ground:a>b"(l %a, l %b, l %c, l %f) {
+    #|@entry
+    #|    jnz %f, @t, @e
+    #|@t
+    #|    %r =l call $put_h3(l %a, l %b, l %c, l %f)
+    #|    ret %r
+    #|@e
+    #|    ret %a
+    #|}
+    #|
+  let put_h3 = irct_make_large_flat_fn("$put_h3", 14, 60, "$put_h4")
+  let put_h4 = irct_make_large_flat_fn("$put_h4", 4, 60, "$side_effect")
+  let ssa = driver + byte_fn + ground_fn + put_h3 + put_h4
+  let whole = irc_release_ssa(ssa, 0)
+  let b3 = irct_fn_body(whole, "function l $put_h3(")
+  // 14 reachable @flat_*_do_ sites capped at IRC_MAX_HOT_CALLEE_FLAT_SITES (12).
+  assert_eq(irct_count_sub(b3, "\n@_rci_fast_") + irct_count_sub(b3, "\n@_rcd_fast_"), 12)
+  assert_eq(irct_count_sub(b3, "\n@_rci_fast_"), 6)
+  assert_eq(irct_count_sub(b3, "\n@_rcd_fast_"), 6)
+  // Hop 4 stays completely unexpanded.
+  let b4 = irct_fn_body(whole, "function l $put_h4(")
+  assert_eq(irct_count_sub(b4, "\n@_rci_fast_"), 0)
+  assert_eq(irct_count_sub(b4, "\n@_rcd_fast_"), 0)
+  // Multi-range cuts join byte-for-byte identically to one-pass emission.
+  let cuts = irc_release_cuts(ssa, 0, 5)
+  let states : Array[IrcRangeState] = []
+  let names : Array[String] = []
+  let vals : Array[Int] = []
+  let callees : Array[String] = []
+  let edge_callers : Array[String] = []
+  let edge_callees : Array[String] = []
+  let mut r = 0
+  while r + 1 < cuts.length() {
+    let st = irc_release_range(ssa, cuts[r], cuts[r + 1], 0)
+    states.push(st)
+    for i in 0..<st.eff_names.length() {
+      names.push(st.eff_names[i])
+      vals.push(st.eff_vals[i])
+    }
+    for c in st.loop_callees {
+      callees.push(c)
+    }
+    for i in 0..<st.edge_callers.length() {
+      edge_callers.push(st.edge_callers[i])
+      edge_callees.push(st.edge_callees[i])
+    }
+    r = r + 1
+  }
+  let hot = irc_hot_callee_plan(names, vals, callees, edge_callers, edge_callees)
+  let joined = StringBuilder()
+  for st in states {
+    joined.write_string(irc_release_emit_range(ssa, st, hot))
+  }
+  assert_eq(joined.to_string(), whole)
+}
+
+///|
+test "inline_rc: cross-range 3-shard transitive flat RC matches one-pass byte for byte" {
+  let driver =
+    #|export function l $xr_driver(l %a, l %b, l %c, l %f, w %n) {
+    #|@entry
+    #|    jmp @hdr
+    #|@hdr
+    #|    %i =w phi @entry 0, @body %i1
+    #|    %lt =w csltw %i, %n
+    #|    jnz %lt, @body, @exit
+    #|@body
+    #|    %r =l call $xr_mid(l %a, l %b, l %c, l %f)
+    #|    %i1 =w add %i, 1
+    #|    jmp @hdr
+    #|@exit
+    #|    ret %a
+    #|}
+    #|
+  let mid_fn =
+    #|function l $xr_mid(l %a, l %b, l %c, l %f) {
+    #|@entry
+    #|    jnz %f, @t, @e
+    #|@t
+    #|    %r =l call $xr_target(l %a, l %b, l %c, l %f)
+    #|    ret %r
+    #|@e
+    #|    ret %a
+    #|}
+    #|
+  let target_fn = irct_make_large_flat_fn("$xr_target", 4, 60, "$side_effect")
+  let make_pad = fn(prefix : String, count : Int) -> String {
+    let sb = StringBuilder()
+    let mut i = 0
+    while i < count {
+      sb.write_string("# comment } { with \"quote\"\n")
+      sb.write_string("data $" + prefix + "_d" + i.to_string() + " = { b \"str } { #\", b 0 }\n")
+      sb.write_string("function l $" + prefix + "_" + i.to_string() + "(l %x) {\n@entry\n    call $ext_" + prefix + "_" + i.to_string() + "(l %x)\n    ret %x\n}\n")
+      i = i + 1
+    }
+    sb.to_string()
+  }
+  let ssa = driver + make_pad("p0", 24) + mid_fn + make_pad("p1", 24) + target_fn + make_pad("p2", 4)
+  let whole = irc_release_ssa(ssa, 0)
+  let cuts = irc_release_cuts(ssa, 0, 3)
+  assert_eq(cuts.length(), 4)
+  let pos_driver = ssa.index_of("export function l $xr_driver(")
+  let pos_mid = ssa.index_of("function l $xr_mid(")
+  let pos_target = ssa.index_of("function l $xr_target(")
+  // Loop caller in range 0, intermediate hop in range 1, target large function in range 2.
+  assert_true(cuts[0] <= pos_driver && pos_driver < cuts[1], "driver must land in range 0")
+  assert_true(cuts[1] <= pos_mid && pos_mid < cuts[2], "mid hop must land in range 1")
+  assert_true(cuts[2] <= pos_target && pos_target < cuts[3], "target must land in range 2")
+  let states : Array[IrcRangeState] = []
+  let names : Array[String] = []
+  let vals : Array[Int] = []
+  let callees : Array[String] = []
+  let edge_callers : Array[String] = []
+  let edge_callees : Array[String] = []
+  let mut r = 0
+  while r + 1 < cuts.length() {
+    let st = irc_release_range(ssa, cuts[r], cuts[r + 1], 0)
+    states.push(st)
+    for i in 0..<st.eff_names.length() {
+      names.push(st.eff_names[i])
+      vals.push(st.eff_vals[i])
+    }
+    for c in st.loop_callees {
+      callees.push(c)
+    }
+    for i in 0..<st.edge_callers.length() {
+      edge_callers.push(st.edge_callers[i])
+      edge_callees.push(st.edge_callees[i])
+    }
+    r = r + 1
+  }
+  let hot = irc_hot_callee_plan(names, vals, callees, edge_callers, edge_callees)
+  let mut saw_mid_hot = false
+  let mut saw_target_hot = false
+  for h in hot.hot {
+    if h == "$xr_mid" {
+      saw_mid_hot = true
+    } else if h == "$xr_target" {
+      saw_target_hot = true
+    }
+  }
+  let mut saw_mid_flat = false
+  let mut saw_target_flat = false
+  for f in hot.flat {
+    if f == "$xr_mid" {
+      saw_mid_flat = true
+    } else if f == "$xr_target" {
+      saw_target_flat = true
+    }
+  }
+  assert_true(saw_mid_hot && !saw_target_hot, "plan.hot must hold compact loop callee $xr_mid only")
+  assert_true(saw_target_flat && !saw_mid_flat, "plan.flat must hold transitive large callee $xr_target only")
+  let joined = StringBuilder()
+  let per_range = StringBuilder()
+  for st in states {
+    joined.write_string(irc_release_emit_range(ssa, st, hot))
+    let local_hot = irc_hot_callee_plan(
+      st.eff_names,
+      st.eff_vals,
+      st.loop_callees,
+      st.edge_callers,
+      st.edge_callees,
+    )
+    per_range.write_string(irc_release_emit_range(ssa, st, local_hot))
+  }
+  let joined_str = joined.to_string()
+  assert_eq(joined_str, whole)
+  let tgt_body = irct_fn_body(joined_str, "function l $xr_target(")
+  assert_eq(irct_count_sub(tgt_body, "\n@_rci_fast_"), 2)
+  assert_eq(irct_count_sub(tgt_body, "\n@_rcd_fast_"), 2)
+  assert_true(per_range.to_string() != whole, "per-range plans must miss cross-range flat edges")
+}
+
+///|
+test "inline_rc: loop-internal @flat_i_do_ site is not starved by pre-loop flat_site_cap" {
+  let driver =
+    #|export function l $driver_flat_loop(l %a, l %b, l %c, l %f, w %n) {
+    #|@entry
+    #|    jmp @hdr
+    #|@hdr
+    #|    %i =w phi @entry 0, @body %i1
+    #|    %lt =w csltw %i, %n
+    #|    jnz %lt, @body, @exit
+    #|@body
+    #|    %r =l call $put_flat_loop(l %a, l %b, l %c, l %f, w %n)
+    #|    %i1 =w add %i, 1
+    #|    jmp @hdr
+    #|@exit
+    #|    ret %a
+    #|}
+    #|
+  let sb = StringBuilder()
+  sb.write_string("function l $put_flat_loop(l %a, l %b, l %c, l %f, w %n) {\n@entry\n")
+  // Pad > 128 instructions so `need_cap` is active and tight-loop uncapped selection is exercised.
+  let mut p = 0
+  while p < 140 {
+    sb.write_string("    %p" + p.to_string() + " =w add " + p.to_string() + ", 1\n")
+    p = p + 1
+  }
+  // 14 reachable numeric non-loop @flat_i_do_ sites before the loop (> IRC_MAX_HOT_CALLEE_FLAT_SITES = 12).
+  let mut i = 0
+  while i < 14 {
+    let lbl = "@flat_i_do_" + i.to_string()
+    let ok = "@flat_i_ok_" + i.to_string()
+    sb.write_string("    jnz %f, " + ok + ", " + lbl + "\n")
+    sb.write_string(lbl + "\n    call $pion_rc_inc(l %a)\n    jmp " + ok + "\n")
+    sb.write_string(ok + "\n")
+    i = i + 1
+  }
+  // Tight inner loop containing a numeric @flat_i_do_ site; must expand unconditionally.
+  sb.write_string("    jmp @loop_hdr\n")
+  sb.write_string("@loop_hdr\n")
+  sb.write_string("    %li =w phi @flat_i_ok_13 0, @flat_i_ok_100 %li1\n")
+  sb.write_string("    %lc =w csltw %li, %n\n")
+  sb.write_string("    jnz %lc, @loop_body, @done\n")
+  sb.write_string("@loop_body\n")
+  sb.write_string("    jnz %f, @flat_i_ok_100, @flat_i_do_100\n")
+  sb.write_string("@flat_i_do_100\n")
+  sb.write_string("    call $pion_rc_inc(l %a)\n")
+  sb.write_string("    jmp @flat_i_ok_100\n")
+  sb.write_string("@flat_i_ok_100\n")
+  sb.write_string("    %li1 =w add %li, 1\n")
+  sb.write_string("    jmp @loop_hdr\n")
+  sb.write_string("@done\n")
+  sb.write_string("    ret %a\n}\n")
+  let rel = irc_release_ssa(driver + sb.to_string(), 0)
+  let fn_ssa = irct_fn_body(rel, "function l $put_flat_loop(")
+  // Pre-loop flat sites capped at 12; 12 and 13 stay out-of-line.
+  let pre_12 = irct_blk_body(fn_ssa, "@flat_i_do_12")
+  let pre_13 = irct_blk_body(fn_ssa, "@flat_i_do_13")
+  assert_true(pre_12.contains("call $pion_rc_inc(l %a)") && !pre_12.contains("@_rci_nn_"), pre_12)
+  assert_true(pre_13.contains("call $pion_rc_inc(l %a)") && !pre_13.contains("@_rci_nn_"), pre_13)
+  // Loop-internal @flat_i_do_100 must NOT be starved by flat_site_cap.
+  let loop_flat_blk = irct_blk_body(fn_ssa, "@flat_i_do_100")
+  assert_true(!loop_flat_blk.contains("call $pion_rc_inc(l %a)") && loop_flat_blk.contains("@_rci_nn_"), loop_flat_blk)
+  assert_eq(irct_count_sub(fn_ssa, "\n@_rci_fast_"), 13)
+}
+
+///|
+test "inline_rc: dead blocks in forward no-RC functions never propagate call edges" {
+  let driver =
+    #|export function l $fwd_driver(l %a, l %b, l %c, l %f, w %n) {
+    #|@entry
+    #|    jmp @hdr
+    #|@hdr
+    #|    %i =w phi @entry 0, @body %i1
+    #|    %lt =w csltw %i, %n
+    #|    jnz %lt, @body, @exit
+    #|@body
+    #|    %r1 =l call $mid_dead_lbl(l %a, l %b, l %c, l %f)
+    #|    %r2 =l call $mid_dead_after_ret(l %a, l %b, l %c, l %f)
+    #|    %r3 =l call $mid_live_single(l %a, l %b, l %c, l %f)
+    #|    %i1 =w add %i, 1
+    #|    jmp @hdr
+    #|@exit
+    #|    ret %a
+    #|}
+    #|
+  // Forward-only with unreachable @dead block skipped by jmp @done.
+  let mid_dead_lbl =
+    #|function l $mid_dead_lbl(l %a, l %b, l %c, l %f) {
+    #|@entry
+    #|    jmp @done
+    #|@dead
+    #|    %x =l call $big_dead_lbl(l %a, l %b, l %c, l %f)
+    #|    ret %x
+    #|@done
+    #|    ret %a
+    #|}
+    #|
+  // Single-block forward function with dead call placed after ret.
+  let mid_dead_after_ret =
+    #|function l $mid_dead_after_ret(l %a, l %b, l %c, l %f) {
+    #|@entry
+    #|    ret %a
+    #|    %x =l call $big_dead_ret(l %a, l %b, l %c, l %f)
+    #|    ret %x
+    #|}
+    #|
+  // Unquoted single-block fast-path wrapper must still propagate live edge.
+  let mid_live_single =
+    #|function l $mid_live_single(l %a, l %b, l %c, l %f) {
+    #|@entry
+    #|    %x =l call $big_live_single(l %a, l %b, l %c, l %f)
+    #|    ret %x
+    #|}
+    #|
+  let big_dead_lbl = irct_make_large_flat_fn("$big_dead_lbl", 2, 60, "$side_effect")
+  let big_dead_ret = irct_make_large_flat_fn("$big_dead_ret", 2, 60, "$side_effect")
+  let big_live_single = irct_make_large_flat_fn("$big_live_single", 2, 60, "$side_effect")
+  let rel = irc_release_ssa(
+    driver + mid_dead_lbl + mid_dead_after_ret + mid_live_single + big_dead_lbl + big_dead_ret + big_live_single,
+    0,
+  )
+  let b_dl = irct_fn_body(rel, "function l $big_dead_lbl(")
+  assert_eq(irct_count_sub(b_dl, "\n@_rci_fast_") + irct_count_sub(b_dl, "\n@_rcd_fast_"), 0)
+  let b_dr = irct_fn_body(rel, "function l $big_dead_ret(")
+  assert_eq(irct_count_sub(b_dr, "\n@_rci_fast_") + irct_count_sub(b_dr, "\n@_rcd_fast_"), 0)
+  let b_lv = irct_fn_body(rel, "function l $big_live_single(")
+  assert_eq(irct_count_sub(b_lv, "\n@_rci_fast_"), 1)
+  assert_eq(irct_count_sub(b_lv, "\n@_rcd_fast_"), 1)
+}
+
+///|
+test "inline_rc: large 14-block SCC suppresses @flat_i_do_1 inside cycle" {
+  let driver =
+    #|export function l $scc_driver(l %a, l %b, l %f, w %n) {
+    #|@entry
+    #|    jmp @hdr
+    #|@hdr
+    #|    %i =w phi @entry 0, @body %i1
+    #|    %lt =w csltw %i, %n
+    #|    jnz %lt, @body, @exit
+    #|@body
+    #|    %r =l call $big_scc(l %a, l %b, l %f)
+    #|    %i1 =w add %i, 1
+    #|    jmp @hdr
+    #|@exit
+    #|    ret %a
+    #|}
+    #|
+  // 14-block SCC (> max_small_scc_blocks = 12, branched so not giant linear cycle)
+  // containing @flat_i_do_1 inside the cycle plus a reachable outside-cycle @flat_i_do_2.
+  let sb = StringBuilder()
+  sb.write_string("function l $big_scc(l %a, l %b, l %f) {\n@entry\n")
+  let mut p = 0
+  while p < 60 {
+    sb.write_string("    %p" + p.to_string() + " =w add " + p.to_string() + ", 1\n")
+    p = p + 1
+  }
+  sb.write_string("    jnz %f, @flat_i_do_2, @s0\n")
+  sb.write_string("@flat_i_do_2\n    call $pion_rc_inc(l %a)\n    jmp @s0\n")
+  sb.write_string("@s0\n    jnz %f, @flat_i_do_1, @s2\n")
+  sb.write_string("@flat_i_do_1\n    call $pion_rc_inc(l %a)\n    jmp @s2\n")
+  let mut k = 2
+  while k < 13 {
+    sb.write_string("@s" + k.to_string() + "\n    jnz %f, @s" + (k + 1).to_string() + ", @s0\n")
+    k = k + 1
+  }
+  sb.write_string("@s13\n    jnz %f, @s0, @done\n@done\n    ret %a\n}\n")
+  let rel = irc_release_ssa(driver + sb.to_string(), 0)
+  let fn_ssa = irct_fn_body(rel, "function l $big_scc(")
+  let in_scc = irct_blk_body(fn_ssa, "@flat_i_do_1")
+  assert_true(in_scc.contains("call $pion_rc_inc(l %a)") && !in_scc.contains("@_rci_nn_"), in_scc)
+  let out_scc = irct_blk_body(fn_ssa, "@flat_i_do_2")
+  assert_true(!out_scc.contains("call $pion_rc_inc(l %a)") && out_scc.contains("@_rci_nn_"), out_scc)
+}
+
+///|
+test "inline_rc: irc_hot_callee_plan applies 48/49 threshold on every hop while preserving 3-hop walk" {
+  let names = ["$h1", "$h2_48", "$h2_49", "$h3_48", "$h3_49"]
+  let vals = [10, 48, 49, 48, 49]
+  let callees = ["$h1"]
+  let edge_callers = ["$h1", "$h1", "$h2_48", "$h2_48"]
+  let edge_callees = ["$h2_48", "$h2_49", "$h3_48", "$h3_49"]
+  let plan = irc_hot_callee_plan(names, vals, callees, edge_callers, edge_callees)
+  assert_eq(plan.hot.length(), 1)
+  assert_eq(plan.hot[0], "$h1")
+  let mut saw_h2_48 = false
+  let mut saw_h2_49 = false
+  let mut saw_h3_48 = false
+  let mut saw_h3_49 = false
+  for f in plan.flat {
+    if f == "$h2_48" {
+      saw_h2_48 = true
+    } else if f == "$h2_49" {
+      saw_h2_49 = true
+    } else if f == "$h3_48" {
+      saw_h3_48 = true
+    } else if f == "$h3_49" {
+      saw_h3_49 = true
+    }
+  }
+  assert_true(!saw_h2_48, "$h2_48 must not enter flat")
+  assert_true(saw_h2_49, "$h2_49 must enter flat")
+  assert_true(!saw_h3_48, "$h3_48 must not enter flat")
+  assert_true(saw_h3_49, "$h3_49 must enter flat through $h2_48")
+}
+
+///|
+test "inline_rc: flat RC budget overflow falls back to base loop expansion mask" {
+  let driver =
+    #|export function w $budget_driver(l %x, l %p, w %n) {
+    #|@entry
+    #|    jmp @hdr
+    #|@hdr
+    #|    %i =w phi @entry 0, @body %i1
+    #|    %lt =w csltw %i, %n
+    #|    jnz %lt, @body, @exit
+    #|@body
+    #|    %r =w call $budget_flat(l %x, l %p)
+    #|    %i1 =w add %i, 1
+    #|    jmp @hdr
+    #|@exit
+    #|    ret 0
+    #|}
+    #|
+  // With K=1057 loop blocks (1 inc + storel + 1 dec each), 2 params, @start, @done,
+  // plus outside-loop @flat_i_do_0 and @flat_i_ok_0 (1 inc):
+  //   base only: 1061 + 3 + 11*1057 = 12691, 2 + 3 + 20*1057 = 21145 -> 268,351,195 <= 2^28
+  //   with flat: 12696 * 21155 = 268,583,880 > 2^28 (must fall back to base only!)
+  let sb = StringBuilder()
+  sb.write_string("function w $budget_flat(l %x, l %p) {\n@start\n")
+  sb.write_string("    jnz %x, @flat_i_ok_0, @flat_i_do_0\n")
+  sb.write_string("@flat_i_do_0\n    call $pion_rc_inc(l %x)\n    jmp @flat_i_ok_0\n")
+  sb.write_string("@flat_i_ok_0\n")
+  let mut bi = 0
+  while bi < 1057 {
+    sb.write_string("@b" + bi.to_string() + "\n    call $pion_rc_inc(l %x)\n    storel %x, %p\n    call $pion_rc_dec(l %x)\n")
+    bi = bi + 1
+  }
+  sb.write_string("    jnz %x, @b0, @done\n@done\n    ret 0\n}\n")
+  let rel = irc_release_ssa(driver + sb.to_string(), 0)
+  let fn_ssa = irct_fn_body(rel, "function w $budget_flat(")
+  let flat_b = irct_blk_body(fn_ssa, "@flat_i_do_0")
+  assert_true(flat_b.contains("call $pion_rc_inc(l %x)") && !flat_b.contains("@_rci_nn_"), flat_b)
+  assert_eq(irct_count_sub(fn_ssa, "\n@_rci_fast_"), 1057)
+  assert_eq(irct_count_sub(fn_ssa, "\n@_rcd_fast_"), 1057)
+}
+
+///|
+test "inline_rc: inline_rc_tv remains green with flat RC labels present" {
+  let ssa =
+    #|export function l $tv_flat(l %a, l %b, l %f) {
+    #|@entry
+    #|    call $pion_rc_inc(l %a)
+    #|    jnz %f, @flat_i_ok_0, @flat_i_do_0
+    #|@flat_i_do_0
+    #|    call $pion_rc_dec(l %a)
+    #|    jmp @flat_i_ok_0
+    #|@flat_i_ok_0
+    #|    ret %b
+    #|}
+    #|
+  irctv_accepts(ssa, 0, 0, 0)
+}

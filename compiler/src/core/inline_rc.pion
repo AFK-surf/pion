@@ -2103,6 +2103,7 @@ fn irc_build_cfg_code(code : Array[String]) -> IrcCfg {
 struct IrcLoopInfo {
   reachable : Array[Bool]
   in_loop : Array[Bool]
+  in_any_cycle : Array[Bool]
   hot_rank : Array[Int]
   block_uncapped : Array[Bool]
 }
@@ -2435,6 +2436,7 @@ fn irc_compute_hot_loops_code(
     return IrcLoopInfo::{
       reachable: [],
       in_loop: [],
+      in_any_cycle: [],
       hot_rank: [],
       block_uncapped: [],
     }
@@ -2443,6 +2445,7 @@ fn irc_compute_hot_loops_code(
     return IrcLoopInfo::{
       reachable: irc_compute_forward_reachable(cfg),
       in_loop: [],
+      in_any_cycle: [],
       hot_rank: [],
       block_uncapped: [],
     }
@@ -2452,6 +2455,7 @@ fn irc_compute_hot_loops_code(
   let on_stack = Array::make(nblk, false)
   let reachable = Array::make(nblk, false)
   let in_loop = Array::make(nblk, false)
+  let in_any_cycle = Array::make(nblk, false)
   let hot_rank = Array::make(nblk, 0)
   let block_uncapped = Array::make(nblk, false)
   let has_self_loop = Array::make(nblk, false)
@@ -2511,6 +2515,7 @@ fn irc_compute_hot_loops_code(
           let _ = tarjan_stack.pop()
           on_stack[v] = false
           if has_self_loop[v] {
+            in_any_cycle[v] = true
             in_loop[v] = true
             hot_rank[v] = 1
           }
@@ -2534,60 +2539,68 @@ fn irc_compute_hot_loops_code(
           if scc_len == 1 {
             let u = scc[0]
             if has_self_loop[u] {
+              in_any_cycle[u] = true
               in_loop[u] = true
               hot_rank[u] = 1
             }
-          } else if scc_len <= max_small_scc_blocks {
-            let mut si = 0
-            while si < scc_len {
-              let b = scc[si]
-              in_loop[b] = true
-              let rank = if has_self_loop[b] { 1 } else { scc_len }
-              if hot_rank[b] == 0 || rank < hot_rank[b] {
-                hot_rank[b] = rank
-              }
-              si = si + 1
-            }
           } else {
-            let mut branch_blks = 0
-            let mut si = 0
-            while si < scc_len {
-              let sb = scc[si]
-              if succ_off[sb + 1] - succ_off[sb] > 1 {
-                branch_blks = branch_blks + 1
-              }
-              si = si + 1
+            let mut ci = 0
+            while ci < scc_len {
+              in_any_cycle[scc[ci]] = true
+              ci = ci + 1
             }
-            if scc_len > 24 && branch_blks <= 1 {
-              si = 0
+            if scc_len <= max_small_scc_blocks {
+              let mut si = 0
               while si < scc_len {
                 let b = scc[si]
-                block_uncapped[b] = true
                 in_loop[b] = true
-                if hot_rank[b] == 0 || scc_len < hot_rank[b] {
-                  hot_rank[b] = scc_len
+                let rank = if has_self_loop[b] { 1 } else { scc_len }
+                if hot_rank[b] == 0 || rank < hot_rank[b] {
+                  hot_rank[b] = rank
                 }
                 si = si + 1
               }
             } else {
-              let scratch = match inner_scratch {
-                Some(sc) => sc
-                None => {
-                  let sc = irc_new_inner_scratch(nblk)
-                  inner_scratch = Some(sc)
-                  sc
+              let mut branch_blks = 0
+              let mut si = 0
+              while si < scc_len {
+                let sb = scc[si]
+                if succ_off[sb + 1] - succ_off[sb] > 1 {
+                  branch_blks = branch_blks + 1
                 }
+                si = si + 1
               }
-              irc_mark_compact_inner_loops_code(
-                code,
-                cfg,
-                scc,
-                in_loop,
-                hot_rank,
-                max_inner_blocks,
-                max_inner_insts,
-                scratch,
-              )
+              if scc_len > 24 && branch_blks <= 1 {
+                si = 0
+                while si < scc_len {
+                  let b = scc[si]
+                  block_uncapped[b] = true
+                  in_loop[b] = true
+                  if hot_rank[b] == 0 || scc_len < hot_rank[b] {
+                    hot_rank[b] = scc_len
+                  }
+                  si = si + 1
+                }
+              } else {
+                let scratch = match inner_scratch {
+                  Some(sc) => sc
+                  None => {
+                    let sc = irc_new_inner_scratch(nblk)
+                    inner_scratch = Some(sc)
+                    sc
+                  }
+                }
+                irc_mark_compact_inner_loops_code(
+                  code,
+                  cfg,
+                  scc,
+                  in_loop,
+                  hot_rank,
+                  max_inner_blocks,
+                  max_inner_insts,
+                  scratch,
+                )
+              }
             }
           }
         }
@@ -2603,6 +2616,7 @@ fn irc_compute_hot_loops_code(
   IrcLoopInfo::{
     reachable: reachable,
     in_loop: in_loop,
+    in_any_cycle: in_any_cycle,
     hot_rank: hot_rank,
     block_uncapped: block_uncapped,
   }
@@ -6455,9 +6469,30 @@ fn irc_extract_direct_call_target(t : String) -> String {
 }
 
 ///|
+fn irc_is_flat_rc_label(line : String) -> Bool {
+  let prefix_len = 11
+  if line.length() <= prefix_len {
+    return false
+  }
+  if !irc_starts_with(line, "@flat_i_do_") && !irc_starts_with(line, "@flat_d_do_") {
+    return false
+  }
+  let mut i = prefix_len
+  while i < line.length() {
+    let c = line.code_unit_at(i)
+    if c < 48 || c > 57 {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+///|
 /// Build per-line RC expansion mask from reachable CFG loop membership,
-/// whole-function hot-callee override, and deterministic per-function site
-/// budget for large functions (`eff_insts > 128`).
+/// whole-function hot-callee override, optional hot-callee `@flat_i_do_`/
+/// `@flat_d_do_` override, and deterministic per-function site budget for
+/// large functions (`eff_insts > 128`).
 /// Returns `(expand_mask, selected_count)`.
 /// When `cfg.disable_cfg` is true, conservatively returns all-false (`selected_count = 0`).
 fn irc_build_expand_mask_code(
@@ -6465,8 +6500,10 @@ fn irc_build_expand_mask_code(
   cfg : IrcCfg,
   loop_info : IrcLoopInfo,
   expand_whole_fn : Bool,
+  expand_flat_rc : Bool,
   eff_insts : Int,
   large_fn_site_cap : Int,
+  flat_site_cap : Int,
 ) -> (Array[Bool], Int) {
   let n = code.length()
   let mask = Array::make(n, false)
@@ -6478,15 +6515,19 @@ fn irc_build_expand_mask_code(
   let cand_lines : Array[Int] = []
   let cand_ranks : Array[Int] = []
   let mut fixed_sel = 0
+  let mut flat_sel = 0
   let mut bi = 0
   while bi < nblk {
     let bs = cfg.blk_starts[bi]
     let be = cfg.blk_ends[bi]
     let is_cln_blk = bs < be && irc_starts_with(code[bs], "@cln_")
     let blk_reach = bi < loop_info.reachable.length() && loop_info.reachable[bi]
+    let blk_in_loop = bi < loop_info.in_loop.length() && loop_info.in_loop[bi]
+    let blk_in_cycle = bi < loop_info.in_any_cycle.length() && loop_info.in_any_cycle[bi]
+    let is_flat_blk = expand_flat_rc && !expand_whole_fn && !blk_in_cycle && bs < be && irc_is_flat_rc_label(code[bs])
     let want_blk = blk_reach &&
       !is_cln_blk &&
-      (expand_whole_fn || (bi < loop_info.in_loop.length() && loop_info.in_loop[bi]))
+      (expand_whole_fn || blk_in_loop || is_flat_blk)
     if want_blk {
       let blk_uncap = !need_cap ||
         (bi < loop_info.block_uncapped.length() && loop_info.block_uncapped[bi])
@@ -6503,7 +6544,12 @@ fn irc_build_expand_mask_code(
         if t.length() >= 20 && t.code_unit_at(0) == 99 {
           let kind = irc_match_rc_call(t)
           if kind != 0 && irc_is_valid_qbe_val(irc_extract_rc_arg(t)) {
-            if blk_uncap {
+            if is_flat_blk {
+              if flat_sel < flat_site_cap {
+                mask[li] = true
+                flat_sel = flat_sel + 1
+              }
+            } else if blk_uncap {
               mask[li] = true
               fixed_sel = fixed_sel + 1
             } else {
@@ -6519,7 +6565,7 @@ fn irc_build_expand_mask_code(
   }
   let total_cands = cand_lines.length()
   if total_cands == 0 {
-    return (mask, fixed_sel)
+    return (mask, fixed_sel + flat_sel)
   }
   if total_cands <= large_fn_site_cap {
     let mut ci = 0
@@ -6527,7 +6573,7 @@ fn irc_build_expand_mask_code(
       mask[cand_lines[ci]] = true
       ci = ci + 1
     }
-    return (mask, fixed_sel + total_cands)
+    return (mask, fixed_sel + flat_sel + total_cands)
   }
   // Deterministically select the `large_fn_site_cap` capped sites with smallest
   // `hot_rank` (tightest/innermost loop first), breaking ties by source order.
@@ -6551,7 +6597,7 @@ fn irc_build_expand_mask_code(
     mask[cand_lines[best_idx]] = true
     picked = picked + 1
   }
-  (mask, fixed_sel + picked)
+  (mask, fixed_sel + flat_sel + picked)
 }
 
 ///|
@@ -7068,6 +7114,12 @@ fn irc_expand_fn_body_mask_code(
 let IRC_MAX_HOT_CALLEE_INSTS : Int = 48
 
 ///|
+let IRC_MAX_HOT_CALLEE_FLAT_SITES : Int = 12
+
+///|
+let IRC_MAX_FLAT_CALLEE_HOPS : Int = 3
+
+///|
 struct IrcExpansion {
   fn_hdr : String
   fn_name : String
@@ -7076,6 +7128,7 @@ struct IrcExpansion {
   loop_info : IrcLoopInfo
   eff_insts : Int
   hot_self : Bool
+  has_flat_rc : Bool
 }
 
 ///|
@@ -7100,25 +7153,118 @@ fn irc_any_loop(info : IrcLoopInfo) -> Bool {
 }
 
 ///|
+/// Record a unique direct intra-module call edge into explicit caller/callee
+/// arrays for bounded transitive loop-callee flat-RC propagation.
+fn irc_push_call_edge(
+  caller : String,
+  callee : String,
+  seen_edges : Map[String, Bool],
+  edge_callers : Array[String],
+  edge_callees : Array[String],
+) -> Unit {
+  if caller.length() == 0 || callee.length() == 0 || callee == caller {
+    return
+  }
+  if !seen_edges.contains(callee) {
+    seen_edges.set(callee, true)
+    edge_callers.push(caller)
+    edge_callees.push(callee)
+  }
+}
+
+///|
+/// Extract unique direct intra-module call edges from a provably single-block
+/// no-RC function body (at most one entry label before any instruction, no
+/// `jmp`/`jnz`/`jtbl` branch to another block, and scanning stops at the first
+/// `ret`/`hlt`). Returns `false` when the body needs CFG reachability analysis
+/// so unreachable dead blocks never pollute call edges.
+fn irc_try_push_single_block_edges(
+  fn_name : String,
+  s : String,
+  start : Int,
+  ends : Array[Int],
+  edge_callers : Array[String],
+  edge_callees : Array[String],
+) -> Bool {
+  if fn_name.length() == 0 {
+    return true
+  }
+  let seen_edges : Map[String, Bool] = Map::new()
+  let local_callees : Array[String] = []
+  let mut seen_entry_label = false
+  let mut saw_inst = false
+  let mut lo = start
+  let mut line = 0
+  while line < ends.length() {
+    let end = ends[line]
+    let t = irc_trim_slice(s, lo, end)
+    if t.length() > 0 {
+      let c0 = t.code_unit_at(0)
+      if c0 == 64 {
+        if seen_entry_label || saw_inst {
+          return false
+        }
+        seen_entry_label = true
+      } else {
+        saw_inst = true
+        if (c0 == 114 && (t == "ret" || irc_has_kw_sep(t, "ret"))) ||
+          (c0 == 104 && t == "hlt") {
+          break
+        }
+        if c0 == 106 &&
+          (irc_has_kw_sep(t, "jmp") || irc_has_kw_sep(t, "jnz") || irc_has_kw_sep(t, "jtbl")) {
+          return false
+        }
+        if irc_range_has_call(s, lo, end) {
+          let callee = irc_extract_direct_call_target(t)
+          if callee.length() > 0 && callee != fn_name && !seen_edges.contains(callee) {
+            seen_edges.set(callee, true)
+            local_callees.push(callee)
+          }
+        }
+      }
+    }
+    lo = end + 1
+    line = line + 1
+  }
+  let mut i = 0
+  while i < local_callees.length() {
+    edge_callers.push(fn_name)
+    edge_callees.push(local_callees[i])
+    i = i + 1
+  }
+  true
+}
+
+///|
 /// Scan a function's pre-stripped `code` lines block-by-block to compute:
 /// - `eff_insts`: effective non-empty, non-comment, non-label instructions
 /// - `rc_count`: remaining valid `$pion_rc_inc`/`$pion_rc_dec` calls
 /// - `is_self_rec`: whether any reachable block directly calls `fn_name`
+/// - `has_flat_rc`: whether any reachable non-`@cln_` outside-loop
+///   `@flat_i_do_`/`@flat_d_do_` block contains a valid RC call
 /// - direct call targets appended to `loop_callees` (reachable hot loop blocks,
-///   when `!cfg.disable_cfg`).
+///   when `!cfg.disable_cfg`) and call edges appended to
+///   `edge_callers`/`edge_callees` (reachable blocks, for bounded hot-callee
+///   flat-RC propagation).
 fn irc_analyze_fn_body_code(
   fn_name : String,
   code : Array[String],
   cfg : IrcCfg,
   loop_info : IrcLoopInfo,
   loop_callees : Array[String],
-) -> (Int, Int, Bool) {
+  edge_callers : Array[String],
+  edge_callees : Array[String],
+) -> (Int, Int, Bool, Bool) {
   let seen_loop : Map[String, Bool] = Map::new()
+  let seen_edges : Map[String, Bool] = Map::new()
   let reachable = loop_info.reachable
   let in_loop = loop_info.in_loop
+  let in_any_cycle = loop_info.in_any_cycle
   let mut eff_insts = 0
   let mut rc_count = 0
   let mut is_self_rec = false
+  let mut has_flat_rc = false
   let nblk = cfg.blk_starts.length()
   let mut bi = 0
   while bi < nblk {
@@ -7126,6 +7272,8 @@ fn irc_analyze_fn_body_code(
     let be = cfg.blk_ends[bi]
     let blk_reach = !cfg.disable_cfg && bi < reachable.length() && reachable[bi]
     let blk_hot = blk_reach && bi < in_loop.length() && in_loop[bi]
+    let blk_in_cycle = blk_reach && bi < in_any_cycle.length() && in_any_cycle[bi]
+    let blk_flat = blk_reach && !blk_in_cycle && bs < be && irc_is_flat_rc_label(code[bs])
     let mut li = bs
     while li < be {
       let t = code[li]
@@ -7136,12 +7284,17 @@ fn irc_analyze_fn_body_code(
         if kind != 0 {
           if irc_is_valid_qbe_val(irc_extract_rc_arg(t)) {
             rc_count = rc_count + 1
+            if blk_flat {
+              has_flat_rc = true
+            }
           }
         } else if blk_reach && (c0 == 99 || c0 == 37) && t.contains("call") {
           let callee = irc_extract_direct_call_target(t)
           if callee.length() > 0 {
             if fn_name.length() > 0 && callee == fn_name {
               is_self_rec = true
+            } else {
+              irc_push_call_edge(fn_name, callee, seen_edges, edge_callers, edge_callees)
             }
             if blk_hot && !seen_loop.contains(callee) {
               seen_loop.set(callee, true)
@@ -7154,7 +7307,7 @@ fn irc_analyze_fn_body_code(
     }
     bi = bi + 1
   }
-  (eff_insts, rc_count, is_self_rec)
+  (eff_insts, rc_count, is_self_rec, has_flat_rc)
 }
 
 ///|
@@ -7395,8 +7548,8 @@ fn irc_process_ssa_metrics(
   // builds CFGs + compact hot-loop sets and collects intra-module call graph
   // + loop-call seeds; pass 2 emits the module with selective RC expansion.
   let st = irc_release_pass1(ssa, 0, n, disable_mask, metrics, 0)
-  let hot_names = irc_hot_callee_names(st.eff_names, st.eff_vals, st.loop_callees)
-  raw_start = irc_emit_mod_fns(ssa, st.mod_fns, irc_name_set(hot_names.to_imm()), 6, raw_start, out)
+  let hot = irc_hot_callee_plan(st.eff_names, st.eff_vals, st.loop_callees, st.edge_callers, st.edge_callees)
+  raw_start = irc_emit_mod_fns(ssa, st.mod_fns, irc_name_set(hot.hot), irc_name_set(hot.flat), 6, raw_start, out)
 
   if raw_start == 0 && n > 0 && ssa.code_unit_at(n - 1) == 10 {
     return ssa
@@ -7471,11 +7624,22 @@ fn irc_forward_inst_count(s : String, start : Int, ends : Array[Int]) -> Int {
 }
 
 ///|
+/// Module-wide loop-callee expansion plan returned by `irc_hot_callee_plan`:
+/// `hot` holds compact direct loop callees expanded as whole functions; `flat`
+/// holds bounded transitive loop callees whose reachable non-`@cln_` outside-
+/// loop `@flat_i_do_`/`@flat_d_do_` blocks are selectively expanded.
+pub struct IrcHotCallees {
+  hot : ImmArray[String]
+  flat : ImmArray[String]
+}
+
+///|
 /// Pass-1 results of `irc_release_range` over the function-aligned range
 /// `[lo, hi)` of a unit's release SSA: its RC-bearing functions (kept on the
 /// thread that built them), each analyzed function's effective instruction
-/// count in order, the direct callees of its hot loops in order, and (cut
-/// scan only) the cut points `irc_release_cuts` found.
+/// count in order, the direct callees of its hot loops in order, direct
+/// intra-module call edges (`edge_callers`/`edge_callees`), and (cut scan
+/// only) the cut points `irc_release_cuts` found.
 pub struct IrcRangeState {
   lo : Int
   hi : Int
@@ -7483,6 +7647,8 @@ pub struct IrcRangeState {
   eff_names : Array[String]
   eff_vals : Array[Int]
   loop_callees : Array[String]
+  edge_callers : Array[String]
+  edge_callees : Array[String]
   cuts : Array[Int]
 }
 
@@ -7515,6 +7681,8 @@ fn irc_release_pass1(
     eff_names: [],
     eff_vals: [],
     loop_callees: [],
+    edge_callers: [],
+    edge_callees: [],
     cuts: [],
   }
   let mod_fns = st.mod_fns
@@ -7679,9 +7847,7 @@ fn irc_release_pass1(
         continue
       }
       let has_rc = if fast_ls >= 0 { irc_range_has_pion_rc(ssa, body_start, body_end) } else { body_has_rc }
-      if !has_rc &&
-        (!irc_range_has_call(ssa, body_start, body_end) ||
-          (!track_metrics && !irc_range_has_jump(ssa, body_start, body_end))) {
+      if !has_rc && !irc_range_has_call(ssa, body_start, body_end) {
         pos = fn_end
         continue
       }
@@ -7693,7 +7859,15 @@ fn irc_release_pass1(
       let fn_name = irc_extract_fn_name(fn_hdr)
       if !has_rc {
         let count = if body_has_hash { -1 } else { irc_forward_inst_count(ssa, body_start, body_ends) }
-        if count >= 0 {
+        if count >= 0 &&
+          irc_try_push_single_block_edges(
+            fn_name,
+            ssa,
+            body_start,
+            body_ends,
+            st.edge_callers,
+            st.edge_callees,
+          ) {
           if track_metrics {
             metrics[1] = metrics[1] + body_lines.to_int64()
           }
@@ -7716,7 +7890,15 @@ fn irc_release_pass1(
           max_inner_loop_blocks,
           max_inner_loop_insts,
         )
-        let (eff_insts, _, _) = irc_analyze_fn_body_code(fn_name, body_code, cfg, loop_info, loop_callees)
+        let (eff_insts, _, _, _) = irc_analyze_fn_body_code(
+          fn_name,
+          body_code,
+          cfg,
+          loop_info,
+          loop_callees,
+          st.edge_callers,
+          st.edge_callees,
+        )
         if fn_name.length() > 0 {
           st.eff_names.push(fn_name)
           st.eff_vals.push(eff_insts)
@@ -7750,22 +7932,25 @@ fn irc_release_pass1(
         max_inner_loop_blocks,
         max_inner_loop_insts,
       )
-      let (eff_insts, rc_count, is_self_rec) = irc_analyze_fn_body_code(
+      let (eff_insts, rc_count, is_self_rec, has_flat_rc) = irc_analyze_fn_body_code(
         fn_name,
         cleaned_code,
         cfg,
         loop_info,
         loop_callees,
+        st.edge_callers,
+        st.edge_callees,
       )
       if fn_name.length() > 0 {
         st.eff_names.push(fn_name)
         st.eff_vals.push(eff_insts)
       }
       // Pass 2 can select only a compact hot callee, bounded recursion,
-      // or a loop site. Keep just the spans when cleanup alone changed text.
+      // a hot callee's `@flat_i_do_`/`@flat_d_do_` blocks, or a loop site.
+      // Keep just the spans when cleanup alone changed text.
       let hot_self = is_self_rec && eff_insts <= 128 && rc_count <= 8
       let can_expand = rc_count > 0 && !cfg.disable_cfg &&
-        (eff_insts <= IRC_MAX_HOT_CALLEE_INSTS || hot_self || irc_any_loop(loop_info))
+        (eff_insts <= IRC_MAX_HOT_CALLEE_INSTS || hot_self || has_flat_rc || irc_any_loop(loop_info))
       if !can_expand && clean.raw_starts.length() == body_lines {
         pos = fn_end
         continue
@@ -7779,6 +7964,7 @@ fn irc_release_pass1(
           loop_info: loop_info,
           eff_insts: eff_insts,
           hot_self: hot_self,
+          has_flat_rc: has_flat_rc,
         })
       } else {
         None
@@ -7802,37 +7988,102 @@ fn irc_release_pass1(
 
 ///|
 /// Propagates `called_in_loop` to direct compact intra-module callees
-/// (`eff_insts <= 48`) without expanding cold non-loop small functions:
-/// the hot callee names, from the pass-1 results of all ranges in order.
-pub fn irc_hot_callee_names(
+/// (`eff_insts <= 48`) without expanding cold non-loop small functions (`hot`),
+/// and propagates bounded transitive loop reachability (up to
+/// `IRC_MAX_FLAT_CALLEE_HOPS` hops via `edge_callers`/`edge_callees`) so pass
+/// 2 selectively expands only reachable outside-loop `@flat_i_do_`/`@flat_d_do_`
+/// blocks (`flat`).
+pub fn irc_hot_callee_plan(
   eff_names : Array[String],
   eff_vals : Array[Int],
   loop_callees : Array[String],
-) -> Array[String] {
+  edge_callers : Array[String],
+  edge_callees : Array[String],
+) -> IrcHotCallees {
+  if loop_callees.length() == 0 {
+    return IrcHotCallees::{ hot: [].to_imm(), flat: [].to_imm() }
+  }
   let fn_eff_insts : Map[String, Int] = Map::new()
   let mut ei = 0
   while ei < eff_names.length() {
     fn_eff_insts.set(eff_names[ei], eff_vals[ei])
     ei = ei + 1
   }
+  let adj : Map[String, Array[String]] = Map::new()
+  let mut edge_i = 0
+  while edge_i < edge_callers.length() && edge_i < edge_callees.length() {
+    let caller = edge_callers[edge_i]
+    let callee = edge_callees[edge_i]
+    if fn_eff_insts.contains(caller) && fn_eff_insts.contains(callee) {
+      match adj.get(caller) {
+        Some(list) => list.push(callee)
+        None => adj.set(caller, [callee])
+      }
+    }
+    edge_i = edge_i + 1
+  }
   let hot_callees : Map[String, Bool] = Map::new()
-  let names : Array[String] = []
+  let flat_dist : Map[String, Int] = Map::new()
+  let bfs : Array[String] = []
+  let bfs_dist : Array[Int] = []
+  let hot_names : Array[String] = []
+  let flat_names : Array[String] = []
   let mut li = 0
   while li < loop_callees.length() {
     let tgt = loop_callees[li]
-    if !hot_callees.contains(tgt) {
-      match fn_eff_insts.get(tgt) {
-        Some(insts) =>
-          if insts <= IRC_MAX_HOT_CALLEE_INSTS {
-            hot_callees.set(tgt, true)
-            names.push(tgt)
+    match fn_eff_insts.get(tgt) {
+      Some(insts) => {
+        if !hot_callees.contains(tgt) && insts <= IRC_MAX_HOT_CALLEE_INSTS {
+          hot_callees.set(tgt, true)
+          hot_names.push(tgt)
+        }
+        if !flat_dist.contains(tgt) {
+          flat_dist.set(tgt, 1)
+          bfs.push(tgt)
+          bfs_dist.push(1)
+          if insts > IRC_MAX_HOT_CALLEE_INSTS {
+            flat_names.push(tgt)
           }
-        None => ()
+        }
       }
+      None => ()
     }
     li = li + 1
   }
-  names
+  let mut qi = 0
+  while qi < bfs.length() {
+    let u = bfs[qi]
+    let d = bfs_dist[qi]
+    qi = qi + 1
+    if d >= IRC_MAX_FLAT_CALLEE_HOPS {
+      continue
+    }
+    match adj.get(u) {
+      Some(nexts) => {
+        let mut ni = 0
+        while ni < nexts.length() {
+          let v = nexts[ni]
+          if !flat_dist.contains(v) {
+            flat_dist.set(v, d + 1)
+            bfs.push(v)
+            bfs_dist.push(d + 1)
+            if !hot_callees.contains(v) {
+              match fn_eff_insts.get(v) {
+                Some(v_insts) =>
+                  if v_insts > IRC_MAX_HOT_CALLEE_INSTS {
+                    flat_names.push(v)
+                  }
+                None => ()
+              }
+            }
+          }
+          ni = ni + 1
+        }
+      }
+      None => ()
+    }
+  }
+  IrcHotCallees::{ hot: hot_names.to_imm(), flat: flat_names.to_imm() }
 }
 
 ///|
@@ -7848,11 +8099,19 @@ fn irc_name_set(names : ImmArray[String]) -> Map[String, Bool] {
 
 ///|
 /// Pass 2 of a range: the range's text with selective RC expansion of its
-/// functions, given every range's hot callees (`irc_hot_callee_names`).
-pub fn irc_release_emit_range(ssa : String, st : IrcRangeState, hot_names : ImmArray[String]) -> String {
+/// functions, given every range's hot-callee plan (`irc_hot_callee_plan`).
+pub fn irc_release_emit_range(ssa : String, st : IrcRangeState, hot : IrcHotCallees) -> String {
   let span = st.hi - st.lo
   let out = StringBuilder::with_capacity(span + span / 8)
-  let raw_start = irc_emit_mod_fns(ssa, st.mod_fns, irc_name_set(hot_names), 6, st.lo, out)
+  let raw_start = irc_emit_mod_fns(
+    ssa,
+    st.mod_fns,
+    irc_name_set(hot.hot),
+    irc_name_set(hot.flat),
+    6,
+    st.lo,
+    out,
+  )
   if raw_start < st.hi {
     out.write_substring(ssa, raw_start, st.hi)
   }
@@ -7894,6 +8153,7 @@ fn irc_emit_mod_fns(
   ssa : String,
   mod_fns : Array[IrcModFn],
   hot_callees : Map[String, Bool],
+  flat_callees : Map[String, Bool],
   large_fn_site_cap : Int,
   init_raw_start : Int,
   out : StringBuilder,
@@ -7907,16 +8167,38 @@ fn irc_emit_mod_fns(
       None => irc_emit_spans(ssa, mf.raw_starts, mf.raw_ends, out)
       Some(ex) => {
         let is_hot = ex.hot_self || (ex.fn_name.length() > 0 && hot_callees.contains(ex.fn_name))
+        let is_flat_hot = !is_hot &&
+          ex.has_flat_rc &&
+          ex.fn_name.length() > 0 &&
+          flat_callees.contains(ex.fn_name)
         let (expand_mask, sel_count) = irc_build_expand_mask_code(
           ex.code,
           ex.cfg,
           ex.loop_info,
           is_hot,
+          is_flat_hot,
           ex.eff_insts,
           large_fn_site_cap,
+          IRC_MAX_HOT_CALLEE_FLAT_SITES,
         )
         if sel_count > 0 && irc_within_inline_budget_mask_code(ex.fn_hdr, ex.code, expand_mask) {
           irc_expand_fn_body_mask_spans(ssa, mf.raw_starts, mf.raw_ends, ex.code, expand_mask, out)
+        } else if is_flat_hot && sel_count > 0 {
+          let (base_mask, base_sel) = irc_build_expand_mask_code(
+            ex.code,
+            ex.cfg,
+            ex.loop_info,
+            is_hot,
+            false,
+            ex.eff_insts,
+            large_fn_site_cap,
+            IRC_MAX_HOT_CALLEE_FLAT_SITES,
+          )
+          if base_sel > 0 && irc_within_inline_budget_mask_code(ex.fn_hdr, ex.code, base_mask) {
+            irc_expand_fn_body_mask_spans(ssa, mf.raw_starts, mf.raw_ends, ex.code, base_mask, out)
+          } else {
+            irc_emit_spans(ssa, mf.raw_starts, mf.raw_ends, out)
+          }
         } else {
           irc_emit_spans(ssa, mf.raw_starts, mf.raw_ends, out)
         }
