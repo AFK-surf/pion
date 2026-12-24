@@ -947,9 +947,14 @@ static struct {
  * from g_slab_vm so programs that never trim or read stats do not carry it. */
 static size_t g_slab_trim_live[PION_SLAB_CLASSES];
 #endif
-/* Bytes of medium blocks handed out by pion_med_alloc and not yet given back
- * to pion_med_free (a block in a thread's medium cache is not live). */
-static _Atomic(int64_t) g_med_live;
+/* Low 36 bits: 4 KiB units of medium blocks handed out by pion_med_alloc and not
+ * yet given back to pion_med_free (a block in a thread's medium cache is not
+ * live). High 28 bits: how many medium and larger blocks are live, so counting
+ * a medium block takes no second atomic. Neither field can overflow, even with
+ * PION_HEAP_MAX_MB=0: 2^36 units are the whole 48-bit address space, and 2^28
+ * blocks, each with a written header page, need 1 TiB of resident memory. */
+#define PION_LIVE_BIG_ONE ((uint64_t)1 << 36)
+static _Atomic(uint64_t) g_med_live;
 
 /* Strict-aliasing-safe intrusive freelist links in free slots (>= 32 B):
  * offset 0 chains slots inside a list; offset sizeof(void*) chains list heads
@@ -1888,12 +1893,12 @@ static PION_COLD PION_MINSIZE void *pion_med_alloc(uint32_t mcls) {
         pion_prof_on_reserved_add(sz);
 #endif
     }
-    atomic_fetch_add_explicit(&g_med_live, (int64_t)PION_MED_BASE_BYTES << mcls, memory_order_relaxed);
+    atomic_fetch_add_explicit(&g_med_live, PION_LIVE_BIG_ONE + ((uint64_t)1 << mcls), memory_order_relaxed);
     return mp;
 }
 
 static PION_COLD PION_MINSIZE void pion_med_free(void *ptr, uint32_t mcls, int is_frozen) {
-    atomic_fetch_sub_explicit(&g_med_live, (int64_t)PION_MED_BASE_BYTES << mcls, memory_order_relaxed);
+    atomic_fetch_sub_explicit(&g_med_live, PION_LIVE_BIG_ONE + ((uint64_t)1 << mcls), memory_order_relaxed);
     if (__builtin_expect(!atomic_load_explicit(&g_pion_mt, memory_order_relaxed) || !is_frozen, 1)) {
         PionSlabTLS *s = pion_slab_cur_checked();
         uint8_t max_c = (mcls < 3u) ? 16u : ((mcls < 6u) ? 4u : 2u);
@@ -2249,7 +2254,7 @@ done:
 PION_NOINLINE PION_COLD PION_MINSIZE void pion_rt_allocator_stats(int64_t *out, int32_t count) {
     if (!out || count <= 0) return;
 #if PION_USE_SLAB
-    int64_t vals[14];
+    int64_t vals[15];
     memset(vals, 0, sizeof(vals));
     slab_pages_lock();
     int main_active = 0;
@@ -2301,7 +2306,9 @@ PION_NOINLINE PION_COLD PION_MINSIZE void pion_rt_allocator_stats(int64_t *out, 
 #endif
     /* Same critical section as the live counts: trim advances it under the lock. */
     vals[6] = (int64_t)atomic_load_explicit(&g_slab_vm.trim_epoch, memory_order_relaxed);
-    vals[10] = atomic_load_explicit(&g_med_live, memory_order_relaxed);
+    uint64_t big = atomic_load_explicit(&g_med_live, memory_order_relaxed);
+    vals[10] = (int64_t)(big & (PION_LIVE_BIG_ONE - 1u)) * PION_MED_BASE_BYTES;
+    vals[14] = (int64_t)(big / PION_LIVE_BIG_ONE);
 #ifdef PION_LARGE_VM
     vals[11] = atomic_load_explicit(&g_lvm_live, memory_order_relaxed);
     for (uint32_t i = 0; i < PION_LVM_SLOTS && g_lvm[i].p; i++) {
@@ -2310,7 +2317,7 @@ PION_NOINLINE PION_COLD PION_MINSIZE void pion_rt_allocator_stats(int64_t *out, 
 #endif
     slab_pages_unlock();
     for (int32_t i = 0; i < count; ++i) {
-        out[i] = i < 14 ? vals[i] : 0;
+        out[i] = i < 15 ? vals[i] : 0;
     }
 #else
     memset(out, 0, (size_t)count * sizeof(int64_t));
@@ -2362,6 +2369,7 @@ static PION_NOINLINE PION_MINSIZE void *pion_slab_raw_alloc_slow(size_t bytes, i
     if (bytes <= PION_MED_MAX_BYTES) {
         return pion_med_alloc(pion_med_cls_for(bytes));
     }
+    atomic_fetch_add_explicit(&g_med_live, PION_LIVE_BIG_ONE, memory_order_relaxed);
 #endif
 #ifdef PION_LARGE_VM
     void *p = pion_large_vm_op(zero ? PION_LVM_OP_ALLOC_ZERO : PION_LVM_OP_ALLOC, bytes);
@@ -2433,6 +2441,7 @@ static PION_NOINLINE PION_MINSIZE void pion_slab_raw_free_slow(void *ptr, size_t
         pion_med_free(ptr, pion_med_cls_for(bytes), is_frozen);
         return;
     }
+    atomic_fetch_sub_explicit(&g_med_live, PION_LIVE_BIG_ONE, memory_order_relaxed);
 #else
     (void)bytes;
     (void)is_frozen;
@@ -2771,7 +2780,7 @@ static PION_NOINLINE PION_MINSIZE void pion_destroy_free_slow(PionHeader *hdr) {
     }
 #endif
 #if defined(PION_LARGE_VM)
-    pion_large_vm_free(hdr);
+    pion_slab_raw_free_slow(hdr, SIZE_MAX, 0);
 #elif defined(PION_TEST_NO_SLAB) || defined(PION_MODEL_CHECK) || (SIZE_MAX <= 0xFFFFFFFFu)
     pion_rt_free(hdr);
 #else
