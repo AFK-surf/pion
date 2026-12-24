@@ -731,3 +731,59 @@ test "weak: generic thread boundary visits repeated and growing nominal types" {
     None => assert_true(false, "missing inspect")
   }
 }
+
+///|
+test "weak: container summaries of declared types do not depend on the order they are asked for" {
+  let decls =
+    "struct Clean[T] { value : T, next : Option[Clean[T]] }\n" +
+    "struct Cell[T] { lock : Mutex[T] }\n" +
+    "enum Mid[T] { Empty, Held(Cell[T], Clean[T]) }\n" +
+    "struct Outer[T] { clean : Clean[Int], back : Option[Outer[T]], mid : Array[Mid[T]] }\n"
+  let clean = "fn clean[T](x : Clean[T]) -> Unit { ignore(x) }\n"
+  let outer = "fn outer[T](x : Outer[T]) -> Unit { ignore(x) }\n"
+  let arg = "fn arg[T](x : Clean[Clean[Cell[T]]]) -> Unit { ignore(x) }\n"
+  for src in [decls + clean + outer + arg, decls + outer + clean + arg, decls + arg + outer + clean] {
+    let cr = check_source_files_with_imports("sums", ["sums.pion"], [src], [], true)
+    assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+    for want in [("clean", 0), ("outer", 1), ("arg", 1)] {
+      let (name, n) = want
+      match cr.tc.fns.get(name) {
+        Some(f) => {
+          let ps = cr.tc.cross_params.get(span_key(f.decl.span)).unwrap_or([])
+          assert_true(ps.length() == n, name + " restricts " + ps.length().to_string() + " type parameters:\n" + src)
+        }
+        None => assert_true(false, "missing " + name)
+      }
+    }
+    assert_eq(cr.tc.no_shared_container_cache.get("Clean"), Some(true))
+    assert_eq(cr.tc.no_shared_container_cache.get("Outer"), Some(false))
+  }
+}
+
+///|
+test "weak: a clean declaration holding an unclean argument is walked in full" {
+  let decls =
+    #|struct B[U] { value : U }
+    #|struct A[U] { b : B[U] }
+    #|struct D[X, Y] { a : Option[A[D[Y, Y]]], e : Option[E[X, Int]] }
+    #|struct E[X, Y] { lock : Mutex[X], b : Option[B[D[Y, Y]]] }
+    #|struct Holder[X] { b : B[Mutex[X]] }
+    + "\n"
+  let good = decls + "fn inspect[T](x : (D[Int, T], E[Int, T], D[T, T])) -> Unit { ignore(x) }\n"
+  let cr = check_source_files_with_imports("walk", ["walk.pion"], [good], [], true)
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  match cr.tc.fns.get("inspect") {
+    Some(f) => {
+      let ps = cr.tc.cross_params.get(span_key(f.decl.span)).unwrap_or([])
+      assert_true(ps.length() == 1 && ps[0].name == "T" && !ps[0].opaque, "expected a visible-handle restriction for T")
+    }
+    None => assert_true(false, "missing inspect")
+  }
+  for want in [("(D[Int, Weak[T]], E[Int, Weak[T]], D[Weak[T], Weak[T]])", 1), ("Holder[Weak[T]]", 2)] {
+    let (ty, n) = want
+    let ds = wk_diags(decls + "fn bad[T](x : " + ty + ") -> Unit { ignore(x) }\n")
+    let js = check_result_to_json(ds)
+    assert_true(ds.length() == n, ty + ": " + js)
+    for d in ds { assert_true(d.code == "E_NOT_SEND" && d.line == 6, js) }
+  }
+}
