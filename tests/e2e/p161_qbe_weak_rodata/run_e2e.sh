@@ -9,6 +9,14 @@
 # 3. on the host, two objects defining the same weak literal link (text and
 #    --obj, with --gc-sections / -dead_strip) without a linker message into one
 #    copy that every code and data reference from both objects resolves to.
+# 4. shared string literals (`pion_str_h<32 hex>_hdr`) in object form: ELF pools
+#    them in SHF_MERGE sections, Mach-O names them linker-private, COFF gives the
+#    COMDAT a short name. Linked, equal contents share one address, contents that
+#    differ (in length only too) never do, no literal is named in the image, and
+#    `ld -r`, a linker that does not merge and objects that still name their
+#    literals (assembler text) all give a correct program. A writable object
+#    with a literal's name stays writable, and a function whose name only starts
+#    like one keeps it.
 set -eu
 
 QBE="${PION_QBE:-${1:-}}"
@@ -241,4 +249,152 @@ if [ "$OBJ_OK" = 1 ]; then
   link_run obj "$TMP_DIR/u_a.o" "$TMP_DIR/u_b.o"
   link_run mixed "$TMP_DIR/u_a.o" "$TMP_DIR/u_b.s"
 fi
-echo "PASS: p161_qbe_weak_rodata (parse + 7-target text / 5-target --obj linkage + host one-copy link: asm$([ "$OBJ_OK" = 1 ] && echo ', --obj, mixed'))"
+# 4. Shared string literals. `short` is padded to 40 bytes with and without a
+# trailing NUL of its own, `y` fills the largest ELF entry size and `long` is one
+# byte over it.
+python3 - "$TMP_DIR" <<'PY'
+import hashlib, sys
+d = sys.argv[1]
+lits = [b"", b"ab", b"ab\0", b"ab\0\0", b"abc", b"x" * 23, b"x" * 24, b"y" * 95, b"long" * 24]
+def key(x): return hashlib.sha256(x).hexdigest()[:32]
+def data(x):
+    body = "".join(f"b {c}, " for c in x)
+    return (f'weak section ".rodata" data $pion_str_h{key(x)}_hdr = align 8 '
+            f"{{ w 0, w 0, w 1, h 1, h 3, l 0, l {len(x)}, {body}b 0 }}\n")
+for side, order in (("a", range(len(lits))), ("b", reversed(range(len(lits))))):
+    out = ""
+    for i in order:
+        # A literal only this object has shifts the entries of the shared ones.
+        out += data(f"{side}{i}".encode()) + data(lits[i])
+    refs = ", ".join(f"l $pion_str_h{key(x)}_hdr + 24" for x in lits)
+    out += f"export data $tab_{side} = align 8 {{ {refs} }}\n"
+    for i, x in enumerate(lits):
+        out += (f"export function l $lit_{side}_{i}() {{\n@start\n"
+                f"\t%p =l add $pion_str_h{key(x)}_hdr, 24\n\tret %p\n}}\n")
+    open(f"{d}/s_{side}.ssa", "w").write(out)
+n = len(lits)
+c = "#include <stdio.h>\n#include <string.h>\n"
+for side in "ab":
+    c += f"extern const char *tab_{side}[{n}];\n" + "".join(f"const char *lit_{side}_{i}(void);\n" for i in range(n))
+c += "static const int len[] = {" + ", ".join(str(len(x)) for x in lits) + "};\n"
+# The contents minus one, so the driver itself holds no copy of them.
+c += "static const char *const want[] = {" + ", ".join('"' + "".join(f"\\{b + 1:03o}" for b in x) + '"' for x in lits) + "};\n"
+c += "int main(int argc, char **argv) {\n\tint one = argc < 2;\n\t(void)argv;\n"
+c += "\tconst char *p[2][" + str(n) + "] = {" + ", ".join("{" + ", ".join(f"lit_{s}_{i}()" for i in range(n)) + "}" for s in "ab") + "};\n"
+c += """	for (int s = 0; s < 2; s++)
+		for (int i = 0; i < N; i++) {
+			const char *q = p[s][i];
+			if (q != (s ? tab_b : tab_a)[i] || *(const long long *)q != len[i] || q[8 + len[i]] != 0) goto bad;
+			for (int k = 0; k < len[i]; k++)
+				if ((char)(q[8 + k] + 1) != want[i][k]) goto bad;
+			for (int t = 0; t < 2; t++)
+				for (int j = 0; j < N; j++)
+					if (i == j ? one && q != p[t][j] : q == p[t][j]) goto bad;
+			continue;
+		bad:
+			printf("FAIL: literal %d of object %d at %p\\n", i, s, (const void *)q);
+			return 1;
+		}
+	return 0;
+}
+""".replace("N", str(n))
+open(f"{d}/s_drv.c", "w").write(c)
+PY
+for t in amd64_sysv arm64 arm64_apple amd64_win arm64_win; do
+  "$QBE" -t "$t" --obj -o "$TMP_DIR/s_a_$t.o" "$TMP_DIR/s_a.ssa"
+done
+python3 - "$TMP_DIR" <<'PY'
+import hashlib, struct, sys
+d = sys.argv[1]
+DIGITS = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz$_"
+def obj(t): return open(f"{d}/s_a_{t}.o", "rb").read()
+def need(ok, msg):
+    if not ok: sys.exit(f"FAIL: p161 literals {msg}")
+for t in ("amd64_sysv", "arm64"):
+    b = obj(t)
+    shoff, = struct.unpack_from("<Q", b, 0x28)
+    shnum, = struct.unpack_from("<H", b, 0x3c)
+    secs = [struct.unpack_from("<IIQQQQIIQQ", b, shoff + i * 64) for i in range(shnum)]
+    pools = {i: s for i, s in enumerate(secs) if s[2] & 0x10}
+    need(sorted(s[9] for s in pools.values()) == [40, 56, 64, 128], f"{t} entry sizes")
+    for i, s in pools.items():
+        need(s[1] == 1 and s[2] == 0x12 and s[5] % s[9] == 0 and s[8] == 8, f"{t} pool section {s}")
+        need(not any(r[1] == 4 and r[7] == i for r in secs), f"{t} relocation in a pool")
+    # Only the literal over the largest entry size keeps its name.
+    need(b.count(b"pion_str_h") == 2, f"{t} literal names")
+for t in ("arm64_apple",):
+    b = obj(t)
+    need(b.count(b"\0lpion_str_h") == 18 and b.count(b"pion_str_h") == 18, f"{t} literal names")
+for t in ("amd64_win", "arm64_win"):
+    b = obj(t)
+    names = [x for x in b.split(b"\0") if x.startswith(b".s")]
+    k = int.from_bytes(hashlib.sha256(b"ab").digest()[:16], "big") << 4
+    ab = b".s" + bytes(DIGITS[k >> 6 * i & 63] for i in reversed(range(22)))
+    need(b"pion_str_h" not in b and len(set(names)) == len(names) == 18 and ab in names, f"{t} literal names")
+PY
+lit_link() {
+  label=$1 arg=$2
+  shift 2
+  cc "$TMP_DIR/s_drv.c" "$@" $GC -o "$TMP_DIR/s_$label" 2> "$TMP_DIR/ld_$label.txt" && [ ! -s "$TMP_DIR/ld_$label.txt" ] || {
+    echo "FAIL: p161 literals, $label link:" >&2
+    cat "$TMP_DIR/ld_$label.txt" >&2
+    exit 1
+  }
+  "$TMP_DIR/s_$label" $arg || { echo "FAIL: p161 literals, $label run" >&2; exit 1; }
+}
+LIT=""
+if [ "$OBJ_OK" = 1 ]; then
+  "$QBE" --obj-batch "$TMP_DIR/s_a.ssa" "$TMP_DIR/s_a.o" "$TMP_DIR/s_b.ssa" "$TMP_DIR/s_b.o"
+  "$QBE" -o "$TMP_DIR/s_b.s" "$TMP_DIR/s_b.ssa"
+  lit_link lit "" "$TMP_DIR/s_a.o" "$TMP_DIR/s_b.o"
+  names=$(python3 -c 'import sys; print(open(sys.argv[1],"rb").read().count(b"pion_str_h"))' "$TMP_DIR/s_lit")
+  case "$(uname -s)" in Darwin) want=0 ;; *) want=1 ;; esac
+  [ "$names" -le "$want" ] || { echo "FAIL: p161 literals: $names literal names in the image, want at most $want" >&2; exit 1; }
+  ar rcs "$TMP_DIR/libs_b.a" "$TMP_DIR/s_b.o"
+  lit_link archive "" "$TMP_DIR/s_a.o" "$TMP_DIR/libs_b.a"
+  # Not merged: two copies of a literal are allowed, a wrong one is not.
+  lit_link named x "$TMP_DIR/s_a.o" "$TMP_DIR/s_b.s"
+  ld -r -o "$TMP_DIR/s_r.o" "$TMP_DIR/s_a.o" "$TMP_DIR/s_b.o"
+  lit_link relocatable x "$TMP_DIR/s_r.o"
+  # Neither is a shared literal: writable data, and a function `b` only names.
+  # A real literal of the same size comes first, so it would set the section.
+  W='$pion_str_h0123456789abcdef0123456789abcdef_hdr'
+  cat > "$TMP_DIR/w_a.ssa" <<SSA
+weak section ".rodata" data \$pion_str_h00000000000000000000000000000000_hdr = align 8 { w 0, w 0, w 1, h 1, h 3, l 0, l 7, b "literal", b 0 }
+weak data $W = align 8 { w 0, w 0, w 1, h 1, h 3, l 0, l 7, b "mutable", b 0 }
+weak function w \$pion_str_helper() {
+@start
+	ret 37
+}
+export function w \$wr_a() {
+@start
+	storew 5, $W
+	%r =w call \$pion_str_helper()
+	ret %r
+}
+SSA
+  cat > "$TMP_DIR/w_b.ssa" <<SSA
+weak section ".rodata" data \$pion_str_h00000000000000000000000000000000_hdr = align 8 { w 0, w 0, w 1, h 1, h 3, l 0, l 7, b "literal", b 0 }
+weak data $W = align 8 { w 0, w 0, w 1, h 1, h 3, l 0, l 7, b "mutable", b 0 }
+export function w \$wr_b() {
+@start
+	%v =w loadw $W
+	%r =w call \$pion_str_helper()
+	%s =w add %v, %r
+	ret %s
+}
+SSA
+  printf 'int wr_a(void), wr_b(void);\nint main(void) { return wr_a() == 37 && wr_b() == 42 ? 0 : 1; }\n' > "$TMP_DIR/w_drv.c"
+  "$QBE" --obj-batch "$TMP_DIR/w_a.ssa" "$TMP_DIR/w_a.o" "$TMP_DIR/w_b.ssa" "$TMP_DIR/w_b.o"
+  cc "$TMP_DIR/w_drv.c" "$TMP_DIR/w_a.o" "$TMP_DIR/w_b.o" $GC -o "$TMP_DIR/w_run" && "$TMP_DIR/w_run" || {
+    echo "FAIL: p161 literal-like names: writable data or function" >&2
+    exit 1
+  }
+  LIT=", shared literals: objects, archive, named + pooled, ld -r, literal-like names"
+  if [ "$(uname -s)" != Darwin ] && command -v ld.lld >/dev/null 2>&1; then
+    lit_link lld "" -fuse-ld=lld "$TMP_DIR/s_a.o" "$TMP_DIR/s_b.o"
+    lit_link lld_O0 x -fuse-ld=lld -Wl,-O0 "$TMP_DIR/s_a.o" "$TMP_DIR/s_b.o"
+    LIT="$LIT, lld, lld -O0"
+  fi
+fi
+echo "PASS: p161_qbe_weak_rodata (parse + 7-target text / 5-target --obj linkage + host one-copy link: asm$([ "$OBJ_OK" = 1 ] && echo ', --obj, mixed')$LIT)"

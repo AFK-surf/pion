@@ -590,6 +590,20 @@ obj_is_literal_label(const char *name)
 	return end != digits && (header ? strcmp(end, "_hdr") == 0 : *end == 0);
 }
 
+/* A string literal shared across objects by content: `pion_str_h<32 hex>_hdr`. */
+int
+obj_is_weak_str_name(const char *name)
+{
+	return strncmp(name, "pion_str_h", 10) == 0 &&
+		strspn(name + 10, "0123456789abcdef") == 32 && strcmp(name + 42, "_hdr") == 0;
+}
+
+int
+obj_is_weak_str(const ObjSym *e)
+{
+	return e->defined && e->is_weak && e->st_type == STT_OBJECT && obj_is_weak_str_name(e->name);
+}
+
 void
 obj_emit_ascii_str(ObjBuf *b, const char *s)
 {
@@ -709,11 +723,56 @@ elf_set_shndx(Elf64_Sym *es, uint32_t *xshndx, uint32_t out_idx, uint32_t sidx)
 	}
 }
 
+/* Move the shared string literals into one SHF_MERGE section per entry size, so
+ * the linker folds equal contents without a global name per literal. An entry
+ * is the whole object, zero padded: its header holds the byte length, so two
+ * different strings never pad to equal bytes. References keep a named local
+ * symbol (`.L`, dropped at link): with a section symbol the linker would take
+ * the addend for the entry. One entry size per 8 bytes, as the literals were
+ * aligned anyway; each size costs a linker pass, so the few longer literals
+ * stay weak. */
+enum { StrEntMax = 128, NStrEnt = StrEntMax / 8 };
+
+static void
+elf_pool_strs(ObjSec *secs, ObjSym *syms, size_t nsyms, ObjBuf pool[NStrEnt])
+{
+	ObjSec *into[NStrEnt] = { 0 };
+	for (ObjSym *e = syms; e < &syms[nsyms]; e++) {
+		if (!obj_is_weak_str(e))
+			continue;
+		ObjSec *s = &secs[e->sec_idx];
+		if ((s->flags & (SHF_WRITE | SHF_EXECINSTR)) || !s->size || s->size > StrEntMax ||
+		    s->nrelocs || s->align != 8 || e->value != 0 ||
+		    e->size != s->size || s->buf->len != s->size)
+			continue;
+		size_t c = (s->size - 1) / 8, ent = (c + 1) * 8;
+		e->value = pool[c].len;
+		obj_buf_put(&pool[c], s->buf->data, s->buf->len);
+		obj_buf_put_zeros(&pool[c], ent - s->size);
+		s->size = 0;
+		s->has_sym = 0;
+		if (!into[c]) {
+			into[c] = s;
+			s->name = ".rodata.pion_str";
+			s->buf = &pool[c];
+			s->flags |= SHF_MERGE;
+			s->entsize = ent;
+		}
+		into[c]->size = pool[c].len;
+		e->sec_idx = (int)(into[c] - secs);
+		e->is_weak = 0;
+		e->name = ".L";
+	}
+}
+
 void
 obj_elf_finish(FILE *outf, uint16_t e_machine, int text_sec_idx, int use_map_syms,
 	uint32_t call_reloc1, uint32_t call_reloc2,
-	const ObjSec *secs, size_t nsecs, const ObjSym *syms, size_t nsyms)
+	ObjSec *secs, size_t nsecs, ObjSym *syms, size_t nsyms)
 {
+	ObjBuf pool[NStrEnt] = { { 0 } };
+	elf_pool_strs(secs, syms, nsyms, pool);
+
 	typedef struct {
 		uint32_t out_shndx;
 		uint32_t sh_name_off;
@@ -1049,6 +1108,7 @@ obj_elf_finish(FILE *outf, uint16_t e_machine, int text_sec_idx, int use_map_sym
 		sh.sh_offset = lay[i].fileoff;
 		sh.sh_size = s->size;
 		sh.sh_addralign = s->align ? s->align : 1;
+		sh.sh_entsize = s->entsize;
 		obj_buf_put(&out, &sh, sizeof sh);
 	}
 
@@ -1137,6 +1197,8 @@ obj_elf_finish(FILE *outf, uint16_t e_machine, int text_sec_idx, int use_map_sym
 	free(order);
 	free(old_to_new);
 	free(lay);
+	for (int c = 0; c < NStrEnt; c++)
+		free(pool[c].data);
 }
 
 static void
@@ -1145,8 +1207,24 @@ coff_emit_sym_ent(ObjBuf *sym_buf, int is_bigobj, const ObjSym *e,
 {
 	uint8_t name8[8];
 	const char *cname = e->name;
-	char lbuf[16];
-	if (sec_num != 0 && !obj_sym_is_global(e) && e->st_type == STT_OBJECT &&
+	char lbuf[32];
+	if (obj_is_weak_str(e)) {
+		/* COMDAT needs a global name: `.s` + the 128-bit key, 6 bits a digit. */
+		static const char dig[] =
+			"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz$_";
+		char *p = lbuf;
+		uint32_t acc = 0, bits = 0;
+		*p++ = '.';
+		*p++ = 's';
+		for (const char *h = e->name + 10; h < e->name + 42; h++) {
+			acc = acc << 4 | (uint32_t)(*h <= '9' ? *h - '0' : *h - 'a' + 10);
+			for (bits += 4; bits >= 6; bits -= 6)
+				*p++ = dig[acc >> (bits - 6) & 63];
+		}
+		*p++ = dig[acc << (6 - bits) & 63];
+		*p = 0;
+		cname = lbuf;
+	} else if (sec_num != 0 && !obj_sym_is_global(e) && e->st_type == STT_OBJECT &&
 	    obj_is_literal_label(e->name)) {
 		snprintf(lbuf, sizeof lbuf, ".L%u", (*lit_seq)++);
 		cname = lbuf;
