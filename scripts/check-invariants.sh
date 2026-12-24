@@ -52,7 +52,11 @@ TRACKED_ARTIFACT_RE = re.compile(r"\.(?:obj|o|a|lib|exe|dll|so|dylib|pdb)$", re.
 # binary fixtures), each with the reason. Empty today.
 ALLOWED_TRACKED_ARTIFACTS: dict[str, str] = {}
 
-MAX_PIONC_BYTES = 10 * 1024 * 1024  # 10 MB runaway code-bloat ceiling
+# 10 MB runaway code-bloat ceiling. It gates the self-hosted compiler CI bootstraps (a dev build);
+# the packaged `--release` pionc is larger and only reported, against the same figure, by
+# PIONC_SIZE_LIMIT in scripts/build-pionc-release.sh: change both together.
+MAX_PIONC_BYTES = 10 * 1024 * 1024
+LOW_PIONC_HEADROOM_WARN = 1024 * 1024  # Non-fatal [WARN] when a compiler binary has headroom < 1 MiB
 # Match within one directory so splits stay charged to their family.
 HOTSPOT_LIMITS = {
     "cli/native_link*.pion": 9654,
@@ -62,6 +66,9 @@ HOTSPOT_LIMITS = {
     "core/sig_p2.pion": 9750,
     "core/sig_p3.pion": 8640,
     "core/sig*.pion": 26950,
+    "core/types*.pion": 50000,
+    "core/verify*.pion": 4200,
+    "core/weak*.pion": 3400,
 }
 
 MAX_PIR_TOTAL_LOC = 22000         # P5 bounded-retirement ceiling across all non-test pir_*.pion
@@ -92,11 +99,12 @@ def _check_loc_budget(
     errors: list[str],
     warnings: list[str],
     strict_lt: bool = False,
+    low_headroom: int = LOW_HEADROOM_WARN,
 ) -> None:
     if (val >= limit) if strict_lt else (val > limit):
         errors.append(err_msg)
-    elif limit - val < LOW_HEADROOM_WARN:
-        warnings.append(f"{label} headroom < {LOW_HEADROOM_WARN} ({val} / {limit}, headroom={limit - val})")
+    elif limit - val < low_headroom:
+        warnings.append(f"{label} headroom < {low_headroom} ({val} / {limit}, headroom={limit - val})")
 
 
 CLI_SIG_WRITE_RE = re.compile(r"drv_write_cas_text_atomic\(\s*world\s*,\s*[A-Za-z_.]*(sig|stub)_path\b")
@@ -1097,10 +1105,12 @@ def sh_func_env_leak_self_test() -> list:
     return errs
 
 
-def check_repo(repo_root: str, out_dir: str = "", warnings: list[str] | None = None) -> list[str]:
+def check_repo(repo_root: str, out_dir: str = "", warnings: list[str] | None = None, notes: list[str] | None = None) -> list[str]:
     errors: list[str] = []
     if warnings is None:
         warnings = []
+    if notes is None:
+        notes = []
 
     # 1. Pure-Pion compiler source tree: no MoonBit/Rust/LLVM files or refs.
     comp_dir = os.path.join(repo_root, "compiler", "src")
@@ -1245,10 +1255,21 @@ def check_repo(repo_root: str, out_dir: str = "", warnings: list[str] | None = N
             if os.path.isfile(p):
                 found_compiler = True
                 sz = os.path.getsize(p)
-                if sz >= MAX_PIONC_BYTES:
-                    errors.append(
-                        f"[size-budget] {p} is {sz} bytes (limit < {MAX_PIONC_BYTES} bytes)"
-                    )
+                left = MAX_PIONC_BYTES - sz
+                notes.append(
+                    f"[size-budget] {cand}: {sz} bytes, limit < {MAX_PIONC_BYTES}, "
+                    f"headroom {left} bytes ({left / MAX_PIONC_BYTES:.1%})"
+                )
+                _check_loc_budget(
+                    f"[size-budget] {p}",
+                    sz,
+                    MAX_PIONC_BYTES,
+                    f"[size-budget] {p} is {sz} bytes (limit < {MAX_PIONC_BYTES} bytes)",
+                    errors,
+                    warnings,
+                    strict_lt=True,
+                    low_headroom=LOW_PIONC_HEADROOM_WARN,
+                )
         if not found_compiler:
             errors.append(
                 f"[size-budget] no compiler binary found in {out_dir} "
@@ -1547,6 +1568,30 @@ def run_self_test() -> int:
             print("FAIL self-test: clean repo had errors:", errs, file=sys.stderr)
             return 1
 
+        # Compiler size: headroom of exactly 1 MiB is quiet, 1 byte less warns, the limit
+        # itself fails; every case prints its figures.
+        pionc_f = os.path.join(tmp, "out", "pionc_linux")
+        for size, n_warn, n_err, figures in (
+            (9437184, 0, 0, "9437184 bytes, limit < 10485760, headroom 1048576 bytes (10.0%)"),
+            (9437185, 1, 0, "9437185 bytes, limit < 10485760, headroom 1048575 bytes (10.0%)"),
+            (10485759, 1, 0, "10485759 bytes, limit < 10485760, headroom 1 bytes (0.0%)"),
+            (10485760, 0, 1, "10485760 bytes, limit < 10485760, headroom 0 bytes (0.0%)"),
+        ):
+            os.truncate(pionc_f, size)
+            warns: list[str] = []
+            notes: list[str] = []
+            errs = check_repo(tmp, os.path.join(tmp, "out"), warnings=warns, notes=notes)
+            got_warns = [w for w in warns if w.startswith("[size-budget]")]
+            if (
+                len(got_warns) != n_warn
+                or len(errs) != n_err
+                or any(f"pionc_linux is {size} bytes (limit < 10485760 bytes)" not in e for e in errs)
+                or notes != [f"[size-budget] pionc_linux: {figures}"]
+            ):
+                print(f"FAIL self-test: pionc of {size} bytes: errs={errs} warns={got_warns} notes={notes}", file=sys.stderr)
+                return 1
+        os.truncate(pionc_f, 100000)
+
         # Exercise both split files and test exclusions at the family limits.
         os.makedirs(os.path.join(tmp, "compiler", "src", "cli"), exist_ok=True)
         for pattern, files in (
@@ -1555,6 +1600,9 @@ def run_self_test() -> int:
             ("core/sig_p3.pion", {"core/sig_p3.pion": 8640}),
             ("core/sig*.pion", {"core/sig.pion": 8000, "core/sig_p2.pion": 9500, "core/sig_p3.pion": 8400,
                                 "core/sig_extra.pion": 1050, "core/sig_test.pion": 1}),
+            ("core/types*.pion", {"core/types.pion": 30000, "core/types_p2.pion": 20000, "core/types_test.pion": 1}),
+            ("core/verify*.pion", {"core/verify.pion": 4000, "core/verify_p2.pion": 200, "core/verify_test.pion": 1}),
+            ("core/weak*.pion", {"core/weak.pion": 3000, "core/weak_p2.pion": 400, "core/weak_test.pion": 1}),
         ):
             paths = []
             for name, count in files.items():
@@ -1905,7 +1953,7 @@ def run_self_test() -> int:
         for e in seam_errs:
             print("FAIL self-test: " + e, file=sys.stderr)
         return 1
-    print("[PASS] check-invariants.sh --self-test (clean + 5 indexed tables + ss names: 3 violations + 7 hotspot LOC boundaries + 13 violation gates + borrow cert bridge: 13 violations, 2 accepted forms + cli seams: 14 violations, 7 accepted forms + cas class: 12 violations + tmp names: 5 violations + pionc build: 4 violations + size rows: 7 violations + trap exec: 5 violations + sh func env leak: 22 violations + rc stubs: 7 violations + rc stubs x64: 12 violations)")
+    print("[PASS] check-invariants.sh --self-test (clean + 5 indexed tables + ss names: 3 violations + 10 hotspot LOC boundaries + 4 pionc size boundaries + 13 violation gates + borrow cert bridge: 13 violations, 2 accepted forms + cli seams: 14 violations, 7 accepted forms + cas class: 12 violations + tmp names: 5 violations + pionc build: 4 violations + size rows: 7 violations + trap exec: 5 violations + sh func env leak: 22 violations + rc stubs: 7 violations + rc stubs x64: 12 violations)")
     return 0
 
 
@@ -1932,7 +1980,10 @@ def main(argv: list[str]) -> int:
     if not repo_root:
         repo_root = os.getcwd()
     warnings: list[str] = []
-    errs = check_repo(repo_root, out_dir, warnings=warnings)
+    notes: list[str] = []
+    errs = check_repo(repo_root, out_dir, warnings=warnings, notes=notes)
+    for n in notes:
+        print(n)
     for w in warnings:
         print(f"[WARN] {w}", file=sys.stderr)
     if errs:
