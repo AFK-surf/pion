@@ -488,8 +488,9 @@ int32_t pion_fs_std_read(int64_t h, void *buf, int32_t max_bytes, char *err_buf,
     return (int32_t)got;
 }
 
-/* The File is non-Send. Windows synchronous handles advance even for
- * OVERLAPPED offsets, so restore the cursor before returning on either path. */
+/* Windows synchronous handles advance even for OVERLAPPED offsets, so restore
+ * the cursor before returning on either path. `fs.pion` runs these calls one
+ * at a time per File, or one would save the cursor another has moved. */
 int32_t pion_fs_std_io_at(int64_t h, int64_t offset, void *buf, int32_t len, int32_t writing,
                            char *err_buf, int32_t err_cap) {
     LARGE_INTEGER zero = {0}, saved;

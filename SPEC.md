@@ -5461,7 +5461,7 @@ each has `*_test.pion` tests and is `pionc fmt --check` clean.
     Pure `is_name_surrogate(m : Metadata) -> Bool` tests bit `0x20000000` of the tag.
     `is_dir_entry` tests `FILE_ATTRIBUTE_DIRECTORY`, including directory symlinks and junctions that `lstat` reports as `Symlink`. On POSIX it means `kind == Dir`.
     `OpenOptions { read, write, append, truncate, create, create_new : Bool, mode : Int, nofollow, nonblock : Bool }` with `open_options()` = read-only, `mode = MODE_FILE` (customize with `OpenOptions::{ ..open_options(), write: true }`);
-    `File { path : String }` (opaque handle, copies share it);
+    `File { path : String }` (opaque handle, copies share it, `Send`);
     `ReadChunk` (`Data(Bytes)` / `Eof`);
     `Whence` (`Start` / `Current` / `End`);
     `DirEntry { name, kind }`;
@@ -5504,6 +5504,21 @@ each has `*_test.pion` tests and is `pionc fmt --check` clean.
     negative size `Err`). `sync(w, f)` (`fsync` / `FlushFileBuffers`). `file_metadata(w, f) -> Result[Metadata, IoError]` (`fstat` / `GetFileInformationByHandle`). `close(w, f) -> Result[Unit, IoError]` is idempotent across copies (`is_closed(f) -> Bool`);
     every other call on a closed `File` is `Err`. POSIX `close` is never retried after `EINTR` (the descriptor is already released);
     Windows first drops this handle's lock (`UnlockFileEx`) because the OS may release the locks of a closed handle lazily.
+  - Threads: `File` and `Dir` are `Send`, and any number of threads may use and close one handle at the same time.
+    A call never reaches another file through a number the OS reused: the handle stays open until every call that was using it has returned.
+    `close` neither waits for calls in flight on other threads nor wakes them.
+    With none in flight it closes the handle and returns its error, as on one thread.
+    Otherwise it returns `Ok`, `is_closed` is `true` and later calls are `InvalidInput` from then on, and the last call in flight closes the handle when it returns.
+    An error of that deferred close is dropped, so call `sync` first when it matters.
+    `close` never releases the handle's locks before that last call returns.
+    They can still go earlier by other means: an `unlock` on another thread, or, for POSIX record locks, closing any other descriptor of the same file in this process.
+    A call blocked on another thread (`read` on a pipe, `lock`, `lock_range`) keeps waiting after `close`.
+    When it completes, a read or write returns its result.
+    A lock call that acquires its lock only to find the `File` closed returns `InvalidInput`, and the lock is released with the handle; an error of the OS is reported as it is.
+    Of several concurrent `close` calls one closes the handle and the others return `Ok`.
+    The cursor is shared: each cursor call is safe, but which thread gets which bytes is unspecified, so threads use `read_at` / `write_at`.
+    On Windows positioned calls on one `File` run one at a time, since each moves the cursor and puts it back, and a cursor call at the same time as a positioned one may see the moved cursor.
+    The recorded state of `lock` / `unlock` is per handle, so a thread may release a lock that another took.
   - `sync_full(w, f) -> Result[Unit, IoError]` requests a device-cache flush with `fcntl(F_FULLFSYNC)` on macOS and iOS.
     On `ENOTSUP`, `EINVAL`, `ENODEV` or `ENOTTY` it falls back to `fsync`; other errors are propagated.
     Other POSIX platforms use `fsync` and Windows uses `FlushFileBuffers`, as in `sync`.
@@ -5520,6 +5535,7 @@ each has `*_test.pion` tests and is `pionc fmt --check` clean.
     `open_subdir(w, d, name)` opens a child under the same final-link rule.
     `Dir` is opaque and explicitly closed like `File`.
     `dir_close(w, d)` is idempotent across copies, and all other operations on a closed directory return `InvalidInput`.
+    Across threads it follows the rules of `close`; listings of one `Dir` run one at a time.
     Already opened children remain usable.
     POSIX resolves names relative to the descriptor even across renames.
     Windows retains directory handles up the opened chain without delete sharing and uses resolved extended paths.
@@ -5682,7 +5698,7 @@ each has `*_test.pion` tests and is `pionc fmt --check` clean.
     if that removal fails too, the error keeps the first failure's kind and its message names the temporary left behind;
     if only the final directory flush fails, the new content is in place and the `Err` says so.
     `atomic_abort` is idempotent and `Ok` after a commit (so it can run on every exit path);
-    a second `atomic_commit`, one after `atomic_abort`, or one after the caller closed `af.file` is `InvalidInput` (and removes the temporary). An `AtomicFile` dropped without commit or abort — or a process that dies before either — leaves its temporary behind.
+    a second `atomic_commit`, one after `atomic_abort`, one after the caller closed `af.file`, or one while another thread is in a call on `af.file` is `InvalidInput` (and removes the temporary). An `AtomicFile` dropped without commit or abort — or a process that dies before either — leaves its temporary behind.
     `is_atomic_temp(name) -> Bool` (pure) tells whether a file name (a last component, as `read_dir` gives it) is such a temporary;
     generation and recognition share one definition in `fs.pion` (`atomic_temp_name`, round-trip tested). There is deliberately no function that deletes them: another process may be writing that very file, and only the caller can tell it is abandoned (older than any write could take, or no writer can exist because the caller holds the lock all its writers take);
     the doc comment of `is_atomic_temp` gives the recommended start-up cleanup (filter `read_dir` with `is_atomic_temp`, remove those older than a bound, under the program's own lock). `write_atomic(w, path, data : Bytes) -> Result[Unit, IoError]` (Go `google/renameio`, Rust `tempfile::persist`) is exactly `atomic_create` + one `write_all` + `atomic_commit` (`atomic_abort` when the write fails). The final rename is `rename`'s handle rename on the temporary's own handle (so nothing can swap the temporary between its last write and the rename), with the same replace semantics.

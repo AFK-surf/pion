@@ -3917,3 +3917,466 @@ test "scratch buffers alternate failures and successes across threads" (w : Worl
   })
   must(remove_all(w, root), "cleanup")
 }
+
+// ---- one handle used by several threads -------------------------------------
+
+/// Lets a condition another thread is about to make true become true.
+fn await_users(users : AtomicInt, n : Int) -> Unit {
+  while users.load() != n {
+    ()
+  }
+}
+
+/// The numbers the next `n` opens get: the lowest free ones on POSIX, so they
+/// are the same before and after a test that closed everything it opened.
+fn next_handles(w : World, path : String, n : Int) -> String {
+  let fs = []
+  let out = StringBuilder()
+  let mut i = 0
+  while i < n {
+    let f = must(open_read(w, path), "open")
+    out.write_string(" " + f.handle.to_string())
+    fs.push(f)
+    i = i + 1
+  }
+  for f in fs {
+    must(close(w, f), "close")
+  }
+  out.to_string()
+}
+
+fn all_bytes(b : Bytes, n : Int, c : Byte) -> Bool {
+  let mut i = 0
+  while i < n {
+    if b[i] != c {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+fn bytes_of(n : Int, c : Byte) -> Bytes {
+  let b = Bytes::new(n)
+  let mut i = 0
+  while i < n {
+    b[i] = c
+    i = i + 1
+  }
+  b
+}
+
+struct FilePool {
+  mut files : Array[File]
+}
+
+test "a File is Send: a pool in a Mutex, used and closed by other threads" (w : World) {
+  let root = w_root(w, "send")
+  let p = join(root, "data")
+  let pool = Mutex::new(FilePool::{ files: [] })
+  let f = must(open(w, p, OpenOptions::{ ..open_options(), write: true, create: true }), "create")
+  let g = must(open_read(w, p), "second handle")
+  // Taken here, released by another thread through the same handle.
+  must(lock(w, f), "lock")
+  pool.with_lock(fn(v) { v.files.push(f) })
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      let mine = pool.replace_with(fn(v) {
+        let last = v.files.pop()
+        (v, last)
+      })
+      match mine {
+        Some(x) => {
+          check(must(write_at(w, x, 2L, "cd".to_bytes()), "write_at") == 2, "written")
+          must(unlock(w, x), "unlock")
+        }
+        None => check(false, "the pool holds the file")
+      }
+    })
+    spawn(s, fn() -> Unit {
+      check(must(write_at(w, f, 0L, "ab".to_bytes()), "write_at") == 2, "written")
+    })
+  })
+  check(must(try_lock(w, g), "try_lock") == true, "unlocked by the other thread")
+  must(close(w, g), "close")
+  scope(w, fn(s : Scope) -> Unit { spawn(s, fn() -> Unit { must(close(w, f), "close") }) })
+  check(is_closed(f), "closed by the other thread")
+  check(w_read_all(w, p) == "abcd", "both writes")
+  must(remove_all(w, root), "cleanup")
+}
+
+test "closing during a call keeps the handle open until the call returns" (w : World) {
+  let root = w_root(w, "close-in-call")
+  let p = join(root, "mine")
+  let other = join(root, "other")
+  w_write(w, p, "mine")
+  w_write(w, other, "other")
+  let before = next_handles(w, p, 8)
+  let f = must(open_read(w, p), "open")
+  with_file(f, fn(h) {
+    must(close(w, f), "close")
+    must(close(w, f), "second close")
+    check(is_closed(f), "closed at once")
+    let _ = must_kind(read_at(w, f, 0L, Bytes::new(4)), ioerr::ErrorKind::InvalidInput, "later call")
+    // A handle closed too early would hand its number to this one.
+    let o = must(open_read(w, other), "open other")
+    check(o.handle != h, "number not reused")
+    let buf = Bytes::new(4)
+    let err = new_err_buf()
+    check(unsafe { io_at_raw(h, 0L, buf, false, err) } == 4 && buf.to_string() == "mine", "still this file")
+    unsafe { free_err_buf(err) }
+    must(close(w, o), "close other")
+  })
+  let _ = must_kind(read(w, f, 1), ioerr::ErrorKind::InvalidInput, "after the last call")
+  must(close(w, f), "close again")
+  if !is_windows() {
+    check(next_handles(w, p, 8) == before, "closed once, nothing leaked")
+  }
+  must(remove_all(w, root), "cleanup")
+}
+
+test "a call turned away does not keep a closed handle open" (w : World) {
+  let root = w_root(w, "late-entry")
+  let p = join(root, "p")
+  w_write(w, p, "x")
+  let f = must(open_read(w, p), "open")
+  let g = must(open_read(w, p), "second handle")
+  must(lock(w, f), "lock")
+  let phase = AtomicInt::new(0)
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      with_file(f, fn(h) {
+        check(h >= 0L, "in flight")
+        phase.store(1)
+        await_users(phase, 2)
+      })
+      phase.store(3)
+    })
+    await_users(phase, 1)
+    must(close(w, f), "close")
+    with_file(f, fn(h) {
+      check(h < 0L, "turned away")
+      phase.store(2)
+      await_users(phase, 3)
+      check(must(try_lock(w, g), "try_lock"), "closed with the last call that had the handle")
+    })
+  })
+  must(close(w, g), "close")
+  must(remove_all(w, root), "cleanup")
+}
+
+test "a call turned away does not keep a closed Dir open" (w : World) {
+  if !is_windows() {
+    let root = w_root(w, "late-entry-dir")
+    let d = must(open_dir(w, root), "open")
+    let phase = AtomicInt::new(0)
+    scope(w, fn(s : Scope) -> Unit {
+      spawn(s, fn() -> Unit {
+        with_dir(d, fn(h) {
+          check(h >= 0L, "in flight")
+          phase.store(1)
+          await_users(phase, 2)
+        })
+        phase.store(3)
+      })
+      await_users(phase, 1)
+      must(dir_close(w, d), "close")
+      with_dir(d, fn(h) {
+        check(h < 0L, "turned away")
+        phase.store(2)
+        await_users(phase, 3)
+        let e = must(open_dir(w, root), "reopen")
+        check(e.handle == d.handle, "closed with the last call that had the handle")
+        must(dir_close(w, e), "close")
+      })
+    })
+    must(remove_all(w, root), "cleanup")
+  }
+}
+
+// Once a handle is closed its number belongs to whoever opens next, so a second
+// release would close a stranger's file.
+test "a closed File never releases its number twice" (w : World) {
+  if !is_windows() {
+    let root = w_root(w, "reused")
+    let p = join(root, "data")
+    w_write(w, p, "x")
+    let mut in_call = 0
+    while in_call < 2 {
+      let f = must(open_read(w, p), "open")
+      if in_call == 1 {
+        with_file(f, fn(_) {
+          must(close(w, f), "close")
+          // Left in the count, it would keep the handle open for ever.
+          check(admit_file(f) < 0L, "taken back during a call")
+        })
+      } else {
+        must(close(w, f), "close")
+      }
+      let g = must(open_read(w, p), "reopen")
+      check(f.handle == g.handle, "number reused")
+      let _ = must_kind(read(w, f, 1), ioerr::ErrorKind::InvalidInput, "later read")
+      let _ = must_kind(read_at(w, f, 0L, Bytes::new(1)), ioerr::ErrorKind::InvalidInput, "later read_at")
+      // A call that saw the file open, but counted itself in after the close.
+      check(admit_file(f) < 0L, "taken back")
+      must(close(w, f), "close again")
+      let _ = must(file_metadata(w, g), "the new file is still open")
+      must(close(w, g), "close")
+      in_call = in_call + 1
+    }
+    must(remove_all(w, root), "cleanup")
+  }
+}
+
+test "a closed Dir never releases its number twice" (w : World) {
+  if !is_windows() {
+    let root = w_root(w, "reused-dir")
+    let mut in_call = 0
+    while in_call < 2 {
+      let d = must(open_dir(w, root), "open")
+      if in_call == 1 {
+        with_dir(d, fn(_) {
+          must(dir_close(w, d), "close")
+          check(admit_dir(d) < 0L, "taken back during a call")
+        })
+      } else {
+        must(dir_close(w, d), "close")
+      }
+      let e = must(open_dir(w, root), "reopen")
+      check(d.handle == e.handle, "number reused")
+      let _ = must_kind(dir_metadata(w, d), ioerr::ErrorKind::InvalidInput, "later call")
+      check(admit_dir(d) < 0L, "taken back")
+      must(dir_close(w, d), "close again")
+      let _ = must(dir_metadata(w, e), "the new directory is still open")
+      must(dir_close(w, e), "close")
+      in_call = in_call + 1
+    }
+    must(remove_all(w, root), "cleanup")
+  }
+}
+
+// `close` runs here while the call holds everything it holds across its system
+// call, so waiting for any of it would hang.
+test "close returns at once during a positioned transfer and a listing" (w : World) {
+  let root = w_root(w, "close-turn")
+  let p = join(root, "data")
+  w_write(w, p, "data")
+  let f = must(open_read(w, p), "open")
+  with_file(f, fn(h) {
+    in_file_turn(f, fn() {
+      must(close(w, f), "close")
+      check(is_closed(f), "File closed at once")
+      let buf = Bytes::new(4)
+      let err = new_err_buf()
+      check(unsafe { io_at_raw(h, 0L, buf, false, err) } == 4 && buf.to_string() == "data", "the transfer finishes")
+      unsafe { free_err_buf(err) }
+    })
+  })
+  let d = must(open_dir(w, root), "open_dir")
+  with_dir(d, fn(h) {
+    in_turn(d.turn, fn() {
+      must(dir_close(w, d), "dir_close")
+      let _ = must_kind(dir_metadata(w, d), ioerr::ErrorKind::InvalidInput, "Dir closed at once")
+      check(h >= 0L, "still held")
+    })
+  })
+  must(remove_all(w, root), "cleanup")
+}
+
+test "threads never reach another file through a handle that is being closed" (w : World) {
+  let root = w_root(w, "close-race")
+  let mine = join(root, "mine")
+  let other = join(root, "other")
+  let size = 64
+  must(write_file(w, mine, bytes_of(size, b'A')), "mine")
+  must(write_file(w, other, bytes_of(size, b'B')), "other")
+  let before = next_handles(w, mine, 32)
+  let rw = OpenOptions::{ ..open_options(), write: true }
+  let done = AtomicInt::new(0)
+  scope(w, fn(s : Scope) -> Unit {
+    // Take every freed number at once.
+    let mut k = 0
+    while k < 2 {
+      spawn(s, fn() -> Unit {
+        let buf = Bytes::new(size)
+        while done.load() == 0 {
+          let o = must(open(w, other, rw), "open other")
+          check(must(read_at(w, o, 0L, buf), "read other") == size && all_bytes(buf, size, b'B'), "other is intact")
+          must(close(w, o), "close other")
+        }
+      })
+      k = k + 1
+    }
+    let mut round = 0
+    while round < 300 {
+      let f = must(open(w, mine, rw), "open mine")
+      let running = AtomicInt::new(0)
+      scope(w, fn(t : Scope) -> Unit {
+        let mut j = 0
+        while j < 3 {
+          let writes = j == 0
+          spawn(t, fn() -> Unit {
+            let buf = bytes_of(size, b'A')
+            let mut calls = 0
+            while true {
+              match if writes { write_at(w, f, 0L, buf) } else { read_at(w, f, 0L, buf) } {
+                Ok(n) => check(n == size && all_bytes(buf, size, b'A'), "only this file's bytes")
+                Err(e) => {
+                  check(ioerr::is_kind(e, ioerr::ErrorKind::InvalidInput), "closed: " + e.message)
+                  break
+                }
+              }
+              calls = calls + 1
+              if calls == 2 {
+                running.fetch_add(1)
+              }
+            }
+          })
+          j = j + 1
+        }
+        j = 0
+        while j < 2 {
+          spawn(t, fn() -> Unit {
+            await_users(running, 3)
+            must(close(w, f), "close")
+          })
+          j = j + 1
+        }
+      })
+      round = round + 1
+    }
+    done.store(1)
+  })
+  if !is_windows() {
+    check(next_handles(w, mine, 32) == before, "no handle leaked")
+  }
+  must(remove_all(w, root), "cleanup")
+}
+
+test "a lock that arrives after close is an error and is given up" (w : World) {
+  let root = w_root(w, "close-lock")
+  let p = join(root, "lock")
+  w_write(w, p, "")
+  let rw = OpenOptions::{ ..open_options(), write: true }
+  let holder = must(open(w, p, rw), "holder")
+  let f = must(open(w, p, rw), "waiter")
+  must(lock(w, holder), "hold")
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      let e = must_kind(lock(w, f), ioerr::ErrorKind::InvalidInput, "lock closed while waiting")
+      check(e.message == "lock: file is closed: " + p, e.message)
+    })
+    await_users(f.users, 1)
+    must(close(w, f), "close does not wait")
+    must(unlock(w, holder), "let the waiter through")
+  })
+  let g = must(open(w, p, rw), "third")
+  check(must(try_lock(w, g), "try_lock") == true, "the late lock is gone")
+  must(close(w, g), "close")
+  must(close(w, holder), "close")
+  must(remove_all(w, root), "cleanup")
+}
+
+test "a read waiting on a FIFO outlives close and gets its data" (w : World) {
+  if !is_windows() {
+    let root = w_root(w, "close-fifo")
+    let p = join(root, "fifo")
+    check(unsafe { c_test_mkfifo(p.as_cstr()) } == 0, "mkfifo")
+    let f = must(open(w, p, OpenOptions::{ ..open_options(), write: true }), "both ends")
+    let out = must(open(w, p, OpenOptions::{ ..open_options(), read: false, write: true }), "writer")
+    scope(w, fn(s : Scope) -> Unit {
+      spawn(s, fn() -> Unit {
+        match must(read(w, f, 16), "read") {
+          Data(b) => check(b.to_string() == "ping", "the bytes written after close")
+          Eof => check(false, "not the end")
+        }
+      })
+      await_users(f.users, 1)
+      must(close(w, f), "close does not wait")
+      let _ = must_kind(read(w, f, 1), ioerr::ErrorKind::InvalidInput, "later read")
+      must(write_str(w, out, "ping"), "write")
+    })
+    must(close(w, out), "close")
+    must(remove_all(w, root), "cleanup")
+  }
+}
+
+test "positioned I/O from several threads leaves the cursor alone" (w : World) {
+  let root = w_root(w, "position-threads")
+  let p = join(root, "data")
+  w_write(w, p, "0123456789")
+  let f = must(open_read(w, p), "open")
+  check(must(seek(w, f, 3L, Whence::Start), "seek") == 3L, "cursor")
+  scope(w, fn(s : Scope) -> Unit {
+    let mut k = 0
+    while k < 4 {
+      let at = k * 2
+      spawn(s, fn() -> Unit {
+        let buf = Bytes::new(2)
+        let mut i = 0
+        while i < 200 {
+          check(must(read_at(w, f, at.to_int64(), buf), "read_at") == 2, "two bytes")
+          check(buf.to_string() == at.to_string() + (at + 1).to_string(), "from the asked offset")
+          i = i + 1
+        }
+      })
+      k = k + 1
+    }
+  })
+  check(must(tell(w, f), "tell") == 3L, "cursor unchanged")
+  must(close(w, f), "close")
+  must(remove_all(w, root), "cleanup")
+}
+
+test "atomic_commit during a call on the file refuses and keeps the target" (w : World) {
+  let root = w_root(w, "commit-in-call")
+  let p = join(root, "target")
+  w_write(w, p, "old")
+  let af = must(atomic_create(w, p), "atomic_create")
+  must(write_str(w, af.file, "half"), "write")
+  with_file(af.file, fn(_) {
+    let _ = must_kind(atomic_commit(w, af), ioerr::ErrorKind::InvalidInput, "commit")
+  })
+  let ab = must(atomic_create(w, p), "atomic_create")
+  with_file(ab.file, fn(_) { must(atomic_abort(w, ab), "abort") })
+  check(w_read_all(w, p) == "old", "target")
+  check(must(read_dir(w, root), "read_dir").length() == 1, "temporaries removed")
+  must(remove_all(w, root), "cleanup")
+}
+
+test "a Dir is Send: shared listings, and close during a call" (w : World) {
+  let root = w_root(w, "dir-send")
+  let mut i = 0
+  while i < 40 {
+    w_write(w, join(root, "f" + i.to_string()), "")
+    i = i + 1
+  }
+  let d = must(open_dir(w, root), "open_dir")
+  scope(w, fn(s : Scope) -> Unit {
+    let mut k = 0
+    while k < 4 {
+      spawn(s, fn() -> Unit {
+        let mut j = 0
+        while j < 1500 {
+          check(must(dir_read_dir(w, d), "list").length() == 40, "every entry once")
+          j = j + 1
+        }
+      })
+      k = k + 1
+    }
+  })
+  with_dir(d, fn(h) {
+    must(dir_close(w, d), "close")
+    let _ = must_kind(dir_metadata(w, d), ioerr::ErrorKind::InvalidInput, "later call")
+    let o = must(open_dir(w, "."), "open other")
+    check(o.handle != h, "handle not reused")
+    let err = new_err_buf()
+    let fd = unsafe { c_dir_file(h, "f0".as_cstr(), O_READ, 0, err, ERR_BUF_CAP) }
+    check(fd >= 0L, "still this directory")
+    unsafe { free_err_buf(err) }
+    must(close(w, new_file(fd, false, "f0")), "close child")
+    must(dir_close(w, o), "close other")
+  })
+  must(dir_close(w, d), "close again")
+  must(remove_all(w, root), "cleanup")
+}
