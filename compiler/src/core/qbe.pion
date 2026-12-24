@@ -164,7 +164,10 @@ pub struct QbeGen {
   fn_wrapper_seen : Map[String, Bool]
   fn_val_hdr_seen : Map[String, Bool]
   dyn_vtable_seen : Map[String, Bool]
-  packed_val_cache : Map[String, Option[QbePackedValInfo]]
+  /// Struct layouts by the `mono_pkg` their names resolve in, and the last table used (`qbe_pkg_layouts`).
+  layouts : Map[String, QbePkgLayouts]
+  mut cur_layouts : QbePkgLayouts
+  mut cur_layouts_pkg : String
   mut pir_lg : Option[LG]
   no_arr_mut_cache : Map[String, Bool]
   immortal_str_ret_cache : Map[String, Bool]
@@ -515,28 +518,6 @@ fn qbe_packed_val_info_depth(
   } else {
     subst_ty(raw_ty, g.cur_type_subst)
   }
-  let mut cache_key = ""
-  if depth == 0 {
-    match t {
-      TStruct(sn, sa) =>
-        if sa.length() == 0 {
-          cache_key = if g.mono_pkg == "" { "S|" + sn } else { g.mono_pkg + "|S|" + sn }
-        } else if !qbe_ty_has_param(t) {
-          cache_key = if g.mono_pkg == "" { qbe_mangle_ty(t) } else { g.mono_pkg + "|" + qbe_mangle_ty(t) }
-        }
-      TTuple(_) =>
-        if !qbe_ty_has_param(t) {
-          cache_key = if g.mono_pkg == "" { qbe_mangle_ty(t) } else { g.mono_pkg + "|" + qbe_mangle_ty(t) }
-        }
-      _ => return None
-    }
-    if cache_key != "" {
-      match g.packed_val_cache.get(cache_key) {
-        Some(cached) => return cached
-        None => ()
-      }
-    }
-  }
   let raw_fields : Array[Ty] = []
   let mut has_custom_eq = false
   let mut saved_pkg = g.mono_pkg
@@ -546,25 +527,16 @@ fn qbe_packed_val_info_depth(
       match qbe_lookup_struct_info_with_pkg(g, sname) {
         Some((sinfo, sub_pkg)) => {
           if !sinfo.decl.is_val {
-            if cache_key != "" {
-              g.packed_val_cache.set(cache_key, None)
-            }
             return None
           }
           let n = sinfo.field_names.length()
           if n < 1 || n > 8 {
-            if cache_key != "" {
-              g.packed_val_cache.set(cache_key, None)
-            }
             return None
           }
           let subst = make_subst(sinfo.decl.type_params, sargs)
           let mut i = 0
           while i < n {
             if sinfo.field_muts[i] {
-              if cache_key != "" {
-                g.packed_val_cache.set(cache_key, None)
-              }
               return None
             }
             let fty = subst_ty(subst_ty(sinfo.field_tys[i], subst), g.cur_type_subst)
@@ -582,17 +554,11 @@ fn qbe_packed_val_info_depth(
           }
         }
         None => {
-          if cache_key != "" {
-            g.packed_val_cache.set(cache_key, None)
-          }
           return None
         }
       }
     TTuple(elems) => {
       if elems.length() < 1 || elems.length() > 8 {
-        if cache_key != "" {
-          g.packed_val_cache.set(cache_key, None)
-        }
         return None
       }
       let mut i = 0
@@ -672,9 +638,6 @@ fn qbe_packed_val_info_depth(
       if changed_pkg {
         g.mono_pkg = saved_pkg
       }
-      if cache_key != "" {
-        g.packed_val_cache.set(cache_key, None)
-      }
       return None
     }
     if align > max_align {
@@ -688,9 +651,6 @@ fn qbe_packed_val_info_depth(
       if changed_pkg {
         g.mono_pkg = saved_pkg
       }
-      if cache_key != "" {
-        g.packed_val_cache.set(cache_key, None)
-      }
       return None
     }
     fi = fi + 1
@@ -700,12 +660,9 @@ fn qbe_packed_val_info_depth(
   }
   let byte_size = qbe_vmap_align_up(off, max_align)
   if byte_size < 1 || byte_size > 8 {
-    if cache_key != "" {
-      g.packed_val_cache.set(cache_key, None)
-    }
     return None
   }
-  let res = Some(QbePackedValInfo::{
+  Some(QbePackedValInfo::{
     byte_size,
     max_align,
     field_tys: raw_fields,
@@ -714,20 +671,121 @@ fn qbe_packed_val_info_depth(
     has_float,
     has_custom_eq,
   })
-  if cache_key != "" {
-    g.packed_val_cache.set(cache_key, res)
-  }
-  res
 }
 
 ///|
+/// Struct layouts resolved in one `mono_pkg` scope. A type name means one declaration
+/// there, so nothing else about the emission point (`cur_type_subst` included) enters a key.
+struct QbePkgLayouts {
+  /// Packed layout of an argument-free struct, by name.
+  packed : Map[String, Option[QbePackedValInfo]]
+  /// Packed layout of a parameter-free generic instance or tuple, by mangled type.
+  packed_inst : Map[String, Option[QbePackedValInfo]]
+  /// Whether the declaration of a generic struct lets any instance of it pack.
+  packable : Map[String, Bool]
+  /// `qbe_struct_payload_offs` of a struct, by name; empty offsets: 8 B per field.
+  slots : Map[String, (Array[Int], Array[Option[Ty]], Int)]
+}
+
+///|
+fn qbe_pkg_layouts_new() -> QbePkgLayouts {
+  QbePkgLayouts::{ packed: Map([]), packed_inst: Map([]), packable: Map([]), slots: Map([]) }
+}
+
+///|
+fn qbe_pkg_layouts(g : QbeGen) -> QbePkgLayouts {
+  if g.cur_layouts_pkg != g.mono_pkg {
+    g.cur_layouts = match g.layouts.get(g.mono_pkg) {
+      Some(ly) => ly
+      None => {
+        let ly = qbe_pkg_layouts_new()
+        g.layouts.set(g.mono_pkg, ly)
+        ly
+      }
+    }
+    g.cur_layouts_pkg = g.mono_pkg
+  }
+  g.cur_layouts
+}
+
+///|
+/// Whether the elements alone keep a tuple from packing: their count, a type that is
+/// never packed, or more than 8 B of smallest element sizes. A `TParam` decides nothing.
+fn qbe_tuple_never_packs(elems : Array[Ty]) -> Bool {
+  let mut min_size = 0
+  for t in elems {
+    min_size = min_size + (match t {
+      TUnit | TParam(_) => 0
+      TBool | TByte | TInt8 | TStruct(_, _) | TTuple(_) => 1
+      TInt | TUInt | TChar | TFloat => 4
+      TEnum(_, args) if args.length() == 0 => 4
+      TInt64 | TUInt64 | TPtr | TDouble => 8
+      _ => return true
+    })
+  }
+  min_size > 8 || elems.length() < 1 || elems.length() > 8
+}
+
+///|
+fn qbe_struct_decl_packable(g : QbeGen, sn : String) -> Bool {
+  match qbe_lookup_struct_info(g, sn) {
+    Some(si) => {
+      for m in si.field_muts { if m { return false } }
+      si.decl.is_val && si.field_names.length() >= 1 && si.field_names.length() <= 8
+    }
+    None => false
+  }
+}
+
+///|
+/// The packed layout of `raw_ty`, or `None` when it is not a packed value.
 fn qbe_packed_val_info(g : QbeGen, raw_ty : Ty) -> Option[QbePackedValInfo] {
-  qbe_packed_val_info_depth(g, raw_ty, 0)
+  let t = match raw_ty {
+    TStruct(sn, sa) if sa.length() == 0 => {
+      let ly = qbe_pkg_layouts(g)
+      match ly.packed.get(sn) {
+        Some(cached) => return cached
+        None => ()
+      }
+      let res = qbe_packed_val_info_depth(g, raw_ty, 0)
+      ly.packed.set(sn, res)
+      return res
+    }
+    TStruct(_, _) | TTuple(_) | TParam(_) => subst_ty(raw_ty, g.cur_type_subst)
+    _ => return None
+  }
+  let ly = qbe_pkg_layouts(g)
+  match t {
+    TStruct(sn, sa) => {
+      if sa.length() == 0 { return qbe_packed_val_info(g, t) }
+      let ok = match ly.packable.get(sn) {
+        Some(b) => b
+        None => {
+          let b = qbe_struct_decl_packable(g, sn)
+          ly.packable.set(sn, b)
+          b
+        }
+      }
+      if !ok { return None }
+    }
+    TTuple(elems) => if qbe_tuple_never_packs(elems) { return None }
+    _ => return None
+  }
+  if qbe_ty_has_param(t) { return qbe_packed_val_info_depth(g, raw_ty, 0) }
+  let key = qbe_mangle_ty(t)
+  match ly.packed_inst.get(key) {
+    Some(cached) => cached
+    None => {
+      let res = qbe_packed_val_info_depth(g, raw_ty, 0)
+      ly.packed_inst.set(key, res)
+      res
+    }
+  }
 }
 
 ///|
 fn qbe_packed_val_bytes(g : QbeGen, raw_ty : Ty) -> Int {
-  match qbe_packed_val_info_depth(g, raw_ty, 0) {
+  match qbe_packed_val_info(g, raw_ty) {
     Some(info) => info.byte_size
     None => 0
   }
@@ -770,7 +828,7 @@ fn qbe_packed_val_fields_hashable(
 
 ///|
 fn qbe_packed_val_is_hashable_scalar(g : QbeGen, raw_ty : Ty) -> Bool {
-  match qbe_packed_val_info_depth(g, raw_ty, 0) {
+  match qbe_packed_val_info(g, raw_ty) {
     Some(info) => qbe_packed_val_fields_hashable(g, info, 0)
     None => false
   }

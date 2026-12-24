@@ -12671,6 +12671,91 @@ test "inline struct Option[8B] cross-package layout isolation and private packed
 }
 
 ///|
+test "struct layout caches keep packages, instances and type substitutions apart" {
+  let dep_src =
+    #|pub val struct Tag { a : Int64; b : Int }
+    #|pub struct Rec { mut o : Option[Tag]; mut p : Option[Int64]; mut n : Int }
+    #|pub fn dep(r : Rec) -> Int { r.n }
+  let app_src =
+    #|import "lay_dep"
+    #|val struct Tag { a : Int64 }
+    #|struct Rec { mut o : Option[Tag]; mut p : Option[Int64]; mut n : Int }
+    #|val struct Id[T] { id : Int64 }
+    #|struct RBox[T] { v : T }
+    #|struct ROpt[T] { mut v : Option[T]; mut n : Int }
+    #|enum Dir { North; South }
+    #|enum Shape { Dot; Line(Int) }
+    #|pub fn app(r : lay_dep::Rec) -> Int { lay_dep::dep(r) }
+  let dep = check_source_files_full("lay_dep", ["lay_dep.pion"], [dep_src])
+  assert_true(dep.diagnostics.length() == 0, check_result_to_json(dep.diagnostics))
+  let app = check_source_files_with_imports("lay_app", ["lay_app.pion"], [app_src], [imported_pkg_new("lay_dep", dep.tc)], false)
+  assert_true(app.diagnostics.length() == 0, check_result_to_json(app.diagnostics))
+  let g = qbe_new(app.tc, true, false)
+  // Byte offset, and the type an inline `Option` holds ("" when not inline).
+  let slot = fn(name : String, fidx : Int) -> (Int, String) {
+    match pir_lookup_struct_layout(g, name) {
+      Some(si) => {
+        let (off, inl) = qbe_struct_field_slot(g, name, si, fidx)
+        (off, match inl { Some(ty) => ty_to_string(ty); None => "" })
+      }
+      None => (-1, "")
+    }
+  }
+  let tag = TStruct("Tag", [])
+  // The same names, asked for in turn from both packages: every answer follows the package in scope.
+  for _ in 0..<2 {
+    g.mono_pkg = ""
+    assert_eq(qbe_packed_val_bytes(g, tag), 8)
+    assert_eq(qbe_packed_val_bytes(g, TStruct("lay_dep::Tag", [])), 0)
+    assert_true(slot("Rec", 0) == (0, "Tag") && slot("Rec", 1) == (16, "Int64") && slot("Rec", 2) == (32, ""), "local Rec")
+    assert_true(slot("lay_dep::Rec", 1) == (8, "Int64") && slot("lay_dep::Rec", 2) == (24, ""), "qualified Rec")
+    assert_true(slot("Rec", -1) == (-8, "") && slot("Rec", 3) == (24, ""), "no such field")
+    g.mono_pkg = "lay_dep"
+    assert_eq(qbe_packed_val_bytes(g, tag), 0)
+    assert_true(slot("Rec", 0) == (0, "") && slot("Rec", 1) == (8, "Int64") && slot("Rec", 2) == (24, ""), "imported Rec")
+    assert_eq(qbe_packed_val_bytes(g, TTuple([tag])), 0)
+    g.mono_pkg = ""
+    assert_eq(qbe_packed_val_bytes(g, TTuple([tag])), 8)
+  }
+  // Generic instances, and one open type under changing substitutions.
+  let t = TParam("T")
+  let id = TStruct("Id", [t])
+  for _ in 0..<2 {
+    assert_eq(qbe_packed_val_bytes(g, id), 8)
+    assert_eq(qbe_packed_val_bytes(g, TTuple([t])), 0)
+    for c in [(TInt, 4), (TString, 0), (TInt64, 8), (TBool, 1), (tag, 8), (TTuple([TInt, TInt]), 8), (TTuple([TInt64, TInt]), 0)] {
+      g.cur_type_subst = Map([("T", c.0)])
+      assert_eq(qbe_packed_val_bytes(g, id), 8)
+      assert_eq(qbe_packed_val_bytes(g, TTuple([t])), c.1)
+      assert_eq(qbe_packed_val_bytes(g, tag), 8)
+      assert_eq(qbe_packed_val_bytes(g, TStruct("RBox", [t])), 0)
+      // A bare parameter is the type it stands for.
+      assert_eq(qbe_packed_val_bytes(g, t), match c.0 { TStruct(_, _) | TTuple(_) => c.1; _ => 0 })
+      // Generic structs keep 8 B per field whatever the instance.
+      assert_true(slot("ROpt", 1) == (8, ""), "generic struct")
+    }
+    g.cur_type_subst = Map([])
+  }
+  // Tuples settled from their elements agree with the full computation.
+  let dir = TEnum("Dir", [])
+  let elems = [TUnit, TBool, TInt, TFloat, TInt64, TDouble, TString, TOption(TInt), TArray(TInt), tag, dir, TEnum("Shape", []), TTuple([TByte, TByte]), t]
+  for a in elems {
+    for b in elems {
+      for c in elems {
+        let ty = TTuple([a, b, c])
+        let full = qbe_packed_val_info_depth(g, ty, 0)
+        let got = match full { Some(i) => i.byte_size; None => 0 }
+        assert_eq(qbe_packed_val_bytes(g, ty), got)
+        if qbe_tuple_never_packs([a, b, c]) { assert_eq(got, 0) }
+      }
+    }
+  }
+  assert_eq(qbe_packed_val_bytes(g, TTuple([TBool, dir])), 8)
+  assert_eq(qbe_packed_val_bytes(g, TTuple([])), 0)
+  assert_eq(qbe_packed_val_bytes(g, TTuple([TBool, TBool, TBool, TBool, TBool, TBool, TBool, TBool, TUnit])), 0)
+}
+
+///|
 struct FvspStyle {
   name : String
   fg : Int

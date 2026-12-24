@@ -192,6 +192,35 @@ def check_index_writes(fname: str, text: str) -> list:
     return errors
 
 
+# `irc_release_pass1` expands `pion_rc_slot_set` sites under fixed `_ss_` names without
+# looking for a clash. Its input is only ever SSA this compiler's own emitter wrote, so it
+# is enough that no emitter writes such a temporary or label.
+SS_NAME_RE = re.compile(r'[%@"]_ss_')
+
+
+def check_ss_names(rel: str, text: str) -> list:
+    if rel.endswith(("_test.pion", "core/inline_rc.pion")):
+        return []
+    return [
+        f"[ss-names] {rel}:{i}: `_ss_` temporaries and labels belong to inline_rc.pion"
+        for i, line in enumerate(text.split("\n"), start=1)
+        if SS_NAME_RE.search(line) and not line.lstrip().startswith("//")
+    ]
+
+
+def ss_names_self_test() -> list:
+    errors = []
+    for rel, text, n in [
+        ("compiler/src/core/a.pion", 'qbe_emit(g, "%_ss_p =l add ")\n  qbe_lbl(g, "_ss_do")\n"@_ss_x"', 3),
+        ("compiler/src/core/a.pion", '// `%_ss_p`\n"%_miss_"', 0),
+        ("compiler/src/core/inline_rc.pion", '"%_ss_p"', 0),
+        ("compiler/src/core/a_test.pion", '"%_ss_p"', 0),
+    ]:
+        if len(check_ss_names(rel, text)) != n:
+            errors.append(f"ss names: expected {n} violations in {rel}: {text!r}")
+    return errors
+
+
 def index_writes_self_test() -> list:
     errors = []
     for table, keys in INDEXED_TABLES.items():
@@ -1094,6 +1123,7 @@ def check_repo(repo_root: str, out_dir: str = "", warnings: list[str] | None = N
                         directory, glob = pattern.split("/")
                         if dirpath == os.path.join(comp_dir, directory) and fnmatchcase(fname, glob):
                             hotspot_loc[pattern] += len(lines)
+                errors.extend(check_ss_names(rel, "".join(lines)))
                 if dirpath == os.path.join(comp_dir, "core"):
                     errors.extend(check_index_writes(fname, "".join(lines)))
                 cur_fn = "<top>"
@@ -1870,12 +1900,12 @@ def run_self_test() -> int:
             for p in created:
                 os.remove(p)
 
-    seam_errs = index_writes_self_test() + cli_seams_self_test() + cas_class_self_test() + tmp_names_self_test() + pionc_build_self_test() + size_rows_self_test() + trap_exec_self_test() + sh_func_env_leak_self_test() + rc_stubs_self_test() + rc_stubs_x64_self_test()
+    seam_errs = index_writes_self_test() + ss_names_self_test() + cli_seams_self_test() + cas_class_self_test() + tmp_names_self_test() + pionc_build_self_test() + size_rows_self_test() + trap_exec_self_test() + sh_func_env_leak_self_test() + rc_stubs_self_test() + rc_stubs_x64_self_test()
     if seam_errs:
         for e in seam_errs:
             print("FAIL self-test: " + e, file=sys.stderr)
         return 1
-    print("[PASS] check-invariants.sh --self-test (clean + 5 indexed tables + 7 hotspot LOC boundaries + 13 violation gates + borrow cert bridge: 13 violations, 2 accepted forms + cli seams: 14 violations, 7 accepted forms + cas class: 12 violations + tmp names: 5 violations + pionc build: 4 violations + size rows: 7 violations + trap exec: 5 violations + sh func env leak: 22 violations + rc stubs: 7 violations + rc stubs x64: 12 violations)")
+    print("[PASS] check-invariants.sh --self-test (clean + 5 indexed tables + ss names: 3 violations + 7 hotspot LOC boundaries + 13 violation gates + borrow cert bridge: 13 violations, 2 accepted forms + cli seams: 14 violations, 7 accepted forms + cas class: 12 violations + tmp names: 5 violations + pionc build: 4 violations + size rows: 7 violations + trap exec: 5 violations + sh func env leak: 22 violations + rc stubs: 7 violations + rc stubs x64: 12 violations)")
     return 0
 
 
