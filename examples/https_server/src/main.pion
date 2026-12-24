@@ -10,6 +10,11 @@
 ///| server stops accepting and exits). Every connection carries one request
 ///| (`Connection: close`).
 ///|
+///| 8 threads share the listener; each accepts, serves and closes one connection
+///| after the other. A client has 10 s for the TLS handshake and 10 s for its
+///| request, so 7 clients that say nothing leave the others alone. With all 8
+///| threads busy, new connections wait in the system's queue.
+///|
 ///| Server mode listens on 127.0.0.1:<p> (0 = ephemeral; the real port goes to
 ///| --port-file, which may be a FIFO the caller reads), serves until `/quit` or
 ///| <n> connections, and prints the final `/stats` JSON.
@@ -220,10 +225,15 @@ pub fn handle(
   error_reply(svc, 404, "no route " + method + " " + path)
 }
 
+let SERVE_THREADS : Int = 8
+let REQUEST_MS : Int = 10000
+
 /// Serves the single request of one accepted connection, then closes it;
 /// true when it asked the server to stop.
 fn serve_conn(world : World, svc : Service, conn : tls::TlsConn) -> Bool {
-  let r = match tls::tls_read_http_request(world, conn) {
+  // The answer, too, may not wait for a client without an end.
+  let _ = tls::tls_set_timeout(world, conn, 0, REQUEST_MS)
+  let r = match tls::tls_read_http_request_timeout(world, conn, REQUEST_MS) {
     Ok(req) => handle(svc, req.method, req.path, req.body, tls::tls_protocol(conn), conn.host)
     Err(e) => {
       let _ = svc.total.fetch_add(1)
@@ -238,33 +248,53 @@ fn serve_conn(world : World, svc : Service, conn : tls::TlsConn) -> Bool {
   r.quit
 }
 
-/// Accept loop: one connection at a time until `/quit`, `max_conns` served
-/// connections (0 = no limit) or a failing `accept`. Failed handshakes are
-/// counted and the loop goes on.
+/// Serves on `SERVE_THREADS` threads until `/quit`, `max_conns` served
+/// connections (0 = no limit) or a failing `accept`: each of these closes the
+/// listener, which ends every thread. Failed handshakes are counted.
 fn serve_loop(world : World, svc : Service, listener : tls::TlsListener, max_conns : Int) -> Int {
-  let mut served = 0
-  while true {
+  let served = AtomicInt::new(0)
+  let rc = AtomicInt::new(0)
+  scope(world, fn(s : Scope) -> Unit {
+    let mut i = 0
+    while i < SERVE_THREADS {
+      spawn(s, fn() -> Unit { serve_thread(world, svc, listener, max_conns, served, rc) })
+      i = i + 1
+    }
+  })
+  rc.load()
+}
+
+fn serve_thread(
+  world : World,
+  svc : Service,
+  listener : tls::TlsListener,
+  max_conns : Int,
+  served : AtomicInt,
+  rc : AtomicInt,
+) -> Unit {
+  while !tls::tls_listener_is_closed(listener) {
     match tls::tls_accept(world, listener) {
       Ok(conn) => {
-        served = served + 1
-        if serve_conn(world, svc, conn) {
-          break
-        }
-        if max_conns > 0 && served >= max_conns {
-          break
+        let last = served.fetch_add(1) + 1 == max_conns
+        if serve_conn(world, svc, conn) || last {
+          tls::tls_listener_close(world, listener)
         }
       }
       Err(e) => {
+        if tls::tls_listener_is_closed(listener) {
+          break
+        }
         if e.starts_with("accept") {
           io_eprintln(world, "server: " + e)
-          return 1
+          rc.store(1)
+          tls::tls_listener_close(world, listener)
+          break
         }
         let _ = svc.handshake_failures.fetch_add(1)
         io_eprintln(world, "server: handshake refused: " + e)
       }
     }
   }
-  0
 }
 
 fn serve(world : World, opts : Options) -> Int {

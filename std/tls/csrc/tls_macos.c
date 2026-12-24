@@ -1,6 +1,7 @@
 #include <TargetConditionals.h>
 #include "tls_abi.h"
 #include "tls_wake_reg.h"
+#include "tls_listener_reg.h"
 #include "pion_ioerr.h"
 
 #include <CoreFoundation/CoreFoundation.h>
@@ -109,6 +110,7 @@ extern SecIdentityRef SecIdentityCreate(
   X(NW, nw_listener_create) \
   X(NW, nw_listener_get_port) \
   X(NW, nw_listener_set_new_connection_handler) \
+  X(NW, nw_listener_set_new_connection_limit) \
   X(NW, nw_listener_set_queue) \
   X(NW, nw_listener_set_state_changed_handler) \
   X(NW, nw_listener_start) \
@@ -292,6 +294,7 @@ static int fw_ready(char *err_buf, int32_t err_cap) {
 #define nw_listener_create (*p_nw_listener_create)
 #define nw_listener_get_port (*p_nw_listener_get_port)
 #define nw_listener_set_new_connection_handler (*p_nw_listener_set_new_connection_handler)
+#define nw_listener_set_new_connection_limit (*p_nw_listener_set_new_connection_limit)
 #define nw_listener_set_queue (*p_nw_listener_set_queue)
 #define nw_listener_set_state_changed_handler (*p_nw_listener_set_state_changed_handler)
 #define nw_listener_start (*p_nw_listener_start)
@@ -944,12 +947,14 @@ typedef struct PionMacAsk {
   uint64_t sent;
 } PionMacAsk;
 
-typedef struct {
+typedef struct PionMacConn {
   nw_connection_t conn;
   dispatch_queue_t queue;
   pthread_mutex_t mu;
   pthread_cond_t cv;
   int hs_done;
+  int hs_stop;                 /* its listener was closed during the handshake */
+  struct PionMacConn *hs_next; /* in the listener's list of handshakes */
   int hs_ok;
   int cancelled;
   int eof;
@@ -2920,49 +2925,46 @@ static nw_parameters_t mac_tls_params(uint64_t lid, nw_protocol_options_t tls_op
 #if TARGET_OS_IPHONE
 /* Server side: not on iOS (SecIdentityCreate is macOS-only); clients only.   */
 
-void *pion_tls_listen_ex(const char *host, int32_t port, const char *cert_pem, const char *key_pem,
+int64_t pion_tls_listen_ex(const char *host, int32_t port, const char *cert_pem, const char *key_pem,
                          const char *alpn_csv, int32_t *out_fd, int32_t *out_port, char *err_buf, int32_t err_cap) {
   if (!fw_ready(err_buf, err_cap)) {
     if (out_fd) {
       *out_fd = -1;
     }
-    return NULL;
+    return 0;
   }
   (void)host; (void)port; (void)cert_pem; (void)key_pem; (void)alpn_csv;
   if (out_fd) *out_fd = -1;
   if (out_port) *out_port = 0;
   set_err(err_buf, err_cap, "unsupported: no TLS server on iOS");
-  return NULL;
+  return 0;
 }
 
-void *pion_tls_listen(const char *host, int32_t port, const char *cert_pem, const char *key_pem, int32_t *out_fd,
+int64_t pion_tls_listen(const char *host, int32_t port, const char *cert_pem, const char *key_pem, int32_t *out_fd,
                       int32_t *out_port, char *err_buf, int32_t err_cap) {
   if (!fw_ready(err_buf, err_cap)) {
     if (out_fd) {
       *out_fd = -1;
     }
-    return NULL;
+    return 0;
   }
   return pion_tls_listen_ex(host, port, cert_pem, key_pem, NULL, out_fd, out_port, err_buf, err_cap);
 }
 
-void *pion_tls_accept(void *lh, int32_t *out_fd, char *sni_buf, int32_t sni_cap, char *err_buf, int32_t err_cap) {
+void *pion_tls_accept(int64_t id, int32_t *out_fd, char *sni_buf, int32_t sni_cap, char *err_buf, int32_t err_cap) {
   if (!fw_ready(err_buf, err_cap)) {
     if (out_fd) {
       *out_fd = -1;
     }
     return NULL;
   }
-  (void)lh; (void)sni_buf; (void)sni_cap;
+  (void)id; (void)sni_buf; (void)sni_cap;
   if (out_fd) *out_fd = -1;
   set_err(err_buf, err_cap, "unsupported: no TLS server on iOS");
   return NULL;
 }
 
-void pion_tls_listener_close(void *lh) {
-  if (!fw_ready(NULL, 0)) {
-    return;
-  } (void)lh; }
+void pion_tls_listener_close(int64_t id) { (void)id; }
 #else
 /* ------------------------------------------------------------------------- */
 /* Server side: nw_listener + in-memory SecIdentityCreate                    */
@@ -2974,7 +2976,13 @@ typedef struct PendingConnNode {
   struct PendingConnNode *next;
 } PendingConnNode;
 
+/* How many connections may wait for `pion_tls_accept`, as in the `listen` of the
+ * other backends. The system takes every connection for the program otherwise.
+ * It holds 128 more itself, and resets what comes after those. */
+#define MAC_LISTEN_BACKLOG 128
+
 typedef struct {
+  PionTlsListenerRef ref; /* first: see tls_listener_reg.h */
   nw_listener_t listener;
   dispatch_queue_t queue;
   pthread_mutex_t mu;
@@ -2987,7 +2995,11 @@ typedef struct {
   char err[256];
   PendingConnNode *head;
   PendingConnNode *tail;
+  int queued;
+  PionMacConn *handshakes;
 } PionMacListener;
+
+static void close_listener(PionMacListener *l);
 
 static int mac_tuple_from_conn(nw_connection_t conn, PionMacTuple *out) {
   memset(out, 0, sizeof(*out));
@@ -3002,7 +3014,7 @@ static int mac_tuple_from_conn(nw_connection_t conn, PionMacTuple *out) {
   return ok;
 }
 
-void *pion_tls_listen_ex(
+int64_t pion_tls_listen_ex(
     const char *host,
     int32_t port,
     const char *cert_pem,
@@ -3016,7 +3028,7 @@ void *pion_tls_listen_ex(
     if (out_fd) {
       *out_fd = -1;
     }
-    return NULL;
+    return 0;
   }
   pthread_once(&g_sigpipe_once, ignore_sigpipe);
   if (out_fd) {
@@ -3026,14 +3038,14 @@ void *pion_tls_listen_ex(
     *out_port = 0;
   }
   if (validate_alpn_csv(alpn_csv, err_buf, err_cap) != 0) {
-    return NULL;
+    return 0;
   }
 
   char detail[256] = {0};
   CFMutableArrayRef certs = load_pem_certificates(cert_pem, detail, sizeof(detail));
   if (!certs) {
     set_err(err_buf, err_cap, "loading certificate chain `%s` failed: %s", cert_pem, detail);
-    return NULL;
+    return 0;
   }
 
   detail[0] = '\0';
@@ -3041,7 +3053,7 @@ void *pion_tls_listen_ex(
   if (!priv_key) {
     CFRelease(certs);
     set_err(err_buf, err_cap, "loading private key `%s` failed: %s", key_pem, detail);
-    return NULL;
+    return 0;
   }
 
   SecCertificateRef leaf = (SecCertificateRef)CFArrayGetValueAtIndex(certs, 0);
@@ -3049,7 +3061,7 @@ void *pion_tls_listen_ex(
     CFRelease(priv_key);
     CFRelease(certs);
     set_err(err_buf, err_cap, "private key `%s` does not match certificate `%s`", key_pem, cert_pem);
-    return NULL;
+    return 0;
   }
 
   SecIdentityRef identity = SecIdentityCreate(NULL, leaf, priv_key);
@@ -3057,7 +3069,7 @@ void *pion_tls_listen_ex(
   if (!identity) {
     CFRelease(certs);
     set_err(err_buf, err_cap, "private key `%s` does not match certificate `%s`", key_pem, cert_pem);
-    return NULL;
+    return 0;
   }
 
   sec_identity_t sec_id = NULL;
@@ -3076,7 +3088,7 @@ void *pion_tls_listen_ex(
   CFRelease(certs);
   if (!sec_id) {
     set_err(err_buf, err_cap, "sec_identity_create failed");
-    return NULL;
+    return 0;
   }
 
   char *alpn_copy = (alpn_csv && alpn_csv[0]) ? strdup(alpn_csv) : NULL;
@@ -3085,7 +3097,7 @@ void *pion_tls_listen_ex(
     free(alpn_copy);
     sec_release(sec_id);
     set_err(err_buf, err_cap, "out of memory");
-    return NULL;
+    return 0;
   }
   pthread_mutex_init(&l->mu, NULL);
   pthread_cond_init(&l->cv, NULL);
@@ -3125,7 +3137,7 @@ void *pion_tls_listen_ex(
     pthread_mutex_destroy(&l->mu);
     free(l);
     set_err(err_buf, err_cap, "listen on %s:%d failed: nw_listener_create failed", bind_host, (int)port);
-    return NULL;
+    return 0;
   }
   l->listener = listener;
 
@@ -3174,6 +3186,7 @@ void *pion_tls_listen_ex(
     nw_retain(new_conn);
     node->conn = new_conn;
     node->fr = fs;
+    l->queued++;
     if (l->tail) {
       l->tail->next = node;
       l->tail = node;
@@ -3184,6 +3197,7 @@ void *pion_tls_listen_ex(
     pthread_mutex_unlock(&l->mu);
   });
 
+  nw_listener_set_new_connection_limit(l->listener, MAC_LISTEN_BACKLOG);
   nw_listener_start(l->listener);
 
   pthread_mutex_lock(&l->mu);
@@ -3197,18 +3211,19 @@ void *pion_tls_listen_ex(
 
   if (!ok) {
     set_err(err_buf, err_cap, "listen on %s:%d failed: %s", bind_host, (int)port, lerr[0] ? lerr : "listener error");
-    pion_tls_listener_close(l);
-    return NULL;
+    l->ref.users = 1;
+    close_listener(l);
+    return 0;
   }
 
   uint16_t bound = nw_listener_get_port(l->listener);
   if (out_port) {
     *out_port = (int32_t)bound;
   }
-  return l;
+  return pion_tls_listener_add(&l->ref);
 }
 
-void *pion_tls_listen(
+int64_t pion_tls_listen(
     const char *host,
     int32_t port,
     const char *cert_pem,
@@ -3221,43 +3236,33 @@ void *pion_tls_listen(
     if (out_fd) {
       *out_fd = -1;
     }
-    return NULL;
+    return 0;
   }
   return pion_tls_listen_ex(host, port, cert_pem, key_pem, NULL, out_fd, out_port, err_buf, err_cap);
 }
 
-void *pion_tls_accept(
-    void *lh,
-    int32_t *out_fd,
-    char *sni_buf,
-    int32_t sni_cap,
-    char *err_buf,
-    int32_t err_cap) {
-  if (!fw_ready(err_buf, err_cap)) {
-    if (out_fd) {
-      *out_fd = -1;
-    }
-    return NULL;
+static void free_listener(PionMacListener *l) {
+  if (l->listener) {
+    nw_release(l->listener);
   }
-  if (out_fd) {
-    *out_fd = -1;
+  if (l->queue) {
+    dispatch_release(l->queue);
+    l->queue = NULL;
   }
-  if (sni_buf && sni_cap > 0) {
-    sni_buf[0] = '\0';
-  }
-  if (!lh) {
-    set_err(err_buf, err_cap, "accept on closed listener");
-    return NULL;
-  }
-  PionMacListener *l = (PionMacListener *)lh;
+  pthread_cond_destroy(&l->cv);
+  pthread_mutex_destroy(&l->mu);
+  free(l);
+}
 
+static void *accept_on(PionMacListener *l, char *sni_buf, int32_t sni_cap, char *err_buf, int32_t err_cap) {
   pthread_mutex_lock(&l->mu);
   while (!l->head && !l->closed && !l->failed && !l->cancelled) {
     pthread_cond_wait(&l->cv, &l->mu);
   }
-  if (!l->head) {
+  if (!l->head || l->closed) {
+    int closed = l->closed;
     pthread_mutex_unlock(&l->mu);
-    set_err(err_buf, err_cap, "accept on listener failed: listener closed");
+    set_err(err_buf, err_cap, closed ? "accept on closed listener" : "accept on listener failed: the system stopped it");
     return NULL;
   }
   PendingConnNode *node = l->head;
@@ -3265,11 +3270,27 @@ void *pion_tls_accept(
   if (!l->head) {
     l->tail = NULL;
   }
+  l->queued--;
+  nw_listener_set_new_connection_limit(l->listener, (uint32_t)(l->queued < MAC_LISTEN_BACKLOG ? MAC_LISTEN_BACKLOG - l->queued : 0));
   pthread_mutex_unlock(&l->mu);
 
   nw_connection_t raw_conn = node->conn;
   PionMacFrState *fr = node->fr;
   free(node);
+
+  pthread_mutex_lock(&l->mu);
+  int stopped = l->closed;
+  pthread_mutex_unlock(&l->mu);
+  if (stopped) {
+    if (fr) {
+      fr_map_remove_ptr(fr);
+      fr_state_release(fr);
+    }
+    nw_connection_cancel(raw_conn);
+    nw_release(raw_conn);
+    set_err(err_buf, err_cap, "accept on closed listener");
+    return NULL;
+  }
 
   PionMacConn *c = (PionMacConn *)calloc(1, sizeof(PionMacConn));
   if (!c) {
@@ -3289,20 +3310,41 @@ void *pion_tls_accept(
   c->fr = fr;
   c->queue = dispatch_queue_create("pion.tls.server_conn", DISPATCH_QUEUE_SERIAL);
 
+  pthread_mutex_lock(&l->mu);
+  c->hs_stop = l->closed;
+  c->hs_next = l->handshakes;
+  l->handshakes = c;
+  pthread_mutex_unlock(&l->mu);
+
   attach_state_handler(c);
   nw_connection_start(c->conn);
 
+  int64_t deadline = mac_now_ms() + PION_TLS_ACCEPT_HANDSHAKE_MS;
+  int64_t left = PION_TLS_ACCEPT_HANDSHAKE_MS;
   pthread_mutex_lock(&c->mu);
-  while (!c->hs_done) {
-    pthread_cond_wait(&c->cv, &c->mu);
+  while (!c->hs_done && !c->hs_stop && left > 0) {
+    mac_cond_wait_ms(&c->cv, &c->mu, left);
+    left = deadline - mac_now_ms();
   }
   int ok = c->hs_ok;
+  if (!c->hs_done) {
+    copy_cstr(c->hs_stop ? "failed: listener closed" : "timed out", c->hs_err, (int32_t)sizeof(c->hs_err));
+  }
+  int unfinished = !c->hs_done;
   char herr[256];
   copy_cstr(c->hs_err, herr, (int32_t)sizeof(herr));
   pthread_mutex_unlock(&c->mu);
 
+  pthread_mutex_lock(&l->mu);
+  PionMacConn **at = &l->handshakes;
+  while (*at != c) {
+    at = &(*at)->hs_next;
+  }
+  *at = c->hs_next;
+  pthread_mutex_unlock(&l->mu);
+
   if (!ok) {
-    set_err(err_buf, err_cap, "TLS server handshake failed: %s", herr[0] ? herr : "peer closed");
+    set_err(err_buf, err_cap, "TLS server handshake %s%s", unfinished ? "" : "failed: ", herr[0] ? herr : "peer closed");
     destroy_conn(c);
     return NULL;
   }
@@ -3318,17 +3360,43 @@ void *pion_tls_accept(
   return c;
 }
 
-void pion_tls_listener_close(void *lh) {
-  if (!fw_ready(NULL, 0)) {
-    return;
+void *pion_tls_accept(
+    int64_t id,
+    int32_t *out_fd,
+    char *sni_buf,
+    int32_t sni_cap,
+    char *err_buf,
+    int32_t err_cap) {
+  if (out_fd) {
+    *out_fd = -1;
   }
-  if (!lh) {
-    return;
+  if (sni_buf && sni_cap > 0) {
+    sni_buf[0] = '\0';
   }
-  PionMacListener *l = (PionMacListener *)lh;
+  PionMacListener *l = (PionMacListener *)pion_tls_listener_acquire(id, 0);
+  if (!l) {
+    set_err(err_buf, err_cap, "accept on closed listener");
+    return NULL;
+  }
+  void *c = accept_on(l, sni_buf, sni_cap, err_buf, err_cap);
+  if (pion_tls_listener_release(&l->ref)) {
+    free_listener(l);
+  }
+  return c;
+}
+
+/* Wakes the threads in `pion_tls_accept` without waiting for them: the last one to
+ * leave frees the listener. */
+static void close_listener(PionMacListener *l) {
   pthread_mutex_lock(&l->mu);
   l->closed = 1;
   pthread_cond_broadcast(&l->cv);
+  for (PionMacConn *c = l->handshakes; c; c = c->hs_next) {
+    pthread_mutex_lock(&c->mu);
+    c->hs_stop = 1;
+    pthread_cond_broadcast(&c->cv);
+    pthread_mutex_unlock(&c->mu);
+  }
   pthread_mutex_unlock(&l->mu);
 
   if (l->listener) {
@@ -3338,8 +3406,6 @@ void pion_tls_listener_close(void *lh) {
       pthread_cond_wait(&l->cv, &l->mu);
     }
     pthread_mutex_unlock(&l->mu);
-    nw_release(l->listener);
-    l->listener = NULL;
   }
   pthread_mutex_lock(&l->mu);
   while (l->head) {
@@ -3355,13 +3421,16 @@ void pion_tls_listener_close(void *lh) {
   }
   l->tail = NULL;
   pthread_mutex_unlock(&l->mu);
-  if (l->queue) {
-    dispatch_release(l->queue);
-    l->queue = NULL;
+  if (pion_tls_listener_release(&l->ref)) {
+    free_listener(l);
   }
-  pthread_cond_destroy(&l->cv);
-  pthread_mutex_destroy(&l->mu);
-  free(l);
+}
+
+void pion_tls_listener_close(int64_t id) {
+  PionMacListener *l = (PionMacListener *)pion_tls_listener_acquire(id, 1);
+  if (l) {
+    close_listener(l);
+  }
 }
 
 #endif

@@ -570,3 +570,54 @@ test "ChunkedDecoder caps chunk extensions and trailers" {
   let fed_ext = chunked_framing_feed(f, ext.to_string() + "\r\nZ\r\n0\r\n\r\n", 0)
   assert(fed_ext == 1, "framer keeps long extensions")
 }
+
+test "conn_read_request_timeout ends a request that never does" (w : World) {
+  let l = tcp_listen(w, "127.0.0.1", 0)
+  let c = tcp_connect(w, "127.0.0.1", tcp_local_port(w, l))
+  let conn = new_conn(tcp_accept(w, l))
+  // Two requests in one piece: the second one is there without a read.
+  let _ = tcp_write(w, c, "GET /a HTTP/1.1\r\nHost: h\r\n\r\nGET /b HTTP/1.1\r\nHost: h\r\n\r\n")
+  let mut i = 0
+  while i < 2 {
+    match conn_read_request_timeout(w, conn, 60000) {
+      Ok(Some(r)) => assert(r.path == (if i == 0 { "/a" } else { "/b" }), r.path)
+      Ok(None) => assert(false, "no request")
+      Err(e) => assert(false, e)
+    }
+    i = i + 1
+  }
+  // Nothing at all, then half a request.
+  while i < 4 {
+    match conn_read_request_timeout(w, conn, 20) {
+      Ok(_) => assert(false, "a request out of nothing")
+      Err(e) => assert(e.contains("timed out"), e)
+    }
+    let _ = tcp_write(w, c, "GET /c HTTP/1.1\r\n")
+    i = i + 1
+  }
+  tcp_close(w, conn.fd)
+  tcp_close(w, c)
+  tcp_close(w, l)
+}
+
+test "conn_read_request_timeout counts from the start, not from the last byte" (w : World) {
+  let l = tcp_listen(w, "127.0.0.1", 0)
+  let port = tcp_local_port(w, l)
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      let c = tcp_connect(w, "127.0.0.1", port)
+      let _ = tcp_write(w, c, "POST /d HTTP/1.1\r\nHost: h\r\nContent-Length: 8000000\r\n\r\n")
+      // A byte at a time, so that one is nearly always there, until the reader is gone.
+      while tcp_write(w, c, "x") == 1 {
+      }
+      tcp_close(w, c)
+    })
+    let conn = new_conn(tcp_accept(w, l))
+    match conn_read_request_timeout(w, conn, 50) {
+      Ok(_) => assert(false, "the request was never sent whole")
+      Err(e) => assert(e.contains("timed out"), e)
+    }
+    tcp_close(w, conn.fd)
+  })
+  tcp_close(w, l)
+}

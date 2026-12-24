@@ -120,7 +120,9 @@ int32_t pion_tls_wake_token(int64_t token);
 
 void pion_tls_close(void *h);
 
-void *pion_tls_listen(
+/* The number of the listener, 0 on failure. Any thread may use it. Programs that
+ * call these functions from C hold it as the `void *` it was before. */
+int64_t pion_tls_listen(
     const char *host,
     int32_t port,
     const char *cert_pem,
@@ -130,7 +132,7 @@ void *pion_tls_listen(
     char *err_buf,
     int32_t err_cap);
 
-void *pion_tls_listen_ex(
+int64_t pion_tls_listen_ex(
     const char *host,
     int32_t port,
     const char *cert_pem,
@@ -141,15 +143,22 @@ void *pion_tls_listen_ex(
     char *err_buf,
     int32_t err_cap);
 
+/* What a client has for the whole handshake, however many pieces it arrives in. */
+#define PION_TLS_ACCEPT_HANDSHAKE_MS 10000
+
+/* Several threads may wait on one listener. An error that starts with `accept` is
+ * about the listener; any other one is about one connection, and the listener
+ * stays usable. */
 void *pion_tls_accept(
-    void *lh,
+    int64_t id,
     int32_t *out_fd,
     char *sni_buf,
     int32_t sni_cap,
     char *err_buf,
     int32_t err_cap);
 
-void pion_tls_listener_close(void *lh);
+/* Wakes every thread in `pion_tls_accept`, and does not wait for them. */
+void pion_tls_listener_close(int64_t id);
 
 void pion_tls_android_set_vm(void *vm);
 
