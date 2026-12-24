@@ -60,3 +60,34 @@ report = json.loads(parallel)
 assert [t["name"] for t in report["tests"] if not t["ok"]] == ["sel_0126"]
 recovered = report["tests"][127]
 assert recovered["isolated_rerun"] and recovered["batch_prior"] == ["sel_0063"], recovered
+
+# A package of a few batches learns its order too: 70 tests, 5 batches.
+small = temp / "schedule_small"
+(small / "src").mkdir(parents=True)
+(small / "pion.toml").write_text('[package]\nname = "schedule_small"\nversion = "0.1.0"\n')
+(small / "src" / "lib.pion").write_text("pub fn id(x : Int) -> Int { x }\n")
+(small / "src" / "lib_test.pion").write_text(
+    "".join(f'test "s{i}" {{ debug_assert(id({i}) == {i}) }}\n' for i in range(70)))
+before = set(profile.parent.iterdir())
+
+
+def run_small():
+    result = subprocess.run(
+        [compiler, "test", "--jobs", "2", "--json", "--events", str(events), str(small)],
+        capture_output=True, timeout=60)
+    assert result.returncode == 0, (result.stdout, result.stderr)
+    rows = [json.loads(line) for line in events.read_bytes().splitlines()]
+    starts = [r["indices"] for r in rows if r["event"] == "unit_start" and r["phase"] == "run"]
+    assert sorted(starts) == [list(range(i, 70, 5)) for i in range(5)], starts
+    return result.stdout, starts[0][0]
+
+
+cold, first = run_small()
+assert first < 2, first
+small_profile, = set(profile.parent.iterdir()) - before
+key, values = small_profile.read_bytes().split(b"\n")
+assert len(values.split(b",")) == 5
+small_profile.write_bytes(key + b"\n1,1,1,1000,1000")
+warm, first = run_small()
+assert first >= 3, first
+assert cold == warm

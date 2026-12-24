@@ -2831,7 +2831,7 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
   `64` batches of 16–128 tests each for `1025 <= N <= 8192`;
   and `ceil(N / 128)` batches of at most 128 tests each for `N > 8192` (test `i` goes to batch `i % num_batches`;
   `bin -2 <token> -1` remains accepted for direct binary invocation), independent of `--jobs` so batch boundaries and `--json` output stay byte-for-byte identical for any `--jobs`. Tests within the same batch share process state.
-  For a parallel run with at least 64 batches, the runner may dispatch whole batches longest first using elapsed times from a previous successful run with the same ordered test selection.
+  For a parallel run of a package with at least 2 batches, the runner may dispatch whole batches longest first using elapsed times from a previous successful run with the same ordered test selection.
   These optional hints live in `$PION_CACHE_DIR/test-schedule/`; missing or invalid history falls back to batch order and never decides which tests execute.
   On the explicit-index token form (`bin -2 <token> <i0> ... <ik>`), the test harness flushes `<token>\n` after every completed test plus one final `<token>\n` upon reaching `@done` (whereas `bin -2 <token> -1` emits only the final `@done` token). If a batch exits non-zero (panic,
   assertion failure, crash, or non-zero exit) or exits `0` early without emitting all `K + 1` tokens (e.g. a test calling `exit(0)` / `_Exit(0)`),
