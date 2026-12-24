@@ -354,6 +354,15 @@ bg_task test_rt "test_rt (runtime unit + MT + TCP loopback)" sh -euc '
   "$TMP_DIR/test_rt_reap_win.exe" --slab-subpage
   "$TMP_DIR/test_rt_reap_win.exe" --immortal-ascii-mt
   "$TMP_DIR/test_rt_reap_win.exe" --immortal-ascii-state1-fallback
+  # The whole suite again with the hooks in: test_rt_win.exe links the shipped
+  # runtime, so it skips every check that needs one.
+  hook_start=$(date +%s)
+  if ! "$TMP_DIR/test_rt_reap_win.exe" > "$TMP_DIR/test_rt_hooks.out" 2>&1; then
+    cat "$TMP_DIR/test_rt_hooks.out"
+    exit 1
+  fi
+  sed "s/^/[hooks] /" "$TMP_DIR/test_rt_hooks.out"
+  echo "[hooks] test_rt with test hooks: $(( $(date +%s) - hook_start )) s"
   "$TMP_DIR/test_alloc_hooks_win.exe"
   "$TMP_DIR/test_alloc_hooks_archive_win.exe"
   "$TMP_DIR/test_simd_win.exe" || { echo "FAIL: test_simd_win.exe exited $?" >&2; exit 1; }
