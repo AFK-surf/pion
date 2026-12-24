@@ -75,7 +75,7 @@ Standard library (`os`, `proc`, `json`, `http`, `tls`, ...) ships with pionc: `o
 
 ### embed | include_str,include_bytes,pkg_version,build_define,go_embed,ldflags,version | §3.3 | Compile-time files and build info
 Whole top-level `let` initializer only (`E_EMBED_CONTEXT`): `let HELP : String = include_str("help.txt")`, `let LOGO : ImmBytes = include_bytes("logo.png")` (literal paths relative to source, inside package), `let VERSION : String = pkg_version()` (calling package's `[package] version`, so read in the executable and pass to libraries), `let SHA : Option[String] = build_define("GIT_SHA")` (`pionc build|run|test -D GIT_SHA=$(git rev-parse HEAD)`).
-- Static immortal data resolved after type checking. Use the binding anywhere (generics, defaults, other packages). Package cache keys include contents, version and `-D` values read. User definitions shadow builtins as usual.
+- Static immortal data resolved after type checking, usable anywhere. Package cache keys include contents, version and `-D` values read. User definitions shadow builtins.
 
 ### test | tests,assert,debug_assert,bench,bench_loop | §3.2 | `test` and `bench` blocks
 `pionc test` runs `test "t" { assert(f() == 3, "f") }`: non-keyword `assert(cond[, msg])` (shadowable, lazy `msg`) stays active in `--release`, while `debug_assert` is stripped. `test "io" (w : World) { ... }` gets the test binary's `World` for IO (other params: `E_TEST_PARAMS`). `pionc bench` runs `bench "b" { bench_loop { f() } }`.
@@ -189,9 +189,9 @@ Use `fixed_array_data_ptr(a)`, n floats (negative traps). IEEE, no FMA, NaN `0x7
 ### simd_crc32 | simd,crc32,crc32c,simd_crc32_ieee_bytes,simd_crc32_ieee_imm_bytes,simd_crc32c_bytes,simd_crc32c_imm_bytes | §4.2 | CRC-32 (IEEE, Castagnoli)
 `simd_crc32_ieee_bytes` (`0xEDB88320U`) and `simd_crc32c_bytes` (`0x82F63B78U`) update a UInt over `[start,end)`. Start at `0U`, pass the result on. `_imm_bytes` takes ImmBytes.
 
-### simd_find | simd,simd_find_byte_bytes,simd_find_byte_str,simd_find_any2_bytes,simd_find_any2_str,simd_find_any3_bytes,simd_find_any3_str,simd_find_any4_bytes,simd_find_any4_str,simd_find_ascii_special2_bytes,simd_find_ascii_special2_str,simd_find_bytes,simd_find_str,simd_mismatch_bytes,simd_cmp_bytes,simd_count_chars_bytes,memchr,memmem,memcmp,find | §4.2 | SIMD byte search, compare
+### simd_find | simd,simd_find_byte_bytes,simd_find_byte_str,simd_find_any2_bytes,simd_find_any2_str,simd_find_any3_bytes,simd_find_any3_str,simd_find_any4_bytes,simd_find_any4_str,simd_find_ascii_special2_bytes,simd_find_ascii_special2_str,simd_find_bytes,simd_find_str,simd_mismatch_bytes,simd_cmp_bytes,simd_count_chars_bytes,simd_find_range_bytes,memchr,memmem,memcmp,find | §4.2 | SIMD byte search, compare
 `simd_find_*_{bytes,str}(data, start, end, ...)`: first match in `[start,end)` or -1. `byte`, `any2/3/4`: any given byte, `ascii_special2` also <32 or >=128. `simd_find_{bytes,str}(..., needle)`: substring, empty matches at start.
-`simd_mismatch_bytes(a, a0, a1, b, b0, b1)`: common prefix length; `simd_cmp_bytes`: unsigned order -1/0/1; `simd_count_chars_bytes(a, a0, a1)`: UTF-8 characters. Take any bytes, String or view.
+`simd_mismatch_bytes(a, a0, a1, b, b0, b1)`: common prefix length; `simd_cmp_bytes`: unsigned order -1/0/1; `simd_find_range_bytes`: first `b` range in `a` or -1; `simd_count_chars_bytes(a, a0, a1)`: UTF-8 characters. Take any bytes, String or view.
 Bad ranges panic. `_bytes` takes ImmBytes.
 
 
@@ -293,10 +293,10 @@ Bad ranges panic. `_bytes` takes ImmBytes.
 `--json`: `code`, `fixit`, `edits`. `--fix` applies `"machine"`, leaves `"maybe"` in output. `--include-tests` checks `*_test.pion` as `pionc test` does (with `[dev-dependencies]`), else `unchecked_test_files` counts them (with it: those behind source errors). `--server` rejects `--fix`, `--jobs` and `--json`.
 
 ### lint | - | §5.6 | pionc lint
-20 mandatory `L_*` rules plus diagnostic-only opt-in `--rule L_DEBUG_ASSERT_IN_TEST` (no `"machine"` edit). `--fix` applies `"machine"` edits from mandatory rules (e.g. `L_MAP_KEYS_LENGTH`). `--fix --wrap-unsafe` applies no other edit: it wraps unguarded operations in lexical unsafe blocks and lists the errors left to fix by hand. See `docs/diagnostics.md`.
+20 mandatory `L_*` rules plus diagnostic-only opt-in `--rule L_DEBUG_ASSERT_IN_TEST` (no `"machine"` edit). `--fix` applies `"machine"` edits from mandatory rules (e.g. `L_MAP_KEYS_LENGTH`). `--fix --wrap-unsafe` applies no other edit: it wraps unguarded operations in lexical unsafe blocks and lists the errors left. See `docs/diagnostics.md`.
 
 ### audit | unsafe,trust | §5.6.1 | pionc audit
-Reports unsafe operations and trust boundaries per package and file. `--json`: counts and locations. `--workspace`, `--include-tests` and `--include-deps` expand the report. `tests_skipped` names packages whose tests were left out behind source errors: fix those, audit again.
+Reports unsafe operations and trust boundaries per package and file. `--json`: counts and locations. `--workspace`, `--include-tests` and `--include-deps` expand it. `tests_skipped` names packages whose tests were left out behind source errors: fix them, audit again.
 
 ### query | - | §5.2 | pionc query
 `--package` is `query types` only; `--include-tests` is `query types`/`analyze` only.

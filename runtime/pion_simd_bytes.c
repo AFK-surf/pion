@@ -5,8 +5,9 @@
  * Compiled as a separate archive member so programs that do not call
  * `simd_find_byte_{bytes,str}` / `simd_find_any{2,3,4}_{bytes,str}` /
  * `simd_find_ascii_special2_{bytes,str}` / `simd_find_{bytes,str}` /
- * `simd_{mismatch,cmp}_bytes` / `simd_count_chars_bytes` (including every other
- * SIMD caller) link +0 B of this code.
+ * `simd_find_range_bytes` / `simd_{mismatch,cmp}_bytes` /
+ * `simd_count_chars_bytes` (including every other SIMD caller) link +0 B of
+ * this code.
  *
  * Contract (SPEC.md §4.2), identical on every backend (this file, the Native
  * QBE scalar fallback and the Wasm32 `+simd128` kernels in
@@ -26,6 +27,7 @@
  *     and once the candidate checks cost more than `4 * scanned + 256` bytes
  *     it finishes the rest with the linear Two-Way algorithm (Crochemore and
  *     Perrin), so the worst case stays O(n + m) with O(1) extra memory;
+ *     `find_range` takes the needle as a range too, checked after the haystack;
  *   - `mismatch` / `cmp` compare `a[a_start .. a_end)` with
  *     `b[b_start .. b_end)`, checking the range of `a` first and then that of
  *     `b`: the length of the common prefix, and -1 / 0 / 1 for the unsigned
@@ -1039,6 +1041,15 @@ static inline const uint8_t *pion_sb_operand(void *obj, int32_t start, int32_t e
         (void)pion_sb_bytes(obj, start, end);
     }
     return b->data + start;
+}
+
+int32_t pion_simd_find_range_bytes(void *hay, int32_t start, int32_t end, void *needle, int32_t needle_start, int32_t needle_end) {
+    const uint8_t *p = pion_sb_operand(hay, start, end);
+    const uint8_t *nd = pion_sb_operand(needle, needle_start, needle_end);
+    int64_t m = (int64_t)needle_end - needle_start;
+    if (m == 0) return start;
+    if (m > (int64_t)end - start) return -1;
+    return pion_sb_ret(pion_sb_find_sub(p, (int64_t)end - start, nd, m), start);
 }
 
 int32_t pion_simd_mismatch_bytes(void *a, int32_t a_start, int32_t a_end, void *b, int32_t b_start, int32_t b_end) {
