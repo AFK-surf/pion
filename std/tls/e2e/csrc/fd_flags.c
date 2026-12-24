@@ -1,6 +1,8 @@
-/* Test helper for the std/tls e2e: a socket's file status flags (POSIX
- * F_GETFL), or -1 where there are none to read (Windows). */
+/* Test helpers for the std/tls e2e. */
 #include <stdint.h>
+
+/* A socket's file status flags (POSIX F_GETFL), or -1 where there are none to
+ * read (Windows). */
 #ifdef _WIN32
 int32_t tls_e2e_fd_flags(int32_t fd) {
   (void)fd;
@@ -10,5 +12,26 @@ int32_t tls_e2e_fd_flags(int32_t fd) {
 #include <fcntl.h>
 int32_t tls_e2e_fd_flags(int32_t fd) {
   return (int32_t)fcntl((int)fd, F_GETFL);
+}
+#endif
+
+/* Raises the limit of every later `tls_close` to `ms` on macOS; 0 leaves the one
+ * that programs get. Returns the limit a close has to keep now, in ms. */
+#ifdef __APPLE__
+#include <TargetConditionals.h>
+#endif
+#if defined(__APPLE__) && TARGET_OS_OSX
+void pion_tls_test_close_limit(int32_t ms);
+int32_t tls_e2e_close_limit(int32_t ms) {
+  if (ms == 0) {
+    return 500;
+  }
+  pion_tls_test_close_limit(ms);
+  return ms;
+}
+#else
+int32_t tls_e2e_close_limit(int32_t ms) {
+  (void)ms;
+  return 500;
 }
 #endif

@@ -72,6 +72,10 @@ expect_refused "key as certificate" "loading certificate chain" --cert "$TMP/key
 
 echo "=== [3/3] server mode vs standard clients ($("$PYTHON" -c 'import ssl; print(ssl.OPENSSL_VERSION)')) ==="
 HAS13="$("$PYTHON" -c 'import ssl; print(1 if ssl.HAS_TLSv1_3 else 0)')"
+if [ "$HAS13" = 0 ] && [ "${GITHUB_ACTIONS:-}" = true ]; then
+  echo "FAIL: $PYTHON has no TLS 1.3, so CI would only test TLS 1.2" >&2
+  exit 1
+fi
 mkfifo "$TMP/port.fifo"
 "$TMP/https_server" --cert "$TMP/cert.pem" --key "$TMP/key.pem" --port-file "$TMP/port.fifo" \
   > "$TMP/server.out" 2> "$TMP/server.err" &

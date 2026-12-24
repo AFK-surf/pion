@@ -11,6 +11,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
@@ -916,6 +917,12 @@ typedef struct {
   int established;
   /* Atomic: bytes the caller's socket has taken from the relay. */
   uint64_t sent;
+  /* Atomic, set by the relay: errno of a failed send to the peer, and of a
+   * failed receive from it. What was received before is still delivered. */
+  int out_err;
+  int in_err;
+  /* Set before in_err: whether an alert ended what was received (RelayRecs). */
+  int in_alert;
   /* The caller's file status flags, restored when the handshake fails: the
    * relay runs both sockets with O_NONBLOCK (send(2) with MSG_DONTWAIT can
    * still block on Darwin; see relay_send_some). */
@@ -1153,12 +1160,35 @@ static int relay_send_some(int to, const uint8_t *buf, size_t *off, size_t len) 
   return 0;
 }
 
-/* Bytes sent on `fd` that the peer has not acknowledged. */
+/* Bytes sent on `fd` that the peer has not acknowledged, -1 when the connection
+ * is gone. */
 static int fd_unacked_bytes(int fd) {
+  /* After a reset SO_NWRITE keeps its last value, though nothing will be
+   * acknowledged any more. */
+  struct tcp_connection_info ti;
+  socklen_t tl = sizeof(ti);
+  if (getsockopt(fd, IPPROTO_TCP, TCP_CONNECTION_INFO, &ti, &tl) == 0 && ti.tcpi_state == 0) {
+    return -1;
+  }
   int left = 0;
   socklen_t len = sizeof(left);
   return getsockopt(fd, SOL_SOCKET, SO_NWRITE, &left, &len) == 0 ? left : 0;
 }
+
+/* How long a close waits at most. On a machine whose processors are all busy the
+ * system's answers can take that long though everything has arrived. The e2e
+ * program, built with PION_TLS_TEST, can raise it, to tell that from a wait
+ * without end. */
+#define MAC_CLOSE_LIMIT_DEFAULT_US 500000LL
+#ifdef PION_TLS_TEST
+static int64_t g_close_limit_us = MAC_CLOSE_LIMIT_DEFAULT_US;
+void pion_tls_test_close_limit(int32_t ms) {
+  __atomic_store_n(&g_close_limit_us, (int64_t)ms * 1000LL, __ATOMIC_RELAXED);
+}
+#define MAC_CLOSE_LIMIT_US __atomic_load_n(&g_close_limit_us, __ATOMIC_RELAXED)
+#else
+#define MAC_CLOSE_LIMIT_US MAC_CLOSE_LIMIT_DEFAULT_US
+#endif
 
 /* Ends the sending direction of the caller's socket, then discards what still
  * arrives until the peer has acknowledged everything, for at most 500 ms.
@@ -1166,7 +1196,7 @@ static int fd_unacked_bytes(int fd) {
  * and what was not acknowledged is lost. */
 static void relay_end_sending(FdRelay *r, uint8_t *sink, size_t cap) {
   struct pollfd p = {r->user_fd, POLLIN, 0};
-  int64_t until = mac_now_us() + 500000LL;
+  int64_t until = mac_now_us() + MAC_CLOSE_LIMIT_US;
   shutdown(r->user_fd, SHUT_WR);
   while (fd_unacked_bytes(r->user_fd) > 0 && relay_wait_ms(r) != 0 && mac_now_us() < until) {
     /* Nothing tells of an acknowledgement: look again after 1 ms. */
@@ -1175,6 +1205,40 @@ static void relay_end_sending(FdRelay *r, uint8_t *sink, size_t cap) {
       if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
         p.fd = -1;
       }
+    }
+  }
+}
+
+/* The peer's TLS records as the relay passes them on, in pieces of any size.
+ * `alert` tells what the last byte so far ends: 1 an alert, 2 a record that in
+ * TLS 1.3 has the size of one (2 bytes, a type and a tag), 0 anything else. A
+ * reset after the peer's close_notify is no error: everything had arrived. */
+typedef struct {
+  uint8_t hdr[5];
+  int hdr_len;
+  uint32_t left;
+  int alert;
+} RelayRecs;
+
+static void relay_follow_records(RelayRecs *s, const uint8_t *p, size_t n) {
+  while (n > 0) {
+    s->alert = 0;
+    if (s->hdr_len < 5) {
+      s->hdr[s->hdr_len++] = *p++;
+      n--;
+      if (s->hdr_len < 5) {
+        continue;
+      }
+      s->left = (uint32_t)s->hdr[3] << 8 | s->hdr[4];
+    } else {
+      size_t k = n < s->left ? n : s->left;
+      s->left -= (uint32_t)k;
+      p += k;
+      n -= k;
+    }
+    if (s->left == 0) {
+      s->alert = s->hdr[0] == 21 ? 1 : s->hdr[0] == 23 && s->hdr[3] == 0 && s->hdr[4] == 19 ? 2 : 0;
+      s->hdr_len = 0;
     }
   }
 }
@@ -1218,7 +1282,8 @@ static void *relay_thread_main(void *arg) {
    * reading fills `in`, and its own data must still reach the peer. */
   uint8_t out[16384], in[16384];
   size_t out_off = 0, out_len = 0, in_off = 0, in_len = 0;
-  int in_open = 1;
+  int in_open = 1, out_open = 1;
+  RelayRecs recs = {{0}, 0, 0, 0};
   struct pollfd pfds[3];
   int wait_ms;
   while ((wait_ms = relay_wait_ms(r)) != 0) {
@@ -1246,7 +1311,7 @@ static void *relay_thread_main(void *arg) {
         /* Network.framework closed its side. After a failed handshake (it
          * cancels the connection before wrap returns) the socket is still the
          * caller's: leave it as it is. */
-        if (__atomic_load_n(&r->established, __ATOMIC_ACQUIRE)) {
+        if (out_open && __atomic_load_n(&r->established, __ATOMIC_ACQUIRE)) {
           relay_end_sending(r, in, sizeof(in));
         }
         break;
@@ -1255,21 +1320,37 @@ static void *relay_thread_main(void *arg) {
     if (in_open && !in_held && pfds[1].revents) {
       ssize_t n = recv(r->user_fd, in, sizeof(in), 0);
       if (n > 0) {
+        relay_follow_records(&recs, in, (size_t)n);
         in_off = 0;
         in_len = (size_t)n;
       } else if (n == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
         /* The peer sends no more; what the caller writes still goes out.
          * Closing local_fd here would reset it under a pending write, and
-         * Network.framework would drop what it has not read yet. */
+         * Network.framework would drop what it has not read yet. It takes the
+         * end of local_fd for a clean one, so a reset is told apart first. */
+        if (n < 0) {
+          r->in_alert = recs.alert;
+          __atomic_store_n(&r->in_err, errno, __ATOMIC_RELEASE);
+        }
         in_open = 0;
         shutdown(local_fd, SHUT_WR);
       }
     }
     size_t out_was = out_off;
-    int out_bad = relay_send_some(r->user_fd, out, &out_off, out_len) != 0;
+    int out_bad = out_open && relay_send_some(r->user_fd, out, &out_off, out_len) != 0;
     __atomic_fetch_add(&r->sent, out_off - out_was, __ATOMIC_RELEASE);
     if (out_bad) {
-      break;
+      if (!__atomic_load_n(&r->established, __ATOMIC_ACQUIRE)) {
+        break;
+      }
+      /* The peer takes no more. What it sent before (an early response) is
+       * still delivered, so local_fd stays open and the rest is dropped:
+       * closing it would make Network.framework drop what it has not read. */
+      __atomic_store_n(&r->out_err, errno, __ATOMIC_RELEASE);
+      out_open = 0;
+    }
+    if (!out_open) {
+      out_off = out_len;
     }
     if (relay_send_some(local_fd, in, &in_off, in_len) != 0) {
       /* Network.framework reads no more; what it wrote before still goes out. */
@@ -1995,6 +2076,13 @@ int32_t pion_tls_write_ex(
   if (len <= 0) {
     return 0;
   }
+  int gone = c->has_relay ? __atomic_load_n(&c->relay->out_err, __ATOMIC_ACQUIRE) : 0;
+  if (gone) {
+    c->last_io_kind = pion_ioerr_kind_from_errno(gone);
+    c->last_io_code = gone;
+    set_err(err_buf, err_cap, "TLS write failed: %s", strerror(gone));
+    return -1;
+  }
   SendState *st = (SendState *)calloc(1, sizeof(SendState));
   if (!st) {
     set_err(err_buf, err_cap, "out of memory");
@@ -2138,7 +2226,16 @@ static void mac_start_receive_locked(PionMacConn *c) {
             return true;
           });
         }
-        if (is_complete) {
+        int reset = is_complete && c->has_relay ? __atomic_load_n(&c->relay->in_err, __ATOMIC_ACQUIRE) : 0;
+        if (reset && (c->relay->in_alert == 1 || (c->relay->in_alert == 2 && strcmp(c->protocol, "TLSv1.3") == 0))) {
+          reset = 0; /* the peer had ended the stream before */
+        }
+        if (reset && !c->rx_err) {
+          c->rx_err = 1;
+          c->rx_io_kind = pion_ioerr_kind_from_errno(reset);
+          c->rx_io_code = reset;
+          snprintf(c->rx_err_msg, sizeof(c->rx_err_msg), "TLS read failed: %s", strerror(reset));
+        } else if (is_complete) {
           c->eof = 1;
         }
         // A failed state cancels pending receives. Keep the original cause.
@@ -2590,10 +2687,15 @@ static int mac_tcp_idle(PionMacConn *c, uint64_t passed) {
         c->tcp_idle = 0;
         return 0;
       }
+      /* Documented for a connection up to the ready state only. */
+      nw_data_transfer_report_t rep = nw_connection_create_new_data_transfer_report(c->conn);
+      if (!rep) {
+        free(a);
+        return 1; /* no TCP to ask */
+      }
       a->refs = 2;
       a->done = dispatch_semaphore_create(0);
       c->tcp_ask = a;
-      nw_data_transfer_report_t rep = nw_connection_create_new_data_transfer_report(c->conn);
       nw_data_transfer_report_collect(rep, c->queue, ^(nw_data_transfer_report_t r) {
         a->sent = nw_data_transfer_report_get_sent_transport_byte_count(r, NW_ALL_PATHS);
         dispatch_semaphore_signal(a->done);
@@ -2645,8 +2747,14 @@ static int64_t mac_undelivered_bytes(PionMacConn *c) {
     pthread_mutex_unlock(&fs->mu);
   }
   if (c->has_relay) {
+    if (__atomic_load_n(&c->relay->out_err, __ATOMIC_ACQUIRE)) {
+      return 0; /* the peer takes no more */
+    }
     uint64_t sent = __atomic_load_n(&c->relay->sent, __ATOMIC_ACQUIRE);
-    return (int64_t)(in_tls + (passed > sent ? passed - sent : 0)) + fd_unacked_bytes(c->relay->user_fd);
+    int unacked = fd_unacked_bytes(c->relay->user_fd);
+    /* With the connection gone the relay may stop with bytes in hand, and
+     * `sent` then never reaches `passed`. */
+    return unacked < 0 ? 0 : (int64_t)(in_tls + (passed > sent ? passed - sent : 0)) + unacked;
   }
   uint64_t missing = in_tls == 0 && passed > 0 && !mac_tcp_idle(c, passed);
   uint32_t unacked = mac_tcp_unacked_bytes(c->conn);
@@ -2666,7 +2774,7 @@ static int64_t mac_drain_conn(PionMacConn *c) {
     return 1;
   }
 
-  int64_t deadline = mac_now_us() + 500000LL;
+  int64_t deadline = mac_now_us() + MAC_CLOSE_LIMIT_US;
   int64_t step_us = 200LL;
   while (!c->cancelled && !c->rx_err) {
     /* Unread data would hold the peer up, and reset the connection at the end. */
