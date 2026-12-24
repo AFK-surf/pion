@@ -677,6 +677,89 @@ static int verify_peer_cert(PionWinConn *c, const char *host, char *err_buf, siz
   return verified;
 }
 
+/* TCP_INFO_v0 of SIO_TCP_INFO (Windows 10 1703), which mstcpip.h only declares
+ * for that target version. */
+#define WIN_SIO_TCP_INFO _WSAIORW(IOC_VENDOR, 39)
+#define WIN_TCP_FIN_WAIT_2 6
+#define WIN_TCP_TIME_WAIT 10
+typedef struct {
+  DWORD state;
+  DWORD mss;
+  ULONG64 connection_ms;
+  BOOLEAN timestamps;
+  ULONG rtt_us;
+  ULONG min_rtt_us;
+  ULONG in_flight;
+  ULONG cwnd;
+  ULONG snd_wnd;
+  ULONG rcv_wnd;
+  ULONG rcv_buf;
+  ULONG64 bytes_out;
+  ULONG64 bytes_in;
+  ULONG reordered;
+  ULONG retransmitted;
+  ULONG fast_retransmits;
+  ULONG dup_acks;
+  ULONG timeouts;
+  UCHAR syn_retransmits;
+} WinTcpInfo;
+
+static int win_tcp_info(SOCKET sock, WinTcpInfo *info) {
+  DWORD version = 0;
+  DWORD n = 0;
+  return WSAIoctl(sock, WIN_SIO_TCP_INFO, &version, sizeof version, info, sizeof *info, &n, NULL, NULL) == 0;
+}
+
+/* closesocket() on a socket that holds unread data, or that receives some
+ * later, resets the connection and drops what was not sent yet: a TLS 1.3
+ * client that writes and closes before it read the server's session tickets
+ * loses the end of what it wrote.
+ *
+ * Call before close_notify is sent: 0 when a plain close loses nothing, which
+ * is the case after the response to everything written was read. With nothing
+ * in flight, data can only be left when the peer's window has no room. */
+static int win_linger_needed(SOCKET sock) {
+  u_long unread = 0;
+  WinTcpInfo info;
+  if (ioctlsocket(sock, FIONREAD, &unread) == 0 && unread > 0) {
+    return 1;
+  }
+  return !win_tcp_info(sock, &info) || info.in_flight > 0 || info.snd_wnd < info.mss;
+}
+
+/* Ends the sending direction, then discards what arrives until the peer's
+ * system has everything (it acknowledged the FIN), the peer closes, or the
+ * deadline passes. The caller closes the socket. recv() does not block: every
+ * handshake that succeeds leaves the socket non-blocking and bound to an event,
+ * and Windows refuses to make it blocking again while it is. */
+static void win_linger(SOCKET sock, ULONGLONG deadline) {
+  char sink[16384];
+  int step_ms = 0;
+  if (shutdown(sock, SD_SEND) != 0) {
+    return;
+  }
+  while (GetTickCount64() < deadline) {
+    int n = recv(sock, sink, sizeof sink, 0);
+    if (n > 0) {
+      continue;
+    }
+    if (n == 0 || WSAGetLastError() != WSAEWOULDBLOCK) {
+      return;
+    }
+    WinTcpInfo info;
+    if (win_tcp_info(sock, &info) && (info.state == WIN_TCP_FIN_WAIT_2 || info.state == WIN_TCP_TIME_WAIT)) {
+      return;
+    }
+    /* No event tells that the peer acknowledged: look again after a short wait. */
+    fd_set fds;
+    FD_ZERO(&fds);
+    FD_SET(sock, &fds);
+    struct timeval tv = {0, step_ms * 1000};
+    (void)select(0, &fds, NULL, NULL, &tv);
+    step_ms = step_ms == 0 ? 1 : step_ms < 8 ? step_ms * 2 : step_ms;
+  }
+}
+
 static void free_win_conn(PionWinConn *c) {
   if (!c) {
     return;
@@ -1675,6 +1758,8 @@ void pion_tls_close(void *h) {
     pion_tls_wake_reg_remove(c->wake_token);
     c->wake_token = 0;
   }
+  ULONGLONG linger_until = GetTickCount64() + 500ULL;
+  int linger = c->owns_sock && c->sock != INVALID_SOCKET && !c->io_err && win_linger_needed(c->sock);
   if (c->has_ctxt && c->sock != INVALID_SOCKET) {
     DWORD shutdown_type = SCHANNEL_SHUTDOWN;
     SecBuffer sb;
@@ -1701,12 +1786,15 @@ void pion_tls_close(void *h) {
           &c->cred, &c->ctxt, NULL, req_flags, 0, 0, NULL, 0, &c->ctxt, &out_d, &out_flags, NULL);
       if ((sh_ss == SEC_E_OK || sh_ss == SEC_I_CONTEXT_EXPIRED) && out_b.pvBuffer && out_b.cbBuffer > 0) {
         (void)win_send_all_timed(
-            c->sock, (const uint8_t *)out_b.pvBuffer, (size_t)out_b.cbBuffer, GetTickCount64() + 500ULL, NULL);
+            c->sock, (const uint8_t *)out_b.pvBuffer, (size_t)out_b.cbBuffer, linger_until, NULL);
       }
       if (out_b.pvBuffer) {
         FreeContextBuffer(out_b.pvBuffer);
       }
     }
+  }
+  if (linger) {
+    win_linger(c->sock, linger_until);
   }
   free_win_conn(c);
 }

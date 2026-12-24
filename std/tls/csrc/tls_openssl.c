@@ -2,6 +2,7 @@
 #define _GNU_SOURCE
 
 #include "tls_abi.h"
+#include "tls_linger.h"
 #include "tls_wake_reg.h"
 #include "pion_ioerr.h"
 
@@ -366,6 +367,7 @@ typedef struct {
   int64_t wake_token;
   int owns_ctx;
   int owns_fd;
+  int client;
   int eof;
   int io_err;
   int32_t last_io_kind;
@@ -1004,6 +1006,7 @@ static void *openssl_client_handshake(
   c->fd = fd;
   c->owns_ctx = 1;
   c->owns_fd = 1;
+  c->client = 1;
   c->wake_token = pion_tls_wake_reg_add(c);
   if (c->wake_token == 0) {
     if (saved_fl >= 0) {
@@ -1500,9 +1503,14 @@ void pion_tls_close(void *h) {
   PionTlsConn *c = (PionTlsConn *)h;
   pion_tls_wake_reg_remove(c->wake_token);
   c->wake_token = 0;
+  int64_t linger_until = pion_linger_now_ms() + PION_TLS_LINGER_MS;
+  int linger = c->owns_fd && c->fd >= 0 && !c->io_err && pion_linger_needed(c->fd, c->client);
   if (c->ssl) {
     SSL_shutdown(c->ssl);
     SSL_free(c->ssl);
+  }
+  if (linger) {
+    pion_linger(c->fd, linger_until);
   }
   if (c->owns_ctx && c->ctx) {
     SSL_CTX_free(c->ctx);
