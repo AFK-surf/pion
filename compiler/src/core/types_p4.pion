@@ -167,7 +167,7 @@ fn check_dot_variant_expr(
                 if fnval_exp[rfi] != "" {
                   let final_exp = subst_ty_mask_unbound(v.field_tys[rfi], einfo.decl.type_params, subst)
                   if ty_to_string(final_exp) != fnval_exp[rfi] &&
-                    tc_expr_has_generic_fn_value(tc, env, args[rfi]) {
+                    tc_expr_is_refinable(tc, env, args[rfi]) {
                     tc_refine_fn_values(
                       tc,
                       env,
@@ -1880,7 +1880,7 @@ fn check_call_expr(
         }
         return match expected {
           Some(TMap(k, v)) => TMap(k, v)
-          _ => TMap(TString, TError)
+          _ => TMap(TError, TError)
         }
       }
       if qual == "Map" && mem == "with_capacity" {
@@ -1918,7 +1918,7 @@ fn check_call_expr(
         }
         return match expected {
           Some(TMap(k, v)) => TMap(k, v)
-          _ => TMap(TString, TError)
+          _ => TMap(TError, TError)
         }
       }
       if qual == "Array" && mem == "new" {
@@ -2687,7 +2687,10 @@ fn check_field_expr(
 ) -> Ty {
   let oty = check_expr(tc, env, obj, None)
   match oty {
-    TError => TError
+    TError => {
+      tc_need_elem_ty(tc, obj, "read `." + field_name + "`")
+      TError
+    }
     TTuple(elems) => {
       let idx = parse_tuple_index(field_name)
       if idx >= 0 && idx < elems.length() {
@@ -2817,6 +2820,7 @@ fn check_method_call_expr(
   let oty = check_expr(tc, env, obj, None)
   let recv_proof = recv_pre || (env.track_verify_alias && alias_borrow_root(obj) == "" && env.last_expr_fresh && !env.last_expr_weak)
   tc.allow_pending_ident_span = saved_allow
+  if oty is TError { tc_need_elem_ty(tc, obj, "call `" + method_name + "` on this value") }
   if tc.infer_hit.length() > 0 {
     tc.infer_hit.clear()
   }
@@ -2855,6 +2859,12 @@ fn check_method_call_expr(
     _ => rm_set_builtin_if_absent(tc.resolved_method_calls, sp, method_name)
   }
   infer_refine_call(tc, env, obj, oty, method_name)
+  if tc.hole_tys.length() > 0 && ty_has_unresolved(oty) && !ty_has_unresolved(rty) && tc_hole_ty(tc, obj) is Some(_) {
+    match tc_recv_ty_from_result(oty, method_name, rty) {
+      Some(want) => tc_refine_fn_values(tc, env, obj, want, "in the receiver of `" + method_name + "`")
+      None => ()
+    }
+  }
   if pending_recv_key >= 0L && tc.infer_pending.contains(pending_recv_key) {
     let is_builtin_collection_query = match oty {
       TArray(_) | TFixedArray(_) | TImmArray(_) | TMap(_, _) =>
@@ -2866,14 +2876,7 @@ fn check_method_call_expr(
       _ => false
     }
     if !is_builtin_collection_query {
-      tc.infer_pending.remove(pending_recv_key)
-      match tc.infer_pending_inits.get(pending_recv_key) {
-        Some(init_expr) => {
-          tc.infer_pending_inits.remove(pending_recv_key)
-          tc_mark_gcall_err(tc, init_expr)
-        }
-        None => ()
-      }
+      infer_clear_pending_for_err(tc, env, pending_recv_name)
       tc_let_infer_set(tc, sp, LI_TAG_GCALL_ERR, TError)
       if tc.diagnostics.length() == m_err_mark {
         tc_err(
@@ -2961,20 +2964,7 @@ fn check_index_expr(
         }
       None => ()
     }
-    match env_lookup(env, pending_arr_name) {
-      Some(b) => {
-        let dk = span_idx_intern_base(tc.span_idx, b.decl_span)
-        tc.infer_pending.remove(dk)
-        match tc.infer_pending_inits.get(dk) {
-          Some(init_expr) => {
-            tc.infer_pending_inits.remove(dk)
-            tc_mark_gcall_err(tc, init_expr)
-          }
-          None => ()
-        }
-      }
-      None => ()
-    }
+    infer_clear_pending_for_err(tc, env, pending_arr_name)
     tc_err(
       tc,
       sp,
@@ -2988,6 +2978,7 @@ fn check_index_expr(
   }
   let result = match oty {
     TError => {
+      tc_need_elem_ty(tc, obj, "index this value")
       let _ = check_expr(tc, env, idx, None)
       TError
     }
@@ -3020,6 +3011,7 @@ fn check_index_expr(
           "use a key of type `" + ty_to_string(kty) + "`",
         )
       }
+      tc_refine_map_key(tc, env, obj, oty, ity, TError)
       vty
     }
     TString | TStrView => {
@@ -3577,7 +3569,7 @@ fn check_struct_lit_expr(
                 subst,
               )
               if ty_to_string(final_exp) != fnval_exp[rfi] &&
-                tc_expr_has_generic_fn_value(tc, env, checked_fexprs[rfi]) {
+                tc_expr_is_refinable(tc, env, checked_fexprs[rfi]) {
                 tc_refine_fn_values(
                   tc,
                   env,
@@ -3741,7 +3733,7 @@ fn check_if_expr(
       if branch_ok && !ty_has_unresolved(res_if) && !ty_contains_never(res_if) {
         let mut refined = false
         if ty_has_unresolved(then_ty) {
-          tc_refine_stmts_tail(tc, env, then_stmts, res_if, "in `if` branch")
+          tc_refine_fn_values(tc, env, EBlock(then_stmts, sp), res_if, "in `if` branch")
           refined = true
         }
         if ty_has_unresolved(else_ty) {
@@ -3807,6 +3799,7 @@ fn check_match_expr(
     env.pat_bind_fresh = scrut_fresh
     env.pat_bind_weak = scrut_weak
     bind_pattern(tc, env, arms[i].pat, scrut_ty)
+    tc_note_src(tc, env, arms[i].pat, scrut, scrut_ty, false, false)
     region_bind_pattern(tc, env, arms[i].pat, scrut)
     env.pat_bind_fresh = saved_pbf
     env.pat_bind_weak = saved_pbw
@@ -4009,6 +4002,7 @@ fn check_closure_expr(
     0
   }
   let cl_infer_pending_mark = tc.infer_pending.length()
+  let cl_hole_mark = tc.hole_tys.length()
   let exp_ptys : Array[Ty] = match expected {
     Some(TFn(ep, _)) => ep
     _ => []
@@ -4157,7 +4151,11 @@ fn check_closure_expr(
       None => ()
     }
   }
+  let saved_open_rets = env.open_rets
+  env.open_rets = []
   let body_ty = check_stmts(tc, env, body, ret_opt)
+  let open_rets = env.open_rets
+  env.open_rets = saved_open_rets
   env.mutex_takes = match env.mutex_store_returns {
     Some(rets) => rets.takes
     None => false
@@ -4334,6 +4332,15 @@ fn check_closure_expr(
     None => eff_body_ty
   }
   if tc.scope_live && !is_scope_callback { tc_check_scope_captures(tc, env, params, body, spawn_scope) }
+  if tc.hole_tys.length() > 0 && !ty_contains_never(final_ret) && !tc_has_err_since(tc, cl_diag_mark) {
+    // One result may show what another leaves unknown.
+    if open_rets.length() > 0 { tc.hole_rets.set(span_idx_intern_base(tc.span_idx, sp), open_rets) }
+    let results = open_rets.copy()
+    match mutex_tail_expr(body) { Some(e) => results.push(e); None => () }
+    for r in results {
+      if tc_hole_ty(tc, r) is Some(_) { tc_refine_fn_values(tc, env, r, final_ret, "closure return type mismatch") }
+    }
+  }
   let final_ret = if ty_holds_scope(final_ret) {
     tc_err_scope_escape(tc, sp, "closure cannot return a `Scope`", ty_to_string(final_ret), "do the work inside the closure, or pass the `Scope` on to a callback parameter")
     TError
@@ -4372,7 +4379,10 @@ fn check_closure_expr(
       // Hence no pre-existing outer pending entry can be removed while checking a
       // cacheable closure, so `length() == cl_infer_pending_mark` is equivalent to
       // set equality while still allowing local `let v = []; v.push(1)` to cache.
+      // A body with a container of unknown element type (`tc.hole_tys`) is not cacheable:
+      // the declaration may be checked again with its type.
       if tc.infer_pending.length() == cl_infer_pending_mark &&
+        tc.hole_tys.length() == cl_hole_mark &&
         !has_unnorm_unres &&
         !has_unres_param {
         closure_store_cache_entry(
@@ -4913,6 +4923,7 @@ fn check_interp_expr(
   let mut i = 0
   while i < parts.length() {
     let pty = check_expr(tc, env, parts[i], None)
+    if pty is TError { tc_need_elem_ty(tc, parts[i], "interpolate this value") }
     let ok = match pty {
       TString | TStrView | TInt | TInt64 | TUInt | TUInt64 | TInt8 | TDouble | TFloat | TBool | TChar | TError => true
       _ => false
@@ -5783,6 +5794,15 @@ fn check_package_with_imports_mapped_plan_qt(
     dot_variant_resolve: Map([]),
     infer_pending: Map([]),
     infer_pending_inits: Map([]),
+    hole_tys: Map([]),
+    open_tys: [],
+    hole_srcs: [],
+    hole_refs: Map([]),
+    hole_rets: Map([]),
+    late_tys: Map([]),
+    late_again: false,
+    late_pass: false,
+    late_decls: 0,
     closure_param_refine: Map([]),
     pending_gcalls: [],
     unres_closures: [],
@@ -8095,6 +8115,7 @@ fn tc_check_pass3_and_finish(
     tc.unsafe_blocks = f.unsafe_blocks
     let mut di = 0
     while di < f.decls.length() {
+      let decl_mark = tc_decl_mark(tc)
       match f.decls[di] {
         DFn(fd) if gen_only && fd.type_params.length() == 0 => ()
         DExternFn(_) if gen_only => ()
@@ -8295,6 +8316,7 @@ fn tc_check_pass3_and_finish(
               tc.cur_send_tparams = saved_send_tparams
               tc_end_decl_mg(tc, fi, di, 0)
               env_release(tc, env)
+              if tc_end_decl(tc, decl_mark, fd.span) { continue }
             }
             None => ()
           }
@@ -8388,6 +8410,7 @@ fn tc_check_pass3_and_finish(
                 }
                 tc_end_decl_mg(tc, fi, di, 0)
                 env_release(tc, env)
+                if tc_end_decl(tc, decl_mark, ed.span) { continue }
               }
               None => ()
             }
@@ -8402,6 +8425,7 @@ fn tc_check_pass3_and_finish(
               let mut mi = 0
               while mi < id.methods.length() {
                 let md = id.methods[mi]
+                let decl_mark = tc_decl_mark(tc)
                 if gen_only && id.type_params.length() == 0 && md.type_params.length() == 0 {
                   mi = mi + 1
                   continue
@@ -8573,6 +8597,7 @@ fn tc_check_pass3_and_finish(
                     tc.cur_send_tparams = saved_send_tparams
                     tc_end_decl_mg(tc, fi, di, mi)
                     env_release(tc, env)
+                    if tc_end_decl(tc, decl_mark, md.span) { continue }
                   }
                   None => ()
                 }
@@ -8635,6 +8660,7 @@ fn tc_check_pass3_and_finish(
           }
           tc_end_decl_mg(tc, fi, di, 0)
           env_release(tc, env)
+          if tc_end_decl(tc, decl_mark, cd.span) { continue }
         }
         DTest(td) => {
           tc.scale_p3_bodies = tc.scale_p3_bodies + 1L
@@ -8666,12 +8692,14 @@ fn tc_check_pass3_and_finish(
           }
           tc_end_decl_mg(tc, fi, di, 0)
           env_release(tc, env)
+          if tc_end_decl(tc, decl_mark, td.span) { continue }
         }
         DTrait(td) if td.name != "Send" => {
           for m in td.methods {
             tc_check_unsafe_decl(tc, m.span, m.is_unsafe, false)
           }
           tc_check_trait_defaults(tc, td)
+          let _ = tc_end_decl(tc, decl_mark, td.span)
         }
         _ => ()
       }

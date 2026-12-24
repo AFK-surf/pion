@@ -929,6 +929,22 @@ bench "bench name" {
     a pair of another type is `E_TYPE_MISMATCH`.
   - When the payload type of an `Option` or the success type of a `Result` is unresolved, `unwrap_or` can infer it from the default value or the expected result type.
     A diverging default such as `panic("boom")` reports `E_MISSING_TYPE` if neither the receiver nor the context determines the payload type.
+  - A container's element type is fixed where the container is created, because its storage is laid out there.
+    When a value is used at a known type, that type reaches every container it was built from, at any depth (`[None]`, `[(3, None)]`, `Some([])`):
+    through built-in methods (`[].to_imm()`, `Array::new().copy()`, `[[]].pop()`, `Some([]).unwrap_or(d)`), tuple, struct and `Map` parts (`([], 1).0`, `Bx::{ v: [] }.v`, `[[]][0]`), `?`, blocks, `if`, `match`, closures called where they are written, and generic calls.
+    An unannotated `Channel::new(n)` or `Mutex::new(v)` binding takes its type from its first use when that use has a known type (`send_all(c)` for a `Channel[String]` parameter).
+    A name read out of such a value (`match Some([]) { Some(xs) => .. }`, `for xs in [[]]`, `let ys = xs`, a closure's capture) passes the type it is used at back as well, also when the value outlives the name (`let r = match o { Some(xs) => xs; None => [] }`, then `r.push(1)`): the function is then checked once more with that type, never more than once.
+    So do the values a closure returns, by `return` or as its last expression: they have one type, which any of them may show.
+    Storing in a `Mutex` (`set`, `unlock(v)`, `replace`, `update`, `replace_with`) is a use at a known type too (`Mutex::new(None)`, then `m.set(Some(1))`).
+    So is handing its value to a callback that takes a known type (`m.with_lock(f)`, `m.update(f)`, `m.replace_with(f)`): two callbacks that take different types are `E_TYPE_MISMATCH`.
+    Once a container has been written to, or used whole at a known type, its type is settled: a later use at another type is `E_TYPE_MISMATCH`, through an alias too.
+    The key type of a `Map` made without one comes from its first key, which must be a valid key type (`E_MAP_KEY_TYPE`).
+    A use at a known type that cannot reach where the container is created is `E_MISSING_TYPE`, as for what a stored closure returns (`let f = fn() { [] }`): give the container a typed binding.
+    So is an operation on an element whose type is not known yet (`xs[0] + xs[1]`, `xs[0].name`).
+    A container whose elements nothing reads needs no type (`[].length()`, `for x in []`, `let _ = Map([])`): its element type is `Int`.
+    The half of an `Option` or `Result` that nothing shows (`None`, the error type of `Ok(4)`) may stay open in a value.
+    That value can then be read at several types (`for r in [Ok(4)]`); a container inside it cannot.
+    All of this is decided by the type checker: code generation never picks a layout for an unknown element type and stops the build instead.
   - An unannotated empty collection (`let xs = []`, `Array::new()`, `Array::with_capacity(cap)`, `ImmArray::new()`, `let m = Map([])`, `Map()`, `Map::new()`, `Map::with_capacity(cap)`,
     including when placed as the tail expression of a block `{ ...; [] }`) or an unannotated binding initialized by an under-constrained generic call or generic struct/container/tuple initializer returning a generic `struct`,
     `enum`, `Option`, `Array`, `FixedArray`, `ImmArray`, `Map`, tuple containing materialized unresolved polymorphic elements (`let b = (0, [1, 2, 3], Option::None)` — excluding the unconstructed arm of a `Result` or unannotated `Channel`/`Mutex` such as `(1, Ok(2))` or `(1, Channel::new(1))`),
@@ -1078,6 +1094,8 @@ bench "bench name" {
         The closure literal of `spawn(s, fn() { ... })` may use `s` itself (named by an identifier, and no other `Scope`), because `scope` waits for that task, so `s` stays valid while it runs.
   - `Channel::new(cap)`, `ch.send(v)`, `ch.recv() -> Option[T]`, `ch.close()`
     - Without an element type from context, `Channel::new(cap)` defaults to `Channel[Int]`.
+      The type checker decides it at the first `send`, `try_send`, `recv`, `try_recv` or `recv_timeout`, unless a use at a known type came before (a `Channel[String]` parameter, or `try_drain` into an `Array[String]`).
+      From then on a use at another type is an error.
       Sending a non-`Int` value or supplying an incompatible default to `unwrap_or` directly on a receive result reports `E_MISSING_TYPE` unless the channel has an explicit type such as `let ch : Channel[T] = Channel::new(cap)`.
     - An unconstrained type parameter does not prove `Send` or unique ownership.
     - A generic bound `[T : Send]` lets the body use `T` as a `Send` type, including when forwarding it to another constrained generic.

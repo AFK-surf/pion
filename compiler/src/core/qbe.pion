@@ -301,6 +301,8 @@ pub struct QbeGen {
   tmp_pool : Array[String]
   num_pool : Array[String]
   lbl_buf : StringBuilder
+  /// Symbol of the function being emitted, for compiler error messages.
+  mut cur_fn_sym : String
   mut cur_fn_clo_tag : String
   mut cur_fn_clo_idx : Int
   clo_used_tags : Map[String, Bool]
@@ -1378,7 +1380,46 @@ fn qbe_extub_l(g : QbeGen, reg_l : String) -> String {
 }
 
 ///|
+/// A growable container fixes its element layout and ownership when it is created, so
+/// creating one of type `t` with an unknown element type, at any depth, would be a silent
+/// miscompile: the checker decides or rejects every such type (`tc_settle_holes`), and
+/// this stops one it missed. The absent half of an `Option` / `Result` element is fine:
+/// such values are boxed until a read converts them.
+fn qbe_need_known_ty(g : QbeGen, what : String, t : Ty) -> Unit {
+  if ty_has_open_slot(t) {
+    panic("ICE: " + what + " created with unknown type `" + ty_to_string(t) + "` in " + g.cur_fn_sym + "; annotate the container where it is created")
+  }
+}
+
+///|
+/// The same for a value of type `got` that is stored in `slot`, or read from it as it is: a
+/// part only `got` knows is laid out as a boxed half there (`Mutex::new(None)`).
+fn qbe_need_slot_ty(g : QbeGen, what : String, slot : Ty, got : Ty) -> Unit {
+  if ty_has_unresolved(slot) && ty_to_string(ty_fill_unresolved(slot, got)) != ty_to_string(slot) {
+    panic("ICE: `" + ty_to_string(got) + "` used with a " + what + " of unknown type `" + ty_to_string(slot) + "` in " + g.cur_fn_sym + "; annotate it where it is created")
+  }
+}
+
+///|
+/// `qbe_need_slot_ty` for `m.<name>(arg)` on a mutex of `elem`: `arg` is stored in it, or is
+/// a callback that takes its value and may return the next one.
+fn qbe_need_mutex_ty(g : QbeGen, elem : Ty, name : String, arg : Ty) -> Unit {
+  let check = fn(t : Ty) { qbe_need_slot_ty(g, "mutex", elem, pir_unqual_local_ty(g, t)) }
+  match arg {
+    TFn(ps, r) if name == "with_lock" || name == "update" || name == "replace_with" => {
+      check(ps[0])
+      match r {
+        TTuple(rs) if name == "replace_with" => check(rs[0])
+        _ => if name == "update" { check(r) }
+      }
+    }
+    _ => check(arg)
+  }
+}
+
+///|
 fn qbe_arr_new_flags_w(g : QbeGen, raw_t : Ty) -> String {
+  qbe_need_known_ty(g, "array", TArray(raw_t))
   if qbe_is_u8_array_elem(g, raw_t) {
     "2"
   } else if qbe_is_4b_array_elem(g, raw_t) {

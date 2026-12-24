@@ -7217,7 +7217,7 @@ fn check_map_init_ty(
   }
   let default_ty = match expected {
     Some(TMap(k, v)) => TMap(k, v)
-    _ => TMap(TString, TError)
+    _ => TMap(TError, TError)
   }
   if args.length() != 1 {
     let mut i = 0
@@ -7276,17 +7276,7 @@ fn check_map_init_ty(
                 "use a supported scalar, tuple, or immutable POD struct key",
               )
             }
-            if ty_has_unresolved(kv[0]) || ty_has_unresolved(kv[1]) {
-              tc_err(
-                tc,
-                expr_span(args[0]),
-                "E_MISSING_TYPE",
-                "cannot infer key/value types of `Map` initializer",
-                "Map[K, V]",
-                ty_to_string(TMap(kv[0], kv[1])),
-                "add a `Map[K, V]` type annotation",
-              )
-            }
+            // An unknown part is left to the use of the map (`tc_note_hole`) or its binding.
             TMap(kv[0], kv[1])
           } else {
             map_init_shape_err(tc, args[0], got)
@@ -7308,7 +7298,7 @@ fn map_init_shape_err(tc : TypeChecker, arg : Expr, got : Ty) -> Ty {
     ty_to_string(got),
     "pass `(key, value)` pairs: `Map([(k, v), ..])`",
   )
-  TMap(TString, TError)
+  TMap(TError, TError)
 }
 
 ///|
@@ -8557,12 +8547,60 @@ fn infer_refine_call(
     _ => TError
   }
   match obj {
-    EIdent(n, _) => infer_refine_binding(tc, env, n, new_ty)
+    EIdent(n, _) if tc_find_src(tc, env, n) < 0 => {
+      infer_refine_binding(tc, env, n, new_ty)
+      return
+    }
+    _ => ()
+  }
+  if !(new_ty is TError) && !ty_contains_never(new_ty) && tc_hole_ty(tc, obj) is Some(_) {
+    tc_check_late_map_key(tc, env, new_ty, expr_span(obj))
+    tc_refine_fn_values(tc, env, obj, ty_fill_unresolved(recv_ty, new_ty), "in the receiver of `" + method_name + "`")
+  }
+}
+
+///|
+/// The key check of `ty`, a `Map` whose key type became known at a use: nothing
+/// written names that type, so no annotation was checked for it.
+fn tc_check_late_map_key(tc : TypeChecker, env : Env, ty : Ty, sp : Span) -> Unit {
+  match ty {
+    TMap(TString, _) | TMap(TInt, _) | TMap(TError, _) => ()
+    TMap(_, _) => tc_check_map_keys_in_ty_rec(tc, env.fn_key, ty, sp, true, Map([]), Map([]))
     _ => ()
   }
 }
 
 ///|
+/// `m[k]`, `m.get(k)`, `m.contains(k)` or `m.remove(k)` on a map `obj : rt` made without a
+/// key type: the key is that of `k`.
+fn tc_refine_map_key(tc : TypeChecker, env : Env, obj : Expr, rt : Ty, kt : Ty, vt : Ty) -> Unit {
+  match rt {
+    TMap(k, v) if ty_has_unresolved(k) && !ty_has_unresolved(kt) && !ty_contains_never(kt) && tc_hole_ty(tc, obj) is Some(_) => {
+      let want = TMap(kt, ty_fill_unresolved(v, vt))
+      tc_check_late_map_key(tc, env, want, expr_span(obj))
+      tc.hole_tys.set(span_idx_intern_base(tc.span_idx, expr_span(obj)), want)
+      let _ = tc_refine_fn_values_ex(tc, env, obj, want, "in the map this key is used with", true)
+    }
+    _ => ()
+  }
+}
+
+///|
+fn env_binding_ty(env : Env, name : String) -> Ty {
+  match env_lookup(env, name) { Some(b) => b.ty; None => TError }
+}
+
+///|
+/// A key or element stored through an index must fit what its container already knows.
+fn tc_check_index_store(tc : TypeChecker, sp : Span, msg : String, want : Ty, got : Ty) -> Unit {
+  if !ty_compat(want, got) {
+    tc_err(tc, sp, "E_TYPE_MISMATCH", msg, ty_to_string(want), ty_to_string(got), "use a value of type `" + ty_to_string(want) + "`")
+  }
+}
+
+///|
+/// Gives the pending binding `name` its type. One that contradicts a part already known is
+/// dropped: the initializer has laid that part out.
 fn infer_refine_binding(tc : TypeChecker, env : Env, name : String, new_ty : Ty) -> Unit {
   if ty_has_unresolved(new_ty) || ty_contains_never(new_ty) {
     return
@@ -8571,9 +8609,10 @@ fn infer_refine_binding(tc : TypeChecker, env : Env, name : String, new_ty : Ty)
     Some(slot) => {
       let b = env.sc.binds[slot]
       let key = span_idx_lookup_base(tc.span_idx, b.decl_span)
-      if b.decl_span.line > 0 && key >= 0L && tc.infer_pending.contains(key) {
+      if b.decl_span.line > 0 && key >= 0L && tc.infer_pending.contains(key) && ty_compat(b.ty, new_ty) {
         let new_ty = tc_check_scope_local(tc, new_ty, b.is_mut, b.decl_span, name)
         check_shared_containers_in_ty(tc, new_ty, b.decl_span, Map([]))
+        tc_check_late_map_key(tc, env, new_ty, b.decl_span)
         tc.infer_pending.remove(key)
         tc.let_infer.set(key, new_ty)
         env.sc.binds[slot] = VarBinding::{
@@ -8606,6 +8645,269 @@ fn infer_refine_binding(tc : TypeChecker, env : Env, name : String, new_ty : Ty)
       }
     }
     None => ()
+  }
+}
+
+///|
+/// What a store through `lhs`, a part of `obj` typed `lty`, shows of a part still unknown
+/// there: the owner holds it from now on, so it is decided where the owner was made.
+fn tc_refine_store(tc : TypeChecker, env : Env, lhs : Expr, obj : Expr, lty : Ty, rty : Ty) -> Unit {
+  if ty_has_unresolved(lty) && !(rty is TError) && !ty_contains_never(rty) && tc_hole_ty(tc, obj) is Some(_) {
+    tc_refine_fn_values(tc, env, lhs, ty_fill_unresolved(lty, rty), "type mismatch in assignment")
+  }
+}
+
+///|
+/// Notes the names `pat` just bound to parts of `scrut : sty`, or of each element of it,
+/// whose type has an unknown part. `stored`: the binding is a `let mut`, whose later
+/// stores may show the part too.
+fn tc_note_src(tc : TypeChecker, env : Env, pat : Pattern, scrut : Expr, sty : Ty, each : Bool, stored : Bool) -> Unit {
+  if !stored && tc.hole_tys.length() == 0 { return }
+  if !ty_has_unresolved(sty) || (!stored && tc_hole_ty(tc, scrut) is None) { return }
+  let elem = tc_hole_is_elem(tc, scrut)
+  let names : Array[String] = []
+  pat_names(pat, names)
+  for n in names {
+    match env.sc.vars.get(n) {
+      Some(slot) => {
+        let bind = env.sc.binds[slot]
+        if ty_has_unresolved(bind.ty) && (stored || elem || ty_has_container_hole(bind.ty)) {
+          tc.hole_srcs.push(HoleSrc::{ bind, slot, elem, scrut, scrut_ty: sty, pat, each })
+        }
+      }
+      None => ()
+    }
+  }
+}
+
+///|
+fn pat_names(pat : Pattern, out : Array[String]) -> Unit {
+  match pat {
+    PIdent(n, _) => out.push(n)
+    PVariant(_, _, sub, _, _) | PTuple(sub, _) => { for p in sub { pat_names(p, out) } }
+    _ => ()
+  }
+}
+
+///|
+/// The index in `tc.hole_srcs` of the binding `name` refers to in the current scope, or -1.
+fn tc_find_src(tc : TypeChecker, env : Env, name : String) -> Int {
+  if tc.hole_srcs.length() == 0 { return -1 }
+  match env.sc.vars.get(name) {
+    Some(slot) => {
+      let mut i = tc.hole_srcs.length() - 1
+      while i >= 0 {
+        if physical_equal(tc.hole_srcs[i].bind, env.sc.binds[slot]) { return i }
+        i = i - 1
+      }
+      -1
+    }
+    None => -1
+  }
+}
+
+///|
+/// `want` is the type a use of `tc.hole_srcs[i]` has. Gives the value it was bound to (a
+/// part of) its type, from where it was made on: the declaration is checked once more with
+/// it. The use may outlive the name (`match o { Some(z) => z .. }`): it is the binding that
+/// counts, not what its name means here. False when the value cannot be typed from here.
+fn tc_refine_src(tc : TypeChecker, env : Env, i : Int, want : Ty, label : String) -> Bool {
+  let s = tc.hole_srcs[i]
+  if ty_contains_never(want) { return true }
+  let full = ty_fill_unresolved(s.bind.ty, want)
+  if ty_to_string(full) == ty_to_string(s.bind.ty) { return true }
+  if tc.late_pass { return false }
+  let sk = span_idx_intern_base(tc.span_idx, expr_span(s.scrut))
+  let mut sty = tc_fill_pat(tc, s.scrut_ty, s.pat, s.bind.name, full, s.each)
+  // Another name of the same pattern may have shown another part.
+  match tc.late_tys.get(sk) { Some(late) if ty_compat(sty, late) => sty = ty_fill_unresolved(sty, late); _ => () }
+  let bind = VarBinding::{ ..s.bind, ty: full }
+  if s.slot < env.sc.binds.length() && physical_equal(env.sc.binds[s.slot], s.bind) { env.sc.binds[s.slot] = bind }
+  s.bind = bind
+  s.scrut_ty = sty
+  tc.late_tys.set(sk, sty)
+  tc.late_again = true
+  tc_refine_fn_values_ex(tc, env, s.scrut, sty, label, true)
+}
+
+///|
+/// `t`, the type `pat` matches, once the name it binds is known to have type `want`.
+fn tc_fill_pat(tc : TypeChecker, t : Ty, pat : Pattern, name : String, want : Ty, each : Bool) -> Ty {
+  if each {
+    return match t {
+      TArray(e) => TArray(tc_fill_pat(tc, e, pat, name, want, false))
+      TFixedArray(e) => TFixedArray(tc_fill_pat(tc, e, pat, name, want, false))
+      TImmArray(e) => TImmArray(tc_fill_pat(tc, e, pat, name, want, false))
+      _ => t
+    }
+  }
+  match pat {
+    PIdent(n, _) => if n == name { ty_fill_unresolved(t, want) } else { t }
+    PTuple(sub, _) =>
+      match t {
+        TTuple(es) => {
+          let out : Array[Ty] = []
+          for i, e in es { out.push(if i < sub.length() { tc_fill_pat(tc, e, sub[i], name, want, false) } else { e }) }
+          TTuple(out)
+        }
+        _ => t
+      }
+    PVariant(_, v, sub, _, _) if sub.length() > 0 =>
+      match t {
+        TOption(e) => TOption(tc_fill_pat(tc, e, sub[0], name, want, false))
+        TResult(o, e) =>
+          if v == "Ok" { TResult(tc_fill_pat(tc, o, sub[0], name, want, false), e) } else { TResult(o, tc_fill_pat(tc, e, sub[0], name, want, false)) }
+        TEnum(en, targs) =>
+          match lookup_enum_info_for_match(tc, en) {
+            Some(ei) => {
+              let tps = ei.decl.type_params
+              let ps : Map[String, Ty] = Map([])
+              let subst = make_subst(tps, targs)
+              for vi in ei.variants {
+                if vi.name == v {
+                  for i, ft in vi.field_tys {
+                    if i < sub.length() { unify_tparams(ft, tc_fill_pat(tc, subst_ty(ft, subst), sub[i], name, want, false), ps) }
+                  }
+                }
+              }
+              let out : Array[Ty] = []
+              for k, a in targs { out.push(match ps.get(tps[k]) { Some(p) => ty_fill_unresolved(a, p); None => a }) }
+              TEnum(en, out)
+            }
+            None => t
+          }
+        _ => t
+      }
+    _ => t
+  }
+}
+
+///|
+/// Lengths of the lists a declaration's check adds to, taken before it (`tc_end_decl`).
+struct DeclMark {
+  diags : Int
+  embeds : Int
+  sites : Int
+  lints : Int
+  eq_uses : Int
+  gcall_sites : Int
+  gcalls : Int
+  closures : Int
+}
+
+///|
+fn tc_decl_mark(tc : TypeChecker) -> DeclMark {
+  tc.late_again = false
+  DeclMark::{
+    diags: tc.diagnostics.length(),
+    embeds: tc.embed_reqs.length(),
+    sites: tc.unsafe_sites.length(),
+    lints: tc.unsafe_lints.length(),
+    eq_uses: tc.eq_uses.length(),
+    gcall_sites: tc.generic_call_sites.length(),
+    gcalls: tc.pending_gcalls.length(),
+    closures: tc.unres_closures.length(),
+  }
+}
+
+///|
+/// Ends the check of the declaration at `sp`, begun at `m`. True: check it once more, for
+/// a type decided late must be known from where the value was made on; nothing the first
+/// check found stands. Otherwise every type the code generator reads is now final, so what
+/// must see final types (such as `Send` over bindings typed late) belongs here.
+fn tc_end_decl(tc : TypeChecker, m : DeclMark, sp : Span) -> Bool {
+  let again = tc.late_again && !tc.late_pass && tc.diagnostics.length() == m.diags
+  tc.late_again = false
+  if again {
+    tc.late_decls = tc.late_decls + 1
+    tc.embed_reqs.truncate(m.embeds)
+    tc.unsafe_sites.truncate(m.sites)
+    tc.unsafe_lints.truncate(m.lints)
+    tc.eq_uses.truncate(m.eq_uses)
+    tc.generic_call_sites.truncate(m.gcall_sites)
+    tc.pending_gcalls.truncate(m.gcalls)
+    tc.unres_closures.truncate(m.closures)
+    tc.closure_check_cache.clear()
+    let from = span_idx_intern_base(tc.span_idx, sp)
+    tc_forget_from(tc.let_infer, from)
+    tc_forget_from(tc.closure_infer, from)
+    tc.open_tys.clear()
+  } else {
+    tc_settle_holes(tc)
+    if tc.late_tys.length() > 0 { tc.late_tys = Map([]) }
+  }
+  tc.late_pass = again
+  if tc.hole_tys.length() > 0 { tc.hole_tys = Map([]) }
+  if tc.hole_srcs.length() > 0 { tc.hole_srcs = [] }
+  if tc.hole_refs.length() > 0 { tc.hole_refs = Map([]) }
+  if tc.hole_rets.length() > 0 { tc.hole_rets = Map([]) }
+  again
+}
+
+///|
+/// Drops the entries of the declaration being checked: it starts at `from`, and those
+/// after it in its file are not checked yet.
+fn tc_forget_from(m : Map[Int64, Ty], from : Int64) -> Unit {
+  let file = from >> 45
+  for k in m.keys() { if k >= from && k >> 45 == file { m.remove(k) } }
+}
+
+///|
+/// Completes the recorded types no use decided: an element type nothing reads is `Int`, for
+/// the value and for everything read out of it. The absent half of an `Option` / `Result`
+/// stays unknown: it is no element, and each read converts it.
+fn tc_settle_holes(tc : TypeChecker) -> Unit {
+  if tc.open_tys.length() == 0 { return }
+  for k in tc.open_tys {
+    let ek = k & -2L
+    match tc.expr_tys.get(ek) {
+      Some(t) if ty_has_unresolved(t) => tc.expr_tys.set(ek, if k != ek { ty_default_holes(t) } else { ty_settle(t) })
+      _ => ()
+    }
+  }
+  tc.open_tys.clear()
+}
+
+///|
+/// `t` with `Int` for each unknown element type of a container in it.
+fn ty_settle(t : Ty) -> Ty {
+  let slot = fn(e : Ty) -> Ty { if e is TError { TInt } else { ty_settle(e) } }
+  let all = fn(es : Array[Ty]) -> Array[Ty] {
+    let out : Array[Ty] = []
+    for e in es { out.push(ty_settle(e)) }
+    out
+  }
+  match t {
+    TArray(e) => TArray(slot(e))
+    TFixedArray(e) => TFixedArray(slot(e))
+    TImmArray(e) => TImmArray(slot(e))
+    TMap(k, v) => TMap(slot(k), slot(v))
+    TChannel(e) => TChannel(slot(e))
+    TMutex(e) => TMutex(slot(e))
+    TStrong(e) => TStrong(slot(e))
+    TWeak(e) => TWeak(slot(e))
+    TOption(e) => TOption(ty_settle(e))
+    TResult(o, e) => TResult(ty_settle(o), ty_settle(e))
+    TTuple(es) => TTuple(all(es))
+    TStruct(n, es) => TStruct(n, all(es))
+    TEnum(n, es) => TEnum(n, all(es))
+    _ => t
+  }
+}
+
+///|
+/// Whether a container in `t` has an unknown element type.
+fn ty_has_open_slot(t : Ty) -> Bool {
+  match t {
+    TArray(e) | TFixedArray(e) | TImmArray(e) | TChannel(e) | TMutex(e) | TStrong(e) | TWeak(e) => e is TError || ty_has_open_slot(e)
+    TMap(k, v) => k is TError || v is TError || ty_has_open_slot(k) || ty_has_open_slot(v)
+    TOption(e) => ty_has_open_slot(e)
+    TResult(o, e) => ty_has_open_slot(o) || ty_has_open_slot(e)
+    TTuple(es) | TStruct(_, es) | TEnum(_, es) => {
+      for e in es { if ty_has_open_slot(e) { return true } }
+      false
+    }
+    _ => false
   }
 }
 
@@ -8703,7 +9005,10 @@ fn infer_non_indexable_pending(
 }
 
 ///|
+/// `name` was used before anything decided its type, which is reported here and now: it
+/// has no type from now on, so that later uses do not report the same cause again.
 fn infer_clear_pending_for_err(tc : TypeChecker, env : Env, name : String) -> Unit {
+  match env.sc.vars.get(name) { Some(slot) => env.sc.binds[slot] = VarBinding::{ ..env.sc.binds[slot], ty: TError }; None => () }
   match env_lookup(env, name) {
     Some(b) => {
       let dk = span_idx_lookup_base(tc.span_idx, b.decl_span)
@@ -9177,6 +9482,7 @@ fn check_cond_with_bindings(
           let sty = check_is_scrut(tc, env, scrut, pat)
           tc_check_dup_pattern_bindings(tc, pat)
           bind_pattern(tc, env, pat, sty)
+          tc_note_src(tc, env, pat, scrut, sty, false, false)
           region_bind_pattern(tc, env, pat, scrut)
           if tc.record_types {
             qt_record_expr(tc, env, isp, "EIs", TBool, false, TError)
@@ -9257,6 +9563,7 @@ fn check_let(
   let init_weak = env.last_expr_weak
   let init_send_clo = env.last_expr_send_clo
   let init_had_err = tc_has_err_since(tc, init_diag_mark)
+  let mut bind_open = false
   let mut final_ty = match ann_opt {
     Some(ann) => {
       if !ty_compat(ann, init_ty) {
@@ -9282,7 +9589,9 @@ fn check_let(
           if !ty_has_unresolved(final_ty) {
             tc_let_infer_set(tc, sp, LI_TAG_BARE, final_ty)
           } else {
-            tc.infer_pending.set(span_idx_intern_base(tc.span_idx, sp), true)
+            let pk = span_idx_intern_base(tc.span_idx, sp)
+            tc.infer_pending.set(pk, true)
+            tc.infer_pending_inits.set(pk, init)
             final_ty = if kind == 2 {
               TMap(TError, TError)
             } else if kind == 3 {
@@ -9298,6 +9607,7 @@ fn check_let(
           tc.infer_pending.set(pk, true)
           tc.infer_pending_inits.set(pk, init)
         } else {
+          bind_open = !init_had_err && ty_has_unresolved(final_ty)
           match hint {
             Some(_) =>
               if !init_had_err && !ty_has_unresolved(final_ty) {
@@ -9334,6 +9644,7 @@ fn check_let(
       expr_span(init),
       expr_end_col(init),
     )
+    if bind_open { tc_note_src(tc, env, PIdent(name, sp), init, final_ty, false, is_mut) }
     region_bind_expr(tc, env, name, init, is_mut=is_mut)
     if env.track_unique {
       if init_fresh {
@@ -9987,6 +10298,9 @@ fn check_stmt(
                   ty_to_string(rty),
                   tc_shadow_hint(env, rhs, b.ty, "assign a value of type `" + ty_to_string(b.ty) + "`"),
                 )
+              } else if !is_pending && ty_has_unresolved(b.ty) {
+                let src = tc_find_src(tc, env, name)
+                if src >= 0 && !tc_refine_src(tc, env, src, rty, "type mismatch in assignment to `" + name + "`") { tc_hole_err(tc, lhs, rty) }
               } else if is_pending {
                 infer_refine_binding(tc, env, name, rty)
                 let dk = span_idx_intern_base(tc.span_idx, b.decl_span)
@@ -10059,10 +10373,16 @@ fn check_stmt(
           }
         EIndex(EIdent(mname, _), kexpr, lsp) if infer_map_pending(tc, env, mname) => {
           let a_err_mark = tc.diagnostics.length()
-          let kty = check_expr(tc, env, kexpr, None)
+          let (known_k, known_v) = match env_binding_ty(env, mname) {
+            TMap(k, v) => (k, v)
+            _ => (TError, TError)
+          }
+          let kty = check_expr(tc, env, kexpr, Some(known_k))
           check_mutex_store(tc, env, lhs, kexpr, kty, assign=true)
-          let rty = check_expr(tc, env, rhs, None)
+          tc_check_index_store(tc, expr_span(kexpr), "map index key type mismatch", known_k, kty)
+          let rty = check_expr(tc, env, rhs, Some(known_v))
           check_mutex_store(tc, env, lhs, rhs, rty, assign=true)
+          tc_check_index_store(tc, expr_span(rhs), "type mismatch in assignment", known_v, rty)
           infer_refine_binding(tc, env, mname, TMap(kty, rty))
           if infer_map_pending(tc, env, mname) {
             match env_lookup(env, mname) {
@@ -10106,8 +10426,13 @@ fn check_stmt(
               "use an `Int` index",
             )
           }
-          let rty = check_expr(tc, env, rhs, None)
+          let known_e = match env_binding_ty(env, aname) {
+            TArray(e) => e
+            _ => TError
+          }
+          let rty = check_expr(tc, env, rhs, Some(known_e))
           check_mutex_store(tc, env, lhs, rhs, rty, assign=true)
+          tc_check_index_store(tc, expr_span(rhs), "type mismatch in assignment", known_e, rty)
           if infer_arr_pending(tc, env, aname) &&
             !ty_has_unresolved(rty) &&
             !ty_contains_never(rty) {
@@ -10321,6 +10646,8 @@ fn check_stmt(
                 ty_to_string(rty),
                 tc_shadow_hint(env, rhs, lty, "assign a value of type `" + ty_to_string(lty) + "`"),
               )
+            } else {
+              tc_refine_store(tc, env, lhs, obj, lty, rty)
             }
           }
         }
@@ -10388,6 +10715,7 @@ fn check_stmt(
                   "use a key of type `" + ty_to_string(kty) + "`",
                 )
               }
+              tc_refine_map_key(tc, env, obj, oty, ity, TError)
               vty
             }
             TBytes => {
@@ -10433,6 +10761,7 @@ fn check_stmt(
           }
           let rty = check_expr(tc, env, rhs, Some(lty))
           check_mutex_store(tc, env, lhs, rhs, rty, assign=true)
+          if ty_compat(lty, rty) { tc_refine_store(tc, env, lhs, obj, lty, rty) }
           uniq_note_stored(env, obj)
           if !ty_compat(lty, rty) {
             tc_err(
@@ -10583,6 +10912,7 @@ fn check_stmt(
                   "use a key of type `" + ty_to_string(kty) + "`",
                 )
               }
+              tc_refine_map_key(tc, env, obj, oty, ity, TError)
               vty
             }
             TBytes => {
@@ -10898,6 +11228,7 @@ fn check_stmt(
         }
       }
       env_define_line(env, vname, elem_ty, false, sp.line)
+      tc_note_src(tc, env, PIdent(vname, sp), iter_e, ity, true, false)
       region_bind_expr(tc, env, vname, iter_e, part=true)
       if tc.record_types && vname != "_" {
         let vidx = if idx_name != "" { 1 } else { 0 }
@@ -10954,6 +11285,7 @@ fn check_stmt(
             None => ()
           }
           let ret_ty = check_expr(tc, env, e, exp_r)
+          if tc_hole_ty(tc, e) is Some(_) { env.open_rets.push(e) }
           match env.region_st {
             Some(st) if st.ret >= 0 && env.mutex_store_returns is None => {
               let _ = reg_edge(st, st.ret, reg_of(tc, env, st, e))

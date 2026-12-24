@@ -552,6 +552,27 @@ pub fn main() -> Int {
 }
 ```
 
+It is also reported where a value is used at a known type but a container inside it (`[]`, `[None]`, `Map([])`) was created without a known element type. The storage is already laid out by then, so give the container its type where it is created and use that binding:
+
+```pion before
+fn names() -> Array[String] {
+  let make = fn() { [] }
+  make()
+}
+```
+
+```pion after
+fn names() -> Array[String] {
+  let make = fn() {
+    let empty : Array[String] = []
+    empty
+  }
+  make()
+}
+```
+
+An operation on an element (`xs[0] + xs[1]`, `xs[0].name`, `xs[0].to_string()`) needs the element type at that point, so it is reported there when only a later line would show it: annotate the container.
+
 ### E_VERIFY_UNSUPPORTED
 
 A `#verify` function uses a type or construct outside the verified subset (such as `World`, `Ptr`, `AtomicInt`, `Float`, or `dyn Trait`). Restrict `#verify` functions to verified value types (`Int`, `Bool`, `String`, structs, enums, arrays).
