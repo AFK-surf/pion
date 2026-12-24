@@ -2267,7 +2267,23 @@ Process `argv` and `env_get` are UTF-8 on Windows too (see `pion_world_init` / `
 - `void    pion_world_println(void *w, void *s);`
 - `void    pion_world_eprintln(void *w, void *s);` (`io_print` / `io_println` / `io_eprintln` hand the text and its `\n` to the C stream in one `fwrite`, then `fflush` it;
   lines of up to `PIPE_BUF` bytes printed from several threads to a pipe are therefore never torn or joined, even next to a writer that uses the fd directly)
-- `void*   pion_world_read_line(void *w, int32_t *ok_out);` (`io_read_line(world) -> Option[String]`, strips trailing `\n` / `\r\n`, `None` on immediate EOF)
+- `void*   pion_world_read_line(void *w, int32_t *ok_out);` (`io_read_line(world) -> Option[String]`, strips trailing `\n` / `\r\n`, `None` when the input ends or a read fails before any byte of a line;
+  what was read of a line before either is `Some`, a last line without `\n` included, and also loses one trailing `\r`).
+  Standard input has one buffer, the runtime's own over fd 0 with its own lock, shared by `io_read_line`, `os::stdin_read` and `os::stdin_read_all_bytes`;
+  C's `stdin` is not used, so a C stub that reads `stdin` in the same process does not see what these have buffered, nor they what it has, and mixing the two is not supported.
+  A thread waiting for input therefore never keeps the process from exiting.
+  On Windows fd 0 is read in binary mode, so what one reader has buffered the others get unchanged, and a `\r\n`, NUL or Ctrl+Z (`0x1A`) from a file or pipe is data: `0x1A` does not end `io_read_line`'s input (it did before).
+  Only `io_read_line` on a console, until `std/os` has read from it, stays in text mode, where a Ctrl+Z that starts a line ends the input.
+  A process without a standard input (Windows: a program without a console started with no handle for it;
+  or one that closed it) reads nothing: `io_read_line` is `None` and the `std/os` readers are `Err`.
+  A POSIX read interrupted by a signal is repeated;
+  once `io_read_line` or `stdin_read_all_bytes` has seen the end of input on POSIX, both keep reporting it (a terminal's Ctrl+D is not asked for twice) until `stdin_read` finds more;
+  at a normal exit a seekable standard input is set back to the first byte the program did not take, so in `(a; b) < file` `b` starts where `a` stopped (POSIX, as for a C program), and a thread that still reads after that gets the end of input.
+  Known limitation: `exit` waits while another thread is blocked writing to a stdout that nobody reads, as in a C program (libc flushes `stdout` under the lock the writer holds).
+- `int64_t pion_world_stdin_read(void *buf, int64_t max, int32_t sticky);` (for `std/os`: `1..max` buffered bytes, else those of one read;
+  `0` at the end of input, `-1` on an error with `errno` set;
+  `sticky` non-zero: an end already seen is reported again without reading;
+  the caller keeps `0 < max <= INT_MAX`, which is not checked)
 - `void*   pion_world_fs_read(void *w, void *path_str, int32_t *ok_out);` (`fs_read -> Result[String, String]`)
 - `void*   pion_world_fs_read_strict(void *w, void *path_str, int32_t as_bytes, int32_t *status_out);` (`fs_read_if_exists(world, path) -> Result[Option[String], String]`, `fs_read_bytes_if_exists(world, path) -> Result[Option[Bytes], String]`;
   opens with `O_CLOEXEC | O_NONBLOCK | O_NOCTTY` on POSIX / `_wopen(_O_RDONLY | _O_BINARY | _O_NOINHERIT)` on Windows, verifies regular disk file `S_ISREG` / `_S_IFREG`, sets `*status_out = 1` + owned value on success, `0` + `NULL` strictly on `ENOENT` (distinguishing missing path from `ENOTDIR`/`EACCES` when inspecting ancestors on Windows), and `-1` + `strerror` on directories, FIFOs/devices, permission/path/IO errors, or size `> PION_MAX_CONTAINER_LEN`)
@@ -5215,7 +5231,7 @@ each has `*_test.pion` tests and is `pionc fmt --check` clean.
     `InvalidInput` when `key` is empty or holds `=` or NUL, or `value` holds NUL (Windows: or either is not valid UTF-8);
     unsetting a missing variable is `Ok`). Changes are seen by `env_get` and inherited by later `std/proc` children (POSIX `environ`, Windows `GetEnvironmentStringsW`);
     like POSIX `setenv` they are not synchronized with concurrent environment reads on other threads.
-  - `stdin_read_all_bytes(w) -> Result[Bytes, IoError]`: raw bytes to EOF through the same CRT `stdin` buffer as `read_line` (Windows switches CRT `stdin` to `_O_BINARY` for the rest of the process — later `read_line` calls see raw `\r\n` too, which they already strip — so `\r\n`, NUL and Ctrl+Z (`0x1A`) pass unchanged);
+  - `stdin_read_all_bytes(w) -> Result[Bytes, IoError]`: raw bytes to EOF through the same stdin buffer as `io_read_line` (on Windows in binary mode, for the rest of the process also on a console, so `\r\n`, NUL and Ctrl+Z (`0x1A`) pass unchanged);
     empty input is `Ok` of empty `Bytes`;
     more than 1 GiB is `FileTooLarge` (message `stdin input exceeds 1073741824 bytes`), a failed read the OS error's kind (Windows: the CRT's `_doserrno` / `errno`), a buffer that cannot grow `OutOfMemory`.
   - `isatty(w, fd) -> Bool` for `fd` `0`/`1`/`2` (any other `fd` is `false`): POSIX `isatty`;
@@ -5291,9 +5307,8 @@ each has `*_test.pion` tests and is `pionc fmt --check` clean.
     a failed `fflush` of the C buffer has its `errno` kind on POSIX — `BrokenPipe` for a closed reader — and on Windows the kind of the CRT's `_doserrno` Win32 code, else of its `errno`, else `Other`;
     a Windows stream without an OS handle is `Other` with `ERROR_INVALID_HANDLE`), `code` the raw `errno` / Win32 code and `message` the OS text (`"write stdout failed: Broken pipe"`);
     `stdout_write(...)?` works inside a function returning `Result[_, String]` through `ioerr`'s `#into`. The same errors come from every `BufWriter` write and flush below.
-  - `stdin_read(w, max : Int) -> Result[Option[Bytes], IoError]`: `Ok(Some(b))` with `1..min(max, 1 MiB)` bytes (the buffer is capped at 1 MiB, so `max` up to the `Int` maximum allocates no more), `Ok(None)` at end of input, `InvalidInput` for `max <= 0`, a failed read with its OS kind (Windows: a console read aborted by Ctrl+C / Ctrl+Break is `Interrupted`). Under the `stdin` lock it first returns bytes already held in the C `stdin` buffer that `io_read_line` / `stdin_read_all_bytes` fill (glibc `_IO_read_end - _IO_read_ptr`, Apple / BSD `_r`, musl and Android API ≥ 34 `__freadahead`, Windows UCRT `_get_stream_buffer_pointers` / msvcrt `_cnt`;
-    on Android below API 34, where the count is not knowable, it takes one byte through `fread` while the buffer may hold data), else does one OS read (`read(0)` retrying `EINTR`;
-    Windows `_read` after `_setmode(_O_BINARY)`) and returns what it got without waiting to fill `max`. So the three readers can be mixed in any order without losing or reordering a byte.
+  - `stdin_read(w, max : Int) -> Result[Option[Bytes], IoError]`: `Ok(Some(b))` with `1..min(max, 1 MiB)` bytes (the buffer is capped at 1 MiB, so `max` up to the `Int` maximum allocates no more), `Ok(None)` at end of input, `InvalidInput` for `max <= 0`, a failed read with its OS kind (Windows: a console read aborted by Ctrl+C / Ctrl+Break is `Interrupted`). It first returns bytes already in the runtime's stdin buffer, which `io_read_line` fills, else does one OS read (`read(0)` retrying `EINTR`;
+    Windows `_read` in binary mode) and returns what it got without waiting to fill `max`. So the three readers can be mixed in any order without losing or reordering a byte.
     Known limitation: on Windows a console `stdin` is read as the console code page's bytes (as `io_read_line` does), not as UTF-16 through `ReadConsoleW` converted to UTF-8;
     redirected input is raw bytes.
     Windows console reads that Ctrl+C / Ctrl+Break abort (`_read` returns 0 with `ERROR_OPERATION_ABORTED`) are `Err("stdin_read: interrupted …")`, not `Ok(None)`: the console control handler runs on another thread and may not have recorded the event yet when the read returns, so a caller checks `wait_terminated(w, ms)` / `signal_wait(w, ms)` with a positive timeout (both wait on the handler's event, so they see it once it runs;
@@ -5360,7 +5375,7 @@ each has `*_test.pion` tests and is `pionc fmt --check` clean.
     Windows `GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, 0)` on a private console) together with UTF-8 `argv`/`env_get` from the shell, `env_set`/`env_unset` inheritance,
     the `std/proc` argv quoting round trip, 300 KB binary stdin with NUL / CR LF / Ctrl+Z, `current_exe`, `isatty` over pipes and a PTY / ConPTY, a Unicode `chdir`, `exec_inherit` stdio pass-through,
     1 MiB of binary (NUL / CR LF / Ctrl+Z) through `stdout_write` interleaved with `io_print` and 64 KiB through `stderr_write` compared byte for byte,
-    `stdin_read(13)` alternating with `io_read_line` over 6,000 lines compared by digest, `exit(42)` after `io_print` / `stdout_write_str` / a flushed `BufWriter` (an unflushed tail is lost),
+    `stdin_read(13)` alternating with `io_read_line` over 6,000 lines compared by digest, `os::exit` while another thread waits in each stdin reader, `io_read_line` line ends, NUL, `0x1A`, 100,000-byte lines and end of input, what `io_read_line` read ahead reaching the other readers byte for byte, all three readers without a standard input (Windows), four threads sharing stdin with every line whole, a file's offset after exit (POSIX), `exit(42)` after `io_print` / `stdout_write_str` / a flushed `BufWriter` (an unflushed tail is lost),
     the four directories with their variables set and unset, `SIGUSR1` + `SIGUSR2` sent to the child's own process group arriving in order through `signal_wait`, `SIGWINCH` from `std/proc` `pty_resize`,
     `stdout_write` into a pipe whose reader exited returning `Err` of kind `BrokenPipe` and a 6-line `yes | head -n 1` loop that exits `0` on that kind (POSIX;
     Windows covers it in-process in `os_test.pion`, fd 1 swapped for a pipe whose read end is closed, since MSYS2 pipelines keep a read handle open), `?` on an `IoError` from `stdout_write` / `bw_*` inside a `Result[_, String]` function, a real console Ctrl+Break reaching `signal_notify(SIGINT)` (Windows), and 1,000,000 `bw_writeln` lines intact (under `strace` when available: at most 1,000 `write` calls). `PION_OS_E2E_STRESS=<n>` repeats the timing-dependent cases (process-group USR1/USR2, PTY `SIGWINCH`, Windows Ctrl+Break, both termination/notify install orders with resets, `epipe` / `yes | head -n 1`) `n` times;

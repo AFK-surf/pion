@@ -71,6 +71,26 @@ case "$(uname -s)" in
     ;;
 esac
 
+# stdin as a file: exit puts it back to the first byte the program did not take,
+# so the next command of the group reads the rest (POSIX; as libc does for a C
+# program). A directory and a closed descriptor are the end of input.
+case "$(uname -s)" in
+  MINGW* | MSYS* | CYGWIN*) echo "SKIP: std/os e2e stdin offset after exit, stdin a directory or closed (POSIX)" ;;
+  *)
+    printf 'one\ntwo\nthree' > "$TMP_DIR/lines.txt"
+    REST=$({ "$APP" first-line; cat; } < "$TMP_DIR/lines.txt")
+    if [ "$REST" != "$(printf 'one\ntwo\nthree')" ]; then
+      echo "FAIL: std/os stdin offset after exit: '$REST'" >&2
+      exit 1
+    fi
+    NO_IN=$("$APP" first-line < "$TMP_DIR"; "$APP" first-line <&-)
+    if [ "$NO_IN" != "$(printf 'none\nnone')" ]; then
+      echo "FAIL: std/os io_read_line of a directory and of a closed stdin: '$NO_IN'" >&2
+      exit 1
+    fi
+    ;;
+esac
+
 # A full disk: stdout on /dev/full (Linux only) fails every write with ENOSPC,
 # which is StorageFull, for a direct write and for a BufWriter flush.
 if [ "$(uname -s)" = Linux ] && [ -c /dev/full ]; then
@@ -180,4 +200,4 @@ if [ "$STRESS" -gt 1 ]; then
   echo "std/os stress: $STRESS rounds passed in $(( $(date +%s) - STRESS_START )) s"
 fi
 
-echo "[PASS] std/os e2e (argv/env UTF-8, env_set/unset inheritance, argv quoting, binary stdin, current_exe/pid, isatty pipe+pty, Unicode chdir, termination events, supervisor 128+sig, exec_inherit stdio, 1 MiB binary stdout/stderr, stdin chunk+line mix, exit flush, known dirs, USR1/USR2, PTY WINCH, EPIPE Err, BufWriter batching)"
+echo "[PASS] std/os e2e (argv/env UTF-8, env_set/unset inheritance, argv quoting, binary stdin, current_exe/pid, isatty pipe+pty, Unicode chdir, termination events, supervisor 128+sig, exec_inherit stdio, 1 MiB binary stdout/stderr, stdin chunk+line mix, exit while a thread reads stdin, read_line edges and 4 readers, exit flush, known dirs, USR1/USR2, PTY WINCH, EPIPE Err, BufWriter batching)"

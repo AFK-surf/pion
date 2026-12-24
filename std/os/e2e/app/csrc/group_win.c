@@ -17,6 +17,7 @@
 #include <tlhelp32.h>
 
 #include <stdint.h>
+#include <stdio.h>
 
 static DWORD parent_pid(void) {
     DWORD me = GetCurrentProcessId(), pp = 0;
@@ -86,5 +87,25 @@ int32_t pion_os_e2e_signal_group(int32_t sig) {
     if (!pion_os_e2e_group_private()) return -2;
     return GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, 0) ? 0 : -1;
 }
+
+/* Runs `<this program> no-stdin <how>` with no console and no standard handles,
+ * as a program started by a service or a GUI is; its exit code, or -1. */
+int32_t pion_os_e2e_run_bare(const char *how) {
+    WCHAR exe[1024], cmd[1200];
+    DWORD len = GetModuleFileNameW(NULL, exe, 1024), code = 0;
+    if (len == 0 || len >= 1024) return -1;
+    swprintf(cmd, 1200, L"\"%ls\" no-stdin %hs", exe, how);
+    STARTUPINFOW si = {.cb = sizeof(si), .dwFlags = STARTF_USESTDHANDLES};
+    PROCESS_INFORMATION pi;
+    if (!CreateProcessW(exe, cmd, NULL, NULL, FALSE, DETACHED_PROCESS, NULL, NULL, &si, &pi)) return -1;
+    DWORD got = WaitForSingleObject(pi.hProcess, 20000);
+    if (got != WAIT_OBJECT_0) TerminateProcess(pi.hProcess, 1);
+    if (got != WAIT_OBJECT_0 || !GetExitCodeProcess(pi.hProcess, &code)) code = (DWORD)-1;
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return (int32_t)code;
+}
+
+void pion_os_e2e_close_stdin(void) { fclose(stdin); }
 
 #endif

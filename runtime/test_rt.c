@@ -67,6 +67,7 @@ static const char *pion_test_tmpdir(void) {
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <signal.h>
+#include <sys/time.h>
 #include <math.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -5754,6 +5755,45 @@ static void test_short_str_and_hash_edges(void) {
     printf("[PASS] short_str_and_hash_edges\n");
 }
 
+#ifndef _WIN32
+static int g_stdin_intr_fd = -1;
+static volatile sig_atomic_t g_stdin_intr_n = 0;
+/* The first signal only interrupts; the second brings the rest of the line. */
+static void stdin_intr_handler(int sig) {
+    (void)sig;
+    if (++g_stdin_intr_n == 2 && write(g_stdin_intr_fd, "tial\n", 5) != 5) _exit(1);
+}
+
+/* Registered before the first read_line, so it runs after the runtime's own handler
+ * has put the input back: another thread's read at this point must leave it there. */
+static void stdin_after_exit(void) {
+    char c;
+    int32_t ok = 1;
+    void *line = pion_world_read_line(NULL, &ok);
+    _exit(ok == 0 && pion_str_len(line) == 0 && pion_world_stdin_read(&c, 1, 0) == 0 &&
+          lseek(STDIN_FILENO, 0, SEEK_CUR) == 4 ? 0 : 1);
+}
+
+static void test_stdin_after_exit(void) {
+    FILE *f = tmpfile();
+    assert(f && fputs("one\ntwo\n", f) >= 0 && fflush(f) == 0);
+    fflush(NULL);
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+        int32_t ok = 0;
+        atexit(stdin_after_exit);
+        if (lseek(fileno(f), 0, SEEK_SET) != 0 || dup2(fileno(f), STDIN_FILENO) < 0) _exit(2);
+        pion_rc_dec(pion_world_read_line(NULL, &ok));
+        exit(ok ? 3 : 4);
+    }
+    int st = 0;
+    assert(waitpid(pid, &st, 0) == pid && WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    fclose(f);
+    printf("[PASS] stdin_after_exit\n");
+}
+#endif
+
 static void test_p22a_systems_io(int argc, char **argv) {
     void *w = pion_world_init(argc, argv);
 
@@ -6085,7 +6125,6 @@ static void test_p22a_systems_io(int argc, char **argv) {
     assert(dup2(rpipe[0], STDIN_FILENO) >= 0);
     close(rpipe[0]);
 #endif
-    clearerr(stdin);
 
     void *ln1 = pion_world_read_line(w, &ok);
     assert(ok == 1 && pion_str_len(ln1) == 5 && strcmp(((PionString *)ln1)->data, "hello") == 0);
@@ -6103,6 +6142,38 @@ static void test_p22a_systems_io(int argc, char **argv) {
     assert(ok == 0 && pion_str_len(ln4) == 0);
     pion_rc_dec(ln4);
 
+#ifndef _WIN32
+    /* The end of input stays the end until a read finds more: neither a non-sticky read
+     * that sees the end again nor a failed one forgets it. A signal in the middle of a
+     * line (no SA_RESTART) neither ends nor loses it. */
+    int ipipe[2];
+    char plus[2] = {0};
+    assert(pion_world_stdin_read(plus, 1, 0) == 0);
+    assert(pipe(ipipe) == 0 && write(ipipe[1], "+\npar", 5) == 5);
+    assert(dup2(ipipe[1], STDIN_FILENO) >= 0 && pion_world_stdin_read(plus, 1, 0) == -1);
+    assert(dup2(ipipe[0], STDIN_FILENO) >= 0);
+    void *ln5 = pion_world_read_line(w, &ok);
+    assert(ok == 0);
+    pion_rc_dec(ln5);
+    assert(pion_world_stdin_read(plus, 1, 1) == 0);
+    assert(pion_world_stdin_read(plus, 2, 0) == 2 && memcmp(plus, "+\n", 2) == 0);
+    g_stdin_intr_fd = ipipe[1];
+    struct sigaction intr_sa, intr_old;
+    memset(&intr_sa, 0, sizeof(intr_sa));
+    intr_sa.sa_handler = stdin_intr_handler;
+    assert(sigaction(SIGALRM, &intr_sa, &intr_old) == 0);
+    struct itimerval soon = {{0, 20000}, {0, 20000}};
+    assert(setitimer(ITIMER_REAL, &soon, NULL) == 0);
+    void *ln6 = pion_world_read_line(w, &ok);
+    assert(ok == 1 && strcmp(((PionString *)ln6)->data, "partial") == 0);
+    pion_rc_dec(ln6);
+    memset(&soon, 0, sizeof(soon));
+    assert(setitimer(ITIMER_REAL, &soon, NULL) == 0);
+    assert(sigaction(SIGALRM, &intr_old, NULL) == 0);
+    close(ipipe[0]);
+    close(ipipe[1]);
+#endif
+
 #ifdef _WIN32
     assert(_dup2(saved_stdin, 0) >= 0);
     _close(saved_stdin);
@@ -6110,7 +6181,6 @@ static void test_p22a_systems_io(int argc, char **argv) {
     assert(dup2(saved_stdin, STDIN_FILENO) >= 0);
     close(saved_stdin);
 #endif
-    clearerr(stdin);
 
 #ifndef _WIN32
     assert(pion_world_fs_remove(w, l_s) == 1);
@@ -15929,6 +15999,9 @@ int main(int argc, char **argv) {
     test_map_try_get_and_100k();
     test_sha256();
     test_world(argc, argv);
+#ifndef _WIN32
+    test_stdin_after_exit(); /* before anything reads a line */
+#endif
     test_p22a_systems_io(argc, argv);
     test_utf8_paths_and_embedded_nul(argc, argv);
     test_fs_tristate_strict(argc, argv);
