@@ -608,10 +608,42 @@ static int run_sub_cpu(void) {
     return 0;
 }
 
+/* Whether the CPU sampler has had enough chances. Fixed work does not tell: a
+ * fast CPU does it between a few ticks of the kernel, which ITIMER_PROF waits for
+ * (4 ms at CONFIG_HZ=250, 10 ms at 100). On Linux the test counts the signals
+ * itself, on their way to the profiler's handler: each one that comes while
+ * g_count_ticks is set must become a sample. After 5 s of CPU time it gives up,
+ * and the count of samples fails the test. macOS has no signal: 120 ms of CPU
+ * time are about 120 periods. */
+enum { WANTED_SAMPLES = 24 };
+static volatile sig_atomic_t g_count_ticks = 0;
+#if defined(__APPLE__)
+static void count_ticks(void) {}
+static int sampled_enough(void) { return clock() >= CLOCKS_PER_SEC / 1000 * 120; }
+#else
+static volatile sig_atomic_t g_ticks = 0;
+static struct sigaction g_prof_action;
+
+static void count_tick(int sig, siginfo_t *info, void *uctx) {
+    if (g_count_ticks) g_ticks++;
+    g_prof_action.sa_sigaction(sig, info, uctx);
+}
+
+static void count_ticks(void) {
+    assert(sigaction(SIGPROF, NULL, &g_prof_action) == 0);
+    assert(g_prof_action.sa_flags & SA_SIGINFO);
+    struct sigaction sa = g_prof_action;
+    sa.sa_sigaction = count_tick;
+    assert(sigaction(SIGPROF, &sa, NULL) == 0);
+}
+
+static int sampled_enough(void) { return g_ticks >= WANTED_SAMPLES || clock() >= CLOCKS_PER_SEC * 5; }
+#endif
+
 /* Time spent computing without a system call, broken now and then by the first
  * touch of a fresh page. Samples must land where the time goes, and not where
  * the thread enters the kernel. */
-enum { FAULT_PAGES = 1024, FAULT_STEP = 65536, FAULT_SPIN = 60000 };
+enum { FAULT_PAGES = 64, FAULT_STEP = 65536, FAULT_SPIN = 60000 };
 
 /* A loop in its own block of code, so that a PC tells who was sampled. Compilers
  * unroll it to up to 200 bytes. */
@@ -633,11 +665,16 @@ static uint64_t samples_in_loop(const ParsedProf *p, void (*loop)(void)) {
 
 static int run_sub_fault_share(void) {
     size_t bytes = (size_t)FAULT_PAGES * FAULT_STEP;
-    volatile char *pages = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    assert(pages != MAP_FAILED);
-    for (size_t off = 0; off < bytes; off += FAULT_STEP) {
-        spin_no_syscall();
-        pages[off] = 1;
+    count_ticks();
+    g_count_ticks = 1;
+    while (!sampled_enough()) {
+        volatile char *pages = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        assert(pages != MAP_FAILED);
+        for (size_t off = 0; off < bytes; off += FAULT_STEP) {
+            spin_no_syscall();
+            pages[off] = 1;
+        }
+        assert(munmap((void *)pages, bytes) == 0);
     }
     return 0;
 }
@@ -1314,15 +1351,18 @@ static int run_sub_window(void) {
         pion_rc_dec(s);
     }
 
-    /* ~120 ms of CPU in 1000 windows far shorter than a kernel tick: the
-     * sampling timer keeps running across pause/resume, so they still collect
-     * samples (re-arming it on every resume left them with almost none). */
-    for (int i = 0; i < 1000; i++) {
+    /* Windows far shorter than a kernel tick: the sampling timer keeps running
+     * across pause/resume, so they still collect samples (re-arming it on every
+     * resume left them with almost none). */
+    count_ticks();
+    while (!sampled_enough()) {
         pion_prof_resume();
+        g_count_ticks = 1;
         /* volatile read-modify-write: no compiler can fold the recurrence */
         for (int k = 0; k < 120000; k++) {
             g_spin_sink = g_spin_sink * 6364136223846793005ULL + 1442695040888963407ULL;
         }
+        g_count_ticks = 0;
         pion_prof_pause();
     }
 
@@ -2064,8 +2104,7 @@ int main(int argc, char **argv) {
     assert(p.tag_alloc_cnt[PION_TAG_STRING] == 3);
     assert(p.tag_free_cnt[PION_TAG_STRING] == 3);
     assert(p.tag_inuse_cnt[PION_TAG_STRING] == 0);
-    /* ~120 ms of window CPU: ~30 samples at a 4 ms tick, ~120 at 1 ms. */
-    assert(p.cpu_samples >= 10);
+    assert(p.cpu_samples >= WANTED_SAMPLES);
     unlink(path);
     printf("[4/10] pause/resume/reset window isolation (exact count=3, short-window samples=%" PRIu64 "): PASS\n",
            p.cpu_samples);
@@ -2115,7 +2154,7 @@ int main(int argc, char **argv) {
     unlink(path);
     run_child(argv[0], "--sub-fault-share", path, "1", "997", "1", "0", 0);
     parse_prof_file(path, &p);
-    assert(p.saw_anchor && p.cpu_samples >= 10 && p.cpu_pc_lines <= 4096);
+    assert(p.saw_anchor && p.cpu_samples >= WANTED_SAMPLES && p.cpu_pc_lines <= 4096);
     uint64_t spin_samples = samples_in_loop(&p, spin_no_syscall);
     printf("[7b] %" PRIu64 " of %" PRIu64 " samples in the loop that uses the time, between page faults: %s\n",
            spin_samples, p.cpu_samples, spin_samples * 2u > p.cpu_samples ? "PASS" : "FAIL");
