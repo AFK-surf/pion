@@ -388,9 +388,13 @@ for path, name in ((sys.argv[3], "arm64_apple"), (sys.argv[4], "amd64_apple")):
 
 # Inputs of the two >65,279-section COFF big-obj background builds (MinGW only).
 if sys.argv[5]:
+    # GNU as walks the whole section list for each `.linkonce`, so 66,000 of them
+    # cost ~40 s of CPU (without them: under 1 s). Every 100th section carries it,
+    # and so do the last 800, past section 65,279 (checked on the object below).
     with open(sys.argv[5], "w") as f:
         for i in range(66000):
-            f.write(f'.section .text$f_{i},"xr"\n.linkonce one_only\n.globl f_{i}\nf_{i}:\n\tret\n')
+            once = ".linkonce one_only\n" if i % 100 == 0 or i >= 65200 else ""
+            f.write(f'.section .text$f_{i},"xr"\n{once}.globl f_{i}\nf_{i}:\n\tret\n')
         f.write('.section .text$main,"xr"\n.linkonce one_only\n.globl main\nmain:\n\tcall f_0\n\txorl %eax,%eax\n\tret\n')
 if sys.argv[6]:
     with open(sys.argv[6], "w") as f:
@@ -403,10 +407,23 @@ PYEOF
 echo "[PASS] p98: QBE amd64_win COFF sections/jump-tables + Apple .subsections_via_symbols"
 
 # Launch the two >65,279-section COFF big-obj background builds before section 2
-# (GNU as takes ~20-35 s on each) so they overlap sections 2-5 and join at the end.
+# so they overlap sections 2-5 and join at the end.
 if [ -n "$MINGW_CC" ]; then
   bg_start "$TMP/bigobj.log" sh -euc '
     "$3" -Wa,-mbig-obj -c "$1/bigobj.s" -o "$1/bigobj.o"
+    # A big-obj with COMDAT sections on both sides of the 65,279 limit of standard COFF.
+    python3 - "$1/bigobj.o" <<'\''PYEOF'\''
+import struct, sys
+with open(sys.argv[1], "rb") as f:
+    d = f.read(56 + 40 * 70000)
+sig1, sig2, ver = struct.unpack_from("<HHH", d, 0)
+assert sig1 == 0 and sig2 == 0xFFFF and ver >= 2, "FAIL: bigobj.o is not a COFF BigObj"
+nsec = struct.unpack_from("<I", d, 44)[0]
+comdat = [i + 1 for i in range(nsec) if struct.unpack_from("<I", d, 56 + 40 * i + 36)[0] & 0x1000]
+low = sum(n <= 65279 for n in comdat)
+high = len(comdat) - low
+assert nsec > 66000 and low >= 600 and high >= 700, f"FAIL: bigobj.o: {nsec} sections, COMDAT {low} up to 65279 and {high} past it"
+PYEOF
     "$2" rcs "$1/libbigobj.a" "$1/bigobj.o"
     "$3" -Wl,--gc-sections "$1/bigobj.o" -o "$1/bigobj.exe"
   ' bigobj "$TMP" "$MINGW_AR" "$MINGW_CC"
