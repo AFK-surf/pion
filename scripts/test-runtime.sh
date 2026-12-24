@@ -61,6 +61,12 @@ elif [ $# -gt 0 ]; then
     exit 2
 fi
 
+# These tests crash on purpose, and macOS would write a report for each crash.
+if [ "$HOST_OS" = "Darwin" ] && [ "${PION_NO_CRASH_REPORT:-}" != 1 ]; then
+    . "$ROOT_DIR/scripts/no-crash-report.sh"
+    no_crash_report_exec "$OUT_DIR" sh "$ROOT_DIR/scripts/test-runtime.sh" "$@"
+fi
+
 check_darwin() {
     if "$CC" --version 2>/dev/null | grep -qi 'apple clang'; then
         if [ -z "${PION_RT_EXTRA_CFLAGS:-}" ] && [ -f "$OUT_DIR/pion_rt.o" ] && [ -f "$OUT_DIR/pion_io.o" ]; then
@@ -449,39 +455,112 @@ if "$CC" -std=c11 -fsyntax-only -I"$RT_DIR" -DPION_RT_MALLOC=malloc "$RT_DIR/pio
 fi
 }
 
+# One process per CPU, at most 4, and 2 GiB of memory for each.
+tsan_at_once() {
+    if [ "$HOST_OS" = "Darwin" ]; then
+        _cpus=$(sysctl -n hw.ncpu)
+        _gib=$(( $(sysctl -n hw.memsize) / 1073741824 ))
+    else
+        _cpus=$(getconf _NPROCESSORS_ONLN)
+        _gib=$(( $(awk '/^MemTotal:/ { print $2 }' /proc/meminfo) / 1048576 ))
+    fi
+    _n=$_cpus
+    [ "$_n" -le $((_gib / 2)) ] || _n=$((_gib / 2))
+    [ "$_n" -le 4 ] || _n=4
+    [ "$_n" -ge 1 ] || _n=1
+    echo "$_n"
+}
+
+# tsan_start <binary> "<PION_NO_THP or -> <flags>"...: run every item in <binary>,
+# at most tsan_at_once together. Item N logs to $TSAN_LOGS/N; N.rc appears when it ends.
+tsan_start() {
+    _bin=$1
+    shift
+    _lanes=$(tsan_at_once)
+    rm -rf "$TSAN_LOGS"
+    mkdir -p "$TSAN_LOGS"
+    _i=0
+    for _item in "$@"; do
+        _i=$((_i + 1))
+        printf '%s\n' "$_item" > "$TSAN_LOGS/$_i.item"
+    done
+    _lane=0
+    TSAN_LANES=""
+    while [ "$_lane" -lt "$_lanes" ]; do
+        _lane=$((_lane + 1))
+        tsan_lane "$_bin" "$_i" &
+        TSAN_LANES="$TSAN_LANES $!"
+    done
+}
+
+# Take the next free item (mkdir claims it) until none is left.
+tsan_lane() {
+    _k=0
+    while [ "$_k" -lt "$2" ]; do
+        _k=$((_k + 1))
+        mkdir "$TSAN_LOGS/$_k.claim" 2>/dev/null || continue
+        read -r _thp _flags < "$TSAN_LOGS/$_k.item"
+        _rc=0
+        if [ "$_thp" = - ]; then
+            "$1" ${_flags:+"$_flags"} > "$TSAN_LOGS/$_k" 2>&1 || _rc=$?
+        else
+            PION_NO_THP=$_thp "$1" ${_flags:+"$_flags"} > "$TSAN_LOGS/$_k" 2>&1 || _rc=$?
+        fi
+        echo "$_rc" > "$TSAN_LOGS/$_k.rc"
+    done
+}
+
+# tsan_finish <count>: print every log in order; fail unless <count> items ran and passed.
+tsan_finish() {
+    for _p in $TSAN_LANES; do wait "$_p" || true; done
+    _k=0
+    _passed=0
+    _bad=0
+    while [ -f "$TSAN_LOGS/$((_k + 1)).item" ]; do
+        _k=$((_k + 1))
+        [ ! -f "$TSAN_LOGS/$_k" ] || cat "$TSAN_LOGS/$_k"
+        _rc=$(cat "$TSAN_LOGS/$_k.rc" 2>/dev/null || echo "none: it did not finish")
+        if [ "$_rc" = 0 ]; then
+            _passed=$((_passed + 1))
+        else
+            read -r _thp _flags < "$TSAN_LOGS/$_k.item"
+            echo "FAIL: TSan test_rt ${_flags:-(full run)} (PION_NO_THP=$_thp), exit $_rc; its output is above" >&2
+            _bad=1
+        fi
+    done
+    if [ "$_bad" -ne 0 ] || [ "$_passed" -ne "$1" ]; then
+        echo "FAIL: TSan test_rt: $_passed items passed, want $1" >&2
+        exit 1
+    fi
+    echo "[PASS] TSan test_rt: $_passed of $1 items"
+}
+
 step_tsan() {
+TSAN_LOGS="$OUT_DIR/tsan-logs"
 echo "=== 3. Run ThreadSanitizer (-fsanitize=thread) ==="
 "$CC" -std=c11 -O1 -ffp-contract=off -g -fsanitize=thread -DPION_TEST_SCOPE_REAP_HOOK -DPION_TEST_IMMORTAL_ASCII_HOOK -Wall -Wextra -Werror -I"$RT_DIR" \
     "$RT_DIR/pion_rt.c" "$RT_DIR/pion_math.c" "$RT_DIR/pion_budget_stub.c" "$RT_DIR/pion_cli.c" "$RT_DIR/test_rt.c" -lm -lpthread -o "$OUT_DIR/test_rt_tsan"
-PION_NO_THP=1 "$OUT_DIR/test_rt_tsan"
-"$OUT_DIR/test_rt_tsan" --tl-st-foreign
-"$OUT_DIR/test_rt_tsan" --tl-st-enter
-"$OUT_DIR/test_rt_tsan" --mt-switch
-"$OUT_DIR/test_rt_tsan" --tl-owner-exit
-"$OUT_DIR/test_rt_tsan" --tl-mt-first-exit
-"$OUT_DIR/test_rt_tsan" --tl-seq-handoff
-"$OUT_DIR/test_rt_tsan" --tp-cache
-"$OUT_DIR/test_rt_tsan" --immortal-ascii-mt
-"$OUT_DIR/test_rt_tsan" --immortal-ascii-state1-fallback
-PION_NO_THP=1 "$OUT_DIR/test_rt_tsan" --scope-reap
-PION_NO_THP=1 "$OUT_DIR/test_rt_tsan" --slab-subpage
-PION_NO_THP=0 "$OUT_DIR/test_rt_tsan" --slab-thp
-PION_NO_THP=1 "$OUT_DIR/test_rt_tsan" --slab-thp
+# The full run and the items below are separate processes and one core each: run
+# them together, or this chain alone decides when the macOS gate ends.
+tsan_start "$OUT_DIR/test_rt_tsan" "1 " \
+    "- --tl-st-foreign" "- --tl-st-enter" "- --mt-switch" "- --tl-owner-exit" "- --tl-mt-first-exit" \
+    "- --tl-seq-handoff" "- --tp-cache" "- --immortal-ascii-mt" "- --immortal-ascii-state1-fallback" \
+    "1 --scope-reap" "1 --slab-subpage" "0 --slab-thp" "1 --slab-thp"
+tsan_finish 14
+grep -qF "[PASS] child checks: 37 of 37 " "$TSAN_LOGS/1" ||
+    { echo "FAIL: TSan test_rt did not report its 37 child checks" >&2; exit 1; }
 if [ "$HOST_OS" = "Linux" ]; then
     case "$HOST_ARCH" in
         x86_64|amd64|aarch64|arm64)
             "$CC" -std=c11 -O1 -ffp-contract=off -g -fsanitize=thread -DPION_TP_CACHE=1 -DPION_TEST_SCOPE_REAP_HOOK -Wall -Wextra -Werror -I"$RT_DIR" \
                 "$RT_DIR/pion_rt.c" "$RT_DIR/pion_math.c" "$RT_DIR/pion_budget_stub.c" "$RT_DIR/pion_cli.c" "$RT_DIR/test_rt.c" -lm -lpthread -o "$OUT_DIR/test_rt_tpc_tsan"
-            "$OUT_DIR/test_rt_tpc_tsan" --tp-cache
-            "$OUT_DIR/test_rt_tpc_tsan" --tl-st-foreign
-            "$OUT_DIR/test_rt_tpc_tsan" --tl-st-enter
-            "$OUT_DIR/test_rt_tpc_tsan" --mt-switch
-            "$OUT_DIR/test_rt_tpc_tsan" --tl-owner-exit
-            "$OUT_DIR/test_rt_tpc_tsan" --tl-mt-first-exit
-            "$OUT_DIR/test_rt_tpc_tsan" --tl-seq-handoff
+            tsan_start "$OUT_DIR/test_rt_tpc_tsan" "- --tp-cache" "- --tl-st-foreign" "- --tl-st-enter" \
+                "- --mt-switch" "- --tl-owner-exit" "- --tl-mt-first-exit" "- --tl-seq-handoff"
+            tsan_finish 7
             ;;
     esac
 fi
+rm -rf "$TSAN_LOGS"
 }
 
 step_asan() {
@@ -534,6 +613,9 @@ check_sqrt() {
 }
 
 step_smoke() {
+if [ "$HOST_OS" = "Darwin" ]; then
+    CC="$CC" sh "$ROOT_DIR/scripts/test-no-crash-report.sh"
+fi
 echo "=== 5. QBE $HOST_QBE_TGT End-to-End ABI Smoke Test ==="
 if [ ! -x "$OUT_DIR/qbe" ]; then
     sh "$ROOT_DIR/scripts/build-qbe.sh" "$OUT_DIR/qbe"

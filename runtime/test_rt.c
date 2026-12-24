@@ -11891,9 +11891,14 @@ static int heap_limit_child(const char *mode) {
 }
 #endif
 
-static int rc_owner_death_child(const char *mode) {
+/* A child check writes stderr to the file its parent reads. */
+static int rt_child_stderr(void) {
     const char *err = getenv("PION_RC_OWNER_ERR");
-    if (err && !freopen(err, "w", stderr)) return 90;
+    return !err || freopen(err, "w", stderr) != NULL;
+}
+
+static int rc_owner_death_child(const char *mode) {
+    if (!rt_child_stderr()) return 90;
 #ifdef _WIN32
     SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
 #endif
@@ -11924,64 +11929,122 @@ static int rc_owner_death_child(const char *mode) {
     return 0;
 }
 
-static void rt_expect_child(const char *argv0, const char *mode, const char *want_msg) {
+/* Checks that need a process of their own: each starts this program again. They
+ * are queued here and run by rt_run_children, several at a time, since a start
+ * alone takes about 0.3 s under TSan on macOS. */
+typedef struct {
+    const char *flag;     /* --rc-owner-death <mode>, or a flag without a mode */
+    const char *mode;
+    const char *want_msg; /* the child dies with this on stderr; NULL: exits 0, silent */
     char err_path[512];
 #ifdef _WIN32
+    intptr_t status;
+#else
+    pid_t pid;
+#endif
+} RtChild;
+static RtChild g_children[64];
+static size_t g_children_len;
+
+static void rt_queue_child(const char *flag, const char *mode, const char *want_msg) {
+    assert(g_children_len < sizeof(g_children) / sizeof(g_children[0]));
+    g_children[g_children_len++] = (RtChild){ .flag = flag, .mode = mode, .want_msg = want_msg };
+}
+
+static void rt_expect_child(const char *mode, const char *want_msg) {
+    rt_queue_child("--rc-owner-death", mode, want_msg);
+}
+
+static void rt_start_child(const char *argv0, RtChild *c) {
+    const char *name = c->mode ? c->mode : c->flag + 2;
+#ifdef _WIN32
     const char *tmp = getenv("TEMP");
-    snprintf(err_path, sizeof(err_path), "%s\\pion_rc_owner_%d_%s.err", tmp ? tmp : ".", pion_test_getpid(), mode);
-    assert(_putenv_s("PION_RC_OWNER_ERR", err_path) == 0);
-    const char *args[] = { "test_rt", "--rc-owner-death", mode, NULL };
-    intptr_t rc = _spawnv(_P_WAIT, argv0, args);
-    assert(rc != -1);
-    int died = rc != 0;
+    snprintf(c->err_path, sizeof(c->err_path), "%s\\pion_rc_owner_%d_%s.err", tmp ? tmp : ".", pion_test_getpid(), name);
+    assert(_putenv_s("PION_RC_OWNER_ERR", c->err_path) == 0);
+    const char *args[] = { "test_rt", c->flag, c->mode, NULL };
+    c->status = _spawnv(_P_WAIT, argv0, args);
+    assert(c->status != -1);
 #else
     const char *tmp = getenv("TMPDIR");
-    snprintf(err_path, sizeof(err_path), "%s/pion_rc_owner_%d_%s.err", tmp && tmp[0] ? tmp : "/tmp", pion_test_getpid(), mode);
-    assert(setenv("PION_RC_OWNER_ERR", err_path, 1) == 0);
+    snprintf(c->err_path, sizeof(c->err_path), "%s/pion_rc_owner_%d_%s.err", tmp && tmp[0] ? tmp : "/tmp", pion_test_getpid(), name);
+    assert(setenv("PION_RC_OWNER_ERR", c->err_path, 1) == 0);
     fflush(stdout);
     fflush(stderr);
-    pid_t pid = fork();
-    assert(pid >= 0);
-    if (pid == 0) {
-        execl(argv0, argv0, "--rc-owner-death", mode, (char *)NULL);
+    c->pid = fork();
+    assert(c->pid >= 0);
+    if (c->pid == 0) {
+        execl(argv0, argv0, c->flag, c->mode, (char *)NULL);
         _exit(127);
     }
-    assert(pid > 0);
+#endif
+}
+
+/* 1 if the child ended as its check says, else 0 after printing its name and stderr. */
+static int rt_finish_child(RtChild *c) {
+#ifdef _WIN32
+    int died = c->status != 0;
+#else
     int st = 0;
-    assert(waitpid(pid, &st, 0) == pid);
-    int died = want_msg ? ((WIFSIGNALED(st) && WTERMSIG(st) == SIGABRT) ||
-                           (WIFEXITED(st) && WEXITSTATUS(st) != 0)) :
-                          (!WIFEXITED(st) || WEXITSTATUS(st) != 0);
+    assert(waitpid(c->pid, &st, 0) == c->pid);
+    int died = c->want_msg ? ((WIFSIGNALED(st) && WTERMSIG(st) == SIGABRT) ||
+                              (WIFEXITED(st) && WEXITSTATUS(st) != 0)) :
+                             (!WIFEXITED(st) || WEXITSTATUS(st) != 0);
 #endif
     char buf[4096];
     size_t n = 0;
-    FILE *f = fopen(err_path, "rb");
+    FILE *f = fopen(c->err_path, "rb");
     if (f) {
         n = fread(buf, 1, sizeof(buf) - 1, f);
         fclose(f);
     }
     buf[n] = 0;
-    (void)remove(err_path);
-    if (want_msg ? (!died || !strstr(buf, want_msg)) : (died || buf[0])) {
-        fprintf(stderr, "FAIL child %s: died=%d want='%s' stderr:\n%s\n", mode, died,
-                want_msg ? want_msg : "", buf);
+    (void)remove(c->err_path);
+    if (c->want_msg ? (!died || !strstr(buf, c->want_msg)) : (died || buf[0])) {
+        fprintf(stderr, "FAIL child %s: died=%d want='%s' stderr:\n%s\n", c->mode ? c->mode : c->flag, died,
+                c->want_msg ? c->want_msg : "", buf);
+        return 0;
+    }
+    return 1;
+}
+
+/* One child per CPU, at most 8, and 1 GiB of memory for each. */
+static size_t rt_children_at_once(void) {
+#ifdef _WIN32
+    return 1;
+#else
+    long cpus = sysconf(_SC_NPROCESSORS_ONLN), pages = sysconf(_SC_PHYS_PAGES), page = sysconf(_SC_PAGESIZE);
+    long gib = pages > 0 && page > 0 ? (long)(((unsigned long long)pages * (unsigned long long)page) >> 30) : 1;
+    long at_once = cpus < gib ? cpus : gib;
+    return at_once < 1 ? 1 : at_once > 8 ? 8 : (size_t)at_once;
+#endif
+}
+
+/* Run every queued check; `want` is how many there must be. */
+static void rt_run_children(const char *argv0, size_t want) {
+    size_t at_once = rt_children_at_once(), started = 0, finished = 0, passed = 0;
+    while (finished < g_children_len) {
+        while (started < g_children_len && started - finished < at_once) rt_start_child(argv0, &g_children[started++]);
+        passed += (size_t)rt_finish_child(&g_children[finished++]);
+    }
+    if (passed != want || g_children_len != want) {
+        fprintf(stderr, "FAIL child checks: %zu passed, %zu ran, want %zu\n", passed, g_children_len, want);
         exit(1);
     }
+    printf("[PASS] child checks: %zu of %zu (%zu at a time)\n", passed, want, at_once);
 }
 
 #if SIZE_MAX > 0xFFFFFFFFu
-static void test_heap_limit(const char *argv0) {
+static void queue_heap_limit(void) {
     const char *cases[] = { "heap_slab", "heap_medium", "heap_large", "heap_channel" };
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
-        rt_expect_child(argv0, cases[i], "heap limit exceeded");
+        rt_expect_child(cases[i], "heap limit exceeded");
     }
-    rt_expect_child(argv0, "heap_channel_length", "container length exceeds maximum");
-    rt_expect_child(argv0, "heap_reclaim", NULL);
-    rt_expect_child(argv0, "heap_unlimited", NULL);
-    rt_expect_child(argv0, "heap_key_default", NULL);
-    rt_expect_child(argv0, "heap_key_mt_first", NULL);
-    rt_expect_child(argv0, "heap_key_over_cap", NULL);
-    puts("[PASS] heap limit (slab, medium, large and channel; release/trim and unlimited)");
+    rt_expect_child("heap_channel_length", "container length exceeds maximum");
+    rt_expect_child("heap_reclaim", NULL);
+    rt_expect_child("heap_unlimited", NULL);
+    rt_expect_child("heap_key_default", NULL);
+    rt_expect_child("heap_key_mt_first", NULL);
+    rt_expect_child("heap_key_over_cap", NULL);
 }
 #endif
 
@@ -12040,17 +12103,17 @@ static int test_mg_load_st_handoff(void) {
     return 0;
 }
 
-static void test_rc_owner_cross_thread(const char *argv0) {
+static void queue_rc_owner_cross_thread(void) {
     static const char *const cases[] = {
         "inc", "dec", "incdec", "mask_inc", "mask_dec",
         "lazy_inc", "lazy_dec", "lazy_mask_inc", "lazy_mask_dec",
         "param", "lazy_param",
     };
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
-        rt_expect_child(argv0, cases[i], "rc on non-owning thread");
+        rt_expect_child(cases[i], "rc on non-owning thread");
     }
-    rt_expect_child(argv0, "mg_load", "wrong thread for global");
-    rt_expect_child(argv0, "lazy_mg_load", "wrong thread for global");
+    rt_expect_child("mg_load", "wrong thread for global");
+    rt_expect_child("lazy_mg_load", "wrong thread for global");
     /* RC counts stop at 2^31 - 1, a thread cannot lock its own mutex again, and
      * tids are never reused. */
     static const char *const rc_limits[] = {
@@ -12058,36 +12121,33 @@ static void test_rc_owner_cross_thread(const char *argv0) {
         "limit_mask_local_st", "limit_mask_local_mt", "limit_local_st", "limit_local_mt", "limit_freeze_st", "limit_freeze_mt",
     };
     for (size_t i = 0; i < sizeof(rc_limits) / sizeof(rc_limits[0]); i++) {
-        rt_expect_child(argv0, rc_limits[i], "rc overflow");
+        rt_expect_child(rc_limits[i], "rc overflow");
     }
-    rt_expect_child(argv0, "limit_relock_st", "mutex reentry");
-    rt_expect_child(argv0, "limit_relock_mt", "mutex reentry");
+    rt_expect_child("limit_relock_st", "mutex reentry");
+    rt_expect_child("limit_relock_mt", "mutex reentry");
 #ifdef PION_TEST_SCOPE_REAP_HOOK
-    rt_expect_child(argv0, "limit_tid", "tid exhausted");
+    rt_expect_child("limit_tid", "tid exhausted");
 #else
     HOOK_ONLY("rc_owner_cross_thread: tid exhausted");
 #endif
     /* Verify ST sequential handoff and MT tid-1 owner reads succeed in a fresh ST child. */
-#ifdef _WIN32
-    const char *hargs[] = { "test_rt", "--mg-load-st-handoff", NULL };
-    intptr_t hrc = _spawnv(_P_WAIT, argv0, hargs);
-    if (hrc != 0) { fprintf(stderr, "FAIL mg_load_st_handoff: _spawnv=%lld\n", (long long)hrc); exit(1); }
-#else
-    fflush(stdout);
-    fflush(stderr);
-    pid_t hpid = fork();
-    if (hpid < 0) { fprintf(stderr, "FAIL mg_load_st_handoff: fork failed\n"); exit(1); }
-    if (hpid == 0) {
-        execl(argv0, argv0, "--mg-load-st-handoff", (char *)NULL);
-        _exit(127);
-    }
-    int hst = 0;
-    pid_t wpid = waitpid(hpid, &hst, 0);
-    if (wpid != hpid || !WIFEXITED(hst) || WEXITSTATUS(hst) != 0) {
-        fprintf(stderr, "FAIL mg_load_st_handoff: waitpid=%ld status=%d\n", (long)wpid, hst);
-        exit(1);
-    }
+    rt_queue_child("--mg-load-st-handoff", NULL, NULL);
+}
+
+static void test_child_checks(const char *argv0) {
+    size_t want = 26;
+    queue_rc_owner_cross_thread();
+#ifdef PION_TEST_SCOPE_REAP_HOOK
+    want += 1; /* limit_tid */
 #endif
+#if SIZE_MAX > 0xFFFFFFFFu
+    queue_heap_limit();
+    want += 10;
+#endif
+    rt_run_children(argv0, want);
+}
+
+static void test_rc_owner_strbuf_take(void) {
     /* pion_strbuf_take_bytes steals the buffer only for its owner thread:
      * a foreign thread (tid assigned or lazy) and a frozen buffer copy. */
     for (int lazy = 0; lazy < 2; lazy++) {
@@ -12109,7 +12169,7 @@ static void test_rc_owner_cross_thread(const char *argv0) {
     assert(pion_bytes_len(b) == 48 && ((PionBytes *)b)->data != (uint8_t *)frozen_data);
     pion_rc_dec(b);
     pion_rc_dec(sb);
-    printf("[PASS] rc_owner_cross_thread (foreign inc/dec/mask abort, lazy tid 0, strbuf take)\n");
+    printf("[PASS] rc_owner strbuf take (foreign, lazy tid 0, frozen)\n");
 }
 
 /* Barrier for tests that hold slab/medium caches across another thread's
@@ -16288,6 +16348,7 @@ int main(int argc, char **argv) {
         } else if (strcmp(argv[i], "--rc-owner-death") == 0 && i + 1 < argc) {
             return rc_owner_death_child(argv[i + 1]);
         } else if (strcmp(argv[i], "--mg-load-st-handoff") == 0) {
+            if (!rt_child_stderr()) return 90;
             return test_mg_load_st_handoff();
         } else if (strcmp(argv[i], "--scope-reap") == 0) {
             test_mt_slab_partial_page_trim(1);
@@ -16451,10 +16512,8 @@ int main(int argc, char **argv) {
     test_bytes_new_zero_page_and_dirty_recycle();
     test_arr_new_zero_flag();
     test_mt_local_map_hint();
-    test_rc_owner_cross_thread(argv[0]);
-#if SIZE_MAX > 0xFFFFFFFFu
-    test_heap_limit(argv[0]);
-#endif
+    test_child_checks(argv[0]);
+    test_rc_owner_strbuf_take();
     test_zero_copy_fs_read_and_chan_closed(argc, argv);
     test_mt_trim_epoch_and_allocator_stats();
     test_mt_slab_thread_owned_pages();
