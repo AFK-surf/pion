@@ -9385,33 +9385,11 @@ fn iface_extra_put_params(sb : StringBuilder, params : Array[Param]) -> Unit {
 }
 
 ///|
-fn sig_ty_is_primitive_scalar(t : TypeExpr) -> Bool {
-  match t {
-    TyName(n, args, _) if args.length() == 0 =>
-      n == "Int" || n == "Int64" || n == "UInt" || n == "UInt64" || n == "Bool" ||
-        n == "Byte" || n == "Int8" || n == "Char" || n == "String" || n == "StrView" ||
-        n == "ImmBytes" || n == "ImmBytesView" || n == "Unit" || n == "Double" || n == "Float" ||
-        n == "Never"
-    _ => false
-  }
-}
-
-///|
 fn sig_ty_may_be_flat(t : TypeExpr) -> Bool {
   match t {
     TyName(n, args, _) =>
-      if n == "Bytes" || n == "StringBuilder" {
-        args.length() == 0
-      } else if n == "Array" || n == "FixedArray" {
-        args.length() == 1
-      } else if n == "Map" || n == "Option" || n == "Result" || n == "Channel" ||
-        n == "Mutex" || n == "Strong" || n == "Weak" || n == "World" ||
-        n == "Scope" || n == "AtomicInt" || n == "Ptr" || n == "ImmArray" ||
-        n == "BytesView" || sig_ty_is_primitive_scalar(t) {
-        false
-      } else {
-        true
-      }
+      ((n == "Bytes" || n == "StringBuilder") && args.length() == 0) ||
+        ((n == "Array" || n == "FixedArray") && args.length() == 1)
     _ => false
   }
 }
@@ -9425,46 +9403,44 @@ fn sig_verify_flat_hints(fd : FnDecl) -> (Bool, Int64, String) {
   let mut ret_fresh = false
   let mut pres_mask : Int64 = 0L
   let methods : Array[String] = []
+  let need_hash = is_ver_cand || flat_decl_needs_body_hash(fd)
   if fd.receiver_type.length() == 0 {
     let empty_tys : Map[String, Ty] = Map([])
     if sig_ty_may_be_flat(fd.ret_ty) {
       let cand_r : Array[String] = []
-      if flat_body_returns_fresh(None, fd, empty_tys, TError, syn_methods=Some(("r.", cand_r))) {
+      let syn_r = if need_hash { None } else { Some(("r.", cand_r)) }
+      if flat_body_returns_fresh(None, fd, empty_tys, TError, syn_methods=syn_r) {
         ret_fresh = true
-        for m in cand_r { if !str_arr_contains(methods, m) { methods.push(m) } }
+        if !need_hash { for m in cand_r { if !str_arr_contains(methods, m) { methods.push(m) } } }
       }
     }
     let ret_may_be_copy = match fd.ret_ty {
-      TyName(_, _, _) | TyTuple(_, _) | TyMissing(_) => true
+      TyName(n, _, _) =>
+        n != "Array" && n != "FixedArray" && n != "Bytes" && n != "StringBuilder" &&
+          n != "Map" && n != "BytesView" && n != "World" && n != "Scope" &&
+          n != "Mutex" && n != "Channel" &&
+          n != "AtomicInt" && n != "Ptr" && n != "Float" && n != "Float32"
+      TyTuple(_, _) | TyMissing(_) => true
       _ => false
     }
     if ret_may_be_copy {
+      let mut cand_mask : Int64 = 0L
       let mut pi = 0
       while pi < fd.params.length() && pi < 63 {
-        if sig_ty_may_be_flat(fd.params[pi].ty) {
-          let cand_p : Array[String] = []
-          if flat_body_preserves_param(None, fd, pi, empty_tys, syn_methods=Some((pi.to_string() + ".", cand_p))) {
-            pres_mask = pres_mask | (1L << pi.to_int64())
-            for m in cand_p { if !str_arr_contains(methods, m) { methods.push(m) } }
-          }
-        }
+        if sig_ty_may_be_flat(fd.params[pi].ty) { cand_mask = cand_mask | (1L << pi.to_int64()) }
         pi = pi + 1
+      }
+      if cand_mask != 0L {
+        let m_out = if need_hash { None } else { Some(methods) }
+        pres_mask = flat_body_preserves_params_mask(fd, cand_mask, m_out)
       }
     }
   }
   if !ret_fresh && pres_mask == 0L && !is_ver_cand {
     return (false, 0L, "")
   }
-  let body_tag = if is_ver_cand || flat_decl_needs_body_hash(fd) {
-    let hsb = StringBuilder()
-    for p in fd.params {
-      write_param_sig_ex(hsb, p, true, true)
-      hsb.write_string(",")
-    }
-    hsb.write_string("{")
-    stub_write_stmts_loc(hsb, stub_loc_disabled(), fd.body)
-    hsb.write_string("}")
-    "vb:" + slice_str(cas_sha256_hex(hsb.to_string()), 0, 16)
+  let body_tag = if need_hash {
+    flat_decl_body_hash_tag(fd)
   } else if methods.length() > 0 {
     sig_sort_strs_fast(methods)
     let msb = StringBuilder()
