@@ -1067,6 +1067,52 @@ assert attrs != 0xFFFFFFFF and (attrs & 0x1), f"FAIL: expected FILE_ATTRIBUTE_RE
 PY
 WIN_GIT_OUT="$("$TMP_DIR/win_gapp.exe" | tr -d '\r')"
 [ "$WIN_GIT_OUT" = "wingit=77" ] || { echo "FAIL: WIN_GIT_DEP output mismatch: '$WIN_GIT_OUT'" >&2; cat "$TMP_DIR/win_git_build.err" >&2; exit 1; }
+# A `\ws\m` argument is resolved against the root of the current drive, which may
+# be a `subst` one: the native-access error must name the enclosing workspace's
+# manifest whichever way the member is spelled (denied at load, nothing is built).
+# Member `j` is a junction to a directory outside the workspace: links below the
+# drive root are kept as written, or the workspace would not be found.
+WIN_NAT_WS="$WIN_GIT_DIR/nat_ws"
+mkdir -p "$WIN_NAT_WS/m/src"
+printf 'extern "C" fn c_abs(x : Int) -> Int = "abs"\npub fn answer() -> Int { unsafe { c_abs(77) } }\n' > "$WIN_GIT_REPO/src/lib.pion"
+PATH="$WIN_GIT_PATH" git -C "$WIN_GIT_REPO" commit -q -am "native win_gdep"
+WIN_NAT_REV="$(PATH="$WIN_GIT_PATH" git -C "$WIN_GIT_REPO" rev-parse HEAD)"
+printf '[workspace]\nmembers = ["m", "j"]\n' > "$WIN_NAT_WS/pion.toml"
+cat > "$WIN_NAT_WS/m/pion.toml" <<EOF
+[package]
+name = "win_nat"
+version = "0.1.0"
+
+[dependencies]
+win_gdep = { git = "$WIN_GIT_URL", rev = "$WIN_NAT_REV" }
+EOF
+cp "$WIN_GIT_APP/src/main.pion" "$WIN_NAT_WS/m/src/main.pion"
+cp -R "$WIN_NAT_WS/m" "$WIN_GIT_DIR/nat_out"
+sed 's/win_nat/win_nat_out/' "$WIN_NAT_WS/m/pion.toml" > "$WIN_GIT_DIR/nat_out/pion.toml"
+WIN_NAT_J="$(cygpath -aw "$WIN_NAT_WS")\\j"
+MSYS_NO_PATHCONV=1 cmd /c mklink /J "$WIN_NAT_J" "$(cygpath -aw "$WIN_GIT_DIR/nat_out")" >/dev/null
+env -u MSYS PATH="$WIN_GIT_PATH" PION_CACHE_DIR="$WIN_GIT_CAS" python3 - "$(cygpath -w "$PIONC")" "$(cygpath -aw "$WIN_NAT_WS")" <<'PY'
+import os, re, subprocess, sys
+pionc, ws = sys.argv[1:]
+drive = next(d + ":" for d in "ZYXWVUTSRQP" if not os.path.exists(d + ":\\"))
+def named(arg, cwd):
+    r = subprocess.run([pionc, "check", arg], cwd=cwd, capture_output=True, text=True, encoding="utf-8")
+    out = r.stdout + r.stderr
+    m = re.search(r"in root pion\.toml \((.+?pion\.toml)\)", out)
+    assert r.returncode != 0 and "E_EXTERNAL_NATIVE_DENIED" in out and m, (arg, cwd, r.returncode, out)
+    assert os.path.samefile(m.group(1), os.path.join(ws, "pion.toml")), (arg, cwd, m.group(1))
+for m in ("\\m", "\\j"):
+    named(ws + m, ws)
+    named(os.path.splitdrive(ws)[1] + m, ws)
+subprocess.run(["subst", drive, ws], check=True)
+try:
+    for m in ("\\m", "\\j"):
+        named(m, drive + "\\")
+finally:
+    subprocess.run(["subst", drive, "/D"], check=True)
+PY
+MSYS_NO_PATHCONV=1 cmd /c rmdir "$WIN_NAT_J"
+echo "[PASS] Windows drive-root and subst workspace arguments name the workspace manifest"
 # A dangling junction makes GetFinalPathNameByHandle unavailable. Only
 # an in-repository missing target can be repaired from the locked commit.
 WIN_PART="$WIN_GIT_DIR/partial"

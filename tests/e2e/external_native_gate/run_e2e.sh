@@ -498,6 +498,14 @@ expect_has "$OUT" '"code":"E_EXTERNAL_NATIVE_DENIED"' "member allow_deps ignored
 expect_has "$OUT" 'ignoring [native].allow_deps in non-root manifest' "member ignored note"
 OUT=$(run_fail "$PIONC" check --json "$W/ws/member")
 expect_has "$OUT" '"code":"E_EXTERNAL_NATIVE_DENIED"' "member direct check still uses workspace root"
+expect_has "$OUT" "/ws/pion.toml)" "member check names the workspace root manifest"
+cp -R "$W/ws" "$W/ws_add_json"
+cp -R "$W/ws" "$W/ws_add_txt"
+OUT=$("$PIONC" add --json ext_only --git "file://$W/ext_only" --rev "$EXT_ONLY_REV" "$W/ws_add_json/member") || fail "member add --json failed: $OUT"
+expect_has "$OUT" '"fix":"add \"ext_only\" to [native] allow_deps in root pion.toml (' "member add --json fix"
+expect_has "$OUT" '/ws_add_json/pion.toml)"' "member add --json names the workspace root manifest"
+OUT=$("$PIONC" add ext_only --git "file://$W/ext_only" --rev "$EXT_ONLY_REV" "$W/ws_add_txt/member" 2>&1) || fail "member add failed: $OUT"
+expect_has "$OUT" '/ws_add_txt/pion.toml, not written automatically):' "member add names the workspace root manifest"
 
 cat > "$W/ws/pion.toml" <<'TOML'
 [workspace]

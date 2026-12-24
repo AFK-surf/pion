@@ -1748,6 +1748,20 @@ fn drv_abs_path(world : World, path : String) -> String {
   if path.length() > 0 && (str_code_at(path, 0) == 47 || drv_is_drive_abs(path)) {
     return drv_normalize_path(path)
   }
+  // Windows, `\ws\m`: below the root of the current drive. Only that root is
+  // resolved (`drv_cwd` sees through a `subst` drive, so it cannot name it); links
+  // further down stay as written. `\\server\share\m` is resolved as a whole.
+  if path.length() > 0 && str_code_at(path, 0) == 92 && (unsafe { c_cli_is_windows() }) != 0 {
+    let unc = path.length() > 1 && (str_code_at(path, 1) == 92 || str_code_at(path, 1) == 47)
+    match drv_canon_out_path(world, if unc { path } else { "\\" }) {
+      Ok(p) if unc => return drv_normalize_path(p)
+      Ok(root) => {
+        let below = drv_normalize_path("C:/" + slice_str(path, 1, path.length()))
+        return drv_normalize_path(drv_join_path(drv_normalize_path(root), slice_str(below, 3, below.length())))
+      }
+      Err(_) => ()
+    }
+  }
   let cwd = drv_cwd(world)
   if cwd.length() > 0 && (str_code_at(cwd, 0) == 47 || drv_is_drive_abs(cwd)) {
     drv_normalize_path(drv_join_path(cwd, path))
@@ -8330,6 +8344,13 @@ struct DrvNativeDepFinding {
   dir : String
   reasons : Array[String]
   ignored_allow_manifests : Array[String]
+  /// The one manifest whose `[native] allow_deps` counts for this load.
+  root_manifest : String
+}
+
+///|
+fn drv_native_allow_hint(f : DrvNativeDepFinding) -> String {
+  "add \"" + f.pkg_name + "\" to [native] allow_deps in root pion.toml (" + f.root_manifest + ")"
 }
 
 ///|
@@ -8597,6 +8618,7 @@ fn drv_collect_unapproved_native_deps(
       dir: node.dir,
       reasons: reasons,
       ignored_allow_manifests: ignored,
+      root_manifest: authority_mf_path,
     })
   }
   // Sort deterministically by (pkg_name, source_id).
@@ -8636,9 +8658,8 @@ fn drv_format_native_denied_error(findings : Array[DrvNativeDepFinding]) -> Stri
       sb.write_string(drv_join_char(f.ignored_allow_manifests, ", "))
       sb.write_string("]")
     }
-    sb.write_string("; add \"")
-    sb.write_string(f.pkg_name)
-    sb.write_string("\" to [native] allow_deps in root pion.toml")
+    sb.write_string("; ")
+    sb.write_string(drv_native_allow_hint(f))
     i = i + 1
   }
   sb.to_string()
