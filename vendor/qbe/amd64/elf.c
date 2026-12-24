@@ -2088,6 +2088,22 @@ winabi_uses_xmm15(Fn *fn)
 }
 
 static void
+winabi_layout(EF *e, int fp)
+{
+	e->fp = fp;
+	uint64_t f = ((uint64_t)e->fn->slot + 3ULL) & ~3ULL;
+	e->locsz = 4ULL * f;
+	e->framed = (e->fp == RBP) || f || e->nclob || e->nxmm;
+	uint64_t o = 0;
+	uint64_t npush = (uint64_t)e->nclob + (uint64_t)(e->fp == RBP);
+	if (e->framed)
+		o = (npush + 1ULL) & 1ULL;
+	e->fsz = e->locsz + 16ULL * (uint64_t)e->nxmm + 8ULL * o;
+	if (e->fsz > (uint64_t)INT32_MAX)
+		die("coff: stack frame too large");
+}
+
+static void
 winabi_framesz(EF *e)
 {
 	e->xmm_save = e->fn->reg & (BIT(XMM15) - BIT(XMM6));
@@ -2101,16 +2117,9 @@ winabi_framesz(EF *e)
 	for (int *r = amd64_winabi_rclob; *r >= 0; r++)
 		if (e->fn->reg & BIT(*r))
 			e->nclob++;
-	uint64_t f = ((uint64_t)e->fn->slot + 3ULL) & ~3ULL;
-	e->locsz = 4ULL * f;
-	e->framed = (e->fp == RBP) || f || e->nclob || e->nxmm;
-	uint64_t o = 0;
-	uint64_t npush = (uint64_t)e->nclob + (uint64_t)(e->fp == RBP);
-	if (e->framed)
-		o = (npush + 1ULL) & 1ULL;
-	e->fsz = e->locsz + 16ULL * (uint64_t)e->nxmm + 8ULL * o;
-	if (e->fsz > (uint64_t)INT32_MAX)
-		die("coff: stack frame too large");
+	winabi_layout(e, RSP);
+	if (amd64_winabi_rbp(e->fn, (int64_t)e->fsz + 8*e->nclob))
+		winabi_layout(e, RBP);
 }
 
 static int64_t
@@ -2596,12 +2605,7 @@ amd64_elf_fn(Fn *fn)
 		E0.secs[E0.cur_text_sec].coff_comdat_sym = (int)fn_sym;
 
 	if (E0.is_coff) {
-		e.fp = RSP;
 		winabi_framesz(&e);
-		if (amd64_winabi_rbp(fn, (int64_t)e.fsz + 8*e.nclob)) {
-			e.fp = RBP;
-			winabi_framesz(&e);
-		}
 		winabi_prologue(fn, &e);
 	} else {
 		amd64_sysv_tailcost(fn, &tc);
