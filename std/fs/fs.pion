@@ -1131,6 +1131,46 @@ fn stat_raw(path : String, follow : Bool) -> (Int, Result[Metadata, ioerr::IoErr
   (0, Ok(m))
 }
 
+/// `pion_fs_std_stat` modes: follow a final link; answer `STAT_MISSING` for a
+/// missing path, without an error text (mirror csrc/fs_{posix,win}.c).
+let STAT_FOLLOW : Int = 1
+
+let STAT_TRY : Int = 2
+
+let STAT_MISSING : Int = 2
+
+/// The error of a query that failed with one written, or `Ok(missing)` when
+/// that is `NotFound` after all; `suffix` as in `ctx`.
+unsafe fn try_failed[T](err_buf : Ptr, missing : T, suffix : String) -> Result[T, ioerr::IoError] {
+  let e = unsafe { take_err(err_buf) }
+  if ioerr::is_not_found(e) {
+    Ok(missing)
+  } else {
+    Err(ctx(e, suffix))
+  }
+}
+
+/// `stat_raw` with `Ok(None)` for `NotFound`.
+fn try_stat_raw(path : String, follow : Bool) -> Result[Option[Metadata], ioerr::IoError] {
+  let out = unsafe { new_meta_buf() }
+  let err_buf = new_err_buf()
+  let p = if follow { path } else { entry_path(path) }
+  let mode = if follow { STAT_FOLLOW | STAT_TRY } else { STAT_TRY }
+  let rc = unsafe { c_fs_stat(p.as_cstr(), p.length(), mode, out, err_buf, ERR_BUF_CAP) }
+  if rc != 0 {
+    unsafe { free_meta_buf(out) }
+    if rc == STAT_MISSING {
+      unsafe { free_err_buf(err_buf) }
+      return Ok(None)
+    }
+    return unsafe { try_failed(err_buf, None, ": " + path) }
+  }
+  let m = unsafe { meta_from(out, path) }
+  unsafe { free_meta_buf(out) }
+  unsafe { free_err_buf(err_buf) }
+  Ok(Some(m))
+}
+
 /// Metadata of `path`, following symbolic links (`stat` / `CreateFileW` +
 /// `GetFileInformationByHandle`). Existence and kind checks that must not
 /// follow links use `lstat`.
@@ -1144,6 +1184,21 @@ pub fn stat(w : World, path : String) -> Result[Metadata, ioerr::IoError] {
 pub fn lstat(w : World, path : String) -> Result[Metadata, ioerr::IoError] {
   let _ = w
   stat_raw(path, false).1
+}
+
+/// `stat`, with `Ok(None)` when `path` does not exist (`NotFound`, a dangling
+/// link included): one system call for "is it there, and what is it", and no
+/// error text for the answer no. Every other failure is `Err`, as for `stat`.
+pub fn try_stat(w : World, path : String) -> Result[Option[Metadata], ioerr::IoError] {
+  let _ = w
+  try_stat_raw(path, true)
+}
+
+/// `lstat`, with `Ok(None)` when nothing is at `path` (`NotFound`); a dangling
+/// link is `Some`. Every other failure is `Err`, as for `lstat`.
+pub fn try_lstat(w : World, path : String) -> Result[Option[Metadata], ioerr::IoError] {
+  let _ = w
+  try_stat_raw(path, false)
 }
 
 /// Metadata of an open file (`fstat` / `GetFileInformationByHandle`).

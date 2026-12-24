@@ -55,6 +55,15 @@ with open(sys.argv[1]) as f:
 # (only Line::Text and Ok).
 assert m["alloc_count"] == 8 + 3 * 3 + 2 and m["inuse_count"] == 0, m
 PYTHON
+  env -u PION_RT_LIB "$PIONC" bench --filter missing_path --profile=alloc --sample-rate 1 --iters 1 --samples 1 --json \
+    "$ROOT_DIR/std/fs/e2e/app" > "$TMP_DIR/missing.json"
+  python3 - "$TMP_DIR/missing.json" <<'PYTHON'
+import json, sys
+with open(sys.argv[1]) as f:
+    m = json.load(f)["managed"]
+# One `Ok` for each of the three calls: no error, message or Metadata.
+assert m["alloc_count"] == 3 and m["inuse_count"] == 0, m
+PYTHON
 fi
 
 W="$TMP_DIR/w"

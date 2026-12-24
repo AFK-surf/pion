@@ -75,16 +75,35 @@
 #define FS_K_LINK 2
 #define FS_K_OTHER 3
 
+/* `pion_fs_std_stat` modes and its answer for a missing path (mirrors `fs.pion`). */
+#define FS_STAT_FOLLOW 1
+#define FS_STAT_TRY 2
+#define FS_STAT_MISSING 2
+/* Added to the `kind` of `pion_fs_dir_stat`, with the same answer. */
+#define FS_DIR_STAT_TRY 4
+
 /* An error that did not come from the OS (code 0), of kind `kind`. */
 static void set_err(char *buf, int32_t cap, int32_t kind, const char *msg) {
     pion_ioerr_set(buf, cap, kind, 0, msg);
+}
+
+/* Appends `s` at `m + at`, cut to what fits before the terminator of an
+ * `n`-byte buffer (as `snprintf` cuts); returns the new length. */
+static size_t put_text(char *m, size_t n, size_t at, const char *s) {
+    size_t l = strlen(s);
+    if (l > n - 1 - at) l = n - 1 - at;
+    memcpy(m + at, s, l);
+    m[at + l] = '\0';
+    return at + l;
 }
 
 /* `<ctx>: <strerror(err)>` of kind `kind` with code `err`. */
 static void set_errno_err_kind(char *buf, int32_t cap, int32_t kind, const char *ctx, int err) {
     char *m = pion_ioerr_tag(buf, cap, kind, err);
     if (!m) return;
-    snprintf(m, (size_t)(cap - PION_IOERR_HDR), "%s: %s", ctx, strerror(err));
+    size_t n = (size_t)(cap - PION_IOERR_HDR);
+    size_t at = put_text(m, n, put_text(m, n, 0, ctx), ": ");
+    put_text(m, n, at, strerror(err));
 }
 
 /* `<ctx>: <strerror(err)>`, the kind mapped from `err`. */
@@ -360,18 +379,23 @@ static void fill_meta(const struct stat *st, int64_t *out) {
     out[15] = k == FS_K_DIR;
 }
 
-/* 0 ok, 1 path does not exist (ENOENT / ENOTDIR), -1 other error. */
-int32_t pion_fs_std_stat(const char *path, int32_t len, int32_t follow, int64_t *out,
+/* `mode`: FS_STAT_FOLLOW follows a final link; FS_STAT_TRY makes a missing
+ * path (kind NotFound) an answer, FS_STAT_MISSING, with no error written.
+ * `out` may be NULL. 0 ok, 1 path does not exist (ENOENT / ENOTDIR) with the
+ * error written, -1 other error. */
+int32_t pion_fs_std_stat(const char *path, int32_t len, int32_t mode, int64_t *out,
                          char *err_buf, int32_t err_cap) {
     if (!check_path(path, len, err_buf, err_cap)) return -1;
     struct stat st;
+    int follow = mode & FS_STAT_FOLLOW;
     int rc = follow ? stat(path, &st) : lstat(path, &st);
     if (rc != 0) {
         int e = errno;
+        if ((mode & FS_STAT_TRY) && e == ENOENT) return FS_STAT_MISSING;
         set_errno_err(err_buf, err_cap, follow ? "stat failed" : "lstat failed", e);
         return (e == ENOENT || e == ENOTDIR) ? 1 : -1;
     }
-    fill_meta(&st, out);
+    if (out) fill_meta(&st, out);
     return 0;
 }
 
@@ -2272,8 +2296,10 @@ int32_t pion_fs_dir_close(int64_t h, char *err, int32_t cap) {
 int32_t pion_fs_dir_stat(int64_t h, const char *name, int32_t kind, int64_t *out, char *err, int32_t cap) {
     if (!kind) return pion_fs_std_fstat(h, out, err, cap);
     struct stat st;
-    if (fstatat((int)h, name, &st, kind == 1 ? 0 : AT_SYMLINK_NOFOLLOW) != 0) {
-        set_errno_err(err, cap, "fstatat failed", errno);
+    if (fstatat((int)h, name, &st, (kind & ~FS_DIR_STAT_TRY) == 1 ? 0 : AT_SYMLINK_NOFOLLOW) != 0) {
+        int e = errno;
+        if ((kind & FS_DIR_STAT_TRY) && e == ENOENT) return FS_STAT_MISSING;
+        set_errno_err(err, cap, "fstatat failed", e);
         return -1;
     }
     fill_meta(&st, out);

@@ -481,7 +481,7 @@ The other benchmark numbers are in §2 (the `argp` sentence, from [`benchmarks/r
 | Stream a file | `fs::open_read` / `fs::open`, `fs::read`, `fs::write_all`, `fs::close` |
 | Atomic multi-step write | `fs::atomic_create`, `fs::atomic_commit`, `fs::atomic_abort` |
 | Inter-process lock | `fs::open` + `fs::lock` / `fs::try_lock` / `fs::unlock` |
-| File metadata (kind, size, mode, executable, device) | `fs::stat`, `fs::lstat`, `fs::file_metadata` |
+| File metadata (kind, size, mode, executable, device) | `fs::stat`, `fs::lstat`, `fs::file_metadata`; when it may be missing `fs::try_stat`, `fs::try_lstat` |
 | Exists | `fs::try_exists` |
 | Permissions | `fs::set_permissions` |
 | Make / remove / copy trees | `fs::create_dir_all`, `fs::remove_all`, `fs::copy_all` |
