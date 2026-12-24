@@ -18,12 +18,15 @@
 #                                      (exit / signal / timeout; default 1)
 #   PION_PROC_STRESS=<rounds>          std/proc unit tests: child_communicate
 #                                      deadline stress (default 1)
+#   PION_THREAD_E2E_STRESS=<rounds>    std/thread: a C host that starts threads
+#                                      first thing, detaches them, or returns
+#                                      from `main` over running ones (default 1)
 #
 # CI sets a knob only for a change to that package: its files changed against
 # the base (PION_E2E_STRESS_PKGS, from ci.yml's `changes` job: std-os /
-# std-term / std-proc; pull requests and merge-queue runs alike) or a pull
+# std-term / std-proc / std-thread; pull requests and merge-queue runs alike) or a pull
 # request whose branch name names it (GITHUB_HEAD_REF matching *std-os* /
-# *std-term* / *std-proc*). So a flake that the loop shakes out can only turn
+# *std-term* / *std-proc* / *std-thread*). So a flake that the loop shakes out can only turn
 # that package's own changes red, and nobody else pays its seconds. A value already in the environment always wins
 # (local runs: `PION_OS_E2E_STRESS=300 sh std/os/e2e/run_e2e.sh <pionc>`).
 # verify-all.sh, test-linux.sh and test-windows.sh call
@@ -61,6 +64,13 @@ pion_e2e_stress_env() {
       esac
       ;;
   esac
+  case "$_stress_sel" in
+    *std-thread*) PION_THREAD_E2E_STRESS="${PION_THREAD_E2E_STRESS:-300}" ;;
+  esac
+  if [ -n "${PION_THREAD_E2E_STRESS:-}" ]; then
+    export PION_THREAD_E2E_STRESS
+    echo "e2e stress: PION_THREAD_E2E_STRESS=$PION_THREAD_E2E_STRESS"
+  fi
   if [ -n "${PION_OS_E2E_STRESS:-}" ]; then
     export PION_OS_E2E_STRESS
     echo "e2e stress: PION_OS_E2E_STRESS=$PION_OS_E2E_STRESS"

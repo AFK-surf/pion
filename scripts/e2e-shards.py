@@ -75,12 +75,13 @@ HEAD = "cat >> \"$E2E_CMDS\" <<'E2E'"
 # only when that std package changed): check fails when one of them would put a
 # shard's predicted pool wall over STRESS_BUDGET.
 # macOS ARM64 from PR runs with the loops on (std-proc: run 48494750147, proc/e2e
-# 22.7 s vs ~4.4 s); std-os / std-term are rough until a run with their loops on.
+# 22.7 s vs ~4.4 s); std-os / std-term / std-thread are rough until a run with their loops on.
 STRESS_EXTRA = {
     "macos-arm64": {
         "std-proc": {"proc/e2e/run_e2e.sh": 18.3, "scripts/verify-all.sh --group std_tests": 6.0},
         "std-os": {"os/e2e/run_e2e.sh": 4.0},
         "std-term": {"term/e2e/run_e2e.sh": 0.5},
+        "std-thread": {"thread/e2e/run_e2e.sh": 6.0},
     },
 }
 SHARD_MARK = re.compile(r"\s+#\s*shard\s+([0-9]+)\s*$")

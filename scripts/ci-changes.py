@@ -14,8 +14,8 @@ means "everything runs, no stress loops".
       `code_changed=true|false`, `stress_pkgs=<names>`, `qbe_changed=true|false`,
       `win_sensitive=true|false` and `arm64_sensitive=true|false` to $GITHUB_OUTPUT.
       No changed file counts as a code change (fail-safe). stress_pkgs names
-      std-os / std-term / std-proc when files under std/os/, std/term/,
-      std/proc/ changed (scripts/e2e-stress-env.sh). qbe_changed=true when a
+      std-os / std-term / std-proc / std-thread when files under std/os/,
+      std/term/, std/proc/, std/thread/ changed (scripts/e2e-stress-env.sh). qbe_changed=true when a
       file under vendor/qbe/ changed, or none did (fail-safe): the Linux x86_64
       bootstrap then runs `qbe -K -t arm64_apple` over the whole compiler (K1).
       win_sensitive / arm64_sensitive gate pull-request deferral of the Windows
@@ -31,7 +31,7 @@ import os, re, subprocess, sys, tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LIST = os.path.join(ROOT, "scripts", "ci-ignored-paths.txt")
-STRESS = (("std/os/", "std-os"), ("std/term/", "std-term"), ("std/proc/", "std-proc"))
+STRESS = (("std/os/", "std-os"), ("std/term/", "std-term"), ("std/proc/", "std-proc"), ("std/thread/", "std-thread"))
 WIN_PREFIXES = (
     "runtime/",
     "vendor/qbe/",

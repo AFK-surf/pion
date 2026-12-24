@@ -714,11 +714,15 @@ bg_task os "std/os + std/proc + std/term e2e" \
 # chained behind the others, ended the chain at up to +93 s. It runs in a
 # background step of its own (own temp dir and CAS); it stays on every pull
 # request because it has failed on Windows alone (Linux and macOS green).
+# std/thread has a step of its own too: with its stress loops on it starts
+# about 1300 processes, which would end the chain long after every other step.
 STD_E2E_CHAIN=""
 STD_E2E_JSON=""
+STD_E2E_THREAD=""
 for _p in $STD_E2E_REST; do
   case "$_p" in
     std/json) STD_E2E_JSON="$_p" ;;
+    std/thread) STD_E2E_THREAD="$_p" ;;
     *) STD_E2E_CHAIN="$STD_E2E_CHAIN $_p" ;;
   esac
 done
@@ -727,6 +731,9 @@ bg_task std_rest "std e2e ($(echo $STD_E2E_CHAIN))" \
   sh "$ROOT_DIR" "$PIONC" $STD_E2E_CHAIN
 if [ -n "$STD_E2E_JSON" ]; then
   bg_task std_json "std e2e (std/json)" sh "$ROOT_DIR/std/json/e2e/run_e2e.sh" "$PIONC"
+fi
+if [ -n "$STD_E2E_THREAD" ]; then
+  bg_task std_thread "std e2e (std/thread)" sh "$ROOT_DIR/std/thread/e2e/run_e2e.sh" "$PIONC"
 fi
 if command -v openssl >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; then
   # std/fetch over loopback (Schannel has no server side: HTTPS cases skipped).
