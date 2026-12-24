@@ -229,7 +229,7 @@ int64_t tr_c_is_optimized(void) {
 EOF
 cat > "$WS/dep/src/lib.pion" <<'EOF'
 extern "C" fn tr_c_is_optimized() -> Int64
-pub fn c_is_opt() -> Int64 { tr_c_is_optimized() }
+pub fn c_is_opt() -> Int64 { unsafe { tr_c_is_optimized() } }
 fn dep_dup_a(x : Int) -> Int {
   let mut acc = x
   let mut i = 0

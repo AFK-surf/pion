@@ -4,23 +4,80 @@ test "audit classifies packages from checked source and serializes locations" {
   let sources = [
     "fn f() -> Int { 0 }\n#![forbid_unsafe]\n",
     "fn f() -> Int { 0 }\n",
-    "unsafe fn f(p : Ptr) -> Int { ptr_read_i32(p, 0L) }\n",
-    "fn f(p : Ptr) -> Int { ptr_read_i32(p, 0L) }\n",
+    "/// Data must be readable.\nunsafe fn f(p : Ptr) -> Int { ptr_read_i32(p, 0L) }\n",
+    "#![allow_unsafe]\nfn f() -> Int { ptr_read_i32(ptr_null(), 0L) }\n",
   ]
   let expected = ["FORBID_CLEAN", "ZERO_UNSAFE", "GUARDED", "NEEDS_MIGRATION(1)"]
   let mut i = 0
   while i < names.length() {
-    let cr = check_source_files_full("sample", [names[i]], [sources[i]])
+    let cr = check_source_files_with_imports_mapped("sample", [names[i]], [sources[i]],
+      [], [], [], false, false, collect_unsafe_sites=true)
     assert_eq(cr.diagnostics.length(), 0)
-    let report = audit_package(cr.pkg, cr.tc)
+    let report = audit_package(cr.pkg, cr.tc, sources=Map([(names[i], sources[i])]))
     assert_eq(audit_status(report.metrics), expected[i])
     let json = audit_report_json(report)
     assert_true(json.contains("\"status\":" + json_quote(expected[i])), json)
     assert_true(json.contains("\"files\":[{\"file\":" + json_quote(names[i])), json)
+    if i == 2 {
+      assert_true(json.contains("\"guard\":\"unsafe_fn\""), json)
+      assert_true(json.contains("\"contract\":\"Data must be readable.\""), json)
+    }
     if i == 3 {
-      assert_true(json.contains("\"kind\":\"pointer\",\"file\":\"legacy.pion\",\"line\":1,"), json)
+      assert_true(json.contains("\"kind\":\"pointer\",\"file\":\"legacy.pion\",\"line\":2,"), json)
       assert_true(json.contains("\"symbol\":\"ptr_read_i32\""), json)
     }
     i = i + 1
   }
+}
+
+///|
+test "audit reads contracts above unsafe function attributes and comment continuations" {
+  let source =
+    #|// SAFETY: The pointer is readable.
+    #|// The first four bytes are initialized.
+    #|#verify_opaque
+    #|unsafe fn first(p : Ptr) -> Int { ptr_read_i32(p, 0L) }
+    #|/// A separate contract.
+    #|#verify_opaque
+    #|unsafe fn second(p : Ptr) -> Int { ptr_read_i32(p, 0L) }
+    #|// Implementation note.
+    #|unsafe fn third(p : Ptr) -> Int { ptr_read_i32(p, 0L) }
+  let cr = check_source_files_with_imports_mapped("sample", ["contract.pion"], [source],
+    [], [], [], false, false, collect_unsafe_sites=true, audit_only=true)
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let report = audit_package(cr.pkg, cr.tc, sources=Map([("contract.pion", source)]))
+  let contracts : Map[String, String] = Map([])
+  for op in report.metrics.guarded_ops {
+    contracts.set(op.site.enclosing, op.contract)
+  }
+  assert_eq(contracts.get("first"), Some("The pointer is readable.\nThe first four bytes are initialized."))
+  assert_eq(contracts.get("second"), Some("A separate contract."))
+  assert_eq(contracts.get("third"), Some("unsafe fn third"))
+}
+
+///|
+test "audit reports re-exported extern types as written and qualifies inherent methods" {
+  let origin = check_source_files_full("origin", ["origin.pion"], ["pub struct Record { n : Int }\n"])
+  assert_eq(origin.diagnostics.length(), 0)
+  let facade = check_source_files_with_imports("facade", ["facade.pion"],
+    ["import \"origin\"\npub use origin::Record as Input\n"],
+    [imported_pkg_new("origin", origin.tc)], true)
+  assert_true(facade.diagnostics.length() == 0, check_result_to_json(facade.diagnostics))
+  let source =
+    #|import "facade"
+    #|extern "C" fn export_record(x : facade::Input) -> Unit { () }
+    #|struct Holder { n : Int }
+    #|fn Holder::retain(self : Holder, p : Ptr) -> Ptr { p }
+  let cr = check_source_files_with_imports_mapped("sample", ["sample.pion"], [source],
+    [imported_pkg_new("facade", facade.tc), imported_pkg_new("origin", origin.tc)], [], [], true, false,
+    collect_unsafe_sites=true, audit_only=true)
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let report = audit_package(cr.pkg, cr.tc)
+  assert_eq(report.metrics.extern_items.length(), 1)
+  let contract = report.metrics.extern_items[0].contract
+  assert_true(contract.contains("facade::Input") && !contract.contains("@canon:"), contract)
+  assert_eq(report.metrics.unguarded_ops.length(), 1)
+  let op = report.metrics.unguarded_ops[0]
+  assert_eq(op.kind, "pointer_param")
+  assert_eq(op.enclosing, "Holder::retain")
 }

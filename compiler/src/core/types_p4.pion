@@ -4046,6 +4046,9 @@ fn check_closure_expr(
           }
           _ => resolve_type_expr(tc, params[i].ty, env.type_params)
         }
+        if tc.in_pass3 && !env.in_default_arg && pty is TPtr {
+          tc_check_pointer_param(tc, params[i], env.unsafe_enclosing, tc.unsafe_check, tc.forbid_unsafe)
+        }
         ptys.push(pty)
         i = i + 1
       }
@@ -4075,6 +4078,8 @@ fn check_closure_expr(
   let saved_in_bench_top = env.in_bench_top
   let saved_in_bench_loop = env.in_bench_loop
   let saved_in_def_expr = env.in_default_expr
+  let saved_guard_kind = env.unsafe_guard_kind
+  let saved_guard_span = env.unsafe_guard_span
   let saved_unsafe = env.in_unsafe
   let saved_unsafe_hit = env.unsafe_block_hit
   env.ret_ty = match ret_opt {
@@ -4091,6 +4096,10 @@ fn check_closure_expr(
   env.in_bench_loop = false
   env.in_default_expr = false
   env.in_unsafe = false
+  if tc.collect_unsafe_sites {
+    env.unsafe_guard_kind = ""
+    env.unsafe_guard_span = span_empty()
+  }
   env.unsafe_block_hit = false
   env_push(env)
   let refine_param_idxs : Array[Int] = []
@@ -4255,6 +4264,10 @@ fn check_closure_expr(
   env.in_bench_loop = saved_in_bench_loop
   env.in_default_expr = saved_in_def_expr
   env.in_unsafe = saved_unsafe
+  if tc.collect_unsafe_sites {
+    env.unsafe_guard_kind = saved_guard_kind
+    env.unsafe_guard_span = saved_guard_span
+  }
   env.unsafe_block_hit = saved_unsafe_hit
   env.ret_ty = saved_ret_ty
   env.inferred_ret = saved_inferred_ret
@@ -4966,6 +4979,8 @@ fn check_package_with_imports_mapped_plan(
   plan_out : Option[Array[ConstInitPlan]],
   defer_post_p3~ : Bool = false,
   post_diag_cuts~ : Array[Int] = [],
+  collect_unsafe_sites~ : Bool = false,
+  audit_only~ : Bool = false,
 ) -> CheckedPackage {
   check_package_with_imports_mapped_plan_qt(
     pkg,
@@ -4980,6 +4995,7 @@ fn check_package_with_imports_mapped_plan(
     0,
     Map([]),
     false,
+    collect_unsafe_sites=collect_unsafe_sites, audit_only=audit_only,
     defer_post_p3=defer_post_p3, post_diag_cuts=post_diag_cuts,
   )
 }
@@ -5578,6 +5594,8 @@ fn check_package_with_imports_mapped_plan_qt(
   generic_decls_only~ : Bool = false,
   defer_post_p3~ : Bool = false,
   post_diag_cuts~ : Array[Int] = [],
+  collect_unsafe_sites~ : Bool = false,
+  audit_only~ : Bool = false,
 ) -> CheckedPackage {
   let dep_map : Map[String, String] = Map([])
   // `[dev-dependencies]` edges (`pionc test` / `pionc lint` graphs only) carry a
@@ -5605,8 +5623,10 @@ fn check_package_with_imports_mapped_plan_qt(
   }
   let tc = TypeChecker::{
     unsafe_sites: [],
+    collect_unsafe_sites: collect_unsafe_sites,
+    audit_only: audit_only,
     unsafe_lints: [],
-    unsafe_check: UnsafeAllow,
+    unsafe_check: UnsafeDeny,
     forbid_unsafe: false,
     unsafe_blocks: Map([]),
     embed_reqs: [],
@@ -6063,6 +6083,10 @@ fn check_package_with_imports_mapped_plan_qt(
               }
               _ => {
                 let raw_pty = resolve_type_expr(tc, param.ty, fd.type_params)
+                if !is_stub && !fd.is_unsafe && raw_pty is TPtr {
+                  let enclosing = if fd.receiver_type != "" { fd.receiver_type + "::" + fd.name } else { fd.name }
+                  tc_check_pointer_param(tc, param, enclosing, f.unsafe_check, f.forbid_unsafe)
+                }
                 if param.label_kind == 2 {
                   ptys.push(TOption(raw_pty))
                 } else {
@@ -6508,6 +6532,9 @@ fn check_package_with_imports_mapped_plan_qt(
                 ptys.push(TParam("Self"))
               } else {
                 let raw_p = resolve_type_expr(tc, tm.params[pi].ty, self_tp)
+                if !is_stub && !tm.is_unsafe && raw_p is TPtr {
+                  tc_check_pointer_param(tc, tm.params[pi], td.name + "::" + tm.name, f.unsafe_check, f.forbid_unsafe)
+                }
                 ptys.push(if tm.params[pi].label_kind == 2 { TOption(raw_p) } else { raw_p })
               }
               if tm.params[pi].is_into {
@@ -7001,8 +7028,11 @@ fn check_package_with_imports_mapped_plan_qt(
                           ptys.push(TError)
                         }
                         _ => {
-                          let raw_p = resolve_type_expr(tc, mp.ty, resolve_tps)
-                          ptys.push(subst_ty(raw_p, self_subst))
+                          let raw_p = subst_ty(resolve_type_expr(tc, mp.ty, resolve_tps), self_subst)
+                          if !is_stub && !md.is_unsafe && raw_p is TPtr {
+                            tc_check_pointer_param(tc, mp, id.target_type + "::" + md.name, f.unsafe_check, f.forbid_unsafe)
+                          }
+                          ptys.push(raw_p)
                         }
                       }
                       pi = pi + 1
@@ -7203,12 +7233,15 @@ fn check_package_with_imports_mapped_plan_qt(
             let mut pi = 0
             while pi < md.params.length() {
               let mp = md.params[pi]
-              if pi == 0 && mp.name == "self" && (mp.ty is TyMissing(_)) {
-                ptys.push(target_ty)
+              let raw_p = if pi == 0 && mp.name == "self" && (mp.ty is TyMissing(_)) {
+                target_ty
               } else {
-                let raw_p = subst_ty(resolve_type_expr(tc, mp.ty, self_tp), self_subst)
-                ptys.push(if mp.label_kind == 2 { TOption(raw_p) } else { raw_p })
+                subst_ty(resolve_type_expr(tc, mp.ty, self_tp), self_subst)
               }
+              if !is_stub && !md.is_unsafe && raw_p is TPtr {
+                tc_check_pointer_param(tc, mp, id.target_type + "::" + md.name, f.unsafe_check, f.forbid_unsafe)
+              }
+              ptys.push(if mp.label_kind == 2 { TOption(raw_p) } else { raw_p })
               // No method of an `impl Trait for T` block takes a default (one
               // the trait does not declare included), and its receiver is plain.
               match mp.default_expr {
@@ -7931,7 +7964,10 @@ fn tc_check_pass3_and_finish(
       continue
     }
     let f = pkg.files[fi]
-    tc.unsafe_check = f.unsafe_check
+    // A dependency stub already passed checking in its source files. It
+    // combines their declarations into one file and carries no policy
+    // attributes, so it must also load bodies from explicit allow files.
+    tc.unsafe_check = if is_stub { UnsafeAllow } else { f.unsafe_check }
     tc.forbid_unsafe = f.forbid_unsafe
     tc.unsafe_blocks = f.unsafe_blocks
     let mut di = 0
@@ -7973,6 +8009,7 @@ fn tc_check_pass3_and_finish(
               } else {
                 fd.name
               }
+              if tc.collect_unsafe_sites { env.unsafe_enclosing = env.no_io_fn_name }
               env.in_verify = fd.is_verify
               env.verify_fn_name = env.no_io_fn_name
               if tc_record_pir_sig_ok(fd, finfo) {
@@ -8049,6 +8086,10 @@ fn tc_check_pass3_and_finish(
               env.track_verify_alias = track_verify_alias && !env.in_verify
               env.track_unique = body_has_move || env.track_verify_alias
               env.in_unsafe = fd.is_unsafe
+              if tc.collect_unsafe_sites && fd.is_unsafe {
+                env.unsafe_guard_kind = "unsafe_fn"
+                env.unsafe_guard_span = fd.span
+              }
               let body_ty = check_stmts(tc, env, fd.body, Some(finfo.ret_ty))
               if f.has_move_or_spawn && (body_has_move || params_has_move(fd.params)) {
                 tc_check_moves_fn_decl(tc, fd.params, fd.body)
@@ -8149,6 +8190,7 @@ fn tc_check_pass3_and_finish(
                 tc_begin_decl_mg(tc)
                 env.in_no_io = ed.no_io
                 env.no_io_fn_name = ed.name
+                if tc.collect_unsafe_sites { env.unsafe_enclosing = ed.name }
                 if qbe_pir_is_enabled() && ed.span.line > 0 {
                   env.record_pir_tys = true
                   tc.pir_checked_fns.set(span_idx_intern_base(tc.span_idx, ed.span), true)
@@ -8200,6 +8242,10 @@ fn tc_check_pass3_and_finish(
                 env.track_verify_alias = track_verify_alias && !env.in_verify
                 env.track_unique = ed_has_move || env.track_verify_alias
                 env.in_unsafe = ed.is_unsafe
+                if tc.collect_unsafe_sites && ed.is_unsafe {
+                  env.unsafe_guard_kind = "unsafe_fn"
+                  env.unsafe_guard_span = ed.span
+                }
                 let body_ty = check_stmts(tc, env, ed.body, Some(einfo.ret_ty))
                 if f.has_move_or_spawn && (ed_has_move || params_has_move(ed.params)) {
                   tc_check_moves_fn_decl(tc, ed.params, ed.body)
@@ -8296,6 +8342,7 @@ fn tc_check_pass3_and_finish(
                     } else {
                       md.name
                     }
+                    if tc.collect_unsafe_sites { env.unsafe_enclosing = id.target_type + "::" + md.name }
                     env.in_verify = md.is_verify
                     env.verify_fn_name = id.trait_name + "::" + id.target_type + "::" + md.name
                     tc.scope_live = tys_hold_scope(finfo.param_tys)
@@ -8350,6 +8397,10 @@ fn tc_check_pass3_and_finish(
                     env.track_verify_alias = track_verify_alias && !env.in_verify
                     env.track_unique = md_has_move || env.track_verify_alias
                     env.in_unsafe = md.is_unsafe
+                    if tc.collect_unsafe_sites && md.is_unsafe {
+                      env.unsafe_guard_kind = "unsafe_fn"
+                      env.unsafe_guard_span = md.span
+                    }
                     let body_ty = check_stmts(tc, env, md.body, Some(finfo.ret_ty))
                     if f.has_move_or_spawn && (md_has_move || params_has_move(md.params)) {
                       tc_check_moves_fn_decl(tc, md.params, md.body)
@@ -8419,6 +8470,7 @@ fn tc_check_pass3_and_finish(
           tc_begin_decl_mg(tc)
           env.in_no_io = cd.no_io
           env.no_io_fn_name = cd.name
+          if tc.collect_unsafe_sites { env.unsafe_enclosing = cd.name }
           if qbe_pir_is_enabled() && cd.span.line > 0 {
             env.record_pir_tys = true
             tc.pir_checked_fns.set(span_idx_intern_base(tc.span_idx, cd.span), true)
@@ -8468,6 +8520,7 @@ fn tc_check_pass3_and_finish(
           // parameter, World IO builtins or World-taking closures inside.
           env.in_no_io = td.no_io
           env.no_io_fn_name = (if td.is_bench { "bench" } else { "test" }) + " \"" + td.name + "\""
+          if tc.collect_unsafe_sites { env.unsafe_enclosing = env.no_io_fn_name }
           if td.has_params {
             tc_check_test_params(tc, env, td)
           }
@@ -8498,7 +8551,7 @@ fn tc_check_pass3_and_finish(
     }
     fi = fi + 1
   }
-  tc.unsafe_check = UnsafeAllow
+  tc.unsafe_check = UnsafeDeny
   tc.forbid_unsafe = false
   tc.unsafe_blocks = Map([])
 
@@ -8746,6 +8799,8 @@ pub fn check_source_files_with_imports_mapped(
   record_analyze : Bool,
   defer_post_p3~ : Bool = false,
   pre_parsed~ : Option[(Package, Array[Diagnostic])] = None,
+  collect_unsafe_sites~ : Bool = false,
+  audit_only~ : Bool = false,
 ) -> CheckedPackage {
   check_source_files_with_imports_mapped_plan(
     pkg_name,
@@ -8757,6 +8812,7 @@ pub fn check_source_files_with_imports_mapped(
     multi_pkg,
     record_analyze,
     None,
+    collect_unsafe_sites=collect_unsafe_sites, audit_only=audit_only,
     defer_post_p3=defer_post_p3,
     pre_parsed=pre_parsed,
   )
@@ -8917,6 +8973,8 @@ fn check_source_files_with_imports_mapped_plan(
   on_phase~ : Option[(String) -> Unit] = None,
   defer_post_p3~ : Bool = false,
   pre_parsed~ : Option[(Package, Array[Diagnostic])] = None,
+  collect_unsafe_sites~ : Bool = false,
+  audit_only~ : Bool = false,
 ) -> CheckedPackage {
   let (pkg, all_diags) = match pre_parsed {
     Some(pp) => pp
@@ -8936,6 +8994,7 @@ fn check_source_files_with_imports_mapped_plan(
     multi_pkg,
     record_analyze,
     plan_out,
+    collect_unsafe_sites=collect_unsafe_sites, audit_only=audit_only,
     defer_post_p3=defer_post_p3, post_diag_cuts=post_diag_cuts,
   )
   // Finish before drv_tc merges embed diagnostics. Only clean packages fork.

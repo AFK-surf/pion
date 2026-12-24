@@ -45,7 +45,7 @@ def check(work, pionc):
     app = package("app", f'[dependencies]\nanswer = {{ git = "{url}answer", rev = "{rev}" }}\n'
                   '[link]\nc_sources = ["increment.c"]\n',
                   'import "answer"\nextern "C" fn increment(x : Int) -> Int = "increment"\n'
-                  'pub fn main(world : World) -> Int { increment(answer::value()) }\n')
+                  'pub fn main(world : World) -> Int { unsafe { increment(answer::value()) } }\n')
     c = app / "increment.c"
     c.write_text("int increment(int x) { return x + 1; }\n")
     command(app, pionc, "fetch")

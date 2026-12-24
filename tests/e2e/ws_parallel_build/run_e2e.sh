@@ -2343,7 +2343,7 @@ int64_t c1_val(int64_t x) { return x * 3 + 1; }
 EOF
 wf > "$WS_CS/c1/src/lib.pion" <<'EOF'
 extern "C" fn c1_val(x : Int) -> Int
-pub fn get1(x : Int) -> Int { c1_val(x) }
+pub fn get1(x : Int) -> Int { unsafe { c1_val(x) } }
 EOF
 wf > "$WS_CS/c2/pion.toml" <<'EOF'
 [package]
@@ -2358,7 +2358,7 @@ int64_t c2_val(int64_t x) { return x * 5 + 2; }
 EOF
 wf > "$WS_CS/c2/src/lib.pion" <<'EOF'
 extern "C" fn c2_val(x : Int) -> Int
-pub fn get2(x : Int) -> Int { c2_val(x) }
+pub fn get2(x : Int) -> Int { unsafe { c2_val(x) } }
 EOF
 wf > "$WS_CS/app/pion.toml" <<'EOF'
 [package]

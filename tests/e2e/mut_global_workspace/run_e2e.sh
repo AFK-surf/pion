@@ -1494,7 +1494,7 @@ fn leaf_helper() -> Int {
 }
 
 pub fn main() -> Int {
-  mf_entry()
+  unsafe { mf_entry() }
 }
 EOF
 
@@ -1510,7 +1510,7 @@ fn leaf_helper() -> Int {
 }
 
 pub fn main() -> Int {
-  mf_entry()
+  unsafe { mf_entry() }
 }
 EOF
 
@@ -1537,7 +1537,7 @@ fn leaf_helper() -> Int {
 }
 
 pub fn main() -> Int {
-  mf_entry()
+  unsafe { mf_entry() }
 }
 EOF
 

@@ -2952,7 +2952,7 @@ fn p_parse_impl_decl(
             "remove `#json(...)`",
           )
         }
-        if m_attrs.file_no_io || m_attrs.file_verify || m_attrs.forbid_unsafe || !(m_attrs.unsafe_check is UnsafeAllow) {
+        if m_attrs.file_no_io || m_attrs.file_verify || m_attrs.forbid_unsafe || m_attrs.has_unsafe_attr {
           p_err(
             p,
             m_attrs.file_attr_span,
@@ -5722,6 +5722,7 @@ pub struct DeclAttrs {
   file_no_io : Bool
   forbid_unsafe : Bool
   unsafe_check : UnsafeCheck
+  has_unsafe_attr : Bool
   /// Span of the last file-level inner attribute (`#![verify]` / `#![no_io]`).
   file_attr_span : Span
   /// Index of the last token of the last inner attribute `#![...]` before
@@ -5764,6 +5765,7 @@ fn p_parse_decl_attrs(p : Parser) -> DeclAttrs {
   let mut file_no_io = false
   let mut forbid_unsafe = false
   let mut unsafe_check = UnsafeAllow
+  let mut has_unsafe_attr = false
   let mut file_attr_span = EMPTY_SPAN
   let mut inner_attr_end_tok = -1
   let mut seen_outer = false
@@ -5807,7 +5809,8 @@ fn p_parse_decl_attrs(p : Parser) -> DeclAttrs {
           attr_name == "thread_local" ||
           attr_name == "forbid_unsafe" ||
           attr_name == "warn_unsafe" ||
-          attr_name == "deny_unsafe"
+          attr_name == "deny_unsafe" ||
+          attr_name == "allow_unsafe"
         // Fail closed: an attribute that is not applied must never be ignored
         // silently (a misspelt `#thread_locl` would otherwise compile as if absent).
         // Rust-style `#[...]` / `#![...]` with an unknown name keep their
@@ -5874,7 +5877,7 @@ fn p_parse_decl_attrs(p : Parser) -> DeclAttrs {
           p_skip_semis(p)
           continue
         }
-        if attr_name == "forbid_unsafe" || attr_name == "warn_unsafe" || attr_name == "deny_unsafe" {
+        if attr_name == "forbid_unsafe" || attr_name == "warn_unsafe" || attr_name == "deny_unsafe" || attr_name == "allow_unsafe" {
           if !(is_inner && has_bracket && p_peek_kind(p) is TRBracket) {
             p_err(p, hash_sp, "unsafe policy must be a file attribute",
               "`#![" + attr_name + "]`", attr_name, "write `#![" + attr_name + "]`")
@@ -5882,10 +5885,13 @@ fn p_parse_decl_attrs(p : Parser) -> DeclAttrs {
           } else {
             if attr_name == "forbid_unsafe" {
               forbid_unsafe = true
-            } else if attr_name == "deny_unsafe" {
-              unsafe_check = UnsafeDeny
-            } else if !(unsafe_check is UnsafeDeny) {
-              unsafe_check = UnsafeWarn
+            } else {
+              has_unsafe_attr = true
+              if attr_name == "deny_unsafe" {
+                unsafe_check = UnsafeDeny
+              } else if attr_name == "warn_unsafe" && !(unsafe_check is UnsafeDeny) {
+                unsafe_check = UnsafeWarn
+              }
             }
             file_attr_span = hash_sp
           }
@@ -6236,6 +6242,7 @@ fn p_parse_decl_attrs(p : Parser) -> DeclAttrs {
     file_no_io: file_no_io,
     forbid_unsafe: forbid_unsafe,
     unsafe_check: unsafe_check,
+    has_unsafe_attr: has_unsafe_attr,
     file_attr_span: file_attr_span,
     inner_attr_end_tok: inner_attr_end_tok,
     has_wasm_import: has_wasm_import,
@@ -6567,6 +6574,7 @@ fn parse_source_nest_limit(
   let mut file_no_io = false
   let mut forbid_unsafe = false
   let mut unsafe_check = UnsafeAllow
+  let mut has_unsafe_attr = false
   // The token a new `import` line goes after (`p_import_line`): the last one
   // of the file's last `import`, else of the file-level attributes before the
   // first declaration, else a line-1 shebang (§3.1).
@@ -6621,8 +6629,11 @@ fn parse_source_nest_limit(
       file_no_io = true
     }
     forbid_unsafe = forbid_unsafe || attrs.forbid_unsafe
-    if attrs.unsafe_check is UnsafeDeny || unsafe_check is UnsafeAllow {
-      unsafe_check = attrs.unsafe_check
+    if attrs.has_unsafe_attr {
+      if attrs.unsafe_check is UnsafeDeny || unsafe_check is UnsafeAllow {
+        unsafe_check = attrs.unsafe_check
+      }
+      has_unsafe_attr = true
     }
     if p_is_eof(p) {
       if attrs.has_wasm_import {
@@ -6964,7 +6975,7 @@ fn parse_source_nest_limit(
       stub_locs: lex_res.stub_locs,
       unsafe_blocks: p.unsafe_blocks,
       forbid_unsafe: forbid_unsafe,
-      unsafe_check: unsafe_check,
+      unsafe_check: if has_unsafe_attr { unsafe_check } else { UnsafeDeny },
       src_decls: [],
       handle_mask: p.handle_mask | handle_mark_at(source, 0),
       stub_feff_lines: feff_marks_at(path, source),

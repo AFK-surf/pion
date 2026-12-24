@@ -38,8 +38,8 @@ TOML
 cat > "$TMP_DIR/app/src/app.pion" <<'PION'
 import "unsafe_lib"
 
-pub fn offset_zero(p : Ptr) -> Ptr {
-  unsafe_lib::offset_zero(p)
+pub fn offset_zero() -> Ptr {
+  unsafe_lib::offset_zero(ptr_null())
 }
 PION
 
@@ -67,7 +67,7 @@ import sys
 
 pionc, app = sys.argv[1:]
 src = (pathlib.Path(app) / "src/app.pion").read_text()
-clean = src.replace("unsafe_lib::offset_zero(p)", "unsafe { unsafe_lib::offset_zero(p) }")
+clean = src.replace("unsafe_lib::offset_zero(ptr_null())", "unsafe { unsafe_lib::offset_zero(ptr_null()) }")
 requests = [{"id": 1, "files": {"src/app.pion": clean}}, {"id": 2}, {"id": 3}, {"quit": True}]
 out = subprocess.run([pionc, "check", "--server", app], input="".join(json.dumps(r) + "\n" for r in requests),
                      capture_output=True, check=True, text=True)
@@ -82,8 +82,8 @@ mkdir -p "$TMP_DIR/peer/src"
 printf '[workspace]\nmembers = ["app", "lib", "peer"]\n' > "$TMP_DIR/pion.toml"
 printf '[package]\nname = "unsafe_peer"\n[unsafe]\ncheck = "warn"\n' > "$TMP_DIR/peer/pion.toml"
 cat > "$TMP_DIR/peer/src/peer.pion" <<'PION'
-fn sample(p : Ptr) -> Int {
-  let n = ptr_read_i32(p, 0L)
+fn sample() -> Int {
+  let n = ptr_read_i32(ptr_null(), 0L)
   n + "bad"
 }
 PION
@@ -98,11 +98,61 @@ printf '%s\n' "$out" | grep -q '"code":"E_UNSAFE_REQUIRED"'
 cat > "$TMP_DIR/app/src/app.pion" <<'PION'
 import "unsafe_lib"
 
-pub fn offset_zero(p : Ptr) -> Ptr {
-  unsafe { unsafe_lib::offset_zero(p) }
+pub fn offset_zero() -> Ptr {
+  unsafe { unsafe_lib::offset_zero(ptr_null()) }
 }
 PION
-"$PIONC" check --json "$TMP_DIR/app" | grep -q '"ok":true'
+# Change only the upstream body. Each source edit must create a fresh
+# upstream check entry with identical signature bytes and reuse the app entry.
+python3 - "$PIONC" "$TMP_DIR" <<'PY_TEST'
+import hashlib
+import json
+import os
+import pathlib
+import re
+import subprocess
+import sys
+
+pionc, work = sys.argv[1:]
+root = pathlib.Path(work)
+lib = root / "lib" / "src" / "lib.pion"
+cas = pathlib.Path(os.environ["PION_CACHE_DIR"]) / "sig"
+env = {**os.environ, "PION_CAS_TRACE": "1"}
+
+def check():
+    result = subprocess.run([pionc, "check", "-j", "1", "--json", root / "app"],
+                            check=True, text=True, capture_output=True, env=env)
+    assert json.loads(result.stdout)["ok"], result.stdout
+    return result.stderr
+
+check()
+warm = check()
+app = re.findall(r"\[cas-check\] pkg=unsafe_app HIT key=(p[a-f0-9]+)", warm)
+upstream = re.findall(r"\[cas-check\] pkg=unsafe_lib (?:HIT|MISS) key=(p[a-f0-9]+)", warm)
+assert len(app) == len(upstream) == 1, warm
+
+def signature(key):
+    paths = list(cas.glob(key + "*.pionsig"))
+    assert len(paths) == 1, paths
+    return hashlib.sha256(paths[0].read_bytes()).hexdigest()
+
+baseline = signature(upstream[0])
+keys = set(upstream)
+for body in [
+    "unsafe { ptr_offset(ptr_offset(p, 0L), 0L) }",
+    "unsafe { ptr_offset(unsafe { ptr_offset(p, 0L) }, 0L) }",
+    "ptr_offset(ptr_offset(p, 0L), 0L)",
+]:
+    lib.write_text(f"pub unsafe fn offset_zero(p : Ptr) -> Ptr {{ {body} }}\n")
+    trace = check()
+    new = re.findall(r"\[cas-check\] pkg=unsafe_lib MISS key=(p[a-f0-9]+)", trace)
+    assert len(new) == 1 and new[0] not in keys, trace
+    assert signature(new[0]) == baseline, trace
+    keys.add(new[0])
+    assert re.findall(r"\[cas-check\] pkg=unsafe_app (\w+) key=(p[a-f0-9]+)", trace) == [("HIT", app[0])], trace
+print(f"[PASS] unsafe-only upstream edits preserve .pionsig SHA-256 {baseline} and downstream CAS hits (3/3)")
+PY_TEST
+
 write_app_policy deny true
 if out=$("$PIONC" check --json "$TMP_DIR/app"); then exit 1; fi
 printf '%s\n' "$out" | grep -q '"code":"E_UNSAFE_FORBIDDEN"'

@@ -246,25 +246,25 @@ fn make_bytes(a : Int, b : Int, c : Int) -> Bytes {
 // (1) Last-use before FFI: `let s = a + b; let p = str_data_ptr(s); noise(); ffi(p)`
 fn case1_last_use_before_ffi(a : String, b : String) -> Int {
   let s = a + b
-  let p = str_data_ptr(s)
+  let p = unsafe { str_data_ptr(s) }
   let _ = alloc_noise(16)
-  let r1 = p91_c_str_sum(p)
+  let r1 = unsafe { p91_c_str_sum(p) }
 
   let bs = make_bytes(10, 20, 30)
-  let bp = bytes_data_ptr(bs)
+  let bp = unsafe { bytes_data_ptr(bs) }
   let _ = alloc_noise(16)
-  let r2 = p91_c_bytes_sum(bp, 3)
+  let r2 = unsafe { p91_c_bytes_sum(bp, 3) }
 
   let arr : Array[Int] = [100, 200, 300]
-  let ap = array_data_ptr(arr)
+  let ap = unsafe { array_data_ptr(arr) }
   let _ = alloc_noise(16)
-  let r3 = p91_c_i32_arr_sum(ap, 3)
+  let r3 = unsafe { p91_c_i32_arr_sum(ap, 3) }
 
   let fa : FixedArray[Int] = FixedArray::make(3, 7)
-  let fp1 = array_data_ptr(fa)
-  let fp2 = fixed_array_data_ptr(fa)
+  let fp1 = unsafe { array_data_ptr(fa) }
+  let fp2 = unsafe { fixed_array_data_ptr(fa) }
   let _ = alloc_noise(16)
-  let r4 = p91_c_i32_arr_sum(fp1, 3) + p91_c_i32_arr_sum(fp2, 3)
+  let r4 = unsafe { p91_c_i32_arr_sum(fp1, 3) } + unsafe { p91_c_i32_arr_sum(fp2, 3) }
 
   r1 + r2 + r3 + r4
 }
@@ -274,20 +274,20 @@ fn case2_inner_block(a : String, b : String) -> Int {
   let s = a + b
   let p = {
     let _x = 1 + 2
-    str_data_ptr(s)
+    unsafe { str_data_ptr(s) }
   }
   let _ = alloc_noise(16)
-  let r1 = p91_c_str_sum(p)
+  let r1 = unsafe { p91_c_str_sum(p) }
 
   let bs = make_bytes(1, 2, 3)
-  let bp = { bytes_data_ptr(bs) }
+  let bp = { unsafe { bytes_data_ptr(bs) } }
   let _ = alloc_noise(16)
-  let r2 = p91_c_bytes_sum(bp, 3)
+  let r2 = unsafe { p91_c_bytes_sum(bp, 3) }
 
   let fa : FixedArray[Int] = FixedArray::make(2, 11)
-  let fp = { fixed_array_data_ptr(fa) }
+  let fp = { unsafe { fixed_array_data_ptr(fa) } }
   let _ = alloc_noise(16)
-  let r3 = p91_c_i32_arr_sum(fp, 2)
+  let r3 = unsafe { p91_c_i32_arr_sum(fp, 2) }
 
   r1 + r2 + r3
 }
@@ -297,12 +297,12 @@ fn case3_branch(flag : Bool, a : String, b : String) -> Int {
   let s1 = a + "_1"
   let s2 = b + "_2"
   let p = if flag {
-    str_data_ptr(s1)
+    unsafe { str_data_ptr(s1) }
   } else {
-    str_data_ptr(s2)
+    unsafe { str_data_ptr(s2) }
   }
   let _ = alloc_noise(16)
-  p91_c_str_sum(p)
+  unsafe { p91_c_str_sum(p) }
 }
 
 // (4) Scope shadowing: inner `let s` shadows outer `s`
@@ -310,22 +310,22 @@ fn case4_shadowing(a : String, b : String) -> Int {
   let s = a + "_outer"
   let r_inner = {
     let s = b + "_inner"
-    let p_in = str_data_ptr(s)
+    let p_in = unsafe { str_data_ptr(s) }
     let _ = alloc_noise(12)
-    p91_c_str_sum(p_in)
+    unsafe { p91_c_str_sum(p_in) }
   }
   // Outer `s` was NOT pinned by inner `str_data_ptr(s)`, and is still live here
-  let p_out = str_data_ptr(s)
+  let p_out = unsafe { str_data_ptr(s) }
   let _ = alloc_noise(12)
-  let r_outer = p91_c_str_sum(p_out)
+  let r_outer = unsafe { p91_c_str_sum(p_out) }
 
   // Same-block shadowing: init of new `s` takes ptr of old `s`, then new `s` takes its own ptr
   let v = a + "X"
-  let r_old = p91_c_str_sum(str_data_ptr(v))
+  let r_old = unsafe { p91_c_str_sum(str_data_ptr(v)) }
   let v = b + "Y"
-  let pv = str_data_ptr(v)
+  let pv = unsafe { str_data_ptr(v) }
   let _ = alloc_noise(12)
-  let r_new = p91_c_str_sum(pv)
+  let r_new = unsafe { p91_c_str_sum(pv) }
 
   r_inner + r_outer + r_old + r_new
 }
@@ -333,7 +333,7 @@ fn case4_shadowing(a : String, b : String) -> Int {
 // (5) Direct FFI argument `ffi(str_data_ptr(s))`
 fn case5_direct_ffi(a : String, b : String) -> Int {
   let s = a + b
-  p91_c_str_sum(str_data_ptr(s))
+  unsafe { p91_c_str_sum(str_data_ptr(s)) }
 }
 
 // (6) Recursive field chain `obj.inner.s` / `.bs` / `.arr` / `.fa`
@@ -346,20 +346,20 @@ fn case6_field_chain(a : String, b : String) -> Int {
       fa: FixedArray::make(2, 5),
     },
   }
-  let ps = str_data_ptr(obj.inner.s)
-  let pb = bytes_data_ptr(obj.inner.bs)
-  let pa = array_data_ptr(obj.inner.arr)
-  let pf = fixed_array_data_ptr(obj.inner.fa)
+  let ps = unsafe { str_data_ptr(obj.inner.s) }
+  let pb = unsafe { bytes_data_ptr(obj.inner.bs) }
+  let pa = unsafe { array_data_ptr(obj.inner.arr) }
+  let pf = unsafe { fixed_array_data_ptr(obj.inner.fa) }
   let _ = alloc_noise(16)
-  p91_c_str_sum(ps) + p91_c_bytes_sum(pb, 3) + p91_c_i32_arr_sum(pa, 2) + p91_c_i32_arr_sum(pf, 2)
+  unsafe { p91_c_str_sum(ps) } + unsafe { p91_c_bytes_sum(pb, 3) } + unsafe { p91_c_i32_arr_sum(pa, 2) } + unsafe { p91_c_i32_arr_sum(pf, 2) }
 }
 
 // (7) String literal & global constant
 fn case7_lit_and_const() -> Int {
-  let p1 = str_data_ptr("AB")
-  let p2 = str_data_ptr(GLOBAL_STR)
+  let p1 = unsafe { str_data_ptr("AB") }
+  let p2 = unsafe { str_data_ptr(GLOBAL_STR) }
   let _ = alloc_noise(8)
-  p91_c_str_sum(p1) + p91_c_str_sum(p2)
+  unsafe { p91_c_str_sum(p1) } + unsafe { p91_c_str_sum(p2) }
 }
 
 fn drop_owner(xs : Array[String]) -> Int {
@@ -376,8 +376,8 @@ fn case8_guard_ret(opt : Option[String]) -> Int {
   guard opt is Some(s) else {
     return 0
   }
-  let p = str_data_ptr(s)
-  return drop_owner([s]) + p91_c_str_sum(p)
+  let p = unsafe { str_data_ptr(s) }
+  return drop_owner([s]) + unsafe { p91_c_str_sum(p) }
 }
 
 // (8b) Release adjacent let/match fusion result slot + SReturn move-out
@@ -387,14 +387,14 @@ fn case8_let_match_fusion(a : String, b : String) -> Int {
     Some(v) => v
     None => ""
   }
-  let p = str_data_ptr(s)
-  return drop_owner([s]) + p91_c_str_sum(p)
+  let p = unsafe { str_data_ptr(s) }
+  return drop_owner([s]) + unsafe { p91_c_str_sum(p) }
 }
 
 // (8c) Inlined function with owned formal param + inline SReturn move-out
 fn inl_owned_param_helper(s : String) -> Int {
-  let p = str_data_ptr(s)
-  return drop_owner([s]) + p91_c_str_sum(p)
+  let p = unsafe { str_data_ptr(s) }
+  return drop_owner([s]) + unsafe { p91_c_str_sum(p) }
 }
 
 fn case8_inline_owned_param(a : String, b : String) -> Int {
@@ -405,8 +405,8 @@ fn case8_inline_owned_param(a : String, b : String) -> Int {
 fn case8_match_arm_ret(opt : Option[String]) -> Int {
   match opt {
     Some(s) => {
-      let p = str_data_ptr(s)
-      return drop_owner([s]) + p91_c_str_sum(p)
+      let p = unsafe { str_data_ptr(s) }
+      return drop_owner([s]) + unsafe { p91_c_str_sum(p) }
     }
     None => 0
   }
@@ -417,27 +417,27 @@ fn case9_and_rhs_shadow(a : String, opt : Option[String]) -> Int {
   let s = a + "_outer_ed"
   let n = s.length()
   let mut r = n
-  if opt is Some(s) && p91_c_str_sum(str_data_ptr(s)) > 0 {
-    r = r + p91_c_str_sum(str_data_ptr(s))
+  if opt is Some(s) && (unsafe { p91_c_str_sum(str_data_ptr(s)) }) > 0 {
+    r = r + unsafe { p91_c_str_sum(str_data_ptr(s)) }
   }
   r
 }
 
 // (9b) && RHS takes str_data_ptr(s) ONLY in condition; `then` body returns with move-out candidate
 fn case9b_and_cond_only_ptr(opt : Option[String]) -> Int {
-  let mut p = str_data_ptr("")
-  if opt is Some(s) && { p = str_data_ptr(s); true } {
-    return drop_owner([s]) + p91_c_str_sum(p)
+  let mut p = unsafe { str_data_ptr("") }
+  if opt is Some(s) && { p = unsafe { str_data_ptr(s) }; true } {
+    return drop_owner([s]) + unsafe { p91_c_str_sum(p) }
   }
   0
 }
 
 // (9c) 3-segment &&: seg1 binds `s`, seg2 takes str_data_ptr(s), seg3 conditionally returns using saved `p`
 fn case9c_and3_early_ret(opt : Option[String], trigger : Bool) -> Int {
-  let mut p = str_data_ptr("")
-  if opt is Some(s) && { p = str_data_ptr(s); true } && {
+  let mut p = unsafe { str_data_ptr("") }
+  if opt is Some(s) && { p = unsafe { str_data_ptr(s) }; true } && {
     if trigger {
-      return drop_owner([s]) + p91_c_str_sum(p)
+      return drop_owner([s]) + unsafe { p91_c_str_sum(p) }
     }
     true
   } {
@@ -459,12 +459,12 @@ fn make_res_str(ok_flag : Bool, a : String, b : String) -> Result[String, String
 fn case10_scalar_opt_match(ok_flag : Bool, a : String, b : String) -> Int {
   match make_res_str(ok_flag, a, b) {
     Ok(s) => {
-      let p = str_data_ptr(s)
-      return drop_owner([s]) + p91_c_str_sum(p)
+      let p = unsafe { str_data_ptr(s) }
+      return drop_owner([s]) + unsafe { p91_c_str_sum(p) }
     }
     Err(e) => {
-      let p = str_data_ptr(e)
-      return drop_owner([e]) + p91_c_str_sum(p)
+      let p = unsafe { str_data_ptr(e) }
+      return drop_owner([e]) + unsafe { p91_c_str_sum(p) }
     }
   }
 }
@@ -483,8 +483,8 @@ fn case10_jtbl_enum_match(e : Tag6) -> Int {
   match e {
     Tag6::A(s) => s.length()
     Tag6::B(s) => {
-      let p = str_data_ptr(s)
-      return drop_owner([s]) + p91_c_str_sum(p)
+      let p = unsafe { str_data_ptr(s) }
+      return drop_owner([s]) + unsafe { p91_c_str_sum(p) }
     }
     Tag6::C(s) => s.length() + 1
     Tag6::D(n) => n
@@ -500,12 +500,12 @@ fn case10c_tail_opt_slot_match(ok_flag : Bool, a : String, b : String) -> Int {
   match {
     match make_res_str(ok_flag, a, b) {
       Ok(s) => {
-        let p = str_data_ptr(s)
-        Some((drop_owner([s]) + p91_c_str_sum(p)).to_int64())
+        let p = unsafe { str_data_ptr(s) }
+        Some((drop_owner([s]) + unsafe { p91_c_str_sum(p) }).to_int64())
       }
       Err(e) => {
-        let p = str_data_ptr(e)
-        Some((drop_owner([e]) + p91_c_str_sum(p)).to_int64())
+        let p = unsafe { str_data_ptr(e) }
+        Some((drop_owner([e]) + unsafe { p91_c_str_sum(p) }).to_int64())
       }
     }
   } {
@@ -520,12 +520,12 @@ fn case10d_tail_packed_opt_match(ok_flag : Bool, a : String, b : String) -> Int 
   match {
     match make_res_str(ok_flag, a, b) {
       Ok(s) => {
-        let p = str_data_ptr(s)
-        Some(drop_owner([s]) + p91_c_str_sum(p))
+        let p = unsafe { str_data_ptr(s) }
+        Some(drop_owner([s]) + unsafe { p91_c_str_sum(p) })
       }
       Err(e) => {
-        let p = str_data_ptr(e)
-        Some(drop_owner([e]) + p91_c_str_sum(p))
+        let p = unsafe { str_data_ptr(e) }
+        Some(drop_owner([e]) + unsafe { p91_c_str_sum(p) })
       }
     }
   } {
@@ -537,8 +537,8 @@ fn case10d_tail_packed_opt_match(ok_flag : Bool, a : String, b : String) -> Int 
 // (11) C-style SFor init `let s = a + b` pinned across loop scope
 fn case11_c_for_init(a : String, b : String) -> Int {
   for let s = a + b; s.length() > 0; let _ = 0 {
-    let p = str_data_ptr(s)
-    return drop_owner([s]) + p91_c_str_sum(p)
+    let p = unsafe { str_data_ptr(s) }
+    return drop_owner([s]) + unsafe { p91_c_str_sum(p) }
   }
   0
 }

@@ -118,7 +118,7 @@ extern "C" fn cb_state_hits() -> Int {
 }
 
 pub extern "C" fn ffi_state_cb_ptr() -> Ptr = "pion_mgo_state_cb_ptr" {
-  c_fn_ptr(cb_state_hits)
+  unsafe { c_fn_ptr(cb_state_hits) }
 }
 PION
   cat > "$1/owned_host.c" <<'EOF'

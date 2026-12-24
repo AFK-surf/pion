@@ -1208,9 +1208,9 @@ pub extern "C" fn run() -> Int {
   let loc : FixedArray[Float] = FixedArray::make(16, 0.0f)
   let acc : FixedArray[Float] = FixedArray::make(4, 0.0f)
   let xs : FixedArray[Float] = [0.0f, 0.0f, 2.0f, 3.0f]
-  simd_strip_line4(loc, acc, xs, 0, 0.0f, 0.0f) + my_slice(20)
+  simd_strip_line4(loc, acc, xs, 0, 0.0f, 0.0f) + unsafe { my_slice(20) }
 }
-fn main(w : World) -> Unit { io_println(w, run().to_string()) }
+fn main(w : World) -> Unit { io_println(w, unsafe { run() }.to_string()) }
 EOF
 "$PIONC" build --release -o "$TMP_DIR/strip4_ffi_nat" "$TMP_DIR/strip4_ffi_name.pion"
 "$PIONC" build --target wasm32 --release -o "$TMP_DIR/strip4_ffi.wasm" "$TMP_DIR/strip4_ffi_name.pion"

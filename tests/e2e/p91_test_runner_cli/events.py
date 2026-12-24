@@ -188,13 +188,13 @@ test "end" { debug_assert(true) }
     before_run_failure("matched --filter", "--filter=absent", bare)
     before_run_failure("matched --filter", "--filter=absent", a, b)
     missing = 'extern "C" fn p91_missing_event_symbol() -> Int\n'
-    broken = missing + 'test "broken" { debug_assert(p91_missing_event_symbol() == 42) }\n'
+    broken = missing + 'test "broken" { debug_assert(unsafe { p91_missing_event_symbol() } == 42) }\n'
     bad_file = root / "broken.pion"
     bad_file.write_text(broken)
     before_run_failure("linker failed", bad_file)
     bad_pkg = package("broken_pkg", broken)
     before_run_failure("linker failed", a, bad_pkg)
-    app = package("bad_app", missing + 'pub fn main(w : World) -> Int { p91_missing_event_symbol() }\n'
+    app = package("bad_app", missing + 'pub fn main(w : World) -> Int { unsafe { p91_missing_event_symbol() } }\n'
                   'test "ok" { debug_assert(true) }\n')
     with (app / "pion.toml").open("a") as f:
         f.write("\n[test]\nbuild_bin = true\n")
@@ -230,7 +230,7 @@ test "end" { debug_assert(true) }
     emb = package("embed", 'let MSG : String = include_str("data.txt")\ntest "ok" { debug_assert(MSG == "ok") }\n')
     data = emb / "data.txt"
     data.write_text("ok")
-    native = package("native_code", 'extern "C" fn read_answer() -> Int = "val"\ntest "ok" { debug_assert(read_answer() == 42) }\n')
+    native = package("native_code", 'extern "C" fn read_answer() -> Int = "val"\ntest "ok" { debug_assert(unsafe { read_answer() } == 42) }\n')
     with (native / "pion.toml").open("a") as f:
         f.write('\n[link]\nc_sources = ["shim.c"]\n')
     (native / "shim.c").write_text('#include "outer.h"\nint val(void) { return ANSWER; }\n')

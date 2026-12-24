@@ -611,7 +611,7 @@ pub fn main(world : World) -> Int {
   if fd_before > 0 && fd_after != fd_before {
     panic("fd leak detected: before=" + fd_before.to_string() + " after=" + fd_after.to_string())
   }
-  if c_unreaped() != 0 {
+  if (unsafe { c_unreaped() }) != 0 {
     panic("a child was left unreaped (zombie)")
   }
   io_println(world, "std_proc_e2e ok fds=" + fd_before.to_string() + "->" + fd_after.to_string())

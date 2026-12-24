@@ -334,7 +334,7 @@ fi
 # 3. C host FE_INVALID / feenableexcept(FE_INVALID) gate on native staticlib (all 6 ops)
 cat <<'EOF' > "$TMP_DIR/p146_ops.pion"
 extern "C" fn p146_host_named(x : Double) -> Double = "__qbe_fp_floor_d"
-pub fn p146_host_ffi_call(x : Double) -> Double { p146_host_named(x) }
+pub fn p146_host_ffi_call(x : Double) -> Double { unsafe { p146_host_named(x) } }
 pub fn p146_f32_floor(x : Float) -> Float { x.floor() }
 pub fn p146_f32_ceil(x : Float) -> Float { x.ceil() }
 pub fn p146_f32_trunc(x : Float) -> Float { x.trunc() }
@@ -551,7 +551,7 @@ pub fn dense_before(x : Double) -> Double {
   y = (y + 0.125).floor()
   y
 }
-pub fn host_call(x : Double) -> Double { named(x) }
+pub fn host_call(x : Double) -> Double { unsafe { named(x) } }
 pub fn dense_after(x : Double) -> Double {
   let mut y = x
   y = (y + 0.125).floor()

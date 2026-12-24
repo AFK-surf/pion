@@ -285,7 +285,7 @@ pub fn main(world : World) -> Int {
   let _ = world
   match fs_mmap_ro("$TMP_DIR/ro.bin") {
     Ok(mb) => {
-      let out = bytes_from_ptr(mb, 8)
+      let out = unsafe { bytes_from_ptr(mb, 8) }
       out[0] = b'Z'
     }
     Err(e) => panic("unexpected mmap err: " + e)

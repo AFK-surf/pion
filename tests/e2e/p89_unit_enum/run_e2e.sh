@@ -820,12 +820,12 @@ pub fn main(world : World) -> Int {
   }
 
   // 2) Cross-pkg `pub extern "C" fn` returning & accepting Tone / Option[Tone] (also discard return!)
-  let _ = colorlib::c_mk_tone(2)
-  let _ = colorlib::c_mk_opt_tone(1)
-  let ct = colorlib::c_mk_tone(1)
-  let cot1 = colorlib::c_mk_opt_tone(1)
-  let cot0 = colorlib::c_mk_opt_tone(0)
-  acc += colorlib::tone_score(ct) + colorlib::c_score_opt_tone(cot1) + colorlib::c_score_opt_tone(cot0)
+  let _ = unsafe { colorlib::c_mk_tone(2) }
+  let _ = unsafe { colorlib::c_mk_opt_tone(1) }
+  let ct = unsafe { colorlib::c_mk_tone(1) }
+  let cot1 = unsafe { colorlib::c_mk_opt_tone(1) }
+  let cot0 = unsafe { colorlib::c_mk_opt_tone(0) }
+  acc += colorlib::tone_score(ct) + unsafe { colorlib::c_score_opt_tone(cot1) } + unsafe { colorlib::c_score_opt_tone(cot0) }
 
   // 3) Transitive A -> B -> C (colorapp does NOT import basepkg!)
   let bk = colorlib::get_base_kind()

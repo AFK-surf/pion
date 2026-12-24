@@ -272,7 +272,7 @@ fn prov_may_have_top_embed(data : String) -> Bool {
   in_string || interp_level != 0 || brace_depth != 0
 }
 
-fn drv_prov_sha_frame(ctx : Ptr, key : String, data : String) -> Result[Unit, String] {
+unsafe fn drv_prov_sha_frame(ctx : Ptr, key : String, data : String) -> Result[Unit, String] {
   if c_cli_sha256_update_frame(
     ctx,
     str_data_ptr(key),
@@ -424,12 +424,12 @@ fn drv_prov_write_hstat(world : World, cache_dir : String, cache_path : String, 
   if lk < 0L { return }
   let idx_kind = drv_lstat_kind(cache_dir + "/index.tsv")
   if idx_kind != 0 && idx_kind != 1 {
-    c_fs_unlock(lk)
+    unsafe { c_fs_unlock(lk) }
     return
   }
   fs_mkdir_p(world, cache_dir + "/hstat")
   drv_write_text_atomic(world, cache_path, content)
-  c_fs_unlock(lk)
+  unsafe { c_fs_unlock(lk) }
 }
 
 fn drv_prov_tree_cache_hit(
@@ -680,7 +680,7 @@ fn drv_prov_tree_sha256(
     }
   }
   files.sort()
-  let ctx = c_cli_sha256_new()
+  let ctx = unsafe { c_cli_sha256_new() }
   if ptr_is_null(ctx) { return Err("cannot allocate provenance hasher") }
   let embeds : Map[String, String] = Map([])
   let file_fps : Array[(String, String)] = []
@@ -701,7 +701,7 @@ fn drv_prov_tree_sha256(
       ) {
         Ok(v) => v
         Err(e) => {
-          c_cli_sha256_free(ctx)
+          unsafe { c_cli_sha256_free(ctx) }
           return Err(e)
         }
       }
@@ -710,8 +710,8 @@ fn drv_prov_tree_sha256(
       Some(bytes) => bytes
       None => {
         if rel == "pion.toml" { cacheable = false }
-        if drv_prov_sha_frame(ctx, "external-link\u{0}" + rel, "") is Err(e) {
-          c_cli_sha256_free(ctx)
+        if (unsafe { drv_prov_sha_frame(ctx, "external-link\u{0}" + rel, "") }) is Err(e) {
+          unsafe { c_cli_sha256_free(ctx) }
           return Err(e)
         }
         continue
@@ -733,8 +733,8 @@ fn drv_prov_tree_sha256(
       }
     }
     if !cacheable { embed_cacheable[0] = false }
-    if drv_prov_sha_frame(ctx, rel, data) is Err(e) {
-      c_cli_sha256_free(ctx)
+    if (unsafe { drv_prov_sha_frame(ctx, rel, data) }) is Err(e) {
+      unsafe { c_cli_sha256_free(ctx) }
       return Err(e)
     }
     if drv_ends_with(rel, ".pion") {
@@ -748,7 +748,7 @@ fn drv_prov_tree_sha256(
         embed_cacheable=embed_cacheable,
       ) {
         Err(e) => {
-          c_cli_sha256_free(ctx)
+          unsafe { c_cli_sha256_free(ctx) }
           return Err(e)
         }
         Ok(_) => ()
@@ -756,7 +756,7 @@ fn drv_prov_tree_sha256(
     }
   }
   if mf_fp != "" && !saw_manifest { cacheable = false }
-  let tree_hash = drv_prov_finish_tree(ctx, embeds)?
+  let tree_hash = unsafe { drv_prov_finish_tree(ctx, embeds) }?
   if want_cache && cacheable && embed_cacheable[0] &&
   file_fps.length() == files.length() &&
   drv_is_obj_sha256_hex(tree_hash) {
@@ -799,7 +799,7 @@ fn drv_prov_tree_sha256(
   Ok(tree_hash)
 }
 
-fn drv_prov_finish_tree(ctx : Ptr, embeds : Map[String, String]) -> Result[String, String] {
+unsafe fn drv_prov_finish_tree(ctx : Ptr, embeds : Map[String, String]) -> Result[String, String] {
   let keys = embeds.keys()
   keys.sort()
   for rel in keys {
@@ -913,7 +913,7 @@ fn drv_run_prov_cmd(world : World, args : Array[String]) -> Int {
 ///| A loose source build has no package directory to walk. Frame just the
 ///| inputs the loader consumed (including stdin), never unrelated siblings.
 fn drv_prov_loose(world : World, loaded : DrvLoaded, targets : Array[String]) -> Result[ProvPackage, String] {
-  let ctx = c_cli_sha256_new()
+  let ctx = unsafe { c_cli_sha256_new() }
   if ptr_is_null(ctx) { return Err("cannot allocate provenance hasher") }
   let embeds : Map[String, String] = Map([])
   let env = drv_embed_env_manifestless(world, targets, false, Map([]), false)
@@ -921,16 +921,16 @@ fn drv_prov_loose(world : World, loaded : DrvLoaded, targets : Array[String]) ->
   for i in 0..<loaded.paths.length() {
     let path = loaded.paths[i]
     let data = loaded.sources[i]
-    if drv_prov_sha_frame(ctx, drv_path_basename(path), data) is Err(e) {
-      c_cli_sha256_free(ctx)
+    if (unsafe { drv_prov_sha_frame(ctx, drv_path_basename(path), data) }) is Err(e) {
+      unsafe { c_cli_sha256_free(ctx) }
       return Err(e)
     }
     if drv_prov_embeds(world, root, path, data, embeds) is Err(e) {
-      c_cli_sha256_free(ctx)
+      unsafe { c_cli_sha256_free(ctx) }
       return Err(e)
     }
   }
-  let tree_sha256 = drv_prov_finish_tree(ctx, embeds)?
+  let tree_sha256 = unsafe { drv_prov_finish_tree(ctx, embeds) }?
   let name = if manifest_valid_dep_name(loaded.pkg_name) { loaded.pkg_name } else { "main" }
   Ok(ProvPackage::{ name, role: "root", source: prov_local_source(""), tree_sha256 })
 }
@@ -970,7 +970,7 @@ fn drv_prov_inputs(
   let toml = if root == "" { "" } else { fs_read(world, drv_join_path(root, "pion.toml"))? }
   let (enabled, image) = drv_prov_options(world, toml, false)?
   if !enabled { return Ok(None) }
-  let rev = cstr_to_str(c_cli_git_rev())
+  let rev = unsafe { cstr_to_str(c_cli_git_rev()) }
   let compiler = ProvCompiler::{ id: drv_self_compiler_id(), qbe_src_id: drv_qbe_src_id(drv_resolve_qbe_bin(world)), git_rev: rev }
   let packages : Array[ProvPackage] = []
   if loaded is Some(src) {
@@ -1161,9 +1161,9 @@ fn drv_prov_layer1_files(
     }
   }
   let ptr = if want_cache {
-    c_cli_sha256_framed_files_with_fp(str_data_ptr(spec), spec.length().to_int64(), drv_cli_stat_racy_ms(world))
+    unsafe { c_cli_sha256_framed_files_with_fp(str_data_ptr(spec), spec.length().to_int64(), drv_cli_stat_racy_ms(world)) }
   } else {
-    c_cli_sha256_framed_files(str_data_ptr(spec), spec.length().to_int64())
+    unsafe { c_cli_sha256_framed_files(str_data_ptr(spec), spec.length().to_int64()) }
   }
   if ptr_is_null(ptr) {
     for key in keys {
@@ -1172,16 +1172,16 @@ fn drv_prov_layer1_files(
         None => return Err("cannot hash Pion object list")
       }
       let one = key.length().to_string() + ":" + key + path.length().to_string() + ":" + path
-      let p2 = c_cli_sha256_framed_files(str_data_ptr(one), one.length().to_int64())
+      let p2 = unsafe { c_cli_sha256_framed_files(str_data_ptr(one), one.length().to_int64()) }
       if ptr_is_null(p2) {
         return Err("cannot hash Pion object: " + path + " (unreadable, non-regular, >2GiB, or modified during read)")
       }
-      ptr_free(p2)
+      unsafe { ptr_free(p2) }
     }
     return Err("cannot hash Pion object list (file modified during read)")
   }
-  let raw = cstr_to_str(ptr)
-  ptr_free(ptr)
+  let raw = unsafe { cstr_to_str(ptr) }
+  unsafe { ptr_free(ptr) }
   let lines = drv_split_char(raw, 10)
   let hex = if lines.length() > 0 { lines[0] } else { raw }
   if hex.length() != 64 { return Err("cannot hash Pion object list") }

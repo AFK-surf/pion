@@ -693,7 +693,7 @@ EOF
 cat > "$TMP_DIR/ws_noisy/src/lib.pion" <<'EOF'
 extern "C" fn pion_noisy_puts() -> Unit
 test "noisy_fail" {
-  pion_noisy_puts()
+  unsafe { pion_noisy_puts() }
   debug_assert(false, "noisy_boom")
 }
 EOF

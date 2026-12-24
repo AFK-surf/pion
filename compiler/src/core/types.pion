@@ -579,6 +579,9 @@ pub struct EnvScopes {
 ///|
 pub struct Env {
   mut in_unsafe : Bool
+  mut unsafe_guard_kind : String
+  mut unsafe_guard_span : Span
+  mut unsafe_enclosing : String
   mut unsafe_block_hit : Bool
   /// Lexical scopes as one flat table (see `EnvScopes`).
   sc : EnvScopes
@@ -801,11 +804,16 @@ pub struct UnsafeSite {
   kind : String
   symbol : String
   covered : Bool
+  guard_kind : String
+  guard_span : Span
+  enclosing : String
 }
 
 ///|
 pub struct TypeChecker {
   unsafe_sites : Array[UnsafeSite]
+  mut collect_unsafe_sites : Bool
+  mut audit_only : Bool
   unsafe_lints : Array[Diagnostic]
   mut unsafe_check : UnsafeCheck
   mut forbid_unsafe : Bool
@@ -1181,7 +1189,13 @@ fn tc_require_unsafe(tc : TypeChecker, env : Env, sp : Span, kind : String, sym 
   if !tc.in_pass3 || env.in_default_arg {
     return
   }
-  tc.unsafe_sites.push(UnsafeSite::{ span: sp, kind: kind, symbol: sym, covered: env.in_unsafe })
+  if tc.collect_unsafe_sites {
+    tc.unsafe_sites.push(UnsafeSite::{
+      span: sp, kind: kind, symbol: sym, covered: env.in_unsafe,
+      guard_kind: env.unsafe_guard_kind, guard_span: env.unsafe_guard_span,
+      enclosing: env.unsafe_enclosing,
+    })
+  }
   if tc.forbid_unsafe {
     tc_unsafe_forbidden(tc, sp, "`" + sym + "`")
   } else if env.in_unsafe {
@@ -1191,8 +1205,10 @@ fn tc_require_unsafe(tc : TypeChecker, env : Env, sp : Span, kind : String, sym 
       UnsafeAllow => ()
       UnsafeWarn => tc.unsafe_lints.push(diag_new(sp, "W_UNSAFE_REQUIRED",
         "`" + sym + "` requires an unsafe context", "unsafe context", sym, "wrap this operation in `unsafe { ... }`"))
-      UnsafeDeny => tc_err(tc, sp, "E_UNSAFE_REQUIRED",
-        "`" + sym + "` requires an unsafe context", "unsafe context", sym, "wrap this operation in `unsafe { ... }`")
+      UnsafeDeny => if !tc.audit_only {
+        tc_err(tc, sp, "E_UNSAFE_REQUIRED",
+          "`" + sym + "` requires an unsafe context", "unsafe context", sym, "wrap this operation in `unsafe { ... }`")
+      }
     }
   }
 }
@@ -1203,14 +1219,17 @@ fn tc_unsafe_fn_value(tc : TypeChecker, env : Env, sp : Span, sym : String, expl
     return false
   }
   let fixit = "wrap the call in a closure such as `fn(x) { unsafe { " + sym + "(x) } }`"
-  if tc.in_pass3 {
-    tc.unsafe_sites.push(UnsafeSite::{ span: sp, kind: "function_value", symbol: sym, covered: false })
+  if !explicit && tc.in_pass3 && tc.collect_unsafe_sites {
+    tc.unsafe_sites.push(UnsafeSite::{
+      span: sp, kind: "function_value", symbol: sym, covered: false,
+      guard_kind: "", guard_span: span_empty(), enclosing: env.unsafe_enclosing,
+    })
   }
   if tc.forbid_unsafe {
     tc_unsafe_forbidden(tc, sp, "function value `" + sym + "`")
     return true
   }
-  if explicit || tc.unsafe_check is UnsafeDeny {
+  if explicit || (!tc.audit_only && tc.unsafe_check is UnsafeDeny) {
     tc_err(tc, sp, "E_UNSAFE_FN_VALUE", "`" + sym + "` cannot be used as a safe function value",
       "safe function value", sym, fixit)
     return true
@@ -1220,6 +1239,30 @@ fn tc_unsafe_fn_value(tc : TypeChecker, env : Env, sp : Span, sym : String, expl
       "safe function value", sym, fixit))
   }
   false
+}
+
+///|
+fn tc_check_pointer_param(
+  tc : TypeChecker, p : Param, enclosing : String, policy : UnsafeCheck, forbid : Bool,
+) -> Unit {
+  if tc.collect_unsafe_sites {
+    tc.unsafe_sites.push(UnsafeSite::{
+      span: p.span, kind: "pointer_param", symbol: p.name, covered: false,
+      guard_kind: "", guard_span: span_empty(), enclosing: enclosing,
+    })
+  }
+  if forbid {
+    tc_unsafe_forbidden(tc, p.span, "bare `Ptr` parameter `" + p.name + "`")
+  } else if !(policy is UnsafeAllow) {
+    let msg = "safe callable cannot accept bare `Ptr` parameter `" + p.name + "`"
+    let expected = "unsafe fn or nominal wrapper"
+    let fixit = "use a nominal type with a private pointer field, or use an `unsafe fn` with guarded callers"
+    if policy is UnsafeDeny {
+      if !tc.audit_only { tc_err(tc, p.span, "E_UNSAFE_REQUIRED", msg, expected, "Ptr", fixit) }
+    } else {
+      tc.unsafe_lints.push(diag_new(p.span, "W_UNSAFE_REQUIRED", msg, expected, "Ptr", fixit))
+    }
+  }
 }
 
 ///|
@@ -1242,6 +1285,9 @@ fn env_scopes_new() -> EnvScopes {
 fn env_new(ret_ty : Ty, type_params : Array[String]) -> Env {
   Env::{
     in_unsafe: false,
+    unsafe_guard_kind: "",
+    unsafe_guard_span: span_empty(),
+    unsafe_enclosing: "",
     unsafe_block_hit: false,
     sc: env_scopes_new(),
     moved: Map([]),
@@ -1309,6 +1355,9 @@ fn env_new_pooled(
   }
   Env::{
     in_unsafe: false,
+    unsafe_guard_kind: "",
+    unsafe_guard_span: span_empty(),
+    unsafe_enclosing: "",
     unsafe_block_hit: false,
     sc: sc0,
     moved: Map([]),

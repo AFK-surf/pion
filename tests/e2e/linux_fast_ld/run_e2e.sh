@@ -39,17 +39,17 @@ pub extern "C" fn fast_ld_add(a : Int, b : Int) -> Int {
 }
 
 fn main() -> Unit {
-  let _ = fast_ld_add(20, 22)
+  let _ = unsafe { fast_ld_add(20, 22) }
 }
 
 test "fast_ld_unit" {
-  if fast_ld_add(20, 22) != 42 {
+  if (unsafe { fast_ld_add(20, 22) }) != 42 {
     panic("bad sum")
   }
 }
 
 bench "fast_ld_bench" {
-  let _ = fast_ld_add(1, 2)
+  let _ = unsafe { fast_ld_add(1, 2) }
 }
 EOF
 

@@ -153,14 +153,14 @@ extern "C" fn dep_prod_val() -> Int = "dep_prod_val"
 pub extern "C" fn native_answer() -> Int = "native_answer"
 
 pub fn prod_val() -> Int {
-  dep_prod_val()
+  unsafe { dep_prod_val() }
 }
 EOF
 
 put "$WS/lib_wrap/src/lib_test.pion" <<'EOF'
 test "lib_wrap standalone test uses its own [link.test] shim" {
   if prod_val() != 10 { panic("prod_val mismatch") }
-  if native_answer() != 17 { panic("native_answer shim mismatch") }
+  if (unsafe { native_answer() }) != 17 { panic("native_answer shim mismatch") }
 }
 EOF
 
@@ -241,7 +241,7 @@ import "lib_wrap"
 pub fn main(world : World) -> Int {
   io_println(
     world,
-    "prod=" + lib_wrap::prod_val().to_string() + " answer=" + lib_wrap::native_answer().to_string(),
+    "prod=" + lib_wrap::prod_val().to_string() + " answer=" + unsafe { lib_wrap::native_answer() }.to_string(),
   )
   0
 }
@@ -256,9 +256,9 @@ extern "C" fn extra_lib_val() -> Int = "extra_lib_val"
 
 test "host test uses real native_answer (no dup symbol) and own [link.test] c_sources + libs" {
   if lib_wrap::prod_val() != 10 { panic("prod_val mismatch") }
-  if lib_wrap::native_answer() != 42 { panic("expected host real native_answer == 42") }
-  if host_test_val() != 99 { panic("host_test_val mismatch") }
-  if extra_lib_val() != 77 { panic("extra_lib_val mismatch") }
+  if (unsafe { lib_wrap::native_answer() }) != 42 { panic("expected host real native_answer == 42") }
+  if (unsafe { host_test_val() }) != 99 { panic("host_test_val mismatch") }
+  if (unsafe { extra_lib_val() }) != 77 { panic("extra_lib_val mismatch") }
 }
 EOF
 else
@@ -269,8 +269,8 @@ extern "C" fn host_test_val() -> Int = "host_test_val"
 
 test "host test uses real native_answer (no dup symbol) and own [link.test] c_sources" {
   if lib_wrap::prod_val() != 10 { panic("prod_val mismatch") }
-  if lib_wrap::native_answer() != 42 { panic("expected host real native_answer == 42") }
-  if host_test_val() != 99 { panic("host_test_val mismatch") }
+  if (unsafe { lib_wrap::native_answer() }) != 42 { panic("expected host real native_answer == 42") }
+  if (unsafe { host_test_val() }) != 99 { panic("host_test_val mismatch") }
 }
 EOF
 fi
@@ -314,7 +314,7 @@ fi
 put "$WS/lib_wrap/src/lib_test.pion" <<'EOF'
 test "lib_wrap standalone test uses its own [link.test] shim" {
   if prod_val() != 10 { panic("prod_val mismatch") }
-  if native_answer() != 117 { panic("native_answer shim mismatch after edit") }
+  if (unsafe { native_answer() }) != 117 { panic("native_answer shim mismatch after edit") }
 }
 EOF
 if ! run_log "$PIONC" test --release "$WS/lib_wrap"; then
@@ -517,10 +517,10 @@ extern "C" fn arch_obj_val() -> Int = "arch_obj_val"
 pub fn main(world : World) -> Int {
   io_println(
     world,
-    "o=" + order_val().to_string() +
-    " t=" + target_cc_val().to_string() +
-    " s=" + active_target_src_val().to_string() +
-    " obj=" + arch_obj_val().to_string(),
+    "o=" + unsafe { order_val() }.to_string() +
+    " t=" + unsafe { target_cc_val() }.to_string() +
+    " s=" + unsafe { active_target_src_val() }.to_string() +
+    " obj=" + unsafe { arch_obj_val() }.to_string(),
   )
   0
 }
@@ -530,12 +530,12 @@ extern "C" fn active_test_target_val() -> Int = "active_test_target_val"
 extern "C" fn test_arch_obj_val() -> Int = "test_arch_obj_val"
 
 test "target-specific [link.<target>] and [link.test.<target>] merge order and objects" {
-  if order_val() != 3 { panic("prod order_val must stay 3") }
-  if target_cc_val() != 7 { panic("prod target_cc_val mismatch") }
-  if active_target_src_val() != 33 { panic("active_target_src_val mismatch") }
-  if arch_obj_val() != 55 { panic("arch_obj_val mismatch") }
-  if active_test_target_val() != 418 { panic("active_test_target_val mismatch") }
-  if test_arch_obj_val() != 88 { panic("test_arch_obj_val mismatch") }
+  if (unsafe { order_val() }) != 3 { panic("prod order_val must stay 3") }
+  if (unsafe { target_cc_val() }) != 7 { panic("prod target_cc_val mismatch") }
+  if (unsafe { active_target_src_val() }) != 33 { panic("active_target_src_val mismatch") }
+  if (unsafe { arch_obj_val() }) != 55 { panic("arch_obj_val mismatch") }
+  if (unsafe { active_test_target_val() }) != 418 { panic("active_test_target_val mismatch") }
+  if (unsafe { test_arch_obj_val() }) != 88 { panic("test_arch_obj_val mismatch") }
 }
 EOF
   EXPECT_PROD="o=3 t=7 s=33 obj=55"
@@ -549,9 +549,9 @@ extern "C" fn active_target_src_val() -> Int = "active_target_src_val"
 pub fn main(world : World) -> Int {
   io_println(
     world,
-    "o=" + order_val().to_string() +
-    " t=" + target_cc_val().to_string() +
-    " s=" + active_target_src_val().to_string(),
+    "o=" + unsafe { order_val() }.to_string() +
+    " t=" + unsafe { target_cc_val() }.to_string() +
+    " s=" + unsafe { active_target_src_val() }.to_string(),
   )
   0
 }
@@ -560,10 +560,10 @@ EOF
 extern "C" fn active_test_target_val() -> Int = "active_test_target_val"
 
 test "target-specific [link.<target>] and [link.test.<target>] merge order" {
-  if order_val() != 3 { panic("prod order_val must stay 3") }
-  if target_cc_val() != 7 { panic("prod target_cc_val mismatch") }
-  if active_target_src_val() != 33 { panic("active_target_src_val mismatch") }
-  if active_test_target_val() != 418 { panic("active_test_target_val mismatch") }
+  if (unsafe { order_val() }) != 3 { panic("prod order_val must stay 3") }
+  if (unsafe { target_cc_val() }) != 7 { panic("prod target_cc_val mismatch") }
+  if (unsafe { active_target_src_val() }) != 33 { panic("active_target_src_val mismatch") }
+  if (unsafe { active_test_target_val() }) != 418 { panic("active_test_target_val mismatch") }
 }
 EOF
   EXPECT_PROD="o=3 t=7 s=33"
@@ -632,7 +632,7 @@ c_sources = ["csrc/missing_dep_test_target.c"]
 EOF
 put "$TDEP/src/lib.pion" <<'EOF'
 extern "C" fn dep_arch_val() -> Int = "dep_arch_val"
-pub fn get_dep_arch() -> Int { dep_arch_val() }
+pub fn get_dep_arch() -> Int { unsafe { dep_arch_val() } }
 EOF
 put "$TAPP/pion.toml" <<'EOF'
 [package]

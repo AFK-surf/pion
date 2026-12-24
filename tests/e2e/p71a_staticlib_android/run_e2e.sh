@@ -119,7 +119,7 @@ wf > "$TMP_DIR/t2_opt/src/main.pion" <<'EOF'
 extern "C" fn c_is_optimized() -> Int
 
 pub fn main(world : World) -> Int {
-  io_println(world, "opt=" + c_is_optimized().to_string())
+  io_println(world, "opt=" + unsafe { c_is_optimized() }.to_string())
   0
 }
 EOF
@@ -309,7 +309,7 @@ pub extern "C" fn cdylib_cb(x : Int) -> Int {
 }
 
 pub extern "C" fn cdylib_entry(v : Int) -> Int {
-  t4d_invoke_c_cb(c_fn_ptr(cdylib_cb), v) + cdylib_cb(2)
+  unsafe { t4d_invoke_c_cb(c_fn_ptr(cdylib_cb), v) } + unsafe { cdylib_cb(2) }
 }
 EOF
   "$PIONC" build --release --target android_arm64 --emit-asm "$TMP_DIR/t4d_cdylib/libt4d_arm64.s" "$TMP_DIR/t4d_cdylib/src/lib.pion"
@@ -553,7 +553,7 @@ version = "0.1.0"
 EOF
 wf > "$TMP_DIR/t6_init/ws/dep_cfg/src/lib.pion" <<'EOF'
 extern "C" fn host_bump_dep_init() -> Int = "host_bump_dep_init"
-pub let dep_val : Int = host_bump_dep_init() * 100
+pub let dep_val : Int = unsafe { host_bump_dep_init() } * 100
 EOF
 wf > "$TMP_DIR/t6_init/ws/packages/core_runtime/pion.toml" <<'EOF'
 [package]
@@ -567,7 +567,7 @@ wf > "$TMP_DIR/t6_init/ws/packages/core_runtime/src/lib.pion" <<'EOF'
 import "dep_cfg"
 
 extern "C" fn host_bump_root_init() -> Int = "host_bump_root_init"
-let root_val : Int = dep_cfg::dep_val + host_bump_root_init() * 7
+let root_val : Int = dep_cfg::dep_val + unsafe { host_bump_root_init() } * 7
 
 pub extern "C" fn rt_read_val() -> Int {
   root_val
@@ -632,7 +632,7 @@ pub extern "C" fn mf_get() -> Int { mf_c }
 EOF
 wf > "$TMP_DIR/t6_init/mf_pkg/b.pion" <<'EOF'
 extern "C" fn host_bump_mf() -> Int = "host_bump_mf"
-let mf_c : Int = host_bump_mf() + 40
+let mf_c : Int = unsafe { host_bump_mf() } + 40
 EOF
 PION_CACHE_DIR="$T6_CAS" "$PIONC" build --release --no-main --init-symbol mf_init_fn \
   --emit-staticlib "$TMP_DIR/t6_init/libmf.a" "$TMP_DIR/t6_init/mf_pkg"
@@ -674,7 +674,7 @@ dep_api_pkg = { path = "../dep_api_pkg" }
 EOF
 wf > "$TMP_DIR/t6_init/dep_col/root_pkg/lib.pion" <<'EOF'
 import "dep_api_pkg"
-pub extern "C" fn root_ok() -> Int { dep_api_pkg::dep_api() }
+pub extern "C" fn root_ok() -> Int { unsafe { dep_api_pkg::dep_api() } }
 EOF
 set +e
 PION_CACHE_DIR="$T6_CAS" "$PIONC" build --release --jobs 2 --no-main --init-symbol dep_api \
@@ -739,7 +739,7 @@ echo "#6 --init-symbol cdylib -> $OUT_CDY"
 # (d4) Single-file profiling path (`--profile=alloc`) must also enforce C ABI collision check
 wf > "$TMP_DIR/t6_init/prof_col.pion" <<'EOF'
 extern "C" fn hook() -> Unit = "host_hook"
-pub extern "C" fn run_hook() -> Int { hook(); 1 }
+pub extern "C" fn run_hook() -> Int { unsafe { hook() }; 1 }
 EOF
 set +e
 PION_CACHE_DIR="$T6_CAS" "$PIONC" build --release --no-main --init-symbol host_hook \
@@ -760,7 +760,7 @@ wf > "$TMP_DIR/t6_init/wasm_col.pion" <<'EOF'
 #wasm_import("host", "host_hook")
 extern "C" fn host_hook() -> Int
 
-pub extern "C" fn get_answer() -> Int { host_hook() + 41 }
+pub extern "C" fn get_answer() -> Int { unsafe { host_hook() } + 41 }
 EOF
 set +e
 PION_CACHE_DIR="$T6_CAS" PION_NO_WASM_OPT=1 "$PIONC" build --release --target wasm32 --no-main \
@@ -793,7 +793,7 @@ if command -v node >/dev/null 2>&1; then
 extern "C" fn via_host() -> Int = "stable"
 
 pub extern "C" fn stable() -> Int { 41 }
-pub extern "C" fn answer() -> Int { via_host() + 1 }
+pub extern "C" fn answer() -> Int { unsafe { via_host() } + 1 }
 EOF
   PION_CACHE_DIR="$T6_CAS" PION_NO_WASM_OPT=1 "$PIONC" build --release --target wasm32 --no-main \
     "$TMP_DIR/t6_init/wasm_compat.pion" -o "$TMP_DIR/t6_init/wasm_compat.wasm"

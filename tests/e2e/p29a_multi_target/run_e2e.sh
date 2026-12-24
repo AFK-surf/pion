@@ -35,7 +35,7 @@ pub extern "C" fn pion_add_mul(a : Int64, b : Int64, c : Int64) -> Int64 = "pion
 }
 
 pub fn main(world : World) -> Int {
-  io_println(world, pion_add_mul(6L, 7L, 0L).to_string())
+  io_println(world, unsafe { pion_add_mul(6L, 7L, 0L) }.to_string())
   0
 }
 EOF
@@ -97,7 +97,7 @@ cat > "$PKG_DIR/src/lib.pion" <<'EOF'
 extern "C" fn demo_c_bonus(x : Int64) -> Int64 = "demo_c_bonus"
 
 pub extern "C" fn pion_calc(a : Int64, b : Int64) -> Int64 = "pion_calc" {
-  demo_c_bonus(a * b)
+  unsafe { demo_c_bonus(a * b) }
 }
 EOF
 
@@ -473,7 +473,7 @@ pub extern "C" fn elf_api_calc(a : Int64, b : Int64) -> Int64 = "elf_api_calc" {
   internal_helper(a * b, 7L)
 }
 pub fn main(world : World) -> Int {
-  io_println(world, elf_api_calc(6L, 7L).to_string())
+  io_println(world, unsafe { elf_api_calc(6L, 7L) }.to_string())
   0
 }
 EOF

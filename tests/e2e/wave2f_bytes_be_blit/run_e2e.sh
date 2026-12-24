@@ -330,12 +330,12 @@ fn check_blit_and_copy() -> Unit {
   simd_fill_rgba8_bytes(empty, 0, 0, 0xFFFFFFFFU)
 
   // Standard C memmove return value parity across Native and Wasm32 (even for len=0)
-  let mp = ptr_alloc(16L)
+  let mp = unsafe { ptr_alloc(16L) }
   let ma = ptr_addr(mp)
   must(ma != 0L, "ptr_alloc non-null")
-  let mret = memmove(mp, mp, 0L)
+  let mret = unsafe { memmove(mp, mp, 0L) }
   must(ptr_addr(mret) == ma, "memmove(p, p, 0) must return dst pointer")
-  ptr_free(mp)
+  unsafe { ptr_free(mp) }
 }
 
 extern "C" fn memmove(dst : Ptr, src : Ptr, n : Int64) -> Ptr
@@ -368,7 +368,7 @@ wf > "$TMP_DIR/mm_addr_plug.pion" <<'EOF'
 extern "C" fn memmove(dst : Ptr, src : Ptr, n : Int64) -> Ptr
 
 pub extern "C" fn get_mm() -> Int64 = "get_mm" {
-  ptr_addr(c_fn_ptr(memmove))
+  ptr_addr(unsafe { c_fn_ptr(memmove) })
 }
 EOF
 

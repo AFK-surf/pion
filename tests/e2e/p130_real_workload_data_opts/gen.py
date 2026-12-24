@@ -455,7 +455,7 @@ fn sum_array(xs : Array[Int]) -> Int64 {
 fn main(world : World) -> Int {
   let a = table_a()
   let b = table_b()
-  io_println(world, "collide " + answer().to_string() + " " + answer_words().to_string() + " " + a.length().to_string() + " " + b.length().to_string() + " " + sum_array(a).to_string() + " " + sum_array(b).to_string())
+  io_println(world, "collide " + unsafe { answer() }.to_string() + " " + unsafe { answer_words() }.to_string() + " " + a.length().to_string() + " " + b.length().to_string() + " " + sum_array(a).to_string() + " " + sum_array(b).to_string())
   0
 }
 ''' % (CA_SYM, CB_SYM, lit(CA), lit(CB))

@@ -47,7 +47,7 @@ def check_stub(root, suffix, value):
         '[package]\nname = "stub"\nversion = "0.1.0"\n[link]\nc_sources = ["stub.c"]\n')
     (pkg / "src/main.pion").write_text(
         'extern "C" fn stub_val() -> Int64\n'
-        'fn main(w : World) -> Unit { io_println(w, stub_val().to_string()) }\n')
+        'fn main(w : World) -> Unit { io_println(w, unsafe { stub_val() }.to_string()) }\n')
     (pkg / "local.h").write_text(f"#define VALUE {value}\n")
     (pkg / "stub.c").write_text(
         '#include "local.h"\nlong long stub_val(void) { return sizeof(__FILE__) <= sizeof("./stub.c") ? VALUE : -1; }\n')

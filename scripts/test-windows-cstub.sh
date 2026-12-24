@@ -53,6 +53,7 @@ pub fn main(w : World) -> Int {
   io_println(w, "win_cstub=" + sum.to_string() + ",half=" + h.to_int().to_string())
   0
 }
+#![allow_unsafe]
 EOF
 PION_CAS_TRACE=1 PION_CACHE_DIR="$WIN_CSTUB_CAS" "$PIONC" build -o "$TMP_DIR/win_cstub_1.exe" "$WIN_CSTUB_WS/pkg" 2>"$TMP_DIR/win_cstub_1.trace"
 WIN_CSTUB_OUT1="$("$TMP_DIR/win_cstub_1.exe" | tr -d '\r')"
@@ -125,7 +126,7 @@ extern "C" fn par_p1() -> Int = "par_p1"
 extern "C" fn par_p2() -> Int = "par_p2"
 
 pub fn lib_sum() -> Int {
-  par_c1() + par_c2() + par_p1() + par_p2()
+  unsafe { par_c1() + par_c2() + par_p1() + par_p2() }
 }
 EOF
 cat <<'EOF' > "$WIN_CSTUB_PAR_WS/par_app/csrc/app_c.c"
@@ -149,7 +150,7 @@ import "par_lib"
 extern "C" fn par_app_c() -> Int = "par_app_c"
 
 pub fn par_total() -> Int {
-  par_lib::lib_sum() + par_app_c()
+  par_lib::lib_sum() + unsafe { par_app_c() }
 }
 
 pub fn main(w : World) -> Int {

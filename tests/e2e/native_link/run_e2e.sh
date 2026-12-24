@@ -133,36 +133,36 @@ extern "C" fn search_lib_val() -> Int64 = "search_lib_val"
 extern "C" fn plat_check() -> Int64 = "plat_check"
 
 pub fn get_c_val() -> Int64 {
-  c_helper_val()
+  unsafe { c_helper_val() }
 }
 
 pub fn get_cxx_val(extra : Int64) -> Int64 {
-  cxx_str_len(extra)
+  unsafe { cxx_str_len(extra) }
 }
 
 pub fn get_obj_val() -> Int64 {
-  ext_obj_val()
+  unsafe { ext_obj_val() }
 }
 
 pub fn get_search_val() -> Int64 {
-  search_lib_val()
+  unsafe { search_lib_val() }
 }
 
 pub fn get_plat_val() -> Int64 {
-  plat_check()
+  unsafe { plat_check() }
 }
 
 pub fn summary() -> String {
   "native_link ok: c=" +
-  c_helper_val().to_string() +
+  unsafe { c_helper_val() }.to_string() +
   " cxx=" +
-  cxx_str_len(2L).to_string() +
+  unsafe { cxx_str_len(2L) }.to_string() +
   " obj=" +
-  ext_obj_val().to_string() +
+  unsafe { ext_obj_val() }.to_string() +
   " search=" +
-  search_lib_val().to_string() +
+  unsafe { search_lib_val() }.to_string() +
   " plat=" +
-  plat_check().to_string()
+  unsafe { plat_check() }.to_string()
 }
 EOF
 
@@ -362,7 +362,7 @@ flags = ["-Wl,--as-needed"]'
 search_paths = ["vendor"]'
     fi
     printf '[package]\nname = "lm_%s"\nversion = "0.1.0"\n\n[link]\n%s\n' "$LM_KIND" "$LM_LINK" > "$LM_PKG/pion.toml"
-    printf 'extern "C" fn lm_ext_sin() -> Int64 = "lm_ext_sin"\n\npub fn main(world : World) -> Int {\n  io_println(world, lm_ext_sin().to_string())\n  0\n}\n\npub extern "C" fn lm_ext_call() -> Int64 {\n  lm_ext_sin()\n}\n' > "$LM_PKG/src/main.pion"
+    printf 'extern "C" fn lm_ext_sin() -> Int64 = "lm_ext_sin"\n\npub fn main(world : World) -> Int {\n  io_println(world, unsafe { lm_ext_sin() }.to_string())\n  0\n}\n\npub extern "C" fn lm_ext_call() -> Int64 {\n  unsafe { lm_ext_sin() }\n}\n' > "$LM_PKG/src/main.pion"
     for LM_LD in system auto; do
       if [ "$LM_LD" = system ]; then LM_NOFAST=1; else LM_NOFAST=0; fi
       PION_NO_FAST_LD=$LM_NOFAST PION_CACHE_DIR="$CAS_DIR" "$PIONC" build --release -o "$LM_PKG/app" "$LM_PKG" || {
@@ -450,7 +450,7 @@ cc_flags = ["-O2", "-Icsrc", "-Iinc1", "-Iinc2"]
 EOF
   cat > "$CW_TMPL/lib/src/lib.pion" <<'EOF'
 extern "C" fn cw_val() -> Int64 = "cw_val"
-pub fn get_cw() -> Int64 { cw_val() }
+pub fn get_cw() -> Int64 { unsafe { cw_val() } }
 EOF
   cat > "$CW_TMPL/lib/lib_test.pion" <<'EOF'
 test "cw_lib test" {

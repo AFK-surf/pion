@@ -460,8 +460,8 @@ fn check_arrays_and_strides() -> Unit {
     b1s.push(B1::{ v: (i * 7).to_byte() })
     i = i + 1
   }
-  let pb1 = array_data_ptr(b1s)
-  must(ptr_read_u8(pb1, 0L) == 0 && ptr_read_u8(pb1, 1L) == 7 && ptr_read_u8(pb1, 2L) == 14, "Array[B1] stride=1")
+  let pb1 = unsafe { array_data_ptr(b1s) }
+  must(unsafe { ptr_read_u8(pb1, 0L) } == 0 && unsafe { ptr_read_u8(pb1, 1L) } == 7 && unsafe { ptr_read_u8(pb1, 2L) } == 14, "Array[B1] stride=1")
   b1s.swap(1, 2)
   must(b1s[1].v.to_int() == 14 && b1s[2].v.to_int() == 7, "Array[B1] swap")
   must(b1s.contains(B1::{ v: (21).to_byte() }), "Array[B1] contains")
@@ -473,8 +473,8 @@ fn check_arrays_and_strides() -> Unit {
     nids.push(NodeId::{ id: i - 5 })
     i = i + 1
   }
-  let pnid = array_data_ptr(nids)
-  must(ptr_read_i32(pnid, 0L) == -5 && ptr_read_i32(pnid, 4L) == -4 && ptr_read_i32(pnid, 8L) == -3, "Array[NodeId] stride=4")
+  let pnid = unsafe { array_data_ptr(nids) }
+  must(unsafe { ptr_read_i32(pnid, 0L) } == -5 && unsafe { ptr_read_i32(pnid, 4L) } == -4 && unsafe { ptr_read_i32(pnid, 8L) } == -3, "Array[NodeId] stride=4")
   nids[0] = NodeId::{ id: 777 }
   must(nids[0].id == 777 && nids.pop() == Some(NodeId::{ id: 10 }), "Array[NodeId] set/pop")
   // Constant-fill loop (exercises 4x-unrolled storew path for 4B l-ABI packed vals!)
@@ -488,8 +488,8 @@ fn check_arrays_and_strides() -> Unit {
 
   let pbs : FixedArray[PairB] = FixedArray::make(4, PairB::{ a: (1).to_byte(), b: (2).to_byte() })
   pbs[1] = PairB::{ a: (3).to_byte(), b: (4).to_byte() }
-  let ppbs = fixed_array_data_ptr(pbs)
-  must(ptr_read_u8(ppbs, 0L) == 1 && ptr_read_u8(ppbs, 1L) == 2 && ptr_read_u8(ppbs, 4L) == 3 && ptr_read_u8(ppbs, 5L) == 4, "FixedArray[PairB] stride=4")
+  let ppbs = unsafe { fixed_array_data_ptr(pbs) }
+  must(unsafe { ptr_read_u8(ppbs, 0L) } == 1 && unsafe { ptr_read_u8(ppbs, 1L) } == 2 && unsafe { ptr_read_u8(ppbs, 4L) } == 3 && unsafe { ptr_read_u8(ppbs, 5L) } == 4, "FixedArray[PairB] stride=4")
   let pbs2 : FixedArray[PairB] = FixedArray::make(4, PairB::{ a: (0).to_byte(), b: (0).to_byte() })
   pbs.blit_to(pbs2, 4)
   must(pbs2[1] == PairB::{ a: (3).to_byte(), b: (4).to_byte() }, "FixedArray[PairB] blit_to")

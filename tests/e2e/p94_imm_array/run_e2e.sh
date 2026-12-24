@@ -2553,7 +2553,7 @@ pub fn main(w : World) -> Int {
       t = t + 1
     }
   })
-  io_println(w, "SIMM:" + pure_abi().to_string() + ":" + read_static().to_string() + ":" + acc.load().to_string())
+  io_println(w, "SIMM:" + unsafe { pure_abi() }.to_string() + ":" + unsafe { read_static() }.to_string() + ":" + acc.load().to_string())
   0
 }
 EOF

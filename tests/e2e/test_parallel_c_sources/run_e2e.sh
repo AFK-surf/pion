@@ -151,12 +151,12 @@ extern "C" fn pc_small_b(x : Int64) -> Int64
 extern "C" fn pc_heavy(x : Int64) -> Int64
 
 pub fn cnat_val(x : Int64) -> Int64 {
-  pc_small_a(x) + pc_small_b(x) + pc_heavy(x)
+  unsafe { pc_small_a(x) } + unsafe { pc_small_b(x) } + unsafe { pc_heavy(x) }
 }
 EOF
 wf > "$WS/cnat/src/lib_test.pion" <<'EOF'
 test "cnat small" {
-  if pc_small_a(2L) != 7L { panic("pc_small_a") }
+  if (unsafe { pc_small_a(2L) }) != 7L { panic("pc_small_a") }
 }
 EOF
 wf > "$WS/mid/pion.toml" <<'EOF'
@@ -188,7 +188,7 @@ import "cnat"
 extern "C" fn pc_mid(x : Int64) -> Int64
 
 pub fn mid_val(x : Int64) -> Int64 {
-  pc_mid(cnat::cnat_val(x))
+  unsafe { pc_mid(cnat::cnat_val(x)) }
 }
 EOF
 cp "$MID_OK" "$WS/mid/src/lib.pion"
@@ -198,7 +198,7 @@ import "cnat"
 extern "C" fn pc_mid_shim(x : Int64) -> Int64
 
 test "mid shim" {
-  if pc_mid_shim(21L) != 42L { panic("pc_mid_shim") }
+  if (unsafe { pc_mid_shim(21L) }) != 42L { panic("pc_mid_shim") }
   if mid_val(5L) - cnat::cnat_val(5L) != 1000L { panic("mid_val") }
 }
 EOF
@@ -396,7 +396,7 @@ import "cnat"
 extern "C" fn pc_mid(x : Int64) -> Int64
 
 pub fn mid_val(x : Int64) -> Int64 {
-  let s : String = pc_mid(cnat::cnat_val(x))
+  let s : String = unsafe { pc_mid(cnat::cnat_val(x)) }
   s.length().to_int64()
 }
 EOF

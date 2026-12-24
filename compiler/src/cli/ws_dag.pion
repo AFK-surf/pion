@@ -125,7 +125,7 @@ fn drv_ws_merge_slice_metrics(totals : Array[Int64], m : Array[Int64]) -> Unit {
 
 ///|
 fn drv_ws_fifo_barrier(world : World, dir : String, release_path : String) -> Unit {
-  let _ = fs_append(world, dir + "/ready.fifo", c_cli_getpid().to_string() + "\n")
+  let _ = fs_append(world, dir + "/ready.fifo", unsafe { c_cli_getpid() }.to_string() + "\n")
   let _ = fs_read(world, release_path)
 }
 
@@ -265,32 +265,32 @@ fn drv_ws_find_first_exec(cands : Array[String]) -> String {
 /// against concurrent `drv_cleanup_stale_ws_stages` runs.
 fn drv_make_ws_stage(world : World, stage_root : String) -> Result[WsStageHandle, String] {
   let _ = fs_mkdir_p(world, stage_root)
-  let gc_lk = c_fs_lock(drv_cpath(stage_root + "/.gc.lock"))
+  let gc_lk = unsafe { c_fs_lock(drv_cpath(stage_root + "/.gc.lock")) }
   if gc_lk < 0L {
     return Err("failed to acquire ws_stage/.gc.lock")
   }
-  let base = stage_root + "/.pion_ws." + c_cli_getpid().to_string() + "."
+  let base = stage_root + "/.pion_ws." + unsafe { c_cli_getpid() }.to_string() + "."
   let mut k = 0
   while k < 4096 {
-    let cand = base + c_cli_next_seq().to_string()
-    let st = c_fs_mkdir_excl_status(drv_cpath(cand))
+    let cand = base + unsafe { c_cli_next_seq() }.to_string()
+    let st = unsafe { c_fs_mkdir_excl_status(drv_cpath(cand)) }
     if st == 0 {
-      let lk = c_fs_trylock(drv_cpath(cand + "/.lock"))
+      let lk = unsafe { c_fs_trylock(drv_cpath(cand + "/.lock")) }
       if lk < 0L {
         let _ = drv_remove_tree_nofollow(world, cand)
-        c_fs_unlock(gc_lk)
+        unsafe { c_fs_unlock(gc_lk) }
         return Err("cannot lock workspace stage directory " + cand)
       }
-      c_fs_unlock(gc_lk)
+      unsafe { c_fs_unlock(gc_lk) }
       return Ok(WsStageHandle::{ dir: cand, lock_fd: lk })
     }
     if st != 1 {
-      c_fs_unlock(gc_lk)
+      unsafe { c_fs_unlock(gc_lk) }
       return Err("cannot create workspace stage directory in " + stage_root)
     }
     k = k + 1
   }
-  c_fs_unlock(gc_lk)
+  unsafe { c_fs_unlock(gc_lk) }
   Err("cannot create workspace stage directory in " + stage_root + ": 4096 names taken")
 }
 
@@ -349,7 +349,7 @@ fn drv_count_entry_nofollow(world : World, path : String) -> DrvCasSweepStats {
 /// a symlink's own change time (`pion_cli_lpath_change_ms`), else its mtime.
 fn drv_stage_entry_mtime_ms(world : World, path : String, kind : Int) -> Int64 {
   if kind == 3 {
-    c_cli_lpath_change_ms(drv_cpath(path))
+    unsafe { c_cli_lpath_change_ms(drv_cpath(path)) }
   } else {
     fs_mtime_ms(world, path)
   }
@@ -386,7 +386,7 @@ fn drv_ws_stage_owner_gone(name : String, prefix : String, quiescent : Bool) -> 
     return false
   }
   let pid = drv_ws_stage_name_pid(name, prefix)
-  pid <= 0L || c_cli_pid_alive(pid) == 0
+  pid <= 0L || unsafe { c_cli_pid_alive(pid) } == 0
 }
 
 ///|
@@ -410,14 +410,14 @@ fn drv_cleanup_stale_ws_stages_stats(
   if !fs_is_dir(world, stage_root) {
     return zero
   }
-  let gc_lk = c_fs_lock(drv_cpath(stage_root + "/.gc.lock"))
+  let gc_lk = unsafe { c_fs_lock(drv_cpath(stage_root + "/.gc.lock")) }
   if gc_lk < 0L {
     return zero
   }
   let now_ms = clock_now_ms(world)
   let entries = fs_list_dir(world, stage_root)
   let to_delete : Array[String] = []
-  let pid_s = c_cli_getpid().to_string()
+  let pid_s = unsafe { c_cli_getpid() }.to_string()
   let mut i = 0
   while i < entries.length() {
     let name = entries[i]
@@ -430,9 +430,9 @@ fn drv_cleanup_stale_ws_stages_stats(
         // symlinked entry into a lock somewhere else.
         let lock_path = entry_path + "/.lock"
         if ek == 2 && drv_is_regular_file(lock_path) {
-          let lk = c_fs_trylock(drv_cpath(lock_path))
+          let lk = unsafe { c_fs_trylock(drv_cpath(lock_path)) }
           if lk >= 0L {
-            c_fs_unlock(lk)
+            unsafe { c_fs_unlock(lk) }
             stale = true
           }
         } else {
@@ -444,7 +444,7 @@ fn drv_cleanup_stale_ws_stages_stats(
         stale = true
       }
       if stale {
-        let reap_path = stage_root + "/.reaping." + pid_s + "." + c_cli_next_seq().to_string()
+        let reap_path = stage_root + "/.reaping." + pid_s + "." + unsafe { c_cli_next_seq() }.to_string()
         if fs_rename(world, entry_path, reap_path) {
           to_delete.push(reap_path)
         }
@@ -452,7 +452,7 @@ fn drv_cleanup_stale_ws_stages_stats(
     }
     i = i + 1
   }
-  c_fs_unlock(gc_lk)
+  unsafe { c_fs_unlock(gc_lk) }
   let mut removed_files = 0
   let mut removed_bytes = 0L
   let mut di = 0
@@ -939,7 +939,7 @@ fn drv_ws_notify_slice_qbe(
     sb.write_string("CHUNK_MISS\t" + st.keys[st.miss_idxs[i]] + "\t" + st.miss_names[i] + "\t" + st.sizes[i].to_string() + "\n")
   }
   if drv_ws_write_worker_result(world, prefix + si.to_string() + ".txt", sb.to_string() + "END\n") {
-    let _ = c_cli_pipe_put(events, WS_FORK_SLICE_READY_TAG + pkg_idx * 16 + si)
+    let _ = unsafe { c_cli_pipe_put(events, WS_FORK_SLICE_READY_TAG + pkg_idx * 16 + si) }
   }
 }
 
@@ -960,23 +960,23 @@ fn drv_ws_run_slices(
   let base = if stage == "" { cache + "/ssa/" } else { stage + "/" }
   let out = drv_ws_empty_chunks()
   let mut any_ext_simd = false
-  let worker = c_cli_getpid()
+  let worker = unsafe { c_cli_getpid() }
   let mut width = concurrency
   let mut first = 0
   while first < count {
     let pids : Array[Int64] = []
     let parallel = width > 1 && first + 1 < count
-    if parallel { c_cli_unwatch_parent() }
+    if parallel { unsafe { c_cli_unwatch_parent() } }
     let mut si = first + 1
     while si < count && si < first + width {
-      let pid = c_cli_fork_worker()
+      let pid = unsafe { c_cli_fork_worker() }
       if pid < 0L {
         width = 1
         break
       }
       if pid == 0L {
-        c_cli_fd_close(tasks)
-        if c_cli_watch_parent(worker) < 0 { c_cli_exit_worker(86) }
+        unsafe { c_cli_fd_close(tasks) }
+        if (unsafe { c_cli_watch_parent(worker) }) < 0 { unsafe { c_cli_exit_worker(86) } }
         let m = drv_ws_slice_metrics(totals.length() > 0)
         let path = result_prefix + si.to_string() + ".txt"
         let ok = match emit(si, m) {
@@ -994,14 +994,14 @@ fn drv_ws_run_slices(
             wrote
           }
         }
-        c_cli_fd_close(events)
-        c_cli_exit_worker(if ok { 0 } else { 1 })
+        unsafe { c_cli_fd_close(events) }
+        unsafe { c_cli_exit_worker(if ok { 0 } else { 1 }) }
       }
       pids.push(pid)
       si = si + 1
     }
     let mut err = ""
-    if parallel && c_cli_watch_parent(parent) < 0 { err = "ERR\nfailed to restore parent watch" }
+    if parallel && (unsafe { c_cli_watch_parent(parent) }) < 0 { err = "ERR\nfailed to restore parent watch" }
     // Even on error, reap and consume the whole wave, retaining its first error.
     let mut j = 0
     while j <= pids.length() {
@@ -1010,7 +1010,7 @@ fn drv_ws_run_slices(
         emit(first, m)
       } else {
         let path = result_prefix + (first + j).to_string() + ".txt"
-        let rc = c_cli_wait_worker(pids[j - 1])
+        let rc = unsafe { c_cli_wait_worker(pids[j - 1]) }
         let body = fs_read(world, path)
         let _ = fs_remove(world, path)
         match body {
@@ -1270,7 +1270,7 @@ fn drv_run_ws_qbe_worker(
     )
     return 1
   }
-  if parent_pid > 0L && c_cli_is_windows() == 0 && c_cli_getppid() != parent_pid {
+  if parent_pid > 0L && (unsafe { c_cli_is_windows() }) == 0 && (unsafe { c_cli_getppid() }) != parent_pid {
     drv_remove_files(world, pair_tmps, 0)
     return 1
   }
@@ -1356,7 +1356,7 @@ fn drv_run_ws_pkg_worker(world : World, args : Array[String]) -> Int {
     }
     i = i + 1
   }
-  if parent_pid > 0L && c_cli_watch_parent(parent_pid) < 0 {
+  if parent_pid > 0L && (unsafe { c_cli_watch_parent(parent_pid) }) < 0 {
     return 86
   }
   let my_fp = drv_self_image_id()
@@ -1639,7 +1639,7 @@ fn drv_run_ws_pkg_worker(world : World, args : Array[String]) -> Int {
   // Deterministic pre-publish barrier hook for parent-kill E2E tests (FIFO, zero sleep).
   drv_ws_test_barrier(world, "PION_TEST_WS_PRE_PUBLISH_BARRIER", "release.fifo")
 
-  if parent_pid > 0L && c_cli_is_windows() == 0 && c_cli_getppid() != parent_pid {
+  if parent_pid > 0L && (unsafe { c_cli_is_windows() }) == 0 && (unsafe { c_cli_getppid() }) != parent_pid {
     if slices is Some(parts) { drv_remove_files(world, parts.ssas, 0) }
     return 1
   }
@@ -1818,7 +1818,7 @@ fn drv_release_sf_locks(locks : Array[Int64]) -> Unit {
   let mut i = 0
   while i < locks.length() {
     if locks[i] >= 0L {
-      c_fs_unlock(locks[i])
+      unsafe { c_fs_unlock(locks[i]) }
       locks[i] = -1L
     }
     i = i + 1
@@ -2246,30 +2246,30 @@ fn drv_close_ws_stage_at(
   remove_unlocked~ : Bool = true,
 ) -> Unit {
   if sh.dir.length() > 0 && root.length() > 0 {
-    let gc_lk = c_fs_lock(drv_cpath(root + "/.gc.lock"))
+    let gc_lk = unsafe { c_fs_lock(drv_cpath(root + "/.gc.lock")) }
     if gc_lk < 0L {
       if sh.lock_fd >= 0L {
-        c_fs_unlock(sh.lock_fd)
+        unsafe { c_fs_unlock(sh.lock_fd) }
       }
       if remove_unlocked { let _ = drv_remove_tree_nofollow(world, sh.dir) }
     } else {
       if sh.lock_fd >= 0L {
-        c_fs_unlock(sh.lock_fd)
+        unsafe { c_fs_unlock(sh.lock_fd) }
       }
       let reap_path = root +
         "/.reaping." +
-        c_cli_getpid().to_string() +
+        unsafe { c_cli_getpid() }.to_string() +
         "." +
-        c_cli_next_seq().to_string()
+        unsafe { c_cli_next_seq() }.to_string()
       let moved = fs_rename(world, sh.dir, reap_path)
-      c_fs_unlock(gc_lk)
+      unsafe { c_fs_unlock(gc_lk) }
       if moved {
         let _ = drv_remove_tree_nofollow(world, reap_path)
       }
     }
   } else {
     if sh.lock_fd >= 0L {
-      c_fs_unlock(sh.lock_fd)
+      unsafe { c_fs_unlock(sh.lock_fd) }
     }
     if sh.dir.length() > 0 {
       let _ = drv_remove_tree_nofollow(world, sh.dir)
@@ -2332,7 +2332,7 @@ let WS_FORK_PREWARM_DONE_TAG : Int = 1610612736
 
 ///|
 fn drv_ws_close_fd_list(fds : Array[Int64]) -> Unit {
-  for fd in fds { if fd >= 0L { c_cli_fd_close(fd) } }
+  for fd in fds { if fd >= 0L { unsafe { c_cli_fd_close(fd) } } }
 }
 
 ///|
@@ -2409,9 +2409,9 @@ fn drv_ws_prewarm(world : World, path : String, nodes : Array[PkgNodeInput], ord
 
 ///|
 fn drv_ws_want_post_p3_fork(world : World, nfiles : Int, max_conc : Int) -> Bool {
-  c_cli_is_windows() == 0 && max_conc >= 2 &&
+  unsafe { c_cli_is_windows() } == 0 && max_conc >= 2 &&
     (nfiles >= 32 || drv_env_str(world, "PION_TEST_FORCE_POST_P3_FORK") == "1") &&
-    drv_env_str(world, "PION_NO_FORK_EMIT") != "1" && c_cli_can_reap_children() != 0 &&
+    drv_env_str(world, "PION_NO_FORK_EMIT") != "1" && unsafe { c_cli_can_reap_children() } != 0 &&
     drv_env_str(world, "PION_STRICT_STUB") != "1" && drv_env_str(world, "PION_SIG_TRACE_DEMAND") != "1"
 }
 
@@ -2423,16 +2423,16 @@ fn drv_ws_post_p3_fork_stub(
   dir : String, parent_pid : Int64, close_fds : Array[Int64],
 ) -> Result[(String, Array[Diagnostic]), String] {
   let tc = cr.tc
-  let worker = c_cli_getpid()
+  let worker = unsafe { c_cli_getpid() }
   let base = dir + "/postp3_" + worker.to_string()
   let paths = [base + "_ci", base + "_mg"]
   let pids : Array[Int64] = []
-  if parent_pid > 0L { c_cli_unwatch_parent() }
+  if parent_pid > 0L { unsafe { c_cli_unwatch_parent() } }
   for path in paths {
-    let pid = c_cli_fork_worker()
+    let pid = unsafe { c_cli_fork_worker() }
     if pid == 0L {
       drv_ws_close_fd_list(close_fds)
-      if c_cli_watch_parent(worker) < 0 { c_cli_exit_worker(86) }
+      if (unsafe { c_cli_watch_parent(worker) }) < 0 { unsafe { c_cli_exit_worker(86) } }
       let sb = StringBuilder()
       if pids.length() == 0 {
         let plan = tc_run_const_init_plan(cr.pkg, tc)
@@ -2446,11 +2446,11 @@ fn drv_ws_post_p3_fork_stub(
           sb.write_string("\n" + drv_ws_spec_escape(k) + "\t" + drv_ws_spec_escape(v))
         }
       }
-      c_cli_exit_worker(if drv_ws_write_worker_result(world, path, sb.to_string()) { 0 } else { 1 })
+      unsafe { c_cli_exit_worker(if drv_ws_write_worker_result(world, path, sb.to_string()) { 0 } else { 1 }) }
     }
     pids.push(pid)
   }
-  let lost_watch = parent_pid > 0L && c_cli_watch_parent(parent_pid) < 0
+  let lost_watch = parent_pid > 0L && unsafe { c_cli_watch_parent(parent_pid) } < 0
   let pre = emit_pion_stub_pre_mg_tc(cr.pkg, tc, tc.pkg_root, tc.pkg_cwd)
   // Reap both even on partial fork failure. Commit neither result until both validate.
   let mut ok = true
@@ -2458,7 +2458,7 @@ fn drv_ws_post_p3_fork_stub(
   let marks : Map[String, String] = Map([])
   let mut i = 0
   while i < paths.length() {
-    if pids[i] <= 0L || c_cli_wait_worker(pids[i]) != 0 { ok = false }
+    if pids[i] <= 0L || (unsafe { c_cli_wait_worker(pids[i]) }) != 0 { ok = false }
     let lines = match fs_read(world, paths[i]) { Ok(t) => drv_split_lines(t); Err(_) => [] }
     let _ = fs_remove(world, paths[i])
     if lines.length() == 0 || lines[0] != "OK" { ok = false }
@@ -2581,7 +2581,7 @@ fn drv_ws_fork_worker_loop(
   let use_up_monos = drv_use_up_monos(world, is_wasm, emit_syms && no_inline_rc && !is_wasm)
   let pre_parsed : Array[Option[(Package, Array[Diagnostic])]] = Array::make(n, None)
   while true {
-    let idx = c_cli_pipe_get(tasks_rd)
+    let idx = unsafe { c_cli_pipe_get(tasks_rd) }
     if idx >= WS_FORK_PREPARSE_TAG && idx < WS_FORK_PREWARM_TAG {
       let ti = idx - WS_FORK_PREPARSE_TAG
       if ti >= 0 && ti < n && pre_parsed[ti] is None {
@@ -2590,14 +2590,14 @@ fn drv_ws_fork_worker_loop(
           pre_parsed[ti] = Some(parse_package_sources(nd.name, nd.paths, nd.sources))
         }
       }
-      if c_cli_pipe_put(events_wr, WS_FORK_PREWARM_DONE_TAG + worker_id) != 0 { return 1 }
+      if (unsafe { c_cli_pipe_put(events_wr, WS_FORK_PREWARM_DONE_TAG + worker_id) }) != 0 { return 1 }
       continue
     }
     if idx >= WS_FORK_PREWARM_TAG && idx < WS_FORK_SLICE_READY_TAG {
       let pu = idx - WS_FORK_PREWARM_TAG
       drv_ws_prewarm(world, stage_dir + "/fork_prewarm_" + pu.to_string() + ".txt", nodes, topo_order,
         trans_dep_topo, stub_paths, stub_texts, was_preexisting_hit, loaded_imported, pkg_cwd)
-      if c_cli_pipe_put(events_wr, WS_FORK_PREWARM_DONE_TAG + worker_id) != 0 { return 1 }
+      if (unsafe { c_cli_pipe_put(events_wr, WS_FORK_PREWARM_DONE_TAG + worker_id) }) != 0 { return 1 }
       continue
     }
     if idx < 0 || idx >= n {
@@ -2613,7 +2613,7 @@ fn drv_ws_fork_worker_loop(
     let res_path = stage_dir + "/fork_res_" + task_id + ".txt"
     let finish_notify = fn(body : String) -> Bool {
       let _ = drv_ws_write_worker_result(world, res_path, body)
-      c_cli_pipe_put(events_wr, idx) == 0
+      unsafe { c_cli_pipe_put(events_wr, idx) } == 0
     }
     let task_txt = match fs_read(world, task_path) {
       Ok(t) => t
@@ -2751,7 +2751,7 @@ fn drv_ws_fork_worker_loop(
         continue
       }
     }
-    if parent_pid > 0L && c_cli_is_windows() == 0 && c_cli_getppid() != parent_pid {
+    if parent_pid > 0L && (unsafe { c_cli_is_windows() }) == 0 && (unsafe { c_cli_getppid() }) != parent_pid {
       return 1
     }
     let embed_line = if embed_k1.length() > 0 { "EMBED_K1\t" + embed_k1 + "\n" } else { "" }
@@ -2764,7 +2764,7 @@ fn drv_ws_fork_worker_loop(
       if drv_ws_write_worker_result(world, ssig_path, pionsig) &&
         drv_ws_write_worker_result(world, sstub_path, pionstub) &&
         drv_ws_write_worker_result(world, path, "STUB_READY\n" + embed_line + "STAGED_STUB\nEND\n") {
-        let _ = c_cli_pipe_put(events_wr, idx + WS_FORK_STUB_READY_TAG)
+        let _ = unsafe { c_cli_pipe_put(events_wr, idx + WS_FORK_STUB_READY_TAG) }
       }
     }
     let pass_m = drv_ws_slice_metrics(want_scale)
@@ -2800,7 +2800,7 @@ fn drv_ws_fork_worker_loop(
       }
       Ok(triple) => triple
     }
-    if parent_pid > 0L && c_cli_is_windows() == 0 && c_cli_getppid() != parent_pid {
+    if parent_pid > 0L && (unsafe { c_cli_is_windows() }) == 0 && (unsafe { c_cli_getppid() }) != parent_pid {
       if slices is Some(parts) { drv_remove_files(world, parts.ssas, 0) }
       return 1
     }
@@ -2854,7 +2854,7 @@ fn drv_ws_fork_worker_loop(
       }
     }
     let ok_payload = drv_ws_ok_header(pass_m) + embed_line + simd_line + chunk_lines + "END\n"
-    if parent_pid > 0L && c_cli_is_windows() == 0 && c_cli_getppid() != parent_pid {
+    if parent_pid > 0L && (unsafe { c_cli_is_windows() }) == 0 && (unsafe { c_cli_getppid() }) != parent_pid {
       if slices is Some(parts) { drv_remove_files(world, parts.ssas, 0) }
       return 1
     }
@@ -3093,15 +3093,15 @@ fn drv_ws_run_dag_ex(
   }
 
   let eff_jobs = if jobs > 0 { jobs } else { drv_default_jobs(world) }
-  let host_cpus = c_cli_cpu_count()
+  let host_cpus = unsafe { c_cli_cpu_count() }
   let raw_workers = if eff_jobs < host_cpus { eff_jobs } else { host_cpus }
   let max_workers = if raw_workers > 64 { 64 } else { raw_workers }
   let self_exe = if max_workers > 1 { drv_os_self_exe_path() } else { "" }
   let mut can_spawn = max_workers > 1 &&
     self_exe.length() > 0 &&
     drv_is_regular_file(self_exe) &&
-    c_cli_can_reap_children() != 0
-  if can_spawn && c_cli_is_windows() != 0 {
+    unsafe { c_cli_can_reap_children() } != 0
+  if can_spawn && (unsafe { c_cli_is_windows() }) != 0 {
     if !drv_is_ascii_str(self_exe) || !drv_is_ascii_str(cache_dir) {
       can_spawn = false
     }
@@ -3120,13 +3120,13 @@ fn drv_ws_run_dag_ex(
   let mut stage_lock_fd : Int64 = -1L
   let mut stage_inited = false
   let mut self_id = ""
-  let my_pid_str = if can_spawn { c_cli_getpid().to_string() } else { "" }
+  let my_pid_str = if can_spawn { unsafe { c_cli_getpid() }.to_string() } else { "" }
   let inflight_handles : Array[Int64] = []
   let inflight_idxs : Array[Int] = []
   let mut pkg_in_flight = 0
   let mut qbe_in_flight = 0
   let mut use_fork_pool = can_spawn &&
-    c_cli_is_windows() == 0 &&
+    unsafe { c_cli_is_windows() } == 0 &&
     drv_env_str(world, "PION_NO_FORK_EMIT") != "1" &&
     drv_env_str(world, "PION_WS_PAR_MIN_PKG_BYTES").length() == 0 &&
     drv_env_str(world, "PION_WS_PAR_MAX_ANC_BYTES").length() == 0 &&
@@ -3237,7 +3237,7 @@ fn drv_ws_run_dag_ex(
   let mut sf_miss_pause_fired = false
   let release_pkg_sf_lock = fn(idx : Int) -> Unit {
     if idx >= 0 && idx < pkg_sf_locks.length() && pkg_sf_locks[idx] >= 0L {
-      c_fs_unlock(pkg_sf_locks[idx])
+      unsafe { c_fs_unlock(pkg_sf_locks[idx]) }
       pkg_sf_locks[idx] = -1L
       sf_held_count = sf_held_count - 1
     }
@@ -4075,7 +4075,7 @@ fn drv_ws_run_dag_ex(
         // miss (it published and released in between): probe again under the lock.
         let relock_hit = fn(lk : Int64) -> Bool {
           if probe_cas_hit() {
-            c_fs_unlock(lk)
+            unsafe { c_fs_unlock(lk) }
             if trace_cas { trace_sf(node.declared_name, "HIT-AFTER-LOCK", key) }
             true
           } else {
@@ -4083,7 +4083,7 @@ fn drv_ws_run_dag_ex(
           }
         }
         if sf_held_count == 0 {
-          let mut lk = c_fs_trylock(drv_cpath(lock_path))
+          let mut lk = unsafe { c_fs_trylock(drv_cpath(lock_path)) }
           if lk >= 0L && relock_hit(lk) {
             cas_hit = true
           } else if lk >= 0L {
@@ -4098,17 +4098,17 @@ fn drv_ws_run_dag_ex(
             if trace_cas { trace_sf(node.declared_name, "WAIT", key) }
             if sf_wait_fifo.length() > 0 && !sf_wait_fifo_fired {
               sf_wait_fifo_fired = true
-              let _ = fs_append(world, sf_wait_fifo, c_cli_getpid().to_string() + "\n")
+              let _ = fs_append(world, sf_wait_fifo, unsafe { c_cli_getpid() }.to_string() + "\n")
             }
             let t_sf0 = clock_now_ms(world)
-            lk = c_fs_lock(drv_cpath(lock_path))
+            lk = unsafe { c_fs_lock(drv_cpath(lock_path)) }
             let dt_sf = clock_now_ms(world) - t_sf0
             if dt_sf > 0L {
               m_sf_wait_ms = m_sf_wait_ms + dt_sf
             }
             if lk >= 0L {
               if probe_cas_hit() {
-                c_fs_unlock(lk)
+                unsafe { c_fs_unlock(lk) }
                 cas_hit = true
                 if trace_cas { trace_sf(node.declared_name, "HIT-AFTER-WAIT", key) }
               } else {
@@ -4119,7 +4119,7 @@ fn drv_ws_run_dag_ex(
             }
           }
         } else if pkg_sf_locks[idx] < 0L {
-          let lk = c_fs_trylock(drv_cpath(lock_path))
+          let lk = unsafe { c_fs_trylock(drv_cpath(lock_path)) }
           if lk >= 0L && relock_hit(lk) {
             cas_hit = true
           } else if lk >= 0L {
@@ -4990,7 +4990,7 @@ fn drv_ws_run_dag_ex(
   }
 
   let reap_one_worker = fn() -> Bool {
-    let done_h = c_cli_wait_any_ws_worker()
+    let done_h = unsafe { c_cli_wait_any_ws_worker() }
     if done_h <= 0L {
       // Wait failure (e.g. ECHILD under SIGCHLD=SIG_IGN): never silently return
       // an incomplete DAG; disable spawning and re-queue all in-flight packages.
@@ -5016,18 +5016,18 @@ fn drv_ws_run_dag_ex(
       qbe_in_flight = 0
       return false
     }
-    finish_reaped_ws_worker(done_h, c_cli_last_ws_worker_rc())
+    finish_reaped_ws_worker(done_h, unsafe { c_cli_last_ws_worker_rc() })
     true
   }
 
   let shutdown_fork_pool = fn() -> Unit {
-    c_cli_fork_live_clear()
+    unsafe { c_cli_fork_live_clear() }
     drv_ws_close_fd_list(fork_live_rds)
     drv_ws_close_fd_list(fork_tasks_wrs)
     fork_live_rds.clear()
     fork_tasks_wrs.clear()
-    if fork_events_rd >= 0L { c_cli_fd_close(fork_events_rd); fork_events_rd = -1L }
-    for pid in fork_pids { let _ = c_cli_wait_worker(pid) }
+    if fork_events_rd >= 0L { unsafe { c_cli_fd_close(fork_events_rd) }; fork_events_rd = -1L }
+    for pid in fork_pids { unsafe { c_cli_wait_worker(pid) } }
     fork_pids.clear()
     fork_worker_state.clear()
     fork_worker_loaded.clear()
@@ -5080,24 +5080,24 @@ fn drv_ws_run_dag_ex(
       use_fork_pool = false
       return false
     }
-    let ep = c_cli_pipe(0)
+    let ep = unsafe { c_cli_pipe(0) }
     if ep < 0L { use_fork_pool = false; return false }
     let events_rd = ep >> 32
     let events_wr = ep & 4294967295L
-    let parent = c_cli_getpid()
-    c_cli_fork_live_clear()
+    let parent = unsafe { c_cli_getpid() }
+    unsafe { c_cli_fork_live_clear() }
     while fork_pids.length() < nk {
-      let lp = c_cli_pipe(0)
+      let lp = unsafe { c_cli_pipe(0) }
       if lp < 0L {
         break
       }
       let live_rd = lp >> 32
       let live_wr = lp & 4294967295L
-      let tp = c_cli_pipe(1)
+      let tp = unsafe { c_cli_pipe(1) }
       if tp < 0L { drv_ws_close_fd_list([live_rd, live_wr]); break }
       let tasks_rd = tp >> 32
       let tasks_wr = tp & 4294967295L
-      let pid = c_cli_fork_worker()
+      let pid = unsafe { c_cli_fork_worker() }
       if pid == 0L {
         // No sibling may keep a task pipe open after the parent closes it.
         drv_ws_close_fd_list(fork_live_rds)
@@ -5106,8 +5106,8 @@ fn drv_ws_run_dag_ex(
         drv_ws_close_pin_locks(pin, fds)
         drv_ws_close_fd_list(fds)
         drv_ws_close_fd_list(pkg_sf_locks)
-        if c_cli_watch_parent(parent) < 0 {
-          c_cli_exit_worker(86)
+        if (unsafe { c_cli_watch_parent(parent) }) < 0 {
+          unsafe { c_cli_exit_worker(86) }
         }
         let rc = drv_ws_fork_worker_loop(
           fork_pids.length(),
@@ -5149,13 +5149,13 @@ fn drv_ws_run_dag_ex(
           compiler_fp,
           use_ext_simd,
         )
-        c_cli_exit_worker(rc)
+        unsafe { c_cli_exit_worker(rc) }
       }
-      c_cli_fd_close(tasks_rd)
-      c_cli_fd_close(live_wr)
+      unsafe { c_cli_fd_close(tasks_rd) }
+      unsafe { c_cli_fd_close(live_wr) }
       if pid < 0L {
-        c_cli_fd_close(tasks_wr)
-        c_cli_fd_close(live_rd)
+        unsafe { c_cli_fd_close(tasks_wr) }
+        unsafe { c_cli_fd_close(live_rd) }
         break
       }
       let wl : Array[Bool] = []
@@ -5168,12 +5168,12 @@ fn drv_ws_run_dag_ex(
       fork_tasks_wrs.push(tasks_wr)
       fork_pids.push(pid)
       fork_live_rds.push(live_rd)
-      c_cli_fork_live_add(live_rd)
+      unsafe { c_cli_fork_live_add(live_rd) }
     }
-    c_cli_fd_close(events_wr)
+    unsafe { c_cli_fd_close(events_wr) }
     if fork_pids.length() == 0 {
-      c_cli_fork_live_clear()
-      c_cli_fd_close(events_rd)
+      unsafe { c_cli_fork_live_clear() }
+      unsafe { c_cli_fd_close(events_rd) }
       use_fork_pool = false
       return false
     }
@@ -5225,7 +5225,7 @@ fn drv_ws_run_dag_ex(
       } else {
         WS_FORK_PREPARSE_TAG + tgt
       }
-      let put_rc = c_cli_pipe_put(fork_tasks_wrs[w], msg)
+      let put_rc = unsafe { c_cli_pipe_put(fork_tasks_wrs[w], msg) }
       if put_rc < 0 {
         abort_fork_pool()
         note_worker_degrade("fork_pool_epipe")
@@ -5269,7 +5269,7 @@ fn drv_ws_run_dag_ex(
     }
     // QBE workers have no fork event pipe. Bound the wait while any run.
     let wait_ms = if qbe_in_flight > 0 { 10 } else { -1 }
-    let done_idx = c_cli_pipe_get_watched_timeout(fork_events_rd, wait_ms)
+    let done_idx = unsafe { c_cli_pipe_get_watched_timeout(fork_events_rd, wait_ms) }
     if done_idx == -3 {
       return true
     }
@@ -5405,11 +5405,11 @@ fn drv_ws_run_dag_ex(
     if fork_pids.length() > 0 {
       // Never call waitpid(-1) while persistent fork workers are alive.
       while qbe_in_flight > 0 {
-        let done_h = c_cli_try_wait_any_ws_worker()
+        let done_h = unsafe { c_cli_try_wait_any_ws_worker() }
         if done_h <= 0L {
           break
         }
-        finish_reaped_ws_worker(done_h, c_cli_last_ws_worker_rc())
+        finish_reaped_ws_worker(done_h, unsafe { c_cli_last_ws_worker_rc() })
       }
       return
     }
@@ -5710,7 +5710,7 @@ fn drv_ws_run_dag_ex(
           break
         }
         let pick_w = pick_idle_worker(trans_dep_topo[idx], idx)
-        let put_rc = c_cli_pipe_put(fork_tasks_wrs[pick_w], idx)
+        let put_rc = unsafe { c_cli_pipe_put(fork_tasks_wrs[pick_w], idx) }
         if put_rc == 1 {
           // Non-blocking task pipe full (EAGAIN): re-queue and reap one event first.
           drv_ws_insert_sorted(ready_miss, idx)
@@ -7169,7 +7169,7 @@ fn drv_build_nodes_objects_entry(
   let cstub_eff_jobs = if jobs > 0 { jobs } else { drv_default_jobs(world) }
   if !skip_link_inputs &&
     cstub_eff_jobs > 1 &&
-    c_cli_can_reap_children() != 0 &&
+    (unsafe { c_cli_can_reap_children() }) != 0 &&
     drv_ws_has_c_sources(nodes, topo.order, qbe_target) {
     let plan_started = drv_diag_now(world, diag)
     match
@@ -7595,7 +7595,7 @@ fn drv_wasm_ns_ident(name : String) -> String {
 /// Checks via OS permissions whether `cand` is an existing regular executable file
 /// (POSIX: `S_ISREG && X_OK`; Windows: existing non-directory file).
 fn drv_is_exec_file(cand : String) -> Bool {
-  cand.length() > 0 && c_cli_is_exec_file(drv_cpath(cand)) != 0
+  cand.length() > 0 && unsafe { c_cli_is_exec_file(drv_cpath(cand)) } != 0
 }
 
 ///|
@@ -7726,7 +7726,7 @@ fn drv_wasm_opt_cas_tag(world : World, wopt_bin : String) -> String {
   let ver = drv_wasm_opt_version(world, canon)
   let ident = match drv_cas_sha256_file_uncached(canon) {
     Some(h) => "sha256:" + h
-    None => "stat:" + canon + "\n" + fs_size(world, canon).to_string() + "\n" + c_cli_path_change_ms(drv_cpath(canon)).to_string()
+    None => "stat:" + canon + "\n" + fs_size(world, canon).to_string() + "\n" + unsafe { c_cli_path_change_ms(drv_cpath(canon)) }.to_string()
   }
   "wopt:" + sha256_hex(ident + "\n" + ver + "\nocimfs=100\nskip=memory-packing")
 }

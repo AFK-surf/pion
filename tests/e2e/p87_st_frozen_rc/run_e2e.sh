@@ -536,7 +536,7 @@ mkdir -p "$REENT_DIR"
 cat > "$REENT_DIR/a.pion" <<'EOF'
 extern "C" fn host_eval_x() -> Int
 
-pub let X : Int = host_eval_x()
+pub let X : Int = unsafe { host_eval_x() }
 EOF
 
 cat > "$REENT_DIR/b.pion" <<'EOF'

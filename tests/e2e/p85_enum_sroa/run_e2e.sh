@@ -449,10 +449,10 @@ fn trigger_guarded_sroa_copy(arr : Array[DecodeStatus], flag : Bool) -> Int {
 
 pub fn main(world : World) -> Int {
   let arr : Array[DecodeStatus] = [DecodeStatus::Incomplete]
-  p85_install_guarded_incomplete(array_data_ptr(arr))
+  unsafe { p85_install_guarded_incomplete(array_data_ptr(arr)) }
   let r1 = trigger_guarded_sroa_copy(arr, true)
   let r2 = trigger_guarded_sroa_copy(arr, false)
-  p85_free_guarded_incomplete(array_data_ptr(arr))
+  unsafe { p85_free_guarded_incomplete(array_data_ptr(arr)) }
   if r1 != 42 || r2 != 9 {
     io_println(world, "FAIL guard r1=" + r1.to_string() + " r2=" + r2.to_string())
     return 1

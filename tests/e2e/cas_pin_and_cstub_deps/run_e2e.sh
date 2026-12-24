@@ -61,7 +61,7 @@ int64_t cas_pin_base_c(void) { return 7; }
 EOF
 wf > "$WS_A/base/src/lib.pion" <<'EOF'
 extern "C" fn cas_pin_base_c() -> Int64
-pub fn base_val() -> Int64 { cas_pin_base_c() }
+pub fn base_val() -> Int64 { unsafe { cas_pin_base_c() } }
 EOF
 wf > "$WS_A/base/src/base_test.pion" <<'EOF'
 test "base_t1" { debug_assert(base_val() == 7L, "base_t1") }
@@ -199,7 +199,7 @@ wf > "$WS_B/pkg/src/main.pion" <<'EOF'
 extern "C" fn fetch_combined_val() -> Int64
 
 pub fn get_val() -> Int64 {
-  fetch_combined_val()
+  unsafe { fetch_combined_val() }
 }
 
 fn main(world : World) -> Unit {
@@ -369,7 +369,7 @@ int64_t mtime_dep_c_val(void) { return DEP_C_VAL; }
 EOF
 wf > "$WS_C/dep/src/lib.pion" <<'EOF'
 extern "C" fn mtime_dep_c_val() -> Int64
-pub fn dep_val() -> Int64 { mtime_dep_c_val() }
+pub fn dep_val() -> Int64 { unsafe { mtime_dep_c_val() } }
 EOF
 wf > "$WS_C/dep/src/dep_test.pion" <<'EOF'
 test "dep_mtime_ok" { debug_assert(dep_val() == 15L, "dep_mtime_ok") }
@@ -390,7 +390,7 @@ wf > "$WS_C/app/src/main.pion" <<'EOF'
 import "dep"
 extern "C" fn mtime_ext_lib_val() -> Int64
 
-pub fn combined() -> Int64 { dep::dep_val() + mtime_ext_lib_val() }
+pub fn combined() -> Int64 { dep::dep_val() + unsafe { mtime_ext_lib_val() } }
 
 fn main(world : World) -> Unit {
   io_println(world, "mtime_sum=" + combined().to_string())
@@ -647,7 +647,7 @@ cc_flags = ["-I../inc_first", "-I../inc_second"]
 EOF
 wf > "$WS_G/pkg/src/main.pion" <<'EOF'
 extern "C" fn shadow_val() -> Int64
-fn main(world : World) -> Unit { io_println(world, shadow_val().to_string()) }
+fn main(world : World) -> Unit { io_println(world, unsafe { shadow_val() }.to_string()) }
 EOF
 CAS_G="$TMP_DIR/cas_g"
 mkdir -p "$CAS_G"
@@ -683,7 +683,7 @@ cc_flags = ["-I../头文件"]
 EOF
 wf > "$WS_U8/pkg/src/main.pion" <<'EOF'
 extern "C" fn u8_val() -> Int64
-fn main(world : World) -> Unit { io_println(world, u8_val().to_string()) }
+fn main(world : World) -> Unit { io_println(world, unsafe { u8_val() }.to_string()) }
 EOF
 CAS_U8="$TMP_DIR/cas_u8"
 mkdir -p "$CAS_U8"
@@ -721,7 +721,7 @@ c_sources = ["stub.c"]
 EOF
 wf > "$WS_RACY/pkg/src/main.pion" <<'EOF'
 extern "C" fn racy_val() -> Int64
-fn main(world : World) -> Unit { io_println(world, racy_val().to_string()) }
+fn main(world : World) -> Unit { io_println(world, unsafe { racy_val() }.to_string()) }
 EOF
 
 RACY_CC="$TMP_DIR/racy_cc.sh"
@@ -783,7 +783,7 @@ cc_flags = ["-I../inc", "-I../inc/sub"]
 EOF
 wf > "$WS_H/pkg/src/main.pion" <<'EOF'
 extern "C" fn nested_val() -> Int64
-fn main(world : World) -> Unit { io_println(world, nested_val().to_string()) }
+fn main(world : World) -> Unit { io_println(world, unsafe { nested_val() }.to_string()) }
 EOF
 CAS_H="$TMP_DIR/cas_h"
 mkdir -p "$CAS_H"
@@ -826,7 +826,7 @@ cc_flags = ["-I../inc"]
 EOF
 wf > "$WS_I/pkg/src/main.pion" <<'EOF'
 extern "C" fn sym_val() -> Int64
-fn main(world : World) -> Unit { io_println(world, sym_val().to_string()) }
+fn main(world : World) -> Unit { io_println(world, unsafe { sym_val() }.to_string()) }
 EOF
 CAS_I="$TMP_DIR/cas_i"
 mkdir -p "$CAS_I"
@@ -863,7 +863,7 @@ c_sources = ["stub.c"]
 EOF
 wf > "$WS_J/pkg/src/main.pion" <<'EOF'
 extern "C" fn rename_val() -> Int64
-fn main(world : World) -> Unit { io_println(world, rename_val().to_string()) }
+fn main(world : World) -> Unit { io_println(world, unsafe { rename_val() }.to_string()) }
 EOF
 
 RACY_RENAME_CC="$TMP_DIR/racy_rename_cc.sh"
@@ -929,7 +929,7 @@ cc_flags = ["-I../inc"]
 EOF
 wf > "$WS_K1/pkg/src/main.pion" <<'EOF'
 extern "C" fn k1_val() -> Int64
-fn main(world : World) -> Unit { io_println(world, k1_val().to_string()) }
+fn main(world : World) -> Unit { io_println(world, unsafe { k1_val() }.to_string()) }
 EOF
 CAS_K1="$TMP_DIR/cas_k1"
 mkdir -p "$CAS_K1"
@@ -983,7 +983,7 @@ c_sources = ["stub.c"]
 EOF
 wf > "$WS_K3/pkg/src/main.pion" <<'EOF'
 extern "C" fn k3_val() -> Int64
-fn main(world : World) -> Unit { io_println(world, k3_val().to_string()) }
+fn main(world : World) -> Unit { io_println(world, unsafe { k3_val() }.to_string()) }
 EOF
 CAS_K3="$TMP_DIR/cas_k3"
 mkdir -p "$CAS_K3"
@@ -1027,7 +1027,7 @@ cc_flags = ["-I../inc_a", "-I../inc_b"]
 EOF
 wf > "$WS_L1/pkg/src/main.pion" <<'EOF'
 extern "C" fn l1_val() -> Int64
-fn main(world : World) -> Unit { io_println(world, l1_val().to_string()) }
+fn main(world : World) -> Unit { io_println(world, unsafe { l1_val() }.to_string()) }
 EOF
 CAS_L1="$TMP_DIR/cas_l1"
 mkdir -p "$CAS_L1"
@@ -1062,7 +1062,7 @@ cc_flags = ["-isystem", "$WS_L2/ext_sdk/include"]
 EOF
 wf > "$WS_L2/pkg/src/main.pion" <<'EOF'
 extern "C" fn l2_val() -> Int64
-fn main(world : World) -> Unit { io_println(world, l2_val().to_string()) }
+fn main(world : World) -> Unit { io_println(world, unsafe { l2_val() }.to_string()) }
 EOF
 CAS_L2="$TMP_DIR/cas_l2"
 mkdir -p "$CAS_L2"
@@ -1104,7 +1104,7 @@ c_sources = ["stub.c"]
 EOF
 wf > "$WS_L3/pkg/src/main.pion" <<'EOF'
 extern "C" fn l3_val() -> Int64
-fn main(world : World) -> Unit { io_println(world, l3_val().to_string()) }
+fn main(world : World) -> Unit { io_println(world, unsafe { l3_val() }.to_string()) }
 EOF
 
 RACY_SYMLINK_CC="$TMP_DIR/racy_symlink_cc.sh"
@@ -1175,7 +1175,7 @@ cc_flags = ["-isystem", "$WS_M2/sdk", "-I../gen"]
 EOF
 wf > "$WS_M2/pkg/src/main.pion" <<'EOF'
 extern "C" fn m2_val() -> Int64
-fn main(world : World) -> Unit { io_println(world, m2_val().to_string()) }
+fn main(world : World) -> Unit { io_println(world, unsafe { m2_val() }.to_string()) }
 EOF
 CAS_M2="$TMP_DIR/cas_m2"
 mkdir -p "$CAS_M2"
@@ -1216,7 +1216,7 @@ c_sources = ["stub.c"]
 EOF
 wf > "$WS_M3/pkg/src/main.pion" <<'EOF'
 extern "C" fn m3_val() -> Int64
-fn main(world : World) -> Unit { io_println(world, m3_val().to_string()) }
+fn main(world : World) -> Unit { io_println(world, unsafe { m3_val() }.to_string()) }
 EOF
 CAS_M3="$TMP_DIR/cas_m3"
 mkdir -p "$CAS_M3"
@@ -1249,7 +1249,7 @@ c_sources = ["stub.c"]
 EOF
 wf > "$WS_M4/pkg/src/main.pion" <<'EOF'
 extern "C" fn m4_val() -> Int64
-fn main(world : World) -> Unit { io_println(world, m4_val().to_string()) }
+fn main(world : World) -> Unit { io_println(world, unsafe { m4_val() }.to_string()) }
 EOF
 SIBLING_TMP_CC="$TMP_DIR/sibling_tmp_cc.sh"
 wf > "$SIBLING_TMP_CC" <<'EOF'
@@ -1331,7 +1331,7 @@ EOF
 wf > "$WS_N1/app/src/main.pion" <<'EOF'
 extern "C" fn n1_stub_val() -> Int64
 fn main(world : World) -> Unit {
-  io_println(world, "n1=" + n1_stub_val().to_string())
+  io_println(world, "n1=" + unsafe { n1_stub_val() }.to_string())
 }
 EOF
 
@@ -1398,7 +1398,7 @@ fi
 wf > "$WS_N1/app/src/main.pion" <<'EOF'
 extern "C" fn n1_stub_val() -> Int64
 fn main(world : World) -> Unit {
-  io_println(world, "n1_src=" + n1_stub_val().to_string())
+  io_println(world, "n1_src=" + unsafe { n1_stub_val() }.to_string())
 }
 EOF
 : > "$N1_CC_LOG"
@@ -1464,7 +1464,7 @@ EOF
 wf > "$WS_N1L/app/src/main.pion" <<'EOF'
 extern "C" fn n1_ext_val() -> Int64
 fn main(world : World) -> Unit {
-  io_println(world, n1_ext_val().to_string())
+  io_println(world, unsafe { n1_ext_val() }.to_string())
 }
 EOF
 CAS_N1L="$TMP_DIR/cas_n1l"
@@ -1506,7 +1506,7 @@ EOF
 wf > "$WS_N1ENV/app/src/main.pion" <<'EOF'
 extern "C" fn n1_env_val() -> Int64
 fn main(world : World) -> Unit {
-  io_println(world, n1_env_val().to_string())
+  io_println(world, unsafe { n1_env_val() }.to_string())
 }
 EOF
 CAS_N1ENV="$TMP_DIR/cas_n1env"
@@ -1553,7 +1553,7 @@ EOF
 wf > "$WS_N1WL/app/src/main.pion" <<'EOF'
 extern "C" fn n1_wl_val() -> Int64
 fn main(world : World) -> Unit {
-  io_println(world, n1_wl_val().to_string())
+  io_println(world, unsafe { n1_wl_val() }.to_string())
 }
 EOF
 CAS_N1WL="$TMP_DIR/cas_n1wl"
@@ -1610,7 +1610,7 @@ cc_flags = ["-I${SYS_INC_N2}"]
 EOF
   wf > "$WS_N2/pkg/src/main.pion" <<'EOF'
 extern "C" fn n2_val() -> Int64
-fn main(world : World) -> Unit { io_println(world, n2_val().to_string()) }
+fn main(world : World) -> Unit { io_println(world, unsafe { n2_val() }.to_string()) }
 EOF
   CAS_N2="$TMP_DIR/cas_n2"
   mkdir -p "$CAS_N2"
@@ -1669,7 +1669,7 @@ cc_flags = ["-I../inc"]
 EOF
 wf > "$WS_O1/proj/src/main.pion" <<'EOF'
 extern "C" fn o1_val() -> Int64
-fn main(world : World) -> Unit { io_println(world, o1_val().to_string()) }
+fn main(world : World) -> Unit { io_println(world, unsafe { o1_val() }.to_string()) }
 EOF
 
 O1_SIB_CC="$TMP_DIR/o1_sib_cc.sh"
@@ -2040,8 +2040,8 @@ int64_t q_val(void) { return Q_VAL; }
 EOF
 wf > "$WS_Q/pkg/src/main.pion" <<'EOF'
 extern "C" fn q_val() -> Int64
-fn main(world : World) -> Unit { io_println(world, q_val().to_string()) }
-test "q_val_pos" { debug_assert(q_val() > 0L, "q_val_pos") }
+fn main(world : World) -> Unit { io_println(world, unsafe { q_val() }.to_string()) }
+test "q_val_pos" { debug_assert(unsafe { q_val() } > 0L, "q_val_pos") }
 EOF
 wf > "$WS_Q/pkg/pion.toml" <<EOF
 [package]
@@ -2218,7 +2218,7 @@ cc_flags = ["-I../shadow_inc"]
 EOF
 wf > "$WS_R/pkg/src/main.pion" <<'EOF'
 extern "C" fn r_val() -> Int64
-fn main(world : World) -> Unit { io_println(world, r_val().to_string()) }
+fn main(world : World) -> Unit { io_println(world, unsafe { r_val() }.to_string()) }
 EOF
 
 CAS_R="$TMP_DIR/cas_r"
@@ -2349,7 +2349,7 @@ c_sources = ["stub.c"]
 EOF
   wf > "$WS_R4/pkg/src/main.pion" <<'EOF'
 extern "C" fn r4_val() -> Int64
-fn main(world : World) -> Unit { io_println(world, r4_val().to_string()) }
+fn main(world : World) -> Unit { io_println(world, unsafe { r4_val() }.to_string()) }
 EOF
   CAS_R4="$TMP_DIR/cas_r4"
   mkdir -p "$CAS_R4"

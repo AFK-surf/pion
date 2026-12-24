@@ -341,7 +341,7 @@ if dollar_mode == "caller":
     # internal `$` as part of the token without mangling C ABI symbols.
     out.append(f'extern "C" fn c_imp_dollar(x : Int) -> Int = "ext${pkg_tag}"\n')
     out.append(f'pub extern "C" fn c_exp_dollar(x : Int) -> Int = "stable${pkg_tag}" {{\n  let _s = "pad_0"\n  x + 41 + _s.length() - 5\n}}\n')
-    out.append('pub fn call_dollar_pair(x : Int) -> Int {\n  c_exp_dollar(x) + c_imp_dollar(x)\n}\n')
+    out.append('pub fn call_dollar_pair(x : Int) -> Int {\n  unsafe { c_exp_dollar(x) + c_imp_dollar(x) }\n}\n')
 elif dollar_mode == "provider":
     out.append(f'pub extern "C" fn c_prov_dollar(x : Int) -> Int = "ext${pkg_tag}" {{\n  x + 17\n}}\n')
 # Exhaustive matches spread over every chunk whose last arm still tests (a

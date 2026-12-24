@@ -447,7 +447,7 @@ pub extern "C" fn ext_mk(n : Int) -> Int = "pion_str_user_mk" {
   acc
 }
 pub fn main(_world : World) -> Int {
-  if ext_mk(50) > 0 { 0 } else { 1 }
+  if (unsafe { ext_mk(50) }) > 0 { 0 } else { 1 }
 }
 EOF
 EXT_JSON="$("$PIONC" run --profile=alloc,rc --sample-rate 1 --json "$TMP/ext_rtname.pion")"
