@@ -14700,3 +14700,63 @@ test "pir_qbe: callee returning only literal strings marks call result immortal"
   assert_true(f_mut.length() > 0, "call_mut_overwrite missing from SSA:\n" + ssa)
   assert_true(f_mut.contains("alloc8") && f_mut.contains("call $pion_rc_dec("), "call_mut_overwrite must allocate and clean slot:\n" + f_mut)
 }
+
+///|
+test "pir_qbe: bounds checks in non-dominating branches are not reused after the join" {
+  // A check made in a branch, a short-circuit right side, a guard or a loop
+  // condition does not run on every path to the join: the access after it
+  // keeps its own check.
+  let src =
+    #|fn id(b : Bool) -> Bool { b }
+    #|pub fn uw_default(o : Option[Int], a : Array[Int], i : Int) -> Int {
+    #|  let _ = o.unwrap_or(a[i])
+    #|  a[i]
+    #|}
+    #|pub fn and_value(f : Bool, a : Array[Int], i : Int) -> Int {
+    #|  let _ = f && a[i] > 0
+    #|  a[i]
+    #|}
+    #|pub fn or_value(f : Bool, a : Array[Int], i : Int) -> Int {
+    #|  let _ = f || a[i] > 0
+    #|  a[i]
+    #|}
+    #|pub fn and_arg(f : Bool, a : Array[Int], i : Int) -> Int {
+    #|  let _ = id(f && a[i] > 0)
+    #|  a[i]
+    #|}
+    #|pub fn ret_ite(c : Bool, a : Array[Int], i : Int) -> Int {
+    #|  return if c { a[i] + 1 } else { a[i] * 2 }
+    #|}
+    #|pub fn if_value(c : Bool, a : Array[Int], i : Int) -> Int {
+    #|  let x = if c { a[i] } else { 0 }
+    #|  x + a[i]
+    #|}
+    #|pub fn guard_arm(o : Option[Int], a : Array[Int], i : Int) -> Int {
+    #|  match o {
+    #|    Some(n) if a[i] > n => 1
+    #|    _ => a[i]
+    #|  }
+    #|}
+    #|pub fn loop_break(a : Array[Int], i0 : Int) -> Int {
+    #|  let mut i = i0
+    #|  while a[i] > 0 {
+    #|    i = i + 1
+    #|    if i == 3 { break }
+    #|  }
+    #|  a[i]
+    #|}
+  qbe_set_pir_enabled(true)
+  let cr = check_source_files_full("oob_join", ["oob_join.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  for release in [false, true] {
+    let ssa = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, release, "").ssa
+    // `unwrap_or` evaluates its default before the tag test: that check dominates.
+    let f_uw = pir_test_extract_fn_ssa(ssa, "_fn_uw_default(")
+    assert_true(irct_count(f_uw, "call $pion_panic_oob(") == 1, "uw_default must check a[i] once:\n" + f_uw)
+    for fn_sym in ["_fn_and_value(", "_fn_or_value(", "_fn_and_arg(", "_fn_ret_ite(", "_fn_if_value(", "_fn_guard_arm(", "_fn_loop_break("] {
+      let f = pir_test_extract_fn_ssa(ssa, fn_sym)
+      assert_true(f.length() > 0, fn_sym + " missing from SSA:\n" + ssa)
+      assert_true(irct_count(f, "call $pion_panic_oob(") == 2, fn_sym + " must keep both bounds checks:\n" + f)
+    }
+  }
+}
