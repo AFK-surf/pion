@@ -25,6 +25,9 @@ WINDOWS = ("msys2-ucrt64-v2-gcc", "msys2-clangarm64-v2-clang")
 QBE = "qbe-darwin-arm64-v1-"
 QBE_PRODUCER = QBE + "${{ hashFiles('vendor/qbe/**', 'scripts/build-qbe.sh', 'scripts/macos-version.sh') }}-"
 QBE_KEY = re.compile(re.escape(QBE) + "(" + HEX + r")-[0-9a-f]{16}")
+QBE_WIN_X64 = "qbe-windows-x86_64-v1-"
+QBE_WIN_X64_PRODUCER = QBE_WIN_X64 + "${{ hashFiles('vendor/qbe/**', 'scripts/build-qbe.sh', 'scripts/win-arch.sh') }}-"
+QBE_WIN_X64_KEY = re.compile(re.escape(QBE_WIN_X64) + "(" + HEX + r")-[0-9a-f]{16}")
 QBE_LINUX = "qbe-linux-x86_64-v1-"
 QBE_LINUX_KEY = re.compile(re.escape(QBE_LINUX) + "(" + HEX + r")-[0-9a-f]{16}")
 LEAN_PROOF = "lean-proof-v3-"
@@ -34,6 +37,8 @@ LEAN_PROOF_KEY = re.compile(
 LEAN_CAS = "lean-pion-cas-v1-"
 LEAN_CAS_KEY = re.compile(
     re.escape(LEAN_CAS) + r"([A-Za-z0-9]+-[A-Za-z0-9]+)-(" + HEX + r")-(" + HEX + r")")
+LEAN_CAS_KEEP = 2
+ORPHAN_PART_MAX_AGE = dt.timedelta(hours=168)
 GENMC = "genmc-noble-x64-"
 GENMC_KEY = re.compile(re.escape(GENMC) + r"llvm[0-9]+-o[0-9]+-([0-9a-f]{40})")
 RETIRED = re.compile(
@@ -64,15 +69,20 @@ def production_keys():
     require(len(block) == 2, "missing or duplicate producer list")
     lines = re.findall(r"^            (\S.*)$", block[1].split("          REPO:", 1)[0], re.M)
     win_end = len(LANES) + 1 + len(WINDOWS)
-    require(len(lines) == win_end + 1
+    require(len(lines) == win_end + 2
             and tuple(lines[len(LANES) + 1:win_end]) == WINDOWS
-            and lines[-1] == QBE_PRODUCER,
+            and tuple(lines[win_end:]) == (QBE_PRODUCER, QBE_WIN_X64_PRODUCER),
             "unexpected producers")
     qbe_save = re.search(
-        r"uses: actions/cache/save@[0-9a-f]+\b.*?\n\s+with:.*?\n\s+key:\s*"
+        r"uses: actions/cache/save@[0-9a-f]+\b(?:(?!\n      - ).)*?\n\s+with:.*?\n\s+key:\s*"
         + re.escape(QBE_PRODUCER + "${{ steps.qbe_key.outputs.h }}"),
         macos, re.S)
     require(qbe_save is not None, "unknown macOS QBE producer")
+    qbe_win_save = re.search(
+        r"uses: actions/cache/save@[0-9a-f]+\b(?:(?!\n      - ).)*?\n\s+with:.*?\n\s+key:\s*"
+        + re.escape(QBE_WIN_X64_PRODUCER + "${{ steps.qbe_key.outputs.h }}"),
+        ci, re.S)
+    require(qbe_win_save is not None, "unknown Windows QBE producer")
 
     def expand(match):
         # hashFiles folds raw SHA-256 digests in the producer's input order.
@@ -126,9 +136,10 @@ def pages(data, field):
     return result
 
 
-def plan(rows, producers, cutoff):
+def plan(rows, producers, cutoff, now=None):
     zig, fixed, site = producers
     required = set(fixed + zig)
+    orphan_cutoff = (now - ORPHAN_PART_MAX_AGE) if now is not None else (cutoff - dt.timedelta(hours=96))
     keep, groups, priority = {}, {}, {}
     for ident, row in rows.items():
         key, ref, version = row["key"], row["ref"], row["version"]
@@ -160,6 +171,8 @@ def plan(rows, producers, cutoff):
             # Glob hash order is not recomputed here; keep recent (<72h), latest fallback,
             # and the newest 2 complete generations per (lane, cache version).
             lane, generation, state = "qbe-darwin-arm64", qmatch[1], "full"
+        elif (qwmatch := QBE_WIN_X64_KEY.fullmatch(key)):
+            lane, generation, state = "qbe-windows-x86_64", qwmatch[1], "full"
         elif (qlmatch := QBE_LINUX_KEY.fullmatch(key)):
             lane, generation, state = "qbe-linux-x86_64", qlmatch[1], "full"
         elif (lpmatch := LEAN_PROOF_KEY.fullmatch(key)):
@@ -173,27 +186,41 @@ def plan(rows, producers, cutoff):
         else:
             keep[ident] = "outside allowlist"
             continue
-        if max(created, accessed) >= cutoff:
+        # lean-pion-cas churns rapidly on main; cap it strictly to LEAN_CAS_KEEP
+        # newest entries per (lane, version) instead of holding 72h of copies.
+        if max(created, accessed) >= cutoff and not (ident not in priority and lane.startswith("lean-pion-cas-")):
             keep.setdefault(ident, "recent")
         if ident not in priority:
             priority[ident] = 1
             groups.setdefault((lane, version), []).append((created, ident, generation, state))
 
     require(not required, "missing current caches: " + ", ".join(sorted(required)))
-    for entries in groups.values():
+    for (lane, _), entries in groups.items():
         entries.sort(reverse=True)
         keep.setdefault(entries[0][1], "latest fallback")
         complete = {}
-        for _, ident, generation, state in entries:
+        latest_full_created = None
+        for created, ident, generation, state in entries:
             if state == "full":
                 complete.setdefault(generation, ident)
-        for ident in list(complete.values())[:2]:
+                if latest_full_created is None or created > latest_full_created:
+                    latest_full_created = created
+        keep_n = LEAN_CAS_KEEP if lane.startswith("lean-pion-cas-") else 2
+        for ident in list(complete.values())[:keep_n]:
             keep.setdefault(ident, "recent complete generation")
-        # A partial fill for an input that never completed can still be resumed.
+        # A partial fill for an input that never completed can still be resumed,
+        # unless it is older than 168h and superseded by a newer complete generation.
         partial = set()
-        for _, ident, generation, state in entries:
+        for created, ident, generation, state in entries:
             if state == "part" and generation not in complete and generation not in partial:
-                keep.setdefault(ident, "incomplete fallback")
+                accessed = timestamp(rows[ident]["last_accessed_at"])
+                superseded_and_stale = (
+                    latest_full_created is not None
+                    and latest_full_created > created
+                    and max(created, accessed) < orphan_cutoff
+                )
+                if not superseded_and_stale:
+                    keep.setdefault(ident, "incomplete fallback")
                 partial.add(generation)
     candidates = sorted(priority.keys() - keep.keys(),
                         key=lambda i: (priority[i], timestamp(rows[i]["created_at"]), i))
@@ -281,7 +308,7 @@ def execute(args, head, producers, now):
         rows = pages(json.loads(args.snapshot_json.read_text()), "actions_caches")
     else:
         rows = inventory()
-    candidates, keep = plan(rows, producers, cutoff)
+    candidates, keep = plan(rows, producers, cutoff, now=now)
     batch = candidates[:args.max_deletes]
     for ident, reason in keep.items():
         print("keep", ident, reason)
@@ -295,7 +322,7 @@ def execute(args, head, producers, now):
         return
     # Re-plan the entire bounded batch before the first irreversible request.
     fresh = inventory()
-    eligible, _ = plan(fresh, producers, cutoff)
+    eligible, _ = plan(fresh, producers, cutoff, now=now)
     selected = [i for i in batch if i in eligible and fresh[i] == rows[i]]
     if not idle(head, now):
         return
@@ -321,7 +348,7 @@ def execute(args, head, producers, now):
         deleted.add(ident)
         print("deleted", ident, flush=True)
     after = inventory()
-    plan(after, producers, cutoff)
+    plan(after, producers, cutoff, now=now)
     require(not deleted.intersection(after), "deleted IDs still present")
 
 

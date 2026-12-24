@@ -78,6 +78,7 @@ CACHE_GROUP_JOBS = {
     "msys2-ucrt64": ("windows-x86_64-bootstrap",),
     "msys2-clangarm64": ("windows-arm64",),
     "qbe-darwin-arm64": ("macos",),
+    "qbe-windows-x86_64": ("windows-x86_64-bootstrap",),
 }
 
 ID_RE = re.compile(r"[1-9][0-9]{0,18}")
@@ -361,6 +362,12 @@ def self_test():
     off_qbe_skip["changes"]["outputs"]["reuse_miss_caches"] = "qbe-darwin-arm64"
     off_qbe_extra = reused(arts={}, over={"macos": "success", "linux-arm64-e2e": "success"})
     off_qbe_extra["changes"]["outputs"]["reuse_miss_caches"] = "qbe-darwin-arm64"
+    off_qbe_win = reused(arts={}, over={"windows-x86_64-bootstrap": "success"})
+    off_qbe_win["changes"]["outputs"]["reuse_miss_caches"] = "qbe-windows-x86_64"
+    off_qbe_win_skip = reused(arts={})
+    off_qbe_win_skip["changes"]["outputs"]["reuse_miss_caches"] = "qbe-windows-x86_64"
+    off_qbe_win_extra = reused(arts={}, over={"windows-x86_64-bootstrap": "success", "windows-x86_64-e2e": "success"})
+    off_qbe_win_extra["changes"]["outputs"]["reuse_miss_caches"] = "qbe-windows-x86_64"
     pub_off_cases = [
         ("reuse, publishing off, all skipped", reused(arts={}), True),
         ("reuse, publishing off, unexpected art id", reused(arts={"reuse_art_darwin_arm64": "101"}), False),
@@ -372,6 +379,9 @@ def self_test():
         ("reuse, publishing off, qbe-darwin-arm64 miss runs macos", off_qbe, True),
         ("reuse, publishing off, qbe-darwin-arm64 miss skipping macos -> red", off_qbe_skip, False),
         ("reuse, publishing off, qbe-darwin-arm64 miss extra job -> red", off_qbe_extra, False),
+        ("reuse, publishing off, qbe-windows-x86_64 miss runs windows-x86_64-bootstrap", off_qbe_win, True),
+        ("reuse, publishing off, qbe-windows-x86_64 miss skipping bootstrap -> red", off_qbe_win_skip, False),
+        ("reuse, publishing off, qbe-windows-x86_64 miss extra e2e -> red", off_qbe_win_extra, False),
     ]
     import importlib.util
     tc_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ci-toolchain.py")

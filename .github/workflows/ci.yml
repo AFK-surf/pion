@@ -106,6 +106,7 @@ jobs:
             msys2-ucrt64-v2-gcc
             msys2-clangarm64-v2-clang
             qbe-darwin-arm64-v1-${{ hashFiles('vendor/qbe/**', 'scripts/build-qbe.sh', 'scripts/macos-version.sh') }}-
+            qbe-windows-x86_64-v1-${{ hashFiles('vendor/qbe/**', 'scripts/build-qbe.sh', 'scripts/win-arch.sh') }}-
           REPO: ${{ github.repository }}
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
           PR_LABEL_WIN: ${{ github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci:windows') && 'true' || 'false' }}
@@ -951,6 +952,7 @@ jobs:
        (needs.changes.outputs.reuse_run_id != '' &&
         (contains(format(',{0},', needs.changes.outputs.reuse_miss_caches), ',arm64-prep,') ||
          contains(format(',{0},', needs.changes.outputs.reuse_miss_caches), ',msys2-ucrt64,') ||
+         contains(format(',{0},', needs.changes.outputs.reuse_miss_caches), ',qbe-windows-x86_64,') ||
          (vars.PION_TOOLCHAIN_PUBLISH != 'off' && needs.changes.outputs.reuse_art_windows_x86_64 == ''))))
     timeout-minutes: 3
     defaults:
@@ -1279,6 +1281,49 @@ jobs:
           if ($head -ne $want) { throw "checkout HEAD mismatch: got '$head', want '$want'" }
           "Join checkout waited $($sw.ElapsedMilliseconds)ms (HEAD=$head)"
 
+      - name: Compute Windows QBE cache key
+        id: qbe_key
+        run: |
+          h="$(
+            {
+              uname -s -m
+              printf 'MSYSTEM=%s\n' "${MSYSTEM:-}"
+              . ./scripts/win-arch.sh
+              printf 'WIN_ARCH=%s\n' "$(pion_win_arch "${CC:-gcc}")"
+              "${CC:-gcc}" --version
+            } | sha256sum | cut -c1-16
+          )"
+          echo "h=$h" >> "$GITHUB_OUTPUT"
+
+      - name: Restore Windows x86_64 QBE cache
+        id: qbecache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            out/qbe.exe
+            out/qbe-build
+          key: qbe-windows-x86_64-v1-${{ hashFiles('vendor/qbe/**', 'scripts/build-qbe.sh', 'scripts/win-arch.sh') }}-${{ steps.qbe_key.outputs.h }}
+
+      - name: Validate restored Windows QBE cache
+        env:
+          CACHE_HIT: ${{ steps.qbecache.outputs.cache-hit }}
+        run: |
+          if [ "$CACHE_HIT" = true ] &&
+             [ -x out/qbe.exe ] &&
+             [ -s out/qbe-build/config.h ] &&
+             [ -s out/qbe-build/main.o ] &&
+             [ -s out/qbe-build/amd64/isel.o ] &&
+             [ -s out/qbe-build/amd64/winabi.o ]; then
+            echo "QBE cache hit validated; skipping build-qbe.sh"
+            echo "PION_SKIP_QBE_BUILD=1" >> "$GITHUB_ENV"
+          else
+            if [ "$CACHE_HIT" = true ]; then
+              echo "::warning title=Invalid QBE cache::restored out/qbe.exe or out/qbe-build incomplete; rebuilding"
+              rm -rf out/qbe.exe out/qbe-build
+            fi
+            echo "PION_SKIP_QBE_BUILD=0" >> "$GITHUB_ENV"
+          fi
+
       - name: test-windows (x86_64 --bootstrap-only)
         env:
           PION_EMBED_GIT_REV: ${{ (github.event_name == 'merge_group' || (github.event_name == 'push' && github.ref == 'refs/heads/main')) && '1' || '0' }}
@@ -1307,6 +1352,15 @@ jobs:
         with:
           path: C:\msys64\ucrt64
           key: msys2-ucrt64-v2-gcc
+
+      - name: Save Windows x86_64 QBE cache (main only)
+        if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.qbecache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            out/qbe.exe
+            out/qbe-build
+          key: qbe-windows-x86_64-v1-${{ hashFiles('vendor/qbe/**', 'scripts/build-qbe.sh', 'scripts/win-arch.sh') }}-${{ steps.qbe_key.outputs.h }}
 
       - name: Upload prebuilt Windows x86_64 out/
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
