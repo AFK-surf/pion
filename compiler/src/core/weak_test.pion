@@ -493,3 +493,241 @@ test "weak: a type argument that may hold a Strong gets its own instance where h
   )
   assert_true(!none.contains("_ZH"), none)
 }
+
+///|
+fn wk_cross_generic_lib() -> String {
+  #|pub fn ship[T](ch : Channel[T], move v : T) -> Unit { ch.send(move v) }
+  #|pub fn store[T](sample : T) -> Unit {
+  #|  let item : Option[T] = None
+  #|  let _ = Mutex::new(move item)
+  #|}
+  #|pub fn f1() -> Int { 1 }
+  #|pub fn f2() -> Int { 2 }
+  #|pub fn f3() -> Int { 3 }
+  #|pub fn f4() -> Int { 4 }
+  + "\n"
+}
+
+///|
+fn wk_cross_generic_consumer(qual : String) -> String {
+  "struct Holds { handle : Strong[Int] }\n" +
+  "struct Plain { value : Int }\n" +
+  "fn plain(x : Plain) -> Unit { " + qual + "store(x) }\n" +
+  "fn scalar() -> Unit { " + qual + "store(1); " + qual + "store(\"hi\") }\n" +
+  "fn strong(x : Strong[Int]) -> Unit { " + qual + "store(x) }\n" +
+  "fn weak(x : Weak[Int]) -> Unit { " + qual + "store(x) }\n" +
+  "fn aggregate(x : Holds) -> Unit { " + qual + "store(x) }\n" +
+  "fn optional(x : Option[Strong[Int]]) -> Unit { " + qual + "store(x) }\n" +
+  "fn scoped(x : Scope) -> Unit { " + qual + "store(x) }\n"
+}
+
+///|
+fn wk_assert_cross_generic_diags(cr : CheckedPackage) -> Unit {
+  let js = check_result_to_json(cr.diagnostics)
+  assert_true(cr.diagnostics.length() == 5, js)
+  let mut handles = 0
+  let mut scopes = 0
+  for d in cr.diagnostics {
+    if d.code == "E_NOT_SEND" && str_contains(d.message, "crosses a thread boundary") {
+      handles = handles + 1
+    } else if d.code == "E_SCOPE_ESCAPE" {
+      scopes = scopes + 1
+    }
+  }
+  assert_true(handles == 4 && scopes == 1, js)
+}
+
+///|
+fn wk_cross_generic_stub(cr : CheckedPackage, imports : Array[ImportedPkg]) -> CheckedPackage {
+  let stub = emit_pion_stub_ex_tc(cr.pkg, cr.tc, "", "")
+  assert_true(stub.length() > 0, "expected a real dependency stub")
+  let st = check_source_files_with_imports_mapped_dep(
+    cr.tc.pkg_name, [cr.tc.pkg_name + ".pionstub"], [stub], imports, [], [], true, false,
+  )
+  assert_true(st.tc.from_stub && st.diagnostics.length() == 0, check_result_to_json(st.diagnostics))
+  st
+}
+
+///|
+test "weak: generic thread boundary checks local, source imports and dependency stubs" {
+  let lib = wk_cross_generic_lib()
+  let local = check_source_files_with_imports("local", ["local.pion"],
+    [lib + wk_cross_generic_consumer("")], [], true)
+  wk_assert_cross_generic_diags(local)
+  let files = [parse_source("lib.pion", lib).file,
+    parse_source("app.pion", wk_cross_generic_consumer("")).file]
+  wk_assert_cross_generic_diags(check_package_selective(
+    Package::{ name: "local", files: files }, [false, true],
+  ))
+  let dep = check_source_files_with_imports("dep", ["dep.pion"], [lib], [], true)
+  assert_true(dep.diagnostics.length() == 0, check_result_to_json(dep.diagnostics))
+  match dep.tc.fns.get("ship") {
+    Some(ship) => {
+      let ps = dep.tc.cross_params.get(span_key(ship.decl.span)).unwrap_or([])
+      assert_true(ps.length() == 1 && ps[0].name == "T" && ps[0].opaque, "send requires handle-free T")
+    }
+    None => assert_true(false, "missing ship")
+  }
+  let src = "import \"dep\"\n" + wk_cross_generic_consumer("dep::")
+  for lib_check in [dep, wk_cross_generic_stub(dep, [])] {
+    let dep_imports = [imported_pkg_new("dep", lib_check.tc)]
+    wk_assert_cross_generic_diags(check_source_files_with_imports("app", ["app.pion"], [src], dep_imports, true))
+    let mid_src = "import \"dep\"\npub fn store[T](sample : T) -> Unit { dep::store(Some(sample)) }\n" +
+      "pub fn f1() -> Int { 1 }\npub fn f2() -> Int { 2 }\npub fn f3() -> Int { 3 }\npub fn f4() -> Int { 4 }\n"
+    let mid = check_source_files_with_imports("mid", ["mid.pion"], [mid_src], dep_imports, true)
+    assert_true(mid.diagnostics.length() == 0, check_result_to_json(mid.diagnostics))
+    let app_src = "import \"mid\"\n" + wk_cross_generic_consumer("mid::")
+    for mid_check in [mid, wk_cross_generic_stub(mid, dep_imports)] {
+      let app = check_source_files_with_imports("app", ["app.pion"], [app_src],
+        [imported_pkg_new("mid", mid_check.tc)], true)
+      wk_assert_cross_generic_diags(app)
+    }
+  }
+}
+
+///|
+test "weak: generic thread boundary requirements distinguish method parameters and checked containers" {
+  wk_ok(
+    "a Channel constructor does not reject a closure element",
+    #|fn make[T](_sample : T) -> Unit {
+    #|  let ch : Channel[T] = Channel::new(1)
+    #|  ignore(ch)
+    #|}
+    #|fn caller(h : Strong[Int]) -> Unit { make(fn() -> Unit { ignore(h.get()) }) }
+    + "\n",
+  )
+  let src =
+    #|struct Helper { i : Int }
+    #|fn Helper::put[T, U](self : Helper, sample : T, local : U) -> Unit {
+    #|  let item : Option[T] = None
+    #|  let _ = Mutex::new(move item)
+    #|}
+    #|fn ok(helper : Helper, h : Strong[Int]) -> Unit { helper.put(1, h) }
+    #|fn bad(helper : Helper, h : Strong[Int]) -> Unit { helper.put(h, 1) }
+    + "\n"
+  wk_one("generic method", src, "E_NOT_SEND", 7, "type argument `T` crosses a thread boundary")
+}
+
+///|
+test "weak: generic thread boundary through implicit equality calls and stubs" {
+  let before =
+    #|pub struct Box[T] { value : T }
+    #|impl[T] Eq for Box[T] {
+    #|  fn equal(self : Box[T], other : Box[T]) -> Bool { true }
+    #|}
+    #|pub struct Outer1[U] { value : U }
+    #|impl[U : Eq] Eq for Outer1[U] {
+    #|  fn equal(self : Outer1[U], other : Outer1[U]) -> Bool { self.value == other.value }
+    #|}
+    #|pub struct Outer2[U] { value : U }
+    #|impl[U : Eq] Eq for Outer2[U] {
+    #|  fn equal(self : Outer2[U], other : Outer2[U]) -> Bool { self.value == other.value }
+    #|}
+    #|pub struct Tag { value : Int }
+    #|#into
+    #|pub fn Tag::from_eq[T : Eq](_x : T) -> Tag { Tag::{ value: 0 } }
+    #|pub fn same[T](x : T, y : T) -> Bool { x == y }
+    #|pub fn bound[T : Eq](x : T, y : T) -> Bool { x == y }
+    #|pub fn f1() -> Int { 1 }
+    #|pub fn f2() -> Int { 2 }
+    #|pub fn f3() -> Int { 3 }
+    #|pub fn f4() -> Int { 4 }
+    + "\n"
+  let after = before.replace("-> Bool { true }",
+    "-> Bool { let v : Option[T] = None; let _ = Mutex::new(move v); true }")
+  let initial = check_source_files_with_imports("dep", ["dep.pion"], [before], [], true)
+  let dep = check_source_files_with_imports("dep", ["dep.pion"], [after], [], true)
+  assert_true(dep.diagnostics.length() == 0, check_result_to_json(dep.diagnostics))
+  let sig = emit_pionsig_tc(dep.pkg, dep.tc)
+  assert_true(sig != emit_pionsig_tc(initial.pkg, initial.tc), sig)
+  assert_true(str_contains(sig, "// @pion-cross-param impl:Eq::Box::equal T=opaque"), sig)
+  assert_true(parse_pionsig(sig) is Ok(_), sig)
+  let consumer =
+    #|import "dep"
+    #|#derive(Eq)
+    #|struct Wrap { box : Option[dep::Box[Strong[Int]]] }
+    #|fn good(a : dep::Box[Int]) -> Bool { dep::same(a, a) }
+    #|fn eq(a : dep::Box[Strong[Int]]) -> Bool { a == a }
+    #|fn ne(a : dep::Box[Strong[Int]]) -> Bool { a != a }
+    #|fn search(a : Array[dep::Box[Strong[Int]]], v : dep::Box[Strong[Int]]) -> Bool { a.contains(v) }
+    #|fn nested(a : Wrap) -> Bool { a == a }
+    #|fn generic(a : dep::Box[Strong[Int]]) -> Bool { dep::same(a, a) }
+    #|fn bounded(a : dep::Box[Strong[Int]]) -> Bool { dep::bound(a, a) }
+    #|fn outer(a : dep::Outer1[dep::Box[Strong[Int]]]) -> Bool { dep::same(a, a) }
+    #|fn deeper(a : dep::Outer2[dep::Outer1[dep::Box[Strong[Int]]]]) -> Bool { a == a }
+    #|fn receive(into tag : dep::Tag) -> Int { tag.value }
+    #|fn converted(a : dep::Box[Strong[Int]]) -> Int { receive(a) }
+    + "\n"
+  for library in [dep, wk_cross_generic_stub(dep, [])] {
+    let app = check_source_files_with_imports("app", ["app.pion"], [consumer], [imported_pkg_new("dep", library.tc)], true)
+    let js = check_result_to_json(app.diagnostics)
+    assert_true(app.diagnostics.length() == 9, js)
+    for line in [5, 6, 7, 8, 9, 10, 11, 12, 14] {
+      let mut found = false
+      for d in app.diagnostics {
+        assert_true(d.code == "E_NOT_SEND" && d.line >= 5, js)
+        if d.line == line { found = true }
+      }
+      assert_true(found, js)
+    }
+  }
+}
+
+///|
+test "weak: generic thread boundary through implicit into and shared return types" {
+  let dep_src =
+    #|pub struct Tag { value : Int }
+    #|#into
+    #|pub fn Tag::from[T](_x : T) -> Tag {
+    #|  let v : Option[T] = None
+    #|  let _ = Mutex::new(move v)
+    #|  Tag::{ value: 0 }
+    #|}
+    #|pub fn make_chan[T](_s : T) -> Channel[T] { let ch = Channel::new(1); ch }
+    #|pub fn make_mutex_arr[T](_s : T) -> Mutex[Array[T]] { let m = Mutex::new([]); m }
+    #|pub fn f1() -> Int { 1 }
+    #|pub fn f2() -> Int { 2 }
+    #|pub fn f3() -> Int { 3 }
+    #|pub fn f4() -> Int { 4 }
+    + "\n"
+  let dep = check_source_files_with_imports("dep", ["dep.pion"], [dep_src], [], true)
+  assert_true(dep.diagnostics.length() == 0, check_result_to_json(dep.diagnostics))
+  let src =
+    #|import "dep"
+    #|fn take(into tag : dep::Tag) -> Int { tag.value }
+    #|fn good() -> Int { take(1) }
+    #|fn strong(h : Strong[Int]) -> Int { take(h) }
+    #|fn sc(s : Scope) -> Int { take(s) }
+    #|fn chan(h : Strong[Int]) -> Unit { let _ = dep::make_chan(h) }
+    #|fn mutex(h : Strong[Int]) -> Unit { let _ = dep::make_mutex_arr(h) }
+    + "\n"
+  for library in [dep, wk_cross_generic_stub(dep, [])] {
+    let app = check_source_files_with_imports("app", ["app.pion"], [src], [imported_pkg_new("dep", library.tc)], true)
+    let js = check_result_to_json(app.diagnostics)
+    assert_true(app.diagnostics.length() == 4, js)
+    for d in app.diagnostics {
+      assert_true((d.line == 5 && d.code == "E_SCOPE_ESCAPE") ||
+        ((d.line == 4 || d.line == 6 || d.line == 7) && d.code == "E_NOT_SEND"), js)
+    }
+  }
+}
+
+///|
+test "weak: generic thread boundary visits repeated and growing nominal types" {
+  let src =
+    #|struct Grow[T] { tail : Option[Grow[Array[T]]] }
+    #|struct Leaf[T] { value : Mutex[T] }
+    #|struct Diamond[T] { left : Leaf[T], right : Leaf[T] }
+    #|fn inspect[T](tree : Grow[T], both : Diamond[T]) -> Unit { () }
+    + "\n"
+  let cr = check_source_files_with_imports("graph", ["graph.pion"], [src], [], true)
+  let js = check_result_to_json(cr.diagnostics)
+  assert_true(cr.diagnostics.length() == 0, js)
+  match cr.tc.fns.get("inspect") {
+    Some(f) => {
+      let ps = cr.tc.cross_params.get(span_key(f.decl.span)).unwrap_or([])
+      assert_true(ps.length() == 1 && ps[0].name == "T" && !ps[0].opaque, "expected a visible-handle restriction for T")
+    }
+    None => assert_true(false, "missing inspect")
+  }
+}

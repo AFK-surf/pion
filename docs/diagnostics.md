@@ -278,7 +278,7 @@ Mutex: a bare `m.lock()` on a `Mutex[T]` whose `T` is `!Send` (a mutable referen
 - For a function parameter `f` called with the guarded value (`m.with_lock(fn(v) { f(v) })`), or passed as the callback itself (`m.with_lock(f)`), call a named function in a closure literal (`m.with_lock(fn(v) { helper(v) })`), or use a trait-bounded type parameter instead of a function value or `dyn Trait`. `m.with_lock(f)` stays legal when the payload is `Send`.
 - For a trait method or `==` that keeps its argument in a mutable top-level `let`, reported where a generic function that locks is used with that type, keep a `Send` snapshot there instead.
 - For a function that keeps its argument in a mutable top-level `let`, keep a `Send` snapshot there instead.
-- For a generic channel sender or mutex writer, perform the transfer where the payload type is known to be `Send` or use a payload that is independently proven to be uniquely owned.
+- For a generic channel sender or mutex writer, perform the transfer where the payload type is known to be `Send` or use a payload that is independently proven to be uniquely owned. If the type argument contains a `Strong` or `Weak`, keep it on its original thread and pass plain data such as an ID to the generic call.
 - For a value derived from a mutable `#thread_local` binding, compute `Send` data before the transfer or read the binding on the receiving thread.
 
 `pionc check --fix` can migrate a nonempty same-block pair on a stable path, with the `let v = m.lock()` and `m.unlock(...)` statements each on its own line.

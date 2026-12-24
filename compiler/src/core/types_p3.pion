@@ -2648,7 +2648,7 @@ fn check_move_arg(tc : TypeChecker, env : Env, e : Expr, p : Param, formal : Ty,
     // `Strong` / `Weak` stay on their thread even when uniquely owned.
     let c = match t {
       TFn(_, _) => expr_cross_class(tc, env, e, t)
-      _ => ty_cross_class(tc, t, false, Map([]))
+      _ => boundary_ty_cross_class(tc, t)
     }
     if check_cross_class(tc, c, t, expr_span(e), "cannot pass this value to " + what) { return }
   }
@@ -4956,6 +4956,7 @@ struct IntoCandidate {
   conv : IntoConv
   display_name : String
   finfo : Option[FnInfo]
+  subst : Map[String, Ty]
 }
 
 ///|
@@ -5223,6 +5224,7 @@ fn resolve_into_conversion_impl(
                         },
                         display_name: mk,
                         finfo: Some(fi),
+                        subst: subst,
                       }
                       if is_bare_tparam {
                         tier2.push(cand)
@@ -5294,6 +5296,7 @@ fn resolve_into_conversion_impl(
                         },
                         display_name: mk,
                         finfo: Some(fi),
+                        subst: subst,
                       })
                     }
                   }
@@ -5322,6 +5325,7 @@ fn resolve_into_conversion_impl(
             },
             display_name: "String::as_view",
             finfo: None,
+            subst: tc.empty_ty_map,
           })
         _ => ()
       }
@@ -5337,6 +5341,7 @@ fn resolve_into_conversion_impl(
             },
             display_name: "Bytes::as_view",
             finfo: None,
+            subst: tc.empty_ty_map,
           })
         _ => ()
       }
@@ -5352,6 +5357,7 @@ fn resolve_into_conversion_impl(
             },
             display_name: "ImmBytes::as_view",
             finfo: None,
+            subst: tc.empty_ty_map,
           })
         _ => ()
       }
@@ -5363,7 +5369,21 @@ fn resolve_into_conversion_impl(
   if chosen_tier.length() == 1 {
     let c = chosen_tier[0]
     match c.finfo {
-      Some(fi) => tc_check_verify_callee(tc, env, fi.decl, c.display_name, sp)
+      Some(fi) => {
+        tc_check_verify_callee(tc, env, fi.decl, c.display_name, sp)
+        if fi.decl.type_params.length() > 0 {
+          tc_push_eq_uses(tc, env, fi.decl, c.display_name, c.subst, sp)
+          tc_check_scope_targs(tc, fi.decl.type_params, c.subst, sp, c.display_name)
+          for bound in fi.decl.type_bounds {
+            if str_arr_contains(bound.traits, "@builtin:Eq") || str_arr_contains(bound.traits, "Eq") {
+              match c.subst.get(bound.param) {
+                Some(t) => tc_record_custom_eq_cross_uses(tc, env.fn_key, t, sp)
+                None => ()
+              }
+            }
+          }
+        }
+      }
       None => ()
     }
     return IntoResolveResult::{ conv: Some(c.conv), errored: false, available_hint: "" }
@@ -5745,6 +5765,7 @@ fn tc_check_type_bounds(
               }
               let disp_tr = display_trait_name(req_tr)
               if req_tr == "@builtin:Eq" {
+                tc_record_custom_eq_cross_uses(tc, env.fn_key, concrete_ty, sp)
                 let eq_tps : Array[String] = []
                 collect_eq_tparams_in_ty(tc, concrete_ty, eq_tps, Map([]))
                 let mut eti = 0
@@ -8688,7 +8709,10 @@ fn check_binary_combine(
       }
       match op_ty {
         TError | TNever => ()
-        _ => tc_let_infer_set(tc, sp, LI_TAG_EQ_OP, op_ty)
+        _ => {
+          tc_let_infer_set(tc, sp, LI_TAG_EQ_OP, op_ty)
+          tc_record_custom_eq_cross_uses(tc, env.fn_key, op_ty, sp)
+        }
       }
       if env.fn_key != "" && env.type_params.length() > 0 && (ty_has_tparam(lty) || ty_has_tparam(rty)) {
         let tps : Array[String] = []

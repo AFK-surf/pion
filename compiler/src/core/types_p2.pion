@@ -571,6 +571,54 @@ fn resolve_eq_uses(tc : TypeChecker) -> Unit {
     }
     v_rounds = v_rounds + 1
   }
+  if tc.cross_param_keys.length() > 0 {
+    // Expand only the original use sites. An implicit call is an edge to the
+    // implementation, not another occurrence of a source equality operation.
+    let original_uses = tc.eq_uses.length()
+    let mut j = 0
+    while j < original_uses {
+      let u = tc.eq_uses[j]
+      if eq_tparams_has(tc, u.callee_key, u.tparam) {
+        tc_record_custom_eq_cross_uses(tc, u.caller_key, u.concrete, u.span)
+      }
+      j = j + 1
+    }
+    let mut cross_changed = true
+    while cross_changed {
+      cross_changed = false
+      for u in tc.eq_uses {
+        if u.caller_key != "" && ty_has_tparam(u.concrete) {
+          match cross_param_at_call(tc, u) {
+            Some(param) => {
+              let ps : Array[CrossParam] = []
+              let _ = ty_cross_class(tc, u.concrete, false, Map([]), params=Some(ps), opaque=param.opaque)
+              if cross_params_add(tc, u.caller_key, ps) { cross_changed = true }
+            }
+            None => ()
+          }
+        }
+      }
+    }
+    let reported : Map[String, Bool] = Map([])
+    for u in tc.eq_uses {
+      // Scope type arguments are diagnosed at the instantiation itself by
+      // tc_check_scope_targs; avoid repeating that diagnostic after Pass 3.
+      if ty_has_unresolved(u.concrete) || ty_holds_scope(u.concrete) { continue }
+      match cross_param_at_call(tc, u) {
+        Some(param) => {
+          let c = ty_cross_class(tc, u.concrete, u.caller_key != "", Map([]))
+          if c == CROSS_HANDLE || (c == CROSS_OPAQUE && param.opaque) {
+            let key = span_key(u.span) + "\n" + u.callee_key + "\n" + u.tparam + "\n" + tc_eq_ty_key(u.concrete)
+            if !reported.contains(key) && check_cross_class(tc, c, u.concrete, u.span,
+              "cannot instantiate `" + u.callee_name + "`: type argument `" + u.tparam + "` crosses a thread boundary") {
+              reported.set(key, true)
+            }
+          }
+        }
+        None => ()
+      }
+    }
+  }
   let mut o_changed = true
   let mut o_rounds = 0
   while o_changed && o_rounds < max_rounds {
@@ -8451,6 +8499,7 @@ fn infer_refine_binding(tc : TypeChecker, env : Env, name : String, new_ty : Ty)
       let key = span_idx_lookup_base(tc.span_idx, b.decl_span)
       if b.decl_span.line > 0 && key >= 0L && tc.infer_pending.contains(key) {
         let new_ty = tc_check_scope_local(tc, new_ty, b.is_mut, b.decl_span, name)
+        check_shared_containers_in_ty(tc, new_ty, b.decl_span, Map([]))
         tc.infer_pending.remove(key)
         tc.let_infer.set(key, new_ty)
         env.sc.binds[slot] = VarBinding::{
