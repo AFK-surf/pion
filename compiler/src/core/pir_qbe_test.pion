@@ -13976,3 +13976,373 @@ test "pir_const_val_struct_live_exec" {
   let f_miss = pir_cv_upd_float_neg0(-0.0, 0.0f, true)
   assert_true(f_miss.b == 0.0f && 1.0f / f_miss.b > 0.0f && 1.0 / f_miss.a < 0.0, "float +0.0f miss")
 }
+
+///|
+fn pir_test_arr_new_reg(body : String) -> String {
+  let needle = " =l call $pion_arr_new(l 0, w 0)"
+  let idx = body.index_of(needle)
+  if idx <= 0 {
+    return ""
+  }
+  let mut start = idx - 1
+  while start >= 0 && slice_str(body, start, start + 1) != "\n" && slice_str(body, start, start + 1) != " " {
+    start = start - 1
+  }
+  slice_str(body, start + 1, idx)
+}
+
+///|
+test "imported_default_arg_scope_isolates_infer_maps" {
+  // All packages use "lib.pion" with colliding line:col coordinates so any
+  // un-isolated inference or side table in ImportedDefaultArgScope overwrites or
+  // leaks into pkgB.tc and miscompiles or misdiagnoses pkgB.
+  let pkg_a_src =
+    #|pub fn tag_id[T](x : T, y~ : Int = 0) -> T { x }
+    #|pub fn make_pending[T]() -> Array[T] { [] }
+    #|pub fn make_xy[X, Y](x : X) -> Array[Y] { [] }
+    #|pub fn call_cb[T](cb : ((T) -> Int) -> Int, x : T) -> Int { cb(fn(_ : T) { 1 }) }
+    #|pub struct BoxA { pub k : Int }
+    #|pub fn def_arr(n : Int = {
+    #|  let v = []
+    #|  v.push("s")
+    #|  v.length()
+    #|}) -> Int { n }
+    #|// pad 11
+    #|pub trait PingA { fn ping(self) -> Int }
+    #|pub fn def_clo(f : (String) -> Int =
+    #|  fn(s) {
+    #|    s.length()
+    #|  }
+    #|) -> Int { f("ok") }
+    #|// pad 18
+    #|pub struct ImplA { pub x : Int }
+    #|pub fn def_shift(n : Int64 = {
+    #|  let s = 1L << 2L
+    #|  s
+    #|}) -> Int64 { n }
+    #|impl PingA for ImplA { fn ping(self) -> Int { self.x } }
+    #|pub fn def_targs(s : String = {
+    #|  let r = tag_id("s", y=1)
+    #|  r
+    #|}) -> Int { s.length() }
+    #|// pad 29
+    #|pub fn def_pending(n : Int = {
+    #|  let p = make_pending()
+    #|  p.push("s")
+    #|  p.length()
+    #|}) -> Int { n }
+    #|// pad 35
+    #|pub fn def_clo_arr(n : Int = call_cb(
+    #|  fn(s) {
+    #|    s("a")
+    #|  },
+    #|  "z",
+    #|)) -> Int { n }
+    #|// pad 42
+    #|pub fn BoxA::m_def(self : BoxA, n : Int = {
+    #|  let w = []
+    #|  w.push("m")
+    #|  w.length()
+    #|}) -> Int { self.k + n }
+    #|pub fn def_leak(n : Int = {
+    #|  let z = []
+    #|  z.push("leak")
+    #|  let _ = tag_id("leak", y=1)
+    #|  let _ = 1L << 3L
+    #|  let g : (String) -> Int = fn(t) { t.length() }
+    #|  z.length() + g("x")
+    #|}) -> Int { n }
+    #|pub fn def_gcall_ok(n : Int = {
+    #|  let p = make_xy(1)
+    #|  p.push("s")
+    #|  p.length()
+    #|}) -> Int { n }
+    #|pub fn def_cap(n : Int = {
+    #|  let f = fn() { 1 }
+    #|  f()
+    #|}) -> Int { n }
+    #|pub fn def_mut2(n : Int = {
+    #|  let mut m2 = 1
+    #|  let g = fn() { m2 = 2; m2 }
+    #|  g()
+    #|}) -> Int { n }
+    #|pub fn def_cross(n : Int = {
+    #|  let s = Strong::new(1)
+    #|  let h = fn() { s.get() }
+    #|  h()
+    #|}) -> Int { n }
+    #|pub fn def_dyn(n : Int = {
+    #|  let d : dyn PingA = ImplA::{ x: 1 }
+    #|  d.ping()
+    #|}) -> Int { n }
+    #|pub fn def_inner(k : Int = {
+    #|  let qi = []
+    #|  qi.push("inner")
+    #|  qi.length()
+    #|}) -> Int { k }
+  let pkg_c_src =
+    #|import "pkgA"
+    #|pub fn def_outer(n : Int = {
+    #|  pkgA::def_inner()
+    #|}) -> Int { n }
+  let pkg_b_src =
+    #|import "pkgA"
+    #|import "pkgC"
+    #|pub fn tag_id[T](x : T, y~ : Int = 0) -> T { x }
+    #|pub fn make_pending[T]() -> Array[T] { [] }
+    #|pub fn id1[T](x : T) -> T { x }
+    #|pub fn pkgb_arr(x : Int64) -> Array[Int64] {
+    #|  let v = []
+    #|  v.push(x)
+    #|  let _ = pkgA::def_arr()
+    #|  v
+    #|}
+    #|pub fn call_cb[T](cb : ((T) -> Int) -> Int, x : T) -> Int { cb(fn(_ : T) { 1 }) }
+    #|pub fn pkgb_clo() -> Int64 { let f : (Int64) -> Int64 =
+    #|  fn(x) {
+    #|    x + 1L
+    #|  }
+    #|  let _ = pkgA::def_clo()
+    #|  f(41L)
+    #|}
+    #|pub fn pkgb_shift() -> Int {
+    #|  let s =  1 << 2
+    #|  let _ = pkgA::def_shift()
+    #|  s
+    #|}
+    #|pub fn pkgb_targs() -> Int64 {
+    #|  let r = tag_id(1L, y=1)
+    #|  let _ = pkgA::def_targs()
+    #|  r
+    #|}
+    #|pub fn pkgb_pending(x : Int64) -> Int {
+    #|  let p = make_pending()
+    #|  let _ = pkgA::def_pending()
+    #|  p.push(x)
+    #|  p.length()
+    #|}
+    #|pub fn pkgb_refine() -> Int { call_cb(
+    #|  fn(x) {
+    #|    let _ = pkgA::def_clo_arr()
+    #|    x(1L)
+    #|  },
+    #|  1L,
+    #|) }
+    #|pub fn pkgb_meth_arr(x : Int64) -> Array[Int64] {
+    #|  let w = []
+    #|  w.push(x)
+    #|  let _ = pkgA::BoxA::{ k: 1 }.m_def()
+    #|  let _ = pkgA::def_leak()
+    #|  w
+    #|}
+    #|pub struct BoxB { pub x : Int }
+    #|pub fn BoxB::ping(self : BoxB) -> Int { self.x }
+    #|// pad 52
+    #|// pad 53
+    #|// pad 54
+    #|// pad 55
+    #|pub fn pkgb_gcall_ok() -> Int64 {
+    #|  let v =     id1(1L)
+    #|  let _ = pkgA::def_gcall_ok()
+    #|  v
+    #|}
+    #|pub fn pkgb_cap() -> Int { let mut m = 1; let _ = pkgA::def_cap()
+    #|  let f = fn() { m = 2; m }
+    #|  f() }
+    #|// pad 64
+    #|pub fn pkgb_mut2() -> Int {
+    #|  let mut m2 = 1
+    #|  let _ = pkgA::def_mut2(); m2 = m2 + 1
+    #|  m2
+    #|}
+    #|// pad 70
+    #|pub fn pkgb_cross() -> Int { let _s = Strong::new(0)
+    #|  let h = fn() { 42 }
+    #|  let _ = pkgA::def_cross()
+    #|  let _m = Mutex::new(h); 42 }
+    #|// pad 75
+    #|pub fn pkgb_dyn() -> Int { let b = BoxB::{ x: 2 }; let r = pkgA::def_dyn()
+    #|  b.ping() + r }
+    #|// pad 78
+    #|pub fn pkgb_nest(x : Int64) -> Array[Int64] {
+    #|  let qo = []
+    #|  qo.push(x)
+    #|  let _ = pkgC::def_outer()
+    #|  qo
+    #|}
+  let cr_a = check_source_files_with_imports("pkgA", ["lib.pion"], [pkg_a_src], [], true)
+  assert_true(cr_a.diagnostics.length() == 0, "pkgA: " + check_result_to_json(cr_a.diagnostics))
+  let cr_c = check_source_files_with_imports(
+    "pkgC",
+    ["lib.pion"],
+    [pkg_c_src],
+    [imported_pkg_new("pkgA", cr_a.tc)],
+    true,
+  )
+  assert_true(cr_c.diagnostics.length() == 0, "pkgC: " + check_result_to_json(cr_c.diagnostics))
+  let cr_b = check_source_files_with_imports(
+    "pkgB",
+    ["lib.pion"],
+    [pkg_b_src],
+    [imported_pkg_new("pkgA", cr_a.tc), imported_pkg_new("pkgC", cr_c.tc)],
+    true,
+  )
+  assert_true(cr_b.diagnostics.length() == 0, "pkgB: " + check_result_to_json(cr_b.diagnostics))
+
+  // Check pkgB.tc inference maps directly: no overwrite at colliding coords,
+  // and no leaked entries from pkgA's non-overlapping def_leak default arg.
+  let sp_arr = span_new("lib.pion", 7, 3)
+  match tc_let_infer_get(cr_b.tc, sp_arr, LI_TAG_BARE) {
+    Some(t) => assert_true(ty_to_string(t) == "Array[Int64]", "let_infer overwritten: " + ty_to_string(t))
+    None => assert_true(false, "let_infer missing at lib.pion:7:3")
+  }
+  let sp_meth_arr = span_new("lib.pion", 44, 3)
+  match tc_let_infer_get(cr_b.tc, sp_meth_arr, LI_TAG_BARE) {
+    Some(t) => assert_true(ty_to_string(t) == "Array[Int64]", "method default arg overwrote let_infer: " + ty_to_string(t))
+    None => assert_true(false, "let_infer missing at lib.pion:44:3")
+  }
+  let sp_nest_arr = span_new("lib.pion", 80, 3)
+  match tc_let_infer_get(cr_b.tc, sp_nest_arr, LI_TAG_BARE) {
+    Some(t) => assert_true(ty_to_string(t) == "Array[Int64]", "nested default arg overwrote let_infer: " + ty_to_string(t))
+    None => assert_true(false, "let_infer missing at lib.pion:80:3")
+  }
+  let sp_clo = span_new("lib.pion", 14, 3)
+  match tc_closure_infer_get(cr_b.tc, sp_clo) {
+    Some(t) => assert_true(ty_to_string(t) == "(Int64) -> Int64", "closure_infer overwritten: " + ty_to_string(t))
+    None => assert_true(false, "closure_infer missing at lib.pion:14:3")
+  }
+  let sp_shift = span_new("lib.pion", 21, 14)
+  let shift_base = span_idx_lookup_base(cr_b.tc.span_idx, sp_shift)
+  assert_true(shift_base >= 0L, "shift_base missing")
+  match cr_b.tc.shift_rhs_infer.get(shift_base) {
+    Some(t) => assert_true(ty_to_string(t) == "Int", "shift_rhs_infer overwritten: " + ty_to_string(t))
+    None => assert_true(false, "shift_rhs_infer missing at lib.pion:21:14")
+  }
+  match cr_b.tc.let_infer_targs.get("lib.pion:26:17#targs:tag_id") {
+    Some(t) => assert_true(ty_to_string(t) == "(Int64)", "let_infer_targs overwritten: " + ty_to_string(t))
+    None => assert_true(false, "let_infer_targs missing at lib.pion:26:17")
+  }
+  let sp_pending_call = span_new("lib.pion", 31, 23)
+  match tc_let_infer_get(cr_b.tc, sp_pending_call, LI_TAG_GCALL) {
+    Some(t) => assert_true(ty_to_string(t) == "(Int64)", "LI_TAG_GCALL overwritten: " + ty_to_string(t))
+    None => assert_true(false, "LI_TAG_GCALL missing at lib.pion:31:23")
+  }
+  let sp_leak_let = span_new("lib.pion", 49, 3)
+  assert_true(tc_let_infer_get(cr_b.tc, sp_leak_let, LI_TAG_BARE).is_none(), "pkgA let_infer leaked into pkgB")
+  assert_true(!cr_b.tc.let_infer_targs.contains("lib.pion:51:17#targs:tag_id"), "pkgA let_infer_targs leaked into pkgB")
+  let sp_leak_shift = span_new("lib.pion", 52, 14)
+  let leak_shift_base = span_idx_lookup_base(cr_b.tc.span_idx, sp_leak_shift)
+  assert_true(leak_shift_base < 0L || !cr_b.tc.shift_rhs_infer.contains(leak_shift_base), "pkgA shift_rhs_infer leaked into pkgB")
+  let sp_leak_clo = span_new("lib.pion", 53, 29)
+  assert_true(tc_closure_infer_get(cr_b.tc, sp_leak_clo).is_none(), "pkgA closure_infer leaked into pkgB")
+  assert_true(cr_b.tc.infer_pending.length() == 0, "infer_pending leaked")
+  assert_true(cr_b.tc.infer_pending_inits.length() == 0, "infer_pending_inits leaked")
+  assert_true(cr_b.tc.closure_param_refine.length() == 0, "closure_param_refine leaked")
+
+  // P1 #2: closure_capture_names and mut_captured_lets must not be poisoned or overwritten.
+  let cap_m_base = span_idx_lookup_base(cr_b.tc.span_idx, span_new("lib.pion", 61, 28))
+  assert_true(cap_m_base >= 0L, "cap_m_base missing")
+  match cr_b.tc.mut_captured_lets.get(cap_m_base) {
+    Some(v) => assert_true(v, "pkgb_cap mut_captured_lets must be true")
+    None => assert_true(false, "pkgb_cap mut_captured_lets missing")
+  }
+  let cap_fn_base = span_idx_lookup_base(cr_b.tc.span_idx, span_new("lib.pion", 62, 11))
+  assert_true(cap_fn_base >= 0L, "cap_fn_base missing")
+  match cr_b.tc.closure_capture_names.get(cap_fn_base) {
+    Some(names) => assert_true(names.length() == 1 && names[0] == "m", "closure_capture_names poisoned: expected [m]")
+    None => assert_true(false, "closure_capture_names missing at lib.pion:62:11")
+  }
+  let mut2_base = span_idx_lookup_base(cr_b.tc.span_idx, span_new("lib.pion", 66, 3))
+  assert_true(mut2_base >= 0L, "mut2_base missing")
+  match cr_b.tc.mut_captured_lets.get(mut2_base) {
+    Some(v) => assert_true(!v, "pkgb_mut2 mut_captured_lets overwritten to true")
+    None => assert_true(false, "pkgb_mut2 mut_captured_lets missing")
+  }
+
+  // P1 #3: closure_cross must keep CROSS_PLAIN (0) when pkgA binds a Strong handle at same coord.
+  let cross_base = span_idx_lookup_base(cr_b.tc.span_idx, span_new("lib.pion", 72, 3))
+  assert_true(cross_base >= 0L, "cross_base missing")
+  match cr_b.tc.closure_cross.get(cross_base) {
+    Some(cls) => assert_true(cls == 0, "closure_cross overwritten: " + cls.to_string())
+    None => assert_true(false, "closure_cross missing at lib.pion:72:3")
+  }
+
+  // P1 #4: dyn_method_calls must not leak pkgA's dyn PingA call into pkgB.
+  assert_true(cr_b.tc.dyn_method_calls.length() == 0, "dyn_method_calls leaked into pkgB")
+
+  // P1 #1: pkgA's pending generic calls / unresolved closures must not leak into pkgB.
+  let mut pgi = 0
+  while pgi < cr_b.tc.pending_gcalls.length() {
+    let pg = cr_b.tc.pending_gcalls[pgi]
+    assert_true(pg.fn_name != "make_xy", "pkgA pending_gcalls make_xy leaked into pkgB")
+    pgi = pgi + 1
+  }
+  assert_true(cr_b.tc.unres_closures.length() == 0, "unres_closures leaked into pkgB")
+
+  // P1 #1 (negative preservation): genuinely missing type param / unres closure in
+  // pkgA's default arg must still emit E_MISSING_TYPE for pkgA, never blaming pkgB's id1.
+  let pkg_a_bad_src =
+    #|pub fn make_xy[X, Y](x : X) -> Array[Y] { [] }
+    #|pub fn def_gcall_bad(n : Int = {
+    #|  let _ = 0
+    #|  let _ = make_xy(1).length()
+    #|  0
+    #|}) -> Int { n }
+    #|pub fn def_clo_bad(n : Int = {
+    #|  let u = fn() { [] }
+    #|  let _ = u
+    #|  0
+    #|}) -> Int { n }
+  let pkg_b_bad_src =
+    #|import "pkgA"
+    #|pub fn id1[T](x : T) -> T { x }
+    #|pub fn pkgb_id1() -> Int64 {
+    #|  let v =     id1(1L)
+    #|  let _ = pkgA::def_gcall_bad()
+    #|  let _ = pkgA::def_clo_bad()
+    #|  v
+    #|}
+  let cr_a_bad = check_source_files_with_imports("pkgA", ["lib.pion"], [pkg_a_bad_src], [], true)
+  let cr_b_bad = check_source_files_with_imports(
+    "pkgB",
+    ["lib.pion"],
+    [pkg_b_bad_src],
+    [imported_pkg_new("pkgA", cr_a_bad.tc)],
+    true,
+  )
+  let mut saw_make_xy_err = false
+  let mut saw_clo_err = false
+  let mut saw_id1_err = false
+  let mut di = 0
+  while di < cr_b_bad.diagnostics.length() {
+    let d = cr_b_bad.diagnostics[di]
+    if d.code == "E_MISSING_TYPE" {
+      if str_contains(d.message, "make_xy") {
+        saw_make_xy_err = true
+      }
+      if str_contains(d.message, "closure") {
+        saw_clo_err = true
+      }
+      if str_contains(d.message, "id1") {
+        saw_id1_err = true
+      }
+    }
+    di = di + 1
+  }
+  assert_true(saw_make_xy_err, "expected E_MISSING_TYPE for pkgA make_xy preserved: " + check_result_to_json(cr_b_bad.diagnostics))
+  assert_true(saw_clo_err, "expected E_MISSING_TYPE for pkgA unresolved closure preserved: " + check_result_to_json(cr_b_bad.diagnostics))
+  assert_true(!saw_id1_err, "pkgB id1 must not be blamed for pkgA default arg: " + check_result_to_json(cr_b_bad.diagnostics))
+
+  // End-to-end emit_qbe check: Array[Int64] must keep elem_kind=0 and emit zero pion_rc_inc,
+  // matched by SSA dataflow from pion_arr_new to pion_arr_push.
+  let ssa = emit_qbe_package_with_tc_target(cr_b.pkg, cr_b.tc, true, "").ssa
+  for fn_sym in ["$pion_pkg_pkgB_fn_pkgb_arr(", "$pion_pkg_pkgB_fn_pkgb_pending(", "$pion_pkg_pkgB_fn_pkgb_meth_arr(", "$pion_pkg_pkgB_fn_pkgb_nest("] {
+    let body = pir_test_extract_fn_ssa(ssa, fn_sym)
+    assert_true(body.length() > 0, fn_sym + " missing from SSA:\n" + ssa)
+    let reg = pir_test_arr_new_reg(body)
+    assert_true(reg.length() > 1, fn_sym + " must emit %r =l call $pion_arr_new(l 0, w 0):\n" + body)
+    assert_true(body.contains("call $pion_arr_push(l " + reg + ", "), fn_sym + " must emit $pion_arr_push on " + reg + ":\n" + body)
+    assert_true(!body.contains("$pion_rc_inc"), fn_sym + " must not emit $pion_rc_inc:\n" + body)
+    assert_true(!body.contains("call $pion_arr_push_owned(l " + reg + ","), fn_sym + " must not emit $pion_arr_push_owned on " + reg + ":\n" + body)
+  }
+}
