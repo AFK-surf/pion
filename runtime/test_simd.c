@@ -322,6 +322,12 @@ static void run_oob_case(int id) {
         case 78: g_exp_idx = 65; g_exp_len = 64; (void)pion_simd_count_chars_bytes(&bd, 65, 65); break;
         case 79: g_exp_idx = 2; g_exp_len = 64; (void)pion_simd_count_chars_bytes(&bd, 3, 2); break;
         case 80: g_exp_idx = 65; g_exp_len = 64; (void)pion_simd_count_chars_bytes(&bd, 64, 65); break;
+        case 81: g_exp_idx = 9; g_exp_len = 0; (void)pion_simd_find_range_bytes(NULL, 9, 9, NULL, 1, 1); break;
+        case 82: g_exp_idx = 65; g_exp_len = 64; (void)pion_simd_find_range_bytes(&bd, 0, 65, &bd, -1, 1); break;
+        case 83: g_exp_idx = -1; g_exp_len = 64; (void)pion_simd_find_range_bytes(&bd, 5, 5, &bd, -1, 1); break;
+        case 84: g_exp_idx = 2; g_exp_len = 64; (void)pion_simd_find_range_bytes(&bd, 0, 1, &bd, 3, 2); break;
+        case 85: g_exp_idx = 65; g_exp_len = 64; (void)pion_simd_find_range_bytes(&bd, 0, 64, &bd, 65, 65); break;
+        case 86: g_exp_idx = 4; g_exp_len = 0; (void)pion_simd_find_range_bytes(&bd, 0, 64, NULL, 4, 5); break;
         default: fprintf(stderr, "FAIL: unknown oob case %d\n", id); _Exit(96);
     }
     fprintf(stderr, "FAIL: expected OOB panic for case %d\n", id);
@@ -1120,6 +1126,15 @@ static void sb_check_sub(int level, PionBytes *hb, void *hs, int32_t s, int32_t 
     if (got != want) sb_fail("find_bytes", level, got, want, e - s, m);
     got = pion_simd_find_str(hs, s, e, sb_mkstr(nstore, nd, m));
     if (got != want) sb_fail("find_str", level, got, want, e - s, m);
+    /* The needle as a range of a larger buffer, with other bytes on both sides. */
+    int32_t at = 1 + (m + e) % 9;
+    uint8_t *nr = (uint8_t *)nstore;
+    memset(nr, 0xEE, (size_t)at);
+    memcpy(nr + at, nd, (size_t)m);
+    nr[at + m] = 0xEE;
+    PionBytes rb = { at + m + 1, at + m + 1, nr };
+    got = pion_simd_find_range_bytes(hb, s, e, &rb, at, at + m);
+    if (got != want) sb_fail("find_range_bytes", level, got, want, e - s, m);
 }
 
 static void test_simd_bytes_parity(void) {
@@ -1131,7 +1146,7 @@ static void test_simd_bytes_parity(void) {
     enum { CAP = 4096 + 64 };
     static uint8_t hay[CAP];
     static int64_t hstore[CAP / 8 + 4];
-    static int64_t nstore[CAP / 8 + 4];
+    static int64_t nstore[CAP / 8 + 8];
     static uint8_t needle[CAP];
     static const int32_t lens[] = { 0, 1, 2, 3, 15, 16, 17, 31, 32, 33, 47, 63, 64, 65, 100, 257, 1000 };
     static const int32_t mlens[] = { 0, 1, 2, 3, 4, 7, 15, 16, 17, 31, 32, 33, 64 };
@@ -1665,7 +1680,7 @@ int main(int argc, char **argv) {
     pion_simd_fill_rgba8(&empty, 0, 0, 0x11223344u);
     pion_simd_fill_rgba8_bytes(&empty_b, 0, 0, 0x11223344u);
 
-    for (int id = 1; id <= 80; id++) {
+    for (int id = 1; id <= 86; id++) {
         check_oob_case(argv[0], id);
     }
 
