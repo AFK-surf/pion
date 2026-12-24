@@ -317,6 +317,11 @@ static void run_oob_case(int id) {
         case 73: g_exp_idx = 3; g_exp_len = 64; (void)pion_simd_cmp_bytes(&bd, 4, 3, &bd, 0, 1); break;
         case 74: g_exp_idx = -3; g_exp_len = 64; (void)pion_simd_cmp_bytes(&bd, -3, -2, &bd, 0, 1); break;
         case 75: g_exp_idx = 65; g_exp_len = 64; (void)pion_simd_cmp_bytes(&bd, 0, 64, &bd, 64, 65); break;
+        case 76: g_exp_idx = 7; g_exp_len = 0; (void)pion_simd_count_chars_bytes(NULL, 7, 8); break;
+        case 77: g_exp_idx = -1; g_exp_len = 64; (void)pion_simd_count_chars_bytes(&bd, -1, 3); break;
+        case 78: g_exp_idx = 65; g_exp_len = 64; (void)pion_simd_count_chars_bytes(&bd, 65, 65); break;
+        case 79: g_exp_idx = 2; g_exp_len = 64; (void)pion_simd_count_chars_bytes(&bd, 3, 2); break;
+        case 80: g_exp_idx = 65; g_exp_len = 64; (void)pion_simd_count_chars_bytes(&bd, 64, 65); break;
         default: fprintf(stderr, "FAIL: unknown oob case %d\n", id); _Exit(96);
     }
     fprintf(stderr, "FAIL: expected OOB panic for case %d\n", id);
@@ -1411,6 +1416,62 @@ static void test_simd_cmp_parity(void) {
     pion_simd_bytes_level = -1;
     printf("simd_{mismatch,cmp}_bytes parity: levels 0..%d, %ld checks\n", (int)top, checks);
 }
+static void count_check(int level, const uint8_t *p, int32_t start, int32_t n) {
+    PionBytes b = { start + n, start + n, (uint8_t *)(uintptr_t)p };
+    int32_t want = 0;
+    for (int32_t i = 0; i < n; i++) want += (p[start + i] & 0xC0) != 0x80;
+    int32_t got = pion_simd_count_chars_bytes(&b, start, start + n);
+    if (got != want) sb_fail("count_chars_bytes", level, got, want, start, n);
+}
+
+static void test_simd_count_chars_parity(void) {
+    static const uint8_t edges[] = { 0x00, 0x7F, 0x80, 0xBF, 0xC0, 0xFF };
+    static uint8_t big[40000];
+    static const uint8_t zeros[32];
+    PionBytes z = { 32, 32, (uint8_t *)(uintptr_t)zeros };
+    pion_simd_bytes_level = -1;
+    (void)pion_simd_count_chars_bytes(&z, 0, 32);
+    int32_t top = pion_simd_bytes_level < 0 ? 1 : pion_simd_bytes_level;
+    uint32_t seed = 0x27D4EB2Fu;
+    long checks = 0;
+    for (int32_t level = 0; level <= top; level++) {
+        pion_simd_bytes_level = level;
+        /* Each range ends exactly at the end of its heap block (ASan sees any overread). */
+        for (int32_t n = 0; n <= 300; n++) {
+            for (int32_t start = 0; start < 32; start++) {
+                uint8_t *p = (uint8_t *)malloc((size_t)(start + n) + (start + n == 0));
+                assert(p);
+                for (int32_t i = 0; i < start + n; i++) p[i] = (uint8_t)rng_next(&seed);
+                count_check(level, p, start, n);
+                for (int32_t i = 0; i < start; i++) p[i] = 0x80;
+                for (int32_t i = start; i < start + n; i++) p[i] = edges[rng_next(&seed) % 6u];
+                count_check(level, p, start, n);
+                free(p);
+                checks += 2;
+            }
+            /* One byte that differs from all the others, at every position. */
+            for (int32_t at = 0; at < n; at++) {
+                memset(big, 0x80, (size_t)n);
+                big[at] = 0xC0;
+                count_check(level, big, 0, n);
+                memset(big, 0x7F, (size_t)n);
+                big[at] = 0xBF;
+                count_check(level, big, 0, n);
+                checks += 2;
+            }
+        }
+        /* Long runs of one value: the 8-bit lanes must not wrap (255 blocks each). */
+        for (int e = 0; e < 6; e++) {
+            memset(big, edges[e], sizeof big);
+            for (int32_t n = 255 * 16 - 1; n <= (int32_t)sizeof big; n += n < 255 * 16 + 33 ? 1 : 997) {
+                count_check(level, big, (int32_t)sizeof big - n, n);
+                checks++;
+            }
+        }
+    }
+    pion_simd_bytes_level = -1;
+    printf("simd_count_chars_bytes parity: levels 0..%d, %ld checks\n", (int)top, checks);
+}
 
 extern int32_t pion_simd_crc32_level;
 extern int32_t pion_simd_crc32c_level;
@@ -1604,7 +1665,7 @@ int main(int argc, char **argv) {
     pion_simd_fill_rgba8(&empty, 0, 0, 0x11223344u);
     pion_simd_fill_rgba8_bytes(&empty_b, 0, 0, 0x11223344u);
 
-    for (int id = 1; id <= 75; id++) {
+    for (int id = 1; id <= 80; id++) {
         check_oob_case(argv[0], id);
     }
 
@@ -1614,6 +1675,7 @@ int main(int argc, char **argv) {
     test_simd_bytes_parity();
     test_crc32();
     test_simd_cmp_parity();
+    test_simd_count_chars_parity();
     test_crc32c();
     printf("PASS test_simd (all 5 RGBA8 + P75-B i8/f32 + strip4 + f32v no-FMA kernels + byte/substring search + OOB/overlap parity)\n");
     return 0;

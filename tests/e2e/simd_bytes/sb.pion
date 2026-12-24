@@ -170,6 +170,46 @@ fn fill(b : Bytes, n : Int, alpha : Int, seed : FixedArray[UInt]) -> Unit {
   }
 }
 
+/// Characters of `b[s .. e)`: bytes outside `0x80 .. 0xBF`.
+fn count_ref(b : Bytes, s : Int, e : Int) -> Int {
+  let mut k = 0
+  for i in s..<e {
+    let v = b[i].to_int()
+    if v < 128 || v > 191 { k = k + 1 }
+  }
+  k
+}
+
+fn count_one(b : Bytes, s : Int, e : Int) -> Int {
+  let want = count_ref(b, s, e)
+  let got = simd_count_chars_bytes(b, s, e)
+  if got != want { fail("count_chars_bytes", got, want, s, e) }
+  got
+}
+
+/// Every operand type over the same text, cut anywhere, also inside a character.
+fn count_types(text : String, h0 : UInt) -> UInt {
+  let b = text.to_bytes()
+  let ib = b.to_imm()
+  let n = b.length()
+  let mut h = h0
+  for s in 0..<(n + 1) {
+    for e in s..<(n + 1) {
+      let want = count_one(b, s, e)
+      let got : FixedArray[Int] = [
+        simd_count_chars_bytes(ib, s, e), simd_count_chars_bytes(text, s, e),
+        simd_count_chars_bytes(b.view(s, e), 0, e - s), simd_count_chars_bytes(ib.view(s, n), 0, e - s),
+        simd_count_chars_bytes(text.view(0, n), s, e),
+      ]
+      for k in 0..<5 {
+        if got[k] != want { fail("count_chars_bytes operands " + k.to_string(), got[k], want, s, e) }
+      }
+      h = mix(h, want)
+    }
+  }
+  h
+}
+
 fn main(world : World) -> Unit {
   let digits = Bytes::new(9)
   for pos in 0..<9 {
@@ -454,5 +494,27 @@ fn main(world : World) -> Unit {
       cmp_types(a, oa, n, b, ob, n / 2)
     }
   }
+  // Character count: every length 0..100 at 19 offsets, random bytes, then one
+  // byte value repeated past the 255 blocks an 8-bit lane can hold.
+  for n in 0..<101 {
+    for s in 0..<19 {
+      let b = Bytes::new(s + n)
+      fill(b, s + n, 2, seed)
+      h = mix(h, count_one(b, s, s + n))
+      checks = checks + 1
+    }
+  }
+  let long = Bytes::new(16500)
+  let values : FixedArray[Int] = [0, 127, 128, 191, 192, 255]
+  for x in 0..<6 {
+    for i in 0..<16500 {
+      long[i] = values[x].to_byte()
+    }
+    for n in 0..<5 {
+      h = mix(h, count_one(long, 3 + n, 4090 + n * 3100))
+      checks = checks + 1
+    }
+  }
+  h = count_types("aé中🙂 plain ascii, naïve façade, 数一数字符 — ½ 🙂🙂 end", h)
   io_println(world, "SB_OK checks=" + checks.to_string() + " hash=" + h.to_string())
 }

@@ -1,17 +1,19 @@
 #!/bin/sh
 # End-to-end verification for the byte / substring search primitives
 # `simd_find_byte_{bytes,str}`, `simd_find_any2_{bytes,str}`, `simd_find_{bytes,str}`
-# and the range comparisons `simd_{mismatch,cmp}_bytes` (SPEC.md §4.2). Verifies:
+# and the range primitives `simd_{mismatch,cmp}_bytes` and `simd_count_chars_bytes`
+# (SPEC.md §4.2). Verifies:
 #   1. `sb.pion` (every result checked against a plain Pion loop: lengths
 #      0..257, three alignments, 2- / 4- / 256-letter alphabets, both byte
 #      extremes, needles of 0..64 bytes, periodic inputs that hand over to
 #      Two-Way; for the comparisons lengths 0..100 with a difference at every
-#      position and every operand type) prints the same hash on Native libpionrt_simd.a (release),
+#      position and every operand type; for the character count random and
+#      extreme bytes, and text cut at every byte) prints the same hash on Native libpionrt_simd.a (release),
 #      the Native QBE scalar fallback (PION_RT_SIMD_LIB=0), Native dev, and
 #      Wasm32 dev and --release.
 #   2. A bad range panics with pion_panic_oob before any read (libpionrt_simd.a
 #      and QBE fallback), and traps on Wasm32. Every operand type of the
-#      comparisons, views made in the call included, costs 0 allocations and 0 RC.
+#      range primitives, views made in the call included, costs 0 allocations and 0 RC.
 #   3. Separate archive member: only callers link pion_simd_bytes.o (a binary
 #      without the primitives, and one that only uses std/fs, carry none of
 #      it); Wasm32 0 imports with --wasm-trap-panic, decoded i8x16.eq /
@@ -52,7 +54,7 @@ esac
 
 RT_LIB_E2E="${PION_RT_LIB:-$ROOT_DIR/out/libpionrt.a}"
 SIMD_LIB_E2E="$(dirname "$RT_LIB_E2E")/libpionrt_simd.a"
-SYMS="crc32_ieee_bytes crc32c_bytes find_byte_bytes find_byte_str find_any2_bytes find_any2_str find_any3_bytes find_any3_str find_any4_bytes find_any4_str find_ascii_special2_bytes find_ascii_special2_str find_bytes find_str mismatch_bytes cmp_bytes"
+SYMS="crc32_ieee_bytes crc32c_bytes find_byte_bytes find_byte_str find_any2_bytes find_any2_str find_any3_bytes find_any3_str find_any4_bytes find_any4_str find_ascii_special2_bytes find_ascii_special2_str find_bytes find_str mismatch_bytes cmp_bytes count_chars_bytes"
 if [ -s "$SIMD_LIB_E2E" ]; then
   if ! grep -Eq 'call \$pion_simd_find_bytes\(' "$TMP_DIR/cas_simd/ssa/"*.ssa 2>/dev/null ||
      grep -Eq '^function w \$pion_simd_find_bytes\(' "$TMP_DIR/cas_simd/ssa/"*.ssa 2>/dev/null; then
@@ -164,7 +166,7 @@ if command -v node >/dev/null 2>&1; then
 fi
 
 echo "=== 2. Bad ranges fail closed ==="
-for expr in 'simd_find_bytes(b, 3, 11, Bytes::new(2))' 'simd_crc32_ieee_bytes(0U, b, 3, 11)' 'simd_crc32_ieee_imm_bytes(0U, b.to_imm(), 3, 11)' 'simd_crc32c_bytes(0U, b, 3, 11)' 'simd_crc32c_imm_bytes(0U, b.to_imm(), 3, 11)' 'simd_mismatch_bytes(b, 0, 10, b.to_imm(), 3, 11)' 'simd_cmp_bytes(b.view(0, 10), 3, 11, "abc", 9, 9)'; do
+for expr in 'simd_find_bytes(b, 3, 11, Bytes::new(2))' 'simd_crc32_ieee_bytes(0U, b, 3, 11)' 'simd_crc32_ieee_imm_bytes(0U, b.to_imm(), 3, 11)' 'simd_crc32c_bytes(0U, b, 3, 11)' 'simd_crc32c_imm_bytes(0U, b.to_imm(), 3, 11)' 'simd_mismatch_bytes(b, 0, 10, b.to_imm(), 3, 11)' 'simd_cmp_bytes(b.view(0, 10), 3, 11, "abc", 9, 9)' 'simd_count_chars_bytes(b, 3, 11)' 'simd_count_chars_bytes("0123456789", 11, 9)' 'simd_count_chars_bytes(b.view(0, 10), 0, 11)'; do
 cat > "$TMP_DIR/sb_oob.pion" <<EOF
 fn main(world : World) -> Unit {
   let b = Bytes::new(10)
@@ -194,7 +196,9 @@ cat > "$TMP_DIR/sb_rc.pion" <<'EOF'
 fn cmp_all(a : Bytes, i : ImmBytes, s : String, v : BytesView, w : StrView) -> Int {
   let t = i.view(3, 23)
   simd_cmp_bytes(a, 0, 20, i, 0, 20) + simd_cmp_bytes(s, 0, 20, v, 0, 20) + simd_mismatch_bytes(w, 0, 20, a, 0, 20) +
-    simd_cmp_bytes(t, 0, t.length(), a.view(3, 23), 0, 20) + simd_mismatch_bytes(s.view(0, 9), 0, 9, w.subview(0, 9), 0, 9)
+    simd_cmp_bytes(t, 0, t.length(), a.view(3, 23), 0, 20) + simd_mismatch_bytes(s.view(0, 9), 0, 9, w.subview(0, 9), 0, 9) +
+    simd_count_chars_bytes(a, 0, 20) + simd_count_chars_bytes(i, 0, 3) + simd_count_chars_bytes(s, 0, 9) +
+    simd_count_chars_bytes(v, 0, 1) + simd_count_chars_bytes(w, 0, 26) + simd_count_chars_bytes(i.view(3, 23), 1, 2)
 }
 
 bench "cmp_all" {
@@ -205,7 +209,7 @@ bench "cmp_all" {
   let w = s.view(0, 26)
   bench_loop {
     let r = black_box(cmp_all(a, i, s, v, w))
-    if r != 29 { panic("cmp_all: got " + r.to_string()) }
+    if r != 89 { panic("cmp_all: got " + r.to_string()) }
   }
 }
 EOF
@@ -216,9 +220,9 @@ import json, sys
 d = json.load(open(sys.argv[1], encoding="utf-8"))
 got = (d["managed"]["alloc_count"], d["rc"]["inc"], d["rc"]["dec"])
 if got != (0, 0, 0):
-    sys.exit(f"FAIL: simd_{{mismatch,cmp}}_bytes operands cost (alloc, inc, dec) = {got}, want 0")
+    sys.exit(f"FAIL: simd_{{mismatch,cmp,count_chars}}_bytes operands cost (alloc, inc, dec) = {got}, want 0")
 PY
-  echo "PASS: every operand type of simd_{mismatch,cmp}_bytes costs 0 allocations and 0 RC"
+  echo "PASS: every operand type of simd_{mismatch,cmp,count_chars}_bytes costs 0 allocations and 0 RC"
 fi
 
 echo "=== 3. Wasm32 0-import +simd128 module, no relaxed-simd, traps ==="
@@ -239,6 +243,15 @@ pub extern "C" fn run_cmp(end : Int) -> Int {
   b[33] = (200).to_byte()
   let v = b.view(1, 40)
   simd_mismatch_bytes(a, 1, end, v, 0, 39) * 100 + simd_cmp_bytes(a, 1, end, v, 0, 39) * 10 + simd_cmp_bytes(v, 0, 5, a, 1, 5)
+}
+
+pub extern "C" fn run_count(end : Int) -> Int {
+  let b = "aé中🙂 0123456789 中中中 0123456789".to_bytes()
+  let mut r = 0
+  for s in 0..<13 {
+    r = r * 3 + simd_count_chars_bytes(b, s, end) + simd_count_chars_bytes(b, s, s + s)
+  }
+  r
 }
 
 pub extern "C" fn run_find(mode : Int) -> Int {
@@ -401,6 +414,14 @@ for (const p of mods) {
   let cmpTrap = false;
   try { inst.exports.run_cmp(41); } catch (e) { cmpTrap = e instanceof WebAssembly.RuntimeError; }
   if (!cmpTrap) throw new Error(p + ': bad simd_mismatch_bytes range did not trap');
+  const text = Buffer.from('aé中🙂 0123456789 中中中 0123456789');
+  const chars = (s, e) => text.subarray(s, e).filter((c) => c < 0x80 || c > 0xbf).length;
+  let count = 0;
+  for (let s = 0; s < 13; s++) count = count * 3 + chars(s, text.length) + chars(s, s + s);
+  if (inst.exports.run_count(text.length) !== count) throw new Error(p + ': run_count = ' + inst.exports.run_count(text.length) + ', want ' + count);
+  let countTrap = false;
+  try { inst.exports.run_count(text.length + 1); } catch (e) { countTrap = e instanceof WebAssembly.RuntimeError; }
+  if (!countTrap) throw new Error(p + ': bad simd_count_chars_bytes range did not trap');
   const r0 = inst.exports.run_find(0);
   if (r0 !== expect) throw new Error(p + ': run_find(0) = ' + r0 + ', want ' + expect);
   let trapped = false;
