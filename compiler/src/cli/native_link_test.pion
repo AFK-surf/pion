@@ -2152,3 +2152,329 @@ test "drv_ensure_msvc_rt_obj passes budget stub define and hashes pion_budget_st
     panic("drv_ensure_msvc_rt_obj cache key did not change when pion_budget_stub.c changed: " + p1)
   }
 }
+
+///|
+test "drv_probe_linux_fast_ld canonicalizes symlink paths and keeps argv[0]" (w : World) {
+  if c_cli_linux_host_arch() == 0 {
+    return
+  }
+  let d = cas_batch_test_dir(w)
+  let real_dir = d + "/real"
+  let dir1 = d + "/lld-tmp-1"
+  let dir2 = d + "/lld-tmp-2"
+  let dir3 = d + "/mold-plain"
+  let cache_s = d + "/cas_script"
+  let cache_n = d + "/cas_native"
+  let log_p = d + "/calls.log"
+  let fake_cc = d + "/fake_gcc.sh"
+  let real_lld = real_dir + "/lld"
+  let sym1 = dir1 + "/ld.lld"
+  let sym2 = dir2 + "/ld.lld"
+  let plain_mold = dir3 + "/ld.mold"
+  for p in [real_dir, dir1, dir2, dir3, cache_s, cache_n] {
+    let _ = fs_mkdir_p(w, p)
+  }
+  let _ = fs_write(
+    w,
+    fake_cc,
+    "#!/bin/sh\necho 'gcc (Test 13.2.0) 13.2.0'\necho 'Free Software Foundation, Inc.'\n",
+  )
+  // Mimic Debian/Ubuntu multicall `lld`: fails unless invoked as `ld.lld`.
+  let _ = fs_write(
+    w,
+    real_lld,
+    "#!/bin/sh\necho \"$0\" >> '" +
+    log_p +
+    "'\nif [ \"${0##*/}\" != \"ld.lld\" ]; then echo 'lld is a generic driver' >&2; exit 1; fi\necho 'LLD 22.0.0'\n",
+  )
+  let _ = fs_write(w, plain_mold, "#!/bin/sh\necho 'mold 2.34.0'\n")
+  let (rc_chmod, out_chmod) = drv_exec_env(["chmod", "755", fake_cc, real_lld, plain_mold], "", 2)
+  let (rc_ln1, out_ln1) = drv_exec_env(["ln", "-s", real_lld, sym1], "", 2)
+  let (rc_ln2, out_ln2) = drv_exec_env(["ln", "-s", real_lld, sym2], "", 2)
+  if rc_chmod != 0 || rc_ln1 != 0 || rc_ln2 != 0 {
+    drv_rm_rf(w, d)
+    panic("fixture setup failed: " + out_chmod + out_ln1 + out_ln2)
+  }
+  let real_lld_canon = match drv_cstub_realpath_strict(real_lld) {
+    Some(p) => p
+    None => {
+      drv_rm_rf(w, d)
+      panic("cannot canonicalize real_lld")
+    }
+  }
+  let plain_mold_canon = match drv_cstub_realpath_strict(plain_mold) {
+    Some(p) => p
+    None => {
+      drv_rm_rf(w, d)
+      panic("cannot canonicalize plain_mold")
+    }
+  }
+
+  // Create native system ld.lld symlinks BEFORE overriding PATH so `ln` cannot silently fail.
+  let sys_lld_ok = match proc_exec_capture(w, ["/usr/bin/ld.lld", "--version"]) {
+    Ok(out) => drv_find_substr(out, "LLD ", 0) >= 0
+    Err(_) => false
+  }
+  let nat1 = d + "/nat-1"
+  let nat2 = d + "/nat-2"
+  let mut sys_lld_canon = ""
+  if sys_lld_ok {
+    let _ = fs_mkdir_p(w, nat1)
+    let _ = fs_mkdir_p(w, nat2)
+    let (rln1, oln1) = drv_exec_env(["ln", "-s", "/usr/bin/ld.lld", nat1 + "/ld.lld"], "", 2)
+    let (rln2, oln2) = drv_exec_env(["ln", "-s", "/usr/bin/ld.lld", nat2 + "/ld.lld"], "", 2)
+    if rln1 != 0 || rln2 != 0 {
+      drv_rm_rf(w, d)
+      panic("native ld.lld symlink setup failed: " + oln1 + oln2)
+    }
+    sys_lld_canon = match drv_cstub_realpath_strict("/usr/bin/ld.lld") {
+      Some(p) => p
+      None => {
+        drv_rm_rf(w, d)
+        panic("cannot canonicalize /usr/bin/ld.lld")
+      }
+    }
+    if sys_lld_canon.length() == 0 {
+      drv_rm_rf(w, d)
+      panic("empty canonical path for /usr/bin/ld.lld")
+    }
+  }
+
+  let saved_path = env_get(w, "PATH")
+  let saved_no_fast = env_get(w, "PION_NO_FAST_LD")
+  let saved_cp = env_get(w, "COMPILER_PATH")
+  let saved_lrp = env_get(w, "LD_RUN_PATH")
+  let saved_tc = env_get(w, "TOOLCHAINS")
+  let saved_dev = env_get(w, "DEVELOPER_DIR")
+  let saved_cc = env_get(w, "CC")
+  drv_unsetenv("PION_NO_FAST_LD")
+  drv_unsetenv("COMPILER_PATH")
+  drv_unsetenv("LD_RUN_PATH")
+  drv_unsetenv("TOOLCHAINS")
+  drv_unsetenv("DEVELOPER_DIR")
+  drv_setenv("CC", fake_cc)
+
+  let tgt = drv_host_native_target(w)
+  let empty = drv_link_opts_empty()
+  let memo1 : Map[String, String] = Map()
+  let memo2 : Map[String, String] = Map()
+
+  drv_setenv("PATH", dir1)
+  let r1 = drv_probe_linux_fast_ld(w, cache_s, tgt, "", fake_cc, empty, memo1)
+  let k1 = drv_effective_link_context_key(w, cache_s, tgt, "", empty, memo1)
+  drv_setenv("PATH", dir2)
+  let r2 = drv_probe_linux_fast_ld(w, cache_s, tgt, "", fake_cc, empty, memo2)
+  let k2 = drv_effective_link_context_key(w, cache_s, tgt, "", empty, memo2)
+  let r2_memo = drv_probe_linux_fast_ld(w, cache_s, tgt, "", fake_cc, empty, memo1)
+  let calls = match fs_read(w, log_p) {
+    Ok(t) => nl_test_nonempty_line_count(t)
+    Err(_) => 0
+  }
+
+  drv_setenv("PATH", dir3)
+  let rm = drv_probe_linux_fast_ld(w, cache_s, tgt, "", fake_cc, empty, Map([]))
+
+  // Verify real native ld.lld keeps multicall argv[0] and hits the single ldver-v1 disk entry.
+  let sentinel = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+  let mut nr1 = ("", "")
+  let mut nr2 = ("", "")
+  let mut nr2_hit = ("", "")
+  let mut nat_ccver_n1 = 0
+  let mut nat_ccver_n2 = 0
+  let mut nat_ccver_txt = ""
+  if sys_lld_ok {
+    drv_setenv("PATH", nat1)
+    nr1 = drv_probe_linux_fast_ld(w, cache_n, tgt, "", fake_cc, empty, Map([]))
+    let ccver_dir = cache_n + "/ccver"
+    let files1 = if fs_is_dir(w, ccver_dir) { fs_list_dir(w, ccver_dir) } else { [] }
+    nat_ccver_n1 = files1.length()
+    if nat_ccver_n1 == 1 {
+      let cpath = ccver_dir + "/" + files1[0]
+      nat_ccver_txt = match fs_read(w, cpath) {
+        Ok(t) => t
+        Err(_) => ""
+      }
+      drv_setenv("PATH", nat2)
+      nr2 = drv_probe_linux_fast_ld(w, cache_n, tgt, "", fake_cc, empty, Map([]))
+      let _ = fs_write(w, cpath, "ldv1\n1\nver:" + sentinel + "\n")
+      nr2_hit = drv_probe_linux_fast_ld(w, cache_n, tgt, "", fake_cc, empty, Map([]))
+      nat_ccver_n2 = if fs_is_dir(w, ccver_dir) { fs_list_dir(w, ccver_dir).length() } else { 0 }
+    }
+  }
+
+  nl_test_restore_env("CC", saved_cc)
+  nl_test_restore_env("DEVELOPER_DIR", saved_dev)
+  nl_test_restore_env("TOOLCHAINS", saved_tc)
+  nl_test_restore_env("LD_RUN_PATH", saved_lrp)
+  nl_test_restore_env("COMPILER_PATH", saved_cp)
+  nl_test_restore_env("PION_NO_FAST_LD", saved_no_fast)
+  nl_test_restore_env("PATH", saved_path)
+  drv_rm_rf(w, d)
+
+  if r1.0 != "-fuse-ld=lld" || r2.0 != "-fuse-ld=lld" || r2_memo != r1 || r1 != r2 {
+    panic("fast lld symlink mismatch: r1=" + r1.0 + "," + r1.1 + " r2=" + r2.0 + "," + r2.1 + " memo=" + r2_memo.1)
+  }
+  if drv_find_substr(r1.1, "lld:" + real_lld_canon + ":ver:", 0) != 0 ||
+    drv_find_substr(r1.1, dir1, 0) >= 0 ||
+    drv_find_substr(r1.1, dir2, 0) >= 0 {
+    panic("fast lld fp did not canonicalize: " + r1.1 + " want " + real_lld_canon)
+  }
+  if k1 != k2 ||
+    drv_find_substr(k1, "|fastld:" + r1.1, 0) < 0 ||
+    drv_find_substr(k1, dir1, 0) >= 0 ||
+    drv_find_substr(k2, dir2, 0) >= 0 {
+    panic("link context key missing/diverged fastld: k1=" + k1 + " k2=" + k2)
+  }
+  if calls != 2 {
+    panic("expected memo hit across lld symlinks (2 calls), got " + calls.to_string())
+  }
+  if rm.0 != "-fuse-ld=mold" ||
+    drv_find_substr(rm.1, "mold:" + plain_mold_canon + ":ver:", 0) != 0 {
+    panic("plain ld.mold probe failed: " + rm.0 + "," + rm.1)
+  }
+  if sys_lld_ok {
+    if nr1.0 != "-fuse-ld=lld" ||
+      nr1 != nr2 ||
+      drv_find_substr(nr1.1, "lld:" + sys_lld_canon + ":ver:", 0) != 0 ||
+      nat_ccver_n1 != 1 ||
+      nat_ccver_n2 != 1 ||
+      !drv_starts_with(nat_ccver_txt, "ldv1\n1\nver:") ||
+      nr2_hit != ("-fuse-ld=lld", "lld:" + sys_lld_canon + ":ver:" + sentinel) {
+      panic(
+        "native ld.lld probe/cache failed: nr1=" +
+        nr1.0 +
+        "," +
+        nr1.1 +
+        " nr2=" +
+        nr2.0 +
+        "," +
+        nr2.1 +
+        " hit=" +
+        nr2_hit.1 +
+        " n1=" +
+        nat_ccver_n1.to_string() +
+        " n2=" +
+        nat_ccver_n2.to_string() +
+        " txt=" +
+        nat_ccver_txt,
+      )
+    }
+  }
+}
+
+///|
+test "drv_probe_linux_fast_ld retries on mid-probe symlink retarget" (w : World) {
+  if c_cli_linux_host_arch() == 0 {
+    return
+  }
+  let ln_bin = drv_find_in_path(w, "ln")
+  if ln_bin.length() == 0 {
+    panic("missing ln in PATH for TOCTOU test")
+  }
+  let d = cas_batch_test_dir(w)
+  let dir_t = d + "/ld-swap"
+  let dir_a = d + "/ld-a"
+  let cache_t = d + "/cas"
+  let fake_cc = d + "/fake_gcc.sh"
+  let script_a = d + "/mold_a.sh"
+  let script_b = d + "/mold_b.sh"
+  let flag_p = d + "/swapped"
+  let sym_t = dir_t + "/ld.mold"
+  let sym_a = dir_a + "/ld.mold"
+  for p in [dir_t, dir_a, cache_t] {
+    let _ = fs_mkdir_p(w, p)
+  }
+  let out_a = "mold 1.0 (A)\n"
+  let out_b = "mold 2.0 (B)\n"
+  let _ = fs_write(
+    w,
+    fake_cc,
+    "#!/bin/sh\necho 'gcc (Test 13.2.0) 13.2.0'\necho 'Free Software Foundation, Inc.'\n",
+  )
+  let _ = fs_write(
+    w,
+    script_a,
+    "#!/bin/sh\nif [ ! -e '" +
+    flag_p +
+    "' ]; then\n  : > '" +
+    flag_p +
+    "'\n  '" +
+    ln_bin +
+    "' -sfn '" +
+    script_b +
+    "' '" +
+    sym_t +
+    "'\nfi\nprintf 'mold 1.0 (A)\\n'\n",
+  )
+  let _ = fs_write(w, script_b, "#!/bin/sh\nprintf 'mold 2.0 (B)\\n'\n")
+  let (rc_chmod, out_chmod) = drv_exec_env(["chmod", "755", fake_cc, script_a, script_b], "", 2)
+  let (rc_ln1, out_ln1) = drv_exec_env([ln_bin, "-s", script_a, sym_t], "", 2)
+  let (rc_ln2, out_ln2) = drv_exec_env([ln_bin, "-s", script_a, sym_a], "", 2)
+  if rc_chmod != 0 || rc_ln1 != 0 || rc_ln2 != 0 {
+    drv_rm_rf(w, d)
+    panic("TOCTOU fixture setup failed: " + out_chmod + out_ln1 + out_ln2)
+  }
+  let real_a = match drv_cstub_realpath_strict(script_a) {
+    Some(p) => p
+    None => {
+      drv_rm_rf(w, d)
+      panic("cannot canonicalize script_a")
+    }
+  }
+  let real_b = match drv_cstub_realpath_strict(script_b) {
+    Some(p) => p
+    None => {
+      drv_rm_rf(w, d)
+      panic("cannot canonicalize script_b")
+    }
+  }
+
+  let saved_path = env_get(w, "PATH")
+  let saved_no_fast = env_get(w, "PION_NO_FAST_LD")
+  let saved_cp = env_get(w, "COMPILER_PATH")
+  let saved_lrp = env_get(w, "LD_RUN_PATH")
+  let saved_tc = env_get(w, "TOOLCHAINS")
+  let saved_dev = env_get(w, "DEVELOPER_DIR")
+  let saved_cc = env_get(w, "CC")
+  drv_unsetenv("PION_NO_FAST_LD")
+  drv_unsetenv("COMPILER_PATH")
+  drv_unsetenv("LD_RUN_PATH")
+  drv_unsetenv("TOOLCHAINS")
+  drv_unsetenv("DEVELOPER_DIR")
+  drv_setenv("CC", fake_cc)
+
+  let tgt = drv_host_native_target(w)
+  let empty = drv_link_opts_empty()
+  let memo : Map[String, String] = Map()
+  drv_setenv("PATH", dir_t)
+  let rt = drv_probe_linux_fast_ld(w, cache_t, tgt, "", fake_cc, empty, memo)
+  let swapped = fs_exists(w, flag_p)
+  let memo_a_after_swap = memo.get("__ldprobe__:mold :ld.mold:" + real_a)
+  let memo_b_after_swap = memo.get("__ldprobe__:mold :ld.mold:" + real_b)
+  drv_setenv("PATH", dir_a)
+  let ra = drv_probe_linux_fast_ld(w, cache_t, tgt, "", fake_cc, empty, memo)
+
+  nl_test_restore_env("CC", saved_cc)
+  nl_test_restore_env("DEVELOPER_DIR", saved_dev)
+  nl_test_restore_env("TOOLCHAINS", saved_tc)
+  nl_test_restore_env("LD_RUN_PATH", saved_lrp)
+  nl_test_restore_env("COMPILER_PATH", saved_cp)
+  nl_test_restore_env("PION_NO_FAST_LD", saved_no_fast)
+  nl_test_restore_env("PATH", saved_path)
+  drv_rm_rf(w, d)
+
+  let ver_a = "ver:" + sha256_hex(out_a)
+  let ver_b = "ver:" + sha256_hex(out_b)
+  if !swapped {
+    panic("TOCTOU swap script did not execute")
+  }
+  if rt != ("-fuse-ld=mold", "mold:" + real_b + ":" + ver_b) {
+    panic("TOCTOU probe returned wrong pair: " + rt.0 + "," + rt.1 + " want mold:" + real_b + ":" + ver_b)
+  }
+  if memo_a_after_swap is Some(_) || memo_b_after_swap != Some("ok:" + ver_b) {
+    panic("TOCTOU polluted cc_ver_cache for script_a or missed script_b")
+  }
+  if ra != ("-fuse-ld=mold", "mold:" + real_a + ":" + ver_a) {
+    panic("alias to script_a returned wrong pair: " + ra.0 + "," + ra.1 + " want mold:" + real_a + ":" + ver_a)
+  }
+}
