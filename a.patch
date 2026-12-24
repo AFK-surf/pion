@@ -1,8 +1,8 @@
 diff --git a/runtime/test_rt.c b/runtime/test_rt.c
-index e402fe5b..63b31a48 100644
+index 21cbbd0e..a8f7998f 100644
 --- a/runtime/test_rt.c
 +++ b/runtime/test_rt.c
-@@ -11719,9 +11719,14 @@ static int heap_limit_child(const char *mode) {
+@@ -11769,9 +11769,14 @@ static int heap_limit_child(const char *mode) {
  }
  #endif
  
@@ -19,7 +19,7 @@ index e402fe5b..63b31a48 100644
  #ifdef _WIN32
      SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
  #endif
-@@ -11752,64 +11757,122 @@ static int rc_owner_death_child(const char *mode) {
+@@ -11802,64 +11807,122 @@ static int rc_owner_death_child(const char *mode) {
      return 0;
  }
  
@@ -174,7 +174,7 @@ index e402fe5b..63b31a48 100644
  }
  #endif
  
-@@ -11868,17 +11931,17 @@ static int test_mg_load_st_handoff(void) {
+@@ -11918,17 +11981,17 @@ static int test_mg_load_st_handoff(void) {
      return 0;
  }
  
@@ -196,7 +196,7 @@ index e402fe5b..63b31a48 100644
      /* RC counts stop at 2^31 - 1, a thread cannot lock its own mutex again, and
       * tids are never reused. */
      static const char *const rc_limits[] = {
-@@ -11886,34 +11949,31 @@ static void test_rc_owner_cross_thread(const char *argv0) {
+@@ -11936,34 +11999,31 @@ static void test_rc_owner_cross_thread(const char *argv0) {
          "limit_mask_local_st", "limit_mask_local_mt", "limit_local_st", "limit_local_mt", "limit_freeze_st", "limit_freeze_mt",
      };
      for (size_t i = 0; i < sizeof(rc_limits) / sizeof(rc_limits[0]); i++) {
@@ -251,7 +251,7 @@ index e402fe5b..63b31a48 100644
      /* pion_strbuf_take_bytes steals the buffer only for its owner thread:
       * a foreign thread (tid assigned or lazy) and a frozen buffer copy. */
      for (int lazy = 0; lazy < 2; lazy++) {
-@@ -11935,7 +11995,7 @@ static void test_rc_owner_cross_thread(const char *argv0) {
+@@ -11985,7 +12045,7 @@ static void test_rc_owner_cross_thread(const char *argv0) {
      assert(pion_bytes_len(b) == 48 && ((PionBytes *)b)->data != (uint8_t *)frozen_data);
      pion_rc_dec(b);
      pion_rc_dec(sb);
@@ -260,7 +260,7 @@ index e402fe5b..63b31a48 100644
  }
  
  /* Barrier for tests that hold slab/medium caches across another thread's
-@@ -15908,6 +15968,7 @@ int main(int argc, char **argv) {
+@@ -16142,6 +16202,7 @@ int main(int argc, char **argv) {
          } else if (strcmp(argv[i], "--rc-owner-death") == 0 && i + 1 < argc) {
              return rc_owner_death_child(argv[i + 1]);
          } else if (strcmp(argv[i], "--mg-load-st-handoff") == 0) {
@@ -268,7 +268,7 @@ index e402fe5b..63b31a48 100644
              return test_mg_load_st_handoff();
          } else if (strcmp(argv[i], "--scope-reap") == 0) {
              test_mt_slab_partial_page_trim(1);
-@@ -16069,10 +16130,8 @@ int main(int argc, char **argv) {
+@@ -16305,10 +16366,8 @@ int main(int argc, char **argv) {
      test_bytes_new_zero_page_and_dirty_recycle();
      test_arr_new_zero_flag();
      test_mt_local_map_hint();
@@ -281,11 +281,343 @@ index e402fe5b..63b31a48 100644
      test_zero_copy_fs_read_and_chan_closed(argc, argv);
      test_mt_trim_epoch_and_allocator_stats();
      test_mt_slab_thread_owned_pages();
+diff --git a/scripts/no-crash-report.c b/scripts/no-crash-report.c
+new file mode 100644
+index 00000000..301a509c
+--- /dev/null
++++ b/scripts/no-crash-report.c
+@@ -0,0 +1,112 @@
++/* no-crash-report <command> [args]: run a command whose tests crash on purpose
++ * without macOS writing a report for each crash (scripts/test-runtime.sh).
++ *
++ * The runtime tests abort about 100 children per run, and the system's crash
++ * reporter spends 36-49 CPU s on them, on 3 cores that the bootstrap needs.
++ * The kernel asks a task's exception port about a crash before it asks the
++ * reporter. This program holds such a port, answers at once, and the crash goes
++ * on as usual: same signal, same wait status. Only <command> and its children
++ * inherit the port; no system service is touched.
++ *
++ * Without a port the command runs all the same, after one line on stderr. */
++#include <errno.h>
++#include <mach/mach.h>
++#include <pthread.h>
++#include <signal.h>
++#include <stdio.h>
++#include <string.h>
++#include <sys/wait.h>
++#include <unistd.h>
++
++#define CRASH_MASK (EXC_MASK_CRASH | EXC_MASK_CORPSE_NOTIFY)
++
++static mach_port_t g_port;
++static volatile sig_atomic_t g_child;
++
++static void *answer_crashes(void *arg) {
++    for (;;) {
++        union { mach_msg_header_t head; char space[8192]; } msg;
++        memset(&msg.head, 0, sizeof(msg.head));
++        if (mach_msg(&msg.head, MACH_RCV_MSG, 0, sizeof(msg), g_port, 0, MACH_PORT_NULL) != MACH_MSG_SUCCESS) continue;
++        struct { mach_msg_header_t head; NDR_record_t ndr; kern_return_t code; } reply;
++        memset(&reply, 0, sizeof(reply));
++        reply.head.msgh_bits = MACH_MSGH_BITS(MACH_MSGH_BITS_REMOTE(msg.head.msgh_bits), 0);
++        reply.head.msgh_remote_port = msg.head.msgh_remote_port;
++        reply.head.msgh_size = sizeof(reply);
++        reply.head.msgh_id = msg.head.msgh_id + 100;
++        reply.ndr = NDR_record;
++        reply.code = KERN_SUCCESS;
++        mach_msg(&reply.head, MACH_SEND_MSG, sizeof(reply), 0, MACH_PORT_NULL, 0, MACH_PORT_NULL);
++        msg.head.msgh_remote_port = MACH_PORT_NULL; /* the reply used it up */
++        mach_msg_destroy(&msg.head);
++    }
++    return arg;
++}
++
++static void pass_on(int sig) {
++    if (g_child > 0) kill((pid_t)g_child, sig);
++}
++
++static const char *open_port(void) {
++    mach_port_t self = mach_task_self();
++    pthread_t thread;
++#ifdef PION_TEST_NO_PORT
++    return "test build";
++#endif
++    if (mach_port_allocate(self, MACH_PORT_RIGHT_RECEIVE, &g_port)) return "mach_port_allocate";
++    if (mach_port_insert_right(self, g_port, g_port, MACH_MSG_TYPE_MAKE_SEND)) return "mach_port_insert_right";
++    if (pthread_create(&thread, NULL, answer_crashes, NULL)) return "pthread_create";
++    if (task_set_exception_ports(self, CRASH_MASK, g_port, (exception_behavior_t)(EXCEPTION_DEFAULT | MACH_EXCEPTION_CODES), THREAD_STATE_NONE)) {
++        return "task_set_exception_ports";
++    }
++    return NULL;
++}
++
++int main(int argc, char **argv) {
++    if (argc < 2) {
++        fprintf(stderr, "usage: no-crash-report <command> [args]\n");
++        return 2;
++    }
++    const char *failed = open_port();
++    if (failed) {
++        fprintf(stderr, "[INFO] no-crash-report: %s failed; running without it\n", failed);
++        execvp(argv[1], argv + 1);
++        perror(argv[1]);
++        return 127;
++    }
++    signal(SIGINT, pass_on);
++    signal(SIGTERM, pass_on);
++    signal(SIGHUP, pass_on);
++    sigset_t hold, before;
++    sigemptyset(&hold);
++    sigaddset(&hold, SIGINT);
++    sigaddset(&hold, SIGTERM);
++    sigaddset(&hold, SIGHUP);
++    sigprocmask(SIG_BLOCK, &hold, &before); /* until g_child is known */
++    pid_t pid = fork();
++    if (pid < 0) {
++        perror("no-crash-report: fork");
++        return 126;
++    }
++    if (pid == 0) {
++        signal(SIGINT, SIG_DFL);
++        signal(SIGTERM, SIG_DFL);
++        signal(SIGHUP, SIG_DFL);
++        sigprocmask(SIG_SETMASK, &before, NULL);
++        execvp(argv[1], argv + 1);
++        perror(argv[1]);
++        _exit(127);
++    }
++    g_child = pid;
++    sigprocmask(SIG_SETMASK, &before, NULL);
++    int status = 0;
++    while (waitpid(pid, &status, 0) != pid) {
++        if (errno != EINTR) return 126;
++    }
++    if (WIFEXITED(status)) return WEXITSTATUS(status);
++    /* End as the command did. A port in a dying task cannot answer: drop it first. */
++    task_set_exception_ports(mach_task_self(), CRASH_MASK, MACH_PORT_NULL, EXCEPTION_DEFAULT, THREAD_STATE_NONE);
++    signal(WTERMSIG(status), SIG_DFL);
++    raise(WTERMSIG(status));
++    return 128 + WTERMSIG(status);
++}
+diff --git a/scripts/no-crash-report.sh b/scripts/no-crash-report.sh
+new file mode 100644
+index 00000000..4c5ed9bc
+--- /dev/null
++++ b/scripts/no-crash-report.sh
+@@ -0,0 +1,21 @@
++# Sourced on macOS. no_crash_report_exec <out dir> <command...>: run <command> in
++# this process's place under scripts/no-crash-report.c. If that program cannot be
++# built or started, print why and return: the caller goes on without it.
++no_crash_report_exec() {
++  _ncr_bin="$1/no-crash-report"
++  shift
++  if [ ! -x "$_ncr_bin" ] || [ "$ROOT_DIR/scripts/no-crash-report.c" -nt "$_ncr_bin" ]; then
++    if ! "$CC" -std=gnu11 -O1 -Wall -Wextra -Werror "$ROOT_DIR/scripts/no-crash-report.c" -o "$_ncr_bin.$$" ||
++      ! mv -f "$_ncr_bin.$$" "$_ncr_bin"; then
++      rm -f "$_ncr_bin.$$"
++      echo "[INFO] no-crash-report was not built; the tests run without it" >&2
++      return 0
++    fi
++  fi
++  if ! "$_ncr_bin" true; then
++    echo "[INFO] no-crash-report does not start; the tests run without it" >&2
++    return 0
++  fi
++  export PION_NO_CRASH_REPORT=1
++  exec "$_ncr_bin" "$@"
++}
+diff --git a/scripts/test-no-crash-report.c b/scripts/test-no-crash-report.c
+new file mode 100644
+index 00000000..34efef47
+--- /dev/null
++++ b/scripts/test-no-crash-report.c
+@@ -0,0 +1,106 @@
++/* Crash in every way, in every place, and print how each process ended.
++ * scripts/test-no-crash-report.sh compares the lines with and without the port
++ * of no-crash-report. `plain` clears the port first; `port` requires one. */
++#include <mach/mach.h>
++#include <pthread.h>
++#include <signal.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/wait.h>
++#include <unistd.h>
++
++static const struct { const char *name; int sig; } kinds[] = {
++    { "segv", SIGSEGV }, { "abort", SIGABRT }, { "ill", SIGILL }, { "fpe", SIGFPE }, { "trap", SIGTRAP },
++};
++static const char *const places[] = { "main", "child", "thread" };
++
++static void crash(const char *kind) {
++    if (strcmp(kind, "segv") == 0) *(volatile int *)8 = 1;
++    if (strcmp(kind, "abort") == 0) abort();
++#if defined(__aarch64__)
++    if (strcmp(kind, "ill") == 0) __asm__ volatile(".long 0"); /* udf #0 */
++    if (strcmp(kind, "trap") == 0) __asm__ volatile("brk #0");
++    if (strcmp(kind, "fpe") == 0) raise(SIGFPE); /* a division by zero gives 0 on ARM64 */
++#else
++    if (strcmp(kind, "ill") == 0) __asm__ volatile("ud2");
++    if (strcmp(kind, "trap") == 0) __asm__ volatile("int3");
++    if (strcmp(kind, "fpe") == 0) {
++        volatile int zero = 0;
++        volatile int x = 1 / zero;
++        (void)x;
++    }
++#endif
++}
++
++static void *crash_thread(void *kind) {
++    crash(kind);
++    return NULL;
++}
++
++static int wait_for(pid_t pid) {
++    int status = 0;
++    if (pid < 0 || waitpid(pid, &status, 0) != pid) {
++        perror("wait");
++        exit(3);
++    }
++    return status;
++}
++
++static int crash_at(char *kind, const char *place) {
++    if (strcmp(place, "thread") == 0) {
++        pthread_t thread;
++        if (pthread_create(&thread, NULL, crash_thread, kind)) return 3;
++        pthread_join(thread, NULL);
++    } else if (strcmp(place, "child") == 0) {
++        pid_t pid = fork();
++        if (pid == 0) {
++            crash(kind);
++            _exit(4);
++        }
++        int status = wait_for(pid);
++        return WIFSIGNALED(status) ? 100 + WTERMSIG(status) : 5;
++    } else {
++        crash(kind);
++    }
++    return 4; /* survived */
++}
++
++int main(int argc, char **argv) {
++    if (argc == 3) return crash_at(argv[1], argv[2]);
++    if (argc != 2) return 2;
++    if (strcmp(argv[1], "plain") == 0) {
++        if (task_set_exception_ports(mach_task_self(), EXC_MASK_CRASH | EXC_MASK_CORPSE_NOTIFY, MACH_PORT_NULL, EXCEPTION_DEFAULT, THREAD_STATE_NONE)) return 2;
++    } else {
++        exception_mask_t masks[EXC_TYPES_COUNT];
++        mach_port_t ports[EXC_TYPES_COUNT];
++        exception_behavior_t behaviors[EXC_TYPES_COUNT];
++        thread_state_flavor_t flavors[EXC_TYPES_COUNT];
++        mach_msg_type_number_t n = EXC_TYPES_COUNT;
++        if (task_get_exception_ports(mach_task_self(), EXC_MASK_CRASH, masks, &n, ports, behaviors, flavors) || n == 0 || ports[0] == MACH_PORT_NULL) {
++            fprintf(stderr, "FAIL: no crash port in this process\n");
++            return 1;
++        }
++    }
++    int bad = 0;
++    for (size_t k = 0; k < sizeof(kinds) / sizeof(kinds[0]); k++) {
++        for (size_t p = 0; p < sizeof(places) / sizeof(places[0]); p++) {
++            pid_t pid = fork();
++            if (pid == 0) {
++                execl(argv[0], argv[0], kinds[k].name, places[p], (char *)NULL);
++                _exit(127);
++            }
++            int status = wait_for(pid);
++            int in_child = strcmp(places[p], "child") == 0;
++            int ok = in_child ? WIFEXITED(status) && WEXITSTATUS(status) == 100 + kinds[k].sig
++                              : WIFSIGNALED(status) && WTERMSIG(status) == kinds[k].sig;
++            if (WIFSIGNALED(status)) printf("%s %s: signal %d\n", kinds[k].name, places[p], WTERMSIG(status));
++            else printf("%s %s: exit %d\n", kinds[k].name, places[p], WEXITSTATUS(status));
++            if (!ok) {
++                bad = 1;
++                fprintf(stderr, "FAIL: %s in %s did not end with signal %d\n", kinds[k].name, places[p], kinds[k].sig);
++            }
++        }
++    }
++    return bad;
++}
+diff --git a/scripts/test-no-crash-report.sh b/scripts/test-no-crash-report.sh
+new file mode 100644
+index 00000000..8c72c128
+--- /dev/null
++++ b/scripts/test-no-crash-report.sh
+@@ -0,0 +1,56 @@
++#!/bin/sh
++# scripts/no-crash-report.c may only skip the crash report (macOS):
++# - SIGSEGV, SIGABRT, SIGILL, SIGFPE and SIGTRAP, each in a process, in its child
++#   and in a thread, end the same way with and without it;
++# - its own status is the command's: exit code or signal;
++# - when it cannot be built, started or given a port, the command still runs.
++set -eu
++ROOT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
++[ "$(uname -s)" = Darwin ] || { echo "[SKIP] no-crash-report: macOS only"; exit 0; }
++CC="${CC:-cc}"
++TMP_DIR="$(mktemp -d)"
++trap 'rm -rf "$TMP_DIR"' EXIT
++fail() { echo "FAIL: no-crash-report: $*" >&2; exit 1; }
++unset PION_NO_CRASH_REPORT
++"$CC" -std=gnu11 -O1 -Wall -Wextra -Werror "$ROOT_DIR/scripts/no-crash-report.c" -o "$TMP_DIR/ncr" &
++"$CC" -std=gnu11 -O1 -Wall -Wextra -Werror -DPION_TEST_NO_PORT -Wno-unreachable-code -Wno-unused-function -Wno-unused-variable \
++  "$ROOT_DIR/scripts/no-crash-report.c" -o "$TMP_DIR/no-port" &
++"$CC" -std=gnu11 -O1 -Wall -Wextra -Werror "$ROOT_DIR/scripts/test-no-crash-report.c" -o "$TMP_DIR/crash" &
++wait
++"$TMP_DIR/crash" plain > "$TMP_DIR/plain" || fail "without it, a crash ended with another signal"
++"$TMP_DIR/ncr" "$TMP_DIR/crash" port > "$TMP_DIR/port" || fail "with it, a crash ended with another signal"
++[ "$(wc -l < "$TMP_DIR/plain")" -eq 15 ] || fail "$(wc -l < "$TMP_DIR/plain") crashes ran, want 15"
++diff "$TMP_DIR/plain" "$TMP_DIR/port" >&2 || fail "a crash ended differently with it"
++
++status() { _rc=0; "$@" > "$TMP_DIR/out" 2> "$TMP_DIR/err" || _rc=$?; }
++for cmd in 'exit 0' 'exit 7' 'kill -TERM $$' 'kill -KILL $$'; do
++  status sh -c "$cmd"
++  want=$_rc
++  status "$TMP_DIR/ncr" sh -c "$cmd"
++  [ "$_rc" = "$want" ] || fail "'$cmd' ended with $_rc, want $want"
++done
++
++status "$TMP_DIR/no-port" sh -c 'echo ran; exit 7'
++[ "$_rc" = 7 ] && [ "$(cat "$TMP_DIR/out")" = ran ] && grep -q 'running without it' "$TMP_DIR/err" ||
++  fail "without a port the command did not run as usual (exit $_rc)"
++
++# The caller: under it when it works, else a line and the same work.
++cat > "$TMP_DIR/caller.sh" <<'SH'
++set -eu
++[ "${PION_NO_CRASH_REPORT:-}" = 1 ] || { . "$ROOT_DIR/scripts/no-crash-report.sh"; no_crash_report_exec "$OUT" sh "$0"; }
++echo "ran ${PION_NO_CRASH_REPORT:-without}"
++exit 7
++SH
++caller() { mkdir -p "$TMP_DIR/$1"; status env ROOT_DIR="$ROOT_DIR" OUT="$TMP_DIR/$1" CC="$2" sh "$TMP_DIR/caller.sh"; }
++caller good "$CC"
++[ "$_rc" = 7 ] && [ "$(cat "$TMP_DIR/out")" = "ran 1" ] || fail "the caller did not run under it (exit $_rc)"
++caller unbuilt false
++[ "$_rc" = 7 ] && [ "$(cat "$TMP_DIR/out")" = "ran without" ] && grep -q 'was not built' "$TMP_DIR/err" ||
++  fail "the caller stopped when it was not built (exit $_rc)"
++mkdir "$TMP_DIR/broken"
++printf '#!/bin/sh\nexit 1\n' > "$TMP_DIR/broken/no-crash-report"
++chmod +x "$TMP_DIR/broken/no-crash-report"
++caller broken "$CC"
++[ "$_rc" = 7 ] && [ "$(cat "$TMP_DIR/out")" = "ran without" ] && grep -q 'does not start' "$TMP_DIR/err" ||
++  fail "the caller stopped when it did not start (exit $_rc)"
++echo "[PASS] no-crash-report: 15 crashes end the same with and without it; the tests run without it when it fails"
 diff --git a/scripts/test-runtime.sh b/scripts/test-runtime.sh
-index 0562b9e4..1c4d1498 100755
+index 0562b9e4..69fd8017 100755
 --- a/scripts/test-runtime.sh
 +++ b/scripts/test-runtime.sh
-@@ -449,39 +449,112 @@ if "$CC" -std=c11 -fsyntax-only -I"$RT_DIR" -DPION_RT_MALLOC=malloc "$RT_DIR/pio
+@@ -61,6 +61,12 @@ elif [ $# -gt 0 ]; then
+     exit 2
+ fi
+ 
++# These tests crash on purpose, and macOS would write a report for each crash.
++if [ "$HOST_OS" = "Darwin" ] && [ "${PION_NO_CRASH_REPORT:-}" != 1 ]; then
++    . "$ROOT_DIR/scripts/no-crash-report.sh"
++    no_crash_report_exec "$OUT_DIR" sh "$ROOT_DIR/scripts/test-runtime.sh" "$@"
++fi
++
+ check_darwin() {
+     if "$CC" --version 2>/dev/null | grep -qi 'apple clang'; then
+         if [ -z "${PION_RT_EXTRA_CFLAGS:-}" ] && [ -f "$OUT_DIR/pion_rt.o" ] && [ -f "$OUT_DIR/pion_io.o" ]; then
+@@ -449,39 +455,112 @@ if "$CC" -std=c11 -fsyntax-only -I"$RT_DIR" -DPION_RT_MALLOC=malloc "$RT_DIR/pio
  fi
  }
  
@@ -419,3 +751,13 @@ index 0562b9e4..1c4d1498 100755
  }
  
  step_asan() {
+@@ -534,6 +613,9 @@ check_sqrt() {
+ }
+ 
+ step_smoke() {
++if [ "$HOST_OS" = "Darwin" ]; then
++    CC="$CC" sh "$ROOT_DIR/scripts/test-no-crash-report.sh"
++fi
+ echo "=== 5. QBE $HOST_QBE_TGT End-to-End ABI Smoke Test ==="
+ if [ ! -x "$OUT_DIR/qbe" ]; then
+     sh "$ROOT_DIR/scripts/build-qbe.sh" "$OUT_DIR/qbe"
