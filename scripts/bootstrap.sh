@@ -104,6 +104,7 @@ start_rev=$(pion_clean_rev) || start_rev=
 
 . "$ROOT_DIR/scripts/python.sh"
 pion_python_init
+. "$ROOT_DIR/scripts/need-built.sh"
 
 PION_RT_CLI_LIB="$OUT_DIR/libpionrt_cli.a"
 PION_RT_SIMD_LIB="$OUT_DIR/libpionrt_simd.a"
@@ -113,6 +114,7 @@ if [ "${PION_SKIP_QBE_BUILD:-0}" = "1" ] && [ -x "$PION_QBE" ]; then
   echo "Using pre-built $PION_QBE (PION_SKIP_QBE_BUILD=1)"
 else
   sh "$ROOT_DIR/scripts/build-qbe.sh" "$PION_QBE"
+  need_built build-qbe.sh "$PION_QBE"
 fi
 RT_SRC="$ROOT_DIR/runtime/pion_rt.c"
 RT_HDR="$ROOT_DIR/runtime/pion_rt.h"
@@ -160,6 +162,7 @@ if [ "${PION_SKIP_RT_TEST:-0}" = "1" ] && [ -f "$PION_RT_LIB" ] &&
 else
   sh "$ROOT_DIR/scripts/test-runtime.sh"
 fi
+need_built "the runtime build" "$PION_RT_LIB" "$PION_RT_CLI_LIB" "$PION_RT_SIMD_LIB"
 
 echo "=== [2/9] Stage 0: Bootstrap Seed -> out/pionc0 (zero MoonBit, pure C + QBE) ==="
 T_S0_0=$(now_ms)

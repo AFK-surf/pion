@@ -453,6 +453,8 @@ bg_start "$RT_LOG_DIR/prof.log" sh -eu -c '
     PROF_FP_FLAGS="$PROF_FP_FLAGS -mno-omit-leaf-frame-pointer"
   fi
   CC="$PROF_CC" sh "$ROOT_DIR/scripts/build-prof-rt.sh" --out-dir "$OUT_DIR"
+  . "$ROOT_DIR/scripts/need-built.sh"
+  need_built build-prof-rt.sh "$OUT_DIR/libpionrt_prof.a"
   "$PROF_CC" -std=c11 -O2 -DPION_PROF=1 $PROF_FP_FLAGS -Wall -Wextra -Werror -I"$ROOT_DIR/runtime" \
     "$ROOT_DIR/runtime/test_prof.c" "$OUT_DIR/libpionrt_prof.a" -lm -lpthread -o "$OUT_DIR/test_prof"
   if [ "$3" = "bootstrap" ]; then

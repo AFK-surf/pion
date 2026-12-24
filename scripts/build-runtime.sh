@@ -39,6 +39,60 @@
 #                           PION_RT_EXTRA_CFLAGS='-DPION_RT_ALLOC_HEADER="alloc.h" -DPION_RT_MALLOC=my_malloc ...'
 set -eu
 
+# Exit 0 means every output was written: callers use them right away. A run that
+# ends with 0 anywhere else (seen on Windows ARM64: no output, no archive) fails
+# here and names the step it was in. A shell that dies without running its EXIT
+# trap is caught by the caller (scripts/need-built.sh).
+DONE=0
+WORK_DIR=""
+_probe_dir=""
+RT_LIB_TMP=""
+CLI_LIB_TMP=""
+SIMD_LIB_TMP=""
+RT_OBJ_TMP=""
+IO_OBJ_TMP=""
+CLI_OBJ_TMP=""
+SIMD_OBJ_TMP=""
+CLAIM_RT=""
+CLAIM_CLI=""
+CLAIM_SIMD=""
+CLAIM_RTO=""
+CLAIM_IOO=""
+CLAIM_CLIO=""
+CLAIM_SIMDO=""
+cleanup() {
+  _exit_rc=$?
+  if [ "$_exit_rc" -eq 0 ] && [ "$DONE" -ne 1 ]; then
+    echo "FAIL: build-runtime.sh stopped with exit status 0 before it was done (step: $STEP)" >&2
+    _exit_rc=1
+  fi
+  # Drain outstanding compiler drivers (and their children) before removing
+  # their outputs, including on interruption during launch or wait.
+  trap '' INT TERM
+  wait || true
+  [ -z "$_probe_dir" ] || rm -rf "$_probe_dir"
+  [ -z "$WORK_DIR" ] || rm -rf "$WORK_DIR"
+  [ -z "$CLAIM_RT" ] || rmdir "$CLAIM_RT" 2>/dev/null || true
+  [ -z "$CLAIM_CLI" ] || rmdir "$CLAIM_CLI" 2>/dev/null || true
+  [ -z "$CLAIM_SIMD" ] || rmdir "$CLAIM_SIMD" 2>/dev/null || true
+  [ -z "$CLAIM_RTO" ] || rmdir "$CLAIM_RTO" 2>/dev/null || true
+  [ -z "$CLAIM_IOO" ] || rmdir "$CLAIM_IOO" 2>/dev/null || true
+  [ -z "$CLAIM_CLIO" ] || rmdir "$CLAIM_CLIO" 2>/dev/null || true
+  [ -z "$CLAIM_SIMDO" ] || rmdir "$CLAIM_SIMDO" 2>/dev/null || true
+  [ -z "$RT_LIB_TMP" ] || rm -f "$RT_LIB_TMP"
+  [ -z "$CLI_LIB_TMP" ] || rm -f "$CLI_LIB_TMP"
+  [ -z "$SIMD_LIB_TMP" ] || rm -f "$SIMD_LIB_TMP"
+  [ -z "$RT_OBJ_TMP" ] || rm -f "$RT_OBJ_TMP"
+  [ -z "$IO_OBJ_TMP" ] || rm -f "$IO_OBJ_TMP"
+  [ -z "$CLI_OBJ_TMP" ] || rm -f "$CLI_OBJ_TMP"
+  [ -z "$SIMD_OBJ_TMP" ] || rm -f "$SIMD_OBJ_TMP"
+  exit "$_exit_rc"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+STEP="reading the arguments"
+
 # cctools can leave uninitialized bytes after the last referenced symbol
 # even with ZERO_AR_DATE. Share one pass over the finished, private archives
 # with build-prof-rt.sh, before either builder publishes its outputs.
@@ -85,8 +139,10 @@ PY
 
 if [ "${1:-}" = --zero-symdef-padding ]; then
   shift
+  STEP="clearing archive index padding"
   zero_symdef_padding "$@"
-  exit
+  DONE=1
+  exit 0
 fi
 
 ROOT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
@@ -225,6 +281,7 @@ while [ $# -gt 0 ]; do
       ;;
     -h|--help)
       usage
+      DONE=1
       exit 0
       ;;
     -*)
@@ -246,6 +303,7 @@ while [ $# -gt 0 ]; do
   esac
 done
 
+STEP="choosing the compiler flags"
 UNAME_S="$(uname -s)"
 UNAME_M="$(uname -m)"
 # --target selects the platform case below by Pion target instead of the host.
@@ -382,7 +440,6 @@ RT_FLAGS="$RT_FLAGS -ffp-contract=off -g0"
 _probe_map_flag=-ffile-prefix-map
 if [ -n "$RT_PROBE_FLAGS" ] || [ "${PRINT_FLAGS:-0}" -eq 0 ]; then
   _probe_dir="$(mktemp -d)"
-  trap 'wait || true; [ -z "${_probe_dir:-}" ] || rm -rf "$_probe_dir"' EXIT
   _probe_pids=""
   _probe_idx=0
   for _rt_flag in $RT_PROBE_FLAGS; do
@@ -416,7 +473,7 @@ if [ -n "$RT_PROBE_FLAGS" ] || [ "${PRINT_FLAGS:-0}" -eq 0 ]; then
     _probe_map_flag=-fdebug-prefix-map
   fi
   rm -rf "$_probe_dir"
-  trap - EXIT
+  _probe_dir=""
 fi
 
 PION_RT_EXTRA_CFLAGS="${PION_RT_EXTRA_CFLAGS:-}"
@@ -426,9 +483,11 @@ if [ "$PRINT_FLAGS" -eq 1 ]; then
   else
     printf '%s\n' "$RT_FLAGS"
   fi
+  DONE=1
   exit 0
 fi
 
+STEP="preparing the output paths"
 PUBLISH_OBJ_DIR=""
 if [ "$HAS_OUT_DIR" -eq 1 ]; then
   if [ -e "$OUT_DIR" ] && [ ! -d "$OUT_DIR" ]; then
@@ -530,44 +589,6 @@ fi
 # concurrent builds sharing --out-dir never clobber each other's .o inputs, and
 # no destination file is modified until every compile and the size gate pass.
 WORK_DIR="$(mktemp -d)"
-RT_LIB_TMP=""
-CLI_LIB_TMP=""
-SIMD_LIB_TMP=""
-RT_OBJ_TMP=""
-IO_OBJ_TMP=""
-CLI_OBJ_TMP=""
-SIMD_OBJ_TMP=""
-CLAIM_RT=""
-CLAIM_CLI=""
-CLAIM_SIMD=""
-CLAIM_RTO=""
-CLAIM_IOO=""
-CLAIM_CLIO=""
-CLAIM_SIMDO=""
-cleanup() {
-  # Drain outstanding compiler drivers (and their children) before removing
-  # their outputs, including on interruption during launch or wait.
-  trap '' INT TERM
-  wait || true
-  rm -rf "$WORK_DIR"
-  [ -z "$CLAIM_RT" ] || rmdir "$CLAIM_RT" 2>/dev/null || true
-  [ -z "$CLAIM_CLI" ] || rmdir "$CLAIM_CLI" 2>/dev/null || true
-  [ -z "$CLAIM_SIMD" ] || rmdir "$CLAIM_SIMD" 2>/dev/null || true
-  [ -z "$CLAIM_RTO" ] || rmdir "$CLAIM_RTO" 2>/dev/null || true
-  [ -z "$CLAIM_IOO" ] || rmdir "$CLAIM_IOO" 2>/dev/null || true
-  [ -z "$CLAIM_CLIO" ] || rmdir "$CLAIM_CLIO" 2>/dev/null || true
-  [ -z "$CLAIM_SIMDO" ] || rmdir "$CLAIM_SIMDO" 2>/dev/null || true
-  [ -z "$RT_LIB_TMP" ] || rm -f "$RT_LIB_TMP"
-  [ -z "$CLI_LIB_TMP" ] || rm -f "$CLI_LIB_TMP"
-  [ -z "$SIMD_LIB_TMP" ] || rm -f "$SIMD_LIB_TMP"
-  [ -z "$RT_OBJ_TMP" ] || rm -f "$RT_OBJ_TMP"
-  [ -z "$IO_OBJ_TMP" ] || rm -f "$IO_OBJ_TMP"
-  [ -z "$CLI_OBJ_TMP" ] || rm -f "$CLI_OBJ_TMP"
-  [ -z "$SIMD_OBJ_TMP" ] || rm -f "$SIMD_OBJ_TMP"
-}
-trap cleanup EXIT
-trap 'exit 130' INT
-trap 'exit 143' TERM
 
 # Let the target filesystem decide whether any two final output paths collide
 # (covers symlinks, parent/basename case-insensitivity, Unicode NFC/NFD, etc.)
@@ -638,6 +659,7 @@ rmdir "$CLAIM_RT" && CLAIM_RT=""
 [ -z "$CLAIM_CLIO" ] || { rmdir "$CLAIM_CLIO" && CLAIM_CLIO=""; }
 [ -z "$CLAIM_SIMDO" ] || { rmdir "$CLAIM_SIMDO" && CLAIM_SIMDO=""; }
 
+STEP="identifying the archiver and the sources"
 # MSYS2 CLANGARM64 ships llvm-ar, not binutils' ar.
 PION_AR="ar"
 if ! command -v ar >/dev/null 2>&1 && command -v llvm-ar >/dev/null 2>&1; then
@@ -791,6 +813,7 @@ fi
 
 # Only compilation overlaps. Keep flags, diagnostics and archive order
 # deterministic regardless of which translation unit finishes first.
+STEP="starting the compilers"
 compile_pids=""
 map_flag="$_probe_map_flag"
 compile_unit_src() {
@@ -840,6 +863,7 @@ if [ "$NEED_SIMD_OBJS" -eq 1 ]; then
 fi
 set +f
 
+STEP="waiting for the compilers"
 compile_failed=0
 for _job in $compile_pids; do
   _unit=${_job#*:}
@@ -851,6 +875,7 @@ for _job in $compile_pids; do
 done
 [ "$compile_failed" -eq 0 ] || exit 1
 
+STEP="archiving libpionrt.a"
 for _rt_member in "$RT_OBJ" "$IO_OBJ" "$MATH_OBJ" "$BUDGET_OBJ"; do
   if [ "$STRIP_MODE" = "darwin" ] && command -v strip >/dev/null 2>&1; then
     strip -x "$_rt_member"
@@ -879,6 +904,7 @@ if [ "$SIZE_GATE" -eq 1 ]; then
   }
 fi
 
+STEP="archiving the CLI and SIMD libraries"
 # Strip every SIMD object once: libpionrt_cli.a and libpionrt_simd.a archive
 # the same bytes.
 if [ "$NEED_SIMD_OBJS" -eq 1 ]; then
@@ -928,6 +954,7 @@ if [ "$UNAME_S" = Darwin ]; then
   zero_symdef_padding "$RT_LIB_TMP" "$CLI_LIB_TMP" "$SIMD_LIB_TMP"
 fi
 
+STEP="publishing the outputs"
 # Stage loose .o files for --out-dir callers before atomic publication.
 if [ -n "$PUBLISH_OBJ_DIR" ]; then
   RT_OBJ_TMP="$PUBLISH_OBJ_DIR/pion_rt.o.rto.tmp.$$"
@@ -969,3 +996,4 @@ if [ -n "$PUBLISH_OBJ_DIR" ]; then
     SIMD_OBJ_TMP=""
   fi
 fi
+DONE=1

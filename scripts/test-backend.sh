@@ -23,7 +23,9 @@ export PION_RT_LIB="$ROOT_DIR/out/libpionrt.a"
 export PION_CACHE_DIR="$TMP_DIR/cas"
 
 echo "=== [1/8] Build QBE + Runtime (TSan/ASan/bench) ==="
+. "$ROOT_DIR/scripts/need-built.sh"
 sh "$ROOT_DIR/scripts/build-qbe.sh" "$PION_QBE"
+need_built build-qbe.sh "$PION_QBE"
 sh "$ROOT_DIR/scripts/test-runtime.sh"
 
 echo "=== [2/8] Frontend + Self-check + Compiler Unit Tests ==="

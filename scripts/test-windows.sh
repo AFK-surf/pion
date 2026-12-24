@@ -90,6 +90,7 @@ win_asm_link() {
 TMP_DIR="$(mktemp -d)"
 . "$ROOT_DIR/scripts/bg-lib.sh"
 . "$ROOT_DIR/scripts/bg-tasks.sh"
+. "$ROOT_DIR/scripts/need-built.sh"
 # The std package lists of [5/5] (scripts/std-pkgs.sh), worked out once here,
 # before any background step loads the CPUs: under that load the script's
 # MSYS2 process starts cost about 13 s of the critical path (two calls).
@@ -267,10 +268,12 @@ bg_task seed "unpack seed" sh -euc 'gzip -dc "$1" > "$2"' seed "$ROOT_DIR/bootst
 
 echo "=== [2/5] Build Win32 libpionrt.a & Run test_rt.c ==="
 CC="$CC" sh "$ROOT_DIR/scripts/build-runtime.sh" --out-dir "$OUT_DIR" --cli
+need_built "[2/5] build-runtime.sh" "$OUT_DIR/libpionrt.a" "$OUT_DIR/libpionrt_cli.a" \
+  "$OUT_DIR/libpionrt_simd.a" "$OUT_DIR/pion_cli.o"
 
 seg_mark "[2/5] runtime build"
 bg_task_join qbe_build
-[ -s "$OUT_DIR/qbe.exe" ] || { echo "FAIL: [1/5] build-qbe.sh exited 0 without producing $OUT_DIR/qbe.exe" >&2; exit 1; }
+need_built "[1/5] build-qbe.sh" "$OUT_DIR/qbe.exe"
 
 seg_mark "[1/5] QBE build"
 bg_task_join seed
@@ -281,6 +284,7 @@ bg_task test_rt "test_rt (runtime unit + MT + TCP loopback)" sh -euc '
   RT_DIR="$2"
   OUT_DIR="$3"
   TMP_DIR="$4/test_rt"
+  . "$RT_DIR/../scripts/need-built.sh"
   mkdir -p "$TMP_DIR"
   # All children belong to the test_rt Job Object. On a failed wait the
   # wrapper tears down any outstanding builds before reporting the failure.
@@ -311,6 +315,7 @@ bg_task test_rt "test_rt (runtime unit + MT + TCP loopback)" sh -euc '
     _EXTRA_HOOK_FLAGS='\''-DPION_RT_ALLOC_HEADER="test_alloc_hooks.h" -DPION_RT_MALLOC=pion_test_hook_malloc -DPION_RT_CALLOC=pion_test_hook_calloc -DPION_RT_REALLOC=pion_test_hook_realloc -DPION_RT_FREE=pion_test_hook_free'\''
     CC="$CC" PION_RT_EXTRA_CFLAGS="$_EXTRA_HOOK_FLAGS" \
       sh "$RT_DIR/../scripts/build-runtime.sh" --rt-lib "$TMP_DIR/libpionrt_hooks_win.a" --no-size-gate
+    need_built build-runtime.sh "$TMP_DIR/libpionrt_hooks_win.a"
     "$CC" -std=c11 -O2 -Wall -Wextra -Werror -I"$RT_DIR" \
       "$RT_DIR/test_alloc_hooks.c" "$TMP_DIR/libpionrt_hooks_win.a" -lm -lws2_32 -o "$TMP_DIR/test_alloc_hooks_archive_win.exe"
   ) > "$TMP_DIR/archive.log" 2>&1 &

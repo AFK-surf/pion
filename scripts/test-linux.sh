@@ -266,6 +266,7 @@ T_GATE_START="$(now_ms)"
 
 TMP_DIR="$(mktemp -d)"
 . "$ROOT_DIR/scripts/bg-lib.sh"
+. "$ROOT_DIR/scripts/need-built.sh"
 P98_PID=""
 FP_ASM_PID=""
 K1X_PID=""
@@ -358,6 +359,8 @@ PROF_OBJ_PID="$BG_PID"
 bg_start "$TMP_DIR/math_prof.log" "$CC" -std=c11 -O2 -ffp-contract=off -DPION_PROF=1 $PROF_FP_FLAGS -fPIC -Wall -Wextra -Werror -c "$RT_DIR/pion_math.c" -o "$OUT_DIR/pion_math_prof.o"
 MATH_PROF_PID="$BG_PID"
 CC="$CC" sh "$ROOT_DIR/scripts/build-runtime.sh" --out-dir "$OUT_DIR" --cli
+need_built build-runtime.sh "$OUT_DIR/libpionrt.a" "$OUT_DIR/libpionrt_cli.a" \
+  "$OUT_DIR/libpionrt_simd.a" "$OUT_DIR/pion_cli.o"
 build_join "$RT_PROF_PID" "$TMP_DIR/rt_prof.log" RT_PROF_PID
 build_join "$PROF_OBJ_PID" "$TMP_DIR/prof_obj.log" PROF_OBJ_PID
 build_join "$MATH_PROF_PID" "$TMP_DIR/math_prof.log" MATH_PROF_PID
@@ -368,6 +371,7 @@ export PION_RT_PROF_LIB="$OUT_DIR/libpionrt_prof.a"
 export PION_RT_CLI_PROF_LIB="$OUT_DIR/libpionrt_cli_prof.a"
 
 build_join "$QBE_PID" "$TMP_DIR/qbe.log" QBE_PID
+need_built build-qbe.sh "$OUT_DIR/qbe"
 
 echo "=== [3/6] Runtime Unit + MT + 4-Core Speedup + P6-A Stdlib (test_rt.c + test_prof.c) ==="
 # The seven test binaries are independent: build them all at once (bounded: 8
@@ -411,6 +415,7 @@ bg_start "$TMP_DIR/cc_adj.log" "$CC" -std=c11 -O2 -Wall -Wextra -Werror -I"$RT_D
 CC_ADJ_PID="$BG_PID"
 bg_start "$TMP_DIR/cc_hooks_ar.log" env CC="$CC" PION_RT_EXTRA_CFLAGS="$_EXTRA_HOOK_FLAGS" ROOT_DIR="$ROOT_DIR" RT_DIR="$RT_DIR" OUT_DIR="$OUT_DIR" \
   sh -euc 'sh "$ROOT_DIR/scripts/build-runtime.sh" --rt-lib "$OUT_DIR/libpionrt_hooks_linux.a" --no-size-gate
+    . "$ROOT_DIR/scripts/need-built.sh"; need_built build-runtime.sh "$OUT_DIR/libpionrt_hooks_linux.a"
     "$CC" -std=c11 -O2 -Wall -Wextra -Werror -I"$RT_DIR" \
       "$RT_DIR/test_alloc_hooks.c" "$OUT_DIR/libpionrt_hooks_linux.a" -lm -lpthread -o "$OUT_DIR/test_alloc_hooks_archive_linux"'
 CC_HOOKS_AR_PID="$BG_PID"
