@@ -1,0 +1,393 @@
+///|
+// =============================================================================
+// Source positions of a dependency loaded from its `.pionstub`
+// =============================================================================
+//
+// An error in an importer can point into a dependency: `E_PRIVATE_SYMBOL`
+// carries an edit that writes `pub ` in front of the private declaration, and
+// an omitted argument's default expression is checked in the caller at the
+// expression's own position. A stub is one reformatted file, so those positions
+// come from its `// @pion-pos` header lines, one per source file that has any:
+//
+//   // @pion-pos <file index> <item> <item> ...
+//
+// The index counts the package's production files in loader order (the order
+// the check key hashes them in), so a stub shared between worktrees names no
+// path: the loader pairs it with the paths of the package it loads. An item is
+// a private declaration, `<kind>:<name>@<line>:<col>` (`f` function or method
+// `Type::name`, `s` struct, `e` enum, `t` trait), or the default of parameter
+// `i`, `d:<function>#<i>@<positions>`: every node of the expression in the
+// order of `sp_expr`, `<line>:<col>` or `<col>` on the line of the one before.
+//
+// The lines are for diagnostics only. `stub_codegen_text` drops them, so moving
+// a declaration changes no importer's code generation key, and `pionc check`
+// keys never hash a stub. They are read when an error needs them.
+
+///|
+let POS_MARK : String = "// @pion-pos "
+
+///|
+/// Where the diagnostics about a stub-backed package point.
+pub struct StubSrc {
+  /// The production files of the package, as the loader names them.
+  paths : Array[String]
+  /// The stub's `// @pion-pos` lines.
+  lines : Array[String]
+}
+
+///|
+/// The source positions `stub` records, for the package read from `paths`.
+pub fn stub_src_new(stub : String, paths : Array[String]) -> StubSrc {
+  let lines : Array[String] = []
+  let n = stub.length()
+  let mut pos = 0
+  while pos < n && lex_eq_at(stub, pos, "// @pion-") {
+    let mut eol = pos
+    while eol < n && stub.code_unit_at(eol) != 10 {
+      eol = eol + 1
+    }
+    if lex_eq_at(stub, pos, POS_MARK) {
+      lines.push(slice_str(stub, pos + POS_MARK.length(), eol))
+    }
+    pos = eol + 1
+  }
+  StubSrc::{ paths: paths, lines: lines }
+}
+
+///|
+fn sp_opt_expr(e : Option[Expr], out : Array[Span]) -> Unit {
+  match e {
+    Some(x) => sp_expr(x, out)
+    None => ()
+  }
+}
+
+///|
+fn sp_exprs(es : Array[Expr], out : Array[Span]) -> Unit {
+  for e in es {
+    sp_expr(e, out)
+  }
+}
+
+///|
+fn sp_pat(p : Pattern, out : Array[Span]) -> Unit {
+  match p {
+    PWild(sp) | PIdent(_, sp) | PBool(_, sp) | PInt(_, sp) | PString(_, sp) | PChar(_, sp) => out.push(sp)
+    PVariant(_, _, ps, _, sp) | PTuple(ps, sp) => {
+      out.push(sp)
+      for q in ps {
+        sp_pat(q, out)
+      }
+    }
+  }
+}
+
+///|
+/// The spans of `e` and of everything in it, parents first. The stub writes the
+/// expression back as code that parses to the same tree, so the two lists of
+/// one default expression, from the source and from the stub, pair up.
+fn sp_expr(e : Expr, out : Array[Span]) -> Unit {
+  out.push(expr_span(e))
+  match e {
+    EInt(_, _) | EInt64(_, _) | EUInt(_, _) | EUInt64(_, _) | EDouble(_, _) | EFloat(_, _) | EBool(_, _)
+    | EByte(_, _) | EChar(_, _) | EString(_, _) | EIdent(_, _) | EPath(_, _, _) | EUnit(_) => ()
+    EUnary(_, x, _) | EField(x, _, _) | EMove(x, _) | EAs(x, _, _) | ETry(x, _) | ENamedArg(_, _, x, _)
+    | EMutArg(x, _) => sp_expr(x, out)
+    EBinary(_, a, b, _) | EIndex(a, b, _) | EScope(a, b, _) | ESpawn(a, b, _) => {
+      sp_expr(a, out)
+      sp_expr(b, out)
+    }
+    ECall(f, args, _) | EMethodCall(f, _, args, _) => {
+      sp_expr(f, out)
+      sp_exprs(args, out)
+    }
+    EDotVariant(_, es, _) | EArrayLit(es, _) | ETuple(es, _) | EInterp(es, _) => sp_exprs(es, out)
+    EStructLit(_, base, fields, _) => {
+      sp_opt_expr(base, out)
+      for f in fields {
+        out.push(f.span)
+        sp_expr(f.value, out)
+      }
+    }
+    EBlock(ss, _) => sp_stmts(ss, out)
+    EIf(c, ss, els, _) => {
+      sp_expr(c, out)
+      sp_stmts(ss, out)
+      sp_opt_expr(els, out)
+    }
+    EMatch(x, arms, _) => {
+      sp_expr(x, out)
+      for a in arms {
+        out.push(a.span)
+        sp_pat(a.pat, out)
+        sp_opt_expr(a.guard_expr, out)
+        sp_expr(a.body, out)
+      }
+    }
+    EIs(x, p, _) => {
+      sp_expr(x, out)
+      sp_pat(p, out)
+    }
+    EClosure(ps, _, ss, _) => {
+      for p in ps {
+        out.push(p.span)
+      }
+      sp_stmts(ss, out)
+    }
+  }
+}
+
+///|
+fn sp_stmts(ss : Array[Stmt], out : Array[Span]) -> Unit {
+  for s in ss {
+    sp_stmt(s, out)
+  }
+}
+
+///|
+fn sp_stmt(s : Stmt, out : Array[Span]) -> Unit {
+  match s {
+    SLet(_, _, _, x, sp) | SLetTuple(_, _, x, sp) | SExpr(x, sp) => {
+      out.push(sp)
+      sp_expr(x, out)
+    }
+    SAssign(a, b, sp) | SCompoundAssign(_, a, b, sp) | SDebugAssert(a, b, sp) => {
+      out.push(sp)
+      sp_expr(a, out)
+      sp_expr(b, out)
+    }
+    SGuard(x, body, sp) | SWhile(x, body, sp) | SForIn(_, _, x, body, sp) => {
+      out.push(sp)
+      sp_expr(x, out)
+      sp_stmts(body, out)
+    }
+    SBenchLoop(body, sp) => {
+      out.push(sp)
+      sp_stmts(body, out)
+    }
+    SFor(init, c, step, body, sp) => {
+      out.push(sp)
+      sp_stmt(init, out)
+      sp_expr(c, out)
+      sp_stmt(step, out)
+      sp_stmts(body, out)
+    }
+    SForRange(_, a, b, _, body, sp) => {
+      out.push(sp)
+      sp_expr(a, out)
+      sp_expr(b, out)
+      sp_stmts(body, out)
+    }
+    SReturn(x, sp) => {
+      out.push(sp)
+      sp_opt_expr(x, out)
+    }
+    SBreak(sp) | SContinue(sp) => out.push(sp)
+  }
+}
+
+///|
+/// The `// @pion-pos` lines of the stub of `pkg`. A package re-emitted from its
+/// own stub keeps the lines it was loaded with.
+fn stub_pos_lines(pkg : Package, tc_opt : Option[TypeChecker], keep_priv_fns : Map[String, Bool]) -> String {
+  let sb = StringBuilder()
+  match tc_opt {
+    Some(tc) if tc.from_stub => {
+      match tc.stub_src {
+        Some(src) => { for l in src.lines { sb.write_string(POS_MARK + l + "\n") } }
+        None => ()
+      }
+      return sb.to_string()
+    }
+    _ => ()
+  }
+  let mut fi = 0
+  while fi < pkg.files.length() {
+    let f = pkg.files[fi]
+    let items = StringBuilder()
+    if !f.path.ends_with(".pionstub") {
+      let decl = fn(kind : String, name : String, sp : Span) -> Unit {
+        items.write_string(" " + kind + ":" + name + "@" + sp.line.to_string() + ":" + sp.col.to_string())
+      }
+      for d in f.decls {
+        match d {
+          DStruct(sd) if !sd.is_pub => decl("s", sd.name, sd.span)
+          DEnum(ed) if !ed.is_pub => decl("e", ed.name, ed.span)
+          DTrait(td) if !td.is_pub => decl("t", td.name, td.span)
+          DExternFn(ed) if !ed.is_pub => decl("f", ed.name, ed.span)
+          DFn(fd) => {
+            let key = stub_fn_key(fd)
+            if !fd.is_pub {
+              decl("f", key, fd.span)
+            }
+            // The parameters of a private function nothing reaches are not in the stub.
+            if fd.is_pub || fd.is_into || keep_priv_fns.contains(key) {
+              let mut pi = 0
+              while pi < fd.params.length() {
+                match fd.params[pi].default_expr {
+                  Some(e) => {
+                    let spans : Array[Span] = []
+                    sp_expr(e, spans)
+                    items.write_string(" d:" + key + "#" + pi.to_string() + "@")
+                    let mut line = 0
+                    let mut i = 0
+                    while i < spans.length() {
+                      if i > 0 {
+                        items.write_string(",")
+                      }
+                      if spans[i].line != line {
+                        line = spans[i].line
+                        items.write_string(line.to_string() + ":")
+                      }
+                      items.write_string(spans[i].col.to_string())
+                      i = i + 1
+                    }
+                  }
+                  None => ()
+                }
+                pi = pi + 1
+              }
+            }
+          }
+          _ => ()
+        }
+      }
+    }
+    if items.length() > 0 {
+      sb.write_string(POS_MARK + fi.to_string())
+      sb.write_string(items.to_string())
+      sb.write_string("\n")
+    }
+    fi = fi + 1
+  }
+  sb.to_string()
+}
+
+///|
+/// The positions recorded for item `key` in `src`.
+fn stub_src_find(src : StubSrc, key : String) -> Array[Span] {
+  let out : Array[Span] = []
+  let pat = " " + key + "@"
+  for l in src.lines {
+    let at = l.index_of(pat)
+    let fi = slice_str(l, 0, l.index_of(" ")).to_int().unwrap_or(-1)
+    if at > 0 && fi >= 0 && fi < src.paths.length() {
+      let mut line = 0
+      let mut num = 0
+      let mut i = at + pat.length()
+      while i <= l.length() {
+        let c = if i < l.length() { l.code_unit_at(i) } else { 32 }
+        if c == 58 {
+          line = num
+          num = 0
+        } else if c == 44 || c == 32 {
+          out.push(span_new(src.paths[fi], line, num))
+          if c == 32 {
+            return out
+          }
+          num = 0
+        } else {
+          num = num * 10 + (c - 48)
+        }
+        i = i + 1
+      }
+    }
+  }
+  out
+}
+
+///|
+/// The declaration in the sources of private `sym` of the stub-backed package
+/// `pkg_name` (`kind` as `E_PRIVATE_SYMBOL` names it), or an empty span.
+fn stub_decl_span(tc : TypeChecker, pkg_name : String, kind : String, sym : String) -> Span {
+  match lookup_imported_pkg_transitive(tc, pkg_name) {
+    Some(ip) =>
+    match ip.tc.stub_src {
+      Some(src) => {
+        let found = stub_src_find(src, slice_str(kind, 0, 1) + ":" + sym)
+        if found.length() == 1 { found[0] } else { span_new("", 0, 0) }
+      }
+      None => span_new("", 0, 0)
+    }
+    None => span_new("", 0, 0)
+  }
+}
+
+///|
+/// The source position of the default-expression node at `line`:`col` of the
+/// stub of `dep`. Empty when that is not certain: the stub's tree has another
+/// number of nodes than the source's, or nodes that share the position in the
+/// stub (a statement and the expression it starts with) do not in the source.
+fn stub_default_span(dep : TypeChecker, src : StubSrc, line : Int, col : Int) -> Span {
+  let none = span_new("", 0, 0)
+  let find = fn(key : String, fd : FnDecl) -> Span {
+    let mut pi = 0
+    while pi < fd.params.length() {
+      let spans : Array[Span] = []
+      sp_opt_expr(fd.params[pi].default_expr, spans)
+      let mut from : Array[Span] = []
+      let mut at = none
+      let mut i = 0
+      while i < spans.length() {
+        if spans[i].line == line && spans[i].col == col {
+          if at.line == 0 {
+            from = stub_src_find(src, "d:" + key + "#" + pi.to_string())
+            if from.length() != spans.length() {
+              return none
+            }
+            at = from[i]
+          } else if from[i].line != at.line || from[i].col != at.col {
+            return none
+          }
+        }
+        i = i + 1
+      }
+      if at.line > 0 {
+        return at
+      }
+      pi = pi + 1
+    }
+    none
+  }
+  for fns in [dep.fns, dep.methods] {
+    for key in fns.keys() {
+      match fns.get(key) {
+        Some(fi) if fi.has_default => {
+          let sp = find(key, fi.decl)
+          if sp.line > 0 {
+            return sp
+          }
+        }
+        _ => ()
+      }
+    }
+  }
+  none
+}
+
+///|
+/// Moves the diagnostics of a check that point into the stub of a dependency
+/// (a default expression expanded in a call) to the dependency's sources.
+pub fn stub_map_diags(cr : CheckedPackage) -> Unit {
+  let mut i = 0
+  while i < cr.diagnostics.length() {
+    let d = cr.diagnostics[i]
+    if d.file.ends_with(".pionstub") {
+      let pkg_name = slice_str(d.file, 0, d.file.length() - ".pionstub".length())
+      match lookup_imported_pkg_transitive(cr.tc, pkg_name) {
+        Some(ip) =>
+        match ip.tc.stub_src {
+          Some(src) => {
+            let sp = stub_default_span(ip.tc, src, d.line, d.col)
+            if sp.line > 0 {
+              cr.diagnostics[i] = Diagnostic::{ ..d, file: sp.file, line: sp.line, col: sp.col }
+            }
+          }
+          None => ()
+        }
+        None => ()
+      }
+    }
+    i = i + 1
+  }
+}

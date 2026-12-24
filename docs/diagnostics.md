@@ -262,7 +262,7 @@ fn pick[T: Zero + One]() -> T {
 
 A thread boundary such as `spawn` or `#any_thread` cannot share mutable `!Send` state, and a mutex must keep `!Send` values inside the lock.
 
-`spawn`: the closure captures a mutable or `!Send` local, or reaches a mutable `!Send` top-level `let` through the fns it calls (plain wrappers and local bodied `extern "C" fn`s included). Share through `Mutex::new(...)` / `AtomicInt::new(...)`; `move` transfers an owned value but does not make shared state safe.
+`spawn`: the closure captures a mutable or `!Send` local, or reaches a mutable `!Send` top-level `let` through the fns it calls (plain wrappers and local bodied `extern "C" fn`s included). Share through `Mutex::new(...)` / `AtomicInt::new(...)`; `move` transfers an owned value but does not make shared state safe. A private `let` of another package is only `E_PRIVATE_SYMBOL`, whatever it holds.
 
 Mutex: a bare `m.lock()` on a `Mutex[T]` whose `T` is `!Send` (a mutable reference would escape past `unlock()`), or a callback of `with_lock` / `update` / `replace_with` that lets a `!Send` part of the guarded payload out, or puts a `!Send` value in that something outside still holds. Access the payload through `m.with_lock(fn(v) { ... })` / `m.update(fn(v) { ... })`.
 

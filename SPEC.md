@@ -101,6 +101,7 @@ This spec is the **single source of truth** shared by `runtime/`, `vendor/qbe/`,
        via a local or top-level closure (even with `move`), or across packages (persisted in `.pionsig` and `.pionstub` via `// @pion-mut-global <key>`) — or shipping a `!Send` value/closure retaining such access over `Channel::send` or `Mutex::new`,
        is a compile-time error (`E_NOT_SEND`). Single-threaded code, `Send` top-level bindings (`Mutex`, `AtomicInt`, `Channel`, `ImmArray`/`ImmBytes`, scalars/immutable structs),
        and private top-level `Array[T]` / `FixedArray[T]` / `Bytes` lookup tables with `Send` element types whose every reference in the package is strictly read-only remain permitted.
+       Naming a private `let` of another package is `E_PRIVATE_SYMBOL` alone, never `E_NOT_SEND` as well, whatever the binding holds.
        A method call on such a table counts as read-only only when resolved to a read-only sequence builtin.
        The same package-wide analysis determines native global ownership, including private lookup candidates written or allowed to escape in any file.
        When dynamically initialized in single-threaded mode, mutable `!Send` roots stay plain objects of the thread holding tid `1`, so after `pion_enter_mt()` objects stored in them keep non-atomic RC (§4.2 `pion_rc_immortalize`).
@@ -2593,7 +2594,7 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
   Option values, search terms after `search --` and program arguments after a `run` input, evaluation or `--` retain their meaning.
 - **Coded driver errors**: a driver error whose message starts with a stable code (`E_XXX: ...`, e.g. `E_STD_NOT_FOUND`, `E_PROFILE_STRIPPED`) is printed as `{"ok":false,"code":"E_XXX","error":"..."}` (the message without the prefix) under `--json` and as `error[E_XXX]: ...` on stderr otherwise, by every command that reports it (`check`, `lint`, `test`, `doc`, `bench`, `add`, `build`, `run`, `fetch`, ...).
 - **Source path inputs**: `.pionstub` and `.pionsig` are compiler-internal CAS artefacts (§6);
-  their file suffix unlocks stub-only behaviour (`from_stub`, the `// @pion-feff` / `// @pion-mut-global` / `// @pion-pure` / `// @pion-fresh` / `// @pion-no-runtime-init` header lines), so they are never accepted as user source.
+  their file suffix unlocks stub-only behaviour (`from_stub`, the `// @pion-feff` / `// @pion-mut-global` / `// @pion-pure` / `// @pion-fresh` / `// @pion-pos` / `// @pion-no-runtime-init` header lines), so they are never accepted as user source.
   Every path argument of `check`, `lint`, `query`, `emit-sig`, `build`, `run`, `fmt`, `test`, `doc`, `bench` and `extract-lean` ending in `.pionstub` or `.pionsig` (ASCII case-insensitively, ignoring trailing `/`, `\`, `.` and spaces) fails with `E_INTERNAL_ARTIFACT_INPUT` (exit `1`;
   `{"ok":false,"code":"E_INTERNAL_ARTIFACT_INPUT","error":"..."}` under `--json`, `error[E_INTERNAL_ARTIFACT_INPUT]: ...` otherwise) before anything is read, parsed or type-checked;
   program arguments after the `run` target are not paths and are not checked.
@@ -3051,7 +3052,9 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
   - `E_PRIVATE_SYMBOL`: accessing a non-`pub` function, struct, enum, method, or constant from an imported package.
   - `E_IMPORT_CYCLE`: cyclic package dependency detected across `pion.toml` manifests.
   - `E_UNKNOWN_PACKAGE`: importing or depending on an undeclared package (including a `[dev-dependencies]` entry imported under `build` / `run` / `check`, which never load them, and imported by a production file under `check --include-tests`).
-  - `E_DEV_DEPENDENCY_IMPORT`: a non-`*_test.pion` file imports a `[dev-dependencies]` entry (reported by `pionc test` / `pionc lint`; the fix is moving it to `[dependencies]`).
+  - `E_DEV_DEPENDENCY_IMPORT`: a non-`*_test.pion` file imports a `[dev-dependencies]` entry (reported by `pionc test`;
+    `pionc lint` reports it as `E_UNKNOWN_PACKAGE`;
+    the fix is moving it to `[dependencies]`).
   - `E_DUPLICATE_C_SYMBOL`: two `extern "C" fn ... { ... }` definitions across packages export the same C symbol name.
   - `E_EXTERNAL_NATIVE_DENIED`: an external (`git` or registry) dependency declares native link/compile settings (`[link*]`, `[link.dep.*]`, or `[link.test*]` in test/lint/fetch/add loads) or an `extern "C" fn` declaration without being listed in the root `pion.toml` `[native] allow_deps`.
     Only the root package (or root workspace) manifest may grant authorization; `[native] allow_deps` in non-root manifests is ignored.
@@ -4008,6 +4011,12 @@ A self-contained, offline quick reference for agents writing Pion, compiled into
   It follows the same `.pionstub`-only parsing rule, its absence fails closed (the call stays), and since it changes importers' code `drv_stub_hash` hashes it.
   Last come `// @pion-derive-imports <Type>|<alias>,...` lines (sorted aliases, `.pionstub`-only, kept on round-trip, hashed): for a `#derive(Json|Show)` type of a multi-file package whose file has fewer imports than the merged stub, they list that file's import aliases (after the stub's alias renames), and the stub's re-expansion picks the provider among those only, so a sibling file importing another provider package is not `E_DERIVE_AMBIGUOUS_PROVIDER`;
   single-file packages and packages without such types get none.
+  `// @pion-pos <file index> <item> ...` lines, one per production source file that needs one (the index counts the files in the order the check key hashes them, so a shared stub names no path), record where diagnostics about the package point:
+  `<kind>:<name>@<line>:<col>` for each private function or method (`f`), struct (`s`), enum (`e`) and trait (`t`), and `d:<function>#<parameter>@<positions>` for every node of a default-argument expression, parents first (`<line>:<col>`, or `<col>` alone on the line of the node before).
+  A node is found by its position in the stub, so the stub keeps the parentheses that tell a statement from the expression it starts with (`(f(1))`);
+  a default whose stub parses to another number of nodes than recorded gets no position rather than a wrong one.
+  An importer reads them only when it reports an error, so `pionc check` gives the same positions and `edits` whether a dependency was loaded from its stub or its sources, and never loads one from its sources again for that.
+  They follow the same `.pionstub`-only parsing and round-trip rules, and `drv_stub_hash` hashes the stub without them: an edit that only moves declarations writes the package's own stub again and keeps every importer's keys.
   A final optional `// @pion-diagnostic-bytes N` header counts the bytes after a separate `// private diagnostics` line at the end of the declaration body.
   The suffix holds only name-only private free functions and top-level bindings (including their `#thread_local` attributes) that are unreachable from retained declarations.
   The compiler keeps them in the parsed stub for `E_PRIVATE_SYMBOL` diagnostics.
@@ -4031,7 +4040,7 @@ A self-contained, offline quick reference for agents writing Pion, compiled into
   A `--profile` build's importers always read their upstreams' sources (`.syms` and sample sites need every function's and statement's position), and their keys hash those sources (`drv_stub_hash`).
 - **Cross-Package Incremental Isolation**: `pionc check` CAS keys depend on upstream packages' `.pionsig` SHA-256 hashes including lookup shadow names (never upstream function bodies or `.pionstub` `// @pion-feff` lines),
   while downstream codegen CAS keys (Native `.o` and multi-package `--target wasm32` `.ssa`/`.wasm`) also incorporate upstream `.pionstub` content hashes (`drv_stub_hash`,
-  which leaves out the lint-only `// @pion-pure` lines, the check-only `// @pion-fresh` lines and validated diagnostic suffixes) so body edits that leave `pub` signatures, inlined bodies,
+  which leaves out the lint-only `// @pion-pure` lines, the check-only `// @pion-fresh` lines, the `// @pion-pos` lines and validated diagnostic suffixes) so body edits that leave `pub` signatures, inlined bodies,
   and resolved `// @pion-feff` summaries unchanged still yield 100% CAS hit, whereas edits that flip an exported function's resolved `#feff` summary automatically invalidate downstream codegen without spurious `pionc check` misses.
 - **Incremental `pionc check` & Multi-Package `wasm32` CAS**:
   - `pionc check [--jobs <n>] [--package <name>|-p <name>]... [--exclude <name>]... [path...]` and `pionc check --fix` cache clean packages' `.pionsig` and `.pionstub` in `$PION_CACHE_DIR/sig/` keyed by `(pkg_sources, upstream_.pionsig_hashes, "check", self_fp)` (using only the running `pionc` binary fingerprint without probing `qbe`/`libpionrt.a`). Packages that emit diagnostics or depend on an errored upstream are never cached.

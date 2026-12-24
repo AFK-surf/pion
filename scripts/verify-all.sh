@@ -940,6 +940,8 @@ PION_P130_ALL=1 sh "$ROOT_DIR/tests/e2e/p130_real_workload_data_opts/run_e2e.sh"
 sh "$ROOT_DIR/tests/e2e/p125_string_span_map_entry/run_e2e.sh" "$PIONC2"
 # offload S: the `check --server` protocol and diagnostics (run_e2e.sh:11); native builds (:463-518, ASan :514-520) only confirm checked programs build
 sh "$ROOT_DIR/tests/e2e/pionc_check_server/run_e2e.sh" "$PIONC2"
+# offload S: diagnostics from stubs against sources (probe.py) and after a dependency moved (stale.py); its 6 builds only confirm cache hits
+sh "$ROOT_DIR/tests/e2e/check_stub_parity/run_e2e.sh" "$PIONC2"
 # offload S: enum / Result SROA by output and the SSA (run_e2e.sh:2-14; native :320-343); ASan is a by-the-way memory check (:338-347)
 sh "$ROOT_DIR/tests/e2e/p85_enum_sroa/run_e2e.sh" "$PIONC2"
 # P123: amd64_sysv release guarded Array[Int] exchange (qbe_emit_guarded_exchange; @exchange_ structure on 6 targets + dev, 614 edge cases vs reference in --release and dev, 4 checked-loop SIGABRT traps with exact index, fannkuchredux = C with one 8-instruction exchange loop).
