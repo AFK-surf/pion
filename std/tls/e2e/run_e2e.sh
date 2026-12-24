@@ -544,7 +544,8 @@ try:
         raw = socket.create_connection(("127.0.0.1", port), timeout=5)
         with ctx.wrap_socket(raw, server_hostname="localhost", suppress_ragged_eofs=False) as s:
             s.settimeout(5)
-            s.sendall(b"GET /big HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            # Every other client sends a body that the server never reads.
+            s.sendall(b"GET /big HTTP/1.1\r\nHost: localhost\r\n\r\n" + b"x" * (i % 2 * 65536))
             got = 0
             last_pause = 0
             while True:
@@ -745,6 +746,7 @@ if sys.platform in ("msys", "cygwin"):
     env["SSL_CERT_FILE"] = subprocess.check_output(["cygpath", "-w", cert], text=True).strip()
 
 mac = sys.platform == "darwin"
+windows = sys.platform in ("msys", "cygwin", "win32")
 
 def run(version, way, pieces, count, reads, peer="", ciphers=None, at_once=1):
     # `peer`: "unread" sends 64 KB before the client writes, "slow" takes 0.5 ms
@@ -756,21 +758,22 @@ def run(version, way, pieces, count, reads, peer="", ciphers=None, at_once=1):
     ctx.maximum_version = version
     if ciphers:
         ctx.set_ciphers(ciphers)
-    if not mac:
-        # A socket closed with session tickets unread in it is reset, and what
-        # was still on its way is lost: not what this group is about.
-        ctx.num_tickets = 0
     ctx.load_cert_chain(cert, key)
     want = piece * pieces or piece[:16]
     bad = {}
+    # A Windows peer that sends once the client is gone (its session tickets, if
+    # it is slow) is reset and loses what it has not read. Only a client that waits
+    # for the peer's end avoids that, so there it says when it has sent everything.
+    told = unread or windows
     srv = socket.socket()
-    if mac:
+    if mac or windows and not reads:
         # A small window keeps the end of the stream with the client when it closes.
+        # Windows would otherwise widen it, and take in the rest unread.
         srv.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
     srv.bind(("127.0.0.1", 0))
     srv.listen(8)
     srv.settimeout(30)
-    child = subprocess.Popen([exe, "sendclose", str(srv.getsockname()[1]), way, str(pieces), str(count // at_once), "unread" if unread else "read", str(at_once)], env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    child = children[what] = subprocess.Popen([exe, "sendclose", str(srv.getsockname()[1]), way, str(pieces), str(count // at_once), "unread" if told else "read", str(at_once)], env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     def serve(i, raw):
         raw.settimeout(30)
         got = b""
@@ -778,6 +781,7 @@ def run(version, way, pieces, count, reads, peer="", ciphers=None, at_once=1):
             s = ctx.wrap_socket(raw, server_side=True, suppress_ragged_eofs=False)
             if unread:
                 s.sendall(piece)
+            if told:
                 child.stdin.write("\n")
                 child.stdin.flush()
             if not reads:
@@ -836,15 +840,17 @@ def run(version, way, pieces, count, reads, peer="", ciphers=None, at_once=1):
     lines.append("std/tls sendclose %s: %s%s; %s" % (what, "ok" if ok else "FAIL", " %d of %d cut short, first: %s" % (len(bad), count, next(iter(bad.values()))) if bad else "", out.replace("\n", " | ")))
     failed.extend([] if ok else [what])
 
-lines, failed, waited = [], [], set()
+lines, failed, waited, children = [], [], set(), {}
 work = []
+# Only macOS connects by itself; elsewhere both ways are one.
+ways = ("native", "wrap") if mac else ("wrap",)
 for version in (ssl.TLSVersion.TLSv1_3, ssl.TLSVersion.TLSv1_2):
-    # Only macOS connects by itself; elsewhere both ways are one.
-    for way in ("native", "wrap") if mac else ("wrap",):
+    for way in ways:
         work += [(version, way, 0, 40, True), (version, way, 16, 40, True)]
+# What the peer sent and nobody read must not cost it the end of the stream.
+# (With TLS 1.3 its session tickets are unread in the groups above, too.)
+work += [(ssl.TLSVersion.TLSv1_3, way, n, 40, True, "unread") for way in ways for n in (0, 16)]
 if mac:
-    # Elsewhere a socket closed with data unread in it is reset, as with tickets.
-    work += [(ssl.TLSVersion.TLSv1_3, way, n, 40, True, "unread") for way in ("native", "wrap") for n in (0, 16)]
     # These closes take 50 to 150 ms, far from the limit. Side by side they leave
     # more often a moment in which TCP has nothing to send while the last records
     # are still above it; the peer's bytes keep coming in as the socket goes away;
@@ -852,25 +858,35 @@ if mac:
     work += [(ssl.TLSVersion.TLSv1_3, "wrap", 16, 160, True, "slow", None, 8)]
     work += [(ssl.TLSVersion.TLSv1_3, way, 16, 40, True, "reply", None, 8) for way in ("native", "wrap")]
     work += [(ssl.TLSVersion.TLSv1_2, way, 16, 80, True, "slow", "ECDHE-ECDSA-AES128-SHA", 8) for way in ("native", "wrap")]
+else:
+    # No "reply" on Windows: a peer there that sends once the client is gone loses
+    # what it received and has not read, whatever the client's close waited for.
+    work += [(ssl.TLSVersion.TLSv1_3, "wrap", 16, 10, True, peer) for peer in (("slow",) if windows else ("slow", "reply"))]
 # How much a peer that never reads takes before a write blocks depends on the
 # system. The most that still fits leaves the close something to wait for, so
-# on macOS one of these sizes reaches the limit.
-for way in ("native", "wrap") if mac else ("wrap",):
-    work += [(ssl.TLSVersion.TLSv1_3, way, n, 1, False) for n in (range(3, 11) if mac else (1,))]
+# one of these sizes reaches the limit.
+fill = range(3, 11) if mac else (1, 2, 4, 16, 64)
+for way in ways:
+    work += [(ssl.TLSVersion.TLSv1_3, way, n, 1, False) for n in fill]
 def guarded(job):
     try:
         run(*job)
     except BaseException as e:
         failed.append("%s: %r" % (job, e))
-threads = [threading.Thread(target=guarded, args=(job,)) for job in work]
+threads = [threading.Thread(target=guarded, args=(job,), daemon=True) for job in work]
 t0 = time.monotonic()
 for t in threads:
     t.start()
 for t in threads:
-    t.join()
+    t.join(max(0, t0 + 40 - time.monotonic()))
 print("\n".join(sorted(lines)))
-if mac:
-    failed += ["%s: no close waited for a peer that never reads" % w for w in ("native", "wrap") if w not in waited]
+stuck = [what for what, child in children.items() if child.poll() is None]
+if stuck or any(t.is_alive() for t in threads):
+    for what in stuck:
+        children[what].kill()
+    print("FAIL: std/tls sendclose: not done after 40 s: " + ("; ".join(stuck) or "peer"), flush=True)
+    os._exit(1)
+failed += ["%s: no close waited for a peer that never reads" % w for w in ways if w not in waited]
 if failed:
     sys.exit("FAIL: std/tls sendclose: " + "; ".join(failed))
 print("std/tls sendclose: %d connections, %.2f s" % (sum(j[3] for j in work), time.monotonic() - t0))

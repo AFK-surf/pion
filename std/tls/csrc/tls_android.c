@@ -21,6 +21,7 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include "tls_abi.h"
+#include "tls_linger.h"
 #include "tls_wake_reg.h"
 #include "pion_ioerr.h"
 
@@ -1871,6 +1872,8 @@ void pion_tls_close(void *h) {
     pion_tls_wake_reg_remove(c->wake_token);
     c->wake_token = 0;
   }
+  int64_t linger_until = pion_linger_now_ms() + PION_TLS_LINGER_MS;
+  int linger = c->fd >= 0 && !c->io_err && pion_linger_needed(c->fd, 1);
   JNIEnv *env = ready(NULL, 0);
   if (env && (*env)->PushLocalFrame(env, 16) == 0) {
     char err[8];
@@ -1878,12 +1881,13 @@ void pion_tls_close(void *h) {
     pthread_mutex_lock(&c->wr);
     (*env)->CallVoidMethod(env, c->engine, J.eng_close_out);
     if (!(*env)->ExceptionCheck(env)) {
-      (void)wrap_send(env, c, NULL, 0, android_now_ms() + 500, -1, &res, err, (int32_t)sizeof err);
+      (void)wrap_send(env, c, NULL, 0, linger_until, -1, &res, err, (int32_t)sizeof err);
     }
     pthread_mutex_unlock(&c->wr);
     (*env)->ExceptionClear(env);
     (*env)->PopLocalFrame(env, NULL);
   }
+  if (linger) pion_linger(c->fd, linger_until);
   if (c->fd >= 0) close(c->fd);
   conn_free(env, c);
 }

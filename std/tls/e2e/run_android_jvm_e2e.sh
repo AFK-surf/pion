@@ -11,7 +11,8 @@
 #        with SNI="localhost", negotiated protocol/cipher inspection, and tls_wrap_fd upgrade.
 #     6. Hostname mismatch ("127.0.0.1" vs DNS:localhost cert) is rejected; wrap_fd failure
 #        preserves caller's fd.
-#     7. shutdown(fd, SHUT_RDWR) from another thread unblocks a pending pion_tls_read.
+#     7. A client that writes 1 MiB and closes loses nothing.
+#     8. shutdown(fd, SHUT_RDWR) from another thread unblocks a pending pion_tls_read.
 #
 # Usage: sh std/tls/e2e/run_android_jvm_e2e.sh
 set -eu
@@ -608,6 +609,25 @@ int main(int argc, char **argv) {
   }
   free(s_buf);
 
+  /* 17. Close right after a large write, with TLS 1.3 session tickets unread: the
+   *     server must get all of it and a clean end. */
+  {
+    const char *up_req = "POST /upload HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1048576\r\n\r\n";
+    char *up = (char *)malloc(1048576);
+    if (!up) die("oom upload");
+    memset(up, 'u', 1048576);
+    for (int i = 0; i < 8; i++) {
+      h = pion_tls_connect_ex("localhost", port, 1, 5000, NULL, &fd, err, sizeof err);
+      if (!h) die("upload connect failed");
+      if (pion_tls_write(h, (const uint8_t *)up_req, (int32_t)strlen(up_req), err, sizeof err) != (int32_t)strlen(up_req) ||
+          pion_tls_write(h, (const uint8_t *)up, 1048576, err, sizeof err) != 1048576) {
+        die("upload write failed");
+      }
+      pion_tls_close(h);
+    }
+    free(up);
+  }
+
   printf("ANDROID_JVM_TLS_OK proto=%s cipher=%s alpn_len=%d version=%s\n", proto, cipher, alpn_len, v1);
   (*vm)->DestroyJavaVM(vm);
   return 0;
@@ -641,12 +661,13 @@ srv.listen(8)
 srv.settimeout(30)
 print(srv.getsockname()[1], flush=True)
 refusals = 0
+cut = []
 for _ in range(count):
     raw, _ = srv.accept()
     raw.settimeout(5)
     seen["sni"] = ""
     try:
-        s = ctx.wrap_socket(raw, server_side=True)
+        s = ctx.wrap_socket(raw, server_side=True, suppress_ragged_eofs=False)
     except (ssl.SSLError, OSError):
         refusals += 1
         raw.close()
@@ -672,6 +693,17 @@ for _ in range(count):
         k, _, v = ln.partition(":")
         if k.strip().lower() == "content-length":
             clen = int(v.strip())
+    if path == "/upload":
+        end = "end"
+        try:
+            while chunk := s.recv(65536):
+                body += chunk
+        except (ssl.SSLError, OSError) as e:
+            end = str(e)
+        if len(body) != clen or end != "end":
+            cut.append("%d of %d bytes, %s" % (len(body), clen, end))
+        s.close()
+        continue
     while len(body) < clen:
         body += s.recv(65536)
     if path == "/stall":
@@ -720,7 +752,9 @@ for _ in range(count):
     except (ssl.SSLError, OSError):
         pass
     s.close()
-sys.exit(0 if refusals == 2 else 1)
+if cut:
+    print("FAIL: %d of 8 uploads cut short by the close: %s" % (len(cut), cut[0]), file=sys.stderr)
+sys.exit(0 if refusals == 2 and not cut else 1)
 PYEOF
 
 TLS_VERSIONS="1.3 1.2"
@@ -730,7 +764,7 @@ fi
 
 for VER in $TLS_VERSIONS; do
   rm -f "$TMP/server.rc" "$TMP/client.rc" "$TMP/driver.log"
-  { "$PYTHON" "$TMP/server.py" "$TMP/cert.pem" "$TMP/key.pem" "$VER" 13; echo $? > "$TMP/server.rc"; } | {
+  { "$PYTHON" "$TMP/server.py" "$TMP/cert.pem" "$TMP/key.pem" "$VER" 21; echo $? > "$TMP/server.rc"; } | {
     if read PORT && [ -n "$PORT" ]; then
       PORT="$(printf '%s' "$PORT" | tr -d '\r')"
       set +e
