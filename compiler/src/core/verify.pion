@@ -209,405 +209,2264 @@ fn v_lookup_enum(tc : TypeChecker, name : String) -> Option[EnumInfo] {
 }
 
 ///|
-/// Name of the forbidden component of `t` inside `#verify` code, or "".
-fn v_forbidden_in(tc : TypeChecker, fn_key : String, t : Ty, visiting : Array[String]) -> String {
-  if visiting.length() > 32 {
-    return ty_to_string(t)
+/// Layer 0 declaration-level monotone summaries (`PureSendSummary`, cached only
+/// when `tc.in_pass3 == true`), mirroring `pure_send_decl_summary`:
+///   kind 0 (`v_unique_cache`):     `ok` = NOT unique
+///   kind 1 (`v_float_cache`):      `ok` = NO float (`Double`/`Float`)
+///   kind 2 (`v_custom_eq_cache`):  `ok` = NO custom `impl Eq`
+///   kind 3 (`ty_has_fn_cache`):    `ok` = NO `TFn`/`TError`/`TDynTrait`/unknown
+///   kind 4 (`v_eq_tparams_cache`): `req[i]` = formal param `i` reachable for Eq (matches `collect_eq_tparams_rec`)
+fn v_l0_cache(tc : TypeChecker, kind : Int) -> Map[String, PureSendSummary] {
+  if kind == 0 {
+    tc.v_unique_cache
+  } else if kind == 1 {
+    tc.v_float_cache
+  } else if kind == 2 {
+    tc.v_custom_eq_cache
+  } else if kind == 3 {
+    tc.ty_has_fn_cache
+  } else {
+    tc.v_eq_tparams_cache
   }
-  match t {
-    TWorld | TPtr | TScope | TAtomicInt | TFloat =>
-      ty_to_string(t)
-    TChannel(_) => "Channel"
-    TMutex(_) => "Mutex"
-    TStrong(_) => "Strong"
-    TWeak(_) => "Weak"
-    TDynTrait(n) => "dyn " + n
-    TArray(e) | TFixedArray(e) | TOption(e) => v_forbidden_in(tc, fn_key, e, visiting)
-    TImmArray(e) => {
-      let f = v_forbidden_in(tc, fn_key, e, visiting)
-      if f != "" {
-        f
-      } else if v_unique_in(tc, e, visiting) {
-        "ImmArray[" + ty_to_string(e) + "]"
-      } else {
-        ""
+}
+
+///|
+fn v_l0_lookup_struct(tc : TypeChecker, kind : Int, name : String) -> Option[StructInfo] {
+  if kind == 3 || kind == 4 {
+    tc_lookup_struct_info(tc, name)
+  } else {
+    v_lookup_struct(tc, name)
+  }
+}
+
+///|
+fn v_l0_lookup_enum(tc : TypeChecker, kind : Int, name : String) -> Option[EnumInfo] {
+  if kind == 3 || kind == 4 {
+    tc_lookup_enum_info_qualified(tc, name)
+  } else {
+    v_lookup_enum(tc, name)
+  }
+}
+
+///|
+fn v_l0_find_tparam_rev(tparams : Array[String], pn : String) -> Int {
+  // Scan backwards to match `make_subst`'s last-index-wins behavior.
+  let mut j = tparams.length() - 1
+  while j >= 0 {
+    if tparams[j] == pn {
+      return j
+    }
+    j = j - 1
+  }
+  -1
+}
+
+///|
+fn v_l0_get_or_add(
+  tc : TypeChecker,
+  kind : Int,
+  nodes : Array[PureDeclNode],
+  idx_map : Map[String, Int],
+  expand_q : Array[Int],
+  is_struct : Bool,
+  name : String,
+) -> Int {
+  let key = (if is_struct { "S:" } else { "E:" }) + name
+  match idx_map.get(key) {
+    Some(idx) => return idx
+    None => ()
+  }
+  if tc.in_pass3 {
+    match v_l0_cache(tc, kind).get(key) {
+      Some(sum) => {
+        let idx = nodes.length()
+        nodes.push(PureDeclNode::{
+          key: key,
+          is_struct: is_struct,
+          name: name,
+          tparams: [],
+          from_cache: true,
+          expanded: true,
+          base_ok: sum.base_ok,
+          has_unknown: false,
+          req: sum.req_params,
+          rev_deps: [],
+          rev_conds: [],
+          conds: [],
+        })
+        idx_map.set(key, idx)
+        return idx
+      }
+      None => ()
+    }
+  }
+  if kind == 2 && tc_lookup_builtin_eq_impl(tc, name) is Some(_) {
+    let idx = nodes.length()
+    nodes.push(PureDeclNode::{
+      key: key,
+      is_struct: is_struct,
+      name: name,
+      tparams: [],
+      from_cache: false,
+      expanded: true,
+      base_ok: false,
+      has_unknown: false,
+      req: [],
+      rev_deps: [],
+      rev_conds: [],
+      conds: [],
+    })
+    idx_map.set(key, idx)
+    return idx
+  }
+  if kind == 4 {
+    match tc_lookup_builtin_eq_impl(tc, name) {
+      Some(iinfo) => {
+        let req : Array[Bool] = []
+        let mut bi = 0
+        while bi < iinfo.target_param_bounds.length() {
+          req.push(str_arr_contains(iinfo.target_param_bounds[bi], "@builtin:Eq"))
+          bi = bi + 1
+        }
+        let idx = nodes.length()
+        nodes.push(PureDeclNode::{
+          key: key,
+          is_struct: is_struct,
+          name: name,
+          tparams: [],
+          from_cache: false,
+          expanded: true,
+          base_ok: true,
+          has_unknown: false,
+          req: req,
+          rev_deps: [],
+          rev_conds: [],
+          conds: [],
+        })
+        idx_map.set(key, idx)
+        return idx
+      }
+      None => ()
+    }
+  }
+  let tparams_opt : Option[Array[String]] = if is_struct {
+    match v_l0_lookup_struct(tc, kind, name) {
+      Some(si) => Some(si.decl.type_params)
+      None => None
+    }
+  } else {
+    match v_l0_lookup_enum(tc, kind, name) {
+      Some(ei) => Some(ei.decl.type_params)
+      None => None
+    }
+  }
+  let idx = nodes.length()
+  match tparams_opt {
+    None =>
+      nodes.push(PureDeclNode::{
+        key: key,
+        is_struct: is_struct,
+        name: name,
+        tparams: [],
+        from_cache: false,
+        expanded: true,
+        base_ok: kind != 3,
+        has_unknown: true,
+        req: [],
+        rev_deps: [],
+        rev_conds: [],
+        conds: [],
+      })
+    Some(tps) => {
+      let req : Array[Bool] = []
+      let mut ri = 0
+      while ri < tps.length() {
+        req.push(false)
+        ri = ri + 1
+      }
+      nodes.push(PureDeclNode::{
+        key: key,
+        is_struct: is_struct,
+        name: name,
+        tparams: tps,
+        from_cache: false,
+        expanded: false,
+        base_ok: true,
+        has_unknown: false,
+        req: req,
+        rev_deps: [],
+        rev_conds: [],
+        conds: [],
+      })
+      expand_q.push(idx)
+    }
+  }
+  idx_map.set(key, idx)
+  idx
+}
+
+///|
+fn v_l0_ingest_nominal(
+  tc : TypeChecker,
+  kind : Int,
+  nodes : Array[PureDeclNode],
+  idx_map : Map[String, Int],
+  expand_q : Array[Int],
+  bad_q : Array[Int],
+  unk_q : Array[Int],
+  work : Array[Ty],
+  owner_idx : Int,
+  is_struct : Bool,
+  cname : String,
+  cargs : Array[Ty],
+) -> Unit {
+  let cidx = v_l0_get_or_add(tc, kind, nodes, idx_map, expand_q, is_struct, cname)
+  if !nodes[cidx].from_cache {
+    nodes[cidx].rev_deps.push(owner_idx)
+  }
+  if !nodes[cidx].base_ok {
+    pure_decl_mark_bad(nodes, bad_q, owner_idx)
+    return
+  }
+  if nodes[cidx].has_unknown {
+    pure_decl_mark_unk(nodes, unk_q, owner_idx)
+    if kind == 4 && nodes[cidx].tparams.length() == 0 {
+      let mut ai = 0
+      while ai < cargs.length() {
+        work.push(cargs[ai])
+        ai = ai + 1
       }
     }
-    TResult(a, b) => {
-      let fa = v_forbidden_in(tc, fn_key, a, visiting)
-      if fa != "" {
-        fa
+  }
+  let mut m = 0
+  while m < nodes[cidx].req.length() {
+    if nodes[cidx].req[m] {
+      if m < cargs.length() {
+        work.push(cargs[m])
+      } else if kind == 0 || kind == 3 {
+        pure_decl_mark_bad(nodes, bad_q, owner_idx)
+        return
+      }
+    } else if !nodes[cidx].from_cache {
+      if m < cargs.length() {
+        let ci = nodes[owner_idx].conds.length()
+        nodes[owner_idx].conds.push(PureDeclCond::{
+          target_idx: cidx,
+          param_idx: m,
+          arg_ty: cargs[m],
+          activated: false,
+        })
+        nodes[cidx].rev_conds.push((owner_idx, ci))
+      } else if kind == 0 || kind == 3 {
+        let missing_ty = if kind == 0 { TArray(TInt) } else { TError }
+        let ci = nodes[owner_idx].conds.length()
+        nodes[owner_idx].conds.push(PureDeclCond::{
+          target_idx: cidx,
+          param_idx: m,
+          arg_ty: missing_ty,
+          activated: false,
+        })
+        nodes[cidx].rev_conds.push((owner_idx, ci))
+      }
+    }
+    m = m + 1
+  }
+}
+
+///|
+fn v_l0_ingest_ty(
+  tc : TypeChecker,
+  kind : Int,
+  nodes : Array[PureDeclNode],
+  idx_map : Map[String, Int],
+  expand_q : Array[Int],
+  bad_q : Array[Int],
+  unk_q : Array[Int],
+  req_q : Array[(Int, Int)],
+  owner_idx : Int,
+  t : Ty,
+) -> Unit {
+  if !nodes[owner_idx].base_ok {
+    return
+  }
+  let work : Array[Ty] = [t]
+  let mut seen : Option[AliasSeen] = None
+  while work.length() > 0 && nodes[owner_idx].base_ok {
+    let cur = match work.pop() {
+      Some(x) => x
+      None => break
+    }
+    if ty_needs_dag_seen(cur) {
+      match seen {
+        Some(ss) =>
+          if alias_seen_has(ss, cur) {
+            continue
+          }
+        None => seen = Some(alias_seen_new(cur))
+      }
+    }
+    match cur {
+      TArray(e) | TFixedArray(e) =>
+        if kind == 0 {
+          pure_decl_mark_bad(nodes, bad_q, owner_idx)
+        } else {
+          work.push(e)
+        }
+      TBytes | TBytesView | TStringBuilder =>
+        if kind == 0 {
+          pure_decl_mark_bad(nodes, bad_q, owner_idx)
+        }
+      TDouble | TFloat =>
+        if kind == 1 {
+          pure_decl_mark_bad(nodes, bad_q, owner_idx)
+        }
+      TFn(_, _) | TError | TDynTrait(_) =>
+        if kind == 3 {
+          pure_decl_mark_bad(nodes, bad_q, owner_idx)
+        }
+      TImmArray(e) =>
+        if kind != 0 {
+          work.push(e)
+        }
+      TOption(e) => work.push(e)
+      TChannel(e) | TMutex(e) | TStrong(e) | TWeak(e) =>
+        if kind == 3 {
+          work.push(e)
+        }
+      TResult(a, b) => {
+        work.push(a)
+        work.push(b)
+      }
+      TMap(k, v) =>
+        if kind == 0 {
+          pure_decl_mark_bad(nodes, bad_q, owner_idx)
+        } else if kind == 1 || kind == 3 {
+          work.push(k)
+          work.push(v)
+        }
+      TTuple(es) => {
+        let mut i = 0
+        while i < es.length() {
+          work.push(es[i])
+          i = i + 1
+        }
+      }
+      TParam(pn) => {
+        let found = v_l0_find_tparam_rev(nodes[owner_idx].tparams, pn)
+        if found < 0 {
+          if kind == 0 || kind == 3 {
+            pure_decl_mark_bad(nodes, bad_q, owner_idx)
+          }
+        } else if !nodes[owner_idx].req[found] {
+          nodes[owner_idx].req[found] = true
+          req_q.push((owner_idx, found))
+        }
+      }
+      TStruct(cname, cargs) =>
+        v_l0_ingest_nominal(
+          tc, kind, nodes, idx_map, expand_q, bad_q, unk_q, work,
+          owner_idx, true, cname, cargs,
+        )
+      TEnum(cname, cargs) =>
+        v_l0_ingest_nominal(
+          tc, kind, nodes, idx_map, expand_q, bad_q, unk_q, work,
+          owner_idx, false, cname, cargs,
+        )
+      _ => ()
+    }
+  }
+}
+
+///|
+fn v_l0_decl_summary(
+  tc : TypeChecker,
+  kind : Int,
+  is_struct : Bool,
+  name : String,
+) -> PureSendSummary {
+  let nodes : Array[PureDeclNode] = []
+  let idx_map : Map[String, Int] = Map([])
+  let expand_q : Array[Int] = []
+  let bad_q : Array[Int] = []
+  let unk_q : Array[Int] = []
+  let req_q : Array[(Int, Int)] = []
+  let root_idx = v_l0_get_or_add(tc, kind, nodes, idx_map, expand_q, is_struct, name)
+  let mut exp_hd = 0
+  let mut bad_hd = 0
+  let mut unk_hd = 0
+  let mut req_hd = 0
+  while exp_hd < expand_q.length() || bad_hd < bad_q.length() || unk_hd < unk_q.length() || req_hd < req_q.length() {
+    while bad_hd < bad_q.length() {
+      let u = bad_q[bad_hd]
+      bad_hd = bad_hd + 1
+      let rds = nodes[u].rev_deps
+      let mut ri = 0
+      while ri < rds.length() {
+        pure_decl_mark_bad(nodes, bad_q, rds[ri])
+        ri = ri + 1
+      }
+    }
+    while unk_hd < unk_q.length() {
+      let u = unk_q[unk_hd]
+      unk_hd = unk_hd + 1
+      let rds = nodes[u].rev_deps
+      let mut ri = 0
+      while ri < rds.length() {
+        pure_decl_mark_unk(nodes, unk_q, rds[ri])
+        ri = ri + 1
+      }
+    }
+    while exp_hd < expand_q.length() {
+      let u = expand_q[exp_hd]
+      exp_hd = exp_hd + 1
+      if nodes[u].expanded || !nodes[u].base_ok {
+        continue
+      }
+      nodes[u].expanded = true
+      if kind == 2 && tc_lookup_builtin_eq_impl(tc, nodes[u].name) is Some(_) {
+        pure_decl_mark_bad(nodes, bad_q, u)
+        continue
+      }
+      if nodes[u].is_struct {
+        match v_l0_lookup_struct(tc, kind, nodes[u].name) {
+          None => {
+            pure_decl_mark_unk(nodes, unk_q, u)
+            if kind == 3 {
+              pure_decl_mark_bad(nodes, bad_q, u)
+            }
+          }
+          Some(si) => {
+            let mut has_mut = false
+            if kind == 0 {
+              let mut fi = 0
+              while fi < si.field_muts.length() {
+                if si.field_muts[fi] {
+                  has_mut = true
+                  break
+                }
+                fi = fi + 1
+              }
+            }
+            if has_mut {
+              pure_decl_mark_bad(nodes, bad_q, u)
+            } else {
+              let mut i = 0
+              while i < si.field_tys.length() && nodes[u].base_ok {
+                v_l0_ingest_ty(
+                  tc, kind, nodes, idx_map, expand_q, bad_q, unk_q, req_q,
+                  u, si.field_tys[i],
+                )
+                i = i + 1
+              }
+            }
+          }
+        }
       } else {
-        v_forbidden_in(tc, fn_key, b, visiting)
+        match v_l0_lookup_enum(tc, kind, nodes[u].name) {
+          None => {
+            pure_decl_mark_unk(nodes, unk_q, u)
+            if kind == 3 {
+              pure_decl_mark_bad(nodes, bad_q, u)
+            }
+          }
+          Some(ei) => {
+            let mut vi = 0
+            while vi < ei.variants.length() && nodes[u].base_ok {
+              let v = ei.variants[vi]
+              let mut fi = 0
+              while fi < v.field_tys.length() && nodes[u].base_ok {
+                v_l0_ingest_ty(
+                  tc, kind, nodes, idx_map, expand_q, bad_q, unk_q, req_q,
+                  u, v.field_tys[fi],
+                )
+                fi = fi + 1
+              }
+              vi = vi + 1
+            }
+          }
+        }
+      }
+    }
+    while req_hd < req_q.length() {
+      let (u, m) = req_q[req_hd]
+      req_hd = req_hd + 1
+      if !nodes[u].base_ok {
+        continue
+      }
+      let rcs = nodes[u].rev_conds
+      let mut ri = 0
+      while ri < rcs.length() {
+        let (owner, ci) = rcs[ri]
+        ri = ri + 1
+        if nodes[owner].base_ok {
+          let c = nodes[owner].conds[ci]
+          if c.target_idx == u && c.param_idx == m && !c.activated {
+            nodes[owner].conds[ci].activated = true
+            v_l0_ingest_ty(
+              tc, kind, nodes, idx_map, expand_q, bad_q, unk_q, req_q,
+              owner, c.arg_ty,
+            )
+          }
+        }
+      }
+    }
+  }
+  if tc.in_pass3 {
+    let cache = v_l0_cache(tc, kind)
+    let mut ni = 0
+    while ni < nodes.length() {
+      let nd = nodes[ni]
+      if !nd.from_cache {
+        if !nd.base_ok {
+          cache.set(nd.key, PureSendSummary::{ base_ok: false, req_params: [] })
+        } else if !nd.has_unknown {
+          cache.set(nd.key, PureSendSummary::{ base_ok: true, req_params: nd.req })
+        }
+      }
+      ni = ni + 1
+    }
+  }
+  let root = nodes[root_idx]
+  if !root.base_ok {
+    PureSendSummary::{ base_ok: false, req_params: [] }
+  } else {
+    PureSendSummary::{ base_ok: true, req_params: root.req }
+  }
+}
+
+///|
+fn v_l0_get_summary(
+  tc : TypeChecker,
+  kind : Int,
+  is_struct : Bool,
+  name : String,
+) -> PureSendSummary {
+  if tc.in_pass3 {
+    let key = (if is_struct { "S:" } else { "E:" }) + name
+    match v_l0_cache(tc, kind).get(key) {
+      Some(s) => return s
+      None => ()
+    }
+  }
+  v_l0_decl_summary(tc, kind, is_struct, name)
+}
+
+///|
+struct VForbExtractMemo {
+  safe_forb_f : Array[Option[AliasSeen]]
+  safe_forb_t : Array[Option[AliasSeen]]
+  safe_uniq_f : Array[Option[AliasSeen]]
+  safe_uniq_t : Array[Option[AliasSeen]]
+  safe_float : Array[Option[AliasSeen]]
+  cycle_hits : Array[Int]
+}
+
+///|
+fn v_forb_extract_memo_new() -> VForbExtractMemo {
+  VForbExtractMemo::{
+    safe_forb_f: [None],
+    safe_forb_t: [None],
+    safe_uniq_f: [None],
+    safe_uniq_t: [None],
+    safe_float: [None],
+    cycle_hits: [0],
+  }
+}
+
+///|
+fn v_l0_ok_mode_seen_known(
+  tc : TypeChecker,
+  kind : Int,
+  t : Ty,
+  tparam_ok : Bool,
+  seen_box : Array[Option[AliasSeen]],
+  known_ok_box : Option[Array[Option[AliasSeen]]],
+) -> Bool {
+  let mut cur = t
+  let mut work : Option[Array[Ty]] = None
+  let mut seen = seen_box[0]
+  let known_ok : Option[AliasSeen] = match known_ok_box {
+    Some(kb) => kb[0]
+    None => None
+  }
+  let newly : Option[Array[Ty]] = match known_ok_box {
+    Some(_) => Some([])
+    None => None
+  }
+  while true {
+    let mut skip = false
+    if ty_needs_dag_seen(cur) {
+      match known_ok {
+        Some(ks) =>
+          if alias_seen_contains(ks, cur) {
+            skip = true
+          }
+        None => ()
+      }
+      if !skip {
+        match seen {
+          Some(ss) => skip = alias_seen_has(ss, cur)
+          None => seen = Some(alias_seen_new(cur))
+        }
+        if !skip {
+          match newly {
+            Some(ns) => ns.push(cur)
+            None => ()
+          }
+        }
+      }
+    }
+    if !skip {
+      match cur {
+        TArray(e) | TFixedArray(e) =>
+          if kind == 0 {
+            return false
+          } else {
+            cur = e
+            continue
+          }
+        TBytes | TBytesView | TStringBuilder =>
+          if kind == 0 {
+            return false
+          }
+        TDouble | TFloat =>
+          if kind == 1 {
+            return false
+          }
+        TFn(_, _) | TError | TDynTrait(_) =>
+          if kind == 3 {
+            return false
+          }
+        TParam(_) =>
+          if kind == 0 || kind == 3 {
+            if !tparam_ok {
+              return false
+            }
+          }
+        TImmArray(e) =>
+          if kind != 0 {
+            cur = e
+            continue
+          }
+        TOption(e) => {
+          cur = e
+          continue
+        }
+        TChannel(e) | TMutex(e) | TStrong(e) | TWeak(e) =>
+          if kind == 3 {
+            cur = e
+            continue
+          }
+        TResult(a, b) => {
+          match work {
+            Some(ws) => ws.push(b)
+            None => work = Some([b])
+          }
+          cur = a
+          continue
+        }
+        TMap(k, v) =>
+          if kind == 0 {
+            return false
+          } else if kind == 1 || kind == 3 {
+            match work {
+              Some(ws) => ws.push(v)
+              None => work = Some([v])
+            }
+            cur = k
+            continue
+          }
+        TTuple(es) => {
+          let mut pushed = false
+          let mut i = es.length() - 1
+          while i >= 0 {
+            if !pushed {
+              cur = es[i]
+              pushed = true
+            } else {
+              match work {
+                Some(ws) => ws.push(es[i])
+                None => work = Some([es[i]])
+              }
+            }
+            i = i - 1
+          }
+          if pushed {
+            continue
+          }
+        }
+        TStruct(name, args) => {
+          let sum = v_l0_get_summary(tc, kind, true, name)
+          if !sum.base_ok {
+            return false
+          }
+          let req = sum.req_params
+          let mut pushed = false
+          let mut j = 0
+          while j < req.length() {
+            if req[j] {
+              if j >= args.length() {
+                if kind == 0 || kind == 3 {
+                  return false
+                }
+              } else if !pushed {
+                cur = args[j]
+                pushed = true
+              } else {
+                match work {
+                  Some(ws) => ws.push(args[j])
+                  None => work = Some([args[j]])
+                }
+              }
+            }
+            j = j + 1
+          }
+          if pushed {
+            continue
+          }
+        }
+        TEnum(name, args) => {
+          let sum = v_l0_get_summary(tc, kind, false, name)
+          if !sum.base_ok {
+            return false
+          }
+          let req = sum.req_params
+          let mut pushed = false
+          let mut j = 0
+          while j < req.length() {
+            if req[j] {
+              if j >= args.length() {
+                if kind == 0 || kind == 3 {
+                  return false
+                }
+              } else if !pushed {
+                cur = args[j]
+                pushed = true
+              } else {
+                match work {
+                  Some(ws) => ws.push(args[j])
+                  None => work = Some([args[j]])
+                }
+              }
+            }
+            j = j + 1
+          }
+          if pushed {
+            continue
+          }
+        }
+        _ => ()
+      }
+    }
+    match work {
+      Some(ws) =>
+        match ws.pop() {
+          Some(next) => cur = next
+          None => {
+            match (known_ok_box, newly) {
+              (Some(kb), Some(ns)) => alias_seen_box_commit(kb, ns)
+              _ => ()
+            }
+            seen_box[0] = seen
+            return true
+          }
+        }
+      None => {
+        match (known_ok_box, newly) {
+          (Some(kb), Some(ns)) => alias_seen_box_commit(kb, ns)
+          _ => ()
+        }
+        seen_box[0] = seen
+        return true
+      }
+    }
+  }
+  match (known_ok_box, newly) {
+    (Some(kb), Some(ns)) => alias_seen_box_commit(kb, ns)
+    _ => ()
+  }
+  seen_box[0] = seen
+  true
+}
+
+///|
+fn v_l0_ok_mode_seen(
+  tc : TypeChecker,
+  kind : Int,
+  t : Ty,
+  tparam_ok : Bool,
+  seen_box : Array[Option[AliasSeen]],
+) -> Bool {
+  v_l0_ok_mode_seen_known(tc, kind, t, tparam_ok, seen_box, None)
+}
+
+///|
+fn v_l0_ok_mode(tc : TypeChecker, kind : Int, t : Ty, tparam_ok : Bool) -> Bool {
+  v_l0_ok_mode_seen(tc, kind, t, tparam_ok, [None])
+}
+
+///|
+fn v_unique_in_summary(tc : TypeChecker, t : Ty) -> Bool {
+  !v_l0_ok_mode(tc, 0, t, false)
+}
+
+///|
+fn v_has_float_in_summary(tc : TypeChecker, t : Ty) -> Bool {
+  !v_l0_ok_mode(tc, 1, t, true)
+}
+
+///|
+/// Checks whether `t` transitively contains a type with a custom `impl Eq`
+/// via the exact declaration-level monotone summary (no depth cutoff or node cap).
+pub fn v_has_custom_eq_in(tc : TypeChecker, t : Ty, _visiting : Array[String]) -> Bool {
+  !v_l0_ok_mode(tc, 2, t, true)
+}
+
+///|
+/// Layer 1 declaration-level monotone summary for `#verify` forbiddenness:
+///   bit 1 = forbidden, bit 2 = unique (`ImmArray`), bit 4 = float (`Map` key),
+///   bit 8 = `Map` key equality tparam obligation.
+let vf_bit_forb : Int = 1
+
+///|
+let vf_bit_uniq : Int = 2
+
+///|
+let vf_bit_no_float : Int = 4
+
+///|
+let vf_bit_map_key_eq : Int = 8
+
+///|
+struct VForbDeclCond {
+  target_idx : Int
+  param_idx : Int
+  arg_ty : Ty
+  mut activated_mask : Int
+}
+
+///|
+struct VForbDeclNode {
+  key : String
+  is_struct : Bool
+  name : String
+  tparams : Array[String]
+  from_cache : Bool
+  mut expanded : Bool
+  mut base_ok : Bool
+  mut has_unknown : Bool
+  req_masks : Array[Int]
+  rev_deps : Array[Int]
+  rev_conds : Array[(Int, Int)]
+  conds : Array[VForbDeclCond]
+}
+
+///|
+fn v_forb_mark_bad(nodes : Array[VForbDeclNode], bad_q : Array[Int], idx : Int) -> Unit {
+  if nodes[idx].base_ok {
+    nodes[idx].base_ok = false
+    bad_q.push(idx)
+  }
+}
+
+///|
+fn v_forb_mark_unk(nodes : Array[VForbDeclNode], unk_q : Array[Int], idx : Int) -> Unit {
+  if !nodes[idx].has_unknown {
+    nodes[idx].has_unknown = true
+    unk_q.push(idx)
+  }
+}
+
+///|
+fn v_forb_mark_req(
+  nodes : Array[VForbDeclNode],
+  req_q : Array[(Int, Int, Int)],
+  idx : Int,
+  pidx : Int,
+  bit : Int,
+) -> Unit {
+  if (nodes[idx].req_masks[pidx] & bit) == 0 {
+    nodes[idx].req_masks[pidx] = nodes[idx].req_masks[pidx] | bit
+    req_q.push((idx, pidx, bit))
+  }
+}
+
+///|
+fn v_forb_get_or_add(
+  tc : TypeChecker,
+  nodes : Array[VForbDeclNode],
+  idx_map : Map[String, Int],
+  expand_q : Array[Int],
+  is_struct : Bool,
+  name : String,
+) -> Int {
+  let key = (if is_struct { "S:" } else { "E:" }) + name
+  match idx_map.get(key) {
+    Some(idx) => return idx
+    None => ()
+  }
+  if tc.in_pass3 {
+    match tc.v_forb_cache.get(key) {
+      Some(sum) => {
+        let idx = nodes.length()
+        nodes.push(VForbDeclNode::{
+          key: key,
+          is_struct: is_struct,
+          name: name,
+          tparams: [],
+          from_cache: true,
+          expanded: true,
+          base_ok: sum.base_ok,
+          has_unknown: false,
+          req_masks: sum.req_masks,
+          rev_deps: [],
+          rev_conds: [],
+          conds: [],
+        })
+        idx_map.set(key, idx)
+        return idx
+      }
+      None => ()
+    }
+  }
+  let tparams_opt : Option[Array[String]] = if is_struct {
+    match v_lookup_struct(tc, name) {
+      Some(si) => Some(si.decl.type_params)
+      None => None
+    }
+  } else {
+    match v_lookup_enum(tc, name) {
+      Some(ei) => Some(ei.decl.type_params)
+      None => None
+    }
+  }
+  let idx = nodes.length()
+  match tparams_opt {
+    None =>
+      nodes.push(VForbDeclNode::{
+        key: key,
+        is_struct: is_struct,
+        name: name,
+        tparams: [],
+        from_cache: false,
+        expanded: true,
+        base_ok: true,
+        has_unknown: true,
+        req_masks: [],
+        rev_deps: [],
+        rev_conds: [],
+        conds: [],
+      })
+    Some(tps) => {
+      let masks : Array[Int] = []
+      let mut ri = 0
+      while ri < tps.length() {
+        masks.push(0)
+        ri = ri + 1
+      }
+      nodes.push(VForbDeclNode::{
+        key: key,
+        is_struct: is_struct,
+        name: name,
+        tparams: tps,
+        from_cache: false,
+        expanded: false,
+        base_ok: true,
+        has_unknown: false,
+        req_masks: masks,
+        rev_deps: [],
+        rev_conds: [],
+        conds: [],
+      })
+      expand_q.push(idx)
+    }
+  }
+  idx_map.set(key, idx)
+  idx
+}
+
+///|
+fn v_forb_decl_ingest_l0(
+  tc : TypeChecker,
+  nodes : Array[VForbDeclNode],
+  bad_q : Array[Int],
+  unk_q : Array[Int],
+  req_q : Array[(Int, Int, Int)],
+  owner_idx : Int,
+  kind : Int,
+  bit : Int,
+  t : Ty,
+) -> Unit {
+  if !nodes[owner_idx].base_ok {
+    return
+  }
+  let work : Array[Ty] = [t]
+  let mut seen : Option[AliasSeen] = None
+  while work.length() > 0 && nodes[owner_idx].base_ok {
+    let cur = match work.pop() {
+      Some(x) => x
+      None => break
+    }
+    if ty_needs_dag_seen(cur) {
+      match seen {
+        Some(ss) =>
+          if alias_seen_has(ss, cur) {
+            continue
+          }
+        None => seen = Some(alias_seen_new(cur))
+      }
+    }
+    match cur {
+      TArray(e) | TFixedArray(e) =>
+        if kind == 0 {
+          v_forb_mark_bad(nodes, bad_q, owner_idx)
+        } else {
+          work.push(e)
+        }
+      TBytes | TBytesView | TStringBuilder =>
+        if kind == 0 {
+          v_forb_mark_bad(nodes, bad_q, owner_idx)
+        }
+      TDouble | TFloat =>
+        if kind == 1 {
+          v_forb_mark_bad(nodes, bad_q, owner_idx)
+        }
+      TImmArray(e) =>
+        if kind == 1 {
+          work.push(e)
+        }
+      TOption(e) => work.push(e)
+      TResult(a, b) => {
+        work.push(a)
+        work.push(b)
+      }
+      TMap(k, v) =>
+        if kind == 0 {
+          v_forb_mark_bad(nodes, bad_q, owner_idx)
+        } else {
+          work.push(k)
+          work.push(v)
+        }
+      TTuple(es) => {
+        let mut i = 0
+        while i < es.length() {
+          work.push(es[i])
+          i = i + 1
+        }
+      }
+      TParam(pn) => {
+        let found = v_l0_find_tparam_rev(nodes[owner_idx].tparams, pn)
+        if found < 0 {
+          if kind == 0 {
+            v_forb_mark_bad(nodes, bad_q, owner_idx)
+          }
+        } else {
+          v_forb_mark_req(nodes, req_q, owner_idx, found, bit)
+        }
+      }
+      TStruct(cname, cargs) => {
+        if v_lookup_struct(tc, cname) is None {
+          v_forb_mark_unk(nodes, unk_q, owner_idx)
+        } else {
+          let sum = v_l0_get_summary(tc, kind, true, cname)
+          if !sum.base_ok {
+            v_forb_mark_bad(nodes, bad_q, owner_idx)
+          } else {
+            let mut j = 0
+            while j < sum.req_params.length() {
+              if sum.req_params[j] {
+                if j < cargs.length() {
+                  work.push(cargs[j])
+                } else if kind == 0 {
+                  v_forb_mark_bad(nodes, bad_q, owner_idx)
+                  break
+                }
+              }
+              j = j + 1
+            }
+          }
+        }
+      }
+      TEnum(cname, cargs) => {
+        if v_lookup_enum(tc, cname) is None {
+          v_forb_mark_unk(nodes, unk_q, owner_idx)
+        } else {
+          let sum = v_l0_get_summary(tc, kind, false, cname)
+          if !sum.base_ok {
+            v_forb_mark_bad(nodes, bad_q, owner_idx)
+          } else {
+            let mut j = 0
+            while j < sum.req_params.length() {
+              if sum.req_params[j] {
+                if j < cargs.length() {
+                  work.push(cargs[j])
+                } else if kind == 0 {
+                  v_forb_mark_bad(nodes, bad_q, owner_idx)
+                  break
+                }
+              }
+              j = j + 1
+            }
+          }
+        }
+      }
+      _ => ()
+    }
+  }
+}
+
+///|
+/// Collects type parameters reachable through Eq-relevant positions using the
+/// `MODE_EQ_TPARAMS` declaration summary (matching `collect_eq_tparams_rec`)
+/// and zero-eviction bucketed `AliasSeen` DAG deduplication.
+fn v_collect_eq_tparams_by_summary_seen(
+  tc : TypeChecker,
+  t : Ty,
+  out : Array[String],
+  seen_box : Array[Option[AliasSeen]],
+) -> Unit {
+  let work : Array[Ty] = [t]
+  let mut seen = seen_box[0]
+  while work.length() > 0 {
+    let cur = match work.pop() {
+      Some(x) => x
+      None => break
+    }
+    if ty_needs_dag_seen(cur) {
+      match seen {
+        Some(ss) =>
+          if alias_seen_has(ss, cur) {
+            continue
+          }
+        None => seen = Some(alias_seen_new(cur))
+      }
+    }
+    match cur {
+      TParam(n) =>
+        if !str_arr_contains(out, n) {
+          out.push(n)
+        }
+      TArray(e) | TFixedArray(e) | TImmArray(e) | TOption(e) =>
+        work.push(e)
+      TResult(a, b) => {
+        work.push(b)
+        work.push(a)
+      }
+      TTuple(es) => {
+        let mut i = es.length() - 1
+        while i >= 0 {
+          work.push(es[i])
+          i = i - 1
+        }
+      }
+      TStruct(name, args) =>
+        if tc_lookup_builtin_eq_impl(tc, name) is None && v_l0_lookup_struct(tc, 4, name) is None {
+          let mut i = args.length() - 1
+          while i >= 0 {
+            work.push(args[i])
+            i = i - 1
+          }
+        } else {
+          let sum = v_l0_get_summary(tc, 4, true, name)
+          let limit = if sum.req_params.length() < args.length() { sum.req_params.length() } else { args.length() }
+          let mut j = limit - 1
+          while j >= 0 {
+            if sum.req_params[j] {
+              work.push(args[j])
+            }
+            j = j - 1
+          }
+        }
+      TEnum(name, args) =>
+        if tc_lookup_builtin_eq_impl(tc, name) is None && v_l0_lookup_enum(tc, 4, name) is None {
+          let mut i = args.length() - 1
+          while i >= 0 {
+            work.push(args[i])
+            i = i - 1
+          }
+        } else {
+          let sum = v_l0_get_summary(tc, 4, false, name)
+          let limit = if sum.req_params.length() < args.length() { sum.req_params.length() } else { args.length() }
+          let mut j = limit - 1
+          while j >= 0 {
+            if sum.req_params[j] {
+              work.push(args[j])
+            }
+            j = j - 1
+          }
+        }
+      _ => ()
+    }
+  }
+  seen_box[0] = seen
+}
+
+///|
+fn v_collect_eq_tparams_by_summary(
+  tc : TypeChecker,
+  t : Ty,
+  out : Array[String],
+) -> Unit {
+  v_collect_eq_tparams_by_summary_seen(tc, t, out, [None])
+}
+
+///|
+fn v_ty_fmt_bounded(t : Ty, rem : Array[Int], sb : StringBuilder) -> Unit {
+  if rem[0] <= 0 {
+    sb.write_string("...")
+    return
+  }
+  rem[0] = rem[0] - 1
+  match t {
+    TArray(e) => {
+      sb.write_string("Array[")
+      v_ty_fmt_bounded(e, rem, sb)
+      sb.write_string("]")
+    }
+    TFixedArray(e) => {
+      sb.write_string("FixedArray[")
+      v_ty_fmt_bounded(e, rem, sb)
+      sb.write_string("]")
+    }
+    TImmArray(e) => {
+      sb.write_string("ImmArray[")
+      v_ty_fmt_bounded(e, rem, sb)
+      sb.write_string("]")
+    }
+    TOption(e) => {
+      sb.write_string("Option[")
+      v_ty_fmt_bounded(e, rem, sb)
+      sb.write_string("]")
+    }
+    TChannel(e) => {
+      sb.write_string("Channel[")
+      v_ty_fmt_bounded(e, rem, sb)
+      sb.write_string("]")
+    }
+    TMutex(e) => {
+      sb.write_string("Mutex[")
+      v_ty_fmt_bounded(e, rem, sb)
+      sb.write_string("]")
+    }
+    TStrong(e) => {
+      sb.write_string("Strong[")
+      v_ty_fmt_bounded(e, rem, sb)
+      sb.write_string("]")
+    }
+    TWeak(e) => {
+      sb.write_string("Weak[")
+      v_ty_fmt_bounded(e, rem, sb)
+      sb.write_string("]")
+    }
+    TResult(a, b) => {
+      sb.write_string("Result[")
+      v_ty_fmt_bounded(a, rem, sb)
+      if rem[0] <= 0 {
+        sb.write_string(", ...]")
+      } else {
+        sb.write_string(", ")
+        v_ty_fmt_bounded(b, rem, sb)
+        sb.write_string("]")
       }
     }
     TMap(k, v) => {
-      if v_has_float_in(tc, k, []) {
-        return "Map[" + ty_to_string(k) + ", " + ty_to_string(v) + "] (float key)"
+      sb.write_string("Map[")
+      v_ty_fmt_bounded(k, rem, sb)
+      if rem[0] <= 0 {
+        sb.write_string(", ...]")
+      } else {
+        sb.write_string(", ")
+        v_ty_fmt_bounded(v, rem, sb)
+        sb.write_string("]")
       }
-      if fn_key != "" {
-        let tps : Array[String] = []
-        collect_eq_tparams_in_ty(tc, k, tps, Map([]))
-        if tps.length() > 0 {
-          verify_eq_tparams_add_all(tc, fn_key, tps)
+    }
+    TTuple(es) => {
+      sb.write_string("(")
+      let mut i = 0
+      while i < es.length() {
+        if i > 0 {
+          sb.write_string(", ")
+        }
+        if rem[0] <= 0 {
+          sb.write_string("...")
+          break
+        }
+        v_ty_fmt_bounded(es[i], rem, sb)
+        i = i + 1
+      }
+      sb.write_string(")")
+    }
+    TFn(ps, r) => {
+      sb.write_string("(")
+      let mut i = 0
+      while i < ps.length() {
+        if i > 0 {
+          sb.write_string(", ")
+        }
+        if rem[0] <= 0 {
+          sb.write_string("...")
+          break
+        }
+        v_ty_fmt_bounded(ps[i], rem, sb)
+        i = i + 1
+      }
+      sb.write_string(") -> ")
+      v_ty_fmt_bounded(r, rem, sb)
+    }
+    TStruct(name, args) | TEnum(name, args) => {
+      sb.write_string(name)
+      if args.length() > 0 {
+        sb.write_string("[")
+        let mut i = 0
+        while i < args.length() {
+          if i > 0 {
+            sb.write_string(", ")
+          }
+          if rem[0] <= 0 {
+            sb.write_string("...")
+            break
+          }
+          v_ty_fmt_bounded(args[i], rem, sb)
+          i = i + 1
+        }
+        sb.write_string("]")
+      }
+    }
+    _ => sb.write_string(ty_to_string(t))
+  }
+}
+
+///|
+fn v_ty_display_bounded(t : Ty, max_nodes : Int) -> String {
+  let sb = StringBuilder()
+  v_ty_fmt_bounded(t, [max_nodes], sb)
+  sb.to_string()
+}
+
+///|
+fn v_forb_decl_ingest_map_key(
+  tc : TypeChecker,
+  nodes : Array[VForbDeclNode],
+  req_q : Array[(Int, Int, Int)],
+  owner_idx : Int,
+  t : Ty,
+) -> Unit {
+  let tps : Array[String] = []
+  v_collect_eq_tparams_by_summary(tc, t, tps)
+  let mut i = 0
+  while i < tps.length() {
+    let found = v_l0_find_tparam_rev(nodes[owner_idx].tparams, tps[i])
+    if found >= 0 {
+      v_forb_mark_req(nodes, req_q, owner_idx, found, vf_bit_map_key_eq)
+    }
+    i = i + 1
+  }
+}
+
+///|
+fn v_forb_decl_ingest_nominal(
+  tc : TypeChecker,
+  nodes : Array[VForbDeclNode],
+  idx_map : Map[String, Int],
+  expand_q : Array[Int],
+  bad_q : Array[Int],
+  unk_q : Array[Int],
+  req_q : Array[(Int, Int, Int)],
+  work : Array[Ty],
+  owner_idx : Int,
+  is_struct : Bool,
+  cname : String,
+  cargs : Array[Ty],
+) -> Unit {
+  let cidx = v_forb_get_or_add(tc, nodes, idx_map, expand_q, is_struct, cname)
+  if !nodes[cidx].from_cache {
+    nodes[cidx].rev_deps.push(owner_idx)
+  }
+  if !nodes[cidx].base_ok {
+    v_forb_mark_bad(nodes, bad_q, owner_idx)
+    return
+  }
+  if nodes[cidx].has_unknown {
+    v_forb_mark_unk(nodes, unk_q, owner_idx)
+  }
+  let mut m = 0
+  while m < nodes[cidx].req_masks.length() {
+    let mask = nodes[cidx].req_masks[m]
+    if m < cargs.length() {
+      let arg = cargs[m]
+      if (mask & vf_bit_forb) != 0 {
+        work.push(arg)
+      }
+      if (mask & vf_bit_uniq) != 0 {
+        v_forb_decl_ingest_l0(tc, nodes, bad_q, unk_q, req_q, owner_idx, 0, vf_bit_uniq, arg)
+      }
+      if (mask & vf_bit_no_float) != 0 {
+        v_forb_decl_ingest_l0(tc, nodes, bad_q, unk_q, req_q, owner_idx, 1, vf_bit_no_float, arg)
+      }
+      if (mask & vf_bit_map_key_eq) != 0 {
+        v_forb_decl_ingest_map_key(tc, nodes, req_q, owner_idx, arg)
+      }
+      if !nodes[cidx].from_cache && mask != 15 {
+        let ci = nodes[owner_idx].conds.length()
+        nodes[owner_idx].conds.push(VForbDeclCond::{
+          target_idx: cidx,
+          param_idx: m,
+          arg_ty: arg,
+          activated_mask: mask,
+        })
+        nodes[cidx].rev_conds.push((owner_idx, ci))
+      }
+    } else {
+      if (mask & vf_bit_uniq) != 0 {
+        v_forb_mark_bad(nodes, bad_q, owner_idx)
+        return
+      }
+      if !nodes[cidx].from_cache {
+        let ci = nodes[owner_idx].conds.length()
+        nodes[owner_idx].conds.push(VForbDeclCond::{
+          target_idx: cidx,
+          param_idx: m,
+          arg_ty: TArray(TInt),
+          activated_mask: 13,
+        })
+        nodes[cidx].rev_conds.push((owner_idx, ci))
+      }
+    }
+    m = m + 1
+  }
+}
+
+///|
+fn v_forb_decl_ingest_forb(
+  tc : TypeChecker,
+  nodes : Array[VForbDeclNode],
+  idx_map : Map[String, Int],
+  expand_q : Array[Int],
+  bad_q : Array[Int],
+  unk_q : Array[Int],
+  req_q : Array[(Int, Int, Int)],
+  owner_idx : Int,
+  t : Ty,
+) -> Unit {
+  if !nodes[owner_idx].base_ok {
+    return
+  }
+  let work : Array[Ty] = [t]
+  let mut seen : Option[AliasSeen] = None
+  while work.length() > 0 && nodes[owner_idx].base_ok {
+    let cur = match work.pop() {
+      Some(x) => x
+      None => break
+    }
+    if ty_needs_dag_seen(cur) {
+      match seen {
+        Some(ss) =>
+          if alias_seen_has(ss, cur) {
+            continue
+          }
+        None => seen = Some(alias_seen_new(cur))
+      }
+    }
+    match cur {
+      TWorld | TPtr | TScope | TAtomicInt | TFloat | TChannel(_) | TMutex(_) | TStrong(_) | TWeak(_) | TDynTrait(_) =>
+        v_forb_mark_bad(nodes, bad_q, owner_idx)
+      TArray(e) | TFixedArray(e) | TOption(e) => work.push(e)
+      TImmArray(e) => {
+        work.push(e)
+        v_forb_decl_ingest_l0(tc, nodes, bad_q, unk_q, req_q, owner_idx, 0, vf_bit_uniq, e)
+      }
+      TResult(a, b) => {
+        work.push(a)
+        work.push(b)
+      }
+      TMap(k, v) => {
+        work.push(k)
+        work.push(v)
+        v_forb_decl_ingest_l0(tc, nodes, bad_q, unk_q, req_q, owner_idx, 1, vf_bit_no_float, k)
+        v_forb_decl_ingest_map_key(tc, nodes, req_q, owner_idx, k)
+      }
+      TTuple(es) => {
+        let mut i = 0
+        while i < es.length() {
+          work.push(es[i])
+          i = i + 1
         }
       }
-      let fk = v_forbidden_in(tc, fn_key, k, visiting)
-      if fk != "" {
-        fk
+      TFn(ps, r) => {
+        let mut i = 0
+        while i < ps.length() {
+          work.push(ps[i])
+          i = i + 1
+        }
+        work.push(r)
+      }
+      TParam(pn) => {
+        let found = v_l0_find_tparam_rev(nodes[owner_idx].tparams, pn)
+        if found >= 0 {
+          v_forb_mark_req(nodes, req_q, owner_idx, found, vf_bit_forb)
+        }
+      }
+      TStruct(cname, cargs) =>
+        v_forb_decl_ingest_nominal(
+          tc, nodes, idx_map, expand_q, bad_q, unk_q, req_q, work,
+          owner_idx, true, cname, cargs,
+        )
+      TEnum(cname, cargs) =>
+        v_forb_decl_ingest_nominal(
+          tc, nodes, idx_map, expand_q, bad_q, unk_q, req_q, work,
+          owner_idx, false, cname, cargs,
+        )
+      _ => ()
+    }
+  }
+}
+
+///|
+fn v_forb_decl_summary(
+  tc : TypeChecker,
+  is_struct : Bool,
+  name : String,
+) -> VerifyForbSummary {
+  let nodes : Array[VForbDeclNode] = []
+  let idx_map : Map[String, Int] = Map([])
+  let expand_q : Array[Int] = []
+  let bad_q : Array[Int] = []
+  let unk_q : Array[Int] = []
+  let req_q : Array[(Int, Int, Int)] = []
+  let root_idx = v_forb_get_or_add(tc, nodes, idx_map, expand_q, is_struct, name)
+  let mut exp_hd = 0
+  let mut bad_hd = 0
+  let mut unk_hd = 0
+  let mut req_hd = 0
+  while exp_hd < expand_q.length() || bad_hd < bad_q.length() || unk_hd < unk_q.length() || req_hd < req_q.length() {
+    while bad_hd < bad_q.length() {
+      let u = bad_q[bad_hd]
+      bad_hd = bad_hd + 1
+      let rds = nodes[u].rev_deps
+      let mut ri = 0
+      while ri < rds.length() {
+        v_forb_mark_bad(nodes, bad_q, rds[ri])
+        ri = ri + 1
+      }
+    }
+    while unk_hd < unk_q.length() {
+      let u = unk_q[unk_hd]
+      unk_hd = unk_hd + 1
+      let rds = nodes[u].rev_deps
+      let mut ri = 0
+      while ri < rds.length() {
+        v_forb_mark_unk(nodes, unk_q, rds[ri])
+        ri = ri + 1
+      }
+    }
+    while exp_hd < expand_q.length() {
+      let u = expand_q[exp_hd]
+      exp_hd = exp_hd + 1
+      if nodes[u].expanded || !nodes[u].base_ok {
+        continue
+      }
+      nodes[u].expanded = true
+      if nodes[u].is_struct {
+        match v_lookup_struct(tc, nodes[u].name) {
+          None => v_forb_mark_unk(nodes, unk_q, u)
+          Some(si) => {
+            let mut i = 0
+            while i < si.field_tys.length() && nodes[u].base_ok {
+              v_forb_decl_ingest_forb(
+                tc, nodes, idx_map, expand_q, bad_q, unk_q, req_q,
+                u, si.field_tys[i],
+              )
+              i = i + 1
+            }
+          }
+        }
       } else {
-        v_forbidden_in(tc, fn_key, v, visiting)
+        match v_lookup_enum(tc, nodes[u].name) {
+          None => v_forb_mark_unk(nodes, unk_q, u)
+          Some(ei) => {
+            let mut vi = 0
+            while vi < ei.variants.length() && nodes[u].base_ok {
+              let v = ei.variants[vi]
+              let mut fi = 0
+              while fi < v.field_tys.length() && nodes[u].base_ok {
+                v_forb_decl_ingest_forb(
+                  tc, nodes, idx_map, expand_q, bad_q, unk_q, req_q,
+                  u, v.field_tys[fi],
+                )
+                fi = fi + 1
+              }
+              vi = vi + 1
+            }
+          }
+        }
+      }
+    }
+    while req_hd < req_q.length() {
+      let (u, m, bit) = req_q[req_hd]
+      req_hd = req_hd + 1
+      if !nodes[u].base_ok {
+        continue
+      }
+      let rcs = nodes[u].rev_conds
+      let mut ri = 0
+      while ri < rcs.length() {
+        let (owner, ci) = rcs[ri]
+        ri = ri + 1
+        if nodes[owner].base_ok {
+          let c = nodes[owner].conds[ci]
+          if c.target_idx == u && c.param_idx == m && (c.activated_mask & bit) == 0 {
+            nodes[owner].conds[ci].activated_mask = c.activated_mask | bit
+            if bit == vf_bit_forb {
+              v_forb_decl_ingest_forb(
+                tc, nodes, idx_map, expand_q, bad_q, unk_q, req_q,
+                owner, c.arg_ty,
+              )
+            } else if bit == vf_bit_uniq {
+              v_forb_decl_ingest_l0(
+                tc, nodes, bad_q, unk_q, req_q, owner, 0, vf_bit_uniq, c.arg_ty,
+              )
+            } else if bit == vf_bit_no_float {
+              v_forb_decl_ingest_l0(
+                tc, nodes, bad_q, unk_q, req_q, owner, 1, vf_bit_no_float, c.arg_ty,
+              )
+            } else if bit == vf_bit_map_key_eq {
+              v_forb_decl_ingest_map_key(tc, nodes, req_q, owner, c.arg_ty)
+            }
+          }
+        }
+      }
+    }
+  }
+  if tc.in_pass3 {
+    let mut ni = 0
+    while ni < nodes.length() {
+      let nd = nodes[ni]
+      if !nd.from_cache {
+        if !nd.base_ok {
+          tc.v_forb_cache.set(
+            nd.key,
+            VerifyForbSummary::{ base_ok: false, req_masks: [] },
+          )
+        } else if !nd.has_unknown {
+          tc.v_forb_cache.set(
+            nd.key,
+            VerifyForbSummary::{ base_ok: true, req_masks: nd.req_masks },
+          )
+        }
+      }
+      ni = ni + 1
+    }
+  }
+  let root = nodes[root_idx]
+  if !root.base_ok {
+    VerifyForbSummary::{ base_ok: false, req_masks: [] }
+  } else {
+    VerifyForbSummary::{ base_ok: true, req_masks: root.req_masks }
+  }
+}
+
+///|
+fn v_forb_get_summary(tc : TypeChecker, is_struct : Bool, name : String) -> VerifyForbSummary {
+  if tc.in_pass3 {
+    let key = (if is_struct { "S:" } else { "E:" }) + name
+    match tc.v_forb_cache.get(key) {
+      Some(s) => return s
+      None => ()
+    }
+  }
+  v_forb_decl_summary(tc, is_struct, name)
+}
+
+///|
+fn alias_seen_box_commit(box : Array[Option[AliasSeen]], newly : Array[Ty]) -> Unit {
+  let mut i = 0
+  while i < newly.length() {
+    let t = newly[i]
+    match box[0] {
+      Some(ss) => {
+        let _ = alias_seen_has(ss, t)
+      }
+      None => box[0] = Some(alias_seen_new(t))
+    }
+    i = i + 1
+  }
+}
+
+///|
+fn v_forb_top_is_forb_mode(tc : TypeChecker, t : Ty, tparam_ok : Bool) -> Bool {
+  let mut cur = t
+  let mut work : Option[Array[Ty]] = None
+  let mut seen : Option[AliasSeen] = None
+  let uniq_seen : Array[Option[AliasSeen]] = [None]
+  let float_seen : Array[Option[AliasSeen]] = [None]
+  while true {
+    let mut skip = false
+    if work is Some(_) && ty_needs_dag_seen(cur) {
+      match seen {
+        Some(ss) => skip = alias_seen_has(ss, cur)
+        None => seen = Some(alias_seen_new(cur))
+      }
+    }
+    if !skip {
+      match cur {
+        TWorld | TPtr | TScope | TAtomicInt | TFloat | TChannel(_) | TMutex(_) | TStrong(_) | TWeak(_) | TDynTrait(_) =>
+          return true
+        TArray(e) | TFixedArray(e) | TOption(e) => {
+          cur = e
+          continue
+        }
+        TImmArray(e) => {
+          if !v_l0_ok_mode_seen(tc, 0, e, tparam_ok, uniq_seen) {
+            return true
+          }
+          cur = e
+          continue
+        }
+        TResult(a, b) => {
+          match work {
+            Some(ws) => ws.push(b)
+            None => work = Some([b])
+          }
+          cur = a
+          continue
+        }
+        TMap(k, v) => {
+          if !v_l0_ok_mode_seen(tc, 1, k, true, float_seen) {
+            return true
+          }
+          match work {
+            Some(ws) => ws.push(v)
+            None => work = Some([v])
+          }
+          cur = k
+          continue
+        }
+        TTuple(es) =>
+          if es.length() > 0 {
+            let mut i = es.length() - 1
+            while i >= 1 {
+              match work {
+                Some(ws) => ws.push(es[i])
+                None => work = Some([es[i]])
+              }
+              i = i - 1
+            }
+            cur = es[0]
+            continue
+          }
+        TFn(ps, r) => {
+          match work {
+            Some(ws) => ws.push(r)
+            None => work = Some([r])
+          }
+          let mut i = ps.length() - 1
+          while i >= 0 {
+            match work {
+              Some(ws) => ws.push(ps[i])
+              None => work = Some([ps[i]])
+            }
+            i = i - 1
+          }
+          match work {
+            Some(ws) =>
+              match ws.pop() {
+                Some(next) => {
+                  cur = next
+                  continue
+                }
+                None => ()
+              }
+            None => ()
+          }
+        }
+        TStruct(name, args) => {
+          let sum = v_forb_get_summary(tc, true, name)
+          if !sum.base_ok {
+            return true
+          }
+          let masks = sum.req_masks
+          let mut pushed = false
+          let mut j = 0
+          while j < masks.length() {
+            let m = masks[j]
+            if j >= args.length() {
+              if (m & vf_bit_uniq) != 0 {
+                return true
+              }
+            } else {
+              if (m & vf_bit_uniq) != 0 && !v_l0_ok_mode_seen(tc, 0, args[j], tparam_ok, uniq_seen) {
+                return true
+              }
+              if (m & vf_bit_no_float) != 0 && !v_l0_ok_mode_seen(tc, 1, args[j], true, float_seen) {
+                return true
+              }
+              if (m & vf_bit_forb) != 0 {
+                if !pushed {
+                  cur = args[j]
+                  pushed = true
+                } else {
+                  match work {
+                    Some(ws) => ws.push(args[j])
+                    None => work = Some([args[j]])
+                  }
+                }
+              }
+            }
+            j = j + 1
+          }
+          if pushed {
+            continue
+          }
+        }
+        TEnum(name, args) => {
+          let sum = v_forb_get_summary(tc, false, name)
+          if !sum.base_ok {
+            return true
+          }
+          let masks = sum.req_masks
+          let mut pushed = false
+          let mut j = 0
+          while j < masks.length() {
+            let m = masks[j]
+            if j >= args.length() {
+              if (m & vf_bit_uniq) != 0 {
+                return true
+              }
+            } else {
+              if (m & vf_bit_uniq) != 0 && !v_l0_ok_mode_seen(tc, 0, args[j], tparam_ok, uniq_seen) {
+                return true
+              }
+              if (m & vf_bit_no_float) != 0 && !v_l0_ok_mode_seen(tc, 1, args[j], true, float_seen) {
+                return true
+              }
+              if (m & vf_bit_forb) != 0 {
+                if !pushed {
+                  cur = args[j]
+                  pushed = true
+                } else {
+                  match work {
+                    Some(ws) => ws.push(args[j])
+                    None => work = Some([args[j]])
+                  }
+                }
+              }
+            }
+            j = j + 1
+          }
+          if pushed {
+            continue
+          }
+        }
+        _ => ()
+      }
+    }
+    match work {
+      Some(ws) =>
+        match ws.pop() {
+          Some(next) => cur = next
+          None => return false
+        }
+      None => return false
+    }
+  }
+  false
+}
+
+///|
+fn v_forb_top_is_forb(tc : TypeChecker, t : Ty) -> Bool {
+  v_forb_top_is_forb_mode(tc, t, false)
+}
+
+///|
+fn v_collect_map_key_eq_tparams(tc : TypeChecker, fn_key : String, t : Ty) -> Unit {
+  if fn_key == "" {
+    return
+  }
+  let tps : Array[String] = []
+  let eq_seen : Array[Option[AliasSeen]] = [None]
+  let work : Array[Ty] = [t]
+  let mut seen : Option[AliasSeen] = None
+  while work.length() > 0 {
+    let cur = match work.pop() {
+      Some(x) => x
+      None => break
+    }
+    if ty_needs_dag_seen(cur) {
+      match seen {
+        Some(ss) =>
+          if alias_seen_has(ss, cur) {
+            continue
+          }
+        None => seen = Some(alias_seen_new(cur))
+      }
+    }
+    match cur {
+      TArray(e) | TFixedArray(e) | TImmArray(e) | TOption(e) => work.push(e)
+      TResult(a, b) => {
+        work.push(b)
+        work.push(a)
+      }
+      TMap(k, v) => {
+        v_collect_eq_tparams_by_summary_seen(tc, k, tps, eq_seen)
+        work.push(v)
+        work.push(k)
+      }
+      TTuple(es) => {
+        let mut i = es.length() - 1
+        while i >= 0 {
+          work.push(es[i])
+          i = i - 1
+        }
+      }
+      TFn(ps, r) => {
+        work.push(r)
+        let mut i = ps.length() - 1
+        while i >= 0 {
+          work.push(ps[i])
+          i = i - 1
+        }
+      }
+      TStruct(name, args) => {
+        let sum = v_forb_get_summary(tc, true, name)
+        if sum.base_ok {
+          let limit = if sum.req_masks.length() < args.length() { sum.req_masks.length() } else { args.length() }
+          let mut j = 0
+          while j < limit {
+            if (sum.req_masks[j] & vf_bit_map_key_eq) != 0 {
+              v_collect_eq_tparams_by_summary_seen(tc, args[j], tps, eq_seen)
+            }
+            j = j + 1
+          }
+          j = limit - 1
+          while j >= 0 {
+            if (sum.req_masks[j] & vf_bit_forb) != 0 {
+              work.push(args[j])
+            }
+            j = j - 1
+          }
+        }
+      }
+      TEnum(name, args) => {
+        let sum = v_forb_get_summary(tc, false, name)
+        if sum.base_ok {
+          let limit = if sum.req_masks.length() < args.length() { sum.req_masks.length() } else { args.length() }
+          let mut j = 0
+          while j < limit {
+            if (sum.req_masks[j] & vf_bit_map_key_eq) != 0 {
+              v_collect_eq_tparams_by_summary_seen(tc, args[j], tps, eq_seen)
+            }
+            j = j + 1
+          }
+          j = limit - 1
+          while j >= 0 {
+            if (sum.req_masks[j] & vf_bit_forb) != 0 {
+              work.push(args[j])
+            }
+            j = j - 1
+          }
+        }
+      }
+      _ => ()
+    }
+  }
+  if tps.length() > 0 {
+    verify_eq_tparams_add_all(tc, fn_key, tps)
+  }
+}
+
+///|
+fn v_forb_extract_decl_bad(
+  tc : TypeChecker,
+  is_struct : Bool,
+  name : String,
+  seen_decls : Map[String, Bool],
+  memo : VForbExtractMemo,
+) -> String {
+  let dkey = (if is_struct { "S:" } else { "E:" }) + name
+  if seen_decls.contains(dkey) {
+    memo.cycle_hits[0] = memo.cycle_hits[0] + 1
+    return ""
+  }
+  seen_decls.set(dkey, true)
+  if is_struct {
+    match v_lookup_struct(tc, name) {
+      Some(si) => {
+        let mut i = 0
+        while i < si.field_tys.length() {
+          let f = v_forb_extract(tc, si.field_tys[i], [], seen_decls, true, memo)
+          if f != "" {
+            seen_decls.remove(dkey)
+            return f
+          }
+          i = i + 1
+        }
+      }
+      None => ()
+    }
+  } else {
+    match v_lookup_enum(tc, name) {
+      Some(ei) => {
+        let mut vi = 0
+        while vi < ei.variants.length() {
+          let v = ei.variants[vi]
+          let mut fi = 0
+          while fi < v.field_tys.length() {
+            let f = v_forb_extract(tc, v.field_tys[fi], [], seen_decls, true, memo)
+            if f != "" {
+              seen_decls.remove(dkey)
+              return f
+            }
+            fi = fi + 1
+          }
+          vi = vi + 1
+        }
+      }
+      None => ()
+    }
+  }
+  seen_decls.remove(dkey)
+  name
+}
+
+///|
+/// Single-pass source-order witness extractor called only after
+/// `v_forb_top_is_forb` returns true. Caches proven non-forbidden nodes in
+/// `memo` whenever no cycle back-edge occurred inside the call (`cycle_hits`
+/// unchanged) and maintains true ancestor stacks in `seen_tys`/`seen_decls`.
+fn v_forb_extract(
+  tc : TypeChecker,
+  t : Ty,
+  seen_tys : Array[Ty],
+  seen_decls : Map[String, Bool],
+  tparam_ok : Bool,
+  memo : VForbExtractMemo,
+) -> String {
+  let safe_box = if tparam_ok { memo.safe_forb_t } else { memo.safe_forb_f }
+  if ty_needs_dag_seen(t) {
+    match safe_box[0] {
+      Some(ss) =>
+        if alias_seen_contains(ss, t) {
+          return ""
+        }
+      None => ()
+    }
+  }
+  let hits_before = memo.cycle_hits[0]
+  let safe_uniq_box = Some(if tparam_ok { memo.safe_uniq_t } else { memo.safe_uniq_f })
+  let safe_float_box = Some(memo.safe_float)
+  match t {
+    TWorld | TPtr | TScope | TAtomicInt | TFloat => return ty_to_string(t)
+    TChannel(_) => return "Channel"
+    TMutex(_) => return "Mutex"
+    TStrong(_) => return "Strong"
+    TWeak(_) => return "Weak"
+    TDynTrait(n) => return "dyn " + n
+    TArray(e) | TFixedArray(e) | TOption(e) => {
+      let f = v_forb_extract(tc, e, seen_tys, seen_decls, tparam_ok, memo)
+      if f != "" {
+        return f
+      }
+    }
+    TImmArray(e) => {
+      let f = v_forb_extract(tc, e, seen_tys, seen_decls, tparam_ok, memo)
+      if f != "" {
+        return f
+      }
+      if !v_l0_ok_mode_seen_known(tc, 0, e, tparam_ok, [None], safe_uniq_box) {
+        return "ImmArray[" + v_ty_display_bounded(e, 64) + "]"
+      }
+    }
+    TResult(a, b) => {
+      let fa = v_forb_extract(tc, a, seen_tys, seen_decls, tparam_ok, memo)
+      if fa != "" {
+        return fa
+      }
+      let fb = v_forb_extract(tc, b, seen_tys, seen_decls, tparam_ok, memo)
+      if fb != "" {
+        return fb
+      }
+    }
+    TMap(k, v) => {
+      if !v_l0_ok_mode_seen_known(tc, 1, k, true, [None], safe_float_box) {
+        return "Map[" + v_ty_display_bounded(k, 64) + ", " + v_ty_display_bounded(v, 64) + "] (float key)"
+      }
+      let fk = v_forb_extract(tc, k, seen_tys, seen_decls, tparam_ok, memo)
+      if fk != "" {
+        return fk
+      }
+      let fv = v_forb_extract(tc, v, seen_tys, seen_decls, tparam_ok, memo)
+      if fv != "" {
+        return fv
       }
     }
     TTuple(es) => {
       let mut i = 0
       while i < es.length() {
-        let f = v_forbidden_in(tc, fn_key, es[i], visiting)
+        let f = v_forb_extract(tc, es[i], seen_tys, seen_decls, tparam_ok, memo)
         if f != "" {
           return f
         }
         i = i + 1
       }
-      ""
     }
     TFn(ps, r) => {
       let mut i = 0
       while i < ps.length() {
-        let f = v_forbidden_in(tc, fn_key, ps[i], visiting)
+        let f = v_forb_extract(tc, ps[i], seen_tys, seen_decls, tparam_ok, memo)
         if f != "" {
           return f
         }
         i = i + 1
       }
-      v_forbidden_in(tc, fn_key, r, visiting)
+      let fr = v_forb_extract(tc, r, seen_tys, seen_decls, tparam_ok, memo)
+      if fr != "" {
+        return fr
+      }
     }
     TStruct(name, args) => {
-      let key = ty_to_string(t)
-      if str_arr_contains(visiting, key) {
+      if pure_ty_mark_seen(seen_tys, t) {
+        memo.cycle_hits[0] = memo.cycle_hits[0] + 1
         return ""
       }
-      visiting.push(key)
-      let mut res = ""
-      match v_lookup_struct(tc, name) {
-        Some(si) => {
-          let subst = make_subst(si.decl.type_params, args)
-          let mut i = 0
-          while i < si.field_tys.length() {
-            let f = v_forbidden_in(tc, fn_key, subst_ty(si.field_tys[i], subst), visiting)
+      let sum = v_forb_get_summary(tc, true, name)
+      if !sum.base_ok {
+        let _ = seen_tys.pop()
+        return v_forb_extract_decl_bad(tc, true, name, seen_decls, memo)
+      }
+      let mut j = 0
+      while j < sum.req_masks.length() {
+        let m = sum.req_masks[j]
+        if j >= args.length() {
+          if (m & vf_bit_uniq) != 0 {
+            let _ = seen_tys.pop()
+            return name
+          }
+        } else {
+          if (m & vf_bit_forb) != 0 {
+            let f = v_forb_extract(tc, args[j], seen_tys, seen_decls, tparam_ok, memo)
             if f != "" {
-              res = f
-              break
+              let _ = seen_tys.pop()
+              return f
             }
-            i = i + 1
+          }
+          if (m & vf_bit_uniq) != 0 && !v_l0_ok_mode_seen_known(tc, 0, args[j], tparam_ok, [None], safe_uniq_box) {
+            let _ = seen_tys.pop()
+            return "ImmArray[" + v_ty_display_bounded(args[j], 64) + "]"
+          }
+          if (m & vf_bit_no_float) != 0 && !v_l0_ok_mode_seen_known(tc, 1, args[j], true, [None], safe_float_box) {
+            let _ = seen_tys.pop()
+            return "Map[" + v_ty_display_bounded(args[j], 64) + ", ...] (float key)"
           }
         }
-        None => ()
+        j = j + 1
       }
-      let _ = visiting.pop()
-      res
+      let _ = seen_tys.pop()
     }
     TEnum(name, args) => {
-      let key = ty_to_string(t)
-      if str_arr_contains(visiting, key) {
+      if pure_ty_mark_seen(seen_tys, t) {
+        memo.cycle_hits[0] = memo.cycle_hits[0] + 1
         return ""
       }
-      visiting.push(key)
-      let mut res = ""
-      match v_lookup_enum(tc, name) {
-        Some(ei) => {
-          let subst = make_subst(ei.decl.type_params, args)
-          let mut i = 0
-          while i < ei.variants.length() && res == "" {
-            let v = ei.variants[i]
-            let mut j = 0
-            while j < v.field_tys.length() {
-              let f = v_forbidden_in(tc, fn_key, subst_ty(v.field_tys[j], subst), visiting)
-              if f != "" {
-                res = f
-                break
-              }
-              j = j + 1
+      let sum = v_forb_get_summary(tc, false, name)
+      if !sum.base_ok {
+        let _ = seen_tys.pop()
+        return v_forb_extract_decl_bad(tc, false, name, seen_decls, memo)
+      }
+      let mut j = 0
+      while j < sum.req_masks.length() {
+        let m = sum.req_masks[j]
+        if j >= args.length() {
+          if (m & vf_bit_uniq) != 0 {
+            let _ = seen_tys.pop()
+            return name
+          }
+        } else {
+          if (m & vf_bit_forb) != 0 {
+            let f = v_forb_extract(tc, args[j], seen_tys, seen_decls, tparam_ok, memo)
+            if f != "" {
+              let _ = seen_tys.pop()
+              return f
             }
-            i = i + 1
+          }
+          if (m & vf_bit_uniq) != 0 && !v_l0_ok_mode_seen_known(tc, 0, args[j], tparam_ok, [None], safe_uniq_box) {
+            let _ = seen_tys.pop()
+            return "ImmArray[" + v_ty_display_bounded(args[j], 64) + "]"
+          }
+          if (m & vf_bit_no_float) != 0 && !v_l0_ok_mode_seen_known(tc, 1, args[j], true, [None], safe_float_box) {
+            let _ = seen_tys.pop()
+            return "Map[" + v_ty_display_bounded(args[j], 64) + ", ...] (float key)"
           }
         }
-        None => ()
+        j = j + 1
       }
-      let _ = visiting.pop()
-      res
+      let _ = seen_tys.pop()
     }
-    _ => ""
+    _ => ()
   }
+  if memo.cycle_hits[0] == hits_before && ty_needs_dag_seen(t) {
+    match safe_box[0] {
+      Some(ss) => {
+        let _ = alias_seen_has(ss, t)
+      }
+      None => safe_box[0] = Some(alias_seen_new(t))
+    }
+  }
+  ""
 }
 
 ///|
-pub fn v_has_custom_eq_in(tc : TypeChecker, t : Ty, visiting : Array[String]) -> Bool {
-  if visiting.length() > 32 {
-    return false
+/// Name of the forbidden component of `t` inside `#verify` code, or "".
+fn v_forbidden_in(tc : TypeChecker, fn_key : String, t : Ty) -> String {
+  if v_forb_top_is_forb(tc, t) {
+    let memo = v_forb_extract_memo_new()
+    let f = v_forb_extract(tc, t, [], Map([]), false, memo)
+    return if f != "" { f } else { v_ty_display_bounded(t, 64) }
   }
-  match t {
-    TArray(e) | TFixedArray(e) | TImmArray(e) | TOption(e) =>
-      v_has_custom_eq_in(tc, e, visiting)
-    TResult(a, b) =>
-      v_has_custom_eq_in(tc, a, visiting) || v_has_custom_eq_in(tc, b, visiting)
-    TTuple(es) => {
-      let mut i = 0
-      while i < es.length() {
-        if v_has_custom_eq_in(tc, es[i], visiting) {
-          return true
-        }
-        i = i + 1
-      }
-      false
-    }
-    TStruct(name, args) => {
-      match tc_lookup_builtin_eq_impl(tc, name) {
-        Some(_) => return true
-        None => ()
-      }
-      let key = ty_to_string(t)
-      if str_arr_contains(visiting, key) {
-        return false
-      }
-      visiting.push(key)
-      let mut res = false
-      match v_lookup_struct(tc, name) {
-        Some(si) => {
-          let subst = make_subst(si.decl.type_params, args)
-          let mut i = 0
-          while i < si.field_tys.length() {
-            if v_has_custom_eq_in(tc, subst_ty(si.field_tys[i], subst), visiting) {
-              res = true
-              break
-            }
-            i = i + 1
-          }
-        }
-        None => ()
-      }
-      let _ = visiting.pop()
-      res
-    }
-    TEnum(name, args) => {
-      match tc_lookup_builtin_eq_impl(tc, name) {
-        Some(_) => return true
-        None => ()
-      }
-      let key = ty_to_string(t)
-      if str_arr_contains(visiting, key) {
-        return false
-      }
-      visiting.push(key)
-      let mut res = false
-      match v_lookup_enum(tc, name) {
-        Some(ei) => {
-          let subst = make_subst(ei.decl.type_params, args)
-          let mut i = 0
-          while i < ei.variants.length() && !res {
-            let v = ei.variants[i]
-            let mut j = 0
-            while j < v.field_tys.length() {
-              if v_has_custom_eq_in(tc, subst_ty(v.field_tys[j], subst), visiting) {
-                res = true
-                break
-              }
-              j = j + 1
-            }
-            i = i + 1
-          }
-        }
-        None => ()
-      }
-      let _ = visiting.pop()
-      res
-    }
-    _ => false
+  if fn_key != "" {
+    v_collect_map_key_eq_tparams(tc, fn_key, t)
   }
-}
-
-///|
-fn v_unique_in(tc : TypeChecker, t : Ty, visiting : Array[String]) -> Bool {
-  if visiting.length() > 32 {
-    return true
-  }
-  match t {
-    TArray(_) | TFixedArray(_) | TBytes | TBytesView | TStringBuilder | TMap(_, _) => true
-    // Generic parameters may be instantiated with `Unique` types.
-    TParam(_) => true
-    TOption(e) => v_unique_in(tc, e, visiting)
-    TResult(a, b) => v_unique_in(tc, a, visiting) || v_unique_in(tc, b, visiting)
-    TTuple(es) => {
-      let mut i = 0
-      while i < es.length() {
-        if v_unique_in(tc, es[i], visiting) {
-          return true
-        }
-        i = i + 1
-      }
-      false
-    }
-    TStruct(name, args) => {
-      let key = ty_to_string(t)
-      if str_arr_contains(visiting, key) {
-        return false
-      }
-      visiting.push(key)
-      let mut res = false
-      match v_lookup_struct(tc, name) {
-        Some(si) => {
-          let subst = make_subst(si.decl.type_params, args)
-          let mut i = 0
-          while i < si.field_tys.length() {
-            if si.field_muts[i] || v_unique_in(tc, subst_ty(si.field_tys[i], subst), visiting) {
-              res = true
-              break
-            }
-            i = i + 1
-          }
-        }
-        None => ()
-      }
-      let _ = visiting.pop()
-      res
-    }
-    TEnum(name, args) => {
-      let key = ty_to_string(t)
-      if str_arr_contains(visiting, key) {
-        return false
-      }
-      visiting.push(key)
-      let mut res = false
-      match v_lookup_enum(tc, name) {
-        Some(ei) => {
-          let subst = make_subst(ei.decl.type_params, args)
-          let mut i = 0
-          while i < ei.variants.length() && !res {
-            let v = ei.variants[i]
-            let mut j = 0
-            while j < v.field_tys.length() {
-              if v_unique_in(tc, subst_ty(v.field_tys[j], subst), visiting) {
-                res = true
-                break
-              }
-              j = j + 1
-            }
-            i = i + 1
-          }
-        }
-        None => ()
-      }
-      let _ = visiting.pop()
-      res
-    }
-    _ => false
-  }
+  ""
 }
 
 ///|
 /// `#verify` type classes: `Forbidden` (rejected with `E_VERIFY_UNSUPPORTED`).
 pub fn is_verify_forbidden_ty(tc : TypeChecker, t : Ty) -> Bool {
-  v_forbidden_in(tc, "", t, []) != ""
+  v_forb_top_is_forb(tc, t)
 }
 
 ///|
 /// `#verify` type classes: `Unique` (moved on assignment / storage / return,
 /// borrowed read-only when passed to a non-`mut` parameter).
 pub fn is_verify_unique_ty(tc : TypeChecker, t : Ty) -> Bool {
-  !is_verify_forbidden_ty(tc, t) && v_unique_in(tc, t, [])
+  v_unique_in_summary(tc, t) && !v_forb_top_is_forb(tc, t)
 }
 
 ///|
 /// `#verify` type classes: `Copy` (value semantics, freely duplicated).
 pub fn is_verify_copy_ty(tc : TypeChecker, t : Ty) -> Bool {
-  !is_verify_forbidden_ty(tc, t) && !v_unique_in(tc, t, [])
+  match t {
+    TInt | TInt64 | TUInt | TUInt64 | TDouble | TBool | TByte | TInt8 | TChar
+    | TString | TStrView | TUnit | TImmBytes | TImmBytesView | TNever => true
+    TWorld | TPtr | TScope | TAtomicInt | TFloat | TChannel(_) | TMutex(_)
+    | TStrong(_) | TWeak(_) | TDynTrait(_) | TArray(_) | TFixedArray(_)
+    | TBytes | TBytesView | TStringBuilder | TMap(_, _) | TParam(_) => false
+    _ => !v_unique_in_summary(tc, t) && !v_forb_top_is_forb(tc, t)
+  }
 }
 
 ///|
-pub fn v_has_float_in(tc : TypeChecker, t : Ty, visiting : Array[String]) -> Bool {
-  if visiting.length() > 32 {
-    return true
-  }
-  match t {
-    TDouble | TFloat => true
-    TArray(e) | TFixedArray(e) | TImmArray(e) | TOption(e) =>
-      v_has_float_in(tc, e, visiting)
-    TResult(a, b) | TMap(a, b) =>
-      v_has_float_in(tc, a, visiting) || v_has_float_in(tc, b, visiting)
-    TTuple(es) => {
-      let mut i = 0
-      while i < es.length() {
-        if v_has_float_in(tc, es[i], visiting) {
-          return true
-        }
-        i = i + 1
-      }
-      false
-    }
-    TStruct(name, args) => {
-      let key = ty_to_string(t)
-      if str_arr_contains(visiting, key) {
-        return false
-      }
-      visiting.push(key)
-      let mut res = false
-      match v_lookup_struct(tc, name) {
-        Some(si) => {
-          let subst = make_subst(si.decl.type_params, args)
-          let mut i = 0
-          while i < si.field_tys.length() {
-            if v_has_float_in(tc, subst_ty(si.field_tys[i], subst), visiting) {
-              res = true
-              break
-            }
-            i = i + 1
-          }
-        }
-        None => ()
-      }
-      let _ = visiting.pop()
-      res
-    }
-    TEnum(name, args) => {
-      let key = ty_to_string(t)
-      if str_arr_contains(visiting, key) {
-        return false
-      }
-      visiting.push(key)
-      let mut res = false
-      match v_lookup_enum(tc, name) {
-        Some(ei) => {
-          let subst = make_subst(ei.decl.type_params, args)
-          let mut i = 0
-          while i < ei.variants.length() && !res {
-            let v = ei.variants[i]
-            let mut j = 0
-            while j < v.field_tys.length() {
-              if v_has_float_in(tc, subst_ty(v.field_tys[j], subst), visiting) {
-                res = true
-                break
-              }
-              j = j + 1
-            }
-            i = i + 1
-          }
-        }
-        None => ()
-      }
-      let _ = visiting.pop()
-      res
-    }
-    _ => false
-  }
+pub fn v_has_float_in(tc : TypeChecker, t : Ty, _visiting : Array[String]) -> Bool {
+  v_has_float_in_summary(tc, t)
 }
 
 ///|
 fn v_is_unique(ctx : VCtx, t : Ty) -> Bool {
-  v_unique_in(ctx.tc, t, [])
+  v_unique_in_summary(ctx.tc, t)
 }
 
 ///|
 fn v_check_forbidden(ctx : VCtx, t : Ty, sp : Span) -> Unit {
-  let f = v_forbidden_in(ctx.tc, ctx.fn_key, t, [])
+  let f = v_forbidden_in(ctx.tc, ctx.fn_key, t)
   if f != "" && !ctx.forbidden_seen.contains(f) {
     ctx.forbidden_seen.set(f, true)
     v_err(
@@ -1148,7 +3007,7 @@ fn v_expr(ctx : VCtx, e : Expr, consume : Bool) -> Unit {
         (TDouble, _) | (_, TDouble) => true
         _ =>
           (op == "==" || op == "!=") &&
-          (v_has_float_in(ctx.tc, lt, []) || v_has_float_in(ctx.tc, rt, []))
+          (v_has_float_in_summary(ctx.tc, lt) || v_has_float_in_summary(ctx.tc, rt))
       }
       if is_dbl {
         v_err(
@@ -1327,7 +3186,7 @@ fn v_expr(ctx : VCtx, e : Expr, consume : Bool) -> Unit {
                 "move the array directly, or clone each element in a loop",
               )
             }
-            if (m == "contains" || m == "index_of") && v_has_float_in(ctx.tc, el, []) {
+            if (m == "contains" || m == "index_of") && v_has_float_in_summary(ctx.tc, el) {
               v_err(
                 ctx,
                 sp,
@@ -1368,7 +3227,7 @@ fn v_expr(ctx : VCtx, e : Expr, consume : Bool) -> Unit {
                 },
               )
             }
-            if (m == "contains" || m == "index_of") && v_has_float_in(ctx.tc, el, []) {
+            if (m == "contains" || m == "index_of") && v_has_float_in_summary(ctx.tc, el) {
               v_err(
                 ctx,
                 sp,
@@ -1392,7 +3251,7 @@ fn v_expr(ctx : VCtx, e : Expr, consume : Bool) -> Unit {
             }
           }
           TImmArray(el) => {
-            if (m == "contains" || m == "index_of") && v_has_float_in(ctx.tc, el, []) {
+            if (m == "contains" || m == "index_of") && v_has_float_in_summary(ctx.tc, el) {
               v_err(
                 ctx,
                 sp,

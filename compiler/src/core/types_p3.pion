@@ -2198,6 +2198,269 @@ fn check_alias_call_arg(
 
 ///|
 ///|
+fn ty_is_prim_leaf(t : Ty) -> Bool {
+  match t {
+    TInt | TInt64 | TUInt | TUInt64 | TDouble | TFloat | TBool | TByte | TInt8
+    | TChar | TString | TUnit | TPtr | TStringBuilder | TBytes | TImmBytes
+    | TStrView | TBytesView | TImmBytesView | TWorld | TScope | TAtomicInt
+    | TNever | TError | TParam(_) | TDynTrait(_) => true
+    _ => false
+  }
+}
+
+///|
+/// Returns `false` for leaves and single-step wrappers around leaves so they
+/// never pollute DAG deduplication tables.
+fn ty_needs_dag_seen(t : Ty) -> Bool {
+  match t {
+    TOption(e) | TArray(e) | TFixedArray(e) | TImmArray(e) | TChannel(e) | TMutex(e) | TStrong(e) | TWeak(e) =>
+      !ty_is_prim_leaf(e)
+    TResult(a, b) | TMap(a, b) =>
+      !ty_is_prim_leaf(a) || !ty_is_prim_leaf(b)
+    TTuple(es) => {
+      let mut i = 0
+      while i < es.length() {
+        if !ty_is_prim_leaf(es[i]) {
+          return true
+        }
+        i = i + 1
+      }
+      false
+    }
+    TFn(_, _) | TStruct(_, _) | TEnum(_, _) => true
+    _ => false
+  }
+}
+
+///|
+fn ty_shallow_bucket_key(t : Ty) -> String {
+  match t {
+    TArray(_) => "a"
+    TFixedArray(_) => "fa"
+    TImmArray(_) => "ia"
+    TOption(_) => "o"
+    TChannel(_) => "ch"
+    TMutex(_) => "mx"
+    TStrong(_) => "st"
+    TWeak(_) => "wk"
+    TResult(_, _) => "r"
+    TMap(_, _) => "m"
+    TTuple(es) => "t:" + es.length().to_string()
+    TFn(ps, _) => "fn:" + ps.length().to_string()
+    TStruct(name, args) => "S:" + name + ":" + args.length().to_string()
+    TEnum(name, args) => "E:" + name + ":" + args.length().to_string()
+    _ => "_"
+  }
+}
+
+///|
+/// Zero-eviction `physical_equal` DAG deduplication set: stores the first 64
+/// nodes inline with zero `Map` allocation, then spills into shallow-keyed
+/// buckets to reduce comparisons across different constructors, names, and
+/// arities (does not eliminate quadratic scans within a single bucket).
+struct AliasSeen {
+  mut fast : Array[Ty]
+  mut buckets : Option[Map[String, Array[Ty]]]
+}
+
+///|
+fn alias_seen_new(first : Ty) -> AliasSeen {
+  AliasSeen::{ fast: [first], buckets: None }
+}
+
+///|
+fn alias_seen_has(seen : AliasSeen, t : Ty) -> Bool {
+  match seen.buckets {
+    None => {
+      let fast = seen.fast
+      let mut i = 0
+      while i < fast.length() {
+        if physical_equal(fast[i], t) {
+          return true
+        }
+        i = i + 1
+      }
+      if fast.length() < 64 {
+        fast.push(t)
+      } else {
+        let m : Map[String, Array[Ty]] = Map([])
+        let mut j = 0
+        while j < fast.length() {
+          let item = fast[j]
+          let bk = ty_shallow_bucket_key(item)
+          match m.get(bk) {
+            Some(arr) => arr.push(item)
+            None => m.set(bk, [item])
+          }
+          j = j + 1
+        }
+        seen.fast = []
+        let bk = ty_shallow_bucket_key(t)
+        match m.get(bk) {
+          Some(arr) => arr.push(t)
+          None => m.set(bk, [t])
+        }
+        seen.buckets = Some(m)
+      }
+      false
+    }
+    Some(m) => {
+      let bk = ty_shallow_bucket_key(t)
+      match m.get(bk) {
+        Some(arr) => {
+          let mut i = 0
+          while i < arr.length() {
+            if physical_equal(arr[i], t) {
+              return true
+            }
+            i = i + 1
+          }
+          arr.push(t)
+          false
+        }
+        None => {
+          m.set(bk, [t])
+          false
+        }
+      }
+    }
+  }
+}
+
+///|
+/// Read-only membership query on `AliasSeen` (never inserts or spills).
+fn alias_seen_contains(seen : AliasSeen, t : Ty) -> Bool {
+  match seen.buckets {
+    None => {
+      let fast = seen.fast
+      let mut i = 0
+      while i < fast.length() {
+        if physical_equal(fast[i], t) {
+          return true
+        }
+        i = i + 1
+      }
+      false
+    }
+    Some(m) => {
+      let bk = ty_shallow_bucket_key(t)
+      match m.get(bk) {
+        Some(arr) => {
+          let mut i = 0
+          while i < arr.length() {
+            if physical_equal(arr[i], t) {
+              return true
+            }
+            i = i + 1
+          }
+          false
+        }
+        None => false
+      }
+    }
+  }
+}
+
+///|
+fn ty_args_all_prim_leaf(args : Array[Ty]) -> Bool {
+  let mut i = 0
+  while i < args.length() {
+    if !ty_is_prim_leaf(args[i]) {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+///|
+fn ty_has_unresolved_or_tparam_dag(t : Ty) -> Bool {
+  let mut cur = t
+  let mut work : Option[Array[Ty]] = None
+  let mut seen : Option[AliasSeen] = None
+  while true {
+    let mut skip = false
+    if work is Some(_) && ty_needs_dag_seen(cur) {
+      match seen {
+        Some(ss) => skip = alias_seen_has(ss, cur)
+        None => seen = Some(alias_seen_new(cur))
+      }
+    }
+    if !skip {
+      match cur {
+        TError | TParam(_) => return true
+        TArray(e) | TFixedArray(e) | TImmArray(e) | TOption(e) | TChannel(e) | TMutex(e) | TStrong(e) | TWeak(e) => {
+          cur = e
+          continue
+        }
+        TMap(a, b) | TResult(a, b) => {
+          match work {
+            Some(ws) => ws.push(b)
+            None => work = Some([b])
+          }
+          cur = a
+          continue
+        }
+        TStruct(_, args) | TEnum(_, args) | TTuple(args) => {
+          let mut pushed = false
+          let mut i = args.length() - 1
+          while i >= 0 {
+            if !pushed {
+              cur = args[i]
+              pushed = true
+            } else {
+              match work {
+                Some(ws) => ws.push(args[i])
+                None => work = Some([args[i]])
+              }
+            }
+            i = i - 1
+          }
+          if pushed {
+            continue
+          }
+        }
+        TFn(ps, r) => {
+          match work {
+            Some(ws) => ws.push(r)
+            None => work = Some([r])
+          }
+          let mut i = ps.length() - 1
+          while i >= 0 {
+            match work {
+              Some(ws) => ws.push(ps[i])
+              None => work = Some([ps[i]])
+            }
+            i = i - 1
+          }
+          match work {
+            Some(ws) =>
+              match ws.pop() {
+                Some(next) => {
+                  cur = next
+                  continue
+                }
+                None => ()
+              }
+            None => ()
+          }
+        }
+        _ => ()
+      }
+    }
+    match work {
+      Some(ws) =>
+        match ws.pop() {
+          Some(next) => cur = next
+          None => return false
+        }
+      None => return false
+    }
+  }
+  false
+}
+
+///|
 fn collect_mutable_heap_tags(
   tc : TypeChecker,
   t : Ty,
@@ -2244,6 +2507,9 @@ fn collect_mutable_heap_tags(
       true
     }
     TStruct(name, args) => {
+      if ty_args_all_prim_leaf(args) && ty_is_pure_immut_send(tc, t) && !is_verify_forbidden_ty(tc, t) {
+        return true
+      }
       let key = tc_eq_ty_key(t)
       if str_arr_contains(visiting, key) {
         return true
@@ -2274,6 +2540,9 @@ fn collect_mutable_heap_tags(
       }
     }
     TEnum(name, args) => {
+      if ty_args_all_prim_leaf(args) && ty_is_pure_immut_send(tc, t) && !is_verify_forbidden_ty(tc, t) {
+        return true
+      }
       let key = tc_eq_ty_key(t)
       if str_arr_contains(visiting, key) {
         return true
@@ -2301,15 +2570,19 @@ fn collect_mutable_heap_tags(
 
 ///|
 fn tys_cannot_alias(tc : TypeChecker, ty_i : Ty, ty_j : Ty) -> Bool {
-  if ty_has_unresolved(ty_i) || ty_has_unresolved(ty_j) || ty_has_tparam(ty_i) || ty_has_tparam(ty_j) {
+  if ty_has_unresolved_or_tparam_dag(ty_i) || ty_has_unresolved_or_tparam_dag(ty_j) {
     return false
   }
   let tags_i : Map[String, Bool] = Map([])
-  if !collect_mutable_heap_tags(tc, ty_i, tags_i, []) {
+  let ok_i = (ty_is_pure_immut_send(tc, ty_i) && !is_verify_forbidden_ty(tc, ty_i)) ||
+    collect_mutable_heap_tags(tc, ty_i, tags_i, [])
+  if !ok_i {
     return false
   }
   let tags_j : Map[String, Bool] = Map([])
-  if !collect_mutable_heap_tags(tc, ty_j, tags_j, []) {
+  let ok_j = (ty_is_pure_immut_send(tc, ty_j) && !is_verify_forbidden_ty(tc, ty_j)) ||
+    collect_mutable_heap_tags(tc, ty_j, tags_j, [])
+  if !ok_j {
     return false
   }
   for k in tags_i.keys() {
@@ -9772,7 +10045,7 @@ fn pure_decl_ingest_ty(
       _ => ()
     }
     match cur {
-      TInt | TInt64 | TUInt | TUInt64 | TDouble | TFloat | TBool | TByte | TInt8 | TChar | TString | TStrView | TImmBytes | TImmBytesView | TUnit | TWorld | TAtomicInt | TScope | TNever | TError => ()
+      TInt | TInt64 | TUInt | TUInt64 | TDouble | TFloat | TBool | TByte | TInt8 | TChar | TString | TStrView | TImmBytes | TImmBytesView | TUnit | TWorld | TAtomicInt | TScope | TNever => ()
       TImmArray(e) | TOption(e) => work.push(e)
       TResult(a, b) => {
         work.push(a)
@@ -9974,22 +10247,18 @@ fn pure_send_decl_summary(
 fn ty_is_pure_immut_send(tc : TypeChecker, t : Ty) -> Bool {
   let mut cur = t
   let mut work : Option[Array[Ty]] = None
-  let mut seen : Option[Array[Ty]] = None
+  let mut seen : Option[AliasSeen] = None
   while true {
     let mut skip = false
-    if work is Some(_) {
-      match cur {
-        TImmArray(_) | TOption(_) | TResult(_, _) | TTuple(_) | TStruct(_, _) | TEnum(_, _) =>
-          match seen {
-            Some(ss) => skip = pure_ty_mark_seen(ss, cur)
-            None => seen = Some([cur])
-          }
-        _ => ()
+    if work is Some(_) && ty_needs_dag_seen(cur) {
+      match seen {
+        Some(ss) => skip = alias_seen_has(ss, cur)
+        None => seen = Some(alias_seen_new(cur))
       }
     }
     if !skip {
       match cur {
-        TInt | TInt64 | TUInt | TUInt64 | TDouble | TFloat | TBool | TByte | TInt8 | TChar | TString | TStrView | TImmBytes | TImmBytesView | TUnit | TWorld | TAtomicInt | TScope | TNever | TError => ()
+        TInt | TInt64 | TUInt | TUInt64 | TDouble | TFloat | TBool | TByte | TInt8 | TChar | TString | TStrView | TImmBytes | TImmBytesView | TUnit | TWorld | TAtomicInt | TScope | TNever => ()
         TImmArray(e) | TOption(e) => {
           cur = e
           continue
@@ -10499,57 +10768,8 @@ fn uniq_ty_no_ptr_or_opaque(tc : TypeChecker, t : Ty, visiting : Array[String]) 
 
 ///|
 ///|
-fn ty_has_fn_ty(tc : TypeChecker, t : Ty, visiting : Array[String]) -> Bool {
-  if visiting.length() > 32 {
-    return true
-  }
-  match t {
-    TFn(_, _) | TError | TParam(_) | TDynTrait(_) => true
-    TInt | TInt64 | TUInt | TUInt64 | TDouble | TFloat | TBool | TByte | TInt8 | TChar
-    | TString | TStrView | TUnit | TPtr | TStringBuilder | TBytes | TImmBytes | TBytesView
-    | TImmBytesView | TWorld | TScope | TAtomicInt | TNever => false
-    TArray(e) | TFixedArray(e) | TImmArray(e) | TOption(e) | TChannel(e) | TMutex(e)
-    | TStrong(e) | TWeak(e) => ty_has_fn_ty(tc, e, visiting)
-    TResult(a, b) | TMap(a, b) => ty_has_fn_ty(tc, a, visiting) || ty_has_fn_ty(tc, b, visiting)
-    TTuple(es) => {
-      for e in es { if ty_has_fn_ty(tc, e, visiting) { return true } }
-      false
-    }
-    TStruct(name, args) => {
-      let key = tc_eq_ty_key(t)
-      if str_arr_contains(visiting, key) { return false }
-      match tc_lookup_struct_info(tc, name) {
-        None => true
-        Some(si) => {
-          let next_vis = visiting.copy()
-          next_vis.push(key)
-          let subst = make_subst(si.decl.type_params, args)
-          for fty in si.field_tys {
-            if ty_has_fn_ty(tc, subst_ty(fty, subst), next_vis) { return true }
-          }
-          false
-        }
-      }
-    }
-    TEnum(name, args) => {
-      let key = tc_eq_ty_key(t)
-      if str_arr_contains(visiting, key) { return false }
-      match tc_lookup_enum_info_qualified(tc, name) {
-        None => true
-        Some(ei) => {
-          let next_vis = visiting.copy()
-          next_vis.push(key)
-          let subst = make_subst(ei.decl.type_params, args)
-          for v in ei.variants {
-            for fty in v.field_tys {
-              if ty_has_fn_ty(tc, subst_ty(fty, subst), next_vis) { return true }
-            }
-          }
-          false
-        }
-      }
-    }
-  }
+fn ty_has_fn_ty(tc : TypeChecker, t : Ty, _visiting : Array[String]) -> Bool {
+  !v_l0_ok_mode(tc, 3, t, false)
 }
 
 ///|
@@ -10638,7 +10858,17 @@ fn flat_shadow_known_tys(known_tys : Map[String, Ty], shadowed : Array[String]) 
 }
 
 ///|
+fn expr_cond_has_is(cond : Expr) -> Bool {
+  match cond {
+    EIs(_, _, _) => true
+    EBinary("&&", lhs, rhs, _) => expr_cond_has_is(lhs) || expr_cond_has_is(rhs)
+    _ => false
+  }
+}
+
+///|
 fn flat_cond_is_names(cond : Expr) -> Array[String] {
+  if !expr_cond_has_is(cond) { return [] }
   let m : Map[String, Bool] = Map([])
   collect_cond_is_locals(cond, m)
   m.keys()
@@ -11378,7 +11608,7 @@ fn flat_expr_safe(
         let is_names = flat_cond_is_names(l)
         let r_targets = flat_filter_targets(targets, is_names)
         let r_rc = if ret_cand != "" && str_arr_contains(is_names, ret_cand) { "" } else { ret_cand }
-        let r_locals = flat_extend_locals(locals, is_names)
+        let r_locals = if check_ret { flat_extend_locals(locals, is_names) } else { locals }
         let r_tys = flat_shadow_known_tys(known_tys, is_names)
         flat_expr_safe(tc_opt, env, r_tys, r, r_targets, check_ret, r_rc, r_locals, syn_methods~)
       } else {
@@ -11410,7 +11640,7 @@ fn flat_expr_safe(
       let is_names = flat_cond_is_names(cond)
       let yes_targets = flat_filter_targets(targets, is_names)
       let yes_rc = if ret_cand != "" && str_arr_contains(is_names, ret_cand) { "" } else { ret_cand }
-      let yes_locals = flat_extend_locals(locals, is_names)
+      let yes_locals = if check_ret { flat_extend_locals(locals, is_names) } else { locals }
       let yes_tys = flat_shadow_known_tys(known_tys, is_names)
       flat_stmts_safe(tc_opt, env, yes_tys, yes, yes_targets, check_ret, yes_rc, yes_locals, syn_methods~) &&
         (match no_opt {
@@ -11425,7 +11655,7 @@ fn flat_expr_safe(
         mg_pat_collect_names(arm.pat, pnames)
         let mut rem = flat_filter_targets(targets, pnames)
         let mut arm_rc = if ret_cand != "" && str_arr_contains(pnames, ret_cand) { "" } else { ret_cand }
-        let mut arm_locals = flat_extend_locals(locals, pnames)
+        let mut arm_locals = if check_ret { flat_extend_locals(locals, pnames) } else { locals }
         let mut arm_tys = flat_shadow_known_tys(known_tys, pnames)
         match arm.guard_expr {
           Some(ge) => {
@@ -11434,7 +11664,7 @@ fn flat_expr_safe(
             if g_names.length() > 0 {
               rem = flat_filter_targets(rem, g_names)
               if arm_rc != "" && str_arr_contains(g_names, arm_rc) { arm_rc = "" }
-              arm_locals = flat_extend_locals(arm_locals, g_names)
+              if check_ret { arm_locals = flat_extend_locals(arm_locals, g_names) }
               arm_tys = flat_shadow_known_tys(arm_tys, g_names)
             }
           }
@@ -11483,7 +11713,7 @@ fn flat_stmt_safe(
       let is_names = flat_cond_is_names(cond)
       let b_targets = flat_filter_targets(targets, is_names)
       let b_rc = if ret_cand != "" && str_arr_contains(is_names, ret_cand) { "" } else { ret_cand }
-      let b_locals = flat_extend_locals(locals, is_names)
+      let b_locals = if check_ret { flat_extend_locals(locals, is_names) } else { locals }
       let b_tys = flat_shadow_known_tys(known_tys, is_names)
       flat_stmts_safe(tc_opt, env, b_tys, body, b_targets, check_ret, b_rc, b_locals, syn_methods~)
     }
@@ -11497,7 +11727,7 @@ fn flat_stmt_safe(
       }
       let rem = flat_filter_targets(targets, sh)
       let next_rc = if ret_cand != "" && str_arr_contains(sh, ret_cand) { "" } else { ret_cand }
-      let next_locals = flat_extend_locals(locals, sh)
+      let next_locals = if check_ret { flat_extend_locals(locals, sh) } else { locals }
       let next_tys = flat_shadow_known_tys(known_tys, sh)
       flat_expr_safe(tc_opt, env, next_tys, cond, rem, check_ret, next_rc, next_locals, syn_methods~) &&
         flat_stmt_safe(tc_opt, env, next_tys, step_s, rem, check_ret, next_rc, next_locals, syn_methods~) &&
@@ -11511,7 +11741,7 @@ fn flat_stmt_safe(
       let sh = [vn]
       let rem = flat_filter_targets(targets, sh)
       let next_rc = if ret_cand == vn { "" } else { ret_cand }
-      let next_locals = flat_extend_locals(locals, sh)
+      let next_locals = if check_ret { flat_extend_locals(locals, sh) } else { locals }
       let next_tys = flat_shadow_known_tys(known_tys, sh)
       flat_stmts_safe(tc_opt, env, next_tys, body, rem, check_ret, next_rc, next_locals, syn_methods~)
     }
@@ -11520,7 +11750,7 @@ fn flat_stmt_safe(
       let sh = [idx_n, vn]
       let rem = flat_filter_targets(targets, sh)
       let next_rc = if ret_cand != "" && str_arr_contains(sh, ret_cand) { "" } else { ret_cand }
-      let next_locals = flat_extend_locals(locals, sh)
+      let next_locals = if check_ret { flat_extend_locals(locals, sh) } else { locals }
       let next_tys = flat_shadow_known_tys(known_tys, sh)
       flat_stmts_safe(tc_opt, env, next_tys, body, rem, check_ret, next_rc, next_locals, syn_methods~)
     }
@@ -11577,7 +11807,7 @@ fn flat_stmts_safe(
         rc = ""
       }
       cur = flat_filter_targets(cur, sh)
-      cur_locals = flat_extend_locals(cur_locals, sh)
+      if check_ret { cur_locals = flat_extend_locals(cur_locals, sh) }
       cur_tys = flat_shadow_known_tys(cur_tys, sh)
     }
   }
@@ -11741,8 +11971,6 @@ fn flat_body_preserves_param(
     }
   }
   let mut targets : Array[String] = [pname]
-  let mut locals : Array[String] = []
-  for p in fd.params { locals.push(p.name) }
   let mut cur_tys = param_known_tys
   let mut alias_used = false
   for s in fd.body {
@@ -11751,7 +11979,6 @@ fn flat_body_preserves_param(
       SLet(an, _, _, EIdent(pn, _), _) if !alias_used && pn == pname && an != pname && str_arr_contains(targets, pname) => {
         alias_used = true
         targets.push(an)
-        locals = flat_extend_locals(locals, [an])
         match cur_tys.get(pname) {
           Some(pt) => {
             let next_tys : Map[String, Ty] = Map([])
@@ -11763,7 +11990,7 @@ fn flat_body_preserves_param(
         }
       }
       _ => {
-        if !flat_stmt_safe(tc_opt, None, cur_tys, s, targets, false, "", locals, syn_methods~) { return false }
+        if !flat_stmt_safe(tc_opt, None, cur_tys, s, targets, false, "", [], syn_methods~) { return false }
         let sh : Array[String] = match s {
           SLet(n, _, _, _, _) => [n]
           SLetTuple(ns, _, _, _) => ns
@@ -11772,7 +11999,6 @@ fn flat_body_preserves_param(
         }
         if sh.length() > 0 {
           targets = flat_filter_targets(targets, sh)
-          locals = flat_extend_locals(locals, sh)
           cur_tys = flat_shadow_known_tys(cur_tys, sh)
         }
       }
