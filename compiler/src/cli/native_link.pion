@@ -1206,8 +1206,7 @@ fn drv_cstub_rt_inc_dirs(
     }
     dirs.push(d)
   }
-  let rt_dir_raw = drv_parent_dir(rt_lib)
-  let rt_dir = if rt_dir_raw.length() > 0 { rt_dir_raw } else { "." }
+  let rt_dir = drv_file_dir(world, rt_lib)
   if fs_exists(world, drv_join_path(rt_dir, "pion_rt.h")) {
     add_unique(rt_dir)
   }
@@ -1219,9 +1218,8 @@ fn drv_cstub_rt_inc_dirs(
   if dirs.length() == 0 {
     let rt_c = drv_find_pion_rt_c(world)
     if rt_c.length() > 0 {
-      let src_rt_dir = drv_parent_dir(rt_c)
-      if src_rt_dir.length() > 0 &&
-        fs_exists(world, drv_join_path(src_rt_dir, "pion_rt.h")) {
+      let src_rt_dir = drv_file_dir(world, rt_c)
+      if fs_exists(world, drv_join_path(src_rt_dir, "pion_rt.h")) {
         add_unique(src_rt_dir)
       }
     }
@@ -1549,8 +1547,7 @@ fn drv_cstub_collect_search_dirs(
       k = k + 1
     }
   }
-  let src_dir = drv_parent_dir(src_path)
-  add_dir(if src_dir.length() > 0 { src_dir } else { "." })
+  add_dir(drv_file_dir(world, src_path))
   add_dirs(iquote_dirs)
   add_dirs(i_dirs)
   add_dirs(rt_inc_dirs)
@@ -1598,6 +1595,31 @@ fn drv_cstub_is_system_header(h : String) -> Bool {
 }
 
 ///|
+/// A root (`/`, `X:/`) is the only search dir that ends in its slash.
+fn drv_cstub_is_root_dir(dir : String) -> Bool {
+  drv_cstub_prefix_slash(dir) == dir
+}
+
+///|
+/// Whether search dir `dir` accounts for header `h`, so that only the dirs
+/// before it can shadow `h`. In doubt it does not: a candidate too many costs
+/// one lookup, one too few serves a stale object. A root never does, nor does
+/// a dir above the last `/include/` of a system header (`-I/usr` for
+/// `/usr/include/stdint.h`), nor any dir when there is no `/include/`
+/// (`include-fixed/`, a framework's `Headers/`).
+fn drv_cstub_dir_covers(h : String, dir : String) -> Bool {
+  let pref = drv_cstub_prefix_slash(dir)
+  if drv_cstub_is_root_dir(dir) || !drv_cstub_path_has_prefix(h, pref) {
+    return false
+  }
+  if !drv_cstub_is_system_header(h) {
+    return true
+  }
+  let inc_off = drv_cstub_after_include_seg(h)
+  inc_off >= 0 && pref.length() >= inc_off
+}
+
+///|
 /// Generates all sorted, deduplicated candidate shadow header paths across
 /// higher-priority `search_dirs` and project header parent directories
 /// (`proj_hdr_dirs`, covering transitive `#include "..."` siblings including
@@ -1619,14 +1641,15 @@ fn drv_cstub_shadow_candidates(
     let mut di = 0
     while di < search_dirs.length() {
       if !cas_is_toolchain_include_root(search_dirs[di]) &&
-        drv_cstub_path_has_prefix(h, search_dirs[di] + "/") {
+        !drv_cstub_is_root_dir(search_dirs[di]) &&
+        drv_cstub_path_has_prefix(h, drv_cstub_prefix_slash(search_dirs[di])) {
         in_search = true
         break
       }
       di = di + 1
     }
     if in_search || !drv_cstub_is_system_header(h) {
-      let pd = drv_parent_dir(h)
+      let pd = drv_parent_dir_norm(h)
       if pd.length() > 0 && !seen_hdir.contains(pd) {
         seen_hdir.set(pd, true)
         proj_hdr_dirs.push(pd)
@@ -1648,29 +1671,29 @@ fn drv_cstub_shadow_candidates(
     }
     let mut j = 0
     while j < limit {
-      add_cand(search_dirs[j] + "/" + rel)
+      add_cand(drv_join_path(search_dirs[j], rel))
       j = j + 1
     }
     let mut hdi = 0
     while hdi < proj_hdr_dirs.length() {
-      add_cand(proj_hdr_dirs[hdi] + "/" + rel)
+      add_cand(drv_join_path(proj_hdr_dirs[hdi], rel))
       hdi = hdi + 1
     }
   }
   hi = 0
   while hi < hdrs.length() {
     let h = hdrs[hi]
-    let mut matched_any = false
+    let mut covered = false
     let mut di = 0
     while di < search_dirs.length() {
-      let pref = search_dirs[di] + "/"
+      let pref = drv_cstub_prefix_slash(search_dirs[di])
       if drv_cstub_path_has_prefix(h, pref) {
-        matched_any = true
-        add_rel(slice_str(h, search_dirs[di].length() + 1, h.length()), di)
+        covered = covered || drv_cstub_dir_covers(h, search_dirs[di])
+        add_rel(slice_str(h, pref.length(), h.length()), di)
       }
       di = di + 1
     }
-    if !matched_any {
+    if !covered {
       let inc_off = drv_cstub_after_include_seg(h)
       let rel = if inc_off >= 0 {
         slice_str(h, inc_off, h.length())
@@ -4070,7 +4093,7 @@ fn drv_rc_inputs_fp(
   seen.set(paths[0], true)
   let mut pos = 0
   while pos < paths.length() {
-    let dir = drv_parent_dir(paths[pos])
+    let dir = drv_file_dir(world, paths[pos])
     let src = if pos == 0 { rc_txt } else {
       match fs_read(world, paths[pos]) {
         Ok(s) => s
@@ -4194,8 +4217,7 @@ fn drv_compile_pkg_rc_sources(
       Err(e) => return Err("failed to read rc_source " + rc_path + ": " + e)
     }
     let rc_hash = sha256_hex(rc_txt)
-    let rc_dir_raw = drv_parent_dir(rc_path)
-    let rc_dir = if rc_dir_raw.length() > 0 { rc_dir_raw } else { "." }
+    let rc_dir = drv_file_dir(world, rc_path)
     out_consumed.push(rc_path)
     // Windows RC tools (`rc.exe` / `windres`) do not emit a depfile and can
     // `#include` or reference resources in subdirectories; mark transitive
@@ -8458,7 +8480,8 @@ fn drv_link_shared_lib(
 
 ///|
 /// Splits `path` at its last separator into (directory, basename); the
-/// directory is `"."` without a separator and `"/"` for a root-level path.
+/// directory is `"."` without a separator and the root (`"/"`, `"X:/"`) for a
+/// root-level path, never `""`.
 /// Separators are the host's: `/` and backslash on Windows, only `/`
 /// elsewhere (where a backslash is an ordinary file-name character).
 fn drv_split_dir_base(_world : World, path : String) -> (String, String) {
@@ -8473,8 +8496,8 @@ fn drv_split_dir_base(_world : World, path : String) -> (String, String) {
   }
   if i < 0 {
     (".", path)
-  } else if i == 0 {
-    (slice_str(path, 0, 1), slice_str(path, 1, path.length()))
+  } else if i == 0 || i == 2 && drv_is_drive_abs(path) {
+    (slice_str(path, 0, i + 1), slice_str(path, i + 1, path.length()))
   } else {
     (slice_str(path, 0, i), slice_str(path, i + 1, path.length()))
   }

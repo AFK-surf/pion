@@ -1110,16 +1110,25 @@ for WIN_DRV_P in listed unlisted dep; do
 done
 printf '\n[dependencies]\ndep = { workspace = true }\n' | tee -a "$WIN_DRV_WS/listed/pion.toml" >> "$WIN_DRV_WS/unlisted/pion.toml"
 printf '[workspace]\nmembers = ["listed", "dep"]\n\n[workspace.dependencies]\ndep = { path = "dep" }\n' > "$WIN_DRV_WS/pion.toml"
-env -u MSYS PATH="$WIN_GIT_PATH" PION_CACHE_DIR="$WIN_GIT_CAS" python3 - "$(cygpath -w "$PIONC")" "$(cygpath -aw "$WIN_NAT_WS")" "$(cygpath -aw "$WIN_DRV_WS")" <<'PY'
+# Native code of an external package needs the manifest at the drive root to
+# allow it, also when the current directory of that drive is that package.
+WIN_AUTH_DIR="$WIN_GIT_DIR/drv_auth"
+WIN_AUTH_EXT="cache/git/checkouts/1111111111111111111111111111111111111111"
+mkdir -p "$WIN_AUTH_DIR/src" "$WIN_AUTH_DIR/$WIN_AUTH_EXT/src"
+printf '[package]\nname = "auth_app"\nversion = "0.1.0"\n\n[dependencies]\nauth_ext = { path = "%s" }\n' "$WIN_AUTH_EXT" > "$WIN_AUTH_DIR/pion.toml"
+printf 'pub fn one() -> Int { 1 }\n' > "$WIN_AUTH_DIR/src/lib.pion"
+printf '[package]\nname = "auth_ext"\nversion = "0.1.0"\n' > "$WIN_AUTH_DIR/$WIN_AUTH_EXT/pion.toml"
+cp "$WIN_GIT_REPO/src/lib.pion" "$WIN_AUTH_DIR/$WIN_AUTH_EXT/src/lib.pion"
+env -u MSYS PATH="$WIN_GIT_PATH" PION_CACHE_DIR="$WIN_GIT_CAS" python3 - "$(cygpath -w "$PIONC")" "$(cygpath -aw "$WIN_NAT_WS")" "$(cygpath -aw "$WIN_DRV_WS")" "$(cygpath -aw "$WIN_AUTH_DIR")" "$WIN_AUTH_EXT" <<'PY'
 import os, re, subprocess, sys
-pionc, ws, drv_ws = sys.argv[1:]
+pionc, ws, drv_ws, auth, ext = sys.argv[1:]
 drive = next(d + ":" for d in "ZYXWVUTSRQP" if not os.path.exists(d + ":\\"))
-def named(arg, cwd):
-    r = subprocess.run([pionc, "check", arg], cwd=cwd, capture_output=True, text=True, encoding="utf-8")
+def named(arg, cwd, ws=ws, **env):
+    r = subprocess.run([pionc, "check", arg], cwd=cwd, env={**os.environ, **env}, capture_output=True, text=True, encoding="utf-8")
     out = r.stdout + r.stderr
     m = re.search(r"in root pion\.toml \((.+?pion\.toml)\)", out)
     assert r.returncode != 0 and "E_EXTERNAL_NATIVE_DENIED" in out and m, (arg, cwd, r.returncode, out)
-    assert os.path.samefile(m.group(1), os.path.join(ws, "pion.toml")), (arg, cwd, m.group(1))
+    assert os.path.samefile(os.path.join(cwd, m.group(1)), os.path.join(ws, "pion.toml")), (arg, cwd, m.group(1))
 for m in ("\\m", "\\j"):
     named(ws + m, ws)
     named(os.path.splitdrive(ws)[1] + m, ws)
@@ -1137,6 +1146,17 @@ try:
             out = r.stdout + r.stderr
             ok = r.returncode == 0 if p == "listed" else r.returncode != 0 and "no enclosing [workspace] pion.toml found" in out
             assert ok, (cwd, p, r.returncode, out)
+finally:
+    subprocess.run(["subst", drive, "/D"], check=True)
+subprocess.run(["subst", drive, auth], check=True)
+try:
+    for cwd in ("/", "/src", "/" + ext):
+        for arg in (drive + "/", drive + "/pion.toml", drive + "\\pion.toml", "/", "\\", "/pion.toml", "\\pion.toml"):
+            named(arg, drive + cwd, auth, PION_CACHE_DIR=drive + "\\cache")
+    with open(os.path.join(auth, "pion.toml"), "a") as f:
+        f.write('\n[native]\nallow_deps = ["auth_ext"]\n')
+    for arg, cwd in ((a, c) for a in (drive + "/", "/", "\\") for c in ("/", "/" + ext)):
+        subprocess.run([pionc, "check", arg], cwd=drive + cwd, env={**os.environ, "PION_CACHE_DIR": drive + "\\cache"}, check=True)
 finally:
     subprocess.run(["subst", drive, "/D"], check=True)
 PY
