@@ -105,8 +105,10 @@ jobs:
             wasm-plugin-wasmi-linux-x64-${{ hashFiles('examples/wasm_plugin/hosts/rust_wasmi/Cargo.lock') }}
             msys2-ucrt64-v2-gcc
             msys2-clangarm64-v2-clang
-            qbe-darwin-arm64-v1-${{ hashFiles('vendor/qbe/**', 'scripts/build-qbe.sh', 'scripts/macos-version.sh') }}-
+            qbe-darwin-arm64-v1-${{ hashFiles('vendor/qbe/**', 'scripts/build-qbe.sh', 'scripts/build-qbe-san.sh', 'scripts/macos-version.sh') }}-
             qbe-windows-x86_64-v1-${{ hashFiles('vendor/qbe/**', 'scripts/build-qbe.sh', 'scripts/win-arch.sh') }}-
+            qbe-san-linux-x86_64-v1-${{ hashFiles('vendor/qbe/**', 'scripts/build-qbe-san.sh') }}-
+            qbe-san-linux-arm64-v1-${{ hashFiles('vendor/qbe/**', 'scripts/build-qbe-san.sh') }}-
           REPO: ${{ github.repository }}
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
           PR_LABEL_WIN: ${{ github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci:windows') && 'true' || 'false' }}
@@ -251,6 +253,7 @@ jobs:
       (needs.changes.outputs.reuse_run_id == '' ||
        contains(format(',{0},', needs.changes.outputs.reuse_miss_caches), ',x64-e2e,') ||
        contains(format(',{0},', needs.changes.outputs.reuse_miss_caches), ',wasmi,') ||
+       contains(format(',{0},', needs.changes.outputs.reuse_miss_caches), ',qbe-san-linux-x86_64,') ||
        (vars.PION_TOOLCHAIN_PUBLISH != 'off' && needs.changes.outputs.reuse_art_linux_x86_64 == ''))
     timeout-minutes: 3
     outputs:
@@ -278,6 +281,22 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
+
+      # The ASan+UBSan QBE is some 15 CPU seconds of compiling. Its key holds the
+      # sources, the build script, the compiler, linker and libc versions and the
+      # system; build-qbe-san.sh checks the same again and rebuilds on any mismatch.
+      - name: Compute sanitized QBE cache key
+        id: qbe_san_key
+        run: |
+          h="$(sh scripts/build-qbe-san.sh --key)"
+          echo "h=$(printf '%s' "$h" | cut -c1-16)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore sanitized QBE
+        id: qbesancache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: out/qbe-san
+          key: qbe-san-linux-x86_64-v1-${{ hashFiles('vendor/qbe/**', 'scripts/build-qbe-san.sh') }}-${{ steps.qbe_san_key.outputs.h }}
 
       - name: test-linux (--bootstrap-only)
         env:
@@ -346,6 +365,13 @@ jobs:
             cat "$logs/$label"
           done
           exit "$failed"
+
+      - name: Save sanitized QBE (main only)
+        if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.qbesancache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: out/qbe-san
+          key: qbe-san-linux-x86_64-v1-${{ hashFiles('vendor/qbe/**', 'scripts/build-qbe-san.sh') }}-${{ steps.qbe_san_key.outputs.h }}
 
       - name: Package prebuilt out/ for E2E shards
         run: sh scripts/ci-pack-out.sh linux out-linux-x64.tar out
@@ -646,6 +672,7 @@ jobs:
         !(github.event_name == 'pull_request' && vars.PION_MERGE_QUEUE == 'on' && needs.changes.outputs.arm64_sensitive == 'false')) ||
        (needs.changes.outputs.reuse_run_id != '' &&
         (contains(format(',{0},', needs.changes.outputs.reuse_miss_caches), ',arm64-prep,') ||
+         contains(format(',{0},', needs.changes.outputs.reuse_miss_caches), ',qbe-san-linux-arm64,') ||
          (vars.PION_TOOLCHAIN_PUBLISH != 'off' && needs.changes.outputs.reuse_art_linux_arm64 == ''))))
     timeout-minutes: 3
     outputs:
@@ -706,12 +733,35 @@ jobs:
             sudo apt-get install -y --no-install-recommends -o DPkg::Lock::Timeout=30 $MISSING
           fi
 
+      # The ASan+UBSan QBE is some 15 CPU seconds of compiling. Its key holds the
+      # sources, the build script, the compiler, linker and libc versions and the
+      # system; build-qbe-san.sh checks the same again and rebuilds on any mismatch.
+      - name: Compute sanitized QBE cache key
+        id: qbe_san_key
+        run: |
+          h="$(sh scripts/build-qbe-san.sh --key)"
+          echo "h=$(printf '%s' "$h" | cut -c1-16)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore sanitized QBE
+        id: qbesancache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: out/qbe-san
+          key: qbe-san-linux-arm64-v1-${{ hashFiles('vendor/qbe/**', 'scripts/build-qbe-san.sh') }}-${{ steps.qbe_san_key.outputs.h }}
+
       - name: test-linux (aarch64 --bootstrap-only)
         env:
           PION_EMBED_GIT_REV: ${{ (github.event_name == 'merge_group' || (github.event_name == 'push' && github.ref == 'refs/heads/main')) && '1' || '0' }}
           PION_REQUIRE_SANITIZERS: "1"
           PION_QBE_CHECK: "1"
         run: sh scripts/test-linux.sh --bootstrap-only
+
+      - name: Save sanitized QBE (main only)
+        if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.qbesancache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: out/qbe-san
+          key: qbe-san-linux-arm64-v1-${{ hashFiles('vendor/qbe/**', 'scripts/build-qbe-san.sh') }}-${{ steps.qbe_san_key.outputs.h }}
 
       - name: Package prebuilt out/ for E2E shards
         run: sh scripts/ci-pack-out.sh linux out-linux-arm64.tar out
