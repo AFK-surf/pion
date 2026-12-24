@@ -1718,4 +1718,62 @@ d, err = run("absent.json")
 assert "baselines" not in d["selection"] and "warning" not in err, (d, err)
 PY
 
-echo "PASS: p_reach_affected_tests (all 9 sections)"
+echo "=== [10/10] a test that passed only in its isolated rerun is not in the snapshot ==="
+python3 -I - "$PIONC" "$TMP_DIR" <<'PY'
+import json, os, subprocess, sys
+from pathlib import Path
+
+pionc, tmp = Path(sys.argv[1]).resolve(), Path(sys.argv[2]) / "rerun"
+tmp.mkdir()
+env = dict(os.environ, PION_CACHE_DIR=str(tmp / "cas"))
+(tmp / "pion.toml").write_text('[workspace]\nmembers = ["mixed", "clean"]\n')
+for name in ("mixed", "clean"):
+    (tmp / name).mkdir()
+    (tmp / name / "pion.toml").write_text(f'[package]\nname = "{name}"\nversion = "0.1.0"\n')
+(tmp / "clean" / "lib.pion").write_text('test "other" { assert(1 + 1 == 2, "sum") }\n')
+# `needs_clean` fails after `leaves_dirt` in one process and passes alone.
+def mixed(limit):
+    (tmp / "mixed" / "lib.pion").write_text(
+        'let SEEN : AtomicInt = AtomicInt::new(0)\n'
+        'test "leaves_dirt" { let _ = SEEN.fetch_add(1) }\n'
+        'test "needs_clean" { if SEEN.load() > %s { panic("dirt") } }\n'
+        'test "plain" { assert(1 + 1 == 2, "sum") }\n' % limit)
+
+def run(*bases, out=None, args=(), reruns=0):
+    flags = [x for b in bases for x in ("--affected-from", b)] + (["--write-reach", out] if out else [])
+    p = subprocess.run([pionc, "test", "--json", *flags, *args, tmp], cwd=tmp, env=env, capture_output=True, text=True)
+    d = json.loads(p.stdout)
+    assert p.returncode == 0 and d.get("isolated_reruns", 0) == reruns, (p.returncode, d, p.stderr)
+    return sorted(t["name"] for t in d["tests"]), d
+
+def snap(name):
+    d = json.loads((tmp / name).read_text())
+    assert d["verified"] is True, d
+    return sorted(t["name"] for p in d["packages"] for t in p["tests"])
+
+ALL, KEPT = ["leaves_dirt", "needs_clean", "other", "plain"], ["leaves_dirt", "other", "plain"]
+mixed("0")
+names, d = run(out="base.json", reruns=1)
+assert names == ALL and d["reach_snapshot"] == {"written": True} and snap("base.json") == KEPT, (d, snap("base.json"))
+
+# It runs again, as an added test of a package the baseline knows; the others are skipped.
+for bases in (("base.json",), ("base.json", "base.json")):
+    names, d = run(*bases)
+    p = [p for p in d["selection"]["packages"] if p["package"] == "mixed"][0]
+    assert names == ["needs_clean"] and p["fallback_reason"] is None and p["reasons"] == {"changed": 0, "added": 1, "fallback": 0}, d
+
+# One file as baseline and snapshot: left out while the pass needs a rerun, back after a clean one.
+assert run("base.json", out="base.json", args=("--always-filter", ""), reruns=1)[0] == ALL and snap("base.json") == KEPT
+assert run("base.json", out="base.json")[0] == ["needs_clean"] and snap("base.json") == ALL
+assert run("base.json")[0] == []
+
+# With several baselines each one still vouches alone: a clean pass in another one counts, but only for the same code.
+run(out="dirty.json", reruns=1)
+assert snap("dirty.json") == KEPT and run("dirty.json", "base.json")[0] == []
+mixed("SEEN.load() / 1000")
+run(out="dirty.json", reruns=1)
+for bases in (("dirty.json", "base.json"), ("base.json", "dirty.json")):
+    assert run(*bases)[0] == ["needs_clean"], bases
+PY
+
+echo "PASS: p_reach_affected_tests (all 10 sections)"

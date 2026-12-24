@@ -3009,7 +3009,7 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
 - **Reachability-based affected test selection (`--write-reach <path>`, `--affected-from <path>` (repeatable), `--always-filter <substr>`, `--explain`, `--allow-unverified-baseline`)**:
   - Supported for native `pion.toml` package and workspace runs only; passing `--write-reach` or `--affected-from` with `--target wasm32` or bare `.pion` file targets fails immediately.
   - `--write-reach <path>` cannot be combined with `--filter` and is compatible with `--always-filter` / `-p` / `--exclude` / `--no-deps` / `--deps` / `--no-run`.
-  - `--affected-from <base> --write-reach <out>` reads the baseline before testing and reuses the current fingerprints to write a complete snapshot of the requested packages, including unchanged tests and packages that fell back to a full run.
+  - `--affected-from <base> --write-reach <out>` reads the baseline before testing and reuses the current fingerprints to write a complete snapshot of the requested packages, including unchanged tests and packages that fell back to a full run, but not tests that passed only in an isolated rerun (below).
     Both paths may name the same file, including through a symlink.
     Duplicate test names in the baseline force a full run of that package and allow a clean replacement.
     A missing baseline selects all candidates and a successful run initializes it when the paths coincide.
@@ -3063,7 +3063,8 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
     Exit code `4` means exactly that preparation and all tests passed (under `--no-run`: every binary was built) and the snapshot was not written;
     any test, preparation or argument error exits `1`, with or without a snapshot error, so a caller that can do without the new snapshot accepts `4` and nothing else.
     A successful run writes `"verified": true` exactly when tests were enabled and every test skipped by reachability was vouched for by a verified baseline.
-    The format holds no per-test verdict: a snapshot is written only after every test that ran passed (a pass recovered by an isolated rerun counts), so a verified snapshot lists only tests that passed then or were skipped on a verified baseline.
+    The format holds no per-test verdict: a snapshot is written only after every test that ran passed, so a verified snapshot lists only tests that passed then or were skipped on a verified baseline.
+    A test that failed in the shared process and passed only in its isolated rerun does not stop the snapshot but is left out of it, like it is never recorded in the pure-test result cache: a later run that has only this snapshot as its baseline selects the test as `added`, until it passes without a rerun.
     Both `--no-run` and skips based on an unverified baseline write `"verified": false`.
     Format: `{"format":"reach-snap-v1","hash_mode":"noline-v1","verified":bool,"packages":[{"package":"...","stable_id":"...","env_fp":"<sha256>","tests":[{"name":"...","fp":"<sha256>"}]}]}`.
   - **Selection before linking, 0-selected short-circuit, `--filter`, `--no-run`, and `--json`**: `--affected-from <path>` diffs each package before linking its test binary against post-`--filter` `candidates`
