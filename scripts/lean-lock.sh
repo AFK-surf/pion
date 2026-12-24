@@ -23,10 +23,10 @@ set -eu
 #     case generator tests/lean/borrow_cert/gen_cases.py with its templates
 #     native_cases.pion.in and Eval.lean.in;
 #   - tests/soundness/verify/** (the base kernels and Spec.lean of the Lean
-#     tier of tests/soundness/run_mutations.sh, which test-lean.sh runs);
+#     tier), tests/soundness/run_mutations.sh and tests/soundness/mutations.py;
 #   - scripts/test-lean.sh (its AENEAS_REV pins the Aeneas library).
 #
-#   --check   (default, CI) fail when the fingerprint differs from the lock;
+#   --check   (default, CI) require a matching fingerprint and status verified;
 #   --update  write the fingerprint with `status pending`: a new lock only
 #             records the inputs, it is not a proof that they build;
 #   --stamp   (end of a passing test-lean.sh) mark the lock `verified` when the
@@ -100,6 +100,8 @@ for sub, keep in (("lean/PionLean.lean", every), ("lean/PionLean", every),
                   ("tests/lean/borrow_cert/gen_cases.py", every),
                   ("tests/lean/borrow_cert/native_cases.pion.in", every),
                   ("tests/lean/borrow_cert/Eval.lean.in", every),
+                  ("tests/soundness/run_mutations.sh", every),
+                  ("tests/soundness/mutations.py", every),
                   ("tests/soundness/verify", every)):
     found = walk(root, sub, keep)
     if not found:
@@ -154,5 +156,8 @@ else:
                  "or scripts/test-lean.sh moved. Run sh scripts/lean-lock.sh <pionc> --update, commit "
                  "tests/lean/inputs.lock (status pending) and run sh scripts/test-lean.sh <pionc>"
                  % (fp, locked))
+    if status != "verified":
+        sys.exit("FAIL: tests/lean/inputs.lock has status %r (expected 'verified'): "
+                 "run PION_LEAN_STAMP=1 sh scripts/test-lean.sh <pionc>" % (status,))
     print("[PASS] Lean inputs lock: %s (%s), status %s" % (fp, summary, status))
 PYEOF

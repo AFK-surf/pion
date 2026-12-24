@@ -4,7 +4,7 @@ set -eu
 ROOT_DIR="$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)"
 QBE_DIR="$ROOT_DIR/vendor/qbe"
 OUT_BIN="${1:-$ROOT_DIR/out/qbe}"
-BUILD_DIR="$ROOT_DIR/out/qbe-build"
+BUILD_DIR="${PION_QBE_BUILD_DIR:-$ROOT_DIR/out/qbe-build}"
 
 mkdir -p "$(dirname -- "$OUT_BIN")" "$BUILD_DIR"
 

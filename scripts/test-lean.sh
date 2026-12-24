@@ -9,7 +9,7 @@ set -eu
 #   1. extract the packages of tests/lean/extract-pkgs.txt (vlib,
 #      tests/lean/{algos,codec,captable}, tests/lean/diff/diff_cases, tools/qbe_tv
 #      (the QBE translation validator), tests/lean/pr3_soundness, the borrow
-#      certificate kernel compiler/src/core/borrow_cert_core.pion) into a
+#      and region certificate kernels under compiler/src/core) into a
 #      throw-away Lake project next to a copy of lean/;
 #   2. `lake build PionLean` and the extracted libraries (0 errors);
 #   3. `lake build PionProofs`: tests/lean/proofs (`sorry`, `admit`, `bv_decide`
@@ -30,22 +30,35 @@ set -eu
 #   7. the fingerprint of these inputs (scripts/lean-lock.sh) against
 #      tests/lean/inputs.lock; PION_LEAN_STAMP=1 marks a matching lock verified.
 #
-# usage: sh scripts/test-lean.sh <pionc>
+# usage: sh scripts/test-lean.sh [--build-only|--gates-only] <pionc>
 # env:   AENEAS_DIR           existing Aeneas `backends/lean` checkout (default:
 #                             clone into $LEAN_WORK/aeneas)
 #        LEAN_PACKAGES_SEED   existing `.lake/packages` (mathlib & co. at the
 #                             revisions of lean/lake-manifest.json) to copy
 #                             instead of `lake exe cache get`
+#        LEAN_BUILD_SEED      existing Lake build products (Lake checks traces
+#                             against the extracted and handwritten sources)
+#        LEAN_SEED_OVERRIDES Lake paths for a seed distributed without Git metadata
+#        LEAN_MOVE_SEED      move disposable package and build seeds when set to 1
+#        LEAN_LAKE_JOBS      number of Lake build worker threads, if set
 #        LEAN_WORK            work directory (default: a fresh temporary one,
 #                             removed on exit)
 
-PIONC="${1:?usage: test-lean.sh <pionc>}"
+MODE=all
+case "${1:-}" in
+  --build-only|--gates-only) MODE=$1; shift ;;
+esac
+PIONC="${1:?usage: test-lean.sh [--build-only|--gates-only] <pionc>}"
+if [ "$MODE" != all ] && [ -z "${LEAN_WORK:-}" ]; then
+  echo "FAIL: split invocation requires a persistent LEAN_WORK" >&2
+  exit 1
+fi
 case "$PIONC" in
   /*) ;;
   *) PIONC="$(pwd)/$PIONC" ;;
 esac
 ROOT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
-export PATH="$HOME/.elan/bin:$PATH"
+export PATH="${ELAN_HOME:-$HOME/.elan}/bin:$PATH"
 if [ -n "${LEAN_WORK:-}" ]; then
   WORK="$LEAN_WORK"
   mkdir -p "$WORK"
@@ -55,6 +68,9 @@ else
 fi
 PROJ="$WORK/proj"
 AENEAS_REV=1dc8ad31b1
+BC_OUT="$WORK/borrow_cert"
+
+if [ "$MODE" != --gates-only ]; then
 
 echo "=== [1/7] Lake project in $PROJ ==="
 rm -rf "$PROJ"
@@ -68,10 +84,30 @@ if [ -z "${AENEAS_DIR:-}" ]; then
   AENEAS_DIR="$WORK/aeneas/backends/lean"
 fi
 ln -sfn "$AENEAS_DIR" "$PROJ/.deps/aeneas"
+copy_seed() {
+  if [ "${LEAN_MOVE_SEED:-0}" = 1 ]; then
+    mv "$1" "$2"
+    return
+  fi
+  cp -R --reflink=auto "$1" "$2" 2>/dev/null ||
+    cp -Rc "$1" "$2" 2>/dev/null || cp -R "$1" "$2"
+}
 if [ -n "${LEAN_PACKAGES_SEED:-}" ]; then
-  cp -Rc "$LEAN_PACKAGES_SEED" "$PROJ/.lake/packages" 2>/dev/null || cp -R "$LEAN_PACKAGES_SEED" "$PROJ/.lake/packages"
+  copy_seed "$LEAN_PACKAGES_SEED" "$PROJ/.lake/packages"
+  if [ -n "${LEAN_SEED_OVERRIDES:-}" ]; then
+    cp "$LEAN_SEED_OVERRIDES" "$PROJ/.lake/package-overrides.json"
+  fi
 else
-  (cd "$PROJ" && lake exe cache get)
+  # Cache only the transitive imports of the Lean and Aeneas modules used here.
+  MATHLIB_IMPORTS=$(find "$AENEAS_DIR/Aeneas" "$PROJ/PionLean" "$ROOT_DIR/tests/lean" \
+    -name '*.lean' -exec awk '/^(public )?(meta )?import Mathlib(\.|[[:space:]]|$)/ {
+      for (i = 2; i <= NF; i++) if ($i ~ /^Mathlib(\.|$)/) print $i
+    }' {} + | sort -u)
+  [ -n "$MATHLIB_IMPORTS" ]
+  (cd "$PROJ" && lake exe cache get $MATHLIB_IMPORTS)
+fi
+if [ -n "${LEAN_BUILD_SEED:-}" ]; then
+  copy_seed "$LEAN_BUILD_SEED" "$PROJ/.lake/build"
 fi
 
 echo "=== [2/7] pionc extract-lean ==="
@@ -87,7 +123,7 @@ for pkg in $(grep -v '^#' "$ROOT_DIR/tests/lean/extract-pkgs.txt"); do
     exit 1
   fi
 done
-for m in Vlib Algos Codec Captable DiffCases QbeTv Pr3Dep Pr3Soundness BorrowCertCore; do
+for m in Vlib Algos Codec Captable DiffCases QbeTv Pr3Dep Pr3Soundness BorrowCertCore RegionCertCore; do
   for f in Types Funs FunsExternal FunsExternal_Template; do
     if [ ! -f "$PROJ/$m/$f.lean" ]; then
       echo "FAIL: missing $m/$f.lean" >&2
@@ -100,11 +136,10 @@ cp "$ROOT_DIR"/tests/lean/proofs/*.lean "$PROJ/PionProofs/"
 cp "$ROOT_DIR/tests/lean/Eval.lean" "$PROJ/Eval.lean"
 cp "$ROOT_DIR/tests/lean/diff/DiffEval.lean" "$PROJ/DiffEval.lean"
 cp "$ROOT_DIR/tests/lean/pr3_soundness/Eval.lean" "$PROJ/Pr3Eval.lean"
-BC_OUT="$WORK/borrow_cert"
 rm -rf "$BC_OUT"
 python3 -I "$ROOT_DIR/tests/lean/borrow_cert/gen_cases.py" "$BC_OUT"
 cp "$BC_OUT/BorrowCertEval.lean" "$PROJ/BorrowCertEval.lean"
-for lib in Vlib Algos Codec Captable DiffCases QbeTv Pr3Dep Pr3Soundness BorrowCertCore PionProofs; do
+for lib in Vlib Algos Codec Captable DiffCases QbeTv Pr3Dep Pr3Soundness BorrowCertCore RegionCertCore PionProofs; do
   printf '\nlean_lib %s where\n  globs := #[.submodules `%s]\n' "$lib" "$lib" >> "$PROJ/lakefile.lean"
 done
 if grep -rnwE "sorry|admit|bv_decide|native_decide" "$PROJ/PionProofs" >/dev/null; then
@@ -112,16 +147,22 @@ if grep -rnwE "sorry|admit|bv_decide|native_decide" "$PROJ/PionProofs" >/dev/nul
   exit 1
 fi
 
-echo "=== [3/7] lake build PionLean ==="
-lake build PionLean 2>&1 | grep -v '^✔\|^trace\|^info' | tail -40
-lake build PionLean >/dev/null
+# The axiom gate runs this module below and validates its output.
+mv "$PROJ/PionProofs/CheckAxioms.lean" "$PROJ/CheckAxioms.lean"
 
-echo "=== [4/7] lake build extracted libraries and PionProofs ==="
-set +e
-lake build Vlib Algos Codec Captable DiffCases QbeTv Pr3Dep Pr3Soundness BorrowCertCore PionProofs > "$WORK/build.log" 2>&1
-RC=$?
-set -e
-grep -v '^✔\|^trace\|^info' "$WORK/build.log" | tail -80
+echo "=== [3–4/7] lake build PionLean, extracted libraries and PionProofs ==="
+: > "$WORK/build.status"
+(
+  # This Lake release uses Lean's task manager and does not accept -j.
+  if [ -n "${LEAN_LAKE_JOBS:-}" ]; then
+    export LEAN_NUM_THREADS="$LEAN_LAKE_JOBS"
+  fi
+  rc=0
+  lake build PionLean Vlib Algos Codec Captable DiffCases QbeTv Pr3Dep Pr3Soundness BorrowCertCore RegionCertCore PionProofs || rc=$?
+  printf '%s\n' "$rc" > "$WORK/build.status"
+) 2>&1 | tee "$WORK/build.log"
+RC=$(cat "$WORK/build.status")
+[ -n "$RC" ] || RC=1
 if [ "$RC" -ne 0 ] || grep -q '^error' "$WORK/build.log"; then
   echo "FAIL: lake build of the extracted packages / proofs (rc=$RC)" >&2
   exit 1
@@ -132,20 +173,9 @@ if grep -q "declaration uses .sorry" "$WORK/build.log"; then
 fi
 echo "lake build (extracted libraries, PionProofs): exit 0, 0 errors"
 
-echo "=== [5/7] #eval of extracted code ==="
-set +e
-EVAL_OUT=$(lake env lean Eval.lean 2>&1)
-RC=$?
-set -e
-printf '%s\n' "$EVAL_OUT"
-if [ "$RC" -ne 0 ] || printf '%s' "$EVAL_OUT" | grep -q 'error\|FAIL'; then
-  echo "FAIL: Eval.lean" >&2
-  exit 1
-fi
-
 echo "=== [6/7] #print axioms ==="
 set +e
-AXIOMS_OUT=$(lake env lean PionProofs/CheckAxioms.lean 2>&1)
+AXIOMS_OUT=$(lake env lean CheckAxioms.lean 2>&1)
 RC=$?
 set -e
 printf '%s\n' "$AXIOMS_OUT"
@@ -153,7 +183,7 @@ if [ "$RC" -ne 0 ]; then
   echo "FAIL: CheckAxioms.lean (rc=$RC)" >&2
   exit 1
 fi
-EXPECTED_THMS=$(grep -c '^#print axioms' "$PROJ/PionProofs/CheckAxioms.lean")
+EXPECTED_THMS=$(grep -c '^#print axioms' "$PROJ/CheckAxioms.lean")
 printf '%s\n' "$AXIOMS_OUT" | python3 -c '
 import re, sys
 text = sys.stdin.read()
@@ -169,11 +199,92 @@ if bad or len(found) + len(free) != expected:
 print("axioms: %d theorems, only propext / Classical.choice / Quot.sound" % expected)
 ' "$EXPECTED_THMS"
 
-echo "=== [7/7] native vs Lean differential ==="
+fi
+
+if [ "$MODE" = --build-only ]; then
+  sh "$ROOT_DIR/scripts/lean-lock.sh" "$PIONC" --print > "$PROJ/built-fingerprint"
+  echo "PASS: test-lean --build-only"
+  exit 0
+fi
+if [ "$MODE" = --gates-only ]; then
+  FP=$(sh "$ROOT_DIR/scripts/lean-lock.sh" "$PIONC" --print)
+  if [ ! -f "$PROJ/built-fingerprint" ] || [ "$FP" != "$(cat "$PROJ/built-fingerprint")" ]; then
+    echo "FAIL: --gates-only needs --build-only on the same inputs" >&2
+    exit 1
+  fi
+fi
+
+cd "$PROJ"
 DIFF_DIR="$ROOT_DIR/tests/lean/diff"
 DIFF_OUT="$WORK/diff"
-rm -rf "$DIFF_OUT"
-mkdir -p "$DIFF_OUT"
+PR3_DIR="$ROOT_DIR/tests/lean/pr3_soundness"
+PR3_OUT="$WORK/pr3"
+rm -rf "$DIFF_OUT" "$PR3_OUT"
+mkdir -p "$DIFF_OUT" "$PR3_OUT"
+PION_CACHE_DIR="$DIFF_OUT/cas" "$PIONC" build --release -o "$DIFF_OUT/runner" "$DIFF_DIR/native_runner" > "$DIFF_OUT/build.log" 2>&1 &
+diff_pid=$!
+PION_CACHE_DIR="$PR3_OUT/cas" "$PIONC" build --release -o "$PR3_OUT/runner" "$PR3_DIR/native_runner" > "$PR3_OUT/build.log" 2>&1 &
+pr3_pid=$!
+
+echo "=== [5/7] batched Lean eval ==="
+python3 - "$PROJ" <<'PYEOF'
+import sys
+from pathlib import Path
+
+proj = Path(sys.argv[1])
+cases = ("Eval", "DiffEval", "Pr3Eval", "BorrowCertEval")
+imports = {}
+bodies = []
+for module in cases:
+    lines = []
+    for line in (proj / (module + ".lean")).read_text().splitlines():
+        if line.startswith("import "):
+            imports[line] = None
+        else:
+            lines.append(line)
+    bodies.append((module, "\n".join(lines)))
+
+combined = list(imports)
+for module, body in bodies:
+    combined += [f"namespace Batch{module}",
+                 f'#eval IO.println "BEGIN {module}"', body,
+                 f'#eval IO.println "END {module}"', f"end Batch{module}"]
+(proj / "AllEvalCases.lean").write_text("\n".join(combined) + "\n")
+PYEOF
+
+eval_rc=0
+lake env lean AllEvalCases.lean > "$WORK/eval.log" 2>&1 || eval_rc=$?
+build_rc=0
+wait "$diff_pid" || build_rc=1
+wait "$pr3_pid" || build_rc=1
+if [ "$build_rc" != 0 ]; then
+  cat "$DIFF_OUT/build.log" "$PR3_OUT/build.log" >&2
+  exit 1
+fi
+if [ "$eval_rc" != 0 ]; then
+  cat "$WORK/eval.log" >&2
+  exit 1
+fi
+
+python3 - "$WORK/eval.log" "$DIFF_OUT" "$PR3_OUT" "$BC_OUT" <<'PYEOF'
+import sys
+from pathlib import Path
+
+log, diff, pr3, borrow = map(Path, sys.argv[1:])
+lines = log.read_text().splitlines(keepends=True)
+for module, dest in (("Eval", None), ("DiffEval", diff), ("Pr3Eval", pr3), ("BorrowCertEval", borrow)):
+    start = lines.index(f"BEGIN {module}\n") + 1
+    end = lines.index(f"END {module}\n", start)
+    out = "".join(lines[start:end])
+    if dest is None:
+        print(out, end="")
+        if "error" in out or "FAIL" in out:
+            sys.exit("FAIL: Eval.lean")
+    else:
+        (dest / "lean.out").write_text(out)
+PYEOF
+
+echo "=== [7/7] native vs Lean differential ==="
 sed -n 's/^pub fn c_\([a-z0-9_]*\)().*/\1/p' "$DIFF_DIR/diff_cases/src/lib.pion" > "$DIFF_OUT/cases"
 sed -n 's/^  if name == "\([a-z0-9_]*\)" {$/\1/p' "$DIFF_DIR/native_runner/src/main.pion" > "$DIFF_OUT/cases.native"
 sed -n 's/^  report "\([a-z0-9_]*\)" .*/\1/p' "$DIFF_DIR/DiffEval.lean" > "$DIFF_OUT/cases.lean"
@@ -184,7 +295,6 @@ if [ "$CASES" -lt 40 ]; then
   echo "FAIL: only $CASES differential cases" >&2
   exit 1
 fi
-PION_CACHE_DIR="$DIFF_OUT/cas" "$PIONC" build --release -o "$DIFF_OUT/runner" "$DIFF_DIR/native_runner"
 : > "$DIFF_OUT/native.out"
 while IFS= read -r c; do
   set +e
@@ -200,15 +310,7 @@ while IFS= read -r c; do
       ;;
   esac
 done < "$DIFF_OUT/cases"
-set +e
-lake env lean DiffEval.lean > "$DIFF_OUT/lean.out" 2>&1
-RC=$?
-set -e
-if [ "$RC" -ne 0 ]; then
-  head -40 "$DIFF_OUT/lean.out" >&2
-  echo "FAIL: DiffEval.lean (rc=$RC)" >&2
-  exit 1
-fi
+
 if ! diff -u "$DIFF_OUT/native.out" "$DIFF_OUT/lean.out"; then
   echo "FAIL: native and Lean disagree" >&2
   exit 1
@@ -217,12 +319,7 @@ TRAPS=$(grep -c ': TRAP$' "$DIFF_OUT/native.out")
 echo "differential: $CASES cases ($TRAPS traps), diff -u exit 0"
 
 echo "=== [7b/7] PR-3 soundness differential & negative extraction checks ==="
-PR3_DIR="$ROOT_DIR/tests/lean/pr3_soundness"
-PR3_OUT="$WORK/pr3"
-rm -rf "$PR3_OUT"
-mkdir -p "$PR3_OUT"
 sed -n 's/^pub fn \(c_[a-z0-9_]*\)().*/\1/p' "$PR3_DIR/src/lib.pion" > "$PR3_OUT/cases"
-PION_CACHE_DIR="$PR3_OUT/cas" "$PIONC" build --release -o "$PR3_OUT/runner" "$PR3_DIR/native_runner"
 : > "$PR3_OUT/native.out"
 while IFS= read -r c; do
   set +e
@@ -238,15 +335,7 @@ while IFS= read -r c; do
       ;;
   esac
 done < "$PR3_OUT/cases"
-set +e
-lake env lean Pr3Eval.lean > "$PR3_OUT/lean.out" 2>&1
-RC=$?
-set -e
-if [ "$RC" -ne 0 ]; then
-  head -40 "$PR3_OUT/lean.out" >&2
-  echo "FAIL: Pr3Eval.lean (rc=$RC)" >&2
-  exit 1
-fi
+
 # NOTE: l_25..l_29 are Lean-only extraction/eval regressions; all 25 `c_*` cases
 # (incl. c_13=21, c_18=1241, c_20=10, c_22=1) are directly diffed Native == Lean.
 cp "$PR3_OUT/native.out" "$PR3_OUT/native_cmp.out"
@@ -283,15 +372,7 @@ echo "=== [7c/7] borrow certificate cases: native and Lean against the expected 
 cat "$ROOT_DIR/compiler/src/core/borrow_cert_core.pion" "$BC_OUT/native_cases.pion" > "$BC_OUT/main.pion"
 PION_CACHE_DIR="$BC_OUT/cas" "$PIONC" build --release -o "$BC_OUT/runner" "$BC_OUT/main.pion"
 "$BC_OUT/runner" > "$BC_OUT/native.out"
-set +e
-lake env lean BorrowCertEval.lean > "$BC_OUT/lean.out" 2>&1
-RC=$?
-set -e
-if [ "$RC" -ne 0 ]; then
-  head -40 "$BC_OUT/lean.out" >&2
-  echo "FAIL: BorrowCertEval.lean (rc=$RC)" >&2
-  exit 1
-fi
+
 if ! diff -u "$BC_OUT/expected.out" "$BC_OUT/native.out"; then
   echo "FAIL: native borrow certificate verdicts differ from tests/lean/borrow_cert/gen_cases.py" >&2
   exit 1

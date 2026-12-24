@@ -7,6 +7,18 @@ on:
       - 'runtime/**'
       - 'scripts/test-model-check.sh'
       - 'tests/model_check/**'
+      - '.github/actions/setup-pion/**'
+      - 'compiler/src/**'
+      - 'lean/**'
+      - 'scripts/build-qbe.sh'
+      - 'scripts/build-runtime.sh'
+      - 'scripts/lean-lock.sh'
+      - 'scripts/test-lean.sh'
+      - 'tests/e2e/p35a_verify_mut/vlib/**'
+      - 'tests/lean/**'
+      - 'tests/soundness/**'
+      - 'tools/qbe_tv/**'
+      - 'vendor/qbe/**'
   push:
     branches: [main]
     paths:
@@ -14,6 +26,18 @@ on:
       - 'runtime/**'
       - 'scripts/test-model-check.sh'
       - 'tests/model_check/**'
+      - '.github/actions/setup-pion/**'
+      - 'compiler/src/**'
+      - 'lean/**'
+      - 'scripts/build-qbe.sh'
+      - 'scripts/build-runtime.sh'
+      - 'scripts/lean-lock.sh'
+      - 'scripts/test-lean.sh'
+      - 'tests/e2e/p35a_verify_mut/vlib/**'
+      - 'tests/lean/**'
+      - 'tests/soundness/**'
+      - 'tools/qbe_tv/**'
+      - 'vendor/qbe/**'
   workflow_dispatch:
 
 permissions:
@@ -93,4 +117,150 @@ jobs:
           elapsed=$(($(date +%s) - JOB_START_EPOCH))
           if [ "$elapsed" -gt 60 ]; then
             echo "::warning title=CI duration > 60s::c11-model-check took ${elapsed}s"
+          fi
+
+  lean-proofs:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    env:
+      LEAN_LAKE_JOBS: "2"
+      AENEAS_REV: 1dc8ad31b1b062a77c50e29144a6c7bba955fa09
+      ELAN_VERSION: v4.4.0
+      LEAN_SEED_SHA256: 533635c6973eaf50de3766f60d22161e23bb1aa29cbac79efe6947aab8e7378a
+      LEAN_PROOFS_SEED_SHA256: 6f920abe7effa6263efd658b35a53dfb7ca1167ec1a4a55120594164aa3771eb
+    steps:
+      - name: Record job start
+        run: |
+          {
+            echo "JOB_START_EPOCH=$(date +%s)"
+            echo "ELAN_HOME=$RUNNER_TEMP/lean-seed/elan"
+            echo "LEAN_WORK=$RUNNER_TEMP/lean-work"
+          } >> "$GITHUB_ENV"
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Fetch bootstrap Pion
+        id: bootstrap
+        uses: ./.github/actions/setup-pion
+        with:
+          mode: fetch
+          pion-rev: c861011de0af8bd76ef424ba050803b212ed4bbb
+          toolchain-sha256: cec13005f351ce31707e31cdee9895dcf6e6d6fb9c872cd8ee163a4797a3cacd
+          self-test: version
+          add-to-path: false
+
+      - name: Restore Lean toolchain and dependencies
+        id: lean-seed
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ runner.temp }}/lean-seed
+          key: lean-proof-v3-${{ env.LEAN_SEED_SHA256 }}-${{ env.LEAN_PROOFS_SEED_SHA256 }}-${{ runner.os }}-${{ runner.arch }}-${{ env.ELAN_VERSION }}-${{ env.AENEAS_REV }}-${{ hashFiles('lean/lean-toolchain', 'lean/lake-manifest.json', 'lean/PionLean.lean', 'lean/PionLean/**') }}
+
+      - name: Restore Pion build cache
+        id: pion-cas
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ runner.temp }}/lean-pion-cas
+          key: lean-pion-cas-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('bootstrap/pionc-seed.ssa.gz', 'vendor/qbe/**', 'runtime/**') }}-${{ hashFiles('compiler/src/**') }}
+          restore-keys: lean-pion-cas-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('bootstrap/pionc-seed.ssa.gz', 'vendor/qbe/**', 'runtime/**') }}-
+
+      - name: Build the candidate extractor and run the proofs
+        env:
+          LEAN_SEED_CACHE_HIT: ${{ steps.lean-seed.outputs.cache-hit }}
+          BOOTSTRAP_PIONC: ${{ steps.bootstrap.outputs.pionc }}
+          PION_CACHE_DIR: ${{ runner.temp }}/lean-pion-cas
+        run: |
+          git status --porcelain --untracked-files=all --ignored > "$RUNNER_TEMP/lean-tree.before"
+          bin="$RUNNER_TEMP/lean-pion/bin"
+          lib="$RUNNER_TEMP/lean-pion/lib"
+          install_lean_seed() {
+            release=https://github.com/AFK-surf/pion/releases/download/lean-seed-v1
+            seed="$RUNNER_TEMP/lean-seed"
+            upstream=lean-aeneas-seed-linux-x86_64.tar.zst
+            baseline=lean-proofs-baseline-linux-x86_64.tar.zst
+            curl -fsSL --retry 1 "$release/$upstream" -o "$RUNNER_TEMP/$upstream"
+            echo "$LEAN_SEED_SHA256  $RUNNER_TEMP/$upstream" | sha256sum -c -
+            mkdir -p "$seed"
+            tar --zstd -xf "$RUNNER_TEMP/$upstream" -C "$seed"
+            curl -fsSL --retry 1 "$release/$baseline" -o "$RUNNER_TEMP/$baseline"
+            echo "$LEAN_PROOFS_SEED_SHA256  $RUNNER_TEMP/$baseline" | sha256sum -c -
+            tar --zstd -xf "$RUNNER_TEMP/$baseline" -C "$seed/build"
+          }
+
+          build_candidate() {
+            mkdir -p "$bin"
+            PION_QBE_BUILD_DIR="$RUNNER_TEMP/lean-qbe-build" sh scripts/build-qbe.sh "$bin/qbe"
+            sh scripts/build-runtime.sh --out-dir "$lib" --cli
+            export PION_QBE="$bin/qbe"
+            if [ -z "${BOOTSTRAP_PIONC:-}" ]; then
+              # Same Linux x86_64 Stage 0 seed and direct-object path as bootstrap.sh.
+              gzip -dc bootstrap/pionc-seed.ssa.gz > "$RUNNER_TEMP/pionc0.ssa"
+              "$PION_QBE" -t amd64_sysv --obj -o "$RUNNER_TEMP/pionc0.o" "$RUNNER_TEMP/pionc0.ssa"
+              "${CC:-cc}" "$RUNNER_TEMP/pionc0.o" "$lib/libpionrt_simd.a" "$lib/libpionrt_cli.a" \
+                -lm -lpthread -o "$RUNNER_TEMP/pionc0"
+              BOOTSTRAP_PIONC="$RUNNER_TEMP/pionc0"
+            fi
+            PION_RT_LIB="$lib/libpionrt_cli.a" PION_NO_PROVENANCE=1 \
+              "$BOOTSTRAP_PIONC" build -o "$bin/pionc" compiler/src/core compiler/src/cli
+          }
+
+          if [ "$LEAN_SEED_CACHE_HIT" != true ]; then
+            install_lean_seed &
+            seed_pid=$!
+            build_candidate &
+            build_pid=$!
+            seed_status=0
+            build_status=0
+            wait "$seed_pid" || seed_status=$?
+            wait "$build_pid" || build_status=$?
+            [ "$seed_status" -eq 0 ] || exit "$seed_status"
+            [ "$build_status" -eq 0 ] || exit "$build_status"
+          else
+            build_candidate
+          fi
+          export PION_QBE="$bin/qbe"
+          export PION_RT_LIB="$lib/libpionrt.a"
+          export PATH="$ELAN_HOME/bin:$PATH"
+          export AENEAS_DIR="$RUNNER_TEMP/lean-seed/aeneas/backends/lean"
+          sha256sum --quiet -c "$RUNNER_TEMP/lean-seed/inputs.sha256"
+          [ "$(cat "$RUNNER_TEMP/lean-seed/aeneas-rev")" = "$AENEAS_REV" ]
+          export LEAN_MOVE_SEED=1
+          export LEAN_PACKAGES_SEED="$RUNNER_TEMP/lean-seed/packages"
+          export LEAN_BUILD_SEED="$RUNNER_TEMP/lean-seed/build"
+          export LEAN_SEED_OVERRIDES="$RUNNER_TEMP/lean-seed/package-overrides.json"
+          # Aeneas disables precompiled meta modules when CI is set. The seed
+          # was built with those modules enabled.
+          env -u CI sh scripts/test-lean.sh "$bin/pionc"
+          sh scripts/lean-lock.sh "$bin/pionc" --check
+          git status --porcelain --untracked-files=all --ignored > "$RUNNER_TEMP/lean-tree.after"
+          cmp "$RUNNER_TEMP/lean-tree.before" "$RUNNER_TEMP/lean-tree.after"
+
+      - name: Collect the warmed package cache
+        if: github.ref == 'refs/heads/main' && steps.lean-seed.outputs.cache-hit != 'true'
+        run: |
+          mv "$LEAN_WORK/proj/.lake/packages" "$RUNNER_TEMP/lean-seed/packages"
+          mv "$LEAN_WORK/proj/.lake/build" "$RUNNER_TEMP/lean-seed/build"
+
+      - name: Save Lean toolchain and dependencies
+        if: github.ref == 'refs/heads/main' && steps.lean-seed.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ runner.temp }}/lean-seed
+          key: ${{ steps.lean-seed.outputs.cache-primary-key }}
+
+      - name: Save Pion build cache
+        if: github.ref == 'refs/heads/main' && steps.pion-cas.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ runner.temp }}/lean-pion-cas
+          key: ${{ steps.pion-cas.outputs.cache-primary-key }}
+
+      - name: Check 60s duration target
+        if: always()
+        run: |
+          elapsed=$(($(date +%s) - JOB_START_EPOCH))
+          if [ "$elapsed" -gt 60 ]; then
+            echo "::warning title=CI duration > 60s::lean-proofs took ${elapsed}s"
           fi

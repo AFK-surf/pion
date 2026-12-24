@@ -2,6 +2,9 @@
 Axiom gate (`scripts/test-lean.sh`): every theorem below may depend only on
 `propext`, `Classical.choice` and `Quot.sound`.
 -/
+import PionProofs.PionRtConcurrency
+import PionProofs.InlineRcTvProofs
+import PionProofs.RegionCertProofs
 import PionProofs.Smoke
 import PionProofs.CodecProofs
 import PionProofs.AlgosProofs
@@ -1014,3 +1017,14 @@ import PionProofs.BorrowCertProofs
 #print axioms PionProofs.BorrowCertP.borrow_cert_check_effect_approve_spec
 #print axioms PionProofs.BorrowCertP.borrow_cert_approves_sound
 #print axioms PionProofs.BorrowCertP.borrow_cert_approves_use_valid
+
+#print axioms PionProofs.RtConcurrency.enter_mt_complete
+#print axioms PionProofs.RtConcurrency.rc_safety_no_uaf
+#print axioms PionProofs.RtConcurrency.immortalize_corr_sound
+#print axioms PionProofs.RtConcurrency.mutex_owner_tid_exact
+#print axioms PionProofs.InlineRcTv.irc_tv_step_sound
+#print axioms PionProofs.InlineRcTv.irc_tv_cfg_sound
+#print axioms PionProofs.InlineRcTv.irc_tv_rejects_unsound_templates
+#print axioms PionProofs.RegionCert.reg_link_store_no_outward_escape
+#print axioms PionProofs.RegionCert.reg_link_store_no_inward_alias
+#print axioms PionProofs.RegionCert.reg_replace_with_linear_conservation

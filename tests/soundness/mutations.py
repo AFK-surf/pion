@@ -21,6 +21,8 @@ reason, fails the gate.
                   violation each (use after a root write, a second mutable use,
                   a buffer move or element release under the borrow, an
                   unretained escape, a root that dies early, a step missing...).
+  region_cert     production Region checker: one accepted source with five
+                  single-edit violations of containment and ownership.
   verify          tests/soundness/verify (pionc check + extract-lean accept it):
                   mutants that leave the `#verify` subset (rejected by `pionc
                   check` or `pionc extract-lean` with their E_VERIFY_* /
@@ -31,6 +33,8 @@ reason, fails the gate.
                   ensures, a violated requires, an out-of-bounds index, a wrong
                   arithmetic bound, a wrong branch result): Lean must reject the
                   named theorem. Without it these are listed as skipped.
+
+PION_MUTATION_JOBS controls parallel extraction for the Lean batch (default 2).
 
 Prints one row per case (PASS (rejected) / FAIL (accepted!) / FAIL (wrong
 reason)) and a summary; exit 1 on any failure.
@@ -309,6 +313,74 @@ def chain_borrow_cert():
             row("borrow_cert", name, why, False, ("FAIL (wrong reason)", v))
 
 
+# The control exercises all five sites in one program. Each mutant changes
+# exactly one expression and must reach the Region diagnostic for that site.
+REGION_CONTROL = """\
+pub fn outward(m : Mutex[Array[Array[Int]]], out : Array[Array[Array[Int]]]) -> Unit {
+  m.with_lock(fn(v) {
+    let tmp : Array[Array[Int]] = []
+    out.push(tmp)
+    tmp.push([v[0].length()])
+  })
+}
+
+pub fn inward(m : Mutex[Array[Array[Int]]]) -> Unit {
+  let local = [1]
+  let alias = local
+  m.with_lock(fn(v) { v.push([alias.length()]) })
+  ignore(local.length())
+}
+
+pub fn cutoff(m : Mutex[Array[Array[Int]]], sizes : Array[Int], out : Array[Array[Int]]) -> Unit {
+  m.with_lock(fn(v) {
+    sizes.push(v[0].length())
+    out.push([v[0].length()])
+  })
+}
+
+pub fn nested(a : Mutex[Array[Array[Int]]], b : Mutex[Array[Array[Int]]]) -> Unit {
+  a.with_lock(fn(x) { b.with_lock(fn(y) { y.push([x[0].length()]) }) })
+}
+
+pub fn replace(m : Mutex[Array[Int]]) -> Array[Int] {
+  m.replace_with(fn(q) { (q, [q.length()]) })
+}
+"""
+
+
+def chain_region_cert():
+    outward = "cannot store this non-Send value from a Mutex callback outside the lock"
+    inward = "cannot put this non-Send value in a `Mutex`: value may be aliased"
+    mutations = [
+        ("outward_alias_chain", "tmp.push([v[0].length()])", "tmp.push(v[0])", outward),
+        ("inward_aliased_local", "v.push([alias.length()])", "v.push(alias)", inward),
+        ("send_cutoff_bypass", "out.push([v[0].length()])", "out.push(v[0])", outward),
+        ("cross_lock_L1_to_L2", "y.push([x[0].length()])", "y.push(x[0])", inward),
+        ("replace_with_dup_param", "(q, [q.length()])", "(q, q)", "replace_with"),
+    ]
+    path = os.path.join(WORK, "region_cert.pion")
+    env = env_cas("region_cert")
+
+    def check(src):
+        write(path, src)
+        rc, out = run([PIONC, "check", "--json", path], env=env)
+        try:
+            return rc, json.loads(out), out
+        except json.JSONDecodeError:
+            return rc, {}, out
+
+    rc, result, out = check(REGION_CONTROL)
+    ok = rc == 0 and result.get("ok") is True
+    row("region_cert", "control: admitted stores", "check accepts", ok,
+        "check accepted" if ok else ("FAIL (control rejected)", out), status="PASS (accepted)" if ok else None)
+    for name, before, after, reason in mutations:
+        rc, result, out = check(edit(REGION_CONTROL, before, after))
+        ds = result.get("diagnostics", [])
+        ok = rc == 1 and len(ds) == 1 and ds[0].get("code") == "E_NOT_SEND" and reason in ds[0].get("message", "")
+        row("region_cert", name, "E_NOT_SEND: " + reason, ok,
+            ds[0]["message"] if ok else ("FAIL (wrong reason)", out))
+
+
 # ---------------------------------------------------------------- 4. #verify / extract-lean
 
 VERIFY_STATIC = [
@@ -373,41 +445,69 @@ def static_case(base, case):
     return (name, code, False, ("FAIL (wrong reason)", "codes=%s" % codes))
 
 
-def lean_case(spec, name, src, theorem):
-    """Extract `src`, append Spec.lean, check it in the Lake project; return (ok, detail)."""
+def extract_lean_case(job):
+    name, src, _ = job
     pkg = verify_pkg("lean_" + name, src)
     out_dir = os.path.join(pkg, "lean")
     rc, out = run([PIONC, "extract-lean", "--json", "--out", out_dir, pkg], env=env_cas("verify_lean_" + name))
     if rc != 0:
-        return (False, "extract-lean rc=%d %s" % (rc, out[-300:]), None)
-    parts = []
-    for f in ("Types", "FunsExternal", "Funs"):
-        text = open(os.path.join(out_dir, "Soundk", f + ".lean")).read()
-        if parts:
-            text = "\n".join(l for l in text.splitlines() if not l.startswith("import ")) + "\n"
-        else:
-            text = text.replace("import PionLean\n", "import PionLean\nimport PionProofs.Common\n", 1)
-        parts.append(text)
-    head = "".join(parts)
-    spec_line = head.count("\n") + 1
-    lean_file = os.path.join(pkg, "All.lean")
-    write(lean_file, head + spec)
-    env = dict(os.environ)
-    env["PATH"] = os.path.join(os.path.expanduser("~"), ".elan", "bin") + os.pathsep + env.get("PATH", "")
-    rc, out = run(["lake", "env", "lean", lean_file], cwd=LEAN_PROJ, env=env)
-    errs = [(int(m.group(1)), m.group(2)) for m in re.finditer(r":(\d+):\d+: error: (.*)", out)]
-    if rc == 0 and not errs:
-        return (True, "0 errors", None)
-    all_lines = (head + spec).splitlines()
-    first = errs[0][0] if errs else 0
-    thm = None
-    for i in range(min(first, len(all_lines)) - 1, -1, -1):
-        m = re.match(r"theorem (\w+)", all_lines[i])
-        if m:
-            thm = m.group(1)
-            break
-    where = "extracted code" if first < spec_line else (thm or "?")
-    return (False, "%s: %s" % (where, errs[0][1] if errs else out.strip()[-200:]), where)
+        raise RuntimeError(f"extract-lean {name} rc={rc}: {out}")
+    return [open(os.path.join(out_dir, "Soundk", f + ".lean")).read()
+            for f in ("Types", "FunsExternal", "Funs")]
+
+
+def lean_cases(spec, jobs):
+    # Keep the knob for extraction. Lean elaborates the whole batch in one process.
+    workers = max(1, int(os.environ.get("PION_MUTATION_JOBS", "2")))
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+        extracted = list(pool.map(extract_lean_case, jobs))
+
+    imports = dict.fromkeys(["import PionLean", "import PionProofs.Common"])
+    lines = []
+    locations = {}
+    control_theorems = re.findall(r"^theorem (\w+)", spec, re.M)
+    for i, (job, parts) in enumerate(zip(jobs, extracted)):
+        name, _, _ = job
+        lines.append(f"namespace Case_{i}")
+        for part in parts:
+            for line in part.splitlines():
+                if line.startswith("import "):
+                    if not line.startswith("import Soundk."):
+                        imports[line] = None
+                else:
+                    locations[len(lines)] = (name, None)
+                    lines.append(line.replace("_root_.soundk.", f"_root_.Case_{i}.soundk."))
+        theorem = None
+        for line in spec.splitlines():
+            match = re.match(r"theorem (\w+)", line)
+            if match:
+                theorem = match[1]
+            locations[len(lines)] = (name, theorem)
+            lines.append(line.replace("_root_.soundk.", f"_root_.Case_{i}.soundk."))
+        if i == 0:
+            for theorem in control_theorems:
+                lines.append(f"#print axioms Case_0.SoundSpec.{theorem}")
+        lines.append(f"end Case_{i}")
+
+    lean_file = os.path.join(WORK, "AllLeanCases.lean")
+    write(lean_file, "\n".join([*imports, *lines]) + "\n")
+    rc, out = run(["lake", "env", "lean", lean_file], cwd=LEAN_PROJ)
+    print(f"verify+lean batch exited with {rc}", flush=True)
+    if rc != 1:
+        raise RuntimeError(f"unexpected Lean batch exit {rc}: {out}")
+    errors = {}
+    for match in re.finditer(r"(?m)^.*?:(\d+):\d+: error(?:\([^)]*\))?: (.*)", out):
+        loc = locations.get(int(match[1]) - len(imports) - 1)
+        if loc is None:
+            raise RuntimeError(f"unmapped Lean diagnostic: {match[0]}")
+        name, theorem = loc
+        errors.setdefault(name, []).append((theorem, match[2]))
+    printed = re.findall(r"^'Case_0\.SoundSpec\.(\w+)' (?:depends on axioms: \[([^\]]*)\]|does not depend on any axioms)", out, re.M)
+    allowed = {"propext", "Classical.choice", "Quot.sound"}
+    if [name for name, _ in printed] != control_theorems or any(
+            set(axioms.replace(",", " ").split()) - allowed for _, axioms in printed):
+        raise RuntimeError(f"control axiom check failed: {out}")
+    return errors
 
 
 def chain_verify(pool):
@@ -429,31 +529,31 @@ def chain_verify(pool):
                 "PION_SOUNDNESS_LEAN_PROJ not set (scripts/test-lean.sh Lake project)", status="SKIP (no Lean)")
         return
     jobs = [("control", base, None)] + [(n, edit(base, o, w), t) for n, o, w, t in VERIFY_LEAN]
-    # Each `lean` process maps the Aeneas / mathlib environment (several GiB):
-    # two at a time.
-    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as lean_pool:
-        results = list(lean_pool.map(lambda j: lean_case(spec, j[0], j[1], j[2]), jobs))
-    ok0, d0, _ = results[0]
-    row("verify+lean", "control: Spec.lean proves the base", "0 errors", ok0, d0 if ok0 else
-        ("FAIL (control rejected)", d0), status="PASS (accepted)" if ok0 else None)
-    for (name, _, thm), (ok, detail, where) in zip(jobs[1:], results[1:]):
-        if ok:
-            row("verify+lean", name, "Lean rejects " + thm, False, ("FAIL (accepted!)", "Spec.lean checks"))
-        elif where == thm:
-            row("verify+lean", name, "Lean rejects " + thm, True, detail)
+    errors = lean_cases(spec, jobs)
+    control_errors = errors.get("control", [])
+    row("verify+lean", "control: Spec.lean proves the base", "0 errors", not control_errors,
+        ("FAIL (control rejected)", str(control_errors)) if control_errors else "0 errors, axioms checked",
+        status=None if control_errors else "PASS (accepted)")
+    for name, _, expected in jobs[1:]:
+        diagnostics = errors.get(name, [])
+        if not diagnostics:
+            row("verify+lean", name, "Lean rejects " + expected, False, ("FAIL (accepted!)", "Spec.lean checks"))
+        elif any(theorem != expected for theorem, _ in diagnostics):
+            row("verify+lean", name, "Lean rejects " + expected, False, ("FAIL (wrong reason)", str(diagnostics)))
         else:
-            row("verify+lean", name, "Lean rejects " + thm, False, ("FAIL (wrong reason)", detail))
+            row("verify+lean", name, "Lean rejects " + expected, True, expected + ": " + diagnostics[0][1])
 
 
 def main():
     t0 = time.time()
     os.makedirs(WORK, exist_ok=True)
     with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, min(os.cpu_count() or 1, 8))) as pool:
-        futs = [pool.submit(chain_qbe_tv), pool.submit(chain_qbe_contract), pool.submit(chain_borrow_cert)]
+        futs = [pool.submit(chain_qbe_tv), pool.submit(chain_qbe_contract), pool.submit(chain_borrow_cert),
+                pool.submit(chain_region_cert)]
         chain_verify(pool)
         for f in futs:
             f.result()
-    order = {"qbe_tv": 0, "qbe -K": 1, "check_abi": 2, "borrow_cert": 3, "verify": 4, "verify+lean": 5}
+    order = {"qbe_tv": 0, "qbe -K": 1, "check_abi": 2, "borrow_cert": 3, "region_cert": 4, "verify": 5, "verify+lean": 6}
     ROWS.sort(key=lambda r: order[r[0]])
     w = [max(len(r[i]) for r in ROWS) for i in range(4)]
     for r in ROWS:
@@ -469,7 +569,7 @@ def main():
     print("summary: %d mutants rejected (%s), %d controls accepted, %d skipped, %d failed, %.2fs"
           % (len(rejected), ", ".join("%s %d" % kv for kv in sorted(per.items())), len(controls), len(skipped),
              len(bad), time.time() - t0))
-    short = [k for k in ("qbe_tv", "qbe_contract", "borrow_cert", "verify") if per.get(k, 0) < 5]
+    short = [k for k in ("qbe_tv", "qbe_contract", "borrow_cert", "region_cert", "verify") if per.get(k, 0) < 5]
     if bad or short:
         if short:
             print("FAIL: fewer than 5 rejected mutants for %s" % short, file=sys.stderr)

@@ -1573,9 +1573,10 @@ Types are classified as **Forbidden** (`World`, `Ptr`, `Scope`, `Channel`, `Mute
   every file it writes together with `lean/PionLean.lean`, `lean/PionLean/**`, `lean/lakefile.lean`, `lean/lean-toolchain`, `lean/lake-manifest.json`, `tests/lean/**/*.lean`,
   `tests/lean/extract-pkgs.txt`, `pion.toml` and `src/**` of the differential runners and negative extraction packages (`tests/lean/diff/native_runner`, `tests/lean/pr3_soundness/native_runner`,
   `tests/lean/pr3_soundness/neg_sb_write_char`, `tests/lean/pr3_soundness/neg_raw_byte`), the borrow certificate case generator `tests/lean/borrow_cert/gen_cases.py` with its templates `native_cases.pion.in` and `Eval.lean.in`,
-  `tests/soundness/verify/**` (the base kernels and `Spec.lean` of the Lean tier of `tests/soundness/run_mutations.sh`, which `scripts/test-lean.sh` runs),
+  `tests/soundness/verify/**` (the base kernels and `Spec.lean`), `tests/soundness/run_mutations.sh`, `tests/soundness/mutations.py`,
   and `scripts/test-lean.sh` (its `AENEAS_REV`).
-  `test-linux.sh` fails when the fingerprint differs from `tests/lean/inputs.lock`; `--update` rewrites the lock with `status pending`.
+  `test-linux.sh` fails unless the fingerprint matches `tests/lean/inputs.lock` and the lock has `status verified`.
+  `--update` rewrites the lock with `status pending`.
   A new lock only records the inputs: it says nothing about whether they build or prove.
   `scripts/test-lean.sh` prints the fingerprint it built, and with `PION_LEAN_STAMP=1` marks a matching lock `status verified`.
 
