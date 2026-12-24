@@ -1,0 +1,645 @@
+// What a call inside a `Mutex` callback may do with the objects it is given. The callee gets a
+// set of them: all that its arguments reach, what it can take from top-level state, and, for a
+// function value or `dyn`, anything. It may store each in any other whose type can hold it.
+// Whether that lets a guarded value out is decided then for what holds one already, and by later
+// stores for the rest: the edges stay. Top-level state is asked about when the lock is released.
+
+///|
+/// How the code a call runs is known.
+enum RegCallee {
+  /// A built-in: what it does with its arguments is known.
+  RcBuiltin(RegBuiltin)
+  /// A named function or method: its body is checked, but not for this call.
+  RcNamed
+  /// A function value: it can do anything with its arguments, except to values of these
+  /// locks (it is a closure literal checked in this callback).
+  RcValue(Int)
+  /// A `dyn Trait` method: the same, but it is known which methods it may be.
+  RcDyn
+}
+
+///|
+/// Checks a method call, and gives its result a region; `None` if that is `Send`.
+fn region_method(
+  tc : TypeChecker, env : Env, st : RegionState, obj : Expr, m : String, args : Array[Expr], sp : Span, e : Expr,
+  t : Ty, fresh : Bool,
+) -> Option[Int] {
+  let recv = env.uniq_last_recv_ty
+  let bare = rm_get(tc.resolved_method_calls, sp, RM_TAG_BARE).unwrap_or("")
+  let o = reg_val(tc, env, st, obj)
+  if starts_with_str(bare, "@field::") {
+    return region_args(tc, env, st, args, RcValue(0), Some(reg_held(st, match o { Some(v) => Some(v.at); None => None })), e, t, fresh)
+  }
+  let es = [if tc_mut_recv_contains(tc, sp) { EMutArg(obj, expr_span(obj)) } else { obj }]
+  for a in args { es.push(a) }
+  if !starts_with_str(bare, "__builtin__::") {
+    return region_args(tc, env, st, es, if recv is TDynTrait(_) { RcDyn } else { RcNamed }, None, e, t, fresh)
+  }
+  if recv is TMutex(_) && args.length() == 1 && args[0] is EClosure(_, _, _, _) && st.last_ret is Some(ret) {
+    st.last_ret = None
+    return if reg_is_send(tc, st, t) { None } else { Some(reg_part(ret)) }
+  }
+  let kind = reg_builtin_method(recv, m)
+  if kind is RbUnknown { return region_args(tc, env, st, es, RcBuiltin(kind), None, e, t, fresh) }
+  if kind is RbCompares {
+    region_eq_call(tc, env, st, e, es)
+    return None
+  }
+  if reg_is_send(tc, st, t) { return None }
+  // A new container of `Send` keys, or the buffer the builder gives up: no part of `obj`.
+  if fresh && kind is RbNew { return Some(reg_new(st)) }
+  let refs = reg_refs(tc, env, st, es)
+  // A `Mutex` method on a `Send` value may hand out what its callback returns.
+  for a in args { match reg_of(tc, env, st, a) { Some(r) => { for x in reg_returns(st, r) { refs.push(x) } }; None => () } }
+  if kind is RbCopies { return Some(reg_group(st, refs, detached=fresh)) }
+  Some(region_result(st, refs, fresh))
+}
+
+///|
+/// Result of code that may return any part of `refs`, or, without them, a new value.
+fn region_result(st : RegionState, refs : Array[Int], fresh : Bool) -> Int {
+  let kept : Array[Int] = []
+  for r in refs { kept.push(reg_part(r)) }
+  if kept.length() > 0 { reg_group(st, kept, link=true) } else if fresh { reg_new(st) } else { reg_outside(st) }
+}
+
+///|
+fn region_call(
+  tc : TypeChecker, env : Env, st : RegionState, callee : Expr, args : Array[Expr], sp : Span, e : Expr, t : Ty,
+  fresh : Bool,
+) -> Option[Int] {
+  let mut kind = RcNamed
+  let mut c : Option[Int] = None
+  match callee {
+    EIdent(name, _) if env_lookup(env, name) is None && !tc.consts.contains(name) =>
+      if !tc.fns.contains(name) && !tc.extern_fns.contains(name) {
+        kind = RcBuiltin(if alias_constructor(tc, env, callee) { RbBuilds } else { reg_builtin_fn(name) })
+      }
+    EIdent(name, _) if env_lookup(env, name) is None && tc_is_named_thread_fn(tc, name) => ()
+    EPath(_, _, _) if rm_contains(tc.resolved_method_calls, sp, RM_TAG_CTOR) => kind = RcBuiltin(RbBuilds)
+    EPath(q, m, _) if mg_is_builtin_ty_name(q) && !tc.methods.contains(q + "::" + m) => kind = RcBuiltin(reg_builtin_static(q, m))
+    EPath(q, m, _) =>
+      match resolve_alias_pkg(tc, q) {
+        Some(ip) if ip.tc.consts.contains(m) && !tc_is_named_thread_fn(ip.tc, m) => {
+          kind = RcValue(0)
+          c = Some(reg_top_level(st, q + "::" + m))
+        }
+        _ => ()
+      }
+    _ => {
+      let f = match reg_of(tc, env, st, callee) { Some(f) => f; None => reg_outside(st) }
+      c = Some(f)
+      kind = RcValue(reg_clo_locks(st, f))
+    }
+  }
+  region_args(tc, env, st, args, kind, c, e, t, fresh)
+}
+
+///|
+/// The locks whose values each closure literal that `c` may be was checked for.
+fn reg_clo_locks(st : RegionState, c : Int) -> Int {
+  let mut locks = -1
+  reg_each(st, c, false, fn(id) { locks = locks & int_max(st.nodes[id].clo_locks, 0) })
+  locks
+}
+
+///|
+/// The results of the closures that a function value `r` may be or hold.
+fn reg_returns(st : RegionState, r : Int) -> Array[Int] {
+  let out : Array[Int] = []
+  let seen : Map[Int, Bool] = Map([])
+  let work = [r / 8]
+  while work.pop() is Some(id) {
+    if seen.contains(id) { continue }
+    seen.set(id, true)
+    let n = st.nodes[id]
+    if n.clo < 0 {
+      for c in n.children { work.push(c) }
+    } else if st.clos[n.clo].ret_holds {
+      out.push(st.clos[n.clo].ret)
+    }
+  }
+  out
+}
+
+///|
+/// Checks what a call may do with its arguments, and gives its result a region; `None` if that
+/// is `Send`. `c` is the region of the called function value.
+fn region_args(
+  tc : TypeChecker, env : Env, st : RegionState, args : Array[Expr], kind : RegCallee, c : Option[Int], e : Expr, t : Ty,
+  fresh : Bool,
+) -> Option[Int] {
+  let mut kind = kind
+  let refs : Array[Option[RegVal]] = []
+  let held : Array[Int] = []
+  for a in args {
+    let v = reg_val(tc, env, st, a)
+    refs.push(v)
+    match v { Some(x) => held.push(x.at); None => () }
+  }
+  match kind {
+    RcBuiltin(RbUnknown) if held.length() > 0 =>
+      // Nothing is known of it, so it can do anything.
+      kind = RcValue(0)
+    RcBuiltin(RbCalls) =>
+      if refs.length() > 0 && refs[refs.length() - 1] is Some(f) {
+        return region_args(tc, env, st, [], RcValue(reg_clo_locks(st, f.at)), Some(f.at), e, t, fresh)
+      } else {
+        kind = RcValue(0)
+      }
+    RcBuiltin(b) => {
+      if b is RbStores && args.length() > 0 { for i in 1..<args.length() { check_mutex_store(tc, env, args[0], args[i], match refs[i] { Some(v) => v.ty; None => TUnit }) } }
+      return if reg_is_send(tc, st, t) {
+        None
+      } else if b is RbBuilds {
+        Some(reg_build(st, held))
+      } else {
+        Some(region_result(st, held, fresh))
+      }
+    }
+    _ => ()
+  }
+  region_args_at(
+    tc, env, st,
+    RegCall::{ args, refs, kind, callee: c, e, t, ret: None, had: 0, seen: [], clos: [], asked: [] },
+    fresh,
+  )
+}
+
+///|
+struct RegCall {
+  args : Array[Expr]
+  /// What each argument is, `None` for a `Send` one.
+  refs : Array[Option[RegVal]]
+  kind : RegCallee
+  /// The region of the called function value.
+  callee : Option[Int]
+  e : Expr
+  t : Ty
+  /// Its result, once known, and the locks whose value that could hold a part of from the start.
+  mut ret : Option[Int]
+  mut had : Int
+  /// The set: a node, and the index of an argument that reaches it.
+  seen : Array[(Int, Int)]
+  /// Closures it may run, as indices in `RegionState.clos`.
+  clos : Array[Int]
+  /// Arguments that top-level state has been asked about.
+  asked : Array[Int]
+}
+
+///|
+/// An object that a callee can reach.
+struct RegSeen {
+  /// `node * 8`.
+  at : Int
+  /// It is what the argument itself is, not only something in there.
+  root : Bool
+  /// The types of what the callee can take from it, and of what it can store in it.
+  parts : RegParts
+  slots : RegParts
+}
+
+///|
+/// `reg_parts` of an interned type.
+fn reg_parts_of(tc : TypeChecker, st : RegionState, id : Int) -> RegParts {
+  match st.parts_of.get(id) {
+    Some(p) => return p
+    None => ()
+  }
+  let ids : Map[Int, Bool] = Map([])
+  let opaque = ty_nonsend_parts_id(tc, st.intern, match st.intern.nodes[id] { ITFn(_, r) => r; _ => id }, ids)
+  if st.intern.nodes[id] is ITFn(_, _) { ids.set(id, true) }
+  let p = RegParts::{ ids, opaque }
+  st.parts_of.set(id, p)
+  p
+}
+
+///|
+/// The types of what can be stored in a value of type `id` itself, not in something it holds.
+fn reg_own_slots(tc : TypeChecker, st : RegionState, id : Int) -> RegParts {
+  match st.slots_of.get(id) {
+    Some(p) => return p
+    None => ()
+  }
+  let ids : Map[Int, Bool] = Map([])
+  let part = fn(x : Int) -> Bool { ty_nonsend_parts_id(tc, st.intern, x, ids) }
+  let opaque = match st.intern.nodes[id] {
+    ITUnary("Array", e) | ITUnary("FixedArray", e) => part(e)
+    ITBinary("Map", a, b) => { let o = part(a); part(b) || o }
+    ITUnary("ImmArray", _) | ITUnary("Option", _) | ITBinary(_, _, _) | ITTuple(_) | ITEnum(_, _) => false
+    ITLeaf(k, _) => !reg_leaf_known(k)
+    ITStruct(name, aids) =>
+      match tc_lookup_struct_info(tc, name) {
+        Some(si) => {
+          let subst = make_subst_ids(si.decl.type_params, aids)
+          let mut o = false
+          for i in 0..<si.field_tys.length() {
+            if si.field_muts[i] { o = part(ty_intern_ty(tc, st.intern, si.field_tys[i], subst)) || o }
+          }
+          o
+        }
+        None => true
+      }
+    _ => true
+  }
+  let p = RegParts::{ ids, opaque }
+  st.slots_of.set(id, p)
+  p
+}
+
+///|
+/// Notes the type of the new node `r`. One made of others is a container written out here: what
+/// is in it has nodes of its own.
+fn reg_typed(tc : TypeChecker, st : RegionState, r : Int, t : Ty) -> Unit {
+  let n = st.nodes[r / 8]
+  if n.link || n.ty is Some(_) { return }
+  if ty_has_unresolved(t) { st.untyped = true } else { n.ty = Some(reg_ty_id(tc, st, t)) }
+  if n.clo < 0 && n.children.length() > 0 { n.filled = REG_LITERAL }
+}
+
+/// `RegNode.filled`: it stands for all that a value of its type may hold.
+let REG_WHOLE : Int = -2
+/// `RegNode.filled`: it stands for one container alone.
+let REG_LITERAL : Int = -1
+/// `RegNode.filled`: a container written out here that a call may have put new objects in.
+let REG_FILLED : Int = 0
+
+///|
+/// The types of the objects that `x` (`node * 8`) stands for.
+fn reg_own_parts(tc : TypeChecker, st : RegionState, x : Int) -> RegParts {
+  let n = st.nodes[x / 8]
+  let ty = match n.ty { Some(ty) => ty; None => return RegParts::{ ids: Map([]), opaque: true } }
+  if n.filled == REG_WHOLE { return reg_parts_of(tc, st, ty) }
+  let ids : Map[Int, Bool] = Map([(ty, true)])
+  let mut opaque = false
+  // A call may have put new objects in there.
+  if n.filled == REG_FILLED {
+    let slots = reg_own_slots(tc, st, ty)
+    for id in slots.ids.keys() { ids.set(id, true) }
+    opaque = slots.opaque
+  }
+  RegParts::{ ids, opaque }
+}
+
+///|
+/// The objects that a callee reaches from an argument `v`; `whole` as in `reg_may_hold`.
+/// The type of a function value tells nothing about what it captures.
+fn reg_seen(tc : TypeChecker, st : RegionState, v : RegVal, whole : Bool) -> Array[RegSeen] {
+  let out : Array[RegSeen] = []
+  let r = v.at
+  // Of each object only what a value of the argument's type can lead to.
+  let given = reg_parts(tc, st, v.ty)
+  let seen : Map[Int, Bool] = Map([])
+  let roots : Map[Int, Bool] = Map([(r / 8, true)])
+  // `node * 8`, and `+ 1` for what a function value captures.
+  let work = [r / 8 * 8 + (if v.ty is TFn(_, _) { 1 } else { 0 })]
+  while work.pop() is Some(at) {
+    if seen.contains(at) || seen.contains(at | 1) { continue }
+    seen.set(at, true)
+    let x = at / 8 * 8
+    let n = st.nodes[x / 8]
+    let captured = if n.clo == REG_CLO_UNKNOWN { 1 } else { at & 1 }
+    let root = roots.contains(x / 8)
+    if !n.link {
+      let own = if n.clo < 0 && (match n.ty { Some(ty) => st.intern.nodes[ty] is ITFn(_, _); None => true }) {
+        RegParts::{ ids: Map([]), opaque: true }
+      } else {
+        reg_own_parts(tc, st, x)
+      }
+      let parts = if given.opaque || captured != 0 { own } else if own.opaque { given } else {
+        let ids : Map[Int, Bool] = Map([])
+        for id in own.ids.keys() { if given.ids.contains(id) { ids.set(id, true) } }
+        RegParts::{ ids, opaque: false }
+      }
+      let mut slots = RegParts::{ ids: Map([]), opaque: false }
+      if n.clo < 0 {
+        if whole || parts.opaque { slots = parts } else {
+          for id in parts.ids.keys() {
+            let own = reg_own_slots(tc, st, id)
+            for s in own.ids.keys() { slots.ids.set(s, true) }
+            slots = RegParts::{ ids: slots.ids, opaque: slots.opaque || own.opaque }
+          }
+        }
+      }
+      out.push(RegSeen::{ at: x, root, parts, slots })
+    }
+    if n.clo >= 0 {
+      // What a closure captures stays with it; what it returns, the callee gets.
+      if st.clos[n.clo].ret_holds { work.push(st.clos[n.clo].ret / 8 * 8) }
+    } else if !n.detached {
+      let from = work.length()
+      for x in n.children { work.push(x * 8 + captured) }
+      if root && n.link { for i in from..<work.length() { roots.set(work[i] / 8, true) } }
+    }
+  }
+  out
+}
+
+///|
+fn reg_fits(dst : RegSeen, src : RegSeen) -> Bool {
+  (dst.slots.opaque || dst.slots.ids.length() > 0) && reg_parts_meet(dst.slots, src.parts)
+}
+
+///|
+/// Whether every function that the function value `r` is, captures or returns is a closure
+/// written in this callback, or part of a guarded value, so that what it can reach is known.
+fn reg_known_fn(tc : TypeChecker, st : RegionState, r : Int) -> Bool {
+  let seen : Map[Int, Bool] = Map([])
+  let work = [r / 8]
+  while work.pop() is Some(id) {
+    if seen.contains(id) { continue }
+    seen.set(id, true)
+    let n = st.nodes[id]
+    if n.clo >= 0 {
+      if st.clos[n.clo].ret_holds { work.push(st.clos[n.clo].ret / 8) }
+    } else if !n.link {
+      if n.owner_mask != 0 { continue }
+      if n.clo == REG_CLO_UNKNOWN { return false }
+      match n.ty {
+        Some(ty) if !reg_id_opaque(tc, st, ty) => continue
+        _ => return false
+      }
+    }
+    for x in n.children { work.push(x) }
+  }
+  true
+}
+
+///|
+/// Whether something in a value of the interned type `id` cannot be seen from the type: a
+/// function, a `dyn` or a type parameter.
+fn reg_id_opaque(tc : TypeChecker, st : RegionState, id : Int) -> Bool {
+  st.intern.nodes[id] is ITFn(_, _) || reg_parts_of(tc, st, id).opaque
+}
+
+///|
+/// The locks whose values all that `r` may be is part of.
+fn reg_owners(st : RegionState, r : Int) -> Int {
+  let mut owners = -1
+  reg_each(st, r, false, fn(id) { owners = owners & st.nodes[id].owner_mask })
+  owners
+}
+
+///|
+/// Whether the call `c` is given, or is of, a value that may reach any object outside the lock
+/// and keep any that it gets there. What is part of a guarded value does not: `check_mutex_value`
+/// let nothing in that could.
+fn region_call_open(tc : TypeChecker, st : RegionState, c : RegCall) -> Bool {
+  match c.callee {
+    Some(f) if reg_owners(st, f) == 0 && !reg_known_fn(tc, st, f) => return true
+    None if c.kind is RcValue(_) => return true
+    _ => ()
+  }
+  for ref in c.refs {
+    match ref {
+      Some(v) if reg_holds_fn(tc, st, v.ty) && !(v.ty is TFn(_, _) && reg_known_fn(tc, st, v.at)) => {
+        if reg_owners(st, v.at) == 0 { return true }
+      }
+      _ => ()
+    }
+  }
+  false
+}
+
+///|
+/// The objects each argument of the call `c` reaches, by argument, and then those that the
+/// called function value may have: for one of a guarded value, any part of that value.
+fn region_call_set(tc : TypeChecker, st : RegionState, c : RegCall, open : Bool) -> Array[Array[RegSeen]] {
+  let sets : Array[Array[RegSeen]] = []
+  for i in 0..<c.args.length() {
+    let set = match c.refs[i] { Some(v) => reg_seen(tc, st, v, c.args[i] is EMutArg(_, _)); None => [] }
+    for s in set { if !c.seen.contains((s.at / 8, i)) { c.seen.push((s.at / 8, i)) } }
+    sets.push(set)
+  }
+  if open {
+    let any = RegParts::{ ids: Map([]), opaque: true }
+    sets.push([RegSeen::{ at: reg_outside(st), root: true, parts: any, slots: any }])
+  } else if c.callee is Some(f) && reg_owners(st, f) != 0 {
+    sets.push(reg_seen(tc, st, RegVal::{ at: f, ty: TFn([], TUnit) }, false))
+  }
+  sets
+}
+
+///|
+/// The callee may store what argument `i` reaches in all else it reaches.
+fn region_call_links(tc : TypeChecker, env : Env, st : RegionState, c : RegCall, sets : Array[Array[RegSeen]], i : Int) -> Bool {
+  let mut value = c.e
+  let mut t = c.t
+  let mut own = 0
+  if i < c.args.length() {
+    match c.refs[i] {
+      Some(v) => {
+        value = c.args[i]
+        t = v.ty
+        own = v.at & (REG_FRESH | REG_LOCAL)
+      }
+      None => return true
+    }
+  }
+  for y in sets[i] {
+    let id = y.at / 8
+    for j in 0..<sets.length() {
+      // What a closure parameter holds of a guarded value is a debt of the closure: every call
+      // of it passes part of that value (`region_debts`).
+      if j == i && y.root && st.nodes[id].param_mask != 0L { continue }
+      let into : Array[Int] = []
+      let mut locks = 0
+      for x in sets[j] {
+        let n = st.nodes[x.at / 8]
+        if x.at / 8 == id || !reg_fits(x, y) || n.children.contains(id) { continue }
+        into.push(x.at / 8)
+        locks = locks | n.in_lock_mask
+      }
+      if into.length() == 0 { continue }
+      // An object inside an argument, or that goes into another one of the same argument, is
+      // unaliased if nobody outside the callback has it.
+      let flag = if own != 0 { own } else if (j == i || !y.root) && locks != 0 && (reg_elsewhere(st, [y.at]) & locks) == 0 { REG_FRESH } else { 0 }
+      if !region_link_store(tc, env, st, into[0] * 8, id * 8 + flag, value, t, into=Some(into)) { return false }
+    }
+  }
+  true
+}
+
+///|
+/// Adds what a call of the function value `r` may return, apart from what the closures written
+/// in this callback do (`reg_returns`).
+fn reg_captured(st : RegionState, r : Int, out : Array[Int]) -> Unit {
+  let seen : Map[Int, Bool] = Map([])
+  let work = [r / 8]
+  while work.pop() is Some(id) {
+    if seen.contains(id) { continue }
+    seen.set(id, true)
+    let n = st.nodes[id]
+    if n.clo >= 0 { continue }
+    if n.owner_mask == 0 && (n.link || n.clo == REG_CLO_UNKNOWN) {
+      for x in n.children { if n.link { work.push(x) } else { out.push(x * 8) } }
+    } else {
+      out.push(id * 8)
+    }
+  }
+}
+
+///|
+/// Checks a call of a function or function value (`region_args`).
+fn region_args_at(tc : TypeChecker, env : Env, st : RegionState, call : RegCall, fresh : Bool) -> Option[Int] {
+  let args = call.args
+  let refs = call.refs
+  let c = call.callee
+  let e = call.e
+  let t = call.t
+  let kind = call.kind
+  // What the arguments hold before the call: it may leave a guarded value in a new one.
+  let held : Array[Int] = []
+  for r in refs { held.push(match r { Some(v) => st.nodes[v.at / 8].borrow_lock_mask; None => 0 }) }
+  let open = region_call_open(tc, st, call)
+  // The locks whose values it may be given: one that is part of a guarded value may have the
+  // rest of that value.
+  let safe = if open {
+    0
+  } else {
+    match kind {
+      RcValue(known) => known | (match c { Some(f) => reg_owners(st, f); None => 0 })
+      RcDyn => match refs[0] { Some(v) => reg_owners(st, v.at); None => 0 }
+      RcNamed => -1
+      RcBuiltin(_) => 0
+    }
+  }
+  let kept = region_feed(tc, env, st, args, refs, open, c, e)
+  match kept {
+    Some(k) => { for q in k.clos { if !call.clos.contains(q) { call.clos.push(q) } } }
+    None => ()
+  }
+  // All of the set before any of these stores: what another argument brings along has a type
+  // of its own to go by.
+  let sets = region_call_set(tc, st, call, open)
+  if open && (match c { Some(f) => st.nodes[f / 8].borrow_lock_mask != 0; None => false }) {
+    tc_err(tc, expr_span(e), "E_NOT_SEND", "cannot call this function value: it may hold part of a value guarded by a `Mutex`, and may leave it outside the lock", "a closure written in the callback", "non-Send", "call a named function")
+    return Some(reg_new(st))
+  }
+  for i in 0..<sets.length() {
+    if i < args.length() && (held[i] & safe.lnot()) != 0 {
+      tc_err(
+        tc,
+        expr_span(args[i]),
+        "E_NOT_SEND",
+        "cannot pass this non-Send value from a Mutex callback to a function value or `dyn` method: it could keep the value outside the lock",
+        "Send, or a named function",
+        match refs[i] { Some(v) => ty_to_string(v.ty); None => "Send" },
+        "call a named function or a closure written inside the callback, or pass only Send data from the guarded value",
+      )
+      return Some(reg_new(st))
+    }
+    if !region_call_links(tc, env, st, call, sets, i) { return Some(reg_new(st)) }
+  }
+  for set in sets {
+    for x in set {
+      let n = st.nodes[x.at / 8]
+      if n.filled == REG_LITERAL { n.filled = REG_FILLED }
+    }
+  }
+  let named = kind is RcNamed || kind is RcDyn
+  if named { st.calls.push(call) }
+  if reg_is_send(tc, st, t) { return None }
+  let parts = reg_parts(tc, st, t)
+  let shared = match kept {
+    Some(k) if reg_parts_meet(parts, k.parts) => k.stored
+    _ => []
+  }
+  // What a closure returns need not be a capture: it may be top-level state.
+  match c { Some(f) => { for r in reg_returns(st, f) { shared.push(r) } }; None => () }
+  // Arguments that nobody else holds (`fresh`) can be what comes back all the same.
+  let made = kind is RcNamed && (match e {
+    ECall(callee, _, _) => uniq_call_returns_fresh(tc, env, callee, args, t, false, strict=true)
+    _ => false
+  })
+  match c { Some(f) if !made => reg_captured(st, f, shared); _ => () }
+  let gives_fn = reg_holds_fn(tc, st, t)
+  for ref in refs {
+    match ref {
+      Some(v) if reg_parts_meet(parts, reg_parts(tc, st, v.ty)) || (!named && gives_fn) => {
+        if made { () } else if v.ty is TFn(_, _) { reg_captured(st, v.at, shared) } else { shared.push(v.at) }
+        for r in reg_returns(st, v.at) { shared.push(r) }
+      }
+      _ => ()
+    }
+  }
+  if kind is RcValue(_) && open { shared.push(reg_outside(st)) }
+  // A function in the result need not be one that the call was given, and may capture any argument.
+  if named && gives_fn {
+    let f = reg_unknown_fn(st, foreign=!fresh)
+    for ref in refs { match ref { Some(v) => { let _ = reg_edge(st, f, reg_strip(v.at)) }; None => () } }
+    shared.push(f)
+  }
+  let ret = region_result(st, shared, fresh)
+  call.ret = Some(ret)
+  call.had = st.nodes[ret / 8].borrow_lock_mask
+  Some(ret)
+}
+
+///|
+/// `e` compares the first two of `args`. That runs the `Eq::equal` written for a type of what
+/// they hold, if there is one; the one that comes with a type only reads.
+fn region_eq_call(tc : TypeChecker, env : Env, st : RegionState, e : Expr, args : Array[Expr]) -> Unit {
+  let call = RegCall::{
+    args, refs: [], kind: RcNamed, callee: None, e, t: TBool, ret: None, had: 0, seen: [], clos: [], asked: [],
+  }
+  let mut custom = false
+  for a in args {
+    let v = reg_val(tc, env, st, a)
+    custom = custom || (match v { Some(x) => ty_has_unresolved_dag(x.ty, tparams=true) || v_has_custom_eq_in(tc, x.ty, []); None => false })
+    call.refs.push(v)
+  }
+  if custom { let _ = region_args_at(tc, env, st, call, true) }
+}
+
+///|
+/// Leaves it to `tc_check_mut_globals_concurrency` whether the calls made so far can keep in
+/// top-level state an object that has a part of a value guarded by one of `locks` by now, take
+/// their result from there, or pass such state to a closure that stores in it.
+fn region_ask_calls(tc : TypeChecker, st : RegionState, locks : Int) -> Unit {
+  if !tc.track_mg_tys { return }
+  for c in st.calls {
+    let tys : Array[Ty] = []
+    for s in c.seen {
+      if (st.nodes[s.0].borrow_lock_mask & locks) == 0 || c.asked.contains(s.1) { continue }
+      c.asked.push(s.1)
+      match c.refs[s.1] { Some(v) => tys.push(v.ty); None => () }
+    }
+    let taken : Array[(Ty, Span)] = []
+    for q in c.clos {
+      let clo = st.clos[q]
+      let at = if clo.debts.length() > 0 { clo.debts[0].at } else { expr_span(c.e) }
+      for i in 0..<clo.params.length() {
+        let n = st.nodes[clo.params[i]]
+        // One that keeps nothing and is kept by nothing is only read.
+        if n.children.length() + n.parents.length() > 0 { taken.push((clo.param_tys[i], at)) }
+      }
+    }
+    let made = match c.ret { Some(r) => (st.nodes[r / 8].borrow_lock_mask & c.had.lnot() & locks) != 0; None => false }
+    if tys.length() + taken.length() == 0 && !made { continue }
+    let key = span_idx_intern_base(tc.span_idx, expr_span(c.e))
+    let ask = match mg_lock_call_at(tc, key) {
+      Some(a) => a
+      None => MgLockCall::{ call: c.e, tys: [], taken: [], made: None, fn_args: region_fn_args(tc, st, c) }
+    }
+    for t in tys { ask.tys.push(t) }
+    if made { ask.made = Some(c.t) }
+    tc.cur_decl_has_mg_boundary = true
+    // Once a nested lock is released, less is known of what belonged to it.
+    tc.mg_lock_calls.set(key, if taken.length() < ask.taken.length() { ask } else { MgLockCall::{ ..ask, taken } })
+  }
+}
+
+///|
+/// Arguments of a call that may bring a function value (`MgLockCall.fn_args`).
+fn region_fn_args(tc : TypeChecker, st : RegionState, c : RegCall) -> Int {
+  let mut fn_args = 0
+  for i in 0..<c.args.length() {
+    let x = match c.args[i] { ENamedArg(_, _, x, _) => x; a => a }
+    match c.refs[i] {
+      Some(v) if !(x is EClosure(_, _, _, _)) && reg_holds_fn(tc, st, v.ty) => fn_args = fn_args | mg_arg_bit(i)
+      _ => ()
+    }
+  }
+  fn_args
+}

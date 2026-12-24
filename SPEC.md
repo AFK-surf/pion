@@ -1165,12 +1165,34 @@ bench "bench name" {
         from then on it counts as guarded, so what is stored into it later is checked too.
         A part of one mutex's value cannot be stored into another's.
       - *Calls*: a named function or method may receive guarded values.
-        For the other arguments, the call counts as storing one argument into another whenever their types allow it: the receiver has a mutable slot (a container element, a `mut` field, or the variable itself for a `mut` argument) of a non-`Send` type that also occurs in the stored argument's type.
-        A guarded argument whose type can be kept by mutable top-level state the function uses is rejected too, also when that state is in another package, or is reached through a function value given to the call or through `==`.
+        The call counts as storing any object that its arguments reach in any other one that they reach, whenever their types allow it: the receiver has a mutable slot (a container element, a `mut` field, or the variable itself for a `mut` argument) of a non-`Send` type that also occurs in the stored object's type.
+        It makes no difference whether they are separate arguments or parts of one: `link((v, o))`, `link([v, o])` and `link(Pair::{ a: v, b: o })` are rejected like `link(v, o)`.
+        An argument reaches what a closure in it returns, not what the closure only captures.
+        Only a closure literal written inside the callback shows what it can reach.
+        Any other function value (a named function used as a value, the result of a call, a parameter, a field, an element of a container), a `dyn Trait` value, a value of a type parameter, and a value of a type that holds one of these, counts as able to reach any object outside the lock and to keep any object it is given.
+        So a call that is given such a value together with a part of the guarded value is rejected: `run(make_sink(o), v)`, `run(Hook::{ f: make_sink(o) }, v)`.
+        One that is itself part of the guarded value counts as able to reach the rest of that value only, since what is put into a `Mutex` is checked for this: `(v.hook)(v.a)` is legal, `(v.hook)(o)` is not.
+        A type that is not settled yet at the call counts as any type.
+        Comparing with `==`, `!=`, `contains` or `index_of` is a call of a named function with both sides when the compared type has an `Eq::equal` written in the program, itself or anywhere inside (a field, an element, a payload, a derived `Eq`), or when it has a type parameter.
+        Any other comparison only reads.
+        This holds from the call on: `link(t, o)` with two new or outside objects is legal, and `t.m = v` after it is rejected.
+        A guarded argument whose type can be kept by mutable top-level state the function uses is rejected too, also when that state is in another package, or is reached through a function value given to the call or through `==`, and also when the guarded value is stored in the argument only after the call (`keep(t); t.m = v`).
         For a trait method of a type parameter this is checked where the generic function is used with a concrete type.
         A non-`Send` result counts as holding every argument it shares a non-`Send` type with, unless the call is proved to return a fresh value (the `E_VERIFY_ALIASING` rules, §3.4): then it holds none of them, so a copy made from fresh parts can be stored outside.
-        A function value of unknown origin and a `dyn Trait` method cannot receive guarded values, because they could keep them; a closure written inside the callback can.
+        When part of the guarded value is stored in the result of a named function, that function must not reach mutable top-level or `#thread_local` state that can hold a value of the result's type: `fn shared() -> Bag { CACHE }` with `shared().m = v` is rejected.
+        The same goes for a `dyn Trait` method, for what a call returns after it was given such a result (`id(shared()).m = v`), and for a function that is given a container of it.
+        What a function value returns counts as outside the lock, and so does any object it was given, from that call on, unless the function is a closure written inside the callback.
       - *Closures*: a closure that captures a guarded value may be called or passed to a named function, but not stored outside, returned or spawned.
+        What a parameter of a closure refers to counts as outside the lock, whatever its type: `o.with(fn(b) { b.m = v })` is rejected like `o.m = v`.
+        A part of the guarded value, or an object that is also put into it, can be stored in a parameter only when every call that may run the closure shows where that parameter comes from:
+        the call has a non-`Send` receiver or argument, and each of them is either part of the value guarded by that same lock, or was made in the callback and is held by nothing outside.
+        So `v.each(fn(x) { x.next = Some(v) })` is legal, and a call with no such value besides the closure is not.
+        An object that another closure given to the call returns is judged in the same way.
+        What the function takes from mutable top-level or `#thread_local` state must not be of the parameter's type either.
+        A new object given to such a call, and a result that can hold the parameter, count as holding what the closure stores.
+        If the closure is called by another closure, the same is asked of the calls of that one.
+        A closure that only reads its parameter, or stores `Send` data in it, may be called with anything.
+        A function value that is itself part of a guarded value may only be given parts of the same value, `Send` data and new objects.
       A callback of these methods must be a closure literal when the payload is non-`Send` (a type parameter counts as such), since a function value was checked where it was written, without a lock (`E_NOT_SEND`).
     - Bare `lock()` / `unlock()` pairs (on `Send` payloads) are checked by `pionc lint` (`L_MUTEX_LOCK_UNBALANCED`, §5.6) statically within one body: a helper that returns while holding the lock, an `unlock()` / `unlock(v)` when `m` is not held by a bare `lock()` on any reaching path (or is owned by an enclosing `with_lock` / `update` / `replace_with`), or a lock released in another function or inside a closure is reported.
   - `AtomicInt::new(v)`, `a.load()`, `a.store(v)`, `a.fetch_add(d)`

@@ -3708,6 +3708,11 @@ struct MgLockCall {
   call : Expr
   /// The types of those arguments.
   tys : Array[Ty]
+  /// Types of the closure parameters that the call supplies and the closure stores into (or
+  /// keeps), and where: top-level state must not supply them.
+  taken : Array[(Ty, Span)]
+  /// Type of its result, if part of the guarded value is stored in that.
+  mut made : Option[Ty]
   /// Arguments (`mg_arg_bit`; a receiver is the first) that may bring a function value
   /// the callee can call with them. A closure literal has been checked by itself.
   fn_args : Int
@@ -3785,7 +3790,7 @@ fn mg_export_holds(tc : TypeChecker, names : Array[String]) -> Unit {
       _ => ()
     }
   }
-  let st = region_state_new()
+  let st = region_state_new(tc)
   let ids : Map[Int, Bool] = Map([])
   for name in names {
     match tc.consts.get(name) {
@@ -3872,7 +3877,7 @@ fn mg_lock_escape(
   let mut reached = false
   for from in roots { reached = reached || from.origins.contains(key) }
   if !reached { return None }
-  let st = region_state_new()
+  let st = region_state_new(tc)
   for t in tys {
     let holders = MgTaint::{ origins: Map([]), via: Map([]), tls_only: false, kind: "lk" }
     let work : Array[String] = []
@@ -3904,7 +3909,12 @@ fn mg_oblig_param_tys(tc : TypeChecker, tm : String, targ : Ty) -> Array[Ty] {
     match tc.impls.get(k) {
       Some(ii) if canon_trait_name(tc, ii.trait_name) == ctr =>
         match ii.methods.get(mn) {
-          Some(fi) => return fi.param_tys
+          Some(fi) => {
+            // A closure given to the method is called with values of its parameter types.
+            let tys = fi.param_tys.copy()
+            for t in fi.param_tys { if t is TFn(ps, _) { for p in ps { tys.push(p) } } }
+            return tys
+          }
           None => ()
         }
       _ => ()
@@ -3916,9 +3926,14 @@ fn mg_oblig_param_tys(tc : TypeChecker, tm : String, targ : Ty) -> Array[Ty] {
 ///|
 fn mg_report_lock_call(
   tc : TypeChecker, sp : Span, t : Ty, origin : String, via : Map[String, String], key : String, inst~ : String = "",
+  supplies~ : Bool = false, made~ : Bool = false,
 ) -> Unit {
   let state = if origin == "" { "`#thread_local` state" } else { mg_format_any_thread_origin(tc, origin) }
-  let what = if inst == "" {
+  let what = if made {
+    "cannot store part of a value guarded by a `Mutex` in what this call returns: it may come from "
+  } else if supplies {
+    "cannot store part of a value guarded by a `Mutex` in a closure parameter that a call may take from "
+  } else if inst == "" {
     "cannot pass part of a value guarded by a `Mutex` to a function that reaches "
   } else {
     "cannot use this type here: `" + inst + "` passes part of a value guarded by a `Mutex` to its trait method, which reaches "
@@ -3927,10 +3942,16 @@ fn mg_report_lock_call(
     tc,
     sp,
     "E_NOT_SEND",
-    what + state + ", which could keep it past the lock" + mg_chain_suffix(tc, via, key),
+    what + state + (if supplies || made { "" } else { ", which could keep it past the lock" }) + mg_chain_suffix(tc, via, key),
     "Send, or a function that does not reach such state",
     ty_to_string(t),
-    "pass only Send data from the guarded value, or guard that state with a `Mutex` too",
+    if made {
+      "store only Send data in the result, or call a function that makes a new object and does not reach such state"
+    } else if supplies {
+      "store only Send data in the parameter, or call a function that does not take objects from such state"
+    } else {
+      "pass only Send data from the guarded value, or guard that state with a `Mutex` too"
+    },
   )
 }
 
@@ -4677,7 +4698,26 @@ fn tc_check_mut_globals_concurrency(
     let key = "lock:" + i.to_string()
     match mg_lock_escape(tc, key, lock_calls[i].tys, roots, rev_edges, impl_by_key, method_by_key, pub_nodes) {
       Some((t, origin, via)) => mg_report_lock_call(tc, expr_span(lock_calls[i].call), t, origin, via, key)
-      None => ()
+      None => {
+        for want in lock_calls[i].taken {
+          let (t, at) = want
+          match mg_lock_escape(tc, key, [t], roots, rev_edges, impl_by_key, method_by_key, pub_nodes) {
+            Some((_, origin, via)) => {
+              mg_report_lock_call(tc, at, t, origin, via, key, supplies=true)
+              break
+            }
+            None => ()
+          }
+        }
+        match lock_calls[i].made {
+          Some(t) =>
+            match mg_lock_escape(tc, key, [t], roots, rev_edges, impl_by_key, method_by_key, pub_nodes) {
+              Some((_, origin, via)) => mg_report_lock_call(tc, expr_span(lock_calls[i].call), t, origin, via, key, made=true)
+              None => ()
+            }
+          None => ()
+        }
+      }
     }
   }
   // `lk:<node>`: a trait method, run on part of a guarded value for some instantiation, that can keep it.

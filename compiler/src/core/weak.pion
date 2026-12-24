@@ -734,17 +734,25 @@ fn check_shared_new(tc : TypeChecker, t : Ty, sp : Span, what : String) -> Unit 
 }
 
 ///|
+let MUTEX_CALL_DIAG : String = "this call may store this non-Send value in one guarded by a `Mutex`"
+
+///|
 let MUTEX_ALIAS_DIAG : String = "cannot put this non-Send value in a `Mutex`: value may be aliased"
 
 ///|
-/// Checks the value put into a `Mutex`. Only a plain function value can be vouched
-/// for by its literal: anything else may be changed in place later.
-fn check_mutex_value(tc : TypeChecker, env : Env, e : Expr, t : Ty) -> Bool {
+/// Checks the value put into a `Mutex`: every way into one ends here. Only a plain function value
+/// can be vouched for by its literal: anything else may be changed in place later. `same_guard`:
+/// inside a callback, all that `e` can be or hold belongs to the value it is stored in.
+/// `by_call`: it is a function given `e` that may put it there.
+fn check_mutex_value(
+  tc : TypeChecker, env : Env, e : Expr, t : Ty, same_guard~ : Bool = false, by_call~ : Bool = false,
+) -> Bool {
+  if same_guard { return false }
   let c = match t {
     TFn(_, _) => expr_cross_class(tc, env, e, t)
     _ => boundary_ty_cross_class(tc, t)
   }
-  if !ty_has_unresolved(t) && check_cross_class(tc, c, t, expr_span(e), "cannot put this value in a `Mutex`") {
+  if !ty_has_unresolved(t) && check_cross_class(tc, c, t, expr_span(e), if by_call { MUTEX_CALL_DIAG } else { "cannot put this value in a `Mutex`" }) {
     return true
   }
   if !(t is TError) && !is_send_ty(tc, t, []) &&
@@ -753,10 +761,14 @@ fn check_mutex_value(tc : TypeChecker, env : Env, e : Expr, t : Ty) -> Bool {
       tc,
       expr_span(e),
       "E_NOT_SEND",
-      MUTEX_ALIAS_DIAG,
+      if by_call { MUTEX_CALL_DIAG + ", but the value may be aliased" } else { MUTEX_ALIAS_DIAG },
       "uniquely owned value or Send",
       ty_to_string(t),
-      "pass a freshly created value or transfer an unaliased local with `move`",
+      if by_call {
+        "do not give this call a part of the guarded value together with it, pass a freshly created value, or do the work in the callback itself"
+      } else {
+        "pass a freshly created value or transfer an unaliased local with `move`"
+      },
     )
     return true
   }
@@ -1307,7 +1319,9 @@ fn ty_nonsend_parts_id(
         }
         None => true
       }
-    _ => false
+    // A `Scope` keeps only what is spawned in it, which is checked there.
+    ITLeaf(k, _) => k != "sc" && !reg_leaf_known(k)
+    ITParam(_) | ITDyn(_) | ITFn(_, _) => true
   }
 }
 
@@ -1358,32 +1372,39 @@ struct MutexReturns {
 fn check_mutex_callback(
   tc : TypeChecker, env : Env, e : Expr, elem : Ty, want : Ty, store~ : MutexStore = MsNone,
 ) -> Ty {
-  let needs_check = !is_send_ty(tc, elem, [])
+  let needs_check = !is_send_ty(tc, elem, []) || (ty_has_unresolved(elem) && !(elem is TError))
   let is_lit = e is EClosure(_, _, _, _)
   match env.region_st {
-    Some(st) => st.last_ret = REG_NONE
+    Some(st) => st.last_ret = None
     None => ()
   }
   env.next_mutex_callback = is_lit && needs_check
   env.next_mutex_store = if env.next_mutex_callback { store } else { MsNone }
-  if needs_check && !is_lit {
-    tc_err(
-      tc, expr_span(e), "E_NOT_SEND",
-      "`Mutex::" + mutex_store_name(store) + "` on a non-Send payload requires a closure literal",
-      "a closure literal, checked against the guarded value", ty_to_string(elem),
-      match store {
-        MsNone => "write the callback in place, `fn(v) { ... }`, and call a named function from it if needed"
-        MsUpdate => "return the guarded parameter or a fresh or uniquely moved value from a closure literal"
-        MsReplace =>
-          "return `(new_value, result)` from a closure literal, where `new_value` is the guarded parameter or a fresh or uniquely moved value"
-      },
-    )
-  }
   env.next_clo_once = is_lit
   let ty = check_expr(tc, env, e, Some(want))
   env.next_clo_once = false
   env.next_mutex_callback = false
   env.next_mutex_store = MsNone
+  if !is_lit {
+    let elem = match ty {
+      TFn(ps, _) if ps.length() == 1 && ty_has_unresolved(elem) && !(ps[0] is TError) && !ty_contains_never(ps[0]) && ty_compat(elem, ps[0]) =>
+        ty_fill_unresolved(elem, ps[0])
+      _ => elem
+    }
+    if !is_send_ty(tc, elem, []) || (ty_has_unresolved(elem) && !(elem is TError)) {
+      tc_err(
+        tc, expr_span(e), "E_NOT_SEND",
+        "`Mutex::" + mutex_store_name(store) + "` on a non-Send payload requires a closure literal",
+        "a closure literal, checked against the guarded value", ty_to_string(elem),
+        match store {
+          MsNone => "write the callback in place, `fn(v) { ... }`, and call a named function from it if needed"
+          MsUpdate => "return the guarded parameter or a fresh or uniquely moved value from a closure literal"
+          MsReplace =>
+            "return `(new_value, result)` from a closure literal, where `new_value` is the guarded parameter or a fresh or uniquely moved value"
+        },
+      )
+    }
+  }
   ty
 }
 
@@ -1481,7 +1502,8 @@ fn check_mutex_store_result(tc : TypeChecker, env : Env, e : Expr, ty : Ty, rets
               let r = reg_of(tc, env, st, es[1])
               let old = !keeps && !escaped && es[1] is EIdent(name, _) && name == rets.param &&
                 env_lookup_depth(env, name) == rets.depth
-              if !(old || r < 0 || ((r & REG_FRESH) != 0 && !reg_shares(st, r, -1))) { rets.takes = false }
+              let taken = match r { Some(x) => (x & REG_FRESH) != 0 && !reg_shares(st, x, -1); None => true }
+              if !(old || taken) { rets.takes = false }
               region_check_replace(tc, env, st, es, keeps)
             }
             _ => ()
@@ -1526,9 +1548,16 @@ fn mutex_param_escaped(env : Env, name : String) -> Bool {
 // says the first may hold (or be) the second. Edges are directed: joining two values in a
 // branch does not make one hold the other. Facts flow along the edges until they settle,
 // so the order of two stores does not matter. `Send` values have no node.
+//
+// What is not known counts as the worst: an expression that nothing was recorded of is an
+// object that code outside the lock can reach, and a type that is not settled is any type.
+//
+// The parameters of a nested closure are whatever its caller passes, so a type says nothing
+// about where they come from. `param_mask` follows what the closure stores into them, and an
+// object that is also part of a lock's value (`owner_mask`) becomes a debt of that closure
+// (`RegDebt`): it is only paid by calls whose other values all come from that lock, or are
+// new and held by nobody outside (`region_feed`).
 
-/// No node: the value is `Send`, or a top-level function.
-let REG_NONE : Int = -1
 /// `escaped_below_depth` of a value no outer place holds.
 let REG_INF : Int = 1000000
 /// A value is referred to as `node * 8 + flags`. Nothing else owns it:
@@ -1556,8 +1585,65 @@ struct RegNode {
   detached : Bool
   /// For a closure literal, the locks its parameters were checked against; else `-1`.
   clo_locks : Int
+  /// Locks whose guarded value it is really part of; `in_lock_mask` also has those that the
+  /// parameter of a closure may only be part of, by its type.
+  mut owner_mask : Int
+  /// Closures (`1 << i` of `RegionState.clos`) that keep it in what a parameter refers to.
+  mut param_mask : Int64
+  /// For a closure, or what holds one: locks (`1 << k`) for which some call of it may pass
+  /// a value from elsewhere, and `REG_FED_NEW`.
+  mut fed : Int
+  /// Index in `RegionState.clos` of the closure literal it is, `REG_CLO_UNKNOWN`, or `-1`.
+  mut clo : Int
+  /// Comes from outside the lock by itself, not through what it holds.
+  mut foreign : Bool
+  /// Its type, interned. While that is not settled, it may be of any.
+  mut ty : Option[Int]
+  /// `REG_WHOLE`, `REG_LITERAL` or `REG_FILLED`.
+  mut filled : Int
   children : Array[Int]
   parents : Array[Int]
+}
+
+/// `fed`: some call may pass a value from outside every lock.
+let REG_FED_OUTSIDE : Int = 0x3FFF_FFFF
+/// `fed`: some call passed a new object, which got what the closure had stored until then.
+let REG_FED_NEW : Int = 0x4000_0000
+/// Closures with a bit of their own in `param_mask`. The rest share the next one.
+let REG_CLO_BITS : Int = 62
+
+///|
+/// A guarded value that a closure leaves in one of its parameters.
+struct RegDebt {
+  lock : Int
+  at : Span
+  mut reported : Bool
+}
+
+///|
+/// A closure literal written inside a lock callback.
+struct RegClo {
+  /// Nodes, types and positions of its parameters that may not be `Send`.
+  params : Array[Int]
+  param_tys : Array[Ty]
+  param_at : Array[Int]
+  debts : Array[RegDebt]
+  /// What it passes to a function that one of its parameters is or holds.
+  given : Array[RegGiven]
+  /// Where its results go, and whether they can hold what it captures.
+  ret : Int
+  mut ret_holds : Bool
+  /// Its node, once its body is checked.
+  mut node : Int
+  /// The call that may pass it a value from elsewhere, for the report.
+  mut call : String
+}
+
+///|
+struct RegGiven {
+  reg : Int
+  ty : Ty
+  value : Expr
 }
 
 ///|
@@ -1567,22 +1653,55 @@ struct RegParts {
 }
 
 ///|
+/// A value that may not be `Send`: its region and its type.
+struct RegVal {
+  at : Int
+  ty : Ty
+}
+
+///|
+/// What is recorded of an expression, once it is checked.
+enum RegExpr {
+  /// It is `Send`, so it has no region.
+  ReSend
+  ReVal(RegVal)
+}
+
+///|
 struct RegionState {
   nodes : Array[RegNode]
   /// Scope depth of the guarded parameter of each held lock, outermost first.
   lock_depths : Array[Int]
   lock_parts : Array[RegParts]
-  /// Region and type of each checked non-`Send` expression, by span base.
-  expr_reg : Map[Int64, Int]
-  expr_ty : Map[Int64, Ty]
-  /// Region of each binding, by `name#depth`.
+  /// The guarded parameter of each, for reports.
+  lock_names : Array[String]
+  clos : Array[RegClo]
+  /// Calls of named functions and `dyn` methods, for `region_ask_calls`.
+  calls : Array[RegCall]
+  /// The closure whose body was checked last.
+  mut last_clo : Int
+  /// Found by `reg_settle` for `region_debts`: closures that left a part of a lock's value in
+  /// a parameter, and closure nodes that got a new `fed`.
+  shared : Array[(Int64, Int)]
+  refed : Array[Int]
+  mut feeding : Bool
+  /// Each checked expression, by span base.
+  exprs : Map[Int64, RegExpr]
+  /// Region of each binding that may not be `Send`, by `name#depth`, once there is one.
   var_reg : Map[String, Int]
   intern : TyIntern
+  /// `reg_parts_of` and `reg_own_slots`, once computed.
+  parts_of : Map[Int, RegParts]
+  slots_of : Map[Int, RegParts]
+  /// Reports made before the callback.
+  errors : Int
+  /// Some node has a type that is not settled.
+  mut untyped : Bool
   /// The identifier just checked was uniquely owned until this use.
   mut ident_unique : Bool
-  /// Where the current lock callback's results go, and those of the last one checked.
-  mut ret : Int
-  mut last_ret : Int
+  /// Where the current callback's results go, and those of the lock callback checked last.
+  mut ret : Option[Int]
+  mut last_ret : Option[Int]
 }
 
 ///|
@@ -1596,6 +1715,13 @@ fn reg_new(st : RegionState, link~ : Bool = false, ext~ : Bool = false, detached
     part: false,
     detached: detached,
     clo_locks: clo_locks,
+    owner_mask: 0,
+    param_mask: 0L,
+    fed: 0,
+    clo: -1,
+    foreign: ext,
+    ty: None,
+    filled: REG_WHOLE,
     children: [],
     parents: [],
   })
@@ -1619,11 +1745,22 @@ fn reg_settle(st : RegionState, work : Array[Int]) -> Bool {
       ) != 0 { ok = false }
       k = k + 1
     }
+    if n.param_mask != 0L && n.owner_mask != 0 { st.shared.push((n.param_mask, n.owner_mask)) }
+    // Calling a closure calls none of those it captures, unless it returns one.
+    let fed = if n.clo >= 0 && !st.clos[n.clo].ret_holds { 0 } else { n.fed }
     for c in (if n.detached { [] } else { n.children }) {
       let cn = st.nodes[c]
-      if n.escaped_below_depth < cn.escaped_below_depth || (n.in_lock_mask & cn.in_lock_mask.lnot()) != 0 {
+      if n.escaped_below_depth < cn.escaped_below_depth || (n.in_lock_mask & cn.in_lock_mask.lnot()) != 0 ||
+        (n.owner_mask & cn.owner_mask.lnot()) != 0 || (n.param_mask & cn.param_mask) != n.param_mask ||
+        (fed & cn.fed.lnot()) != 0 {
         cn.escaped_below_depth = reg_min(cn.escaped_below_depth, n.escaped_below_depth)
         cn.in_lock_mask = cn.in_lock_mask | n.in_lock_mask
+        cn.owner_mask = cn.owner_mask | n.owner_mask
+        cn.param_mask = cn.param_mask | n.param_mask
+        if (fed & cn.fed.lnot()) != 0 {
+          cn.fed = cn.fed | fed
+          if cn.clo >= 0 { st.refed.push(c) }
+        }
         work.push(c)
       }
     }
@@ -1648,7 +1785,7 @@ fn reg_min(a : Int, b : Int) -> Int {
 fn reg_edge(st : RegionState, from : Int, to : Int) -> Bool {
   let f = from / 8
   let t = to / 8
-  if to < 0 || f == t { return true }
+  if f == t { return true }
   let n = st.nodes[f]
   if (to & REG_VIEW) != 0 { n.part = true }
   if !n.children.contains(t) {
@@ -1670,14 +1807,13 @@ fn reg_group(st : RegionState, refs : Array[Int], link~ : Bool = false, detached
 /// A new value made of `refs`. It is as unaliased as they are.
 fn reg_build(st : RegionState, refs : Array[Int]) -> Int {
   let r = reg_group(st, refs)
-  for x in refs { if x >= 0 && (x & (REG_FRESH | REG_LOCAL)) == 0 { return r } }
+  for x in refs { if (x & (REG_FRESH | REG_LOCAL)) == 0 { return r } }
   r | REG_LOCAL
 }
 
 ///|
 /// Visits the nodes a write through `r` may change, or with `all` everything `r` may hold.
 fn reg_each(st : RegionState, r : Int, all : Bool, f : (Int) -> Unit) -> Unit {
-  if r < 0 { return }
   let seen : Map[Int, Bool] = Map([])
   let work = [reg_strip(r)]
   while work.pop() is Some(x) {
@@ -1695,14 +1831,12 @@ fn reg_each(st : RegionState, r : Int, all : Bool, f : (Int) -> Unit) -> Unit {
 ///|
 /// Locks (`1 << k`) the value of `e` may hold a part of.
 fn region_expr_locks(tc : TypeChecker, env : Env, st : RegionState, e : Expr) -> Int {
-  let r = reg_of(tc, env, st, e)
-  if r < 0 { 0 } else { st.nodes[r / 8].borrow_lock_mask }
+  match reg_of(tc, env, st, e) { Some(r) => st.nodes[r / 8].borrow_lock_mask; None => 0 }
 }
 
 ///|
 /// Whether `r` holds an object of a value guarded by one of `locks`, rather than a detached copy.
 fn reg_shares(st : RegionState, r : Int, locks : Int) -> Bool {
-  if r < 0 { return false }
   let n = st.nodes[r / 8]
   if n.detached || (n.borrow_lock_mask & locks) == 0 { return (n.in_lock_mask & locks) != 0 }
   if (n.in_lock_mask & locks) != 0 { return true }
@@ -1719,17 +1853,29 @@ fn reg_shares(st : RegionState, r : Int, locks : Int) -> Bool {
 }
 
 ///|
+/// Whether a value of type `t` can hold nothing that must stay in its lock. One whose type is
+/// not settled yet, such as `None`, may turn out to.
+fn reg_is_send(tc : TypeChecker, st : RegionState, t : Ty) -> Bool {
+  // An expression in error has no type either, but nothing in there is accepted.
+  is_send_ty(tc, t, []) && (!ty_has_unresolved(t) || (t is TError && tc.diagnostics.length() > st.errors))
+}
+
+///|
+/// A type of which nothing is known: that of a type parameter that no code can name.
+fn reg_any_ty() -> Ty {
+  TParam("?")
+}
+
+///|
+/// `t` interned. What is not settled may be of any type.
+fn reg_ty_id(tc : TypeChecker, st : RegionState, t : Ty) -> Int {
+  ty_intern_ty(tc, st.intern, if ty_has_unresolved(t) { reg_any_ty() } else { t }, Map([]))
+}
+
+///|
 /// The non-`Send` types a value of type `t` can hand over: for a function, what it returns.
 fn reg_parts(tc : TypeChecker, st : RegionState, t : Ty) -> RegParts {
-  let ids : Map[Int, Bool] = Map([])
-  let src = match t {
-    TFn(_, r) => r
-    _ => t
-  }
-  let empty : Map[String, Int] = Map([])
-  let opaque = ty_nonsend_parts_id(tc, st.intern, ty_intern_ty(tc, st.intern, src, empty), ids)
-  if t is TFn(_, _) { ids.set(ty_intern_ty(tc, st.intern, t, empty), true) }
-  RegParts::{ ids, opaque }
+  reg_parts_of(tc, st, reg_ty_id(tc, st, t))
 }
 
 ///|
@@ -1783,9 +1929,18 @@ fn reg_slots_id(tc : TypeChecker, intern : TyIntern, id : Int, out : Map[Int, Bo
         }
         None => true
       }
-    ITLeaf("ptr", _) => true
-    ITLeaf(_, _) => false
+    ITLeaf(k, _) => !reg_leaf_known(k)
     _ => true
+  }
+}
+
+///|
+/// Whether a value of the basic type with this key holds nothing but scalars, so that there is
+/// nothing to store in it. A type that is not listed may hold anything.
+fn reg_leaf_known(key : String) -> Bool {
+  match key {
+    "sb" | "b" | "bv" => true
+    _ => false
   }
 }
 
@@ -1800,31 +1955,41 @@ fn reg_parts_meet(a : RegParts, b : RegParts) -> Bool {
 /// Whether code that is given `dst` can leave a `src` (or a part of it) in it. `whole`:
 /// `dst` is passed as `mut`, so it can be replaced itself.
 fn reg_may_hold(tc : TypeChecker, st : RegionState, dst : Ty, src : Ty, whole : Bool) -> Bool {
-  reg_parts_meet(if whole { reg_parts(tc, st, dst) } else { reg_slots(tc, st, dst) }, reg_parts(tc, st, src))
+  let slots = if whole { reg_parts(tc, st, dst) } else { reg_slots(tc, st, dst) }
+  (slots.opaque || slots.ids.length() > 0) && reg_parts_meet(slots, reg_parts(tc, st, src))
 }
 
 ///|
 /// The non-`Send` types that can be stored into a value of type `t` in place.
 fn reg_slots(tc : TypeChecker, st : RegionState, t : Ty) -> RegParts {
   let ids : Map[Int, Bool] = Map([])
-  let empty : Map[String, Int] = Map([])
-  let opaque = reg_slots_id(tc, st.intern, ty_intern_ty(tc, st.intern, t, empty), ids, Map([]))
+  let opaque = reg_slots_id(tc, st.intern, reg_ty_id(tc, st, t), ids, Map([]))
   RegParts::{ ids, opaque }
 }
 
 ///|
-fn region_state_new() -> RegionState {
+fn region_state_new(tc : TypeChecker) -> RegionState {
   RegionState::{
     nodes: [],
     lock_depths: [],
     lock_parts: [],
-    expr_reg: Map([]),
-    expr_ty: Map([]),
+    lock_names: [],
+    clos: [],
+    calls: [],
+    last_clo: -1,
+    shared: [],
+    refed: [],
+    feeding: false,
+    exprs: Map([]),
     var_reg: Map([]),
     intern: ty_intern_new(),
+    parts_of: Map([]),
+    slots_of: Map([]),
+    errors: tc.diagnostics.length(),
+    untyped: false,
     ident_unique: false,
-    ret: REG_NONE,
-    last_ret: REG_NONE,
+    ret: None,
+    last_ret: None,
   }
 }
 
@@ -1834,7 +1999,7 @@ fn region_enter_lock(tc : TypeChecker, env : Env, name : String, t : Ty) -> Unit
   let st = match env.region_st {
     Some(s) => s
     None => {
-      let s = region_state_new()
+      let s = region_state_new(tc)
       env.region_st = Some(s)
       s
     }
@@ -1843,16 +2008,21 @@ fn region_enter_lock(tc : TypeChecker, env : Env, name : String, t : Ty) -> Unit
   if k >= 30 { panic("too many nested `Mutex` callbacks") }
   st.lock_depths.push(env_depth(env) - 1)
   st.lock_parts.push(reg_parts(tc, st, t))
+  st.lock_names.push(name)
   let r = reg_new(st)
+  reg_typed(tc, st, r, t)
   st.nodes[r / 8].in_lock_mask = 1 << k
-  region_bind(tc, env, st, name, r, false)
-  st.ret = reg_new(st, link=true)
+  st.nodes[r / 8].owner_mask = 1 << k
+  region_bind(tc, env, st, name, Some(r), false)
+  st.ret = Some(reg_new(st, link=true))
 }
 
 ///|
 /// Leaves it: the lock is released, so nothing borrows from it any more.
-fn region_leave_lock(env : Env, st : RegionState) -> Unit {
+fn region_leave_lock(tc : TypeChecker, env : Env, st : RegionState) -> Unit {
+  region_ask_calls(tc, st, 1 << (st.lock_depths.length() - 1))
   let _ = st.lock_parts.pop()
+  let _ = st.lock_names.pop()
   let _ = st.lock_depths.pop()
   let k = st.lock_depths.length()
   if k == 0 {
@@ -1862,42 +2032,59 @@ fn region_leave_lock(env : Env, st : RegionState) -> Unit {
   for n in st.nodes {
     n.borrow_lock_mask = n.borrow_lock_mask & (1 << k).lnot()
     n.in_lock_mask = n.in_lock_mask & (1 << k).lnot()
+    n.owner_mask = n.owner_mask & (1 << k).lnot()
   }
 }
 
 ///|
-/// A nested closure may be given any part of a guarded value its parameters can be.
-fn region_bind_closure_params(tc : TypeChecker, env : Env, st : RegionState, params : Array[Param], tys : Array[Ty]) -> Unit {
+/// A nested closure may be given any part of a guarded value its parameters can be, and
+/// anything from outside. Returns its index in `st.clos`; its results go to `st.ret`.
+fn region_enter_closure(tc : TypeChecker, env : Env, st : RegionState, params : Array[Param], tys : Array[Ty]) -> Int {
+  let ret = reg_new(st, link=true)
+  st.ret = Some(ret)
+  let clo = st.clos.length()
+  st.clos.push(RegClo::{
+    params: [], param_tys: [], param_at: [], debts: [], given: [], ret, ret_holds: false, node: -1, call: "",
+  })
   let mut i = 0
   while i < params.length() {
-    if !is_send_ty(tc, tys[i], []) {
+    if !reg_is_send(tc, st, tys[i]) {
       let r = reg_new(st, ext=true)
+      reg_typed(tc, st, r, tys[i])
       let parts = reg_parts(tc, st, tys[i])
       let mut k = 0
       while k < st.lock_parts.length() {
         if reg_parts_meet(parts, st.lock_parts[k]) { st.nodes[r / 8].in_lock_mask = st.nodes[r / 8].in_lock_mask | (1 << k) }
         k = k + 1
       }
-      region_bind(tc, env, st, params[i].name, r, false)
+      let n = st.nodes[r / 8]
+      n.foreign = false
+      n.param_mask = 1L << reg_min(clo, REG_CLO_BITS)
+      st.clos[clo].params.push(r / 8)
+      st.clos[clo].param_tys.push(tys[i])
+      st.clos[clo].param_at.push(i)
+      region_bind(tc, env, st, params[i].name, Some(r), false)
     }
     i = i + 1
   }
+  clo
 }
 
 ///|
 /// Binds the innermost `name`, just defined, to `r`. A `mut` one is a slot of its own.
-fn region_bind(tc : TypeChecker, env : Env, st : RegionState, name : String, r : Int, is_mut : Bool) -> Unit {
+fn region_bind(tc : TypeChecker, env : Env, st : RegionState, name : String, r : Option[Int], is_mut : Bool) -> Unit {
   let b = match env_lookup(env, name) {
     Some(b) => b
     None => return
   }
   let depth = env_lookup_depth(env, name)
   let key = name + "#" + depth.to_string()
-  if (r < 0 && !is_mut) || is_send_ty(tc, b.ty, []) {
-    st.var_reg.set(key, REG_NONE)
+  if reg_is_send(tc, st, b.ty) {
+    st.var_reg.remove(key)
     return
   }
-  let v = if is_mut { reg_group(st, [r], link=true) } else { reg_strip(r) }
+  let held = reg_held(st, r)
+  let v = if is_mut { reg_group(st, [held], link=true) } else { reg_strip(held) }
   st.var_reg.set(key, v)
   let n = st.nodes[v / 8]
   n.escaped_below_depth = reg_min(n.escaped_below_depth, depth)
@@ -1909,7 +2096,7 @@ fn region_bind_expr(tc : TypeChecker, env : Env, name : String, init : Expr, is_
   match env.region_st {
     Some(st) => {
       let r = reg_of(tc, env, st, init)
-      region_bind(tc, env, st, name, if part && r >= 0 { r | REG_VIEW } else { r }, is_mut)
+      region_bind(tc, env, st, name, if part { match r { Some(x) => Some(x | REG_VIEW); None => None } } else { r }, is_mut)
     }
     None => ()
   }
@@ -1924,28 +2111,58 @@ fn region_bind_pattern(tc : TypeChecker, env : Env, p : Pattern, scrut : Expr) -
 }
 
 ///|
-/// Region of a binding. One made before the callback gets its node at its first use.
-fn reg_var(tc : TypeChecker, env : Env, st : RegionState, name : String) -> Int {
+/// Region of a binding or a top-level constant; `None` if it is `Send`. A binding made before
+/// the callback gets its node at its first use.
+fn reg_var(tc : TypeChecker, env : Env, st : RegionState, name : String) -> Option[Int] {
   match env_lookup(env, name) {
     Some(b) => {
+      if reg_is_send(tc, st, b.ty) { return None }
       let depth = env_lookup_depth(env, name)
       let key = name + "#" + depth.to_string()
       match st.var_reg.get(key) {
-        Some(r) => r
+        Some(r) => {
+          reg_learn(tc, st, r, b.ty)
+          Some(r)
+        }
         None => {
-          if is_send_ty(tc, b.ty, []) { return REG_NONE }
           let r = reg_new(st, ext=true)
+          reg_typed(tc, st, r, b.ty)
           st.nodes[r / 8].escaped_below_depth = depth
           st.var_reg.set(key, r)
-          r
+          Some(r)
         }
       }
     }
     None =>
       match tc.consts.get(name) {
-        Some(t) if !is_send_ty(tc, t, []) => reg_top_level(st, name)
-        _ => REG_NONE
+        Some(t) if reg_is_send(tc, st, t) => None
+        _ => Some(reg_top_level(st, name))
       }
+  }
+}
+
+///|
+/// The type of a binding whose value is `r` may have settled since that was made. Gives it to
+/// the containers written out here that had none, such as `None` and `[]`, and to their elements.
+fn reg_learn(tc : TypeChecker, st : RegionState, r : Int, t : Ty) -> Unit {
+  if !st.untyped || (r & REG_VIEW) != 0 || ty_has_unresolved(t) { return }
+  let seen : Map[Int, Bool] = Map([])
+  let work = [(r / 8, t)]
+  while work.pop() is Some((id, ty)) {
+    if seen.contains(id) { continue }
+    seen.set(id, true)
+    let n = st.nodes[id]
+    if n.link {
+      if !n.part { for c in n.children { work.push((c, ty)) } }
+      continue
+    }
+    if n.ty is Some(_) || n.clo != -1 { continue }
+    n.ty = Some(reg_ty_id(tc, st, ty))
+    match ty {
+      TArray(e) | TFixedArray(e) | TImmArray(e) | TOption(e) =>
+        if n.filled == REG_LITERAL { for c in n.children { work.push((c, e)) } }
+      _ => ()
+    }
   }
 }
 
@@ -1955,8 +2172,7 @@ fn reg_top_level(st : RegionState, name : String) -> Int {
   match st.var_reg.get(key) {
     Some(r) => r
     None => {
-      let r = reg_new(st, ext=true)
-      st.nodes[r / 8].escaped_below_depth = -1
+      let r = reg_outside(st)
       st.var_reg.set(key, r)
       r
     }
@@ -1966,41 +2182,92 @@ fn reg_top_level(st : RegionState, name : String) -> Int {
 ///|
 /// `r` without what is known of its owners.
 fn reg_strip(r : Int) -> Int {
-  if r < 0 { r } else { r & (REG_FRESH | REG_LOCAL).lnot() }
+  r & (REG_FRESH | REG_LOCAL).lnot()
 }
 
 ///|
 fn reg_part(r : Int) -> Int {
-  if r < 0 { r } else { reg_strip(r) | REG_VIEW }
+  reg_strip(r) | REG_VIEW
 }
 
 ///|
-/// Region of an expression already checked, or of a place that is only assigned to.
-fn reg_of(tc : TypeChecker, env : Env, st : RegionState, e : Expr) -> Int {
-  match st.expr_reg.get(span_idx_intern_base(tc.span_idx, expr_span(e))) {
-    Some(r) => return r
-    None => ()
+/// The region of a value that is stored somewhere. One that is `Send`, but may be something
+/// else to its new holder (a `dyn`), is a new object there.
+fn reg_held(st : RegionState, r : Option[Int]) -> Int {
+  match r { Some(x) => x; None => reg_new(st) }
+}
+
+///|
+/// Region and type of an expression already checked, or of a place that is only assigned to.
+/// `None`: it is `Send`. One that nothing was recorded of may be anything.
+fn reg_val(tc : TypeChecker, env : Env, st : RegionState, e : Expr) -> Option[RegVal] {
+  match st.exprs.get(span_idx_intern_base(tc.span_idx, expr_span(e))) {
+    Some(ReSend) => None
+    Some(ReVal(v)) => Some(if ty_has_unresolved(v.ty) { RegVal::{ ..v, ty: reg_ty_now(env, e) } } else { v })
+    None =>
+      match e {
+        EIdent(name, _) =>
+          match reg_var(tc, env, st, name) {
+            Some(r) => Some(RegVal::{ at: r, ty: reg_ty_now(env, e) })
+            None => None
+          }
+        EField(obj, _, _) | EIndex(obj, _, _) =>
+          match reg_val(tc, env, st, obj) {
+            Some(v) => Some(RegVal::{ at: reg_part(v.at), ty: reg_any_ty() })
+            None => None
+          }
+        EMutArg(x, _) | ENamedArg(_, _, x, _) | EMove(x, _) => reg_val(tc, env, st, x)
+        // An operator has a `Send` result. In a chain of them only the outermost is recorded.
+        EBinary(_, _, _, _) => None
+        _ => Some(RegVal::{ at: reg_outside(st), ty: reg_any_ty() })
+      }
   }
+}
+
+///|
+/// The type that the variable `e` has by now. Of anything else, or while it is not settled,
+/// any type.
+fn reg_ty_now(env : Env, e : Expr) -> Ty {
   match e {
-    EIdent(name, _) => reg_var(tc, env, st, name)
-    EField(obj, _, _) | EIndex(obj, _, _) => reg_part(reg_of(tc, env, st, obj))
-    EMutArg(x, _) | ENamedArg(_, _, x, _) | EMove(x, _) => reg_of(tc, env, st, x)
-    _ => REG_NONE
+    EIdent(name, _) =>
+      match env_lookup(env, name) {
+        Some(b) if !ty_has_unresolved(b.ty) => b.ty
+        _ => reg_any_ty()
+      }
+    EMutArg(x, _) | ENamedArg(_, _, x, _) | EMove(x, _) => reg_ty_now(env, x)
+    _ => reg_any_ty()
   }
 }
 
 ///|
+/// `reg_val` without the type.
+fn reg_of(tc : TypeChecker, env : Env, st : RegionState, e : Expr) -> Option[Int] {
+  match reg_val(tc, env, st, e) { Some(v) => Some(v.at); None => None }
+}
+
+///|
+/// The regions of those of `es` that may not be `Send`.
 fn reg_refs(tc : TypeChecker, env : Env, st : RegionState, es : Array[Expr]) -> Array[Int] {
   let refs : Array[Int] = []
-  for e in es { refs.push(reg_of(tc, env, st, e)) }
+  for e in es { match reg_of(tc, env, st, e) { Some(r) => refs.push(r); None => () } }
   refs
 }
 
 ///|
-fn reg_tail(tc : TypeChecker, env : Env, st : RegionState, body : Array[Stmt]) -> Int {
+/// The region of what a block evaluates to; `None` too when it never does.
+fn reg_tail(tc : TypeChecker, env : Env, st : RegionState, body : Array[Stmt]) -> Option[Int] {
   match mutex_tail_expr(body) {
     Some(tail) => reg_of(tc, env, st, tail)
-    None => REG_NONE
+    None => None
+  }
+}
+
+///|
+/// The callback or closure being checked may return `r`.
+fn region_returns(st : RegionState, r : Option[Int]) -> Unit {
+  match (st.ret, r) {
+    (Some(ret), Some(x)) => { let _ = reg_edge(st, ret, x) }
+    _ => ()
   }
 }
 
@@ -2008,263 +2275,138 @@ fn reg_tail(tc : TypeChecker, env : Env, st : RegionState, body : Array[Stmt]) -
 /// Records the region of `e`, right after its check.
 fn region_record(tc : TypeChecker, env : Env, st : RegionState, e : Expr, t : Ty) -> Unit {
   let key = span_idx_intern_base(tc.span_idx, expr_span(e))
+  let from = st.nodes.length()
   let unique = st.ident_unique
   st.ident_unique = false
-  if is_send_ty(tc, t, []) {
+  match e {
+    // The error of `x?` is a result of the closure too.
+    ETry(x, _) =>
+      match reg_val(tc, env, st, x) {
+        Some(v) =>
+          if (match v.ty { TOption(_) => false; TResult(_, err) => !reg_is_send(tc, st, err); _ => true }) {
+            region_returns(st, Some(reg_part(v.at)))
+          }
+        _ => ()
+      }
+    _ => ()
+  }
+  if reg_is_send(tc, st, t) {
     match e {
       EMethodCall(obj, m, args, sp) => { let _ = region_method(tc, env, st, obj, m, args, sp, e, t, true) }
       ECall(callee, args, sp) => { let _ = region_call(tc, env, st, callee, args, sp, e, t, true) }
-      EBinary(op, l, r, _) if op == "==" || op == "!=" => region_lock_call(tc, env, st, e, [l, r])
       _ => ()
     }
-    st.expr_reg.set(key, REG_NONE)
+    st.exprs.set(key, ReSend)
     return
   }
   let fresh = env.track_unique && (env.last_expr_fresh || env.last_expr_send_clo)
-  let of = fn(x : Expr) -> Int { reg_of(tc, env, st, x) }
+  let of = fn(x : Expr) -> Int { reg_held(st, reg_of(tc, env, st, x)) }
   let mut r = match e {
-    EIdent(name, _) => {
-      let v = reg_var(tc, env, st, name)
-      if v >= 0 && unique && env_lookup_depth(env, name) >= st.lock_depths[st.lock_depths.length() - 1] { v | REG_LOCAL } else { v }
-    }
+    EIdent(name, _) =>
+      if env_lookup(env, name) is Some(_) {
+        let v = reg_held(st, reg_var(tc, env, st, name))
+        if unique && env_lookup_depth(env, name) >= st.lock_depths[st.lock_depths.length() - 1] { v | REG_LOCAL } else { v }
+      } else if tc.consts.contains(name) {
+        reg_top_level(st, name)
+      } else if t is TFn(_, _) {
+        reg_unknown_fn(st)
+      } else if uniq_is_nullary_variant(tc, env, e, t) {
+        reg_new(st)
+      } else {
+        reg_outside(st)
+      }
     EPath(q, m, sp) =>
       if rm_contains(tc.resolved_method_calls, sp, RM_TAG_CTOR) {
         reg_new(st)
       } else if t is TFn(_, _) && expr_is_named_thread_fn(tc, q, m) {
-        REG_NONE
+        reg_unknown_fn(st)
       } else {
         reg_top_level(st, q + "::" + m)
       }
     // A moved value nobody else holds leaves its binding.
-    EMove(x, _) if fresh && (match of(x) { -1 => false; v => st.nodes[v / 8].borrow_lock_mask == 0 }) => reg_new(st)
+    EMove(x, _) if fresh && st.nodes[of(x) / 8].borrow_lock_mask == 0 => reg_new(st)
     EMove(x, _) | EAs(x, _, _) | ENamedArg(_, _, x, _) | EMutArg(x, _) => reg_strip(of(x))
-    ETry(x, _) | EField(x, _, _) | EIndex(x, _, _) => reg_part(of(x))
+    ETry(x, _) | EField(x, _, _) | EIndex(x, _, _) =>
+      match reg_of(tc, env, st, x) { Some(v) => reg_part(v); None => reg_outside(st) }
     ETuple(es, _) | EArrayLit(es, _) | EDotVariant(_, es, _) => reg_build(st, reg_refs(tc, env, st, es))
     EStructLit(_, spread, fields, _) => {
-      let refs : Array[Int] = []
-      for f in fields { refs.push(of(f.value)) }
+      let es : Array[Expr] = []
+      for f in fields { es.push(f.value) }
       match spread {
-        Some(base) => refs.push(of(base))
+        Some(base) => es.push(base)
         None => ()
       }
-      reg_build(st, refs)
+      reg_build(st, reg_refs(tc, env, st, es))
     }
-    EBlock(body, _) => reg_tail(tc, env, st, body)
-    EIf(_, body, Some(other), _) => reg_group(st, [reg_tail(tc, env, st, body), of(other)], link=true)
+    EBlock(body, _) => reg_either(st, [reg_tail(tc, env, st, body)])
+    EIf(_, body, Some(other), _) => reg_either(st, [reg_tail(tc, env, st, body), reg_of(tc, env, st, other)])
     EMatch(_, arms, _) => {
-      let refs : Array[Int] = []
-      for a in arms { refs.push(of(a.body)) }
-      reg_group(st, refs, link=true)
+      let refs : Array[Option[Int]] = []
+      for a in arms { refs.push(reg_of(tc, env, st, a.body)) }
+      reg_either(st, refs)
     }
     EClosure(params, _, body, sp) => {
       let refs : Array[Int] = []
       for name in closure_cached_capture_names(tc, sp, params, body) {
-        if env_lookup(env, name) is Some(_) { refs.push(reg_var(tc, env, st, name)) }
+        if env_lookup(env, name) is Some(_) {
+          match reg_var(tc, env, st, name) { Some(x) => refs.push(x); None => () }
+        }
       }
       let c = reg_group(st, refs, clo_locks=(1 << st.lock_depths.length()) - 1)
       let n = st.nodes[c / 8]
-      for x in refs {
-        if x >= 0 { n.borrow_lock_mask = n.borrow_lock_mask | st.nodes[x / 8].in_lock_mask }
+      for x in refs { n.borrow_lock_mask = n.borrow_lock_mask | st.nodes[x / 8].in_lock_mask }
+      if st.last_clo >= 0 {
+        n.clo = st.last_clo
+        let clo = st.clos[n.clo]
+        clo.node = c / 8
+        clo.ret_holds = match t { TFn(_, ret) => !reg_is_send(tc, st, ret); _ => true }
+        // The body may have settled what a parameter is.
+        match t {
+          TFn(ps, _) => {
+            for i in 0..<clo.param_at.length() { if clo.param_at[i] < ps.length() { clo.param_tys[i] = ps[clo.param_at[i]] } }
+          }
+          _ => ()
+        }
+        st.last_clo = -1
+      } else {
+        n.clo = REG_CLO_UNKNOWN
       }
       c
     }
-    EMethodCall(obj, m, args, sp) => region_method(tc, env, st, obj, m, args, sp, e, t, fresh)
-    ECall(callee, args, sp) => region_call(tc, env, st, callee, args, sp, e, t, fresh)
-    _ => reg_new(st, ext=!fresh)
+    EMethodCall(obj, m, args, sp) => reg_held(st, region_method(tc, env, st, obj, m, args, sp, e, t, fresh))
+    ECall(callee, args, sp) => reg_held(st, region_call(tc, env, st, callee, args, sp, e, t, fresh))
+    // Every other expression is `Send`, or not known here.
+    _ => reg_outside(st)
   }
-  if r >= 0 && fresh { r = r | REG_FRESH }
-  st.expr_reg.set(key, r)
-  st.expr_ty.set(key, t)
+  region_debts(tc, st, expr_span(e))
+  if r / 8 >= from { reg_typed(tc, st, r, t) } else if e is EIdent(_, _) || e is EPath(_, _, _) { reg_learn(tc, st, r, t) }
+  if fresh { r = r | REG_FRESH }
+  st.exprs.set(key, ReVal(RegVal::{ at: r, ty: t }))
   if tc.track_mg_tys && !(e is EClosure(_, _, _, _)) && reg_holds_fn(tc, st, t) { tc.mg_fn_vals.set(key, true) }
 }
 
 ///|
-/// How the code a call runs is known.
-enum RegCallee {
-  /// A built-in: what it does with its arguments is known.
-  RcBuiltin
-  /// A named function or method: its body is checked, but not for this call.
-  RcNamed
-  /// A function value, or a `dyn Trait` method: it can do anything with its arguments,
-  /// except to values of these locks (it is a closure literal checked in this callback).
-  RcValue(Int)
-}
-
-///|
-fn region_method(
-  tc : TypeChecker, env : Env, st : RegionState, obj : Expr, m : String, args : Array[Expr], sp : Span, e : Expr,
-  t : Ty, fresh : Bool,
-) -> Int {
-  let recv = env.uniq_last_recv_ty
-  let bare = rm_get(tc.resolved_method_calls, sp, RM_TAG_BARE).unwrap_or("")
-  let o = reg_of(tc, env, st, obj)
-  if starts_with_str(bare, "@field::") {
-    return region_args(tc, env, st, args, RcValue(0), o, e, t, fresh)
-  }
-  if !starts_with_str(bare, "__builtin__::") {
-    let es = [if tc_mut_recv_contains(tc, sp) { EMutArg(obj, expr_span(obj)) } else { obj }]
-    for a in args { es.push(a) }
-    return region_args(tc, env, st, es, if recv is TDynTrait(_) { RcValue(0) } else { RcNamed }, REG_NONE, e, t, fresh)
-  }
-  if li_eq_op_method_name(m) { region_lock_call(tc, env, st, e, [obj, args[0]]) }
-  if is_send_ty(tc, t, []) { return REG_NONE }
-  if recv is TMutex(_) && args.length() == 1 && args[0] is EClosure(_, _, _, _) && st.last_ret >= 0 {
-    let r = reg_part(st.last_ret)
-    st.last_ret = REG_NONE
-    return r
-  }
-  // A new container of `Send` keys, or the buffer the builder gives up: no part of `obj`.
-  if fresh && (m == "keys" || m == "take_bytes") { return reg_new(st) }
-  let refs = reg_refs(tc, env, st, args)
-  refs.push(o)
-  if m == "copy" || m == "slice" || m == "concat" || m == "to_array" || m == "to_bytes" || m == "to_imm" {
-    return reg_group(st, refs, detached=fresh)
-  }
-  region_result(st, refs, fresh)
-}
-
-///|
-/// Result of code that may return any part of `refs`, or, without them, a new value.
-fn region_result(st : RegionState, refs : Array[Int], fresh : Bool) -> Int {
-  let kept : Array[Int] = []
-  for r in refs { if r >= 0 { kept.push(reg_part(r)) } }
-  if kept.length() == 0 { reg_new(st, ext=!fresh) } else { reg_group(st, kept, link=true) }
-}
-
-///|
-fn region_call(
-  tc : TypeChecker, env : Env, st : RegionState, callee : Expr, args : Array[Expr], sp : Span, e : Expr, t : Ty,
-  fresh : Bool,
-) -> Int {
-  let mut kind = RcNamed
-  let mut c = REG_NONE
-  match callee {
-    EIdent(name, _) if env_lookup(env, name) is None && !tc.consts.contains(name) =>
-      if !tc.fns.contains(name) && !tc.extern_fns.contains(name) { kind = RcBuiltin }
-    EIdent(name, _) if env_lookup(env, name) is None && tc_is_named_thread_fn(tc, name) => ()
-    EPath(q, m, _) if rm_contains(tc.resolved_method_calls, sp, RM_TAG_CTOR) ||
-      (mg_is_builtin_ty_name(q) && !tc.methods.contains(q + "::" + m)) => kind = RcBuiltin
-    EPath(q, m, _) =>
-      match resolve_alias_pkg(tc, q) {
-        Some(ip) if ip.tc.consts.contains(m) && !tc_is_named_thread_fn(ip.tc, m) => kind = RcValue(0)
-        _ => ()
-      }
-    _ => {
-      c = reg_of(tc, env, st, callee)
-      let mut locks = if c < 0 { 0 } else { -1 }
-      reg_each(st, c, false, fn(id) { locks = locks & int_max(st.nodes[id].clo_locks, 0) })
-      kind = RcValue(locks)
-    }
-  }
-  region_args(tc, env, st, args, kind, c, e, t, fresh)
-}
-
-///|
-/// Type of a checked argument; `TError` for a `Send` one.
-fn region_arg_ty(tc : TypeChecker, st : RegionState, a : Expr) -> Ty {
-  let x = match a { EMutArg(x, _) | ENamedArg(_, _, x, _) => x; _ => a }
-  match st.expr_ty.get(span_idx_intern_base(tc.span_idx, expr_span(a))) {
-    Some(at) => at
-    None => st.expr_ty.get(span_idx_intern_base(tc.span_idx, expr_span(x))).unwrap_or(TError)
-  }
-}
-
-///|
-/// Leaves it to `tc_check_mut_globals_concurrency` whether the code `e` runs can keep the
-/// guarded values among `args` in top-level state.
-fn region_lock_call(tc : TypeChecker, env : Env, st : RegionState, e : Expr, args : Array[Expr]) -> Unit {
-  if !tc.track_mg_tys { return }
-  let refs = reg_refs(tc, env, st, args)
-  let tys : Array[Ty] = []
-  let mut fn_args = 0
-  let mut i = 0
-  while i < args.length() {
-    let t = region_arg_ty(tc, st, args[i])
-    if refs[i] >= 0 && st.nodes[refs[i] / 8].borrow_lock_mask != 0 { tys.push(t) }
-    let x = match args[i] { ENamedArg(_, _, x, _) => x; a => a }
-    if !(x is EClosure(_, _, _, _)) && !(t is TError) && reg_holds_fn(tc, st, t) { fn_args = fn_args | mg_arg_bit(i) }
-    i = i + 1
-  }
-  if tys.length() > 0 {
-    tc.cur_decl_has_mg_boundary = true
-    tc.mg_lock_calls.set(span_idx_intern_base(tc.span_idx, expr_span(e)), MgLockCall::{ call: e, tys, fn_args })
-  }
-}
-
-///|
-/// Checks what a call may do with its arguments, and gives its result a region. `c` is the
-/// region of the called function value.
-fn region_args(
-  tc : TypeChecker, env : Env, st : RegionState, args : Array[Expr], kind : RegCallee, c : Int, e : Expr, t : Ty,
-  fresh : Bool,
-) -> Int {
-  let refs = reg_refs(tc, env, st, args)
-  if kind is RcBuiltin {
-    if is_send_ty(tc, t, []) { return REG_NONE }
-    let mut known = fresh
-    for r in refs { if r >= 0 { known = true } }
-    return if known { reg_build(st, refs) } else { reg_new(st, ext=true) }
-  }
-  let ty_of = fn(a : Expr) -> Ty { region_arg_ty(tc, st, a) }
-  if kind is RcNamed { region_lock_call(tc, env, st, e, args) }
-  let mut i = 0
-  while i < args.length() {
-    if refs[i] >= 0 {
-      let ti = ty_of(args[i])
-      let locks = st.nodes[refs[i] / 8].borrow_lock_mask
-      match kind {
-        RcValue(known) if (locks & known.lnot()) != 0 => {
-          tc_err(
-            tc,
-            expr_span(args[i]),
-            "E_NOT_SEND",
-            "cannot pass this non-Send value from a Mutex callback to a function value or `dyn` method: it could keep the value outside the lock",
-            "Send, or a named function",
-            ty_to_string(ti),
-            "call a named function or a closure written inside the callback, or pass only Send data from the guarded value",
-          )
-          return reg_new(st)
-        }
-        _ => ()
-      }
-      let mut j = 0
-      while j < args.length() {
-        if j != i && refs[j] >= 0 && refs[j] / 8 != refs[i] / 8 &&
-          reg_may_hold(tc, st, ty_of(args[j]), ti, args[j] is EMutArg(_, _)) &&
-          !region_link_store(tc, env, st, refs[j], refs[i], args[i], ti) {
-          return reg_new(st)
-        }
-        j = j + 1
-      }
-    }
-    i = i + 1
-  }
-  if is_send_ty(tc, t, []) { return REG_NONE }
-  if fresh { return reg_new(st) }
-  let parts = reg_parts(tc, st, t)
-  let shared = [c]
-  i = 0
-  while i < args.length() {
-    if refs[i] >= 0 && reg_parts_meet(parts, reg_parts(tc, st, ty_of(args[i]))) { shared.push(refs[i]) }
-    i = i + 1
-  }
-  region_result(st, shared, false)
+/// One of `refs`, the values of the branches that have one that may not be `Send`.
+fn reg_either(st : RegionState, refs : Array[Option[Int]]) -> Int {
+  let some : Array[Int] = []
+  for r in refs { match r { Some(x) => some.push(x); None => () } }
+  if some.length() == 0 { reg_outside(st) } else if refs.length() == 1 { some[0] } else { reg_group(st, some, link=true) }
 }
 
 ///|
 /// `dst` may hold `rhs` (the value of `value`) from now on. Reports `E_NOT_SEND` and returns
 /// false when that would let a guarded value out of its lock, or put a value that someone
 /// else can still reach into one. `slot`: `dst` is a binding being assigned, not changed.
+/// `into`: the objects that may change, when `dst` is given to a function (`reg_given`).
 fn region_link_store(
   tc : TypeChecker, env : Env, st : RegionState, dst : Int, rhs : Int, value : Expr, t : Ty, slot~ : Bool = false,
+  into~ : Option[Array[Int]] = None,
 ) -> Bool {
-  if dst < 0 { return reg_link_store(true, false, false, false, false, false, false) == 0 }
-  let targets : Array[Int] = []
-  if slot { targets.push(dst / 8) } else { reg_each(st, dst, false, fn(id) { targets.push(id) }) }
+  let targets = match into { Some(ids) => ids; None => [] }
+  if into is None { if slot { targets.push(dst / 8) } else { reg_each(st, dst, false, fn(id) { targets.push(id) }) } }
   let mut locks = 0
   if !slot { for id in targets { locks = locks | st.nodes[id].in_lock_mask } }
-  if locks != 0 && !region_check_inward(tc, env, st, locks, rhs, value, t) { return false }
-  if rhs < 0 { return reg_link_store(false, true, false, false, false, false, false) == 0 }
+  if locks != 0 && !region_check_inward(tc, env, st, locks, rhs, value, t, into is Some(_)) { return false }
   let borrow = st.nodes[rhs / 8].borrow_lock_mask
   let mut ok = true
   for id in targets {
@@ -2278,6 +2420,7 @@ fn region_link_store(
     }
   }
   if ok { for id in targets { ok = reg_edge(st, id * 8, rhs) && ok } }
+  region_debts(tc, st, expr_span(value))
   if !ok {
     tc_err(
       tc,
@@ -2294,21 +2437,20 @@ fn region_link_store(
 
 ///|
 /// A value put into a guarded one must come from that same value, or be owned by nobody else.
-fn region_check_inward(tc : TypeChecker, env : Env, st : RegionState, locks : Int, rhs : Int, value : Expr, t : Ty) -> Bool {
+fn region_check_inward(
+  tc : TypeChecker, env : Env, st : RegionState, locks : Int, rhs : Int, value : Expr, t : Ty, by_call : Bool,
+) -> Bool {
   mg_mark_expr_boundary(tc, expr_span(match value { ENamedArg(_, _, x, _) => x; _ => value }), MG_INWARD_LOCK_TAG, 7)
   let fresh = env.last_expr_fresh
   let send_clo = env.last_expr_send_clo
-  if rhs >= 0 {
-    let n = st.nodes[rhs / 8]
-    let same_guard = (locks & (locks - 1)) == 0 && n.borrow_lock_mask == locks && !n.has_external_nonsend
-    if reg_link_store(false, false, false, false, true, same_guard, false) == 0 { return true }
-    env.last_expr_fresh = !reg_shares(st, rhs, -1) && ((rhs & REG_FRESH) != 0 || ((rhs & REG_LOCAL) != 0 && n.borrow_lock_mask == 0))
-    env.last_expr_send_clo = false
-  }
-  let bad = check_mutex_value(tc, env, value, t)
+  let n = st.nodes[rhs / 8]
+  let same_guard = (locks & (locks - 1)) == 0 && n.borrow_lock_mask == locks && !n.has_external_nonsend
+  env.last_expr_fresh = !reg_shares(st, rhs, -1) && ((rhs & REG_FRESH) != 0 || ((rhs & REG_LOCAL) != 0 && n.borrow_lock_mask == 0))
+  env.last_expr_send_clo = false
+  let bad = check_mutex_value(tc, env, value, t, same_guard=same_guard, by_call=by_call)
   env.last_expr_fresh = fresh
   env.last_expr_send_clo = send_clo
-  reg_link_store(false, false, false, false, true, false, !bad) == 0
+  reg_link_store(false, false, false, false, true, same_guard, !bad) == 0
 }
 
 ///|
@@ -2319,13 +2461,16 @@ fn check_mutex_store(tc : TypeChecker, env : Env, dst : Expr, value : Expr, t : 
     Some(st) => st
     None => return
   }
-  if is_send_ty(tc, t, []) { return }
+  if reg_is_send(tc, st, t) { return }
   let d = match dst {
     EIdent(name, _) if assign => reg_var(tc, env, st, name)
     EField(obj, _, _) | EIndex(obj, _, _) if assign => reg_of(tc, env, st, obj)
     _ => reg_of(tc, env, st, dst)
   }
-  let _ = region_link_store(tc, env, st, d, reg_of(tc, env, st, value), value, t, slot=assign && dst is EIdent(_, _))
+  // The type of the place says that it holds no such value: nothing is known of it, then.
+  let to = match d { Some(r) => r; None => reg_outside(st) }
+  let from = reg_held(st, reg_of(tc, env, st, value))
+  let _ = region_link_store(tc, env, st, to, from, value, t, slot=assign && dst is EIdent(_, _))
 }
 
 ///|
@@ -2334,13 +2479,13 @@ fn check_mutex_store(tc : TypeChecker, env : Env, dst : Expr, value : Expr, t : 
 /// and the result holds no part of it, or the new value holds no part of it.
 fn region_check_replace(tc : TypeChecker, env : Env, st : RegionState, es : Array[Expr], keeps : Bool) -> Unit {
   let lock = 1 << (st.lock_depths.length() - 1)
-  let r = reg_of(tc, env, st, es[1])
+  let r = match reg_of(tc, env, st, es[1]) { Some(r) => r; None => return }
   let mut bad = false
   if keeps {
     let ret_shares = (region_expr_locks(tc, env, st, es[1]) & lock) != 0
     bad = reg_check_replace_with_leaf(true, true, false, ret_shares) != 0
   } else {
-    let new_shares = reg_shares(st, reg_of(tc, env, st, es[0]), lock)
+    let new_shares = match reg_of(tc, env, st, es[0]) { Some(v) => reg_shares(st, v, lock); None => false }
     // The stored leaf's freshness was checked when it was visited.
     if reg_check_replace_with_leaf(false, new_shares, true, false) != 0 &&
       !tc_has_diag_at_span_since(tc, 0, expr_span(es[0])) {
@@ -2362,11 +2507,11 @@ fn region_check_replace(tc : TypeChecker, env : Env, st : RegionState, es : Arra
   if bad {
     mutex_ret_err(
       tc, expr_span(es[1]), "replace_with", "", !keeps,
-      match st.expr_ty.get(span_idx_intern_base(tc.span_idx, expr_span(es[1]))) { Some(t) => ty_to_string(t); None => "non-Send" },
+      match reg_val(tc, env, st, es[1]) { Some(v) => ty_to_string(v.ty); None => "non-Send" },
     )
     return
   }
-  let _ = reg_edge(st, st.ret, r)
+  region_returns(st, Some(r))
 }
 
 ///|
