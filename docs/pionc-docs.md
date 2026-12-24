@@ -292,7 +292,7 @@ Invalid ranges panic before reading. Linear worst case (Two-Way). Bytes variants
 `--json`: `code`, `fixit`, `edits`. `--fix` applies `"machine"`, leaves `"maybe"` in output. `--include-tests` checks `*_test.pion` as `pionc test` does (with `[dev-dependencies]`), else `unchecked_test_files` counts them. `--server` rejects `--fix`, `--jobs` and `--json`.
 
 ### lint | - | §5.6 | pionc lint
-20 mandatory `L_*` rules plus diagnostic-only opt-in `--rule L_DEBUG_ASSERT_IN_TEST` (no `"machine"` edit). `--fix` applies `"machine"` edits from mandatory rules (e.g. `L_MAP_KEYS_LENGTH`). `--fix --wrap-unsafe` also wraps unguarded operations in lexical unsafe blocks. See `docs/diagnostics.md`.
+20 mandatory `L_*` rules plus diagnostic-only opt-in `--rule L_DEBUG_ASSERT_IN_TEST` (no `"machine"` edit). `--fix` applies `"machine"` edits from mandatory rules (e.g. `L_MAP_KEYS_LENGTH`). `--fix --wrap-unsafe` applies no other edit: it wraps unguarded operations in lexical unsafe blocks and lists the errors left to fix by hand. See `docs/diagnostics.md`.
 
 ### audit | unsafe,trust | §5.6.1 | pionc audit
 Reports unsafe operations and trust boundaries per package and file. `--json` emits structured counts and locations. `--workspace`, `--include-tests` and `--include-deps` expand the report.
