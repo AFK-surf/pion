@@ -1,62 +1,47 @@
 name: ev-macos
-on:
-  push:
-    branches: [ci/ev-macos-bootstrap]
-permissions:
-  contents: read
+on: { push: { branches: [ci/ev-macos-bootstrap] } }
+permissions: { contents: read, actions: read }
 jobs:
   ev:
-    name: abc ${{ matrix.n }}
     runs-on: macos-15
-    timeout-minutes: 16
-    strategy:
-      fail-fast: false
-      max-parallel: 3
-      matrix:
-        n: [0, 1, 2, 3]
-    env:
-      MACOSX_DEPLOYMENT_TARGET: "12.0"
-      PION_EMBED_GIT_REV: "1"
-      PION_REQUIRE_SANITIZERS: "1"
-      PION_SKIP_QBE_BUILD: "1"
+    timeout-minutes: 14
+    strategy: { fail-fast: false, matrix: { n: [0, 1] } }
+    name: trace ${{ matrix.n }}
+    env: { PION_REQUIRE_SANITIZERS: 1, GH_TOKEN: "${{ github.token }}" }
     steps:
-      - run: |
-          touch "$RUNNER_TEMP/.metadata_never_index" 2>/dev/null || true
-          sudo -n -b mdutil -a -i off >/dev/null 2>&1 </dev/null || true
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with: { persist-credentials: false, path: ev }
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - run: sudo -n -b mdutil -a -i off >/dev/null 2>&1 </dev/null || true
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with: { persist-credentials: false, path: base, ref: d2b5d709b2e71bad9d6bff8b140c28fdd7de6698 }
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with: { persist-credentials: false, path: a, ref: d2b5d709b2e71bad9d6bff8b140c28fdd7de6698 }
-      - name: build
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with: { persist-credentials: false, path: ev }
+      - run: gh run download 51679725587 -R "$GITHUB_REPOSITORY" -n out-macos-arm64 -D dl && tar -xf dl/out-macos.tar -C base && ls base/out | head -40
+      - name: trace
         run: |
-          (cd a && git apply ../ev/a.patch && git diff --stat)
-          p=/opt/homebrew/bin:/usr/bin:/bin:$PATH; d=$(PATH=$p; dirname "$(xcrun --find clang)")
-          PATH="$d:$p" SDKROOT="$(xcrun --show-sdk-path)"; export PATH SDKROOT
-          for v in base a; do (cd $v; sh scripts/build-qbe.sh "$PWD/out/qbe"; sh scripts/build-qbe-san.sh "$PWD/out/qbe-san"); done
-          cc -O1 ev/scripts/ev-exc.c -o "$RUNNER_TEMP/exc"; sysctl hw.ncpu hw.memsize
-      - name: measure
-        run: |
-          bad=0
-          case ${{ matrix.n }} in
-            0) order="base a a base base a" ;;
-            1) order="a base base a a base" ;;
-            2) order="base a base a a base" ;;
-            3) order="a base a base base a" ;;
-          esac
-          (cd a && time sh scripts/test-no-crash-report.sh)
-          k=0
-          for v in $order; do
-            k=$((k+1)); w=env; d=$v; [ $v = ab ] && { w="$RUNNER_TEMP/exc"; d=a; }
-            find $d/out -mindepth 1 -maxdepth 1 ! -name 'qbe*' -exec rm -rf {} +
-            # the reports of the run before must not be written during this one
-            for i in $(seq 1 40); do pgrep -x ReportCrash >/dev/null || break; c1=$(ps -Ao time=,comm= | grep ReportCrash); sleep 0.5; [ "$c1" = "$(ps -Ao time=,comm= | grep ReportCrash)" ] && break; done
-            echo "[EV] begin $k $v"
-            python3 ev/scripts/ev-mem.py "$k-$v" & sp=$!
-            t=$(python3 -c 'import time;print(time.time())'); r=0
-            (cd $d; "$w" sh scripts/verify-all.sh --bootstrap-only) || r=$?
-            echo "[EV] end $k $v rc=$r wall=$(python3 -c "import time;print('%.1f'%(time.time()-$t))")"; [ $r = 0 ] || bad=1
-            kill "$sp" || true; wait "$sp" || true
-          done
-          exit $bad
+          set +e; mkdir -p log; L="$PWD/log"; EV="$PWD/ev/scripts"; cd base
+          P2="$PWD/out/pionc2"
+          bash "$EV/ev-exec.sh"
+          alone() { n=$1; shift; python3 "$EV/ev-daemons.py" "$n" & d=$!; sleep 1
+            t=$(python3 -c 'import time;print(time.time())')
+            env "$@" 2>&1 | python3 -u "$EV/ev-ts.py" > "$L/$n.txt"
+            echo "[EV] $n wall=$(python3 -c "import time;print('%.1f'%(time.time()-$t))")"; kill $d; wait $d; }
+          alone p144-1 PION_SHARD=1/4 PION_RT_LIB="$PWD/out/libpionrt.a" PION_QBE="$PWD/out/qbe" sh -x tests/e2e/p144_unit_chunk_action_cache/run_e2e.sh "$P2"
+          alone norun PION_RT_LIB="$PWD/out/libpionrt.a" PION_QBE="$PWD/out/qbe" sh -x tests/e2e/test_norun_and_dep_cache/run_e2e.sh "$P2"
+          alone p29a PION_RT_LIB="$PWD/out/libpionrt.a" PION_QBE="$PWD/out/qbe" sh -x tests/e2e/p29a_multi_target/run_e2e.sh "$P2"
+          # the whole shard, these two traced in place
+          cp scripts/verify-all.sh /tmp/va.sh
+          python3 - "$EV" "$L" <<'PY'
+          import re,sys
+          ev,L=sys.argv[1:]; p='scripts/verify-all.sh'; s=open(p).read()
+          for k,n in (('PION_SHARD=1/4 sh "$ROOT_DIR/tests/e2e/p144_unit_chunk_action_cache/run_e2e.sh" "$PIONC2"  # shard 2','p144'),('sh "$ROOT_DIR/tests/e2e/test_norun_and_dep_cache/run_e2e.sh" "$PIONC2"  # shard 2','norun')):
+              assert k in s
+              c=k.replace('sh "$ROOT','sh -x "$ROOT').replace('  # shard 2','')
+              s=s.replace(k,"{ %s; } 2>&1 | python3 -u %s/ev-ts.py > %s/pool-%s.txt  # shard 2"%(c,ev,L,n))
+          open(p,'w').write(s)
+          PY
+          python3 "$EV/ev-daemons.py" shard2 & d=$!
+          sh scripts/verify-all.sh --e2e-only --shard 2/3 > "$L/shard2.txt" 2>&1; echo "[EV] shard2 rc=$? $(grep 'run-e2e-parallel: .*wall' "$L/shard2.txt")"; kill $d; wait $d
+          grep -E '^\[FAIL\]' "$L/shard2.txt"; tail -3 "$L/p144-1.txt" "$L/norun.txt" "$L/p29a.txt"
+          exit 0
+      - if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with: { name: "ev-${{ matrix.n }}", path: log }
