@@ -13,6 +13,10 @@ extern "C" fn c_group_private() -> Int = "pion_os_e2e_group_private"
 extern "C" fn c_group_info(which : Int) -> Int = "pion_os_e2e_group_info"
 extern "C" fn c_signal_group(sig : Int) -> Int = "pion_os_e2e_signal_group"
 
+extern "C" fn c_run_bare(how : Ptr) -> Int = "pion_os_e2e_run_bare"
+
+extern "C" fn c_close_stdin() -> Unit = "pion_os_e2e_close_stdin"
+
 fn hex(b : Bytes) -> String {
   let digits = "0123456789abcdef".to_bytes()
   let sb = StringBuilder()
@@ -103,6 +107,9 @@ fn finish(w : World, c : proc::Child) -> Int {
   proc::child_close(w, c)
   code
 }
+
+/// Exit code of `no-stdin` when the readers returned None, Err and Err.
+let NO_STDIN_OK : Int = 77
 
 /// Runs a child mode with no stdin and returns (stdout, exit code).
 fn run_self(w : World, args : Array[String], opts : proc::SpawnOptions) -> (String, Int) {
@@ -209,6 +216,63 @@ fn mixed_input() -> String {
   sb.to_string()
 }
 
+fn repeated(c : String, n : Int) -> String {
+  let sb = StringBuilder()
+  for _ in 0..<n {
+    sb.write_string(c)
+  }
+  sb.to_string()
+}
+
+let READERS_LINES : Int = 8000
+
+/// Line `i` of the shared-stdin case; every 1000th is longer than the runtime's
+/// stdin buffer.
+fn reader_line(i : Int) -> String {
+  i.to_string() + ":" + repeated((i % 10).to_string(), if i % 1000 == 999 { 50000 } else { i % 90 })
+}
+
+/// Runs a child mode with `input` as its stdin and returns its stdout.
+fn run_fed(w : World, args : Array[String], input : String) -> String {
+  let argv = [self_exe(w)]
+  for a in args {
+    argv.push(a)
+  }
+  let oo = { ..proc::output_options(), stdin: proc::Stdio::Pipe, stdin_data: input.to_bytes(), timeout_ms: 20000 }
+  match proc::output(w, argv, proc::spawn_options(), oo) {
+    Ok(o) => {
+      check(o.status is proc::ExitStatus::Exited(0), args[0] + " exit; stderr: " + o.stderr.to_string())
+      o.stdout.to_string().replace("\r", "")
+    }
+    Err(e) => panic(args[0] + ": " + e.message)
+  }
+}
+
+/// A child whose other thread waits in `reader` after `sent` arrived must still
+/// leave through `os::exit` with its code.
+fn exits_while_reading(w : World, reader : String, sent : String) -> Unit {
+  let what = "exit while a thread is in " + reader + " (sent '" + sent + "')"
+  let c = spawn_self(w, ["exit-reading", reader], proc::spawn_options())
+  if sent.length() > 0 {
+    match proc::child_write_stdin(w, c, sent.to_bytes()) {
+      Ok(_) => ()
+      Err(e) => check(false, what + ": write stdin: " + e.message)
+    }
+  }
+  let r = proc::child_wait_timeout(w, c, 5000)
+  if !(r is Ok(Some(_))) {
+    let _ = proc::child_kill_tree(w, c)
+    let _ = proc::child_wait(w, c)
+  }
+  proc::child_close_stdin(w, c)
+  proc::child_close(w, c)
+  match r {
+    Ok(Some(st)) => check(st is proc::ExitStatus::Exited(42), what + ": wrong exit status")
+    Ok(None) => check(false, what + ": timed out")
+    Err(e) => check(false, what + ": wait: " + e.message)
+  }
+}
+
 fn dir_line(name : String, r : Result[String, ioerr::IoError]) -> String {
   match r {
     Ok(d) => name + "=" + d
@@ -297,34 +361,48 @@ fn drive_cli(w : World) -> Unit {
   check(exit_out == "p1;raw;bw;", "exit-flush output: " + exit_out)
   check(exit_code == 42, "exit-flush code " + exit_code.to_string())
 
-  // 13b. exit must not deadlock while another thread is blocked in stdin_read.
-  let sbc = spawn_self(w, ["stdin-exit-blocked"], proc::spawn_options())
-  match proc::child_wait_timeout(w, sbc, 5000) {
-    Ok(Some(proc::ExitStatus::Exited(n))) => {
-      proc::child_close_stdin(w, sbc)
-      proc::child_close(w, sbc)
-      check(n == 42, "stdin-exit-blocked exit " + n.to_string())
-    }
-    Ok(Some(proc::ExitStatus::Signaled(s))) => {
-      proc::child_close_stdin(w, sbc)
-      proc::child_close(w, sbc)
-      check(false, "stdin-exit-blocked signaled " + s.to_string())
-    }
-    Ok(None) => {
-      let _ = proc::child_kill_tree(w, sbc)
-      let _ = proc::child_wait(w, sbc)
-      proc::child_close_stdin(w, sbc)
-      proc::child_close(w, sbc)
-      check(false, "stdin-exit-blocked timed out")
-    }
-    Err(e) => {
-      let _ = proc::child_kill_tree(w, sbc)
-      let _ = proc::child_wait(w, sbc)
-      proc::child_close_stdin(w, sbc)
-      proc::child_close(w, sbc)
-      check(false, "stdin-exit-blocked wait: " + e.message)
+  // 13b. exit must not deadlock while another thread waits for input, in each
+  // reader, before a line and in the middle of one.
+  exits_while_reading(w, "stdin_read", "")
+  exits_while_reading(w, "read_all", "")
+  exits_while_reading(w, "read_line", "")
+  exits_while_reading(w, "read_line", "half a line")
+
+  // 13c. io_read_line: line ends, NUL, lines longer than its buffer, a last line
+  // without a newline, and every reader at the end of input.
+  let edge = "a\u{0}b\r\n\r\n\nx \n\u{1a}\u{1a}y\n" + repeated("q", 40000) + "\r\n" + repeated("r", 100000) + "\n" + "tail\r"
+  let want_edge = StringBuilder()
+  for l in ["a\u{0}b", "", "", "x ", "\u{1a}\u{1a}y", repeated("q", 40000), repeated("r", 100000), "tail"] {
+    want_edge.write_string(stdin_digest(l.to_bytes()) + "\n")
+  }
+  want_edge.write_string("end end end 0\n")
+  let got_edge = run_fed(w, ["lines"], edge)
+  check(got_edge == want_edge.to_string(), "read_line edges:\n" + got_edge)
+
+  // 13d. What io_read_line reads ahead reaches the other two readers unchanged.
+  let raw_rest = "\r\n\u{0}\u{1a}\r\nmore\r\n\u{1a}"
+  for reader in ["read_all", "stdin_read"] {
+    let got_rest = run_fed(w, ["line-then", reader], "first\r\n" + raw_rest)
+    check(got_rest == "first " + stdin_digest(raw_rest.to_bytes()) + "\n", "read_line, then " + reader + ": " + got_rest)
+  }
+
+  // 13e. No standard input at all: nothing to read, and no crash.
+  if win {
+    for how in ["none", "closed"] {
+      let code = unsafe { c_run_bare(how.as_cstr()) }
+      check(code == NO_STDIN_OK, "readers with stdin " + how + ": exit " + code.to_string())
     }
   }
+
+  // 13f. Four threads share stdin: each line arrives once, whole.
+  let many = StringBuilder()
+  let mut index_sum = 0
+  for i in 0..<READERS_LINES {
+    many.write_string(reader_line(i) + "\n")
+    index_sum = index_sum + i
+  }
+  let got_many = run_fed(w, ["readers"], many.to_string())
+  check(got_many == READERS_LINES.to_string() + " " + index_sum.to_string() + " torn 0\n", "concurrent read_line: " + got_many)
 
   // 14. Known directories with the variables set and unset.
   let set_opts = proc::spawn_options()
@@ -930,20 +1008,105 @@ pub fn main(w : World) -> Int {
     io_println(w, "NOT REACHED")
     return 1
   }
-  if mode == "stdin-exit-blocked" {
-    // Wait until the reader thread is about to block inside stdin_read (pipe
-    // stays open and silent), then call exit() without waiting for it.
+  if mode == "exit-reading" {
+    // The reader thread says when it is about to wait for input (the pipe stays
+    // open and silent), then this thread exits without waiting for it.
     let started : Channel[Int] = Channel::new(1)
+    let reader = args[2]
     scope(w, fn(s : Scope) -> Unit {
       spawn(s, fn() -> Unit {
         let _ = started.send(1)
-        let _ = os::stdin_read(w, 64)
+        if reader == "read_line" {
+          let _ = io_read_line(w)
+        } else if reader == "read_all" {
+          let _ = os::stdin_read_all_bytes(w)
+        } else {
+          let _ = os::stdin_read(w, 64)
+        }
       })
       let _ = started.recv()
       sleep_ms(w, 80)
       os::exit(w, 42)
     })
     return 1
+  }
+  if mode == "lines" {
+    while true {
+      match io_read_line(w) {
+        Some(l) => io_println(w, stdin_digest(l.to_bytes()))
+        None => break
+      }
+    }
+    let line = if io_read_line(w) is None { "end" } else { "more" }
+    let chunk = match os::stdin_read(w, 9) {
+      Ok(None) => "end"
+      _ => "more"
+    }
+    let line2 = if io_read_line(w) is None { "end" } else { "more" }
+    let rest = match os::stdin_read_all_bytes(w) {
+      Ok(b) => b.length()
+      Err(_) => -1
+    }
+    io_println(w, line + " " + chunk + " " + line2 + " " + rest.to_string())
+    return 0
+  }
+  if mode == "line-then" {
+    let first = io_read_line(w).unwrap_or("none")
+    let sb = StringBuilder()
+    if args[2] == "read_all" {
+      match os::stdin_read_all_bytes(w) {
+        Ok(b) => sb.write_string(b.to_string())
+        Err(e) => panic("stdin_read_all_bytes: " + e.message)
+      }
+    } else {
+      while true {
+        match os::stdin_read(w, 5) {
+          Ok(Some(b)) => sb.write_string(b.to_string())
+          Ok(None) => break
+          Err(e) => panic("stdin_read: " + e.message)
+        }
+      }
+    }
+    io_println(w, first + " " + stdin_digest(sb.to_string().to_bytes()))
+    return 0
+  }
+  if mode == "no-stdin" {
+    if args[2] == "closed" { unsafe { c_close_stdin() } }
+    let line = if io_read_line(w) is None { 1 } else { 0 }
+    let chunk = if os::stdin_read(w, 9) is Err(_) { 2 } else { 0 }
+    let rest = if os::stdin_read_all_bytes(w) is Err(_) { 4 } else { 0 }
+    return NO_STDIN_OK - 7 + line + chunk + rest
+  }
+  if mode == "first-line" {
+    io_println(w, io_read_line(w).unwrap_or("none"))
+    return 0
+  }
+  if mode == "readers" {
+    let count = AtomicInt::new(0)
+    let sum = AtomicInt::new(0)
+    let torn = AtomicInt::new(0)
+    scope(w, fn(s : Scope) -> Unit {
+      for _ in 0..<4 {
+        spawn(s, fn() -> Unit {
+          while true {
+            match io_read_line(w) {
+              Some(l) => {
+                let i = l.slice(0, l.index_of(":").max(0)).to_int().unwrap_or(-1)
+                if i < 0 || l != reader_line(i) {
+                  let _ = torn.fetch_add(1)
+                } else {
+                  let _ = count.fetch_add(1)
+                  let _ = sum.fetch_add(i)
+                }
+              }
+              None => break
+            }
+          }
+        })
+      }
+    })
+    io_println(w, count.load().to_string() + " " + sum.load().to_string() + " torn " + torn.load().to_string())
+    return 0
   }
   if mode == "dirs" {
     io_println(w, dir_line("home", os::home_dir(w)))

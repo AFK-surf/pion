@@ -368,6 +368,7 @@ void     pion_world_print(void *w, void *s);
 void     pion_world_println(void *w, void *s);
 void     pion_world_eprintln(void *w, void *s);
 void*    pion_world_read_line(void *w, int32_t *ok_out);
+int64_t  pion_world_stdin_read(void *buf, int64_t max, int32_t sticky); /* 0 < max <= INT_MAX, not checked */
 void*    pion_world_fs_read(void *w, void *path_str, int32_t *ok_out);
 void*    pion_world_fs_read_strict(void *w, void *path_str, int32_t as_bytes, int32_t *status_out);
 int32_t  pion_world_fs_write(void *w, void *path_str, void *content_str);

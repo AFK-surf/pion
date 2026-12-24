@@ -16,6 +16,7 @@
 #include <errno.h>
 #include <signal.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <unistd.h>
 
 /* 0 = this process leads its own group now, else the setpgid errno. */
@@ -52,3 +53,11 @@ int32_t pion_os_e2e_signal_group(int32_t sig) {
     if (!pion_os_e2e_group_private()) return -2;
     return kill(0, sig) == 0 ? 0 : -1;
 }
+
+/* Windows only; run_e2e.sh covers a closed stdin here. */
+int32_t pion_os_e2e_run_bare(const char *how) {
+    (void)how;
+    return -1;
+}
+
+void pion_os_e2e_close_stdin(void) { fclose(stdin); }

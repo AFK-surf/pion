@@ -448,8 +448,7 @@ PION_MINSIZE void pion_debug_assert(int32_t cond, void *msg_str, const char *fil
 /* Optional allocator overrides for runtime-owned allocations (slab chunks,
  * large RC objects, container backings, drop queues, scope/channel internals,
  * and internal I/O scratch). FFI raw pointers (`pion_ptr_alloc`/`pion_ptr_free`)
- * and libc-allocated buffers (`getline`) intentionally stay on libc so host C
- * pointers are never freed across allocators. All four macros must be defined
+ * intentionally stay on libc so host C pointers are never freed across allocators. All four macros must be defined
  * together; pass `-include <hdr>` or `-DPION_RT_ALLOC_HEADER='"<hdr>"'` for
  * their declarations. */
 #ifdef PION_RT_ALLOC_HEADER
@@ -6958,46 +6957,123 @@ PION_MINSIZE void pion_world_eprintln(void *w_ptr, void *s_ptr) {
     pion_write_stream(s_ptr, 3);
 }
 
+/* Standard input: one buffer over fd 0 for `io_read_line` and std/os's readers, not
+ * libc's `stdin`. A reader waits in read() holding the lock that guards the buffer;
+ * were it the lock of a FILE, exit() on another thread would wait for it too (libc
+ * locks every FILE to flush or rewind it), until input that may never come. */
+#define PION_STDIN_CAP 32768
+static struct {
+    char *buf; /* allocated by the first read_line */
+    size_t pos, len;
+    int eof; /* seen; -1: exit() has put the input back, and nothing reads it again */
+#ifdef _WIN32
+    SRWLOCK mu;
+} g_stdin = {.mu = SRWLOCK_INIT};
+#else
+    pthread_mutex_t mu;
+} g_stdin = {.mu = PTHREAD_MUTEX_INITIALIZER};
+
+/* What libc's exit() does for `stdin`: a seekable input goes back to the first byte
+ * the program did not take, where the next process of `(a; b) < file` starts. A
+ * reader holding the lock may never return, so this never waits for it. */
+static PION_MINSIZE void pion_stdin_unread(void) {
+    if (pthread_mutex_trylock(&g_stdin.mu)) return;
+    if (g_stdin.pos < g_stdin.len) (void)lseek(0, -(off_t)(g_stdin.len - g_stdin.pos), SEEK_CUR);
+    g_stdin.pos = g_stdin.len;
+    g_stdin.eof = -1;
+    pthread_mutex_unlock(&g_stdin.mu);
+}
+#endif
+
+/* One read of fd 0, with the lock held: > 0 bytes, 0 at the end, -1 (errno).
+ * `sticky`: remember an end, as libc does, so that a terminal's Ctrl+D is not asked
+ * for twice (the Windows CRT does ask again).
+ * Windows reads binary: in text mode the CRT would drop `\r`s and stop at a Ctrl+Z
+ * byte in what is buffered here for every reader. Only read_line on a console stays
+ * in text mode, where a Ctrl+Z that starts a line ends the input. */
+static PION_NOINLINE PION_MINSIZE int64_t pion_stdin_fill(void *buf, size_t max, int32_t sticky) {
+#ifdef _WIN32
+    (void)sticky;
+    int fd = _fileno(stdin); /* negative: started without one, or it was closed */
+    if (fd < 0) {
+        errno = EBADF;
+        return -1;
+    }
+    if (buf != g_stdin.buf || !_isatty(fd)) (void)_setmode(fd, _O_BINARY);
+    return _read(fd, buf, (unsigned)max);
+#else
+    if (g_stdin.eof < 0) return 0;
+    ssize_t n;
+    do {
+        n = read(0, buf, max);
+    } while (n < 0 && errno == EINTR);
+    if (n > 0) g_stdin.eof = 0;
+    if (n == 0 && sticky) g_stdin.eof = 1;
+    return n;
+#endif
+}
+
+/* For std/os: 1..max bytes into `buf`, buffered ones first, else one read; 0 at the
+ * end, -1 on an error (errno). With `sticky`, an end already seen is not read past.
+ * The caller keeps 0 < max <= INT_MAX. */
+PION_MINSIZE int64_t pion_world_stdin_read(void *buf, int64_t max, int32_t sticky) {
+    pion_mu_lock(&g_stdin.mu);
+    int64_t n = (int64_t)(g_stdin.len - g_stdin.pos);
+    if (n > 0) {
+        if (n > max) n = max;
+        memcpy(buf, g_stdin.buf + g_stdin.pos, (size_t)n);
+        g_stdin.pos += (size_t)n;
+    } else if (!(sticky && g_stdin.eof)) {
+        n = pion_stdin_fill(buf, (size_t)max, sticky);
+    }
+    pion_mu_unlock(&g_stdin.mu);
+    return n;
+}
+
 PION_MINSIZE void *pion_world_read_line(void *w_ptr, int32_t *ok_out) {
     (void)w_ptr;
-#ifdef _WIN32
-    size_t cap = 128;
-    size_t len = 0;
-    char *line = (char *)PION_RT_MALLOC(cap);
-    if (!line) goto fail;
-    int ch;
-    while ((ch = fgetc(stdin)) != EOF) {
-        if (len + 1 >= cap) {
-            cap *= 2;
-            char *nl = (char *)PION_RT_REALLOC(line, cap);
-            if (!nl) goto fail;
-            line = nl;
-        }
-        line[len++] = (char)ch;
-        if (ch == '\n') break;
-    }
-    if (len == 0 && ch == EOF) goto fail;
-    if (len > 0 && line[len - 1] == '\n') len--;
-    if (len > 0 && line[len - 1] == '\r') len--;
-    void *out = pion_str_from_cstr(line, (int64_t)len);
-    pion_rt_free(line);
-    if (ok_out) *ok_out = 1;
-    return out;
-fail:
-    pion_rt_free(line);
-    if (ok_out) *ok_out = 0;
-    return pion_empty_str();
-#else
-    char *line = NULL;
-    size_t cap = 0;
-    ssize_t n = getline(&line, &cap, stdin);
-    if (ok_out) *ok_out = (n >= 0);
-    if (n > 0 && line[n - 1] == '\n') n--;
-    if (n > 0 && line[n - 1] == '\r') n--;
-    void *out = pion_str_from_cstr(n > 0 ? line : "", n > 0 ? (int64_t)n : 0);
-    free(line); /* libc getline buffer: must use libc free */
-    return out;
+    char *acc = NULL; /* a line that spans reads; one inside the buffer is not copied */
+    size_t n = 0, cap = 0;
+    const char *line = "", *nl = NULL;
+    pion_mu_lock(&g_stdin.mu);
+    if (!g_stdin.buf) {
+        g_stdin.buf = (char *)PION_RT_MALLOC(PION_STDIN_CAP);
+        if (!g_stdin.buf) pion_oom();
+#ifndef _WIN32
+        atexit(pion_stdin_unread);
 #endif
+    }
+    while (!nl) {
+        if (g_stdin.pos == g_stdin.len) {
+            int64_t got = g_stdin.eof ? 0 : pion_stdin_fill(g_stdin.buf, PION_STDIN_CAP, 1);
+            if (got <= 0) break; /* a last line without '\n', or none */
+            g_stdin.pos = 0;
+            g_stdin.len = (size_t)got;
+        }
+        const char *p = g_stdin.buf + g_stdin.pos;
+        size_t take = g_stdin.len - g_stdin.pos;
+        nl = (const char *)memchr(p, '\n', take);
+        if (nl) take = (size_t)(nl - p);
+        g_stdin.pos += take + (nl != NULL);
+        if (nl && !acc) {
+            line = p;
+        } else {
+            if (n + take > cap) {
+                cap = 2 * (n + take);
+                acc = (char *)PION_RT_REALLOC(acc, cap);
+                if (!acc) pion_oom();
+            }
+            memcpy(acc + n, p, take);
+            line = acc;
+        }
+        n += take;
+    }
+    if (ok_out) *ok_out = nl || n;
+    if (n && line[n - 1] == '\r') n--;
+    void *out = pion_str_from_cstr(line, (int64_t)n);
+    pion_mu_unlock(&g_stdin.mu);
+    pion_rt_free(acc);
+    return out;
 }
 
 /* Kept in core: pion_chan_recv_impl calls it for timed waits. */

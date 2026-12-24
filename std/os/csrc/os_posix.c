@@ -41,7 +41,7 @@
 #include <malloc.h> /* mallopt, malloc_trim */
 #endif
 #if !defined(__APPLE__)
-#include <stdio_ext.h> /* __fpurge; musl / Android 34+: __freadahead */
+#include <stdio_ext.h> /* __fpurge */
 #endif
 
 #include "pion_ioerr.h"
@@ -202,8 +202,10 @@ int32_t pion_os_env_unset(const char *key, int32_t klen, char *err_buf, int32_t 
     return 0;
 }
 
-/* Reads stdin (through the same `FILE *stdin` buffer `read_line` uses) until
- * EOF. Returns a malloc'd buffer (never NULL on success, even when empty). */
+/* The runtime's stdin reader (pion_rt.c), whose buffer `io_read_line` fills. */
+extern int64_t pion_world_stdin_read(void *buf, int64_t max, int32_t sticky);
+
+/* Reads stdin until EOF. Returns a malloc'd buffer (never NULL on success, even when empty). */
 uint8_t *pion_os_stdin_read_all(int64_t max, int32_t *len_out, char *err_buf, int32_t err_cap) {
     /* More than `max` bytes (`max` + 1 read) is FileTooLarge; `max` <= 1 GiB
      * keeps the length an int32_t. */
@@ -230,24 +232,19 @@ uint8_t *pion_os_stdin_read_all(int64_t max, int32_t *len_out, char *err_buf, in
             buf = nb;
             cap = ncap;
         }
-        errno = 0;
-        size_t n = fread(buf + len, 1, cap - len, stdin);
-        len += n;
+        int64_t n = pion_world_stdin_read(buf + len, (int64_t)(cap - len), 1);
+        if (n < 0) {
+            int e = errno;
+            free(buf);
+            set_errno_err(err_buf, err_cap, "read stdin failed", e);
+            return NULL;
+        }
+        if (n == 0) break;
+        len += (size_t)n;
         if (len > (size_t)max) {
             free(buf);
             set_err_k(err_buf, err_cap, PION_IOERR_FILE_TOO_LARGE, 0, too_large);
             return NULL;
-        }
-        if (n == 0) {
-            if (ferror(stdin)) {
-                int e = errno;
-                clearerr(stdin);
-                if (e == EINTR) continue;
-                free(buf);
-                set_errno_err(err_buf, err_cap, "read stdin failed", e);
-                return NULL;
-            }
-            break;
         }
     }
     *len_out = (int32_t)len;
@@ -643,62 +640,15 @@ int32_t pion_os_stream_write(int32_t stream, const uint8_t *data, int64_t len,
     return 0;
 }
 
-/* Bytes already sitting in the CRT `stdin` buffer (-1: not knowable here). */
-static long stdin_buffered(FILE *f) {
-#if defined(__GLIBC__)
-    return (long)(f->_IO_read_end - f->_IO_read_ptr);
-#elif defined(__APPLE__) || defined(__FreeBSD__) || defined(__NetBSD__) || defined(__OpenBSD__)
-    return f->_r > 0 ? (long)f->_r : 0;
-#elif defined(__ANDROID__)
-#if __ANDROID_API__ >= 34
-    return (long)__freadahead(f);
-#else
-    (void)f;
-    return -1;
-#endif
-#else
-    return (long)__freadahead(f); /* musl */
-#endif
-}
-
-/* Reads 1..max bytes from stdin: whatever the shared CRT buffer holds first,
- * else one read(0). Returns n > 0, 0 at EOF, -1 on error. */
+/* Reads 1..max bytes from stdin: what the runtime's buffer holds first, else one
+ * read(0). Returns n > 0, 0 at EOF, -1 on error. */
 int32_t pion_os_stdin_read(uint8_t *buf, int32_t max, char *err_buf, int32_t err_cap) {
     if (max <= 0) {
         set_err_k(err_buf, err_cap, PION_IOERR_INVALID_INPUT, 0, "stdin_read: max must be > 0");
         return -1;
     }
-    flockfile(stdin);
-    long avail = stdin_buffered(stdin);
-    if (avail != 0) {
-        /* avail < 0: buffer state unknown, take one byte through stdio. */
-        size_t take = avail < 0 ? 1u : (avail < (long)max ? (size_t)avail : (size_t)max);
-        size_t n;
-        for (;;) {
-            errno = 0;
-            n = fread(buf, 1, take, stdin);
-            if (n != 0 || !ferror(stdin)) break;
-            int e = errno;
-            clearerr(stdin);
-            if (e == EINTR) continue;
-            funlockfile(stdin);
-            set_errno_err(err_buf, err_cap, "read stdin failed", e ? e : EIO);
-            return -1;
-        }
-        funlockfile(stdin);
-        return (int32_t)n;
-    }
-    int fd = fileno(stdin);
-    funlockfile(stdin);
-    ssize_t n;
-    do {
-        n = read(fd, buf, (size_t)max);
-    } while (n < 0 && errno == EINTR);
-    if (n < 0) {
-        int e = errno;
-        set_errno_err(err_buf, err_cap, "read stdin failed", e);
-        return -1;
-    }
+    int64_t n = pion_world_stdin_read(buf, max, 0);
+    if (n < 0) set_errno_err(err_buf, err_cap, "read stdin failed", errno);
     return (int32_t)n;
 }
 
@@ -1002,23 +952,25 @@ int32_t pion_os_test_signal_self(int32_t sig) {
 
 /* Test hook: `len >= 0` makes fd 0 a pipe holding `data` then EOF (saving the
  * real stdin, `len` <= 4096 so the write never blocks); `len < 0` puts the
- * real stdin back. Either way the C `stdin` buffer starts empty. */
+ * real stdin back. A byte before `data`, taken here, ends the end of input that
+ * an earlier reader saw. */
 static int g_saved_stdin = -1;
 
 int32_t pion_os_test_stdin_bytes(const uint8_t *data, int32_t len) {
     if (len >= 0) {
         int fds[2];
-        if (len > 4096 || pipe(fds) != 0) return -1;
+        uint8_t skip = 0;
+        if (len > 4096 || pipe(fds) != 0 || write(fds[1], &skip, 1) != 1) return -1;
         if (g_saved_stdin < 0) g_saved_stdin = dup(0);
         if (g_saved_stdin < 0 || write(fds[1], data, (size_t)len) != (ssize_t)len || dup2(fds[0], 0) < 0) return -1;
         close(fds[0]);
         close(fds[1]);
+        if (pion_world_stdin_read(&skip, 1, 0) != 1) return -1;
     } else {
         if (g_saved_stdin < 0 || dup2(g_saved_stdin, 0) < 0) return -1;
         close(g_saved_stdin);
         g_saved_stdin = -1;
     }
-    clearerr(stdin);
     return 0;
 }
 

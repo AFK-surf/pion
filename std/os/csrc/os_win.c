@@ -259,10 +259,12 @@ int32_t pion_os_env_unset(const char *key, int32_t klen, char *err_buf, int32_t 
     return 0;
 }
 
-/* Reads stdin until EOF in binary mode (no CRLF translation, no Ctrl+Z EOF),
- * through the same CRT `stdin` buffer `read_line` uses. */
+/* The runtime's stdin reader (pion_rt.c), whose buffer `io_read_line` fills. */
+extern int64_t pion_world_stdin_read(void *buf, int64_t max, int32_t sticky);
+
+/* Reads stdin until EOF; the runtime reads in binary mode (no CRLF translation,
+ * no Ctrl+Z EOF). */
 uint8_t *pion_os_stdin_read_all(int64_t max, int32_t *len_out, char *err_buf, int32_t err_cap) {
-    (void)_setmode(_fileno(stdin), _O_BINARY);
     /* More than `max` bytes (`max` + 1 read) is FileTooLarge; `max` <= 1 GiB
      * keeps the length an int32_t. */
     if (max < 0) max = 0;
@@ -289,23 +291,20 @@ uint8_t *pion_os_stdin_read_all(int64_t max, int32_t *len_out, char *err_buf, in
             cap = ncap;
         }
         CRT_ERR_CLEAR();
-        size_t n = fread(buf + len, 1, cap - len, stdin);
-        DWORD read_de = (DWORD)_doserrno;
-        int read_e = errno;
-        len += n;
+        int64_t n = pion_world_stdin_read(buf + len, (int64_t)(cap - len), 1);
+        if (n < 0) {
+            DWORD read_de = (DWORD)_doserrno;
+            int read_e = errno;
+            free(buf);
+            crt_err(err_buf, err_cap, "read stdin failed", read_de, read_e);
+            return NULL;
+        }
+        if (n == 0) break;
+        len += (size_t)n;
         if (len > (size_t)max) {
             free(buf);
             set_err_k(err_buf, err_cap, PION_IOERR_FILE_TOO_LARGE, 0, too_large);
             return NULL;
-        }
-        if (n == 0) {
-            if (ferror(stdin)) {
-                clearerr(stdin);
-                free(buf);
-                crt_err(err_buf, err_cap, "read stdin failed", read_de, read_e);
-                return NULL;
-            }
-            break;
         }
     }
     *len_out = (int32_t)len;
@@ -710,45 +709,13 @@ int32_t pion_os_stream_write(int32_t stream, const uint8_t *data, int64_t len,
     return 0;
 }
 
-/* Bytes already in the CRT `stdin` buffer. */
-#if defined(__MINGW32__) && defined(_UCRT)
-_CRTIMP errno_t __cdecl _get_stream_buffer_pointers(FILE *, char ***, char ***, int **);
-#endif
-static long stdin_buffered(FILE *f) {
-#if defined(_UCRT) || defined(_MSC_VER)
-    int *cnt = NULL;
-    if (_get_stream_buffer_pointers(f, NULL, NULL, &cnt) != 0 || !cnt) return 0;
-    return *cnt > 0 ? (long)*cnt : 0;
-#else
-    return f->_cnt > 0 ? (long)f->_cnt : 0;
-#endif
-}
-
 int32_t pion_os_stdin_read(uint8_t *buf, int32_t max, char *err_buf, int32_t err_cap) {
     if (max <= 0) {
         set_err_k(err_buf, err_cap, PION_IOERR_INVALID_INPUT, 0, "stdin_read: max must be > 0");
         return -1;
     }
-    (void)_setmode(_fileno(stdin), _O_BINARY);
-    _lock_file(stdin);
-    long avail = stdin_buffered(stdin);
-    if (avail > 0) {
-        size_t take = avail < (long)max ? (size_t)avail : (size_t)max;
-        CRT_ERR_CLEAR();
-        size_t n = fread(buf, 1, take, stdin);
-        if (n == 0 && ferror(stdin)) {
-            crt_err(err_buf, err_cap, "read stdin failed", (DWORD)_doserrno, errno);
-            clearerr(stdin);
-            _unlock_file(stdin);
-            return -1;
-        }
-        _unlock_file(stdin);
-        return (int32_t)n;
-    }
-    int fd = _fileno(stdin);
-    _unlock_file(stdin);
     SetLastError(0);
-    int n = _read(fd, buf, (unsigned)max);
+    int64_t n = pion_world_stdin_read(buf, max, 0);
     if (n == 0 && GetLastError() == ERROR_OPERATION_ABORTED) {
         /* A console read that Ctrl+C / Ctrl+Break aborted returns no
          * bytes, like EOF. The control handler runs on another thread
@@ -1081,7 +1048,6 @@ int32_t pion_os_test_stdin_bytes(const uint8_t *data, int32_t len) {
         _close(g_saved_stdin);
         g_saved_stdin = -1;
     }
-    clearerr(stdin);
     return 0;
 }
 
