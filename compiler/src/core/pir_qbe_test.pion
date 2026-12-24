@@ -14535,3 +14535,168 @@ test "imported_default_arg_scope_isolates_infer_maps" {
     assert_true(!body.contains("call $pion_arr_push_owned(l " + reg + ","), fn_sym + " must not emit $pion_arr_push_owned on " + reg + ":\n" + body)
   }
 }
+
+///|
+test "pir_qbe: dense string LUT returns register directly with zero dead slot and RC" {
+  let src =
+    #|extern "C" fn ping(n : Int) -> Int
+    #|pub struct BoxS { s : String }
+    #|pub fn lut_let_if_owned(c : Int) -> BoxS {
+    #|  BoxS::{ s: if c == 0 { "aa" } else if c == 1 { "bb" } else if c == 2 { "cc" } else if c == 3 { "dd" } else { "ee" } }
+    #|}
+    #|pub fn lut_let_if(c : Int) -> Int {
+    #|  let s = if c == 0 { "aa" } else if c == 1 { "bb" } else if c == 2 { "cc" } else if c == 3 { "dd" } else { "ee" }
+    #|  let b = BoxS::{ s: s }
+    #|  b.s.length()
+    #|}
+    #|pub fn lut_let_match(c : Int) -> String {
+    #|  let s = match c {
+    #|    0 => "aa"
+    #|    1 => "bb"
+    #|    2 => "cc"
+    #|    3 => "dd"
+    #|    _ => "ee"
+    #|  }
+    #|  let _ = ping(s.length())
+    #|  s
+    #|}
+    #|pub fn lut_let_match_drop(c : Int) -> Int {
+    #|  let s = match c {
+    #|    0 => "aa"
+    #|    1 => "bb"
+    #|    2 => "cc"
+    #|    3 => "dd"
+    #|    _ => "ee"
+    #|  }
+    #|  let b = BoxS::{ s: s }
+    #|  b.s.length()
+    #|}
+    #|pub fn lut_expr_arg(c : Int) -> String {
+    #|  if c == 0 { "aa" } else if c == 1 { "bb" } else if c == 2 { "cc" } else if c == 3 { "dd" } else { "ee" }
+    #|}
+    #|pub fn lut_dyn_def(c : Int, fb : String) -> Int {
+    #|  let s = if c == 0 { "aa" } else if c == 1 { "bb" } else if c == 2 { "cc" } else if c == 3 { "dd" } else { fb + "!" }
+    #|  let b = BoxS::{ s: s }
+    #|  b.s.length()
+    #|}
+    #|pub fn lite_dual_imm(flag : Bool, c : Int) -> Int {
+    #|  let inner = match c {
+    #|    0 => "aa"
+    #|    1 => "bb"
+    #|    2 => "cc"
+    #|    3 => "dd"
+    #|    _ => "ee"
+    #|  }
+    #|  let s = if flag { inner } else { "zz" }
+    #|  let b = BoxS::{ s: s }
+    #|  b.s.length()
+    #|}
+    #|pub fn lite_non_str_rc(flag : Bool, a : String, b : String) -> Int {
+    #|  let x = if flag { BoxS::{ s: a } } else { BoxS::{ s: b } }
+    #|  let _ = ping(0)
+    #|  x.s.length()
+    #|}
+  let cr = check_source_files_full("lut_imm_dir", ["lut_imm_dir.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let ssa = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "").ssa
+  for fn_sym in ["_fn_lut_let_match(", "_fn_lut_expr_arg("] {
+    let f = pir_test_extract_fn_ssa(ssa, fn_sym)
+    assert_true(f.length() > 0, fn_sym + " missing from SSA:\n" + ssa)
+    assert_true(f.contains("@lut_hit"), fn_sym + " must emit @lut_hit:\n" + f)
+    assert_true(!f.contains("alloc8"), fn_sym + " must not allocate dead stack slot:\n" + f)
+    assert_true(!f.contains("call $pion_rc_dec("), fn_sym + " must not emit pion_rc_dec:\n" + f)
+    assert_true(!f.contains("call $pion_rc_inc("), fn_sym + " must not emit pion_rc_inc:\n" + f)
+  }
+  for fn_sym in ["_fn_lut_let_match_drop(", "_fn_lite_dual_imm(", "_fn_lut_let_if_owned("] {
+    let f = pir_test_extract_fn_ssa(ssa, fn_sym)
+    assert_true(f.length() > 0, fn_sym + " missing from SSA:\n" + ssa)
+    assert_true(f.contains("@lut_hit"), fn_sym + " must emit @lut_hit:\n" + f)
+    assert_true(!f.contains("call $pion_rc_dec("), fn_sym + " must not emit pion_rc_dec:\n" + f)
+    assert_true(!f.contains("call $pion_rc_inc("), fn_sym + " must not emit pion_rc_inc:\n" + f)
+  }
+  let f_if_borr = pir_test_extract_fn_ssa(ssa, "_fn_lut_let_if(")
+  assert_true(f_if_borr.length() > 0, "lut_let_if missing from SSA:\n" + ssa)
+  assert_true(f_if_borr.contains("phi "), "lut_let_if must emit LIte phi:\n" + f_if_borr)
+  assert_true(!f_if_borr.contains("call $pion_rc_dec("), "lut_let_if must not emit pion_rc_dec:\n" + f_if_borr)
+  assert_true(!f_if_borr.contains("call $pion_rc_inc("), "lut_let_if must not emit pion_rc_inc:\n" + f_if_borr)
+  let f_dyn = pir_test_extract_fn_ssa(ssa, "_fn_lut_dyn_def(")
+  assert_true(f_dyn.length() > 0, "lut_dyn_def missing from SSA:\n" + ssa)
+  assert_true(f_dyn.contains("@lut_hit"), "lut_dyn_def must emit @lut_hit:\n" + f_dyn)
+  assert_true(f_dyn.contains("call $pion_rc_dec("), "lut_dyn_def with dynamic default must emit pion_rc_dec:\n" + f_dyn)
+  let f_ns = pir_test_extract_fn_ssa(ssa, "_fn_lite_non_str_rc(")
+  assert_true(f_ns.length() > 0, "lite_non_str_rc missing from SSA:\n" + ssa)
+  assert_true(f_ns.contains("call $pion_rc_dec("), "lite_non_str_rc must still emit pion_rc_dec for non-TString:\n" + f_ns)
+}
+
+///|
+test "pir_qbe: callee returning only literal strings marks call result immortal" {
+  let ascii_sb = StringBuilder()
+  ascii_sb.write_string("extern \"C\" fn put_ext(p : Ptr, a : Bool, b : Bool) -> Unit\n")
+  ascii_sb.write_string("fn ascii_str(cp : Int) -> String {\n  match cp {\n")
+  let mut cp = 0
+  while cp < 128 {
+    ascii_sb.write_string("    " + cp.to_string() + " => \"c" + cp.to_string() + "\"\n")
+    cp = cp + 1
+  }
+  ascii_sb.write_string("    _ => \"?\"\n  }\n}\n")
+  ascii_sb.write_string(
+    #|fn early_lit(c : Int) -> String {
+    #|  if c == 0 { return "a" }
+    #|  "b"
+    #|}
+    #|fn early_dyn(c : Int, s : String) -> String {
+    #|  if c == 0 { return s }
+    #|  "b"
+    #|}
+    #|fn interp_str(c : Int) -> String {
+    #|  "v=\{c}"
+    #|}
+    #|fn match_dyn(c : Int, s : String) -> String {
+    #|  match c {
+    #|    0 => "a"
+    #|    1 => s
+    #|    _ => "b"
+    #|  }
+    #|}
+    #|pub fn call_ascii(cp : Int) -> Unit {
+    #|  put_ext(ascii_str(cp).as_cstr(), true, false)
+    #|}
+    #|pub fn call_early_lit(c : Int) -> Unit {
+    #|  put_ext(early_lit(c).as_cstr(), true, false)
+    #|}
+    #|pub fn call_discard(cp : Int) -> Unit {
+    #|  let _ = ascii_str(cp)
+    #|}
+    #|pub fn call_early_dyn(c : Int, s : String) -> Unit {
+    #|  put_ext(early_dyn(c, s).as_cstr(), true, false)
+    #|}
+    #|pub fn call_interp(c : Int) -> Unit {
+    #|  put_ext(interp_str(c).as_cstr(), true, false)
+    #|}
+    #|pub fn call_match_dyn(c : Int, s : String) -> Unit {
+    #|  put_ext(match_dyn(c, s).as_cstr(), true, false)
+    #|}
+    #|pub fn call_mut_overwrite(c : Int, dyn_s : String) -> Int {
+    #|  let mut x = ascii_str(c)
+    #|  x = dyn_s
+    #|  x.length()
+    #|}
+  )
+  let cr = check_source_files_full("imm_str_ret", ["imm_str_ret.pion"], [ascii_sb.to_string()])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let ssa = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "").ssa
+  for fn_sym in ["_fn_call_ascii(", "_fn_call_early_lit(", "_fn_call_discard("] {
+    let f = pir_test_extract_fn_ssa(ssa, fn_sym)
+    assert_true(f.length() > 0, fn_sym + " missing from SSA:\n" + ssa)
+    assert_true(!f.contains("call $pion_rc_dec("), fn_sym + " must not emit pion_rc_dec:\n" + f)
+    assert_true(!f.contains("call $pion_rc_inc("), fn_sym + " must not emit pion_rc_inc:\n" + f)
+  }
+  for fn_sym in ["_fn_call_early_dyn(", "_fn_call_interp(", "_fn_call_match_dyn("] {
+    let f = pir_test_extract_fn_ssa(ssa, fn_sym)
+    assert_true(f.length() > 0, fn_sym + " missing from SSA:\n" + ssa)
+    assert_true(f.contains("call $pion_rc_dec("), fn_sym + " must keep pion_rc_dec:\n" + f)
+  }
+  let f_mut = pir_test_extract_fn_ssa(ssa, "_fn_call_mut_overwrite(")
+  assert_true(f_mut.length() > 0, "call_mut_overwrite missing from SSA:\n" + ssa)
+  assert_true(f_mut.contains("alloc8") && f_mut.contains("call $pion_rc_dec("), "call_mut_overwrite must allocate and clean slot:\n" + f_mut)
+}
