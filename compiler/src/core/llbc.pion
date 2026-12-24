@@ -1441,6 +1441,56 @@ fn lb_snapshot(b : LB, v : LExpr) -> LExpr {
 }
 
 ///|
+/// Drops the value `v` of a statement or of `ignore(..)`. Everything it does has been emitted by
+/// now, except a comparison that may run an `equal` written by the user: that one is kept.
+fn lb_discard(b : LB, v : LExpr) -> Unit {
+  match v {
+    LVar(_, _) | LLit(_, _, _) => () // nearly every call, so the rest is a function of its own
+    _ => lb_discard_tree(b, v)
+  }
+}
+
+///|
+fn lb_discard_tree(b : LB, v : LExpr) -> Unit {
+  if b.g.pir_mode && l_may_run_user_eq(v) {
+    let _ = lb_let_fresh(b, "__u", l_expr_ty(v), v)
+  }
+}
+
+///|
+/// Whether evaluating `e` may call an `impl Eq` written by the user.
+fn l_may_run_user_eq(e : LExpr) -> Bool {
+  match e {
+    LBin(op, l, r, _) =>
+      ((op == "==" || op == "!=") && (ty_mentions_user_ty(l_expr_ty(l)) || ty_mentions_user_ty(l_expr_ty(r)))) ||
+      l_may_run_user_eq(l) || l_may_run_user_eq(r)
+    LUn(_, a, _) | LField(a, _, _, _) | LTupleGet(a, _, _) => l_may_run_user_eq(a)
+    LIte(c, t, f, _) => l_may_run_user_eq(c) || l_may_run_user_eq(t) || l_may_run_user_eq(f)
+    LPure(name, _, _) if starts_with_str(name, "Pion.Eq") => true
+    LPure(_, xs, _) | LCtor(_, _, xs, _) | LStruct(_, xs, _) | LTuple(xs, _) | LArrayLit(xs, _) => {
+      for x in xs { if l_may_run_user_eq(x) { return true } }
+      false
+    }
+    _ => false
+  }
+}
+
+///|
+/// Whether comparing values of type `t` reaches a user-declared type or a type parameter.
+fn ty_mentions_user_ty(t : Ty) -> Bool {
+  match t {
+    TStruct(_, _) | TEnum(_, _) | TParam(_) => true
+    TOption(e) | TArray(e) | TFixedArray(e) | TImmArray(e) => ty_mentions_user_ty(e)
+    TResult(a, e) => ty_mentions_user_ty(a) || ty_mentions_user_ty(e)
+    TTuple(es) => {
+      for e in es { if ty_mentions_user_ty(e) { return true } }
+      false
+    }
+    _ => false
+  }
+}
+
+///|
 /// Lowers `es` left to right; an operand is snapshotted when a later operand
 /// may write variables (or mutable heap memory read by the operand in `pir_mode`).
 fn lb_exprs(b : LB, es : Array[Expr]) -> Array[LExpr] {
@@ -3472,7 +3522,7 @@ fn lb_call(b : LB, e : Expr) -> LExpr {
           return l_unit()
         }
         if n == "ignore" && !pir_user_callee {
-          let _ = lb_exprs(b, raw_args)
+          for v in lb_exprs(b, raw_args) { lb_discard(b, v) }
           return l_unit()
         }
         if pir && !pir_user_callee {
@@ -4031,6 +4081,11 @@ fn lb_builtin_method(
         }
         let mut i = 1
         while i < all.length() { all[i] = lb_refine_empty_init(all[i], uw_ty); i = i + 1 }
+        // Codegen evaluates a default only when it is needed; one that may run user code is evaluated here.
+        if pir && all.length() > 1 && l_may_run_user_eq(all[1]) {
+          all[0] = lb_snapshot(b, all[0])
+          all[1] = lb_snapshot(b, all[1])
+        }
         return LPure(ns + "." + m, all, uw_ty)
       }
     }
@@ -4268,10 +4323,11 @@ fn lb_code_block(b : LB, code : LCode, ty : Ty) -> LBlock {
       if want {
         Some(v)
       } else {
+        lb_discard(b, v)
         None
       }
     }
-    LCValue(v) => if want { Some(v) } else { None }
+    LCValue(v) => if want { Some(v) } else { lb_discard(b, v); None }
     LCRelease(rel, depth, inner) => lb_released_code(b, rel, depth, inner, ty)
     LCEmpty => None
     LCRest(ss, i) => lb_stmts(b, ss, i, want)
@@ -5459,7 +5515,7 @@ fn lb_stmts(b : LB, stmts : Array[Stmt], from : Int, want : Bool) -> Option[LExp
         if is_last && want {
           return Some(lb_expr(b, e))
         } else {
-          let _ = lb_expr(b, e)
+          lb_discard(b, lb_expr(b, e))
         }
       SGuard(cond, else_body, _) =>
         if l_cond_has_is(cond) {
@@ -5742,9 +5798,7 @@ fn lb_stmt(b : LB, s : Stmt) -> Unit {
       let c = lb_expr(b, cond)
       lb_emit(b, LSAssert(c, "", sp))
     }
-    SExpr(e, _) => {
-      let _ = lb_expr(b, e)
-    }
+    SExpr(e, _) => lb_discard(b, lb_expr(b, e))
     SGuard(_, _, _) => ()
   }
 }

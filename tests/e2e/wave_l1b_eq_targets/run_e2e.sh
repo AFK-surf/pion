@@ -1488,4 +1488,18 @@ EOF
   [ "$DWOUT_2" = "packed:100:eq" ] || { echo "FAIL: val_cas_derive wasm step 2 expected packed:100:eq, got $DWOUT_2" >&2; exit 1; }
 fi
 
+# builtin_impl_eq.pion: every way to reach a user's `equal`, also when nothing uses the result.
+EQ_SRC="$ROOT_DIR/tests/e2e/builtin_impl_eq.pion"
+eq_check() {
+  [ "$2" = "builtin_impl_eq ok" ] || { echo "FAIL: builtin_impl_eq $1: got '$2'" >&2; exit 1; }
+}
+"$PIONC" build -o "$TMP_DIR/eq_dev" "$EQ_SRC"
+"$PIONC" build --release -o "$TMP_DIR/eq_rel" "$EQ_SRC"
+eq_check dev "$("$TMP_DIR/eq_dev")"
+eq_check release "$("$TMP_DIR/eq_rel")"
+if command -v node >/dev/null 2>&1; then
+  "$PIONC" build --target wasm32 -o "$TMP_DIR/eq.wasm" "$EQ_SRC"
+  eq_check wasm32 "$(node "$ROOT_DIR/runtime/pion_wasm_rt.mjs" "$TMP_DIR/eq.wasm")"
+fi
+
 echo "PASS: wave_l1b_eq_targets (B1 physical_equal, B2 Float/Double predicates, B3 @builtin:Eq + structural ==/!=, B4 [targets])"
