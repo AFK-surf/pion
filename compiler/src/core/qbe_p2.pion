@@ -7233,6 +7233,33 @@ fn qbe_emit_some(g : QbeGen, vreg : String, raw_inner_ty : Ty) -> String {
 }
 
 ///|
+/// The static box of an `Ok` whose payload is `Unit`, a `Bool` or a payload-less enum constant,
+/// which needs no allocation; `""` for any other payload.
+fn qbe_emit_static_ok(g : QbeGen, vreg : String, ok_ty : Ty) -> String {
+  let is_const = vreg.length() > 0 && vreg.code_unit_at(0) >= 48 && vreg.code_unit_at(0) <= 57
+  let word = match ok_ty {
+    TUnit => "0"
+    TBool if is_const => vreg
+    TBool => {
+      // A `Bool` from C is any 32-bit word, so it is made 0 or 1 before it indexes the two boxes
+      // (24 + 16 bytes each).
+      let nz = qbe_tmp(g)
+      qbe_emit4(g, nz, " =w cnel ", vreg, ", 0")
+      let idx = qbe_tmp(g)
+      qbe_emit3(g, idx, " =l extuw ", nz)
+      let off = qbe_tmp(g)
+      qbe_emit4(g, off, " =l mul ", idx, ", 40")
+      let hdr = qbe_tmp(g)
+      qbe_emit5(g, hdr, " =l add ", off, ", ", qbe_register_ok_const(g, "0", true))
+      return pir_emit_immortal_add24(g, hdr, ok_ty, true).reg
+    }
+    TEnum(_, _) if is_const && qbe_is_unboxed_unit_enum(g, ok_ty) => vreg
+    _ => return ""
+  }
+  pir_emit_immortal_add24(g, qbe_register_ok_const(g, word, false), ok_ty, true).reg
+}
+
+///|
 fn qbe_emit_result(
   g : QbeGen,
   tag : Int,
@@ -7244,6 +7271,8 @@ fn qbe_emit_result(
   if qbe_is_packed_result(g, ok_ty, err_ty) {
     return qbe_pack_res32(g, tag, vreg, active_ty)
   }
+  let static_ok = if tag != 0 { "" } else { qbe_emit_static_ok(g, vreg, active_ty) }
+  if static_ok.length() > 0 { return static_ok }
   let obj = qbe_tmp(g)
   if g.target_wasm {
     let meta = match active_ty {

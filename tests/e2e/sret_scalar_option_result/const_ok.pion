@@ -1,0 +1,124 @@
+// Every boxed `Ok(v)` of a `Unit`, a `Bool` or a payload-less enum constant is a static object: calls through function values allocate nothing, and sharing it is unobservable.
+enum Fault {
+  Stop(String)
+}
+
+enum Mode {
+  Idle
+  Busy
+  Done
+}
+
+struct Hooks {
+  unit : (Int) -> Result[Unit, Fault]
+  flag : (Int) -> Result[Bool, Fault]
+  odd : (Int) -> Result[Bool, Fault]
+  mode : (Int) -> Result[Mode, Fault]
+}
+
+struct Slot {
+  mut last : Result[Bool, Fault]
+}
+
+fn hooks(limit : Int) -> Hooks {
+  Hooks::{
+    unit: fn(i) { if i > limit { Err(Stop("unit " + i.to_string())) } else { Ok(()) } },
+    flag: fn(i) { if i > limit { Err(Stop("flag " + i.to_string())) } else if i % 2 == 0 { Ok(true) } else { Ok(false) } },
+    odd: fn(i) { if i > limit { Err(Stop("odd " + i.to_string())) } else { Ok(i % 2 == 1) } },
+    mode: fn(i) {
+      match i % 4 {
+        0 => Ok(Mode::Idle)
+        1 => Ok(Mode::Busy)
+        2 => Ok(Mode::Done)
+        _ => if i > limit { Err(Stop("mode " + i.to_string())) } else { Ok(Mode::Idle) }
+      }
+    },
+  }
+}
+
+fn code(m : Mode) -> Int {
+  match m {
+    Idle => 1
+    Busy => 10
+    Done => 100
+  }
+}
+
+fn sum(h : Hooks, n : Int) -> Result[Int, Fault] {
+  let mut s = 0
+  for i in 0..<n {
+    (h.unit)(i)?
+    if (h.flag)(i)? { s = s + 1 }
+    if (h.odd)(i)? { s = s + 1000 }
+    s = s + code((h.mode)(i)?)
+  }
+  Ok(s)
+}
+
+fn show(r : Result[Int, Fault]) -> String {
+  match r {
+    Ok(v) => "ok " + v.to_string()
+    Err(Stop(m)) => "err " + m
+  }
+}
+
+fn show_flag(r : Result[Bool, Fault]) -> String {
+  match r {
+    Ok(b) => b.to_string()
+    Err(Stop(m)) => m
+  }
+}
+
+fn relay[T](f : (Int) -> Result[T, Fault], i : Int) -> Result[T, Fault] {
+  f(i)
+}
+
+pub fn main(world : World) -> Int {
+  let h = hooks(1000)
+  io_println(world, "sum: " + show(sum(h, 1000)))
+  io_println(world, "fault: " + show(sum(hooks(5), 1000)))
+
+  // Stored, overwritten and dropped many times over: the shared object is never written or freed.
+  let kept : Array[Result[Bool, Fault]] = []
+  let slot = Slot::{ last: Ok(false) }
+  for i in 0..<300 {
+    let r = relay(h.flag, i)
+    kept.push(r)
+    slot.last = r
+    slot.last = Err(Stop("gone"))
+    slot.last = (h.flag)(i + 1)
+  }
+  let mut trues = 0
+  for r in kept { if r is Ok(true) { trues = trues + 1 } }
+  while kept.length() > 1 { let _ = kept.pop() }
+  io_println(world, "kept: " + trues.to_string() + " " + show_flag(kept[0]) + " " + show_flag(slot.last))
+
+  // An alias is itself; `true` and `false` stay apart, as do errors.
+  let a = (h.flag)(0)
+  let b = a
+  let o0 = (h.odd)(0)
+  let o1 = (h.odd)(1)
+  io_println(world, "run-time bool: " + show_flag(o0) + " " + show_flag(o1) + " " + physical_equal(o0, o1).to_string() + " " + physical_equal(o1, (h.odd)(3)).to_string())
+  let e1 = (hooks(-1).flag)(0)
+  let e2 = (hooks(-1).flag)(0)
+  io_println(world, "identity: " + physical_equal(a, b).to_string() + " " + physical_equal(a, (h.flag)(1)).to_string() + " " + physical_equal(e1, e2).to_string())
+
+  // Two threads retain and release the same object while the main thread still holds it.
+  let total = AtomicInt::new(0)
+  scope(world, fn(s : Scope) {
+    for _ in 0..<2 {
+      spawn(s, fn() -> Unit {
+        let th = hooks(100000)
+        for i in 0..<20000 {
+          let r = (th.flag)(i)
+          let o = (th.odd)(i)
+          let held = [r, r, o]
+          if held[2] is Ok(true) { let _ = total.fetch_add(100000) }
+          if held[1] is Ok(true) { let _ = total.fetch_add(1) }
+        }
+      })
+    }
+  })
+  io_println(world, "threads: " + total.load().to_string() + " " + show_flag(a))
+  0
+}
