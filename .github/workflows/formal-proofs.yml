@@ -151,6 +151,45 @@ jobs:
           self-test: version
           add-to-path: false
 
+      - name: Compute Linux QBE cache key
+        id: qbe_key
+        run: |
+          h="$(
+            {
+              uname -s -m
+              "${CC:-cc}" --version
+            } | sha256sum | cut -c1-16
+          )"
+          echo "h=$h" >> "$GITHUB_OUTPUT"
+
+      - name: Restore Linux x86_64 QBE cache
+        id: qbecache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            ${{ runner.temp }}/lean-pion/bin/qbe
+            ${{ runner.temp }}/lean-qbe-build
+          key: qbe-linux-x86_64-v1-${{ hashFiles('vendor/qbe/**', 'scripts/build-qbe.sh') }}-${{ steps.qbe_key.outputs.h }}
+
+      - name: Validate restored Linux QBE cache
+        env:
+          CACHE_HIT: ${{ steps.qbecache.outputs.cache-hit }}
+        run: |
+          if [ "$CACHE_HIT" = true ] &&
+             [ -x "$RUNNER_TEMP/lean-pion/bin/qbe" ] &&
+             [ -s "$RUNNER_TEMP/lean-qbe-build/config.h" ] &&
+             [ -s "$RUNNER_TEMP/lean-qbe-build/main.o" ] &&
+             [ -s "$RUNNER_TEMP/lean-qbe-build/amd64/isel.o" ]; then
+            echo "QBE cache hit validated; skipping build-qbe.sh"
+            echo "PION_SKIP_QBE_BUILD=1" >> "$GITHUB_ENV"
+          else
+            if [ "$CACHE_HIT" = true ]; then
+              echo "::warning title=Invalid QBE cache::restored lean-pion/bin/qbe or lean-qbe-build incomplete; rebuilding"
+              rm -rf "$RUNNER_TEMP/lean-pion/bin/qbe" "$RUNNER_TEMP/lean-qbe-build"
+            fi
+            echo "PION_SKIP_QBE_BUILD=0" >> "$GITHUB_ENV"
+          fi
+
       - name: Restore Lean toolchain and dependencies
         id: lean-seed
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
@@ -236,6 +275,15 @@ jobs:
           sh scripts/lean-lock.sh "$bin/pionc" --check
           git status --porcelain --untracked-files=all --ignored > "$RUNNER_TEMP/lean-tree.after"
           cmp "$RUNNER_TEMP/lean-tree.before" "$RUNNER_TEMP/lean-tree.after"
+
+      - name: Save Linux x86_64 QBE cache
+        if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.qbecache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            ${{ runner.temp }}/lean-pion/bin/qbe
+            ${{ runner.temp }}/lean-qbe-build
+          key: qbe-linux-x86_64-v1-${{ hashFiles('vendor/qbe/**', 'scripts/build-qbe.sh') }}-${{ steps.qbe_key.outputs.h }}
 
       - name: Collect the warmed package cache
         if: github.ref == 'refs/heads/main' && steps.lean-seed.outputs.cache-hit != 'true'
