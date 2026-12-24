@@ -79,6 +79,8 @@ CACHE_GROUP_JOBS = {
     "msys2-clangarm64": ("windows-arm64",),
     "qbe-darwin-arm64": ("macos",),
     "qbe-windows-x86_64": ("windows-x86_64-bootstrap",),
+    "qbe-san-linux-x86_64": ("linux-x86_64-bootstrap",),
+    "qbe-san-linux-arm64": ("linux-arm64-bootstrap",),
 }
 
 ID_RE = re.compile(r"[1-9][0-9]{0,18}")
@@ -368,6 +370,12 @@ def self_test():
     off_qbe_win_skip["changes"]["outputs"]["reuse_miss_caches"] = "qbe-windows-x86_64"
     off_qbe_win_extra = reused(arts={}, over={"windows-x86_64-bootstrap": "success", "windows-x86_64-e2e": "success"})
     off_qbe_win_extra["changes"]["outputs"]["reuse_miss_caches"] = "qbe-windows-x86_64"
+    off_san = {}
+    for arch in ("x86_64", "arm64"):
+        for kind, ran in (("run", (arch,)), ("skip", ()), ("extra", ("x86_64", "arm64"))):
+            c = reused(arts={}, over={"linux-%s-bootstrap" % a: "success" for a in ran})
+            c["changes"]["outputs"]["reuse_miss_caches"] = "qbe-san-linux-" + arch
+            off_san[arch, kind] = c
     pub_off_cases = [
         ("reuse, publishing off, all skipped", reused(arts={}), True),
         ("reuse, publishing off, unexpected art id", reused(arts={"reuse_art_darwin_arm64": "101"}), False),
@@ -382,6 +390,9 @@ def self_test():
         ("reuse, publishing off, qbe-windows-x86_64 miss runs windows-x86_64-bootstrap", off_qbe_win, True),
         ("reuse, publishing off, qbe-windows-x86_64 miss skipping bootstrap -> red", off_qbe_win_skip, False),
         ("reuse, publishing off, qbe-windows-x86_64 miss extra e2e -> red", off_qbe_win_extra, False),
+    ] + [
+        ("reuse, publishing off, qbe-san-linux-%s miss: %s" % (arch, kind), c, kind == "run")
+        for (arch, kind), c in off_san.items()
     ]
     import importlib.util
     tc_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ci-toolchain.py")

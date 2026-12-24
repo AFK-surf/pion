@@ -218,6 +218,7 @@ def cache_prefix_errors(text, macos_text=""):
     producers = []
     suffix = "${{ steps.zigdigest.outputs.d }}"
     qbe_suffix = "${{ steps.qbe_key.outputs.h }}"
+    san_suffix = "${{ steps.qbe_san_key.outputs.h }}"
     for src in (text, macos_text):
         for step in re.split(r"^      - ", src, flags=re.M)[1:]:
             if not re.search(r"^(?:        )?uses: actions/cache(?:/save)?@", step, re.M):
@@ -230,14 +231,18 @@ def cache_prefix_errors(text, macos_text=""):
                 producers.append(value[:-len(suffix)])
             elif value.startswith(("qbe-darwin-arm64-", "qbe-windows-x86_64-")) and value.endswith(qbe_suffix):
                 producers.append(value[:-len(qbe_suffix)])
+            elif value.startswith("qbe-san-linux-") and value.endswith(san_suffix):
+                producers.append(value[:-len(san_suffix)])
             elif value.startswith(("wasm-plugin-wasmi-", "msys2-")):
                 producers.append(value)
-    if (len(producers) != 7 or len(set(producers)) != 7 or sorted(declared) != sorted(producers)
+    if (len(producers) != 9 or len(set(producers)) != 9 or sorted(declared) != sorted(producers)
             or sum(p.startswith("cross-zig-") for p in producers) != 2
             or sum(p.startswith("msys2-") for p in producers) != 2
             or sum(p.startswith("qbe-darwin-arm64-") for p in producers) != 1
-            or sum(p.startswith("qbe-windows-x86_64-") for p in producers) != 1):
-        return ["changes.PION_CACHE_PREFIXES must match the two Zig, one wasmi, two MSYS2 and two QBE producer keys "
+            or sum(p.startswith("qbe-windows-x86_64-") for p in producers) != 1
+            or sum(p.startswith("qbe-san-linux-x86_64-") for p in producers) != 1
+            or sum(p.startswith("qbe-san-linux-arm64-") for p in producers) != 1):
+        return ["changes.PION_CACHE_PREFIXES must match the two Zig, one wasmi, two MSYS2, two QBE and two sanitized QBE producer keys "
                 "(declared %r, produced %r)" % (declared, producers)]
     return zig_key_input_errors(text) + sparse_checkout_errors(changes[1], declared)
 
@@ -457,13 +462,15 @@ def self_test():
         "            /compiler/src/cli/cross.pion\n            /compiler/src/cli/link_line.pion\n            /lock\n" \
         "            /vendor/qbe/\n"
     msys2 = ["msys2-ucrt64-v1-gcc", "msys2-clangarm64-v1-clang"]
-    qbe = "qbe-darwin-arm64-v1-${{ hashFiles('vendor/qbe/**', 'scripts/build-qbe.sh', 'scripts/macos-version.sh') }}-"
+    qbe = "qbe-darwin-arm64-v1-${{ hashFiles('vendor/qbe/**', 'scripts/build-qbe.sh', 'scripts/build-qbe-san.sh', 'scripts/macos-version.sh') }}-"
     qbe_win = "qbe-windows-x86_64-v1-${{ hashFiles('vendor/qbe/**', 'scripts/build-qbe.sh', 'scripts/win-arch.sh') }}-"
-    wf = "  changes:\n" + sparse + "          PION_CACHE_PREFIXES: |\n" + "".join("            " + p + "\n" for p in zig + [wasmi] + msys2 + [qbe, qbe_win])
+    san = ["qbe-san-linux-" + arch + "-v1-${{ hashFiles('vendor/qbe/**', 'scripts/build-qbe-san.sh') }}-" for arch in ("x86_64", "arm64")]
+    wf = "  changes:\n" + sparse + "          PION_CACHE_PREFIXES: |\n" + "".join("            " + p + "\n" for p in zig + [wasmi] + msys2 + [qbe, qbe_win] + san)
     wf += "  build:\n" + "".join("      - uses: actions/cache/save@v4\n          key: " + p + "${{ steps.zigdigest.outputs.d }}\n" for p in zig)
     wf += "      - uses: actions/cache@v4\n          key: " + wasmi + "\n"
     wf += "".join("      - uses: actions/cache/save@v4\n          key: " + p + "\n" for p in msys2)
     wf += "      - uses: actions/cache/save@v4\n          key: " + qbe_win + "${{ steps.qbe_key.outputs.h }}\n"
+    wf += "".join("      - uses: actions/cache/save@v4\n          key: " + p + "${{ steps.qbe_san_key.outputs.h }}\n" for p in san)
     macos_wf = "  macos-arm64-bootstrap:\n      - uses: actions/cache/save@v4\n          key: " + qbe + "${{ steps.qbe_key.outputs.h }}\n"
     swapped = zig_in.replace("'scripts/ci-zig-libcache.py', 'scripts/ci-cross-zig.sh'",
                              "'scripts/ci-cross-zig.sh', 'scripts/ci-zig-libcache.py'")
@@ -491,7 +498,11 @@ def self_test():
             (wf, macos_wf.replace("v1-", "v2-"), True),
             (wf.replace("            " + qbe_win + "\n", ""), macos_wf, True),
             (wf.replace("      - uses: actions/cache/save@v4\n          key: " + qbe_win, "      - uses: actions/cache/restore@v4\n          key: " + qbe_win), macos_wf, True),
-            (wf.replace("key: " + qbe_win, "key: " + qbe_win.replace("v1-", "v2-")), macos_wf, True)):
+            (wf.replace("key: " + qbe_win, "key: " + qbe_win.replace("v1-", "v2-")), macos_wf, True),
+            *((wf.replace("            " + p + "\n", ""), macos_wf, True) for p in san),
+            *((wf.replace("save@v4\n          key: " + p, "restore@v4\n          key: " + p), macos_wf, True) for p in san),
+            *((wf.replace("key: " + p, "key: " + p.replace("v1-", "v2-")), macos_wf, True) for p in san),
+            (wf.replace("            " + san[1] + "\n", "            " + san[0] + "\n"), macos_wf, True)):
         if bool(cache_prefix_errors(sample, m_sample)) != want_errors:
             print("FAIL: ci-changes self-test: cache prefix parity %r / %r" % (sample, m_sample))
             bad += 1
