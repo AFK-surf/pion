@@ -1535,7 +1535,10 @@ fn reg_settle(st : RegionState, work : Array[Int]) -> Bool {
     n.borrow_lock_mask = n.borrow_lock_mask | n.in_lock_mask
     let mut k = 0
     while k < st.lock_depths.length() {
-      if (n.borrow_lock_mask & (1 << k)) != 0 && n.escaped_below_depth < st.lock_depths[k] { ok = false }
+      if reg_link_store(
+        false, false, n.escaped_below_depth < st.lock_depths[k], (n.borrow_lock_mask & (1 << k)) != 0,
+        false, false, false,
+      ) != 0 { ok = false }
       k = k + 1
     }
     for c in (if n.detached { [] } else { n.children }) {
@@ -2150,7 +2153,7 @@ fn region_args(
       while j < args.length() {
         if j != i && refs[j] >= 0 && refs[j] / 8 != refs[i] / 8 &&
           reg_may_hold(tc, st, ty_of(args[j]), ti, args[j] is EMutArg(_, _)) &&
-          !reg_link_store(tc, env, st, refs[j], refs[i], args[i], ti) {
+          !region_link_store(tc, env, st, refs[j], refs[i], args[i], ti) {
           return reg_new(st)
         }
         j = j + 1
@@ -2174,22 +2177,25 @@ fn region_args(
 /// `dst` may hold `rhs` (the value of `value`) from now on. Reports `E_NOT_SEND` and returns
 /// false when that would let a guarded value out of its lock, or put a value that someone
 /// else can still reach into one. `slot`: `dst` is a binding being assigned, not changed.
-fn reg_link_store(
+fn region_link_store(
   tc : TypeChecker, env : Env, st : RegionState, dst : Int, rhs : Int, value : Expr, t : Ty, slot~ : Bool = false,
 ) -> Bool {
-  if dst < 0 { return true }
+  if dst < 0 { return reg_link_store(true, false, false, false, false, false, false) == 0 }
   let targets : Array[Int] = []
   if slot { targets.push(dst / 8) } else { reg_each(st, dst, false, fn(id) { targets.push(id) }) }
   let mut locks = 0
   if !slot { for id in targets { locks = locks | st.nodes[id].in_lock_mask } }
   if locks != 0 && !region_check_inward(tc, env, st, locks, rhs, value, t) { return false }
-  if rhs < 0 { return true }
+  if rhs < 0 { return reg_link_store(false, true, false, false, false, false, false) == 0 }
   let borrow = st.nodes[rhs / 8].borrow_lock_mask
   let mut ok = true
   for id in targets {
     let mut k = 0
     while k < st.lock_depths.length() {
-      if (borrow & (1 << k)) != 0 && st.nodes[id].escaped_below_depth < st.lock_depths[k] { ok = false }
+      if reg_link_store(
+        false, false, st.nodes[id].escaped_below_depth < st.lock_depths[k], (borrow & (1 << k)) != 0,
+        false, false, false,
+      ) != 0 { ok = false }
       k = k + 1
     }
   }
@@ -2216,14 +2222,15 @@ fn region_check_inward(tc : TypeChecker, env : Env, st : RegionState, locks : In
   let send_clo = env.last_expr_send_clo
   if rhs >= 0 {
     let n = st.nodes[rhs / 8]
-    if (locks & (locks - 1)) == 0 && n.borrow_lock_mask == locks && !n.has_external_nonsend { return true }
+    let same_guard = (locks & (locks - 1)) == 0 && n.borrow_lock_mask == locks && !n.has_external_nonsend
+    if reg_link_store(false, false, false, false, true, same_guard, false) == 0 { return true }
     env.last_expr_fresh = !reg_shares(st, rhs, -1) && ((rhs & REG_FRESH) != 0 || ((rhs & REG_LOCAL) != 0 && n.borrow_lock_mask == 0))
     env.last_expr_send_clo = false
   }
   let bad = check_mutex_value(tc, env, value, t)
   env.last_expr_fresh = fresh
   env.last_expr_send_clo = send_clo
-  !bad
+  reg_link_store(false, false, false, false, true, false, !bad) == 0
 }
 
 ///|
@@ -2240,7 +2247,7 @@ fn check_mutex_store(tc : TypeChecker, env : Env, dst : Expr, value : Expr, t : 
     EField(obj, _, _) | EIndex(obj, _, _) if assign => reg_of(tc, env, st, obj)
     _ => reg_of(tc, env, st, dst)
   }
-  let _ = reg_link_store(tc, env, st, d, reg_of(tc, env, st, value), value, t, slot=assign && dst is EIdent(_, _))
+  let _ = region_link_store(tc, env, st, d, reg_of(tc, env, st, value), value, t, slot=assign && dst is EIdent(_, _))
 }
 
 ///|
@@ -2252,9 +2259,13 @@ fn region_check_replace(tc : TypeChecker, env : Env, st : RegionState, es : Arra
   let r = reg_of(tc, env, st, es[1])
   let mut bad = false
   if keeps {
-    bad = (region_expr_locks(tc, env, st, es[1]) & lock) != 0
+    let ret_shares = (region_expr_locks(tc, env, st, es[1]) & lock) != 0
+    bad = reg_check_replace_with_leaf(true, true, false, ret_shares) != 0
   } else {
-    if reg_shares(st, reg_of(tc, env, st, es[0]), lock) && !tc_has_diag_at_span_since(tc, 0, expr_span(es[0])) {
+    let new_shares = reg_shares(st, reg_of(tc, env, st, es[0]), lock)
+    // The stored leaf's freshness was checked when it was visited.
+    if reg_check_replace_with_leaf(false, new_shares, true, false) != 0 &&
+      !tc_has_diag_at_span_since(tc, 0, expr_span(es[0])) {
       tc_err(
         tc,
         expr_span(es[0]),
