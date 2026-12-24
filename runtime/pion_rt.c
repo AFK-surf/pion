@@ -208,7 +208,10 @@ typedef struct {
     PionWorklist freeze;
     PionMapHint map_hint;
     struct PionTlSlot *tl; uint32_t tl_cap; struct PionThreadExit *ed; /* #thread_local slots by id - 1; exit hook data */
+    struct PionOnceFrame *once; /* the initializers this thread is running, innermost first */
 } PionThreadTLS;
+
+typedef struct PionOnceFrame { uint32_t *guard; struct PionOnceFrame *up; } PionOnceFrame;
 
 /* #thread_local slot; st: 0 unset, 1 initializing, 2 scalar, 3 object. */
 typedef struct PionTlSlot { uint64_t val; uint64_t st; } PionTlSlot;
@@ -641,8 +644,7 @@ static PION_NOINLINE PION_COLD PION_MINSIZE PionThreadTLS *pion_tls_mt(void) {
      * (lazily, foreign threads included) and its exit hook once. */
     if (__builtin_expect(!tls->ed, 0)) {
         if (!tls->tid) {
-            /* 64-bit, so it never wraps back to a live tid. A tid stays below
-             * 2^31: pion_once_call also stores tid + 2, which must not wrap. */
+            /* 64-bit, so it never wraps back to a live tid; a tid stays below 2^31. */
             uint64_t t = atomic_fetch_add_explicit(&g_next_tid, 1u, memory_order_relaxed);
             if (__builtin_expect(t > 0x7FFFFFFFu, 0)) PION_FAIL(tid_exhausted);
             tls->tid = (uint32_t)t;
@@ -3807,23 +3809,26 @@ PION_HOT uint64_t pion_tl_get(uint32_t *id_cell, uint64_t (*init_fn)(void), int3
 
 PION_MINSIZE void pion_once_call(uint32_t *guard, void (*init_fn)(void)) {
     _Atomic uint32_t *ag = (_Atomic uint32_t *)guard;
-    if (atomic_load_explicit(ag, memory_order_acquire) == 1u) {
-        return;
+    if (atomic_load_explicit(ag, memory_order_acquire) == 1u) return;
+    PionThreadTLS *tls = PION_TLS_HOT();
+    /* A running initializer calls back into its own package: go on. The thread
+     * is told by its own list, not by `pion_cur_tid()`, which is 1 on every
+     * thread until `pion_enter_mt()`. */
+    for (PionOnceFrame *f = tls->once; f; f = f->up) {
+        if (f->guard == guard) return;
     }
-    uint32_t my_tag = (uint32_t)pion_cur_tid() + 2u;
     for (;;) {
-        uint32_t cur = atomic_load_explicit(ag, memory_order_acquire);
-        if (cur == 1u || cur == my_tag) return;
-        if (cur == 0u) {
-            if (atomic_compare_exchange_strong_explicit(
-                    ag, &cur, my_tag,
-                    memory_order_acq_rel, memory_order_acquire)) {
-                init_fn();
-                atomic_store_explicit(ag, 1u, memory_order_release);
-                return;
-            }
-            continue;
+        uint32_t cur = 0u;
+        if (atomic_compare_exchange_strong_explicit(
+                ag, &cur, 2u, memory_order_acquire, memory_order_acquire)) {
+            PionOnceFrame f = { guard, tls->once };
+            tls->once = &f;
+            init_fn();
+            tls->once = f.up;
+            atomic_store_explicit(ag, 1u, memory_order_release);
+            return;
         }
+        if (cur == 1u) return;
 #if defined(PION_MODEL_CHECK)
         PION_MC_SPIN_ASSUME(atomic_load_explicit(ag, memory_order_acquire) == 1u);
 #elif defined(_WIN32)
