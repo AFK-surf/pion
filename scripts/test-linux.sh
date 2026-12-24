@@ -1225,6 +1225,8 @@ PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p112_bounded_format_and_swtof_sched/ru
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/mut_global_workspace/run_e2e.sh" "$PIONC"  # shard 1
 # `pionc check --include-tests`: test files checked as `pionc test` compiles them, the unchecked-file count otherwise.
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/check_include_tests/run_e2e.sh" "$PIONC"  # shard 1
+# `unlisted_projects` of `check|lint|test --workspace`: tracked projects that are not members.
+PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/unlisted_projects/run_e2e.sh" "$PIONC"  # shard 1
 # P126: Opt-Track X1 ecosystem codegen (cross-file immediately consumed Result/Option through scalar slots incl. ByteReader receiver writes, early Err, caller shadowing and argument `?`; immediately destructured 2-5 field primitive tuples in private stack slots, escaping / object-field tuples keep the heap box; fixed FixedArray / ImmArray literal table aliases check bounds against the literal length, shadowing / `let mut` / Array keep the header; native dev + --release SSA guards and exact output, Wasm32 dev + --release output).
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p126_ecosystem_unbox_fixed_len/run_e2e.sh" "$PIONC"  # shard 0
 # P131: owned left operands of `if` / `while` condition comparisons held across an early-exiting right operand (qbe_emit_cond_branch_leaf; String == / != / < / >=, loop break / continue, `?`, Array[Int], #derive(Eq) struct / enum with String fields, StrView, a left operand that leaves itself; dev + --release native, ASan/LSan and Wasm32 exact output).

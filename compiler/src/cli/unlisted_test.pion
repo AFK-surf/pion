@@ -1,0 +1,163 @@
+fn unlisted_test_push32(out : Array[Int], v : Int) -> Unit {
+  out.push((v >> 24) & 255)
+  out.push((v >> 16) & 255)
+  out.push((v >> 8) & 255)
+  out.push(v & 255)
+}
+
+/// A git index of regular files; a path starting with `>` is a symlink.
+fn unlisted_test_index(version : Int, oid : Int, paths : Array[String], split : Bool) -> Array[Int] {
+  let out = [68, 73, 82, 67]
+  unlisted_test_push32(out, version)
+  unlisted_test_push32(out, paths.length())
+  let mut prev = ""
+  for raw in paths {
+    let link = drv_starts_with(raw, ">")
+    let path = if link { slice_str(raw, 1, raw.length()) } else { raw }
+    let start = out.length()
+    for i in 0..<24 {
+      out.push(255)
+    }
+    unlisted_test_push32(out, if link { 0xa000 } else { 0x81a4 })
+    for i in 0..<12 + oid {
+      out.push(47)
+    }
+    let extended = version == 3
+    let n = if path.length() > 0xfff { 0xfff } else { path.length() }
+    out.push((n >> 8) | (if extended { 0x40 } else { 0 }))
+    out.push(n & 255)
+    if extended {
+      out.push(0x40)
+      out.push(0)
+    }
+    let mut keep = 0
+    if version == 4 {
+      while keep < prev.length() && keep < path.length() && str_code_at(prev, keep) == str_code_at(path, keep) {
+        keep = keep + 1
+      }
+      let strip = prev.length() - keep
+      if strip > 127 {
+        out.push(((strip >> 7) - 1) | 128)
+      }
+      out.push(strip & 127)
+      prev = path
+    }
+    for i in keep..<path.length() {
+      out.push(str_code_at(path, i))
+    }
+    out.push(0)
+    while version != 4 && (out.length() - start) % 8 != 0 {
+      out.push(0)
+    }
+  }
+  if split {
+    unlisted_test_push32(out, 0x6c696e6b)
+    unlisted_test_push32(out, 0)
+  }
+  for i in 0..<oid {
+    out.push(1)
+  }
+  out
+}
+
+fn unlisted_test_bytes(v : Array[Int], n : Int) -> Bytes {
+  let b = Bytes::new(n)
+  for i in 0..<n {
+    b.write_u8(i, v[i])
+  }
+  b
+}
+
+fn unlisted_test_long(n : Int) -> String {
+  let sb = StringBuilder()
+  for i in 0..<n {
+    sb.write_string("abcdefg/")
+  }
+  sb.to_string()
+}
+
+test "drv_git_index_projects reads every index version and object id length" {
+  let long = unlisted_test_long(600)
+  let paths = [
+    "pion.toml",
+    "ws/" + long + "pion.toml",
+    "ws/a/main.pion",
+    "ws/a/pion.toml",
+    "ws/a/pion.toml",
+    ">ws/b/pion.toml",
+    "ws/c/not-pion.toml",
+    "ws/c/pion.toml.bak",
+    "ws/pion.toml",
+    "ws/z/y/pion.toml",
+    "ws2/pion.toml",
+  ]
+  let below = [slice_str(long, 0, long.length() - 1), "a", "z/y"]
+  for version in 2..=4 {
+    for oid in [20, 32] {
+      let v = unlisted_test_index(version, oid, paths, false)
+      let b = unlisted_test_bytes(v, v.length())
+      assert_eq((version, oid, drv_git_index_projects(b, "ws/")), (version, oid, Some(below)))
+      match drv_git_index_projects(b, "") {
+        Some(all) => assert_eq(all.length(), 5)
+        None => panic("index not read")
+      }
+      let s = unlisted_test_index(version, oid, paths, true)
+      assert_eq(drv_git_index_projects(unlisted_test_bytes(s, s.length()), "ws/"), None)
+    }
+  }
+}
+
+test "drv_git_index_projects refuses a damaged index" {
+  let paths = ["a/pion.toml", "b/pion.toml"]
+  for version in 2..=4 {
+    let v = unlisted_test_index(version, 20, paths, false)
+    // Cut anywhere, it is refused or read whole, never out of bounds.
+    for n in 0..<v.length() {
+      match drv_git_index_projects(unlisted_test_bytes(v, n), "") {
+        Some(dirs) => assert_eq(dirs, ["a", "b"])
+        None => ()
+      }
+    }
+    let b = unlisted_test_bytes(v, v.length())
+    b.write_u8(8, 127)
+    assert_eq(drv_git_index_projects(b, ""), None)
+  }
+  let v = unlisted_test_index(5, 20, paths, false)
+  assert_eq(drv_git_index_projects(unlisted_test_bytes(v, v.length()), ""), None)
+}
+
+test "drv_ws_add_unlisted names what the workspace did not load" (w : World) {
+  let repo = drv_canon_dir(w, cas_batch_test_dir(w))
+  let ws = repo + "/ws"
+  for d in ["m", "extra", "other", "other/x", "gone"] {
+    ws_load_test_member(w, ws + "/" + d)
+  }
+  let _ = fs_write(w, ws + "/pion.toml", "[workspace]\nmembers = [\"m\"]\n")
+  let _ = fs_write(w, ws + "/other/pion.toml", "[workspace]\nmembers = [\"x\"]\n")
+  let _ = fs_remove(w, ws + "/gone/pion.toml")
+  let v = unlisted_test_index(
+    2,
+    20,
+    ["ws/extra/pion.toml", "ws/gone/pion.toml", "ws/m/pion.toml", "ws/other/pion.toml", "ws/other/x/pion.toml", "ws/pion.toml"],
+    false,
+  )
+  let index = unlisted_test_bytes(v, v.length())
+  let nodes = match drv_load_workspace(w, ws) {
+    Ok(l) => l.nodes
+    Err(e) => panic(e)
+  }
+  let names = fn() -> Array[String] {
+    let out : Array[DrvUnlisted] = []
+    drv_ws_add_unlisted(w, ws, nodes, out)
+    if out.length() == 0 { [] } else { out[0].dirs }
+  }
+  // Without git there is no answer.
+  assert_eq(names(), [])
+  let _ = fs_mkdir_p(w, repo + "/.git")
+  let _ = fs_write_bytes(w, repo + "/.git/index", index)
+  assert_eq(names(), ["extra", "other"])
+  // A linked worktree's `.git` is a file.
+  let _ = fs_rename(w, repo + "/.git", repo + "/git-dir")
+  let _ = fs_write(w, repo + "/.git", "gitdir: git-dir\n")
+  assert_eq(names(), ["extra", "other"])
+}

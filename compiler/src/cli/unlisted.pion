@@ -1,0 +1,277 @@
+// Projects below a workspace that `--workspace` runs do not reach (SPEC.md §5.1
+// `unlisted_projects`). They are read off the git index, one file, instead of
+// walking the tree: it names every tracked `pion.toml` and no ignored one.
+
+///|
+/// How many of a workspace's unlisted projects the JSON field and the note name.
+let DRV_UNLISTED_JSON : Int = 20
+
+///|
+let DRV_UNLISTED_NOTE : Int = 3
+
+///|
+struct DrvUnlisted {
+  workspace : String
+  /// Relative to `workspace`, in the order of the index (byte order).
+  dirs : Array[String]
+}
+
+///|
+/// The directories below `prefix` (`""` or `a/b/`) whose `pion.toml` a git index
+/// lists, relative to `prefix`, without `prefix` itself. `None` for an index this
+/// does not read: a split one, or not versions 2 to 4.
+fn drv_git_index_projects(b : Bytes, prefix : String) -> Option[Array[String]] {
+  if b.length() < 12 || b.read_i32_be(0) != 0x44495243 {
+    return None
+  }
+  let version = b.read_i32_be(4)
+  if version < 2 || version > 4 {
+    return None
+  }
+  // The object id's length is only in the repository's configuration: an index
+  // read with the wrong one fails at its first entries.
+  match drv_git_index_projects_oid(b, prefix, version, 20) {
+    Some(v) => Some(v)
+    None => drv_git_index_projects_oid(b, prefix, version, 32)
+  }
+}
+
+///|
+fn drv_git_index_projects_oid(b : Bytes, prefix : String, version : Int, oid : Int) -> Option[Array[String]] {
+  let out : Array[String] = []
+  let end = b.length() - oid
+  let entries = b.read_i32_be(8)
+  let mut last = ""
+  // Version 4 stores each path as what differs from the one before.
+  let mut path = ""
+  let mut at = 12
+  let mut n = 0
+  while n < entries {
+    let mut p = at + 40 + oid + 2
+    if p > end {
+      return None
+    }
+    let kind = b[at + 26].to_int() >> 4
+    if kind != 8 && kind != 10 && kind != 14 && kind != 4 {
+      return None
+    }
+    let flags = b.read_u16_be(p - 2)
+    if (flags & 0x4000) != 0 {
+      p = p + 2
+    }
+    let mut keep = 0
+    if version == 4 {
+      let mut strip = 0
+      let mut more = true
+      let mut first = true
+      while more {
+        if p >= end || strip > 0xffffff {
+          return None
+        }
+        let c = b[p].to_int()
+        strip = ((if first { 0 } else { strip + 1 }) << 7) | (c & 127)
+        more = (c & 128) != 0
+        first = false
+        p = p + 1
+      }
+      keep = path.length() - strip
+      if keep < 0 {
+        return None
+      }
+    }
+    let mut stop = p + (flags & 0xfff) - keep
+    if (flags & 0xfff) == 0xfff {
+      stop = p
+      while stop < end && b[stop].to_int() != 0 {
+        stop = stop + 1
+      }
+    }
+    if stop < p || stop >= end || b[stop].to_int() != 0 {
+      return None
+    }
+    if version == 4 {
+      path = slice_str(path, 0, keep) + b.view(p, stop).to_string()
+      at = stop + 1
+    } else {
+      // Padded with 1 to 8 NULs to a multiple of 8.
+      at = at + ((stop - at + 8) & -8)
+    }
+    let is_file = kind == 8
+    let named = if version == 4 {
+      drv_ends_with(path, "/pion.toml")
+    } else {
+      stop - p >= 10 && b[stop - 1].to_int() == 108 && b[stop - 10].to_int() == 47 &&
+      b.view(stop - 9, stop).to_string() == "pion.toml"
+    }
+    if is_file && named {
+      let full = if version == 4 { path } else { b.view(p, stop).to_string() }
+      // An unmerged file has an entry per side.
+      if full != last && drv_starts_with(full, prefix) && full.length() > prefix.length() + 10 {
+        out.push(slice_str(full, prefix.length(), full.length() - 10))
+      }
+      last = full
+    }
+    n = n + 1
+  }
+  if at + 4 <= end && b.read_i32_be(at) == 0x6c696e6b {
+    return None
+  }
+  Some(out)
+}
+
+///|
+/// The git index of the checkout that holds canonical `dir`, and the checkout.
+fn drv_git_index_of(world : World, dir : String) -> Option[(Bytes, String)] {
+  let mut repo = dir
+  while repo != "" {
+    let dot = drv_join_path(repo, ".git")
+    if drv_lstat_kind(dot) != 0 {
+      let git_dir = if fs_is_dir(world, dot) {
+        dot
+      } else {
+        // A linked worktree or a submodule: `gitdir: <path>`.
+        match fs_read(world, dot) {
+          Ok(t) if drv_starts_with(t, "gitdir:") =>
+            drv_resolve_rel_path(repo, slice_str(t, 7, t.length()).trim())
+          _ => return None
+        }
+      }
+      return match fs_read_bytes_if_exists(world, drv_join_path(git_dir, "index")) {
+        Ok(Some(b)) => Some((b, repo))
+        _ => None
+      }
+    }
+    repo = drv_parent_dir(repo)
+  }
+  None
+}
+
+///|
+/// Adds the tracked projects below the workspace at `root_dir` that are not among
+/// its loaded packages `nodes`. Of another workspace only its root is named.
+fn drv_ws_add_unlisted(world : World, root_dir : String, nodes : Array[PkgNodeInput], out : Array[DrvUnlisted]) -> Unit {
+  let ws = drv_abs_path(world, root_dir)
+  let ws_canon = drv_canon_dir(world, ws)
+  let (index, repo) = match drv_git_index_of(world, ws_canon) {
+    Some(v) => v
+    None => return
+  }
+  let prefix = if ws_canon == repo { "" } else { pkg_rebase_rel_path(repo, ws_canon) + "/" }
+  let projects = match drv_git_index_projects(index, prefix) {
+    Some(v) => v
+    None => return
+  }
+  // Loaded local packages; the value says whether the index names it so.
+  let loaded : Map[String, Bool] = Map([])
+  for n in nodes {
+    if !drv_is_git_source_id(n.source_id) && !drv_starts_with(n.source_id, "std|") && n.dir != ws {
+      loaded.set(n.dir, false)
+    }
+  }
+  let mut rest : Array[String] = []
+  for rel in projects {
+    let dir = drv_join_path(ws, rel)
+    if loaded.contains(dir) {
+      loaded.set(dir, true)
+    } else {
+      rest.push(rel)
+    }
+  }
+  if rest.length() == 0 {
+    return
+  }
+  // A package loaded through a link, or under another spelling of its path.
+  let real : Map[String, Bool] = Map([])
+  for dir in loaded.keys() {
+    if loaded.get(dir) is Some(false) {
+      real.set(drv_canon_dir(world, dir), true)
+    }
+  }
+  let left : Map[String, Bool] = Map([])
+  for rel in rest {
+    // Deleted, or left out of a sparse checkout.
+    if !real.contains(drv_join_path(ws_canon, rel)) &&
+      fs_exists(world, drv_join_path(drv_join_path(ws, rel), "pion.toml")) {
+      left.set(rel, true)
+    }
+  }
+  let dirs : Array[String] = []
+  let is_ws : Map[String, Bool] = Map([])
+  for rel in rest {
+    if !left.contains(rel) {
+      continue
+    }
+    let mut up = drv_parent_dir(rel)
+    let mut inside = false
+    while up != "" && !inside {
+      if left.contains(up) {
+        inside = match is_ws.get(up) {
+          Some(v) => v
+          None => {
+            let mf_path = drv_join_path(drv_join_path(ws, up), "pion.toml")
+            let v = match fs_read(world, mf_path) {
+              Ok(t) if t.index_of("workspace") >= 0 =>
+                match parse_pion_toml(t) {
+                  Ok(mf) => mf.is_workspace
+                  Err(_) => false
+                }
+              _ => false
+            }
+            is_ws.set(up, v)
+            v
+          }
+        }
+      }
+      up = drv_parent_dir(up)
+    }
+    if !inside {
+      dirs.push(rel)
+    }
+  }
+  if dirs.length() > 0 {
+    out.push(DrvUnlisted::{ workspace: ws, dirs })
+  }
+}
+
+///|
+/// `json` with a trailing `unlisted_projects` field when there are any.
+fn drv_json_with_unlisted(json : String, unlisted : Array[DrvUnlisted]) -> String {
+  if unlisted.length() == 0 || !drv_ends_with(json, "}") {
+    return json
+  }
+  let sb = StringBuilder()
+  sb.write_string(slice_str(json, 0, json.length() - 1))
+  let mut sep = ",\"unlisted_projects\":["
+  for u in unlisted {
+    sb.write_string(sep + "{\"workspace\":" + drv_json_q(u.workspace) + ",\"count\":" + u.dirs.length().to_string())
+    sep = ",\"dirs\":["
+    let mut i = 0
+    while i < u.dirs.length() && i < DRV_UNLISTED_JSON {
+      sb.write_string(sep + drv_json_q(u.dirs[i]))
+      sep = ","
+      i = i + 1
+    }
+    sb.write_string("]}")
+  }
+  sb.write_string("]}")
+  sb.to_string()
+}
+
+///|
+/// The same in one line on stderr for each workspace.
+fn drv_note_unlisted(world : World, cmd : String, unlisted : Array[DrvUnlisted]) -> Unit {
+  for u in unlisted {
+    let first : Array[String] = []
+    for d in u.dirs {
+      if first.length() < DRV_UNLISTED_NOTE {
+        first.push(d)
+      }
+    }
+    io_eprintln(
+      world,
+      "note: `pionc " + cmd + " --workspace` did not cover " + u.dirs.length().to_string() +
+      " project(s) below " + u.workspace + " that are not members: " +
+      drv_target_sample(first, u.dirs.length()),
+    )
+  }
+}

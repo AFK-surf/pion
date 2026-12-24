@@ -2631,6 +2631,15 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
   `--fix` takes it too and then applies edits in test files.
 - `unchecked_test_files` (optional, present only when non-zero, never affecting `ok` or the exit code): how many `*_test.pion` files those packages and directories have that this run did not check (without `--include-tests` all of them, with it those left out because the sources of their package or test closure have errors);
   without `--json` a `note:` line on stderr says the same.
+- `unlisted_projects` (optional, only with `--workspace` and when there are any, never affecting `ok` or the exit code): `[{"workspace":"<absolute root>","count":N,"dirs":["..."]}]`, the projects below the workspace that the command did not load.
+  A project counts when git tracks its `pion.toml` and the file exists, and it is neither a member nor a package loaded as a `path` dependency of one.
+  `dirs` holds the first 20 in byte order of their `pion.toml` paths, relative to `workspace`; `count` is the number of all.
+  A member left out by `--exclude` is not named, and of another `[workspace]` only its root is, not what is below it.
+  They are read off the git index (versions 2 to 4, also of a linked worktree) rather than by walking directories, so ignored and not yet added projects are not named.
+  Outside a git checkout, or with a split index, the field is absent.
+  `pionc lint` and `pionc test` report the same field;
+  without `--json` one `note:` line per workspace on stderr gives the count and the first 3.
+  `--fix` leaves it out.
 - `E_PARSE` noise control: parser `E_PARSE` diagnostics at a `(line, col)` already reported by the lexer (or exact duplicate `(line, col, message)` parser diagnostics) are deduplicated;
   a reserved keyword used as the name of a parameter, `let` or tuple binding, loop variable or closure parameter is reported at that declaration, and its uses within the scope of the binding are read as an identifier instead of being reported again, except where the spelling could be the keyword's own syntax (`scope(`, `guard (`, `match -x`), which keeps that meaning;
   downstream type-checker diagnostics whose line falls inside the enclosing top-level declaration range of an `E_PARSE` error are suppressed while unaffected sibling declarations, clean sibling files, and recoverable `E_HABIT_*` diagnostics continue to report normally.

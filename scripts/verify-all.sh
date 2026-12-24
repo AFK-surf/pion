@@ -975,6 +975,8 @@ sh "$ROOT_DIR/tests/e2e/pkg_no_io/run_e2e.sh" "$PIONC2"
 # `pionc check --include-tests`: test files checked as `pionc test` compiles them, the unchecked-file count otherwise.
 # offload S: run_e2e.sh:70-124,136-181 check front-end diagnostics and invalidation after edits with pionc check. Cache checks concern the front end only.
 sh "$ROOT_DIR/tests/e2e/check_include_tests/run_e2e.sh" "$PIONC2"
+# offload S: which tracked projects `check|lint|test --workspace` name as not covered; the git index is read the same on every host.
+sh "$ROOT_DIR/tests/e2e/unlisted_projects/run_e2e.sh" "$PIONC2"
 # offload S: `pionc diag wasm-size --json` (check.py:66); nothing native
 sh "$ROOT_DIR/tests/e2e/diag_wasm_size/run_e2e.sh" "$PIONC2"
 # offload S: saturating float-to-int, native == Wasm32 bit for bit (run_e2e.sh:2-7; native :197,201); arm64 lowering is checked natively by Linux ARM64 too
