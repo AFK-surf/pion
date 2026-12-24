@@ -7697,13 +7697,17 @@ fn drv_test_cstub_overlap_abort(
 }
 
 ///|
-fn drv_test_fail(world : World, as_json : Bool, msg : String) -> Int {
+fn drv_test_fail(world : World, as_json : Bool, msg : String, reach~ : Bool = false) -> Int {
   if as_json {
-    if drv_starts_with(msg, "{\"ok\":") || drv_starts_with(msg, "{\"diagnostics\":") {
-      io_println(world, msg)
+    let doc = if drv_starts_with(msg, "{\"ok\":") || drv_starts_with(msg, "{\"diagnostics\":") {
+      msg
     } else {
-      io_println(world, "{\"ok\":false," + drv_json_err_fields(msg) + "}")
+      "{\"ok\":false," + drv_json_err_fields(msg) + "}"
     }
+    io_println(
+      world,
+      if reach { drv_json_with_reach_snapshot(doc, "reach snapshot not written: the run did not complete") } else { doc },
+    )
   } else if drv_starts_with(msg, "error:") || drv_starts_with(msg, "{") {
     io_eprintln(world, msg)
   } else {
@@ -10936,6 +10940,28 @@ fn drv_json_with_test_bins(json : String, bins : Array[(String, String, String, 
 }
 
 ///|
+/// Appends `reach_snapshot` to a `--json` document of a `--write-reach` run;
+/// a snapshot that was not written (`err` is not empty) also clears `ok`.
+fn drv_json_with_reach_snapshot(json : String, err : String) -> String {
+  if !drv_ends_with(json, "}") {
+    return json
+  }
+  if err.length() == 0 {
+    return slice_str(json, 0, json.length() - 1) + ",\"reach_snapshot\":{\"written\":true}}"
+  }
+  let ok_head = "{\"ok\":true,"
+  let doc = if drv_starts_with(json, ok_head) {
+    "{\"ok\":false," + slice_str(json, ok_head.length(), json.length())
+  } else {
+    json
+  }
+  slice_str(doc, 0, doc.length() - 1) +
+  ",\"reach_snapshot\":{\"written\":false,\"error\":" +
+  drv_json_q(err) +
+  "}}"
+}
+
+///|
 fn drv_run_tests_cmd(
   world : World,
   targets : Array[String],
@@ -11082,13 +11108,16 @@ fn drv_run_tests_cmd(
     return drv_test_fail(world, as_json, msg)
   }
   if n_manifest == targets.length() {
+    let write_reach = reach_opts.write_path.length() > 0
+    // Ends the run on an error that leaves no report.
+    let run_fail = fn(msg : String) -> Int { drv_test_fail(world, as_json, msg, reach=write_reach) }
     let eff_manifest_dirs : Array[String] = []
     if all_workspace {
       let seen_ws : Map[String, Bool] = Map([])
       let mut mdi = 0
       while mdi < manifest_dirs.length() {
         match drv_resolve_workspace_root_for_flag(world, manifest_dirs[mdi]) {
-          Err(msg) => return drv_test_fail(world, as_json, msg)
+          Err(msg) => return run_fail(msg)
           Ok(ws_dir) => {
             let norm_ws = drv_normalize_path(ws_dir)
             if !seen_ws.contains(norm_ws) {
@@ -11127,7 +11156,7 @@ fn drv_run_tests_cmd(
         Err(msg) => {
           if as_json {
             drv_cas_pin_close(world, pin)
-            return drv_test_fail(world, true, msg)
+            return run_fail(msg)
           }
           let _ = drv_test_fail(world, false, msg)
           had_prep_err = true
@@ -11152,7 +11181,7 @@ fn drv_run_tests_cmd(
         Err(msg) => {
           if as_json {
             drv_cas_pin_close(world, pin)
-            return drv_test_fail(world, true, msg)
+            return run_fail(msg)
           }
           let _ = drv_test_fail(world, false, msg)
           had_prep_err = true
@@ -11181,7 +11210,7 @@ fn drv_run_tests_cmd(
     match drv_validate_test_pkg_filters(groups, ws_loads, only_pkgs, exclude_pkgs) {
       Err(msg) => {
         drv_cas_pin_close(world, pin)
-        return drv_test_fail(world, as_json, msg)
+        return run_fail(msg)
       }
       Ok(_) => ()
     }
@@ -11249,7 +11278,7 @@ fn drv_run_tests_cmd(
         {
           Err(e) => {
             drv_cas_pin_close(world, pin)
-            return drv_test_fail(world, as_json, e)
+            return run_fail(e)
           }
           Ok(_) => ()
         }
@@ -11268,7 +11297,7 @@ fn drv_run_tests_cmd(
         {
           Err(e) => {
             drv_cas_pin_close(world, pin)
-            return drv_test_fail(world, as_json, e)
+            return run_fail(e)
           }
           Ok(_) => ()
         }
@@ -11282,7 +11311,7 @@ fn drv_run_tests_cmd(
       match drv_events_path(world, events_path, active_target, inputs, false, true) {
         Err(e) => {
           drv_cas_pin_close(world, pin)
-          return drv_test_fail(world, as_json, e)
+          return run_fail(e)
         }
         Ok(_) => ()
       }
@@ -11321,7 +11350,7 @@ fn drv_run_tests_cmd(
             Err(msg) => {
               if as_json {
                 drv_cas_pin_close(world, pin)
-                return drv_test_fail(world, true, msg)
+                return run_fail(msg)
               }
               let _ = drv_test_fail(world, false, msg)
               had_prep_err = true
@@ -11430,7 +11459,7 @@ fn drv_run_tests_cmd(
               if as_json {
                 drv_remove_temp_files(world, prep_temp_ssas)
                 drv_cas_pin_close(world, pin)
-                return drv_test_fail(world, true, msg)
+                return run_fail(msg)
               }
               let _ = drv_test_fail(world, false, msg)
               had_prep_err = true
@@ -11469,7 +11498,7 @@ fn drv_run_tests_cmd(
         Err(e) => {
           drv_remove_temp_files(world, prep_temp_ssas)
           drv_cas_pin_close(world, pin)
-          return drv_test_fail(world, as_json, e)
+          return run_fail(e)
         }
         Ok(_) => ()
       }
@@ -11489,7 +11518,7 @@ fn drv_run_tests_cmd(
         Err(e) => {
           drv_remove_temp_files(world, prep_temp_ssas)
           drv_cas_pin_close(world, pin)
-          return drv_test_fail(world, as_json, e)
+          return run_fail(e)
         }
         Ok(_) => ()
       }
@@ -11498,7 +11527,7 @@ fn drv_run_tests_cmd(
       if had_prep_err {
         drv_remove_temp_files(world, prep_temp_ssas)
         drv_cas_pin_close(world, pin)
-        return drv_test_fail(world, as_json, "--events cannot verify inputs after preparation failed")
+        return run_fail("--events cannot verify inputs after preparation failed")
       }
       let inputs = protected_inputs.copy()
       inputs.push(reach_opts.write_path)
@@ -11507,7 +11536,7 @@ fn drv_run_tests_cmd(
         Err(e) => {
           drv_remove_temp_files(world, prep_temp_ssas)
           drv_cas_pin_close(world, pin)
-          return drv_test_fail(world, as_json, e)
+          return run_fail(e)
         }
         Ok(_) => ()
       }
@@ -11521,7 +11550,7 @@ fn drv_run_tests_cmd(
       Err(e) => {
         drv_remove_temp_files(world, prep_temp_ssas)
         drv_cas_pin_close(world, pin)
-        return drv_test_fail(world, as_json, e)
+        return run_fail(e)
       }
       Ok(_) => ()
     }
@@ -11576,7 +11605,7 @@ fn drv_run_tests_cmd(
     if streaming && require_match && counts.matched == 0 {
       drv_remove_temp_files(world, prep_temp_ssas)
       drv_cas_post_run_evict(world, cache_dir, pin, [])
-      return drv_test_fail(world, as_json, drv_test_filter_error(filters, all_tested, counts.discovered, prep_src_paths))
+      return run_fail(drv_test_filter_error(filters, all_tested, counts.discovered, prep_src_paths))
     }
     let mut selection_json = ""
     let write_snap_pkgs : Array[ReachSnapPkg] = []
@@ -11862,7 +11891,7 @@ fn drv_run_tests_cmd(
           Err(e) => {
             if as_json || streaming {
               drv_cas_pin_close(world, pin)
-              return drv_test_fail(world, as_json, e)
+              return run_fail(e)
             }
             let _ = drv_test_fail(world, false, e)
             had_prep_err = true
@@ -11875,7 +11904,7 @@ fn drv_run_tests_cmd(
         match drv_run_wasm_events(world, events_path, build_start, inputs_incomplete[0], built_bins, eff_run_jobs, isolate, as_json, all_pkgs, all_names, all_oks, test_env, timings=timings, out_dur_us=all_dur_us, out_phase_ms=ws_phase_ms) {
           Err(e) => {
             drv_cas_pin_close(world, pin)
-            return drv_test_fail(world, as_json, e)
+            return run_fail(e)
           }
           Ok(_) => ()
         }
@@ -11926,7 +11955,7 @@ fn drv_run_tests_cmd(
         Err(e) => {
           drv_remove_temp_files(world, ws_ephemeral_bins)
           drv_cas_pin_close(world, pin)
-          return drv_test_fail(world, as_json, e)
+          return run_fail(e)
         }
         Ok(b_err) => if b_err { had_prep_err = true }
       }
@@ -11945,7 +11974,7 @@ fn drv_run_tests_cmd(
           Err(e) => {
             drv_remove_temp_files(world, ws_ephemeral_bins)
             drv_cas_post_run_evict(world, cache_dir, pin, keep_keys)
-            return drv_test_fail(world, as_json, e)
+            return run_fail(e)
           }
           Ok(_) => ()
         }
@@ -11965,6 +11994,9 @@ fn drv_run_tests_cmd(
           if live_bins.length() > 0 {
             drv_print_test_norun_text(world, live_bins, total_deps_skipped, false, test_env)
           }
+          if write_reach {
+            io_eprintln(world, "error: reach snapshot not written: preparation failed")
+          }
         }
         return 1
       }
@@ -11980,38 +12012,53 @@ fn drv_run_tests_cmd(
       }
       chk_i = chk_i + 1
     }
-    if write_path.length() > 0 && all_tests_passed {
-      if write_reach_err.length() > 0 {
-        return drv_test_fail(world, as_json, write_reach_err)
+    // A snapshot that cannot be written never hides the report of this run.
+    if write_reach {
+      if !all_tests_passed {
+        let why = "reach snapshot not written: " + (if had_prep_err { "preparation failed" } else { "tests failed" })
+        write_reach_err = if write_reach_err.length() > 0 { why + "; " + write_reach_err } else { why }
+      } else if write_reach_err.length() == 0 {
+        if reach_snap_has_dup_stable_id(write_snap_pkgs) {
+          write_reach_err = "cannot write reach snapshot: duplicate or empty stable_id"
+        } else {
+          let write_no_clobber = inputs_incomplete.length() > 0 && inputs_incomplete[0]
+          match
+            drv_reach_check_write_path(
+              world,
+              write_path,
+              active_target,
+              out_bin_arg,
+              cache_dir,
+              protected_inputs,
+              write_no_clobber,
+            )
+          {
+            Err(e) => write_reach_err = e
+            Ok(_) => {
+              let snap_txt = reach_encode_snap_json(ReachSnap::{
+                format: "reach-snap-v1",
+                hash_mode: "noline-v1",
+                verified: reach_verified_after_pass(no_run, base_verified, skipped),
+                packages: write_snap_pkgs,
+              })
+              match drv_write_text_atomic_ex(world, write_path, snap_txt, write_no_clobber) {
+                Err(e) => write_reach_err = e
+                Ok(_) => ()
+              }
+            }
+          }
+        }
       }
-      if reach_snap_has_dup_stable_id(write_snap_pkgs) {
-        return drv_test_fail(world, as_json, "cannot write reach snapshot: duplicate or empty stable_id")
+      if !as_json && write_reach_err.length() > 0 {
+        io_eprintln(world, drv_err_text(write_reach_err))
       }
-      let write_no_clobber = inputs_incomplete.length() > 0 && inputs_incomplete[0]
-      match
-        drv_reach_check_write_path(
-          world,
-          write_path,
-          active_target,
-          out_bin_arg,
-          cache_dir,
-          protected_inputs,
-          write_no_clobber,
-        )
-      {
-        Err(e) => return drv_test_fail(world, as_json, e)
-        Ok(_) => ()
-      }
-      let snap_txt = reach_encode_snap_json(ReachSnap::{
-        format: "reach-snap-v1",
-        hash_mode: "noline-v1",
-        verified: reach_verified_after_pass(no_run, base_verified, skipped),
-        packages: write_snap_pkgs,
-      })
-      match drv_write_text_atomic_ex(world, write_path, snap_txt, write_no_clobber) {
-        Err(e) => return drv_test_fail(world, as_json, e)
-        Ok(_) => ()
-      }
+    }
+    let unwritten_err = write_reach_err
+    // The exit code when nothing else failed; failed tests or preparation stay `1`.
+    // Not `3`: the Windows C runtime's `abort()` ends a crashed process with it.
+    let unwritten_rc = if unwritten_err.length() > 0 { 4 } else { 0 }
+    let with_reach = fn(json : String) -> String {
+      if write_reach { drv_json_with_reach_snapshot(json, unwritten_err) } else { json }
     }
     let write_diag_test = fn() -> Unit {
       if diag_test_on {
@@ -12042,7 +12089,7 @@ fn drv_run_tests_cmd(
         let wasm_rt = if is_wasm { drv_resolve_existing_wasm_rt(world) } else { "" }
         io_println(
           world,
-          drv_json_with_selection(
+          with_reach(drv_json_with_selection(
             drv_json_with_test_bins(
               drv_json_with_stub_fallbacks(
                 drv_format_test_norun_json(
@@ -12059,12 +12106,12 @@ fn drv_run_tests_cmd(
               test_bins,
             ),
             selection_json,
-          ),
+          )),
         )
       } else {
         drv_print_test_norun_text(world, built_bins, total_deps_skipped, true, test_env)
       }
-      return 0
+      return unwritten_rc
     }
     if trace && !is_wasm {
       io_eprintln(
@@ -12081,7 +12128,7 @@ fn drv_run_tests_cmd(
       )
     }
     if require_match && !had_prep_err && counts.matched == 0 {
-      return drv_test_fail(world, as_json, drv_test_filter_error(filters, all_tested, counts.discovered, prep_src_paths))
+      return run_fail(drv_test_filter_error(filters, all_tested, counts.discovered, prep_src_paths))
     }
     let filtered_out = if has_filter { counts.discovered - counts.matched } else { -1 }
     if as_json {
@@ -12093,7 +12140,7 @@ fn drv_run_tests_cmd(
       )
       io_println(
         world,
-        drv_json_with_selection(
+        with_reach(drv_json_with_selection(
           drv_json_with_test_bins(
             drv_json_with_stub_fallbacks(
               drv_json_with_filtered_out(
@@ -12105,22 +12152,15 @@ fn drv_run_tests_cmd(
             test_bins,
           ),
           selection_json,
-        ),
+        )),
       )
-      let mut fi = 0
-      while fi < all_oks.length() {
-        if !all_oks[fi] {
-          return 1
-        }
-        fi = fi + 1
-      }
-      return if had_prep_err { 1 } else { 0 }
+      return if all_tests_passed { unwritten_rc } else { 1 }
     }
     if had_prep_err && all_pkgs.length() == 0 {
       return 1
     }
     write_diag_test()
-    let rc = drv_print_test_summary(world, all_oks, filtered_out, iso_kind)
+    let _ = drv_print_test_summary(world, all_oks, filtered_out, iso_kind)
     if timings {
       drv_print_test_timings_summary(world, all_pkgs, all_names, all_dur_us, ws_phase_ms[0], ws_phase_ms[1], true)
     }
@@ -12132,7 +12172,7 @@ fn drv_run_tests_cmd(
         " local path dependency package(s); pass --deps to also test them",
       )
     }
-    return if had_prep_err { 1 } else { rc }
+    return if all_tests_passed { unwritten_rc } else { 1 }
   }
   if want_reach {
     return drv_test_fail(

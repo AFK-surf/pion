@@ -160,7 +160,7 @@ from pathlib import Path
 
 pionc, tmp = Path(sys.argv[1]).resolve(), Path(sys.argv[2])
 
-def run(*args, base="snap.json", out="snap.json", fail=False):
+def run(*args, base="snap.json", out="snap.json", fail=0):
     cmd = [pionc, "test", "--json", "--affected-from", base, "--write-reach", out, *args, root]
     p = subprocess.run(cmd, cwd=work, env=dict(os.environ, PION_CACHE_DIR=str(cache)),
                        capture_output=True, text=True)
@@ -267,10 +267,149 @@ test "stable" { if 1 != 1 { panic("bad") } }
     assert repaired["passed"] == 3 and snap.read_bytes() == saved
     assert run()["total"] == 0
 
-    # Duplicate names in the current sources make the replacement ambiguous.
+    # Duplicate names in the current sources make the replacement ambiguous:
+    # the tests pass, only the snapshot is refused.
     src.write_text(original.replace('test "second"', 'test "first"'))
-    assert "dup_test_name" in run(fail=True)["error"]
+    assert "dup_test_name" in run(fail=4)["reach_snapshot"]["error"]
     assert snap.read_bytes() == saved
+PY
+
+echo "=== Unwritten snapshots: full report, exit 4 only when tests and preparation passed ==="
+python3 -I - "$PIONC" "$TMP_DIR" <<'PY'
+import json, os, subprocess, sys
+from pathlib import Path
+
+pionc, tmp = Path(sys.argv[1]).resolve(), Path(sys.argv[2]) / "unwritten"
+cache, diag = tmp / "cas", tmp / "diag.json"
+old = b'{"old":"snapshot"}\n'
+tmp.mkdir()
+
+def run(root, snap, *args, **env):
+    diag.unlink(missing_ok=True)
+    env = dict(os.environ, PION_CACHE_DIR=str(cache), PION_DIAG_TEST=str(diag), **env)
+    return subprocess.run([pionc, "test", "--write-reach", snap, *args, root], cwd=tmp, env=env,
+                          capture_output=True, text=True)
+
+def package(path, name, text, head=""):
+    path.mkdir(parents=True, exist_ok=True)
+    (path / "pion.toml").write_text(f'{head}[package]\nname = "{name}"\nversion = "0.1.0"\n')
+    (path / "lib.pion").write_text(text)
+
+ok, bad = 'if 1 != 1 { panic("bad") }', 'panic("expected failure")'
+
+# No fingerprints: two tests of one package share a name.
+def fingerprint(root, last):
+    package(root, "fp", f'test "same" {{ {ok} }}\ntest "same" {{ {ok} }}\ntest "last" {{ {last} }}\n')
+
+# Duplicate package ids: a hybrid root named like its member's directory gives
+# both the id `dup`, renamed `#<i>:dup`; the other members already have those.
+def duplicate(root, last):
+    names = ["dup", "#0:dup", "#1:dup", "#2:dup", "#3:dup"]
+    package(root, "dup", f'test "root" {{ {ok} }}\n', f"[workspace]\nmembers = {json.dumps(names)}\n\n")
+    for i, name in enumerate(names):
+        package(root / name, f"m{i}", f'test "m{i}" {{ {last if i == 0 else ok} }}\n')
+
+# The destination becomes a directory while the tests run (no permission bits:
+# root ignores them). The old snapshot is moved next to it.
+def blocked(root, last):
+    snap = json.dumps(str(tmp / "blocked.snap"))
+    package(root, "blocked", f"""test "block" (w : World) {{
+  if fs_exists(w, {snap}) && !fs_is_dir(w, {snap}) {{
+    if !fs_rename(w, {snap}, {snap} + ".moved") || !fs_mkdir_p(w, {snap}) {{
+      panic("cannot replace the snapshot with a directory")
+    }}
+  }}
+}}
+test "last" {{ {last} }}
+""")
+
+def check_kept(snap):
+    if snap.is_dir():
+        assert not list(snap.iterdir()), list(snap.iterdir())
+        snap.rmdir()
+        Path(f"{snap}.moved").rename(snap)
+    assert snap.read_bytes() == old, snap
+    assert not [p for p in tmp.iterdir() if ".tmp" in p.name], list(tmp.iterdir())
+
+# (fixture, its tests in report order, the one that fails in the failing run, reason)
+for make, tests, last_test, why in [
+    (fingerprint, [("fp", "same"), ("fp", "same"), ("fp", "last")], ("fp", "last"), "dup_test_name"),
+    (duplicate, [("dup", "root")] + [(f"m{i}", f"m{i}") for i in (1, 2, 3, 4, 0)], ("m0", "m0"),
+     "duplicate or empty stable_id"),
+    (blocked, [("blocked", "block"), ("blocked", "last")], ("blocked", "last"), "is a directory"),
+]:
+    total = len(tests)
+    root, snap = tmp / make.__name__, tmp / (make.__name__ + ".snap")
+    snap.write_bytes(old)
+    for last, rc in ((ok, 4), (bad, 1)):
+        make(root, last)
+        failed = int(rc == 1)
+        p = run(root, snap, "--json", "--timings", PION_CAS_TRACE="1")
+        d = json.loads(p.stdout)
+        ctx = (make.__name__, p.returncode, d, p.stderr)
+        assert p.returncode == rc and d["ok"] is False and "error" not in d, ctx
+        assert (d["total"], d["passed"], d["failed"]) == (total, total - failed, failed), ctx
+        assert [(t["pkg"], t["name"], t["ok"]) for t in d["tests"]] == [
+            (*t, not (failed and t == last_test)) for t in tests], ctx
+        assert "timings" in d, ctx
+        assert d["reach_snapshot"]["written"] is False, ctx
+        assert ("tests failed" if failed else why) in d["reach_snapshot"]["error"], ctx
+        assert "[test] load=" in p.stderr and "total_ms" in json.loads(diag.read_bytes()), ctx
+        check_kept(snap)
+
+        p = run(root, snap)
+        ctx = (make.__name__, p.returncode, p.stdout, p.stderr)
+        assert p.returncode == rc and f"{total - failed} passed; {failed} failed" in p.stdout, ctx
+        errors = [l for l in p.stderr.splitlines() if l.startswith("error:")]
+        assert len(errors) == 1 and ("tests failed" if failed else why) in errors[0], ctx
+        assert diag.exists(), ctx
+        check_kept(snap)
+
+# The checks accept a destination whose directory does not exist; the write fails.
+root, missing = tmp / "fingerprint", tmp / "missing"
+package(root, "fp", f'test "a" {{ {ok} }}\ntest "b" {{ {ok} }}\n')
+p = run(root, "missing/target", "--json")
+d = json.loads(p.stdout)
+assert p.returncode == 4 and d["ok"] is False and (d["total"], d["passed"], d["failed"]) == (2, 2, 0), (p.returncode, d)
+assert [(t["name"], t["ok"]) for t in d["tests"]] == [("a", True), ("b", True)], d
+assert d["reach_snapshot"] == {"written": False, "error": "failed to write reach snapshot: missing/target"}, d
+assert not missing.exists() and not [p for p in tmp.iterdir() if ".tmp" in p.name], list(tmp.iterdir())
+
+# --no-run still lists every binary it built.
+root, snap = tmp / "fingerprint", tmp / "fingerprint.snap"
+fingerprint(root, ok)
+p = run(root, snap, "--no-run", "--json")
+d = json.loads(p.stdout)
+assert p.returncode == 4 and d["ok"] is False and d["no_run"] is True, (p.returncode, d)
+assert [b["tests"] for b in d["binaries"]] == [["same", "same", "last"]] and diag.exists(), d
+assert all(os.path.isfile(b["binary"]) and os.access(b["binary"], os.X_OK) for b in d["binaries"]), d
+assert d["reach_snapshot"]["written"] is False and "dup_test_name" in d["reach_snapshot"]["error"], d
+check_kept(snap)
+p = run(root, snap, "--no-run")
+assert p.returncode == 4 and p.stdout and p.stderr.count("error:") == 1, (p.returncode, p.stdout, p.stderr)
+check_kept(snap)
+
+package(root, "fp", f'test "only" {{ {ok} }}\n')
+for args in ((), ("--no-run",)):
+    p = run(root, snap, "--json", *args)
+    d = json.loads(p.stdout)
+    assert p.returncode == 0 and d["ok"] is True and d["reach_snapshot"] == {"written": True}, (p.returncode, d)
+    assert json.loads(snap.read_bytes())["verified"] is (not args), args
+    snap.write_bytes(old)
+p = subprocess.run([pionc, "test", "--json", root], env=dict(os.environ, PION_CACHE_DIR=str(cache)),
+                   capture_output=True, text=True)
+assert p.returncode == 0 and "reach_snapshot" not in json.loads(p.stdout), (p.returncode, p.stdout)
+
+# A run that ends before its tests, on a compile error or a refused path, exits 1.
+for text, dest, field in (('test "only" { 1 + "a" }\n', snap, "diagnostics"),
+                          (f'test "only" {{ {ok} }}\n', root / "lib.pion", "error")):
+    package(root, "fp", text)
+    before = dest.read_bytes()
+    p = run(root, dest, "--json")
+    d = json.loads(p.stdout)
+    assert p.returncode == 1 and d["ok"] is False and field in d, (p.returncode, d)
+    assert d["reach_snapshot"]["written"] is False and d["reach_snapshot"]["error"], d
+    assert dest.read_bytes() == before
 PY
 
 echo "=== [3/6] 0-selected link skip, selective diff, --explain, --no-run, --filter & -p ==="
@@ -971,9 +1110,8 @@ NC_OUT="$(REG_NC_SNAP="$NC_SNAP" PION_CACHE_DIR="$NC_CAS" "$PIONC" test --write-
 python3 -I - "$NC_OUT" "$NC_RC" "$NC_SNAP" <<'PY'
 import json, sys
 d = json.loads(sys.argv[1])
-assert int(sys.argv[2]) != 0, d
-assert d["ok"] is False, d
-assert "refusing to overwrite" in d.get("error", ""), d
+assert int(sys.argv[2]) == 4 and d["ok"] is False and d["passed"] == 1 and d["failed"] == 0, d
+assert "refusing to overwrite" in d["reach_snapshot"]["error"], d
 assert open(sys.argv[3]).read() == "CREATED_DURING_TEST\n"
 PY
 
