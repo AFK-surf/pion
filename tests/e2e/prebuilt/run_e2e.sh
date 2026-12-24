@@ -1,0 +1,780 @@
+#!/bin/sh
+# `[prebuilt.<name>.<target>]` of a library, `[link.dep.<pkg>] prebuilt` of a
+# program. Every address is a local `file://`; no network.
+#   1. Who takes effect: nothing written / `default` declared / `none` / a name.
+#      Not selected: `curl` never runs and the program is the same file.
+#   2. `build -o` ships the library beside the program (runs from another
+#      directory, a missing or older copy replaced); `run` and `test` use the cached copy
+#      and leave the source directory as it was; `build --json` lists it.
+#   3. `objects`: only the listed file is linked, nothing is placed.
+#   4. Errors: no such name (`check` says so too), no such package, no package
+#      for the target, --offline, no curl, a dead address, a wrong checksum, a
+#      missing `objects` path, an archive that leaves its directory or has no
+#      end, a library without a usable name inside, a file of the user or of
+#      another program in the way. What a library selects does not count.
+#   5. Two builds at once download once; `cache prune` keeps what a running
+#      program uses and removes it afterwards, a download removes old ones;
+#      `fetch` fills the cache, for each member of a workspace.
+#   6. A `git` library with a prebuilt needs `[native] allow_deps` (not on
+#      Windows, whose CI has no `git`).
+set -eu
+. "$(dirname -- "$0")/../lib.sh"
+
+PIONC="${1:?usage: run_e2e.sh <pionc>}"
+case "$PIONC" in
+  /* | [A-Za-z]:/*) ;;
+  */*) PIONC="$(CDPATH= cd -- "$(dirname -- "$PIONC")" && pwd)/$(basename -- "$PIONC")" ;;
+esac
+TMP_DIR="$(mktemp -d)"
+trap 'rm -rf "$TMP_DIR"' EXIT
+export PION_CACHE_DIR="$TMP_DIR/cas"
+
+fail() {
+  echo "FAIL (prebuilt): $*" >&2
+  exit 1
+}
+has() { # <text> <what> <needle>...
+  _t=$1; _w=$2; shift 2
+  for _n in "$@"; do
+    case "$_t" in *"$_n"*) ;; *) fail "$_w: no \`$_n\` in: $_t" ;; esac
+  done
+}
+
+echo "=== E2E: prebuilt native libraries ==="
+HOST="$("$PIONC" --version | sed -n 's/^pionc [^(]*(\([a-z0-9_]*\),.*/\1/p' | head -n 1)"
+[ -n "$HOST" ] || fail "could not read the host target from pionc --version"
+CC="${CC:-cc}"
+WIN=0
+URL="file://$TMP_DIR"
+W="$TMP_DIR/w"
+mkdir -p "$W/zl/src" "$W/zl/csrc" "$W/app/src" "$W/mid/src" "$W/fake" "$W/none"
+
+# --- the packages: `full` (dynamic, value 7) and `stat` (one .a, value 9) ---
+P="$W/pk"
+mkdir -p "$P/include" "$P/lib"
+mkdir -p "$P/licenses/more"
+echo "the licence" > "$P/licenses/Z.txt"
+echo "where the source is" > "$P/licenses/more/SOURCE.txt"
+wf > "$W/z.c" <<'EOF'
+#if defined(_WIN32)
+__declspec(dllexport)
+#endif
+int zv(void) { return VAL; }
+EOF
+printf 'int zv(void);\n#define ZV_BASE 1000\n' > "$P/include/zv.h"
+case "$(uname -s)" in
+  Darwin)
+    SHIP=libzv.1.dylib
+    $CC -shared -DVAL=7 -install_name "@rpath/$SHIP" -o "$P/lib/libzv.1.2.dylib" "$W/z.c"
+    ln -s libzv.1.2.dylib "$P/lib/$SHIP"
+    ln -s "$SHIP" "$P/lib/libzv.dylib"
+    ;;
+  MINGW* | MSYS* | CYGWIN*)
+    WIN=1
+    SHIP=zv.dll
+    URL="file:///$(cygpath -m "$TMP_DIR")"
+    $CC -shared -DVAL=7 -o "$P/lib/zv.dll" "$W/z.c" -fuse-ld=lld -Wl,-implib:"$(cygpath -m "$P/lib/zv.lib")" 2> "$W/dll.log" ||
+      $CC -shared -DVAL=7 -o "$P/lib/zv.dll" "$W/z.c" -Wl,--out-implib,"$P/lib/libzv.dll.a" ||
+      { cat "$W/dll.log" >&2; fail "cannot build the fixture DLL"; }
+    ;;
+  *)
+    SHIP=libzv.so.1
+    $CC -shared -fPIC -DVAL=7 "-Wl,-soname,$SHIP" -o "$P/lib/libzv.so.1.2" "$W/z.c"
+    ln -s libzv.so.1.2 "$P/lib/$SHIP"
+    ln -s "$SHIP" "$P/lib/libzv.so"
+    ;;
+esac
+tar -czf "$TMP_DIR/full.tgz" -C "$P" include lib licenses
+# As release archives come: everything in one directory.
+S="$W/st/zv-1.2"
+mkdir -p "$S/include" "$S/licenses"
+cp "$P/include/zv.h" "$S/include/"
+echo "static licence" > "$S/licenses/Z.txt"
+$CC -c -fPIC -DVAL=9 -o "$W/z.o" "$W/z.c" 2> /dev/null || $CC -c -DVAL=9 -o "$W/z.o" "$W/z.c"
+(cd "$W" && { ar rcs "$S/libzv.a" z.o 2> /dev/null || llvm-ar rcs "$S/libzv.a" z.o; })
+tar -czf "$TMP_DIR/stat.tgz" -C "$W/st" zv-1.2
+sha() { { sha256sum "$1" 2> /dev/null || shasum -a 256 "$1"; } | cut -d' ' -f1; }
+FULL="$(sha "$TMP_DIR/full.tgz")"
+STAT="$(sha "$TMP_DIR/stat.tgz")"
+# Nothing but the one file.
+tar -czf "$TMP_DIR/flat.tgz" -C "$S" libzv.a
+
+# --- zl: its own bundled copy (value 1) unless a prebuilt is linked ---
+lib_toml() { # <prebuilt sections>: zl's manifest
+  wf > "$W/zl/pion.toml" <<EOF
+[package]
+name = "zl"
+version = "0.1.0"
+
+[link]
+c_sources = ["csrc/b.c"]
+$1
+EOF
+}
+section() { # <name> <target> <file> <sha256> [objects]
+  printf '\n[prebuilt.%s.%s]\nurl = "%s/%s"\nsha256 = "%s"\n' "$1" "$2" "$URL" "$3" "$4"
+  [ $# -lt 5 ] || printf 'objects = ["%s"]\n' "$5"
+}
+app_toml() { # <extra lines>
+  wf > "$W/app/pion.toml" <<EOF
+[package]
+name = "app"
+version = "0.1.0"
+
+[dependencies]
+zl = { path = "../zl" }
+$1
+EOF
+}
+choose() { app_toml "
+[link.dep.zl]
+prebuilt = \"$1\""; }
+wf > "$W/zl/csrc/b.c" <<'EOF'
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#if __has_include(<zv.h>)
+#include <zv.h>
+int64_t zl_value(void) { return ZV_BASE + zv(); }
+#else
+int64_t zl_value(void) { return 1; }
+#endif
+/* ZL_READY, ZL_GO: two named pipes; says it runs, then waits to go on. */
+void zl_wait(void) {
+  const char *ready = getenv("ZL_READY");
+  const char *go = getenv("ZL_GO");
+  FILE *f;
+  if (ready == NULL || go == NULL) return;
+  if ((f = fopen(ready, "w")) == NULL) return;
+  fputs("ready\n", f);
+  fclose(f);
+  if ((f = fopen(go, "r")) == NULL) return;
+  fgetc(f);
+  fclose(f);
+}
+EOF
+wf > "$W/zl/src/lib.pion" <<'EOF'
+extern "C" fn zl_value() -> Int64
+extern "C" fn zl_wait() -> Unit
+pub fn value() -> Int64 { unsafe { zl_value() } }
+pub fn wait() -> Unit { unsafe { zl_wait() } }
+EOF
+wf > "$W/app/src/main.pion" <<'EOF'
+import "zl"
+fn main(world : World) -> Unit {
+  zl::wait()
+  io_println(world, zl::value().to_string())
+}
+EOF
+wf > "$W/app/src/app_test.pion" <<'EOF'
+import "zl"
+test "value" { debug_assert(zl::value() > 1000L, "the prebuilt is linked") }
+bench "value" { let _ = zl::value() }
+EOF
+
+# `curl` that fails when it is run at all (Windows runs only curl.exe).
+printf '#!/bin/sh\necho called >> "%s/curl.log"\nexit 99\n' "$W" > "$W/fake/curl"
+chmod +x "$W/fake/curl"
+nocurl() { PATH="$W/fake:$PATH" "$@"; }
+
+out() { nocurl "$PIONC" build --no-provenance "$W/app" -o "$W/out/$1/app" > "$W/log" 2>&1 || { cat "$W/log" >&2; fail "build $1"; }; }
+
+echo "[1/6] who takes effect"
+app_toml ""
+lib_toml ""
+out plain
+[ "$("$W/out/plain/app")" = 1 ] || fail "plain build"
+# The section alone changes nothing.
+lib_toml "$(section full "$HOST" full.tgz "$FULL")"
+out section
+same_linked_image "$W/out/plain/app" "$W/out/section/app" || fail "an unselected prebuilt changed the program"
+[ "$(ls "$W/out/section")" = "$(ls "$W/out/plain")" ] || fail "an unselected prebuilt placed files"
+choose none
+lib_toml "$(section default "$HOST" full.tgz "$FULL")"
+out none
+same_linked_image "$W/out/plain/app" "$W/out/none/app" || fail "prebuilt = \"none\" changed the program"
+app_toml ""
+nocurl "$PIONC" check "$W/app" > /dev/null || fail "check"
+[ ! -e "$W/curl.log" ] || fail "curl ran without a selected prebuilt"
+[ ! -d "$PION_CACHE_DIR/prebuilt" ] || fail "an unselected prebuilt reached the cache"
+LIBS='libs = ["zv"]'
+# The header comes from the sources: the archive of `flat` has none.
+lib_toml "$LIBS
+cc_flags = [\"-I../pk/include\"]
+$(section default "$HOST" full.tgz "$FULL")
+$(section flat "$HOST" flat.tgz "$(sha "$TMP_DIR/flat.tgz")" libzv.a)"
+# The first download: the user's options for `tar` do not reach it.
+[ "$(TAR_OPTIONS=--strip-components=1 "$PIONC" run "$W/app" 2> "$W/log")" = 1007 ] || { cat "$W/log" >&2; fail "\`default\` is not used by itself, or TAR_OPTIONS counts"; }
+app_toml "
+[link.dep.zl]
+prebuilt = \"none\"
+[link.dep.zl.$HOST]
+prebuilt = \"flat\""
+[ "$("$PIONC" run "$W/app" 2> "$W/log")" = 1009 ] || { cat "$W/log" >&2; fail "the exact target does not win over the plain section, or an archive of one file"; }
+
+echo "[2/6] build, run and test"
+lib_toml "$LIBS
+$(section full "$HOST" full.tgz "$FULL")"
+choose full
+before="$(cd "$W" && find app zl | sort)"
+[ "$("$PIONC" run "$W/app" 2> /dev/null)" = 1007 ] || fail "run"
+"$PIONC" test "$W/app" > "$W/log" 2>&1 || { cat "$W/log" >&2; fail "test"; }
+"$PIONC" bench --iters 1 --samples 1 "$W/app" > "$W/log" 2>&1 || { cat "$W/log" >&2; fail "bench"; }
+[ "$(cd "$W" && find app zl | sort)" = "$before" ] || fail "run / test wrote into a source directory"
+"$PIONC" build "$W/app" -o "$W/out/ship/app" 2> /dev/null || fail "build -o"
+mv "$W/out/ship" "$W/out/moved"
+mv "$PION_CACHE_DIR" "$PION_CACHE_DIR.away"
+[ "$("$W/out/moved/app")" = 1007 ] || fail "the program does not run from another directory without the cache"
+mv "$PION_CACHE_DIR.away" "$PION_CACHE_DIR"
+[ "$(ls "$W/out/moved" | grep -c zv)" = 1 ] || fail "placed files: $(ls "$W/out/moved")"
+[ "$(cat "$W/out/moved/licenses/zl/Z.txt" "$W/out/moved/licenses/zl/more/SOURCE.txt")" = "the licence
+where the source is" ] || fail "the licences are not beside the program"
+# One archive, first for its static library, then for the dynamic one.
+mkdir -p "$W/both"
+cp -R "$P/include" "$P/lib" "$P/licenses" "$W/both/"
+(cd "$W/both/lib" && { ar rcs libzv.a "$W/z.o" 2> /dev/null || llvm-ar rcs libzv.a "$W/z.o"; })
+tar -czf "$TMP_DIR/both.tgz" -C "$W/both" include lib licenses
+BOTH="$(sha "$TMP_DIR/both.tgz")"
+lib_toml "$LIBS
+$(section still "$HOST" both.tgz "$BOTH" lib/libzv.a)
+$(section moving "$HOST" both.tgz "$BOTH")"
+T="$W/out/turn"
+turn() { "$PIONC" build "$W/app" -o "${2:-$T}/app" 2> "$W/log" || { cat "$W/log" >&2; fail "$1"; }; }
+# Unchanged files are told by their state (0: also those just written).
+export PION_TEST_STAT_RACY_MS=0
+for n in still moving; do
+  choose $n
+  turn "one archive, $n"
+done
+[ -f "$T/$SHIP" ] && [ "$("$T/app")" = 1007 ] || fail "the library is not beside the program after a change from \`objects\`"
+[ $WIN = 1 ] || ls "$PION_CACHE_DIR/hstat" | grep -q '^prebuilt-' || fail "the state of the placed files is not kept"
+# One changed after it was placed, as `codesign` does, stays while the library
+# is the same (the second time by the kept state), and once it is another.
+if [ "$(uname -s)" = Darwin ]; then
+  codesign -f -s - -i com.example.changed "$T/$SHIP" 2> "$W/log" || { cat "$W/log" >&2; fail "codesign of the library"; }
+else
+  printf x >> "$T/$SHIP"
+fi
+MINE="$(sha "$T/$SHIP")"
+[ "$MINE" != "$(sha "$P/lib/$SHIP")" ] || fail "the placed library was not changed"
+rm "$T/licenses/zl/Z.txt"
+for i in 1 2; do
+  turn "a changed library, build $i"
+  [ "$(sha "$T/$SHIP")" = "$MINE" ] || fail "a changed library was replaced, build $i"
+done
+[ -f "$T/licenses/zl/Z.txt" ] || fail "a missing copy was not replaced"
+# The next version replaces what the last build placed, but not that one.
+cp -R "$W/both" "$W/next"
+printf next >> "$W/next/lib/$SHIP"
+echo "the next licence" > "$W/next/licenses/Z.txt"
+tar -czf "$TMP_DIR/next.tgz" -C "$W/next" include lib licenses
+lib_toml "$LIBS
+$(section moving "$HOST" next.tgz "$(sha "$TMP_DIR/next.tgz")")"
+if err="$("$PIONC" build "$W/app" -o "$T/app" 2>&1)"; then fail "another library over a changed one: built"; fi
+has "$err" "another library over a changed one" 'error[E_PREBUILT_FETCH]' "$SHIP" "changed since"
+[ "$(sha "$T/$SHIP")" = "$MINE" ] || fail "a changed library was replaced by another"
+rm "$T/$SHIP"
+# The directory by another name is the same one.
+A="$T"
+[ $WIN = 1 ] || { A="$W/out/alias"; ln -s turn "$A"; }
+turn "the next version" "$A"
+[ "$(cat "$T/licenses/zl/Z.txt")" = "the next licence" ] && [ "$(sha "$T/$SHIP")" = "$(sha "$W/next/lib/$SHIP")" ] || fail "the next version was not placed"
+# Another program there with another version: the first one keeps its own, also
+# when it was gone while the other was built, and nothing had to be copied for it.
+rm "$T/app"
+"$PIONC" build "$W/app" -o "$T/other" 2> "$W/log" || { cat "$W/log" >&2; fail "a second program with the same library"; }
+turn "the first program again"
+lib_toml "$LIBS
+$(section moving "$HOST" both.tgz "$BOTH")"
+other() { # <what> <needle>...: the second program with another version is an error
+  _o=$1; shift
+  if err="$("$PIONC" build "$W/app" -o "$T/other" 2>&1)"; then fail "$_o: built"; fi
+  has "$err" "$_o" "$SHIP" "$@"
+  [ "$(sha "$T/$SHIP")" = "$(sha "$W/next/lib/$SHIP")" ] || fail "$_o: the library was replaced"
+}
+other "two versions for two programs in one directory" 'error[E_PREBUILT_SELECT]' "another directory"
+# A record cut short is none.
+for f in "$PION_CACHE_DIR"/hstat/placed-*.tsv; do
+  IFS= read -r line < "$f"
+  printf '%s\n' "$line" > "$f"
+done
+other "a record cut short" 'error[E_PREBUILT_FETCH]' "did not put there"
+unset PION_TEST_STAT_RACY_MS
+lib_toml "$LIBS
+$(section full "$HOST" full.tgz "$FULL")"
+choose full
+mkdir -p "$W/out/js"
+echo '[{"package":"old"}]' > "$W/out/js/app-$HOST.prebuilt.json"
+json="$("$PIONC" build --json "$W/app" -o "$W/out/js/app" 2> /dev/null)" || fail "build --json: $json"
+has "$json" "build --json" '"prebuilt":[{"package":"zl","name":"full","kind":"prebuilt binary"' "\"sha256\":\"$FULL\"" "$SHIP\"," 'Z.txt"' 'SOURCE.txt"]'
+[ "$(ls "$W/out/js" | wc -l | tr -d ' ')" = 3 ] || fail "build --json left files: $(ls "$W/out/js")"
+
+if [ "$(uname -s)" = Darwin ]; then
+  # In a bundle: code beside the program, the licences in the resources.
+  B="$W/out/T.app/Contents"
+  mkdir -p "$B/MacOS"
+  printf '<plist version="1.0"><dict><key>CFBundleExecutable</key><string>app</string><key>CFBundleIdentifier</key><string>com.example.t</string></dict></plist>\n' > "$B/Info.plist"
+  "$PIONC" build "$W/app" -o "$B/MacOS/app" 2> "$W/log" || { cat "$W/log" >&2; fail "build into a bundle"; }
+  [ -f "$B/Resources/licenses/zl/more/SOURCE.txt" ] && [ "$(ls "$B/MacOS")" = "app
+$SHIP" ] || fail "bundle: $(find "$B")"
+  codesign -f -s - "$W/out/T.app" 2> "$W/log" && codesign --verify --strict "$W/out/T.app" 2>> "$W/log" || { cat "$W/log" >&2; fail "codesign"; }
+  [ "$("$B/MacOS/app")" = 1007 ] || fail "the signed bundle does not run"
+fi
+
+echo "[3/6] objects"
+lib_toml "$LIBS
+$(section stat "$HOST" stat.tgz "$STAT" zv-1.2/libzv.a)"
+choose stat
+"$PIONC" build "$W/app" -o "$W/out/obj/app" 2> /dev/null || fail "objects"
+[ "$("$W/out/obj/app")" = 1009 ] || fail "objects: value"
+[ "$(ls "$W/out/obj" | grep -c zv || :)" = 0 ] || fail "objects placed a file"
+[ "$(cat "$W/out/obj/licenses/zl/Z.txt")" = "static licence" ] || fail "objects: the licence is not beside the program"
+# Another package under the same address: only `sha256` changes in the library.
+# (With a dynamic library every test runs each time, as with any other.)
+"$PIONC" test --write-reach "$W/reach" "$W/app" > "$W/log" 2>&1 || { cat "$W/log" >&2; fail "test --write-reach"; }
+affected() { "$PIONC" test --json --affected-from "$W/reach" "$W/app" 2> /dev/null || fail "test --affected-from"; }
+has "$(affected)" "nothing changed" '"passed":0'
+cp "$TMP_DIR/stat.tgz" "$TMP_DIR/keep.tgz"
+$CC -c -fPIC -DVAL=11 -o "$W/z.o" "$W/z.c" 2> /dev/null || $CC -c -DVAL=11 -o "$W/z.o" "$W/z.c"
+(cd "$W" && { ar rcs "$S/libzv.a" z.o 2> /dev/null || llvm-ar rcs "$S/libzv.a" z.o; })
+tar -czf "$TMP_DIR/stat.tgz" -C "$W/st" zv-1.2
+lib_toml "$LIBS
+$(section stat "$HOST" stat.tgz "$(sha "$TMP_DIR/stat.tgz")" zv-1.2/libzv.a)"
+has "$(affected)" "only sha256 changed" '"passed":1'
+mv "$TMP_DIR/keep.tgz" "$TMP_DIR/stat.tgz"
+
+echo "[4/6] errors"
+bad() { # <what> <needle>...: the build fails and says so
+  _w=$1; shift
+  if err="$("$PIONC" build "$W/app" -o "$W/out/bad/app" 2>&1)"; then fail "$_w: built"; fi
+  has "$err" "$_w" "$@"
+}
+if [ "$HOST" = amd64_win ]; then OTHER=android_arm64; else OTHER=amd64_win; fi
+bad_check() { # as `bad`, for `check`, which reads the manifests only
+  _w=$1; shift
+  if err="$(nocurl "$PIONC" check "$W/app" 2>&1)"; then fail "$_w: checked"; fi
+  has "$err" "$_w" "$@"
+}
+choose nope
+for f in bad bad_check; do
+  $f "unknown name" 'E_PREBUILT_SELECT' "\`zl\` has no \`[prebuilt.nope" "(it has: stat.$HOST)"
+done
+app_toml '
+[link.dep.zll]
+prebuilt = "stat"'
+for f in bad bad_check; do
+  $f "unknown package" 'E_PREBUILT_SELECT' 'written for `zll`' '`app` uses no such package'
+done
+app_toml '
+[dev-dependencies]
+mid = { path = "../mid" }
+
+[link.dep.zll]
+prebuilt = "stat"'
+printf '[package]\nname = "mid"\nversion = "0.1.0"\n' > "$W/mid/pion.toml"
+printf 'pub fn v() -> Int64 { 1L }\n' > "$W/mid/src/lib.pion"
+err="$("$PIONC" check "$W/app" 2>&1)" || fail "unknown package beside dev-dependencies: $err"
+has "$err" "unknown package beside dev-dependencies" 'note: ' 'written for `zll`' '[dev-dependencies]'
+if err="$("$PIONC" test "$W/app" 2>&1)"; then fail "test with an unknown package: passed"; fi
+has "$err" "test with an unknown package" 'E_PREBUILT_SELECT' 'written for `zll`'
+lib_toml "$LIBS
+$(section full "$OTHER" full.tgz "$FULL")"
+choose full
+bad "no package for the target" 'error[E_PREBUILT_SELECT]' "[prebuilt.full.$HOST]\` (it has: full.$OTHER)" 'prebuilt = "none"'
+# Apple's three systems are three targets.
+Z="$(printf '%064d' 0)"
+if [ "$HOST" = arm64_apple ]; then
+  lib_toml "$LIBS
+$(section full ios_arm64 full.tgz "$FULL")
+$(section full ios_sim_arm64 full.tgz "$FULL")"
+  bad "iOS packages for a macOS program" 'error[E_PREBUILT_SELECT]' "(it has: full.ios_arm64, full.ios_sim_arm64)"
+  for t in ios_arm64 ios_sim_arm64; do
+    if err="$("$PIONC" build --target $t "$W/app" -o "$W/out/bad/app" 2>&1)"; then fail "dynamic library for $t: built"; fi
+    has "$err" "dynamic library for $t" 'error[E_PREBUILT_SELECT]' "libzv" "does not embed or sign frameworks"
+  done
+  for o in lib/libzv.dylib Z.framework/Z; do
+    lib_toml "$LIBS
+$(section full ios_arm64 full.tgz "$FULL" "$o")"
+    if err="$("$PIONC" build --target ios_arm64 "$W/app" -o "$W/out/bad/app" 2>&1)"; then fail "objects $o for iOS: built"; fi
+    has "$err" "objects $o for iOS" 'error[E_PREBUILT_SELECT]' "\`${o##*/}\`" "does not embed or sign frameworks"
+  done
+fi
+lib_toml "$LIBS
+$(section full "$HOST" full.tgz "$Z")"
+bad "wrong checksum" 'error[E_PREBUILT_FETCH]' "$Z" "$FULL" "nothing was kept"
+[ ! -e "$PION_CACHE_DIR/prebuilt/$Z" ] || fail "a package with a wrong checksum was kept"
+lib_toml "$LIBS
+$(section full "$HOST" missing.tgz "$Z")"
+bad "dead address" 'error[E_PREBUILT_FETCH]' "missing.tgz" "curl exit code"
+lib_toml "$LIBS
+
+[prebuilt.full.$HOST]
+url = \"https://example.invalid/zv.tgz\"
+sha256 = \"$Z\""
+if err="$("$PIONC" build --offline "$W/app" -o "$W/out/bad/app" 2>&1)"; then fail "--offline: built"; fi
+has "$err" "--offline" 'error[E_PREBUILT_FETCH]' "--offline" "pionc fetch"
+if [ $WIN = 0 ]; then
+  if err="$(PATH="$W/none" "$PIONC" build "$W/app" -o "$W/out/bad/app" 2>&1)"; then fail "no curl: built"; fi
+  has "$err" "no curl" "\`curl\`, which is not on PATH"
+fi
+lib_toml "$LIBS
+$(section stat "$HOST" stat.tgz "$STAT" zv-1.2/libother.a)"
+choose stat
+bad "missing object" "\`zv-1.2/libother.a\`" "it has: " "zv-1.2/libzv.a"
+if [ $WIN = 0 ]; then
+  mkdir -p "$W/esc/lib"
+  ln -s ../../../outside "$W/esc/lib/libzv.so"
+  tar -czf "$TMP_DIR/esc.tgz" -C "$W/esc" lib
+  E="$(sha "$TMP_DIR/esc.tgz")"
+  lib_toml "$LIBS
+$(section full "$HOST" esc.tgz "$E")"
+  choose full
+  bad "escaping link" "a link that leaves it: lib/libzv.so"
+  [ ! -e "$PION_CACHE_DIR/prebuilt/$E" ] || fail "an escaping archive was kept"
+  # Each step stays inside by its text, not on the disk.
+  rm "$W/esc/lib/libzv.so"
+  ln -s . "$W/esc/lib/here"
+  ln -s here/here/../.. "$W/esc/lib/libzv.so"
+  tar -czf "$TMP_DIR/esc.tgz" -C "$W/esc" lib
+  lib_toml "$LIBS
+$(section full "$HOST" esc.tgz "$(sha "$TMP_DIR/esc.tgz")")"
+  bad "link through a link" "a link that leaves it: lib/libzv.so"
+  # The user's options for `tar` do not count: with `-P` it makes a link as it
+  # is, and the next entry goes through it.
+  mkdir -p "$W/esc/one" "$W/esc/two/lib" "$W/esc/outside"
+  ln -s "$W/esc/outside" "$W/esc/one/lib"
+  echo x > "$W/esc/two/lib/new"
+  tar -cf "$TMP_DIR/esc.tar" -C "$W/esc/one" lib
+  tar -rf "$TMP_DIR/esc.tar" -C "$W/esc/two" lib/new
+  gzip -c "$TMP_DIR/esc.tar" > "$TMP_DIR/through.tgz"
+  lib_toml "$LIBS
+$(section full "$HOST" through.tgz "$(sha "$TMP_DIR/through.tgz")")"
+  export TAR_OPTIONS=-P
+  bad "TAR_OPTIONS=-P" 'error[E_PREBUILT_FETCH]'
+  unset TAR_OPTIONS
+  [ -z "$(ls "$W/esc/outside")" ] || fail "TAR_OPTIONS=-P: a file outside the package was written"
+  echo x > "$W/esc/up"
+  for f in ../up "$W/esc/up"; do
+    (cd "$W/esc/lib" && tar -czPf "$TMP_DIR/esc2.tgz" "$f") 2> /dev/null
+    E="$(sha "$TMP_DIR/esc2.tgz")"
+    lib_toml "$LIBS
+$(section full "$HOST" esc2.tgz "$E")"
+    bad "path outside the archive" "holds a path outside itself: $f"
+    [ ! -e "$PION_CACHE_DIR/prebuilt/$E" ] || fail "an archive with $f was kept"
+  done
+  # A library that says no name, or a path of the machine it was built on.
+  for id in "" /opt/zv/lib/$SHIP; do
+    rm -rf "$W/id"
+    mkdir -p "$W/id/lib"
+    if [ "$(uname -s)" = Darwin ]; then
+      id="${id:-libzv.dylib}"
+      $CC -shared -DVAL=7 -install_name "$id" -o "$W/id/lib/libzv.dylib" "$W/z.c"
+      want="install name \`$id\`"; like="@rpath/libzv.dylib"
+    else
+      $CC -shared -fPIC -DVAL=7 ${id:+"-Wl,-soname,$id"} -o "$W/id/lib/libzv.so" "$W/z.c"
+      want="SONAME \`$id\`"; like="libzv.so"
+    fi
+    tar -czf "$TMP_DIR/id.tgz" -C "$W/id" lib
+    lib_toml "$LIBS
+$(section full "$HOST" id.tgz "$(sha "$TMP_DIR/id.tgz")")"
+    choose full
+    bad "name inside the library" 'error[E_PREBUILT_FETCH]' "$want" "one like \`$like\`"
+  done
+  # `http://` is refused, as an address and after a redirect.
+  printf '#!/bin/sh\nprintf "%%s\\n" "$@" > "%s/curl.args"\nexit 1\n' "$W" > "$W/fake/curl2"
+  mkdir -p "$W/fake2"
+  mv "$W/fake/curl2" "$W/fake2/curl"
+  chmod +x "$W/fake2/curl"
+  lib_toml "$LIBS
+
+[prebuilt.full.$HOST]
+url = \"https://example.invalid/zv.tgz\"
+sha256 = \"$Z\""
+  if PATH="$W/fake2:$PATH" "$PIONC" build "$W/app" -o "$W/out/bad/app" > /dev/null 2>&1; then fail "failing curl: built"; fi
+  [ "$(grep -A1 '^--proto-redir$' "$W/curl.args" | tail -n 1)" = "=https" ] || fail "curl may follow a redirect to http"
+  [ "$(grep -A1 '^--speed-time$' "$W/curl.args" | tail -n 1)" = 60 ] || fail "curl may wait for ever"
+fi
+# --- what an archive may not do, for a program that uses the library itself
+# (`app`) or gets it through another package (`far`) ---
+wf > "$W/mid/pion.toml" <<'EOF'
+[package]
+name = "mid"
+version = "0.1.0"
+
+[dependencies]
+zl = { path = "../zl" }
+EOF
+printf 'import "zl"\npub fn v() -> Int64 { zl::value() }\n' > "$W/mid/src/lib.pion"
+mkdir -p "$W/far/src"
+printf 'import "mid"\nfn main(world : World) -> Unit { io_println(world, mid::v().to_string()) }\n' > "$W/far/src/main.pion"
+wf > "$W/far/pion.toml" <<'EOF'
+[package]
+name = "far"
+version = "0.1.0"
+
+[dependencies]
+mid = { path = "../mid" }
+
+[link.dep.zl]
+prebuilt = "full"
+EOF
+choose full
+BY="app far"
+refused() { # <what> <needle>...: the build beside the program's own pion.toml fails, which stays
+  _r=$1; shift
+  for p in $BY; do
+    cp "$W/$p/pion.toml" "$W/toml.keep"
+    if err="$("$PIONC" build "$W/$p" -o "$W/$p/prog" 2>&1)"; then fail "$_r ($p): built"; fi
+    cmp -s "$W/toml.keep" "$W/$p/pion.toml" || fail "$_r ($p): pion.toml was overwritten"
+    has "$err" "$_r ($p)" "$@"
+  done
+}
+use() { # <archive> [objects]
+  lib_toml "$LIBS
+$(section full "$HOST" "$1" "$(sha "$TMP_DIR/$1")" ${2:+"$2"})"
+}
+use full.tgz
+for p in $BY; do
+  # A file of that name that pionc did not place stays.
+  echo mine > "$W/$p/$SHIP"
+done
+refused "a library of the user" 'error[E_PREBUILT_FETCH]' "$SHIP" "did not put there"
+for p in $BY; do
+  [ "$(cat "$W/$p/$SHIP")" = mine ] || fail "the user's own library was replaced ($p)"
+  rm "$W/$p/$SHIP"
+done
+if [ $WIN = 0 ]; then
+  BY=far
+  for p in $BY; do ln -s ../victim "$W/$p/$SHIP"; done
+  refused "a link of the user" 'error[E_PREBUILT_FETCH]' "did not put there"
+  for p in $BY; do rm "$W/$p/$SHIP"; mkdir "$W/$p.else"; ln -s "../$p.else" "$W/$p/licenses"; done
+  refused "a linked directory" 'error[E_PREBUILT_FETCH]' "licenses is not a directory"
+  for p in $BY; do
+    [ -z "$(ls "$W/$p.else")" ] && [ ! -e "$W/victim" ] || fail "a link was followed"
+    rm "$W/$p/licenses" "$W/$p/$SHIP"
+  done
+  if err="$("$PIONC" build "$W/app" --emit-cdylib "$W/out/cd/$SHIP" 2>&1)"; then fail "output and library of one name: built"; fi
+  has "$err" "output and library of one name" 'error[E_PREBUILT_SELECT]' "another name"
+  # The name inside becomes the name of a file.
+  rm -rf "$W/id"
+  mkdir -p "$W/id/lib"
+  if [ "$(uname -s)" = Darwin ]; then
+    $CC -shared -DVAL=7 -install_name @rpath/zv.so.toml -o "$W/id/lib/libzv.dylib" "$W/z.c"
+  else
+    $CC -shared -fPIC -DVAL=7 -Wl,-soname,zv.so.toml -o "$W/id/lib/libzv.so" "$W/z.c"
+  fi
+  tar -czf "$TMP_DIR/id.tgz" -C "$W/id" lib
+  BY=app
+  use id.tgz
+  refused "a library named zv.so.toml" 'error[E_PREBUILT_FETCH]' "zv.so.toml\`, which is no name of a dynamic library"
+  # A directory its owner cannot list hides nothing; one they cannot write to
+  # is still removed. tar would not read the first, so python writes it.
+  cp "$S/libzv.a" "$TMP_DIR/outside.a"
+  python3 -S - "$TMP_DIR" "$P/licenses/Z.txt" <<'PY'
+import io, sys, tarfile
+d, text = sys.argv[1:]
+def directory(t, name, mode):
+    i = tarfile.TarInfo(name)
+    i.type, i.mode = tarfile.DIRTYPE, mode
+    t.addfile(i)
+def link(t, name, to):
+    i = tarfile.TarInfo(name)
+    i.type, i.linkname = tarfile.SYMTYPE, to
+    t.addfile(i)
+with tarfile.open(d + "/shut.tgz", "w:gz") as t:
+    directory(t, "lib", 0o311)
+    link(t, "lib/libzv.a", d + "/outside.a")
+with tarfile.open(d + "/fixed.tgz", "w:gz") as t:
+    directory(t, "lib", 0o555)
+    t.add(d + "/outside.a", "lib/libzv.a")
+    directory(t, "licenses", 0o555)
+    t.add(text, "licenses/Foo::Bar.3")
+with tarfile.open(d + "/big.tgz", "w:gz", compresslevel=1) as t:
+    i = tarfile.TarInfo("lib/libzv.a")
+    i.size = 5 << 20
+    t.addfile(i, io.BytesIO(bytes(i.size)))
+# Says it unpacks to one byte.
+with tarfile.open(d + "/sparse.tgz", "w:gz", format=tarfile.PAX_FORMAT, compresslevel=1) as t:
+    i = tarfile.TarInfo("lib/libzv.a")
+    i.size = 5 << 20
+    i.pax_headers = {"GNU.sparse.size": "1", "GNU.sparse.numblocks": "1", "GNU.sparse.map": "0,%d" % i.size}
+    t.addfile(i, io.BytesIO(bytes(i.size)))
+with tarfile.open(d + "/loose.tgz", "w:gz") as t:
+    t.add(d + "/outside.a", "lib/libzv.a")
+    link(t, "licenses/gone", "nothing")
+PY
+  use shut.tgz lib/libzv.a
+  refused "a link in a directory that cannot be listed" 'error[E_PREBUILT_FETCH]' "a link that leaves it: lib/libzv.a"
+  BY=far
+  use loose.tgz lib/libzv.a
+  refused "a licence that is a broken link" 'error[E_PREBUILT_FETCH]' "\`licenses/gone\` is a link to a directory or to nothing"
+  # Neither a download nor an archive without end is taken whole.
+  export PION_PREBUILT_MAX_MB=1
+  for BY in app far; do
+    use big.tgz
+    # bsdtar unpacks no more than what the archive says.
+    [ $BY = app ] || [ "$(uname -s)" = Darwin ] || use sparse.tgz
+    refused "a large archive" 'error[E_PREBUILT_FETCH]' "unpacks to more than 4 MB" PION_PREBUILT_MAX_MB
+  done
+  BY=app
+  # `curl` knows no size for a device, as for a server that tells none.
+  lib_toml "$LIBS
+
+[prebuilt.full.$HOST]
+url = \"file:///dev/zero\"
+sha256 = \"$Z\""
+  refused "a download without end" 'error[E_PREBUILT_FETCH]' "is larger than 1 MB"
+  # An old `curl`, which then has no limit.
+  mkdir -p "$W/fake3"
+  printf '#!/bin/sh\nwhile [ "$1" != -o ]; do shift; done\nexec dd if=/dev/zero of="$2" bs=65536 count=1024\n' > "$W/fake3/curl"
+  chmod +x "$W/fake3/curl"
+  if err="$(PATH="$W/fake3:$PATH" "$PIONC" build "$W/app" -o "$W/out/bad/app" 2>&1)"; then fail "old curl: built"; fi
+  has "$err" "old curl" "is larger than 1 MB"
+  unset PION_PREBUILT_MAX_MB
+  if [ "$(uname -s)" = Darwin ]; then
+    # Of a universal library the name for the target counts, not the first.
+    if [ "$HOST" = arm64_apple ]; then A=arm64 B=x86_64; else A=x86_64 B=arm64; fi
+    rm -rf "$W/id"
+    mkdir -p "$W/id/lib"
+    $CC -arch $A -shared -DVAL=7 -install_name "@rpath/$SHIP" -o "$W/a.dylib" "$W/z.c"
+    $CC -arch $B -shared -DVAL=7 -install_name "/opt/zv/$SHIP" -o "$W/b.dylib" "$W/z.c"
+    lipo -create "$W/a.dylib" "$W/b.dylib" -output "$W/id/lib/libzv.dylib"
+    cp -R "$P/include" "$W/id/"
+    tar -czf "$TMP_DIR/uni.tgz" -C "$W/id" include lib
+    use uni.tgz
+    "$PIONC" build "$W/app" -o "$W/out/uni/app" 2> "$W/log" || { cat "$W/log" >&2; fail "a universal library"; }
+    [ "$("$W/out/uni/app")" = 1007 ] || fail "a universal library: value"
+  fi
+fi
+lib_toml "$LIBS
+$(section full "$HOST" full.tgz "$FULL")"
+wf > "$W/mid/pion.toml" <<'EOF'
+[package]
+name = "mid"
+version = "0.1.0"
+
+[dependencies]
+zl = { path = "../zl" }
+
+[link.dep.zl]
+prebuilt = "full"
+EOF
+printf 'import "zl"\npub fn v() -> Int64 { zl::value() }\n' > "$W/mid/src/lib.pion"
+lib_toml "$LIBS
+$(section full "$HOST" full.tgz "$FULL")
+$(section stat "$HOST" stat.tgz "$STAT" zv-1.2/libzv.a)"
+app_toml 'mid = { path = "../mid" }
+[link.dep.zl]
+prebuilt = "stat"'
+[ "$("$PIONC" run "$W/app" 2> /dev/null)" = 1009 ] || fail "a library decided for the program"
+"$PIONC" test "$W/mid" > "$W/log" 2>&1 || { cat "$W/log" >&2; fail "the package under test may choose"; }
+if [ $WIN = 0 ]; then
+  # Last here, for it empties the cache.
+  use fixed.tgz lib/libzv.a
+  choose full
+  "$PIONC" build "$W/app" -o "$W/out/fixed/app" 2> "$W/log" || { cat "$W/log" >&2; fail "read-only directories"; }
+  [ -f "$W/out/fixed/licenses/zl/Foo::Bar.3" ] || fail "a licence with a colon in its name"
+  "$PIONC" cache clear > /dev/null || fail "cache clear with read-only directories"
+  [ ! -d "$PION_CACHE_DIR/prebuilt/$(sha "$TMP_DIR/fixed.tgz")" ] || fail "read-only directories stay in the cache"
+  lib_toml "$LIBS
+$(section full "$HOST" full.tgz "$FULL")"
+fi
+
+echo "[5/6] shared cache"
+choose full
+if [ $WIN = 0 ]; then
+  real="$(command -v curl)"
+  printf '#!/bin/sh\necho called >> "%s/curl.log"\nexec "%s" "$@"\n' "$W" "$real" > "$W/fake/curl"
+  rm -f "$W/curl.log"
+  export PION_CACHE_DIR="$TMP_DIR/cas2"
+  nocurl "$PIONC" build "$W/app" -o "$W/out/c1/app" > "$W/c1.log" 2>&1 &
+  a=$!
+  nocurl "$PIONC" build "$W/app" -o "$W/out/c2/app" > "$W/c2.log" 2>&1 || { cat "$W/c2.log" >&2; fail "concurrent build 2"; }
+  wait $a || { cat "$W/c1.log" >&2; fail "concurrent build 1"; }
+  [ "$("$W/out/c1/app")$("$W/out/c2/app")" = 10071007 ] || fail "concurrent builds"
+  [ "$(wc -l < "$W/curl.log" | tr -d ' ')" = 1 ] || fail "two builds at once downloaded twice"
+  mkfifo "$W/ready" "$W/go"
+  # Open for both, so that no side waits for one that is gone.
+  exec 8<> "$W/ready" 9<> "$W/go"
+  {
+    rc=0
+    ZL_READY="$W/ready" ZL_GO="$W/go" "$PIONC" run "$W/app" > "$W/run.log" 2>&1 || rc=$?
+    echo ended >&8
+    exit $rc
+  } &
+  a=$!
+  read -r said <&8
+  [ "$said" = ready ] || { cat "$W/run.log" >&2; fail "run ended early"; }
+  PION_CACHE_MAX_KB=1 "$PIONC" cache prune > /dev/null || fail "prune"
+  [ -d "$PION_CACHE_DIR/prebuilt/$FULL/lib" ] || fail "cache prune removed the package of a running program"
+  echo go >&9
+  wait $a || { cat "$W/run.log" >&2; fail "run after prune"; }
+  exec 8>&- 9>&-
+  grep -q 1007 "$W/run.log" || fail "run after prune: value"
+  # A download makes room; a build without one removes nothing.
+  export PION_CACHE_MAX_KB=1
+  "$PIONC" build "$W/app" -o "$W/out/room/app" 2> /dev/null || fail "build over the budget"
+  [ -d "$PION_CACHE_DIR/prebuilt/$FULL" ] || fail "a build without a download emptied the cache"
+  lib_toml "$LIBS
+$(section full "$HOST" full.tgz "$FULL")
+$(section stat "$HOST" stat.tgz "$STAT" zv-1.2/libzv.a)"
+  choose stat
+  "$PIONC" build "$W/app" -o "$W/out/room/app" 2> /dev/null || fail "build with a download"
+  [ "$(ls "$PION_CACHE_DIR/prebuilt" | grep -c '^[0-9a-f]*$')" = 1 ] && [ -d "$PION_CACHE_DIR/prebuilt/$STAT" ] || fail "a download did not make room: $(ls "$PION_CACHE_DIR/prebuilt")"
+  unset PION_CACHE_MAX_KB
+  # Members that choose differently, one of them nothing, and none of them wrong.
+  "$PIONC" cache clear > /dev/null
+  mkdir -p "$W/ws/a/src" "$W/ws/b/src" "$W/ws/c/src"
+  printf '[workspace]\nmembers = ["a", "b", "c"]\n' > "$W/ws/pion.toml"
+  for m in a:full b:stat c:; do
+    n="${m%%:*}"
+    {
+      printf '[package]\nname = "%s"\nversion = "0.1.0"\n' "$n"
+      [ -z "${m#*:}" ] || printf '\n[dependencies]\nzl = { path = "../../zl" }\n\n[link.dep.zl]\nprebuilt = "%s"\n' "${m#*:}"
+    } > "$W/ws/$n/pion.toml"
+    printf 'fn main(world : World) -> Unit { io_println(world, "x") }\n' > "$W/ws/$n/src/main.pion"
+  done
+  "$PIONC" fetch "$W/ws" > "$W/log" 2>&1 || { cat "$W/log" >&2; fail "fetch in a workspace"; }
+  [ -d "$PION_CACHE_DIR/prebuilt/$FULL" ] && [ -d "$PION_CACHE_DIR/prebuilt/$STAT" ] || fail "fetch in a workspace left a member out"
+  "$PIONC" cache clear > /dev/null
+  "$PIONC" fetch "$W/ws/c" > /dev/null 2>&1 || fail "fetch in a member"
+  [ ! -d "$PION_CACHE_DIR/prebuilt/$FULL" ] || fail "fetch in a member took another's"
+  lib_toml "$LIBS
+$(section full "$HOST" full.tgz "$FULL")"
+  choose full
+fi
+PION_CACHE_MAX_KB=1 "$PIONC" cache prune > /dev/null || fail "prune"
+[ ! -d "$PION_CACHE_DIR/prebuilt/$FULL" ] || fail "cache prune kept an unused package"
+"$PIONC" fetch --json "$W/app" > /dev/null 2>&1 || fail "fetch"
+[ -d "$PION_CACHE_DIR/prebuilt/$FULL" ] || fail "fetch did not fill the cache"
+rm -f "$W/curl.log"
+nocurl "$PIONC" build --offline "$W/app" -o "$W/out/off/app" || fail "build --offline after fetch"
+nocurl "$PIONC" build "$W/app" -o "$W/out/off/app" || fail "build after fetch"
+[ $WIN = 1 ] || [ ! -e "$W/curl.log" ] || fail "curl ran for a cached package"
+"$PIONC" cache clear > /dev/null || fail "cache clear"
+[ ! -d "$PION_CACHE_DIR/prebuilt/$FULL" ] || fail "cache clear kept a package"
+
+if [ $WIN = 0 ]; then # the MSYS2 of CI has no git
+  echo "[6/6] authorization"
+  printf 'pub fn value() -> Int64 { 1L }\npub fn wait() -> Unit { () }\n' > "$W/zl/src/lib.pion"
+  wf > "$W/zl/pion.toml" <<EOF
+[package]
+name = "zl"
+version = "0.1.0"
+$(section full "$HOST" full.tgz "$FULL")
+EOF
+  git_fixture_init "$W/zl"
+  git -C "$W/zl" add -A
+  git -C "$W/zl" -c user.name=t -c user.email=t@example.com commit -qm init
+  wf > "$W/app/pion.toml" <<EOF
+[package]
+name = "app"
+version = "0.1.0"
+
+[dependencies]
+zl = { git = "$URL/w/zl" }
+EOF
+  bad "authorization" 'error[E_EXTERNAL_NATIVE_DENIED]' "[prebuilt.full.$HOST] (prebuilt binary $URL/full.tgz)" "[native] allow_deps"
+fi
+
+echo "PASS: prebuilt native libraries"

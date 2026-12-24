@@ -1152,6 +1152,8 @@ PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p85_bytes_bce/run_e2e.sh" "$PIONC"  # 
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p110_fnval_flat_and_is_shadow/run_e2e.sh" "$PIONC"  # shard 1
 # `[link.dep.<pkg>]` cc_flags for a dependency's c_sources (common / <os> / <target>, consumer-relative -I, transitive), one shared CAS with no cross-talk, `pionc test -p` with no sibling leak.
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/dep_cc_flags/run_e2e.sh" "$PIONC"  # shard 0
+# Prebuilt native libraries (`[prebuilt.*]`, `[link.dep.<pkg>] prebuilt`): selection, placing beside the program, `objects`, failures, shared cache and `cache prune`, authorization (local `file://` archives).
+PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/prebuilt/run_e2e.sh" "$PIONC"  # shard 0
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p107_qbe_codegen_fixes/run_e2e.sh" "$PIONC"  # shard 1
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p91_data_ptr_safety/run_e2e.sh" "$PIONC"  # shard 0
 # Static (no `self`) trait methods: `T::m(...)` through bounds and `Type::m(...)` on impl targets (single package + 3-package workspace, Native + Wasm32 dev / --release, ASan/LSan, strict stubs, mut_global E_NOT_SEND).

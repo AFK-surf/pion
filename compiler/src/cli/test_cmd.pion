@@ -10832,6 +10832,7 @@ fn drv_test_envs(
   pin : DrvCasPinSession,
   out : Array[(String, String, String, String)],
   envs : Map[String, String],
+  prebuilts : Array[DrvPrebuilt],
 ) -> Result[Unit, String] {
   let want : Map[String, Bool] = Map([])
   for t in tested_dirs { want.set(t, true) }
@@ -10893,6 +10894,12 @@ fn drv_test_envs(
   for b in out {
     drv_setenv(b.1, b.2)
     drv_setenv(drv_test_bin_env_name("PION_TEST_PKG_DIR_", b.0), b.3)
+  }
+  let dll_path = drv_prebuilt_path(world, prebuilts)
+  if dll_path.length() > 0 {
+    for k in envs.keys() {
+      envs.set(k, envs.get(k).unwrap_or("") + drv_nul_blob(["PATH=" + dll_path]))
+    }
   }
   Ok(())
 }
@@ -11306,6 +11313,7 @@ fn drv_run_tests_cmd(
     // again, and reports at the first CLI slot that reaches it. Different
     // lockfiles / sources give different identities, so both keep their run.
     let mut testres_ineligible = pin.lock_handle < 0L || cli_libs.length() > 0
+    let prebuilts : Array[DrvPrebuilt] = []
     let sels : Array[Option[DrvWsTestSel]] = []
     let key_min_slot : Map[String, Int] = Map([])
     let tested_canons : Map[String, Bool] = Map([])
@@ -11316,7 +11324,7 @@ fn drv_run_tests_cmd(
           let g = groups[gi]
           let edirs : Array[String] = if g.all_members { [] } else { g.explicit_member_dirs }
           drv_embed_set_nodes(ws.nodes, defines, false)
-          match drv_select_ws_tests(
+          let sel_res = drv_select_ws_tests(
             world,
             ws,
             g.root_dir,
@@ -11328,7 +11336,8 @@ fn drv_run_tests_cmd(
             no_deps,
             all_workspace=all_workspace,
             extra_member_dirs=if g.all_members && !all_workspace { g.explicit_member_dirs } else { [] },
-          ) {
+          )
+          match drv_prebuilt_apply_tests(world, ws.nodes, sel_res, active_target, offline, pin, prebuilts) {
             Err(msg) => {
               if as_json {
                 drv_cas_pin_close(world, pin)
@@ -11528,7 +11537,7 @@ fn drv_run_tests_cmd(
     // (CAS, pinned for this run) and export it before any test process starts.
     let test_bins : Array[(String, String, String, String)] = []
     let test_env : Map[String, String] = Map([])
-    match drv_test_envs(world, ws_loads, prep_dirs, release, jobs, active_target, cli_libs, locked, offline, pin, test_bins, test_env) {
+    match drv_test_envs(world, ws_loads, prep_dirs, release, jobs, active_target, cli_libs, locked, offline, pin, test_bins, test_env, prebuilts) {
       Err(e) => {
         drv_remove_temp_files(world, prep_temp_ssas)
         drv_cas_pin_close(world, pin)

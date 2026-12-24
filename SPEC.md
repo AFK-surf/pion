@@ -3103,8 +3103,10 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
     `pionc lint` reports it as `E_UNKNOWN_PACKAGE`;
     the fix is moving it to `[dependencies]`).
   - `E_DUPLICATE_C_SYMBOL`: two `extern "C" fn ... { ... }` definitions across packages export the same C symbol name.
-  - `E_EXTERNAL_NATIVE_DENIED`: an external (`git` or registry) dependency declares native link/compile settings (`[link*]`, `[link.dep.*]`, or `[link.test*]` in test/lint/fetch/add loads) or an `extern "C" fn` declaration without being listed in the root `pion.toml` `[native] allow_deps`.
+  - `E_EXTERNAL_NATIVE_DENIED`: an external (`git` or registry) dependency declares native link/compile settings (`[link*]`, `[link.dep.*]`, `[prebuilt.*]`, or `[link.test*]` in test/lint/fetch/add loads) or an `extern "C" fn` declaration without being listed in the root `pion.toml` `[native] allow_deps`.
     Only the root package (or root workspace) manifest may grant authorization; `[native] allow_deps` in non-root manifests is ignored.
+  - `E_PREBUILT_SELECT`: the chosen `[prebuilt.*]` binary does not exist or not for this target, the package it is chosen for is not used, two of them bring different files of one name, or a program beside the output uses another version of the file (§6).
+  - `E_PREBUILT_FETCH`: a prebuilt binary could not be downloaded, verified, unpacked or used (§6).
   - `E_RESERVED_RUNTIME_SYM`: an `extern "C" fn` declaration (or `#wasm_import("pion_rt", ...)`) attempts to bind or export a reserved `libpionrt.a` World/OS I/O, clock, RC, managed allocation, concurrency, TLS, raw string, or compiler-synthesized helper/header ABI symbol (`pion_world_*`, `pion_tcp_*`, `pion_poll_*`, `pion_sleep_ms`, `pion_fs_mmap_ro`, `pion_fs_write_atomic_bytes`, `pion_clock_monotonic_us`, `pion_rc_*`, `pion_destroy_obj`, `pion_alloc`, `pion_alloc_uninit`, `pion_str_from_cstr`, `pion_tl_*`, `pion_enter_mt`, `pion_once_call`, `pion_scope_*`, `pion_spawn*`, `pion_mutex_*`, `pion_chan_*`, `pion_vmap_*`, `__pion_wide_enum_rc_ptr`, `__pion_wide_box_enum_*`, `__pion_opt8_box`, `pion_enum_u_*`, `pion_enum_b_*`).
     For the wide-enum helper and enum header symbols, rename custom C exports/bindings and matching C host symbols, or replace direct references with normal Pion enum construction/matching.
     `pion_rt_trim`, `pion_rt_trim_thread`, `pion_rt_allocator_stats`, `pion_rt_budget_counters`, `pion_rt_allocator_slab_classes`, `pion_rt_allocator_slab_sample`, `pion_ptr_alloc`, and `pion_ptr_free` remain allowed as public runtime contracts.
@@ -3636,7 +3638,13 @@ A self-contained, offline quick reference for agents writing Pion, compiled into
   objects = ["vendor/arm64/libmock.lib"]
 
   [link.dep.sqlite]             # optional; extra `cc_flags` for the `c_sources` of dependency `sqlite` (also `[link.dep.<pkg>.<os>]` / `[link.dep.<pkg>.<target>]`)
-  cc_flags = ["-DPION_SQLITE_EXTERNAL"]  # only key allowed (`cc_flag = "..."` for one); relative `-I<path>` resolved to THIS package's dir
+  cc_flags = ["-DPION_SQLITE_EXTERNAL"]  # `cc_flag = "..."` for one; relative `-I<path>` resolved to THIS package's dir
+  prebuilt = "full"             # link the `[prebuilt.full.<target>]` binary `sqlite` offers (`"none"`: not even its `default`)
+
+  [prebuilt.full.arm64_apple]   # optional; a ready-made native binary of THIS library for one exact target
+  url = "https://example.com/libfoo-1.2-arm64_apple.tar.xz"
+  sha256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+  objects = ["libfoo.a"]        # optional; without it the archive holds `include/` and `lib/`
 
   [registry]
   url = "https://example.com/pion-index.git"   # registry for `pionc add <name>` / `pionc search` (a local path is relative to this pion.toml)
@@ -3685,7 +3693,7 @@ A self-contained, offline quick reference for agents writing Pion, compiled into
   - `[test]` accepts only `build_bin = true|false` (default `false`;
     other keys or values are rejected with the line number);
     in a virtual workspace root (no `[package]`) it is an error, like `[no_io]` (each member declares its own). `build_bin = true` makes `pionc test` build the package's executable first and export its path to the tests (`PION_TEST_BIN`, §5.3). It changes no test binary and no CAS key (the executable has its own `bin/` key, as for `pionc build`).
-  - `[native]` authorizes external (`git` or registry, and their transitive subpackages inside the same checkout) dependencies that declare any non-empty `[link*]` field (`c_sources`, `rc_sources`, `libs`, `frameworks`, `search_paths`, `rpaths`, `objects`, `flags`, `cc_flags`), `[link.dep.*]` `cc_flags`, `[link.test*]` (in test/lint/fetch/add loads), or any `extern "C" fn` in their compiled sources.
+  - `[native]` authorizes external (`git` or registry, and their transitive subpackages inside the same checkout) dependencies that declare any non-empty `[link*]` field (`c_sources`, `rc_sources`, `libs`, `frameworks`, `search_paths`, `rpaths`, `objects`, `flags`, `cc_flags`), `[link.dep.*]` `cc_flags`, `[prebuilt.*]`, `[link.test*]` (in test/lint/fetch/add loads), or any `extern "C" fn` in their compiled sources.
     Only `allow_deps` is accepted (a TOML string array; duplicate keys, non-arrays, invalid package names, and wildcards containing `*` are manifest errors; repeated entries are deduplicated).
     It is permitted in a virtual workspace root (no `[package]`).
     Only the root package (or enclosing root workspace) manifest grants authorization; `[native] allow_deps` declared in transitive dependencies or workspace member manifests is ignored.
@@ -3731,7 +3739,7 @@ A self-contained, offline quick reference for agents writing Pion, compiled into
   - **Dependency C flags (`[link.dep.<pkg>]`, `[link.dep.<pkg>.<os>]`, `[link.dep.<pkg>.<target>]`)**: a package passes extra `cc_flags` to the `c_sources` of a package it depends on, directly or transitively, without editing that package's `pion.toml` (for example a host that links its own SQLite turning off the bundled amalgamation with `-DPION_SQLITE_EXTERNAL`).
     `<pkg>` is the dependency's `[package] name` (a valid dependency name, so it never contains `.`, and a package named `linux` or `test` is unambiguous behind the `link.dep.` prefix);
     the selector after it is one of the OS names or the 12 exact targets above.
-    The only keys are `cc_flags` (string array) and `cc_flag` (one string);
+    The keys are `cc_flags` (string array), `cc_flag` (one string) and `prebuilt` (next item);
     any other key, a malformed section (`[link.dep]`, `[link.dep.<pkg>.<bogus>]`, a third segment) and the table in a virtual workspace root (no `[package]`) are errors with the line number, and a repeated section appends in file order.
     The flags are appended after the dependency's own `[link]` → `[link.<os>]` → `[link.<target>]` `cc_flags`, per consumer in `[link.dep.<pkg>]` → `.<os>` → `.<target>` order, consumers in topological order (so the root package, last, overrides intermediate ones);
     a relative `-I<path>` resolves against the consumer's directory, and an `-O*` / `/O*` suppresses the default release `-Os`.
@@ -3742,6 +3750,70 @@ A self-contained, offline quick reference for agents writing Pion, compiled into
     The flags enter `eff_cc_flags` and so the `cstub` CAS key: the dependency's objects with and without them are separate cache entries and never collide.
     `pack(eff_cc_flags)` in that key (and in the variant identity) is length-prefixed (`<count>:` then `<len>:<flag>` per flag, `cas_pack_str_list`), so a flag holding a newline never collides with two flags.
     A git package declaring the table is checked out in full, like one declaring `cc_flags`.
+  - **Prebuilt native libraries (`[prebuilt.<name>.<target>]`)**: a library offers ready-made native binaries, and the program that uses it picks one with `prebuilt` in `[link.dep.<pkg>]` (also `.<os>` / `.<target>`;
+    the exact target wins over the OS, the OS over the plain section).
+    One table is one archive for one exact native target (no OS names, no `wasm32`): `url` (`https://`, or `file:///<path>` for a local archive), `sha256` (64 lowercase hex digits) and optional `objects`.
+    macOS is `arm64_apple` / `amd64_apple`, an iOS device `ios_arm64`, the iOS simulator `ios_sim_arm64`, Android `android_arm64` / `android_x64`, and Linux `amd64_sysv` / `arm64` / `rv64`;
+    none stands in for another.
+    A `file://` address with a host, an empty first part (`file:////host/share`), a backslash or an escaped `/`, `\` or `?` is an error, since Windows would ask another machine for it.
+    Both `url` and `sha256` are required, and a repeated table, another key or the name `none` is an error with the line number.
+
+    | the program writes | the library has `[prebuilt.default.*]` | it does not |
+    | --- | --- | --- |
+    | nothing | `default` is used | none |
+    | `prebuilt = "none"` | none | none |
+    | `prebuilt = "x"` | `x` is used, `default` is not | `x` is used |
+
+    "None" links as if the tables did not exist: nothing is downloaded, and cache keys and output are unchanged.
+    The provenance record of a default build holds the hash of every manifest it read, so that record does change when a library adds a table, as with any other edit of its `pion.toml`.
+    A name the library lacks, or has for other targets only, is `E_PREBUILT_SELECT` (`default` included).
+    A name it has for no target, and a `<pkg>` the program does not use, are errors under `check` too, which reads the manifests and downloads nothing;
+    while `[dev-dependencies]` are not loaded (`check`, `build`, `run`), a `<pkg>` that might be one of them is only noted on stderr, and `pionc test` decides.
+    Only the package being built decides, for everything it links: under `pionc test` that is each tested package, and packages of one run that choose differently are an error asking for `-p` (one that says nothing goes along with the others).
+    What any other package writes, a library or another member of the workspace, has no effect; a library speaks only through its own `default`.
+    - **Archive with `include/` and `lib/`** (no `objects`;
+      one directory wrapping both is looked through): `include/` is searched first when the library's `c_sources` are compiled, and every `libs` name that `lib/` has (`lib<x>.so` / `.dylib` before `lib<x>.a`;
+      on Windows `<x>.lib`, `lib<x>.dll.a`, `lib<x>.a`) links that file instead of the system's.
+      `pionc build -o` and `--emit-cdylib` copy the dynamic libraries of `lib/` beside the output, one file per library under the name programs load, and the output looks for them in its own directory (`@loader_path`, `$ORIGIN`;
+      on Windows the loader does).
+      The name programs load a library under is the one inside it, so it must have a plain SONAME, or the install name `@rpath/<file>` (`@loader_path/<file>`);
+      without one, or with a path of the machine it was built on, `build` fails and prints the name it found and the one it needs.
+      On Windows the file name counts.
+      Of a universal Mach-O file the part for the target counts, and one without such a part is an error.
+      The name must be that of a dynamic library (`.dylib`, `.so`, `.so.<n>`, `.dll`) in plain characters, and another one than the output's in any case of letters, else `build` fails.
+      A file already there with other content is replaced, atomically, only when `pionc` put it there and it has not changed since (`hstat/placed-*` holds the SHA-256 of what was placed, and the outputs it is for, also those that are gone, until the content changes);
+      one that was changed since, by `codesign` for example, stays as it is while the library is the same, and is an error once the library is another;
+      one that another output still there uses is `E_PREBUILT_SELECT` when its content is to change, so two targets, or two programs, whose files have one name but differ need a directory each;
+      an output replaces its own files, and those of one that is gone;
+      any other file, a link included, is an error and stays, and so does a `licenses` directory that is a link.
+      After `cache clear` that record is gone, so a placed file whose content is to change has to be removed by hand.
+      Files whose list and state (`pion_cli_stat_fp`) and copies are as the last build left them are not read again (`hstat/prebuilt-*`; not on Windows, where every build compares SHA-256).
+      A program that keeps them elsewhere adds its own `rpaths`.
+      For Android the output directory is the place too: with `-o <app>/jniLibs/arm64-v8a/libapp.so` they land where the APK takes them from.
+      Dynamic libraries for iOS (`.dylib`, `.framework`), in `lib/` or `objects`, are `E_PREBUILT_SELECT`, since `pionc` neither embeds nor signs frameworks; static ones work.
+      `pionc run`, `pionc test`, `pionc bench` and a `build` without an output file use the copy in the cache and write nothing beside the sources;
+      on Windows the started program gets its directory in front of `PATH`, and only that program (`pionc test --no-run` prints it with the environment of each test binary).
+    - **Any other archive** lists the files to link in `objects`, as paths from the root of the archive; only those are linked, and nothing is placed.
+      `include/` is still searched, and a missing path is an error that lists the libraries the archive has.
+    - **Licences**: whatever an archive of either kind has in `licenses/` (beside `include/` and `lib/`) is copied to `licenses/<pkg>/` beside the output, static or not, so that the program ships it;
+      a link in it to a directory or to nothing is an error;
+      the library puts there every text its licences ask for, and where the source is.
+      For an output inside a macOS bundle (`<x>.app/Contents/...`) they go to `Contents/Resources/licenses/<pkg>/` of the innermost one, since `codesign` takes every file in its other directories for code.
+      For Android they land in `jniLibs/<abi>/licenses/`, and the Android Gradle Plugin leaves whatever is not a library there out of the APK without a word (seen with 9.3.1), so the app has to carry them itself, for example copied to `src/main/assets/licenses/`.
+    - **Download**: the system's `curl` and `tar` do the work (a `.tar.xz` needs `xz` where `tar` does), so proxies are the ones `curl` reads from the environment (`~/.curlrc`, `TAR_OPTIONS` and `TAR_READER_OPTIONS` are not read).
+      A redirect may only lead to `https://`, and a transfer slower than 1000 B/s for 60 s is given up (`curl` tries three more times).
+      The archive goes to a temporary directory of the cache, its SHA-256 is compared, its list is checked, it is unpacked, paths, links and special files that leave it are refused, and the tree is renamed to `$PION_CACHE_DIR/prebuilt/<sha256>/`;
+      concurrent builds download it once.
+      Every directory is made readable and writable for its owner before the check, and one that cannot be listed is an error.
+      A name with a backslash or with a character `tar` prints as an escape is refused, and on Windows one with a colon.
+      An archive over 512 MB is given up while it is downloaded, whether or not the server says how long it is, and one that would unpack to over four times that, by the sizes it lists or by its own, is not unpacked;
+      `PION_PREBUILT_MAX_MB` sets another number of MB.
+      Every failure is `E_PREBUILT_FETCH` and keeps nothing.
+      A package in the cache is used without the network and without comparing its SHA-256 again:
+      only the user who runs `pionc` can write there, and that user can change the program as well.
+      `--offline` forbids the download, not a cached copy or a `file://` address; `pionc fetch` downloads what the host target needs, in a workspace for each member as if it were built alone.
+      Commands that do not link (`check`, `lint`, `query`, `doc`) never download.
+    - **Authorization**: the tables count as native settings of an external package, so `[native] allow_deps` must list it, and `E_EXTERNAL_NATIVE_DENIED` names them as prebuilt binaries.
   - **C/C++/ObjC stub compilation (`c_sources`)**: each package's active `c_sources` are compiled in topological order (`.cc`/`.cpp`/`.mm` with `$CXX` or `c++`, `.c`/`.m` with `$CC` or `cc`),
     automatically passing `-I<runtime_dir>` (and `<runtime_dir>/../runtime` when `pion_rt.h` resides there) so stubs can `#include "pion_rt.h"`. Objects are written atomically to `$PION_CACHE_DIR/obj/cstub_<final_key>.o` (LRU-tracked,
     zero source-tree pollution, published under `index.tsv.lock` after pinning so concurrent evictors cannot race cold publishes) using two-layer `cstub-v5` ccache Direct Mode: `base_key = sha256("cstub-v5|" + target + "|" + pkg_name + "|" + compiler + "|" + cc_ver_fp + "|" + sys_env_fp + "|" + pack(eff_cc_flags) + "|" + rt_inc_dirs + "|" + norm_src + "|" + sha256_bytes(src))`,
@@ -3851,7 +3923,7 @@ A self-contained, offline quick reference for agents writing Pion, compiled into
   Only `<root>/pion.lock` is ever written, and only when it changes.
   Passing `--locked` or `--offline` to `check`/`build`/`run`/`test`/`fetch` forbids silently rewriting `pion.lock` (`--locked` requires all git deps to match `pion.lock`;
   `--offline` forbids network git fetch).
-- **`pionc fetch [--locked] [--offline] [--json] [dir]`**: resolves every git dependency (including every local package's `[dev-dependencies]`), writes/verifies `pion.lock`, and prints `{"ok":true,"lock":"...","git_cache":"...","packages":[{"name","canon_id","dir","source":"path|git|std"}],"git":[{"name","git","ref","rev","subdir"[,"dir"]}]}`.
+- **`pionc fetch [--locked] [--offline] [--json] [dir]`**: resolves every git dependency (including every local package's `[dev-dependencies]`), downloads the `[prebuilt.*]` binaries the root package, or each member of the workspace, uses on the host target, writes/verifies `pion.lock`, and prints `{"ok":true,"lock":"...","git_cache":"...","packages":[{"name","canon_id","dir","source":"path|git|std"}],"git":[{"name","git","ref","rev","subdir"[,"dir"]}]}`.
   `git` lists every `pion.lock` entry, including a dependency that is only in `[workspace.dependencies]` and so is not in `packages`.
   `dir` is the absolute path of that dependency's package directory: it exists when the command succeeds and holds the package as committed, scripts and data files included, and it equals the `dir` of the same package in `packages`.
   An entry without `dir` was not fetched by this command: run in a workspace member, `fetch` resolves only what that member reaches and keeps the other entries of the shared lock as they are.
@@ -3950,7 +4022,7 @@ A self-contained, offline quick reference for agents writing Pion, compiled into
   Single-package Wasm32 CAS keys include whether (and which) `wasm-opt` ran.
   The `wasm-opt` identity in every Wasm32 key is the SHA-256 of the optimizer binary's content plus its `--version` output and the fixed pass options, never its path or timestamps, so the same optimizer restored into another directory or onto another machine hits the same entries;
   only a binary that cannot be read falls back to its canonical path, size and change time.
-- **`pionc cache stats|prune|clear [--all] [--git-max-mb <N>] [--json]` & `pionc clean [--all] [--json]`**: inspects CAS buckets (`obj`, `bin`, `sig`, `git`, including `git_checkouts` and `git_sparse`), runs LRU eviction on CAS against `$PION_CACHE_MAX_MB` (respecting active peer pins in `pins/`) **and** on `$git_root/{checkouts,sparse}` against `--git-max-mb <N>` / `--git-max-mb=<N>` > `$PION_GIT_CACHE_MAX_KB` > `$PION_GIT_CACHE_MAX_MB` > CAS budget (`$PION_CACHE_MAX_KB` / `$PION_CACHE_MAX_MB`, default `2048 MB`, clamped safely against `Int64` overflow), or explicitly wipes build caches (`clear` / `clean` is an explicit full wipe and does not preserve active peer pins;
+- **`pionc cache stats|prune|clear [--all] [--git-max-mb <N>] [--json]` & `pionc clean [--all] [--json]`**: inspects CAS buckets (`obj`, `bin`, `sig`, `prebuilt`, `git`, including `git_checkouts` and `git_sparse`), runs LRU eviction on CAS against `$PION_CACHE_MAX_MB` (respecting active peer pins in `pins/`) **and** on `$git_root/{checkouts,sparse}` against `--git-max-mb <N>` / `--git-max-mb=<N>` > `$PION_GIT_CACHE_MAX_KB` > `$PION_GIT_CACHE_MAX_MB` > CAS budget (`$PION_CACHE_MAX_KB` / `$PION_CACHE_MAX_MB`, default `2048 MB`, clamped safely against `Int64` overflow), or explicitly wipes build caches (`clear` / `clean` is an explicit full wipe and does not preserve active peer pins, except those of `prebuilt/` packages, whose files a running `run` or `test` still loads;
   `--all` also clears `git/` and `registry/`). Git checkout pruning preserves bare repos (`repos/`, `repos-v2/`), lock files (`*.flock`), active process-lifetime kernel-locked peer pins in `$git_root/pins/<pid>_<ts>_<seq>.pin` + `.pin.lock` (registered pin-before-check via non-blocking `trylock` under `pins.flock`;
   if any live peer `.pin.lock` has a missing, unreadable, or malformed `.pin` file, pruning fails closed and skips checkout eviction for that round), and a grace window (`$PION_GIT_PRUNE_GRACE_MS`, default `60000 ms`). Both LRU eviction and reclamation of superseded `sparse/<rev>` directories (when the sealed full checkout contains the manifests for every sealed sparse subdirectory) respect live peer pins and `$PION_GIT_PRUNE_GRACE_MS`, moving evicted directories atomically into `<git_root>/trash/` under `pins.flock` + non-blocking `trylock(<co>.flock)` and removing read-only trees outside all locks without following symlinks;
   reuse updates throttled `<co>.used` timestamps per `$PION_GIT_LRU_TOUCH_MS` (default `60000 ms`). `pionc cache prune --json` includes `git_evicted`, `git_failed_evictions`, `git_before_bytes`, `git_after_bytes`, and `git_max_bytes`, and folds swept git `trash/` / stale `*.tmp.*` / orphan `.ro` & `.used` leftovers into `orphans_removed` and `orphan_bytes_removed`. Note for mixed-version upgrades: pre-pin older `pionc` binaries do not write git peer pins or `.used` markers and are protected only by `$PION_GIT_PRUNE_GRACE_MS`;
@@ -4332,6 +4404,10 @@ A self-contained, offline quick reference for agents writing Pion, compiled into
     A dependency qualifies when the largest sum of intervening source bytes on a path to the consumer is positive and at least its own source size.
   - `ssa/<sha256>.ssa` (persisted for Wasm32 targets and when `--emit-ssa` / `--emit-asm` or `PION_KEEP_NATIVE_SSA=1` is active;
     Native builds otherwise stage temporary `.ssa` files in kernel-locked per-process directories under `ssa_tmp/` and delete them immediately after `.o` emission, with stale directories from crashed processes reaped automatically on subsequent runs)
+  - `prebuilt/<sha256>/` (the unpacked archive with that SHA-256), `prebuilt/<sha256>.used` (its time is the last use) and `prebuilt/<sha256>.lock` (held while downloading); not indexed.
+    A directory without its `.used` is not whole and is downloaded again.
+    `cache prune`, and a build or `fetch` that has just downloaded one, keep these packages within a budget of their own, equal to the CAS budget, removing the least recently used first and never one pinned by a running process;
+    a build without a download removes nothing.
   - `obj/<sha256>.o`, `obj/cstub_<sha256>.o`, `obj/cstub_dep_<sha256>.deps`, `obj/rc_<sha256>.res`
   - `obj/<key>.osha` (`<stat fingerprint>\t<sha256>` of `obj/<key>.o`, part of the object's index entry): the link-level early cutoff key (`objs-v1`, `bin/` below) reuses an object's SHA-256 while its fingerprint (`dev`, `ino`, `size`, `mtime_ns`, `ctime_ns`, `pion_cli_stat_fp`) is unchanged;
     a republished object (rename over it) has a new inode.
@@ -4492,6 +4568,7 @@ A self-contained, offline quick reference for agents writing Pion, compiled into
   `<stem>` is `-o`'s base name, else the root package name, else the input file / directory name.
   Every target is attempted;
   the exit status is `1` if any failed.
+  A target that linked prebuilt binaries also has `"prebuilt":[{"package","name","kind":"prebuilt binary","sha256","files":["<placed path>",...]}]` before `"output"`.
   Text output prints `ok    <spec>  <path>  <bytes> B` / `FAIL  <spec>  (exit code <n>)` (each child's own diagnostics go to stderr);
   `--json` prints `{"ok":bool,"targets":[{"target","ok","path","bytes","exit_code","output"}]}` in the listed order.
   `--emit-*` and `--diag-compile` name a single file and are rejected with several targets (`E_INVALID_ARGS`);
