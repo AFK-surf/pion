@@ -37,6 +37,7 @@
 #include "fs_list.h"
 #include "fs_path_ns.h"
 #include "fs_lock_range.h"
+#include "fs_shared_map.h"
 
 #define FS_O_READ 1
 #define FS_O_WRITE 2
@@ -612,6 +613,79 @@ int32_t pion_fs_std_set_len(int64_t h, int64_t size, char *err_buf, int32_t err_
     info.EndOfFile.QuadPart = size;
     if (!SetFileInformationByHandle(to_handle(h), FileEndOfFileInfo, &info, sizeof info)) {
         set_win_err(err_buf, err_cap, "SetFileInformationByHandle(EndOfFile) failed", GetLastError());
+        return -1;
+    }
+    return 0;
+}
+
+/* ---- shared mappings --------------------------------------------------- */
+
+/* Views start on this boundary (64 KiB), not on a page. */
+static int64_t map_granularity(void) {
+    SYSTEM_INFO si;
+    GetSystemInfo(&si);
+    return (int64_t)si.dwAllocationGranularity;
+}
+
+static const char step_size[] = "GetFileSizeEx failed";
+static const char step_section[] = "CreateFileMappingW failed";
+static const char step_view[] = "MapViewOfFile failed";
+static const char step_unmap[] = "UnmapViewOfFile failed";
+
+/* See fs_posix.c. The section takes the file's size as it is (maximum size
+ * 0), so mapping never grows the file, and the view keeps the section alive
+ * after its handle is closed. */
+int64_t pion_fs_std_map_shared(int64_t h, int64_t offset, int32_t len, char *err_buf, int32_t err_cap) {
+    if (h < 0 || !fs_map_range_ok(offset, len)) {
+        set_err(err_buf, err_cap, PION_IOERR_INVALID_INPUT, h < 0 ? fs_map_closed : fs_map_range);
+        return 0;
+    }
+    HANDLE file = to_handle(h);
+    FILE_STANDARD_INFO si;
+    if (GetFileType(file) != FILE_TYPE_DISK ||
+        (GetFileInformationByHandleEx(file, FileStandardInfo, &si, sizeof si) && si.Directory)) {
+        set_err(err_buf, err_cap, PION_IOERR_INVALID_INPUT, fs_map_kind);
+        return 0;
+    }
+    const char *step = step_size;
+    DWORD e;
+    LARGE_INTEGER size;
+    if (!GetFileSizeEx(file, &size)) {
+        e = GetLastError();
+        goto fail;
+    }
+    /* An empty file cannot be mapped at all (ERROR_FILE_INVALID). */
+    if (size.QuadPart < offset + len) goto too_short;
+    step = step_section;
+    HANDLE section = CreateFileMappingW(file, NULL, PAGE_READWRITE, 0, 0, NULL);
+    if (!section) {
+        e = GetLastError();
+        if (e == ERROR_FILE_INVALID) goto too_short;
+        goto fail;
+    }
+    int64_t skew = offset & (map_granularity() - 1);
+    uint64_t start = (uint64_t)(offset - skew);
+    void *p = MapViewOfFile(section, FILE_MAP_READ | FILE_MAP_WRITE, (DWORD)(start >> 32), (DWORD)start,
+                            (SIZE_T)(len + skew));
+    e = GetLastError();
+    CloseHandle(section);
+    if (p) return (int64_t)((uintptr_t)p + (uintptr_t)skew);
+    step = step_view;
+    /* Truncated since the check: a view past the section is access denied. */
+    if (GetFileSizeEx(file, &size) && size.QuadPart < offset + len) goto too_short;
+fail:
+    set_win_err(err_buf, err_cap, step, e);
+    return 0;
+too_short:
+    set_err(err_buf, err_cap, PION_IOERR_UNEXPECTED_EOF, fs_map_short);
+    return 0;
+}
+
+int32_t pion_fs_std_unmap(int64_t at, int32_t len, char *err_buf, int32_t err_cap) {
+    (void)len;
+    int64_t skew = at & (map_granularity() - 1);
+    if (!UnmapViewOfFile((void *)(uintptr_t)(at - skew))) {
+        set_win_err(err_buf, err_cap, step_unmap, GetLastError());
         return -1;
     }
     return 0;

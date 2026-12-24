@@ -6629,15 +6629,18 @@ fn drv_cstub_push_default_opt(
 /// whose exceptions and `@try` need the tables) without unwind tables, with
 /// exactly the unwind flags `scripts/build-runtime.sh` gives the runtime for
 /// this target (read from `drv_rt_target_cflags`, its mirror that
-/// `tests/e2e/cross_toolchain` diffs against the script). Not on Windows
-/// targets (SEH keeps `.pdata` / `.xdata`), not for targets the runtime table
-/// does not cover (iOS, Android), not with `cl.exe` / `clang-cl`, and not
+/// `tests/e2e/cross_toolchain` diffs against the script). On Windows only for
+/// x86_64 with the MinGW ABI: GNU ld never drops a function that has `.pdata`,
+/// so a program would carry every C function of every package it imports. With
+/// the MSVC ABI and on ARM64 the linkers drop them, and SEH keeps the tables.
+/// Not for targets the runtime table does not cover (iOS, Android), and not
 /// when the package's `cc_flags` mention unwind tables or a sanitizer
 /// (`-fsanitize=`: its reports unwind). Nothing else reads these tables: the
 /// profiler walks frame pointers (`runtime/pion_prof.c`), no std C glue
 /// throws, cancels threads or longjmps, and QBE code and the runtime carry
 /// none. Part of the C object's cache key like every flag.
 fn drv_cstub_push_default_unwind(
+  world : World,
   eff_cc_flags : Array[String],
   release : Bool,
   src_path : String,
@@ -6647,7 +6650,7 @@ fn drv_cstub_push_default_unwind(
 ) -> Unit {
   if !release ||
     !drv_ends_with(src_path, ".c") ||
-    drv_target_is_windows(qbe_target) ||
+    qbe_target == "arm64_win" ||
     drv_is_cl_exe_driver(compiler) ||
     drv_is_clang_cl_driver(compiler) {
     return
@@ -6656,6 +6659,9 @@ fn drv_cstub_push_default_unwind(
     if drv_find_substr(f, "unwind-tables", 0) >= 0 || drv_starts_with(f, "-fsanitize") {
       return
     }
+  }
+  if drv_is_windows_msvc_cc(world, qbe_target, compiler) {
+    return
   }
   let (rt_flags, _) = drv_rt_target_cflags(qbe_target)
   for f in rt_flags {
@@ -6815,7 +6821,7 @@ fn drv_cstub_queue_group(
       eff_cc_flags.push(sec_flags[efi])
       efi = efi + 1
     }
-    drv_cstub_push_default_unwind(eff_cc_flags, release, src_path, compiler, qbe_target, user_cc_flags)
+    drv_cstub_push_default_unwind(world, eff_cc_flags, release, src_path, compiler, qbe_target, user_cc_flags)
     let src_hash = match drv_sha256_file(src_path, file_hash_memo) {
       Some(h) => h
       None => return Err("failed to read c_source " + src_path)

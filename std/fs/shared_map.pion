@@ -1,0 +1,208 @@
+///| Writable shared file mappings: memory that other processes mapping the same
+///| file read and write at the same time, like the wal-index (`-shm`) of
+///| SQLite. Nothing here hands out the memory as `Bytes`: the compiler may
+///| assume that only the program changes those.
+
+import "ioerr"
+
+extern "C" fn c_fs_map_shared(h : Int64, offset : Int64, len : Int, err_buf : Ptr, err_cap : Int) -> Int64 = "pion_fs_std_map_shared"
+
+extern "C" fn c_fs_unmap(at : Int64, len : Int, err_buf : Ptr, err_cap : Int) -> Int = "pion_fs_std_unmap"
+
+extern "C" fn c_fs_map_load_u32(at : Int64) -> UInt = "pion_fs_std_map_load_u32"
+
+extern "C" fn c_fs_map_store_u32(at : Int64, v : UInt) -> Unit = "pion_fs_std_map_store_u32"
+
+extern "C" fn c_fs_map_load_u16(at : Int64) -> Int = "pion_fs_std_map_load_u16"
+
+extern "C" fn c_fs_map_store_u16(at : Int64, v : Int) -> Unit = "pion_fs_std_map_store_u16"
+
+extern "C" fn c_fs_map_barrier() -> Unit = "pion_fs_std_map_barrier"
+
+extern "C" fn c_fs_map_read(at : Int64, dst : Ptr, len : Int) -> Unit = "pion_fs_std_map_read"
+
+extern "C" fn c_fs_map_write(at : Int64, src : Ptr, len : Int) -> Unit = "pion_fs_std_map_write"
+
+/// A range of a file mapped by `map_shared`. Copies share the one mapping;
+/// `unmap` ends it for all of them. `Send`: threads may use and unmap it at
+/// the same time, as with `File`. Threads that access it all the time do so
+/// faster through a mapping each, since every access counts itself in and out.
+///
+/// An access outside the range, not aligned to its width or after `unmap`
+/// panics.
+///
+/// The memory is the file: when another process truncates the file, or the
+/// disk is full and a hole is written, an access is a fault the system ends
+/// the process with (`SIGBUS`; on Windows a truncation is refused while a
+/// mapping exists). Processes that share a file must agree, by a lock, not to
+/// truncate it while it is mapped, and grow it by writing rather than
+/// `set_len` where a full disk must be an `Err`.
+///
+/// After a `fork` the child must not use it (nor a `File`).
+pub struct SharedMap {
+  // Of the first byte of the range, which need not start a page.
+  addr : Int64
+  len : Int
+  // As in File.
+  users : AtomicInt
+  gate : Mutex[Int]
+}
+
+/// Maps bytes `[offset, offset + len)` of `f` for reading and writing, shared
+/// with every process that maps them. Both must be multiples of 4, at any
+/// place in the file; `f` must be a regular file open for reading and writing
+/// (`InvalidInput` for an append handle, `PermissionDenied` when it lacks one
+/// of the two).
+///
+/// A file that ends before the range is `UnexpectedEof` and stays as it is:
+/// grow it, then map. That also works while other ranges are mapped, whose
+/// extent does not change. A range may be mapped any number of times;
+/// `OutOfMemory` when the process has no room for another mapping.
+///
+/// The mapping and `f` are independent: it opens, copies and closes no handle
+/// (so POSIX record locks stay), and either may be closed first. While it
+/// lasts, closing `f` need not release a lock taken by `lock`: unlock it.
+pub fn map_shared(w : World, f : File, offset : Int64, len : Int) -> Result[SharedMap, ioerr::IoError] {
+  let _ = w
+  if f.append {
+    return Err(invalid("map_shared: file opened for append"))
+  }
+  let err_buf = new_err_buf()
+  let addr = with_file(f, fn(h) { unsafe { c_fs_map_shared(h, offset, len, err_buf, ERR_BUF_CAP) } })
+  if addr == 0L {
+    return Err(ctx(unsafe { take_err(err_buf) }, ": " + f.path))
+  }
+  unsafe { free_err_buf(err_buf) }
+  Ok(SharedMap::{ addr, len, users: AtomicInt::new(0), gate: Mutex::new(0) })
+}
+
+/// Ends the mapping; idempotent. With no access in progress the memory is
+/// unmapped when it returns. A second call, also one at the same time on
+/// another thread, returns `Ok` at once, possibly before that: only the return
+/// of the call that does the unmapping shows that it is done. Like `close`, it does not wait for accesses in
+/// progress on other threads: the last of them unmaps, and an error of that is
+/// dropped. So before giving up a lock that keeps others from truncating
+/// the file, make sure no thread is still in an access.
+pub fn unmap(w : World, m : SharedMap) -> Result[Unit, ioerr::IoError] {
+  let _ = w
+  if retire(m.users, m.gate) {
+    release_map(m)
+  } else {
+    Ok(())
+  }
+}
+
+fn release_map(m : SharedMap) -> Result[Unit, ioerr::IoError] {
+  let err_buf = new_err_buf()
+  unsafe { ok_unit(unsafe { c_fs_unmap(m.addr, m.len, err_buf, ERR_BUF_CAP) }, err_buf) }
+}
+
+/// The address of `width` bytes at `off`, counted in until `leave_map`.
+fn enter_map(m : SharedMap, off : Int, width : Int, align : Int) -> Int64 {
+  if off < 0 || width < 0 || off > m.len - width || off % align != 0 {
+    panic(
+      "std/fs: access to " + width.to_string() + " bytes at " + off.to_string() + " is outside the SharedMap of " +
+      m.len.to_string() + " bytes or not aligned to " + align.to_string(),
+    )
+  }
+  if m.users.fetch_add(1) >= HANDLE_CLOSED {
+    panic(
+      "std/fs: access to " + width.to_string() + " bytes at " + off.to_string() + " of a SharedMap of " +
+      m.len.to_string() + " bytes after unmap",
+    )
+  }
+  m.addr + off.to_int64()
+}
+
+fn leave_map(m : SharedMap) -> Unit {
+  if m.users.fetch_add(-1) == HANDLE_CLOSED + 1 && claim_release(m.gate) {
+    let _ = release_map(m)
+  }
+}
+
+/// Atomically reads the 32-bit word at `off` (a multiple of 4), in the
+/// machine's byte order. Sequentially consistent: later accesses, copies
+/// included, are not moved before it.
+pub fn map_load_u32(w : World, m : SharedMap, off : Int) -> UInt {
+  let _ = w
+  let at = enter_map(m, off, 4, 4)
+  let v = unsafe { c_fs_map_load_u32(at) }
+  leave_map(m)
+  v
+}
+
+/// Atomically writes the 32-bit word at `off` (a multiple of 4), in the
+/// machine's byte order. Sequentially consistent: earlier accesses, copies
+/// included, are not moved after it.
+pub fn map_store_u32(w : World, m : SharedMap, off : Int, v : UInt) -> Unit {
+  let _ = w
+  let at = enter_map(m, off, 4, 4)
+  unsafe { c_fs_map_store_u32(at, v) }
+  leave_map(m)
+}
+
+/// `map_load_u32` for the 16-bit value at `off` (a multiple of 2).
+pub fn map_load_u16(w : World, m : SharedMap, off : Int) -> Int {
+  let _ = w
+  let at = enter_map(m, off, 2, 2)
+  let v = unsafe { c_fs_map_load_u16(at) }
+  leave_map(m)
+  v
+}
+
+/// `map_store_u32` for the 16-bit value at `off` (a multiple of 2), leaving
+/// its neighbours alone. A `v` outside `0..=65535` panics.
+pub fn map_store_u16(w : World, m : SharedMap, off : Int, v : Int) -> Unit {
+  let _ = w
+  if v < 0 || v > 65535 {
+    panic("std/fs: map_store_u16 of " + v.to_string() + ", which is not a 16-bit value")
+  }
+  let at = enter_map(m, off, 2, 2)
+  unsafe { c_fs_map_store_u16(at, v) }
+  leave_map(m)
+}
+
+/// Copies `len` bytes at `off` into `dst` at `dst_off`. Not atomic as a whole:
+/// it may mix bytes from before and after another process's write. Only each
+/// aligned 4-byte word of the mapping (and each single byte before the first
+/// and after the last one) is read once and whole. The words are read in no
+/// particular order, nor in order with an atomic read that follows or an
+/// atomic write that precedes: put a `memory_barrier` between. File locks
+/// order copies as a mutex does: what was written before a lock was released is
+/// there for whoever takes it next. A range outside `dst` or a read-only `dst`
+/// panics.
+pub fn map_read(w : World, m : SharedMap, off : Int, dst : Bytes, dst_off : Int, len : Int) -> Unit {
+  let _ = w
+  check_copy(dst, dst_off, len)
+  // A zero-length write: traps on a read-only mapping, touches nothing else.
+  dst.copy_from_string(dst_off, "", 0, 0)
+  let at = enter_map(m, off, len, 1)
+  unsafe { c_fs_map_read(at, ptr_offset(bytes_data_ptr(dst), dst_off.to_int64()), len) }
+  leave_map(m)
+}
+
+/// Copies `len` bytes of `src` at `src_off` to `off`, with the guarantees of
+/// `map_read` for each word written.
+pub fn map_write(w : World, m : SharedMap, off : Int, src : Bytes, src_off : Int, len : Int) -> Unit {
+  let _ = w
+  check_copy(src, src_off, len)
+  let at = enter_map(m, off, len, 1)
+  unsafe { c_fs_map_write(at, ptr_offset(bytes_data_ptr(src), src_off.to_int64()), len) }
+  leave_map(m)
+}
+
+fn check_copy(b : Bytes, off : Int, len : Int) -> Unit {
+  if off < 0 || len < 0 || off > b.length() - len {
+    panic(
+      "std/fs: copy of " + len.to_string() + " bytes at " + off.to_string() + " of a buffer of " +
+      b.length().to_string() + " bytes",
+    )
+  }
+}
+
+/// A full memory barrier: every access to a `SharedMap` before it, copies
+/// included, comes before every one after it, as other threads and processes
+/// see them (SQLite's `xShmBarrier`).
+pub fn memory_barrier() -> Unit {
+  unsafe { c_fs_map_barrier() }
+}

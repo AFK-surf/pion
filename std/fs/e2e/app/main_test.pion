@@ -235,3 +235,51 @@ test "create_dir_mode, set_times and disk_free" (w : World) {
   }
   d.close(w)
 }
+
+fn child_says(w : World, mode : String, path : String) -> String {
+  cmdtest::bin(w).args([mode, path]).output(w).assert_success().stdout_text().trim()
+}
+
+test "mapping and unmapping keep the file's locks" (w : World) {
+  let d = cmdtest::temp_dir(w, "fs-map-locks")
+  let p = d.join("shm")
+  let f = open_rw(w, p)
+  mustf(fs::set_len(w, f, 65536L), "set_len")
+  mustf(fs::lock_range(w, f, 120L, 8L), "lock_range")
+  let a = mustf(fs::map_shared(w, f, 0L, 32768), "map")
+  let b = mustf(fs::map_shared(w, f, 32768L, 32768), "map")
+  assert(child_says(w, "try-range", p) == "held", "after mapping")
+  // The locked bytes themselves stay accessible through a mapping.
+  fs::map_store_u32(w, a, 120, 1U)
+  mustf(fs::unmap(w, a), "unmap")
+  assert(child_says(w, "try-range", p) == "held", "after one unmap")
+  mustf(fs::unmap(w, b), "unmap")
+  assert(child_says(w, "try-range", p) == "held", "after both")
+  mustf(fs::unlock_range(w, f, 120L, 8L), "unlock_range")
+  assert(child_says(w, "try-range", p) == "free", "unlocked")
+  // `lock` across `close` differs between systems while a mapping lasts.
+  mustf(fs::lock(w, f), "lock")
+  let c = mustf(fs::map_shared(w, f, 0L, 4096), "map")
+  mustf(fs::close(w, f), "close")
+  io_println(w, "std/fs e2e: file closed, still mapped: its `lock` is " + child_says(w, "try-lock", p))
+  mustf(fs::unmap(w, c), "unmap")
+  assert(child_says(w, "try-lock", p) == "free", "closed and unmapped")
+  d.close(w)
+}
+
+test "a mapping stays usable after another process unmapped the file and exited" (w : World) {
+  let d = cmdtest::temp_dir(w, "fs-map-peer")
+  let p = d.join("shm")
+  tool_map_init(w, p)
+  let m = map_peer(w, p)
+  let mut i = 0
+  while i < 3 {
+    fs::map_store_u32(w, m, 0, (i * 10).reinterpret_as_uint())
+    assert(child_says(w, "map-bump", p) == (i * 10 + 1).to_string(), "the child reads this process's write")
+    assert(fs::map_load_u32(w, m, 0) == (i * 10 + 1).reinterpret_as_uint(), "this process reads the child's write")
+    i = i + 1
+  }
+  mustf(fs::unmap(w, m), "unmap")
+  assert(child_says(w, "map-bump", p) == "22", "the file keeps the last value")
+  d.close(w)
+}

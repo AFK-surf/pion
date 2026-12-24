@@ -26,6 +26,12 @@ extern "C" fn c_test_mkfifo(path : Ptr) -> Int = "pion_fs_test_mkfifo"
 
 extern "C" fn c_test_make_junction(target : Ptr, link : Ptr) -> Int = "pion_fs_test_make_junction"
 
+extern "C" fn c_test_is_mapped(at : Int64) -> Int = "pion_fs_test_is_mapped"
+
+extern "C" fn c_test_barrier_side(side : Int, mine : Int64, theirs : Int64) -> Unit = "pion_fs_test_barrier_side"
+
+extern "C" fn c_test_barrier_missed() -> Int = "pion_fs_test_barrier_missed"
+
 extern "C" fn c_test_umask() -> Int = "pion_fs_test_umask"
 
 extern "C" fn c_test_hard_link(path : Ptr, link_path : Ptr) -> Int = "pion_fs_test_hard_link"
@@ -4469,5 +4475,218 @@ test "a Dir is Send: shared listings, and close during a call" (w : World) {
     must(dir_close(w, o), "close other")
   })
   must(dir_close(w, d), "close again")
+  must(remove_all(w, root), "cleanup")
+}
+
+// ---- shared mappings ------------------------------------------------------
+
+fn w_open_rw(w : World, path : String) -> File {
+  must(open(w, path, OpenOptions::{ ..open_options(), write: true, create: true }), "open " + path)
+}
+
+/// Whether the memory of `m` is still there.
+fn is_mapped(m : SharedMap) -> Bool {
+  unsafe { c_test_is_mapped(m.addr) == 1 }
+}
+
+fn map_bytes(w : World, m : SharedMap, off : Int, len : Int) -> String {
+  let b = Bytes::new(len)
+  map_read(w, m, off, b, 0, len)
+  b.to_string()
+}
+
+test "map_shared: two mappings and the file show the same bytes" (w : World) {
+  let root = w_root(w, "map")
+  let f = w_open_rw(w, join(root, "f"))
+  must(set_len(w, f, 65536L), "set_len")
+  let a = must(map_shared(w, f, 0L, 65536), "map")
+  // Starts inside a page and inside a Windows 64 KiB unit.
+  let b = must(map_shared(w, f, 32772L, 100), "map inside a page")
+  map_store_u32(w, a, 32772, 0xDEADBEEFU)
+  check(map_load_u32(w, b, 0) == 0xDEADBEEFU, "u32, all bits")
+  map_store_u16(w, b, 6, 65535)
+  map_store_u16(w, b, 4, 258)
+  check(map_load_u16(w, a, 32778) == 65535 && map_load_u16(w, a, 32776) == 258, "u16 neighbours")
+  check(map_load_u32(w, a, 32776) == 0xFFFF0102U, "u16 halves of a word")
+  // Copies at every alignment of both ends touch exactly their range.
+  let src = "0123456789abcdef".to_bytes()
+  let mut off = 0
+  while off < 4 {
+    let mut n = 0
+    while n < 12 {
+      map_write(w, a, 100, "................".to_bytes(), 0, 16)
+      map_write(w, a, 100 + off, src, 1, n)
+      memory_barrier()
+      let want = "................".slice(0, off) + "123456789abcdef".slice(0, n) + "................".slice(0, 16 - off - n)
+      check(map_bytes(w, a, 100, 16) == want, "write " + off.to_string() + " + " + n.to_string())
+      let dst = "________________".to_bytes()
+      map_read(w, a, 100 + off, dst, 2, n)
+      check(dst.to_string() == "__" + "123456789abcdef".slice(0, n) + "________________".slice(0, 14 - n), "read back")
+      n = n + 1
+    }
+    off = off + 1
+  }
+  // The last bytes of the range, and empty copies at its end.
+  map_write(w, b, 97, "xyz".to_bytes(), 0, 3)
+  check(map_bytes(w, a, 32869, 3) == "xyz", "end of the range")
+  map_write(w, b, 100, src, 16, 0)
+  map_read(w, b, 100, src, 16, 0)
+  must(unmap(w, a), "unmap a")
+  check(map_bytes(w, b, 97, 3) == "xyz", "the other mapping stays")
+  must(unmap(w, b), "unmap b")
+  if !is_windows() {
+    let buf = Bytes::new(3)
+    check(must(read_at(w, f, 32869L, buf), "read_at") == 3 && buf.to_string() == "xyz", "in the file")
+  }
+  must(close(w, f), "close")
+  must(remove_all(w, root), "cleanup")
+}
+
+test "map_shared: a short file is UnexpectedEof and does not grow; growing it under a mapping" (w : World) {
+  let root = w_root(w, "map-grow")
+  let f = w_open_rw(w, join(root, "f"))
+  let eof = ioerr::ErrorKind::UnexpectedEof
+  let _ = must_kind(map_shared(w, f, 0L, 32768), eof, "empty file")
+  must(set_len(w, f, 32767L), "set_len")
+  let _ = must_kind(map_shared(w, f, 0L, 32768), eof, "one byte short")
+  check(must(file_metadata(w, f), "metadata").size == 32767L, "not grown")
+  must(set_len(w, f, 32768L), "set_len")
+  let maps = [must(map_shared(w, f, 0L, 32768), "region 0")]
+  let mut i = 1
+  while i < 5 {
+    let at = 32768L * i.to_int64()
+    let _ = must_kind(map_shared(w, f, at, 32768), eof, "region past the end")
+    must(set_len(w, f, at + 32768L), "grow under a mapping")
+    maps.push(must(map_shared(w, f, at, 32768), "next region"))
+    i = i + 1
+  }
+  let whole = must(map_shared(w, f, 0L, 5 * 32768), "all regions")
+  i = 0
+  while i < 5 {
+    map_store_u32(w, maps[i], 32764, (i + 1).reinterpret_as_uint())
+    check(map_load_u32(w, whole, i * 32768 + 32764) == (i + 1).reinterpret_as_uint(), "region " + i.to_string())
+    check(map_load_u32(w, maps[i], 0) == 0U, "nothing spilled")
+    i = i + 1
+  }
+  for m in maps {
+    must(unmap(w, m), "unmap")
+  }
+  must(unmap(w, whole), "unmap")
+  must(close(w, f), "close")
+  must(remove_all(w, root), "cleanup")
+}
+
+test "map_shared: refused ranges and handles" (w : World) {
+  let root = w_root(w, "map-refused")
+  let p = join(root, "f")
+  let f = w_open_rw(w, p)
+  must(set_len(w, f, 4096L), "set_len")
+  let invalid = ioerr::ErrorKind::InvalidInput
+  let _ = must_kind(map_shared(w, f, -4L, 4), invalid, "negative offset")
+  let _ = must_kind(map_shared(w, f, 2L, 4), invalid, "offset inside a word")
+  let _ = must_kind(map_shared(w, f, 0L, 6), invalid, "length inside a word")
+  let _ = must_kind(map_shared(w, f, 0L, 0), invalid, "empty")
+  let _ = must_kind(map_shared(w, f, 0L, -4), invalid, "negative length")
+  let _ = must_kind(map_shared(w, f, 9223372036854775804L, 8), invalid, "past the largest offset")
+  let ap = must(open_append(w, p), "append")
+  let _ = must_kind(map_shared(w, ap, 0L, 4), invalid, "append handle")
+  must(close(w, ap), "close")
+  let ro = must(open_read(w, p), "read-only")
+  let _ = must_kind(map_shared(w, ro, 0L, 4), ioerr::ErrorKind::PermissionDenied, "read-only handle")
+  must(close(w, ro), "close")
+  let wo = must(open(w, p, OpenOptions::{ ..open_options(), read: false, write: true }), "write-only")
+  let _ = must_kind(map_shared(w, wo, 0L, 4), ioerr::ErrorKind::PermissionDenied, "write-only handle")
+  must(close(w, wo), "close")
+  must(close(w, f), "close")
+  let _ = must_kind(map_shared(w, f, 0L, 4), invalid, "closed file")
+  must(remove_all(w, root), "cleanup")
+}
+
+test "a SharedMap and its File end independently, and no handle is opened or closed" (w : World) {
+  let root = w_root(w, "map-lifetime")
+  let p = join(root, "f")
+  let f = w_open_rw(w, p)
+  must(set_len(w, f, 4096L), "set_len")
+  let before = next_handles(w, p, 8)
+  let a = must(map_shared(w, f, 0L, 4096), "map")
+  let b = must(map_shared(w, f, 0L, 4096), "map again")
+  if !is_windows() {
+    check(next_handles(w, p, 8) == before, "no descriptor taken")
+  }
+  must(unmap(w, a), "unmap before close")
+  must(unmap(w, a), "unmap is idempotent")
+  check(is_mapped(b), "the other mapping stays")
+  must(close(w, f), "close before unmap")
+  map_store_u32(w, b, 0, 7U)
+  check(map_load_u32(w, b, 0) == 7U, "usable after close")
+  must(unmap(w, b), "unmap after close")
+  check(!is_mapped(b), "unmapped")
+  must(remove_all(w, root), "cleanup")
+}
+
+test "a SharedMap is Send: unmap on another thread waits for the access in progress" (w : World) {
+  let root = w_root(w, "map-send")
+  let f = w_open_rw(w, join(root, "f"))
+  must(set_len(w, f, 4096L), "set_len")
+  let m = must(map_shared(w, f, 0L, 4096), "map")
+  scope(w, fn(s : Scope) -> Unit {
+    let mut k = 0
+    while k < 4 {
+      let at = k * 5
+      let text = (k * 11111).to_string() + "xxxxx"
+      spawn(s, fn() -> Unit {
+        let mut i = 0
+        while i < 2000 {
+          map_write(w, m, at, text.to_bytes(), 0, 5)
+          check(map_bytes(w, m, at, 5) == text.slice(0, 5), "own bytes")
+          let _ = map_bytes(w, m, 0, 20)
+          i = i + 1
+        }
+      })
+      k = k + 1
+    }
+  })
+  let at = enter_map(m, 0, 4, 4)
+  scope(w, fn(s : Scope) -> Unit {
+    let mut k = 0
+    while k < 4 {
+      spawn(s, fn() -> Unit { must(unmap(w, m), "unmap") })
+      k = k + 1
+    }
+  })
+  check(is_mapped(m), "mapped until the access returns")
+  let _ = unsafe { c_fs_map_load_u32(at) }
+  leave_map(m)
+  check(!is_mapped(m), "then unmapped")
+  must(unmap(w, m), "unmap again")
+  must(close(w, f), "close")
+  must(remove_all(w, root), "cleanup")
+}
+
+test "memory_barrier: two writers cannot both miss the other's write" (w : World) {
+  let root = w_root(w, "map-barrier")
+  let f = w_open_rw(w, join(root, "f"))
+  must(set_len(w, f, 4096L), "set_len")
+  // Each thread has its own mapping, as two processes would.
+  let a = must(map_shared(w, f, 0L, 4096), "map")
+  let b = must(map_shared(w, f, 0L, 4096), "map again")
+  let (a_at, b_at) = (a.addr, b.addr)
+  // Without the barrier 20,000 rounds do not always show it; many do.
+  let until = clock_monotonic_us() + 1000000L
+  let mut runs = 0
+  while runs < 40 && (runs == 0 || clock_monotonic_us() < until) {
+    map_store_u32(w, a, 0, 0U)
+    map_store_u32(w, a, 256, 0U)
+    scope(w, fn(s : Scope) -> Unit {
+      spawn(s, fn() -> Unit { unsafe { c_test_barrier_side(0, a_at, a_at + 256L) } })
+      spawn(s, fn() -> Unit { unsafe { c_test_barrier_side(1, b_at + 256L, b_at) } })
+    })
+    let missed = unsafe { c_test_barrier_missed() }
+    check(missed == 0, "both missed in " + missed.to_string() + " rounds")
+    runs = runs + 1
+  }
+  must(unmap(w, a), "unmap")
+  must(unmap(w, b), "unmap")
+  must(close(w, f), "close")
   must(remove_all(w, root), "cleanup")
 }

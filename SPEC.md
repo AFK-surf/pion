@@ -345,7 +345,10 @@ This spec is the **single source of truth** shared by `runtime/`, `vendor/qbe/`,
      the list is part of the binary's cache key.
      In `--release` mode, `[link] c_sources` automatically receive `-Os` (`/O1` for `cl.exe` / `clang-cl`, which have no `-Os`) unless `cc_flags` already specifies an `-O*` / `/O*` optimization flag: C glue is built for size, and a package with hot C loops names its level in `[link] cc_flags` (`-O2` / `-O3`).
      Debug builds add no optimization flag (fastest compile, plain frames for ASan).
-     Release builds also compile plain C `c_sources` (`.c`, not C++ / ObjC++) without unwind tables, with the runtime's own flags for the target (`scripts/build-runtime.sh`: Linux `-fno-unwind-tables -fno-asynchronous-unwind-tables`, macOS `-fno-asynchronous-unwind-tables`), except on Windows targets (SEH keeps `.pdata` / `.xdata`), with `cl.exe` / `clang-cl`, and when `cc_flags` mention unwind tables or `-fsanitize=`.
+     Release builds also compile plain C `c_sources` (`.c`, not C++ / ObjC++) without unwind tables, with the runtime's own flags for the target (`scripts/build-runtime.sh`: Linux `-fno-unwind-tables -fno-asynchronous-unwind-tables`, macOS `-fno-asynchronous-unwind-tables`), except with `cl.exe` / `clang-cl` and when `cc_flags` mention unwind tables or `-fsanitize=`.
+     Of the Windows targets only `amd64_win` with the MinGW ABI gets them (the Linux pair), because GNU ld keeps every function that has a `.pdata` entry, used or not;
+     the MSVC ABI and `arm64_win` keep `.pdata` / `.xdata` for SEH.
+     A MinGW package whose C functions must be unwound through (a crash handler's stack, a C++ exception crossing them) sets `cc_flags = ["-funwind-tables"]`.
      The flag is part of each C object's cache key.
    - **Release backend** (`--release`): the same embedded QBE pipeline (no LLVM, no separate optimizing toolchain) with release-mode IL, stripping `debug_assert`.
    - **Encapsulation, field mutability, enum methods & scoped testing**:
@@ -6144,6 +6147,37 @@ each has `*_test.pion` tests and is `pionc fmt --check` clean.
     `lock_owner_range(w, f, offset, len, shared : Bool) -> Result[LockOwner, IoError]` queries a conflict with a hypothetical shared or exclusive lock without acquiring one (`F_GETLK` on POSIX, `Unsupported` on Windows).
     It follows the same read-only and PID rules as `lock_owner`.
     The range operations use the native locks that SQLite's default POSIX and Win32 VFS use for rollback-journal locking, including the pending and reserved bytes at `0x40000000` and `0x40000001`.
+  - Writable shared mappings, for memory that other processes change at the same time (SQLite's wal-index, `-shm`).
+    `map_shared(w, f : File, offset : Int64, len : Int) -> Result[SharedMap, IoError]` maps bytes `[offset, offset + len)` of an open file (`mmap(MAP_SHARED)` / `CreateFileMappingW` + `MapViewOfFile`).
+    `offset` and `len` are multiples of 4 and need not match a page or the 64 KiB unit of Windows.
+    `f` must be a regular file open for reading and writing: `InvalidInput` for an append or closed handle, another kind of file or an invalid range, `PermissionDenied` when `f` lacks read or write access.
+    A file that ends before the range (an empty one included) is `UnexpectedEof` and is never grown.
+    `OutOfMemory` means that the process has no room for another mapping.
+    A file may be grown and its new ranges mapped while others are mapped, and a range may be mapped any number of times; mappings of the same bytes show the same memory.
+    `SharedMap` is opaque and `Send`, never gives out a pointer or `Bytes`, and is explicitly ended by `unmap(w, m) -> Result[Unit, IoError]`, which is idempotent across copies.
+    With no access in progress the memory is unmapped when `unmap` returns;
+    otherwise `unmap` returns `Ok` without waiting, later accesses panic, and the last access in progress unmaps (an error of that is dropped).
+    A second `unmap`, also one at the same time on another thread, returns `Ok` at once, possibly before the memory is unmapped: only the return of the call that does the unmapping shows that it is done.
+    A mapping and its `File` are independent and end in either order.
+    Mapping and unmapping open, duplicate and close no handle, so the process's record locks stay.
+    Closing the `File` while a mapping lasts need not release its `lock` (Linux keeps an `flock` until the last mapping ends): `unlock` first.
+  - Offsets in a `SharedMap` count from the start of its range, and values are in the machine's byte order.
+    `map_load_u32(w, m, off) -> UInt`, `map_store_u32(w, m, off, v : UInt)`, `map_load_u16(w, m, off) -> Int` and `map_store_u16(w, m, off, v : Int)` are single atomic accesses, sequentially consistent: later accesses are not moved before a load, nor earlier ones after a store.
+    `map_read(w, m, off, dst : Bytes, dst_off, len)` and `map_write(w, m, off, src : Bytes, src_off, len)` copy any range of bytes.
+    A copy is not atomic as a whole and may mix bytes from before and after another process's write;
+    only each aligned 4-byte word of the mapping, and each single byte at an unaligned end, is accessed once and whole.
+    The words of a copy have no order among themselves, nor with an atomic write before the copy or an atomic load after it.
+    `memory_barrier()` orders every access before it, copies included, before every access after it, for other threads and processes too.
+    File locks order accesses as a mutex does.
+    A double-written header therefore needs one barrier on each side: the writer writes copy 2, barrier, copy 1; the reader reads copy 1, barrier, copy 2, and accepts equal copies.
+    An access outside the range, not aligned to its width or after `unmap`, a `map_store_u16` value outside `0..=65535`, a copy outside its `Bytes` and a read into a read-only `Bytes` panic.
+    The message of the first three names the offset, the width and the length of the mapping.
+  - An access to a `SharedMap` page that the file no longer backs (another process truncated it), or a first write to a hole when the disk is full, is a fault that ends the process (`SIGBUS`, a structured exception on Windows, which also refuses to truncate a mapped file).
+    Processes sharing a file must therefore agree through locks not to truncate it while it is mapped, and grow it by writing its new pages where a full disk must be an `Err`.
+    SQLite does so: every user of a `-shm` file holds a shared lock on one byte, only a process that gets that lock exclusively truncates the file, and it only grows from then on.
+    On Windows do not mix a mapping with `read_at` / `write_at` of the same bytes, which need not agree.
+    After a POSIX `fork` the child must not use the parent's `SharedMap` or `File`: record locks are not inherited, and an access in progress on another thread stays counted for ever.
+    `std/fs/e2e/map_stress.sh <pionc> [ROUNDS]` races two processes, Pion with Pion and Pion with C, on handed-over blocks and a double-written header; it runs on its own on every platform.
   - Error kinds (asserted by kind, never by text, in `std/fs/fs_test.pion` on macOS, Linux and Windows): `NotFound` — a missing path or parent for every path-taking API (`open*`, `create`, `stat`, `lstat`, `remove_*`, `read_dir`, `copy_file` source or destination directory, `create_temp*` directory, the walk root, `rename_exchange` sides, `set_permissions`, `read_link`, `read_file`, the directory of `write_file` / `write_atomic` / `atomic_create`, either side of `copy_all` / `move_path`;
     `try_exists` answers `Ok(false)`, `try_stat` / `try_lstat` / `dir_try_*metadata_at` answer `Ok(None)` and `create_dir_all` creates);
     `AlreadyExists` — `create_new` (and `create_temp*` after 10,000 collisions) when anything exists there, `rename_noreplace` when another entry is at its target, `symlink` onto an existing name (Windows answers `ERROR_ACCESS_DENIED` onto a directory;
