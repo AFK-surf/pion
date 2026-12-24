@@ -5,6 +5,7 @@
 # has no such sanitizer (exit 77) the variable stays unset and the suites skip
 # those steps, unless PION_REQUIRE_SANITIZERS=1 (CI): then, like any other
 # failure, it fails the gate.
+. "$ROOT_DIR/scripts/need-built.sh"
 unset PION_ASAN_RT_LIB PION_RT_ASAN_LIB PION_TSAN_RT_LIB PION_QBE_SAN_DIR PION_QBE_SAN
 san_rt_unsupported() {
   if [ "${PION_REQUIRE_SANITIZERS:-0}" = "1" ]; then
@@ -23,6 +24,7 @@ SAN_RC=0
 wait "$SAN_ASAN_PID" || SAN_RC=$?
 case "$SAN_RC" in
   0)
+    need_built "san-rt.sh address" "$OUT_DIR/libpionrt_asan.a"
     printf '%s\n' "${CC:-cc}" > "$OUT_DIR/libpionrt_asan.a.cc"
     export PION_ASAN_RT_LIB="$OUT_DIR/libpionrt_asan.a"
     export PION_RT_ASAN_LIB="$OUT_DIR/libpionrt_asan.a"
@@ -34,6 +36,7 @@ SAN_RC=0
 wait "$SAN_TSAN_PID" || SAN_RC=$?
 case "$SAN_RC" in
   0)
+    need_built "san-rt.sh thread" "$OUT_DIR/libpionrt_tsan.a"
     printf '%s\n' "${CC:-cc}" > "$OUT_DIR/libpionrt_tsan.a.cc"
     export PION_TSAN_RT_LIB="$OUT_DIR/libpionrt_tsan.a"
     ;;
@@ -44,6 +47,7 @@ SAN_RC=0
 wait "$SAN_QBE_PID" || SAN_RC=$?
 case "$SAN_RC" in
   0)
+    need_built build-qbe-san.sh "$OUT_DIR/qbe-san/qbe"
     export PION_QBE_SAN_DIR="$OUT_DIR/qbe-san"
     export PION_QBE_SAN="$OUT_DIR/qbe-san/qbe"
     ;;

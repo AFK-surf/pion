@@ -10,7 +10,7 @@ unset PIONC PION_QBE PION_RT_LIB PION_PY3
 mkdir -p "$work/bin" "$work/src"
 cd "$work/src"
 mkdir -p scripts runtime out bootstrap vendor/qbe
-for f in install package-release build-release build-pionc-release python win-arch toolchain; do
+for f in install package-release build-release build-pionc-release python win-arch toolchain need-built; do
   [ ! -f "$root/scripts/$f.sh" ] || cp "$root/scripts/$f.sh" scripts/
 done
 for f in runtime/pion_wasm_rt.mjs runtime/pion_wasm_rt_web.mjs runtime/pion_rt.c runtime/pion_math.c runtime/pion_budget_stub.c runtime/pion_rt.h \
@@ -19,7 +19,7 @@ for f in runtime/pion_wasm_rt.mjs runtime/pion_wasm_rt_web.mjs runtime/pion_rt.c
 done
 echo seed | gzip > bootstrap/pionc-seed.ssa.gz
 echo 'printf "#!/bin/sh\nexit 0\n" > "$1"; chmod +x "$1"' > scripts/build-qbe.sh
-echo 'echo rt > out/libpionrt.a; echo cli > out/libpionrt_cli.a' > scripts/build-runtime.sh
+echo 'echo rt > out/libpionrt.a; echo cli > out/libpionrt_cli.a; echo simd > out/libpionrt_simd.a' > scripts/build-runtime.sh
 echo 'echo prof > out/libpionrt_prof.a' > scripts/build-prof-rt.sh
 cat > scripts/bootstrap.sh <<'BOOT'
 set -eu

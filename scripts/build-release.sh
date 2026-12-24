@@ -21,6 +21,7 @@ start_rev=$(pion_clean_rev) || start_rev=
 
 . "$ROOT_DIR/scripts/python.sh"
 pion_python_init
+. "$ROOT_DIR/scripts/need-built.sh"
 
 TMP_DIR=$(mktemp -d)
 trap 'rm -rf "$TMP_DIR"' EXIT
@@ -94,9 +95,11 @@ RELEASE_BIN="$OUT_DIR/pionc_release$EXE"
 echo "=== [1/5] QBE ($QBE_TARGET) ==="
 "$CC" --version | head -n 1
 CC="$CC" sh "$ROOT_DIR/scripts/build-qbe.sh" "$QBE"
+need_built build-qbe.sh "$QBE"
 
 echo "=== [2/5] libpionrt.a / libpionrt_cli.a ==="
 CC="$CC" sh "$ROOT_DIR/scripts/build-runtime.sh" --out-dir "$OUT_DIR" --cli
+need_built build-runtime.sh "$RT_LIB" "$RT_CLI_LIB" "$RT_SIMD_LIB"
 LIB_SIZE=$(wc -c < "$RT_LIB" | tr -d ' ')
 if [ -z "$EXE" ]; then
   # Every non-Windows release package carries the profiling runtime (package-release.sh requires

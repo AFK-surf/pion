@@ -4,6 +4,7 @@ set -eu
 ROOT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 OUT_DIR="$ROOT_DIR/out"
 RT_DIR="$ROOT_DIR/runtime"
+. "$ROOT_DIR/scripts/need-built.sh"
 
 HOST_OS=$(uname -s)
 HOST_ARCH=$(uname -m)
@@ -104,6 +105,7 @@ check_darwin() {
 build_hooks_archive() {
 CC="$CC" PION_RT_EXTRA_CFLAGS="$_EXTRA_HOOK_FLAGS" \
     sh "$ROOT_DIR/scripts/build-runtime.sh" --rt-lib "$OUT_DIR/libpionrt_hooks.a" --no-size-gate
+need_built build-runtime.sh "$OUT_DIR/libpionrt_hooks.a"
 "$CC" -std=c11 -O2 -Wall -Wextra -Werror ${DARWIN_MIN_FLAG:+$DARWIN_MIN_FLAG} -I"$RT_DIR" \
     "$RT_DIR/test_alloc_hooks.c" "$OUT_DIR/libpionrt_hooks.a" -lm -lpthread -o "$OUT_DIR/test_alloc_hooks_archive"
 }
@@ -120,6 +122,7 @@ ln -s "$ROOT_DIR/scripts/macos-version.sh" "$_GLOB_DIR/repo/scripts/macos-versio
 ln -s "$ROOT_DIR/scripts/toolchain.sh" "$_GLOB_DIR/repo/scripts/toolchain.sh"
 ln -s "$ROOT_DIR/scripts/python.sh" "$_GLOB_DIR/repo/scripts/python.sh"
 ln -s "$ROOT_DIR/scripts/win-arch.sh" "$_GLOB_DIR/repo/scripts/win-arch.sh"
+ln -s "$ROOT_DIR/scripts/need-built.sh" "$_GLOB_DIR/repo/scripts/need-built.sh"
 ln -s "$ROOT_DIR/runtime" "$_GLOB_DIR/repo/runtime"
 printf '#!/bin/sh\nexit 0\n' > "$_GLOB_DIR/repo/out/qbe"
 printf '#!/bin/sh\nexit 99\n' > "$_GLOB_DIR/fake_stage0"
@@ -128,6 +131,7 @@ chmod +x "$_GLOB_DIR/repo/out/qbe" "$_GLOB_DIR/fake_stage0"
     cd "$_GLOB_DIR"
     CC="$CC" PION_RT_EXTRA_CFLAGS='-I. -include hooks[1].h' \
         sh "$ROOT_DIR/scripts/build-runtime.sh" --rt-lib "$_GLOB_DIR/repo/out/libpionrt.a" --no-size-gate
+    need_built build-runtime.sh "$_GLOB_DIR/repo/out/libpionrt.a"
     set +e
     CC="$CC" PION_SKIP_QBE_BUILD=1 PION_SKIP_RT_TEST=1 \
         PION_STAGE0_BIN="$_GLOB_DIR/fake_stage0" \
@@ -152,6 +156,7 @@ _CS_DIR="$PREP_DIR/cli_simd"
 mkdir -p "$_CS_DIR"
 CC="$CC" sh "$ROOT_DIR/scripts/build-runtime.sh" --rt-lib "$_CS_DIR/libpionrt.a" \
     --cli-lib "$_CS_DIR/libpionrt_cli.a" --no-size-gate
+need_built build-runtime.sh "$_CS_DIR/libpionrt.a" "$_CS_DIR/libpionrt_cli.a"
 if [ -e "$_CS_DIR/libpionrt_simd.a" ] || [ -e "$_CS_DIR/pion_simd.o" ]; then
     echo "FAIL: build-runtime.sh --rt-lib/--cli-lib wrote an unrequested libpionrt_simd.a or pion_simd.o" >&2
     exit 1
@@ -328,12 +333,17 @@ for job in $PREP_JOBS; do
 done
 rm -rf "$PREP_DIR"
 trap - EXIT INT TERM HUP
+if [ "$failed" -eq 0 ] && [ "$MODE" = prep ]; then
+    need_built build-qbe.sh "$OUT_DIR/qbe"
+fi
 return "$failed"
 }
 
 step_prep() {
 echo "=== 1. Build libpionrt.a / libpionrt_cli.a ==="
 CC="$CC" sh "$ROOT_DIR/scripts/build-runtime.sh" --out-dir "$OUT_DIR" --cli
+need_built build-runtime.sh "$OUT_DIR/libpionrt.a" "$OUT_DIR/libpionrt_cli.a" \
+    "$OUT_DIR/libpionrt_simd.a" "$OUT_DIR/pion_rt.o" "$OUT_DIR/pion_io.o" "$OUT_DIR/pion_cli.o"
 _EXTRA_HOOK_FLAGS='-DPION_RT_ALLOC_HEADER="test_alloc_hooks.h" -DPION_RT_MALLOC=pion_test_hook_malloc -DPION_RT_CALLOC=pion_test_hook_calloc -DPION_RT_REALLOC=pion_test_hook_realloc -DPION_RT_FREE=pion_test_hook_free'
 # No compiler may compete with the benchmark or the functional tests.
 build_tests
@@ -527,6 +537,7 @@ step_smoke() {
 echo "=== 5. QBE $HOST_QBE_TGT End-to-End ABI Smoke Test ==="
 if [ ! -x "$OUT_DIR/qbe" ]; then
     sh "$ROOT_DIR/scripts/build-qbe.sh" "$OUT_DIR/qbe"
+    need_built build-qbe.sh "$OUT_DIR/qbe"
 fi
 
 cat > "$OUT_DIR/smoke_qbe.ssa" <<'EOF'
