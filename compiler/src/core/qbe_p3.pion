@@ -6356,7 +6356,7 @@ pub struct PreparedPackage {
   embed_units : Map[Int, EmbedTable]
   /// The `.sig` rows of each file's functions (`collect_pkg_feff_lines`); empty
   /// when this build did not make them.
-  fn_rows : Array[Array[SigFnRow]]
+  fn_rows : Array[Array[String]]
 }
 
 ///|
@@ -6391,11 +6391,13 @@ fn qbe_build_pkg_fn_files(pkg : Package) -> Map[String, Int] {
 }
 
 ///|
+/// `recorded`: the `.peff` rows of the same sources found in the cache, if any.
 pub fn cli_prepare_qbe_units(
   pkg_name : String,
   paths : Array[String],
   sources : Array[String],
   on_phase~ : Option[(String) -> Unit] = None,
+  recorded~ : Array[Array[String]] = [],
 ) -> Result[PreparedPackage, String] {
   let plans : Array[ConstInitPlan] = []
   let checked = check_source_files_with_imports_mapped_plan(
@@ -6423,11 +6425,11 @@ pub fn cli_prepare_qbe_units(
   } else {
     compute_const_init_plan_from_pkg_tc(pkg, tc)
   }
-  let fn_rows : Array[Array[SigFnRow]] = []
+  let fn_rows : Array[Array[String]] = []
   let feff_lines = collect_pkg_feff_lines(pkg, rows=fn_rows)
   let unit_fn_effects = parse_feff_lines(feff_lines)
   let typed_per_file = if pkg.files.length() > 1 {
-    collect_pkg_typed_feff_per_file(pkg, tc, [], unit_fn_effects, rows=fn_rows)
+    collect_pkg_typed_feff_per_file(pkg, tc, [], unit_fn_effects, cached=recorded)
   } else {
     []
   }
@@ -6480,7 +6482,7 @@ fn qbe_prepared_package(
   feff_lines : Array[String],
   unit_fn_effects : Map[String, SigFnEffect],
   typed_per_file : Array[Array[String]],
-  fn_rows : Array[Array[SigFnRow]],
+  fn_rows : Array[Array[String]],
 ) -> PreparedPackage {
   let const_units = qbe_const_units(pkg)
   let sig_sb = StringBuilder()
@@ -6557,7 +6559,7 @@ pub fn cli_prepare_qbe_units_pass12(
     return Err("")
   }
   let tc = cr.tc
-  let fn_rows : Array[Array[SigFnRow]] = []
+  let fn_rows : Array[Array[String]] = []
   for line in collect_pkg_feff_lines(pkg, rows=fn_rows) {
     feff_out.push(line)
   }
@@ -6636,9 +6638,10 @@ pub fn qbe_par_mg_row(name : String) -> String {
 }
 
 ///|
-/// The type-checked `#feff` rows of the worker's own files (others empty).
-pub fn qbe_par_typed_feff(prep : PreparedPackage, own : Array[Bool]) -> Array[Array[String]] {
-  collect_pkg_typed_feff_per_file(prep.pkg, prep.tc, own, prep.unit_fn_effects, rows=prep.fn_rows)
+/// The `.peff` rows of the worker's own files, and of the others the answers
+/// its own rest on (`fn_facts_merge`). `recorded` as in `cli_prepare_qbe_units`.
+pub fn qbe_par_typed_feff(prep : PreparedPackage, own : Array[Bool], recorded : Array[Array[String]]) -> Array[Array[String]] {
+  collect_pkg_typed_feff_per_file(prep.pkg, prep.tc, own, prep.unit_fn_effects, cached=recorded)
 }
 
 ///|
@@ -6796,7 +6799,8 @@ pub fn qbe_par_emit_prepare(
 ///|
 /// Selective incremental preparation: `files` contains full ASTs for dirty units
 /// and lightweight stub ASTs for cached units; type-checking Pass 3 runs only on
-/// units where `check_file[i] == true`.
+/// units where `check_file[i] == true`. `Err("")` when only a check of every
+/// file can tell (`fn_facts_selective_ok`).
 pub fn cli_prepare_qbe_units_selective(
   pkg_name : String,
   files : Array[SourceFile],
@@ -6813,6 +6817,7 @@ pub fn cli_prepare_qbe_units_selective(
   }
   let pkg = Package::{ name: pkg_name, files: files }
   let checked = check_package_selective(pkg, check_file, cached_peff=cached_peff)
+  if !fn_facts_selective_ok(pkg, checked.tc, check_file, cached_peff) { return Err("") }
   if checked.diagnostics.length() > 0 {
     return Err(check_result_to_json(checked.diagnostics))
   }

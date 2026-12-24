@@ -1393,7 +1393,7 @@ env PION_CACHE_DIR="$TMP_DIR/cas14_cold2" "$PIONC" build --release -o "$TMP_DIR/
 same_linked_image "$TMP_DIR/out14_2/app.bin" "$TMP_DIR/out14_cold2/app.bin" || fail "peff leaf-body edit warm != cold"
 # Damaged .peff sidecars (foreign header, zero checksum) are never trusted: rebuild matches cold.
 for pf in "$CAS14"/usig/*.peff; do
-  printf 'peff2\nfp bad\npkg bad\nfile 0:bad\nsrc bad\nenv bad\nn 1\n#feff mid_step||||\nsha %s\n' "$(printf '0%.0s' $(seq 64))" > "$pf"
+  printf 'peff3\nfp bad\npkg bad\nfile 0:bad\nsrc bad\nenv bad\nn 1\n#feff mid_step||||\nsha %s\n' "$(printf '0%.0s' $(seq 64))" > "$pf"
 done
 env PION_CACHE_DIR="$CAS14" "$PIONC" build --release -o "$TMP_DIR/out14_3/app.bin" \
   "$F14/a.pion" "$F14/b.pion" "$F14/c.pion" || fail "peff tampered recovery failed"
@@ -1471,9 +1471,10 @@ grep -o '"code":"[A-Z_]*"' "$TMP_DIR/summary.log" | cmp - "$TMP_DIR/summary.warm
 grep -q E_VERIFY_ALIASING "$TMP_DIR/summary.warm" || { cat "$TMP_DIR/summary.log" >&2; fail "Option[Float] summary: wrong error"; }
 echo "  .peff summary rows cold==warm, an ended summary rechecks its reader (OK)"
 
-# An edit inside a body whose result is a container or a tuple changes no
-# signature: only the edited file gets a new object list (`.objs`, one per file
-# whose inputs changed), none of the four others.
+# An edit inside a body whose result is a container or a tuple, or a new array,
+# or which hands a parameter on to another function changes no signature: only
+# the edited file gets a new object list (`.objs`, one per file whose inputs
+# changed), none of the four others.
 F14B="$TMP_DIR/body_only"
 CAS14B="$TMP_DIR/cas14_body"
 mkdir -p "$F14B"
@@ -1483,6 +1484,9 @@ body_a() {
     printf 'pub fn name_of(n : Int) -> Option[String] {\n  ignore(n * %s)\n  let r = label(n)\n  if n > 90 { return None }\n  Some(r)\n}\n' "$1"
     printf 'pub fn pair_of(n : Int) -> (Int, Float) {\n  ignore(n * %s)\n  let half = Float::from_int(n)\n  let r = (n, half)\n  r\n}\n' "$2"
     printf 'pub fn both_of(n : Int) -> Result[Int, String] {\n  ignore(n * %s)\n  let r = label(n)\n  if n > 0 { return Ok(n) }\n  Err(r)\n}\n' "$3"
+    printf 'pub fn list_of(n : Int) -> Array[Int] {\n  ignore(n * %s)\n  let r : Array[Int] = []\n  r.push(n)\n  r\n}\n' "$4"
+    printf 'fn put(xs : Array[Int], n : Int) -> Unit { xs.push(n) }\n'
+    printf 'pub fn add_to(xs : Array[Int], n : Int) -> Unit {\n  ignore(n * %s)\n  put(xs, n)\n}\n' "$5"
   } > "$F14B/a.pion"
 }
 for f14 in b c d; do
@@ -1493,33 +1497,177 @@ pub fn main(w : World) -> Unit {
   let (n, _) = pair_of(b_len(1) + c_len(1) + d_len(1))
   let name = match name_of(n) { Some(s) => s; None => "-" }
   let ok = match both_of(n) { Ok(v) => v; Err(_) => 0 }
-  io_println(w, name + "," + ok.to_string())
+  let list = list_of(n)
+  add_to(list, n)
+  io_println(w, name + "," + ok.to_string() + "," + list.length().to_string())
 }
 PION
 body_build() {
   env PION_CACHE_DIR="$1" "$PIONC" build --release -o "$2" "$F14B/a.pion" "$F14B/b.pion" "$F14B/c.pion" "$F14B/d.pion" "$F14B/main.pion" \
     >"$TMP_DIR/body.log" 2>&1 || { cat "$TMP_DIR/body.log" >&2; fail "body edit build failed"; }
-  [ "$("$2")" = "9,9" ] || fail "body edit: wrong output"
+  [ "$("$2")" = "9,9,2" ] || fail "body edit: wrong output"
 }
 body_lists() { find "$CAS14B/obj" -type f -name '*.objs' | wc -l | tr -d ' '; }
-body_a 2 2 2
+body_a 2 2 2 2 2
 body_build "$CAS14B" "$TMP_DIR/body_warm"
 lists14=$(body_lists)
 [ "$lists14" = 5 ] || fail "body edit: $lists14 object lists of a cold build, want 5"
-for step14 in Option tuple Result; do
+for step14 in 'Option result' 'tuple result' 'Result result' 'new array result' 'parameter handed on'; do
   case "$step14" in
-    Option) body_a 3 2 2 ;;
-    tuple) body_a 3 3 2 ;;
-    Result) body_a 3 3 3 ;;
+    Option*) body_a 3 2 2 2 2 ;;
+    tuple*) body_a 3 3 2 2 2 ;;
+    Result*) body_a 3 3 3 2 2 ;;
+    new*) body_a 3 3 3 3 2 ;;
+    *) body_a 3 3 3 3 3 ;;
   esac
   body_build "$CAS14B" "$TMP_DIR/body_warm"
   now14=$(body_lists)
-  [ $((now14 - lists14)) -le 1 ] || fail "body edit ($step14 result): $((now14 - lists14)) files compiled again, at most 1 expected"
+  [ $((now14 - lists14)) = 1 ] || fail "body edit ($step14): $((now14 - lists14)) files processed again, want 1"
   lists14=$now14
 done
 body_build "$TMP_DIR/cas14_body_cold" "$TMP_DIR/body_cold"
 same_linked_image "$TMP_DIR/body_warm" "$TMP_DIR/body_cold" || fail "body edit warm != cold"
-echo "  body edits of functions returning a container or a tuple: one file each (OK)"
+echo "  body edits of functions returning a container, a tuple or a new array, or handing a parameter on: one file each (OK)"
+
+# A question no file asked before checks every file once and records all answers:
+# the next edit checks one file, and so does the next one for which another
+# unchanged file must also be compiled again.
+F14Q="$TMP_DIR/new_question"
+CAS14Q="$TMP_DIR/cas14_question"
+mkdir -p "$F14Q"
+printf 'pub let KEPT : Array[Int] = [7]\npub fn see(a : Array[Int], b : Array[Int]) -> Int { a.length() + b.length() }\n' > "$F14Q/a.pion"
+printf 'pub fn far(a : Array[Int]) -> Int { see(a, KEPT) + 1 }\n' > "$F14Q/b.pion"
+printf '#verify\npub fn touch(mut a : Array[Int], b : Array[Int]) -> Unit { a[0] = b[0] }\n' > "$F14Q/c.pion"
+question_main() {
+  printf 'pub fn main(w : World) -> Unit {\n  let mut a : Array[Int] = [%s]\n  ignore(%s)\n  touch(mut a, KEPT)\n  io_println(w, a[0].to_string())\n}\n' "$1" "$2" > "$F14Q/main.pion"
+}
+question_build() {
+  env PION_CACHE_DIR="$CAS14Q" "$PIONC" build --release -o "$TMP_DIR/question" "$F14Q/a.pion" "$F14Q/b.pion" "$F14Q/c.pion" "$F14Q/main.pion" \
+    >"$TMP_DIR/question.log" 2>&1 || { cat "$TMP_DIR/question.log" >&2; fail "new question ($1): build failed"; }
+  [ "$("$TMP_DIR/question")" = 7 ] || fail "new question ($1): wrong output"
+}
+# Each file's answers are written to a new file and moved into place.
+question_rows() { (cd "$CAS14Q/usig" && ls -i ./*.peff) | sort > "$1"; }
+question_step() {
+  question_rows "$TMP_DIR/rows.before"
+  question_build "$1"
+  question_rows "$TMP_DIR/rows.after"
+  written=$(comm -13 "$TMP_DIR/rows.before" "$TMP_DIR/rows.after" | wc -l | tr -d ' ')
+  [ "$written" = "$2" ] || fail "new question ($1): answers of $written files recorded, want $2"
+}
+question_main 1 'see(KEPT, KEPT)'
+question_build cold
+question_main 1 'far(a)'
+question_step "asks for the first time" 4
+question_main 2 'far(a)'
+question_step "second edit" 1
+question_main 3 'far(a)'
+rm -f "$CAS14Q"/obj/*.o
+question_step "third edit, no objects" 1
+question_main 4 'far(a)'
+question_step "fourth edit" 1
+question_main 1 'far(a)'
+question_step "back to a known version" 0
+echo "  a new question about a body checks all files once, the next edits one (OK)"
+
+# A "no" that rests on a "yes" found in another file: each edit of the file that
+# asks, and of the file that says no, checks that one file (a count, so that
+# every platform sees a check of the whole package at each edit).
+F14N="$TMP_DIR/no_reads_yes"
+CAS14N="$TMP_DIR/cas14_no_reads_yes"
+mkdir -p "$F14N"
+printf 'pub let KEPT : Array[Int] = [7]\npub fn leaf(n : Int) -> Array[Int] { [n] }\n' > "$F14N/a.pion"
+printf '#verify\npub fn touch(mut a : Array[Int], b : Array[Int]) -> Unit { a[0] = b[0] }\n' > "$F14N/c.pion"
+no_files() { # version of the function that says no, version of the caller
+  printf 'pub fn pick(n : Int) -> Array[Int] { if n > %s { leaf(n) } else { KEPT } }\n' "$1" > "$F14N/b.pion"
+  printf 'pub fn main(w : World) -> Unit {\n  let a = pick(9)\n  let mut c : Array[Int] = [%s]\n  touch(mut c, a)\n  io_println(w, c[0].to_string())\n}\n' "$2" > "$F14N/main.pion"
+}
+no_step() { # step, versions, files checked
+  no_files "$2" "$3"
+  env PION_CACHE_DIR="$CAS14N" PION_CAS_TRACE=1 "$PIONC" build --release -o "$TMP_DIR/no_reads_yes.bin" "$F14N/a.pion" "$F14N/b.pion" "$F14N/c.pion" "$F14N/main.pion" \
+    >"$TMP_DIR/no.log" 2>&1 || { cat "$TMP_DIR/no.log" >&2; fail "no rests on yes ($1): build failed"; }
+  [ "$("$TMP_DIR/no_reads_yes.bin")" = 9 ] || fail "no rests on yes ($1): wrong output"
+  checked=$(sed -n 's|^\[cas\] checked=[^ ]* files=||p' "$TMP_DIR/no.log" | tr '\n' ' ')
+  [ "$checked" = "$4" ] || { cat "$TMP_DIR/no.log" >&2; fail "no rests on yes ($1): checked '$checked', want '$4'"; }
+}
+no_step cold 1 1 "4/4 "
+no_step "caller, first edit" 1 2 "1/4 "
+no_step "caller, second edit" 1 3 "1/4 "
+no_step "no, first edit" 2 3 "1/4 "
+no_step "no, second edit" 3 3 "1/4 "
+no_step "caller again" 3 4 "1/4 "
+no_step "nothing" 3 4 ""
+echo "  a no that rests on a yes in another file: each edit checks one file (OK)"
+
+# Two files that call each other, each recorded as returning a new value beside
+# another version of the other: put together they must not prove each other.
+F14C="$TMP_DIR/circle"
+CAS14C="$TMP_DIR/cas14_circle"
+mkdir -p "$F14C"
+printf '#verify\nfn touch(mut a : Bytes, b : Bytes) -> Unit { a[0] = b[0] }\n' > "$F14C/head.pion"
+printf 'fn app(mut x : Bytes) -> Unit { touch(mut x, fx(3)) }\nfn app2(mut x : Bytes) -> Unit { touch(mut x, gy(3)) }\npub fn main(w : World) -> Unit { let mut b = Bytes::new(1); app(mut b); io_println(w, b.length().to_string()) }\n' > "$F14C/a_main.pion"
+circle_file() { # file, function, function called, version
+  if [ "$4" = 0 ]; then tail14="ignore($3(n - 1)); Bytes::new(1)"; else tail14="ignore(n); $3(n - 1)"; fi
+  printf 'fn %s(n : Int) -> Bytes { if n == 0 { Bytes::new(1) } else { %s } }\n' "$2" "$tail14" > "$F14C/$1.pion"
+}
+circle_build() { # cache, version of x, version of y
+  circle_file x fx gy "$2"
+  circle_file y gy fx "$3"
+  env PION_CACHE_DIR="$1" "$PIONC" build --release -o "$TMP_DIR/circle.bin" "$F14C/a_main.pion" "$F14C/head.pion" "$F14C/x.pion" "$F14C/y.pion" >"$TMP_DIR/circle.log" 2>&1
+}
+circle_build "$CAS14C" 1 0 || { cat "$TMP_DIR/circle.log" >&2; fail "circle: x1 + y0"; }
+circle_build "$CAS14C" 0 1 || { cat "$TMP_DIR/circle.log" >&2; fail "circle: x0 + y1"; }
+if circle_build "$CAS14C" 1 1; then fail "circle: two files prove each other"; fi
+grep -o '"code":"[A-Z_]*"' "$TMP_DIR/circle.log" > "$TMP_DIR/circle.warm" || true
+if circle_build "$TMP_DIR/cas14_circle_cold" 1 1; then fail "circle: a cold build accepts it"; fi
+grep -o '"code":"[A-Z_]*"' "$TMP_DIR/circle.log" | cmp - "$TMP_DIR/circle.warm" || fail "circle: warm and cold report different errors"
+[ "$(grep -c E_VERIFY_ALIASING "$TMP_DIR/circle.warm")" = 2 ] || { cat "$TMP_DIR/circle.log" >&2; fail "circle: want two errors"; }
+circle_build "$CAS14C" 1 0 || { cat "$TMP_DIR/circle.log" >&2; fail "circle: back to x1 + y0"; }
+echo "  files recorded beside different versions do not prove each other (OK)"
+
+# Rows of an older format, with an unknown field or without the answers: never
+# taken, made again as a cold build makes them, and an edit is still noticed.
+summary_make '[]'
+cat > "$F14V/b.pion" <<'PION'
+#verify
+fn touch(mut a : Array[Int], b : Array[Int]) -> Unit { a[0] = b[0] }
+pub fn main(w : World) -> Unit {
+  let mut a = S::make(3)
+  noop(a)
+  let k : Array[Int] = KEPT
+  touch(mut a, k)
+  io_println(w, a[0].to_string())
+}
+PION
+CAS14R="$TMP_DIR/cas14_rows"
+summary_build "$CAS14R" || { cat "$TMP_DIR/summary.log" >&2; fail "rows: cold failed"; }
+rm -rf "$TMP_DIR/rows.ok" && mkdir "$TMP_DIR/rows.ok" && cp "$CAS14R"/usig/*.peff "$TMP_DIR/rows.ok/"
+grep -q '^#fact S::make|r=2|' "$TMP_DIR"/rows.ok/*.peff || fail "rows: no answer recorded"
+for how14 in header field deps gone; do
+  summary_make '[]'
+  python3 -S - "$how14" "$CAS14R"/usig/*.peff <<'PY'
+import hashlib, sys
+for path in sys.argv[2:]:
+    lines = open(path).read().split("\n")[:-2]
+    how, rows = sys.argv[1], lines[7:]
+    if how == "header": lines[0] = "peff2"
+    if how == "field": rows = [r.replace("|p=", "|z=") if r.startswith("#fact ") else r for r in rows]
+    if how == "deps": rows = [r + "other:r" if r.startswith("#fact ") else r for r in rows]
+    if how == "gone": rows = [r for r in rows if not r.startswith("#fact ")]
+    body = "\n".join(lines[:6] + ["n %d" % len(rows)] + rows) + "\n"
+    open(path, "w").write(body + "sha " + hashlib.sha256(body.encode()).hexdigest() + "\n")
+PY
+  rm -f "$CAS14R"/obj/*.o
+  rm -rf "$TMP_DIR/cas14_rows_edit" && cp -R "$CAS14R" "$TMP_DIR/cas14_rows_edit"
+  summary_build "$CAS14R" || { cat "$TMP_DIR/summary.log" >&2; fail "rows ($how14): build failed"; }
+  for f14 in "$TMP_DIR"/rows.ok/*.peff; do
+    cmp "$f14" "$CAS14R/usig/${f14##*/}" || fail "rows ($how14): not made again as a cold build makes them"
+  done
+  summary_make 'KEPT'
+  if summary_build "$TMP_DIR/cas14_rows_edit"; then fail "rows ($how14): an edit went unnoticed"; fi
+  grep -q E_VERIFY_ALIASING "$TMP_DIR/summary.log" || { cat "$TMP_DIR/summary.log" >&2; fail "rows ($how14): wrong error"; }
+done
+echo "  answers of an older format, unknown or missing are made again (OK)"
 
 # A generic body and a transitive sibling effect both contribute to the caller
 # object. Change one input at a time and restore both in reverse order.

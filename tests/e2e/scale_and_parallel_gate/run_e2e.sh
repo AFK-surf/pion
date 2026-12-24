@@ -567,5 +567,38 @@ want_mid = "".join(f"w{i:05d}\u001e" for i in range(200))
 if ord_lines != ["oldcall", "old-" + want_mid + "call-mutated"]:
     raise AssertionError(f"Gate 6 mutable read left of a writing call was not taken before the call: {ord_lines!r}")
 print("  [str_chain] 16,000 parts built and ran; mutable reads left of a writing call kept their old value PASS")
-print("[SUMMARY] scale_and_parallel_gate: 6/6 gates PASS (impl O(1), test max_blocks O(1), xpkg cache O(1), parallel DAG + strict guard, multi-file hot/inc, string chain lowering O(N))")
+
+# ---------------------------------------------------------------------------
+# Gate 7: facts about function bodies, one function calling N others
+#   `E_VERIFY_ALIASING` asks whether `hub` keeps its parameter, which rests on
+#   the same question about N functions. Counted in instructions, 4N/N of the
+#   whole check, where `time -l` gives them: on macOS, but not in a virtual
+#   machine such as the CI runners. `core/fn_facts_test` counts evaluations and
+#   readings everywhere.
+# ---------------------------------------------------------------------------
+if platform.system() == "Darwin":
+    print("=== Gate 7: one function calling N others (N=5000 vs 4N=20000), instructions ===")
+    ins7 = []
+    for n in (5000, 20000):
+        g7 = os.path.join(TMP, f"g7_{n}")
+        write_file(
+            os.path.join(g7, "a.pion"),
+            "fn hub(b : Bytes) -> Int {\n  let mut t = 0\n" + "".join(f"  t = t + s{i}(b)\n" for i in range(n)) + "  t\n}\n"
+            "#verify\nfn touch(mut a : Bytes, b : Bytes) -> Unit { a[0] = b[0] }\n"
+            "fn app(x : Bytes) -> Int { let mut b = Bytes::new(1); ignore(hub(b)); touch(mut b, x); x.length() }\n"
+            "pub fn main(w : World) -> Unit { io_println(w, app(Bytes::new(2)).to_string()) }\n",
+        )
+        write_file(os.path.join(g7, "b.pion"), "".join(f"fn s{i}(b : Bytes) -> Int {{ b.length() }}\n" for i in range(n)))
+        env7 = dict(os.environ, PION_CACHE_DIR=os.path.join(TMP, f"cas7_{n}"))
+        p7 = subprocess.run(["/usr/bin/time", "-l", PIONC, "check", "a.pion", "b.pion"], cwd=g7, env=env7, capture_output=True, text=True)
+        m7 = re.search(r"(\d+)\s+instructions retired", p7.stderr)
+        if p7.returncode != 0:
+            raise AssertionError(f"Gate 7 N={n}: rc={p7.returncode}\n{p7.stdout[-2000:]}\n{p7.stderr[-2000:]}")
+        if m7 is None:
+            print("  [fact_instructions] SKIP: this machine has no instruction counter")
+            break
+        ins7.append(int(m7.group(1)))
+    if len(ins7) == 2:
+        check_linear_ratio("fact_instructions", ins7[0], ins7[1], 5.5)
+print("[SUMMARY] scale_and_parallel_gate: all gates PASS (impl O(1), test max_blocks O(1), xpkg cache O(1), parallel DAG + strict guard, multi-file hot/inc, string chain lowering O(N))")
 PYEOF

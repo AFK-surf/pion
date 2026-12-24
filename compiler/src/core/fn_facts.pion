@@ -1,0 +1,758 @@
+///|
+// =============================================================================
+// Facts about function bodies, asked for one at a time
+// =============================================================================
+//
+// `E_VERIFY_ALIASING` reads a few facts from the body of a called function. A
+// fact is found when a check first asks for it, never for every function.
+//
+// In a package of several files the `.peff` record of a file holds
+//   #fact <fn key>|r=2|k=?1|a=?1|i=?1|p=?|r<other:r,third:k0;k1<other:a2>
+// for each of its functions some check asked about, and
+//   #asked <fn key>|r=2|k=?1
+// for what the check of the file itself asked about functions of other files,
+// and for what an answer of the file read there without resting on it: checking
+// the file again reads that too.
+//
+// Fields, `?` (or cut off at the end of a list) meaning not asked:
+//   r  the result: 0 not proved, 1 good enough to be stored behind a lock,
+//      2 fresh, nothing else reaches it
+//   k  per parameter: 1 when the call does not keep it
+//   a  per parameter: 1 when the result does not contain it
+//   i  per parameter: 1 when the call puts nothing into it that is reachable
+//      elsewhere
+//   p  1 for a `#verify` function that reaches only such functions
+// A parameter is still unique after the call when `k`, `a` and `i` are all 1.
+//
+// A fact is named `<fn key>:<kind>`, the kind being `r`, `p` or `k<index>`; the
+// last one stands for `k`, `a` and `i` together, the only way it is asked now.
+//
+// The last field tells for each kind what its answer rests on: a yes on every
+// yes it read, a no on every no it read (so the values need not be written).
+//
+// RULE FOR EVERY NEW FACT: a yes elsewhere may only help. A body must never be
+// accepted because `fact_holds` said no: `!fact_holds(..)` may lead to a
+// refusal, never to an acceptance. All of the following needs it.
+//
+// The answers are the fewest that the bodies prove, starting from no
+// everywhere. Records made in different builds give the same answers when
+// (`fn_facts_agree`)
+//   - each no still has the noes it read: then nothing that is recorded as a no
+//     could be proved from these answers, and
+//   - each yes still has the yeses it read, and following them never comes back
+//     to it: then each yes is proved, from the ones that rest on nothing up.
+// Two files that each call the other can have been recorded beside different
+// versions and prove each other; equal answers alone do not show that.
+// A build that checks only some files is right only while this holds; if it
+// does not, or a question has no answer, the whole package is checked once.
+
+///|
+let FACT_MARK : String = "#fact "
+
+///|
+let ASKED_MARK : String = "#asked "
+
+///|
+/// How many evaluations may be open inside each other. A call chain longer than
+/// that goes on from the queue, so its length never costs stack.
+let FACT_DEPTH_MAX : Int = 100
+
+///|
+struct FnFact {
+  mut holds : Bool
+  /// The yeses a yes read when it was proved, the noes a no read last; an answer
+  /// read twice is there twice.
+  mut deps : Array[String]
+  /// The other answers that evaluation read.
+  mut others : Array[String]
+  /// The answers read so far by the evaluation going on.
+  mut reads : Array[(String, Bool)]
+  /// Facts that read `false` here before the question at hand was settled.
+  mut readers : Array[String]
+  mut settled : Bool
+  mut queued : Bool
+}
+
+///|
+struct FnFacts {
+  known : Map[String, FnFact]
+  /// The facts being evaluated, innermost last.
+  stack : Array[String]
+  /// Facts first met since the check asked its question.
+  mut opened : Array[String]
+  mut again : Array[String]
+  mut busy : Bool
+  /// `FACT_DEPTH_MAX`; tests show that the answers do not depend on it.
+  mut depth_max : Int
+  /// What the check of each file asked.
+  asked : Map[Int, Map[String, Bool]]
+  /// The file being checked, `-1` for none.
+  mut file : Int
+  /// Answers of the files present only as stubs, with those of the same value
+  /// they rest on.
+  recorded : Map[String, (Bool, Array[String])]
+  /// Evaluations so far.
+  mut evals : Int
+  /// A stub's answer was not recorded, or rests on one that has changed.
+  mut missing : Bool
+}
+
+///|
+fn fn_facts_new() -> FnFacts {
+  FnFacts::{
+    known: Map([]), stack: [], opened: [], again: [], busy: false, depth_max: FACT_DEPTH_MAX,
+    asked: Map([]), file: -1, recorded: Map([]), evals: 0, missing: false,
+  }
+}
+
+///|
+/// `(fn key, kind)` of a fact's name.
+fn fact_split(name : String) -> (String, String) {
+  let mut i = name.length() - 1
+  while i > 0 && name.code_unit_at(i) != 58 { i = i - 1 }
+  (slice_str(name, 0, i), slice_str(name, i + 1, name.length()))
+}
+
+///|
+/// The answer to `name`. Functions that call each other start from `false`, and
+/// whoever read a `false` that turned out `true` is evaluated again, so the
+/// answer does not depend on which of them is asked first. What a yes rests on
+/// was a yes before it and stays what it was proved from: a body may have two
+/// ways to a yes, and one evaluated again could take the other and rest on what
+/// was proved from it. Each evaluation but
+/// the first follows such a turn of one fact it read: there are at most as many
+/// as there are calls. A fact met too deep (`FACT_DEPTH_MAX`) starts from `false`
+/// the same way and waits its turn.
+fn fact_holds(tc : TypeChecker, name : String) -> Bool {
+  let fs = tc.fn_facts
+  // Answers are kept: none may be found while declarations are still collected.
+  if !tc.in_pass3 { panic("internal error: fact `" + name + "` asked before Pass 3") }
+  let depth = fs.stack.length()
+  if depth == 0 && fs.file >= 0 && !fs.busy {
+    match fs.asked.get(fs.file) {
+      Some(m) => m.set(name, true)
+      None => fs.asked.set(fs.file, Map([(name, true)]))
+    }
+  }
+  let f = match fs.known.get(name) {
+    Some(x) => x
+    None => {
+      let x = FnFact::{ holds: false, deps: [], others: [], reads: [], readers: [], settled: false, queued: false }
+      fs.known.set(name, x)
+      fs.opened.push(name)
+      let outer = !fs.busy
+      fs.busy = true
+      if depth < fs.depth_max {
+        fact_eval(tc, name, x)
+      } else {
+        x.queued = true
+        fs.again.push(name)
+      }
+      if outer {
+        while fs.again.length() > 0 {
+          let round = fs.again
+          fs.again = []
+          for n in round {
+            match fs.known.get(n) {
+              Some(r) => { r.queued = false; if !r.holds { fact_eval(tc, n, r) } }
+              None => ()
+            }
+          }
+        }
+        for n in fs.opened {
+          match fs.known.get(n) { Some(r) => { r.settled = true; r.readers = [] }; None => () }
+        }
+        for n in fs.opened { if !fact_as_recorded(fs, n) { fs.missing = true } }
+        fs.opened = []
+        fs.busy = false
+      }
+      x
+    }
+  }
+  if depth > 0 {
+    match fs.known.get(fs.stack[depth - 1]) { Some(by) => by.reads.push((name, f.holds)); None => () }
+    if !f.holds && !f.settled { f.readers.push(fs.stack[depth - 1]) }
+  }
+  f.holds
+}
+
+///|
+fn fact_eval(tc : TypeChecker, name : String, f : FnFact) -> Unit {
+  let fs = tc.fn_facts
+  f.reads = []
+  fs.evals = fs.evals + 1
+  fs.stack.push(name)
+  let (fkey, kind) = fact_split(name)
+  let holds = if tc.unit_stub_fns.contains(fkey) { fact_recorded(tc, name) } else { fact_from_body(tc, fkey, kind) }
+  let _ = fs.stack.pop()
+  f.deps = []
+  f.others = []
+  for q in f.reads { let (n, was) = q; if was == holds { f.deps.push(n) } else { f.others.push(n) } }
+  f.reads = []
+  if holds {
+    f.holds = true
+    for n in f.readers {
+      match fs.known.get(n) {
+        Some(r) if !r.queued && !r.holds => { r.queued = true; fs.again.push(n) }
+        _ => ()
+      }
+    }
+    f.readers = []
+  }
+}
+
+///|
+/// The recorded answer of a function present only as a stub. A yes needs again
+/// every yes it rests on: two files whose functions newly call each other would
+/// otherwise each prove the other.
+fn fact_recorded(tc : TypeChecker, name : String) -> Bool {
+  match tc.fn_facts.recorded.get(name) {
+    Some((holds, rests_on)) => {
+      let mut stands = holds
+      for d in rests_on { if !fact_holds(tc, d) { stands = false } }
+      stands
+    }
+    None => { tc.fn_facts.missing = true; false }
+  }
+}
+
+///|
+/// Whether settled fact `name`, if recorded, and all it rests on are as recorded.
+fn fact_as_recorded(fs : FnFacts, name : String) -> Bool {
+  match fs.recorded.get(name) {
+    Some((holds, rests_on)) => {
+      let same = fn(n : String) -> Bool { match fs.known.get(n) { Some(f) => f.holds == holds; None => false } }
+      for n in rests_on { if !same(n) { return false } }
+      same(name)
+    }
+    None => true
+  }
+}
+
+///|
+fn fact_from_body(tc : TypeChecker, fkey : String, kind : String) -> Bool {
+  let fi = match tc.fns.get(fkey) {
+    Some(x) => x
+    None => match tc.methods.get(fkey) { Some(x) => x; None => return false }
+  }
+  if kind == "r" { return fn_body_returns_fresh(tc, fi) }
+  if kind == "p" { return verify_body_is_closed_pure(tc, fi) }
+  match slice_str(kind, 1, kind.length()).to_int() {
+    Some(i) if i < fi.decl.params.length() => fn_body_preserves_flat_arg(tc, fi, i)
+    _ => false
+  }
+}
+
+///|
+/// One `#fact` or `#asked` row.
+struct FactRow {
+  fkey : String
+  r : String
+  /// One of `?`, `0`, `1` per parameter.
+  k : String
+  a : String
+  i : String
+  p : String
+  /// What the answer of each kind rests on, possibly repeated; written once each.
+  deps : Map[String, Array[String]]
+}
+
+///|
+fn fact_row_new(fkey : String) -> FactRow {
+  FactRow::{ fkey: fkey, r: "?", k: "", a: "", i: "", p: "?", deps: Map([]) }
+}
+
+///|
+fn fact_marks_at(s : String, i : Int) -> String {
+  if i < s.length() { slice_str(s, i, i + 1) } else { "?" }
+}
+
+///|
+fn fact_marks_set(s : String, i : Int, holds : Bool) -> String {
+  let sb = StringBuilder()
+  let n = if i < s.length() { s.length() } else { i + 1 }
+  let mut j = 0
+  while j < n {
+    sb.write_string(if j == i { if holds { "1" } else { "0" } } else { fact_marks_at(s, j) })
+    j = j + 1
+  }
+  sb.to_string()
+}
+
+///|
+fn fact_row_with(row : FactRow, kind : String, holds : Bool) -> FactRow {
+  if kind == "r" { return FactRow::{ ..row, r: if holds { "2" } else { "0" } } }
+  if kind == "p" { return FactRow::{ ..row, p: if holds { "1" } else { "0" } } }
+  match slice_str(kind, 1, kind.length()).to_int() {
+    Some(x) =>
+      FactRow::{ ..row, k: fact_marks_set(row.k, x, holds), a: fact_marks_set(row.a, x, holds), i: fact_marks_set(row.i, x, holds) }
+    None => row
+  }
+}
+
+///|
+/// Whether `kind` of the row's function holds; `None` when not answered.
+fn fact_row_get(row : FactRow, kind : String) -> Option[Bool] {
+  if kind == "r" { return if row.r == "?" { None } else { Some(row.r == "2") } }
+  if kind == "p" { return if row.p == "?" { None } else { Some(row.p == "1") } }
+  match slice_str(kind, 1, kind.length()).to_int() {
+    Some(x) => {
+      let (k, a, i) = (fact_marks_at(row.k, x), fact_marks_at(row.a, x), fact_marks_at(row.i, x))
+      if k == "0" || a == "0" || i == "0" { Some(false) } else if k == "1" && a == "1" && i == "1" { Some(true) } else { None }
+    }
+    None => None
+  }
+}
+
+///|
+/// The facts the row answers.
+fn fact_row_kinds(row : FactRow) -> Array[String] {
+  let out : Array[String] = []
+  if row.r != "?" { out.push("r") }
+  if row.p != "?" { out.push("p") }
+  let mut x = 0
+  while x < row.k.length() || x < row.a.length() || x < row.i.length() {
+    if fact_row_get(row, "k" + x.to_string()) is Some(_) { out.push("k" + x.to_string()) }
+    x = x + 1
+  }
+  out
+}
+
+///|
+fn fact_row_text(row : FactRow, asked : Bool) -> String {
+  let sb = StringBuilder()
+  sb.write_string(if asked { ASKED_MARK } else { FACT_MARK })
+  sb.write_string(row.fkey)
+  for f in [("r", row.r), ("k", row.k), ("a", row.a), ("i", row.i), ("p", row.p)] {
+    let (name, v) = f
+    if !asked || (v != "" && v != "?") {
+      sb.write_string("|" + name + "=" + (if v == "" { "?" } else { v }))
+    }
+  }
+  if !asked {
+    let mut sep = "|"
+    for on in fact_row_kinds(row) {
+      let names : Array[String] = []
+      for d in (match row.deps.get(on) { Some(ds) => ds; None => [] }) {
+        let (fkey, kind) = fact_split(d)
+        if kind.starts_with("k") {
+          let x = slice_str(kind, 1, kind.length())
+          for c in ["a", "i", "k"] { names.push(fkey + ":" + c + x) }
+        } else {
+          names.push(d)
+        }
+      }
+      if names.length() == 0 { continue }
+      sig_sort_strs_fast(names)
+      sb.write_string(sep + on + "<" + names[0])
+      for i in 1..<names.length() { if names[i] != names[i - 1] { sb.write_string("," + names[i]) } }
+      sep = ";"
+    }
+    if sep == "|" { sb.write_string(sep) }
+  }
+  sb.to_string()
+}
+
+///|
+fn fact_marks_ok(s : String) -> Bool {
+  if s.length() == 0 || s.length() > 63 { return false }
+  let mut i = 0
+  while i < s.length() {
+    let c = s.code_unit_at(i)
+    if c != 63 && c != 48 && c != 49 { return false }
+    i = i + 1
+  }
+  true
+}
+
+///|
+fn fact_kind_ok(kind : String) -> Bool {
+  if kind == "r" || kind == "p" { return true }
+  if !(kind.starts_with("k") || kind.starts_with("a") || kind.starts_with("i")) { return false }
+  let digits = slice_str(kind, 1, kind.length())
+  match digits.to_int() { Some(x) => x >= 0 && x < 63 && x.to_string() == digits; None => false }
+}
+
+///|
+/// A row this compiler could have written, `None` for anything else.
+fn fact_row_parse(line : String, asked : Bool) -> Option[FactRow] {
+  let mark = if asked { ASKED_MARK } else { FACT_MARK }
+  if !starts_with_str(line, mark) { return None }
+  let parts = slice_str(line, mark.length(), line.length()).split("|")
+  if !feff_fn_key_ok(parts[0]) || (if asked { parts.length() < 2 } else { parts.length() != 7 }) { return None }
+  let mut row = fact_row_new(parts[0])
+  let names = ["r", "k", "a", "i", "p"]
+  let mut from = 0
+  let mut pi = 1
+  while pi < (if asked { parts.length() } else { 6 }) {
+    let part = parts[pi]
+    if part.length() < 3 || part.code_unit_at(1) != 61 { return None }
+    let name = slice_str(part, 0, 1)
+    let v = slice_str(part, 2, part.length())
+    // Each field once, in this order.
+    let mut at = from
+    while at < names.length() && names[at] != name { at = at + 1 }
+    if at == names.length() { return None }
+    from = at + 1
+    if name == "r" {
+      if !(v == "?" || v == "0" || v == "1" || v == "2") { return None }
+      row = FactRow::{ ..row, r: v }
+    } else if name == "p" {
+      if !(v == "?" || v == "0" || v == "1") { return None }
+      row = FactRow::{ ..row, p: v }
+    } else {
+      if !fact_marks_ok(v) { return None }
+      let marks = if v == "?" { "" } else { v }
+      row = if name == "k" { FactRow::{ ..row, k: marks } } else if name == "a" { FactRow::{ ..row, a: marks } } else { FactRow::{ ..row, i: marks } }
+    }
+    pi = pi + 1
+  }
+  if asked { return Some(row) }
+  if parts[6] != "" {
+    let kinds = fact_row_kinds(row)
+    let mut at = 0
+    for group in parts[6].split(";") {
+      let mut cut = 0
+      while cut < group.length() && group.code_unit_at(cut) != 60 { cut = cut + 1 }
+      if cut == group.length() { return None }
+      // Only answered kinds, each once, in the order of `fact_row_kinds`.
+      while at < kinds.length() && kinds[at] != slice_str(group, 0, cut) { at = at + 1 }
+      if at == kinds.length() { return None }
+      let deps : Array[String] = []
+      let seen : Map[String, Bool] = Map([])
+      for d in slice_str(group, cut + 1, group.length()).split(",") {
+        let (fkey, kind) = fact_split(d)
+        if !feff_fn_key_ok(fkey) || !fact_kind_ok(kind) { return None }
+        let name = if kind == "r" || kind == "p" { d } else { fkey + ":k" + slice_str(kind, 1, kind.length()) }
+        if !seen.contains(name) { seen.set(name, true); deps.push(name) }
+      }
+      row.deps.set(kinds[at], deps)
+      at = at + 1
+    }
+  }
+  Some(row)
+}
+
+///|
+fn peff_row_is_fact(line : String) -> Bool {
+  starts_with_str(line, FACT_MARK) || starts_with_str(line, ASKED_MARK)
+}
+
+///|
+/// The rows other than `#fact` and `#asked`: what the object keys bind and what
+/// `check --server` compares.
+pub fn peff_rows_without_facts(lines : Array[String]) -> Array[String] {
+  let out : Array[String] = []
+  for l in lines { if !peff_row_is_fact(l) { out.push(l) } }
+  out
+}
+
+///|
+/// The `#fact` rows alone, for a check of every file to answer again.
+pub fn fn_facts_recorded(per_file : Array[Array[String]]) -> Array[Array[String]] {
+  let out : Array[Array[String]] = []
+  for rows in per_file {
+    let keep : Array[String] = []
+    for l in rows { if starts_with_str(l, FACT_MARK) { keep.push(l) } }
+    out.push(keep)
+  }
+  out
+}
+
+///|
+/// Whether the recorded answers are those a check of every file would give, as
+/// far as anybody asked: every `#asked` row equals its `#fact` row, a no has the
+/// noes and a yes the yeses it rests on, and no yes rests on itself.
+pub fn fn_facts_agree(per_file : Array[Array[String]]) -> Bool {
+  let facts : Map[String, FactRow] = Map([])
+  let asks : Array[FactRow] = []
+  let holds : Map[String, Bool] = Map([])
+  for rows in per_file {
+    for l in rows {
+      if starts_with_str(l, FACT_MARK) {
+        let f = match fact_row_parse(l, false) { Some(x) => x; None => return false }
+        facts.set(f.fkey, f)
+        for kind in fact_row_kinds(f) { match fact_row_get(f, kind) { Some(v) => holds.set(f.fkey + ":" + kind, v); None => () } }
+      } else if starts_with_str(l, ASKED_MARK) {
+        match fact_row_parse(l, true) { Some(q) => asks.push(q); None => return false }
+      }
+    }
+  }
+  for q in asks {
+    let f = match facts.get(q.fkey) { Some(x) => x; None => return false }
+    if (q.r != "?" && q.r != f.r) || (q.p != "?" && q.p != f.p) ||
+      !fact_marks_agree(q.k, f.k) || !fact_marks_agree(q.a, f.a) || !fact_marks_agree(q.i, f.i) {
+      return false
+    }
+  }
+  // Take away, again and again, the yeses that rest on none still there.
+  let left : Map[String, Int] = Map([])
+  let above : Map[String, Array[String]] = Map([])
+  let free : Array[String] = []
+  for fkey in facts.keys() {
+    let f = match facts.get(fkey) { Some(x) => x; None => continue }
+    for kind in f.deps.keys() {
+      let name = f.fkey + ":" + kind
+      let deps = match f.deps.get(kind) { Some(x) => x; None => [] }
+      let yes = holds.get(name) is Some(true)
+      for d in deps {
+        match holds.get(d) { Some(v) if v == yes => (); _ => return false }
+        if yes { match above.get(d) { Some(ns) => ns.push(name); None => above.set(d, [name]) } }
+      }
+      if yes { left.set(name, deps.length()) }
+    }
+  }
+  for name in above.keys() { if !left.contains(name) { free.push(name) } }
+  let mut gone = 0
+  while free.length() > 0 {
+    let name = match free.pop() { Some(x) => x; None => break }
+    for n in (match above.get(name) { Some(ns) => ns; None => [] }) {
+      let rest = (match left.get(n) { Some(c) => c; None => 0 }) - 1
+      left.set(n, rest)
+      if rest == 0 { gone = gone + 1; free.push(n) }
+    }
+  }
+  gone == left.length()
+}
+
+///|
+fn fact_marks_agree(asked : String, have : String) -> Bool {
+  let mut i = 0
+  while i < asked.length() {
+    let c = fact_marks_at(asked, i)
+    if c != "?" && c != fact_marks_at(have, i) { return false }
+    i = i + 1
+  }
+  true
+}
+
+///|
+/// Before Pass 3: the answers recorded for the files present only as stubs.
+fn fn_facts_seed(pkg : Package, tc : TypeChecker, cached_peff : Array[Array[String]]) -> Unit {
+  let mut fi = 0
+  while fi < pkg.files.length() {
+    let f = pkg.files[fi]
+    if f.is_unit_stub {
+      for d in f.decls { match d { DFn(fd) => tc.unit_stub_fns.set(stub_fn_key(fd), true); _ => () } }
+      if fi < cached_peff.length() {
+        for l in cached_peff[fi] {
+          match fact_row_parse(l, false) {
+            Some(row) => {
+              for kind in fact_row_kinds(row) {
+                match fact_row_get(row, kind) {
+                  Some(v) => tc.fn_facts.recorded.set(row.fkey + ":" + kind, (v, match row.deps.get(kind) { Some(ds) => ds; None => [] }))
+                  None => ()
+                }
+              }
+            }
+            None => ()
+          }
+        }
+      }
+    }
+    fi = fi + 1
+  }
+}
+
+///|
+fn fact_rows_add(rows : Map[String, FactRow], tc : TypeChecker, name : String) -> Unit {
+  let (fkey, kind) = fact_split(name)
+  let row = match rows.get(fkey) { Some(r) => r; None => fact_row_new(fkey) }
+  rows.set(fkey, fact_row_with(row, kind, fact_holds(tc, name)))
+}
+
+///|
+/// The `#fact` / `#asked` rows of each file after a check of the files `own`
+/// selects (all when empty): what those checks asked, and the facts of any file
+/// the answers rest on. Also answered are the facts of the selected files that
+/// `cached` names: those the other files rest on, and those recorded for the
+/// same sources before, so that worktrees sharing a cache do not take each
+/// other's answers away.
+pub fn collect_pkg_fact_rows(
+  pkg : Package,
+  tc : TypeChecker,
+  own : Array[Bool],
+  cached : Array[Array[String]],
+) -> Array[Array[String]] {
+  let n = pkg.files.length()
+  let out : Array[Array[String]] = []
+  while out.length() < n { out.push([]) }
+  let is_own = fn(i : Int) -> Bool { own.length() == 0 || (i < own.length() && own[i]) }
+  let want : Array[String] = []
+  let mut wanted_before = false
+  for rows in cached { for l in rows { if peff_row_is_fact(l) { wanted_before = true; break } } }
+  if n < 2 || (tc.fn_facts.asked.length() == 0 && !wanted_before) { return out }
+  tc.fn_facts.file = -1
+  let file_of : Map[String, Int] = Map([])
+  let mut fi = 0
+  while fi < n {
+    for d in pkg.files[fi].decls {
+      match d {
+        DFn(fd) => file_of.set(stub_fn_key(fd), fi)
+        _ => ()
+      }
+    }
+    fi = fi + 1
+  }
+  fi = 0
+  while fi < n && fi < cached.length() {
+    let names : Array[String] = []
+    for l in cached[fi] {
+      match fact_row_parse(l, starts_with_str(l, ASKED_MARK)) {
+        Some(row) => {
+          for kind in fact_row_kinds(row) { names.push(row.fkey + ":" + kind) }
+          for kind in row.deps.keys() { match row.deps.get(kind) { Some(ds) => { for d in ds { names.push(d) } }; None => () } }
+        }
+        None => ()
+      }
+    }
+    for name in names {
+      let (fkey, _) = fact_split(name)
+      match file_of.get(fkey) { Some(at) if is_own(at) => want.push(name); _ => () }
+    }
+    fi = fi + 1
+  }
+  let facts : Array[Map[String, FactRow]] = []
+  let asks : Array[Map[String, FactRow]] = []
+  fi = 0
+  while fi < n {
+    facts.push(Map([]))
+    asks.push(Map([]))
+    if is_own(fi) {
+      match tc.fn_facts.asked.get(fi) {
+        Some(m) => {
+          for q in m.keys() {
+            let (fkey, _) = fact_split(q)
+            if !(file_of.get(fkey) is Some(at) && at == fi) { fact_rows_add(asks[fi], tc, q) }
+            want.push(q)
+          }
+        }
+        None => ()
+      }
+    }
+    fi = fi + 1
+  }
+  let done : Map[String, Bool] = Map([])
+  while want.length() > 0 {
+    let name = match want.pop() { Some(x) => x; None => break }
+    if done.contains(name) { continue }
+    done.set(name, true)
+    let (fkey, kind) = fact_split(name)
+    let at = match file_of.get(fkey) { Some(x) => x; None => continue }
+    fact_rows_add(facts[at], tc, name)
+    match (tc.fn_facts.known.get(name), facts[at].get(fkey)) {
+      (Some(f), Some(row)) => {
+        if f.deps.length() > 0 { row.deps.set(kind, f.deps) }
+        for d in f.deps { want.push(d) }
+        for d in f.others {
+          let (other, _) = fact_split(d)
+          if !(file_of.get(other) is Some(x) && x == at) { fact_rows_add(asks[at], tc, d) }
+          want.push(d)
+        }
+      }
+      _ => ()
+    }
+  }
+  fi = 0
+  while fi < n { out[fi] = fact_rows_sorted(facts[fi], asks[fi]); fi = fi + 1 }
+  out
+}
+
+///|
+fn fact_rows_sorted(facts : Map[String, FactRow], asks : Map[String, FactRow]) -> Array[String] {
+  let out : Array[String] = []
+  for case in [(facts, false), (asks, true)] {
+    let (rows, asked) = case
+    let keys = rows.keys()
+    sig_sort_strs_fast(keys)
+    for k in keys { match rows.get(k) { Some(r) => out.push(fact_row_text(r, asked)); None => () } }
+  }
+  out
+}
+
+///|
+fn fact_marks_merge(x : String, y : String) -> Option[String] {
+  let sb = StringBuilder()
+  let mut i = 0
+  while i < x.length() || i < y.length() {
+    let (a, b) = (fact_marks_at(x, i), fact_marks_at(y, i))
+    if a != "?" && b != "?" && a != b { return None }
+    sb.write_string(if a == "?" { b } else { a })
+    i = i + 1
+  }
+  Some(sb.to_string())
+}
+
+///|
+/// Adds to `per_file` the `#fact` / `#asked` rows of the workers, `more`, one
+/// worker after the other. The answers are the same, but workers may have
+/// proved one in different ways: the first worker's stands. Its rows hold all
+/// that its own rest on, so what is put together has no circle either.
+/// `false` when two answers disagree.
+pub fn fn_facts_merge(per_file : Array[Array[String]], more : Array[(Int, String)]) -> Bool {
+  if more.length() == 0 { return true }
+  let by_file : Array[Array[String]] = []
+  for rows in per_file { by_file.push(rows.copy()) }
+  for m in more {
+    let (fi, l) = m
+    if fi < 0 || fi >= by_file.length() || !peff_row_is_fact(l) { return false }
+    by_file[fi].push(l)
+  }
+  let mut fi = 0
+  while fi < by_file.length() {
+    let facts : Map[String, FactRow] = Map([])
+    let asks : Map[String, FactRow] = Map([])
+    let mut touched = false
+    for l in by_file[fi] {
+      if !peff_row_is_fact(l) { continue }
+      touched = true
+      let asked = starts_with_str(l, ASKED_MARK)
+      let row = match fact_row_parse(l, asked) { Some(r) => r; None => return false }
+      let into = if asked { asks } else { facts }
+      match into.get(row.fkey) {
+        None => into.set(row.fkey, row)
+        Some(had) =>
+          match (fact_marks_merge(had.r, row.r), fact_marks_merge(had.k, row.k), fact_marks_merge(had.a, row.a), fact_marks_merge(had.i, row.i), fact_marks_merge(had.p, row.p)) {
+            (Some(r), Some(k), Some(a), Some(i), Some(p)) => {
+              for kind in fact_row_kinds(row) {
+                match row.deps.get(kind) { Some(ds) if fact_row_get(had, kind) is None => had.deps.set(kind, ds); _ => () }
+              }
+              into.set(row.fkey, FactRow::{ ..had, r: r, k: k, a: a, i: i, p: p })
+            }
+            _ => return false
+          }
+      }
+    }
+    if touched {
+      let out : Array[String] = []
+      let rest = peff_rows_without_facts(per_file[fi])
+      let mut at = 0
+      while at < rest.length() && starts_with_str(rest[at], "#feff ") { out.push(rest[at]); at = at + 1 }
+      for l in fact_rows_sorted(facts, asks) { out.push(l) }
+      while at < rest.length() { out.push(rest[at]); at = at + 1 }
+      per_file[fi] = out
+    }
+    fi = fi + 1
+  }
+  true
+}
+
+///|
+/// Whether a check of only the files `checked` selects stands for a check of
+/// all: it read no answer of another file that is not recorded, and the other
+/// files (`cached` rows) rest on the answers the selected ones give now.
+pub fn fn_facts_selective_ok(
+  pkg : Package,
+  tc : TypeChecker,
+  checked : Array[Bool],
+  cached : Array[Array[String]],
+) -> Bool {
+  if tc.fn_facts.missing { return false }
+  let rows = collect_pkg_fact_rows(pkg, tc, checked, cached)
+  let mut i = 0
+  while i < rows.length() {
+    if i >= checked.length() || !checked[i] { rows[i] = if i < cached.length() { cached[i] } else { [] } }
+    i = i + 1
+  }
+  !tc.fn_facts.missing && fn_facts_agree(rows)
+}
