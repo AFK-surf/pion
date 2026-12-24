@@ -23,13 +23,17 @@ SITE = "pion-site-tc-v2-linux-x64-"
 WASMI = "wasm-plugin-wasmi-linux-x64-"
 WINDOWS = ("msys2-ucrt64-v2-gcc", "msys2-clangarm64-v2-clang")
 QBE = "qbe-darwin-arm64-v1-"
-QBE_PRODUCER = QBE + "${{ hashFiles('vendor/qbe/**', 'scripts/build-qbe.sh', 'scripts/macos-version.sh') }}-"
+QBE_PRODUCER = QBE + "${{ hashFiles('vendor/qbe/**', 'scripts/build-qbe.sh', 'scripts/build-qbe-san.sh', 'scripts/macos-version.sh') }}-"
 QBE_KEY = re.compile(re.escape(QBE) + "(" + HEX + r")-[0-9a-f]{16}")
 QBE_WIN_X64 = "qbe-windows-x86_64-v1-"
 QBE_WIN_X64_PRODUCER = QBE_WIN_X64 + "${{ hashFiles('vendor/qbe/**', 'scripts/build-qbe.sh', 'scripts/win-arch.sh') }}-"
 QBE_WIN_X64_KEY = re.compile(re.escape(QBE_WIN_X64) + "(" + HEX + r")-[0-9a-f]{16}")
 QBE_LINUX = "qbe-linux-x86_64-v1-"
 QBE_LINUX_KEY = re.compile(re.escape(QBE_LINUX) + "(" + HEX + r")-[0-9a-f]{16}")
+QBE_SAN = "qbe-san-linux-"
+QBE_SAN_PRODUCERS = tuple(QBE_SAN + arch + "-v1-${{ hashFiles('vendor/qbe/**', 'scripts/build-qbe-san.sh') }}-"
+                          for arch in ("x86_64", "arm64"))
+QBE_SAN_KEY = re.compile(re.escape(QBE_SAN) + "(x86_64|arm64)-v1-(" + HEX + r")-[0-9a-f]{16}")
 LEAN_PROOF = "lean-proof-v3-"
 LEAN_PROOF_KEY = re.compile(
     re.escape(LEAN_PROOF) + HEX + "-" + HEX
@@ -69,9 +73,9 @@ def production_keys():
     require(len(block) == 2, "missing or duplicate producer list")
     lines = re.findall(r"^            (\S.*)$", block[1].split("          REPO:", 1)[0], re.M)
     win_end = len(LANES) + 1 + len(WINDOWS)
-    require(len(lines) == win_end + 2
+    require(len(lines) == win_end + 4
             and tuple(lines[len(LANES) + 1:win_end]) == WINDOWS
-            and tuple(lines[win_end:]) == (QBE_PRODUCER, QBE_WIN_X64_PRODUCER),
+            and tuple(lines[win_end:]) == (QBE_PRODUCER, QBE_WIN_X64_PRODUCER) + QBE_SAN_PRODUCERS,
             "unexpected producers")
     qbe_save = re.search(
         r"uses: actions/cache/save@[0-9a-f]+\b(?:(?!\n      - ).)*?\n\s+with:.*?\n\s+key:\s*"
@@ -83,6 +87,10 @@ def production_keys():
         + re.escape(QBE_WIN_X64_PRODUCER + "${{ steps.qbe_key.outputs.h }}"),
         ci, re.S)
     require(qbe_win_save is not None, "unknown Windows QBE producer")
+    for producer in QBE_SAN_PRODUCERS:
+        require(re.search(r"uses: actions/cache/save@[0-9a-f]+\b(?:(?!\n      - ).)*?\n\s+with:.*?\n\s+key:\s*"
+                          + re.escape(producer + "${{ steps.qbe_san_key.outputs.h }}"), ci, re.S) is not None,
+                "unknown sanitized QBE producer")
 
     def expand(match):
         # hashFiles folds raw SHA-256 digests in the producer's input order.
@@ -175,6 +183,8 @@ def plan(rows, producers, cutoff, now=None):
             lane, generation, state = "qbe-windows-x86_64", qwmatch[1], "full"
         elif (qlmatch := QBE_LINUX_KEY.fullmatch(key)):
             lane, generation, state = "qbe-linux-x86_64", qlmatch[1], "full"
+        elif (qsmatch := QBE_SAN_KEY.fullmatch(key)):
+            lane, generation, state = QBE_SAN + qsmatch[1], qsmatch[2], "full"
         elif (lpmatch := LEAN_PROOF_KEY.fullmatch(key)):
             lane, generation, state = "lean-proof-" + lpmatch[1], lpmatch[2], "full"
         elif (lcmatch := LEAN_CAS_KEY.fullmatch(key)):

@@ -952,13 +952,13 @@ def queue_artifacts(gh, source, rev):
 
 MAIN_CACHE_GROUPS = frozenset({
     "x64-e2e", "arm64-prep", "wasmi", "msys2-ucrt64", "msys2-clangarm64",
-    "qbe-darwin-arm64", "qbe-windows-x86_64",
+    "qbe-darwin-arm64", "qbe-windows-x86_64", "qbe-san-linux-x86_64", "qbe-san-linux-arm64",
 })
 
 
 def check_main_caches(gh, prefixes):
     # hashFiles returns "" on no match. Never accept a broader prefix, or
-    # six copies of one warm cache in place of six distinct producers.
+    # copies of one warm cache in place of distinct producers.
     # Structural prefix errors fail closed (full fallback); a valid prefix that
     # is simply cold on refs/heads/main is returned so only its producer group
     # (and jobs that consume its output) re-run while unrelated jobs still reuse.
@@ -967,7 +967,7 @@ def check_main_caches(gh, prefixes):
     for prefix in prefixes:
         zig = re.fullmatch(r"cross-zig-[0-9.]+-linux-(x64-e2e|arm64-prep)-v[0-9]+-[0-9a-f]{64}-", prefix)
         msys2 = re.fullmatch(r"(msys2-(?:ucrt64|clangarm64))-v[0-9]+-[a-z0-9-]+", prefix)
-        qbe = re.fullmatch(r"(qbe-(?:darwin-arm64|windows-x86_64))-v[0-9]+-[0-9a-f]{64}-", prefix)
+        qbe = re.fullmatch(r"(qbe-(?:darwin-arm64|windows-x86_64|san-linux-(?:x86_64|arm64)))-v[0-9]+-[0-9a-f]{64}-", prefix)
         if not zig and not msys2 and not qbe and not re.fullmatch(r"wasm-plugin-wasmi-linux-x64-[0-9a-f]{64}", prefix):
             raise Fail("invalid cache prefix or missing input hash")
         group = zig[1] if zig else msys2[1] if msys2 else qbe[1] if qbe else "wasmi"
