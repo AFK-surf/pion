@@ -71,7 +71,7 @@ fn drv_build_wasm_targets_ex(
         // around them tile the build up to the Wasm stages, which follow.
         drv_diag_workspace_begin(diag)
         let load_started = drv_diag_now(world, diag)
-        let ws = match drv_load_workspace_roots_target(world, root_dir, wasm_roots, locked, offline, web_rt_dst, "wasm32", 0) {
+        let ws = match drv_load_workspace_roots_target(world, root_dir, wasm_roots, locked, offline, web_rt_dst, "wasm32", 0, lazy_sources=prof_mask == 0) {
           Err(e) => {
             drv_diag_phase(world, diag, "ws_load", load_started)
             return Err(e)
@@ -135,6 +135,7 @@ fn drv_build_wasm_targets_ex(
           init_symbol=init_symbol,
           offline=offline,
           diag_ws=diag_ws,
+          diag=diag,
         ) {
           Err(e) => {
             drv_diag_ws_close(diag, diag_ws, nodes, topo.order)
@@ -1074,6 +1075,79 @@ fn drv_cli_stat_fp(world : World, path : String) -> Option[String] {
     Some(res)
   } else {
     None
+  }
+}
+
+///|
+fn drv_ws_stat_key_append(sb : StringBuilder, s : String) -> Unit {
+  sb.write_string(s.length().to_string())
+  sb.write_string(":")
+  sb.write_string(s)
+  sb.write_string("\n")
+}
+
+///|
+fn drv_ws_all_stable_fps(fps : Array[String]) -> Bool {
+  for fp in fps {
+    if fp.length() <= 2 || str_code_at(fp, 0) != 115 || str_code_at(fp, 1) != 58 { return false }
+  }
+  true
+}
+
+///|
+fn drv_ws_stat_all_stable(world : World, paths : Array[String]) -> Option[Array[String]] {
+  let out : Array[String] = []
+  for p in paths {
+    match drv_cli_stat_fp(world, p) {
+      Some(fp) if fp.length() > 2 && str_code_at(fp, 0) == 115 && str_code_at(fp, 1) == 58 => out.push(fp)
+      _ => return None
+    }
+  }
+  Some(out)
+}
+
+///|
+fn drv_ws_stat_fp_size(fp : String) -> Int64 {
+  let n = fp.length()
+  let mut colons = 0
+  let mut i = 2
+  while i < n && colons < 2 {
+    if str_code_at(fp, i) == 58 { colons = colons + 1 }
+    i = i + 1
+  }
+  if colons != 2 || i >= n { return -1L }
+  let mut acc : Int64 = 0L
+  let mut digits = 0
+  while i < n {
+    let c = str_code_at(fp, i)
+    if c == 58 { break }
+    let d = if c >= 48 && c <= 57 { c - 48 } else if c >= 97 && c <= 102 { c - 87 } else { return -1L }
+    if acc > (134217728L - d.to_int64()) / 16L { return -1L }
+    acc = acc * 16L + d.to_int64()
+    digits = digits + 1
+    i = i + 1
+  }
+  if digits == 0 || i >= n || str_code_at(fp, i) != 58 { -1L } else { acc }
+}
+
+///|
+fn drv_ws_stat_src_bytes(node : PkgNodeInput, fps : Array[String]) -> Int64 {
+  let suf = (if node.verify_enabled { 12L } else { 0L }) +
+    (if node.no_io_enabled { 11L } else { 0L }) +
+    manifest_unsafe_suffix(node.unsafe_policy, false).length().to_int64()
+  let mut total = suf * node.paths.length().to_int64()
+  for fp in fps {
+    let sz = drv_ws_stat_fp_size(fp)
+    if sz < 0L { return -1L }
+    total = total + sz
+  }
+  total
+}
+
+///|
+fn drv_ws_note_racy_fps(diag : Option[DrvCompileDiag], fps : Array[String]) -> Unit {
+  if diag is Some(d) {
+    for fp in fps { if drv_starts_with(fp, "r:") { d.racy_stat_reads = d.racy_stat_reads + 1 } }
   }
 }
 
@@ -4150,6 +4224,7 @@ fn drv_build_targets_with_pin_pools(
           skip_link_inputs=only_text_emit,
           defines=defines,
           embed_inline=emit_ssa_path != "" || emit_asm_path != "" || emit_obj_path != "" || emit_staticlib_path != "" || emit_cdylib_path != "",
+          lazy_sources=!emit_syms,
         ) {
           Err(e) => {
             drv_cas_pin_close(world, pin)

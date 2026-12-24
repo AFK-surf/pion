@@ -484,7 +484,9 @@ fn drv_load_pkg_dir_sources_for(
   target_rules : Map[String, Array[String]],
   active_target : String,
   capture_snaps : Bool,
+  lazy_sources~ : Bool = false,
 ) -> Result[DrvSrcPair, String] {
+  let skip_read = lazy_sources && !capture_snaps
   let paths : Array[String] = []
   let sources : Array[String] = []
   let entries = fs_list_dir(world, pkg_dir)
@@ -499,11 +501,12 @@ fn drv_load_pkg_dir_sources_for(
     if drv_is_source_file(name) &&
       manifest_target_file_active(target_rules, name, active_target) {
       let fpath = drv_join_path(pkg_dir, name)
-      match fs_read(world, fpath) {
-        Err(msg) => return Err("failed to read " + fpath + ": " + msg)
-        Ok(content) => {
-          paths.push(fpath)
-          sources.push(content)
+      if skip_read {
+        paths.push(fpath)
+      } else {
+        match fs_read(world, fpath) {
+          Err(msg) => return Err("failed to read " + fpath + ": " + msg)
+          Ok(content) => { paths.push(fpath); sources.push(content) }
         }
       }
     }
@@ -522,11 +525,12 @@ fn drv_load_pkg_dir_sources_for(
       if drv_is_source_file(name) &&
         manifest_target_file_active(target_rules, "src/" + name, active_target) {
         let fpath = drv_join_path(src_dir, name)
-        match fs_read(world, fpath) {
-          Err(msg) => return Err("failed to read " + fpath + ": " + msg)
-          Ok(content) => {
-            paths.push(fpath)
-            sources.push(content)
+        if skip_read {
+          paths.push(fpath)
+        } else {
+          match fs_read(world, fpath) {
+            Err(msg) => return Err("failed to read " + fpath + ": " + msg)
+            Ok(content) => { paths.push(fpath); sources.push(content) }
           }
         }
       }
@@ -7805,6 +7809,7 @@ fn drv_load_dep_edges(
   dir_snapshots : Map[String, String],
   capture_snaps : Bool,
   via_dev : Bool,
+  lazy_sources~ : Bool = false,
 ) -> Result[Unit, String] {
   // `{ workspace = true }` inherits from the workspace that encloses *this*
   // package, not the consumer's: an external path/git package belonging to its
@@ -8028,6 +8033,7 @@ fn drv_load_dep_edges(
       dir_snapshots,
       capture_snaps,
       via_dev,
+      lazy_sources=lazy_sources,
     ) {
       Err(e) => return Err(e)
       Ok(cid) => cid
@@ -8070,6 +8076,7 @@ fn drv_load_workspace_dfs(
   dir_snapshots : Map[String, String],
   capture_snaps : Bool,
   via_dev : Bool,
+  lazy_sources~ : Bool = false,
 ) -> Result[String, String] {
   let display_dir = drv_normalize_path(drv_abs_path(world, pkg_dir))
   let norm_dir = drv_canon_dir_cached(world, ctx.canon_memo, pkg_dir)
@@ -8197,6 +8204,7 @@ fn drv_load_workspace_dfs(
     dir_snapshots,
     capture_snaps,
     via_dev,
+    lazy_sources=lazy_sources,
   )
   // `[dev-dependencies]` edges are resolved after the whole production graph
   // (`drv_load_dev_pending`), and only for local packages reachable through
@@ -8239,6 +8247,7 @@ fn drv_load_workspace_dfs(
     mf.target_rules,
     ctx.active_target,
     capture_snaps,
+    lazy_sources=lazy_sources,
   ) {
     Err(e) => return Err(e)
     Ok(v) => v
@@ -8276,10 +8285,14 @@ fn drv_load_workspace_dfs(
     paths: loaded_src.paths,
     // Production sources only (`*_test.pion` files are appended raw later by
     // `drv_append_test_sources_for*`): `#![verify]` then `#![no_io]`.
-    sources: manifest_apply_unsafe(
-      manifest_apply_no_io(manifest_apply_verify(loaded_src.sources, mf.verify_enabled), mf.no_io_enabled),
-      mf.unsafe_policy,
-    ),
+    sources: if lazy_sources && !capture_snaps {
+      []
+    } else {
+      manifest_apply_unsafe(
+        manifest_apply_no_io(manifest_apply_verify(loaded_src.sources, mf.verify_enabled), mf.no_io_enabled),
+        mf.unsafe_policy,
+      )
+    },
     link_libs: mf.link_libs,
     link_common: mf.link_common,
     link_macos: mf.link_macos,
@@ -8430,6 +8443,61 @@ fn drv_strip_dev_source_id_prefix(source_id : String) -> String {
 /// Only `authority_mf` (root package/workspace) authorizes `[native].allow_deps`;
 /// others are recorded as ignored. Same-`<rev>` non-`git|` sibling path deps
 /// of a root inside a Pion git checkout tree are treated as local.
+///|
+fn drv_ws_find_extern_c_lazy(world : World, node : PkgNodeInput) -> Result[Option[String], String] {
+  if node.paths.length() == 0 { return Ok(None) }
+  let cid = drv_self_compiler_id()
+  let cache_disabled = env_get(world, "PION_CACHE_DIR") == Some("")
+  let cache_dir = if cid.length() > 0 && !cache_disabled { drv_resolve_cache_dir(world) } else { "" }
+  let id_sb = StringBuilder()
+  id_sb.write_string("extc-id-v1\n")
+  drv_ws_stat_key_append(id_sb, node.dir)
+  for p in node.paths { drv_ws_stat_key_append(id_sb, p) }
+  let extc_p = if cache_dir.length() > 0 {
+    cache_dir + "/hstat/extc-" + drv_prefix16(drv_sha256_str(id_sb.to_string())) + ".tsv"
+  } else { "" }
+  let mk_key = fn(fps : Array[String]) -> String {
+    let sb = StringBuilder()
+    sb.write_string("extc-v1\n")
+    drv_ws_stat_key_append(sb, cid)
+    drv_ws_stat_key_append(sb, node.dir)
+    for i in 0..<node.paths.length() {
+      drv_ws_stat_key_append(sb, node.paths[i])
+      drv_ws_stat_key_append(sb, fps[i])
+    }
+    drv_sha256_str(sb.to_string())
+  }
+  if extc_p.length() > 0 {
+    if drv_ws_stat_all_stable(world, node.paths) is Some(sfps) {
+      let sk = mk_key(sfps)
+      if fs_read_if_exists(world, extc_p) is Ok(Some(txt)) {
+        let lines = drv_split_lines(txt)
+        if lines.length() == 1 && lines[0] == sk + "\t0" { return Ok(None) }
+      }
+    }
+  }
+  let fd_fps : Array[String] = []
+  for p in node.paths {
+    let (src, fp) = match drv_read_source_with_fd_fp(world, p) {
+      Ok(v) => v
+      Err(e) => return Err("failed to read " + p + ": " + e)
+    }
+    fd_fps.push(fp)
+    if drv_first_extern_c_in_source(p, src) is Some((line, fn_name)) {
+      let rel = pkg_rebase_rel_path(node.dir, p)
+      let shown = if rel.length() > 0 { rel } else { p }
+      let mid = if fn_name.length() > 0 { fn_name + " " } else { "" }
+      return Ok(Some("extern \"C\" fn " + mid + "at " + shown + ":" + line.to_string()))
+    }
+  }
+  if extc_p.length() > 0 && drv_ws_all_stable_fps(fd_fps) {
+    let _ = fs_mkdir_p(world, cache_dir + "/hstat")
+    let _ = drv_write_cas_text_atomic(world, extc_p, mk_key(fd_fps) + "\t0\n")
+  }
+  Ok(None)
+}
+
+///|
 fn drv_collect_unapproved_native_deps(
   world : World,
   ctx : DrvGitCtx,
@@ -8439,6 +8507,7 @@ fn drv_collect_unapproved_native_deps(
   manifest_paths : Array[String],
   manifest_texts : Map[String, String],
   include_test_links : Bool,
+  lazy_err_out~ : Option[Array[String]] = None,
 ) -> Array[DrvNativeDepFinding] {
   let findings : Array[DrvNativeDepFinding] = []
   let auth_dir_canon = drv_canon_dir_cached(world, ctx.canon_memo, drv_parent_dir(authority_mf_path))
@@ -8469,19 +8538,27 @@ fn drv_collect_unapproved_native_deps(
     let pkg_name = node.declared_name
     if drv_str_arr_contains(authority_mf.native_allow_deps, pkg_name) { continue }
     let reasons = pkg_node_link_native_reasons(node, include_test_links)
-    let mut si = 0
-    while si < node.sources.length() && si < node.paths.length() {
-      match drv_first_extern_c_in_source(node.paths[si], node.sources[si]) {
-        Some((line, fn_name)) => {
-          let rel = pkg_rebase_rel_path(node.dir, node.paths[si])
-          let shown = if rel.length() > 0 { rel } else { node.paths[si] }
-          let mid = if fn_name.length() > 0 { fn_name + " " } else { "" }
-          reasons.push("extern \"C\" fn " + mid + "at " + shown + ":" + line.to_string())
-          break
-        }
-        None => ()
+    if node.sources.length() < node.paths.length() {
+      match drv_ws_find_extern_c_lazy(world, node) {
+        Ok(Some(r)) => reasons.push(r)
+        Ok(None) => ()
+        Err(e) => match lazy_err_out { Some(errs) => errs.push(e); None => reasons.push(e) }
       }
-      si = si + 1
+    } else {
+      let mut si = 0
+      while si < node.sources.length() && si < node.paths.length() {
+        match drv_first_extern_c_in_source(node.paths[si], node.sources[si]) {
+          Some((line, fn_name)) => {
+            let rel = pkg_rebase_rel_path(node.dir, node.paths[si])
+            let shown = if rel.length() > 0 { rel } else { node.paths[si] }
+            let mid = if fn_name.length() > 0 { fn_name + " " } else { "" }
+            reasons.push("extern \"C\" fn " + mid + "at " + shown + ":" + line.to_string())
+            break
+          }
+          None => ()
+        }
+        si = si + 1
+      }
     }
     if reasons.length() == 0 { continue }
     if !parsed_nonroot {
@@ -8708,6 +8785,7 @@ fn drv_load_workspace_roots_target(
   active_target : String,
   dev_mode : Int,
   all_ws_members~ : Bool = true,
+  lazy_sources~ : Bool = false,
 ) -> Result[DrvWsLoad, String] {
   drv_load_workspace_core_ex(
     world,
@@ -8723,6 +8801,7 @@ fn drv_load_workspace_roots_target(
     false,
     dev_mode,
     all_ws_members=all_ws_members,
+    lazy_sources=lazy_sources,
   )
 }
 
@@ -8741,6 +8820,7 @@ fn drv_load_workspace_core(
   dev_mode : Int,
   all_ws_members~ : Bool = true,
   enforce_native~ : Bool = true,
+  lazy_sources~ : Bool = false,
 ) -> Result[DrvWsLoad, String] {
   drv_load_workspace_core_ex(
     world,
@@ -8757,6 +8837,7 @@ fn drv_load_workspace_core(
     dev_mode,
     all_ws_members=all_ws_members,
     enforce_native=enforce_native,
+    lazy_sources=lazy_sources,
   )
 }
 
@@ -9927,6 +10008,7 @@ fn drv_load_workspace_core_ex(
   dev_mode : Int,
   all_ws_members~ : Bool = true,
   enforce_native~ : Bool = true,
+  lazy_sources~ : Bool = false,
 ) -> Result[DrvWsLoad, String] {
   let root_mf_path = drv_join_path(drv_normalize_path(root_dir), "pion.toml")
   if !fs_exists(world, root_mf_path) {
@@ -10242,6 +10324,7 @@ fn drv_load_workspace_core_ex(
       dir_snapshots,
       no_write_lock,
       false,
+      lazy_sources=lazy_sources,
     )
   }
   if explicit_roots.length() > 0 {
@@ -10312,6 +10395,7 @@ fn drv_load_workspace_core_ex(
       dir_snapshots,
       no_write_lock,
       true,
+      lazy_sources=lazy_sources,
     )
     ctx.load_chain.clear()
     match edges {
@@ -10343,6 +10427,7 @@ fn drv_load_workspace_core_ex(
     Some(ws) => (ws.manifest, drv_normalize_path(drv_join_path(ws.root_dir, "pion.toml")))
     None => (root_mf, drv_normalize_path(root_mf_path))
   }
+  let lazy_native_errs : Array[String] = []
   let native_deps_requiring_approval = drv_collect_unapproved_native_deps(
     world,
     ctx,
@@ -10352,7 +10437,9 @@ fn drv_load_workspace_core_ex(
     manifest_paths,
     manifest_texts,
     dev_mode > 0,
+    lazy_err_out=Some(lazy_native_errs),
   )
+  if lazy_native_errs.length() > 0 { return Err(lazy_native_errs[0]) }
   if enforce_native && native_deps_requiring_approval.length() > 0 {
     return Err(drv_format_native_denied_error(native_deps_requiring_approval))
   }
