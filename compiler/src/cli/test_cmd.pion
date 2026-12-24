@@ -1252,9 +1252,9 @@ fn drv_test_exec(argv : Array[String], env : String, capture : Bool) -> (Int, Re
 ///|
 /// `pion_cli_exec_env` (stdin on the null device, NUL-separated environment
 /// edits `env`) with capture `mode` 0 (inherit stdout and stderr), 1 (capture
-/// stdout), 2 (capture stdout and stderr together, 8 KiB cap) or 3 (capture
-/// stdout unbounded and redirect stderr to the null device): the exit code and
-/// the captured text.
+/// stdout), 2 (capture stdout and stderr together, 8 KiB cap), 3 (capture
+/// stdout unbounded and redirect stderr to the null device) or 6 (mode 2, all of
+/// it also written to stderr as it comes): the exit code and the captured text.
 fn drv_exec_env(argv : Array[String], env : String, mode : Int) -> (Int, String) {
   let ab = drv_nul_blob(argv)
   let ap = unsafe { str_data_ptr(ab) }
@@ -7648,16 +7648,18 @@ fn drv_test_cstub_collect(world : World, plan : DrvWsCstubPlan, rcs : Array[Int]
     mi = mi + 1
   }
   let mut detail = ""
-  if quiet {
-    if first_fail >= 0 {
-      let out = match fs_read(world, drv_ws_cstub_out_path(plan.stage_dir, first_fail)) {
-        Ok(t) => t
-        Err(_) => ""
-      }
-      // The runner ran it quiet (`QUIET`): this is exactly what
-      // `drv_exec_tool` would have captured.
-      detail = drv_tool_output_excerpt(out)
+  let echo = !quiet && DRV_TOOL_ECHO.load() != 0
+  if (quiet || echo) && first_fail >= 0 {
+    let out = match fs_read(world, drv_ws_cstub_out_path(plan.stage_dir, first_fail)) {
+      Ok(t) => t
+      Err(_) => ""
     }
+    // Run quiet (`QUIET`), this is exactly what `drv_exec_tool` would have
+    // captured; else the log is whole and is cut to the same length.
+    detail = drv_tool_output_excerpt(if out.length() > 8193 { slice_str(out, 0, 8193) } else { out })
+    if echo { detail = drv_tool_err_report_only(detail) }
+  }
+  if quiet {
     mi = 0
     while mi < nm {
       let _ = fs_remove(world, drv_ws_cstub_out_path(plan.stage_dir, mi))
@@ -7761,18 +7763,23 @@ fn drv_test_cstub_overlap_abort(
 
 ///|
 fn drv_test_fail(world : World, as_json : Bool, msg0 : String, reach~ : Bool = false) -> Int {
-  let msg = if msg0.length() == 0 { "internal error: a step of `pionc test` failed without a message" } else { msg0 }
-  if as_json {
+  let msg = if msg0.length() == 0 { "internal error: a step of `pionc test` failed without a message" } else { drv_tool_err_view(msg0, true) }
+  let (report, report_reach) = DRV_TEST_REPORT.with_lock(fn(r : DrvTestReport) -> (Bool, Bool) { (r.path.length() > 0, r.reach) })
+  if as_json || report {
     let doc = if drv_starts_with(msg, "{\"ok\":") || drv_starts_with(msg, "{\"diagnostics\":") {
       msg
     } else {
       "{\"ok\":false," + drv_json_err_fields(msg) + "}"
     }
-    io_println(
-      world,
-      if reach { drv_json_with_reach_snapshot(doc, "reach snapshot not written: the run did not complete") } else { doc },
-    )
-  } else if drv_starts_with(msg, "error:") || drv_starts_with(msg, "{") {
+    let doc = if reach || report_reach { drv_json_with_reach_snapshot(doc, "reach snapshot not written: the run did not complete") } else { doc }
+    drv_test_report_keep(doc)
+    if as_json {
+      io_println(world, doc)
+      return 1
+    }
+  }
+  let msg = if msg0.length() == 0 { msg } else { drv_tool_err_view(msg0, false) }
+  if drv_starts_with(msg, "error:") || drv_starts_with(msg, "{") {
     io_eprintln(world, msg)
   } else {
     io_eprintln(world, drv_err_text(msg))
@@ -11158,6 +11165,8 @@ fn drv_run_tests_cmd(
   }
   if n_manifest == targets.length() {
     let write_reach = reach_opts.write_path.length() > 0
+    let reporting = drv_test_report_path().length() > 0
+    DRV_TEST_REPORT.with_lock(fn(r : DrvTestReport) -> Unit { r.reach = write_reach })
     // Ends the run on an error that leaves no report.
     let run_fail = fn(msg : String) -> Int { drv_test_fail(world, as_json, msg, reach=write_reach) }
     let eff_manifest_dirs : Array[String] = []
@@ -11601,6 +11610,8 @@ fn drv_run_tests_cmd(
     // (CAS, pinned for this run) and export it before any test process starts.
     let test_bins : Array[(String, String, String, String)] = []
     let test_env : Map[String, String] = Map([])
+    // As under `--json`, its tools keep this process's stdio.
+    drv_test_report_echo(false)
     match drv_test_envs(world, ws_loads, prep_dirs, release, jobs, active_target, cli_libs, locked, offline, pin, test_bins, test_env, prebuilts) {
       Err(e) => {
         drv_remove_temp_files(world, prep_temp_ssas)
@@ -11609,6 +11620,7 @@ fn drv_run_tests_cmd(
       }
       Ok(_) => ()
     }
+    drv_test_report_echo(!as_json)
     // Phase 2: bucket all prepared packages in O(S + P) by original CLI target
     // slot before starting any test execution, so both `--jobs 1` execution
     // order and text / `--json` reporting strictly follow the CLI argument order.
@@ -12125,30 +12137,30 @@ fn drv_run_tests_cmd(
     }
     if no_run {
       write_diag_test()
-      if as_json {
+      if as_json || reporting {
         let wasm_rt = if is_wasm { drv_resolve_existing_wasm_rt(world) } else { "" }
-        io_println(
-          world,
-          with_reach(drv_json_with_selection(
-            drv_json_with_test_bins(
-              drv_json_with_stub_fallbacks(
-                drv_format_test_norun_json(
-                  active_target,
-                  release,
-                  wasm_rt,
-                  all_tested,
-                  built_bins,
-                  total_deps_skipped,
-                  test_env,
-                ),
-                stub_fallbacks.length(),
+        let doc = with_reach(drv_json_with_selection(
+          drv_json_with_test_bins(
+            drv_json_with_stub_fallbacks(
+              drv_format_test_norun_json(
+                active_target,
+                release,
+                wasm_rt,
+                all_tested,
+                built_bins,
+                total_deps_skipped,
+                test_env,
               ),
-              test_bins,
+              stub_fallbacks.length(),
             ),
-            selection_json,
-          )),
-        )
-      } else {
+            test_bins,
+          ),
+          selection_json,
+        ))
+        drv_test_report_keep(doc)
+        if as_json { io_println(world, doc) }
+      }
+      if !as_json {
         drv_print_test_norun_text(world, built_bins, total_deps_skipped, true, test_env)
       }
       return unwritten_rc
@@ -12171,30 +12183,31 @@ fn drv_run_tests_cmd(
       return run_fail(drv_test_filter_error(filters, all_tested, counts.discovered, prep_src_paths))
     }
     let filtered_out = if has_filter { counts.discovered - counts.matched } else { -1 }
-    if as_json {
-      write_diag_test()
+    if as_json || reporting {
       let base_json = format_runner_test_report_json(
         all_tested, all_pkgs, all_names, all_oks, total_deps_skipped, all_outputs,
         timings, all_dur_us, ws_phase_ms[0], ws_phase_ms[1],
         iso_kind, iso_prior, iso_ms, workspace=true, iso_prior_names=iso_prior_names, iso_err=iso_err,
       )
-      io_println(
-        world,
-        with_reach(drv_json_with_selection(
-          drv_json_with_test_bins(
-            drv_json_with_stub_fallbacks(
-              drv_json_with_filtered_out(
-                base_json,
-                filtered_out,
-              ),
-              stub_fallbacks.length(),
+      let doc = with_reach(drv_json_with_selection(
+        drv_json_with_test_bins(
+          drv_json_with_stub_fallbacks(
+            drv_json_with_filtered_out(
+              base_json,
+              filtered_out,
             ),
-            test_bins,
+            stub_fallbacks.length(),
           ),
-          selection_json,
-        )),
-      )
-      return if all_tests_passed { unwritten_rc } else { 1 }
+          test_bins,
+        ),
+        selection_json,
+      ))
+      drv_test_report_keep(doc)
+      if as_json {
+        write_diag_test()
+        io_println(world, doc)
+        return if all_tests_passed { unwritten_rc } else { 1 }
+      }
     }
     if had_prep_err && all_pkgs.length() == 0 {
       return 1
@@ -12248,6 +12261,7 @@ fn drv_run_tests_cmd(
   let single_inputs_incomplete = !drv_target_is_wasm(active_target) &&
     drv_link_opts_has_external_inputs(world, active_target, single_link_opts)
   let single_protected_inputs : Array[String] = []
+  let reporting = drv_test_report_path().length() > 0
   if (no_run && out_bin_arg.length() > 0) || streaming {
     let mut lpi = 0
     while lpi < loaded.paths.length() {
@@ -12298,6 +12312,8 @@ fn drv_run_tests_cmd(
   if streaming {
     let root = drv_embed_env_manifestless(world, targets, false, defines, false).dir
     drv_reach_collect_embed_inputs(world, root, t_embed, single_protected_inputs)
+  }
+  if streaming {
     match drv_events_path(world, events_path, active_target, single_protected_inputs, single_inputs_incomplete, false) {
       Err(e) => return drv_test_fail(world, as_json, e)
       Ok(_) => ()
@@ -12522,17 +12538,17 @@ fn drv_run_tests_cmd(
       }
       drv_remove_temp_files(world, single_ephemeral_bins)
       drv_cas_post_run_evict(world, cache_dir, pin, keep_keys)
-      if as_json {
+      if as_json || reporting {
         let wasm_rt = if drv_target_is_wasm(active_target) {
           drv_resolve_existing_wasm_rt(world)
         } else {
           ""
         }
-        io_println(
-          world,
-          drv_format_test_norun_json(active_target, release, wasm_rt, [], built_bins, 0, Map([])),
-        )
-      } else {
+        let doc = drv_format_test_norun_json(active_target, release, wasm_rt, [], built_bins, 0, Map([]))
+        drv_test_report_keep(doc)
+        if as_json { io_println(world, doc) }
+      }
+      if !as_json {
         drv_print_test_norun_text(world, built_bins, 0, true, Map([]))
       }
       return 0
@@ -12556,29 +12572,33 @@ fn drv_run_tests_cmd(
       }
     }
     drv_cas_post_run_evict(world, cache_dir, pin, keep_keys)
-    if as_json {
+    if as_json || reporting {
       let wasm_rt = if drv_target_is_wasm(active_target) {
         drv_resolve_existing_wasm_rt(world)
       } else {
         ""
       }
-      io_println(
-        world,
-        drv_format_test_norun_json(active_target, release, wasm_rt, [], built_bins, 0, Map([])),
-      )
-    } else {
+      let doc = drv_format_test_norun_json(active_target, release, wasm_rt, [], built_bins, 0, Map([]))
+      drv_test_report_keep(doc)
+      if as_json { io_println(world, doc) }
+    }
+    if !as_json {
       drv_print_test_norun_text(world, built_bins, 0, true, Map([]))
     }
     return 0
   }
   drv_cas_post_run_evict(world, cache_dir, pin, [])
-  if as_json {
+  if as_json || reporting {
     let base_json = format_runner_test_report_json(
       [], [], out_names, out_oks, 0, out_outputs,
       timings, out_dur_us, single_phase_ms[0], single_phase_ms[1],
       iso_kind, iso_prior, iso_ms, workspace=false, iso_prior_names=iso_prior_names, iso_err=iso_err,
     )
-    io_println(world, drv_json_with_filtered_out(base_json, filtered_out))
+    let doc = drv_json_with_filtered_out(base_json, filtered_out)
+    drv_test_report_keep(doc)
+    if as_json { io_println(world, doc) }
+  }
+  if as_json {
     let mut fi = 0
     while fi < out_oks.length() {
       if !out_oks[fi] {

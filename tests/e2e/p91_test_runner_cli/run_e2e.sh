@@ -1147,6 +1147,7 @@ finally:
 PYEOF
 echo "(f) parallel C stub FIFO overlap + timeout + link order + lstat + no-rm PATH + same-key race -> OK"
   python3 -S "$SCRIPT_DIR/events.py" "$PIONC"
+  python3 -S "$SCRIPT_DIR/report.py" "$PIONC"
 }
 (
   TMP_DIR="$FIX_DIR/s1"
