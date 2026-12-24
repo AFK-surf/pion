@@ -1936,9 +1936,10 @@ All symbols use `pion_` prefix and C calling convention (`arm64_apple` / `amd64_
   POSIX: a `pthread_key_t` created once on first registration (`pthread_once`;
   a failed `pthread_key_create` / `pthread_setspecific` aborts);
   Windows: a PE TLS callback in `.CRT$XLB` on `DLL_THREAD_DETACH`, which runs only on the exiting OS thread (never for fibers).)
-- Biased-RC tids come from a 64-bit counter (`g_next_tid`) and are never reused: the thread that would get a tid above `0x7FFFFFFF` aborts with `tid exhausted` (`pion_once_call` also stores `tid + 2` in 32 bits).
+- Biased-RC tids come from a 64-bit counter (`g_next_tid`) and are never reused: the thread that would get a tid above `0x7FFFFFFF` aborts with `tid exhausted`.
 - `void  pion_once_call(uint32_t *guard, void (*init_fn)(void));` (thread-safe, same-thread-reentrant one-time initializer used by native module/unit constant init guards;
-  state `0` = uninitialized, `1` = done, `tid + 2` = initializing on that thread;
+  state `0` = uninitialized, `1` = done, `2` = initializing;
+  a thread knows the initializers it is running itself from a list in its thread-local state, not from its tid, which is `1` on every thread before `pion_enter_mt()`, so other threads wait for the initializer also when the host broke the rule above and entered unmarked exports together;
   module constant initializers must not spawn another thread that re-enters an exported entry point of the same package while initialization is in progress.)
 - `void  pion_rc_freeze(void *obj);` (promotes `owner_tid` to 0 and moves `local_rc` into `shared_rc` before crossing thread boundary;
   recursively freezes `Map` keys/values, `Array` object/flat-struct elements, `PION_FLAG_DROP_MASK` RC slots via `pion_slots_foreach`, `PION_FLAG_DROP_OPS` values via `((const PionTypeOps *)hdr->drop_fn)->freeze(obj)`, and legacy `PION_FLAG_CLO_FREEZE` closures)

@@ -613,4 +613,58 @@ if [ "$REENT_OUT" != "unit_reent_ok ping=7 y=142" ]; then
   exit 1
 fi
 
+# 5. Host threads that enter unmarked exports together without pion_enter_mt():
+#    every thread has tid 1 there, and still all but one must wait for the
+#    constant initializer instead of reading constants it has not stored yet.
+echo "--- [5] 8 host threads share the first entry without pion_enter_mt() ---"
+cat > "$TMP_DIR/first.pion" <<'EOF'
+fn slow(n : Int) -> Int {
+  let mut x = 1
+  for i in 0..<n { x = (x * 31 + i) % 1000003 }
+  x + 1
+}
+
+let num : Int = slow(20000)
+let text : String = "v" + slow(20000).to_string()
+
+pub extern "C" fn first_num() -> Int { num }
+
+pub extern "C" fn first_len() -> Int { text.length() }
+EOF
+cat > "$TMP_DIR/first_host.c" <<'EOF'
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdint.h>
+#include <stdio.h>
+extern int32_t first_num(void), first_len(void);
+static atomic_int ready;
+static int32_t got[8][2];
+static void *run(void *p) {
+    int32_t *g = (int32_t *)p;
+    atomic_fetch_add(&ready, 1);
+    while (atomic_load(&ready) < 8) {}
+    g[0] = first_num();
+    g[1] = first_len();
+    return NULL;
+}
+int main(void) {
+    pthread_t t[8];
+    int bad = 0;
+    for (int i = 0; i < 8; i++) if (pthread_create(&t[i], NULL, run, got[i])) return 2;
+    for (int i = 0; i < 8; i++) pthread_join(t[i], NULL);
+    for (int i = 0; i < 8; i++) bad += got[i][0] != first_num() || got[i][1] != first_len();
+    printf("bad=%d\n", bad);
+    return 0;
+}
+EOF
+PION_CACHE_DIR="$CAS_DIR/first" "$PIONC" build --release --no-main --emit-obj "$TMP_DIR/first.o" "$TMP_DIR/first.pion" >/dev/null
+"$CC_BIN" -O2 "$TMP_DIR/first_host.c" "$TMP_DIR/first.o" "$RT_NATIVE" -lm -lpthread -o "$TMP_DIR/first_host"
+i=0
+while [ "$i" -lt 20 ]; do
+  OUT="$("$TMP_DIR/first_host")" || OUT="exit $?"
+  [ "$OUT" = "bad=0" ] || { echo "FAIL: shared first entry, run $i: $OUT" >&2; exit 1; }
+  i=$((i + 1))
+done
+echo "  shared first entry: OK (20 processes)"
+
 echo "=== P87 ALL PASSED ==="
