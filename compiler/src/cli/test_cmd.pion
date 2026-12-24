@@ -15,6 +15,9 @@ struct DrvTestJob {
   cached_bin : String
   test_src_key : String
   names : Array[String]
+  /// Per test index: its source file, relative to the package directory (as
+  /// loaded when there is no manifest).
+  files : Array[String]
   run_idx : Array[Int]
   /// Indices served from `testres/` (cached pure-test passes): never linked or
   /// run, reported as passes in test order among `run_idx`.
@@ -38,6 +41,9 @@ struct DrvTestMeta {
   /// (`testbin/<okey>.o`); the binary is relinked from it by content.
   okey : String
   names : Array[String]
+  /// Per test index: its source file, relative to the package directory (as
+  /// loaded when there is no manifest).
+  files : Array[String]
 }
 
 ///|
@@ -68,6 +74,7 @@ fn drv_test_job(
   ssa_path : String,
   test_src_key : String,
   names : Array[String],
+  files : Array[String],
   run_idx : Array[Int],
 ) -> Result[DrvTestJob, String] {
   let (job_objs, job_keys) = drv_embed_link_inputs(world, cache_dir, qbe_target, apple_tools, "", [embed], Some(pin), deps.dep_objs, deps.dep_obj_keys)?
@@ -80,6 +87,7 @@ fn drv_test_job(
     cached_bin: "",
     test_src_key: test_src_key,
     names: names,
+    files: files,
     run_idx: run_idx,
     cached_idx: [],
     testres_keys: [],
@@ -128,6 +136,9 @@ fn drv_testmeta_escape(s : String) -> String {
 
 ///|
 fn drv_testmeta_unescape(s : String) -> Option[String] {
+  if drv_find_substr(s, "\\", 0) < 0 {
+    return Some(s)
+  }
   let sb = StringBuilder()
   let mut i = 0
   let n = s.length()
@@ -159,65 +170,104 @@ fn drv_testmeta_unescape(s : String) -> Option[String] {
 }
 
 ///|
-fn drv_testmeta_format(okey : String, tnames : Array[String]) -> String {
+/// The start of a `testmeta` entry's first line, before `NONE` or the test
+/// object key. A compiler that knows another format reads the whole line as an
+/// object key, finds it malformed and misses.
+let DRV_TESTMETA_HEAD : String = "testmeta-v2 "
+
+///|
+/// A `testmeta` entry: the head line, then the tests in index order, each run
+/// of tests of one source file under a `<count> <file>` line, then a digest of
+/// the key and all lines above (`drv_testmeta_digest`). `files` holds paths
+/// relative to the package directory (the key hashes the same ones), so a
+/// workspace checked out elsewhere reads the entry unchanged.
+fn drv_testmeta_format(test_src_key : String, okey : String, tnames : Array[String], files : Array[String]) -> String {
   let sb = StringBuilder()
+  sb.write_string(DRV_TESTMETA_HEAD)
   sb.write_string(okey)
   sb.write_char('\n')
   let mut i = 0
   while i < tnames.length() {
-    sb.write_string(drv_testmeta_escape(tnames[i]))
+    let mut end = i + 1
+    while end < tnames.length() && files[end] == files[i] {
+      end = end + 1
+    }
+    sb.write_string((end - i).to_string())
+    sb.write_char(' ')
+    sb.write_string(drv_testmeta_escape(files[i]))
     sb.write_char('\n')
-    i = i + 1
+    while i < end {
+      sb.write_string(drv_testmeta_escape(tnames[i]))
+      sb.write_char('\n')
+      i = i + 1
+    }
   }
-  sb.to_string()
+  let body = sb.to_string()
+  body + drv_testmeta_digest(test_src_key, body) + "\n"
 }
 
 ///|
-fn drv_testmeta_parse(txt : String) -> Option[DrvTestMeta] {
-  if txt.length() == 0 {
+/// The last line of the `testmeta` entry of `test_src_key` whose other lines
+/// are `body`: an entry damaged, cut short or stored under another key would
+/// otherwise drop tests from a run without a trace.
+fn drv_testmeta_digest(test_src_key : String, body : String) -> String {
+  drv_sha256_str(test_src_key + "\n" + body)
+}
+
+///|
+/// Reads the `testmeta` entry of `test_src_key`; `None` (a miss) for any other
+/// format, or when the digest does not match.
+fn drv_testmeta_parse(test_src_key : String, txt : String) -> Option[DrvTestMeta] {
+  // `<body><64 hex>\n`
+  let cut = txt.length() - 65
+  if cut <= 0 || !drv_starts_with(txt, DRV_TESTMETA_HEAD) {
     return None
   }
-  let raw_lines = drv_split_char(txt, 10)
-  let mut nlines = raw_lines.length()
-  if nlines > 0 && raw_lines[nlines - 1].length() == 0 {
-    nlines = nlines - 1
-  }
-  if nlines == 0 {
+  let body = slice_str(txt, 0, cut)
+  if slice_str(txt, cut, txt.length()) != drv_testmeta_digest(test_src_key, body) + "\n" {
     return None
   }
-  let mut head = raw_lines[0]
-  if head.length() > 0 && str_code_at(head, head.length() - 1) == 13 {
-    head = slice_str(head, 0, head.length() - 1)
-  }
-  if head.length() == 0 {
+  let lines = drv_split_char(body, 10)
+  let nlines = lines.length() - 1
+  if nlines < 1 || lines[nlines].length() > 0 {
     return None
   }
-  if head == "NONE" {
-    if nlines != 1 {
-      return None
-    }
-    return Some(DrvTestMeta::{ okey: "NONE", names: [] })
+  let okey = slice_str(lines[0], DRV_TESTMETA_HEAD.length(), lines[0].length())
+  if okey == "NONE" {
+    return if nlines == 1 { Some(DrvTestMeta::{ okey: okey, names: [], files: [] }) } else { None }
   }
-  if !cas_is_safe_key("testbin:" + head + ".o") {
-    return None
-  }
-  if nlines < 2 {
+  if nlines < 3 || !cas_is_safe_key("testbin:" + okey + ".o") {
     return None
   }
   let names : Array[String] = []
+  let files : Array[String] = []
   let mut i = 1
   while i < nlines {
-    let mut line = raw_lines[i]
-    if line.length() > 0 && str_code_at(line, line.length() - 1) == 13 {
-      line = slice_str(line, 0, line.length() - 1)
+    let sp = drv_find_substr(lines[i], " ", 0)
+    if sp <= 0 {
+      return None
     }
-    match drv_testmeta_unescape(line) {
-      Some(nm) => names.push(nm)
+    let digits = slice_str(lines[i], 0, sp)
+    let count = drv_parse_nonneg_decimal(digits)
+    if count <= 0 || count >= nlines - i || digits != count.to_string() {
+      return None
+    }
+    let file = match drv_testmeta_unescape(slice_str(lines[i], sp + 1, lines[i].length())) {
+      Some(f) => f
       None => return None
     }
+    let end = i + 1 + count
     i = i + 1
+    while i < end {
+      match drv_testmeta_unescape(lines[i]) {
+        Some(nm) => names.push(nm)
+        None => return None
+      }
+      files.push(file)
+      i = i + 1
+    }
   }
-  Some(DrvTestMeta::{ okey: head, names: names })
+  Some(DrvTestMeta::{ okey: okey, names: names, files: files })
 }
 
 ///|
@@ -227,6 +277,7 @@ fn drv_write_testmeta_entry(
   test_src_key : String,
   okey : String,
   tnames : Array[String],
+  files : Array[String],
   pin : DrvCasPinSession,
   out_keys : Array[String],
   out_sizes : Array[Int64],
@@ -238,7 +289,7 @@ fn drv_write_testmeta_entry(
   let _ = fs_mkdir_p(world, tm_dir)
   let meta_file = test_src_key + ".tsv"
   let meta_path = tm_dir + "/" + meta_file
-  let body = drv_testmeta_format(okey, tnames)
+  let body = drv_testmeta_format(test_src_key, okey, tnames, files)
   if drv_write_cas_text_atomic(world, meta_path, body) {
     let tkey = "testmeta:" + meta_file
     drv_cas_pin_add(pin, tkey)
@@ -411,7 +462,7 @@ fn drv_compute_test_src_key(
   prof_mask~ : Int = 0,
 ) -> String {
   let sb = StringBuilder()
-  drv_hash_field(sb, "testsrc_v6")
+  drv_hash_field(sb, "testsrc_v7")
   if release {
     drv_hash_field(sb, "rel")
   }
@@ -500,27 +551,35 @@ fn drv_join_char(parts : Array[String], sep : String) -> String {
 }
 
 ///|
-/// Names of the `test "..."` blocks of `pkg`, in emission order (the index a
-/// test binary takes as its argument).
-fn drv_test_names(pkg : Package) -> Array[String] {
-  let out : Array[String] = []
-  let mut fi = 0
-  while fi < pkg.files.length() {
-    let f = pkg.files[fi]
-    let mut di = 0
-    while di < f.decls.length() {
-      match f.decls[di] {
+/// The package's tests in index order: their names and, per test, its source
+/// file as `rel` renders the path it was loaded from.
+fn drv_test_list(pkg : Package, rel : (String) -> String) -> (Array[String], Array[String]) {
+  let names : Array[String] = []
+  let files : Array[String] = []
+  for f in pkg.files {
+    let mut file = ""
+    for d in f.decls {
+      match d {
         DTest(td) =>
           if !td.is_bench {
-            out.push(td.name)
+            if file.length() == 0 {
+              file = rel(f.path)
+            }
+            names.push(td.name)
+            files.push(file)
           }
         _ => ()
       }
-      di = di + 1
     }
-    fi = fi + 1
   }
-  out
+  (names, files)
+}
+
+///|
+/// `path` relative to its package directory `dir`, with `/` separators.
+fn drv_test_rel_path(dir : String, path : String) -> String {
+  let rel = pkg_rebase_rel_path(dir, path)
+  if (unsafe { c_cli_is_windows() }) != 0 { drv_cstub_replace_backslash(rel) } else { rel }
 }
 
 ///|
@@ -1845,6 +1904,7 @@ struct DrvTestBuiltBin {
   pkg_dir : String
   binary : String
   tests : Array[String]
+  files : Array[String]
   selected : Array[Int]
 }
 
@@ -1907,6 +1967,15 @@ fn drv_format_test_norun_json(
       }
       sb.write_string(json_quote(item.tests[ti]))
       ti = ti + 1
+    }
+    sb.write_string("],\"files\":[")
+    let mut fi = 0
+    while fi < item.files.length() {
+      if fi > 0 {
+        sb.write_string(",")
+      }
+      sb.write_string(json_quote(item.files[fi]))
+      fi = fi + 1
     }
     sb.write_string("],\"selected\":[")
     let mut si = 0
@@ -2348,6 +2417,7 @@ fn drv_publish_test_norun_out(
         pkg_dir: built[0].pkg_dir,
         binary: drv_manifest_abs_path(world, final_path),
         tests: built[0].tests,
+        files: built[0].files,
         selected: built[0].selected,
       }
       Ok(())
@@ -3173,7 +3243,7 @@ fn drv_exec_test_jobs(
       if job.test_src_key.length() > 0 {
         let no_keys : Array[String] = []
         let no_sizes : Array[Int64] = []
-        drv_write_testmeta_entry(world, cache_dir, job.test_src_key, okey, job.names, pin, no_keys, no_sizes)
+        drv_write_testmeta_entry(world, cache_dir, job.test_src_key, okey, job.names, job.files, pin, no_keys, no_sizes)
       }
     } else {
       if !obj_hit && has_single_obj {
@@ -3547,7 +3617,7 @@ fn drv_exec_test_jobs(
         let _ = fs_mkdir_p(world, tm_dir)
         let final_p = tm_dir + "/" + job.test_src_key + ".tsv"
         let stage_p = drv_tmp_path(final_p, drv_tmp_tag(world, job.test_src_key + "_" + j.to_string()))
-        if drv_write_cas_text_atomic(world, stage_p, drv_testmeta_format(okey, job.names)) {
+        if drv_write_cas_text_atomic(world, stage_p, drv_testmeta_format(job.test_src_key, okey, job.names, job.files)) {
           meta_stage = stage_p
           meta_final = final_p
           meta_stages.push(stage_p)
@@ -4529,6 +4599,7 @@ fn drv_exec_test_jobs(
           pending_meta_keys[mi],
           pending_meta_okeys[mi],
           jobs_list[mj].names,
+          jobs_list[mj].files,
           pin,
           meta_keys,
           meta_sizes,
@@ -4567,6 +4638,7 @@ fn drv_exec_test_jobs(
           pkg_dir: jobs_list[nj].pkg_dir,
           binary: drv_manifest_abs_path(world, bins[nj]),
           tests: jobs_list[nj].names,
+          files: jobs_list[nj].files,
           selected: jobs_list[nj].run_idx,
         })
         if !use_priv_tb {
@@ -7646,6 +7718,9 @@ struct DrvWasmTestJob {
   pkg_dir : String
   ssa_units : Array[String]
   names : Array[String]
+  /// Per test index: its source file, relative to the package directory (as
+  /// loaded when there is no manifest).
+  files : Array[String]
   run_idx : Array[Int]
   /// Compile-time blob bytes by data symbol (`wasm_add_embed_blobs`).
   embed_blobs : Map[String, String]
@@ -7827,6 +7902,7 @@ fn drv_exec_wasm_test_units(
   pkg_dir : String,
   ssa_units : Array[String],
   tnames : Array[String],
+  files : Array[String],
   run_idx : Array[Int],
   jobs : Int,
   isolate : Bool,
@@ -7930,6 +8006,7 @@ fn drv_exec_wasm_test_units(
       pkg_dir: pkg_dir,
       binary: drv_manifest_abs_path(world, active_wasm_path),
       tests: tnames,
+      files: files,
       selected: run_idx,
     })
     if no_run && !use_priv_tb {
@@ -8855,7 +8932,7 @@ fn drv_prepare_ws_tests_loaded(
       local_tested.push(node.declared_name)
       local_dirs.push(node.dir)
       local_slots.push(selected_slots[si])
-      let tnames = drv_test_names(cr.pkg)
+      let (tnames, tfiles) = drv_test_list(cr.pkg, fn(p : String) -> String { drv_test_rel_path(node.dir, p) })
       let run_idx = drv_filter_tests(tnames, filters)
       drv_add_test_counts(counts, tnames.length(), run_idx.length())
       let tres = match drv_embed_compile(world, cache_dir, "", "", t_res0) {
@@ -8881,6 +8958,7 @@ fn drv_prepare_ws_tests_loaded(
           pkg_dir: node.dir,
           ssa_units: ssa_units,
           names: tnames,
+          files: tfiles,
           run_idx: run_idx,
           embed_blobs: job_blobs,
         }))
@@ -9414,7 +9492,7 @@ fn drv_prepare_ws_tests_loaded(
     if !verify_mono_canon && pin.lock_handle >= 0L && drv_is_nonempty_regular_file(world, meta_path) {
       match fs_read(world, meta_path) {
         Ok(meta_txt) =>
-        match drv_testmeta_parse(meta_txt) {
+        match drv_testmeta_parse(test_src_key, meta_txt) {
           Some(meta) =>
           if meta.okey == "NONE" {
             parsed_meta = Some(meta)
@@ -9575,7 +9653,7 @@ fn drv_prepare_ws_tests_loaded(
               }
               if run_idx.length() > 0 {
                 job_slots[si] = Some(
-                  drv_test_job(world, cache_dir, qbe_target, apple_tools, pin, node, sel_deps[si], sel_embed[si], meta.okey, "", "", meta.names, run_idx)?,
+                  drv_test_job(world, cache_dir, qbe_target, apple_tools, pin, node, sel_deps[si], sel_embed[si], meta.okey, "", "", meta.names, meta.files, run_idx)?,
                 )
               }
             }
@@ -9701,6 +9779,7 @@ fn drv_prepare_ws_tests_loaded(
           drv_embed_env_pack(drv_embed_env_node(world, node)),
           embed_res_pack(sel_embed[cur_si]),
           if sel_need_reach[cur_si] { "1" } else { "0" },
+          node.dir,
         ]),
       )
       moi = moi + 1
@@ -9808,6 +9887,7 @@ fn drv_prepare_ws_tests_loaded(
             let w_env = wf[17]
             let w_pre = embed_res_unpack(wf[18])
             let w_want_reach = wf[19] == "1"
+            let pkg_dir = wf[20]
             let imports : Array[ImportedPkg] = []
             let mut stub_unloadable = false
             let mut di = 0
@@ -9935,7 +10015,7 @@ fn drv_prepare_ws_tests_loaded(
             } else {
               cr.tc.pkg_root = pkg_root
               cr.tc.pkg_cwd = ws_pkg_cwd
-              let tnames = drv_test_names(cr.pkg)
+              let (tnames, tfiles) = drv_test_list(cr.pkg, fn(p : String) -> String { drv_test_rel_path(pkg_dir, p) })
               let run_idx = drv_filter_tests(tnames, flt)
               let (w_tkey, w_res, w_err) = match drv_embed_compile(world, w_cache_dir, w_k0, w_key, w_res0) {
                 Err(e) => (w_key, embed_resolved_empty(), e)
@@ -9992,6 +10072,7 @@ fn drv_prepare_ws_tests_loaded(
                       w_tkey,
                       embed_res_pack(w_res),
                       drv_pack_str_list(drv_imports_from_sources(imports)),
+                      drv_pack_str_list(tfiles),
                     ]),
                   )
                 }
@@ -10067,8 +10148,9 @@ fn drv_prepare_ws_tests_loaded(
       } else if rf.length() >= 4 && rf[1] == "N" {
         drv_add_test_counts(counts, drv_parse_nonneg_decimal(rf[3]), 0)
         sel_embed[cur_si] = embed_res_unpack(rf[2])
-      } else if rf.length() >= 9 && rf[1] == "O" {
+      } else if rf.length() >= 10 && rf[1] == "O" {
         let tnames = drv_unpack_str_list(rf[2])
+        let tfiles = drv_unpack_str_list(rf[9])
         let run_idx = drv_unpack_int_list(rf[3])
         drv_add_test_counts(counts, tnames.length(), run_idx.length())
         let okey = rf[4]
@@ -10098,7 +10180,7 @@ fn drv_prepare_ws_tests_loaded(
         let meta_key = drv_test_meta_key(world, trace, node.declared_name, miss_src_keys[mi], fallbacks, out_stub_fallbacks)
         let w_emb = embed_res_unpack(rf[7])
         sel_embed[cur_si] = w_emb
-        match drv_test_job(world, cache_dir, qbe_target, apple_tools, pin, node, miss_deps[mi], w_emb, okey, spath, meta_key, tnames, run_idx) {
+        match drv_test_job(world, cache_dir, qbe_target, apple_tools, pin, node, miss_deps[mi], w_emb, okey, spath, meta_key, tnames, tfiles, run_idx) {
           Err(e) => {
             drv_remove_temp_files(world, created_ssas)
             return Err(e)
@@ -10179,7 +10261,7 @@ fn drv_prepare_ws_tests_loaded(
       }
       miss_src_keys[mi] = t_key
       sel_embed[cur_si] = t_res
-      let tnames = drv_test_names(cr.pkg)
+      let (tnames, tfiles) = drv_test_list(cr.pkg, fn(p : String) -> String { drv_test_rel_path(node.dir, p) })
       let run_idx = drv_filter_tests(tnames, filters)
       drv_add_test_counts(counts, tnames.length(), run_idx.length())
       let meta_key = drv_test_meta_key(world, trace, node.declared_name, miss_src_keys[mi], fallbacks, out_stub_fallbacks)
@@ -10272,7 +10354,7 @@ fn drv_prepare_ws_tests_loaded(
           return Err("failed to write test ssa: " + spath)
         }
         created_ssas.push(spath)
-        match drv_test_job(world, cache_dir, qbe_target, apple_tools, pin, node, miss_deps[mi], t_res, okey, spath, meta_key, tnames, run_idx) {
+        match drv_test_job(world, cache_dir, qbe_target, apple_tools, pin, node, miss_deps[mi], t_res, okey, spath, meta_key, tnames, tfiles, run_idx) {
           Err(e) => {
             drv_remove_temp_files(world, created_ssas)
             return Err(e)
@@ -10293,6 +10375,7 @@ fn drv_prepare_ws_tests_loaded(
         cache_dir,
         zero_meta_keys[zi],
         "NONE",
+        [],
         [],
         pin,
         zkeys,
@@ -11752,6 +11835,7 @@ fn drv_run_tests_cmd(
           wjob.pkg_dir,
           wjob.ssa_units,
           wjob.names,
+          wjob.files,
           wjob.run_idx,
           eff_run_jobs,
           isolate,
@@ -12139,7 +12223,8 @@ fn drv_run_tests_cmd(
       Ok(_) => ()
     }
   }
-  let tnames = drv_test_names(cr.pkg)
+  // No package directory: each file under the path it was loaded from.
+  let (tnames, tfiles) = drv_test_list(cr.pkg, fn(p : String) -> String { p })
   let run_idx = drv_filter_tests(tnames, filters)
   if require_match && run_idx.length() == 0 {
     return drv_test_fail(world, as_json, drv_test_filter_error(filters, [loaded.pkg_name], tnames.length(), loaded.paths))
@@ -12163,6 +12248,7 @@ fn drv_run_tests_cmd(
         "",
         [cleanup_wasm32_rc_ssa_opts(test_res.ssa, j2_mask)],
         tnames,
+        tfiles,
         run_idx,
         eff_run_jobs,
         isolate,
@@ -12278,6 +12364,7 @@ fn drv_run_tests_cmd(
         cached_bin: "",
         test_src_key: "",
         names: tnames,
+        files: tfiles,
         run_idx: run_idx,
         cached_idx: [],
         testres_keys: [],

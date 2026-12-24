@@ -570,3 +570,42 @@ test "drv_ssa_chunk preserves unchanged test chunks when inserting 2 tests at to
   check_table_matches_defs(ssa0, plan0, base_names.length())
   check_table_matches_defs(ssa1, plan1, ins_names.length())
 }
+
+///|
+test "a testmeta entry keeps each test's file and rejects damaged entries" {
+  // Duplicate names in two files, a name that looks like a group line.
+  let names = ["a", "2 b", "tab\there", "a"]
+  let files = ["src/lib.pion", "x y_test.pion", "x y_test.pion", "z_test.pion"]
+  let body = "testmeta-v2 abc\n1 src/lib.pion\na\n2 x y_test.pion\n2 b\ntab\\there\n1 z_test.pion\na\n"
+  let sealed = fn(b : String) -> String { b + drv_testmeta_digest("k1", b) + "\n" }
+  let txt = drv_testmeta_format("k1", "abc", names, files)
+  assert_eq(txt, sealed(body))
+  match drv_testmeta_parse("k1", txt) {
+    Some(m) => {
+      assert_eq(m.okey, "abc")
+      assert_eq(m.names, names)
+      assert_eq(m.files, files)
+    }
+    None => panic("entry not read back")
+  }
+  let none = drv_testmeta_format("k1", "NONE", [], [])
+  assert(drv_testmeta_parse("k1", none) is Some(_), "NONE entry not read back")
+  assert(drv_testmeta_parse("k2", txt) is None && drv_testmeta_parse("k2", none) is None, "entry of another key accepted")
+  // The first line as compilers before `testmeta-v2` read it: an object key.
+  assert(!cas_is_safe_key("testbin:testmeta-v2 abc.o"), "an old compiler would accept the entry")
+  let digest = slice_str(txt, body.length(), txt.length())
+  let head = "testmeta-v2 abc\n1 src/lib.pion\na\n"
+  // Cut at a group boundary, a larger count, an absolute path: each with the
+  // digest of the whole entry and without one. Then cuts at every byte.
+  for b in [head, body.replace("1 src/lib.pion", "3 src/lib.pion"), body.replace("src/lib.pion", "/tmp/x.pion"), "testmeta-v2 NONE\n"] {
+    assert(b != body, "case not built: " + b)
+    assert(drv_testmeta_parse("k1", b) is None && drv_testmeta_parse("k1", b + digest) is None, "accepted: " + b)
+  }
+  for i in 0..<txt.length() {
+    assert(drv_testmeta_parse("k1", slice_str(txt, 0, i)) is None, "accepted a cut at " + i.to_string())
+  }
+  // Malformed under a matching digest, and the old format.
+  for b in ["", "NONE\n", "abc\na\n", "testmeta-v2 abc\n", "testmeta-v2 abc\n2 f\na\n", "testmeta-v2 abc\n0 f\na\n", "testmeta-v2 abc\n01 f\na\n", "testmeta-v2 abc\n1x f\na\n", "testmeta-v2 abc\n+1 f\na\n", "testmeta-v2 abc\nf\na\n", "testmeta-v2 ../x\n1 f\na\n", "testmeta-v2 NONE\n1 f\na\n"] {
+    assert(drv_testmeta_parse("k1", b) is None && drv_testmeta_parse("k1", sealed(b)) is None, "accepted: " + b)
+  }
+}
