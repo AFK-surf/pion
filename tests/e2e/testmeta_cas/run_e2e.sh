@@ -138,7 +138,7 @@ assert "[cas] testmeta=app MISS" in trace, trace
 assert "[cas] testmeta=notests MISS" in trace, trace
 metas = glob.glob(os.path.join(cas, "testmeta", "*.tsv"))
 assert len(metas) == 4, f"expected 4 testmeta files (dep, mid, notests, app), got {metas}"
-has_none = any(open(m).read().strip() == "NONE" for m in metas)
+has_none = any(open(m).read().splitlines()[0] == "testmeta-v2 NONE" for m in metas)
 assert has_none, "expected NONE testmeta entry for 0-test package `notests`"
 PYEOF
 
@@ -478,8 +478,8 @@ import glob, os, sys
 metas = sorted(glob.glob(os.path.join(sys.argv[1], "testmeta", "*.tsv")))
 assert len(metas) >= 3, metas
 open(metas[0], "w").write("!!!garbage\\xbad\n")
-open(metas[1], "w").write("../escape\nfake_test\n")
-open(metas[2], "w").write("NONE\nextra_line\n")
+open(metas[1], "w").write("testmeta-v2 ../escape\n1 src/lib.pion\nfake_test\n")
+open(metas[2], "w").write("testmeta-v2 NONE\nextra_line\n")
 PYEOF
 PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_TOCTOU" "$PIONC" test --deps --jobs 4 --json "$WS/app" \
   > "$TMP_DIR/corrupt.json" 2> "$TMP_DIR/corrupt.trace"
@@ -506,7 +506,7 @@ python3 -S - "$CAS_LERR" <<'PYEOF'
 import glob, os, sys
 # Zero-test packages may have NONE meta, but tested packages that failed to link MUST NOT write testmeta.
 metas = glob.glob(os.path.join(sys.argv[1], "testmeta", "*.tsv"))
-non_none = [m for m in metas if open(m).read().strip() != "NONE"]
+non_none = [m for m in metas if open(m).read().splitlines()[0] != "testmeta-v2 NONE"]
 assert len(non_none) == 0, f"link failure must not write non-NONE testmeta: {non_none}"
 PYEOF
 echo "(9) link failure writes 0 testbin testmeta and leaks 0 temp SSA -> OK"
@@ -924,7 +924,7 @@ if [ -d "$FB/cas/testmeta" ]; then
   # Only `up` (no tests: a `NONE` entry, no upstream) may have one.
   for m in "$FB"/cas/testmeta/*.tsv; do
     [ -e "$m" ] || continue
-    [ "$(head -n 1 "$m")" = NONE ] || fail "(16) an importer's testmeta was written: $m"
+    [ "$(head -n 1 "$m")" = "testmeta-v2 NONE" ] || fail "(16) an importer's testmeta was written: $m"
   done
 fi
 printf 'fn own_panic() -> Int { 5 }\npub fn name() -> String { "up" }\npub fn five() -> Int { own_panic() }\n' > "$FB/up/src/lib.pion"

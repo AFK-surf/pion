@@ -993,7 +993,7 @@ cas = sys.argv[1]
 metas = [f for f in os.listdir(os.path.join(cas, "testmeta")) if f.endswith(".tsv")]
 assert len(metas) == 2, metas
 for m in metas:
-    okey = open(os.path.join(cas, "testmeta", m)).read().split("\n", 1)[0]
+    okey = open(os.path.join(cas, "testmeta", m)).read().split("\n", 1)[0].removeprefix("testmeta-v2 ")
     assert os.path.isfile(os.path.join(cas, "testbin", okey + ".o")), (m, okey)
 PY
 echo "killed run after binary HITs: each testmeta written at once names its test object"

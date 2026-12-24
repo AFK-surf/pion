@@ -349,6 +349,7 @@ assert len(d["binaries"]) == 1, d
 b = d["binaries"][0]
 assert b["package"] == "norun_pkg", b
 assert b["tests"] == ["alpha", "beta_panics", "gamma"], b
+assert b["files"] == ["lib_test.pion"] * 3, b
 assert b["selected"] == [0, 1, 2], b
 bin_path = b["binary"]
 assert os.path.isfile(bin_path), f"missing binary {bin_path}"
@@ -513,6 +514,118 @@ assert d["ok"] is True and "wasm_rt" not in d, f"directory must not be reported 
 
 d = json.load(open(os.path.join(tmp, "wasm_norun_link.json")))
 assert d["ok"] is True and d.get("wasm_rt") == link_rt, f"symlink to script should be accepted: {d}"
+PYEOF
+
+# ---------------------------------------------------------------------------
+# 4b. `binaries[].files`: per test, its source file relative to the package
+#     directory, the same from a cold run, a `testmeta` HIT, a renamed file,
+#     another checkout on the same CAS, `--filter` and `--target wasm32`.
+# ---------------------------------------------------------------------------
+FWS="$TMP/files_ws"
+mkdir -p "$FWS/multi/src/sub" "$FWS/other/src"
+printf '[workspace]\nmembers = ["multi", "other"]\n' > "$FWS/pion.toml"
+printf '[package]\nname = "multi"\nversion = "0.1.0"\n' > "$FWS/multi/pion.toml"
+printf '[package]\nname = "other"\nversion = "0.1.0"\n' > "$FWS/other/pion.toml"
+wf > "$FWS/multi/src/lib.pion" <<'EOF'
+pub fn one() -> Int { 1 }
+test "inline_1" { debug_assert(one() == 1, "one") }
+test "inline_2" { debug_assert(one() < 2, "two") }
+EOF
+printf 'pub fn two() -> Int { 2 }\n' > "$FWS/multi/src/no_tests.pion"
+printf 'test "a_1" { debug_assert(one() == 1, "a") }\ntest "tab\\there" { debug_assert(two() == 2, "t") }\n' > "$FWS/multi/a_test.pion"
+printf 'test "b_1" { debug_assert(two() == 2, "b") }\ntest "inline_1" { debug_assert(one() == 1, "same name") }\n' > "$FWS/multi/b two_test.pion"
+printf 'test "o_1" { debug_assert(true, "o") }\n' > "$FWS/other/src/lib.pion"
+FCAS="$TMP/files_cas"
+files_run() { # <name> <dir> [args...]: --no-run --json into files_<name>.json, CAS trace beside it
+  fr_name=$1 fr_dir=$2
+  shift 2
+  PION_CAS_TRACE=1 PION_CACHE_DIR="$FCAS" "$PIONC" test --no-run --json "$@" "$fr_dir" > "$TMP/files_$fr_name.json" 2> "$TMP/files_$fr_name.trace"
+}
+files_run cold "$FWS"
+files_run warm "$FWS"
+files_run filter "$FWS" --filter b_1
+(cd "$FWS/multi" && files_run member .)
+cp -R "$FWS" "$TMP/files_ws_copy"
+files_run copy "$TMP/files_ws_copy"
+if grep -rlF "$TMP" "$FCAS/testmeta" > "$TMP/files_abs.txt"; then
+  echo "FAIL: absolute path in a testmeta entry: $(cat "$TMP/files_abs.txt")" >&2
+  exit 1
+fi
+files_run wasm "$FWS" --target wasm32
+# Without a manifest each file keeps the path it was loaded from: two files of
+# one name reached through a symlink stay apart, a directory gives its entries.
+mkdir -p "$TMP/bare/real/deep"
+printf 'test "top" { debug_assert(true, "t") }\n' > "$TMP/bare/b.pion"
+printf 'test "linked" { debug_assert(true, "l") }\n' > "$TMP/bare/real/b.pion"
+ln -s real/deep "$TMP/bare/link"
+for FT in native wasm32; do
+  if [ "$FT" = native ]; then set --; else set -- --target wasm32; fi
+  (cd "$TMP" && files_run "bare_$FT" bare/b.pion "$@" bare/link/../b.pion)
+  (cd "$TMP" && files_run "baredir_$FT" bare/real "$@")
+done
+# Same bytes and same order under new names, then a filtered cold run of a
+# workspace whose entry does not exist yet.
+mv "$FWS/multi/a_test.pion" "$FWS/multi/aa_test.pion"
+mv "$FWS/multi/src/lib.pion" "$FWS/multi/src/entry.pion"
+files_run renamed "$FWS"
+files_run renamed_warm "$FWS"
+printf '// edited\n' >> "$FWS/multi/aa_test.pion"
+files_run filter_cold "$FWS" --filter b_1
+# An entry cut at a group boundary must miss: a plain run still runs, and fails
+# on, the test of the second file.
+CUT="$TMP/files_cut"
+CUTCAS="$TMP/files_cut_cas"
+mkdir -p "$CUT/src"
+printf '[package]\nname = "cut"\nversion = "0.1.0"\n' > "$CUT/pion.toml"
+printf 'test "good" { debug_assert(true, "g") }\n' > "$CUT/src/lib.pion"
+printf 'test "bad" { panic("bad ran") }\n' > "$CUT/z_test.pion"
+PION_CACHE_DIR="$CUTCAS" "$PIONC" test --no-run "$CUT" > /dev/null
+python3 -S - "$CUTCAS/testmeta" <<'PYEOF'
+import os, sys
+(name,) = os.listdir(sys.argv[1])
+path = os.path.join(sys.argv[1], name)
+lines = open(path).read().splitlines(True)
+assert lines[1:5] == ["1 src/lib.pion\n", "good\n", "1 z_test.pion\n", "bad\n"] and len(lines) == 6, lines
+open(path, "w").write("".join(lines[:3]))
+PYEOF
+if PION_CAS_TRACE=1 PION_CACHE_DIR="$CUTCAS" "$PIONC" test "$CUT" > "$TMP/files_cut.out" 2>&1; then
+  echo "FAIL: a cut testmeta entry dropped the failing test: $(cat "$TMP/files_cut.out")" >&2
+  exit 1
+fi
+grep -q 'testmeta=cut MISS key=' "$TMP/files_cut.out"
+grep -q 'test cut::bad \.\.\. FAILED' "$TMP/files_cut.out"
+python3 -S - "$TMP" <<'PYEOF'
+import json, os, sys
+tmp = sys.argv[1]
+def load(name):
+    d = json.load(open(os.path.join(tmp, "files_" + name + ".json")))
+    for b in d["binaries"]:
+        assert len(b["files"]) == len(b["tests"]), (name, b)
+    return {b["package"]: b for b in d["binaries"]}
+def pairs(b):
+    return list(zip(b["tests"], b["files"]))
+def trace(name):
+    return open(os.path.join(tmp, "files_" + name + ".trace")).read()
+def want(lib, a):
+    b = "b two_test.pion"
+    return [("inline_1", lib), ("inline_2", lib), ("a_1", a), ("tab\there", a), ("b_1", b), ("inline_1", b)]
+old, new = want("src/lib.pion", "a_test.pion"), want("src/entry.pion", "aa_test.pion")
+for name, exp in (("cold", old), ("warm", old), ("copy", old), ("wasm", old), ("renamed", new), ("renamed_warm", new)):
+    d = load(name)
+    assert pairs(d["multi"]) == exp, (name, d["multi"])
+    assert pairs(d["other"]) == [("o_1", "src/lib.pion")], (name, d["other"])
+assert pairs(load("member")["multi"]) == old
+for t in ("native", "wasm32"):
+    got = pairs(load("bare_" + t)[""])
+    assert got == [("linked", "bare/link/../b.pion"), ("top", "bare/b.pion")], (t, got)
+    got = pairs(load("baredir_" + t)[""])
+    assert got == [("linked", "bare/real/b.pion")], (t, got)
+for name, exp in (("filter", old), ("filter_cold", new)):
+    d = load(name)
+    b = d["multi"]
+    assert list(d) == ["multi"] and pairs(b) == exp and [b["tests"][i] for i in b["selected"]] == ["b_1"], (name, d)
+for name, hit in (("cold", False), ("warm", True), ("filter", True), ("member", True), ("copy", True), ("renamed", False), ("renamed_warm", True), ("filter_cold", False)):
+    assert ("testmeta=multi HIT okey=" in trace(name)) == hit, (name, trace(name))
 PYEOF
 
 # ---------------------------------------------------------------------------

@@ -1029,15 +1029,21 @@ PY
 cat > "$WIN_GIT_APP/win_gapp_test.pion" <<'EOF'
 test "win_gapp_ok" { debug_assert(1 + 1 == 2, "ok") }
 EOF
+printf 'test "win_gapp_src" { debug_assert(true, "ok") }\n' > "$WIN_GIT_APP/src/in_src_test.pion"
 env -u MSYS PATH="$WIN_GIT_PATH" PION_CACHE_DIR="$WIN_GIT_CAS" "$PIONC" test --no-run --deps --json "$WIN_GIT_APP" >"$TMP_DIR/win_git_norun.json"
-python3 - "$TMP_DIR/win_git_norun.json" <<'PY'
+env -u MSYS PATH="$WIN_GIT_PATH" PION_CACHE_DIR="$WIN_GIT_CAS" "$PIONC" test --no-run --deps --json "$(cygpath -w "$WIN_GIT_APP")" >"$TMP_DIR/win_git_norun_w.json"
+python3 - "$TMP_DIR/win_git_norun.json" "$TMP_DIR/win_git_norun_w.json" <<'PY'
 import json, sys
-d = json.load(open(sys.argv[1]))
-assert d.get("ok") is True and d.get("no_run") is True, d
-assert "win_gdep" not in d.get("packages", []), d
-assert len(d.get("binaries", [])) == 1 and d["binaries"][0]["package"] == "win_gapp", d
+for path in sys.argv[1:]:
+    d = json.load(open(path))
+    assert d.get("ok") is True and d.get("no_run") is True, d
+    assert "win_gdep" not in d.get("packages", []), d
+    assert len(d.get("binaries", [])) == 1 and d["binaries"][0]["package"] == "win_gapp", d
+    # Relative to the package, with `/`, however the target is written.
+    b = d["binaries"][0]
+    assert sorted(zip(b["tests"], b["files"])) == [("win_gapp_ok", "win_gapp_test.pion"), ("win_gapp_src", "src/in_src_test.pion")], d
 PY
-rm -f "$WIN_GIT_APP/win_gapp_test.pion"
+rm -f "$WIN_GIT_APP/win_gapp_test.pion" "$WIN_GIT_APP/src/in_src_test.pion"
 python3 - "$(cygpath -w "$WIN_CO_FILE")" <<'PY'
 import ctypes, sys
 p = sys.argv[1]
