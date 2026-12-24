@@ -7387,6 +7387,7 @@ fn stub_pre_mg(
   if pure_marks.length() > 0 {
     sb.write_string(pure_marks)
   }
+  sb.write_string(fresh_mark_lines(pkg, tc_opt))
   let nri_line = no_runtime_init_mark_line(
     match tc_opt {
       Some(tc) => if tc.from_stub { tc.pkg_no_runtime_init } else { pkg_has_no_own_runtime_const_init(checked_pkg, tc) }
@@ -9395,6 +9396,34 @@ fn sig_ty_may_be_flat(t : TypeExpr) -> Bool {
 }
 
 ///|
+/// `false` only for types `agg_ty_is_copy` always holds for: the typed verdict is
+/// computed for every other one. Built-in names are reserved, so each names its type.
+fn sig_ty_may_have_storage(t : TypeExpr) -> Bool {
+  match t {
+    TyName(n, args, _) =>
+      if args.length() == 0 {
+        !(n == "Int" || n == "Int64" || n == "UInt" || n == "UInt64" || n == "Bool" || n == "Byte" || n == "Int8" ||
+          n == "Char" || n == "String" || n == "StrView" || n == "Unit" || n == "Double" || n == "Float" ||
+          n == "Float32" || n == "Never" || n == "ImmBytes" || n == "ImmBytesView")
+      } else if n == "Option" || n == "Result" || n == "ImmArray" {
+        for a in args { if sig_ty_may_have_storage(a) { return true } }
+        false
+      } else {
+        true
+      }
+    TyTuple(ts, _) => {
+      for x in ts { if sig_ty_may_have_storage(x) { return true } }
+      false
+    }
+    _ => true
+  }
+}
+
+///|
+/// `(returns fresh, preserved parameters, body tag)` as far as the text alone
+/// tells: never `false` where the typed summaries (`fn_returns_verify_fresh`,
+/// `fn_preserves_flat_arg`) can be true, so a file reading them is checked
+/// again when they may change. The verdict itself is always the typed one.
 fn sig_verify_flat_hints(fd : FnDecl) -> (Bool, Int64, String) {
   if fd.type_params.length() > 0 || fd.body.length() == 0 {
     return (false, 0L, "")
@@ -9404,6 +9433,7 @@ fn sig_verify_flat_hints(fd : FnDecl) -> (Bool, Int64, String) {
   let mut pres_mask : Int64 = 0L
   let methods : Array[String] = []
   let need_hash = is_ver_cand || flat_decl_needs_body_hash(fd)
+  let agg_tag = if fn_has_self(fd) || !sig_ty_may_have_storage(fd.ret_ty) { "" } else { agg_fresh_tag(fd) }
   if fd.receiver_type.length() == 0 {
     let empty_tys : Map[String, Ty] = Map([])
     if sig_ty_may_be_flat(fd.ret_ty) {
@@ -9437,9 +9467,9 @@ fn sig_verify_flat_hints(fd : FnDecl) -> (Bool, Int64, String) {
     }
   }
   if !ret_fresh && pres_mask == 0L && !is_ver_cand {
-    return (false, 0L, "")
+    return (agg_tag != "", 0L, agg_tag)
   }
-  let body_tag = if need_hash {
+  let body_tag = if need_hash || fn_hides_callee(None, fd) {
     flat_decl_body_hash_tag(fd)
   } else if methods.length() > 0 {
     sig_sort_strs_fast(methods)
@@ -9455,7 +9485,9 @@ fn sig_verify_flat_hints(fd : FnDecl) -> (Bool, Int64, String) {
   } else {
     ""
   }
-  (ret_fresh, pres_mask, body_tag)
+  // The whole body is in `vb:` already.
+  if need_hash || agg_tag == "" { return (ret_fresh || agg_tag != "", pres_mask, body_tag) }
+  (true, pres_mask, if body_tag == "" { agg_tag } else { body_tag + "|" + agg_tag })
 }
 
 ///|

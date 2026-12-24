@@ -1837,15 +1837,15 @@ fn mut_place_index_idents(e : Expr, out : Array[String]) -> Unit {
 
 ///|
 fn collect_alias_paths(
-  tc : TypeChecker, e : Expr, shadowed : Array[String], out : Array[Array[String]],
+  tc : TypeChecker, env : Env, e : Expr, shadowed : Array[String], out : Array[Array[String]],
 ) -> Unit {
   match e {
     EIdent(n, _) => if !str_arr_contains(shadowed, n) { out.push([n]) }
     ENamedArg(_, _, x, _) | EMutArg(x, _) | EMove(x, _) | EAs(x, _, _) | ETry(x, _) =>
-      collect_alias_paths(tc, x, shadowed, out)
+      collect_alias_paths(tc, env, x, shadowed, out)
     EField(x, f, _) => {
       let start = out.length()
-      collect_alias_paths(tc, x, shadowed, out)
+      collect_alias_paths(tc, env, x, shadowed, out)
       if mut_place_path(x).length() > 0 {
         let mut i = start
         while i < out.length() { out[i].push(f); i = i + 1 }
@@ -1853,7 +1853,7 @@ fn collect_alias_paths(
     }
     EIndex(x, _, _) => {
       let start = out.length()
-      collect_alias_paths(tc, x, shadowed, out)
+      collect_alias_paths(tc, env, x, shadowed, out)
       if mut_place_path(x).length() > 0 {
         let mut i = start
         while i < out.length() { out[i].push("[*]"); i = i + 1 }
@@ -1872,60 +1872,54 @@ fn collect_alias_paths(
       }
       if i < stmts.length() {
         match stmts[i] {
-          SExpr(x, _) => collect_alias_paths(tc, x, shadowed, out)
+          SExpr(x, _) => collect_alias_paths(tc, env, x, shadowed, out)
           _ => ()
         }
       }
       shadowed.truncate(mark)
     }
     EIf(_, yes, no, sp) => {
-      collect_alias_paths(tc, EBlock(yes, sp), shadowed, out)
-      match no { Some(x) => collect_alias_paths(tc, x, shadowed, out); None => () }
+      collect_alias_paths(tc, env, EBlock(yes, sp), shadowed, out)
+      match no { Some(x) => collect_alias_paths(tc, env, x, shadowed, out); None => () }
     }
     EMatch(_, arms, _) => { for arm in arms {
       let mark = shadowed.length()
       qualify_pat_bindings(arm.pat, shadowed)
-      collect_alias_paths(tc, arm.body, shadowed, out)
+      collect_alias_paths(tc, env, arm.body, shadowed, out)
       shadowed.truncate(mark)
     } }
     ETuple(xs, _) | EArrayLit(xs, _) | EDotVariant(_, xs, _) =>
-      { for x in xs { collect_alias_paths(tc, x, shadowed, out) } }
+      { for x in xs { collect_alias_paths(tc, env, x, shadowed, out) } }
     EStructLit(_, spread, fields, _) => {
-      match spread { Some(x) => collect_alias_paths(tc, x, shadowed, out); None => () }
-      for f in fields { collect_alias_paths(tc, f.value, shadowed, out) }
+      match spread { Some(x) => collect_alias_paths(tc, env, x, shadowed, out); None => () }
+      for f in fields { collect_alias_paths(tc, env, f.value, shadowed, out) }
     }
     ECall(callee, xs, _) => {
-      let ctor = alias_constructor(tc, callee)
-      if ctor { for x in xs { collect_alias_paths(tc, x, shadowed, out) } }
+      let ctor = alias_constructor(tc, env, callee) && !(callee is EIdent(n, _) && str_arr_contains(shadowed, n))
+      if ctor { for x in xs { collect_alias_paths(tc, env, x, shadowed, out) } }
     }
     _ => ()
   }
 }
 
 ///|
-fn alias_constructor(tc : TypeChecker, callee : Expr) -> Bool {
+/// Whether `callee` builds a variant: a local, a top-level `let` and a function
+/// come before a variant of the same name.
+fn alias_constructor(tc : TypeChecker, env : Env, callee : Expr) -> Bool {
   match callee {
-        EIdent(n, _) => n == "Some" || n == "Ok" || n == "Err" || tc.variant_to_enum.contains(n)
-        EPath(q, m, _) => (match tc_lookup_enum_info_qualified(tc, q) {
-          Some(ei) => {
-            for v in ei.variants { if v.name == m { return true } }
-            false
-          }
-          None => false
-        }) ||
-          (match resolve_pkg_for_lookup(tc, q, true) {
-            Some(ipkg) => ipkg.tc.variant_to_enum.contains(m)
-            None => false
-          })
-        _ => false
-      }
+    EIdent(n, _) =>
+      (n == "Some" || n == "Ok" || n == "Err" || tc.variant_to_enum.contains(n)) &&
+        env_lookup(env, n) is None && !tc.consts.contains(n) && !tc.fns.contains(n) && !tc.extern_fns.contains(n)
+    EPath(q, m, _) => !str_arr_contains(env.type_params, q) && path_is_variant_ctor(tc, q, m, env.in_default_arg)
+    _ => false
+  }
 }
 
 ///|
-fn alias_paths_for_arg(tc : TypeChecker, arg : Expr, verified : Bool) -> Array[Array[String]] {
+fn alias_paths_for_arg(tc : TypeChecker, env : Env, arg : Expr, verified : Bool) -> Array[Array[String]] {
   let paths : Array[Array[String]] = []
   if verified {
-    collect_alias_paths(tc, arg, [], paths)
+    collect_alias_paths(tc, env, arg, [], paths)
   } else {
     let path = mut_place_path(arg)
     if path.length() > 0 { paths.push(path) }
@@ -2003,10 +1997,10 @@ fn check_mut_call_aliasing(
 ///|
 /// Resolve the root of a default's place against earlier parameter slots.
 fn mut_default_arg_paths(
-  tc : TypeChecker, expr : Expr, params : Array[Param], paths : Array[Array[Array[String]]],
+  tc : TypeChecker, env : Env, expr : Expr, params : Array[Param], paths : Array[Array[Array[String]]],
 ) -> Array[Array[String]] {
   let out : Array[Array[String]] = []
-  for path in alias_paths_for_arg(tc, expr, true) {
+  for path in alias_paths_for_arg(tc, env, expr, true) {
     let mut j = 0
     while j < paths.length() && j < params.length() {
       if params[j].name == path[0] {
@@ -2105,14 +2099,7 @@ fn alias_wrapper_roots(tc : TypeChecker, env : Env, e : Expr, roots : Array[Stri
   let children : Array[Expr] = match e {
     EAs(x, _, _) | ENamedArg(_, _, x, _) => [x]
     ETuple(xs, _) | EArrayLit(xs, _) | EDotVariant(_, xs, _) => xs
-    ECall(callee, xs, _) if alias_constructor(tc, callee) => {
-      match callee {
-        EIdent(n, _) if env_lookup(env, n) is Some(_) || tc.fns.contains(n) ||
-          tc.extern_fns.contains(n) => return false
-        _ => ()
-      }
-      xs
-    }
+    ECall(callee, xs, _) if alias_constructor(tc, env, callee) => xs
     EStructLit(_, spread, fields, _) => {
       let xs : Array[Expr] = []
       match spread { Some(x) => xs.push(x); None => () }
@@ -2663,7 +2650,7 @@ fn check_resolved_mut_call(
       noncopy.push(nc)
       proven.push(alias_fact(env, facts, 0))
       arg_tys.push(rty)
-      paths.push(if !is_mut && !nc && !env.in_verify && verified { [] } else { alias_paths_for_arg(tc, obj, verified) })
+      paths.push(if !is_mut && !nc && !env.in_verify && verified { [] } else { alias_paths_for_arg(tc, env, obj, verified) })
       1
     }
     None => 0
@@ -2680,9 +2667,9 @@ fn check_resolved_mut_call(
       match args[raw] { ENamedArg(_, _, inner, _) => inner; e => e }
     }
     let path = if is_copy { [] } else if raw < 0 && verified {
-      mut_default_arg_paths(tc, resolved[i], params, paths)
+      mut_default_arg_paths(tc, env, resolved[i], params, paths)
     } else {
-      alias_paths_for_arg(tc, arg, verified && !is_mut)
+      alias_paths_for_arg(tc, env, arg, verified && !is_mut)
     }
     places.push(arg)
     muts.push(is_mut)
@@ -6107,7 +6094,8 @@ fn tc_check_type_bounds(
             let actual = ty_to_string(concrete_ty)
             tc_err(tc, sp, "E_NOT_SEND",
               "type argument `" + tb.param + " = " + actual + "` does not satisfy `Send` required by `" + decl.name + "`",
-              tb.param + " : Send", actual, "use a Send type, or add a Send bound if the argument is a type parameter")
+              tb.param + " : Send", actual,
+              tc_not_send_hint(tc, concrete_ty, "use a Send type, or add a Send bound if the argument is a type parameter"))
           }
         }
         match concrete_ty {
@@ -11564,6 +11552,10 @@ fn flat_call_arg_allowed(
           }
         }
         EPath(q, m, _) => {
+          match env {
+            Some(e) if str_arr_contains(e.type_params, q) => return false
+            _ => ()
+          }
           match resolve_pkg_for_lookup(tc, q, false) {
             Some(_) => false
             None => {
@@ -12785,6 +12777,13 @@ fn fn_known_param_tys(info : FnInfo) -> Map[String, Ty] {
 }
 
 ///|
+fn fn_has_self(fd : FnDecl) -> Bool {
+  fd.params.length() > 0 && fd.params[0].name == "self"
+}
+
+///|
+/// Whether the package function or static method (`Type::name`) `name` returns
+/// a value whose mutable storage nothing else reaches and no two parts share.
 fn fn_returns_verify_fresh(tc : TypeChecker, name : String) -> Bool {
   if tc.unit_stub_fns.contains(name) {
     return match tc.cached_vflat_fresh.get(name) { Some(v) => v; None => false }
@@ -12796,14 +12795,16 @@ fn fn_returns_verify_fresh(tc : TypeChecker, name : String) -> Bool {
   }
   let info = match tc.fns.get(name) {
     Some(fi) => fi
-    None => return false
+    None => match tc.methods.get(name) { Some(mi) => mi; None => return false }
   }
-  if info.is_imported || info.decl.type_params.length() > 0 || !ty_is_flat_verify_unique(tc, info.ret_ty) {
+  if info.is_imported || info.decl.type_params.length() > 0 || fn_has_self(info.decl) {
     tc.verify_fresh_fn_cache.set(name, 2)
     return false
   }
   tc.verify_fresh_fn_cache.set(name, 1)
-  let ok = flat_body_returns_fresh(Some(tc), info.decl, fn_known_param_tys(info), info.ret_ty)
+  let params = fn_known_param_tys(info)
+  let ok = ((ty_is_flat_verify_unique(tc, info.ret_ty) && flat_body_returns_fresh(Some(tc), info.decl, params, info.ret_ty)) ||
+    agg_fn_returns_fresh(tc, info.decl, params, info.ret_ty)) && !fn_hides_callee(Some(tc), info.decl)
   tc.verify_fresh_fn_cache.set(name, if ok { 3 } else { 2 })
   ok
 }
@@ -12835,7 +12836,8 @@ fn fn_preserves_flat_arg(tc : TypeChecker, name : String, idx : Int) -> Bool {
     return false
   }
   tc.verify_preserve_arg_cache.set(key, 1)
-  let ok = flat_body_preserves_param(Some(tc), info.decl, idx, fn_known_param_tys(info))
+  let ok = flat_body_preserves_param(Some(tc), info.decl, idx, fn_known_param_tys(info)) &&
+    !fn_hides_callee(Some(tc), info.decl)
   tc.verify_preserve_arg_cache.set(key, if ok { 3 } else { 2 })
   ok
 }
@@ -12885,7 +12887,12 @@ fn loop_enter_flat_unique(
       None => ()
     }
   }
-  if added.length() == 0 { None } else { Some(added) }
+  if added.length() == 0 { return None }
+  if loop_hides_callee(tc, cond, step, body) {
+    for slot in added { env.loop_preserved_unique.remove(slot) }
+    return None
+  }
+  Some(added)
 }
 
 ///|
@@ -13042,25 +13049,16 @@ fn uniq_call_returns_fresh(
     return true
   }
   if strict {
+    // `T::make()` of a type parameter `T` runs the trait method of whatever `T` is.
+    if callee is EPath(q, _, _) && str_arr_contains(env.type_params, q) { return false }
     // Only builtins with no managed inputs (or flat-element copies / verified fresh factories) establish freshness here.
-    return match callee {
-      EPath(q, m, _) if !tc_is_imported_pkg_alias(tc, q) =>
-        if m == "new" || m == "with_capacity" {
-          q == "Array" || q == "Map" || q == "Bytes" || q == "StringBuilder"
-        } else if q == "Bytes" && (m == "from_array" || m == "from_fixed_array" || m == "from_string") {
-          true
-        } else if q == "FixedArray" && (m == "make" || m == "from_array") {
-          match ret_ty {
-            TFixedArray(et) => is_verify_copy_ty(tc, et) && !ty_has_fn_ty(tc, et, [])
-            _ => false
-          }
-        } else {
-          false
-        }
+    return builtin_alloc_is_fresh(tc, callee, args, ret_ty) || (match callee {
+      // The default arguments of an imported function name that package's symbols.
+      EPath(q, m, _) => !env.in_default_arg && !tc.in_imported_default_arg && path_returns_fresh(tc, q, m, ret_ty)
       EIdent(fn_name, _) if env_lookup(env, fn_name) is None =>
         fn_returns_verify_fresh(tc, fn_name)
       _ => false
-    }
+    })
   }
   let is_direct_fn = match callee {
     EIdent(name, _) =>
@@ -13454,14 +13452,7 @@ fn check_expr_slow(
         let non_fresh_m = mname == "as_view" || mname == "view" || mname == "subview" ||
           mname == "get" || mname == "first" || mname == "last" || mname == "pop" ||
           mname == "remove" || mname == "swap_remove" || mname == "lock"
-        let builtin_copy_recv = match env.uniq_last_recv_ty {
-          TBytes | TBytesView | TImmBytes | TImmBytesView | TStringBuilder | TArray(_)
-          | TFixedArray(_) | TImmArray(_) | TMap(_, _) => true
-          _ => false
-        }
-        let copy_m = builtin_copy_recv && (mname == "copy" || mname == "slice" ||
-          mname == "concat" || mname == "to_array" || mname == "to_bytes" ||
-          mname == "take_bytes" || mname == "keys")
+        let copy_m = method_copies_flat(env.uniq_last_recv_ty, mname)
         env.last_expr_fresh = if ty_is_pure_immut_send(tc, ty) {
           true
         } else if (mname == "replace" || (mname == "replace_with" && env.mutex_takes)) && env.uniq_last_recv_ty is TMutex(_) {
@@ -13506,31 +13497,20 @@ fn check_expr_slow(
           None => ()
         }
         let is_ctor_call = match callee {
-          EIdent(cn, _) => cn == "Some" || cn == "Ok" || cn == "Err" || tc.variant_to_enum.contains(cn)
-          EPath(q, m, _) =>
-            if (q == "Mutex" || q == "Channel") && m == "new" {
-              true
-            } else {
-              match tc_lookup_enum_info_qualified(tc, q) {
-                Some(_) => true
-                None =>
-                  match resolve_pkg_for_lookup(tc, q, env.in_default_arg) {
-                    Some(ipkg) => ipkg.tc.variant_to_enum.contains(m)
-                    None => false
-                  }
-              }
-            }
-          _ => false
+          EPath(q, "new", _) if q == "Mutex" || q == "Channel" => !str_arr_contains(env.type_params, q)
+          _ => alias_constructor(tc, env, callee)
         }
         env.last_expr_fresh = if is_ctor_call {
           ty_is_pure_immut_send(tc, ty) || u_children_fresh
         } else {
           let strict_fresh = uniq_call_returns_fresh(tc, env, callee, args, ty, u_children_fresh, strict=true)
-          u_weak = env.track_verify_alias && !strict_fresh
+          u_weak = env.track_verify_alias && !strict_fresh && !(match callee {
+            EIdent(cn, _) => u_children_fresh && env_lookup(env, cn) is None && fn_relays_payload(tc, cn)
+            _ => false
+          })
           if strict_fresh {
-            if ty_is_flat_verify_unique(tc, ty) {
-              env.children_weak = false
-            }
+            // Nothing of the arguments is left in the result.
+            env.children_weak = false
             true
           } else {
             uniq_call_returns_fresh(tc, env, callee, args, ty, u_children_fresh)

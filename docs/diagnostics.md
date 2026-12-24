@@ -601,6 +601,18 @@ the intended behavior. This check also applies to ordinary callers of
 `#verify` functions. Copy parameters of those functions receive a value and may
 overlap a `mut` argument.
 
+Values built in the call, or by a function that builds everything it returns,
+are distinct. A static method of an enum is a function like any other: when it
+returns a stored value, the call is reported although it reads like a
+constructor. The same holds for a function that passes a value to a closure
+named like a package function (`let size = size(b)` calls the function and is
+fine), for `T::make()` where `T` is a type parameter named like a type of the
+package, for a call of a top-level `let` named like an enum variant, and for a
+trait method you gave the name of a built-in copy (`copy` of `Bytes`,
+`to_bytes` of `StrView`). Return a copy (`b.slice(0, b.length())`), rename the
+closure or the type parameter, build the variant with its enum's name
+(`E::V(..)`), or call the built-in method the type has.
+
 ```pion before
 #verify
 pub fn swap(mut a : Int, mut b : Int) -> Unit {

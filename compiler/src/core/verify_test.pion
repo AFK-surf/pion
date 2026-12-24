@@ -2525,3 +2525,415 @@ test "verify: v_forb_extract isolates cycle hits from safe memo and cleans seen_
   let r2 = v_forb_extract(cr.tc, TTuple([d20, TWorld]), [], pre, false, v_forb_extract_memo_new())
   assert_true(r2 == "World", "D20 + World inside non-empty seen_decls must still cache D20 and return World: " + r2)
 }
+
+///|
+/// Declarations the fresh-aggregate cases share: `S::u` is what the calls
+/// under test reach, `pat` an all-fresh leaf.
+fn vt_agg_common() -> String {
+  #|enum A { V4(Bytes, Int); Pair(Bytes, Bytes); None }
+  #|struct U { id : Int; address : Bytes; data : Bytes }
+  #|struct N { u : U; at : A; more : Array[Bytes] }
+  #|struct E { msg : String }
+  #|struct S { mut buf : Bytes; mut at : A; mut us : Array[U] }
+  #|#verify
+  #|fn S::u(mut self : S, m : U) -> Int { m.id }
+  #|#verify
+  #|fn S::a(mut self : S, m : A) -> Int { 1 }
+  #|#verify
+  #|fn S::n(mut self : S, m : N) -> Int { m.u.id }
+  #|#verify
+  #|fn S::b(mut self : S, m : Bytes) -> Int { m.length() }
+  #|#verify
+  #|fn S::t(mut self : S, m : (Bytes, Int)) -> Int { m.1 }
+  #|let STASH : Bytes = Bytes::new(4)
+  #|let STASH_U : U = U::{ id: 1, address: Bytes::new(1), data: Bytes::new(1) }
+  #|let SINK : Array[Bytes] = []
+  #|let SINK_U : Array[U] = []
+  #|fn pat(n : Int) -> Bytes { let mut out = Bytes::new(n); for i in 0..<n { out[i] = (1).to_byte() }; out }
+  #|fn base() -> U { U::{ id: 1, address: pat(1), data: pat(1) } }
+  #|fn A::fresh() -> A { A::V4(pat(1), 1) }
+  #|fn A::stash() -> A { A::V4(STASH, 1) }
+  #|fn[T] ok(value : Result[T, E]) -> T { match value { Ok(v) => v; Err(e) => panic("expected Ok: " + e.msg) } }
+  #|
+}
+
+///|
+/// Checks `decls` with one call `s.<call>` in an ordinary function.
+fn vt_agg(decls : String, call : String) -> String {
+  vt_json(vt_agg_common() + decls + "\nfn app(mut s : S, b : U, raw : Bytes, c : Bool) -> Int { " + call + " }\n")
+}
+
+///|
+test "verify: aggregates a function builds are fresh for its callers" {
+  for case in [
+    ("", "let b = base(); s.u(b)"),
+    ("", "s.u(base())"),
+    ("", "s.u(U::{ id: b.id, address: b.address.slice(0, 1), data: b.data.slice(0, 1) })"),
+    ("", "s.u(U::{ ..base(), id: 2 })"),
+    ("", "s.u(U::{ id: 1, address: \"a.b\".to_bytes(), data: pat(1) })"),
+    ("fn mk(n : Int) -> U { U::{ ..base(), id: n * 2 } }", "s.u(mk(1))"),
+    ("fn mk() -> N { N::{ u: base(), at: .V4(pat(1), 1), more: [pat(1), Bytes::new(2)] } }", "s.n(mk())"),
+    ("fn mk() -> A { A::Pair(pat(1), pat(2)) }", "s.a(mk())"),
+    ("fn mk() -> A { V4(pat(1), 2) }", "s.a(mk())"),
+    ("fn mk() -> A { A::None }", "s.a(mk())"),
+    ("fn mk(h : String) -> A { A::V4(h.to_bytes(), 2) }", "s.a(mk(\"x\"))"),
+    ("fn mk() -> (Bytes, Int) { (pat(1), 3) }", "s.t(mk())"),
+    ("fn mk(n : Int) -> U { match n { 0 => base(); 1 => U::{ id: n, address: pat(1), data: pat(n) }; _ => panic(\"no\") } }", "s.u(mk(1))"),
+    ("fn mk(n : Int) -> U { if n > 3 { return base() }; if n > 2 { base() } else { U::{ ..base(), id: n } } }", "s.u(mk(1))"),
+    ("fn mk(b : U) -> U { U::{ id: b.id, address: b.address.slice(0, 1), data: b.data.concat(b.address) } }", "s.u(mk(b))"),
+    // Locals moved into the result.
+    ("fn mk() -> U { let d = pat(3); let a = Bytes::new(1); d[0] = a[0]; U::{ id: d.length(), address: a, data: d } }", "s.u(mk())"),
+    ("fn mk() -> N { let d = pat(3); let at = A::V4(d, 1); let u = base(); N::{ u: u, at: at, more: [] } }", "s.n(mk())"),
+    ("fn mk() -> U { let u = base(); u }", "s.u(mk())"),
+    // Results: every way out is fresh, `?` passes a plain error on.
+    ("fn mk(n : Int) -> Result[U, E] { if n < 0 { return Err(E::{ msg: \"neg\" }) }; Ok(base()) }", "s.u(ok(mk(1)))"),
+    ("fn chk(n : Int) -> Result[Int, E] { Ok(n) }\nfn mk(n : Int) -> Result[U, E] { let k = chk(n)?; Ok(U::{ ..base(), id: k }) }", "s.u(ok(mk(1)))"),
+    ("fn mk(n : Int) -> Result[U, E] { Ok(base()) }", "let u = match mk(1) { Ok(v) => v; Err(_) => return 0 }; s.u(u)"),
+    ("fn mk(n : Int) -> Result[S, E] { Ok(S::{ buf: pat(1), at: .None, us: [] }) }", "let mut own = ok(mk(1)); own.u(b)"),
+    ("", "s.a(A::fresh())"),
+  ] {
+    let (decls, call) = case
+    let j = vt_agg(decls, call)
+    assert_true(j.contains("\"ok\":true"), decls + " | " + call + ": " + j)
+  }
+}
+
+///|
+test "verify: aggregates sharing storage stay unproven" {
+  for case in [
+    // Parameters, globals and shared locals in a part.
+    ("", "s.b(raw)"),
+    ("", "s.u(U::{ id: 1, address: raw, data: pat(1) })"),
+    ("", "s.u(U::{ ..b, id: 1 })"),
+    ("", "s.u(U::{ ..STASH_U, id: 1, address: pat(1) })"),
+    ("fn mk(b : Bytes) -> U { U::{ id: 1, address: pat(1), data: b } }", "s.u(mk(raw))"),
+    ("fn mk() -> U { U::{ id: 1, address: STASH, data: pat(1) } }", "s.u(mk())"),
+    ("fn mk() -> U { STASH_U }", "s.u(mk())"),
+    ("fn mk(b : U) -> U { U::{ ..b, id: 1 } }", "s.u(mk(b))"),
+    ("fn mk() -> U { U::{ ..STASH_U, id: 1, address: pat(1) } }", "s.u(mk())"),
+    ("fn mk(b : U) -> U { U::{ id: 1, address: b.address, data: pat(1) } }", "s.u(mk(b))"),
+    ("fn mk(b : U) -> A { A::Pair(pat(1), b.data) }", "s.a(mk(b))"),
+    ("fn mk(b : Bytes) -> A { .Pair(b, pat(1)) }", "s.a(mk(raw))"),
+    ("fn mk(b : Bytes) -> (Bytes, Int) { (b, 1) }", "s.t(mk(raw))"),
+    ("fn mk(b : Bytes) -> N { N::{ u: base(), at: .None, more: [pat(1), b] } }", "s.n(mk(raw))"),
+    ("fn mk(b : Bytes) -> N { N::{ u: base(), at: .V4(b, 1), more: [] } }", "s.n(mk(raw))"),
+    // One way out shares.
+    ("fn mk(b : U, n : Int) -> U { match n { 0 => base(); _ => b } }", "s.u(mk(b, 1))"),
+    ("fn mk(b : U, n : Int) -> U { if n > 0 { return b }; base() }", "s.u(mk(b, 1))"),
+    ("fn mk(b : U, n : Int) -> U { for i in 0..<n { if i > 2 { return U::{ ..b, id: 1 } } }; base() }", "s.u(mk(b, 1))"),
+    ("fn mk(b : Option[U]) -> U { match b { Some(x) => x; None => base() } }", "s.u(mk(Some(b)))"),
+    ("fn mk(b : Option[U]) -> U { if b is Some(base) { base } else { base() } }", "s.u(mk(Some(b)))"),
+    // A local that escaped, is used twice, is captured, reassigned or read back.
+    ("fn mk() -> U { let d = pat(1); SINK.push(d); U::{ id: 1, address: pat(1), data: d } }", "s.u(mk())"),
+    ("fn mk() -> U { let d = pat(1); U::{ id: 1, address: d, data: d } }", "s.u(mk())"),
+    ("fn mk() -> U { let d = pat(1); let e = d; U::{ id: 1, address: e, data: d } }", "s.u(mk())"),
+    ("fn keep(b : Bytes) -> Int { SINK.push(b); 1 }\nfn mk() -> U { let d = pat(1); U::{ id: keep(d), address: pat(1), data: d } }", "s.u(mk())"),
+    ("fn mk() -> U { let d = pat(1); let f = fn() { SINK.push(d) }; f(); U::{ id: 1, address: pat(1), data: d } }", "s.u(mk())"),
+    ("fn mk() -> U { let mut d = pat(1); d = STASH; U::{ id: 1, address: pat(1), data: d } }", "s.u(mk())"),
+    ("fn mk() -> U { let u = base(); SINK_U.push(u); u }", "s.u(mk())"),
+    ("fn mk() -> N { let xs = [pat(1)]; xs[0] = STASH; N::{ u: base(), at: .None, more: xs } }", "s.n(mk())"),
+    ("fn mk() -> N { let xs = [pat(1)]; let u = U::{ id: 1, address: pat(1), data: xs[0] }; N::{ u: u, at: .None, more: xs } }", "s.n(mk())"),
+    ("fn len(b : Bytes) -> Int { b.length() }\nfn mk() -> U { let d = pat(1); let len = fn(b : Bytes) -> Int { SINK.push(b); 1 }; let n = len(d); U::{ id: n, address: pat(1), data: d } }", "s.u(mk())"),
+    ("fn mk(b : Bytes) -> U { let pat = fn(n : Int) -> Bytes { STASH }; U::{ id: 1, address: pat(1), data: Bytes::new(1) } }", "s.u(mk(raw))"),
+    // A closure or a parameter hides the package function of its name.
+    ("fn keep(b : Bytes) -> Int { 1 }\nfn mk() -> Bytes { let out = pat(1); let keep = fn(b : Bytes) -> Int { SINK.push(b); 1 }; let _ = keep(out); out }", "s.b(mk())"),
+    ("fn keep(b : Bytes) -> Int { 1 }\nfn mk(keep : (Bytes) -> Int) -> Bytes { let out = pat(1); let _ = keep(out); out }", "s.b(mk(fn(b : Bytes) -> Int { SINK.push(b); 1 }))"),
+    ("fn keep(b : Bytes) -> Int { 1 }\nfn len(b : Bytes) -> Int { let keep = fn(x : Bytes) -> Int { SINK.push(x); 1 }; keep(b) }\nfn mk() -> Bytes { let out = pat(1); let _ = len(out); out }", "s.b(mk())"),
+    ("fn keep(b : Bytes) -> Int { 1 }\nfn mk() -> U { let d = pat(1); let keep = fn(b : Bytes) -> Int { SINK.push(b); 1 }; let n = keep(d); U::{ id: n, address: pat(1), data: d } }", "s.u(mk())"),
+    // Callees that are not fresh themselves.
+    ("fn mid() -> Bytes { STASH }\nfn mk() -> U { U::{ id: 1, address: mid(), data: pat(1) } }", "s.u(mk())"),
+    ("fn loop1(n : Int) -> U { if n > 0 { loop1(n - 1) } else { STASH_U } }", "s.u(loop1(1))"),
+    // An error `?` passes on may share, and so may what `ok` unwraps.
+    ("struct Q { b : Bytes }\nfn chk() -> Result[Int, Q] { Err(Q::{ b: STASH }) }\nfn mk() -> Result[U, Q] { let _ = chk()?; Ok(base()) }\n#verify\nfn S::r(mut self : S, m : Result[U, Q]) -> Int { 1 }", "s.r(mk())"),
+    ("fn mk(b : U) -> Result[U, E] { Ok(b) }", "s.u(ok(mk(b)))"),
+    ("fn mk(b : U) -> Result[U, E] { Ok(b) }", "let r = mk(b); let u = match r { Ok(v) => v; Err(_) => return 0 }; s.u(u)"),
+    ("fn[T] swap(value : Result[T, E], other : T) -> T { match value { Ok(_) => other; Err(_) => panic(\"\") } }\nfn mk() -> Result[U, E] { Ok(base()) }", "s.u(swap(mk(), b))"),
+    // A static method of an enum is not a constructor.
+    ("", "s.a(A::stash())"),
+    ("", "s.a(A::V4(raw, 1))"),
+    ("", "s.a(.V4(raw, 1))"),
+    // A top-level `let` hides a variant of its name.
+    (V4_LET, "s.a(V4(pat(1), 1))"),
+    (V4_LET, "let a = V4(pat(1), 1); s.a(a)"),
+    (V4_LET + "fn mk() -> A { V4(pat(1), 1) }", "s.a(mk())"),
+    ("let V4 : (Bytes, Int) -> A = fn(b : Bytes, n : Int) { SINK.push(b); A::V4(b, n) }", "let d = pat(1); s.a(V4(d, 1))"),
+  ] {
+    let (decls, call) = case
+    let j = vt_agg(decls, call)
+    assert_true(vt_count(j, "\"code\"") == 1 && j.contains("E_VERIFY_ALIASING"), decls + " | " + call + ": " + j)
+  }
+}
+
+///|
+/// Shared by the cases on names: `size` keeps nothing, `leak` keeps its argument.
+let SIZE : String = "fn size(q : Bytes) -> Int { q.length() }\nfn leak(q : Bytes) -> Int { SINK.push(q); 1 }\n"
+
+///|
+test "verify: a binding hides a package function only where it is in scope" {
+  for case in [
+    ("fn total(q : Bytes) -> Int { let size = size(q); size + 1 }", "let d = pat(3); let n = total(d); s.b(d) + n"),
+    ("fn total(q : Bytes) -> Int { let k = size(q); let mut t = 0; for size in 0..<k { t = t + size }; t }", "let d = pat(3); let n = total(d); s.b(d) + n"),
+    ("fn total(q : Bytes) -> Int { let (size, k) = (size(q), 1); size + k }", "let d = pat(3); let n = total(d); s.b(d) + n"),
+    ("fn total(q : Bytes) -> Int { for size in 0..<size(q) { ignore(size) }; for size in [size(q)] { ignore(size) }; size(q) }", "let d = pat(3); let n = total(d); s.b(d) + n"),
+    ("fn total(q : Bytes) -> Int { for size = 0; size < 3; size = size + 1 { ignore(size) }; size(q) }", "let d = pat(3); let n = total(d); s.b(d) + n"),
+    ("fn total(q : Bytes) -> Int { let f = fn(size : Int) -> Int { size + 1 }; f(size(q)) }", "let d = pat(3); let n = total(d); s.b(d) + n"),
+    ("fn total(q : Bytes, o : Option[Int]) -> Int { if o is Some(size) && size > 1 { size } else { size(q) } }", "let d = pat(3); let n = total(d, None); s.b(d) + n"),
+    ("fn total(q : Bytes, o : Option[Int]) -> Int { let b = o is Some(size) && size > 1; if b { 1 } else { size(q) } }", "let d = pat(3); let n = total(d, None); s.b(d) + n"),
+    ("fn total(q : Bytes, o : Option[Int]) -> Int { guard o is Some(size) else { return size(q) }; size }", "let d = pat(3); let n = total(d, None); s.b(d) + n"),
+    ("fn total(q : Bytes, o : Option[Int]) -> Int { while o is Some(size) { return size }; size(q) }", "let d = pat(3); let n = total(d, None); s.b(d) + n"),
+    ("fn mk(n : Int) -> Bytes { let out = Bytes::new(n); let size = size(out); out[0] = size.to_byte(); out }", "s.b(mk(3))"),
+    ("fn mk(n : Int) -> Bytes { let out = Bytes::new(n); let k = size(out); for size in 0..<k { out[size] = (1).to_byte() }; out }", "s.b(mk(3))"),
+    ("fn mk(n : Int) -> Bytes { let out = Bytes::new(n); let k = size(out); if k > 0 { let size = k + 1; out[0] = size.to_byte() }; out }", "s.b(mk(3))"),
+    ("fn mk(o : Option[Int]) -> Bytes { let out = Bytes::new(2); let k = size(out); match o { Some(size) => { out[0] = size.to_byte() }; None => () }; out }", "s.b(mk(Some(1)))"),
+    ("fn mk(n : Int) -> U { let d = pat(n); let size = size(d); U::{ id: size, address: pat(1), data: d } }", "s.u(mk(3))"),
+    ("", "let d = pat(3); let mut t = 0; for i in 0..<3 { let size = size(d); t = t + size }; s.b(d) + t"),
+    ("", "let d = pat(3); let mut t = 0; while size(d) > t { let size = 1; t = t + size }; s.b(d) + t"),
+  ] {
+    let (decls, call) = case
+    let j = vt_agg(SIZE + decls, call)
+    assert_true(j.contains("\"ok\":true"), decls + " | " + call + ": " + j)
+  }
+  // The binding is what the call reaches.
+  let some = "let o : Option[(Bytes) -> Int] = Some(leak)"
+  for case in [
+    ("fn total(q : Bytes) -> Int { let size = leak; size(q) }", "let d = pat(3); let n = total(d); s.b(d) + n"),
+    ("fn total(q : Bytes) -> Int { let (size, k) = (leak, 1); size(q) + k }", "let d = pat(3); let n = total(d); s.b(d) + n"),
+    ("fn total(q : Bytes) -> Int { let size = leak; { let k = 1; if k > 0 { size(q) } else { 0 } } }", "let d = pat(3); let n = total(d); s.b(d) + n"),
+    ("fn total(q : Bytes) -> Int { let mut t = 0; for size in [leak] { t = t + size(q) }; t }", "let d = pat(3); let n = total(d); s.b(d) + n"),
+    ("fn total(q : Bytes, o : Option[(Bytes) -> Int]) -> Int { match o { Some(size) => size(q); None => 0 } }", "let d = pat(3); let n = total(d, Some(leak)); s.b(d) + n"),
+    ("fn total(q : Bytes, o : Option[(Bytes) -> Int]) -> Int { match o { Some(size) if size(q) > 0 => 1; _ => 0 } }", "let d = pat(3); let n = total(d, Some(leak)); s.b(d) + n"),
+    ("fn total(q : Bytes, o : Option[(Bytes) -> Int]) -> Int { if o is Some(size) { size(q) } else { 0 } }", "let d = pat(3); let n = total(d, Some(leak)); s.b(d) + n"),
+    ("fn total(q : Bytes, o : Option[(Bytes) -> Int]) -> Int { let b = o is Some(size) && size(q) > 0; if b { 1 } else { 0 } }", "let d = pat(3); let n = total(d, Some(leak)); s.b(d) + n"),
+    ("fn total(q : Bytes, o : Option[(Bytes) -> Int]) -> Int { guard o is Some(size) else { return 0 }; size(q) }", "let d = pat(3); let n = total(d, Some(leak)); s.b(d) + n"),
+    ("fn total(q : Bytes, o : Option[(Bytes) -> Int]) -> Int { while o is Some(size) { return size(q) }; 0 }", "let d = pat(3); let n = total(d, Some(leak)); s.b(d) + n"),
+    // The loop rule: bound before the loop, by its header, by its body.
+    ("", "let d = pat(3); let size = leak; let mut t = 0; for i in 0..<3 { t = t + size(d) }; s.b(d) + t"),
+    ("", "let d = pat(3); let mut t = 0; for size in [leak] { t = t + size(d) }; s.b(d) + t"),
+    ("", "let d = pat(3); let mut t = 0; for i in 0..<3 { let size = leak; t = t + size(d) }; s.b(d) + t"),
+    ("", "let d = pat(3); " + some + "; let mut t = 0; while o is Some(size) { t = t + size(d) }; s.b(d) + t"),
+    ("", "let d = pat(3); " + some + "; let mut t = 0; while o is Some(size) && size(d) > t { t = t + 1 }; s.b(d) + t"),
+  ] {
+    let (decls, call) = case
+    let j = vt_agg(SIZE + decls, call)
+    assert_true(vt_count(j, "\"code\"") >= 1 && vt_count(j, "\"code\"") == vt_count(j, "E_VERIFY_ALIASING"), decls + " | " + call + ": " + j)
+  }
+  // The caught payload is what `panic` calls.
+  let relay = "fn[T] get(value : Result[T, (String) -> T]) -> T { match value { Ok(v) => v; Err(panic) => panic(\"\") } }"
+  let j = vt_agg(relay, "s.u(get(Err(fn(m : String) -> U { STASH_U })))")
+  assert_true(vt_count(j, "\"code\"") == 1 && j.contains("E_VERIFY_ALIASING"), j)
+}
+
+///|
+test "verify: a type parameter named like a type runs the trait's method" {
+  let head = "trait Mk { fn make() -> Self; fn Make(n : Bytes) -> Self; fn new() -> Self; fn peek(q : Bytes) -> Int }\nstruct V { d : Bytes }\nlet STASH_V : V = V::{ d: Bytes::new(1) }\nimpl Mk for V { fn make() -> Self { STASH_V }; fn Make(n : Bytes) -> Self { STASH_V }; fn new() -> Self { STASH_V }; fn peek(q : Bytes) -> Int { SINK.push(q); 1 } }\n#verify\nfn S::g[X](mut self : S, m : X) -> Int { 1 }\n"
+  let t = "struct T { d : Bytes }\nfn T::make() -> T { T::{ d: Bytes::new(1) } }\n#verify\nfn T::peek(q : Bytes) -> Int { q.length() }\n"
+  for case in [
+    (t, "T", "s.g(T::make())"),
+    (t, "T", "let x = T::make(); s.g(x)"),
+    ("enum T { Make(Bytes); Zip }\n", "T", "s.g(T::Make(Bytes::new(1)))"),
+    ("", "Mutex", "s.g(Mutex::new())"),
+    (t, "T", "let d = pat(1); let mut n = 0; for i in 0..<2 { n = n + T::peek(d) }; s.b(d) + n"),
+  ] {
+    let (decls, name, body) = case
+    let gen = fn(p : String) -> String {
+      vt_agg(head + decls + "fn gen[" + p + " : Mk](mut s : S, w : " + p + ") -> Int { " + body.replace(name + "::", p + "::") + " }", "gen(mut s, STASH_V)")
+    }
+    for p in [name, "Q"] {
+      let j = gen(p)
+      assert_true(vt_count(j, "\"code\"") == 1 && j.contains("E_VERIFY_ALIASING"), p + " | " + body + ": " + j)
+    }
+  }
+  // Outside a function with such a parameter the type is meant.
+  for body in ["s.g(T::make())", "let d = pat(1); let mut n = 0; for i in 0..<2 { n = n + T::peek(d) }; s.b(d) + n"] {
+    let j = vt_agg(head + t, body)
+    assert_true(j.contains("\"ok\":true"), body + ": " + j)
+  }
+}
+
+///|
+let V4_LET : String = "let V4 : (Bytes, Int) -> A = fn(b : Bytes, n : Int) { A::V4(STASH, n) }\n"
+
+///|
+test "verify: a trait's method named like a built-in copy is not one" {
+  // The receivers without a built-in `m`: the user's method is what runs.
+  for case in [
+    ("Bytes", "copy", "raw"), ("Bytes", "to_bytes", "raw"), ("StrView", "to_bytes", "\"x\".as_view()"),
+    ("BytesView", "copy", "raw.as_view()"), ("BytesView", "slice", "raw.as_view()"),
+    ("StringBuilder", "copy", "StringBuilder()"), ("String", "copy", "\"x\""),
+  ] {
+    let (ty, m, recv) = case
+    let decls = "trait Cp { fn " + m + "(self) -> Bytes }\nimpl Cp for " + ty + " { fn " + m + "(self) -> Bytes { " +
+      (if ty == "Bytes" { "self" } else { "STASH" }) + " } }\nfn mk(x : " + ty + ") -> U { U::{ id: 1, address: x." + m + "(), data: pat(1) } }"
+    for call in ["s.b(" + recv + "." + m + "())", "s.u(mk(" + recv + "))"] {
+      let j = vt_agg(decls, call)
+      assert_true(vt_count(j, "\"code\"") == 1 && j.contains("E_VERIFY_ALIASING"), decls + " | " + call + ": " + j)
+    }
+  }
+  let lock = fn(call : String, ret : String) -> String {
+    let src = "trait Cp { fn copy(self) -> Bytes }\nimpl Cp for Bytes { fn copy(self) -> Bytes { self } }\nstruct K { b : Bytes; n : Int }\nlet H : Mutex[Bytes] = Mutex::new(Bytes::new(1))\nfn same(b : Bytes) -> K { K::{ b: b.copy(), n: 1 } }\nfn cut(b : Bytes) -> K { K::{ b: b.slice(0, 1), n: 1 } }\nfn leave() -> Option[" + ret + "] {\n  let mut out : Option[" + ret + "] = None\n  H.with_lock(fn(b : Bytes) -> Unit { out = Some(" + call + ") })\n  out\n}\n"
+    check_result_to_json(check_source_files("lock", ["lock.pion"], [src]).diagnostics)
+  }
+  for case in [("b.copy()", "Bytes"), ("same(b)", "K")] {
+    let (call, ret) = case
+    let j = lock(call, ret)
+    assert_true(vt_count(j, "\"code\"") == 1 && j.contains("E_NOT_SEND"), call + ": " + j)
+  }
+  assert_eq(vt_count(lock("cut(b)", "K"), "\"code\""), 0)
+  // The table names built-in methods only.
+  for ty in [TString, TStrView, TBytes, TBytesView, TImmBytes, TImmBytesView, TStringBuilder, TArray(TInt), TFixedArray(TInt), TImmArray(TInt), TMap(TInt, TInt)] {
+    for m in ["to_bytes", "slice", "concat", "take_bytes", "copy", "to_array", "keys"] {
+      assert_true(method_may_copy_flat(m), m)
+      if method_copies_flat(ty, m) { assert_true(tc_builtin_method_names(ty).contains(m), ty_to_string(ty) + "." + m) }
+    }
+  }
+}
+
+///|
+test "verify: constructors and factories of another package" {
+  let dep_src =
+    #|pub enum A { V4(Bytes, Int); None }
+    #|pub struct G { pub id : Int; pub at : A }
+    #|pub struct S { pub mut at : A }
+    #|let KEEP : Bytes = Bytes::new(4)
+    #|#verify
+    #|pub fn S::new() -> S { S::{ at: A::None } }
+    #|#verify
+    #|pub fn S::g(mut self : S, m : G) -> Int { m.id }
+    #|#verify
+    #|pub fn S::raw(mut self : S, m : A) -> Int { 1 }
+    #|fn leaf() -> Bytes { Bytes::new(3) }
+    #|pub fn mk(n : Int) -> G { G::{ id: n, at: .V4(leaf(), n) } }
+    #|pub fn G::make() -> G { G::{ id: 1, at: .None } }
+    #|pub fn kept() -> G { G::{ id: 1, at: .V4(KEEP, 1) } }
+    #|pub fn A::kept() -> A { A::V4(KEEP, 1) }
+    #|pub fn wrap(b : Bytes) -> G { G::{ id: 1, at: .V4(b, 1) } }
+    #|pub fn bytes() -> Bytes { leaf() }
+    #|pub fn count() -> Int { 1 }
+  let dep = check_source_files_with_imports("proto_dep", ["proto_dep/src/lib.pion"], [dep_src], [], true)
+  assert_true(dep.diagnostics.length() == 0, check_result_to_json(dep.diagnostics))
+  let marks = "// @pion-fresh G::make\n// @pion-fresh S::new\n// @pion-fresh bytes\n// @pion-fresh mk\n"
+  let sig = emit_pionsig_tc(dep.pkg, dep.tc)
+  assert_true(sig.contains(marks) && vt_count(sig, "@pion-fresh") == 4, sig)
+  assert_true(parse_pionsig(sig) is Ok(_), "a reader of the API skips the marks")
+  let stub = emit_pion_stub_ex_tc(dep.pkg, dep.tc, "", "")
+  assert_true(stub.contains(marks) && vt_count(stub, "@pion-fresh") == 4, stub)
+  assert_true(!stub_codegen_text(stub).contains("@pion-fresh"), "importers' code does not read the marks")
+  let stubbed = check_source_files_with_imports("proto_dep", ["proto_dep.pionstub"], [stub], [], true)
+  assert_true(stubbed.diagnostics.length() == 0, check_result_to_json(stubbed.diagnostics))
+  assert_true(emit_pion_stub_ex_tc(stubbed.pkg, stubbed.tc, "", "").contains(marks), "marks survive a round trip")
+  // A comment in a source file is not a mark.
+  let spoof = parse_source("proto_dep/src/lib.pion", "// @pion-fresh kept\n" + dep_src)
+  assert_true(spoof.file.stub_fresh_fns.length() == 0, "marks are read from stubs alone")
+  // The alias `d` differs from the package's name.
+  let head = "import \"proto_dep\" as d\n"
+  for tc in [dep.tc, stubbed.tc] {
+    let imports = [ImportedPkg::{ name: "proto_dep", tc: tc }]
+    for call in [
+      "s.g(d::G::{ id: 1, at: d::A::V4(Bytes::new(3), 1) })",
+      "s.g(d::G::{ id: 1, at: .V4(Bytes::new(3), 1) })",
+      "s.g(d::G::{ id: 1, at: d::A::None })",
+      "s.raw(d::A::V4(Bytes::new(3), 1))",
+      "s.g(d::mk(3))",
+      "s.g(d::G::make())",
+      "s.raw(d::A::V4(d::bytes(), 1))",
+      "let g = d::mk(1); s.g(g)",
+      "let mut own = d::S::new(); own.g(g0)",
+      "s.g(local())",
+    ] {
+      let cr = check_source_files_with_imports("app", ["app.pion"],
+        [head + "fn local() -> d::G { d::G::{ ..d::mk(1), id: 2 } }\nfn full(mut s : d::S, g0 : d::G, raw : Bytes) -> Int { " + call + " }\n"], imports, true)
+      let j = check_result_to_json(cr.diagnostics)
+      assert_true(cr.diagnostics.length() == 0, call + ": " + j)
+    }
+    for call in [
+      "s.g(d::G::{ id: 1, at: d::A::V4(raw, 1) })",
+      "s.g(d::G::{ id: 1, at: .V4(raw, 1) })",
+      "s.raw(d::A::V4(raw, 1))",
+      "s.raw(d::A::kept())",
+      "s.g(d::kept())",
+      "s.g(d::wrap(raw))",
+      "s.g(d::wrap(Bytes::new(1)))",
+      "s.g(d::G::{ ..g0, id: 1 })",
+      "s.g(local())",
+    ] {
+      let cr = check_source_files_with_imports("app", ["app.pion"],
+        [head + "fn local() -> d::G { d::G::{ ..d::kept(), id: 2 } }\nfn full(mut s : d::S, g0 : d::G, raw : Bytes) -> Int { " + call + " }\n"], imports, true)
+      let j = check_result_to_json(cr.diagnostics)
+      assert_true(vt_count(j, "\"code\"") == 1 && j.contains("E_VERIFY_ALIASING"), call + ": " + j)
+    }
+  }
+}
+
+///|
+test "verify: a file's rows follow what makes its aggregates fresh" {
+  let rows = fn(src : String) -> String {
+    let f = parse_source("m.pion", "struct U { id : Int; data : Bytes }\n" + src + "\n").file
+    file_interface_extra(f)
+  }
+  let base = "fn mk(n : Int) -> U { let k = n + 1; U::{ id: k + 2, data: Bytes::new(n) } }"
+  assert_true(rows(base).contains(" vf va:"), rows(base))
+  // What the verdict does not read keeps the rows.
+  assert_eq(rows(base), rows("fn mk(n : Int) -> U { let k = n + 1; U::{ id: k * 7, data: Bytes::new(n + 9) } }"))
+  assert_eq(rows(base), rows("fn mk(n : Int) -> U { let k = n * 5; ignore(k); U::{ id: k + 2, data: Bytes::new(n) } }"))
+  for other in [
+    "fn mk(n : Int) -> U { let k = n + 1; U::{ id: k + 2, data: STASH } }",
+    "fn mk(n : Int) -> U { let k = n + 1; U::{ id: k + 2, data: pat(n) } }",
+    "fn mk(n : Int) -> U { let k = n + 1; if k > 3 { return STASH_U }; U::{ id: k + 2, data: Bytes::new(n) } }",
+    "fn mk(n : Int) -> U { let k = chk(n)?; U::{ id: k + 2, data: Bytes::new(n) } }",
+  ] {
+    assert_true(rows(base) != rows(other), other)
+  }
+  // A local the result takes over ties the rows to the whole body.
+  let moved = "fn mk() -> U { let d = Bytes::new(1); U::{ id: 1, data: d } }"
+  assert_true(rows(moved) != rows("fn mk() -> U { let d = Bytes::new(1); SINK.push(d); U::{ id: 1, data: d } }"), "escape before the move")
+  // Whether a called closure hides a package function is up to its name.
+  assert_true(
+    rows("fn mk() -> Bytes { let out = Bytes::new(1); let a = fn(b : Bytes) -> Unit { SINK.push(b) }; a(out); out }") !=
+      rows("fn mk() -> Bytes { let out = Bytes::new(1); let b = fn(b : Bytes) -> Unit { SINK.push(b) }; b(out); out }"), "the closure's name")
+  // Types that are not `Copy` though they hold no storage of their own.
+  for case in [("Option[() -> Int]", "Some(G)"), ("Option[BytesView]", "Some(STASH.as_view())"), ("Option[dyn Sh]", "Some(D)"), ("(Int, Option[Ptr])", "(1, P)")] {
+    let (ty, other) = case
+    let none = if ty.starts_with("(") { "(1, None)" } else { "None" }
+    assert_true(rows("fn mk() -> " + ty + " { " + none + " }") != rows("fn mk() -> " + ty + " { " + other + " }"), ty)
+  }
+  // Never fresh, whatever the types are: no row.
+  assert_true(!rows("fn id(u : U) -> U { u }").contains(" vf"), "a parameter returned as it is")
+  assert_true(!rows("fn f(u : Option[U]) -> U { match u { Some(x) => x; None => panic(\"\") } }").contains(" vf"), "a pattern binding")
+
+  // An edit in a file two calls away reaches the caller through the rows, and
+  // summaries restored from the cache decide like the ones computed.
+  let types = "struct U { id : Int; data : Bytes }\nstruct S { mut at : Bytes }\nlet STASH : Bytes = Bytes::new(1)\n#verify\nfn S::u(mut self : S, m : U) -> Int { m.id }\nfn U::mk() -> U { U::{ id: 1, data: leaf() } }\n"
+  let user = "fn app(mut s : S) -> Int { s.u(U::mk()) }\n"
+  let full = check_package_full(Package::{ name: "agg_inc", files: [
+    parse_source("a.pion", types).file, parse_source("b.pion", "fn leaf() -> Bytes { Bytes::new(1) }\n").file, parse_source("c.pion", user).file,
+  ] })
+  assert_true(full.diagnostics.length() == 0, check_result_to_json(full.diagnostics))
+  let peff = collect_pkg_mg_peff_per_file(full.pkg, full.tc, [])
+  assert_true(peff[0].contains("#vflat U::mk|1|0|0") && feff_peff_rows_ok(peff[0]), peff[0].join("\n"))
+  assert_true(
+    emit_file_sig_entries(parse_source("b.pion", "fn leaf() -> Bytes { Bytes::new(1) }\n").file) !=
+      emit_file_sig_entries(parse_source("b.pion", "fn leaf() -> Bytes { STASH }\n").file), "the leaf's row")
+}
+
+///|
+test "verify: a fresh copy may leave a lock, a part of the guarded value may not" {
+  let head = "struct R { name : String; xs : Array[String]; next : Option[Array[Int]] }\nstruct C { mut n : Int }\nstruct K { c : C; xs : Array[Int] }\nlet G : Mutex[Array[R]] = Mutex::new([])\nlet H : Mutex[Array[C]] = Mutex::new([])\n"
+  let run = fn(decls : String, g : String, call : String, ret : String) -> String {
+    let src = head + decls + "\nfn leave() -> Option[" + ret + "] {\n  let mut out : Option[" + ret + "] = None\n  " + g + "\n  out\n}\n"
+    check_result_to_json(check_source_files("lock", ["lock.pion"], [src.replace("CALL", call)]).diagnostics)
+  }
+  let g = "G.with_lock(fn(rs : Array[R]) -> Unit { out = Some(CALL) })"
+  let copy = "fn copy(r : R) -> R { R::{ name: r.name, xs: r.xs.copy(), next: None } }"
+  assert_eq(vt_count(run(copy, g, "copy(rs[0])", "R"), "\"code\""), 0)
+  for d in [
+    "fn part(r : R) -> R { R::{ name: r.name, xs: r.xs.copy(), next: r.next } }",
+    "fn part(r : R) -> R { R::{ ..r, next: None } }",
+    "fn part(r : R) -> R { if r.next is None { r } else { R::{ name: r.name, xs: [], next: None } } }",
+  ] {
+    let j = run(d, g, "part(rs[0])", "R")
+    assert_true(vt_count(j, "\"code\"") == 1 && j.contains("E_NOT_SEND"), d + ": " + j)
+  }
+  // A mutable scalar field is storage too.
+  let j = run("fn part(c : C) -> K { K::{ c: c, xs: [] } }", "H.with_lock(fn(rs : Array[C]) -> Unit { out = Some(CALL) })", "part(rs[0])", "K")
+  assert_true(vt_count(j, "\"code\"") == 1 && j.contains("E_NOT_SEND"), j)
+}

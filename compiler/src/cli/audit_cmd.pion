@@ -3,6 +3,37 @@ struct DrvAuditOptions {
   include_tests : Bool
   include_deps : Bool
   reports : Array[AuditReport]
+  /// Packages whose tests were asked for and not read: their sources have errors.
+  tests_skipped : Array[DrvAuditSkipped]
+}
+
+///|
+struct DrvAuditSkipped {
+  name : String
+  files : Array[String]
+}
+
+///|
+/// `,"tests_skipped":[...]`, empty when no test file was left out.
+fn drv_audit_skipped_json(skipped : Array[DrvAuditSkipped]) -> String {
+  if skipped.length() == 0 { return "" }
+  let sb = StringBuilder()
+  sb.write_string(",\"tests_skipped\":[")
+  let mut first = true
+  for s in skipped {
+    if !first { sb.write_string(",") }
+    first = false
+    sb.write_string("{\"name\":" + json_quote(s.name) + ",\"files\":[")
+    let mut first_file = true
+    for f in s.files {
+      if !first_file { sb.write_string(",") }
+      first_file = false
+      sb.write_string(json_quote(f))
+    }
+    sb.write_string("]}")
+  }
+  sb.write_string("]")
+  sb.to_string()
 }
 
 ///|
@@ -63,15 +94,24 @@ fn drv_run_audit_cmd(world : World, args : Array[String]) -> Int {
     Err(msg) => return drv_cmd_fail(world, as_json, msg)
     Ok(_) => ()
   }
-  let opts = DrvAuditOptions::{ include_tests: include_tests, include_deps: include_deps, reports: [] }
+  let opts = DrvAuditOptions::{ include_tests: include_tests, include_deps: include_deps, reports: [], tests_skipped: [] }
   match drv_lint_eval(world, paths, locked, offline, target, Map([]), all_workspace=all_workspace, audit=Some(opts)) {
     Err(msg) => drv_cmd_fail(world, as_json, msg)
     Ok(ev) => {
       if ev.has_errors {
         if as_json {
-          io_println(world, drv_json_with_warnings(check_result_to_json(ev.diagnostics), ev.warnings))
+          let head = check_result_to_json(ev.diagnostics)
+          let json = slice_str(head, 0, head.length() - 1) + drv_audit_skipped_json(opts.tests_skipped) + "}"
+          io_println(world, drv_json_with_warnings(json, ev.warnings))
         } else {
           for d in ev.diagnostics { io_eprintln(world, diagnostic_to_json(d)) }
+          for s in opts.tests_skipped {
+            io_eprintln(
+              world,
+              "note: " + s.name + ": " + s.files.length().to_string() +
+                " *_test.pion file(s) not checked, since the package's sources have errors: fix those and audit again",
+            )
+          }
         }
         return 1
       }
