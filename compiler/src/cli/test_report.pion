@@ -1,0 +1,91 @@
+///|
+/// What `pionc test --report` will write. One run per process, and errors come
+/// up in many places (`drv_test_fail`), so it is not passed along.
+struct DrvTestReport {
+  mut path : String
+  /// Error documents end with `reach_snapshot`, as under `--json`.
+  mut reach : Bool
+  mut doc : String
+}
+
+///|
+let DRV_TEST_REPORT : Mutex[DrvTestReport] = Mutex::new(DrvTestReport::{ path: "", reach: false, doc: "" })
+
+///|
+/// How every report starts. A file without it is never replaced or removed.
+let DRV_TEST_REPORT_MARK : String = "{\"pion_test_report\":1,"
+
+///|
+fn drv_test_report_path() -> String {
+  DRV_TEST_REPORT.with_lock(fn(r : DrvTestReport) -> String { r.path })
+}
+
+///|
+/// Keeps the document `--json` prints. The first one stays: `--json` ends at the
+/// first error, while a text run goes on with the other packages.
+fn drv_test_report_keep(doc : String) -> Unit {
+  DRV_TEST_REPORT.with_lock(fn(r : DrvTestReport) -> Unit { if r.doc.length() == 0 { r.doc = doc } })
+}
+
+///|
+/// Whether `path` is taken by something other than an earlier report.
+fn drv_test_report_foreign(world : World, path : String) -> Bool {
+  let kind = drv_lstat_kind(path)
+  kind != 0 && !(kind == 1 && drv_starts_with(fs_read(world, path).unwrap_or(""), DRV_TEST_REPORT_MARK))
+}
+
+///|
+/// Checks the report path and removes the earlier report, so that a run that is
+/// killed leaves none that says it passed. No input needs protection: an existing
+/// file is refused unless it is a report. `others` are the files the command line
+/// names for other uses.
+fn drv_test_report_start(
+  world : World,
+  path : String,
+  as_json : Bool,
+  target : String,
+  out_bin_arg : String,
+  others : Array[String],
+) -> Result[Unit, String] {
+  if path.length() == 0 {
+    return Ok(())
+  }
+  drv_reach_check_write_path(world, path, target, out_bin_arg, drv_resolve_cache_dir(world), others, false, flag="--report")?
+  if drv_test_report_foreign(world, path) {
+    return Err("--report path `" + path + "` exists and is not a report of `pionc test`: remove it or choose another path")
+  }
+  let _ = fs_remove(world, path)
+  if drv_lstat_kind(path) != 0 {
+    return Err("--report cannot remove the earlier report `" + path + "`")
+  }
+  DRV_TEST_REPORT.with_lock(fn(r : DrvTestReport) -> Unit { r.path = path })
+  drv_test_report_echo(!as_json)
+  Ok(())
+}
+
+///|
+/// Whether failing tools give a text run's report their output (`drv_exec_tool`).
+fn drv_test_report_echo(on : Bool) -> Unit {
+  DRV_TOOL_ECHO.store(if on && drv_test_report_path().length() > 0 { 1 } else { 0 })
+}
+
+///|
+/// Writes the report at the end of the run and gives the exit code: `rc`, or `5`
+/// when only the report is missing.
+fn drv_test_report_end(world : World, rc : Int) -> Int {
+  let (path, doc) = DRV_TEST_REPORT.with_lock(fn(r : DrvTestReport) -> (String, String) { (r.path, r.doc) })
+  if path.length() == 0 {
+    return rc
+  }
+  let err = if doc.length() == 0 {
+    "the run did not complete"
+  } else if drv_test_report_foreign(world, path) {
+    "something else was created at `" + path + "` during the run"
+  } else if !drv_write_text_atomic(world, path, DRV_TEST_REPORT_MARK + slice_str(doc, 1, doc.length()) + "\n") {
+    "cannot write `" + path + "`"
+  } else {
+    return rc
+  }
+  io_eprintln(world, drv_err_text("test report not written: " + err))
+  if rc == 0 || rc == 4 { 5 } else { rc }
+}

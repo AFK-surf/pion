@@ -2850,7 +2850,7 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
   - Exits `0` iff `diagnostics` is empty, else `1` while still emitting best-effort JSON. Virtual workspaces require `--package <name>`.
 - `<path>` may be a file, a package directory (its `src/` included) or a `pion.toml` workspace root: `defs`/`sig`/`callers`/`analyze` then cover every package in one call.
 
-### 5.3 `pionc test [--release|--dev] [--profile[=alloc,rc|alloc|rc|all]] [--json] [--timings] [--target <t>] [--workspace] [--package <name>|-p <name>]... [--exclude <name>]... [--deps|--no-deps|--only-pkg] [--filter <substr>]... [--allow-empty] [--jobs <n>] [--run-jobs <n>] [--isolate] [--events <path>] [--no-run [-o <out>]] [--write-reach <out>] [--affected-from <base> [--always-filter <substr>]... [--explain] [--allow-unverified-baseline]] [path1 ...]`
+### 5.3 `pionc test [--release|--dev] [--profile[=alloc,rc|alloc|rc|all]] [--json] [--timings] [--target <t>] [--workspace] [--package <name>|-p <name>]... [--exclude <name>]... [--deps|--no-deps|--only-pkg] [--filter <substr>]... [--allow-empty] [--jobs <n>] [--run-jobs <n>] [--isolate] [--events <path>] [--report <path>] [--no-run [-o <out>]] [--write-reach <out>] [--affected-from <base> [--always-filter <substr>]... [--explain] [--allow-unverified-baseline]] [path1 ...]`
 - Runs all `test "name" { ... }` blocks (active `debug_assert` by default / `--dev`). Passing `--release` (mutually exclusive with `--dev`) compiles both dependency packages and test binaries in release mode — stripping `debug_assert` to 0 bytes (while keeping `assert`, `panic`,
   `abort`, and explicit test assertions active), applying release QBE IL optimizations and native RC fast-path inlining (`inline_pion_native_rc_ssa_opts`),
   and passing `-Os` (`/O1` for `cl.exe` / `clang-cl`) to `[link] c_sources` unless `cc_flags` already specifies `-O*`/`/O*`. Release dependency `.o` and `cstub_*.o` artifacts use the exact same CAS keys as default native executable `pionc build --release` (same target,
@@ -2939,6 +2939,19 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
     a batch that failed at exit credits none and defers all.
   - `summary` gives test outcome `ok`, final `total`, `passed`, `failed`, `isolated_reruns` (fallback processes only), `build_ms` and `run_ms`.
     An allowed empty selection emits only `run_start` and a successful zero-test `summary`.
+- **Report file** (`--report <path>` or `--report=<path>`) writes the document `--json` prints for the same run, with `"pion_test_report":1` as an added first member and otherwise byte for byte, to a file once at the end of the run, atomically.
+  Text output, exit codes and build/run overlap stay as they are without it.
+  - Failed tests are in the report like under `--json`.
+    When preparation or a build fails, the report is the error document of the first error, as `--json` would print it, even if a text run goes on to test other packages.
+    That includes the excerpt of what a failing tool printed ("Failing toolchain steps under `--json`"): a text run then takes the tool's stdout and stderr through a pipe and passes all of it on to its own stderr, and its `error:` line stays without the excerpt.
+  - With `--json` stdout and the file hold the same document, with `--no-run` the file holds the build-only document, and with `--events` both files are written.
+  - The path is refused before anything is loaded (exit `1`, nothing written) when it exists and is not an earlier report (a regular file that starts with `{"pion_test_report":1,`), so no input is ever replaced;
+    when it is a directory or inside the active CAS directory;
+    and when it is the `--output`, `--events`, `--write-reach` or `--affected-from` file.
+    An earlier report is then removed, still before anything is loaded, and the run exits `1` if it cannot be.
+    A run that is killed therefore leaves no report, never the earlier one.
+  - A report that cannot be written comes with one `error:` line on stderr and leaves the results as they are: failed tests or preparation still exit `1`, everything else exits `5`, also when the `--write-reach` snapshot was not written either.
+  - Errors in the command line itself (an unknown or incompatible option, no target) come before the report and leave the file alone.
 - **Build-only test inspection (`--no-run [-o <out>|--output <out>]`)**: compiles and links the selected test binary(ies) (native host or `--target wasm32`, sharing the exact same `testbin` / `testmeta` CAS entries as normal `pionc test` for pure-Pion packages without requiring `node` for `wasm32`;
   packages with native external `[link]`/`[link.test]` inputs — `c_sources`, `rc_sources`, `objects`, `libs` / `-l`, `search_paths`, `flags`, `frameworks`, or external linker search env — still reuse cached Pion `.o`/`.objs`/`.pionstub` artifacts while compiling C/C++/RC inputs and linking the test binary fresh so external preprocessor, precompiled-header, inline-assembly, response-file, autolink, or external-library inputs can never serve a stale binary) and exits without executing any test.
   Under `--json`, prints `{"ok":true,"no_run":true,"target":"...","release":bool[,"wasm_rt":"..."],"packages":[...],"binaries":[{"package":"...","binary":"...","env":{...},"tests":[...],"files":[...],"selected":[...]}],"deps_skipped":N}` where `tests` is the compiler's exact ordered test list matching 0-based argv indices (`<binary> <idx>` or `node <wasm_rt> <binary> <idx>`), `selected` lists the indices matched by `--filter`, `"binary"` and `"wasm_rt"` resolve relative paths against the working directory using host OS path rules so manifest consumers can invoke `<binary> <idx>` or `node <wasm_rt> <binary> <idx>` from any working directory, and `"wasm_rt"` is emitted only when the resolved Wasm runtime script exists on disk.
@@ -3092,7 +3105,7 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
     `"written":false` makes the top-level `ok` `false`, while `total`, `passed`, `failed` and `tests` stay those of the tests.
     In text mode a report without its snapshot comes with one `error:` line on stderr saying why.
     Exit code `4` means exactly that preparation and all tests passed (under `--no-run`: every binary was built) and the snapshot was not written;
-    any test, preparation or argument error exits `1`, with or without a snapshot error, so a caller that can do without the new snapshot accepts `4` and nothing else.
+    any test, preparation or argument error exits `1`, with or without a snapshot error, so a caller that can do without the new snapshot accepts `4` and nothing else (`5` is a missing `--report` file, below).
     A successful run writes `"verified": true` exactly when tests were enabled and every test skipped by reachability was vouched for by a verified baseline.
     The format holds no per-test verdict: a snapshot is written only after every test that ran passed, so a verified snapshot lists only tests that passed then or were skipped on a verified baseline.
     A test that failed in the shared process, or whose shared process failed at exit, and passed only in its isolated rerun does not stop the snapshot but is left out of it, like it is never recorded in the pure-test result cache: a later run that has only this snapshot as its baseline selects the test as `added`, until it passes without a rerun.

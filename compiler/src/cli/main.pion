@@ -4357,9 +4357,12 @@ fn drv_target_as_flags(
 /// so nothing it prints reaches this process's stdout or stderr, and a failure
 /// detail carries `drv_tool_output_excerpt` of that output. A Windows status
 /// such as `0xC0000005` (a negative exit code) leads the detail in hex.
+/// With `DRV_TOOL_ECHO` a run without `quiet` prints the output to stderr and
+/// has it in the detail too, for the report alone (`drv_tool_err_report_only`).
 fn drv_exec_tool(world : World, argv : Array[String], quiet : Bool) -> (Int, String) {
-  let (code, out) = if quiet {
-    drv_exec_env(argv, "", 2)
+  let echo = !quiet && DRV_TOOL_ECHO.load() != 0
+  let (code, out) = if quiet || echo {
+    drv_exec_env(argv, "", if echo { 6 } else { 2 })
   } else {
     (proc_exec(world, argv), "")
   }
@@ -4367,6 +4370,7 @@ fn drv_exec_tool(world : World, argv : Array[String], quiet : Bool) -> (Int, Str
     return (0, "")
   }
   let excerpt = drv_tool_output_excerpt(out)
+  let excerpt = if echo { drv_tool_err_report_only(excerpt) } else { excerpt }
   if code > 0 {
     return (code, excerpt)
   }
@@ -4429,9 +4433,54 @@ fn drv_tool_output_excerpt(out : String) -> String {
 fn drv_tool_err(msg : String, detail : String) -> String {
   if detail.length() == 0 {
     msg
+  } else if str_code_at(detail, 0) == 1 {
+    // Report-only: so is the separator.
+    msg + "\u{1}: " + slice_str(detail, 1, detail.length())
   } else {
     msg + ": " + detail
   }
+}
+
+///|
+/// Set while a text `pionc test --report` builds: the report has the output of a
+/// failing tool as `--json` does, and the terminal shows it once, from the tool.
+let DRV_TOOL_ECHO : AtomicInt = AtomicInt::new(0)
+
+///|
+/// `detail` between U+0001 and U+0002: the part of an error message that only
+/// the report shows (`drv_tool_err_view`).
+fn drv_tool_err_report_only(detail : String) -> String {
+  if detail.length() == 0 {
+    return ""
+  }
+  let sb = StringBuilder()
+  sb.write_string("\u{1}")
+  for i in 0..<detail.length() {
+    let c = str_code_at(detail, i)
+    if c != 1 && c != 2 { sb.write_string(slice_str(detail, i, i + 1)) }
+  }
+  sb.write_string("\u{2}")
+  sb.to_string()
+}
+
+///|
+/// `msg` with (`report`) or without its report-only parts.
+fn drv_tool_err_view(msg : String, report : Bool) -> String {
+  if drv_find_substr(msg, "\u{1}", 0) < 0 {
+    return msg
+  }
+  let sb = StringBuilder()
+  let mut from = 0
+  let mut hidden = false
+  for i in 0..=msg.length() {
+    let c = if i < msg.length() { str_code_at(msg, i) } else { 2 }
+    if c == 1 || c == 2 {
+      if report || !hidden { sb.write_string(slice_str(msg, from, i)) }
+      from = i + 1
+      hidden = c == 1
+    }
+  }
+  sb.to_string()
 }
 
 ///|
@@ -9074,7 +9123,7 @@ fn drv_usage_text() -> String {
   "  pionc profile summary|diff [options] <file> [<patched>]\n" +
   "  pionc bench [--json] [--release] [--locked] [--offline] [--jobs <n>] [-l <lib>|--link <lib>] [--package <name>|-p <name>] [--filter <substr>|--filter=<substr>]... [--allow-empty] [--target <target>] [--iters <N>] [--samples <K>] [--warmup-ms <ms>] [--time-ms <ms>] [--save <path>] [--compare <base.json>] [--profile[=cpu|alloc|rc|all|counters]] [--profile-out <path>] [--sample-rate <N>] [--profile-hz <Hz>] [--retained] [path]\n" +
   "  pionc fmt [--check] [--json] [--jobs <n>] [input1 ...]\n" +
-  "  pionc test [--release|--dev] [--profile[=alloc,rc|alloc|rc|all]] [--json] [--timings] [--locked] [--offline] [--target <target>] [--workspace] [--package <name>|-p <name>]... [--exclude <name>]... [--deps|--no-deps|--only-pkg] [--filter <substr>|--filter=<substr>]... [--allow-empty] [--jobs <n>] [--run-jobs <n>] [--isolate] [--events <path>] [--no-run [-o <out>|--output <out>]] [--write-reach <out>] [--affected-from <base>... [--always-filter <substr>|--always-filter=<substr>]... [--explain] [--allow-unverified-baseline]] [--no-test-cache] [-l <lib>|--link <lib>] [-D KEY=VALUE]... [input1 ...]\n" +
+  "  pionc test [--release|--dev] [--profile[=alloc,rc|alloc|rc|all]] [--json] [--timings] [--locked] [--offline] [--target <target>] [--workspace] [--package <name>|-p <name>]... [--exclude <name>]... [--deps|--no-deps|--only-pkg] [--filter <substr>|--filter=<substr>]... [--allow-empty] [--jobs <n>] [--run-jobs <n>] [--isolate] [--events <path>] [--report <path>] [--no-run [-o <out>|--output <out>]] [--write-reach <out>] [--affected-from <base>... [--always-filter <substr>|--always-filter=<substr>]... [--explain] [--allow-unverified-baseline]] [--no-test-cache] [-l <lib>|--link <lib>] [-D KEY=VALUE]... [input1 ...]\n" +
   "  pionc doc [-p <pkg>|--pkg <pkg>|--package <pkg>]... [--filter <substr>] [--target <target>] [--json] [input1 ...]\n" +
   "  pionc docs [<topic> [<heading>] | <symbol> | search <words...>] [--topic <t>] [--search <q>] [--limit <n>] [--json]\n" +
   "  pionc extract-lean --out <dir> [--pkg <name>|--package <name>|-p <name>]... [--locked] [--offline] [--json] [input]\n" +
@@ -11977,6 +12026,7 @@ fn drv_main_dispatch(world : World, exit_keep : Array[PreparedPackage]) -> Int {
     let always_filters : Array[String] = []
     let mut allow_empty = false
     let mut events_path = ""
+    let mut report_path = ""
     let mut write_reach_path = ""
     let affected_from : Array[String] = []
     let mut explain_reach = false
@@ -12100,6 +12150,19 @@ fn drv_main_dispatch(world : World, exit_keep : Array[PreparedPackage]) -> Int {
         }
         if events_path.length() == 0 || events_path == "-" {
           return drv_cmd_fail(world, as_json, "--events requires a file path (not -)")
+        }
+      } else if a == "--report" || drv_starts_with(a, "--report=") {
+        if a == "--report" {
+          if i + 1 >= args.length() || drv_starts_with(args[i + 1], "-") {
+            return drv_cmd_fail(world, as_json, "--report requires a file path (not -)")
+          }
+          i = i + 1
+          report_path = args[i]
+        } else {
+          report_path = slice_str(a, 9, a.length())
+        }
+        if report_path.length() == 0 || report_path == "-" {
+          return drv_cmd_fail(world, as_json, "--report requires a file path (not -)")
         }
       } else if a == "--write-reach" {
         if i + 1 >= args.length() || args[i + 1].length() == 0 {
@@ -12386,7 +12449,14 @@ fn drv_main_dispatch(world : World, exit_keep : Array[PreparedPackage]) -> Int {
     if define_errs.length() > 0 {
       return drv_cmd_fail(world, as_json, define_errs[0])
     }
-    return drv_run_tests_cmd(
+    let report_others = affected_from.copy()
+    report_others.push(write_reach_path)
+    report_others.push(events_path)
+    match drv_test_report_start(world, report_path, as_json, drv_pick_target(world, target_override), out_bin_arg, report_others) {
+      Err(e) => return drv_test_fail(world, as_json, e, reach=write_reach_path.length() > 0)
+      Ok(_) => ()
+    }
+    let rc = drv_run_tests_cmd(
       world,
       targets,
       as_json,
@@ -12420,6 +12490,7 @@ fn drv_main_dispatch(world : World, exit_keep : Array[PreparedPackage]) -> Int {
       prof_mask=prof_mask,
       run_jobs=run_jobs,
     )
+    return drv_test_report_end(world, rc)
   } else if cmd == "doc" {
     let mut as_json = false
     let mut target_override = ""

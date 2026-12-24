@@ -327,13 +327,14 @@ Skips `*_test.pion`: put `bench` blocks in other files such as `*_bench.pion` (0
 ### fmt | - | - | pionc fmt
 
 ### test | - | §5.3 | pionc test
-Repeat `--filter` for literal OR. Zero matches fail unless `--allow-empty`, `--no-run` or `--affected-from`. `--workspace` (`test`/`check`/`lint`): all members; `unlisted_projects` names tracked non-members not covered.
-`--events <file>` streams NDJSON (`run_start`, `unit_start`, `unit_done`, `summary`) alongside text or `--json`. Match by `unit` to find unfinished batches. No `-` or `--no-run`.
-`--affected-from X --write-reach X` runs affected tests; success refreshes X. Repeat `--affected-from` (each vouches alone) or `--always-filter <s>` (adds matches). Omit `--filter`.
-Exit 4: tests passed but the `--write-reach` snapshot was not written (full report; `--json`: `reach_snapshot`); every other failure exits 1.
-A pure test's pass (no IO, clock, threads, mutable globals or `extern "C"` in its reach) is cached in `testres/`; an unchanged test is reported `ok` without linking or running. `--no-test-cache` (or `PION_NO_TEST_CACHE=1`) runs every test.
-`--no-run [-o <out>]` builds only (`--json`: paths, ordered names, each name's source file; excludes `--isolate`); it caches `testbin` only for pure-Pion packages (`c_sources`/`[link]` ones relink each time). `[test] build_bin = true` in `pion.toml` builds the package executable first and sets `PION_TEST_BIN` (`std/cmdtest`).
-`--profile[=alloc,rc|alloc|rc|all]` links `libpionrt_prof.a` for in-process `os::budget_counters` / `os::check_budget` assertions with no profile output file.
+Repeat `--filter` for literal OR. Zero matches fail unless `--allow-empty`, `--no-run` or `--affected-from`. `--workspace` (`test`/`check`/`lint`): all members; `unlisted_projects` names uncovered tracked ones.
+`--events <file>` streams NDJSON (`run_start`, `unit_start`, `unit_done`, `summary`) beside text or `--json`. Match `unit` to find unfinished batches. No `-` or `--no-run`.
+`--report <file>`: the `--json` document, marked, beside text output.
+`--affected-from X --write-reach X` runs affected tests; success refreshes X. Repeatable: `--affected-from` (each vouches alone), `--always-filter <s>` (adds matches). Omit `--filter`.
+Exit 4: tests passed, `--write-reach` snapshot not written (`--json`: `reach_snapshot`). Exit 5: `--report` not written. Other failures: 1.
+A pure test's pass (no IO, clock, threads, mutable globals or `extern "C"` in its reach) is cached in `testres/`; unchanged, it is `ok` without linking or running. `--no-test-cache` (or `PION_NO_TEST_CACHE=1`) runs all.
+`--no-run [-o <out>]` builds only (`--json`: paths, ordered names, their source files; no `--isolate`); `testbin` is cached only for pure-Pion packages (`c_sources`/`[link]` relink). `[test] build_bin = true` in `pion.toml` first builds the package executable and sets `PION_TEST_BIN` (`std/cmdtest`).
+`--profile[=alloc,rc|alloc|rc|all]` links `libpionrt_prof.a` for in-process `os::budget_counters` / `os::check_budget` assertions (no profile file).
 
 ### doc | - | §5.4 | pionc doc
 

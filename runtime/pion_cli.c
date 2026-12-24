@@ -15,6 +15,9 @@
  * `PION_CLI_ERR_TAIL` bytes (cut at a UTF-8 boundary) follow stdout in the
  * returned buffer, then their length as 4 ASCII decimal digits. */
 #define PION_CLI_ERR_TAIL 4096
+/* Capture mode 6 (a failing tool's output that people see as well) is mode 2
+ * with everything read, past the cap too, also written to this process's
+ * stderr as it comes. `pion_cli_exec_env` alone takes it. */
 
 #include <stddef.h>
 
@@ -25,6 +28,7 @@ static char *pion_cli_sha256_stream(void *file, int (*read_chunk)(void *, unsign
 static unsigned char *pion_cli_err_tail_append(unsigned char *buf, size_t *len, size_t *cap,
                                                const unsigned char *tail, size_t tn);
 static size_t pion_cli_err_tail_append_timeout(unsigned char *tail, size_t tn, long long timeout_ms);
+static void pion_cli_echo_stderr(const unsigned char *data, size_t n);
 
 #ifndef __APPLE__
 void pion_cli_unwatch_parent(void) {}
@@ -648,6 +652,8 @@ static uint8_t *pion_cli_exec_core_win(const char *argv_blob, int64_t argv_len, 
     if (!argv_blob || argv_len <= 0 || argv_blob[argv_len - 1] != '\0') return NULL;
     if (stdin_len < 0) stdin_len = 0;
     if (stdin_len > 0 && !stdin_data) return NULL;
+    const int echo = capture == 6;
+    if (echo) capture = 2;
     /* Command line: every NUL-terminated argv item quoted. */
     wchar_t *cmd = NULL;
     size_t clen = 0, ccap = 0;
@@ -943,6 +949,7 @@ static uint8_t *pion_cli_exec_core_win(const char *argv_blob, int64_t argv_len, 
                 /* Drain to EOF so the child never blocks on a full pipe. */
                 uint8_t sink[4096];
                 if (!ReadFile(rd, sink, (DWORD)sizeof(sink), &got, NULL) || got == 0) break;
+                if (echo) pion_cli_echo_stderr(sink, (size_t)got);
                 continue;
             }
             if (len + 4096 > cap) {
@@ -953,6 +960,7 @@ static uint8_t *pion_cli_exec_core_win(const char *argv_blob, int64_t argv_len, 
             }
             size_t want = cap - len < keep - len ? cap - len : keep - len;
             if (!ReadFile(rd, buf + len, (DWORD)want, &got, NULL) || got == 0) break;
+            if (echo) pion_cli_echo_stderr(buf + len, (size_t)got);
             len += (size_t)got;
         }
         CloseHandle(rd);
@@ -3565,6 +3573,8 @@ static uint8_t *pion_cli_exec_core_posix(const char *argv_blob, int64_t argv_len
     if (!argv_blob || argv_len <= 0 || argv_blob[argv_len - 1] != '\0') return NULL;
     if (stdin_len < 0) stdin_len = 0;
     if (stdin_len > 0 && !stdin_data) return NULL;
+    const int echo = capture == 6;
+    if (echo) capture = 2;
     size_t argc = 0;
     for (int64_t i = 0; i < argv_len; i++) {
         if (argv_blob[i] == '\0') argc++;
@@ -3872,6 +3882,7 @@ static uint8_t *pion_cli_exec_core_posix(const char *argv_blob, int64_t argv_len
                     ssize_t got = read(pfd[0], sink, sizeof(sink));
                     if (got < 0 && (errno == EINTR || (has_timeout && (errno == EAGAIN || errno == EWOULDBLOCK)))) continue;
                     if (got <= 0) break;
+                    if (echo) pion_cli_echo_stderr(sink, (size_t)got);
                     continue;
                 }
                 if (len + 4096 > cap) {
@@ -3884,6 +3895,7 @@ static uint8_t *pion_cli_exec_core_posix(const char *argv_blob, int64_t argv_len
                 ssize_t got = read(pfd[0], buf + len, want);
                 if (got < 0 && (errno == EINTR || (has_timeout && (errno == EAGAIN || errno == EWOULDBLOCK)))) continue;
                 if (got <= 0) break;
+                if (echo) pion_cli_echo_stderr(buf + len, (size_t)got);
                 len += (size_t)got;
             }
             close(pfd[0]);
@@ -3969,6 +3981,21 @@ uint8_t *pion_cli_exec_stdin(const char *argv_blob, int64_t argv_len, const char
 }
 
 #endif /* _WIN32 */
+
+static void pion_cli_echo_stderr(const unsigned char *data, size_t n) {
+    while (n > 0) {
+#ifdef _WIN32
+        DWORD put = 0;
+        if (!WriteFile(GetStdHandle(STD_ERROR_HANDLE), data, (DWORD)n, &put, NULL) || put == 0) return;
+#else
+        ssize_t put = write(STDERR_FILENO, data, n);
+        if (put < 0 && errno == EINTR) continue;
+        if (put <= 0) return;
+#endif
+        data += put;
+        n -= (size_t)put;
+    }
+}
 
 static void pion_cli_cap4_tail_push(PionCliCap4 *c, const uint8_t *data, size_t n) {
     if (n == 0) return;
