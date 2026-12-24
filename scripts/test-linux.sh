@@ -736,7 +736,7 @@ fi
 echo "=== [6/6] Native Linux ${LINUX_ARCH_LABEL} pionc: test / fmt / run / Multi-Benchmark Checksum Verification ==="
 if [ "$MODE" = "full" ]; then
   # One long single-threaded build: overlapped, joined after the E2E pool.
-  bg_start "$TMP_DIR/core_test.log" env PION_CACHE_DIR="$TMP_DIR/cas_core" \
+  bg_start "$TMP_DIR/core_test.log" env PATH="$ORIG_PATH" PION_CACHE_DIR="$TMP_DIR/cas_core" \
     sh "$ROOT_DIR/scripts/core-test.sh" "$PIONC"
   CORE_PID="$BG_PID"
 fi
@@ -918,7 +918,8 @@ PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p122_arm64_guarded_dispatch/run_e2e.sh
 E2E
 if [ "$MODE" = "e2e" ]; then
   # core-test.sh and p98 run inside the sharded E2E pool when split from --bootstrap-only (~14-20s).
-  printf '%s\n' 'PION_CACHE_DIR="$OUT_DIR/cas_core_e2e" sh "$ROOT_DIR/scripts/core-test.sh" "$PIONC"; RC=$?; rm -rf "$OUT_DIR/cas_core_e2e"; exit $RC' >> "$E2E_CMDS"
+  # The cli unit tests build C with the host cc, which may run `as`: ORIG_PATH.
+  printf '%s\n' 'PATH="$ORIG_PATH" PION_CACHE_DIR="$OUT_DIR/cas_core_e2e" sh "$ROOT_DIR/scripts/core-test.sh" "$PIONC"; RC=$?; rm -rf "$OUT_DIR/cas_core_e2e"; exit $RC' >> "$E2E_CMDS"
   printf '%s\n' 'PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p98_section_gc/run_e2e.sh" "$PIONC"' >> "$E2E_CMDS"
 fi
 cat >> "$E2E_CMDS" <<'E2E'

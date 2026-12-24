@@ -650,7 +650,7 @@ bg_task setup_pion_rest "scripts/test-setup-pion-ci.sh (non-toolchain)" \
   env PION_SETUP_TEST_SKIP=toolchain PION_TEST_REAL_PIONC="$PIONC_W" sh "$ROOT_DIR/scripts/test-setup-pion-ci.sh"
 # Wave 1: the long, independent steps overlap the rest of [5/5]: p98 (two
 # >65,279-section COFF big-obj assemblies), p120 (Win64 xmm6..xmm15 ABI + COFF
-# unwind + seed frame validation), the core unit tests and the std e2e runs;
+# unwind + seed frame validation), the compiler unit tests and the std e2e runs;
 # all are joined before the benchmarks. The std e2e steps share the gate's CAS
 # ($PION_CACHE_DIR, also used by the std unit tests below) so a std package
 # and its dependencies are compiled once per key, not once per step: concurrent
@@ -682,7 +682,7 @@ bg_task_low mgo_win "tests/e2e/mut_global_mt_owned/run_windows.sh" env CC="$CC" 
 if [ "$WIN_QBE_T" = amd64_win ]; then
   bg_task_low rc_incremental "Windows RC incremental link" sh "$ROOT_DIR/tests/e2e/wave_l1a_soundness/rc_incremental.sh" "$PIONC"
 fi
-bg_task_low core_test "compiler core unit tests" env PION_CACHE_DIR="$TMP_DIR/cas_core" \
+bg_task_low core_test "compiler unit tests" env PION_CACHE_DIR="$TMP_DIR/cas_core" \
   sh "$ROOT_DIR/scripts/core-test.sh" "$PIONC"
 # std/tls and std/fetch e2e: off the critical path and only generous socket
 # timeouts (seconds), so below normal priority; at normal priority they starved

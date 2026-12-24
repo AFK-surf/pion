@@ -39,8 +39,8 @@ Pion is a systems language built for AI agents to write and iterate on at high f
 ## 4. Build and verification
 
 ```sh
-sh scripts/verify-all.sh                          # macOS ARM64 gate, 6/6: runtime, pure-Pion seed bootstrap + compiler/src/core tests, fmt, tests, e2e, dogfood
-sh scripts/test-linux.sh                          # Linux x86_64 gate, 6/6: runtime size, standalone seed or PION_LINUX_SSA ELF, Stage 3 == Stage 4, compiler/src/core tests
+sh scripts/verify-all.sh                          # macOS ARM64 gate, 6/6: runtime, pure-Pion seed bootstrap + compiler/src/{core,cli} tests, fmt, tests, e2e, dogfood
+sh scripts/test-linux.sh                          # Linux x86_64 gate, 6/6: runtime size, standalone seed or PION_LINUX_SSA ELF, Stage 3 == Stage 4, compiler/src/{core,cli} tests
 sh scripts/test-lean.sh <pionc>                   # Lean 4 extraction gate: extract-lean, lake build PionLean/PionProofs (0 sorry, axiom check), native-vs-Lean diff
 sh scripts/bench.sh                               # cross-language execution speed: classic kernels + startup, 6 languages (checksums must match)
 sh scripts/bench-http-service.sh                  # one HTTP service in Pion / Rust / Go under the same load
