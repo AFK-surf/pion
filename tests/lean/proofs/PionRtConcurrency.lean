@@ -38,6 +38,39 @@ def Rc.wellFormed (s : Rc) : Prop :=
   (∀ t, s.uncounted t > 0 → s.seenImm t = true) ∧
   (s.lifetime ≠ .live → s.counted = 0 ∧ ∀ t, s.uncounted t = 0)
 
+def PION_HEAP_SOFT_CAP_BYTES : Nat := 2 ^ 34
+def PION_PTR_SLOT_BYTES : Nat := 8
+def PION_MIN_OBJ_BYTES : Nat := 32
+def PION_RC_MAX : Nat := 2 ^ 31
+def UINT32_MOD : Nat := 2 ^ 32
+
+theorem finite_heap_rc_below_max {objBytes heapRefs : Nat}
+    (objMin : PION_MIN_OBJ_BYTES ≤ objBytes)
+    (fits : objBytes + PION_PTR_SLOT_BYTES * heapRefs ≤ PION_HEAP_SOFT_CAP_BYTES) :
+    heapRefs < PION_RC_MAX := by
+  unfold PION_MIN_OBJ_BYTES at objMin
+  unfold PION_PTR_SLOT_BYTES PION_HEAP_SOFT_CAP_BYTES at fits
+  unfold PION_RC_MAX
+  omega
+
+/-- In single-threaded mode an unchecked increment of a balanced local count
+    agrees with the machine word increment, under the heap and temporary bounds. -/
+theorem finite_heap_local_rc_no_u32_wrap {s : Rc} {t : Tid} {objBytes heapRefs stackAndTempRefs : Nat}
+    (wf : s.wellFormed) (mortal : s.immortal = false) (owned : s.owner = some t)
+    (balanced : s.counted = heapRefs + stackAndTempRefs)
+    (objMin : PION_MIN_OBJ_BYTES ≤ objBytes)
+    (fits : objBytes + PION_PTR_SLOT_BYTES * heapRefs ≤ PION_HEAP_SOFT_CAP_BYTES)
+    (tempBound : stackAndTempRefs < PION_RC_MAX) :
+    s.localRc + 1 < UINT32_MOD ∧ (UInt32.ofNat (s.localRc + 1)).toNat = s.localRc + 1 := by
+  have heapBound := finite_heap_rc_below_max objMin fits
+  have localCount : s.counted = s.localRc := by
+    simpa [Rc.counter, owned] using wf.1 mortal
+  have noWrap : s.localRc + 1 < UINT32_MOD := by
+    unfold PION_RC_MAX at heapBound tempBound
+    unfold UINT32_MOD
+    omega
+  exact ⟨noWrap, UInt32.toNat_ofNat_of_lt' noWrap⟩
+
 def Rc.empty : Rc := ⟨.unallocated, none, 0, 0, 0, false, fun _ => false, fun _ => 0⟩
 
 def setAt {α β : Type} [DecidableEq α] (f : α → β) (i : α) (v : β) : α → β :=
@@ -60,8 +93,12 @@ inductive RcStep : Rc → Rc → Prop where
       RcStep s { s.writeCounter (s.counter - 1) with
         counted := s.counted - 1
         lifetime := if s.counter = 1 then .destroyed else .live }
-  | freeze (s : Rc) (t : Tid) (access : s.access t) (localOwner : s.owner = some t) :
+  | freeze (s : Rc) (t : Tid) (access : s.access t) (localOwner : s.owner = some t)
+      (fits : s.localRc + s.sharedRc < PION_RC_MAX) :
       RcStep s { s with owner := none, localRc := 0, sharedRc := s.localRc }
+  | freezeReject (s : Rc) (t : Tid) (access : s.access t) (localOwner : s.owner = some t)
+      (overflow : PION_RC_MAX ≤ s.localRc + s.sharedRc) :
+      RcStep s s
   | immortalize (s : Rc) (t : Tid) (live : s.lifetime = .live) (frozen : s.owner = none)
       (fresh : s.immortal = false) (held : 0 < s.counted) :
       RcStep s { s with
@@ -89,6 +126,13 @@ inductive RcStep : Rc → Rc → Prop where
       (held : 0 < s.counted) :
       RcStep s { s with seenImm := setAt s.seenImm to (s.seenImm to || s.seenImm sender) }
 
+/-- The rejecting freeze step leaves the modeled header intact and excludes the
+    guard on the publishing step. -/
+theorem freeze_overflow_rejects {s : Rc} {t : Tid} (access : s.access t)
+    (owned : s.owner = some t) (overflow : PION_RC_MAX ≤ s.localRc + s.sharedRc) :
+    RcStep s s ∧ ¬ s.localRc + s.sharedRc < PION_RC_MAX :=
+  ⟨RcStep.freezeReject s t access owned overflow, Nat.not_lt.mpr overflow⟩
+
 private theorem rcStep_wellFormed {s s' : Rc} (step : RcStep s s') (wf : s.wellFormed) :
     s'.wellFormed := by
   rcases wf with ⟨exactCount, bound, observed, uncounted, dead⟩
@@ -112,10 +156,11 @@ private theorem rcStep_wellFormed {s s' : Rc} (step : RcStep s s') (wf : s.wellF
     rcases access with ⟨live, owner | owner⟩ <;>
       simp_all [Rc.wellFormed, Rc.counter, Rc.writeCounter] <;>
       exact ⟨by omega, observed⟩
-  | freeze _ access localOwner =>
+  | freeze _ access localOwner _ =>
     exact ⟨by simpa [Rc.counter, localOwner] using exactCount,
       by simpa [Rc.counter, localOwner] using bound, observed, uncounted,
       fun h => False.elim (h access.1)⟩
+  | freezeReject => exact ⟨exactCount, bound, observed, uncounted, dead⟩
   | immortalize t live frozen fresh held =>
     refine ⟨by simp, ?_, by simp, ?_, fun h => False.elim (h live)⟩
     · change s.counted - 1 + 1 ≤ s.counter

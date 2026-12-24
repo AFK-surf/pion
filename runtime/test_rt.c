@@ -11579,11 +11579,59 @@ static void rt_limit_death_child(const char *mode) {
     _exit(0);
 }
 
+#if SIZE_MAX > 0xFFFFFFFFu
+static int heap_limit_child(const char *mode) {
+    const char *limit = strcmp(mode, "heap_unlimited") == 0 ? "0" : "4";
+#ifdef _WIN32
+    assert(_putenv_s("PION_HEAP_MAX_MB", limit) == 0);
+#else
+    assert(setenv("PION_HEAP_MAX_MB", limit, 1) == 0);
+#endif
+    if (strcmp(mode, "heap_channel") == 0) {
+        void *ch = pion_chan_new(0, 0);
+        for (int i = 0; i < 1000000; i++) assert(pion_chan_send(ch, i) == 1);
+        pion_rc_dec(ch);
+    } else if (strcmp(mode, "heap_channel_length") == 0) {
+        pion_rc_dec(pion_chan_new((1LL << 61) + 1, 1));
+    } else if (strcmp(mode, "heap_reclaim") == 0) {
+        for (int round = 0; round < 4; round++) {
+            void *medium[12];
+            for (size_t i = 0; i < sizeof(medium) / sizeof(medium[0]); i++) {
+                medium[i] = pion_alloc_uninit(192u << 10, PION_TAG_STRUCT, NULL);
+            }
+            for (size_t i = 0; i < sizeof(medium) / sizeof(medium[0]); i++) pion_rc_dec(medium[i]);
+            pion_rt_trim();
+            void *large = pion_alloc_uninit(3u << 20, PION_TAG_STRUCT, NULL);
+            pion_rc_dec(large);
+            pion_rt_trim();
+        }
+    } else {
+        uint32_t bytes = 1u << 20;
+        size_t count = 8;
+        if (strcmp(mode, "heap_slab") == 0) {
+            bytes = 1024;
+            count = 8192;
+        } else if (strcmp(mode, "heap_medium") == 0) {
+            bytes = 192u << 10;
+            count = 32;
+        }
+        void *objects[8192];
+        for (size_t i = 0; i < count; i++) objects[i] = pion_alloc_uninit(bytes, PION_TAG_STRUCT, NULL);
+        for (size_t i = 0; i < count; i++) pion_rc_dec(objects[i]);
+        pion_rt_trim();
+    }
+    return 0;
+}
+#endif
+
 static int rc_owner_death_child(const char *mode) {
     const char *err = getenv("PION_RC_OWNER_ERR");
     if (err && !freopen(err, "w", stderr)) return 90;
 #ifdef _WIN32
     SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
+#endif
+#if SIZE_MAX > 0xFFFFFFFFu
+    if (strncmp(mode, "heap_", 5) == 0) return heap_limit_child(mode);
 #endif
     rt_limit_death_child(mode);
     /* The monoid shape: initialized while single-threaded (owner tid 1), then
@@ -11609,7 +11657,7 @@ static int rc_owner_death_child(const char *mode) {
     return 0;
 }
 
-static void rc_owner_expect_death(const char *argv0, const char *mode, const char *want_msg) {
+static void rt_expect_child(const char *argv0, const char *mode, const char *want_msg) {
     char err_path[512];
 #ifdef _WIN32
     const char *tmp = getenv("TEMP");
@@ -11634,7 +11682,9 @@ static void rc_owner_expect_death(const char *argv0, const char *mode, const cha
     assert(pid > 0);
     int st = 0;
     assert(waitpid(pid, &st, 0) == pid);
-    int died = (WIFSIGNALED(st) && WTERMSIG(st) == SIGABRT) || (WIFEXITED(st) && WEXITSTATUS(st) != 0);
+    int died = want_msg ? ((WIFSIGNALED(st) && WTERMSIG(st) == SIGABRT) ||
+                           (WIFEXITED(st) && WEXITSTATUS(st) != 0)) :
+                          (!WIFEXITED(st) || WEXITSTATUS(st) != 0);
 #endif
     char buf[4096];
     size_t n = 0;
@@ -11645,11 +11695,25 @@ static void rc_owner_expect_death(const char *argv0, const char *mode, const cha
     }
     buf[n] = 0;
     (void)remove(err_path);
-    if (!died || !strstr(buf, want_msg)) {
-        fprintf(stderr, "FAIL rc_owner %s: died=%d want='%s' stderr:\n%s\n", mode, died, want_msg, buf);
+    if (want_msg ? (!died || !strstr(buf, want_msg)) : (died || buf[0])) {
+        fprintf(stderr, "FAIL child %s: died=%d want='%s' stderr:\n%s\n", mode, died,
+                want_msg ? want_msg : "", buf);
         exit(1);
     }
 }
+
+#if SIZE_MAX > 0xFFFFFFFFu
+static void test_heap_limit(const char *argv0) {
+    const char *cases[] = { "heap_slab", "heap_medium", "heap_large", "heap_channel" };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        rt_expect_child(argv0, cases[i], "heap limit exceeded");
+    }
+    rt_expect_child(argv0, "heap_channel_length", "container length exceeds maximum");
+    rt_expect_child(argv0, "heap_reclaim", NULL);
+    rt_expect_child(argv0, "heap_unlimited", NULL);
+    puts("[PASS] heap limit (slab, medium, large and channel; release/trim and unlimited)");
+}
+#endif
 
 static uint64_t g_mg_st_slot[2] = { 0x55AA1234ULL, 1u };
 static uint64_t g_mg_st_seen = 0;
@@ -11713,10 +11777,10 @@ static void test_rc_owner_cross_thread(const char *argv0) {
         "param", "lazy_param",
     };
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
-        rc_owner_expect_death(argv0, cases[i], "rc on non-owning thread");
+        rt_expect_child(argv0, cases[i], "rc on non-owning thread");
     }
-    rc_owner_expect_death(argv0, "mg_load", "wrong thread for global");
-    rc_owner_expect_death(argv0, "lazy_mg_load", "wrong thread for global");
+    rt_expect_child(argv0, "mg_load", "wrong thread for global");
+    rt_expect_child(argv0, "lazy_mg_load", "wrong thread for global");
     /* RC counts stop at 2^31 - 1, a thread cannot lock its own mutex again, and
      * tids are never reused. */
     static const char *const rc_limits[] = {
@@ -11724,12 +11788,12 @@ static void test_rc_owner_cross_thread(const char *argv0) {
         "limit_mask_local_st", "limit_mask_local_mt", "limit_local_mt", "limit_freeze_st", "limit_freeze_mt",
     };
     for (size_t i = 0; i < sizeof(rc_limits) / sizeof(rc_limits[0]); i++) {
-        rc_owner_expect_death(argv0, rc_limits[i], "rc overflow");
+        rt_expect_child(argv0, rc_limits[i], "rc overflow");
     }
-    rc_owner_expect_death(argv0, "limit_relock_st", "mutex reentry");
-    rc_owner_expect_death(argv0, "limit_relock_mt", "mutex reentry");
+    rt_expect_child(argv0, "limit_relock_st", "mutex reentry");
+    rt_expect_child(argv0, "limit_relock_mt", "mutex reentry");
 #if defined(PION_TEST_SCOPE_REAP_HOOK) && !defined(_WIN32)
-    rc_owner_expect_death(argv0, "limit_tid", "tid exhausted");
+    rt_expect_child(argv0, "limit_tid", "tid exhausted");
 #endif
     /* Verify ST sequential handoff and MT tid-1 owner reads succeed in a fresh ST child. */
 #ifdef _WIN32
@@ -15781,6 +15845,9 @@ int main(int argc, char **argv) {
     test_arr_new_zero_flag();
     test_mt_local_map_hint();
     test_rc_owner_cross_thread(argv[0]);
+#if SIZE_MAX > 0xFFFFFFFFu
+    test_heap_limit(argv[0]);
+#endif
     test_zero_copy_fs_read_and_chan_closed(argc, argv);
     test_mt_trim_epoch_and_allocator_stats();
     test_mt_slab_thread_owned_pages();

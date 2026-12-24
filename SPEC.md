@@ -1770,11 +1770,19 @@ All symbols use `pion_` prefix and C calling convention (`arm64_apple` / `amd64_
 
 **Memory & Biased RC:**
 - `void* pion_alloc(uint32_t payload_size, uint16_t type_tag, PionDropFn drop_fn);`
+  The 64-bit native runtime defaults to a 16 GiB managed heap soft limit and aborts with `heap limit exceeded` before acquiring more managed backing storage.
+  The limit covers live and cached slab, medium and large storage, including container backing buffers and runtime ownership slots.
+  Read-only file mappings and `unsafe` pointer allocations are outside this budget.
+  `PION_HEAP_MAX_MB` sets the limit in MiB at first use, with `0` lifting it.
+  Embedders can set the default at compile time with `PION_RT_HEAP_MAX_BYTES` (`0` means unlimited).
 - `void  pion_rc_inc(void *obj);` (no-op if NULL or `PION_FLAG_IMMORTAL`;
   non-atomic `local_rc` when `owner_tid == pion_cur_tid()`, non-atomic `shared_rc` on frozen objects while the runtime is in single-threaded mode `g_pion_mt == 0`, else atomic `shared_rc`;
   an unfrozen object of another thread (`owner_tid != 0`, not the caller's tid, including a foreign thread whose tid is still lazily `0`) aborts with `rc on non-owning thread` and never touches `shared_rc`, whose `1 -> 0` drop would otherwise free an object its owner still holds.
   A count that reaches `0x80000000` aborts with `rc overflow`: every `shared_rc` increment, the multi-threaded `local_rc` increment of `pion_rc_inc`, every slot of `pion_rc_inc_mask` and the sum `pion_rc_freeze` moves are checked.
-  The single-threaded `local_rc` increment of `pion_rc_inc` and the one the compiler inlines are not: such a count aborts only if a checked step later sees it at `0x80000000` or more, so an object that is never frozen may pass the limit unnoticed)
+  The single-threaded `local_rc` increment of `pion_rc_inc` and the one the compiler inlines are unchecked.
+  At the default 16 GiB heap limit, an object has fewer than `2^31` incoming heap references because each reference occupies eight bytes and the object itself occupies at least 32 bytes.
+  For a balanced count with fewer than `2^31` additional stack and temporary references, `local_rc + 1` stays below `2^32` and cannot wrap.
+  `pion_rc_freeze` rejects the combined count at or above `2^31`)
 - `void  pion_rc_dec(void *obj);` (no-op if NULL or `PION_FLAG_IMMORTAL`;
   non-atomic `local_rc` / single-threaded frozen `shared_rc`, atomic in multi-threaded mode;
   frees + calls `drop_fn` when total RC hits 0;

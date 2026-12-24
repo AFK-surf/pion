@@ -1018,6 +1018,9 @@ import PionProofs.BorrowCertProofs
 #print axioms PionProofs.BorrowCertP.borrow_cert_approves_sound
 #print axioms PionProofs.BorrowCertP.borrow_cert_approves_use_valid
 
+#print axioms PionProofs.RtConcurrency.finite_heap_rc_below_max
+#print axioms PionProofs.RtConcurrency.finite_heap_local_rc_no_u32_wrap
+#print axioms PionProofs.RtConcurrency.freeze_overflow_rejects
 #print axioms PionProofs.RtConcurrency.enter_mt_complete
 #print axioms PionProofs.RtConcurrency.rc_safety_no_uaf
 #print axioms PionProofs.RtConcurrency.immortalize_corr_sound
