@@ -1,6 +1,6 @@
 ///| Byte / substring search primitives (`simd_find_byte_{bytes,str}`,
 ///| `simd_find_any{2,3,4}_{bytes,str}`, `simd_find_ascii_special2_{bytes,str}`,
-///| `simd_find_{bytes,str}`).
+///| `simd_find_{bytes,str}`) and range comparison (`simd_{mismatch,cmp}_bytes`).
 ///|
 ///| On-demand emission with zero `libpionrt.a` bloat (`+0 B`):
 ///| - Native targets: link the `pion_simd_bytes.o` member of `libpionrt_simd.a`
@@ -9,7 +9,7 @@
 ///|   byte, `memcmp` for candidate checks).
 ///| - Wasm32: the same SSA (entry points, argument checks and the Two-Way
 ///|   fallback) is injected once per module as a Wave P2 runtime template, and
-///|   its inner loops (`__pion_rtw2_sbv_{f1,f2,f3,f4,as2,pre}`) are `+simd128`
+///|   its inner loops (`__pion_rtw2_sbv_{f1,f2,f3,f4,as2,pre,mm}`) are `+simd128`
 ///|   internal functions with 0 host imports (no `relaxed-simd`).
 ///|
 ///| Every backend returns the same index (SPEC.md §4.2): the leftmost match in
@@ -23,6 +23,8 @@
 fn qbe_is_sbytes_sym(sym : String) -> Bool {
   sym == "pion_simd_crc32_ieee_bytes" ||
   sym == "pion_simd_crc32c_bytes" ||
+  sym == "pion_simd_mismatch_bytes" ||
+  sym == "pion_simd_cmp_bytes" ||
   sym == "pion_simd_find_byte_bytes" ||
   sym == "pion_simd_find_byte_str" ||
   sym == "pion_simd_find_any2_bytes" ||
@@ -45,7 +47,11 @@ fn sb_pieces(sym : String, native : Bool) -> Array[String] {
   if sym == "pion_simd_crc32_ieee_bytes" || sym == "pion_simd_crc32c_bytes" {
     return out
   }
-  if sym == "pion_simd_find_byte_bytes" || sym == "pion_simd_find_byte_str" {
+  if sym == "pion_simd_mismatch_bytes" || sym == "pion_simd_cmp_bytes" {
+    if native {
+      out.push("__pion_rtw2_sbv_mm")
+    }
+  } else if sym == "pion_simd_find_byte_bytes" || sym == "pion_simd_find_byte_str" {
     out.push("__pion_rtw2_sb_one")
     if native {
       out.push("__pion_rtw2_sbv_f1")
@@ -219,11 +225,72 @@ fn sb_entry_find_ssa(name : String, is_str : String, data_off : String, load_dat
 }
 
 ///|
+/// `simd_{mismatch,cmp}_bytes`: check `a`, then `b`; `%i` is the length of the
+/// common prefix of the first `%n = min(%an, %bn)` bytes, `tail` sets `%r`.
+fn sb_entry_ranges_ssa(name : String, tail : String) -> String {
+  let raw =
+    #|function w $__NAME__(l %a, w %as, w %ae, l %b, w %bs, w %be) {
+    #|@start
+    #|    %pa =l call $__pion_rtw2_sb_chk(l %a, w %as, w %ae, w 0)
+    #|    %pb =l call $__pion_rtw2_sb_chk(l %b, w %bs, w %be, w 0)
+    #|    %asl =l extsw %as
+    #|    %ael =l extsw %ae
+    #|    %bsl =l extsw %bs
+    #|    %bel =l extsw %be
+    #|    %an =l sub %ael, %asl
+    #|    %bn =l sub %bel, %bsl
+    #|    %p =l add %pa, %asl
+    #|    %q =l add %pb, %bsl
+    #|    %lt =w csltl %an, %bn
+    #|    jnz %lt, @amin, @bmin
+    #|@amin
+    #|    jmp @go
+    #|@bmin
+    #|    jmp @go
+    #|@go
+    #|    %n =l phi @amin %an, @bmin %bn
+    #|    %i =l call $__pion_rtw2_sbv_mm(l %p, l %q, l %n)
+    #|__TAIL__
+    #|    ret %r
+    #|}
+    #|
+    #|
+  raw.replace("__NAME__", name).replace("__TAIL__", tail)
+}
+
+///|
+/// -1 / 0 / 1 from the first differing byte, or from the lengths.
+fn sb_cmp_tail_ssa() -> String {
+  #|    %in =w csltl %i, %n
+  #|    jnz %in, @diff, @same
+  #|@diff
+  #|    %pi =l add %p, %i
+  #|    %qi =l add %q, %i
+  #|    %va =l loadub %pi
+  #|    %vb =l loadub %qi
+  #|    jmp @fin
+  #|@same
+  #|    jmp @fin
+  #|@fin
+  #|    %x =l phi @diff %va, @same %an
+  #|    %y =l phi @diff %vb, @same %bn
+  #|    %gt =w csgtl %x, %y
+  #|    %ls =w csltl %x, %y
+  #|    %r =w sub %gt, %ls
+}
+
+///|
 fn sb_piece_ssa(name : String) -> String {
   if name == "pion_simd_crc32_ieee_bytes" {
     simd_crc32_ssa()
   } else if name == "pion_simd_crc32c_bytes" {
     simd_crc32c_ssa()
+  } else if name == "pion_simd_mismatch_bytes" {
+    sb_entry_ranges_ssa(name, "    %r =w copy %i")
+  } else if name == "pion_simd_cmp_bytes" {
+    sb_entry_ranges_ssa(name, sb_cmp_tail_ssa())
+  } else if name == "__pion_rtw2_sbv_mm" {
+    sbv_mm_native_ssa()
   } else if name == "pion_simd_find_byte_bytes" {
     sb_entry_byte_ssa(name, "0", "__pion_rtw2_sb_one")
   } else if name == "pion_simd_find_byte_str" {
@@ -764,6 +831,46 @@ fn sbv_f1_native_ssa() -> String {
 }
 
 ///|
+/// Native scalar: length of the common prefix of `p[0 .. n)` and `q[0 .. n)`,
+/// in 8-byte steps and then by byte.
+fn sbv_mm_native_ssa() -> String {
+  #|function l $__pion_rtw2_sbv_mm(l %p, l %q, l %n) {
+  #|@start
+  #|    jmp @words
+  #|@words
+  #|    %i =l phi @start 0, @wcmp %i8
+  #|    %i8 =l add %i, 8
+  #|    %wm =w cslel %i8, %n
+  #|    jnz %wm, @wcmp, @bytes
+  #|@wcmp
+  #|    %wp =l add %p, %i
+  #|    %wq =l add %q, %i
+  #|    %wa =l loadl %wp
+  #|    %wb =l loadl %wq
+  #|    %we =w ceql %wa, %wb
+  #|    jnz %we, @words, @bytes
+  #|@bytes
+  #|    %j =l phi @words %i, @wcmp %i, @bnext %j1
+  #|    %bm =w csltl %j, %n
+  #|    jnz %bm, @bcmp, @done
+  #|@bcmp
+  #|    %bp =l add %p, %j
+  #|    %bq =l add %q, %j
+  #|    %ba =w loadub %bp
+  #|    %bb =w loadub %bq
+  #|    %be =w ceqw %ba, %bb
+  #|    jnz %be, @bnext, @done
+  #|@bnext
+  #|    %j1 =l add %j, 1
+  #|    jmp @bytes
+  #|@done
+  #|    ret %j
+  #|}
+  #|
+  #|
+}
+
+///|
 /// Native scalar: first `a` or `b` in `p[0 .. n)`, offset or -1.
 fn sbv_f2_native_ssa() -> String {
   #|function l $__pion_rtw2_sbv_f2(l %p, l %n, w %a, w %b) {
@@ -1066,6 +1173,106 @@ fn wasm_build_sbv_f1_body() -> Array[Int] {
   b.push(0x0B)
   b.push(0x42)
   wasm_push_s64(b, -1L)
+  b.push(0x0B)
+  b
+}
+
+///|
+/// `__pion_rtw2_sbv_mm(p: i64, q: i64, n: i64) -> i64`: length of the common
+/// prefix of `p[0 .. n)` and `q[0 .. n)`: 16-byte `i8x16.eq` + `bitmask`
+/// blocks, then at most one 8-byte step and a byte tail.
+fn wasm_build_sbv_mm_body() -> Array[Int] {
+  // Params: 0=p, 1=q, 2=n (i64)
+  // Locals: i32 3=pa 4=qa 5=n32 6=i 7=mask; v128 8=vp (`wasm_module_uses_simd`
+  // finds SIMD modules by their v128 locals, so the kernel must have one)
+  let b : Array[Int] = [2, 5, 0x7F, 1, WASM_VALTYPE_V128]
+  wsb_wrap(b, 0, 3)
+  wsb_wrap(b, 1, 4)
+  wsb_wrap(b, 2, 5)
+  // while i <= n32 - 16
+  b.push(0x02)
+  b.push(0x40)
+  b.push(0x03)
+  b.push(0x40)
+  wsimd_local_get(b, 6)
+  wsimd_local_get(b, 5)
+  wsimd_i32_const(b, 16)
+  b.push(0x6B)
+  b.push(0x4A) // i32.gt_s
+  b.push(0x0D)
+  wasm_push_u32(b, 1)
+  wsb_vload(b, 3, 6)
+  wsimd_local_set(b, 8)
+  wsb_vload(b, 4, 6)
+  wsimd_local_get(b, 8)
+  wasm_simd_op(b, WASM_SIMD_I8X16_EQ)
+  wasm_simd_op(b, WASM_SIMD_I8X16_BITMASK)
+  wsimd_i32_const(b, 65535)
+  b.push(0x73) // i32.xor
+  wsimd_local_tee(b, 7)
+  b.push(0x04)
+  b.push(0x40)
+  wsimd_local_get(b, 6)
+  wsimd_local_get(b, 7)
+  b.push(0x68) // i32.ctz
+  b.push(0x6A)
+  wsimd_local_set(b, 6)
+  wsb_return_u(b, 6)
+  b.push(0x0B)
+  wsb_inc(b, 6, 16)
+  b.push(0x0C)
+  wasm_push_u32(b, 0)
+  b.push(0x0B)
+  b.push(0x0B)
+  // if i <= n32 - 8 && the next 8 bytes agree { i += 8 }
+  b.push(0x02)
+  b.push(0x40)
+  wsimd_local_get(b, 6)
+  wsimd_local_get(b, 5)
+  wsimd_i32_const(b, 8)
+  b.push(0x6B)
+  b.push(0x4A)
+  b.push(0x0D)
+  wasm_push_u32(b, 0)
+  for base in 3..<5 {
+    wsimd_local_get(b, base)
+    wsimd_local_get(b, 6)
+    b.push(0x6A)
+    b.push(0x29) // i64.load
+    wasm_push_u32(b, 0)
+    wasm_push_u32(b, 0)
+  }
+  b.push(0x52) // i64.ne
+  b.push(0x0D)
+  wasm_push_u32(b, 0)
+  wsb_inc(b, 6, 8)
+  b.push(0x0B)
+  // byte tail
+  b.push(0x02)
+  b.push(0x40)
+  b.push(0x03)
+  b.push(0x40)
+  wsimd_local_get(b, 6)
+  wsimd_local_get(b, 5)
+  b.push(0x4E) // i32.ge_s
+  b.push(0x0D)
+  wasm_push_u32(b, 1)
+  for base in 3..<5 {
+    wsimd_local_get(b, base)
+    wsimd_local_get(b, 6)
+    b.push(0x6A)
+    wsb_load8u(b)
+  }
+  b.push(0x47) // i32.ne
+  b.push(0x0D)
+  wasm_push_u32(b, 1)
+  wsb_inc(b, 6, 1)
+  b.push(0x0C)
+  wasm_push_u32(b, 0)
+  b.push(0x0B)
+  b.push(0x0B)
+  wsimd_local_get(b, 6)
+  b.push(0xAD) // i64.extend_i32_u
   b.push(0x0B)
   b
 }

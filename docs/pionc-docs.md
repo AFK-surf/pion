@@ -51,7 +51,7 @@ All parameter and return types are explicit.
 
 ### mut_params | mut,inout,mut_self | §3.4 | `mut` (in-out) parameters
   fn bump(mut c : Counter, by : Int) -> Unit { c.n = c.n + by }
-  bump(mut c, 2)     // place rooted at `let mut`: x, x.f, a[i]
+  bump(mut c, 2) // place rooted at `let mut`: x, x.f, a[i]
 Written fields must be `mut`. Overlapping places in one call are `E_VERIFY_ALIASING`. `mut self` methods are called `recv.m()`.
 
 ### move_params | move,transfer | §3.4 | `move` parameters
@@ -184,14 +184,15 @@ Non-owning parent/callback link. `upgrade() -> Option[T]`, `is_alive() -> Bool`,
 
 ### simd_f32 | simd,simd_lerp_f32,simd_add_scaled_sum_f32,simd_floor_sum_update_f32,lerp | §4.2 | Batch `Float` SIMD over `Ptr`
 `simd_lerp_f32(dst,a,b,w,n)` computes `(a+a*-w)+b*w`, `simd_add_scaled_sum_f32(dst,base,l,r,k,n)` computes `base+(l+r)*k`. `simd_floor_sum_update_f32(dst,base,l,r,bias,k,subtract,n)` computes `base +/- floor(((l+r)+bias)*k)` (skip zero bias).
-Use `fixed_array_data_ptr(a)`, n floats (negative traps). IEEE steps, no FMA, NaN `0x7fc00000`. In-place allowed, partial overlap runs forward.
+Use `fixed_array_data_ptr(a)`, n floats (negative traps). IEEE, no FMA, NaN `0x7fc00000`. In-place allowed; partial overlap runs forward.
 
-### simd_crc32 | simd,crc32,crc32c,simd_crc32_ieee_bytes,simd_crc32_ieee_imm_bytes,simd_crc32c_bytes,simd_crc32c_imm_bytes | §4.2 | Streaming CRC-32 (IEEE & Castagnoli)
-`simd_crc32_ieee_bytes` (`0xEDB88320U`) and `simd_crc32c_bytes` (`0x82F63B78U`) update a UInt over checked `[start,end)`. Start with `0U`, pass the previous result. `_imm_bytes` takes ImmBytes.
+### simd_crc32 | simd,crc32,crc32c,simd_crc32_ieee_bytes,simd_crc32_ieee_imm_bytes,simd_crc32c_bytes,simd_crc32c_imm_bytes | §4.2 | CRC-32 (IEEE, Castagnoli)
+`simd_crc32_ieee_bytes` (`0xEDB88320U`) and `simd_crc32c_bytes` (`0x82F63B78U`) update a UInt over `[start,end)`. Start at `0U`, pass the result on. `_imm_bytes` takes ImmBytes.
 
-### simd_find | simd,simd_find_byte_bytes,simd_find_byte_str,simd_find_any2_bytes,simd_find_any2_str,simd_find_any3_bytes,simd_find_any3_str,simd_find_any4_bytes,simd_find_any4_str,simd_find_ascii_special2_bytes,simd_find_ascii_special2_str,simd_find_bytes,simd_find_str,memchr,memmem,find | §4.2 | SIMD byte and substring search
-`simd_find_*_{bytes,str}(data, start, end, ...)` finds the first match in `[start,end)` or -1. `byte` tests one byte, `any2/3/4` any input byte, `ascii_special2` either byte or <32 or >=128 (8-bit masks). `simd_find_{bytes,str}(..., needle)` finds a substring (empty matches at start).
-Invalid ranges panic before reading. Linear worst case (Two-Way). Bytes variants accept ImmBytes. Linked on demand.
+### simd_find | simd,simd_find_byte_bytes,simd_find_byte_str,simd_find_any2_bytes,simd_find_any2_str,simd_find_any3_bytes,simd_find_any3_str,simd_find_any4_bytes,simd_find_any4_str,simd_find_ascii_special2_bytes,simd_find_ascii_special2_str,simd_find_bytes,simd_find_str,simd_mismatch_bytes,simd_cmp_bytes,memchr,memmem,memcmp,find | §4.2 | SIMD byte search, compare
+`simd_find_*_{bytes,str}(data, start, end, ...)`: first match in `[start,end)` or -1. `byte` tests one byte, `any2/3/4` any input byte, `ascii_special2` either byte or <32 or >=128. `simd_find_{bytes,str}(..., needle)`: substring, linear, empty matches at start.
+`simd_mismatch_bytes(a, a0, a1, b, b0, b1)`: common prefix length; `simd_cmp_bytes`: unsigned order -1/0/1. Takes any bytes, String or view.
+Bad ranges panic. `_bytes` takes ImmBytes.
 
 
 ## errors — Diagnostic codes (examples: docs/diagnostics.md)
@@ -201,16 +202,16 @@ Invalid ranges panic before reading. Linear worst case (Two-Way). Bytes variants
 ### E_BENCH_LOOP_CONTEXT | - | §3.2 | `bench_loop` must be a direct statement of a `bench`
 ### E_BENCH_LOOP_DUPLICATE | - | §3.2 | Only one `bench_loop` per `bench`
 ### E_BENCH_LOOP_CONTROL_FLOW | - | §3.2 | return/break/continue may not leave `bench_loop`
-### E_CACHE_FP | - | §6 | Existing `qbe`, `libpionrt.a` or `libpionrt_simd.a` unreadable for cache fingerprinting. Fix permissions
+### E_CACHE_FP | - | §6 | Existing `qbe`, `libpionrt.a` or `libpionrt_simd.a` unreadable. Fix permissions
 ### E_DEV_DEPENDENCY_IMPORT | - | §6 | Dev-dependency imported outside `*_test.pion`
 ### E_TEST_BUILD_BIN_NO_MAIN | - | §5.3 | `[test] build_bin = true` on a package without `fn main`
 ### E_DUPLICATE_C_SYMBOL | - | §6 | Two packages export the same `extern "C"` symbol
-### E_DUPLICATE_PACKAGE | - | §6 | Package name used twice in the workspace
+### E_DUPLICATE_PACKAGE | - | §6 | Package name used twice in a workspace
 ### E_DUP_DEF | duplicate | §6 | Duplicate definition. Rename one
-### E_IMPORT_CYCLE | - | §6 | Cyclic package dependency; split out the shared code
+### E_IMPORT_CYCLE | - | §6 | Cyclic package dependency; split out shared code
 ### E_UNKNOWN_PACKAGE | - | §6 | Package not declared in `pion.toml` (`pionc add`)
 ### E_INTERNAL_STUB | - | §6 | `.pionstub` round-trip failure under `PION_STRICT_STUB=1` (compiler bug)
-### E_INTERNAL_STUB_LOC | - | §6 | Upstream `.pionstub` lacks `/*@loc*/` for a node whose position codegen needs (compiler bug)
+### E_INTERNAL_STUB_LOC | - | §6 | Upstream `.pionstub` lacks `/*@loc*/` for a node codegen needs (compiler bug)
 ### E_EMBED_ARG | - | §3.3 | Compile-time builtin expects a string literal, define key `[A-Za-z_][A-Za-z0-9_]*` or no argument (`pkg_version()`)
 ### E_EMBED_CONTEXT | - | §3.3 | Compile-time call must fill a top-level `let` initializer. Use `let NAME : T = include_str("...")` then `NAME`
 ### E_EMBED_ESCAPE | - | §3.3 | Use package-local relative paths. Absolute paths and escapes via `..` or symlink fail
