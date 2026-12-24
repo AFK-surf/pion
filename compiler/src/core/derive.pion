@@ -353,8 +353,8 @@ fn dv_json_unsupported(t : TypeExpr) -> String {
       if n == "Map" && args.length() == 2 && dv_ty_name(args[0]) != "String" {
         return "JSON object keys are strings: use `Map[String, V]`"
       }
-      if (n == "FixedArray" || n == "ImmArray") && args.length() == 1 {
-        return "`" + n + "` cannot be decoded without a length; use `Array[T]`"
+      if n == "FixedArray" && args.length() == 1 {
+        return "`FixedArray` cannot be decoded without a length; use `Array[T]` or `ImmArray[T]`"
       }
       for a in args {
         let r = dv_json_unsupported(a)
@@ -674,6 +674,12 @@ fn dv_dec_helper(c : DvCtx, name : String, k : String, args : Array[TypeExpr], t
     }
     body.push(dv_x(c, dv_try(c, dv_m(c, r(), "end_array", [dv_int(c, n)]))))
     body.push(dv_x(c, dv_call(c, "Ok", [ETuple(xs, dv_s(c))])))
+  } else if k == "ImmArray" {
+    // Read as `Array[E]` (the same helper an `Array[E]` field uses), then
+    // hand its buffer over: nothing else holds it.
+    let x = dv_local(c, "x")
+    dv_read_into(c, dv_ty(c, "Array", [args[0]]), x, None, body)
+    body.push(dv_x(c, dv_call(c, "Ok", [dv_m(c, dv_id(c, x), "take_imm", [])])))
   } else {
     // Array
     let out = dv_local(c, "out")
@@ -754,6 +760,114 @@ fn dv_field_skip(f : FieldDecl) -> Bool {
 }
 
 ///|
+fn dv_field_default(f : FieldDecl) -> Option[Expr] {
+  match f.json {
+    Some(a) => a.default_expr
+    None => None
+  }
+}
+
+///|
+/// Whether the field's key is left out while its value is the one a missing
+/// key decodes to: `omit_default` on the field, or on the type for a field
+/// that has such a value (`Option[_]`, or `default = <expr>`).
+fn dv_field_omit(ca : Option[JsonContainerAttr], f : FieldDecl) -> Bool {
+  if dv_field_skip(f) || (!p_type_expr_is_option(f.ty) && dv_field_default(f) is None) {
+    return false
+  }
+  let own = match f.json {
+    Some(a) => a.omit_default
+    None => false
+  }
+  own || (match ca {
+    Some(a) => a.omit_default
+    None => false
+  })
+}
+
+///|
+/// Whether two values of type `t` are `==` exactly when they are the same
+/// value: no `Double` (`-0.0 == 0.0`), no type of the user's (it may have an
+/// `impl Eq` of its own, or none) and no type parameter in it. Built-in names
+/// cannot be declared again, except as a type parameter (`struct S[Int]`).
+fn dv_eq_is_exact(c : DvCtx, t : TypeExpr) -> Bool {
+  let (k, args) = dv_container(t)
+  if k == "" {
+    return dv_argless(t) && !c.tparams.contains(dv_ty_name(t)) &&
+    ["Int", "Int64", "UInt", "UInt64", "Int8", "Byte", "Char", "Bool", "String"].contains(dv_ty_name(t))
+  }
+  if k == "Map" {
+    return false
+  }
+  for a in args {
+    if !dv_eq_is_exact(c, a) {
+      return false
+    }
+  }
+  true
+}
+
+///|
+/// Whether `e` is the empty literal `[]` or `Map([])`.
+fn dv_is_empty_lit(e : Expr) -> Bool {
+  match e {
+    EArrayLit(xs, _) => xs.length() == 0
+    ECall(EIdent("Map", _), args, _) =>
+    args.length() == 1 && (match args[0] {
+      EArrayLit(xs, _) => xs.length() == 0
+      _ => false
+    })
+    _ => false
+  }
+}
+
+///|
+/// Writes the field `v` (of type `t`) unless its JSON is that of its default
+/// `e`; `key` are the statements that write what stands before the value.
+/// Three cases need no JSON to tell: an empty literal (a length), a `Double`
+/// (its bits) and a type whose `==` is exact. Otherwise the value is written
+/// once, into a buffer that is compared and then appended.
+fn dv_enc_unless_default(c : DvCtx, f : FieldDecl, t : TypeExpr, v : () -> Expr, e : Expr, key : Array[Stmt], out : Array[Stmt]) -> Unit {
+  let (k, _) = dv_container(t)
+  let body = key
+  if (k == "Array" || k == "ImmArray" || k == "Map") && dv_is_empty_lit(e) {
+    dv_enc(c, t, v(), body)
+    out.push(dv_x(c, dv_if(c, dv_bin(c, ">", dv_m(c, v(), "length", []), dv_int(c, 0)), body, None)))
+    return
+  }
+  let d = dv_path(c, c.ty_name, "d__default_" + f.name, [])
+  let is_double = dv_argless(t) && dv_ty_name(t) == "Double" && !c.tparams.contains("Double")
+  if is_double || dv_eq_is_exact(c, t) {
+    let same = if is_double {
+      dv_bin(c, "==", dv_m(c, v(), "to_bits", []), dv_m(c, d, "to_bits", []))
+    } else {
+      dv_bin(c, "==", v(), d)
+    }
+    dv_enc(c, t, v(), body)
+    out.push(dv_x(c, dv_if(c, dv_not(c, same), body, None)))
+    return
+  }
+  let dn = dv_local(c, "d")
+  out.push(dv_let(c, dn, false, t, d))
+  let saved = c.sbv
+  let bufs : Array[String] = []
+  for x in [v(), dv_id(c, dn)] {
+    let b = dv_local(c, "sb")
+    out.push(dv_let(c, b, false, TyMissing(dv_s(c)), dv_call(c, "StringBuilder", [])))
+    c.sbv = b
+    dv_enc(c, t, x, out)
+    bufs.push(b)
+  }
+  c.sbv = saved
+  // Texts are only built where the lengths agree.
+  let len = fn(b : String) { dv_m(c, dv_id(c, b), "length", []) }
+  let text = fn(b : String) { dv_m(c, dv_id(c, b), "to_string", []) }
+  let differ = dv_bin(c, "||", dv_bin(c, "!=", len(bufs[0]), len(bufs[1])), dv_bin(c, "!=", text(bufs[0]), text(bufs[1])))
+  body.push(dv_x(c, dv_m(c, dv_id(c, saved), "write_builder", [dv_id(c, bufs[0])])))
+  out.push(dv_x(c, dv_if(c, differ, body, None)))
+}
+
+///|
 fn dv_u64(c : DvCtx, v : UInt64) -> Expr {
   EUInt64(v.to_string() + "UL", dv_s(c))
 }
@@ -798,16 +912,81 @@ fn dv_json_struct(c : DvCtx, sd : StructDecl) -> Unit {
   // encode
   let enc : Array[Stmt] = []
   let mut first = true
+  let written : Array[FieldDecl] = []
   for f in sd.fields {
-    let skip = dv_field_skip(f)
-    let key = dv_field_key(sd.json, f)
-    if skip {
+    if !dv_field_skip(f) {
+      written.push(f)
+    }
+  }
+  // Which `,` to write is known here, except from a leading field that may be
+  // left out up to the first one that never is: there `sep` says whether a
+  // key was written.
+  let mut sep = ""
+  if written.length() > 0 && dv_field_omit(sd.json, written[0]) {
+    first = false
+    enc.push(dv_wstr(c, "{"))
+    if written.length() > 1 {
+      sep = dv_local(c, "sep")
+      enc.push(dv_let(c, sep, true, TyMissing(dv_s(c)), EBool(false, dv_s(c))))
+    }
+  }
+  let mut wi = 0
+  while wi < written.length() {
+    let f = written[wi]
+    let key = dv_json_key(dv_field_key(sd.json, f)) + ":"
+    let ty = dv_rty(c, f.ty)
+    let field = fn() { dv_field(c, dv_id(c, "self"), f.name) }
+    c.origin = f.span
+    if !dv_field_omit(sd.json, f) {
+      if sep.length() > 0 {
+        enc.push(dv_x(c, dv_if(c, dv_id(c, sep), [dv_x(c, dv_m(c, dv_id(c, "sb"), "write_char", [EChar(",", dv_s(c))]))], None)))
+        enc.push(dv_wstr(c, key))
+        sep = ""
+      } else {
+        enc.push(dv_wstr(c, (if first { "{" } else { "," }) + key))
+      }
+      first = false
+      dv_enc(c, ty, field(), enc)
+      wi = wi + 1
       continue
     }
-    c.origin = f.span
-    enc.push(dv_wstr(c, (if first { "{" } else { "," }) + dv_json_key(key) + ":"))
-    first = false
-    dv_enc(c, dv_rty(c, f.ty), dv_field(c, dv_id(c, "self"), f.name), enc)
+    let body : Array[Stmt] = []
+    if sep.length() > 0 {
+      if wi > 0 {
+        body.push(dv_x(c, dv_if(c, dv_id(c, sep), [dv_x(c, dv_m(c, dv_id(c, "sb"), "write_char", [EChar(",", dv_s(c))]))], None)))
+      }
+      if wi + 1 < written.length() {
+        body.push(dv_set(c, sep, EBool(true, dv_s(c))))
+      }
+      body.push(dv_wstr(c, key))
+    } else {
+      body.push(dv_wstr(c, (if wi > 0 { "," } else { "" }) + key))
+    }
+    match dv_field_default(f) {
+      Some(e) => {
+        // The decoder below makes `d__default_<field>`.
+        dv_enc_unless_default(c, f, ty, field, e, body, enc)
+      }
+      None => {
+        // `Option[E]`: the value itself, no `null` to write.
+        let x = dv_local(c, "x")
+        dv_enc(c, dv_container(ty).1[0], dv_id(c, x), body)
+        enc.push(
+          dv_x(
+            c,
+            EMatch(
+              field(),
+              [
+                dv_arm(c, dv_pvar(c, "", "Some", [PIdent(x, dv_s(c))], true), dv_block(c, body)),
+                dv_arm(c, dv_pvar(c, "", "None", [], false), EUnit(dv_s(c))),
+              ],
+              dv_s(c),
+            ),
+          ),
+        )
+      }
+    }
+    wi = wi + 1
   }
   c.origin = sd.derive_span
   enc.push(dv_wstr(c, if first { "{}" } else { "}" }))
@@ -1876,6 +2055,55 @@ fn dv_internal_payload_unsupported(t : TypeExpr) -> String {
 }
 
 ///|
+/// Whether `t` has an `Option[Option[_]]` in it, whose `None` and `Some(None)`
+/// are the same JSON.
+fn dv_has_nested_option(t : TypeExpr) -> Bool {
+  let (k, args) = dv_container(t)
+  if k == "Option" && p_type_expr_is_option(args[0]) {
+    return true
+  }
+  for a in args {
+    if dv_has_nested_option(a) {
+      return true
+    }
+  }
+  false
+}
+
+///|
+/// `omit_default` compares the JSON of the value and of the default
+/// (`dv_enc_unless_default`), so the type must not write two values alike
+/// where that can be seen from here.
+fn dv_check_omit(c : DvCtx, sd : StructDecl) -> Unit {
+  for f in sd.fields {
+    let json_decides = dv_field_omit(sd.json, f) && (match dv_field_default(f) {
+      Some(e) => !dv_is_empty_lit(e) && !dv_eq_is_exact(c, f.ty)
+      None => false
+    })
+    if json_decides && dv_has_nested_option(f.ty) {
+      let own = match f.json {
+        Some(a) => a.omit_default
+        None => false
+      }
+      tc_err(
+        c.tc,
+        type_expr_span(f.ty),
+        "E_DERIVE_ATTR",
+        "`omit_default` on field `" + f.name + "` compares the JSON of the value with the JSON of its default, but in `" + type_expr_to_string(f.ty) +
+        "` both `None` and `Some(None)` are `null`: a key left out could read back as another value",
+        "a type whose values differ in JSON",
+        type_expr_to_string(f.ty),
+        if own {
+          "use one `Option[_]` in the field's type, or remove `omit_default`"
+        } else {
+          "a field cannot opt out of the struct's `omit_default`: remove it there and write `#json(omit_default)` on the other fields, or use one `Option[_]` in this field's type"
+        },
+      )
+    }
+  }
+}
+
+///|
 /// `#json(tag = ...)` without `content` (internally tagged) needs every
 /// variant's payload to be one JSON object the tag is spliced into.
 fn dv_check_tagged(tc : TypeChecker, name : String, ed : EnumDecl) -> Bool {
@@ -2124,7 +2352,10 @@ fn tc_expand_derives(tc : TypeChecker, pkg : Package, lost_types : Map[String, B
         }
         if dv_check_unsupported(tc, name, tys) && tagged_ok {
           match d {
-            DStruct(sd) => dv_json_struct(c2, sd)
+            DStruct(sd) => {
+              dv_check_omit(c2, sd)
+              dv_json_struct(c2, sd)
+            }
             DEnum(ed) => dv_json_enum(c2, ed)
             _ => ()
           }

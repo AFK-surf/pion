@@ -825,16 +825,33 @@ bench "bench name" {
     Field types: primitives and other types with the impls call them;
     `Option[E]`, `Array[E]` and `Map[String, E]` with an argument-free `E` call the provider's generic functions;
     nested containers (`Array[Option[T]]`, `Map[String, Array[Int]]`), tuples (JSON arrays) and generic types are expanded in place, decoders through private helpers `T::d__read_<n>` so error paths stay complete.
-    `Float`, `Bytes` / `ImmBytes` / `BytesView` / `ImmBytesView`, `FixedArray` / `ImmArray`, `Map` with non-`String` keys, functions and `dyn` values are `E_DERIVE_UNSUPPORTED` under `#derive(Json)` (fix-it: the representable alternative);
+    `ImmArray[E]` has the JSON form and the errors of `Array[E]`: it is decoded as one, whose buffer `take_imm` then hands over.
+    The field's codec is called by name (`v.write_json(sb)`, `E::read_json(r)`), so a type with hand-written inherent methods of the derived signatures, `fn E::write_json(self : E, sb : StringBuilder) -> Unit` and `fn E::read_json(r : <alias>::Reader) -> Result[E, <alias>::DecodeError]`, is a field type of any derived one, which uses those methods;
+    without the two impls such a type still cannot be passed where a `WriteJson` / `FromJson` bound is required (the provider's functions for `Option[E]`, `Array[E]`, `ImmArray[E]` and `Map[String, E]` with an argument-free `E` have one).
+    `Float`, `Bytes` / `ImmBytes` / `BytesView` / `ImmBytesView`, `FixedArray`, `Map` with non-`String` keys, functions and `dyn` values are `E_DERIVE_UNSUPPORTED` under `#derive(Json)` (fix-it: the representable alternative);
     `#derive(Show)` takes every type that has `Show`.
   - **JSON shape**: an object with the fields in declaration order;
     an enum is externally tagged — a payload-less variant is the string `"Name"`, one payload `{"Name": v}`, several `{"Name": [a, b]}` (the decoder also takes `{"Name": null}` for a payload-less one);
-    recursion works through `Array` / `Option` / `Map`. Field and variant attribute (one per member, written on the line before it, fail closed): `#json(rename = "key", default = <expr>, skip)` — `rename` (non-empty plain UTF-8 string literal, fields and variants) sets the JSON key;
+    recursion works through `Array` / `Option` / `Map`. Field and variant attribute (one per member, written on the line before it, fail closed): `#json(rename = "key", default = <expr>, skip, omit_default)` — `rename` (non-empty plain UTF-8 string literal, fields and variants) sets the JSON key;
     `default` (fields) is a Pion expression of the field's type evaluated only when the key is missing, in a function of its own that sees top-level names only (a mismatch is reported on the expression);
     it is code of its file like any other (that file's import aliases, private functions, constants and types), so `.pionstub` keeps what it reaches with real signatures and bodies, the way it does for a `pub` default argument, and a package with a `pub` generic `#derive(Json)` / `#derive(Show)` type exports its internals like one with `pub` generic fns (the expansion has them), so dependents link the type's private `d__default_<field>` helpers instead of re-monomorphizing them;
-    `skip` (fields) leaves the field out of the output and ignores its key on input, taking `default`, which may be left out only for `Option[_]` fields.
-    Unknown keys (with a did-you-mean hint), repeated keys, a missing `=` or value, `default` / `skip` on a variant, `skip` without a value, two members under one JSON key, any other attribute on a member and `#json` on a type without `#derive(Json)` are `E_DERIVE_ATTR`. Decoding rules are in §7.
-  - **Container attribute**: `#json(rename_all = "<case>", tag = "<key>", content = "<key>")`, written above a `#derive(Json)` `struct` (`rename_all` only) or `enum`, before or after its `#derive(...)`, at most once;
+    `skip` (fields) leaves the field out of the output and ignores its key on input, taking `default`, which may be left out only for `Option[_]` fields;
+    `omit_default` (fields) leaves the key out of the output while the field holds the value a missing key decodes to: its `default`, or `None` for an `Option[_]` field without one.
+    With a `default`, the key is left out when the field and the default write the same JSON, byte for byte, so the field's type needs no `==` and an `impl Eq` is never asked (`-0.0` next to a `0.0` default is written).
+    The default is evaluated each time the value is encoded, except the empty literals `[]` and `Map([])`, for which the field's length decides.
+    Fields of built-in types whose `==` separates the same values (integers, `Bool`, `Char`, `String`, and `Option`, arrays and tuples of them) and lone `Double` fields (by their bits) are compared without writing JSON;
+    these also tell apart values that JSON does not (two NaNs with different bits, malformed UTF-8) and then write the key.
+    Any other value is written once, into a buffer that is compared with the default's JSON and appended when they differ.
+    So `omit_default` needs a default that is the same value each time it is evaluated and that reads back from its own JSON unchanged.
+    With any other default, a key that is left out can read back as another value.
+    Four such defaults: `Some(None)` (`null`, like `None`), `Some(d)` with `d` a NaN (`null` too), a struct with a `skip` field that does not hold that field's own default, and a call that gives a new value each time (`next_id()`).
+    The first is `E_DERIVE_ATTR` where the field's type shows it: a type with an `Option[Option[_]]` in it, next to a `default` whose JSON decides (`Option[Option[Int]]` is compared by `==` and an empty literal by length, so both are fine);
+    the others, and a type parameter that stands for an `Option[_]`, are not checked.
+    A default must not hold a value of the struct itself: encoding does not end (stack overflow; not checked).
+    Defaults nested in one another cost time: where the value differs from the default at every level, each level doubles the time to encode it.
+    Decoding does not change: a key that is there is read whatever its value.
+    Unknown keys (with a did-you-mean hint), repeated keys, a missing `=` or value, `default` / `skip` / `omit_default` on a variant, `skip` without a value, `omit_default` on a field that is neither `Option[_]` nor has a `default` or together with `skip`, two members under one JSON key, any other attribute on a member and `#json` on a type without `#derive(Json)` are `E_DERIVE_ATTR`. Decoding rules are in §7.
+  - **Container attribute**: `#json(rename_all = "<case>", tag = "<key>", content = "<key>", omit_default)`, written above a `#derive(Json)` `struct` (`rename_all` and `omit_default`) or `enum` (the other three), before or after its `#derive(...)`, at most once;
     each value is a non-empty plain UTF-8 string literal.
     `rename_all` is one of serde's eight cases, spelled exactly: `"lowercase"`, `"UPPERCASE"`, `"PascalCase"`, `"camelCase"`, `"snake_case"`, `"SCREAMING_SNAKE_CASE"`, `"kebab-case"`, `"SCREAMING-KEBAB-CASE"`.
     It applies to every field (struct) or variant (enum) without a `#json(rename = ...)`, which wins.
@@ -842,20 +859,22 @@ bench "bench name" {
     the other six split the name into words at `_` (runs of it count once) and at ASCII case changes — before a capital that follows a lowercase letter or digit (`fooBar`, `v2Api`) and before the last capital of a run followed by a lowercase letter (`HTTPRequest` = `HTTP` + `Request`, `GetURL` = `Get` + `URL`) — and join them again (`HTTPRequest` → `http_request`, `httpRequest`, `HttpRequest`, `http-request`;
     `Http2Url` → `http2_url`);
     leading and trailing `_` are kept as written, and bytes outside ASCII stay unchanged inside their word.
+    `omit_default` stands for the attribute on every field that can have it (an `Option[_]` one, or one with a `default`, and not `skip`);
+    the other fields are always written.
     Two members whose final keys are equal are `E_DERIVE_ATTR` (`foo_bar` and `fooBar` under `camelCase`).
     On an enum, `tag` alone makes it internally tagged: a variant is an object holding `"<tag>": "<variant key>"` next to its payload's own keys (`{"type":"ping"}`, `{"type":"message_created","id":1,"text":"hi"}`);
     a payload must encode as an object — a variant with two or more payloads is `E_DERIVE_ATTR`, and one whose payload is a primitive, `String`, `Option[_]`, an array or a tuple is `E_DERIVE_UNSUPPORTED` (fix-it: a struct or `Map[String, V]` payload, or `content`);
     a payload of another type that writes something other than an object panics when encoded (`json::write_tagged_object`).
     The payload object's own keys must not include the `tag` key: as in serde, this is not checked, and encoding writes the key twice (decoding then reports `Duplicate`).
     `tag` with `content` makes it adjacently tagged: `{"<tag>": "<variant key>", "<content>": <payload>}`, the payload of several being an array (`{"t":"PAIR","c":["s",true]}`), a payload-less variant having no `content` key.
-    `content` without `tag`, `tag` equal to `content`, and `tag` / `content` on a struct are `E_DERIVE_ATTR`, and so is `#json(...)` above anything else (a function, `let`, `trait`, `impl` or method) or on a type without `#derive(Json)`.
+    `content` without `tag`, `tag` equal to `content`, and `tag` / `content` on a struct, and `omit_default` on an enum are `E_DERIVE_ATTR`, and so is `#json(...)` above anything else (a function, `let`, `trait`, `impl` or method) or on a type without `#derive(Json)`.
     Output matches serde_json's for the same attributes (`std/json/e2e`), except that serde does not split acronyms or digits in `rename_all` the way this does.
   - **Show shape**: one line, `Name { f: v, ... }` (`Name {}`), `Variant(a, b)` / `Variant`, `[a, b]`, `Some(v)` / `None`, `{"k": v}` (keys in byte order), `(a, b)`;
     strings and characters as Pion literals (`"a\n\""`, `'c'`, malformed UTF-8 bytes as `\xHH`), `Double` with a `.0` when integral.
   - **Positions and tooling**: synthesized nodes carry spans on the line of the field / variant / attribute they come from, with column `1073741824 + (origin column << 12) + n`, so every checker table keyed by span stays unique;
     diagnostics map such a span back to the origin column and prefix the message with `in code generated by `#derive`: `, a repeat of an error already reported on that line is dropped, and no `edits` target generated code.
     Profiles and panics name the real file and line.
-    `.pionstub` and `.pionsig` carry `#derive(...)` and `#json(...)` (a container `#json(...)` on the line after `#derive(...)` in the stub, keys in the order `rename_all`, `tag`, `content`;
+    `.pionstub` and `.pionsig` carry `#derive(...)` and `#json(...)` (a container `#json(...)` on the line after `#derive(...)` in the stub, keys in the order `rename_all`, `tag`, `content`, `omit_default`;
     the `.pionsig` type line gets a ` #derive(Json, Show) #json(rename_all = ...) field=#json(...)` suffix), dependents re-expand them;
     which package provides the traits is part of a `pub` derived type's API but of no signature, so `.pionsig` ends with sorted `// @pion-derive-provider <Type>|<Json|Show>=<package id>` lines (canonical package ids: an alias rename or an unrelated import leaves the `.pionsig` byte-identical, swapping the provider changes it and so invalidates dependents' `pionc check`;
     `parse_pionsig` skips them, and a package without `pub` `#derive(Json|Show)` types has none);

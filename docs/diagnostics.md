@@ -808,8 +808,10 @@ pub struct Empty {}
 
 A `#json(...)` attribute on a type, struct field, or enum variant is invalid or misplaced for `#derive(Json)`.
 
-On a struct field or enum variant this covers an unknown key (`rename`, `default` and `skip` are the only ones; a variant takes only `rename`), a repeated key, a missing `= value`, `skip` without a `default` on a non-`Option` field, two members serialized under the same JSON key, any other attribute on a member, or `#json` on a type without `#derive(Json)`.
-Two members whose keys meet after the type's `rename_all` are the same error, and so is the container attribute above the type, `#json(rename_all = "...", tag = "...", content = "...")`: an unknown key or `rename_all` case (did-you-mean among serde's eight), a repeated key or a second `#json(...)`, an empty or non-literal value, `tag` / `content` on a struct, `content` without `tag`, `tag` equal to `content`, `#json(...)` above a function, `let`, `trait`, `impl` or method, and an internally tagged enum (`tag` without `content`) with a variant of two or more payloads (give it one struct payload, or add `content`).
+On a struct field or enum variant this covers an unknown key (`rename`, `default`, `skip` and `omit_default` are the only ones; a variant takes only `rename`), a repeated key, a missing `= value`, `skip` without a `default` on a non-`Option` field, two members serialized under the same JSON key, any other attribute on a member, or `#json` on a type without `#derive(Json)`.
+Two members whose keys meet after the type's `rename_all` are the same error, and so is the container attribute above the type, `#json(rename_all = "...", tag = "...", content = "...", omit_default)`: an unknown key or `rename_all` case (did-you-mean among serde's eight), a repeated key or a second `#json(...)`, an empty or non-literal value, `tag` / `content` on a struct, `omit_default` on an enum, `content` without `tag`, `tag` equal to `content`, `#json(...)` above a function, `let`, `trait`, `impl` or method, and an internally tagged enum (`tag` without `content`) with a variant of two or more payloads (give it one struct payload, or add `content`).
+`omit_default` needs a value a missing key decodes to: on a field that is neither `Option[_]` nor has a `default`, add `default = <expr>`; next to `skip`, remove it (the field is never written).
+It is also this error on a field whose type has an `Option[Option[_]]` in it and whose `default` is compared as JSON: `None` and `Some(None)` are both `null` there, so a key left out could read back as another value (use one `Option[_]`, or remove `omit_default`; if it is on the struct, write it on the other fields instead).
 
 ```pion before
 // @pkg fmt
@@ -854,7 +856,7 @@ pub struct Point {
 
 `#derive(Json)` cannot represent a field or variant payload type (such as `Float`, `Bytes`, or non-`String` `Map`).
 
-Unsupported types include `Float` (store a `Double`), `Bytes` and its views (store an `Array[Int]` or a base64 `String`), `FixedArray` / `ImmArray` (use `Array[T]`), a `Map` with non-`String` keys (JSON keys are strings), a function or a `dyn` value.
+Unsupported types include `Float` (store a `Double`), `Bytes` and its views (store an `Array[Int]` or a base64 `String`), `FixedArray` (use `Array[T]` or `ImmArray[T]`), a `Map` with non-`String` keys (JSON keys are strings), a function or a `dyn` value.
 Under `#json(tag = "...")` without `content` (internally tagged), the single payload of a variant must encode as a JSON object the tag goes into: a primitive, `String`, `Option[_]`, an array or a tuple is rejected (wrap it in a `#derive(Json)` struct or a `Map[String, V]`, or add `content = "..."` for adjacent tagging).
 
 ```pion before
