@@ -6957,11 +6957,19 @@ PION_MINSIZE void *pion_world_args(void *w_ptr) {
     return arr;
 }
 
+/* The text and its '\n' go out in one fwrite: stderr is unbuffered, so a
+ * second call is a second write(2), and another thread's line (or a write
+ * straight to the fd, which takes no FILE lock) can land between the two. */
 static PION_NOINLINE PION_MINSIZE void pion_write_stream(void *s_ptr, int flags) {
     FILE *f = (flags & 2) ? stderr : stdout;
     PionString *s = (PionString *)s_ptr;
-    if (s && s->len > 0) fwrite(s->data, 1, (size_t)s->len, f);
-    if (flags & 1) fputc('\n', f);
+    size_t n = s ? (size_t)s->len : 0;
+    char *line = (char *)PION_RT_MALLOC(n + 1);
+    if (!line) pion_oom();
+    if (n) memcpy(line, s->data, n);
+    line[n] = '\n';
+    fwrite(line, 1, n + (size_t)(flags & 1), f);
+    pion_rt_free(line);
     fflush(f);
 }
 

@@ -2234,7 +2234,8 @@ Process `argv` and `env_get` are UTF-8 on Windows too (see `pion_world_init` / `
 - `void*   pion_world_args(void *w);`
 - `void    pion_world_print(void *w, void *s);`
 - `void    pion_world_println(void *w, void *s);`
-- `void    pion_world_eprintln(void *w, void *s);`
+- `void    pion_world_eprintln(void *w, void *s);` (`io_print` / `io_println` / `io_eprintln` hand the text and its `\n` to the C stream in one `fwrite`, then `fflush` it;
+  lines of up to `PIPE_BUF` bytes printed from several threads to a pipe are therefore never torn or joined, even next to a writer that uses the fd directly)
 - `void*   pion_world_read_line(void *w, int32_t *ok_out);` (`io_read_line(world) -> Option[String]`, strips trailing `\n` / `\r\n`, `None` on immediate EOF)
 - `void*   pion_world_fs_read(void *w, void *path_str, int32_t *ok_out);` (`fs_read -> Result[String, String]`)
 - `void*   pion_world_fs_read_strict(void *w, void *path_str, int32_t as_bytes, int32_t *status_out);` (`fs_read_if_exists(world, path) -> Result[Option[String], String]`, `fs_read_bytes_if_exists(world, path) -> Result[Option[Bytes], String]`;

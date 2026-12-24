@@ -15637,6 +15637,112 @@ static int test_immortal_ascii_state1_fallback(void) {
 }
 #endif
 
+#ifndef _WIN32
+#define PRINT_LINE_THREADS 4
+#define PRINT_LINE_COUNT 200
+static const char kPrintLine[] = "one whole line of a thread";
+
+static void *print_line_thread(void *arg) {
+    if (arg) {
+        /* A writer that goes straight to the fd and takes no FILE lock. */
+        char raw[sizeof(kPrintLine)];
+        memcpy(raw, kPrintLine, sizeof(raw));
+        raw[sizeof(raw) - 1] = '\n';
+        for (int i = 0; i < PRINT_LINE_COUNT; i++) {
+            if (write(2, raw, sizeof(raw)) != (ssize_t)sizeof(raw)) _exit(91);
+        }
+        return NULL;
+    }
+    void *s = pion_str_from_cstr(kPrintLine, -1);
+    for (int i = 0; i < PRINT_LINE_COUNT; i++) pion_world_eprintln(NULL, s);
+    pion_rc_dec(s);
+    return NULL;
+}
+
+/* io_println / io_eprintln hand the text and its '\n' to one write(2). On a
+ * datagram socket every write is a record of its own, so the record boundaries
+ * show it with no race; the threads then share a pipe with a raw fd writer. */
+static void test_print_line_single_write(void) {
+    static char longer[900];
+    memset(longer, 'x', sizeof(longer));
+    const struct { const char *p; size_t n; } text[] = {
+        { "hello", 5 }, { "", 0 }, { "a\0b", 3 }, { longer, sizeof(longer) },
+    };
+    const int count = (int)(sizeof(text) / sizeof(text[0]));
+    for (int fd = 1; fd <= 2; fd++) {
+        int sv[2];
+        assert(socketpair(AF_UNIX, SOCK_DGRAM, 0, sv) == 0);
+        fflush(stdout);
+        fflush(stderr);
+        pid_t pid = fork();
+        assert(pid >= 0);
+        if (pid == 0) {
+            if (dup2(sv[1], fd) < 0) _exit(90);
+            /* stdout unbuffered as stderr is, so each fwrite shows. */
+            setvbuf(stdout, NULL, _IONBF, 0);
+            for (int i = 0; i < count; i++) {
+                void *s = pion_str_from_cstr(text[i].p, (int64_t)text[i].n);
+                if (fd == 1) pion_world_println(NULL, s);
+                else pion_world_eprintln(NULL, s);
+                pion_rc_dec(s);
+            }
+            _exit(0);
+        }
+        int st = 0;
+        assert(waitpid(pid, &st, 0) == pid);
+        assert(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+        char got[sizeof(longer) + 8];
+        for (int i = 0; i < count; i++) {
+            ssize_t r = recv(sv[0], got, sizeof(got), MSG_DONTWAIT);
+            if (r != (ssize_t)text[i].n + 1 || memcmp(got, text[i].p, text[i].n) != 0 || got[r - 1] != '\n') {
+                fprintf(stderr, "FAIL print line: fd %d line %d came as a write of %zd bytes, want %zu\n",
+                        fd, i, r, text[i].n + 1);
+                exit(1);
+            }
+        }
+        assert(recv(sv[0], got, sizeof(got), MSG_DONTWAIT) < 0);
+        close(sv[0]);
+        close(sv[1]);
+    }
+
+    int pfd[2];
+    assert(pipe(pfd) == 0);
+    fflush(stdout);
+    fflush(stderr);
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+        close(pfd[0]);
+        if (dup2(pfd[1], 2) < 0) _exit(90);
+        pthread_t th[PRINT_LINE_THREADS];
+        for (int i = 0; i < PRINT_LINE_THREADS; i++) {
+            if (pthread_create(&th[i], NULL, print_line_thread, i == 0 ? (void *)kPrintLine : NULL) != 0) _exit(92);
+        }
+        for (int i = 0; i < PRINT_LINE_THREADS; i++) pthread_join(th[i], NULL);
+        _exit(0);
+    }
+    close(pfd[1]);
+    FILE *in = fdopen(pfd[0], "r");
+    assert(in);
+    char line[256];
+    int lines = 0;
+    while (fgets(line, sizeof(line), in)) {
+        line[strcspn(line, "\n")] = 0;
+        if (strcmp(line, kPrintLine) != 0) {
+            fprintf(stderr, "FAIL print line: line %d is torn: \"%s\"\n", lines, line);
+            exit(1);
+        }
+        lines++;
+    }
+    fclose(in);
+    int st = 0;
+    assert(waitpid(pid, &st, 0) == pid);
+    assert(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    assert(lines == PRINT_LINE_THREADS * PRINT_LINE_COUNT);
+    printf("[PASS] print_line_single_write (io_println / io_eprintln: text + newline in one write)\n");
+}
+#endif
+
 int main(int argc, char **argv) {
     int run_bench = 0;
     for (int i = 1; i < argc; i++) {
@@ -15867,6 +15973,7 @@ int main(int argc, char **argv) {
     test_mt_slab_trim_adversarial_stress();
     test_budget_counters_stub();
 #ifndef _WIN32
+    test_print_line_single_write();
     test_panic_hook();
 #endif
 
