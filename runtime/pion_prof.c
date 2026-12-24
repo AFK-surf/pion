@@ -126,8 +126,10 @@ int32_t pion_rt_budget_counters(int64_t *out, int32_t count) {
 #include <time.h>
 #include <unistd.h>
 #if defined(__APPLE__)
-#include <sys/ucontext.h>
+#include <mach/mach.h>
+#include <mach/mach_time.h>
 #include <mach-o/dyld.h>
+#include <sys/event.h>
 #include <libproc.h>
 #include <limits.h>
 #if defined(__arm64e__)
@@ -243,11 +245,12 @@ typedef struct {
     uint8_t state;     /* 0 = empty, 1 = occupied, 2 = tombstone */
 } PionProfRetainedSlot;
 
-/* Static lock-free CPU sample table (touched from SIGPROF handler) */
+/* Static lock-free CPU sample table (touched from the SIGPROF handler; on
+ * macOS from the sampler thread, see pion_prof_sampler) */
 static PionProfCpuSlot g_cpu_table[PION_PROF_CPU_SLOTS];
 static _Atomic uint64_t g_cpu_dropped = 0;
 
-/* Static lock-free CPU call-stack table (touched from SIGPROF handler): one
+/* Static lock-free CPU call-stack table (touched like g_cpu_table): one
  * entry per distinct frame-pointer chain, frames[0] = interrupted PC. A slot is
  * claimed (0 -> 1) by CAS, its frames are bump-allocated from g_cpu_frames,
  * filled, then published (2); readers only use published slots. Overflow of
@@ -278,7 +281,11 @@ static _Atomic int g_enabled = 0;
 static _Atomic int g_paused = 0;
 static _Atomic int g_flushed = 0;
 static int g_cpu_installed = 0;
+#if defined(__APPLE__)
+static pid_t g_sampler_pid;
+#else
 static struct sigaction g_old_sigprof;
+#endif
 
 static uint32_t g_modes = 0;
 static int g_counters_only = 0;
@@ -612,18 +619,32 @@ static void pion_prof_self_exe(char *buf, size_t cap) {
  * Signal-Safe CPU Sampler
  * ============================================================================ */
 
-static inline uintptr_t pion_prof_extract_pc(const ucontext_t *uc) {
+/* The registers of a sampled thread: what its signal handler received, or on
+ * macOS what the sampler thread read from it. */
+#if defined(__APPLE__) && defined(__aarch64__)
+typedef arm_thread_state64_t PionProfRegs;
+#define PION_PROF_REGS_FLAVOR ARM_THREAD_STATE64
+#define PION_PROF_REGS_COUNT  ARM_THREAD_STATE64_COUNT
+#elif defined(__APPLE__)
+typedef x86_thread_state64_t PionProfRegs;
+#define PION_PROF_REGS_FLAVOR x86_THREAD_STATE64
+#define PION_PROF_REGS_COUNT  x86_THREAD_STATE64_COUNT
+#else
+typedef ucontext_t PionProfRegs;
+#endif
+
+static inline uintptr_t pion_prof_extract_pc(const PionProfRegs *uc) {
     uintptr_t pc = 0;
 #if defined(__linux__) && defined(__x86_64__)
     pc = (uintptr_t)uc->uc_mcontext.gregs[REG_RIP];
 #elif defined(__linux__) && defined(__aarch64__)
     pc = (uintptr_t)uc->uc_mcontext.pc;
 #elif defined(__APPLE__) && defined(__arm64e__) && __DARWIN_OPAQUE_ARM_THREAD_STATE64
-    pc = (uintptr_t)uc->uc_mcontext->__ss.__opaque_pc;
+    pc = (uintptr_t)uc->__opaque_pc;
 #elif defined(__APPLE__) && defined(__aarch64__)
-    pc = (uintptr_t)uc->uc_mcontext->__ss.__pc;
+    pc = (uintptr_t)uc->__pc;
 #elif defined(__APPLE__) && defined(__x86_64__)
-    pc = (uintptr_t)uc->uc_mcontext->__ss.__rip;
+    pc = (uintptr_t)uc->__rip;
 #else
     (void)uc;
 #endif
@@ -631,7 +652,7 @@ static inline uintptr_t pion_prof_extract_pc(const ucontext_t *uc) {
 }
 
 /* Interrupted frame pointer and stack pointer. */
-static inline void pion_prof_extract_fp_sp(const ucontext_t *uc, uintptr_t *fp, uintptr_t *sp) {
+static inline void pion_prof_extract_fp_sp(const PionProfRegs *uc, uintptr_t *fp, uintptr_t *sp) {
     *fp = 0;
     *sp = 0;
 #if defined(__linux__) && defined(__x86_64__)
@@ -643,16 +664,16 @@ static inline void pion_prof_extract_fp_sp(const ucontext_t *uc, uintptr_t *fp, 
 #elif defined(__APPLE__) && defined(__arm64e__) && __DARWIN_OPAQUE_ARM_THREAD_STATE64
     /* The registers are observations. Strip data PAC without authenticating
      * and only use the resulting frame pointer after stack-range validation. */
-    *fp = (uintptr_t)ptrauth_strip(uc->uc_mcontext->__ss.__opaque_fp,
+    *fp = (uintptr_t)ptrauth_strip(uc->__opaque_fp,
                                   ptrauth_key_process_independent_data);
-    *sp = (uintptr_t)ptrauth_strip(uc->uc_mcontext->__ss.__opaque_sp,
+    *sp = (uintptr_t)ptrauth_strip(uc->__opaque_sp,
                                   ptrauth_key_process_independent_data);
 #elif defined(__APPLE__) && defined(__aarch64__)
-    *fp = (uintptr_t)uc->uc_mcontext->__ss.__fp;
-    *sp = (uintptr_t)uc->uc_mcontext->__ss.__sp;
+    *fp = (uintptr_t)uc->__fp;
+    *sp = (uintptr_t)uc->__sp;
 #elif defined(__APPLE__) && defined(__x86_64__)
-    *fp = (uintptr_t)uc->uc_mcontext->__ss.__rbp;
-    *sp = (uintptr_t)uc->uc_mcontext->__ss.__rsp;
+    *fp = (uintptr_t)uc->__rbp;
+    *sp = (uintptr_t)uc->__rsp;
 #else
     (void)uc;
 #endif
@@ -662,8 +683,10 @@ static inline void pion_prof_extract_fp_sp(const ucontext_t *uc, uintptr_t *fp, 
  * words inside [sp, stack top): the live part of the stack, always mapped. Each
  * frame record must be aligned and strictly above the previous one. A frameless
  * leaf or a sample in a prologue shows as its caller's caller (the immediate
- * caller is skipped); a thread with unknown bounds yields only frames[0]. */
-static uint16_t pion_prof_signal_stack(const ucontext_t *uc, uintptr_t pc, uintptr_t *out) {
+ * caller is skipped); a thread with unknown bounds yields only frames[0]. Sets
+ * *cut when deeper frames are left out. */
+static uint16_t pion_prof_signal_stack(const PionProfRegs *uc, uintptr_t pc, uintptr_t *out,
+                                       uint16_t *cut) {
     out[0] = pc;
     uintptr_t fp, sp;
     pion_prof_extract_fp_sp(uc, &fp, &sp);
@@ -689,7 +712,7 @@ static uint16_t pion_prof_signal_stack(const ucontext_t *uc, uintptr_t pc, uintp
         uintptr_t ra = pion_prof_strip_pac(pair[1]);
         if (ra == 0) break;
         if (n == PION_PROF_MAX_FRAMES) {
-            atomic_fetch_add_explicit(&g_cpu_stack_truncated, 1, memory_order_relaxed);
+            *cut = 1;
             break;
         }
         out[n++] = ra > 1u ? (ra - 1u) : ra;
@@ -747,6 +770,242 @@ static void pion_prof_record_cpu_stack(const uintptr_t *frames, uint16_t depth) 
     atomic_fetch_add_explicit(&g_cpu_stack_dropped, 1, memory_order_relaxed);
 }
 
+/* Counts one sample; frames[0] is the sampled PC. */
+static void pion_prof_record_cpu(const uintptr_t *frames, uint16_t depth, uint16_t cut) {
+    if (cut) atomic_fetch_add_explicit(&g_cpu_stack_truncated, 1, memory_order_relaxed);
+    uintptr_t pc = frames[0];
+    uint32_t idx = (uint32_t)pion_prof_mix64((uint64_t)pc) & PION_PROF_CPU_MASK;
+    int stored = 0;
+    for (uint32_t step = 0; step < PION_PROF_CPU_PROBE; step++) {
+        uint32_t slot = (idx + step) & PION_PROF_CPU_MASK;
+        uintptr_t cur = atomic_load_explicit(&g_cpu_table[slot].pc, memory_order_relaxed);
+        if (cur == pc) {
+            atomic_fetch_add_explicit(&g_cpu_table[slot].count, 1, memory_order_relaxed);
+            stored = 1;
+            break;
+        }
+        if (cur == 0) {
+            uintptr_t expected = 0;
+            if (atomic_compare_exchange_strong_explicit(
+                    &g_cpu_table[slot].pc, &expected, pc,
+                    memory_order_acq_rel, memory_order_relaxed)) {
+                atomic_fetch_add_explicit(&g_cpu_table[slot].count, 1, memory_order_relaxed);
+                stored = 1;
+                break;
+            }
+            if (expected == pc) {
+                atomic_fetch_add_explicit(&g_cpu_table[slot].count, 1, memory_order_relaxed);
+                stored = 1;
+                break;
+            }
+        }
+    }
+    if (!stored) {
+        atomic_fetch_add_explicit(&g_cpu_dropped, 1, memory_order_relaxed);
+    }
+    pion_prof_record_cpu_stack(frames, depth);
+}
+
+#if defined(__APPLE__)
+/* CPU samples on macOS come from a thread of the profiler, not from a signal.
+ * The kernel hands a SIGPROF posted by ITIMER_PROF to a thread only when that
+ * thread next enters the kernel, so a program that computes and now and then
+ * touches a fresh page had almost all its samples on the instructions that
+ * fault. The sampler stops one thread at a time for as long as it takes to
+ * read its registers and walk its stack: the PC is where the thread really is.
+ *
+ * It looks once in every period, at a random instant of it, and counts one
+ * sample for each thread that is running then. The samples a piece of code can
+ * expect are so its CPU time divided by the period, in bursts or not, and even
+ * when the program runs on a timer of the same frequency. Nothing carries over
+ * from one look to the next: time spent before the profile, while paused or
+ * before a reset cannot become a sample.
+ *
+ * Between thread_suspend and thread_resume the sampler takes no lock and
+ * allocates nothing: the stopped thread may hold any lock of the process. */
+static uint64_t g_look_seed; /* sampler thread only */
+static uint32_t g_look_cores = 1;
+static _Atomic mach_port_t g_snap_port = MACH_PORT_NULL;
+
+/* A program for macOS 11 binds these on their first call, under a lock of dyld
+ * that a stopped thread may hold: call each of them once, on no thread, before
+ * any thread is stopped. runtime/test_prof_signal.sh checks the list. */
+__attribute__((noinline))
+static void pion_prof_sample_bind(void) {
+    PionProfRegs regs;
+    mach_msg_type_number_t n = PION_PROF_REGS_COUNT;
+    (void)thread_suspend(MACH_PORT_NULL);
+    (void)thread_get_state(MACH_PORT_NULL, PION_PROF_REGS_FLAVOR, (thread_state_t)&regs, &n);
+    (void)thread_resume(MACH_PORT_NULL);
+}
+
+/* Stacks of one look, kept until it is known how many threads were running. */
+#define PION_PROF_LOOK_MAX 256u
+typedef struct {
+    uint16_t depth; /* 0: none */
+    uint16_t cut;
+    uintptr_t frames[PION_PROF_MAX_FRAMES];
+} PionProfLook;
+static PionProfLook g_look[PION_PROF_LOOK_MAX];
+
+/* Out of line: runtime/test_prof_signal.sh checks its machine code. */
+__attribute__((noinline))
+static void pion_prof_sample_thread(mach_port_t port, PionProfLook *out) {
+    out->depth = 0;
+    out->cut = 0;
+    if (thread_suspend(port) != KERN_SUCCESS) return;
+    PionProfRegs regs;
+    mach_msg_type_number_t n = PION_PROF_REGS_COUNT;
+    if (thread_get_state(port, PION_PROF_REGS_FLAVOR, (thread_state_t)&regs, &n) == KERN_SUCCESS) {
+        uintptr_t pc = pion_prof_extract_pc(&regs);
+        if (pc != 0) out->depth = pion_prof_signal_stack(&regs, pc, out->frames, &out->cut);
+    }
+    (void)thread_resume(port);
+}
+
+static uint64_t pion_prof_look_random(void) {
+    g_look_seed += 0x9e3779b97f4a7c15ULL;
+    return pion_prof_mix64(g_look_seed);
+}
+
+static int pion_prof_thread_runs(mach_port_t port) {
+    thread_basic_info_data_t bi;
+    mach_msg_type_number_t n = THREAD_BASIC_INFO_COUNT;
+    return thread_info(port, THREAD_BASIC_INFO, (thread_info_t)&bi, &n) == KERN_SUCCESS &&
+           bi.run_state == TH_STATE_RUNNING;
+}
+
+/* TH_STATE_RUNNING also covers a thread that waits for a core, and nothing
+ * tells which. With N such threads on C cores each counts with the probability
+ * min(1, C / N). That depends on this look alone: a share learnt from the past
+ * would carry one phase into the next.
+ *
+ * A thread is stopped right after it was seen running, before the next one is
+ * asked: with many threads it would else be asleep by then, and its samples
+ * would land on what it waits in. N is known only at the end, so this keeps a
+ * uniform choice of C among the running threads met so far. */
+static void pion_prof_sample_threads(void) {
+    thread_act_array_t ports;
+    mach_msg_type_number_t count = 0;
+    if (task_threads(mach_task_self(), &ports, &count) != KERN_SUCCESS) return;
+    mach_port_t self = pthread_mach_thread_np(pthread_self());
+    mach_port_t snap = atomic_load_explicit(&g_snap_port, memory_order_relaxed);
+    uint32_t running = 0;
+    for (mach_msg_type_number_t i = 0; i < count; i++) {
+        mach_port_t port = ports[i];
+        if (port != self && port != snap && pion_prof_thread_runs(port)) {
+            uint64_t slot = running++;
+            if (slot >= g_look_cores) slot = pion_prof_look_random() % running;
+            if (slot < g_look_cores) pion_prof_sample_thread(port, &g_look[slot]);
+        }
+        (void)mach_port_deallocate(mach_task_self(), port);
+    }
+    (void)vm_deallocate(mach_task_self(), (vm_address_t)ports, count * sizeof(ports[0]));
+    for (uint32_t i = 0; i < running && i < g_look_cores; i++) {
+        const PionProfLook *l = &g_look[i];
+        if (l->depth != 0) pion_prof_record_cpu(l->frames, l->depth, l->cut);
+    }
+}
+
+static _Atomic int g_sampler_stop = 0;
+
+/* In a program that keeps the cores busy, a thread of the highest ordinary
+ * priority was seen to wait 20 ms and more for one: busy phases would have fewer
+ * looks than quiet ones. A real-time thread gets one much sooner. */
+static void pion_prof_sampler_priority(void) {
+    mach_timebase_info_data_t tb;
+    if (mach_timebase_info(&tb) == KERN_SUCCESS && tb.numer != 0) {
+        uint32_t ms = (uint32_t)(1000000ull * tb.denom / tb.numer);
+        thread_time_constraint_policy_data_t policy = {
+            .period = 0, .computation = ms / 2u, .constraint = ms, .preemptible = 1,
+        };
+        if (thread_policy_set(pthread_mach_thread_np(pthread_self()), THREAD_TIME_CONSTRAINT_POLICY,
+                              (thread_policy_t)&policy, THREAD_TIME_CONSTRAINT_POLICY_COUNT) == KERN_SUCCESS) return;
+    }
+    (void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+}
+
+static void *pion_prof_sampler(void *arg) {
+    int kq = (int)(intptr_t)arg;
+    pion_prof_sampler_priority();
+    uint64_t period_ns = 1000000000u / g_hz;
+    uint64_t start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    g_look_seed = start ^ (uint64_t)getpid();
+    long cores = sysconf(_SC_NPROCESSORS_ONLN);
+    if (cores > 1) g_look_cores = cores < (long)PION_PROF_LOOK_MAX ? (uint32_t)cores : PION_PROF_LOOK_MAX;
+    uint64_t period = 0; /* index of the period to look in next */
+    while (!atomic_load_explicit(&g_sampler_stop, memory_order_acquire)) {
+        uint64_t at = start + period * period_ns + pion_prof_look_random() % period_ns;
+        uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        if (at > now) {
+            /* NOTE_CRITICAL: no timer coalescing, whatever the priority of the process. */
+            struct kevent ev;
+            EV_SET(&ev, 1, EVFILT_TIMER, EV_ADD | EV_ONESHOT, NOTE_NSECONDS | NOTE_CRITICAL,
+                   (intptr_t)(at - now), NULL);
+            if (kevent(kq, &ev, 1, &ev, 1, NULL) < 0 && errno != EINTR) break;
+            now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        }
+        /* Pairs with pause/stop as the signal handler does. */
+        atomic_fetch_add_explicit(&g_in_handler, 1, memory_order_seq_cst);
+        if (atomic_load_explicit(&g_prof_active, memory_order_seq_cst)) pion_prof_sample_threads();
+        atomic_fetch_sub_explicit(&g_in_handler, 1, memory_order_release);
+        /* A look that came late is not made up for. */
+        uint64_t in = (now - start) / period_ns;
+        period = (in > period ? in : period) + 1u;
+    }
+    (void)close(kq);
+    return NULL;
+}
+
+static void pion_prof_cpu_start(void) {
+    if (!(g_modes & PION_PROF_CPU)) return;
+    int kq = kqueue();
+    if (kq < 0) return;
+    (void)fcntl(kq, F_SETFD, FD_CLOEXEC);
+    pion_prof_sample_bind();
+    /* No signal of the program is ever handled on the sampler thread. */
+    sigset_t all, old;
+    sigfillset(&all);
+    pthread_attr_t attr;
+    pthread_t thread;
+    int ok = 0;
+    if (pthread_attr_init(&attr) == 0) {
+        (void)pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+        (void)pthread_sigmask(SIG_SETMASK, &all, &old);
+        atomic_store_explicit(&g_prof_active, 1, memory_order_release);
+        g_sampler_pid = getpid();
+        ok = pthread_create(&thread, &attr, pion_prof_sampler, (void *)(intptr_t)kq) == 0;
+        (void)pthread_sigmask(SIG_SETMASK, &old, NULL);
+        pthread_attr_destroy(&attr);
+    }
+    if (!ok) {
+        atomic_store_explicit(&g_prof_active, 0, memory_order_release);
+        (void)close(kq);
+        return;
+    }
+    g_cpu_installed = 1;
+}
+
+/* Once samples are off: waits for the look being taken. A fork child has no
+ * sampler, but may have copied the count of one its parent was taking. */
+static void pion_prof_wait_samples(void) {
+    if (getpid() != g_sampler_pid) return;
+    while (atomic_load_explicit(&g_in_handler, memory_order_seq_cst) != 0) {
+        sched_yield();
+    }
+}
+
+/* After this returns nothing is sampled any more. The sampler sees the flag at
+ * its next tick and ends by itself: it is not joined, so a flush on the way out
+ * of the process never waits for it. */
+static void pion_prof_cpu_stop_locked(void) {
+    if (!g_cpu_installed) return;
+    atomic_store_explicit(&g_sampler_stop, 1, memory_order_release);
+    atomic_store_explicit(&g_prof_active, 0, memory_order_seq_cst);
+    pion_prof_wait_samples();
+    g_cpu_installed = 0;
+}
+#else
 static void pion_prof_sigprof_handler(int sig, siginfo_t *info, void *uctx) {
     (void)sig;
     (void)info;
@@ -759,40 +1018,18 @@ static void pion_prof_sigprof_handler(int sig, siginfo_t *info, void *uctx) {
     }
     uintptr_t pc = pion_prof_extract_pc((const ucontext_t *)uctx);
     if (pc != 0) {
-        uint32_t idx = (uint32_t)pion_prof_mix64((uint64_t)pc) & PION_PROF_CPU_MASK;
-        int stored = 0;
-        for (uint32_t step = 0; step < PION_PROF_CPU_PROBE; step++) {
-            uint32_t slot = (idx + step) & PION_PROF_CPU_MASK;
-            uintptr_t cur = atomic_load_explicit(&g_cpu_table[slot].pc, memory_order_relaxed);
-            if (cur == pc) {
-                atomic_fetch_add_explicit(&g_cpu_table[slot].count, 1, memory_order_relaxed);
-                stored = 1;
-                break;
-            }
-            if (cur == 0) {
-                uintptr_t expected = 0;
-                if (atomic_compare_exchange_strong_explicit(
-                        &g_cpu_table[slot].pc, &expected, pc,
-                        memory_order_acq_rel, memory_order_relaxed)) {
-                    atomic_fetch_add_explicit(&g_cpu_table[slot].count, 1, memory_order_relaxed);
-                    stored = 1;
-                    break;
-                }
-                if (expected == pc) {
-                    atomic_fetch_add_explicit(&g_cpu_table[slot].count, 1, memory_order_relaxed);
-                    stored = 1;
-                    break;
-                }
-            }
-        }
-        if (!stored) {
-            atomic_fetch_add_explicit(&g_cpu_dropped, 1, memory_order_relaxed);
-        }
         uintptr_t frames[PION_PROF_MAX_FRAMES];
-        uint16_t depth = pion_prof_signal_stack((const ucontext_t *)uctx, pc, frames);
-        pion_prof_record_cpu_stack(frames, depth);
+        uint16_t cut = 0;
+        uint16_t depth = pion_prof_signal_stack((const ucontext_t *)uctx, pc, frames, &cut);
+        pion_prof_record_cpu(frames, depth, cut);
     }
     atomic_fetch_sub_explicit(&g_in_handler, 1, memory_order_release);
+}
+
+static void pion_prof_wait_samples(void) {
+    while (atomic_load_explicit(&g_in_handler, memory_order_seq_cst) != 0) {
+        sched_yield();
+    }
 }
 
 static void pion_prof_timer_arm(uint32_t hz) {
@@ -841,15 +1078,14 @@ static void pion_prof_cpu_stop_locked(void) {
      * If the previous disposition was SIG_DFL, keep our no-op handler installed
      * rather than restoring SIG_DFL so a queued pending SIGPROF cannot kill
      * the process during shutdown. */
-    while (atomic_load_explicit(&g_in_handler, memory_order_seq_cst) != 0) {
-        sched_yield();
-    }
+    pion_prof_wait_samples();
     if ((g_old_sigprof.sa_flags & SA_SIGINFO) != 0 ||
         (g_old_sigprof.sa_handler != SIG_DFL && g_old_sigprof.sa_handler != SIG_ERR)) {
         (void)sigaction(SIGPROF, &g_old_sigprof, NULL);
     }
     g_cpu_installed = 0;
 }
+#endif
 
 /* ============================================================================
  * Synchronous Stack Capture (Alloc / RC / Backing ONLY — never in signal!)
@@ -1735,6 +1971,9 @@ static void *pion_prof_snap_worker(void *arg) {
     sigemptyset(&mask);
     sigaddset(&mask, SIGPROF);
     pthread_sigmask(SIG_BLOCK, &mask, NULL);
+#if defined(__APPLE__)
+    atomic_store_explicit(&g_snap_port, pthread_mach_thread_np(pthread_self()), memory_order_relaxed);
+#endif
 
     pthread_mutex_lock(&g_snap_mu);
     while (!g_snap_stop) {
@@ -1887,17 +2126,13 @@ void pion_prof_pause(void) {
         /* seq_cst store and load (see pion_prof_sigprof_handler): nothing
          * between them is a full barrier now that the timer stays armed. */
         atomic_store_explicit(&g_prof_active, 0, memory_order_seq_cst);
-        /* The timer keeps running while paused (the handler drops those
-         * samples): ITIMER_PROF expiries are only checked on the kernel tick
+        /* The timer keeps running while paused (those samples are dropped):
+         * ITIMER_PROF expiries are only checked on the kernel tick
          * (4 ms at Linux CONFIG_HZ=250) and every setitimer restarts the
          * period, so disarming here and re-arming on resume left windows
          * shorter than a tick (one frame between pause and resume) with
          * almost no samples at all. */
-        if (g_cpu_installed) {
-            while (atomic_load_explicit(&g_in_handler, memory_order_seq_cst) != 0) {
-                sched_yield();
-            }
-        }
+        if (g_cpu_installed) pion_prof_wait_samples();
         if (nw >= g_wall_start_us) g_wall_accum_us += (nw - g_wall_start_us);
         if (nc >= g_cpu_start_us) g_cpu_accum_us += (nc - g_cpu_start_us);
     }

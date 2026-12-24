@@ -5,6 +5,7 @@
 #define _DARWIN_C_SOURCE
 #endif
 #endif
+#define _DEFAULT_SOURCE /* MAP_ANONYMOUS under -std=c11 */
 #define _POSIX_C_SOURCE 200809L
 #endif
 
@@ -12,6 +13,7 @@
 #include "pion_prof.h"
 
 #include <assert.h>
+#include <errno.h>
 #include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -34,6 +36,7 @@ int main(void) {
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
+#include <sys/mman.h>
 #include <sys/time.h>
 #include <sys/types.h>
 #include <sys/wait.h>
@@ -69,12 +72,17 @@ typedef struct {
     uint64_t cpu_pc_lines;
     int cpu_stack_full;
     uint64_t dropped_cpu;
+    uint64_t cpu_us;
+    uint64_t wall_us;
     uint64_t stack_cpu_lines;
     uint64_t stack_cpu_samples;
     uint64_t stack_cpu_max_depth;
+    uint64_t stack_cpu_leaf_only_samples; /* in stacks of one frame */
+    uint64_t stack_cpu_full_depth_samples; /* in stacks of the most frames kept */
     uint64_t truncated_cpu;
     uint64_t stack_cpu_leaf_unknown; /* frames[0] not among the CPU_PC pcs */
     uintptr_t cpu_pcs[4096];
+    uint64_t cpu_pc_counts[4096];
     uint64_t stack_alloc_lines;
     uint64_t stack_rc_lines;
     uint64_t stack_alloc_rt_lines;
@@ -154,8 +162,9 @@ static void parse_prof_file(const char *path, ParsedProf *out) {
             assert(parse_u64_kv(line, "truncated_cpu=", &out->truncated_cpu));
             assert(strstr(line, "truncated_alloc=") != NULL);
             assert(strstr(line, "truncated_rc=") != NULL);
-            assert(strstr(line, "wall_us=") != NULL);
+            assert(parse_u64_kv(line, "wall_us=", &out->wall_us));
             assert(strstr(line, "cpu_us=") != NULL);
+            assert(parse_u64_kv(line, " cpu_us=", &out->cpu_us));
             assert(strstr(line, "peak_rss_kb=") != NULL);
             assert(strstr(line, "dropped_cpu=") != NULL);
             assert(parse_u64_kv(line, "dropped_alloc=", &out->dropped_alloc));
@@ -229,7 +238,10 @@ static void parse_prof_file(const char *path, ParsedProf *out) {
             unsigned long long pc = 0, cnt = 0;
             assert(sscanf(line + 7, "0x%llx %llu", &pc, &cnt) == 2);
             assert(pc != 0 && cnt > 0);
-            if (out->cpu_pc_lines < 4096) out->cpu_pcs[out->cpu_pc_lines] = (uintptr_t)pc;
+            if (out->cpu_pc_lines < 4096) {
+                out->cpu_pcs[out->cpu_pc_lines] = (uintptr_t)pc;
+                out->cpu_pc_counts[out->cpu_pc_lines] = (uint64_t)cnt;
+            }
             out->cpu_pc_lines++;
             out->cpu_samples += (uint64_t)cnt;
         } else if (strncmp(line, "SITE ", 5) == 0) {
@@ -263,6 +275,8 @@ static void parse_prof_file(const char *path, ParsedProf *out) {
                     uint64_t depth = 1;
                     for (const char *c = fr; *c; c++) depth += (*c == ',');
                     if (depth > out->stack_cpu_max_depth) out->stack_cpu_max_depth = depth;
+                    if (depth == 1) out->stack_cpu_leaf_only_samples += (uint64_t)cnt;
+                    if (depth == 128) out->stack_cpu_full_depth_samples += (uint64_t)cnt;
                     uintptr_t leaf = (uintptr_t)strtoull(fr, NULL, 16);
                     int known = 0;
                     uint64_t npcs = out->cpu_pc_lines < 4096 ? out->cpu_pc_lines : 4096;
@@ -590,23 +604,233 @@ static int run_sub_cpu(void) {
     return 0;
 }
 
-/* Each short-lived worker queues a SIGPROF to itself before unblocking it,
- * so the test exercises the handler on these threads regardless of where
- * the process-wide 4 kHz timer's expirations are delivered. */
-enum { FOREIGN_LANES = 4, FOREIGN_ROUNDS = 64 };
+/* Time spent computing without a system call, broken now and then by the first
+ * touch of a fresh page. Samples must land where the time goes, and not where
+ * the thread enters the kernel. */
+enum { FAULT_PAGES = 1024, FAULT_STEP = 65536, FAULT_SPIN = 60000 };
 
-static void *sample_short_lived_thread(void *arg) {
-    const sigset_t *sigprof = arg;
-    assert(pthread_kill(pthread_self(), SIGPROF) == 0);
-    assert(pthread_sigmask(SIG_UNBLOCK, sigprof, NULL) == 0);
+/* A loop in its own block of code, so that a PC tells who was sampled. Compilers
+ * unroll it to up to 200 bytes. */
+enum { SPIN_CODE_BYTES = 256 };
+#define SPIN_LOOP_FN __attribute__((noinline, aligned(256)))
+
+SPIN_LOOP_FN static void spin_no_syscall(void) {
+    for (int i = 0; i < FAULT_SPIN; i++) g_spin_sink = g_spin_sink * 31u + (uint64_t)i;
+}
+
+static uint64_t samples_in_loop(const ParsedProf *p, void (*loop)(void)) {
+    uintptr_t lo = p->anchor_addr + ((uintptr_t)loop - (uintptr_t)pion_prof_anchor);
+    uint64_t n = 0;
+    for (uint64_t q = 0; q < p->cpu_pc_lines; q++) {
+        if (p->cpu_pcs[q] - lo < SPIN_CODE_BYTES) n += p->cpu_pc_counts[q];
+    }
+    return n;
+}
+
+static int run_sub_fault_share(void) {
+    size_t bytes = (size_t)FAULT_PAGES * FAULT_STEP;
+    volatile char *pages = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    assert(pages != MAP_FAILED);
+    for (size_t off = 0; off < bytes; off += FAULT_STEP) {
+        spin_no_syscall();
+        pages[off] = 1;
+    }
+    return 0;
+}
+
+/* A fork may copy the profiler in the middle of a sample: the child must still
+ * be able to pause and flush. */
+static int run_sub_fork_pause(void) {
+    for (int i = 0; i < 200; i++) {
+        (void)spin_framed_cpu(100ULL);
+        pid_t pid = fork();
+        assert(pid >= 0);
+        if (pid == 0) {
+            alarm(10);
+            pion_prof_pause();
+            _exit(0);
+        }
+        int st = 0;
+        while (waitpid(pid, &st, 0) < 0) assert(errno == EINTR);
+        assert(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    }
+    return 0;
+}
+
+#if defined(__APPLE__)
+/* CPU time spent before the profiler starts is not in the report. This file is
+ * linked ahead of the profiler, so its constructor runs first. */
+static const char PRE_SPIN_ENV[] = "PION_TEST_PRE_SPIN";
+
+__attribute__((constructor)) static void spin_before_profiler(void) {
+    if (getenv(PRE_SPIN_ENV)) (void)spin_framed_cpu(60000ULL);
+}
+
+static int run_sub_deep(void) {
+    (void)deep_spin(170, 40000ULL);
+    return 0;
+}
+
+/* Two threads take turns through pipes: each is mostly waiting, but its samples
+ * belong to the loop where it spends its time. */
+enum { TURNS = 300 };
+static int g_turn_ping[2], g_turn_pong[2];
+
+SPIN_LOOP_FN static void spin_turn_worker(void) {
+    for (int i = 0; i < FAULT_SPIN * 2; i++) g_spin_sink = g_spin_sink * 33u + (uint64_t)i;
+}
+
+static void *turn_worker(void *arg) {
+    char c;
+    (void)arg;
+    while (read(g_turn_ping[0], &c, 1) == 1) {
+        spin_turn_worker();
+        assert(write(g_turn_pong[1], &c, 1) == 1);
+    }
     return NULL;
 }
+
+static int run_sub_turns(void) {
+    pthread_t t;
+    char c = 0;
+    assert(pipe(g_turn_ping) == 0 && pipe(g_turn_pong) == 0);
+    assert(pthread_create(&t, NULL, turn_worker, NULL) == 0);
+    for (int i = 0; i < TURNS; i++) {
+        for (int k = 0; k < 8; k++) spin_no_syscall();
+        assert(write(g_turn_ping[1], &c, 1) == 1);
+        assert(read(g_turn_pong[0], &c, 1) == 1);
+    }
+    close(g_turn_ping[1]);
+    assert(pthread_join(t, NULL) == 0);
+    return 0;
+}
+
+/* A worker woken by a clock of the sampling frequency, always in the same part of
+ * the period, then one burst of other work. */
+enum { BEATS = 100, BEAT_US = 5000 };
+
+static void *beat_worker(void *arg) {
+    (void)arg;
+    uint64_t start = pion_clock_monotonic_us();
+    for (int i = 0; i < BEATS; i++) {
+        /* The next beat still to come, however late the last one was. */
+        usleep((useconds_t)(BEAT_US - (pion_clock_monotonic_us() - start) % BEAT_US));
+        for (int k = 0; k < 4; k++) spin_turn_worker();
+    }
+    for (int k = 0; k < 20; k++) spin_no_syscall();
+    return NULL;
+}
+
+static int run_sub_beat(void) {
+    pthread_t t;
+    assert(pthread_create(&t, NULL, beat_worker, NULL) == 0);
+    assert(pthread_join(t, NULL) == 0);
+    return 0;
+}
+
+/* Short bursts beside many threads that never run: what the sampler does for those
+ * must not let the busy thread fall asleep before its stack is read. */
+enum { SLEEPERS = 64, BURSTS = 2500 };
+
+static void *sleeper(void *arg) {
+    char c;
+    ssize_t n = read(((int *)arg)[0], &c, 1);
+    assert(n == 0);
+    return NULL;
+}
+
+SPIN_LOOP_FN static void spin_burst(void) {
+    for (int i = 0; i < FAULT_SPIN / 6; i++) g_spin_sink = g_spin_sink * 35u + (uint64_t)i;
+}
+
+static void *burst_worker(void *arg) {
+    char c;
+    (void)arg;
+    while (read(g_turn_ping[0], &c, 1) == 1) {
+        spin_burst();
+        assert(write(g_turn_pong[1], &c, 1) == 1);
+    }
+    return NULL;
+}
+
+static int run_sub_sleepers(void) {
+    pthread_t t, sleepers[SLEEPERS];
+    int never[2];
+    char c = 0;
+    assert(pipe(g_turn_ping) == 0 && pipe(g_turn_pong) == 0 && pipe(never) == 0);
+    assert(pthread_create(&t, NULL, burst_worker, NULL) == 0);
+    for (int i = 0; i < SLEEPERS; i++) assert(pthread_create(&sleepers[i], NULL, sleeper, never) == 0);
+    for (int i = 0; i < BURSTS; i++) {
+        assert(write(g_turn_ping[1], &c, 1) == 1);
+        assert(read(g_turn_pong[0], &c, 1) == 1);
+        usleep(90);
+    }
+    close(g_turn_ping[1]);
+    close(never[1]);
+    assert(pthread_join(t, NULL) == 0);
+    for (int i = 0; i < SLEEPERS; i++) assert(pthread_join(sleepers[i], NULL) == 0);
+    return 0;
+}
+
+/* Threads that live for less than two periods. */
+static void *brief_worker(void *arg) {
+    (void)arg;
+    for (int k = 0; k < 20; k++) spin_turn_worker();
+    for (int k = 0; k < 40; k++) spin_no_syscall();
+    return NULL;
+}
+
+static int run_sub_brief(void) {
+    for (int i = 0; i < 80; i++) {
+        pthread_t t;
+        assert(pthread_create(&t, NULL, brief_worker, NULL) == 0);
+        assert(pthread_join(t, NULL) == 0);
+    }
+    return 0;
+}
+
+/* Windows shorter than a period add up, and nothing between them is sampled. */
+static int run_sub_short_windows(void) {
+    for (int i = 0; i < 400; i++) {
+        (void)spin_framed_cpu(300ULL);
+        pion_prof_pause();
+        spin_turn_worker();
+        pion_prof_resume();
+    }
+    return 0;
+}
+#endif
+
+enum { FOREIGN_LANES = 4, FOREIGN_ROUNDS = 64 };
 
 static void *register_short_lived_thread(void *arg) {
     (void)arg;
     pion_prof_thread_init();
     return NULL;
 }
+
+#if defined(__APPLE__)
+/* The sampler thread meets every thread by itself. A worker reads its clock in
+ * a loop, so it is there for several periods. */
+static void *sample_short_lived_thread(void *arg) {
+    (void)arg;
+    struct timespec ts;
+    do {
+        clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts);
+    } while (ts.tv_sec == 0 && ts.tv_nsec < 2000000L);
+    return NULL;
+}
+#else
+/* Each short-lived worker queues a SIGPROF to itself before unblocking it,
+ * so the test exercises the handler on these threads regardless of where
+ * the process-wide 4 kHz timer's expirations are delivered. */
+static void *sample_short_lived_thread(void *arg) {
+    const sigset_t *sigprof = arg;
+    assert(pthread_kill(pthread_self(), SIGPROF) == 0);
+    assert(pthread_sigmask(SIG_UNBLOCK, sigprof, NULL) == 0);
+    return NULL;
+}
+#endif
 
 static int run_sub_foreign_cpu(void) {
     sigset_t sigprof;
@@ -1583,6 +1807,16 @@ int main(int argc, char **argv) {
         if (strcmp(argv[1], "--sub-retained") == 0) return run_sub_retained();
         if (strcmp(argv[1], "--sub-cpu") == 0) return run_sub_cpu();
         if (strcmp(argv[1], "--sub-foreign-cpu") == 0) return run_sub_foreign_cpu();
+        if (strcmp(argv[1], "--sub-fault-share") == 0) return run_sub_fault_share();
+        if (strcmp(argv[1], "--sub-fork-pause") == 0) return run_sub_fork_pause();
+#if defined(__APPLE__)
+        if (strcmp(argv[1], "--sub-deep") == 0) return run_sub_deep();
+        if (strcmp(argv[1], "--sub-turns") == 0) return run_sub_turns();
+        if (strcmp(argv[1], "--sub-beat") == 0) return run_sub_beat();
+        if (strcmp(argv[1], "--sub-brief") == 0) return run_sub_brief();
+        if (strcmp(argv[1], "--sub-sleepers") == 0) return run_sub_sleepers();
+        if (strcmp(argv[1], "--sub-short-windows") == 0) return run_sub_short_windows();
+#endif
         if (strcmp(argv[1], "--sub-modes-off") == 0) return run_sub_modes_off();
         if (strcmp(argv[1], "--sub-retained-window") == 0) return run_sub_retained_window();
         if (strcmp(argv[1], "--sub-slab-trim") == 0) return run_sub_slab_trim();
@@ -1727,11 +1961,100 @@ int main(int argc, char **argv) {
     run_child(argv[0], "--sub-foreign-cpu", path, "1", "4000", "1", "0", 0);
     parse_prof_file(path, &p);
     assert(p.cpu_stack_full && p.dropped_cpu == 0);
-    assert(p.cpu_samples >= FOREIGN_LANES * FOREIGN_ROUNDS);
-    assert(p.stack_cpu_samples == p.cpu_samples && p.stack_cpu_max_depth == 1);
+    printf("[7/10] 4 kHz CPU samples of short-lived foreign threads (%" PRIu64
+           " single-frame samples, %" PRIu64 " us of CPU time)", p.stack_cpu_leaf_only_samples, p.cpu_us);
+    fflush(stdout);
+    assert(p.stack_cpu_samples == p.cpu_samples);
+#if defined(__APPLE__)
+    /* The registered main thread is sampled too, and looks come late when other
+     * programs keep the cores busy: far below the 2048 of an idle machine. */
+    assert(p.stack_cpu_leaf_only_samples >= FOREIGN_LANES * FOREIGN_ROUNDS / 8);
+#else
+    assert(p.cpu_samples >= FOREIGN_LANES * FOREIGN_ROUNDS && p.stack_cpu_max_depth == 1);
+#endif
     unlink(path);
-    printf("[7/10] 4 kHz SIGPROF with short-lived foreign threads (%" PRIu64
-           " single-frame samples): PASS\n", p.cpu_samples);
+    printf(": PASS\n");
+
+    snprintf(path, sizeof(path), "/tmp/pion_prof_t7b_%ld.raw", (long)getpid());
+    unlink(path);
+    run_child(argv[0], "--sub-fault-share", path, "1", "997", "1", "0", 0);
+    parse_prof_file(path, &p);
+    assert(p.saw_anchor && p.cpu_samples >= 10 && p.cpu_pc_lines <= 4096);
+    uint64_t spin_samples = samples_in_loop(&p, spin_no_syscall);
+    printf("[7b] %" PRIu64 " of %" PRIu64 " samples in the loop that uses the time, between page faults: %s\n",
+           spin_samples, p.cpu_samples, spin_samples * 2u > p.cpu_samples ? "PASS" : "FAIL");
+    assert(spin_samples * 2u > p.cpu_samples);
+    unlink(path);
+
+    snprintf(path, sizeof(path), "/tmp/pion_prof_t7c_%ld.raw", (long)getpid());
+    unlink(path);
+    run_child(argv[0], "--sub-fork-pause", path, "1", "10000", "1", "0", 0);
+    unlink(path);
+    printf("[7c] fork children pause while the parent is being sampled: PASS\n");
+
+#if defined(__APPLE__)
+    /* One thread has at most one sample in each period of the window. */
+    snprintf(path, sizeof(path), "/tmp/pion_prof_t7d_%ld.raw", (long)getpid());
+    unlink(path);
+    setenv(PRE_SPIN_ENV, "1", 1);
+    run_child(argv[0], "--sub-deep", path, "1", "10000", "1", "0", 0);
+    unsetenv(PRE_SPIN_ENV);
+    parse_prof_file(path, &p);
+    printf("[7d] %" PRIu64 " samples in %" PRIu64 " us, %" PRIu64 " of %" PRIu64 " full-depth ones truncated",
+           p.cpu_samples, p.wall_us, p.truncated_cpu, p.stack_cpu_full_depth_samples);
+    fflush(stdout);
+    assert(p.cpu_samples >= 1 && p.cpu_samples <= p.wall_us / 100u + 2u);
+    assert(p.truncated_cpu * 10u >= p.stack_cpu_full_depth_samples * 9u);
+    unlink(path);
+    printf(": PASS\n");
+
+    snprintf(path, sizeof(path), "/tmp/pion_prof_t7e_%ld.raw", (long)getpid());
+    unlink(path);
+    run_child(argv[0], "--sub-turns", path, "1", "997", "1", "0", 0);
+    parse_prof_file(path, &p);
+    uint64_t main_n = samples_in_loop(&p, spin_no_syscall), turn_n = samples_in_loop(&p, spin_turn_worker);
+    printf("[7e] threads taking turns: %" PRIu64 " + %" PRIu64 " of %" PRIu64 " samples in their loops (time 4 : 1)",
+           main_n, turn_n, p.cpu_samples);
+    fflush(stdout);
+    assert(turn_n * 10u > main_n && (main_n + turn_n) * 5u > p.cpu_samples * 4u);
+    unlink(path);
+    run_child(argv[0], "--sub-beat", path, "1", "200", "1", "0", 0);
+    parse_prof_file(path, &p);
+    main_n = samples_in_loop(&p, spin_no_syscall), turn_n = samples_in_loop(&p, spin_turn_worker);
+    printf(", bursts on a timer of the sampling frequency: %" PRIu64 " + %" PRIu64 " (40 : 1)", turn_n, main_n);
+    fflush(stdout);
+    assert(turn_n > main_n * 3u);
+    unlink(path);
+    run_child(argv[0], "--sub-brief", path, "1", "100", "1", "0", 0);
+    parse_prof_file(path, &p);
+    main_n = samples_in_loop(&p, spin_no_syscall), turn_n = samples_in_loop(&p, spin_turn_worker);
+    printf(", in threads of two periods: %" PRIu64 " + %" PRIu64 " (1 : 1)", turn_n, main_n);
+    fflush(stdout);
+    assert(turn_n * 4u > main_n && main_n * 4u > turn_n);
+    unlink(path);
+    /* Only the main thread is registered: the worker's stacks have one frame. */
+    run_child(argv[0], "--sub-sleepers", path, "1", "997", "1", "0", 0);
+    parse_prof_file(path, &p);
+    main_n = samples_in_loop(&p, spin_burst);
+    printf(", in bursts beside 64 sleeping threads: %" PRIu64 " of %" PRIu64 " in the loop",
+           main_n, p.stack_cpu_leaf_only_samples);
+    fflush(stdout);
+    assert(main_n >= 10 && main_n * 2u > p.stack_cpu_leaf_only_samples);
+    unlink(path);
+    printf(": PASS\n");
+
+    snprintf(path, sizeof(path), "/tmp/pion_prof_t7f_%ld.raw", (long)getpid());
+    unlink(path);
+    run_child(argv[0], "--sub-short-windows", path, "1", "997", "1", "0", 0);
+    parse_prof_file(path, &p);
+    turn_n = samples_in_loop(&p, spin_turn_worker);
+    printf("[7f] %" PRIu64 " samples in %" PRIu64 " us of short windows, %" PRIu64 " of what runs between them",
+           p.cpu_samples, p.cpu_us, turn_n);
+    fflush(stdout);
+    assert(turn_n == 0 && p.cpu_samples * 1003u * 2u >= p.cpu_us && p.cpu_samples * 1003u <= p.wall_us * 2u);
+    unlink(path);
+    printf(": PASS\n");
+#endif
 
     snprintf(path, sizeof(path), "/tmp/pion_prof_t8_%ld.raw", (long)getpid());
     unlink(path);

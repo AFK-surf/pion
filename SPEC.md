@@ -2467,7 +2467,8 @@ Windows packages do not yet (a known difference): they carry `share/pion/runtime
   - `PION_PROF_MODES=<0..7>` — requested modes (`0` disables all sampling and hooks, leaving the window clocks and hardware counters: `--profile=counters`, §5.9;
     Native default `3` = `cpu,alloc`;
     `pionc` always sets it explicitly).
-  - `PION_PROF_HZ=<10..10000>` — `ITIMER_PROF` frequency (default `997`). The kernel checks `ITIMER_PROF` only on its scheduler tick, so the period really delivered can be longer (4 ms at Linux `CONFIG_HZ=250`);
+  - `PION_PROF_HZ=<10..10000>` — CPU samples per second of CPU time (default `997`).
+    On Linux this is the `ITIMER_PROF` frequency, which the kernel checks only on its scheduler tick, so the period really delivered can be longer (4 ms at `CONFIG_HZ=250`);
     the report's `observed_cpu_interval_us` shows it.
   - `PION_PROF_SAMPLE_RATE=<N>` (`N >= 1`) — deterministic 1-in-N **stack** sampling for alloc/RC events (default `1` on Native, `64` on Wasm32). Per-type-tag and per-domain totals are always exact regardless of `N`.
   - `PION_PROF_RETAINED=0|1|sampled` — track live objects for exact `inuse` stacks and peak-live attribution (default `0`).
@@ -2477,13 +2478,21 @@ Windows packages do not yet (a known difference): they carry `share/pion/runtime
     the table grows on demand, and events past the limit count in `dropped_alloc` / `dropped_rc`.
     Before a stack is looked up, blocks of 1 to 4 frames repeated back to back (recursion, direct or mutual) are folded to one copy, so a recursion takes one stack whatever its depth.
   - `PION_PROF_INHERIT=0|1` — keep the variables for child processes (default `0`).
-- **CPU sampling walks frame-pointer stacks on Native (`cpu_stack_mode: "full"`)**: the `SIGPROF` handler reads the interrupted PC (arm64 PAC stripped) into a static lock-free 65,536-slot open-addressing PC table (self time;
+- **CPU sampling walks frame-pointer stacks on Native (`cpu_stack_mode: "full"`)**: on Linux a `SIGPROF` handler, on macOS a sampler thread of the profiler, reads the PC of the running thread (arm64 PAC stripped) into a static lock-free 65,536-slot open-addressing PC table (self time;
   linear probe ≤ 32, overflow counted in `dropped_cpu`) and walks the interrupted frame-pointer chain (≤ 128 frames, return addresses PAC stripped, `- 1`) into a static lock-free 8,192-slot stack table whose frames are bump-allocated from a static 524,288-frame pool (`STACK cpu 0 <count> 0 <frames>`, `frames[0]` = the PC;
   both are zero-filled BSS, resident only as far as samples touch them). It never allocates or locks.
-  A deeper stack keeps its innermost 128 frames and is counted in `truncated_cpu` (alloc/RC/backing stacks likewise keep 128 frames and count in `truncated_alloc` / `truncated_rc`). `pion_prof_pause` / `pion_prof_resume` only gate recording: the `ITIMER_PROF` timer keeps running across them (re-arming it restarts the period,
-  which left windows shorter than one kernel tick unsampled). The walk reads only aligned, strictly ascending frame records inside `[sp, stack top)` of the interrupted thread,
+  macOS does not sample by signal: the kernel hands an `ITIMER_PROF` signal to a thread only when that thread next enters the kernel, so a computing thread's samples piled up on the instructions that touch fresh pages.
+  The sampler thread looks once in every period, at a random instant of it (an uncoalesced `kqueue` timer), and counts one sample for each thread that is running then: it suspends the thread, reads its registers and stack and resumes it.
+  Code so gets its CPU time divided by the period in expectation, whether it runs in one piece or in bursts, and even when the program itself runs on a timer of that frequency.
+  With more busy threads than cores the kernel does not tell which of them have one, so a look counts each with the probability cores / threads (cores taken by other programs are not known, and make the count too high).
+  The sampler asks to be a real-time thread, because busy cores make the looks of an ordinary one late.
+  A look that comes late all the same is not made up for (`observed_cpu_interval_us` shows it).
+  A thread is stopped only right after it was seen running, no `SIGPROF` handler or `ITIMER_PROF` is installed, and the profiler's own threads are left out.
+  A look asks every thread of the process, so its cost grows with their number: with 64 sleeping threads the sampler used about 5% of a core at 997 Hz and 50% at 10 kHz.
+  A deeper stack keeps its innermost 128 frames and is counted in `truncated_cpu` (alloc/RC/backing stacks likewise keep 128 frames and count in `truncated_alloc` / `truncated_rc`). `pion_prof_pause` / `pion_prof_resume` only gate recording: the timer keeps running across them (re-arming it restarts the period,
+  which left windows shorter than one kernel tick unsampled). The walk reads only aligned, strictly ascending frame records inside `[sp, stack top)` of the sampled thread,
   which is always mapped: threads that ran `pion_prof_thread_init` publish their stack bounds into a fixed 128-slot lock-free atomic sequence table (`g_thread_stacks`,
-  retired on thread exit via a `pthread_key_t` destructor), so the `SIGPROF` handler looks up `[lo, hi)` by `sp` without touching TLS or calling `pthread_*` on either Linux or macOS (an unregistered/foreign thread or table overflow yields only `frames[0]`,
+  retired on thread exit via a `pthread_key_t` destructor), so the walk looks up `[lo, hi)` by `sp` without touching TLS or calling `pthread_*` on either Linux or macOS (an unregistered/foreign thread or table overflow yields only `frames[0]`,
   and Apple `arm64e` strips PAC from observed frame pointers via `ptrauth_strip` before range validation). Every function on a stack gets that stack's samples once (recursion is not double counted) as `cum_cpu_pct`. A sample in a frameless function or in a prologue keeps that function's own PC (`frames[0]`), but the walk skips its immediate caller and goes on at the caller's caller;
   a function that left through a tail jump is no longer on the stack, so neither the samples of what it jumped to nor the allocations made after the jump count to it (QBE omits the frame record only as described above: an x86-64 leaf, or a function without stack slots or callee-saved registers whose every call is a tail call;
   `libpionrt_prof.a` is built with `-fno-omit-frame-pointer`). When the stack table or its frame pool overflows, `cpu_stack_mode` reports `"pc_only"` and `cum_cpu_pct` is `null` (cumulative times would be incomplete), as it is when CPU sampling is off.
