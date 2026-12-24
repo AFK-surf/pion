@@ -13359,6 +13359,7 @@ test "pir_wide_enum1 SSA exclusions and wasm32" {
   assert_true(qbe_sret_wide_enum_info(g_chk, TResult(TEnum("TwoEv", []), TInt)) is None, "TwoEv excluded")
   assert_true(qbe_sret_wide_enum_info(g_chk, TResult(TEnum("GenEv", [TInt]), TInt)) is None, "GenEv excluded")
   assert_true(dm_is_runtime_mem("__pion_wide_box_enum_Ev") && prof_is_rt_glue_sym("__pion_wide_box_enum_Ev"), "Rule 23 demangle/profile")
+  assert_true(dm_is_runtime_rc("__pion_wide_enum_rc_ptr") && prof_is_rt_glue_sym("__pion_wide_enum_rc_ptr"), "Rule 23 rc_ptr demangle/profile")
   let ssa = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "").ssa
   for name in ["mk_res", "mk_opt", "use_ev", "wrap_ev", "wrap_opt", "fwd_ev"] {
     let body = pir_test_extract_fn_ssa(ssa, "$pion_fn_" + name + "(")
@@ -13377,11 +13378,15 @@ test "pir_wide_enum1 SSA exclusions and wasm32" {
     }
   }
   assert_true(ssa.contains("function l $__pion_wide_box_enum_"), ssa)
+  assert_true(ssa.contains("function l $__pion_wide_enum_rc_ptr(l %buf, w %mode, l %rcm)"), ssa)
+  let use_ev = pir_test_extract_fn_ssa(ssa, "$pion_fn_use_ev(")
+  assert_true(use_ev.contains("call $__pion_wide_enum_rc_ptr("), use_ev)
   let excl = pir_test_extract_fn_ssa(ssa, "$pion_fn_excl_err_view(")
   assert_true(excl.contains("$pion_box2_m0025(") && !excl.contains(", 16"), excl)
   let pssa = emit_qbe_package_multi_entry_target_opts_syms(cr.pkg, cr.tc, false, false, [], false, "", "", true, 0, true, prof_sites=true).ssa
   let pesc = pir_test_extract_fn_ssa(pssa, "$pion_fn_esc_ev(")
   assert_true(!pssa.contains("function l $__pion_wide_box_enum_") && pesc.contains("$pion_alloc_uninit(w 16,"), pesc)
+  assert_true(!pssa.contains("function l $__pion_wide_enum_rc_ptr("), pssa)
   let pwasm = emit_qbe_package_multi_entry_target_opts_syms(cr.pkg, cr.tc, false, false, [], true, "wasm32", "", true, 0, true, prof_sites=true)
   let pwbox = pir_test_extract_fn_ssa(pwasm.ssa, "function l $__pion_wide_box_enum_")
   assert_true(pwbox.length() > 0 && !pwbox.contains("$pion_drop_enum_") && pwbox.contains("$__pion_rtw2_box2(w 37,") && pwbox.contains("$__pion_rtw2_box2(w 5,"), "wasm32 prof wide enum1 box metadata:\n" + pwbox)
@@ -13439,6 +13444,190 @@ test "pir_wide_enum1 wrapper-only singletons and 33-bool enum" {
   match emit_wasm_from_ssa_units_prof_flags_checked([bpw.ssa], false, WASM_PROF_ALLOC | WASM_PROF_RC, 0, fn(_ : String) -> Unit { () }) {
     Ok(bs) => assert_true(bs.length() > 8, "b33 wasm32 prof")
     Err(e) => assert_true(false, e)
+  }
+}
+
+///|
+test "pir_wide_enum1 multi-package weak helper and enum header dedup" {
+  let dep_src =
+    #|pub enum Jv { Null; Flag(Bool); Text(String) }
+    #|pub fn mk(k : Int, s : String) -> Result[Jv, String] {
+    #|  match k {
+    #|    0 => Ok(Jv::Null)
+    #|    1 => Ok(Jv::Flag(true))
+    #|    2 => Ok(Jv::Flag(false))
+    #|    _ => Ok(Jv::Text(s))
+    #|  }
+    #|}
+    #|pub fn use_dep(k : Int, s : String, out : Array[Result[Jv, String]]) -> Int {
+    #|  out.push(mk(k, s))
+    #|  match mk(k, s) { Ok(Jv::Text(t)) => t.length(); _ => 0 }
+    #|}
+  let app_src =
+    #|import "dep"
+    #|pub fn use_app(k : Int, s : String, out : Array[Result[dep::Jv, String]]) -> Int {
+    #|  out.push(dep::mk(k, s))
+    #|  match dep::mk(k, s) { Ok(dep::Jv::Text(t)) => t.length(); _ => 0 }
+    #|}
+    #|pub fn clo_app(k : Int, s : String, out : Array[Result[dep::Jv, String]]) -> () -> Int {
+    #|  let f = fn() -> Int {
+    #|    out.push(dep::mk(k, s))
+    #|    match dep::mk(k, s) { Ok(dep::Jv::Text(t)) => t.length(); _ => 0 }
+    #|  }
+    #|  f
+    #|}
+    #|pub fn weak_clo_app() -> () -> Int {
+    #|  fn() -> Int {
+    #|    let out : Array[Result[dep::Jv, String]] = []
+    #|    out.push(dep::mk(1, "hi"))
+    #|    match dep::mk(3, "hi") { Ok(dep::Jv::Text(t)) => t.length(); _ => 0 }
+    #|  }
+    #|}
+  let dcr = check_source_files_with_imports("dep", ["dep.pion"], [dep_src], [], true)
+  assert_true(dcr.diagnostics.length() == 0, check_result_to_json(dcr.diagnostics))
+  let acr = check_source_files_with_imports("app", ["app.pion"], [app_src], [ImportedPkg::{ name: "dep", tc: dcr.tc }], true)
+  assert_true(acr.diagnostics.length() == 0, check_result_to_json(acr.diagnostics))
+  let dssa = emit_qbe_package_multi_entry_target(dcr.pkg, dcr.tc, true, false, [], false, "", "", false).ssa
+  let assa = emit_qbe_package_multi_entry_target(acr.pkg, acr.tc, true, false, ["dep"], false, "", "", false).ssa
+  for ssa in [dssa, assa] {
+    assert_true(ssa.contains("weak function l $__pion_wide_enum_rc_ptr(l %buf, w %mode, l %rcm)"), ssa)
+    assert_true(ssa.contains("weak function l $__pion_wide_box_enum_dep__Jv(l %ep)"), ssa)
+    assert_true(!ssa.contains("__pion_wide_box_enum_pkg_"), ssa)
+    assert_true(ssa.contains("weak section \".rodata\" data $pion_enum_u_dep__Jv_M4_Null_hdr"), ssa)
+    assert_true(ssa.contains("weak section \".rodata\" data $pion_enum_b_dep__Jv_M4_Flag_0_hdr"), ssa)
+    assert_true(ssa.contains("weak section \".rodata\" data $pion_enum_b_dep__Jv_M4_Flag_1_hdr"), ssa)
+  }
+  assert_true(assa.contains("weak function l $pion_clo_h"), "expected weak closure body in:\n" + assa)
+  let mut wclo_found = false
+  let mut wpos = 0
+  while wpos < assa.length() && !wclo_found {
+    let idx = slice_str(assa, wpos, assa.length()).index_of("weak function l $pion_clo_h")
+    if idx < 0 { break }
+    let start = wpos + idx
+    let end_rel = slice_str(assa, start, assa.length()).index_of("\n}\n")
+    let body = if end_rel >= 0 { slice_str(assa, start, start + end_rel + 3) } else { slice_str(assa, start, assa.length()) }
+    if body.contains("$__pion_wide_enum_rc_ptr(") && body.contains("$__pion_wide_box_enum_dep__Jv(") {
+      wclo_found = true
+    }
+    wpos = start + 27
+  }
+  assert_true(wclo_found, "expected weak closure referencing wide enum helpers in:\n" + assa)
+  let apssa = emit_qbe_package_multi_entry_target_opts_syms(acr.pkg, acr.tc, false, false, ["dep"], false, "", "", true, 0, true, prof_sites=true).ssa
+  assert_true(!apssa.contains("__pion_wide_enum_rc_ptr") && !apssa.contains("__pion_wide_box_enum_"), apssa)
+}
+
+///|
+enum Wse63 {
+  V0; V1; V2; V3; V4; V5; V6; V7; V8; V9
+  V10; V11; V12; V13; V14; V15; V16; V17; V18; V19
+  V20; V21; V22; V23; V24; V25; V26; V27; V28; V29
+  V30; V31; V32; V33; V34; V35; V36; V37; V38; V39
+  V40; V41; V42; V43; V44; V45; V46; V47; V48; V49
+  V50; V51; V52; V53; V54; V55; V56; V57; V58; V59
+  V60(Int); V61(Bool); V62(String)
+}
+
+///|
+enum Wse63Pure {
+  P0
+  P1(Int)
+  P2(Bool)
+}
+
+///|
+fn wse63_dyn(a : String, b : String) -> String { a + b }
+
+///|
+fn wse63_res_i(k : Int, s : String) -> Result[Wse63, Int] {
+  match k {
+    0 => Ok(Wse63::V0)
+    1 => Ok(Wse63::V60(60))
+    2 => Ok(Wse63::V61(true))
+    3 => Ok(Wse63::V62(wse63_dyn(s, "_62")))
+    _ => Err(k)
+  }
+}
+
+///|
+fn wse63_opt(k : Int, s : String) -> Option[Wse63] {
+  match k {
+    0 => None
+    1 => Some(Wse63::V0)
+    2 => Some(Wse63::V60(60))
+    3 => Some(Wse63::V61(false))
+    _ => Some(Wse63::V62(wse63_dyn(s, "_o62")))
+  }
+}
+
+///|
+fn wse63_res_s(k : Int, s : String) -> Result[Wse63, String] {
+  match k {
+    0 => Ok(Wse63::V0)
+    1 => Ok(Wse63::V60(60))
+    2 => Ok(Wse63::V61(true))
+    3 => Ok(Wse63::V62(wse63_dyn(s, "_s62")))
+    _ => Err(wse63_dyn(s, "_err"))
+  }
+}
+
+///|
+fn wse63_fwd_res_i(v : Wse63) -> Result[Wse63, Int] { Ok(v) }
+fn wse63_fwd_opt(v : Wse63) -> Option[Wse63] { Some(v) }
+fn wse63_fwd_res_s(v : Wse63) -> Result[Wse63, String] { Ok(v) }
+fn wse63_pure_res_i(v : Wse63Pure) -> Result[Wse63Pure, Int] { Ok(v) }
+fn wse63_pure_opt(v : Wse63Pure) -> Option[Wse63Pure] { Some(v) }
+fn wse63_pure_res_s(v : Wse63Pure) -> Result[Wse63Pure, String] { Ok(v) }
+
+///|
+test "pir_wide_enum1_rc_ptr_live_exec" {
+  // mode 0: Result[Wse63, Int], mode 1: Option[Wse63], mode 2: Result[Wse63, String]
+  // Covers high-bit variant 62 (rcm = 1L << 62), scalar variant 60, bool variant 61, unit variant 0,
+  // error payloads, discards, and w0 == 2 forwarding with both rcm != 0 and rcm == 0.
+  assert_true(match wse63_res_i(3, "hi") { Ok(Wse63::V62(t)) => t == "hi_62"; _ => false }, "mode 0 V62")
+  assert_eq(match wse63_res_i(1, "hi") { Ok(Wse63::V60(n)) => n; _ => -1 }, 60)
+  assert_true(match wse63_res_i(2, "hi") { Ok(Wse63::V61(b)) => b; _ => false }, "mode 0 V61")
+  assert_eq(match wse63_res_i(7, "hi") { Err(e) => e; Ok(_) => -1 }, 7)
+  assert_true(match wse63_opt(4, "op") { Some(Wse63::V62(t)) => t == "op_o62"; _ => false }, "mode 1 V62")
+  assert_true(match wse63_opt(3, "op") { Some(Wse63::V61(b)) => !b; _ => false }, "mode 1 V61")
+  assert_true(wse63_opt(0, "op") is None, "mode 1 None")
+  assert_true(match wse63_res_s(3, "rs") { Ok(Wse63::V62(t)) => t == "rs_s62"; _ => false }, "mode 2 V62")
+  assert_true(match wse63_res_s(9, "rs") { Err(e) => e == "rs_err"; Ok(_) => false }, "mode 2 Err")
+  let h62 = Wse63::V62(wse63_dyn("keep", "_62"))
+  let h60 = Wse63::V60(60)
+  let u0 = Wse63::V0
+  assert_true(physical_equal(h62, match wse63_fwd_res_i(h62) { Ok(v) => v; Err(_) => Wse63::V0 }), "w0==2 mode 0 V62")
+  assert_true(physical_equal(h62, match wse63_fwd_opt(h62) { Some(v) => v; None => Wse63::V0 }), "w0==2 mode 1 V62")
+  assert_true(physical_equal(h62, match wse63_fwd_res_s(h62) { Ok(v) => v; Err(_) => Wse63::V0 }), "w0==2 mode 2 V62")
+  assert_true(physical_equal(h60, match wse63_fwd_res_i(h60) { Ok(v) => v; Err(_) => Wse63::V0 }), "w0==2 mode 0 V60")
+  assert_true(physical_equal(u0, match wse63_fwd_res_s(u0) { Ok(v) => v; Err(_) => Wse63::V60(0) }), "w0==2 unit")
+  let hp = Wse63Pure::P1(77)
+  let hpb = Wse63Pure::P2(true)
+  assert_true(physical_equal(hp, match wse63_pure_res_i(hp) { Ok(v) => v; Err(_) => Wse63Pure::P0 }), "rcm==0 w0==2 mode 0")
+  assert_true(physical_equal(hp, match wse63_pure_opt(hp) { Some(v) => v; None => Wse63Pure::P0 }), "rcm==0 w0==2 mode 1")
+  assert_true(physical_equal(hp, match wse63_pure_res_s(hp) { Ok(v) => v; Err(_) => Wse63Pure::P0 }), "rcm==0 w0==2 mode 2")
+  assert_true(physical_equal(hpb, match wse63_pure_res_s(hpb) { Ok(v) => v; Err(_) => Wse63Pure::P0 }), "rcm==0 w0==2 mode 2 bool")
+  let p_ssa_src =
+    #|enum Pure3 { P0; P1(Int); P2(Bool) }
+    #|pub fn fwd(k : Int, v : Pure3, e : String) -> Result[Pure3, String] {
+    #|  match k { 0 => Ok(v); 1 => Ok(Pure3::P1(1)); 2 => Ok(Pure3::P2(true)); _ => Err(e) }
+    #|}
+    #|pub fn run(k : Int, v : Pure3, e : String) -> Int {
+    #|  match fwd(k, v, e) { Ok(Pure3::P1(n)) => n; Ok(Pure3::P2(b)) => if b { 1 } else { 0 }; Err(s) => s.length(); _ => -1 }
+    #|}
+  let pcr = check_source_files_with_imports("wse_pure3", ["main.pion"], [p_ssa_src], [], true)
+  assert_true(pcr.diagnostics.length() == 0, check_result_to_json(pcr.diagnostics))
+  let pssa = emit_qbe_package_with_tc(pcr.pkg, pcr.tc, false).ssa
+  assert_true(pssa.contains("call $__pion_wide_enum_rc_ptr(") && pssa.contains(", w 2, l 0)"), "expected rcm==0 mode 2 wide helper call in:\n" + pssa)
+  for i in 0..<24 {
+    let _ = wse63_res_i(i % 5, "d")
+    let _ = wse63_opt(i % 5, "d")
+    let _ = wse63_res_s(i % 5, "d")
+    let _ = wse63_fwd_res_i(Wse63::V62(wse63_dyn("f", "_0")))
+    let _ = wse63_fwd_opt(Wse63::V62(wse63_dyn("f", "_1")))
+    let _ = wse63_fwd_res_s(Wse63::V62(wse63_dyn("f", "_2")))
+    let _ = wse63_pure_res_i(Wse63Pure::P1(i))
+    let _ = wse63_pure_opt(Wse63Pure::P1(i))
+    let _ = wse63_pure_res_s(Wse63Pure::P1(i))
   }
 }
 
