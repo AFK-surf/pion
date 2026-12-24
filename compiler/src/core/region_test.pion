@@ -556,6 +556,49 @@ test "lock regions: other packages' private state, from source, from a stub and 
 }
 
 ///|
+test "lock regions: state that can keep any type is exported as `hold:*` alone, through other packages too" {
+  let any =
+    #|let FNS : Array[() -> Int] = []
+    #|let NAMES : Array[Array[Int]] = []
+    #|pub fn stash(v : Array[Int], f : () -> Int) -> Unit { NAMES.push(v); FNS.push(f) }
+  let mid =
+    #|import "any"
+    #|let ROWS : Array[Array[Double]] = []
+    #|pub fn row(v : Array[Double]) -> Unit { ROWS.push(v) }
+    #|pub fn relay(v : Array[Int]) -> Unit { any::stash(v, fn() { 1 }) }
+  let holds = fn(tc : TypeChecker) -> String {
+    let out : Array[String] = []
+    for k in tc.mut_global_exports.keys() { if starts_with_str(k, "hold:") { out.push(k) } }
+    sig_sort_strs_fast(out)
+    join_strs(out, " ")
+  }
+  let pad = "\npub fn p1() -> Int { 1 }\npub fn p2() -> Int { 2 }\npub fn p3() -> Int { 3 }\npub fn p4() -> Int { 4 }\n"
+  for stub in [false, true] {
+    let load = fn(name : String, src : String, imps : Array[ImportedPkg]) -> ImportedPkg {
+      let cr = check_source_files_with_imports(name, ["lib.pion"], [src + pad], imps, true)
+      assert(cr.diagnostics.length() == 0, name + check_result_to_json(cr.diagnostics))
+      assert(holds(cr.tc) == "hold: hold:*", name + " " + holds(cr.tc))
+      if !stub { return ImportedPkg::{ name, tc: cr.tc } }
+      let text = emit_pion_stub_ex_tc(cr.pkg, cr.tc, "", "")
+      let sr = check_source_files_with_imports(name, [name + ".pionstub"], [text], imps, true)
+      assert(sr.diagnostics.length() == 0, name + check_result_to_json(sr.diagnostics))
+      assert(holds(sr.tc) == "hold: hold:*", name + " reloaded: " + holds(sr.tc) + "\n" + text)
+      ImportedPkg::{ name, tc: sr.tc }
+    }
+    let ia = load("any", any, [])
+    let imps = [ia, load("mid", mid, [ia])]
+    // The types those packages do name are no longer listed, and are still rejected.
+    for case in [("v[0]", false), ("[v[0].length()]", true)] {
+      let (arg, want) = case
+      let app = "import \"mid\"\npub fn f(m : Mutex[Array[Array[Int]]]) -> Unit { m.with_lock(fn(v) { mid::relay(" + arg + ") }) }\n"
+      let r = check_source_files_with_imports("app", ["main.pion"], [app], imps, true)
+      assert((r.diagnostics.length() == 0) == want, arg + "\n" + check_result_to_json(r.diagnostics))
+      for x in r.diagnostics { assert(x.code == "E_NOT_SEND", check_result_to_json(r.diagnostics)) }
+    }
+  }
+}
+
+///|
 test "lock regions: a file that locks, or uses a generic function that does, is checked again with the others" {
   let a0 = "let KEEP : Array[Array[Int]] = []\npub fn note(v : Array[Int]) -> Unit { ignore(v.length()) }\n"
   let a1 = "let KEEP : Array[Array[Int]] = []\npub fn note(v : Array[Int]) -> Unit { KEEP.push(v) }\n"
