@@ -5,25 +5,51 @@ on:
 permissions:
   contents: read
 jobs:
-  probe:
+  ev:
+    name: crash ${{ matrix.n }}
     runs-on: macos-15
-    timeout-minutes: 4
+    timeout-minutes: 11
+    strategy:
+      fail-fast: false
+      matrix:
+        n: [0, 1, 2, 3]
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "12.0"
+      PION_EMBED_GIT_REV: "1"
+      PION_REQUIRE_SANITIZERS: "1"
+      PION_SKIP_QBE_BUILD: "1"
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          persist-credentials: false
       - run: |
-          cd "$RUNNER_TEMP"; cc -O1 "$GITHUB_WORKSPACE/scripts/ev-exc.c" -o exc
-          printf '#include <stdlib.h>\nint main(void){abort();}\n' > a.c; cc a.c -o crasher
-          printf '%s\n' '#include <stdio.h>' '#include <sys/wait.h>' '#include <unistd.h>' 'int main(void){int n=0;for(int i=0;i<30;i++){pid_t p=fork();if(!p){execl("./crasher","crasher",(char*)0);_exit(9);}int s;waitpid(p,&s,0);n+=WIFSIGNALED(s)&&WTERMSIG(s)==6;}printf("SIGABRT %d/30\n",n);return 0;}' > d.c; cc d.c -o drive
-          rc() { ps -Ao pid=,time=,command= | grep '[R]eportCrash' | sed "s/^/[RC] $1 /" || true; }
-          reps() { for d in "$HOME/Library/Logs/DiagnosticReports" /Library/Logs/DiagnosticReports; do sudo -n ls "$d" 2>/dev/null; done | grep -c '^crasher' | sed "s/^/[REP] $1 /" || true; }
-          t() { echo "== $1"; shift; /usr/bin/time -p "$@" 2>&1 | grep -vE '^(user|sys)'; sleep 6; }
-          csrutil status; id -u; rc start
-          t plain ./drive; rc plain; reps plain
-          t server ./exc ./drive; rc server; reps server
-          launchctl print "gui/$(id -u)/com.apple.ReportCrash" 2>&1 | head -4; launchctl print "user/$(id -u)/com.apple.ReportCrash" 2>&1 | head -4; launchctl print system/com.apple.ReportCrash.Root 2>&1 | head -4
-          for d in gui user; do launchctl bootout "$d/$(id -u)/com.apple.ReportCrash" 2>&1 | sed "s/^/[$d] /"; done
-          t agent-out ./drive; rc agent-out; reps agent-out
-          sudo -n launchctl bootout system/com.apple.ReportCrash.Root 2>&1 | sed 's/^/[system] /'
-          t both-out ./drive; rc both-out; reps both-out
+          touch "$RUNNER_TEMP/.metadata_never_index" 2>/dev/null || true
+          sudo -n -b mdutil -a -i off >/dev/null 2>&1 </dev/null || true
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with: { persist-credentials: false, path: ev }
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with: { persist-credentials: false, path: plain, ref: b283c7d92a4d269cde244d52e2c652976c3fd02e }
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with: { persist-credentials: false, path: server, ref: b283c7d92a4d269cde244d52e2c652976c3fd02e }
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with: { persist-credentials: false, path: bootout, ref: b283c7d92a4d269cde244d52e2c652976c3fd02e }
+      - name: build both qbe first, as a restored cache gives them
+        run: |
+          p=/opt/homebrew/bin:/usr/bin:/bin:$PATH; d=$(PATH=$p; dirname "$(xcrun --find clang)")
+          PATH="$d:$p" SDKROOT="$(xcrun --show-sdk-path)"; export PATH SDKROOT
+          for v in plain server bootout; do (cd $v; sh scripts/build-qbe.sh "$PWD/out/qbe"; sh scripts/build-qbe-san.sh "$PWD/out/qbe-san"); done
+          cc -O1 ev/scripts/ev-exc.c -o "$RUNNER_TEMP/exc"
+      - name: measure
+        run: |
+          reps() { for d in "$HOME/Library/Logs/DiagnosticReports" /Library/Logs/DiagnosticReports; do sudo -n ls "$d" 2>/dev/null; done | grep -cE '^(test_|contracts)' | sed "s/^/[REP] $1 /" || true; }
+          order="plain server bootout"; [ $(( ${{ matrix.n }} % 2 )) = 0 ] || order="server plain bootout"
+          bad=0
+          for v in $order; do
+            w=env; [ $v = server ] && w="$RUNNER_TEMP/exc"
+            if [ $v = bootout ]; then launchctl bootout "gui/$(id -u)/com.apple.ReportCrash" || true; sudo -n launchctl bootout system/com.apple.ReportCrash.Root || true; fi
+            sleep 6; reps "before-$v"; echo "[EV] begin $v"
+            python3 ev/scripts/ev-sample.py "$RUNNER_TEMP/$v.txt" & sp=$!
+            t=$(python3 -c 'import time;print(time.time())'); r=0
+            (cd $v; "$w" sh scripts/verify-all.sh --bootstrap-only) || r=$?
+            echo "[EV] end $v rc=$r wall=$(python3 -c "import time;print('%.1f'%(time.time()-$t))")"; [ $r = 0 ] || bad=1
+            kill "$sp" || true; wait "$sp" || true
+            sed "s/^/[SAMPLE] /" "$RUNNER_TEMP/$v.txt"; reps "after-$v"
+          done
+          exit $bad
