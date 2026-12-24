@@ -3222,11 +3222,12 @@ pub fn sig_feff_borrow_safe_vis(
 /// The `.sig` rows of one function, kept by `collect_pkg_feff_lines` for the
 /// later steps of the same build. `feff` is empty where the row of the file
 /// alone may differ (a `#thread_local` of another file is not visible to it).
+/// `may_fresh` and `may_keep` are `sig_verify_flat_may`.
 pub struct SigFnRow {
   feff : String
   vflat : String
-  fresh : Bool
-  preserved : Int64
+  may_fresh : Bool
+  may_keep : Int64
 }
 
 ///|
@@ -3259,7 +3260,8 @@ pub fn collect_pkg_feff_lines(checked_pkg : Package, rows~ : Array[Array[SigFnRo
           let (fresh, preserved, tag) = sig_verify_flat_hints(fd)
           let vline = sig_format_vflat_line(fkey, fresh, preserved, tag)
           if vline.length() > 0 { out.push(vline) }
-          file_rows.push(SigFnRow::{ feff: if pkg_tl is None { line } else { "" }, vflat: vline, fresh: fresh, preserved: preserved })
+          let (may_fresh, may_keep) = sig_verify_flat_may(fd, fresh, preserved)
+          file_rows.push(SigFnRow::{ feff: if pkg_tl is None { line } else { "" }, vflat: vline, may_fresh: may_fresh, may_keep: may_keep })
         }
         DImpl(id) => {
           let mut mi = 0
@@ -3270,7 +3272,7 @@ pub fn collect_pkg_feff_lines(checked_pkg : Package, rows~ : Array[Array[SigFnRo
               sig_compute_fn_effect_with_acc(acc, md, id.target_type, id.type_params, fa, fe, ft, pkg_tl),
             )
             out.push(line)
-            file_rows.push(SigFnRow::{ feff: if pkg_tl is None { line } else { "" }, vflat: "", fresh: false, preserved: 0L })
+            file_rows.push(SigFnRow::{ feff: if pkg_tl is None { line } else { "" }, vflat: "", may_fresh: false, may_keep: 0L })
             mi = mi + 1
           }
         }
@@ -9470,44 +9472,53 @@ fn sig_ty_may_be_flat(t : TypeExpr) -> Bool {
 }
 
 ///|
-/// `false` only for built-in types without mutable storage written bare: names of
-/// their own, `agg_ty_is_copy` always holds for them. Any type with arguments and
-/// any tuple may have some, whatever it is made of: the typed verdict decides, and
-/// `Option[Float]` is one it can call fresh though `Float` is not.
+/// `false` for built-in types without mutable storage and what is made of them:
+/// built-in names are reserved, so each names its type.
 fn sig_ty_may_have_storage(t : TypeExpr) -> Bool {
   match t {
     TyName(n, args, _) =>
-      args.length() > 0 ||
+      if args.length() == 0 {
         !(n == "Int" || n == "Int64" || n == "UInt" || n == "UInt64" || n == "Bool" || n == "Byte" || n == "Int8" ||
           n == "Char" || n == "String" || n == "StrView" || n == "Unit" || n == "Double" || n == "Float" ||
           n == "Float32" || n == "Never" || n == "ImmBytes" || n == "ImmBytesView")
+      } else if n == "Option" || n == "Result" || n == "ImmArray" {
+        for a in args { if sig_ty_may_have_storage(a) { return true } }
+        false
+      } else {
+        true
+      }
+    TyTuple(ts, _) => {
+      for x in ts { if sig_ty_may_have_storage(x) { return true } }
+      false
+    }
     _ => true
   }
 }
 
 ///|
 /// `(returns fresh, preserved parameters, body tag)` as far as the text alone
-/// tells: never `false` where the typed summaries (`fn_returns_verify_fresh`,
-/// `fn_preserves_flat_arg`) can be true, so a file reading them is checked
-/// again when they may change. The verdict itself is always the typed one.
+/// tells: the function's `#vflat` row. The verdict itself is always the typed one
+/// (`fn_returns_verify_fresh`, `fn_preserves_flat_arg`), kept in the `.peff` row.
 fn sig_verify_flat_hints(fd : FnDecl) -> (Bool, Int64, String) {
-  if fd.type_params.length() > 0 { return (false, 0L, "") }
+  if fd.type_params.length() > 0 || fd.body.length() == 0 {
+    return (false, 0L, "")
+  }
   let is_ver_cand = fd.is_verify && !fd.is_verify_opaque
   let mut ret_fresh = false
   let mut pres_mask : Int64 = 0L
   let methods : Array[String] = []
   let need_hash = is_ver_cand || flat_decl_needs_body_hash(fd)
-  let has_self = fn_has_self(fd)
-  let agg_tag = if has_self || !sig_ty_may_have_storage(fd.ret_ty) { "" } else { agg_fresh_tag(fd) }
-  if !has_self && sig_ty_may_be_flat(fd.ret_ty) {
-    let cand_r : Array[String] = []
-    let syn_r = if need_hash { None } else { Some(("r.", cand_r)) }
-    if flat_body_returns_fresh(None, fd, Map([]), TError, syn_methods=syn_r) {
-      ret_fresh = true
-      if !need_hash { for m in cand_r { if !str_arr_contains(methods, m) { methods.push(m) } } }
-    }
-  }
+  let agg_tag = if fn_has_self(fd) || !sig_ty_may_have_storage(fd.ret_ty) { "" } else { agg_fresh_tag(fd) }
   if fd.receiver_type.length() == 0 {
+    let empty_tys : Map[String, Ty] = Map([])
+    if sig_ty_may_be_flat(fd.ret_ty) {
+      let cand_r : Array[String] = []
+      let syn_r = if need_hash { None } else { Some(("r.", cand_r)) }
+      if flat_body_returns_fresh(None, fd, empty_tys, TError, syn_methods=syn_r) {
+        ret_fresh = true
+        if !need_hash { for m in cand_r { if !str_arr_contains(methods, m) { methods.push(m) } } }
+      }
+    }
     let ret_may_be_copy = match fd.ret_ty {
       TyName(n, _, _) =>
         n != "Array" && n != "FixedArray" && n != "Bytes" && n != "StringBuilder" &&

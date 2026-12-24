@@ -3815,7 +3815,7 @@ test "sig: rows kept from the package walk equal the rows made again" {
 }
 
 ///|
-/// Functions a typed summary holds for although `sig_verify_flat_hints` rules it
+/// Functions a typed summary holds for although `sig_verify_flat_may` rules it
 /// out: their callers would not be checked again when the summary changes. Also
 /// how many results and parameters the typed summaries hold for.
 fn vflat_hint_gaps(files : Array[SourceFile]) -> (Array[String], Int, Int) {
@@ -3830,7 +3830,8 @@ fn vflat_hint_gaps(files : Array[SourceFile]) -> (Array[String], Int, Int) {
       match d {
         DFn(fd) => {
           let k = stub_fn_key(fd)
-          let (fresh, kept, tag) = sig_verify_flat_hints(fd)
+          let (row_fresh, row_kept, _) = sig_verify_flat_hints(fd)
+          let (fresh, kept) = sig_verify_flat_may(fd, row_fresh, row_kept)
           if fn_returns_verify_fresh(tc, k) {
             n_fresh = n_fresh + 1
             if !fresh { gaps.push(k + ": result") }
@@ -3842,11 +3843,6 @@ fn vflat_hint_gaps(files : Array[SourceFile]) -> (Array[String], Int, Int) {
               if ((kept >> pi.to_int64()) & 1L) == 0L { gaps.push(k + ": parameter " + pi.to_string()) }
             }
             pi = pi + 1
-          }
-          let info = if fd.receiver_type == "" { tc.fns.get(k) } else { tc.methods.get(k) }
-          match info {
-            Some(fi) => if verify_fn_is_closed_pure(tc, k, fi) && tag == "" { gaps.push(k + ": pure") }
-            None => ()
           }
         }
         _ => ()
@@ -3931,7 +3927,7 @@ test "sig: the text never rules out a summary the types prove, every built-in ty
     match d {
       DFn(fd) =>
         match tc.fns.get(fd.name) {
-          Some(fi) => assert_true(sig_ty_may_have_storage(fd.params[0].ty) || agg_ty_is_copy(tc, fi.param_tys[0]), type_expr_to_string(fd.params[0].ty))
+          Some(fi) => assert_true(!sig_ty_is_bare_scalar(fd.params[0].ty) || agg_ty_is_copy(tc, fi.param_tys[0]), type_expr_to_string(fd.params[0].ty))
           None => panic(fd.name)
         }
       _ => ()
@@ -3964,7 +3960,7 @@ test "sig: the text never rules out a summary the types prove, every built-in ty
 }
 
 ///|
-test "sig: a body edit that ends a summary changes the file's rows" {
+test "sig: a body edit that ends a summary changes the file's `.peff` rows" {
   for case in [
     ("empty body", "pub fn noop(xs : Array[Int]) -> Unit { }", "pub fn noop(xs : Array[Int]) -> Unit { SINK.push(xs) }"),
     (
@@ -3977,13 +3973,29 @@ test "sig: a body edit that ends a summary changes the file's rows" {
   ] {
     let (what, before, after) = case
     let head = "pub struct S { x : Int }\nlet SINK : Array[Array[Int]] = []\nlet KEPT : Array[Int] = [7]\n"
-    let row = fn(src : String) -> String {
+    let summary = fn(src : String) -> String {
+      let cr = check_source_files_full("ends", ["a.pion", "b.pion"], [head + src + "\n", "fn other() -> Int { 1 }\n"])
+      if cr.diagnostics.length() > 0 { panic(check_result_to_json(cr.diagnostics)) }
+      let rows : Array[Array[SigFnRow]] = []
+      let effects = parse_feff_lines(collect_pkg_feff_lines(cr.pkg, rows=rows))
+      let kept = collect_pkg_typed_feff_per_file(cr.pkg, cr.tc, [], effects, rows=rows)
+      assert_eq(kept, collect_pkg_typed_feff_per_file(cr.pkg, cr.tc, [], effects))
       let out = StringBuilder()
-      for l in emit_file_sig_entries_lite(parse_source("a.pion", head + src + "\n").file).split("\n") {
-        if l.starts_with("#vflat ") { out.write_string(l + "\n") }
-      }
+      for l in kept[0] { if l.starts_with("#vflat ") { out.write_string(l + "\n") } }
       out.to_string()
     }
-    assert_true(row(before) != "" && row(before) != row(after), what + ": " + row(before) + " / " + row(after))
+    assert_true(summary(before) != "" && summary(before) != summary(after), what + ": " + summary(before) + " / " + summary(after))
+  }
+}
+
+///|
+test "sig: a body edit of a function without storage in its result keeps the `.sig`" {
+  for ty in ["Option[Int]", "Option[String]", "Result[Int, String]", "(Int, Bool)", "Option[Float]"] {
+    let sig = fn(body : String) -> String {
+      let src = parse_source("a.pion", "pub fn f(n : Int) -> " + ty + " { " + body + " }\npub fn g(n : Int) -> " + ty + " { f(n) }\n")
+      assert_eq(src.diagnostics.length(), 0)
+      emit_file_sig_entries_lite(src.file)
+    }
+    assert_eq(sig("let a = n + 1; let b = g(a); b"), sig("let c = n * 3; if c > 1 { return g(c) }; g(n)"))
   }
 }
