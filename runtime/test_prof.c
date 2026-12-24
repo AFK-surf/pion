@@ -42,6 +42,10 @@ int main(void) {
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+#if defined(__APPLE__)
+#include <dlfcn.h>
+#include <mach/mach.h>
+#endif
 
 /* ============================================================================
  * Helpers for parsing PIONPROF 1 files
@@ -728,9 +732,58 @@ static int run_sub_beat(void) {
     return 0;
 }
 
-/* Short bursts beside many threads that never run: what the sampler does for those
- * must not let the busy thread fall asleep before its stack is read. */
-enum { SLEEPERS = 64, BURSTS = 2500 };
+/* A thread must be stopped right after it was seen running, before the sampler
+ * asks the next one: with many threads it would else be doing something else, or
+ * be asleep, when its stack is read. How much time passes there depends on the
+ * machine, so the test does not measure it. It stands between the sampler and
+ * thread_info: the worker is in spin_seen whenever the sampler asks about it, and
+ * goes on to spin_later before the sampler learns anything about another thread. */
+enum { ASKED_THREADS = 8, ASKED_LOOKS = 100 };
+enum { AT_SEEN = 1, AT_LATER, AT_END };
+static kern_return_t (*g_thread_info)(thread_inspect_t, thread_flavor_t, thread_info_t, mach_msg_type_number_t *);
+static _Atomic mach_port_t g_asked_worker = MACH_PORT_NULL;
+static _Atomic int g_worker_goal = AT_SEEN, g_worker_at = 0;
+static _Atomic int g_asked_looks = 0;
+
+__attribute__((constructor)) static void find_thread_info(void) {
+    *(void **)&g_thread_info = dlsym(RTLD_NEXT, "thread_info");
+    assert(g_thread_info);
+}
+
+static void send_worker_to(int goal) {
+    atomic_store(&g_worker_goal, goal);
+    while (atomic_load(&g_worker_at) != goal) usleep(10);
+}
+
+/* The profiler is linked statically, so its calls come here. */
+kern_return_t thread_info(thread_inspect_t port, thread_flavor_t flavor, thread_info_t out,
+                          mach_msg_type_number_t *count) {
+    mach_port_t worker = atomic_load(&g_asked_worker);
+    if (worker != MACH_PORT_NULL) {
+        send_worker_to(port == worker ? AT_SEEN : AT_LATER);
+        if (port == worker) atomic_fetch_add(&g_asked_looks, 1);
+    }
+    return g_thread_info(port, flavor, out, count);
+}
+
+SPIN_LOOP_FN static void spin_seen(void) {
+    atomic_store(&g_worker_at, AT_SEEN);
+    while (atomic_load_explicit(&g_worker_goal, memory_order_relaxed) == AT_SEEN) g_spin_sink += 1u;
+}
+
+SPIN_LOOP_FN static void spin_later(void) {
+    atomic_store(&g_worker_at, AT_LATER);
+    while (atomic_load_explicit(&g_worker_goal, memory_order_relaxed) == AT_LATER) g_spin_sink += 3u;
+}
+
+static void *asked_worker(void *arg) {
+    (void)arg;
+    while (atomic_load(&g_worker_goal) != AT_END) {
+        spin_seen();
+        spin_later();
+    }
+    return NULL;
+}
 
 static void *sleeper(void *arg) {
     char c;
@@ -739,36 +792,27 @@ static void *sleeper(void *arg) {
     return NULL;
 }
 
-SPIN_LOOP_FN static void spin_burst(void) {
-    for (int i = 0; i < FAULT_SPIN / 6; i++) g_spin_sink = g_spin_sink * 35u + (uint64_t)i;
-}
-
-static void *burst_worker(void *arg) {
-    char c;
-    (void)arg;
-    while (read(g_turn_ping[0], &c, 1) == 1) {
-        spin_burst();
-        assert(write(g_turn_pong[1], &c, 1) == 1);
-    }
-    return NULL;
-}
-
-static int run_sub_sleepers(void) {
-    pthread_t t, sleepers[SLEEPERS];
+static int run_sub_asked(void) {
+    pthread_t t, sleepers[ASKED_THREADS];
     int never[2];
-    char c = 0;
-    assert(pipe(g_turn_ping) == 0 && pipe(g_turn_pong) == 0 && pipe(never) == 0);
-    assert(pthread_create(&t, NULL, burst_worker, NULL) == 0);
-    for (int i = 0; i < SLEEPERS; i++) assert(pthread_create(&sleepers[i], NULL, sleeper, never) == 0);
-    for (int i = 0; i < BURSTS; i++) {
-        assert(write(g_turn_ping[1], &c, 1) == 1);
-        assert(read(g_turn_pong[0], &c, 1) == 1);
-        usleep(90);
+    alarm(60);
+    assert(pipe(never) == 0);
+    /* Some before and some after the worker, whatever the order they are asked in. */
+    for (int i = 0; i < ASKED_THREADS; i++) {
+        if (i == ASKED_THREADS / 2) assert(pthread_create(&t, NULL, asked_worker, NULL) == 0);
+        assert(pthread_create(&sleepers[i], NULL, sleeper, never) == 0);
     }
-    close(g_turn_ping[1]);
+    pion_prof_pause();
+    pion_prof_reset();
+    atomic_store(&g_asked_worker, pthread_mach_thread_np(t));
+    pion_prof_resume();
+    while (atomic_load(&g_asked_looks) < ASKED_LOOKS) usleep(1000);
+    pion_prof_pause(); /* waits for the look being taken, which needs the worker */
+    atomic_store(&g_asked_worker, MACH_PORT_NULL);
+    atomic_store(&g_worker_goal, AT_END);
     close(never[1]);
     assert(pthread_join(t, NULL) == 0);
-    for (int i = 0; i < SLEEPERS; i++) assert(pthread_join(sleepers[i], NULL) == 0);
+    for (int i = 0; i < ASKED_THREADS; i++) assert(pthread_join(sleepers[i], NULL) == 0);
     return 0;
 }
 
@@ -1814,7 +1858,7 @@ int main(int argc, char **argv) {
         if (strcmp(argv[1], "--sub-turns") == 0) return run_sub_turns();
         if (strcmp(argv[1], "--sub-beat") == 0) return run_sub_beat();
         if (strcmp(argv[1], "--sub-brief") == 0) return run_sub_brief();
-        if (strcmp(argv[1], "--sub-sleepers") == 0) return run_sub_sleepers();
+        if (strcmp(argv[1], "--sub-asked") == 0) return run_sub_asked();
         if (strcmp(argv[1], "--sub-short-windows") == 0) return run_sub_short_windows();
 #endif
         if (strcmp(argv[1], "--sub-modes-off") == 0) return run_sub_modes_off();
@@ -2032,14 +2076,12 @@ int main(int argc, char **argv) {
     fflush(stdout);
     assert(turn_n * 4u > main_n && main_n * 4u > turn_n);
     unlink(path);
-    /* Only the main thread is registered: the worker's stacks have one frame. */
-    run_child(argv[0], "--sub-sleepers", path, "1", "997", "1", "0", 0);
+    run_child(argv[0], "--sub-asked", path, "1", "997", "1", "0", 0);
     parse_prof_file(path, &p);
-    main_n = samples_in_loop(&p, spin_burst);
-    printf(", in bursts beside 64 sleeping threads: %" PRIu64 " of %" PRIu64 " in the loop",
-           main_n, p.stack_cpu_leaf_only_samples);
+    main_n = samples_in_loop(&p, spin_seen), turn_n = samples_in_loop(&p, spin_later);
+    printf(", where a thread was seen running: %" PRIu64 ", where it went after: %" PRIu64, main_n, turn_n);
     fflush(stdout);
-    assert(main_n >= 10 && main_n * 2u > p.stack_cpu_leaf_only_samples);
+    assert(main_n * 10u >= ASKED_LOOKS * 9u && turn_n == 0);
     unlink(path);
     printf(": PASS\n");
 
