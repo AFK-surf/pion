@@ -161,7 +161,7 @@ test "prov_disable_sign_image_and_cache_identity" {
   assert_true(prov_bin_salt(Some("a"), "") != prov_bin_salt(Some("b"), ""), "comment changed")
 }
 
-fn prov_test_macho(s : String) -> String {
+fn prov_test_macho(s : String, seg : String, name : String) -> String {
   let buf = Bytes::new(184)
   prov_le(buf, 0, 2, 0xfacf)
   prov_le(buf, 2, 2, 0xfeed)
@@ -169,15 +169,32 @@ fn prov_test_macho(s : String) -> String {
   prov_le(buf, 20, 4, 152)
   prov_le(buf, 32, 4, 25)
   prov_le(buf, 36, 4, 152)
-  prov_put(buf, 40, "__PIONPROV")
+  prov_put(buf, 40, seg)
   prov_le(buf, 72, 8, 184)
   prov_le(buf, 80, 8, s.length())
   prov_le(buf, 96, 4, 1)
-  prov_put(buf, 104, "__manifest")
-  prov_put(buf, 120, "__PIONPROV")
+  prov_put(buf, 104, name)
+  prov_put(buf, 120, seg)
   prov_le(buf, 144, 8, s.length())
   prov_le(buf, 152, 4, 184)
   buf.to_string() + s
+}
+
+///| `obj` with the `width` little-endian bytes at `off` set to `v`.
+fn prov_test_patch(obj : String, off : Int, width : Int, v : Int) -> String {
+  let buf = Bytes::new(width)
+  prov_le(buf, 0, width, v)
+  slice_str(obj, 0, off) + buf.to_string() + slice_str(obj, off + width, obj.length())
+}
+
+///| The segments of two `prov_test_macho` files over one manifest `s`.
+fn prov_test_macho_pair(a : String, b : String, s : String) -> String {
+  let head = prov_test_patch(prov_test_patch(slice_str(a, 0, 32), 16, 4, 2), 20, 4, 304)
+  let mut out = head
+  for obj in [a, b] {
+    out = out + slice_str(prov_test_patch(prov_test_patch(obj, 72, 8, 336), 152, 4, 336), 32, 184)
+  }
+  out + s
 }
 
 fn prov_test_pe(s : String) -> String {
@@ -203,8 +220,9 @@ test "prov_native_container_offsets_retention_and_bounds" {
   assert_eq(prov_num(elf, 200, 8), 0)
   assert_eq(prov_num(elf, 240, 8), 1)
   let pe = prov_test_pe(s)
-  let mach = prov_test_macho(s)
-  for obj in [elf, pe, mach] {
+  let mach = prov_test_macho(s, "__DATA_CONST", "__pion_prov")
+  let mach_old = prov_test_macho(s, "__PIONPROV", "__manifest")
+  for obj in [elf, pe, mach, mach_old] {
     assert_eq(prov_test_text(prov_extract(obj)), s)
     for i in 0..<obj.length() {
       assert_true(prov_extract(slice_str(obj, 0, i)) is None, "short input")
@@ -241,7 +259,25 @@ test "prov_native_container_offsets_retention_and_bounds" {
   for flags in [0x240, 0x840, 0x1040, 0x20000040] {
     assert_true(prov_coff_object(s, 0x8664, flags) is None, "unsafe flags")
   }
-  assert_true(prov_extract(mach.replace("__PIONPROV", "__PIONFAKE")) is None, "segment")
+  assert_true(prov_extract(mach_old.replace("__PIONPROV", "__PIONFAKE")) is None, "segment")
+  assert_true(prov_extract(mach.replace("__DATA_CONST", "__DATA_FAKES")) is None, "segment")
+  assert_true(prov_extract(prov_test_macho(s, "__DATA_CONST", "__manifest")) is None, "names of two places")
+  assert_true(prov_extract(prov_test_macho(s, "__PIONPROV", "__pion_prov")) is None, "names of two places")
+  for obj in [mach, mach_old] {
+    // The section names another segment than its load command, or lies outside it.
+    assert_true(prov_extract(slice_str(obj, 0, 120) + "__TEXT\u{0}" + slice_str(obj, 127, obj.length())) is None, "section segment")
+    let late = prov_test_patch(prov_test_patch(obj, 72, 8, 185), 80, 8, s.length() - 1)
+    assert_true(prov_extract(late) is None, "section before its segment")
+    assert_true(prov_extract(prov_test_patch(obj, 80, 8, s.length() - 1)) is None, "section past its segment")
+    assert_true(prov_extract(prov_test_patch(obj, 144, 8, s.length() + 1)) is None, "section past the file")
+    // Two manifests: which one is right cannot be told.
+    for other in [mach, mach_old] {
+      let twice = prov_test_macho_pair(obj, other, s)
+      assert_true(prov_extract(twice) is None, "duplicate")
+      let once = slice_str(twice, 0, 256) + "__other\u{0}" + slice_str(twice, 264, twice.length())
+      assert_eq(prov_test_text(prov_extract(once)), s)
+    }
+  }
   assert_true(prov_extract(pe.replace(".pionprv", ".pionpro")) is None, "exact name")
   assert_true(prov_extract(slice_str(elf, 0, 47) + "x" + slice_str(elf, 48, elf.length())) is None, "offset overflow")
 }

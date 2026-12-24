@@ -43,8 +43,10 @@ def size(path):
             cmd, length = struct.unpack_from("<II", b, off)
             if cmd == 25:
                 seg = b[off + 8:off + 24].rstrip(b"\0")
-                if seg == b"__PIONPROV":
-                    assert struct.unpack_from("<II", b, off + 56) == (1, 1)
+                assert seg != b"__PIONPROV"
+                if seg == b"__DATA_CONST":
+                    # dyld makes the segment read-only once its fixups are done.
+                    assert struct.unpack_from("<I", b, off + 68)[0] & 0x10
                 if seg == b"__TEXT":
                     for i in range(struct.unpack_from("<I", b, off + 64)[0]):
                         total += struct.unpack_from("<Q", b, off + 112 + i * 80)[0]
@@ -133,7 +135,7 @@ def external_link(root, workspace):
         assert b"pion-prov-v1" not in lib.read_bytes() and os.fsencode(root) not in prov.read_bytes()
         if apple:
             flags = ["-Wl,-dead_strip", "-Wl,-final_output," + ident]
-            for arg in ("-sectcreate", "__PIONPROV", "__manifest", prov, "-segprot", "__PIONPROV", "r", "r"):
+            for arg in ("-sectcreate", "__DATA_CONST", "__pion_prov", prov):
                 flags.extend(["-Xlinker", arg])
         else:
             flags = [prov, "-Wl,-u,pion_prov_anchor", "-Wl,--gc-sections"]
