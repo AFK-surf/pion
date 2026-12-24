@@ -77,6 +77,7 @@ CACHE_GROUP_JOBS = {
     "arm64-prep": ("linux-arm64-bootstrap", "windows-x86_64-bootstrap", "windows-x86_64-e2e", "windows-arm64"),
     "msys2-ucrt64": ("windows-x86_64-bootstrap",),
     "msys2-clangarm64": ("windows-arm64",),
+    "qbe-darwin-arm64": ("macos",),
 }
 
 ID_RE = re.compile(r"[1-9][0-9]{0,18}")
@@ -354,6 +355,12 @@ def self_test():
     off_arm["changes"]["outputs"]["reuse_miss_caches"] = "arm64-prep"
     off_arm_skip = reused(arts={}, over={"linux-arm64-bootstrap": "success"})
     off_arm_skip["changes"]["outputs"]["reuse_miss_caches"] = "arm64-prep"
+    off_qbe = reused(arts={}, over={"macos": "success"})
+    off_qbe["changes"]["outputs"]["reuse_miss_caches"] = "qbe-darwin-arm64"
+    off_qbe_skip = reused(arts={})
+    off_qbe_skip["changes"]["outputs"]["reuse_miss_caches"] = "qbe-darwin-arm64"
+    off_qbe_extra = reused(arts={}, over={"macos": "success", "linux-arm64-e2e": "success"})
+    off_qbe_extra["changes"]["outputs"]["reuse_miss_caches"] = "qbe-darwin-arm64"
     pub_off_cases = [
         ("reuse, publishing off, all skipped", reused(arts={}), True),
         ("reuse, publishing off, unexpected art id", reused(arts={"reuse_art_darwin_arm64": "101"}), False),
@@ -362,7 +369,19 @@ def self_test():
         ("reuse, publishing off, x64-e2e miss runs only x64", off_x64, True),
         ("reuse, publishing off, arm64-prep miss runs arm64-prep group", off_arm, True),
         ("reuse, publishing off, arm64-prep miss skipping win -> red", off_arm_skip, False),
+        ("reuse, publishing off, qbe-darwin-arm64 miss runs macos", off_qbe, True),
+        ("reuse, publishing off, qbe-darwin-arm64 miss skipping macos -> red", off_qbe_skip, False),
+        ("reuse, publishing off, qbe-darwin-arm64 miss extra job -> red", off_qbe_extra, False),
     ]
+    import importlib.util
+    tc_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ci-toolchain.py")
+    tc_spec = importlib.util.spec_from_file_location("ci_toolchain", tc_path)
+    tc_mod = importlib.util.module_from_spec(tc_spec)
+    tc_spec.loader.exec_module(tc_mod)
+    if set(CACHE_GROUP_JOBS) != set(tc_mod.MAIN_CACHE_GROUPS):
+        bad += 1
+        print("FAIL: ci-required CACHE_GROUP_JOBS %r != ci-toolchain.MAIN_CACHE_GROUPS %r" % (
+            sorted(CACHE_GROUP_JOBS), sorted(tc_mod.MAIN_CACHE_GROUPS)))
     for name, n, want in pub_off_cases:
         got = not verdict(n, "push", "on", 1, "refs/heads/main", "off")
         if got != want:

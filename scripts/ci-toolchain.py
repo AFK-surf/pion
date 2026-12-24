@@ -950,13 +950,18 @@ def queue_artifacts(gh, source, rev):
     return ids
 
 
+MAIN_CACHE_GROUPS = frozenset({
+    "x64-e2e", "arm64-prep", "wasmi", "msys2-ucrt64", "msys2-clangarm64", "qbe-darwin-arm64",
+})
+
+
 def check_main_caches(gh, prefixes):
     # hashFiles returns "" on no match. Never accept a broader prefix, or
-    # five copies of one warm cache in place of five distinct producers.
+    # six copies of one warm cache in place of six distinct producers.
     # Structural prefix errors fail closed (full fallback); a valid prefix that
     # is simply cold on refs/heads/main is returned so only its producer group
     # (and jobs that consume its output) re-run while unrelated jobs still reuse.
-    expected = {"x64-e2e", "arm64-prep", "wasmi", "msys2-ucrt64", "msys2-clangarm64", "qbe-darwin-arm64"}
+    expected = set(MAIN_CACHE_GROUPS)
     missing = []
     for prefix in prefixes:
         zig = re.fullmatch(r"cross-zig-[0-9.]+-linux-(x64-e2e|arm64-prep)-v[0-9]+-[0-9a-f]{64}-", prefix)

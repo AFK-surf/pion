@@ -1816,6 +1816,16 @@ def reuse_tests(tmp, mock):
         discover("artifact_" + field, hit=True, missing=(plat,))
         item["workflow_run"][field] = old
     groups = ("x64-e2e", "arm64-prep", "wasmi", "msys2-ucrt64", "msys2-clangarm64", "qbe-darwin-arm64")
+    import ast as _ast
+    with open(os.path.join(os.path.dirname(PUBLISHER), "ci-required.py"), encoding="utf-8") as _fh:
+        req_tree = _ast.parse(_fh.read())
+    req_groups = next(
+        {k.value for k in node.value.keys}
+        for node in req_tree.body
+        if isinstance(node, _ast.Assign)
+        and any(isinstance(t, _ast.Name) and t.id == "CACHE_GROUP_JOBS" for t in node.targets)
+    )
+    check("tc.cache_groups.ci_required_parity", req_groups == set(groups), (sorted(req_groups), sorted(groups)))
     for i, key in enumerate(prefixes):
         saved, caches[key] = caches[key], []
         discover("cold_" + str(i), hit=True, miss_caches=(groups[i],))
