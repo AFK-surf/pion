@@ -81,6 +81,8 @@ def parse_json_obj(text, label):
         raise RuntimeError(f"FAIL: {label} expected JSON object\n{text[:400]}")
     return data
 
+test_totals = {}
+
 def check_test_pkg(pkg):
     extra = None
     cmd = [pionc2, "test", "--json", f"{root_dir}/{pkg}"]
@@ -99,6 +101,7 @@ def check_test_pkg(pkg):
     data = parse_json_obj(out, f"pionc2 test --json {pkg}")
     if data.get("ok") is not True or data.get("failed") != 0:
         raise RuntimeError("\n".join(lines) + f"\nFAIL: pionc2 test --json {pkg} failed (rc={rc})")
+    test_totals[pkg] = data["total"]
     if pkg == "std/regex":
         # std/regex: 15 tests, three of them linear-time ReDoS guards ((a?){n}a{n}, nested quantifiers, literal prefixes).
         tests = data.get("tests")
@@ -221,6 +224,7 @@ if errors:
     for name, msg in errors:
         print(msg, file=sys.stderr)
     sys.exit(1)
+print(f"[SUMMARY] std_tests: {len(test_totals)} packages, {sum(test_totals.values())} tests")
 PYEOF
       echo "[SUMMARY] std_tests (std/*, text_stats, regex 15/15 ReDoS, init, doc): OK"
       ;;
