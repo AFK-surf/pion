@@ -64,6 +64,46 @@ package() {
   [ "$rc" = 42 ] && cmp "$1" "$work/staged" || fail "package expected $1"
 }
 
+# build-pionc-release.sh reports the size of what it built and never fails on it.
+cat > "$work/bin/sized" <<'SIZED'
+#!/bin/sh
+[ "$SIZE" != fail ] || exit 7
+while [ "$1" != -o ]; do shift; done
+dd if=/dev/zero of="$2" bs=1 count=0 seek="$SIZE" 2>/dev/null
+SIZED
+chmod +x "$work/bin/sized"
+# <size> <GITHUB_ACTIONS> <expected stderr>
+sized() {
+  rm -f "$work/pionc_x"
+  SIZE=$1 GITHUB_ACTIONS=$2 sh scripts/build-pionc-release.sh "$work/bin/sized" "$work/pionc_x" > "$work/log" 2> "$work/err" ||
+    fail "size report: exit $? at $1 bytes"
+  [ ! -s "$work/log" ] && [ "$(cat "$work/err")" = "$3" ] || { cat "$work/log" "$work/err"; fail "size report at $1 bytes"; }
+  [ "$(wc -c < "$work/pionc_x" | tr -d ' ')" = "$1" ] || fail "size report changed the output"
+}
+sized 9437184 true '[size-budget] pionc_x: 9437184 bytes, limit < 10485760, headroom 1048576 bytes (10.0%)'
+line='pionc_x: 9698216 bytes, limit < 10485760, headroom 787544 bytes (7.5%)'
+sized 9698216 false "[size-budget] $line
+[WARN] [size-budget] pionc_x headroom < 1048576 (9698216 / 10485760, headroom=787544)"
+sized 9698216 true "[size-budget] $line
+[WARN] [size-budget] pionc_x headroom < 1048576 (9698216 / 10485760, headroom=787544)
+::warning title=pionc release size::$line"
+sized 9437185 '' '[size-budget] pionc_x: 9437185 bytes, limit < 10485760, headroom 1048575 bytes (10.0%)
+[WARN] [size-budget] pionc_x headroom < 1048576 (9437185 / 10485760, headroom=1048575)'
+sized 10485760 '' '[size-budget] pionc_x: 10485760 bytes, limit < 10485760, headroom 0 bytes (0.0%)
+[WARN] [size-budget] pionc_x at or over the limit (10485760 / 10485760, headroom=0)'
+line='pionc_x: 11534336 bytes, limit < 10485760, headroom -1048576 bytes (-10.0%)'
+sized 11534336 true "[size-budget] $line
+[WARN] [size-budget] pionc_x at or over the limit (11534336 / 10485760, headroom=-1048576)
+::warning title=pionc release size::$line"
+if [ -c /dev/full ]; then # Linux only
+  SIZE=9698216 sh scripts/build-pionc-release.sh "$work/bin/sized" "$work/pionc_x" 2>/dev/full || fail 'an unwritable size report failed the build'
+fi
+rc=0
+SIZE=fail sh scripts/build-pionc-release.sh "$work/bin/sized" "$work/pionc_x" 2> "$work/err" || rc=$?
+[ "$rc" = 7 ] && [ ! -s "$work/err" ] || fail "failed build: exit $rc"
+grep -q '^PIONC_SIZE_LIMIT=10485760$' scripts/build-pionc-release.sh &&
+  grep -q '^MAX_PIONC_BYTES = 10 \* 1024 \* 1024$' "$root/scripts/check-invariants.sh" || fail 'the two pionc size limits differ'
+
 cp "$CC" out/pionc_win.exe
 echo '# stale' >> out/pionc_win.exe
 install

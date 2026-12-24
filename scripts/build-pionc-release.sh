@@ -13,7 +13,36 @@
 #                 the fixed-point comparison of scripts/build-release.sh; <output> is unaffected)
 # Environment: PION_QBE (default out/qbe[.exe]) and PION_RT_LIB (default out/libpionrt_cli.a:
 #   pionc links against libpionrt_cli.a).
+# Reports the size of <output> on stderr, with a warning when it nears or passes PIONC_SIZE_LIMIT.
+# Never a failure: this runs while installing and publishing, after the change has landed.
 set -eu
+
+# The same figure as MAX_PIONC_BYTES in scripts/check-invariants.sh (which gates CI's smaller
+# bootstrapped compiler): change both together.
+PIONC_SIZE_LIMIT=10485760
+PIONC_SIZE_LOW_HEADROOM=1048576
+report_size() {
+  size=$(wc -c < "$OUTPUT" | tr -d ' ')
+  left=$((PIONC_SIZE_LIMIT - size))
+  sign=""
+  tenths=$(((left * 1000 + PIONC_SIZE_LIMIT / 2) / PIONC_SIZE_LIMIT))
+  if [ "$left" -lt 0 ]; then
+    sign="-"
+    tenths=$(((-left * 1000 + PIONC_SIZE_LIMIT / 2) / PIONC_SIZE_LIMIT))
+  fi
+  line="${OUTPUT##*/}: $size bytes, limit < $PIONC_SIZE_LIMIT, headroom $left bytes ($sign$((tenths / 10)).$((tenths % 10))%)"
+  echo "[size-budget] $line" >&2
+  [ "$left" -lt "$PIONC_SIZE_LOW_HEADROOM" ] || return 0
+  if [ "$left" -le 0 ]; then
+    why="at or over the limit"
+  else
+    why="headroom < $PIONC_SIZE_LOW_HEADROOM"
+  fi
+  echo "[WARN] [size-budget] ${OUTPUT##*/} $why ($size / $PIONC_SIZE_LIMIT, headroom=$left)" >&2
+  if [ "${GITHUB_ACTIONS:-}" = true ]; then
+    echo "::warning title=pionc release size::$line" >&2
+  fi
+}
 
 ROOT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 if [ $# -ne 2 ] && [ $# -ne 4 ]; then
@@ -60,3 +89,4 @@ if [ -n "$SSA" ]; then
   PION_NO_PROVENANCE=1 PION_CACHE_DIR="$TMP_DIR/cas_ssa" "$DRIVER" build --release --emit-ssa "$SSA" -o "$TMP_DIR/pionc_ssa$EXE" \
     compiler/src/core compiler/src/cli
 fi
+report_size || true
