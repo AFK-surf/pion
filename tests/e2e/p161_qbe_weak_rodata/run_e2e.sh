@@ -249,6 +249,54 @@ if [ "$OBJ_OK" = 1 ]; then
   link_run obj "$TMP_DIR/u_a.o" "$TMP_DIR/u_b.o"
   link_run mixed "$TMP_DIR/u_a.o" "$TMP_DIR/u_b.s"
 fi
+# Weak data that is all zeros (a lazily filled table): one writable copy, which on
+# Mach-O is a private common symbol (ld of Xcode 16 rejects two weak zerofills).
+for side in a b; do
+  cat > "$TMP_DIR/z_$side.ssa" <<SSA
+weak data \$wk_zero = align 8 { z 8200 }
+export function l \$z_$side() {
+@start
+	%p =l add \$wk_zero, 8192
+	ret %p
+}
+SSA
+  "$QBE" -o "$TMP_DIR/z_$side.s" "$TMP_DIR/z_$side.ssa"
+done
+for t in amd64_apple arm64_apple; do
+  "$QBE" -t "$t" -o "$TMP_DIR/z_$t.s" "$TMP_DIR/z_a.ssa"
+  grep -q '^\.private_extern _wk_zero$' "$TMP_DIR/z_$t.s" && grep -q '^\.comm _wk_zero,8200,3$' "$TMP_DIR/z_$t.s" || {
+    echo "FAIL: p161 weak zeros: $t .s is not a private common symbol" >&2
+    exit 1
+  }
+done
+cat > "$TMP_DIR/z_drv.c" <<'C'
+long long *z_a(void), *z_b(void);
+int main(void) {
+	long long *p = z_a();
+	if (p != z_b() || ((unsigned long long)p & 7) || p[0] || p[-1024]) return 1;
+	p[0] = 1;
+	p[-1024] = 2;
+	return z_b()[0] == 1 && z_b()[-1024] == 2 ? 0 : 1;
+}
+C
+zero_link() {
+  label=$1
+  shift
+  cc "$TMP_DIR/z_drv.c" "$@" $GC -o "$TMP_DIR/z_$label" && "$TMP_DIR/z_$label" || {
+    echo "FAIL: p161 weak zeros, $label" >&2
+    exit 1
+  }
+}
+zero_link asm "$TMP_DIR/z_a.s" "$TMP_DIR/z_b.s"
+if [ "$OBJ_OK" = 1 ]; then
+  "$QBE" --obj-batch "$TMP_DIR/z_a.ssa" "$TMP_DIR/z_a.o" "$TMP_DIR/z_b.ssa" "$TMP_DIR/z_b.o"
+  zero_link obj "$TMP_DIR/z_a.o" "$TMP_DIR/z_b.o"
+  zero_link mixed "$TMP_DIR/z_a.o" "$TMP_DIR/z_b.s"
+  ar rcs "$TMP_DIR/libz_b.a" "$TMP_DIR/z_b.o"
+  zero_link archive "$TMP_DIR/z_a.o" "$TMP_DIR/libz_b.a"
+  ld -r -o "$TMP_DIR/z_r.o" "$TMP_DIR/z_a.o" "$TMP_DIR/z_b.o"
+  zero_link relocatable "$TMP_DIR/z_r.o"
+fi
 # 4. Shared string literals. `short` is padded to 40 bytes with and without a
 # trailing NUL of its own, `y` fills the largest ELF entry size and `long` is one
 # byte over it.

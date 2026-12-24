@@ -231,6 +231,15 @@ pe_addrsig_reset(void)
 	pe_addrsig_hcap = 0;
 }
 
+/* Weak data that is all zeros is a private common symbol in Mach-O: ld64 of
+ * Xcode 16 reports two weak definitions in a zerofill section as duplicates.
+ * `zero` is the size, -1 when some of the data is not zero. */
+int
+macho_dat_is_common(const Lnk *l, int64_t zero)
+{
+	return l->weak && !l->sec && zero > 0;
+}
+
 void
 emitdat(Dat *d, FILE *f)
 {
@@ -251,15 +260,18 @@ emitdat(Dat *d, FILE *f)
 		zero = 0;
 		break;
 	case DEnd:
-		if (d->lnk->common) {
+		if (d->lnk->common || (T.apple && macho_dat_is_common(d->lnk, zero))) {
 			if (zero == -1)
 				die("invalid common data definition");
 			pe_addrsig_sym(d->name);
 			p = d->name[0] == '"' ? "" : T.assym;
+			if (d->lnk->weak)
+				fprintf(f, ".private_extern %s%s\n", p, d->name);
 			fprintf(f, ".comm %s%s,%"PRId64,
 				p, d->name, zero);
+			/* Mach-O `as` reads the alignment as a power of two. */
 			if (d->lnk->align)
-				fprintf(f, ",%d", d->lnk->align);
+				fprintf(f, ",%d", T.apple ? (int)obj_log2_align(d->lnk->align, 15u) : d->lnk->align);
 			fputc('\n', f);
 		}
 		else if (zero != -1) {

@@ -18,7 +18,10 @@
 #      without the primitives, and one that only uses std/fs, carry none of
 #      it); Wasm32 0 imports with --wasm-trap-panic, decoded i8x16.eq /
 #      i8x16.bitmask / v128.and / v128.or, no relaxed-simd.
-#   4. std/fs `read_into` on a read-only `fs_mmap_ro` buffer traps before the read.
+#   4. Eight C threads that make the first CRC call of a process together all get
+#      the right value from the QBE fallback's lazily filled table, of which the
+#      program holds one per polynomial.
+#   5. std/fs `read_into` on a read-only `fs_mmap_ro` buffer traps before the read.
 set -eu
 
 ROOT_DIR="$(cd "$(dirname "$0")/../../.." && pwd)"
@@ -442,7 +445,87 @@ console.log('PASS: simd_bytes Wasm32 0 imports, decoded i8x16.{splat,eq,bitmask}
 NODE_EOF
 fi
 
-echo "=== 4. std/fs: read_into traps on a read-only mapping; std/fs alone links no simd_bytes ==="
+echo "=== 4. C threads share the first CRC call of the QBE fallback ==="
+CRC_APP="$TMP_DIR/crc_mt"
+mkdir -p "$CRC_APP/src" "$CRC_APP/sub/src"
+printf '[package]\nname = "crc_mt"\nversion = "0.1.0"\n\n[dependencies]\nsub = { path = "sub" }\n' > "$CRC_APP/pion.toml"
+printf '[package]\nname = "sub"\nversion = "0.1.0"\n' > "$CRC_APP/sub/pion.toml"
+cat > "$CRC_APP/sub/src/lib.pion" <<'EOF'
+pub fn tail_crc(b : ImmBytes, from : Int) -> UInt {
+  simd_crc32c_imm_bytes(simd_crc32_ieee_imm_bytes(0U, b, from, b.length()), b, from, b.length())
+}
+EOF
+cat > "$CRC_APP/src/lib.pion" <<'EOF'
+import "sub"
+
+fn make_text() -> ImmBytes {
+  let b = Bytes::new(2160)
+  for i in 0..<2160 {
+    b[i] = "0123456789abcdefghijklmnopqrstuvwxyz".code_unit_at(i % 36).to_byte()
+  }
+  b.to_imm()
+}
+
+let text : ImmBytes = make_text()
+
+pub extern "C" fn crc_len() -> Int { text.length() }
+
+pub extern "C" fn crc_c(n : Int) -> UInt { simd_crc32c_imm_bytes(0U, text, 0, n) }
+
+pub extern "C" fn crc_i(n : Int) -> UInt { simd_crc32_ieee_imm_bytes(0U, text, 0, n) }
+
+pub extern "C" fn crc_sub(from : Int) -> UInt { sub::tail_crc(text, from) }
+EOF
+cat > "$CRC_APP/main.c" <<'EOF'
+/* Eight C threads, none known to the Pion runtime, make the first CRC calls of
+ * the process together through exports that are not `#any_thread`. */
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdint.h>
+#include <stdio.h>
+int32_t crc_len(void);
+uint32_t crc_c(int32_t n), crc_i(int32_t n), crc_sub(int32_t from);
+static atomic_int ready, bad;
+static uint32_t slow(uint32_t poly, int32_t n) {
+    uint32_t c = 0xFFFFFFFFu;
+    for (int32_t i = 0; i < n; i++) {
+        c ^= (uint32_t)"0123456789abcdefghijklmnopqrstuvwxyz"[i % 36];
+        for (int k = 0; k < 8; k++) c = (c >> 1) ^ ((c & 1u) ? poly : 0u);
+    }
+    return ~c;
+}
+static void *run(void *arg) {
+    const uint32_t *want = (const uint32_t *)arg;
+    atomic_fetch_add(&ready, 1);
+    while (atomic_load(&ready) < 8) {}
+    if (crc_c(2160) != want[0] || crc_i(2160) != want[1]) atomic_fetch_add(&bad, 1);
+    return NULL;
+}
+int main(void) {
+    uint32_t want[2] = { slow(0x82F63B78u, 2160), slow(0xEDB88320u, 2160) };
+    pthread_t t[8];
+    if (crc_len() != 2160) return 2; /* `text` exists before the threads do */
+    for (int i = 0; i < 8; i++) if (pthread_create(&t[i], NULL, run, want)) return 3;
+    for (int i = 0; i < 8; i++) pthread_join(t[i], NULL);
+    printf("bad=%d sub=%d\n", atomic_load(&bad), crc_sub(2160) == 0u);
+    return 0;
+}
+EOF
+(cd "$CRC_APP" && PION_RT_SIMD_LIB=0 PION_CACHE_DIR="$TMP_DIR/cas_scalar" "$PIONC" build --release --no-main --emit-staticlib "$TMP_DIR/libcrc_mt.a" . >/dev/null)
+${CC:-cc} -O1 "$CRC_APP/main.c" "$TMP_DIR/libcrc_mt.a" "$RT_LIB_E2E" -lpthread -lm -o "$TMP_DIR/crc_mt_c"
+i=0
+while [ "$i" -lt 40 ]; do
+  OUT="$("$TMP_DIR/crc_mt_c")"
+  [ "$OUT" = "bad=0 sub=1" ] || { echo "FAIL: C threads that share the first CRC call, run $i: $OUT" >&2; exit 1; }
+  i=$((i + 1))
+done
+if command -v nm >/dev/null 2>&1; then
+  N="$(nm "$TMP_DIR/crc_mt_c" | grep -Ec '__pion_rtw2_crc32c?_tbl8$')"
+  [ "$N" = 2 ] || { echo "FAIL: two packages that use both CRCs link $N tables, want 2" >&2; exit 1; }
+fi
+echo "PASS: 8 C threads share the first CRC call (40 processes); one table per polynomial in the program"
+
+echo "=== 5. std/fs: read_into traps on a read-only mapping; std/fs alone links no simd_bytes ==="
 APP="$TMP_DIR/fsapp"
 mkdir -p "$APP/src"
 printf '[package]\nname = "fsapp"\nversion = "0.1.0"\n\n[dependencies]\nfs = { std = true }\n' > "$APP/pion.toml"

@@ -1,6 +1,6 @@
 ///|
-/// Shared Wasm32 lazy initializer for an 8-table (8 KiB .bss) slice-by-8 CRC-32 table.
-fn simd_crc32_tbl8_init_wasm_ssa() -> String {
+/// Fills an 8-table (8 KiB .bss) slice-by-8 CRC-32 table for `%poly` (Native and Wasm32).
+fn simd_crc32_tbl8_init_ssa() -> String {
   #|function $__pion_rtw2_crc32_tbl8_init(l %t, w %poly) {
   #|@entry
   #|    jmp @t0_outer
@@ -68,11 +68,10 @@ fn simd_crc32_tbl8_init_wasm_ssa() -> String {
 }
 
 ///|
-/// Wasm32 single-threaded lazy-initialized 8-table (8 KiB .bss) slice-by-8 CRC-32 entry.
-fn simd_crc32_tbl8_wasm_ssa(entry : String, tbl : String, poly : String) -> String {
+/// Slice-by-8 CRC-32 entry over a table that its first call fills. `ready` is
+/// the SSA between `%t` and `@start_loop` that makes sure the table is full.
+fn simd_crc32_tbl8_ssa(entry : String, tbl : String, poly : String, ready : String) -> String {
   let raw =
-    #|data $__TBL__ = align 4 { z 8192 }
-    #|
     #|function w $__ENTRY__(w %crc, l %b, w %start, w %end) {
     #|@entry
     #|    %p =l call $__pion_rtw2_sb_chk(l %b, w %start, w %end, w 0)
@@ -82,12 +81,7 @@ fn simd_crc32_tbl8_wasm_ssa(entry : String, tbl : String, poly : String) -> Stri
     #|    ret %crc
     #|@go
     #|    %t =l copy $__TBL__
-    #|    %chk_p =l add %t, 4
-    #|    %ready =w loadw %chk_p
-    #|    jnz %ready, @start_loop, @do_init
-    #|@do_init
-    #|    call $__pion_rtw2_crc32_tbl8_init(l %t, w __POLY__)
-    #|    jmp @start_loop
+    #|__READY__
     #|@start_loop
     #|    %init =w xor %crc, -1
     #|    %s64 =l extuw %start
@@ -191,74 +185,77 @@ fn simd_crc32_tbl8_wasm_ssa(entry : String, tbl : String, poly : String) -> Stri
     #|}
     #|
     #|
-  raw.replace("__ENTRY__", entry).replace("__TBL__", tbl).replace("__POLY__", poly)
+  raw.replace("__READY__", ready).replace("__ENTRY__", entry).replace("__TBL__", tbl).replace("__POLY__", poly)
+}
+
+///|
+/// Wasm32 is single-threaded: a nonzero entry 1 means the table is full.
+fn simd_crc32_tbl8_wasm_ssa(entry : String, tbl : String, poly : String) -> String {
+  let ready =
+    #|    %chk_p =l add %t, 4
+    #|    %ready =w loadw %chk_p
+    #|    jnz %ready, @start_loop, @do_init
+    #|@do_init
+    #|    call $__pion_rtw2_crc32_tbl8_init(l %t, w __POLY__)
+    #|    jmp @start_loop
+  "data $" + tbl + " = align 4 { z 8192 }\n\n" + simd_crc32_tbl8_ssa(entry, tbl, poly, ready)
+}
+
+///|
+/// Native without `libpionrt_simd.a`: any threads may make the first call
+/// together, C threads included. Each one that sees the word after the table
+/// still 0 fills the whole table; they all store the same final values, so
+/// nobody waits, and a signal handler or a forked child may do the same. The
+/// load is an acquire and the store a release; the entries are aligned words,
+/// which every target loads and stores in one piece.
+fn simd_crc32_tbl8_native_ssa(entry : String, tbl : String, poly : String) -> String {
+  let ready =
+    #|    %full_p =l add %t, 8192
+    #|    %full =l call $pion_atomic_load(l %full_p)
+    #|    %is_full =w cnel %full, 0
+    #|    jnz %is_full, @start_loop, @do_init
+    #|@do_init
+    #|    call $__pion_rtw2_crc32_tbl8_init(l %t, w __POLY__)
+    #|    call $pion_atomic_store(l %full_p, l 1)
+    #|    jmp @start_loop
+  simd_crc32_tbl8_ssa(entry, tbl, poly, ready)
+}
+
+///|
+/// The table of `sym` and its "full" word in one datum, so that the linker, which
+/// keeps one `weak` copy per program, never pairs the word of one copy with the
+/// table of another. "" for a primitive without a table.
+fn simd_crc32_tbl8_data(sym : String, weak : Bool) -> String {
+  let tbl = if sym == "pion_simd_crc32_ieee_bytes" {
+    "__pion_rtw2_crc32_tbl8"
+  } else if sym == "pion_simd_crc32c_bytes" {
+    "__pion_rtw2_crc32c_tbl8"
+  } else {
+    return ""
+  }
+  (if weak { "weak data $" } else { "data $" }) + tbl + " = align 8 { z 8200 }\n\n"
 }
 
 ///|
 /// Wasm32 single-threaded lazy-initialized 8-table (8 KiB .bss) slice-by-8 IEEE CRC-32.
 fn simd_crc32_wasm_ssa() -> String {
-  simd_crc32_tbl8_init_wasm_ssa() +
+  simd_crc32_tbl8_init_ssa() +
   simd_crc32_tbl8_wasm_ssa("pion_simd_crc32_ieee_bytes", "__pion_rtw2_crc32_tbl8", "-306674912")
 }
 
 ///|
 /// Wasm32 single-threaded lazy-initialized 8-table (8 KiB .bss) slice-by-8 Castagnoli CRC-32C.
 fn simd_crc32c_wasm_ssa() -> String {
-  simd_crc32_tbl8_init_wasm_ssa() +
+  simd_crc32_tbl8_init_ssa() +
   simd_crc32_tbl8_wasm_ssa("pion_simd_crc32c_bytes", "__pion_rtw2_crc32c_tbl8", "-2097792136")
 }
 
 ///|
-/// Stateless scalar QBE SSA fallback for CRC-32. Both byte types use PionBytes.
-/// Reuse the checked data pointer shared with byte search, including its exact
-/// panic arguments on empty slices.
-fn simd_crc32_scalar_ssa(entry : String, poly : String) -> String {
-  let raw =
-    #|function w $__ENTRY__(w %crc, l %b, w %start, w %end) {
-    #|@entry
-    #|    %p =l call $__pion_rtw2_sb_chk(l %b, w %start, w %end, w 0)
-    #|    %init =w xor %crc, -1
-    #|    jmp @loop
-    #|@loop
-    #|    %i =w phi @entry %start, @next %inc
-    #|    %r =w phi @entry %init, @next %step
-    #|    %done =w ceqw %i, %end
-    #|    jnz %done, @out, @byte
-    #|@byte
-    #|    %off =l extuw %i
-    #|    %addr =l add %p, %off
-    #|    %v =w loadub %addr
-    #|    %x =w xor %r, %v
-    #|    jmp @bit
-    #|@bit
-    #|    %a =w phi @byte %x, @bit %step
-    #|    %j =w phi @byte 0, @bit %k
-    #|    %low =w and %a, 1
-    #|    %mask =w sub 0, %low
-    #|    %poly =w and %mask, __POLY__
-    #|    %shift =w shr %a, 1
-    #|    %step =w xor %shift, %poly
-    #|    %k =w add %j, 1
-    #|    %more =w csltw %k, 8
-    #|    jnz %more, @bit, @next
-    #|@next
-    #|    %inc =w add %i, 1
-    #|    jmp @loop
-    #|@out
-    #|    %res =w xor %r, -1
-    #|    ret %res
-    #|}
-    #|
-    #|
-  raw.replace("__ENTRY__", entry).replace("__POLY__", poly)
-}
-
-///|
 fn simd_crc32_ssa() -> String {
-  simd_crc32_scalar_ssa("pion_simd_crc32_ieee_bytes", "-306674912")
+  simd_crc32_tbl8_native_ssa("pion_simd_crc32_ieee_bytes", "__pion_rtw2_crc32_tbl8", "-306674912")
 }
 
 ///|
 fn simd_crc32c_ssa() -> String {
-  simd_crc32_scalar_ssa("pion_simd_crc32c_bytes", "-2097792136")
+  simd_crc32_tbl8_native_ssa("pion_simd_crc32c_bytes", "__pion_rtw2_crc32c_tbl8", "-2097792136")
 }

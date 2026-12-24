@@ -3404,7 +3404,7 @@ arm64_macho_dat(Dat *d)
 		break;
 
 	case DEnd:
-		if (M.dat_lnk.common) {
+		if (M.dat_lnk.common || (M.obj_fmt == OBJ_MACHO && macho_dat_is_common(&M.dat_lnk, M.dat_zero))) {
 			if (M.dat_zero == -1)
 				die("macho: invalid common data definition");
 			uint32_t idx = sym_ref_qbe(M.dat_name, "");
@@ -3412,6 +3412,7 @@ arm64_macho_dat(Dat *d)
 			e->defined = 0;
 			e->is_common = 1;
 			e->is_export = 1;
+			e->is_weak = M.dat_lnk.weak;
 			if (M.obj_fmt == OBJ_ELF) {
 				e->elf_type = STT_OBJECT;
 				e->offset = M.dat_lnk.align > 0 ? (uint64_t)M.dat_lnk.align : 1u;
@@ -3785,7 +3786,7 @@ arm64_macho_finish(FILE *outf)
 			nl->n_desc = e->is_weak ? N_WEAK_DEF : 0;
 			nl->n_value = s->vmaddr + e->offset;
 		} else if (e->is_common) {
-			nl->n_type = N_UNDF | N_EXT;
+			nl->n_type = N_UNDF | N_EXT | (e->is_weak ? N_PEXT : 0);
 			nl->n_sect = 0;
 			nl->n_desc = (uint16_t)(e->common_align << 8);
 			nl->n_value = e->offset;
