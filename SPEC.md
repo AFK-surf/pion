@@ -2724,7 +2724,7 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
 - `sig`: compact `.pionsig` export table in JSON
 - `callers`: `{"callers":[{"fn":"...","calls":["..."]}]}` (workspace targets add `"pkg"` to every entry)
 - `deps`: `{"packages":[{"name":"...","deps":["..."],"sig_hash":"..."}]}`
-- `analyze`: `pionc query analyze [--include-tests] [--target <t>] [--locked] [--offline] [--json] <path>` — runs the real `TypeChecker` (in analysis mode, zero overhead on normal `check`/`build`) and exports a typed call graph, struct/enum mutability metadata, closure capture/call records, `extern` declarations, `test`/`bench` blocks, and top-level `let`/`#thread_local` initializers in deterministic declaration order for external static auditors (such as `invar audit`):
+- `analyze`: `pionc query analyze [--include-tests] [--target <t>] [--locked] [--offline] [--json] <path>` — runs the real `TypeChecker` (in analysis mode, zero overhead on normal `check`/`build`) and exports a typed call graph, functions used as values, struct/enum mutability metadata, closure capture/call records, `extern` declarations, `test`/`bench` blocks, and top-level `let`/`#thread_local` initializers in deterministic declaration order for external static auditors (such as `invar audit`):
   ```json
   {
     "ok": true,
@@ -2732,7 +2732,7 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
       {"pkg":"app","name":"State","kind":"struct","is_val":false,"has_mut_fields":true,"file":"src/main.pion","line":3}
     ],
     "fns": [
-      {"pkg":"app","name":"build_view","file":"src/main.pion","line":10,"no_io":true,"calls":[{"target":"signals::Signal::set","line":14,"col":5}]}
+      {"pkg":"app","name":"build_view","file":"src/main.pion","line":10,"no_io":true,"calls":[{"target":"signals::Signal::set","line":14,"col":5}],"fn_refs":[{"target":"app::on_press","line":15,"col":20}]}
     ],
     "closures": [
       {
@@ -2740,17 +2740,18 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
         "context_callee":"view::Live::By","context_arg":"0",
         "captures":[{"name":"count","is_mut":true,"ty":"Int","is_val_struct":false,"has_mut_fields":false,"is_mutable_ty":false,"decl_line":11}],
         "calls":[{"target":"signals::Signal::get","line":18,"col":30}],
-        "capture_uses":[{"name":"count","methods":[],"field_gets":[],"escaped":true}]
+        "capture_uses":[{"name":"count","methods":[],"field_gets":[],"escaped":true}],
+        "fn_refs":[]
       }
     ],
     "externs": [
       {"pkg":"app","name":"c_get","abi":"C","c_symbol":"getenv","wasm_import_mod":"","wasm_import_name":"","has_body":false,"is_pub":false,"no_io":false,"file":"src/main.pion","line":1}
     ],
     "tests": [
-      {"pkg":"app","name":"smoke","kind":"test","has_world":true,"no_io":false,"file":"src/main_test.pion","line":1,"calls":[{"target":"std/os::env_get","line":2,"col":11}]}
+      {"pkg":"app","name":"smoke","kind":"test","has_world":true,"no_io":false,"file":"src/main_test.pion","line":1,"calls":[{"target":"std/os::env_get","line":2,"col":11}],"fn_refs":[]}
     ],
     "consts": [
-      {"pkg":"app","name":"DEFAULT_ENV","is_pub":false,"is_thread_local":false,"no_io":false,"file":"src/main.pion","line":2,"calls":[{"target":"app::c_get","line":2,"col":20}]}
+      {"pkg":"app","name":"DEFAULT_ENV","is_pub":false,"is_thread_local":false,"no_io":false,"file":"src/main.pion","line":2,"calls":[{"target":"app::c_get","line":2,"col":20}],"fn_refs":[]}
     ]
   }
   ```
@@ -2770,6 +2771,13 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
   - `has_mut_fields` is true when a `struct`/`enum` directly or transitively contains a `mut` field or mutable container (`Array`, `FixedArray`, `Map`, `Bytes`, `StringBuilder`), with cycle protection for self-referential types.
   - `captures` lists outer lexical variables referenced inside a closure (penetrating nested blocks and nested closures);
     `calls` on a function or closure records only direct canonical calls (`pkg::fn`, `pkg::Type::method`, `Trait::Type::method`, `pkg::Enum::Variant`, `builtin::...`, `closure::name`) without mixing nested closure calls into outer scopes.
+  - `fn_refs`, in every record that has `calls`, lists where a function is used as a value (`xs.map(f)`, `let g = pkg::f`, a struct field, `c_fn_ptr(f)`) instead of being called, in the shape and with the canonical names of `calls`.
+    Such a site is never in `calls`, since nothing there says when or whether the function runs.
+    A function's own record also lists the references in its parameters' default values.
+  - `calls` and `fn_refs` together are not every way into a function.
+    They leave out implementations reached through a trait bound or `dyn Trait`, implicit `==`, hashing and drops, calls inside default argument values, initializers that run at program start (listed per constant in `consts`, not per caller), and calls that C code makes to a Pion function (the site that hands it over is in `fn_refs`).
+    Do not pick tests from them: use `--affected-from` (§5.3), which follows the compiled code.
+    After an edit, `pionc test --no-run --affected-from <baseline> --explain --json <path>` lists the tests to run in `selection.why` without running them (add `--allow-unverified-baseline` when the baseline was written under `--no-run`).
   - `capture_uses` aligns 1:1 in order with `captures` and summarizes syntactic AST-level lexical uses of each captured variable across the closure body (respecting lexical shadowing by parameters, `let`/`let`-tuple, `if`/`while`/`guard`/`&&` `is`-pattern bindings, `match` arms, loop variables, blocks, and nested closures): `name` is the captured variable name, `methods` is the sorted deduplicated list of names syntactically called directly as `cap.name(...)` (including callable fields;
     no semantic callee resolution is performed, so downstream auditors validate against per-type allowlists), `field_gets` is the sorted deduplicated list of field names syntactically read via zero-argument `cap.field.get()`, and `escaped` is `true` if `cap` appears unshadowed in any other expression position (including call arguments such as `cap.method(cap)`, standalone field reads, non-zero-arg `.get(...)` or `.set(...)`, struct literal field values, string interpolation `\{cap}`, or any unshadowed reference inside a nested closure, which marks the outer closure's `escaped: true` without mixing into the outer closure's `methods` or `field_gets` while the nested closure records its own `capture_uses` independently).
   - `context_callee` and `context_arg` (named argument label such as `"text_by"`/`"children"`, or positional index `"0"`, else `""`) record when a closure is passed directly to a function, method, variant constructor, or Pion-JSX component call.

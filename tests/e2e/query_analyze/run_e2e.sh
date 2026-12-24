@@ -106,6 +106,10 @@ pub fn main_logic(s : pkg_a::Store) -> Int {
     s.inc()
   })
 }
+
+fn one() -> Int { 1 }
+
+pub fn by_ref(s : pkg_a::Store) -> Int { let inc = pkg_a::Store::inc; pkg_a::computed(one) + inc(s) }
 EOF
 
 # Only pkg_b sees pkg_a directly. Its default must retain pkg_a::Kind.
@@ -133,6 +137,10 @@ assert "pkg_b::with_default" in [c["target"] for c in fns[("pkg_c", "run")]["cal
 main_calls = [c["target"] for c in fns[("pkg_b", "main_logic")]["calls"]]
 assert "pkg_a::Store::inc" in main_calls, main_calls
 assert "pkg_a::computed" in main_calls, main_calls
+by_ref = fns[("pkg_b", "by_ref")]
+assert [c["target"] for c in by_ref["fn_refs"]] == ["pkg_a::Store::inc", "pkg_b::one"], by_ref
+assert not {"pkg_a::Store::inc", "pkg_b::one"} & {c["target"] for c in by_ref["calls"]}, by_ref
+assert fns[("pkg_b", "main_logic")]["fn_refs"] == [], fns[("pkg_b", "main_logic")]
 assert len(d["closures"]) == 1, d["closures"]
 cl = d["closures"][0]
 assert cl["pkg"] == "pkg_b"
