@@ -2329,7 +2329,100 @@ canonical_collision() {
   echo "$msg" | grep -Fq '2) path|v76393|shared (required by root -> left)'
 }
 
+# `pionc fetch --json` names the directory of every git dependency it fetched:
+# also of one no code and no member uses, whole (scripts and data included),
+# the same as in `packages`, and never because the cache happens to hold it.
+fetch_dirs_cases() {
+  fd="$TMP_DIR/fetch_dirs"
+  fd_pkg() { # <dir> <name>
+    mkdir -p "$1/src" "$1/scripts"
+    printf '[package]\nname = "%s"\nversion = "0.1.0"\n' "$2" | wf > "$1/pion.toml"
+    echo 'pub fn value() -> Int { 1 }' | wf > "$1/src/lib.pion"
+    echo "run $2" | wf > "$1/scripts/run.txt"
+  }
+  fd_commit() { # <repo>
+    git_fixture_init "$1" >&2
+    git -C "$1" add .
+    git -C "$1" -c user.name="pion-test" -c user.email="pion-test@example.com" commit -q -m init
+    git -C "$1" rev-parse HEAD
+  }
+  # `whole` can only be a full checkout, `part` and `other` a sparse one;
+  # `twin` and its subdirectory package `inner` share one commit.
+  fd_pkg "$fd/whole" whole
+  fd_pkg "$fd/mono/crates/part" part
+  fd_pkg "$fd/mono/crates/other" other
+  fd_pkg "$fd/twin" twin
+  fd_pkg "$fd/twin/crates/inner" inner
+  whole_rev="$(fd_commit "$fd/whole")"
+  mono_rev="$(fd_commit "$fd/mono")"
+  twin_rev="$(fd_commit "$fd/twin")"
+  fdw="$fd/ws"
+  mkdir -p "$fdw/a/src" "$fdw/b/src" "$fdw/c/src"
+  wf > "$fdw/pion.toml" <<EOF
+[workspace]
+members = ["a", "b", "c"]
+
+[workspace.dependencies]
+inner = { git = "file://$fd/twin", rev = "$twin_rev", subdir = "crates/inner" }
+other = { git = "file://$fd/mono", rev = "$mono_rev", subdir = "crates/other" }
+part = { git = "file://$fd/mono", rev = "$mono_rev", subdir = "crates/part" }
+twin = { git = "file://$fd/twin", rev = "$twin_rev" }
+whole = { git = "file://$fd/whole", rev = "$whole_rev" }
+EOF
+  # `a` and `b` declare a dependency they never import, `c` has none.
+  for m in a:inner b:other c:; do
+    dep=${m#*:}
+    m=${m%%:*}
+    printf '[package]\nname = "%s"\nversion = "0.1.0"\n' "$m" | wf > "$fdw/$m/pion.toml"
+    [ -z "$dep" ] || printf '\n[dependencies]\n%s = { workspace = true }\n' "$dep" >> "$fdw/$m/pion.toml"
+    echo 'pub fn value() -> Int { 1 }' | wf > "$fdw/$m/src/lib.pion"
+  done
+  fd_check() { # <label> <package dir> <cache> <names that must have a dir>, then fetch options
+    label=$1 dir=$2 cache=$3 want=$4
+    shift 4
+    PION_CACHE_DIR="$fd/$cache" "$PIONC" fetch --json "$@" "$dir" > "$fd/out.json" || {
+      echo "FAIL: fetch --json ($label): $(cat "$fd/out.json")" >&2
+      exit 1
+    }
+    python3 - "$label" "$want" "$fd/out.json" <<'PY'
+import json, os, sys
+label, want, out = sys.argv[1:4]
+j = json.load(open(out))
+git = {g["name"]: g for g in j["git"]}
+assert sorted(git) == ["inner", "other", "part", "twin", "whole"], (label, j)
+assert sorted(n for n in git if "dir" in git[n]) == want.split(), (label, j)
+for n in want.split():
+    d = git[n]["dir"]
+    assert os.path.isabs(d), (label, n, d)
+    for f in ("pion.toml", "src/lib.pion"):
+        assert os.path.isfile(os.path.join(d, f)), (label, n, d, f)
+    assert open(os.path.join(d, "scripts/run.txt")).read().split() == ["run", n], (label, n, d)
+for p in j["packages"]:
+    if p["source"] == "git":
+        assert git[p["name"]]["dir"] == p["dir"], (label, p, git[p["name"]])
+kind = {n: "sparse" if "/sparse/" in git[n]["dir"].replace("\\", "/") else "full" for n in want.split()}
+if label == "root, cold":
+    assert kind == {"inner": "sparse", "other": "sparse", "part": "sparse", "twin": "full", "whole": "full"}, kind
+PY
+  }
+  all="inner other part twin whole"
+  fd_check "root, cold" "$fdw" cache1 "$all"
+  fd_check "root, warm" "$fdw" cache1 "$all" --locked --offline
+  fd_check "member, everything cached" "$fdw/a" cache1 "inner" --locked --offline
+  fd_check "member, cold" "$fdw/a" cache2 "inner"
+  fd_check "member without git dependencies, empty cache" "$fdw/c" cache3 "" --locked --offline
+  for d in "$fdw" "$fdw/a"; do
+    rc=0
+    msg=$(PION_CACHE_DIR="$fd/cache4" "$PIONC" fetch --locked --offline --json "$d" 2>&1) || rc=$?
+    case "$rc:$msg" in
+      '1:{"ok":false,'*"is unavailable in local mirrors"*) ;;
+      *) echo "FAIL: fetch --locked --offline with an empty cache in $d: rc=$rc $msg" >&2; exit 1 ;;
+    esac
+  done
+}
+
 p32b_half_a() {
+  fetch_dirs_cases
   canonical_collision
   workspace_cases
   parallel_checks
@@ -2341,4 +2434,4 @@ p32b_half_b() {
 }
 
 e2e_pair p32b_half_a p32b_half_b
-echo "p32b_workspace: ALL PASSED (fetch, check, parallel check DAG/filters/coalescing/fix, fmt, test, query, doc, build -p, run -p, auto-main, sub-pkg discovery, default-members/--workspace, negative check)"
+echo "p32b_workspace: ALL PASSED (fetch, fetch --json dirs, check, parallel check DAG/filters/coalescing/fix, fmt, test, query, doc, build -p, run -p, auto-main, sub-pkg discovery, default-members/--workspace, negative check)"

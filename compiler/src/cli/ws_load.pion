@@ -1407,6 +1407,8 @@ struct DrvGitCtx {
   git_root_source : String
   old_lock : Array[LockEntry]
   new_lock : Array[LockEntry]
+  /// The package directory each `new_lock` entry resolved to, by index.
+  new_lock_dirs : Array[String]
   fetched : Map[String, Bool]
   ws_root : Option[DrvEnclosingWs]
   ws_member_canon : Map[String, Bool]
@@ -7695,9 +7697,19 @@ fn drv_git_dep_dir(
     Ok(r) => r
   }
   let entry = lock_entry_new_pkg(pkg_name, "", url, manifest_dep_ref(dep), resolved.origin.rev, norm_sub)
+  let at = ctx.new_lock.length()
   match lock_add(ctx.new_lock, entry) {
     Err(e) => Err(e)
-    Ok(_) => Ok(resolved)
+    Ok(_) => {
+      if ctx.new_lock.length() > at {
+        // An abandoned root pin took its entries out of `new_lock` again.
+        while ctx.new_lock_dirs.length() > at {
+          let _ = ctx.new_lock_dirs.pop()
+        }
+        ctx.new_lock_dirs.push(resolved.dir)
+      }
+      Ok(resolved)
+    }
   }
 }
 
@@ -8424,6 +8436,10 @@ fn drv_native_allow_hint(f : DrvNativeDepFinding) -> String {
 struct DrvWsLoad {
   nodes : Array[PkgNodeInput]
   lock : Array[LockEntry]
+  /// The package directories of the first `lock` entries, the ones this load
+  /// resolved. The entries after them were kept from the old `pion.lock`: they
+  /// belong to packages this load did not cover, and may not be in the cache.
+  lock_dirs : Array[String]
   lock_path : String
   lock_existed : Bool
   lock_text : String
@@ -10132,6 +10148,7 @@ fn drv_load_workspace_core_ex(
     git_root_source,
     old_lock: old_lock,
     new_lock: [],
+    new_lock_dirs: [],
     fetched: Map([]),
     ws_root: enclosing_ws,
     ws_member_canon: Map([]),
@@ -10477,6 +10494,9 @@ fn drv_load_workspace_core_ex(
   if enforce_native && native_deps_requiring_approval.length() > 0 {
     return Err(drv_format_native_denied_error(native_deps_requiring_approval))
   }
+  while ctx.new_lock_dirs.length() > ctx.new_lock.length() {
+    let _ = ctx.new_lock_dirs.pop()
+  }
   let final_lock : Array[LockEntry] = []
   let mut nl_i = 0
   while nl_i < ctx.new_lock.length() {
@@ -10550,6 +10570,7 @@ fn drv_load_workspace_core_ex(
   Ok(DrvWsLoad::{
     nodes: out,
     lock: final_lock,
+    lock_dirs: ctx.new_lock_dirs,
     lock_path: lock_path,
     lock_existed: has_lock,
     lock_text: old_text,
