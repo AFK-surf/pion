@@ -312,6 +312,8 @@ pub struct ReachDiffPkgResult {
   candidates : Int
   selected : Int
   skipped : Int
+  /// Skipped tests that only an unverified baseline vouched for.
+  skipped_unverified : Int
   changed : Int
   added : Int
   fallback : Int
@@ -2272,9 +2274,9 @@ pub fn reach_compute_pkg_fingerprints(
 }
 
 ///|
-/// After a successful run, only skipped tests need evidence from the baseline.
-pub fn reach_verified_after_pass(no_run : Bool, base_verified : Bool, skipped : Int) -> Bool {
-  !no_run && (base_verified || skipped == 0)
+/// After a successful run, only skipped tests need evidence from a verified baseline.
+pub fn reach_verified_after_pass(no_run : Bool, skipped_unverified : Int) -> Bool {
+  !no_run && skipped_unverified == 0
 }
 
 ///|
@@ -2803,6 +2805,7 @@ fn reach_fallback_result(
     candidates: candidate_indices.length(),
     selected: sel.length(),
     skipped: 0,
+    skipped_unverified: 0,
     changed: 0,
     added: 0,
     fallback: sel.length(),
@@ -2810,6 +2813,88 @@ fn reach_fallback_result(
     selected_indices: sel,
     why_names: w_names,
     why_reasons: w_reasons,
+  }
+}
+
+///|
+/// One `--affected-from` baseline as read: `err` is empty when the file decoded.
+pub struct ReachBaseline {
+  path : String
+  err : String
+  verified : Bool
+  pkgs : Map[String, ReachSnapPkg]
+}
+
+///|
+/// Why the whole file cannot vouch for any test (`""` when it can).
+pub fn reach_baseline_file_err(b : ReachBaseline, allow_unverified : Bool) -> String {
+  if b.err.length() > 0 {
+    b.err
+  } else if !b.verified && !allow_unverified {
+    "baseline_unverified"
+  } else {
+    ""
+  }
+}
+
+///|
+/// Why this one baseline cannot vouch for tests of a package (`""` when it can).
+/// `env_fp` and test fingerprints are only ever compared within one baseline.
+fn reach_baseline_pkg_err(
+  b : ReachBaseline,
+  stable_id : String,
+  env_fp : String,
+  env_err : String,
+  allow_unverified : Bool,
+) -> String {
+  let file_err = reach_baseline_file_err(b, allow_unverified)
+  if file_err.length() > 0 {
+    return file_err
+  }
+  match b.pkgs.get(stable_id) {
+    None => "package_missing"
+    Some(p) =>
+      if p.has_dup_test_name {
+        "dup_test_name"
+      } else if env_err.length() > 0 {
+        env_err
+      } else if env_fp.length() == 0 || p.env_fp != env_fp {
+        "env_changed"
+      } else {
+        ""
+      }
+  }
+}
+
+///|
+/// The package's fallback reason over all baselines: `""` when at least one can vouch for it,
+/// else the reason of the first baseline whose file is usable, else that of the first one.
+pub fn reach_baselines_pkg_err(
+  baselines : Array[ReachBaseline],
+  stable_id : String,
+  env_fp : String,
+  env_err : String,
+  allow_unverified : Bool,
+) -> String {
+  let mut file_reason = ""
+  let mut pkg_reason = ""
+  for b in baselines {
+    let e = reach_baseline_pkg_err(b, stable_id, env_fp, env_err, allow_unverified)
+    if e.length() == 0 {
+      return ""
+    }
+    if reach_baseline_file_err(b, allow_unverified).length() == 0 {
+      if pkg_reason.length() == 0 { pkg_reason = e }
+    } else if file_reason.length() == 0 {
+      file_reason = e
+    }
+  }
+  if pkg_reason.length() > 0 {
+    pkg_reason
+  } else if file_reason.length() > 0 {
+    file_reason
+  } else {
+    "baseline_missing"
   }
 }
 
@@ -2840,9 +2925,11 @@ pub fn reach_name_matches_any_filter(name : String, filters : Array[String]) -> 
 }
 
 ///|
-/// Diffs one package against a decoded baseline snapshot (fail-closed on any
-///| missing/corrupt/unverified baseline, missing package, env_fp mismatch,
+/// Diffs one package against the decoded baseline snapshots (fail-closed when every
+///| one is missing/corrupt/unverified, lacks the package or has another env_fp, and on
 ///| incomplete link inputs, duplicate names, or corrupt reach sidecars).
+///| A test is unchanged only when one single baseline holds both the package's current
+///| `env_fp` and the test's current fingerprint; halves of two baselines never add up.
 ///| Fallback always restores ONLY `candidate_indices` (post-`--filter`).
 ///| Tests unchanged relative to baseline are still selected when matching any
 ///| literal substring in `always_filters`, with reason `"always_filter"`.
@@ -2854,42 +2941,33 @@ pub fn reach_diff_package(
   all_test_names : Array[String],
   candidate_indices : Array[Int],
   cur_fps_res : Result[ReachPkgFingerprints, String],
-  baseline_err : String,
-  baseline_verified : Bool,
+  baselines : Array[ReachBaseline],
   allow_unverified : Bool,
-  base_pkg_map : Map[String, ReachSnapPkg],
   always_filters~ : Array[String] = [],
 ) -> ReachDiffPkgResult {
-  if baseline_err.length() > 0 {
-    return reach_fallback_result(pkg_name, baseline_err, all_test_names, candidate_indices)
-  }
-  if !baseline_verified && !allow_unverified {
-    return reach_fallback_result(pkg_name, "baseline_unverified", all_test_names, candidate_indices)
-  }
-  let base_pkg = match base_pkg_map.get(stable_id) {
-    Some(p) => p
-    None =>
-      return reach_fallback_result(pkg_name, "package_missing", all_test_names, candidate_indices)
-  }
-  if base_pkg.has_dup_test_name {
-    return reach_fallback_result(pkg_name, "dup_test_name", all_test_names, candidate_indices)
-  }
-  if env_err.length() > 0 {
-    return reach_fallback_result(pkg_name, env_err, all_test_names, candidate_indices)
-  }
-  if env_fp.length() == 0 || base_pkg.env_fp != env_fp {
-    return reach_fallback_result(pkg_name, "env_changed", all_test_names, candidate_indices)
+  let base_err = reach_baselines_pkg_err(baselines, stable_id, env_fp, env_err, allow_unverified)
+  if base_err.length() > 0 {
+    return reach_fallback_result(pkg_name, base_err, all_test_names, candidate_indices)
   }
   let cur_fps = match cur_fps_res {
     Ok(v) => v
     Err(reason) =>
       return reach_fallback_result(pkg_name, reason, all_test_names, candidate_indices)
   }
-  let base_test_map : Map[String, String] = Map::new()
-  let mut bi = 0
-  while bi < base_pkg.tests.length() {
-    base_test_map.set(base_pkg.tests[bi].name, base_pkg.tests[bi].fp)
-    bi = bi + 1
+  let base_maps : Array[Map[String, String]] = []
+  let base_oks : Array[Bool] = []
+  for b in baselines {
+    if reach_baseline_pkg_err(b, stable_id, env_fp, env_err, allow_unverified).length() == 0 {
+      match b.pkgs.get(stable_id) {
+        Some(p) => {
+          let m : Map[String, String] = Map::new()
+          for t in p.tests { m.set(t.name, t.fp) }
+          base_maps.push(m)
+          base_oks.push(b.verified)
+        }
+        None => ()
+      }
+    }
   }
   let sel : Array[Int] = []
   let w_names : Array[String] = []
@@ -2898,32 +2976,47 @@ pub fn reach_diff_package(
   let mut added = 0
   let mut always_filter = 0
   let mut skipped = 0
+  let mut skipped_unverified = 0
   let mut ci = 0
   while ci < candidate_indices.length() {
     let idx = candidate_indices[ci]
     let tname = all_test_names[idx]
     let cur_fp = cur_fps.test_fps[idx]
-    match base_test_map.get(tname) {
-      None => {
-        sel.push(idx)
-        w_names.push(tname)
-        w_reasons.push("added")
-        added = added + 1
-      }
-      Some(old_fp) =>
-        if old_fp != cur_fp {
-          sel.push(idx)
-          w_names.push(tname)
-          w_reasons.push("changed")
-          changed = changed + 1
-        } else if always_filters.length() > 0 && reach_name_matches_any_filter(tname, always_filters) {
-          sel.push(idx)
-          w_names.push(tname)
-          w_reasons.push("always_filter")
-          always_filter = always_filter + 1
-        } else {
-          skipped = skipped + 1
+    let mut known = false
+    let mut same = false
+    let mut same_verified = false
+    let mut bi = 0
+    while bi < base_maps.length() {
+      match base_maps[bi].get(tname) {
+        Some(old_fp) => {
+          known = true
+          if old_fp == cur_fp {
+            same = true
+            if base_oks[bi] { same_verified = true }
+          }
         }
+        None => ()
+      }
+      bi = bi + 1
+    }
+    if !known {
+      sel.push(idx)
+      w_names.push(tname)
+      w_reasons.push("added")
+      added = added + 1
+    } else if !same {
+      sel.push(idx)
+      w_names.push(tname)
+      w_reasons.push("changed")
+      changed = changed + 1
+    } else if always_filters.length() > 0 && reach_name_matches_any_filter(tname, always_filters) {
+      sel.push(idx)
+      w_names.push(tname)
+      w_reasons.push("always_filter")
+      always_filter = always_filter + 1
+    } else {
+      skipped = skipped + 1
+      if !same_verified { skipped_unverified = skipped_unverified + 1 }
     }
     ci = ci + 1
   }
@@ -2933,6 +3026,7 @@ pub fn reach_diff_package(
     candidates: candidate_indices.length(),
     selected: sel.length(),
     skipped: skipped,
+    skipped_unverified: skipped_unverified,
     changed: changed,
     added: added,
     fallback: 0,
@@ -2945,15 +3039,34 @@ pub fn reach_diff_package(
 
 ///|
 /// Formats the top-level `"selection"` JSON value for `pionc test --affected-from --json`.
+///| With two or more baselines, `"baselines"` lists each with why it was ignored (or null).
 pub fn reach_format_selection_json(
-  baseline_path : String,
+  baselines : Array[ReachBaseline],
+  allow_unverified : Bool,
   pkg_results : Array[ReachDiffPkgResult],
   explain : Bool,
   has_always_filter~ : Bool = false,
 ) -> String {
   let sb = StringBuilder()
   sb.write_string("{\"mode\":\"affected\",\"rules\":\"affected-v1\",\"hash_mode\":\"noline-v1\",\"baseline\":")
-  sb.write_string(json_quote(baseline_path))
+  sb.write_string(json_quote(if baselines.length() > 0 { baselines[0].path } else { "" }))
+  if baselines.length() > 1 {
+    sb.write_string(",\"baselines\":[")
+    let mut bi = 0
+    while bi < baselines.length() {
+      if bi > 0 {
+        sb.write_char(',')
+      }
+      let e = reach_baseline_file_err(baselines[bi], allow_unverified)
+      sb.write_string("{\"path\":")
+      sb.write_string(json_quote(baselines[bi].path))
+      sb.write_string(",\"ignored\":")
+      sb.write_string(if e.length() > 0 { json_quote(e) } else { "null" })
+      sb.write_char('}')
+      bi = bi + 1
+    }
+    sb.write_char(']')
+  }
   sb.write_string(",\"packages\":[")
   let mut pi = 0
   while pi < pkg_results.length() {

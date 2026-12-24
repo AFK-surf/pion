@@ -11285,7 +11285,7 @@ fn drv_run_tests_cmd(
       // Protect both sides of a rolling snapshot, including canonical aliases.
       let inputs = protected_inputs.copy()
       inputs.push(reach_opts.write_path)
-      inputs.push(reach_opts.affected_from)
+      for ap in reach_opts.affected_from { inputs.push(ap) }
       match drv_events_path(world, events_path, active_target, inputs, false, true) {
         Err(e) => {
           drv_cas_pin_close(world, pin)
@@ -11509,7 +11509,7 @@ fn drv_run_tests_cmd(
       }
       let inputs = protected_inputs.copy()
       inputs.push(reach_opts.write_path)
-      inputs.push(reach_opts.affected_from)
+      for ap in reach_opts.affected_from { inputs.push(ap) }
       match drv_events_path(world, events_path, active_target, inputs, inputs_incomplete[0], false) {
         Err(e) => {
           drv_remove_temp_files(world, prep_temp_ssas)
@@ -11589,8 +11589,7 @@ fn drv_run_tests_cmd(
     let write_snap_pkgs : Array[ReachSnapPkg] = []
     let mut write_reach_err = ""
     let mut write_path = reach_opts.write_path
-    let mut base_verified = false
-    let mut skipped = 0
+    let mut skipped_unverified = 0
     if want_collect {
       if ordered_reach_infos.length() > 1 {
         drv_reach_disambiguate_stable_ids(ordered_reach_infos)
@@ -11599,10 +11598,9 @@ fn drv_run_tests_cmd(
       let reach_unit_cache : Map[String, Result[ReachUnit, String]] = Map::new()
       let selecting = reach_opts.affected_from.length() > 0
       let writing = reach_opts.write_path.length() > 0
-      let mut base_err = ""
-      let mut base_pkg_map : Map[String, ReachSnapPkg] = Map::new()
-      if selecting {
-        let base_path = drv_reach_baseline_path(world, reach_opts)
+      let baselines : Array[ReachBaseline] = []
+      for given in reach_opts.affected_from {
+        let base_path = drv_reach_baseline_path(world, given, writing)
         if writing && drv_lstat_kind(write_path) == 3 {
           // In-place refresh through a symlink must replace the snapshot,
           // not the link. The final overlap check covers this pinned target.
@@ -11611,21 +11609,12 @@ fn drv_run_tests_cmd(
             Err(_) => ()
           }
         }
-        if !drv_is_nonempty_regular_file(world, base_path) {
-          base_err = "baseline_missing"
-        } else {
-          match fs_read(world, base_path) {
-            Err(_) => base_err = "baseline_missing"
-            Ok(btxt) =>
-              match reach_decode_snap_json(btxt) {
-                Err(e) => base_err = e
-                Ok(bsnap) => {
-                  base_verified = bsnap.verified
-                  base_pkg_map = reach_index_snap_pkgs(bsnap)
-                }
-              }
-          }
+        let b = drv_reach_read_baseline(world, given, base_path)
+        let ignored = reach_baseline_file_err(b, reach_opts.allow_unverified)
+        if ignored.length() > 0 && reach_opts.affected_from.length() > 1 {
+          io_eprintln(world, "warning: ignoring --affected-from baseline `" + given + "`: " + ignored)
         }
+        baselines.push(b)
       }
       let diff_results : Array[ReachDiffPkgResult] = []
       let reachfp_seen : Map[String, Bool] = Map::new()
@@ -11666,14 +11655,7 @@ fn drv_run_tests_cmd(
         let tr_pkg = tr_skip.length() == 0
         let sel_skip = !info.has_tests ||
           info.candidate_indices.length() == 0 ||
-          base_err.length() > 0 ||
-          (!base_verified && !reach_opts.allow_unverified) ||
-          env_err.length() > 0 ||
-          env_fp.length() == 0 ||
-          (match base_pkg_map.get(info.stable_id) {
-            Some(bp) => bp.has_dup_test_name || bp.env_fp != env_fp
-            None => true
-          })
+          reach_baselines_pkg_err(baselines, info.stable_id, env_fp, env_err, reach_opts.allow_unverified).length() > 0
         let skip_eval = !writing && !tr_pkg && (!selecting || sel_skip)
         let empty_fps : Result[ReachPkgFingerprints, String] = Ok(ReachPkgFingerprints::{
           test_names: [],
@@ -11744,13 +11726,11 @@ fn drv_run_tests_cmd(
             info.all_test_names,
             info.candidate_indices,
             if sel_skip && !writing { empty_fps } else { cur_fps_res },
-            base_err,
-            base_verified,
+            baselines,
             reach_opts.allow_unverified,
-            base_pkg_map,
             always_filters=reach_opts.always_filters,
           )
-          skipped = skipped + d.skipped
+          skipped_unverified = skipped_unverified + d.skipped_unverified
           diff_results.push(d)
           match ordered_job_slots[ri] {
             Some(job) =>
@@ -11809,7 +11789,8 @@ fn drv_run_tests_cmd(
       }
       if selecting {
         selection_json = reach_format_selection_json(
-          reach_opts.affected_from,
+          baselines,
+          reach_opts.allow_unverified,
           diff_results,
           reach_opts.explain,
           has_always_filter=reach_opts.always_filters.length() > 0,
@@ -12016,7 +11997,7 @@ fn drv_run_tests_cmd(
               let snap_txt = reach_encode_snap_json(ReachSnap::{
                 format: "reach-snap-v1",
                 hash_mode: "noline-v1",
-                verified: reach_verified_after_pass(no_run, base_verified, skipped),
+                verified: reach_verified_after_pass(no_run, skipped_unverified),
                 packages: write_snap_pkgs,
               })
               match drv_write_text_atomic_ex(world, write_path, snap_txt, write_no_clobber) {

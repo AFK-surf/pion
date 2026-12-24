@@ -1622,4 +1622,100 @@ assert d2["total"] == 1 and d2["passed"] == 1 and p2["candidates"] == 1 and p2["
 assert d2["selection"]["why"] == [{"pkg": "app_pkg", "name": "app_add", "reason": "always_filter"}], d2
 PY
 
-echo "PASS: p_reach_affected_tests (all 8 sections)"
+echo "=== [9/9] several --affected-from baselines: each vouches alone ==="
+python3 -I - "$PIONC" "$TMP_DIR" <<'PY'
+import json, os, subprocess, sys
+from pathlib import Path
+
+pionc, tmp = Path(sys.argv[1]).resolve(), Path(sys.argv[2]) / "several"
+root = tmp / "pkg"
+root.mkdir(parents=True)
+(root / "pion.toml").write_text('[package]\nname = "several"\nversion = "0.1.0"\n')
+env = dict(os.environ, PION_CACHE_DIR=str(tmp / "cas"))
+
+def source(a, b):
+    (root / "lib.pion").write_text(
+        f'fn a() -> Int {{ {a} }}\nfn b() -> Int {{ {b} }}\n'
+        'test "a" { if a() < 0 { panic("bad a") } }\ntest "b" { if b() < 0 { panic("bad b") } }\n')
+
+def run(*bases, args=(), rc=0):
+    flags = [x for b in bases for x in ("--affected-from", b)]
+    p = subprocess.run([pionc, "test", "--json", *flags, *args, root], cwd=tmp, env=env, capture_output=True, text=True)
+    assert p.returncode == rc, (p.returncode, p.stdout, p.stderr)
+    return json.loads(p.stdout), p.stderr
+
+def ran(d):
+    return [t["name"] for t in d["tests"]]
+
+def edit(src, out, change):
+    d = json.loads((tmp / src).read_text())
+    change(d)
+    (tmp / out).write_text(json.dumps(d))
+
+source(1, 2)
+run(args=("--write-reach", "old_b.json"))
+source(3, 4)
+run(args=("--write-reach", "old_a.json"))
+source(3, 2)
+
+# Each baseline knows one test as it is now.
+assert ran(run("old_b.json")[0]) == ["a"] and ran(run("old_a.json")[0]) == ["b"]
+for pair in (("old_a.json", "old_b.json"), ("old_b.json", "old_a.json")):
+    d, err = run(*pair, args=("--write-reach", "now.json"))
+    assert ran(d) == [] and d["selection"]["packages"][0]["skipped"] == 2 and "warning" not in err, (d, err)
+    assert [b["path"] for b in d["selection"]["baselines"]] == list(pair) and d["selection"]["baseline"] == pair[0], d
+assert json.loads((tmp / "now.json").read_text())["verified"] is True
+assert ran(run("now.json")[0]) == []
+
+# The environment of one baseline and the fingerprints of another never add up.
+edit("now.json", "other_env.json", lambda d: d["packages"][0].update(env_fp="0" * 64))
+def stale(d):
+    for t in d["packages"][0]["tests"]:
+        t["fp"] = "0" * 64
+edit("now.json", "stale.json", stale)
+for pair in (("other_env.json", "stale.json"), ("stale.json", "other_env.json")):
+    d, _ = run(*pair)
+    p = d["selection"]["packages"][0]
+    assert ran(d) == ["a", "b"] and p["fallback_reason"] is None and p["reasons"]["changed"] == 2, d
+
+# One name with two fingerprints: a match in either baseline is enough.
+assert ran(run("stale.json", "now.json")[0]) == [] and ran(run("now.json", "stale.json")[0]) == []
+
+# Unusable files are left out with a warning; when none is left, everything runs.
+(tmp / "corrupt.json").write_text('{"format":"reach-snap-v1"')
+edit("now.json", "format.json", lambda d: d.update(format="reach-snap-v0"))
+edit("now.json", "unverified.json", lambda d: d.update(verified=False))
+edit("now.json", "no_packages.json", lambda d: d.update(packages=[]))
+(tmp / "empty.json").write_text("")
+unusable = {"corrupt.json": "baseline_corrupt", "format.json": "baseline_corrupt", "unverified.json": "baseline_unverified",
+            "empty.json": "baseline_missing", "absent.json": "baseline_missing"}
+for name, why in unusable.items():
+    d, err = run(name, "now.json")
+    assert ran(d) == [] and d["selection"]["baselines"] == [{"path": name, "ignored": why}, {"path": "now.json", "ignored": None}], d
+    assert f"warning: ignoring --affected-from baseline `{name}`: {why}" in err and "`now.json`" not in err, err
+d, err = run(*unusable)
+assert ran(d) == ["a", "b"] and err.count("warning: ignoring --affected-from") == len(unusable), (d, err)
+assert ran(run("no_packages.json", "no_packages.json")[0]) == ["a", "b"]
+assert ran(run("no_packages.json", "now.json")[0]) == []
+
+# A skip that only an unverified baseline vouches for keeps the new snapshot unverified.
+run("stale.json", "unverified.json", args=("--allow-unverified-baseline", "--write-reach", "out.json"))
+assert json.loads((tmp / "out.json").read_text())["verified"] is False
+run("now.json", "unverified.json", args=("--allow-unverified-baseline", "--write-reach", "out.json"))
+assert json.loads((tmp / "out.json").read_text())["verified"] is True
+
+# Rolling one of several baselines; a failed run leaves it as it was.
+d, _ = run("old_a.json", "old_b.json", args=("--write-reach", "old_a.json"))
+assert ran(d) == [] and json.loads((tmp / "old_a.json").read_text()) == json.loads((tmp / "now.json").read_text())
+before = (tmp / "old_a.json").read_bytes()
+source(-3, 2)
+d, _ = run("old_a.json", "old_b.json", args=("--write-reach", "old_a.json"), rc=1)
+assert ran(d) == ["a"] and d["failed"] == 1 and (tmp / "old_a.json").read_bytes() == before, d
+
+# One baseline keeps its old output.
+source(3, 2)
+d, err = run("absent.json")
+assert "baselines" not in d["selection"] and "warning" not in err, (d, err)
+PY
+
+echo "PASS: p_reach_affected_tests (all 9 sections)"

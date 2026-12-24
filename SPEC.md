@@ -2929,13 +2929,22 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
 - Package / workspace JSON output: `{"ok":bool,"total":N,"passed":N,"failed":M,"deps_skipped":K,"packages":["..."],"tests":[{"pkg":"...","name":"...","ok":bool[,"output":"..."]}]}` where `deps_skipped` counts skipped local `path` dependency packages (excluding git-cached packages;
   `0` under `--deps` or `--package`), once per canonical directory across all command-line roots and not at all when another root tests that package.
   When `[test] build_bin` built anything, this object and the `--no-run --json` one end with `"test_bins":[{"package":"...","env":"PION_TEST_BIN_<name>","path":"<absolute binary path>","pkg_dir":"<absolute package dir>"}]` (absent otherwise). In human-readable mode, when `deps_skipped > 0`, a trailing line `note: skipped K local path dependency package(s); pass --deps to also test them` is printed.
-- **Reachability-based affected test selection (`--write-reach <path>`, `--affected-from <path>`, `--always-filter <substr>`, `--explain`, `--allow-unverified-baseline`)**:
+- **Reachability-based affected test selection (`--write-reach <path>`, `--affected-from <path>` (repeatable), `--always-filter <substr>`, `--explain`, `--allow-unverified-baseline`)**:
   - Supported for native `pion.toml` package and workspace runs only; passing `--write-reach` or `--affected-from` with `--target wasm32` or bare `.pion` file targets fails immediately.
   - `--write-reach <path>` cannot be combined with `--filter` and is compatible with `--always-filter` / `-p` / `--exclude` / `--no-deps` / `--deps` / `--no-run`.
   - `--affected-from <base> --write-reach <out>` reads the baseline before testing and reuses the current fingerprints to write a complete snapshot of the requested packages, including unchanged tests and packages that fell back to a full run.
     Both paths may name the same file, including through a symlink.
     Duplicate test names in the baseline force a full run of that package and allow a clean replacement.
     A missing baseline selects all candidates and a successful run initializes it when the paths coincide.
+  - **Several baselines (`--affected-from <a> --affected-from <b> ...`)**: each baseline vouches on its own.
+    A test counts as unchanged only when one single baseline holds both the package's current `env_fp` and, under the test's name, its current `fp`;
+    an `env_fp` from one baseline and an `fp` from another never add up.
+    A package falls back only when no baseline can vouch for it (missing or corrupt file, unverified without `--allow-unverified-baseline`, package absent, duplicate names, or another `env_fp`);
+    `fallback_reason` is then that of the first baseline whose file is usable, else that of the first baseline.
+    A test is `changed` when a baseline that can vouch for the package knows its name but none has its current `fp`, and `added` when none knows its name.
+    A baseline whose file cannot be used is left out with `warning: ignoring --affected-from baseline ...: <reason>` on stderr, and the others still count; when none is usable, every candidate runs.
+    Every given baseline is protected from `--events` output like a single one.
+    With one baseline nothing changes: no warning, and the same JSON.
   - `--always-filter <substr>`, `--always-filter=<substr>`, `--explain` and `--allow-unverified-baseline` require `--affected-from`.
   - Repeat `--always-filter` to keep unchanged post-`--filter` candidate tests whose names contain any case-sensitive literal substring (an empty substring matches every candidate).
     Matched tests run in the same invocation as the union with affected tests, without duplicate execution.
@@ -2976,7 +2985,8 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
     In text mode a report without its snapshot comes with one `error:` line on stderr saying why.
     Exit code `4` means exactly that preparation and all tests passed (under `--no-run`: every binary was built) and the snapshot was not written;
     any test, preparation or argument error exits `1`, with or without a snapshot error, so a caller that can do without the new snapshot accepts `4` and nothing else.
-    A successful run writes `"verified": true` exactly when tests were enabled and either the baseline was verified or no tests were skipped by reachability across all packages.
+    A successful run writes `"verified": true` exactly when tests were enabled and every test skipped by reachability was vouched for by a verified baseline.
+    The format holds no per-test verdict: a snapshot is written only after every test that ran passed (a pass recovered by an isolated rerun counts), so a verified snapshot lists only tests that passed then or were skipped on a verified baseline.
     Both `--no-run` and skips based on an unverified baseline write `"verified": false`.
     Format: `{"format":"reach-snap-v1","hash_mode":"noline-v1","verified":bool,"packages":[{"package":"...","stable_id":"...","env_fp":"<sha256>","tests":[{"name":"...","fp":"<sha256>"}]}]}`.
   - **Selection before linking, 0-selected short-circuit, `--filter`, `--no-run`, and `--json`**: `--affected-from <path>` diffs each package before linking its test binary against post-`--filter` `candidates`
@@ -2987,6 +2997,7 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
     `{"mode":"affected","rules":"affected-v1","hash_mode":"noline-v1","baseline":"<path>","packages":[{"package":"...","fallback_reason":null|"<reason>","candidates":N,"selected":M,"skipped":K,"reasons":{"changed":C,"added":A,"fallback":F}}],"why":[{"pkg":"...","name":"...","reason":"changed"|"added"|"fallback"}]}` (`why` is emitted only with `--explain`).
     When at least one `--always-filter` is passed, `reasons` appends `"always_filter":<N>` and matching unchanged entries in `why` carry `"reason":"always_filter"`;
     otherwise `reasons` omits `"always_filter"`.
+    With two or more `--affected-from`, `"baseline"` is the first path and `"baselines":[{"path":"...","ignored":null|"<reason>"}]` follows it, one entry per flag in order.
   - **Fail-closed `fallback_reason` values**: `baseline_missing`, `baseline_corrupt`, `baseline_unverified` (unless `--allow-unverified-baseline` is passed), `package_missing`, `env_changed`,
     `link_input_incomplete` (unverified, unreadable, or indirect `[link].objects` such as thin archives, linker scripts, `.res`, import libraries, `/GL` LTCG, `ET_DYN`, `MH_DYLIB`, or unsafe autolink directives;
     non-system/path `libs`, `search_paths`, non-whitelisted `flags` including `-all_load`, or untrackable linker environment variables),
