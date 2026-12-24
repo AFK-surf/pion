@@ -2703,6 +2703,7 @@ fn drv_exec_test_jobs(
   }
   let job_env = ImmArray::from_array(job_env_a)
   let streaming = events_path.length() > 0
+  let diag_link0 = if out_phase_ms.length() >= 3 { clock_now_ms(world) } else { 0L }
   if jobs_list.length() == 0 {
     let _ = emit_done_before(0, 0)
     drv_testres_record(world, pin, [], testres_done)
@@ -2710,6 +2711,9 @@ fn drv_exec_test_jobs(
       let bms = clock_now_ms(world) - build_start
       out_phase_ms[0] = if bms > 0L { bms } else { 0L }
       out_phase_ms[1] = 0L
+    }
+    if out_phase_ms.length() >= 3 {
+      out_phase_ms[2] = 0L
     }
     if streaming {
       let log = drv_events_start(world, events_path, build_start, events_incomplete, [], "native", run_nw, isolate)?
@@ -4611,12 +4615,18 @@ fn drv_exec_test_jobs(
   // (`run_nw > 1`), dispatch remaining jobs in descending binary-size LPT
   // order so heavy single-batch packages start at t=0 rather than tail-stalling.
   let t_run0 = clock_now_ms(world)
-  if timings && out_phase_ms.length() >= 2 {
+  if (timings || out_phase_ms.length() >= 3) && out_phase_ms.length() >= 2 {
     // Under build/run overlap, builds end at the last link and the run phase
     // starts with the first unit the pool ran.
     let b_end = if pool_last_build_ms >= 0L { pool_last_build_ms } else { t_run0 }
-    let bms = b_end - build_start
-    out_phase_ms[0] = if bms > 0L { bms } else { 0L }
+    if timings {
+      let bms = b_end - build_start
+      out_phase_ms[0] = if bms > 0L { bms } else { 0L }
+    }
+    if out_phase_ms.length() >= 3 {
+      let lms = b_end - diag_link0
+      out_phase_ms[2] = if lms > 0L { lms } else { 0L }
+    }
   }
   let run_lines : Array[String] = []
   let run_job_order : Array[Int] = if run_nw > 1 && jobs_list.length() > 1 {
@@ -5014,7 +5024,7 @@ fn drv_exec_test_jobs(
       }
     }
   }
-  if timings && out_phase_ms.length() >= 2 {
+  if (timings || out_phase_ms.length() >= 3) && out_phase_ms.length() >= 2 {
     let r_start = if pool_first_run_ms >= 0L { pool_first_run_ms } else { t_run0 }
     let rms = clock_now_ms(world) - r_start
     out_phase_ms[1] = if rms > 0L { rms } else { 0L }
@@ -8646,7 +8656,9 @@ fn drv_prepare_ws_tests_loaded(
   offline~ : Bool = false,
   out_src_paths~ : Array[String] = [],
   prof_mask~ : Int = 0,
+  out_diag_ms~ : Array[Int64] = [],
 ) -> Result[DrvTestCounts, String] {
+  let diag_on = out_diag_ms.length() >= 4
   let counts = DrvTestCounts::{ discovered: 0, matched: 0 }
   let trace = drv_env_str(world, "PION_CAS_TRACE") == "1"
   let src_keyed_memo : Map[String, Bool] = Map([])
@@ -8941,6 +8953,8 @@ fn drv_prepare_ws_tests_loaded(
   let mut cstub_plan_err = ""
   let mut cstub_overlap : Option[DrvWsCstubOverlap] = None
   let cstub_eff_jobs = if jobs > 0 { jobs } else { drv_default_jobs(world) }
+  let cstub_bypass = no_run && !want_reach
+  let t_diag_cplan0 = if diag_on { clock_monotonic_us() / 1000L } else { 0L }
   if cstub_eff_jobs > 1 &&
     (unsafe { c_cli_can_reap_children() }) != 0 &&
     drv_test_has_c_sources(nodes, topo_order, need_cstub, is_selected, qbe_target) {
@@ -8978,7 +8992,7 @@ fn drv_prepare_ws_tests_loaded(
             pkg_test_cstub_cxx,
             pin,
             pre_inputs,
-            no_run,
+            cstub_bypass,
           )
         {
           Err(e) => cstub_plan_err = e
@@ -8989,6 +9003,9 @@ fn drv_prepare_ws_tests_loaded(
         }
       }
     }
+  }
+  if diag_on {
+    out_diag_ms[1] = out_diag_ms[1] + ((clock_monotonic_us() / 1000L) - t_diag_cplan0)
   }
   // Keep metadata slots aligned even when testres will report a skip.
   // Only rebuild dependencies in the union of eligible test closures.
@@ -9011,6 +9028,7 @@ fn drv_prepare_ws_tests_loaded(
     }
     si = si + 1
   }
+  let t_diag_deps0 = if diag_on { clock_monotonic_us() / 1000L } else { 0L }
   let built = match drv_build_needed_objects(
     world, nodes, topo_order, trans, need, jobs, as_json, active_target, release, pin,
     want_reach=any_need_reach, need_reach=Some(need_reach), offline=offline, prof_mask=prof_mask,
@@ -9021,11 +9039,15 @@ fn drv_prepare_ws_tests_loaded(
     }
     Ok(v) => v
   }
+  if diag_on {
+    out_diag_ms[0] = out_diag_ms[0] + ((clock_monotonic_us() / 1000L) - t_diag_deps0)
+  }
   if cstub_overlap is Some(_) {
     // Test hook: the overlapped `c_sources` runner is still alive here.
     drv_test_fifo_pause(world, "PION_TEST_CSTUB_DAG_DONE_PAUSE")
   }
   let t_built = clock_now_ms(world)
+  let t_diag_cfin0 = if diag_on { clock_monotonic_us() / 1000L } else { 0L }
   let mut pii = 0
   while pii < pre_inputs.length() {
     out_input_paths.push(pre_inputs[pii])
@@ -9101,7 +9123,7 @@ fn drv_prepare_ws_tests_loaded(
           as_json,
           out_input_paths,
           out_inputs_incomplete,
-          no_run,
+          cstub_bypass,
         )
       }
   }
@@ -9141,7 +9163,7 @@ fn drv_prepare_ws_tests_loaded(
         false,
         out_input_paths,
         out_inputs_incomplete,
-        no_run,
+        cstub_bypass,
       ) {
         Err(msg) => {
           if cstub_new_keys.length() > 0 {
@@ -9176,7 +9198,7 @@ fn drv_prepare_ws_tests_loaded(
           true,
           out_input_paths,
           out_inputs_incomplete,
-          no_run,
+          cstub_bypass,
         ) {
           Err(msg) => {
             if cstub_new_keys.length() > 0 {
@@ -9205,6 +9227,10 @@ fn drv_prepare_ws_tests_loaded(
       cstub_new_sizes,
       pin,
     )
+  }
+  let t_diag_tmkey0 = if diag_on { clock_monotonic_us() / 1000L } else { 0L }
+  if diag_on {
+    out_diag_ms[1] = out_diag_ms[1] + (t_diag_tmkey0 - t_diag_cfin0)
   }
   let qbe_bin = drv_resolve_qbe_bin(world)
   let direct_obj = drv_direct_obj_target(world, qbe_target)
@@ -9583,6 +9609,10 @@ fn drv_prepare_ws_tests_loaded(
   }
   let nw_max = if jobs > 0 { jobs } else { drv_default_jobs(world) }
   let nmiss = miss_si.length()
+  let t_diag_tmbld0 = if diag_on { clock_monotonic_us() / 1000L } else { 0L }
+  if diag_on {
+    out_diag_ms[2] = out_diag_ms[2] + (t_diag_tmbld0 - t_diag_tmkey0)
+  }
   let ssa_stamp = drv_tmp_tag(world, "test_ssa")
   let created_ssas : Array[String] = []
   // Packages checked and emitted on this thread: all of them, or with several
@@ -10284,6 +10314,9 @@ fn drv_prepare_ws_tests_loaded(
     let _ = drv_cas_pin_flush(world, pin)
     drv_cas_record_batch_and_evict_pinned(world, cache_dir, reach_new_keys, reach_new_sizes, pin)
   }
+  if diag_on {
+    out_diag_ms[3] = out_diag_ms[3] + ((clock_monotonic_us() / 1000L) - t_diag_tmbld0)
+  }
   let mut ci = 0
   while ci < created_ssas.length() {
     out_temp_ssas.push(created_ssas[ci])
@@ -10860,6 +10893,13 @@ fn drv_run_tests_cmd(
     !drv_target_is_wasm(drv_pick_target(world, target_override))
   let want_collect = want_reach || want_testres
   let tr_trace = drv_env_str(world, "PION_CAS_TRACE") == "1"
+  let diag_test_path = drv_env_str(world, "PION_DIAG_TEST")
+  let diag_test_on = diag_test_path.length() > 0
+  let diag_t0 = if diag_test_on { clock_monotonic_us() / 1000L } else { 0L }
+  let diag_ms : Array[Int64] = if diag_test_on { [0L, 0L, 0L, 0L] } else { [] }
+  let mut diag_load_ms = 0L
+  let mut diag_reachfp_ms = 0L
+  let mut diag_diff_ms = 0L
   let testres_done : Array[DrvTestresDone] = []
   let streaming = events_path.length() > 0
   let build_start = if streaming || timings { clock_now_ms(world) } else { 0L }
@@ -11038,6 +11078,7 @@ fn drv_run_tests_cmd(
         Ok(ws) => {
           let lms = clock_now_ms(world) - t_load0
           trace_ms[0] = trace_ms[0] + lms
+          diag_load_ms = diag_load_ms + lms
           if trace {
             io_eprintln(
               world,
@@ -11300,6 +11341,7 @@ fn drv_run_tests_cmd(
             offline=offline,
             out_src_paths=prep_src_paths,
             prof_mask=prof_mask,
+            out_diag_ms=diag_ms,
           ) {
             Err(msg) => {
               if as_json {
@@ -11501,6 +11543,7 @@ fn drv_run_tests_cmd(
       let mut ri = 0
       while ri < ordered_reach_infos.length() {
         let info = ordered_reach_infos[ri]
+        let t_diag_rfp0 = if diag_test_on { clock_monotonic_us() / 1000L } else { 0L }
         let (env_fp, env_err) = drv_reach_finalize_env_fp(
           info.env_fp_base,
           info.link_input_incomplete,
@@ -11598,6 +11641,10 @@ fn drv_run_tests_cmd(
             }
           }
         }
+        let t_diag_diff0 = if diag_test_on { clock_monotonic_us() / 1000L } else { 0L }
+        if diag_test_on {
+          diag_reachfp_ms = diag_reachfp_ms + (t_diag_diff0 - t_diag_rfp0)
+        }
         if selecting {
           let d = reach_diff_package(
             info.pkg_name,
@@ -11660,6 +11707,9 @@ fn drv_run_tests_cmd(
             }
           }
         }
+        if diag_test_on {
+          diag_diff_ms = diag_diff_ms + ((clock_monotonic_us() / 1000L) - t_diag_diff0)
+        }
         ri = ri + 1
       }
       if pin.lock_handle >= 0L && reachfp_need_flush {
@@ -11687,7 +11737,7 @@ fn drv_run_tests_cmd(
     let iso_ms : Array[Int64] = []
     let all_outputs : Array[String] = []
     let all_dur_us : Array[Int64] = []
-    let ws_phase_ms : Array[Int64] = [0L, 0L]
+    let ws_phase_ms : Array[Int64] = if diag_test_on { [0L, 0L, 0L] } else { [0L, 0L] }
     let built_bins : Array[DrvTestBuiltBin] = []
     let keep_keys : Array[String] = []
     let t_exec0 = clock_now_ms(world)
@@ -11879,7 +11929,31 @@ fn drv_run_tests_cmd(
         Ok(_) => ()
       }
     }
+    let write_diag_test = fn() -> Unit {
+      if diag_test_on {
+        let total_ms = (clock_monotonic_us() / 1000L) - diag_t0
+        let link_ms = if ws_phase_ms.length() >= 3 { ws_phase_ms[2] } else { 0L }
+        let run_ms = if ws_phase_ms.length() >= 2 { ws_phase_ms[1] } else { 0L }
+        let body = "{\"schema\":\"pionc.diag.test.v1\"" +
+          ",\"load_ms\":" + diag_load_ms.to_string() +
+          ",\"deps_ms\":" + diag_ms[0].to_string() +
+          ",\"cstub_ms\":" + diag_ms[1].to_string() +
+          ",\"testmeta_key_ms\":" + diag_ms[2].to_string() +
+          ",\"testmeta_build_ms\":" + diag_ms[3].to_string() +
+          ",\"reachfp_ms\":" + diag_reachfp_ms.to_string() +
+          ",\"diff_ms\":" + diag_diff_ms.to_string() +
+          ",\"link_ms\":" + link_ms.to_string() +
+          ",\"run_ms\":" + run_ms.to_string() +
+          ",\"total_ms\":" + (if total_ms > 0L { total_ms } else { 0L }).to_string() +
+          "}\n"
+        match drv_write_text_atomic_ex(world, diag_test_path, body, false) {
+          Ok(_) => ()
+          Err(e) => io_eprintln(world, "warning: could not write test diagnostics to " + diag_test_path + ": " + e)
+        }
+      }
+    }
     if no_run {
+      write_diag_test()
       if as_json {
         let wasm_rt = if is_wasm { drv_resolve_existing_wasm_rt(world) } else { "" }
         io_println(
@@ -11927,6 +12001,7 @@ fn drv_run_tests_cmd(
     }
     let filtered_out = if has_filter { counts.discovered - counts.matched } else { -1 }
     if as_json {
+      write_diag_test()
       let base_json = format_runner_test_report_json(
         all_tested, all_pkgs, all_names, all_oks, total_deps_skipped, all_outputs,
         timings, all_dur_us, ws_phase_ms[0], ws_phase_ms[1],
@@ -11960,6 +12035,7 @@ fn drv_run_tests_cmd(
     if had_prep_err && all_pkgs.length() == 0 {
       return 1
     }
+    write_diag_test()
     let rc = drv_print_test_summary(world, all_oks, filtered_out, iso_kind)
     if timings {
       drv_print_test_timings_summary(world, all_pkgs, all_names, all_dur_us, ws_phase_ms[0], ws_phase_ms[1], true)

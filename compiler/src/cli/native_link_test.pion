@@ -2478,3 +2478,114 @@ test "drv_probe_linux_fast_ld retries on mid-probe symlink retarget" (w : World)
     panic("alias to script_a returned wrong pair: " + ra.0 + "," + ra.1 + " want mold:" + real_a + ":" + ver_a)
   }
 }
+
+///|
+test "reach: test --no-run with want_reach matches normal env_fp_base without norun_local" (w : World) {
+  let d = cas_batch_test_dir(w)
+  let pkg = d + "/pkg"
+  let cas_a = d + "/cas_a"
+  let cas_b = d + "/cas_b"
+  let _ = fs_mkdir_p(w, pkg)
+  let _ = fs_mkdir_p(w, cas_a)
+  let _ = fs_mkdir_p(w, cas_b)
+  let _ = fs_write(
+    w,
+    pkg + "/pion.toml",
+    "[package]\nname = \"nr_env_pkg\"\nversion = \"0.1.0\"\n[link]\nc_sources = [\"helper.c\"]\n",
+  )
+  let _ = fs_write(
+    w,
+    pkg + "/helper.c",
+    "int nr_helper(void) { return 42; }\n",
+  )
+  let _ = fs_write(
+    w,
+    pkg + "/main.pion",
+    "extern \"C\" fn nr_helper() -> Int = \"nr_helper\"\ntest \"ok\" { assert(unsafe { nr_helper() } == 42) }\n",
+  )
+  let tgt = drv_host_native_target(w)
+  let saved_cache = env_get(w, "PION_CACHE_DIR")
+  let run_once = fn(cas_dir : String, no_run : Bool) -> DrvReachPkgInfo {
+    drv_setenv("PION_CACHE_DIR", cas_dir)
+    let ws = match drv_load_workspace_roots_target(w, pkg, [pkg], false, true, "", tgt, 2) {
+      Ok(v) => v
+      Err(e) => {
+        nl_test_restore_env("PION_CACHE_DIR", saved_cache)
+        drv_rm_rf(w, d)
+        panic("load failed: " + e)
+      }
+    }
+    let sel = match drv_select_ws_tests(w, ws, pkg, [], [0], [""], [], [], false) {
+      Ok(v) => v
+      Err(e) => {
+        nl_test_restore_env("PION_CACHE_DIR", saved_cache)
+        drv_rm_rf(w, d)
+        panic("select failed: " + e)
+      }
+    }
+    let pin = drv_cas_pin_open(w, cas_dir)
+    let tested : Array[String] = []
+    let slots : Array[Int] = []
+    let dirs : Array[String] = []
+    let njobs : Array[Option[DrvTestJob]] = []
+    let wjobs : Array[Option[DrvWasmTestJob]] = []
+    let ssas : Array[String] = []
+    let inps : Array[String] = []
+    let inc : Array[Bool] = []
+    let tms : Array[Int64] = [0L, 0L, 0L]
+    let fbs : Array[String] = []
+    let rinfos : Array[DrvReachPkgInfo] = []
+    let pr = drv_prepare_ws_tests_loaded(
+      w,
+      ws,
+      pkg,
+      true,
+      [],
+      [],
+      sel,
+      1,
+      tgt,
+      false,
+      no_run,
+      pin,
+      tested,
+      slots,
+      dirs,
+      njobs,
+      wjobs,
+      ssas,
+      inps,
+      inc,
+      tms,
+      fbs,
+      want_reach=true,
+      out_reach_infos=rinfos,
+    )
+    drv_remove_temp_files(w, ssas)
+    drv_cas_pin_close(w, pin)
+    match pr {
+      Ok(_) => ()
+      Err(e) => {
+        nl_test_restore_env("PION_CACHE_DIR", saved_cache)
+        drv_rm_rf(w, d)
+        panic("prepare failed (no_run=" + no_run.to_string() + "): " + e)
+      }
+    }
+    if rinfos.length() != 1 {
+      nl_test_restore_env("PION_CACHE_DIR", saved_cache)
+      drv_rm_rf(w, d)
+      panic("expected 1 reach info, got " + rinfos.length().to_string())
+    }
+    rinfos[0]
+  }
+  let info_norun = run_once(cas_a, true)
+  let info_run = run_once(cas_b, false)
+  nl_test_restore_env("PION_CACHE_DIR", saved_cache)
+  drv_rm_rf(w, d)
+  if info_norun.link_input_incomplete || info_run.link_input_incomplete {
+    panic("unexpected incomplete link input")
+  }
+  if info_norun.env_fp_base != info_run.env_fp_base {
+    panic("env_fp_base mismatch: norun=" + info_norun.env_fp_base + " run=" + info_run.env_fp_base)
+  }
+}

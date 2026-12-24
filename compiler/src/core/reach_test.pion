@@ -2094,3 +2094,48 @@ test "reach: emit_qbe_test_package rejects extern C symbol collisions (bodiless 
   assert(r2.ssa == "")
   assert(r2.test_names.length() == 0)
 }
+
+///|
+test "reach: reach_decode_snap_json decodes UTF-16 surrogate pairs and rejects lone or invalid surrogates" {
+  let valid_fp = reach_sha256_hex("surrogate-fp")
+  let make_snap = fn(pkg_json : String, test_json : String) -> String {
+    "{\"format\":\"reach-snap-v1\",\"hash_mode\":\"noline-v1\",\"verified\":true,\"packages\":[{\"package\":" +
+    pkg_json +
+    ",\"stable_id\":\"s1\",\"env_fp\":\"" +
+    valid_fp +
+    "\",\"tests\":[{\"name\":" +
+    test_json +
+    ",\"fp\":\"" +
+    valid_fp +
+    "\"}]}]}"
+  }
+  // Valid surrogate pairs (lowercase + uppercase hex), boundary U+10000 / U+10FFFF, and BMP.
+  match reach_decode_snap_json(make_snap("\"pkg-\\uD83E\\uDD80-\\u4e2d\"", "\"t_\\ud800\\udc00_\\uDBFF\\uDFFF\"")) {
+    Ok(s) => {
+      assert_eq(s.packages.length(), 1)
+      assert_eq(s.packages[0].pkg, "pkg-🦀-中")
+      assert_eq(s.packages[0].tests[0].name, "t_\u{10000}_\u{10FFFF}")
+    }
+    Err(e) => panic("valid surrogate pair decode failed: " + e)
+  }
+  // Lone high, truncated pair, non-\u escape, bad hex, high+BMP, high+high, lone low -> baseline_corrupt.
+  let bad_cases = [
+    "\"\\uD83E\"",
+    "\"\\uD83Eabc\"",
+    "\"\\uD83E\\n\"",
+    "\"\\uD83E\\uDD\"",
+    "\"\\uD83E\\uDD8Z\"",
+    "\"\\uD83E\\u0041\"",
+    "\"\\uD83E\\uD83E\"",
+    "\"\\uDD80\"",
+    "\"\\uDC00\\uD800\"",
+  ]
+  let mut bi = 0
+  while bi < bad_cases.length() {
+    match reach_decode_snap_json(make_snap("\"p\"", bad_cases[bi])) {
+      Ok(_) => panic("expected baseline_corrupt for invalid surrogate case " + bad_cases[bi])
+      Err(e) => assert_eq(e, "baseline_corrupt")
+    }
+    bi = bi + 1
+  }
+}
