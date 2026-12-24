@@ -737,13 +737,21 @@ static int run_sub_beat(void) {
  * be asleep, when its stack is read. How much time passes there depends on the
  * machine, so the test does not measure it. It stands between the sampler and
  * thread_info: the worker is in spin_seen whenever the sampler asks about it, and
- * goes on to spin_later before the sampler learns anything about another thread. */
-enum { ASKED_THREADS = 8, ASKED_LOOKS = 100 };
+ * goes on to spin_later before the sampler learns anything about another thread.
+ *
+ * The sampler asks about a stopped thread again: if its CPU time has not grown, it
+ * had no core. The worker, told so in every other look, was computing and counts all
+ * the same. The sleepers, all said to be running, are in a system call and do not.
+ *
+ * Nor does a thread get more samples than its CPU time allows, plus QUOTA_SPARE,
+ * however often a look finds it running. The first looks are told of next to no
+ * CPU time. */
+enum { ASKED_THREADS = 8, ASKED_LOOKS = 100, POOR_LOOKS = 50, QUOTA_SPARE = 4 };
 enum { AT_SEEN = 1, AT_LATER, AT_END };
 static kern_return_t (*g_thread_info)(thread_inspect_t, thread_flavor_t, thread_info_t, mach_msg_type_number_t *);
 static _Atomic mach_port_t g_asked_worker = MACH_PORT_NULL;
 static _Atomic int g_worker_goal = AT_SEEN, g_worker_at = 0;
-static _Atomic int g_asked_looks = 0;
+static _Atomic int g_asked_looks = 0; /* those that stopped the worker */
 
 __attribute__((constructor)) static void find_thread_info(void) {
     *(void **)&g_thread_info = dlsym(RTLD_NEXT, "thread_info");
@@ -755,15 +763,67 @@ static void send_worker_to(int goal) {
     while (atomic_load(&g_worker_at) != goal) usleep(10);
 }
 
+/* The samples of a thread are counted against its CPU time. Here the test tells the
+ * sampler that time, in units of the period, and counts how often it stops the thread:
+ *   first 2 more in every look, so it is stopped in each;
+ *   then 5, less than before: another thread of the same port name, which is owed
+ *   nothing yet and so gets the spare samples, no less and no more;
+ *   after a short pause very many, which it used in the pause: the spare ones again. */
+enum { TOLD_HZ = 200, TOLD_LOOKS = 20 };
+enum { TOLD_GROWS = 0, TOLD_LESS, TOLD_PAUSED, TOLD_PHASES };
+static _Atomic int g_told_looks = -1; /* -1: not told */
+static _Atomic int g_told_stops[TOLD_PHASES];
+
+static void tell_cpu_time(thread_extended_info_t info, int stopped) {
+    static int look = 0; /* sampler thread only */
+    if (!stopped) look = atomic_fetch_add(&g_told_looks, 1);
+    int phase = look / TOLD_LOOKS;
+    if (phase > TOLD_PAUSED) phase = TOLD_PAUSED;
+    if (stopped) atomic_fetch_add(&g_told_stops[phase], 1);
+    int periods = phase == TOLD_GROWS ? 2 * look : phase == TOLD_LESS ? 5 : 1000;
+    info->pth_run_state = TH_STATE_RUNNING;
+    info->pth_system_time = 0;
+    info->pth_user_time = (uint64_t)periods * (1000000000u / TOLD_HZ);
+}
+
 /* The profiler is linked statically, so its calls come here. */
 kern_return_t thread_info(thread_inspect_t port, thread_flavor_t flavor, thread_info_t out,
                           mach_msg_type_number_t *count) {
+    static thread_extended_info_data_t seen; /* sampler thread only */
+    static int look = 0, poor_looks = 0;
+    static uint64_t told_ns = 0;
     mach_port_t worker = atomic_load(&g_asked_worker);
-    if (worker != MACH_PORT_NULL) {
-        send_worker_to(port == worker ? AT_SEEN : AT_LATER);
-        if (port == worker) atomic_fetch_add(&g_asked_looks, 1);
+    if (worker == MACH_PORT_NULL) return g_thread_info(port, flavor, out, count);
+    assert(flavor == THREAD_EXTENDED_INFO);
+    thread_basic_info_data_t basic;
+    mach_msg_type_number_t n = THREAD_BASIC_INFO_COUNT;
+    int stopped = port == worker &&
+                  g_thread_info(port, THREAD_BASIC_INFO, (thread_info_t)&basic, &n) == KERN_SUCCESS &&
+                  basic.suspend_count > 0;
+    int told = atomic_load(&g_told_looks) >= 0;
+    if (!stopped && !told) send_worker_to(port == worker ? AT_SEEN : AT_LATER);
+    kern_return_t rc = g_thread_info(port, flavor, out, count);
+    if (rc != KERN_SUCCESS) return rc;
+    thread_extended_info_t info = (thread_extended_info_t)out;
+    if (told && port == worker) {
+        tell_cpu_time(info, stopped);
+        return rc;
     }
-    return g_thread_info(port, flavor, out, count);
+    if (port != worker) {
+        info->pth_run_state = told ? TH_STATE_WAITING : TH_STATE_RUNNING;
+        return rc;
+    }
+    if (poor_looks < POOR_LOOKS) {
+        info->pth_user_time = ++told_ns;
+        info->pth_system_time = 0;
+        poor_looks += !stopped;
+    } else if (!stopped) {
+        seen = *info;
+    } else {
+        if (look++ % 2 != 0) *info = seen;
+        atomic_fetch_add(&g_asked_looks, 1);
+    }
+    return rc;
 }
 
 SPIN_LOOP_FN static void spin_seen(void) {
@@ -813,6 +873,37 @@ static int run_sub_asked(void) {
     close(never[1]);
     assert(pthread_join(t, NULL) == 0);
     for (int i = 0; i < ASKED_THREADS; i++) assert(pthread_join(sleepers[i], NULL) == 0);
+    return 0;
+}
+
+/* Pauses once the sampler has taken `looks` looks. */
+static void pause_after_looks(int looks) {
+    while (atomic_load(&g_told_looks) < looks) usleep(500);
+    pion_prof_pause();
+}
+
+static int run_sub_told(void) {
+    pthread_t t;
+    alarm(60);
+    assert(pthread_create(&t, NULL, asked_worker, NULL) == 0);
+    pion_prof_pause();
+    atomic_store(&g_told_looks, 0);
+    atomic_store(&g_asked_worker, pthread_mach_thread_np(t));
+    pion_prof_resume();
+    pause_after_looks(TOLD_LOOKS * TOLD_PAUSED);
+    int less = atomic_load(&g_told_stops[TOLD_LESS]), late = atomic_load(&g_told_stops[TOLD_PAUSED]);
+    atomic_store(&g_told_looks, TOLD_LOOKS * TOLD_PAUSED);
+    pion_prof_resume();
+    pause_after_looks(TOLD_LOOKS * TOLD_PHASES);
+    atomic_store(&g_asked_worker, MACH_PORT_NULL);
+    atomic_store(&g_worker_goal, AT_END);
+    assert(pthread_join(t, NULL) == 0);
+    int grows = atomic_load(&g_told_stops[TOLD_GROWS]), paused = atomic_load(&g_told_stops[TOLD_PAUSED]) - late;
+    if (grows != TOLD_LOOKS || less != QUOTA_SPARE || paused != QUOTA_SPARE) {
+        fprintf(stderr, "samples of a thread with CPU time to spare: %d, of a new one: %d, after a pause: %d, not %d, %d, %d\n",
+                grows, less, paused, TOLD_LOOKS, QUOTA_SPARE, QUOTA_SPARE);
+        return 1;
+    }
     return 0;
 }
 
@@ -1859,6 +1950,7 @@ int main(int argc, char **argv) {
         if (strcmp(argv[1], "--sub-beat") == 0) return run_sub_beat();
         if (strcmp(argv[1], "--sub-brief") == 0) return run_sub_brief();
         if (strcmp(argv[1], "--sub-asked") == 0) return run_sub_asked();
+        if (strcmp(argv[1], "--sub-told") == 0) return run_sub_told();
         if (strcmp(argv[1], "--sub-short-windows") == 0) return run_sub_short_windows();
 #endif
         if (strcmp(argv[1], "--sub-modes-off") == 0) return run_sub_modes_off();
@@ -2079,10 +2171,15 @@ int main(int argc, char **argv) {
     run_child(argv[0], "--sub-asked", path, "1", "997", "1", "0", 0);
     parse_prof_file(path, &p);
     main_n = samples_in_loop(&p, spin_seen), turn_n = samples_in_loop(&p, spin_later);
-    printf(", where a thread was seen running: %" PRIu64 ", where it went after: %" PRIu64, main_n, turn_n);
+    printf(", where a thread was seen running: %" PRIu64 ", where it went after: %" PRIu64 ", elsewhere: %" PRIu64,
+           main_n, turn_n, p.cpu_samples - main_n - turn_n);
     fflush(stdout);
-    assert(main_n * 10u >= ASKED_LOOKS * 9u && turn_n == 0);
+    assert(main_n * 10u >= ASKED_LOOKS * 9u && main_n < ASKED_LOOKS + POOR_LOOKS / 2 && turn_n == 0);
+    assert(p.cpu_samples - main_n < ASKED_THREADS * QUOTA_SPARE / 2);
     unlink(path);
+    run_child(argv[0], "--sub-told", path, "1", "200", "1", "0", 0);
+    unlink(path);
+    printf(", a new thread of an old port name and a short pause start a count again");
     printf(": PASS\n");
 
     snprintf(path, sizeof(path), "/tmp/pion_prof_t7f_%ld.raw", (long)getpid());
