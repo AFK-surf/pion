@@ -585,7 +585,7 @@ fi
 
 T_B0="$(now_ms)"
 if [ "$USE_DIRECT_OBJ" -eq 1 ]; then
-  "$OUT_DIR/qbe" -t "$LINUX_TARGET" --obj -o "$OUT_DIR/pionc_linux.o" "$PION_LINUX_SSA"
+  QBE_PAR_QBE="$OUT_DIR/qbe" python3 "$ROOT_DIR/scripts/qbe-par.py" -t "$LINUX_TARGET" --obj -o "$OUT_DIR/pionc_linux.o" "$PION_LINUX_SSA"
 else
   "$OUT_DIR/qbe" -t "$LINUX_TARGET" -o "$TMP_DIR/pionc_linux.s" "$PION_LINUX_SSA"
   "$CC" -c "$TMP_DIR/pionc_linux.s" -o "$OUT_DIR/pionc_linux.o"

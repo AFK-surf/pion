@@ -193,13 +193,13 @@ else
     "$CC_BIN" -arch x86_64 "-mmacosx-version-min=$DARWIN_VER" "$TMP_DIR/pionc0.s" "$PION_RT_SIMD_LIB" "$PION_RT_CLI_LIB" -lm -lpthread -o "$OUT_DIR/pionc0"
   elif [ "$UNAME_S" = "Darwin" ]; then
     # Direct Mach-O .o from QBE: no text assembly through Apple `as`.
-    "$PION_QBE" -t arm64_apple --obj --macos-ver "$DARWIN_VER" -o "$TMP_DIR/pionc0.o" "$SEED_SSA"
+    QBE_PAR_QBE="$PION_QBE" python3 "$ROOT_DIR/scripts/qbe-par.py" -t arm64_apple --obj --macos-ver "$DARWIN_VER" -o "$TMP_DIR/pionc0.o" "$SEED_SSA"
     "$CC_BIN" "-mmacosx-version-min=$DARWIN_VER" "$TMP_DIR/pionc0.o" "$PION_RT_SIMD_LIB" "$PION_RT_CLI_LIB" -lm -lpthread -o "$OUT_DIR/pionc0"
   elif [ "$UNAME_S" = "Linux" ] && [ "$UNAME_M" = "x86_64" ]; then
-    "$PION_QBE" -t amd64_sysv --obj -o "$TMP_DIR/pionc0.o" "$SEED_SSA"
+    QBE_PAR_QBE="$PION_QBE" python3 "$ROOT_DIR/scripts/qbe-par.py" -t amd64_sysv --obj -o "$TMP_DIR/pionc0.o" "$SEED_SSA"
     "$CC_BIN" "$TMP_DIR/pionc0.o" "$PION_RT_SIMD_LIB" "$PION_RT_CLI_LIB" -lm -lpthread -o "$OUT_DIR/pionc0"
   elif [ "$UNAME_S" = "Linux" ] && { [ "$UNAME_M" = "aarch64" ] || [ "$UNAME_M" = "arm64" ]; }; then
-    "$PION_QBE" -t arm64 --obj -o "$TMP_DIR/pionc0.o" "$SEED_SSA"
+    QBE_PAR_QBE="$PION_QBE" python3 "$ROOT_DIR/scripts/qbe-par.py" -t arm64 --obj -o "$TMP_DIR/pionc0.o" "$SEED_SSA"
     "$CC_BIN" "$TMP_DIR/pionc0.o" "$PION_RT_SIMD_LIB" "$PION_RT_CLI_LIB" -lm -lpthread -o "$OUT_DIR/pionc0"
   elif [ "$UNAME_S" = "Linux" ] && [ "$UNAME_M" = "riscv64" ]; then
     "$PION_QBE" -t rv64 -o "$TMP_DIR/pionc0.s" "$SEED_SSA"
@@ -222,7 +222,10 @@ echo "=== [3/9] Stage 1: pionc0 -> out/pionc1 (fresh CAS) ==="
 CAS_S1="$TMP_DIR/cas_stage1"
 mkdir -p "$CAS_S1"
 T_S1_0=$(now_ms)
-PION_RT_LIB="$PION_RT_CLI_LIB" PION_NO_PROVENANCE=1 PION_CACHE_DIR="$CAS_S1" "$OUT_DIR/pionc0" build \
+# pionc1 only has to run Stage 2: its object comes from stage1.ssa through parallel
+# QBE runs. stage1.ssa itself, and pionc2 (which is kept), are built as always.
+QBE_PAR_QBE="$PION_QBE" PION_QBE="$ROOT_DIR/scripts/qbe-par.py" \
+  PION_RT_LIB="$PION_RT_CLI_LIB" PION_NO_PROVENANCE=1 PION_CACHE_DIR="$CAS_S1" "$OUT_DIR/pionc0" build \
   --emit-ssa "$OUT_DIR/stage1.ssa" \
   -o "$OUT_DIR/pionc1" \
   "$COMPILER_DIR/src/core" \
