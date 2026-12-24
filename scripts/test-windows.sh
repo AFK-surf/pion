@@ -1100,9 +1100,19 @@ cp -R "$WIN_NAT_WS/m" "$WIN_GIT_DIR/nat_out"
 sed 's/win_nat/win_nat_out/' "$WIN_NAT_WS/m/pion.toml" > "$WIN_GIT_DIR/nat_out/pion.toml"
 WIN_NAT_J="$(cygpath -aw "$WIN_NAT_WS")\\j"
 MSYS_NO_PATHCONV=1 cmd /c mklink /J "$WIN_NAT_J" "$(cygpath -aw "$WIN_GIT_DIR/nat_out")" >/dev/null
-env -u MSYS PATH="$WIN_GIT_PATH" PION_CACHE_DIR="$WIN_GIT_CAS" python3 - "$(cygpath -w "$PIONC")" "$(cygpath -aw "$WIN_NAT_WS")" <<'PY'
+# The workspace at the root of a drive owns its members only, also when the
+# current directory of that drive is the package asked about.
+WIN_DRV_WS="$WIN_GIT_DIR/drv_ws"
+for WIN_DRV_P in listed unlisted dep; do
+  mkdir -p "$WIN_DRV_WS/$WIN_DRV_P/src"
+  printf '[package]\nname = "%s"\nversion = "0.1.0"\n' "$WIN_DRV_P" > "$WIN_DRV_WS/$WIN_DRV_P/pion.toml"
+  printf 'pub fn one() -> Int { 1 }\n' > "$WIN_DRV_WS/$WIN_DRV_P/src/lib.pion"
+done
+printf '\n[dependencies]\ndep = { workspace = true }\n' | tee -a "$WIN_DRV_WS/listed/pion.toml" >> "$WIN_DRV_WS/unlisted/pion.toml"
+printf '[workspace]\nmembers = ["listed", "dep"]\n\n[workspace.dependencies]\ndep = { path = "dep" }\n' > "$WIN_DRV_WS/pion.toml"
+env -u MSYS PATH="$WIN_GIT_PATH" PION_CACHE_DIR="$WIN_GIT_CAS" python3 - "$(cygpath -w "$PIONC")" "$(cygpath -aw "$WIN_NAT_WS")" "$(cygpath -aw "$WIN_DRV_WS")" <<'PY'
 import os, re, subprocess, sys
-pionc, ws = sys.argv[1:]
+pionc, ws, drv_ws = sys.argv[1:]
 drive = next(d + ":" for d in "ZYXWVUTSRQP" if not os.path.exists(d + ":\\"))
 def named(arg, cwd):
     r = subprocess.run([pionc, "check", arg], cwd=cwd, capture_output=True, text=True, encoding="utf-8")
@@ -1117,6 +1127,16 @@ subprocess.run(["subst", drive, ws], check=True)
 try:
     for m in ("\\m", "\\j"):
         named(m, drive + "\\")
+finally:
+    subprocess.run(["subst", drive, "/D"], check=True)
+subprocess.run(["subst", drive, drv_ws], check=True)
+try:
+    for cwd in ("\\", "\\listed", "\\unlisted"):
+        for p in ("listed", "unlisted"):
+            r = subprocess.run([pionc, "check", drive + "/" + p], cwd=drive + cwd, capture_output=True, text=True, encoding="utf-8")
+            out = r.stdout + r.stderr
+            ok = r.returncode == 0 if p == "listed" else r.returncode != 0 and "no enclosing [workspace] pion.toml found" in out
+            assert ok, (cwd, p, r.returncode, out)
 finally:
     subprocess.run(["subst", drive, "/D"], check=True)
 PY
