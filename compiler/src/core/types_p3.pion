@@ -252,7 +252,7 @@ fn check_variant_ctor(
                 if fnval_exp[rfi] != "" {
                   let final_exp = subst_ty_mask_unbound(v.field_tys[rfi], einfo.decl.type_params, subst)
                   if ty_to_string(final_exp) != fnval_exp[rfi] &&
-                    tc_expr_has_generic_fn_value(tc, env, args[rfi]) {
+                    tc_expr_is_refinable(tc, env, args[rfi]) {
                     tc_refine_fn_values(
                       tc,
                       env,
@@ -2361,7 +2361,9 @@ fn ty_args_all_prim_leaf(args : Array[Ty]) -> Bool {
 }
 
 ///|
-fn ty_has_unresolved_or_tparam_dag(t : Ty) -> Bool {
+/// Whether `t` has an unknown part or, with `tparams`, a type parameter. Visits a
+/// shared part of the type once, where `ty_has_unresolved` visits it once per path.
+fn ty_has_unresolved_dag(t : Ty, tparams~ : Bool = false) -> Bool {
   let mut cur = t
   let mut work : Option[Array[Ty]] = None
   let mut seen : Option[AliasSeen] = None
@@ -2375,7 +2377,8 @@ fn ty_has_unresolved_or_tparam_dag(t : Ty) -> Bool {
     }
     if !skip {
       match cur {
-        TError | TParam(_) => return true
+        TError => return true
+        TParam(_) if tparams => return true
         TArray(e) | TFixedArray(e) | TImmArray(e) | TOption(e) | TChannel(e) | TMutex(e) | TStrong(e) | TWeak(e) => {
           cur = e
           continue
@@ -2557,7 +2560,7 @@ fn collect_mutable_heap_tags(
 
 ///|
 fn tys_cannot_alias(tc : TypeChecker, ty_i : Ty, ty_j : Ty) -> Bool {
-  if ty_has_unresolved_or_tparam_dag(ty_i) || ty_has_unresolved_or_tparam_dag(ty_j) {
+  if ty_has_unresolved_dag(ty_i, tparams=true) || ty_has_unresolved_dag(ty_j, tparams=true) {
     return false
   }
   let tags_i : Map[String, Bool] = Map([])
@@ -3600,7 +3603,7 @@ fn tc_recheck_fn_value_args(
     if first_exp[i] != "" && p_idx < param_tys.length() {
       let exp = subst_ty_mask_unbound(param_tys[p_idx], fd.type_params, subst)
       if ty_to_string(exp) != first_exp[i] &&
-        tc_expr_has_generic_fn_value(tc, env, args[i]) {
+        tc_expr_is_refinable(tc, env, args[i]) {
         let label = if numbered {
           "argument " + (i + 1).to_string() + " type mismatch " + ctx
         } else {
@@ -3628,10 +3631,16 @@ fn tc_refine_fn_values(
   exp : Ty,
   label : String,
 ) -> Unit {
-  tc_refine_fn_values_ex(tc, env, e, exp, label, false)
+  if !tc_refine_fn_values_ex(tc, env, e, exp, label, false) {
+    tc_hole_err(tc, e, exp)
+  }
 }
 
 ///|
+/// `tc_refine_fn_values`, returning whether every empty container the value of
+/// `e` may hold was reached and typed from `exp`: false when it was made where
+/// `exp` cannot be passed on to (behind a pattern binding, an unknown call, ...).
+/// A part `exp` itself leaves unknown is not decided here and counts as reached.
 fn tc_refine_fn_values_ex(
   tc : TypeChecker,
   env : Env,
@@ -3639,11 +3648,12 @@ fn tc_refine_fn_values_ex(
   exp : Ty,
   label : String,
   exact : Bool,
-) -> Unit {
-  if !ty_has_unresolved(exp) && !ty_contains_never(exp) && (tc.record_analyze || env.in_verify || env.record_pir_tys) {
+) -> Bool {
+  let hole = tc_hole_ty(tc, e)
+  if !(exp is TError) && !ty_contains_never(exp) && (tc.record_analyze || env.in_verify || env.record_pir_tys) {
     let ek = span_idx_intern_base(tc.span_idx, expr_span(e))
     match tc.expr_tys.get(ek) {
-      Some(cur) if ty_has_unresolved(cur) => tc.expr_tys.set(ek, exp)
+      Some(cur) if ty_has_unresolved(cur) => tc.expr_tys.set(ek, if ty_has_unresolved(exp) { ty_fill_unresolved(cur, exp) } else { exp })
       _ => ()
     }
   }
@@ -3726,43 +3736,37 @@ fn tc_refine_fn_values_ex(
           }
         _ => ()
       }
-      return
+      return true
     }
     None => ()
   }
+  let mut ok = true
   match e {
     ETuple(es, _) =>
       match exp {
         TTuple(ts) => {
           let mut i = 0
           while i < es.length() && i < ts.length() {
-            tc_refine_fn_values_ex(tc, env, es[i], ts[i], label, true)
+            ok = tc_refine_fn_values_ex(tc, env, es[i], ts[i], label, true) && ok
             i = i + 1
           }
+          return ok
         }
         _ => ()
       }
     EArrayLit(es, asp) =>
       match exp {
-        TArray(et) | TFixedArray(et) => {
+        TArray(et) | TFixedArray(et) | TImmArray(et) => {
           if !ty_has_unresolved(et) && !ty_contains_never(et) {
             tc_let_infer_set(tc, asp, LI_TAG_ARR_ELEM, et)
           }
+          let el_exact = exact || !(exp is TImmArray(_))
           let mut i = 0
           while i < es.length() {
-            tc_refine_fn_values_ex(tc, env, es[i], et, label, true)
+            ok = tc_refine_fn_values_ex(tc, env, es[i], et, label, el_exact) && ok
             i = i + 1
           }
-        }
-        TImmArray(et) => {
-          if !ty_has_unresolved(et) && !ty_contains_never(et) {
-            tc_let_infer_set(tc, asp, LI_TAG_ARR_ELEM, et)
-          }
-          let mut i = 0
-          while i < es.length() {
-            tc_refine_fn_values_ex(tc, env, es[i], et, label, exact)
-            i = i + 1
-          }
+          return ok
         }
         _ => ()
       }
@@ -3770,7 +3774,7 @@ fn tc_refine_fn_values_ex(
       match exp {
         TStruct(sn, targs) => {
           match spread {
-            Some(b) => tc_refine_fn_values_ex(tc, env, b, exp, label, exact)
+            Some(b) => ok = tc_refine_fn_values_ex(tc, env, b, exp, label, exact)
             None => ()
           }
           match tc_lookup_struct_info(tc, sn) {
@@ -3781,7 +3785,7 @@ fn tc_refine_fn_values_ex(
                 let mut fi = 0
                 while fi < si.field_names.length() {
                   if si.field_names[fi] == fields[i].name {
-                    tc_refine_fn_values_ex(tc, env, fields[i].value, subst_ty(si.field_tys[fi], fs), label, false)
+                    ok = tc_refine_fn_values_ex(tc, env, fields[i].value, subst_ty(si.field_tys[fi], fs), label, false) && ok
                     break
                   }
                   fi = fi + 1
@@ -3791,10 +3795,11 @@ fn tc_refine_fn_values_ex(
             }
             None => ()
           }
+          return ok
         }
         _ => ()
       }
-    EDotVariant(vname, args, _) => tc_refine_variant_args(tc, env, vname, args, exp, label)
+    EDotVariant(vname, args, _) => return tc_refine_variant_args(tc, env, vname, args, exp, label)
     ECall(callee, args, call_sp) => {
       let cname = match callee {
         EIdent(n, _) => n
@@ -3804,24 +3809,20 @@ fn tc_refine_fn_values_ex(
       match exp {
         TOption(inner) =>
           if cname == "Some" && args.length() == 1 {
-            tc_refine_fn_values_ex(tc, env, args[0], inner, label, true)
-            return
+            return tc_refine_fn_values_ex(tc, env, args[0], inner, label, true)
           }
-        TResult(ok, err) =>
+        TResult(ok_t, err_t) =>
           if args.length() == 1 {
             if cname == "Ok" {
-              tc_refine_fn_values_ex(tc, env, args[0], ok, label, true)
-              return
+              return tc_refine_fn_values_ex(tc, env, args[0], ok_t, label, true)
             }
             if cname == "Err" {
-              tc_refine_fn_values_ex(tc, env, args[0], err, label, true)
-              return
+              return tc_refine_fn_values_ex(tc, env, args[0], err_t, label, true)
             }
           }
         TEnum(_, _) =>
           if tc_variant_field_tys(tc, cname, exp).length() > 0 {
-            tc_refine_variant_args(tc, env, cname, args, exp, label)
-            return
+            return tc_refine_variant_args(tc, env, cname, args, exp, label)
           }
         _ => ()
       }
@@ -3839,34 +3840,75 @@ fn tc_refine_fn_values_ex(
             _ => None
           }
           match callee_fi {
-            Some(cf) => tc_refine_relay(tc, env, cf, 0, args, exp, call_sp, label)
+            Some(cf) => return tc_refine_relay(tc, env, cf, None, args, exp, call_sp, label)
             None => ()
           }
         }
-        None => ()
+        None =>
+          if hole is Some(_) {
+            return tc_refine_builtin_call(tc, env, callee, args, exp, call_sp, label)
+          }
       }
     }
-    EMethodCall(_, mname, args, call_sp) =>
+    EMethodCall(obj, mname, args, call_sp) =>
       match tc_let_infer_get(tc, call_sp, LI_TAG_GMETH) {
         Some(TStruct(sname, _)) =>
           match tc.methods.get(sname + "::" + mname) {
-            Some(mi) => tc_refine_relay(tc, env, mi, 1, args, exp, call_sp, label)
+            Some(mi) => return tc_refine_relay(tc, env, mi, Some(obj), args, exp, call_sp, label)
             None => ()
           }
+        _ =>
+          if hole is Some(_) {
+            if mname == "unwrap_or" && args.length() == 1 {
+              ok = tc_refine_fn_values_ex(tc, env, args[0], exp, label, exact)
+            }
+            match tc_hole_ty(tc, obj) {
+              Some(rt) =>
+                match tc_recv_ty_from_result(rt, mname, exp) {
+                  Some(want) => return tc_refine_fn_values_ex(tc, env, obj, want, label, true) && ok
+                  None => ()
+                }
+              None => if mname == "unwrap_or" { return ok }
+            }
+          }
+      }
+    EField(obj, fname, _) =>
+      match tc_hole_ty(tc, obj) {
+        Some(rt) =>
+          match tc_owner_ty_from_field(tc, rt, fname, exp) {
+            Some(want) => return tc_refine_fn_values_ex(tc, env, obj, want, label, true)
+            None => ()
+          }
+        None => ()
+      }
+    EIndex(obj, _, _) =>
+      match tc_hole_ty(tc, obj) {
+        Some(TArray(et)) => return tc_refine_fn_values_ex(tc, env, obj, TArray(ty_fill_unresolved(et, exp)), label, true)
+        Some(TFixedArray(et)) => return tc_refine_fn_values_ex(tc, env, obj, TFixedArray(ty_fill_unresolved(et, exp)), label, true)
+        Some(TImmArray(et)) => return tc_refine_fn_values_ex(tc, env, obj, TImmArray(ty_fill_unresolved(et, exp)), label, true)
+        Some(TMap(kt, vt)) => return tc_refine_fn_values_ex(tc, env, obj, TMap(kt, ty_fill_unresolved(vt, exp)), label, true)
         _ => ()
       }
-    EBlock(stmts, _) => tc_refine_stmts_tail_ex(tc, env, stmts, exp, label, exact)
+    ETry(inner, _) =>
+      match tc_hole_ty(tc, inner) {
+        Some(TOption(pt)) => return tc_refine_fn_values_ex(tc, env, inner, TOption(ty_fill_unresolved(pt, exp)), label, true)
+        Some(TResult(pt, et)) => return tc_refine_fn_values_ex(tc, env, inner, TResult(ty_fill_unresolved(pt, exp), et), label, true)
+        _ => ()
+      }
+    EScope(_, f, _) => if hole is Some(_) { return tc_refine_fn_values_ex(tc, env, f, TFn([TScope], exp), label, exact) }
+    EBlock(stmts, _) => return tc_refine_stmts_tail(tc, env, stmts, exp, label, exact)
     EIf(_, then_stmts, else_opt, isp) => {
-      tc_refine_stmts_tail_ex(tc, env, then_stmts, exp, label, exact)
+      ok = tc_refine_stmts_tail(tc, env, then_stmts, exp, label, exact)
       match else_opt {
         Some(el) => {
           if !ty_has_unresolved(exp) && !ty_contains_never(exp) {
             tc_let_infer_set(tc, isp, LI_TAG_IF_TY, exp)
           }
-          tc_refine_fn_values_ex(tc, env, el, exp, label, exact)
+          ok = tc_refine_fn_values_ex(tc, env, el, exp, label, exact) && ok
         }
         None => ()
       }
+      return ok
     }
     EMatch(_, arms, msp) => {
       if !ty_has_unresolved(exp) && !ty_contains_never(exp) {
@@ -3874,45 +3916,366 @@ fn tc_refine_fn_values_ex(
       }
       let mut i = 0
       while i < arms.length() {
-        tc_refine_fn_values_ex(tc, env, arms[i].body, exp, label, exact)
+        ok = tc_refine_fn_values_ex(tc, env, arms[i].body, exp, label, exact) && ok
         i = i + 1
       }
+      return ok
     }
-    ENamedArg(_, _, inner, _) => tc_refine_fn_values_ex(tc, env, inner, exp, label, exact)
+    ENamedArg(_, _, inner, _) | EMove(inner, _) => return tc_refine_fn_values_ex(tc, env, inner, exp, label, exact)
     EClosure(params, TyMissing(_), body, csp) =>
       match exp {
-        TFn(_, er) =>
-          if !ty_has_unresolved(er) && !ty_contains_never(er) {
-            let ck = span_idx_intern_base(tc.span_idx, csp)
-            let mut refined_ptys : Array[Ty] = []
-            match tc.closure_infer.get(ck) {
-              Some(TFn(ptys, cur_r)) => {
-                refined_ptys = ptys
-                if ty_has_unresolved(cur_r) {
-                  tc.closure_infer.set(ck, TFn(ptys, ty_prefer_concrete(cur_r, er)))
-                }
-              }
-              _ => ()
+        TFn(_, er) => {
+          let ck = span_idx_intern_base(tc.span_idx, csp)
+          let (ptys, cur_r) = match tc.closure_infer.get(ck) { Some(TFn(ps, r)) => (ps, r); _ => ([], TError) }
+          // One result may be typed part by part (`p.0.push(1); p.1.push("a")`).
+          if !ty_contains_never(er) && (!ty_has_unresolved(er) || (tc.hole_tys.length() > 0 && ty_has_container_hole(cur_r))) {
+            if ptys.length() == params.length() && ty_has_unresolved(cur_r) {
+              tc.closure_infer.set(ck, TFn(ptys, if ty_has_unresolved(er) { ty_fill_unresolved(cur_r, er) } else { ty_prefer_concrete(cur_r, er) }))
             }
             env_push(env)
-            let mut pi = 0
-            while pi < params.length() {
-              let pty = if pi < refined_ptys.length() { refined_ptys[pi] } else { TError }
-              env_define_param(env, params[pi].name, pty, false, params[pi].span.line)
-              pi = pi + 1
+            for i, p in params {
+              env_define_param(env, p.name, if i < ptys.length() { ptys[i] } else { TError }, false, p.span.line)
             }
-            tc_refine_stmts_tail(tc, env, body, er, label)
+            ok = tc_refine_stmts_tail(tc, env, body, er, label, false)
+            match tc.hole_rets.get(ck) {
+              Some(rets) => { for r in rets { ok = tc_refine_fn_values_ex(tc, env, r, er, label, false) && ok } }
+              None => ()
+            }
             env_pop(env)
+            return ok
           }
+        }
         _ => ()
       }
+    // A nullary variant holds no container, and an `as` names its type.
+    EPath(_, _, _) | EAs(_, _, _) | EClosure(_, _, _, _) => return true
+    EIdent(_, sp) =>
+      if hole is Some(_) {
+        // A name that is no binding is a nullary variant (`B` for `En::B`): it holds no container.
+        match tc.hole_refs.get(span_idx_lookup_base(tc.span_idx, sp)) { Some(src) => return src < 0 || tc_refine_src(tc, env, src, exp, label); None => () }
+      }
     _ => ()
+  }
+  hole is None || ty_has_container_hole(exp)
+}
+
+///|
+/// The type `e` was checked with, when that is a container with an unknown element type.
+fn tc_hole_ty(tc : TypeChecker, e : Expr) -> Option[Ty] {
+  if tc.hole_tys.length() == 0 { return None }
+  tc.hole_tys.get(span_idx_lookup_base(tc.span_idx, expr_span(e)))
+}
+
+///|
+/// A type whose values fix an element layout, or an owner's payload layout, that is
+/// still unknown: `Array[?]`, `Option[Map[?, ?]]`. Not `Option[?]` or `Result[?, E]`,
+/// whose only values here (`None`, `Err(e)`) are converted where they are used.
+fn ty_has_container_hole(t : Ty) -> Bool {
+  match t {
+    TError | TFn(_, _) => false
+    _ => ty_has_unnormalizable_unresolved(t)
+  }
+}
+
+///|
+/// False for most types at a glance: a type without parts has no container hole.
+fn ty_may_have_hole(t : Ty) -> Bool {
+  match t {
+    TArray(e) | TFixedArray(e) | TImmArray(e) | TOption(e) | TChannel(e) | TMutex(e) | TStrong(e) | TWeak(e) =>
+      match e {
+        TInt | TString | TByte | TBool => false
+        TStruct(_, args) | TEnum(_, args) => args.length() > 0
+        _ => true
+      }
+    TStruct(_, args) | TEnum(_, args) => args.length() > 0
+    TMap(_, _) | TResult(_, _) | TTuple(_) => true
+    _ => false
+  }
+}
+
+///|
+/// `t` with every unknown part taken as `Int` (only for `tc_settle_holes`).
+fn ty_default_holes(t : Ty) -> Ty {
+  match t {
+    TError => TInt
+    TArray(e) => TArray(ty_default_holes(e))
+    TFixedArray(e) => TFixedArray(ty_default_holes(e))
+    TImmArray(e) => TImmArray(ty_default_holes(e))
+    TOption(e) => TOption(ty_default_holes(e))
+    TResult(o, e) => TResult(ty_default_holes(o), ty_default_holes(e))
+    TMap(k, v) => TMap(ty_default_holes(k), ty_default_holes(v))
+    TChannel(e) => TChannel(ty_default_holes(e))
+    TMutex(e) => TMutex(ty_default_holes(e))
+    TStrong(e) => TStrong(ty_default_holes(e))
+    TWeak(e) => TWeak(ty_default_holes(e))
+    TStruct(n, es) => TStruct(n, ty_default_holes_arr(es))
+    TEnum(n, es) => TEnum(n, ty_default_holes_arr(es))
+    TTuple(es) => TTuple(ty_default_holes_arr(es))
+    TFn(ps, r) => TFn(ty_default_holes_arr(ps), ty_default_holes(r))
+    _ => t
+  }
+}
+
+///|
+fn ty_default_holes_arr(ts : Array[Ty]) -> Array[Ty] {
+  let out : Array[Ty] = []
+  for t in ts { out.push(ty_default_holes(t)) }
+  out
+}
+
+///|
+/// Remembers `expr`, just checked as `ty`, when it is a container with an unknown
+/// element type, and types what makes it when the context already knows it.
+fn tc_note_hole(tc : TypeChecker, env : Env, expr : Expr, ty : Ty, expected : Option[Ty]) -> Ty {
+  if !ty_has_unresolved_dag(ty) { return ty }
+  let key = span_idx_intern_base(tc.span_idx, expr_span(expr))
+  if tc.late_tys.length() > 0 {
+    match tc.late_tys.get(key) {
+      Some(late) if ty_compat(late, ty) => {
+        let full = ty_fill_unresolved(ty, late)
+        if ty_to_string(full) != ty_to_string(ty) {
+          tc.hole_tys.set(key, ty)
+          tc_refine_fn_values(tc, env, expr, full, "in a value of type `" + ty_to_string(full) + "`")
+          tc.hole_tys.remove(key)
+          return tc_note_hole_at(tc, env, expr, key, full, expected)
+        }
+      }
+      _ => ()
+    }
+  }
+  tc_note_hole_at(tc, env, expr, key, ty, expected)
+}
+
+///|
+fn tc_note_hole_at(tc : TypeChecker, env : Env, expr : Expr, key : Int64, ty : Ty, expected : Option[Ty]) -> Ty {
+  if !ty_has_unresolved(ty) { return ty }
+  let elem = tc.hole_tys.length() > 0 && tc_reads_open_elem(tc, env, expr, ty)
+  if !elem && !ty_has_container_hole(ty) { return ty }
+  tc.hole_tys.set(key, ty)
+  if elem { tc.hole_tys.set(key | 1L, ty) }
+  match expr {
+    // The binding of a name has its type.
+    EIdent(n, _) => {
+      let src = tc_find_src(tc, env, n)
+      if src >= 0 || env_lookup(env, n) is None { tc.hole_refs.set(key, src) }
+    }
+    _ => tc.open_tys.push(if elem { key | 1L } else { key })
+  }
+  match expected {
+    Some(exp) if !ty_has_unresolved(exp) && !ty_contains_never(exp) && ty_compat(exp, ty) => {
+      tc_refine_fn_values(tc, env, expr, exp, "in a value of type `" + ty_to_string(exp) + "`")
+      ty_fill_unresolved(ty, exp)
+    }
+    _ => ty
+  }
+}
+
+///|
+/// Whether `e : ty`, whose type has an unknown part, holds an element read out of a
+/// container whose element type is that unknown part (`xs[0]`, `xs.pop()`, `Some(xs[0])`).
+fn tc_reads_open_elem(tc : TypeChecker, env : Env, e : Expr, ty : Ty) -> Bool {
+  match e {
+    EIdent(n, _) => {
+      let i = tc_find_src(tc, env, n)
+      i >= 0 && tc.hole_srcs[i].elem
+    }
+    EMethodCall(x, _, args, _) =>
+      (tc_hole_slot_open(tc, x) && !tc_has_diag_at_span_since(tc, 0, expr_span(x))) || tc_any_is_elem(tc, args)
+    EIndex(x, _, _) | ETry(x, _) => tc_hole_slot_open(tc, x)
+    EField(x, _, _) => tc_hole_is_elem(tc, x) || (ty is TError && tc_hole_ty(tc, x) is Some(_))
+    ETuple(es, _) | EArrayLit(es, _) | ECall(_, es, _) | EDotVariant(_, es, _) => tc_any_is_elem(tc, es)
+    EStructLit(_, _, fields, _) => {
+      for f in fields { if tc_hole_is_elem(tc, f.value) { return true } }
+      false
+    }
+    EMove(x, _) | ENamedArg(_, _, x, _) => tc_hole_is_elem(tc, x)
+    EBlock(stmts, _) => tc_tail_is_elem(tc, stmts)
+    EIf(_, stmts, el, _) => tc_tail_is_elem(tc, stmts) || (match el { Some(x) => tc_hole_is_elem(tc, x); None => false })
+    EMatch(_, arms, _) => {
+      for a in arms { if tc_hole_is_elem(tc, a.body) { return true } }
+      false
+    }
+    _ => false
+  }
+}
+
+///|
+/// Whether `tc_note_hole` found `e` to hold an element of unknown type.
+fn tc_hole_is_elem(tc : TypeChecker, e : Expr) -> Bool {
+  tc.hole_tys.length() > 0 && tc.hole_tys.contains(span_idx_lookup_base(tc.span_idx, expr_span(e)) | 1L)
+}
+
+///|
+fn tc_any_is_elem(tc : TypeChecker, es : Array[Expr]) -> Bool {
+  for e in es { if tc_hole_is_elem(tc, e) { return true } }
+  false
+}
+
+///|
+fn tc_tail_is_elem(tc : TypeChecker, stmts : Array[Stmt]) -> Bool {
+  if stmts.length() == 0 { return false }
+  match stmts[stmts.length() - 1] { SExpr(e, _) => tc_hole_is_elem(tc, e); _ => false }
+}
+
+///|
+/// Whether what is read out of `e` has the unknown type itself.
+fn tc_hole_slot_open(tc : TypeChecker, e : Expr) -> Bool {
+  match tc_hole_ty(tc, e) {
+    Some(TArray(TError)) | Some(TFixedArray(TError)) | Some(TImmArray(TError)) | Some(TMap(_, TError)) |
+    Some(TStrong(TError)) | Some(TWeak(TError)) | Some(TChannel(TError)) | Some(TMutex(TError)) => true
+    _ => tc_hole_is_elem(tc, e)
+  }
+}
+
+///|
+/// An operation on `e`, typed `TError`, picks its code by that type: reported here when `e`
+/// is an element whose container has no known element type.
+fn tc_need_elem_ty(tc : TypeChecker, e : Expr, what : String) -> Unit {
+  if tc_hole_is_elem(tc, e) && !tc_hole_explained(tc, expr_span(e)) {
+    tc_err(
+      tc,
+      expr_span(e),
+      "E_MISSING_TYPE",
+      "cannot " + what + " before the element type of its container is known",
+      "known element type",
+      "unknown",
+      "give the container its type where it is created, e.g. `let xs : Array[Int] = []`",
+    )
+  }
+}
+
+///|
+/// Whether an unknown element type at `sp` needs no report of its own: there is one, or
+/// another kind of error came before, which may be why the type is unknown.
+fn tc_hole_explained(tc : TypeChecker, sp : Span) -> Bool {
+  for d in tc.diagnostics { if d.code != "E_MISSING_TYPE" { return true } }
+  tc_has_diag_at_span_since(tc, 0, sp)
+}
+
+///|
+/// Reports a container of unknown element type used as `exp`: its storage was laid
+/// out where nothing said what it holds.
+fn tc_hole_err(tc : TypeChecker, e : Expr, exp : Ty) -> Unit {
+  let sp = expr_span(e)
+  if tc_hole_explained(tc, sp) { return }
+  let found = match tc_hole_ty(tc, e) { Some(t) => ty_to_string(t); None => "unknown" }
+  tc_err(
+    tc,
+    sp,
+    "E_MISSING_TYPE",
+    "this value is used as `" + ty_to_string(exp) + "`, but the container in it was created without a known element type",
+    ty_to_string(exp),
+    found,
+    "give the container its type where it is created, e.g. `let c : " + ty_to_string(exp) + " = ...`, and use that binding here",
+  )
+}
+
+///|
+/// Whether refining `e` once its expected type grew may change anything: it holds a
+/// generic fn value or a container whose element type was unknown.
+fn tc_expr_is_refinable(tc : TypeChecker, env : Env, e : Expr) -> Bool {
+  tc_hole_ty(tc, e) is Some(_) || tc_expr_has_generic_fn_value(tc, env, e)
+}
+
+///|
+/// The receiver type of a built-in method that hands on its receiver's elements,
+/// from the type its result is used at; `None` for any other method.
+fn tc_recv_ty_from_result(rt : Ty, method_name : String, res : Ty) -> Option[Ty] {
+  match (rt, res) {
+    (TArray(e), TImmArray(t)) if method_name == "to_imm" || method_name == "take_imm" => Some(TArray(ty_fill_unresolved(e, t)))
+    (TFixedArray(e), TImmArray(t)) if method_name == "to_imm" => Some(TFixedArray(ty_fill_unresolved(e, t)))
+    (TImmArray(e), TArray(t)) if method_name == "to_array" => Some(TImmArray(ty_fill_unresolved(e, t)))
+    (TArray(e), TOption(t)) if method_name == "pop" => Some(TArray(ty_fill_unresolved(e, t)))
+    (TMap(k, v), TOption(t)) if method_name == "get" => Some(TMap(k, ty_fill_unresolved(v, t)))
+    (TMap(k, v), TArray(t)) if method_name == "keys" => Some(TMap(ty_fill_unresolved(k, t), v))
+    (TWeak(e), TOption(t)) if method_name == "upgrade" => Some(TWeak(ty_fill_unresolved(e, t)))
+    (TStrong(e), TWeak(t)) if method_name == "downgrade" => Some(TStrong(ty_fill_unresolved(e, t)))
+    (TStrong(e), _) if method_name == "get" => Some(TStrong(ty_fill_unresolved(e, res)))
+    (TOption(e), _) if method_name == "unwrap_or" => Some(TOption(ty_fill_unresolved(e, res)))
+    (TResult(o, e), _) if method_name == "unwrap_or" => Some(TResult(ty_fill_unresolved(o, res), e))
+    _ => if method_name == "copy" { Some(ty_fill_unresolved(rt, res)) } else { None }
+  }
+}
+
+///|
+/// The type of a tuple or struct value `rt` from the type its part `name` is used at.
+fn tc_owner_ty_from_field(tc : TypeChecker, rt : Ty, name : String, part : Ty) -> Option[Ty] {
+  match rt {
+    TTuple(ts) => {
+      let idx = parse_tuple_index(name)
+      if idx < 0 || idx >= ts.length() { return None }
+      let out = ts.copy()
+      out[idx] = ty_fill_unresolved(ts[idx], part)
+      Some(TTuple(out))
+    }
+    TStruct(sn, targs) =>
+      match tc_lookup_struct_info(tc, sn) {
+        Some(si) => {
+          let mut i = 0
+          while i < si.field_names.length() {
+            if si.field_names[i] == name {
+              let ps : Map[String, Ty] = Map([])
+              unify_tparams(si.field_tys[i], part, ps)
+              let out : Array[Ty] = []
+              let mut k = 0
+              while k < targs.length() {
+                out.push(match ps.get(si.decl.type_params[k]) { Some(t) => ty_fill_unresolved(targs[k], t); None => targs[k] })
+                k = k + 1
+              }
+              return Some(TStruct(sn, out))
+            }
+            i = i + 1
+          }
+          None
+        }
+        None => None
+      }
+    _ => None
+  }
+}
+
+///|
+/// `tc_refine_fn_values_ex` for a call that is no generic Pion function: `Map(..)`,
+/// a built-in constructor, or a closure called where it is written.
+fn tc_refine_builtin_call(
+  tc : TypeChecker,
+  env : Env,
+  callee : Expr,
+  args : Array[Expr],
+  exp : Ty,
+  call_sp : Span,
+  label : String,
+) -> Bool {
+  match (callee, exp) {
+    (EIdent("Map", _), TMap(k, v)) => {
+      if args.length() == 0 { return true }
+      if !ty_has_unresolved(exp) { tc_let_infer_set(tc, call_sp, LI_TAG_MAP, exp) }
+      tc_refine_fn_values_ex(tc, env, args[0], TArray(TTuple([k, v])), label, true)
+    }
+    (EClosure(ps, _, _, _), _) => {
+      let ptys = match tc.closure_infer.get(span_idx_lookup_base(tc.span_idx, expr_span(callee))) { Some(TFn(pts, _)) => pts; _ => Array::make(ps.length(), TError) }
+      tc_refine_fn_values_ex(tc, env, callee, TFn(ptys, exp), label, true)
+    }
+    (EPath("Array", m, _), TArray(e)) | (EPath("FixedArray", m, _), TFixedArray(e)) | (EPath("ImmArray", m, _), TImmArray(e)) =>
+      if m == "make" && args.length() == 2 {
+        tc_refine_fn_values_ex(tc, env, args[1], e, label, true)
+      } else if m == "makei" && args.length() == 2 {
+        tc_refine_fn_values_ex(tc, env, args[1], TFn([TInt], e), label, true)
+      } else if m == "from_array" && args.length() == 1 {
+        tc_refine_fn_values_ex(tc, env, args[0], TArray(e), label, true)
+      } else {
+        m == "new" || m == "with_capacity"
+      }
+    (EPath("Mutex", "new", _), TMutex(e)) | (EPath("Strong", "new", _), TStrong(e)) if args.length() == 1 =>
+      tc_refine_fn_values_ex(tc, env, args[0], e, label, true)
+    (EPath("Map", _, _), TMap(_, _)) | (EPath("Channel", "new", _), TChannel(_)) | (EPath("Weak", "empty", _), TWeak(_)) => true
+    _ => ty_has_container_hole(exp)
   }
 }
 
 ///|
 /// Refines the arguments of a generic call (`pass(id)`) or method call
-/// (`b.pass(id)`, `offset = 1` for `self`) whose result is now known to have
+/// (`b.pass(id)`, `recv = Some(b)`) whose result is now known to have
 /// type `exp`. Starts from the call's own instantiation (`<span>#gcall`), so
 /// params its arguments already fixed are kept; the params `exp` newly fixes
 /// obey the callee's bounds and `==` rules, and the record is updated.
@@ -3920,16 +4283,17 @@ fn tc_refine_relay(
   tc : TypeChecker,
   env : Env,
   cf : FnInfo,
-  offset : Int,
+  recv : Option[Expr],
   args : Array[Expr],
   exp : Ty,
   call_sp : Span,
   label : String,
-) -> Unit {
+) -> Bool {
   let tps = cf.decl.type_params
   if tps.length() == 0 {
-    return
+    return true
   }
+  let offset = if recv is Some(_) { 1 } else { 0 }
   let key = span_idx_intern_base(tc.span_idx, call_sp) | LI_TAG_GCALL
   let cs : Map[String, Ty] = Map([])
   match tc.let_infer.get(key) {
@@ -3987,21 +4351,29 @@ fn tc_refine_relay(
   // `v=x` wrapped as `Some(x)`, positional skipping labelled params); no
   // diagnostics, defaults and missing slots are not refined.
   let res = resolve_call_args_impl(None, cf.decl.params, offset, args, cf.decl.name, call_sp)
+  let mut ok = !ty_has_container_hole(subst_ty_mask_unbound(cf.ret_ty, tps, cs)) || ty_has_container_hole(exp)
+  match recv {
+    Some(obj) if cf.param_tys.length() > 0 =>
+      ok = tc_refine_fn_values_ex(tc, env, obj, subst_ty_mask_unbound(cf.param_tys[0], tps, cs), label, true) && ok
+    _ => ()
+  }
   let mut i = 0
   while i < res.args.length() {
     let is_def = i < res.from_default.length() && res.from_default[i]
     let is_missing = i < res.missing.length() && res.missing[i]
     if !is_def && !is_missing && i + offset < cf.param_tys.length() {
-      tc_refine_fn_values(
+      ok = tc_refine_fn_values_ex(
         tc,
         env,
         res.args[i],
         subst_ty_mask_unbound(cf.param_tys[i + offset], tps, cs),
         label,
-      )
+        false,
+      ) && ok
     }
     i = i + 1
   }
+  ok
 }
 
 ///|
@@ -4028,25 +4400,15 @@ fn tc_refine_stmts_tail(
   stmts : Array[Stmt],
   exp : Ty,
   label : String,
-) -> Unit {
-  tc_refine_stmts_tail_ex(tc, env, stmts, exp, label, false)
-}
-
-///|
-fn tc_refine_stmts_tail_ex(
-  tc : TypeChecker,
-  env : Env,
-  stmts : Array[Stmt],
-  exp : Ty,
-  label : String,
   exact : Bool,
-) -> Unit {
+) -> Bool {
   if stmts.length() > 0 {
     match stmts[stmts.length() - 1] {
-      SExpr(e, _) => tc_refine_fn_values_ex(tc, env, e, exp, label, exact)
+      SExpr(e, _) => return tc_refine_fn_values_ex(tc, env, e, exp, label, exact)
       _ => ()
     }
   }
+  true
 }
 
 ///|
@@ -4086,13 +4448,15 @@ fn tc_refine_variant_args(
   args : Array[Expr],
   exp : Ty,
   label : String,
-) -> Unit {
+) -> Bool {
   let ftys = tc_variant_field_tys(tc, vname, exp)
+  let mut ok = true
   let mut i = 0
   while i < args.length() && i < ftys.length() {
-    tc_refine_fn_values(tc, env, args[i], ftys[i], label)
+    ok = tc_refine_fn_values_ex(tc, env, args[i], ftys[i], label, false) && ok
     i = i + 1
   }
+  ok
 }
 
 
@@ -4784,6 +5148,7 @@ fn make_default_arg_env(
     region_st: None,
     next_mutex_store: MsNone,
     mutex_store_returns: None,
+    open_rets: [],
     mutex_takes: false,
   }
 }
@@ -9173,6 +9538,9 @@ fn check_binary_combine(
 ) -> Ty {
   let op = frame.op
   let sp = frame.span
+  if lty is TError && rty is TError {
+    tc_need_elem_ty(tc, if tc_hole_is_elem(tc, frame.lhs) { frame.lhs } else { frame.rhs }, "apply `" + op + "` to this value")
+  }
   if op == "&&" || op == "||" {
     if !ty_compat(TBool, lty) || !ty_compat(TBool, rty) {
       tc_err(
@@ -9787,7 +10155,7 @@ fn closure_build_cache_key(
         // site: `tc.infer_pending.remove(key)`). Plain params and `let` bindings — including
         // `TError`-typed outer params during pass-1 generic closure inference and `let y = p0`
         // aliases — are immutable within a scope and are already keyed by `ty_to_string(b.ty)`.
-        if tc_is_infer_pending(tc, b.decl_span) {
+        if tc_is_infer_pending(tc, b.decl_span) || tc_find_src(tc, env, cn) >= 0 {
           return None
         }
         if b.is_param && b.decl_span.line > 0 {
@@ -12328,7 +12696,12 @@ fn check_expr(
       Some(rets) => check_mutex_store_result(tc, env, expr, ty, rets)
       None => ()
     }
-    return ty
+    return match ty {
+      TInt | TString | TBool | TUnit | TByte | TNever => ty
+      TStruct(_, args) | TEnum(_, args) if args.length() == 0 => ty
+      TError => if tc.hole_tys.length() > 0 { tc_note_hole(tc, env, expr, ty, expected) } else { ty }
+      _ => if ty_may_have_hole(ty) { tc_note_hole(tc, env, expr, ty, expected) } else { ty }
+    }
   }
   if !(expected is Some(TDynTrait(_))) && !tc.record_analyze && !env.in_verify {
     match expr {
@@ -12387,7 +12760,13 @@ fn check_expr(
   } else if tc.track_mg_non_send && !is_send_ty_quick(tc, ty) {
     tc_record_mg_non_send(tc, expr_span(expr))
   }
-  ty
+  // A leaf type has no part to be unknown: decided here, for this runs on every expression.
+  match ty {
+    TInt | TString | TBool | TUnit | TByte | TNever => ty
+    TStruct(_, args) | TEnum(_, args) if args.length() == 0 => ty
+    TError => if tc.hole_tys.length() > 0 { tc_note_hole(tc, env, expr, ty, expected) } else { ty }
+    _ => if ty_may_have_hole(ty) { tc_note_hole(tc, env, expr, ty, expected) } else { ty }
+  }
 }
 
 ///|
@@ -13127,6 +13506,7 @@ fn check_expr_inner(
       tc_check_dup_pattern_bindings(tc, pat)
       env_push(env)
       bind_pattern(tc, env, pat, sty)
+      tc_note_src(tc, env, pat, scrut, sty, false, false)
       env_pop(env)
       TBool
     }
@@ -13177,15 +13557,7 @@ fn check_ident_expr(
           None => ()
         }
         if tc.allow_pending_ident_span < 0L || span_idx_lookup_base(tc.span_idx, sp) != tc.allow_pending_ident_span {
-          let dk = span_idx_intern_base(tc.span_idx, b.decl_span)
-          tc.infer_pending.remove(dk)
-          match tc.infer_pending_inits.get(dk) {
-            Some(init_expr) => {
-              tc.infer_pending_inits.remove(dk)
-              tc_mark_gcall_err(tc, init_expr)
-            }
-            None => ()
-          }
+          infer_clear_pending_for_err(tc, env, name)
           tc_err(
             tc,
             sp,

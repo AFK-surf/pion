@@ -1,0 +1,156 @@
+struct Pr[T, E] {
+  a : Result[T, E]
+  b : Int
+}
+
+fn ri(r : Result[Int, Int]) -> String {
+  match r {
+    Ok(v) => "ok " + v.to_string()
+    Err(e) => "err " + e.to_string()
+  }
+}
+
+fn rs(r : Result[Int, String]) -> String {
+  match r {
+    Ok(v) => "ok " + v.to_string()
+    Err(e) => "err " + e
+  }
+}
+
+fn first(i : Int) -> Result[Int, Int] {
+  for p in [Pr::{ a: Ok(i + 4), b: 1 }] {
+    if i > 0 {
+      return p.a
+    }
+  }
+  [Ok(i)].pop().unwrap_or(Err(0))
+}
+
+/// The half of a `Result` nobody wrote stays open: one value may be read at two types.
+fn values(w : Tally) -> Unit {
+  for r in [Ok(4)] {
+    w.eq("for", ri(r) + ", " + rs(r), "ok 4, ok 4")
+  }
+  for p in [Pr::{ a: Ok(4), b: 1 }] {
+    w.eq("for field", ri(p.a) + ", " + rs(p.a), "ok 4, ok 4")
+  }
+  match Some(Ok(4)) {
+    Some(r) => {
+      let q = r
+      let f = fn() { rs(q) }
+      w.eq("match", ri(q) + ", " + f(), "ok 4, ok 4")
+    }
+    None => ()
+  }
+  w.eq("return", ri(first(1)) + ", " + ri(first(0)), "ok 5, ok 0")
+}
+
+enum Hue {
+  Red
+  Green
+}
+
+val struct Pt {
+  x : Int
+  y : Int
+}
+
+fn add_pt(m : Map[Pt, Tag], k : Pt, v : Tag) -> Unit { m.set(k, v) }
+
+/// The key type of a `Map` made without one, from each way a key is given.
+fn keys(w : Tally) -> Unit {
+  let a = Map([]).copy()
+  a[1] = mk_tag(1)
+  a[300] = mk_tag(2)
+  w.eq("Int, index", sh_tag(uw(a.get(1))) + " " + sh_tag(uw(a.get(300))), sh_tag(mk_tag(1)) + " " + sh_tag(mk_tag(2)))
+  let b = Map::new().copy()
+  b.set((1, 2), mk_str(1))
+  w.eq("tuple, set", uw(b.get((1, 2))) + b.contains((2, 1)).to_string(), mk_str(1) + "false")
+  w.eq("Byte, contains", Map([]).copy().contains(7.to_byte()).to_string(), "false")
+  let c = Map([])
+  c.set(7.to_byte(), mk_str(2))
+  w.eq("Byte", uw(c.get(7.to_byte())), mk_str(2))
+  let d = Map::new().copy()
+  add_pt(d, Pt::{ x: 1, y: 2 }, mk_tag(3))
+  w.eq("struct, argument", sh_tag(uw(d.get(Pt::{ x: 1, y: 2 }))), sh_tag(mk_tag(3)))
+  let e : Map[Int, Tag] = Map([]).copy()
+  e[9] = mk_tag(4)
+  w.eq("annotated copy", sh_tag(uw(e.get(9))), sh_tag(mk_tag(4)))
+  let f = Map([]).copy()
+  f[Green] = mk_str(5)
+  w.eq("enum", uw(f.get(Green)) + f.contains(Red).to_string(), mk_str(5) + "false")
+  let g : Array[(Int, Int)] = Map([]).keys()
+  g.push((3, 4))
+  w.eq("keys", g[0].1.to_string(), "4")
+  let h = Map([(1, None)]).copy()
+  h[1] = Some(mk_str(6))
+  w.eq("known key", uw(uw(h.get(1))), mk_str(6))
+}
+
+fn some(o : Option[Int]) -> String {
+  match o {
+    Some(v) => v.to_string()
+    None => "none"
+  }
+}
+
+fn put_str(c : Channel[String], s : String) -> Unit {
+  let _ = c.send(s)
+}
+
+/// A channel nobody wrote a type for carries `Int` from its first send or receive on,
+/// unless a typed use came before.
+fn chans(world : World, w : Tally) -> Unit {
+  let a = Channel::new(4)
+  let _ = a.send(5)
+  match a.recv() {
+    Some(v) => w.eq("match", "\{v + 1} \{v}", "6 5")
+    None => w.eq("match", "none", "6 5")
+  }
+  let _ = a.try_send(300)
+  let _ = a.send(301)
+  let buf = []
+  w.eq("try_drain", a.try_drain(buf, 1).unwrap_or(0).to_string() + " " + buf[0].to_string(), "1 300")
+  let mut sum = 0
+  a.close()
+  while a.recv() is Some(v) {
+    sum = sum + v
+  }
+  w.eq("while", sum.to_string(), "301")
+  w.eq("closed", a.recv().unwrap_or(7).to_string() + " " + a.try_recv().unwrap_or(None).unwrap_or(8).to_string(), "7 8")
+  let b = Channel::new(1)
+  let read = fn() { some(b.recv()) }
+  let _ = b.send(9)
+  w.eq("receive written first", read(), "9")
+  let c = Channel::new(2)
+  scope(world, fn(s : Scope) -> Unit { spawn(s, fn() -> Unit { let _ = c.send(10) }) })
+  w.eq("two threads", some(c.recv()), "10")
+  let p = (1, Channel::new(1))
+  let _ = p.1.send(11)
+  w.eq("tuple", some(p.1.recv()), "11")
+  let _ = p.1.send(12)
+  w.eq("recv_timeout", some(p.1.recv_timeout(1000L).unwrap_or(None)), "12")
+  let mut n = 0
+  for x in [Channel::new(1), Channel::new(1)] {
+    let _ = x.send(13)
+    n = n + x.recv().unwrap_or(0)
+  }
+  w.eq("for", n.to_string(), "26")
+  match Some(Channel::new(1)) {
+    Some(x) => {
+      let y = x
+      let _ = y.send(14)
+      w.eq("alias", some(x.recv()), "14")
+    }
+    None => ()
+  }
+  let d = Channel::new(1)
+  put_str(d, mk_str(7))
+  w.eq("typed use first", d.recv().unwrap_or("none"), mk_str(7))
+  let e = Channel::new(1)
+  let strs : Array[String] = []
+  let _ = e.try_drain(strs, 1)
+  put_str(e, mk_str(8))
+  let _ = e.try_drain(strs, 1)
+  w.eq("typed destination first", strs[0], mk_str(8))
+}

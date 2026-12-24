@@ -1144,6 +1144,7 @@ PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/soundness/run_mutations.sh" "$PIONC" "$OUT
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/inline_pod_enum_payload/run_e2e.sh" "$PIONC"  # shard 0
 # Structs with inline `Option[8B]` fields: `..b` block copies, tag-only tests and escaping reads (`Weak` probes, --profile, ASan/LSan + Wasm32).
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/inline_option_fields/run_e2e.sh" "$PIONC"  # shard 0
+PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/container_elem_types/run_e2e.sh" "$PIONC"  # shard 1
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/diag_compile/run_e2e.sh" "$PIONC"  # shard 0
 # E2E: `[dev-dependencies]` (test-only loading, production exclusion, E_DEV_DEPENDENCY_IMPORT, pion.lock, add --dev/update/remove).
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p_dev_dependencies/run_e2e.sh" "$PIONC"  # shard 0

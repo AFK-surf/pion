@@ -544,6 +544,23 @@ pub struct AnalyzeCapture {
 }
 
 ///|
+/// A name bound to `scrut`, or to the part of it `pat` reads, while a part of its type
+/// is unknown: what a use of the name shows is decided at `scrut` (`tc_refine_src`).
+struct HoleSrc {
+  /// The binding as it is in `EnvScopes.binds[slot]` for as long as it is in scope.
+  mut bind : VarBinding
+  slot : Int
+  /// The unknown part is an element of a container, not the absent half of an `Option` /
+  /// `Result`, which every read converts for itself.
+  elem : Bool
+  scrut : Expr
+  mut scrut_ty : Ty
+  pat : Pattern
+  /// `pat` matches each element of `scrut` (`for`).
+  each : Bool
+}
+
+///|
 pub struct VarBinding {
   name : String
   ty : Ty
@@ -660,6 +677,8 @@ pub struct Env {
   mut region_st : Option[RegionState]
   mut next_mutex_store : MutexStore
   mut mutex_store_returns : Option[MutexReturns]
+  /// The values with an unknown part `return`ed so far from the closure being checked.
+  mut open_rets : Array[Expr]
   /// The `replace_with` callback just checked hands out the old value itself, or a new one.
   mut mutex_takes : Bool
 }
@@ -1000,6 +1019,24 @@ pub struct TypeChecker {
   /// Initializer expressions of pending generic `let` bindings for deferred
   /// relay refinement (`tc_refine_fn_values`) once concrete type args are known.
   mut infer_pending_inits : Map[Int64, Expr]
+  /// `span_idx` of an expression checked as a container with an unknown element
+  /// type (`tc_note_hole`) -> that type; with bit 0 set for what was read out of one.
+  mut hole_tys : Map[Int64, Ty]
+  /// The keys of `hole_tys` whose recorded types `tc_settle_holes` completes.
+  mut open_tys : Array[Int64]
+  /// The names bound in this declaration to (a part of) a value with an unknown part.
+  mut hole_srcs : Array[HoleSrc]
+  /// `span_idx` of a name used while its type had an unknown part -> its `hole_srcs` index,
+  /// or -1 for a nullary variant.
+  mut hole_refs : Map[Int64, Int]
+  /// `span_idx` of a closure -> the values it `return`s that have an unknown part.
+  mut hole_rets : Map[Int64, Array[Expr]]
+  /// Types decided after the expression at `span_idx` was checked, for the second check
+  /// of the declaration, which `late_again` asks for and `late_pass` marks.
+  mut late_tys : Map[Int64, Ty]
+  mut late_again : Bool
+  mut late_pass : Bool
+  mut late_decls : Int
   /// `span_idx` keys of unannotated closure parameters whose inferred type contains
   /// unresolved `TError` holes and may be refined from body usages.
   mut closure_param_refine : Map[Int64, Ty]
@@ -1370,6 +1407,7 @@ fn env_new(ret_ty : Ty, type_params : Array[String]) -> Env {
     region_st: None,
     next_mutex_store: MsNone,
     mutex_store_returns: None,
+    open_rets: [],
     mutex_takes: false,
   }
 }
@@ -1440,6 +1478,7 @@ fn env_new_pooled(
     region_st: None,
     next_mutex_store: MsNone,
     mutex_store_returns: None,
+    open_rets: [],
     mutex_takes: false,
   }
 }
@@ -4284,6 +4323,8 @@ struct ImportedDefaultArgScope {
   closure_infer : Map[Int64, Ty]
   infer_pending : Map[Int64, Bool]
   infer_pending_inits : Map[Int64, Expr]
+  hole_tys : Map[Int64, Ty]
+  open_tys : Array[Int64]
   closure_param_refine : Map[Int64, Ty]
   pending_gcalls : Array[PendingGCall]
   unres_closures : Array[Span]
@@ -4329,6 +4370,8 @@ fn tc_enter_default_arg_scope(
     closure_infer: tc.closure_infer,
     infer_pending: tc.infer_pending,
     infer_pending_inits: tc.infer_pending_inits,
+    hole_tys: tc.hole_tys,
+    open_tys: tc.open_tys,
     closure_param_refine: tc.closure_param_refine,
     pending_gcalls: tc.pending_gcalls,
     unres_closures: tc.unres_closures,
@@ -4366,6 +4409,8 @@ fn tc_enter_default_arg_scope(
       tc.closure_infer = Map([])
       tc.infer_pending = Map([])
       tc.infer_pending_inits = Map([])
+      tc.hole_tys = Map([])
+      tc.open_tys = []
       tc.closure_param_refine = Map([])
       tc.pending_gcalls = []
       tc.unres_closures = []
@@ -4391,6 +4436,7 @@ fn tc_exit_default_arg_scope(tc : TypeChecker, saved : ImportedDefaultArgScope) 
     // diagnostics are preserved and spans never leak into the caller's Pass 3.
     resolve_pending_gcalls(tc)
     resolve_unres_closures(tc)
+    tc_settle_holes(tc)
     tc.expr_tys = saved.expr_tys
     tc.call_targets = saved.call_targets
     tc.resolved_method_calls = saved.resolved_method_calls
@@ -4410,6 +4456,8 @@ fn tc_exit_default_arg_scope(tc : TypeChecker, saved : ImportedDefaultArgScope) 
     tc.closure_infer = saved.closure_infer
     tc.infer_pending = saved.infer_pending
     tc.infer_pending_inits = saved.infer_pending_inits
+    tc.hole_tys = saved.hole_tys
+    tc.open_tys = saved.open_tys
     tc.closure_param_refine = saved.closure_param_refine
     tc.pending_gcalls = saved.pending_gcalls
     tc.unres_closures = saved.unres_closures
@@ -7729,22 +7777,75 @@ fn tc_channel_annotation(tc : TypeChecker, sp : Span, elem : Ty) -> Unit {
 }
 
 ///|
-/// Only a direct receive chain identifies the source of the hole. A bare
-/// None or Err can take its payload from the default without this constraint.
-fn tc_check_recv_default(tc : TypeChecker, env : Env, obj : Expr, res : Ty, sp : Span) -> Unit {
-  let (ch, elem) = match (obj, res) {
-    (EMethodCall(c, "recv", _, _), t) => (c, t)
-    (EMethodCall(c, "try_recv", _, _), TOption(t)) |
-    (EMethodCall(c, "recv_timeout", _, _), TOption(t)) => (c, t)
-    _ => return
-  }
-  if ty_contains_never(elem) || ty_compat(TInt, elem) { return }
-  let untyped = match ch {
-    EIdent(n, _) => match env_lookup(env, n) { Some(v) => v.ty is TChannel(TError); None => false }
-    ECall(EPath("Channel", "new", _), _, _) => true
+/// Whether `ch`, already checked, is a channel nobody wrote an element type for, so that it
+/// carries `Int` only by default (`SPEC.md`, `Channel::new`).
+fn tc_chan_defaulted(tc : TypeChecker, env : Env, ch : Expr) -> Bool {
+  if tc.hole_tys.length() == 0 && tc.hole_srcs.length() == 0 { return false }
+  if tc_hole_ty(tc, ch) is Some(TChannel(TError)) { return true }
+  match ch {
+    EIdent(n, _) =>
+      match env.sc.vars.get(n) {
+        Some(slot) => env.sc.binds[slot].ty is TChannel(TInt) && tc_find_src(tc, env, n) >= 0
+        _ => false
+      }
     _ => false
   }
-  if untyped { tc_channel_annotation(tc, sp, elem) }
+}
+
+///|
+/// The first send or receive on a channel without an element type makes it `Channel[Int]`,
+/// from where it was made on. One made out of reach is completed to `Int` as well
+/// (`tc_settle_holes`), so nothing is reported here.
+fn tc_default_channel(tc : TypeChecker, env : Env, ch : Expr) -> Unit {
+  let _ = tc_refine_fn_values_ex(tc, env, ch, TChannel(TInt), "in a channel without an element type", true)
+}
+
+///|
+/// What storing a value of type `got` in the mutex `obj`, or handing its payload to a callback
+/// that takes `got`, shows of its payload type `elem`: `elem` as it is known from then on.
+fn tc_refine_mutex(tc : TypeChecker, env : Env, obj : Expr, elem : Ty, got : Ty) -> Ty {
+  if !ty_has_unresolved(elem) || got is TError || ty_contains_never(got) || !ty_compat(elem, got) { return elem }
+  let full = ty_fill_unresolved(elem, got)
+  tc_refine_fn_values(tc, env, obj, TMutex(full), "in the value guarded by this mutex")
+  full
+}
+
+///|
+/// `tc_refine_mutex` for the parameter of the callback `fty`.
+fn tc_refine_mutex_param(tc : TypeChecker, env : Env, obj : Expr, elem : Ty, fty : Ty) -> Ty {
+  match fty {
+    TFn(ps, _) if ps.length() == 1 => tc_refine_mutex(tc, env, obj, elem, ps[0])
+    _ => elem
+  }
+}
+
+///|
+/// `payload.unwrap_or(d)`. Directly on a receive from a channel that is `Int` only by
+/// default, a default of another type is told to annotate the channel.
+fn tc_check_unwrap_or(
+  tc : TypeChecker,
+  env : Env,
+  payload : Ty,
+  obj : Expr,
+  args : Array[Expr],
+  expected : Option[Ty],
+  sp : Span,
+  params : Option[Array[Ty]],
+) -> Ty {
+  let open = match obj {
+    EMethodCall(c, "recv", _, _) if payload is TInt && tc_chan_defaulted(tc, env, c) => TError
+    EMethodCall(c, "try_recv", _, _) if payload is TOption(TInt) && tc_chan_defaulted(tc, env, c) => TOption(TError)
+    EMethodCall(c, "recv_timeout", _, _) if payload is TOption(TInt) && tc_chan_defaulted(tc, env, c) => TOption(TError)
+    _ => return check_unwrap_or_arg(tc, env, payload, args, expected, sp, params)
+  }
+  let res = check_unwrap_or_arg(tc, env, open, args, expected, sp, params)
+  if ty_contains_never(res) { return res }
+  if ty_compat(payload, res) { return payload }
+  match (open, res) {
+    (TOption(_), TOption(t)) | (TError, t) => tc_channel_annotation(tc, sp, t)
+    _ => ()
+  }
+  res
 }
 
 ///|
@@ -8210,9 +8311,7 @@ fn check_method_call(
         return TBool
       }
       if method_name == "unwrap_or" {
-        let res = check_unwrap_or_arg(tc, env, inner, args, expected, sp, params)
-        if ty_has_unresolved(inner) { tc_check_recv_default(tc, env, obj, res, sp) }
-        return res
+        return tc_check_unwrap_or(tc, env, inner, obj, args, expected, sp, params)
       }
     }
     TResult(ok, _) => {
@@ -8221,9 +8320,7 @@ fn check_method_call(
         return TBool
       }
       if method_name == "unwrap_or" {
-        let res = check_unwrap_or_arg(tc, env, ok, args, expected, sp, params)
-        if ty_has_unresolved(ok) { tc_check_recv_default(tc, env, obj, res, sp) }
-        return res
+        return tc_check_unwrap_or(tc, env, ok, obj, args, expected, sp, params)
       }
     }
     TString => {
@@ -9907,13 +10004,15 @@ fn check_method_call(
       }
       if method_name == "get" {
         if tc_method_arity(tc, env, recv_ty, method_name, args, sp, tc_method_params1(params, kty), "key") {
-          let _ = check_expr(tc, env, args[0], Some(kty))
+          let ak = check_expr(tc, env, args[0], Some(kty))
+          tc_refine_map_key(tc, env, obj, recv_ty, ak, TError)
         }
         return TOption(vty)
       }
       if method_name == "contains" || method_name == "remove" {
         if tc_method_arity(tc, env, recv_ty, method_name, args, sp, tc_method_params1(params, kty), "key") {
-          let _ = check_expr(tc, env, args[0], Some(kty))
+          let ak = check_expr(tc, env, args[0], Some(kty))
+          tc_refine_map_key(tc, env, obj, recv_ty, ak, TError)
         }
         return if method_name == "contains" { TBool } else { TUnit }
       }
@@ -9930,7 +10029,9 @@ fn check_method_call(
         return TUnit
       }
     }
-    TChannel(elem) => {
+    TChannel(known) => {
+      let elem = if known is TError { TInt } else { known }
+      if known is TError && method_name != "close" && method_name != "try_drain" { tc_default_channel(tc, env, obj) }
       if method_name == "send" || method_name == "try_send" {
         mg_mark_expr_boundary(tc, sp, 0L, 1)
         if args.length() != tc_method_params1(params, elem) {
@@ -9962,11 +10063,15 @@ fn check_method_call(
               None => ()
             }
           }
-          let aty = check_expr(tc, env, arg, Some(elem))
-          if elem is TError && !ty_contains_never(aty) && !ty_compat(TInt, aty) {
-            tc_channel_annotation(tc, expr_span(arg), aty)
-          }
-          if !ty_compat(elem, aty) {
+          let defaulted = elem is TInt && tc_chan_defaulted(tc, env, obj)
+          let aty = check_expr(tc, env, arg, Some(if defaulted { TError } else { elem }))
+          if defaulted {
+            if !ty_contains_never(aty) && !ty_compat(TInt, aty) {
+              tc_channel_annotation(tc, expr_span(arg), aty)
+            } else if aty is TError {
+              tc_refine_fn_values(tc, env, arg, TInt, "in the value sent over a channel of `Int`")
+            }
+          } else if !ty_compat(elem, aty) {
             tc_err(
               tc,
               expr_span(arg),
@@ -10035,8 +10140,30 @@ fn check_method_call(
           let want = [dst_ty, TInt]
           let mut i = 0
           while i < 2 {
-            let aty = check_expr(tc, env, args[i], Some(want[i]))
+            let aty = check_expr(tc, env, args[i], Some(if i == 0 && known is TError { TArray(TError) } else { want[i] }))
+            if i == 0 && known is TError {
+              // A destination of known type is a typed use of the channel.
+              match aty {
+                TArray(e) if !(e is TInt) && !ty_has_unresolved(e) && !ty_contains_never(e) => {
+                  if !check_weak_stays_local(tc, e, sp, "`Channel` cannot carry this type") {
+                    tc_refine_fn_values(tc, env, obj, TChannel(e), "in the receiver of `try_drain`")
+                  }
+                  want[0] = aty
+                }
+                _ => {
+                  tc_default_channel(tc, env, obj)
+                  if ty_compat(want[0], aty) { tc_refine_fn_values(tc, env, args[0], want[0], "in the destination of `try_drain`") }
+                }
+              }
+            }
             if !ty_compat(want[i], aty) {
+              match aty {
+                TArray(e) if i == 0 && tc_chan_defaulted(tc, env, obj) => {
+                  tc_channel_annotation(tc, expr_span(args[i]), e)
+                  return TResult(TInt, TUnit)
+                }
+                _ => ()
+              }
               tc_err(
                 tc,
                 expr_span(args[i]),
@@ -10124,6 +10251,8 @@ fn check_method_call(
         } else if want == 1 {
           let aty = check_expr(tc, env, args[0], Some(elem))
           let _ = check_mutex_value(tc, env, args[0], ty_fill_unresolved(aty, elem))
+          let _ = tc_refine_mutex(tc, env, obj, elem, aty)
+          if method_name == "replace" && ty_compat(elem, aty) { return ty_fill_unresolved(elem, aty) }
           if !ty_compat(elem, aty) {
             tc_err(
               tc,
@@ -10148,6 +10277,9 @@ fn check_method_call(
           check_mutex_arity(tc, env, method_name, args, sp)
         } else {
           let fty = check_mutex_callback(tc, env, args[0], elem, want, store=MsUpdate)
+          let elem = tc_refine_mutex_param(tc, env, obj, elem, fty)
+          let want = TFn([elem], elem)
+          if fty is TFn(_, ret) { let _ = tc_refine_mutex(tc, env, obj, elem, ret) }
           if !ty_compat(want, fty) {
             tc_err(
               tc,
@@ -10173,6 +10305,7 @@ fn check_method_call(
           check_mutex_arity(tc, env, method_name, args, sp)
         } else {
           let fty = check_mutex_callback(tc, env, args[0], elem, want)
+          let elem = tc_refine_mutex_param(tc, env, obj, elem, fty)
           // The caller compares the result with what it expects.
           let ok = tc_callback_ok(
             tc, args[0], TFn([elem], TError), fty, "`Mutex::with_lock` expects a function that takes the guarded value",
@@ -10201,6 +10334,9 @@ fn check_method_call(
           check_mutex_arity(tc, env, method_name, args, sp)
         } else {
           let fty = check_mutex_callback(tc, env, args[0], elem, want, store=MsReplace)
+          let elem = tc_refine_mutex_param(tc, env, obj, elem, fty)
+          let want = TFn([elem], TTuple([elem, expected.unwrap_or(TError)]))
+          if fty is TFn(_, TTuple(rs)) && rs.length() == 2 { let _ = tc_refine_mutex(tc, env, obj, elem, rs[0]) }
           match fty {
             TFn(_, TTuple(rs)) if rs.length() == 2 && ty_compat(want, fty) => {
               if is_send_ty(tc, elem, []) || !(args[0] is EClosure(_, _, _, _)) {

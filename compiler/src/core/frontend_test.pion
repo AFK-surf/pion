@@ -3430,6 +3430,65 @@ test "p29b2_bug8_infer_empty_collection_let" {
 }
 
 ///|
+test "types: a container's element type is known where it is created, or the use is rejected" {
+  // Each use hands its type back to the `[]` / `None` / `Channel::new` it was made from.
+  let ok_src =
+    #|struct Bx[X] { mut v : X }
+    #|fn a() -> ImmArray[String] { [].to_imm().copy() }
+    #|fn b() -> Array[String] { ([], 1).0 }
+    #|fn c() -> Array[String] { Bx::{ v: [] }.v }
+    #|fn d(t : Bool) -> ImmArray[Option[Int]] { (if t { [None] } else { [] }).to_imm() }
+    #|fn e() -> ImmArray[(Int, Option[Int])] { [(3, None)].to_imm() }
+    #|fn f() -> Map[String, Option[Int]] { Map([("k", None)]).copy() }
+    #|fn put(c : Channel[String]) -> Unit { let _ = c.send("x") }
+    #|fn g() -> Unit {
+    #|  let c = Channel::new(1)
+    #|  put(c)
+    #|}
+    #|fn h() -> Int { [].length() + Map([]).keys().length() }
+    #|fn i() -> Array[String] { match Some([]) { Some(z) => z
+    #|  None => ["n"] } }
+    #|fn j(h : Array[Array[Int]]) -> Unit { for z in [[]] { h.push(z) } }
+    #|fn k() -> Array[Option[Int]] { match Some([None]) { Some(z) => z
+    #|  None => [Some(1)] } }
+    #|fn l(m : Map[(Int, Int), String]) -> Unit { m.clear() }
+    #|fn m() -> Unit { let x = Map([]).copy()
+    #|  l(x) }
+    #|fn n(r : Result[Int, Int]) -> Unit { () }
+    #|fn o(r : Result[Int, String]) -> Unit { () }
+    #|fn p() -> Unit { for r in [Ok(4)] { n(r)
+    #|  o(r) } }
+    #|fn q() -> Int { let c = Channel::new(1)
+    #|  let _ = c.send(5)
+    #|  match c.recv() { Some(v) => v + 1
+    #|  None => 0 } }
+  let (ok, json, _) = check_one(ok_src)
+  assert_true(ok, json)
+
+  // The type cannot reach the container, never arrives, or is contradicted. Each cause is
+  // reported once.
+  let bad_src =
+    #|fn a() -> Array[String] { let f = fn() { [] }
+    #|  f() }
+    #|fn b() -> Int { let x = [None].copy()
+    #|  x.length() }
+    #|fn c() -> Unit { let x = [].copy()
+    #|  let y = x[0] + x[1] }
+    #|fn d(a : Array[String]) -> Unit { for x in [[]] { x.push(1)
+    #|  d(x) } }
+    #|fn e() -> Unit { let m = Map([]).copy()
+    #|  m[[1]] = 1 }
+  let (bad_ok, bad_json, ds) = check_one(bad_src)
+  let got : Array[String] = []
+  for d in ds { got.push(d.line.to_string() + " " + d.code) }
+  assert_true(!bad_ok, bad_json)
+  assert_eq(
+    got.join(", "),
+    "2 E_MISSING_TYPE, 3 E_MISSING_TYPE, 6 E_MISSING_TYPE, 8 E_TYPE_MISMATCH, 9 E_MAP_KEY_TYPE, 1 E_MISSING_TYPE",
+  )
+}
+
+///|
 test "p30a_closure_mut_capture_assign_rejected" {
   // P31-A: local non-spawn closures auto-box captured `let mut` variables for shared read/write.
   let ok_assign =
@@ -24382,7 +24441,6 @@ test "e124: closure parameter left with an unresolved element type is E_MISSING_
     "pub fn f() -> Int {\n  let m = Mutex::new([])\n  m.with_lock(fn(_) { 0 })\n}\n",
     "pub fn f() -> Unit {\n  let m = Mutex::new([])\n  m.update(fn(v) { v })\n}\n",
     "pub fn f() -> Unit {\n  let m = Mutex::new([])\n  m.with_lock(fn(v) { v.push(1) })\n}\n",
-    "pub fn f() -> Int {\n  let m = Mutex::new([])\n  m.set([1])\n  m.with_lock(fn(v) { v.length() })\n}\n",
   ]
   for src in bad_cases {
     let (ok_b, json_b, diags_b) = check_one(src)
@@ -24396,8 +24454,9 @@ test "e124: closure parameter left with an unresolved element type is E_MISSING_
     assert_true(n_missing == 1, src + " " + json_b)
     assert_true(str_contains(json_b, "cannot infer concrete parameter type for closure"), json_b)
   }
-  // An annotation, a typed use in the body or a generic call fixes the parameter type.
+  // An annotation, a stored value, a typed use in the body or a generic call fixes the parameter type.
   let ok_cases = [
+    "pub fn f() -> Int {\n  let m = Mutex::new([])\n  m.set([1])\n  m.with_lock(fn(v) { v.length() })\n}\n",
     "fn takes_ints(xs : Array[Int]) -> Int {\n  xs.length()\n}\npub fn f() -> Int {\n  let m = Mutex::new([])\n  m.with_lock(fn(v) { takes_ints(v) })\n}\n",
     "pub fn f() -> Int {\n  let m = Mutex::new([])\n  m.with_lock(fn(v : Array[Int]) -> Int { v.length() })\n}\n",
     "pub fn f() -> Unit {\n  let ch = Channel::new(2)\n  ch.close()\n  debug_assert(ch.recv() == None, \"ok\")\n}\n",
@@ -26518,9 +26577,10 @@ test "Mutex::new([]) takes its element type from a later use with a known type, 
     #|pub fn strong() -> Strong[Array[Int]] { let s = Strong::new([]); return s }
   )
   assert_true(ok, json)
+  let (stored, stored_json, _) = check_one("pub fn f() -> Int { let m = Mutex::new([]); m.set([1]); m.with_lock(fn(v) { v.length() }) }")
+  assert_true(stored, stored_json)
   for src in [
     "pub fn f() -> Int { let m = Mutex::new([]); m.replace_with(fn(v) { ([], v.length()) }) }",
-    "pub fn f() -> Int { let m = Mutex::new([]); m.set([1]); m.with_lock(fn(v) { v.length() }) }",
   ] {
     let (accepted, report, _) = check_one(src)
     assert_true(!accepted && report.contains("E_MISSING_TYPE"), src + "\n" + report)
