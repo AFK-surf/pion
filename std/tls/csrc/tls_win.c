@@ -1562,10 +1562,12 @@ int32_t pion_tls_read_ex(
 
       SECURITY_STATUS ss = DecryptMessage(&c->ctxt, &desc, 0, NULL);
       if (ss == SEC_E_OK || ss == SEC_I_CONTEXT_EXPIRED) {
-        SecBuffer *data_b = NULL;
+        /* Decrypted data is in the second buffer, after the record's header. A
+         * close_notify leaves the input as it was: the first is then still
+         * SECBUFFER_DATA, and holds the alert's own record. */
+        SecBuffer *data_b = bufs[1].BufferType == SECBUFFER_DATA ? &bufs[1] : NULL;
         SecBuffer *extra_b = NULL;
         for (int i = 0; i < 4; i++) {
-          if (bufs[i].BufferType == SECBUFFER_DATA) data_b = &bufs[i];
           if (bufs[i].BufferType == SECBUFFER_EXTRA) extra_b = &bufs[i];
         }
         if (data_b && data_b->cbBuffer > 0) {
