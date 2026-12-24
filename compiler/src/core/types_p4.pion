@@ -401,8 +401,8 @@ fn check_move_expr(
           TError
         }
       }
-      if tc.track_mg_non_send && !is_send_ty_quick(tc, ty) {
-        tc_record_mg_non_send(tc, isp)
+      if tc.track_mg_non_send && !is_send_scalar(ty) {
+        tc_defer_mg_send(tc, isp, ty)
       }
       ty
     }
@@ -5868,6 +5868,7 @@ fn check_package_with_imports_mapped_plan_qt(
     fn_facts: fn_facts_new(),
     has_verify_mut_decl: false,
     alias_call_names: Map([]),
+    owner_names: Map([]),
     impure_into_state: 0,
     verify_into_fns: [],
     unit_stub_fns: Map([]),
@@ -5878,6 +5879,8 @@ fn check_package_with_imports_mapped_plan_qt(
     cur_decl_in_pass3: false,
     cur_decl_has_mg_boundary: false,
     decl_non_send_spans: [],
+    decl_send_spans: [],
+    decl_send_tys: [],
     mg_boundary_decls: Map([]),
     mg_non_send_spans: Map([]),
     mg_boundaries: Map([]),
@@ -7796,6 +7799,7 @@ fn check_package_with_imports_mapped_plan_qt(
   }
 
   tc_collect_alias_call_names(tc, pkg)
+  tc_collect_owner_names(tc, pkg)
   if stop_before_pass3 {
     return CheckedPackage::{ pkg: pkg, tc: tc, diagnostics: tc.diagnostics }
   }
@@ -8226,7 +8230,8 @@ fn tc_check_pass3_and_finish(
                 }
                 pi = pi + 1
               }
-              let body_has_move = f.has_move_or_spawn && (stmts_has_move(fd.body) || params_have_move(fd.params))
+              let body_has_move = f.has_move_or_spawn &&
+                (params_have_move(fd.params) || stmts_track_owner(tc, fd.body, finfo.param_tys, finfo.ret_ty, force_verify_alias))
               env.track_verify_alias = track_verify_alias && !env.in_verify &&
                 (force_verify_alias || body_has_move || stmts_call_alias_name(tc.alias_call_names, fd.body, env.type_bounds.length() > 0))
               env.track_unique = body_has_move || env.track_verify_alias
@@ -8313,8 +8318,8 @@ fn tc_check_pass3_and_finish(
                 }
               }
               tc.cur_fn_key = saved_fn_key
-              tc.cur_send_tparams = saved_send_tparams
               tc_end_decl_mg(tc, fi, di, 0)
+              tc.cur_send_tparams = saved_send_tparams
               env_release(tc, env)
               if tc_end_decl(tc, decl_mark, fd.span) { continue }
             }
@@ -8384,7 +8389,8 @@ fn tc_check_pass3_and_finish(
                     ),
                   )
                 }
-                let ed_has_move = if f.has_move_or_spawn { stmts_has_move(ed.body) } else { false }
+                let ed_has_move = f.has_move_or_spawn &&
+                  stmts_track_owner(tc, ed.body, einfo.param_tys, einfo.ret_ty, force_verify_alias)
                 env.track_verify_alias = track_verify_alias && !env.in_verify &&
                   (force_verify_alias || ed_has_move || stmts_call_alias_name(tc.alias_call_names, ed.body, env.type_bounds.length() > 0))
                 env.track_unique = ed_has_move || env.track_verify_alias
@@ -8542,7 +8548,8 @@ fn tc_check_pass3_and_finish(
                       }
                       pi = pi + 1
                     }
-                    let md_has_move = f.has_move_or_spawn && (stmts_has_move(md.body) || params_have_move(md.params))
+                    let md_has_move = f.has_move_or_spawn &&
+                      (params_have_move(md.params) || stmts_track_owner(tc, md.body, finfo.param_tys, finfo.ret_ty, force_verify_alias))
                     env.track_verify_alias = track_verify_alias && !env.in_verify &&
                       (force_verify_alias || md_has_move || stmts_call_alias_name(tc.alias_call_names, md.body, env.type_bounds.length() > 0))
                     env.track_unique = md_has_move || env.track_verify_alias
@@ -8594,8 +8601,8 @@ fn tc_check_pass3_and_finish(
                       )
                     }
                     tc.cur_fn_key = saved_fn_key
-                    tc.cur_send_tparams = saved_send_tparams
                     tc_end_decl_mg(tc, fi, di, mi)
+                    tc.cur_send_tparams = saved_send_tparams
                     env_release(tc, env)
                     if tc_end_decl(tc, decl_mark, md.span) { continue }
                   }
@@ -8632,7 +8639,8 @@ fn tc_check_pass3_and_finish(
           if !cd.is_thread_local {
             let _ = check_weak_stays_local(tc, cty, cd.span, "top-level `" + cd.name + "` is visible to every thread")
           }
-          let cd_has_move = if f.has_move_or_spawn { expr_has_move(cd.value) } else { false }
+          let cd_has_move = f.has_move_or_spawn && expr_has_move(cd.value) &&
+            (force_verify_alias || ty_mentions_mutex(cty) || expr_may_own(tc.owner_names, cd.value))
           env.track_verify_alias = track_verify_alias && !env.in_verify &&
             (force_verify_alias || cd_has_move || expr_calls_alias_name(tc.alias_call_names, cd.value, env.type_bounds.length() > 0))
           env.track_unique = cd_has_move || env.track_verify_alias
@@ -8681,7 +8689,7 @@ fn tc_check_pass3_and_finish(
             env.record_pir_tys = true
             tc.pir_checked_fns.set(span_idx_intern_base(tc.span_idx, td.span), true)
           }
-          let td_has_move = if f.has_move_or_spawn { stmts_has_move(td.body) } else { false }
+          let td_has_move = f.has_move_or_spawn && stmts_track_owner(tc, td.body, [], TUnit, force_verify_alias)
           env.track_verify_alias = track_verify_alias && !env.in_verify &&
             (force_verify_alias || td_has_move || stmts_call_alias_name(tc.alias_call_names, td.body, env.type_bounds.length() > 0))
           env.track_unique = td_has_move || env.track_verify_alias

@@ -1,0 +1,50 @@
+///|
+/// Which expressions of a declaration with a thread boundary count as not `Send`. The
+/// answer is worked out when the declaration ends (`tc_defer_mg_send`), so each case
+/// here depends on something that is gone, or different, by then.
+
+///|
+/// Whether the argument of the only `ignore(<name>)` in one-line `src` was noted.
+fn mg_noted(cr : CheckedPackage, src : String, name : String) -> Bool {
+  let at = src.index_of("ignore(" + name + ")")
+  assert_true(at >= 0, name)
+  let base = span_idx_lookup_base(cr.tc.span_idx, span_new("s.pion", 1, at + 8))
+  cr.tc.mg_non_send_spans.contains(base)
+}
+
+///|
+test "mg send: the answer given at the end of a declaration is the one its own scope gives" {
+  let src = [
+    "let G : Array[Int] = []; fn touch() -> Unit { G.push(1) }",
+    // Types settled after the expression was first seen.
+    "fn each[A](xs : Array[A], f : (A) -> Unit) -> Unit { for x in xs { f(x) } }",
+    "fn late(w : World, xs : Array[Array[Int]]) -> Unit { each(xs, fn(x1) { ignore(x1) }); each([1], fn(x2) { ignore(x2) }); scope(w, fn(s) { spawn(s, fn() { () }) }) }",
+    "fn later() -> Mutex[Array[Int]] { let m1 = Mutex::new([]); ignore(m1); m1 }",
+    // One name, two bounds.
+    "fn free[T](w : World, t1 : T) -> Unit { ignore(t1); scope(w, fn(s) { spawn(s, fn() { () }) }) }",
+    "fn bound[T : Send](w : World, t2 : T, o2 : Option[T], a2 : Array[T]) -> Unit { ignore(t2); ignore(o2); ignore(a2); scope(w, fn(s) { spawn(s, fn() { () }) }) }",
+    "struct Box[T] { v : T }",
+    "impl[T : Eq + Send] Eq for Box[T] { fn equal(self : Box[T], other : Box[T]) -> Bool { let b1 = self.v; ignore(b1); let _ = Mutex::new([0]); b1 == other.v } }",
+    // A default argument is judged under its callee's bounds, not the caller's.
+    "fn dflt[T : Send](t : T, n : Int = { let q1 : Option[T] = None; ignore(q1); 1 }) -> Int { n }",
+    "fn dfree[T](t : T, n : Int = { let q2 : Option[T] = None; ignore(q2); 1 }) -> Int { n }",
+    "fn call1(w : World) -> Unit { ignore(dflt(1)); scope(w, fn(s) { spawn(s, fn() { () }) }) }",
+    "fn call2[T : Send](w : World, t : T) -> Unit { ignore(dfree(t)); scope(w, fn(s) { spawn(s, fn() { () }) }) }",
+    // Names bound again in an inner scope.
+    "fn inner(w : World, s1 : Array[Int]) -> Unit { { let s1 = 1; ignore(s1) }; { let s1 = [s1]; let s2 = s1; ignore(s2) }; scope(w, fn(s) { spawn(s, fn() { () }) }) }",
+    // No boundary: nothing is kept.
+    "fn quiet(k1 : Array[Int]) -> Unit { ignore(k1) }",
+  ].join(" ")
+  // As `pionc check` does: with types recorded for code generation nothing is noted here.
+  let was = qbe_pir_is_enabled()
+  qbe_set_pir_enabled(false)
+  let cr = check_source_files_full("s", ["s.pion"], [src])
+  qbe_set_pir_enabled(was)
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  assert_true(cr.tc.track_mg_non_send, "a mutable global must be in play")
+  let mut got = ""
+  for name in ["x1", "x2", "m1", "t1", "t2", "o2", "a2", "b1", "q1", "q2", "s1", "s2", "k1"] {
+    if mg_noted(cr, src, name) { got = got + " " + name }
+  }
+  assert_true(got == " x1 t1 a2 q2 s2", got)
+}
