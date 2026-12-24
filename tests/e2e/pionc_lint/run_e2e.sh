@@ -1147,6 +1147,185 @@ if neg_res[1] != 1 or neg_lines != [3, 5]:
 print(f"[PASS] {CODE}: 0 hits in {len(pkgs)} std packages + compiler/src/{{core,cli}}; injected write and mutation caught")
 PYEOF
 
+# 13b. The same rule follows dependency bodies. A warm cache gives lint `.pionstub`s
+#      without bodies and a cold one full bodies: both must report the same lines,
+#      through one and two packages, with two packages of one name told apart, under
+#      `--workspace` too, and never for read-only calls. `net` is
+#      the real std/net.
+DA_X="$TMP_DIR/da_cross"
+mkdir -p "$DA_X/disk" "$DA_X/v1/util" "$DA_X/v2/util" "$DA_X/store" "$DA_X/app"
+wf > "$DA_X/pion.toml" <<'EOF'
+[workspace]
+members = ["disk", "store", "app"]
+EOF
+wf > "$DA_X/disk/pion.toml" <<'EOF'
+[package]
+name = "disk"
+version = "0.1.0"
+EOF
+wf > "$DA_X/disk/lib.pion" <<'EOF'
+pub fn put(w : World, path : String) -> Result[Unit, String] {
+  fs_write(w, path, "x")
+}
+
+pub fn has(w : World, path : String) -> Bool {
+  fs_exists(w, path)
+}
+
+pub fn a() -> Int { 1 }
+
+pub fn b() -> Int { 2 }
+EOF
+for v in v1 v2; do
+  wf > "$DA_X/$v/util/pion.toml" <<EOF
+[package]
+name = "util"
+version = "$([ $v = v1 ] && echo 1.0.0 || echo 2.0.0)"
+EOF
+done
+wf > "$DA_X/v1/util/lib.pion" <<'EOF'
+pub fn touch(w : World, path : String) -> Bool {
+  fs_exists(w, path)
+}
+
+pub fn a() -> Int { 1 }
+
+pub fn b() -> Int { 2 }
+
+pub fn c() -> Int { 3 }
+EOF
+wf > "$DA_X/v2/util/lib.pion" <<'EOF'
+pub fn touch(w : World, path : String) -> Bool {
+  fs_write(w, path, "").is_ok()
+}
+
+pub fn a() -> Int { 1 }
+
+pub fn b() -> Int { 2 }
+
+pub fn c() -> Int { 3 }
+EOF
+wf > "$DA_X/store/pion.toml" <<'EOF'
+[package]
+name = "store"
+version = "0.1.0"
+
+[dependencies]
+disk = { path = "../disk" }
+fs = { std = true }
+EOF
+wf > "$DA_X/store/lib.pion" <<'EOF'
+import "disk"
+import "fs"
+
+pub struct Store {
+  dir : String
+}
+
+pub fn open(dir : String) -> Store {
+  Store::{ dir }
+}
+
+fn id_path(dir : String) -> String {
+  dir + "/id"
+}
+
+pub fn Store::save_identity(self : Store, w : World) -> Result[Unit, String] {
+  disk::put(w, id_path(self.dir))
+}
+
+pub fn Store::has_identity(self : Store, w : World) -> Bool {
+  disk::has(w, id_path(self.dir))
+}
+
+pub fn Store::drop_identity(self : Store, w : World) -> Bool {
+  fs::remove_file(w, id_path(self.dir)).is_ok()
+}
+
+pub fn Store::load_identity(self : Store, w : World) -> Bool {
+  match fs::open_read(w, id_path(self.dir)) {
+    Ok(f) => {
+      let got = fs::read(w, f, 16).is_ok()
+      let _ = fs::close(w, f)
+      got
+    }
+    Err(_) => false
+  }
+}
+EOF
+wf > "$DA_X/app/pion.toml" <<'EOF'
+[package]
+name = "app"
+version = "0.1.0"
+
+[dependencies]
+disk = { path = "../disk" }
+store = { path = "../store" }
+old = { path = "../v1/util", package = "util" }
+new = { path = "../v2/util", package = "util" }
+net = { std = true }
+EOF
+wf > "$DA_X/app/lib.pion" <<'EOF'
+import "disk"
+import "new"
+import "old"
+import "store"
+
+pub fn answer(w : World) -> Bool {
+  disk::has(w, ".") && new::a() == old::a() && store::open(".").has_identity(w)
+}
+EOF
+wf > "$DA_X/app/lib_test.pion" <<'EOF'
+import "disk"
+import "net"
+import "new"
+import "old"
+import "store"
+
+test "identity" (w : World) {
+  let s = store::open("/nonexistent-dir")
+  debug_assert(disk::put(w, "/nonexistent-dir/a").is_ok(), "one package away")
+  debug_assert(s.save_identity(w).is_ok(), "two packages away")
+  debug_assert(new::touch(w, "/nonexistent-dir/b"), "writes in version 2")
+  debug_assert(s.drop_identity(w), "a standard library write")
+  debug_assert(old::touch(w, "/nonexistent-dir/b"), "reads in version 1")
+  debug_assert(disk::has(w, "/nonexistent-dir/a"))
+  debug_assert(s.has_identity(w))
+  debug_assert(s.load_identity(w), "opens, reads and closes its own handle")
+}
+
+test "poller" (w : World) {
+  match net::poller_new(w) {
+    Ok(p) => {
+      debug_assert(net::poller_add(w, p, 1, net::EV_READ), "watches a descriptor")
+      debug_assert(net::poller_mod(w, p, 1, net::EV_WRITE), "changes what it watches for")
+      debug_assert(net::poller_del(w, p, 1), "stops watching it")
+      debug_assert(net::poller_wait(w, p, 0) >= 0, "takes the events that are ready")
+      debug_assert(!net::poller_is_closed(p), "reads a flag")
+      debug_assert(net::last_os_error(w) == 0, "reads the last error")
+      net::poller_close(w, p)
+    }
+    Err(_) => ()
+  }
+}
+EOF
+python3 - "$PIONC" "$DA_X" "$TMP_DIR/da_cross_cache" <<'PYEOF'
+import json, os, subprocess, sys
+pionc, root, cache = sys.argv[1:]
+env = dict(os.environ, PION_CACHE_DIR=cache)
+for label, args in [("cold", ["app"]), ("warm", ["app"]), ("workspace", ["--workspace", "."])]:
+    p = subprocess.run([pionc, "lint", "--json", *args], cwd=root, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        diags = json.loads(p.stdout).get("diagnostics", [])
+    except ValueError:
+        sys.exit(f"FAIL: da_cross {label}: non-JSON output (rc={p.returncode}): {p.stdout[:2000]}{p.stderr[:2000]}")
+    got = sorted((os.path.basename(x.get("file", "")), x.get("line"), x.get("code")) for x in diags)
+    want = [("lib_test.pion", n, "L_DEBUG_ASSERT_SIDE_EFFECT") for n in (9, 10, 11, 12, 22, 23, 24, 25)]
+    if p.returncode != 1 or got != want:
+        sys.exit(f"FAIL: da_cross {label}: expected {want}, got {got} (rc={p.returncode}): {p.stdout[:2000]}{p.stderr[:2000]}")
+print("[PASS] L_DEBUG_ASSERT_SIDE_EFFECT follows dependency bodies: cold, warm and --workspace agree")
+PYEOF
+
 # Cross-target `#derive` provider safety when only dependencies declare `[targets]`:
 # 1) Counterexample 1: deleting `import "b"` (wasm32-only Show provider) would break wasm32.
 DERIVE_DEL="$TMP_DIR/derive_targets_del"

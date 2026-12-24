@@ -1556,9 +1556,12 @@ pub fn produce(ch : Channel[Int], n : Int) -> Int {
 Neither the condition nor the message runs in a release build.
 Move changes to outer state and effectful `World` operations such as `fs_write` before the assertion.
 Read-only queries such as `clock_now_ms`, `fs_exists` and `proc::pid_alive` are fine.
-The lint follows local function bodies. A `World` parameter alone does not trigger it.
-Across packages it trusts `mut` parameters and a fixed list of standard-library writes that take `World` first (`fs::write_all`, `fs::remove_file`, `fs::rename`, `fs::close`, `os::env_set`, `proc::start`, `term::make_raw`, ...).
-It can still miss effects hidden behind other imported or `extern "C"` calls.
+The lint follows function bodies, in this package and in path, git and workspace dependencies: `debug_assert(store.save(w, id).is_ok())` is reported when `save` ends in a file write two packages away. A `World` parameter alone does not trigger it.
+For the standard library it trusts `mut` parameters and a fixed list of writes that take `World` first (`fs::write_all`, `fs::remove_file`, `fs::rename`, `fs::close`, `os::env_set`, `proc::start`, `term::make_raw`, ...).
+A dependency's function that opens a file, reads it and closes it counts as a read; in the linted package's own code `fs::read` and `fs::close` always count.
+A dependency's write to memory is reported only when the assertion calls the function directly, the write changes an argument, and nothing but success comes back (`Unit` or `Result[Unit, E]`), so a regex or a parser that fills its own cache stays quiet.
+A trait method on a built-in type (`x.m()`, `Int::m(..)`) named like a built-in mutating method (`push`, `clear`, ...) counts as a write by that name alone, even if its `impl` only reads; what the body of the `impl` writes counts as well.
+It can still miss effects behind `extern "C"` functions, `dyn` or type-parameter methods, callbacks, chains of more than 16 calls, a dependency's private globals, and a dependency's method that changes its receiver and returns a value (`store.next_id()`).
 
 ```pion before
 pub fn consume(xs : Array[Int]) -> Unit {

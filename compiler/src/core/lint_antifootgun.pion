@@ -99,7 +99,7 @@ struct AfLoop {
 
 ///|
 struct AfCtx {
-  da_memo : Map[String, Map[Int, Bool]]
+  da : DaShared
   tc : TypeChecker
   out : Array[Diagnostic]
   /// Lexical scopes: local name -> loop depth of its declaration.
@@ -1487,7 +1487,7 @@ fn af_walk_closure(ctx : AfCtx, params : Array[Param], ret : TypeExpr, body : Ar
     }
     _ => af_unit_ret(ret)
   }
-  af_walk_body(ctx.tc, ctx.out, ctx.reported, params, body, tail_dropped)
+  af_walk_body(ctx.tc, ctx.da, ctx.out, ctx.reported, params, body, tail_dropped)
 }
 
 ///|
@@ -1790,13 +1790,14 @@ fn af_walk_block_ex(ctx : AfCtx, st : AfState, stmts : Array[Stmt], tail_used : 
 ///|
 fn af_walk_body(
   tc : TypeChecker,
+  da : DaShared,
   out : Array[Diagnostic],
   reported : Map[String, Bool],
   params : Array[Param],
   body : Array[Stmt],
   tail_dropped : Bool,
 ) -> Unit {
-  let ctx = AfCtx::{ da_memo: Map([]), tc, out, scopes: [Map([])], loops: [], kills: [], reported }
+  let ctx = AfCtx::{ da, tc, out, scopes: [Map([])], loops: [], kills: [], reported }
   let st = AfState::{ edges: [], live: true }
   for p in params {
     af_declare(ctx, st, p.name)
@@ -1809,38 +1810,125 @@ fn af_walk_body(
 /// return type; a test body passes `TyMissing`).
 fn lint_check_antifootguns(
   tc : TypeChecker,
+  da : DaShared,
   params : Array[Param],
   ret : TypeExpr,
   body : Array[Stmt],
   out : Array[Diagnostic],
 ) -> Unit {
-  af_walk_body(tc, out, Map([]), params, body, af_unit_ret(ret))
+  af_walk_body(tc, da, out, Map([]), params, body, af_unit_ret(ret))
+}
+
+///|
+/// `L_DEBUG_ASSERT_SIDE_EFFECT` state shared by every body of one linted package.
+struct DaShared {
+  /// The linted package's own name.
+  root : String
+  /// Canonical package name -> that package checked from its own source with
+  /// recorded expression types (`None`: no source, or it has errors). A
+  /// `.pionstub` folds bodies to `{ panic() }`, so an imported type checker
+  /// never serves as evidence by itself. Without a hook no body is followed.
+  dep_tc : Option[(String) -> Option[TypeChecker]]
+  /// Canonical package name -> standard-library package name (`fs__1a2b3c4d` ->
+  /// `fs`): only the loader knows which `fs` is the real one.
+  std_names : Map[String, String]
+  /// `<pkg>|<fn>` -> summary; `<pkg>|<fn>|<depth>` for a depth-capped one.
+  memo : Map[String, Map[Int, Bool]]
+}
+
+///|
+fn da_shared_new(
+  tc : TypeChecker, dep_tc : Option[(String) -> Option[TypeChecker]], std_names : Map[String, String],
+) -> DaShared {
+  DaShared::{ root: tc.pkg_name, dep_tc, std_names, memo: Map([]) }
 }
 
 ///|
 /// Positive evidence only. A summary contains -1 for IO/global writes and
 /// the indices of written parameters. Remap each index at every call site:
 /// append(tmp, x) can be harmless even when append writes its first argument.
+/// The value tells IO (`true`: also reading from a stream or handle) from a
+/// write to memory (`false`), which counts less across packages (`da_dep_writes`).
+/// `env.tc` is always the package that declares the body being read.
 struct DaCtx {
   env : PurCtx
   writes : Map[Int, Bool]
-  memo : Map[String, Map[Int, Bool]]
+  shared : DaShared
 }
 
 ///|
-/// Purity's lexical kinds 1 and 2 are local bindings. Reserve 3+i for
-/// parameter i. Top-level lets (including mutable objects) live in consts.
-fn da_write(d : DaCtx, place : Expr) -> Unit {
+/// Purity's lexical kinds 1 and 2 are local bindings. Parameter i is 3 + 2i;
+/// an immutable name for (part of) the object a parameter holds is 4 + 2i, and
+/// for a global or enclosing object -1. Top-level lets (including mutable
+/// objects) live in consts.
+fn da_kind_written(k : Int) -> Int {
+  if k < 0 { -1 } else { (k - 3) / 2 }
+}
+
+///|
+/// Lexical kind of a name bound to the value of `e`.
+fn da_alias_kind(d : DaCtx, e : Expr) -> Int {
+  if e is EMove(x, _) { return da_alias_kind(d, x) }
+  match lint_place_root_ident(e) {
+    Some(n) => {
+      let k = pur_lex_kind(d.env, n)
+      if k >= 3 {
+        4 + da_kind_written(k) * 2
+      } else if k < 0 || (k == 0 && (!d.env.in_fn || d.env.tc.consts.contains(n))) {
+        -1
+      } else {
+        1
+      }
+    }
+    None => 1
+  }
+}
+
+///|
+fn da_bind_pat(d : DaCtx, p : Pattern, kind : Int) -> Unit {
+  pur_bind_pat(d.env, p)
+  if kind == 1 {
+    return
+  }
+  match p {
+    PIdent(n, _) => pur_bind(d.env, n, kind)
+    PVariant(_, _, ps, _, _) | PTuple(ps, _) => {
+      for x in ps {
+        da_bind_pat(d, x, kind)
+      }
+    }
+    _ => ()
+  }
+}
+
+///|
+fn da_bind_cond(d : DaCtx, e : Expr) -> Unit {
+  match e {
+    EIs(x, pat, _) => da_bind_pat(d, pat, da_alias_kind(d, x))
+    EBinary("&&", l, r, _) => {
+      da_bind_cond(d, l)
+      da_bind_cond(d, r)
+    }
+    _ => ()
+  }
+}
+
+///|
+/// Records a write to the object at `place`. Through an alias only IO counts
+/// (`match self.file { Some(f) => fs::read(w, f) }`).
+fn da_write(d : DaCtx, place : Expr, io : Bool) -> Unit {
   match place {
-    EMutArg(x, _) | ENamedArg(_, _, x, _) => da_write(d, x)
+    EMutArg(x, _) | ENamedArg(_, _, x, _) | EMove(x, _) => da_write(d, x, io)
     _ =>
     match lint_place_root_ident(place) {
       Some(n) => {
         let k = pur_lex_kind(d.env, n)
-        if k >= 3 {
-          d.writes.set(k - 3, true)
+        if k < 0 || (k >= 3 && k % 2 == 0) {
+          if io { da_note(d, da_kind_written(k), true) }
+        } else if k >= 3 {
+          da_note(d, da_kind_written(k), io)
         } else if k == 0 && (!d.env.in_fn || d.env.tc.consts.contains(n)) {
-          d.writes.set(-1, true)
+          da_note(d, -1, io)
         }
       }
       None => ()
@@ -1849,75 +1937,288 @@ fn da_write(d : DaCtx, place : Expr) -> Unit {
 }
 
 ///|
-/// Depth is part of the key so a truncated search cannot poison a shorter
-/// path. Even a recursive cycle consumes one level on every edge.
-fn da_fn_mutates(d : DaCtx, key : String, fi : FnInfo) -> Map[Int, Bool] {
+fn da_note(d : DaCtx, i : Int, io : Bool) -> Unit {
+  d.writes.set(i, io || d.writes.get(i) == Some(true))
+}
+
+///|
+/// Depth is part of a capped summary's key so a truncated search cannot
+/// poison a shorter path. Even a recursive cycle consumes one level on every
+/// edge. `tc` declares `fi`: names in its body resolve there, never in the caller.
+fn da_fn_mutates(d : DaCtx, tc : TypeChecker, key : String, fi : FnInfo) -> Map[Int, Bool] {
   let depth = d.env.depth + 1
-  let id = depth.to_string() + ":" + key
-  match d.memo.get(id) {
+  if depth > DA_MAX_DEPTH {
+    d.env.capped = true
+    return Map([])
+  }
+  let id = tc.pkg_name + "|" + key
+  match d.shared.memo.get(id) {
     Some(summary) => return summary
     None => ()
   }
-  let env = pur_ctx_new(d.env.tc, depth, [], true)
-  let child = DaCtx::{ env, writes: Map([]), memo: d.memo }
+  let capped_id = id + "|" + depth.to_string()
+  match d.shared.memo.get(capped_id) {
+    Some(summary) => {
+      d.env.capped = true
+      return summary
+    }
+    None => ()
+  }
+  let env = pur_ctx_new(tc, depth, [], true)
+  let child = DaCtx::{ env, writes: Map([]), shared: d.shared }
   let mut i = 0
   for p in fi.decl.params {
-    pur_bind(env, p.name, 3 + i)
+    pur_bind(env, p.name, 3 + 2 * i)
     if i < fi.param_tys.length() {
       env.ltys.set(p.name, fi.param_tys[i])
     }
     i = i + 1
   }
   da_stmts(child, fi.decl.body)
-  d.memo.set(id, child.writes)
+  if env.capped {
+    d.env.capped = true
+    d.shared.memo.set(capped_id, child.writes)
+  } else {
+    d.shared.memo.set(id, child.writes)
+  }
   child.writes
 }
 
 ///|
+let DA_MAX_DEPTH : Int = 16
+
+///|
+/// The package `alias_name` names in `file` (files of one package may bind the
+/// same alias to different packages).
+fn da_alias_pkg(tc : TypeChecker, alias_name : String, file : String) -> Option[ImportedPkg] {
+  match tc.file_import_aliases.get(file) {
+    Some(als) =>
+    match als.get(alias_name) {
+      Some(canon) =>
+      match tc.imported_pkgs.get(canon) {
+        Some(ip) => return Some(ip)
+        None => ()
+      }
+      None => ()
+    }
+    None => ()
+  }
+  resolve_alias_pkg(tc, alias_name)
+}
+
+///|
+/// Follows `pub use`: the package that defines `sym` and its name there.
+fn da_reexport(ip : ImportedPkg, sym : String) -> (ImportedPkg, String) {
+  match ip.tc.reexports.get(sym) {
+    Some(t) =>
+    match lookup_imported_pkg_transitive(ip.tc, t.pkg) {
+      Some(def) => (def, t.name)
+      None => (ip, sym)
+    }
+    None => (ip, sym)
+  }
+}
+
+///|
+/// `T::m` declared in `tc`'s package, or fn `m`.
+fn da_find_fn(tc : TypeChecker, key : String) -> Option[FnInfo] {
+  match tc.methods.get(key) {
+    Some(fi) => Some(fi)
+    None => tc.fns.get(key)
+  }
+}
+
+///|
+/// Type or trait name `n` as `pkg` itself writes it.
+fn da_name_in(pkg : String, n : String) -> String {
+  if has_qual_sep(n) {
+    let qp = split_qual_name(n)
+    if qp.prefix == pkg { return qp.name }
+  }
+  n
+}
+
+///|
+/// The `impl Trait for ty` method `m` that `tc` sees for a nominal type, when
+/// there is exactly one: declaring package, unique key and signature.
+fn da_find_impl(tc : TypeChecker, ty : String, m : String) -> Option[(String, String, FnInfo)] {
+  let keys = match tc.impls_by_target.get(ty) {
+    Some(ks) => ks
+    None => return None
+  }
+  let mut found : Option[(String, String, FnInfo)] = None
+  for k in keys {
+    match tc.impls.get(k) {
+      Some(ii) =>
+      match ii.methods.get(m) {
+        Some(fi) => {
+          if found is Some(_) { return None }
+          let trait_name = da_name_in(ii.pkg_name, ii.trait_name)
+          let target = da_name_in(ii.pkg_name, ii.target_type)
+          found = Some((ii.pkg_name, trait_name + "::" + target + "::" + m, fi))
+        }
+        None => ()
+      }
+      None => ()
+    }
+  }
+  found
+}
+
+///|
+/// `f() -> Unit` or `-> Result[Unit, E]`: nothing to read but success.
+fn da_returns_nothing(t : Ty) -> Bool {
+  t is TUnit || t is TResult(TUnit, _)
+}
+
+///|
+fn da_takes_world(tc : TypeChecker, fi : FnInfo) -> Bool {
+  for t in fi.param_tys {
+    if tc_no_io_carries_world(tc, t) { return true }
+  }
+  false
+}
+
+///|
+fn da_sees_memory(d : DaCtx, ret : Ty) -> Bool {
+  da_returns_nothing(ret) && (!d.env.in_fn || d.env.tc.pkg_name != d.shared.root)
+}
+
+///|
+/// What the caller learns from the summary of a callee it cannot see into. IO
+/// counts. Memory counts only for an argument, when the assertion itself makes
+/// the call and gets nothing else back: a query (`re.is_match(s) -> Bool`,
+/// `Url::parse(s) -> Result[Url, E]`) that fills a cache, a scratch buffer or a
+/// private global looks exactly like a mutator here, and losing that write in
+/// `--release` changes nothing. A dependency judges its own callees in full.
+fn da_visible(d : DaCtx, all : Map[Int, Bool], ret : Ty) -> Map[Int, Bool] {
+  let memory = da_sees_memory(d, ret)
+  let out : Map[Int, Bool] = Map([])
+  for i in all.keys() {
+    let io = all.get(i) == Some(true)
+    if io || (memory && i >= 0) { out.set(i, io) }
+  }
+  out
+}
+
+///|
+/// Body `key` of another package, from that package's own source. The signature
+/// `fi` (types named as in `tc`) decides whether to read it at all: without a
+/// `World` in any parameter type there is no IO to find.
+fn da_dep_writes(
+  d : DaCtx, tc : TypeChecker, fi : FnInfo, pkg : String, key : String, find : (TypeChecker) -> Option[FnInfo],
+) -> Map[Int, Bool] {
+  if !da_sees_memory(d, fi.ret_ty) && !da_takes_world(tc, fi) {
+    return Map([])
+  }
+  match d.shared.dep_tc {
+    // Cut off here: what was found so far is no complete summary.
+    Some(_) if d.env.depth >= DA_MAX_DEPTH => d.env.capped = true
+    Some(load) =>
+    match load(pkg) {
+      Some(tc) =>
+      match find(tc) {
+        Some(fi) if !fi.is_imported => return da_visible(d, da_fn_mutates(d, tc, key, fi), fi.ret_ty)
+        _ => ()
+      }
+      None => ()
+    }
+    _ => ()
+  }
+  Map([])
+}
+
+///|
+/// Applies a callee's summary and `mut` parameters to the arguments here.
+fn da_apply(
+  d : DaCtx, writes : Map[Int, Bool], fi : FnInfo, recv : Option[Expr], args : Array[Expr], sp : Span,
+) -> Unit {
+  match writes.get(-1) {
+    Some(io) => da_note(d, -1, io)
+    None => ()
+  }
+  let order = tc_call_arg_order_get(d.env.tc, sp)
+  let offset = if recv is Some(_) { 1 } else { 0 }
+  let mut i = 0
+  for p in fi.decl.params {
+    if p.is_mut || writes.contains(i) {
+      let io = writes.get(i) == Some(true)
+      if i < offset {
+        match recv { Some(x) => da_write(d, x, io); None => () }
+      } else {
+        let j = lb_raw_arg_index(order, i - offset, args.length())
+        if j >= 0 && j < args.length() {
+          da_write(d, args[j], io)
+        }
+      }
+    }
+    i = i + 1
+  }
+}
+
+///|
+/// Call of fn or method `key` declared in `tc`'s package. World grants
+/// permission, not evidence of a write: evidence is a `mut` parameter, a known
+/// standard-library write, or a body that writes.
 fn da_call(
   d : DaCtx,
   tc : TypeChecker,
   key : String,
-  local : Bool,
   recv : Option[Expr],
   args : Array[Expr],
   sp : Span,
 ) -> Unit {
-  let info = match tc.methods.get(key) {
-    Some(fi) => Some(fi)
-    None => tc.fns.get(key)
-  }
-  match info {
+  let local = tc.pkg_name == d.env.tc.pkg_name
+  match da_find_fn(tc, key) {
     Some(fi) => {
-      // World grants permission, not evidence of a write. Follow local
-      // bodies; across package boundaries use mut parameters and the
-      // standard library's known writes (`da_is_std_world_write`).
-      let writes : Map[Int, Bool] = if local && !fi.is_imported && d.env.depth < 16 {
-        da_fn_mutates(d, key, fi)
-      } else {
-        Map([])
-      }
-      if writes.contains(-1) || (!local && da_is_std_world_write(tc, key, fi)) {
-        d.writes.set(-1, true)
-      }
-      let order = tc_call_arg_order_get(d.env.tc, sp)
-      let offset = if recv is Some(_) { 1 } else { 0 }
-      let mut i = 0
-      for p in fi.decl.params {
-        if p.is_mut || writes.contains(i) {
-          if i < offset {
-            match recv { Some(x) => da_write(d, x); None => () }
-          } else {
-            let j = lb_raw_arg_index(order, i - offset, args.length())
-            if j >= 0 && j < args.length() {
-              da_write(d, args[j])
-            }
-          }
+      let known = if tc.pkg_name == d.shared.root { None } else { da_std_world_write(d.shared.std_names.get(tc.pkg_name).unwrap_or(""), key, fi) }
+      let writes : Map[Int, Bool] = match known {
+        // The linted package's own code gets no benefit of the doubt.
+        Some(i) => Map([(if d.env.tc.pkg_name == d.shared.root { -1 } else { i }, true)])
+        None =>
+        if local {
+          if fi.is_imported { Map([]) } else { da_fn_mutates(d, tc, key, fi) }
+        } else if (pur_fn_flags(tc, key, 0) & PUR_P) != 0 {
+          // Proven pure (a stub carries the marks): no source needed.
+          Map([])
+        } else {
+          da_dep_writes(d, tc, fi, tc.pkg_name, key, fn(dep : TypeChecker) { da_find_fn(dep, key) })
         }
-        i = i + 1
       }
+      da_apply(d, writes, fi, recv, args, sp)
     }
     // Explicit mut arguments are visited even for an opaque callee.
+    None => ()
+  }
+}
+
+///|
+/// Call of method `m` on nominal type `ty` (as `d.env.tc` names it):
+/// inherent, else the one `impl` that declares it.
+fn da_type_call(d : DaCtx, ty : String, m : String, recv : Option[Expr], args : Array[Expr], sp : Span) -> Unit {
+  match pur_type_owner(d.env, ty) {
+    Some((owner, name, _)) =>
+    if owner.methods.contains(name + "::" + m) {
+      da_call(d, owner, name + "::" + m, recv, args, sp)
+      return
+    }
+    None => ()
+  }
+  match da_find_impl(d.env.tc, ty, m) {
+    Some((pkg, key, fi)) => {
+      let writes = if pkg == d.env.tc.pkg_name {
+        da_fn_mutates(d, d.env.tc, key, fi)
+      } else {
+        let target = da_name_in(pkg, ty)
+        da_dep_writes(d, d.env.tc, fi, pkg, key, fn(dep : TypeChecker) {
+          match da_find_impl(dep, target, m) {
+            Some((p, k, dfi)) if p == pkg && k == key => Some(dfi)
+            _ => None
+          }
+        })
+      }
+      da_apply(d, writes, fi, recv, args, sp)
+    }
     None => ()
   }
 }
@@ -1928,22 +2229,29 @@ fn da_call(
 /// Their bodies sit behind `extern "C"` calls (and behind `.pionstub` folding),
 /// so the only evidence across the package boundary is this list: a function
 /// counts only when it lives in the named package and takes `World` first.
-fn da_is_std_world_write(tc : TypeChecker, key : String, fi : FnInfo) -> Bool {
+/// The answer is the summary entry it sets: -1, or 1 for a call that only moves
+/// or ends the handle it is given, which is nobody else's business when the
+/// dependency function that calls it opened that handle itself (open, read, close).
+fn da_std_world_write(pkg : String, key : String, fi : FnInfo) -> Option[Int] {
   if fi.param_tys.length() == 0 || !(fi.param_tys[0] is TWorld) {
-    return false
+    return None
   }
-  match tc.pkg_name {
+  if pkg == "fs" && pur_str_in(key, [
+    "seek", "read", "read_into", "read_line", "scan_line", "close", "dir_close", "unlock",
+  ]) {
+    return Some(1)
+  }
+  let writes = match pkg {
     "fs" =>
     pur_str_in(key, [
-      "write_at", "write_all", "write_str", "set_len", "seek", "read", "read_into", "read_line", "scan_line",
-      "close", "dir_close", "create", "create_new", "create_dir", "create_dir_mode", "create_dir_all",
+      "write_at", "write_all", "write_str", "set_len", "create", "create_new", "create_dir", "create_dir_mode", "create_dir_all",
       "create_temp", "create_temp_dir", "remove_dir", "remove_file", "remove_all", "copy_file",
       "copy_file_exclusive", "copy_all", "move_path", "rename", "rename_noreplace", "rename_exchange",
       "symlink", "symlink_file", "symlink_dir", "hard_link", "reflink", "file_reflink", "set_times",
       "set_times_nofollow", "file_set_times", "set_times_ns", "set_times_nofollow_ns", "file_set_times_ns",
       "utimes_nofollow_now", "set_permissions", "file_set_permissions", "write_file", "write_atomic",
       "atomic_create", "atomic_commit", "atomic_abort", "lock", "lock_shared", "try_lock", "try_lock_shared",
-      "lock_whole", "try_lock_whole", "try_lock_shared_whole", "unlock", "dir_create_dir", "dir_remove_file",
+      "lock_whole", "try_lock_whole", "try_lock_shared_whole", "dir_create_dir", "dir_remove_file",
       "dir_remove_dir", "dir_rename", "dir_rename_noreplace", "dir_hard_link", "dir_reflink_file",
       "dir_utimes_now", "dir_set_permissions",
     ])
@@ -1964,6 +2272,7 @@ fn da_is_std_world_write(tc : TypeChecker, key : String, fi : FnInfo) -> Bool {
     "term" => pur_str_in(key, ["make_raw", "restore", "enable_vt_output"])
     _ => false
   }
+  if writes { Some(-1) } else { None }
 }
 
 ///|
@@ -1974,12 +2283,26 @@ fn da_is_readonly_world_prim(n : String) -> Bool {
     "fs_read" | "fs_read_if_exists" | "fs_read_bytes" | "fs_read_bytes_if_exists"
     | "fs_mtime_ms" | "fs_exists" | "fs_is_dir" | "fs_list_dir" | "fs_size" | "fs_lstat"
     | "fs_readlink" | "fs_read_range_nofollow" | "clock_now_ms" | "env_get" | "args_get"
-    | "world_args" | "world_argc" | "world_argv" | "tcp_local_port" => true
+    | "world_args" | "world_argc" | "world_argv" | "tcp_local_port" | "net_last_errno" => true
     _ => false
   }
 }
 
 ///|
+/// Follows a call of `m` on built-in type `ty` if the type checker chose a trait
+/// method for it (`impl Log for Int`). `ty` is the receiver's type in `x.m()` and
+/// the named one in `Int::m(..)`, never that of an argument.
+fn da_impl_call(d : DaCtx, ty : Option[Ty], m : String, recv : Option[Expr], args : Array[Expr], sp : Span) -> Unit {
+  match (ty, tc_call_target_get(d.env.tc, sp)) {
+    (Some(TParam(_)), _) | (Some(TDynTrait(_)), _) => ()
+    (Some(t), Some(target)) if !starts_with_str(target, "builtin::") => da_type_call(d, ty_base_name(t), m, recv, args, sp)
+    _ => ()
+  }
+}
+
+///|
+/// Built-in methods, by name. An `impl` method on a built-in type that is named
+/// like a write counts as one here too, whatever else its body does.
 fn da_builtin(d : DaCtx, obj : Expr, m : String, args : Array[Expr], offset : Int) -> Unit {
   match pur_ty(d.env, obj) {
     Some(t) => {
@@ -1992,10 +2315,10 @@ fn da_builtin(d : DaCtx, obj : Expr, m : String, args : Array[Expr], offset : In
       if changes {
         if m == "blit_to" {
           if offset < args.length() {
-            da_write(d, args[offset])
+            da_write(d, args[offset], false)
           }
         } else {
-          da_write(d, obj)
+          da_write(d, obj, false)
         }
       }
     }
@@ -2008,50 +2331,59 @@ fn da_expr(d : DaCtx, e : Expr) -> Unit {
   let ctx = d.env
   let tc = ctx.tc
   match e {
-    EMutArg(x, _) => da_write(d, x)
+    EMutArg(x, _) => da_write(d, x, false)
     ECall(EIdent(n, _), args, sp) if !pur_may_be_local(ctx, n) => {
       if !tc.fns.contains(n) && !tc.extern_fns.contains(n) && (is_world_builtin(n) || is_world_rt_prim(n)) {
         if !da_is_readonly_world_prim(n) {
-          d.writes.set(-1, true)
+          da_note(d, -1, true)
         }
       } else {
-        da_call(d, tc, n, true, None, args, sp)
+        da_call(d, tc, n, None, args, sp)
       }
     }
     ECall(EPath(q, m, _), args, sp) => {
       if has_qual_sep(q) {
         let qp = split_qual_name(q)
-        match resolve_alias_pkg(tc, qp.prefix) {
-          Some(ip) => da_call(d, ip.tc, qp.name + "::" + m, false, None, args, sp)
+        match da_alias_pkg(tc, qp.prefix, sp.file) {
+          Some(ip) => {
+            let (def, name) = da_reexport(ip, qp.name)
+            da_type_call(d, def.name + "::" + name, m, None, args, sp)
+          }
           None => ()
         }
       } else {
-        match resolve_alias_pkg(tc, q) {
-          Some(ip) => da_call(d, ip.tc, m, false, None, args, sp)
-          None =>
-          if args.length() > 0 && (tc_builtin_ty_by_name(q) is Some(_)) {
-            da_builtin(d, args[0], m, args, 1)
-          } else {
-            da_call(d, tc, q + "::" + m, true, None, args, sp)
+        match da_alias_pkg(tc, q, sp.file) {
+          Some(ip) => {
+            let (def, name) = da_reexport(ip, m)
+            da_call(d, def.tc, name, None, args, sp)
+          }
+          None => {
+            let named = tc_builtin_ty_by_name(q)
+            if named is None {
+              da_type_call(d, q, m, None, args, sp)
+            } else {
+              if args.length() > 0 {
+                da_builtin(d, args[0], m, args, 1)
+              }
+              da_impl_call(d, named, m, None, args, sp)
+            }
           }
         }
       }
     }
     EMethodCall(obj, m, args, sp) =>
     match pur_ty(ctx, obj) {
-      Some(TStruct(n, _)) | Some(TEnum(n, _)) =>
-      match pur_type_owner(ctx, n) {
-        Some((owner, name, foreign)) =>
-        da_call(d, owner, name + "::" + m, foreign == "", Some(obj), args, sp)
-        None => ()
+      Some(TStruct(n, _)) | Some(TEnum(n, _)) => da_type_call(d, n, m, Some(obj), args, sp)
+      ty => {
+        da_builtin(d, obj, m, args, 0)
+        da_impl_call(d, ty, m, Some(obj), args, sp)
       }
-      _ => da_builtin(d, obj, m, args, 0)
     }
     EBlock(body, _) => da_block(d, body)
     EIf(c, body, el, _) => {
       da_expr(d, c)
       pur_push(ctx)
-      pur_bind_cond(ctx, c)
+      da_bind_cond(d, c)
       da_stmts(d, body)
       pur_pop(ctx)
       match el { Some(x) => da_expr(d, x); None => () }
@@ -2059,9 +2391,10 @@ fn da_expr(d : DaCtx, e : Expr) -> Unit {
     }
     EMatch(x, arms, _) => {
       da_expr(d, x)
+      let kind = da_alias_kind(d, x)
       for arm in arms {
         pur_push(ctx)
-        pur_bind_pat(ctx, arm.pat)
+        da_bind_pat(d, arm.pat, kind)
         match arm.guard_expr { Some(g) => da_expr(d, g); None => () }
         da_expr(d, arm.body)
         pur_pop(ctx)
@@ -2088,9 +2421,9 @@ fn da_stmts(d : DaCtx, body : Array[Stmt]) -> Unit {
   let ctx = d.env
   for s in body {
     match s {
-      SLet(n, _, _, init, _) => {
+      SLet(n, is_mut, _, init, _) => {
         da_expr(d, init)
-        pur_bind(ctx, n, 1)
+        pur_bind(ctx, n, if is_mut { 1 } else { da_alias_kind(d, init) })
       }
       SLetTuple(ns, _, init, _) => {
         da_expr(d, init)
@@ -2099,7 +2432,7 @@ fn da_stmts(d : DaCtx, body : Array[Stmt]) -> Unit {
         }
       }
       SAssign(lhs, rhs, _) | SCompoundAssign(_, lhs, rhs, _) => {
-        da_write(d, lhs)
+        da_write(d, lhs, false)
         da_expr(d, lhs)
         da_expr(d, rhs)
       }
@@ -2107,12 +2440,12 @@ fn da_stmts(d : DaCtx, body : Array[Stmt]) -> Unit {
       SGuard(c, els, _) => {
         da_expr(d, c)
         da_block(d, els)
-        pur_bind_cond(ctx, c)
+        da_bind_cond(d, c)
       }
       SWhile(c, stmts, _) => {
         da_expr(d, c)
         pur_push(ctx)
-        pur_bind_cond(ctx, c)
+        da_bind_cond(d, c)
         da_stmts(d, stmts)
         pur_pop(ctx)
       }
@@ -2134,9 +2467,10 @@ fn da_stmts(d : DaCtx, body : Array[Stmt]) -> Unit {
       }
       SForIn(k, v, it, stmts, _) => {
         da_expr(d, it)
+        let kind = da_alias_kind(d, it)
         pur_push(ctx)
-        pur_bind(ctx, k, 1)
-        pur_bind(ctx, v, 1)
+        pur_bind(ctx, k, kind)
+        pur_bind(ctx, v, kind)
         da_stmts(d, stmts)
         pur_pop(ctx)
       }
@@ -2149,7 +2483,7 @@ fn da_stmts(d : DaCtx, body : Array[Stmt]) -> Unit {
 ///|
 fn da_check(ctx : AfCtx, cond : Expr, msg : Expr) -> Unit {
   let env = pur_ctx_new(ctx.tc, 0, ctx.scopes, false)
-  let d = DaCtx::{ env, writes: Map([]), memo: ctx.da_memo }
+  let d = DaCtx::{ env, writes: Map([]), shared: ctx.da }
   for e in [cond, msg] {
     da_expr(d, e)
     if d.writes.length() > 0 {

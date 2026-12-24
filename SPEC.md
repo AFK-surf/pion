@@ -3136,9 +3136,17 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
     The fix-it moves the back edge to `Weak[T]` (`Strong::new` + `.downgrade()`).
   - `L_IGNORED_MUST_CHECK` (no edit): an expression statement, or a tail whose value is dropped (a `-> Unit` function / closure body, a loop or `test` body, an `if` without `else`, branches of a dropped `if` / `match`), whose value is must-check: `ch.send(v)` on a receiver of checked type `Channel[T]` (`false`: the channel is closed and `v` was dropped), or any `Result[T, E]` (normally already `E_UNHANDLED_RESULT`). `let _ = <must-check>` and `<must-check> |> ignore` are the explicit discards: the one predicate (`lint_is_must_check_expr`) makes `L_REDUNDANT_DISCARD` skip exactly those, so the two rules are complementary.
   - `L_DEBUG_ASSERT_SIDE_EFFECT` (no edit) reports once when either argument of `debug_assert` writes outer state or performs IO that `--release` skips.
-    It checks assignments, `mut` arguments, built-in mutations and effectful `World` primitives, following same-package calls up to 16 levels.
+    It checks assignments, `mut` arguments, built-in mutations and effectful `World` primitives, following calls up to 16 levels, into the functions and methods of dependency packages (path, git and workspace) too.
     A `World` parameter alone does not imply a write, so read-only queries such as `clock_now_ms`, `fs_exists` and `proc::pid_alive` are allowed.
-    Imported and external calls are checked for `mut` arguments without inferring effects from their bodies.
+    A followed body is read from its own package's source, resolves names there, and may reach further packages through aliases, `pub use`, generic functions and `impl` methods;
+    a call to a known writing function of the standard library counts as IO.
+    `pionc lint` type-checks a dependency's source only when an assertion calls into it and the signature leaves something to find, so a cached package interface and a freshly built one give the same reports.
+    IO found in a dependency always counts, except on a file handle the followed function opened itself.
+    In the linted package's own code it counts on every handle.
+    A memory write found there counts only when it changes an argument, the assertion makes the call directly, and the callee returns `Unit` or `Result[Unit, E]`: a query that fills a cache or a scratch buffer is not a lost side effect.
+    An `impl` method on a built-in type (`x.m()`, `Int::m(..)`) named like a mutating method of the type of its receiver or first argument (`push`, `clear`, ...) counts as a write to it by that name alone, whatever its body does;
+    writes and IO found in its body count as well.
+    Calls without a body to read are checked for `mut` arguments only: `extern` functions, `dyn` and type-parameter methods, a method that several `impl`s of a struct or enum declare, callbacks, and dependencies whose source is missing or does not check.
     Writes to fresh locals, unknown calls and possible traps alone do not count.
   - `L_UNUSED_RESULT` (no edit;
     the fix-it says to assign the value or discard it with `let _ = ...`): an expression statement, or a tail whose value is dropped (the positions of `L_IGNORED_MUST_CHECK`), whose value is dead: its checked type is not `Unit`, `Never`, an error type or unresolved, it is not must-check, and evaluating it is observationally pure, so the statement does nothing.
