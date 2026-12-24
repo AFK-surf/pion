@@ -5428,7 +5428,8 @@ fn drv_ssa_local_ht_has(s : String, lo : Int, hi : Int, h : Int64, plan : DrvSsa
 
 ///|
 /// Rename local symbols outside strings and comments. Confirm Bloom hits
-/// against the original byte range without allocating a substring.
+/// against the original byte range without allocating a substring. Append the
+/// items of the shared literals named there for the first time to `lits`.
 fn drv_ssa_write_renamed(
   sb : StringBuilder,
   s : String,
@@ -5436,8 +5437,10 @@ fn drv_ssa_write_renamed(
   end : Int,
   plan : DrvSsaChunkPlan,
   prefix : String,
+  lits : Array[Int],
+  seen : Map[Int, Bool],
 ) -> Unit {
-  if plan.local_names.length() == 0 {
+  if plan.local_names.length() == 0 && plan.lit_items.length() == 0 {
     if end > start {
       sb.write_substring(s, start, end)
     }
@@ -5494,6 +5497,16 @@ fn drv_ssa_write_renamed(
           }
         }
       }
+      if drv_ssa_starts_with(s, i + 1, j, "pion_str_h") {
+        match plan.lit_items.get(s.slice(i + 1, j)) {
+          Some(item) =>
+            if !seen.contains(item) {
+              seen.set(item, true)
+              lits.push(item)
+            }
+          None => ()
+        }
+      }
       i = j
     } else if c == 34 {
       in_q = true
@@ -5513,13 +5526,15 @@ fn drv_ssa_write_renamed(
 /// Line layout of one unit's QBE SSA and how `drv_ssa_chunk_text` cuts it
 /// into `n_chunks` chunks that QBE compiles in parallel into separate
 /// objects. `kinds`: 0 other, 1 `type`, 2 local data, 3 exported data,
-/// 4 local function, 5 exported function; `local_ht` indexes local names (-1 for an empty slot).
+/// 4 local function, 5 exported function, 6 shared string literal (`lit_items`: name to item);
+/// `local_ht` indexes local names (-1 for an empty slot).
 struct DrvSsaChunkPlan {
   starts : Array[Int]
   ends : Array[Int]
   kinds : Array[Int]
   type_items : Array[Int]
   chunk_items : Array[Array[Int]]
+  lit_items : Map[String, Int]
   n_chunks : Int
   local_ht : Array[Int]
   local_ht_mask : Int
@@ -5537,6 +5552,7 @@ fn drv_ssa_empty_plan() -> DrvSsaChunkPlan {
     kinds: [],
     type_items: [],
     chunk_items: [],
+    lit_items: Map::new(),
     n_chunks: 1,
     local_ht: [],
     local_ht_mask: 0,
@@ -5551,7 +5567,8 @@ fn drv_ssa_empty_plan() -> DrvSsaChunkPlan {
 ///|
 /// Plans the cut of a unit SSA: below `drv_chunk_min_bytes` (or when every
 /// function fits in one chunk) it stays one chunk. Otherwise chunk 0 keeps
-/// every non-function line and `data` item in original order; when `data` is
+/// every non-function line and `data` item in original order, except shared
+/// string literals, which go to each chunk that names them; when `data` is
 /// non-trivial (`>= 64 KiB`) and functions reach `drv_chunk_bytes`, functions
 /// start in chunk 1 so data edits do not shift function chunks. Functions
 /// (both local and exported) are split using content-defined function-name
@@ -5566,6 +5583,7 @@ fn drv_ssa_chunk_plan(ssa : String) -> DrvSsaChunkPlan {
   let kinds : Array[Int] = []
   let fn_hashes : Array[Int] = []
   let type_items : Array[Int] = []
+  let lit_items : Map[String, Int] = Map::new()
   let local_names : Array[String] = []
   let local_hashes : Array[Int64] = []
   let bloom = Array::make(128, 0L)
@@ -5670,6 +5688,10 @@ fn drv_ssa_chunk_plan(ssa : String) -> DrvSsaChunkPlan {
           if kind == 4 || kind == 5 {
             fhash = h64.to_int()
           }
+          if kind == 3 && weak_lnk && drv_ssa_starts_with(ssa, dollar + 1, id_end, "pion_str_h") {
+            kind = 6
+            lit_items.set(ssa.slice(dollar + 1, id_end), starts.length())
+          }
         }
       }
     }
@@ -5686,7 +5708,7 @@ fn drv_ssa_chunk_plan(ssa : String) -> DrvSsaChunkPlan {
   let mut fn_bytes = 0
   let mut i = 0
   while i < kinds.length() {
-    if kinds[i] < 4 {
+    if kinds[i] < 4 || kinds[i] == 6 {
       size0 = size0 + ends[i] - starts[i]
     } else {
       fn_bytes = fn_bytes + ends[i] - starts[i]
@@ -5719,7 +5741,7 @@ fn drv_ssa_chunk_plan(ssa : String) -> DrvSsaChunkPlan {
       }
       chunk_items[cur].push(i)
       csize = csize + ends[i] - starts[i]
-    } else {
+    } else if kinds[i] != 6 {
       chunk_items[0].push(i)
     }
     i = i + 1
@@ -5746,6 +5768,7 @@ fn drv_ssa_chunk_plan(ssa : String) -> DrvSsaChunkPlan {
     kinds,
     type_items,
     chunk_items,
+    lit_items,
     n_chunks: cur + 1,
     local_ht,
     local_ht_mask,
@@ -5762,8 +5785,10 @@ fn drv_ssa_chunk_plan(ssa : String) -> DrvSsaChunkPlan {
 /// start with a copy of the unit's `type` lines. Local `data`/functions,
 /// now referenced from other objects, become `export` under the unit-unique
 /// `prefix` (`pion_pkg_u<8 hex>_`: QBE keeps them hidden on ELF and private
-/// extern on Mach-O), so every definition still exists exactly once. A pure
-/// function of `(ssa, c, prefix)`.
+/// extern on Mach-O), so every definition still exists exactly once. The weak
+/// string literals a chunk names are defined in it, at its end: an object can
+/// only name its own, since `vendor/qbe` gives them local or private names. A
+/// pure function of `(ssa, c, prefix)`.
 fn drv_ssa_chunk_text(ssa : String, plan : DrvSsaChunkPlan, c : Int, prefix : String) -> String {
   if plan.n_chunks <= 1 {
     return ssa
@@ -5787,6 +5812,8 @@ fn drv_ssa_chunk_text(ssa : String, plan : DrvSsaChunkPlan, c : Int, prefix : St
       ti = ti + 1
     }
   }
+  let lits : Array[Int] = []
+  let seen : Map[Int, Bool] = Map::new()
   let mut ii = 0
   while ii < items.length() {
     let idx = items[ii]
@@ -5800,8 +5827,16 @@ fn drv_ssa_chunk_text(ssa : String, plan : DrvSsaChunkPlan, c : Int, prefix : St
       plan.ends[idx],
       plan,
       prefix,
+      lits,
+      seen,
     )
     ii = ii + 1
+  }
+  if lits.length() > 0 && ssa.code_unit_at(ssa.length() - 1) != 10 {
+    sb.write_char('\n')
+  }
+  for idx in lits {
+    sb.write_substring(ssa, plan.starts[idx], plan.ends[idx])
   }
   sb.to_string()
 }

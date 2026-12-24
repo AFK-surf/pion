@@ -3759,6 +3759,11 @@ arm64_macho_finish(FILE *outf)
 			char lbuf[24];
 			int ln = snprintf(lbuf, sizeof lbuf, "l.p.%u", lit_seq++);
 			obj_buf_put(&strtab, lbuf, (size_t)ln + 1);
+		} else if (e->defined && e->is_weak && !e->is_fn && e->name[0] == '_' &&
+		    obj_is_weak_str_name(e->name + 1)) {
+			/* Still coalesced by name, but not kept in the linked image. */
+			obj_buf_put_u8(&strtab, 'l');
+			obj_buf_put(&strtab, e->name + 1, strlen(e->name));
 		} else {
 			obj_buf_put(&strtab, e->name, strlen(e->name) + 1);
 		}

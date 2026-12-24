@@ -1045,6 +1045,7 @@ void pe_emitfin(FILE *);
 #define SHF_WRITE        0x1ULL
 #define SHF_ALLOC        0x2ULL
 #define SHF_EXECINSTR    0x4ULL
+#define SHF_MERGE        0x10ULL
 #define SHF_INFO_LINK    0x40ULL
 #define SHF_TLS          0x400ULL
 #define SHF_EXCLUDE      0x80000000ULL
@@ -1150,6 +1151,7 @@ typedef struct {
 	uint32_t sh_type;
 	uint64_t flags;
 	uint64_t align;
+	uint64_t entsize;        /* ELF SHF_MERGE entry size, else 0 */
 	int      is_nobits;
 	int      has_sym;
 	int      private_literal;
@@ -1183,11 +1185,13 @@ uint32_t obj_fnv1a(const char *);
 uint32_t obj_strtab_add(ObjBuf *, const char *);
 void obj_uleb128(ObjBuf *, uint32_t);
 int obj_is_literal_label(const char *);
+int obj_is_weak_str_name(const char *);
+int obj_is_weak_str(const ObjSym *);
 void obj_emit_ascii_str(ObjBuf *, const char *);
 void obj_coff_encode_name8(const char *, uint8_t[8], ObjBuf *, int);
 void obj_coff_emit_sym(ObjBuf *, int, const uint8_t[8], uint32_t, int32_t, uint16_t, uint8_t, uint8_t);
 void obj_coff_emit_aux_sec(ObjBuf *, int, uint32_t, uint16_t, uint32_t, uint32_t, uint8_t);
-void obj_elf_finish(FILE *, uint16_t, int, int, uint32_t, uint32_t, const ObjSec *, size_t, const ObjSym *, size_t);
+void obj_elf_finish(FILE *, uint16_t, int, int, uint32_t, uint32_t, ObjSec *, size_t, ObjSym *, size_t);
 void obj_coff_finish(FILE *, uint16_t, uint32_t, int, const ObjSec *, size_t, const ObjSym *, size_t);
 
 static inline void
