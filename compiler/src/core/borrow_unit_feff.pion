@@ -231,8 +231,72 @@ pub fn collect_pkg_typed_feff_per_file(
       i = i + 1
     }
   }
+  vflat_peff_append_rows(pkg, tc, include_file, out)
   mg_peff_append_rows(pkg, tc, include_file, out)
   out
+}
+
+///|
+fn vflat_peff_append_rows(
+  pkg : Package,
+  tc : TypeChecker,
+  include_file : Array[Bool],
+  out : Array[Array[String]],
+) -> Unit {
+  let n = pkg.files.length()
+  let mut i = 0
+  while i < n {
+    if include_file.length() == 0 || (i < include_file.length() && include_file[i]) {
+      let fkeys : Array[String] = []
+      let row_map : Map[String, String] = Map([])
+      for decl in pkg.files[i].decls {
+        match decl {
+          DFn(fd) if fd.type_params.length() == 0 => {
+            let fkey = stub_fn_key(fd)
+            if row_map.contains(fkey) { continue }
+            let is_free = fd.receiver_type.length() == 0
+            let fresh = is_free && fn_returns_verify_fresh(tc, fd.name)
+            let mut mask : Int64 = 0L
+            if is_free {
+              let mut pi = 0
+              while pi < fd.params.length() && pi < 63 {
+                if fn_preserves_flat_arg(tc, fd.name, pi) {
+                  mask = mask | (1L << pi.to_int64())
+                }
+                pi = pi + 1
+              }
+            }
+            let vpure = if fd.is_verify && !fd.is_verify_opaque {
+              let fi_opt = if is_free { tc.fns.get(fd.name) } else { tc.methods.get(fkey) }
+              match fi_opt {
+                Some(fi) => verify_fn_is_closed_pure(tc, fkey, fi)
+                None => false
+              }
+            } else {
+              false
+            }
+            if fresh || mask != 0L || vpure {
+              fkeys.push(fkey)
+              row_map.set(
+                fkey,
+                "#vflat " + fkey + "|" + (if fresh { "1" } else { "0" }) + "|" +
+                  mask.to_string() + "|" + (if vpure { "1" } else { "0" }),
+              )
+            }
+          }
+          _ => ()
+        }
+      }
+      sig_sort_strs_fast(fkeys)
+      for fk in fkeys {
+        match row_map.get(fk) {
+          Some(r) => out[i].push(r)
+          None => ()
+        }
+      }
+    }
+    i = i + 1
+  }
 }
 
 ///|
@@ -300,6 +364,7 @@ pub fn collect_pkg_mg_peff_per_file(
     i = i + 1
   }
   if n >= 2 {
+    vflat_peff_append_rows(pkg, tc, include_file, out)
     mg_peff_append_rows(pkg, tc, include_file, out)
   }
   out

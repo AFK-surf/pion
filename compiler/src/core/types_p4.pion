@@ -5788,6 +5788,13 @@ fn check_package_with_imports_mapped_plan_qt(
     eq_cache_stamp: -1,
     eq_comparable_cache: Map([]),
     eq_expansive_cache: Map([]),
+    verify_fresh_fn_cache: Map([]),
+    verify_preserve_arg_cache: Map([]),
+    verify_closed_pure_cache: Map([]),
+    unit_stub_fns: Map([]),
+    cached_vflat_fresh: Map([]),
+    cached_vflat_preserve: Map([]),
+    cached_vflat_pure: Map([]),
     mut_global_exports: if is_stub { parse_mut_global_marks(pkg.files[0].stub_mut_globals) } else { Map([]) },
     mg_unit_hits: Map([]),
     track_mg_tys: !is_stub,
@@ -7903,6 +7910,7 @@ fn tc_check_pass3_and_finish(
 ) -> CheckedPackage {
   // Pass 3: type-check function bodies and constant initializers
   tc.in_pass3 = true
+  tc_seed_unit_stub_vflat(pkg, tc, cached_peff)
   let track_verify_alias = tc_needs_verify_alias_tracking(tc)
   tc.track_mg_non_send = !is_stub && mg_pkg_has_potential_taint(pkg, tc)
   // Dependency-load fast path: non-generic `{ panic() }` / `= panic()` stub
@@ -9363,14 +9371,17 @@ fn check_trait_call_args(
         let paths : Array[Array[Array[String]]] = []
         let noncopy : Array[Bool] = []
         let proven : Array[Bool] = []
+        let arg_tys : Array[Ty] = []
         match recv {
           Some(obj) => {
             places.push(obj)
             let mut_recv = param_is_mut_at(params, 0)
-            let nc = check_bound && (ptys.length() == 0 || !is_verify_copy_ty(tc, ptys[0]))
+            let rty = if ptys.length() > 0 { ptys[0] } else { TError }
+            let nc = check_bound && (ptys.length() == 0 || !is_verify_copy_ty(tc, rty))
             muts.push(mut_recv)
             noncopy.push(nc)
             proven.push(alias_fact(env, facts, 0))
+            arg_tys.push(rty)
             paths.push(if check_bound && !mut_recv && !nc { [] } else { alias_paths_for_arg(tc, obj, true) })
           }
           None => ()
@@ -9381,7 +9392,8 @@ fn check_trait_call_args(
             match args[raw] { ENamedArg(_, _, inner, _) => inner; e => e }
           } else { EUnit(sp) }
           let is_mut = param_is_mut_at(params, pk)
-          let nc = check_bound && (pk >= ptys.length() || !is_verify_copy_ty(tc, ptys[pk]))
+          let pty = if pk < ptys.length() { ptys[pk] } else { TError }
+          let nc = check_bound && (pk >= ptys.length() || !is_verify_copy_ty(tc, pty))
           let path = if check_bound && !is_mut && !nc { [] } else if raw >= 0 {
             alias_paths_for_arg(tc, arg, true)
           } else {
@@ -9394,6 +9406,7 @@ fn check_trait_call_args(
           muts.push(is_mut)
           paths.push(path)
           noncopy.push(nc)
+          arg_tys.push(pty)
           proven.push(alias_fact(env, facts, pk) ||
             (raw < 0 && path.length() == 1 && alias_path_unique(env, path[0])))
         }
@@ -9401,7 +9414,7 @@ fn check_trait_call_args(
         check_mut_call_aliasing(tc, places, muts, paths, name)
         if check_bound {
           if tc.diagnostics.length() == mark {
-            check_verify_shared_args(tc, env, places, muts, paths, noncopy, proven, name)
+            check_verify_shared_args(tc, env, places, muts, paths, noncopy, proven, arg_tys, name)
           }
           alias_invalidate_args(env, places, facts)
         }
