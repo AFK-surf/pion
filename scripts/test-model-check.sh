@@ -62,7 +62,7 @@ run_case() {
         # Keep libc calls as calls. GenMC 0.17 cannot promote some of the
         # intrinsics emitted for the runtime's opaque allocations.
         mkdir "$WORK/$name"
-        (cd "$WORK/$name" && run_timeout 45 "$GENMC" --rc11 --disable-estimation --check-liveness -- "$@" \
+        (cd "$WORK/$name" && run_timeout 45 "$GENMC" --rc11 --disable-estimation --check-liveness ${genmc_opts:-} -- "$@" \
             -fno-builtin -D__GENMC__ "$file") > "$log" 2>&1 || status=$?
     else
         "${CC:-cc}" "$@" -DPION_MC_STRESS -O1 -g -fsanitize=thread \
@@ -90,7 +90,7 @@ run_case() {
             fi
         fi
     elif [ "$engine" = genmc ]; then
-        if [ "$status" -eq 0 ] || ! grep -Eiq 'assertion violation|safety violation|liveness violation|data race|non-atomic race|deadlock' "$log"; then
+        if [ "$status" -eq 0 ] || ! grep -Eiq 'assertion violation|safety violation|liveness violation|data race|non-atomic race|freed memory|deadlock' "$log"; then
             cat "$log" >&2
             echo "$name: expected a model-check violation, got $status" >&2
             exit 1
@@ -108,7 +108,7 @@ run_case() {
     fi
     printf '%s: %s (status %s)\n' "$name" "$([ "$mutant" = 0 ] && echo pass || echo rejected)" "$status"
     if [ "$mutant" -ne 0 ]; then
-        grep -Eim1 'assertion violation|Assertion|safety violation|liveness violation|data race|non-atomic race|mutex reentry|deadlock' "$log" || :
+        grep -Eim1 'assertion violation|Assertion|safety violation|liveness violation|data race|non-atomic race|freed memory|mutex reentry|deadlock' "$log" || :
     fi
 }
 
@@ -137,6 +137,16 @@ check_drain() {
     run_case channel-drain-cap-2 mc_channel 0 -DPION_TP_CACHE=0 -DMC_DRAIN -DMC_CAPACITY=2
     run_case mutant-4 mc_channel 4 -DPION_TP_CACHE=0 -DMC_DRAIN -DMC_CAPACITY=2
 }
+check_slab() {
+    # Inlining the slab paths into one function keeps LLVM busy for minutes
+    # before the check starts; it takes under a second without.
+    genmc_opts=--disable-function-inliner
+    set -- -UPION_TEST_NO_SLAB -DPION_TP_CACHE=0
+    run_case slab-bump mc_slab 0 "$@"
+    run_case slab-full mc_slab 0 "$@" -DMC_FULL_PAGE
+    run_case mutant-5 mc_slab 5 "$@" -DMC_FULL_PAGE
+    run_case mutant-6 mc_slab 6 "$@"
+}
 
 # Run independent suites concurrently and collect every status before
 # cleaning their files. Each GenMC case writes its IR to a private directory.
@@ -145,13 +155,15 @@ check_rc > "$WORK/rc-suite" 2>&1 & rc_pid=$!
 check_mutex > "$WORK/mutex-suite" 2>&1 & mutex_pid=$!
 check_channel > "$WORK/channel-suite" 2>&1 & channel_pid=$!
 check_drain > "$WORK/drain-suite" 2>&1 & drain_pid=$!
+check_slab > "$WORK/slab-suite" 2>&1 & slab_pid=$!
 failed=0
 wait "$enter_pid" || failed=1
 wait "$rc_pid" || failed=1
 wait "$mutex_pid" || failed=1
 wait "$channel_pid" || failed=1
 wait "$drain_pid" || failed=1
-cat "$WORK/enter-suite" "$WORK/rc-suite" "$WORK/mutex-suite" "$WORK/channel-suite" "$WORK/drain-suite"
+wait "$slab_pid" || failed=1
+cat "$WORK/enter-suite" "$WORK/rc-suite" "$WORK/mutex-suite" "$WORK/channel-suite" "$WORK/drain-suite" "$WORK/slab-suite"
 [ "$failed" -eq 0 ] || exit 1
 
 git -C "$ROOT_DIR" status --porcelain=v1 --untracked-files=all --ignored > "$WORK/after"

@@ -14166,7 +14166,7 @@ static void test_slab_dirty_skip_and_readvise(void) {
     /* Trim 4: unhide alone (with NO stage/free on page) must set PION_SLAB_DIRTY
      * so the subsequent trim re-advises untouched free granules of page.
      * Drain all 3 remaining slots of the 4-slot local_free batch after unhide
-     * so pion_slab_stage_tls stages zero slots from page. */
+     * so pion_slab_put_back gathers zero slots from page. */
     void *held[24];
     int n_held = 0;
     while (pion_test_slab_advised_granules() > adv0 && n_held < 24) {
@@ -14257,7 +14257,7 @@ static void test_slab_stage_preserves_lifo(void) {
     void *want1 = on_page[2];
     /* Keep one live slot in every 4 KiB granule touched by on_page[] so
      * pion_slab_advise_page() hides nothing (its keep rebuild reverses
-     * page->head) and only pion_slab_stage() orders the >256-slot run. */
+     * page->head) and only pion_slab_gather() orders the >256-slot run. */
     unsigned char keep[N];
     memset(keep, 0, sizeof(keep));
     uint32_t g1 = (uint32_t)(((uintptr_t)on_page[1] - sizeof(PionHeader) - target) >> 12);
@@ -14293,6 +14293,190 @@ static void test_slab_stage_preserves_lifo(void) {
     free(on_page);
     pion_rt_trim();
     printf("[PASS] slab_stage_preserves_lifo (run=%d)\n", free_run);
+}
+
+#ifdef PION_TEST_SCOPE_REAP_HOOK
+extern _Atomic(size_t) pion_test_slab_locks, pion_test_slab_segs;
+
+static int trim_thread_ptr_cmp(const void *a, const void *b) {
+    uintptr_t x = *(const uintptr_t *)a, y = *(const uintptr_t *)b;
+    return (x > y) - (x < y);
+}
+
+/* pion_rt_trim_thread() after n blocks of three size classes are freed: one segment per page however the frees interleave, the slab
+ * lock taken once plus once per 128 segments, and every slot back exactly
+ * once. Blocks are freed in the order they came, or shuffled (nearly one run
+ * per slot). */
+static void trim_thread_coalesce(int n, int shuffle) {
+    static const uint32_t payload[3] = {8u, 40u, 232u};
+    void **o = (void **)malloc((size_t)n * sizeof(void *));
+    uintptr_t *pg = (uintptr_t *)malloc((size_t)n * sizeof(uintptr_t));
+    assert(o && pg);
+    int64_t st0[10] = {0}, st1[10] = {0};
+    pion_rt_trim_thread();
+    pion_rt_trim();
+    pion_rt_allocator_stats(st0, 10);
+    size_t npages = 0, mapped = 0;
+    for (int round = 0; round < 2; round++) {
+        for (int i = 0; i < n; i++) {
+            o[i] = pion_alloc_uninit(payload[i % 3], PION_TAG_STRUCT, NULL);
+            subpage_fill(o[i], payload[i % 3], 0x7100u + (uint64_t)i);
+        }
+        /* A slot lost in round 0 would take a new page in round 1, and one put
+         * back twice would be handed out twice. */
+        size_t now_mapped = pion_test_slab_vm_page_count();
+        assert(round == 0 || now_mapped <= mapped);
+        mapped = now_mapped;
+        for (int i = 0; i < n; i++) subpage_check(o[i], payload[i % 3], 0x7100u + (uint64_t)i);
+        for (int i = 0; i < n; i++) pg[i] = (uintptr_t)o[i] >> 16;
+        qsort(pg, (size_t)n, sizeof(pg[0]), trim_thread_ptr_cmp);
+        npages = 1;
+        for (int i = 1; i < n; i++) npages += pg[i] != pg[i - 1];
+        /* What the refills left in the free lists goes back first. */
+        pion_rt_trim_thread();
+        uint64_t rng = 0x9E3779B97F4A7C15ull;
+        for (int i = n - 1; shuffle && i > 0; i--) {
+            rng = rng * 6364136223846793005ull + 1442695040888963407ull;
+            int j = (int)((rng >> 33) % (uint64_t)(i + 1));
+            void *t = o[i];
+            o[i] = o[j];
+            o[j] = t;
+        }
+        for (int i = 0; i < n; i++) pion_rc_dec(o[i]);
+        size_t segs = atomic_load(&pion_test_slab_segs), locks = atomic_load(&pion_test_slab_locks);
+        pion_rt_trim_thread();
+        segs = atomic_load(&pion_test_slab_segs) - segs;
+        locks = atomic_load(&pion_test_slab_locks) - locks;
+        assert(segs == npages);
+        assert(locks == 1u + npages / 128u);
+    }
+    pion_rt_trim();
+    pion_rt_allocator_stats(st1, 10);
+    assert(st1[9] == st0[9]);
+    assert(st1[0] <= st0[0]);
+    free(pg);
+    free(o);
+    printf("[PASS] slab_trim_thread_coalesce (%d blocks %s: %zu pages)\n",
+           n, shuffle ? "shuffled" : "in order", npages);
+}
+
+static void *g_trim_idle_obj;
+static _Atomic(int) g_trim_idle_step;
+
+static size_t trim_thread_locks(void) {
+    size_t before = atomic_load(&pion_test_slab_locks);
+    pion_rt_trim_thread();
+    return atomic_load(&pion_test_slab_locks) - before;
+}
+
+/* Only one of this thread and the main one runs at a time, so the counts are
+ * exact. */
+static void trim_idle_worker(void *arg) {
+    (void)arg;
+    rt_test_wait_ge(&g_trim_idle_step, 0);
+    /* 2 KiB slots: alone on a fresh page that keeps issuing. */
+    void *o = pion_alloc_uninit(2048u - (uint32_t)sizeof(PionHeader), PION_TAG_STRUCT, NULL);
+    pion_rc_freeze(o);
+    pion_rt_trim_thread();
+    for (int i = 0; i < 100; i++) assert(trim_thread_locks() == 0);
+    g_trim_idle_obj = o;
+    atomic_store_explicit(&g_trim_idle_step, 1, memory_order_release);
+
+    /* The main thread trimmed: answered once, then idle again. */
+    rt_test_wait_ge(&g_trim_idle_step, 2);
+    int64_t st[14] = {0};
+    pion_rt_allocator_stats(st, 14);
+    int64_t pending = st[13];
+    assert(trim_thread_locks() == 1);
+    pion_rt_allocator_stats(st, 14);
+    assert(st[13] == pending - 1);
+    assert(trim_thread_locks() == 0);
+    atomic_store_explicit(&g_trim_idle_step, 3, memory_order_release);
+
+    /* The main thread put the last block of this thread's page back: nothing
+     * is cached here, yet the page has to stop issuing. */
+    rt_test_wait_ge(&g_trim_idle_step, 4);
+    assert(trim_thread_locks() == 1);
+    assert(trim_thread_locks() == 0);
+    atomic_store_explicit(&g_trim_idle_step, 5, memory_order_release);
+    rt_test_wait_ge(&g_trim_idle_step, 6);
+}
+
+/* pion_rt_trim_thread() with nothing to give back takes no lock, and still
+ * does what a trim or another thread's frees left for it to do. */
+static void test_mt_trim_thread_idle(void) {
+    pion_rt_trim();
+    atomic_store(&g_trim_idle_step, -1);
+    void *sc = pion_scope_begin();
+    pion_scope_spawn(sc, trim_idle_worker, NULL);
+    atomic_store_explicit(&g_trim_idle_step, 0, memory_order_release);
+    rt_test_wait_ge(&g_trim_idle_step, 1);
+    pion_rt_trim();
+    atomic_store_explicit(&g_trim_idle_step, 2, memory_order_release);
+    rt_test_wait_ge(&g_trim_idle_step, 3);
+    pion_rc_dec(g_trim_idle_obj);
+    pion_rt_trim_thread();
+    size_t pages = pion_test_slab_vm_page_count();
+    atomic_store_explicit(&g_trim_idle_step, 4, memory_order_release);
+    rt_test_wait_ge(&g_trim_idle_step, 5);
+    pion_rt_trim();
+    assert(pion_test_slab_vm_page_count() < pages);
+    atomic_store_explicit(&g_trim_idle_step, 6, memory_order_release);
+    pion_scope_end(sc);
+    printf("[PASS] mt_trim_thread_idle\n");
+}
+#endif
+
+#ifdef PION_TEST_SCOPE_REAP_HOOK
+static void *g_inbox_objs[32];
+
+static void inbox_worker(void *arg) {
+    (void)arg;
+    /* 256 B slots, more than one page of them: 32 in a row on one page. */
+    void *o[300];
+    int at = 0;
+    for (int i = 0; i < 300; i++) {
+        o[i] = pion_alloc_uninit(232u, PION_TAG_STRUCT, NULL);
+        pion_rc_freeze(o[i]);
+        if (((uintptr_t)o[i] ^ (uintptr_t)o[at]) >= 65536u) at = i;
+        if (i - at == 31) break;
+    }
+    assert(((uintptr_t)o[at + 31] ^ (uintptr_t)o[at]) < 65536u);
+    memcpy(g_inbox_objs, o + at, sizeof(g_inbox_objs));
+}
+
+/* A batch of the remote inbox goes back to its pages under the lock every
+ * allocating thread waits for: one splice for a run of slots of one page. */
+static void test_mt_inbox_runs(void) {
+    pion_rt_trim();
+    void *sc = pion_scope_begin();
+    pion_scope_spawn(sc, inbox_worker, NULL);
+    pion_scope_end(sc);
+    pion_rt_trim(); /* nothing of the class is cached here or in the inbox */
+    for (int i = 0; i < 32; i++) pion_rc_dec(g_inbox_objs[i]);
+    size_t segs = atomic_load(&pion_test_slab_segs);
+    void *o = pion_alloc_uninit(232u, PION_TAG_STRUCT, NULL);
+    segs = atomic_load(&pion_test_slab_segs) - segs;
+    assert(segs == 1);
+    pion_rc_dec(o);
+    printf("[PASS] mt_inbox_runs\n");
+}
+#endif
+
+static void test_slab_trim_thread(void) {
+#ifdef PION_TEST_SCOPE_REAP_HOOK
+    int64_t st[2] = {0};
+    pion_rt_allocator_stats(st, 2);
+    if (st[1] == 65536) {
+        trim_thread_coalesce(300, 1);
+        trim_thread_coalesce(400000, 0);
+        trim_thread_coalesce(400000, 1);
+        test_mt_trim_thread_idle();
+        test_mt_inbox_runs();
+        return;
+    }
+#endif
+    printf("[SKIP] slab_trim_thread\n");
 }
 
 typedef struct {
@@ -15974,6 +16158,7 @@ int main(int argc, char **argv) {
             test_mt_allocator_stats_concurrent_race();
             test_slab_dirty_skip_and_readvise();
             test_slab_stage_preserves_lifo();
+            test_slab_trim_thread();
             test_mt_slab_trim_adversarial_stress();
             return 0;
         } else if (strcmp(argv[i], "--slab-subpage") == 0) {
@@ -15983,6 +16168,7 @@ int main(int argc, char **argv) {
             test_slab_subpage_reclaim();
             test_slab_dirty_skip_and_readvise();
             test_slab_stage_preserves_lifo();
+            test_slab_trim_thread();
             test_slab_mtu_remote();
             return 0;
         } else if (strcmp(argv[i], "--trim-unlocked") == 0) {

@@ -783,6 +783,11 @@ typedef struct PionSlabTLS {
     char *chunk_end;
 #endif
 } PionSlabTLS;
+#ifdef PION_SLAB_VM
+/* Thread exit clears everything from `bump` to the end: page references only. */
+_Static_assert(sizeof(PionSlabTLS) - offsetof(PionSlabTLS, bump) == 3u * PION_SLAB_CLASSES * sizeof(void *),
+               "PionSlabTLS: a field that is not a page reference goes before bump");
+#endif
 
 typedef PionSlabTLS *(*PionSlabFlushFn)(void);
 typedef PionSlabTLS *(*PionSlabTlsOpFn)(PionSlabTLS *);
@@ -844,7 +849,12 @@ static PION_SIZE_SHARED PionSlabTLS *pion_slab_cur(void) {
  * g_slab_vm.remote inbox), so short-lived objects of one thread never fill
  * holes in another thread's long-lived pages. A page whose owner exited is an
  * orphan (owner NULL) that the next thread short of a page adopts whole. All
- * fields but `issued` change only under slab_pages_lock(). */
+ * fields but `issued` change only under slab_pages_lock(), and are read under
+ * it but for one case: a thread reads `issued` and `free_cls` of its own bump
+ * pages without it (pion_slab_bump_idle). Such a page cannot be unmapped: a
+ * trim unmaps a page whose capacity slots are all free, s->bump[cls] is
+ * cleared once capacity slots are issued, and only the owner (here: the
+ * reader) lowers the capacity of an owned page. */
 typedef struct PionSlabPage {
     struct PionSlabPage *next;
     struct PionSlabPage *partial_next; /* owner->advised[cls] link */
@@ -852,7 +862,9 @@ typedef struct PionSlabPage {
     uint16_t capacity; /* Lowered to issued when a page is retired. */
     _Atomic(uint16_t) issued; /* Owned by bump cursor owner (relaxed store); read by trim. */
     /* Low 11 bits: free_seen (slots on head plus hidden ones). High 5 bits:
-     * size class, so ++/-- of free_seen preserve it. */
+     * size class, so adding to free_seen preserves it. Once the page is
+     * listed every write is an atomic store under the lock: the owner loads
+     * it without the lock while this is its bump page. */
     uint16_t free_cls;
     /* Bit k: granule k (4 KiB, or the OS page when larger) of this retired
      * page was handed back to the kernel by pion_rt_trim(); the free slots
@@ -897,6 +909,10 @@ static inline void pion_page_clr_flag(PionSlabPage *p, uintptr_t f) {
 }
 static inline uint32_t pion_page_free(const PionSlabPage *p) { return p->free_cls & 2047u; }
 static inline uint32_t pion_page_cls(const PionSlabPage *p) { return p->free_cls >> 11; }
+/* Under slab_pages_lock(), so load and store need no read-modify-write. */
+static inline void pion_page_add_free(PionSlabPage *p, uint32_t n) {
+    __atomic_store_n(&p->free_cls, (uint16_t)(p->free_cls + n), __ATOMIC_RELAXED);
+}
 /* Offset of a page's first slot: spread over L1 cache sets by class. Class 0
  * starts right after the header; the others keep their 32 B-header offsets,
  * so their slot addresses and capacity match pages without an owner (the
@@ -1004,11 +1020,24 @@ static inline void pion_slab_set_list_next(void *head, void *next) {
     memcpy((char *)head + sizeof(void *), &next, sizeof(next));
 }
 
+#ifdef PION_TEST_SCOPE_REAP_HOOK
+/* slab_pages_lock() calls, and pion_slab_mount() calls. */
+extern _Atomic(size_t) pion_test_slab_locks, pion_test_slab_segs;
+#define PION_TEST_COUNT(n) ((void)atomic_fetch_add_explicit(&(n), 1u, memory_order_relaxed))
+#else
+#define PION_TEST_COUNT(n) ((void)0)
+#endif
 #ifdef _WIN32
-static PION_NOINLINE PION_COLD PION_MINSIZE void slab_pages_lock(void) { AcquireSRWLockExclusive(&g_slab_vm.lock); }
+static PION_NOINLINE PION_COLD PION_MINSIZE void slab_pages_lock(void) {
+    PION_TEST_COUNT(pion_test_slab_locks);
+    AcquireSRWLockExclusive(&g_slab_vm.lock);
+}
 static PION_NOINLINE PION_COLD PION_MINSIZE void slab_pages_unlock(void) { ReleaseSRWLockExclusive(&g_slab_vm.lock); }
 #else
-static PION_NOINLINE PION_COLD PION_MINSIZE void slab_pages_lock(void) { pthread_mutex_lock(&g_slab_vm.lock); }
+static PION_NOINLINE PION_COLD PION_MINSIZE void slab_pages_lock(void) {
+    PION_TEST_COUNT(pion_test_slab_locks);
+    pthread_mutex_lock(&g_slab_vm.lock);
+}
 static PION_NOINLINE PION_COLD PION_MINSIZE void slab_pages_unlock(void) { pthread_mutex_unlock(&g_slab_vm.lock); }
 #endif
 #ifdef PION_SLAB_VM
@@ -1278,38 +1307,177 @@ static PION_NOINLINE PION_COLD PION_MINSIZE_WHOLE void pion_slab_list_page(PionS
     }
 }
 
-/* Under slab_pages_lock(): puts every slot of the given free lists back on
- * its own page's head (one splice per run of slots of one page, yielding
- * after >=256 staged slots when mode & 1) and lists the page for its owner.
- * Touches only slots the lists exclusively own.
- * mode: 0/2 single list, no yield; 1 single list, yield; 3 list-of-lists, yield. */
-static PION_NOINLINE PION_COLD PION_MINSIZE void pion_slab_stage(void *lists, int mode) {
+/* Under slab_pages_lock(): puts a chain of n free slots of one page, from
+ * `first` to the slot at offset `tail`, back on the page's head and lists the
+ * page for its owner. */
+static PION_NOINLINE PION_COLD PION_MINSIZE void pion_slab_mount(void *first, uint32_t tail, uint32_t n) {
+    PION_TEST_COUNT(pion_test_slab_segs);
+    PionSlabPage *page = (void *)((uintptr_t)first & ~(uintptr_t)(PION_SLAB_CHUNK_BYTES - 1u));
+    pion_slab_set_next((char *)page + tail, page->head);
+    page->head = first;
+    pion_page_add_free(page, n);
+    pion_slab_list_page(page);
+}
+
+/* Free slots of one page, gathered without the lock. Lives in the first of
+ * them, whose link it keeps, so gathering allocates nothing; `tail` is the
+ * offset of the last slot of the chain in the page. Segments form a radix
+ * tree on the page number: the low bits pick a root, each level below uses
+ * the next bit. Two pages differ in one of the bits, so a page is at most
+ * (address bits - 22) links from its root (26 with 48-bit addresses)
+ * whatever the order of the frees. */
+typedef struct PionSlabSeg {
+    void *next;
+    uint32_t tail;
+    uint32_t n;
+    struct PionSlabSeg *kid[2];
+} PionSlabSeg;
+_Static_assert(sizeof(PionSlabSeg) <= 32u, "a segment must fit in the smallest slot");
+#ifndef PION_SLAB_SEG_ROOTS
+#define PION_SLAB_SEG_ROOTS 64u
+#endif
+/* Only the roots whose bit is set in used are initialized: most calls hold
+ * slots of a page or two, and neither clear nor scan the rest. */
+typedef struct {
+    uint64_t used;
+    PionSlabSeg *root[PION_SLAB_SEG_ROOTS];
+} PionSlabSegs;
+/* Segments put back per slab_pages_lock() hold. */
+#define PION_SLAB_SEG_YIELD 128u
+
+/* Cuts the leading run of slots of one page off *list, which is not empty:
+ * returns the offset of its last slot in the page, its length in *n. */
+static PION_COLD PION_MINSIZE uint32_t pion_slab_cut_run(void **list, uint32_t *n) {
+    void *slot = *list, *last;
+    uintptr_t addr = (uintptr_t)slot;
+    *n = 0;
+    do {
+        last = slot;
+        slot = pion_slab_get_next(slot);
+        ++*n;
+    } while (((uintptr_t)slot ^ addr) < PION_SLAB_CHUNK_BYTES);
+    *list = slot;
+    return (uint32_t)((uintptr_t)last & (PION_SLAB_CHUNK_BYTES - 1u));
+}
+
+/* Gathers a free list the caller exclusively owns into the segments of
+ * `segs`, one per page. Needs no lock: it reads and writes only free slots
+ * of that list, never a page header (another thread may own the page), and
+ * no page of theirs can be unmapped or advised, since they are issued but
+ * not counted in free_seen. */
+static PION_NOINLINE PION_COLD PION_MINSIZE void pion_slab_gather(PionSlabSegs *segs, void *slot) {
+    while (slot) {
+        uintptr_t addr = (uintptr_t)slot;
+        void *first = slot;
+        uint32_t n, tail = pion_slab_cut_run(&slot, &n);
+        uintptr_t bits = addr / PION_SLAB_CHUNK_BYTES;
+        PionSlabSeg **link = &segs->root[bits % PION_SLAB_SEG_ROOTS], *seg;
+        uint64_t bit = (uint64_t)1u << (bits % PION_SLAB_SEG_ROOTS);
+        if (!(segs->used & bit)) *link = NULL;
+        segs->used |= bit;
+        bits /= PION_SLAB_SEG_ROOTS;
+        while ((seg = *link) != NULL && ((uintptr_t)seg ^ addr) >= PION_SLAB_CHUNK_BYTES) {
+            link = &seg->kid[bits & 1u];
+            bits >>= 1;
+        }
+        if (seg) {
+            /* The run goes in after the segment's own slot. */
+            if (seg->tail == ((uintptr_t)seg & (PION_SLAB_CHUNK_BYTES - 1u))) seg->tail = tail;
+            pion_slab_set_next((char *)first - (addr & (PION_SLAB_CHUNK_BYTES - 1u)) + tail, seg->next);
+            seg->next = first;
+            seg->n += n;
+        } else {
+            seg = first;
+            seg->tail = tail;
+            seg->n = n;
+            seg->kid[0] = seg->kid[1] = NULL;
+            *link = seg;
+        }
+    }
+}
+
+/* Whether every issued slot of s's bump page of cls is back on the page. s's
+ * own thread asks, with or without slab_pages_lock() (see PionSlabPage). */
+static inline int pion_slab_bump_idle(PionSlabTLS *s, uint32_t cls) {
+    PionSlabPage *b = s->bump[cls];
+#if defined(PION_MODEL_CHECK) && MC_MUTANT == 6
+    return b && pion_page_free(b) == atomic_load_explicit(&b->issued, memory_order_relaxed);
+#else
+    return b && (__atomic_load_n(&b->free_cls, __ATOMIC_RELAXED) & 2047u) ==
+                    atomic_load_explicit(&b->issued, memory_order_relaxed);
+#endif
+}
+
+/* Under slab_pages_lock(), yielding it every PION_SLAB_SEG_YIELD segments:
+ * puts the gathered segments back on their pages. A page may change owner
+ * until its segment is mounted, so its owner is read only then. Then the
+ * bump pages of s (if any) that are all free stop issuing, so a trim can
+ * unmap them. */
+static PION_COLD PION_MINSIZE void pion_slab_splice(PionSlabSegs *segs, PionSlabTLS *s) {
     uint32_t n = 0;
-    while (lists) {
-        void *next_list = (mode == 3) ? pion_slab_get_list_next(lists) : NULL;
-        void *slot = lists;
-        while (slot) {
-            uintptr_t addr = (uintptr_t)slot;
-            PionSlabPage *page = (void *)(addr & ~(uintptr_t)(PION_SLAB_CHUNK_BYTES - 1u));
-            void *first = slot, *last;
-            uint16_t count = page->free_cls;
-            do {
-                last = slot;
-                slot = pion_slab_get_next(slot);
-                ++count;
-                ++n;
-            } while (((uintptr_t)slot ^ addr) < PION_SLAB_CHUNK_BYTES);
-            pion_slab_set_next(last, page->head);
-            page->head = first;
-            page->free_cls = count;
-            pion_slab_list_page(page);
-            if ((mode & 1) && n >= 256u) {
-                n = 0;
-                slab_pages_yield();
+    for (uint64_t used = segs->used; used; used &= used - 1u) {
+        PionSlabSeg *seg = segs->root[__builtin_ctzll(used)];
+        while (seg) {
+            PionSlabSeg *kid = seg->kid[0];
+            if (kid) { /* Rotate right: no stack, each link moves once. */
+                seg->kid[0] = kid->kid[1];
+                kid->kid[1] = seg;
+                seg = kid;
+                continue;
+            }
+            kid = seg->kid[1];
+            pion_slab_mount(seg, seg->tail, seg->n);
+            seg = kid;
+            if (++n % PION_SLAB_SEG_YIELD == 0) slab_pages_yield();
+        }
+    }
+    for (uint32_t cls = 0; s && cls < PION_SLAB_CLASSES; ++cls) {
+        if (!pion_slab_bump_idle(s, cls)) continue;
+        PionSlabPage *b = s->bump[cls];
+        b->capacity = (uint16_t)pion_page_free(b); /* == issued */
+        b->owner = (PionSlabTLS *)((uintptr_t)b->owner | PION_SLAB_DIRTY);
+        s->bump[cls] = NULL;
+    }
+}
+
+enum { PION_SLAB_FLUSH, PION_SLAB_EXIT, PION_SLAB_TRIM };
+/* Puts every free slot s (if any) holds back on its page; s's lists are then
+ * empty. Only the thread of s calls it, without the lock: slots are gathered
+ * before the lock is taken (a trim also gathers the remote inbox, and a
+ * thread exit leaves its bump pages issuing for adoption). Returns with the
+ * lock held and the trim epoch plus one as read before any slot went back, or
+ * 0 without having taken the lock when a flush has nothing to do. */
+static PION_NOINLINE PION_COLD PION_MINSIZE uint64_t pion_slab_put_back(PionSlabTLS *s, int why) {
+    PionSlabSegs segs;
+    segs.used = 0;
+    int idle = why == PION_SLAB_FLUSH && !atomic_load_explicit(&s->trim_pending, memory_order_acquire);
+    for (uint32_t cls = 0; cls < PION_SLAB_CLASSES; ++cls) {
+        if (s) {
+            void *loc = s->local_free[cls], *rem = s->remote_head[cls];
+            s->local_free[cls] = NULL;
+            s->remote_head[cls] = NULL;
+            s->remote_count[cls] = 0;
+            if (loc || rem || pion_slab_bump_idle(s, cls)) idle = 0;
+            pion_slab_gather(&segs, loc);
+            pion_slab_gather(&segs, rem);
+        }
+        if (why == PION_SLAB_TRIM) { /* The remote inbox: batches taken off it are the trim's own. */
+            slab_pages_lock();
+            void *batch = atomic_load_explicit(&g_slab_vm.remote[cls], memory_order_relaxed);
+            atomic_store_explicit(&g_slab_vm.remote[cls], NULL, memory_order_relaxed);
+            slab_pages_unlock();
+            while (batch) {
+                void *next = pion_slab_get_list_next(batch); /* gathering overwrites it */
+                pion_slab_gather(&segs, batch);
+                batch = next;
             }
         }
-        lists = next_list;
     }
+    if (idle) return 0;
+    slab_pages_lock();
+    uint64_t ep = atomic_load_explicit(&g_slab_vm.trim_epoch, memory_order_relaxed);
+    pion_slab_splice(&segs, why == PION_SLAB_EXIT ? NULL : s);
+    return ep + 1u;
 }
 
 /* Granule reclaim of slab pages (all under slab_pages_lock()). Slots are
@@ -1457,34 +1625,6 @@ static PION_NOINLINE PION_COLD PION_MINSIZE void pion_slab_list_advised(PionSlab
     }
 }
 
-/* Under slab_pages_lock(): put s's free lists back on their pages.
- * Mode 1 retires empty bump pages for trim. Mode 2 drops all page
- * references on thread exit, leaving unissued slots for adoption. */
-static PION_NOINLINE PION_COLD PION_MINSIZE void pion_slab_stage_tls(PionSlabTLS *s, int mode) {
-    for (uint32_t cls = 0; cls < PION_SLAB_CLASSES; ++cls) {
-        void *loc = s->local_free[cls];
-        s->local_free[cls] = NULL;
-        pion_slab_stage(loc, mode);
-        void *rem = s->remote_head[cls];
-        s->remote_head[cls] = NULL;
-        s->remote_count[cls] = 0;
-        pion_slab_stage(rem, mode);
-        PionSlabPage *b = s->bump[cls];
-        if (mode == 1 && b) {
-            uint16_t issued = atomic_load_explicit(&b->issued, memory_order_relaxed);
-            if (pion_page_free(b) == issued) {
-                b->capacity = issued;
-                b->owner = (PionSlabTLS *)((uintptr_t)b->owner | PION_SLAB_DIRTY);
-                s->bump[cls] = NULL;
-            }
-        } else if (mode == 2) {
-            s->bump[cls] = NULL;
-            atomic_store_explicit(&s->reclaim[cls], NULL, memory_order_relaxed);
-            s->advised[cls] = NULL;
-        }
-    }
-}
-
 /* Page hook (armed by MT, a trim or a thread exit; called by the remote
  * pop hook under slab_pages_lock(), returns with it released): routes the
  * remote inbox of cls back to the pages, then hands out only pages of s: a
@@ -1512,7 +1652,11 @@ static PION_NOINLINE PION_COLD PION_MINSIZE_WHOLE PionHeader *pion_slab_acquire_
                 s->local_free[cls] = pion_slab_get_next(in);
                 return (PionHeader *)in;
             }
-            pion_slab_stage(in, 0);
+            while (in) { /* Other threads wait for the lock: one mount per run, not per slot. */
+                void *first = in;
+                uint32_t n, tail = pion_slab_cut_run(&in, &n);
+                pion_slab_mount(first, tail, n);
+            }
         }
         PionSlabPage *p;
         while ((p = atomic_load_explicit(&s->reclaim[cls], memory_order_relaxed)) != NULL) {
@@ -1527,7 +1671,7 @@ static PION_NOINLINE PION_COLD PION_MINSIZE_WHOLE PionHeader *pion_slab_acquire_
                 for (; n < limit && pion_slab_get_next(tail); ++n) tail = pion_slab_get_next(tail);
                 p->head = pion_slab_get_next(tail);
                 pion_slab_set_next(tail, NULL);
-                p->free_cls = (uint16_t)(p->free_cls - n);
+                pion_page_add_free(p, 0u - n);
             }
             if (!p->head) {
                 atomic_store_explicit(&s->reclaim[cls], p->own_next, memory_order_relaxed);
@@ -1674,18 +1818,26 @@ static PION_NOINLINE PION_COLD PION_MINSIZE void pion_slab_clear_med(PionSlabTLS
 
 static PION_NOINLINE PION_COLD PION_MINSIZE PionSlabTLS *pion_slab_flush_tls_cold(PionSlabTLS *s) {
     pion_slab_clear_med(s);
-    slab_pages_lock();
 #ifdef PION_SLAB_VM
-    /* Free slots go back to s's own pages; nothing enters a shared pool. */
+    /* Free slots go back to s's own pages; nothing enters a shared pool.
+     * Nothing to do, and no lock, when s caches no free slot, no bump page of
+     * s can retire and no trim waits for this thread (one lock hold advances
+     * trim_epoch and sets trim_pending, so seen_trim_epoch is current). The
+     * hooks only let owners reach slots put back on pages: a call that puts
+     * none back leaves them to whoever did. */
+    uint64_t ep = pion_slab_put_back(s, PION_SLAB_FLUSH);
+    if (!ep) return s;
     atomic_store_explicit(&g_slab_vm.remote_pop_fn, pion_slab_pop_remote_cold, memory_order_release);
     atomic_store_explicit(&g_slab_vm.acquire_fn, pion_slab_acquire_cold, memory_order_release);
-    uint64_t ep = atomic_load_explicit(&g_slab_vm.trim_epoch, memory_order_relaxed);
-    pion_slab_stage_tls(s, 1);
-    if (atomic_load_explicit(&g_slab_vm.trim_epoch, memory_order_relaxed) == ep) {
-        s->seen_trim_epoch = ep;
+    /* A trim that ended before the slots went back is answered; one that
+     * ended while the lock was yielded leaves trim_pending for the next
+     * flush. */
+    if (atomic_load_explicit(&g_slab_vm.trim_epoch, memory_order_relaxed) == ep - 1u) {
+        s->seen_trim_epoch = ep - 1u;
         atomic_store_explicit(&s->trim_pending, 0u, memory_order_relaxed);
     }
 #else
+    slab_pages_lock();
     for (uint32_t cls = 0; cls < PION_SLAB_CLASSES; ++cls) {
         void *loc = s->local_free[cls];
         void *rem = s->remote_head[cls];
@@ -1743,10 +1895,12 @@ static PION_NOINLINE PION_COLD PION_MINSIZE PionSlabTLS *pion_slab_cur_checked(v
 static PION_NOINLINE PION_COLD PION_MINSIZE PionSlabTLS *pion_slab_tls_op_cold(PionSlabTLS *s) {
     if (s) {
         pion_slab_clear_med(s);
-        slab_pages_lock();
 #ifdef PION_SLAB_VM
+        (void)pion_slab_put_back(s, PION_SLAB_EXIT);
         atomic_store_explicit(&g_slab_vm.acquire_fn, pion_slab_acquire_cold, memory_order_release);
-        pion_slab_stage_tls(s, 2);
+        /* Drop every page reference (bump, reclaim, advised); unissued slots
+         * stay for adoption. */
+        memset((char *)s + offsetof(PionSlabTLS, bump), 0, sizeof(*s) - offsetof(PionSlabTLS, bump));
         /* Orphan every page of s before s is freed, so no page points at a
          * dead thread, and list it for adoption if it has free, hidden or
          * unissued slots (the next trim unmaps it if it is all free, so live
@@ -1762,6 +1916,7 @@ static PION_NOINLINE PION_COLD PION_MINSIZE PionSlabTLS *pion_slab_tls_op_cold(P
             }
         }
 #else
+        slab_pages_lock();
         for (uint32_t cls = 0; cls < PION_SLAB_CLASSES; ++cls) {
             void *loc = s->local_free[cls];
             void *rem = s->remote_head[cls];
@@ -1787,8 +1942,8 @@ static PION_NOINLINE PION_COLD PION_MINSIZE PionSlabTLS *pion_slab_tls_op_cold(P
             pion_rt_free(s);
             return NULL;
         }
-        memset(s, 0, offsetof(PionSlabTLS, med_free));
 #ifndef PION_SLAB_VM
+        memset(s, 0, offsetof(PionSlabTLS, med_free));
         s->chunk_cur = NULL;
         s->chunk_end = NULL;
 #endif
@@ -1868,7 +2023,9 @@ static PION_NOINLINE PION_COLD PION_MINSIZE_WHOLE PionHeader *pion_slab_alloc_sl
     }
     issued = (uint16_t)(issued + batch);
     atomic_store_explicit(&page->issued, issued, memory_order_relaxed);
+#if !defined(PION_MODEL_CHECK) || MC_MUTANT != 5
     s->bump[cls] = issued == page->capacity ? NULL : page;
+#endif
     return (PionHeader *)slot;
 #else
     uint32_t slot_sz = pion_slab_sizes[cls];
@@ -1986,15 +2143,10 @@ static PION_NOINLINE PION_COLD PION_MINSIZE int pion_slab_trim_run(PionSlabTLS *
     PionSlabPage *unmap_head = NULL;
     size_t live[PION_SLAB_CLASSES];
     memset(live, 0, sizeof(live));
-    slab_pages_lock();
-    /* Slice 0: stage the remote inbox and caller's own lists without clearing
-     * reclaim/advised/orphan lists or g_slab_trim_live. */
-    for (uint32_t cls = 0; cls < PION_SLAB_CLASSES; ++cls) {
-        void *in = atomic_load_explicit(&g_slab_vm.remote[cls], memory_order_relaxed);
-        atomic_store_explicit(&g_slab_vm.remote[cls], NULL, memory_order_relaxed);
-        pion_slab_stage(in, 3);
-    }
-    if (s) pion_slab_stage_tls(s, 1);
+    /* Slice 0: put the caller's own lists and the remote inbox back on their
+     * pages without clearing reclaim/advised/orphan lists or
+     * g_slab_trim_live. */
+    (void)pion_slab_put_back(s, PION_SLAB_TRIM);
 #ifdef _WIN32
     SYSTEM_INFO si;
     GetSystemInfo(&si);
@@ -2352,6 +2504,7 @@ PION_NOINLINE PION_COLD PION_MINSIZE void pion_rt_allocator_stats(int64_t *out, 
 #ifdef PION_TEST_SCOPE_REAP_HOOK
 void (*pion_test_vm_release_hook)(void *addr, size_t len);
 size_t pion_test_slab_advise_scans;
+_Atomic(size_t) pion_test_slab_locks, pion_test_slab_segs;
 
 size_t pion_test_slab_vm_page_count(void) {
 #if PION_USE_SLAB && defined(PION_SLAB_VM)
