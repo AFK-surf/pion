@@ -1562,10 +1562,13 @@ int32_t pion_tls_read_ex(
 
       SECURITY_STATUS ss = DecryptMessage(&c->ctxt, &desc, 0, NULL);
       if (ss == SEC_E_OK || ss == SEC_I_CONTEXT_EXPIRED) {
+        /* The peer's close_notify carries no data. The input is then left as it
+         * was, still marked SECBUFFER_DATA: it is the alert's own record. */
+        int ended = ss == SEC_I_CONTEXT_EXPIRED;
         SecBuffer *data_b = NULL;
         SecBuffer *extra_b = NULL;
         for (int i = 0; i < 4; i++) {
-          if (bufs[i].BufferType == SECBUFFER_DATA) data_b = &bufs[i];
+          if (bufs[i].BufferType == SECBUFFER_DATA && !ended) data_b = &bufs[i];
           if (bufs[i].BufferType == SECBUFFER_EXTRA) extra_b = &bufs[i];
         }
         if (data_b && data_b->cbBuffer > 0) {
@@ -1581,7 +1584,7 @@ int32_t pion_tls_read_ex(
         } else {
           c->enc_len = 0;
         }
-        if (ss == SEC_I_CONTEXT_EXPIRED) {
+        if (ended) {
           c->eof = 1;
         }
         continue;
