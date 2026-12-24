@@ -34,12 +34,20 @@ fn ws_fixture_write(w : World, path : String, text : String) -> Unit {
 }
 
 ///|
+/// The compiler these tests run: the one under test, which `scripts/core-test.sh`
+/// names. They unset `PION_RT_LIB`, the compiler's own runtime under that script,
+/// so that it links the user runtime beside it.
+fn ws_test_pionc(w : World) -> String {
+  let real = drv_env_str(w, "PION_TEST_REAL_PIONC")
+  if real != "" { real } else { "out/pionc2" }
+}
+
+///|
 test "fork pool compiles cold include_str once and invalidates changed data" (w : World) {
   if (unsafe { c_cli_is_windows() }) != 0 || (unsafe { c_cli_cpu_count() }) < 2 {
     return
   }
-  let root = drv_env_str(w, "PION_SRC")
-  let out = if root == "" { "out" } else { root + "/out" }
+  let pionc = ws_test_pionc(w)
   let d = cas_batch_test_dir(w)
   let pkg = fn(name : String, deps : Array[String], src : String) -> Unit {
     let dir = d + "/" + name
@@ -64,10 +72,10 @@ test "fork pool compiles cold include_str once and invalidates changed data" (w 
   let build = fn(jobs : String, expected : String) -> Unit {
     let env = drv_nul_blob([
       "PION_CACHE_DIR=" + d + "/cas" + jobs, "PION_SCALE_METRICS_OUT=" + d + "/metrics" + jobs,
-      "PION_RT_LIB=" + out + "/libpionrt.a", "PION_NO_FORK_EMIT", "PION_WS_PAR_MIN_PKG_BYTES",
+      "PION_RT_LIB", "PION_NO_FORK_EMIT", "PION_WS_PAR_MIN_PKG_BYTES",
       "PION_WS_PAR_MAX_ANC_BYTES",
     ])
-    let (rc, msg) = drv_exec_env([out + "/pionc2", "build", "--release", "--jobs", jobs, "-o", d + "/bin", d + "/app"], env, 2)
+    let (rc, msg) = drv_exec_env([pionc, "build", "--release", "--jobs", jobs, "-o", d + "/bin", d + "/app"], env, 2)
     if rc != 0 {
       panic("workspace build: " + msg)
     }
@@ -221,8 +229,7 @@ test "workspace slice syms collect allows empty slice, fails closed on missing, 
 
 ///|
 fn ws_three_packages(w : World) -> (String, String) {
-  let root = drv_env_str(w, "PION_SRC")
-  let out = if root == "" { "out" } else { root + "/out" }
+  let pionc = ws_test_pionc(w)
   let d = cas_batch_test_dir(w)
   for name in ["stripe", "side", "app"] {
     let _ = fs_mkdir_p(w, d + "/" + name + "/src")
@@ -234,12 +241,12 @@ fn ws_three_packages(w : World) -> (String, String) {
   ws_fixture_write(w, d + "/side/src/main.pion", "pub fn suffix() -> String { \"!\" }\n")
   ws_fixture_write(w, d + "/app/src/main.pion",
     "import \"stripe\" as s\nimport \"side\" as t\npub fn main(w : World) -> Int { io_println(w, s::value() + t::suffix())\n 0 }\n")
-  (d, out)
+  (d, pionc)
 }
 
 ///|
 fn ws_slice_fixture(w : World) -> (String, String) {
-  let (d, out) = ws_three_packages(w)
+  let (d, pionc) = ws_three_packages(w)
   let src = d + "/stripe/src/"
   ws_fixture_write(w, src + "word.txt", "answer")
   ws_fixture_write(w, src + "f100.pion",
@@ -252,29 +259,29 @@ fn ws_slice_fixture(w : World) -> (String, String) {
     ws_fixture_write(w, src + "f" + i.to_string() + ".pion", "fn step" + i.to_string() + "() -> Int { " + rhs + " }\n")
     i = i + 1
   }
-  (d, out)
+  (d, pionc)
 }
 
 ///|
-fn ws_slice_build(d : String, out : String, jobs : String, spawn_worker : Bool) -> (Int, String) {
+fn ws_slice_build(d : String, pionc : String, jobs : String, spawn_worker : Bool) -> (Int, String) {
   let mode = if spawn_worker { "spawn" } else { jobs }
   let env = drv_nul_blob([
     "PION_CACHE_DIR=" + d + "/cas" + mode, "PION_SCALE_METRICS_OUT=" + d + "/metrics" + mode,
-    "PION_RT_LIB=" + out + "/libpionrt.a", "PION_KEEP_NATIVE_SSA", "PION_VERIFY_MONO_CANON",
+    "PION_RT_LIB", "PION_KEEP_NATIVE_SSA", "PION_VERIFY_MONO_CANON",
     if spawn_worker { "PION_NO_FORK_EMIT=1" } else { "PION_NO_FORK_EMIT" },
     if spawn_worker { "PION_WS_PAR_MIN_PKG_BYTES=0" } else { "PION_WS_PAR_MIN_PKG_BYTES" },
     "PION_WS_PAR_MAX_ANC_BYTES",
   ])
-  drv_exec_env([out + "/pionc2", "build", "--release", "--jobs", jobs, "-o", d + "/bin", d + "/app"], env, 2)
+  drv_exec_env([pionc, "build", "--release", "--jobs", jobs, "-o", d + "/bin", d + "/app"], env, 2)
 }
 
 ///|
-fn ws_check_slice_modes(w : World, d : String, out : String, modes : Array[String]) -> Unit {
+fn ws_check_slice_modes(w : World, d : String, pionc : String, modes : Array[String]) -> Unit {
   let mut digest = ""
   let mut manifest = ""
   for mode in modes {
     let jobs = if mode == "spawn" { "2" } else { mode }
-    let (rc, msg) = ws_slice_build(d, out, jobs, mode == "spawn")
+    let (rc, msg) = ws_slice_build(d, pionc, jobs, mode == "spawn")
     if rc != 0 { panic(msg) }
     let (status, text) = drv_exec_env([d + "/bin"], "", 2)
     if status != 0 || text != "answer=52!\n" { panic(text) }
@@ -306,11 +313,11 @@ fn ws_check_slice_modes(w : World, d : String, out : String, modes : Array[Strin
 ///|
 test "workspace slices stage both independent leaves in spawned workers" (w : World) {
   if (unsafe { c_cli_is_windows() }) != 0 || (unsafe { c_cli_cpu_count() }) < 2 { return }
-  let (d, out) = ws_slice_fixture(w)
+  let (d, pionc) = ws_slice_fixture(w)
   // A cold embed would redirect the package back to the parent before emit.
   ws_fixture_write(w, d + "/stripe/src/f100.pion",
     "let S : String = \"=\"\nlet R : Array[Int] = [2]\nlet WORD : String = \"answer\"\npub fn value() -> String { format() }\n")
-  ws_check_slice_modes(w, d, out, ["1", "spawn"])
+  ws_check_slice_modes(w, d, pionc, ["1", "spawn"])
   let spawned = match fs_read(w, d + "/metricsspawn") { Ok(t) => t; Err(e) => panic(e) }
   if !spawned.contains("\"dag_worker_dispatched\":2,\"dag_parent_compiled\":1,") { panic(spawned) }
   drv_rm_rf(w, d)
@@ -319,12 +326,12 @@ test "workspace slices stage both independent leaves in spawned workers" (w : Wo
 ///|
 test "workspace slices preserve cold manifests and executable across worker modes" (w : World) {
   if (unsafe { c_cli_is_windows() }) != 0 || (unsafe { c_cli_cpu_count() }) < 2 { return }
-  let (d, out) = ws_slice_fixture(w)
-  ws_check_slice_modes(w, d, out, ["1", "2", "4", "8"])
+  let (d, pionc) = ws_slice_fixture(w)
+  ws_check_slice_modes(w, d, pionc, ["1", "2", "4", "8"])
   let metrics = match fs_read(w, d + "/metrics4") { Ok(t) => t; Err(e) => panic(e) }
   if !metrics.contains("\"dag_worker_dispatched\":3,\"dag_parent_compiled\":0,") { panic(metrics) }
   ws_fixture_write(w, d + "/stripe/src/f151.pion", "fn step151() -> Int { 9 }\n")
-  let (rc, msg) = ws_slice_build(d, out, "4", false)
+  let (rc, msg) = ws_slice_build(d, pionc, "4", false)
   if rc != 0 { panic(msg) }
   let (status, text) = drv_exec_env([d + "/bin"], "", 2)
   if status != 0 || text != "answer=60!\n" { panic(text) }
@@ -334,7 +341,7 @@ test "workspace slices preserve cold manifests and executable across worker mode
 ///|
 test "workspace slices report the lowest failing stripe" (w : World) {
   if (unsafe { c_cli_is_windows() }) != 0 || (unsafe { c_cli_cpu_count() }) < 2 { return }
-  let (d, out) = ws_slice_fixture(w)
+  let (d, pionc) = ws_slice_fixture(w)
   for suffix in ["2", "3"] {
     let prefix = "grow" + suffix + "x"
     let mut src = ""
@@ -346,8 +353,8 @@ test "workspace slices report the lowest failing stripe" (w : World) {
     src = src + "fn " + prefix + "66[T](x : T) -> Int { 1 }\nfn step10" + suffix + "() -> Int { " + prefix + "0(1) }\n"
     ws_fixture_write(w, d + "/stripe/src/f10" + suffix + ".pion", src)
   }
-  let (a, serial) = ws_slice_build(d, out, "1", false)
-  let (b, parallel) = ws_slice_build(d, out, "4", false)
+  let (a, serial) = ws_slice_build(d, pionc, "1", false)
+  let (b, parallel) = ws_slice_build(d, pionc, "4", false)
   if a == 0 || b == 0 || !serial.contains("E_MONO_LIMIT") || !serial.contains("grow2x") || serial != parallel {
     panic(serial + "\n" + parallel)
   }
@@ -357,7 +364,7 @@ test "workspace slices report the lowest failing stripe" (w : World) {
 ///|
 fn ws_post_p3_compare(w : World, extra : String, codes : Array[String]) -> Unit {
   if (unsafe { c_cli_is_windows() }) != 0 || (unsafe { c_cli_cpu_count() }) < 2 { return }
-  let (d, out) = ws_three_packages(w)
+  let (d, pionc) = ws_three_packages(w)
   ws_fixture_write(w, d + "/stripe/src/a.pion",
     "pub let STATE : Array[Int] = [NEXT + 1]\npub fn value() -> String { STATE[0].to_string() }\n" + extra)
   ws_fixture_write(w, d + "/stripe/src/b.pion", "let NEXT : Int = seed() + 1\nfn seed() -> Int { 40 }\n")
@@ -367,11 +374,11 @@ fn ws_post_p3_compare(w : World, extra : String, codes : Array[String]) -> Unit 
   for jobs in ["1", "4"] {
     let cache = d + "/cas" + jobs
     let env = drv_nul_blob([
-      "PION_CACHE_DIR=" + cache, "PION_RT_LIB=" + out + "/libpionrt.a",
+      "PION_CACHE_DIR=" + cache, "PION_RT_LIB",
       "PION_TEST_FORCE_POST_P3_FORK=1", "PION_NO_FORK_EMIT", "PION_STRICT_STUB",
       "PION_WS_PAR_MIN_PKG_BYTES", "PION_WS_PAR_MAX_ANC_BYTES",
     ])
-    let (rc, msg) = drv_exec_env([out + "/pionc2", "build", "--jobs", jobs, "-o", d + "/bin", d + "/app"], env, 2)
+    let (rc, msg) = drv_exec_env([pionc, "build", "--jobs", jobs, "-o", d + "/bin", d + "/app"], env, 2)
     let (status, leftovers) = drv_exec_env(["find", cache, "-name", "postp3_*"], "", 2)
     if status != 0 || leftovers != "" { panic("post-Pass-3 files: " + leftovers) }
     if codes.length() > 0 {
@@ -506,7 +513,7 @@ test "ws_dag prewarm acknowledges a missing file and a transitive stub before EO
 ///|
 test "ws_dag parallel, strict and no-fork builds match serial bytes" (w : World) {
   if (unsafe { c_cli_is_windows() }) != 0 || (unsafe { c_cli_cpu_count() }) < 2 { return }
-  let (d, out) = ws_three_packages(w)
+  let (d, pionc) = ws_three_packages(w)
   let mut pad = "//"
   while pad.length() < 4096 { pad = pad + pad }
   ws_fixture_write(w, d + "/stripe/src/main.pion", pad + "\npub fn value() -> String { \"ok\" }\n")
@@ -514,14 +521,14 @@ test "ws_dag parallel, strict and no-fork builds match serial bytes" (w : World)
   for mode in ["serial", "parallel", "strict", "spawn"] {
     let jobs = if mode == "serial" { "1" } else { "4" }
     let env = drv_nul_blob([
-      "PION_CACHE_DIR=" + d + "/cas-" + mode, "PION_RT_LIB=" + out + "/libpionrt.a",
+      "PION_CACHE_DIR=" + d + "/cas-" + mode, "PION_RT_LIB",
       if mode == "spawn" { "PION_NO_FORK_EMIT=1" } else { "PION_NO_FORK_EMIT" },
       if mode == "strict" { "PION_STRICT_STUB=1" } else { "PION_STRICT_STUB" },
       "PION_WS_PAR_MIN_PKG_BYTES", "PION_WS_PAR_MAX_ANC_BYTES",
     ])
     let bin = d + "/bin"
     let _ = fs_remove(w, bin)
-    let (rc, msg) = drv_exec_env([out + "/pionc2", "build", "--jobs", jobs, "-o", bin, d + "/app"], env, 2)
+    let (rc, msg) = drv_exec_env([pionc, "build", "--jobs", jobs, "-o", bin, d + "/app"], env, 2)
     if rc != 0 { panic(mode + msg) }
     let digest = drv_cas_sha256_file_uncached(bin).unwrap_or("")
     if digest == "" || (mode != "serial" && digest != reference) { panic(mode + " binary mismatch") }

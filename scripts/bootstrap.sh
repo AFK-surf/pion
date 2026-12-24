@@ -277,11 +277,11 @@ PIONC2="$OUT_DIR/pionc2"
 export PION_CACHE_DIR="$TMP_DIR/cas_pionc2"
 mkdir -p "$PION_CACHE_DIR"
 
-echo "=== [6/9] Standalone pionc2 Gate: Compiler Core Unit Tests (pionc2 test compiler/src/core) ==="
+echo "=== [6/9] Standalone pionc2 Gate: Compiler Unit Tests (pionc2 test compiler/src/core compiler/src/cli) ==="
 if [ "${PION_DEFER_CORE_TEST:-0}" = "1" ]; then
   # verify-all.sh runs scripts/core-test.sh in its parallel pool instead.
   CORE_TEST_SUMMARY="deferred to the caller (PION_DEFER_CORE_TEST=1)"
-  echo "Core unit tests: $CORE_TEST_SUMMARY"
+  echo "Compiler unit tests: $CORE_TEST_SUMMARY"
 else
   CORE_TEST_SUMMARY=$(sh "$ROOT_DIR/scripts/core-test.sh" "$PIONC2")
   echo "$CORE_TEST_SUMMARY"
@@ -532,5 +532,5 @@ echo "=== SUMMARY ==="
 echo "Stage 0 (pionc0): ${S0_MS} ms | ${S0_BYTES} bytes"
 echo "Stage 1 (pionc1): ${S1_MS} ms | ${S1_BYTES} bytes | stage1.ssa=${S1_SSA_LINES} lines"
 echo "Stage 2 (pionc2): ${S2_MS} ms | ${S2_BYTES} bytes | stage2.ssa=${S2_SSA_LINES} lines"
-echo "Core unit tests : ${CORE_TEST_SUMMARY}"
+echo "Compiler unit tests : ${CORE_TEST_SUMMARY}"
 echo "ALL 9 PURE-PION BOOTSTRAP & STANDALONE PIONC2 GATES PASSED!"

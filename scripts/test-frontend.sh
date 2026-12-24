@@ -30,13 +30,8 @@ if [ "$SELF_ALL" != '{"ok":true,"diagnostics":[]}' ]; then
   exit 1
 fi
 
-echo "=== [3/5] Compiler core unit tests: pionc test --json compiler/src/core ==="
-TEST_OUT=$("$PIONC" test --json "$COMPILER_DIR/src/core")
-printf '%s' "$TEST_OUT" | python3 -c 'import json, sys; d = json.load(sys.stdin); print("ok=%s passed=%d failed=%d total=%d" % (d.get("ok"), d.get("passed", 0), d.get("failed", 0), len(d.get("tests", []))))'
-if ! printf '%s' "$TEST_OUT" | grep -q '"ok":true' || ! printf '%s' "$TEST_OUT" | grep -q '"failed":0'; then
-  echo "FAIL: compiler/src/core unit tests failed" >&2
-  exit 1
-fi
+echo "=== [3/5] Compiler unit tests: compiler/src/core + cli ==="
+sh "$ROOT_DIR/scripts/core-test.sh" "$PIONC"
 
 echo "=== [4/5] CLI check --json positive & negative fixtures ==="
 OK_OUT=$("$PIONC" check --json "$ROOT_DIR/tests/frontend/ok_full.pion")
