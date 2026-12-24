@@ -6,33 +6,56 @@ permissions:
   contents: read
 jobs:
   ev:
-    name: tsan ${{ matrix.n }}
+    name: abc ${{ matrix.n }}
     runs-on: macos-15
-    timeout-minutes: 8
+    timeout-minutes: 22
     strategy:
       fail-fast: false
+      max-parallel: 3
       matrix:
-        n: [0, 1]
+        n: [0, 1, 2, 3]
     env:
       MACOSX_DEPLOYMENT_TARGET: "12.0"
+      PION_EMBED_GIT_REV: "1"
+      PION_REQUIRE_SANITIZERS: "1"
       PION_SKIP_QBE_BUILD: "1"
     steps:
+      - run: |
+          touch "$RUNNER_TEMP/.metadata_never_index" 2>/dev/null || true
+          sudo -n -b mdutil -a -i off >/dev/null 2>&1 </dev/null || true
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with: { persist-credentials: false, path: ev }
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with: { persist-credentials: false, path: src, ref: b283c7d92a4d269cde244d52e2c652976c3fd02e }
+        with: { persist-credentials: false, path: base, ref: 246cb5df1ccad65d8f2f08f2c3d4232962cd3190 }
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with: { persist-credentials: false, path: a, ref: 246cb5df1ccad65d8f2f08f2c3d4232962cd3190 }
+      - name: build
+        run: |
+          (cd a && git apply ../ev/a.patch && git diff --stat)
+          p=/opt/homebrew/bin:/usr/bin:/bin:$PATH; d=$(PATH=$p; dirname "$(xcrun --find clang)")
+          PATH="$d:$p" SDKROOT="$(xcrun --show-sdk-path)"; export PATH SDKROOT
+          for v in base a; do (cd $v; sh scripts/build-qbe.sh "$PWD/out/qbe"; sh scripts/build-qbe-san.sh "$PWD/out/qbe-san"); done
+          cc -O1 ev/scripts/ev-exc.c -o "$RUNNER_TEMP/exc"; sysctl hw.ncpu hw.memsize
       - name: measure
         run: |
-          cc -O1 ev/scripts/ev-exc.c -o "$RUNNER_TEMP/exc"; G="$PWD/ev/scripts/ev-gap.py"; X="$RUNNER_TEMP/exc"
-          cd src; R=runtime; O="$RUNNER_TEMP"; F="$R/pion_rt.c $R/pion_math.c $R/pion_budget_stub.c $R/pion_cli.c $R/test_rt.c -lm -lpthread"
-          D="-ffp-contract=off -g -DPION_TEST_SCOPE_REAP_HOOK -DPION_TEST_IMMORTAL_ASCII_HOOK -I$R"
-          cc -std=c11 -O1 -fsanitize=thread $D $F -o "$O/t" & cc -std=c11 -O1 $D $F -o "$O/p" & sh scripts/build-prof-rt.sh --out-dir "$PWD/out" & wait
-          run() { "$X" python3 "$G" "$@" || true; }
-          echo "== plain build"; PION_NO_THP=1 run "$O/p"
-          echo "== default"; export PION_NO_THP=1; run "$O/t"
-          for a in --tl-st-foreign --tl-st-enter --mt-switch --tl-owner-exit --tl-mt-first-exit --tl-seq-handoff --tp-cache --immortal-ascii-mt --immortal-ascii-state1-fallback --scope-reap --slab-subpage --slab-thp; do run "$O/t" $a; done
-          echo "== atexit_sleep_ms=0"; TSAN_OPTIONS=atexit_sleep_ms=0 run "$O/t"
-          echo "== no crash port"; python3 "$G" "$O/t" || true
-          echo "== stacks"; EV_STK=1 run "$O/t"
-          echo "== prof"; cc -std=c11 -O2 -DPION_PROF=1 -I$R $R/test_prof.c out/libpionrt_prof.a -lm -lpthread -o "$O/tp" || sed -n '1,200p' scripts/build-prof-rt.sh | grep -n test_prof
-          [ -x "$O/tp" ] && run "$O/tp"; t=$(date +%s); python3 "$G" /bin/sh runtime/test_prof_signal.sh "$PWD/out/libpionrt_prof.a"
+          bad=0
+          case ${{ matrix.n }} in
+            0) order="base a ab ab a base a base ab" ;;
+            1) order="a base ab base ab a ab a base" ;;
+            2) order="ab a base a base ab base ab a" ;;
+            3) order="base ab a ab a base a base ab" ;;
+          esac
+          k=0
+          for v in $order; do
+            k=$((k+1)); w=env; d=$v; [ $v = ab ] && { w="$RUNNER_TEMP/exc"; d=a; }
+            find $d/out -mindepth 1 -maxdepth 1 ! -name 'qbe*' -exec rm -rf {} +
+            # the reports of the run before must not be written during this one
+            for i in $(seq 1 40); do pgrep -x ReportCrash >/dev/null || break; c1=$(ps -Ao time=,comm= | grep ReportCrash); sleep 0.5; [ "$c1" = "$(ps -Ao time=,comm= | grep ReportCrash)" ] && break; done
+            echo "[EV] begin $k $v"
+            python3 ev/scripts/ev-mem.py "$k-$v" & sp=$!
+            t=$(python3 -c 'import time;print(time.time())'); r=0
+            (cd $d; "$w" sh scripts/verify-all.sh --bootstrap-only) || r=$?
+            echo "[EV] end $k $v rc=$r wall=$(python3 -c "import time;print('%.1f'%(time.time()-$t))")"; [ $r = 0 ] || bad=1
+            kill "$sp" || true; wait "$sp" || true
+          done
+          exit $bad
