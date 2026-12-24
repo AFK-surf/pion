@@ -1,28 +1,47 @@
 #!/bin/sh
 # Check the machine code linked from libpionrt_prof.a. pthread and TLS
 # resolution are allowed during normal stack registration and forbidden in
-# the handler and all helpers it uses, including when compiled out of line.
+# the SIGPROF handler (macOS: in what runs while a sampled thread is stopped)
+# and all helpers it uses, including when compiled out of line.
 set -eu
 case "$(uname -s)" in
-    Darwin) asm=$(otool -tvV "$1") ;;
-    Linux) asm=$(objdump -d "$1") ;;
+    # otool can join the padding before an x86-64 function to its first
+    # instruction and lose the label.
+    Darwin)
+        asm=$(xcrun llvm-objdump --macho --disassemble --no-show-raw-insn "$1" 2>/dev/null) || asm=$(otool -tvV "$1")
+        entry=pion_prof_sample_thread ;;
+    Linux) asm=$(objdump -d "$1"); entry=pion_prof_sigprof_handler ;;
     *) exit 0 ;;
 esac
 
-printf '%s\n' "$asm" | awk '
+printf '%s\n' "$asm" | awk -v entry="$entry" '
     /^_[^[:space:]]+:$/ || /^[[:xdigit:]]+ <.*>:$/ {
-        handler = /pion_prof_sigprof_handler/
+        handler = $0 ~ entry "(:|>|\\.)"
         if (handler) found = 1
-        sampler = /pion_prof_(sigprof_handler|signal_stack|extract_(pc|fp_sp)|record_cpu_stack|strip_pac|mix64)/
+        sampler = handler || /pion_prof_(signal_stack|extract_(pc|fp_sp)|record_cpu(_stack)?|strip_pac|mix64)/
+        # what runs while the thread is stopped, and what binds its imports
+        stopped = handler || /pion_prof_signal_stack/
+        binder = /pion_prof_sample_bind/
         next
     }
+    /symbol stub for: / {
+        stub = $0
+        sub(/.*symbol stub for: /, "", stub)
+        if (binder) bound[stub] = 1
+        # (___stack_chk_fail only ends the process)
+        if (stopped && stub != "___stack_chk_fail") used[stub] = 1
+    }
     sampler && /pthread_|__tls_get_addr|tlv_bootstrap|___error|__errno_location/ {
-        print "Unsafe call in SIGPROF sampling path: " $0 > "/dev/stderr"
+        print "Unsafe call in CPU sampling path: " $0 > "/dev/stderr"
         failed = 1
     }
     END {
-        if (!found) print "Cannot find pion_prof_sigprof_handler in test binary" > "/dev/stderr"
+        if (!found) print "Cannot find " entry " in test binary" > "/dev/stderr"
+        for (stub in used) if (!(stub in bound)) {
+            print entry " calls " stub " while a thread is stopped, and pion_prof_sample_bind does not" > "/dev/stderr"
+            failed = 1
+        }
         exit (!found || failed)
     }
 '
-echo "test_prof_signal (SIGPROF machine code has no pthread or TLS calls): PASS"
+echo "test_prof_signal (CPU sampling machine code has no pthread or TLS calls): PASS"
