@@ -14968,3 +14968,30 @@ test "Bool::to_int / to_uint64 never branch" {
     }
   }
 }
+
+///|
+test "boxed Ok of a constant or a Bool is a static object" {
+  let src =
+    #|enum Fault { Stop(String) }
+    #|enum Mode { Idle; Busy }
+    #|pub fn unit_fn() -> () -> Result[Unit, Fault] { fn() { Ok(()) } }
+    #|pub fn bool_fn(c : Bool) -> () -> Result[Bool, Fault] { fn() { if c { Ok(true) } else { Ok(false) } } }
+    #|pub fn mode_fn() -> () -> Result[Mode, Fault] { fn() { Ok(Mode::Busy) } }
+    #|pub fn var_fn(c : Bool) -> () -> Result[Bool, Fault] { fn() { Ok(c) } }
+    #|pub fn int_fn() -> () -> Result[Int, Fault] { fn() { Ok(7) } }
+  let cr = check_source_files_full("const_ok", ["const_ok.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  for target in ["amd64_sysv", "arm64_apple", "wasm32"] {
+    let ssa = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, target).ssa
+    for word in ["0", "1", "2"] {
+      assert_true(ssa.contains("$pion_enum_b_ok_" + word + "_hdr = align 8 { w 0, w 0, w 1, h 5, h 3, l 0, l 0, l " + word + " }"), ssa)
+    }
+    // A run-time `Bool`, which C may have made any non-zero word, indexes the pair of boxes as
+    // 0 or 1; an `Int` still gets its own.
+    assert_true(ssa.contains(" =w cnel ") && ssa.contains(", 40\n"), ssa)
+    assert_true(ssa.contains("$pion_enum_b_ok_bool_hdr = align 8 { w 0, w 0, w 1, h 5, h 3, l 0, l 0, l 0, w 0, w 0, w 1, h 5, h 3, l 0, l 0, l 1 }"), ssa)
+    let box = if target == "wasm32" { "box2(w 5, l 0, l " } else { "$pion_box2_m0005(l 0, l " }
+    assert_true(!ssa.contains(box + "%") && ssa.contains(box + "7)") && !ssa.contains(box + "0)"), target + ":\n" + ssa)
+    assert_true(!ssa.contains("pion_enum_b_ok_7_hdr"), ssa)
+  }
+}

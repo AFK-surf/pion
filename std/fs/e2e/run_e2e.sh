@@ -49,11 +49,11 @@ if [ "$IS_WIN" = 0 ]; then
 import json, sys
 with open(sys.argv[1]) as f:
     m = json.load(f)["managed"]
-# File (with its AtomicInt and Mutex) + Ok, LineReader + Bytes, EOF Ok and close Ok. Each non-empty text line
+# File (with its AtomicInt and Mutex) + Ok, LineReader + Bytes and EOF Ok (close's `Ok(())` is static). Each non-empty text line
 # adds its String, Line::Text and Ok (no intermediate BytesView); the empty
 # line `""` in `"alpha\nbeta\r\n\ntail"` reuses the immortal empty singleton
 # (only Line::Text and Ok).
-assert m["alloc_count"] == 8 + 3 * 3 + 2 and m["inuse_count"] == 0, m
+assert m["alloc_count"] == 7 + 3 * 3 + 2 and m["inuse_count"] == 0, m
 PYTHON
   env -u PION_RT_LIB "$PIONC" bench --filter missing_path --profile=alloc --sample-rate 1 --iters 1 --samples 1 --json \
     "$ROOT_DIR/std/fs/e2e/app" > "$TMP_DIR/missing.json"
@@ -61,8 +61,9 @@ PYTHON
 import json, sys
 with open(sys.argv[1]) as f:
     m = json.load(f)["managed"]
-# One `Ok` for each of the three calls: no error, message or Metadata.
-assert m["alloc_count"] == 3 and m["inuse_count"] == 0, m
+# One `Ok(None)` box each from try_stat and try_lstat; try_exists returns a
+# static `Ok(false)`. No error, message or Metadata.
+assert m["alloc_count"] == 2 and m["inuse_count"] == 0, m
 PYTHON
 fi
 
