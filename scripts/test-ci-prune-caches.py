@@ -160,6 +160,52 @@ class Protection(unittest.TestCase):
         self.assertEqual(keep[15], "outside allowlist")
         self.assertEqual(keep[16], "outside allowlist")
 
+    def test_retired_x64_prep_v5(self):
+        h = "a" * 64
+        prefix = p.ZIG + "x64-prep-v5-"
+        self.rows[30] = entry(30, prefix + h + "-full-" + "1" * 16)
+        self.rows[31] = entry(31, prefix + h + "-part-" + "2" * 16)
+        self.rows[32] = entry(32, prefix + h + "-full-" + "3" * 16, last_accessed_at=NEW)
+        self.rows[33] = entry(33, prefix + h + "-full-" + "4" * 16, ref="refs/pull/1/merge")
+        self.rows[34] = entry(34, prefix + "short-full-" + "5" * 16)
+        self.rows[35] = entry(35, prefix + h + "-other-" + "6" * 16)
+        candidates, keep = p.plan(self.rows, self.keys, CUTOFF)
+        self.assertEqual(set(candidates), {7, 30, 31})
+        self.assertEqual(keep[32], "recent")
+        self.assertEqual(keep[33], "other ref")
+        self.assertEqual(keep[34], "outside allowlist")
+        self.assertEqual(keep[35], "outside allowlist")
+
+    def test_formal_proofs_and_qbe_linux_generations(self):
+        # qbe-linux-x86_64-v1: keep newest 2 complete generations + recent + other ref.
+        for i in range(8, 12):
+            self.rows[i] = entry(i, p.QBE_LINUX + f"{i:064x}-" + "1" * 16,
+                                 created_at=f"2026-12-{i:02d}T00:00:00Z")
+        self.rows[12] = entry(12, p.QBE_LINUX + "e" * 63 + "-" + "1" * 16)
+        # lean-proof-v3: keep newest 2 complete generations.
+        lp_pre = p.LEAN_PROOF + "1" * 64 + "-" + "2" * 64 + "-Linux-X64-v4.4.0-" + "3" * 40 + "-"
+        for i in range(13, 16):
+            self.rows[i] = entry(i, lp_pre + f"{i:064x}",
+                                 created_at=f"2026-12-{i:02d}T00:00:00Z")
+        self.rows[16] = entry(16, lp_pre + "bad")
+        # lean-pion-cas-v1: keep newest 2 complete generations.
+        lc_pre = p.LEAN_CAS + "Linux-X64-" + "4" * 64 + "-"
+        for i in range(17, 20):
+            self.rows[i] = entry(i, lc_pre + f"{i:064x}",
+                                 created_at=f"2026-12-{i:02d}T00:00:00Z")
+        self.rows[20] = entry(20, lc_pre + "short")
+        # genmc-noble-x64: keep newest 2 complete generations.
+        gm_pre = p.GENMC + "llvm18-o1-"
+        for i in range(21, 24):
+            self.rows[i] = entry(i, gm_pre + f"{i:040x}",
+                                 created_at=f"2026-12-{i - 10:02d}T00:00:00Z")
+        self.rows[24] = entry(24, gm_pre + "short")
+        candidates, keep = p.plan(self.rows, self.keys, CUTOFF)
+        self.assertEqual(set(candidates), {7, 8, 9, 13, 17, 21})
+        self.assertTrue({10, 11, 14, 15, 18, 19, 22, 23} <= keep.keys())
+        for bad in (12, 16, 20, 24):
+            self.assertEqual(keep[bad], "outside allowlist")
+
     def test_concurrent_change(self):
         for read in (2, 3):
             for change in (dict(last_accessed_at=NEW), dict(ref="refs/heads/other"),

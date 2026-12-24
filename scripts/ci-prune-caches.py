@@ -25,10 +25,22 @@ WINDOWS = ("msys2-ucrt64-v2-gcc", "msys2-clangarm64-v2-clang")
 QBE = "qbe-darwin-arm64-v1-"
 QBE_PRODUCER = QBE + "${{ hashFiles('vendor/qbe/**', 'scripts/build-qbe.sh', 'scripts/macos-version.sh') }}-"
 QBE_KEY = re.compile(re.escape(QBE) + "(" + HEX + r")-[0-9a-f]{16}")
+QBE_LINUX = "qbe-linux-x86_64-v1-"
+QBE_LINUX_KEY = re.compile(re.escape(QBE_LINUX) + "(" + HEX + r")-[0-9a-f]{16}")
+LEAN_PROOF = "lean-proof-v3-"
+LEAN_PROOF_KEY = re.compile(
+    re.escape(LEAN_PROOF) + HEX + "-" + HEX
+    + r"-([A-Za-z0-9]+-[A-Za-z0-9]+)-v[0-9.]+-[0-9a-f]{40}-(" + HEX + r")")
+LEAN_CAS = "lean-pion-cas-v1-"
+LEAN_CAS_KEY = re.compile(
+    re.escape(LEAN_CAS) + r"([A-Za-z0-9]+-[A-Za-z0-9]+)-(" + HEX + r")-(" + HEX + r")")
+GENMC = "genmc-noble-x64-"
+GENMC_KEY = re.compile(re.escape(GENMC) + r"llvm[0-9]+-o[0-9]+-([0-9a-f]{40})")
 RETIRED = re.compile(
     r"msys2-pkgs-upd:(?:true|false)-conf:[0-9a-f]{8}-files:" + HEX
     + r"|msys2-(?:ucrt64|clangarm64)-v1-(?:gcc|clang)"
     + r"|cross-zig-0\.17\.1-linux-(?:(?:x64|arm64)-dist-v4|(?:x64|x64-e2e|arm64)-v3)"
+    + r"|cross-zig-0\.17\.1-linux-x64-prep-v5-" + HEX + r"-(?:full|part)-[0-9a-f]{16}"
     + r"|pion-site-tc-linux-x64-" + HEX)
 ROLLING = re.compile(re.escape(ZIG) + "(" + "|".join(LANES) + ")-v5-("
                      + HEX + r")-(?:(full|part)-)?[0-9a-f]{16}")
@@ -148,6 +160,14 @@ def plan(rows, producers, cutoff):
             # Glob hash order is not recomputed here; keep recent (<72h), latest fallback,
             # and the newest 2 complete generations per (lane, cache version).
             lane, generation, state = "qbe-darwin-arm64", qmatch[1], "full"
+        elif (qlmatch := QBE_LINUX_KEY.fullmatch(key)):
+            lane, generation, state = "qbe-linux-x86_64", qlmatch[1], "full"
+        elif (lpmatch := LEAN_PROOF_KEY.fullmatch(key)):
+            lane, generation, state = "lean-proof-" + lpmatch[1], lpmatch[2], "full"
+        elif (lcmatch := LEAN_CAS_KEY.fullmatch(key)):
+            lane, generation, state = "lean-pion-cas-" + lcmatch[1], lcmatch[2] + "-" + lcmatch[3], "full"
+        elif (gmatch := GENMC_KEY.fullmatch(key)):
+            lane, generation, state = "genmc-noble-x64", gmatch[1], "full"
         elif RETIRED.fullmatch(key):
             priority[ident] = 0
         else:
