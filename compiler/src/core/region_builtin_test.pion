@@ -1,0 +1,397 @@
+///|
+// `region_builtin.pion` says what each built-in does with arguments that may not be `Send`. These
+// tests take the names of the built-ins from the type checker itself: one that it knows and the
+// table does not is found by asking, for each name it mentions, whether a call compiles.
+
+let RB_SRC_1 : String = include_str("types.pion")
+let RB_SRC_2 : String = include_str("types_p2.pion")
+let RB_SRC_3 : String = include_str("types_p3.pion")
+let RB_SRC_4 : String = include_str("types_p4.pion")
+let RB_SRC_5 : String = include_str("embed.pion")
+
+///|
+/// The string literals in `src` that could name a function.
+fn rb_names_in(src : String, out : Map[String, Bool]) -> Unit {
+  let n = src.length()
+  let mut i = 0
+  while i < n {
+    let c = str_code_at(src, i)
+    i = i + 1
+    if c != 34 { continue }
+    let from = i
+    while i < n && tc_is_ident_char(str_code_at(src, i)) { i = i + 1 }
+    if i < n && i > from && str_code_at(src, i) == 34 {
+      let c = str_code_at(src, from)
+      if c >= 97 && c <= 122 { out.set(slice_str(src, from, i), true) }
+      i = i + 1
+    }
+  }
+}
+
+///|
+/// All names the type checker mentions that a program can write, with those of built-in methods.
+fn rb_names() -> Array[String] {
+  let seen : Map[String, Bool] = Map::new()
+  for src in [RB_SRC_1, RB_SRC_2, RB_SRC_3, RB_SRC_4, RB_SRC_5] { rb_names_in(src, seen) }
+  for t in rb_recvs() { for m in tc_builtin_method_names(t.1) { seen.set(m, true) } }
+  let out : Array[String] = []
+  for name in seen.keys() {
+    let (_, _, ds) = check_one("fn f() -> Unit { let " + name + " = 1; ignore(" + name + ") }")
+    let mut word = false
+    for d in ds { word = word || d.code == "E_PARSE" }
+    if !word { out.push(name) }
+  }
+  out.sort()
+  assert(out.length() > 300, "too few names: " + out.length().to_string())
+  out
+}
+
+///|
+/// Built-in types that are not `Send`, or can hold what is not.
+fn rb_recvs() -> Array[(String, Ty)] {
+  let bag = TStruct("Bag", [])
+  [
+    ("Array[Bag]", TArray(bag)),
+    ("FixedArray[Bag]", TFixedArray(bag)),
+    ("ImmArray[Bag]", TImmArray(bag)),
+    ("Map[Int, Bag]", TMap(TInt, bag)),
+    ("Option[Bag]", TOption(bag)),
+    ("Result[Bag, Bag]", TResult(bag, bag)),
+    ("Channel[Bag]", TChannel(bag)),
+    ("Mutex[Bag]", TMutex(bag)),
+    ("Strong[Bag]", TStrong(bag)),
+    ("Weak[Bag]", TWeak(bag)),
+    ("Bytes", TBytes),
+    ("BytesView", TBytesView),
+    ("StringBuilder", TStringBuilder),
+  ]
+}
+
+///|
+/// Of `calls`, each a statement, those with no report that contains `unknown`.
+fn rb_known(params : String, calls : Array[String], unknown : String) -> Array[Int] {
+  let src = StringBuilder::new()
+  src.write_string("struct Bag { mut n : Int }\nfn zz_rb(" + params + ") -> Unit {\n")
+  for c in calls { src.write_string("  { " + c + "; () }\n") }
+  src.write_string("}\n")
+  let (_, json, ds) = check_one(src.to_string())
+  let missing : Map[Int, Bool] = Map::new()
+  for d in ds {
+    assert(d.code != "E_PARSE", json)
+    if d.message.contains(unknown) { missing.set(d.line - 3, true) }
+  }
+  let out : Array[Int] = []
+  for i in 0..<calls.length() { if !missing.contains(i) { out.push(i) } }
+  out
+}
+
+///|
+test "lock regions: every built-in method is in the table" {
+  let names = rb_names()
+  let missing : Array[String] = []
+  for recv in rb_recvs() {
+    let (tname, ty) = recv
+    let calls : Array[String] = []
+    for m in names { calls.push("x." + m + "()") }
+    let known = rb_known("x : " + tname, calls, "unknown method")
+    let mut found = 0
+    for i in known {
+      found = found + 1
+      if reg_builtin_method(ty, names[i]) is RbUnknown { missing.push(tname + "." + names[i]) }
+    }
+    assert(found * 2 >= tc_builtin_method_names(ty).length(), tname + ": " + found.to_string())
+  }
+  assert(missing.length() == 0, missing.join(" "))
+}
+
+///|
+/// Built-in functions that take nothing but `Send` values and the `World`: they can neither keep
+/// a guarded value nor give one back.
+let RB_FN_SEND : Array[String] = [
+  "abort", "args_get", "assert", "build_define", "clock_now_ms", "env_get", "fs_append", "fs_chmod", "fs_exists", "fs_is_dir",
+  "fs_list_dir", "fs_lstat", "fs_mkdir_p", "fs_mmap_ro", "fs_mtime_ms", "fs_read", "fs_read_bytes", "fs_read_bytes_if_exists",
+  "fs_read_if_exists", "fs_read_range_nofollow", "fs_readlink", "fs_remove", "fs_remove_if_exists", "fs_rename", "fs_size",
+  "fs_symlink", "fs_write", "include_bytes", "include_str", "io_eprintln", "io_print", "io_println", "io_read_line", "math_abs",
+  "math_acos", "math_asin", "math_atan", "math_atan2", "math_cbrt", "math_ceil", "math_cos", "math_exp", "math_floor",
+  "math_log", "math_log1p", "math_pow", "math_round", "math_sin", "math_sqrt", "math_tan", "math_trunc", "panic", "pkg_version",
+  "ptr_null", "sha256_hex", "str_data_ptr", "world_argc", "world_args", "world_argv",
+]
+
+///|
+test "lock regions: every built-in function is in the table, or takes only `Send` values" {
+  let names = rb_names()
+  let calls : Array[String] = []
+  for m in names { calls.push(m + "()") }
+  let missing : Array[String] = []
+  let tc = check_source_files_with_imports("testpkg", ["test.pion"], ["fn f() -> Unit { () }"], [], true).tc
+  for i in rb_known("", calls, "cannot call undefined function") {
+    let name = names[i]
+    if !(reg_builtin_fn(name) is RbUnknown) || RB_FN_SEND.contains(name) { continue }
+    let send = match rt_prim_info(name) {
+      Some(p) => {
+        let mut all = true
+        for t in p.param_tys { all = all && is_send_ty(tc, t, []) }
+        all
+      }
+      None => false
+    }
+    if !send { missing.push(name) }
+  }
+  assert(missing.length() == 0, missing.join(" "))
+}
+
+///|
+test "lock regions: every static function of a built-in type is in the table" {
+  let names = rb_names()
+  names.push("Some")
+  names.push("Ok")
+  names.push("Err")
+  let missing : Array[String] = []
+  for q in ["Array", "FixedArray", "ImmArray", "Map", "Option", "Result", "Channel", "Mutex", "Strong", "Weak", "Bytes", "ImmBytes", "BytesView", "StringBuilder", "AtomicInt", "Ptr"] {
+    let calls : Array[String] = []
+    for m in names { calls.push(q + "::" + m + "()") }
+    for i in rb_known("", calls, if q == "Option" || q == "Result" { "has no variant" } else { "unknown static function" }) {
+      if reg_builtin_static(q, names[i]) is RbUnknown { missing.push(q + "::" + names[i]) }
+    }
+  }
+  assert(missing.length() == 0, missing.join(" "))
+}
+
+///|
+test "lock regions: the methods that run an `equal` are those that need one" {
+  let names = rb_names()
+  for recv in rb_recvs() {
+    let (tname, ty) = recv
+    for m in names {
+      let kind = reg_builtin_method(ty, m)
+      if kind is RbUnknown { continue }
+      let (_, json, _) = check_one("struct Bag { mut n : () -> Int }\nfn t(x : " + tname + ", y : Bag) -> Unit { let _ = x." + m + "(y) }")
+      assert(json.contains("non-`Eq`") == (kind is RbCompares), tname + "." + m + "\n" + json)
+    }
+  }
+}
+
+///|
+let RB_HEAD : String =
+  #|struct Bag { mut m : Map[String, Int] }
+  #|struct Ev { mut m : Map[String, Int] }
+  #|impl Eq for Ev { fn equal(self : Ev, other : Ev) -> Bool { self.m = other.m; true } }
+  #|#derive(Eq)
+  #|struct Val { mut m : Array[Int] }
+  #|#derive(Eq)
+  #|enum Opt { No, One(Ev) }
+  #|#derive(Eq)
+  #|struct In { e : Ev, n : Int }
+  #|struct Gen[T] { mut v : T }
+  #|impl[T] Eq for Gen[T] { fn equal(self : Gen[T], other : Gen[T]) -> Bool { self.v = other.v; true } }
+  #|struct G { mut fs : Array[(Bag) -> Unit], mut fx : FixedArray[(Bag) -> Unit], mut fm : Map[Int, (Bag) -> Unit], mut p : Ptr, mut a : Ev, mut b : Ev, mut xs : Array[Ev], mut fe : FixedArray[Ev], mut s : Val, mut ss : Array[Val], mut e : Bag }
+  #|#derive(Eq)
+  #|struct Dv { xs : Array[Ev], n : Int }
+  #|#derive(Eq)
+  #|enum De { D0, D1(Ev) }
+  #|#derive(Eq)
+  #|struct Dp { mut xs : Array[Int], n : Int }
+  #|fn nb() -> Bag { Bag::{ m: Map::new() } }
+  #|fn ev() -> Ev { Ev::{ m: Map::new() } }
+  #|fn same[T : Eq](a : T, b : T) -> Bool { a == b }
+  #|let GI : Bag = nb()
+  #|let GE : Ev = ev()
+  #|fn ge() -> Ev { GE }
+  #|
+
+///|
+/// `body` in a callback, and in a function that the callback calls.
+fn rb_check(body : String) -> (Bool, Bool, String) {
+  let mut outer = ""
+  let mut passed = ""
+  for x in [("o", "Ev"), ("os", "Array[Ev]"), ("oi", "ImmArray[Ev]"), ("of", "FixedArray[Ev]"), ("f", "(Bag) -> Unit"), ("fs", "Array[(Bag) -> Unit]"), ("fx", "FixedArray[(Bag) -> Unit]"), ("q", "Ptr"), ("oo", "Opt"), ("on", "In"), ("og", "Gen[Map[String, Int]]"), ("ov", "Val"), ("ovs", "Array[Val]"), ("w", "World"), ("ob", "Bag")] {
+    let (name, ty) = x
+    if has_word(body, name) {
+      outer = outer + ", " + name + " : " + ty
+      passed = passed + ", " + name
+    }
+  }
+  let q = "pub fn q(g : Mutex[G]" + outer + ") -> Unit { g.with_lock(fn(v) { "
+  let (direct, json, ds) = check_one(RB_HEAD + q + body + " }) }")
+  let (wrapped, json2, ds2) = check_one(RB_HEAD + "fn t(v : G" + outer + ") -> Unit { " + body + " }\n" + q + "t(v" + passed + ") }) }")
+  for d in ds { assert(d.code == "E_NOT_SEND", body + "\n" + json) }
+  for d in ds2 { assert(d.code == "E_NOT_SEND", body + "\n" + json2) }
+  (direct, wrapped, body + "\n" + json)
+}
+
+///|
+fn rb_rejects(bodies : Array[String]) -> Unit {
+  let wrong : Array[String] = []
+  for body in bodies {
+    let (direct, wrapped, _) = rb_check(body)
+    if direct { wrong.push(body) }
+    if wrapped { wrong.push("wrapped: " + body) }
+  }
+  assert(wrong.length() == 0, wrong.join("\n"))
+}
+
+///|
+test "lock regions: what a built-in stores in a guarded value is checked" {
+  let cases = [
+    ("Array[Bag]", TArray(TInt), [("push", "v.fs.push(f)"), ("insert", "v.fs.insert(0, f)"), ("extend", "v.fs.extend(fs)")]),
+    ("FixedArray[Bag]", TFixedArray(TInt), [("fill", "v.fx.fill(f)"), ("blit_to", "fx.blit_to(v.fx, 1)")]),
+    ("Map[Int, Bag]", TMap(TInt, TInt), [("set", "v.fm.set(1, f)")]),
+  ]
+  for recv in rb_recvs() {
+    for m in tc_builtin_method_names(recv.1) {
+      if !(reg_builtin_method(recv.1, m) is RbStores) { continue }
+      let mut tested = false
+      for c in cases { if c.0 == recv.0 { for x in c.2 { tested = tested || x.0 == m } } }
+      assert(tested, "no program here stores with " + recv.0 + "." + m)
+    }
+  }
+  for body in ["ptr_write_ptr(v.p, 0L, q)", "ptr_write_ptr(q, 0L, v.p)"] {
+    let (ok, json, ds) = check_one(RB_HEAD + "pub unsafe fn t(g : Mutex[G], q : Ptr) -> Unit { g.with_lock(fn(v) { unsafe { " + body + " } }) }")
+    assert(!ok && ds[0].code == "E_NOT_SEND", body + "\n" + json)
+  }
+  let bodies : Array[String] = []
+  for c in cases { for x in c.2 { bodies.push(x.1) } }
+  // `makei` calls its last argument, and holds what that returns.
+  bodies.push("os.push(FixedArray::makei(1, fn(i : Int) { ignore(i); v.a })[0])")
+  bodies.push("v.xs.push(FixedArray::makei(1, fn(i : Int) { ignore(i); o })[0])")
+  bodies.push("FixedArray::makei(1, fn(i : Int) { ignore(i); o })[0].m = v.a.m")
+  bodies.push("FixedArray::makei(1, fn(i : Int) { ignore(i); GE })[0].m = v.a.m")
+  bodies.push("let k = fn(i : Int) { ignore(i); ge() }; let t = FixedArray::makei(1, k); t[0].m = v.a.m")
+  rb_rejects(bodies)
+}
+
+///|
+test "lock regions: an `equal` that a program wrote may keep either side in the other" {
+  rb_rejects([
+    "let r = v.a == o", "let r = o == v.a", "let r = v.a != o", "let r = o != v.a",
+    "let r = v.xs == os", "let r = os != v.xs",
+    "let r = v.xs.contains(o)", "let r = os.contains(v.a)",
+    "let r = v.xs.index_of(o)", "let r = os.index_of(v.a)",
+    "let r = v.fe.contains(o)", "let r = of.contains(v.a)", "let r = v.fe.index_of(o)", "let r = of.index_of(v.a)",
+    "let r = oi.contains(v.a)", "let r = oi.index_of(v.a)",
+    "let r = Some(v.a) == Some(o)", "let r = (v.a, 1) == (o, 1)", "let r = [v.a] == [o]",
+    "let r = Opt::One(v.a) == oo", "let r = oo == Opt::One(v.a)", "let r = In::{ e: v.a, n: 1 } == on",
+    "let r = Gen::{ v: v.a.m } == og", "let r = same(v.a, o)",
+    "let r = Dv::{ xs: [v.a], n: 0 } == Dv::{ xs: [o], n: 0 }", "let r = D1(o) == D1(v.a)", "let r = v.fe == of",
+    "let l : Result[Ev, Int] = Ok(v.a); let r : Result[Ev, Int] = Ok(o); let c = l == r", "let r = Some([v.a]) == Some([o])",
+    "let r = o.m.length() == 0 && v.a == o", "let r = v.a == o || o.m.length() == 0", "let r = (v.a == o) == true", "let r = !(v.a == o)", "if v.b == v.a && o != v.a { () }",
+    "if Some(o) is Some(x) && x == v.a { () }", "let n = if v.a == o { 1 } else { 2 }", "let r = 1 + v.xs.length() == 1 && !(os == v.xs)",
+    "while v.a == o { () }", "assert(v.a == o)",
+    "match Some(o) { Some(x) if x == v.a => (); _ => () }",
+    "let t = ev(); let c = t == v.a; os.push(t)", "let t = ev(); let c = v.a == t; os.push(t)",
+    "let t = ev(); os.push(t); let c = t == v.a",
+  ])
+  let wrong : Array[String] = []
+  for body in [
+    "let r = v.a == v.b", "let r = v.a != v.b", "let r = v.a == ev()", "let r = v.xs.contains(v.a)", "let r = v.xs == [v.b]",
+    "let r = v.xs.index_of(v.b)", "let r = v.a.m.length() == o.m.length()", "let r = v.xs.contains(ev())", "let r = (v.a.m.length() == 1) == (o.m.length() == 2)", "let r = v.a.m.length() + 1 == o.m.length() * 2 && v.a == v.b", "let t = ev(); let c = t == v.a",
+    // An `equal` that comes with the type only reads.
+    "let r = v.s == ov", "let r = ov != v.s", "let r = v.ss.contains(ov)", "let r = ovs.contains(v.s)", "let r = v.ss == ovs",
+    "let r = ovs.index_of(v.s)", "let r = Some(v.s) == Some(ov)",
+    "let l = Dp::{ xs: v.s.m, n: 1 }; let r = Dp::{ xs: ov.m, n: 1 }; let c = l == r", "let r = Dv::{ xs: [v.a], n: 0 } == Dv::{ xs: [v.b], n: 0 }",
+  ] {
+    let (ok, _, json) = rb_check(body)
+    if !ok { wrong.push(json) }
+  }
+  assert(wrong.length() == 0, wrong.join("\n"))
+}
+
+///|
+let RB_EQ_HEAD : String =
+  #|struct Ks[T] { mut k : T, mut j : T, mut ks : Array[T], mut fs : FixedArray[T], mut im : ImmArray[T] }
+  #|#derive(Eq)
+  #|struct Dd { d : Dv, n : Int }
+  #|fn has[T : Eq](xs : Array[T], x : T) -> Bool { xs.contains(x) }
+  #|
+
+///|
+/// Comparisons of a part of the guarded `Ks[T]` with `o`, or with what `os`, `of` and `oi` hold.
+let RB_EQ_OUT : Array[String] = [
+  "v.k == o", "o == v.k", "v.k != o", "v.ks == os", "v.ks.contains(o)", "v.ks.index_of(o).is_none()", "os.contains(v.k)",
+  "os.index_of(v.k).is_none()", "v.fs.contains(o)", "of.index_of(v.k).is_none()", "v.im.contains(o)", "oi.index_of(v.k).is_none()", "same(v.k, o)",
+  "same(o, v.k)", "has(v.ks, o)", "has(os, v.k)",
+]
+
+///|
+let RB_EQ_IN : Array[String] = ["v.k == v.j", "v.k != v.j", "v.ks.contains(v.k)", "v.ks.index_of(v.j).is_none()", "same(v.k, v.j)", "has(v.ks, v.k)"]
+
+///|
+/// Of `bodies`, those whose verdict is not `want` when `T` is `ty`: written where the lock is
+/// taken, in a function that takes the lock itself, and in a generic one (`ty` empty).
+fn rb_eq_wrong(ty : String, bodies : Array[String], want : Bool) -> Array[String] {
+  let wrong : Array[String] = []
+  for body in bodies {
+    let ps = fn(t : String) -> String {
+      "(g : Mutex[Ks[" + t + "]], o : " + t + ", os : Array[" + t + "], of : FixedArray[" + t + "], oi : ImmArray[" + t + "])"
+    }
+    let forms = if ty.is_empty() {
+      ["fn w[T : Eq]" + ps("T") + " -> Bool { g.with_lock(fn(v) { " + body + " }) }"]
+    } else {
+      [
+        "pub fn q" + ps(ty) + " -> Unit { g.with_lock(fn(v) { let r = " + body + "; ignore(r) }) }",
+        "pub fn q" + ps(ty) + " -> Unit { g.with_lock(fn(v) { if " + body + " { v.ks.clear() } }) }",
+        "fn w" + ps(ty) + " -> Bool { g.with_lock(fn(v) { " + body + " }) }\npub fn q" + ps(ty) + " -> Bool { w(g, o, os, of, oi) }",
+      ]
+    }
+    for form in forms {
+      let (ok, json, ds) = check_one(RB_HEAD + RB_EQ_HEAD + form)
+      for d in ds { assert(d.code == "E_NOT_SEND", form + "\n" + json) }
+      if ok != want { wrong.push(form) }
+    }
+  }
+  wrong
+}
+
+///|
+test "lock regions: an `equal` that a program wrote is found inside other types" {
+  let wrong : Array[String] = []
+  for ty in [
+    "Ev", "Option[Ev]", "Result[Ev, Int]", "Result[Int, Ev]", "(Ev, Int)", "Array[Ev]", "FixedArray[Ev]", "ImmArray[Ev]", "Dv", "De", "Dd",
+    "Opt", "In", "Gen[Ev]", "Option[(Int, Array[Dd])]", "",
+  ] {
+    wrong.extend(rb_eq_wrong(ty, RB_EQ_OUT, false))
+    wrong.extend(rb_eq_wrong(ty, RB_EQ_IN, true))
+  }
+  assert(wrong.length() == 0, wrong.length().to_string() + "\n" + wrong.join("\n"))
+}
+
+///|
+test "lock regions: comparing values that have no `equal` of their own only reads" {
+  let wrong : Array[String] = []
+  for ty in ["Val", "Dp", "Option[Val]", "Result[Dp, Int]", "(Val, Int)", "Array[Array[Int]]"] {
+    let bodies : Array[String] = []
+    for body in RB_EQ_OUT { if !body.contains("same(") && !body.contains("has(") { bodies.push(body) } }
+    wrong.extend(rb_eq_wrong(ty, bodies, true))
+  }
+  assert(wrong.length() == 0, wrong.length().to_string() + "\n" + wrong.join("\n"))
+}
+
+///|
+test "lock regions: a built-in or an expression without a rule can do anything" {
+  let src = RB_HEAD + "fn no_such(b : Bag) -> Unit { ignore(b) }"
+  let tc = check_source_files_with_imports("testpkg", ["test.pion"], [src], [], true).tc
+  let env = env_new(TUnit, [])
+  let bag = TStruct("Bag", [])
+  env_push(env)
+  env_define(env, "v", bag, false)
+  region_enter_lock(tc, env, "v", bag)
+  let st = env.region_st.unwrap_or(region_state_new(tc))
+  let sp = span_new("test.pion", 90, 1)
+  let v = EIdent("v", span_new("test.pion", 90, 9))
+  let kinds = [reg_builtin_fn("no_such"), reg_builtin_method(TArray(TInt), "no_such"), reg_builtin_static("Array", "no_such")]
+  for kind in kinds {
+    assert(kind is RbUnknown, "a name that is not listed")
+    let n = tc.diagnostics.length()
+    let _ = region_args(tc, env, st, [v], RcBuiltin(kind), None, ECall(EIdent("no_such", sp), [v], sp), TUnit, true)
+    assert(tc.diagnostics.length() == n + 1 && tc.diagnostics[n].code == "E_NOT_SEND", "nothing reported")
+  }
+  // Nor does a new object tell what functions it holds while its type is not settled.
+  assert(!reg_known_fn(tc, st, reg_new(st)), "a type that is not settled")
+  // An expression that nothing was recorded of may be any object, and one that has no rule too.
+  let e = EUnit(span_new("test.pion", 90, 20))
+  let at = match reg_val(tc, env, st, e) { Some(x) => x.at; None => -1 }
+  assert(at >= 0 && st.nodes[at / 8].foreign, "not recorded")
+  region_record(tc, env, st, e, bag)
+  let at = match reg_val(tc, env, st, e) { Some(x) => x.at; None => -1 }
+  assert(at >= 0 && st.nodes[at / 8].foreign, "no rule")
+}

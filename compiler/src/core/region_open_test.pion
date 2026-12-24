@@ -1,0 +1,451 @@
+///|
+// Function values, `dyn` and generic values in and around a lock. Such a value may reach any
+// object outside the lock and keep any it is given, unless it is a closure written in the
+// callback, or the guarded value has it already: `check_mutex_value` lets none in that could.
+
+///|
+/// After `RM_HEAD`. The guarded value of the programs is an `Hk` named `v`.
+let RO_HEAD : String =
+  #|let KEEP : Array[Bag] = []
+  #|fn stash(b : Bag) -> Unit { KEEP.push(b) }
+  #|struct Fb { f : (Bag) -> Unit }
+  #|trait Run { fn run(self : Self, b : Bag) -> Unit }
+  #|impl Run for Fb { fn run(self : Fb, b : Bag) -> Unit { (self.f)(b) } }
+  #|struct Hk { mut f : (Bag) -> Unit, mut fs : Array[(Bag) -> Unit], mut fx : FixedArray[(Bag) -> Unit], mut fm : Map[Int, (Bag) -> Unit], mut fo : Option[(Bag) -> Unit], mut ft : ((Bag) -> Unit, Int), mut fb : Fb, mut d : dyn Run, mut a : Bag, mut b : Bag }
+  #|struct Op[T] { mut x : Option[T] }
+  #|struct Gk[T] { mut f : T, mut a : Bag }
+  #|fn gk[T](f : T) -> Gk[T] { Gk::{ f, a: nb() } }
+  #|fn ap1[T, U](x : T, f : (T) -> U) -> U { f(x) }
+  #|fn lk(x : Bag, y : Bag) -> Unit { x.m = y.m }
+  #|fn none(b : Bag) -> Unit { ignore(b.m.length()) }
+  #|fn hk(f : (Bag) -> Unit) -> Hk { Hk::{ f, fs: [], fx: FixedArray::make(1, none), fm: Map::new(), fo: None, ft: (none, 0), fb: Fb::{ f: none }, d: Fb::{ f: none }, a: nb(), b: nb() } }
+  #|fn runh(h : Hk) -> Unit { (h.f)(h.a) }
+  #|fn setf(h : Hk, f : (Bag) -> Unit) -> Unit { h.f = f }
+  #|fn setrun(h : Hk, f : (Bag) -> Unit) -> Unit { h.f = f; f(h.a) }
+  #|fn setall(h : Hk, fs : Array[(Bag) -> Unit]) -> Unit { h.fs = fs }
+  #|fn sett[T](h : Gk[T], f : T) -> Unit { h.f = f }
+  #|fn Hk::put(self : Hk, f : (Bag) -> Unit) -> Unit { self.fs.push(f) }
+  #|fn mksink(x : Bag) -> (Bag) -> Unit { fn(b : Bag) { x.kids.push(b) } }
+  #|fn Bag::sinkm(self : Bag) -> (Bag) -> Unit { fn(b : Bag) { self.kids.push(b) } }
+  #|fn mkgive(x : Bag) -> (Bag) -> Unit { fn(b : Bag) { b.kids.push(x) } }
+  #|fn mksinkm(p : Pair) -> (Bag) -> Unit { fn(b : Bag) { p.a.m = b.m } }
+  #|fn mkwrap(f : (Bag) -> Unit) -> (Bag) -> Unit { fn(b : Bag) { f(b) } }
+  #|fn mkarr(x : Bag) -> Array[(Bag) -> Unit] { [mksink(x)] }
+  #|fn mkfb(x : Bag) -> Fb { Fb::{ f: mksink(x) } }
+  #|fn mkdyn(x : Bag) -> dyn Run { Fb::{ f: mksink(x) } }
+  #|fn mkth(x : Bag) -> () -> Bag { fn() { x } }
+  #|fn callfb(h : Fb, b : Bag) -> Unit { (h.f)(b) }
+  #|fn calla(hs : Array[(Bag) -> Unit], b : Bag) -> Unit { (hs[0])(b) }
+  #|fn calld(d : dyn Run, b : Bag) -> Unit { d.run(b) }
+  #|fn callt[T : Run](d : T, b : Bag) -> Unit { d.run(b) }
+  #|fn keepg(b : Bag) -> Unit { KEEP.push(b) }
+  #|fn mgi() -> (Bag) -> Unit { fn(b) { GI.m = b.m } }
+  #|fn mti() -> (Bag) -> Unit { fn(b) { TI.m = b.m } }
+  #|fn mkeep() -> (Bag) -> Unit { fn(b) { KEEP.push(b) } }
+  #|fn mstash() -> (Bag) -> Unit { stash }
+  #|fn mnone() -> (Bag) -> Unit { fn(b) { ignore(b.m.length()) } }
+  #|fn mnew() -> (Bag) -> Unit { let t = nb(); fn(b) { t.m = b.m } }
+  #|fn mgen[T](x : T) -> (Bag) -> Unit { ignore(x); fn(b) { GI.m = b.m } }
+  #|fn mfb(h : Fb) -> (Bag) -> Unit { fn(b) { (h.f)(b) } }
+  #|fn marr(xs : Array[Bag]) -> (Bag) -> Unit { fn(b) { xs[0].m = b.m } }
+  #|fn mth(h : () -> Bag) -> (Bag) -> Unit { fn(b) { h().m = b.m } }
+  #|fn mkept(t : Bag) -> (Bag) -> Unit { KEEP.push(t); fn(b) { t.m = b.m } }
+  #|fn mkept2(t : Bag) -> (Bag) -> Unit { stash(t); fn(b) { t.m = b.m } }
+  #|fn mown() -> (Bag) -> Unit { let t = nb(); KEEP.push(t); fn(b) { t.m = b.m } }
+  #|fn mtook() -> (Bag) -> Unit { let t = KEEP[0]; fn(b) { t.m = b.m } }
+  #|trait Fac { fn fac(self : Self) -> (Bag) -> Unit }
+  #|impl Fac for Int { fn fac(self : Int) -> (Bag) -> Unit { ignore(self); fn(b) { GI.m = b.m } } }
+  #|fn Hk::fresh() -> Hk { hk(fn(b) { KEEP.push(b) }) }
+  #|
+
+///|
+/// A program for each of `bodies`: name, code, whether it is the body of a lock callback.
+fn ro_cases(bodies : Array[(String, String, Bool)], false_reports~ : Array[String] = []) -> Array[RmCase] {
+  let out : Array[RmCase] = []
+  for x in bodies {
+    let (name, body, in_lock) = x
+    let mut params = if has_word(body, "g") || in_lock { "g : Mutex[Hk]" } else { "" }
+    for p in [("o", "Bag"), ("f", "(Bag) -> Unit"), ("fs", "Array[(Bag) -> Unit]"), ("os", "Array[Bag]"), ("fb", "Fb"), ("d", "dyn Run"), ("gg", "Mutex[Gk[(Bag) -> Unit]]"), ("dd", "Mutex[Array[dyn Run]]")] {
+      if has_word(body, p.0) { params = params + (if params == "" { "" } else { ", " }) + p.0 + " : " + p.1 }
+    }
+    let code = if in_lock { "g.with_lock(fn(v) { " + body + " })" } else { body }
+    out.push(RmCase::{ name, src: "\npub fn q" + out.length().to_string() + "(" + params + ") -> Unit { " + code + " }\n", false_report: false_reports.contains(name) })
+  }
+  out
+}
+
+///|
+fn ro_rejects(bodies : Array[(String, String, Bool)]) -> Unit {
+  let accepted = rm_accepted(ro_cases(bodies), head=RO_HEAD)
+  assert(accepted.length() == 0, "accepted:\n" + accepted.join("\n"))
+}
+
+///|
+fn ro_in_lock(bodies : Array[String]) -> Array[(String, String, Bool)] {
+  let out : Array[(String, String, Bool)] = []
+  for b in bodies { out.push((b, b, true)) }
+  out
+}
+
+///|
+/// Every way to leave the function value `X` in a guarded value: code, whether it is in the
+/// callback, and whether it is rejected whatever `X` is: a named function does it, or a store
+/// that proves nothing new.
+let RO_IN : Array[(String, Bool, Bool)] = [
+  ("ignore(Mutex::new(hk(X)))", false, false),
+  ("let h = hk(X); ignore(Mutex::new(move h))", false, false),
+  ("g.set(hk(X))", false, false),
+  ("ignore(g.replace(hk(X)).a.m.length())", false, false),
+  ("ignore(g.replace_with(fn(_w : Hk) -> (Hk, Int) { (hk(X), 0) }))", false, false),
+  ("g.update(fn(_w) { hk(X) })", false, false),
+  ("ignore(g.lock().a.m.length()); g.unlock(hk(X))", false, true),
+  ("gg.with_lock(fn(w) { w.f = X })", false, false),
+  ("gg.with_lock(fn(w) { sett(w, X) })", false, true),
+  ("dd.with_lock(fn(w) { w.push(Fb::{ f: X }) })", false, false),
+  ("v.f = X", true, false),
+  ("v.fs.push(X)", true, false),
+  ("v.fs.insert(0, X)", true, false),
+  ("v.fs.extend([X])", true, false),
+  ("v.fs = [X]", true, false),
+  ("v.fs[0] = X", true, false),
+  ("v.fx.fill(X)", true, false),
+  ("v.fx[0] = X", true, false),
+  ("FixedArray::make(1, X).blit_to(v.fx, 1)", true, false),
+  ("FixedArray::make(1, X).blit_to(dst=v.fx, 1)", true, false),
+  ("v.fm.set(1, X)", true, false),
+  ("v.fm[1] = X", true, false),
+  ("v.fm = Map([(1, X)])", true, false),
+  ("v.fo = Some(X)", true, false),
+  ("v.ft = (X, 1)", true, false),
+  ("v.fb = Fb::{ f: X }", true, false),
+  ("v.d = Fb::{ f: X }", true, false),
+  ("let xs = []; xs.push(X); v.fs = xs", true, false),
+  ("let xs : Array[(Bag) -> Unit] = []; xs.push(X); v.fs = xs", true, false),
+  ("let xs = []; xs.push(X); v.fs.extend(xs)", true, false),
+  ("let k = v; k.f = X", true, false),
+  ("let k = v.fs; k.push(X)", true, false),
+  ("let k = fn() { v.f = X }; k()", true, false),
+  ("setf(v, X)", true, true),
+  ("setrun(v, X)", true, true),
+  ("setall(v, [X])", true, true),
+  ("v.put(X)", true, true),
+  ("setf(v, idt(X))", true, true),
+  ("let xs = [X]; setall(v, xs)", true, true),
+  ("let mut x = None; x = Some(X); setf(v, x.unwrap_or(none))", true, true),
+]
+
+///|
+fn ro_in(x : String, skip_named~ : Bool = false) -> Array[(String, String, Bool)] {
+  let out : Array[(String, String, Bool)] = []
+  for e in RO_IN {
+    let (form, in_lock, named) = e
+    if named && skip_named { continue }
+    let body = form.replace("X", x)
+    out.push((body, body, in_lock))
+  }
+  out
+}
+
+///|
+/// `RO_IN` has each method of a built-in type that puts something in a guarded value, so that a
+/// new one that does not lead to `check_mutex_value` cannot go unnoticed.
+test "lock regions: the ways into a guarded value are all listed" {
+  let missing : Array[String] = []
+  for t in [TMutex(TInt), TArray(TInt), TFixedArray(TInt), TMap(TInt, TInt)] {
+    for m in tc_builtin_method_names(t) {
+      if !(reg_builtin_method(t, m) is RbStores) && !(t is TMutex(_) && m != "lock" && m != "with_lock") { continue }
+      let mut found = false
+      for e in RO_IN { found = found || e.0.contains("." + m + "(") }
+      if !found { missing.push(ty_to_string(t) + "." + m) }
+    }
+  }
+  assert(missing.length() == 0, missing.join(" "))
+}
+
+///|
+test "lock regions: no function that reaches something outside gets into a guarded value" {
+  for x in [
+    "f", "fb.f", "fs[0]", "mksink(o)", "mkgive(o)", "mkwrap(f)", "mkwrap(mksink(o))", "mfb(fb)", "mfb(Fb::{ f })", "marr([o])", "marr(os)",
+    "mth(fn() { o })", "mth(mkth(o))", "fn(b : Bag) { o.m = b.m }", "fn(b : Bag) { d.run(b) }", "mkfb(o).f", "mkarr(o)[0]",
+    "(if o.m.length() > 0 { f } else { none })",
+  ] { ro_rejects(ro_in(x)) }
+}
+
+///|
+test "lock regions: a function that a call made from new objects gets in only if it is bound to them" {
+  let ok = ["fn(b : Bag) { ignore(b.m.length()) }", "mnone()", "mnew()", "mksink(nb())", "marr([nb()])"]
+  for x in ok { rm_check_accepted(ro_cases(ro_in(x, skip_named=true)), head=RO_HEAD) }
+  // It may hold no argument, and reach top-level state all the same.
+  let bodies : Array[(String, String, Bool)] = []
+  for x in ["mgi()", "mti()", "mkeep()", "mstash()", "mgen(1)", "mgen(nb())", "mkept(nb())", "mkept2(nb())", "mown()", "mtook()", "(1).fac()", "stash", "fn(b : Bag) { GI.m = b.m }", "fn(b : Bag) { KEEP.push(b) }"] {
+    for body in [
+      "let k = Mutex::new(hk(" + x + ")); k.with_lock(fn(v) { runh(v) })",
+      "let h = hk(" + x + "); let k = Mutex::new(move h); k.with_lock(fn(v) { runh(v) })",
+      "g.set(hk(" + x + ")); g.with_lock(fn(v) { runh(v) })",
+      "g.with_lock(fn(v) { v.f = " + x + "; runh(v) })",
+      "g.with_lock(fn(v) { v.fs.push(" + x + "); calla(v.fs, v.a) })",
+      "gg.with_lock(fn(w) { w.f = " + x + "; (w.f)(w.a) })",
+    ] { bodies.push((body, body, false)) }
+  }
+  for body in [
+    "let k = Mutex::new(Hk::fresh()); k.with_lock(fn(v) { runh(v) })",
+    "let t = nb(); let k = Mutex::new(hk(mksink(t))); t.m = Map::new(); k.with_lock(fn(v) { runh(v) })",
+    "let t = nb(); let k = Mutex::new(hk(mksink(t))); KEEP.push(t); k.with_lock(fn(v) { runh(v) })",
+    "let t = nb(); KEEP.push(t); let k = Mutex::new(hk(mksink(t))); k.with_lock(fn(v) { runh(v) })",
+    "let t = nb(); let ts = [t]; let k = Mutex::new(hk(marr(ts))); t.m = Map::new(); k.with_lock(fn(v) { runh(v) })",
+    "let t = nb(); for i in 0..<2 { let k = Mutex::new(hk(mksink(t))); k.with_lock(fn(v) { runh(v) }); ignore(i) }",
+  ] { bodies.push((body, body, false)) }
+  ro_rejects(bodies)
+}
+
+///|
+test "lock regions: a function of another package gets in only as one of this package does" {
+  let dep = check_source_files_with_imports("dep", ["lib.pion"], [
+    "pub struct Bag { pub mut m : Map[String, Int] }\npub struct Hk { pub mut f : (Bag) -> Unit, pub mut a : Bag }\nlet GI : Bag = nb()\nlet KEEP : Array[Bag] = []\npub fn nb() -> Bag { Bag::{ m: Map::new() } }\npub fn mgi() -> (Bag) -> Unit { fn(b) { GI.m = b.m } }\npub fn mkept(t : Bag) -> (Bag) -> Unit { KEEP.push(t); fn(b) { t.m = b.m } }\npub fn mnone() -> (Bag) -> Unit { fn(b) { ignore(b.m.length()) } }\npub fn mksink(t : Bag) -> (Bag) -> Unit { fn(b) { t.m = b.m } }\npub fn setf(h : Hk, f : (Bag) -> Unit) -> Unit { h.f = f }\npub fn runh(h : Hk) -> Unit { (h.f)(h.a) }\n",
+  ], [], true)
+  assert(dep.diagnostics.length() == 0, check_result_to_json(dep.diagnostics))
+  for case in [
+    ("v.f = dep::mgi(); dep::runh(v)", false),
+    ("v.f = dep::mkept(dep::nb()); dep::runh(v)", false),
+    ("v.f = dep::mksink(o)", false),
+    ("dep::setf(v, dep::mksink(o))", false),
+    ("let t = dep::nb(); dep::setf(v, dep::mksink(t)); o.m = t.m", false),
+    ("v.f = dep::mnone(); dep::runh(v)", true),
+    ("v.f = dep::mksink(dep::nb()); dep::runh(v)", true),
+  ] {
+    let (body, want) = case
+    let src = "import \"dep\"\npub fn q(g : Mutex[dep::Hk]" + (if has_word(body, "o") { ", o : dep::Bag" } else { "" }) + ") -> Unit { g.with_lock(fn(v) { " + body + " }) }\n"
+    let cr = check_source_files_with_imports("app", ["lib.pion"], [src], [ImportedPkg::{ name: "dep", tc: dep.tc }], true)
+    assert((cr.diagnostics.length() == 0) == want, src + check_result_to_json(cr.diagnostics))
+    for d in cr.diagnostics { assert(d.code == "E_NOT_SEND", src + check_result_to_json(cr.diagnostics)) }
+  }
+}
+
+///|
+test "lock regions: a function value not written here may keep, or give, any object" {
+  ro_rejects(ro_in_lock([
+    "app(v.a, mksink(o))",
+    "v.a.with(mksink(o))",
+    "app(v.a, mkwrap(mksink(o)))",
+    "app(v.a, mksinkm(Pair::{ a: o, b: nb(), xs: [] }))",
+    "app(v.a, f)",
+    "app(v.a, mkarr(o)[0])",
+    "app(v.a, stash)",
+    "let c = mksink(v.a); c(o)",
+    "let c = mksink(o); c(v.a)",
+    "app(o, mksink(v.a))",
+    "o.with(mksink(v.a))",
+    "app(v.a, fn(b : Bag) { f(b) })",
+    "app(v.a, fn(b : Bag) { mksink(o)(b) })",
+    "let c = fn() { mksink(o) }; c()(v.a)",
+    "let c = fn() { f }; app(v.a, c())",
+    "callfb(Fb::{ f: mksink(o) }, v.a)",
+    "callfb(mkfb(o), v.a)",
+    "callfb(fb, v.a)",
+    "calla([mksink(o)], v.a)",
+    "calla(fs, v.a)",
+    "calld(mkdyn(o), v.a)",
+    "calld(d, v.a)",
+    "callt(mkfb(o), v.a)",
+    "d.run(v.a)",
+    "(mkfb(v.a).f)(o)",
+    "put(mkth(o)(), v.a.m)",
+    "let t = nb(); let c = mksink(t); app(v.a, c); o.m = t.m",
+    "let t = nb(); let c = mksink(t); keepg(t); app(v.a, c)",
+    "let t = nb(); setrun(v, mksink(t)); o.kids.push(t)",
+    "let t = nb(); setrun(v, mksink(t)); o.m = t.m",
+    "let t = nb(); setf(v, mksink(t)); o.kids.push(t)",
+    "let t = nb(); v.f = mksink(t); os.push(t)",
+    "let t = nb(); setall(v, [mksink(t)]); os.push(t)",
+    "let t = nb(); let c = mksink(t); setrun(v, c); os.push(t)",
+    "o.kids.push(nb()); let t = o.kids[0]; setf(v, mksink(t))",
+    "let r = ap1(1, fn(n) { ignore(n); lk(v.b, v.a); [mksink(o)] }); r[0](v.a)",
+    "let r = ap1(1, fn(n) { ignore(n); let xs = []; xs.push(f); xs }); r[0](v.a)",
+    "let r = ap1(1, fn(n) { ignore(n); let xs = []; xs.push(o); xs }); r[0].m = v.a.m",
+    "let r = ap1(1, fn(n) { ignore(n); let xs = []; xs.push(v.a); xs }); os.push(r[0])",
+  ]))
+}
+
+///|
+test "lock regions: function values of the guarded value, or that no guarded value meets" {
+  rm_check_accepted(ro_cases(ro_in_lock([
+    "(v.f)(v.a)",
+    "runh(v)",
+    "app(v.a, v.f)",
+    "v.a.with(v.f)",
+    "callfb(v.fb, v.a)",
+    "calla(v.fs, v.a)",
+    "calld(v.d, v.a)",
+    "v.d.run(v.a)",
+    "(v.fs[0])(v.b)",
+    "for h in v.fs { h(v.a) }",
+    "v.f = v.fs[0]",
+    "v.fs.push(v.f)",
+    "let h = v.f; v.fs.push(h); h(v.b)",
+    "f(o)",
+    "app(o, mksink(o))",
+    "app(o, f); ignore(v.a.m.length())",
+    "app(v.a, fn(b : Bag) { ignore(b.m.length() + o.m.length()) })",
+    "v.a.with(fn(b : Bag) { b.kids.push(nb()) })",
+    "let c = fn(b : Bag) { b.m = v.b.m }; c(v.a); c(nb())",
+    "let r : Array[Int] = ap1(1, fn(n) { ignore(n); lk(v.b, v.a); [] }); ignore(r)",
+  ])), head=RO_HEAD)
+}
+
+///|
+test "lock regions: what `docs/diagnostics.md` says to write instead of passing a function value" {
+  rm_check_accepted(
+    ro_cases([
+      ("closure", "g.with_lock(fn(v) { v.a.with(fn(b) { b.m.set(\"n\", 1) }) })", false),
+      ("closure with outside data", "let n = o.m.length(); g.with_lock(fn(v) { v.a.with(fn(b) { b.m.set(\"n\", n) }) })", false),
+      ("closure with a named function", "g.with_lock(fn(v) { v.a.with(fn(b) { none(b) }) })", false),
+      ("assigned in the callback", "g.with_lock(fn(v) { v.f = fn(b) { ignore(b.m.length()) }; runh(v) })", false),
+      ("call after the lock", "let n = g.with_lock(fn(v) { v.a.m.length() }); let b = nb(); b.m.set(\"n\", n); f(b)", false),
+      ("replace first", "let h = g.replace(hk(fn(b) { ignore(b.m.length()) })); f(h.a); app(h.b, mksink(o))", false),
+      ("part of the same value", "g.with_lock(fn(v) { (v.f)(v.a) })", false),
+      ("a new object", "g.with_lock(fn(v) { (v.f)(nb()) })", false),
+    ]),
+    head=RO_HEAD,
+  )
+}
+
+///|
+/// Safe, and rejected: what the function does with the objects is not looked at. This is a list
+/// to shorten.
+test "lock regions: function values that are rejected although nothing leaves" {
+  let bodies = ro_in_lock([
+    "app(v.a, mksink(v.b))",
+    "calla(mkarr(v.b), v.a)",
+    "callfb(mkfb(v.b), v.a)",
+    "calld(mkdyn(v.b), v.a)",
+    "put(mkth(v.b)(), v.a.m)",
+    "(mkfb(v.a).f)(nb())",
+    "app(v.a, none)",
+    "setf(v, none)",
+  ])
+  let names : Array[String] = []
+  for b in bodies { names.push(b.0) }
+  rm_check_accepted(ro_cases(bodies, false_reports=names), head=RO_HEAD)
+}
+
+///|
+test "lock regions: the same with and without written types" {
+  let head = RM_HEAD + RO_HEAD
+  for case in [
+    ("let xs = []; xs.push(o); v.a.kids.extend(xs)", "let xs : Array[Bag] = []; xs.push(o); v.a.kids.extend(xs)", false),
+    ("let xs = []; xs.push(v.a); os.push(xs[0])", "let xs : Array[Bag] = []; xs.push(v.a); os.push(xs[0])", false),
+    ("let xs = []; app(v.a, fn(b) { xs.push(b) }); os.push(xs[0])", "let xs : Array[Bag] = []; app(v.a, fn(b : Bag) { xs.push(b) }); os.push(xs[0])", false),
+    ("let mut x = None; x = Some(v.a); if x is Some(b) { os.push(b) }", "let mut x : Option[Bag] = None; x = Some(v.a); if x is Some(b) { os.push(b) }", false),
+    ("let mut x = Ok(1); x = Err(v.a); match x { Err(b) => os.push(b); Ok(_) => () }", "let mut x : Result[Int, Bag] = Ok(1); x = Err(v.a); match x { Err(b) => os.push(b); Ok(_) => () }", false),
+    ("let m = Map::new(); m.set(1, v.a); if m.get(1) is Some(b) { os.push(b) }", "let m : Map[Int, Bag] = Map::new(); m.set(1, v.a); if m.get(1) is Some(b) { os.push(b) }", false),
+    ("let m = Map::new(); m[1] = v.a; if m.get(1) is Some(b) { os.push(b) }", "let m : Map[Int, Bag] = Map::new(); m[1] = v.a; if m.get(1) is Some(b) { os.push(b) }", false),
+    ("let xs = []; if xs.length() > 0 { xs[0] = v.a }; os.push(xs[0])", "let xs : Array[Bag] = []; if xs.length() > 0 { xs[0] = v.a }; os.push(xs[0])", false),
+    ("let p = Op::{ x: None }; p.x = Some(v.a); if p.x is Some(b) { os.push(b) }", "let p : Op[Bag] = Op::{ x: None }; p.x = Some(v.a); if p.x is Some(b) { os.push(b) }", false),
+    ("let xs = []; xs.push(mksink(o)); v.fs = xs", "let xs : Array[(Bag) -> Unit] = []; xs.push(mksink(o)); v.fs = xs", false),
+    ("let xs = []; xs.push(v.a); v.b.kids.push(xs[0])", "let xs : Array[Bag] = []; xs.push(v.a); v.b.kids.push(xs[0])", true),
+    ("let xs = []; xs.push(nb()); xs[0].m = v.a.m", "let xs : Array[Bag] = []; xs.push(nb()); xs[0].m = v.a.m", true),
+    ("let xs = []; xs.push(1); ignore(xs.length() + v.a.m.length())", "let xs : Array[Int] = []; xs.push(1); ignore(xs.length() + v.a.m.length())", true),
+    ("let mut x = None; x = Some(v.a); if x is Some(b) { ignore(b.m.length()) }", "let mut x : Option[Bag] = None; x = Some(v.a); if x is Some(b) { ignore(b.m.length()) }", true),
+  ] {
+    let (bare, typed, want) = case
+    for body in [bare, typed] {
+      let src = head + ro_cases([(body, body, true)])[0].src
+      let (ok, json, ds) = check_one(src)
+      assert(ok == want, body + "\n" + json)
+      for d in ds { assert(d.code == "E_NOT_SEND", body + "\n" + json) }
+    }
+  }
+}
+
+///|
+/// What the guarded value has is known to reach nothing outside only while nothing from outside
+/// is given to it, and while the `Mutex` has one owner or stays in one thread.
+test "lock regions: a function of the guarded value gets no object from outside" {
+  ro_rejects(ro_in_lock([
+    "(v.f)(o)",
+    "let h = v.f; h(o)",
+    "let t = nb(); (v.f)(t); o.kids.push(t)",
+    "let t = nb(); app(t, v.f); os.push(t)",
+    "(v.fs[0])(o)",
+    "for h in v.fs { h(o) }",
+    "match v.fo { Some(h) => h(o); None => () }",
+    "if v.fo is Some(h) { h(o) }",
+    "(v.ft.0)(o)",
+    "(v.fb.f)(o)",
+    "v.d.run(o)",
+    "app(o, v.f)",
+    "o.with(v.f)",
+    "callfb(Fb::{ f: v.f }, o)",
+    "calla([v.f], o)",
+    "app(o, fn(b : Bag) { (v.f)(b) })",
+    "v.b = o; runh(v)",
+  ]))
+  for t in ["(Bag) -> Unit", "Array[(Bag) -> Unit]", "Option[(Bag) -> Unit]", "dyn Run"] {
+    let call = match t {
+      "Array[(Bag) -> Unit]" => "v[0](X)"
+      "Option[(Bag) -> Unit]" => "if v is Some(h) { h(X) }"
+      "dyn Run" => "v.run(X)"
+      _ => "v(X)"
+    }
+    let pass = match t { "Array[(Bag) -> Unit]" => "calla(v, X)"; "Option[(Bag) -> Unit]" => "app(X, v.unwrap_or(none))"; "dyn Run" => "calld(v, X)"; _ => "app(X, v)" }
+    for form in [call, pass] {
+      for case in [("o", "", false), ("nb()", "", true), ("t", "; os.push(t)", false)] {
+        let (x, after, want) = case
+        if want && t.starts_with("Option") && form == pass { continue }
+        let (ok, json, _) = check_one(RM_HEAD + RO_HEAD + "pub fn q(g : Mutex[" + t + "], o : Bag, os : Array[Bag]) -> Unit { ignore(o.m.length() + os.length()); g.with_lock(fn(v) { let t = nb(); " + form.replace("X", x) + after + " }) }")
+        assert(ok == want, t + " | " + form + " | " + x + "\n" + json)
+      }
+    }
+  }
+  let get = "struct Gt { mut f : () -> Bag, mut b : Bag }\nfn callh(h : () -> Bag) -> Bag { h() }\n"
+  for case in [
+    ("v.b.kids.push((v.f)())", true),
+    ("(v.f)().m = v.b.m", true),
+    ("v.f = fn() { nb() }; v.b = (v.f)()", true),
+    ("(v.f)().m = o.m", false),
+    ("(v.f)().kids.push(o)", false),
+    ("o.kids.push((v.f)())", false),
+    ("KEEP.push((v.f)())", false),
+    ("let h = v.f; o.kids.push(callh(h))", false),
+    ("o.kids.push(callh(v.f))", false),
+    ("v.b.kids.push(callh(v.f))", true),
+  ] {
+    let (body, want) = case
+    let (ok, json, _) = check_one(RM_HEAD + RO_HEAD + get + "pub fn q(g : Mutex[Gt], o : Bag) -> Unit { ignore(o.m.length()); g.with_lock(fn(v) { " + body + " }) }")
+    assert(ok == want, body + "\n" + json)
+  }
+}
+
+///|
+test "lock regions: a `Mutex` that guards a function goes to another thread only with its one owner" {
+  let run = "scope(w, fn(s) { spawn(s, fn() { let h = move k; h.with_lock(fn(v) { runh(v) }) }) })"
+  for case in [
+    ("let k = Mutex::new(hk(mnone())); " + run, true),
+    ("let k = Mutex::new(hk(mnone())); scope(w, fn(s) { spawn(s, fn() { k.with_lock(fn(v) { runh(v) }) }) })", false),
+    ("let k = Mutex::new(hk(mnone())); let k2 = k; " + run + "; k2.with_lock(fn(v) { runh(v) })", false),
+    ("let k = Mutex::new(hk(mnone())); k.with_lock(fn(v) { ignore(v.a.m.length() + o.m.length()) }); " + run, false),
+    ("let k = Mutex::new(hk(mnone())); inst(k); " + run, false),
+    ("scope(w, fn(s) { spawn(s, fn() { GK.with_lock(fn(v) { runh(v) }) }) })", false),
+  ] {
+    let (body, want) = case
+    let (ok, json, ds) = check_one(RM_HEAD + RO_HEAD + "fn inst(k : Mutex[Hk]) -> Unit { k.with_lock(fn(v) { v.a = nb() }) }\nlet GK : Mutex[Hk] = Mutex::new(hk(mnone()))\npub fn q(w : World, o : Bag) -> Unit { ignore(o.m.length()); " + body + " }")
+    assert(ok == want, body + "\n" + json)
+    for d in ds { assert(d.code == "E_NOT_SEND", body + "\n" + json) }
+  }
+}
+
+///|
+test "lock regions: named callback refines an unresolved mutex payload before Send check" {
+  let head = RM_HEAD + "fn read_int(o : Option[Int]) -> Int { o.unwrap_or(0) }\nfn read_bag(o : Option[Bag]) -> Int { match o { Some(b) => b.m.length(); None => 0 } }\n"
+  for case in [
+    ("ignore(Mutex::new(None).with_lock(read_int))", true),
+    ("let m = Mutex::new(None); ignore(m.with_lock(read_int))", true),
+    ("ignore(Mutex::new(None).with_lock(read_bag))", false),
+    ("let m = Mutex::new(None); ignore(m.with_lock(read_bag))", false),
+  ] {
+    let (body, want) = case
+    let (ok, json, ds) = check_one(head + "pub fn q() -> Unit { " + body + " }")
+    assert(ok == want, body + "\n" + json)
+    for d in ds { assert(d.code == "E_NOT_SEND", body + "\n" + json) }
+  }
+}

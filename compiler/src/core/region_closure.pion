@@ -1,0 +1,290 @@
+// Which objects the closures inside a `Mutex` callback get as parameters, and what they may
+// store there: the calls that run them have to show it (`RegionState` in weak.pion).
+
+///|
+/// What the closures a call may run have left in their parameters.
+struct RegKept {
+  clos : Array[Int]
+  stored : Array[Int]
+  parts : RegParts
+}
+
+///|
+/// Indices in `st.clos` of the closures that code given `roots` can call.
+fn reg_reached(st : RegionState, roots : Array[Int]) -> Array[Int] {
+  let out : Array[Int] = []
+  let seen : Map[Int, Bool] = Map([])
+  let work : Array[Int] = []
+  for r in roots { work.push(r / 8) }
+  while work.pop() is Some(id) {
+    if seen.contains(id) { continue }
+    seen.set(id, true)
+    let n = st.nodes[id]
+    if n.clo >= 0 {
+      out.push(n.clo)
+      if !st.clos[n.clo].ret_holds { continue }
+      work.push(st.clos[n.clo].ret / 8)
+    }
+    for c in n.children { work.push(c) }
+  }
+  out
+}
+
+///|
+/// `RegNode.clo`: a function whose body is not looked at here. Its children are what it may capture.
+let REG_CLO_UNKNOWN : Int = -2
+
+///|
+fn reg_unknown_fn(st : RegionState, foreign~ : Bool = false) -> Int {
+  let r = reg_new(st, ext=foreign)
+  st.nodes[r / 8].clo = REG_CLO_UNKNOWN
+  r
+}
+
+///|
+/// An object that code outside the lock can reach.
+fn reg_outside(st : RegionState) -> Int {
+  let r = reg_new(st, ext=true)
+  st.nodes[r / 8].escaped_below_depth = -1
+  r
+}
+
+///|
+/// The objects that a function given `r` can change: all it can reach from there, except
+/// through a copy, or what a closure has and does not return.
+fn reg_given(st : RegionState, r : Int) -> Array[Int] {
+  let out : Array[Int] = []
+  let seen : Map[Int, Bool] = Map([])
+  let work = [r / 8]
+  while work.pop() is Some(id) {
+    let n = st.nodes[id]
+    if seen.contains(id) { continue }
+    seen.set(id, true)
+    if n.clo >= 0 {
+      if st.clos[n.clo].ret_holds { work.push(st.clos[n.clo].ret / 8) }
+      continue
+    }
+    if !n.link { out.push(id) }
+    if !n.detached { for x in n.children { work.push(x) } }
+  }
+  out
+}
+
+///|
+/// Whether `r` holds part of a guarded value for certain, not only by its type.
+fn reg_owned(st : RegionState, r : Int) -> Bool {
+  let mut owned = false
+  reg_each(st, r, true, fn(id) { owned = owned || st.nodes[id].owner_mask != 0 })
+  owned
+}
+
+///|
+/// Locks (`1 << k`) for which code given `refs` may get at an object from elsewhere: neither
+/// part of that lock's value, nor made in its callback and held by nobody outside.
+fn reg_elsewhere(st : RegionState, refs : Array[Int]) -> Int {
+  let mut owners = 0
+  let mut depth = REG_INF
+  let seen : Map[Int, Bool] = Map([])
+  let work : Array[Int] = []
+  for r in refs { work.push(r / 8) }
+  while work.pop() is Some(id) {
+    if seen.contains(id) { continue }
+    seen.set(id, true)
+    let n = st.nodes[id]
+    if n.owner_mask != 0 {
+      owners = owners | n.owner_mask
+      continue
+    }
+    if n.foreign { return REG_FED_OUTSIDE }
+    if n.clo >= 0 {
+      if !st.clos[n.clo].ret_holds { continue }
+      work.push(st.clos[n.clo].ret / 8)
+    }
+    depth = reg_min(depth, n.escaped_below_depth)
+    if !n.detached { for c in n.children { work.push(c) } }
+  }
+  let mut bad = if owners == 0 {
+    0
+  } else if (owners & (owners - 1)) != 0 {
+    REG_FED_OUTSIDE
+  } else {
+    REG_FED_OUTSIDE & owners.lnot()
+  }
+  for k in 0..<st.lock_depths.length() { if depth < st.lock_depths[k] { bad = bad | (1 << k) } }
+  bad
+}
+
+///|
+/// The closures a call may run get their parameters from the callee, which has the receiver,
+/// the arguments, new objects and top-level state. Notes for which locks those are all part
+/// of its value or new (top-level state is left to `region_ask_calls`), and makes them hold
+/// what the closures store. No type counts as evidence. `None`: it runs no known closure.
+fn region_feed(
+  tc : TypeChecker, env : Env, st : RegionState, args : Array[Expr], refs : Array[Option[RegVal]], open : Bool,
+  c : Option[Int], e : Expr,
+) -> Option[RegKept] {
+  let roots : Array[Int] = []
+  let srcs : Array[Int] = []
+  // Without a value of its own a call shows nothing about what it passes on.
+  let mut shown = false
+  match c { Some(f) => roots.push(f); None => () }
+  for ref in refs {
+    match ref {
+      Some(v) => {
+        srcs.push(v.at)
+        if reg_holds_fn(tc, st, v.ty) {
+          roots.push(v.at)
+          shown = shown || st.nodes[v.at / 8].owner_mask != 0
+        } else {
+          shown = true
+        }
+      }
+      None => ()
+    }
+  }
+  if roots.length() == 0 { return None }
+  // In a closure, a function that a parameter is or holds may be any other closure that is
+  // passed along with this one: that call sees what this one gives it.
+  for r in roots {
+    let mask = st.nodes[r / 8].param_mask
+    if mask == 0L { continue }
+    for q in 0..<st.clos.length() {
+      let clo = st.clos[q]
+      if clo.node >= 0 || (mask & (1L << reg_min(q, REG_CLO_BITS))) == 0L { continue }
+      for i in 0..<args.length() {
+        match refs[i] {
+          Some(v) if v.at / 8 != r / 8 => clo.given.push(RegGiven::{ reg: v.at, ty: v.ty, value: args[i] })
+          _ => ()
+        }
+      }
+    }
+  }
+  let clos = reg_reached(st, roots)
+  if clos.length() == 0 { return None }
+  for q in clos {
+    for g in st.clos[q].given {
+      srcs.push(g.reg)
+      shown = true
+      for i in 0..<args.length() {
+        let v = match refs[i] { Some(v) => v; None => continue }
+        // Nothing crosses a lock between two values that hold no part of a guarded one.
+        if v.at / 8 == g.reg / 8 || !(reg_owned(st, v.at) || reg_owned(st, g.reg)) { continue }
+        if reg_may_hold(tc, st, g.ty, v.ty, false) && !region_link_store(tc, env, st, g.reg, v.at, args[i], v.ty, into=Some(reg_given(st, g.reg))) { return None }
+        if reg_may_hold(tc, st, v.ty, g.ty, false) && !region_link_store(tc, env, st, v.at, g.reg, g.value, g.ty, into=Some(reg_given(st, v.at))) { return None }
+      }
+    }
+  }
+  let bad = if open || !shown { REG_FED_OUTSIDE } else { reg_elsewhere(st, srcs) }
+  let kept = RegKept::{ clos, stored: [], parts: RegParts::{ ids: Map([]), opaque: false } }
+  let mut parts = kept.parts
+  let mut at = expr_span(e)
+  for q in clos {
+    let clo = st.clos[q]
+    if clo.debts.length() > 0 { at = clo.debts[0].at }
+    if bad != 0 && clo.call == "" { clo.call = region_call_text(e) }
+    for i in 0..<clo.params.length() {
+      for x in st.nodes[clo.params[i]].children { kept.stored.push(x * 8) }
+      let ps = reg_parts(tc, st, clo.param_tys[i])
+      for id in ps.ids.keys() { parts.ids.set(id, true) }
+      parts = RegParts::{ ids: parts.ids, opaque: parts.opaque || ps.opaque }
+    }
+  }
+  let callees : Array[Int] = []
+  for r in roots { callees.push(r / 8) }
+  for q in clos { callees.push(st.clos[q].node) }
+  let feed = fn(fed : Int) -> Bool {
+    for id in callees {
+      let n = st.nodes[id]
+      n.fed = n.fed | fed
+      if n.clo >= 0 { st.refed.push(id) }
+    }
+    reg_settle(st, callees)
+  }
+  let before = tc.diagnostics.length()
+  st.feeding = true
+  let mut ok = feed(bad)
+  region_debts(tc, st, at)
+  if tc.diagnostics.length() == before && bad != REG_FED_OUTSIDE {
+    let targets : Array[Int] = []
+    for r in srcs { for id in reg_given(st, r) { targets.push(id) } }
+    for id in targets {
+      let owners = st.nodes[id].owner_mask
+      if owners == 0 {
+        ok = feed(REG_FED_NEW) && ok
+        for x in kept.stored { ok = reg_edge(st, id * 8, x) && ok }
+      } else {
+        for x in kept.stored {
+          let n = st.nodes[x / 8]
+          n.owner_mask = n.owner_mask | owners
+          n.in_lock_mask = n.in_lock_mask | owners
+          ok = reg_settle(st, [x / 8]) && ok
+        }
+      }
+    }
+    region_debts(tc, st, at)
+    if !ok && tc.diagnostics.length() == before { region_outward_err(tc, at, "this value in a closure parameter: it could leave the lock") }
+  }
+  st.feeding = false
+  Some(RegKept::{ clos: if tc.diagnostics.length() == before { clos } else { [] }, stored: kept.stored, parts })
+}
+
+///|
+fn region_call_text(e : Expr) -> String {
+  let name = match e {
+    EMethodCall(_, m, _, _) => "`" + m + "`"
+    ECall(EIdent(n, _), _, _) => "`" + n + "`"
+    ECall(EPath(q, m, _), _, _) => "`" + q + "::" + m + "`"
+    _ => "a function value"
+  }
+  "the call of " + name + " on line " + expr_span(e).line.to_string()
+}
+
+///|
+/// Takes up what `reg_settle` found: a store at `at` that left part of a lock's value in the
+/// parameter of a closure, and closures that turned out to be called from elsewhere.
+fn region_debts(tc : TypeChecker, st : RegionState, at : Span) -> Unit {
+  while st.shared.pop() is Some((params, owners)) {
+    for q in 0..<st.clos.length() {
+      if (params & (1L << reg_min(q, REG_CLO_BITS))) == 0L { continue }
+      for k in 0..<st.lock_depths.length() {
+        if (owners & (1 << k)) == 0 { continue }
+        let clo = st.clos[q]
+        let mut known = false
+        for d in clo.debts { known = known || d.lock == k }
+        if known { continue }
+        clo.debts.push(RegDebt::{ lock: k, at, reported: false })
+        if clo.node >= 0 { st.refed.push(clo.node) }
+      }
+    }
+  }
+  while st.refed.pop() is Some(id) {
+    let n = st.nodes[id]
+    let clo = st.clos[n.clo]
+    for d in clo.debts {
+      // A new object that an earlier call passed does not have what is stored only now.
+      let bad = (n.fed & (1 << d.lock)) != 0 || (!st.feeding && (n.fed & REG_FED_NEW) != 0)
+      if d.reported || !bad || d.lock >= st.lock_names.length() { continue }
+      d.reported = true
+      region_outward_err(
+        tc,
+        d.at,
+        "part of the value guarded by the `Mutex` of callback parameter `" + st.lock_names[d.lock] +
+        "` in what a closure parameter refers to: " + (if clo.call == "" { "a call of the closure" } else { clo.call }) +
+        " may pass an object from outside the lock",
+      )
+    }
+  }
+}
+
+///|
+fn region_outward_err(tc : TypeChecker, at : Span, what : String) -> Unit {
+  tc_err(
+    tc,
+    at,
+    "E_NOT_SEND",
+    "cannot store " + what,
+    "Send, or an object of the same guarded value",
+    "non-Send",
+    "store only Send data in it, such as a scalar or an immutable snapshot; call the closure only with parts of the same guarded value or new objects; or take the value out of the lock first with `replace`",
+  )
+}

@@ -457,9 +457,11 @@ test "lock regions: a guarded value does not reach top-level state through funct
     ("let mut done = false; for g = stash; !done; done = true { app(v[0], g) }", false),
     ("match Some(stash) { Some(g) => app(v[0], g); None => () }", false),
     ("if Some(stash) is Some(g) { app(v[0], g) }", false),
-    ("app(v[0], noop)", true),
-    ("named(v[0], g=noop)", true),
-    ("let g = noop; app(v[0], g)", true),
+    // Only a closure written in the callback is looked into.
+    ("app(v[0], noop)", false),
+    ("named(v[0], g=noop)", false),
+    ("let g = noop; app(v[0], g)", false),
+    ("app(v[0], fn(x : Array[Int]) { noop(x) })", true),
     // A local named like the function that stores.
     ("let stash = fn(x : Array[Int]) { ignore(x.length()) }; app(v[0], stash)", true),
     // Both arguments are given, so the default that uses `KEEP` does not run.
@@ -486,7 +488,7 @@ test "lock regions: a guarded value does not reach top-level state through funct
     let (ok, json, ds) = check_one(KEEP_HEAD + src)
     assert(ok == want, src + "\n" + json)
     for d in ds { assert(d.code == "E_NOT_SEND", src + "\n" + json) }
-    assert(want || json.contains("guarded by a `Mutex`"), src + "\n" + json)
+    assert(want || json.contains("guarded by a `Mutex`") || json.contains("from a Mutex callback"), src + "\n" + json)
   }
 }
 
@@ -502,7 +504,7 @@ test "lock regions: constant initializers check generic calls and preserve local
     let (ok, json, ds) = check_one(KEEP_HEAD + src)
     assert(ok == want, src + "\n" + json)
     for d in ds { assert(d.code == "E_NOT_SEND", src + "\n" + json) }
-    assert(want || json.contains("guarded by a `Mutex`"), src + "\n" + json)
+    assert(want || json.contains("guarded by a `Mutex`") || json.contains("from a Mutex callback"), src + "\n" + json)
   }
 }
 
@@ -655,5 +657,451 @@ test "mutex: what `replace` and `replace_with` take out may alias inside, so #ve
     assert(!ok, take + "\n" + json)
     let (ok1, json1, _) = check_one(head + body + take + "; one(mut s) }")
     assert(ok1, take + "\n" + json1)
+  }
+}
+
+///|
+/// Ways of running a closure with a `Bag`, for the tests of what a closure stores in its parameters.
+let CLO_HEAD : String =
+  #|struct Bag { mut m : Map[String, Int] }
+  #|struct Pair { mut a : Bag, mut b : Bag, mut xs : Array[Int] }
+  #|struct Cb { mut f : (Bag) -> Unit }
+  #|struct Hold { mut m : Map[String, Int], mut f : (Bag) -> Unit }
+  #|struct Db { mut rows : Array[Map[String, Int]], mut hook : (Map[String, Int]) -> Unit, mut make : ((Bag) -> Unit) -> Unit }
+  #|fn Db::tx(self : Db, f : (Db) -> Unit) -> Unit { f(self) }
+  #|fn add_row(d : Db, row : Map[String, Int]) -> Unit { d.rows.push(row) }
+  #|struct Node { mut m : Map[String, Int], mut kids : Array[Node], mut next : Option[Node] }
+  #|let GB : Array[Bag] = []
+  #|#thread_local let TB : Array[Bag] = []
+  #|fn nb() -> Bag { Bag::{ m: Map::new() } }
+  #|fn Bag::with(self : Bag, f : (Bag) -> Unit) -> Unit { f(self) }
+  #|fn Bag::two(self : Bag, o : Bag, f : (Bag, Bag) -> Unit) -> Unit { f(self, o) }
+  #|fn Bag::map(self : Bag, f : (Bag) -> Map[String, Int]) -> Map[String, Int] { f(self) }
+  #|fn Bag::made(self : Bag, f : (Bag) -> Unit) -> Bag { let b = nb(); f(b); ignore(self); b }
+  #|fn Pair::with(self : Pair, f : (Pair) -> Unit) -> Unit { f(self) }
+  #|fn Node::each(self : Node, f : (Node) -> Unit) -> Unit { for k in self.kids { f(k) } }
+  #|fn apply[T](x : T, f : (T) -> Unit) -> Unit { f(x) }
+  #|fn put(b : Bag, v : Map[String, Int]) -> Unit { b.m = v }
+  #|fn run_cb(c : Cb, b : Bag) -> Unit { (c.f)(b) }
+  #|fn make_one(f : (Bag) -> Unit) -> Unit { f(nb()) }
+  #|fn make_g(f : (Bag) -> Unit) -> Unit { let b = nb(); f(b); GB.push(b) }
+  #|fn make_t(f : (Bag) -> Unit) -> Unit { let b = nb(); f(b); TB.push(b) }
+  #|fn make_deep(f : (Bag) -> Unit) -> Unit { make_g(f) }
+  #|fn make_r(f : (Bag) -> Unit) -> Bag { let b = nb(); f(b); b }
+  #|fn filled(v : Map[String, Int]) -> Bag { make_r(fn(b : Bag) { b.m = v }) }
+  #|fn feed(k : (Bag) -> Unit, h : ((Bag) -> Unit) -> Unit) -> Unit { h(k) }
+  #|fn each_g(f : (Bag) -> Unit) -> Unit { for b in GB { f(b) } }
+  #|fn each_t(f : (Bag) -> Unit) -> Unit { for b in TB { f(b) } }
+  #|fn each_x(xs : Array[Int], f : (Bag) -> Unit) -> Unit { ignore(xs.length()); for b in GB { f(b) } }
+  #|let GI : Bag = nb()
+  #|#thread_local let TI : Bag = nb()
+  #|fn getg() -> Bag { GI }
+  #|fn getn(n : Int) -> Bag { let b = GI; ignore(n); b }
+  #|fn Pair::getg(self : Pair) -> Bag { ignore(self.xs.length()); GI }
+  #|fn from_xs(xs : Array[Int]) -> Bag { ignore(xs.length()); GI }
+  #|fn all_g() -> Array[Bag] { GB }
+  #|fn getg2() -> Bag { getg() }
+  #|fn opt_g() -> Option[Bag] { Some(GI) }
+  #|fn two_g() -> (Bag, Int) { (GI, 1) }
+  #|fn arr_g() -> Array[Bag] { [GI] }
+  #|fn gen_g[T : Send](x : T) -> Bag { ignore(x); GI }
+  #|struct Key { n : Int }
+  #|fn Key::kept(self : Key) -> Bag { ignore(self.n); GI }
+  #|trait Give { fn give(self : Self) -> Bag }
+  #|impl Give for Key { fn give(self : Key) -> Bag { ignore(self.n); GI } }
+  #|fn give_of[T : Give](x : T) -> Bag { x.give() }
+  #|let COUNTS : Array[Int] = []
+  #|fn counted() -> Bag { COUNTS.push(1); nb() }
+  #|fn viaclo(xs : Array[Int], h : () -> Bag, f : (Bag) -> Unit) -> Unit { ignore(xs.length()); f(h()) }
+  #|fn chain(xs : Array[Int], h : () -> Array[Bag], k : (Array[Bag]) -> Bag, f : (Bag) -> Unit) -> Unit { ignore(xs.length()); f(k(h())) }
+  #|fn viaerr(xs : Array[Int], h : () -> Result[Int, Bag], f : (Bag) -> Unit) -> Unit { ignore(xs.length()); match h() { Err(b) => f(b); Ok(_) => () } }
+  #|fn callh(h : () -> Bag) -> Bag { h() }
+  #|trait With { fn wi(self : Self, f : (Bag) -> Unit) -> Unit }
+  #|impl With for Bag { fn wi(self : Bag, f : (Bag) -> Unit) -> Unit { f(self) } }
+  #|
+
+///|
+/// Whether `body` has the variable `name`.
+fn has_word(body : String, name : String) -> Bool {
+  let word = fn(i : Int) -> Bool { i >= 0 && i < body.length() && tc_is_ident_char(str_code_at(body, i)) }
+  let n = name.length()
+  for i in 0..<(body.length() - n + 1) {
+    if lex_eq_at(body, i, name) && !word(i - 1) && !word(i + n) { return true }
+  }
+  false
+}
+
+///|
+/// `body` is rejected in a lock callback on `v : t`, and as a function of its own called there.
+fn clo_rejects(t : String, body : String, head~ : String = "") -> Unit {
+  // Only what `body` uses: passing some of these along with `v` is an error by itself.
+  let mut outer = ""
+  let mut passed = ""
+  for x in [("o", "Bag"), ("p", "Pair"), ("os", "Array[Bag]"), ("g2", "Mutex[Bag]"), ("d", "Db")] {
+    let (name, ty) = x
+    if has_word(body, name) {
+      outer = outer + ", " + name + " : " + ty
+      passed = passed + ", " + name
+    }
+  }
+  for src in ["pub fn q(g : Mutex[" + t + "]" + outer + ") -> Unit { g.with_lock(fn(v) { " + body + " }) }",
+    "fn w(v : " + t + outer + ") -> Unit { " + body + " }\npub fn q(g : Mutex[" + t + "]" + outer + ") -> Unit { g.with_lock(fn(v) { w(v" + passed + ") }) }"] {
+    let (ok, json, ds) = check_one(CLO_HEAD + head + src)
+    assert(!ok, src + "\n" + json)
+    for d in ds { assert(d.code == "E_NOT_SEND" && d.fixit.length() > 0, src + "\n" + json) }
+  }
+}
+
+///|
+test "lock regions: a closure parameter is outside the lock unless every call shows otherwise" {
+  let m = "Map[String, Int]"
+  for case in [
+    (m, "o.with(fn(b : Bag) { b.m = v })"),
+    (m, "o.with(fn(b) { b.m = v })"),
+    (m, "apply(o, fn(b : Bag) { b.m = v })"),
+    (m, "let f = fn(b : Bag) { b.m = v }; f(o)"),
+    (m, "let f = fn(b : Bag) { b.m = v }; let h = f; o.with(h)"),
+    (m, "o.wi(fn(b : Bag) { b.m = v })"),
+    (m, "for x in os { x.with(fn(b : Bag) { b.m = v }) }"),
+    (m, "o.with(fn(b : Bag) { put(b, v) })"),
+    (m, "each_g(fn(b : Bag) { b.m = v })"),
+    (m, "each_t(fn(b : Bag) { b.m = v })"),
+    (m, "o.with(fn(b : Bag) { b.with(fn(c : Bag) { c.m = v }) })"),
+    (m, "nb().with(fn(_x : Bag) { o.with(fn(c : Bag) { c.m = v }) })"),
+    // The closure is kept somewhere, returned, or called by another one.
+    (m, "let c = Cb::{ f: fn(b : Bag) { b.m = v } }; (c.f)(o)"),
+    (m, "let c = Cb::{ f: fn(b : Bag) { b.m = v } }; run_cb(c, o)"),
+    (m, "let fs = [fn(b : Bag) { b.m = v }]; for f in fs { f(o) }"),
+    (m, "let mut f = fn(_b : Bag) { () }; f = fn(b : Bag) { b.m = v }; f(o)"),
+    (m, "let mut f = fn(_b : Bag) { () }; for _i in 0..<2 { f(o); f = fn(b : Bag) { b.m = v } }"),
+    (m, "let f = fn(b : Bag) { b.m = v }; let h = fn() { f(o) }; h()"),
+    (m, "let mk = fn() -> (Bag) -> Unit { fn(b : Bag) { b.m = v } }; mk()(o)"),
+    (m, "d.tx(fn(t : Db) { add_row(t, v) })"),
+    (m, "feed(fn(b : Bag) { b.m = v }, fn(j : (Bag) -> Unit) { j(o) })"),
+    // Another lock's value, two parameters, results.
+    (m, "g2.with_lock(fn(w) { w.m = v })"),
+    (m, "g2.with_lock(fn(w) { w.with(fn(b : Bag) { b.m = v }) })"),
+    (m, "let f = fn(b : Bag) { b.m = v }; g2.with_lock(fn(w) { f(w) })"),
+    ("Bag", "v.two(o, fn(a : Bag, b : Bag) { b.m = a.m })"),
+    ("Bag", "v.two(o, fn(a : Bag, b : Bag) { a.m = b.m })"),
+    ("Bag", "o.two(v, fn(a : Bag, _b : Bag) { a.m = v.m })"),
+    (m, "let r = o.map(fn(_b : Bag) { v }); os[0].m = r"),
+    (m, "let t = nb(); let r = t.made(fn(b : Bag) { b.m = v }); os.push(r)"),
+    // A new object that ends up on both sides, in any order.
+    ("Bag", "let t : Map[String, Int] = Map::new(); o.with(fn(b : Bag) { b.m = t }); v.m = t"),
+    ("Bag", "o.with(fn(b : Bag) { let t : Map[String, Int] = Map::new(); v.m = t; b.m = t })"),
+    (m, "let t = nb(); p.with(fn(b : Pair) { b.a = t }); t.m = v"),
+    (m, "p.with(fn(b : Pair) { let t = nb(); t.m = v; b.a = t })"),
+    (m, "let mut k = nb(); o.with(fn(b : Bag) { k = b }); k.m = v"),
+    (m, "let t = nb(); t.with(fn(b : Bag) { b.m = v }); os.push(t)"),
+    (m, "let t = nb(); os.push(t); t.with(fn(b : Bag) { b.m = v })"),
+    ("Bag", "let f = fn(b : Bag) { b.m = v.m }; f(v); f(o)"),
+    // Inward, and a function that is part of the guarded value.
+    ("Bag", "v.with(fn(b : Bag) { b.m = o.m })"),
+    ("Bag", "o.with(fn(b : Bag) { v.m = b.m })"),
+    ("Hold", "(v.f)(o)"),
+    ("Hold", "for b in GB { (v.f)(b) }"),
+    // The callee supplies top-level state next to a guarded argument that cannot reach it.
+    ("Pair", "each_x(v.xs, fn(b : Bag) { b.m = v.a.m })"),
+  ] {
+    let (t, body) = case
+    clo_rejects(t, body)
+  }
+}
+
+///|
+test "lock regions: an object that a closure or a function returns may be top-level state" {
+  let store = ", fn(b : Bag) { b.m = v.a.m })"
+  for body in [
+    "viaclo(v.xs, fn() { GI }" + store,
+    "viaclo(v.xs, fn() { GB[0] }" + store,
+    "viaclo(v.xs, fn() { TI }" + store,
+    "viaclo(v.xs, fn() { getg() }" + store,
+    "let h = fn() { GI }; viaclo(v.xs, h" + store,
+    "viaclo(v.xs, fn() { if v.xs.length() > 0 { return GI }; nb() }" + store,
+    "chain(v.xs, fn() { [GI] }, fn(t : Array[Bag]) { t[0] }" + store,
+    "viaclo(v.xs, fn() { o }" + store,
+    "viaclo(v.xs, getg" + store,
+    "viaerr(v.xs, fn() { let r : Result[Int, Bag] = Err(GI); let x = r?; Ok(x) }" + store,
+    "let t = nb(); viaclo(v.xs, fn() { t }" + store + "; os.push(t)",
+    // The same without a second closure.
+    "let h = fn() { GI }; h().m = v.a.m",
+    "callh(fn() { GI }).m = v.a.m",
+    "getg().m = v.a.m",
+    "let b = getn(1); b.m = v.a.m",
+    "getg().with(fn(b : Bag) { b.m = v.a.m })",
+    "for b in all_g() { b.m = v.a.m }",
+    "v.getg().m = v.a.m",
+    "from_xs(v.xs).m = v.a.m",
+    "getg2().m = v.a.m",
+    "let b = getg(); put(b, v.a.m)",
+    "match opt_g() { Some(b) => { b.m = v.a.m }; None => () }",
+    "two_g().0.m = v.a.m",
+    "let (b, _) = two_g(); b.m = v.a.m",
+    "arr_g()[0].m = v.a.m",
+    "gen_g(1).m = v.a.m",
+    "let k = Key::{ n: 1 }; k.kept().m = v.a.m",
+    "let k = Key::{ n: 1 }; k.give().m = v.a.m",
+    "let k = Key::{ n: 1 }; give_of(k).m = v.a.m",
+    // The other way: the object is put into the guarded value.
+    "v.a = getg()",
+    "let b = getg2(); v.a = b",
+    "v.a.m = getg().m",
+    "match opt_g() { Some(b) => { v.a = b }; None => () }",
+    "v.a = two_g().0",
+    "v.a = arr_g()[0]",
+    "let k = Key::{ n: 1 }; v.a = k.give()",
+  ] { clo_rejects("Pair", body) }
+  let q = "pub fn q(g : Mutex[Pair]) -> Unit { g.with_lock(fn(v) { "
+  for body in [
+    "viaclo(v.xs, fn() { v.b }" + store,
+    "viaclo(v.xs, fn() { nb() }" + store,
+    "viaclo(v.xs, fn() { let t = nb(); t.m.set(\"a\", 1); t }" + store,
+    "viaclo(v.xs, fn() { GI }, fn(b : Bag) { ignore(b.m.length()) })",
+    "viaerr(v.xs, fn() { let r : Result[Int, Bag] = Err(nb()); let x = r?; Ok(x) }" + store,
+    "let t = nb(); viaclo(v.xs, fn() { t }" + store + "; ignore(t.m.length())",
+    "let h = fn() { v.b }; h().m = v.a.m",
+    "callh(fn() { v.b }).m = v.a.m; callh(fn() { nb() }).m = v.a.m",
+    // A closure that only calls one returning top-level state does not return it.
+    "let k = fn() { GI }; let h = fn() { ignore(k().m.length()); v.b }; h().m = v.a.m",
+    "let b = nb(); b.m = v.a.m; ignore(getg().m.length())",
+  ] {
+    let (ok, json, _) = check_one(CLO_HEAD + q + body + " }) }")
+    assert(ok, body + "\n" + json)
+  }
+  // One that makes a new object may use state that cannot hold such an object.
+  let qm = "pub fn q(g : Mutex[Map[String, Int]]) -> Unit { g.with_lock(fn(v) { "
+  for body in ["let b = nb(); b.m = v", "let b = counted(); b.m = v"] {
+    for src in [qm + body + " }) }", "fn w(v : Map[String, Int]) -> Unit { " + body + " }\n" + qm + "w(v) }) }"] {
+      let (ok, json, _) = check_one(CLO_HEAD + src)
+      assert(ok, src + "\n" + json)
+    }
+  }
+  let (_, json, ds) = check_one(CLO_HEAD + q + "let b = getn(1); b.m = v.a.m }) }")
+  assert(ds.length() == 1 && json.contains("in what this call returns") && json.contains("GI"), json)
+  // The same when the function is a dependency's. What that package keeps is known by type only,
+  // so `made` is told from `kept` in a package that keeps no `Bag`.
+  let head = "pub struct Bag { pub mut m : Map[String, Int] }\n"
+  for case in [
+    ("let KEPT : Bag = Bag::{ m: Map::new() }\npub fn get() -> Bag { KEPT }\n", "let b = dep::get(); b.m = v.m", false),
+    ("let KEPT : Bag = Bag::{ m: Map::new() }\npub fn get() -> Bag { KEPT }\n", "v.m = dep::get().m", false),
+    ("let COUNTS : Array[Int] = []\npub fn get() -> Bag { COUNTS.push(1); Bag::{ m: Map::new() } }\n", "let b = dep::get(); b.m = v.m", true),
+  ] {
+    let (src, body, want) = case
+    let dep = check_source_files_with_imports("dep", ["lib.pion"], [head + src], [], true)
+    assert(dep.diagnostics.length() == 0, check_result_to_json(dep.diagnostics))
+    let q = "pub fn q(g : Mutex[dep::Bag]) -> Unit { g.with_lock(fn(v) { "
+    for src in [q + body + " }) }", "fn w(v : dep::Bag) -> Unit { " + body + " }\n" + q + "w(v) }) }"] {
+      let cr = check_source_files_with_imports("app", ["lib.pion"], ["import \"dep\"\n" + src + "\n"],
+        [ImportedPkg::{ name: "dep", tc: dep.tc }], true)
+      assert((cr.diagnostics.length() == 0) == want, src + "\n" + check_result_to_json(cr.diagnostics))
+    }
+  }
+}
+
+///|
+let PASS_HEAD : String =
+  #|struct Two { a : Bag, b : Bag }
+  #|struct Src { f : () -> Bag }
+  #|let GT : Two = Two::{ a: nb(), b: nb() }
+  #|fn gett() -> Two { GT }
+  #|fn idt[T](x : T) -> T { x }
+  #|fn wrap(b : Bag) -> Two { Two::{ a: b, b: nb() } }
+  #|fn pairof(b : Bag, n : Int) -> (Bag, Int) { (b, n) }
+  #|fn inner(t : Two) -> Bag { t.a }
+  #|fn Bag::me(self : Bag) -> Bag { self }
+  #|struct Hk { mut mk : () -> Bag, mut a : Bag }
+  #|fn Bag::glob() -> Bag { GI }
+  #|fn src() -> Src { Src::{ f: getg } }
+  #|let FNS : Array[() -> Bag] = [getg]
+  #|let FN : () -> Bag = getg
+  #|fn pick() -> () -> Bag { FNS[0] }
+  #|fn pick1() -> () -> Bag { FN }
+  #|fn pick2() -> () -> Bag { fn() { GI } }
+  #|fn pick3() -> Array[() -> Bag] { [getg] }
+  #|fn run_cbs(xs : Array[Int], h : () -> Bag, c : Cb) -> Unit { ignore(xs.length()); (c.f)(h()) }
+  #|fn gen[T](x : T, f : (T) -> Unit) -> Unit { f(x) }
+  #|fn swapf(k : (Bag) -> Unit) -> (Bag) -> Unit { ignore(k); fn(b : Bag) { GB.push(b) } }
+  #|fn swapc(k : (Bag) -> Unit) -> Cb { ignore(k); Cb::{ f: fn(b : Bag) { GB.push(b) } } }
+  #|
+
+///|
+test "lock regions: top-level state stays outside the lock through the functions and values it passes" {
+  let store = ", fn(b : Bag) { b.m = v.a.m })"
+  for body in [
+    "idt(getg()).m = v.a.m",
+    "wrap(getg()).a.m = v.a.m",
+    "getg().me().m = v.a.m",
+    "inner(gett()).m = v.a.m",
+    "pairof(getg(), 1).0.m = v.a.m",
+    "put(idt(getg()), v.a.m)",
+    "gen((getg(), 1), fn(t : (Bag, Int)) { t.0.m = v.a.m })",
+    "gen([getg()], fn(t : Array[Bag]) { t[0].m = v.a.m })",
+    "gen(Some(getg()), fn(t : Option[Bag]) { if t is Some(b) { b.m = v.a.m } })",
+    "gen(Two::{ a: getg(), b: nb() }, fn(t : Two) { t.a.m = v.a.m })",
+    "viaclo(v.xs, fn() { idt(getg()) }" + store,
+    // Taken out of what a function returns first.
+    "idt(gett().a).m = v.a.m",
+    "idt(arr_g()[0]).m = v.a.m",
+    "match opt_g() { Some(b) => { idt(b).m = v.a.m }; None => () }",
+    // Nothing tells which functions a function value may be; a `dyn` method has its trait's.
+    "let h = getg; h().m = v.a.m",
+    "let h = getg; idt(h()).m = v.a.m",
+    "[getg][0]().m = v.a.m",
+    "let s = Src::{ f: getg }; (s.f)().m = v.a.m",
+    "[Bag::glob][0]().m = v.a.m",
+    "(src().f)().m = v.a.m",
+    "pick()().m = v.a.m",
+    "pick1()().m = v.a.m",
+    "pick2()().m = v.a.m",
+    "pick3()[0]().m = v.a.m",
+    "let k = pick2(); k().m = v.a.m",
+    "v.a = (src().f)()",
+    "let k = pick(); v.a = k()",
+    "v.a.m = pick1()().m",
+    "gen((src().f)(), fn(b : Bag) { b.m = v.a.m })",
+    "let r = fn(h : () -> Bag) { h().m = v.a.m }; r(getg)",
+    "let h = if v.xs.length() > 0 { getg } else { nb }; h().m = v.a.m",
+    "let h = getg; let k = fn() { h() }; k().m = v.a.m",
+    "let d : dyn Give = Key::{ n: 1 }; d.give().m = v.a.m",
+    "let d : dyn Give = Key::{ n: 1 }; idt(d.give()).m = v.a.m",
+    // A function that a call returns need not be the one it was given.
+    "swapf(fn(b : Bag) { ignore(b.m.length()) })(v.a)",
+    "let f = swapf(fn(b : Bag) { ignore(b.m.length()) }); f(v.a)",
+    "let k = swapc(fn(b : Bag) { ignore(b.m.length()) }); (k.f)(v.a)",
+  ] { clo_rejects("Pair", body, head=PASS_HEAD) }
+  // A function kept in a guarded value is a function value like any other.
+  for case in [("v.mk = nb", true), ("let h = nb; v.mk = h", true), ("(v.mk)().m = v.a.m", true), ("v.mk = getg", false), ("(v.mk)().m = o.m", false)] {
+    let (body, want) = case
+    let (ok, json, _) = check_one(CLO_HEAD + PASS_HEAD + "pub fn q(g : Mutex[Hk]) -> Unit { g.with_lock(fn(v) { " + body + " }) }")
+    assert(ok == want, body + "\n" + json)
+  }
+  let q = "pub fn q(g : Mutex[Pair], o : Bag) -> Unit { g.with_lock(fn(v) { "
+  for body in [
+    "idt(nb()).m = v.a.m",
+    "wrap(nb()).a.m = v.a.m",
+    "nb().me().m = v.a.m",
+    "idt(v.b).m = v.a.m",
+    "gen((nb(), 1), fn(t : (Bag, Int)) { t.0.m = v.a.m })",
+    "gen([nb()], fn(t : Array[Bag]) { t[0].m = v.a.m })",
+    "gen(Some(nb()), fn(t : Option[Bag]) { if t is Some(b) { b.m = v.a.m } })",
+    "let h = nb; ignore(h().m.length() + v.a.m.length())",
+    "put(Bag::{ m: v.a.m.copy() }, o.m)",
+    // An argument of a call is stored in the others only where its type fits.
+    "run_cbs([1], fn() { nb() }, Cb::{ f: fn(b : Bag) { ignore(b.m.length()) } })",
+  ] {
+    let (ok, json, _) = check_one(CLO_HEAD + PASS_HEAD + q + body + " }) }")
+    assert(ok, body + "\n" + json)
+  }
+}
+
+///|
+test "lock regions: a function that makes the object it passes to a closure" {
+  // Called in place, the call has no value that shows where the object comes from. In a
+  // function of its own the closure is the callee's only way to `v`, so what the callee does
+  // with the object decides.
+  let m = "Map[String, Int]"
+  for body in [
+    "make_g(fn(b : Bag) { b.m = v })",
+    "make_t(fn(b : Bag) { b.m = v })",
+    "make_deep(fn(b : Bag) { b.m = v })",
+    "os.push(make_r(fn(b : Bag) { b.m = v }))",
+    "let r = filled(v); os.push(r)",
+    "(d.make)(fn(b : Bag) { b.m = v })",
+  ] { clo_rejects(m, body) }
+  let q = "pub fn q(g : Mutex[" + m + "]) -> Unit { g.with_lock(fn(v) { "
+  let (ok, json, _) = check_one(CLO_HEAD + q + "make_one(fn(b : Bag) { b.m = v }) }) }")
+  assert(!ok, json)
+  let (ok, json, _) = check_one(CLO_HEAD + "fn w(v : " + m + ") -> Unit { make_one(fn(b : Bag) { b.m = v }) }\n" + q + "w(v) }) }")
+  assert(ok, json)
+  // The same when the function is a dependency's.
+  let dep = check_source_files_with_imports("dep", ["lib.pion"], [
+    "pub struct Bag { pub mut m : Map[String, Int] }\nlet GB : Array[Bag] = []\n" +
+    "pub fn make_one(f : (Bag) -> Unit) -> Unit { f(Bag::{ m: Map::new() }) }\n" +
+    "pub fn make_g(f : (Bag) -> Unit) -> Unit { let b = Bag::{ m: Map::new() }; f(b); GB.push(b) }\n"], [], true)
+  assert(dep.diagnostics.length() == 0, check_result_to_json(dep.diagnostics))
+  for case in [("make_g", false), ("make_one", true)] {
+    let (name, want) = case
+    let cr = check_source_files_with_imports("app", ["lib.pion"], [
+      "import \"dep\"\nfn w(v : " + m + ") -> Unit { dep::" + name + "(fn(b : dep::Bag) { b.m = v }) }\n" + q + "w(v) }) }\n"],
+      [ImportedPkg::{ name: "dep", tc: dep.tc }], true)
+    let json = check_result_to_json(cr.diagnostics)
+    assert(if want { cr.diagnostics.length() == 0 } else { json.contains("E_NOT_SEND") }, name + "\n" + json)
+  }
+}
+
+///|
+test "lock regions: a closure may link parts of one guarded value, or fill a new object" {
+  for case in [
+    ("Node", "v.each(fn(x : Node) { x.m = v.m; x.next = Some(v) })"),
+    ("Node", "v.each(fn(x) { x.m = v.m })"),
+    ("Node", "v.each(fn(x : Node) { x.each(fn(y : Node) { y.m = v.m }) })"),
+    ("Node", "v.each(fn(x : Node) { x.kids.push(Node::{ m: Map::new(), kids: [], next: None }) })"),
+    ("Node", "v.each(fn(x : Node) { x.m = v.m }); let t = v.kids[0]; v.kids.push(t)"),
+    ("Pair", "v.a.two(v.b, fn(_a : Bag, b : Bag) { b.m = v.a.m })"),
+    ("Pair", "let f = fn(b : Bag) { b.m = v.a.m }; f(v.b); v.a.with(f); f(nb())"),
+    ("Pair", "apply(v.b, fn(b : Bag) { b.m = v.a.m }); v.a.wi(fn(b : Bag) { b.m = v.b.m })"),
+    ("Pair", "each_x(v.xs, fn(b : Bag) { ignore(b.m.length()) })"),
+    ("Map[String, Int]", "let t = nb(); t.with(fn(b : Bag) { b.m = v }); ignore(t.m.length())"),
+  ] {
+    let (t, body) = case
+    let src = CLO_HEAD + "pub fn q(g : Mutex[" + t + "]) -> Unit { g.with_lock(fn(v) { " + body + " }) }"
+    let (ok, json, _) = check_one(src)
+    assert(ok, src + "\n" + json)
+    // For a named function the types of its arguments decide: `each_x` could keep `v`.
+    if body.contains("each_x") { continue }
+    let src = CLO_HEAD + "fn w(v : " + t + ") -> Unit { " + body + " }\npub fn q(g : Mutex[" + t + "]) -> Unit { g.with_lock(fn(v) { w(v) }) }"
+    let (ok, json, _) = check_one(src)
+    assert(ok, src + "\n" + json)
+  }
+  for body in [
+    "o.with(fn(b : Bag) { ignore(b.m.length() + v.length()) })",
+    "o.with(fn(b : Bag) { b.m.set(\"n\", v.length()) })",
+    "o.with(fn(b : Bag) { b.m = v.copy() })",
+    "each_g(fn(b : Bag) { ignore(b.m.length() + v.length()) })",
+    "let f = fn(b : Bag) { ignore(b.m.length()) }; f(o); f(nb())",
+    "p.with(fn(b : Pair) { b.a = nb() })",
+    "ignore(v.length()); run_cb(c, o); (c.f)(o)",
+  ] {
+    let src = CLO_HEAD + "pub fn q(g : Mutex[Map[String, Int]], o : Bag, p : Pair, c : Cb, d : Db) -> Unit { g.with_lock(fn(v) { " + body + " }) }"
+    let (ok, json, _) = check_one(src)
+    assert(ok, src + "\n" + json)
+  }
+  // By its type `t` may be part of the guarded value, so the new row counts as shared; but no
+  // guarded value goes the other way, into `d`.
+  let src = CLO_HEAD + "struct Rows { mut rows : Array[Map[String, Int]] }\nfn Rows::tx(self : Rows, f : (Rows) -> Unit) -> Unit { f(self) }\nfn add_to(d : Rows, row : Map[String, Int]) -> Unit { d.rows.push(row) }\npub fn q(g : Mutex[Map[String, Int]], d : Rows) -> Unit { g.with_lock(fn(v) { d.tx(fn(t : Rows) { add_to(t, Map::new()) }); ignore(v.length()) }) }"
+  let (_, json, _) = check_one(src)
+  assert(!json.contains("outside the lock"), json)
+}
+
+///|
+test "lock regions: update and replace_with callbacks, and the store a report points at" {
+  let sig = "pub fn q(g : Mutex[Map[String, Int]], o : Bag) -> Unit {\n"
+  for case in [
+    "  g.with_lock(fn(v) {\n    let f = fn(b : Bag) {\n      b.m = v\n    }\n    f(nb())\n    o.with(f)\n  })\n}",
+    "  g.update(fn(v) {\n    o.with(fn(b : Bag) {\n      b.m = v\n    })\n    Map::new()\n  })\n}",
+    "  ignore(g.replace_with(fn(v) {\n    o.with(fn(b : Bag) {\n      b.m = v\n    })\n    (Map::new(), 1)\n  }))\n}",
+  ] {
+    let (_, json, ds) = check_one(CLO_HEAD + sig + case)
+    let line = CLO_HEAD.split("\n").length() + 3
+    assert(ds.length() == 1 && ds[0].line == line && ds[0].col == 13, json)
+    assert(json.contains("callback parameter `v`") && json.contains("the call of `with` on line"), json)
+  }
+}
+
+///|
+test "lock regions: a trait method that calls its closure with top-level state, for the types it is used with" {
+  let head = CLO_HEAD +
+    #|trait Feeds { fn run(self : Self, f : (Bag) -> Unit) -> Unit }
+    #|struct Loud { mut xs : Array[Int] }
+    #|struct Quiet { mut xs : Array[Int] }
+    #|impl Feeds for Loud { fn run(self : Self, f : (Bag) -> Unit) -> Unit { each_x(self.xs, f) } }
+    #|impl Feeds for Quiet { fn run(self : Self, f : (Bag) -> Unit) -> Unit { ignore(self.xs.length()); f(nb()) } }
+    #|fn fill[T : Feeds](g : Mutex[Array[T]]) -> Unit { g.with_lock(fn(v) { let t : Map[String, Int] = Map::new(); v[0].run(fn(b : Bag) { b.m = t }) }) }
+    #|
+  for case in [("Loud", false), ("Quiet", true)] {
+    let (t, want) = case
+    let (ok, json, _) = check_one(head + "pub fn q(g : Mutex[Array[" + t + "]]) -> Unit { fill(g) }")
+    assert(ok == want, t + "\n" + json)
   }
 }

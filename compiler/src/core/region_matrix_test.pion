@@ -1,0 +1,431 @@
+///|
+// Generated programs for `region_closure.pion`: ways an object reaches a closure
+// parameter, times ways the closure stores part of the guarded value in it. Whether a
+// program is accepted follows from where the object comes from and from the store alone.
+// All 1,680 combinations of the tables below run, another 1,920 for how the object is
+// obtained and what it passes through first, 196 for where a closure is that returns it, and
+// 392 that call a closure which a function returned.
+// Not generated: other packages, `update` and `replace_with` callbacks, two nested locks
+// around one closure, more than one store, and an object that passes through two functions.
+
+/// Where the object comes from: name, expression, whether only the code in the lock can reach it.
+let RM_FROM : Array[(String, String, Bool)] = [
+  ("argument", "o", false),
+  ("top-level", "GI", false),
+  ("thread-local", "TI", false),
+  ("other lock", "w", false),
+  ("new", "nb()", true),
+  ("same lock", "v.b", true),
+]
+
+///|
+/// What the closure does: name, body, whether it leaves part of the guarded value in `b`.
+let RM_STORE : Array[(String, String, Bool)] = [
+  ("field", "b.m = v.a.m", true),
+  ("push", "b.xs.push(v.a.m)", true),
+  ("named function", "put(b, v.a.m)", true),
+  ("alias", "let c = b; let x = v.a.m; c.m = x", true),
+  ("store, then fill", "let t = nb(); b.kids.push(t); t.m = v.a.m", true),
+  ("Option", "b.o = Some(v.a.m)", true),
+  ("tuple", "b.t = (v.a.m, 1)", true),
+  ("array", "b.xs = [v.a.m]", true),
+  ("copy", "b.m = v.a.m.copy()", false),
+  ("read", "ignore(b.m.length() + v.a.m.length())", false),
+]
+
+///|
+/// How the closure `F` is called with the object `X`, or with what the closure `H` returns.
+let RM_CALL : Array[(String, String, String)] = [
+  ("method", "X.with(F)", "v.via(H, F)"),
+  ("function", "app(X, F)", "viaf(v.xs, H, F)"),
+  ("generic", "appg(X, F)", "viag(v.xs, H, F)"),
+  ("trait method", "X.wi(F)", "v.viat(H, F)"),
+  ("local", "let f = F; f(X)", "let r = fn(h : () -> Bag, f : (Bag) -> Unit) { f(h()) }; r(H, F)"),
+  ("in a field", "let c = Cb::{ f: F }; (c.f)(X)", "viac(v.xs, H, Cb::{ f: F })"),
+  ("nested", "X.with(fn(n : Bag) { n.with(F) })", "viaf(v.xs, H, fn(n : Bag) { n.with(F) })"),
+]
+
+///|
+let RM_HEAD : String =
+  #|struct Bag { mut m : Map[String, Int], mut xs : Array[Map[String, Int]], mut kids : Array[Bag], mut o : Option[Map[String, Int]], mut t : (Map[String, Int], Int) }
+  #|struct Pair { mut a : Bag, mut b : Bag, mut xs : Array[Int] }
+  #|struct Cb { mut f : (Bag) -> Unit }
+  #|fn nb() -> Bag { Bag::{ m: Map::new(), xs: [], kids: [], o: None, t: (Map::new(), 0) } }
+  #|let GI : Bag = nb()
+  #|#thread_local let TI : Bag = nb()
+  #|fn put(b : Bag, m : Map[String, Int]) -> Unit { b.m = m }
+  #|fn Bag::with(self : Bag, f : (Bag) -> Unit) -> Unit { f(self) }
+  #|fn app(b : Bag, f : (Bag) -> Unit) -> Unit { f(b) }
+  #|fn appg[T](x : T, f : (T) -> Unit) -> Unit { f(x) }
+  #|trait With { fn wi(self : Self, f : (Bag) -> Unit) -> Unit }
+  #|impl With for Bag { fn wi(self : Bag, f : (Bag) -> Unit) -> Unit { f(self) } }
+  #|fn Pair::via(self : Pair, h : () -> Bag, f : (Bag) -> Unit) -> Unit { ignore(self.xs.length()); f(h()) }
+  #|fn viaf(xs : Array[Int], h : () -> Bag, f : (Bag) -> Unit) -> Unit { ignore(xs.length()); f(h()) }
+  #|fn viag[T](xs : Array[Int], h : () -> T, f : (T) -> Unit) -> Unit { ignore(xs.length()); f(h()) }
+  #|fn viac(xs : Array[Int], h : () -> Bag, c : Cb) -> Unit { ignore(xs.length()); (c.f)(h()) }
+  #|trait Via { fn viat(self : Self, h : () -> Bag, f : (Bag) -> Unit) -> Unit }
+  #|impl Via for Pair { fn viat(self : Pair, h : () -> Bag, f : (Bag) -> Unit) -> Unit { ignore(self.xs.length()); f(h()) } }
+  #|let GP : Pair = Pair::{ a: nb(), b: nb(), xs: [] }
+  #|struct One { b : Bag }
+  #|fn getg() -> Bag { GI }
+  #|fn gett() -> Bag { TI }
+  #|fn getp() -> Pair { GP }
+  #|fn arrg() -> Array[Bag] { [GI] }
+  #|fn optg() -> Option[Bag] { Some(GI) }
+  #|trait Give { fn give(self : Self) -> Bag }
+  #|impl Give for Int { fn give(self : Int) -> Bag { ignore(self); GI } }
+  #|trait Make { fn make(self : Self) -> Bag }
+  #|impl Make for Int { fn make(self : Int) -> Bag { ignore(self); nb() } }
+  #|fn idt[T](x : T) -> T { x }
+  #|fn Bag::me(self : Bag) -> Bag { self }
+  #|fn one(b : Bag) -> One { One::{ b: b } }
+  #|
+
+///|
+struct RmCase {
+  name : String
+  src : String
+  false_report : Bool
+}
+
+///|
+/// The programs to accept (`want`) or to reject, written in the lock callback or, `wrapped`,
+/// in a function that it calls.
+fn rm_cases(want : Bool, wrapped : Bool) -> Array[RmCase] {
+  let out : Array[RmCase] = []
+  for from in RM_FROM {
+    let (from_name, x, inside) = from
+    for store in RM_STORE {
+      let (store_name, body, leaves) = store
+      if (inside || !leaves) != want { continue }
+      for call in RM_CALL {
+        let (call_name, direct, returned) = call
+        for how in [("", direct), (", returned by a closure", returned)] {
+          let (how_name, form) = how
+          let code = form.replace("H", "fn() { X }").replace("X", x).replace("F", "fn(b : Bag) { " + body + " }")
+          let code = if x == "w" { "g2.with_lock(fn(w) { " + code + " })" } else { code }
+          let i = out.length().to_string()
+          let (param, arg) = match x {
+            "o" => (", o : Bag", ", o")
+            "w" => (", g2 : Mutex[Bag]", ", g2")
+            _ => ("", "")
+          }
+          let q = "pub fn q" + i + "(g : Mutex[Pair]" + param + ") -> Unit { g.with_lock(fn(v) { "
+          out.push(RmCase::{
+            name: from_name + how_name + " | " + store_name + " | " + call_name,
+            src: if wrapped {
+              "fn w" + i + "(v : Pair" + param + ") -> Unit { " + code + " }\n" + q + "w" + i + "(v" + arg + ") }) }\n"
+            } else {
+              "\n" + q + code + " }) }\n"
+            },
+            false_report: want && rm_false_report(from_name, inside, call_name, how_name != "", wrapped),
+          })
+        }
+      }
+    }
+  }
+  out
+}
+
+///|
+/// Names of the programs without a report. They are checked together; what a report may
+/// keep from being checked is checked again without the programs that have one.
+fn rm_accepted(cases : Array[RmCase], head~ : String = "") -> Array[String] {
+  let head = RM_HEAD + head
+  let first = head.split("\n").length()
+  let mut left = cases
+  while left.length() > 0 {
+    let src = StringBuilder::new()
+    src.write_string(head)
+    for c in left { src.write_string(c.src) }
+    let (_, json, ds) = check_one(src.to_string())
+    let bad : Map[Int, Bool] = Map::new()
+    for d in ds {
+      assert(d.code == "E_NOT_SEND" && d.line >= first, json)
+      bad.set((d.line - first) / 2, true)
+    }
+    if ds.length() == 0 { break }
+    let next : Array[RmCase] = []
+    for i in 0..<left.length() { if !bad.contains(i) { next.push(left[i]) } }
+    left = next
+  }
+  let names : Array[String] = []
+  for c in left { names.push(c.name) }
+  names
+}
+
+///|
+fn rm_check_accepted(cases : Array[RmCase], head~ : String = "") -> Unit {
+  let accepted : Map[String, Bool] = Map::new()
+  for name in rm_accepted(cases, head=head) { accepted.set(name, true) }
+  let wrong : Array[String] = []
+  for c in cases {
+    if accepted.contains(c.name) == c.false_report { wrong.push((if c.false_report { "now accepted: " } else { "rejected: " }) + c.name) }
+  }
+  assert(wrong.length() == 0, wrong.join("\n"))
+}
+
+///|
+/// Programs that are safe and rejected all the same, because a rule goes by types alone. No
+/// guarded value leaves in them, so this is a list to shorten: it must not grow unnoticed.
+fn rm_false_report(from : String, inside : Bool, call : String, returned : Bool, wrapped : Bool) -> Bool {
+  // A function that gets a guarded value next to one from outside may store one in the other.
+  if wrapped { return !inside }
+  // A parameter of a local closure, or a field, may be any function.
+  if call == "local" && returned { return true }
+  if call == "in a field" { return true }
+  // The receiver may keep a closure that captures, or returns, a value from outside.
+  returned && !inside && (call == "method" || call == "trait method")
+}
+
+///|
+test "lock regions: generated programs that let part of a guarded value out" {
+  for wrapped in [false, true] {
+    let accepted = rm_accepted(rm_cases(false, wrapped))
+    assert(accepted.length() == 0, "accepted, wrapped: " + wrapped.to_string() + "\n" + accepted.join("\n"))
+  }
+}
+
+///|
+test "lock regions: generated programs that keep a guarded value inside" {
+  for wrapped in [false, true] {
+    rm_check_accepted(rm_cases(true, wrapped))
+  }
+}
+
+///|
+/// How the callback obtains an object: name, statement before, expression, whether only the
+/// code in the lock can reach the object.
+let RM_GET : Array[(String, String, String, Bool)] = [
+  ("argument", "", "o", false),
+  ("new", "", "nb()", true),
+  ("same lock", "", "v.b", true),
+  ("function", "", "getg()", false),
+  ("function, thread-local", "", "gett()", false),
+  ("field of a result", "", "getp().b", false),
+  ("element of a result", "", "arrg()[0]", false),
+  ("Option of a result", "", "(match optg() { Some(x) => x; None => nb() })", false),
+  ("function value", "let h = getg; ", "h()", false),
+  ("dyn method", "let d : dyn Give = 1; ", "d.give()", false),
+  ("new, function value", "let h = nb; ", "h()", true),
+  ("new, dyn method", "let d : dyn Make = 1; ", "d.make()", true),
+]
+
+///|
+/// What the object `X` passes through before the store.
+let RM_PASS : Array[(String, String)] = [
+  ("nothing", "let b = X; STORE"),
+  ("generic function", "let b = idt(X); STORE"),
+  ("method", "let b = X.me(); STORE"),
+  ("function that wraps it", "let b = one(X).b; STORE"),
+  ("tuple, closure", "appg((X, 1), fn(t : (Bag, Int)) { let b = t.0; STORE })"),
+  ("array, closure", "appg([X], fn(t : Array[Bag]) { let b = t[0]; STORE })"),
+  ("Option, closure", "appg(Some(X), fn(t : Option[Bag]) { if t is Some(b) { STORE } })"),
+  ("struct, closure", "appg(One::{ b: X }, fn(t : One) { let b = t.b; STORE })"),
+]
+
+///|
+/// Stores in an object that a call returned: the programs to accept (`want`) or to reject.
+fn rm_got_cases(want : Bool, wrapped : Bool) -> Array[RmCase] {
+  let out : Array[RmCase] = []
+  for got in RM_GET {
+    let (get_name, before, x, inside) = got
+    for store in RM_STORE {
+      let (store_name, body, leaves) = store
+      if (inside || !leaves) != want { continue }
+      for pass in RM_PASS {
+        let (pass_name, form) = pass
+        let code = before + form.replace("X", x).replace("STORE", body)
+        let i = out.length().to_string()
+        // Passing `o` along with `v` is an error by itself.
+        let (param, arg) = if x == "o" { (", o : Bag", ", o") } else { ("", "") }
+        let q = "pub fn q" + i + "(g : Mutex[Pair]" + param + ") -> Unit { g.with_lock(fn(v) { "
+        out.push(RmCase::{
+          name: get_name + " | " + pass_name + " | " + store_name,
+          src: if wrapped {
+            "fn w" + i + "(v : Pair" + param + ") -> Unit { " + code + " }\n" + q + "w" + i + "(v" + arg + ") }) }\n"
+          } else {
+            "\n" + q + code + " }) }\n"
+          },
+          false_report: want && rm_got_false_report(get_name, store_name, pass_name, wrapped),
+        })
+      }
+    }
+  }
+  out
+}
+
+///|
+fn rm_got_false_report(from : String, store : String, pass : String, wrapped : Bool) -> Bool {
+  if from == "new" || from == "same lock" { return false }
+  // A function given a guarded value may not use anything from outside that can hold it,
+  // whatever it does; what `h()` returns there is looked up in the whole program.
+  if wrapped { return from != "new, function value" && from != "new, dyn method" }
+  if store == "read" { return false }
+  // Here a function value or `dyn` may be any, also one that returns top-level state.
+  if store != "copy" { return true }
+  // A copy counts as part of the guarded value, except in what a closure parameter refers to.
+  let by_value = from == "argument" || from == "function value" || from == "dyn method" || from == "new, function value" || from == "new, dyn method"
+  !(by_value && pass.ends_with("closure"))
+}
+
+///|
+test "lock regions: generated programs that store in what a call returned" {
+  for wrapped in [false, true] {
+    let accepted = rm_accepted(rm_got_cases(false, wrapped))
+    assert(accepted.length() == 0, "accepted, wrapped: " + wrapped.to_string() + "\n" + accepted.join("\n"))
+  }
+}
+
+///|
+test "lock regions: generated programs that keep it inside in what a call returned" {
+  for wrapped in [false, true] { rm_check_accepted(rm_got_cases(true, wrapped)) }
+}
+
+///|
+/// Where the closure `H` is when a function gets it: name, value, type, and how `f` of that
+/// type is called there.
+let RM_HOLD : Array[(String, String, String, String)] = [
+  ("argument", "H", "() -> Bag", "f()"),
+  ("field", "Th::{ f: H }", "Th", "(f.f)()"),
+  ("array", "[H]", "Array[() -> Bag]", "(f[0])()"),
+  ("Map", "Map([(1, H)])", "Map[Int, () -> Bag]", "(match f.get(1) { Some(h) => h(); None => nb() })"),
+  ("Option", "Some(H)", "Option[() -> Bag]", "(match f { Some(h) => h(); None => nb() })"),
+  ("result of a function", "keepb(X)", "() -> Bag", "f()"),
+  ("closure", "fn() { H }", "() -> () -> Bag", "(f())()"),
+]
+
+///|
+/// A function gets a closure that returns one object, and stores in it, or takes from it. The
+/// other object is the guarded one. The programs to accept (`want`) or to reject.
+fn rm_held_cases(want : Bool, wrapped : Bool) -> (String, Array[RmCase]) {
+  let mut head = "struct Th { f : () -> Bag }\nfn keepb(b : Bag) -> () -> Bag { fn() { b } }\n"
+  for n in 0..<RM_HOLD.length() {
+    let (_, _, ty, call) = RM_HOLD[n]
+    head = head + "fn puth" + n.to_string() + "(f : " + ty + ", m : Map[String, Int]) -> Unit { " + call + ".m = m }\n"
+    head = head + "fn takeh" + n.to_string() + "(f : " + ty + ", b : Bag) -> Unit { b.m = " + call + ".m }\n"
+  }
+  let out : Array[RmCase] = []
+  let froms = RM_FROM.copy()
+  froms.push(("function", "getg()", false))
+  for from in froms {
+    let (from_name, x, inside) = from
+    if inside != want { continue }
+    for n in 0..<RM_HOLD.length() {
+      let (hold_name, form, _, _) = RM_HOLD[n]
+      for take in [false, true] {
+        let held = if take { "v.a" } else { x }
+        let hold = form.replace("H", "fn() { X }").replace("X", held)
+        let code = if take { "takeh" + n.to_string() + "(" + hold + ", " + x + ")" } else { "puth" + n.to_string() + "(" + hold + ", v.a.m)" }
+        let code = if x == "w" { "g2.with_lock(fn(w) { " + code + " })" } else { code }
+        let i = out.length().to_string()
+        let (param, arg) = match x {
+          "o" => (", o : Bag", ", o")
+          "w" => (", g2 : Mutex[Bag]", ", g2")
+          _ => ("", "")
+        }
+        let q = "pub fn q" + i + "(g : Mutex[Pair]" + param + ") -> Unit { g.with_lock(fn(v) { "
+        out.push(RmCase::{
+          name: from_name + " | " + hold_name + (if take { " | taken from" } else { " | stored in" }),
+          src: if wrapped {
+            "fn w" + i + "(v : Pair" + param + ") -> Unit { " + code + " }\n" + q + "w" + i + "(v" + arg + ") }) }\n"
+          } else {
+            "\n" + q + code + " }) }\n"
+          },
+          false_report: want && !wrapped && rm_hold_hides(hold_name),
+        })
+      }
+    }
+  }
+  (head, out)
+}
+
+///|
+/// Only the literal itself tells what a closure has. One in a field, in a container or returned
+/// by a function counts as any function: it can reach any object outside the lock, and keep any.
+fn rm_hold_hides(hold : String) -> Bool { hold != "argument" && hold != "closure" }
+
+///|
+/// Where the function value `H`, the result of a function that captures its argument, is when it
+/// is called: name, value, type, and how `f` of that type is called with `B`.
+let RM_HELD_RESULT : Array[(String, String, String, String)] = [
+  ("argument", "H", "(Bag) -> Unit", "f(B)"),
+  ("field", "Ts::{ f: H }", "Ts", "(f.f)(B)"),
+  ("array", "[H]", "Array[(Bag) -> Unit]", "(f[0])(B)"),
+  ("Map", "Map([(1, H)])", "Map[Int, (Bag) -> Unit]", "(match f.get(1) { Some(h) => h(B); None => () })"),
+  ("Option", "Some(H)", "Option[(Bag) -> Unit]", "(match f { Some(h) => h(B); None => () })"),
+  ("result of a function", "keeps(H)", "(Bag) -> Unit", "f(B)"),
+  ("closure", "fn() { H }", "() -> (Bag) -> Unit", "(f())(B)"),
+]
+
+///|
+/// A function returns a closure that captures one object, and the closure is given another: one
+/// of them is guarded. Called in the callback, or by a function that gets the closure. The
+/// programs to accept (`want`) or to reject.
+fn rm_result_cases(want : Bool, wrapped : Bool) -> (String, Array[RmCase]) {
+  let mut head = "struct Ts { f : (Bag) -> Unit }\nfn keeps(f : (Bag) -> Unit) -> (Bag) -> Unit { f }\n" +
+    "fn sink(t : Bag) -> (Bag) -> Unit { fn(b : Bag) { t.m = b.m } }\nfn source(t : Bag) -> (Bag) -> Unit { fn(b : Bag) { b.m = t.m } }\n"
+  for n in 0..<RM_HELD_RESULT.length() {
+    let (_, _, ty, call) = RM_HELD_RESULT[n]
+    head = head + "fn giveh" + n.to_string() + "(f : " + ty + ", b : Bag) -> Unit { " + call.replace("B", "b") + " }\n"
+  }
+  let out : Array[RmCase] = []
+  let froms = RM_FROM.copy()
+  froms.push(("function", "getg()", false))
+  for from in froms {
+    let (from_name, x, inside) = from
+    if inside != want { continue }
+    for n in 0..<RM_HELD_RESULT.length() {
+      let (hold_name, form, _, call) = RM_HELD_RESULT[n]
+      for make in ["sink", "source"] {
+        for captured in [true, false] {
+          for named in [true, false] {
+            let held = form.replace("H", make + "(" + (if captured { x } else { "v.a" }) + ")")
+            let given = if captured { "v.a" } else { x }
+            let code = if named { "giveh" + n.to_string() + "(" + held + ", " + given + ")" } else { "let f = " + held + "; " + call.replace("B", given) }
+            let code = if x == "w" { "g2.with_lock(fn(w) { " + code + " })" } else { code }
+            let i = out.length().to_string()
+            let (param, arg) = match x {
+              "o" => (", o : Bag", ", o")
+              "w" => (", g2 : Mutex[Bag]", ", g2")
+              _ => ("", "")
+            }
+            let q = "pub fn q" + i + "(g : Mutex[Pair]" + param + ") -> Unit { g.with_lock(fn(v) { "
+            out.push(RmCase::{
+              name: from_name + " | " + hold_name + " | " + make + (if captured { " of it" } else { " given it" }) + (if named { " | by a function" } else { "" }),
+              src: if wrapped {
+                "fn w" + i + "(v : Pair" + param + ") -> Unit { " + code + " }\n" + q + "w" + i + "(v" + arg + ") }) }\n"
+              } else {
+                "\n" + q + code + " }) }\n"
+              },
+              false_report: want && !wrapped,
+            })
+          }
+        }
+      }
+    }
+  }
+  (head, out)
+}
+
+///|
+test "lock regions: generated programs that call a closure returned by a function" {
+  for wrapped in [false, true] {
+    let (head, cases) = rm_result_cases(false, wrapped)
+    let accepted = rm_accepted(cases, head=head)
+    assert(accepted.length() == 0, "accepted, wrapped: " + wrapped.to_string() + "\n" + accepted.join("\n"))
+    let (head, cases) = rm_result_cases(true, wrapped)
+    rm_check_accepted(cases, head=head)
+  }
+}
+
+///|
+test "lock regions: generated programs that give a function a closure" {
+  for wrapped in [false, true] {
+    let (head, cases) = rm_held_cases(false, wrapped)
+    let accepted = rm_accepted(cases, head=head)
+    assert(accepted.length() == 0, "accepted, wrapped: " + wrapped.to_string() + "\n" + accepted.join("\n"))
+    let (head, cases) = rm_held_cases(true, wrapped)
+    rm_check_accepted(cases, head=head)
+  }
+}

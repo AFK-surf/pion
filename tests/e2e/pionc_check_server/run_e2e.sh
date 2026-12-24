@@ -612,6 +612,184 @@ print(
 print("  early cut-off (unchanged / selective / full fallbacks, embedded files re-read): OK")
 PY
 
+# 1c. What a callee's body proves about a lock callback that calls it: an edit of
+#     that body alone must change the answer for the caller, in the same file, in
+#     another file and in another package, for a warm `pionc check`, the check
+#     server and a warm `pionc build`, and back. Compared with a cold check.
+python3 - "$PIONC" "$TMP_DIR" <<'PY'
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+
+pionc = sys.argv[1]
+root = os.path.abspath(os.path.join(sys.argv[2], "lockinc"))
+
+DECLS = """pub struct Bag { pub id : Int, pub mut m : Map[String, Int], pub mut kids : Array[Bag] }
+pub struct Two { pub mut a : Bag, pub mut b : Bag }
+pub trait Sink { fn take(self : Self, b : Bag) -> Unit }
+pub struct Log { pub mut n : Int }
+"""
+# What the lock callbacks call. Each body has one harmless and one harmful version.
+CALLEES = """let KEEP : Array[Bag] = []
+
+pub fn new_bag() -> Bag { Bag::{ id: 0, m: Map::new(), kids: [] } }
+
+pub fn made(o : Bag) -> Bag {
+  @@made@@
+}
+
+pub fn got(n : Int) -> Bag {
+  @@got@@
+}
+
+pub fn far(b : Bag) -> Unit { near(b) }
+
+fn near(b : Bag) -> Unit {
+  @@near@@
+}
+
+pub fn each(t : Two, f : (Bag) -> Unit) -> Unit {
+  @@each@@
+}
+
+impl Eq for Bag {
+  fn equal(self : Bag, other : Bag) -> Bool {
+    @@equal@@
+  }
+}
+
+impl Sink for Log {
+  fn take(self : Log, b : Bag) -> Unit {
+    @@take@@
+  }
+}
+
+pub fn give[S : Sink](s : S, b : Bag) -> Unit { s.take(b) }
+"""
+CALLERS = """pub fn use_made(g : Mutex[@Two], o : @Bag) -> Unit { g.with_lock(fn(v) { let t = @made(o); t.m = v.a.m }) }
+pub fn use_got(g : Mutex[@Two]) -> Unit { g.with_lock(fn(v) { let t = @got(1); t.m = v.a.m }) }
+pub fn use_far(g : Mutex[@Two]) -> Unit { g.with_lock(fn(v) { @far(v.a) }) }
+pub fn use_each(g : Mutex[@Two]) -> Unit { g.with_lock(fn(v) { @each(v, fn(b) { b.m = v.a.m }) }) }
+pub fn use_equal(g : Mutex[@Two]) -> Bool { g.with_lock(fn(v) { v.a == v.b }) }
+pub fn use_take(g : Mutex[@Two]) -> Unit { g.with_lock(fn(v) { @give(@Log::{ n: 0 }, v.a) }) }
+
+fn main(world : World) -> Unit {
+  let o = @new_bag()
+  let g = Mutex::new(@Two::{ a: @new_bag(), b: @new_bag() })
+  use_made(g, o)
+  use_got(g)
+  use_far(g)
+  use_each(g)
+  let same = use_equal(g)
+  use_take(g)
+  io_println(world, same.to_string())
+}
+"""
+GOOD = {"made": "Bag::{ id: o.id, m: Map::new(), kids: [] }", "got": "ignore(n)\n  new_bag()", "near": "ignore(b.id)",
+        "each": "f(t.b)", "equal": "self.id == other.id", "take": "self.n = self.n + b.id"}
+BAD = {"made": "o", "got": "ignore(n)\n  KEEP[0]", "near": "KEEP.push(b)",
+       "each": "f(t.b)\n  f(KEEP[0])", "equal": "KEEP.push(other)\n    self.id == other.id", "take": "KEEP.push(b)"}
+
+
+def callees(st):
+    out = CALLEES
+    for k, v in st.items():
+        out = out.replace("@@" + k + "@@", v)
+    return out
+
+
+def files(layout, st):
+    pkg = '[package]\nname = "%s"\nversion = "0.1.0"\n'
+    if layout == "package":
+        return {"dep/pion.toml": pkg % "dep", "dep/src/lib.pion": DECLS + callees(st),
+                "app/pion.toml": pkg % "app" + '\n[dependencies]\ndep = { path = "../dep" }\n',
+                "app/src/main.pion": 'import "dep" as d\n\n' + CALLERS.replace("@", "d::")}
+    main = CALLERS.replace("@", "")
+    if layout == "file":
+        return {"app/pion.toml": pkg % "app", "app/src/main.pion": DECLS + callees(st) + main}
+    return {"app/pion.toml": pkg % "app", "app/src/decls.pion": DECLS, "app/src/lib.pion": callees(st), "app/src/main.pion": main}
+
+
+def write(d, fs):
+    for rel, text in fs.items():
+        p = os.path.join(d, rel)
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        if not os.path.exists(p) or open(p).read() != text:
+            with open(p, "w") as f:
+                f.write(text)
+
+
+def norm(text, d):
+    for prefix in (os.path.realpath(d), d):
+        text = text.replace(prefix + "/", "<P>/")
+    return text
+
+
+def check(d, cas):
+    p = subprocess.run([pionc, "check", "--json", os.path.join(d, "app")], capture_output=True, text=True,
+                       env=dict(os.environ, PION_CACHE_DIR=cas))
+    doc = json.loads(p.stdout)
+    return [doc["ok"], json.loads(norm(json.dumps(doc["diagnostics"]), d))]
+
+
+def build(d, cas):
+    p = subprocess.run([pionc, "build", "--json", "-o", os.path.join(d, "out.bin"), os.path.join(d, "app")],
+                       capture_output=True, text=True, env=dict(os.environ, PION_CACHE_DIR=cas))
+    return [p.returncode == 0, sorted(set(re.findall(r'"code":"(E_[A-Z_]+)"', p.stdout + p.stderr))), norm(p.stdout + p.stderr, d)]
+
+
+n = 0
+for layout in ("file", "files", "package"):
+    d = os.path.join(root, layout)
+    cas = os.path.join(root, "cas_" + layout)
+    write(d, files(layout, GOOD))
+    srv = subprocess.Popen([pionc, "check", "--server", os.path.join(d, "app")], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                           stderr=subprocess.DEVNULL, text=True, env=dict(os.environ, PION_CACHE_DIR=os.path.join(root, "cas_srv_" + layout)))
+
+    def ask(fs):
+        # Sources of the package go along with the request; a dependency is read again.
+        if layout == "package":
+            srv.stdin.write('{"reload":true}\n')
+            srv.stdin.flush()
+            srv.stdout.readline()
+        req = {"files": {k[4:]: v for k, v in fs.items() if k.startswith("app/src/")}}
+        srv.stdin.write(json.dumps(req) + "\n")
+        srv.stdin.flush()
+        doc = json.loads(srv.stdout.readline())
+        return [doc["ok"], json.loads(norm(json.dumps(doc["diagnostics"]), d))]
+
+    steps = [("start", GOOD)]
+    for k in GOOD:
+        steps += [(k, dict(GOOD, **{k: BAD[k]})), (k + " back", GOOD)]
+    for name, st in steps:
+        fs = files(layout, st)
+        write(d, fs)
+        cold = os.path.join(root, "cold")
+        write(cold, fs)
+        harmful = st is not GOOD
+        want = check(cold, os.path.join(root, "cas_cold"))
+        shutil.rmtree(os.path.join(root, "cas_cold"))
+        at = "%s, %s" % (layout, name)
+        assert want[0] is not harmful, "%s: cold check %s" % (at, want)
+        if harmful:
+            assert {x["code"] for x in want[1]} == {"E_NOT_SEND"}, "%s: cold check %s" % (at, want)
+        got = check(d, cas)
+        assert got == want, "%s: check after an edit\n  %s\n  cold:\n  %s" % (at, got, want)
+        got = ask(fs)
+        assert got == want, "%s: check server after an edit\n  %s\n  cold:\n  %s" % (at, got, want)
+        got = build(d, cas)
+        assert got[0] is not harmful and got[1] == (["E_NOT_SEND"] if harmful else []), "%s: build after an edit %s" % (at, got)
+        shutil.rmtree(cold)
+        n += 1
+    srv.stdin.write('{"quit":true}\n')
+    srv.stdin.flush()
+    srv.wait(timeout=30)
+print("  lock checks after an edit of a callee's body: %d steps like a cold check: OK" % n)
+PY
+
 # 2. 19-case `for x in arr` adversarial matrix + pipe regression (Native dev/release + Wasm32 dev/release)
 cat > "$TMP_DIR/for_in_matrix.pion" <<'PION'
 fn check(cond : Bool, msg : String) -> Unit {

@@ -1,0 +1,147 @@
+// What built-in functions and methods do with arguments that may not be `Send`, for calls inside
+// a `Mutex` callback (`RegionState` in weak.pion). One that is not listed here may do anything:
+// it is checked like a function value nothing is known of. `region_builtin_test.pion` fails
+// for a built-in that takes such an argument and is not listed.
+
+///|
+enum RegBuiltin {
+  /// Keeps none of them. Its result may be one, or a part of one.
+  RbGives
+  /// Keeps none of them. Its result is a new object that holds none, unless nothing shows that
+  /// it is new.
+  RbNew
+  /// Keeps none of them. Its result is a new container of what the receiver holds.
+  RbCopies
+  /// Its result is made of them.
+  RbBuilds
+  /// Compares the first two: runs the `Eq::equal` of the type of what they hold
+  /// (`region_eq_call`). No other one here runs code that a program wrote.
+  RbCompares
+  /// Leaves them in the first one, the receiver of a method. The checks of the method itself
+  /// call `check_mutex_store`.
+  RbStores
+  /// Calls the function that is its last one, and makes its result of what that returns.
+  RbCalls
+  /// Not listed.
+  RbUnknown
+}
+
+///|
+fn reg_builtin_method(recv : Ty, m : String) -> RegBuiltin {
+  match recv {
+    TArray(_) =>
+      match m {
+        "push" | "insert" | "extend" => RbStores
+        "copy" | "to_imm" => RbCopies
+        "contains" | "index_of" => RbCompares
+        "clear" | "is_empty" | "join" | "length" | "pop" | "remove" | "reverse" | "sort" | "swap" |
+          "take_imm" | "truncate" => RbGives
+        _ => RbUnknown
+      }
+    TFixedArray(_) =>
+      match m {
+        "fill" | "blit_to" => RbStores
+        "copy" | "to_imm" => RbCopies
+        "contains" | "index_of" => RbCompares
+        "is_empty" | "length" | "swap" => RbGives
+        _ => RbUnknown
+      }
+    TImmArray(_) =>
+      match m {
+        "copy" | "to_array" => RbCopies
+        "contains" | "index_of" => RbCompares
+        "is_empty" | "length" => RbGives
+        _ => RbUnknown
+      }
+    // A key type cannot have an `equal` of its own.
+    TMap(_, _) =>
+      match m {
+        "set" => RbStores
+        "copy" => RbCopies
+        "keys" => RbNew
+        "clear" | "contains" | "get" | "is_empty" | "length" | "remove" => RbGives
+        _ => RbUnknown
+      }
+    TOption(_) => match m { "is_none" | "is_some" | "unwrap_or" => RbGives; _ => RbUnknown }
+    TResult(_, _) => match m { "is_err" | "is_ok" | "unwrap_or" => RbGives; _ => RbUnknown }
+    // What is sent, or put in another `Mutex`, is checked as such.
+    TChannel(_) =>
+      match m {
+        "close" | "recv" | "recv_timeout" | "send" | "try_drain" | "try_recv" | "try_send" => RbGives
+        _ => RbUnknown
+      }
+    TMutex(_) =>
+      match m {
+        "lock" | "replace" | "replace_with" | "set" | "unlock" | "update" | "with_lock" => RbGives
+        _ => RbUnknown
+      }
+    TStrong(_) => match m { "downgrade" | "get" => RbGives; _ => RbUnknown }
+    TWeak(_) => match m { "is_alive" | "upgrade" => RbGives; _ => RbUnknown }
+    TBytes =>
+      match m {
+        "slice" | "concat" | "to_imm" => RbCopies
+        "as_view" | "blit_to" | "copy_from_fixed_array" | "copy_from_string" | "is_empty" | "length" | "take_imm" |
+          "to_string" | "view" => RbGives
+        _ => if is_bytes_write_method(m) || bytes_read_ret_ty(m) is Some(_) { RbGives } else { RbUnknown }
+      }
+    TBytesView =>
+      match m {
+        "to_bytes" => RbCopies
+        "blit_to" | "is_empty" | "length" | "subview" | "to_imm_bytes" | "to_string" => RbGives
+        _ => if bytes_read_ret_ty(m) is Some(_) { RbGives } else { RbUnknown }
+      }
+    TStringBuilder =>
+      match m {
+        "to_bytes" => RbCopies
+        "take_bytes" => RbNew
+        "is_empty" | "length" | "reset" | "take_imm_bytes" | "to_string" | "write_builder" | "write_byte" | "write_bytes" |
+          "write_char" | "write_double" | "write_string" | "write_substring" => RbGives
+        _ => RbUnknown
+      }
+    _ => RbUnknown
+  }
+}
+
+///|
+fn reg_builtin_fn(name : String) -> RegBuiltin {
+  match name {
+    "Map" => RbBuilds
+    "ptr_write_ptr" => RbStores
+    "ignore" | "black_box" | "physical_equal" | "c_fn_ptr" | "bytes_data_ptr" | "array_data_ptr" | "fixed_array_data_ptr" |
+      "ptr_is_null" | "ptr_addr" | "ptr_free" | "ptr_offset" | "ptr_read_ptr" | "ptr_read_u8" | "ptr_write_u8" |
+      "ptr_read_i32" | "ptr_write_i32" | "ptr_read_i64" | "ptr_write_i64" | "ptr_read_f32" | "ptr_read_f64" |
+      "ptr_read_float" | "ptr_write_f32" | "ptr_write_f64" | "ptr_write_float" | "bytes_from_ptr" | "bytes_copy_to_ptr" |
+      "cstr_to_str" | "fs_write_bytes" | "fs_write_atomic_bytes" | "proc_exec" | "proc_exec_capture" |
+      "proc_exec_capture_bytes" | "tcp_read_nb" | "tcp_write_sb_nb" | "tcp_write_bytes_nb" | "poll_wait" => RbGives
+    "simd_dot_i8" | "simd_dot_i8_bytes" | "simd_matvec_i8_f32" | "simd_matvec_i8_bytes_f32" | "simd_dot_f32" |
+      "simd_axpy_f32" | "simd_mul_f32" | "simd_add_f32" | "simd_scale_f32" | "simd_mul_dot_f32" | "simd_axpy_dot_f32" |
+      "simd_fill_rgba8" | "simd_fill_rgba8_bytes" | "simd_over_solid_rgba8" | "simd_over_rgba8" |
+      "simd_over_solid_mask_rgba8" | "simd_over_mask_rgba8" | "simd_strip_line4" | "simd_strip_flush16" | "simd_lerp_f32" |
+      "simd_add_scaled_sum_f32" | "simd_floor_sum_update_f32" | "simd_crc32_ieee_bytes" | "simd_crc32c_bytes" |
+      "simd_mismatch_bytes" | "simd_cmp_bytes" | "simd_count_chars_bytes" | "simd_count_ones_u64" | "simd_find_byte_bytes" |
+      "simd_find_any2_bytes" | "simd_find_any3_bytes" | "simd_find_any4_bytes" | "simd_find_ascii_special2_bytes" |
+      "simd_find_bytes" | "simd_find_range_bytes" => RbGives
+    _ => RbUnknown
+  }
+}
+
+///|
+/// `q::m`, a static function of a built-in type.
+fn reg_builtin_static(q : String, m : String) -> RegBuiltin {
+  match m {
+    "makei" => if q == "FixedArray" { RbCalls } else { RbUnknown }
+    "new" =>
+      match q {
+        "Array" | "ImmArray" | "Map" | "Bytes" | "ImmBytes" | "StringBuilder" | "Channel" | "Mutex" | "AtomicInt" | "Strong" => RbBuilds
+        _ => RbUnknown
+      }
+    "with_capacity" => match q { "Array" | "Map" | "Bytes" | "StringBuilder" => RbBuilds; _ => RbUnknown }
+    "make" | "from_array" => match q { "Array" | "FixedArray" | "ImmArray" | "Bytes" => RbBuilds; _ => RbUnknown }
+    "from_fixed_array" => if q == "Bytes" { RbBuilds } else { RbUnknown }
+    "from_bytes" | "from_string" => if q == "ImmBytes" { RbBuilds } else { RbUnknown }
+    "empty" => if q == "Weak" { RbBuilds } else { RbUnknown }
+    "Some" => if q == "Option" { RbBuilds } else { RbUnknown }
+    "Ok" | "Err" => if q == "Result" { RbBuilds } else { RbUnknown }
+    _ => RbUnknown
+  }
+}
