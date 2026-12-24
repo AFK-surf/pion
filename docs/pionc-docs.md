@@ -26,7 +26,7 @@ starts an entry; the lines up to the next heading are its body.
 ## syntax — Declarations and expressions
 
 ### fn | function,functions,params | §3.2 | Functions and parameters
-All parameter and return types are explicit.
+Parameter and return types are explicit.
   pub fn area(w~ : Int, h~ : Int = 1, scale? : Int) -> Int { w * h }
 - `w~` labeled (`f(w=3)`), `p : T = d` default, `opt? : T` is `Option[T]` inside.
 - Methods `fn Type::m(self : Type) -> R` called `v.m()`; statics `Type::new(...)`. `pub` exports (`alias::f`).
@@ -38,7 +38,7 @@ All parameter and return types are explicit.
 `42` Int (32-bit), `42L` Int64, `42U` UInt, `3.14` Double, `1.5f` Float, `b'a'` Byte, `'a'` Char; UTF-8 strings with interpolation `"x=\{e}"`; raw lines start with `#|`.
 
 ### control_flow | if,while,for,loop,break,continue,guard | §3.3 | if / while / for / guard
-`if c { a } else { b }` is an expression; `for i in 0..n` (`0..=n` closed), `for i, x in arr`, `while c { }`, `guard n > 0 else { return 0 }`. No tuple pattern in a `for` head: `for p in pairs { let (a, b) = p }`.
+`if c { a } else { b }` is an expression; `for i in 0..n` (`0..=n` closed), `for i, x in arr`, `while c { }`, `guard n > 0 else { return 0 }`. No tuple pattern in `for`: `for p in pairs { let (a, b) = p }`.
 
 ### match | pattern,patterns,is,exhaustive | §3.3 | match, patterns, `is`
 `match v { Some(s) if s != "" => 1, _ => 0 }` must be exhaustive (`E_NON_EXHAUSTIVE`); `if v is Some(x) { }` binds.
@@ -52,11 +52,11 @@ All parameter and return types are explicit.
 ### mut_params | mut,inout,mut_self | §3.4 | `mut` (in-out) parameters
   fn bump(mut c : Counter, by : Int) -> Unit { c.n = c.n + by }
   bump(mut c, 2) // place rooted at `let mut`: x, x.f, a[i]
-Written fields must be `mut`. Overlapping places in one call are `E_VERIFY_ALIASING`. `mut self` methods are called `recv.m()`.
+Written fields must be `mut`. Overlapping places in a call: `E_VERIFY_ALIASING`. `mut self` methods are called `recv.m()`.
 
 ### move_params | move,transfer | §3.4 | `move` parameters
   fn commit(m : Mutex[Array[Int]], move v : Array[Int]) -> Unit { m.set(move v) }
-Callers pass a `Send`, fresh or `move x` value (`E_NOT_SEND` otherwise); the body owns it. No `mut`/`into`/default/`self`; not a function value or `dyn`-safe. Zero ABI cost.
+Callers pass a `Send`, fresh or `move x` value (else `E_NOT_SEND`); the body owns it. No `mut`/`into`/default/`self`; not a function value or `dyn`-safe.
 
 ### #into | into,conversion | §3.4 | `into` parameters and `#into` converters
 `#into pub fn M::from_int(v : Int) -> M` lets `fn walk(into d : M)` accept `walk(5)`; single hop.
@@ -132,8 +132,8 @@ Containers and `mut`-field structs are Unique: no use after move (`E_VERIFY_MOVE
 
 ## builtins — Built-in type methods
 
-### Int | Int64,UInt,UInt64,Int8,Byte,Char | §3.3 | Integer, Byte and Char methods
-Conversions are explicit (`to_int64()`, `to_double()`); `to_string(radix=16)`; `Int::unsafe_to_char()`.
+### Int | Int64,UInt,UInt64,Int8,Byte,Char | §3.3 | Integer, Byte, Char methods
+Explicit conversions (`to_int64()`, `to_double()`); `to_string(radix=16)`; `Int::unsafe_to_char()`. `Bool::to_int()` / `to_uint64()` never jump.
 
 ### Double | Float,math | §3.3 | Double / Float methods
 `to_int()` saturates (NaN -> 0); `Double::from_bits(Int64)` / `to_bits()` are `#verify`-safe.
