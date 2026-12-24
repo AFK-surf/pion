@@ -808,10 +808,10 @@ PYEOF
 
 sendclose() {
 # A client that closes right after its last write (`send_close` in main.pion):
-# every byte arrives, then the clean end. Only a close that reached its limit,
-# on a machine too busy to read in time, may cut the stream. On macOS that limit
-# is 5 s here for a peer that reads, and no close may reach it. A peer that never
-# reads must not hold the close up either.
+# every byte arrives, then the clean end. Only a close that reached its limit, on
+# a machine too busy to read in time, may cut the stream; on macOS none may. The
+# close may wait 5 s here for a peer that reads, and none may take that long. A
+# peer that never reads must not hold the close up either.
 cat > "$work/peer.py" <<'PYEOF'
 import os, socket, ssl, subprocess, sys, threading, time
 exe, cert, key = sys.argv[1:]
@@ -856,7 +856,7 @@ def run(version, way, pieces, count, reads, peer="", ciphers=None, at_once=1):
     def serve(i, raw):
         raw.settimeout(30)
         s = None
-        got = b""
+        got = bytearray()
         try:
             if peer == "reply":
                 # OpenSSL 4 reads nothing more once a write to the socket failed,
@@ -923,7 +923,7 @@ def run(version, way, pieces, count, reads, peer="", ciphers=None, at_once=1):
                 return
         # Closing with data unread may reset the connection right after the
         # last byte: the end is then lost, but nothing before it.
-        if reads and (got != want or end != "end" and peer not in ("unread", "reply")):
+        if not reads or got != want or end != "end" and peer not in ("unread", "reply"):
             bad[i] = ("%d of %d bytes%s, %s" % (len(got), total, "" if want.startswith(got) else " (wrong)", end))
         raw.close()
         if s and reads and peer != "reply":
@@ -943,11 +943,14 @@ def run(version, way, pieces, count, reads, peer="", ciphers=None, at_once=1):
         for t in peers:
             t.join()
         out = child.communicate(timeout=30)[0].strip()
+    except BaseException as e:
+        # The connection that failed first says why, not the wait for the next one.
+        child.kill()
+        why = next(iter(bad.values()), None) or next(iter(refusals), "none")
+        print("std/tls sendclose %s: %r; first failed connection: %s; the client said: %s" % (what, e, why, child.communicate()[0].strip()), flush=True)
+        raise
     finally:
         srv.close()
-        if child.poll() is None:
-            child.kill()
-            print("std/tls sendclose %s: gave up on the client, which said: %s" % (what, child.communicate()[0].strip()), flush=True)
     if not reads and out.endswith("limit: 0"):
         waited.add(way)
     late = [int(i) for line in out.splitlines() for i in line.rpartition("limit:")[2].split()] if child.returncode == 0 else []
@@ -1012,7 +1015,7 @@ stuck = [what for what, child in children.items() if child.poll() is None]
 if stuck or any(t.is_alive() for t in threads):
     for what in stuck:
         children[what].kill()
-    print("FAIL: std/tls sendclose: not done after 40 s: " + ("; ".join(stuck) or "peer"), flush=True)
+    print("FAIL: std/tls sendclose: not done after 40 s: " + "; ".join(stuck + failed or ["peer"]), flush=True)
     os._exit(1)
 failed += ["%s: no close waited for a peer that never reads" % w for w in ways if w not in waited]
 if failed:
@@ -1023,6 +1026,279 @@ for version in versions:  # `serve` checked what each connection negotiated
 print("std/tls sendclose: %d connections, %.2f s" % (sum(j[3] for j in work), time.monotonic() - t0))
 PYEOF
 "$PYTHON" "$work/peer.py" "$TMP/tls_e2e" "$TMP/cert.pem" "$TMP/key.pem"
+}
+
+lateclose() {
+# macOS: closes that return before the peer has read everything (`late_close` in
+# main.pion). A peer that then reads slowly, far longer than the close may take,
+# gets every byte and the clean end: also when the process exits meanwhile, when it
+# keeps sending, and when it takes long on a machine too busy to tell soon how much
+# TCP has sent, or so little at a time that the sender probes its closed window.
+# With more connections than the background takes, some are reset, and no close
+# waits for that. A peer that never reads gets a reset, so that it cannot take a
+# stream cut short for a complete one. If its system had room for the whole stream,
+# it has that and the clean end: on a busy machine the close can return before it
+# knows. Many peers that never read hold an exiting process up no longer than one
+# does, and a signal or a panic ends the process at once.
+openssl req -x509 -newkey rsa:2048 -nodes -days 1 -config "$TMP/req.cnf" \
+  -keyout "$work/key.pem" -out "$work/cert.pem" 2>/dev/null
+cat > "$work/peer.py" <<'PYEOF'
+import select, signal, socket, ssl, subprocess, sys, threading, time
+exe, cert, key = sys.argv[1:]
+piece = bytes((i * 31 + i // 251) % 256 for i in range(65521))
+modes = {
+    # stall_ms (0: all as shipped), max_waiting, answer_ms, then `stay`, `exit` or `panic`
+    "reads slowly": ("0", "0", "0", "stay"),
+    "reads slowly, process exits": ("0", "0", "0", "exit"),
+    "reads slowly, one may wait": ("60000", "1", "0", "stay"),
+    "reads slowly and sends": ("0", "0", "0", "stay"),
+    "takes 9 s, busy system": ("20000", "256", "200", "stay"),
+    # Its system holds hundreds of KB and takes nothing for 20 s and more.
+    "takes 1000 bytes at a time": ("0", "0", "0", "stay"),
+    "never reads": ("1000", "256", "0", "stay"),
+    "never reads, busy system": ("5000", "256", "400", "stay"),
+    "never reads, process exits": ("0", "0", "0", "exit"),
+    "never reads, SIGINT": ("0", "0", "0", "stay"),
+    "never reads, SIGTERM": ("0", "0", "0", "stay"),
+    "never reads, panic": ("0", "0", "0", "panic"),
+}
+# How the process ends when `exit` does not run.
+killed = {"never reads, SIGINT": signal.SIGINT, "never reads, SIGTERM": signal.SIGTERM, "never reads, panic": signal.SIGABRT}
+signal.signal(signal.SIGINT, signal.SIG_DFL) # a shell's background jobs ignore it
+
+def small(sock):
+    # A small window keeps the end of the stream with the sender when it closes.
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+    return sock
+
+class Tls:
+    """TLS over `raw` by hand: `ssl` itself may report a reset as an end."""
+    def __init__(self, ctx, raw, server_side):
+        self.raw, self.into, self.out = raw, ssl.MemoryBIO(), ssl.MemoryBIO()
+        self.pace = None
+        out = self.out
+        self.obj = ctx.wrap_bio(self.into, out, server_side, None if server_side else "localhost")
+        while True:
+            try:
+                self.obj.do_handshake()
+                break
+            except ssl.SSLWantReadError:
+                raw.sendall(out.read())
+                self.more()
+        raw.sendall(out.read())
+
+    def more(self):
+        if self.pace:
+            time.sleep(self.pace)
+        b = self.raw.recv(1000 if self.pace else 16384)
+        if b:
+            self.into.write(b)
+        else:
+            self.into.write_eof()
+
+    def send_some(self):
+        """One record if there is room for it; a closed connection takes none."""
+        try:
+            if select.select([], [self.raw], [], 0)[1]:
+                self.obj.write(bytes(1000))
+                self.raw.sendall(self.out.read())
+        except OSError:
+            pass
+
+    def recv(self):
+        while True:
+            try:
+                return self.obj.read(16384)
+            except ssl.SSLWantReadError:
+                self.more()
+
+    def wait_reset(self):
+        """Until the reset or the end is here, with nothing read; False if the
+        system suppressed the RST so only reading (opening the window) brings it."""
+        kq = select.kqueue()
+        change = [select.kevent(self.raw, select.KQ_FILTER_READ, select.KQ_EV_ADD | select.KQ_EV_CLEAR)]
+        until = time.monotonic() + 20
+        while True:
+            for e in kq.control(change, 1, max(0, until - time.monotonic())):
+                if e.flags & select.KQ_EV_EOF:
+                    kq.close()
+                    return True
+            if time.monotonic() >= until:
+                kq.close()
+                return False
+            change = None
+
+class Run:
+    """One process with its connections."""
+    def __init__(self, way, mode):
+        self.way, self.mode, self.late, self.resets, self.whole = way, mode, 0, 0, 0
+        self.server = way == "server"
+        self.n = 24 if mode == "never reads, process exits" else 8
+        self.srv = [] if self.server else [small(socket.socket()) for _ in range(self.n)]
+        for s in self.srv:
+            s.bind(("127.0.0.1", 0))
+            s.listen(1)
+            s.settimeout(30)
+        where = cert + ":" + key if self.server else ",".join(str(s.getsockname()[1]) for s in self.srv)
+        self.said = [{} for _ in range(self.n)]
+        self.cv = threading.Condition()
+        self.child = subprocess.Popen([exe, "lateclose", way, where, *modes[mode], str(self.n)], env={"SSL_CERT_FILE": cert}, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        self.threads = [threading.Thread(target=self.guarded, args=(i,)) for i in range(self.n)]
+        self.threads.append(threading.Thread(target=self.listen))
+        for t in self.threads:
+            t.start()
+
+    def listen(self):
+        for line in self.child.stdout:
+            if not line[:1].isdigit(): # of a panic
+                continue
+            i, what, arg = line.rstrip("\n").split(" ", 2)
+            with self.cv:
+                self.said[int(i)][what] = arg
+                self.closed_at = time.monotonic()
+                self.cv.notify_all()
+        self.exited_at = time.monotonic()
+
+    def wait(self, ready, why):
+        with self.cv:
+            if not self.cv.wait_for(ready, 30):
+                raise Exception("%s: %s" % (why, self.said))
+
+    def finish(self):
+        if self.mode in killed:
+            self.wait(lambda: all("all" in x or "part" in x or "error" in x for x in self.said), "no close")
+            t0 = time.monotonic()
+            if "SIG" in self.mode:
+                self.child.send_signal(killed[self.mode])
+            rc = self.child.wait(timeout=30)
+            took = time.monotonic() - t0
+            lines.append("std/tls lateclose %s, peer %s: %.2f s to end" % (self.way, self.mode, took))
+            if rc != -killed[self.mode] or took > 2:
+                failed.append("%s, %s: exit code %d after %.1f s" % (self.way, self.mode, rc, took))
+        for t in self.threads[:self.n]:
+            t.join()
+        try:
+            self.child.stdin.write("\n")
+            self.child.stdin.close()
+        except OSError:
+            pass
+        try:
+            if self.child.wait(timeout=30) != (-killed[self.mode] if self.mode in killed else 0):
+                failed.append("%s, %s: exit code %d" % (self.way, self.mode, self.child.returncode))
+        except subprocess.TimeoutExpired:
+            failed.append("%s, %s: still running" % (self.way, self.mode))
+            self.child.kill()
+            self.child.wait()
+        self.threads[self.n].join()
+        if self.mode == "never reads, process exits":
+            took = self.exited_at - self.closed_at
+            lines.append("std/tls lateclose %s, peer %s: %.1f s to exit, %d of %d with data still to go" % (self.way, self.mode, took, self.late, self.n))
+            # 5 to 10 s for all peers together, and time for a busy machine.
+            if not 4 < took < 14:
+                failed.append("%s, %s: %.1f s to exit" % (self.way, self.mode, took))
+        if self.mode.startswith("never reads") and self.mode not in killed and not self.resets:
+            failed.append("%s, %s: no reset for data that never went" % (self.way, self.mode))
+        if self.mode == "reads slowly, one may wait" and not (self.resets and self.whole):
+            failed.append("%s, %s: %d resets, %d complete" % (self.way, self.mode, self.resets, self.whole))
+        if not self.late:
+            failed.append("%s, %s: no close returned with data still to go" % (self.way, self.mode))
+
+    def guarded(self, i):
+        try:
+            self.peer(i)
+        except BaseException as e:
+            failed.append("%s, %s, %d: %r" % (self.way, self.mode, i, e))
+
+    def peer(self, i):
+        said, total = self.said[i], (i % 8 + 3) * len(piece)
+        if self.server:
+            self.wait(lambda: "port" in said, "no port")
+            raw = small(socket.socket())
+            raw.settimeout(30)
+            raw.connect(("127.0.0.1", int(said["port"])))
+            ctx = ssl.create_default_context(cafile=cert)
+        else:
+            raw = self.srv[i].accept()[0]
+            self.srv[i].close()
+            raw.settimeout(30)
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            ctx.load_cert_chain(cert, key)
+        s = Tls(ctx, raw, not self.server)
+        if self.mode == "reads slowly and sends":
+            s.send_some() # unread when this side closes
+        closed = lambda x: "all" in x or "part" in x or "error" in x
+        self.wait(lambda: closed(said), "no close")
+        # Whether data was still to go when the close returned, for sure.
+        late = int(said.get("all", 0)) >= 500
+        never = self.mode.startswith("never reads")
+        full = "one may wait" in self.mode
+        t0 = time.monotonic()
+        if self.mode in killed:
+            self.late += late
+            self.child.wait(timeout=30)
+            raw.close()
+            return
+        saw_eof = True
+        if late and never:
+            saw_eof = s.wait_reset()
+        read_t0 = time.monotonic()
+        if late and self.mode == "takes 1000 bytes at a time":
+            s.pace = 0.005
+        got, end = bytearray(), "end"
+        try:
+            while True:
+                b = s.recv()
+                if not b:
+                    break
+                got += b
+                if self.mode == "reads slowly and sends":
+                    s.send_some()
+                if late and not s.pace:
+                    time.sleep(9 * len(b) / total if self.mode.startswith("takes 9 s") else 0.05)
+        except OSError as e:
+            end = "reset" if isinstance(e, ConnectionResetError) else repr(e)
+        read_took = time.monotonic() - read_t0
+        took = time.monotonic() - t0
+        raw.close()
+        whole = "all" in said
+        ms = int(said.get("all", said.get("part", "-1")))
+        if late:
+            self.late += 1
+        self.resets += late and end == "reset"
+        if not saw_eof:
+            # macOS 27 can suppress a burst of loopback RSTs (rst_rlc), leaving
+            # SO_ERROR=0 until the peer reads and opens its window to the closed
+            # server. Accept that only if reading gets a reset at once; a live
+            # server would finish the stream instead.
+            ok = end == "reset" and read_took < 5
+        elif not whole or late and (never or full) and end != "end":
+            ok = end == "reset"
+        else:
+            ok = len(got) == total and end == "end"
+            self.whole += ok
+        ok = ok and 0 <= ms < 2000 and (piece * (i % 8 + 3)).startswith(got)
+        what = "%s, peer %s, %d bytes" % (self.way, self.mode, total)
+        note = "" if saw_eof else " (rst after read in %.1f s)" % read_took
+        lines.append("std/tls lateclose %s: %s; %s, got %d in %.1f s, %s%s" % (what, "ok" if ok else "FAIL", said, len(got), took, end, note))
+        if not ok:
+            failed.append(what)
+
+lines, failed = [], []
+t0 = time.monotonic()
+runs = [Run(way, mode) for way in ("server", "native", "wrap") for mode in modes]
+# Those to kill come first: their peers wait 30 s for the end, and the others can take that long.
+for r in sorted(runs, key=lambda r: r.mode not in killed):
+    try:
+        r.finish()
+    except Exception as e: # the process must not outlive this one, which waits for its output
+        failed.append("%s, %s: %r" % (r.way, r.mode, e))
+        r.child.kill()
+print("\n".join(sorted(lines)))
+if failed:
+    sys.exit("FAIL: std/tls lateclose: " + "; ".join(failed))
+print("std/tls lateclose: %d connections, %d closed with data still to go, %.2f s" % (len(lines), sum(r.late for r in runs), time.monotonic() - t0))
+PYEOF
+"$PYTHON" "$work/peer.py" "$TMP/tls_e2e" "$work/cert.pem" "$work/key.pem"
 }
 
 ios_link() {
@@ -1095,6 +1371,7 @@ start duplex duplex
 start sendclose sendclose
 start coexist coexist
 if [ "$(uname -s)" = Darwin ]; then
+  start lateclose lateclose
   for T in ios_sim_arm64 ios_arm64; do
     start "$T" ios_link "$T"
   done

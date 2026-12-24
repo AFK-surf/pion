@@ -6440,7 +6440,14 @@ each has `*_test.pion` tests and is `pionc fmt --check` clean.
     `tls_last_io_error(w, conn, msg) -> Option[ioerr::IoError]` reads a classified transport cause from the last backend read or write on that connection, before the next such call clears it.
     The cause carries the native code when available (POSIX, Winsock or Network.framework) and code zero for truncation.
     A clean EOF, timeout, wake or TLS protocol alert has no transport cause.
-    **single-owner I/O contract**: `TlsConn` is intentionally non-`Send`, and `tls_read*` / `tls_write*` / `tls_last_io_error` / `tls_set_timeout` / `tls_close` must not be called concurrently on the same `TlsConn`), idempotent `tls_close` (`tls_is_closed`), `tls_protocol`, `tls_cipher`, `tls_alpn` (up to 255 bytes on OpenSSL/Schannel/Android;
+    **single-owner I/O contract**: `TlsConn` is intentionally non-`Send`, and `tls_read*` / `tls_write*` / `tls_last_io_error` / `tls_set_timeout` / `tls_close` must not be called concurrently on the same `TlsConn`), idempotent `tls_close` (`tls_is_closed`;
+    on Apple it waits at most 500 ms for the peer's TCP to acknowledge what was written, then returns and one thread, shared by up to 256 such connections, delivers the rest;
+    one more resets the one whose peer has taken nothing for longest, so no call waits longer than that;
+    `exit` and a return from `main` wait for that thread, a panic or a signal that ends the process does not;
+    a peer that takes less than 16 KB in 60 s (in 5 s once the process exits) is given up;
+    this is judged by what the peer's system takes, which can be nothing for many seconds while its program still reads what the system holds, so a peer that reads slowly can lose the end of the stream too, above all when the process exits;
+    an exit thus takes 5 to 10 s when peers do not read, for all connections together, and there is no fixed limit while they do;
+    the connection is then reset instead of ended, as after a timed-out write, so a stream cut short never looks complete), `tls_protocol`, `tls_cipher`, `tls_alpn` (up to 255 bytes on OpenSSL/Schannel/Android;
     Apple `Network.framework`'s `sec_protocol_metadata` internally caps reported ALPN names at 127 bytes even though all 255 bytes are sent on the wire), `tls_version`, `tls_android_set_jvm(jvm : Ptr)` (process-global `JavaVM *` registration for Android `[link.android]` — call from `JNI_OnLoad` or host startup before any TLS call when `invar_android_vm` is absent;
     pass `ptr_null()` to clear before JVM teardown;
     non-Android targets no-op), `is_ipv4_literal`, and streaming O(N) `https_request` (Content-Length & incremental chunked framing,

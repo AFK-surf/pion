@@ -1418,6 +1418,78 @@ fn send_close_at_once(world : World, port : Int, way : String, pieces : Int, cou
   }
 }
 
+extern "C" fn c_close_limits(stall_ms : Int, max_waiting : Int, answer_ms : Int) -> Unit = "tls_e2e_close_limits"
+
+/// Connection `i` of `late_close`: writes `i % 8 + 3` pieces to a peer that reads
+/// nothing until the close has returned, and prints `i`, whether all writes
+/// succeeded, and the time of the close.
+fn late_close_one(world : World, way : String, where_ : String, i : Int) -> Result[Unit, String] {
+  let cfg = tls::TlsConfig::{ ..tls::tls_config_default(), connect_timeout_ms: 10000 }
+  let c = if way == "server" {
+    let files = where_.split(":")
+    let lh = tls::tls_listen(world, "127.0.0.1", 0, files[0], files[1])?
+    io_println(world, i.to_string() + " port " + lh.port.to_string())
+    let c = tls::tls_accept(world, lh)?
+    tls::tls_listener_close(world, lh)
+    c
+  } else {
+    let port = parse_port(where_.split(",")[i])
+    if way == "native" {
+      tls::tls_connect_with(world, "localhost", port, cfg)?
+    } else {
+      let fd = tcp_connect(world, "127.0.0.1", port)
+      if fd < 0 {
+        return Err("connect failed")
+      }
+      tls::tls_wrap_fd_with(world, fd, "localhost", port, cfg)?
+    }
+  }
+  tls::tls_set_timeout(world, c, 10000, 1000)?
+  let wrote = match duplex_write(world, c, duplex_piece(), i % 8 + 3) {
+    Ok(_) => "all"
+    Err(e) => if e.contains("timed out") {
+      "part"
+    } else {
+      return Err(e)
+    }
+  }
+  let t0 = clock_monotonic_us()
+  tls::tls_close(world, c)
+  io_println(world, i.to_string() + " " + wrote + " " + ((clock_monotonic_us() - t0) / 1000L).to_string())
+  Ok(())
+}
+
+/// `count` connections at once that close with data still to go. `way`: `native`
+/// and `wrap` as in `send_close` (`where_`: a port for each), or `server`
+/// (`where_`: `cert.pem:key.pem`; prints a port for each). With `stall_ms` > 0,
+/// it and `max_waiting` replace the limits of the background delivery, and the
+/// system tells `answer_ms` late what TCP has sent. Then the process waits for a
+/// line on stdin (`stay`), panics (`panic`) or exits.
+fn late_close(world : World, way : String, where_ : String, stall_ms : Int, max_waiting : Int, answer_ms : Int, then : String, count : Int) -> Unit {
+  if stall_ms > 0 {
+    unsafe { c_close_limits(stall_ms, max_waiting, answer_ms) }
+  }
+  scope(world, fn(s : Scope) -> Unit {
+    let mut n = 0
+    while n < count {
+      let i = n
+      spawn(s, fn() -> Unit {
+        match late_close_one(world, way, where_, i) {
+          Ok(_) => ()
+          Err(e) => io_println(world, i.to_string() + " error " + e)
+        }
+      })
+      n = n + 1
+    }
+  })
+  if then == "stay" {
+    let _ = io_read_line(world)
+  }
+  if then == "panic" {
+    panic("as asked")
+  }
+}
+
 extern "C" fn c_tls_test_fail_load(sym : Ptr) -> Int = "pion_tls_test_fail_load"
 
 pub fn main(world : World) -> Int {
@@ -1491,6 +1563,10 @@ pub fn main(world : World) -> Int {
         return 1
       }
     }
+  }
+  if args.length() == 9 && args[1] == "lateclose" {
+    late_close(world, args[2], args[3], parse_port(args[4]), parse_port(args[5]), parse_port(args[6]), args[7], parse_port(args[8]))
+    return 0
   }
   if args.length() == 5 && args[1] == "serverclose" {
     match server_close(world, args[2], args[3], parse_port(args[4])) {
