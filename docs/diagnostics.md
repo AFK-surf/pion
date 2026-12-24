@@ -1119,6 +1119,22 @@ For example, if a function ends in `{ f(`, finish the arguments and add `)` befo
 The diagnostic points to the end of the file and names the innermost missing delimiter.
 There is no automatic edit because more arguments, elements or statements may be missing too.
 
+### Reserved keyword used as a name (`E_PARSE`)
+
+`scope`, `type`, `match`, `guard`, `val` and the other keywords of `SPEC.md` §3.1 cannot name a parameter, a local, a loop variable or a field.
+The diagnostic points at the declaration and says to choose another name; rename the uses with it.
+Uses of a parameter, a `let` or tuple binding, a loop variable or a closure parameter are not reported again:
+
+```pion
+fn width(scope : Rect) -> Int { // E_PARSE: expected parameter name, found `scope`
+  scope.right - scope.left      // no further diagnostic
+}
+```
+
+Every declaration that reuses the name is reported, and so are other syntax errors in the same function.
+A use that could also be the keyword's own syntax is read as that syntax and may report again, for example a call `scope(x)` or `match - 1`.
+There is no automatic edit because the new name is a choice.
+
 ### E_PARSE: nesting budget
 
 The parser would recurse deeper than 256 units in one file (`SPEC.md` §3.3).

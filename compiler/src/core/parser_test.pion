@@ -45,6 +45,7 @@ test "parser recovery: keywords in bindings consume just the name" {
     "fn f() { for i, val in [1] {} }",
     "fn f(scope~ : Int, b : Int) {}",
     "fn f(match? : Int = 0) {}",
+    "fn f() { for guard = 0; guard < 3; guard += 1 {} }",
   ]
   for src in cases {
     let ds = parse_source("test.pion", src).diagnostics
@@ -78,5 +79,297 @@ test "parser recovery: suggest braces for a second assignment in a match arm" {
     assert_eq(d.message, "expected `=>` in match arm")
     assert_eq(d.fixit.contains("{ ... }"), op != "")
     assert_true(d.fixit.contains("add `=> <expr>` after match pattern"), src)
+  }
+}
+
+///|
+/// One diagnostic per line, `line:col found`, for every parse error of `src`.
+fn parse_error_sites(src : String) -> String {
+  let mut out = ""
+  for d in parse_source("test.pion", src).diagnostics {
+    assert_eq(d.code, "E_PARSE")
+    out = out + d.line.to_string() + ":" + d.col.to_string() + " " + d.found + "\n"
+  }
+  out
+}
+
+///|
+fn fill(template : String, hole : String, text : String) -> String {
+  let mut out = ""
+  for i, part in template.split(hole) {
+    out = if i == 0 { part } else { out + text + part }
+  }
+  out
+}
+
+///|
+let MISNAMED_KEYWORDS : Array[String] = ["scope", "guard", "match", "type", "val", "in", "is", "move", "spawn"]
+
+///|
+test "parser recovery: uses of a misnamed binding are not reported again" {
+  let bindings = [
+    "fn f(@ : P) -> Int {\n#\nreturn 0 }",
+    "fn f(@~ : P, b : Int) -> Int {\n#\nreturn 0 }",
+    "impl T for P {\nfn m(self : P, @ : P) -> Int {\n#\nreturn 0 }\n}",
+    "extern \"C\" fn f(@ : P) -> Int {\n#\nreturn 0 }",
+    "fn f() { let @ = g()\n#\n}",
+    "fn f() { let mut @ : P = g()\n#\n}",
+    "fn f() { let (a, @) = g()\n#\n}",
+    "fn f() { for @ in g() {\n#\n} }",
+    "fn f() { for @, e in g() {\n#\n} }",
+    "fn f() { for i, @ in g() {\n#\n} }",
+    "fn f() { for @ = 0; @ < 3; @ += 1 {\n#\n} }",
+    "fn f() { let h = fn(@ : P) {\n#\n} }",
+    "test \"t\" { let @ = g()\n#\n}",
+  ]
+  let uses = [
+    "let a = @.x", "@.x", "h(@, @.x)", "let a = 1 + @.x", "let a = @ == 1", "if @.ok { h() }",
+    "let a = \"\\{@.x}\"", "let a = (@, [@])", "@ = 1", "@.x = 1", "@ += 1", "return @.x", "match @.x { _ => @.x }",
+    "match a { _ => @.y = 1 }", "for q in @.xs { h(@) }", "for q in 0..<@.n { h() }", "let k = fn(z : Int) { z + @.x }",
+    "let a = @ is Some(1)", "let a = @ as Int64", "let a = @?", "let a = @ |> h", "guard @.ok else { return 0 }",
+    "h(mut @)", "let a = @\n  .x", "let a = P::{ x: @.x }", "let a = -@.x", "let a = move @", "<div in={@}>{ @.x }</div>",
+    "let a = @\nlet b = 1", "let a = h\n@.x", "let a = h\n@ = 1", "@.x; @.y", "let a = @.n < 3",
+    "for q in @..<9 { h(q) }", "for q in @..=9 { h(q) }", "for q in @..9 { h(q) }", "match a { x if @ => 1, _ => 0 }",
+    "guard @ else { return 0 }", "match a { _ => @.x + 1 }", "let a = @\nreturn 1", "let a = 1 + @\nguard c else { return 0 }",
+  ]
+  for kw in MISNAMED_KEYWORDS {
+    for b in bindings {
+      for u in uses {
+        let src = fill(fill(b, "#", u), "@", kw)
+        let sites = parse_error_sites(src)
+        assert_true(sites.split("\n").length() == 2 && sites.contains(" " + kw + "\n"), src + "\n" + sites)
+      }
+    }
+  }
+}
+
+///|
+test "parser recovery: a misnamed binding keeps the keyword's own syntax" {
+  let body =
+  #|  scope(w, fn(s : Scope) { spawn(s, fn() { h() }) })
+  #|  guard a is Some(_) else { return }
+  #|  guard (a) else { return }
+  #|  guard .X == a else { return }
+  #|  for x in [1] { h(move x) }
+  #|  match a { Some(x) => x, _ => 0 }
+  #|  let b = match (a) { _ => 0 }
+  #|  @.x
+  #|}
+  for kw in MISNAMED_KEYWORDS {
+    let src = "fn f(" + kw + " : P, w : World) {\n" + fill(body, "@", kw)
+    assert_eq(parse_error_sites(src), "1:6 " + kw + "\n")
+  }
+}
+
+///|
+test "parser recovery: other errors next to a misnamed binding are reported" {
+  let cases = [
+    // Unrelated errors in the same function.
+    ("fn f(type : P) {\n type.x\n let a = 1 + )\n}", "1:6 type\n3:14 )\n"),
+    ("fn f(scope : P) {\n scope.x\n let = 3\n}", "1:6 scope\n3:6 =\n"),
+    // Every binding of the name needs its own rename.
+    ("fn f(scope : P, scope : P) {\n let scope = 1\n scope.x }", "1:6 scope\n1:17 scope\n2:6 scope\n"),
+    // Members, labels, fields and paths are names of something else.
+    ("fn f(type : P) {\n a.type\n}", "1:6 type\n2:4 type\n"),
+    ("fn f(type : P) {\n type::a\n}", "1:6 type\n2:2 type\n2:6 ::\n"),
+    // Attempts at a keyword's own syntax.
+    ("fn f(type : P) {\n type A\n}", "1:6 type\n2:2 type\n"),
+    ("fn f(spawn : P) {\n let a = spawn { 1 }\n}", "1:6 spawn\n2:16 {\n3:1 }\n3:1 }\n"),
+    ("fn f(let : P) {\n match a { _ => let (b, c) = d }\n}", "1:6 let\n2:17 let\n"),
+    // Outside the binding's scope.
+    ("fn f() {\n let v = <div>{ let type = 1; type.x }</div>\n type.x\n}", "2:21 type\n3:2 type\n"),
+    ("fn f() {\n let v = <>{ let type = 1 }</>\n type.x\n}", "2:18 type\n3:2 type\n"),
+    ("fn f() {\n match a { 1 => { let type = 1 }, _ => type.x }\n}", "2:23 type\n2:40 type\n"),
+    ("fn f() {\n { let type = 1 }\n type.x\n}", "2:8 type\n3:2 type\n"),
+    ("fn f() {\n for type in a { type.x }\n type.x\n}", "2:6 type\n3:2 type\n"),
+    ("fn f() {\n let h = fn(type : P) { type.x }\n type.x\n}", "2:13 type\n3:2 type\n"),
+    ("fn f() {\n let a = fn(type : P) { type.x } + type.x\n}", "2:13 type\n2:36 type\n"),
+    ("fn f() {\n let a = (fn(type : P) { type.x }, type.x)\n}", "2:14 type\n2:36 type\n"),
+    ("fn f(scope : P) { scope.x }\nfn g() { scope.x }", "1:6 scope\n2:15 .\n2:18 }\n2:18 }\n"),
+    ("impl T for P {\nfn a(type : P) { type.x }\nfn b() { type.x }\n}", "2:6 type\n3:10 type\n"),
+    ("extern \"C\" fn f(type : P)\nfn g() { type.x }", "1:17 type\n2:10 type\n"),
+    ("trait T {\nfn a(type : P)\n}\nfn g() { type.x }", "2:6 type\n4:10 type\n"),
+  ]
+  for c in cases {
+    let (src, want) = c
+    assert_true(parse_error_sites(src) == want, src + "\n" + parse_error_sites(src))
+  }
+  // A missing `}` runs `f` into `g`, whose own misuse is still reported.
+  for next in ["fn g() {", "fn[T] g() {", "test \"t\" {"] {
+    let sites = parse_error_sites("fn f(type : P) {\n type.x\n\n" + next + "\n type.x\n}")
+    assert_true(sites.contains("5:2 type"), next + "\n" + sites)
+  }
+}
+
+///|
+test "parser recovery: a misnamed keyword still works as itself" {
+  // The declaration is the only error: the bodies use the keyword correctly.
+  let heads = ["fn f(@ : P) -> Int {\n#\n}", "fn f() {\nlet @ = 1\n#\n}", "fn f() {\nlet h = fn(@ : P) {\n#\n}\n}"]
+  let uses = [
+    ("match", "match # { _ => 1 }"), ("match", "let a = 1 + match # { _ => 1 }"), ("match", "h(match # { _ => 1 })"),
+    ("match", "match a { _ => match # { _ => 1 } }"), ("if", "if # { h() }"), ("if", "let a = if # { 1 } else { 2 }"),
+    ("if", "match a { _ => if # { h() } }"), ("while", "while # { h() }"), ("guard", "guard # else { return 0 }"),
+    ("return", "return #"), ("return", "match a { _ => return # }"), ("move", "let a = move #"), ("move", "h(move #)"),
+  ]
+  for u in uses {
+    let (kw, use_) = u
+    for operand in ["<Tag />", "<></>", "(x)", "-1", "[1]", ".X"] {
+      for head in heads {
+        let src = fill(fill(head, "#", fill(use_, "#", operand)), "@", kw)
+        let sites = parse_error_sites(src)
+        assert_true(sites.split("\n").length() == 2 && sites.contains(" " + kw + "\n"), src + "\n" + sites)
+      }
+    }
+  }
+}
+
+///|
+/// Recovery may leave a use of a misnamed binding unrecognized, but it must
+/// never add errors. Each row is a program and, for every keyword as `@` in
+/// the order below, how many errors it had without the recovery.
+test "parser recovery: a misnamed binding never adds errors" {
+  let keywords = [
+    "scope", "guard", "match", "type", "val", "in", "is", "move", "spawn", "fn", "pub", "struct", "enum", "let",
+    "mut", "if", "else", "while", "for", "break", "continue", "return", "as", "debug_assert", "import", "extern", "trait", "impl",
+  ]
+  let rows = [
+    ("fn f(@ : P) -> Int { let v = <div> @.x </div>; return 0 }",
+      "4 4 7 4 4 4 4 4 4 4 4 4 4 7 4 5 4 5 6 4 4 4 4 4 4 4 4 4"),
+    ("fn f(@ : P) -> Int {\n let v = <div>\n @.x\n </div>\n return 0\n}",
+      "4 4 7 4 4 4 4 4 4 4 4 4 4 3 4 5 4 5 5 4 4 4 4 4 4 4 4 4"),
+    ("fn f() {\n let v = <div>{ let @ = 1; @.x }</div>\n @.x\n}",
+      "7 6 5 3 3 3 2 1 7 11 3 3 3 5 3 5 3 5 6 1 1 1 3 5 3 3 3 3"),
+    ("fn f() {\n let v = <div> let @ = 1 </div>\n @.x\n}",
+      "9 9 6 9 9 9 9 9 9 9 9 9 9 8 9 6 9 6 7 9 9 9 9 9 9 9 9 9"),
+    ("fn f() {\n let v = <> let @ = 1 </>\n @.x\n}",
+      "7 5 4 5 5 5 5 4 7 7 5 5 5 5 5 4 5 5 5 5 5 5 5 6 5 5 5 5"),
+    ("fn f(@ : Int) { for i in @..<10 { h(i) } }",
+      "4 2 5 2 2 2 2 3 4 7 2 2 2 2 2 4 2 2 2 2 2 2 2 5 2 2 2 2"),
+    ("fn f(@ : Int) { for i in @..=10 { h(i) } }",
+      "4 2 5 2 2 2 2 3 4 7 2 2 2 2 2 4 2 2 2 2 2 2 2 5 2 2 2 2"),
+    ("fn f(@ : Int) { for i in @..10 { h(i) } }",
+      "4 2 5 2 2 2 2 3 4 7 2 2 2 2 2 4 2 2 2 2 2 2 2 5 2 2 2 2"),
+    ("fn f(@ : Bool) -> Int { match a { x if @ => 1, _ => 0 } }",
+      "5 2 5 2 2 2 2 3 5 9 2 2 2 2 2 6 2 2 2 2 2 2 2 5 2 2 2 2"),
+    ("fn f(@ : Array[Int]) -> Int { match a { _ => @[0] } }",
+      "4 4 2 2 2 2 2 1 4 5 2 2 2 4 2 2 2 3 4 3 3 1 2 3 2 2 2 2"),
+    ("fn f(@ : Int) -> Int { match a { _ => @ - 1 } }",
+      "4 4 2 2 2 2 2 1 4 5 2 2 2 4 2 2 2 3 4 2 2 1 2 3 2 2 2 2"),
+    ("fn f(@ : Int) -> Bool { match a { _ => @ < b } }",
+      "6 7 5 2 2 2 2 4 6 8 2 2 2 4 2 5 2 6 7 3 3 4 2 5 2 2 2 2"),
+    ("fn f(@ : Int) -> Bool { match a { _ => @(b) } }",
+      "2 4 2 2 2 2 2 1 2 2 2 2 2 3 2 2 2 3 4 2 2 1 2 1 2 2 2 2"),
+    ("fn f(@ : Int) { match a { _ => @ = 1 } }",
+      "4 5 4 2 2 2 2 3 4 6 2 2 2 3 2 3 2 4 5 3 3 3 2 5 2 2 2 2"),
+    ("fn f(@ : Int) -> Int {\n let a = 1 + @\n return 0\n}",
+      "4 2 4 2 2 2 2 2 4 5 2 2 2 2 2 3 2 2 2 2 2 2 2 4 2 2 2 2"),
+    ("fn f(@ : Int) -> Int {\n let a = @\n return 0\n}",
+      "4 2 4 2 2 2 2 2 4 5 2 2 2 2 2 3 2 2 2 2 2 2 2 4 2 2 2 2"),
+    ("fn f(@ : Int) {\n let a = @\n guard a else { return }\n}",
+      "5 2 4 2 2 2 2 3 5 5 2 2 2 2 2 4 2 2 2 2 2 2 2 5 2 2 2 2"),
+    ("fn f(@ : Int) {\n let a = @\n let b = 1\n}",
+      "5 2 4 2 2 2 2 2 5 5 2 2 2 2 2 2 2 2 2 2 2 2 2 4 2 2 2 2"),
+    ("fn f(@ : Int) {\n let a = @\n for x in [1] {}\n}",
+      "5 2 4 2 2 2 2 3 5 5 2 2 2 2 2 4 2 2 2 2 2 2 2 5 2 2 2 2"),
+    ("fn f(@ : Int) {\n let a = -@\n return\n}",
+      "5 2 3 2 2 2 2 2 5 5 2 2 2 2 2 3 2 2 2 2 2 2 2 4 2 2 2 2"),
+    ("fn f(@ : Int) {\n let a = !@\n return\n}",
+      "5 2 3 2 2 2 2 2 5 5 2 2 2 2 2 3 2 2 2 2 2 2 2 4 2 2 2 2"),
+    ("fn f(@ : Int) {\n return @\n}",
+      "4 2 3 2 2 2 2 2 4 5 2 2 2 2 2 3 2 2 2 2 2 2 2 4 2 2 2 2"),
+    ("fn f(@ : Bool) { guard @ else { return } }",
+      "6 2 6 2 2 2 2 3 6 8 2 2 2 2 2 4 2 2 2 2 2 2 2 5 2 2 2 2"),
+    ("fn f(@ : Int) { @[0] = 1\n @(1)\n @ - 1 }",
+      "8 8 8 4 4 4 2 1 8 13 4 4 4 8 4 5 4 5 4 1 1 2 6 6 4 4 4 4"),
+    ("fn f(@ : Int) { h(@)\n h(@ + 1)\n h(@, 1)\n h(@.x) }",
+      "13 5 13 5 5 5 5 8 13 20 5 5 5 5 8 11 5 5 5 5 5 5 5 14 5 5 5 5"),
+    ("fn f(@ : P) { if @.ok { h() }\n if @ == 1 {}\n while @ < b {}\n if @ {} }",
+      "18 5 16 5 5 5 5 12 18 23 5 5 5 11 5 13 5 5 5 5 5 5 5 17 5 5 5 5"),
+    ("fn f(@ : Int) -> Int {\n let a = @ = 1\n h(@ = 1)\n return 0\n}",
+      "7 6 9 6 6 6 6 5 7 10 6 6 6 6 6 6 6 6 6 6 6 6 6 8 6 6 6 6"),
+    ("fn f(b : Int) { for @ = 0; @ < b; @ += 1 { h(@) } }",
+      "17 4 9 4 4 4 4 13 17 22 4 4 4 5 4 15 4 4 4 4 4 4 4 16 4 4 4 4"),
+    ("fn f(b : Int) {\n for @ = 0; @ < b; @ = @ + 1 {\n h(@)\n }\n}\nfn g() { h() }",
+      "26 5 14 5 5 5 5 22 26 31 5 5 5 5 5 24 5 5 5 5 5 5 5 25 5 5 5 5"),
+    ("fn f() { match a { 1 => let @ = 1, 2 => @.x }\n @.x }",
+      "8 7 5 4 4 4 3 2 8 8 4 4 4 7 4 5 4 6 7 3 3 2 4 6 4 4 4 4"),
+    ("fn f() { let g = (@ : P) => { @.x }; @.x }",
+      "10 9 5 7 7 7 7 4 10 12 7 7 7 9 4 6 7 7 9 5 5 5 7 9 7 7 7 7"),
+    ("trait T { fn a(@ : P)\n fn b(x : Int = @.x) }",
+      "4 2 4 2 2 2 2 1 4 6 2 2 2 2 2 3 2 2 2 2 2 2 2 3 2 2 2 2"),
+    ("fn f(@ : Array[Int], type : P) { let a = @[0]; type.x }",
+      "6 4 5 4 4 4 4 3 6 7 4 4 4 4 4 4 4 4 4 4 4 4 4 5 4 4 4 4"),
+    ("fn f(@ : P) {\n let a = @(1)\n let b = @ (1)\n}",
+      "3 3 4 3 3 3 3 1 3 9 3 3 3 3 3 3 3 3 3 3 3 3 3 1 3 3 3 3"),
+    ("fn f(@ : P) {\n let a = @[0]\n let b = @ [0]\n}",
+      "7 3 4 3 3 3 3 1 7 9 3 3 3 3 3 3 3 3 3 3 3 3 3 5 3 3 3 3"),
+    ("fn f(@ : P) {\n let a = @ - 1\n let b = @ -1\n}",
+      "7 3 4 3 3 3 3 1 7 9 3 3 3 3 3 3 3 3 3 3 3 3 3 5 3 3 3 3"),
+    ("fn f(@ : P) {\n if @ { h() }\n while @ { h() }\n}",
+      "8 3 5 3 3 3 3 3 8 9 3 3 3 7 3 4 3 3 3 3 3 3 3 7 3 3 3 3"),
+    ("fn f(@ : P) {\n let a = move @\n}",
+      "4 2 3 2 2 2 2 2 4 5 2 2 2 2 2 3 2 2 2 2 2 2 2 4 2 2 2 2"),
+    ("fn f(@ : P) -> P {\n h()\n @\n}",
+      "4 4 3 2 2 2 2 2 4 5 2 2 2 3 2 3 2 3 3 1 1 1 2 4 2 2 2 2"),
+    ("fn f(@ : P) {\n let a = @ == @\n let b = @ != 1\n}",
+      "10 4 7 4 4 4 4 4 10 15 4 4 4 4 4 6 4 4 4 4 4 4 4 10 4 4 4 4"),
+    ("fn f(@ : P) {\n let a = @ = 1\n}",
+      "4 3 4 3 3 3 3 2 4 6 3 3 3 3 3 3 3 3 3 3 3 3 3 4 3 3 3 3"),
+    ("fn f() { for @ in @.xs { @.y } }",
+      "7 4 4 3 3 3 3 1 7 10 3 3 3 4 3 3 3 3 4 2 2 2 3 5 3 3 3 3"),
+    ("fn f(@ : Int) {\n if\n let Some(x) = a { h() }\n @.x\n}",
+      "4 3 2 2 2 2 1 1 4 5 2 2 2 3 2 2 2 2 3 1 1 1 2 3 2 2 2 2"),
+    ("fn f(@ : Int) -> Int {\n match <Div /> { _ => 1 }\n}",
+      "1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1"),
+    ("fn f(@ : Int) -> Int { match <> </> { _ => 1 } }",
+      "1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1"),
+    ("fn f(@ : Bool) { guard <Div /> else { return } }",
+      "1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1"),
+    ("fn f(@ : Bool) { if <Div /> { h() } }",
+      "1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1"),
+    ("fn f(@ : Bool) { while <Div /> { h() } }",
+      "1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1"),
+    ("fn f(@ : P) { let a = move <Div /> }",
+      "1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1"),
+    ("fn f(@ : P) -> Int {\n match a {\n _ => guard (x) else { return 0 }\n }\n}",
+      "2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2"),
+    ("fn f(@ : P) -> Int { match a { _ => guard - 1 == 0 else { return 0 } } }",
+      "2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2"),
+    ("fn f(@ : P) -> Int { match a { _ => guard [1].len() == 1 else { return 0 } } }",
+      "2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2"),
+    ("fn f(@ : P) -> Int { match a { _ => guard <Div /> else { return 0 } } }",
+      "2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2"),
+    ("fn f(@ : P) -> Int { match a { _ => while (c) { h() } } }",
+      "2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2"),
+    ("fn f(@ : P) -> Int { match a { _ => for (a, b) in xs { h() } } }",
+      "3 3 3 3 3 3 3 3 3 3 3 3 3 3 3 3 3 3 3 3 3 3 3 3 3 3 3 3"),
+    ("fn f() {\n let a = fn(@ : P) { @.x } + @.x\n}",
+      "7 6 3 3 3 3 3 1 7 9 3 3 3 4 3 3 3 4 6 2 2 2 3 5 3 3 3 3"),
+    ("fn f() {\n let a = fn(@ : P) { @.x }(@.x)\n}",
+      "7 4 5 3 3 3 3 1 7 10 3 3 3 4 2 4 3 3 4 2 2 2 3 5 3 3 3 3"),
+    ("fn f() {\n let a = fn(@ : P) { @.x }.m(@.x)\n}",
+      "7 4 5 3 3 3 3 1 7 10 3 3 3 4 2 4 3 3 4 2 2 2 3 5 3 3 3 3"),
+    ("fn f() {\n let a = (fn(@ : P) { @.x }, @.x)\n}",
+      "7 7 6 3 3 3 3 1 7 11 3 3 3 4 3 5 3 5 6 2 2 2 3 5 3 3 3 3"),
+    ("fn f() {\n let a = fn(@ : P) { @.x } |> @.x\n}",
+      "7 6 3 3 3 3 3 1 7 9 3 3 3 4 3 3 3 4 6 2 2 2 3 5 3 3 3 3"),
+    ("fn f() {\n let a = (1 + fn(@ : P) { @.x }) + @.x\n}",
+      "7 7 5 3 3 3 3 1 7 11 3 3 3 4 3 5 3 5 7 2 2 2 3 5 3 3 3 3"),
+    ("fn f() {\n let a = function(@ : P) { @.x } + @.x\n}",
+      "8 7 4 4 4 4 4 2 8 10 4 4 4 5 4 4 4 5 7 3 3 3 4 6 4 4 4 4"),
+    ("fn f() {\n let a = (@ : P) => { @.x } + @.x\n}",
+      "10 10 4 7 7 7 7 4 10 12 7 7 7 8 4 6 7 8 10 6 6 6 7 9 7 7 7 7"),
+    ("fn f() {\n let a = (@ : P) => @.x\n}",
+      "7 7 3 6 6 6 5 4 7 8 6 6 6 7 3 5 6 6 7 5 5 5 6 7 6 6 6 6"),
+    ("fn f(@ : P) -> Int { let v = <div> let z = 1; { @.x } </div>; let y = @.x; return 0 }",
+      "7 7 8 3 3 3 3 1 7 12 3 3 3 4 3 6 3 6 7 2 2 2 3 5 3 3 3 3"),
+  ]
+  for row in rows {
+    let (template, limits) = row
+    for i, limit in limits.split(" ") {
+      let src = fill(template, "@", keywords[i])
+      let count = parse_source("test.pion", src).diagnostics.length()
+      assert_true(count > 0 && count <= limit.to_string().to_int().unwrap_or(0), src)
+    }
   }
 }
