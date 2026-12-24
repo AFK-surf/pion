@@ -3799,11 +3799,16 @@ A self-contained, offline quick reference for agents writing Pion, compiled into
       On Windows the file name counts.
       Of a universal Mach-O file the part for the target counts, and one without such a part is an error.
       The name must be that of a dynamic library (`.dylib`, `.so`, `.so.<n>`, `.dll`) in plain characters, and another one than the output's in any case of letters, else `build` fails.
-      A file already there with other content is replaced, atomically, only when `pionc` put it there and it has not changed since (`hstat/placed-*` holds the SHA-256 of what was placed, and the outputs it is for, also those that are gone, until the content changes);
-      one that was changed since, by `codesign` for example, stays as it is while the library is the same, and is an error once the library is another;
-      one that another output still there uses is `E_PREBUILT_SELECT` when its content is to change, so two targets, or two programs, whose files have one name but differ need a directory each;
+      What is there is read each time, and a file with other content is replaced, atomically, only when it is a version `pionc` put there;
+      `hstat/placed-*` only says which outputs use the file, also those that are gone, which version they expect, and, while a copy is not finished, which one it replaces.
+      One that was changed since, by `codesign` for example, stays as it is while the library is the same, and is an error once the library is another, or when the last copy was not finished;
+      One that cannot be read is an error;
+      one that another output still there uses is `E_PREBUILT_SELECT` when its content is to change, also while the file itself is missing, so two targets, or two programs, whose files have one name but differ need a directory each;
+      an output built again without the file (`hstat/prebuilt-*` lists what each one uses) no longer counts;
       an output replaces its own files, and those of one that is gone;
       any other file, a link included, is an error and stays, and so does a `licenses` directory that is a link.
+      All of this is checked before the link, and again before each copy, which comes after it, so a link that fails changes no file, and one the user put there meanwhile stays.
+      An output counts as a user from its link on, also when a copy then fails.
       After `cache clear` that record is gone, so a placed file whose content is to change has to be removed by hand.
       Files whose list and state (`pion_cli_stat_fp`) and copies are as the last build left them are not read again (`hstat/prebuilt-*`; not on Windows, where every build compares SHA-256).
       A program that keeps them elsewhere adds its own `rpaths`.
@@ -3818,12 +3823,13 @@ A self-contained, offline quick reference for agents writing Pion, compiled into
       the library puts there every text its licences ask for, and where the source is.
       For an output inside a macOS bundle (`<x>.app/Contents/...`) they go to `Contents/Resources/licenses/<pkg>/` of the innermost one, since `codesign` takes every file in its other directories for code.
       For Android they land in `jniLibs/<abi>/licenses/`, and the Android Gradle Plugin leaves whatever is not a library there out of the APK without a word (seen with 9.3.1), so the app has to carry them itself, for example copied to `src/main/assets/licenses/`.
-    - **Download**: the system's `curl` and `tar` do the work (a `.tar.xz` needs `xz` where `tar` does), so proxies are the ones `curl` reads from the environment (`~/.curlrc`, `TAR_OPTIONS` and `TAR_READER_OPTIONS` are not read).
+    - **Download**: the system's `curl` and `tar` do the work (a `.tar.xz` needs `xz` where `tar` does), so proxies are the ones `curl` reads from the environment (`~/.curlrc`, `TAR_OPTIONS` and `TAR_READER_OPTIONS` are not read, on Windows either).
       A redirect may only lead to `https://`, and a transfer slower than 1000 B/s for 60 s is given up (`curl` tries three more times).
       The archive goes to a temporary directory of the cache, its SHA-256 is compared, its list is checked, it is unpacked, paths, links and special files that leave it are refused, and the tree is renamed to `$PION_CACHE_DIR/prebuilt/<sha256>/`;
       concurrent builds download it once.
       Every directory is made readable and writable for its owner before the check, and one that cannot be listed is an error.
-      A name with a backslash or with a character `tar` prints as an escape is refused, and on Windows one with a colon.
+      A name with a backslash or a control character is refused, and on Windows one with a colon;
+      letters that are not ASCII are fine in every locale.
       An archive over 512 MB is given up while it is downloaded, whether or not the server says how long it is, and one that would unpack to over four times that, by the sizes it lists or by its own, is not unpacked;
       `PION_PREBUILT_MAX_MB` sets another number of MB.
       Every failure is `E_PREBUILT_FETCH` and keeps nothing.

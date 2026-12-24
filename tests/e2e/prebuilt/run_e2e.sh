@@ -204,7 +204,7 @@ cc_flags = [\"-I../pk/include\"]
 $(section default "$HOST" full.tgz "$FULL")
 $(section flat "$HOST" flat.tgz "$(sha "$TMP_DIR/flat.tgz")" libzv.a)"
 # The first download: the user's options for `tar` do not reach it.
-[ "$(TAR_OPTIONS=--strip-components=1 "$PIONC" run "$W/app" 2> "$W/log")" = 1007 ] || { cat "$W/log" >&2; fail "\`default\` is not used by itself, or TAR_OPTIONS counts"; }
+[ "$(TAR_OPTIONS=--strip-components=1 TAR_READER_OPTIONS=hdrcharset=nosuch "$PIONC" run "$W/app" 2> "$W/log")" = 1007 ] || { cat "$W/log" >&2; fail "\`default\` is not used by itself, or TAR_OPTIONS or TAR_READER_OPTIONS counts"; }
 app_toml "
 [link.dep.zl]
 prebuilt = \"none\"
@@ -293,12 +293,140 @@ other() { # <what> <needle>...: the second program with another version is an er
   [ "$(sha "$T/$SHIP")" = "$(sha "$W/next/lib/$SHIP")" ] || fail "$_o: the library was replaced"
 }
 other "two versions for two programs in one directory" 'error[E_PREBUILT_SELECT]' "another directory"
+# Also when the same cache is written another way.
+export PION_CACHE_DIR="$PION_CACHE_DIR/"
+other "two versions, the cache written another way" 'error[E_PREBUILT_SELECT]' "another directory"
+export PION_CACHE_DIR="${PION_CACHE_DIR%/}"
+# Also while the library is not there: the first program still needs its own.
+rm "$T/$SHIP"
+if err="$("$PIONC" build "$W/app" -o "$T/other" 2>&1)"; then fail "another version for a missing library: built"; fi
+has "$err" "another version for a missing library" 'error[E_PREBUILT_SELECT]' "$SHIP"
+[ ! -e "$T/$SHIP" ] || fail "another version for a missing library: placed"
+cp "$W/next/lib/$SHIP" "$T/$SHIP"
 # A record cut short is none.
 for f in "$PION_CACHE_DIR"/hstat/placed-*.tsv; do
   IFS= read -r line < "$f"
   printf '%s\n' "$line" > "$f"
 done
 other "a record cut short" 'error[E_PREBUILT_FETCH]' "did not put there"
+# A link that fails leaves the library, which the program there still uses.
+V="$W/out/fail"
+turn "the first version" "$V"
+OLD="$(sha "$V/$SHIP")"
+NEXT="$LIBS
+$(section moving "$HOST" next.tgz "$(sha "$TMP_DIR/next.tgz")")"
+lib_toml "$NEXT"
+app_toml '
+[link]
+libs = ["zv_nosuch"]
+[link.dep.zl]
+prebuilt = "moving"'
+if err="$("$PIONC" build "$W/app" -o "$V/app" 2>&1)"; then fail "a link without a library: built"; fi
+has "$err" "a link without a library" zv_nosuch
+[ "$(sha "$V/$SHIP")" = "$OLD" ] && [ "$(cat "$V/licenses/zl/Z.txt")" = "the licence" ] || fail "a failed link replaced the library"
+# A program that no longer uses it is not in the way of another version.
+lib_toml "$LIBS
+$(section moving "$HOST" both.tgz "$BOTH")"
+choose moving
+"$PIONC" build "$W/app" -o "$V/other" 2> "$W/log" || { cat "$W/log" >&2; fail "a second program there"; }
+choose none
+lib_toml ""
+"$PIONC" build "$W/app" -o "$V/other" 2> "$W/log" || { cat "$W/log" >&2; fail "a second program, now without"; }
+choose moving
+lib_toml "$NEXT"
+turn "another version once the second program has none" "$V"
+[ "$(sha "$V/$SHIP")" = "$(sha "$W/next/lib/$SHIP")" ] || fail "another version once the second program has none: not placed"
+# A record says who expects which version, not what is there. `stuck` lets no
+# file be written into the licences, so that a build fails after its link; the
+# library, which comes first, is then placed.
+if [ $WIN = 0 ] && [ "$(id -u)" != 0 ]; then
+  FIRST="$LIBS
+$(section moving "$HOST" both.tgz "$BOTH")"
+  V="$W/out/half"
+  build() { "$PIONC" build "$W/app" -o "$V/$2" 2> "$W/log" || { cat "$W/log" >&2; fail "$1"; }; }
+  refuse() { # <what> <output> <needle>...
+    _r=$1; _o=$2; shift 2
+    if err="$("$PIONC" build "$W/app" -o "$V/$_o" 2>&1)"; then fail "$_r: built"; fi
+    has "$err" "$_r" "$@"
+  }
+  stuck() { # <what> <output>
+    rm -f "$V/licenses/zl/Z.txt"
+    chmod 555 "$V/licenses/zl"
+    refuse "$1" "$2" 'error[E_PREBUILT_FETCH]' Z.txt
+    chmod 755 "$V/licenses/zl"
+  }
+  is() { [ "$(sha "$V/$SHIP")" = "$1" ] || fail "$2: the library is another"; } # <sha> <what>
+  N="$(sha "$W/next/lib/$SHIP")"
+  # The same licences: only the library is in the way.
+  cp "$W/both/licenses/Z.txt" "$W/next/licenses/"
+  tar -czf "$TMP_DIR/only.tgz" -C "$W/next" include lib licenses
+  NEXT="$LIBS
+$(section moving "$HOST" only.tgz "$(sha "$TMP_DIR/only.tgz")")"
+  # A program without it uses it again once it is linked, also when a copy fails.
+  lib_toml "$FIRST"
+  build "a program" other
+  choose none
+  lib_toml ""
+  build "the program without it" other
+  choose moving
+  lib_toml "$FIRST"
+  stuck "a copy that fails" other
+  lib_toml "$NEXT"
+  refuse "another version after a copy that failed" app 'error[E_PREBUILT_SELECT]' "$V/other" "$SHIP"
+  is "$OLD" "another version after a copy that failed"
+  # To the next version, cut short before the library was replaced, and back.
+  M="$(grep -l "$V/other" "$PION_CACHE_DIR"/hstat/placed-*.tsv | while read -r f; do ! grep -q "$OLD" "$f" || echo "$f"; done)"
+  [ -f "$M" ] || fail "no record of the library"
+  U="$(sed -n 3p "$M")"
+  printf '%s\n%s\n%s\n' "$N" "$OLD" "$U" > "$M"
+  lib_toml "$FIRST"
+  build "back to the first version" other
+  lib_toml "$NEXT"
+  refuse "another version once it is back" app 'error[E_PREBUILT_SELECT]' "$V/other"
+  is "$OLD" "another version once it is back"
+  # Cut short again, and the library there was changed: neither version.
+  printf '%s\n%s\n%s\n' "$N" "$OLD" "$U" > "$M"
+  printf x >> "$V/$SHIP"
+  refuse "a changed library after a copy that failed" other 'error[E_PREBUILT_FETCH]' "$SHIP" "changed since"
+  # The user's own file, put there while the program is linked.
+  cp "$P/lib/$SHIP" "$V/$SHIP"
+  lib_toml "$FIRST"
+  build "the first version again" other
+  lib_toml "$NEXT"
+  app_toml '
+[link]
+flags = ["-Wl,-zv-swap"]
+[link.dep.zl]
+prebuilt = "moving"'
+  mkdir -p "$W/swap"
+  printf '#!/bin/sh\nfor a; do shift; case $a in -Wl,-zv-swap) echo mine > "$ZV_SWAP" ;; *) set -- "$@" "$a" ;; esac; done\nexec %s "$@"\n' "$(command -v "${CC%% *}")" > "$W/swap/cc"
+  chmod +x "$W/swap/cc"
+  # Once in the place of the one before, once where there was none.
+  for i in 1 2; do
+    if err="$(CC="$W/swap/cc" ZV_SWAP="$V/$SHIP" "$PIONC" build "$W/app" -o "$V/other" 2>&1)"; then fail "a file put there during link $i: built"; fi
+    has "$err" "a file put there during link $i" 'error[E_PREBUILT_FETCH]' "$SHIP" "did not put there"
+    [ "$(cat "$V/$SHIP")" = mine ] || fail "a file put there during link $i was replaced"
+    rm "$V/$SHIP"
+    lib_toml "$FIRST"
+  done
+  choose moving
+  # A file that cannot be read is the user's: where pionc placed none, in the
+  # place of the one it placed, and when another version is to go there.
+  V="$W/out/unread"
+  mkdir "$V"
+  for i in 1 2 3; do
+    [ $i = 1 ] || build "a program before unreadable file $i" other
+    rm -f "$V/$SHIP"
+    echo mine > "$V/$SHIP"
+    chmod 000 "$V/$SHIP"
+    [ $i != 3 ] || lib_toml "$NEXT"
+    refuse "unreadable file $i" other 'error[E_PREBUILT_FETCH]' "$SHIP" "did not put there"
+    chmod 600 "$V/$SHIP"
+    [ "$(cat "$V/$SHIP")" = mine ] || fail "unreadable file $i was replaced"
+    rm "$V/$SHIP"
+  done
+  lib_toml "$FIRST"
+fi
 unset PION_TEST_STAT_RACY_MS
 lib_toml "$LIBS
 $(section full "$HOST" full.tgz "$FULL")"
@@ -439,6 +567,22 @@ $(section full "$HOST" esc.tgz "$E")"
   lib_toml "$LIBS
 $(section full "$HOST" esc.tgz "$(sha "$TMP_DIR/esc.tgz")")"
   bad "link through a link" "a link that leaves it: lib/libzv.so"
+  # A name in letters of any language, whatever the locale; no backslash.
+  mkdir -p "$W/name/lib" "$W/name/licenses"
+  cp -R "$P/lib/." "$W/name/lib/"
+  echo x > "$W/name/licenses/Lizenz-ü-許可.txt"
+  tar -czf "$TMP_DIR/name.tgz" -C "$W/name" lib licenses
+  lib_toml "$LIBS
+cc_flags = [\"-I../pk/include\"]
+$(section full "$HOST" name.tgz "$(sha "$TMP_DIR/name.tgz")")"
+  LC_ALL=C "$PIONC" build "$W/app" -o "$W/out/name/app" 2> "$W/log" || { cat "$W/log" >&2; fail "a name that is not ASCII"; }
+  [ -f "$W/out/name/licenses/zl/Lizenz-ü-許可.txt" ] || fail "a name that is not ASCII: $(ls "$W/out/name/licenses/zl")"
+  echo "[SUMMARY] prebuilt: a name that is not ASCII unpacked with LC_ALL=C by $(tar --version | head -1)"
+  echo x > "$W/name/licenses/a\\303"
+  tar -czf "$TMP_DIR/back.tgz" -C "$W/name" lib licenses
+  lib_toml "$LIBS
+$(section full "$HOST" back.tgz "$(sha "$TMP_DIR/back.tgz")")"
+  bad "a name with a backslash" "holds a path with a backslash"
   # The user's options for `tar` do not count: with `-P` it makes a link as it
   # is, and the next entry goes through it.
   mkdir -p "$W/esc/one" "$W/esc/two/lib" "$W/esc/outside"
@@ -551,7 +695,8 @@ if [ $WIN = 0 ]; then
   refused "a linked directory" 'error[E_PREBUILT_FETCH]' "licenses is not a directory"
   for p in $BY; do
     [ -z "$(ls "$W/$p.else")" ] && [ ! -e "$W/victim" ] || fail "a link was followed"
-    rm "$W/$p/licenses" "$W/$p/$SHIP"
+    [ ! -e "$W/$p/$SHIP" ] || fail "a build that fails placed the library"
+    rm "$W/$p/licenses"
   done
   if err="$("$PIONC" build "$W/app" --emit-cdylib "$W/out/cd/$SHIP" 2>&1)"; then fail "output and library of one name: built"; fi
   has "$err" "output and library of one name" 'error[E_PREBUILT_SELECT]' "another name"
