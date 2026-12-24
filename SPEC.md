@@ -3851,7 +3851,12 @@ A self-contained, offline quick reference for agents writing Pion, compiled into
   Only `<root>/pion.lock` is ever written, and only when it changes.
   Passing `--locked` or `--offline` to `check`/`build`/`run`/`test`/`fetch` forbids silently rewriting `pion.lock` (`--locked` requires all git deps to match `pion.lock`;
   `--offline` forbids network git fetch).
-- **`pionc fetch [--locked] [--offline] [--json] [dir]`**: resolves every git dependency (including every local package's `[dev-dependencies]`), writes/verifies `pion.lock`, and prints `{"ok":true,"lock":"...","git_cache":"...","packages":[{"name","canon_id","dir","source":"path|git|std"}],"git":[{"name","git","ref","rev","subdir"}]}`.
+- **`pionc fetch [--locked] [--offline] [--json] [dir]`**: resolves every git dependency (including every local package's `[dev-dependencies]`), writes/verifies `pion.lock`, and prints `{"ok":true,"lock":"...","git_cache":"...","packages":[{"name","canon_id","dir","source":"path|git|std"}],"git":[{"name","git","ref","rev","subdir"[,"dir"]}]}`.
+  `git` lists every `pion.lock` entry, including a dependency that is only in `[workspace.dependencies]` and so is not in `packages`.
+  `dir` is the absolute path of that dependency's package directory: it exists when the command succeeds and holds the package as committed, scripts and data files included, and it equals the `dir` of the same package in `packages`.
+  An entry without `dir` was not fetched by this command: run in a workspace member, `fetch` resolves only what that member reaches and keeps the other entries of the shared lock as they are.
+  Whether an entry has `dir` never depends on what the cache already holds.
+  To get the directory of every dependency, run `fetch` at the workspace root.
   A failure (no `pion.toml`, a failed load) exits `1` with `{"ok":false[,"code":"..."],"error":"..."}` on stdout under `--json`, the `error:` line on stderr otherwise.
 - **Git-index registry**: a registry is any git repository (URL or local path) holding a root `catalog.json` and/or one `index/<name>.toml` per package: `name = "..."` (optional, must match), `version = "..."`, `git = "..."`, at most one of `tag` / `rev` / `branch`, optional `subdir`. Its index is mirrored in `$PION_CACHE_DIR/registry/<sha256(url)>.git` (default `~/.cache/pion/registry`;
   `url` is the normalized source below), refreshed on every `add`/`update` that reads it (no TTL);
