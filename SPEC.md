@@ -1840,6 +1840,9 @@ All symbols use `pion_` prefix and C calling convention (`arm64_apple` / `amd64_
   inlined at each read when `prof_sites` is enabled): it returns a fresh `Some` box of the payload at `p + 8`, or the caller's `none` when the tag at `p` is `0`.
   A `match` or `is` test on the field whose patterns bind nothing reads it in place;
   one that binds the payload, or whose struct has to be released before the arms, first copies the two words to the stack.
+  `==` and `!=` also read the field in place, on every target.
+  On native targets an immutable local initialized from the field that never escapes, and an argument the callee does not keep, are such a two-word stack copy too.
+  Wasm32 boxes both, since the box call is smaller than a stack frame.
   On Wasm32 the slot mask of the constructed variant replaces the drop function such a site named before (`$pion_drop_slots_*`, `$pion_drop_enum_*`, `$pion_drop_opt_obj`, `$pion_drop_res_*`, `$pion_drop_dyn`), as on native targets.
   `meta` is a constant below `2^14` (one `mov` on ARM64).
 - `void* pion_box<n>_r(uint64_t v0, …, uint32_t meta);` (`n = 2..5`, native only, hidden on ELF and Mach-O): the fast path of the compact constructor with `meta` last, what the compiler calls for `n = 2..5` slots without a constant-meta entry below.

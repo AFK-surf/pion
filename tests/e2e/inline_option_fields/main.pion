@@ -158,6 +158,181 @@ fn flip(x : Wide) -> Int {
   a + b
 }
 
+// A guard that writes the field, or replaces the struct holding it, never changes what
+// the later arms match on: they see the value read before the first guard ran.
+// `Plain` has no `Strong` field: without a guard, its field is matched in place.
+struct Plain { mut n : Option[Int64]; name : String }
+
+struct PlainHolder { mut x : Plain }
+
+struct Holder { mut x : Wide }
+
+fn plain(id : Int, some : Bool) -> Plain { Plain::{ n: if some { Some(id.to_int64()) } else { None }, name: "p" + id.to_string() } }
+
+fn set_n(x : Plain, v : Option[Int64]) -> Bool { x.n = v; false }
+fn set_plain(h : PlainHolder, x : Plain) -> Bool { h.x = x; false }
+fn set_x(h : Holder, x : Wide) -> Bool { h.x = x; false }
+
+fn guard_some(x : Plain) -> Int {
+  match x.n { Some(_) if set_n(x, None) => 1; None => 2; Some(_) => 3 }
+}
+
+fn guard_plain(h : PlainHolder, y : Plain) -> Int {
+  match h.x.n { None if set_plain(h, y) => 1; Some(_) if set_plain(h, y) => 2; None => 3; Some(_) => 4 }
+}
+
+fn guard_field(x : Plain) -> Int {
+  match x.n { Some(_) if set_n(x, None) => 1; None => 2; Some(_) if set_n(x, Some(4L)) => 3; Some(4L) => 4; Some(_) => 5 }
+}
+
+fn guard_none(x : Plain) -> Int {
+  match x.n { None if set_n(x, Some(6L)) => 1; Some(_) => 2; None if x.n is Some(6L) => 3; None => 4 }
+}
+
+fn guard_holder(h : Holder, y : Wide) -> Int {
+  match h.x.n { None if set_x(h, y) => 1; Some(_) if set_x(h, y) => 2; None => 3; Some(_) => 4 }
+}
+
+fn guard_local(some : Bool, probes : Array[Weak[Cell]]) -> Int {
+  let mut cur = mk_wide(90, some, probes)
+  let swap = fn() -> Bool { cur = mk_wide(95, !some, probes); false }
+  match cur.w { Some(_) if swap() => 1; None if swap() => 2; None => 3; Some(_) => 4 }
+}
+
+// Reads that need no box: a local that never escapes, an argument the callee does not keep,
+// a comparison. Each still sees the value the field had when it was read.
+fn write_n(x : Plain, v : Option[Int64]) -> Option[Int64] { x.n = v; v }
+fn peek(o : Option[Int64], x : Plain) -> Int64 { x.n = Some(8L); o.unwrap_or(-1L) + x.n.unwrap_or(-1L) * 1000L }
+fn keep(o : Option[Int64], into : Array[Option[Int64]]) -> Int { into.push(o); into.length() }
+fn later(x : Plain) -> () -> Int64 { let o = x.n; fn() -> Int64 { o.unwrap_or(-1L) } }
+
+fn local_then_write(x : Plain) -> Int64 {
+  let o = x.n
+  x.n = match o { Some(v) => Some(v + 1L); None => Some(0L) }
+  let q = x.n
+  x.n = None
+  match (o, q) { (Some(a), Some(b)) => a * 1000L + b; (None, Some(b)) => b - 5L; _ => -9L }
+}
+
+fn local_loop(xs : Array[Plain]) -> Int64 {
+  let mut prev : Option[Int64] = None
+  let mut sum = 0L
+  for x in xs {
+    let o = x.n
+    x.n = prev
+    match o { Some(v) => sum = sum * 10L + v; None => sum = sum * 10L }
+    if o is Some(_) { prev = o }
+  }
+  sum * 10L + prev.unwrap_or(0L)
+}
+
+fn eqs(a : Plain, b : Plain, m : Mid, k : Mid) -> String {
+  let sb = StringBuilder()
+  let bit = fn(v : Bool) -> Unit { sb.write_string(if v { "1" } else { "0" }) }
+  bit(a.n == b.n)
+  bit(a.n != b.n)
+  bit(a.n == a.n)
+  bit(m.w == k.w)
+  bit(m.w != m.w)
+  bit(m.h == k.h)
+  bit(Mid::{ ..m, w: Some(9.5) }.h == m.h)
+  bit(a.n == Some(4L))
+  bit(plain(4, true).n == b.n)
+  if b.n != plain(4, true).n && a.n == b.n { sb.write_string("x") } else { sb.write_string("y") }
+  bit(a.n == write_n(a, None))
+  bit(a.n is None)
+  sb.to_string()
+}
+
+fn unboxed(out : Array[String]) -> Unit {
+  let nan = 0.0 / 0.0
+  for some in [true, false] {
+    let x = plain(4, some)
+    out.push("local " + local_then_write(x).to_string() + " " + x.n.unwrap_or(-1L).to_string())
+    let y = plain(4, some)
+    let f = later(y)
+    let kept : Array[Option[Int64]] = []
+    let n = keep(y.n, kept)
+    let p = peek(y.n, y)
+    y.n = Some(6L)
+    out.push("args " + p.to_string() + " " + n.to_string() + " " + kept[0].unwrap_or(-1L).to_string() + " " + f().to_string())
+    let m = mk_mid(7, some, [])
+    out.push("eq " + eqs(plain(4, some), plain(4, true), m, Mid::{ ..m }) + " " + eqs(plain(3, true), plain(3, some), Mid::{ ..m, w: Some(nan) }, Mid::{ ..m, h: Some((7, 8)) }))
+  }
+  out.push("loop " + local_loop([plain(1, true), plain(2, false), plain(3, true), plain(4, true)]).to_string())
+}
+
+// Every way a field read into a local, or passed on, can outlive the reader's frame: each must
+// hold a box of its own. `churn` overwrites the dead frames before the value is looked at.
+struct Gen[T] { mut v : T; k : Int }
+
+enum Keep { Held(Option[Int64], Int); Empty }
+
+fn churn(n : Int, v : Option[Int64]) -> Int64 {
+  let x = Plain::{ n: Some((n * 7777).to_int64()), name: "" }
+  let o = x.n
+  if n == 0 { v.unwrap_or(0L) } else { churn(n - 1, o) + o.unwrap_or(0L) }
+}
+
+fn esc_return(x : Plain) -> Option[Int64] { let o = x.n; x.n = Some(1L); o }
+fn esc_alias(x : Plain, c : Bool) -> Option[Int64] { let o = x.n; let q = if c { o } else { None }; x.n = Some(1L); q }
+fn esc_early(x : Plain, c : Bool) -> Option[Int64] { let o = x.n; if c { return o }; x.n = None; None }
+fn esc_tuple(x : Plain) -> (Option[Int64], Int) { let o = x.n; (o, 1) }
+fn esc_nested(x : Plain) -> Option[Option[Int64]] { let o = x.n; Some(o) }
+fn esc_enum(x : Plain) -> Keep { let o = x.n; Keep::Held(o, 2) }
+fn esc_inline(x : Plain, into : Plain) -> Unit { let o = x.n; into.n = o }
+fn esc_field(x : Plain, into : Gen[Option[Int64]]) -> Unit { let o = x.n; into.v = o }
+fn esc_struct(x : Plain) -> Gen[Option[Int64]] { let o = x.n; Gen::{ v: o, k: 3 } }
+fn esc_push(x : Plain, into : Array[Option[Int64]]) -> Unit { let o = x.n; into.push(o) }
+fn esc_elem(x : Plain, into : Array[Option[Int64]]) -> Unit { let o = x.n; into[0] = o }
+fn esc_lit(x : Plain) -> Array[Option[Int64]] { let o = x.n; [o, None] }
+fn esc_map(x : Plain, into : Map[Int, Option[Int64]]) -> Unit { let o = x.n; into.set(1, o) }
+fn esc_mut(x : Plain) -> Option[Int64] { let o = x.n; let mut r : Option[Int64] = None; for i in 0..<2 { if i == 1 { r = o } }; r }
+fn hold(o : Option[Int64], into : Gen[Option[Int64]]) -> Unit { into.v = o }
+fn pass(o : Option[Int64]) -> Option[Int64] { o }
+fn catch_arg(o : Option[Int64]) -> () -> Option[Int64] { fn() -> Option[Int64] { o } }
+fn hold2(o : Option[Int64], into : Gen[Option[Int64]]) -> Unit { hold(o, into) }
+
+fn escapes(some : Bool) -> String {
+  let x = plain(4, some)
+  let fresh = fn() -> Unit { x.n = if some { Some(4L) } else { None } }
+  let got : Array[Option[Int64]] = []
+  got.push(esc_return(x)); fresh()
+  got.push(esc_alias(x, true)); fresh()
+  got.push(esc_early(x, true)); fresh()
+  let t = esc_tuple(x)
+  let n = esc_nested(x)
+  let e = esc_enum(x)
+  let i = plain(9, true)
+  esc_inline(x, i)
+  let f : Gen[Option[Int64]] = Gen::{ v: None, k: 0 }
+  esc_field(x, f)
+  let s = esc_struct(x)
+  let a : Array[Option[Int64]] = [Some(0L)]
+  esc_push(x, a)
+  esc_elem(x, a)
+  let l = esc_lit(x)
+  let m : Map[Int, Option[Int64]] = Map()
+  esc_map(x, m)
+  got.push(esc_mut(x))
+  let h : Gen[Option[Int64]] = Gen::{ v: None, k: 0 }
+  hold2(x.n, h)
+  let p = pass(x.n)
+  let c = catch_arg(x.n)
+  let g = later(x)
+  x.n = Some(77L)
+  let noise = churn(40, Some(5L))
+  got.push(t.0)
+  got.push(match n { Some(v) => v; None => Some(-3L) })
+  got.push(match e { Held(v, _) => v; Empty => Some(-4L) })
+  for v in [i.n, f.v, s.v, a[0], a[1], l[0], h.v, p, c()] { got.push(v) }
+  got.push(match m.get(1) { Some(v) => v; None => Some(-5L) })
+  got.push(Some(g()))
+  let sb = StringBuilder()
+  for v in got { sb.write_string(" " + v.unwrap_or(-1L).to_string()) }
+  noise.to_string() + sb.to_string()
+}
+
 pub fn main(world : World) -> Int {
   let out : Array[String] = []
   case("copy_all", copy_all, out)
@@ -200,6 +375,31 @@ pub fn main(world : World) -> Int {
     out.push("tags " + tags(b, t).to_string() + " " + tags(mk_wide(7, false, []), mk_mid(8, false, [])).to_string() + " " + r.to_string() + " calls " + calls.length().to_string())
   }
   out.push("last end " + alive(p3))
+  let p4 : Array[Weak[Cell]] = []
+  if true {
+    let x = plain(100, true)
+    out.push("guard some " + guard_some(x).to_string() + " " + x.n.unwrap_or(-1L).to_string())
+    x.n = Some(100L)
+    let r = guard_field(x)
+    out.push("guard field " + r.to_string() + " " + x.n.unwrap_or(-1L).to_string())
+    x.n = None
+    let q = guard_none(x)
+    out.push("guard none " + q.to_string() + " " + x.n.unwrap_or(-1L).to_string())
+    for some in [true, false] {
+      let ph = PlainHolder::{ x: plain(101, some) }
+      let gp = guard_plain(ph, plain(102, !some))
+      out.push("guard plain " + gp.to_string() + " " + ph.x.name + " " + ph.x.n.unwrap_or(-1L).to_string())
+      // The holder is the first struct's only owner: the guard frees it.
+      let h = Holder::{ x: mk_wide(110, some, p4) }
+      let g = guard_holder(h, mk_wide(120, !some, p4))
+      out.push("guard holder " + g.to_string() + " " + show(h.x) + " " + alive(p4))
+      out.push("guard local " + guard_local(some, p4).to_string())
+    }
+  }
+  out.push("guard end " + alive(p4))
+  unboxed(out)
+  out.push("escapes " + escapes(true))
+  out.push("escapes " + escapes(false))
   for l in out { io_println(world, l) }
   0
 }
