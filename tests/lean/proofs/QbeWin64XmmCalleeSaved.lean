@@ -9,8 +9,8 @@ Microsoft x64: xmm0..xmm5 are volatile; xmm6..xmm15 are nonvolatile in all
 xmm15 when `winabi_uses_xmm15` finds one of the emitter's scratch writes.
 
 Prologue (`winabi_prologue`), described by `.seh_*` unwind directives:
-`push %rbp`?, GPR pushes, `sub $fsz, %rsp`, `mov %rsp, %rbp`? (frame offset
-0), `movups %xmmN, off(%rsp)`. With `P` = `%rsp` after it (= `%rbp`), every
+`push %rbp`?, GPR pushes, `sub $fsz, %rsp`, `lea 112(%rsp), %rbp`? (frame
+offset 112), `movups %xmmN, off(%rsp)`. With `P` = `%rsp` after it (= `%rbp - 112`), every
 offset below is from `P`: slots `[0, 4 slot)`, `locsz = 4 ((slot + 3) & -4)`,
 xmm k at `locsz + 16 k`, `fsz = locsz + 16 nxmm + 8 o`, GPR i at
 `fsz + 8 i`, saved `%rbp` at `fsz + 8 nclob`, return address at
@@ -24,9 +24,9 @@ xmm k at `locsz + 16 k`, `fsz = locsz + 16 nxmm + 8 o`, GPR i at
      every frame, unconditionally (entry `%rsp` = 8 mod 16).
   3. `vastartSlot`: caller slot `4 + 2 m` is the home / stack slot of
      argument `m` (8 + 8 m past the return address), `lower_vastart`.
-     With frame offset 0 the unwinder's frame base `%rbp - 16 * 0` is `P`
+     With frame offset 112 the unwinder's frame base `%rbp - 16 * 7` is `P`
      however the body moved `%rsp` (dynalloc): the xmm cells and the
-     `leaq fsz(%rbp), %rsp` epilogue use the same offsets.
+     `leaq fsz-112(%rbp), %rsp` epilogue use the same offsets.
   4. `allocAligned`, `oldOrderMisaligned`: fixed allocs laid out from the
      largest alignment down keep each offset a multiple of its alignment;
      the old ascending order put an alloc16 after an alloc4 at offset 4.

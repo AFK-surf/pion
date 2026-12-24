@@ -182,14 +182,12 @@ slot(Ref r, E *e)
 	assert(s <= e->fn->slot);
 	/* specific to NAlign == 3 */
 	if (T.windows) {
-		/* amd64_win (winabi_framesz): %rbp, when used, equals %rsp
-		 * after the prologue; the slots start at 0(fp), and the
-		 * caller's area (s < 0, -2 is the return address) is past
-		 * the frame, the pushed GPRs and the saved %rbp. */
-		if (s < 0)
-			return 4LL * -s - 8LL + (int64_t)e->fsz
-				+ 8LL * ((int64_t)e->nclob + (e->fp == RBP));
-		return 4LL * s;
+		/* amd64_win (winabi_framesz): the slots start at %rsp, and
+		 * the caller's area (s < 0, -2 is the return address) is
+		 * past the frame, the pushed GPRs and the saved %rbp. */
+		s = s >= 0 ? 4LL * s : 4LL * -s - 8LL + (int64_t)e->fsz
+			+ 8LL * ((int64_t)e->nclob + (e->fp == RBP));
+		return e->fp == RBP ? s - WinFpOff : s;
 	}
 	if (s < 0) {
 		if (e->fp == RSP)
@@ -1269,7 +1267,7 @@ winabi_uses_xmm15(Fn *fn)
 }
 
 /* Microsoft x64 frame (all offsets from %rsp after the prologue, which
- * %rbp equals when used; 16-byte aligned):
+ * %rbp - WinFpOff equals when used; 16-byte aligned):
  *   [0, locsz)                    slots (4*fn->slot bytes used)
  *   [locsz, locsz + 16*nxmm)      saved xmm6..xmm15, k-th at locsz+16k
  *   [.., fsz)                     8*o pad
@@ -1278,7 +1276,7 @@ winabi_uses_xmm15(Fn *fn)
  *   then the return address and the caller's home / stack area.
  * The order (pushes, allocation, frame register, xmm saves) is the
  * one the Windows unwinder describes with UWOP_PUSH_NONVOL,
- * UWOP_ALLOC_*, UWOP_SET_FPREG (offset 0) and UWOP_SAVE_XMM128. */
+ * UWOP_ALLOC_*, UWOP_SET_FPREG (offset WinFpOff) and UWOP_SAVE_XMM128. */
 static void
 winabi_framesz(E *e)
 {
@@ -1313,6 +1311,44 @@ winabi_framesz(E *e)
 		die("stack frame too large");
 }
 
+/* Whether the frame register pays for itself in code size. `off(%rsp)` takes
+ * a SIB byte and a one-byte displacement for off < 128; `off-WinFpOff(%rbp)`
+ * takes no SIB byte and reaches off < 240. That has to win back `pushq`,
+ * `leaq`, two unwind codes (10 bytes) and one `popq` per return, with a margin
+ * that leaves small functions without the three extra instructions. `caller`
+ * is the offset of the caller's area. */
+int
+amd64_winabi_rbp(Fn *fn, int64_t caller)
+{
+	int64_t gain = -24;
+
+	if (fn->vararg || fn->dynalloc)
+		return 1;
+	for (Blk *b=fn->start; b; b=b->link) {
+		gain -= b->jmp.type == Jret0;
+		for (Ins *i=b->ins; i<&b->ins[b->nins]; i++) {
+			Ref r[3] = {i->to, i->arg[0], i->arg[1]};
+			for (int n=0; n<3; n++) {
+				int64_t s, off = 0;
+				int idx = 0;
+				if (rtype(r[n]) == RMem) {
+					Mem *m = &fn->mem[r[n].val];
+					if (m->offset.type == CBits)
+						off = m->offset.bits.i;
+					idx = !req(m->index, R);
+					r[n] = m->base;
+				}
+				if (rtype(r[n]) != RSlot)
+					continue;
+				s = rsval(r[n]);
+				off += s < 0 ? 4 * -s - 8 + caller : 4 * s;
+				gain += (off >= 128 && off < 240 ? 4 : off != 0) - idx;
+			}
+		}
+	}
+	return gain > 0;
+}
+
 /* `.seh_*` directives only with --seh (pionc passes it for MSVC
  * link / lld-link, which drop .pdata with dead functions; MinGW GNU
  * ld KEEP()s every .pdata). The frame layout is the same either way. */
@@ -1324,7 +1360,7 @@ winabi_sehreg(E *e, char *dir, int reg)
 }
 
 /* Offset of the k-th saved xmm register, from %rsp after the
- * prologue (== %rbp in rbp frames). */
+ * prologue. */
 static int64_t
 winabi_xmmoff(E *e, int k)
 {
@@ -1340,7 +1376,8 @@ winabi_xmmsave(E *e, int restore)
 		if (e->xmm_save & BIT(*r)) {
 			if (restore)
 				fprintf(e->f, "\tmovups %"PRId64"(%%%s), %%xmm%d\n",
-					winabi_xmmoff(e, k), rname[e->fp][0],
+					winabi_xmmoff(e, k) - (e->fp == RBP ? WinFpOff : 0),
+					rname[e->fp][0],
 					*r - XMM0);
 			else {
 				fprintf(e->f, "\tmovups %%xmm%d, %"PRId64"(%%rsp)\n",
@@ -1408,13 +1445,13 @@ winabi_prologue(Fn *fn, E *e)
 			fputs("\torq $0, (%rsp)\n", f);
 	}
 	/* UNWIND_CODE: with a frame register, codes taking an offset
-	 * come after UWOP_SET_FPREG; FrameOffset 0 makes the frame base
-	 * %rbp == %rsp here, so the xmm offsets mean the same either
-	 * way, also after a dynalloc moves %rsp. */
+	 * come after UWOP_SET_FPREG; FrameOffset makes the frame base
+	 * %rbp - WinFpOff == %rsp here, so the xmm offsets mean the same
+	 * either way, also after a dynalloc moves %rsp. */
 	if (e->fp == RBP) {
-		fputs("\tmovq %rsp, %rbp\n", f);
+		fprintf(f, "\tleaq %d(%%rsp), %%rbp\n", WinFpOff);
 		if (win_seh)
-			fputs("\t.seh_setframe %rbp, 0\n", f);
+			fprintf(f, "\t.seh_setframe %%rbp, %d\n", WinFpOff);
 	}
 	winabi_xmmsave(e, 0);
 	if (win_seh)
@@ -1422,7 +1459,7 @@ winabi_prologue(Fn *fn, E *e)
 }
 
 /* Restore everything the prologue saved and return. In rbp frames
- * (dynalloc moves %rsp) the epilogue starts with the `lea` form the
+ * (a dynalloc moves %rsp) the epilogue starts with the `lea` form the
  * Windows unwinder recognizes. */
 static void
 winabi_epilogue(Fn *fn, E *e)
@@ -1433,7 +1470,8 @@ winabi_epilogue(Fn *fn, E *e)
 	f = e->f;
 	winabi_xmmsave(e, 1);
 	if (e->fp == RBP) {
-		fprintf(f, "\tleaq %"PRIu64"(%%rbp), %%rsp\n", e->fsz);
+		fprintf(f, "\tleaq %"PRId64"(%%rbp), %%rsp\n",
+			(int64_t)e->fsz - WinFpOff);
 	} else if (e->fsz)
 		fprintf(f, "\taddq $%"PRIu64", %%rsp\n", e->fsz);
 	for (r=&amd64_winabi_rclob[NCLR_WIN]; r>amd64_winabi_rclob;)
@@ -1461,8 +1499,12 @@ amd64_winabi_emitfn(Fn *fn, FILE *f)
 
 	e = &(E){.f = f, .fn = fn};
 	emitfnlnk(fn->name, &fn->lnk, f);
-	e->fp = (fn->vararg || fn->dynalloc) ? RBP : RSP;
+	e->fp = RSP;
 	winabi_framesz(e);
+	if (amd64_winabi_rbp(fn, (int64_t)e->fsz + 8*e->nclob)) {
+		e->fp = RBP;
+		winabi_framesz(e);
+	}
 	winabi_prologue(fn, e);
 
 	for (lbl=0, b=fn->start; b; b=b->link) {

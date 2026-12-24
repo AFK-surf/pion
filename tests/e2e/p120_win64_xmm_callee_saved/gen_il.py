@@ -90,7 +90,7 @@ fn('\n'.join([
     '\t%q =d mul %a0, d_3',
     '\tstored %q, %p',
     '\t%m =d loadd %p',
-] + body + [f'\tret {res}', '}']), 'p120_leaf save6-14 rsp')
+] + body + [f'\tret {res}', '}']), 'p120_leaf save6-14 rbp')
 
 
 def ref_leaf(a0, a1, a2, a3, s4, s5):
@@ -197,11 +197,11 @@ fn('\n'.join([
 for n, a, b in ((3, 1.5, 2.5), (700, -0.75, 6.0)):
     case('p120_dyn', [n, d(a), d(b)], [], 'd', DP.ref([a, b, a, b]))
 
-# 6. frames >= 4096 B (__chkstk probe): leaf (rsp) and non-leaf (rsp)
+# 6. frames >= 4096 B (__chkstk probe): leaf and non-leaf, both on rbp
 BP = Pressure('e', ['%a', '%b', '%l0', '%l1'], 20)
 body, res = BP.il()
-for nm, call, base in (('p120_bigleaf', [], 'rsp'),
-                       ('p120_bigcall', ['\t%b2 =d call $p120_vol(d %b)'], 'rsp')):
+for nm, call, base in (('p120_bigleaf', [], 'rbp'),
+                       ('p120_bigcall', ['\t%b2 =d call $p120_vol(d %b)'], 'rbp')):
     bsrc = '%b2' if call else '%b'
     fn('\n'.join([
         f'export function d ${nm}(d %a, d %b) {{',

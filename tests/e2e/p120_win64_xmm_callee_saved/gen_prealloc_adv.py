@@ -310,7 +310,7 @@ export function l $adv_rec_out6(l %a, l %b, l %c, l %d, l %e, l %f) {
         "adv_dead_empty_struct rbp nosave",
         "adv_small_structs_rsp rsp nosave",
         "adv_small_structs_vararg rbp nosave",
-        "adv_agg24_rsp rsp nosave",
+        "adv_agg24_rsp rbp nosave",
         "adv_agg24_vararg rbp nosave",
         "adv_loop_mixed rsp nosave",
         "adv_in7_out9 rsp nosave",
@@ -319,7 +319,7 @@ export function l $adv_rec_out6(l %a, l %b, l %c, l %d, l %e, l %f) {
         "adv_call_vararg rsp nosave",
         "adv_xmm_out7 rsp",
         "adv_rec_out6 rsp nosave",
-        "adv_big600 rsp chkstk nosave",
+        "adv_big600 rbp chkstk nosave",
     ]
     with open(os.path.join(out, "adv_expect.txt"), "w", newline="\n") as f:
         f.write("\n".join(expect) + "\n")

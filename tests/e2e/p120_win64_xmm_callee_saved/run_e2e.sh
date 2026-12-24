@@ -6,11 +6,11 @@
 #             xmm6..xmm14; vastart addresses the caller's home slot; call
 #             return / argument register counts fixed;
 #   amd64/emit.c   `winabi_prologue`: pushes, one `subq` (pages probed below
-#             %rsp first), `movq %rsp, %rbp` (frame offset 0), 128-bit `movups`
+#             %rsp first), `leaq 112(%rsp), %rbp` in frames that use %rbp, 128-bit `movups`
 #             saves of the used xmm6..xmm14 and the emitter's xmm15 scratch
 #             (`winabi_uses_xmm15`), all described by `.seh_*` directives
 #             (.pdata / .xdata); %rsp 16-byte aligned after every prologue;
-#             epilogues restore from the frame base, `leaq fsz(%rbp), %rsp` /
+#             epilogues restore from the frame base, `leaq fsz-112(%rbp), %rsp` /
 #             `addq`, pops;
 #   {amd64,arm64,rv64}/isel.c   fixed allocs laid out from largest alignment
 #             down and the slot area padded to the max alloc alignment (an
@@ -20,15 +20,15 @@
 #   1. gen_il.py fixture.ssa, 25 Win64 functions: a leaf with > 18 live
 #      doubles, stack arguments and an alloc16 slot; a non-leaf keeping 10
 #      doubles across two calls; varargs; a dynamic alloca; 8 KB frames (leaf
-#      %rsp and non-leaf %rsp, probed); the three xmm15 scratch forms; a
+#      and non-leaf, both on %rbp, probed); the three xmm15 scratch forms; a
 #      function touching only xmm0..xmm5; mixed alloc4 / alloc8 / alloc16;
 #      dynamic allocas behind 0..7 pushed GPRs; the call-site %rsp of callees
 #      (p120_rsp). check_frames.py checks the prologue / epilogue shape, the
 #      saved set (exactly the xmm6..xmm15 the body uses), disjoint 16-byte
 #      aligned save cells clear of every frame access, alignment, matching
-#      restores and pops; 10 mutants (dropped / moved / overlapping restore,
-#      missing save, wrong addq, missing dynalloc reset, undescribed push,
-#      misaligned frame, lying .seh_savexmm, the pre-fix output) are rejected.
+#      restores and pops; 12 mutants (dropped / moved / overlapping restore,
+#      missing save, wrong addq / leaq, missing dynalloc reset, undescribed push,
+#      misaligned frame, lying .seh_savexmm / .seh_setframe, the pre-fix output) are rejected.
 #   2. Real execution on x86-64 hosts (Linux: the same text assembled as ELF,
 #      to_elf.py only rewrites COFF section directives and drops .seh_*;
 #      Windows: as is): harness.S fills all 10 of xmm6..xmm15 with distinct
