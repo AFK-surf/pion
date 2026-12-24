@@ -4496,7 +4496,7 @@ For ARM64 Windows, use a COFF-capable archiver such as `AR=zig` when wrapping th
 
 - On ELF and GNU Windows, include `input.o -Wl,-u,pion_prov_anchor` in the compiler driver's link command. With MSVC use `input.obj /INCLUDE:pion_prov_anchor` at the linker.
 - On Apple targets the input contains raw manifest bytes. Pass
-  `-Xlinker -sectcreate -Xlinker __PIONPROV -Xlinker __manifest -Xlinker input.o -Xlinker -segprot -Xlinker __PIONPROV -Xlinker r -Xlinker r`.
+  `-Xlinker -sectcreate -Xlinker __DATA_CONST -Xlinker __pion_prov -Xlinker input.o`.
   On macOS use a stable `--sign-id <id>` and `-Wl,-final_output,<id>`.
   On native Apple targets, `pionc` resolves the active Apple `ld` (`apple_tools.ld_bin` for direct `ld`, or `<driver> -print-prog-name=ld` for `cc`/`CXX`).
   This honors `CC`, `CXX`, `DEVELOPER_DIR`, and `COMPILER_PATH`, probing `ld` once for `-objc_stubs_small` and `-reproducible`.
@@ -4580,8 +4580,9 @@ Omit the field for `amd64_apple`, `rv64` or `no_direct_obj = true` and require i
   Keep its hidden global `pion_prov_anchor` with `-Wl,-u,pion_prov_anchor` under section garbage collection for GNU ld, lld and mold.
   GNU strip preserves this section, but tools such as the Android NDK's `llvm-strip` may discard non-allocated sections by default.
   When stripping with LLVM, pass `--keep-section=.pion.prov`.
-- Mach-O uses `__PIONPROV,__manifest` with read-only segment protections before signing.
-  Segment page alignment typically adds about 16 KiB to the file on arm64 without growing the contents of `__TEXT`.
+- Mach-O uses `__DATA_CONST,__pion_prov`, before signing.
+  The GOT opens that segment in nearly every program and leaves most of its last page empty, so the manifest seldom adds to the file, and `__TEXT` does not grow.
+  Binaries linked earlier carry `__PIONPROV,__manifest`, a segment of their own; `pionc provenance` reads both, and rejects a binary that has two manifests.
 - PE/COFF uses exactly eight bytes `.pionprv` and the external root `pion_prov_anchor`.
   Forward `-Wl,/INCLUDE:pion_prov_anchor` to MSVC or lld-link, or `-Wl,-u,pion_prov_anchor` to GNU ABI drivers including Zig.
   On the GNU ABI only, a linker-only `.drectve` section containing ` -exclude-symbols:pion_prov_anchor` prevents DLL auto-export.
