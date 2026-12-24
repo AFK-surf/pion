@@ -383,6 +383,35 @@ else
   echo "  9. QBE bitopt skipped on $(uname -s) $(uname -m)"
 fi
 
+# 9b. `count_ones` on ARM64 is the QBE op `popcnt` (NEON `cnt`): the same four
+#     instructions in the text and in every object writer; x86-64 has no
+#     baseline `popcnt` and keeps the shift-and-add form.
+cat > "$TMP_DIR/pop.pion" <<'EOF'
+pub fn pop_w(x : UInt) -> Int { x.count_ones() }
+pub fn pop_l(x : UInt64) -> Int { x.count_ones() }
+pub fn main() -> Int { pop_w(5U) + pop_l(7UL) }
+EOF
+"$PIONC" build --release --target arm64 --emit-asm "$TMP_DIR/pop.arm64.s" "$TMP_DIR/pop.pion"
+"$PIONC" build --release --target amd64_sysv --emit-asm "$TMP_DIR/pop.amd64.s" "$TMP_DIR/pop.pion"
+grep -Eq 'addv[[:space:]]+b31, v31.8b' "$TMP_DIR/pop.arm64.s" || { echo "FAIL: arm64 count_ones is not NEON cnt" >&2; exit 1; }
+! grep -q 'popcnt' "$TMP_DIR/pop.amd64.s" || { echo "FAIL: x86-64 count_ones needs popcnt" >&2; exit 1; }
+if [ -x "$QBE" ]; then
+  printf '%s\n' 'export function w $pw(w %x) {' '@start' '  %r =w popcnt %x' '  ret %r' '}' \
+    'export function l $pl(l %x) {' '@start' '  %r =l popcnt %x' '  ret %r' '}' > "$TMP_DIR/pop.ssa"
+  for bt in arm64 arm64_apple arm64_win; do
+    "$QBE" -t "$bt" --obj -o "$TMP_DIR/pop.$bt.o" "$TMP_DIR/pop.ssa"
+    python3 - "$TMP_DIR/pop.$bt.o" <<'EOF' || { echo "FAIL: $bt: popcnt encoding" >&2; exit 1; }
+import struct, sys
+b = open(sys.argv[1], "rb").read()
+# fmov s31, w0 / fmov d31, x0; cnt v31.8b, v31.8b; addv b31, v31.8b; fmov w0, s31
+for first in (0x1E27001F, 0x9E67001F):
+    if b.count(struct.pack("<4I", first, 0x0E205BFF, 0x0E31BBFF, 0x1E2603E0)) != 1:
+        sys.exit(1)
+EOF
+  done
+fi
+echo "  9b. count_ones: NEON cnt on ARM64 (text, ELF, Mach-O, COFF), no popcnt on x86-64: OK"
+
 # 10. `Bool::to_int` / `to_uint64` (SPEC.md §4.2): 0 / 1 from every place a Bool
 #     comes from, on Native and Wasm32, and no conditional jump in the machine
 #     code of either architecture.

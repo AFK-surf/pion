@@ -65,6 +65,9 @@ static struct {
 	{ Oumulh,  Kl, "umulh %=, %0, %1" },
 	{ Octz,    Ki, "rbit %=, %0\n\tclz\t%=, %=" },
 	{ Oclz,    Ki, "clz %=, %0" },
+	/* v31 is the emitter's scratch register, never allocated. */
+	{ Opopcnt, Kw, "fmov s31, %0\n\tcnt\tv31.8b, v31.8b\n\taddv\tb31, v31.8b\n\tfmov\t%=, s31" },
+	{ Opopcnt, Kl, "fmov d31, %0\n\tcnt\tv31.8b, v31.8b\n\taddv\tb31, v31.8b\n\tfmov\t%W=, s31" },
 	{ Obswap,  Ki, "rev %=, %0" },
 	{ Odiv,    Ki, "sdiv %=, %0, %1" },
 	{ Odiv,    Ka, "fdiv %=, %0, %1" },
