@@ -11,12 +11,10 @@ Wave AA2 formal verification (`compiler/src/core/inline_rc.pion`):
      (thread-owned check `owner_tid == cur_tid && cur_tid != 0` first, then
      `PION_FLAG_IMMORTAL`, then ST plain / MT atomic `shared_rc`).
      Each site compares `owner_tid` with the function's cached `%_rc_tid`
-     (entry-block prologue: `pion_mt_flag ? pion_cur_tid() : 1`). The cache
-     invariant `CacheOk` (`%_rc_tid` is non-zero and equals the runtime's
-     current tid) holds after the prologue and is preserved by
-     `pion_enter_mt()`, which gives the entering thread tid `1`, so a function
-     whose prologue ran single-threaded stays exact after its own thread
-     enters MT. A stale cache (another thread entered MT) is exact on every
+     (entry-block prologue: `pion_rc_key ? pion_rc_key : pion_cur_tid()`).
+     The result satisfies `CacheOk` (exact nonzero tid) or is a sentinel
+     outside the owner tid range. The entering thread preserves this
+     invariant across its own `pion_enter_mt()` call. A stale cache is exact on every
      object it does not claim, in ST and MT alike
      (`stale_cache_{inc,dec}_exact`: the site misses and either skips an
      immortal object, which `HeapWf` keeps unowned, or calls the runtime).
@@ -381,18 +379,59 @@ def curTidCall (fresh : UInt32) (st : HeapState) : HeapState × UInt32 :=
   else if st.tlsTid != 0 then (st, st.tlsTid)
   else ({ st with tlsTid := fresh }, fresh)
 
-/-- Entry-block prologue: `%_rc_tid = pion_mt_flag ? pion_cur_tid() : 1`. -/
-def prologue (fresh : UInt32) (st : HeapState) : HeapState × UInt32 :=
-  if st.mtFlag != 0 then curTidCall fresh st else (st, 1)
+/-- The runtime word encodes whether the heap cap is confirmed and whether
+    the process has entered MT. -/
+def rcKey (confirmed mt : Bool) : UInt32 :=
+  if confirmed then
+    if mt then 0 else 1
+  else if mt then 0xFFFFFFFE else 0xFFFFFFFF
 
-theorem prologue_cache_ok (fresh : UInt32) (hfresh : fresh ≠ 0) (st : HeapState) :
-    CacheOk (prologue fresh st).2 (prologue fresh st).1 := by
-  unfold prologue curTidCall CacheOk rtTid
-  by_cases hmt : st.mtFlag = 0
-  · simp [hmt]
-  · by_cases htls : st.tlsTid = 0
-    · simp [hmt, htls, hfresh]
-    · simp [hmt, htls]
+theorem confirm_rc_key (mt : Bool) :
+    rcKey false mt &&& 1 = rcKey true mt := by
+  cases mt <;> decide
+
+theorem enter_mt_rc_key (confirmed : Bool) :
+    rcKey confirmed false &&& 0xFFFFFFFE = rcKey confirmed true := by
+  cases confirmed <;> decide
+
+def KeyCacheOk (t : UInt32) (st : HeapState) : Prop :=
+  CacheOk t st ∨ 2 ^ 31 ≤ t.toNat
+
+/-- Entry-block prologue uses the runtime key unless it is zero. -/
+def prologue (fresh : UInt32) (confirmed : Bool) (st : HeapState) : HeapState × UInt32 :=
+  let key := rcKey confirmed (st.mtFlag != 0)
+  if key == 0 then curTidCall fresh st else (st, key)
+
+theorem prologue_cache_ok (fresh : UInt32) (hfresh : fresh ≠ 0)
+    (confirmed : Bool) (st : HeapState) :
+    KeyCacheOk (prologue fresh confirmed st).2 (prologue fresh confirmed st).1 := by
+  unfold KeyCacheOk
+  cases confirmed
+  · right
+    by_cases hmt : st.mtFlag = 0
+    · simp [prologue, rcKey, hmt]
+    · simp [prologue, rcKey, hmt]
+  · left
+    unfold prologue rcKey curTidCall CacheOk rtTid
+    by_cases hmt : st.mtFlag = 0
+    · simp [hmt]
+    · by_cases htls : st.tlsTid = 0
+      · simp [hmt, htls, hfresh]
+      · simp [hmt, htls]
+
+theorem sentinel_sites_exact (mtInc mtDec : HeapState → Ptr → HeapState)
+    (t : UInt32) (st : HeapState) (p : Ptr) (hs : 2 ^ 31 ≤ t.toNat)
+    (howner : ∀ h, st.objs p = some h → h.ownerTid.toNat < 2 ^ 31)
+    (himm : ∀ h, st.objs p = some h → isImmortal h = true → h.ownerTid = 0) :
+    inlineRcInc mtInc t st p = rtRcInc mtInc st p ∧
+    inlineRcDec mtDec t st p = rtRcDec mtDec st p := by
+  have hne : ∀ h, st.objs p = some h → h.ownerTid ≠ t := by
+    intro h hp heq
+    have hh := howner h hp
+    rw [heq] at hh
+    omega
+  exact ⟨stale_cache_inc_exact mtInc t st p hne himm,
+    stale_cache_dec_exact mtDec t st p hne himm⟩
 
 /-- `pion_enter_mt()` on the calling thread: publishes MT, gives the thread tid
     `1` when it has none, and freezes/immortalizes roots (`freeze`). -/
@@ -427,6 +466,12 @@ theorem enter_mt_preserves_cache (freeze : (Ptr → Option RcHeader) → (Ptr �
   · have hb : (st.mtFlag == 0) = false := by simp [hmt]
     simp only [hb, Bool.false_eq_true, ite_false]
     exact ⟨ht0, htid⟩
+
+theorem enter_mt_preserves_key_cache (freeze : (Ptr → Option RcHeader) → (Ptr → Option RcHeader))
+    (t : UInt32) (st : HeapState) (hc : KeyCacheOk t st)
+    (hst : st.mtFlag = 0 → st.tlsTid = 0 ∨ st.tlsTid = 1) :
+    KeyCacheOk t (enterMt freeze st) := by
+  exact hc.imp (fun hok => enter_mt_preserves_cache freeze t st hok hst) id
 
 theorem rc_inc_wrap32 :
     ((0xFFFFFFFF : UInt32) + (1 : UInt32)) = (0 : UInt32) := by

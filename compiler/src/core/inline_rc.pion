@@ -7,12 +7,13 @@
 ///| 2. `inline_native_rc_ssa` (native `--release` only):
 ///|    - Runs `cleanup_native_rc_ssa` per function,
 ///|    - Enforces `Int64` product budget `est_blk * est_tmp <= 2^28`,
-///|    - Caches `%_rc_tid` once per function in the entry block (`1` in ST,
-///|      `pion_cur_tid()` in MT) and expands remaining RC ops: an
+///|    - Reads `pion_rc_key` once per function in the entry block to cache
+///|      `%_rc_tid` (`1` in ST, `pion_cur_tid()` in MT, or a sentinel
+///|      until a safe heap cap is confirmed) and expands remaining RC ops: an
 ///|      `owner_tid == %_rc_tid` hit updates `local_rc` at `-20` directly
 ///|      (no `phi`, ST and MT alike); a miss on an immortal object
 ///|      (`flags & 2`) is a no-op, and every other miss calls `pion_rc_inc` /
-///|      `pion_rc_dec` (no site loads `pion_mt_flag`).
+///|      `pion_rc_dec` (no site loads `pion_rc_key`).
 ///| Stage-0 bootstrap safe (pure Pion, zero external dependencies).
 
 ///|
@@ -6951,22 +6952,21 @@ fn irc_rc_prologue_at(code : Array[String], expand_mask : Array[Bool]) -> Int {
 
 ///|
 /// Per-function cached RC thread id `%_rc_tid` (dominates every expanded site):
-/// `1` while single-threaded (`pion_mt_flag == 0`), else `pion_cur_tid()`, which
-/// lazily assigns a non-zero tid, so `%_rc_tid` never matches a frozen or
-/// immortal header (`owner_tid == 0`).
+/// Use the nonzero key as the cached value (tid 1 or an unmatchable sentinel).
+/// A zero key means a bounded heap in MT, so call `pion_cur_tid()`.
 fn irc_write_rc_prologue(has_remap : Bool, tail_map : Map[String, String], out : StringBuilder) -> Unit {
-  out.write_string("    %_rc_mf =w loaduw $pion_mt_flag\n")
-  out.write_string("    jnz %_rc_mf, @_rct_mt, @_rct_st\n")
+  out.write_string("    %_rc_key =w loadw $pion_rc_key\n")
+  out.write_string("    jnz %_rc_key, @_rct_st, @_rct_mt\n")
   out.write_string("@_rct_mt\n")
-  out.write_string("    %_rc_tm =l call $pion_cur_tid()\n")
+  out.write_string("    %_rc_tm =w call $pion_cur_tid()\n")
   out.write_string("    jmp @_rct_j\n")
   out.write_string("@_rct_st\n")
   out.write_string("@_rct_j\n")
-  out.write_string("    %_rc_tid =l phi ")
+  out.write_string("    %_rc_tid =w phi ")
   irc_emit_mapped_lbl("@_rct_mt", has_remap, tail_map, out)
   out.write_string(" %_rc_tm, ")
   irc_emit_mapped_lbl("@_rct_st", has_remap, tail_map, out)
-  out.write_string(" 1\n")
+  out.write_string(" %_rc_key\n")
 }
 
 ///|

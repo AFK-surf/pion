@@ -227,6 +227,14 @@ static struct {
 };
 
 PION_HIDDEN pion_atomic_u32 pion_mt_flag = 0;
+/* An unchecked heap cap uses a sentinel that cannot be an owner tid:
+ * UINT32_MAX in ST, UINT32_MAX - 1 in MT. Once the cap is known to be at
+ * most 16 GiB (always on 32-bit), the key is 1 in ST and 0 in MT. */
+#if SIZE_MAX > UINT32_MAX
+PION_HIDDEN pion_atomic_u32 pion_rc_key = UINT32_MAX;
+#else
+PION_HIDDEN pion_atomic_u32 pion_rc_key = 1u;
+#endif
 static _Atomic uint32_t g_pion_mt = 0; /* 0 ST, 1 switching (pion_enter_mt), 2 MT; nonzero reads as MT */
 static _Atomic uint64_t g_next_tid = 2;
 #if defined(PION_MODEL_CHECK) && defined(__GENMC__)
@@ -353,6 +361,12 @@ static PION_NOINLINE PION_COLD PION_MINSIZE void pion_heap_charge(size_t add) {
             if (!*end) max = (mb && mb <= (UINT64_MAX >> 20)) ? ((uint64_t)mb << 20) : UINT64_MAX;
         }
         atomic_store_explicit(&g_pion_heap_max, max, memory_order_relaxed);
+        /* The host threading contract serializes ST allocation with enter_mt.
+         * Concurrent first charges in MT all clear the same bits. */
+        if (((max - 1u) >> 34) == 0) {
+            uint32_t key = atomic_load_explicit(&pion_rc_key, memory_order_relaxed);
+            atomic_store_explicit(&pion_rc_key, key & 1u, memory_order_relaxed);
+        }
     }
     uint64_t used = atomic_fetch_add_explicit(&g_pion_heap_used, add, memory_order_relaxed);
     uint64_t next = used + add;
@@ -2980,7 +2994,7 @@ PION_NOINLINE PION_HOT void pion_rc_inc(void *obj) {
     if (!obj) return;
     PionHeader *hdr = pion_hdr(obj);
     if (__builtin_expect(atomic_load_explicit(&g_pion_mt, memory_order_relaxed) == 0 && hdr->owner_tid == 1u, 1)) {
-        hdr->local_rc++;
+        if (__builtin_expect(++hdr->local_rc >= PION_RC_MAX, 0)) PION_FAIL(rc_overflow);
 #ifdef PION_PROF
         if (PION_PROF_ACTIVE(PION_PROF_RC)) pion_prof_on_rc_inc(hdr->type_tag, 0, 0);
 #endif
@@ -3456,6 +3470,8 @@ PION_MINSIZE void pion_enter_mt(void) {
         if (own && tls->slab == NULL) tls->slab = &g_main_slab;
 #endif
         atomic_store_explicit(&pion_mt_flag, 1u, memory_order_release);
+        uint32_t key = atomic_load_explicit(&pion_rc_key, memory_order_relaxed);
+        atomic_store_explicit(&pion_rc_key, key & ~1u, memory_order_relaxed);
         void **roots = g_imm_roots.q;
         uint32_t n = g_imm_roots.len;
         g_imm_roots.q = NULL;

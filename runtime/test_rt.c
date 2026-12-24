@@ -11538,8 +11538,8 @@ static void rt_limit_death_child(const char *mode) {
         pion_rc_inc_mask(slots, 1u);
         assert(h->local_rc == last);
         pion_rc_inc_mask(slots, 1u);
-    } else if (strcmp(op, "local_mt") == 0) {
-        pion_enter_mt();
+    } else if (strcmp(op, "local_st") == 0 || strcmp(op, "local_mt") == 0) {
+        if (strcmp(op, "local_mt") == 0) pion_enter_mt();
         h->local_rc = last - 1u;
         pion_rc_inc(slots[0]);
         assert(h->local_rc == last);
@@ -11581,12 +11581,37 @@ static void rt_limit_death_child(const char *mode) {
 
 #if SIZE_MAX > 0xFFFFFFFFu
 static int heap_limit_child(const char *mode) {
-    const char *limit = strcmp(mode, "heap_unlimited") == 0 ? "0" : "4";
+    int unlimited = strcmp(mode, "heap_unlimited") == 0;
+    int key_mt_first = strcmp(mode, "heap_key_mt_first") == 0;
+    int key_default = key_mt_first || strcmp(mode, "heap_key_default") == 0;
+    int key_over_cap = strcmp(mode, "heap_key_over_cap") == 0;
+    const char *limit = unlimited ? "0" : (key_over_cap ? "16385" : "4");
+#ifdef _WIN32
+    if (key_default) limit = "";
+#endif
 #ifdef _WIN32
     assert(_putenv_s("PION_HEAP_MAX_MB", limit) == 0);
 #else
-    assert(setenv("PION_HEAP_MAX_MB", limit, 1) == 0);
+    if (key_default) assert(unsetenv("PION_HEAP_MAX_MB") == 0);
+    else assert(setenv("PION_HEAP_MAX_MB", limit, 1) == 0);
 #endif
+    if (key_default || key_over_cap || unlimited) {
+        assert(atomic_load(&pion_rc_key) == UINT32_MAX);
+        if (key_mt_first) {
+            pion_enter_mt();
+            assert(atomic_load(&pion_rc_key) == UINT32_MAX - 1u);
+        }
+        void *obj = test_node_new(1, NULL);
+        uint32_t expected = UINT32_MAX;
+#if !defined(PION_MODEL_CHECK) && !defined(PION_TEST_NO_SLAB)
+        if (key_default) expected = 1u;
+#endif
+        assert(atomic_load(&pion_rc_key) == (key_mt_first ? expected & ~1u : expected));
+        pion_enter_mt();
+        assert(atomic_load(&pion_rc_key) == (expected & ~1u));
+        pion_rc_dec(obj);
+        if (key_default || key_over_cap) return 0;
+    }
     if (strcmp(mode, "heap_channel") == 0) {
         void *ch = pion_chan_new(0, 0);
         for (int i = 0; i < 1000000; i++) assert(pion_chan_send(ch, i) == 1);
@@ -11711,6 +11736,9 @@ static void test_heap_limit(const char *argv0) {
     rt_expect_child(argv0, "heap_channel_length", "container length exceeds maximum");
     rt_expect_child(argv0, "heap_reclaim", NULL);
     rt_expect_child(argv0, "heap_unlimited", NULL);
+    rt_expect_child(argv0, "heap_key_default", NULL);
+    rt_expect_child(argv0, "heap_key_mt_first", NULL);
+    rt_expect_child(argv0, "heap_key_over_cap", NULL);
     puts("[PASS] heap limit (slab, medium, large and channel; release/trim and unlimited)");
 }
 #endif
@@ -11785,7 +11813,7 @@ static void test_rc_owner_cross_thread(const char *argv0) {
      * tids are never reused. */
     static const char *const rc_limits[] = {
         "limit_shared_st", "limit_shared_mt", "limit_mask_st", "limit_mask_mt",
-        "limit_mask_local_st", "limit_mask_local_mt", "limit_local_mt", "limit_freeze_st", "limit_freeze_mt",
+        "limit_mask_local_st", "limit_mask_local_mt", "limit_local_st", "limit_local_mt", "limit_freeze_st", "limit_freeze_mt",
     };
     for (size_t i = 0; i < sizeof(rc_limits) / sizeof(rc_limits[0]); i++) {
         rt_expect_child(argv0, rc_limits[i], "rc overflow");

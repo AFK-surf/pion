@@ -966,6 +966,10 @@ import PionProofs.BorrowCertProofs
 #print axioms PionWaveAA2InlineRc.SingleSite.inline_rc_inc_preserves_wf
 #print axioms PionWaveAA2InlineRc.SingleSite.inline_rc_dec_preserves_wf
 #print axioms PionWaveAA2InlineRc.SingleSite.prologue_cache_ok
+#print axioms PionWaveAA2InlineRc.SingleSite.confirm_rc_key
+#print axioms PionWaveAA2InlineRc.SingleSite.enter_mt_rc_key
+#print axioms PionWaveAA2InlineRc.SingleSite.sentinel_sites_exact
+#print axioms PionWaveAA2InlineRc.SingleSite.enter_mt_preserves_key_cache
 #print axioms PionWaveAA2InlineRc.SingleSite.enter_mt_preserves_cache
 #print axioms PionWaveAA2InlineRc.SingleSite.rc_inc_wrap32
 #print axioms PionWaveAA2InlineRc.SingleSite.inline_rc_dec_destroy_exact_once
@@ -1020,6 +1024,8 @@ import PionProofs.BorrowCertProofs
 
 #print axioms PionProofs.RtConcurrency.finite_heap_rc_below_max
 #print axioms PionProofs.RtConcurrency.finite_heap_local_rc_no_u32_wrap
+#print axioms PionProofs.RtConcurrency.checked_local_rc_inc_no_u32_wrap
+#print axioms PionProofs.RtConcurrency.inline_local_rc_no_u32_wrap
 #print axioms PionProofs.RtConcurrency.freeze_overflow_rejects
 #print axioms PionProofs.RtConcurrency.enter_mt_complete
 #print axioms PionProofs.RtConcurrency.rc_safety_no_uaf
