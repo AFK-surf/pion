@@ -3845,6 +3845,8 @@ A self-contained, offline quick reference for agents writing Pion, compiled into
     GCC and Clang get `-fno-ident` and `-ffile-prefix-map=<package root>=.` (GCC before 8 or Clang before 10 gets `-fdebug-prefix-map` with an absolute key).
     Debug flags starting with `-g` other than `-g0` retain the absolute key because debug information can include the compilation directory.
     The generated file map's physical prefix is omitted from the relative key.
+    For a package in a git checkout, or a flag that names a path in one, `sys_env_fp` is followed by `|git:whole` when the checkout cannot lack a file the compiler looks for, otherwise by `|git:` and a hash of the revision and its seal (`sparse/<rev>.ro`, below):
+    a compiler does not report a header that `__has_include` missed, so an object compiled next to an incomplete checkout is not found again once the file is there.
     The value `sys_env_fp` fingerprints `sysroot`, `PION_CSTUB_HASH_SYS_HDRS`, `CPATH`/`C_INCLUDE_PATH`/`CPLUS_INCLUDE_PATH`/`OBJC_INCLUDE_PATH`/`OBJCPLUS_INCLUDE_PATH`,
     `SDKROOT`/`DEVELOPER_DIR`/`TOOLCHAINS` (plus canonical SDK paths and `SDKSettings.json` content hashes on macOS/iOS whether `SDKROOT` is set or unset),
     and Windows `INCLUDE`/`EXTERNAL_INCLUDE`/`WindowsSDKVersion`/`WindowsSdkDir`/`VCToolsInstallDir`/`UCRTVersion`/`CL`/`_CL_`,
@@ -3921,7 +3923,7 @@ A self-contained, offline quick reference for agents writing Pion, compiled into
   isolated from legacy `repos/<sha256(url)>.git` full mirrors so older `pionc` binaries sharing the cache never hit shallow repos,
   while pre-existing legacy mirrors are reused read-only when they already hold a locked `rev`), full read-only checkouts `checkouts/<rev>` (no `.git`,
   paired with `checkouts/<rev>.ro` containing `"1\n"` for full backward compatibility with older `pionc` binaries sharing the cache), and sparse monorepo checkouts `sparse/<rev>` for a dependency in a `subdir` (no `.git`,
-  materialized via an isolated `GIT_INDEX_FILE` checkout and paired with `sparse/<rev>.ro` containing sorted `"sub:<subdir>\n"` lines). Both full and sparse checkouts are created atomically (writing `.ro` before initial directory rename) or merged incrementally without disturbing already-sealed files under `<co>.flock` and shared zero-copy by every worktree;
+  materialized via an isolated `GIT_INDEX_FILE` checkout and paired with `sparse/<rev>.ro` containing sorted lines, `"sub:<subdir>\n"` and `"scan<N>:<subdir>\n"` for each package). Both full and sparse checkouts are created atomically (writing `.ro` before initial directory rename) or merged incrementally without disturbing already-sealed files under `<co>.flock` and shared zero-copy by every worktree;
   pre-upgrade writable `checkouts/<rev>` without `.ro` are repaired once in-place even under `--offline` (unsealed `sparse/<rev>` never promotes to full).
   A checkout is reused only if it contains the requested package's `pion.toml` inside the checkout, preferring the full tree over a sparse tree sealed for that subdirectory.
   If a partial cache restore omitted the manifest, the resolver tries both local mirrors and fetches the locked commit if necessary, merging missing read-only entries without replacing existing files.
@@ -3929,14 +3931,25 @@ A self-contained, offline quick reference for agents writing Pion, compiled into
   Missing in-repository `path` dependencies and enclosing workspaces are recovered at the same revision without a new lock entry.
   Workspace inheritance checks ancestor manifests up to the repository root, even when the member and workspace are in separate checkouts of that revision.
   The repository root need not contain a manifest.
+  `N` is the version of the rules that chose the files of that package's checkout.
+  A package sealed under older rules, or by a compiler that writes no version, is planned again from the mirror (fetched when it is gone), and what is missing is added, or the whole commit is checked out.
+  When that fails (no mirror under `--offline`, no network, a cache that cannot be written), the checkout is used as it is and its seal stays.
+  Without `--json`, one `note:` line on stderr then names the commit and how to try again, once per command and commit.
+  Without a mirror the remote is first asked for its `HEAD`, once and for at most 5 s.
+  That limit is only for the question: once it is answered, the commit is fetched with the usual timeout and retries.
+  After a failure it is left alone for 10 minutes (`$PION_GIT_REPLAN_RETRY_MS`, `0` asks every time): the whole host when it gave no answer, otherwise only that URL.
+  The times are kept in `replan/` in the git cache, and packages that are not in the cache are fetched regardless.
+  Older compilers read only the `sub:` lines, and drop the versions when they add a package.
   Sparse seals include transitive path packages so pruning keeps the sparse tree until the full tree covers them.
   If neither mirror has the commit, `--offline` (including `install --offline`) reports the effective git cache root and its source.
   For an incomplete full checkout or a sparse checkout sealed for the requested package, the error also identifies the checkout and missing manifest.
   A commit verified to lack the requested package still reports `no pion.toml at` the requested location.
   Sparse `subdir` checkouts compute the complete intra-repo transitive closure from `pion.toml` (listing trees with `git ls-tree -r -t -z`, batching `pion.toml` manifest reads via `drv_git_cat_batch`): relative `path` dependencies, enclosing `[workspace]` manifests, and ancestor `.gitattributes`, checked out first for byte-identical line endings.
-  When a package of the closure has a `[prebuilt.*]` table, or anything in a `[link*]` table that can read a file (`c_sources`, `cc_flags`, `objects`, `flags`, `rc_sources`, `search_paths`, `rpaths`, `[link.dep.*]`, or a library name with a path in it), for any platform and for tests too, the sparse checkout holds every file of the commit except `*.pion` and `pion.toml` of packages outside the closure, and every directory and submodule directory.
+  When a package of the closure has anything in a `[link*]` table but `frameworks` and library names without a path, or a table that is not known to leave the build without files to read (such as `[prebuilt.*]`), for any platform and for tests too, the sparse checkout holds every file of the commit except `*.pion` and `pion.toml` of packages outside the closure, and every directory and submodule directory.
   No C is read to choose files: what a compiler, an assembler or a linker finds, and in what order, is what it finds in a full checkout.
   Only native code that reads or looks for a `*.pion` or `pion.toml` of a package outside the closure can tell the two apart; it must not.
+  A symlink outside the closure that leads to such a file dangles.
+  Where file names ignore case, a package directory of the closure and another directory of the commit that differ only in the case of ASCII letters are an error, not one mixed directory.
   A symlink inside the closure stays sparse when it leads, in one step, to something the sparse checkout holds: a path of the closure or, next to native code, any other file taken along.
   They fall back to a full commit checkout in `checkouts/<rev>` on any other symlink in the closure or above it, root-referencing paths, non-ASCII package paths, unparseable manifests, and, next to native code, a directory or submodule named `*.pion` or `pion.toml`.
   `<root>/pion.lock` pins each git dependency to a full commit (40 or 64 lowercase hex digits;
@@ -3947,12 +3960,21 @@ A self-contained, offline quick reference for agents writing Pion, compiled into
   Only `<root>/pion.lock` is ever written, and only when it changes.
   Passing `--locked` or `--offline` to `check`/`build`/`run`/`test`/`fetch` forbids silently rewriting `pion.lock` (`--locked` requires all git deps to match `pion.lock`;
   `--offline` forbids network git fetch).
-- **`pionc fetch [--locked] [--offline] [--json] [dir]`**: resolves every git dependency (including every local package's `[dev-dependencies]`), downloads the `[prebuilt.*]` binaries the root package, or each member of the workspace, uses on the host target, writes/verifies `pion.lock`, and prints `{"ok":true,"lock":"...","git_cache":"...","packages":[{"name","canon_id","dir","source":"path|git|std"}],"git":[{"name","git","ref","rev","subdir"[,"dir"]}]}`.
+- **`pionc fetch [--locked] [--offline] [--json] [dir]`**: resolves every git dependency (including every local package's `[dev-dependencies]`), downloads the `[prebuilt.*]` binaries the root package, or each member of the workspace, uses on the host target, writes/verifies `pion.lock`, and prints `{"ok":true,"lock":"...","git_cache":"...","packages":[{"name","canon_id","dir","source":"path|git|std"}],"git":[{"name","git","ref","rev","subdir"[,"dir"[,"full_checkout"]]}]}`.
   `git` lists every `pion.lock` entry, including a dependency that is only in `[workspace.dependencies]` and so is not in `packages`.
   `dir` is the absolute path of that dependency's package directory: it exists when the command succeeds and holds the package as committed, scripts and data files included, and it equals the `dir` of the same package in `packages`.
   An entry without `dir` was not fetched by this command: run in a workspace member, `fetch` resolves only what that member reaches and keeps the other entries of the shared lock as they are.
   Whether an entry has `dir` never depends on what the cache already holds.
   To get the directory of every dependency, run `fetch` at the workspace root.
+  `full_checkout` is present exactly when `dir` lies in a checkout of the whole commit, and says what made `pionc` take all of it: `{"package","file","line","form"}`.
+  `package` is the directory, in that repository, of the package that needs it, which can be another package of the closure than the entry's own;
+  `file` and `line` say where it is written.
+  Each of the three is left out when there is nothing to name;
+  `form` is a message, and only `"unknown"` has a fixed meaning.
+  Only the first cause found is given, so removing it can bring up another.
+  The cause is recorded in `checkouts/<rev>.why` when the commit is checked out.
+  When that file is missing (an older `pionc` made the checkout), unreadable or damaged, `full_checkout` is `{"form":"unknown"}`; it is never worked out again, and never makes `fetch` fail.
+  Without `--json`, `fetch` also prints one `note:` line on stderr for each commit taken whole although the entry has a `subdir`.
   A failure (no `pion.toml`, a failed load) exits `1` with `{"ok":false[,"code":"..."],"error":"..."}` on stdout under `--json`, the `error:` line on stderr otherwise.
 - **Git-index registry**: a registry is any git repository (URL or local path) holding a root `catalog.json` and/or one `index/<name>.toml` per package: `name = "..."` (optional, must match), `version = "..."`, `git = "..."`, at most one of `tag` / `rev` / `branch`, optional `subdir`. Its index is mirrored in `$PION_CACHE_DIR/registry/<sha256(url)>.git` (default `~/.cache/pion/registry`;
   `url` is the normalized source below), refreshed on every `add`/`update` that reads it (no TTL);
@@ -4049,7 +4071,7 @@ A self-contained, offline quick reference for agents writing Pion, compiled into
 - **`pionc cache stats|prune|clear [--all] [--git-max-mb <N>] [--json]` & `pionc clean [--all] [--json]`**: inspects CAS buckets (`obj`, `bin`, `sig`, `prebuilt`, `git`, including `git_checkouts` and `git_sparse`), runs LRU eviction on CAS against `$PION_CACHE_MAX_MB` (respecting active peer pins in `pins/`) **and** on `$git_root/{checkouts,sparse}` against `--git-max-mb <N>` / `--git-max-mb=<N>` > `$PION_GIT_CACHE_MAX_KB` > `$PION_GIT_CACHE_MAX_MB` > CAS budget (`$PION_CACHE_MAX_KB` / `$PION_CACHE_MAX_MB`, default `2048 MB`, clamped safely against `Int64` overflow), or explicitly wipes build caches (`clear` / `clean` is an explicit full wipe and does not preserve active peer pins, except those of `prebuilt/` packages, whose files a running `run` or `test` still loads;
   `--all` also clears `git/` and `registry/`). Git checkout pruning preserves bare repos (`repos/`, `repos-v2/`), lock files (`*.flock`), active process-lifetime kernel-locked peer pins in `$git_root/pins/<pid>_<ts>_<seq>.pin` + `.pin.lock` (registered pin-before-check via non-blocking `trylock` under `pins.flock`;
   if any live peer `.pin.lock` has a missing, unreadable, or malformed `.pin` file, pruning fails closed and skips checkout eviction for that round), and a grace window (`$PION_GIT_PRUNE_GRACE_MS`, default `60000 ms`). Both LRU eviction and reclamation of superseded `sparse/<rev>` directories (when the sealed full checkout contains the manifests for every sealed sparse subdirectory) respect live peer pins and `$PION_GIT_PRUNE_GRACE_MS`, moving evicted directories atomically into `<git_root>/trash/` under `pins.flock` + non-blocking `trylock(<co>.flock)` and removing read-only trees outside all locks without following symlinks;
-  reuse updates throttled `<co>.used` timestamps per `$PION_GIT_LRU_TOUCH_MS` (default `60000 ms`). `pionc cache prune --json` includes `git_evicted`, `git_failed_evictions`, `git_before_bytes`, `git_after_bytes`, and `git_max_bytes`, and folds swept git `trash/` / stale `*.tmp.*` / orphan `.ro` & `.used` leftovers into `orphans_removed` and `orphan_bytes_removed`. Note for mixed-version upgrades: pre-pin older `pionc` binaries do not write git peer pins or `.used` markers and are protected only by `$PION_GIT_PRUNE_GRACE_MS`;
+  reuse updates throttled `<co>.used` timestamps per `$PION_GIT_LRU_TOUCH_MS` (default `60000 ms`). `pionc cache prune --json` includes `git_evicted`, `git_failed_evictions`, `git_before_bytes`, `git_after_bytes`, and `git_max_bytes`, and folds swept git `trash/` / stale `*.tmp.*` / orphan `.ro`, `.used` & `.why` leftovers into `orphans_removed` and `orphan_bytes_removed`. Note for mixed-version upgrades: pre-pin older `pionc` binaries do not write git peer pins or `.used` markers and are protected only by `$PION_GIT_PRUNE_GRACE_MS`;
   upgrade concurrent builders sharing a cache before enabling aggressive pruning.
 - **`pionc cache pack-ci [--cache-dir <dir>] [--git-dir <dir>] [--locks <p1,p2,...>] [--drop-ssa] [--drop-testbin] [--drop-testmeta] [--drop-testres] [--drop-reachfp] [--drop-bin] [--used-since <unix-seconds>] [--max-mb <N>] [--json]`** (first-class CI cache governance;
   downstream repositories must not delete CAS/git-cache subdirectories with their own scripts): shrinks the caches to what a later CI job can reuse, right before they are saved.
@@ -4077,7 +4099,7 @@ A self-contained, offline quick reference for agents writing Pion, compiled into
   a run that skipped some steps loses their rows, which the next run recompiles.
   `--max-mb <N>` (non-negative) then LRU-evicts unpinned rows exactly like `pionc cache prune` until the recorded bytes fit;
   `--max-mb 0` evicts every unpinned row whatever its size (0-byte rows included). `--locks` takes comma-separated `pion.lock` / `pion.toml` paths (a `pion.toml` contributes its explicit git `rev`s plus the `pion.lock` beside it), closed over the `pion.toml` / `pion.lock` found in the cached checkouts of kept revs at every `(rev, in-repo dir)` reached — the repository root, each locked or declared `subdir` (a later path to another `subdir` of an already-kept commit is still scanned) and in-repo relative `path` dependencies;
-  every `checkouts/<rev>` / `sparse/<rev>` (40-hex SHA-1 or 64-hex SHA-256) whose rev is not referenced is evicted with its `.ro`/`.used` markers through the `pins.flock` + `trylock(<co>.flock)` protocol of `cache prune` (live git pins are never evicted;
+  every `checkouts/<rev>` / `sparse/<rev>` (40-hex SHA-1 or 64-hex SHA-256) whose rev is not referenced is evicted with its `.ro`/`.used`/`.why` files through the `pins.flock` + `trylock(<co>.flock)` protocol of `cache prune` (live git pins are never evicted;
   unreadable live pins evict nothing;
   grace `$PION_GIT_PRUNE_GRACE_MS`, default `0`). A listed lockfile that is missing or fails to parse, or an empty `--locks` list, is an error before anything is removed.
   `--json` prints one line `{"ok":true,"action":"pack-ci","cache_dir":…,"git_dir":…,"before_bytes":…,"after_bytes":…,"removed_dirs":[…],"removed_files":…,"removed_bytes":…,"dropped_index_rows":…,"adopted_index_rows":…,"index_bytes":…,"used_since":N|null,"working_set":{"kept_entries","kept_bytes","removed_entries","removed_bytes"}|null,"max_mb":N|null,"evicted_entries":…,"failed_evictions":…,"kept_git_revs":…,"pruned_git_revs":…,"git_busy_skipped":…}` (`before_bytes`/`after_bytes`: on-disk bytes of the CAS tree plus the git cache tree when it lives outside it;

@@ -3150,6 +3150,8 @@ fn drv_git_tmp_prefix_rev(name : String) -> String {
     pref = slice_str(pref, 0, pref.length() - 3)
   } else if drv_ends_with(pref, ".used") {
     pref = slice_str(pref, 0, pref.length() - 5)
+  } else if drv_ends_with(pref, ".why") {
+    pref = slice_str(pref, 0, pref.length() - 4)
   }
   if lock_is_hex_oid(pref) {
     pref
@@ -3164,6 +3166,8 @@ fn drv_git_orphan_marker_rev(parent_dir : String, name : String) -> String {
     slice_str(name, 0, name.length() - 3)
   } else if drv_ends_with(name, ".used") {
     slice_str(name, 0, name.length() - 5)
+  } else if drv_ends_with(name, ".why") {
+    slice_str(name, 0, name.length() - 4)
   } else {
     ""
   }
@@ -3190,15 +3194,14 @@ fn drv_git_sparse_superseded(world : World, git_root : String, rev : String) -> 
   let memo : Map[String, String] = Map([])
   let mut any = false
   for raw in drv_split_char(seal, 10) {
-    let line = drv_trim_ws(raw)
-    if line.length() == 0 {
+    if drv_trim_ws(raw).length() == 0 {
       continue
     }
-    if !drv_starts_with(line, "sub:") || line.length() <= 4 {
-      return false
-    }
-    let sub = match drv_git_resolve_in_repo("", slice_str(line, 4, line.length())) {
-      Some(s) => s
+    let sub = match drv_git_seal_line(raw) {
+      Some((dir, _)) => match drv_git_resolve_in_repo("", dir) {
+        Some(s) => s
+        None => return false
+      }
       None => return false
     }
     match drv_git_co_has_manifest(world, memo, full, sub) {
@@ -3463,6 +3466,7 @@ fn drv_git_prune_checkouts(
       if fs_rename(world, c.co, dst) {
         let _ = fs_remove_if_exists(world, c.co + ".ro")
         let _ = fs_remove_if_exists(world, c.co + ".used")
+        let _ = fs_remove_if_exists(world, c.co + ".why")
         moved_trash.push(dst)
         evicted = evicted + 1
         evicted_files = evicted_files + c.files
@@ -3507,22 +3511,60 @@ fn drv_git_sub_sealable(s : String) -> Bool {
 }
 
 ///|
-/// Returns true when the `sparse/<rev>.ro` seal manifest covers `norm_sub`
-/// (`"sub:<norm_sub>"` line). Sparse seals never accept `"1"`.
-fn drv_git_seal_covers(seal_txt : String, norm_sub : String) -> Bool {
-  if norm_sub.length() == 0 {
-    return false
+/// Version of the rules that decide which files of a commit a sparse checkout
+/// needs. Raise it with every change to them: a package checked out under older
+/// rules may lack a file, and is then planned again. Seals without a version
+/// are from before 2, when C sources were read to choose files, not without gaps.
+let DRV_GIT_SPARSE_RULES : Int = 2
+
+///|
+/// One line of a sparse seal as `(package directory, rules version)`:
+/// `sub:<dir>`, which every compiler reads, is version 0, and `scan<N>:<dir>`
+/// is `N`. An older compiler that adds a package drops the `scan` lines.
+fn drv_git_seal_line(raw : String) -> Option[(String, Int)] {
+  let line = drv_trim_ws(raw)
+  let colon = drv_find_substr(line, ":", 0)
+  if colon < 0 || colon + 1 >= line.length() {
+    return None
   }
-  let want = "sub:" + norm_sub
-  let lines = drv_split_char(seal_txt, 10)
-  let mut i = 0
-  while i < lines.length() {
-    if drv_trim_ws(lines[i]) == want {
-      return true
+  let dir = slice_str(line, colon + 1, line.length())
+  if colon == 3 && drv_starts_with(line, "sub:") {
+    return Some((dir, 0))
+  }
+  let rules = if drv_starts_with(line, "scan") { drv_parse_pos_int(slice_str(line, 4, colon), 0) } else { 0 }
+  if rules > 0 { Some((dir, rules)) } else { None }
+}
+
+///|
+/// The package directories a sparse seal names.
+fn drv_git_seal_dirs(seal_txt : String) -> Array[String] {
+  let out : Array[String] = []
+  for line in drv_split_char(seal_txt, 10) {
+    match drv_git_seal_line(line) {
+      Some((dir, _)) => out.push(dir)
+      None => ()
     }
-    i = i + 1
   }
-  false
+  out
+}
+
+///|
+/// The rules version `sparse/<rev>.ro` holds `norm_sub` under, -1 when it does
+/// not cover it. Sparse seals never accept `"1"`.
+fn drv_git_seal_rules(seal_txt : String, norm_sub : String) -> Int {
+  let mut best = -1
+  for line in drv_split_char(seal_txt, 10) {
+    match drv_git_seal_line(line) {
+      Some((dir, rules)) if dir == norm_sub && rules > best => best = rules
+      _ => ()
+    }
+  }
+  best
+}
+
+///|
+fn drv_git_seal_covers(seal_txt : String, norm_sub : String) -> Bool {
+  drv_git_seal_rules(seal_txt, norm_sub) >= DRV_GIT_SPARSE_RULES
 }
 
 ///|
@@ -3530,41 +3572,36 @@ fn drv_git_seal_add(
   existing_txt : String,
   added_subs : Array[String],
 ) -> Result[String, String] {
-  let seen : Map[String, Bool] = Map([])
-  let out : Array[String] = []
-  let lines = drv_split_char(existing_txt, 10)
-  let mut i = 0
-  while i < lines.length() {
-    let ln = drv_trim_ws(lines[i])
-    if drv_starts_with(ln, "sub:") && ln.length() > 4 && !seen.contains(ln) {
-      seen.set(ln, true)
-      out.push(ln)
+  let held : Map[String, Int] = Map([])
+  for line in drv_split_char(existing_txt, 10) {
+    match drv_git_seal_line(line) {
+      Some((dir, rules)) if rules >= held.get(dir).unwrap_or(0) => held.set(dir, rules)
+      _ => ()
     }
-    i = i + 1
   }
-  i = 0
-  while i < added_subs.length() {
-    let s = added_subs[i]
+  for s in added_subs {
     if !drv_git_sub_sealable(s) {
       return Err("refusing unsealable sparse git subdir `" + s + "`")
     }
-    let entry = "sub:" + s
-    if !seen.contains(entry) {
-      seen.set(entry, true)
-      out.push(entry)
+    if held.get(s).unwrap_or(0) < DRV_GIT_SPARSE_RULES {
+      held.set(s, DRV_GIT_SPARSE_RULES)
     }
-    i = i + 1
   }
-  if out.length() == 0 {
+  if held.length() == 0 {
     return Err("refusing empty sparse git seal manifest")
+  }
+  let out : Array[String] = []
+  for dir in held.keys() {
+    out.push("sub:" + dir + "\n")
+    let rules = held.get(dir).unwrap_or(0)
+    if rules > 0 {
+      out.push("scan" + rules.to_string() + ":" + dir + "\n")
+    }
   }
   drv_sort_strings(out)
   let sb = StringBuilder()
-  i = 0
-  while i < out.length() {
-    sb.write_string(out[i])
-    sb.write_string("\n")
-    i = i + 1
+  for line in out {
+    sb.write_string(line)
   }
   Ok(sb.to_string())
 }
@@ -3832,6 +3869,8 @@ fn drv_git_collect_link_specs(mf : PackageManifest) -> Array[LinkSpec] {
 ///|
 struct DrvGitSparsePlan {
   is_full : Bool
+  /// Why `is_full`.
+  why : DrvGitFullWhy
   missing_req_manifest : Bool
   attr_paths : Array[String]
   paths : Array[String]
@@ -3840,18 +3879,22 @@ struct DrvGitSparsePlan {
   /// `drv_git_is_pion_file` does not name, and create every directory (`dirs`).
   native : Bool
   dirs : Array[String]
+  /// `drv_git_case_twin` of the closure and what it takes along.
+  case_twin : Option[(String, String)]
 }
 
 ///|
-fn drv_git_empty_plan(is_full : Bool) -> DrvGitSparsePlan {
+fn drv_git_full_plan(why : DrvGitFullWhy) -> DrvGitSparsePlan {
   DrvGitSparsePlan::{
-    is_full: is_full,
-    missing_req_manifest: !is_full,
+    is_full: true,
+    why: why,
+    missing_req_manifest: false,
     attr_paths: [],
     paths: [],
     sealed_subs: [],
     native: false,
     dirs: [],
+    case_twin: None,
   }
 }
 
@@ -3980,18 +4023,29 @@ fn drv_git_view_ls_tree(world : World, view : DrvGitTreeView, argv : Array[Strin
 }
 
 ///|
-/// True when compiling or linking the package reads files: C sources, headers
-/// and objects may lie anywhere in the repository. Frameworks, and libraries
-/// without a path, are only names.
-fn drv_git_reads_native_files(mf : PackageManifest) -> Bool {
+/// True unless the package is known to build without reading files of its own
+/// choice: C sources, headers and objects may lie anywhere in the repository.
+/// Frameworks, and libraries without a path, are only names. A table or a link
+/// setting this function was not told about counts as reading files.
+fn drv_git_reads_native_files(mf : PackageManifest, text : String) -> Bool {
+  for raw in drv_split_char(text, 10) {
+    let line = drv_trim_ws(raw)
+    if drv_starts_with(line, "[") {
+      let close = drv_find_substr(line, "]", 0)
+      let table = drv_trim_ws(slice_str(line, 1, if close < 0 { line.length() } else { close }))
+      match table {
+        "package" | "dependencies" | "dev-dependencies" | "workspace" | "workspace.dependencies" | "registry" |
+        "targets" | "test" | "native" | "unsafe" | "verify" | "no_io" | "render_thread" | "link" => ()
+        _ => if !drv_starts_with(table, "link.") { return true }
+      }
+    }
+  }
   if mf.link_dep_cc_flags.length() + mf.link_dep_prebuilt.length() + mf.prebuilts.length() > 0 {
     return true
   }
   for sp in drv_git_collect_link_specs(mf) {
-    for list in [sp.c_sources, sp.cc_flags, sp.objects, sp.flags, sp.rc_sources, sp.search_paths, sp.rpaths] {
-      if list.length() > 0 {
-        return true
-      }
+    if (LinkSpec::{ ..sp, libs: [], frameworks: [] }) != link_spec_empty() {
+      return true
     }
     for lib in sp.libs {
       if lib.contains("/") || lib.contains("\\") {
@@ -4000,6 +4054,25 @@ fn drv_git_reads_native_files(mf : PackageManifest) -> Bool {
     }
   }
   false
+}
+
+///|
+/// The first of `names` that is one of `dirs`, or lies in it, but for the case of
+/// ASCII letters, as `(name, dir)`. Where file names ignore case both are one
+/// directory, and a checkout would mix two packages.
+fn drv_git_case_twin(dirs : Array[String], names : Array[String]) -> Option[(String, String)] {
+  for dir in dirs {
+    let low = drv_ascii_lower(dir)
+    let n = dir.length()
+    for name in names {
+      if name.length() >= n && !drv_git_path_within(name, dir) &&
+        (name.length() == n || str_code_at(name, n) == 47) &&
+        drv_ascii_lower(slice_str(name, 0, n)) == low {
+        return Some((slice_str(name, 0, n), dir))
+      }
+    }
+  }
+  None
 }
 
 ///|
@@ -4086,19 +4159,20 @@ fn drv_git_view_ancestors_have_symlink(
 }
 
 ///|
-/// True when every symlink of `links` leads to a file or directory of the same
-/// commit that the sparse checkout holds (it lies under one of `paths`, or it
-/// is a file taken for `native` code) and is reached through no other symlink.
-fn drv_git_view_links_stay_inside(
+/// The first symlink of `links` that does not lead to a file or directory of the
+/// same commit that the sparse checkout holds (it lies under one of `paths`, or
+/// it is a file taken for `native` code) and is reached through no other
+/// symlink, and what is wrong with it.
+fn drv_git_view_link_leading_out(
   world : World,
   repo : String,
   view : DrvGitTreeView,
   links : Array[DrvTreeEnt],
   paths : Array[String],
   native : Bool,
-) -> Bool {
+) -> Option[(String, String)] {
   if links.length() > 64 {
-    return false
+    return Some((links[0].name, "more than 64 symlinks"))
   }
   let oids : Array[String] = []
   for link in links {
@@ -4106,35 +4180,36 @@ fn drv_git_view_links_stay_inside(
   }
   let targets = match drv_git_cat_batch(world, repo, oids) {
     Ok(ts) => ts
-    Err(_) => return false
+    Err(_) => return Some(("", "`git` could not read the commit"))
   }
   for i in 0..<links.length() {
+    let out = Some((links[i].name, "symlink to `" + targets[i] + "`"))
     // Normal segments then `..` would depend on what those segments are.
     if targets[i].contains("\\") || drv_git_has_inner_dotdot(targets[i]) {
-      return false
+      return out
     }
     let t = match drv_git_resolve_in_repo(drv_git_parent_rel(links[i].name), targets[i]) {
       Some(p) => p
-      None => return false
+      None => return out
     }
     let mut held = false
     match view.ents.get(t) {
       Some(e) => {
         if e.mode == "120000" {
-          return false
+          return out
         }
         held = native && e.kind == "blob" && !drv_git_is_pion_file(t)
       }
-      None => return false
+      None => return out
     }
     for path in paths {
       held = held || drv_git_path_within(t, path)
     }
     if !held {
-      return false
+      return out
     }
   }
-  true
+  None
 }
 
 ///|
@@ -4192,9 +4267,15 @@ fn drv_git_compute_sparse_plan(
   req_sub : String,
   extra_locked_subs : Array[String],
 ) -> DrvGitSparsePlan {
-  let full_plan = drv_git_empty_plan(true)
+  // The first cause ends the planning.
+  let full = fn(pkg : String, file : String, line : Int, form : String) -> DrvGitSparsePlan {
+    drv_git_full_plan(DrvGitFullWhy::{ pkg, file, line, form })
+  }
+  let git_failed = "`git` could not read the commit"
+  let unsealable = "package path that a partial checkout cannot record"
+  let no_file = "manifest that is no regular file"
   if req_sub.length() == 0 || !drv_git_sub_sealable(req_sub) {
-    return full_plan
+    return full(req_sub, "", 0, unsealable)
   }
   let view = DrvGitTreeView::{
     ents: Map([]),
@@ -4212,17 +4293,17 @@ fn drv_git_compute_sparse_plan(
     ei = ei + 1
   }
   if !drv_git_view_list(world, repo, rev, view, drv_git_plan_wave_paths(first)) {
-    return full_plan
+    return full("", "", 0, git_failed)
   }
   // Check the required subdir's pion.toml first.
   let req_toml = match drv_git_view_toml(world, repo, rev, view, req_sub + "/pion.toml") {
-    Err(_) => return full_plan
+    Err(_) => return full(req_sub, req_sub + "/pion.toml", 0, no_file)
     Ok(Some(t)) => t
     Ok(None) => {
       if drv_git_view_ancestors_have_symlink(world, repo, rev, view, req_sub) {
-        return full_plan
+        return full(req_sub, req_sub, 0, "path through a symlink")
       }
-      return drv_git_empty_plan(false)
+      return DrvGitSparsePlan::{ ..full(req_sub, "", 0, ""), is_full: false, missing_req_manifest: true }
     }
   }
   // Batch valid extra locked subdirs sharing the same (url, rev) into one checkout.
@@ -4244,7 +4325,7 @@ fn drv_git_compute_sparse_plan(
         }
         // A tree named pion.toml: `git show` prints its listing, which never
         // parses, so the queued manifest forces a full checkout below.
-        Err(_) => return full_plan
+        Err(_) => return full(es, es + "/pion.toml", 0, no_file)
         Ok(None) => ()
       }
     }
@@ -4271,7 +4352,7 @@ fn drv_git_compute_sparse_plan(
       }
       wave_end = queue.length()
       if !drv_git_view_list(world, repo, rev, view, drv_git_plan_wave_paths(wave)) {
-        return full_plan
+        return full("", "", 0, git_failed)
       }
     }
     let d = queue[qi]
@@ -4352,14 +4433,14 @@ fn drv_git_compute_sparse_plan(
       Some(t) => t
       None =>
         match drv_git_view_toml(world, repo, rev, view, d + "/pion.toml") {
-          Err(_) => return full_plan
+          Err(_) => return full(d, d + "/pion.toml", 0, no_file)
           Ok(Some(t)) => {
             mf_text_cache.set(d, t)
             t
           }
           Ok(None) =>
             if drv_git_view_ancestors_have_symlink(world, repo, rev, view, d) {
-              return full_plan
+              return full(d, d, 0, "path through a symlink")
             } else {
               continue
             }
@@ -4367,12 +4448,12 @@ fn drv_git_compute_sparse_plan(
     }
     let mf = match parse_pion_toml(mf_txt) {
       Ok(m) => m
-      Err(_) => return full_plan
+      Err(_) => return full(d, d + "/pion.toml", 0, "manifest that does not parse")
     }
     if !drv_git_sub_sealable(d) || drv_git_has_non_ascii(d) {
-      return full_plan
+      return full(d, "", 0, unsealable)
     }
-    native = native || drv_git_reads_native_files(mf)
+    native = native || drv_git_reads_native_files(mf, mf_txt)
     // Only seal visited packages with a real manifest, including the
     // transitive path packages that may have no lock entry of their own.
     sealed_subs.push(d)
@@ -4406,11 +4487,13 @@ fn drv_git_compute_sparse_plan(
         } else {
           drv_git_resolve_in_repo(d, dep.path)
         }
+        let dep_line = drv_git_toml_line_of(mf_txt, "\"" + raw_dep.path + "\"")
         match target_opt {
-          None => return full_plan
+          None =>
+            return full(d, d + "/pion.toml", dep_line, "path dependency `" + dep.name + "` outside the repository")
           Some(t) => {
             if t.length() == 0 {
-              return full_plan
+              return full(d, d + "/pion.toml", dep_line, "path dependency `" + dep.name + "` on the repository root")
             }
             if !seen_dirs.contains(t) {
               seen_dirs.set(t, true)
@@ -4427,7 +4510,7 @@ fn drv_git_compute_sparse_plan(
   let dirs : Array[String] = []
   if native {
     if !drv_git_view_ls_tree(world, view, ["--git-dir", repo, "ls-tree", "-r", "-t", "-z", rev]) {
-      return full_plan
+      return full("", "", 0, git_failed)
     }
     for name in view.ents.keys() {
       match view.ents.get(name) {
@@ -4435,7 +4518,7 @@ fn drv_git_compute_sparse_plan(
           if e.kind != "blob" {
             // The pathspecs that leave Pion files out would drop all of it.
             if drv_git_is_pion_file(name) {
-              return full_plan
+              return full("", name, 0, "directory named like a Pion file, next to native code")
             }
             dirs.push(name)
           }
@@ -4484,7 +4567,7 @@ fn drv_git_compute_sparse_plan(
   }
   if !all_covered {
     if drv_git_has_symlink_in(world, repo, rev, sym_check) {
-      return full_plan
+      return full("", "", 0, "symlink in a needed directory")
     }
   } else {
     let links : Array[DrvTreeEnt] = []
@@ -4492,7 +4575,7 @@ fn drv_git_compute_sparse_plan(
       match view.ents.get(k) {
         Some(e) if e.mode == "120000" => {
           if attr_paths.contains(k) {
-            return full_plan
+            return full("", k, 0, "`.gitattributes` that is a symlink")
           }
           for path in paths {
             if drv_git_path_within(k, path) {
@@ -4504,8 +4587,9 @@ fn drv_git_compute_sparse_plan(
         _ => ()
       }
     }
-    if links.length() > 0 && !drv_git_view_links_stay_inside(world, repo, view, links, paths, native) {
-      return full_plan
+    match drv_git_view_link_leading_out(world, repo, view, links, paths, native) {
+      Some((name, form)) => return full("", name, 0, form)
+      None => ()
     }
   }
   // Ancestors of every sparse path: `-t`
@@ -4522,7 +4606,7 @@ fn drv_git_compute_sparse_plan(
       match view.ents.get(par) {
         Some(e) =>
           if e.mode == "120000" {
-            return full_plan
+            return full("", par, 0, "symlink above a needed path")
           }
         None => {
           anc_argv.push(par)
@@ -4537,19 +4621,21 @@ fn drv_git_compute_sparse_plan(
     match drv_git_raw(world, anc_argv) {
       Ok(out) =>
         if drv_git_ls_tree_has_symlink(out) {
-          return full_plan
+          return full("", "", 0, "symlink above a needed path")
         }
-      Err(_) => return full_plan
+      Err(_) => return full("", "", 0, git_failed)
     }
   }
   DrvGitSparsePlan::{
     is_full: false,
+    why: DrvGitFullWhy::{ pkg: "", file: "", line: 0, form: "" },
     missing_req_manifest: false,
     attr_paths: attr_paths,
     paths: paths,
     sealed_subs: sealed_subs,
     native: native,
     dirs: dirs,
+    case_twin: drv_git_case_twin(sealed_subs, if native { view.ents.keys() } else { sealed_subs }),
   }
 }
 
@@ -5622,6 +5708,7 @@ fn drv_git_checkout_full_locked(
   repo : String,
   rev : String,
   norm_sub : String,
+  why : DrvGitFullWhy,
   co : String,
 ) -> Result[String, String] {
   let marker = co + ".ro"
@@ -5644,7 +5731,7 @@ fn drv_git_checkout_full_locked(
   } else if k != 0 {
     return Err("refusing non-directory git checkout " + co)
   }
-  let tmp = match drv_git_checkout_into_tmp(world, ctx.git_root + "/checkouts", co, repo, rev, drv_git_empty_plan(true)) {
+  let tmp = match drv_git_checkout_into_tmp(world, ctx.git_root + "/checkouts", co, repo, rev, drv_git_full_plan(why)) {
     Err(e) => return Err(e)
     Ok(t) => t
   }
@@ -5656,6 +5743,8 @@ fn drv_git_checkout_full_locked(
       Ok(_) => ()
     }
   }
+  // Only ever a message for people: `fetch` does not depend on it.
+  let _ = drv_write_cas_text_atomic(world, co + ".why", drv_git_why_text(why))
   if !drv_write_cas_text_atomic(world, marker, "1\n") {
     if k == 0 {
       drv_rm_rf(world, tmp)
@@ -5664,6 +5753,7 @@ fn drv_git_checkout_full_locked(
   }
   if k == 0 && !fs_rename(world, tmp, co) {
     let _ = fs_remove_if_exists(world, marker)
+    let _ = fs_remove_if_exists(world, co + ".why")
     drv_rm_rf(world, tmp)
     return Err("failed to move git checkout into " + co)
   }
@@ -5678,6 +5768,7 @@ fn drv_git_checkout_full_into(
   repo : String,
   rev : String,
   norm_sub : String,
+  why : DrvGitFullWhy,
 ) -> Result[String, String] {
   let parent_dir = ctx.git_root + "/checkouts"
   let co = parent_dir + "/" + rev
@@ -5685,7 +5776,7 @@ fn drv_git_checkout_full_into(
   if lk < 0L {
     return Err("cannot lock git checkout " + co)
   }
-  let res = drv_git_checkout_full_locked(world, ctx, repo, rev, norm_sub, co)
+  let res = drv_git_checkout_full_locked(world, ctx, repo, rev, norm_sub, why, co)
   unsafe { c_fs_unlock(lk) }
   res
 }
@@ -5913,7 +6004,7 @@ fn drv_git_checkout_for_sub(
     }
   }
   let plan = if force_full {
-    drv_git_empty_plan(true)
+    drv_git_full_plan(DrvGitFullWhy::{ pkg: "", file: "", line: 0, form: "package at the repository root" })
   } else {
     drv_git_compute_sparse_plan(world, repo, rev, norm_sub, extra_subs)
   }
@@ -5922,10 +6013,32 @@ fn drv_git_checkout_for_sub(
       "no pion.toml at subdir `" + norm_sub + "` of " + url + " (" + rev + ")",
     )
   }
-  if plan.is_full {
-    drv_git_checkout_full_into(world, ctx, repo, rev, norm_sub)
+  // Another package may already be in the checkout.
+  let twin = if plan.case_twin is None {
+    drv_git_case_twin(plan.sealed_subs, drv_git_seal_dirs(existing_sp_seal))
+  } else {
+    plan.case_twin
+  }
+  match twin {
+    Some((a, b)) if unsafe { c_cli_dir_is_case_insensitive(drv_cpath(ctx.git_root)) } == 1 =>
+      return Err(
+        "`" + a + "` and `" + b + "` differ only in case, and the file system of " + ctx.git_root +
+          " makes one directory of them; rename one in the repository, or set PION_CACHE_DIR to a case-sensitive volume",
+      )
+    _ => ()
+  }
+  let res = if plan.is_full {
+    drv_git_checkout_full_into(world, ctx, repo, rev, norm_sub, plan.why)
   } else {
     drv_git_checkout_sparse_into(world, ctx, repo, rev, norm_sub, plan)
+  }
+  match res {
+    Err(e) =>
+      match drv_git_older_sparse(world, ctx, url, rev, norm_sub) {
+        Some(co) => Ok(co)
+        None => Err(e)
+      }
+    Ok(co) => Ok(co)
   }
 }
 
@@ -5964,7 +6077,7 @@ fn drv_git_materialize_locked(
           full
         } else if drv_lstat_kind(sparse) == 2 && drv_lstat_kind(sparse + ".ro") == 1 {
           match ctx.co_seal_memo.get(sparse) {
-            Some(seal) => if drv_git_seal_covers(seal, norm_sub) { sparse } else { "" }
+            Some(seal) => if drv_git_seal_rules(seal, norm_sub) >= 0 { sparse } else { "" }
             None => ""
           }
         } else {
@@ -5979,6 +6092,9 @@ fn drv_git_materialize_locked(
           ctx.git_root + " (from " + ctx.git_root_source + "). --offline prevents fetching from " +
           url + ". Re-run online to repair the cache or select a populated git cache."
         return Err(drv_git_dep_error(world, ctx, dep, rev, "rev-verify", elapsed, cause))
+      }
+      if drv_git_older_seal(world, ctx, rev, norm_sub).length() > 0 && !drv_git_replan_reaches(world, ctx, url) {
+        return Err(drv_git_dep_error(world, ctx, dep, rev, "fetch", elapsed, "no answer from " + url))
       }
       match drv_git_fetch_locked_revs(world, ctx, repo, url, dep, rev) {
         Err(e) => return Err(e)
@@ -6175,7 +6291,14 @@ fn drv_git_resolve_checkout(
       unsafe { c_fs_unlock(lk) }
     }
     match mat_res {
-      Err(e) => return Err(e)
+      Err(e) =>
+        match drv_git_older_sparse(world, ctx, url, rev, norm_sub) {
+          Some(c) => {
+            drv_git_replan_failed(world, ctx, url, e)
+            co_raw = c
+          }
+          None => return Err(e)
+        }
       Ok((r, c)) => {
         rev = r
         co_raw = c

@@ -1,0 +1,198 @@
+// Sparse checkouts that older rules made: using one as it is when it cannot be
+// planned again, and not asking a remote that gives no answer on every build.
+
+///|
+/// The seal of the sparse checkout of `rev` when it holds `norm_sub` under any
+/// rules, manifest included; otherwise "".
+fn drv_git_older_seal(world : World, ctx : DrvGitCtx, rev : String, norm_sub : String) -> String {
+  let co_sp = ctx.git_root + "/sparse/" + rev
+  if drv_lstat_kind(co_sp) != 2 || drv_lstat_kind(co_sp + ".ro") != 1 {
+    return ""
+  }
+  match fs_read(world, co_sp + ".ro") {
+    Ok(seal) if drv_git_seal_rules(seal, norm_sub) >= 0 &&
+      drv_git_co_has_manifest(world, ctx.canon_memo, co_sp, norm_sub) is Ok(true) => seal
+    _ => ""
+  }
+}
+
+///|
+/// The sparse checkout of `rev` that older rules made for `norm_sub`, for when
+/// it cannot be planned again (no mirror and no network, a cache that cannot be
+/// written). What it built before must go on building. The rest of the command
+/// takes its packages as they are, so nothing is tried twice.
+fn drv_git_older_sparse(
+  world : World,
+  ctx : DrvGitCtx,
+  url : String,
+  rev : String,
+  norm_sub : String,
+) -> Option[String] {
+  let seal = drv_git_older_seal(world, ctx, rev, norm_sub)
+  if seal.length() == 0 {
+    return None
+  }
+  let co_sp = ctx.git_root + "/sparse/" + rev
+  match drv_git_seal_add(seal, drv_git_seal_dirs(seal)) {
+    Ok(t) => ctx.co_seal_memo.set(co_sp, t)
+    Err(_) => ()
+  }
+  drv_git_older_note(world, url, rev)
+  Some(co_sp)
+}
+
+///|
+/// The commits `drv_git_older_note` named in this process, which may load the
+/// workspace more than once.
+let DRV_GIT_OLDER_TOLD : Mutex[Map[String, Bool]] = Mutex::new(Map::new())
+
+///|
+/// One line on stderr for each commit whose older checkout is used as it is; none
+/// under `--json`.
+fn drv_git_older_note(world : World, url : String, rev : String) -> Unit {
+  for arg in drv_cli_args(world) {
+    if arg == "--json" {
+      return
+    }
+    if arg == "--" {
+      break
+    }
+  }
+  let told = DRV_GIT_OLDER_TOLD.with_lock(fn(m : Map[String, Bool]) -> Bool {
+    let seen = m.contains(rev)
+    m.set(rev, true)
+    seen
+  })
+  if !told {
+    io_eprintln(
+      world,
+      "note: commit " + slice_str(rev, 0, 12) + " of " + url +
+        " was checked out by an earlier pionc, may lack files, and could not be checked again; " +
+        "used as it is. To try again: `pionc fetch` with network access and PION_GIT_REPLAN_RETRY_MS=0",
+    )
+  }
+}
+
+///|
+/// What the key of a C object says about the git checkouts its compile can see:
+/// the package in `pkg_dir` and the checkouts `flags` name. A compiler reports the
+/// headers it read, not the ones `__has_include` missed, so an object made next to
+/// an incomplete checkout must not be found once the files are there. "" without a
+/// git checkout, `whole` when nothing can be missing, else the seals.
+fn drv_git_trees_key(world : World, pkg_dir : String, flags : Array[String]) -> String {
+  let mut key = ""
+  let seen : Map[String, Bool] = Map([])
+  let see = fn(text : String, is_pkg : Bool) -> Unit {
+    let t = drv_cstub_norm_seps(text)
+    for kind in ["/checkouts/", "/sparse/"] {
+      let mut at = drv_find_substr(t, kind, 0)
+      while at >= 0 {
+        let start = at + kind.length()
+        let slash = drv_find_substr(t, "/", start)
+        let end = if slash < 0 { t.length() } else { slash }
+        let rev = slice_str(t, start, end)
+        if lock_is_hex_oid(rev) && !seen.contains(rev) {
+          seen.set(rev, true)
+          let root = slice_str(t, if is_pkg { 0 } else { drv_git_flag_path_start(t, at) }, end)
+          let seal = if kind == "/sparse/" { fs_read(world, root + ".ro").unwrap_or("unreadable") } else { "" }
+          let whole = kind == "/checkouts/" ||
+            is_pkg && end < t.length() && drv_git_seal_covers(seal, slice_str(t, end + 1, t.length()))
+          key = key + "|git:" + (if whole { "whole" } else { sha256_hex(rev + "\n" + seal) })
+        }
+        // From the slash on: a cache directory named `sparse` is followed by `/sparse/`.
+        at = drv_find_substr(t, kind, start - 1)
+      }
+    }
+  }
+  see(pkg_dir, true)
+  for flag in flags {
+    see(flag, false)
+  }
+  key
+}
+
+///|
+/// Where the path that holds `at` starts in a compiler flag (`-I/a/b`, `-DX="/a"`).
+fn drv_git_flag_path_start(flag : String, at : Int) -> Int {
+  let first = drv_find_substr(flag, "/", 0)
+  let start = if first < 0 || first > at { at } else { first }
+  if start >= 2 && str_code_at(flag, start - 1) == 58 { start - 2 } else { start }
+}
+
+///|
+/// The part of a git URL that names the machine, or the whole of a local path.
+fn drv_git_url_host(url : String) -> String {
+  let scheme = drv_find_substr(url, "://", 0)
+  let end = if scheme >= 0 {
+    drv_find_substr(url, "/", scheme + 3)
+  } else {
+    drv_find_substr(url, ":", 0)
+  }
+  if end < 0 { url } else { slice_str(url, 0, end) }
+}
+
+///|
+/// `<git_root>/replan/<sha256(key)>` holds the time `key`, a URL or a host, last
+/// failed.
+fn drv_git_replan_stamp(ctx : DrvGitCtx, key : String) -> String {
+  ctx.git_root + "/replan/" + sha256_hex(key)
+}
+
+///|
+/// Whether `key` failed in this command, or within the last ten minutes
+/// (`$PION_GIT_REPLAN_RETRY_MS`). A time in the future does not count.
+fn drv_git_replan_is_put_off(world : World, ctx : DrvGitCtx, key : String) -> Bool {
+  if ctx.fetched.contains("replan\n" + key) {
+    return true
+  }
+  let then = match fs_read(world, drv_git_replan_stamp(ctx, key)) {
+    Ok(t) => drv_parse_nonneg_int64(drv_trim_ws(t), -1L)
+    Err(_) => -1L
+  }
+  let ago = clock_now_ms(world) - then
+  then >= 0L && ago >= 0L && ago < drv_parse_nonneg_int64(drv_env_str(world, "PION_GIT_REPLAN_RETRY_MS"), 600000L)
+}
+
+///|
+fn drv_git_replan_put_off(world : World, ctx : DrvGitCtx, key : String) -> Unit {
+  if ctx.offline {
+    return
+  }
+  ctx.fetched.set("replan\n" + key, true)
+  let _ = fs_mkdir_p(world, ctx.git_root + "/replan")
+  let _ = drv_write_cas_text_atomic(world, drv_git_replan_stamp(ctx, key), clock_now_ms(world).to_string() + "\n")
+}
+
+///|
+/// Puts off what `err` says is out of reach: a machine that does not answer for
+/// all its repositories, any other failure only `url`. Not again while either
+/// is put off: nothing was asked then, and the time must not start anew.
+fn drv_git_replan_failed(world : World, ctx : DrvGitCtx, url : String, err : String) -> Unit {
+  if !drv_git_replan_is_out(world, ctx, url) {
+    drv_git_replan_put_off(world, ctx, if drv_git_is_transient_net_err(err) { drv_git_url_host(url) } else { url })
+  }
+}
+
+///|
+/// Whether `url` or its host is put off.
+fn drv_git_replan_is_out(world : World, ctx : DrvGitCtx, url : String) -> Bool {
+  drv_git_replan_is_put_off(world, ctx, url) || drv_git_replan_is_put_off(world, ctx, drv_git_url_host(url))
+}
+
+///|
+/// Asks the remote for its `HEAD`, for five seconds at most and once, before an
+/// older checkout is planned again from it: a full fetch may take minutes to
+/// give up, and the build can do without.
+fn drv_git_replan_reaches(world : World, ctx : DrvGitCtx, url : String) -> Bool {
+  if drv_git_replan_is_out(world, ctx, url) {
+    return false
+  }
+  let limit = drv_git_timeout_ms(world)
+  match drv_git_timeout(world, ["ls-remote", "--quiet", "--", url, "HEAD"], if limit < 5000L { limit } else { 5000L }) {
+    Ok(_) => true
+    Err(e) => {
+      drv_git_replan_failed(world, ctx, url, e)
+      false
+    }
+  }
+}

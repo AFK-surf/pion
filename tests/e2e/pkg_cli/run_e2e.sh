@@ -1388,6 +1388,7 @@ nat_field f_dep '[link.dep.other]\ncc_flags = ["-DX=1"]'
 nat_field f_dep_prebuilt '[link.dep.other]\nprebuilt = "x"'
 nat_field f_prebuilt "[prebuilt.x.amd64_win]\nurl = \"https://example.com/x.tar.xz\"\nsha256 = \"$(printf '%064d' 0)\""
 nat_field f_test '[link.test]\nc_sources = ["n/f.c"]'
+nat_field f_unknown '[some.table]\nkey = "../shared/flag.h"'
 nat_field f_via_dep '[dependencies]\nn_macro = { path = "../n_macro" }'
 nat_field f_link_file '[link.windows]\nlibs = ["m"]\nobjects = ["n/x.o"]'
 # No file is read for these: only the package itself.
@@ -1422,6 +1423,13 @@ NATREV=$(git -C "$NATREPO" rev-parse HEAD)
 nat_entry 100644 "$(nat_blob x)" pk/odd.pion/x.h
 $G -C "$NATREPO" commit -q -m nat2
 NATREV2=$(git -C "$NATREPO" rev-parse HEAD)
+# Directories that differ only in case: next to n_macro, and two packages.
+git -C "$NATREPO" rm -q --cached pk/odd.pion/x.h
+nat_entry 100644 "$(nat_blob '#define FLAG 9')" pk/N_Macro/n/other.h
+nat_entry 100644 "$(git -C "$NATREPO" rev-parse :pk/p_plain/src/lib.pion)" pk/P_Plain/src/lib.pion
+nat_entry 100644 "$(printf '[package]\nname = "p_twin"\nversion = "0.1.0"\n' | git -C "$NATREPO" hash-object -w --stdin)" pk/P_Plain/pion.toml
+$G -C "$NATREPO" commit -q -m nat3
+NATREV3=$(git -C "$NATREPO" rev-parse HEAD)
 mkdir -p "$W/nat_whole"
 GIT_INDEX_FILE="$W/nat_whole.idx" git --git-dir "$NATREPO/.git" --work-tree "$W/nat_whole" checkout -q "$NATREV" -- .
 
@@ -1515,12 +1523,242 @@ for NAT in "w_link_dir $NATREV" "w_link_pion $NATREV" "w_link_pure $NATREV" "n_m
   [ ! -e "$W/cache_$NAT/git/sparse/$NAT_REV" ] || fail "$NAT must take the whole commit"
   [ -f "$W/cache_$NAT/git/checkouts/$NAT_REV/pk/onlypion/pion.toml" ] || fail "$NAT: whole checkout is incomplete"
 done
+# Two directories that differ only in case are never mixed: an error where the file system makes them one.
+nat_twin() { # nat_twin <name> <text of the error>
+  if PION_CACHE_DIR="$W/cache_twin_$1" "$PIONC" fetch "$W/nat_twin_$1" > "$W/twin.out" 2>&1; then
+    [ ! -e "$W/NAT_MONO" ] || fail "$1: mixed two directories: $(cat "$W/twin.out")"
+  else
+    [ -e "$W/NAT_MONO" ] || fail "$1: fails on a case-sensitive file system: $(cat "$W/twin.out")"
+    grep -q "$2" "$W/twin.out" || fail "$1: another error: $(cat "$W/twin.out")"
+  fi
+}
+(W="$W/twin"; nat_app n_macro "$NATREV3")
+mv "$W/twin/nat_n_macro" "$W/nat_twin_native"
+nat_twin native '`pk/N_Macro` and `pk/n_macro` differ only in case'
+(W="$W/twin"; nat_app p_plain "$NATREV3")
+mv "$W/twin/nat_p_plain" "$W/nat_twin_pure"
+nat_twin_app() {
+  printf '[package]\nname = "app"\nversion = "0.1.0"\n[dependencies]\np_plain = { git = "%s", rev = "%s", subdir = "pk/p_plain" }\np_twin = { git = "%s", rev = "%s", subdir = "pk/P_Plain" }\n' \
+    "$NATREPO" "$NATREV3" "$NATREPO" "$NATREV3"
+}
+nat_twin_app > "$W/nat_twin_pure/pion.toml"
+nat_twin pure 'differ only in case'
 # A native package joins a sparse checkout that a pure one made: the rest of the commit is added.
 nat_app n_walk
 cp -R "$W/cache_p_plain" "$W/cache_joined"
 OUT=$(PION_CACHE_DIR="$W/cache_joined" "$PIONC" run "$W/nat_n_walk")
 [ "$OUT" = 1 ] || fail "n_walk next to a pure package expected 1, got: $OUT"
 python3 "$W/nat_same.py" "$W/nat_whole" "$W/cache_joined/git/sparse/$NATREV" pk/n_walk pk/p_plain || fail "joined checkout differs from the whole one"
+
+# `fetch --json` says which package, file and line made it take the whole commit.
+ROOTREPO="$W/why_mono"
+mkdir -p "$ROOTREPO/src" "$ROOTREPO/pk/w_root/src"
+printf '[package]\nname = "rootp"\nversion = "0.1.0"\n' > "$ROOTREPO/pion.toml"
+printf 'pub fn r() -> Int { 1 }\n' > "$ROOTREPO/src/lib.pion"
+printf '[package]\nname = "w_root"\nversion = "0.1.0"\n[dependencies]\n# "../.."\nrootp = { path = "../.." }\n' > "$ROOTREPO/pk/w_root/pion.toml"
+printf 'pub fn pkg_val() -> Int { 1 }\n' > "$ROOTREPO/pk/w_root/src/lib.pion"
+$G -C "$ROOTREPO" init -q
+$G -C "$ROOTREPO" add .
+$G -C "$ROOTREPO" commit -q -m root1
+ROOTREV=$(git -C "$ROOTREPO" rev-parse HEAD)
+(NATREPO="$ROOTREPO"; nat_app w_root "$ROOTREV")
+PION_CACHE_DIR="$W/cache_w_root" "$PIONC" fetch --json "$W/nat_w_root" > "$W/nat_w_root.out" || fail "w_root: $(cat "$W/nat_w_root.out")"
+cp "$W/nat.json" "$W/nat_odd.out"
+cat > "$W/why.py" <<'PY'
+import json, sys
+for path in sys.argv[1:]:
+    j = json.load(open(path))
+    for g in j["git"]:
+        assert ("full_checkout" in g) == ("/checkouts/" in g.get("dir", "").replace("\\", "/")), (path, g)
+        w = g.get("full_checkout")
+        if w:
+            print(g["name"], w.get("package", "-"), w.get("file", "-"), w.get("line", "-"), w["form"], sep="|")
+PY
+set --
+for NAT in $NAT_FIELDS p_plain p_libs p_link odd w_link_dir w_link_pion w_link_pure w_root; do set -- "$@" "$W/nat_$NAT.out"; done
+python3 "$W/why.py" "$@" | tr -d '\r' > "$W/why.out" || fail "fetch --json full_checkout: bad output"
+cat > "$W/why.want" <<'WHY'
+n_macro|-|pk/odd.pion|-|directory named like a Pion file, next to native code
+w_link_dir|-|pk/w_link_dir/n/dir|-|symlink to `../../shared`
+w_link_pion|-|pk/w_link_pion/n/lib.pion|-|symlink to `../../onlypion/src/lib.pion`
+w_link_pure|-|pk/w_link_pure/n/flag.h|-|symlink to `../../shared/flag.h`
+w_root|pk/w_root|pk/w_root/pion.toml|6|path dependency `rootp` on the repository root
+WHY
+diff "$W/why.want" "$W/why.out" || fail "fetch --json gives another reason for a full checkout"
+
+# The reason is only a message: without a readable one it is unknown, and `fetch` works as before.
+WHY_FILE="$W/cache_w_root/git/checkouts/$ROOTREV.why"
+[ -f "$WHY_FILE" ] || fail "no reason file next to checkouts/<rev>"
+cp "$WHY_FILE" "$W/why.good"
+# Without --json: one line on stderr.
+PION_CACHE_DIR="$W/cache_w_root" "$PIONC" fetch --locked --offline "$W/nat_w_root" 2> "$W/why.err" > /dev/null || fail "plain fetch failed"
+[ "$(grep -c 'note: whole commit' "$W/why.err")" = 1 ] || fail "plain fetch: $(cat "$W/why.err")"
+grep -Fq "pk/w_root/pion.toml:6:" "$W/why.err" || fail "plain fetch names no line: $(cat "$W/why.err")"
+for bad in missing empty cut garbage directory; do
+  rm -rf "$WHY_FILE"
+  case "$bad" in
+    missing) ;;
+    empty) : > "$WHY_FILE" ;;
+    cut) head -n 5 "$W/why.good" > "$WHY_FILE" ;;
+    garbage) printf '\000\377\n\n\nx' > "$WHY_FILE" ;;
+    directory) mkdir "$WHY_FILE" ;;
+  esac
+  PION_CACHE_DIR="$W/cache_w_root" "$PIONC" fetch --json --locked --offline "$W/nat_w_root" > "$W/bad.json" || fail "fetch fails on a $bad reason file"
+  [ "$(python3 "$W/why.py" "$W/bad.json" | tr -d '\r')" = "w_root|-|-|-|unknown" ] || fail "$bad reason file: $(cat "$W/bad.json")"
+done
+# One that cannot be written does not stop the checkout either.
+mkdir -p "$W/cache_why_ro/git/checkouts/$ROOTREV.why/x"
+PION_CACHE_DIR="$W/cache_why_ro" "$PIONC" fetch --json "$W/nat_w_root" > "$W/bad.json" || fail "fetch fails when it cannot write the reason"
+[ "$(python3 "$W/why.py" "$W/bad.json" | tr -d '\r')" = "w_root|-|-|-|unknown" ] || fail "unwritable reason file: $(cat "$W/bad.json")"
+# `cache prune` takes the reason with its checkout, and one left without a checkout.
+C_WHY="$W/cache_w_link_pure/git/checkouts"
+[ -f "$C_WHY/$NATREV.why" ] || fail "no reason file for w_link_pure"
+cp "$W/why.good" "$C_WHY/0123456789012345678901234567890123456789.why"
+PION_CACHE_DIR="$W/cache_w_link_pure" PION_GIT_PRUNE_GRACE_MS=0 "$PIONC" cache prune --git-max-mb 0 --json > /dev/null
+[ ! -e "$C_WHY/$NATREV" ] || fail "cache prune kept checkouts/<rev>"
+[ ! -e "$C_WHY/$NATREV.why" ] || fail "cache prune kept the reason of a removed checkout"
+[ ! -e "$C_WHY/0123456789012345678901234567890123456789.why" ] || fail "cache prune kept a reason without a checkout"
+
+# A sparse checkout made under older rules (its seal has only `sub:` lines) is planned again.
+older() { # older <cache> <pkg>: turn sparse/<rev>.ro into what an older compiler wrote
+  printf 'sub:pk/%s\n' "$2" > "$1/git/sparse/$NATREV.ro"
+}
+if [ -n "$NAT_ASM" ]; then
+  # The package's own directory, without the file its `.incbin` reads.
+  C_OLD="$W/cache_older_incbin"
+  mkdir -p "$C_OLD/git/sparse/$NATREV/pk"
+  cp -R "$W/cache_n_incbin/git/repos-v2" "$C_OLD/git/"
+  cp -R "$NATREPO/pk/n_incbin" "$C_OLD/git/sparse/$NATREV/pk/"
+  older "$C_OLD" n_incbin
+  OUT=$(PION_CACHE_DIR="$C_OLD" "$PIONC" run --locked --offline "$W/nat_n_incbin") || fail "older sparse checkout without its .incbin file still does not build"
+  [ "$OUT" = 7 ] || fail "older sparse checkout expected 7, got: $OUT"
+fi
+C_OLD="$W/cache_n_macro_old"
+nat_app n_macro
+PION_CACHE_DIR="$C_OLD" "$PIONC" fetch "$W/nat_n_macro" > /dev/null || fail "n_macro: fetch failed"
+SP_OLD="$C_OLD/git/sparse/$NATREV"
+grep -qx 'scan[0-9]*:pk/n_macro' "$SP_OLD.ro" || fail "seal names no rules version: $(cat "$SP_OLD.ro")"
+cp "$SP_OLD.ro" "$W/seal.new"
+# A file the new rules add is merged in; after that no git command runs.
+older "$C_OLD" n_macro
+rm -f "$SP_OLD/pk/shared/flag.h"
+PION_CACHE_DIR="$C_OLD" "$PIONC" fetch --locked --offline "$W/nat_n_macro" > /dev/null || fail "older sparse checkout is not planned again"
+python3 "$W/nat_same.py" "$W/nat_whole" "$SP_OLD" pk/n_macro || fail "planning again did not add the missing file"
+cmp "$SP_OLD.ro" "$W/seal.new" || fail "planning again left the older seal"
+mkdir -p "$W/no_git"
+printf '#!/bin/sh\necho "$*" >> "%s"\nexit 1\n' "$W/no_git.log" > "$W/no_git/git"
+chmod +x "$W/no_git/git"
+: > "$W/no_git.log"
+PATH="$W/no_git:$PATH" PION_CACHE_DIR="$C_OLD" "$PIONC" fetch --locked "$W/nat_n_macro" > /dev/null || fail "warm fetch failed"
+[ ! -s "$W/no_git.log" ] || fail "a current seal still ran git: $(cat "$W/no_git.log")"
+# What cannot be planned again is used as it is: no mirror offline, no mirror and no remote, git failing.
+older "$C_OLD" n_macro
+cp "$SP_OLD.ro" "$W/seal.old"
+PATH="$W/no_git:$PATH" PION_CACHE_DIR="$C_OLD" "$PIONC" fetch --locked "$W/nat_n_macro" > /dev/null || fail "older sparse checkout unusable when git fails"
+mv "$C_OLD/git/repos-v2" "$W/older_mirrors"
+OUT=$(PION_CACHE_DIR="$C_OLD" "$PIONC" run --locked --offline "$W/nat_n_macro" -- --json 2> "$W/older.err") || fail "older sparse checkout unusable offline without a mirror"
+[ "$(grep -c "note: commit $(printf %.12s "$NATREV") of .*PION_GIT_REPLAN_RETRY_MS=0" "$W/older.err")" = 1 ] || fail "expected one note about the older checkout: $(cat "$W/older.err")"
+PION_CACHE_DIR="$C_OLD" "$PIONC" fetch --json --locked --offline "$W/nat_n_macro" 2> "$W/older.err" > /dev/null || fail "older sparse checkout unusable under --json"
+[ ! -s "$W/older.err" ] || fail "--json wrote to stderr: $(cat "$W/older.err")"
+[ "$OUT" = 1 ] || fail "older sparse checkout offline expected 1, got: $OUT"
+mv "$NATREPO" "$NATREPO.away"
+OUT=$(PION_CACHE_DIR="$C_OLD" "$PIONC" run --locked "$W/nat_n_macro") || fail "older sparse checkout unusable without its remote"
+[ "$OUT" = 1 ] || fail "older sparse checkout without its remote expected 1, got: $OUT"
+cmp "$SP_OLD.ro" "$W/seal.old" || fail "a checkout that was not planned again got a new seal"
+# A remote that failed is not asked again on every build, only after a while.
+: > "$W/no_git.log"
+PATH="$W/no_git:$PATH" PION_CACHE_DIR="$C_OLD" "$PIONC" fetch --locked "$W/nat_n_macro" > /dev/null || fail "older sparse checkout unusable after its remote failed"
+[ ! -s "$W/no_git.log" ] || fail "a remote that just failed was asked again: $(cat "$W/no_git.log")"
+PATH="$W/no_git:$PATH" PION_GIT_REPLAN_RETRY_MS=0 PION_CACHE_DIR="$C_OLD" "$PIONC" fetch --locked "$W/nat_n_macro" > /dev/null || fail "older sparse checkout unusable when its remote is asked again"
+[ "$(grep -c 'ls-remote' "$W/no_git.log")" = 1 ] || fail "expected one question to the remote: $(cat "$W/no_git.log")"
+! grep -q ' fetch ' "$W/no_git.log" || fail "fetched from a remote that does not answer: $(cat "$W/no_git.log")"
+mv "$NATREPO.away" "$NATREPO"
+PION_GIT_REPLAN_RETRY_MS=0 PION_CACHE_DIR="$C_OLD" "$PIONC" fetch --locked "$W/nat_n_macro" > /dev/null || fail "older sparse checkout is not planned again once its remote is back"
+PION_CACHE_DIR="$C_OLD" "$PIONC" fetch --locked "$W/nat_n_macro" 2> "$W/older.err" > /dev/null || fail "fetch after planning again failed"
+cmp "$SP_OLD.ro" "$W/seal.new" || fail "the remote is back, the older seal stayed"
+[ ! -s "$W/older.err" ] || fail "a note about a checkout that is no longer older: $(cat "$W/older.err")"
+
+# A C object made while a header was missing is not used once it is there: `__has_include` leaves no trace of a miss.
+# The second git cache has the name of one of its own directories.
+printf 'import "n_walk"\ntest "probe" { assert(n_walk::pkg_val() == 1, "made without the header") }\n' > "$W/nat_n_walk/src/main_test.pion"
+for GIT_DIR_NAME in git sparse; do
+  C_OLD="$W/cache_older_probe_$GIT_DIR_NAME"
+  SP_OLD="$C_OLD/$GIT_DIR_NAME/sparse/$NATREV"
+  mkdir -p "$C_OLD"
+  cp -R "$W/cache_n_walk/git" "$C_OLD/$GIT_DIR_NAME"
+  rm -f "$SP_OLD/pk/shared/flag.h"
+  printf 'sub:pk/n_walk\n' > "$SP_OLD.ro"
+  mv "$C_OLD/$GIT_DIR_NAME/repos-v2" "$W/probe_mirrors"
+  OUT=$(PION_CACHE_DIR="$C_OLD" PION_GIT_CACHE_DIR="$C_OLD/$GIT_DIR_NAME" "$PIONC" run --locked --offline "$W/nat_n_walk") || fail "older checkout without a header does not build"
+  [ "$OUT" = 0 ] || fail "older checkout without the header expected 0, got: $OUT"
+  ! PION_CACHE_DIR="$C_OLD" PION_GIT_CACHE_DIR="$C_OLD/$GIT_DIR_NAME" "$PIONC" test --locked --offline "$W/nat_n_walk" > "$W/probe.out" 2>&1 || fail "the test passes without the header"
+  grep -q 'made without the header' "$W/probe.out" || fail "the test fails for another reason: $(cat "$W/probe.out")"
+  [ -n "$(ls "$C_OLD/obj" | grep '^cstub_dep_')" ] || fail "the object made without the header was not cached: this tests nothing"
+  rm -rf "$C_OLD/$GIT_DIR_NAME/repos-v2" # holds a lock file by now
+  mv "$W/probe_mirrors" "$C_OLD/$GIT_DIR_NAME/repos-v2"
+  OUT=$(PION_CACHE_DIR="$C_OLD" PION_GIT_CACHE_DIR="$C_OLD/$GIT_DIR_NAME" "$PIONC" run --locked --offline "$W/nat_n_walk") || fail "build after the header was added failed"
+  [ "$OUT" = 1 ] || fail "the header is there, the program still has the object made without it: $OUT"
+  PION_CACHE_DIR="$C_OLD" PION_GIT_CACHE_DIR="$C_OLD/$GIT_DIR_NAME" "$PIONC" test --locked --offline "$W/nat_n_walk" > "$W/probe.out" 2>&1 || fail "the header is there, the test still has the object made without it: $(cat "$W/probe.out")"
+  python3 "$W/nat_same.py" "$W/nat_whole" "$SP_OLD" pk/n_walk || fail "n_walk: the header was not added"
+done
+
+# A remote that answers the question and then fails to send the commit: without an answer its host is
+# left alone, after any other failure only that URL.
+mkdir -p "$W/git_sends"
+cat > "$W/git_sends/git" <<EOF
+#!/bin/sh
+case " \$* " in
+  *" ls-remote "*) echo ls-remote >> "$W/git_sends.log"; exit 0 ;;
+  *" fetch "*) echo fetch >> "$W/git_sends.log"; echo "fatal: unable to access: \$SENDS_ERR" >&2; exit 128 ;;
+esac
+exec "$(command -v git)" "\$@"
+EOF
+chmod +x "$W/git_sends/git"
+cp -R "$W/nat_n_macro" "$W/nat_sends"
+for f in pion.toml pion.lock; do
+  sed "s|$NATREPO|https://git.invalid/a/b.git|" "$W/nat_n_macro/$f" > "$W/nat_sends/$f"
+done
+put_off() { # put_off <git's error> <what is left alone>
+  C_OLD="$W/cache_sends"
+  rm -rf "$C_OLD"
+  mkdir -p "$C_OLD"
+  cp -R "$W/cache_n_macro_old/git" "$C_OLD/"
+  rm -rf "$C_OLD/git/repos-v2" "$C_OLD/git/replan"
+  older "$C_OLD" n_macro
+  : > "$W/git_sends.log"
+  for _ in 1 2; do
+    SENDS_ERR="$1" PION_GIT_RETRY_BACKOFF_MS=0 PATH="$W/git_sends:$PATH" PION_CACHE_DIR="$C_OLD" "$PIONC" fetch --locked "$W/nat_sends" > /dev/null || fail "older checkout unusable after: $1"
+  done
+  grep -q fetch "$W/git_sends.log" || fail "nothing was fetched: this tests nothing"
+  [ "$(grep -c ls-remote "$W/git_sends.log")" = 1 ] || fail "asked again after: $1"
+  WANT=$(python3 -c 'import hashlib, sys; print(hashlib.sha256(sys.argv[1].encode()).hexdigest())' "$2")
+  [ "$(ls "$C_OLD/git/replan")" = "$WANT" ] || fail "expected only $2 to be left alone after: $1"
+}
+put_off "Operation too slow. Less than 1000 bytes/sec transferred the last 30 seconds" https://git.invalid
+put_off "The requested URL returned error: 404" https://git.invalid/a/b.git
+put_off "Authentication failed" https://git.invalid/a/b.git
+
+# In one command an older package is used as it is and another one is added to the same checkout:
+# only the added one gets the current rules in the seal.
+C_OLD="$W/cache_older_two"
+SP_OLD="$C_OLD/git/sparse/$NATREV"
+mkdir -p "$C_OLD" "$W/nat_two/src" "$W/git_two"
+cp -R "$W/cache_n_macro_old/git" "$C_OLD/"
+older "$C_OLD" n_macro
+{
+  sed '/^\[native\]/,$d' "$W/nat_n_macro/pion.toml"
+  printf 'p_plain = { git = "%s", rev = "%s", subdir = "pk/p_plain" }\n[native]\nallow_deps = ["n_macro"]\n' "$NATREPO" "$NATREV"
+} > "$W/nat_two/pion.toml"
+cp "$W/nat_n_macro/src/main.pion" "$W/nat_two/src/"
+# Git that cannot check out all of a commit, with or without its Pion files.
+printf '#!/bin/sh\ncase " $* " in *" -- . "*) echo refused >> "%s"; exit 1 ;; esac\nexec "%s" "$@"\n' "$W/git_two.log" "$(command -v git)" > "$W/git_two/git"
+chmod +x "$W/git_two/git"
+PATH="$W/git_two:$PATH" PION_CACHE_DIR="$C_OLD" "$PIONC" fetch "$W/nat_two" 2> "$W/older.err" > /dev/null || fail "older package next to an added one: $(cat "$W/older.err")"
+[ -s "$W/git_two.log" ] || fail "the older package was not planned again: this tests nothing"
+[ "$(grep -c '^note: commit' "$W/older.err")" = 1 ] || fail "expected one note for the older package: $(cat "$W/older.err")"
+grep -qx 'scan[0-9]*:pk/p_plain' "$SP_OLD.ro" || fail "the added package has no rules version: $(cat "$SP_OLD.ro")"
+grep -qx 'sub:pk/n_macro' "$SP_OLD.ro" || fail "the older package left the seal: $(cat "$SP_OLD.ro")"
+! grep -q 'scan[0-9]*:pk/n_macro' "$SP_OLD.ro" || fail "the older package was sealed as current: $(cat "$SP_OLD.ro")"
 
 # 3c. Dual-package shared header resolving distinct -I cfg.h -> distinct external headers with ancestor .gitattributes
 DUALREPO="$W/dual_mono"

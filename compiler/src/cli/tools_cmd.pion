@@ -407,6 +407,23 @@ fn drv_run_doc_cmd(
 }
 
 ///|
+/// One line on stderr for a commit taken whole although the lock asks only for
+/// a directory of it.
+fn drv_git_why_note(world : World, e : LockEntry, why : Option[DrvGitFullWhy]) -> Unit {
+  if pkg_normalize_subdir(e.subdir).length() == 0 {
+    return
+  }
+  let cause = match why {
+    None => "unknown reason"
+    Some(w) => {
+      let at = if w.file.length() > 0 { w.file } else { w.pkg }
+      (if at.length() == 0 { "" } else if w.line > 0 { at + ":" + w.line.to_string() + ": " } else { at + ": " }) + w.form
+    }
+  }
+  io_eprintln(world, "note: whole commit " + slice_str(e.rev, 0, 12) + " of " + e.git + " checked out: " + cause)
+}
+
+///|
 /// `pionc fetch [dir]`: resolves every git dependency of the workspace into the
 /// shared git cache and writes/verifies `pion.lock`; prints a JSON summary.
 /// A failure is an `{"ok":false,...}` object on stdout under `--json`, the
@@ -474,6 +491,7 @@ fn drv_run_fetch_cmd(
     i = i + 1
   }
   sb.write_string("],\"git\":[")
+  let told : Map[String, Bool] = Map([])
   i = 0
   while i < ws.lock.length() {
     let e = ws.lock[i]
@@ -490,12 +508,26 @@ fn drv_run_fetch_cmd(
     sb.write_string(json_quote(e.rev))
     sb.write_string(",\"subdir\":")
     sb.write_string(json_quote(e.subdir))
-    if i < ws.lock_dirs.length() {
-      // A cold run can hold one commit both as a sparse and as a full
-      // checkout: name the one `packages` names.
-      let sid = pkg_source_id_git(e.git, e.rev, e.subdir, lock_entry_pkg_name(e))
+    // `packages` first: a cold run can hold one commit both as a sparse and as
+    // a full checkout, and a member can reach through another package an entry
+    // that only another member asks for by itself.
+    let sid = pkg_source_id_git(e.git, e.rev, e.subdir, lock_entry_pkg_name(e))
+    let dir = match git_dirs.get(sid) {
+      Some(d) => d
+      None => if i < ws.lock_dirs.length() { ws.lock_dirs[i] } else { "" }
+    }
+    if dir.length() > 0 {
       sb.write_string(",\"dir\":")
-      sb.write_string(json_quote(git_dirs.get(sid).unwrap_or(ws.lock_dirs[i])))
+      sb.write_string(json_quote(dir))
+      if drv_find_substr(drv_normalize_path(dir) + "/", "/checkouts/" + e.rev + "/", 0) >= 0 {
+        let why = drv_git_read_why(world, ws.git_root, e.rev)
+        sb.write_string(",\"full_checkout\":")
+        sb.write_string(drv_git_why_json(why))
+        if !as_json && !told.contains(e.rev) {
+          told.set(e.rev, true)
+          drv_git_why_note(world, e, why)
+        }
+      }
     }
     sb.write_string("}")
     i = i + 1
@@ -8729,9 +8761,11 @@ fn drv_is_pion_git_checkout_entry(e : String) -> Bool {
   rest.length() == 0 ||
   rest == ".ro" ||
   rest == ".used" ||
+  rest == ".why" ||
   rest == ".flock" ||
   rest == ".lock" ||
   drv_starts_with(rest, ".tmp.") ||
   drv_starts_with(rest, ".ro.tmp.") ||
-  drv_starts_with(rest, ".used.tmp.")
+  drv_starts_with(rest, ".used.tmp.") ||
+  drv_starts_with(rest, ".why.tmp.")
 }

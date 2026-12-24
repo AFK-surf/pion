@@ -2401,6 +2401,9 @@ for p in j["packages"]:
     if p["source"] == "git":
         assert git[p["name"]]["dir"] == p["dir"], (label, p, git[p["name"]])
 kind = {n: "sparse" if "/sparse/" in git[n]["dir"].replace("\\", "/") else "full" for n in want.split()}
+for n in want.split():
+    why = {"form": "package at the repository root"} if kind[n] == "full" else None
+    assert git[n].get("full_checkout") == why, (label, n, git[n])
 if label == "root, cold":
     assert kind == {"inner": "sparse", "other": "sparse", "part": "sparse", "twin": "full", "whole": "full"}, kind
 PY
@@ -2418,6 +2421,49 @@ PY
       '1:{"ok":false,'*"is unavailable in local mirrors"*) ;;
       *) echo "FAIL: fetch --locked --offline with an empty cache in $d: rc=$rc $msg" >&2; exit 1 ;;
     esac
+  done
+  # Members that pin one package at two commits: `a` reaches `q` at v1 only
+  # through `p`, the lock has it because of `b`. No member uses `r`.
+  fd_pkg "$fd/pq/p" p
+  fd_pkg "$fd/pq/q" q
+  fd_pkg "$fd/pq/r" r
+  printf '\n[dependencies]\nq = { path = "../q" }\n' >> "$fd/pq/p/pion.toml"
+  fd_commit "$fd/pq" > /dev/null
+  git -C "$fd/pq" tag v1
+  echo 'v2' > "$fd/pq/q/scripts/run.txt"
+  git -C "$fd/pq" -c user.name="pion-test" -c user.email="pion-test@example.com" commit -q -am v2
+  git -C "$fd/pq" tag v2
+  fdv="$fd/ws2"
+  mkdir -p "$fdv"
+  printf '[workspace]\nmembers = ["a", "b", "c"]\n\n[workspace.dependencies]\nr = { git = "file://%s", tag = "v2", subdir = "r" }\n' "$fd/pq" > "$fdv/pion.toml"
+  for m in a:p:v1 b:q:v1 c:q:v2; do
+    dep=${m#*:}
+    m=${m%%:*}
+    mkdir -p "$fdv/$m/src"
+    printf '[package]\nname = "%s"\nversion = "0.1.0"\n\n[dependencies]\n%s = { git = "file://%s", tag = "%s", subdir = "%s" }\n' \
+      "$m" "${dep%:*}" "$fd/pq" "${dep#*:}" "${dep%:*}" | wf > "$fdv/$m/pion.toml"
+    echo 'pub fn value() -> Int { 1 }' | wf > "$fdv/$m/src/lib.pion"
+  done
+  for d in "$fdv" "$fdv/a"; do
+    PION_CACHE_DIR="$fd/cache5" "$PIONC" fetch --json "$d" > "$fd/out.json" || {
+      echo "FAIL: fetch --json with two versions of one package in $d: $(cat "$fd/out.json")" >&2
+      exit 1
+    }
+    python3 - "$d" "$fd/out.json" "$fdv" <<'PY'
+import json, os, sys
+d, out, root = sys.argv[1:4]
+j = json.load(open(out))
+dirs = {(g["name"], g["ref"].split("=")[-1].split(":")[-1]): g.get("dir") for g in j["git"]}
+assert sorted(dirs) == [("p", "v1"), ("q", "v1"), ("q", "v2"), ("r", "v2")], j
+for only_root in ("q", "r"):
+    assert (dirs[only_root, "v2"] is None) == (d != root), (d, dirs)
+for (name, tag), where in dirs.items():
+    if where:
+        want = ["v2"] if (name, tag) == ("q", "v2") else ["run", name]
+        assert open(os.path.join(where, "scripts/run.txt")).read().split() == want, (d, name, tag, where)
+        assert name == "r" or any(p["dir"] == where for p in j["packages"]), (d, name, tag, j)
+assert dirs["p", "v1"] and dirs["q", "v1"], (d, dirs)
+PY
   done
 }
 
