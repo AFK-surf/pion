@@ -2192,14 +2192,15 @@ fn pir_emit_tuple_match_elems(
 /// the first seen), those slots and their count, or `("", [], 0)` below
 /// `PIR_STRUCT_COPY_MIN` slots (Wasm32: one more, so 2..4-slot structs keep the
 /// box call). Flat-array element views and flat-scalarized fields are not
-/// slot-layout objects; live type params keep the per-slot path.
+/// slot-layout objects; live type params keep the per-slot path. An inline
+/// `Option[8B]` field counts once and is copied as its two words.
 fn pir_struct_update_copy_slots(
   pe : PirEmit, sinfo : StructInfo, fields : Array[LExpr], ty : Ty,
 ) -> (String, Array[Bool], Int) {
   let g = pe.g
   let n = sinfo.field_names.length()
   let min_copy = if g.target_wasm { PIR_STRUCT_COPY_MIN + 1 } else { PIR_STRUCT_COPY_MIN }
-  if n < min_copy || fields.length() != n || g.live_tparams.length() > 0 || qbe_struct_has_inline_field(g, sinfo) { return ("", [], 0) }
+  if n < min_copy || fields.length() != n || g.live_tparams.length() > 0 { return ("", [], 0) }
   let ty_s = ty_to_string(ty)
   let src : Array[String] = []
   let cands : Array[String] = []
@@ -2250,7 +2251,7 @@ fn pir_struct_update_copy_slots(
 let PIR_STRUCT_COPY_MIN : Int = 4
 
 ///|
-/// Copied slots from which one `memcpy` / `memory.copy` beats raw slot copies.
+/// Copied 8-byte slots from which one `memcpy` / `memory.copy` beats raw slot copies.
 let PIR_STRUCT_MEMCPY_MIN : Int = 11
 
 ///| Emits/probes deduplicated static immortal `$__pion_imm_<pkg><hash8>_hdr` for constant non-packed `val struct`.
@@ -2388,13 +2389,19 @@ fn pir_emit_heap_struct_moving(
     let new_reg = pir_coerce_borrowed(pe, pir_emit_expr_borrowed(pe, fields[diff_i], bt), sinfo.field_tys[diff_i], bt)
     return qval(pir_emit_val_struct_noop_update(pe, sinfo, ty, ub_reg, diff_i, new_reg, false, ub_temps, bt), ty)
   }
+  let mut copy_words = n_copy
   let mut i = 0
   while i < n_fields {
     let fty = sinfo.field_tys[i]
     if has_inline {
       match inlines[i] {
         Some(inner) => {
-          opt_pairs.push(pir_eval_inline_opt8(pe, fields[i], inner))
+          if ub.length() > 0 && ucopy[i] {
+            opt_pairs.push(("", ""))
+            copy_words = copy_words + 1
+          } else {
+            opt_pairs.push(pir_eval_inline_opt8(pe, fields[i], inner))
+          }
           vals.push("")
           drop_tys.push(TInt)
           i = i + 1
@@ -2487,7 +2494,7 @@ fn pir_emit_heap_struct_moving(
     return qval(obj, ty)
   }
   pir_emit_alloc_uninit(g, obj, payload_sz, 4, drop_arg, if g.prof_sites { if sinfo.decl.is_val { "alloc:val_struct" } else { "alloc:struct" } } else { "" })
-  if n_copy >= PIR_STRUCT_MEMCPY_MIN {
+  if copy_words >= PIR_STRUCT_MEMCPY_MIN {
     if g.target_wasm {
       qbe_emit(g, "blit " + ub_reg + ", " + obj + ", " + payload_sz.to_string())
     } else {
@@ -2497,23 +2504,30 @@ fn pir_emit_heap_struct_moving(
     // Raw 8-byte slot copies after the allocation: nothing live across the call.
     i = 0
     while i < n_fields {
-      if vals[i].length() == 0 {
-        let t = qbe_tmp(g)
-        qbe_emit3(g, t, " =l loadl ", pir_off_ptr(g, ub_reg, i * 8))
-        qbe_emit4(g, "storel ", t, ", ", pir_off_ptr(g, obj, i * 8))
-        vals[i] = t
+      if ucopy[i] {
+        let off = if has_inline { offs[i] } else { i * 8 }
+        if has_inline && inlines[i] is Some(_) {
+          qbe_emit_words_copy(g, pir_off_ptr(g, obj, off), pir_off_ptr(g, ub_reg, off), 2)
+        } else {
+          let t = qbe_tmp(g)
+          qbe_emit3(g, t, " =l loadl ", pir_off_ptr(g, ub_reg, off))
+          qbe_emit4(g, "storel ", t, ", ", pir_off_ptr(g, obj, off))
+          vals[i] = t
+        }
       }
       i = i + 1
     }
   }
   i = 0
   while i < n_fields {
-    let off = if has_inline { offs[i] } else { i * 8 }
-    if has_inline && inlines[i] is Some(_) {
-      qbe_emit4(g, "storel ", opt_pairs[i].0, ", ", pir_off_ptr(g, obj, off))
-      qbe_emit4(g, "storel ", opt_pairs[i].1, ", ", pir_off_ptr(g, obj, off + 8))
-    } else if ub.length() == 0 || !ucopy[i] {
-      qbe_store_heap_slot(g, vals[i], pir_off_ptr(g, obj, off), sinfo.field_tys[i])
+    if ub.length() == 0 || !ucopy[i] {
+      let off = if has_inline { offs[i] } else { i * 8 }
+      if has_inline && inlines[i] is Some(_) {
+        qbe_emit4(g, "storel ", opt_pairs[i].0, ", ", pir_off_ptr(g, obj, off))
+        qbe_emit4(g, "storel ", opt_pairs[i].1, ", ", pir_off_ptr(g, obj, off + 8))
+      } else {
+        qbe_store_heap_slot(g, vals[i], pir_off_ptr(g, obj, off), sinfo.field_tys[i])
+      }
     }
     i = i + 1
   }
@@ -2524,10 +2538,22 @@ fn pir_emit_heap_struct_moving(
     while i < deferred_inc.length() {
       let s = deferred_inc[i]
       let fty = sinfo.field_tys[s]
-      let v = if vals[s].length() > 0 { vals[s] } else { qbe_load_heap_slot(g, pir_off_ptr(g, obj, s * 8), fty) }
+      let v = if vals[s].length() > 0 { vals[s] } else { qbe_load_heap_slot(g, pir_off_ptr(g, obj, if has_inline { offs[s] } else { s * 8 }), fty) }
       qbe_rc_inc(g, v, fty)
       i = i + 1
     }
+  } else if deferred_inc.length() > 0 && has_inline {
+    // The mask counts 8-byte slots, not fields.
+    let slots : Array[Int] = []
+    let slot_vals : Array[String] = Array::make(payload_sz / 8, "")
+    let slot_tys : Array[Ty] = Array::make(payload_sz / 8, TInt)
+    for di in deferred_inc {
+      let s = offs[di] / 8
+      slots.push(s)
+      slot_vals[s] = vals[di]
+      slot_tys[s] = sinfo.field_tys[di]
+    }
+    qbe_emit_rc_inc_mask_for_slots(g, obj, slots, slot_vals, slot_tys)
   } else if deferred_inc.length() > 0 {
     qbe_emit_rc_inc_mask_for_slots(g, obj, deferred_inc, vals, sinfo.field_tys)
   }

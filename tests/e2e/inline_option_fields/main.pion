@@ -1,0 +1,205 @@
+// Structs with inline `Option[8B]` fields: `T::{ ..b, f: v }` copies the base as raw
+// words, so every counted field must be retained exactly once, whatever is overridden.
+// A `Weak` probe per cell makes both a missing retain and a leak visible on every target.
+struct Cell { id : Int }
+
+// A `Ptr` field is copied, never counted: a retain would write before this block (ASan).
+let raw : Ptr = unsafe { ptr_alloc(8L) }
+
+struct Nest { label : String; gap : Option[Double]; s : Strong[Cell]; k : Int; m : Int; id : Option[Int64] }
+
+// 15 slots: one block copy.
+struct Wide {
+  name : String
+  w : Option[Double]
+  s : Strong[Cell]
+  h : Option[Double]
+  weak : Weak[Cell]
+  p : Ptr
+  arr : Array[Strong[Cell]]
+  mut n : Option[Int64]
+  nest : Nest
+  opt : Option[Strong[Cell]]
+  f : () -> Int
+  tag : Int
+}
+
+// 8 slots: word copies.
+struct Mid { w : Option[Double]; s : Strong[Cell]; name : String; h : Option[(Int, Int)]; opt : Option[Strong[Cell]]; tag : Int }
+
+fn cell(id : Int, probes : Array[Weak[Cell]]) -> Strong[Cell] {
+  let s = Strong::new(Cell::{ id })
+  probes.push(s.downgrade())
+  s
+}
+
+fn mk_wide(id : Int, some : Bool, probes : Array[Weak[Cell]]) -> Wide {
+  let s = cell(id, probes)
+  let held = cell(id + 3, probes)
+  Wide::{
+    name: "w" + id.to_string(),
+    w: if some { Some(id.to_double() + 0.5) } else { None },
+    s,
+    h: if some { None } else { Some(2.5) },
+    weak: s.downgrade(),
+    p: raw,
+    arr: [cell(id + 1, probes)],
+    n: if some { Some(id.to_int64()) } else { None },
+    nest: Nest::{ label: "n" + id.to_string(), gap: if some { Some(1.25) } else { None }, s: cell(id + 2, probes), k: 1, m: 2, id: None },
+    opt: if some { Some(cell(id + 4, probes)) } else { None },
+    f: fn() -> Int { held.get().id },
+    tag: id,
+  }
+}
+
+fn mk_mid(id : Int, some : Bool, probes : Array[Weak[Cell]]) -> Mid {
+  Mid::{ w: if some { Some(0.5) } else { None }, s: cell(id, probes), name: "m" + id.to_string(), h: if some { Some((id, 7)) } else { None }, opt: if some { Some(cell(id + 1, probes)) } else { None }, tag: id }
+}
+
+fn alive(probes : Array[Weak[Cell]]) -> String {
+  let sb = StringBuilder()
+  for p in probes { sb.write_string(if p.is_alive() { "1" } else { "0" }) }
+  sb.to_string()
+}
+
+fn od(o : Option[Double]) -> String { match o { Some(v) => v.to_string(); None => "-" } }
+
+fn show_nest(n : Nest) -> String {
+  n.label + "/" + od(n.gap) + "/" + n.s.get().id.to_string() + "/" + (n.k + n.m).to_string() + "/" + n.id.unwrap_or(-1L).to_string()
+}
+
+fn show(x : Wide) -> String {
+  x.name + " " + od(x.w) + " " + x.s.get().id.to_string() + " " + od(x.h) + " " + x.weak.is_alive().to_string() + " " +
+  (x.p == raw).to_string() + " " + x.arr[0].get().id.to_string() + " " + x.n.unwrap_or(-1L).to_string() + " " + show_nest(x.nest) + " " +
+  (match x.opt { Some(s) => s.get().id.to_string(); None => "-" }) + " " + (x.f)().to_string() + " " + x.tag.to_string()
+}
+
+fn show_mid(x : Mid) -> String {
+  let h = match x.h { Some((a, b)) => a * 100 + b; None => -1 }
+  od(x.w) + " " + x.s.get().id.to_string() + " " + x.name + " " + h.to_string() + " " + (match x.opt { Some(s) => s.get().id.to_string(); None => "-" }) + " " + x.tag.to_string()
+}
+
+// The base dies on return: only what the copy holds stays alive.
+fn copy_all(some : Bool, probes : Array[Weak[Cell]]) -> Wide { let b = mk_wide(10, some, probes); Wide::{ ..b } }
+fn set_scalar(some : Bool, probes : Array[Weak[Cell]]) -> Wide { let b = mk_wide(10, some, probes); Wide::{ ..b, tag: 99, p: ptr_null() } }
+fn set_inline(some : Bool, probes : Array[Weak[Cell]]) -> Wide { let b = mk_wide(10, some, probes); Wide::{ ..b, w: b.h, h: Some(9.0), n: None } }
+fn set_strong(some : Bool, probes : Array[Weak[Cell]]) -> Wide { let b = mk_wide(10, some, probes); let s = cell(50, probes); Wide::{ ..b, s, weak: s.downgrade() } }
+fn set_opt(some : Bool, probes : Array[Weak[Cell]]) -> Wide { let b = mk_wide(10, some, probes); Wide::{ ..b, opt: if some { None } else { Some(cell(60, probes)) } } }
+fn set_nest(some : Bool, probes : Array[Weak[Cell]]) -> Wide {
+  let b = mk_wide(10, some, probes)
+  Wide::{ ..b, nest: Nest::{ ..b.nest, s: b.s, id: Some(5L) }, name: b.name + "!" }
+}
+fn set_many(some : Bool, probes : Array[Weak[Cell]]) -> Wide { let b = mk_wide(10, some, probes); Wide::{ ..b, s: cell(70, probes), arr: [cell(71, probes)], f: fn() -> Int { 72 } } }
+fn mid_copy(some : Bool, probes : Array[Weak[Cell]]) -> Mid { let b = mk_mid(10, some, probes); Mid::{ ..b } }
+fn mid_set(some : Bool, probes : Array[Weak[Cell]]) -> Mid { let b = mk_mid(10, some, probes); Mid::{ ..b, s: cell(80, probes) } }
+fn mid_inline(some : Bool, probes : Array[Weak[Cell]]) -> Mid { let b = mk_mid(10, some, probes); Mid::{ ..b, h: if some { None } else { Some((3, 4)) } } }
+
+// The base outlives the copy, and the copy dies first.
+fn keep_both(probes : Array[Weak[Cell]], out : Array[String]) -> Unit {
+  let b = mk_wide(20, true, probes)
+  if true {
+    let c = Wide::{ ..b, opt: None, tag: 1 }
+    out.push("both " + show(b) + " | " + show(c) + " " + alive(probes))
+  }
+  out.push("base " + show(b) + " " + alive(probes))
+}
+
+// Self-update: each round's base is used for the last time.
+fn spin(rounds : Int, probes : Array[Weak[Cell]]) -> Wide {
+  let mut cur = mk_wide(30, true, probes)
+  let mut i = 0
+  while i < rounds {
+    cur = Wide::{ ..cur, tag: i, w: if i % 2 == 0 { None } else { Some(i.to_double()) } }
+    if i % 100 == 0 { cur = Wide::{ ..cur, nest: Nest::{ ..cur.nest, k: i } } }
+    i = i + 1
+  }
+  cur
+}
+
+fn step(x : Wide, i : Int) -> Wide { Wide::{ ..x, tag: x.tag + i } }
+
+// An override that writes the base: `..b` reads its fields first.
+fn bump(b : Wide) -> Int { b.n = Some(777L); 1 }
+
+fn case(name : String, mk : (Bool, Array[Weak[Cell]]) -> Wide, out : Array[String]) -> Unit {
+  for some in [true, false] {
+    let probes : Array[Weak[Cell]] = []
+    if true { let x = mk(some, probes); out.push(name + " " + show(x) + " " + alive(probes)) }
+    out.push(name + " end " + alive(probes))
+  }
+}
+
+fn case_mid(name : String, mk : (Bool, Array[Weak[Cell]]) -> Mid, out : Array[String]) -> Unit {
+  for some in [true, false] {
+    let probes : Array[Weak[Cell]] = []
+    if true { let x = mk(some, probes); out.push(name + " " + show_mid(x) + " " + alive(probes)) }
+    out.push(name + " end " + alive(probes))
+  }
+}
+
+// Tag-only tests: no arm binds the payload, so nothing is copied out of the field.
+fn pick(x : Mid, calls : Array[Int]) -> Mid { calls.push(1); x }
+fn fresh(some : Bool, calls : Array[Int]) -> Mid { calls.push(1); mk_mid(40, some, []) }
+
+fn tags(x : Wide, m : Mid) -> Int {
+  let mut r = 0
+  if x.w is None { r = r + 1 }
+  if x.h is Some(_) { r = r + 2 }
+  match x.n { None => r = r + 4; _ => r = r + 8 }
+  match m.h { Some((_, 7)) => r = r + 16; Some(_) => r = r + 32; None => r = r + 64 }
+  match x.n { Some(5L) | None => r = r + 128; _ => r = r + 256 }
+  r
+}
+
+// The arm writes the field it was chosen by; later arms must not run.
+fn flip(x : Wide) -> Int {
+  let a = match x.n { Some(_) => { x.n = None; 1 }; None => { x.n = Some(1L); 2 } }
+  let b = match x.n { None => { x.n = Some(3L); 10 }; Some(_) => { x.n = None; 20 } }
+  a + b
+}
+
+pub fn main(world : World) -> Int {
+  let out : Array[String] = []
+  case("copy_all", copy_all, out)
+  case("set_scalar", set_scalar, out)
+  case("set_inline", set_inline, out)
+  case("set_strong", set_strong, out)
+  case("set_opt", set_opt, out)
+  case("set_nest", set_nest, out)
+  case("set_many", set_many, out)
+  case_mid("mid_copy", mid_copy, out)
+  case_mid("mid_set", mid_set, out)
+  case_mid("mid_inline", mid_inline, out)
+  let p1 : Array[Weak[Cell]] = []
+  keep_both(p1, out)
+  out.push("both end " + alive(p1))
+  let p2 : Array[Weak[Cell]] = []
+  if true { out.push("spin " + show(step(step(spin(1001, p2), 1), 2)) + " " + alive(p2)) }
+  out.push("spin end " + alive(p2))
+  let p3 : Array[Weak[Cell]] = []
+  if true {
+    let b = mk_wide(5, true, p3)
+    let c = Wide::{ ..b, tag: bump(b) }
+    out.push("order " + show(b) + " | " + show(c))
+    out.push("flip " + flip(b).to_string() + " " + flip(c).to_string() + " " + show(b) + " | " + show(c))
+    let calls : Array[Int] = []
+    let t = mk_mid(6, true, [])
+    let mut r = 0
+    if pick(t, calls).w is None { r = r + 1 }
+    if pick(t, calls).h is Some(_) { r = r + 2 }
+    match pick(t, calls).w { None => r = r + 4; Some(_) => r = r + 8 }
+    if fresh(false, calls).w is None { r = r + 16 }
+    if fresh(true, calls).h is Some(_) { r = r + 32 }
+    match fresh(true, calls).h { Some((40, _)) => r = r + 64; _ => r = r + 128 }
+    // A captured `let mut`: its base is retained only while the field is read.
+    let mut cur = fresh(false, calls)
+    let swap = fn() -> Unit { cur = fresh(true, calls) }
+    if cur.w is None { r = r + 256 }
+    swap()
+    if cur.w is Some(_) { r = r + 512 }
+    out.push("tags " + tags(b, t).to_string() + " " + tags(mk_wide(7, false, []), mk_mid(8, false, [])).to_string() + " " + r.to_string() + " calls " + calls.length().to_string())
+  }
+  out.push("last end " + alive(p3))
+  for l in out { io_println(world, l) }
+  0
+}
