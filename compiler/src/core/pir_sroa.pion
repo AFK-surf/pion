@@ -579,6 +579,8 @@ fn pir_can_stack_alloc_agg(
       })
     LCtor("Option", "Some", args, ty) if !pod_only => args.length() == 1 && pir_ty_is_stack_agg_param(g, ty)
     LPure("Pion.Map.get", args, ty) if !pod_only => args.length() == 2 && qbe_sret_result_tys(g, ty) is Some(_)
+    // Wasm32 keeps the box: its call is smaller than a stack frame.
+    LField(_, _, _, _) if !pod_only && !g.target_wasm => qbe_lfield_inline_opt8(g, e) is Some(_)
     LCtor(ek, vname, args, ty) =>
       if pod_only { qbe_stack_enum_variant_is_pod(g, ek, vname, ty, args.length()) }
       else { qbe_stack_enum_can_alloc_ctor(g, ek, vname, ty, args.length()) }
@@ -1329,6 +1331,7 @@ fn pir_emit_stack_agg_field(
 
 ///|
 /// Emits a non-escaping `LStruct` / `> 8 B LTuple` / boxed `Option` / `Result` / `Map::get` /
+/// inline `Option[8B]` field read (a two-word copy: later writes to the field do not show) /
 /// standard boxed `TEnum` / `LIte` chain into a headerless native (or 24 B immortal Wasm32)
 /// stack slot (`+0 B` in `libpionrt.a`); `in_branch` moves a `Result`/`Option` RC payload in.
 fn pir_emit_stack_agg_val(
@@ -1369,6 +1372,12 @@ fn pir_emit_stack_agg_val(
       }
     }
     LPure("Pion.Map.get", args, ty) => qbe_emit_map_get(pe, args, ty, true, call_temps, use_call_temps=use_call_temps)
+    LField(_, _, _, TOption(inner)) => {
+      let (tag, pay) = pir_eval_inline_opt8(pe, e, inner)
+      let obj = pir_emit_stack_fields_obj(g, 5, 11, [tag, pay], [TInt64, TInt64])
+      g.immortal_regs.set(obj, true)
+      qval(obj, TOption(inner))
+    }
     LCtor("Option", "Some", args, TOption(inner)) if shared_obj.length() == 0 && !in_branch => {
       let preg = pir_emit_stack_agg_field(pe, args[0], inner, use_call_temps, call_temps)
       let obj = qbe_emit_stack_enum_obj(g, 1, if !pir_needs_rc(g, inner) { 11 } else { 3 }, [preg], [inner])

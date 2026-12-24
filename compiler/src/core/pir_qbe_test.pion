@@ -12469,6 +12469,11 @@ test "inline struct Option[8B] SSA, negatives, and Wasm32 layout" {
     // P0 regression: reboxed LField must emit owned +1 directly (never drop_temps before rc_inc or deferred rc_inc).
     for fn_name in ["let_imm_keep", "let_imm_nowrite", "let_mut_f4", "let_mut_nowrite", "pick_ite_ret", "pick_match_ret", "pick_ite_local", "pick_match_local", "pick_bool_match_local", "pick_ite_borrow", "tco_opt"] {
       let f = pir_test_extract_fn_ssa(ssa, "fn_" + fn_name + "(")
+      if lbl == "native" && (fn_name.starts_with("let_") || fn_name == "tco_opt") {
+        // A local or a borrowed argument that never escapes: a stack copy, no box and no RC.
+        assert_true(f.contains("alloc8 16") && !f.contains("pion_rc_") && !f.contains("$__pion_opt8_box") && !f.contains("$pion_none_hdr"), lbl + " " + fn_name + " must read into the stack:\n" + f)
+        continue
+      }
       assert_true(f.length() > 0 && f.contains("$pion_none_hdr") && !f.contains("pion_rc_inc"), lbl + " " + fn_name + " must not emit rc_inc:\n" + f)
       if fn_name == "let_imm_nowrite" || fn_name == "let_mut_nowrite" || fn_name == "pick_ite_local" || fn_name == "pick_match_local" || fn_name == "pick_bool_match_local" || fn_name == "pick_ite_borrow" {
         let end_p = match t_str_find(f, "\n@pir_uw_e_") { Some(i) => i; None => -1 }
@@ -12520,6 +12525,20 @@ test "inline struct Option[8B]: struct update block copy, tag-only match, shared
     #|pub fn t_temp(f : (Int) -> Big, n : Int) -> Int { if f(n).x is None { 1 } else { 2 } }
     #|pub fn t_cell(p : Big) -> Int { let mut b = p; let f = fn() -> Unit { b = mk(2) }; f(); if b.x is None { 1 } else { 2 } }
     #|pub fn read(p : Big) -> Option[Double] { p.x }
+    #|pub fn eq_ff(p : Big, q : Big) -> Bool { p.y == q.y }
+    #|pub fn ne_if(p : Big, q : Big) -> Int { if p.x != q.x { 1 } else { 2 } }
+    #|pub fn eq_cell(p : Big, q : Big) -> Bool { let mut b = p; let f = fn() -> Unit { b = mk(2) }; f(); b.y == q.y }
+    #|pub fn let_kept(p : Big, into : Array[Option[Int64]]) -> Int { let o = p.y; into.push(o); into.length() }
+    #|pub fn let_caught(p : Big) -> () -> Bool { let o = p.y; fn() -> Bool { o is None } }
+    #|pub struct Gen[T] { mut v : T; k : Int }
+    #|pub fn hold(o : Option[Int64], into : Gen[Option[Int64]]) -> Unit { into.v = o }
+    #|pub fn pass(o : Option[Int64]) -> Option[Int64] { o }
+    #|pub fn let_field(p : Big, into : Gen[Option[Int64]]) -> Unit { let o = p.y; into.v = o }
+    #|pub fn let_elem(p : Big, into : Array[Option[Int64]]) -> Unit { let o = p.y; into[0] = o }
+    #|pub fn let_back(p : Big) -> Option[Int64] { let o = p.y; o }
+    #|pub fn let_alias(p : Big, c : Bool) -> Option[Int64] { let o = p.y; let q = if c { o } else { None }; q }
+    #|pub fn arg_hold(p : Big, into : Gen[Option[Int64]]) -> Unit { hold(p.y, into) }
+    #|pub fn arg_pass(p : Big) -> Option[Int64] { pass(p.y) }
   let prev = qbe_pir_is_enabled()
   qbe_set_pir_enabled(true)
   let cr = check_source_files_full("iopt8u", ["iopt8u.pion"], [src])
@@ -12557,6 +12576,17 @@ test "inline struct Option[8B]: struct update block copy, tag-only match, shared
       assert_true(s.length() > 0 && !s.contains("alloc8") && !s.contains("storel") && !s.contains("$pion_rc_"), lbl + " " + f + " must test the field in place:\n" + s)
     }
     assert_true(of(ssa, "t_bind").contains("alloc8 16"), lbl + " t_bind keeps its snapshot")
+    for fo in [("eq_ff", "40\n"), ("ne_if", "8\n")] {
+      let (f, off) = fo
+      let s = of(ssa, f)
+      assert_true(s.contains("add %p0, " + off) && s.contains("add %p1, " + off) && s.contains("call $") && !s.contains("$__pion_opt8_box") && !s.contains("alloc8") && !s.contains("$pion_rc_"), lbl + " " + f + " must compare the fields in place:\n" + s)
+    }
+    // A base retained only for the read is released after the comparison.
+    let ec = of(ssa, "eq_cell").split("rc_inc(")
+    assert_true(ec.length() > 1 && ec[ec.length() - 1].split("rc_dec(")[0].contains("pion_eq_opt") && !of(ssa, "eq_cell").contains("$__pion_opt8_box"), lbl + " eq_cell:\n" + of(ssa, "eq_cell"))
+    for f in ["let_kept", "let_caught", "let_field", "let_elem", "let_back", "let_alias", "arg_hold", "arg_pass"] {
+      assert_true(of(ssa, f).contains("call $__pion_opt8_box("), lbl + " " + f + " escapes and must box:\n" + of(ssa, f))
+    }
     // A temporary base is evaluated once, tested in place and released in the arm taken.
     let tt = of(ssa, "t_temp")
     assert_true(!tt.contains("alloc8") && tt.split("(l %p0, l %t").length() == 2 && tt.split("$pion_rc_dec").length() == 3, lbl + " t_temp:\n" + tt)

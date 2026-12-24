@@ -1,9 +1,10 @@
 #!/bin/sh
 # Structs with inline `Option[8B]` fields (`qbe_struct_payload_offs`): `T::{ ..b, f: v }`
 # copies raw words and retains each counted field once (`String`, `Array`, `Strong`, `Weak`,
-# closure, nested struct, boxed `Option`), tag-only tests read the field in place, and
-# escaping reads box through `$__pion_opt8_box`. The program prints which `Weak` probes are
-# alive at each step, so a missing retain or a leak changes its output on every target:
+# closure, nested struct, boxed `Option`), tag-only tests and comparisons read the field in
+# place, reads that never escape take no box on native targets, and the others box through
+# `$__pion_opt8_box`. The program prints which `Weak` probes are alive at each step, so a
+# missing retain or a leak changes its output on every target:
 # dev, --release, --profile=alloc,rc (nothing in use at exit), Wasm32 and ASan+LSan.
 set -eu
 

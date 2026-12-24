@@ -1286,8 +1286,8 @@ fn pir_int_arith_qbe_op(op : String, is_unsigned : Bool) -> String {
 ///|
 fn pir_emit_binop(pe : PirEmit, op : String, l : LExpr, r : LExpr, check : Option[Span]) -> QbeVal {
   let temps : Array[(String, Ty)] = []
-  let lv = pir_emit_expr_borrowed(pe, l, temps)
-  let rv = pir_emit_expr_borrowed(pe, r, temps)
+  let lv = pir_emit_expr_borrowed(pe, l, temps, in_place=true)
+  let rv = pir_emit_expr_borrowed(pe, r, temps, in_place=true)
   let res = if pir_is_cmp_op(op) {
     let cw = pir_emit_cmp_values_w(pe, op, lv, rv)
     let reg = qbe_tmp(pe.g)
@@ -2950,8 +2950,10 @@ fn pir_emit_expr_borrowed_pin(pe : PirEmit, e : LExpr, temps : Array[(String, Ty
 ///|
 /// Evaluates `e` in **borrowed** mode: returns a `QbeVal` guaranteed alive
 /// until `pir_drop_temps(pe, temps)` is called. Any newly allocated temporary
-/// RC values created during evaluation are appended to `temps`.
-fn pir_emit_expr_borrowed(pe : PirEmit, e : LExpr, temps : Array[(String, Ty)]) -> QbeVal {
+/// RC values created during evaluation are appended to `temps`. With `in_place` (a comparison
+/// operand), an inline `Option[8B]` field is a pointer to its `(tag, payload)` words, which have
+/// the layout of a box; `temps` keeps the struct alive.
+fn pir_emit_expr_borrowed(pe : PirEmit, e : LExpr, temps : Array[(String, Ty)], in_place~ : Bool = false) -> QbeVal {
   let g = pe.g
   match e {
     LVar(name, ty) =>
@@ -3115,7 +3117,9 @@ fn pir_emit_expr_borrowed(pe : PirEmit, e : LExpr, temps : Array[(String, Ty)]) 
       match inline_opt {
         Some(inner) => {
           let ov = pir_emit_expr_borrowed_pin(pe, obj, temps, false)
-          let boxed = qbe_box_inline_opt8(g, pir_off_ptr(g, ov.reg, foff), inner)
+          let fp = pir_off_ptr(g, ov.reg, foff)
+          if in_place { return qval(fp, fty) }
+          let boxed = qbe_box_inline_opt8(g, fp, inner)
           pir_push_temp(pe, temps, boxed, fty)
           return qval(boxed, fty)
         }
@@ -7870,8 +7874,8 @@ fn pir_emit_cond_word(pe : PirEmit, cond : LExpr) -> String {
   let temps : Array[(String, Ty)] = []
   let cw = match cond {
     LBin(op, l, r, _) if pir_is_cmp_op(op) => {
-      let lv = pir_emit_expr_borrowed(pe, l, temps)
-      let rv = pir_emit_expr_borrowed(pe, r, temps)
+      let lv = pir_emit_expr_borrowed(pe, l, temps, in_place=true)
+      let rv = pir_emit_expr_borrowed(pe, r, temps, in_place=true)
       pir_emit_cmp_values_w(pe, op, lv, rv)
     }
     _ => {
