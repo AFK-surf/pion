@@ -583,6 +583,136 @@ fn drv_apple_repro_cc_flags(
 }
 
 ///|
+/// The compiler runtime archive (`libclang_rt.osx.a`) of the toolchain `ld_bin`
+/// (`<toolchain>/usr/bin/ld`) belongs to, or `""`. Its version directories are
+/// one directory and symlinks to it; the name sorted last is taken.
+fn drv_apple_clang_rt(world : World, ld_bin : String) -> String {
+  let base = drv_parent_dir(drv_parent_dir(ld_bin)) + "/lib/clang"
+  let vers = match drv_cli_list_dir_exact(world, base) {
+    Some(v) => v
+    None => return ""
+  }
+  drv_sort_strings(vers)
+  let mut i = vers.length() - 1
+  while i >= 0 {
+    let p = base + "/" + vers[i] + "/lib/darwin/libclang_rt.osx.a"
+    if fs_exists(world, p) {
+      return p
+    }
+    i = i - 1
+  }
+  ""
+}
+
+///|
+/// What a non-empty `LIBRARY_PATH` adds to a direct Apple `ld` link so that it
+/// resolves library names as macOS's `cc` does: `(search, tail)`, both empty
+/// when the variable is unset or empty.
+///
+/// `search` is one `-L` per `:`-separated entry, in order, repeated and missing
+/// directories included, an empty entry being the working directory, then
+/// `-L/usr/local/lib` (added by the `/usr/bin/cc` launcher); `ld` searches the
+/// SDK's `usr/lib` after them. `tail` replaces `-lSystem`: the SDK's
+/// `libSystem.tbd` by path, which no `libSystem.*` in those directories can
+/// shadow (`cc` would take that one), then the compiler runtime `cc` puts
+/// last, for C code that needs it (`__builtin_available`).
+///
+/// A link that names no library is not affected by `search`, and its bytes are
+/// those of a link without `LIBRARY_PATH`: both share one binary key.
+fn drv_apple_ld_env_args(
+  world : World,
+  apple_tools : AppleTools,
+) -> (Array[String], Array[String]) {
+  let search : Array[String] = []
+  let tail : Array[String] = []
+  let lp = drv_env_str(world, "LIBRARY_PATH")
+  if lp.length() == 0 {
+    return (search, tail)
+  }
+  for e in drv_split_char(lp, 58) {
+    search.push("-L" + (if e.length() == 0 { "." } else { e }))
+  }
+  search.push("-L/usr/local/lib")
+  let sys = apple_tools.sdk_path + "/usr/lib/libSystem.tbd"
+  tail.push(if fs_exists(world, sys) { sys } else { "-lSystem" })
+  let clang_rt = drv_apple_clang_rt(world, apple_tools.ld_bin)
+  if clang_rt.length() > 0 {
+    tail.push(clang_rt)
+  }
+  (search, tail)
+}
+
+///|
+/// Builds the direct Apple `ld` link argv (and optional `-filelist` path) for
+/// `drv_link_objects_to` (`drv_use_direct_apple_ld`).
+fn drv_build_apple_ld_argv(
+  world : World,
+  qbe_target : String,
+  apple_tools : AppleTools,
+  ld_ver : String,
+  obj_paths : Array[String],
+  rt_lib : String,
+  opts : DrvLinkOpts,
+  prov_path : String,
+  final_bin : String,
+  sign_id : String,
+  has_objc_stubs_small : Bool,
+  has_reproducible : Bool,
+  oso_prefix : String,
+) -> (Array[String], String) {
+  let ld_argv : Array[String] = [
+    apple_tools.ld_bin,
+    "-arch",
+    "arm64",
+    "-platform_version",
+    "macos",
+    ld_ver,
+    ld_ver,
+    "-syslibroot",
+    apple_tools.sdk_path,
+    "-dead_strip",
+    "-o",
+    final_bin,
+  ]
+  if has_reproducible {
+    ld_argv.push("-reproducible")
+  }
+  if has_objc_stubs_small {
+    ld_argv.push("-objc_stubs_small")
+  }
+  if oso_prefix.length() > 0 {
+    ld_argv.push("-oso_prefix")
+    ld_argv.push(oso_prefix)
+  }
+  if sign_id != "" {
+    ld_argv.push("-final_output")
+    ld_argv.push(sign_id)
+  }
+  if drv_link_strip(world) {
+    ld_argv.push("-x")
+    ld_argv.push("-S")
+  }
+  let (env_search, env_tail) = drv_apple_ld_env_args(world, apple_tools)
+  drv_push_all_str(ld_argv, env_search)
+  drv_prov_link_args(ld_argv, qbe_target, prov_path, true, false)
+  let ld_fl = drv_append_apple_ld_objs_or_filelist(world, ld_argv, obj_paths, final_bin)
+  let simd_rt = drv_resolve_simd_rt_lib(world, qbe_target, rt_lib)
+  if simd_rt.length() > 0 {
+    ld_argv.push(simd_rt)
+  }
+  ld_argv.push(rt_lib)
+  for lib in opts.libs {
+    ld_argv.push("-l" + lib)
+  }
+  if env_tail.length() > 0 {
+    drv_push_all_str(ld_argv, env_tail)
+  } else {
+    ld_argv.push("-lSystem")
+  }
+  (ld_argv, ld_fl)
+}
+
+///|
 /// Builds the C/C++ driver link argv (and optional response file path) for
 /// `drv_link_objects_to` when direct Apple `ld` is not used.
 fn drv_build_cc_link_argv(
