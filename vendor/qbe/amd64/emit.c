@@ -1278,24 +1278,11 @@ winabi_uses_xmm15(Fn *fn)
  * one the Windows unwinder describes with UWOP_PUSH_NONVOL,
  * UWOP_ALLOC_*, UWOP_SET_FPREG (offset WinFpOff) and UWOP_SAVE_XMM128. */
 static void
-winabi_framesz(E *e)
+winabi_layout(E *e, int fp)
 {
 	uint64_t f, o, npush;
-	int *r;
 
-	/* Nonvolatile xmm6..xmm14 the allocator used, plus the xmm15
-	 * scratch when the emitter writes it. */
-	e->xmm_save = e->fn->reg & (BIT(XMM15) - BIT(XMM6));
-	if (winabi_uses_xmm15(e->fn))
-		e->xmm_save |= BIT(XMM15);
-	e->nxmm = 0;
-	for (r=amd64_winabi_xclob; *r>=0; r++)
-		if (e->xmm_save & BIT(*r))
-			e->nxmm++;
-	e->nclob = 0;
-	for (r=amd64_winabi_rclob; *r>=0; r++)
-		if (e->fn->reg & BIT(*r))
-			e->nclob++;
+	e->fp = fp;
 	/* specific to NAlign == 3 */
 	f = ((uint64_t)e->fn->slot + 3) & -4;
 	e->locsz = 4*f;
@@ -1311,39 +1298,83 @@ winabi_framesz(E *e)
 		die("stack frame too large");
 }
 
+/* What to save, the frame register and the sizes above. */
+static void
+winabi_framesz(E *e)
+{
+	int *r;
+
+	/* Nonvolatile xmm6..xmm14 the allocator used, plus the xmm15
+	 * scratch when the emitter writes it. */
+	e->xmm_save = e->fn->reg & (BIT(XMM15) - BIT(XMM6));
+	if (winabi_uses_xmm15(e->fn))
+		e->xmm_save |= BIT(XMM15);
+	e->nxmm = 0;
+	for (r=amd64_winabi_xclob; *r>=0; r++)
+		if (e->xmm_save & BIT(*r))
+			e->nxmm++;
+	e->nclob = 0;
+	for (r=amd64_winabi_rclob; *r>=0; r++)
+		if (e->fn->reg & BIT(*r))
+			e->nclob++;
+	winabi_layout(e, RSP);
+	if (amd64_winabi_rbp(e->fn, (int64_t)e->fsz + 8*e->nclob))
+		winabi_layout(e, RBP);
+}
+
+/* Bytes one operand saves when %rbp is the frame register. */
+static int
+winabi_rbpgain(Fn *fn, Ref r, int64_t caller)
+{
+	int64_t s, off;
+	int idx;
+	Mem *m;
+
+	off = 0;
+	idx = 0;
+	if (r.type == RMem) {
+		m = &fn->mem[r.val];
+		if (m->base.type != RSlot)
+			return 0;
+		if (m->offset.type == CBits)
+			off = m->offset.bits.i;
+		idx = !req(m->index, R);
+		r = m->base;
+	}
+	s = rsval(r);
+	off += s < 0 ? 4 * -s - 8 + caller : 4 * s;
+	return (off >= 128 && off < 240 ? 4 : off != 0) - idx;
+}
+
 /* Whether the frame register pays for itself in code size. `off(%rsp)` takes
  * a SIB byte and a one-byte displacement for off < 128; `off-WinFpOff(%rbp)`
  * takes no SIB byte and reaches off < 240. That has to win back `pushq`,
  * `leaq`, two unwind codes (10 bytes) and one `popq` per return, with a margin
  * that leaves small functions without the three extra instructions. `caller`
- * is the offset of the caller's area. */
+ * is the offset of the caller's area. The loop sees every operand of the
+ * program, and nearly all are registers, so those cost one test. */
 int
 amd64_winabi_rbp(Fn *fn, int64_t caller)
 {
+	const uint stk = 1u << RSlot | 1u << RMem;
 	int64_t gain = -24;
+	Blk *b;
+	Ins *i, *e;
 
 	if (fn->vararg || fn->dynalloc)
 		return 1;
-	for (Blk *b=fn->start; b; b=b->link) {
+	for (b=fn->start; b; b=b->link) {
 		gain -= b->jmp.type == Jret0;
-		for (Ins *i=b->ins; i<&b->ins[b->nins]; i++) {
-			Ref r[3] = {i->to, i->arg[0], i->arg[1]};
-			for (int n=0; n<3; n++) {
-				int64_t s, off = 0;
-				int idx = 0;
-				if (rtype(r[n]) == RMem) {
-					Mem *m = &fn->mem[r[n].val];
-					if (m->offset.type == CBits)
-						off = m->offset.bits.i;
-					idx = !req(m->index, R);
-					r[n] = m->base;
-				}
-				if (rtype(r[n]) != RSlot)
-					continue;
-				s = rsval(r[n]);
-				off += s < 0 ? 4 * -s - 8 + caller : 4 * s;
-				gain += (off >= 128 && off < 240 ? 4 : off != 0) - idx;
-			}
+		for (i=b->ins, e=&b->ins[b->nins]; i<e; i++) {
+			if (((1u << i->to.type | 1u << i->arg[0].type
+			| 1u << i->arg[1].type) & stk) == 0)
+				continue;
+			if (1u << i->to.type & stk)
+				gain += winabi_rbpgain(fn, i->to, caller);
+			if (1u << i->arg[0].type & stk)
+				gain += winabi_rbpgain(fn, i->arg[0], caller);
+			if (1u << i->arg[1].type & stk)
+				gain += winabi_rbpgain(fn, i->arg[1], caller);
 		}
 	}
 	return gain > 0;
@@ -1499,12 +1530,7 @@ amd64_winabi_emitfn(Fn *fn, FILE *f)
 
 	e = &(E){.f = f, .fn = fn};
 	emitfnlnk(fn->name, &fn->lnk, f);
-	e->fp = RSP;
 	winabi_framesz(e);
-	if (amd64_winabi_rbp(fn, (int64_t)e->fsz + 8*e->nclob)) {
-		e->fp = RBP;
-		winabi_framesz(e);
-	}
 	winabi_prologue(fn, e);
 
 	for (lbl=0, b=fn->start; b; b=b->link) {
