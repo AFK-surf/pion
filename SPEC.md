@@ -2936,6 +2936,14 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
     when external native/C/link inputs cannot be exhaustively enumerated, it follows the same fail-closed rule as `--no-run -o` and refuses to overwrite any existing file at `<path>`.
     Snapshots are published atomically by renaming a same-directory temporary file after success.
     Preparation errors, failed tests, duplicate test names in current sources or incomplete fingerprints leave any existing snapshot byte-for-byte unchanged.
+    The path is checked before any test runs (a refused path is an error, exit `1`) and again before writing.
+  - **Snapshot outcome (`reach_snapshot`, exit code `4`)**: when a snapshot cannot be written after the tests ran (incomplete fingerprints, a duplicate or empty `stable_id`, a path the second check refuses, a failed write), the run still prints its full report, text or `--json`, `--no-run` included.
+    With `--write-reach`, every `--json` document of a package or workspace run ends with `"reach_snapshot":{"written":true}` or `"reach_snapshot":{"written":false,"error":"..."}`, the latter also when failed tests or a failed preparation kept it from being written;
+    without `--write-reach`, and for errors in the command line itself, the field is absent.
+    `"written":false` makes the top-level `ok` `false`, while `total`, `passed`, `failed` and `tests` stay those of the tests.
+    In text mode a report without its snapshot comes with one `error:` line on stderr saying why.
+    Exit code `4` means exactly that preparation and all tests passed (under `--no-run`: every binary was built) and the snapshot was not written;
+    any test, preparation or argument error exits `1`, with or without a snapshot error, so a caller that can do without the new snapshot accepts `4` and nothing else.
     A successful run writes `"verified": true` exactly when tests were enabled and either the baseline was verified or no tests were skipped by reachability across all packages.
     Both `--no-run` and skips based on an unverified baseline write `"verified": false`.
     Format: `{"format":"reach-snap-v1","hash_mode":"noline-v1","verified":bool,"packages":[{"package":"...","stable_id":"...","env_fp":"<sha256>","tests":[{"name":"...","fp":"<sha256>"}]}]}`.
@@ -2985,6 +2993,7 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
   a build failure of the program is reported as `[test] build_bin: building package `<name>` failed: ...`. `--no-run` states the environment each test binary needs: `--json` gives every `binaries` entry an `"env"` object (`{"PION_TEST_PKG_DIR":"...","PION_TEST_BIN":"..."}`, only the variables that are set), text mode prints an `env: KEY=VALUE ...` line under each binary.
   `std/cmdtest` (§7) reads these variables.
 - JSON error contract: under `--json`, stdout is always a single valid JSON document with non-zero exit code on failure — infrastructure, argument, manifest, `--package`, build/QBE/C-stub/link, and runner errors emit `{"ok":false,"error":"..."}` (or compiler diagnostic JSON `{"ok":false,"diagnostics":[...]}`), never empty stdout and never partial test output followed by an error document.
+  A `--write-reach` snapshot that was not written is reported in `reach_snapshot` (above) of the full test report, not as an error document.
 - Built-in constructors `StringBuilder::new()`, `Map::new()`, `Array::new()` require 0 arguments;
   `Bytes::new([len])` and `Channel::new([cap])` take 0 or 1 positional `Int` argument;
   `Mutex::new(v)` and `Strong::new(v)` take 1 positional argument, `Weak::empty()` none;
