@@ -2552,7 +2552,7 @@ fn check_call_arg(
           None => ()
         }
         if env.track_unique {
-          let pf = ty_is_pure_immut_send(tc, ty, [])
+          let pf = ty_is_pure_immut_send(tc, ty)
           env.last_expr_fresh = pf
           env.children_all_fresh = env.children_all_fresh && pf
         }
@@ -9399,13 +9399,436 @@ fn closure_store_cache_entry(
 }
 
 ///|
-/// Limits uniqueness bookkeeping before stringifying expanding recursive types.
-/// The ordinary Send check still uses its separate finite abstraction.
-fn uniq_pure_nominal_key(t : Ty, args : Array[Ty]) -> Option[String] {
-  if args.length() > 0 && ty_ast_size_capped(t, 256) >= 256 {
-    None
+struct PureDeclCond {
+  target_idx : Int
+  param_idx : Int
+  arg_ty : Ty
+  mut activated : Bool
+}
+
+///|
+struct PureDeclNode {
+  key : String
+  is_struct : Bool
+  name : String
+  tparams : Array[String]
+  from_cache : Bool
+  mut expanded : Bool
+  mut base_ok : Bool
+  mut has_unknown : Bool
+  req : Array[Bool]
+  rev_deps : Array[Int]
+  rev_conds : Array[(Int, Int)]
+  conds : Array[PureDeclCond]
+}
+
+///|
+fn pure_decl_mark_bad(
+  nodes : Array[PureDeclNode],
+  bad_q : Array[Int],
+  idx : Int,
+) -> Unit {
+  if nodes[idx].base_ok {
+    nodes[idx].base_ok = false
+    bad_q.push(idx)
+  }
+}
+
+///|
+fn pure_decl_mark_unk(
+  nodes : Array[PureDeclNode],
+  unk_q : Array[Int],
+  idx : Int,
+) -> Unit {
+  if !nodes[idx].has_unknown {
+    nodes[idx].has_unknown = true
+    unk_q.push(idx)
+  }
+}
+
+///|
+fn pure_decl_get_or_add(
+  tc : TypeChecker,
+  nodes : Array[PureDeclNode],
+  idx_map : Map[String, Int],
+  expand_q : Array[Int],
+  is_struct : Bool,
+  name : String,
+) -> Int {
+  let key = (if is_struct { "S:" } else { "E:" }) + name
+  match idx_map.get(key) {
+    Some(idx) => return idx
+    None => ()
+  }
+  if tc.in_pass3 {
+    match tc.pure_immut_send_cache.get(key) {
+      Some(sum) => {
+        let idx = nodes.length()
+        nodes.push(PureDeclNode::{
+          key: key,
+          is_struct: is_struct,
+          name: name,
+          tparams: [],
+          from_cache: true,
+          expanded: true,
+          base_ok: sum.base_ok,
+          has_unknown: false,
+          req: sum.req_params,
+          rev_deps: [],
+          rev_conds: [],
+          conds: [],
+        })
+        idx_map.set(key, idx)
+        return idx
+      }
+      None => ()
+    }
+  }
+  let tparams_opt : Option[Array[String]] = if is_struct {
+    match tc_lookup_struct_info(tc, name) {
+      Some(si) => Some(si.decl.type_params)
+      None => None
+    }
   } else {
-    Some(ty_to_string(t))
+    match tc_lookup_enum_info_qualified(tc, name) {
+      Some(ei) => Some(ei.decl.type_params)
+      None => None
+    }
+  }
+  let idx = nodes.length()
+  match tparams_opt {
+    None =>
+      nodes.push(PureDeclNode::{
+        key: key,
+        is_struct: is_struct,
+        name: name,
+        tparams: [],
+        from_cache: false,
+        expanded: true,
+        base_ok: true,
+        has_unknown: true,
+        req: [],
+        rev_deps: [],
+        rev_conds: [],
+        conds: [],
+      })
+    Some(tps) => {
+      let req : Array[Bool] = []
+      let mut ri = 0
+      while ri < tps.length() {
+        req.push(false)
+        ri = ri + 1
+      }
+      nodes.push(PureDeclNode::{
+        key: key,
+        is_struct: is_struct,
+        name: name,
+        tparams: tps,
+        from_cache: false,
+        expanded: false,
+        base_ok: true,
+        has_unknown: false,
+        req: req,
+        rev_deps: [],
+        rev_conds: [],
+        conds: [],
+      })
+      expand_q.push(idx)
+    }
+  }
+  idx_map.set(key, idx)
+  idx
+}
+
+///|
+fn pure_decl_ingest_nominal(
+  tc : TypeChecker,
+  nodes : Array[PureDeclNode],
+  idx_map : Map[String, Int],
+  expand_q : Array[Int],
+  bad_q : Array[Int],
+  unk_q : Array[Int],
+  req_q : Array[(Int, Int)],
+  work : Array[Ty],
+  owner_idx : Int,
+  is_struct : Bool,
+  cname : String,
+  cargs : Array[Ty],
+) -> Unit {
+  let cidx = pure_decl_get_or_add(tc, nodes, idx_map, expand_q, is_struct, cname)
+  if !nodes[cidx].from_cache {
+    nodes[cidx].rev_deps.push(owner_idx)
+  }
+  if !nodes[cidx].base_ok {
+    pure_decl_mark_bad(nodes, bad_q, owner_idx)
+    return ()
+  }
+  if nodes[cidx].has_unknown {
+    pure_decl_mark_unk(nodes, unk_q, owner_idx)
+  }
+  let mut m = 0
+  while m < nodes[cidx].req.length() {
+    if nodes[cidx].req[m] {
+      if m < cargs.length() {
+        work.push(cargs[m])
+      } else {
+        pure_decl_mark_bad(nodes, bad_q, owner_idx)
+        return ()
+      }
+    } else if !nodes[cidx].from_cache {
+      let arg_ty = if m < cargs.length() { cargs[m] } else { TArray(TInt) }
+      let ci = nodes[owner_idx].conds.length()
+      nodes[owner_idx].conds.push(PureDeclCond::{
+        target_idx: cidx,
+        param_idx: m,
+        arg_ty: arg_ty,
+        activated: false,
+      })
+      nodes[cidx].rev_conds.push((owner_idx, ci))
+    }
+    m = m + 1
+  }
+}
+
+///|
+fn pure_ty_mark_seen(seen : Array[Ty], t : Ty) -> Bool {
+  let mut i = 0
+  while i < seen.length() {
+    if physical_equal(seen[i], t) {
+      return true
+    }
+    i = i + 1
+  }
+  seen.push(t)
+  false
+}
+
+///|
+fn pure_decl_ingest_ty(
+  tc : TypeChecker,
+  nodes : Array[PureDeclNode],
+  idx_map : Map[String, Int],
+  expand_q : Array[Int],
+  bad_q : Array[Int],
+  unk_q : Array[Int],
+  req_q : Array[(Int, Int)],
+  owner_idx : Int,
+  t : Ty,
+) -> Unit {
+  if !nodes[owner_idx].base_ok {
+    return ()
+  }
+  let work : Array[Ty] = [t]
+  let mut seen : Option[Array[Ty]] = None
+  while work.length() > 0 && nodes[owner_idx].base_ok {
+    let cur = match work.pop() {
+      Some(x) => x
+      None => break
+    }
+    match cur {
+      TImmArray(_) | TOption(_) | TResult(_, _) | TTuple(_) | TStruct(_, _) | TEnum(_, _) =>
+        match seen {
+          Some(ss) =>
+            if pure_ty_mark_seen(ss, cur) {
+              continue
+            }
+          None => seen = Some([cur])
+        }
+      _ => ()
+    }
+    match cur {
+      TInt | TInt64 | TUInt | TUInt64 | TDouble | TFloat | TBool | TByte | TInt8 | TChar | TString | TStrView | TImmBytes | TImmBytesView | TUnit | TWorld | TAtomicInt | TScope | TNever | TError => ()
+      TImmArray(e) | TOption(e) => work.push(e)
+      TResult(a, b) => {
+        work.push(a)
+        work.push(b)
+      }
+      TTuple(es) => {
+        let mut i = 0
+        while i < es.length() {
+          work.push(es[i])
+          i = i + 1
+        }
+      }
+      TParam(pn) => {
+        let tps = nodes[owner_idx].tparams
+        let mut found = -1
+        // Scan backwards to match make_subst's last-index-wins behavior on illegal duplicate type params (E_DUP_DEF rejects them in source).
+        let mut j = tps.length() - 1
+        while j >= 0 {
+          if tps[j] == pn {
+            found = j
+            break
+          }
+          j = j - 1
+        }
+        if found < 0 {
+          pure_decl_mark_bad(nodes, bad_q, owner_idx)
+        } else if !nodes[owner_idx].req[found] {
+          nodes[owner_idx].req[found] = true
+          req_q.push((owner_idx, found))
+        }
+      }
+      TStruct(cname, cargs) =>
+        pure_decl_ingest_nominal(
+          tc, nodes, idx_map, expand_q, bad_q, unk_q, req_q, work,
+          owner_idx, true, cname, cargs,
+        )
+      TEnum(cname, cargs) =>
+        pure_decl_ingest_nominal(
+          tc, nodes, idx_map, expand_q, bad_q, unk_q, req_q, work,
+          owner_idx, false, cname, cargs,
+        )
+      _ => pure_decl_mark_bad(nodes, bad_q, owner_idx)
+    }
+  }
+}
+
+///|
+/// Computes the unique monotone declaration summary for `D[T_0..T_{k-1}]`:
+/// `pure(D[args]) <=> base_ok && ∀j (req_params[j] => j < args.len && pure(args[j]))`.
+/// Fully iterative over declarations (no recursion, no budgets, no order drift).
+fn pure_send_decl_summary(
+  tc : TypeChecker,
+  is_struct : Bool,
+  name : String,
+) -> PureSendSummary {
+  let nodes : Array[PureDeclNode] = []
+  let idx_map : Map[String, Int] = Map([])
+  let expand_q : Array[Int] = []
+  let bad_q : Array[Int] = []
+  let unk_q : Array[Int] = []
+  let req_q : Array[(Int, Int)] = []
+  let root_idx = pure_decl_get_or_add(tc, nodes, idx_map, expand_q, is_struct, name)
+  let mut exp_hd = 0
+  let mut bad_hd = 0
+  let mut unk_hd = 0
+  let mut req_hd = 0
+  while exp_hd < expand_q.length() || bad_hd < bad_q.length() || unk_hd < unk_q.length() || req_hd < req_q.length() {
+    while bad_hd < bad_q.length() {
+      let u = bad_q[bad_hd]
+      bad_hd = bad_hd + 1
+      let rds = nodes[u].rev_deps
+      let mut ri = 0
+      while ri < rds.length() {
+        pure_decl_mark_bad(nodes, bad_q, rds[ri])
+        ri = ri + 1
+      }
+    }
+    while unk_hd < unk_q.length() {
+      let u = unk_q[unk_hd]
+      unk_hd = unk_hd + 1
+      let rds = nodes[u].rev_deps
+      let mut ri = 0
+      while ri < rds.length() {
+        pure_decl_mark_unk(nodes, unk_q, rds[ri])
+        ri = ri + 1
+      }
+    }
+    while exp_hd < expand_q.length() {
+      let u = expand_q[exp_hd]
+      exp_hd = exp_hd + 1
+      if nodes[u].expanded || !nodes[u].base_ok {
+        continue
+      }
+      nodes[u].expanded = true
+      if nodes[u].is_struct {
+        match tc_lookup_struct_info(tc, nodes[u].name) {
+          None => pure_decl_mark_unk(nodes, unk_q, u)
+          Some(sinfo) => {
+            let mut has_mut = false
+            let mut fi = 0
+            while fi < sinfo.field_tys.length() {
+              if fi < sinfo.decl.fields.length() && sinfo.decl.fields[fi].is_mut {
+                has_mut = true
+                break
+              }
+              fi = fi + 1
+            }
+            if has_mut {
+              pure_decl_mark_bad(nodes, bad_q, u)
+            } else {
+              let mut i = 0
+              while i < sinfo.field_tys.length() && nodes[u].base_ok {
+                pure_decl_ingest_ty(
+                  tc, nodes, idx_map, expand_q, bad_q, unk_q, req_q,
+                  u, sinfo.field_tys[i],
+                )
+                i = i + 1
+              }
+            }
+          }
+        }
+      } else {
+        match tc_lookup_enum_info_qualified(tc, nodes[u].name) {
+          None => pure_decl_mark_unk(nodes, unk_q, u)
+          Some(einfo) => {
+            let mut vi = 0
+            while vi < einfo.variants.length() && nodes[u].base_ok {
+              let v = einfo.variants[vi]
+              let mut fi = 0
+              while fi < v.field_tys.length() && nodes[u].base_ok {
+                pure_decl_ingest_ty(
+                  tc, nodes, idx_map, expand_q, bad_q, unk_q, req_q,
+                  u, v.field_tys[fi],
+                )
+                fi = fi + 1
+              }
+              vi = vi + 1
+            }
+          }
+        }
+      }
+    }
+    while req_hd < req_q.length() {
+      let (u, m) = req_q[req_hd]
+      req_hd = req_hd + 1
+      if !nodes[u].base_ok {
+        continue
+      }
+      let rcs = nodes[u].rev_conds
+      let mut ri = 0
+      while ri < rcs.length() {
+        let (owner, ci) = rcs[ri]
+        ri = ri + 1
+        if nodes[owner].base_ok {
+          let c = nodes[owner].conds[ci]
+          if c.target_idx == u && c.param_idx == m && !c.activated {
+            nodes[owner].conds[ci].activated = true
+            pure_decl_ingest_ty(
+              tc, nodes, idx_map, expand_q, bad_q, unk_q, req_q,
+              owner, c.arg_ty,
+            )
+          }
+        }
+      }
+    }
+  }
+  if tc.in_pass3 {
+    let mut ni = 0
+    while ni < nodes.length() {
+      let nd = nodes[ni]
+      if !nd.from_cache {
+        if !nd.base_ok {
+          tc.pure_immut_send_cache.set(
+            nd.key,
+            PureSendSummary::{ base_ok: false, req_params: [] },
+          )
+        } else if !nd.has_unknown {
+          tc.pure_immut_send_cache.set(
+            nd.key,
+            PureSendSummary::{ base_ok: true, req_params: nd.req },
+          )
+        }
+      }
+      ni = ni + 1
+    }
+  }
+  let root = nodes[root_idx]
+  if !root.base_ok || root.has_unknown {
+    PureSendSummary::{ base_ok: false, req_params: [] }
+  } else {
+    PureSendSummary::{ base_ok: true, req_params: root.req }
   }
 }
 
@@ -9413,85 +9836,141 @@ fn uniq_pure_nominal_key(t : Ty, args : Array[Ty]) -> Option[String] {
 /// Whether sharing a value of type `t` aliases nothing mutable. That includes a `Scope`:
 /// it is not `Send`, but nothing a callee returns or keeps can hold one, so passing it
 /// along leaves the other arguments and the result as unique as before.
-fn ty_is_pure_immut_send(tc : TypeChecker, t : Ty, visiting : Array[String]) -> Bool {
-  if visiting.length() > 32 {
-    return false
-  }
-  match t {
-    TInt | TInt64 | TUInt | TUInt64 | TDouble | TFloat | TBool | TByte | TInt8 | TChar | TString | TStrView | TImmBytes | TImmBytesView | TUnit | TWorld | TAtomicInt | TScope | TNever | TError => true
-    TImmArray(e) | TOption(e) => ty_is_pure_immut_send(tc, e, visiting)
-    TResult(ok, err) =>
-      ty_is_pure_immut_send(tc, ok, visiting) && ty_is_pure_immut_send(tc, err, visiting)
-    TTuple(es) => {
-      let mut i = 0
-      while i < es.length() {
-        if !ty_is_pure_immut_send(tc, es[i], visiting) {
-          return false
-        }
-        i = i + 1
-      }
-      true
-    }
-    TStruct(name, args) => {
-      let key = match uniq_pure_nominal_key(t, args) {
-        Some(k) => k
-        None => return false
-      }
-      if str_arr_contains(visiting, key) {
-        return true
-      }
-      match tc_lookup_struct_info(tc, name) {
-        None => false
-        Some(sinfo) => {
-          let next_vis = visiting.copy()
-          next_vis.push(key)
-          let subst = make_subst(sinfo.decl.type_params, args)
-          let mut i = 0
-          while i < sinfo.field_tys.length() {
-            if i < sinfo.decl.fields.length() && sinfo.decl.fields[i].is_mut {
-              return false
-            }
-            if !ty_is_pure_immut_send(tc, subst_ty(sinfo.field_tys[i], subst), next_vis) {
-              return false
-            }
-            i = i + 1
+fn ty_is_pure_immut_send(tc : TypeChecker, t : Ty) -> Bool {
+  let mut cur = t
+  let mut work : Option[Array[Ty]] = None
+  let mut seen : Option[Array[Ty]] = None
+  while true {
+    let mut skip = false
+    if work is Some(_) {
+      match cur {
+        TImmArray(_) | TOption(_) | TResult(_, _) | TTuple(_) | TStruct(_, _) | TEnum(_, _) =>
+          match seen {
+            Some(ss) => skip = pure_ty_mark_seen(ss, cur)
+            None => seen = Some([cur])
           }
-          true
-        }
+        _ => ()
       }
     }
-    TEnum(name, args) => {
-      let key = match uniq_pure_nominal_key(t, args) {
-        Some(k) => k
-        None => return false
-      }
-      if str_arr_contains(visiting, key) {
-        return true
-      }
-      match tc_lookup_enum_info_qualified(tc, name) {
-        None => false
-        Some(einfo) => {
-          let next_vis = visiting.copy()
-          next_vis.push(key)
-          let subst = make_subst(einfo.decl.type_params, args)
-          let mut vi = 0
-          while vi < einfo.variants.length() {
-            let v = einfo.variants[vi]
-            let mut fi = 0
-            while fi < v.field_tys.length() {
-              if !ty_is_pure_immut_send(tc, subst_ty(v.field_tys[fi], subst), next_vis) {
+    if !skip {
+      match cur {
+        TInt | TInt64 | TUInt | TUInt64 | TDouble | TFloat | TBool | TByte | TInt8 | TChar | TString | TStrView | TImmBytes | TImmBytesView | TUnit | TWorld | TAtomicInt | TScope | TNever | TError => ()
+        TImmArray(e) | TOption(e) => {
+          cur = e
+          continue
+        }
+        TResult(ok, err) => {
+          match work {
+            Some(ws) => ws.push(err)
+            None => work = Some([err])
+          }
+          cur = ok
+          continue
+        }
+        TTuple(es) => {
+          let mut pushed = false
+          let mut i = es.length() - 1
+          while i >= 0 {
+            if !pushed {
+              cur = es[i]
+              pushed = true
+            } else {
+              match work {
+                Some(ws) => ws.push(es[i])
+                None => work = Some([es[i]])
+              }
+            }
+            i = i - 1
+          }
+          if pushed {
+            continue
+          }
+        }
+        TStruct(name, args) => {
+          let sum = if tc.in_pass3 {
+            match tc.pure_immut_send_cache.get("S:" + name) {
+              Some(s) => s
+              None => pure_send_decl_summary(tc, true, name)
+            }
+          } else {
+            pure_send_decl_summary(tc, true, name)
+          }
+          if !sum.base_ok {
+            return false
+          }
+          let req = sum.req_params
+          let mut pushed = false
+          let mut j = 0
+          while j < req.length() {
+            if req[j] {
+              if j >= args.length() {
                 return false
               }
-              fi = fi + 1
+              if !pushed {
+                cur = args[j]
+                pushed = true
+              } else {
+                match work {
+                  Some(ws) => ws.push(args[j])
+                  None => work = Some([args[j]])
+                }
+              }
             }
-            vi = vi + 1
+            j = j + 1
           }
-          true
+          if pushed {
+            continue
+          }
         }
+        TEnum(name, args) => {
+          let sum = if tc.in_pass3 {
+            match tc.pure_immut_send_cache.get("E:" + name) {
+              Some(s) => s
+              None => pure_send_decl_summary(tc, false, name)
+            }
+          } else {
+            pure_send_decl_summary(tc, false, name)
+          }
+          if !sum.base_ok {
+            return false
+          }
+          let req = sum.req_params
+          let mut pushed = false
+          let mut j = 0
+          while j < req.length() {
+            if req[j] {
+              if j >= args.length() {
+                return false
+              }
+              if !pushed {
+                cur = args[j]
+                pushed = true
+              } else {
+                match work {
+                  Some(ws) => ws.push(args[j])
+                  None => work = Some([args[j]])
+                }
+              }
+            }
+            j = j + 1
+          }
+          if pushed {
+            continue
+          }
+        }
+        _ => return false
       }
     }
-    _ => false
+    match work {
+      Some(ws) =>
+        match ws.pop() {
+          Some(next) => cur = next
+          None => return true
+        }
+      None => return true
+    }
   }
+  true
 }
 
 ///|
@@ -9503,10 +9982,10 @@ fn expr_is_known_pure_send(tc : TypeChecker, env : Env, e : Expr) -> Bool {
     EMutArg(_, _) => false
     EIdent(name, _) =>
       match env_lookup(env, name) {
-        Some(b) => ty_is_pure_immut_send(tc, b.ty, [])
+        Some(b) => ty_is_pure_immut_send(tc, b.ty)
         None =>
           match tc.consts.get(name) {
-            Some(cty) => ty_is_pure_immut_send(tc, cty, [])
+            Some(cty) => ty_is_pure_immut_send(tc, cty)
             None => false
           }
       }
@@ -9514,7 +9993,7 @@ fn expr_is_known_pure_send(tc : TypeChecker, env : Env, e : Expr) -> Bool {
       match resolve_pkg_for_lookup(tc, q, env.in_default_arg) {
         Some(ipkg) =>
           match ipkg.tc.consts.get(m) {
-            Some(cty) => ty_is_pure_immut_send(tc, cty, [])
+            Some(cty) => ty_is_pure_immut_send(tc, cty)
             None => false
           }
         None => false
@@ -9714,7 +10193,7 @@ fn uniq_method_preserves_recv(
   match rty {
     TMutex(_) =>
       return (mname == "with_lock" || mname == "update" || mname == "replace_with") &&
-        ty_is_pure_immut_send(tc, ret_ty, []) &&
+        ty_is_pure_immut_send(tc, ret_ty) &&
         last_arg_pure_send_clo
     TChannel(et) => {
       if mname == "send" || mname == "try_send" {
@@ -9724,7 +10203,7 @@ fn uniq_method_preserves_recv(
         return true
       }
       if mname == "recv" || mname == "try_recv" || mname == "try_drain" || mname == "recv_timeout" {
-        return ty_is_pure_immut_send(tc, et, [])
+        return ty_is_pure_immut_send(tc, et)
       }
       return false
     }
@@ -9754,7 +10233,7 @@ fn uniq_method_preserves_recv(
       }
       if mname == "pop" || mname == "remove" || mname == "copy" || mname == "extend" ||
         mname == "to_imm" || mname == "take_imm" {
-        return ty_is_pure_immut_send(tc, et, [])
+        return ty_is_pure_immut_send(tc, et)
       }
       return false
     }
@@ -9769,7 +10248,7 @@ fn uniq_method_preserves_recv(
         return is_send_ty(tc, et, []) || safe_last_fresh
       }
       if mname == "copy" || mname == "to_imm" || mname == "blit_to" {
-        return ty_is_pure_immut_send(tc, et, [])
+        return ty_is_pure_immut_send(tc, et)
       }
       return false
     }
@@ -9777,7 +10256,7 @@ fn uniq_method_preserves_recv(
       if mname == "length" || mname == "is_empty" || mname == "clear" {
         return true
       }
-      if !uniq_ty_builtin_eq(kt) || !ty_is_pure_immut_send(tc, kt, []) {
+      if !uniq_ty_builtin_eq(kt) || !ty_is_pure_immut_send(tc, kt) {
         return false
       }
       if mname == "contains" || mname == "keys" {
@@ -9787,14 +10266,14 @@ fn uniq_method_preserves_recv(
         return is_send_ty(tc, et, []) || safe_last_fresh
       }
       if mname == "get" || mname == "remove" || mname == "copy" {
-        return ty_is_pure_immut_send(tc, et, [])
+        return ty_is_pure_immut_send(tc, et)
       }
       return false
     }
     _ => ()
   }
   // Opaque immutable-Ptr OS/FFI handles (no mutable fields, no RC buffers) called with pure-Send args.
-  if !uniq_ty_is_opaque_ptr_handle(tc, rty) || !ty_is_pure_immut_send(tc, ret_ty, []) {
+  if !uniq_ty_is_opaque_ptr_handle(tc, rty) || !ty_is_pure_immut_send(tc, ret_ty) {
     return false
   }
   let mut i = 0
@@ -9933,7 +10412,7 @@ fn uniq_call_preserves_arg(
   if !uniq_ty_is_opaque_ptr_handle(tc, arg_ty) {
     return false
   }
-  let ret_ok = ty_is_pure_immut_send(tc, ret_ty, []) ||
+  let ret_ok = ty_is_pure_immut_send(tc, ret_ty) ||
     uniq_ty_no_ptr_or_opaque(tc, ret_ty, [])
   if !ret_ok {
     return false
@@ -9953,7 +10432,7 @@ fn uniq_tys_non_send_count(tc : TypeChecker, tys : Array[Ty]) -> Int {
   let mut cnt = 0
   let mut i = 0
   while i < tys.length() {
-    if !ty_is_pure_immut_send(tc, tys[i], []) {
+    if !ty_is_pure_immut_send(tc, tys[i]) {
       cnt = cnt + 1
     }
     i = i + 1
@@ -9980,7 +10459,7 @@ fn uniq_ty_is_opaque_ptr_handle(tc : TypeChecker, t : Ty) -> Bool {
             match fty {
               TPtr => has_ptr = true
               _ =>
-                if !ty_is_pure_immut_send(tc, fty, []) {
+                if !ty_is_pure_immut_send(tc, fty) {
                   return false
                 }
             }
@@ -10003,7 +10482,7 @@ fn uniq_call_returns_fresh(
   children_fresh : Bool,
   strict~ : Bool = false,
 ) -> Bool {
-  if ty_is_pure_immut_send(tc, ret_ty, []) {
+  if ty_is_pure_immut_send(tc, ret_ty) {
     return true
   }
   if strict {
@@ -10207,7 +10686,7 @@ fn check_expr_slow(
             Some(cb) => {
               cb.is_escaped = true
               let cap_send = !cb.is_mut && (is_send_ty(tc, cb.ty, []) || cb.is_send_clo)
-              let cap_pure_send = !cb.is_mut && ty_is_pure_immut_send(tc, cb.ty, [])
+              let cap_pure_send = !cb.is_mut && ty_is_pure_immut_send(tc, cb.ty)
               if !cap_pure_send {
                 u_clo_pure_send = false
                 if !(caps[ci].is_moved && !cb.is_mut && cb.is_unique && cb.repeat_depth >= env.uniq_repeat_depth) {
@@ -10338,21 +10817,21 @@ fn check_expr_slow(
             u_nullary = uniq_is_nullary_variant(tc, env, expr, ty)
           }
         }
-        env.last_expr_fresh = u_nullary || ty_is_pure_immut_send(tc, ty, [])
+        env.last_expr_fresh = u_nullary || ty_is_pure_immut_send(tc, ty)
       }
       EMove(_, _) => {
         env.last_expr_send_clo = u_move_was_sc
-        env.last_expr_fresh = u_move_was_u || u_move_was_sc || ty_is_pure_immut_send(tc, ty, [])
+        env.last_expr_fresh = u_move_was_u || u_move_was_sc || ty_is_pure_immut_send(tc, ty)
       }
       EField(_, _, _) => {
-        let send_f = ty_is_pure_immut_send(tc, ty, [])
+        let send_f = ty_is_pure_immut_send(tc, ty)
         if send_f {
           uniq_restore_ident(env, u_saved_name, u_saved_u)
         }
         env.last_expr_fresh = send_f
       }
       EIndex(obj, _, _) => {
-        let send_e = ty_is_pure_immut_send(tc, ty, [])
+        let send_e = ty_is_pure_immut_send(tc, ty)
         let idx_safe = send_e && u_saved_name != "" && (match env.uniq_last_recv_ty {
           TMap(kt, _) => uniq_ty_builtin_eq(kt)
           _ => true
@@ -10391,7 +10870,7 @@ fn check_expr_slow(
         let copy_m = builtin_copy_recv && (mname == "copy" || mname == "slice" ||
           mname == "concat" || mname == "to_array" || mname == "to_bytes" ||
           mname == "take_bytes" || mname == "keys")
-        env.last_expr_fresh = if ty_is_pure_immut_send(tc, ty, []) {
+        env.last_expr_fresh = if ty_is_pure_immut_send(tc, ty) {
           true
         } else if (mname == "replace" || (mname == "replace_with" && env.mutex_takes)) && env.uniq_last_recv_ty is TMutex(_) {
           // The value taken out has no other owner left, but its parts may alias each other.
@@ -10402,7 +10881,7 @@ fn check_expr_slow(
         } else if copy_m {
           match ty {
             TBytes | TStringBuilder => true
-            TArray(et) | TFixedArray(et) | TMap(_, et) => ty_is_pure_immut_send(tc, et, [])
+            TArray(et) | TFixedArray(et) | TMap(_, et) => ty_is_pure_immut_send(tc, et)
             _ => false
           }
         } else {
@@ -10449,7 +10928,7 @@ fn check_expr_slow(
           _ => false
         }
         env.last_expr_fresh = if is_ctor_call {
-          ty_is_pure_immut_send(tc, ty, []) || u_children_fresh
+          ty_is_pure_immut_send(tc, ty) || u_children_fresh
         } else {
           u_weak = env.track_verify_alias && !uniq_call_returns_fresh(tc, env, callee, args, ty, u_children_fresh, strict=true)
           uniq_call_returns_fresh(tc, env, callee, args, ty, u_children_fresh)
@@ -10460,7 +10939,7 @@ fn check_expr_slow(
           uniq_restore_ident(env, u_saved_name, u_saved_u)
           uniq_restore_ident(env, u_saved_r_name, u_saved_r_u)
         }
-        env.last_expr_fresh = ty_is_pure_immut_send(tc, ty, []) || u_children_fresh
+        env.last_expr_fresh = ty_is_pure_immut_send(tc, ty) || u_children_fresh
       }
       EClosure(_, _, _, _) => {
         match u_clo_nonmoved {
@@ -10475,23 +10954,23 @@ fn check_expr_slow(
       }
       EArrayLit(_, _) | ETuple(_, _) | EStructLit(_, _, _, _) | EDotVariant(_, _, _)
       | EUnary(_, _, _) | EAs(_, _, _) | ETry(_, _) | ENamedArg(_, _, _, _) =>
-        env.last_expr_fresh = ty_is_pure_immut_send(tc, ty, []) || u_children_fresh
+        env.last_expr_fresh = ty_is_pure_immut_send(tc, ty) || u_children_fresh
       EMutArg(place, _) => {
         uniq_invalidate_place(env, place)
-        env.last_expr_fresh = ty_is_pure_immut_send(tc, ty, [])
+        env.last_expr_fresh = ty_is_pure_immut_send(tc, ty)
       }
       EBlock(_, _) | EIf(_, _, _, _) | EMatch(_, _, _) => ()
       EPath(q, m, _) => {
         let named = (ty is TFn(_, _)) && expr_is_named_thread_fn(tc, q, m)
         env.last_expr_send_clo = named
         env.last_expr_pure_send_clo = named
-        env.last_expr_fresh = uniq_is_nullary_variant(tc, env, expr, ty) || ty_is_pure_immut_send(tc, ty, [])
+        env.last_expr_fresh = uniq_is_nullary_variant(tc, env, expr, ty) || ty_is_pure_immut_send(tc, ty)
       }
       EInt(_, _) | EInt64(_, _) | EUInt(_, _) | EUInt64(_, _) | EDouble(_, _) | EFloat(_, _)
       | EBool(_, _) | EByte(_, _) | EChar(_, _) | EString(_, _) | EInterp(_, _)
       | EIs(_, _, _) | ESpawn(_, _, _) | EUnit(_) =>
         env.last_expr_fresh = true
-      _ => env.last_expr_fresh = ty_is_pure_immut_send(tc, ty, [])
+      _ => env.last_expr_fresh = ty_is_pure_immut_send(tc, ty)
     }
     env.children_all_fresh = u_parent_children_fresh && env.last_expr_fresh
     if env.track_verify_alias {
@@ -10499,7 +10978,7 @@ fn check_expr_slow(
         env.last_expr_weak
       } else {
         env.children_weak
-      })) && !ty_is_pure_immut_send(tc, ty, [])
+      })) && !ty_is_pure_immut_send(tc, ty)
       env.children_weak = u_parent_weak || env.last_expr_weak
     }
   }

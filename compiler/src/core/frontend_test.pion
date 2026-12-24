@@ -26807,3 +26807,512 @@ test "Send bound distinguishes thread-local reads from escaping aliases" {
   cr.tc.cur_send_tparams = ["T"]
   assert_true(is_send_ty_quick(cr.tc, TOption(TParam("T"))), "a Send T remains Send inside Option")
 }
+
+///|
+fn assert_pure_sum_eq(
+  got : Option[PureSendSummary],
+  exp_ok : Bool,
+  exp_req : Array[Bool],
+) -> Unit {
+  match got {
+    None => abort("expected Some(PureSendSummary), got None")
+    Some(s) => {
+      assert_eq(s.base_ok, exp_ok)
+      assert_eq(s.req_params.length(), exp_req.length())
+      for i in 0..<exp_req.length() {
+        assert_eq(s.req_params[i], exp_req[i])
+      }
+    }
+  }
+}
+
+///|
+test "pure_immut_send_cache declaration summaries, SCC, isolation, and priv invalidation" {
+  // 1. Mutually recursive SCCs, struct-enum mutual recursion, cross-edge PoisonA..E,
+  //    generics, phantom/expanding generics, and namespace isolation.
+  let scc_src =
+    #|struct BadA { b : Option[BadB], mut n : Int }
+    #|struct BadB { a : Option[BadA] }
+    #|struct BadA2 { b : Option[BadB2], mut n : Int }
+    #|struct BadB2 { a : Option[BadA2] }
+    #|struct PureA { b : Option[PureB] }
+    #|struct PureB { c : Option[PureC] }
+    #|struct PureC { a : Option[PureA], n : Int }
+    #|struct BadS { e : Option[BadE], mut x : Int }
+    #|enum BadE { Nil, Wrap(BadS) }
+    #|struct PureS { e : Option[PureE] }
+    #|enum PureE { PNil, PWrap(PureS) }
+    #|struct CompBadA { p : Option[CompBadP], q : Option[CompBadQ], xs : Array[Int] }
+    #|struct CompBadP { a : Option[CompBadA] }
+    #|struct CompBadQ { r : Option[CompBadR] }
+    #|struct CompBadR { p : Option[CompBadP] }
+    #|struct CompGoodA { p : Option[CompGoodP], q : Option[CompGoodQ] }
+    #|struct CompGoodP { a : Option[CompGoodA] }
+    #|struct CompGoodQ { r : Option[CompGoodR] }
+    #|struct CompGoodR { p : Option[CompGoodP] }
+    #|struct SibRoot { good : Option[PureA], bad : Option[BadA] }
+    #|struct Box[T] { item : T }
+    #|struct Expand[T] { next : Option[Expand[(T, T)]] }
+    #|struct ExpandItem[T] { item : T, next : Option[ExpandItem[(T, T)]] }
+    #|struct PureSrc { n : Int }
+    #|enum ImpureSrc { Hold(Array[Int]) }
+    #|struct P3Off { n : Int }
+    #|struct P3On { n : Int }
+    #|struct PoisonA { b : Option[PoisonB], e : Option[PoisonE], mut bad : Int }
+    #|struct PoisonB { c : Option[PoisonC] }
+    #|struct PoisonC { d : Option[PoisonD], a : Option[PoisonA] }
+    #|struct PoisonD { b : Option[PoisonB] }
+    #|struct PoisonE { d : Option[PoisonD] }
+    #|struct GoodPoisonA { b : Option[GoodPoisonB], e : Option[GoodPoisonE] }
+    #|struct GoodPoisonB { c : Option[GoodPoisonC] }
+    #|struct GoodPoisonC { d : Option[GoodPoisonD], a : Option[GoodPoisonA] }
+    #|struct GoodPoisonD { b : Option[GoodPoisonB] }
+    #|struct GoodPoisonE { d : Option[GoodPoisonD] }
+    #|struct MutParent { sub : Option[SubA], mut flag : Int }
+    #|struct ImpureParent { sub : Option[SubA], xs : Array[Int] }
+    #|struct SubA { b : Option[SubB] }
+    #|struct SubB { a : Option[SubA] }
+  let cr = check_source_files_full("pure_send_scc", ["main.pion"], [scc_src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+
+  // Query BadB first and BadA2 first: all nodes in impure SCC settle base_ok=false.
+  assert_eq(ty_is_pure_immut_send(cr.tc, TStruct("BadB", [])), false)
+  assert_eq(ty_is_pure_immut_send(cr.tc, TStruct("BadA", [])), false)
+  assert_pure_sum_eq(cr.tc.pure_immut_send_cache.get("S:BadA"), false, [])
+  assert_pure_sum_eq(cr.tc.pure_immut_send_cache.get("S:BadB"), false, [])
+  assert_eq(ty_is_pure_immut_send(cr.tc, TStruct("BadA2", [])), false)
+  assert_eq(ty_is_pure_immut_send(cr.tc, TStruct("BadB2", [])), false)
+  assert_pure_sum_eq(cr.tc.pure_immut_send_cache.get("S:BadA2"), false, [])
+  assert_pure_sum_eq(cr.tc.pure_immut_send_cache.get("S:BadB2"), false, [])
+
+  // 3-node pure SCC: all three settle base_ok=true.
+  assert_eq(ty_is_pure_immut_send(cr.tc, TStruct("PureA", [])), true)
+  assert_eq(ty_is_pure_immut_send(cr.tc, TStruct("PureB", [])), true)
+  assert_eq(ty_is_pure_immut_send(cr.tc, TStruct("PureC", [])), true)
+  assert_pure_sum_eq(cr.tc.pure_immut_send_cache.get("S:PureA"), true, [])
+  assert_pure_sum_eq(cr.tc.pure_immut_send_cache.get("S:PureB"), true, [])
+  assert_pure_sum_eq(cr.tc.pure_immut_send_cache.get("S:PureC"), true, [])
+
+  // Fast-path primitive / non-pure checks.
+  assert_eq(ty_is_pure_immut_send(cr.tc, TScope), true)
+  assert_eq(ty_is_pure_immut_send(cr.tc, TWorld), true)
+  assert_eq(ty_is_pure_immut_send(cr.tc, TAtomicInt), true)
+  assert_eq(ty_is_pure_immut_send(cr.tc, TImmBytes), true)
+  assert_eq(ty_is_pure_immut_send(cr.tc, TImmBytesView), true)
+  assert_eq(ty_is_pure_immut_send(cr.tc, TArray(TInt)), false)
+  assert_eq(ty_is_pure_immut_send(cr.tc, TMutex(TInt)), false)
+  assert_eq(ty_is_pure_immut_send(cr.tc, TChannel(TInt)), false)
+  assert_eq(ty_is_pure_immut_send(cr.tc, TPtr), false)
+  assert_eq(ty_is_pure_immut_send(cr.tc, TFn([TInt], TInt)), false)
+
+  // Struct-enum mutual recursion.
+  assert_eq(ty_is_pure_immut_send(cr.tc, TEnum("BadE", [])), false)
+  assert_eq(ty_is_pure_immut_send(cr.tc, TStruct("BadS", [])), false)
+  assert_eq(ty_is_pure_immut_send(cr.tc, TEnum("PureE", [])), true)
+  assert_eq(ty_is_pure_immut_send(cr.tc, TStruct("PureS", [])), true)
+  assert_pure_sum_eq(cr.tc.pure_immut_send_cache.get("E:PureE"), true, [])
+  assert_pure_sum_eq(cr.tc.pure_immut_send_cache.get("S:PureS"), true, [])
+
+  // Impure/pure SCC components and sibling isolation.
+  assert_eq(ty_is_pure_immut_send(cr.tc, TStruct("CompBadA", [])), false)
+  assert_pure_sum_eq(cr.tc.pure_immut_send_cache.get("S:CompBadA"), false, [])
+  assert_pure_sum_eq(cr.tc.pure_immut_send_cache.get("S:CompBadP"), false, [])
+  assert_pure_sum_eq(cr.tc.pure_immut_send_cache.get("S:CompBadQ"), false, [])
+  assert_pure_sum_eq(cr.tc.pure_immut_send_cache.get("S:CompBadR"), false, [])
+  assert_eq(ty_is_pure_immut_send(cr.tc, TStruct("CompGoodA", [])), true)
+  assert_pure_sum_eq(cr.tc.pure_immut_send_cache.get("S:CompGoodP"), true, [])
+  assert_pure_sum_eq(cr.tc.pure_immut_send_cache.get("S:CompGoodQ"), true, [])
+  assert_pure_sum_eq(cr.tc.pure_immut_send_cache.get("S:CompGoodR"), true, [])
+  assert_eq(ty_is_pure_immut_send(cr.tc, TStruct("SibRoot", [])), false)
+  assert_pure_sum_eq(cr.tc.pure_immut_send_cache.get("S:PureA"), true, [])
+  assert_pure_sum_eq(cr.tc.pure_immut_send_cache.get("S:SibRoot"), false, [])
+
+  // Cross-edge PoisonA..E: PoisonA short-circuits on `mut bad` without poisoning PoisonE,
+  // then querying PoisonE resolves E..B against cached PoisonA=false. GoodPoisonA..E all settle true.
+  assert_eq(ty_is_pure_immut_send(cr.tc, TStruct("PoisonA", [])), false)
+  assert_pure_sum_eq(cr.tc.pure_immut_send_cache.get("S:PoisonA"), false, [])
+  assert_true(cr.tc.pure_immut_send_cache.get("S:PoisonE") is None, "PoisonE must not be poisoned true")
+  assert_eq(ty_is_pure_immut_send(cr.tc, TStruct("PoisonE", [])), false)
+  assert_pure_sum_eq(cr.tc.pure_immut_send_cache.get("S:PoisonB"), false, [])
+  assert_pure_sum_eq(cr.tc.pure_immut_send_cache.get("S:PoisonC"), false, [])
+  assert_pure_sum_eq(cr.tc.pure_immut_send_cache.get("S:PoisonD"), false, [])
+  assert_pure_sum_eq(cr.tc.pure_immut_send_cache.get("S:PoisonE"), false, [])
+  assert_eq(ty_is_pure_immut_send(cr.tc, TStruct("GoodPoisonA", [])), true)
+  assert_pure_sum_eq(cr.tc.pure_immut_send_cache.get("S:GoodPoisonA"), true, [])
+  assert_pure_sum_eq(cr.tc.pure_immut_send_cache.get("S:GoodPoisonE"), true, [])
+  // MutParent short-circuits on `mut flag`; ImpureParent expands SubA <-> SubB alongside Array[Int].
+  assert_eq(ty_is_pure_immut_send(cr.tc, TStruct("MutParent", [])), false)
+  assert_pure_sum_eq(cr.tc.pure_immut_send_cache.get("S:MutParent"), false, [])
+  assert_true(cr.tc.pure_immut_send_cache.get("S:SubA") is None, "MutParent short-circuits before SubA")
+  assert_eq(ty_is_pure_immut_send(cr.tc, TStruct("ImpureParent", [])), false)
+  assert_pure_sum_eq(cr.tc.pure_immut_send_cache.get("S:ImpureParent"), false, [])
+  assert_pure_sum_eq(cr.tc.pure_immut_send_cache.get("S:SubA"), true, [])
+  assert_pure_sum_eq(cr.tc.pure_immut_send_cache.get("S:SubB"), true, [])
+
+  // Namespace isolation ("S:" vs "E:") and declaration-level generics (no arg-key collisions).
+  match cr.tc.structs.get("PureSrc") {
+    Some(si) => cr.tc.structs.set("SameName", si)
+    None => abort("missing PureSrc")
+  }
+  match cr.tc.enums.get("ImpureSrc") {
+    Some(ei) => cr.tc.enums.set("SameName", ei)
+    None => abort("missing ImpureSrc")
+  }
+  assert_eq(ty_is_pure_immut_send(cr.tc, TStruct("SameName", [])), true)
+  assert_eq(ty_is_pure_immut_send(cr.tc, TEnum("SameName", [])), false)
+  assert_pure_sum_eq(cr.tc.pure_immut_send_cache.get("S:SameName"), true, [])
+  assert_pure_sum_eq(cr.tc.pure_immut_send_cache.get("E:SameName"), false, [])
+
+  for _ in 0..<2 {
+    assert_eq(ty_is_pure_immut_send(cr.tc, TStruct("Box", [TInt])), true)
+    assert_eq(ty_is_pure_immut_send(cr.tc, TStruct("Box", [TArray(TInt)])), false)
+    assert_eq(ty_is_pure_immut_send(cr.tc, TStruct("Box", [TStruct("PureSrc", [])])), true)
+    assert_eq(ty_is_pure_immut_send(cr.tc, TStruct("Box", [TParam("PureSrc")])), false)
+    assert_eq(ty_is_pure_immut_send(cr.tc, TStruct("Box", [TDynTrait("PureSrc")])), false)
+    assert_eq(ty_is_pure_immut_send(cr.tc, TStruct("Box", [TStruct("SameName", [])])), true)
+    assert_eq(ty_is_pure_immut_send(cr.tc, TStruct("Box", [TEnum("SameName", [])])), false)
+    assert_eq(ty_is_pure_immut_send(cr.tc, TOption(TTuple([TInt, TScope]))), true)
+    assert_eq(ty_is_pure_immut_send(cr.tc, TOption(TTuple([TInt, TArray(TInt)]))), false)
+  }
+  assert_pure_sum_eq(cr.tc.pure_immut_send_cache.get("S:Box"), true, [true])
+
+  // Expanding generics: Expand never stores T (req=[false]); ExpandItem stores T (req=[true]).
+  assert_eq(ty_is_pure_immut_send(cr.tc, TStruct("Expand", [TInt])), true)
+  assert_eq(ty_is_pure_immut_send(cr.tc, TStruct("Expand", [TArray(TInt)])), true)
+  assert_pure_sum_eq(cr.tc.pure_immut_send_cache.get("S:Expand"), true, [false])
+  assert_eq(ty_is_pure_immut_send(cr.tc, TStruct("ExpandItem", [TInt])), true)
+  assert_eq(ty_is_pure_immut_send(cr.tc, TStruct("ExpandItem", [TArray(TInt)])), false)
+  assert_pure_sum_eq(cr.tc.pure_immut_send_cache.get("S:ExpandItem"), true, [true])
+
+  // in_pass3 == false guard: neither writes nor reads pure_immut_send_cache.
+  let saved_p3 = cr.tc.in_pass3
+  cr.tc.in_pass3 = false
+  assert_eq(ty_is_pure_immut_send(cr.tc, TStruct("P3Off", [])), true)
+  assert_true(cr.tc.pure_immut_send_cache.get("S:P3Off") is None, "P3Off must stay uncached")
+  cr.tc.pure_immut_send_cache.set("S:P3Off", PureSendSummary::{ base_ok: false, req_params: [] })
+  assert_eq(ty_is_pure_immut_send(cr.tc, TStruct("P3Off", [])), true)
+  cr.tc.in_pass3 = saved_p3
+  assert_eq(ty_is_pure_immut_send(cr.tc, TStruct("P3Off", [])), false)
+  assert_eq(ty_is_pure_immut_send(cr.tc, TStruct("P3On", [])), true)
+  assert_pure_sum_eq(cr.tc.pure_immut_send_cache.get("S:P3On"), true, [])
+
+  // 2. 40-layer acyclic pure chain.
+  let chain_sb = StringBuilder()
+  for ci in 0..<40 {
+    if ci < 39 {
+      chain_sb.write_string("struct Chain" + ci.to_string() + " { next : Option[Chain" + (ci + 1).to_string() + "] }\n")
+    } else {
+      chain_sb.write_string("struct Chain39 { n : Int }\n")
+    }
+  }
+  let cr_chain = check_source_files_full("pure_send_chain40", ["chain.pion"], [chain_sb.to_string()])
+  assert_true(cr_chain.diagnostics.length() == 0, check_result_to_json(cr_chain.diagnostics))
+  assert_eq(ty_is_pure_immut_send(cr_chain.tc, TStruct("Chain0", [])), true)
+  assert_pure_sum_eq(cr_chain.tc.pure_immut_send_cache.get("S:Chain0"), true, [])
+  assert_pure_sum_eq(cr_chain.tc.pure_immut_send_cache.get("S:Chain39"), true, [])
+
+  // 3. Unknown nominal types return false without caching false on leaf or parent.
+  let cr_unk = check_source_files_full("pure_send_unk", ["unk.pion"], ["struct OuterUnk { x : Int }"])
+  assert_true(cr_unk.diagnostics.length() == 0, check_result_to_json(cr_unk.diagnostics))
+  match cr_unk.tc.structs.get("OuterUnk") {
+    Some(si) =>
+      cr_unk.tc.structs.set("OuterUnk", StructInfo::{ ..si, field_tys: [TStruct("NoSuchLeaf", [])] })
+    None => abort("missing OuterUnk")
+  }
+  assert_eq(ty_is_pure_immut_send(cr_unk.tc, TStruct("NoSuchLeaf", [])), false)
+  assert_eq(ty_is_pure_immut_send(cr_unk.tc, TStruct("OuterUnk", [])), false)
+  assert_true(cr_unk.tc.pure_immut_send_cache.get("S:NoSuchLeaf") is None, "unknown leaf uncached")
+  assert_true(cr_unk.tc.pure_immut_send_cache.get("S:OuterUnk") is None, "unknown parent uncached")
+
+  // 4. Lazy registration of private imported struct/enum clears cache (manual + real default arg).
+  let dep_src =
+    #|struct PrivS { n : Int }
+    #|enum PrivE { Mk(Int) }
+    #|pub fn use_priv_cfg(x : Int = PrivS::{ n: 7 }.n) -> Int { x }
+  let cr_dep = check_source_files_full("priv_dep", ["dep.pion"], [dep_src])
+  assert_true(cr_dep.diagnostics.length() == 0, check_result_to_json(cr_dep.diagnostics))
+  let ipkg = ImportedPkg::{ name: "priv_dep", tc: cr_dep.tc }
+  let cr_main = check_source_files_full("priv_main", ["main.pion"], ["struct Keep { n : Int }"])
+  assert_true(cr_main.diagnostics.length() == 0, check_result_to_json(cr_main.diagnostics))
+  assert_eq(ty_is_pure_immut_send(cr_main.tc, TStruct("Keep", [])), true)
+  assert_true(cr_main.tc.pure_immut_send_cache.length() > 0, "cache should be populated")
+  match cr_dep.tc.structs.get("PrivS") {
+    Some(si) => {
+      tc_ensure_priv_struct_registered(cr_main.tc, ipkg, "PrivS", si)
+      assert_eq(cr_main.tc.pure_immut_send_cache.length(), 0)
+    }
+    None => abort("missing PrivS")
+  }
+  assert_eq(ty_is_pure_immut_send(cr_main.tc, TStruct("priv_dep::PrivS", [])), true)
+  assert_true(cr_main.tc.pure_immut_send_cache.length() > 0, "cache should be repopulated")
+  match cr_dep.tc.enums.get("PrivE") {
+    Some(ei) => {
+      tc_ensure_priv_enum_registered(cr_main.tc, ipkg, "PrivE", ei)
+      assert_eq(cr_main.tc.pure_immut_send_cache.length(), 0)
+    }
+    None => abort("missing PrivE")
+  }
+  assert_eq(ty_is_pure_immut_send(cr_main.tc, TEnum("priv_dep::PrivE", [])), true)
+
+  let cr_app = check_source_files_with_imports(
+    "priv_app",
+    ["app.pion"],
+    ["import \"priv_dep\"\npub fn main() -> Int { priv_dep::use_priv_cfg() }\n"],
+    [ipkg],
+    true,
+  )
+  assert_true(cr_app.diagnostics.length() == 0, check_result_to_json(cr_app.diagnostics))
+  assert_true(cr_app.tc.structs.contains("priv_dep::PrivS"), "default arg must register priv_dep::PrivS")
+  assert_eq(ty_is_pure_immut_send(cr_app.tc, TStruct("priv_dep::PrivS", [])), true)
+}
+
+///|
+test "pure_immut_send_cache wide tree, 129-chain, Shift40, Rot77, and conditional edge summaries" {
+  // 1. 10-level shallow wide binary tree N0..N9 (1,023 distinct instances): zero drift cold vs warm
+  //    and real Channel::send([x]) passes with 0 E_NOT_SEND diagnostics.
+  let tree_sb = StringBuilder()
+  for i in 0..<9 {
+    tree_sb.write_string(
+      "struct N" + i.to_string() + "[T] { a : N" + (i + 1).to_string() + "[Option[T]], b : N" + (i + 1).to_string() + "[ImmArray[T]] }\n",
+    )
+  }
+  tree_sb.write_string("struct N9[T] { item : T }\n")
+  tree_sb.write_string("pub fn send_tree(ch : Channel[Array[N0[Int]]], x : N0[Int]) -> Unit { let xs = [x]; let _ = ch.send(move xs) }\n")
+  let cr_tree = check_source_files_full("pure_send_tree", ["tree.pion"], [tree_sb.to_string()])
+  assert_true(cr_tree.diagnostics.length() == 0, check_result_to_json(cr_tree.diagnostics))
+  let bad_tree_src = tree_sb.to_string() +
+    "pub fn send_bad_tree(ch : Channel[Array[N0[Array[Int]]]], x : N0[Array[Int]]) -> Unit { let xs = [x]; let _ = ch.send(move xs) }\n"
+  let cr_tree_bad = check_source_files_full("pure_send_tree_bad", ["tree.pion"], [bad_tree_src])
+  let mut saw_not_send = false
+  for d in cr_tree_bad.diagnostics {
+    if d.code == "E_NOT_SEND" {
+      saw_not_send = true
+    }
+  }
+  assert_true(saw_not_send, check_result_to_json(cr_tree_bad.diagnostics))
+  assert_eq(ty_is_pure_immut_send(cr_tree.tc, TStruct("N0", [TInt])), true)
+  assert_eq(ty_is_pure_immut_send(cr_tree.tc, TStruct("N0", [TInt])), true)
+  assert_eq(ty_is_pure_immut_send(cr_tree.tc, TStruct("N0", [TArray(TInt)])), false)
+  // Pre-warm left subtree before querying N0 on a fresh checker.
+  let cr_tree2 = check_source_files_full("pure_send_tree2", ["tree.pion"], [tree_sb.to_string()])
+  assert_true(cr_tree2.diagnostics.length() == 0, check_result_to_json(cr_tree2.diagnostics))
+  cr_tree2.tc.pure_immut_send_cache.clear()
+  assert_eq(ty_is_pure_immut_send(cr_tree2.tc, TStruct("N1", [TOption(TInt)])), true)
+  assert_eq(ty_is_pure_immut_send(cr_tree2.tc, TStruct("N0", [TInt])), true)
+  assert_eq(ty_is_pure_immut_send(cr_tree2.tc, TStruct("N0", [TArray(TInt)])), false)
+
+  // 2. 129-layer pure chain (cold and after warming L1) and 129-layer impure chain ending in mut.
+  let chain_sb = StringBuilder()
+  for ci in 0..<129 {
+    if ci < 128 {
+      chain_sb.write_string("struct L" + ci.to_string() + " { next : Option[L" + (ci + 1).to_string() + "] }\n")
+      chain_sb.write_string("struct BL" + ci.to_string() + " { next : Option[BL" + (ci + 1).to_string() + "] }\n")
+    } else {
+      chain_sb.write_string("struct L128 { n : Int }\n")
+      chain_sb.write_string("struct BL128 { mut n : Int }\n")
+    }
+  }
+  let cr_c129 = check_source_files_full("pure_send_c129", ["c129.pion"], [chain_sb.to_string()])
+  assert_true(cr_c129.diagnostics.length() == 0, check_result_to_json(cr_c129.diagnostics))
+  assert_eq(ty_is_pure_immut_send(cr_c129.tc, TStruct("L0", [])), true)
+  assert_eq(ty_is_pure_immut_send(cr_c129.tc, TStruct("BL0", [])), false)
+  cr_c129.tc.pure_immut_send_cache.clear()
+  assert_eq(ty_is_pure_immut_send(cr_c129.tc, TStruct("L1", [])), true)
+  assert_eq(ty_is_pure_immut_send(cr_c129.tc, TStruct("L0", [])), true)
+  assert_eq(ty_is_pure_immut_send(cr_c129.tc, TStruct("BL1", [])), false)
+  assert_eq(ty_is_pure_immut_send(cr_c129.tc, TStruct("BL0", [])), false)
+
+  // 3. Shift[T0..T39] (2^40 instances) and Rot[77 params] (period 9,699,690) with real probe fns.
+  let big_sb = StringBuilder()
+  big_sb.write_string("struct Shift[")
+  for i in 0..<40 {
+    if i > 0 { big_sb.write_string(", ") }
+    big_sb.write_string("T" + i.to_string())
+  }
+  big_sb.write_string("] {\n  item : T0\n  a : Option[Shift[")
+  for i in 1..<40 {
+    big_sb.write_string("T" + i.to_string() + ", ")
+  }
+  big_sb.write_string("Int]]\n  b : Option[Shift[")
+  for i in 1..<40 {
+    big_sb.write_string("T" + i.to_string() + ", ")
+  }
+  big_sb.write_string("Bool]]\n}\n")
+  big_sb.write_string("fn probe(x : Shift[")
+  for i in 0..<40 {
+    if i > 0 { big_sb.write_string(", ") }
+    big_sb.write_string("Int")
+  }
+  big_sb.write_string("]) -> Unit { let _ = x; let a = [1]; let _ = move a }\n")
+
+  let rot_lens : Array[Int] = [2, 3, 5, 7, 11, 13, 17, 19]
+  let rot_pfx : Array[String] = ["A", "B", "C", "D", "E", "F", "G", "H"]
+  big_sb.write_string("struct Rot[")
+  let mut first_p = true
+  for gi in 0..<rot_lens.length() {
+    for k in 0..<rot_lens[gi] {
+      if !first_p { big_sb.write_string(", ") }
+      first_p = false
+      big_sb.write_string(rot_pfx[gi] + k.to_string())
+    }
+  }
+  big_sb.write_string("] {\n  item : A0\n  next : Option[Rot[")
+  first_p = true
+  for gi in 0..<rot_lens.length() {
+    let gl = rot_lens[gi]
+    for k in 0..<gl {
+      if !first_p { big_sb.write_string(", ") }
+      first_p = false
+      big_sb.write_string(rot_pfx[gi] + ((k + 1) % gl).to_string())
+    }
+  }
+  big_sb.write_string("]]\n}\n")
+  big_sb.write_string("fn probe_rot(x : Rot[")
+  first_p = true
+  for gi in 0..<rot_lens.length() {
+    for k in 0..<rot_lens[gi] {
+      if !first_p { big_sb.write_string(", ") }
+      first_p = false
+      big_sb.write_string(if k == 0 { "Bool" } else { "Int" })
+    }
+  }
+  big_sb.write_string("]) -> Unit { let _ = x; let a = [1]; let _ = move a }\n")
+
+  // Nested conditional edges, phantom params, missing args, BadWithUnk, Dup[T, T].
+  big_sb.write_string(
+    "struct Box[T] { item : T }\n" +
+    "struct Wrapper[T] { v : T }\n" +
+    "struct Outer[T] { f : Box[Wrapper[T]] }\n" +
+    "struct Phantom[T] { n : Int }\n" +
+    "struct BadWithUnk[T] { x : Int, mut m : Int }\n" +
+    "struct BadArrWithUnk { u : Int, xs : Array[Int] }\n" +
+    "struct Dup[T] { item : T }\n" +
+    "struct FooMiss { b : Box[Int] }\n",
+  )
+
+  let cr_big = check_source_files_full("pure_send_big", ["big.pion"], [big_sb.to_string()])
+  assert_true(cr_big.diagnostics.length() == 0, check_result_to_json(cr_big.diagnostics))
+
+  let shift_ok : Array[Ty] = []
+  let shift_bad : Array[Ty] = []
+  let shift_exp_req : Array[Bool] = []
+  for i in 0..<40 {
+    shift_ok.push(TInt)
+    shift_bad.push(if i == 39 { TArray(TInt) } else { TInt })
+    shift_exp_req.push(true)
+  }
+  assert_eq(ty_is_pure_immut_send(cr_big.tc, TStruct("Shift", shift_ok)), true)
+  assert_eq(ty_is_pure_immut_send(cr_big.tc, TStruct("Shift", shift_bad)), false)
+  assert_pure_sum_eq(cr_big.tc.pure_immut_send_cache.get("S:Shift"), true, shift_exp_req)
+
+  let rot_ok : Array[Ty] = []
+  let rot_bad_a1 : Array[Ty] = []
+  let rot_ok_e0 : Array[Ty] = []
+  let rot_exp_req : Array[Bool] = []
+  let mut idx = 0
+  for gi in 0..<rot_lens.length() {
+    for k in 0..<rot_lens[gi] {
+      let base_t : Ty = if k == 0 { TBool } else { TInt }
+      rot_ok.push(base_t)
+      rot_bad_a1.push(if idx == 1 { TArray(TInt) } else { base_t })
+      rot_ok_e0.push(if idx == 17 { TArray(TInt) } else { base_t })
+      rot_exp_req.push(idx == 0 || idx == 1)
+      idx = idx + 1
+    }
+  }
+  assert_eq(ty_is_pure_immut_send(cr_big.tc, TStruct("Rot", rot_ok)), true)
+  assert_eq(ty_is_pure_immut_send(cr_big.tc, TStruct("Rot", rot_bad_a1)), false)
+  assert_eq(ty_is_pure_immut_send(cr_big.tc, TStruct("Rot", rot_ok_e0)), true)
+  assert_pure_sum_eq(cr_big.tc.pure_immut_send_cache.get("S:Rot"), true, rot_exp_req)
+
+  // Phantom params, unknown args, nested conditional edges, missing args.
+  assert_eq(ty_is_pure_immut_send(cr_big.tc, TStruct("Phantom", [TArray(TInt)])), true)
+  assert_eq(ty_is_pure_immut_send(cr_big.tc, TStruct("Phantom", [TStruct("NoSuch", [])])), true)
+  assert_pure_sum_eq(cr_big.tc.pure_immut_send_cache.get("S:Phantom"), true, [false])
+  assert_eq(ty_is_pure_immut_send(cr_big.tc, TStruct("Box", [TStruct("NoSuch", [])])), false)
+  assert_pure_sum_eq(cr_big.tc.pure_immut_send_cache.get("S:Box"), true, [true])
+  assert_true(cr_big.tc.pure_immut_send_cache.get("S:NoSuch") is None, "NoSuch uncached")
+  assert_eq(ty_is_pure_immut_send(cr_big.tc, TStruct("Outer", [TInt])), true)
+  assert_eq(ty_is_pure_immut_send(cr_big.tc, TStruct("Outer", [TArray(TInt)])), false)
+  assert_pure_sum_eq(cr_big.tc.pure_immut_send_cache.get("S:Outer"), true, [true])
+  assert_eq(ty_is_pure_immut_send(cr_big.tc, TStruct("Box", [])), false)
+
+  // BadWithUnk: unknown field before mut field still settles definitively false.
+  match cr_big.tc.structs.get("BadWithUnk") {
+    Some(si) =>
+      cr_big.tc.structs.set("BadWithUnk", StructInfo::{ ..si, field_tys: [TStruct("NoSuch", []), TInt] })
+    None => abort("missing BadWithUnk")
+  }
+  assert_eq(ty_is_pure_immut_send(cr_big.tc, TStruct("BadWithUnk", [TInt])), false)
+  assert_pure_sum_eq(cr_big.tc.pure_immut_send_cache.get("S:BadWithUnk"), false, [])
+
+  // BadArrWithUnk: non-mut unknown field followed by Array[Int] still settles definitively false.
+  match cr_big.tc.structs.get("BadArrWithUnk") {
+    Some(si) =>
+      cr_big.tc.structs.set("BadArrWithUnk", StructInfo::{ ..si, field_tys: [TStruct("NoSuch", []), TArray(TInt)] })
+    None => abort("missing BadArrWithUnk")
+  }
+  assert_eq(ty_is_pure_immut_send(cr_big.tc, TStruct("BadArrWithUnk", [])), false)
+  assert_pure_sum_eq(cr_big.tc.pure_immut_send_cache.get("S:BadArrWithUnk"), false, [])
+
+  // Duplicate type param name matches make_subst last-index-wins semantics.
+  match cr_big.tc.structs.get("Dup") {
+    Some(si) => {
+      let ddecl = StructDecl::{ ..si.decl, type_params: ["T", "T"] }
+      cr_big.tc.structs.set("Dup", StructInfo::{ ..si, decl: ddecl, field_tys: [TParam("T")] })
+    }
+    None => abort("missing Dup")
+  }
+  assert_eq(ty_is_pure_immut_send(cr_big.tc, TStruct("Dup", [TArray(TInt), TInt])), true)
+  assert_eq(ty_is_pure_immut_send(cr_big.tc, TStruct("Dup", [TInt, TArray(TInt)])), false)
+  assert_pure_sum_eq(cr_big.tc.pure_immut_send_cache.get("S:Dup"), true, [false, true])
+
+  // Missing type argument inside a field (FooMiss.b : Box with 0 args) with cold cache,
+  // exercising the deferred TArray(TInt) sentinel path when Box is not from_cache.
+  match cr_big.tc.structs.get("FooMiss") {
+    Some(si) =>
+      cr_big.tc.structs.set("FooMiss", StructInfo::{ ..si, field_tys: [TStruct("Box", [])] })
+    None => abort("missing FooMiss")
+  }
+  cr_big.tc.pure_immut_send_cache.clear()
+  assert_eq(ty_is_pure_immut_send(cr_big.tc, TStruct("FooMiss", [])), false)
+  assert_pure_sum_eq(cr_big.tc.pure_immut_send_cache.get("S:FooMiss"), false, [])
+  assert_pure_sum_eq(cr_big.tc.pure_immut_send_cache.get("S:Box"), true, [true])
+
+  // 4. Shared Ty DAG deduplication (Q0..Q20 4^20 path DAG + real probe_q20 + non-adjacent sharing
+  //    + impure last branch + pure_decl_ingest_ty shared DAG field).
+  let q20_sb = StringBuilder()
+  q20_sb.write_string("struct Q0[T] { payload : Option[T], n : Int }\n")
+  for i in 1..<21 {
+    q20_sb.write_string("struct Q" + i.to_string() + "[T] { f : Q" + (i - 1).to_string() + "[(T, T, T, T)] }\n")
+  }
+  q20_sb.write_string(
+    "struct DagField { n : Int }\n" +
+    "struct BadDagField { n : Int }\n" +
+    "pub fn probe_q20(x : Q20[Int]) -> Int { let a = [1]; let _ = move a; x.f.f.f.f.f.f.f.f.f.f.f.f.f.f.f.f.f.f.f.f.n }\n",
+  )
+  let cr_q20 = check_source_files_full("pure_send_q20", ["q20.pion"], [q20_sb.to_string()])
+  assert_true(cr_q20.diagnostics.length() == 0, check_result_to_json(cr_q20.diagnostics))
+  let mut dag : Ty = TInt
+  let mut bad_dag : Ty = TArray(TInt)
+  for _ in 0..<20 {
+    dag = TTuple([dag, dag, dag, dag])
+    bad_dag = TTuple([bad_dag, bad_dag, bad_dag, bad_dag])
+  }
+  assert_eq(ty_is_pure_immut_send(cr_q20.tc, TStruct("Q0", [dag])), true)
+  let sh = TTuple([TInt, TString])
+  assert_eq(ty_is_pure_immut_send(cr_q20.tc, TTuple([sh, TTuple([TBool, sh])])), true)
+  assert_eq(ty_is_pure_immut_send(cr_q20.tc, TTuple([dag, dag, TArray(TInt)])), false)
+  assert_eq(ty_is_pure_immut_send(cr_q20.tc, TStruct("Q0", [TTuple([dag, dag, dag, TArray(TInt)])])), false)
+  assert_eq(ty_is_pure_immut_send(cr_q20.tc, TStruct("Q0", [bad_dag])), false)
+  match cr_q20.tc.structs.get("DagField") {
+    Some(si) => cr_q20.tc.structs.set("DagField", StructInfo::{ ..si, field_tys: [dag] })
+    None => abort("missing DagField")
+  }
+  match cr_q20.tc.structs.get("BadDagField") {
+    Some(si) => cr_q20.tc.structs.set("BadDagField", StructInfo::{ ..si, field_tys: [TTuple([dag, dag, dag, TArray(TInt)])] })
+    None => abort("missing BadDagField")
+  }
+  assert_eq(ty_is_pure_immut_send(cr_q20.tc, TStruct("DagField", [])), true)
+  assert_eq(ty_is_pure_immut_send(cr_q20.tc, TStruct("BadDagField", [])), false)
+}
