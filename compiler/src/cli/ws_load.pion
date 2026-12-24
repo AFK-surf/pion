@@ -1410,6 +1410,8 @@ struct DrvGitCtx {
   fetched : Map[String, Bool]
   ws_root : Option[DrvEnclosingWs]
   ws_member_canon : Map[String, Bool]
+  /// Manifests met on walks to enclosing workspaces, by directory.
+  ws_cache : Map[String, DrvWsWalkEntry]
   anchor_root : String
   /// Tiered unaliased root/workspace pin candidates (resolved lazily on demand):
   /// tier 1 = `[workspace.dependencies]` + workspace member / root package names;
@@ -1787,67 +1789,92 @@ fn drv_ws_expand_member_pat(
 }
 
 ///|
-fn drv_ws_declares_member(
+/// One directory of a walk to an enclosing `[workspace]`: `ws` is set when its
+/// `pion.toml` declares one. `members` holds every member's canonical directory
+/// once a lookup needed them all, and is empty until then.
+struct DrvWsWalkEntry {
+  ws : Option[DrvEnclosingWs]
+  ws_canon : String
+  members : Map[String, Bool]
+  mf_path : String
+  mf_text : String
+}
+
+///|
+fn drv_ws_walk_entry(world : World, dir : String, mf_path : String, mf_text : String) -> DrvWsWalkEntry {
+  let mut ws : Option[DrvEnclosingWs] = None
+  let mut ws_canon = ""
+  match parse_pion_toml(mf_text) {
+    Ok(mf) if mf.is_workspace => {
+      // A bare `X:` names the current directory of that drive, not its root.
+      let root_dir = drv_normalize_path(dir)
+      ws = Some(DrvEnclosingWs::{ root_dir, manifest: mf, manifest_text: mf_text })
+      ws_canon = drv_canon_dir(world, root_dir)
+    }
+    _ => ()
+  }
+  DrvWsWalkEntry::{ ws, ws_canon, members: Map([]), mf_path, mf_text }
+}
+
+///|
+/// Whether canonical `target` is the root or a member of the workspace of `e`.
+/// Its path below the root is matched against the member patterns first; only a
+/// miss, which a member symlinked from elsewhere also is, lists all members.
+fn drv_ws_has_member(world : World, e : DrvWsWalkEntry, target : String) -> Bool {
+  match e.ws {
+    None => false
+    Some(ws) => {
+      if e.members.length() == 0 {
+        if drv_ws_member_by_path(world, ws, e.ws_canon, target) {
+          return true
+        }
+        drv_ws_add_member_canons(world, ws, e.ws_canon, e.members)
+      }
+      e.members.contains(target)
+    }
+  }
+}
+
+///|
+fn drv_ws_member_by_path(
   world : World,
-  ws_root : String,
-  ws_mf : PackageManifest,
-  target_canon : String,
+  ws : DrvEnclosingWs,
+  ws_canon : String,
+  target : String,
 ) -> Bool {
-  let norm_root = drv_normalize_path(ws_root)
-  let canon_root = drv_canon_dir(world, norm_root)
-  if canon_root == target_canon {
+  if target == ws_canon {
     return true
   }
-  // Fast pass: check direct non-glob member paths against `canon_root` before
-  // resolving every sibling member with `realpath` (still verified via
-  // `drv_canon_dir` on a match so `..` across symlinks stays exact).
-  let mut i = 0
-  while i < ws_mf.workspace_members.length() {
-    let norm_pat = drv_normalize_path(ws_mf.workspace_members[i])
-    if !drv_str_has_star(norm_pat) {
-      let cand = drv_resolve_rel_path(canon_root, norm_pat)
-      if cand == target_canon &&
-        drv_canon_dir(world, drv_resolve_rel_path(norm_root, norm_pat)) == target_canon {
+  let rel = drv_ws_glob_rel(ws_canon, target)
+  for raw in ws.manifest.workspace_members {
+    let pat = drv_normalize_path(raw)
+    if drv_str_has_star(pat) {
+      if drv_ws_glob_member(world, ws_canon, rel, pat) is Some(_) {
         return true
       }
+    } else if drv_resolve_rel_path(ws_canon, pat) == target &&
+      // `..` in a member path can cross a symlink above the root.
+      drv_canon_dir(world, drv_resolve_rel_path(ws.root_dir, pat)) == target {
+      return true
     }
-    i = i + 1
-  }
-  i = 0
-  while i < ws_mf.workspace_members.length() {
-    let matched = drv_ws_expand_member_pat(world, norm_root, drv_normalize_path(ws_mf.workspace_members[i]))
-    let mut mi = 0
-    while mi < matched.length() {
-      if drv_canon_dir(world, matched[mi]) == target_canon {
-        return true
-      }
-      mi = mi + 1
-    }
-    i = i + 1
   }
   false
 }
 
 ///|
-fn drv_ws_member_canon_set(
+fn drv_ws_add_member_canons(
   world : World,
-  ws_root : String,
-  ws_mf : PackageManifest,
-) -> Map[String, Bool] {
-  let members : Map[String, Bool] = Map([])
-  let norm_root = drv_normalize_path(ws_root)
-  members.set(drv_canon_dir(world, norm_root), true)
-  let mut i = 0
-  while i < ws_mf.workspace_members.length() {
-    let matched = drv_ws_expand_member_pat(world, norm_root, drv_normalize_path(ws_mf.workspace_members[i]))
-    let mut mi = 0
-    while mi < matched.length() {
-      members.set(drv_canon_dir(world, matched[mi]), true)
-      mi = mi + 1
+  ws : DrvEnclosingWs,
+  ws_canon : String,
+  members : Map[String, Bool],
+) -> Unit {
+  members.set(ws_canon, true)
+  for raw in ws.manifest.workspace_members {
+    let matched = drv_ws_expand_member_pat(world, ws.root_dir, drv_normalize_path(raw))
+    for dir in matched {
+      members.set(drv_canon_dir(world, dir), true)
     }
-    i = i + 1
   }
-  members
 }
 
 ///|
@@ -1881,26 +1908,34 @@ fn drv_walk_enclosing_workspace(
   world : World,
   start_cur : String,
   target_canon : String,
+  cache : Map[String, DrvWsWalkEntry],
 ) -> Option[DrvEnclosingWs] {
   let mut cur = start_cur
   let mut depth = 0
   while depth < 16 {
-    let mf_path = drv_join_path(cur, "pion.toml")
-    if fs_exists(world, mf_path) {
-      match drv_read_manifest_opt(world, mf_path) {
-        Some((txt, mf)) =>
-          if mf.is_workspace &&
-            drv_ws_declares_member(world, cur, mf, target_canon) {
-            return Some(DrvEnclosingWs::{ root_dir: cur, manifest: mf, manifest_text: txt })
+    let entry = match cache.get(cur) {
+      Some(e) => Some(e)
+      None => {
+        let mf_path = drv_join_path(cur, "pion.toml")
+        match if fs_exists(world, mf_path) { fs_read(world, mf_path) } else { Err("") } {
+          Ok(txt) => {
+            let e = drv_ws_walk_entry(world, cur, mf_path, txt)
+            cache.set(cur, e)
+            Some(e)
           }
-        None => ()
+          Err(_) => None
+        }
       }
+    }
+    match entry {
+      Some(e) if drv_ws_has_member(world, e, target_canon) => return e.ws
+      _ => ()
     }
     if cur == "/" || cur == "." || cur.length() == 0 {
       break
     }
-    let parent = drv_parent_dir(cur)
-    if parent == cur || parent.length() == 0 {
+    let parent = drv_parent_dir_norm(cur)
+    if parent == cur || parent == "/" || parent.length() == 0 {
       break
     }
     cur = parent
@@ -1943,17 +1978,19 @@ fn drv_lock_path_for(world : World, root_dir : String) -> Option[String] {
 /// literal ancestors first (preserving caller path spelling and supporting
 /// outward member symlinks like `ws/ma -> /external/ma`), then falls back to
 /// physical ancestors (supporting inward symlinks like `view/ma -> ws/ma`).
+/// Lookups that share `cache` read and expand each workspace at most once.
 fn drv_find_enclosing_workspace(
   world : World,
   start_dir : String,
+  cache~ : Map[String, DrvWsWalkEntry] = Map([]),
 ) -> Option[DrvEnclosingWs] {
   let target_canon = drv_canon_dir(world, start_dir)
   let literal_abs = drv_abs_path(world, start_dir)
-  match drv_walk_enclosing_workspace(world, literal_abs, target_canon) {
+  match drv_walk_enclosing_workspace(world, literal_abs, target_canon, cache) {
     Some(ws) => Some(ws)
     None =>
       if target_canon != literal_abs {
-        drv_walk_enclosing_workspace(world, target_canon, target_canon)
+        drv_walk_enclosing_workspace(world, target_canon, target_canon, cache)
       } else {
         None
       }
@@ -1997,6 +2034,41 @@ fn drv_split_rel_segs(norm : String) -> Array[String] {
 }
 
 ///|
+/// Whether a member glob descends into a directory of this name.
+fn drv_ws_glob_enters(name : String) -> Bool {
+  name.length() > 0 &&
+  str_code_at(name, 0) != 46 &&
+  name != "_build" &&
+  name != "target" &&
+  name != "out" &&
+  name != "vendor"
+}
+
+///|
+/// `target` relative to `ws_canon` when a member glob can reach it, else "".
+fn drv_ws_glob_rel(ws_canon : String, target : String) -> String {
+  let rel = pkg_rebase_rel_path(ws_canon, target)
+  for seg in drv_split_rel_segs(rel) {
+    if !drv_ws_glob_enters(seg) {
+      return ""
+    }
+  }
+  rel
+}
+
+///|
+/// The directory at `rel` below `ws_root` when the glob `pat` makes it a member.
+fn drv_ws_glob_member(world : World, ws_root : String, rel : String, pat : String) -> Option[String] {
+  if manifest_match_member_pattern(pat, rel) {
+    let full = drv_resolve_rel_path(ws_root, rel)
+    if fs_exists(world, drv_join_path(full, "pion.toml")) {
+      return Some(full)
+    }
+  }
+  None
+}
+
+///|
 fn drv_glob_member_dirs(
   world : World,
   ws_root : String,
@@ -2008,12 +2080,12 @@ fn drv_glob_member_dirs(
   out : Array[String],
 ) -> Unit {
   if depth == pat_segs.length() {
-    if manifest_match_member_pattern(pat, cur_rel) {
-      let full = drv_resolve_rel_path(ws_root, cur_rel)
-      if fs_exists(world, drv_join_path(full, "pion.toml")) && !seen.contains(full) {
+    match drv_ws_glob_member(world, ws_root, cur_rel, pat) {
+      Some(full) if !seen.contains(full) => {
         seen.set(full, true)
         out.push(full)
       }
+      _ => ()
     }
     return
   }
@@ -2031,12 +2103,7 @@ fn drv_glob_member_dirs(
   let mut i = 0
   while i < entries.length() {
     let name = entries[i]
-    if name.length() > 0 &&
-      str_code_at(name, 0) != 46 &&
-      name != "_build" &&
-      name != "target" &&
-      name != "out" &&
-      name != "vendor" {
+    if drv_ws_glob_enters(name) {
       if !seg_is_exact || name == seg_pat {
         let next_rel = if cur_rel.length() == 0 { name } else { cur_rel + "/" + name }
         let full = drv_join_path(ws_root, next_rel)
@@ -8966,9 +9033,9 @@ fn drv_same_pin_workspace(
   if ctx.ws_member_canon.contains(canon_child_dir) {
     return true
   }
-  let child_ws_opt = match drv_find_enclosing_workspace(world, raw_child_dir) {
+  let child_ws_opt = match drv_find_enclosing_workspace(world, raw_child_dir, cache=ctx.ws_cache) {
     Some(w) => Some(w)
-    None => drv_find_enclosing_workspace(world, canon_child_dir)
+    None => drv_find_enclosing_workspace(world, canon_child_dir, cache=ctx.ws_cache)
   }
   match child_ws_opt {
     None => true
@@ -9484,15 +9551,6 @@ fn drv_lock_diff(parsed : Array[LockEntry], resolved : Array[LockEntry]) -> Stri
 }
 
 ///|
-struct DrvExtWsCacheEntry {
-  ws : Option[DrvEnclosingWs]
-  ws_canon : String
-  members : Map[String, Bool]
-  mf_path : String
-  mf_text : String
-}
-
-///|
 fn drv_parent_dir_norm(cur : String) -> String {
   let p = drv_parent_dir(cur)
   if p.length() == 0 {
@@ -9527,11 +9585,10 @@ fn drv_is_path_escape_sid(source_id : String, declared_name : String) -> Bool {
 /// workspace is found.
 fn drv_walk_enclosing_ws_cached(
   world : World,
-  canon_memo : Map[String, String],
   manifest_paths : Array[String],
   manifest_texts : Map[String, String],
   ws_miss : Map[String, Bool],
-  ws_hit : Map[String, DrvExtWsCacheEntry],
+  ws_hit : Map[String, DrvWsWalkEntry],
   norm_dir : String,
 ) -> Option[(DrvEnclosingWs, String)] {
   let start_parent = drv_parent_dir_norm(norm_dir)
@@ -9561,41 +9618,7 @@ fn drv_walk_enclosing_ws_cached(
           }
           match txt_opt {
             Some(txt) => {
-              let entry = match parse_pion_toml(txt) {
-                Ok(mf) =>
-                  if mf.is_workspace {
-                    let ws = DrvEnclosingWs::{
-                      root_dir: cur,
-                      manifest: mf,
-                      manifest_text: txt,
-                    }
-                    let ws_canon = drv_canon_dir_cached(world, canon_memo, cur)
-                    let members = drv_ws_member_canon_set(world, cur, mf)
-                    DrvExtWsCacheEntry::{
-                      ws: Some(ws),
-                      ws_canon,
-                      members,
-                      mf_path,
-                      mf_text: txt,
-                    }
-                  } else {
-                    DrvExtWsCacheEntry::{
-                      ws: None,
-                      ws_canon: "",
-                      members: Map([]),
-                      mf_path,
-                      mf_text: txt,
-                    }
-                  }
-                Err(_) =>
-                  DrvExtWsCacheEntry::{
-                    ws: None,
-                    ws_canon: "",
-                    members: Map([]),
-                    mf_path,
-                    mf_text: txt,
-                  }
-              }
+              let entry = drv_ws_walk_entry(world, cur, mf_path, txt)
               ws_hit.set(cur, entry)
               Some(entry)
             }
@@ -9611,7 +9634,7 @@ fn drv_walk_enclosing_ws_cached(
           seen_mfs.push((entry.mf_path, entry.mf_text))
           match entry.ws {
             Some(ws) =>
-              if entry.members.contains(norm_dir) {
+              if drv_ws_has_member(world, entry, norm_dir) {
                 let mut si = 0
                 while si < seen_mfs.length() {
                   let (mp, mt) = seen_mfs[si]
@@ -9759,7 +9782,6 @@ fn drv_normalize_external_path_nodes(
   let is_escape : Array[Bool] = []
   let is_git_revless : Array[Bool] = []
   let ws_miss : Map[String, Bool] = Map([])
-  let ws_hit : Map[String, DrvExtWsCacheEntry] = Map([])
   let dir_is_ws : Map[String, Bool] = Map([])
   for i in 0..<n {
     let node = out[i]
@@ -9780,11 +9802,10 @@ fn drv_normalize_external_path_nodes(
             !drv_dir_is_workspace_root_cached(world, manifest_texts, dir_is_ws, node.dir, norm_dir) {
             match drv_walk_enclosing_ws_cached(
               world,
-              ctx.canon_memo,
               manifest_paths,
               manifest_texts,
               ws_miss,
-              ws_hit,
+              ctx.ws_cache,
               norm_dir,
             ) {
               Some((_, ext_ws_canon)) => {
@@ -10123,6 +10144,7 @@ fn drv_load_workspace_core_ex(
     fetched: Map([]),
     ws_root: enclosing_ws,
     ws_member_canon: Map([]),
+    ws_cache: Map([]),
     anchor_root: anchor_root,
     tier1_pins: Map([]),
     tier2_pins: Map([]),

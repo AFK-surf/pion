@@ -11,6 +11,7 @@ fn ws_load_test_git_ctx(git_root_canon : String, anchor_root : String) -> DrvGit
     fetched: Map([]),
     ws_root: None,
     ws_member_canon: Map([]),
+    ws_cache: Map([]),
     anchor_root: anchor_root,
     tier1_pins: Map([]),
     tier2_pins: Map([]),
@@ -527,4 +528,212 @@ test "drv_abs_path: a leading backslash is a file name outside Windows" (w : Wor
     assert_eq(drv_abs_path(w, "\\ws"), drv_join_path(cwd, "\\ws"))
   }
   assert_eq(drv_abs_path(w, "ws"), drv_join_path(cwd, "ws"))
+}
+
+///|
+fn ws_load_test_member(w : World, dir : String) -> Unit {
+  let _ = fs_mkdir_p(w, dir)
+  let name = drv_basename_pkg(dir)
+  let _ = fs_write(w, dir + "/pion.toml", "[package]\nname = \"" + name + "\"\nversion = \"0.1.0\"\n")
+}
+
+///|
+fn ws_load_test_ws_entry(w : World, root : String) -> DrvWsWalkEntry {
+  let mf_path = drv_join_path(root, "pion.toml")
+  drv_ws_walk_entry(w, root, mf_path, fs_read(w, mf_path).unwrap_or(""))
+}
+
+///|
+test "drv_ws_has_member agrees with the expanded member set and expands only on a miss" (w : World) {
+  let is_win = unsafe { c_cli_is_windows() } != 0
+  let base = drv_canon_dir(w, cas_batch_test_dir(w))
+  let ws = base + "/ws"
+  for d in [
+    "packages/a", "packages/b/inner", "packages/.hidden", "packages/vendor", "deep/x/leaf",
+    "deep/target/leaf", "deep/x/other", "named/lib-one", "named/app", "tools/solo", "tools/_build",
+    "nested", "nested/packages/n", "loose",
+  ] {
+    ws_load_test_member(w, ws + "/" + d)
+  }
+  let _ = fs_mkdir_p(w, ws + "/packages/no_manifest")
+  ws_load_test_member(w, base + "/sibling")
+  ws_load_test_member(w, base + "/linked")
+  ws_load_test_member(w, base + "/unlinked")
+  let _ = fs_write(
+    w,
+    ws + "/pion.toml",
+    "[workspace]\nmembers = [\"packages/*\", \"./deep/*/leaf/\", \"named/lib-*\", \"tools/solo\", \"tools/_build\", \"../sibling\", \"missing\"]\n",
+  )
+  let _ = fs_write(
+    w,
+    ws + "/nested/pion.toml",
+    "[package]\nname = \"nested\"\nversion = \"0.1.0\"\n\n[workspace]\nmembers = [\"packages/*\"]\n",
+  )
+  if !is_win && !fs_symlink(w, "../../linked", ws + "/packages/link") {
+    panic("cannot create member symlink")
+  }
+  // (directory, is a member, answered without listing the members)
+  let cases = [
+    (ws, true, true),
+    (ws + "/packages/a", true, true),
+    (ws + "/deep/x/leaf", true, true),
+    (ws + "/named/lib-one", true, true),
+    (ws + "/tools/solo", true, true),
+    (ws + "/tools/_build", true, true),
+    (base + "/sibling", true, true),
+    (ws + "/tools/../packages/a", true, true),
+    (ws + "/packages", false, false),
+    (ws + "/packages/b", false, false),
+    (ws + "/packages/b/inner", false, false),
+    (ws + "/packages/.hidden", false, false),
+    (ws + "/packages/vendor", false, false),
+    (ws + "/packages/no_manifest", false, false),
+    (ws + "/deep/target/leaf", false, false),
+    (ws + "/deep/x/other", false, false),
+    (ws + "/named/app", false, false),
+    (ws + "/nested", false, false),
+    (ws + "/nested/packages/n", false, false),
+    (ws + "/loose", false, false),
+    (base, false, false),
+    (base + "/unlinked", false, false),
+    (base + "/linked", !is_win, false),
+    (ws + "/packages/link", !is_win, false),
+  ]
+  let all = ws_load_test_ws_entry(w, ws)
+  match all.ws {
+    Some(found) => drv_ws_add_member_canons(w, found, all.ws_canon, all.members)
+    None => panic("fixture is not a workspace")
+  }
+  for c in cases {
+    let (dir, want, by_path) = c
+    if is_win && dir == ws + "/packages/link" {
+      continue
+    }
+    let target = drv_canon_dir(w, dir)
+    let e = ws_load_test_ws_entry(w, ws)
+    assert_eq((dir, all.members.contains(target)), (dir, want))
+    assert_eq((dir, drv_ws_has_member(w, e, target)), (dir, want))
+    assert_eq((dir, e.members.length() == 0), (dir, by_path))
+    // Once listed, the set answers for every later directory.
+    assert_eq((dir, drv_ws_has_member(w, e, ws + "/packages/a")), (dir, true))
+    assert_eq((dir, e.members.length() == 0), (dir, by_path))
+  }
+  // Another spelling of a member's case names it exactly where the file system says so.
+  if fs_exists(w, ws + "/PACKAGES/A/pion.toml") {
+    let target = drv_canon_dir(w, ws + "/PACKAGES/A")
+    let e = ws_load_test_ws_entry(w, ws)
+    assert_eq(drv_ws_has_member(w, e, target), all.members.contains(target))
+  }
+  // The nested workspace answers for its own members.
+  let nested = ws_load_test_ws_entry(w, ws + "/nested")
+  assert_eq(drv_ws_has_member(w, nested, ws + "/nested/packages/n"), true)
+  assert_eq(nested.members.length(), 0)
+  assert_eq(drv_ws_has_member(w, nested, ws + "/packages/a"), false)
+}
+
+///|
+test "drv_ws_glob_rel yields only paths a member glob can reach" {
+  assert_eq(drv_ws_glob_rel("/ws", "/ws/packages/a"), "packages/a")
+  assert_eq(drv_ws_glob_rel("/", "/packages/a"), "packages/a")
+  assert_eq(drv_ws_glob_rel("/ws", "/ws2/a"), "")
+  assert_eq(drv_ws_glob_rel("/ws", "/a"), "")
+  assert_eq(drv_ws_glob_rel("/ws", "/ws/.git/a"), "")
+  assert_eq(drv_ws_glob_rel("/ws", "/ws/a/out"), "")
+  assert_eq(drv_ws_glob_rel("C:/ws", "C:/ws/packages/a"), "packages/a")
+  assert_eq(drv_ws_glob_rel("C:/", "C:/packages/a"), "packages/a")
+  assert_eq(drv_ws_glob_rel("C:/ws", "D:/ws/packages/a"), "")
+  assert_eq(drv_ws_glob_rel("C:/ws", "C:/WS/packages/a"), "")
+}
+
+///|
+test "a workspace at a Windows drive root is `X:/` in both walks and in their cache" (w : World) {
+  let txt = "[workspace]\nmembers = [\"a\"]\n"
+  for dir in ["X:", "X:/", "X:\\"] {
+    match drv_ws_walk_entry(w, dir, "X:/pion.toml", txt).ws {
+      Some(ws) => assert_eq((dir, ws.root_dir), (dir, "X:/"))
+      None => panic("fixture is not a workspace")
+    }
+  }
+  // Both walks find the one entry of the drive root, whatever drive `X:` is here.
+  let cache : Map[String, DrvWsWalkEntry] = Map([])
+  let mf = match parse_pion_toml(txt) {
+    Ok(mf) => mf
+    Err(_) => panic("fixture does not parse")
+  }
+  let ws = DrvEnclosingWs::{ root_dir: "X:/", manifest: mf, manifest_text: txt }
+  let members : Map[String, Bool] = Map([("X:/", true), ("X:/a", true)])
+  cache.set("X:/", DrvWsWalkEntry::{ ws: Some(ws), ws_canon: "X:/", members, mf_path: "X:/pion.toml", mf_text: txt })
+  for c in [("X:/a", true), ("X:/unlisted", false), ("X:/unlisted/a", false)] {
+    let (dir, want) = c
+    assert_eq((dir, drv_walk_enclosing_workspace(w, dir, dir, cache) is Some(_)), (dir, want))
+    assert_eq((dir, drv_walk_enclosing_ws_cached(w, [], Map([]), Map([]), cache, dir) is Some(_)), (dir, want))
+  }
+  assert_eq(cache.length(), 1)
+}
+
+///|
+test "enclosing workspace lookups of member directories never list the members" (w : World) {
+  let base = drv_canon_dir(w, cas_batch_test_dir(w))
+  let ws = base + "/ws"
+  let dirs : Array[String] = []
+  for name in ["a", "b", "c"] {
+    ws_load_test_member(w, ws + "/packages/" + name)
+    dirs.push(ws + "/packages/" + name)
+  }
+  ws_load_test_member(w, base + "/outside")
+  let _ = fs_write(w, ws + "/pion.toml", "[workspace]\nmembers = [\"packages/*\"]\n")
+
+  // The load's walk from a path dependency to its own workspace.
+  let hit : Map[String, DrvWsWalkEntry] = Map([])
+  for dir in dirs {
+    match drv_walk_enclosing_ws_cached(w, [], Map([]), Map([]), hit, dir) {
+      Some((found, canon)) => assert_eq((found.root_dir, canon), (ws, ws))
+      None => panic("no enclosing workspace for " + dir)
+    }
+  }
+  match hit.get(ws) {
+    Some(e) => assert_eq(e.members.length(), 0)
+    None => panic("workspace not cached")
+  }
+
+  // The grouping of `pionc test <dir>...`.
+  let cache : Map[String, DrvWsWalkEntry] = Map([])
+  let groups = drv_group_test_manifest_dirs(w, dirs, true, ws_cache=cache)
+  assert_eq(groups.length(), 1)
+  assert_eq((groups[0].root_dir, groups[0].explicit_member_dirs), (ws, dirs))
+  match cache.get(ws) {
+    Some(e) => assert_eq(e.members.length(), 0)
+    None => panic("workspace not cached")
+  }
+  dirs.push(base + "/outside")
+  let split = drv_group_test_manifest_dirs(w, dirs, true)
+  assert_eq(split.length(), 2)
+  assert_eq((split[1].root_canon, split[1].all_members), (base + "/outside", true))
+}
+
+///|
+test "one load lists the members of an enclosing workspace at most once" (w : World) {
+  let base = drv_canon_dir(w, cas_batch_test_dir(w))
+  let ws = base + "/ws"
+  for d in ["packages/a", "packages/b", "extra/x", "extra/y"] {
+    ws_load_test_member(w, ws + "/" + d)
+  }
+  let _ = fs_write(w, ws + "/pion.toml", "[workspace]\nmembers = [\"packages/*\"]\n")
+  let ctx = ws_load_test_git_ctx(base + "/git", base + "/app")
+  let listed = fn() -> Int {
+    match ctx.ws_cache.get(ws) {
+      Some(e) => e.members.length()
+      None => -1
+    }
+  }
+  assert_eq(drv_same_pin_workspace(w, ctx, ws + "/packages/a", ws + "/packages/a"), false)
+  assert_eq(listed(), 0)
+  assert_eq(drv_same_pin_workspace(w, ctx, ws + "/extra/x", ws + "/extra/x"), true)
+  assert_eq(listed(), 3)
+  // A member that appears now would show up in a second listing.
+  ws_load_test_member(w, ws + "/packages/c")
+  assert_eq(drv_same_pin_workspace(w, ctx, ws + "/extra/y", ws + "/extra/y"), true)
+  let found = drv_walk_enclosing_ws_cached(w, [], Map([]), Map([]), ctx.ws_cache, ws + "/extra/y")
+  assert_eq(found is None, true)
+  assert_eq(listed(), 3)
 }

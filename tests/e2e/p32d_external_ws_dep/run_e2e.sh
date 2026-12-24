@@ -802,6 +802,30 @@ assert ws_s and ws_s == d1_s == d3_s, f"SSA ext symbols differ: ws={ws_s} d1={d1
 print(f"  [cas_anchor] ws_lib shared across depth1/depth3 (0 ext MISS, matching keys & SSA {cid_a}, {cid_b}): OK")
 PY
 
+# 8a2. Finding a dependency's own workspace asks whether that one directory is a
+#      member and never lists the others: with `packages` searchable but not
+#      listable, ext_a and ext_b still resolve to ws_lib and HIT its artifacts.
+chmod 0311 "$S8/ws_lib/packages"
+if [ -r "$S8/ws_lib/packages" ]; then
+  echo "  [cas_anchor_ws] member lookup without listing: SKIPPED (this user or file system ignores mode 0311)"
+else
+  nolist_rc=0
+  mkdir -p "$S8/nolist/app/src"
+  cp "$S8/depth1/app/pion.toml" "$S8/nolist/app/pion.toml"
+  cp "$S8/depth1/app/src/main.pion" "$S8/nolist/app/src/main.pion"
+  PION_CACHE_DIR="$CAS8" PION_CAS_TRACE=1 "$PIONC" build -o "$S8/bin_nolist" "$S8/nolist/app" >"$S8/nolist.out" 2>"$S8/nolist.trace" || nolist_rc=$?
+  chmod 0755 "$S8/ws_lib/packages"
+  [ "$nolist_rc" -eq 0 ] || fail "cas_anchor_ws nolist: build failed: $(cat "$S8/nolist.out" "$S8/nolist.trace")"
+  [ "$("$S8/bin_nolist")" = "v=42" ] || fail "cas_anchor_ws nolist: unexpected output"
+  for pkg in ext_a ext_b; do
+    want="$(grep -o "pkg=$pkg MISS key=[A-Za-z0-9_]*" "$S8/ws_lib.trace" | sed 's/.*key=//')"
+    grep -Eq "pkg=$pkg HIT key=$want([^A-Za-z0-9_]|\$)" "$S8/nolist.trace" ||
+      fail "cas_anchor_ws nolist: $pkg must HIT ws_lib's $want without listing packages/: $(cat "$S8/nolist.trace")"
+  done
+  echo "  [cas_anchor_ws] member lookup without listing the workspace: OK"
+fi
+chmod 0755 "$S8/ws_lib/packages"
+
 # 8b. Negative invariant: standalone external packages (no [workspace]) are NOT
 #     re-anchored (keep caller-relative rel_loc), and adding/removing a same-named
 #     standalone sibling never flips canon_id or CAS key (SPEC.md:353).

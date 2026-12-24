@@ -10635,56 +10635,10 @@ fn drv_group_test_manifest_dirs(
   world : World,
   manifest_dirs : Array[String],
   coalesce_enclosing : Bool,
+  ws_cache~ : Map[String, DrvWsWalkEntry] = Map([]),
 ) -> Array[DrvTestDirGroup] {
   let groups : Array[DrvTestDirGroup] = []
   let by_root_canon : Map[String, Int] = Map([])
-  let ws_dir_cache : Map[String, Option[Map[String, Bool]]] = Map([])
-  let ws_root_canon_cache : Map[String, String] = Map([])
-  let walk_enclosing_cached = fn(start_cur : String, target_canon : String) -> Option[String] {
-    let mut cur = start_cur
-    let mut depth = 0
-    while depth < 16 {
-      let member_set_opt = match ws_dir_cache.get(cur) {
-        Some(cached) => cached
-        None => {
-          let mut computed : Option[Map[String, Bool]] = None
-          let mf_path = drv_join_path(cur, "pion.toml")
-          if fs_exists(world, mf_path) {
-            match fs_read(world, mf_path) {
-              Ok(txt) =>
-                match parse_pion_toml(txt) {
-                  Ok(mf) =>
-                    if mf.is_workspace {
-                      computed = Some(drv_ws_member_canon_set(world, cur, mf))
-                    }
-                  Err(_) => ()
-                }
-              Err(_) => ()
-            }
-          }
-          ws_dir_cache.set(cur, computed)
-          computed
-        }
-      }
-      match member_set_opt {
-        Some(mset) =>
-          if mset.contains(target_canon) {
-            return Some(cur)
-          }
-        None => ()
-      }
-      if cur == "/" || cur == "." || cur.length() == 0 {
-        break
-      }
-      let parent = drv_parent_dir(cur)
-      if parent == cur || parent.length() == 0 {
-        break
-      }
-      cur = parent
-      depth = depth + 1
-    }
-    None
-  }
   let mut i = 0
   while i < manifest_dirs.length() {
     let dir = manifest_dirs[i]
@@ -10694,31 +10648,10 @@ fn drv_group_test_manifest_dirs(
     let mut is_full_root = true
     let mut member_canon = ""
     if coalesce_enclosing && !drv_dir_is_workspace_root(world, dir) {
-      let literal_abs = drv_abs_path(world, dir)
-      ws_dir_cache.set(literal_abs, None)
-      if dir_canon != literal_abs {
-        ws_dir_cache.set(dir_canon, None)
-      }
-      let found_ws = match walk_enclosing_cached(literal_abs, dir_canon) {
-        Some(wr) => Some(wr)
-        None =>
-          if dir_canon != literal_abs {
-            walk_enclosing_cached(dir_canon, dir_canon)
-          } else {
-            None
-          }
-      }
-      match found_ws {
-        Some(ws_root) => {
-          rdir = ws_root
-          rcanon = match ws_root_canon_cache.get(ws_root) {
-            Some(c) => c
-            None => {
-              let c = drv_canon_dir(world, ws_root)
-              ws_root_canon_cache.set(ws_root, c)
-              c
-            }
-          }
+      match drv_find_enclosing_workspace(world, dir, cache=ws_cache) {
+        Some(ws) => {
+          rdir = ws.root_dir
+          rcanon = drv_canon_dir(world, ws.root_dir)
           is_full_root = false
           member_canon = dir_canon
         }
