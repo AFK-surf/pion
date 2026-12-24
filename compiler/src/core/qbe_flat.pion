@@ -237,7 +237,7 @@ fn qbe_flat_expr_is_pure_read(pe : PirEmit, e : LExpr) -> Bool {
     LVar(n, _) => !pe.str_spans.contains(n)
     LUn(_, x, _) => qbe_flat_expr_is_pure_read(pe, x)
     LBin(_, l, r, _) => (match l_expr_ty(l) { TInt | TInt64 | TUInt | TUInt64 | TByte | TInt8 | TChar | TBool | TFloat | TDouble | TPtr => true; _ => false }) && qbe_flat_expr_is_pure_read(pe, l) && qbe_flat_expr_is_pure_read(pe, r)
-    LField(x, f, sty, _) => !pir_field_is_reboxed(g, sty, f) && qbe_flat_expr_is_pure_read(pe, x)
+    LField(x, f, sty, fty) => !pir_field_is_reboxed(g, sty, f, fty) && qbe_flat_expr_is_pure_read(pe, x)
     LTupleGet(x, _, tty) => pir_packed_val_info(g, tty) is None && qbe_flat_expr_is_pure_read(pe, x)
     LPure(pn, args, _) => pir_is_pure_scalar_builtin(pn) && { let mut ok = true; for a in args { if ok && !qbe_flat_expr_is_pure_read(pe, a) { ok = false } }; ok }
     _ => false
@@ -253,7 +253,7 @@ fn qbe_flat_field_can_defer(pe : PirEmit, e : LExpr, fty : Ty) -> Bool {
     LLit("string", _, _) => true
     LConstRef(k, _) => pir_const_sym(g, k) is Some(_)
     LVar(n, _) => !g.boxed_mut_vars.contains(n) && !pe.str_spans.contains(n) && !pe.flat_elem_ptrs.contains(n)
-    LField(o, f, sty, _) => !pir_field_is_reboxed(g, sty, f) && qbe_flat_expr_is_pure_read(pe, o)
+    LField(o, f, sty, ft) => !pir_field_is_reboxed(g, sty, f, ft) && qbe_flat_expr_is_pure_read(pe, o)
     LTupleGet(o, _, tty) => pir_packed_val_info(g, tty) is None && qbe_flat_expr_is_pure_read(pe, o)
     _ => false
   }
@@ -482,9 +482,8 @@ fn qbe_struct_may_inline_opt8(si : StructInfo) -> Bool {
 /// Inner type of an inline 2-word `Option[8B]` field (`[tag: l, pay: l]`, 0 RC)
 /// on a concrete non-`val`, non-generic struct (`Int64|UInt64|Double` or 5..8 B packed).
 fn qbe_struct_field_inline_opt8(g : QbeGen, si : StructInfo, fty : Ty) -> Option[Ty] {
-  if si.decl.is_val || si.decl.type_params.length() != 0 || ty_has_unresolved(fty) || qbe_ty_has_param(fty) { return None }
   match fty {
-    TOption(inner) if !qbe_is_niche_opt_inner(g, inner) && !qbe_is_packed_opt_inner(g, inner) && !qbe_is_obj_ty(g, inner) &&
+    TOption(inner) if !si.decl.is_val && si.decl.type_params.length() == 0 && !ty_has_unresolved(fty) && !qbe_ty_has_param(fty) && !qbe_is_niche_opt_inner(g, inner) && !qbe_is_packed_opt_inner(g, inner) && !qbe_is_obj_ty(g, inner) &&
       (match inner { TInt64 | TUInt64 | TDouble => true; TStruct(_, _) | TTuple(_) => qbe_packed_val_bytes(g, inner) > 4; _ => false }) => Some(inner)
     _ => None
   }
@@ -523,15 +522,21 @@ fn qbe_struct_has_inline_field(g : QbeGen, si : StructInfo) -> Bool {
 }
 
 ///|
-fn qbe_struct_field_byte_off(g : QbeGen, si : StructInfo, fidx : Int) -> Int {
-  if !qbe_struct_may_inline_opt8(si) { return fidx * 8 }
-  let mut off = 0
+/// Byte offset of field `fidx` of struct `sn` (layout `si0`), and the inner type
+/// when the field is an inline `Option[8B]`. Runs for every field access, so it
+/// reads only the fields up to `fidx` and resolves nothing unless one is an `Option`.
+fn qbe_struct_field_slot(g : QbeGen, sn : String, si0 : StructInfo, fidx : Int) -> (Int, Option[Ty]) {
+  let mut off = fidx * 8
+  if si0.decl.is_val || si0.decl.type_params.length() != 0 || fidx >= si0.field_tys.length() { return (off, None) }
   let mut i = 0
-  while i < fidx && i < si.field_tys.length() {
-    off = off + (if qbe_struct_field_inline_opt8(g, si, si.field_tys[i]) is Some(_) { 16 } else { 8 })
+  while i <= fidx && !(si0.field_tys[i] is TOption(_)) { i = i + 1 }
+  if i > fidx { return (off, None) }
+  let si = qbe_struct_inline_si(g, sn, si0)
+  while i < fidx {
+    if qbe_struct_field_inline_opt8(g, si, si.field_tys[i]) is Some(_) { off = off + 8 }
     i = i + 1
   }
-  off
+  (off, qbe_struct_field_inline_opt8(g, si, si.field_tys[fidx]))
 }
 
 ///|
@@ -541,20 +546,19 @@ fn qbe_struct_inline_si(g : QbeGen, sn : String, si : StructInfo) -> StructInfo 
 }
 
 ///|
-fn qbe_struct_field_inline_opt8_at(g : QbeGen, sty : Ty, fname : String) -> Option[(Int, Ty)] {
+/// `fty` is the field's type as the access carries it: one that is known and not
+/// an `Option` answers without a struct lookup.
+fn qbe_struct_field_inline_opt8_at(g : QbeGen, sty : Ty, fname : String, fty : Ty) -> Option[(Int, Ty)] {
+  if !(fty is TOption(_) || fty is TError || fty is TParam(_)) { return None }
   match sty {
     TStruct(sn, targs) if targs.length() == 0 =>
       match pir_lookup_struct_layout(g, sn) {
-        Some(si0) if qbe_struct_may_inline_opt8(si0) => {
-          let si = qbe_struct_inline_si(g, sn, si0)
-          let fidx = l_field_index(si, fname)
-          if fidx < 0 || fidx >= si.field_tys.length() { return None }
-          match qbe_struct_field_inline_opt8(g, si, si.field_tys[fidx]) {
-            Some(inner) => Some((qbe_struct_field_byte_off(g, si, fidx), inner))
-            None => None
+        Some(si0) =>
+          match qbe_struct_field_slot(g, sn, si0, l_field_index(si0, fname)) {
+            (off, Some(inner)) => Some((off, inner))
+            _ => None
           }
-        }
-        _ => None
+        None => None
       }
     _ => None
   }
@@ -563,8 +567,8 @@ fn qbe_struct_field_inline_opt8_at(g : QbeGen, sty : Ty, fname : String) -> Opti
 ///|
 fn qbe_lfield_inline_opt8(g : QbeGen, e : LExpr) -> Option[(LExpr, Int, Ty)] {
   match e {
-    LField(obj, fname, sty, _) =>
-      match qbe_struct_field_inline_opt8_at(g, sty, fname) {
+    LField(obj, fname, sty, fty) =>
+      match qbe_struct_field_inline_opt8_at(g, sty, fname, fty) {
         Some((off, inner)) => Some((obj, off, inner))
         None => None
       }
@@ -575,8 +579,8 @@ fn qbe_lfield_inline_opt8(g : QbeGen, e : LExpr) -> Option[(LExpr, Int, Ty)] {
 ///|
 /// True when projecting `sty.fname` re-materializes a value instead of yielding
 /// a stable borrowed pointer inside the parent object (packed vals or inline `Option[8B]`).
-fn pir_field_is_reboxed(g : QbeGen, sty : Ty, fname : String) -> Bool {
-  pir_packed_val_info(g, sty) is Some(_) || qbe_struct_field_inline_opt8_at(g, sty, fname) is Some(_)
+fn pir_field_is_reboxed(g : QbeGen, sty : Ty, fname : String, fty : Ty) -> Bool {
+  pir_packed_val_info(g, sty) is Some(_) || qbe_struct_field_inline_opt8_at(g, sty, fname, fty) is Some(_)
 }
 
 ///|

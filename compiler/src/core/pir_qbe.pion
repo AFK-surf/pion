@@ -3074,11 +3074,10 @@ fn pir_emit_expr_borrowed(pe : PirEmit, e : LExpr, temps : Array[(String, Ty)]) 
       let (fidx, is_mut_field, foff, inline_opt) = match sty {
         TStruct(sn, _) =>
           match pir_lookup_struct_layout(g, sn) {
-            Some(si0) => {
-              let si = qbe_struct_inline_si(g, sn, si0)
+            Some(si) => {
               let idx = l_field_index(si, fname)
-              let inl = if idx >= 0 && idx < si.field_tys.length() { qbe_struct_field_inline_opt8(g, si, si.field_tys[idx]) } else { None }
-              (idx, idx >= 0 && si.field_muts[idx], qbe_struct_field_byte_off(g, si, idx), inl)
+              let (off, inl) = qbe_struct_field_slot(g, sn, si, idx)
+              (idx, idx >= 0 && si.field_muts[idx], off, inl)
             }
             None => (-1, false, -8, None)
           }
@@ -5699,7 +5698,7 @@ fn pir_borrowable_let_anchor(pe : PirEmit, e : LExpr) -> Option[String] {
       } else {
         None
       }
-    LField(obj, fname, sty, _) => {
+    LField(obj, fname, sty, fty) => {
       match obj {
         LVar(vn, _) => {
           if pe.flat_field_vals.get(vn + "." + fname) is Some(reg) {
@@ -5718,7 +5717,7 @@ fn pir_borrowable_let_anchor(pe : PirEmit, e : LExpr) -> Option[String] {
         }
         _ => ()
       }
-      if pir_field_is_reboxed(g, sty, fname) { return None }
+      if pir_field_is_reboxed(g, sty, fname, fty) { return None }
       if pir_is_immut_struct_field(g, sty, fname) { pir_borrowable_let_anchor(pe, obj) } else { None }
     }
     LTupleGet(obj, _, tty) if !pe_flat_proj(pe, e) =>
@@ -5754,13 +5753,13 @@ fn pir_arr_borrow_anchor(pe : PirEmit, e : LExpr) -> (String, Bool, String, Bool
       } else {
         ("", false, "", false, "")
       }
-    LField(obj, fname, sty, _) => {
+    LField(obj, fname, sty, fty) => {
       match obj {
         LVar(vn, _) if pe.flat_elem_ptrs.contains(vn) || pe.flat_field_vals.contains(vn + "." + fname) =>
           return ("", false, "", false, "")
         _ => ()
       }
-      if pir_field_is_reboxed(g, sty, fname) { return ("", false, "", false, "") }
+      if pir_field_is_reboxed(g, sty, fname, fty) { return ("", false, "", false, "") }
       let (anc, hm, mv, so, mf) = pir_arr_borrow_anchor(pe, obj)
       if anc.length() == 0 { return ("", false, "", false, "") }
       let is_mut = !pir_is_immut_struct_field(g, sty, fname)
@@ -5913,7 +5912,7 @@ fn pir_preload_imm_scalar_flds(
         Some((idx, fty)) if pir_is_scalar_map_val_ty(g, fty) => {
           let key = tmp + "." + f
           if !pe.flat_field_vals.contains(key) {
-            let foff = qbe_struct_field_byte_off(g, qbe_struct_inline_si(g, sn, si), idx)
+            let (foff, _) = qbe_struct_field_slot(g, sn, si, idx)
             pe.flat_field_vals.set(key, qbe_load_heap_slot(g, pir_off_ptr(g, reg, foff), subst_ty(fty, g.cur_type_subst)))
             flat_cleanup.push(key)
             loaded = loaded + 1
@@ -6309,7 +6308,7 @@ fn pir_expr_can_defer_rc_inc(pe : PirEmit, e : LExpr, ty : Ty, pat : LPat, root~
       }
     }
     LField(obj, _, st, _) | LTupleGet(obj, _, st) => {
-      if (match e { LField(_, f, _, _) => pir_field_is_reboxed(g, st, f); _ => pir_packed_val_info(g, st) is Some(_) }) { return false }
+      if (match e { LField(_, f, _, ft) => pir_field_is_reboxed(g, st, f, ft); _ => pir_packed_val_info(g, st) is Some(_) }) { return false }
       if obj is LVar(n, _) {
         if pe.str_spans.contains(n) { return false }
         let key = match e { LField(_, f, _, _) => f; LTupleGet(_, i, _) => i.to_string(); _ => "" }
@@ -6614,12 +6613,9 @@ fn pir_emit_stmt(pe : PirEmit, s : LStmt, stack_enum_obj~ : String = "", defer_r
           TStruct(n, _) => n
           _ => ""
         }
-        let foff = match pir_lookup_struct_layout(g, sn) {
-          Some(si0) => {
-            let si = qbe_struct_inline_si(g, sn, si0)
-            qbe_struct_field_byte_off(g, si, l_field_index(si, path[i]))
-          }
-          None => -8
+        let (foff, _) = match pir_lookup_struct_layout(g, sn) {
+          Some(si) => qbe_struct_field_slot(g, sn, si, l_field_index(si, path[i]))
+          None => (-8, None)
         }
         let fp = pir_off_ptr(g, cur, foff)
         cur = qbe_load_heap_slot(g, fp, stys[i + 1])
@@ -6634,27 +6630,19 @@ fn pir_emit_stmt(pe : PirEmit, s : LStmt, stack_enum_obj~ : String = "", defer_r
         Some(pair) => pair
         None => panic("pir internal error: LSSetField unknown struct " + last_sn)
       }
-      let last_si = match pir_lookup_struct_layout(g, last_sn) {
-        Some(si0) => Some(qbe_struct_inline_si(g, last_sn, si0))
-        None => None
+      let (foff, inline_opt) = match pir_lookup_struct_layout(g, last_sn) {
+        Some(si) => qbe_struct_field_slot(g, last_sn, si, fidx)
+        None => (fidx * 8, None)
       }
-      let foff = match last_si {
-        Some(si) => qbe_struct_field_byte_off(g, si, fidx)
-        None => fidx * 8
-      }
-      match last_si {
-        Some(si) if last_targs.length() == 0 && fidx >= 0 && fidx < si.field_tys.length() =>
-          match qbe_struct_field_inline_opt8(g, si, si.field_tys[fidx]) {
-            Some(inner) => {
-              let (tag, pay) = pir_eval_inline_opt8(pe, e, inner)
-              let dp = pir_off_ptr(g, cur, foff)
-              qbe_emit4(g, "storel ", tag, ", ", dp)
-              qbe_emit4(g, "storel ", pay, ", ", pir_off_ptr(g, dp, 8))
-              pir_drop_temps(pe, temps)
-              return
-            }
-            None => ()
-          }
+      match inline_opt {
+        Some(inner) if last_targs.length() == 0 => {
+          let (tag, pay) = pir_eval_inline_opt8(pe, e, inner)
+          let dp = pir_off_ptr(g, cur, foff)
+          qbe_emit4(g, "storel ", tag, ", ", dp)
+          qbe_emit4(g, "storel ", pay, ", ", pir_off_ptr(g, dp, 8))
+          pir_drop_temps(pe, temps)
+          return
+        }
         _ => ()
       }
       let nv = match mv { Some((d, m, _)) => pir_emit_expr_moving(pe, e, d, m); None => pir_emit_expr_owned(pe, e) }
@@ -7940,11 +7928,11 @@ fn pir_lookup_immut_struct_field(
       !pe.flat_elem_ptrs.contains(v) && (allow_mut_f || !pe.ephemeral_borrows.contains(v)) &&
       !pir_is_packed_val_ty(g, sty) =>
       match (pe.ssa_vals.get(v), pir_lookup_struct_layout(g, sn)) {
-        (Some(reg), Some(si0)) => {
-          let si = qbe_struct_inline_si(g, sn, si0)
+        (Some(reg), Some(si)) => {
           let idx = l_field_index(si, f)
           if !si.decl.is_val && idx >= 0 && (!si.field_muts[idx] || (allow_mut_f && !may_write_any && !mutated_flds.contains(f))) {
-            Some((reg, qbe_struct_field_byte_off(g, si, idx)))
+            let (off, _) = qbe_struct_field_slot(g, sn, si, idx)
+            Some((reg, off))
           } else { None }
         }
         _ => None
