@@ -3263,7 +3263,6 @@ fn drv_ws_diagnostics_cached_ex(
   let dependents : Array[Array[Int]] = []
   let stub_paths : Array[String] = []
   let loaded_imported : Array[Option[ImportedPkg]] = []
-  let loaded_from_stub : Array[Bool] = []
   let pkg_has_err : Array[Bool] = []
   let pkg_diags : Array[Array[Diagnostic]] = []
   let pkg_done : Array[Bool] = []
@@ -3276,7 +3275,6 @@ fn drv_ws_diagnostics_cached_ex(
     dependents.push([])
     stub_paths.push("")
     loaded_imported.push(None)
-    loaded_from_stub.push(false)
     pkg_has_err.push(false)
     pkg_diags.push([])
     pkg_done.push(!is_needed(k))
@@ -3477,17 +3475,6 @@ fn drv_ws_diagnostics_cached_ex(
     } else {
       None
     }
-    let deps_k = trans_dep_topo[cur]
-    let was_none : Array[Int] = []
-    let mut di = 0
-    while di < deps_k.length() {
-      let u = deps_k[di]
-      match loaded_imported[u] {
-        None => was_none.push(u)
-        Some(_) => ()
-      }
-      di = di + 1
-    }
     let k_imports = drv_ensure_ws_imports_ex(
       world,
       nodes,
@@ -3498,16 +3485,8 @@ fn drv_ws_diagnostics_cached_ex(
       cur,
       diag_sink,
     )
-    di = 0
-    while di < was_none.length() {
-      let u = was_none[di]
-      if stub_paths[u].length() > 0 {
-        loaded_from_stub[u] = true
-      }
-      di = di + 1
-    }
     let c_env = fn() { drv_embed_env_node(world, node) }
-    let (cr_a, res_a) = drv_tc(world, Some(c_env), Some(check_embed_pre[cur]), fn() {
+    let (cr, c_res) = drv_tc(world, Some(c_env), Some(check_embed_pre[cur]), fn() {
       check_source_files_with_imports_mapped(
         node.name,
         node.paths,
@@ -3519,63 +3498,7 @@ fn drv_ws_diagnostics_cached_ex(
         false,
       )
     })
-    let mut cr = cr_a
-    let mut c_res = res_a
-    // Preserve exact real-source spans and machine-applicable edits across all
-    // cross-package diagnostics (e.g. `E_PRIVATE_SYMBOL` edits, default-arg
-    // expansion spans) identically across cold/warm caches and concurrency
-    // levels by reloading stub-backed dependencies from source on error.
-    if cr.diagnostics.length() > 0 {
-      let mut any_stub = false
-      di = 0
-      while di < deps_k.length() {
-        let u = deps_k[di]
-        if loaded_from_stub[u] && nodes[topo.order[u]].paths.length() > 0 {
-          loaded_imported[u] = None
-          loaded_from_stub[u] = false
-          any_stub = true
-        }
-        di = di + 1
-      }
-      if any_stub {
-        let no_stub : Array[Bool] = []
-        let mut ni2 = 0
-        while ni2 < n {
-          no_stub.push(false)
-          ni2 = ni2 + 1
-        }
-        let full_imports = drv_ensure_ws_imports_mode_ex(
-          world,
-          nodes,
-          topo.order,
-          trans_dep_topo,
-          stub_paths,
-          [],
-          no_stub,
-          loaded_imported,
-          cur,
-          drv_normalize_path(drv_abs_path(world, ".")),
-          None,
-          None,
-        )
-        let (cr_b, res_b) = drv_tc(world, Some(c_env), Some(c_res), fn() {
-          check_source_files_with_imports_mapped(
-            node.name,
-            node.paths,
-            node.sources,
-            full_imports,
-            node.dep_aliases,
-            node.deps,
-            true,
-            false,
-          )
-        })
-        cr = cr_b
-        c_res = res_b
-      }
-    }
     loaded_imported[cur] = Some(ImportedPkg::{ name: node.name, tc: cr.tc })
-    loaded_from_stub[cur] = false
     let unsafe_warnings = drv_append_unsafe_warnings(pkg_diags[cur], cr.tc)
     if cr.diagnostics.length() > 0 {
       drv_push_diags(pkg_diags[cur], cr.diagnostics)
@@ -3855,11 +3778,9 @@ fn drv_ws_diagnostics_cached_ex(
         let my_ch = worker_chs[wi]
         spawn(s, fn() -> Unit {
           let local_loaded : Array[Option[ImportedPkg]] = []
-          let local_from_stub : Array[Bool] = []
           let mut li = 0
           while li < specs.length() {
             local_loaded.push(None)
-            local_from_stub.push(false)
             li = li + 1
           }
           while true {
@@ -3908,6 +3829,7 @@ fn drv_ws_diagnostics_cached_ex(
                                 )
                               })
                               if scr.diagnostics.length() == 0 {
+                                scr.tc.stub_src = Some(stub_src_new(stub_txt, drv_imm_to_local_str_array(uspec.paths)))
                                 loaded_opt = Some(ImportedPkg::{ name: uname, tc: scr.tc })
                               }
                             }
@@ -3915,12 +3837,8 @@ fn drv_ws_diagnostics_cached_ex(
                         }
                       }
                       let ipkg = match loaded_opt {
-                        Some(v) => {
-                          local_from_stub[u] = true
-                          v
-                        }
+                        Some(v) => v
                         None => {
-                          local_from_stub[u] = false
                           let fcr = drv_tc_types(fn() {
                             check_source_files_with_imports_mapped_dep(
                               uname,
@@ -3948,7 +3866,7 @@ fn drv_ws_diagnostics_cached_ex(
                 let sda = drv_imm_to_local_str_array(spec.dep_aliases)
                 let sdt = drv_imm_to_local_str_array(spec.deps)
                 let j_env = fn() { drv_embed_env_unpack(job.embed_env) }
-                let (cr_a, res_a) = drv_tc(world, Some(j_env), Some(embed_res_unpack(job.embed_pre)), fn() {
+                let (cr, j_res) = drv_tc(world, Some(j_env), Some(embed_res_unpack(job.embed_pre)), fn() {
                   check_source_files_with_imports_mapped(
                     sname,
                     spaths,
@@ -3960,77 +3878,6 @@ fn drv_ws_diagnostics_cached_ex(
                     false,
                   )
                 })
-                let mut cr = cr_a
-                let mut j_res = res_a
-                if cr.diagnostics.length() > 0 {
-                  let mut any_stub = false
-                  di = 0
-                  while di < deps_topo.length() {
-                    let u = deps_topo[di]
-                    if local_from_stub[u] && specs[u].paths.length() > 0 {
-                      any_stub = true
-                      break
-                    }
-                    di = di + 1
-                  }
-                  if any_stub {
-                    let full_imports : Array[ImportedPkg] = []
-                    di = 0
-                    while di < deps_topo.length() {
-                      let u = deps_topo[di]
-                      if local_from_stub[u] && specs[u].paths.length() > 0 {
-                        let uspec = specs[u]
-                        let uname = drv_clone_str_local(uspec.name)
-                        let u_deps = uspec.trans_deps
-                        let u_imports : Array[ImportedPkg] = []
-                        let mut ui = 0
-                        while ui < u_deps.length() {
-                          match local_loaded[u_deps[ui]] {
-                            Some(dep_imp) => u_imports.push(dep_imp)
-                            None => ()
-                          }
-                          ui = ui + 1
-                        }
-                        let fcr = drv_tc_types(fn() {
-                          check_source_files_with_imports_mapped_dep(
-                            uname,
-                            drv_imm_to_local_str_array(uspec.paths),
-                            drv_imm_to_str_array(uspec.sources),
-                            u_imports,
-                            drv_imm_to_local_str_array(uspec.dep_aliases),
-                            drv_imm_to_local_str_array(uspec.deps),
-                            true,
-                            false,
-                          )
-                        })
-                        let fipkg = ImportedPkg::{ name: uname, tc: fcr.tc }
-                        local_loaded[u] = Some(fipkg)
-                        local_from_stub[u] = false
-                        full_imports.push(fipkg)
-                      } else {
-                        match local_loaded[u] {
-                          Some(ipkg) => full_imports.push(ipkg)
-                          None => ()
-                        }
-                      }
-                      di = di + 1
-                    }
-                    let (cr_b, res_b) = drv_tc(world, Some(j_env), Some(j_res), fn() {
-                      check_source_files_with_imports_mapped(
-                        sname,
-                        spaths,
-                        ssrcs,
-                        full_imports,
-                        sda,
-                        sdt,
-                        true,
-                        false,
-                      )
-                    })
-                    cr = cr_b
-                    j_res = res_b
-                  }
-                }
                 if cr.diagnostics.length() > 0 {
                   let _ = drv_append_unsafe_warnings(cr.diagnostics, cr.tc)
                   let _ = res_ch.send(DrvCheckOut::{
@@ -4046,7 +3893,6 @@ fn drv_ws_diagnostics_cached_ex(
                   })
                 } else {
                   local_loaded[job.k] = Some(ImportedPkg::{ name: sname, tc: cr.tc })
-                  local_from_stub[job.k] = false
                   // Compile-time builtins resolve exactly as `pionc build` does.
                   let (e_key, e_diags) = match drv_embed_compile(world, job.cache_dir, job.k0, job.key, j_res) {
                     Err(e) => (job.key, drv_stub_err_diags(sname, e))
@@ -4616,44 +4462,8 @@ fn drv_ws_diagnostics_cached_ex(
               )
             })
             if cr_a.diagnostics.length() > 0 {
-              // Report from imports loaded from source, as a production miss
-              // does, so cold and warm runs give the same spans and edits.
-              let src_loaded : Array[Option[ImportedPkg]] = []
-              let src_mode : Array[Bool] = []
-              let mut ui = 0
-              while ui < n {
-                src_loaded.push(None)
-                src_mode.push(false)
-                ui = ui + 1
-              }
-              let full_imports = drv_ensure_ws_imports_mode_ex(
-                world,
-                nodes,
-                topo.order,
-                t_trans,
-                stub_paths,
-                [],
-                src_mode,
-                src_loaded,
-                k,
-                drv_normalize_path(drv_abs_path(world, ".")),
-                None,
-                None,
-              )
-              let (cr_b, _) = drv_tc(world, Some(c_env), None, fn() {
-                check_source_files_with_imports_mapped(
-                  node.name,
-                  all_paths,
-                  all_sources,
-                  full_imports,
-                  tview.dep_aliases,
-                  tview.deps,
-                  true,
-                  false,
-                )
-              })
-              drv_push_diags(pkg_diags[k], cr_b.diagnostics)
-              let _ = drv_append_unsafe_warnings(pkg_diags[k], cr_b.tc, tests_only=true)
+              drv_push_diags(pkg_diags[k], cr_a.diagnostics)
+              let _ = drv_append_unsafe_warnings(pkg_diags[k], cr_a.tc, tests_only=true)
               pkg_has_err[k] = true
             } else if !drv_append_unsafe_warnings(pkg_diags[k], cr_a.tc, tests_only=true) && cr_a.tc.embed_reqs.length() == 0 {
               // (Test files with compile-time builtin requests are checked

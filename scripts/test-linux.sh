@@ -1073,6 +1073,8 @@ PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/wave_l1a_soundness/run_e2e.sh" "$PIONC
 # Constant initialization order through callables stored in constants (`(C.f)()`, nested fields, struct spreads, tuple / array closures, fields passed as arguments, methods calling a field of `self`, `for` over constant arrays; one file and multi-file, cold / incremental / PION_SIG_VERIFY_DEMAND=1, native dev + --release and Wasm32; cycles are E_CONST_CYCLE).
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/cfdef_closure_const_init/run_e2e.sh" "$PIONC"  # shard 1
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/pionc_check_server/run_e2e.sh" "$PIONC"  # shard 1
+# Seeded and handwritten errors over 5 small packages: the same bytes with dependencies from stubs and from sources; positions after a dependency's lines moved (CLI, `check --server`), importers' check and objects reused.
+PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/check_stub_parity/run_e2e.sh" "$PIONC"  # shard 1
 # Seeded single-edit differential oracle: warm `check --server` vs cold `check --json`, warm vs empty CAS native + wasm32 builds (8 edit classes).
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/cas_incremental_oracle/run_e2e.sh" "$PIONC"  # shard 0
 E2E

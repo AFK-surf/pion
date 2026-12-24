@@ -4252,6 +4252,7 @@ pub fn generic_body_digest(f : SourceFile) -> String {
     static_tables: Map([]),
     embed_lets: Map([]),
     verify: false,
+    in_default: false,
   }
   let text = emit_file_stub_with_syms(SourceFile::{ ..f, decls: gdecls }, None, Map([]), Map([]), false, loc, StringBuilder(), None)
   cas_sha256_hex("pion-generic-body-v1\n" + text)
@@ -5621,6 +5622,8 @@ struct StubLocCtx {
   /// function, and any default-argument or `#json(default = ...)` expression
   /// (expanded into whatever function calls it, a `#verify` one included).
   mut verify : Bool
+  /// Writing a default argument, whose nodes `stub_pos.pion` finds by position.
+  mut in_default : Bool
 }
 
 ///|
@@ -5638,6 +5641,7 @@ fn stub_loc_disabled() -> StubLocCtx {
     static_tables: Map([]),
     embed_lets: Map([]),
     verify: false,
+    in_default: false,
   }
 }
 
@@ -6063,6 +6067,31 @@ fn stub_write_expr_loc(sb : StringBuilder, loc : StubLocCtx, e : Expr) -> Unit {
 }
 
 ///|
+/// Writes the expression a statement at `sp` starts with. In a default argument
+/// it stays in parentheses when the source has it at another position than the
+/// statement (`(f(1))`, `Some(x) => n = x`), so that the two have
+/// different positions in the stub as well.
+fn stub_write_stmt_head(sb : StringBuilder, loc : StubLocCtx, e : Expr, sp : Span) -> Unit {
+  let mut first = e
+  let mut paren = loc.in_default
+  while paren {
+    match first {
+      ECall(x, _, _) | EMethodCall(x, _, _, _) | EField(x, _, _) | EIndex(x, _, _) => first = x
+      // Written with a parenthesis of their own.
+      EBinary(_, _, _, _) | EUnary(_, _, _) | EAs(_, _, _) | EIs(_, _, _) | ETry(_, _) => paren = false
+      _ => {
+        let at = expr_span(first)
+        paren = at.line != sp.line || at.col != sp.col
+        break
+      }
+    }
+  }
+  if paren { sb.write_string("(") }
+  stub_write_expr_loc(sb, loc, e)
+  if paren { sb.write_string(")") }
+}
+
+///|
 fn stub_write_stmt_inline_loc(sb : StringBuilder, loc : StubLocCtx, st : Stmt) -> Unit {
   match st {
     SLet(name, is_mut, ty, init, _) => {
@@ -6102,8 +6131,8 @@ fn stub_write_stmt_inline_loc(sb : StringBuilder, loc : StubLocCtx, st : Stmt) -
       sb.write_string(" = ")
       stub_write_expr_loc(sb, loc, init)
     }
-    SAssign(lhs, rhs, _) => {
-      stub_write_expr_loc(sb, loc, lhs)
+    SAssign(lhs, rhs, sp) => {
+      stub_write_stmt_head(sb, loc, lhs, sp)
       sb.write_string(" = ")
       stub_write_expr_loc(sb, loc, rhs)
     }
@@ -6111,13 +6140,13 @@ fn stub_write_stmt_inline_loc(sb : StringBuilder, loc : StubLocCtx, st : Stmt) -
       if loc.verify && stub_verify_arith_needs_loc(op, rhs) {
         stub_write_loc(sb, loc, sp)
       }
-      stub_write_expr_loc(sb, loc, lhs)
+      stub_write_stmt_head(sb, loc, lhs, sp)
       sb.write_string(" ")
       sb.write_string(op)
       sb.write_string("= ")
       stub_write_expr_loc(sb, loc, rhs)
     }
-    SExpr(e, _) => stub_write_expr_loc(sb, loc, e)
+    SExpr(e, sp) => stub_write_stmt_head(sb, loc, e, sp)
     _ => sb.write_string("panic()")
   }
 }
@@ -7505,6 +7534,7 @@ fn stub_pre_mg(
     fi = fi + 1
   }
   sb.write_string(derive_import_mark_lines(pkg, file_aliases, stub_aliases.length()))
+  sb.write_string(stub_pos_lines(pkg, tc_opt, keep_priv_fns))
   let body = StringBuilder()
   body.write_string(imp_sb.to_string())
   body.write_string(rx_lines.to_string())
@@ -7524,6 +7554,7 @@ fn stub_pre_mg(
       None => Map([])
     },
     verify: false,
+    in_default: false,
   }
   let diag = StringBuilder()
   let lookup = match tc_opt { Some(tc) => stub_lookup(tc); None => None }

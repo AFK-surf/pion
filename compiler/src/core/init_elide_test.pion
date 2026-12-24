@@ -353,3 +353,158 @@ test "stub: distinguish private functions, externs and bindings in lookup keys" 
     assert_true(code.contains(fragment), code)
   }
 }
+
+///|
+/// Checks `src` as package `app` importing `dep`, with a loader's positions.
+fn sp_check(dep : CheckedPackage, src : String) -> CheckedPackage {
+  let cr = check_source_files_with_imports("app", ["app.pion"], [src], [ImportedPkg::{ name: "dep", tc: dep.tc }], true)
+  stub_map_diags(cr)
+  cr
+}
+
+///|
+test "stub: positions of private declarations and defaults match the sources" {
+  let a =
+    #|// Lines the stub does not have.
+    #|
+    #|struct Hidden { v : Int }
+    #|  enum Mode { On; Off(Int) }
+    #|trait Quiet { quiet(self : Self) -> Int }
+    #|pub struct P { v : Int }
+    #|extern "C" fn c_priv(n : Int) -> Int = "c_priv"
+    #|let TABLE : Array[Int] = [1]
+  let b =
+    #|fn helper(n : Int, k~ : Int = other(1)) -> Int { n + k }
+    #|fn other(n : Int) -> Int { n }
+    #|fn P::poke(self : P) -> Int { self.v }
+    #|pub fn api(a : Int, f~ : (Int) -> Int = fn(x : Int) {
+    #|  let y = if x > 1 { x } else { other(x) }
+    #|  let mut t = 0
+    #|  for i in 0..<y {
+    #|    t += helper(i)
+    #|  }
+    #|  match Some(t) {
+    #|    Some(n) if n > 4 => "a\{other(n)}".length()
+    #|    _ => -other(t)
+    #|  }
+    #|}) -> Int { f(a) }
+    #|pub fn P::met(self : P, a : Int, b~ : Int = other(
+    #|  other(3),
+    #|)) -> Int { a + b + self.poke() + TABLE.length() }
+  let paths = ["dep/a.pion", "dep/b.pion"]
+  let dep = check_source_files_with_imports("dep", paths, [a, b], [], true)
+  assert_eq(dep.diagnostics.length(), 0)
+  let stub = emit_pion_stub_ex_tc(dep.pkg, dep.tc, "", "")
+  let marks = "// @pion-pos 0 s:Hidden@3:1 e:Mode@4:3 t:Quiet@5:1 f:c_priv@7:1\n// @pion-pos 1 f:helper@1:1"
+  assert_true(stub.contains(marks), stub)
+  assert_true(!stub_codegen_text(stub).contains("@pion-pos"), stub_codegen_text(stub))
+  // Moving every declaration changes the marks and nothing importers' code reads.
+  let moved = check_source_files_with_imports("dep", paths, ["\n" + a, "\n" + b], [], true)
+  let moved_stub = emit_pion_stub_ex_tc(moved.pkg, moved.tc, "", "")
+  assert_true(moved_stub.contains("s:Hidden@4:1"), moved_stub)
+  assert_eq(stub_codegen_text(moved_stub), stub_codegen_text(stub))
+
+  let from_stub = check_source_files_with_imports("dep", ["dep.pionstub"], [stub], [], true)
+  assert_eq(from_stub.diagnostics.length(), 0)
+  // Without a loader's paths there is nothing to point at, and no edit.
+  let bare = sp_check(from_stub, "import \"dep\"\npub fn f() -> Int { dep::helper(1) }\n")
+  assert_eq(bare.diagnostics[0].edits.length(), 0)
+  from_stub.tc.stub_src = Some(stub_src_new(stub, paths))
+  assert_eq(emit_pion_stub_ex_tc(from_stub.pkg, from_stub.tc, "", ""), stub)
+  for body in [
+    "pub fn f() -> Int { dep::helper(1) }",
+    "pub fn f() -> Int { dep::P::poke(1) }",
+    "pub fn f(x : dep::Hidden, y : dep::Mode) -> Unit { () }",
+    "pub fn f[T : dep::Quiet](x : T) -> Unit { () }",
+    "pub use dep::Hidden\npub use dep::other\npub use dep::TABLE\npub use dep::c_priv",
+    "pub fn f() -> Int { dep::TABLE.length() }",
+    "#verify\npub fn f(a : Int) -> Int { dep::api(a) }",
+    "#verify\npub fn f(a : dep::P) -> Int { a.met(1) }",
+  ] {
+    let src = "import \"dep\"\n" + body + "\n"
+    let want = sp_check(dep, src)
+    assert_true(want.diagnostics.length() > 0, src)
+    assert_eq(check_result_to_json(sp_check(from_stub, src).diagnostics), check_result_to_json(want.diagnostics))
+  }
+}
+
+///|
+test "stub: every node of a default expression has a position" {
+  let src =
+    #|pub enum E { A(Int, Int); B }
+    #|pub struct S { x : Int; y : Int }
+    #|fn g(n : Int) -> Int { n }
+    #|fn h2(n : Int, m : Int) -> Int { n + m }
+    #|fn r(n : Int) -> Result[Int, String] { Ok(n) }
+    #|pub fn f(f~ : (S, Array[Int]) -> Result[Int, String] = fn(s : S, xs : Array[Int]) {
+    #|  let (a, b) = (s.x, S::{ ..s, y: 2 }.y)
+    #|  let mut n = r(a)? + (b as Int)
+    #|  guard n > 0 && !(xs.length() == 0) else { return Err("e") }
+    #|  while n < 10 { n = n + 1; if n == 5 { continue } else if n > 8 { break } }
+    #|  for i, x in xs { n += i * x + xs[0] }
+    #|  let e = if n > 3 { E::A(n, 1) } else { .B }
+    #|  if e is E::A(k, _) { n = k }
+    #|  let h = fn(q : Int) -> Int { q - 1 }
+    #|  (xs).push((n))
+    #|  (g(n))
+    #|  let k = fn(q : Int) { (g(q)) }
+    #|  for (n) = 0; n < 3; (n) += 1 { ((k))(n) }
+    #|  match n { 1 => n = 2; 2 => n += 1; 3 => return Err("r"); _ => (g(3)) }
+    #|  let _ = ((g(1))) + (1 |> g |> h2(2))
+    #|  match (n, 'c', true) {
+    #|    (1, 'c', _) | (2, _, true) => Ok(h(1))
+    #|    _ => { let u = (); let _ = u; Ok(g(n) << 2) }
+    #|  }
+    #|}, d~ : Double = -1.5, l~ : Int64 = 3L, b~ : Byte = b'a', o~ : Option[Int] = None) -> Int { 1 }
+  let cr = ie_check("dep", "dep.pion", src, [])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let stub = emit_pion_stub_ex_tc(cr.pkg, cr.tc, "", "")
+  let back = ie_check("dep", "dep.pionstub", stub, [])
+  let src_of = stub_src_new(stub, ["dep.pion"])
+  match (cr.tc.fns.get("f"), back.tc.fns.get("f")) {
+    (Some(x), Some(y)) => {
+      for i in 0..<x.decl.params.length() {
+        let sx : Array[Span] = []
+        let sy : Array[Span] = []
+        sp_opt_expr(x.decl.params[i].default_expr, sx)
+        sp_opt_expr(y.decl.params[i].default_expr, sy)
+        assert_true(sx.length() > 0, i.to_string())
+        assert_eq(sy.length(), sx.length())
+        // The position in the stub is enough to tell every node.
+        for k in 0..<sx.length() {
+          let at = stub_default_span(back.tc, src_of, sy[k].line, sy[k].col)
+          assert_eq((at.line, at.col), (sx[k].line, sx[k].col))
+        }
+      }
+    }
+    _ => abort("missing f")
+  }
+  // A tree of another size gives no position rather than a wrong one.
+  let short = StubSrc::{ paths: src_of.paths, lines: [src_of.lines[0].replace("d:f#0@", "d:f#0@1:1,")] }
+  match back.tc.fns.get("f") {
+    Some(y) => {
+      let sy : Array[Span] = []
+      sp_opt_expr(y.decl.params[0].default_expr, sy)
+      assert_eq(stub_default_span(back.tc, short, sy[0].line, sy[0].col).line, 0)
+    }
+    None => abort("missing f")
+  }
+}
+
+///|
+/// The packages of this repository that export default arguments (the compiler's
+/// own are compared where `lint_test.pion` checks its sources, and
+/// `tests/lean/pr3_soundness/dep` is too small to get a stub).
+test "stub: the repository's default expressions keep their nodes" {
+  for path in [
+    "std/os/os.pion", "tests/e2e/check_stub_parity/ws/d1/src/d1.pion", "tests/e2e/check_stub_parity/ws/lib/src/a_types.pion",
+    "tests/e2e/check_stub_parity/ws/lib/src/b_fns.pion", "tests/e2e/check_stub_parity/ws/plain/src/plain.pion",
+    "tests/e2e/p32c_abi_fp_stack/main.pion", "tests/e2e/p_pub_use/shapes/src/lib.pion", "tests/e2e/str_lit_raw_bytes/glyphs.pion",
+    "tests/lean/algos/src/lib.pion",
+  ] {
+    let src = lt_read_core_file("../../../" + path)
+    let cr = check_source_files_full("dep", [path], [src])
+    let (n, diff) = sp_compare_defaults(cr.pkg, emit_pion_stub_ex_tc(cr.pkg, cr.tc, "", ""))
+    assert_true(n > 0 && diff == "", path + " " + diff)
+  }
+}
