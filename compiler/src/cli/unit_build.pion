@@ -4393,19 +4393,16 @@ fn drv_build_targets_with_pin_pools(
         }
         let prebuilt_out = if emit_cdylib_path != "" { emit_cdylib_path } else { out_bin_arg }
         prebuilts_out.extend(built.prebuilts)
-        let mut placing = -1L
-        if prebuilt_out != "" {
-          // Before the link: it closes the pin that keeps the packages.
-          match drv_prebuilt_place(world, built.prebuilts, link_opts, qbe_target, prebuilt_out) {
-            Err(e) => {
-              drv_cas_pin_close(world, pin)
-              return Err(e)
-            }
-            Ok(lk) => placing = lk
+        // Ended by `drv_prebuilt_done` on every way out from here.
+        let placing = match drv_prebuilt_place(world, built.prebuilts, link_opts, qbe_target, prebuilt_out) {
+          Err(e) => {
+            drv_cas_pin_close(world, pin)
+            return Err(e)
           }
+          Ok(p) => p
         }
         if emit_cdylib_path != "" {
-          let res = drv_link_shared_lib(
+          let linked = drv_link_shared_lib(
             world,
             cache_dir,
             qbe_target,
@@ -4415,7 +4412,7 @@ fn drv_build_targets_with_pin_pools(
             link_opts,
             emit_cdylib_path,
           )
-          unsafe { c_fs_unlock(placing) }
+          let res = drv_prebuilt_done(world, placing, linked)
           drv_cas_post_run_evict(world, cache_dir, pin, [])
           return res
         }
@@ -4430,14 +4427,13 @@ fn drv_build_targets_with_pin_pools(
         }
         let ws_objs = match drv_append_prof_bm_obj(world, cache_dir, qbe_target, apple_tools, sysroot, prof_mask, built.obj_paths) {
           Err(e) => {
-            unsafe { c_fs_unlock(placing) }
             drv_cas_pin_close(world, pin)
-            return Err(e)
+            return drv_prebuilt_done(world, placing, Err(e))
           }
           Ok(v) => v
         }
         let ws_link_started = drv_diag_now(world, diag)
-        let linked_res = drv_link_native_bin_cached(
+        let linked = drv_link_native_bin_cached(
           world,
           cache_dir,
           qbe_target,
@@ -4456,7 +4452,7 @@ fn drv_build_targets_with_pin_pools(
           built.file_hash_memo,
           pin,
         )
-        unsafe { c_fs_unlock(placing) }
+        let linked_res = drv_prebuilt_done(world, placing, linked)
         drv_diag_phase(world, diag, "link", ws_link_started)
         match linked_res {
           Ok(bin_path) => {
