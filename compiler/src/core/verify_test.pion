@@ -1766,3 +1766,650 @@ test "verify: H8 disjoint mutable heap types, flat loop uniqueness, cross-file f
   assert_true(emit_file_sig_entries(pr_ro1.file) != emit_file_sig_entries(pr_ro2.file),
     "statement-reordered shadowing (p.reset before vs after let p = sb) must invalidate emit_file_sig_entries")
 }
+
+///|
+fn vt_build_diamond_mesh(layers : Int, tail_field : String) -> String {
+  let sb = StringBuilder::new()
+  sb.write_string("struct OtherPure { x : Int }\n")
+  sb.write_string("struct LeafTail { ")
+  sb.write_string(tail_field)
+  sb.write_string(" }\n")
+  sb.write_string("struct L0 { a : L1_0, b : L1_1, c : L1_2 }\n")
+  let mut li = 1
+  while li < layers {
+    let mut j = 0
+    while j < 3 {
+      sb.write_string("struct L")
+      sb.write_string(li.to_string())
+      sb.write_string("_")
+      sb.write_string(j.to_string())
+      sb.write_string(" { ")
+      if li + 1 < layers {
+        sb.write_string("a : Option[L")
+        sb.write_string((li + 1).to_string())
+        sb.write_string("_0], b : Option[L")
+        sb.write_string((li + 1).to_string())
+        sb.write_string("_1], c : Option[L")
+        sb.write_string((li + 1).to_string())
+        sb.write_string("_2], back : Option[L0] }\n")
+      } else {
+        sb.write_string("t : LeafTail, back : Option[L0] }\n")
+      }
+      j = j + 1
+    }
+    li = li + 1
+  }
+  sb.to_string()
+}
+
+///|
+test "verify: linear walk on dense cyclic AST mesh" {
+  // 16 layers x 3 nodes = 46 structs (< 1024 budget), depth <= 17 (<= 32),
+  // but ~3^15 = 14.3M simple paths under backtracking `visiting`.
+  let root = TStruct("L0", [])
+  let other = TStruct("OtherPure", [])
+
+  let cr_copy = check_source_files_with_imports("mesh_copy", ["m.pion"], [vt_build_diamond_mesh(16, "x : Int")], [], true)
+  assert_true(is_verify_copy_ty(cr_copy.tc, root), "pure cyclic mesh must be Copy")
+  assert_true(!is_verify_forbidden_ty(cr_copy.tc, root), "pure cyclic mesh must not be Forbidden")
+  assert_true(!is_verify_unique_ty(cr_copy.tc, root), "pure cyclic mesh must not be Unique")
+  assert_true(!ty_has_fn_ty(cr_copy.tc, root, []), "pure cyclic mesh has no TFn")
+  assert_true(tys_cannot_alias(cr_copy.tc, root, other), "pure cyclic mesh cannot alias OtherPure")
+
+  let cr_world = check_source_files_with_imports("mesh_world", ["m.pion"], [vt_build_diamond_mesh(16, "w : World")], [], true)
+  assert_true(is_verify_forbidden_ty(cr_world.tc, root), "mesh reaching World must be Forbidden")
+  assert_true(!is_verify_copy_ty(cr_world.tc, root), "mesh reaching World must not be Copy")
+  assert_true(!is_verify_unique_ty(cr_world.tc, root), "mesh reaching World must not be Unique")
+
+  let cr_fn = check_source_files_with_imports("mesh_fn", ["m.pion"], [vt_build_diamond_mesh(16, "f : (Int) -> Int")], [], true)
+  assert_true(ty_has_fn_ty(cr_fn.tc, root, []), "mesh reaching TFn must report ty_has_fn_ty")
+
+  let cr_mut = check_source_files_with_imports("mesh_mut", ["m.pion"], [vt_build_diamond_mesh(16, "mut n : Int")], [], true)
+  assert_true(is_verify_unique_ty(cr_mut.tc, root), "mesh reaching mut field must be Unique")
+  assert_true(!is_verify_copy_ty(cr_mut.tc, root), "mesh reaching mut field must not be Copy")
+  assert_true(!is_verify_forbidden_ty(cr_mut.tc, root), "mesh reaching mut field must not be Forbidden")
+  let cr_mut_small = check_source_files_with_imports("mesh_mut_small", ["ms.pion"], [vt_build_diamond_mesh(5, "mut n : Int")], [], true)
+  assert_true(!tys_cannot_alias(cr_mut_small.tc, root, root), "small mesh with mut leaf aliases itself")
+  assert_true(tys_cannot_alias(cr_mut_small.tc, root, other), "small mesh with mut leaf cannot alias OtherPure")
+}
+
+///|
+test "verify: exact declaration summary on wide permutation type" {
+  let sb = StringBuilder::new()
+  let mut i = 0
+  while i < 16 {
+    sb.write_string("struct M")
+    sb.write_string(i.to_string())
+    sb.write_string(" { x : Int }\n")
+    i = i + 1
+  }
+  sb.write_string(
+    #|struct Shift[T0, T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12, T13, T14, T15] {
+    #|  head : T0
+    #|  s1 : Shift[T1, T0, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12, T13, T14, T15]
+    #|  s2 : Shift[T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12, T13, T14, T15, T0]
+    #|}
+    #|
+  )
+  let cr = check_source_files_with_imports("shift_wide", ["s.pion"], [sb.to_string()], [], true)
+  let args_pure : Array[Ty] = []
+  let args_world : Array[Ty] = []
+  i = 0
+  while i < 16 {
+    args_pure.push(TStruct("M" + i.to_string(), []))
+    args_world.push(if i == 15 { TWorld } else { TStruct("M" + i.to_string(), []) })
+    i = i + 1
+  }
+  let sh_pure = TStruct("Shift", args_pure)
+  assert_true(!is_verify_forbidden_ty(cr.tc, sh_pure), "pure Shift[M0..M15] must not be Forbidden")
+  assert_true(is_verify_copy_ty(cr.tc, sh_pure), "pure Shift[M0..M15] must be Copy")
+  assert_true(!is_verify_unique_ty(cr.tc, sh_pure), "pure Shift[M0..M15] must not be Unique")
+  assert_true(!v_unique_in_summary(cr.tc, sh_pure), "pure Shift[M0..M15] v_unique_in must be false")
+  assert_true(!v_has_float_in(cr.tc, sh_pure, []), "pure Shift[M0..M15] v_has_float_in must be false")
+  assert_true(!v_has_custom_eq_in(cr.tc, sh_pure, []), "pure Shift[M0..M15] v_has_custom_eq_in must be false")
+  assert_true(!ty_has_fn_ty(cr.tc, sh_pure, []), "pure Shift[M0..M15] ty_has_fn_ty must be false")
+  assert_true(tys_cannot_alias(cr.tc, sh_pure, TInt), "pure Shift[M0..M15] cannot alias Int")
+
+  let sh_world = TStruct("Shift", args_world)
+  assert_true(is_verify_forbidden_ty(cr.tc, sh_world), "Shift with World must be Forbidden")
+  assert_true(v_forbidden_in(cr.tc, "", sh_world) == "World", "Shift with World witness must be World")
+  assert_true(!is_verify_copy_ty(cr.tc, sh_world), "Shift with World must not be Copy")
+}
+
+///|
+test "verify: tparam name shadowing does not collide with World or Int" {
+  // P0: `TParam("World")` vs `TWorld` (both field orders)
+  let p0_w1 =
+    #|struct Box[A] { x : A }
+    #|struct Pair[A] { first : Box[A], second : Box[World] }
+    #|#verify
+    #|fn f[World](p : Pair[World]) -> Int { 0 }
+  vt_assert_code(vt_json(p0_w1), "E_VERIFY_UNSUPPORTED", 1, "P0 World second field order")
+
+  let p0_w2 =
+    #|struct Box[A] { x : A }
+    #|struct Pair[A] { first : Box[World], second : Box[A] }
+    #|#verify
+    #|fn f[World](p : Pair[World]) -> Int { 0 }
+  vt_assert_code(vt_json(p0_w2), "E_VERIFY_UNSUPPORTED", 1, "P0 World first field order")
+
+  // P0: `TParam("Int")` must not collide with `TInt` in Copy classification
+  let p0_int =
+    #|struct Box[A] { x : A }
+    #|struct Pair[A] { first : Box[Int], second : Box[A] }
+  let cr_int = check_source_files_with_imports("p0_int", ["p.pion"], [p0_int], [], true)
+  let pair_tp_int = TStruct("Pair", [TParam("Int")])
+  assert_true(!is_verify_copy_ty(cr_int.tc, pair_tp_int), "Pair[TParam(Int)] must not be Copy")
+  assert_true(v_unique_in_summary(cr_int.tc, pair_tp_int), "Pair[TParam(Int)] must be unique")
+
+  // P0: `TParam("Int")` in `Map[A, Int]` must still record eq_tparams in both field orders
+  let p0_eq1 =
+    #|struct Box[A] { x : Map[A, Int] }
+    #|struct Pair[A] { first : Box[Int], second : Box[A] }
+    #|#verify
+    #|fn f[Int](p : Pair[Int]) -> Unit {
+    #|  let _n = p.first.x.length()
+    #|}
+  let p0_eq2 =
+    #|struct Box[A] { x : Map[A, Int] }
+    #|struct Pair[A] { first : Box[A], second : Box[Int] }
+    #|#verify
+    #|fn f[Int](p : Pair[Int]) -> Unit {
+    #|  let _n = p.first.x.length()
+    #|}
+  let cr_eq1 = check_source_files_with_imports("p0_eq1", ["e1.pion"], [p0_eq1], [], true)
+  let cr_eq2 = check_source_files_with_imports("p0_eq2", ["e2.pion"], [p0_eq2], [], true)
+  assert_true(check_result_to_json(cr_eq1.diagnostics) == "{\"ok\":true,\"diagnostics\":[]}", "p0_eq1 clean: " + check_result_to_json(cr_eq1.diagnostics))
+  assert_true(check_result_to_json(cr_eq2.diagnostics) == "{\"ok\":true,\"diagnostics\":[]}", "p0_eq2 clean: " + check_result_to_json(cr_eq2.diagnostics))
+  let k1 = match cr_eq1.tc.fns.get("f") {
+    Some(fi) => span_key(fi.decl.span)
+    None => ""
+  }
+  let k2 = match cr_eq2.tc.fns.get("f") {
+    Some(fi) => span_key(fi.decl.span)
+    None => ""
+  }
+  assert_true(k1 != "" && verify_eq_tparams_has(cr_eq1.tc, k1, "Int"), "Pair(Box[Int], Box[A]) must record eq_tparams for TParam(Int) under exact fn_key " + k1)
+  assert_true(k2 != "" && verify_eq_tparams_has(cr_eq2.tc, k2, "Int"), "Pair(Box[A], Box[Int]) must record eq_tparams for TParam(Int) under exact fn_key " + k2)
+}
+
+///|
+test "verify: 17-node pure Copy ImmArray cycle is accepted and mut node is rejected" {
+  let sb_ok = StringBuilder::new()
+  let sb_mut = StringBuilder::new()
+  let mut i = 0
+  while i < 17 {
+    sb_ok.write_string("struct A")
+    sb_ok.write_string(i.to_string())
+    sb_mut.write_string("struct A")
+    sb_mut.write_string(i.to_string())
+    if i + 1 < 17 {
+      sb_ok.write_string(" { n : Option[A")
+      sb_ok.write_string((i + 1).to_string())
+      sb_ok.write_string("] }\n")
+      if i == 8 {
+        sb_mut.write_string(" { mut v : Int, n : Option[A")
+        sb_mut.write_string((i + 1).to_string())
+        sb_mut.write_string("] }\n")
+      } else {
+        sb_mut.write_string(" { n : Option[A")
+        sb_mut.write_string((i + 1).to_string())
+        sb_mut.write_string("] }\n")
+      }
+    } else {
+      sb_ok.write_string(" { a : ImmArray[A0] }\n")
+      sb_mut.write_string(" { a : ImmArray[A0] }\n")
+    }
+    i = i + 1
+  }
+  sb_ok.write_string("#verify\nfn f(x : A0) -> Int { 0 }\n")
+  sb_mut.write_string("#verify\nfn f(x : A0) -> Int { 0 }\n")
+  let j_ok = vt_json(sb_ok.to_string())
+  assert_true(j_ok == "{\"ok\":true,\"diagnostics\":[]}", "pure 17-node ImmArray cycle must pass: " + j_ok)
+  vt_assert_code(vt_json(sb_mut.to_string()), "E_VERIFY_UNSUPPORTED", 1, "17-node cycle with mut field")
+}
+
+///|
+test "verify: finite 11-layer 2047-instance generic DAG is exact without 1024 cap" {
+  let sb = StringBuilder::new()
+  let mut i = 0
+  while i < 10 {
+    sb.write_string("struct N")
+    sb.write_string(i.to_string())
+    sb.write_string("[T] { a : N")
+    sb.write_string((i + 1).to_string())
+    sb.write_string("[Option[T]], b : N")
+    sb.write_string((i + 1).to_string())
+    sb.write_string("[Result[T, Int]] }\n")
+    i = i + 1
+  }
+  sb.write_string("struct N10[T] { x : T }\n")
+  sb.write_string("#verify\nfn ok(x : N0[Int]) -> Int { 0 }\n")
+  let src = sb.to_string()
+  let j_ok = vt_json(src)
+  assert_true(j_ok == "{\"ok\":true,\"diagnostics\":[]}", "N0[Int] must pass #verify: " + j_ok)
+  let cr = check_source_files_with_imports("n10", ["n.pion"], [src], [], true)
+  let n_int = TStruct("N0", [TInt])
+  let n_world = TStruct("N0", [TWorld])
+  assert_true(is_verify_copy_ty(cr.tc, n_int), "N0[Int] must be Copy")
+  assert_true(!is_verify_forbidden_ty(cr.tc, n_int), "N0[Int] must not be Forbidden")
+  assert_true(!is_verify_unique_ty(cr.tc, n_int), "N0[Int] must not be Unique")
+  assert_true(!v_has_float_in(cr.tc, n_int, []), "N0[Int] has no float")
+  assert_true(!v_has_custom_eq_in(cr.tc, n_int, []), "N0[Int] has no custom Eq")
+  assert_true(!ty_has_fn_ty(cr.tc, n_int, []), "N0[Int] has no fn ty")
+  assert_true(tys_cannot_alias(cr.tc, n_int, TInt), "N0[Int] cannot alias Int")
+  assert_true(is_verify_forbidden_ty(cr.tc, n_world), "N0[World] must be Forbidden")
+  assert_true(v_forbidden_in(cr.tc, "", n_world) == "World", "N0[World] witness must be World")
+}
+
+///|
+test "verify: non-verify scope spawn move preserves unique freshness and arg preservation" {
+  let src_preserve =
+    #|fn count(a : Array[Int]) -> Int { a.length() }
+    #|pub fn run(world : World, xs : Array[Int]) -> Unit {
+    #|  let a = xs.copy()
+    #|  let _n = count(a)
+    #|  scope(world, fn(s : Scope) -> Unit {
+    #|    spawn(s, fn() -> Unit {
+    #|      let owned = move a
+    #|      let _ = owned.length()
+    #|    })
+    #|  })
+    #|}
+  let j1 = vt_json(src_preserve)
+  assert_true(j1 == "{\"ok\":true,\"diagnostics\":[]}", "non-verify count(a) + move a must not E_NOT_SEND: " + j1)
+
+  let src_fresh =
+    #|fn fresh(existing : Array[Int]) -> Array[Int] {
+    #|  let _n = existing.length()
+    #|  [1, 2, 3]
+    #|}
+    #|pub fn run(world : World, existing : Array[Int]) -> Unit {
+    #|  let a = fresh(existing)
+    #|  scope(world, fn(s : Scope) -> Unit {
+    #|    spawn(s, fn() -> Unit {
+    #|      let owned = move a
+    #|      let _ = owned.length()
+    #|    })
+    #|  })
+    #|}
+  let j2 = vt_json(src_fresh)
+  assert_true(j2 == "{\"ok\":true,\"diagnostics\":[]}", "non-verify fresh(existing) + move a must not E_NOT_SEND: " + j2)
+}
+
+///|
+test "verify: Q20 shared tuple DAG is linear and exact" {
+  let sb = StringBuilder::new()
+  let mut i = 0
+  while i < 20 {
+    sb.write_string("struct Q")
+    sb.write_string((20 - i).to_string())
+    sb.write_string("[T] { x : Q")
+    sb.write_string((19 - i).to_string())
+    sb.write_string("[(T, T, T, T)] }\n")
+    i = i + 1
+  }
+  sb.write_string("struct Q0[T] { x : T }\n")
+  sb.write_string("struct Root { w : World, x : Q20[Int] }\n")
+  let cr = check_source_files_with_imports("q20", ["q.pion"], [sb.to_string()], [], true)
+  let q_int = TStruct("Q20", [TInt])
+  let q_world = TStruct("Q20", [TWorld])
+  let root = TStruct("Root", [])
+  assert_true(is_verify_copy_ty(cr.tc, q_int), "Q20[Int] must be Copy")
+  assert_true(!is_verify_forbidden_ty(cr.tc, q_int), "Q20[Int] must not be Forbidden")
+  assert_true(is_verify_forbidden_ty(cr.tc, q_world), "Q20[World] must be Forbidden")
+  assert_true(v_forbidden_in(cr.tc, "", q_world) == "World", "Q20[World] witness must be World")
+  assert_true(is_verify_forbidden_ty(cr.tc, root), "Root{w:World, x:Q20[Int]} must be Forbidden")
+  assert_true(v_forbidden_in(cr.tc, "", root) == "World", "Root witness must be World")
+}
+
+///|
+test "verify: collect_mutable_heap_tags does not prune AtomicInt in verify_opaque" {
+  let src =
+    #|struct Cell { a : AtomicInt }
+    #|struct L { mut n : Int, c : Cell }
+    #|struct R { mut n : Int, c : Cell }
+    #|#verify_opaque
+    #|fn touch(mut x : L, y : R) -> Int { x.n + y.n }
+    #|fn relay(mut x : L, y : R) -> Int { touch(mut x, y) }
+  let cr = check_source_files_with_imports("atomic_alias", ["a.pion"], [src], [], true)
+  assert_true(!tys_cannot_alias(cr.tc, TStruct("L", []), TStruct("R", [])), "L and R sharing AtomicInt must not be proven disjoint")
+  let diag = check_result_to_json(cr.diagnostics)
+  assert_true(diag.contains("E_VERIFY_ALIASING"), "relay calling #verify_opaque touch with shared AtomicInt must report E_VERIFY_ALIASING: " + diag)
+}
+
+///|
+test "verify: shared Ty DAG bounds and back-edge witness extraction" {
+  let mut d : Ty = TInt
+  let mut i = 0
+  while i < 20 {
+    d = TTuple([d, d, d, d])
+    i = i + 1
+  }
+  let cr = check_source_files_with_imports("dag_bounds", ["d.pion"], ["struct A { n : Result[A, World] }\n"], [], true)
+  assert_true(
+    v_forbidden_in(cr.tc, "f", TTuple([TWorld, d])) == "World",
+    "TTuple([TWorld, D20]) must stop at World immediately",
+  )
+  let map_msg = v_forbidden_in(cr.tc, "f", TMap(TDouble, d))
+  assert_true(map_msg.contains("float key"), "TMap(TDouble, D20) must report float key: " + map_msg)
+  assert_true(map_msg.contains("...") && map_msg.length() < 512, "TMap(TDouble, D20) diagnostic must be bounded: " + map_msg)
+  assert_true(v_forbidden_in(cr.tc, "", TStruct("A", [])) == "World", "Result[A, World] back-edge must continue to World")
+}
+
+///|
+test "verify: alias checks on Q4" {
+  let sb = StringBuilder::new()
+  sb.write_string("struct Q0[T] { mut n : Int, x : T }\n")
+  let mut i = 1
+  while i <= 4 {
+    sb.write_string("struct Q")
+    sb.write_string(i.to_string())
+    sb.write_string("[T] { x : Q")
+    sb.write_string((i - 1).to_string())
+    sb.write_string("[(T, T, T, T)] }\n")
+    i = i + 1
+  }
+  sb.write_string("#verify\nfn touch(mut a : Q4[Int], b : Bytes) -> Int { a.x.x.x.x.n + b.length() }\n")
+  sb.write_string("fn relay(mut a : Q4[Int], b : Bytes) -> Int { touch(mut a, b) }\n")
+  let cr = check_source_files_with_imports("q4_alias", ["q4.pion"], [sb.to_string()], [], true)
+  let diag = check_result_to_json(cr.diagnostics)
+  assert_true(diag == "{\"ok\":true,\"diagnostics\":[]}", "Q4[Int] vs Bytes must pass without E_VERIFY_ALIASING: " + diag)
+  assert_true(tys_cannot_alias(cr.tc, TStruct("Q4", [TInt]), TStruct("Q4", [TBool])), "Q4[Int] and Q4[Bool] must be disjoint")
+  assert_true(!tys_cannot_alias(cr.tc, TStruct("Q4", [TInt]), TStruct("Q4", [TInt])), "Q4[Int] and Q4[Int] must alias")
+}
+
+///|
+test "verify: Map key eq tparams summary skips phantom D20 and tracks non-phantom params" {
+  let mut d : Ty = TInt
+  let mut i = 0
+  while i < 20 {
+    d = TTuple([d, d, d, d])
+    i = i + 1
+  }
+  let src =
+    #|struct Key[P, Q] { n : Int }
+    #|struct Used[P, Q] { x : Q }
+  let cr = check_source_files_with_imports("eq_phantom", ["ep.pion"], [src], [], true)
+  let k_ph = TStruct("Key", [d, TParam("X")])
+  assert_true(v_forbidden_in(cr.tc, "f", TMap(k_ph, TInt)) == "", "TMap(Key[D20, X], Int) must not be forbidden")
+  assert_true(!verify_eq_tparams_has(cr.tc, "f", "X"), "phantom param X in Key[D20, X] must not be recorded")
+  let k_used = TStruct("Used", [d, TParam("X")])
+  assert_true(v_forbidden_in(cr.tc, "g", TMap(k_used, TInt)) == "", "TMap(Used[D20, X], Int) must not be forbidden")
+  assert_true(verify_eq_tparams_has(cr.tc, "g", "X"), "non-phantom param X in Used[D20, X] must be recorded without expanding D20")
+}
+
+///|
+test "verify: v_has_custom_eq_in finds shallow custom Eq without depth shadowing" {
+  // Deep path: Root -> D0 -> ... -> D29 -> Target (depth 31) -> Step1 (32) -> Step2 (33) -> CustomEq (34)
+  // Shallow path (listed second): Root -> Target (depth 1) -> Step1 (2) -> Step2 (3) -> CustomEq (4)
+  let sb = StringBuilder::new()
+  sb.write_string("struct CustomEq { v : Int }\n")
+  sb.write_string("impl Eq for CustomEq { fn equal(self : CustomEq, other : CustomEq) -> Bool { self.v == other.v } }\n")
+  sb.write_string("struct Step2 { c : CustomEq }\n")
+  sb.write_string("struct Step1 { s : Step2 }\n")
+  sb.write_string("struct Target { s : Step1 }\n")
+  let mut i = 0
+  while i < 30 {
+    sb.write_string("struct D")
+    sb.write_string(i.to_string())
+    sb.write_string(" { n : ")
+    if i + 1 < 30 {
+      sb.write_string("D")
+      sb.write_string((i + 1).to_string())
+    } else {
+      sb.write_string("Target")
+    }
+    sb.write_string(" }\n")
+    i = i + 1
+  }
+  sb.write_string("struct Root { f_deep : D0, f_shallow : Target }\n")
+  let cr = check_source_files_with_imports("custom_eq_depth", ["e.pion"], [sb.to_string()], [], true)
+  assert_true(
+    v_has_custom_eq_in(cr.tc, TStruct("Root", []), []),
+    "shallow path to CustomEq must not be shadowed by deep truncated path",
+  )
+
+  // Asymmetric diamond chain (length 22): M_i listed before A_{i+1} would cause O(2^22)
+  // re-exploration in naive min-depth DFS; BFS visits each node once.
+  let ds = StringBuilder::new()
+  ds.write_string("struct A22 { x : Int }\n")
+  i = 0
+  while i < 22 {
+    ds.write_string("struct M")
+    ds.write_string(i.to_string())
+    ds.write_string(" { next : A")
+    ds.write_string((i + 1).to_string())
+    ds.write_string(" }\n")
+    ds.write_string("struct A")
+    ds.write_string(i.to_string())
+    ds.write_string(" { slow : M")
+    ds.write_string(i.to_string())
+    ds.write_string(", fast : A")
+    ds.write_string((i + 1).to_string())
+    ds.write_string(" }\n")
+    i = i + 1
+  }
+  let cr_asym = check_source_files_with_imports("custom_eq_asym", ["a.pion"], [ds.to_string()], [], true)
+  assert_true(
+    !v_has_custom_eq_in(cr_asym.tc, TStruct("A0", []), []),
+    "asymmetric diamond chain without custom Eq must return false in linear time",
+  )
+}
+
+///|
+test "verify: eq tparams summary respects builtin Eq impl bounds and skips Fn/Map/chan fields" {
+  let src =
+    #|struct CustomKey[T] { id : Int }
+    #|impl[T : Eq] Eq for CustomKey[T] {
+    #|  fn equal(self : CustomKey[T], other : CustomKey[T]) -> Bool { self.id == other.id }
+    #|}
+    #|struct IgnoreT[T] { id : Int, x : T }
+    #|impl[T] Eq for IgnoreT[T] {
+    #|  fn equal(self : IgnoreT[T], other : IgnoreT[T]) -> Bool { self.id == other.id }
+    #|}
+    #|struct NonEqContainers[T] {
+    #|  f : (T) -> Int
+    #|  m : Map[T, Int]
+    #|  ch : Channel[T]
+    #|  mx : Mutex[T]
+    #|  st : Strong[T]
+    #|  wk : Weak[T]
+    #|}
+  let cr = check_source_files_with_imports("eq_impl_bounds", ["eqb.pion"], [src], [], true)
+  assert_true(v_forbidden_in(cr.tc, "ck", TMap(TStruct("CustomKey", [TParam("A")]), TInt)) == "", "Map[CustomKey[A], Int] must not be forbidden")
+  assert_true(verify_eq_tparams_has(cr.tc, "ck", "A"), "CustomKey[A] with impl[T : Eq] Eq must record A even when T is phantom")
+
+  assert_true(v_forbidden_in(cr.tc, "ig", TMap(TStruct("IgnoreT", [TParam("T")]), TInt)) == "", "Map[IgnoreT[T], Int] must not be forbidden")
+  assert_true(!verify_eq_tparams_has(cr.tc, "ig", "T"), "IgnoreT[T] with unbounded impl Eq must not record T")
+
+  let nc_ty = TStruct("NonEqContainers", [TParam("T")])
+  let nc_tps : Array[String] = []
+  v_collect_eq_tparams_by_summary(cr.tc, nc_ty, nc_tps)
+  assert_true(!str_arr_contains(nc_tps, "T"), "TFn/TMap/Channel/Mutex/Strong/Weak fields must not record T in eq tparams")
+
+  let fn_map_key = TMap(TFn([TParam("F")], TInt), TInt)
+  let _ = v_forbidden_in(cr.tc, "fnk", fn_map_key)
+  assert_true(!verify_eq_tparams_has(cr.tc, "fnk", "F"), "TFn key must not record F in eq tparams")
+}
+
+///|
+test "verify: alias checks ignore phantom Fn args while keeping H2/AtomicInt fail-closed" {
+  let sb = StringBuilder::new()
+  sb.write_string("struct MutPhantom[T] { mut n : Int }\n")
+  sb.write_string("struct PurePhantom[T] { x : Int }\n")
+  sb.write_string("struct A { mut n : Int, b : PurePhantom[(Int) -> Int] }\n")
+  sb.write_string("struct H2 { a : Int, f : (Int) -> Int }\n")
+  sb.write_string("struct Cell { a : AtomicInt }\n")
+  sb.write_string("#verify\nfn touch(mut a : MutPhantom[(Int) -> Int], b : Bytes) -> Int { a.n + b.length() }\n")
+  sb.write_string("fn relay(mut a : MutPhantom[(Int) -> Int], b : Bytes) -> Int { touch(mut a, b) }\n")
+  sb.write_string("#verify\nfn touch_a(mut a : A, b : Bytes) -> Int { a.n + b.length() }\n")
+  sb.write_string("fn relay_a(mut a : A, b : Bytes) -> Int { touch_a(mut a, b) }\n")
+  let cr = check_source_files_with_imports("phantom_fn_alias", ["pfa.pion"], [sb.to_string()], [], true)
+  let diag = check_result_to_json(cr.diagnostics)
+  assert_true(diag == "{\"ok\":true,\"diagnostics\":[]}", "phantom Fn arg calls must not report E_VERIFY_ALIASING: " + diag)
+  assert_true(tys_cannot_alias(cr.tc, TStruct("MutPhantom", [TFn([TInt], TInt)]), TBytes), "MutPhantom[(Int) -> Int] and Bytes must be disjoint")
+  assert_true(tys_cannot_alias(cr.tc, TStruct("A", []), TBytes), "A holding PurePhantom[(Int) -> Int] and Bytes must be disjoint")
+  assert_true(!tys_cannot_alias(cr.tc, TStruct("H2", []), TBytes), "H2 with non-phantom Fn field must remain fail-closed")
+  assert_true(!tys_cannot_alias(cr.tc, TStruct("Cell", []), TBytes), "Cell with AtomicInt must remain fail-closed")
+}
+
+///|
+test "verify: bucketed AliasSeen survives 256+ distinct TOption and pair leaves without eviction" {
+  let cr = check_source_files_with_imports("seen_buckets", ["sb.pion"], ["struct Dummy { n : Int }\n"], [], true)
+  let opts : Array[Ty] = []
+  let pairs : Array[Ty] = []
+  let mut i = 0
+  while i < 256 {
+    opts.push(TOption(TInt))
+    pairs.push(TTuple([TInt, TInt]))
+    i = i + 1
+  }
+  let mut d : Ty = TTuple(opts)
+  let mut db : Ty = TTuple(pairs)
+  i = 0
+  while i < 20 {
+    d = TTuple([d, d, d, d])
+    db = TTuple([db, db, db, db])
+    i = i + 1
+  }
+  assert_true(!is_verify_forbidden_ty(cr.tc, d), "D20 with 256 distinct TOption(Int) leaves must not be forbidden")
+  assert_true(tys_cannot_alias(cr.tc, d, TBytes), "D20 with 256 distinct TOption(Int) leaves must be disjoint from Bytes")
+  let tps1 : Array[String] = []
+  v_collect_eq_tparams_by_summary(cr.tc, d, tps1)
+  assert_true(tps1.length() == 0, "D20 with 256 distinct TOption(Int) leaves must record no eq tparams")
+
+  assert_true(!is_verify_forbidden_ty(cr.tc, db), "D20b with 256 distinct (Int, Int) leaves must not be forbidden")
+  assert_true(tys_cannot_alias(cr.tc, db, TBytes), "D20b with 256 distinct (Int, Int) leaves must be disjoint from Bytes")
+  let tps2 : Array[String] = []
+  v_collect_eq_tparams_by_summary(cr.tc, db, tps2)
+  assert_true(tps2.length() == 0, "D20b with 256 distinct (Int, Int) leaves must record no eq tparams")
+}
+
+///|
+test "verify: collect_mutable_heap_tags prunes pure non-forbidden N0..N26 subgraphs without losing AtomicInt" {
+  let sb = StringBuilder::new()
+  let mut i = 0
+  while i < 26 {
+    sb.write_string("struct N")
+    sb.write_string(i.to_string())
+    sb.write_string("[T] { a : N")
+    sb.write_string((i + 1).to_string())
+    sb.write_string("[Option[T]], b : N")
+    sb.write_string((i + 1).to_string())
+    sb.write_string("[Result[T, Int]] }\n")
+    i = i + 1
+  }
+  sb.write_string("struct N26[T] { x : T }\n")
+  sb.write_string("struct Box[T] { mut n : Int, tree : N0[T] }\n")
+  let cr = check_source_files_with_imports("pure_prune_n26", ["pp26.pion"], [sb.to_string()], [], true)
+  assert_true(tys_cannot_alias(cr.tc, TStruct("Box", [TInt]), TStruct("Box", [TBool])), "Box[Int] and Box[Bool] over pure N0..N26 must be disjoint in linear time")
+  assert_true(!tys_cannot_alias(cr.tc, TStruct("Box", [TInt]), TStruct("Box", [TInt])), "Box[Int] and Box[Int] must alias")
+  assert_true(!tys_cannot_alias(cr.tc, TStruct("Box", [TAtomicInt]), TBytes), "Box[AtomicInt] must remain fail-closed against Bytes")
+  assert_true(!tys_cannot_alias(cr.tc, TStruct("Box", [TAtomicInt]), TStruct("Box", [TInt])), "Box[AtomicInt] must remain fail-closed against Box[Int]")
+}
+
+///|
+test "verify: shared uniq_seen skips repeated ImmArray(E) over 2048 primitive pairs" {
+  let cr = check_source_files_with_imports("shared_uniq_seen", ["sus.pion"], ["struct Dummy { n : Int }\n"], [], true)
+  let pairs : Array[Ty] = []
+  let mut i = 0
+  while i < 2048 {
+    pairs.push(TTuple([TInt, TInt]))
+    i = i + 1
+  }
+  let e = TTuple(pairs)
+  let imm_arrs : Array[Ty] = []
+  i = 0
+  while i < 2048 {
+    imm_arrs.push(TImmArray(e))
+    i = i + 1
+  }
+  let outer = TTuple(imm_arrs)
+  assert_true(!is_verify_forbidden_ty(cr.tc, outer), "2048 distinct ImmArray(E) over 2048 (Int, Int) pairs must return false in linear time")
+}
+
+///|
+test "verify: shared E does not rescan in tys_cannot_alias or v_forbidden_in" {
+  let cr = check_source_files_with_imports("shared_e_r8", ["se8.pion"], ["struct Dummy { n : Int }\n"], [], true)
+  let items : Array[Ty] = []
+  let mut i = 0
+  while i < 2048 {
+    items.push(TTuple([TOption(TInt), TInt]))
+    i = i + 1
+  }
+  let e = TTuple(items)
+  let alias_elems : Array[Ty] = [TBytes]
+  let forb_elems : Array[Ty] = []
+  let forb_opt : Array[Ty] = []
+  let forb_imm : Array[Ty] = []
+  let forb_map : Array[Ty] = []
+  i = 0
+  while i < 2048 {
+    alias_elems.push(e)
+    forb_elems.push(e)
+    forb_opt.push(TOption(e))
+    forb_imm.push(TImmArray(TOption(e)))
+    forb_map.push(TMap(TOption(e), TInt))
+    i = i + 1
+  }
+  forb_elems.push(TWorld)
+  forb_opt.push(TWorld)
+  forb_imm.push(TWorld)
+  forb_map.push(TWorld)
+  assert_true(
+    tys_cannot_alias(cr.tc, TTuple(alias_elems), TArray(TInt)),
+    "TTuple([Bytes, 2048 x E]) must be disjoint from Array[Int] without rescanning E",
+  )
+  assert_true(
+    v_forbidden_in(cr.tc, "", TTuple(forb_elems)) == "World",
+    "TTuple([2048 x E, World]) must report World without rescanning E",
+  )
+  assert_true(
+    v_forbidden_in(cr.tc, "", TTuple(forb_opt)) == "World",
+    "TTuple([2048 x Option[E], World]) must report World without rescanning E",
+  )
+  assert_true(
+    v_forbidden_in(cr.tc, "", TTuple(forb_imm)) == "World",
+    "TTuple([2048 x ImmArray[Option[E]], World]) must report World without rescanning E",
+  )
+  assert_true(
+    v_forbidden_in(cr.tc, "", TTuple(forb_map)) == "World",
+    "TTuple([2048 x Map[Option[E], Int], World]) must report World without rescanning E",
+  )
+  let mut b : Ty = TTuple([TWorld, e])
+  let mut c : Ty = TTuple([e, TWorld])
+  i = 0
+  while i < 128 {
+    b = TResult(b, TInt)
+    c = TResult(c, TInt)
+    i = i + 1
+  }
+  assert_true(
+    v_forbidden_in(cr.tc, "", b) == "World",
+    "128-layer Result chain over (World, E) must report World without rescanning E",
+  )
+  assert_true(
+    v_forbidden_in(cr.tc, "", c) == "World",
+    "128-layer Result chain over (E, World) must report World without rescanning E",
+  )
+}
+
+///|
+test "verify: v_forb_extract isolates cycle hits from safe memo and cleans seen_decls" {
+  let mut d20 : Ty = TInt
+  let mut i = 0
+  while i < 20 {
+    d20 = TTuple([d20, d20, d20, d20])
+    i = i + 1
+  }
+  let src =
+    #|struct A[T] { x : T, next : Option[A[World]] }
+  let cr = check_source_files_with_imports("forb_cycle_memo", ["fcm.pion"], [src], [], true)
+  let r1 = v_forbidden_in(cr.tc, "", TTuple([TStruct("A", [TInt]), d20, TWorld]))
+  assert_true(r1 == "A" || r1 == "World", "A[Int] + D20 + World must return A or World in linear time: " + r1)
+  let pre : Map[String, Bool] = Map([])
+  pre.set("S:A", true)
+  let r2 = v_forb_extract(cr.tc, TTuple([d20, TWorld]), [], pre, false, v_forb_extract_memo_new())
+  assert_true(r2 == "World", "D20 + World inside non-empty seen_decls must still cache D20 and return World: " + r2)
+}
