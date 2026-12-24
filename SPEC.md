@@ -1102,13 +1102,18 @@ bench "bench name" {
     - `Channel[T]` and `Mutex[T]` whose `T` contains a handle cannot be written or created, and neither `Channel::send`, `Mutex::new`, `Mutex::set`, `Mutex::unlock(v)` nor a `spawn` capture accepts one;
       private fields of imported types count.
       A top-level `let` (visible to every thread) cannot have a type that contains one.
-    - Where the package or one of its dependencies uses the handles, values whose type may hide one (closures, `dyn Trait`, type parameters, and anything containing them) are rejected at the same entries.
+    - Where the package or one of its dependencies uses the handles, values whose type may hide one (closures, `dyn Trait`, and anything containing them) are rejected at the same entries.
       A function value is accepted when its captures are known not to hold a handle: a closure literal, an immutable local bound to one, or a named function;
       this includes `spawn(s, f)`. An element type that inference fills in after a closure captured the container (`let xs = []`) counts as hiding one: annotate it.
       `Mutex::lock` / `with_lock` are rejected for such element types, since they hand out the guarded value for changes in place.
       A `Channel` or `Mutex` of such values may itself be moved, its contents having been checked on the way in.
       `Channel::new` / `Mutex::new` must have a known element type there (`E_MISSING_TYPE` for an unannotated `Mutex::new([])`).
-    - **Known gap**: a package that does not use the handles, directly or through its dependencies, may move closures, `dyn Trait` values and type parameters to another thread.
+    - A generic function that crosses one of these boundaries imposes the same restriction on any type parameters involved.
+      A call in another generic function forwards the restriction to its own type parameters.
+      Concrete type arguments are checked at instantiation, including across package imports.
+      This includes implicit calls to generic `Eq` implementations and `#into` converters.
+      Dependency stubs retain the generic bodies used to recover these restrictions, and package signatures record them so cached checks are invalidated when they change.
+    - **Known gap**: a package that does not use the handles, directly or through its dependencies, may move closures and `dyn Trait` values to another thread.
       If another package passes it a value that hides a handle (e.g. a closure capturing a `Weak` given to a helper that `spawn`s it), this is not detected, and using the handle there is a data race.
       The same holds for a top-level `let` whose closure or `dyn Trait` value hides a handle.
     - `ImmArray[Weak[T]]` is legal and `!Send`. The handles are allowed in `#no_io` / `#render_thread` code (no IO, no lock) and forbidden in `#verify` (`E_VERIFY_UNSUPPORTED`). `==` is not defined on them;

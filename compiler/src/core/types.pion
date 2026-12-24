@@ -931,6 +931,9 @@ pub struct TypeChecker {
   expansive_params : Map[String, Bool]
   nominal_mentions_map : Map[String, Bool]
   eq_uses : Array[EqUse]
+  /// Type parameters that must exclude thread-local handles, by declaration span.
+  cross_params : Map[String, Array[CrossParam]]
+  cross_param_keys : Array[String]
   /// Shared compact Int64 encoder for `(Span, tag)` side-table keys.
   span_idx : SpanIndex
   /// `span_idx` of a method call on a `TParam` with trait bounds -> canonical bound trait name.
@@ -992,7 +995,7 @@ pub struct TypeChecker {
   /// `lg_uses_handles` under `""`.
   holds_strong : Map[String, Bool]
   /// `let` span -> `CROSS_*` class of the closure literal it binds.
-  mut closure_cross : Map[Int64, Int]
+  mut closure_cross : Map[Int64, (Int, Array[CrossParam])]
   /// The package's source uses the built-in `Strong` / `Weak` (`pkg_handle_mask`).
   uses_handles : Bool
   /// `span_idx(call span)` -> for each resolved parameter slot, the index of
@@ -3222,6 +3225,14 @@ fn import_pkg_into_tc(tc : TypeChecker, ipkg : ImportedPkg) -> Unit {
     }
     oi = oi + 1
   }
+  // Generic bodies are retained in a dependency stub, so a checked stub
+  // provides the same requirements as source without separate cache metadata.
+  for key in itc.cross_param_keys {
+    match itc.cross_params.get(key) {
+      Some(ps) => { let _ = cross_params_add(tc, key, ps) }
+      None => ()
+    }
+  }
   let mut mki = if skip_obs { itc.own_mkob_start } else { 0 }
   while mki < ipkg.tc.map_key_ob_keys.length() {
     let mk = ipkg.tc.map_key_ob_keys[mki]
@@ -4154,7 +4165,7 @@ struct ImportedDefaultArgScope {
   closure_param_refine : Map[Int64, Ty]
   pending_gcalls : Array[PendingGCall]
   unres_closures : Array[Span]
-  closure_cross : Map[Int64, Int]
+  closure_cross : Map[Int64, (Int, Array[CrossParam])]
   closure_capture_names : Map[Int64, Array[String]]
   mut_captured_lets : Map[Int64, Bool]
   dyn_method_calls : Map[Int64, String]
@@ -9238,7 +9249,10 @@ fn check_method_call(
         if !ty_has_unresolved(elem) {
           match elem {
             TError | TNever => ()
-            _ => tc_let_infer_set_eq_op_method(tc, sp, method_name, elem)
+            _ => {
+              tc_let_infer_set_eq_op_method(tc, sp, method_name, elem)
+              tc_record_custom_eq_cross_uses(tc, env.fn_key, elem, sp)
+            }
           }
         }
         if !ty_has_unresolved(elem) && env.fn_key != "" && env.type_params.length() > 0 && ty_has_tparam(elem) {
@@ -9296,6 +9310,7 @@ fn check_method_call(
           if ty_has_unresolved(elem) &&
             !ty_has_unresolved(aty) &&
             !ty_contains_never(aty) {
+            tc_record_custom_eq_cross_uses(tc, env.fn_key, aty, sp)
             if !eq_comparable(tc, aty) {
               let ename = ty_to_string(aty)
               tc_err(
@@ -9411,7 +9426,10 @@ fn check_method_call(
         if !ty_has_unresolved(elem) {
           match elem {
             TError | TNever => ()
-            _ => tc_let_infer_set_eq_op_method(tc, sp, method_name, elem)
+            _ => {
+              tc_let_infer_set_eq_op_method(tc, sp, method_name, elem)
+              tc_record_custom_eq_cross_uses(tc, env.fn_key, elem, sp)
+            }
           }
         }
         if env.fn_key != "" && env.type_params.length() > 0 && ty_has_tparam(elem) {
@@ -9645,7 +9663,10 @@ fn check_method_call(
         if !ty_has_unresolved(elem) {
           match elem {
             TError | TNever => ()
-            _ => tc_let_infer_set_eq_op_method(tc, sp, method_name, elem)
+            _ => {
+              tc_let_infer_set_eq_op_method(tc, sp, method_name, elem)
+              tc_record_custom_eq_cross_uses(tc, env.fn_key, elem, sp)
+            }
           }
         }
         if env.fn_key != "" && env.type_params.length() > 0 && ty_has_tparam(elem) {
@@ -9825,7 +9846,7 @@ fn check_method_call(
           }
           let is_allowed_move = move_ident_name.length() > 0 &&
             (move_was_unique || move_was_send_clo)
-          if !check_cross_class(tc, expr_cross_class(tc, env, arg, ty_fill_unresolved(aty, elem)), aty, expr_span(arg), "cannot send this value over `Channel`") &&
+          if !check_cross_class(tc, expr_cross_class(tc, env, arg, ty_fill_unresolved(aty, elem)), ty_fill_unresolved(aty, elem), expr_span(arg), "cannot send this value over `Channel`") &&
             !is_allowed_move &&
             !is_send_ty(tc, aty, []) {
             let msg = if move_ident_name.length() > 0 {
