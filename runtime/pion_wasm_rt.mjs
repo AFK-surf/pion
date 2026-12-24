@@ -2182,26 +2182,24 @@ export function createPionRuntime(options = {}) {
     dv.setBigInt64(p, BigInt(len + encoded.length), true);
   }
 
-  function pion_strbuf_push_int(sb, v) {
+  // ASCII only: for a number's few characters TextEncoder costs more than this loop.
+  function strbufPushAscii(sb, text) {
     const p = pNum(sb);
-    const bytes = textEncoder.encode(BigInt(v).toString(10));
-    strbufEnsure(p, bytes.length);
+    const n = text.length;
+    strbufEnsure(p, n);
     syncViews();
     const len = Number(dv.getBigInt64(p, true));
-    const dp = Number(dv.getBigInt64(p + 16, true));
-    u8.set(bytes, dp + len);
-    dv.setBigInt64(p, BigInt(len + bytes.length), true);
+    const dst = Number(dv.getBigInt64(p + 16, true)) + len;
+    for (let i = 0; i < n; i++) u8[dst + i] = text.charCodeAt(i);
+    dv.setBigInt64(p, BigInt(len + n), true);
+  }
+
+  function pion_strbuf_push_int(sb, v) {
+    strbufPushAscii(sb, BigInt(v).toString(10));
   }
 
   function pion_strbuf_push_double(sb, v) {
-    const p = pNum(sb);
-    const bytes = textEncoder.encode(fmtDoubleShort(v));
-    strbufEnsure(p, bytes.length);
-    syncViews();
-    const len = Number(dv.getBigInt64(p, true));
-    const dp = Number(dv.getBigInt64(p + 16, true));
-    u8.set(bytes, dp + len);
-    dv.setBigInt64(p, BigInt(len + bytes.length), true);
+    strbufPushAscii(sb, fmtDoubleShort(v));
   }
 
   function pion_strbuf_reset(sb) {
