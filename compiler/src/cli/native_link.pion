@@ -4504,66 +4504,80 @@ fn drv_probe_linker_bin(
   ld_path : String,
   expect_substr : String,
   cc_ver_cache : Map[String, String],
-) -> Option[String] {
+) -> Option[(String, String)] {
   if ld_path.length() == 0 {
     return None
   }
-  let mem_key = "__ldprobe__:" + expect_substr + ":" + ld_path
-  match cc_ver_cache.get(mem_key) {
-    Some(v) =>
-      if drv_starts_with(v, "ok:") {
-        return Some(slice_str(v, 3, v.length()))
-      } else {
-        return None
-      }
-    None => ()
-  }
-  let disk_tag = "ldver-v1|" + expect_substr
-  let disk_path = drv_cstub_cc_version_disk_key_tagged(
-    world,
-    cache_dir,
-    ld_path,
-    disk_tag,
-  )
-  match drv_ccver_disk_read(world, disk_path) {
-    Some(txt) => {
-      let lines = drv_split_lines(txt)
-      if lines.length() == 3 && lines[0] == "ldv1" {
-        if lines[1] == "1" && drv_starts_with(lines[2], "ver:") && lines[2].length() == 68 {
-          cc_ver_cache.set(mem_key, "ok:" + lines[2])
-          return Some(lines[2])
-        } else if lines[1] == "0" {
-          cc_ver_cache.set(mem_key, "no")
+  let base = drv_path_basename(ld_path)
+  let disk_tag = "ldver-v1|" + expect_substr + "|" + base
+  let mut attempt = 0
+  while attempt < 2 {
+    let key_path = match drv_cstub_realpath_strict(ld_path) {
+      Some(p) => p
+      None => return None
+    }
+    let mem_key = "__ldprobe__:" + expect_substr + ":" + base + ":" + key_path
+    match cc_ver_cache.get(mem_key) {
+      Some(v) =>
+        if drv_starts_with(v, "ok:") {
+          return Some((key_path, slice_str(v, 3, v.length())))
+        } else {
           return None
         }
+      None => ()
+    }
+    let disk_path = drv_cstub_cc_version_disk_key_tagged(
+      world,
+      cache_dir,
+      key_path,
+      disk_tag,
+    )
+    match drv_ccver_disk_read(world, disk_path) {
+      Some(txt) => {
+        let lines = drv_split_lines(txt)
+        if lines.length() == 3 && lines[0] == "ldv1" {
+          if lines[1] == "1" && drv_starts_with(lines[2], "ver:") && lines[2].length() == 68 {
+            cc_ver_cache.set(mem_key, "ok:" + lines[2])
+            return Some((key_path, lines[2]))
+          } else if lines[1] == "0" {
+            cc_ver_cache.set(mem_key, "no")
+            return None
+          }
+        }
+      }
+      None => ()
+    }
+    let res : Option[String] = match proc_exec_capture(world, [ld_path, "--version"]) {
+      Ok(out) =>
+        if drv_find_substr(out, expect_substr, 0) >= 0 {
+          Some("ver:" + sha256_hex(out))
+        } else {
+          None
+        }
+      Err(_) => None
+    }
+    let key_after = drv_cstub_realpath_strict(ld_path).unwrap_or("")
+    if key_after != key_path {
+      attempt = attempt + 1
+      continue
+    }
+    let disk_text = match res {
+      Some(fp) => "ldv1\n1\n" + fp + "\n"
+      None => "ldv1\n0\nnone\n"
+    }
+    drv_ccver_disk_write(world, cache_dir, key_path, disk_tag, disk_path, disk_text)
+    match res {
+      Some(fp) => {
+        cc_ver_cache.set(mem_key, "ok:" + fp)
+        return Some((key_path, fp))
+      }
+      None => {
+        cc_ver_cache.set(mem_key, "no")
+        return None
       }
     }
-    None => ()
   }
-  let res : Option[String] = match proc_exec_capture(world, [ld_path, "--version"]) {
-    Ok(out) =>
-      if drv_find_substr(out, expect_substr, 0) >= 0 {
-        Some("ver:" + sha256_hex(out))
-      } else {
-        None
-      }
-    Err(_) => None
-  }
-  let disk_text = match res {
-    Some(fp) => "ldv1\n1\n" + fp + "\n"
-    None => "ldv1\n0\nnone\n"
-  }
-  drv_ccver_disk_write(world, cache_dir, ld_path, disk_tag, disk_path, disk_text)
-  match res {
-    Some(fp) => {
-      cc_ver_cache.set(mem_key, "ok:" + fp)
-      Some(fp)
-    }
-    None => {
-      cc_ver_cache.set(mem_key, "no")
-      None
-    }
-  }
+  None
 }
 
 ///|
@@ -4666,14 +4680,14 @@ fn drv_probe_linux_fast_ld(
   if can_mold {
     let mold_cand = drv_find_fast_linker_cand(world, driver, cc_family, "ld.mold")
     match drv_probe_linker_bin(world, cache_dir, mold_cand, "mold ", cc_ver_cache) {
-      Some(fp) => return ("-fuse-ld=mold", "mold:" + mold_cand + ":" + fp)
+      Some((real_p, fp)) => return ("-fuse-ld=mold", "mold:" + real_p + ":" + fp)
       None => ()
     }
   }
   if can_lld {
     let lld_cand = drv_find_fast_linker_cand(world, driver, cc_family, "ld.lld")
     match drv_probe_linker_bin(world, cache_dir, lld_cand, "LLD ", cc_ver_cache) {
-      Some(fp) => return ("-fuse-ld=lld", "lld:" + lld_cand + ":" + fp)
+      Some((real_p, fp)) => return ("-fuse-ld=lld", "lld:" + real_p + ":" + fp)
       None => ()
     }
   }
