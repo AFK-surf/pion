@@ -14845,3 +14845,47 @@ test "pir_qbe: bounds checks in non-dominating branches are not reused after the
     }
   }
 }
+
+///|
+test "Bool::to_int / to_uint64 never branch" {
+  let src =
+    #|struct Flags { ok : Bool }
+    #|pub fn lt(a : UInt64, b : UInt64) -> UInt64 { (a < b).to_uint64() }
+    #|pub fn held(a : UInt64, b : UInt64) -> UInt64 {
+    #|  let c = a < b
+    #|  let d = a == b
+    #|  c.to_uint64() + (!d).to_uint64() * 2UL
+    #|}
+    #|pub fn param(b : Bool) -> Int { b.to_int() }
+    #|pub fn field(f : Flags) -> Int { f.ok.to_int() }
+    #|fn[T] same(x : T) -> T { x }
+    #|pub fn generic(a : Int, b : Int) -> Int { same(a < b).to_int() }
+    #|fn carry(a : UInt64, b : UInt64) -> UInt64 { (a + b < a).to_uint64() }
+    #|pub fn in_loop(n : Int, k : UInt64) -> UInt64 {
+    #|  let mut t = 0UL
+    #|  for i in 0..<n { t = t + k + carry(t, k) }
+    #|  t
+    #|}
+    #|pub fn plain_loop(n : Int, k : UInt64) -> UInt64 {
+    #|  let mut t = 0UL
+    #|  for i in 0..<n { t = t + k }
+    #|  t
+    #|}
+  qbe_set_pir_enabled(true)
+  let cr = check_source_files_full("bool_int", ["bool_int.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  for release in [false, true] {
+    for target in ["", "wasm32"] {
+      let ssa = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, release, target).ssa
+      for fn_sym in ["_fn_lt(", "_fn_held(", "_fn_param(", "_fn_field(", "_fn_generic("] {
+        let f = pir_test_extract_fn_ssa(ssa, fn_sym)
+        assert_true(f.length() > 0, fn_sym + " missing from SSA:\n" + ssa)
+        assert_true(irct_count(f, "jnz ") == 0, fn_sym + " must not branch:\n" + f)
+      }
+      let f = pir_test_extract_fn_ssa(ssa, "_fn_in_loop(")
+      let plain = pir_test_extract_fn_ssa(ssa, "_fn_plain_loop(")
+      assert_true(irct_count(plain, "jnz ") > 0, "plain_loop has its loop test:\n" + plain)
+      assert_true(irct_count(f, "jnz ") == irct_count(plain, "jnz "), "the carry adds no branch to the loop:\n" + f)
+    }
+  }
+}

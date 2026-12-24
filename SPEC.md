@@ -1161,6 +1161,9 @@ bench "bench name" {
   - `UInt` / `UInt64` (unsigned 32/64-bit, QBE `w`/`l` with `udiv`/`urem`/`shr`/`cult*`/`cule*`/`cugt*`/`cuge*`, 0-byte runtime): `UInt` methods `to_int()`, `reinterpret_as_int()`, `to_int64()`, `to_uint64()`, `to_double()`, `to_float()`, `reinterpret_as_float()`, `to_string([radix=<Int>])`;
     `UInt64` methods `to_int()`, `to_uint()`, `to_int64()`, `reinterpret_as_int64()`, `to_double()`, `reinterpret_as_double()`, `to_string([radix=<Int>])`, and `mul_hi(other : UInt64) -> UInt64` (unsigned 64×64→128-bit high half `floor((self * other) / 2^64)`;
     lowers to a single QBE `=l umulh` instruction — ARM64 `umulh`, x86_64 `mulq`, RV64 `mulhu` — on Native and zero-import pure 32×32 arithmetic on Wasm32)
+  - `Bool::to_int() -> Int` and `Bool::to_uint64() -> UInt64` (0-byte runtime): `true` is `1`, `false` is `0`.
+    The conversion never emits a conditional jump, in `--dev` and `--release`, on Native and Wasm32: it is the `0` / `1` word of the comparison (`=w cult*` etc.), zero-extended with `extuw` for `UInt64`, so `(sum < a).to_uint64()` takes a carry in constant time.
+    The promise covers the conversion alone: evaluating the operand may branch (`&&`, `||`, a call, an indexed read, a `String` comparison), and `if c { 1UL } else { 0UL }` is a branch whose machine code is unspecified.
   - Integer radix formatting (`Int`, `Int64`, `UInt`, `UInt64`, `Int8`, 0-byte runtime): `.to_string(radix=<Int>)` (or shorthand `.to_string(radix~)`) formats signed (`Int`, `Int64`, `Int8`) and unsigned (`UInt`, `UInt64`) integers in lowercase base `2..=36` (panicking at runtime if `radix < 2 || radix > 36`);
     lowers lazily to a QBE helper `$__pion_int_to_str_radix` (Native + Wasm32 parity, omitted when unused;
     module-local, or `weak` like the `vmap` helpers in native multi-package and per-unit builds, §4.1). Only the labeled argument `radix=<Int>` is accepted;

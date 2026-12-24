@@ -383,4 +383,90 @@ else
   echo "  9. QBE bitopt skipped on $(uname -s) $(uname -m)"
 fi
 
+# 10. `Bool::to_int` / `to_uint64` (SPEC.md §4.2): 0 / 1 from every place a Bool
+#     comes from, on Native and Wasm32, and no conditional jump in the machine
+#     code of either architecture.
+cat > "$TMP_DIR/bool_int.pion" <<'EOF'
+struct Flags { ok : Bool, n : Int }
+enum Msg { Flag(Bool), Other }
+fn from_field(f : Flags) -> Int { f.ok.to_int() * 10 + f.n }
+fn from_opt(o : Option[Bool]) -> Int { match o { Some(b) => b.to_int(), None => 7 } }
+fn from_enum(m : Msg) -> Int { match m { Flag(b) => b.to_int(), Other => 7 } }
+fn[T] same(x : T) -> T { x }
+fn[T : Eq] eq_of(x : T, y : T) -> Bool { x == y }
+fn ct_carry(a : UInt64, b : UInt64) -> UInt64 { (a + b < a).to_uint64() }
+fn ct_held(a : UInt64, b : UInt64) -> Int {
+  let lt = a < b
+  let eq = a == b
+  lt.to_int() + (!eq).to_int() * 2
+}
+fn ct_param(b : Bool) -> UInt64 { b.to_uint64() }
+fn add4(a : FixedArray[UInt64], b : FixedArray[UInt64], out : FixedArray[UInt64]) -> UInt64 {
+  let mut c = 0UL
+  for i in 0..<4 {
+    let x = a[i]
+    let s = x + b[i]
+    let t = s + c
+    c = (s < x).to_uint64() | (t < s).to_uint64()
+    out[i] = t
+  }
+  c
+}
+fn add4_bits(a : FixedArray[UInt64], b : FixedArray[UInt64], out : FixedArray[UInt64]) -> UInt64 {
+  let mut c = 0UL
+  for i in 0..<4 {
+    let x = a[i]
+    let y = b[i]
+    let t = x + y + c
+    c = ((x & y) | ((x | y) & t.lnot())) >> 63
+    out[i] = t
+  }
+  c
+}
+pub fn main(w : World) -> Unit {
+  let bits : Array[Bool] = [true, false]
+  for b in bits {
+    let held : Array[Option[Bool]] = [Some(b), None]
+    io_println(w, "\{from_field(Flags::{ ok: b, n: 3 })} \{from_opt(held[0])} \{from_opt(held[1])} \{from_enum(Flag(b))} \{same(b).to_int()} \{eq_of(b, true).to_int()} \{ct_param(b)} \{(b && bits[0]).to_int()}")
+  }
+  let max = (0UL).lnot()
+  let vals : Array[UInt64] = [0UL, 1UL, 9223372036854775807UL, 9223372036854775808UL, max]
+  let mut s = ""
+  for a in vals { for b in vals { s = s + "\{ct_carry(a, b)}\{ct_held(a, b)}" } }
+  io_println(w, s)
+  let mut bad = 0
+  let o = FixedArray::make(4, 0UL)
+  let p = FixedArray::make(4, 0UL)
+  for i in 0..<625 {
+    let a = FixedArray::makei(4, fn(k : Int) -> UInt64 { vals[(i / (if k == 0 { 1 } else { 5 * k * k })) % 5] })
+    let b = FixedArray::makei(4, fn(k : Int) -> UInt64 { vals[(i / (125 / (k + 1)) + k) % 5] })
+    if add4(a, b, o) != add4_bits(a, b, p) { bad = bad + 1 }
+    for k in 0..<4 { if o[k] != p[k] { bad = bad + 1 } }
+  }
+  io_println(w, "bad=\{bad}")
+}
+EOF
+printf '%s\n' "13 1 7 1 1 1 1 1" "3 0 7 0 0 0 0 0" "00030303030200030313020200031302020210130212121210" "bad=0" > "$TMP_DIR/bool_int.want"
+for mode in --dev --release; do
+  "$PIONC" build $mode -o "$TMP_DIR/bool_int" "$TMP_DIR/bool_int.pion"
+  "$TMP_DIR/bool_int" > "$TMP_DIR/bool_int.$mode.txt"
+done
+if command -v node >/dev/null 2>&1; then
+  "$PIONC" build --target wasm32 -o "$TMP_DIR/bool_int.wasm" "$TMP_DIR/bool_int.pion"
+  node "$ROOT_DIR/runtime/pion_wasm_rt.mjs" "$TMP_DIR/bool_int.wasm" > "$TMP_DIR/bool_int.--wasm.txt"
+fi
+for out in "$TMP_DIR"/bool_int.--*.txt; do diff -u "$TMP_DIR/bool_int.want" "$out"; done
+for target in amd64_sysv arm64; do
+  for mode in --dev --release; do
+    "$PIONC" build $mode --target $target --emit-asm "$TMP_DIR/bool_int.s" "$TMP_DIR/bool_int.pion"
+    for f in ct_carry ct_held ct_param; do
+      fn_asm "$TMP_DIR/bool_int.s" "pion_fn_$f" > "$TMP_DIR/bool_fn.s"
+      grep -q '[[:space:]]ret' "$TMP_DIR/bool_fn.s" || { echo "FAIL: $target $mode: no code for $f" >&2; exit 1; }
+      if grep -E '[[:space:]](j[a-z]+|b\.?(eq|ne|cs|hs|cc|lo|mi|pl|vs|vc|hi|ls|ge|lt|gt|le)|cbn?z|tbn?z)[[:space:]]' "$TMP_DIR/bool_fn.s" >&2; then
+        echo "FAIL: $target $mode: $f must not jump" >&2; exit 1
+      fi
+    done
+  done
+done
+echo "  10. Bool::to_int / to_uint64: 0 / 1 from fields, payloads and generics, no jump on amd64 / arm64: OK"
 echo "PASS: p85_ror_bitops"
