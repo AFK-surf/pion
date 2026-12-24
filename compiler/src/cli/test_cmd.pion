@@ -688,6 +688,50 @@ fn drv_build_test_bin(
 }
 
 ///|
+/// How an error names the test binary of `job`: its package, or the first
+/// source file of a target without a manifest.
+fn drv_test_job_name(job : DrvTestJob) -> String {
+  if job.label.length() > 0 {
+    "package `" + job.label + "`"
+  } else if job.files.length() > 0 {
+    "`" + job.files[0] + "`"
+  } else {
+    ""
+  }
+}
+
+///|
+/// The error of a failed step (compile, link, publish) while building the test
+/// binaries `names` (`drv_test_job_name`; several when a step they share
+/// failed): says what was being built in front of the step's own message. A
+/// leading `E_CODE: ` stays in front, and a step that left no message still
+/// gives a reason.
+fn drv_test_bin_err_text(names : Array[String], msg : String) -> String {
+  let sb = StringBuilder()
+  sb.write_string("building the test binary")
+  let mut i = 0
+  while i < names.length() && i < 4 && names[i].length() > 0 {
+    sb.write_string(if i == 0 { " of " } else { ", " })
+    sb.write_string(names[i])
+    i = i + 1
+  }
+  if names.length() > 4 {
+    sb.write_string(", ... (+" + (names.length() - 4).to_string() + " more)")
+  }
+  sb.write_string(": ")
+  let code = drv_msg_code_prefix(msg)
+  if msg.length() == 0 {
+    sb.write_string("a compile or link step failed without a message")
+    sb.to_string()
+  } else if code.length() > 0 {
+    code + ": " + sb.to_string() + slice_str(msg, code.length() + 2, msg.length())
+  } else {
+    sb.write_string(msg)
+    sb.to_string()
+  }
+}
+
+///|
 /// Compiles a large SSA into multiple chunk `.o` files inside a private
 /// directory `chunk_dir` using up to `par` parallel QBE workers.
 /// Returns `Ok([])` when `ssa` is below `drv_chunk_min_bytes()` or does not
@@ -3794,6 +3838,13 @@ fn drv_exec_test_jobs(
       n_chunk_ssas > 0 &&
       (nb > pending_chunk_builds.length() || cached_run_items.length() > 0)
     let shared_priv_objs : Map[String, String] = Map::new()
+    let chunk_err_text = fn(e : String) -> String {
+      let names : Array[String] = []
+      for pcb in pending_chunk_builds {
+        names.push(drv_test_job_name(jobs_list[build_job_idx[pcb.build_idx]]))
+      }
+      drv_test_bin_err_text(names, e)
+    }
     if pending_chunk_builds.length() > 0 && !pipe {
       if shared_chunk_ssas.length() > 0 {
         let qbe_err = if direct_obj {
@@ -3849,7 +3900,7 @@ fn drv_exec_test_jobs(
             priv_chunk_dirs,
             dedup_dirs,
           )
-          return Err(qbe_err)
+          return Err(chunk_err_text(qbe_err))
         }
       } else {
         drv_close_temp_ssa_stage(world, cache_dir, test_ssa_stage)
@@ -3902,7 +3953,7 @@ fn drv_exec_test_jobs(
               priv_chunk_dirs,
               dedup_dirs,
             )
-            return Err(e)
+            return Err(chunk_err_text(e))
           }
           Ok(po) => priv_compiled_objs = po
         }
@@ -4054,7 +4105,7 @@ fn drv_exec_test_jobs(
                 let (crc, cdetail) = drv_exec_qbe_obj_batches(world, qb, qt, qmv, qseh, as_json, ls, lt)
                 if crc != 0 {
                   let _ = chunk_err_ch.send(
-                    drv_tool_err("qbe --obj-batch failed with exit code " + crc.to_string(), cdetail),
+                    drv_tool_err("qbe --obj-batch failed with exit code " + drv_exit_code_text(crc), cdetail),
                   )
                 } else {
                   let mut ck = 0
@@ -4336,7 +4387,7 @@ fn drv_exec_test_jobs(
         priv_chunk_dirs,
         dedup_dirs,
       )
-      return Err(chunk_err)
+      return Err(chunk_err_text(chunk_err))
     }
     err_ch.close()
     first_ch.close()
@@ -4439,8 +4490,19 @@ fn drv_exec_test_jobs(
         Some(msg) => {
           let ei = drv_msg_idx(msg)
           let payload = drv_msg_payload(msg)
-          if ei >= 0 && ei < nb && build_errs[ei].length() == 0 {
-            build_errs[ei] = payload
+          let payload = if ei >= 0 && ei < nb {
+            drv_test_bin_err_text([drv_test_job_name(jobs_list[build_job_idx[ei]])], payload)
+          } else {
+            drv_test_bin_err_text([], payload)
+          }
+          if ei >= 0 && ei < nb {
+            if build_errs[ei].length() == 0 {
+              build_errs[ei] = payload
+            }
+          } else if !as_json && !streaming {
+            // No job to mark as failed: print it here, or the run would end
+            // with exit code 1 and no reason.
+            let _ = drv_test_fail(world, false, payload)
           }
           if !has_err || ei < first_idx {
             has_err = true
@@ -7697,7 +7759,8 @@ fn drv_test_cstub_overlap_abort(
 }
 
 ///|
-fn drv_test_fail(world : World, as_json : Bool, msg : String, reach~ : Bool = false) -> Int {
+fn drv_test_fail(world : World, as_json : Bool, msg0 : String, reach~ : Bool = false) -> Int {
+  let msg = if msg0.length() == 0 { "internal error: a step of `pionc test` failed without a message" } else { msg0 }
   if as_json {
     let doc = if drv_starts_with(msg, "{\"ok\":") || drv_starts_with(msg, "{\"diagnostics\":") {
       msg

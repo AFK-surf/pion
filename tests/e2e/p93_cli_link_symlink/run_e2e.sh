@@ -730,8 +730,49 @@ chmod +x "$W/fakeld"
 if CC="$W/fakeld" "$PIONC" test --json "$W/tj/main.pion" > "$W/tj.out" 2> "$W/tj.err"; then
   fail "pionc test --json succeeded with a failing linker"
 fi
-json_err "$W/tj.out" 'linker failed with exit code 42: p93-fake-ld: undefined reference to boom'
+json_err "$W/tj.out" "building the test binary of \`$W/tj/main.pion\`: linker failed with exit code 42: p93-fake-ld: undefined reference to boom"
 ! grep -q 'p93-fake-ld' "$W/tj.err" || fail "linker stderr leaked under --json: $(cat "$W/tj.err")"
+# A linker that fails without printing anything: the error still names the test
+# binary, the step and the exit code or signal, in text mode too, where the
+# message is all a caller sees (`--no-run --write-reach` over an old snapshot).
+cat > "$W/muteld" <<'EOF'
+#!/bin/sh
+out=""; link=1; prev=""
+for a in "$@"; do
+  case "$a" in -c|-S|-E) link=0 ;; esac
+  if [ "$prev" = "-o" ]; then out="$a"; fi
+  prev="$a"
+done
+if [ "$link" = 1 ] && [ -n "$out" ]; then
+  [ "$MUTE_HOW" = signal ] && kill -9 $$
+  exit 3
+fi
+exec "$FAKE_REAL_CC" "$@"
+EOF
+chmod +x "$W/muteld"
+mkdir -p "$W/mute/src"
+printf '[package]\nname = "p93_mute"\nversion = "0.1.0"\n' > "$W/mute/pion.toml"
+printf 'pub fn one() -> Int { 1 }\n' > "$W/mute/src/lib.pion"
+printf 'test "one" { debug_assert(one() == 1) }\n' > "$W/mute/src/lib_test.pion"
+"$PIONC" test --no-run --only-pkg --write-reach "$W/mute.reach" "$W/mute" > "$W/mute.out" 2>&1 ||
+  fail "mute linker setup: $(cat "$W/mute.out")"
+printf 'test "one" { debug_assert(one() == 1) }\ntest "two" { debug_assert(one() < 2) }\n' > "$W/mute/src/lib_test.pion"
+for MUTE_HOW in exit signal; do
+  if [ "$MUTE_HOW" = exit ]; then MUTE_RC='3'; else MUTE_RC='137 (signal 9)'; fi
+  MUTE_WANT="building the test binary of package \`p93_mute\`: linker failed with exit code $MUTE_RC"
+  export MUTE_HOW
+  rc=0
+  CC="$W/muteld" "$PIONC" test --no-run --only-pkg --jobs 3 "$W/mute" --write-reach "$W/mute.reach" \
+    > "$W/mute.out" 2> "$W/mute.err" || rc=$?
+  [ "$rc" = 1 ] || fail "mute linker ($MUTE_HOW): exit code $rc, expected 1"
+  grep -qxF "error: $MUTE_WANT" "$W/mute.err" ||
+    fail "mute linker ($MUTE_HOW): no reason in stderr: $(cat "$W/mute.err")"
+  if CC="$W/muteld" "$PIONC" test --json "$W/mute" > "$W/tj.out" 2> "$W/tj.err"; then
+    fail "pionc test --json succeeded with a mute failing linker ($MUTE_HOW)"
+  fi
+  json_err "$W/tj.out" "$MUTE_WANT"
+done
+unset MUTE_HOW
 "$PIONC" test --json "$W/tj/main.pion" > "$W/tj.out" 2> "$W/tj.err" || fail "pionc test --json: $(cat "$W/tj.out" "$W/tj.err")"
 [ "$(cat "$W/tj.out")" = '{"ok":true,"passed":1,"failed":0,"tests":[{"name":"add","ok":true}]}' ] ||
   fail "pionc test --json stdout is not the bare JSON result: $(cat "$W/tj.out")"

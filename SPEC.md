@@ -2984,7 +2984,11 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
   In `--json` mode, each failing test object includes an optional `"output"` string field only when its captured output is non-empty, while passing test objects omit `"output"`.
 - **Failing toolchain steps under `--json`**: while `pionc test --json` builds test binaries, each toolchain process (`qbe`, `qbe --obj-batch` and its worker processes, `clang -cc1as` / `cc -c -x assembler`, `ar`, the linker, `c_sources` and `rc_sources` compilers) gets stdin on the null device and one pipe for both stdout and stderr (`pion_cli_exec_env` capture mode 2 in `libpionrt_cli.a`), so nothing it prints reaches `pionc`'s stdout or stderr (a `[test] build_bin` executable is built like `pionc build`, with inherited stdio).
   When it fails, `"error"` names the step with its real exit code (POSIX `128 + signal` for a signal, `127` when it could not start;
+  `qbe`, assembler and linker failures add the signal, `137 (signal 9)`;
   a Windows status such as `0xC0000005` also in hex) followed by `: ` and the first 2048 bytes of its trimmed output (cut at a UTF-8 boundary, then ` ... [<n> more bytes]`), e.g. `qbe failed with exit code 42 on <ssa>: <output>`.
+  Compiling or linking a test binary puts what was being built in front, in text mode too: ``building the test binary of package `<name>`: linker failed with exit code 3``.
+  Without a manifest it names the first source file instead of the package, and up to 4 packages when a `qbe --obj-batch` step they share failed.
+  A step that ends without a message still reports that it failed, so an exit code `1` always comes with a reason.
   Capture mode 2 keeps at most 8192 bytes of the output in memory (the rest is read and discarded, so the tool never blocks on a full pipe);
   output beyond that ends the excerpt with ` ... [output truncated]` instead of a byte count.
   Without `--json` the process inherits `pionc`'s stdio and the message carries no output excerpt.
