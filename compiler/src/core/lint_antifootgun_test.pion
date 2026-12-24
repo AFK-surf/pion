@@ -579,7 +579,8 @@ test "lint: debug_assert follows imported signatures without assuming imported b
 ///|
 test "lint: debug_assert flags the standard library's known writes across packages" {
   // Bodies stand in for `extern "C"` calls: only the package, the name and a
-  // leading `World` count, never what the body does.
+  // leading `World` count, never what the body does. The loader says which
+  // `fs` is the standard library's: the other one is judged by its body.
   let fs_src =
   #|pub struct File { pub h : Int }
   #|pub fn remove_file(w : World, p : String) -> Bool { true }
@@ -590,11 +591,11 @@ test "lint: debug_assert flags the standard library's known writes across packag
   #|pub fn rename(a : String, b : String) -> Bool { true }
   let other_src =
   #|pub fn remove_file(w : World, p : String) -> Bool { true }
-  let fs_pkg = lt_make_dep_pkg("fs", fs_src)
-  let other = lt_make_dep_pkg("store", other_src)
+  let fs_pkg = lt_make_dep_pkg("fs__1a2b3c4d", fs_src)
+  let other = lt_make_dep_pkg("fs__5e6f7a8b", other_src)
   let app =
-  #|import "fs"
-  #|import "store"
+  #|import "fs__1a2b3c4d" as fs
+  #|import "fs__5e6f7a8b" as store
   #|pub fn run(w : World, f : fs::File, p : String) -> Unit {
   #|  debug_assert(fs::remove_file(w, p))
   #|  debug_assert(fs::write_all(w, f, "x"))
@@ -606,8 +607,502 @@ test "lint: debug_assert flags the standard library's known writes across packag
   #|  let ok = fs::remove_file(w, p)
   #|  debug_assert(ok)
   #|}
-  let ds = lint_source_files_with_imports("app", ["main.pion"], [app], [fs_pkg, other], true)
+  let ds = lint_source_files_with_imports("app", ["main.pion"], [app], [fs_pkg, other], true, std_names=Map([("fs__1a2b3c4d", "fs")]))
   lt_assert(lt_lines_of(ds, "L_DEBUG_ASSERT_SIDE_EFFECT") == [4, 5, 6], check_result_to_json(ds))
+}
+
+///|
+/// Checks packages in dependency order the way `pionc lint` sees them: imports
+/// come from `.pionstub`s (bodies folded), and `dep_tc` checks a package's own
+/// source on demand. Returns the last package's diagnostics and what was loaded.
+fn lt_da_lint(pkgs : Array[(String, Array[String])], loads : Array[String]) -> Array[Diagnostic] {
+  let stubs : Array[ImportedPkg] = []
+  let full : Map[String, TypeChecker] = Map([])
+  let last = pkgs.length() - 1
+  let mut i = 0
+  while i < last {
+    let (name, sources) = pkgs[i]
+    let paths : Array[String] = []
+    for j in 0..sources.length() { paths.push(name + "/f" + j.to_string() + ".pion") }
+    let cr = check_source_files_with_imports_mapped(name, paths, sources, stubs, [], [], true, true)
+    lt_assert(cr.diagnostics.length() == 0, name + ": " + check_result_to_json(cr.diagnostics))
+    full.set(name, cr.tc)
+    let stub = emit_pion_stub_ex_tc(cr.pkg, cr.tc, "", "", validate=true)
+    let scr = check_source_files_with_imports_mapped_dep(name, [name + ".pionstub"], [stub], stubs, [], [], true, false)
+    lt_assert(stub.length() > 0 && scr.diagnostics.length() == 0, "stub " + name + ": " + stub)
+    stubs.push(imported_pkg_new(name, scr.tc))
+    i = i + 1
+  }
+  let (name, sources) = pkgs[last]
+  let paths : Array[String] = []
+  for j in 0..sources.length() { paths.push(name + "/f" + j.to_string() + ".pion") }
+  lint_source_files_with_imports(name, paths, sources, stubs, true, std_names=Map([("fs", "fs")]), dep_tc=Some(fn(n : String) {
+    loads.push(n)
+    full.get(n)
+  }))
+}
+
+///|
+/// Enough non-generic functions for a real (non-empty) stub.
+fn lt_da_pad() -> String {
+  "\npub fn pad_a() -> Int { 1 }\npub fn pad_b() -> Int { 2 }\npub fn pad_c() -> Int { 3 }\npub fn pad_d() -> Int { 4 }\n"
+}
+
+///|
+fn lt_da_expect(ds : Array[Diagnostic], want : Array[Int]) -> Unit {
+  for d in ds { lt_assert(!starts_with_str(d.code, "E_"), check_result_to_json(ds)) }
+  lt_assert(lt_lines_of(ds, "L_DEBUG_ASSERT_SIDE_EFFECT") == want, check_result_to_json(ds))
+}
+
+///|
+test "lint: debug_assert follows writes through one and two dependency packages" {
+  let disk =
+  #|pub fn put(w : World, p : String, s : String) -> Result[Unit, String] { fs_write(w, p, s) }
+  #|pub fn has(w : World, p : String) -> Bool { fs_exists(w, p) }
+  let store =
+  #|import "disk"
+  #|pub struct Store { pub dir : String, mut n : Int }
+  #|fn path(dir : String, id : Int) -> String { dir + "/" + id.to_string() }
+  #|pub fn open(dir : String) -> Store { Store::{ dir, n: 0 } }
+  #|pub fn Store::save(self : Store, w : World, id : Int) -> Result[Unit, String] { disk::put(w, path(self.dir, id), "x") }
+  #|pub fn Store::has(self : Store, w : World, id : Int) -> Bool { disk::has(w, path(self.dir, id)) }
+  #|pub fn Store::bump(self : Store) -> Int { self.n = self.n + 1; self.n }
+  #|pub fn Store::reset(self : Store) -> Result[Unit, String] { self.n = 0; Ok(()) }
+  #|pub fn Store::count(self : Store) -> Int { self.n }
+  #|pub fn probe() -> Result[Unit, String] { let s = open("."); s.reset() }
+  let app =
+  #|import "disk"
+  #|import "store"
+  #|pub fn run(w : World, s : store::Store) -> Unit {
+  #|  debug_assert(disk::put(w, "a", "b").is_ok())
+  #|  debug_assert(s.save(w, 1).is_ok(), "save id")
+  #|  debug_assert(store::Store::save(s, w, 1).is_ok())
+  #|  debug_assert(s.reset().is_ok())
+  #|  debug_assert(disk::has(w, "a"))
+  #|  debug_assert(s.has(w, 1))
+  #|  debug_assert(s.count() == 0)
+  #|  debug_assert(store::probe().is_ok())
+  #|  debug_assert(store::open("x").reset().is_ok())
+  #|  debug_assert({ let t = store::open("x"); t.reset().is_ok() })
+  #|}
+  let loads : Array[String] = []
+  let ds = lt_da_lint([("disk", [disk + lt_da_pad()]), ("store", [store + lt_da_pad()]), ("app", [app])], loads)
+  lt_da_expect(ds, [4, 5, 6, 7])
+}
+
+///|
+test "lint: debug_assert skips dependency sources that calls cannot need" {
+  let dep =
+  #|pub struct P { pub n : Int }
+  #|pub fn P::twice(self : P) -> Int { self.n * 2 }
+  #|pub fn P::cached(self : P, seen : Map[Int, Int]) -> Int { seen.set(self.n, 1); self.n }
+  #|pub struct Env { w : World, deep : Array[P] }
+  #|pub fn env(w : World) -> Env { Env::{ w, deep: [] } }
+  #|pub trait Log { fn log(self : Self) -> Bool }
+  #|impl Log for Env { fn log(self : Env) -> Bool { io_println(self.w, "x"); true } }
+  #|pub fn log_all(es : Option[Env]) -> Bool { match es { Some(e) => e.log(); None => false } }
+  let app =
+  #|import "dep"
+  #|pub fn run(p : dep::P, seen : Map[Int, Int]) -> Int {
+  #|  debug_assert(p.twice() == 2)
+  #|  debug_assert(p.cached(seen) == 2)
+  #|  dep::pad_a()
+  #|}
+  let loads : Array[String] = []
+  lt_da_expect(lt_da_lint([("dep", [dep + lt_da_pad()]), ("app", [app])], loads), [])
+  lt_assert(loads.length() == 0, "neither a pure call nor a query without World loads anything")
+  // World carried by a field is World all the same.
+  let app =
+  #|import "dep"
+  #|pub fn run(e : dep::Env) -> Unit {
+  #|  debug_assert(e.log())
+  #|  debug_assert(dep::log_all(Some(e)))
+  #|}
+  lt_da_expect(lt_da_lint([("dep", [dep + lt_da_pad()]), ("app", [app])], loads), [3, 4])
+}
+
+///|
+test "lint: debug_assert resolves names in the package that wrote them" {
+  // `x`, `Rec` and the alias `io` mean something else in each package and file.
+  let quiet =
+  #|pub fn x(w : World) -> Bool { fs_exists(w, "q") }
+  let loud =
+  #|pub fn x(w : World) -> Bool { fs_write(w, "l", "").is_ok() }
+  let dep_a =
+  #|import "loud" as io
+  #|pub struct Rec { mut n : Int }
+  #|pub fn rec() -> Rec { Rec::{ n: 0 } }
+  #|pub fn x(w : World) -> Bool { io::x(w) }
+  #|pub fn Rec::go(self : Rec, w : World) -> Bool { x(w) }
+  #|pub fn local_only(w : World) -> Bool { Rec::{ n: 0 }.n == 0 && fs_exists(w, "x") }
+  let dep_b =
+  #|import "quiet" as io
+  #|pub fn y(w : World) -> Bool { io::x(w) }
+  let app_a =
+  #|import "dep"
+  #|import "quiet" as io
+  #|pub struct Rec { pub n : Int }
+  #|pub fn Rec::go(self : Rec, w : World) -> Bool { self.n == 0 && fs_exists(w, "x") }
+  #|fn x(w : World) -> Bool { fs_exists(w, "x") }
+  #|pub fn run(w : World, mine : Rec, theirs : dep::Rec) -> Unit {
+  #|  debug_assert(x(w))
+  #|  debug_assert(mine.go(w))
+  #|  debug_assert(io::x(w))
+  #|  debug_assert(dep::y(w))
+  #|  debug_assert(dep::local_only(w))
+  #|  debug_assert(dep::x(w))
+  #|  debug_assert(theirs.go(w))
+  #|}
+  let app_b =
+  #|import "loud" as io
+  #|pub fn run_b(w : World) -> Unit {
+  #|  debug_assert(io::x(w))
+  #|}
+  let ds = lt_da_lint([
+    ("quiet", [quiet + lt_da_pad()]), ("loud", [loud + lt_da_pad()]), ("dep", [dep_a, dep_b + lt_da_pad()]),
+    ("app", [app_a, app_b]),
+  ], [])
+  let at : Array[String] = []
+  for d in ds {
+    if d.code == "L_DEBUG_ASSERT_SIDE_EFFECT" { at.push(d.file + ":" + d.line.to_string()) }
+  }
+  lt_assert(at == ["app/f0.pion:12", "app/f0.pion:13", "app/f1.pion:3"], check_result_to_json(ds))
+}
+
+///|
+test "lint: debug_assert follows re-exports, generic functions and trait impls of dependencies" {
+  let base =
+  #|pub struct Log { mut n : Int }
+  #|pub fn log() -> Log { Log::{ n: 0 } }
+  #|pub fn Log::add(self : Log) -> Unit { self.n += 1 }
+  #|pub fn flush(w : World) -> Bool { io_println(w, "x"); true }
+  #|pub fn peek(w : World) -> Bool { fs_exists(w, "x") }
+  #|pub trait Sink { fn put(self : Self, w : World) -> Bool  fn ready(self : Self, w : World) -> Bool }
+  #|impl Sink for Log {
+  #|  fn put(self : Log, w : World) -> Bool { flush(w) }
+  #|  fn ready(self : Log, w : World) -> Bool { peek(w) }
+  #|}
+  #|fn push_all[T](xs : Array[T], v : T) -> Bool { xs.push(v); true }
+  #|pub fn keep[T](xs : Array[T], v : T) -> Unit { let _ = push_all(xs, v) }
+  #|pub fn seen[T](xs : Array[T]) -> Bool { let ys : Array[T] = []; for x in xs { ys.push(x) }; ys.length() == xs.length() }
+  let facade =
+  #|import "base"
+  #|pub use base::flush as emit
+  #|pub use base::peek
+  #|pub use base::Log as Journal
+  let app =
+  #|import "base"
+  #|import "facade"
+  #|pub fn run(w : World, l : facade::Journal, xs : Array[Int], d : dyn base::Sink) -> Unit {
+  #|  debug_assert(facade::emit(w))
+  #|  debug_assert(facade::Journal::add(l) == ())
+  #|  debug_assert(l.add() == ())
+  #|  debug_assert(l.put(w))
+  #|  debug_assert(base::keep(xs, 1) == ())
+  #|  debug_assert(facade::peek(w))
+  #|  debug_assert(l.ready(w))
+  #|  debug_assert(base::seen(xs))
+  #|  debug_assert({ let ys : Array[Int] = []; base::keep(ys, 1) == () })
+  #|  debug_assert(d.put(w))
+  #|}
+  let ds = lt_da_lint([("base", [base + lt_da_pad()]), ("facade", [facade + lt_da_pad()]), ("app", [app])], [])
+  lt_da_expect(ds, [4, 5, 6, 7, 8])
+}
+
+///|
+test "lint: debug_assert counts IO on handles a dependency's body did not open" {
+  let fs_src =
+  #|pub struct File { pub h : Int }
+  #|extern "C" fn c_open(p : Int) -> Int
+  #|pub fn open_read(w : World, p : String) -> Result[File, String] { Ok(File::{ h: unsafe { c_open(1) } }) }
+  #|pub fn read(w : World, f : File) -> Int { f.h }
+  #|pub fn close(w : World, f : File) -> Bool { f.h > 0 }
+  let dep =
+  #|import "fs"
+  #|pub struct Box { file : Option[fs::File] }
+  #|pub fn load(w : World, p : String) -> Int {
+  #|  match fs::open_read(w, p) {
+  #|    Ok(f) => { let n = fs::read(w, f); let _ = fs::close(w, f); n }
+  #|    Err(_) => 0
+  #|  }
+  #|}
+  #|pub fn next(w : World, f : fs::File) -> Int { fs::read(w, f) }
+  #|pub fn taken(w : World, f : fs::File) -> Int { fs::read(w, move f) }
+  #|pub fn Box::next(self : Box, w : World) -> Int { match self.file { Some(f) => fs::read(w, f); None => 0 } }
+  let app =
+  #|import "dep"
+  #|import "fs"
+  #|fn local(w : World) -> Bool { fs::open_read(w, "x") is Ok(f) && fs::read(w, f) > 0 }
+  #|pub fn run(w : World, b : dep::Box, f : fs::File) -> Unit {
+  #|  debug_assert(dep::load(w, "x") > 0)
+  #|  debug_assert(local(w))
+  #|  debug_assert(dep::next(w, f) > 0)
+  #|  debug_assert(b.next(w) > 0)
+  #|  debug_assert(fs::read(w, f) > 0)
+  #|  debug_assert(dep::taken(w, f) > 0)
+  #|}
+  let ds = lt_da_lint([("fs", [fs_src + lt_da_pad()]), ("dep", [dep + lt_da_pad()]), ("app", [app])], [])
+  lt_da_expect(ds, [6, 7, 8, 9, 10])
+}
+
+///|
+test "lint: debug_assert reports a write in the package's own code wherever the object comes from" {
+  // One case per place an assertion can hide a write in. The object is a
+  // pattern binding, a parameter it shadows, a call result or a handle opened on the spot.
+  let fs_src =
+  #|pub struct File { pub h : Int }
+  #|pub fn open_read(w : World, p : String) -> Result[File, String] { Ok(File::{ h: p.length() }) }
+  #|pub fn read(w : World, f : File) -> Bool { f.h > 0 }
+  let app =
+  #|import "fs"
+  #|pub struct Box { mut n : Int }
+  #|fn same(f : fs::File) -> fs::File { f }
+  #|fn shadow(o : Option[AtomicInt]) -> Bool { o is Some(o) && o.fetch_add(1) == 0 }
+  #|fn own(w : World, p : String) -> Bool { match fs::open_read(w, p) { Ok(f) => fs::read(w, f); Err(_) => false } }
+  #|pub fn run(w : World, p : String, f : fs::File, o : Option[AtomicInt], xs : Option[Array[Int]], b : Option[Box], m : Map[Int, AtomicInt], c : Option[Channel[Int]]) -> Unit {
+  #|  debug_assert(o is Some(a) && a.fetch_add(1) == 0)
+  #|  debug_assert(!(xs is Some(ys) && { ys.push(1); true }))
+  #|  debug_assert(p == "" || (b is Some(x) && { x.n = 1; true }))
+  #|  debug_assert(if m.get(0) is Some(a) && a.fetch_add(1) == 0 { true } else { false })
+  #|  debug_assert({ while c is Some(q) && q.send(1) { break }; true })
+  #|  debug_assert({ guard o is Some(a) && a.fetch_add(1) == 0 else { panic("") }; true })
+  #|  debug_assert(match p { "" => fs::read(w, same(f)); _ => true })
+  #|  debug_assert({ for i in 0..2 { let g = same(f); let _ = fs::read(w, g) }; true })
+  #|  debug_assert(true, if o is Some(a) && a.fetch_add(1) == 0 { "a" } else { "b" })
+  #|  debug_assert(shadow(o))
+  #|  debug_assert(own(w, p))
+  #|  debug_assert(fs::open_read(w, p) is Ok(g) && fs::read(w, g))
+  #|  debug_assert(o is Some(a) && a.load() == 0)
+  #|  debug_assert(fs::open_read(w, p) is Ok(_))
+  #|}
+  let ds = lt_da_lint([("fs", [fs_src + lt_da_pad()]), ("app", [app])], [])
+  lt_da_expect(ds, [7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18])
+}
+
+///|
+test "lint: debug_assert reads the impl of a trait method on a built-in type unless its name says write" {
+  let dep =
+  #|pub trait Tool { fn clear(self : Self) -> Unit  fn show(self : Self) -> Unit  fn log(self : Self, w : World) -> Bool  fn seen(self : Self, w : World) -> Bool }
+  #|impl Tool for Int {
+  #|  fn clear(self : Int) -> Unit { let _ = self > 0 }
+  #|  fn show(self : Int) -> Unit { let _ = self > 0 }
+  #|  fn log(self : Int, w : World) -> Bool { io_println(w, "x"); true }
+  #|  fn seen(self : Int, w : World) -> Bool { fs_exists(w, "x") }
+  #|}
+  #|let counter : AtomicInt = AtomicInt::new(0)
+  #|pub trait Sink { fn push(self : Self, n : Int) -> Bool  fn pop(self : Self, n : Int) -> Bool  fn add(self : Self, n : Int) -> Bool }
+  #|impl Sink for StringBuilder {
+  #|  fn push(self : StringBuilder, n : Int) -> Bool { self.write_string("x"); n > 0 }
+  #|  fn pop(self : StringBuilder, n : Int) -> Bool { counter.store(n); true }
+  #|  fn add(self : StringBuilder, n : Int) -> Bool { counter.store(n); true }
+  #|}
+  #|pub fn check(x : Int) -> Unit { x.clear() }
+  #|pub fn wrapped(x : Int, w : World) -> Bool { x.log(w) }
+  #|pub fn empty(xs : Array[Int]) -> Unit { xs.clear() }
+  let app =
+  #|import "dep"
+  #|pub fn run(w : World, x : Int, xs : Array[Int], sb : StringBuilder) -> Unit {
+  #|  debug_assert(dep::check(x) == ())
+  #|  debug_assert(x.clear() == ())
+  #|  debug_assert(x.seen(w))
+  #|  debug_assert(x.log(w))
+  #|  debug_assert(dep::wrapped(x, w))
+  #|  debug_assert(dep::empty(xs) == ())
+  #|  debug_assert(xs.clear() == ())
+  #|  debug_assert(sb.push(1))
+  #|  debug_assert(sb.pop(1))
+  #|  debug_assert(sb.add(1))
+  #|  debug_assert({ let t = StringBuilder(); t.push(1) })
+  #|  debug_assert(x.show() == ())
+  #|}
+  // `clear` only reads, but it is called like a built-in write; so is `push`.
+  lt_da_expect(lt_da_lint([("dep", [dep + lt_da_pad()]), ("app", [app])], []), [3, 4, 6, 7, 8, 9, 10, 11])
+}
+
+///|
+test "lint: debug_assert goes by the first argument's type and the name in a static call that names a write" {
+  // Bodies write through an alias, which is no evidence by itself.
+  let dep =
+  #|pub trait Write { fn push(out : StringBuilder, n : Self) -> Unit }
+  #|impl Write for StringBuilder { fn push(out : StringBuilder, n : StringBuilder) -> Unit { out.write_builder(n) } }
+  #|impl Write for Int { fn push(out : StringBuilder, n : Int) -> Unit { let dst = out; dst.write_string(n.to_string()) } }
+  #|pub trait Save { fn store(dst : AtomicInt, n : Self) -> Bool  fn send(dst : Channel[Self], n : Self) -> Bool  fn load(dst : AtomicInt, n : Self) -> Bool }
+  #|impl Save for Int {
+  #|  fn store(dst : AtomicInt, n : Int) -> Bool { dst.store(n); true }
+  #|  fn send(dst : Channel[Int], n : Int) -> Bool { dst.send(n) }
+  #|  fn load(dst : AtomicInt, n : Int) -> Bool { dst.load() == n }
+  #|}
+  let app =
+  #|import "dep"
+  #|pub fn run(out : StringBuilder, a : AtomicInt, ch : Channel[Int]) -> Unit {
+  #|  debug_assert(Int::push(out, 1) == ())
+  #|  debug_assert(Int::store(a, 1))
+  #|  debug_assert(Int::send(ch, 2))
+  #|  debug_assert(Int::load(a, 1))
+  #|  debug_assert({ let t = StringBuilder(); Int::push(t, 1) == () })
+  #|}
+  lt_da_expect(lt_da_lint([("dep", [dep + lt_da_pad()]), ("app", [app])], []), [3, 4, 5])
+}
+
+///|
+test "lint: debug_assert takes the impl of a static call from the named type" {
+  // First arguments are `String`s throughout; `Int` and `String` do the
+  // opposite in `check` and `save`, and only `Int` and `Float` have `set`: a
+  // write to `p` by its name, and IO by its body, which line 12 rests on.
+  let dep =
+  #|pub trait Tool { fn check(p : String, w : World) -> Bool  fn save(p : String, w : World) -> Bool }
+  #|impl Tool for Int {
+  #|  fn check(p : String, w : World) -> Bool { fs_exists(w, p) }
+  #|  fn save(p : String, w : World) -> Bool { fs_write(w, p, "x").is_ok() }
+  #|}
+  #|impl Tool for String {
+  #|  fn check(p : String, w : World) -> Bool { fs_write(w, p, "x").is_ok() }
+  #|  fn save(p : String, w : World) -> Bool { fs_exists(w, p) }
+  #|}
+  #|pub trait Slot { fn set(p : String, w : World, v : Self) -> Bool  fn init(w : World) -> Self }
+  #|impl Slot for Int {
+  #|  fn set(p : String, w : World, v : Int) -> Bool { fs_write(w, p, v.to_string()).is_ok() }
+  #|  fn init(w : World) -> Int { io_println(w, "x"); 0 }
+  #|}
+  #|impl Slot for Float {
+  #|  fn set(p : String, w : World, v : Float) -> Bool { v == v && fs_write(w, p, "f").is_ok() }
+  #|  fn init(w : World) -> Float { io_println(w, "x"); Float::from_int(0) }
+  #|}
+  #|pub fn int_check(p : String, w : World) -> Bool { Int::check(p, w) }
+  #|pub fn int_save(p : String, w : World) -> Bool { Int::save(p, w) }
+  #|pub fn string_check(p : String, w : World) -> Bool { String::check(p, w) }
+  #|pub fn string_save(p : String, w : World) -> Bool { String::save(p, w) }
+  #|pub fn int_set(p : String, w : World) -> Bool { Int::set(p, w, 3) }
+  let app =
+  #|import "dep"
+  #|pub fn run(w : World, p : String, f : Float32) -> Unit {
+  #|  debug_assert(Int::check(p, w))
+  #|  debug_assert(Int::save(p, w))
+  #|  debug_assert(String::check(p, w))
+  #|  debug_assert(String::save(p, w))
+  #|  debug_assert(dep::int_check(p, w))
+  #|  debug_assert(dep::int_save(p, w))
+  #|  debug_assert(dep::string_check(p, w))
+  #|  debug_assert(dep::string_save(p, w))
+  #|  debug_assert(Int::set(p, w, 3))
+  #|  debug_assert(dep::int_set(p, w))
+  #|  debug_assert(Float32::set(p, w, f))
+  #|  debug_assert(Int::init(w) == 0)
+  #|}
+  lt_da_expect(lt_da_lint([("dep", [dep + lt_da_pad()]), ("app", [app])], []), [4, 5, 8, 9, 11, 12, 13, 14])
+}
+
+///|
+test "lint: debug_assert counts global writes of the linted package's own impls" {
+  let app =
+  #|let counter : AtomicInt = AtomicInt::new(0)
+  #|struct Box { n : Int }
+  #|trait Reset { fn reset(self : Self) -> Unit  fn next(self : Self) -> Int  fn peek(self : Self) -> Int }
+  #|impl Reset for Int {
+  #|  fn reset(self : Int) -> Unit { counter.store(self) }
+  #|  fn next(self : Int) -> Int { counter.fetch_add(self) }
+  #|  fn peek(self : Int) -> Int { counter.load() + self }
+  #|}
+  #|impl Reset for Box {
+  #|  fn reset(self : Box) -> Unit { counter.store(self.n) }
+  #|  fn next(self : Box) -> Int { counter.fetch_add(self.n) }
+  #|  fn peek(self : Box) -> Int { counter.load() + self.n }
+  #|}
+  #|trait Left { fn clear(self : Self) -> Unit }
+  #|trait Right { fn clear(self : Self) -> Bool }
+  #|impl Left for String { fn clear(self : String) -> Unit { counter.store(self.length()) } }
+  #|impl Right for String { fn clear(self : String) -> Bool { self == "" } }
+  #|pub fn run(i : Int, s : String) -> Unit {
+  #|  let b = Box::{ n: i }
+  #|  debug_assert(i.reset() == ())
+  #|  debug_assert(i.next() == 0)
+  #|  debug_assert(b.reset() == ())
+  #|  debug_assert(b.next() == 0)
+  #|  debug_assert(i.peek() == 0)
+  #|  debug_assert(b.peek() == 0)
+  #|  debug_assert(s.clear() == ())
+  #|}
+  // `clear` could be either `impl`: its name speaks for a write.
+  lt_da_expect(lt_da_lint([("app", [app])], []), [20, 21, 22, 23, 26])
+}
+
+///|
+test "lint: debug_assert keeps a chain cut at a package boundary out of the shared summaries" {
+  let disk =
+  #|pub fn go(w : World) -> Bool { io_println(w, "x"); true }
+  let deep = StringBuilder()
+  deep.write_string("import \"disk\"\npub fn f15(w : World) -> Bool { disk::go(w) }\n")
+  for i in 0..15 {
+    deep.write_string("pub fn f" + i.to_string() + "(w : World) -> Bool { f" + (i + 1).to_string() + "(w) }\n")
+  }
+  let app =
+  #|import "dep"
+  #|pub fn run(w : World) -> Unit {
+  #|  debug_assert(dep::f0(w))
+  #|  debug_assert(dep::f15(w))
+  #|}
+  lt_da_expect(lt_da_lint([("disk", [disk + lt_da_pad()]), ("dep", [deep.to_string()]), ("app", [app])], []), [4])
+}
+
+///|
+test "lint: debug_assert ignores caches and scratch buffers behind a dependency's queries" {
+  let dep =
+  #|let seeds : AtomicInt = AtomicInt::new(0)
+  #|let shared : Mutex[Int] = Mutex::new(0)
+  #|pub struct Re { scratch : Array[Int], mut last : String, mu : Mutex[Int] }
+  #|pub fn re() -> Re { Re::{ scratch: [], last: "", mu: Mutex::new(0) } }
+  #|pub fn Re::is_match(self : Re, s : String) -> Bool { self.scratch.push(1); self.last = s; self.scratch.length() > 0 }
+  #|pub fn Re::hits(self : Re) -> Int { self.mu.lock(); let n = self.scratch.length(); self.mu.unlock(); n }
+  #|pub fn parse(s : String) -> Result[Int, String] { let v = shared.lock(); shared.unlock(v + 1); Ok(seeds.fetch_add(1)) }
+  #|pub fn register(s : String) -> Result[Unit, String] { let _ = seeds.fetch_add(1); Ok(()) }
+  #|pub fn Re::reset(self : Re) -> Unit { self.scratch.clear() }
+  #|pub fn Re::logged(self : Re, w : World) -> Bool { io_println(w, self.last); self.is_match("x") }
+  let app =
+  #|import "dep"
+  #|fn count(r : dep::Re) -> Int { r.reset(); r.hits() }
+  #|pub fn run(w : World, r : dep::Re) -> Unit {
+  #|  debug_assert(r.is_match("a"))
+  #|  debug_assert(r.hits() == 1)
+  #|  debug_assert(dep::parse("a").is_ok())
+  #|  debug_assert(dep::register("a").is_ok())
+  #|  debug_assert(count(r) == 0)
+  #|  debug_assert(r.reset() == ())
+  #|  debug_assert(r.logged(w))
+  #|}
+  lt_da_expect(lt_da_lint([("dep", [dep + lt_da_pad()]), ("app", [app])], []), [9, 10])
+}
+
+///|
+test "lint: debug_assert stays silent without a body, past the depth limit and for callbacks" {
+  let deep = StringBuilder()
+  deep.write_string("pub fn f20(w : World) -> Bool { io_println(w, \"x\"); true }\n")
+  for i in 0..20 {
+    deep.write_string(
+      "pub fn f" + i.to_string() + "(w : World) -> Bool { f" + (i + 1).to_string() + "(w) }\n",
+    )
+  }
+  deep.write_string("extern \"C\" fn c_write(x : Int) -> Int\n")
+  deep.write_string("pub fn native(w : World) -> Bool { unsafe { c_write(1) } > 0 }\n")
+  deep.write_string("pub fn call(f : () -> Bool) -> Bool { f() }\n")
+  deep.write_string("pub fn even(w : World, n : Int) -> Bool { n == 0 || odd(w, n - 1) }\n")
+  deep.write_string("pub fn odd(w : World, n : Int) -> Bool { n != 0 && even(w, n - 1) }\n")
+  deep.write_string("pub fn loud(w : World, n : Int) -> Bool { if n > 0 { loud(w, n - 1) } else { f20(w) } }\n")
+  let app =
+  #|import "dep"
+  #|pub fn run(w : World, xs : Array[Int]) -> Unit {
+  #|  debug_assert(dep::f1(w))
+  #|  debug_assert(dep::native(w))
+  #|  debug_assert(dep::call(fn() { xs.push(1); true }))
+  #|  debug_assert(dep::even(w, 3))
+  #|  debug_assert(dep::f10(w))
+  #|  debug_assert(dep::loud(w, 3))
+  #|}
+  let ds = lt_da_lint([("dep", [deep.to_string()]), ("app", [app])], [])
+  lt_da_expect(ds, [7, 8])
+  // A package whose source is missing or broken: `dep_tc` answers `None`.
+  let dep = lt_make_dep_pkg("dep", deep.to_string())
+  let none = lint_source_files_with_imports("app", ["main.pion"], [app], [dep], true, dep_tc=Some(fn(_n : String) { None }))
+  lt_da_expect(none, [])
 }
 
 ///|

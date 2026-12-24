@@ -6974,6 +6974,55 @@ fn drv_lint_push_wraps(
 }
 
 ///|
+/// Dependency `name` (canonical) checked from its own source with recorded
+/// expression types, for lint rules that read bodies: `loaded_imported` holds a
+/// `.pionstub` without them, or, after a cache miss, bodies without types.
+/// `None` when it does not check cleanly on its own.
+fn drv_lint_dep_tc(
+  world : World,
+  nodes : Array[PkgNodeInput],
+  topo_order : Array[Int],
+  trans_dep_topo : Array[Array[Int]],
+  stub_paths : Array[String],
+  loaded_imported : Array[Option[ImportedPkg]],
+  name : String,
+) -> Option[TypeChecker] {
+  let mut k = 0
+  while k < topo_order.length() && nodes[topo_order[k]].name != name {
+    k = k + 1
+  }
+  if k == topo_order.length() {
+    return None
+  }
+  match loaded_imported[k] {
+    // A package this run lints too: phase 1 checked its source this way.
+    Some(ip) if !ip.tc.from_stub && ip.tc.record_analyze => return Some(ip.tc)
+    _ => ()
+  }
+  let node = nodes[topo_order[k]]
+  if node.sources.length() < node.paths.length() {
+    match drv_ws_ensure_node_sources(world, node) {
+      Err(_) => return None
+      Ok(_) => ()
+    }
+  }
+  let imports = drv_ensure_ws_imports(world, nodes, topo_order, trans_dep_topo, stub_paths, loaded_imported, k)
+  let cr = drv_tc_types(fn() {
+    check_source_files_with_imports_mapped(
+      node.name,
+      node.paths,
+      node.sources,
+      imports,
+      node.dep_aliases,
+      node.deps,
+      true,
+      true,
+    )
+  })
+  if cr.diagnostics.length() > 0 { None } else { Some(cr.tc) }
+}
+
+///|
 fn drv_lint_eval(
   world : World,
   targets : Array[String],
@@ -7644,6 +7693,26 @@ fn drv_lint_eval(
             prod_rules.push(er)
           }
         }
+        // The standard library, also where a manifest pins a copy of it.
+        let std_names : Map[String, String] = Map([])
+        for n in nodes {
+          if drv_starts_with(n.source_id, "std|") || drv_ends_with(drv_fwd_slashes(n.dir), "/std/" + n.declared_name) {
+            std_names.set(n.name, n.declared_name)
+          }
+        }
+        // Only packages an assertion really calls into are checked, once per run.
+        let dep_tcs : Map[String, Option[TypeChecker]] = Map([])
+        let dep_tc = fn(name : String) -> Option[TypeChecker] {
+          match dep_tcs.get(name) {
+            Some(known) => return known
+            None => ()
+          }
+          let tc = drv_lint_dep_tc(
+            world, nodes, topo.order, trans_dep_topo, stub_paths, loaded_imported, name,
+          )
+          dep_tcs.set(name, tc)
+          tc
+        }
         let mut ci = 0
         while ci < checked_pkgs.length() {
           let cp = checked_pkgs[ci]
@@ -7667,6 +7736,8 @@ fn drv_lint_eval(
               cp.dep_target_derive_pkgs,
               cp.extra_incomplete,
               enabled_rules=enabled_rules,
+              dep_tc=Some(dep_tc),
+              std_names=std_names,
             )
             let mut li = 0
             while li < pds.length() {
@@ -7688,6 +7759,8 @@ fn drv_lint_eval(
               cp.dep_target_derive_pkgs,
               cp.extra_incomplete,
               enabled_rules=prod_rules,
+              dep_tc=Some(dep_tc),
+              std_names=std_names,
             )
             let mut li = 0
             while li < prod_ds.length() {
@@ -7709,6 +7782,8 @@ fn drv_lint_eval(
               cp.dep_target_derive_pkgs,
               cp.extra_incomplete,
               enabled_rules=enabled_rules,
+              dep_tc=Some(dep_tc),
+              std_names=std_names,
             )
             li = 0
             while li < view_ds.length() {
