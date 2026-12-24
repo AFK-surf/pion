@@ -27368,3 +27368,216 @@ test "pure_immut_send_cache wide tree, 129-chain, Shift40, Rot77, and conditiona
   assert_eq(ty_is_pure_immut_send(cr_q20.tc, TStruct("DagField", [])), true)
   assert_eq(ty_is_pure_immut_send(cr_q20.tc, TStruct("BadDagField", [])), false)
 }
+
+///|
+fn alias_gate_test_check(
+  name : String, source : String, imports : Array[ImportedPkg], force : Bool,
+) -> CheckedPackage {
+  let (pkg, parse_diags) = parse_package_sources(name, [name + ".pion"], [source])
+  assert_true(parse_diags.length() == 0, check_result_to_json(parse_diags))
+  check_package_with_imports_mapped_plan_qt(
+    pkg, [], imports, [], [], true, false, None, false, 0, Map([]), false,
+    force_verify_alias=force,
+  )
+}
+
+///|
+fn alias_gate_test_compare(name : String, source : String, imports~ : Array[ImportedPkg] = []) -> CheckedPackage {
+  let optimized = alias_gate_test_check(name, source, imports, false)
+  let forced = alias_gate_test_check(name, source, imports, true)
+  assert_eq(check_result_to_json(optimized.diagnostics), check_result_to_json(forced.diagnostics))
+  optimized
+}
+
+///|
+let ALIAS_GATE_VERIFY_API : String =
+  #|#verify
+  #|pub fn verified(mut a : Array[Int], src : Array[Int]) -> Int { src.length() }
+
+///|
+test "alias gate: verified mut receiver triggers with no explicit mut argument" {
+  let declarations =
+    #|struct GateReceiver { mut a : Array[Int] }
+    #|#verify
+    #|fn GateReceiver::probe(mut self : GateReceiver, src : Array[Int]) -> Int { src.length() }
+  let source = declarations +
+    #|
+    #|fn run() -> Int {
+    #|  let mut item = GateReceiver::{ a: [1] }
+    #|  let src = item.a
+    #|  item.probe(src)
+    #|}
+  let cr = alias_gate_test_compare("receiver", source)
+  assert_true(alias_name_triggers(cr.tc.alias_call_names, "probe", false), "mut receiver must trigger")
+  assert_true(check_result_to_json(cr.diagnostics).contains("E_VERIFY_ALIASING"), check_result_to_json(cr.diagnostics))
+  let valid = declarations +
+    #|
+    #|fn run() -> Int {
+    #|  let mut item = GateReceiver::{ a: [1] }
+    #|  item.probe([2])
+    #|}
+  let positive = alias_gate_test_compare("receiver_positive", valid)
+  assert_true(positive.diagnostics.length() == 0, check_result_to_json(positive.diagnostics))
+}
+
+///|
+test "alias gate: non-simple defaults reach a fixed point" {
+  let source = ALIAS_GATE_VERIFY_API +
+    #|
+    #|fn outer(mut buf : Array[Int], n : Int = inner(mut buf)) -> Int { n }
+    #|fn inner(mut buf : Array[Int], n : Int = verified(mut buf, [0])) -> Int { n }
+    #|fn run() -> Int { let mut buf = [1]; outer(mut buf) }
+  let cr = alias_gate_test_compare("defaults", source)
+  assert_true(alias_name_triggers(cr.tc.alias_call_names, "outer", false), "default closure did not reach outer")
+  assert_true(alias_name_triggers(cr.tc.alias_call_names, "inner", false), "default call did not trigger")
+}
+
+///|
+test "alias gate: mut trait methods trigger with bounds only" {
+  let source = ALIAS_GATE_VERIFY_API +
+    #|
+    #|trait GateStep { fn step(mut self : Self, src : Self) -> Int }
+    #|fn run[T : GateStep](mut a : T, b : T) -> Int { a.step(b) }
+    #|struct Unrelated { n : Int }
+    #|fn Unrelated::step(self : Unrelated) -> Int { self.n }
+    #|fn ordinary(a : Unrelated) -> Int { a.step() }
+  let cr = alias_gate_test_compare("bounds", source)
+  assert_true(alias_name_triggers(cr.tc.alias_call_names, "step", true), "bound call must trigger")
+  assert_true(!alias_name_triggers(cr.tc.alias_call_names, "step", false), "plain call must not trigger")
+  assert_true(check_result_to_json(cr.diagnostics).contains("E_VERIFY_ALIASING"), check_result_to_json(cr.diagnostics))
+  let positive = alias_gate_test_compare("bounds_positive", ALIAS_GATE_VERIFY_API +
+    #|
+    #|trait GateStep { fn step(mut self : Self, src : Array[Int]) -> Int }
+    #|fn run[T : GateStep](mut a : T) -> Int { a.step([2]) }
+  )
+  assert_true(positive.diagnostics.length() == 0, check_result_to_json(positive.diagnostics))
+}
+
+///|
+test "alias gate: inherent and trait impl bodies accept distinct arguments" {
+  let source = ALIAS_GATE_VERIFY_API +
+    #|
+    #|struct Foo { n : Int }
+    #|fn Foo::m(self : Foo) -> Int { let mut buf = [1]; verified(mut buf, [2]) }
+    #|trait Probe { fn run(self : Self) -> Int }
+    #|impl Probe for Foo {
+    #|  fn run(self : Foo) -> Int { let mut buf = [1]; verified(mut buf, [2]) }
+    #|}
+  let cr = alias_gate_test_compare("impl_positive", source)
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+}
+
+///|
+test "alias gate: move parameters trigger without move syntax at the call" {
+  let source = ALIAS_GATE_VERIFY_API +
+    #|
+    #|fn consume(move buf : Array[Int]) -> Int { buf.length() }
+    #|fn run() -> Int { consume([1]) }
+  let cr = alias_gate_test_compare("move_param", source)
+  assert_eq(cr.tc.alias_call_names.get("consume"), Some(1))
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let (pkg, _) = parse_package_sources("move_param", ["move_param.pion"], [source])
+  match pkg.files[0].decls[2] {
+    DFn(fd) => {
+      assert_true(!stmts_has_move(fd.body), "literal argument has no move syntax")
+      assert_true(stmts_call_alias_name(cr.tc.alias_call_names, fd.body, false), "move parameter must trigger")
+    }
+    _ => abort("expected caller")
+  }
+}
+
+///|
+test "alias gate: indirect callees and imported bound names reach the scanner" {
+  let dep = alias_gate_test_compare("dep", "pub trait GateStep { fn step(mut self : Self, src : Array[Int]) -> Int }")
+  let source =
+    #|import "dep"
+    #|struct Box[T] { value : T }
+    #|trait Probe { fn run(self : Self) -> Int }
+    #|impl[T : dep::GateStep] Probe for Box[T] {
+    #|  fn run(self : Box[T]) -> Int { let mut value = self.value; value.step([2]) }
+    #|}
+    #|fn indirect(callbacks : Array[() -> Int]) -> Int { callbacks[0]() }
+  let cr = alias_gate_test_compare("imported_bounds", source, imports=[ImportedPkg::{ name: "dep", tc: dep.tc }])
+  let names = cr.tc.alias_call_names
+  assert_eq(names.get("step"), Some(2))
+  let (pkg, _) = parse_package_sources("imported_bounds", ["imported_bounds.pion"], [source])
+  for decl in pkg.files[0].decls {
+    match decl {
+      DImpl(impl_decl) => {
+        let method = impl_decl.methods[0]
+        assert_eq(method.type_bounds.length(), 0)
+        assert_true(!stmts_call_alias_name(names, method.body, false), "unbounded method must skip imported bound name")
+        assert_true(stmts_call_alias_name(names, method.body, impl_decl.type_bounds.length() > 0), "impl bound must trigger")
+      }
+      DFn(fd) if fd.name == "indirect" =>
+        assert_true(stmts_call_alias_name(Map([]), fd.body, false), "indirect callee must trigger without a name")
+      _ => ()
+    }
+  }
+}
+
+///|
+test "alias gate: missing mut retains diagnostics" {
+  let source = ALIAS_GATE_VERIFY_API +
+    #|
+    #|fn run() -> Int { let mut buf = [1]; verified(buf, [2]) }
+  let cr = alias_gate_test_compare("missing", source)
+  assert_true(cr.diagnostics.length() > 0, "missing mut must still be diagnosed")
+}
+
+///|
+test "alias gate: closure, initializer and test bodies are scanned" {
+  let source = ALIAS_GATE_VERIFY_API +
+    #|
+    #|fn run() -> Int {
+    #|  let cb = fn() { let mut buf = [1]; verified(mut buf, [2]) }
+    #|  cb()
+    #|}
+    #|let result : Int = { let mut buf = [1]; verified(mut buf, [2]) }
+    #|test "body" { let mut buf = [1]; let _ = verified(mut buf, [2]) }
+  let cr = alias_gate_test_compare("bodies", source)
+  let (pkg, _) = parse_package_sources("bodies", ["bodies.pion"], [source])
+  let names = cr.tc.alias_call_names
+  for decl in pkg.files[0].decls {
+    match decl {
+      DFn(fd) if fd.name == "run" => assert_true(stmts_call_alias_name(names, fd.body, false), "closure must be scanned")
+      DConst(cd) => assert_true(expr_calls_alias_name(names, cd.value, false), "initializer must be scanned")
+      DTest(td) => assert_true(stmts_call_alias_name(names, td.body, false), "test must be scanned")
+      _ => ()
+    }
+  }
+}
+
+///|
+test "alias gate: unrelated name collisions conservatively keep tracking" {
+  let source = ALIAS_GATE_VERIFY_API +
+    #|
+    #|struct SameName { n : Int }
+    #|fn SameName::verified(self : SameName) -> Int { self.n }
+    #|fn plain(s : SameName) -> Int { s.verified() }
+  let cr = alias_gate_test_compare("collision", source)
+  assert_true(alias_name_triggers(cr.tc.alias_call_names, "verified", false), "collision must remain conservative")
+}
+
+///|
+test "alias gate: imported names participate in the local default closure" {
+  let dep = alias_gate_test_compare("dep", ALIAS_GATE_VERIFY_API)
+  let source =
+    #|import "dep"
+    #|fn local(mut buf : Array[Int], n : Int = dep::verified(mut buf, [0])) -> Int { n }
+    #|fn run() -> Int { let mut buf = [1]; local(mut buf) }
+  let cr = alias_gate_test_compare("cross", source, imports=[ImportedPkg::{ name: "dep", tc: dep.tc }])
+  assert_true(alias_name_triggers(cr.tc.alias_call_names, "local", false), "import must be visible to default closure")
+}
+
+///|
+test "alias gate: renamed public re-exports propagate trigger names" {
+  let dep = alias_gate_test_compare("dep", ALIAS_GATE_VERIFY_API)
+  let imports = [ImportedPkg::{ name: "dep", tc: dep.tc }]
+  let bridge = alias_gate_test_compare("bridge", "import \"dep\"\npub use dep::verified as renamed\n", imports=imports)
+  assert_true(alias_name_triggers(bridge.tc.alias_call_names, "renamed", false), "renamed export must trigger")
+  let source =
+    #|import "bridge"
+    #|fn run() -> Int { let mut buf = [1]; bridge::renamed(mut buf, [2]) }
+  let _ = alias_gate_test_compare("reexport", source, imports=[ImportedPkg::{ name: "bridge", tc: bridge.tc }])
+}

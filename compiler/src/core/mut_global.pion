@@ -1945,7 +1945,15 @@ fn mg_collect_edges_expr(
   unchecked_file : Bool,
 ) -> Unit {
   let sh = sb.sh
-  let return_start = if mg_expr_boundary(tc, e) != "" { edges.length() } else { -1 }
+  let base = if tc.mg_boundaries.length() > 0 ||
+    tc.mg_lock_calls.length() > 0 && (e is ECall(_, _, _) || e is EMethodCall(_, _, _, _) || e is EBinary(_, _, _, _)) {
+    span_idx_lookup_base(tc.span_idx, expr_span(e))
+  } else {
+    -1L
+  }
+  let boundary = mg_boundary_at(tc, base)
+  let boundary_kind = boundary & MG_CALL_KIND_MASK
+  let return_start = if mg_expr_boundary(boundary, e) != "" { edges.length() } else { -1 }
   match e {
     EIdent(name, _) => {
       mg_emit_local_tp_edges(sb, name, edges)
@@ -1966,7 +1974,7 @@ fn mg_collect_edges_expr(
       for edge in mg_path_edges(tc, sb, qual, mem) { edges.push(edge) }
     }
     ECall(callee, args, sp) => {
-      let lock = mg_lock_call_at(tc, sp)
+      let lock = mg_lock_call_at(tc, base)
       let c_start = edges.length()
       match callee {
         EIdent(name, _) => {
@@ -2081,22 +2089,29 @@ fn mg_collect_edges_expr(
         mg_add_call_into_edges(tc, args, sp, edges)
       }
       let mut i = 0
-      let runs : Array[String] = []
-      if lock is Some(_) { mg_push_edges(runs, edges, c_start) }
+      let runs = if lock is Some(_) {
+        let items : Array[String] = []
+        mg_push_edges(items, edges, c_start)
+        Some(items)
+      } else {
+        None
+      }
       while i < args.length() {
         let a_start = edges.length()
         mg_collect_edges_expr(tc, args[i], sb, edges, unchecked_file)
-        if lock is Some(c) && (c.fn_args & mg_arg_bit(i)) != 0 { mg_push_edges(runs, edges, a_start) }
+        if runs is Some(items) && lock is Some(c) && (c.fn_args & mg_arg_bit(i)) != 0 {
+          mg_push_edges(items, edges, a_start)
+        }
         // The value `Mutex::new(v)` shares with other threads.
-        if i == 0 && mg_boundary_kind(tc, sp) > 0 {
+        if i == 0 && boundary_kind > 0 {
           mg_promote_boundary_tp_edges(edges, a_start, !mg_expr_is_send_ty(tc, args[i]))
         }
         i = i + 1
       }
-      if lock is Some(_) { mg_add_lock_edges(tc, sb, sp, runs, edges) }
+      if runs is Some(items) { mg_add_lock_edges(sb, base, items, edges) }
     }
     EMethodCall(obj, m, args, sp) => {
-      let lock = mg_lock_call_at(tc, sp)
+      let lock = mg_lock_call_at(tc, base)
       let mut m_start = edges.length()
       mg_collect_edges_expr(tc, obj, sb, edges, unchecked_file)
       if lock is Some(c) && (c.fn_args & 1) == 0 { m_start = edges.length() }
@@ -2167,17 +2182,24 @@ fn mg_collect_edges_expr(
         mg_add_call_into_edges(tc, args, sp, edges)
       }
       let args_start = edges.length()
-      let runs : Array[String] = []
-      if lock is Some(_) { mg_push_edges(runs, edges, m_start) }
+      let runs = if lock is Some(_) {
+        let items : Array[String] = []
+        mg_push_edges(items, edges, m_start)
+        Some(items)
+      } else {
+        None
+      }
       let mut holds_fn = false
       let mut i = 0
       while i < args.length() {
         let a_start = edges.length()
         mg_collect_edges_expr(tc, args[i], sb, edges, unchecked_file)
-        if lock is Some(c) && (c.fn_args & mg_arg_bit(i + 1)) != 0 { mg_push_edges(runs, edges, a_start) }
+        if runs is Some(items) && lock is Some(c) && (c.fn_args & mg_arg_bit(i + 1)) != 0 {
+          mg_push_edges(items, edges, a_start)
+        }
         holds_fn = holds_fn || mg_is_fn_val(tc, args[i])
         // The value `ch.send(v)` / `mutex.set(v)` hands to other threads.
-        let kind = mg_boundary_kind(tc, sp)
+        let kind = boundary_kind
         if i == 0 && kind > 0 && kind != 5 {
           mg_promote_boundary_tp_edges(edges, a_start, !mg_expr_is_send_ty(tc, args[i]))
         }
@@ -2187,7 +2209,7 @@ fn mg_collect_edges_expr(
       if edges.length() > args_start {
         mg_bind_local_tp_edges(sb, mg_place_root(obj), edges, args_start, true, all=holds_fn)
       }
-      if lock is Some(_) { mg_add_lock_edges(tc, sb, sp, runs, edges) }
+      if runs is Some(items) { mg_add_lock_edges(sb, base, items, edges) }
     }
     EDotVariant(_, args, _) | EArrayLit(args, _) | ETuple(args, _) | EInterp(args, _) => {
       let mut i = 0
@@ -2213,10 +2235,10 @@ fn mg_collect_edges_expr(
       if tc.has_eq_op_infer && (op == "==" || op == "!=") {
         let start = edges.length()
         mg_add_eq_op_edges(tc, sp, edges, true)
-        if mg_lock_call_at(tc, sp) is Some(_) {
+        if mg_lock_call_at(tc, base) is Some(_) {
           let runs : Array[String] = []
           mg_push_edges(runs, edges, start)
-          mg_add_lock_edges(tc, sb, sp, runs, edges)
+          mg_add_lock_edges(sb, base, runs, edges)
         }
       }
       mg_collect_edges_expr(tc, l, sb, edges, unchecked_file)
@@ -2831,37 +2853,41 @@ fn mg_expr_is_send_ty(tc : TypeChecker, e : Expr) -> Bool {
 }
 
 ///|
-fn mg_boundary_kind(tc : TypeChecker, sp : Span) -> Int {
-  if tc.mg_boundaries.length() == 0 {
-    return 0
-  }
-  let base = span_idx_lookup_base(tc.span_idx, sp)
-  if base < 0L {
-    return 0
-  }
+fn mg_boundary_at(tc : TypeChecker, base : Int64) -> Int {
+  if base < 0L || tc.mg_boundaries.length() == 0 { return 0 }
   match tc.mg_boundaries.get(base) {
-    Some(k) => k
+    Some(bits) => bits
     None => 0
   }
 }
 
 ///|
-/// Span index bases use their low bits for tags. Keep stored returns separate
-/// from call sites because a returned expression can itself be a boundary.
+/// Keep the untagged call kind in the low three bits. The next three bits
+/// hold independent flags for expressions that cross argument/return boundaries.
+let MG_CALL_KIND_MASK : Int = 7
 let MG_STORE_RETURN_TAG : Int64 = 1L
-/// A value put into the value a `Mutex` guards, inside a callback.
-let MG_INWARD_LOCK_TAG : Int64 = 4L
-
-///|
-/// An argument of a `move` parameter: the callee may hand it to another thread.
 let MG_MOVE_PARAM_TAG : Int64 = 2L
+let MG_INWARD_LOCK_TAG : Int64 = 4L
+let MG_STORE_RETURN_BIT : Int = 8
+let MG_MOVE_PARAM_BIT : Int = 16
+let MG_INWARD_LOCK_BIT : Int = 32
+let MG_REPLACE_RETURN_BIT : Int = 64
 
 ///|
 fn mg_mark_expr_boundary(tc : TypeChecker, sp : Span, tag : Int64, kind : Int) -> Unit {
-  if tc.track_mg_tys {
-    tc.cur_decl_has_mg_boundary = true
-    tc.mg_boundaries.set(span_idx_intern_base(tc.span_idx, sp) | tag, kind)
+  if !tc.track_mg_tys { return }
+  tc.cur_decl_has_mg_boundary = true
+  let base = span_idx_intern_base(tc.span_idx, sp)
+  let bits = mg_boundary_at(tc, base)
+  let updated = if tag == 0L {
+    (bits & (MG_CALL_KIND_MASK ^ -1)) | kind
+  } else if tag == MG_STORE_RETURN_TAG {
+    (bits & (MG_REPLACE_RETURN_BIT ^ -1)) | MG_STORE_RETURN_BIT |
+      (if kind == 6 { MG_REPLACE_RETURN_BIT } else { 0 })
+  } else {
+    bits | (tag.to_int() << 3)
   }
+  tc.mg_boundaries.set(base, updated)
 }
 
 ///|
@@ -2870,19 +2896,14 @@ fn mg_mark_store_return(tc : TypeChecker, sp : Span, store : MutexStore) -> Unit
 }
 
 ///|
-/// The boundary the value of `e` itself crosses (a stored `Mutex` callback result, a
-/// `move` argument or a value put into a guarded one), as named in diagnostics; "" when it crosses none.
-fn mg_expr_boundary(tc : TypeChecker, e : Expr) -> String {
-  if tc.mg_boundaries.length() == 0 || e is ENamedArg(_, _, _, _) { return "" }
-  let base = span_idx_lookup_base(tc.span_idx, expr_span(e))
-  if base < 0L { return "" }
-  match tc.mg_boundaries.get(base | MG_STORE_RETURN_TAG) {
-    Some(6) => return "`Mutex::replace_with`"
-    Some(_) => return "`Mutex::update`"
-    None => ()
+/// A stored result takes precedence over a move argument and an inward store.
+fn mg_expr_boundary(bits : Int, e : Expr) -> String {
+  if bits == 0 || e is ENamedArg(_, _, _, _) { return "" }
+  if (bits & MG_STORE_RETURN_BIT) != 0 {
+    return if (bits & MG_REPLACE_RETURN_BIT) != 0 { "`Mutex::replace_with`" } else { "`Mutex::update`" }
   }
-  if tc.mg_boundaries.contains(base | MG_MOVE_PARAM_TAG) { return "a `move` parameter" }
-  if tc.mg_boundaries.contains(base | MG_INWARD_LOCK_TAG) { return "a store into a `Mutex`" }
+  if (bits & MG_MOVE_PARAM_BIT) != 0 { return "a `move` parameter" }
+  if (bits & MG_INWARD_LOCK_BIT) != 0 { return "a store into a `Mutex`" }
   ""
 }
 
@@ -3120,7 +3141,13 @@ fn mg_check_boundaries_expr(
   tainted : MgTaint,
   tainted_locals : Map[String, String],
 ) -> Unit {
-  let own_boundary = mg_expr_boundary(tc, e)
+  let boundary = if tc.mg_boundaries.length() > 0 {
+    mg_boundary_at(tc, span_idx_lookup_base(tc.span_idx, expr_span(e)))
+  } else {
+    0
+  }
+  let boundary_kind = boundary & MG_CALL_KIND_MASK
+  let own_boundary = mg_expr_boundary(boundary, e)
   if own_boundary != "" && !mg_expr_is_send_ty(tc, e) {
     match mg_find_taint_in_expr(tc, e, sh, tainted, tainted_locals, false) {
       Some((key, hsp)) => mg_report_tainted_key(tc, hsp, tainted, key, own_boundary, passing=true)
@@ -3156,7 +3183,7 @@ fn mg_check_boundaries_expr(
       if tc.mg_tp_obligs.length() > 0 {
         mg_check_spawn_obligs(tc, mg_resolve_method_fn_info(tc, sp), sp, tainted)
       }
-      let bkind = mg_boundary_kind(tc, sp)
+      let bkind = boundary_kind
       if bkind == 1 && args.length() >= 1 {
         if !mg_expr_is_send_ty(tc, args[0]) {
           match mg_find_taint_in_expr(tc, args[0], sh, tainted, tainted_locals, false) {
@@ -3202,7 +3229,7 @@ fn mg_check_boundaries_expr(
       if tc.mg_tp_obligs.length() > 0 {
         mg_check_spawn_obligs(tc, mg_resolve_call_fn_info(tc, callee, sh), sp, tainted)
       }
-      if mg_boundary_kind(tc, sp) == 4 && args.length() >= 1 {
+      if boundary_kind == 4 && args.length() >= 1 {
         if !mg_expr_is_send_ty(tc, args[0]) {
           match mg_find_taint_in_expr(tc, args[0], sh, tainted, tainted_locals, false) {
             Some((key, hsp)) => mg_report_tainted_key(tc, hsp, tainted, key, "`Mutex::new`", passing=true)
@@ -3642,9 +3669,9 @@ fn mg_arg_bit(i : Int) -> Int {
 }
 
 ///|
-fn mg_lock_call_at(tc : TypeChecker, sp : Span) -> Option[MgLockCall] {
+fn mg_lock_call_at(tc : TypeChecker, base : Int64) -> Option[MgLockCall] {
   if tc.mg_lock_calls.length() == 0 { return None }
-  tc.mg_lock_calls.get(span_idx_lookup_base(tc.span_idx, sp))
+  tc.mg_lock_calls.get(base)
 }
 
 ///|
@@ -3660,8 +3687,8 @@ fn mg_push_edges(out : Array[String], edges : Array[String], start : Int) -> Uni
 ///|
 /// `runs` is what the lock call at `sp` runs. What that needs of a type parameter becomes
 /// an obligation (`lk_`) of the enclosing function, checked where it is instantiated.
-fn mg_add_lock_edges(tc : TypeChecker, sb : MgShadowBuf, sp : Span, runs : Array[String], edges : Array[String]) -> Unit {
-  sb.lock_edges.set(span_idx_lookup_base(tc.span_idx, sp), runs)
+fn mg_add_lock_edges(sb : MgShadowBuf, base : Int64, runs : Array[String], edges : Array[String]) -> Unit {
+  sb.lock_edges.set(base, runs)
   for e in runs {
     if starts_with_str(e, "tpc:") || starts_with_str(e, "tpf:") { edges.push("lk_" + e) }
   }

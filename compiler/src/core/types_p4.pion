@@ -1374,15 +1374,15 @@ fn check_call_expr(
             _ => args[1]
           }
           let has_outer_ctrl = expr_has_outer_loop_ctrl(a1, 0)
-          let (msg_u_bs, msg_u_inv) = uniq_snapshot_active(env)
+          let msg_u_snapshot = uniq_snapshot_active(env)
           env.branch_depth = env.branch_depth + 1
           let mty = check_expr(tc, env, a1, Some(TString))
           env.branch_depth = env.branch_depth - 1
           if has_outer_ctrl {
-            uniq_branch_record_and_restore(msg_u_bs, msg_u_inv, false)
-            uniq_branch_commit(msg_u_bs, msg_u_inv)
+            uniq_branch_record_and_restore(msg_u_snapshot, false)
+            uniq_branch_commit(msg_u_snapshot)
           } else {
-            uniq_branch_record_and_restore(msg_u_bs, msg_u_inv, true)
+            uniq_branch_record_and_restore(msg_u_snapshot, true)
           }
           if !ty_compat(TString, mty) {
             tc_err(
@@ -2252,10 +2252,7 @@ fn check_call_expr(
         return chan_ty
       }
       if qual == "Mutex" && mem == "new" {
-        if tc.track_mg_tys {
-          tc.cur_decl_has_mg_boundary = true
-          tc.mg_boundaries.set(span_idx_intern_base(tc.span_idx, sp), 4)
-        }
+        mg_mark_expr_boundary(tc, sp, 0L, 4)
         let had_named = check_builtin_no_named_args(tc, env, args, "Mutex::new")
         let exp_inner : Option[Ty] = match expected {
           Some(TMutex(e)) => Some(e)
@@ -3683,7 +3680,7 @@ fn check_if_expr(
       tc_shadow_hint(env, cond, TBool, "use a `Bool` condition"),
     )
   }
-  let (if_u_bs, if_u_inv) = uniq_snapshot_active(env)
+  let if_u_snapshot = uniq_snapshot_active(env)
   env.branch_depth = env.branch_depth + 1
   let then_ty = match else_opt {
     None => check_stmts_ex(tc, env, then_stmts, None, false)
@@ -3695,13 +3692,13 @@ fn check_if_expr(
   env_pop(env)
   match else_opt {
     None => {
-      uniq_branch_record_and_restore(if_u_bs, if_u_inv, false)
-      uniq_branch_commit(if_u_bs, if_u_inv)
+      uniq_branch_record_and_restore(if_u_snapshot, false)
+      uniq_branch_commit(if_u_snapshot)
       env.last_expr_fresh = true
       TUnit
     }
     Some(el) => {
-      uniq_branch_record_and_restore(if_u_bs, if_u_inv, true)
+      uniq_branch_record_and_restore(if_u_snapshot, true)
       let else_exp = match expected {
         None =>
           if !ty_has_unresolved(then_ty) && !ty_contains_never(then_ty) {
@@ -3722,8 +3719,8 @@ fn check_if_expr(
       let else_ty = check_expr(tc, env, el, else_exp)
       let else_fresh = env.last_expr_fresh || (match else_ty { TNever => true; _ => false })
       env.branch_depth = env.branch_depth - 1
-      uniq_branch_record_and_restore(if_u_bs, if_u_inv, false)
-      uniq_branch_commit(if_u_bs, if_u_inv)
+      uniq_branch_record_and_restore(if_u_snapshot, false)
+      uniq_branch_commit(if_u_snapshot)
       env.last_expr_fresh = then_fresh && else_fresh
       env.last_expr_weak = then_weak || env.last_expr_weak
       let branch_ok = match then_ty {
@@ -3798,11 +3795,11 @@ fn check_match_expr(
   let mut res_ty : Option[Ty] = expected
   let mut all_arms_fresh = true
   let mut arms_weak = false
-  let (m_u_bs, m_u_inv) = uniq_snapshot_active(env)
+  let m_u_snapshot = uniq_snapshot_active(env)
   let mut i = 0
   while i < arms.length() {
     if i > 0 {
-      uniq_branch_record_and_restore(m_u_bs, m_u_inv, true)
+      uniq_branch_record_and_restore(m_u_snapshot, true)
     }
     tc_check_dup_pattern_bindings(tc, arms[i].pat)
     env_push(env)
@@ -3859,7 +3856,7 @@ fn check_match_expr(
     arms_weak = arms_weak || env.last_expr_weak
     env.branch_depth = env.branch_depth - 1
     env_pop(env)
-    uniq_branch_record_and_restore(m_u_bs, m_u_inv, false)
+    uniq_branch_record_and_restore(m_u_snapshot, false)
     match res_ty {
       None =>
         match bty {
@@ -3918,7 +3915,7 @@ fn check_match_expr(
     }
     i = i + 1
   }
-  uniq_branch_commit(m_u_bs, m_u_inv)
+  uniq_branch_commit(m_u_snapshot)
   check_match_exhaustiveness(tc, scrut_ty, arms, sp)
   env.last_expr_fresh = all_arms_fresh
   env.last_expr_weak = arms_weak
@@ -5596,6 +5593,7 @@ fn check_package_with_imports_mapped_plan_qt(
   post_diag_cuts~ : Array[Int] = [],
   collect_unsafe_sites~ : Bool = false,
   audit_only~ : Bool = false,
+  force_verify_alias~ : Bool = false,
 ) -> CheckedPackage {
   let dep_map : Map[String, String] = Map([])
   // `[dev-dependencies]` edges (`pionc test` / `pionc lint` graphs only) carry a
@@ -5683,6 +5681,8 @@ fn check_package_with_imports_mapped_plan_qt(
     own_exp_impls: [],
     empty_ty_map: Map([]),
     empty_int_map: Map([]),
+    empty_arg_flags: [],
+    empty_arg_indices: [],
     scale_xpkg_scan_steps: 0L,
     scale_lower_steps: 0L,
     scale_p3_bodies: 0L,
@@ -5811,6 +5811,8 @@ fn check_package_with_imports_mapped_plan_qt(
     verify_fresh_fn_cache: Map([]),
     verify_preserve_arg_cache: Map([]),
     verify_closed_pure_cache: Map([]),
+    has_verify_mut_decl: false,
+    alias_call_names: Map([]),
     impure_into_state: 0,
     unit_stub_fns: Map([]),
     cached_vflat_fresh: Map([]),
@@ -7739,11 +7741,12 @@ fn check_package_with_imports_mapped_plan_qt(
     fi = fi + 1
   }
 
+  tc_collect_alias_call_names(tc, pkg)
   if stop_before_pass3 {
     return CheckedPackage::{ pkg: pkg, tc: tc, diagnostics: tc.diagnostics }
   }
   tc_check_pass3_and_finish(pkg, tc, check_file, is_stub, skip_const_plan, plan_out, const_spans, cached_peff, generic_decls_only, false,
-    defer_post_p3=defer_post_p3, post_diag_cuts=post_diag_cuts)
+    defer_post_p3=defer_post_p3, post_diag_cuts=post_diag_cuts, force_verify_alias=force_verify_alias)
 }
 
 ///|
@@ -7878,45 +7881,121 @@ pub fn tc_finish_post_p3_serial(
 }
 
 ///|
-fn tc_has_verify_mut_local(tc : TypeChecker) -> Bool {
-  for k in tc.fns.keys() {
-    match tc.fns.get(k) { Some(f) if fn_has_verify_mut(f.decl) => return true; _ => () }
+fn alias_add_callable(
+  names : Map[String, Int],
+  defaults : Array[(String, Bool, Array[Param])],
+  name : String,
+  params : Array[Param],
+  always : Bool,
+  has_bounds : Bool,
+) -> Unit {
+  if always || params_have_move(params) {
+    names.set(name, 1)
+  } else {
+    for p in params {
+      if p.default_expr is Some(_) {
+        defaults.push((name, has_bounds, params))
+        return
+      }
+    }
   }
-  for k in tc.methods.keys() {
-    match tc.methods.get(k) { Some(f) if fn_has_verify_mut(f.decl) => return true; _ => () }
+}
+
+///|
+fn tc_collect_alias_call_names(tc : TypeChecker, pkg : Package) -> Unit {
+  let names = tc.alias_call_names
+  let defaults : Array[(String, Bool, Array[Param])] = []
+  // Seed imports before closing over local defaults: a default can call into
+  // another package, including through a public re-export.
+  for key in tc.all_imported_pkgs.keys() {
+    if tc.all_imported_pkgs.get(key) is Some(imported) {
+      let dep_names = imported.tc.alias_call_names
+      for name in dep_names.keys() {
+        if dep_names.get(name) is Some(kind) && (kind == 1 || !names.contains(name)) {
+          names.set(name, kind)
+        }
+      }
+    }
+  }
+  for file in pkg.files {
+    for reexport in file.uses { names.set(reexport.export_name, 1) }
+  }
+  for key in tc.fns.keys() {
+    if tc.fns.get(key) is Some(fi) {
+      let fd = fi.decl
+      let verify_mut = fn_has_verify_mut(fd)
+      tc.has_verify_mut_decl = tc.has_verify_mut_decl || verify_mut
+      alias_add_callable(names, defaults, fd.name, fd.params, verify_mut, fd.type_bounds.length() > 0)
+    }
+  }
+  for key in tc.methods.keys() {
+    if tc.methods.get(key) is Some(fi) {
+      let fd = fi.decl
+      let verify_mut = fn_has_verify_mut(fd)
+      tc.has_verify_mut_decl = tc.has_verify_mut_decl || verify_mut
+      alias_add_callable(names, defaults, fd.name, fd.params, verify_mut, fd.type_bounds.length() > 0)
+    }
   }
   for target in tc.impls_by_target.keys() {
-    match tc.impls_by_target.get(target) {
-      Some(keys) => {
-        for k in keys {
-          match tc.impls.get(k) {
-            Some(ii) => {
-              for m in ii.method_names {
-                match ii.methods.get(m) { Some(f) if fn_has_verify_mut(f.decl) => return true; _ => () }
-              }
+    if tc.impls_by_target.get(target) is Some(keys) {
+      for key in keys {
+        if tc.impls.get(key) is Some(ii) {
+          for name in ii.method_names {
+            if ii.methods.get(name) is Some(fi) {
+              let fd = fi.decl
+              let has_bounds = fd.type_bounds.length() > 0 || ii.decl.type_bounds.length() > 0
+              let verify_mut = fn_has_verify_mut(fd)
+              tc.has_verify_mut_decl = tc.has_verify_mut_decl || verify_mut
+              alias_add_callable(names, defaults, fd.name, fd.params, verify_mut, has_bounds)
             }
-            None => ()
           }
         }
       }
-      None => ()
     }
   }
-  for k in tc.traits.keys() {
-    match tc.traits.get(k) {
-      Some(t) => { for m in t.decl.methods { if params_have_mut(m.params) { return true } } }
-      None => ()
+  for key in tc.extern_fns.keys() {
+    if tc.extern_fns.get(key) is Some(ei) {
+      alias_add_callable(names, defaults, ei.decl.name, ei.decl.params, false, false)
     }
   }
-  false
+  for key in tc.traits.keys() {
+    if tc.traits.get(key) is Some(ti) {
+      for method in ti.decl.methods {
+        let has_mut = params_have_mut(method.params)
+        tc.has_verify_mut_decl = tc.has_verify_mut_decl || has_mut
+        if params_have_move(method.params) {
+          names.set(method.name, 1)
+        } else if has_mut && !names.contains(method.name) {
+          names.set(method.name, 2)
+        }
+      }
+    }
+  }
+  let mut changed = true
+  while changed {
+    changed = false
+    for entry in defaults {
+      let (name, has_bounds, params) = entry
+      if !alias_name_triggers(names, name, false) {
+        for p in params {
+          if p.default_expr is Some(e) &&
+            (expr_has_move(e) || expr_calls_alias_name(names, e, has_bounds)) {
+            names.set(name, 1)
+            changed = true
+            break
+          }
+        }
+      }
+    }
+  }
 }
 
 ///|
 fn tc_needs_verify_alias_tracking(tc : TypeChecker) -> Bool {
-  if tc_has_verify_mut_local(tc) { return true }
+  if tc.has_verify_mut_decl { return true }
   for k in tc.all_imported_pkgs.keys() {
     match tc.all_imported_pkgs.get(k) {
-      Some(ipkg) if tc_has_verify_mut_local(ipkg.tc) => return true
+      Some(ipkg) if ipkg.tc.has_verify_mut_decl => return true
       _ => ()
     }
   }
@@ -7948,6 +8027,7 @@ fn tc_check_pass3_and_finish(
   par_worker : Bool,
   defer_post_p3~ : Bool = false,
   post_diag_cuts~ : Array[Int] = [],
+  force_verify_alias~ : Bool = false,
 ) -> CheckedPackage {
   // Pass 3: type-check function bodies and constant initializers
   tc.in_pass3 = true
@@ -8091,7 +8171,8 @@ fn tc_check_pass3_and_finish(
                 pi = pi + 1
               }
               let body_has_move = f.has_move_or_spawn && (stmts_has_move(fd.body) || params_have_move(fd.params))
-              env.track_verify_alias = track_verify_alias && !env.in_verify
+              env.track_verify_alias = track_verify_alias && !env.in_verify &&
+                (force_verify_alias || body_has_move || stmts_call_alias_name(tc.alias_call_names, fd.body, env.type_bounds.length() > 0))
               env.track_unique = body_has_move || env.track_verify_alias
               env.in_unsafe = fd.is_unsafe
               if tc.collect_unsafe_sites && fd.is_unsafe {
@@ -8247,7 +8328,8 @@ fn tc_check_pass3_and_finish(
                   )
                 }
                 let ed_has_move = if f.has_move_or_spawn { stmts_has_move(ed.body) } else { false }
-                env.track_verify_alias = track_verify_alias && !env.in_verify
+                env.track_verify_alias = track_verify_alias && !env.in_verify &&
+                  (force_verify_alias || ed_has_move || stmts_call_alias_name(tc.alias_call_names, ed.body, env.type_bounds.length() > 0))
                 env.track_unique = ed_has_move || env.track_verify_alias
                 env.in_unsafe = ed.is_unsafe
                 if tc.collect_unsafe_sites && ed.is_unsafe {
@@ -8402,7 +8484,8 @@ fn tc_check_pass3_and_finish(
                       pi = pi + 1
                     }
                     let md_has_move = f.has_move_or_spawn && (stmts_has_move(md.body) || params_have_move(md.params))
-                    env.track_verify_alias = track_verify_alias && !env.in_verify
+                    env.track_verify_alias = track_verify_alias && !env.in_verify &&
+                      (force_verify_alias || md_has_move || stmts_call_alias_name(tc.alias_call_names, md.body, env.type_bounds.length() > 0))
                     env.track_unique = md_has_move || env.track_verify_alias
                     env.in_unsafe = md.is_unsafe
                     if tc.collect_unsafe_sites && md.is_unsafe {
@@ -8490,7 +8573,8 @@ fn tc_check_pass3_and_finish(
             let _ = check_weak_stays_local(tc, cty, cd.span, "top-level `" + cd.name + "` is visible to every thread")
           }
           let cd_has_move = if f.has_move_or_spawn { expr_has_move(cd.value) } else { false }
-          env.track_verify_alias = track_verify_alias && !env.in_verify
+          env.track_verify_alias = track_verify_alias && !env.in_verify &&
+            (force_verify_alias || cd_has_move || expr_calls_alias_name(tc.alias_call_names, cd.value, env.type_bounds.length() > 0))
           env.track_unique = cd_has_move || env.track_verify_alias
           tc.embed_let_call = if cd.is_thread_local { span_new("", 0, 0) } else { embed_let_call_span(cd.value) }
           let embed_reqs0 = tc.embed_reqs.length()
@@ -8537,7 +8621,8 @@ fn tc_check_pass3_and_finish(
             tc.pir_checked_fns.set(span_idx_intern_base(tc.span_idx, td.span), true)
           }
           let td_has_move = if f.has_move_or_spawn { stmts_has_move(td.body) } else { false }
-          env.track_verify_alias = track_verify_alias && !env.in_verify
+          env.track_verify_alias = track_verify_alias && !env.in_verify &&
+            (force_verify_alias || td_has_move || stmts_call_alias_name(tc.alias_call_names, td.body, env.type_bounds.length() > 0))
           env.track_unique = td_has_move || env.track_verify_alias
           let _ = check_stmts_ex(tc, env, td.body, None, false)
           if td_has_move {
@@ -8559,6 +8644,8 @@ fn tc_check_pass3_and_finish(
     }
     fi = fi + 1
   }
+  assert(tc.empty_arg_flags.length() == 0)
+  assert(tc.empty_arg_indices.length() == 0)
   tc.unsafe_check = UnsafeDeny
   tc.forbid_unsafe = false
   tc.unsafe_blocks = Map([])

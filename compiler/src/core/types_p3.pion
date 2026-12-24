@@ -7706,6 +7706,93 @@ fn expr_has_move(e : Expr) -> Bool {
 }
 
 ///|
+fn alias_name_triggers(names : Map[String, Int], name : String, has_bounds : Bool) -> Bool {
+  match names.get(name) {
+    Some(kind) => kind == 1 || has_bounds && kind == 2
+    None => false
+  }
+}
+
+///|
+fn stmts_call_alias_name(names : Map[String, Int], body : Array[Stmt], has_bounds : Bool) -> Bool {
+  for stmt in body {
+    if stmt_calls_alias_name(names, stmt, has_bounds) { return true }
+  }
+  false
+}
+
+///|
+fn stmt_calls_alias_name(names : Map[String, Int], stmt : Stmt, has_bounds : Bool) -> Bool {
+  match stmt {
+    SLet(_, _, _, e, _) | SLetTuple(_, _, e, _) | SExpr(e, _) => expr_calls_alias_name(names, e, has_bounds)
+    SAssign(l, r, _) | SCompoundAssign(_, l, r, _) | SDebugAssert(l, r, _) =>
+      expr_calls_alias_name(names, l, has_bounds) || expr_calls_alias_name(names, r, has_bounds)
+    SGuard(c, body, _) | SWhile(c, body, _) =>
+      expr_calls_alias_name(names, c, has_bounds) || stmts_call_alias_name(names, body, has_bounds)
+    SBenchLoop(body, _) => stmts_call_alias_name(names, body, has_bounds)
+    SFor(init, cond, step, body, _) =>
+      stmt_calls_alias_name(names, init, has_bounds) || expr_calls_alias_name(names, cond, has_bounds) ||
+      stmt_calls_alias_name(names, step, has_bounds) || stmts_call_alias_name(names, body, has_bounds)
+    SForRange(_, lo, hi, _, body, _) =>
+      expr_calls_alias_name(names, lo, has_bounds) || expr_calls_alias_name(names, hi, has_bounds) ||
+      stmts_call_alias_name(names, body, has_bounds)
+    SForIn(_, _, iter, body, _) =>
+      expr_calls_alias_name(names, iter, has_bounds) || stmts_call_alias_name(names, body, has_bounds)
+    SReturn(Some(e), _) => expr_calls_alias_name(names, e, has_bounds)
+    SReturn(None, _) | SBreak(_) | SContinue(_) => false
+  }
+}
+
+///|
+fn exprs_call_alias_name(names : Map[String, Int], exprs : Array[Expr], has_bounds : Bool) -> Bool {
+  for e in exprs {
+    if expr_calls_alias_name(names, e, has_bounds) { return true }
+  }
+  false
+}
+
+///|
+fn expr_calls_alias_name(names : Map[String, Int], e : Expr, has_bounds : Bool) -> Bool {
+  match e {
+    EInt(_, _) | EInt64(_, _) | EUInt(_, _) | EUInt64(_, _) | EDouble(_, _) | EFloat(_, _)
+    | EBool(_, _) | EByte(_, _) | EChar(_, _) | EString(_, _) | EIdent(_, _) | EPath(_, _, _) | EUnit(_) => false
+    ECall(callee, args, _) =>
+      (match callee {
+        EIdent(name, _) | EPath(_, name, _) => alias_name_triggers(names, name, has_bounds)
+        _ => true
+      }) || exprs_call_alias_name(names, args, has_bounds)
+    EMethodCall(recv, name, args, _) =>
+      alias_name_triggers(names, name, has_bounds) || expr_calls_alias_name(names, recv, has_bounds) ||
+      exprs_call_alias_name(names, args, has_bounds)
+    EMove(x, _) | EUnary(_, x, _) | EField(x, _, _) | EIs(x, _, _) | EAs(x, _, _)
+    | ETry(x, _) | ENamedArg(_, _, x, _) | EMutArg(x, _) => expr_calls_alias_name(names, x, has_bounds)
+    EBinary(_, l, r, _) | EIndex(l, r, _) | EScope(l, r, _) | ESpawn(l, r, _) =>
+      expr_calls_alias_name(names, l, has_bounds) || expr_calls_alias_name(names, r, has_bounds)
+    EDotVariant(_, args, _) | EArrayLit(args, _) | ETuple(args, _) | EInterp(args, _) =>
+      exprs_call_alias_name(names, args, has_bounds)
+    EStructLit(_, spread, fields, _) => {
+      if spread is Some(x) && expr_calls_alias_name(names, x, has_bounds) { return true }
+      for field in fields {
+        if expr_calls_alias_name(names, field.value, has_bounds) { return true }
+      }
+      false
+    }
+    EBlock(body, _) | EClosure(_, _, body, _) => stmts_call_alias_name(names, body, has_bounds)
+    EIf(cond, yes, no, _) =>
+      expr_calls_alias_name(names, cond, has_bounds) || stmts_call_alias_name(names, yes, has_bounds) ||
+      (no is Some(x) && expr_calls_alias_name(names, x, has_bounds))
+    EMatch(scrutinee, arms, _) => {
+      if expr_calls_alias_name(names, scrutinee, has_bounds) { return true }
+      for arm in arms {
+        if (arm.guard_expr is Some(guard_expr) && expr_calls_alias_name(names, guard_expr, has_bounds)) ||
+          expr_calls_alias_name(names, arm.body, has_bounds) { return true }
+      }
+      false
+    }
+  }
+}
+
+///|
 fn tc_check_moves_fn_decl(
   tc : TypeChecker,
   params : Array[Param],
@@ -7855,10 +7942,10 @@ fn check_fn_call(
     }
   }
   let mut resolved_args = args
-  let mut missing_flags : Array[Bool] = []
-  let mut default_flags : Array[Bool] = []
-  let mut raw_indices : Array[Int] = []
-  let mut opt_wrapped_flags : Array[Bool] = []
+  let mut missing_flags = tc.empty_arg_flags
+  let mut default_flags = tc.empty_arg_flags
+  let mut raw_indices = tc.empty_arg_indices
+  let mut opt_wrapped_flags = tc.empty_arg_flags
   if use_named {
     let res = resolve_call_args_impl(
       Some(tc),
@@ -9301,16 +9388,13 @@ struct CheckBinaryFrame {
 fn check_binary_chain(
   tc : TypeChecker,
   env : Env,
-  root_op : String,
-  root_lhs : Expr,
-  root_rhs : Expr,
-  root_sp : Span,
+  root : Expr,
   root_expected : Option[Ty],
 ) -> Ty {
-  // state 0: waiting for lhs; state 1: waiting for rhs;
-  // state 2: under-specified `==`/`!=` waiting for rhs type hint first; state 3: waiting for lhs
+  // state 0: waiting for lhs; state 1: waiting for rhs; state 2: under-specified
+  // `==`/`!=` waiting for rhs type hint first; state 3: waiting for lhs
   let frames : Array[CheckBinaryFrame] = []
-  let mut cur : Expr = EBinary(root_op, root_lhs, root_rhs, root_sp)
+  let mut cur = root
   let mut cur_exp : Option[Ty] = root_expected
   let mut has_val = false
   let mut cur_ty : Ty = TError
@@ -10411,12 +10495,10 @@ fn expr_is_known_pure_send(tc : TypeChecker, env : Env, e : Expr) -> Bool {
 }
 
 ///|
-fn uniq_snapshot_active(env : Env) -> (Array[VarBinding], Array[Bool]) {
+fn uniq_snapshot_active(env : Env) -> Option[(Array[VarBinding], Array[Bool])] {
+  if !env.track_unique { return None }
   let bs : Array[VarBinding] = []
   let inv : Array[Bool] = []
-  if !env.track_unique {
-    return (bs, inv)
-  }
   let binds = env.sc.binds
   let mut si = 0
   while si < binds.length() {
@@ -10427,11 +10509,15 @@ fn uniq_snapshot_active(env : Env) -> (Array[VarBinding], Array[Bool]) {
     }
     si = si + 1
   }
-  (bs, inv)
+  if bs.length() == 0 { None } else { Some((bs, inv)) }
 }
 
 ///|
-fn uniq_branch_record_and_restore(bs : Array[VarBinding], inv : Array[Bool], restore : Bool) -> Unit {
+fn uniq_branch_record_and_restore(snapshot : Option[(Array[VarBinding], Array[Bool])], restore : Bool) -> Unit {
+  let (bs, inv) = match snapshot {
+    Some(value) => value
+    None => return
+  }
   let mut i = 0
   while i < bs.length() {
     if !bs[i].is_unique {
@@ -10445,7 +10531,11 @@ fn uniq_branch_record_and_restore(bs : Array[VarBinding], inv : Array[Bool], res
 }
 
 ///|
-fn uniq_branch_commit(bs : Array[VarBinding], inv : Array[Bool]) -> Unit {
+fn uniq_branch_commit(snapshot : Option[(Array[VarBinding], Array[Bool])]) -> Unit {
+  let (bs, inv) = match snapshot {
+    Some(value) => value
+    None => return
+  }
   let mut i = 0
   while i < bs.length() {
     if inv[i] {
@@ -12758,8 +12848,7 @@ fn loop_enter_flat_unique(
   step : Option[Stmt],
   body : Array[Stmt],
   shadowed : Array[String],
-) -> Array[Int] {
-  if !env.track_verify_alias { return [] }
+) -> Option[Array[Int]] {
   let added : Array[Int] = []
   let tc_opt = Some(tc)
   let known_tys : Map[String, Ty] = Map([])
@@ -12796,11 +12885,15 @@ fn loop_enter_flat_unique(
       None => ()
     }
   }
-  added
+  if added.length() == 0 { None } else { Some(added) }
 }
 
 ///|
-fn loop_exit_flat_unique(env : Env, added : Array[Int]) -> Unit {
+fn loop_exit_flat_unique(env : Env, preserved : Option[Array[Int]]) -> Unit {
+  let added = match preserved {
+    Some(slots) => slots
+    None => return
+  }
   for slot in added {
     env.loop_preserved_unique.remove(slot)
     if slot >= 0 && slot < env.sc.binds.length() {
@@ -13782,8 +13875,7 @@ fn check_expr_inner(
     EDotVariant(vname, args, sp) => check_dot_variant_expr(tc, env, vname, args, sp, expected)
     EMove(inner, sp) => check_move_expr(tc, env, inner, sp, expected)
     EUnary(op, inner, sp) => check_unary_expr(tc, env, op, inner, sp, expected)
-    EBinary(op, lhs, rhs, sp) =>
-      check_binary_chain(tc, env, op, lhs, rhs, sp, expected)
+    EBinary(_, _, _, _) => check_binary_chain(tc, env, expr, expected)
     ECall(callee, args, sp) => check_call_expr(tc, env, expr, callee, args, sp, expected)
     EField(obj, field_name, sp) => check_field_expr(tc, env, obj, field_name, sp)
     EMethodCall(obj, method_name, args, sp) =>
