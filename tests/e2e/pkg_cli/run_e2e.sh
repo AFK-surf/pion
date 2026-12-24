@@ -1202,8 +1202,8 @@ OUT=$(PION_CACHE_DIR="$C_SP" "$PIONC" run --locked --offline "$W/sp_app2")
 grep -qx 'sub:packages/a' "$SP1.ro" || fail "incremental merge dropped sub:packages/a from $SP1.ro"
 grep -qx 'sub:packages/b' "$SP1.ro" || fail "incremental merge missing sub:packages/b in $SP1.ro"
 
-# 3. Verified native C-link packages (header-transitive ../ include & #import ../) land in sparse/<rev>
-#    with exact ccommon/add.h, exclude packages/unused, never create checkouts/<rev>, and merge cleanly
+# 3. Native C-link packages (header-transitive ../ include & #import ../) land in sparse/<rev>
+#    with ccommon/add.h, leave out packages/unused, never create checkouts/<rev>, and merge cleanly
 #    with pure-Pion packages/a at the same rev (preserving .gitattributes CRLF bytes)!
 mkdir -p "$W/sp_cnative/src" "$W/sp_cimport/src"
 cat > "$W/sp_cnative/pion.toml" <<TOML
@@ -1228,10 +1228,10 @@ C_CNAT="$W/cache_cnative"
 OUT=$(PION_CACHE_DIR="$C_CNAT" "$PIONC" run "$W/sp_cnative")
 [ "$OUT" = "18" ] || fail "cnative sparse expected 18, got: $OUT"
 SP_CNAT="$C_CNAT/git/sparse/$REV1"
-[ ! -e "$C_CNAT/git/checkouts/$REV1" ] || fail "verified cnative must not create checkouts/<rev>"
+[ ! -e "$C_CNAT/git/checkouts/$REV1" ] || fail "cnative must not create checkouts/<rev>"
 [ -f "$SP_CNAT/packages/cnative/pion.toml" ] || fail "cnative sparse missing packages/cnative"
 [ -f "$SP_CNAT/packages/ccommon/add.h" ] || fail "cnative sparse missing transitive packages/ccommon/add.h"
-[ ! -e "$SP_CNAT/packages/unused" ] || fail "cnative sparse leaked packages/unused"
+[ ! -e "$SP_CNAT/packages/unused/pion.toml" ] || fail "cnative sparse leaked packages/unused"
 [ -f "$SP_CNAT/.gitattributes" ] || fail "cnative sparse missing root .gitattributes"
 grep -qx 'sub:packages/cnative' "$SP_CNAT.ro" || fail "expected sub:packages/cnative in $SP_CNAT.ro, got: $(cat "$SP_CNAT.ro")"
 # Incremental same-rev merge: pure-Pion packages/a onto cnative sparse checkout (--locked --offline)
@@ -1265,7 +1265,7 @@ OUT=$(PION_CACHE_DIR="$C_CNAT" "$PIONC" run --locked --offline "$W/sp_cnat_merge
 [ "$OUT" = "17" ] || fail "incremental merge a onto cnative expected 17, got: $OUT"
 [ ! -e "$C_CNAT/git/checkouts/$REV1" ] || fail "incremental merge promoted cnative to checkouts/<rev>"
 [ -f "$SP_CNAT/packages/ccommon/add.h" ] || fail "incremental merge disturbed packages/ccommon/add.h"
-[ ! -e "$SP_CNAT/packages/unused" ] || fail "incremental merge leaked packages/unused"
+[ ! -e "$SP_CNAT/packages/unused/pion.toml" ] || fail "incremental merge leaked packages/unused"
 grep -qx 'sub:packages/cnative' "$SP_CNAT.ro" || fail "incremental merge dropped sub:packages/cnative"
 grep -qx 'sub:packages/a' "$SP_CNAT.ro" || fail "incremental merge missing sub:packages/a"
 python3 -c 'import sys; b=open(sys.argv[1],"rb").read(); assert b==b"line1\r\nline2\r\n", repr(b)' "$SP_CNAT/packages/a/sample.data" \
@@ -1293,472 +1293,234 @@ C_CIMP="$W/cache_cimport"
 OUT=$(PION_CACHE_DIR="$C_CIMP" "$PIONC" run "$W/sp_cimport")
 [ "$OUT" = "19" ] || fail "cimport sparse expected 19, got: $OUT"
 SP_CIMP="$C_CIMP/git/sparse/$REV1"
-[ ! -e "$C_CIMP/git/checkouts/$REV1" ] || fail "verified cimport must not create checkouts/<rev>"
+[ ! -e "$C_CIMP/git/checkouts/$REV1" ] || fail "cimport must not create checkouts/<rev>"
 [ -f "$SP_CIMP/packages/ccommon/add.h" ] || fail "cimport sparse missing packages/ccommon/add.h"
-[ ! -e "$SP_CIMP/packages/unused" ] || fail "cimport sparse leaked packages/unused"
+[ ! -e "$SP_CIMP/packages/unused/pion.toml" ] || fail "cimport sparse leaked packages/unused"
 grep -qx 'sub:packages/cimport' "$SP_CIMP.ro" || fail "expected sub:packages/cimport in $SP_CIMP.ro"
 
-# 3b. Native sparse self-contained + apostrophe + fail-closed adversarial matrix
-FCREPO="$W/fc_mono"
-mkdir -p "$FCREPO/packages/unused/src" "$FCREPO/packages/ccommon" "$FCREPO/packages/symcommon" \
-  "$FCREPO/packages/cnatself/src" "$FCREPO/packages/cnatself/native" "$FCREPO/packages/cnatself/compat" \
-  "$FCREPO/packages/capos/src" "$FCREPO/packages/capos/native" \
-  "$FCREPO/packages/c_wide_char_ok/src" "$FCREPO/packages/c_wide_char_ok/native" \
-  "$FCREPO/packages/fc_rawstr/src" "$FCREPO/packages/fc_rawstr/native" \
-  "$FCREPO/packages/fc_c11_rawstr_macro/src" "$FCREPO/packages/fc_c11_rawstr_macro/native" \
-  "$FCREPO/packages/fc_bslash_ff/src" "$FCREPO/packages/fc_bslash_ff/native" \
-  "$FCREPO/packages/fc_ucn/src" "$FCREPO/packages/fc_ucn/native" \
-  "$FCREPO/packages/fc_rawstr_bad/src" "$FCREPO/packages/fc_rawstr_bad/native" \
-  "$FCREPO/packages/fc_rawstr_splice/src" "$FCREPO/packages/fc_rawstr_splice/native" \
-  "$FCREPO/packages/fc_rawstr_split_prefix/src" "$FCREPO/packages/fc_rawstr_split_prefix/native" \
-  "$FCREPO/packages/c_numsep_ok/src" "$FCREPO/packages/c_numsep_ok/native" \
-  "$FCREPO/packages/a/b/pkg/src" "$FCREPO/packages/a/b/pkg/native" \
-  "$FCREPO/packages/fc_macro/src" "$FCREPO/packages/fc_macro/native" \
-  "$FCREPO/packages/fc_def_has_inc/src" "$FCREPO/packages/fc_def_has_inc/native" \
-  "$FCREPO/packages/fc_paste/src" "$FCREPO/packages/fc_paste/native" \
-  "$FCREPO/packages/fc_digraph_paste/src" "$FCREPO/packages/fc_digraph_paste/native" \
-  "$FCREPO/packages/fc_if_apos_has_inc/src" "$FCREPO/packages/fc_if_apos_has_inc/native" \
-  "$FCREPO/packages/fc_numsep_has_inc/src" "$FCREPO/packages/fc_numsep_has_inc/native" \
-  "$FCREPO/packages/fc_cc_wp/src" "$FCREPO/packages/fc_cc_wp/native" \
-  "$FCREPO/packages/fc_cc_isys/src" "$FCREPO/packages/fc_cc_isys/native" \
-  "$FCREPO/packages/fc_sep_I/src" "$FCREPO/packages/fc_sep_I/native" \
-  "$FCREPO/packages/fc_slash_I/src" "$FCREPO/packages/fc_slash_I/native" \
-  "$FCREPO/packages/fc_objects/src" "$FCREPO/packages/fc_objects/native" \
-  "$FCREPO/packages/fc_rc/src" "$FCREPO/packages/fc_rc/native" \
-  "$FCREPO/packages/fc_search/src" "$FCREPO/packages/fc_search/native" \
-  "$FCREPO/packages/fc_rpath/src" "$FCREPO/packages/fc_rpath/native" \
-  "$FCREPO/packages/fc_lflag/src" "$FCREPO/packages/fc_lflag/native" \
-  "$FCREPO/packages/fc_inc_next/src" "$FCREPO/packages/fc_inc_next/native" \
-  "$FCREPO/packages/fc_has_inc/src" "$FCREPO/packages/fc_has_inc/native" \
-  "$FCREPO/packages/fc_trigraph/src" "$FCREPO/packages/fc_trigraph/native" \
-  "$FCREPO/packages/fc_escape/src" "$FCREPO/packages/fc_escape/native" \
-  "$FCREPO/packages/fc_inner_dd/src" "$FCREPO/packages/fc_inner_dd/native" \
-  "$FCREPO/packages/fc_case/src" "$FCREPO/packages/fc_case/native" "$FCREPO/packages/fc_case/inc" \
-  "$FCREPO/packages/extinc" "$FCREPO/packages/fc_ext_case/src" "$FCREPO/packages/fc_ext_case/native" \
-  "$FCREPO/packages/badinc" "$FCREPO/packages/c_ext_inc_toml/src" "$FCREPO/packages/c_ext_inc_toml/native" \
-  "$FCREPO/packages/fc_sym_hdr/src" "$FCREPO/packages/fc_sym_hdr/native" \
-  "$FCREPO/packages/fc_sym_anc/src" "$FCREPO/packages/fc_sym_anc/native" \
-  "$FCREPO/packages/fc_digraph/src" "$FCREPO/packages/fc_digraph/native" \
-  "$FCREPO/packages/fc_asm/src" "$FCREPO/packages/fc_asm/native"
-printf '[package]\nname = "unused"\nversion = "0.1.0"\n' > "$FCREPO/packages/unused/pion.toml"
-printf 'pub fn u() -> Int { 0 }\n' > "$FCREPO/packages/unused/src/lib.pion"
-cat > "$FCREPO/packages/ccommon/add.h" <<'H'
-#pragma once
-#include <stdint.h>
-static inline int64_t ccommon_add(int64_t x) { return x + 7; }
-H
-
-# Self-contained native sparse package: -Icompat, -I/usr/include, -O2, -D, non-.h include, -Wl,/SUBSYSTEM:CONSOLE
-cat > "$FCREPO/packages/cnatself/pion.toml" <<'TOML'
-[package]
-name = "cnatself"
-version = "0.1.0"
-
-[link]
-c_sources = ["native/self.c"]
-cc_flags = ["-O2", "-Icompat", "-DCNAT_BONUS=5"]
-
-[link.linux]
-cc_flags = ["-I/usr/include"]
-
-[link.windows]
-cc_flags = ["-O2", "-D_CRT_SECURE_NO_WARNINGS"]
-flags = ["-Wl,/SUBSYSTEM:CONSOLE"]
-TOML
-cat > "$FCREPO/packages/cnatself/compat/shader.sl" <<'SL'
-#define SHADER_VAL 3
-SL
-cat > "$FCREPO/packages/cnatself/compat/cfg.h" <<'H'
-#pragma once
-#include "shader.sl"
-H
-cat > "$FCREPO/packages/cnatself/native/self.c" <<'C'
-#include <stdint.h>
-#include <cfg.h>
-int64_t cnatself_val_c(int64_t x) { return x + CNAT_BONUS + SHADER_VAL; }
-C
-cat > "$FCREPO/packages/cnatself/src/lib.pion" <<'PION'
-extern "C" fn cnatself_val_c(x : Int) -> Int
-pub fn pkg_val() -> Int { unsafe { cnatself_val_c(10) } }
-PION
-
-# Apostrophe inside #if 0 followed by real #include "../../ccommon/add.h"
-cat > "$FCREPO/packages/capos/pion.toml" <<'TOML'
-[package]
-name = "capos"
-version = "0.1.0"
-
-[link]
-c_sources = ["native/apos.c"]
-TOML
-cat > "$FCREPO/packages/capos/native/apos.c" <<'C'
-#if 0
-don't let this apostrophe swallow the next include
+# 3b. Next to native code a sparse checkout holds every file and directory of the commit but Pion sources
+#     and manifests of other packages: whatever C, an assembler or a linker looks up, it finds the same.
+NATREPO="$W/nat_mono"
+mkdir -p "$NATREPO/pk/shared/a" "$NATREPO/pk/onlypion/src" "$NATREPO/tools"
+printf '#define FLAG 1\n' > "$NATREPO/pk/shared/flag.h"
+printf '\007' > "$NATREPO/pk/shared/blob.bin"
+printf '*.txt text eol=crlf\n' > "$NATREPO/pk/shared/.gitattributes"
+printf 'one\ntwo\n' > "$NATREPO/pk/shared/with space.txt"
+printf 'pub fn u() -> Int { 0 }\n' > "$NATREPO/pk/onlypion/src/lib.pion"
+printf '[package]\nname = "onlypion"\nversion = "0.1.0"\n' > "$NATREPO/pk/onlypion/pion.toml"
+printf '#!/bin/sh\n' > "$NATREPO/tools/run.sh"
+nat_pkg() { # nat_pkg <name> <manifest text>, C source on stdin
+  mkdir -p "$NATREPO/pk/$1/src" "$NATREPO/pk/$1/n"
+  printf '[package]\nname = "%s"\nversion = "0.1.0"\n%b\n' "$1" "$2" > "$NATREPO/pk/$1/pion.toml"
+  cat > "$NATREPO/pk/$1/n/f.c"
+  printf 'pub fn pkg_val() -> Int { 1 }\n' > "$NATREPO/pk/$1/src/lib.pion"
+}
+nat_c_pkg() { # the same with n/f.c compiled, defining <name>_c
+  nat_pkg "$1" "[link]\nc_sources = [\"n/f.c\"]\ncc_flags = [$2]"
+  printf 'extern "C" fn %s_c() -> Int\npub fn pkg_val() -> Int { unsafe { %s_c() } }\n' "$1" "$1" > "$NATREPO/pk/$1/src/lib.pion"
+}
+nat_c_pkg n_c89 '"-std=c89"' <<'C'
+#if 4 //**/ 2 && __has_include("../../shared/flag.h")
+long long n_c89_c(void) { return 1; }
+#else
+long long n_c89_c(void) { return 0; }
 #endif
-#include "../../ccommon/add.h"
-int64_t capos_val_c(int64_t x) { return ccommon_add(x); }
 C
-cat > "$FCREPO/packages/capos/src/lib.pion" <<'PION'
-extern "C" fn capos_val_c(x : Int) -> Int
-pub fn pkg_val() -> Int { unsafe { capos_val_c(13) } }
-PION
-
-# Prefixed wide char literal `L'"'` must stay sparse (protects updater_sys_win.c)
-cat > "$FCREPO/packages/c_wide_char_ok/pion.toml" <<'TOML'
-[package]
-name = "c_wide_char_ok"
-version = "0.1.0"
-
-[link]
-c_sources = ["native/wc.c"]
-TOML
-cat > "$FCREPO/packages/c_wide_char_ok/native/wc.c" <<'C'
-#include <stdint.h>
-int64_t c_wide_char_ok_c(int64_t x) {
-  const int dq = (int)L'"';
-  return x + (dq == 34 ? 7 : 0);
-}
-C
-cat > "$FCREPO/packages/c_wide_char_ok/src/lib.pion" <<'PION'
-extern "C" fn c_wide_char_ok_c(x : Int) -> Int
-pub fn pkg_val() -> Int { unsafe { c_wide_char_ok_c(10) } }
-PION
-
-# Prefixed C++ raw string prefix (`u8R"`) must fail closed to full checkout
-cat > "$FCREPO/packages/fc_rawstr/pion.toml" <<'TOML'
-[package]
-name = "fc_rawstr"
-version = "0.1.0"
-
-[link]
-c_sources = ["native/f.cpp"]
-TOML
-cat > "$FCREPO/packages/fc_rawstr/native/f.cpp" <<'CPP'
-const auto raw_s = u8R"(
-/*
-)";
-const wchar_t dq = L'"';
-#include "../../ccommon/add.h"
-// */
-extern "C" int64_t fc_rawstr_c(int64_t x) { return ccommon_add(x); }
-CPP
-cat > "$FCREPO/packages/fc_rawstr/src/lib.pion" <<'PION'
-extern "C" fn fc_rawstr_c(x : Int) -> Int
-pub fn pkg_val() -> Int { unsafe { fc_rawstr_c(10) } }
-PION
-
-# C11 macro named `R` followed by `R"(";` must fail closed (no C vs C++ raw-string divergence)
-cat > "$FCREPO/packages/fc_c11_rawstr_macro/pion.toml" <<'TOML'
-[package]
-name = "fc_c11_rawstr_macro"
-version = "0.1.0"
-
-[link]
-c_sources = ["native/f.c"]
-TOML
-cat > "$FCREPO/packages/fc_c11_rawstr_macro/native/f.c" <<'C'
-#define R
-const char *left = R"(";
-#include "../../ccommon/add.h"
-const char *right = ")";
-int64_t f(void) { return 0; }
-C
-printf 'pub fn pkg_val() -> Int { 1 }\n' > "$FCREPO/packages/fc_c11_rawstr_macro/src/lib.pion"
-
-# Backslash + form-feed + newline continuation (`\f\n`) must fail closed
-cat > "$FCREPO/packages/fc_bslash_ff/pion.toml" <<'TOML'
-[package]
-name = "fc_bslash_ff"
-version = "0.1.0"
-
-[link]
-c_sources = ["native/f.c"]
-TOML
-printf '#inc\134\014\012lude "../../ccommon/add.h"\nint64_t f(void) { return 0; }\n' > "$FCREPO/packages/fc_bslash_ff/native/f.c"
-printf 'pub fn pkg_val() -> Int { 1 }\n' > "$FCREPO/packages/fc_bslash_ff/src/lib.pion"
-
-# Backslash / UCN outside comments and literals must fail closed
-cat > "$FCREPO/packages/fc_ucn/pion.toml" <<'TOML'
-[package]
-name = "fc_ucn"
-version = "0.1.0"
-
-[link]
-c_sources = ["native/f.c"]
-TOML
-cat > "$FCREPO/packages/fc_ucn/native/f.c" <<'C'
-#if __has_\u0069nclude("../config.h")
+nat_c_pkg n_paste '' <<'C'
+#define S_defined
+#define CALL(x) S_##x ("../../shared/flag.h")
+#if CALL(defined __has_include)
+long long n_paste_c(void) { return 1; }
+#else
+long long n_paste_c(void) { return 0; }
 #endif
-int64_t f(void) { return 0; }
 C
-printf 'pub fn pkg_val() -> Int { 1 }\n' > "$FCREPO/packages/fc_ucn/src/lib.pion"
-
-# Unclosed prefixed C++ raw string must fail closed to full checkout
-cat > "$FCREPO/packages/fc_rawstr_bad/pion.toml" <<'TOML'
-[package]
-name = "fc_rawstr_bad"
-version = "0.1.0"
-
-[link.windows]
-c_sources = ["native/f.cpp"]
-TOML
-printf 'const auto s = u8R"(oops\n' > "$FCREPO/packages/fc_rawstr_bad/native/f.cpp"
-printf 'pub fn pkg_val() -> Int { 1 }\n' > "$FCREPO/packages/fc_rawstr_bad/src/lib.pion"
-
-# Physical line splice + R" in the same file must fail closed (Phase 2+3 revert boundary)
-cat > "$FCREPO/packages/fc_rawstr_splice/pion.toml" <<'TOML'
-[package]
-name = "fc_rawstr_splice"
-version = "0.1.0"
-
-[link.windows]
-c_sources = ["native/f.cpp"]
-TOML
-printf 'const auto s = R"(text)\\\n";\n' > "$FCREPO/packages/fc_rawstr_splice/native/f.cpp"
-printf 'pub fn pkg_val() -> Int { 1 }\n' > "$FCREPO/packages/fc_rawstr_splice/src/lib.pion"
-
-# Physical line splice constructing R" across lines must fail closed
-cat > "$FCREPO/packages/fc_rawstr_split_prefix/pion.toml" <<'TOML'
-[package]
-name = "fc_rawstr_split_prefix"
-version = "0.1.0"
-
-[link.windows]
-c_sources = ["native/f.cpp"]
-TOML
-printf 'const auto s = R\\\n"(text)\\\n";\n' > "$FCREPO/packages/fc_rawstr_split_prefix/native/f.cpp"
-printf 'pub fn pkg_val() -> Int { 1 }\n' > "$FCREPO/packages/fc_rawstr_split_prefix/src/lib.pion"
-
-# `pp-number` apostrophe digit separator (`1'000`) must fail closed to full checkout
-cat > "$FCREPO/packages/c_numsep_ok/pion.toml" <<'TOML'
-[package]
-name = "c_numsep_ok"
-version = "0.1.0"
-
-[link]
-c_sources = ["native/f.cpp"]
-TOML
-cat > "$FCREPO/packages/c_numsep_ok/native/f.cpp" <<'CPP'
-#include <stdint.h>
-extern "C" int64_t c_numsep_ok_c(int64_t x) {
-  int64_t y = 1'000;
-  int64_t h = 0x1'f;
-  return x + (y - 999) + (h - 30);
+nat_c_pkg n_pragma '' <<'C'
+#pragma GCC dependency "../../shared/flag.h"
+long long n_pragma_c(void) { return 1; }
+C
+nat_c_pkg n_macro '' <<'C'
+#define H "../../shared/flag.h"
+#include H
+long long n_macro_c(void) { return FLAG; }
+C
+# Through a directory that holds nothing but Pion files.
+nat_c_pkg n_walk '' <<'C'
+#if __has_include("../../onlypion/src/../../shared/flag.h")
+long long n_walk_c(void) { return 1; }
+#else
+long long n_walk_c(void) { return 0; }
+#endif
+C
+nat_asm() { # nat_asm <name> <directive>
+  cat <<C
+#define S2(x) #x
+#define S(x) S2(x)
+#define NONE
+__asm__(".data\n.globl " S(__USER_LABEL_PREFIX__) "$1_b\n" S(__USER_LABEL_PREFIX__) "$1_b:\n" $2 " \"../../shared/blob.bin\"\n.text\n");
+extern const unsigned char $1_b[];
+long long $1_c(void) { return $1_b[0]; }
+C
 }
-CPP
-printf 'extern "C" fn c_numsep_ok_c(x : Int) -> Int\npub fn pkg_val() -> Int { unsafe { c_numsep_ok_c(13) } }\n' > "$FCREPO/packages/c_numsep_ok/src/lib.pion"
+nat_asm n_incbin '".incbin"' | nat_c_pkg n_incbin '"-In"'
+nat_asm n_split '".inc" NONE "bin"' | nat_c_pkg n_split '"-In"'
+# Clang for an MSVC target finds the `cfg.h` next to a header further up the include chain.
+nat_c_pkg n_chain '"-Iinc"' <<'C'
+#include "../../shared/a/c.h"
+long long n_chain_c(void) { return CFG; }
+C
+mkdir -p "$NATREPO/pk/n_chain/inc"
+printf '#include "../../n_chain/n/z.h"\n' > "$NATREPO/pk/shared/a/c.h"
+printf '#define CFG 2\n' > "$NATREPO/pk/shared/a/cfg.h"
+printf '#include "cfg.h"\n' > "$NATREPO/pk/n_chain/n/z.h"
+printf '#define CFG 1\n' > "$NATREPO/pk/n_chain/inc/cfg.h"
+# Every manifest field that makes a build read files, on its own, for any platform and for tests only.
+NAT_FIELDS=""
+nat_field() { NAT_FIELDS="$NAT_FIELDS $1"; nat_pkg "$1" "$2" < /dev/null; }
+nat_field f_objects '[link.windows]\nobjects = ["../shared/x.o"]'
+nat_field f_flags '[link.windows]\nflags = ["-Wl,-T,../shared/x.ld"]'
+nat_field f_rc '[link.windows]\nrc_sources = ["n/app.rc"]'
+nat_field f_search '[link.windows]\nsearch_paths = ["../shared"]'
+nat_field f_rpath '[link.windows]\nrpaths = ["$ORIGIN"]'
+nat_field f_cc_flags '[link.windows]\ncc_flags = ["-I../shared"]'
+nat_field f_lib_path '[link.windows]\nlibs = ["../shared/x"]'
+nat_field f_dep '[link.dep.other]\ncc_flags = ["-DX=1"]'
+nat_field f_dep_prebuilt '[link.dep.other]\nprebuilt = "x"'
+nat_field f_prebuilt "[prebuilt.x.amd64_win]\nurl = \"https://example.com/x.tar.xz\"\nsha256 = \"$(printf '%064d' 0)\""
+nat_field f_test '[link.test]\nc_sources = ["n/f.c"]'
+nat_field f_via_dep '[dependencies]\nn_macro = { path = "../n_macro" }'
+nat_field f_link_file '[link.windows]\nlibs = ["m"]\nobjects = ["n/x.o"]'
+# No file is read for these: only the package itself.
+nat_pkg p_plain '' < /dev/null
+nat_pkg p_libs '[link]\nlibs = ["m"]\n\n[link.macos]\nframeworks = ["Foundation"]' < /dev/null
+nat_pkg p_link '' < /dev/null
+# Symlinks that lead to something a sparse checkout does not hold.
+nat_pkg w_link_dir '[link.windows]\nobjects = ["n/x.o"]' < /dev/null
+nat_pkg w_link_pion '[link.windows]\nobjects = ["n/x.o"]' < /dev/null
+nat_pkg w_link_pure '' < /dev/null
 
-# Deeply nested native package path `packages/a/b/pkg` must stay sparse (tests ls-tree -t -z)
-printf 'sibling\n' > "$FCREPO/packages/a/sib.txt"
-printf 'sibling\n' > "$FCREPO/packages/a/b/sib.txt"
-cat > "$FCREPO/packages/a/b/pkg/pion.toml" <<'TOML'
-[package]
-name = "deep_pkg"
-version = "0.1.0"
+$G -C "$NATREPO" init -q
+git -C "$NATREPO" config core.ignorecase false
+$G -C "$NATREPO" add .
+nat_entry() { git -C "$NATREPO" update-index --add --cacheinfo "$1,$2,$3"; } # <mode> <oid> <path>
+nat_blob() { printf '%s' "$1" | git -C "$NATREPO" hash-object -w --stdin; }
+# Index entries, so that a system without these kinds of file tests them too.
+nat_entry 100755 "$(git -C "$NATREPO" rev-parse :tools/run.sh)" tools/run.sh
+nat_entry 100644 "$(nat_blob upper)" pk/shared/Twin.h
+nat_entry 100644 "$(nat_blob lower)" pk/shared/twin.h
+nat_entry 160000 1111111111111111111111111111111111111111 vendor/sub
+nat_entry 120000 "$(nat_blob ../shared/flag.h)" pk/links/file.h
+nat_entry 120000 "$(nat_blob ../shared)" pk/links/dir
+nat_entry 120000 "$(nat_blob ../no/such)" pk/links/dangling
+nat_entry 120000 "$(nat_blob ../../shared/flag.h)" pk/f_link_file/n/flag.h
+nat_entry 120000 "$(nat_blob ../n)" pk/p_link/src/n
+nat_entry 120000 "$(nat_blob ../../shared)" pk/w_link_dir/n/dir
+nat_entry 120000 "$(nat_blob ../../onlypion/src/lib.pion)" pk/w_link_pion/n/lib.pion
+nat_entry 120000 "$(nat_blob ../../shared/flag.h)" pk/w_link_pure/n/flag.h
+$G -C "$NATREPO" commit -q -m nat1
+NATREV=$(git -C "$NATREPO" rev-parse HEAD)
+nat_entry 100644 "$(nat_blob x)" pk/odd.pion/x.h
+$G -C "$NATREPO" commit -q -m nat2
+NATREV2=$(git -C "$NATREPO" rev-parse HEAD)
+mkdir -p "$W/nat_whole"
+GIT_INDEX_FILE="$W/nat_whole.idx" git --git-dir "$NATREPO/.git" --work-tree "$W/nat_whole" checkout -q "$NATREV" -- .
 
-[link]
-c_sources = ["native/d.c"]
-TOML
-printf '#include "../../../../ccommon/add.h"\nint64_t deep_pkg_c(int64_t x) { return ccommon_add(x); }\n' > "$FCREPO/packages/a/b/pkg/native/d.c"
-printf 'extern "C" fn deep_pkg_c(x : Int) -> Int\npub fn pkg_val() -> Int { unsafe { deep_pkg_c(14) } }\n' > "$FCREPO/packages/a/b/pkg/src/lib.pion"
-
-# External -I../badinc holding an invalid pion.toml must stay sparse and NEVER read badinc/pion.toml
-printf '[[[broken toml not a manifest\n' > "$FCREPO/packages/badinc/pion.toml"
-printf '#pragma once\n#define BADINC_VAL 4\n' > "$FCREPO/packages/badinc/bi.h"
-cat > "$FCREPO/packages/c_ext_inc_toml/pion.toml" <<'TOML'
-[package]
-name = "c_ext_inc_toml"
-version = "0.1.0"
-
-[link]
-c_sources = ["native/f.c"]
-cc_flags = ["-I../badinc"]
-TOML
-printf '#include <stdint.h>\n#include <bi.h>\nint64_t c_ext_inc_toml_c(int64_t x) { return x + BADINC_VAL; }\n' > "$FCREPO/packages/c_ext_inc_toml/native/f.c"
-printf 'extern "C" fn c_ext_inc_toml_c(x : Int) -> Int\npub fn pkg_val() -> Int { unsafe { c_ext_inc_toml_c(10) } }\n' > "$FCREPO/packages/c_ext_inc_toml/src/lib.pion"
-
-mk_fc_pkg() { # mk_fc_pkg <name> <toml_extra> <c_body>
-  d="$FCREPO/packages/$1"
-  printf '[package]\nname = "%s"\nversion = "0.1.0"\n\n%b\n' "$1" "$2" > "$d/pion.toml"
-  printf '%b\n' "$3" > "$d/native/f.c"
-  printf 'pub fn pkg_val() -> Int { 1 }\n' > "$d/src/lib.pion"
+nat_app() { # nat_app <pkg> [<rev>]
+  mkdir -p "$W/nat_$1/src"
+  printf '[package]\nname = "app"\nversion = "0.1.0"\n[dependencies]\n%s = { git = "%s", rev = "%s", subdir = "pk/%s" }\n[native]\nallow_deps = ["%s", "n_macro"]\n' \
+    "$1" "$NATREPO" "${2:-$NATREV}" "$1" "$1" > "$W/nat_$1/pion.toml"
+  printf 'import "%s"\npub fn main(world : World) -> Int {\n  io_println(world, %s::pkg_val().to_string())\n  0\n}\n' "$1" "$1" > "$W/nat_$1/src/main.pion"
 }
-mk_fc_pkg fc_macro '[link]\nc_sources = ["native/f.c"]' '#define HDR_MACRO "../../ccommon/add.h"\n#include HDR_MACRO\nint64_t fc_macro_c(int64_t x) { return ccommon_add(x); }'
-printf 'extern "C" fn fc_macro_c(x : Int) -> Int\npub fn pkg_val() -> Int { unsafe { fc_macro_c(10) } }\n' > "$FCREPO/packages/fc_macro/src/lib.pion"
-mk_fc_pkg fc_def_has_inc '[link]\nc_sources = ["native/f.c"]\ncc_flags = ["-DHAS=__has_include"]' 'int64_t f(void) { return 0; }'
-mk_fc_pkg fc_paste '[link]\nc_sources = ["native/f.c"]' '#define MK(a,b) a##b\nint64_t f(void) { return 0; }'
-mk_fc_pkg fc_digraph_paste '[link]\nc_sources = ["native/f.c"]' '#define PROBE __has_ %:%: include\nint64_t f(void) { return 0; }'
-mk_fc_pkg fc_if_apos_has_inc '[link]\nc_sources = ["native/f.c"]' "#if'!' && __has_include(\"../config.h\") && 'X'\n#endif\nint64_t f(void) { return 0; }"
-# Write native/f.cpp directly so the manifest path is genuinely scanned.
-printf '[package]\nname = "fc_numsep_has_inc"\nversion = "0.1.0"\n\n[link.windows]\nc_sources = ["native/f.cpp"]\n' > "$FCREPO/packages/fc_numsep_has_inc/pion.toml"
-printf "#if 1'000 && __has_include(\"../config/feature.h\")\n#endif\nint64_t f(void) { return 0; }\n" > "$FCREPO/packages/fc_numsep_has_inc/native/f.cpp"
-printf 'pub fn pkg_val() -> Int { 1 }\n' > "$FCREPO/packages/fc_numsep_has_inc/src/lib.pion"
-mk_fc_pkg fc_cc_wp '[link]\nc_sources = ["native/f.c"]\ncc_flags = ["-Wp,-include,native/forced.h"]' 'int64_t f(void) { return 0; }'
-mk_fc_pkg fc_cc_isys '[link]\nc_sources = ["native/f.c"]\ncc_flags = ["-isystem", "/usr/include"]' 'int64_t f(void) { return 0; }'
-mk_fc_pkg fc_sep_I '[link]\nc_sources = ["native/f.c"]\ncc_flags = ["-I", "native"]' 'int64_t f(void) { return 0; }'
-mk_fc_pkg fc_slash_I '[link.windows]\nc_sources = ["native/f.c"]\ncc_flags = ["/Inative"]' 'int64_t f(void) { return 0; }'
-mk_fc_pkg fc_objects '[link.windows]\nobjects = ["native/foo.o"]' 'int64_t f(void) { return 0; }'
-mk_fc_pkg fc_rc '[link.windows]\nrc_sources = ["native/app.rc"]' 'int64_t f(void) { return 0; }'
-mk_fc_pkg fc_search '[link.windows]\nsearch_paths = ["native"]' 'int64_t f(void) { return 0; }'
-mk_fc_pkg fc_rpath '[link.windows]\nrpaths = ["$ORIGIN"]' 'int64_t f(void) { return 0; }'
-mk_fc_pkg fc_lflag '[link.windows]\nflags = ["-Wl,-rpath,/tmp"]' 'int64_t f(void) { return 0; }'
-mk_fc_pkg fc_inc_next '[link]\nc_sources = ["native/f.c"]' '#if 0\n#include_next <stdint.h>\n#endif\nint64_t f(void) { return 0; }'
-mk_fc_pkg fc_has_inc '[link]\nc_sources = ["native/f.c"]' '#if __has_include("../config/feature.h")\n#endif\nint64_t f(void) { return 0; }'
-mk_fc_pkg fc_trigraph '[link]\nc_sources = ["native/f.c"]' '#if 0\n??=include "../../ccommon/add.h"\n#endif\nint64_t f(void) { return 0; }'
-mk_fc_pkg fc_escape '[link]\nc_sources = ["native/f.c"]' '#if 0\n#include "../../../../etc/passwd"\n#endif\nint64_t f(void) { return 0; }'
-mk_fc_pkg fc_inner_dd '[link]\nc_sources = ["native/f.c"]' '#if 0\n#include "../../ccommon/detail/../add.h"\n#endif\nint64_t f(void) { return 0; }'
-printf '#pragma once\n' > "$FCREPO/packages/fc_case/inc/config.h"
-mk_fc_pkg fc_case '[link.windows]\nc_sources = ["native/f.c"]\ncc_flags = ["-Iinc"]' '#include <Config.h>\nint64_t f(void) { return 0; }'
-printf '#pragma once\n' > "$FCREPO/packages/config.h"
-printf '#pragma once\n' > "$FCREPO/packages/extinc/ok.h"
-mk_fc_pkg fc_ext_case '[link.windows]\nc_sources = ["native/f.c"]\ncc_flags = ["-I../extinc"]' '#include "../Config.h"\nint64_t f(void) { return 0; }'
-mk_fc_pkg fc_sym_hdr '[link]\nc_sources = ["native/f.c"]' '#include "../../symcommon/add.h"\nint64_t fc_sym_hdr_c(int64_t x) { return ccommon_add(x); }'
-printf 'extern "C" fn fc_sym_hdr_c(x : Int) -> Int\npub fn pkg_val() -> Int { unsafe { fc_sym_hdr_c(10) } }\n' > "$FCREPO/packages/fc_sym_hdr/src/lib.pion"
-mk_fc_pkg fc_sym_anc '[link]\nc_sources = ["native/f.c"]' '#include "../../symanc/add.h"\nint64_t fc_sym_anc_c(int64_t x) { return ccommon_add(x); }'
-printf 'extern "C" fn fc_sym_anc_c(x : Int) -> Int\npub fn pkg_val() -> Int { unsafe { fc_sym_anc_c(10) } }\n' > "$FCREPO/packages/fc_sym_anc/src/lib.pion"
-mk_fc_pkg fc_digraph '[link]\nc_sources = ["native/f.c"]' '#if 0\n%:include "../../ccommon/add.h"\n#endif\nint64_t f(void) { return 0; }'
-printf '[package]\nname = "fc_asm"\nversion = "0.1.0"\n\n[link.windows]\nc_sources = ["native/t.S"]\n' > "$FCREPO/packages/fc_asm/pion.toml"
-printf '.include "x.inc"\n' > "$FCREPO/packages/fc_asm/native/t.S"
-printf 'pub fn pkg_val() -> Int { 1 }\n' > "$FCREPO/packages/fc_asm/src/lib.pion"
-
-$G -C "$FCREPO" init -q
-$G -C "$FCREPO" add .
-# Store git symlink entries directly as mode 120000 so Windows without symlink rights still tests them.
-SYM_HDR_OID=$(printf '../ccommon/add.h' | git -C "$FCREPO" hash-object -w --stdin)
-SYM_ANC_OID=$(printf 'ccommon' | git -C "$FCREPO" hash-object -w --stdin)
-git -C "$FCREPO" update-index --add --cacheinfo "120000,$SYM_HDR_OID,packages/symcommon/add.h"
-git -C "$FCREPO" update-index --add --cacheinfo "120000,$SYM_ANC_OID,packages/symanc"
-$G -C "$FCREPO" commit -q -m "fc1"
-FCREV=$(git -C "$FCREPO" rev-parse HEAD)
-
-mk_fc_app() { # mk_fc_app <dir> <pkg>
-  mkdir -p "$1/src"
-  cat > "$1/pion.toml" <<TOML
-[package]
-name = "app_$2"
-version = "0.1.0"
-
-[dependencies]
-$2 = { git = "$FCREPO", rev = "$FCREV", subdir = "packages/$2" }
-
-[native]
-allow_deps = ["$2"]
-TOML
-  printf 'import "%s"\npub fn main(world : World) -> Int {\n  io_println(world, %s::pkg_val().to_string())\n  0\n}\n' "$2" "$2" > "$1/src/main.pion"
+cat > "$W/nat_same.py" <<'PY'
+# The sparse checkout is the whole one without the Pion files of packages outside the closure.
+import os, sys
+def tree(root):
+    out = {}
+    for d, dirs, files in os.walk(root):
+        for n in dirs + files:
+            p = os.path.join(d, n)
+            rel = os.path.relpath(p, root).replace(os.sep, "/")
+            if os.path.islink(p):
+                out[rel] = ("link", os.readlink(p))
+            elif os.path.isdir(p):
+                out[rel] = ("dir",)
+            else:
+                out[rel] = ("file", bool(os.stat(p).st_mode & 0o100), open(p, "rb").read())
+    return out
+whole, sparse, closure = tree(sys.argv[1]), tree(sys.argv[2]), sys.argv[3:]
+want = {p: e for p, e in whole.items()
+        if e[0] == "dir" or not (p.endswith(".pion") or p.rsplit("/", 1)[-1] == "pion.toml")
+        or any(p.startswith(c + "/") for c in closure)}
+bad = sorted(p for p in set(want) | set(sparse) if want.get(p) != sparse.get(p))
+assert not bad, [(p, want.get(p), sparse.get(p)) for p in bad[:8]]
+for p in ("vendor/sub", "pk/onlypion/src", "pk/shared/flag.h", "tools/run.sh"):
+    assert p in sparse, p
+PY
+nat_sparse() { # nat_sparse <pkg> [<other closure dir>...]
+  NAT_SP="$W/cache_$1/git/sparse/$NATREV"
+  [ ! -e "$W/cache_$1/git/checkouts/$NATREV" ] || fail "$1 must stay sparse"
+  grep -qx "sub:pk/$1" "$NAT_SP.ro" || fail "$1 seal missing"
+  NAT_CL="pk/$1"; shift
+  python3 "$W/nat_same.py" "$W/nat_whole" "$NAT_SP" "$NAT_CL" "$@" || fail "$NAT_CL: the sparse checkout differs from the whole one"
 }
-
-# Verify cnatself & c_wide_char_ok stay sparse and execute cleanly
-mk_fc_app "$W/app_cnatself" cnatself
-C_SELF="$W/cache_cnatself"
-OUT=$(PION_CACHE_DIR="$C_SELF" "$PIONC" run "$W/app_cnatself")
-[ "$OUT" = "18" ] || fail "cnatself expected 18, got: $OUT"
-[ ! -e "$C_SELF/git/checkouts/$FCREV" ] || fail "cnatself must stay sparse"
-[ -f "$C_SELF/git/sparse/$FCREV/packages/cnatself/compat/shader.sl" ] || fail "cnatself missing shader.sl"
-[ ! -e "$C_SELF/git/sparse/$FCREV/packages/unused" ] || fail "cnatself leaked unused"
-grep -qx 'sub:packages/cnatself' "$C_SELF/git/sparse/$FCREV.ro" || fail "cnatself seal missing"
-
-mk_fc_app "$W/app_c_wide_char_ok" c_wide_char_ok
-C_WC="$W/cache_c_wide_char_ok"
-OUT=$(PION_CACHE_DIR="$C_WC" "$PIONC" run "$W/app_c_wide_char_ok")
-[ "$OUT" = "17" ] || fail "c_wide_char_ok expected 17, got: $OUT"
-[ ! -e "$C_WC/git/checkouts/$FCREV" ] || fail "c_wide_char_ok must stay sparse"
-[ ! -e "$C_WC/git/sparse/$FCREV/packages/unused" ] || fail "c_wide_char_ok leaked unused"
-grep -qx 'sub:packages/c_wide_char_ok' "$C_WC/git/sparse/$FCREV.ro" || fail "c_wide_char_ok seal missing"
-
-# Unclosed apostrophe inside `#if 0` (`don't`) fails closed to checkouts/<rev> under strict char-literal rules, yet compiles and returns 20.
-mk_fc_app "$W/app_capos" capos
-C_APOS="$W/cache_capos"
-OUT=$(PION_CACHE_DIR="$C_APOS" "$PIONC" run "$W/app_capos")
-[ "$OUT" = "20" ] || fail "capos expected 20, got: $OUT"
-[ ! -e "$C_APOS/git/sparse/$FCREV" ] || fail "capos unclosed apostrophe must fail closed to full checkout"
-grep -qx '1' "$C_APOS/git/checkouts/$FCREV.ro" || fail "capos missing full seal 1"
-[ -f "$C_APOS/git/checkouts/$FCREV/packages/unused/pion.toml" ] || fail "capos missing full checkout packages/unused"
-
-mkdir -p "$W/app_deep_pkg/src"
-cat > "$W/app_deep_pkg/pion.toml" <<TOML
-[package]
-name = "app_deep_pkg"
-version = "0.1.0"
-
-[dependencies]
-deep_pkg = { git = "$FCREPO", rev = "$FCREV", subdir = "packages/a/b/pkg" }
-
-[native]
-allow_deps = ["deep_pkg"]
-TOML
-printf 'import "deep_pkg"\npub fn main(world : World) -> Int {\n  io_println(world, deep_pkg::pkg_val().to_string())\n  0\n}\n' > "$W/app_deep_pkg/src/main.pion"
-C_DEEP="$W/cache_deep_pkg"
-OUT=$(PION_CACHE_DIR="$C_DEEP" "$PIONC" run "$W/app_deep_pkg")
-[ "$OUT" = "21" ] || fail "deep_pkg expected 21, got: $OUT"
-[ ! -e "$C_DEEP/git/checkouts/$FCREV" ] || fail "deep_pkg must stay sparse"
-[ -f "$C_DEEP/git/sparse/$FCREV/packages/ccommon/add.h" ] || fail "deep_pkg missing ccommon/add.h"
-[ ! -e "$C_DEEP/git/sparse/$FCREV/packages/unused" ] || fail "deep_pkg leaked unused"
-grep -qx 'sub:packages/a/b/pkg' "$C_DEEP/git/sparse/$FCREV.ro" || fail "deep_pkg seal missing"
-
-# External -I../badinc must be listed tree-only; bi.h oid must be read and badinc/pion.toml oid must never be passed to cat-file --batch.
-BADINC_OID=$(git -C "$FCREPO" rev-parse "$FCREV:packages/badinc/pion.toml")
-BI_OID=$(git -C "$FCREPO" rev-parse "$FCREV:packages/badinc/bi.h")
-CATLOG_BIN="$W/catlog_bin"
-mkdir -p "$CATLOG_BIN"
-cat > "$CATLOG_BIN/git" <<WRAP
-#!/bin/sh
-case " \$* " in
-  *" cat-file --batch "*)
-    RC_FILE="$W/cat_batch_rc.\$\$"
-    tee -a "$W/cat_batch_oids.log" | { "$REAL_GIT" "\$@"; echo \$? > "\$RC_FILE"; }
-    RC=\$(cat "\$RC_FILE")
-    rm -f "\$RC_FILE"
-    exit "\$RC"
-    ;;
-  *" cat-file blob "*)
-    LAST=""
-    for _arg in "\$@"; do
-      LAST="\$_arg"
-    done
-    printf '%s\n' "\$LAST" >> "$W/cat_batch_oids.log"
-    ;;
-esac
-exec "$REAL_GIT" "\$@"
-WRAP
-chmod +x "$CATLOG_BIN/git"
-: > "$W/cat_batch_oids.log"
-mk_fc_app "$W/app_c_ext_inc_toml" c_ext_inc_toml
-C_EIT="$W/cache_c_ext_inc_toml"
-OUT=$(PATH="$CATLOG_BIN:$PATH" PION_CACHE_DIR="$C_EIT" "$PIONC" run "$W/app_c_ext_inc_toml")
-[ "$OUT" = "14" ] || fail "c_ext_inc_toml expected 14, got: $OUT"
-[ ! -e "$C_EIT/git/checkouts/$FCREV" ] || fail "c_ext_inc_toml must stay sparse"
-[ -f "$C_EIT/git/sparse/$FCREV/packages/badinc/bi.h" ] || fail "c_ext_inc_toml missing badinc/bi.h"
-[ ! -e "$C_EIT/git/sparse/$FCREV/packages/unused" ] || fail "c_ext_inc_toml leaked unused"
-grep -qx "$BI_OID" "$W/cat_batch_oids.log" || fail "badinc/bi.h was not scanned via cat-file --batch"
-! grep -qx "$BADINC_OID" "$W/cat_batch_oids.log" || fail "badinc/pion.toml was pre-read via cat-file --batch"
-
-# Verify every adversarial fail-closed case falls back to checkouts/<rev> with .ro = 1
-for FC_PKG in fc_rawstr fc_c11_rawstr_macro fc_bslash_ff fc_ucn c_numsep_ok fc_rawstr_bad fc_rawstr_splice fc_rawstr_split_prefix fc_macro fc_def_has_inc fc_paste fc_digraph_paste fc_if_apos_has_inc fc_numsep_has_inc fc_cc_wp fc_cc_isys fc_sep_I fc_slash_I fc_objects fc_rc fc_search fc_rpath fc_lflag fc_inc_next fc_has_inc fc_trigraph fc_escape fc_inner_dd fc_case fc_ext_case fc_sym_hdr fc_sym_anc fc_digraph fc_asm; do
-  mk_fc_app "$W/app_$FC_PKG" "$FC_PKG"
-  C_FC="$W/cache_$FC_PKG"
-  case "$FC_PKG" in
-    fc_macro)
-      OUT=$(PION_CACHE_DIR="$C_FC" "$PIONC" run "$W/app_$FC_PKG")
-      [ "$OUT" = "17" ] || fail "$FC_PKG expected 17, got: $OUT" ;;
-    fc_sym_hdr)
-      PION_CACHE_DIR="$C_FC" "$PIONC" fetch --json "$W/app_$FC_PKG" > /dev/null
-      if [ -L "$C_FC/git/checkouts/$FCREV/packages/symcommon/add.h" ]; then
-        OUT=$(PION_CACHE_DIR="$C_FC" "$PIONC" run "$W/app_$FC_PKG")
-        [ "$OUT" = "17" ] || fail "$FC_PKG expected 17, got: $OUT"
-      fi ;;
-    fc_sym_anc)
-      PION_CACHE_DIR="$C_FC" "$PIONC" fetch --json "$W/app_$FC_PKG" > /dev/null
-      if [ -L "$C_FC/git/checkouts/$FCREV/packages/symanc" ]; then
-        OUT=$(PION_CACHE_DIR="$C_FC" "$PIONC" run "$W/app_$FC_PKG")
-        [ "$OUT" = "17" ] || fail "$FC_PKG expected 17, got: $OUT"
-      fi ;;
-    *)
-      PION_CACHE_DIR="$C_FC" "$PIONC" fetch --json "$W/app_$FC_PKG" > /dev/null ;;
-  esac
-  [ ! -e "$C_FC/git/sparse/$FCREV" ] || fail "$FC_PKG must NOT materialize sparse/<rev>"
-  grep -qx '1' "$C_FC/git/checkouts/$FCREV.ro" || fail "$FC_PKG missing full seal 1 in checkouts/<rev>.ro"
-  [ -f "$C_FC/git/checkouts/$FCREV/packages/unused/pion.toml" ] || fail "$FC_PKG missing full checkout packages/unused"
+nat_run() { # nat_run <pkg>
+  nat_app "$1"
+  PION_CACHE_DIR="$W/cache_$1" "$PIONC" run "$W/nat_$1" > "$W/nat_$1.out" 2> "$W/nat_$1.err" || echo "$1: $(cat "$W/nat_$1.err")" >> "$W/nat.bad"
+}
+nat_fetch() { # nat_fetch <pkg>
+  nat_app "$1"
+  PION_CACHE_DIR="$W/cache_$1" "$PIONC" fetch --json "$W/nat_$1" > "$W/nat_$1.out" || echo "$1: $(cat "$W/nat_$1.out")" >> "$W/nat.bad"
+}
+nat_each() { # nat_each <function> <pkg>...: four at a time
+  NAT_FN=$1; NAT_N=0; shift
+  for NAT in "$@"; do
+    "$NAT_FN" "$NAT" &
+    NAT_N=$((NAT_N + 1))
+    [ $((NAT_N % 4)) != 0 ] || wait
+  done
+  wait
+  [ ! -s "$W/nat.bad" ] || fail "$(cat "$W/nat.bad")"
+}
+case "$(uname -s)" in Darwin|Linux) NAT_ASM="n_incbin n_split" ;; *) NAT_ASM="" ;; esac
+NAT_RUN="n_c89 n_paste n_pragma n_macro n_walk n_chain $NAT_ASM"
+nat_each nat_run $NAT_RUN
+for NAT in $NAT_RUN; do
+  case "$NAT" in n_incbin|n_split) NAT_WANT=7 ;; *) NAT_WANT=1 ;; esac
+  OUT=$(cat "$W/nat_$NAT.out")
+  [ "$OUT" = "$NAT_WANT" ] || fail "$NAT expected $NAT_WANT, got: $OUT"
+  nat_sparse "$NAT"
 done
+if command -v clang > /dev/null 2>&1; then
+  for NAT_ROOT in "$W/nat_whole" "$W/cache_n_chain/git/sparse/$NATREV"; do
+    clang --target=x86_64-pc-windows-msvc -w -nostdinc -I"$NAT_ROOT/pk/n_chain/inc" -E -P "$NAT_ROOT/pk/n_chain/n/f.c" > "$W/nat_chain.i" ||
+      fail "n_chain does not preprocess for an MSVC target in $NAT_ROOT"
+    grep -q 'return 2;' "$W/nat_chain.i" || fail "n_chain for an MSVC target took another cfg.h in $NAT_ROOT: $(cat "$W/nat_chain.i")"
+  done
+fi
+nat_each nat_fetch $NAT_FIELDS p_plain p_libs p_link w_link_dir w_link_pion w_link_pure
+for NAT in $NAT_FIELDS; do
+  if [ "$NAT" = f_via_dep ]; then nat_sparse "$NAT" pk/n_macro; else nat_sparse "$NAT"; fi
+done
+for NAT in p_plain p_libs p_link; do
+  [ ! -e "$W/cache_$NAT/git/checkouts/$NATREV" ] || fail "$NAT must stay sparse"
+  OUT=$(ls "$W/cache_$NAT/git/sparse/$NATREV" "$W/cache_$NAT/git/sparse/$NATREV/pk" | grep -v ':$' | tr -s '\n' ' ')
+  [ "$OUT" = "pk $NAT " ] || fail "$NAT took more than its own directory: $OUT"
+done
+# A directory named like a Pion source, next to native code.
+nat_app n_macro "$NATREV2"
+PION_CACHE_DIR="$W/cache_n_macro" "$PIONC" fetch --json "$W/nat_n_macro" > "$W/nat.json" || fail "n_macro at the second commit: $(cat "$W/nat.json")"
+for NAT in "w_link_dir $NATREV" "w_link_pion $NATREV" "w_link_pure $NATREV" "n_macro $NATREV2"; do
+  NAT_REV=${NAT#* }
+  NAT=${NAT% *}
+  [ ! -e "$W/cache_$NAT/git/sparse/$NAT_REV" ] || fail "$NAT must take the whole commit"
+  [ -f "$W/cache_$NAT/git/checkouts/$NAT_REV/pk/onlypion/pion.toml" ] || fail "$NAT: whole checkout is incomplete"
+done
+# A native package joins a sparse checkout that a pure one made: the rest of the commit is added.
+nat_app n_walk
+cp -R "$W/cache_p_plain" "$W/cache_joined"
+OUT=$(PION_CACHE_DIR="$W/cache_joined" "$PIONC" run "$W/nat_n_walk")
+[ "$OUT" = 1 ] || fail "n_walk next to a pure package expected 1, got: $OUT"
+python3 "$W/nat_same.py" "$W/nat_whole" "$W/cache_joined/git/sparse/$NATREV" pk/n_walk pk/p_plain || fail "joined checkout differs from the whole one"
 
 # 3c. Dual-package shared header resolving distinct -I cfg.h -> distinct external headers with ancestor .gitattributes
 DUALREPO="$W/dual_mono"
@@ -1872,7 +1634,7 @@ for p in sys.argv[1:]:
 [ "$DUAL_META_BEFORE" = "$DUAL_META_AFTER" ] || fail "dual merge disturbed sealed headers: before=[$DUAL_META_BEFORE] after=[$DUAL_META_AFTER]"
 python3 -c 'import os,sys; st=os.stat(sys.argv[1]); assert (st.st_mode & 0o222) == 0, oct(st.st_mode)' "$SPDUAL/packages/ext2/e2.h" \
   || fail "dual d2 ext2/e2.h not read-only"
-[ ! -e "$SPDUAL/packages/unused" ] || fail "dual sparse checkout leaked packages/unused"
+[ ! -e "$SPDUAL/packages/unused/pion.toml" ] || fail "dual sparse checkout leaked packages/unused"
 grep -qx 'sub:packages/d1' "$SPDUAL.ro" || fail "dual merge dropped sub:packages/d1"
 grep -qx 'sub:packages/d2' "$SPDUAL.ro" || fail "dual merge missing sub:packages/d2"
 
@@ -1922,7 +1684,7 @@ SPDUAL12="$C_DUAL12/git/sparse/$DUALREV"
 [ ! -e "$C_DUAL12/git/checkouts/$DUALREV" ] || fail "dual same-plan d1+d2 must stay sparse"
 [ -f "$SPDUAL12/packages/ext1/e1.h" ] || fail "dual same-plan missing ext1/e1.h"
 [ -f "$SPDUAL12/packages/ext2/e2.h" ] || fail "dual same-plan missing ext2/e2.h"
-[ ! -e "$SPDUAL12/packages/unused" ] || fail "dual same-plan leaked packages/unused"
+[ ! -e "$SPDUAL12/packages/unused/pion.toml" ] || fail "dual same-plan leaked packages/unused"
 grep -qx 'sub:packages/d1' "$SPDUAL12.ro" || fail "dual same-plan missing sub:packages/d1"
 grep -qx 'sub:packages/d2' "$SPDUAL12.ro" || fail "dual same-plan missing sub:packages/d2"
 
@@ -2087,7 +1849,7 @@ grep -qx 'reject-shallow' "$FBAR2/fetches.log" || fail "fallback test never exer
 grep -qx 'full-fetch' "$FBAR2/fetches.log" || fail "fallback test never fell back to full fetch"
 [ ! -e "$C_FB/git/sparse/$REV1/packages/unused" ] || fail "fallback sparse checkout leaked packages/unused"
 [ ! -e "$C_FB/git/sparse/$REV2/packages/unused" ] || fail "fallback sparse checkout leaked packages/unused in REV2"
-echo "sparse monorepo + .gitattributes + unsealed recovery + native/symlink fallback + batched shallow -> OK"
+echo "sparse monorepo + .gitattributes + unsealed recovery + native files + symlink fallback + batched shallow -> OK"
 ) > "$W/group4.log" 2>&1 &
 GROUP_PIDS="$GROUP_PIDS $!"
 
