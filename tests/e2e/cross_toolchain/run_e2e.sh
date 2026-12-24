@@ -316,7 +316,7 @@ CLEOF
     chmod +x "$OL/drv/cc" "$OL/drv/cl" "$OL/drv/clang-cl"
     for d in own plain; do
       printf 'int %s_glue(void) { return 7; }\n' "$d" > "$OL/$d/csrc/glue.c"
-      printf 'extern "C" fn %s_glue() -> Int\n\nfn main(w : World) -> Unit {\n  io_println(w, %s_glue().to_string())\n}\n' "$d" "$d" > "$OL/$d/main.pion"
+      printf 'extern "C" fn %s_glue() -> Int\n\nfn main(w : World) -> Unit {\n  io_println(w, unsafe { %s_glue() }.to_string())\n}\n' "$d" "$d" > "$OL/$d/main.pion"
     done
     printf '[package]\nname = "own"\nversion = "0.1.0"\n\n[link]\nc_sources = ["csrc/glue.c"]\ncc_flags = ["-O2", "-funwind-tables"]\n' > "$OL/own/pion.toml"
     printf '[package]\nname = "plain"\nversion = "0.1.0"\n\n[link]\nc_sources = ["csrc/glue.c"]\n' > "$OL/plain/pion.toml"

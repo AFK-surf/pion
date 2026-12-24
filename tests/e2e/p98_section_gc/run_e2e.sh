@@ -198,22 +198,22 @@ pub fn live_match_jtbl(k : Int) -> Int {
 pub fn live_vtable_and_closure(b : Int) -> Int {
   let s : dyn Scorer = LiveScorer::{ base: b }
   let f = fn(x : Int) -> Int { x + MAGIC }
-  f(s.score()) + k1a_live_c_fn(5)
+  f(s.score()) + unsafe { k1a_live_c_fn(5) }
 }
 
 pub fn dead_match_jtbl_fn(k : Int) -> Int {
   match k {
-    0 => k1a_dead_c_bloat_fn(0)
-    1 => k1a_dead_c_bloat_fn(1)
-    2 => k1a_dead_c_bloat_fn(2)
-    3 => k1a_dead_c_bloat_fn(3)
-    4 => k1a_dead_c_bloat_fn(4)
-    5 => k1a_dead_c_bloat_fn(5)
-    6 => k1a_dead_c_bloat_fn(6)
-    7 => k1a_dead_c_bloat_fn(7)
-    8 => k1a_dead_c_bloat_fn(8)
-    9 => k1a_dead_c_bloat_fn(9)
-    _ => k1a_dead_c_bloat_fn(99)
+    0 => unsafe { k1a_dead_c_bloat_fn(0) }
+    1 => unsafe { k1a_dead_c_bloat_fn(1) }
+    2 => unsafe { k1a_dead_c_bloat_fn(2) }
+    3 => unsafe { k1a_dead_c_bloat_fn(3) }
+    4 => unsafe { k1a_dead_c_bloat_fn(4) }
+    5 => unsafe { k1a_dead_c_bloat_fn(5) }
+    6 => unsafe { k1a_dead_c_bloat_fn(6) }
+    7 => unsafe { k1a_dead_c_bloat_fn(7) }
+    8 => unsafe { k1a_dead_c_bloat_fn(8) }
+    9 => unsafe { k1a_dead_c_bloat_fn(9) }
+    _ => unsafe { k1a_dead_c_bloat_fn(99) }
   }
 }
 EOF
@@ -426,7 +426,7 @@ EOF
 extern "C" fn cbig_live() -> Int
 
 pub fn main(world : World) -> Int {
-  io_println(world, cbig_live().to_string())
+  io_println(world, unsafe { cbig_live() }.to_string())
   0
 }
 EOF

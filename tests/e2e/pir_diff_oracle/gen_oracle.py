@@ -411,12 +411,12 @@ fn {fn_name}() -> Int {{
             arms_txt = "\n".join(arms)
             ptr_ops = (
                 """    let off = ((i % 4) * 8).to_int64()
-    ptr_write_i64(bp, off, tag_v.to_int64())
-    let got = ptr_read_i64(ptr_offset(bp, off), 0L).to_int()"""
+    unsafe { ptr_write_i64(bp, off, tag_v.to_int64()) }
+    let got = unsafe { ptr_read_i64(ptr_offset(bp, off), 0L) }.to_int()"""
                 if not use_i32_ptr
                 else """    let off = ((i % 8) * 4).to_int64()
-    ptr_write_i32(bp, off, tag_v)
-    let got = ptr_read_i32(ptr_offset(bp, off), 0L)"""
+    unsafe { ptr_write_i32(bp, off, tag_v) }
+    let got = unsafe { ptr_read_i32(ptr_offset(bp, off), 0L) }"""
             )
             dead_weak_blk = (
                 """  let dead_w = Strong::new(make_fresh_str("tmp_dead", acc & 31)).downgrade()
@@ -432,7 +432,7 @@ fn {fn_name}() -> Int {{
   let mut acc = {base_v}
   let m : Map[String, Int] = Map([])
   let buf = Bytes::new(64)
-  let bp = bytes_data_ptr(buf)
+  let bp = unsafe {{ bytes_data_ptr(buf) }}
   let mut i = 0
   while i < {n_iter} {{
     let p = Pack8::{{ a: i + {base_v}, b: i * 3 + 1 }}

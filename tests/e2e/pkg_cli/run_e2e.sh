@@ -1049,7 +1049,7 @@ int64_t cnative_add(int64_t x) { return ccommon_add(x); }
 C
 cat > "$MREPO/packages/cnative/src/lib.pion" <<'PION'
 extern "C" fn cnative_add(x : Int) -> Int
-pub fn cnative_val() -> Int { cnative_add(11) }
+pub fn cnative_val() -> Int { unsafe { cnative_add(11) } }
 PION
 cat > "$MREPO/packages/cimport/pion.toml" <<'TOML'
 [package]
@@ -1065,7 +1065,7 @@ int64_t cimport_add(int64_t x) { return ccommon_add(x); }
 C
 cat > "$MREPO/packages/cimport/src/lib.pion" <<'PION'
 extern "C" fn cimport_add(x : Int) -> Int
-pub fn cimport_val() -> Int { cimport_add(12) }
+pub fn cimport_val() -> Int { unsafe { cimport_add(12) } }
 PION
 cat > "$MREPO/packages/sympkg/pion.toml" <<'TOML'
 [package]
@@ -1379,7 +1379,7 @@ int64_t cnatself_val_c(int64_t x) { return x + CNAT_BONUS + SHADER_VAL; }
 C
 cat > "$FCREPO/packages/cnatself/src/lib.pion" <<'PION'
 extern "C" fn cnatself_val_c(x : Int) -> Int
-pub fn pkg_val() -> Int { cnatself_val_c(10) }
+pub fn pkg_val() -> Int { unsafe { cnatself_val_c(10) } }
 PION
 
 # Apostrophe inside #if 0 followed by real #include "../../ccommon/add.h"
@@ -1400,7 +1400,7 @@ int64_t capos_val_c(int64_t x) { return ccommon_add(x); }
 C
 cat > "$FCREPO/packages/capos/src/lib.pion" <<'PION'
 extern "C" fn capos_val_c(x : Int) -> Int
-pub fn pkg_val() -> Int { capos_val_c(13) }
+pub fn pkg_val() -> Int { unsafe { capos_val_c(13) } }
 PION
 
 # Prefixed wide char literal `L'"'` must stay sparse (protects updater_sys_win.c)
@@ -1421,7 +1421,7 @@ int64_t c_wide_char_ok_c(int64_t x) {
 C
 cat > "$FCREPO/packages/c_wide_char_ok/src/lib.pion" <<'PION'
 extern "C" fn c_wide_char_ok_c(x : Int) -> Int
-pub fn pkg_val() -> Int { c_wide_char_ok_c(10) }
+pub fn pkg_val() -> Int { unsafe { c_wide_char_ok_c(10) } }
 PION
 
 # Prefixed C++ raw string prefix (`u8R"`) must fail closed to full checkout
@@ -1444,7 +1444,7 @@ extern "C" int64_t fc_rawstr_c(int64_t x) { return ccommon_add(x); }
 CPP
 cat > "$FCREPO/packages/fc_rawstr/src/lib.pion" <<'PION'
 extern "C" fn fc_rawstr_c(x : Int) -> Int
-pub fn pkg_val() -> Int { fc_rawstr_c(10) }
+pub fn pkg_val() -> Int { unsafe { fc_rawstr_c(10) } }
 PION
 
 # C11 macro named `R` followed by `R"(";` must fail closed (no C vs C++ raw-string divergence)
@@ -1546,7 +1546,7 @@ extern "C" int64_t c_numsep_ok_c(int64_t x) {
   return x + (y - 999) + (h - 30);
 }
 CPP
-printf 'extern "C" fn c_numsep_ok_c(x : Int) -> Int\npub fn pkg_val() -> Int { c_numsep_ok_c(13) }\n' > "$FCREPO/packages/c_numsep_ok/src/lib.pion"
+printf 'extern "C" fn c_numsep_ok_c(x : Int) -> Int\npub fn pkg_val() -> Int { unsafe { c_numsep_ok_c(13) } }\n' > "$FCREPO/packages/c_numsep_ok/src/lib.pion"
 
 # Deeply nested native package path `packages/a/b/pkg` must stay sparse (tests ls-tree -t -z)
 printf 'sibling\n' > "$FCREPO/packages/a/sib.txt"
@@ -1560,7 +1560,7 @@ version = "0.1.0"
 c_sources = ["native/d.c"]
 TOML
 printf '#include "../../../../ccommon/add.h"\nint64_t deep_pkg_c(int64_t x) { return ccommon_add(x); }\n' > "$FCREPO/packages/a/b/pkg/native/d.c"
-printf 'extern "C" fn deep_pkg_c(x : Int) -> Int\npub fn pkg_val() -> Int { deep_pkg_c(14) }\n' > "$FCREPO/packages/a/b/pkg/src/lib.pion"
+printf 'extern "C" fn deep_pkg_c(x : Int) -> Int\npub fn pkg_val() -> Int { unsafe { deep_pkg_c(14) } }\n' > "$FCREPO/packages/a/b/pkg/src/lib.pion"
 
 # External -I../badinc holding an invalid pion.toml must stay sparse and NEVER read badinc/pion.toml
 printf '[[[broken toml not a manifest\n' > "$FCREPO/packages/badinc/pion.toml"
@@ -1575,7 +1575,7 @@ c_sources = ["native/f.c"]
 cc_flags = ["-I../badinc"]
 TOML
 printf '#include <stdint.h>\n#include <bi.h>\nint64_t c_ext_inc_toml_c(int64_t x) { return x + BADINC_VAL; }\n' > "$FCREPO/packages/c_ext_inc_toml/native/f.c"
-printf 'extern "C" fn c_ext_inc_toml_c(x : Int) -> Int\npub fn pkg_val() -> Int { c_ext_inc_toml_c(10) }\n' > "$FCREPO/packages/c_ext_inc_toml/src/lib.pion"
+printf 'extern "C" fn c_ext_inc_toml_c(x : Int) -> Int\npub fn pkg_val() -> Int { unsafe { c_ext_inc_toml_c(10) } }\n' > "$FCREPO/packages/c_ext_inc_toml/src/lib.pion"
 
 mk_fc_pkg() { # mk_fc_pkg <name> <toml_extra> <c_body>
   d="$FCREPO/packages/$1"
@@ -1584,7 +1584,7 @@ mk_fc_pkg() { # mk_fc_pkg <name> <toml_extra> <c_body>
   printf 'pub fn pkg_val() -> Int { 1 }\n' > "$d/src/lib.pion"
 }
 mk_fc_pkg fc_macro '[link]\nc_sources = ["native/f.c"]' '#define HDR_MACRO "../../ccommon/add.h"\n#include HDR_MACRO\nint64_t fc_macro_c(int64_t x) { return ccommon_add(x); }'
-printf 'extern "C" fn fc_macro_c(x : Int) -> Int\npub fn pkg_val() -> Int { fc_macro_c(10) }\n' > "$FCREPO/packages/fc_macro/src/lib.pion"
+printf 'extern "C" fn fc_macro_c(x : Int) -> Int\npub fn pkg_val() -> Int { unsafe { fc_macro_c(10) } }\n' > "$FCREPO/packages/fc_macro/src/lib.pion"
 mk_fc_pkg fc_def_has_inc '[link]\nc_sources = ["native/f.c"]\ncc_flags = ["-DHAS=__has_include"]' 'int64_t f(void) { return 0; }'
 mk_fc_pkg fc_paste '[link]\nc_sources = ["native/f.c"]' '#define MK(a,b) a##b\nint64_t f(void) { return 0; }'
 mk_fc_pkg fc_digraph_paste '[link]\nc_sources = ["native/f.c"]' '#define PROBE __has_ %:%: include\nint64_t f(void) { return 0; }'
@@ -1613,9 +1613,9 @@ printf '#pragma once\n' > "$FCREPO/packages/config.h"
 printf '#pragma once\n' > "$FCREPO/packages/extinc/ok.h"
 mk_fc_pkg fc_ext_case '[link.windows]\nc_sources = ["native/f.c"]\ncc_flags = ["-I../extinc"]' '#include "../Config.h"\nint64_t f(void) { return 0; }'
 mk_fc_pkg fc_sym_hdr '[link]\nc_sources = ["native/f.c"]' '#include "../../symcommon/add.h"\nint64_t fc_sym_hdr_c(int64_t x) { return ccommon_add(x); }'
-printf 'extern "C" fn fc_sym_hdr_c(x : Int) -> Int\npub fn pkg_val() -> Int { fc_sym_hdr_c(10) }\n' > "$FCREPO/packages/fc_sym_hdr/src/lib.pion"
+printf 'extern "C" fn fc_sym_hdr_c(x : Int) -> Int\npub fn pkg_val() -> Int { unsafe { fc_sym_hdr_c(10) } }\n' > "$FCREPO/packages/fc_sym_hdr/src/lib.pion"
 mk_fc_pkg fc_sym_anc '[link]\nc_sources = ["native/f.c"]' '#include "../../symanc/add.h"\nint64_t fc_sym_anc_c(int64_t x) { return ccommon_add(x); }'
-printf 'extern "C" fn fc_sym_anc_c(x : Int) -> Int\npub fn pkg_val() -> Int { fc_sym_anc_c(10) }\n' > "$FCREPO/packages/fc_sym_anc/src/lib.pion"
+printf 'extern "C" fn fc_sym_anc_c(x : Int) -> Int\npub fn pkg_val() -> Int { unsafe { fc_sym_anc_c(10) } }\n' > "$FCREPO/packages/fc_sym_anc/src/lib.pion"
 mk_fc_pkg fc_digraph '[link]\nc_sources = ["native/f.c"]' '#if 0\n%:include "../../ccommon/add.h"\n#endif\nint64_t f(void) { return 0; }'
 printf '[package]\nname = "fc_asm"\nversion = "0.1.0"\n\n[link.windows]\nc_sources = ["native/t.S"]\n' > "$FCREPO/packages/fc_asm/pion.toml"
 printf '.include "x.inc"\n' > "$FCREPO/packages/fc_asm/native/t.S"
@@ -1789,7 +1789,7 @@ cc_flags = ["-Iinc1"]
 TOML
 printf '#pragma once\n#include "../../ext1/e1.h"\n' > "$DUALREPO/packages/d1/inc1/cfg.h"
 printf '#include "../../shared/common.h"\nint64_t d1_c(int64_t x) { return dual_val(x); }\n' > "$DUALREPO/packages/d1/native/d1.c"
-printf 'extern "C" fn d1_c(x : Int) -> Int\npub fn pkg_val() -> Int { d1_c(1) }\n' > "$DUALREPO/packages/d1/src/lib.pion"
+printf 'extern "C" fn d1_c(x : Int) -> Int\npub fn pkg_val() -> Int { unsafe { d1_c(1) } }\n' > "$DUALREPO/packages/d1/src/lib.pion"
 cat > "$DUALREPO/packages/d2/pion.toml" <<'TOML'
 [package]
 name = "d2"
@@ -1801,7 +1801,7 @@ cc_flags = ["-Iinc2"]
 TOML
 printf '#pragma once\n#include "../../ext2/e2.h"\n' > "$DUALREPO/packages/d2/inc2/cfg.h"
 printf '#include "../../shared/common.h"\nint64_t d2_c(int64_t x) { return dual_val(x); }\n' > "$DUALREPO/packages/d2/native/d2.c"
-printf 'extern "C" fn d2_c(x : Int) -> Int\npub fn pkg_val() -> Int { d2_c(2) }\n' > "$DUALREPO/packages/d2/src/lib.pion"
+printf 'extern "C" fn d2_c(x : Int) -> Int\npub fn pkg_val() -> Int { unsafe { d2_c(2) } }\n' > "$DUALREPO/packages/d2/src/lib.pion"
 
 $G -C "$DUALREPO" init -q
 $G -C "$DUALREPO" add .

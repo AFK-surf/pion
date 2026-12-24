@@ -485,7 +485,7 @@ cat > "$WS/cpkg/src/main.pion" <<'PION'
 extern "C" fn e2e_seven() -> Int64
 
 pub fn main(world : World) -> Int {
-  io_println(world, "seven=" + e2e_seven().to_string())
+  io_println(world, "seven=" + unsafe { e2e_seven() }.to_string())
   0
 }
 PION

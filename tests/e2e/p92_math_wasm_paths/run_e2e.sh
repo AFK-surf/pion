@@ -729,7 +729,7 @@ pub extern "C" fn echo_str(s : String) -> String = "echo_str" {
 }
 
 pub extern "C" fn echo_cstr(p : Ptr) -> String = "echo_cstr" {
-  "c:" + cstr_to_str(p)
+  "c:" + unsafe { cstr_to_str(p) }
 }
 
 pub extern "C" fn invert_bytes(b : Bytes) -> Bytes = "invert_bytes" {
@@ -751,7 +751,7 @@ pub extern "C" fn grow_heap(n : Int) -> Int = "grow_heap" {
 }
 
 pub extern "C" fn call_host(x : Int) -> Int = "call_host" {
-  host_scale(x)
+  unsafe { host_scale(x) }
 }
 
 pub fn main() -> Int {

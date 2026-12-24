@@ -91,7 +91,7 @@ extern "C" fn msvc_p2() -> Int = "msvc_p2"
 extern "C" fn msvc_c3() -> Int = "msvc_c3"
 
 pub fn host_sum() -> Int {
-  msvc_c1() + msvc_p1() + msvc_p2() + msvc_c3()
+  unsafe { msvc_c1() + msvc_p1() + msvc_p2() + msvc_c3() }
 }
 """)
     write("msvc_app/app_c.c", """\
@@ -116,7 +116,7 @@ import "msvc_host"
 extern "C" fn msvc_app_c() -> Int = "msvc_app_c"
 
 pub fn msvc_total() -> Int {
-  msvc_host::host_sum() + msvc_app_c()
+  msvc_host::host_sum() + unsafe { msvc_app_c() }
 }
 
 pub fn main(w : World) -> Int {
@@ -165,7 +165,7 @@ c_sources = ["plain_c.c"]
 extern "C" fn msvc_plain_c() -> Int = "msvc_plain_c"
 
 pub fn main(w : World) -> Int {
-  io_println(w, "msvc_plain=" + msvc_plain_c().to_string())
+  io_println(w, "msvc_plain=" + unsafe { msvc_plain_c() }.to_string())
   0
 }
 """)
@@ -194,7 +194,7 @@ import "msvc_host"
 extern "C" fn msvc_err_c() -> Int = "msvc_err_c"
 
 pub fn main(w : World) -> Int {
-  let s : String = msvc_err_c() + msvc_host::host_sum()
+  let s : String = unsafe { msvc_err_c() } + msvc_host::host_sum()
   io_println(w, s)
   0
 }

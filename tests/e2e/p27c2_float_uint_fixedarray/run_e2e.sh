@@ -102,7 +102,7 @@ fn main(world : World) -> Unit {
   let gen_f : Float = id_gen(7.5f)
   debug_assert(gen_f == 7.5f, "generic Float")
 
-  let fma = p27c2_fma_f32(2.0, 3.5, 1.25)
+  let fma = unsafe { p27c2_fma_f32(2.0, 3.5, 1.25) }
   debug_assert(fma == 8.25f, "extern C float ABI")
 
   // 2. UInt & UInt64 unsigned semantics
@@ -131,7 +131,7 @@ fn main(world : World) -> Unit {
   debug_assert((0x3FC00000U).reinterpret_as_float() == 1.5f, "UInt::reinterpret_as_float")
   debug_assert((3000000000U).to_double() == 3000000000.0, "UInt::to_double")
   debug_assert((42U).to_float() == 42.0f, "UInt::to_float")
-  debug_assert(p27c2_rotl32(0x80000001U, 1) == 0x00000003U, "extern C uint32 ABI")
+  debug_assert(unsafe { p27c2_rotl32(0x80000001U, 1) } == 0x00000003U, "extern C uint32 ABI")
 
   let u64max : UInt64 = 0xFFFF_FFFF_FFFF_FFFFUL
   let u64hi : UInt64 = 0x8000_0000_0000_0000UL
@@ -152,7 +152,7 @@ fn main(world : World) -> Unit {
   let d_bits : UInt64 = (1.5).reinterpret_as_uint64()
   debug_assert(d_bits.reinterpret_as_double() == 1.5, "Double <-> UInt64 reinterpret")
   debug_assert((1000000UL).to_double() == 1000000.0, "UInt64::to_double")
-  debug_assert(p27c2_add_u64(u64hi, 5UL) == 0x8000_0000_0000_0005UL, "extern C uint64 ABI")
+  debug_assert(unsafe { p27c2_add_u64(u64hi, 5UL) } == 0x8000_0000_0000_0005UL, "extern C uint64 ABI")
 
   // #derive(Eq) with Float, UInt, UInt64
   let p1 = Pixel::{ r: 0.5, g: 1.0, rgba: umax, tag: u64max }
@@ -194,7 +194,7 @@ fn main(world : World) -> Unit {
   let fa_from : FixedArray[Int] = FixedArray::from_array(fa_arr)
   fa_arr[0] = 1
   debug_assert(fa_from.length() == 4 && fa_from[0] == 99 && fa_from[3] == 99, "Array::make + FixedArray::from_array")
-  let ptr = array_data_ptr(ff)
+  let ptr = unsafe { array_data_ptr(ff) }
   debug_assert(!ptr_is_null(ptr), "array_data_ptr(FixedArray)")
 
   io_println(world, "p27c2_float_uint_fixedarray ok")

@@ -190,7 +190,7 @@ cat > "$TMP_DIR/ws_t/fixture/src/lib.pion" <<'EOF'
 pub extern "C" fn c_secret() -> Int = "fixture_c_secret"
 
 pub fn read_secret() -> Int {
-  c_secret()
+  unsafe { c_secret() }
 }
 EOF
 
@@ -250,11 +250,11 @@ test "dev dep test" (w : World) {
 
 bench "extern bench" {
   let f = fn() -> Int {
-    local_c()
+    unsafe { local_c() }
   }
   bench_loop {
     let _ = f()
-    let _ = local_c()
+    let _ = unsafe { local_c() }
   }
 }
 EOF
@@ -538,7 +538,7 @@ pub extern "C" fn exported_c(x : Int) -> Int {
 }
 
 test "a@canon:b" {
-  let _ = bridge()
+  let _ = unsafe { bridge() }
 }
 EOF
 qa_expect_ok "@canon: user strings" query analyze --json "$TMP_DIR/meta.pion"

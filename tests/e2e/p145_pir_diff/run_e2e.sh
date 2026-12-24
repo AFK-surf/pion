@@ -2353,14 +2353,14 @@ fn shadow_local_closure(x : Double) -> Double {
 pub fn check_ops(w : World) -> String {
   let np = ptr_null()
   let n_ok = if ptr_is_null(np) && ptr_addr(np) == 0L { 1 } else { 0 }
-  let buf = ptr_alloc(24L)
-  ptr_write_i32(buf, 0L, 42)
-  ptr_write_f64(buf, 8L, 2.5)
-  ptr_write_f32(buf, 16L, 1.25)
-  let vi = ptr_read_i32(buf, 0L)
-  let vf64 = ptr_read_f64(buf, 8L)
-  let vf32 = ptr_read_f32(buf, 16L)
-  ptr_free(buf)
+  let buf = unsafe { ptr_alloc(24L) }
+  unsafe { ptr_write_i32(buf, 0L, 42) }
+  unsafe { ptr_write_f64(buf, 8L, 2.5) }
+  unsafe { ptr_write_f32(buf, 16L, 1.25) }
+  let vi = unsafe { ptr_read_i32(buf, 0L) }
+  let vf64 = unsafe { ptr_read_f64(buf, 8L) }
+  let vf32 = unsafe { ptr_read_f32(buf, 16L) }
+  unsafe { ptr_free(buf) }
   let m1 = math_sqrt(16.0)
   let m2 = math_pow(2.0, 4.0)
   let m3 = math_round(3.6)
@@ -2373,7 +2373,7 @@ pub fn check_ops(w : World) -> String {
   let h_ok = if h == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" { 1 } else { 0 }
   let bs = Bytes::new(4)
   let xs : Array[Int] = [1, 2]
-  let p_ok = if !ptr_is_null(str_data_ptr(s)) && !ptr_is_null(bytes_data_ptr(bs)) && !ptr_is_null(array_data_ptr(xs)) { 1 } else { 0 }
+  let p_ok = if !ptr_is_null(unsafe { str_data_ptr(s) }) && !ptr_is_null(unsafe { bytes_data_ptr(bs) }) && !ptr_is_null(unsafe { array_data_ptr(xs) }) { 1 } else { 0 }
   let b1 = Box::{ v: 1 }
   let b2 = Box::{ v: 1 }
   let f1 : (Int) -> Int = id_fn
@@ -3421,8 +3421,8 @@ pub fn run_p53b() -> String {
   let csum = a_mk[1].measure() + fa_mk[0].measure() + fa_mk[1].measure() + ia_mk[1].measure() +
     fa_fr[0].measure() + fa_fr[1].measure() + ia_fr[0].measure() + ia_fr[1].measure()
   let comb = call_metric(BoxM::{ tag: "x", n: 4 }, 3)
-  let ec = ext_add(10, (2).to_byte(), (-1).to_int8(), true)
-  ext_noop(true)
+  let ec = unsafe { ext_add(10, (2).to_byte(), (-1).to_int8(), true) }
+  unsafe { ext_noop(true) }
   inh.to_string() + "," + m1.to_string() + "," + clo(BoxM::{ tag: "cl", n: 1 }).to_string() + "," +
     mk_dyn(7).measure().to_string() + "," + uo.to_string() + "," +
     t.0.measure().to_string() + "," + hv.to_string() + "," + rv.to_string() + "," +
@@ -4087,7 +4087,7 @@ cat > "$TMP_DIR/ptrsem.pion" <<'PION'
 fn must(c : Bool, msg : String) -> Unit {
   if !c { panic("FAIL " + msg) }
 }
-fn sum_bytes(p : Ptr, n : Int64) -> Int64 {
+unsafe fn sum_bytes(p : Ptr, n : Int64) -> Int64 {
   let mut s = 0L
   let mut i = 0L
   while i < n {
@@ -4096,80 +4096,80 @@ fn sum_bytes(p : Ptr, n : Int64) -> Int64 {
   }
   s
 }
-fn rd32(p : Ptr, off : Int64) -> Int { ptr_read_i32(p, off) }
-fn rd64(p : Ptr, off : Int64) -> Int64 { ptr_read_i64(p, off) }
-fn off_of(p : Ptr, off : Int64) -> Ptr { ptr_offset(p, off) }
+unsafe fn rd32(p : Ptr, off : Int64) -> Int { ptr_read_i32(p, off) }
+unsafe fn rd64(p : Ptr, off : Int64) -> Int64 { ptr_read_i64(p, off) }
+unsafe fn off_of(p : Ptr, off : Int64) -> Ptr { ptr_offset(p, off) }
 pub fn main(world : World) -> Int {
-  let buf = ptr_alloc(128L)
-  ptr_write_u8(buf, 0L, 0x1FF)
-  must(ptr_read_u8(buf, 0L) == 255, "u8 trunc 0x1FF")
-  ptr_write_u8(buf, 1L, -1)
-  must(ptr_read_u8(buf, 1L) == 255, "u8 -1")
-  ptr_write_u8(buf, 2L, 0x80)
-  must(ptr_read_u8(buf, 2L).to_int64() == 128L, "u8 zext 0x80")
-  ptr_write_i32(buf, 4L, -1)
-  must(ptr_read_i32(buf, 4L) == -1, "i32 -1")
-  must(ptr_read_i32(buf, 4L).to_int64() == -1L, "i32 sext to i64")
-  must(ptr_read_u8(buf, 7L) == 255, "i32 high byte")
-  ptr_write_i32(buf, 8L, 0x7FFFFFFF)
-  must(ptr_read_i32(buf, 8L) == 0x7FFFFFFF, "i32 max")
-  ptr_write_i32(buf, 8L, -2147483648)
-  must(ptr_read_i32(buf, 8L).to_int64() == -2147483648L, "i32 min sext")
-  ptr_write_i64(buf, 17L, 0x0102030405060708L)
-  must(ptr_read_i64(buf, 17L) == 0x0102030405060708L, "i64 unaligned 17")
-  must(ptr_read_u8(buf, 17L) == 8 && ptr_read_u8(buf, 24L) == 1, "i64 little endian")
-  ptr_write_i32(buf, 33L, -123456789)
-  must(ptr_read_i32(buf, 33L) == -123456789, "i32 unaligned 33")
-  ptr_write_i64(buf, 41L, -2L)
-  must(ptr_read_i64(buf, 41L) == -2L, "i64 neg unaligned")
-  ptr_write_ptr(buf, 51L, buf)
-  must(ptr_addr(ptr_read_ptr(buf, 51L)) == ptr_addr(buf), "ptr unaligned roundtrip")
-  let q = ptr_offset(buf, 64L)
-  must(ptr_read_i64(q, -47L) == 0x0102030405060708L, "neg off read")
-  ptr_write_i32(q, -4L, 77)
-  must(ptr_read_i32(buf, 60L) == 77, "neg off write")
-  must(ptr_addr(ptr_offset(q, -64L)) == ptr_addr(buf), "offset back to base")
-  must(ptr_is_null(ptr_offset(ptr_null(), 32L)), "null + 32")
-  must(ptr_is_null(ptr_offset(ptr_null(), 0L)), "null + 0")
-  must(ptr_is_null(off_of(ptr_null(), rd64(buf, 41L))), "null + runtime -2")
-  must(ptr_addr(off_of(buf, 0L)) == ptr_addr(buf), "p + runtime 0")
-  must(ptr_addr(ptr_offset(buf, 0L)) == ptr_addr(buf), "p + 0")
+  let buf = unsafe { ptr_alloc(128L) }
+  unsafe { ptr_write_u8(buf, 0L, 0x1FF) }
+  must(unsafe { ptr_read_u8(buf, 0L) } == 255, "u8 trunc 0x1FF")
+  unsafe { ptr_write_u8(buf, 1L, -1) }
+  must(unsafe { ptr_read_u8(buf, 1L) } == 255, "u8 -1")
+  unsafe { ptr_write_u8(buf, 2L, 0x80) }
+  must(unsafe { ptr_read_u8(buf, 2L) }.to_int64() == 128L, "u8 zext 0x80")
+  unsafe { ptr_write_i32(buf, 4L, -1) }
+  must(unsafe { ptr_read_i32(buf, 4L) } == -1, "i32 -1")
+  must(unsafe { ptr_read_i32(buf, 4L) }.to_int64() == -1L, "i32 sext to i64")
+  must(unsafe { ptr_read_u8(buf, 7L) } == 255, "i32 high byte")
+  unsafe { ptr_write_i32(buf, 8L, 0x7FFFFFFF) }
+  must(unsafe { ptr_read_i32(buf, 8L) } == 0x7FFFFFFF, "i32 max")
+  unsafe { ptr_write_i32(buf, 8L, -2147483648) }
+  must(unsafe { ptr_read_i32(buf, 8L) }.to_int64() == -2147483648L, "i32 min sext")
+  unsafe { ptr_write_i64(buf, 17L, 0x0102030405060708L) }
+  must(unsafe { ptr_read_i64(buf, 17L) } == 0x0102030405060708L, "i64 unaligned 17")
+  must(unsafe { ptr_read_u8(buf, 17L) } == 8 && unsafe { ptr_read_u8(buf, 24L) } == 1, "i64 little endian")
+  unsafe { ptr_write_i32(buf, 33L, -123456789) }
+  must(unsafe { ptr_read_i32(buf, 33L) } == -123456789, "i32 unaligned 33")
+  unsafe { ptr_write_i64(buf, 41L, -2L) }
+  must(unsafe { ptr_read_i64(buf, 41L) } == -2L, "i64 neg unaligned")
+  unsafe { ptr_write_ptr(buf, 51L, buf) }
+  must(ptr_addr(unsafe { ptr_read_ptr(buf, 51L) }) == ptr_addr(buf), "ptr unaligned roundtrip")
+  let q = unsafe { ptr_offset(buf, 64L) }
+  must(unsafe { ptr_read_i64(q, -47L) } == 0x0102030405060708L, "neg off read")
+  unsafe { ptr_write_i32(q, -4L, 77) }
+  must(unsafe { ptr_read_i32(buf, 60L) } == 77, "neg off write")
+  must(ptr_addr(unsafe { ptr_offset(q, -64L) }) == ptr_addr(buf), "offset back to base")
+  must(ptr_is_null(unsafe { ptr_offset(ptr_null(), 32L) }), "null + 32")
+  must(ptr_is_null(unsafe { ptr_offset(ptr_null(), 0L) }), "null + 0")
+  must(ptr_is_null(unsafe { off_of(ptr_null(), rd64(buf, 41L)) }), "null + runtime -2")
+  must(ptr_addr(unsafe { off_of(buf, 0L) }) == ptr_addr(buf), "p + runtime 0")
+  must(ptr_addr(unsafe { ptr_offset(buf, 0L) }) == ptr_addr(buf), "p + 0")
   let addr64 = buf as Int64
   must(addr64 == ptr_addr(buf), "Ptr as Int64")
-  must(ptr_addr(addr64 as Ptr) == ptr_addr(buf), "Int64 as Ptr")
-  must(ptr_read_i64((addr64 + 17L) as Ptr, 0L) == 0x0102030405060708L, "Int64 as Ptr deref")
-  must(ptr_is_null(0L as Ptr), "0L as Ptr")
+  must(ptr_addr(unsafe { addr64 as Ptr }) == ptr_addr(buf), "Int64 as Ptr")
+  must(unsafe { ptr_read_i64((addr64 + 17L) as Ptr, 0L) } == 0x0102030405060708L, "Int64 as Ptr deref")
+  must(ptr_is_null(unsafe { 0L as Ptr }), "0L as Ptr")
   must((ptr_null() as UInt64) == 0UL, "null as UInt64")
-  must(((buf as UInt64) as Ptr) as Int64 == addr64, "UInt64 round trip")
+  must((unsafe { (buf as UInt64) as Ptr }) as Int64 == addr64, "UInt64 round trip")
   must(ptr_addr(buf as Ptr) == addr64, "Ptr as Ptr")
-  let small = rd32(buf, 60L)
-  must(((small as Ptr) as Int) == 77, "Int as Ptr as Int")
-  must(((small as Ptr) as Int64) == 77L, "Int as Ptr as Int64")
+  let small = unsafe { rd32(buf, 60L) }
+  must(((unsafe { small as Ptr }) as Int) == 77, "Int as Ptr as Int")
+  must(((unsafe { small as Ptr }) as Int64) == 77L, "Int as Ptr as Int64")
   let neg = -small
-  must(((neg as Ptr) as Int64) == -77L, "Int as Ptr sign-extends")
+  must(((unsafe { neg as Ptr }) as Int64) == -77L, "Int as Ptr sign-extends")
   let big = 0xFFFFFFFFU
-  must(((big as Ptr) as Int64) == 4294967295L, "UInt as Ptr zero-extends")
-  must(((big as Ptr) as UInt) == big, "UInt as Ptr as UInt")
+  must(((unsafe { big as Ptr }) as Int64) == 4294967295L, "UInt as Ptr zero-extends")
+  must(((unsafe { big as Ptr }) as UInt) == big, "UInt as Ptr as UInt")
   let mut k = 0L
   while k < 16L {
-    ptr_write_u8(buf, 64L + k, (k * 13L).to_int())
+    unsafe { ptr_write_u8(buf, 64L + k, (k * 13L).to_int()) }
     k = k + 1L
   }
-  let s = sum_bytes(ptr_offset(buf, 64L), 16L)
-  must(rd32(buf, 60L) == 77, "rd32 runtime")
-  let far = ptr_offset(buf, 4294967296L)
-  must(ptr_addr(ptr_offset(far, -4294967296L)) == ptr_addr(buf), "far roundtrip")
+  let s = unsafe { sum_bytes(ptr_offset(buf, 64L), 16L) }
+  must(unsafe { rd32(buf, 60L) } == 77, "rd32 runtime")
+  let far = unsafe { ptr_offset(buf, 4294967296L) }
+  must(ptr_addr(unsafe { ptr_offset(far, -4294967296L) }) == ptr_addr(buf), "far roundtrip")
   let xs : Array[Int] = [10, 20, 30, 40]
-  let dp = array_data_ptr(xs)
+  let dp = unsafe { array_data_ptr(xs) }
   let a0 = xs[1]
-  let r0 = ptr_read_i32(dp, 8L)
+  let r0 = unsafe { ptr_read_i32(dp, 8L) }
   let a1 = xs[1]
   must(a0 == a1, "arr idx stable around pure read")
-  ptr_write_i32(dp, 8L, 99)
+  unsafe { ptr_write_i32(dp, 8L, 99) }
   let a2 = xs[2]
   must(a2 == 99, "write visible")
   io_println(world, "s=" + s.to_string() + " r0=" + r0.to_string() + " a2=" + a2.to_string())
-  ptr_free(buf)
+  unsafe { ptr_free(buf) }
   0
 }
 PION

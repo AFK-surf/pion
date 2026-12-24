@@ -56,7 +56,7 @@ def fixture(ws):
         ws / "cnat/src/lib.pion",
         'import "base"\n\nextern "C" fn dcw_a(x : Int64) -> Int64\nextern "C" fn dcw_b(x : Int64) -> Int64\n\n'
         + body.replace("pub fn f", "pub fn c")
-        + "pub fn cnat_val(x : Int64) -> Int64 { dcw_a(x) + dcw_b(x) + base::base_val(1).to_int64() }\n",
+        + "pub fn cnat_val(x : Int64) -> Int64 { unsafe { dcw_a(x) + dcw_b(x) } + base::base_val(1).to_int64() }\n",
     )
     write(
         ws / "mid/pion.toml",
@@ -68,7 +68,7 @@ def fixture(ws):
         ws / "mid/src/lib.pion",
         'import "base"\n\nextern "C" fn dcw_mid(x : Int64) -> Int64\n\n'
         + body.replace("pub fn f", "pub fn m")
-        + "pub fn mid_val(x : Int64) -> Int64 { dcw_mid(x) + base::base_val(2).to_int64() }\n",
+        + "pub fn mid_val(x : Int64) -> Int64 { unsafe { dcw_mid(x) } + base::base_val(2).to_int64() }\n",
     )
     write(
         ws / "app/pion.toml",

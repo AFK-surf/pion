@@ -145,7 +145,7 @@ test "m_mut_global" {
 }
 
 test "m_extern" {
-  if c_abs(-3) != 3 { panic("abs") }
+  if (unsafe { c_abs(-3) }) != 3 { panic("abs") }
 }
 EOF
 
@@ -391,7 +391,7 @@ objects = ["val.o"]
 EOF
     cat > "$R/objapp/main.pion" <<'EOF'
 extern "C" fn objapp_val() -> Int64 = "objapp_val"
-test "t_obj" { if objapp_val() != 7L { panic("bad") } }
+test "t_obj" { if (unsafe { objapp_val() }) != 7L { panic("bad") } }
 EOF
     trace_release "$R/objapp"
     expect_line "$log" "testres=objapp hit=0 miss=0 impure=1 reason=opaque_native" objapp
@@ -511,8 +511,8 @@ version = "0.1.0"
 EOF
 cat > "$R/raw_ptr_impure/main.pion" <<'EOF'
 test "raw_ptr_alloc_free" {
-  let p = ptr_alloc(16L)
-  ptr_free(p)
+  let p = unsafe { ptr_alloc(16L) }
+  unsafe { ptr_free(p) }
 }
 EOF
 trace_release "$R/raw_ptr_impure"

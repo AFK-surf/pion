@@ -26,7 +26,7 @@ let SQLITE_OK : Int = 0
 let SQLITE_ROW : Int = 100
 let SQLITE_DONE : Int = 101
 
-fn ptr_to_i64(p : Ptr) -> Int64 {
+unsafe fn ptr_to_i64(p : Ptr) -> Int64 {
   let b = ptr_alloc(8L)
   ptr_write_ptr(b, 0L, p)
   let v = ptr_read_i64(b, 0L)
@@ -35,22 +35,22 @@ fn ptr_to_i64(p : Ptr) -> Int64 {
 }
 
 fn i64_to_ptr(v : Int64) -> Ptr {
-  let b = ptr_alloc(8L)
-  ptr_write_i64(b, 0L, v)
-  let p = ptr_read_ptr(b, 0L)
-  ptr_free(b)
+  let b = unsafe { ptr_alloc(8L) }
+  unsafe { ptr_write_i64(b, 0L, v) }
+  let p = unsafe { ptr_read_ptr(b, 0L) }
+  unsafe { ptr_free(b) }
   p
 }
 
 fn transient() -> Ptr {
-  ptr_offset(ptr_null(), -1L)
+  unsafe { ptr_offset(ptr_null(), -1L) }
 }
 
-fn db_error(db : Ptr, what : String, rc : Int) -> String {
+unsafe fn db_error(db : Ptr, what : String, rc : Int) -> String {
   what + " (rc=" + rc.to_string() + "): " + cstr_to_str(sq3_errmsg(db))
 }
 
-fn raw_exec(db : Ptr, sql : String) -> Result[Unit, String] {
+unsafe fn raw_exec(db : Ptr, sql : String) -> Result[Unit, String] {
   let errp = ptr_alloc(8L)
   let rc = sq3_exec(db, sql.as_cstr(), ptr_null(), ptr_null(), errp)
   let em = ptr_read_ptr(errp, 0L)
@@ -63,7 +63,7 @@ fn raw_exec(db : Ptr, sql : String) -> Result[Unit, String] {
   Ok(())
 }
 
-fn raw_prepare(db : Ptr, sql : String) -> Result[Ptr, String] {
+unsafe fn raw_prepare(db : Ptr, sql : String) -> Result[Ptr, String] {
   let pp = ptr_alloc(8L)
   let rc = sq3_prepare_v2(db, sql.as_cstr(), -1, pp, ptr_null())
   let h = ptr_read_ptr(pp, 0L)
@@ -74,7 +74,7 @@ fn raw_prepare(db : Ptr, sql : String) -> Result[Ptr, String] {
   Ok(h)
 }
 
-fn raw_bind_text(db : Ptr, st : Ptr, idx : Int, v : String) -> Result[Unit, String] {
+unsafe fn raw_bind_text(db : Ptr, st : Ptr, idx : Int, v : String) -> Result[Unit, String] {
   let rc = sq3_bind_text(st, idx, v.as_cstr(), v.length(), transient())
   if rc != SQLITE_OK {
     return Err(db_error(db, "bind_text", rc))
@@ -82,7 +82,7 @@ fn raw_bind_text(db : Ptr, st : Ptr, idx : Int, v : String) -> Result[Unit, Stri
   Ok(())
 }
 
-fn raw_bind_i64(db : Ptr, st : Ptr, idx : Int, v : Int64) -> Result[Unit, String] {
+unsafe fn raw_bind_i64(db : Ptr, st : Ptr, idx : Int, v : Int64) -> Result[Unit, String] {
   let rc = sq3_bind_int64(st, idx, v)
   if rc != SQLITE_OK {
     return Err(db_error(db, "bind_i64", rc))
@@ -90,7 +90,7 @@ fn raw_bind_i64(db : Ptr, st : Ptr, idx : Int, v : Int64) -> Result[Unit, String
   Ok(())
 }
 
-fn raw_step(db : Ptr, st : Ptr) -> Result[Bool, String] {
+unsafe fn raw_step(db : Ptr, st : Ptr) -> Result[Bool, String] {
   let rc = sq3_step(st)
   if rc == SQLITE_ROW {
     Ok(true)
@@ -103,7 +103,7 @@ fn raw_step(db : Ptr, st : Ptr) -> Result[Bool, String] {
 
 /// Executes a write statement inside `BEGIN IMMEDIATE ... COMMIT` (rolling back on error),
 /// binding text params in order followed by a trailing `Int64` param if `i64_idx > 0`.
-fn exec_tx(
+unsafe fn exec_tx(
   db : Ptr,
   sql : String,
   texts : Array[String],
@@ -155,7 +155,7 @@ fn exec_tx(
 
 /// Linked libsqlite3 version string, e.g. `3.45.1`.
 pub fn sqlite_version() -> String {
-  cstr_to_str(sq3_libversion())
+  unsafe { cstr_to_str(sq3_libversion()) }
 }
 
 /// Thread-safe handle to the station's SQLite database (`Send`).
@@ -247,20 +247,20 @@ let SCHEMA_SQL : String = "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; C
 /// Opens or creates the SQLite database at `path`, enables WAL + busy_timeout,
 /// and initializes the schema idempotently (preserving existing data across restarts).
 pub fn open(path : String) -> Result[Store, String] {
-  let pp = ptr_alloc(8L)
-  let rc = sq3_open(path.as_cstr(), pp)
-  let h = ptr_read_ptr(pp, 0L)
-  ptr_free(pp)
+  let pp = unsafe { ptr_alloc(8L) }
+  let rc = unsafe { sq3_open(path.as_cstr(), pp) }
+  let h = unsafe { ptr_read_ptr(pp, 0L) }
+  unsafe { ptr_free(pp) }
   if rc != SQLITE_OK {
-    let msg = if ptr_is_null(h) { "out of memory" } else { cstr_to_str(sq3_errmsg(h)) }
-    let _ = sq3_close(h)
+    let msg = if ptr_is_null(h) { "out of memory" } else { unsafe { cstr_to_str(sq3_errmsg(h)) } }
+    let _ = unsafe { sq3_close(h) }
     return Err("sqlite3_open(" + path + ") failed (rc=" + rc.to_string() + "): " + msg)
   }
-  let _ = sq3_busy_timeout(h, 5000)
-  match raw_exec(h, SCHEMA_SQL) {
-    Ok(_) => Ok(Store::{ db_addr: Mutex::new(ptr_to_i64(h)), path: path })
+  let _ = unsafe { sq3_busy_timeout(h, 5000) }
+  match (unsafe { raw_exec(h, SCHEMA_SQL) }) {
+    Ok(_) => Ok(Store::{ db_addr: Mutex::new(unsafe { ptr_to_i64(h) }), path: path })
     Err(e) => {
-      let _ = sq3_close(h)
+      let _ = unsafe { sq3_close(h) }
       Err(e)
     }
   }
@@ -273,7 +273,7 @@ pub fn close(s : Store) -> Result[Unit, String] {
     s.db_addr.unlock()
     return Ok(())
   }
-  let rc = sq3_close(i64_to_ptr(addr))
+  let rc = unsafe { sq3_close(i64_to_ptr(addr)) }
   s.db_addr.set(0L)
   s.db_addr.unlock()
   if rc != SQLITE_OK {
@@ -289,7 +289,7 @@ pub fn clear_all(s : Store) -> Result[Unit, String] {
     s.db_addr.unlock()
     return Err("database is closed")
   }
-  let res = raw_exec(i64_to_ptr(addr), "BEGIN IMMEDIATE; DELETE FROM messages; DELETE FROM jobs; DELETE FROM sessions; COMMIT;")
+  let res = unsafe { raw_exec(i64_to_ptr(addr), "BEGIN IMMEDIATE; DELETE FROM messages; DELETE FROM jobs; DELETE FROM sessions; COMMIT;") }
   s.db_addr.unlock()
   res
 }
@@ -300,14 +300,14 @@ pub fn create_session(s : Store, id : String, title : String, created_ms : Int64
     s.db_addr.unlock()
     return Err("database is closed")
   }
-  let res = match exec_tx(
+  let res = match (unsafe { exec_tx(
     i64_to_ptr(addr),
     "INSERT INTO sessions (id, title, created_ms) VALUES (?, ?, ?)",
     [id, title],
     [1, 2],
     3,
     created_ms,
-  ) {
+  ) }) {
     Ok(_) => Ok(SessionRec::{ id: id, title: title, created_ms: created_ms })
     Err(e) => Err(e)
   }
@@ -315,7 +315,7 @@ pub fn create_session(s : Store, id : String, title : String, created_ms : Int64
   res
 }
 
-fn list_sessions_locked(db : Ptr) -> Result[Array[SessionRec], String] {
+unsafe fn list_sessions_locked(db : Ptr) -> Result[Array[SessionRec], String] {
   let st = raw_prepare(db, "SELECT id, title, created_ms FROM sessions ORDER BY created_ms ASC, id ASC")?
   let out : Array[SessionRec] = []
   while true {
@@ -343,12 +343,12 @@ pub fn list_sessions(s : Store) -> Result[Array[SessionRec], String] {
     s.db_addr.unlock()
     return Err("database is closed")
   }
-  let res = list_sessions_locked(i64_to_ptr(addr))
+  let res = unsafe { list_sessions_locked(i64_to_ptr(addr)) }
   s.db_addr.unlock()
   res
 }
 
-fn get_session_locked(db : Ptr, id : String) -> Result[Option[SessionRec], String] {
+unsafe fn get_session_locked(db : Ptr, id : String) -> Result[Option[SessionRec], String] {
   let st = raw_prepare(db, "SELECT id, title, created_ms FROM sessions WHERE id = ?")?
   match raw_bind_text(db, st, 1, id) {
     Err(e) => {
@@ -377,7 +377,7 @@ pub fn get_session(s : Store, id : String) -> Result[Option[SessionRec], String]
     s.db_addr.unlock()
     return Err("database is closed")
   }
-  let res = get_session_locked(i64_to_ptr(addr), id)
+  let res = unsafe { get_session_locked(i64_to_ptr(addr), id) }
   s.db_addr.unlock()
   res
 }
@@ -394,14 +394,14 @@ pub fn append_message(
     s.db_addr.unlock()
     return Err("database is closed")
   }
-  let res = match exec_tx(
+  let res = match (unsafe { exec_tx(
     i64_to_ptr(addr),
     "INSERT INTO messages (session_id, role, body, ts_ms) VALUES (?, ?, ?, ?)",
     [session_id, role, body],
     [1, 2, 3],
     4,
     ts_ms,
-  ) {
+  ) }) {
     Ok(row_id) =>
     Ok(MessageRec::{
       id: row_id,
@@ -416,7 +416,7 @@ pub fn append_message(
   res
 }
 
-fn list_messages_locked(db : Ptr, session_id : String) -> Result[Array[MessageRec], String] {
+unsafe fn list_messages_locked(db : Ptr, session_id : String) -> Result[Array[MessageRec], String] {
   let st = raw_prepare(db, "SELECT id, session_id, role, body, ts_ms FROM messages WHERE session_id = ? ORDER BY id ASC")?
   match raw_bind_text(db, st, 1, session_id) {
     Err(e) => {
@@ -453,7 +453,7 @@ pub fn list_messages(s : Store, session_id : String) -> Result[Array[MessageRec]
     s.db_addr.unlock()
     return Err("database is closed")
   }
-  let res = list_messages_locked(i64_to_ptr(addr), session_id)
+  let res = unsafe { list_messages_locked(i64_to_ptr(addr), session_id) }
   s.db_addr.unlock()
   res
 }
@@ -471,14 +471,14 @@ pub fn create_job(
     s.db_addr.unlock()
     return Err("database is closed")
   }
-  let res = match exec_tx(
+  let res = match (unsafe { exec_tx(
     i64_to_ptr(addr),
     "INSERT INTO jobs (id, session_id, kind, payload, status, result, updated_ms) VALUES (?, ?, ?, ?, ?, ?, ?)",
     [id, session_id, kind, payload, "queued", ""],
     [1, 2, 3, 4, 5, 6],
     7,
     updated_ms,
-  ) {
+  ) }) {
     Ok(_) =>
     Ok(JobRec::{
       id: id,
@@ -507,14 +507,14 @@ pub fn update_job(
     s.db_addr.unlock()
     return Err("database is closed")
   }
-  let res = match exec_tx(
+  let res = match (unsafe { exec_tx(
     i64_to_ptr(addr),
     "UPDATE jobs SET status = ?, result = ?, updated_ms = ? WHERE id = ?",
     [status, result, id],
     [1, 2, 4],
     3,
     updated_ms,
-  ) {
+  ) }) {
     Ok(_) => Ok(())
     Err(e) => Err(e)
   }
@@ -522,7 +522,7 @@ pub fn update_job(
   res
 }
 
-fn get_job_locked(db : Ptr, id : String) -> Result[Option[JobRec], String] {
+unsafe fn get_job_locked(db : Ptr, id : String) -> Result[Option[JobRec], String] {
   let st = raw_prepare(
     db,
     "SELECT id, session_id, kind, payload, status, result, updated_ms FROM jobs WHERE id = ?",
@@ -558,12 +558,12 @@ pub fn get_job(s : Store, id : String) -> Result[Option[JobRec], String] {
     s.db_addr.unlock()
     return Err("database is closed")
   }
-  let res = get_job_locked(i64_to_ptr(addr), id)
+  let res = unsafe { get_job_locked(i64_to_ptr(addr), id) }
   s.db_addr.unlock()
   res
 }
 
-fn query_count(db : Ptr, sql : String) -> Result[Int64, String] {
+unsafe fn query_count(db : Ptr, sql : String) -> Result[Int64, String] {
   let st = raw_prepare(db, sql)?
   let res = match raw_step(db, st) {
     Ok(true) => Ok(sq3_column_int64(st, 0))
@@ -574,7 +574,7 @@ fn query_count(db : Ptr, sql : String) -> Result[Int64, String] {
   res
 }
 
-fn stats_locked(db : Ptr) -> Result[StoreStats, String] {
+unsafe fn stats_locked(db : Ptr) -> Result[StoreStats, String] {
   let sessions = query_count(db, "SELECT COUNT(*) FROM sessions")?
   let messages = query_count(db, "SELECT COUNT(*) FROM messages")?
   let jobs_done = query_count(db, "SELECT COUNT(*) FROM jobs WHERE status = 'done'")?
@@ -593,7 +593,7 @@ pub fn stats(s : Store) -> Result[StoreStats, String] {
     s.db_addr.unlock()
     return Err("database is closed")
   }
-  let res = stats_locked(i64_to_ptr(addr))
+  let res = unsafe { stats_locked(i64_to_ptr(addr)) }
   s.db_addr.unlock()
   res
 }

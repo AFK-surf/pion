@@ -233,7 +233,7 @@ pub fn id(x : Int) -> Int { x }
 EOF
 wf > "$C_PKG/c_test.pion" <<'EOF'
 extern "C" fn c_link_helper() -> Int64 = "c_link_helper"
-test "c_helper" { debug_assert(c_link_helper() == 42L, "c_helper") }
+test "c_helper" { debug_assert(unsafe { c_link_helper() } == 42L, "c_helper") }
 EOF
 C_SHA_BEFORE="$(sha256_of "$C_PKG/helper.c")"
 H_SHA_BEFORE="$(sha256_of "$C_PKG/value.h")"
@@ -1020,7 +1020,7 @@ wf > "$LIB_PKG/archive_test.pion" <<'EOF'
 extern "C" fn payload_val() -> Int
 
 test "payload_is_7" {
-  debug_assert(payload_val() == 7, "expected 7")
+  debug_assert(unsafe { payload_val() } == 7, "expected 7")
 }
 EOF
 printf 'int payload_val(void) { return 7; }\n' > "$TMP/payload7.c"
@@ -1135,7 +1135,7 @@ EOF
 echo 'pub fn ok() -> Int { 1 }' > "$OBJ_PKG/src/lib.pion"
 wf > "$OBJ_PKG/obj_test.pion" <<'EOF'
 extern "C" fn payload_val() -> Int
-test "obj_is_7" { debug_assert(payload_val() == 7, "expected 7") }
+test "obj_is_7" { debug_assert(unsafe { payload_val() } == 7, "expected 7") }
 EOF
 cp "$TMP/payload7.o" "$OBJ_PKG/lib/bridge.o"
 CAS_OBJ="$TMP/cas_plain_obj"
@@ -1169,7 +1169,7 @@ EOF
   echo 'pub fn ok() -> Int { 1 }' > "$DEP_PKG/src/lib.pion"
   wf > "$DEP_PKG/dep_test.pion" <<'EOF'
 extern "C" fn payload_val() -> Int
-test "deplibs_is_7" { debug_assert(payload_val() == 7, "expected 7") }
+test "deplibs_is_7" { debug_assert(unsafe { payload_val() } == 7, "expected 7") }
 EOF
   ar rcs "$DEP_PKG/lib/payload.a" "$TMP/payload7.o"
   printf '#pragma comment(lib, "%s/lib/payload.a")\nint bridge_anchor(void) { return 0; }\n' "$DEP_PKG" > "$TMP/bridge.c"
@@ -1208,7 +1208,7 @@ EOF
   echo 'pub fn ok() -> Int { 1 }' > "$THIN_PKG/src/lib.pion"
   wf > "$THIN_PKG/thin_test.pion" <<'EOF'
 extern "C" fn payload_val() -> Int
-test "thin_is_7" { debug_assert(payload_val() == 7, "expected 7") }
+test "thin_is_7" { debug_assert(unsafe { payload_val() } == 7, "expected 7") }
 EOF
   cp "$TMP/payload7.o" "$THIN_PKG/lib/member.o"
   ar crsT "$THIN_PKG/lib/libpayload.a" "$THIN_PKG/lib/member.o"
@@ -1241,7 +1241,7 @@ EOF
   echo 'pub fn ok() -> Int { 1 }' > "$LDS_PKG/src/lib.pion"
   wf > "$LDS_PKG/lds_test.pion" <<'EOF'
 extern "C" fn payload_val() -> Int
-test "lds_is_7" { debug_assert(payload_val() == 7, "expected 7") }
+test "lds_is_7" { debug_assert(unsafe { payload_val() } == 7, "expected 7") }
 EOF
   cp "$TMP/payload7.o" "$LDS_PKG/lib/member.o"
   printf 'INPUT(%s/lib/member.o)\n' "$LDS_PKG" > "$LDS_PKG/lib/libpayload.so"
@@ -1447,22 +1447,22 @@ EOF
   wf > "$CSRC_DEPLIB_PKG/src/main.pion" <<'EOF'
 extern "C" fn bridge_val() -> Int = "bridge_val"
 pub fn main(world : World) -> Int {
-  io_println(world, bridge_val().to_string())
+  io_println(world, unsafe { bridge_val() }.to_string())
   0
 }
 EOF
   wf > "$CSRC_DEPLIB_PKG/src/lib_test.pion" <<'EOF'
 test "csrc_deplib_payload" {
-  debug_assert(bridge_val() == 7, "csrc_deplib_payload")
+  debug_assert(unsafe { bridge_val() } == 7, "csrc_deplib_payload")
 }
 EOF
   wf > "$CSRC_DEPLIB_PKG/src/lib_bench.pion" <<'EOF'
 bench "csrc_deplib_bench" {
   bench_loop {
-    if bridge_val() != 7 {
+    if (unsafe { bridge_val() }) != 7 {
       panic("csrc_deplib_bench")
     }
-    black_box(bridge_val())
+    black_box(unsafe { bridge_val() })
   }
 }
 EOF
@@ -1551,10 +1551,10 @@ extern "C" fn payload_val() -> Int
 
 bench "bench_obj_payload" {
   bench_loop {
-    if payload_val() != 7 {
+    if (unsafe { payload_val() }) != 7 {
       panic("bench_obj_payload")
     }
-    black_box(payload_val())
+    black_box(unsafe { payload_val() })
   }
 }
 EOF
@@ -1591,7 +1591,7 @@ os.mkfifo(go)
 (app / "src/lib.pion").write_text("pub fn one() -> Int { 1 }\n")
 (app / "src/lib_test.pion").write_text(
     'extern "C" fn wait_gate() -> Int\n'
-    'test "first waits" { debug_assert(wait_gate() == 7, "gate") }\n'
+    'test "first waits" { debug_assert(unsafe { wait_gate() } == 7, "gate") }\n'
     'test "second passes" { debug_assert(one() == 1, "one") }\n'
 )
 (app / "gate.c").write_text(
@@ -1694,7 +1694,7 @@ pub fn one() -> Int { 1 }
 EOF
   wf > "$INCBIN_PKG/src/lib_test.pion" <<'EOF'
 extern "C" fn asset_byte() -> Int = "asset_byte"
-test "incbin_value" { debug_assert(asset_byte() == 7, "incbin changed") }
+test "incbin_value" { debug_assert(unsafe { asset_byte() } == 7, "incbin changed") }
 EOF
   if [ "$(uname -s)" = "Darwin" ]; then
     wf > "$INCBIN_PKG/asset.c" <<EOF
@@ -1791,7 +1791,7 @@ pub fn one() -> Int { 1 }
 EOF
   wf > "$RSP_PKG/src/lib_test.pion" <<'EOF'
 extern "C" fn bridge() -> Int = "bridge"
-test "rsp_value" { debug_assert(bridge() == 7, "rsp changed") }
+test "rsp_value" { debug_assert(unsafe { bridge() } == 7, "rsp changed") }
 EOF
   printf '#include <stdint.h>\nint64_t bridge(void) { return ASSET_VALUE; }\n' > "$RSP_PKG/bridge.c"
   printf '%s\n' "-DASSET_VALUE=7" > "$RSP_FILE"
@@ -1830,7 +1830,7 @@ pub fn one() -> Int { 1 }
 EOF
 wf > "$CMT_PKG/src/lib_test.pion" <<'EOF'
 extern "C" fn bridge() -> Int = "bridge"
-test "cmt_ok" { debug_assert(bridge() == 7, "ok") }
+test "cmt_ok" { debug_assert(unsafe { bridge() } == 7, "ok") }
 EOF
 printf '#include <stdint.h>\nint64_t bridge(void) { return 7; }\n' > "$CMT_PKG/bridge.c"
 PION_CACHE_DIR="$CAS_CMT" "$PIONC" test --no-run --json -o "$TMP/cmt_out_v1" "$CMT_PKG" > "$TMP/cmt1.json"
@@ -1868,7 +1868,7 @@ pub fn one() -> Int { 1 }
 EOF
 wf > "$HASINC_PKG/src/lib_test.pion" <<'EOF'
 extern "C" fn bridge() -> Int = "bridge"
-test "hasinc_val" { debug_assert(bridge() == 7, "expected 7") }
+test "hasinc_val" { debug_assert(unsafe { bridge() } == 7, "expected 7") }
 EOF
 wf > "$HASINC_PKG/bridge.c" <<'EOF'
 #include <stdint.h>
@@ -1908,7 +1908,7 @@ pub fn one() -> Int { 1 }
 EOF
   wf > "$GCH_PKG/src/lib_test.pion" <<'EOF'
 extern "C" fn bridge() -> Int = "bridge"
-test "gch_val" { debug_assert(bridge() == 7, "expected 7") }
+test "gch_val" { debug_assert(unsafe { bridge() } == 7, "expected 7") }
 EOF
   printf '#include "config-value.h"\n' > "$GCH_PKG/config.h"
   printf '#include "config.h"\nlong bridge(void) { return VALUE; }\n' > "$GCH_PKG/bridge.c"
@@ -1939,7 +1939,7 @@ if [ "$(uname -s)" = "Linux" ] || [ "$(uname -s)" = "Darwin" ]; then
   BARE_LIB_DIR="$TMP/bare_lib_dir"
   CAS_BARE_LIB="$TMP/cas_bare_lib"
   mkdir -p "$BARE_LIB_DIR" "$CAS_BARE_LIB"
-  printf 'extern "C" fn payload_val() -> Int\ntest "bare_lib" { debug_assert(payload_val() == 7, "v7") }\n' > "$BARE_LIB_DIR/suite_test.pion"
+  printf 'extern "C" fn payload_val() -> Int\ntest "bare_lib" { debug_assert(unsafe { payload_val() } == 7, "v7") }\n' > "$BARE_LIB_DIR/suite_test.pion"
   cp "$TMP/payload7.o" "$BARE_LIB_DIR/member.o"
   ar rcs "$BARE_LIB_DIR/libfixture.a" "$BARE_LIB_DIR/member.o"
   LIBRARY_PATH="$BARE_LIB_DIR" PION_CACHE_DIR="$CAS_BARE_LIB" "$PIONC" test --no-run --json -lfixture -o "$TMP/bare_lib_out" "$BARE_LIB_DIR/suite_test.pion" > "$TMP/bare_lib_ok.json"
@@ -1982,7 +1982,7 @@ pub fn one() -> Int { 1 }
 EOF
   wf > "$MINCBIN_PKG/src/lib_test.pion" <<'EOF'
 extern "C" fn bridge() -> Int = "bridge"
-test "macro_incbin_value" { debug_assert(bridge() == 7, "macro incbin changed") }
+test "macro_incbin_value" { debug_assert(unsafe { bridge() } == 7, "macro incbin changed") }
 EOF
   if [ "$(uname -s)" = "Darwin" ]; then
     wf > "$MINCBIN_PKG/bridge.c" <<EOF
@@ -2089,7 +2089,7 @@ EOF
   printf 'pub fn one() -> Int { 1 }\n' > "$R21_PKG/src/lib.pion"
   wf > "$R21_PKG/src/lib_test.pion" <<'EOF'
 extern "C" fn r21_sample_val() -> Int
-test "seven" { debug_assert(r21_sample_val() == 7, "val") }
+test "seven" { debug_assert(unsafe { r21_sample_val() } == 7, "val") }
 EOF
   REAL_CC="$(command -v cc)"
   R21_CC="$R21_LIB_DIR/wrap-cc"

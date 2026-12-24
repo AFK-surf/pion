@@ -418,9 +418,10 @@ allow_deps = ["ext_c"]
 
 ### E_UNSAFE_REQUIRED
 
-The operation requires an unsafe context under `[unsafe] check = "deny"`.
+The operation requires an unsafe context under the default `"deny"` policy.
 Check its preconditions, then place the operation in an explicit `unsafe { ... }` block.
-The same operation reports `W_UNSAFE_REQUIRED` in warn mode.
+A bare `Ptr` parameter requires an `unsafe fn` declaration and guarded callers, or a nominal wrapper that encapsulates the pointer. For a closure with a bare pointer parameter, use a nominal wrapper or an unsafe named function.
+Warn mode reports `W_UNSAFE_REQUIRED` for the same cases.
 
 ### E_UNSAFE_FORBIDDEN
 

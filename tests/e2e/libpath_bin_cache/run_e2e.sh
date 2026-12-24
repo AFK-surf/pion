@@ -57,11 +57,11 @@ EOF
 cat > "$APP/src/main.pion" <<'EOF'
 extern "C" fn lpx_val() -> Int64
 fn main(world : World) -> Unit {
-  io_println(world, lpx_val().to_string())
+  io_println(world, unsafe { lpx_val() }.to_string())
 }
 EOF
 cat > "$APP/src/lpx_test.pion" <<'EOF'
-test "lpx_is_7" { debug_assert(lpx_val() == 7L, "expected 7") }
+test "lpx_is_7" { debug_assert(unsafe { lpx_val() } == 7L, "expected 7") }
 EOF
 
 # mk_obj <out.o> <value> [extra C line]

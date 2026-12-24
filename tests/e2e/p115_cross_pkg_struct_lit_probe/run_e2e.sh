@@ -260,8 +260,8 @@ printf '[workspace]\nmembers = ["dep_a", "dep_b", "ta", "tb"]\n' > "$E160_WS/pio
 for P in dep_a dep_b; do
   printf '[package]\nname = "%s"\nversion = "0.1.0"\n' "$P" > "$E160_WS/$P/pion.toml"
 done
-printf 'pub extern "C" fn e160_cb(x : Int) -> Int {\n  x + 1\n}\n\npub fn a(x : Int) -> Int {\n  e160_cb(x)\n}\n' > "$E160_WS/dep_a/src/lib.pion"
-printf 'pub extern "C" fn e160_cb(x : Double, y : Double) -> Double {\n  x + y\n}\n\npub fn b(x : Double) -> Double {\n  e160_cb(x, 1.0)\n}\n' > "$E160_WS/dep_b/src/lib.pion"
+printf 'pub extern "C" fn e160_cb(x : Int) -> Int {\n  x + 1\n}\n\npub fn a(x : Int) -> Int {\n  unsafe { e160_cb(x) }\n}\n' > "$E160_WS/dep_a/src/lib.pion"
+printf 'pub extern "C" fn e160_cb(x : Double, y : Double) -> Double {\n  x + y\n}\n\npub fn b(x : Double) -> Double {\n  unsafe { e160_cb(x, 1.0) }\n}\n' > "$E160_WS/dep_b/src/lib.pion"
 for P in ta tb; do
   D="dep_$(printf '%s' "$P" | cut -c2)"
   printf '[package]\nname = "%s"\nversion = "0.1.0"\n\n[dependencies]\n%s = { path = "../%s" }\n' "$P" "$D" "$D" > "$E160_WS/$P/pion.toml"

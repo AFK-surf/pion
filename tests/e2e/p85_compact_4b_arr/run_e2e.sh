@@ -637,30 +637,30 @@ extern "C" fn direct_sort(a : Ptr) -> Unit = "pion_arr_sort_int"
 // A `PionArray` header (`len`, `cap`, `elem_is_obj`, `elem_stride`, `data`)
 // over `n` slots of `stride` bytes, filled with a scrambled sequence.
 fn fake_arr(n : Int, stride : Int) -> Ptr {
-  let h = ptr_alloc(32L)
-  let d = ptr_alloc((n * stride).to_int64())
-  ptr_write_i64(h, 0L, n.to_int64())
-  ptr_write_i64(h, 8L, n.to_int64())
-  ptr_write_i32(h, 16L, 0)
-  ptr_write_i32(h, 20L, stride)
-  ptr_write_ptr(h, 24L, d)
+  let h = unsafe { ptr_alloc(32L) }
+  let d = unsafe { ptr_alloc((n * stride).to_int64()) }
+  unsafe { ptr_write_i64(h, 0L, n.to_int64()) }
+  unsafe { ptr_write_i64(h, 8L, n.to_int64()) }
+  unsafe { ptr_write_i32(h, 16L, 0) }
+  unsafe { ptr_write_i32(h, 20L, stride) }
+  unsafe { ptr_write_ptr(h, 24L, d) }
   let mut i = 0
   while i < n {
     let v = (n - i) * 37 % 101 - 50
     let off = (i * stride).to_int64()
     if stride == 8 {
-      ptr_write_i64(d, off, v.to_int64())
+      unsafe { ptr_write_i64(d, off, v.to_int64()) }
     } else if stride == 4 {
-      ptr_write_i32(d, off, v)
+      unsafe { ptr_write_i32(d, off, v) }
     } else {
-      ptr_write_u8(d, off, v + 50)
+      unsafe { ptr_write_u8(d, off, v + 50) }
     }
     i = i + 1
   }
   if stride == 1 {
     // unsigned byte order past 127
-    ptr_write_u8(d, 7L, 255)
-    ptr_write_u8(d, 11L, 128)
+    unsafe { ptr_write_u8(d, 7L, 255) }
+    unsafe { ptr_write_u8(d, 11L, 128) }
   }
   h
 }
@@ -673,26 +673,26 @@ pub extern "C" fn plug_sort() -> Int64 = "plug_sort" {
   for stride in [8, 4, 1] {
     let n = 300
     let h = fake_arr(n, stride)
-    direct_sort(h)
-    let d = ptr_read_ptr(h, 24L)
+    unsafe { direct_sort(h) }
+    let d = unsafe { ptr_read_ptr(h, 24L) }
     let mut i = 0
     let mut prev = -1000000L
     while i < n {
       let off = (i * stride).to_int64()
       let v = if stride == 8 {
-        ptr_read_i64(d, off)
+        unsafe { ptr_read_i64(d, off) }
       } else if stride == 4 {
-        ptr_read_i32(d, off).to_int64()
+        unsafe { ptr_read_i32(d, off) }.to_int64()
       } else {
-        ptr_read_u8(d, off).to_int64()
+        unsafe { ptr_read_u8(d, off) }.to_int64()
       }
       if v < prev { bad = bad + 1 }
       prev = v
       sum = sum + v * (i + 1).to_int64()
       i = i + 1
     }
-    ptr_free(d)
-    ptr_free(h)
+    unsafe { ptr_free(d) }
+    unsafe { ptr_free(h) }
   }
   bad.to_int64() * 1000000000L + sum
 }

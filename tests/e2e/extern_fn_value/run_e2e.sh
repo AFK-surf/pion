@@ -74,6 +74,7 @@ pub fn run_mono_extern_val[T](_tag : T, a : Int, b : Int) -> Int {
   bump(3)
   f(a, b)
 }
+#![allow_unsafe]
 EOF
 
 cat > "$WS/mid/pion.toml" <<'EOF'
@@ -91,6 +92,7 @@ import "extlib" as e
 pub fn run_def(a : Int, b : Int, f : (Int, Int) -> Int = e::c_add_i32) -> Int {
   f(a, b)
 }
+#![allow_unsafe]
 EOF
 
 cat > "$WS/decoy/pion.toml" <<'EOF'
@@ -199,6 +201,7 @@ fn main(world : World) -> Unit {
   debug_assert(acc == 25, "void acc should be 7+11+4+3=25")
   io_println(world, "extern_fn_value ok acc=" + acc.to_string())
 }
+#![allow_unsafe]
 EOF
 
 PION_CACHE_DIR="$CAS" "$PIONC" build -o "$TMP_DIR/app_bin" "$WS/app"

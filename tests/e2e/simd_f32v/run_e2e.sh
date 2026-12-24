@@ -130,11 +130,11 @@ fn main(world : World) -> Unit {
   let r : FixedArray[Float] = FixedArray::make(cap, 0.0f)
   let buf : FixedArray[Float] = FixedArray::make(cap + 16, 0.0f)
   let rbuf : FixedArray[Float] = FixedArray::make(cap + 16, 0.0f)
-  let pa = fixed_array_data_ptr(a)
-  let pb = fixed_array_data_ptr(b)
-  let pw = fixed_array_data_ptr(w)
-  let pd = fixed_array_data_ptr(d)
-  let pbuf = fixed_array_data_ptr(buf)
+  let pa = unsafe { fixed_array_data_ptr(a) }
+  let pb = unsafe { fixed_array_data_ptr(b) }
+  let pw = unsafe { fixed_array_data_ptr(w) }
+  let pd = unsafe { fixed_array_data_ptr(d) }
+  let pbuf = unsafe { fixed_array_data_ptr(buf) }
   let seed : FixedArray[UInt] = [0x9E3779B9U]
   let mut h : UInt = 2166136261U
 
@@ -147,7 +147,7 @@ fn main(world : World) -> Unit {
     d[i] = fb(0xDEADBEEFU)
     i = i + 1
   }
-  simd_add_scaled_sum_f32(pd, pa, pb, pw, fb(0x3F7FFFFEU), 17)
+  unsafe { simd_add_scaled_sum_f32(pd, pa, pb, pw, fb(0x3F7FFFFEU), 17) }
   i = 0
   while i < 17 {
     if bits(d[i]) != 0U { panic("add_scaled_sum anti-FMA lane " + i.to_string() + " = " + bits(d[i]).to_string()) }
@@ -160,7 +160,7 @@ fn main(world : World) -> Unit {
     w[i] = fb(0x3F7FFFFEU)
     i = i + 1
   }
-  simd_lerp_f32(pd, pa, pb, pw, 17)
+  unsafe { simd_lerp_f32(pd, pa, pb, pw, 17) }
   i = 0
   while i < 17 {
     if bits(d[i]) != 0x34000000U { panic("lerp anti-FMA lane " + i.to_string() + " = " + bits(d[i]).to_string()) }
@@ -168,9 +168,9 @@ fn main(world : World) -> Unit {
   }
 
   // n == 0 touches nothing.
-  simd_lerp_f32(ptr_null(), ptr_null(), ptr_null(), ptr_null(), 0)
-  simd_add_scaled_sum_f32(ptr_null(), ptr_null(), ptr_null(), ptr_null(), 1.0f, 0)
-  simd_floor_sum_update_f32(ptr_null(), ptr_null(), ptr_null(), ptr_null(), 1.0f, 1.0f, true, 0)
+  unsafe { simd_lerp_f32(ptr_null(), ptr_null(), ptr_null(), ptr_null(), 0) }
+  unsafe { simd_add_scaled_sum_f32(ptr_null(), ptr_null(), ptr_null(), ptr_null(), 1.0f, 0) }
+  unsafe { simd_floor_sum_update_f32(ptr_null(), ptr_null(), ptr_null(), ptr_null(), 1.0f, 1.0f, true, 0) }
 
   let lens : FixedArray[Int] = [0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 257]
   let scalars : FixedArray[UInt] = [
@@ -201,21 +201,21 @@ fn main(world : World) -> Unit {
     copy_into(r, d)
     i = 0
     while i < n { r[i] = ref_lerp(a[i], b[i], w[i]); i = i + 1 }
-    simd_lerp_f32(pd, pa, pb, pw, n)
+    unsafe { simd_lerp_f32(pd, pa, pb, pw, n) }
     check(d, r, "lerp", round)
 
     i = 0
     while i < n { r[i] = ref_scaled(a[i], b[i], w[i], k); i = i + 1 }
-    simd_add_scaled_sum_f32(pd, pa, pb, pw, k, n)
+    unsafe { simd_add_scaled_sum_f32(pd, pa, pb, pw, k, n) }
     check(d, r, "add_scaled_sum", round)
 
     i = 0
     while i < n { r[i] = ref_floor_upd(a[i], b[i], w[i], bias, k, sub); i = i + 1 }
-    simd_floor_sum_update_f32(pd, pa, pb, pw, bias, k, sub, n)
+    unsafe { simd_floor_sum_update_f32(pd, pa, pb, pw, bias, k, sub, n) }
     check(d, r, "floor_sum_update", round)
     i = 0
     while i < n { r[i] = ref_floor_upd(a[i], b[i], w[i], bias, k, !sub); i = i + 1 }
-    simd_floor_sum_update_f32(pd, pa, pb, pw, bias, k, !sub, n)
+    unsafe { simd_floor_sum_update_f32(pd, pa, pb, pw, bias, k, !sub, n) }
     check(d, r, "floor_sum_update(!sub)", round)
     i = 0
     while i < cap { h = hash(h, d[i]); i = i + 1 }
@@ -225,19 +225,19 @@ fn main(world : World) -> Unit {
     copy_into(r, d)
     i = 0
     while i < n { r[i] = ref_floor_upd(a[i], b[i], b[i], bias, k, sub); i = i + 1 }
-    simd_floor_sum_update_f32(pd, pd, pb, pb, bias, k, sub, n)
+    unsafe { simd_floor_sum_update_f32(pd, pd, pb, pb, bias, k, sub, n) }
     check(d, r, "floor_sum_update(dst==base, l==r)", round)
     copy_into(d, a)
     copy_into(r, d)
     i = 0
     while i < n { r[i] = ref_scaled(a[i], b[i], b[i], k); i = i + 1 }
-    simd_add_scaled_sum_f32(pd, pd, pb, pb, k, n)
+    unsafe { simd_add_scaled_sum_f32(pd, pd, pb, pb, k, n) }
     check(d, r, "add_scaled_sum(dst==base, l==r)", round)
     copy_into(d, w)
     copy_into(r, d)
     i = 0
     while i < n { r[i] = ref_lerp(a[i], b[i], w[i]); i = i + 1 }
-    simd_lerp_f32(pd, pa, pb, pd, n)
+    unsafe { simd_lerp_f32(pd, pa, pb, pd, n) }
     check(d, r, "lerp(dst==w)", round)
     i = 0
     while i < cap { h = hash(h, d[i]); i = i + 1 }
@@ -251,8 +251,8 @@ fn main(world : World) -> Unit {
       i = 0
       while i < cap + 16 { buf[i] = rand_val(seed); i = i + 1 }
       copy_into(rbuf, buf)
-      let src = ptr_offset(pbuf, 32L)
-      let dstp = ptr_offset(pbuf, (32 + sh * 4).to_int64())
+      let src = unsafe { ptr_offset(pbuf, 32L) }
+      let dstp = unsafe { ptr_offset(pbuf, (32 + sh * 4).to_int64()) }
       let in0 = if slot == 0 { src } else { pa }
       let in1 = if slot == 1 { src } else { pb }
       let in2 = if slot == 2 { src } else { pw }
@@ -273,11 +273,11 @@ fn main(world : World) -> Unit {
         i = i + 1
       }
       if op == 0 {
-        simd_lerp_f32(dstp, in0, in1, in2, n)
+        unsafe { simd_lerp_f32(dstp, in0, in1, in2, n) }
       } else if op == 1 {
-        simd_add_scaled_sum_f32(dstp, in0, in1, in2, k, n)
+        unsafe { simd_add_scaled_sum_f32(dstp, in0, in1, in2, k, n) }
       } else {
-        simd_floor_sum_update_f32(dstp, in0, in1, in2, bias, k, sub, n)
+        unsafe { simd_floor_sum_update_f32(dstp, in0, in1, in2, bias, k, sub, n) }
       }
       check(buf, rbuf, "partial overlap", round)
       pairs[op * 3 + slot] = pairs[op * 3 + slot] + 1
@@ -299,9 +299,9 @@ EOF
 cat > "$TMP_DIR/f32v_neg.pion" <<'EOF'
 fn main(world : World) -> Unit {
   let d : FixedArray[Float] = [1.5f, 2.5f, 3.5f, 4.5f]
-  let p = fixed_array_data_ptr(d)
+  let p = unsafe { fixed_array_data_ptr(d) }
   io_println(world, "before")
-  simd_lerp_f32(p, p, p, p, -3)
+  unsafe { simd_lerp_f32(p, p, p, p, -3) }
   io_println(world, "after " + d[0].to_string())
 }
 EOF
@@ -310,12 +310,12 @@ cat > "$TMP_DIR/f32v_0imp.pion" <<'EOF'
 pub extern "C" fn run_f32v(mode : Int) -> Int {
   let d : FixedArray[Float] = [1.0f, 2.0f, 3.0f, 4.0f, 5.0f]
   let a : FixedArray[Float] = [0.5f, 0.25f, -0.0f, 7.0f, 8.0f]
-  let p = fixed_array_data_ptr(d)
-  let q = fixed_array_data_ptr(a)
+  let p = unsafe { fixed_array_data_ptr(d) }
+  let q = unsafe { fixed_array_data_ptr(a) }
   let n = if mode == 1 { -1 } else if mode == 2 { 1073741824 } else { 5 }
-  simd_lerp_f32(p, q, p, q, n)
-  simd_add_scaled_sum_f32(p, p, q, q, 0.5f, n)
-  simd_floor_sum_update_f32(p, p, q, p, -0.0f, 2.0f, true, n)
+  unsafe { simd_lerp_f32(p, q, p, q, n) }
+  unsafe { simd_add_scaled_sum_f32(p, p, q, q, 0.5f, n) }
+  unsafe { simd_floor_sum_update_f32(p, p, q, p, -0.0f, 2.0f, true, n) }
   (d[0] * 1000.0f).to_int() + (d[4] * 10.0f).to_int()
 }
 

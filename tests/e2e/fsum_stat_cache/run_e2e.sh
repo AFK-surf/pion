@@ -857,13 +857,13 @@ for MODE in plain any_thread; do
   # `spawn` -> plain wrapper -> the local bodied export, in both modes.
   cat > "$F12/m.pion" <<'PION'
 let LOG : Array[Int] = []
-fn wrap() -> Int { ex_entry(1) }
+fn wrap() -> Int { unsafe { ex_entry(1) } }
 pub fn main(w : World) -> Unit {
   LOG.push(1)
   scope(w, fn(s : Scope) -> Unit {
     spawn(s, fn() -> Unit { let _ = wrap() })
   })
-  io_println(w, "r=" + ex_entry(3).to_string() + "," + LOG.length().to_string())
+  io_println(w, "r=" + unsafe { ex_entry(3) }.to_string() + "," + LOG.length().to_string())
 }
 PION
   N12=0
@@ -1273,7 +1273,7 @@ ver_xh() {
   printf 'pub fn hx() -> Int {\n  %s\n}\n' "$1" > "$F13X/h.pion"
 }
 printf 'pub extern "C" fn gx_entry(k : Int) -> Int = "pion_gx_entry" {\n  k + gid(1, "e")\n}\n' > "$F13X/e.pion"
-printf 'pub fn main(w : World) -> Unit {\n  io_println(w, "x=" + (gx_entry(3) + gid(2, 0) + hx()).to_string())\n}\n' > "$F13X/m.pion"
+printf 'pub fn main(w : World) -> Unit {\n  io_println(w, "x=" + (unsafe { gx_entry(3) } + gid(2, 0) + hx()).to_string())\n}\n' > "$F13X/m.pion"
 bx() {
   lbl="$1"
   set +e

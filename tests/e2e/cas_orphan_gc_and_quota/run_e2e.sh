@@ -680,18 +680,18 @@ extern "C" fn fopen(path : Ptr, mode : Ptr) -> Ptr
 extern "C" fn fclose(fp : Ptr) -> Int
 
 bench "sync_spin" {
-  let rf = fopen("$BENCH_READY".as_cstr(), "r".as_cstr())
+  let rf = unsafe { fopen("$BENCH_READY".as_cstr(), "r".as_cstr()) }
   if ptr_is_null(rf) {
-    let wf = fopen("$BENCH_READY".as_cstr(), "w".as_cstr())
+    let wf = unsafe { fopen("$BENCH_READY".as_cstr(), "w".as_cstr()) }
     if !ptr_is_null(wf) {
-      let _ = fclose(wf)
+      let _ = unsafe { fclose(wf) }
     }
     let mut saw = false
     let mut tries = 0
     while tries < 200000 {
-      let df = fopen("$PRUNE_DONE".as_cstr(), "r".as_cstr())
+      let df = unsafe { fopen("$PRUNE_DONE".as_cstr(), "r".as_cstr()) }
       if !ptr_is_null(df) {
-        let _ = fclose(df)
+        let _ = unsafe { fclose(df) }
         saw = true
         break
       }
@@ -702,12 +702,12 @@ bench "sync_spin" {
     if !saw {
       panic("BENCH_HANDSHAKE_TIMEOUT")
     }
-    let sf = fopen("$BENCH_SAW_DONE".as_cstr(), "w".as_cstr())
+    let sf = unsafe { fopen("$BENCH_SAW_DONE".as_cstr(), "w".as_cstr()) }
     if !ptr_is_null(sf) {
-      let _ = fclose(sf)
+      let _ = unsafe { fclose(sf) }
     }
   } else {
-    let _ = fclose(rf)
+    let _ = unsafe { fclose(rf) }
   }
   let mut s = 0
   let mut i = 0
@@ -882,7 +882,7 @@ cat > "$CSTUB_PKG/main.pion" <<'EOF'
 extern "C" fn cstub_adopt_add(a : Int, b : Int) -> Int
 
 fn main(w : World) -> Unit {
-  io_println(w, cstub_adopt_add(19, 23).to_string())
+  io_println(w, unsafe { cstub_adopt_add(19, 23) }.to_string())
 }
 EOF
 CAS7_SRC="$TMP_DIR/cas7_src"

@@ -68,7 +68,7 @@ int64_t tm_dep_c_val(void) { return 10; }
 EOF
 wf > "$WS/dep/src/lib.pion" <<'EOF'
 extern "C" fn tm_dep_c_val() -> Int64
-pub fn dep_num() -> Int64 { tm_dep_c_val() + 1L }
+pub fn dep_num() -> Int64 { unsafe { tm_dep_c_val() } + 1L }
 EOF
 wf > "$WS/dep/src/dep_test.pion" <<'EOF'
 test "dep_basic" { debug_assert(dep_num() == 11L, "dep_basic") }
@@ -240,7 +240,7 @@ EOF
 # (c) Edit upstream dep implementation ONLY (`.o` changes, `.pionsig` UNCHANGED!)
 wf > "$WS/dep/src/lib.pion" <<'EOF'
 extern "C" fn tm_dep_c_val() -> Int64
-pub fn dep_num() -> Int64 { tm_dep_c_val() + 2L }
+pub fn dep_num() -> Int64 { unsafe { tm_dep_c_val() } + 2L }
 EOF
 if PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS" "$PIONC" test --deps --jobs 4 --json "$WS/app" \
   > "$TMP_DIR/inv_c.json" 2> "$TMP_DIR/inv_c.trace"; then
@@ -260,13 +260,13 @@ assert "[cas] test=mid MISS bin=" in t and "[cas] test=app MISS bin=" in t and "
 PYEOF
 wf > "$WS/dep/src/lib.pion" <<'EOF'
 extern "C" fn tm_dep_c_val() -> Int64
-pub fn dep_num() -> Int64 { tm_dep_c_val() + 1L }
+pub fn dep_num() -> Int64 { unsafe { tm_dep_c_val() } + 1L }
 EOF
 
 # (d) Edit upstream dep public signature (`.pionsig` changes) -> must invalidate downstream
 wf > "$WS/dep/src/lib.pion" <<'EOF'
 extern "C" fn tm_dep_c_val() -> Int64
-pub fn dep_num() -> Int64 { tm_dep_c_val() + 1L }
+pub fn dep_num() -> Int64 { unsafe { tm_dep_c_val() } + 1L }
 pub fn dep_extra() -> Int64 { 7L }
 EOF
 PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS" "$PIONC" test --deps --jobs 4 --json "$WS/app" \
@@ -1061,14 +1061,14 @@ if [ "$(uname -s)" = "Linux" ] || [ "$(uname -s)" = "Darwin" ]; then
     ar rcs "$1/lib$2.a" "$XL/$2.o"
   }
   printf '[package]\nname = "lp"\nversion = "0.1.0"\n\n[link]\nlibs = ["e155lp"]\n' > "$XL/lp/pion.toml"
-  printf 'extern "C" fn e155_lp_val() -> Int64\npub fn v() -> Int64 { e155_lp_val() }\n' > "$XL/lp/src/lib.pion"
+  printf 'extern "C" fn e155_lp_val() -> Int64\npub fn v() -> Int64 { unsafe { e155_lp_val() } }\n' > "$XL/lp/src/lib.pion"
   printf 'test "lp_one" { debug_assert(v() == 1L, "lp_one") }\ntest "lp_two" { debug_assert(v() + 1L == 2L, "lp_two") }\n' > "$XL/lp/src/lp_test.pion"
   printf '[package]\nname = "sp"\nversion = "0.1.0"\n\n[link]\nlibs = ["e155sp"]\nsearch_paths = ["extlib"]\n' > "$XL/sp/pion.toml"
-  printf 'extern "C" fn e155_sp_val() -> Int64\npub fn v() -> Int64 { e155_sp_val() }\n' > "$XL/sp/src/lib.pion"
+  printf 'extern "C" fn e155_sp_val() -> Int64\npub fn v() -> Int64 { unsafe { e155_sp_val() } }\n' > "$XL/sp/src/lib.pion"
   printf 'test "sp_one" { debug_assert(v() == 1L, "sp_one") }\n' > "$XL/sp/src/sp_test.pion"
   printf '[package]\nname = "cs"\nversion = "0.1.0"\n\n[link.test]\nc_sources = ["stub.c"]\n' > "$XL/cs/pion.toml"
   printf 'pub fn one() -> Int64 { 1L }\n' > "$XL/cs/src/lib.pion"
-  printf 'extern "C" fn e155_cs_val() -> Int64\ntest "cs_one" { debug_assert(e155_cs_val() == one(), "cs_one") }\n' > "$XL/cs/src/cs_test.pion"
+  printf 'extern "C" fn e155_cs_val() -> Int64\ntest "cs_one" { debug_assert(unsafe { e155_cs_val() } == one(), "cs_one") }\n' > "$XL/cs/src/cs_test.pion"
   printf '#include <stdint.h>\nint64_t e155_cs_val(void) { return 1; }\n' > "$XL/cs/stub.c"
   mk_lib22 "$XL/libdir" e155lp e155_lp_val 1
   mk_lib22 "$XL/sp/extlib" e155sp e155_sp_val 1

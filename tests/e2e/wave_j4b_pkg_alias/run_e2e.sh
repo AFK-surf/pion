@@ -450,7 +450,7 @@ import "c1"
 import "c2"
 
 pub fn main() -> Int {
-  c1::exp1() + c2::exp2()
+  unsafe { c1::exp1() + c2::exp2() }
 }
 EOF
 set +e
@@ -687,7 +687,7 @@ import "c1"
 import "c2"
 
 pub fn main() -> Int {
-  c1::exp1() + c2::exp2()
+  unsafe { c1::exp1() + c2::exp2() }
 }
 EOF
 

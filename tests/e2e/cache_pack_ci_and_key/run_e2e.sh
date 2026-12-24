@@ -681,7 +681,7 @@ CAS8="$TMP_DIR/cas8"
 mkdir -p "$W8/dep/src" "$W8/dep/csrc" "$W8/lib/src" "$W8/app/src" "$CAS8"
 printf '[package]\nname = "dep8"\nversion = "0.1.0"\n\n[link]\nc_sources = ["csrc/dep8.c"]\n' > "$W8/dep/pion.toml"
 printf '#include <stdint.h>\nint64_t dep8_c(void) { return 40; }\n' > "$W8/dep/csrc/dep8.c"
-printf 'extern "C" fn dep8_c() -> Int64\npub fn dep8_num() -> Int64 { dep8_c() }\n' > "$W8/dep/src/lib.pion"
+printf 'extern "C" fn dep8_c() -> Int64\npub fn dep8_num() -> Int64 { unsafe { dep8_c() } }\n' > "$W8/dep/src/lib.pion"
 printf '[package]\nname = "lib8"\nversion = "0.1.0"\n\n[dependencies]\ndep8 = { path = "../dep" }\n' > "$W8/lib/pion.toml"
 printf 'import "dep8"\npub fn lib8_num() -> Int64 { dep8::dep8_num() + 1L }\n' > "$W8/lib/src/lib.pion"
 printf 'test "lib8_ok" { debug_assert(lib8_num() == 41L, "lib8") }\n' > "$W8/lib/src/lib_test.pion"
@@ -1174,7 +1174,7 @@ int64_t dep7_c_val(void) { return DEP7_BASE + 2; }
 EOF
 wf > "$WS7/dep/src/lib.pion" <<'EOF'
 extern "C" fn dep7_c_val() -> Int64
-pub fn dep7_num() -> Int64 { dep7_c_val() }
+pub fn dep7_num() -> Int64 { unsafe { dep7_c_val() } }
 EOF
 wf > "$WS7/app/pion.toml" <<'EOF'
 [package]

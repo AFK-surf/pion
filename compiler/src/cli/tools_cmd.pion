@@ -619,7 +619,7 @@ fn drv_run_init_cmd(
 /// `$HOME/.cache/pion/registry`; `<sha256(url)>.git` is a bare mirror of each
 /// registry's index repository.
 fn drv_registry_cache_root(world : World) -> String {
-  let is_win = c_cli_is_windows() != 0
+  let is_win = unsafe { c_cli_is_windows() } != 0
   let custom_reg = drv_env_str(world, "PION_REGISTRY_CACHE_DIR")
   let custom_dep = drv_env_str(world, "PION_DEP_CACHE_DIR")
   let custom = drv_env_str(world, "PION_CACHE_DIR")
@@ -930,7 +930,7 @@ extern "C" fn c_fs_cpath(data : Ptr, len : Int64) -> Ptr = "pion_fs_cpath"
 /// would cut it short); `c_fs_mkdir_excl` / `c_fs_rmdir` / `c_fs_trylock` / `c_fs_canon_path`
 /// refuse null. The pointer borrows `s`, so pass a named local.
 fn drv_cpath(s : String) -> Ptr {
-  c_fs_cpath(str_data_ptr(s), s.length().to_int64())
+  unsafe { c_fs_cpath(str_data_ptr(s), s.length().to_int64()) }
 }
 
 ///|
@@ -941,9 +941,9 @@ fn drv_cpath(s : String) -> Ptr {
 fn drv_mktemp_dir_near(world : World, path : String) -> Result[String, String] {
   let mut k = 0
   while k < 32 {
-    let seq = c_cli_next_seq().to_string()
+    let seq = unsafe { c_cli_next_seq() }.to_string()
     let cand = drv_tmp_path(path, drv_tmp_tag(world, path + "#" + seq) + "." + seq)
-    let st = c_fs_mkdir_excl_status(drv_cpath(cand))
+    let st = unsafe { c_fs_mkdir_excl_status(drv_cpath(cand)) }
     if st == 0 {
       return Ok(cand)
     }
@@ -1031,13 +1031,13 @@ fn drv_registry_sync_oid(
       // Bound to a local so the C string outlives the call (a temporary would
       // be released before c_fs_trylock reads it).
       let lock_path = repo + ".replace.flock"
-      let lk = c_fs_trylock(drv_cpath(lock_path))
+      let lk = unsafe { c_fs_trylock(drv_cpath(lock_path)) }
       if lk < 0L {
         drv_rm_rf(world, tmp)
         return Err("registry mirror " + repo + " is being replaced concurrently")
       }
       if fs_is_dir(world, repo) && drv_registry_mirror_oid(world, repo).length() > 0 {
-        c_fs_unlock(lk)
+        unsafe { c_fs_unlock(lk) }
         drv_rm_rf(world, tmp)
         return Err("registry mirror " + repo + " replaced concurrently")
       }
@@ -1055,7 +1055,7 @@ fn drv_registry_sync_oid(
           kept = " (backup preserved at " + bak + ")"
         }
       }
-      c_fs_unlock(lk)
+      unsafe { c_fs_unlock(lk) }
       if !ok {
         drv_rm_rf(world, tmp)
         return Err("cannot replace the unusable registry mirror " + repo + kept)
@@ -2369,7 +2369,7 @@ fn drv_git_cat_batch(
   }
   // The oid list is git's stdin, read from a private file: the command
   // line stays O(1) (no `E2BIG` whatever the count, environment or stack).
-  let windows = c_cli_is_windows() != 0 || drv_env_str(world, "OS") == "Windows_NT"
+  let windows = unsafe { c_cli_is_windows() } != 0 || drv_env_str(world, "OS") == "Windows_NT"
   let dir = if windows {
     ""
   } else {
@@ -3724,7 +3724,7 @@ fn drv_ws_diagnostics_cached_ex(
     k = k + 1
   }
   let eff_jobs = if jobs > 0 { jobs } else { drv_default_jobs(world) }
-  let host_cpus = c_cli_cpu_count()
+  let host_cpus = unsafe { c_cli_cpu_count() }
   let raw_workers = if eff_jobs < host_cpus { eff_jobs } else { host_cpus }
   let mut max_workers = if raw_workers > 16 { 16 } else { raw_workers }
   // When using default auto-jobs, size the worker pool to BOTH unchecked source
@@ -6932,7 +6932,7 @@ fn drv_lint_collect_standalone_extra_tests(
 ///|
 fn drv_all_wrap_fixable_unsafe_errs(diags : Array[Diagnostic], allowed_files : Map[String, Bool]) -> Bool {
   for d in diags {
-    if d.code != "E_UNSAFE_REQUIRED" || !allowed_files.contains(d.file) {
+    if d.code != "E_UNSAFE_REQUIRED" || d.expected == "unsafe fn or nominal wrapper" || !allowed_files.contains(d.file) {
       return false
     }
   }
@@ -6953,6 +6953,8 @@ fn drv_lint_eval(
   allow_unsafe_errs~ : Bool = false,
   audit~ : Option[DrvAuditOptions] = None,
 ) -> Result[DrvLintEval, String] {
+  let audit_only = audit is Some(_)
+  let collect_unsafe_sites = audit_only || wrap_unsafe
   let allowed_files : Map[String, Bool] = Map([])
   let owned_pkg_dir : Map[String, String] = Map([])
   let owned_pkg_canon : Map[String, String] = Map([])
@@ -7345,6 +7347,7 @@ fn drv_lint_eval(
                 node.deps,
                 true,
                 true,
+                collect_unsafe_sites=collect_unsafe_sites, audit_only=audit_only,
               )
             })
             loaded_imported[k] = Some(ImportedPkg::{ name: node.name, tc: cr_prod.tc })
@@ -7473,6 +7476,7 @@ fn drv_lint_eval(
                     tview.deps,
                     true,
                     true,
+                    collect_unsafe_sites=collect_unsafe_sites, audit_only=audit_only,
                   )
                 })
                 cr_t
@@ -7488,7 +7492,7 @@ fn drv_lint_eval(
                 }
                 pkg_has_err[k] = true
               } else if audit is Some(opts) {
-                opts.reports.push(audit_package(cr_view.pkg, cr_view.tc, declared_name=node.declared_name))
+                opts.reports.push(audit_package(cr_view.pkg, cr_view.tc, declared_name=node.declared_name, sources=raw_map))
               } else {
                 let extra = match drv_lint_collect_extra_import_files(
                   world,
@@ -7787,6 +7791,7 @@ fn drv_lint_eval(
         [],
         false,
         true,
+        collect_unsafe_sites=collect_unsafe_sites, audit_only=audit_only,
       )
     })
     if cr.diagnostics.length() > 0 &&
@@ -7810,7 +7815,7 @@ fn drv_lint_eval(
       })
     }
     if audit is Some(opts) && !has_extra_tests {
-      opts.reports.push(audit_package(cr.pkg, cr.tc))
+      opts.reports.push(audit_package(cr.pkg, cr.tc, sources=raw_map))
     }
     if wrap_unsafe && !has_extra_tests {
       drv_push_diags(lint_diags, lint_wrap_unsafe(cr.tc, raw_map))
@@ -7841,6 +7846,7 @@ fn drv_lint_eval(
         [],
         false,
         true,
+        collect_unsafe_sites=collect_unsafe_sites, audit_only=audit_only,
       )
     })
     if cr_view.diagnostics.length() > 0 &&
@@ -7864,7 +7870,7 @@ fn drv_lint_eval(
       })
     }
     if audit is Some(opts) {
-      opts.reports.push(audit_package(cr_view.pkg, cr_view.tc))
+      opts.reports.push(audit_package(cr_view.pkg, cr_view.tc, sources=raw_map))
     } else {
       if wrap_unsafe {
         drv_push_diags(lint_diags, lint_wrap_unsafe(cr_view.tc, raw_map))
@@ -7924,7 +7930,7 @@ fn drv_lint_fix_lock(world : World) -> Result[Int64, String] {
     return Err("cache directory `" + cache_dir + "` is not a directory")
   }
   let lock_path = cache_dir + "/lint-fix.lock"
-  let h = c_fs_lock(drv_cpath(lock_path))
+  let h = unsafe { c_fs_lock(drv_cpath(lock_path)) }
   if h < 0L {
     return Err("failed to acquire exclusive lint fix lock at `" + lock_path + "`")
   }
@@ -7934,7 +7940,7 @@ fn drv_lint_fix_lock(world : World) -> Result[Int64, String] {
 ///|
 fn drv_lint_fix_unlock(handle : Int64) -> Unit {
   if handle >= 0L {
-    c_fs_unlock(handle)
+    unsafe { c_fs_unlock(handle) }
   }
 }
 
@@ -8447,12 +8453,12 @@ struct DrvDirStats {
 fn drv_dir_stats(_world : World, dir : String) -> DrvDirStats {
   let d = dir
   let empty = ""
-  let ptr = c_cli_cas_dir_stats_nofollow(drv_cpath(d), drv_cpath(empty))
+  let ptr = unsafe { c_cli_cas_dir_stats_nofollow(drv_cpath(d), drv_cpath(empty)) }
   if ptr_is_null(ptr) {
     return DrvDirStats::{ files: 0, bytes: 0L }
   }
-  let txt = cstr_to_str(ptr)
-  ptr_free(ptr)
+  let txt = unsafe { cstr_to_str(ptr) }
+  unsafe { ptr_free(ptr) }
   let tab = drv_msg_tab(txt)
   if tab < 0 {
     return DrvDirStats::{ files: 0, bytes: 0L }
@@ -8466,12 +8472,12 @@ fn drv_dir_stats(_world : World, dir : String) -> DrvDirStats {
 fn drv_bucket_stats(_world : World, cache_dir : String, bucket : String) -> DrvDirStats {
   let c = cache_dir
   let bk = bucket
-  let ptr = c_cli_cas_dir_stats_nofollow(drv_cpath(c), drv_cpath(bk))
+  let ptr = unsafe { c_cli_cas_dir_stats_nofollow(drv_cpath(c), drv_cpath(bk)) }
   if ptr_is_null(ptr) {
     return DrvDirStats::{ files: 0, bytes: 0L }
   }
-  let txt = cstr_to_str(ptr)
-  ptr_free(ptr)
+  let txt = unsafe { cstr_to_str(ptr) }
+  unsafe { ptr_free(ptr) }
   let tab = drv_msg_tab(txt)
   if tab < 0 {
     return DrvDirStats::{ files: 0, bytes: 0L }
@@ -8534,7 +8540,7 @@ fn drv_rm_rf_native_checked(world : World, path : String) -> (Int, Int64, Bool) 
     let mut removed = fs_remove(world, path)
     if !removed {
       let p_loc = path
-      let _ = c_fs_rmdir(drv_cpath(p_loc))
+      let _ = unsafe { c_fs_rmdir(drv_cpath(p_loc)) }
       removed = drv_lstat_kind(path) == 0
     }
     return (if removed { 1 } else { 0 }, 0L, removed)
@@ -8546,7 +8552,7 @@ fn drv_rm_rf_native_checked(world : World, path : String) -> (Int, Int64, Bool) 
     if fs_remove(world, path) {
       return (1, if sz > 0L { sz } else { 0L }, true)
     }
-    if c_cli_is_windows() != 0 {
+    if (unsafe { c_cli_is_windows() }) != 0 {
       let _ = fs_chmod(world, path, 438)
       if fs_remove(world, path) {
         return (1, if sz > 0L { sz } else { 0L }, true)
@@ -8560,7 +8566,7 @@ fn drv_rm_rf_native_checked(world : World, path : String) -> (Int, Int64, Bool) 
       Some(v) => v
       None => return (0, 0L, false)
     }
-    let is_win = c_cli_is_windows() != 0
+    let is_win = unsafe { c_cli_is_windows() } != 0
     let mut files = 0
     let mut bytes = 0L
     let mut ok = true
@@ -8578,7 +8584,7 @@ fn drv_rm_rf_native_checked(world : World, path : String) -> (Int, Int64, Bool) 
       i = i + 1
     }
     let dir_local = path
-    let _ = c_fs_rmdir(drv_cpath(dir_local))
+    let _ = unsafe { c_fs_rmdir(drv_cpath(dir_local)) }
     if drv_lstat_kind(path) != 0 {
       ok = false
     }

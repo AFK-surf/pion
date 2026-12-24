@@ -528,7 +528,7 @@ int64_t p91_stub_a_val(void) { return 100; }
 EOF
 wf > "$CS/lib_a/src/lib.pion" <<'EOF'
 extern "C" fn p91_stub_a_val() -> Int64
-pub fn get_a() -> Int64 { p91_stub_a_val() }
+pub fn get_a() -> Int64 { unsafe { p91_stub_a_val() } }
 EOF
 wf > "$CS/lib_a/src/lib_a_test.pion" <<'EOF'
 test "cstub_a" {
@@ -550,7 +550,7 @@ int64_t p91_stub_b_val(void) { return 23; }
 EOF
 wf > "$CS/lib_b/src/lib.pion" <<'EOF'
 extern "C" fn p91_stub_b_val() -> Int64
-pub fn get_b() -> Int64 { p91_stub_b_val() }
+pub fn get_b() -> Int64 { unsafe { p91_stub_b_val() } }
 EOF
 wf > "$CS/lib_b/src/lib_b_test.pion" <<'EOF'
 test "cstub_b" {
@@ -1192,7 +1192,7 @@ void p91_emit_tag(int64_t id) {
 EOF
 wf > "$BAT/src/lib.pion" <<'EOF'
 extern "C" fn p91_emit_tag(id : Int64) -> Unit
-pub fn emit_tag(id : Int64) -> Unit { p91_emit_tag(id) }
+pub fn emit_tag(id : Int64) -> Unit { unsafe { p91_emit_tag(id) } }
 EOF
 python3 -S - "$BAT/src/batch_ok_test.pion" <<'PYEOF'
 import sys
@@ -1312,10 +1312,10 @@ extern "C" fn p91_mix_print(id : Int64) -> Unit
 extern "C" fn p91_mix_fake_and_fail() -> Unit
 extern "C" fn p91_mix_abort() -> Unit
 extern "C" fn p91_mix_exit42() -> Unit
-pub fn mix_print(id : Int64) -> Unit { p91_mix_print(id) }
-pub fn mix_fake_and_fail() -> Unit { p91_mix_fake_and_fail() }
-pub fn mix_abort() -> Unit { p91_mix_abort() }
-pub fn mix_exit42() -> Unit { p91_mix_exit42() }
+pub fn mix_print(id : Int64) -> Unit { unsafe { p91_mix_print(id) } }
+pub fn mix_fake_and_fail() -> Unit { unsafe { p91_mix_fake_and_fail() } }
+pub fn mix_abort() -> Unit { unsafe { p91_mix_abort() } }
+pub fn mix_exit42() -> Unit { unsafe { p91_mix_exit42() } }
 EOF
 wf > "$MIX/src/mix_test.pion" <<'EOF'
 test "t0_pass_stdout" {
@@ -1563,7 +1563,7 @@ void p91_early_exit0(void) { _Exit(0); }
 EOF
 wf > "$EX0/src/lib.pion" <<'EOF'
 extern "C" fn p91_early_exit0() -> Unit
-pub fn early_exit0() -> Unit { p91_early_exit0() }
+pub fn early_exit0() -> Unit { unsafe { p91_early_exit0() } }
 EOF
 wf > "$EX0/src/exit0_test.pion" <<'EOF'
 test "t0_early_exit0" {
@@ -1949,7 +1949,7 @@ void p91_bise_exit0(void) { _Exit(0); }
 EOF
 wf > "$BIS_E/src/lib.pion" <<'EOF'
 extern "C" fn p91_bise_exit0() -> Unit
-pub fn bise_exit0() -> Unit { p91_bise_exit0() }
+pub fn bise_exit0() -> Unit { unsafe { p91_bise_exit0() } }
 pub fn id_e(x : Int) -> Int { x }
 EOF
 python3 -S - "$BIS_E/src/bisect_e_test.pion" <<'PYEOF'
@@ -2066,9 +2066,9 @@ wf > "$BIS_G/src/lib.pion" <<'EOF'
 extern "C" fn p91_g_print_nonl_1() -> Unit
 extern "C" fn p91_g_print_nonl_3() -> Unit
 extern "C" fn p91_g_exit0() -> Unit
-pub fn g_print_nonl_1() -> Unit { p91_g_print_nonl_1() }
-pub fn g_print_nonl_3() -> Unit { p91_g_print_nonl_3() }
-pub fn g_exit0() -> Unit { p91_g_exit0() }
+pub fn g_print_nonl_1() -> Unit { unsafe { p91_g_print_nonl_1() } }
+pub fn g_print_nonl_3() -> Unit { unsafe { p91_g_print_nonl_3() } }
+pub fn g_exit0() -> Unit { unsafe { p91_g_exit0() } }
 EOF
 wf > "$BIS_G/src/nonl_test.pion" <<'EOF'
 test "t0_pass" { debug_assert(1 == 1, "ok0") }
@@ -2123,7 +2123,7 @@ void p91_h_arm_teardown_crash(void) { atexit(p91_h_atexit_fail); }
 EOF
 wf > "$BIS_H/src/lib.pion" <<'EOF'
 extern "C" fn p91_h_arm_teardown_crash() -> Unit
-pub fn h_arm_teardown_crash() -> Unit { p91_h_arm_teardown_crash() }
+pub fn h_arm_teardown_crash() -> Unit { unsafe { p91_h_arm_teardown_crash() } }
 EOF
 wf > "$BIS_H/src/teardown_test.pion" <<'EOF'
 test "th_0" { debug_assert(1 == 1, "ok0") }
@@ -2387,10 +2387,10 @@ extern "C" fn c_fputc(c : Int, f : Ptr) -> Int = "fputc"
 extern "C" fn c_fclose(f : Ptr) -> Int = "fclose"
 pub fn a_id() -> Int { 1 }
 test "a_once" {
-  let f = c_fopen("$TMP_DIR/a_once.cnt".as_cstr(), "a".as_cstr())
+  let f = unsafe { c_fopen("$TMP_DIR/a_once.cnt".as_cstr(), "a".as_cstr()) }
   if !ptr_is_null(f) {
-    let _ = c_fputc(88, f)
-    let _ = c_fclose(f)
+    let _ = unsafe { c_fputc(88, f) }
+    let _ = unsafe { c_fclose(f) }
   }
 }
 EOF
@@ -2427,7 +2427,7 @@ EOF
 wf > "$OUT_PKG/src/lib.pion" <<'EOF'
 extern "C" fn c_puts(s : Ptr) -> Int = "puts"
 test "prints_marker" {
-  let _ = c_puts("review-marker-stdout".as_cstr())
+  let _ = unsafe { c_puts("review-marker-stdout".as_cstr()) }
 }
 EOF
 PION_CACHE_DIR="$CAS_PAR" "$PIONC" test --jobs 4 "$OUT_PKG" "$OTHER_WS/ext" > "$TMP_DIR/par_human_out.txt"
@@ -2715,9 +2715,9 @@ def write_order_pkg(pdir, name, tag, extra=""):
         'extern "C" fn c_fputs(s : Ptr, f : Ptr) -> Int = "fputs"\n'
         'extern "C" fn c_fclose(f : Ptr) -> Int = "fclose"\n'
         f'test "{name}_order" {{\n'
-        f'  let f = c_fopen(str_data_ptr("{ord_log}"), str_data_ptr("a"))\n'
-        f'  let _ = c_fputs(str_data_ptr("{tag}\\n"), f)\n'
-        '  let _ = c_fclose(f)\n'
+        f'  let f = unsafe {{ c_fopen(str_data_ptr("{ord_log}"), str_data_ptr("a")) }}\n'
+        f'  let _ = unsafe {{ c_fputs(str_data_ptr("{tag}\\n"), f) }}\n'
+        '  let _ = unsafe { c_fclose(f) }\n'
         f'  {extra}debug_assert(true, "ok")\n'
         '}\n'
     )
@@ -2792,7 +2792,7 @@ os.makedirs(os.path.join(mid_link_bad, "src"), exist_ok=True)
 open(os.path.join(mid_link_bad, "pion.toml"), "w").write('[package]\nname = "broken_link"\nversion = "0.1.0"\n')
 open(os.path.join(mid_link_bad, "src", "main.pion"), "w").write(
     'extern "C" fn p91_missing_link_sym_xyz() -> Int = "p91_missing_link_sym_xyz"\n'
-    'test "link_bad" { debug_assert(p91_missing_link_sym_xyz() == 0, "x") }\n'
+    'test "link_bad" { debug_assert(unsafe { p91_missing_link_sym_xyz() } == 0, "x") }\n'
 )
 for jarg in ("1", "4"):
     if os.path.exists(ord_log):
@@ -2817,9 +2817,9 @@ open(os.path.join(cfirst, "src", "main.pion"), "w").write(
     'extern "C" fn c_fclose(f : Ptr) -> Int = "fclose"\n'
     'test "t1_fail" { panic("boom_first") }\n'
     'test "t2_append" {\n'
-    f'  let f = c_fopen(str_data_ptr("{ord_log}"), str_data_ptr("a"))\n'
-    '  let _ = c_fputs(str_data_ptr("c\\n"), f)\n'
-    '  let _ = c_fclose(f)\n'
+    f'  let f = unsafe {{ c_fopen(str_data_ptr("{ord_log}"), str_data_ptr("a")) }}\n'
+    '  let _ = unsafe { c_fputs(str_data_ptr("c\\n"), f) }\n'
+    '  let _ = unsafe { c_fclose(f) }\n'
     '}\n'
 )
 os.remove(ord_log)
@@ -2901,12 +2901,12 @@ for i in range(18):
     if i == 1:
         lines.append(
             f'test "fm_{i:02d}" {{\n'
-            '  let p = c_getenv(str_data_ptr("P91_U1_FIFO"))\n'
+            '  let p = unsafe { c_getenv(str_data_ptr("P91_U1_FIFO")) }\n'
             '  if !ptr_is_null(p) {\n'
-            '    let f = c_fopen(p, str_data_ptr("w"))\n'
+            '    let f = unsafe { c_fopen(p, str_data_ptr("w")) }\n'
             '    if !ptr_is_null(f) {\n'
-            '      let _ = c_fputs(str_data_ptr("u1_ok\\n"), f)\n'
-            '      let _ = c_fclose(f)\n'
+            '      let _ = unsafe { c_fputs(str_data_ptr("u1_ok\\n"), f) }\n'
+            '      let _ = unsafe { c_fclose(f) }\n'
             '    }\n'
             '  }\n'
             '  debug_assert(id(1) == 1, "fm_01")\n'
@@ -2990,7 +2990,7 @@ open(os.path.join(bad_dir, "pion.toml"), "w").write(
 )
 open(os.path.join(bad_dir, "src", "lib.pion"), "w").write(
     'extern "C" fn p91_intentionally_missing_link_sym_xyz() -> Int\n'
-    'test "bad_t" { debug_assert(p91_intentionally_missing_link_sym_xyz() == 0, "bad") }\n'
+    'test "bad_t" { debug_assert(unsafe { p91_intentionally_missing_link_sym_xyz() } == 0, "bad") }\n'
 )
 open(os.path.join(ws, "pion.toml"), "w").write(
     '[workspace]\nmembers = ["fast_multi", "bad_link", "slow_link"]\n'
@@ -3127,7 +3127,7 @@ open(os.path.join(big_pkg, "src", "lib.pion"), "w").write(
     '}\n'
     'test "nonl_stderr" (w : World) {\n'
     '  io_println(w, "BEFORE_NONL_STDERR")\n'
-    '  p91_nonl_stderr()\n'
+    '  unsafe { p91_nonl_stderr() }\n'
     '}\n'
 )
 env_big = dict(env)
@@ -3160,11 +3160,11 @@ open(os.path.join(edge_pkg, "src", "lib.pion"), "w").write(
     '}\n'
     'test "utf8_trunc" (w : World) {\n'
     '  io_print(w, make_8191() + "中TAIL")\n'
-    '  exit(5)\n'
+    '  unsafe { exit(5) }\n'
     '}\n'
     'test "tab_nonl" (w : World) {\n'
     '  io_print(w, "TAB_COL1\\tTAB_COL2_NO_NL")\n'
-    '  exit(7)\n'
+    '  unsafe { exit(7) }\n'
     '}\n'
 )
 p_ej = subprocess.run([pionc, "test", "--jobs", "4", "--json", edge_pkg], capture_output=True, env=env)
@@ -3186,7 +3186,7 @@ assert "test edge_attr::tab_nonl ... FAILED\n--- edge_attr::tab_nonl output ---\
 bare_silent = os.path.join(tmp_dir, "silent_fail.pion")
 open(bare_silent, "w").write(
     'extern "C" fn exit(code : Int) -> Unit\n'
-    'test "silent_exit" { exit(9) }\n'
+    'test "silent_exit" { unsafe { exit(9) } }\n'
 )
 p_bs = subprocess.run([pionc, "test", "--json", bare_silent], capture_output=True, text=True, env=env)
 assert p_bs.returncode == 1 and p_bs.stderr == "", (p_bs.returncode, p_bs.stdout, p_bs.stderr)

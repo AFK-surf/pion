@@ -252,7 +252,7 @@ fi
 # 3. Library mode (--emit-staticlib --no-main, NO World parameter!)
 cat <<'EOF' > "$TMP_DIR/p77_lib.pion"
 pub extern "C" fn p77_lib_roundtrip(path_cstr : Ptr) -> Int = "p77_lib_roundtrip" {
-  let path = cstr_to_str(path_cstr)
+  let path = unsafe { cstr_to_str(path_cstr) }
   let t0 = clock_monotonic_us()
   let b = Bytes::new(8)
   b[0] = 0x00 as Byte

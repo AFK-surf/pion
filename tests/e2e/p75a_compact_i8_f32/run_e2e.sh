@@ -229,7 +229,7 @@ fn pf_bits() -> Array[Int] {
 }
 
 // 9/7-style in-place lifting over raw `Float` slots (`n` even, symmetric edges).
-fn pf_lift97(p : Ptr, n : Int, coef : FixedArray[Float]) -> Unit {
+unsafe fn pf_lift97(p : Ptr, n : Int, coef : FixedArray[Float]) -> Unit {
   let mut s = 0
   while s < 4 {
     let c = coef[s]
@@ -271,17 +271,17 @@ fn test_ptr_float() -> String {
   sb.write_string("pf:")
   // 1. Bytes: ptr_write_float -> read_f32_le / ptr_read_float (bit-exact, incl. sNaN/qNaN payloads)
   let b = Bytes::new(n * 4 + 4)
-  let bp = bytes_data_ptr(b)
+  let bp = unsafe { bytes_data_ptr(b) }
   let mut i = 0
   let mut ok_b = true
   while i < n {
-    ptr_write_float(bp, i.to_int64() * 4L + 4L, Float::from_bits(bits[i]))
+    unsafe { ptr_write_float(bp, i.to_int64() * 4L + 4L, Float::from_bits(bits[i])) }
     i += 1
   }
   i = 0
   while i < n {
     let o = i * 4 + 4
-    if b.read_f32_le(o).to_bits() != bits[i] || ptr_read_float(bp, o.to_int64()).to_bits() != bits[i] {
+    if b.read_f32_le(o).to_bits() != bits[i] || (unsafe { ptr_read_float(bp, o.to_int64()) }).to_bits() != bits[i] {
       ok_b = false
     }
     i += 1
@@ -289,7 +289,7 @@ fn test_ptr_float() -> String {
   sb.write_string(ok_b.to_string())
   // 2. FixedArray[Float]: index write -> ptr_read_float, ptr_write_float -> index read
   let fa : FixedArray[Float] = FixedArray::make(n, 0.0f)
-  let fp = fixed_array_data_ptr(fa)
+  let fp = unsafe { fixed_array_data_ptr(fa) }
   let mut ok_f = true
   i = 0
   while i < n {
@@ -297,12 +297,12 @@ fn test_ptr_float() -> String {
     i += 1
   }
   let ga : FixedArray[Float] = FixedArray::make(n, 1.0f)
-  let gp = fixed_array_data_ptr(ga)
+  let gp = unsafe { fixed_array_data_ptr(ga) }
   i = 0
   while i < n {
-    let v = ptr_read_float(fp, i.to_int64() * 4L)
+    let v = unsafe { ptr_read_float(fp, i.to_int64() * 4L) }
     sb.write_string("," + v.to_bits().to_string())
-    ptr_write_float(gp, (n - 1 - i).to_int64() * 4L, v)
+    unsafe { ptr_write_float(gp, (n - 1 - i).to_int64() * 4L, v) }
     i += 1
   }
   i = 0
@@ -325,7 +325,7 @@ fn test_ptr_float() -> String {
     i += 1
   }
   let coef : FixedArray[Float] = [-1.586134342f, -0.05298011854f, 0.8829110762f, 0.4435068522f]
-  pf_lift97(fixed_array_data_ptr(xa), m, coef)
+  unsafe { pf_lift97(fixed_array_data_ptr(xa), m, coef) }
   pf_lift97_ref(xb, m, coef)
   let mut same = true
   let mut h = 0

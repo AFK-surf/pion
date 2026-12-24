@@ -1227,18 +1227,18 @@ pub fn main(world : World) -> Int {
   must(!"ab".starts_with("abc") && !"ab".ends_with("abc"), "affix longer")
 
   // 4. Ptr offset + u8 / i32 / i64 / ptr read/write
-  let buf = ptr_alloc(64L)
-  let p1 = ptr_offset(buf, 8L)
-  ptr_write_u8(buf, 0L, 0xAB)
-  ptr_write_i32(buf, 4L, -123456)
-  ptr_write_i64(p1, 0L, 0x1122334455667788L)
-  ptr_write_ptr(buf, 16L, p1)
-  must(ptr_read_u8(buf, 0L) == 0xAB, "ptr u8")
-  must(ptr_read_i32(buf, 4L) == -123456, "ptr i32")
-  must(ptr_read_i64(buf, 8L) == 0x1122334455667788L, "ptr i64")
-  let rp = ptr_read_ptr(buf, 16L)
-  must(ptr_read_i64(rp, 0L) == 0x1122334455667788L, "ptr read_ptr")
-  ptr_free(buf)
+  let buf = unsafe { ptr_alloc(64L) }
+  let p1 = unsafe { ptr_offset(buf, 8L) }
+  unsafe { ptr_write_u8(buf, 0L, 0xAB) }
+  unsafe { ptr_write_i32(buf, 4L, -123456) }
+  unsafe { ptr_write_i64(p1, 0L, 0x1122334455667788L) }
+  unsafe { ptr_write_ptr(buf, 16L, p1) }
+  must(unsafe { ptr_read_u8(buf, 0L) } == 0xAB, "ptr u8")
+  must(unsafe { ptr_read_i32(buf, 4L) } == -123456, "ptr i32")
+  must(unsafe { ptr_read_i64(buf, 8L) } == 0x1122334455667788L, "ptr i64")
+  let rp = unsafe { ptr_read_ptr(buf, 16L) }
+  must(unsafe { ptr_read_i64(rp, 0L) } == 0x1122334455667788L, "ptr read_ptr")
+  unsafe { ptr_free(buf) }
 
   io_println(world, a0.length().to_string() + ":" + s1.length().to_string() + ":" + base.slice(1, 4))
   0
@@ -6367,7 +6367,7 @@ cat > "$WOPT_DIR/fflush_stub.pion" << 'EOF'
 extern "C" fn c_fflush(all : UInt64) -> Int = "fflush"
 
 pub fn main(world : World) -> Int {
-  let rc = c_fflush(0UL)
+  let rc = unsafe { c_fflush(0UL) }
   io_println(world, "fflush_rc=" + rc.to_string())
   rc
 }
@@ -6706,7 +6706,7 @@ pub fn main(world : World) -> Int {
     bs[0].s + ":" +
     rs[0].tag + ":" +
     lib_data::call_tricky_priv().to_string() + ":" +
-    lib_data::__pion_wasm_start(8).to_string(),
+    unsafe { lib_data::__pion_wasm_start(8) }.to_string(),
   )
   0
 }
@@ -7053,7 +7053,7 @@ pub extern "C" fn Hit(x : Int) -> Int {
   x
 }
 
-let UNUSED : Int = Hit(1)
+let UNUSED : Int = unsafe { Hit(1) }
 
 pub fn main(world : World) -> Int {
   io_println(world, LOG.length().to_string())
@@ -7422,7 +7422,7 @@ pub fn pairs() -> Array[(String, String)] {
 
 pub fn main(world : World) -> Int {
   let ps = pairs()
-  io_println(world, (user_h1(40) + user_h2(0)).to_string() + ":" + ps.length().to_string())
+  io_println(world, (unsafe { user_h1(40) } + unsafe { user_h2(0) }).to_string() + ":" + ps.length().to_string())
   0
 }
 EOF
@@ -7667,7 +7667,7 @@ fn run_clo(s : String) -> Int {
 }
 
 pub fn main(world : World) -> Int {
-  io_println(world, (user_b2(10) + user_c1(20) + run_clo("he" + "llo")).to_string())
+  io_println(world, (unsafe { user_b2(10) } + unsafe { user_c1(20) } + run_clo("he" + "llo")).to_string())
   0
 }
 EOF
@@ -7706,7 +7706,7 @@ fn mk_pr(s : String) -> Pr { Pr::{ a: s, b: 4 } }
 
 pub fn main(world : World) -> Int {
   let ps = [mk_pr("wo" + "rld")]
-  io_println(world, (user_pb2(30) + ps[0].a.length() + ps[0].b).to_string())
+  io_println(world, (unsafe { user_pb2(30) } + ps[0].a.length() + ps[0].b).to_string())
   0
 }
 EOF
@@ -7794,7 +7794,7 @@ pub extern "C" fn stk_probe(k : Int) -> Int {
 }
 
 pub fn main(world : World) -> Int {
-  io_println(world, stk_probe(10).to_string())
+  io_println(world, unsafe { stk_probe(10) }.to_string())
   0
 }
 EOF
@@ -7850,7 +7850,7 @@ pub fn main(world : World) -> Int {
   let mut acc = 0
   let mut i = 0
   while i < 16 {
-    acc = acc + user_c2(i)
+    acc = acc + unsafe { user_c2(i) }
     let f = make_clo("aa" + i.to_string(), "bb" + i.to_string())
     acc = acc + f(i)
     i = i + 1
@@ -7948,7 +7948,7 @@ pub extern "C" fn ping() -> Int = "ping" {
 }
 
 pub fn main(world : World) -> Int {
-  io_println(world, ping().to_string())
+  io_println(world, unsafe { ping() }.to_string())
   0
 }
 EOF
@@ -7994,7 +7994,7 @@ pub extern "C" fn ping() -> Int = "ping" {
 }
 
 pub fn main(world : World) -> Int {
-  io_println(world, ping().to_string())
+  io_println(world, unsafe { ping() }.to_string())
   0
 }
 EOF
@@ -8043,7 +8043,7 @@ pub fn main(world : World) -> Int {
   let mut acc = 0
   let mut i = 0
   while i < 16 {
-    acc = acc + app_clash(i)
+    acc = acc + unsafe { app_clash(i) }
     let f = w3b_lib::make_clo2("x" + i.to_string(), "y" + i.to_string())
     acc = acc + f(i)
     i = i + 1
@@ -8258,7 +8258,7 @@ struct W3CHold { mut s : String }
 let W3C_HOLD : W3CHold = W3CHold::{ s: "" }
 
 pub extern "C" fn w3c_hold_one() -> Int = "w3c_hold_one" {
-  let p = "sens" + w3c_ping().to_string()
+  let p = "sens" + unsafe { w3c_ping() }.to_string()
   W3C_HOLD.s = p + "ivity"
   W3C_HOLD.s.length()
 }
@@ -8390,7 +8390,7 @@ fn work(xs : Array[Int], ds : Array[Double], i : Int) -> Int {
 }
 
 pub fn main(world : World) -> Int {
-  io_println(world, (user_g4(10) + user_e8(20) + work([6, 7], [1.0, 2.0], 0)).to_string())
+  io_println(world, (unsafe { user_g4(10) } + unsafe { user_e8(20) } + work([6, 7], [1.0, 2.0], 0)).to_string())
   0
 }
 EOF
@@ -8487,7 +8487,7 @@ pub extern "C" fn p1_math_check() -> Int = "p1_math_check" {
   if !bit_eq_f32(f_sub.round(), 0.0f) { ok = false }
   if !bit_eq_f32(f_nsub.round(), f_nz) { ok = false }
   if !bit_eq_f32(f_nz.round(), f_nz) { ok = false }
-  if c_fflush(ptr_null()) != 0 { ok = false }
+  if (unsafe { c_fflush(ptr_null()) }) != 0 { ok = false }
   if ok { 1 } else { 0 }
 }
 
@@ -8511,10 +8511,10 @@ pub extern "C" fn p1_large_cycle(iters : Int) -> Int = "p1_large_cycle" {
   let mut i = 0
   while i < iters {
     let a : Array[Int64] = Array::with_capacity(512)
-    let p = ptr_alloc(4096L)
-    ptr_write_i64(p, 0L, (i + 7).to_int64())
-    let v = ptr_read_i64(p, 0L).to_int()
-    ptr_free(p)
+    let p = unsafe { ptr_alloc(4096L) }
+    unsafe { ptr_write_i64(p, 0L, (i + 7).to_int64()) }
+    let v = unsafe { ptr_read_i64(p, 0L) }.to_int()
+    unsafe { ptr_free(p) }
     let b = BigBox::{ a: v.to_int64(), b: 1L, c: 2L, d: a.length().to_int64() }
     let f = fn(k : Int) -> Int { k + b.a.to_int() }
     acc = acc + f(1) - i
@@ -8524,8 +8524,8 @@ pub extern "C" fn p1_large_cycle(iters : Int) -> Int = "p1_large_cycle" {
 }
 
 pub extern "C" fn p1_oom_alloc(bytes : Int64) -> Int = "p1_oom_alloc" {
-  let p = ptr_alloc(bytes)
-  ptr_free(p)
+  let p = unsafe { ptr_alloc(bytes) }
+  unsafe { ptr_free(p) }
   1
 }
 
@@ -8533,34 +8533,34 @@ extern "C" fn ext_fabs(x : Double) -> Double = "fabs"
 extern "C" fn ext_round(x : Double) -> Double = "round"
 
 pub extern "C" fn p1_direct_fabs(x : Double) -> Double = "p1_direct_fabs" {
-  ext_fabs(x)
+  unsafe { ext_fabs(x) }
 }
 
 pub extern "C" fn p1_fabs_ptr() -> Ptr = "p1_fabs_ptr" {
-  c_fn_ptr(ext_fabs)
+  unsafe { c_fn_ptr(ext_fabs) }
 }
 
 pub extern "C" fn p1_round_ptr() -> Ptr = "p1_round_ptr" {
-  c_fn_ptr(ext_round)
+  unsafe { c_fn_ptr(ext_round) }
 }
 
 pub extern "C" fn p1_steady_mixed_alloc_round() -> Int = "p1_steady_mixed_alloc_round" {
   // 80 x 1000B + 80 x 4000B + 1 x 32B allocated then freed in allocation order:
   // O(1) size-class buckets must reuse all blocks with zero linear heap growth across rounds.
-  let ptrs = ptr_alloc(161L * 8L)
+  let ptrs = unsafe { ptr_alloc(161L * 8L) }
   let mut i = 0
   while i < 80 {
-    ptr_write_ptr(ptrs, (i * 8).to_int64(), ptr_alloc(1000L))
-    ptr_write_ptr(ptrs, ((80 + i) * 8).to_int64(), ptr_alloc(4000L))
+    unsafe { ptr_write_ptr(ptrs, (i * 8).to_int64(), ptr_alloc(1000L)) }
+    unsafe { ptr_write_ptr(ptrs, ((80 + i) * 8).to_int64(), ptr_alloc(4000L)) }
     i = i + 1
   }
-  ptr_write_ptr(ptrs, 160L * 8L, ptr_alloc(32L))
+  unsafe { ptr_write_ptr(ptrs, 160L * 8L, ptr_alloc(32L)) }
   i = 0
   while i < 161 {
-    ptr_free(ptr_read_ptr(ptrs, (i * 8).to_int64()))
+    unsafe { ptr_free(ptr_read_ptr(ptrs, (i * 8).to_int64())) }
     i = i + 1
   }
-  ptr_free(ptrs)
+  unsafe { ptr_free(ptrs) }
   161
 }
 
@@ -8570,38 +8570,38 @@ pub extern "C" fn p1_clear_channels(items : Array[Channel[String]]) -> Int = "p1
 }
 
 pub extern "C" fn p1_block_size(sz : Int64) -> Int = "p1_block_size" {
-  let p = ptr_alloc(sz)
-  let bsz = ptr_read_i32(p, -8L)
-  ptr_free(p)
+  let p = unsafe { ptr_alloc(sz) }
+  let bsz = unsafe { ptr_read_i32(p, -8L) }
+  unsafe { ptr_free(p) }
   bsz
 }
 
 pub extern "C" fn p1_alloc(sz : Int64) -> Ptr = "p1_alloc" {
-  ptr_alloc(sz)
+  unsafe { ptr_alloc(sz) }
 }
 
 pub extern "C" fn p1_free(p : Ptr) -> Unit = "p1_free" {
-  ptr_free(p)
+  unsafe { ptr_free(p) }
 }
 
 pub extern "C" fn p1_live_64k_peak(count : Int) -> Int = "p1_live_64k_peak" {
-  let ptrs = ptr_alloc((count * 8).to_int64())
+  let ptrs = unsafe { ptr_alloc((count * 8).to_int64()) }
   let mut i = 0
   while i < count {
-    let b = ptr_alloc(65536L)
-    ptr_write_i32(b, 0L, i + 1)
-    ptr_write_ptr(ptrs, (i * 8).to_int64(), b)
+    let b = unsafe { ptr_alloc(65536L) }
+    unsafe { ptr_write_i32(b, 0L, i + 1) }
+    unsafe { ptr_write_ptr(ptrs, (i * 8).to_int64(), b) }
     i = i + 1
   }
   let mut sum = 0
   i = 0
   while i < count {
-    let b = ptr_read_ptr(ptrs, (i * 8).to_int64())
-    sum = sum + ptr_read_i32(b, 0L)
-    ptr_free(b)
+    let b = unsafe { ptr_read_ptr(ptrs, (i * 8).to_int64()) }
+    sum = sum + unsafe { ptr_read_i32(b, 0L) }
+    unsafe { ptr_free(b) }
     i = i + 1
   }
-  ptr_free(ptrs)
+  unsafe { ptr_free(ptrs) }
   sum
 }
 EOF
@@ -8610,7 +8610,7 @@ cat > "$P1_DIR/shadow_math.pion" <<'EOF'
 pub extern "C" fn my_fabs(x : Double) -> Double = "fabs" { x + 100.0 }
 pub extern "C" fn my_round(x : Double) -> Double = "round" { x + 200.0 }
 pub extern "C" fn run_shadow(x : Double) -> Double = "run_shadow" {
-  my_fabs(x) + my_round(x)
+  unsafe { my_fabs(x) } + unsafe { my_round(x) }
 }
 EOF
 
@@ -9427,7 +9427,7 @@ pub extern "C" fn trigger_panic(x : Int) -> Int {
 }
 
 pub fn main() -> Int {
-  trigger_panic(1)
+  unsafe { trigger_panic(1) }
 }
 EOF
 PION_NO_WASM_OPT=1 "$PIONC" build --release --target wasm32 --wasm-trap-panic --no-main -o "$DCE_DIR/trap_on.wasm" "$DCE_DIR/trap_panic.pion"
@@ -9457,7 +9457,7 @@ extern "C" fn host_on_init() -> Int
 let UNUSED_BIG_STR : String = "UNUSED_UNIT_BIG_SENTINEL_ABCD1234"
 let UNUSED_BIG_ARR : Array[Int] = [11, 22, 33, 44]
 let USED_UNIT_STR : String = "USED_UNIT_KEEP_5678"
-let SIDE_EFFECT_VAL : Int = host_on_init()
+let SIDE_EFFECT_VAL : Int = unsafe { host_on_init() }
 
 fn get_unit_sum() -> Int {
   USED_UNIT_STR.length() + SIDE_EFFECT_VAL
@@ -9471,7 +9471,7 @@ pub extern "C" fn check_runtime() -> Int {
 }
 
 pub fn main() -> Int {
-  check_runtime()
+  unsafe { check_runtime() }
 }
 EOF
 PION_NO_WASM_OPT=1 "$PIONC" build --release --target wasm32 --wasm-trap-panic --no-main -o "$DCE_DIR/unit_dce.wasm" "$DCE_DIR/app"
@@ -9543,7 +9543,7 @@ cat > "$DCE_DIR/once_side/a.pion" <<'EOF'
 #wasm_import("env", "tick")
 extern "C" fn tick() -> Int
 let DEAD_PURE : String = "DEAD_ONCE_SIDE_SENTINEL"
-let T : Int = tick()
+let T : Int = unsafe { tick() }
 pub extern "C" fn first() -> Int { T }
 EOF
 cat > "$DCE_DIR/once_side/b.pion" <<'EOF'
@@ -9577,7 +9577,7 @@ pub extern "C" fn pion_dyn_wrap_demo() -> Int { 42 }
 pub extern "C" fn pion_icp_demo() -> Int { 43 }
 pub extern "C" fn pion_init_const_demo() -> Int { 44 }
 pub extern "C" fn pion_unit_init_all_demo() -> Int { 45 }
-pub fn main() -> Int { normal() }
+pub fn main() -> Int { unsafe { normal() } }
 EOF
 PION_NO_WASM_OPT=1 "$PIONC" build --release --target wasm32 --wasm-trap-panic -o "$DCE_DIR/user_ext.wasm" "$DCE_DIR/user_ext/exports.pion"
 
@@ -10011,15 +10011,15 @@ pub extern "C" fn p2_test_strings_strbuf_bytes() -> Int = "p2_test_strings_strbu
   let sl = tb.slice(0, 6)
   let bc = sl.concat("XYZ".to_bytes())
   if bc.to_string() != "abc123XYZ" { ok = 0 }
-  let rawp = ptr_alloc(16L)
-  ptr_write_u8(rawp, 0L, 65)
-  ptr_write_u8(rawp, 1L, 66)
-  ptr_write_u8(rawp, 2L, 67)
-  ptr_write_u8(rawp, 3L, 0)
-  if cstr_to_str(rawp) != "ABC" { ok = 0 }
-  if bytes_from_ptr(rawp, 3).to_string() != "ABC" { ok = 0 }
-  if bytes_from_ptr(ptr_null(), 8).length() != 0 || bytes_from_ptr(rawp, -3).length() != 0 { ok = 0 }
-  ptr_free(rawp)
+  let rawp = unsafe { ptr_alloc(16L) }
+  unsafe { ptr_write_u8(rawp, 0L, 65) }
+  unsafe { ptr_write_u8(rawp, 1L, 66) }
+  unsafe { ptr_write_u8(rawp, 2L, 67) }
+  unsafe { ptr_write_u8(rawp, 3L, 0) }
+  if (unsafe { cstr_to_str(rawp) }) != "ABC" { ok = 0 }
+  if (unsafe { bytes_from_ptr(rawp, 3) }).to_string() != "ABC" { ok = 0 }
+  if (unsafe { bytes_from_ptr(ptr_null(), 8) }).length() != 0 || (unsafe { bytes_from_ptr(rawp, -3) }).length() != 0 { ok = 0 }
+  unsafe { ptr_free(rawp) }
 
   // String index_of, contains, trim, split (0, 1, >1), replace, to_int64, UInt64::to_string
   let t = " \t\nhello::world::hello\r\n ".trim()
@@ -10104,11 +10104,11 @@ pub extern "C" fn p2_test_sync_and_sha256() -> Int = "p2_test_sync_and_sha256" {
 }
 
 pub extern "C" fn p2_arr_len_ptr() -> Ptr = "p2_arr_len_ptr" {
-  c_fn_ptr(ext_arr_len)
+  unsafe { c_fn_ptr(ext_arr_len) }
 }
 
 pub extern "C" fn p2_test_arr_len_indirect() -> Int = "p2_test_arr_len_indirect" {
-  if ext_arr_len(ptr_null()) == 0L { 1 } else { 0 }
+  if (unsafe { ext_arr_len(ptr_null()) }) == 0L { 1 } else { 0 }
 }
 EOF
 
@@ -10157,30 +10157,30 @@ pub extern "C" fn p2_simd_check() -> Int = "p2_simd_check" {
   let bs = "abcdef".to_bytes()
   bs[0] = b'Z'
   bs.blit_to(bs, 0, 2, 4) // "ZbZbcd"
-  let rawp = ptr_alloc(16L)
-  bytes_copy_to_ptr(bs, 0, rawp, 6)
-  ptr_write_u8(rawp, 6L, 0)
-  let copied_ok = cstr_to_str(rawp) == "ZbZbcd"
-  ptr_free(rawp)
+  let rawp = unsafe { ptr_alloc(16L) }
+  unsafe { bytes_copy_to_ptr(bs, 0, rawp, 6) }
+  unsafe { ptr_write_u8(rawp, 6L, 0) }
+  let copied_ok = unsafe { cstr_to_str(rawp) } == "ZbZbcd"
+  unsafe { ptr_free(rawp) }
   if d == -9 && mv_out[0].to_int() == 3 && mv_out[1].to_int() == -38 && fdot.to_int() == 40 && fsum[3].to_int() == 18 && md_r.to_int() == 36 && ad_r.to_int() == 25 && bs.to_string() == "ZbZbcd" && copied_ok { 1 } else { 0 }
 }
 
 pub extern "C" fn p2_bytes_copy_oob() -> Int = "p2_bytes_copy_oob" {
   let bs = "abcd".to_bytes()
-  let rawp = ptr_alloc(16L)
-  bytes_copy_to_ptr(bs, 2, rawp, 5)
-  ptr_free(rawp)
+  let rawp = unsafe { ptr_alloc(16L) }
+  unsafe { bytes_copy_to_ptr(bs, 2, rawp, 5) }
+  unsafe { ptr_free(rawp) }
   0
 }
 EOF
 
 cat > "$P2_DIR/safety_plugin.pion" <<'EOF'
-pub extern "C" fn sp_alloc(n : Int64) -> Ptr = "sp_alloc" { ptr_alloc(n) }
+pub extern "C" fn sp_alloc(n : Int64) -> Ptr = "sp_alloc" { unsafe { ptr_alloc(n) } }
 
 pub extern "C" fn sp_view_len(v : StrView) -> Int = "sp_view_len" { v.to_string().length() }
 
 pub extern "C" fn sp_copy_to(dst : Ptr, n : Int) -> Int = "sp_copy_to" {
-  bytes_copy_to_ptr("abcd".to_bytes(), 0, dst, n)
+  unsafe { bytes_copy_to_ptr("abcd".to_bytes(), 0, dst, n) }
   1
 }
 
@@ -10375,9 +10375,9 @@ extern "C" fn ext_split(s : Ptr, sep : Ptr) -> Ptr = "pion_str_split"
 extern "C" fn ext_sb_byte(sb : Ptr, b : Int) -> Unit = "pion_strbuf_push_byte"
 extern "C" fn ext_sb_str(sb : Ptr, s : Ptr) -> Unit = "pion_strbuf_push_str"
 
-pub extern "C" fn get_split_fp() -> Ptr = "get_split_fp" { c_fn_ptr(ext_split) }
-pub extern "C" fn get_sbb_fp() -> Ptr = "get_sbb_fp" { c_fn_ptr(ext_sb_byte) }
-pub extern "C" fn get_sbs_fp() -> Ptr = "get_sbs_fp" { c_fn_ptr(ext_sb_str) }
+pub extern "C" fn get_split_fp() -> Ptr = "get_split_fp" { unsafe { c_fn_ptr(ext_split) } }
+pub extern "C" fn get_sbb_fp() -> Ptr = "get_sbb_fp" { unsafe { c_fn_ptr(ext_sb_byte) } }
+pub extern "C" fn get_sbs_fp() -> Ptr = "get_sbs_fp" { unsafe { c_fn_ptr(ext_sb_str) } }
 EOF
 
 PION_CACHE_DIR="$P2_DIR/cas_fp0" "$PIONC" build --release --target wasm32 --no-main "$P2_DIR/fnptr_prof.pion" -o "$P2_DIR/fnptr_norm.wasm"
@@ -10532,7 +10532,7 @@ while ((m = re.exec(tmpl)) !== null) {
   }
   const args = m[3].split(",").map((s) => s.trim()).filter(Boolean).map((a, i) => "p" + i + " : " + tyMap[a[0]]).join(", ");
   defs.push(`extern "C" fn ext_${name}(${args}) -> ${ret} = "${name}"`);
-  defs.push(`pub extern "C" fn fp_${name}() -> Ptr = "fp_${name}" { c_fn_ptr(ext_${name}) }`);
+  defs.push(`pub extern "C" fn fp_${name}() -> Ptr = "fp_${name}" { unsafe { c_fn_ptr(ext_${name}) } }`);
   expectedFps.push(`fp_${name}`);
 }
 if (expectedFps.length === 0) { console.error("FAIL expected non-empty Wave P2 template list"); process.exit(1); }
@@ -10714,11 +10714,11 @@ pub extern "C" fn host_custom_sin(x : Double) -> Double = "sin"
 pub let DEP_TAG : String = "dep-" + (20 + 22).to_string()
 
 pub fn dep_cb_ptr() -> Ptr {
-  c_fn_ptr(host_cb_bonus)
+  unsafe { c_fn_ptr(host_cb_bonus) }
 }
 
 pub fn dep_format_and_log(s : String) -> String {
-  host_log(s.length())
+  unsafe { host_log(s.length()) }
   DEP_TAG + ":" + s
 }
 EOF
@@ -10746,23 +10746,23 @@ pub fn main() -> Int {
 // writes [u32 len][utf8 bytes] into a ptr_alloc buffer, frees input via ptr_free, and returns ptr.
 pub extern "C" fn transform(in_ptr : Ptr, in_len : Int) -> Ptr = "transform" {
   debug_assert(in_len >= 0, "in_len must be non-negative")
-  let raw = bytes_from_ptr(in_ptr, in_len)
-  ptr_free(in_ptr)
+  let raw = unsafe { bytes_from_ptr(in_ptr, in_len) }
+  unsafe { ptr_free(in_ptr) }
   let s = raw.to_string()
   let formatted = hostlib::dep_format_and_log(s)
   let digest = sha256_hex(PLUGIN_PREFIX + formatted)
   let out_str = PLUGIN_PREFIX + formatted + "#" + digest.slice(0, 8)
   let out_bytes = out_str.to_bytes()
   let n = out_bytes.length()
-  let out_ptr = ptr_alloc((4 + n).to_int64())
-  ptr_write_i32(out_ptr, 0L, n)
-  bytes_copy_to_ptr(out_bytes, 0, ptr_offset(out_ptr, 4L), n)
+  let out_ptr = unsafe { ptr_alloc((4 + n).to_int64()) }
+  unsafe { ptr_write_i32(out_ptr, 0L, n) }
+  unsafe { bytes_copy_to_ptr(out_bytes, 0, ptr_offset(out_ptr, 4L), n) }
   out_ptr
 }
 
 pub extern "C" fn test_env_and_sin(a : Int, b : Int, x : Double) -> Int = "test_env_and_sin" {
-  let m = hostlib::env_mul(a, b)
-  let s = hostlib::host_custom_sin(x)
+  let m = unsafe { hostlib::env_mul(a, b) }
+  let s = unsafe { hostlib::host_custom_sin(x) }
   m + s.to_int()
 }
 
@@ -10842,8 +10842,8 @@ extern "C" fn host_alloc(n : Int64) -> Int64 = "pion_ptr_alloc"
 extern "C" fn host_free(p : Int64) -> Unit = "pion_ptr_free"
 
 pub extern "C" fn call_direct(n : Int64) -> Int64 = "call_direct" {
-  let p = host_alloc(n)
-  host_free(p)
+  let p = unsafe { host_alloc(n) }
+  unsafe { host_free(p) }
   p
 }
 EOF
@@ -10856,7 +10856,7 @@ cat > "$P3_DIR/abi_sym_collision.pion" <<'EOF'
 extern "C" fn abi_hook() -> Int = "__pion_rt_abi_v6"
 
 pub extern "C" fn ping() -> Int = "ping" {
-  abi_hook()
+  unsafe { abi_hook() }
 }
 EOF
 PION_CACHE_DIR="$P3_CAS" "$PIONC" build --release --target wasm32 --wasm-plugin --profile=alloc "$P3_DIR/abi_sym_collision.pion" -o "$P3_DIR/abi_sym_collision.wasm"
@@ -10904,15 +10904,15 @@ extern "C" fn custom_eq(a : Int64, b : Int64) -> Int = "pion_str_eq"
 extern "C" fn raw_map_has(m : Int64, k : Int64) -> Int = "pion_map_has"
 
 pub extern "C" fn call_custom_eq() -> Int = "call_custom_eq" {
-  custom_eq(1L, 1L)
+  unsafe { custom_eq(1L, 1L) }
 }
 
 pub extern "C" fn get_custom_eq_fp() -> Ptr = "get_custom_eq_fp" {
-  c_fn_ptr(custom_eq)
+  unsafe { c_fn_ptr(custom_eq) }
 }
 
 pub extern "C" fn get_map_has_fp() -> Ptr = "get_map_has_fp" {
-  c_fn_ptr(raw_map_has)
+  unsafe { c_fn_ptr(raw_map_has) }
 }
 
 pub extern "C" fn check_map(k : Int) -> Int = "check_map" {
@@ -10932,9 +10932,9 @@ cat > "$P3_DIR/bad_mixed_abi.pion" <<'EOF'
 #wasm_import("host", "f")
 extern "C" fn f_i(x : Int) -> Int = "mixed_abi_c"
 extern "C" fn f_d(x : Double) -> Double = "mixed_abi_c"
-pub fn main() -> Int { f_i(1) + f_d(1.0).to_int() }
-test "mixed abi" { assert_eq(f_i(1) + f_d(1.0).to_int(), 0) }
-bench "mixed abi" { let _ = f_i(1) + f_d(1.0).to_int() }
+pub fn main() -> Int { unsafe { f_i(1) } + unsafe { f_d(1.0) }.to_int() }
+test "mixed abi" { assert_eq(unsafe { f_i(1) } + unsafe { f_d(1.0) }.to_int(), 0) }
+bench "mixed abi" { let _ = unsafe { f_i(1) } + unsafe { f_d(1.0) }.to_int() }
 EOF
 for subcmd in build test bench; do
   set +e
@@ -10958,8 +10958,8 @@ cat > "$P3_DIR/bad_plugin_call_sig.pion" <<'EOF'
 extern "C" fn my_alloc(n : Int) -> Ptr = "pion_plugin_alloc"
 extern "C" fn my_free(p : Ptr) -> Unit = "pion_plugin_free"
 pub extern "C" fn run() -> Int = "run" {
-  let p = my_alloc(16)
-  my_free(p)
+  let p = unsafe { my_alloc(16) }
+  unsafe { my_free(p) }
   0
 }
 EOF
@@ -10976,7 +10976,7 @@ fi
 cat > "$P3_DIR/bad_override_call_sig.pion" <<'EOF'
 pub extern "C" fn pion_plugin_free(p : Int) -> Unit = "pion_plugin_free" { let _ = p; () }
 extern "C" fn release(p : Ptr) -> Unit = "pion_plugin_free"
-pub extern "C" fn run(p : Ptr) -> Unit = "run" { release(p) }
+pub extern "C" fn run(p : Ptr) -> Unit = "run" { unsafe { release(p) } }
 EOF
 for ov_flags in "--dev" "--release" "--release --profile=rc" "--release --profile=alloc"; do
   set +e
@@ -10996,8 +10996,8 @@ extern "C" fn cb(x : Int) -> Int = "pion_panic_oob"
 
 extern "C" fn raw_arr_pop(a : Ptr) -> Int64 = "pion_arr_pop"
 
-pub extern "C" fn use_cb(x : Int) -> Int = "use_cb" { cb(x) }
-pub extern "C" fn use_pop(a : Ptr) -> Int64 = "use_pop" { raw_arr_pop(a) }
+pub extern "C" fn use_cb(x : Int) -> Int = "use_cb" { unsafe { cb(x) } }
+pub extern "C" fn use_pop(a : Ptr) -> Int64 = "use_pop" { unsafe { raw_arr_pop(a) } }
 EOF
 for hp_flags in "--dev" "--release" "--release --profile=rc" "--release --profile=alloc"; do
   set +e
@@ -11015,8 +11015,8 @@ extern "C" fn cb(idx : Int64, len : Int64) -> Unit = "pion_panic_oob"
 
 extern "C" fn raw_arr_pop(a : Ptr) -> Int64 = "pion_arr_pop"
 
-pub extern "C" fn use_cb(idx : Int64, len : Int64) -> Unit = "use_cb" { cb(idx, len) }
-pub extern "C" fn use_pop(a : Ptr) -> Int64 = "use_pop" { raw_arr_pop(a) }
+pub extern "C" fn use_cb(idx : Int64, len : Int64) -> Unit = "use_cb" { unsafe { cb(idx, len) } }
+pub extern "C" fn use_pop(a : Ptr) -> Int64 = "use_pop" { unsafe { raw_arr_pop(a) } }
 EOF
 PION_NO_WASM_OPT=1 PION_CACHE_DIR="$P3_CAS" "$PIONC" build --dev --target wasm32 --no-main "$P3_DIR/good_helper_imp_sig.pion" -o "$P3_DIR/good_hp_dev.wasm"
 node --input-type=module -e '
@@ -11034,7 +11034,7 @@ if (JSON.stringify(imps) !== JSON.stringify(["host.callback"])) {
 cat > "$P3_DIR/bad_oob_override.pion" <<'EOF'
 pub extern "C" fn my_oob(x : Int) -> Int = "pion_panic_oob" { x + 1 }
 extern "C" fn raw_arr_pop(a : Ptr) -> Int64 = "pion_arr_pop"
-pub extern "C" fn use_pop(a : Ptr) -> Int64 = "use_pop" { raw_arr_pop(a) }
+pub extern "C" fn use_pop(a : Ptr) -> Int64 = "use_pop" { unsafe { raw_arr_pop(a) } }
 EOF
 for oob_mode in "--wasm-plugin" "--no-main"; do
   for oob_flags in "--dev" "--release" "--release --profile=rc" "--release --profile=alloc"; do
@@ -11051,7 +11051,7 @@ done
 cat > "$P3_DIR/good_oob_override.pion" <<'EOF'
 pub extern "C" fn my_oob(idx : Int64, len : Int64) -> Unit = "pion_panic_oob" { let _ = idx; let _ = len; () }
 extern "C" fn raw_arr_pop(a : Ptr) -> Int64 = "pion_arr_pop"
-pub extern "C" fn use_pop(a : Ptr) -> Int64 = "use_pop" { raw_arr_pop(a) }
+pub extern "C" fn use_pop(a : Ptr) -> Int64 = "use_pop" { unsafe { raw_arr_pop(a) } }
 EOF
 PION_NO_WASM_OPT=1 PION_CACHE_DIR="$P3_CAS" "$PIONC" build --dev --target wasm32 --wasm-plugin "$P3_DIR/good_oob_override.pion" -o "$P3_DIR/good_oob_ov.wasm"
 node --input-type=module -e '
@@ -11075,7 +11075,7 @@ fi
 cat > "$P3_DIR/good_hyphen_field.pion" <<'EOF'
 #wasm_import("acme", "host-size")
 extern "C" fn host_size() -> Int
-pub extern "C" fn run() -> Int = "run" { host_size() }
+pub extern "C" fn run() -> Int = "run" { unsafe { host_size() } }
 EOF
 PION_CACHE_DIR="$P3_CAS" "$PIONC" build --release --target wasm32 --wasm-plugin "$P3_DIR/good_hyphen_field.pion" -o "$P3_DIR/good_hyphen_field.wasm"
 

@@ -99,7 +99,7 @@ EOF
 wf > "$WS/dep/src/lib.pion" <<'EOF'
 extern "C" fn dep_provider() -> Int64
 extern "C" fn dep_scale() -> Int64
-pub fn value() -> Int64 { dep_provider() * dep_scale() }
+pub fn value() -> Int64 { unsafe { dep_provider() } * unsafe { dep_scale() } }
 EOF
 wf > "$WS/dep/src/dep_test.pion" <<'EOF'
 test "dep_own_provider" { debug_assert(value() == 1L, "dep's own tests use its bundled provider") }

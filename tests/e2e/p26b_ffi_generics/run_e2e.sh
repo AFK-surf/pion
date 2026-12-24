@@ -182,8 +182,8 @@ extern "C" fn pion_cb_dbl(x : Double) -> Double {
 }
 
 extern "C" fn pion_cb_void(cell : Ptr, delta : Int) -> Unit {
-  let cur = ptr_read_i32(cell, 0L)
-  ptr_write_i32(cell, 0L, cur + delta)
+  let cur = unsafe { ptr_read_i32(cell, 0L) }
+  unsafe { ptr_write_i32(cell, 0L, cur + delta) }
 }
 
 extern "C" fn pion_cb_str(s : String) -> String {
@@ -264,35 +264,35 @@ pub fn main(world : World) -> Int {
   debug_assert(mi_ok, "cross IntMap[Int]",)
 
   // 3. C callbacks via extern "C" fn body + c_fn_ptr
-  let ri = host_call_int(c_fn_ptr(pion_cb_int), 4, 2)
+  let ri = unsafe { host_call_int(c_fn_ptr(pion_cb_int), 4, 2) }
   debug_assert(ri == 42, "cb_int",)
-  let rd = host_call_dbl(c_fn_ptr(pion_cb_dbl), 4.0)
+  let rd = unsafe { host_call_dbl(c_fn_ptr(pion_cb_dbl), 4.0) }
   debug_assert(near(rd, 11.0), "cb_dbl",)
-  let rv = host_call_void(c_fn_ptr(pion_cb_void), 100, 23)
+  let rv = unsafe { host_call_void(c_fn_ptr(pion_cb_void), 100, 23) }
   debug_assert(rv == 123, "cb_void",)
-  let rs = host_call_str(c_fn_ptr(pion_cb_str))
+  let rs = unsafe { host_call_str(c_fn_ptr(pion_cb_str)) }
   debug_assert(rs == 1, "cb_str",)
 
   // 4. Zero-copy FFI pointers & float ptr read/write
   let arr : Array[Double] = [1.5, 2.5, 3.0, 4.0]
-  let ap = array_data_ptr(arr)
-  let sum1 = host_sum_f64_buf(ap, 4L)
+  let ap = unsafe { array_data_ptr(arr) }
+  let sum1 = unsafe { host_sum_f64_buf(ap, 4L) }
   debug_assert(near(sum1, 11.0), "array_data_ptr sum",)
-  ptr_write_f64(ap, 16L, 10.0)
-  debug_assert(near(ptr_read_f64(ap, 16L), 10.0), "ptr_read/write_f64",)
+  unsafe { ptr_write_f64(ap, 16L, 10.0) }
+  debug_assert(near(unsafe { ptr_read_f64(ap, 16L) }, 10.0), "ptr_read/write_f64",)
   debug_assert(near(arr[2], 10.0), "zero-copy array mutation",)
 
-  let fbuf = ptr_alloc(16L)
-  ptr_write_f32(fbuf, 0L, 3.25)
-  ptr_write_f32(fbuf, 4L, -1.5)
-  debug_assert(near(ptr_read_f32(fbuf, 0L), 3.25), "ptr_read/write_f32 pos",)
-  debug_assert(near(ptr_read_f32(fbuf, 4L), -1.5), "ptr_read/write_f32 neg",)
-  ptr_free(fbuf)
+  let fbuf = unsafe { ptr_alloc(16L) }
+  unsafe { ptr_write_f32(fbuf, 0L, 3.25) }
+  unsafe { ptr_write_f32(fbuf, 4L, -1.5) }
+  debug_assert(near(unsafe { ptr_read_f32(fbuf, 0L) }, 3.25), "ptr_read/write_f32 pos",)
+  debug_assert(near(unsafe { ptr_read_f32(fbuf, 4L) }, -1.5), "ptr_read/write_f32 neg",)
+  unsafe { ptr_free(fbuf) }
 
   let zstr = "zero_copy"
   let zbs = "ABCD".to_bytes()
   debug_assert(
-    host_check_str_bytes(str_data_ptr(zstr), bytes_data_ptr(zbs), 4L) == 1,
+    unsafe { host_check_str_bytes(str_data_ptr(zstr), bytes_data_ptr(zbs), 4L) } == 1,
     "str_data_ptr + bytes_data_ptr",
   )
 

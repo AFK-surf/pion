@@ -92,7 +92,7 @@ int64_t ext_c_val(void) { return 40; }
 EOF
 cat > "$W/ext_c/src/lib.pion" <<'PION'
 extern "C" fn ext_c_val() -> Int64
-pub fn value() -> Int64 { ext_c_val() }
+pub fn value() -> Int64 { unsafe { ext_c_val() } }
 PION
 git_init_commit "$W/ext_c"
 EXT_C_REV=$(git -C "$W/ext_c" rev-parse HEAD)
@@ -122,7 +122,7 @@ version = "0.1.0"
 TOML
 cat > "$W/ext_only/src/lib.pion" <<'PION'
 extern "C" fn c_abs(x : Int) -> Int = "abs"
-pub fn pos(x : Int) -> Int { c_abs(x) }
+pub fn pos(x : Int) -> Int { unsafe { c_abs(x) } }
 PION
 git_init_commit "$W/ext_only"
 EXT_ONLY_REV=$(git -C "$W/ext_only" rev-parse HEAD)
@@ -190,7 +190,7 @@ int64_t ext_sub_val(void) { return 9; }
 EOF
 cat > "$W/ext_mono/sub/src/lib.pion" <<'PION'
 extern "C" fn ext_sub_val() -> Int64
-pub fn value() -> Int64 { ext_sub_val() }
+pub fn value() -> Int64 { unsafe { ext_sub_val() } }
 PION
 git_init_commit "$W/ext_mono"
 EXT_MONO_REV=$(git -C "$W/ext_mono" rev-parse HEAD)
@@ -225,7 +225,7 @@ git_init_commit "$W/ext_upd"
 EXT_UPD_V1=$(git -C "$W/ext_upd" rev-parse HEAD)
 cat > "$W/ext_upd/src/lib.pion" <<'PION'
 extern "C" fn c_abs(x : Int) -> Int = "abs"
-pub fn value() -> Int { c_abs(-1) }
+pub fn value() -> Int { unsafe { c_abs(-1) } }
 PION
 git -C "$W/ext_upd" add -A
 git -C "$W/ext_upd" commit -q -m "add extern"
@@ -247,7 +247,7 @@ int64_t ln_val(void) { return 1; }
 EOF
 cat > "$W/local_native/src/lib.pion" <<'PION'
 extern "C" fn ln_val() -> Int64
-pub fn value() -> Int64 { ln_val() }
+pub fn value() -> Int64 { unsafe { ln_val() } }
 PION
 
 # ---------------------------------------------------------------------------
@@ -629,7 +629,7 @@ int64_t co_sub_val(void) { return 12; }
 EOF
 cat > "$CO_ROOT/packages/sub/src/lib.pion" <<'PION'
 extern "C" fn co_sub_val() -> Int64
-pub fn value() -> Int64 { co_sub_val() }
+pub fn value() -> Int64 { unsafe { co_sub_val() } }
 PION
 cat > "$CO_ROOT/packages/worker/pion.toml" <<'TOML'
 [package]
@@ -643,7 +643,7 @@ cat > "$CO_ROOT/packages/worker/src/main.pion" <<'PION'
 import "co_sub"
 extern "C" fn c_abs(x : Int) -> Int = "abs"
 pub fn main(world : World) -> Int {
-  io_println(world, (co_sub::value() + c_abs(-3).to_int64()).to_string())
+  io_println(world, (co_sub::value() + unsafe { c_abs(-3) }.to_int64()).to_string())
   0
 }
 PION
@@ -665,7 +665,7 @@ int64_t other_sub_val(void) { return 1; }
 EOF
 cat > "$OTHER_ROOT/packages/other_sub/src/lib.pion" <<'PION'
 extern "C" fn other_sub_val() -> Int64
-pub fn value() -> Int64 { other_sub_val() }
+pub fn value() -> Int64 { unsafe { other_sub_val() } }
 PION
 mkdir -p "$CO_ROOT/packages/worker_other/src"
 cat > "$CO_ROOT/packages/worker_other/pion.toml" <<TOML

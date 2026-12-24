@@ -496,7 +496,7 @@ pub extern "C" fn pion_c_cb() -> Int64 = "pion_c_cb" {
 pub fn other_fn() -> Int { 1 }
 
 test "t_cb" {
-  if c_call_pion() != 42L { panic("bad") }
+  if (unsafe { c_call_pion() }) != 42L { panic("bad") }
 }
 
 test "t_other" {
@@ -672,7 +672,7 @@ pub extern "C" fn pion_c_cb() -> Int64 = "pion_c_cb" {
 pub fn other_fn() -> Int { depc::dep_val() }
 
 test "t_cb" {
-  if c_call_pion() != 52L { panic("bad") }
+  if (unsafe { c_call_pion() }) != 52L { panic("bad") }
 }
 
 test "t_other" {
@@ -725,7 +725,7 @@ int64_t reg_hdr_val(void) { return REG_HDR_VAL; }
 EOF
 cat > "$HDR_DIR/main.pion" <<'EOF'
 extern "C" fn reg_hdr_val() -> Int64 = "reg_hdr_val"
-test "answer" { if reg_hdr_val() != 42L { panic("bad") } }
+test "answer" { if (unsafe { reg_hdr_val() }) != 42L { panic("bad") } }
 EOF
 INNER_BEFORE="$(cat "$HDR_DIR/inc/inner.h")"
 # Cold CAS attempt
@@ -797,7 +797,7 @@ flags = ["${ARC_FLAG}"]
 EOF
 cat > "$ARC_DIR/main.pion" <<'EOF'
 extern "C" fn arc_ans() -> Int64 = "arc_ans"
-test "answer" { if arc_ans() != 42L { panic("unexpected answer") } }
+test "answer" { if (unsafe { arc_ans() }) != 42L { panic("unexpected answer") } }
 EOF
 # Writing a verified snapshot for an incomplete-link package must fail-closed; test --affected-from against a synthetic verified baseline
 python3 -I - "$TMP_DIR/reg_arc_base.json" <<'PY'
@@ -890,7 +890,7 @@ flags = ["-Wl,inputs.ld"]
 EOF
   cat > "$LDS_DIR/main.pion" <<'EOF'
 extern "C" fn lds_ans() -> Int64 = "lds_ans"
-test "answer" { if lds_ans() != 42L { panic("unexpected lds answer") } }
+test "answer" { if (unsafe { lds_ans() }) != 42L { panic("unexpected lds answer") } }
 EOF
   LDS_SNAP="$TMP_DIR/reg_ldscript_base.json"
   # --write-reach MUST refuse to write a verified snapshot when link_input_incomplete
@@ -962,7 +962,7 @@ int64_t nc_create_target(void) {
 EOF
 cat > "$NC_DIR/main.pion" <<'EOF'
 extern "C" fn nc_create_target() -> Int64 = "nc_create_target"
-test "create_during_run" { if nc_create_target() != 1L { panic("failed to create") } }
+test "create_during_run" { if (unsafe { nc_create_target() }) != 1L { panic("failed to create") } }
 EOF
 NC_SNAP="$TMP_DIR/nc_race_target.json"
 rm -f "$NC_SNAP"
@@ -1001,7 +1001,7 @@ objects = ["libexample.so"]
 EOF
   cat > "$OBJ_SCR/main.pion" <<'EOF'
 extern "C" fn obj_scr_ans() -> Int64 = "obj_scr_ans"
-test "answer" { if obj_scr_ans() != 42L { panic("unexpected obj_scr answer") } }
+test "answer" { if (unsafe { obj_scr_ans() }) != 42L { panic("unexpected obj_scr answer") } }
 EOF
   OBJ_SCR_SNAP="$TMP_DIR/reg_obj_script_base.json"
   if PION_CACHE_DIR="$OBJ_SCR_CAS" "$PIONC" test --write-reach "$OBJ_SCR_SNAP" "$OBJ_SCR" >/dev/null 2>&1; then
@@ -1062,7 +1062,7 @@ objects = ["libthin.a"]
 EOF
   cat > "$OBJ_THIN/main.pion" <<'EOF'
 extern "C" fn obj_thin_ans() -> Int64 = "obj_thin_ans"
-test "answer" { if obj_thin_ans() != 42L { panic("unexpected obj_thin answer") } }
+test "answer" { if (unsafe { obj_thin_ans() }) != 42L { panic("unexpected obj_thin answer") } }
 EOF
   OBJ_THIN_SNAP="$TMP_DIR/reg_obj_thin_base.json"
   if PION_CACHE_DIR="$OBJ_THIN_CAS" "$PIONC" test --write-reach "$OBJ_THIN_SNAP" "$OBJ_THIN" >/dev/null 2>&1; then
@@ -1128,7 +1128,7 @@ objects = ["libplain.a"]
 EOF
   cat > "$DIR/main.pion" <<'EOF'
 extern "C" fn obj_ok_ans() -> Int64 = "obj_ok_ans"
-test "t_static" { if obj_ok_ans() != 42L { panic("bad ans") } }
+test "t_static" { if (unsafe { obj_ok_ans() }) != 42L { panic("bad ans") } }
 test "t_other" { if 2 + 2 != 4 { panic("bad math") } }
 EOF
 done

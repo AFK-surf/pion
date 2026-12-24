@@ -1065,12 +1065,12 @@ fn drv_cli_stat_racy_ms(world : World) -> Int64 {
 /// the window for tests; `0` turns the racy check off).
 fn drv_cli_stat_fp(world : World, path : String) -> Option[String] {
   let p = path
-  let ptr = c_cli_stat_fp(drv_cpath(p), drv_cli_stat_racy_ms(world))
+  let ptr = unsafe { c_cli_stat_fp(drv_cpath(p), drv_cli_stat_racy_ms(world)) }
   if ptr_is_null(ptr) {
     return None
   }
-  let res = cstr_to_str(ptr)
-  ptr_free(ptr)
+  let res = unsafe { cstr_to_str(ptr) }
+  unsafe { ptr_free(ptr) }
   if res.length() > 2 {
     Some(res)
   } else {
@@ -2239,7 +2239,7 @@ fn drv_write_unit_usig(
     let sig_txt = emit_file_sig_entries_lite(file, generic_digest=Some(digest))
     if drv_write_cas_text_atomic(world, usig_p, sig_txt) {
       if crash_mode == "after_sig" {
-        c_cli_exit_worker(72)
+        unsafe { c_cli_exit_worker(72) }
       }
       let _ = drv_record_usig_sigh(world, cache_dir, usig_base, sig_txt)
       wrote_u = true
@@ -2813,8 +2813,8 @@ fn drv_fork_unit_emitters(
   // For narrow job counts (`2..7`, e.g. 4-core CI runners or 2..7-unit warm
   // rebuilds), skip fork/staging setup on tiny packages (< 16 KiB missed
   // source) so sub-millisecond builds pay zero fork overhead.
-  if n < 2 || n_miss < 2 || (n < 8 && miss_bytes < 16384) || c_cli_is_windows() != 0 ||
-    drv_env_str(world, "PION_NO_FORK_EMIT") == "1" || c_cli_can_reap_children() == 0 {
+  if n < 2 || n_miss < 2 || (n < 8 && miss_bytes < 16384) || (unsafe { c_cli_is_windows() }) != 0 ||
+    drv_env_str(world, "PION_NO_FORK_EMIT") == "1" || (unsafe { c_cli_can_reap_children() }) == 0 {
     return none
   }
   let stage = drv_open_temp_ssa_stage(world, cache_dir)
@@ -2822,12 +2822,12 @@ fn drv_fork_unit_emitters(
     return none
   }
   // Enqueue before forking. A full pipe falls back to serial emission.
-  let tp = c_cli_pipe(1)
-  let ep = if tp < 0L { -1L } else { c_cli_pipe(0) }
+  let tp = unsafe { c_cli_pipe(1) }
+  let ep = if tp < 0L { -1L } else { unsafe { c_cli_pipe(0) } }
   if ep < 0L {
     if tp >= 0L {
-      c_cli_fd_close(tp >> 32)
-      c_cli_fd_close(tp & 4294967295L)
+      unsafe { c_cli_fd_close(tp >> 32) }
+      unsafe { c_cli_fd_close(tp & 4294967295L) }
     }
     drv_close_temp_ssa_stage(world, cache_dir, stage)
     return none
@@ -2840,13 +2840,13 @@ fn drv_fork_unit_emitters(
   // `n_miss + j` for `usig_todo[j]`), which nothing waits for.
   let n_tasks = n_miss + usig_todo.length()
   let mut oi = 0
-  while oi < n_tasks && c_cli_pipe_put(tasks_wr, if oi < n_miss { order[oi] } else { oi }) == 0 {
+  while oi < n_tasks && (unsafe { c_cli_pipe_put(tasks_wr, if oi < n_miss { order[oi] } else { oi }) }) == 0 {
     oi = oi + 1
   }
-  c_cli_fd_close(tasks_wr)
+  unsafe { c_cli_fd_close(tasks_wr) }
   let pids : Array[Int64] = []
   if oi == n_tasks {
-    let parent = c_cli_getpid()
+    let parent = unsafe { c_cli_getpid() }
     // Limit independent CoW heaps even when --jobs is larger. On wide hosts
     // (`jobs >= 8`), cap forked emitters to `jobs / 2` so active emit workers
     // plus QBE processes share a `<= jobs` budget without SMT oversubscription
@@ -2859,11 +2859,11 @@ fn drv_fork_unit_emitters(
     let slots = if slots0 < budget_cap { slots0 } else { budget_cap }
     let nk = if slots < n_tasks { slots } else { n_tasks }
     while pids.length() < nk {
-      let pid = c_cli_fork_worker()
+      let pid = unsafe { c_cli_fork_worker() }
       if pid == 0L {
-        c_cli_fd_close(events_rd)
-        if c_cli_watch_parent(parent) < 0 {
-          c_cli_exit_worker(86)
+        unsafe { c_cli_fd_close(events_rd) }
+        if (unsafe { c_cli_watch_parent(parent) }) < 0 {
+          unsafe { c_cli_exit_worker(86) }
         }
         let rc = drv_unit_emit_worker(
           world, prep, tasks_rd, [], events_wr, stage.dir, miss_indices, unit_keys,
@@ -2872,7 +2872,7 @@ fn drv_fork_unit_emitters(
           heavy_mi, n, usig_bases, usig_todo, measure,
           init_symbol=init_symbol,
         )
-        c_cli_exit_worker(rc)
+        unsafe { c_cli_exit_worker(rc) }
       }
       if pid < 0L {
         break
@@ -2880,10 +2880,10 @@ fn drv_fork_unit_emitters(
       pids.push(pid)
     }
   }
-  c_cli_fd_close(tasks_rd)
-  c_cli_fd_close(events_wr)
+  unsafe { c_cli_fd_close(tasks_rd) }
+  unsafe { c_cli_fd_close(events_wr) }
   if pids.length() == 0 {
-    c_cli_fd_close(events_rd)
+    unsafe { c_cli_fd_close(events_rd) }
     drv_close_temp_ssa_stage(world, cache_dir, stage)
     return none
   }
@@ -2932,7 +2932,7 @@ fn drv_unit_emit_worker(
   let mut ti = 0
   while true {
     let mi = if tasks >= 0L {
-      c_cli_pipe_get(tasks)
+      unsafe { c_cli_pipe_get(tasks) }
     } else if ti < task_list.length() {
       task_list[ti]
     } else {
@@ -2948,7 +2948,7 @@ fn drv_unit_emit_worker(
       if drv_env_str(world, "PION_TEST_FORK_USIG_CRASH") == "before_ack" {
         return 72
       }
-      if c_cli_pipe_put(events, n_miss + 2 * (mi - n_miss) + (if wrote { 1 } else { 0 })) != 0 {
+      if (unsafe { c_cli_pipe_put(events, n_miss + 2 * (mi - n_miss) + (if wrote { 1 } else { 0 })) }) != 0 {
         return 1
       }
       continue
@@ -2983,7 +2983,7 @@ fn drv_unit_emit_worker(
         }
         if !wrote {
           drv_remove_files(world, st.ssas, 0)
-        } else if c_cli_pipe_put(events, mi) != 0 {
+        } else if (unsafe { c_cli_pipe_put(events, mi) }) != 0 {
           drv_remove_files(world, st.ssas, 0)
           return 1
         }
@@ -2991,7 +2991,7 @@ fn drv_unit_emit_worker(
       Err(_) => ()
     }
   }
-  let _ = c_cli_pipe_put(events, n_miss + 2 * usig_todo.length())
+  let _ = unsafe { c_cli_pipe_put(events, n_miss + 2 * usig_todo.length()) }
   0
 }
 
@@ -3141,7 +3141,7 @@ fn drv_p3_pool_close(world : World, pool : DrvP3Pool) -> Unit {
   let mut w = 0
   while w < pool.ctl.length() {
     if pool.ctl[w] >= 0L {
-      c_cli_fd_close(pool.ctl[w])
+      unsafe { c_cli_fd_close(pool.ctl[w]) }
       pool.ctl[w] = -1L
     }
     w = w + 1
@@ -3150,21 +3150,21 @@ fn drv_p3_pool_close(world : World, pool : DrvP3Pool) -> Unit {
     // Close the events pipe first: a worker still reporting then fails its
     // write and exits instead of waiting for a reader.
     if pool.events >= 0L {
-      c_cli_fd_close(pool.events)
+      unsafe { c_cli_fd_close(pool.events) }
       pool.events = -1L
     }
     for pid in pool.pids {
-      let _ = c_cli_wait_worker(pid)
+      let _ = unsafe { c_cli_wait_worker(pid) }
     }
     drv_close_temp_ssa_stage(world, pool.cache_dir, pool.stage)
     pool.stage = WsStageHandle::{ dir: "", lock_fd: -1L }
   }
   for fd in pool.live {
     if fd >= 0L {
-      c_cli_fd_close(fd)
+      unsafe { c_cli_fd_close(fd) }
     }
   }
-  c_cli_fork_live_clear()
+  unsafe { c_cli_fork_live_clear() }
 }
 
 ///|
@@ -3184,7 +3184,7 @@ fn drv_p3_collect(world : World, pool : DrvP3Pool, prefix : String) -> Option[Ar
   let got : Array[Option[DrvP3Rd]] = Array::make(nw, None)
   let mut left = nw
   while left > 0 {
-    let w = c_cli_pipe_get_watched(pool.events)
+    let w = unsafe { c_cli_pipe_get_watched(pool.events) }
     if w < 0 || w >= nw || got[w] is Some(_) {
       return None
     }
@@ -3208,7 +3208,7 @@ fn drv_p3_collect(world : World, pool : DrvP3Pool, prefix : String) -> Option[Ar
 ///|
 fn drv_p3_signal(pool : DrvP3Pool, v : Int) -> Bool {
   for fd in pool.ctl {
-    if fd < 0L || c_cli_pipe_put(fd, v) != 0 {
+    if fd < 0L || (unsafe { c_cli_pipe_put(fd, v) }) != 0 {
       return false
     }
   }
@@ -3218,7 +3218,7 @@ fn drv_p3_signal(pool : DrvP3Pool, v : Int) -> Bool {
 ///|
 fn drv_p3_report(world : World, dir : String, prefix : String, w : Int, text : String, events : Int64) -> Bool {
   match fs_write(world, dir + "/" + prefix + w.to_string(), text) {
-    Ok(_) => c_cli_pipe_put(events, w) == 0
+    Ok(_) => unsafe { c_cli_pipe_put(events, w) } == 0
     Err(_) => false
   }
 }
@@ -3260,7 +3260,7 @@ fn drv_p3_pool_check(
   if stage.dir.length() == 0 {
     return None
   }
-  let ep = c_cli_pipe(0)
+  let ep = unsafe { c_cli_pipe(0) }
   if ep < 0L {
     drv_close_temp_ssa_stage(world, cache_dir, stage)
     return None
@@ -3279,16 +3279,16 @@ fn drv_p3_pool_check(
     closed: false,
     full: [],
   }
-  let parent = c_cli_getpid()
-  c_cli_fork_live_clear()
+  let parent = unsafe { c_cli_getpid() }
+  unsafe { c_cli_fork_live_clear() }
   while pool.pids.length() < nw {
     let w = pool.pids.length()
-    let cp = c_cli_pipe(1)
-    let lp = if cp < 0L { -1L } else { c_cli_pipe(0) }
+    let cp = unsafe { c_cli_pipe(1) }
+    let lp = if cp < 0L { -1L } else { unsafe { c_cli_pipe(0) } }
     if lp < 0L {
       if cp >= 0L {
-        c_cli_fd_close(cp >> 32)
-        c_cli_fd_close(cp & 4294967295L)
+        unsafe { c_cli_fd_close(cp >> 32) }
+        unsafe { c_cli_fd_close(cp & 4294967295L) }
       }
       break
     }
@@ -3296,22 +3296,22 @@ fn drv_p3_pool_check(
     let ctl_wr = cp & 4294967295L
     let live_rd = lp >> 32
     let live_wr = lp & 4294967295L
-    let pid = c_cli_fork_worker()
+    let pid = unsafe { c_cli_fork_worker() }
     if pid == 0L {
       // Keep only this worker's ends: a sibling's control pipe must reach
       // end of file when the build process closes it, and no inherited lock
       // may outlive the build process's own release.
-      c_cli_fd_close(events_rd)
-      c_cli_fd_close(ctl_wr)
-      c_cli_fd_close(live_rd)
+      unsafe { c_cli_fd_close(events_rd) }
+      unsafe { c_cli_fd_close(ctl_wr) }
+      unsafe { c_cli_fd_close(live_rd) }
       for fd in pool.ctl {
-        c_cli_fd_close(fd)
+        unsafe { c_cli_fd_close(fd) }
       }
       for fd in pool.live {
-        c_cli_fd_close(fd)
+        unsafe { c_cli_fd_close(fd) }
       }
       if stage.lock_fd >= 0L {
-        c_cli_fd_close(stage.lock_fd)
+        unsafe { c_cli_fd_close(stage.lock_fd) }
       }
       let mut cur_pin : Option[DrvCasPinSession] = Some(pin)
       while true {
@@ -3319,17 +3319,17 @@ fn drv_p3_pool_check(
           None => break
           Some(cp2) => {
             if cp2.lock_handle >= 0L {
-              c_cli_fd_close(cp2.lock_handle)
+              unsafe { c_cli_fd_close(cp2.lock_handle) }
             }
             if cp2.priv_obj_stage.lock_fd >= 0L {
-              c_cli_fd_close(cp2.priv_obj_stage.lock_fd)
+              unsafe { c_cli_fd_close(cp2.priv_obj_stage.lock_fd) }
             }
             cur_pin = cp2.handoff
           }
         }
       }
-      if c_cli_watch_parent(parent) < 0 {
-        c_cli_exit_worker(86)
+      if (unsafe { c_cli_watch_parent(parent) }) < 0 {
+        unsafe { c_cli_exit_worker(86) }
       }
       let own : Array[Bool] = []
       let mut fi = 0
@@ -3338,21 +3338,21 @@ fn drv_p3_pool_check(
         fi = fi + 1
       }
       let rc = drv_p3_worker(world, prep, w, own, ctl_rd, events_wr, stage.dir)
-      c_cli_exit_worker(rc)
+      unsafe { c_cli_exit_worker(rc) }
     }
-    c_cli_fd_close(ctl_rd)
-    c_cli_fd_close(live_wr)
+    unsafe { c_cli_fd_close(ctl_rd) }
+    unsafe { c_cli_fd_close(live_wr) }
     if pid < 0L {
-      c_cli_fd_close(ctl_wr)
-      c_cli_fd_close(live_rd)
+      unsafe { c_cli_fd_close(ctl_wr) }
+      unsafe { c_cli_fd_close(live_rd) }
       break
     }
     pool.pids.push(pid)
     pool.ctl.push(ctl_wr)
     pool.live.push(live_rd)
-    c_cli_fork_live_add(live_rd)
+    unsafe { c_cli_fork_live_add(live_rd) }
   }
-  c_cli_fd_close(events_wr)
+  unsafe { c_cli_fd_close(events_wr) }
   // Every file needs its worker: a partial pool is no pool.
   if pool.pids.length() < nw {
     drv_p3_pool_close(world, pool)
@@ -3561,7 +3561,7 @@ fn drv_p3_worker(
   if !drv_p3_report(world, dir, "p1_", w, sb.to_string(), events) || !p1_ok {
     return 0
   }
-  if c_cli_pipe_get(ctl) != 0 {
+  if (unsafe { c_cli_pipe_get(ctl) }) != 0 {
     return 0
   }
   let hr = drv_p3_read(world, dir + "/hits")
@@ -3648,10 +3648,10 @@ fn drv_p3_worker(
   if !drv_p3_report(world, dir, "p2_", w, sb2.to_string(), events) || !p2_ok {
     return 0
   }
-  if c_cli_pipe_get(ctl) != 1 {
+  if (unsafe { c_cli_pipe_get(ctl) }) != 1 {
     return 0
   }
-  c_cli_fd_close(ctl)
+  unsafe { c_cli_fd_close(ctl) }
   // Emission: the settled package facts and the unit step's parameters.
   let r = drv_p3_read(world, dir + "/go")
   let sigs_hash = drv_p3_str(r)
@@ -3830,8 +3830,8 @@ fn drv_p3_pool_emit(
 ) -> DrvEmitForks {
   let none = DrvEmitForks::{ pids: [], events: -1L, stage: WsStageHandle::{ dir: "", lock_fd: -1L } }
   let n_miss = order.length()
-  if pool.closed || n < 2 || n_miss < 2 || (n < 8 && miss_bytes < 16384) || c_cli_is_windows() != 0 ||
-    drv_env_str(world, "PION_NO_FORK_EMIT") == "1" || c_cli_can_reap_children() == 0 {
+  if pool.closed || n < 2 || n_miss < 2 || (n < 8 && miss_bytes < 16384) || (unsafe { c_cli_is_windows() }) != 0 ||
+    drv_env_str(world, "PION_NO_FORK_EMIT") == "1" || (unsafe { c_cli_can_reap_children() }) == 0 {
     drv_p3_pool_close(world, pool)
     drv_p3_trace_emit(world, "refused")
     return none
@@ -3921,10 +3921,10 @@ fn drv_p3_pool_emit(
   let mut w = 0
   while w < pool.ctl.length() {
     if pool.ctl[w] >= 0L {
-      if c_cli_pipe_put(pool.ctl[w], 1) == 0 {
+      if (unsafe { c_cli_pipe_put(pool.ctl[w], 1) }) == 0 {
         started = started + 1
       }
-      c_cli_fd_close(pool.ctl[w])
+      unsafe { c_cli_fd_close(pool.ctl[w]) }
       pool.ctl[w] = -1L
     }
     w = w + 1
@@ -4878,7 +4878,7 @@ fn drv_build_targets_with_pin_pools(
         p3_bytes = p3_bytes + src.length()
       }
       let par = if direct_obj && p3_nw >= 2 && (p3_nw >= 8 || p3_bytes >= 16384) &&
-        c_cli_is_windows() == 0 && c_cli_can_reap_children() != 0 &&
+        (unsafe { c_cli_is_windows() }) == 0 && (unsafe { c_cli_can_reap_children() }) != 0 &&
         drv_env_str(world, "PION_NO_FORK_EMIT") != "1" && drv_env_str(world, "PION_NO_PAR_PASS3") != "1" {
         drv_p3_pool_check(world, cache_dir, pin, pkg_name, paths, sources, p3_pool_n, on_phase, p3_pools)
       } else {
@@ -6028,7 +6028,7 @@ fn drv_build_targets_with_pin_pools(
           if forked {
             let worker_exit_event = n_miss + 2 * usig_todo.length()
             while true {
-              let mi = c_cli_pipe_get(forks.events)
+              let mi = unsafe { c_cli_pipe_get(forks.events) }
               if mi < 0 || mi > worker_exit_event {
                 break
               }
@@ -6051,10 +6051,10 @@ fn drv_build_targets_with_pin_pools(
                 Err(_) => ()
               }
             }
-            c_cli_fd_close(forks.events)
+            unsafe { c_cli_fd_close(forks.events) }
             let mut ki = 0
             while ki < forks.pids.length() {
-              let rc = c_cli_wait_worker(forks.pids[ki])
+              let rc = unsafe { c_cli_wait_worker(forks.pids[ki]) }
               if rc != 0 && drv_env_str(world, "PION_TRACE_CAS") == "1" {
                 io_eprintln(world, "emit worker exited with status " + rc.to_string() + "; retrying unreported work")
               }

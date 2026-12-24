@@ -125,6 +125,11 @@ This spec is the **single source of truth** shared by `runtime/`, `vendor/qbe/`,
      Parenthesize a block used directly in a condition or scrutinee before a body brace.
      `unsafe` is otherwise an ordinary identifier.
      Closures and parameter default expressions start in a safe context.
+     Under the default `"deny"` policy, a safe function, trait method, impl method, or closure cannot accept a bare `Ptr` parameter.
+     The rule checks the declared type before wrapping an optional parameter in `Option`.
+     An `unsafe fn` or an `extern "C" fn` may accept a bare pointer.
+     Safe callables can return `Ptr` and accept nominal structs or enums that encapsulate pointers.
+     The diagnostic is `E_UNSAFE_REQUIRED` in deny mode, `W_UNSAFE_REQUIRED` in warn mode, and `E_UNSAFE_FORBIDDEN` in a forbidding file.
      A trait declaration and its implementation must agree on method safety (`E_TRAIT_METHOD_SIGNATURE`).
      `#verify` rejects `unsafe fn` and `unsafe { ... }` with `E_VERIFY_UNSUPPORTED`.
      A block with no unsafe operation reports `L_UNUSED_UNSAFE`.
@@ -3142,6 +3147,10 @@ For a manifest package, `name` is the declared package name.
 Packages and files report `forbid_unsafe`, `unsafe_check`, `unsafe_fns`, `unsafe_blocks`, `unguarded_ops`, `extern_decls`, and `verify_opaque_fns`.
 A package's `forbid_unsafe` is true when all included files forbid unsafe, and `unsafe_check` is `mixed` when file policies differ.
 Each unguarded operation has `kind`, `file`, `line`, `col`, and `symbol`.
+Package and file reports also include `guarded_ops` and `extern_items`.
+Each guarded operation adds `guard` (`unsafe_fn` or `unsafe_block`), `guard_line`, `enclosing`, and `contract` to the operation fields.
+Its contract comes from an immediately preceding `// SAFETY:` or `///` comment on the guard, with a guard description as fallback.
+Foreign declarations appear in file declaration order with `kind`, `symbol`, `abi_symbol`, `file`, `line`, `col`, and `contract` (the formatted signature).
 `extern_decls` counts `c_import`, `wasm_import`, `c_export`, and `c_export_any_thread` separately.
 Status is `NEEDS_MIGRATION(n)` when there are unguarded operations, `GUARDED` when the report contains unsafe constructs or trusted declarations, and otherwise `FORBID_CLEAN` or `ZERO_UNSAFE` according to `forbid_unsafe`.
 An audit with a migration count succeeds; package loading and type-check errors fail the command.
@@ -3534,7 +3543,10 @@ A self-contained, offline quick reference for agents writing Pion, compiled into
     It applies to `pionc check`, `build`, `run`, `test`, `bench`, `lint`, `query`, `doc` and every other command that loads the package graph, for the package's production sources only: `*_test.pion` files are appended unmodified (like with `[verify]`), so tests may still use `World`. A package whose sources need `World` (`pub fn main(world : World)`, worker threads) keeps those in a separate package without the switch.
     `pionc lint` measures and edits the on-disk text with both suffixes stripped.
   - `[unsafe]` configures the checking of explicitly unsafe operations in the package.
-    `check` accepts `"allow"`, `"warn"`, and `"deny"`, with `"allow"` as the Phase 1 default.
+    `check` accepts `"allow"`, `"warn"`, and `"deny"`, with `"deny"` as the default.
+    The file attributes `#![allow_unsafe]`, `#![warn_unsafe]`, and `#![deny_unsafe]` select the policy in increasing order of strictness.
+    When multiple attributes apply to a file, the strictest one wins regardless of position.
+    Files without a policy attribute use `"deny"`.
     Without an unsafe context, `"warn"` emits `W_UNSAFE_REQUIRED` and `"deny"` emits `E_UNSAFE_REQUIRED`.
     `forbid = true` forbids unsafe declarations, blocks, operations, and foreign declarations in production files.
     `forbid_tests = true` applies that policy to test files.
