@@ -146,6 +146,12 @@ foldint(Con *res, int op, int w, Con *cl, Con *cr)
 				x++;
 		break;
 	}
+	case Opopcnt: {
+		uint64_t v = w ? l.u : (uint32_t)l.u;
+		for (x = 0; v; v &= v - 1)
+			x++;
+		break;
+	}
 	case Obswap: {
 		/* Byte reversal of the low 4 (w) or 8 (l) bytes. */
 		uint n = w ? 8 : 4, j;

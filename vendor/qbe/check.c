@@ -175,6 +175,7 @@ initshape(void)
 		opcls[Oumulh] = 1<<Kl;
 		opshape[Octz] = SUn;
 		opshape[Oclz] = SUn;
+		opshape[Opopcnt] = SUn;
 		opshape[Obswap] = SUn;
 		opshape[Oacmp] = SXcmp;
 		opshape[Oacmpsx] = SXcmp;

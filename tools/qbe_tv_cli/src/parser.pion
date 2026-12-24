@@ -260,6 +260,28 @@ fn un_op(op : String) -> Option[tv::UnOp] {
   None
 }
 
+///| `d =cls popcnt a` as the shifts, masks and sums it stands for, so the
+///| validator needs no operator of its own for it: equal counts stay one value
+///| and constants fold (`fold.c` counts the low 32 bits of a `w` operand).
+fn push_popcnt(nm : Names, out : Array[tv::Inst], d : Int, name : String, cls : tv::Cls, a : tv::Atom) -> Unit {
+  let wide = cls == .L
+  let m = fn(l : UInt64) -> tv::Atom { .Const(if wide { l } else { l & 0xFFFF_FFFFUL }) }
+  let mut k = 0
+  let bin = fn(op : tv::BinOp, x : tv::Atom, y : tv::Atom) -> tv::Atom {
+    k = k + 1
+    let t = temp_id(nm, name + ".popcnt" + k.to_string())
+    out.push(.Bin(t, cls, op, x, y))
+    .Temp(t)
+  }
+  let m5 = m(0x5555_5555_5555_5555UL)
+  let m3 = m(0x3333_3333_3333_3333UL)
+  let x1 = bin(.Sub, a, bin(.And, bin(.Shr, a, .Const(1UL)), m5))
+  let x2 = bin(.Add, bin(.And, x1, m3), bin(.And, bin(.Shr, x1, .Const(2UL)), m3))
+  let x3 = bin(.And, bin(.Add, x2, bin(.Shr, x2, .Const(4UL))), m(0x0F0F_0F0F_0F0F_0F0FUL))
+  let x4 = bin(.Mul, x3, m(0x0101_0101_0101_0101UL))
+  out.push(.Bin(d, cls, .Shr, x4, .Const(if wide { 56UL } else { 24UL })))
+}
+
 ///| (width, signed) of a load mnemonic (`load` / `loadw` / `loadl` take the
 ///| destination width).
 fn load_kind(op : String, c : tv::Cls) -> Option[(tv::MemWidth, Bool)] {
@@ -509,6 +531,10 @@ fn parse_inst(nm : Names, fb : FnBuild, blk : Int, dst_s : String, cls_s : Strin
       return Ok(())
     }
     None => ()
+  }
+  if op == "popcnt" {
+    push_popcnt(nm, fb.insts[blk], d, dst_s, cls, parse_atom(nm, rest)?)
+    return Ok(())
   }
   match un_op(op) {
     Some(u) => {

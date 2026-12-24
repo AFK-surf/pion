@@ -1378,7 +1378,7 @@ pr_init_flags(void)
 		uint8_t fx = 0, fa = 0;
 		int base_safe = (op == Onop || op == Odbgloc || op == Ocopy || op == Oaddr
 			|| INRANGE(op, Oadd, Obswap)
-			|| op == Osmulh || op == Oumulh || op == Octz || op == Oclz
+			|| op == Osmulh || op == Oumulh || op == Octz || op == Oclz || op == Opopcnt
 			|| op == Ofloor || op == Oceil || op == Otrunc
 			|| op == Oxcmp || op == Oxtest || op == Oxbsf || op == Oxbsr
 			|| op == Oacmp || op == Oacmpsx || op == Oacmn || op == Oatst || op == Oafcmp

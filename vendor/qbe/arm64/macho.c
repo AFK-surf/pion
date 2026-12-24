@@ -1358,6 +1358,16 @@ me_emitins(Ins *i, ME *e)
 			| (greg(i->to.val) << 5) | greg(i->to.val));
 		break;
 
+	case Opopcnt:
+		/* fmov d31, xn (s31, wn); cnt v31.8b, v31.8b;
+		 * addv b31, v31.8b; fmov wd, s31 (clears the high half) */
+		emit_u32((sf ? 0x9e670000u : 0x1e270000u)
+			| (greg(i->arg[0].val) << 5) | 31);
+		emit_u32(0x0e205bffu);
+		emit_u32(0x0e31bbffu);
+		emit_u32(0x1e2603e0u | greg(i->to.val));
+		break;
+
 	case Obswap:
 		/* rev wd, wn (0x5ac00800) / rev xd, xn (0xdac00c00) */
 		emit_u32((sf ? 0xdac00c00u : 0x5ac00800u)
