@@ -37,15 +37,26 @@ if [ "${1:-}" = "--group" ]; then
       echo "[SUMMARY] strict_stub (PION_STRICT_STUB=1 multi-package check + --jobs 1/2 E_INTERNAL_STUB injection): OK"
       ;;
     std_tests)
+      TEST_PKGS=0
+      TEST_TOTAL=0
+      # count_tests <pionc test --json output>
+      count_tests() {
+        _total=$(printf '%s' "$1" | sed -n 's/^{"ok":true,"total":\([0-9][0-9]*\),.*/\1/p')
+        [ -n "$_total" ] || { echo "FAIL: no test total in: $1" >&2; exit 1; }
+        TEST_PKGS=$((TEST_PKGS + 1))
+        TEST_TOTAL=$((TEST_TOTAL + _total))
+      }
       # PION_VERIFY_MONO_CANON=1: each test binary's units (package, std and
       # dependency SSA) must agree on every shared function's ABI (SPEC.md).
       TEST_JSON="$(PION_STRICT_STUB=1 PION_VERIFY_MONO_CANON=1 "$PIONC" test --deps --json "$ROOT_DIR/examples/text_stats")"
       echo "pionc_linux test --deps --json examples/text_stats -> $TEST_JSON"
       printf '%s' "$TEST_JSON" | grep -q '"failed":0'
+      count_tests "$TEST_JSON"
       STD_JSON="$(PION_STRICT_STUB=1 PION_VERIFY_MONO_CANON=1 "$PIONC" test --json "$ROOT_DIR/examples/http_event_server")"
       echo "pionc_linux test --json examples/http_event_server -> $STD_JSON"
       printf '%s' "$STD_JSON" | grep -q '"ok":true'
       printf '%s' "$STD_JSON" | grep -q '"failed":0'
+      count_tests "$STD_JSON"
       # Every std/<pkg> except the tls_client / fetch groups' own (see
       # scripts/std-pkgs.sh). Pure-Pion packages run under the zero-`as` PATH;
       # one with C glue (csrc/), its own or a dependency's, needs the real
@@ -81,9 +92,11 @@ if [ "${1:-}" = "--group" ]; then
         echo "pionc_linux test --json $TPKG -> $STD_JSON"
         printf '%s' "$STD_JSON" | grep -q '"ok":true'
         printf '%s' "$STD_JSON" | grep -q '"failed":0'
+        count_tests "$STD_JSON"
       done
       # std/ioerr: every error code pion_ioerr.h maps is documented in SPEC.md.
       sh "$ROOT_DIR/scripts/check-ioerr-spec.sh"
+      echo "[SUMMARY] std_tests: $TEST_PKGS packages, $TEST_TOTAL tests"
       echo "[SUMMARY] std_tests (text_stats, std/*, http_event_server): OK"
       ;;
     standalone_e2e)

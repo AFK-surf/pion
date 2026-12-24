@@ -5,6 +5,9 @@
 #   bg_kill <pid>...          stop steps that are still running (empty pid: none)
 #   bg_join <pid> <log>       wait for a step, print its log, return its status
 #
+# Every argument reaches <cmd> byte for byte on every platform, newlines and
+# empty strings included, or the step fails (scripts/test-bg-tasks.sh, case 4).
+#
 # Top-level callers start each step in its own session (via `setsid`, or
 # `python3` `os.setsid()` on macOS) and export PION_BG_INHERIT_PG=1 to the
 # child. Nested bg_start calls inside an already-isolated session (e.g. p98
@@ -113,14 +116,25 @@ if not k32.SetInformationJobObject(job, 9, ctypes.byref(ext), ctypes.sizeof(ext)
     sys.stderr.write("FAIL: bg-lib SetInformationJobObject failed (winerr=%d)\n" % err)
     sys.exit(97)
 
+# The step runs under the MSYS2 sh. Its arguments go there as one shell-quoted
+# variable, never on the command line: a program started by a native process
+# splits that line itself, and MSYS2 also splits at newlines, expands globs and
+# drops backslashes, while list2cmdline quotes only for spaces and tabs. A list
+# with one item per line arrived as its first item, the rest as further arguments.
+# Windows holds 32767 characters in a variable: a longer list fails the step.
 child_code = (
-    "import shutil, subprocess, sys\n"
+    "import os, shlex, shutil, subprocess, sys\n"
     "if sys.stdin.buffer.read(1) != b\"1\":\n"
     "    sys.exit(98)\n"
     "cmd = sys.argv[1:]\n"
     "sh = shutil.which(\"sh\")\n"
     "if sh:\n"
-    "    rc = subprocess.call([sh, \"-c\", \"exec \" + chr(34) + \"$@\" + chr(34), \"bg\"] + cmd, stdin=subprocess.DEVNULL)\n"
+    "    run = \"eval \" + chr(34) + \"set -- $_PION_BG_ARGV\" + chr(34) + \"; unset _PION_BG_ARGV; exec \" + chr(34) + \"$@\" + chr(34)\n"
+    "    argv = shlex.join(cmd)\n"
+    "    if len(argv) > 32000:\n"
+    "        sys.exit(\"FAIL: bg-lib: %d characters of arguments, at most 32000 on Windows: pass a file\" % len(argv))\n"
+    "    env = dict(os.environ, _PION_BG_ARGV=argv)\n"
+    "    rc = subprocess.call([sh, \"-c\", run, \"bg\"], stdin=subprocess.DEVNULL, env=env)\n"
     "else:\n"
     "    exe = shutil.which(cmd[0]) or cmd[0]\n"
     "    rc = subprocess.call([exe] + cmd[1:], stdin=subprocess.DEVNULL)\n"

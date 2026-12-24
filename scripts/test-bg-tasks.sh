@@ -2,7 +2,8 @@
 # Self-test of scripts/bg-tasks.sh (+ bg-lib.sh, scripts/bg-tasks-watchdog.py)
 # on the paths a green CI run never takes: a failing step, a step that hangs
 # while it is being joined (still visible to the watchdog, dumped and killed
-# when the gate is interrupted), and the registry bookkeeping.
+# when the gate is interrupted), the registry bookkeeping, and the arguments a
+# step receives.
 #
 #   sh scripts/test-bg-tasks.sh
 set -eu
@@ -253,3 +254,47 @@ check_join timeout 1 "FAIL: background pacman still running after 1 s" "LOG-time
 check_join nopid 1 "never started" "LOG-nopid"
 check_join tool 1 "FAIL: pion-no-such-tool missing after pacman" "LOG-tool"
 echo "[PASS] ci-join-pacman: rc=0 joins; non-zero rc, vanished process, timeout, no PID file, missing tool fail closed with the log"
+
+# 4. A step receives the arguments it was given, byte for byte: on Windows they
+#    pass through native Python and back into MSYS2.
+mkdir -p "$WORK/t4"
+cat > "$WORK/argv.sh" <<'EOF'
+printf '%s args\n' "$#"
+for a do printf '[%s]\n' "$a"; done
+EOF
+cat > "$WORK/t4.sh" <<'EOF'
+set -eu
+. "$WORK/prelude.sh"
+# No spaces in the first: quoting for spaces and tabs alone hides nothing.
+set -- 'std/a
+std/b
+std/c' '' ' two  spaces ' 'tab	tab' 'say "hi"' "it's" 'C:\\a\b\' '\\srv\share' '\"' \
+  '*' '/*' '$HOME `id` $(id)' '@file' '#x' 'a;b&c|d' 'end
+' 'é'
+sh "$WORK/argv.sh" "$@" > "$TMP_DIR/want"
+bg_task argv "the argument step" sh "$WORK/argv.sh" "$@"
+bg_task_join argv > /dev/null
+grep -v '^\[BG_CPU\]' "$TMP_DIR/argv.log" > "$TMP_DIR/got" || true
+# The Windows gate's MSYS2 has no diff.
+WANT="$(cat "$TMP_DIR/want"; echo x)" GOT="$(cat "$TMP_DIR/got"; echo x)"
+[ "$WANT" = "$GOT" ] || { printf 'given:\n%s\nreceived:\n%s\n' "$WANT" "$GOT"; exit 1; }
+EOF
+OUT="$(WORK="$WORK" ROOT_DIR="$ROOT_DIR" TMP_DIR="$WORK/t4" sh "$WORK/t4.sh" 2>&1)" ||
+  fail "case 4: a step received other arguments than it was given: $OUT"
+# Too long for Windows once quoted: refused there, never cut short.
+cat > "$WORK/t4long.sh" <<'EOF'
+set -eu
+. "$WORK/prelude.sh"
+LONG="$(printf '%8000s' '' | tr ' ' "'")"
+bg_task long "the long argument step" sh -c '[ "${#1}" -eq 8000 ] && echo LONG-WHOLE' long "$LONG"
+bg_task_join long
+EOF
+RC=0
+OUT="$(WORK="$WORK" ROOT_DIR="$ROOT_DIR" TMP_DIR="$WORK/t4" sh "$WORK/t4long.sh" 2>&1)" || RC=$?
+case "$(uname -s)" in
+  MINGW* | MSYS* | CYGWIN*) LONG_RC=1 LONG_WANT="at most 32000 on Windows" ;;
+  *) LONG_RC=0 LONG_WANT="LONG-WHOLE" ;;
+esac
+[ "$RC" -eq "$LONG_RC" ] || fail "case 4: long argument: rc=$RC, expected $LONG_RC: $OUT"
+case "$OUT" in *"$LONG_WANT"*) ;; *) fail "case 4: long argument: output lacks '$LONG_WANT': $OUT" ;; esac
+echo "[PASS] bg-tasks: a step receives its arguments byte for byte, or fails"

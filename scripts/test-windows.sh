@@ -95,7 +95,8 @@ TMP_DIR="$(mktemp -d)"
 # MSYS2 process starts cost about 13 s of the critical path (two calls).
 if [ "$MODE" != "bootstrap" ]; then
   STD_E2E_REST=$(sh "$ROOT_DIR/scripts/std-pkgs.sh" e2e-windows-rest)
-  STD_UNIT=$(sh "$ROOT_DIR/scripts/std-pkgs.sh" unit-windows)
+  sh "$ROOT_DIR/scripts/std-pkgs.sh" unit-windows > "$TMP_DIR/std_unit.txt"
+  STD_UNIT=$(tr -d '\r' < "$TMP_DIR/std_unit.txt")
   seg_mark "std package lists"
 fi
 DEADLINE_PID=""
@@ -785,7 +786,9 @@ bg_task dial_unit "std/dial unit tests" sh -euc '
 # The unit tests share the gate CAS, as do the other std workers. Nothing
 # below consumes their output. Keep the junction and git fixtures in the
 # foreground and let the registry collect the unit report and exit status.
-bg_task std_unit "std unit tests" sh "$ROOT_DIR/scripts/test-windows-std.sh" "$PIONC" "$ROOT_DIR" "$STD_UNIT"
+# shellcheck disable=SC2086
+bg_task std_unit "std unit tests" sh "$ROOT_DIR/scripts/test-windows-std.sh" "$PIONC" "$ROOT_DIR" \
+  "$TMP_DIR/std_unit.txt" $STD_UNIT
 seg_mark "[5/5] start std unit tests"
 # Wave 2: overlap the two MinGW cstub suites and remaining CLI checks with the
 # foreground smokes (p144 [0/4] and [1/4] already started in Wave 1).
