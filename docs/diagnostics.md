@@ -397,11 +397,40 @@ pub fn greet(world : World) -> Unit {
 }
 ```
 
+### E_PREBUILT_SELECT
+
+No such `[prebuilt.*]` here.
+
+The library has none of that name, or none for this target (the message lists what it has as `<name>.<target>`; `default` is chosen when the program says nothing); `[link.dep.<pkg>]` names a package the program does not use; packages tested in one run choose differently; the archive has a dynamic library for iOS; two binaries bring different files of one name; another program in the output directory uses another version of a file; or a library has the name of the output, which needs another one.
+
+Pick a name the library lists, or turn it off for the one target and link the system's library there. Only the `pion.toml` of the program decides. Two targets or programs whose files differ need a directory each (`-o`, `--out-dir`).
+
+```toml before
+[link.dep.sqlite]
+prebuilt = "ful"
+```
+
+```toml after
+[link.dep.sqlite]
+prebuilt = "full"
+
+[link.dep.sqlite.rv64]
+prebuilt = "none"
+```
+
+### E_PREBUILT_FETCH
+
+Prebuilt not downloaded or verified.
+
+The message says which step: `curl` or `tar` missing, the network or the address, `--offline` without a cached copy, a SHA-256 that differs (the real one is printed), an archive over the size limit (`PION_PREBUILT_MAX_MB`, 512 by default) or with a path or link that leaves it, an `objects` entry the archive does not have (its files are listed), a dynamic library without a plain SONAME or an `@rpath/` install name, which would run on this machine only, or a file beside the output that `pionc` did not put there (or that was changed since, when the library is now another): move or remove it.
+
+Nothing is kept after a failure, so building again retries. On a different SHA-256, find out why the file changed before you update `sha256`.
+
 ### E_EXTERNAL_NATIVE_DENIED
 
-An external (`git` or registry) dependency declares native link/compile settings (`[link*]`, `[link.dep.*]`, or `[link.test*]` in test/lint/fetch/add loads) or an `extern "C" fn` declaration without being listed in the root `pion.toml` `[native] allow_deps`.
+An external (`git` or registry) dependency has native settings or an `extern "C" fn`, and the root `pion.toml` `[native] allow_deps` does not list it.
 
-Only the root package (or root workspace) manifest may grant native dependency authorization; `[native] allow_deps` entries inside transitive dependencies or workspace member manifests are ignored, and wildcards (`*`) are rejected. Review the dependency's native code and add its exact canonical `[package].name` to `[native] allow_deps` in root `pion.toml`, whose path the message ends with (`std/*`, workspace members, and non-external local `path` dependencies are allowed without listing).
+Native settings are `[link*]`, `[link.dep.*]`, `[prebuilt.*]`, and `[link.test*]` in test/lint/fetch/add loads. Only the root package (or root workspace) manifest may grant native dependency authorization; `[native] allow_deps` entries inside transitive dependencies or workspace member manifests are ignored, and wildcards (`*`) are rejected. Review the dependency's native code and add its exact canonical `[package].name` to `[native] allow_deps` in root `pion.toml`, whose path the message ends with (`std/*`, workspace members, and non-external local `path` dependencies are allowed without listing).
 
 ```toml before
 [dependencies]

@@ -678,6 +678,7 @@ else
     sh "$ROOT_DIR/tests/e2e/p120_win64_xmm_callee_saved/run_e2e.sh" "$PIONC"
 fi
 bg_task_low link_test "tests/e2e/p_link_test_section/run_e2e.sh" sh "$ROOT_DIR/tests/e2e/p_link_test_section/run_e2e.sh" "$PIONC"
+bg_task_low prebuilt "tests/e2e/prebuilt/run_e2e.sh" env CC="$CC" sh "$ROOT_DIR/tests/e2e/prebuilt/run_e2e.sh" "$PIONC"
 # Thread ownership of mutable globals and of borrowed C export parameters end to
 # end on Windows threads: Pion objects built by this pionc, C hosts linked by $CC
 # against $PION_RT_LIB (the fixtures of mut_global_mt_owned/run_e2e.sh [4/6] and

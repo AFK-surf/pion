@@ -4030,6 +4030,7 @@ fn drv_build_targets(
   defines~ : Map[String, String] = Map([]),
   exit_keep~ : Option[Array[PreparedPackage]] = None,
   prov_output~ : String = "",
+  prebuilts_out~ : Array[DrvPrebuilt] = [],
 ) -> Result[String, String] {
   drv_build_targets_with_pin(
     world,
@@ -4060,6 +4061,7 @@ fn drv_build_targets(
     defines=defines,
     exit_keep=exit_keep,
     prov_output=prov_output,
+    prebuilts_out=prebuilts_out,
   )
 }
 
@@ -4097,13 +4099,14 @@ fn drv_build_targets_with_pin(
   // front-end results so they are not freed when this returns.
   exit_keep~ : Option[Array[PreparedPackage]] = None,
   prov_output~ : String = "",
+  prebuilts_out~ : Array[DrvPrebuilt] = [],
 ) -> Result[String, String] {
   let pools : Array[DrvP3Pool] = []
   let res = drv_build_targets_with_pin_pools(
     world, targets, release, emit_ssa_path, emit_asm_path, out_bin_arg, jobs, picked_target,
     emit_obj_path, emit_staticlib_path, emit_cdylib_path, sysroot, cli_libs, wasm_names, wasm_flags,
     entry_symbol, no_main, web_rt_dst, locked, offline, prof_mask, caller_pin, inline_loaded, pools,
-    diag=diag, init_symbol=init_symbol, defines=defines, exit_keep=exit_keep, prov_output=prov_output,
+    diag=diag, init_symbol=init_symbol, defines=defines, exit_keep=exit_keep, prov_output=prov_output, prebuilts_out=prebuilts_out,
   )
   drv_p3_pools_close(world, pools)
   // The build process's own full check (`drv_p3_parent_prep`) is kept too.
@@ -4148,6 +4151,7 @@ fn drv_build_targets_with_pin_pools(
   defines~ : Map[String, String] = Map([]),
   exit_keep~ : Option[Array[PreparedPackage]] = None,
   prov_output~ : String = "",
+  prebuilts_out~ : Array[DrvPrebuilt] = [],
 ) -> Result[String, String] {
   if drv_target_is_wasm(picked_target) {
     return drv_build_wasm_targets_ex(
@@ -4387,6 +4391,19 @@ fn drv_build_targets_with_pin_pools(
           drv_cas_post_run_evict(world, cache_dir, pin, [])
           return res
         }
+        let prebuilt_out = if emit_cdylib_path != "" { emit_cdylib_path } else { out_bin_arg }
+        prebuilts_out.extend(built.prebuilts)
+        let mut placing = -1L
+        if prebuilt_out != "" {
+          // Before the link: it closes the pin that keeps the packages.
+          match drv_prebuilt_place(world, built.prebuilts, link_opts, qbe_target, prebuilt_out) {
+            Err(e) => {
+              drv_cas_pin_close(world, pin)
+              return Err(e)
+            }
+            Ok(lk) => placing = lk
+          }
+        }
         if emit_cdylib_path != "" {
           let res = drv_link_shared_lib(
             world,
@@ -4398,6 +4415,7 @@ fn drv_build_targets_with_pin_pools(
             link_opts,
             emit_cdylib_path,
           )
+          unsafe { c_fs_unlock(placing) }
           drv_cas_post_run_evict(world, cache_dir, pin, [])
           return res
         }
@@ -4412,6 +4430,7 @@ fn drv_build_targets_with_pin_pools(
         }
         let ws_objs = match drv_append_prof_bm_obj(world, cache_dir, qbe_target, apple_tools, sysroot, prof_mask, built.obj_paths) {
           Err(e) => {
+            unsafe { c_fs_unlock(placing) }
             drv_cas_pin_close(world, pin)
             return Err(e)
           }
@@ -4437,6 +4456,7 @@ fn drv_build_targets_with_pin_pools(
           built.file_hash_memo,
           pin,
         )
+        unsafe { c_fs_unlock(placing) }
         drv_diag_phase(world, diag, "link", ws_link_started)
         match linked_res {
           Ok(bin_path) => {

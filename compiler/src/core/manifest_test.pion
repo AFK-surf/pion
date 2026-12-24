@@ -2020,6 +2020,59 @@ test "workspace default-members: parsing, dedup, empty/duplicate/type errors" {
 }
 
 ///|
+test "prebuilt: [prebuilt.<name>.<target>] and [link.dep.<pkg>] prebuilt" {
+  let sha = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+  let head = "[package]\nname = \"zl\"\n"
+  let good = "url = \"https://example.com/z.tgz\"\nsha256 = \"" + sha + "\"\n"
+  let mf = match
+    parse_pion_toml(
+      head + "[prebuilt.full.arm64_apple]\n" + good + "[prebuilt.full.amd64_win]\n" + good +
+      "objects = [\"lib/z.lib\"]\n[link.dep.a]\nprebuilt = \"full\"\n[link.dep.a.macos]\nprebuilt = \"none\"\n" +
+      "[link.dep.a.amd64_apple]\nprebuilt = \"slim\"\ncc_flags = [\"-DX\"]\n",
+    )
+  {
+    Ok(m) => m
+    Err(e) => panic("expected a valid manifest: " + e)
+  }
+  mf_check(mf.prebuilts.length() == 2 && mf.prebuilts[0].objects is None && mf.prebuilts[1].target == "amd64_win", "sections")
+  mf_check(mf.prebuilts[1].objects is Some(o) && o.length() == 1 && mf.prebuilts[1].sha256 == sha, "objects and sha256")
+  let c = mf.link_dep_prebuilt
+  mf_check(manifest_link_dep_prebuilt(c, "a", "linux", "arm64") == "full", "plain section")
+  mf_check(manifest_link_dep_prebuilt(c, "a", "macos", "arm64_apple") == "none", "the OS wins over the plain section")
+  mf_check(manifest_link_dep_prebuilt(c, "a", "macos", "amd64_apple") == "slim", "the target wins over the OS")
+  mf_check(manifest_link_dep_prebuilt(c, "b", "macos", "amd64_apple") == "", "another package")
+  let bad = [
+    ("[prebuilt.none.arm64]\n" + good, "`none` is reserved"),
+    ("[prebuilt.full]\n" + good, "exact native --target"),
+    ("[prebuilt.full.linux]\n" + good, "exact native --target"),
+    ("[prebuilt.full.wasm32]\n" + good, "exact native --target"),
+    ("[prebuilt.full.arm64]\n" + good + "[prebuilt.full.arm64]\n" + good, "duplicate"),
+    ("[prebuilt.full.arm64]\nurl = \"https://example.com/z\"\n", "needs both"),
+    ("[prebuilt.full.arm64]\nurl = \"ftp://example.com/z\"\n", "must start with"),
+    ("[prebuilt.full.arm64]\nurl = \"http://example.com/z\"\n", "must start with"),
+    ("[prebuilt.full.arm64]\nurl = \"file:////host/share/z\"\n", "names a file of this machine"),
+    ("[prebuilt.full.arm64]\nurl = \"file://host/share/z\"\n", "names a file of this machine"),
+    ("[prebuilt.full.arm64]\nurl = \"file:///a/..//host/z\"\n", "names a file of this machine"),
+    ("[prebuilt.full.arm64]\nurl = \"file:///%2Fhost/share/z\"\n", "names a file of this machine"),
+    ("[prebuilt.full.arm64]\nurl = \"file:///%5c%5Chost/z\"\n", "names a file of this machine"),
+    ("[prebuilt.full.arm64]\nurl = \"file:///%3f%3F/UNC/host/z\"\n", "names a file of this machine"),
+    ("[prebuilt.full.arm64]\nurl = \"file:///\\\\\\\\host/z\"\n", "names a file of this machine"),
+    ("[prebuilt.full.arm64]\nsha256 = \"ABC\"\n", "64 lowercase hex"),
+    ("[prebuilt.full.arm64]\nsize = \"1\"\n", "unknown key `size`"),
+    ("[prebuilt.full.arm64]\nobjects = [\"lib/../../z.a\"]\n", "inside the archive"),
+    ("[prebuilt.full.arm64]\nobjects = [\"/z.a\"]\n", "inside the archive"),
+    ("[prebuilt.full.arm64]\nobjects = []\n", "must not be empty"),
+    ("[link.dep.a]\nprebuilt = \"\"\n", "name of a prebuilt"),
+  ]
+  for b in bad {
+    match parse_pion_toml(head + b.0) {
+      Ok(_) => panic("accepted: " + b.0)
+      Err(e) => mf_check(mf_has(e, "pion.toml line ") && mf_has(e, b.1), "message for " + b.0 + ": " + e)
+    }
+  }
+}
+
+///|
 test "link.dep: [link.dep.<pkg>] / .<os> / .<target> cc_flags" {
   let toml = "[package]\nname = \"app\"\n" +
     "[link.dep.sqlite]\ncc_flags = [\"-DPION_SQLITE_EXTERNAL\", \"-Iinc\"]\n" +

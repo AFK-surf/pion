@@ -18,6 +18,8 @@ struct DiagDepsReport {
   kind : String
   interp : String
   needed : Array[String]
+  /// The name programs load it by: ELF `DT_SONAME`, Mach-O `LC_ID_DYLIB`.
+  id : String
   glibc_versions : Array[String]
   /// Minimum OS version the binary declares (`""` when none): Mach-O
   /// `LC_BUILD_VERSION` / `LC_VERSION_MIN_*` minos, PE subsystem version.
@@ -256,6 +258,7 @@ fn dd_parse_elf(r : DdR) -> Result[DiagDepsReport, String] {
   }
   let needed : Array[String] = []
   let versions : Array[String] = []
+  let mut id = ""
   // File offset and count of the `.gnu.version_r` records read through
   // `DT_VERNEED` (`-1` / `0` when there are none).
   let mut vn_file_off = -1L
@@ -267,6 +270,7 @@ fn dd_parse_elf(r : DdR) -> Result[DiagDepsReport, String] {
     let needed_offs : Array[Int64] = []
     let seen : Map[Int64, Bool] = Map([])
     let mut strtab_va = -1L
+    let mut id_off = -1L
     let mut strsz = -1L
     let mut verneed_va = -1L
     let mut verneed_num = 0L
@@ -290,6 +294,8 @@ fn dd_parse_elf(r : DdR) -> Result[DiagDepsReport, String] {
       // loads those too).
       if tag == 1L || tag == 0x7ffffffdL || tag == 0x7fffffffL {
         needed_offs.push(dval)
+      } else if tag == 14L {
+        id_off = dval
       } else if tag == 5L {
         strtab_va = dval
       } else if tag == 10L {
@@ -315,7 +321,7 @@ fn dd_parse_elf(r : DdR) -> Result[DiagDepsReport, String] {
     if has_verneed && (verneed_num <= 0L || verneed_num > 4096L) {
       return Err("DT_VERNEEDNUM out of range")
     }
-    if needed_offs.length() > 0 || has_verneed {
+    if needed_offs.length() > 0 || has_verneed || seen.contains(14L) {
       if !seen.contains(5L) || !seen.contains(10L) || strtab_va < 0L || strsz < 0L {
         return Err("DT_STRTAB / DT_STRSZ missing or out of range")
       }
@@ -345,6 +351,15 @@ fn dd_parse_elf(r : DdR) -> Result[DiagDepsReport, String] {
           Err(e) => return Err("DT_NEEDED: " + e)
         }
         k = k + 1
+      }
+      if seen.contains(14L) {
+        if id_off < 0L || id_off >= strsz {
+          return Err("DT_SONAME outside the string table")
+        }
+        match dd_cstr_in(r, strtab + id_off, str_end) {
+          Ok(s) => id = s
+          Err(e) => return Err("DT_SONAME: " + e)
+        }
       }
       // Elf64_Verneed / Elf64_Vernaux chains (`.gnu.version_r`): exactly
       // `DT_VERNEEDNUM` records, each with exactly `vn_cnt` entries.
@@ -429,6 +444,7 @@ fn dd_parse_elf(r : DdR) -> Result[DiagDepsReport, String] {
       kind,
       interp,
       needed,
+      id,
       glibc_versions: dd_sort_glibc(versions),
       min_os: "",
       platform: "",
@@ -608,6 +624,7 @@ fn dd_parse_macho(r : DdR) -> Result[DiagDepsReport, String] {
     return Err("Mach-O ncmds does not fit in sizeofcmds")
   }
   let needed : Array[String] = []
+  let mut id = ""
   let mut off = 32L
   let mut i = 0L
   while i < ncmds {
@@ -620,8 +637,9 @@ fn dd_parse_macho(r : DdR) -> Result[DiagDepsReport, String] {
       return Err("Mach-O load command size out of bounds or not 8-byte aligned")
     }
     // LC_LOAD_DYLIB, LC_LOAD_WEAK_DYLIB, LC_REEXPORT_DYLIB,
-    // LC_LAZY_LOAD_DYLIB, LC_LOAD_UPWARD_DYLIB: dylib_command is 24 bytes.
-    if cmd == 0xcL || cmd == 0x80000018L || cmd == 0x8000001fL || cmd == 0x20L || cmd == 0x80000023L {
+    // LC_LAZY_LOAD_DYLIB, LC_LOAD_UPWARD_DYLIB, and LC_ID_DYLIB (the name of
+    // this one): dylib_command is 24 bytes.
+    if cmd == 0xdL || cmd == 0xcL || cmd == 0x80000018L || cmd == 0x8000001fL || cmd == 0x20L || cmd == 0x80000023L {
       if size < 24L {
         return Err("dylib load command shorter than dylib_command")
       }
@@ -634,7 +652,7 @@ fn dd_parse_macho(r : DdR) -> Result[DiagDepsReport, String] {
           if s == "" {
             return Err("dylib load command names an empty path")
           }
-          needed.push(s)
+          if cmd == 0xdL { id = s } else { needed.push(s) }
         }
         Err(e) => return Err("dylib name: " + e)
       }
@@ -699,6 +717,7 @@ fn dd_parse_macho(r : DdR) -> Result[DiagDepsReport, String] {
       kind,
       interp: "",
       needed,
+      id,
       glibc_versions: [],
       min_os,
       platform,
@@ -914,6 +933,7 @@ fn dd_parse_pe(r : DdR) -> Result[DiagDepsReport, String] {
       kind,
       interp: "",
       needed,
+      id: "",
       glibc_versions: [],
       min_os,
       platform,

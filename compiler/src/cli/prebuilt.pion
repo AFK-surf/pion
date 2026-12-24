@@ -1,0 +1,961 @@
+///|
+/// Prebuilt native libraries (`[prebuilt.<name>.<target>]` of a library,
+/// selected by `[link.dep.<pkg>] prebuilt` of the program): choosing, fetching
+/// into `<cache>/prebuilt/<sha256>/`, linking and placing beside the program.
+
+///|
+/// A selected package. The first `ships` of `files` are the dynamic libraries
+/// of `lib_dir` a program needs next to it (none for static archives and
+/// `objects`), the others its licences: their path from `texts_at` on is the
+/// one below `licenses/`.
+struct DrvPrebuilt {
+  pkg : String
+  name : String
+  sha256 : String
+  lib_dir : String
+  files : Array[String]
+  ships : Int
+  texts_at : Int
+}
+
+///|
+fn drv_prebuilt_root(cache_dir : String) -> String {
+  cache_dir + "/prebuilt"
+}
+
+///|
+fn drv_prebuilt_cache(world : World) -> String {
+  drv_manifest_abs_path(world, drv_resolve_cache_dir(world))
+}
+
+///|
+/// The packages `nodes[root]` is built from or tested with, itself included.
+fn drv_prebuilt_closure(nodes : Array[PkgNodeInput], root : Int) -> Array[Int] {
+  let at : Map[String, Int] = Map([])
+  for i, node in nodes {
+    at.set(node.name, i)
+  }
+  let out = [root]
+  let mut k = 0
+  while k < out.length() {
+    let node = nodes[out[k]]
+    for deps in [node.deps, if k == 0 { node.dev_deps } else { [] }] {
+      for d in deps {
+        if at.get(d) is Some(i) && !out.contains(i) {
+          out.push(i)
+        }
+      }
+    }
+    k = k + 1
+  }
+  out
+}
+
+///|
+/// How messages name the table `pb` of `pkg`.
+fn drv_prebuilt_title(pkg : String, pb : PrebuiltPkg) -> String {
+  "`[prebuilt." + pb.name + "." + pb.target + "]` of `" + pkg + "`"
+}
+
+///|
+fn drv_prebuilt_missing(pkg : String, name : String, all : Array[PrebuiltPkg]) -> String {
+  let have : Array[String] = []
+  for pb in all {
+    have.push(pb.name + "." + pb.target)
+  }
+  "E_PREBUILT_SELECT: `" + pkg + "` has no `[prebuilt." + name + "]` (it has: " + drv_join_char(have, ", ") +
+  "); to build without one, write `prebuilt = \"none\"` in `[link.dep.<pkg>.<target>]` of the program's pion.toml"
+}
+
+///|
+/// Every `[link.dep.<pkg>] prebuilt` of `choosers` names a package they use
+/// and a prebuilt it has, for whatever target.
+fn drv_prebuilt_check(world : World, nodes : Array[PkgNodeInput], choosers : Array[Int]) -> Result[Unit, String] {
+  for ci in choosers {
+    let root = nodes[ci]
+    for key in root.link_dep_prebuilt.keys() {
+      let pkg = drv_split_char(key, 46)[0]
+      let name = root.link_dep_prebuilt.get(key).unwrap_or("")
+      let all : Array[PrebuiltPkg] = []
+      let mut known = false
+      let mut has = name == "none"
+      for i in drv_prebuilt_closure(nodes, ci) {
+        if nodes[i].declared_name == pkg {
+          known = true
+          for pb in nodes[i].prebuilts {
+            has = has || pb.name == name
+            all.push(pb)
+          }
+        }
+      }
+      if !known {
+        let mf = drv_join_path(root.dir, "pion.toml")
+        let msg = mf + ": `prebuilt` is written for `" + key + "` in `[link.dep.*]`, and `" + root.declared_name + "` uses no such package"
+        if root.dev_deps.length() > 0 || !(drv_read_parsed_manifest(world, mf) is Ok((_, m)) && m.dev_deps.length() > 0) {
+          return Err("E_PREBUILT_SELECT: " + msg)
+        }
+        io_eprintln(world, "note: " + msg + ", unless it is one of `[dev-dependencies]`, which only `pionc test` loads")
+      } else if !has {
+        return Err(drv_prebuilt_missing(pkg, name, all))
+      }
+    }
+  }
+  Ok(())
+}
+
+///|
+/// `loaded`, unless `pionc check` finds a wrong selection in it.
+fn drv_prebuilt_checked(world : World, loaded : Result[DrvWsLoad, String], root_dir : String, roots : Array[String]) -> Result[DrvWsLoad, String] {
+  let ws = loaded?
+  drv_prebuilt_check(world, ws.nodes, drv_prebuilt_roots(world, ws.nodes, root_dir, roots)?)?
+  Ok(ws)
+}
+
+///|
+/// The packages of `nodes` in the directories `roots`, else (none given) in
+/// `root_dir` or the members of the workspace there.
+fn drv_prebuilt_roots(world : World, nodes : Array[PkgNodeInput], root_dir : String, roots : Array[String]) -> Result[Array[Int], String] {
+  let out : Array[Int] = []
+  let mut any = false
+  for node in nodes {
+    any = any || node.link_dep_prebuilt.length() + node.prebuilts.length() > 0
+  }
+  if any {
+    let mut dirs = roots
+    if dirs.length() == 0 {
+      let (_, mf) = drv_read_parsed_manifest(world, drv_join_path(root_dir, "pion.toml"))?
+      dirs = if mf.is_workspace { drv_expand_workspace_members(world, drv_abs_path(world, root_dir), mf)? } else { [root_dir] }
+    }
+    for d in dirs {
+      let c = drv_canon_dir(world, d)
+      for i, node in nodes {
+        if drv_canon_dir(world, node.dir) == c {
+          out.push(i)
+        }
+      }
+    }
+  }
+  Ok(out)
+}
+
+///|
+/// Selects, fetches and (unless `link` is off) links the prebuilts that the
+/// packages being built or tested (`choosers`) use on `target`. What other
+/// packages select does not count.
+fn drv_prebuilt_apply(
+  world : World,
+  nodes : Array[PkgNodeInput],
+  choosers : Array[Int],
+  target : String,
+  offline : Bool,
+  pin : DrvCasPinSession,
+  link~ : Bool = true,
+) -> Result[Array[DrvPrebuilt], String] {
+  let out : Array[DrvPrebuilt] = []
+  let os = drv_target_os(target)
+  if os == "wasm" {
+    return Ok(out)
+  }
+  drv_prebuilt_check(world, nodes, choosers)?
+  let mut fresh = false
+  for i, node in nodes {
+    if node.prebuilts.length() == 0 {
+      continue
+    }
+    let pkg = node.declared_name
+    let mut choice = ""
+    let mut from = ""
+    let mut linked = false
+    for ci in choosers {
+      if !drv_prebuilt_closure(nodes, ci).contains(i) {
+        continue
+      }
+      linked = true
+      let c = manifest_link_dep_prebuilt(nodes[ci].link_dep_prebuilt, pkg, os, target)
+      if c.length() == 0 || c == choice {
+        continue
+      }
+      if choice.length() > 0 {
+        return Err(
+          "E_PREBUILT_SELECT: this run tests `" + from + "` and `" + nodes[ci].declared_name + "`, which select `" + choice + "` and `" + c +
+          "` of `" + pkg + "`; test them one at a time with `-p`",
+        )
+      }
+      choice = c
+      from = nodes[ci].declared_name
+    }
+    let mut found : Option[PrebuiltPkg] = None
+    for pb in node.prebuilts {
+      if choice.length() == 0 && pb.name == "default" {
+        choice = "default"
+      }
+      if pb.name == choice && pb.target == target {
+        found = Some(pb)
+      }
+    }
+    if !linked || choice.length() == 0 || choice == "none" {
+      continue
+    }
+    match found {
+      Some(pb) => {
+        let (dir, new) = drv_prebuilt_fetch(world, pkg, pb, offline, pin)?
+        fresh = fresh || new
+        if link {
+          out.push(drv_prebuilt_link(world, nodes, node, pb, dir, os, target)?)
+        }
+      }
+      None => return Err(drv_prebuilt_missing(pkg, choice + "." + target, node.prebuilts))
+    }
+  }
+  if fresh {
+    let cache_dir = drv_prebuilt_cache(world)
+    let lk = drv_cas_index_lock(world, cache_dir)
+    if lk >= 0L {
+      let pinned : Array[String] = []
+      drv_cas_collect_peer_pins(world, cache_dir, "", pinned)
+      let _ = drv_prebuilt_sweep(world, cache_dir, pinned, drv_resolve_cache_max_bytes(world))
+      unsafe { c_fs_unlock(lk) }
+    }
+  }
+  Ok(out)
+}
+
+///|
+/// `drv_prebuilt_apply` for the tests `sel` selects, appending to `uses`.
+fn drv_prebuilt_apply_tests(
+  world : World,
+  nodes : Array[PkgNodeInput],
+  sel : Result[DrvWsTestSel, String],
+  target : String,
+  offline : Bool,
+  pin : DrvCasPinSession,
+  uses : Array[DrvPrebuilt],
+) -> Result[DrvWsTestSel, String] {
+  let s = sel?
+  uses.extend(drv_prebuilt_apply(world, nodes, s.selected, target, offline, pin)?)
+  Ok(s)
+}
+
+///|
+/// The workspace of `pionc fetch`, with what each member needs in the cache.
+/// A member counts as if it were built alone: they need not agree.
+fn drv_prebuilt_fetch_all(world : World, root_dir : String, locked : Bool, offline : Bool) -> Result[DrvWsLoad, String] {
+  let ws = drv_load_workspace_opts(world, root_dir, locked, offline, "")?
+  let roots = drv_prebuilt_roots(world, ws.nodes, root_dir, [])?
+  let pin = drv_cas_pin_open(world, drv_resolve_cache_dir(world))
+  let mut res : Result[DrvWsLoad, String] = Ok(ws)
+  for i in roots {
+    if drv_prebuilt_apply(world, ws.nodes, [i], drv_resolve_qbe_target(world), offline, pin, link=false) is Err(e) {
+      res = Err(e)
+    }
+  }
+  drv_cas_pin_close(world, pin)
+  res
+}
+
+///|
+/// `PATH` for a program started here that loads the libraries of `uses` from
+/// the cache: Windows looks for a DLL there. `""`: leave it as it is.
+fn drv_prebuilt_path(world : World, uses : Array[DrvPrebuilt]) -> String {
+  let sb = StringBuilder()
+  if (unsafe { c_cli_is_windows() }) != 0 {
+    for u in uses {
+      if u.ships > 0 {
+        sb.write_string(u.lib_dir + ";")
+      }
+    }
+  }
+  if sb.length() == 0 { "" } else { sb.to_string() + drv_env_str(world, "PATH") }
+}
+
+///|
+/// `drv_prebuilt_path` for the program this process starts next.
+fn drv_prebuilt_set_path(world : World, uses : Array[DrvPrebuilt]) -> Unit {
+  let path = drv_prebuilt_path(world, uses)
+  if path.length() > 0 {
+    drv_setenv("PATH", path)
+  }
+}
+
+///|
+/// The unpacked package `pb` in the cache, downloaded once per machine, and
+/// whether it was downloaded now.
+fn drv_prebuilt_fetch(
+  world : World,
+  pkg : String,
+  pb : PrebuiltPkg,
+  offline : Bool,
+  pin : DrvCasPinSession,
+) -> Result[(String, Bool), String] {
+  let cache_dir = drv_prebuilt_cache(world)
+  let root = drv_prebuilt_root(cache_dir)
+  let dir = root + "/" + pb.sha256
+  // Pinned before the look, and looked at under the index lock: `cache prune`
+  // decides under the same lock, so a package seen here stays.
+  let mut p = Some(pin)
+  while p is Some(s) {
+    drv_cas_pin_add(s, "prebuilt-" + pb.sha256)
+    let _ = drv_cas_pin_flush(world, s)
+    p = s.handoff
+  }
+  let lk = drv_cas_index_lock(world, cache_dir)
+  let hit = fs_exists(world, dir + ".used")
+  if lk >= 0L {
+    unsafe { c_fs_unlock(lk) }
+  }
+  let what = drv_prebuilt_title(pkg, pb) + " (" + pb.url + ")"
+  if !hit {
+    if offline && !drv_starts_with(pb.url, "file://") {
+      return Err("E_PREBUILT_FETCH: " + what + " is not in the cache; run `pionc fetch` once without --offline")
+    }
+    let _ = fs_mkdir_p(world, root)
+    let one = unsafe { c_fs_lock(drv_cpath(dir + ".lock")) }
+    if one < 0L {
+      return Err("E_PREBUILT_FETCH: cannot write " + dir + ".lock")
+    }
+    let res = if fs_exists(world, dir + ".used") { Ok(()) } else { drv_prebuilt_download(world, root, dir, pb, what) }
+    unsafe { c_fs_unlock(one) }
+    if res is Err(e) {
+      return Err(if drv_starts_with(e, "E_") { e } else { "E_PREBUILT_FETCH: " + e })
+    }
+  }
+  // The package is whole; its time is the last use, for `cache prune`.
+  let _ = fs_write(world, dir + ".used", "")
+  Ok((dir, !hit))
+}
+
+///|
+fn drv_prebuilt_download(world : World, root : String, dir : String, pb : PrebuiltPkg, what : String) -> Result[Unit, String] {
+  drv_cleanup_stale_ws_stages(world, root)
+  let stage = drv_make_ws_stage(world, root)?
+  let res = drv_prebuilt_unpack(world, stage.dir, dir, pb, what)
+  // A `tar` that failed may have left directories closed to their owner.
+  let _ = drv_prebuilt_files(world, stage.dir, "", fix=true)
+  let _ = drv_remove_tree_nofollow(world, stage.dir)
+  unsafe { c_fs_unlock(stage.lock_fd) }
+  res
+}
+
+///|
+fn drv_prebuilt_unpack(world : World, stage : String, dir : String, pb : PrebuiltPkg, what : String) -> Result[Unit, String] {
+  let archive = stage + "/archive"
+  io_eprintln(world, "downloading " + what)
+  let windows = (unsafe { c_cli_is_windows() }) != 0
+  let mb = drv_prebuilt_max_mb(world)
+  let max = mb * 1048576L
+  let argv : Array[String] = []
+  if !windows {
+    // Before 8.4.0 `curl` knows its limit only for a size the server tells. The
+    // shell counts blocks of 512 bytes (some of 1024).
+    drv_push_all_str(argv, ["/bin/sh", "-c", "ulimit -f " + (mb * 2048L + 8L).to_string() + "; exec \"$0\" \"$@\""])
+  }
+  argv.push(rcas_curl_bin())
+  drv_push_all_str(
+    argv,
+    drv_split_char("-q --globoff --proto =https,file --proto-redir =https -fsSL --retry 3 --connect-timeout 30 --speed-limit 1000 --speed-time 60 --max-filesize", 32),
+  )
+  drv_push_all_str(argv, [max.to_string(), "-o", archive, pb.url])
+  let (rc, detail) = drv_exec_tool(world, argv, true)
+  if rc == 63 || drv_lstat_regular_size(world, archive).unwrap_or(0L) > max {
+    return Err(what + " is larger than " + mb.to_string() + " MB; if that is right, set PION_PREBUILT_MAX_MB")
+  }
+  if rc != 0 {
+    return Err(
+      "cannot download " + what + ": " + (if rc == 127 || rc < 0 {
+        "it takes `curl`, which is not on PATH"
+      } else {
+        drv_tool_err("curl exit code " + rc.to_string(), detail)
+      }),
+    )
+  }
+  let actual = drv_cas_sha256_file_uncached(archive).unwrap_or("")
+  if actual != pb.sha256 {
+    return Err("wrong checksum for " + what + ": pion.toml has " + pb.sha256 + ", the download " + actual + "; nothing was kept. Find out why before you write the new one")
+  }
+  let names = drv_prebuilt_tar(world, "", ["-tf", archive], what)?
+  for raw in names {
+    let n = drv_trim_ws(raw)
+    if windows && n.contains(":") {
+      return Err(what + " holds a path with a colon, which Windows cannot store: " + n)
+    }
+    if n.contains("\\") {
+      return Err(what + " holds a path with a backslash, or with a character `tar` prints as one: " + n)
+    }
+    if n.length() > 0 && !manifest_archive_path_ok(drv_join_char(drv_split_char(n, 58), "_")) {
+      return Err(what + " holds a path outside itself: " + n)
+    }
+  }
+  // Told by the archive before anything is written. Numbers for the owners,
+  // whose names could hold anything.
+  let mut left = max * 4L
+  // GNU `tar` prints the size a sparse file claims, which can be any, and with
+  // `-R` where in the archive each entry is. The other one ignores TAR_OPTIONS.
+  for line in drv_prebuilt_tar(world, "export LC_ALL=C TAR_OPTIONS=-R; ", ["--numeric-owner", "-tvf", archive], what)? {
+    if line.length() > 0 {
+      // `block <n>: <entry>`, the last one `block <n>: ** Block of NULs **`.
+      let at = if drv_starts_with(line, "block ") { drv_find_substr(line, ": ", 0) } else { -2 }
+      let block = if at > 0 { drv_parse_nonneg_int64(slice_str(line, 6, at), -1L) } else { 0L }
+      let entry = slice_str(line, at + 2, line.length())
+      let size = if at > 0 && drv_starts_with(entry, "** ") { 0L } else { drv_prebuilt_entry_size(entry) }
+      if size < 0L || block < 0L {
+        return Err(what + " holds an entry of unknown size: " + line)
+      }
+      left = left - 4096L - (if size < left { size } else { left })
+      if left < 0L || block > max / 128L {
+        return Err(what + " unpacks to more than " + (mb * 4L).to_string() + " MB; if that is right, set PION_PREBUILT_MAX_MB, a quarter of it")
+      }
+    }
+  }
+  let tree = stage + "/x"
+  let _ = fs_mkdir_p(world, tree)
+  let (urc, udetail) = drv_exec_tool(world, drv_prebuilt_tar_argv(world, "", ["-xof", archive, "-C", tree]), true)
+  if urc != 0 || names.length() == 0 {
+    return Err("cannot unpack " + what + ": " + drv_tool_err("tar exit code " + urc.to_string(), udetail))
+  }
+  for at in drv_prebuilt_files(world, tree, "", fix=true)? {
+    if !drv_prebuilt_stays(tree, at) {
+      return Err(what + " holds a special file or a link that leaves it: " + at)
+    }
+  }
+  // One without its `.used`: a removal was cut short.
+  if drv_remove_tree_nofollow(world, dir) && fs_rename(world, tree, dir) {
+    let _ = fs_write(world, dir + ".used", "")
+    Ok(())
+  } else {
+    Err("cannot move " + what + " into " + dir)
+  }
+}
+
+///|
+/// The command that runs `tar` with `args`, and without the options of the
+/// user's environment: `-P` alone would let an archive write anywhere. `own`:
+/// shell commands that set others. Windows' own `tar` has no TAR_OPTIONS.
+fn drv_prebuilt_tar_argv(world : World, own : String, args : Array[String]) -> Array[String] {
+  let sys_tar = drv_env_str(world, "SystemRoot") + "/System32/tar.exe"
+  let argv = if (unsafe { c_cli_is_windows() }) == 0 {
+    ["/bin/sh", "-c", "unset TAR_OPTIONS TAR_READER_OPTIONS; " + own + "exec tar \"$@\"", "tar"]
+  } else if fs_exists(world, sys_tar) {
+    [sys_tar]
+  } else {
+    ["tar"]
+  }
+  drv_push_all_str(argv, args)
+  argv
+}
+
+///|
+/// The lines `tar` prints with `args`, which list the archive `what`.
+fn drv_prebuilt_tar(world : World, own : String, args : Array[String], what : String) -> Result[Array[String], String] {
+  match proc_exec_capture_bytes(world, drv_prebuilt_tar_argv(world, own, args)) {
+    Ok(b) => Ok(drv_split_lines(b.to_string()))
+    Err(e) => Err("`tar` cannot read " + what + " (a .tar.xz needs xz): " + e)
+  }
+}
+
+///|
+/// The largest download in MB; four times as much may be unpacked.
+fn drv_prebuilt_max_mb(world : World) -> Int64 {
+  let mb = drv_parse_nonneg_int64(drv_env_str(world, "PION_PREBUILT_MAX_MB"), 0L)
+  if mb > 0L && mb < 1048576L { mb } else { 512L }
+}
+
+///|
+/// The size in a line of `tar --numeric-owner -tv`: `<mode> <uid>/<gid> <size>`
+/// (GNU) or `<mode> <links> <uid> <gid> <size>` (BSD). 0 for a device, which is
+/// refused once unpacked, -1 for a line of another form.
+fn drv_prebuilt_entry_size(line : String) -> Int64 {
+  let words : Array[String] = []
+  for w in drv_split_char(line, 32) {
+    if w.length() > 0 && words.length() < 5 {
+      words.push(w)
+    }
+  }
+  let at = if words.length() > 2 && words[1].contains("/") { 2 } else { 4 }
+  if words.length() <= at {
+    return -1L
+  }
+  if words[at].contains(",") { 0L } else { drv_parse_nonneg_int64(words[at], -1L) }
+}
+
+///|
+/// The names in the directory `dir`, sorted. One that cannot be read is an
+/// error, never empty: what is in it would go unchecked.
+fn drv_prebuilt_list(world : World, dir : String) -> Result[Array[String], String] {
+  match drv_cli_list_dir_exact(world, dir) {
+    Some(names) => {
+      drv_sort_strings_in_place(names)
+      Ok(names)
+    }
+    None => Err("E_PREBUILT_FETCH: cannot list the directory " + dir)
+  }
+}
+
+///|
+/// Everything below `root/rel` but directories, relative to `root`. `fix`: the
+/// archive just unpacked there may have closed directories to their owner.
+fn drv_prebuilt_files(world : World, root : String, rel : String, fix~ : Bool = false) -> Result[Array[String], String] {
+  let out : Array[String] = []
+  if fix {
+    let _ = fs_chmod(world, root + "/" + rel, 493)
+  }
+  for name in drv_prebuilt_list(world, root + "/" + rel)? {
+    if drv_lstat_kind(root + "/" + rel + name) == 2 {
+      drv_push_all_str(out, drv_prebuilt_files(world, root, rel + name + "/", fix~)?)
+    } else {
+      out.push(rel + name)
+    }
+  }
+  Ok(out)
+}
+
+///|
+/// `root/at` is a file, or a link that climbs only at its start and no higher
+/// than `root`: what it then goes through is checked by itself.
+fn drv_prebuilt_stays(root : String, at : String) -> Bool {
+  let kind = drv_lstat_kind(root + "/" + at)
+  if kind != 3 {
+    return kind == 1
+  }
+  let to = drv_fs_readlink(root + "/" + at).unwrap_or("/")
+  let mut depth = drv_split_char(at, 47).length()
+  let mut down = false
+  if drv_is_host_abs_path(to) || str_code_at(to, 0) == 47 || to.contains("\\") {
+    return false
+  }
+  for part in drv_split_char(to, 47) {
+    if part == ".." {
+      depth = depth - 1
+      if down || depth < 1 {
+        return false
+      }
+    } else if part != "." {
+      down = true
+    }
+  }
+  true
+}
+
+///|
+/// `.dylib`, `.dll`, `.so` or `.so.<n>`, `<n>` being digits and dots.
+fn drv_prebuilt_is_dynamic(name : String) -> Bool {
+  let mut end = name.length()
+  while end > 0 && (str_code_at(name, end - 1) == 46 || (str_code_at(name, end - 1) >= 48 && str_code_at(name, end - 1) <= 57)) {
+    end = end - 1
+  }
+  let stem = slice_str(name, 0, end)
+  drv_ends_with(stem, ".so") || (end == name.length() && (drv_ends_with(name, ".dylib") || drv_ends_with(name, ".dll")))
+}
+
+///|
+/// Points the link of every package at the files of `dir`: headers for the C
+/// sources of `lib`, and each `libs` name the package has at its file.
+fn drv_prebuilt_link(
+  world : World,
+  nodes : Array[PkgNodeInput],
+  lib : PkgNodeInput,
+  pb : PrebuiltPkg,
+  dir : String,
+  os : String,
+  target : String,
+) -> Result[DrvPrebuilt, String] {
+  // Release archives usually wrap everything in one directory.
+  let tops = drv_prebuilt_list(world, dir)?
+  let base = if tops.length() == 1 && tops[0] != "lib" && tops[0] != "include" && drv_lstat_kind(dir + "/" + tops[0]) == 2 {
+    dir + "/" + tops[0]
+  } else {
+    dir
+  }
+  let title = drv_prebuilt_title(lib.declared_name, pb)
+  let files : Array[String] = []
+  let own = lib.link_common
+  let bring : Array[String] = []
+  let lib_dir = base + "/lib"
+  match pb.objects {
+    Some(objs) => {
+      for o in objs {
+        files.push(dir + "/" + o)
+        own.objects.push(dir + "/" + o)
+      }
+    }
+    None => {
+      for n in if drv_lstat_kind(lib_dir) == 0 { [] } else { drv_prebuilt_list(world, lib_dir)? } {
+        let f = lib_dir + "/" + n
+        files.push(f)
+        // Not the links to it: programs ask for the name inside the file.
+        if drv_prebuilt_is_dynamic(n) && drv_lstat_kind(f) == 1 {
+          bring.push(f)
+        }
+      }
+      if bring.length() > 0 && os != "windows" {
+        own.rpaths.push(lib_dir)
+        if os == "linux" || os == "android" {
+          own.flags.push("-Wl,-rpath-link," + lib_dir)
+        }
+      }
+    }
+  }
+  if files.length() == 0 {
+    return Err("E_PREBUILT_FETCH: " + title + " has no `lib/`; its pion.toml must list the files to link in `objects`")
+  }
+  for f in files {
+    if os == "ios" && (drv_prebuilt_is_dynamic(f) || f.contains(".framework")) {
+      return Err(
+        "E_PREBUILT_SELECT: " + title + " holds the dynamic library `" + drv_path_basename(f) +
+        "`, and pionc does not embed or sign frameworks for iOS; use a static one, or write `prebuilt = \"none\"`",
+      )
+    }
+    if !fs_exists(world, f) {
+      return Err("E_PREBUILT_FETCH: " + title + " does not have `" + slice_str(f, dir.length() + 1, f.length()) + "`; it has: " + drv_join_char(drv_prebuilt_files(world, dir, "").unwrap_or([]), ", "))
+    }
+  }
+  if fs_is_dir(world, base + "/include") {
+    own.cc_flags.insert(0, "-I" + base + "/include")
+  }
+  for node in nodes {
+    let specs = [node.link_common, drv_ws_node_plat_link(node, os), node.link_test_common, drv_ws_node_test_plat_link(node, os)]
+    for m in [node.link_targets, node.link_test_targets] {
+      if m.get(target) is Some(s) {
+        specs.push(s)
+      }
+    }
+    for s in specs {
+      let names = s.libs.copy()
+      s.libs.clear()
+      for x in names {
+        match drv_prebuilt_lib_file(files, x) {
+          Some(f) => push_unique_lib(s.objects, f)
+          None => s.libs.push(x)
+        }
+      }
+    }
+  }
+  let ships = bring.length()
+  let texts = base + "/licenses"
+  if drv_lstat_kind(texts) != 0 {
+    for n in drv_prebuilt_files(world, texts, "")? {
+      let f = texts + "/" + n
+      if fs_is_dir(world, f) || !fs_exists(world, f) {
+        return Err("E_PREBUILT_FETCH: " + title + ": `licenses/" + n + "` is a link to a directory or to nothing; it must be a file")
+      }
+      bring.push(f)
+    }
+  }
+  Ok(DrvPrebuilt::{ pkg: lib.declared_name, name: pb.name, sha256: pb.sha256, lib_dir, files: bring, ships, texts_at: base.length() + 9 })
+}
+
+///|
+/// The file of `libs = ["<x>"]`: a dynamic library before a static one.
+fn drv_prebuilt_lib_file(files : Array[String], x : String) -> Option[String] {
+  let lib = "/lib" + x
+  for t in ["/" + x + ".lib", lib + ".dll.a", lib + ".dylib", lib + ".so", lib + ".a"] {
+    for f in files {
+      if drv_ends_with(f, t) {
+        return Some(f)
+      }
+    }
+  }
+  None
+}
+
+///|
+/// The file name programs look for the library `file` under: the one written
+/// inside it. One that has none, or a path of the machine it was built on,
+/// is refused: a program would find it here and nowhere else.
+fn drv_prebuilt_load_name(world : World, file : String, target : String) -> Result[String, String] {
+  let apple = drv_target_is_apple(target)
+  let mut bytes = match fs_read_bytes(world, file) {
+    Ok(b) => b
+    Err(e) => return Err("E_PREBUILT_FETCH: cannot read " + file + ": " + e)
+  }
+  let r = dd_reader(bytes)
+  let magic = drv_prebuilt_be32(r, 0)
+  if magic == 0xcafebabeL || magic == 0xcafebabfL {
+    // A universal one: the architecture of `target`. Offsets have 64 bits in
+    // the second form; the upper half is 0 in a file that fits in memory.
+    let wide = magic == 0xcafebabfL
+    let cpu = if drv_starts_with(target, "amd64") { 0x1000007L } else { 0x100000cL }
+    let mut at = 8
+    let mut left = drv_prebuilt_be32(r, 4)
+    while left > 0L && !r.bad && drv_prebuilt_be32(r, at) != cpu {
+      at = at + (if wide { 32 } else { 20 })
+      left = left - 1L
+    }
+    let from = drv_prebuilt_be32(r, at + (if wide { 12 } else { 8 }))
+    if left <= 0L || r.bad || from >= bytes.length().to_int64() {
+      return Err("E_PREBUILT_FETCH: " + file + " has no code for " + target)
+    }
+    bytes = bytes.slice(from.to_int(), bytes.length())
+  }
+  let id = match dd_parse(bytes) {
+    Ok(rep) => rep.id
+    Err(e) => return Err("E_PREBUILT_FETCH: cannot read the name inside " + file + ": " + e)
+  }
+  let name = drv_path_basename(id)
+  let (what, pre) = if apple { (" has the install name `", "@rpath/") } else { (" has the SONAME `", "") }
+  if name.length() > 0 && (id == pre + name || (apple && id == "@loader_path/" + name)) {
+    // It becomes the name of a file beside the program.
+    if !drv_prebuilt_is_dynamic(name) || !manifest_archive_path_ok(name) {
+      return Err("E_PREBUILT_FETCH: " + file + what + id + "`, which is no name of a dynamic library")
+    }
+    return Ok(name)
+  }
+  Err(
+    "E_PREBUILT_FETCH: " + file + what + id +
+    "`, which programs would find on this machine only; it needs one like `" + pre + drv_path_basename(file) + "`",
+  )
+}
+
+///|
+fn drv_prebuilt_be32(r : DdR, at : Int) -> Int64 {
+  let mut v = 0L
+  for i in 0..<4 {
+    v = v * 256L + dd_u8(r, at + i).to_int64()
+  }
+  v
+}
+
+///|
+/// Where the licences of `pkg` go: below `dir`, or in the resources of the
+/// macOS bundle `dir` is in, whose other directories may hold only code.
+fn drv_prebuilt_texts_dir(world : World, dir : String, pkg : String, target : String) -> String {
+  let mut base = dir
+  if drv_target_is_apple(target) {
+    let abs = drv_manifest_abs_path(world, dir) + "/"
+    let at = qbe_find_last_substr(abs, ".app/Contents/")
+    if at >= 0 {
+      base = slice_str(abs, 0, at + 14) + "Resources"
+    }
+  }
+  drv_join_path(base, "licenses/" + pkg)
+}
+
+///|
+/// `path` with the links among its directories resolved.
+fn drv_prebuilt_canon(world : World, path : String) -> String {
+  let (dir, base) = drv_split_dir_base(world, path)
+  drv_join_path(drv_canon_path_with_ancestor(world, dir), base)
+}
+
+///|
+/// Copies `src`, whose SHA-256 is `sha`, to `dst` for the output `me`, and keeps
+/// in the cache what it put there: this SHA-256, the one before, and the outputs
+/// it is for. A file changed since, by `codesign` say, stays as long as `src` is
+/// what it was made of. Another one of that name is the user's and stays, one
+/// that another output uses stays too, and so does what a link among the
+/// directories from `from` on in `dst` leads to.
+fn drv_prebuilt_put(world : World, cache_dir : String, src : String, sha : String, dst : String, from : Int, me : String) -> Result[Unit, String] {
+  let no = "E_PREBUILT_FETCH: cannot write " + dst + ": "
+  for i in from..<dst.length() {
+    if str_code_at(dst, i) == 47 && i > from {
+      let up = slice_str(dst, 0, i)
+      let kind = drv_lstat_kind(up)
+      if kind != 0 && kind != 2 {
+        return Err(no + up + " is not a directory")
+      }
+    }
+  }
+  let mark = cache_dir + "/hstat/placed-" + drv_prefix16(drv_sha256_str(drv_prebuilt_canon(world, dst))) + ".tsv"
+  let mut put = drv_prov_read_hstat(world, mark).unwrap_or([])
+  if put.length() < 2 {
+    put = ["", ""]
+  }
+  // Those that are gone too: one may come back without a copy, and unseen here.
+  let mut users = [me]
+  let mut other = ""
+  for i in 2..<put.length() {
+    if put[i] != me {
+      users.push(put[i])
+      if drv_lstat_kind(put[i]) != 0 || drv_lstat_kind(put[i] + ".exe") != 0 {
+        other = put[i]
+      }
+    }
+  }
+  let theirs = no + "a file of that name is there that pionc did not put there, or that was changed since; move or remove it and build again"
+  let mut now = sha
+  let mut old = ""
+  let mut keep = false
+  let kind = drv_lstat_kind(dst)
+  if kind != 0 {
+    old = if kind == 1 { drv_cas_sha256_file_uncached(dst).unwrap_or("") } else { "" }
+    if old == sha || (old != "" && put[0] == sha && put[1] != old) {
+      if put.contains(me) {
+        return Ok(())
+      }
+      keep = true
+      now = put[0]
+      old = put[1]
+    } else if old == "" || (put[0] != old && put[1] != old) {
+      return Err(theirs)
+    } else if other != "" {
+      return Err("E_PREBUILT_SELECT: " + other + " uses another " + dst + "; build into another directory, or remove that program first")
+    } else {
+      users = [me]
+    }
+  }
+  // Before the copy, so that one cut short leaves no file it does not know.
+  drv_prov_write_hstat(world, cache_dir, mark, now + "\n" + old + "\n" + drv_join_char(users, "\n") + "\n")
+  if keep {
+    return Ok(())
+  }
+  match drv_copy_file_ex(world, src, dst, kind == 0) {
+    Ok(_) => Ok(())
+    Err(e) =>
+    if kind == 0 && drv_lstat_kind(dst) != 0 {
+      // It came in between.
+      drv_prov_write_hstat(world, cache_dir, mark, "\n\n")
+      Err(theirs)
+    } else {
+      Err(no + e)
+    }
+  }
+}
+
+///|
+/// The state of `paths`; `""` when it may still change unseen.
+fn drv_prebuilt_state(world : World, paths : Array[String]) -> String {
+  drv_join_char(drv_ws_stat_all_stable(world, paths).unwrap_or([]), "\t")
+}
+
+///|
+/// Copies the libraries of `uses` beside `out` and their licences below it,
+/// makes the link look for them there instead of in the cache, and lists them
+/// for a `build --json` (`PION_PREBUILT_REPORT`) in `<out>.prebuilt.json`.
+/// Returns a lock on the directory to hold until `out` is there: another build
+/// into it then sees whose the files are.
+fn drv_prebuilt_place(
+  world : World,
+  uses : Array[DrvPrebuilt],
+  opts : DrvLinkOpts,
+  target : String,
+  out : String,
+) -> Result[Int64, String] {
+  if uses.length() == 0 {
+    return Ok(-1L)
+  }
+  let apple = drv_target_is_apple(target)
+  let key = StringBuilder()
+  let me = drv_prebuilt_canon(world, out)
+  key.write_string(target + me)
+  for u in uses {
+    // What is taken from an archive depends on `objects` too.
+    key.write_string("\n" + u.pkg + "\t" + drv_join_char(u.files, "\t"))
+    if u.ships > 0 && !drv_target_is_windows(target) {
+      let at = opts.rpaths.index_of(u.lib_dir).unwrap_or(-1)
+      if at >= 0 {
+        opts.rpaths.remove(at)
+      }
+      push_unique_lib(opts.rpaths, if apple { "@loader_path" } else { "$ORIGIN" })
+    }
+  }
+  let cache_dir = drv_prebuilt_cache(world)
+  let _ = fs_mkdir_p(world, cache_dir + "/hstat")
+  let lk = unsafe { c_fs_lock(drv_cpath(cache_dir + "/hstat/placed-" + drv_prefix16(drv_sha256_str(drv_split_dir_base(world, me).0)) + ".lock")) }
+  match drv_prebuilt_place_all(world, uses, target, out, me, cache_dir, key.to_string()) {
+    Ok(_) => Ok(lk)
+    Err(e) => {
+      unsafe { c_fs_unlock(lk) }
+      Err(e)
+    }
+  }
+}
+
+///|
+/// The copies of `drv_prebuilt_place`, whose lock is held.
+fn drv_prebuilt_place_all(
+  world : World,
+  uses : Array[DrvPrebuilt],
+  target : String,
+  out : String,
+  me : String,
+  cache_dir : String,
+  key : String,
+) -> Result[Unit, String] {
+  let (dir, _) = drv_split_dir_base(world, out)
+  // Two lines: every source and its destination, the state of them all. As long
+  // as that holds, nothing is read.
+  let memo = cache_dir + "/hstat/prebuilt-" + drv_prefix16(drv_sha256_str(key)) + ".tsv"
+  let old = drv_prov_read_hstat(world, memo).unwrap_or(["", ""])
+  let pairs = drv_split_char(old[0], 9)
+  if old[0] == "" || drv_prebuilt_state(world, pairs) != old[old.length() - 1] {
+    pairs.clear()
+    for u in uses {
+      let texts_out = drv_prebuilt_texts_dir(world, dir, u.pkg, target)
+      let own_dirs = texts_out.length() - u.pkg.length() - 9
+      for i, src in u.files {
+        let dst = if i >= u.ships {
+          texts_out + slice_str(src, u.texts_at, src.length())
+        } else {
+          drv_join_path(dir, if drv_target_is_windows(target) { drv_path_basename(src) } else { drv_prebuilt_load_name(world, src, target)? })
+        }
+        if i < u.ships && pkg_ascii_lower(drv_path_basename(dst)) == pkg_ascii_lower(drv_path_basename(out)) {
+          return Err("E_PREBUILT_SELECT: `" + u.pkg + "` brings a library named " + drv_path_basename(dst) + ", as the output is; give the output another name")
+        }
+        let sha = drv_cas_sha256_file_uncached(src).unwrap_or("")
+        let first = pairs.index_of(dst).unwrap_or(0)
+        if first > 0 {
+          if drv_cas_sha256_file_uncached(pairs[first - 1]).unwrap_or("") != sha {
+            return Err("E_PREBUILT_SELECT: a program can carry only one of " + pairs[first - 1] + " and " + src + ", which differ")
+          }
+        } else {
+          drv_prebuilt_put(world, cache_dir, src, sha, dst, if i < u.ships { dst.length() } else { own_dirs }, me)?
+        }
+        pairs.push(src)
+        pairs.push(dst)
+      }
+    }
+    let state = drv_prebuilt_state(world, pairs)
+    if state != "" {
+      drv_prov_write_hstat(world, cache_dir, memo, drv_join_char(pairs, "\t") + "\n" + state + "\n")
+    }
+  }
+  if drv_env_str(world, "PION_PREBUILT_REPORT") == "1" {
+    let items : Array[String] = []
+    for u in uses {
+      let placed : Array[String] = []
+      for i, dst in pairs {
+        if i % 2 == 1 && pairs[i - 1].contains(u.sha256) {
+          placed.push(drv_json_q(dst))
+        }
+      }
+      items.push(
+        "{\"package\":" + drv_json_q(u.pkg) + ",\"name\":" + drv_json_q(u.name) + ",\"kind\":\"prebuilt binary\",\"sha256\":\"" + u.sha256 +
+        "\",\"files\":[" + drv_join_char(placed, ",") + "]}",
+      )
+    }
+    let _ = fs_write(world, out + ".prebuilt.json", "[" + drv_join_char(items, ",") + "]")
+  }
+  Ok(())
+}
+
+///|
+/// Removes the least recently used packages until the bucket holds at most
+/// `max_bytes`. The caller holds the index lock; `pinned` ones stay.
+fn drv_prebuilt_sweep(world : World, cache_dir : String, pinned : Array[String], max_bytes : Int64) -> DrvCasSweepStats {
+  let root = drv_prebuilt_root(cache_dir)
+  let before = drv_count_tree_nofollow(world, root)
+  let mut now = before
+  if drv_lstat_kind(root) == 2 {
+    drv_cleanup_stale_ws_stages(world, root)
+    let order : Array[String] = []
+    for name in fs_list_dir(world, root) {
+      if name.length() == 64 && !pinned.contains("prebuilt-" + name) {
+        // Zero-padded times sort as text.
+        let t = (1000000000000000L + fs_mtime_ms(world, root + "/" + name + ".used")).to_string()
+        order.push(t + name)
+      }
+    }
+    drv_sort_strings_in_place(order)
+    for o in order {
+      now = drv_count_tree_nofollow(world, root)
+      if now.removed_bytes <= max_bytes {
+        break
+      }
+      let dir = root + "/" + slice_str(o, o.length() - 64, o.length())
+      // No longer whole from here on (`drv_prebuilt_fetch`).
+      let _ = fs_remove(world, dir + ".used")
+      let _ = drv_remove_tree_nofollow(world, dir)
+    }
+    now = drv_count_tree_nofollow(world, root)
+  }
+  DrvCasSweepStats::{ removed_files: before.removed_files - now.removed_files, removed_bytes: before.removed_bytes - now.removed_bytes }
+}

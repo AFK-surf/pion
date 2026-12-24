@@ -421,7 +421,8 @@ fn drv_cache_clear_impl(
   }
   let stale_pins : Array[String] = []
   drv_cas_collect_peer_pins(world, cache_dir, "", stale_pins)
-  let mut removed_files = s_obj.files +
+  let s_pre = drv_prebuilt_sweep(world, cache_dir, stale_pins, 0L)
+  let mut removed_files = s_pre.removed_files + s_obj.files +
   s_rt.files +
   s_bin.files +
   s_tbin.files +
@@ -438,7 +439,7 @@ fn drv_cache_clear_impl(
   s_hstat.files +
   s_v1bm.files +
   s_v1id.files
-  let mut removed_bytes = s_obj.bytes +
+  let mut removed_bytes = s_pre.removed_bytes + s_obj.bytes +
   s_rt.bytes +
   s_bin.bytes +
   s_tbin.bytes +
@@ -732,6 +733,7 @@ fn drv_run_cache_cmd(world : World, args : Array[String]) -> Int {
     // Supplementary objects (`v1/prof_bm`, `v1/cliid`) count with `obj`.
     let s_v1a = drv_bucket_stats(world, cache_dir, "v1/prof_bm")
     let s_v1b = drv_bucket_stats(world, cache_dir, "v1/cliid")
+    let s_pre = drv_count_tree_nofollow(world, drv_prebuilt_root(cache_dir))
     let s_obj = DrvDirStats::{ files: s_obj.files + s_v1a.files + s_v1b.files, bytes: s_obj.bytes + s_v1a.bytes + s_v1b.bytes }
     let git_root = match drv_git_cache_root_nofollow_checked(world) {
       Ok(v) => v
@@ -746,8 +748,8 @@ fn drv_run_cache_cmd(world : World, args : Array[String]) -> Int {
     let bin_bytes = s_bin1.bytes + s_bin2.bytes + s_prov.bytes + s_bin3.bytes + s_tmeta.bytes
     let sig_files = s_sig1.files + s_sig2.files + s_sig3.files + s_lean.files
     let sig_bytes = s_sig1.bytes + s_sig2.bytes + s_sig3.bytes + s_lean.bytes
-    let total_files = s_obj.files + bin_files + sig_files + s_ccver.files + s_hstat.files + s_git.files
-    let total_bytes = s_obj.bytes + bin_bytes + sig_bytes + s_ccver.bytes + s_hstat.bytes + s_git.bytes
+    let total_files = s_obj.files + bin_files + sig_files + s_ccver.files + s_hstat.files + s_git.files + s_pre.removed_files
+    let total_bytes = s_obj.bytes + bin_bytes + sig_bytes + s_ccver.bytes + s_hstat.bytes + s_git.bytes + s_pre.removed_bytes
     if as_json {
       let sb = StringBuilder()
       sb.write_string("{\"ok\":true,\"cache_dir\":")
@@ -778,6 +780,10 @@ fn drv_run_cache_cmd(world : World, args : Array[String]) -> Int {
       sb.write_string(s_ccver.files.to_string())
       sb.write_string(",\"bytes\":")
       sb.write_string(s_ccver.bytes.to_string())
+      sb.write_string("},\"prebuilt\":{\"files\":")
+      sb.write_string(s_pre.removed_files.to_string())
+      sb.write_string(",\"bytes\":")
+      sb.write_string(s_pre.removed_bytes.to_string())
       sb.write_string("},\"git\":{\"files\":")
       sb.write_string(s_git.files.to_string())
       sb.write_string(",\"bytes\":")
@@ -829,6 +835,7 @@ fn drv_run_cache_cmd(world : World, args : Array[String]) -> Int {
         s_ccver.bytes.to_string() +
         " bytes",
       )
+      io_println(world, "prebuilt:  " + s_pre.removed_files.to_string() + " files, " + s_pre.removed_bytes.to_string() + " bytes")
       io_println(
         world,
         "git:       " +
@@ -911,6 +918,7 @@ fn drv_run_cache_cmd(world : World, args : Array[String]) -> Int {
       unsafe { c_fs_unlock(lk) }
       return drv_cmd_fail(world, as_json, "failed to write CAS index " + index_path)
     }
+    let pre = drv_prebuilt_sweep(world, cache_dir, protected, max_bytes)
     unsafe { c_fs_unlock(lk) }
     drv_cas_sweep_stale_inflight(world, cache_dir, final_kept, protected, now, evicted_ok > 0)
     let orph_buckets = drv_cas_sweep_orphans(
@@ -929,11 +937,11 @@ fn drv_run_cache_cmd(world : World, args : Array[String]) -> Int {
       Ok(s) => s
     }
     let orph = DrvCasSweepStats::{
-      removed_files: orph_buckets.removed_files +
+      removed_files: pre.removed_files + orph_buckets.removed_files +
         orph_priv.removed_files +
         orph_priv_fb.removed_files +
         git_pr.orphans_removed,
-      removed_bytes: orph_buckets.removed_bytes +
+      removed_bytes: pre.removed_bytes + orph_buckets.removed_bytes +
         orph_priv.removed_bytes +
         orph_priv_fb.removed_bytes +
         git_pr.orphan_bytes_removed,
@@ -7372,6 +7380,7 @@ fn drv_run_bench_cmd(world : World, args : Array[String]) -> Int {
   let mut target_override = ""
   let mut iters_opt : Int64 = 0L
   let mut samples = 7
+  let prebuilts : Array[DrvPrebuilt] = []
   let mut warmup_ms = -1
   let mut time_ms = 500
   let mut save_path = ""
@@ -7950,6 +7959,7 @@ fn drv_run_bench_cmd(world : World, args : Array[String]) -> Int {
       dep_syms = built.syms_paths
       dep_key = built.link_key
       bench_local_cstub = built.has_local_cstub
+      prebuilts.extend(built.prebuilts)
       dep_ssa_labels = built.dep_pkg_names
       dep_ssa_paths = built.ssa_paths
       link_opts = built.link_opts
@@ -8324,6 +8334,7 @@ fn drv_run_bench_cmd(world : World, args : Array[String]) -> Int {
   // Pass `stage_ref` so `drv_bench_execute_pinned` drops any private stage BEFORE
   // emitting stdout JSON/text (guaranteeing single-document `--json` output).
   let stage_ref : Array[String] = [private_bench_stage]
+  drv_prebuilt_set_path(world, prebuilts)
   let run_rc = drv_bench_execute_pinned(
     world,
     bench_bin_path,
