@@ -1127,6 +1127,8 @@ pub fn parse_package_diagnostics(
 ///|
 struct AnalyzeCallSite {
   target : String
+  /// The fn is used as a value here (`fn_refs`), not called (`calls`).
+  is_ref : Bool
   line : Int
   col : Int
 }
@@ -1902,7 +1904,11 @@ fn analyze_walk_expr(
   match e {
     EInt(_, _) | EInt64(_, _) | EUInt(_, _) | EUInt64(_, _) | EDouble(_, _) | EFloat(_, _) | EBool(_, _) => ()
     EByte(_, _) | EChar(_, _) | EString(_, _) | EUnit(_) => ()
-    EIdent(_, _) | EPath(_, _, _) => ()
+    EIdent(_, sp) | EPath(_, _, sp) =>
+      match tc_analyze_fn_ref_get(tc, sp) {
+        Some(t) => calls.push(AnalyzeCallSite::{ target: t, is_ref: true, line: sp.line, col: sp.col })
+        None => ()
+      }
     EUnary(_, inner, _) | EMove(inner, _) | EAs(inner, _, _) | ETry(inner, _) | ENamedArg(_, _, inner, _) | EMutArg(inner, _) =>
       analyze_walk_expr(tc, enclosing_fn, inner, calls, closures)
     EInterp(parts, _) => {
@@ -1918,7 +1924,7 @@ fn analyze_walk_expr(
         None => ""
       }
       if target != "" && args.length() > 0 {
-        calls.push(AnalyzeCallSite::{ target: target, line: sp.line, col: sp.col })
+        calls.push(AnalyzeCallSite::{ target: target, is_ref: false, line: sp.line, col: sp.col })
       }
       analyze_walk_call_args(tc, enclosing_fn, sp, args, target, calls, closures)
     }
@@ -1936,7 +1942,7 @@ fn analyze_walk_expr(
         _ => analyze_walk_expr(tc, enclosing_fn, callee, calls, closures)
       }
       if target != "" {
-        calls.push(AnalyzeCallSite::{ target: target, line: sp.line, col: sp.col })
+        calls.push(AnalyzeCallSite::{ target: target, is_ref: false, line: sp.line, col: sp.col })
       }
       analyze_walk_call_args(tc, enclosing_fn, sp, args, target, calls, closures)
     }
@@ -1949,7 +1955,7 @@ fn analyze_walk_expr(
         None => ""
       }
       if target != "" {
-        calls.push(AnalyzeCallSite::{ target: target, line: sp.line, col: sp.col })
+        calls.push(AnalyzeCallSite::{ target: target, is_ref: false, line: sp.line, col: sp.col })
       }
       analyze_walk_call_args(tc, enclosing_fn, sp, args, target, calls, closures)
     }
@@ -2002,7 +2008,7 @@ fn analyze_walk_expr(
     EClosure(cparams, _, cbody, csp) =>
       analyze_emit_closure(tc, enclosing_fn, cparams, cbody, csp, "", "", closures)
     EScope(w, f, sp) => {
-      calls.push(AnalyzeCallSite::{ target: "builtin::scope", line: sp.line, col: sp.col })
+      calls.push(AnalyzeCallSite::{ target: "builtin::scope", is_ref: false, line: sp.line, col: sp.col })
       analyze_walk_expr(tc, enclosing_fn, w, calls, closures)
       match f {
         EClosure(cparams, _, cbody, csp) =>
@@ -2011,7 +2017,7 @@ fn analyze_walk_expr(
       }
     }
     ESpawn(s, f, sp) => {
-      calls.push(AnalyzeCallSite::{ target: "builtin::spawn", line: sp.line, col: sp.col })
+      calls.push(AnalyzeCallSite::{ target: "builtin::spawn", is_ref: false, line: sp.line, col: sp.col })
       analyze_walk_expr(tc, enclosing_fn, s, calls, closures)
       match f {
         EClosure(cparams, _, cbody, csp) =>
@@ -2063,22 +2069,35 @@ fn analyze_write_capture_uses_json(
 }
 
 ///|
+/// Writes the `calls` array of a record, then its `fn_refs`: the fns it uses as
+/// values, which are kept apart because nothing says when or whether they run.
 fn analyze_write_calls_json(sb : StringBuilder, calls : Array[AnalyzeCallSite]) -> Unit {
+  analyze_write_sites_json(sb, calls, false)
+  sb.write_string(",\"fn_refs\":")
+  analyze_write_sites_json(sb, calls, true)
+}
+
+///|
+fn analyze_write_sites_json(sb : StringBuilder, calls : Array[AnalyzeCallSite], refs : Bool) -> Unit {
   sb.write_string("[")
+  let mut first = true
   let mut i = 0
   while i < calls.length() {
-    if i > 0 {
-      sb.write_string(",")
+    if calls[i].is_ref == refs {
+      if !first {
+        sb.write_string(",")
+      }
+      first = false
+      sb.write_string("{\"target\":")
+      // Internal `@canon:` markers (`pub use` redirection) never reach the output;
+      // user strings (test names, link names, paths) are written as they are.
+      sb.write_string(json_quote(strip_canon_prefix(calls[i].target)))
+      sb.write_string(",\"line\":")
+      sb.write_string(calls[i].line.to_string())
+      sb.write_string(",\"col\":")
+      sb.write_string(calls[i].col.to_string())
+      sb.write_string("}")
     }
-    sb.write_string("{\"target\":")
-    // Internal `@canon:` markers (`pub use` redirection) never reach the output;
-    // user strings (test names, link names, paths) are written as they are.
-    sb.write_string(json_quote(strip_canon_prefix(calls[i].target)))
-    sb.write_string(",\"line\":")
-    sb.write_string(calls[i].line.to_string())
-    sb.write_string(",\"col\":")
-    sb.write_string(calls[i].col.to_string())
-    sb.write_string("}")
     i = i + 1
   }
   sb.write_string("]")
@@ -2102,6 +2121,43 @@ struct AnalyzeConstRec {
   pkg : String
   decl : ConstDecl
   calls : Array[AnalyzeCallSite]
+}
+
+///|
+/// Adds the fns that the default arguments of `params` use as values: a caller
+/// that omits the argument hands them over.
+fn analyze_default_arg_refs(
+  tc : TypeChecker,
+  enclosing_fn : String,
+  params : Array[Param],
+  calls : Array[AnalyzeCallSite],
+) -> Unit {
+  let sites : Array[AnalyzeCallSite] = []
+  let closures : Array[AnalyzeClosureRec] = []
+  let mut i = 0
+  while i < params.length() {
+    match params[i].default_expr {
+      Some(e) => analyze_walk_expr(tc, enclosing_fn, e, sites, closures)
+      None => ()
+    }
+    i = i + 1
+  }
+  i = 0
+  while i < closures.length() {
+    let mut j = 0
+    while j < closures[i].calls.length() {
+      sites.push(closures[i].calls[j])
+      j = j + 1
+    }
+    i = i + 1
+  }
+  i = 0
+  while i < sites.length() {
+    if sites[i].is_ref {
+      calls.push(sites[i])
+    }
+    i = i + 1
+  }
 }
 
 ///|
@@ -2214,6 +2270,7 @@ pub fn query_analyze_packages_json(
             }
             let enc = strip_canon_prefix(pkg.name + "::" + short_name)
             let calls : Array[AnalyzeCallSite] = []
+            analyze_default_arg_refs(tc, enc, fd.params, calls)
             analyze_walk_stmts(tc, enc, fd.body, calls, all_closures)
             if fcount > 0 {
               sb.write_string(",")
@@ -2250,6 +2307,7 @@ pub fn query_analyze_packages_json(
               let short_name = w_trait + "::" + w_target + "::" + md.name
               let enc = strip_canon_prefix(pkg.name + "::" + short_name)
               let calls : Array[AnalyzeCallSite] = []
+              analyze_default_arg_refs(tc, enc, md.params, calls)
               analyze_walk_stmts(tc, enc, md.body, calls, all_closures)
               if fcount > 0 {
                 sb.write_string(",")
@@ -2375,9 +2433,11 @@ pub fn query_analyze_packages_json(
       k = k + 1
     }
     sb.write_string("],\"calls\":")
-    analyze_write_calls_json(sb, cl.calls)
+    analyze_write_sites_json(sb, cl.calls, false)
     sb.write_string(",\"capture_uses\":")
     analyze_write_capture_uses_json(sb, cl.capture_uses)
+    sb.write_string(",\"fn_refs\":")
+    analyze_write_sites_json(sb, cl.calls, true)
     sb.write_string("}")
     ci = ci + 1
   }

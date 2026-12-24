@@ -277,6 +277,78 @@ test "query analyze: cross-package canonical targets and nested closure call iso
 }
 
 ///|
+test "query analyze: fns used as values are listed in fn_refs, not in calls" {
+  let lib_src =
+    #|pub struct Box { v : Int }
+    #|pub fn Box::make(v : Int) -> Box { Box::{ v: v } }
+    #|pub fn twice(x : Int) -> Int { x * 2 }
+    #|pub fn same[T](x : T) -> T { x }
+    #|pub fn each(xs : Array[Int], f : (Int) -> Int) -> Int { f(xs[0]) }
+  let app_src =
+    #|import "lib"
+    #|extern "C" fn c_abs(x : Int) -> Int = "abs"
+    #|struct Hooks { run : (Int) -> Int }
+    #|fn inc(x : Int) -> Int { x + 1 }
+    #|fn Hooks::plain(x : Int) -> Int { x }
+    #|fn by_arg(xs : Array[Int]) -> Int { lib::each(xs, inc) + inc(1) }
+    #|fn by_default(x : Int, f~ : (Int) -> Int = inc) -> Int { f(x) }
+    #|fn uses_default() -> Int { by_default(1) }
+    #|fn paths() -> Unit {
+    #|  let a = lib::twice
+    #|  let b = lib::Box::make
+    #|  let c = Hooks::plain
+    #|  let d = c_abs
+    #|  let e : (Int) -> Int = lib::same
+    #|  let _ = (a(1), b(2), c(3), d(4), e(5))
+    #|}
+    #|fn in_closure() -> Hooks {
+    #|  let mk = fn() -> Hooks { Hooks::{ run: inc } }
+    #|  mk()
+    #|}
+    #|fn shadowed(inc : Int) -> Int { inc }
+    #|let table : Array[(Int) -> Int] = [inc]
+    #|test "t" { assert(by_arg([1]) == 4); let f = inc; assert(f(1) == 2) }
+    #|extern "C" fn on_tick(x : Int) -> Int { inc(x) }
+    #|fn hand() -> Ptr { c_fn_ptr(on_tick) }
+    #|#![allow_unsafe]
+  let lib = check_source_files_with_imports_ex("lib", ["lib.pion"], [lib_src], [], true, true)
+  assert_eq(lib.diagnostics.length(), 0)
+  let app = check_source_files_with_imports_ex(
+    "app",
+    ["app.pion"],
+    [app_src],
+    [ImportedPkg::{ name: "lib", tc: lib.tc }],
+    true,
+    true,
+  )
+  assert_eq(app.diagnostics.length(), 0)
+  let json = query_analyze_packages_json([app], [])
+  let want = [
+    // One use as an argument, one call: each in its own list.
+    "\"calls\":[{\"target\":\"lib::each\",\"line\":6,\"col\":46},{\"target\":\"app::inc\",\"line\":6,\"col\":61}],\"fn_refs\":[{\"target\":\"app::inc\",\"line\":6,\"col\":51}]",
+    // The declaring fn carries the refs of its default arguments, its callers do not.
+    "\"calls\":[{\"target\":\"closure::f\",\"line\":7,\"col\":59}],\"fn_refs\":[{\"target\":\"app::inc\",\"line\":7,\"col\":44}]",
+    "\"calls\":[{\"target\":\"app::by_default\",\"line\":8,\"col\":38}],\"fn_refs\":[]",
+    "\"fn_refs\":[{\"target\":\"lib::twice\",\"line\":10,\"col\":11},{\"target\":\"lib::Box::make\",\"line\":11,\"col\":11},{\"target\":\"app::Hooks::plain\",\"line\":12,\"col\":11},{\"target\":\"app::c_abs\",\"line\":13,\"col\":11},{\"target\":\"lib::same\",\"line\":14,\"col\":26}]",
+    // A closure's refs stay with the closure.
+    "\"enclosing_fn\":\"app::in_closure\",\"file\":\"app.pion\",\"line\":18,\"col\":12,\"context_callee\":\"\",\"context_arg\":\"\",\"captures\":[],\"calls\":[],\"capture_uses\":[],\"fn_refs\":[{\"target\":\"app::inc\",\"line\":18,\"col\":42}]",
+    // A parameter of the same name is not the fn.
+    "\"line\":21,\"no_io\":false,\"calls\":[],\"fn_refs\":[]",
+    "\"name\":\"table\",\"is_pub\":false,\"is_thread_local\":false,\"no_io\":false,\"file\":\"app.pion\",\"line\":22,\"calls\":[],\"fn_refs\":[{\"target\":\"app::inc\",\"line\":22,\"col\":36}]",
+    "\"fn_refs\":[{\"target\":\"app::inc\",\"line\":23,\"col\":46}]",
+    // Handing a fn to C is a use as a value too.
+    "\"fn_refs\":[{\"target\":\"app::on_tick\",\"line\":25,\"col\":29}]",
+  ]
+  let mut i = 0
+  while i < want.length() {
+    if !qa_has(json, want[i]) {
+      panic("missing " + want[i] + " in " + json)
+    }
+    i = i + 1
+  }
+}
+
+///|
 test "query analyze: Pion-JSX reactive prop closure and variant constructor context" {
   let src =
     #|struct Status {
@@ -1051,6 +1123,8 @@ test "query analyze: externs, tests/bench, consts/#thread_local, shadowing, and 
     #|    let _ = unsafe { plain_c() }
     #|  }
     #|}
+    #|
+    #|let ALIAS_FN : () -> Int = facade::env_alias
   let cr_base = check_source_files_with_imports_ex(
     "base",
     ["base/src/lib.pion"],
@@ -1126,7 +1200,7 @@ test "query analyze: externs, tests/bench, consts/#thread_local, shadowing, and 
   assert_eq(
     qa_has(
       json,
-      "{\"pkg\":\"app\",\"name\":\"exported_c\",\"file\":\"app/src/main.pion\",\"line\":8,\"no_io\":true,\"calls\":[]}",
+      "{\"pkg\":\"app\",\"name\":\"exported_c\",\"file\":\"app/src/main.pion\",\"line\":8,\"no_io\":true,\"calls\":[],\"fn_refs\":[]}",
     ),
     true,
   )
@@ -1135,14 +1209,23 @@ test "query analyze: externs, tests/bench, consts/#thread_local, shadowing, and 
   assert_eq(
     qa_has(
       json,
-      "{\"pkg\":\"app\",\"name\":\"TOP_VAL\",\"is_pub\":true,\"is_thread_local\":false,\"no_io\":false,\"file\":\"app/src/main.pion\",\"line\":20,\"calls\":[{\"target\":\"app::helper\",\"line\":20,\"col\":31},{\"target\":\"base::read_env\",\"line\":20,\"col\":53}]}",
+      "{\"pkg\":\"app\",\"name\":\"TOP_VAL\",\"is_pub\":true,\"is_thread_local\":false,\"no_io\":false,\"file\":\"app/src/main.pion\",\"line\":20,\"calls\":[{\"target\":\"app::helper\",\"line\":20,\"col\":31},{\"target\":\"base::read_env\",\"line\":20,\"col\":53}],\"fn_refs\":[]}",
     ),
     true,
   )
   assert_eq(
     qa_has(
       json,
-      "{\"pkg\":\"app\",\"name\":\"TL_VAL\",\"is_pub\":false,\"is_thread_local\":true,\"no_io\":false,\"file\":\"app/src/main.pion\",\"line\":23,\"calls\":[{\"target\":\"base::raw_env\",\"line\":23,\"col\":44}]}",
+      "{\"pkg\":\"app\",\"name\":\"TL_VAL\",\"is_pub\":false,\"is_thread_local\":true,\"no_io\":false,\"file\":\"app/src/main.pion\",\"line\":23,\"calls\":[{\"target\":\"base::raw_env\",\"line\":23,\"col\":44}],\"fn_refs\":[]}",
+    ),
+    true,
+  )
+
+  // a fn used as a value through `pub use` keeps its canonical name
+  assert_eq(
+    qa_has(
+      json,
+      "\"name\":\"ALIAS_FN\",\"is_pub\":false,\"is_thread_local\":false,\"no_io\":false,\"file\":\"app/src/main.pion\",\"line\":50,\"calls\":[],\"fn_refs\":[{\"target\":\"base::read_env\",\"line\":50,\"col\":28}]",
     ),
     true,
   )
@@ -1151,21 +1234,21 @@ test "query analyze: externs, tests/bench, consts/#thread_local, shadowing, and 
   assert_eq(
     qa_has(
       json,
-      "{\"pkg\":\"app\",\"name\":\"plain test\",\"kind\":\"test\",\"has_world\":false,\"no_io\":false,\"file\":\"app/src/main.pion\",\"line\":25,\"calls\":[{\"target\":\"closure::env_alias\",\"line\":29,\"col\":20},{\"target\":\"app::read_env\",\"line\":30,\"col\":19},{\"target\":\"base::read_env\",\"line\":31,\"col\":28}]}",
+      "{\"pkg\":\"app\",\"name\":\"plain test\",\"kind\":\"test\",\"has_world\":false,\"no_io\":false,\"file\":\"app/src/main.pion\",\"line\":25,\"calls\":[{\"target\":\"closure::env_alias\",\"line\":29,\"col\":20},{\"target\":\"app::read_env\",\"line\":30,\"col\":19},{\"target\":\"base::read_env\",\"line\":31,\"col\":28}],\"fn_refs\":[]}",
     ),
     true,
   )
   assert_eq(
     qa_has(
       json,
-      "{\"pkg\":\"app\",\"name\":\"world test\",\"kind\":\"test\",\"has_world\":true,\"no_io\":false,\"file\":\"app/src/main.pion\",\"line\":34,\"calls\":[{\"target\":\"base::raw_env\",\"line\":36,\"col\":35}]}",
+      "{\"pkg\":\"app\",\"name\":\"world test\",\"kind\":\"test\",\"has_world\":true,\"no_io\":false,\"file\":\"app/src/main.pion\",\"line\":34,\"calls\":[{\"target\":\"base::raw_env\",\"line\":36,\"col\":35}],\"fn_refs\":[]}",
     ),
     true,
   )
   assert_eq(
     qa_has(
       json,
-      "{\"pkg\":\"app\",\"name\":\"hot bench\",\"kind\":\"bench\",\"has_world\":false,\"no_io\":false,\"file\":\"app/src/main.pion\",\"line\":39,\"calls\":[{\"target\":\"app::helper\",\"line\":40,\"col\":20},{\"target\":\"closure::run\",\"line\":45,\"col\":16},{\"target\":\"app::plain_c\",\"line\":46,\"col\":29}]}",
+      "{\"pkg\":\"app\",\"name\":\"hot bench\",\"kind\":\"bench\",\"has_world\":false,\"no_io\":false,\"file\":\"app/src/main.pion\",\"line\":39,\"calls\":[{\"target\":\"app::helper\",\"line\":40,\"col\":20},{\"target\":\"closure::run\",\"line\":45,\"col\":16},{\"target\":\"app::plain_c\",\"line\":46,\"col\":29}],\"fn_refs\":[]}",
     ),
     true,
   )
