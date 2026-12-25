@@ -74,4 +74,26 @@ else
   echo "NOTE: cc -fsanitize=address unavailable; skipping generic_tuple_array_lit ASan check"
 fi
 
+# Values built before their generic type is fully known, read where it is known.
+SRC="$ROOT_DIR/tests/e2e/generic_tuple_array_lit/unresolved.pion"
+EXP="$(printf '%s\n' "-3 -6 -3 -3 -3 4 -3 -3 -3 -3 -3 -3 -3 -3 -3 -3 -3 4 -3 4 4 4 some 4 s bad" \
+  "5 -3 5 5 5 5 5 5 5 5 5 5 5 5 5 5 5 5 5 5 5 5 none none 5")"
+check_unresolved() {
+  [ "$2" = "$EXP" ] || { echo "FAIL: unresolved $1: got '$2', want '$EXP'" >&2; exit 1; }
+}
+for MODE in "" --release; do
+  "$PIONC" build $MODE -o "$TMP_DIR/un" "$SRC"
+  check_unresolved "native ${MODE:-dev}" "$("$TMP_DIR/un" | tr -d '\r')"
+  if command -v node >/dev/null 2>&1; then
+    "$PIONC" build $MODE --target wasm32 -o "$TMP_DIR/un.wasm" "$SRC"
+    check_unresolved "wasm32 ${MODE:-dev}" "$(node "$ROOT_DIR/runtime/pion_wasm_rt.mjs" "$TMP_DIR/un.wasm")"
+  fi
+  if [ -n "$ASAN_LIB" ]; then
+    "$PIONC" build $MODE --emit-obj "$TMP_DIR/un.o" "$SRC"
+    "$CC_BIN" -fsanitize=address "$TMP_DIR/un.o" "$ASAN_LIB" -lm -lpthread -o "$TMP_DIR/un_asan"
+    check_unresolved "ASan ${MODE:-dev}" "$(ASAN_OPTIONS="$ASAN_OPTS" "$TMP_DIR/un_asan")"
+  fi
+done
+echo "generic_tuple_array_lit unresolved ok"
+
 echo "PASS: generic_tuple_array_lit"
