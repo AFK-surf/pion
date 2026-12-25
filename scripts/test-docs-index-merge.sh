@@ -45,7 +45,7 @@ for v in base a b both; do
   done
 done
 # Entry A in the first topic, entry B in the last one.
-python3 -I - "$TMP" "$ROOT_DIR/docs/pionc-docs.md" <<'EOF'
+python3 -SI - "$TMP" "$ROOT_DIR/docs/pionc-docs.md" <<'EOF'
 import os, sys
 tmp, orig = sys.argv[1], sys.argv[2]
 lines0 = open(orig, encoding="utf-8").read().split("\n")
@@ -71,7 +71,7 @@ for name, lines in variants.items():
 EOF
 PIDS=""
 for v in base a b both; do
-  python3 -I "$TMP/$v/scripts/gen-docs-index.py" > /dev/null 2>"$TMP/gen_$v.err" &
+  python3 -SI "$TMP/$v/scripts/gen-docs-index.py" > /dev/null 2>"$TMP/gen_$v.err" &
   PIDS="$PIDS $v:$!"
 done
 for entry in $PIDS; do

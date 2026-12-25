@@ -94,7 +94,7 @@ for T in amd64_sysv amd64_win arm64 arm64_apple arm64_win; do
   [ -n "$OBJDUMP" ] || continue
   if "$OBJDUMP" -d "$TMP_DIR/$T.o" > "$TMP_DIR/$T.o.dis" 2>/dev/null && grep -q '^[[:space:]]*[0-9a-f]*:' "$TMP_DIR/$T.o.dis"; then
     case "$T" in amd64*) A=amd64 ;; *) A=arm64 ;; esac
-    python3 -E "$DIR/check_enc.py" "$A" "$TMP_DIR/$T.o.dis"
+    python3 -SE "$DIR/check_enc.py" "$A" "$TMP_DIR/$T.o.dis"
     ENC=$((ENC + 1))
   fi
 done
@@ -113,13 +113,13 @@ if [ -n "$HOST_T" ]; then
     "$CC_BIN" -c -o "$TMP_DIR/as.o" "$TMP_DIR/$HOST_T.s"
     "$OBJDUMP" -d "$TMP_DIR/as.o" > "$TMP_DIR/as.dis"
     case "$HOST_T" in amd64*) A=amd64 ;; *) A=arm64 ;; esac
-    python3 -E "$DIR/check_enc.py" "$A" "$TMP_DIR/$HOST_T.o.dis" "$TMP_DIR/as.dis"
+    python3 -SE "$DIR/check_enc.py" "$A" "$TMP_DIR/$HOST_T.o.dis" "$TMP_DIR/as.dis"
   fi
 fi
 echo "1c. --obj encodings checked on $ENC of 5 targets ($OBJDUMP) -> OK"
 
 # --- 2. read_*_be in Pion -----------------------------------------------------
-WANT="$(python3 -E "$DIR/ref.py")"
+WANT="$(python3 -SE "$DIR/ref.py")"
 PION_KEEP_NATIVE_SSA=1 "$PIONC" build -o "$TMP_DIR/be_dev" "$DIR/be_reads.pion"
 "$PIONC" build --release -o "$TMP_DIR/be_rel" "$DIR/be_reads.pion"
 for b in dev rel; do
@@ -140,7 +140,7 @@ cat "$PION_CACHE_DIR"/ssa/*.ssa > "$TMP_DIR/be.ssa" 2>/dev/null || true
 grep -q '=w bswap ' "$TMP_DIR/be.ssa" || fail "native SSA has no =w bswap"
 grep -q '=l bswap ' "$TMP_DIR/be.ssa" || fail "native SSA has no =l bswap"
 if grep -q ', 65280$' "$TMP_DIR/be.ssa"; then fail "native SSA keeps the shift / mask byte swap"; fi
-python3 -E - "$TMP_DIR/be.ssa" <<'PY'
+python3 -SE - "$TMP_DIR/be.ssa" <<'PY'
 import re, sys
 s = open(sys.argv[1]).read()
 if re.search(r"@b?v?r[248]_chk", s):
@@ -161,8 +161,8 @@ done
 echo "2c. --emit-asm: amd64_sysv bswapl / bswapq, arm64 rev w / x -> OK"
 
 # --- 3. out-of-range offsets panic exactly --------------------------------------
-python3 -E "$DIR/ref.py" list > "$TMP_DIR/oob.txt"
-N="$(python3 -E - "$TMP_DIR/oob.txt" "$TMP_DIR/be_dev" "$TMP_DIR/be_rel" <<'PY'
+python3 -SE "$DIR/ref.py" list > "$TMP_DIR/oob.txt"
+N="$(python3 -SE - "$TMP_DIR/oob.txt" "$TMP_DIR/be_dev" "$TMP_DIR/be_rel" <<'PY'
 import os, subprocess, sys
 from concurrent.futures import ThreadPoolExecutor
 

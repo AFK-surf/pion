@@ -1,7 +1,7 @@
 #!/bin/sh
 # Cold and incremental weak specialization ownership across a re-export.
 set -eu
-python3 -I - "${1:?pionc}" <<'PY'
+python3 -SI - "${1:?pionc}" <<'PY'
 import os, re, subprocess, sys, tempfile
 from pathlib import Path
 

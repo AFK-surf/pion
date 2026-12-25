@@ -138,7 +138,7 @@ expect_ok nested "$S1/app" "$S1"
 write_pkg "$S1/deps/ext/packages/b2" b 'pub fn value() -> String {
   "not an int"
 }'
-python3 - "$PIONC" "$S1" <<'PY'
+python3 -S - "$PIONC" "$S1" <<'PY'
 import json, os, subprocess, sys
 
 pionc, consumer = sys.argv[1], sys.argv[2]
@@ -585,7 +585,7 @@ echo "  [git_resilience] hard wall-clock timeout retry recovery (${elapsed}s, 2 
 #     30s low-speed timer.
 if command -v python3 >/dev/null 2>&1; then
   BH_PORT_FILE="$S7/bh_port"
-  python3 - "$BH_PORT_FILE" <<'PYEOF' &
+  python3 -S - "$BH_PORT_FILE" <<'PYEOF' &
 import socket, sys, time
 srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
 srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -727,7 +727,7 @@ count_cas_objs > "$S8/cas_after_d3.txt"
 PION_CACHE_DIR="$CAS8" "$PIONC" build --emit-ssa "$S8/d1.ssa" "$S8/depth1/app"
 PION_CACHE_DIR="$CAS8" "$PIONC" build --emit-ssa "$S8/d3.ssa" "$S8/depth3/x/y/app"
 
-python3 - "$S8" <<'PY'
+python3 -S - "$S8" <<'PY'
 import hashlib, os, re, sys
 
 s8 = sys.argv[1]
@@ -896,7 +896,7 @@ PION_CACHE_DIR="$CAS_SOLO" PION_CAS_TRACE=1 "$PIONC" build -o "$S8/solo_bin3" "$
 PION_CACHE_DIR="$CAS_SOLO" "$PIONC" build --emit-ssa "$S8/solo_d1.ssa" "$S8/solo_d1/app"
 PION_CACHE_DIR="$CAS_SOLO" "$PIONC" build --emit-ssa "$S8/solo_d1_two.ssa" "$S8/solo_d1_two/app"
 PION_CACHE_DIR="$CAS_SOLO" "$PIONC" build --emit-ssa "$S8/solo_d3.ssa" "$S8/solo_d3/x/y/app"
-python3 - "$S8" <<'PY'
+python3 -S - "$S8" <<'PY'
 import hashlib, os, re, sys
 s8 = sys.argv[1]
 def h8(sid):
@@ -980,7 +980,7 @@ PION_CACHE_DIR="$S8/cas_3a" "$PIONC" build -o "$S8/bin_3a_ba" "$S8/col3a_ba"
 [ "$("$S8/bin_3a_ba")" = "c=6,105" ] || fail "cas_anchor col3a_ba mismatch"
 PION_CACHE_DIR="$S8/cas_3a" "$PIONC" build --emit-ssa "$S8/col3a_ab.ssa" "$S8/col3a_ab"
 PION_CACHE_DIR="$S8/cas_3a" "$PIONC" build --emit-ssa "$S8/col3a_ba.ssa" "$S8/col3a_ba"
-python3 - "$S8" <<'PY'
+python3 -S - "$S8" <<'PY'
 import hashlib, os, re, sys
 s8 = sys.argv[1]
 h1 = hashlib.sha256(b"path|../ws1/packages/core|core").hexdigest()[:8]
@@ -1035,7 +1035,7 @@ PION_CACHE_DIR="$S8/cas_3b" "$PIONC" build -o "$S8/bin_3b_el" "$S8/col3b_el"
 [ "$("$S8/bin_3b_el")" = "c=15,6" ] || fail "cas_anchor col3b_el mismatch"
 PION_CACHE_DIR="$S8/cas_3b" "$PIONC" build --emit-ssa "$S8/col3b_le.ssa" "$S8/col3b_le"
 PION_CACHE_DIR="$S8/cas_3b" "$PIONC" build --emit-ssa "$S8/col3b_el.ssa" "$S8/col3b_el"
-python3 - "$S8" <<'PY'
+python3 -S - "$S8" <<'PY'
 import hashlib, os, sys
 s8 = sys.argv[1]
 h_local = hashlib.sha256(b"path|packages/core|core").hexdigest()[:8]
@@ -1105,7 +1105,7 @@ EOF
 PION_CACHE_DIR="$CAS_HYB" PION_CAS_TRACE=1 "$PIONC" build -o "$S8/bin_hyb_app" "$S8/hyb_app" >"$S8/hyb_app.out" 2>"$S8/hyb_app.trace"
 [ "$("$S8/bin_hyb_app")" = "hc=42" ] || fail "cas_anchor hyb_app mismatch"
 PION_CACHE_DIR="$CAS_HYB" "$PIONC" build --emit-ssa "$S8/hyb_app.ssa" "$S8/hyb_app"
-python3 - "$S8" <<'PY'
+python3 -S - "$S8" <<'PY'
 import hashlib, os, re, sys
 s8 = sys.argv[1]
 def h8(sid):
@@ -1180,7 +1180,7 @@ EOF
 PION_CACHE_DIR="$CAS_NHYB" PION_CAS_TRACE=1 "$PIONC" build -o "$S8/bin_nhyb_app" "$S8/nhyb_app" >"$S8/nhyb_app.out" 2>"$S8/nhyb_app.trace"
 [ "$("$S8/bin_nhyb_app")" = "nhc=42" ] || fail "cas_anchor nhyb_app mismatch"
 PION_CACHE_DIR="$CAS_NHYB" "$PIONC" build --emit-ssa "$S8/nhyb_app.ssa" "$S8/nhyb_app"
-python3 - "$S8" <<'PY'
+python3 -S - "$S8" <<'PY'
 import hashlib, os, re, sys
 s8 = sys.argv[1]
 def h8(sid):
@@ -1203,7 +1203,7 @@ PY
 # 8f. P0 regression: raw canon_id collision between root package named
 #     `core__<h8("path|../ws1/packages/core|core")>` and external `../ws1/packages/core`
 #     (reached via helper -> ..) must fail before re-anchoring with original source_ids.
-P0_ROOT_NAME="$(python3 -c 'import hashlib; print("core__" + hashlib.sha256(b"path|../ws1/packages/core|core").hexdigest()[:8])')"
+P0_ROOT_NAME="$(python3 -S -c 'import hashlib; print("core__" + hashlib.sha256(b"path|../ws1/packages/core|core").hexdigest()[:8])')"
 mkdir -p "$S8/col_p0/src" "$S8/col_p0/helper/src"
 cat > "$S8/col_p0/pion.toml" <<EOF
 [package]
@@ -1284,7 +1284,7 @@ PION_CACHE_DIR="$CAS8" PION_CAS_TRACE=1 "$PIONC" build -o "$S8/bin_dev_prod" "$S
 [ "$("$S8/bin_dev_prod")" = "p=6" ] || fail "cas_anchor dev_layer prod output mismatch"
 PION_CACHE_DIR="$CAS8" "$PIONC" check --include-tests --json "$S8/dev_layer" >"$S8/dev_check.json" 2>"$S8/dev_check.err"
 PION_CACHE_DIR="$CAS8" PION_CAS_TRACE=1 "$PIONC" test --json "$S8/dev_layer" >"$S8/dev_test.json" 2>"$S8/dev_test.trace"
-python3 - "$S8" <<'PY'
+python3 -S - "$S8" <<'PY'
 import json, os, re, sys
 s8 = sys.argv[1]
 dc = json.load(open(os.path.join(s8, "dev_check.json")))
@@ -1402,7 +1402,7 @@ PION_CACHE_DIR="$S8/cas_nest" "$PIONC" build -o "$S8/bin_nest" "$S8/nest_app"
 [ "$("$S8/bin_nest")" = "n=88" ] || fail "cas_anchor nested workspace mismatch"
 PION_CACHE_DIR="$S8/cas_nest" "$PIONC" build --emit-ssa "$S8/nest.ssa" "$S8/nest_app"
 
-python3 - "$S8" <<'PY'
+python3 -S - "$S8" <<'PY'
 import hashlib, os, re, sys
 s8 = sys.argv[1]
 def h8(sid):
@@ -1593,7 +1593,7 @@ pub fn main(world : World) -> Int {
 EOF
 g9_run env PION_CACHE_DIR="$CAS9" "$PIONC" fetch --json "$S9/prod_dm_dev" >"$S9/pdd.fetch.json"
 
-python3 - "$S9" "$G9_URL" "$G9_REV1" "$G9_REV2" "$G9_REV3" <<'PY'
+python3 -S - "$S9" "$G9_URL" "$G9_REV1" "$G9_REV2" "$G9_REV3" <<'PY'
 import hashlib, json, os, re, sys
 s9, url, r1, r2, r3 = sys.argv[1:6]
 def h8(sid):

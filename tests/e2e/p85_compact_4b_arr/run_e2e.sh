@@ -245,7 +245,7 @@ echo "1b. Native dev -> OK"
 
 # 2. SSA audit: unroll4 uses storew (never stores) + shl 2 / shr 2
 "$PIONC" build --release --emit-ssa "$TMP_DIR/p85.ssa" "$TMP_DIR/main.pion"
-python3 - "$TMP_DIR/p85.ssa" <<'SSA_AUDIT'
+python3 -S - "$TMP_DIR/p85.ssa" <<'SSA_AUDIT'
 import sys, re
 ssa = open(sys.argv[1]).read()
 def fn_body(name):
@@ -274,7 +274,7 @@ pub fn main(world : World) -> Int {
 }
 EOF
 "$PIONC" build --release -o "$TMP_DIR/p85_rss" "$TMP_DIR/rss.pion"
-python3 - "$TMP_DIR/p85_rss" <<'RSS_CHK'
+python3 -S - "$TMP_DIR/p85_rss" <<'RSS_CHK'
 import resource, subprocess, sys
 out = subprocess.check_output([sys.argv[1]], text=True).strip()
 assert out == "4", f"expected 4, got {out!r}"

@@ -3777,7 +3777,7 @@ if [ "$RUN_WASM" = 1 ]; then
   PION_CACHE_DIR="$TMP_DIR/cas_p54a_prof" PION_PIR=1 \
     "$PIONC" run --target wasm32 --profile=alloc --retained --sample-rate 1 \
     --profile-out "$TMP_DIR/p54a_wasm_prof.json" "$TMP_DIR/p54a_gaps.pion" > /dev/null
-  python3 - "$TMP_DIR/p54a_wasm_prof.json" <<'PY'
+  python3 -S - "$TMP_DIR/p54a_wasm_prof.json" <<'PY'
 import json, sys
 d = json.load(open(sys.argv[1]))
 btt = d.get("by_type_tag") or d.get("alloc", {}).get("by_type_tag") or []

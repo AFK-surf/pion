@@ -120,7 +120,7 @@ mkdir "$W/out-wasm32"
 if "$PIONC" build --json --target wasm32 -o "$W/out" "$PROG" > "$W/dir.json" 2> "$W/dir.err"; then
   fail "accepted a directory for the wasm32 output"
 fi
-python3 - "$W/dir.json" "$W/out-wasm32" <<'PYTHON'
+python3 -S - "$W/dir.json" "$W/out-wasm32" <<'PYTHON'
 import json, sys
 with open(sys.argv[1]) as f:
     report = json.load(f)

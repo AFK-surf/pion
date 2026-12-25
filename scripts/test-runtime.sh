@@ -663,13 +663,13 @@ export function w $main(w %argc, l %argv) {
 }
 EOF
 
-T0="$(python3 -c 'import time; print(int(time.time()*1000))')"
+T0="$(python3 -S -c 'import time; print(int(time.time()*1000))')"
 "$OUT_DIR/qbe" -t "$HOST_QBE_TGT" -o "$OUT_DIR/smoke_qbe.s" "$OUT_DIR/smoke_qbe.ssa"
 # Through the compiler driver: the /usr/bin/as shim may spend seconds (4 s on CI
 # runners, 27 s seen locally) looking the same assembler up with xcrun.
 "$CC" ${DARWIN_MIN_FLAG:+$DARWIN_MIN_FLAG} -c "$OUT_DIR/smoke_qbe.s" -o "$OUT_DIR/smoke_qbe.o"
 "$CC" ${DARWIN_MIN_FLAG:+$DARWIN_MIN_FLAG} "$OUT_DIR/smoke_qbe.o" "$OUT_DIR/libpionrt.a" -lm -lpthread -o "$OUT_DIR/smoke_qbe"
-T1="$(python3 -c 'import time; print(int(time.time()*1000))')"
+T1="$(python3 -S -c 'import time; print(int(time.time()*1000))')"
 
 SMOKE_SIZE="$(wc -c < "$OUT_DIR/smoke_qbe" | tr -d ' ')"
 SMOKE_OUT="$("$OUT_DIR/smoke_qbe")"

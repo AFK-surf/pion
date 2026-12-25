@@ -27,7 +27,7 @@ trap 'rm -rf "$TMP_DIR"' EXIT
 export PION_CACHE_DIR="$TMP_DIR/cas"
 mkdir -p "$PION_CACHE_DIR" "$TMP_DIR/files" "$TMP_DIR/legacy/release" "$TMP_DIR/legacy/dev" "$TMP_DIR/default/release" "$TMP_DIR/default/dev"
 
-python3 -E - "$TMP_DIR/files" <<'PY'
+python3 -SE - "$TMP_DIR/files" <<'PY'
 import sys
 from pathlib import Path
 d = Path(sys.argv[1])
@@ -44,7 +44,7 @@ for MODE in release dev; do
   for NAME in semantics order fallback owners scanner fileread; do
     "$PIONC" build $FLAG --emit-ssa "$TMP_DIR/default/$MODE/$NAME.ssa" -o "$TMP_DIR/default/$MODE/$NAME" "$DIR/$NAME.pion"
   done
-  python3 -E "$DIR/check.py" "$TMP_DIR" "$MODE" "$TMP_DIR/default/$MODE"
+  python3 -SE "$DIR/check.py" "$TMP_DIR" "$MODE" "$TMP_DIR/default/$MODE"
 done
 
 # Zero-leak + scalar Map value types + Array.push move early-return/break regression gate
@@ -147,7 +147,7 @@ PION_EOF
   env -u PION_RT_LIB "$PIONC" run --profile=alloc,rc --retained --sample-rate 1 --json \
     --profile-out "$TMP_DIR/adv_prof.json" "$TMP_DIR/adv_zero_leak.pion" >/dev/null
 )
-python3 - "$TMP_DIR/adv_prof.json" <<'PY_EOF'
+python3 -S - "$TMP_DIR/adv_prof.json" <<'PY_EOF'
 import json, sys
 d = json.load(open(sys.argv[1]))
 m = d["managed"]

@@ -63,7 +63,7 @@ check() {
   fi
 }
 
-python3 -E "$DIR/gen.py" "$TMP_DIR"
+python3 -SE "$DIR/gen.py" "$TMP_DIR"
 [ "$(wc -l < "$TMP_DIR/modpow.expected")" -eq 7 ] || { echo "FAIL: p132 gen.py reference" >&2; exit 1; }
 cp "$DIR/loops.pion" "$DIR/loops.expected" "$DIR/edge.pion" "$DIR/edge.expected" "$TMP_DIR/"
 

@@ -393,7 +393,7 @@ done
 # flat-struct box) is accounted for, natively and in the JS Wasm runtime.
 PROF_LIB="${PION_RT_PROF_LIB:-$ROOT_DIR/out/libpionrt_prof.a}"
 check_inuse() {
-  python3 - "$2" "$1" << 'PY'
+  python3 -S - "$2" "$1" << 'PY'
 import json, sys
 m = json.load(open(sys.argv[1]))["managed"]
 if m["inuse_count"] != 0 or m["inuse_bytes"] != 0 or m["alloc_count"] != m["free_count"]:

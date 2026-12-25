@@ -60,7 +60,7 @@ check() {
 }
 
 # 0. The checked-in expectation is the exact IEEE-754 reference.
-python3 -E "$DIR/reference.py" > "$TMP_DIR/reference.txt"
+python3 -SE "$DIR/reference.py" > "$TMP_DIR/reference.txt"
 check "reference.py == expected.txt" "$TMP_DIR/reference.txt"
 
 # 1. Native dev / --release
@@ -195,7 +195,7 @@ for B in nbody spectralnorm mandelbrot_mt; do
   "$HQBE" -t amd64_sysv --obj -o "$TMP_DIR/$B.h.o" "$TMP_DIR/$B.ssa"
   cmp "$TMP_DIR/$B.o" "$TMP_DIR/$B.h.o"
 done
-python3 -E - "$TMP_DIR/nbody.s" "$TMP_DIR/spectralnorm.s" "$TMP_DIR/mandelbrot_mt.s" <<'PYEOF'
+python3 -SE - "$TMP_DIR/nbody.s" "$TMP_DIR/spectralnorm.s" "$TMP_DIR/mandelbrot_mt.s" <<'PYEOF'
 import re, sys
 def need(ok, msg):
     if not ok:
@@ -211,7 +211,7 @@ sn = open(sys.argv[2]).read()
 need(re.search(r'\txorps (%xmm\d+), \1\n\tcvtsi2sdl ', sn), "spectralnorm: no grouped conversion")
 PYEOF
 echo "p113 hook QBE: fixture and nbody / spectralnorm / mandelbrot_mt emission identical to $QBE, no sanitizer report"
-python3 -E - "$TMP_DIR/sysv.s" "$TMP_DIR/win.s" "$TMP_DIR/slots.s" "$TMP_DIR/slots_win.s" <<'PYEOF'
+python3 -SE - "$TMP_DIR/sysv.s" "$TMP_DIR/win.s" "$TMP_DIR/slots.s" "$TMP_DIR/slots_win.s" <<'PYEOF'
 import re, sys
 def need(ok, msg):
     if not ok:
@@ -314,7 +314,7 @@ if [ "$(uname -s)" = Linux ] && [ "$HOST_ARCH" = x86_64 ] && command -v as >/dev
   "$HQBE" -t amd64_sysv --obj -o "$TMP_DIR/slots_direct.o" "$DIR/slots.ssa"
   as --64 -o "$TMP_DIR/slots_gas.o" "$TMP_DIR/slots.s"
   for PAIR in direct:gas slots_direct:slots_gas; do
-  python3 -E - "$TMP_DIR/${PAIR%%:*}.o" "$TMP_DIR/${PAIR#*:}.o" <<'PYEOF'
+  python3 -SE - "$TMP_DIR/${PAIR%%:*}.o" "$TMP_DIR/${PAIR#*:}.o" <<'PYEOF'
 import struct, sys
 def need(ok, msg):
     if not ok:
@@ -351,7 +351,7 @@ print(f"p113 {sys.argv[1].rsplit('/', 1)[-1]} (--obj) == {sys.argv[2].rsplit('/'
 PYEOF
   done
   objdump -d --no-show-raw-insn "$TMP_DIR/slots_direct.o" > "$TMP_DIR/direct.dis"
-  python3 -E - "$TMP_DIR/direct.dis" <<'PYEOF'
+  python3 -SE - "$TMP_DIR/direct.dis" <<'PYEOF'
 import re, sys
 text = open(sys.argv[1]).read()
 funcs = dict(re.findall(r'<(\w+)>:\n(.*?)(?=\n\n|\Z)', text, re.S))

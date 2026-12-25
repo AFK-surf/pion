@@ -29,7 +29,7 @@ check() {
 PION_CACHE_DIR="$CAS_DIR/rel" "$PIONC" build --release --emit-ssa "$TMP_DIR/rel.ssa" -o "$TMP_DIR/rel" "$APP"
 check "native release" "$("$TMP_DIR/rel")"
 check_ssa() {
-  python3 - "$1" <<'PY'
+  python3 -S - "$1" <<'PY'
 import re, sys
 ssa = open(sys.argv[1]).read()
 def body(name):

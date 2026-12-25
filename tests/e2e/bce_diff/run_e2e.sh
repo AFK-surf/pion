@@ -346,7 +346,7 @@ echo "2. 13 negative native cases panicked with OOB -> OK"
 
 # --- 3. --release SSA ------------------------------------------------------------
 [ -s "$TMP_DIR/app.ssa" ] || fail "missing --release SSA at $TMP_DIR/app.ssa"
-python3 -E - "$TMP_DIR/app.ssa" <<'PY'
+python3 -SE - "$TMP_DIR/app.ssa" <<'PY'
 import re, sys
 s = open(sys.argv[1]).read()
 fns = {}

@@ -487,7 +487,7 @@ EOF
   grep -q '\[cas\] cstub=.*stub\.c MISS' "$CW_ROOT/p1_wt1.trace"
   CW_DEPS=$(find "$CW_CAS/obj" -maxdepth 1 -name 'cstub_dep_*.deps' | head -n 1)
   [ -n "$CW_DEPS" ] || { echo "FAIL: cw P1 missing v5 .deps manifest" >&2; exit 1; }
-  python3 - "$CW_DEPS" "$CW_WT1" "$CW_RT1" <<'PYEOF'
+  python3 -S - "$CW_DEPS" "$CW_WT1" "$CW_RT1" <<'PYEOF'
 import sys
 p, wt1, rt1 = sys.argv[1:4]
 lines = open(p, encoding="utf-8").read().splitlines()
@@ -565,7 +565,7 @@ EOF
   mkdir -p "$CW_CAS_S"
   PION_CACHE_DIR="$CW_CAS_S" PION_RT_LIB="$CW_RT2/libpionrt.a" "$PIONC" run "$CW_WT_N3/app" >/dev/null
   CW_S_DEPS=$(find "$CW_CAS_S/obj" -maxdepth 1 -name 'cstub_dep_*.deps' | head -n 1)
-  python3 - "$CW_S_DEPS" "$CW_WT_N3/lib/csrc/stub.c" <<'PYEOF'
+  python3 -S - "$CW_S_DEPS" "$CW_WT_N3/lib/csrc/stub.c" <<'PYEOF'
 import sys
 lines = open(sys.argv[1], encoding="utf-8").read().splitlines()
 assert lines[0] == "v5", lines[:3]
@@ -578,7 +578,7 @@ PYEOF
     CW_CAS_T="$CW_ROOT/cas_t_$CASE"
     cp -R "$CW_CAS" "$CW_CAS_T"
     T_DEPS=$(find "$CW_CAS_T/obj" -maxdepth 1 -name 'cstub_dep_*.deps' | head -n 1)
-    python3 - "$T_DEPS" "$CASE" <<'PYEOF'
+    python3 -S - "$T_DEPS" "$CASE" <<'PYEOF'
 import hashlib, sys
 p, case = sys.argv[1:3]
 lines = open(p, encoding="utf-8").read().splitlines()

@@ -23,7 +23,7 @@ if [ ! -x "$QBE" ]; then
 fi
 
 SRC="$TMP_DIR/rodata_bss.pion"
-python3 - "$SRC" << 'PY'
+python3 -S - "$SRC" << 'PY'
 import sys
 nums = ", ".join(str(i) for i in range(1, 1025))
 code = f"""pub enum Mode {{
@@ -100,7 +100,7 @@ if [ "$OUT" != "$EXPECTED" ]; then
 fi
 
 # Verify --gc-sections / -dead_strip eliminated DEAD_RODATA_SENTINEL and kept LIVE_RODATA_SENTINEL.
-python3 - "$BIN" << 'PY'
+python3 -S - "$BIN" << 'PY'
 import sys
 data = open(sys.argv[1], "rb").read()
 assert b"LIVE_RODATA_SENTINEL" in data, "missing LIVE_RODATA_SENTINEL in binary"

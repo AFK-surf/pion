@@ -60,7 +60,7 @@ mkdir -p "$WORK"
 
   # Exercise the installed driver with isolated caches. Ask for every public
   # command in the banner, including every usage line of multi-form commands.
-  python3 - <<'PY'
+  python3 -S - <<'PY'
 import json, os, pathlib, re, subprocess
 
 root = pathlib.Path("help").resolve()
@@ -239,7 +239,7 @@ EOF
   STATS1=$(pionc cache stats --json)
   echo "p32a cache stats (before clean) -> $STATS1"
   expect "$STATS1" '"ok":true' "cache stats ok"
-  FILES_BEFORE=$(printf '%s' "$STATS1" | python3 -c 'import json,sys; print(json.load(sys.stdin)["total_files"])')
+  FILES_BEFORE=$(printf '%s' "$STATS1" | python3 -S -c 'import json,sys; print(json.load(sys.stdin)["total_files"])')
   [ "$FILES_BEFORE" -gt 0 ] || fail "expected non-empty cache before clean, got $FILES_BEFORE"
 
   CLEAN_JSON=$(pionc clean --json)
@@ -262,7 +262,7 @@ for A in "$W"/dist/pion-*.tar.gz; do
   [ -f "$A" ] && ARCHIVE_LIST="$ARCHIVE_LIST$(tar -tzf "$A")"
 done
 for A in "$W"/dist/pion-*.zip; do
-  [ -f "$A" ] && ARCHIVE_LIST="$ARCHIVE_LIST$(python3 -c 'import sys, zipfile; print("\n".join(zipfile.ZipFile(sys.argv[1]).namelist()))' "$A")"
+  [ -f "$A" ] && ARCHIVE_LIST="$ARCHIVE_LIST$(python3 -S -c 'import sys, zipfile; print("\n".join(zipfile.ZipFile(sys.argv[1]).namelist()))' "$A")"
 done
 for F in share/pion/std/os/pion.toml share/pion/std/os/target_native.pion share/pion/std/os/target_wasm.pion share/pion/std/os/csrc/os_posix.c share/pion/std/tls/csrc/tls_openssl.c share/pion/std/http/http.pion; do
   printf '%s\n' "$ARCHIVE_LIST" | grep -q "/$F\$" || fail "release archive misses $F"

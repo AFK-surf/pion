@@ -710,14 +710,14 @@ RSS_KB=0
 STR_RSS_KB=0
 if command -v python3 >/dev/null 2>&1; then
   VMAP_OUT="$("$TMP_DIR/bench_vmap")"
-  RSS_KB="$(python3 -c '
+  RSS_KB="$(python3 -S -c '
 import resource, subprocess, sys
 p = subprocess.run([sys.argv[1]], stdout=subprocess.DEVNULL, check=True)
 r = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
 print(r // 1024 if sys.platform == "darwin" else r)
 ' "$TMP_DIR/bench_vmap")"
   STR_OUT="$("$TMP_DIR/bench_str")"
-  STR_RSS_KB="$(python3 -c '
+  STR_RSS_KB="$(python3 -S -c '
 import resource, subprocess, sys
 p = subprocess.run([sys.argv[1]], stdout=subprocess.DEVNULL, check=True)
 r = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
@@ -779,7 +779,7 @@ EOF
 I64_RSS_KB=0
 I64_OUT="$("$TMP_DIR/bench_i64")"
 if command -v python3 >/dev/null 2>&1; then
-  I64_RSS_KB="$(python3 -c '
+  I64_RSS_KB="$(python3 -S -c '
 import os, sys
 pid = os.posix_spawn(sys.argv[1], [sys.argv[1]], os.environ, file_actions=[(os.POSIX_SPAWN_OPEN, 1, os.devnull, os.O_WRONLY, 0)])
 _, st, ru = os.wait4(pid, 0)

@@ -36,14 +36,14 @@ trap 'rm -rf "$TMP"' EXIT
 front() { # <pionc>: cache_fp.front from an empty environment but this checkout's qbe; it must be
   # the semantic fingerprint (an image-bound one differs per binary by construction)
   env -i PATH=/usr/bin:/bin HOME="$TMP/home" PION_CACHE_DIR="$TMP/doctor-cas" PION_QBE="$PION_QBE" "$1" doctor --json |
-    python3 -c 'import json,sys
+    python3 -S -c 'import json,sys
 c = json.load(sys.stdin)["cache_fp"]
 if c.get("mode") != "semantic":
     sys.exit("cache_fp.mode is %r, not semantic: nothing to compare" % c.get("mode"))
 print(c["front"])'
 }
 minos() { # <pionc>: LC_BUILD_VERSION minos of the binary
-  python3 - "$1" <<'PY'
+  python3 -S - "$1" <<'PY'
 import struct, sys
 d = open(sys.argv[1], "rb").read()
 ncmds = struct.unpack_from("<I", d, 16)[0]

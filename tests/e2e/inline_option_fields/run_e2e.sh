@@ -39,7 +39,7 @@ if [ -s "$PROF_LIB" ]; then
     # (the profile report follows the program's own output)
     head -n "$(wc -l < "$DIR/expected.txt")" "$TMP_DIR/prof.out" > "$TMP_DIR/out"
     check "--profile=$P" "$TMP_DIR/out"
-    python3 - "$TMP_DIR/prof.json" <<'PY'
+    python3 -S - "$TMP_DIR/prof.json" <<'PY'
 import json, sys
 m = json.load(open(sys.argv[1]))["managed"]
 assert (m["inuse_count"], m["inuse_bytes"]) == (0, 0) and m["alloc_count"] == m["free_count"], "leaks: %s" % m

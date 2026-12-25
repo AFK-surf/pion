@@ -28,7 +28,7 @@ mkdir -p "$PION_CACHE_DIR"
 
 echo "=== E2E: p136_rc_batch_mask (pion_rc_inc_mask / pion_rc_dec_mask) ==="
 
-python3 - "$TMP_DIR/p136.pion" <<'PY'
+python3 -S - "$TMP_DIR/p136.pion" <<'PY'
 import sys
 
 lines = []
@@ -312,7 +312,7 @@ PY
 "$PIONC" build -o "$TMP_DIR/p136_dev" "$TMP_DIR/p136.pion"
 "$PIONC" build --release --emit-ssa "$TMP_DIR/p136_rel.ssa" -o "$TMP_DIR/p136_rel" "$TMP_DIR/p136.pion"
 
-python3 - "$TMP_DIR/p136_rel.ssa" <<'PY'
+python3 -S - "$TMP_DIR/p136_rel.ssa" <<'PY'
 import sys
 ssa = open(sys.argv[1]).read()
 assert "$pion_rc_dec_mask(" in ssa, "expected $pion_rc_dec_mask in release SSA"
@@ -380,7 +380,7 @@ fi
 # 2b. Exact RC & zero-leak check via --profile=alloc,rc --retained (works on macOS + Linux).
 if [ -f "$ROOT_DIR/out/libpionrt_prof.a" ] || [ -n "${PION_RT_PROF_LIB:-}" ]; then
   PROF_JSON="$("$PIONC" run --profile=alloc,rc --retained --sample-rate 1 --json "$TMP_DIR/p136.pion")"
-  printf '%s' "$PROF_JSON" | python3 -c '
+  printf '%s' "$PROF_JSON" | python3 -S -c '
 import json, sys
 d = json.load(sys.stdin)
 m = d["managed"]

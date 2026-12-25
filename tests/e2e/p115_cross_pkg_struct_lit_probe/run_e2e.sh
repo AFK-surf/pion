@@ -46,7 +46,7 @@ PKGS="$TMP_DIR/p115"
 
 # scan <ssa files dir> <label>: every `.ssa` the build produced, per package.
 scan() {
-  python3 -E - "$1" "$2" <<'PYEOF'
+  python3 -SE - "$1" "$2" <<'PYEOF'
 import pathlib, re, sys
 label = sys.argv[2]
 refs, pkgs = [], set()
@@ -70,7 +70,7 @@ PYEOF
 # `lg`, shadow `lg`) is defined by each package that instantiates it, all copies with
 # one signature returning through `%__sret`; main `lg`'s by `lg`, `mid` and `app`.
 lock_abi() {
-  python3 -E - "$1" "$2" <<'PYEOF'
+  python3 -SE - "$1" "$2" <<'PYEOF'
 import pathlib, re, sys, collections
 label = sys.argv[2]
 defs = collections.defaultdict(list)
@@ -194,7 +194,7 @@ done
 # parameter (same return and parameter types); `local` gives two units a
 # file-local `$e160_local_only` of different signatures.
 e160_edit() {
-  python3 -E - "$1" "$2" <<'PYEOF'
+  python3 -SE - "$1" "$2" <<'PYEOF'
 import pathlib, re, sys
 files = sorted(pathlib.Path(sys.argv[1], 'ssa').glob('*.ssa'))
 lock = re.compile(r'^(weak function )(\$pion_pkg_0L\d+_lg_u_u[0-9a-f]{8}_fn_with_lock__mono_Unit)\(l %__sret, ', re.M)

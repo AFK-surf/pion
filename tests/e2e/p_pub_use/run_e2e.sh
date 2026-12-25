@@ -72,7 +72,7 @@ if grep -l '@canon' "$PION_CACHE_DIR"/sig/*.pionstub "$PION_CACHE_DIR"/sig/*.pio
 fi
 
 # 3. Zero wrappers: every call goes to the canonical `shapes` symbol.
-python3 -E - "$PION_CACHE_DIR" <<'PYEOF'
+python3 -SE - "$PION_CACHE_DIR" <<'PYEOF'
 import pathlib, re, sys
 ssa = "\n".join(p.read_text() for p in pathlib.Path(sys.argv[1]).rglob('*.ssa'))
 if not ssa:

@@ -91,7 +91,7 @@ if [ -s "$PROF_LIB" ]; then
   env -u PION_RT_LIB PION_RT_PROF_LIB="$PROF_LIB" \
     "$PIONC" run --profile=alloc,rc --profile-out "$TMP_DIR/p166_prof.json" "$PROF_SRC" > "$TMP_DIR/prof.out"
   grep -q '^prof_ok ' "$TMP_DIR/prof.out" || { echo "FAIL: bad prof output" >&2; exit 1; }
-  python3 - "$TMP_DIR/p166_prof.json" <<'PY'
+  python3 -S - "$TMP_DIR/p166_prof.json" <<'PY'
 import json, sys
 m = json.load(open(sys.argv[1]))["managed"]
 assert m["inuse_count"] == 0 and m["alloc_count"] == m["free_count"], f"leak in p166_prof: {m}"
@@ -101,7 +101,7 @@ print("p166 profile=alloc,rc: OK (alloc=%d free=%d inuse=%d)" % (m["alloc_count"
 PY
   env -u PION_RT_LIB PION_RT_PROF_LIB="$PROF_LIB" \
     "$PIONC" run --profile=alloc,rc --profile-out "$TMP_DIR/p166_main_prof.json" "$SRC" > /dev/null
-  python3 - "$TMP_DIR/p166_main_prof.json" <<'PY'
+  python3 -S - "$TMP_DIR/p166_main_prof.json" <<'PY'
 import json, sys
 m = json.load(open(sys.argv[1]))["managed"]
 assert m["inuse_count"] == 0 and m["alloc_count"] == m["free_count"], f"leak in p166 main: {m}"

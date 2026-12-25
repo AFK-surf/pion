@@ -19,8 +19,8 @@ HERE="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/cas_oracle.XXXXXX")"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
-T0=$(python3 -c 'import time; print(time.time())')
-python3 -I "$HERE/oracle.py" "$PIONC" "$TMP_DIR"
+T0=$(python3 -S -c 'import time; print(time.time())')
+python3 -SI "$HERE/oracle.py" "$PIONC" "$TMP_DIR"
 
 # The oracle must reject known-bad warm sides: stale dependency reload, dropped
 # app overlay, corrupted warm-CAS object bytes, and stale warm wasm32 outputs.
@@ -31,9 +31,9 @@ for inj in stale-reload:check drop-overlay:check corrupt-cas:build stale-wasm:bu
   mkdir -p "$TMP_DIR/self"
   set +e
   if [ "$want" = check ]; then
-    OUT=$(PION_ORACLE_INJECT="$mode" PION_ORACLE_BUILD_ROUNDS=0 PION_ORACLE_SHRINK=0 python3 -I "$HERE/oracle.py" "$PIONC" "$TMP_DIR/self" 2>&1)
+    OUT=$(PION_ORACLE_INJECT="$mode" PION_ORACLE_BUILD_ROUNDS=0 PION_ORACLE_SHRINK=0 python3 -SI "$HERE/oracle.py" "$PIONC" "$TMP_DIR/self" 2>&1)
   else
-    OUT=$(PION_ORACLE_INJECT="$mode" PION_ORACLE_CHECK_ROUNDS=0 PION_ORACLE_BUILD_ROUNDS=2 PION_ORACLE_SHRINK=0 python3 -I "$HERE/oracle.py" "$PIONC" "$TMP_DIR/self" 2>&1)
+    OUT=$(PION_ORACLE_INJECT="$mode" PION_ORACLE_CHECK_ROUNDS=0 PION_ORACLE_BUILD_ROUNDS=2 PION_ORACLE_SHRINK=0 python3 -SI "$HERE/oracle.py" "$PIONC" "$TMP_DIR/self" 2>&1)
   fi
   RC=$?
   set -e
@@ -52,7 +52,7 @@ rm -rf "$TMP_DIR/self"
 mkdir -p "$TMP_DIR/self"
 set +e
 SHRINK_OUT=$(PION_ORACLE_INJECT=stale-reload PION_ORACLE_SEED=20261230 PION_ORACLE_BUILD_ROUNDS=0 \
-  PION_ORACLE_SAVE_WITNESS="$WITNESS_OUT" python3 -I "$HERE/oracle.py" "$PIONC" "$TMP_DIR/self" 2>&1)
+  PION_ORACLE_SAVE_WITNESS="$WITNESS_OUT" python3 -SI "$HERE/oracle.py" "$PIONC" "$TMP_DIR/self" 2>&1)
 SHRINK_RC=$?
 set -e
 if [ "$SHRINK_RC" -ne 1 ] || [ ! -s "$WITNESS_OUT" ]; then
@@ -60,7 +60,7 @@ if [ "$SHRINK_RC" -ne 1 ] || [ ! -s "$WITNESS_OUT" ]; then
   echo "FAIL: cas_incremental_oracle shrink self-test did not fail/save witness (rc=$SHRINK_RC)" >&2
   exit 1
 fi
-SHRINK_INFO=$(python3 -I - "$WITNESS_OUT" "$SHRINK_OUT" <<'PY'
+SHRINK_INFO=$(python3 -SI - "$WITNESS_OUT" "$SHRINK_OUT" <<'PY'
 import json, re, sys
 path, text = sys.argv[1], sys.argv[2]
 doc = json.load(open(path, encoding="utf-8"))
@@ -84,7 +84,7 @@ rm -rf "$TMP_DIR/self"
 mkdir -p "$TMP_DIR/self"
 set +e
 REPLAY_FAIL=$(PION_ORACLE_INJECT=stale-reload PION_ORACLE_WITNESS_FILE="$WITNESS_OUT" \
-  PION_ORACLE_CHECK_ROUNDS=0 PION_ORACLE_BUILD_ROUNDS=0 python3 -I "$HERE/oracle.py" "$PIONC" "$TMP_DIR/self" 2>&1)
+  PION_ORACLE_CHECK_ROUNDS=0 PION_ORACLE_BUILD_ROUNDS=0 python3 -SI "$HERE/oracle.py" "$PIONC" "$TMP_DIR/self" 2>&1)
 REPLAY_FAIL_RC=$?
 set -e
 if [ "$REPLAY_FAIL_RC" -ne 1 ] || ! printf '%s' "$REPLAY_FAIL" | grep -q "^FAIL (cas_incremental_oracle, witness "; then
@@ -95,11 +95,11 @@ fi
 rm -rf "$TMP_DIR/self"
 mkdir -p "$TMP_DIR/self"
 REPLAY_OK=$(PION_ORACLE_WITNESS_FILE="$WITNESS_OUT" \
-  PION_ORACLE_CHECK_ROUNDS=0 PION_ORACLE_BUILD_ROUNDS=0 python3 -I "$HERE/oracle.py" "$PIONC" "$TMP_DIR/self" 2>&1)
+  PION_ORACLE_CHECK_ROUNDS=0 PION_ORACLE_BUILD_ROUNDS=0 python3 -SI "$HERE/oracle.py" "$PIONC" "$TMP_DIR/self" 2>&1)
 if ! printf '%s' "$REPLAY_OK" | grep -q "^witness replay: 1 check, 0 build passed"; then
   printf '%s\n' "$REPLAY_OK" >&2
   echo "FAIL: cas_incremental_oracle witness replay did not pass cleanly without injection" >&2
   exit 1
 fi
 echo "self-test witness-replay: caught under stale-reload, passed clean with 0 random rounds"
-python3 -c 'import sys, time; print("PASS: cas_incremental_oracle (seed %s, %.2fs)" % (sys.argv[2], time.time() - float(sys.argv[1])))' "$T0" "${PION_ORACLE_SEED:-20261218}"
+python3 -S -c 'import sys, time; print("PASS: cas_incremental_oracle (seed %s, %.2fs)" % (sys.argv[2], time.time() - float(sys.argv[1])))' "$T0" "${PION_ORACLE_SEED:-20261218}"

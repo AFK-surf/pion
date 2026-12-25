@@ -48,7 +48,7 @@ check_reg() {
 
 # 1. Layout: both hot arrays are flat (16 B stride; RC mask on slot 1 for `(Int, Item)`).
 "$PIONC" build --release --emit-ssa "$TMP_DIR/hot.ssa" -o "$TMP_DIR/hot_rel" "$DIR/hot.pion"
-python3 - "$TMP_DIR/hot.ssa" <<'PY'
+python3 -S - "$TMP_DIR/hot.ssa" <<'PY'
 import re, sys
 ssa = open(sys.argv[1]).read()
 def body(name):
@@ -68,7 +68,7 @@ PROF_LIB="${PION_RT_PROF_LIB:-$ROOT_DIR/out/libpionrt_prof.a}"
 if [ -s "$PROF_LIB" ]; then
   env -u PION_RT_LIB PION_RT_PROF_LIB="$PROF_LIB" PION_CACHE_DIR="$CAS_DIR/prof" \
     "$PIONC" run --profile=alloc,rc --profile-out "$TMP_DIR/hot.prof.json" "$DIR/hot.pion" > /dev/null
-  python3 - "$TMP_DIR/hot.prof.json" <<'PY'
+  python3 -S - "$TMP_DIR/hot.prof.json" <<'PY'
 import json, sys
 d = json.load(open(sys.argv[1]))
 m = d["managed"]
@@ -86,7 +86,7 @@ PY
   env -u PION_RT_LIB PION_RT_PROF_LIB="$PROF_LIB" PION_CACHE_DIR="$CAS_DIR/prof" \
     "$PIONC" run --profile=alloc --profile-out "$TMP_DIR/cache.prof.json" "$DIR/cache.pion" > "$TMP_DIR/cache.out"
   [ "$(head -n 1 "$TMP_DIR/cache.out")" = "cache 800" ] || { echo "FAIL: cache.pion output $(head -n 1 "$TMP_DIR/cache.out")" >&2; exit 1; }
-  python3 - "$TMP_DIR/cache.prof.json" <<'PY'
+  python3 -S - "$TMP_DIR/cache.prof.json" <<'PY'
 import json, sys
 m = json.load(open(sys.argv[1]))["managed"]
 assert m["alloc_count"] == 404 and m["inuse_count"] == 0, "cache.pion: expected 404 allocations, 0 in use: %s" % m
@@ -99,7 +99,7 @@ fi
 # 2. Adversarial matrix. Tuples over 8 slots and `dyn Trait` slots stay boxed (flags 1).
 SRC="$DIR/adversarial.pion"
 "$PIONC" build --release --emit-ssa "$TMP_DIR/adv.ssa" -o "$TMP_DIR/adv_rel" "$SRC"
-python3 - "$TMP_DIR/adv.ssa" <<'PY'
+python3 -S - "$TMP_DIR/adv.ssa" <<'PY'
 import re, sys
 ssa = open(sys.argv[1]).read()
 m = re.search(r"function [^\n]*\$[^\s(]*boxed\([^\n]*\)\s*\{(.*?)\n\}", ssa, re.S)

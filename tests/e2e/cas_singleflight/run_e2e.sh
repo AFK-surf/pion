@@ -7,7 +7,7 @@ PIONC="${1:?usage: run_e2e.sh <pionc>}"
 TMP_DIR=$(mktemp -d)
 trap 'rm -rf "$TMP_DIR"' EXIT
 
-python3 - "$PIONC" "$TMP_DIR" <<'PYEOF'
+python3 -S - "$PIONC" "$TMP_DIR" <<'PYEOF'
 from __future__ import annotations
 import errno
 import fcntl

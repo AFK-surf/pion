@@ -59,7 +59,7 @@ done
 # one body. The selective check must fall through, and the warm answer must
 # retain the warning in its separate field.
 printf 'fn other() -> Int { 0 }\n' > "$TMP_DIR/app/src/other.pion"
-python3 - "$PIONC" "$TMP_DIR/app" <<'PY_TEST'
+python3 -S - "$PIONC" "$TMP_DIR/app" <<'PY_TEST'
 import json
 import pathlib
 import subprocess
@@ -104,7 +104,7 @@ pub fn offset_zero() -> Ptr {
 PION
 # Change only the upstream body. Each source edit must create a fresh
 # upstream check entry with identical signature bytes and reuse the app entry.
-python3 - "$PIONC" "$TMP_DIR" <<'PY_TEST'
+python3 -S - "$PIONC" "$TMP_DIR" <<'PY_TEST'
 import hashlib
 import json
 import os

@@ -22,7 +22,7 @@ case "$PIONC" in
   *) PIONC="$(CDPATH= cd -- "$(dirname -- "$PIONC")" && pwd)/$(basename -- "$PIONC")" ;;
 esac
 
-python3 -I - "$PIONC" <<'PY'
+python3 -SI - "$PIONC" <<'PY'
 import http.server
 import os
 import re

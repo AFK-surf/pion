@@ -188,7 +188,7 @@ test -n "$XPKG_REL"
 # Inspect app_pkg SSA in CAS to confirm `run_once` heap-allocates `lim` via `$pion_alloc_uninit(w 24, ...)`
 APP_SSA=$(grep -l "fn_run_once(" "$CAS_DIR"/ssa/*.ssa | head -n 1)
 test -n "$APP_SSA"
-python3 -c '
+python3 -S -c '
 import sys
 ssa = open(sys.argv[1]).read()
 idx = ssa.find("fn_run_once(")

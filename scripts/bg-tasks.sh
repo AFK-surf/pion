@@ -71,7 +71,7 @@ bg_start_t() {
     "$@" || _rc=$?
     _t="$(date +%s%N 2>/dev/null || true)"
     case "$_t" in
-      "" | *[!0-9]*) _t="$(python3 -c "import time; print(int(time.time()*1000))" 2>/dev/null || true)" ;;
+      "" | *[!0-9]*) _t="$(python3 -S -c "import time; print(int(time.time()*1000))" 2>/dev/null || true)" ;;
       *) _t=$((_t / 1000000)) ;;
     esac
     echo "$_t" > "$_l.t1"

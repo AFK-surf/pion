@@ -92,7 +92,7 @@ for t in amd64_sysv amd64_apple amd64_win; do
     || { fn_lines "$s" mb >&2; fn_lines "$s" mbst >&2; fail "$t: mbst move count into %$arg ($n_st) should match mb ($n_mb: non-clobbering store between)"; }
   # B. the stubs
   if [ "$t" = amd64_win ]; then
-    python3 -B -E "$HERE/../p164_qbe_arm64_rc_stubs_bti/check_coff.py" "$QBE" "$t" "$HERE/rs.ssa" "$TMP_DIR"
+    python3 -SB -E "$HERE/../p164_qbe_arm64_rc_stubs_bti/check_coff.py" "$QBE" "$t" "$HERE/rs.ssa" "$TMP_DIR"
     continue
   fi
   if [ "$t" = amd64_apple ]; then

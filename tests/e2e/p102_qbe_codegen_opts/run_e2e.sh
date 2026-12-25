@@ -1192,7 +1192,7 @@ grep -E 'ldp[[:space:]]+d[0-9]+, d[0-9]+, \[x29,' "$TMP_DIR/opts_arm64.s" >/dev/
   echo "FAIL: arm64 emit.c did not emit FPR ldp pair in epilogue" >&2
   exit 1
 }
-python3 -E - "$TMP_DIR/opts_arm64.s" <<'PYEOF'
+python3 -SE - "$TMP_DIR/opts_arm64.s" <<'PYEOF'
 import re, sys
 s = open(sys.argv[1]).read()
 def body(name):
@@ -1211,7 +1211,7 @@ PYEOF
 # and Opt 11 (dead-FLAGS 3-addr add -> lea, live-FLAGS kept).
 for TGT in amd64_sysv amd64_win amd64_apple; do
   "$QBE" -t "$TGT" -o "$TMP_DIR/opts_${TGT}.s" "$TMP_DIR/opts.ssa"
-  python3 -E - "$TGT" "$TMP_DIR/opts_${TGT}.s" <<'PYEOF'
+  python3 -SE - "$TGT" "$TMP_DIR/opts_${TGT}.s" <<'PYEOF'
 import re, sys
 tgt, path = sys.argv[1], sys.argv[2]
 txt = open(path).read()
@@ -1385,7 +1385,7 @@ PLAIN_FNS="pion_fn_work pion_fn_dead pion_pkg_a_fn_init_helper pion_fn_pad pion_
 for STGT in amd64_sysv arm64; do
   "$QBE" -t "$STGT" --obj -o "$TMP_DIR/startup_$STGT.o" "$TMP_DIR/startup.ssa"
   "$QBE" -t "$STGT" -o "$TMP_DIR/startup_$STGT.s" "$TMP_DIR/startup.ssa"
-  python3 -E - "$STGT" "$TMP_DIR/startup_$STGT.o" "$TMP_DIR/startup_$STGT.s" "$STARTUP_FNS" "$PLAIN_FNS" <<'PYEOF'
+  python3 -SE - "$STGT" "$TMP_DIR/startup_$STGT.o" "$TMP_DIR/startup_$STGT.s" "$STARTUP_FNS" "$PLAIN_FNS" <<'PYEOF'
 import re, struct, sys
 tgt, obj, asm, startup, plain = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4].split(), sys.argv[5].split()
 d = open(obj, 'rb').read()

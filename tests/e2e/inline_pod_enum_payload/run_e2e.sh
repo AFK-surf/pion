@@ -38,7 +38,7 @@ check_hot() {
 # 1. Layout and key boxes in the SSA.
 for MODE in "" --release; do
   "$PIONC" build $MODE --emit-ssa "$TMP_DIR/hot.ssa" -o "$TMP_DIR/hot_bin" "$DIR/hot.pion"
-  python3 - "$TMP_DIR/hot.ssa" "${MODE:-dev}" <<'PY'
+  python3 -S - "$TMP_DIR/hot.ssa" "${MODE:-dev}" <<'PY'
 import re, sys
 ssa = open(sys.argv[1]).read()
 def body(name):
@@ -73,7 +73,7 @@ if [ -s "$PROF_LIB" ]; then
   # (the profile report follows the program's own output)
   [ "$(head -n 1 "$TMP_DIR/hot.prof.out")" = "$EXPECT_HOT" ] || { echo "FAIL: hot under --profile" >&2; exit 1; }
   head -n "$(wc -l < "$DIR/expected.txt")" "$TMP_DIR/adversarial.prof.out" | diff -u "$DIR/expected.txt" -
-  python3 - "$TMP_DIR/hot.prof.json" "$TMP_DIR/adversarial.prof.json" <<'PY'
+  python3 -S - "$TMP_DIR/hot.prof.json" "$TMP_DIR/adversarial.prof.json" <<'PY'
 import json, sys
 for i, p in enumerate(sys.argv[1:]):
     d = json.load(open(p))

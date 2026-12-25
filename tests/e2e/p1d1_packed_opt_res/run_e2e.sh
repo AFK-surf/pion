@@ -716,7 +716,7 @@ bench "packed_20k_zero_alloc" {
 EOF
 
 (cd "$ROOT_DIR" && env -u PION_RT_LIB "$PIONC" bench --profile=alloc --iters 1 --samples 1 --profile-out "$TMP/zero_alloc.prof.json" "$TMP/p1d1_zero_alloc.pion" >/dev/null)
-python3 - "$TMP/zero_alloc.prof.json" <<'PY'
+python3 -S - "$TMP/zero_alloc.prof.json" <<'PY'
 import json, sys
 d = json.load(open(sys.argv[1]))
 assert d["managed"]["alloc_count"] == 0, f"expected 0 managed allocs, got {d['managed']}"

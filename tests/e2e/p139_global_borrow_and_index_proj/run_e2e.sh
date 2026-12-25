@@ -639,7 +639,7 @@ PION
 "$PIONC" build -o "$TMP_DIR/p139_dev" "$TMP_DIR/p139.pion"
 "$PIONC" build --release --emit-ssa "$TMP_DIR/p139_rel.ssa" -o "$TMP_DIR/p139_rel" "$TMP_DIR/p139.pion"
 
-python3 - "$TMP_DIR/p139_rel.ssa" <<'PY'
+python3 -S - "$TMP_DIR/p139_rel.ssa" <<'PY'
 import re, sys
 ssa = open(sys.argv[1]).read()
 funcs = re.split(r'\n(?=export function |function )', ssa)
@@ -762,7 +762,7 @@ PION
 
 if [ -f "$ROOT_DIR/out/libpionrt_prof.a" ] || [ -n "${PION_RT_PROF_LIB:-}" ]; then
   PROF_JSON="$("$PIONC" run --profile=alloc,rc --retained --sample-rate 1 --json "$TMP_DIR/p139_prof.pion")"
-  printf '%s' "$PROF_JSON" | python3 -c '
+  printf '%s' "$PROF_JSON" | python3 -S -c '
 import json, sys
 d = json.load(sys.stdin)
 m = d["managed"]

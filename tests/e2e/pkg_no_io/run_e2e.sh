@@ -152,7 +152,7 @@ echo "pkg_no_io lint --fix -> fixed 1, no injected suffix on disk"
 
 # 2c. `check --server`: a `files` overlay of a production file gets the switch
 #     (a violating overlay fails, the fixed one passes; tests stay exempt).
-python3 - "$PIONC" "$UI" "$TMP_DIR/view.good" <<'PY'
+python3 -S - "$PIONC" "$UI" "$TMP_DIR/view.good" <<'PY'
 import json, subprocess, sys
 pionc, ui, good_path = sys.argv[1], sys.argv[2], sys.argv[3]
 good = open(good_path).read()

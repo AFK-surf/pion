@@ -68,7 +68,7 @@ fi
 # 3. Every allocation freed.
 if [ -f "$ROOT_DIR/out/libpionrt_prof.a" ] || [ -n "${PION_RT_PROF_LIB:-}" ]; then
   env -u PION_RT_LIB "$PIONC" run --profile=alloc,rc --retained --sample-rate 1 --json "$SRC" > "$TMP_DIR/prof.json"
-  python3 - "$TMP_DIR/prof.json" <<'PY'
+  python3 -S - "$TMP_DIR/prof.json" <<'PY'
 import json, sys
 m = json.load(open(sys.argv[1]))["managed"]
 assert m["inuse_count"] == 0 and m["alloc_count"] == m["free_count"], f"leak: {m}"
@@ -79,7 +79,7 @@ else
 fi
 
 # 4. No per-arm tuple left on the heap.
-python3 - "$TMP_DIR/mlt.ssa" <<'PY'
+python3 -S - "$TMP_DIR/mlt.ssa" <<'PY'
 import re, sys
 fns = ("ip_key", "tmp_scrut_escape", "mut_anchor_escape", "or_nested", "early_exits",
        "many_arms", "discard_and_mut", "tuple_scrut")

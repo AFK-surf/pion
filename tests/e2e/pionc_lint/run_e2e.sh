@@ -295,7 +295,7 @@ version = "0.1.0"
 [verify]
 enabled = true
 EOF
-python3 - "$VER_PKG/src/lib.pion" <<'PYEOF'
+python3 -S - "$VER_PKG/src/lib.pion" <<'PYEOF'
 import sys
 with open(sys.argv[1], "w") as f:
     f.write("pub fn ok() -> Int {\n")
@@ -891,7 +891,7 @@ rm -f "$NEST_SYNC_PKG/src/pion.toml"
 #     then create `src/pion.toml` (leaving `.pion` files untouched) and release LOCK_EX.
 NEST_LOCK_CACHE="$TMP_DIR/nest_lock_cache"
 mkdir -p "$NEST_LOCK_CACHE"
-python3 - "$PIONC" "$NEST_SYNC_PKG" "$NEST_LOCK_CACHE" <<'PYEOF'
+python3 -S - "$PIONC" "$NEST_SYNC_PKG" "$NEST_LOCK_CACHE" <<'PYEOF'
 import fcntl, json, os, subprocess, sys, time
 
 pionc, pkg_dir, cache_dir = sys.argv[1], sys.argv[2], sys.argv[3]
@@ -1019,7 +1019,7 @@ set -e
 [ "$RC_FIX_RC" -eq 1 ] || { echo "FAIL: expected --fix rc=1 with remaining L_RC_CLOSURE_CYCLE, got $RC_FIX_RC: $RC_FIX_OUT" >&2; exit 1; }
 RC_HASH_AFTER="$(file_sha256 "$RC_DIR/src/lib.pion")"
 [ "$RC_HASH_BEFORE" = "$RC_HASH_AFTER" ] || { echo "FAIL: --fix must not modify file for non-fixable L_RC_CLOSURE_CYCLE!" >&2; exit 1; }
-python3 - "$RC_LINT_OUT" "$RC_FIX_OUT" <<'PYEOF'
+python3 -S - "$RC_LINT_OUT" "$RC_FIX_OUT" <<'PYEOF'
 import json, sys
 d = json.loads(sys.argv[1])
 f = json.loads(sys.argv[2])
@@ -1046,7 +1046,7 @@ if [ "$CORE_LINT_RC" -ne 0 ] && [ "$CORE_LINT_RC" -ne 1 ]; then
 fi
 # Pass the dogfood JSON through a file: it can exceed the per-argument limit (128 KiB on Linux).
 printf '%s' "$CORE_LINT_OUT" > "$TMP_DIR/core_lint.json"
-python3 - "$TMP_DIR/core_lint.json" "$ROOT_DIR/compiler/src/core" "$CORE_LINT_RC" <<'PYEOF'
+python3 -S - "$TMP_DIR/core_lint.json" "$ROOT_DIR/compiler/src/core" "$CORE_LINT_RC" <<'PYEOF'
 import glob, json, os, sys
 with open(sys.argv[1]) as f:
     d = json.load(f)
@@ -1101,7 +1101,7 @@ test "injected release-stripped side effects" (w : World) {
   debug_assert(bump(mut n), "mutation skipped by --release")
 }
 EOF
-python3 - "$PIONC" "$ROOT_DIR" "$TMP_DIR/core_lint.json" "$CORE_LINT_RC" "$DA_NEG" <<'PYEOF'
+python3 -S - "$PIONC" "$ROOT_DIR" "$TMP_DIR/core_lint.json" "$CORE_LINT_RC" "$DA_NEG" <<'PYEOF'
 import concurrent.futures, glob, json, os, subprocess, sys
 pionc, root, core_json, core_rc, neg = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4]), sys.argv[5]
 CODE = "L_DEBUG_ASSERT_SIDE_EFFECT"
@@ -1309,7 +1309,7 @@ test "poller" (w : World) {
   }
 }
 EOF
-python3 - "$PIONC" "$DA_X" "$TMP_DIR/da_cross_cache" <<'PYEOF'
+python3 -S - "$PIONC" "$DA_X" "$TMP_DIR/da_cross_cache" <<'PYEOF'
 import json, os, subprocess, sys
 pionc, root, cache = sys.argv[1:]
 env = dict(os.environ, PION_CACHE_DIR=cache)
@@ -1403,7 +1403,7 @@ DD_OUT=$("$PIONC" lint --fix --json "$DERIVE_DEL/app")
 DD_RC=$?
 set -e
 [ "$DD_RC" -eq 1 ] || fail "derive_targets_del: expected lint --fix rc 1, got $DD_RC: $DD_OUT"
-python3 - "$DD_OUT" <<'PYEOF'
+python3 -S - "$DD_OUT" <<'PYEOF'
 import json, sys
 d = json.loads(sys.argv[1])
 if d.get("fixed") != 0:
@@ -1497,7 +1497,7 @@ DI_OUT=$("$PIONC" lint --fix --json "$DERIVE_INS/app")
 DI_RC=$?
 set -e
 [ "$DI_RC" -eq 1 ] || fail "derive_targets_ins: expected lint --fix rc 1, got $DI_RC: $DI_OUT"
-python3 - "$DI_OUT" <<'PYEOF'
+python3 -S - "$DI_OUT" <<'PYEOF'
 import json, sys
 d = json.loads(sys.argv[1])
 if d.get("fixed") != 0:
@@ -1580,7 +1580,7 @@ pub fn keep() -> Int {
 }
 EOF
 DP_OUT=$("$PIONC" lint --fix --json "$DERIVE_POS/app") || fail "derive_targets_pos: lint --fix failed: $DP_OUT"
-python3 - "$DP_OUT" <<'PYEOF'
+python3 -S - "$DP_OUT" <<'PYEOF'
 import json, sys
 d = json.loads(sys.argv[1])
 if not d.get("ok") or d.get("fixed", 0) != 2:
@@ -1629,7 +1629,7 @@ pub fn swallow(r : Result[Int, String]) -> Unit {
 }
 EOF
 AF_POS_OUT=$("$PIONC" lint --json "$AF_POS") || true
-python3 - "$AF_POS_OUT" <<'PYEOF'
+python3 -S - "$AF_POS_OUT" <<'PYEOF'
 import json, sys
 d = json.loads(sys.argv[1])
 codes = {x["code"] for x in d.get("diagnostics", [])}
@@ -1674,7 +1674,7 @@ pub fn clean(xs : Array[Int], ys : Array[String], r : Result[Int, String], n : I
 }
 EOF
 AF_NEG_OUT=$("$PIONC" lint --json "$AF_NEG") || fail "af_w23_neg: lint failed: $AF_NEG_OUT"
-python3 - "$AF_NEG_OUT" <<'PYEOF'
+python3 -S - "$AF_NEG_OUT" <<'PYEOF'
 import json, sys
 d = json.loads(sys.argv[1])
 if not d.get("ok") or d.get("diagnostics"):
@@ -1694,7 +1694,7 @@ for BAD_ARGS in "--rule BOGUS" "--rule=BOGUS" "--rule" "--rule=" "--rule L_DEBUG
   BAD_RC=$?
   set -e
   [ "$BAD_RC" -ne 0 ] || fail "expected non-zero rc for pionc lint $BAD_ARGS: $BAD_OUT"
-  python3 - "$BAD_OUT" "$BAD_ARGS" <<'PYEOF'
+  python3 -S - "$BAD_OUT" "$BAD_ARGS" <<'PYEOF'
 import json, sys
 d = json.loads(sys.argv[1])
 assert d.get("ok") is False, f"{sys.argv[2]}: expected ok=false JSON, got {d}"
@@ -1717,7 +1717,7 @@ set -e
 [ "$BARE_RULE_RC" -ne 0 ] || fail "expected non-zero rc for trailing bare --rule: $BARE_RULE_OUT"
 [ "$SWALLOW_FIX_RC" -ne 0 ] || fail "expected non-zero rc for --rule --fix --json: $SWALLOW_FIX_OUT"
 [ "$BAD_FIX_RC" -ne 0 ] || fail "expected non-zero rc for --fix --rule BOGUS: $BAD_FIX_OUT"
-python3 - "$BAD_SPACE_OUT" "$SWALLOW_JSON_OUT" "$BARE_RULE_OUT" "$SWALLOW_FIX_OUT" "$BAD_FIX_OUT" <<'PYEOF'
+python3 -S - "$BAD_SPACE_OUT" "$SWALLOW_JSON_OUT" "$BARE_RULE_OUT" "$SWALLOW_FIX_OUT" "$BAD_FIX_OUT" <<'PYEOF'
 import json, sys
 assert json.loads(sys.argv[1]).get("ok") is False, sys.argv[1]
 for raw in sys.argv[2:4]:
@@ -1773,7 +1773,7 @@ DA_DEF_OUT="$("$PIONC" lint --json "$DA_OPT")"
 DA_DEF_RC=$?
 set -e
 [ "$DA_DEF_RC" -eq 1 ] || fail "da_opt default lint expected rc=1 (L_UNUSED_MUT): $DA_DEF_OUT"
-python3 - "$DA_DEF_OUT" <<'PYEOF'
+python3 -S - "$DA_DEF_OUT" <<'PYEOF'
 import json, sys
 d = json.loads(sys.argv[1])
 codes = [x["code"] for x in d.get("diagnostics", [])]
@@ -1785,7 +1785,7 @@ DA_FIX_OUT="$("$PIONC" lint --fix --json --rule L_DEBUG_ASSERT_IN_TEST --rule=L_
 DA_FIX_RC=$?
 set -e
 [ "$DA_FIX_RC" -eq 1 ] || fail "da_opt --fix expected rc=1 with remaining diagnostics: $DA_FIX_OUT"
-python3 - "$DA_FIX_OUT" <<'PYEOF'
+python3 -S - "$DA_FIX_OUT" <<'PYEOF'
 import json, sys
 d = json.loads(sys.argv[1])
 assert d.get("fixed") == 1, f"expected fixed=1 (L_UNUSED_MUT only), got {d}"
@@ -1807,7 +1807,7 @@ DA_FIX2_OUT="$("$PIONC" lint --fix --json --rule L_DEBUG_ASSERT_IN_TEST "$DA_OPT
 DA_FIX2_RC=$?
 set -e
 [ "$DA_FIX2_RC" -eq 1 ] || fail "da_opt second --fix expected rc=1: $DA_FIX2_OUT"
-python3 - "$DA_FIX2_OUT" <<'PYEOF'
+python3 -S - "$DA_FIX2_OUT" <<'PYEOF'
 import json, sys
 d = json.loads(sys.argv[1])
 assert d.get("fixed") == 0 and d.get("files") == [] and len(d.get("diagnostics", [])) == 4, d
@@ -1854,7 +1854,7 @@ DA_DIR_OUT="$("$PIONC" lint --fix --json --rule L_DEBUG_ASSERT_IN_TEST "$DA_DIR"
 DA_DIR_RC=$?
 set -e
 [ "$DA_DIR_RC" -eq 1 ] || fail "da_dir expected rc=1: $DA_DIR_OUT"
-python3 - "$DA_DIR_OUT" <<'PYEOF'
+python3 -S - "$DA_DIR_OUT" <<'PYEOF'
 import json, sys
 d = json.loads(sys.argv[1])
 assert d.get("fixed") == 0 and d.get("files") == [], d
@@ -1903,7 +1903,7 @@ DA_WS_OUT="$("$PIONC" lint --workspace --json --rule L_DEBUG_ASSERT_IN_TEST "$DA
 DA_WS_RC=$?
 set -e
 [ "$DA_WS_RC" -eq 1 ] || fail "da_ws expected rc=1: $DA_WS_OUT"
-python3 - "$DA_WS_OUT" <<'PYEOF'
+python3 -S - "$DA_WS_OUT" <<'PYEOF'
 import json, sys
 d = json.loads(sys.argv[1])
 diags = d.get("diagnostics", [])
@@ -1934,7 +1934,7 @@ DA_DIR_POS_OUT="$("$PIONC" lint --json --rule L_DEBUG_ASSERT_IN_TEST "$DA_DIR_PO
 DA_DIR_POS_RC=$?
 set -e
 [ "$DA_DIR_POS_RC" -eq 1 ] || fail "da_dir_plain expected rc=1: $DA_DIR_POS_OUT"
-python3 - "$DA_DIR_POS_OUT" <<'PYEOF'
+python3 -S - "$DA_DIR_POS_OUT" <<'PYEOF'
 import json, sys
 d = json.loads(sys.argv[1])
 diags = d.get("diagnostics", [])
@@ -1960,7 +1960,7 @@ test "valid test before race" {
   debug_assert(f(1) == 2, "ok")
 }
 EOF
-python3 - "$PIONC" "$DA_LOCK_DIR" "$DA_LOCK_CACHE" <<'PYEOF'
+python3 -S - "$PIONC" "$DA_LOCK_DIR" "$DA_LOCK_CACHE" <<'PYEOF'
 import fcntl, json, os, subprocess, sys, time
 
 pionc, pkg_dir, cache_dir = sys.argv[1], sys.argv[2], sys.argv[3]

@@ -277,7 +277,7 @@ expect_bypass s5_sibling "$SB"
 # A universal (fat) header whose slice is no archive (e.g. a dylib).
 FT="$TMP_DIR/fat"
 mkdir -p "$FT"
-python3 - "$FT/liblpx.a" <<'EOF'
+python3 -S - "$FT/liblpx.a" <<'EOF'
 import struct, sys
 body = b"\xcf\xfa\xed\xfe" + b"\0" * 60
 hdr = struct.pack(">II", 0xCAFEBABE, 1) + struct.pack(">IIIII", 0x0100000C, 0, 4096, len(body), 12)
@@ -334,7 +334,7 @@ fi
 # real `/` index): the linker may still take it through the index.
 IX="$TMP_DIR/index_member"
 mkdir -p "$IX"
-python3 - "$TMP_DIR/lpx_7.o" "$IX/liblpx.a" <<'EOF'
+python3 -S - "$TMP_DIR/lpx_7.o" "$IX/liblpx.a" <<'EOF'
 import sys
 obj = open(sys.argv[1], "rb").read()
 def member(name, data):
@@ -395,7 +395,7 @@ ar rcs "$OC/liblpx.a" "$TMP_DIR/lpx_odd.o"
 # ar_edit <src.a> <dst.a> <junk|nopad|badpad>: prints `ok`, or `skip` when
 # the last member is even (an archiver that pads members itself)
 ar_edit() {
-  python3 - "$1" "$2" "$3" <<'PYEOF'
+  python3 -S - "$1" "$2" "$3" <<'PYEOF'
 import sys
 b = bytearray(open(sys.argv[1], "rb").read())
 pos, last = 8, None

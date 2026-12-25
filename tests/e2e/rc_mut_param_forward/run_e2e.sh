@@ -37,7 +37,7 @@ for MODE in dev release; do
   FLAG=""
   [ "$MODE" = "release" ] && FLAG="--release"
   "$PIONC" build $FLAG --emit-ssa "$TMP_DIR/fwd_$MODE.ssa" -o "$TMP_DIR/fwd_$MODE" "$FWD"
-  python3 - "$TMP_DIR/fwd_$MODE.ssa" "$MODE" <<'PY'
+  python3 -S - "$TMP_DIR/fwd_$MODE.ssa" "$MODE" <<'PY'
 import re, sys
 fn = None
 cnt = {}
@@ -79,7 +79,7 @@ if [ -f "$ROOT_DIR/out/libpionrt_prof.a" ] || [ -n "${PION_RT_PROF_LIB:-}" ]; th
   for N in 1000 2000; do
     env -u PION_RT_LIB "$PIONC" run --profile=rc --profile-out "$TMP_DIR/prof_$N.json" "$FWD" -- "$N" >/dev/null
   done
-  python3 - "$TMP_DIR/prof_1000.json" "$TMP_DIR/prof_2000.json" <<'PY'
+  python3 -S - "$TMP_DIR/prof_1000.json" "$TMP_DIR/prof_2000.json" <<'PY'
 import json, sys
 a = json.load(open(sys.argv[1]))["rc"]
 b = json.load(open(sys.argv[2]))["rc"]

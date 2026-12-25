@@ -66,7 +66,7 @@ shard_has() {
 if shard_has 0; then
 echo "=== Wave J1 E2E [1/3]: 2,500-term && with is-bindings + short-circuit (Native + Wasm32) ==="
 mkdir -p "$TMP_DIR/and_sc" "$TMP_DIR/cas_and"
-python3 - "$TMP_DIR/and_sc/main.pion" <<'PY'
+python3 -S - "$TMP_DIR/and_sc/main.pion" <<'PY'
 import sys
 lines = [
     "fn bump(cnt : Array[Int], res : Bool) -> Bool {",
@@ -110,7 +110,7 @@ fi
 
 # Regression: loop control (`guard ... else { break }`, expression `continue`, value `break` + RC + shadowed `Some`),
 # 70-term shadowing/else-isolation/side-effect/RC-mid-fail, and 200-`is` Wasm32 `--release` (`wasm-opt` O(1) depth)
-python3 - "$TMP_DIR/and_sc/loop_ctrl.pion" "$TMP_DIR/and_sc/is200.pion" <<'PY'
+python3 -S - "$TMP_DIR/and_sc/loop_ctrl.pion" "$TMP_DIR/and_sc/is200.pion" <<'PY'
 import sys
 
 def pad_cond(var, n):
@@ -4563,7 +4563,7 @@ fi
 if shard_has 26; then
 echo "=== Wave J1 E2E [27/27]: R26 unified @field::, #fret, #fieldw/#fieldp & #cfspread (all 16 Opus probes + 5 Astra blockers) ==="
 # Run all 16 Opus probes (cycle + 2-file cold 7 -> hot 9)
-python3 - "$TMP_DIR/r26_opus" <<'PYEOF'
+python3 -S - "$TMP_DIR/r26_opus" <<'PYEOF'
 import os, sys
 out = sys.argv[1]
 HOLDER = "struct Holder { mut run : () -> Int }\nfn zero() -> Int { 0 }\n"
@@ -7414,7 +7414,7 @@ PION_CACHE_DIR="$TMP_DIR/cas_r49_ep_rel" "$PIONC" build --release -o "$TMP_DIR/r
 test "$("$TMP_DIR/r49_ep_rel_b")" = "10:2"
 
 # 48f: Astra B4 — hot-loop 2,500-term left-associative integer `+` chain (iterative qbe_bounded_format_parts)
-python3 - <<PYEOF > "$TMP_DIR/r49_sum/main.pion"
+python3 -S - <<PYEOF > "$TMP_DIR/r49_sum/main.pion"
 terms = " + ".join(["1"] * 2500)
 print("pub fn main(world : World) -> Unit {")
 print("  let mut acc = 0")

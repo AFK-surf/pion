@@ -80,7 +80,7 @@ case "$OS" in
     ;;
 esac
 
-python3 - "$MODE" "$CC_BIN" "$DEFTGT" "$QBE_DIR" "$OUT_DIR" "$ROOT_DIR/scripts/build-qbe-san.sh" <<'PYEOF'
+python3 -S - "$MODE" "$CC_BIN" "$DEFTGT" "$QBE_DIR" "$OUT_DIR" "$ROOT_DIR/scripts/build-qbe-san.sh" <<'PYEOF'
 import hashlib, os, platform, shutil, subprocess, sys, time
 from concurrent.futures import ThreadPoolExecutor
 

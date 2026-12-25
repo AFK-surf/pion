@@ -27,7 +27,7 @@ case "$PIONC" in
   *) PIONC="$(CDPATH= cd -- "$(dirname -- "$PIONC")" && pwd)/$(basename -- "$PIONC")" ;;
 esac
 HERE="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
-PATCH="python3 $HERE/patch.py"
+PATCH="python3 -S $HERE/patch.py"
 
 fail() {
   echo "FAIL (cas_semantic_fp): $*" >&2
@@ -177,7 +177,7 @@ need() { has "$1" "$2" || fail "$1: expected '$2' in: $(cat "$TMP_DIR/out_$1/tra
 never() { ! has "$1" "$2" || fail "$1: unexpected '$2' in: $(cat "$TMP_DIR/out_$1/trace")"; }
 # units <label> hit|miss: all solo units hit (no miss) or all miss (no hit).
 units() {
-  python3 -c 'import json,sys; c=json.load(open(sys.argv[1]))["cas"]; w=sys.argv[2]
+  python3 -S -c 'import json,sys; c=json.load(open(sys.argv[1]))["cas"]; w=sys.argv[2]
 ok = c["miss"] == 0 and c["hit"] > 0 if w == "hit" else c["hit"] == 0 and c["miss"] > 0
 sys.exit(0 if ok else 1)' "$TMP_DIR/out_$1/solo.diag.json" "$2" ||
     fail "$1: solo units should all $2: $(cat "$TMP_DIR/out_$1/solo.diag.json")"
@@ -565,7 +565,7 @@ echo "(11) two Android NDK clangs for one target: C objects keyed on the resolve
 D_A="$(PION_QBE="$QBE" PION_RT_LIB="$RT" "$PIONC" doctor --json)"
 D_B="$(PION_QBE="$T/qbe_b" PION_RT_LIB="$T/libpionrt.a" "$T/pionc_b" doctor --json)"
 D_C="$(PION_QBE="$QBE" PION_RT_LIB="$RT" "$T/pionc_c" doctor --json)"
-fp() { printf '%s' "$1" | python3 -c 'import json,sys; print(json.load(sys.stdin)["cache_fp"][sys.argv[1]])' "$2"; }
+fp() { printf '%s' "$1" | python3 -S -c 'import json,sys; print(json.load(sys.stdin)["cache_fp"][sys.argv[1]])' "$2"; }
 [ "$(fp "$D_A" mode)" = "semantic" ] || fail "doctor A not semantic: $D_A"
 [ "$(fp "$D_A" front)" = "$(fp "$D_B" front)" ] || fail "front differs between images"
 [ "$(fp "$D_A" host)" != "$(fp "$D_B" host)" ] || fail "host equal between images"

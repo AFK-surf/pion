@@ -104,7 +104,7 @@ expect_fail() {
 }
 
 echo "=== P121 [1/3]: high fan-out mut callable slots (front_slot_seen) ==="
-python3 -E "$DIR/gen_fanout.py" fanout "$TMP_DIR/fan"
+python3 -SE "$DIR/gen_fanout.py" fanout "$TMP_DIR/fan"
 NCALL=$(grep -c '^  install_[0-9]*(mut f' "$TMP_DIR/fan/b.pion")
 NROW=$(wc -l < "$TMP_DIR/fan/links.txt" | tr -d ' ')
 [ "$NCALL" -eq 192 ] && [ "$NROW" -eq 48 ] || fail "fan-out generator: $NCALL calls / $NROW distinct rows, want 192 / 48"
@@ -286,16 +286,16 @@ build_pkg loops "$TMP_DIR/loops/a.pion" "$TMP_DIR/loops/b.pion"
 expect_out loops "9,10,11,15,19"
 
 for kind in while while_is cfor range for_in; do
-  python3 -E "$DIR/gen_fanout.py" cslots "$TMP_DIR/cs_${kind}5" "$kind" 5
+  python3 -SE "$DIR/gen_fanout.py" cslots "$TMP_DIR/cs_${kind}5" "$kind" 5
   build_pkg "cs_${kind}5" "$TMP_DIR/cs_${kind}5/a.pion" "$TMP_DIR/cs_${kind}5/b.pion"
   expect_out "cs_${kind}5" "$(cat "$TMP_DIR/cs_${kind}5/expect.txt")"
 done
 for n in 40 63 70; do
-  python3 -E "$DIR/gen_fanout.py" cslots "$TMP_DIR/cs_while$n" while "$n"
+  python3 -SE "$DIR/gen_fanout.py" cslots "$TMP_DIR/cs_while$n" while "$n"
   build_pkg "cs_while$n" "$TMP_DIR/cs_while$n/a.pion" "$TMP_DIR/cs_while$n/b.pion"
   expect_out "cs_while$n" "$(cat "$TMP_DIR/cs_while$n/expect.txt")"
 done
-python3 -E "$DIR/gen_fanout.py" rotate "$TMP_DIR/rot70" 70
+python3 -SE "$DIR/gen_fanout.py" rotate "$TMP_DIR/rot70" 70
 build_pkg rot70 "$TMP_DIR/rot70/a.pion" "$TMP_DIR/rot70/b.pion"
 expect_out rot70 "$(cat "$TMP_DIR/rot70/expect.txt")"
 

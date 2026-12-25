@@ -128,7 +128,7 @@ fi
 # Write verified baseline snapshot.
 SNAP="$TMP_DIR/reach-base.json"
 PION_CACHE_DIR="$CAS_DIR" "$PIONC" test --write-reach "$SNAP" "$WS" >/dev/null
-python3 -I - "$SNAP" <<'PY'
+python3 -SI - "$SNAP" <<'PY'
 import json, sys
 d = json.load(open(sys.argv[1]))
 assert d["format"] == "reach-snap-v1", d
@@ -154,7 +154,7 @@ rm -f "$WS/app_pkg/fail_tmp_test.pion"
 PION_CACHE_DIR="$CAS_DIR" "$PIONC" test --write-reach "$SNAP" "$WS" >/dev/null
 
 echo "=== Rolling reach snapshots: single package and workspace ==="
-python3 -I - "$PIONC" "$TMP_DIR" <<'PY'
+python3 -SI - "$PIONC" "$TMP_DIR" <<'PY'
 import json, os, subprocess, sys
 from pathlib import Path
 
@@ -275,7 +275,7 @@ test "stable" { if 1 != 1 { panic("bad") } }
 PY
 
 echo "=== Unwritten snapshots: full report, exit 4 only when tests and preparation passed ==="
-python3 -I - "$PIONC" "$TMP_DIR" <<'PY'
+python3 -SI - "$PIONC" "$TMP_DIR" <<'PY'
 import json, os, subprocess, sys
 from pathlib import Path
 
@@ -422,7 +422,7 @@ for f in "$CAS_DIR/testbin/"*; do
   esac
 done
 ZERO_JSON="$(PION_CACHE_DIR="$CAS_DIR" "$PIONC" test --affected-from "$SNAP" --explain --json "$WS")"
-python3 -I - "$ZERO_JSON" <<'PY'
+python3 -SI - "$ZERO_JSON" <<'PY'
 import json, sys
 d = json.loads(sys.argv[1])
 assert d["ok"] is True, d
@@ -439,7 +439,7 @@ LINKED_BINS="$(find "$CAS_DIR/testbin" -maxdepth 1 -type f ! -name '*.o' ! -name
 
 # --no-run --affected-from --json builds binaries and reports selected: [] + top-level selection.
 NORUN_JSON="$(PION_CACHE_DIR="$CAS_DIR" "$PIONC" test --no-run --affected-from "$SNAP" --json "$WS")"
-python3 -I - "$NORUN_JSON" <<'PY'
+python3 -SI - "$NORUN_JSON" <<'PY'
 import json, sys
 d = json.loads(sys.argv[1])
 assert d["ok"] is True and d["no_run"] is True, d
@@ -452,7 +452,7 @@ PY
 # --filter "" matches all; non-empty non-matching --filter yields 0 candidates even on fallback.
 FLT_EMPTY_JSON="$(PION_CACHE_DIR="$CAS_DIR" "$PIONC" test --affected-from "$TMP_DIR/missing.json" --filter "" --json "$WS/app_pkg")"
 FLT_NONE_JSON="$(PION_CACHE_DIR="$CAS_DIR" "$PIONC" test --affected-from "$TMP_DIR/missing.json" --filter "no_such_test_xyz" --json "$WS/app_pkg")"
-python3 -I - "$FLT_EMPTY_JSON" "$FLT_NONE_JSON" <<'PY'
+python3 -SI - "$FLT_EMPTY_JSON" "$FLT_NONE_JSON" <<'PY'
 import json, sys
 d1 = json.loads(sys.argv[1])
 d2 = json.loads(sys.argv[2])
@@ -477,7 +477,7 @@ test "dep_add" {
 }
 EOF
 CHG_JSON="$(PION_CACHE_DIR="$CAS_DIR" "$PIONC" test --affected-from "$SNAP" --explain --json "$WS")"
-python3 -I - "$CHG_JSON" <<'PY'
+python3 -SI - "$CHG_JSON" <<'PY'
 import json, sys
 d = json.loads(sys.argv[1])
 assert d["ok"] is True and d["passed"] == 2 and d["failed"] == 0, d
@@ -492,7 +492,7 @@ PY
 SNAP_P="$TMP_DIR/snap_dep_only.json"
 PION_CACHE_DIR="$CAS_DIR" "$PIONC" test -p dep_lib --write-reach "$SNAP_P" "$WS" >/dev/null
 PMISS_JSON="$(PION_CACHE_DIR="$CAS_DIR" "$PIONC" test --affected-from "$SNAP_P" --json "$WS")"
-python3 -I - "$PMISS_JSON" <<'PY'
+python3 -SI - "$PMISS_JSON" <<'PY'
 import json, sys
 d = json.loads(sys.argv[1])
 by_pkg = {p["package"]: p for p in d["selection"]["packages"]}
@@ -505,7 +505,7 @@ SNAP_UNV="$TMP_DIR/snap_unv.json"
 PION_CACHE_DIR="$CAS_DIR" "$PIONC" test --no-run --write-reach "$SNAP_UNV" "$WS" >/dev/null
 UNV_BLK="$(PION_CACHE_DIR="$CAS_DIR" "$PIONC" test --affected-from "$SNAP_UNV" --json "$WS/dep_lib")"
 UNV_OK="$(PION_CACHE_DIR="$CAS_DIR" "$PIONC" test --affected-from "$SNAP_UNV" --allow-unverified-baseline --json "$WS/dep_lib")"
-python3 -I - "$UNV_BLK" "$UNV_OK" <<'PY'
+python3 -SI - "$UNV_BLK" "$UNV_OK" <<'PY'
 import json, sys
 d1 = json.loads(sys.argv[1])
 d2 = json.loads(sys.argv[2])
@@ -522,7 +522,7 @@ find "$CAS_DIR" -name '*.reach' -delete
 # via SSA re-emit only (reason=reach_missing), and have ZERO CAS MISSes (zero QBE).
 REBUILD_TRACE="$TMP_DIR/rebuild_trace.err"
 REBUILD_JSON="$(PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_DIR" "$PIONC" test --affected-from "$SNAP" --json "$WS" 2>"$REBUILD_TRACE")"
-python3 -I - "$REBUILD_JSON" <<'PY'
+python3 -SI - "$REBUILD_JSON" <<'PY'
 import json, sys
 d = json.loads(sys.argv[1])
 assert d["ok"] is True, d
@@ -571,7 +571,7 @@ EOF
 CMD_SNAP="$TMP_DIR/cmd_snap.json"
 PION_CACHE_DIR="$CAS_DIR" "$PIONC" test --write-reach "$CMD_SNAP" "$CMDAPP" >/dev/null
 # Mutate ONLY CLI output string in main.pion -> env_fp MUST change and fail the test.
-python3 -I - "$CMDAPP/main.pion" <<'PY'
+python3 -SI - "$CMDAPP/main.pion" <<'PY'
 import sys
 p = sys.argv[1]
 txt = open(p).read()
@@ -581,7 +581,7 @@ open(p, "w").write(new_txt)
 PY
 CMD_RC=0
 CMD_OUT="$(PION_CACHE_DIR="$CAS_DIR" "$PIONC" test --affected-from "$CMD_SNAP" --json "$CMDAPP")" || CMD_RC=$?
-python3 -I - "$CMD_OUT" "$CMD_RC" <<'PY'
+python3 -SI - "$CMD_OUT" "$CMD_RC" <<'PY'
 import json, sys
 d = json.loads(sys.argv[1])
 assert int(sys.argv[2]) != 0, (d, sys.argv[2])
@@ -655,7 +655,7 @@ version = "0.1.0"
 flags = ["-Wl,--no-as-needed"]
 EOF
 NAT_ISO="$(PION_CACHE_DIR="$CAS_DIR" "$PIONC" test --affected-from "$NAT_SNAP" --json "$NAT/app_c")"
-python3 -I - "$NAT_ISO" <<'PY'
+python3 -SI - "$NAT_ISO" <<'PY'
 import json, sys
 d = json.loads(sys.argv[1])
 p = d["selection"]["packages"][0]
@@ -663,7 +663,7 @@ assert p["fallback_reason"] is None and p["selected"] == 0, p
 PY
 
 # (b) Edit ONLY other_fn -> ONLY t_other selected (NOT t_cb!).
-python3 -I - "$NAT/app_c/main.pion" <<'PY'
+python3 -SI - "$NAT/app_c/main.pion" <<'PY'
 import sys
 p = sys.argv[1]
 txt = open(p).read()
@@ -672,7 +672,7 @@ assert new_txt != txt
 open(p, "w").write(new_txt)
 PY
 NAT_ONE="$(PION_CACHE_DIR="$CAS_DIR" "$PIONC" test --affected-from "$NAT_SNAP" --explain --json "$NAT/app_c")"
-python3 -I - "$NAT_ONE" <<'PY'
+python3 -SI - "$NAT_ONE" <<'PY'
 import json, sys
 d = json.loads(sys.argv[1])
 p = d["selection"]["packages"][0]
@@ -682,7 +682,7 @@ PY
 
 # (c) Edit pub extern "C" fn pion_c_cb (C .o unchanged) -> MUST select t_cb!
 PION_CACHE_DIR="$CAS_DIR" "$PIONC" test --write-reach "$NAT_SNAP" "$NAT/app_c" >/dev/null
-python3 -I - "$NAT/app_c/main.pion" <<'PY'
+python3 -SI - "$NAT/app_c/main.pion" <<'PY'
 import sys
 p = sys.argv[1]
 txt = open(p).read()
@@ -691,7 +691,7 @@ assert new_txt != txt
 open(p, "w").write(new_txt)
 PY
 NAT_CB="$(PION_CACHE_DIR="$CAS_DIR" "$PIONC" test --affected-from "$NAT_SNAP" --json "$NAT/app_c")"
-python3 -I - "$NAT_CB" <<'PY'
+python3 -SI - "$NAT_CB" <<'PY'
 import json, sys
 d = json.loads(sys.argv[1])
 p = d["selection"]["packages"][0]
@@ -708,7 +708,7 @@ extern int64_t pion_c_cb(void);
 int64_t c_call_pion(void) { ${NAT_EDIT#*:*:} }
 EOF
   NAT_CCHG="$(PION_CACHE_DIR="$CAS_DIR" "$PIONC" test --affected-from "$NAT_SNAP" --json "$NAT/app_c")"
-  python3 -I - "$NAT_CCHG" "$NAT_EDIT" <<'PY'
+  python3 -SI - "$NAT_CCHG" "$NAT_EDIT" <<'PY'
 import json, sys
 d = json.loads(sys.argv[1])
 reason, selected, _ = sys.argv[2].split(":", 2)
@@ -724,7 +724,7 @@ cat >> "$NAT/app_c/pion.toml" <<EOF
 flags = ["@$NAT/app_c/extra.rsp"]
 EOF
 NAT_RSP="$(PION_CACHE_DIR="$CAS_DIR" "$PIONC" test --affected-from "$NAT_SNAP" --json "$NAT/app_c")"
-python3 -I - "$NAT_RSP" <<'PY'
+python3 -SI - "$NAT_RSP" <<'PY'
 import json, sys
 d = json.loads(sys.argv[1])
 p = d["selection"]["packages"][0]
@@ -746,7 +746,7 @@ search_paths = ["."]
 libs = ["m"]
 EOF
 NAT_SP="$(PION_CACHE_DIR="$CAS_DIR" "$PIONC" test --affected-from "$NAT_SNAP" --json "$NAT/app_c")"
-python3 -I - "$NAT_SP" <<'PY'
+python3 -SI - "$NAT_SP" <<'PY'
 import json, sys
 d = json.loads(sys.argv[1])
 p = d["selection"]["packages"][0]
@@ -831,7 +831,7 @@ test "depc_t" { if dep_val() != 7 { panic("bad") } }
 EOF
 NAT_DATA_RC=0
 NAT_DATA="$(PION_CACHE_DIR="$CAS_DIR" "$PIONC" test --affected-from "$NAT_SNAP" --json "$NAT/app_c")" || NAT_DATA_RC=$?
-python3 -I - "$NAT_DATA" "$NAT_DATA_RC" <<'PY'
+python3 -SI - "$NAT_DATA" "$NAT_DATA_RC" <<'PY'
 import json, sys
 d = json.loads(sys.argv[1])
 assert int(sys.argv[2]) != 0, d
@@ -858,7 +858,7 @@ nat_case() {
 }
 # nat_check <expected rc: 0|nonzero> <expected selected> <expected why names, comma-separated>
 nat_check() {
-  python3 -I - "$NAT_CASE" "$NAT_CASE_RC" "$1" "$2" "$3" <<'PY'
+  python3 -SI - "$NAT_CASE" "$NAT_CASE_RC" "$1" "$2" "$3" <<'PY'
 import json, sys
 d = json.loads(sys.argv[1])
 rc, want_rc, want_sel, want_why = int(sys.argv[2]), sys.argv[3], int(sys.argv[4]), sys.argv[5]
@@ -1139,7 +1139,7 @@ extern "C" fn arc_ans() -> Int64 = "arc_ans"
 test "answer" { if (unsafe { arc_ans() }) != 42L { panic("unexpected answer") } }
 EOF
 # Writing a verified snapshot for an incomplete-link package must fail-closed; test --affected-from against a synthetic verified baseline
-python3 -I - "$TMP_DIR/reg_arc_base.json" <<'PY'
+python3 -SI - "$TMP_DIR/reg_arc_base.json" <<'PY'
 import json, sys
 with open(sys.argv[1], "w") as f:
     json.dump({
@@ -1164,7 +1164,7 @@ rm -f "$ARC_DIR/libarc.a"
 ar rcs "$ARC_DIR/libarc.a" "$ARC_DIR/v2.o"
 ARC_RC=0
 ARC_OUT="$(PION_CACHE_DIR="$ARC_CAS" "$PIONC" test --affected-from "$TMP_DIR/reg_arc_base.json" --json "$ARC_DIR")" || ARC_RC=$?
-python3 -I - "$ARC_OUT" "$ARC_RC" <<'PY'
+python3 -SI - "$ARC_OUT" "$ARC_RC" <<'PY'
 import json, sys
 d = json.loads(sys.argv[1])
 assert int(sys.argv[2]) != 0, d
@@ -1192,7 +1192,7 @@ done
 TWINS_SNAP="$TMP_DIR/twins_snap.json"
 PION_CACHE_DIR="$TWINS_CAS" "$PIONC" test --write-reach "$TWINS_SNAP" "$TWINS/dir1" "$TWINS/dir2" >/dev/null
 TWINS_OUT="$(PION_CACHE_DIR="$TWINS_CAS" "$PIONC" test --affected-from "$TWINS_SNAP" --json "$TWINS/dir1" "$TWINS/dir2")"
-python3 -I - "$TWINS_SNAP" "$TWINS_OUT" <<'PY'
+python3 -SI - "$TWINS_SNAP" "$TWINS_OUT" <<'PY'
 import json, sys
 snap = json.load(open(sys.argv[1]))
 sids = [p["stable_id"] for p in snap["packages"]]
@@ -1237,7 +1237,7 @@ EOF
     echo "FAIL: --write-reach accepted implicit linker script -Wl,inputs.ld" >&2
     exit 1
   fi
-  python3 -I - "$LDS_SNAP" <<'PY'
+  python3 -SI - "$LDS_SNAP" <<'PY'
 import json, sys
 with open(sys.argv[1], "w") as f:
     json.dump({
@@ -1261,7 +1261,7 @@ EOF
   ar rcs "$LDS_DIR/liblds.a" "$LDS_DIR/v2.o"
   LDS_RC=0
   LDS_OUT="$(cd "$LDS_DIR" && PION_CACHE_DIR="$LDS_CAS" "$PIONC" test --affected-from "$LDS_SNAP" --json "$LDS_DIR")" || LDS_RC=$?
-  python3 -I - "$LDS_OUT" "$LDS_RC" <<'PY'
+  python3 -SI - "$LDS_OUT" "$LDS_RC" <<'PY'
 import json, sys
 d = json.loads(sys.argv[1])
 assert int(sys.argv[2]) != 0, d
@@ -1307,7 +1307,7 @@ NC_SNAP="$TMP_DIR/nc_race_target.json"
 rm -f "$NC_SNAP"
 NC_RC=0
 NC_OUT="$(REG_NC_SNAP="$NC_SNAP" PION_CACHE_DIR="$NC_CAS" "$PIONC" test --write-reach "$NC_SNAP" --json "$NC_DIR")" || NC_RC=$?
-python3 -I - "$NC_OUT" "$NC_RC" "$NC_SNAP" <<'PY'
+python3 -SI - "$NC_OUT" "$NC_RC" "$NC_SNAP" <<'PY'
 import json, sys
 d = json.loads(sys.argv[1])
 assert int(sys.argv[2]) == 4 and d["ok"] is False and d["passed"] == 1 and d["failed"] == 0, d
@@ -1346,7 +1346,7 @@ EOF
     echo "FAIL: --write-reach accepted [link].objects linker script libexample.so" >&2
     exit 1
   fi
-  python3 -I - "$OBJ_SCR_SNAP" <<'PY'
+  python3 -SI - "$OBJ_SCR_SNAP" <<'PY'
 import json, sys
 with open(sys.argv[1], "w") as f:
     json.dump({
@@ -1370,7 +1370,7 @@ EOF
   ar rcs "$OBJ_SCR/libreal.a" "$OBJ_SCR/v2.o"
   OBJ_SCR_RC=0
   OBJ_SCR_OUT="$(PION_CACHE_DIR="$OBJ_SCR_CAS" "$PIONC" test --affected-from "$OBJ_SCR_SNAP" --json "$OBJ_SCR")" || OBJ_SCR_RC=$?
-  python3 -I - "$OBJ_SCR_OUT" "$OBJ_SCR_RC" <<'PY'
+  python3 -SI - "$OBJ_SCR_OUT" "$OBJ_SCR_RC" <<'PY'
 import json, sys
 d = json.loads(sys.argv[1])
 assert int(sys.argv[2]) != 0, d
@@ -1407,7 +1407,7 @@ EOF
     echo "FAIL: --write-reach accepted [link].objects thin archive libthin.a" >&2
     exit 1
   fi
-  python3 -I - "$OBJ_THIN_SNAP" <<'PY'
+  python3 -SI - "$OBJ_THIN_SNAP" <<'PY'
 import json, sys
 with open(sys.argv[1], "w") as f:
     json.dump({
@@ -1429,7 +1429,7 @@ EOF
   cc -c "$OBJ_THIN/member.c" -o "$OBJ_THIN/member.o"
   OBJ_THIN_RC=0
   OBJ_THIN_OUT="$(PION_CACHE_DIR="$OBJ_THIN_CAS" "$PIONC" test --affected-from "$OBJ_THIN_SNAP" --json "$OBJ_THIN")" || OBJ_THIN_RC=$?
-  python3 -I - "$OBJ_THIN_OUT" "$OBJ_THIN_RC" <<'PY'
+  python3 -SI - "$OBJ_THIN_OUT" "$OBJ_THIN_RC" <<'PY'
 import json, sys
 d = json.loads(sys.argv[1])
 assert int(sys.argv[2]) != 0, d
@@ -1472,7 +1472,7 @@ EOF
 done
 OBJ_OK_SNAP="$TMP_DIR/reg_obj_ok_base.json"
 PION_CACHE_DIR="$OBJ_OK_CAS" "$PIONC" test --write-reach "$OBJ_OK_SNAP" "$OBJ_OK_A" >/dev/null
-python3 -I - "$OBJ_OK_SNAP" <<'PY'
+python3 -SI - "$OBJ_OK_SNAP" <<'PY'
 import json, sys
 s = json.load(open(sys.argv[1]))
 assert s["verified"] is True, s
@@ -1480,7 +1480,7 @@ assert len(s["packages"]) == 1 and len(s["packages"][0]["tests"]) == 2, s
 PY
 # Run from a different checkout path: env_fp must match and skip both unchanged tests.
 OBJ_OK_HIT="$(PION_CACHE_DIR="$OBJ_OK_CAS" "$PIONC" test --affected-from "$OBJ_OK_SNAP" --json "$OBJ_OK_B")"
-python3 -I - "$OBJ_OK_HIT" <<'PY'
+python3 -SI - "$OBJ_OK_HIT" <<'PY'
 import json, sys
 d = json.loads(sys.argv[1])
 assert d["ok"] is True and d["failed"] == 0, d
@@ -1497,7 +1497,7 @@ rm -f "$OBJ_OK_B/libplain.a"
 ar rcs "$OBJ_OK_B/libplain.a" "$OBJ_OK_B/v2.o"
 OBJ_OK_RC=0
 OBJ_OK_CHG="$(PION_CACHE_DIR="$OBJ_OK_CAS" "$PIONC" test --affected-from "$OBJ_OK_SNAP" --json "$OBJ_OK_B")" || OBJ_OK_RC=$?
-python3 -I - "$OBJ_OK_CHG" "$OBJ_OK_RC" <<'PY'
+python3 -SI - "$OBJ_OK_CHG" "$OBJ_OK_RC" <<'PY'
 import json, sys
 d = json.loads(sys.argv[1])
 assert int(sys.argv[2]) != 0 and d["ok"] is False and d["failed"] == 1, d
@@ -1562,7 +1562,7 @@ gr_test() { # gr_test <label> <expected fallback_reason or none> <expected selec
   gr_rc=0
   PION_GIT_CACHE_DIR="$GR/git" PION_CACHE_DIR="$GR/cas" PION_CAS_TRACE=1 \
     "$PIONC" test --affected-from "$GR/base.json" --json "$GR_APP" > "$GR/out.json" 2> "$GR/trace" || gr_rc=$?
-  python3 -I - "$GR/out.json" "$GR/trace" "$gr_rc" "$@" <<'PY'
+  python3 -SI - "$GR/out.json" "$GR/trace" "$gr_rc" "$@" <<'PY'
 import json, sys
 out, trace, rc, label, reason, selected, failed = sys.argv[1:]
 d = json.load(open(out))
@@ -1604,7 +1604,7 @@ esac
 AF_REQ_JSON_RC=0
 AF_REQ_JSON="$(PION_CACHE_DIR="$CAS_DIR" "$PIONC" test --always-filter "app_mul" --json "$WS" 2>&1)" || AF_REQ_JSON_RC=$?
 [ "$AF_REQ_JSON_RC" -eq 1 ] || { echo "FAIL: expected exit 1 for --always-filter --json without --affected-from (got $AF_REQ_JSON_RC): $AF_REQ_JSON" >&2; exit 1; }
-python3 -I - "$AF_REQ_JSON" <<'PY'
+python3 -SI - "$AF_REQ_JSON" <<'PY'
 import json, sys
 d = json.loads(sys.argv[1])
 assert d["ok"] is False and "--always-filter requires --affected-from" in d["error"], d
@@ -1622,7 +1622,7 @@ esac
 AF_SWALLOW_JSON_RC=0
 AF_SWALLOW_JSON="$(PION_CACHE_DIR="$CAS_DIR" "$PIONC" test --affected-from "$SNAP" --always-filter --json "$WS" 2>&1)" || AF_SWALLOW_JSON_RC=$?
 [ "$AF_SWALLOW_JSON_RC" -eq 1 ] || { echo "FAIL: expected exit 1 for --always-filter --json (got $AF_SWALLOW_JSON_RC): $AF_SWALLOW_JSON" >&2; exit 1; }
-python3 -I - "$AF_SWALLOW_JSON" "$AF_VAL_MSG" <<'PY'
+python3 -SI - "$AF_SWALLOW_JSON" "$AF_VAL_MSG" <<'PY'
 import json, sys
 d = json.loads(sys.argv[1])
 assert d["ok"] is False and sys.argv[2] in d["error"], d
@@ -1640,7 +1640,7 @@ esac
 PION_CACHE_DIR="$CAS_DIR" "$PIONC" test --write-reach "$SNAP" "$WS" >/dev/null
 # '=' form accepts values starting with '-' verbatim.
 AF_DASH_JSON="$(PION_CACHE_DIR="$CAS_DIR" "$PIONC" test --affected-from "$SNAP" --always-filter=--json --explain --json "$WS")"
-python3 -I - "$AF_DASH_JSON" <<'PY'
+python3 -SI - "$AF_DASH_JSON" <<'PY'
 import json, sys
 d = json.loads(sys.argv[1])
 assert d["ok"] is True and d["total"] == 0 and d["failed"] == 0, d
@@ -1651,7 +1651,7 @@ PY
 
 # Without --always-filter, selection JSON must omit the key.
 AF_OMIT_JSON="$(PION_CACHE_DIR="$CAS_DIR" "$PIONC" test --affected-from "$SNAP" --json "$WS")"
-python3 -I - "$AF_OMIT_JSON" <<'PY'
+python3 -SI - "$AF_OMIT_JSON" <<'PY'
 import json, sys
 d = json.loads(sys.argv[1])
 for p in d["selection"]["packages"]:
@@ -1666,7 +1666,7 @@ for f in "$CAS_DIR/testbin/"*; do
   esac
 done
 AF_ONE_JSON="$(PION_CACHE_DIR="$CAS_DIR" "$PIONC" test --affected-from "$SNAP" --always-filter "app_mul" --explain --json "$WS")"
-python3 -I - "$AF_ONE_JSON" <<'PY'
+python3 -SI - "$AF_ONE_JSON" <<'PY'
 import json, sys
 d = json.loads(sys.argv[1])
 assert d["ok"] is True and d["total"] == 1 and d["passed"] == 1 and d["failed"] == 0, d
@@ -1682,7 +1682,7 @@ AF_LINKED_BINS="$(find "$CAS_DIR/testbin" -maxdepth 1 -type f ! -name '*.o' ! -n
 # Repeatable --always-filter forms union, dedup, original order; compatible with --write-reach.
 AF_SNAP_OUT="$TMP_DIR/af_out.json"
 AF_MULTI_JSON="$(PION_CACHE_DIR="$CAS_DIR" "$PIONC" test --affected-from "$SNAP" --always-filter "app_mul" --always-filter="app_add" --always-filter "mul" --write-reach "$AF_SNAP_OUT" --explain --json "$WS")"
-python3 -I - "$AF_MULTI_JSON" "$AF_SNAP_OUT" <<'PY'
+python3 -SI - "$AF_MULTI_JSON" "$AF_SNAP_OUT" <<'PY'
 import json, sys
 d = json.loads(sys.argv[1])
 assert d["ok"] is True and d["total"] == 2 and d["passed"] == 2 and d["failed"] == 0, d
@@ -1701,7 +1701,7 @@ PY
 # --always-filter interacts strictly within post---filter candidates.
 AF_FLT_MISS="$(PION_CACHE_DIR="$CAS_DIR" "$PIONC" test --affected-from "$SNAP" --filter "app_add" --always-filter "app_mul" --json "$WS/app_pkg")"
 AF_FLT_HIT="$(PION_CACHE_DIR="$CAS_DIR" "$PIONC" test --affected-from "$SNAP" --filter "app_add" --always-filter "app_add" --explain --json "$WS/app_pkg")"
-python3 -I - "$AF_FLT_MISS" "$AF_FLT_HIT" <<'PY'
+python3 -SI - "$AF_FLT_MISS" "$AF_FLT_HIT" <<'PY'
 import json, sys
 d1 = json.loads(sys.argv[1])
 d2 = json.loads(sys.argv[2])
@@ -1713,7 +1713,7 @@ assert d2["selection"]["why"] == [{"pkg": "app_pkg", "name": "app_add", "reason"
 PY
 
 echo "=== [9/9] several --affected-from baselines: each vouches alone ==="
-python3 -I - "$PIONC" "$TMP_DIR" <<'PY'
+python3 -SI - "$PIONC" "$TMP_DIR" <<'PY'
 import json, os, subprocess, sys
 from pathlib import Path
 
@@ -1809,7 +1809,7 @@ assert "baselines" not in d["selection"] and "warning" not in err, (d, err)
 PY
 
 echo "=== [10/10] a test that passed only in its isolated rerun is not in the snapshot ==="
-python3 -I - "$PIONC" "$TMP_DIR" <<'PY'
+python3 -SI - "$PIONC" "$TMP_DIR" <<'PY'
 import json, os, subprocess, sys
 from pathlib import Path
 

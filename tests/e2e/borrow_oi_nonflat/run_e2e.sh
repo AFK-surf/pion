@@ -67,7 +67,7 @@ fi
 # global allocations (identical with borrow_oi OFF vs ON); any leak increases `inuse_count`.
 if [ -f "$ROOT_DIR/out/libpionrt_prof.a" ] || [ -n "${PION_RT_PROF_LIB:-}" ]; then
   PROF_JSON="$(env -u PION_RT_LIB "$PIONC" run --profile=alloc,rc --retained --sample-rate 1 --json "$SRC")"
-  printf '%s' "$PROF_JSON" | python3 -c '
+  printf '%s' "$PROF_JSON" | python3 -S -c '
 import json, sys
 d = json.load(sys.stdin)
 m = d["managed"]
@@ -81,7 +81,7 @@ fi
 # 3. PION_J2_DISABLE=pir_borrow experimental baseline toggle (same CAS: default -> pir_borrow -> default)
 # using PION_KEEP_NATIVE_SSA=1 on real builds (no --emit-ssa bypass), plus Wasm32 parity.
 count_rc_list() {
-  python3 -c '
+  python3 -S -c '
 import sys
 inc = dec = 0
 for p in open(sys.argv[1], encoding="utf-8").read().splitlines():
@@ -94,7 +94,7 @@ print(inc, dec)
 ' "$1"
 }
 count_rc_file() {
-  python3 -c '
+  python3 -S -c '
 import sys
 s = open(sys.argv[1], "r", encoding="utf-8", errors="ignore").read()
 print(s.count("$pion_rc_inc("), s.count("$pion_rc_dec("))

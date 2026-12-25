@@ -48,7 +48,7 @@ detached_at() { # detached_at <mirror> <oid>: HEAD is detached and equals oid
 REAL_GIT=$(command -v git)
 bounded() { if command -v timeout >/dev/null 2>&1; then timeout 120 "$@"; else "$@"; fi; }
 lock_free() { # lock_free <file>: no process holds the exclusive flock on <file>
-  python3 -c 'import fcntl, sys; f = open(sys.argv[1], "a"); fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)' "$1" 2>/dev/null
+  python3 -S -c 'import fcntl, sys; f = open(sys.argv[1], "a"); fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)' "$1" 2>/dev/null
 }
 run_fail() { # run_fail <cmd...>: the command must exit exactly 1; prints its stdout
   set +e
@@ -59,7 +59,7 @@ run_fail() { # run_fail <cmd...>: the command must exit exactly 1; prints its st
   printf '%s' "$RF_OUT"
 }
 jcheck() { # jcheck <json> <python expr over d (output) and C (catalog fixture)> <what>
-  printf '%s' "$1" | CATF="${CATF:-}" python3 -c '
+  printf '%s' "$1" | CATF="${CATF:-}" python3 -S -c '
 import json, os, sys
 d = json.loads(sys.stdin.buffer.read().decode("utf-8"))
 C = json.load(open(os.environ["CATF"], encoding="utf-8")) if os.environ["CATF"] else None
@@ -200,7 +200,7 @@ mkdir -p "$W/src/cat/index"
 : > "$W/src/cat/index/.gitkeep"
 # `mylib` is installable for real (index/mylib.toml), the others only searchable.
 printf 'name = "mylib"\nversion = "1.0.0"\ngit = "%s"\ntag = "v1"\n' "$LIB_URL" > "$W/src/cat/index/mylib.toml"
-python3 - "$W/src/cat/catalog.json" <<'PY'
+python3 -S - "$W/src/cat/catalog.json" <<'PY'
 import json, sys
 pk = lambda name, cat, summary, kw, deps=(), wasm=True, wf=True: {
     "name": name, "version": "0.1.0", "tag": name + "-v0.1.0", "subdir": "packages/" + name,
@@ -319,7 +319,7 @@ expect "$OUT" '"code":"E_REGISTRY_UNREACHABLE"' "an empty registry is never cach
 # A mirror a former pionc cloned while the registry was still empty (origin
 # config + mirror refspec, unborn symbolic HEAD).
 C8="$W/cache8"
-EMPTY_KEY=$(python3 -c 'import hashlib, sys; print(hashlib.sha256(sys.argv[1].encode()).hexdigest())' "$W/empty.git")
+EMPTY_KEY=$(python3 -S -c 'import hashlib, sys; print(hashlib.sha256(sys.argv[1].encode()).hexdigest())' "$W/empty.git")
 mkdir -p "$C8/registry"
 git clone -q --mirror "$W/empty.git" "$C8/registry/$EMPTY_KEY.git" 2>/dev/null
 git --git-dir "$C8/registry/$EMPTY_KEY.git" symbolic-ref HEAD refs/heads/main
@@ -349,7 +349,7 @@ detached_at "$C8/registry/$EMPTY_KEY.git" "$EMPTY_B" || fail "the replacement mi
 # not overwrite the fast one's repair to C.
 git init -q --bare "$W/empty2.git"
 C10="$W/cache10"
-E2_KEY=$(python3 -c 'import hashlib, sys; print(hashlib.sha256(sys.argv[1].encode()).hexdigest())' "$W/empty2.git")
+E2_KEY=$(python3 -S -c 'import hashlib, sys; print(hashlib.sha256(sys.argv[1].encode()).hexdigest())' "$W/empty2.git")
 mkdir -p "$C10/registry"
 git clone -q --mirror "$W/empty2.git" "$C10/registry/$E2_KEY.git" 2>/dev/null
 git --git-dir "$C10/registry/$E2_KEY.git" symbolic-ref HEAD refs/heads/main
@@ -395,7 +395,7 @@ detached_at "$C10/registry/$E2_KEY.git" "$REPAIR_C" || fail "HEAD stays detached
 # lock: the kernel drops the lock, so the next repair proceeds and publishes C.
 git init -q --bare "$W/empty3.git"
 C11="$W/cache11"
-E3_KEY=$(python3 -c 'import hashlib, sys; print(hashlib.sha256(sys.argv[1].encode()).hexdigest())' "$W/empty3.git")
+E3_KEY=$(python3 -S -c 'import hashlib, sys; print(hashlib.sha256(sys.argv[1].encode()).hexdigest())' "$W/empty3.git")
 M11="$C11/registry/$E3_KEY.git"
 mkdir -p "$C11/registry"
 git clone -q --mirror "$W/empty3.git" "$M11" 2>/dev/null
@@ -441,7 +441,7 @@ jcheck "$OUT" 'names == ["rk"] and d["commit"] == os.environ["KILL_C"]' "the rep
 detached_at "$M11" "$KILL_C" || fail "the repaired mirror is detached at C"
 # PION_REGISTRY="" means unset: the default registry, here a pre-seeded mirror read offline.
 C6="$W/cache6"
-DEF_KEY=$(python3 -c 'import hashlib; print(hashlib.sha256(b"https://github.com/AFK-surf/pion-packages.git").hexdigest())')
+DEF_KEY=$(python3 -S -c 'import hashlib; print(hashlib.sha256(b"https://github.com/AFK-surf/pion-packages.git").hexdigest())')
 mkdir -p "$C6/registry"
 git clone -q --mirror "$W/cat.git" "$C6/registry/$DEF_KEY.git"
 OUT=$(cd "$W/src" && PION_CACHE_DIR="$C6" PION_REGISTRY= "$PIONC" search --json --offline json5)
@@ -1455,21 +1455,45 @@ def tree(root):
             else:
                 out[rel] = ("file", bool(os.stat(p).st_mode & 0o100), open(p, "rb").read())
     return out
-whole, sparse, closure = tree(sys.argv[1]), tree(sys.argv[2]), sys.argv[3:]
-want = {p: e for p, e in whole.items()
-        if e[0] == "dir" or not (p.endswith(".pion") or p.rsplit("/", 1)[-1] == "pion.toml")
-        or any(p.startswith(c + "/") for c in closure)}
-bad = sorted(p for p in set(want) | set(sparse) if want.get(p) != sparse.get(p))
-assert not bad, [(p, want.get(p), sparse.get(p)) for p in bad[:8]]
-for p in ("vendor/sub", "pk/onlypion/src", "pk/shared/flag.h", "tools/run.sh"):
-    assert p in sparse, p
+def check(whole, sparse_dir, closure):
+    sparse = tree(sparse_dir)
+    want = {p: e for p, e in whole.items()
+            if e[0] == "dir" or not (p.endswith(".pion") or p.rsplit("/", 1)[-1] == "pion.toml")
+            or any(p.startswith(c + "/") for c in closure)}
+    bad = sorted(p for p in set(want) | set(sparse) if want.get(p) != sparse.get(p))
+    assert not bad, (closure, [(p, want.get(p), sparse.get(p)) for p in bad[:8]])
+    for p in ("vendor/sub", "pk/onlypion/src", "pk/shared/flag.h", "tools/run.sh"):
+        assert p in sparse, (closure, p)
+if sys.argv[1] == "--batch":
+    whole = tree(sys.argv[2])
+    with open(sys.argv[3], "r", encoding="utf-8") as fh:
+        for line in fh:
+            line = line.rstrip("\n")
+            if not line:
+                continue
+            sparse_dir, *closure = line.split("\t")
+            check(whole, sparse_dir, closure)
+else:
+    check(tree(sys.argv[1]), sys.argv[2], sys.argv[3:])
 PY
 nat_sparse() { # nat_sparse <pkg> [<other closure dir>...]
   NAT_SP="$W/cache_$1/git/sparse/$NATREV"
   [ ! -e "$W/cache_$1/git/checkouts/$NATREV" ] || fail "$1 must stay sparse"
   grep -qx "sub:pk/$1" "$NAT_SP.ro" || fail "$1 seal missing"
   NAT_CL="pk/$1"; shift
-  python3 "$W/nat_same.py" "$W/nat_whole" "$NAT_SP" "$NAT_CL" "$@" || fail "$NAT_CL: the sparse checkout differs from the whole one"
+  if [ -n "${NAT_BATCH:-}" ]; then
+    printf '%s\t%s' "$NAT_SP" "$NAT_CL" >> "$W/nat_batch.tsv"
+    for NAT_EX in "$@"; do printf '\t%s' "$NAT_EX" >> "$W/nat_batch.tsv"; done
+    printf '\n' >> "$W/nat_batch.tsv"
+  else
+    python3 -S "$W/nat_same.py" "$W/nat_whole" "$NAT_SP" "$NAT_CL" "$@" || fail "$NAT_CL: the sparse checkout differs from the whole one"
+  fi
+}
+nat_sparse_flush() {
+  if [ -s "$W/nat_batch.tsv" ]; then
+    python3 -S "$W/nat_same.py" --batch "$W/nat_whole" "$W/nat_batch.tsv" || fail "a sparse checkout differs from the whole one"
+    : > "$W/nat_batch.tsv"
+  fi
 }
 nat_run() { # nat_run <pkg>
   nat_app "$1"
@@ -1492,12 +1516,14 @@ nat_each() { # nat_each <function> <pkg>...: four at a time
 case "$(uname -s)" in Darwin|Linux) NAT_ASM="n_incbin n_split" ;; *) NAT_ASM="" ;; esac
 NAT_RUN="n_c89 n_paste n_pragma n_macro n_walk n_chain $NAT_ASM"
 nat_each nat_run $NAT_RUN
+NAT_BATCH=1; : > "$W/nat_batch.tsv"
 for NAT in $NAT_RUN; do
   case "$NAT" in n_incbin|n_split) NAT_WANT=7 ;; *) NAT_WANT=1 ;; esac
   OUT=$(cat "$W/nat_$NAT.out")
   [ "$OUT" = "$NAT_WANT" ] || fail "$NAT expected $NAT_WANT, got: $OUT"
   nat_sparse "$NAT"
 done
+nat_sparse_flush; NAT_BATCH=""
 if command -v clang > /dev/null 2>&1; then
   for NAT_ROOT in "$W/nat_whole" "$W/cache_n_chain/git/sparse/$NATREV"; do
     clang --target=x86_64-pc-windows-msvc -w -nostdinc -I"$NAT_ROOT/pk/n_chain/inc" -E -P "$NAT_ROOT/pk/n_chain/n/f.c" > "$W/nat_chain.i" ||
@@ -1506,9 +1532,11 @@ if command -v clang > /dev/null 2>&1; then
   done
 fi
 nat_each nat_fetch $NAT_FIELDS p_plain p_libs p_link w_link_dir w_link_pion w_link_pure
+NAT_BATCH=1; : > "$W/nat_batch.tsv"
 for NAT in $NAT_FIELDS; do
   if [ "$NAT" = f_via_dep ]; then nat_sparse "$NAT" pk/n_macro; else nat_sparse "$NAT"; fi
 done
+nat_sparse_flush; NAT_BATCH=""
 for NAT in p_plain p_libs p_link; do
   [ ! -e "$W/cache_$NAT/git/checkouts/$NATREV" ] || fail "$NAT must stay sparse"
   OUT=$(ls "$W/cache_$NAT/git/sparse/$NATREV" "$W/cache_$NAT/git/sparse/$NATREV/pk" | grep -v ':$' | tr -s '\n' ' ')
@@ -1604,12 +1632,12 @@ for bad in missing empty cut garbage directory; do
     directory) mkdir "$WHY_FILE" ;;
   esac
   PION_CACHE_DIR="$W/cache_w_root" "$PIONC" fetch --json --locked --offline "$W/nat_w_root" > "$W/bad.json" || fail "fetch fails on a $bad reason file"
-  [ "$(python3 "$W/why.py" "$W/bad.json" | tr -d '\r')" = "w_root|-|-|-|unknown" ] || fail "$bad reason file: $(cat "$W/bad.json")"
+  [ "$(python3 -S "$W/why.py" "$W/bad.json" | tr -d '\r')" = "w_root|-|-|-|unknown" ] || fail "$bad reason file: $(cat "$W/bad.json")"
 done
 # One that cannot be written does not stop the checkout either.
 mkdir -p "$W/cache_why_ro/git/checkouts/$ROOTREV.why/x"
 PION_CACHE_DIR="$W/cache_why_ro" "$PIONC" fetch --json "$W/nat_w_root" > "$W/bad.json" || fail "fetch fails when it cannot write the reason"
-[ "$(python3 "$W/why.py" "$W/bad.json" | tr -d '\r')" = "w_root|-|-|-|unknown" ] || fail "unwritable reason file: $(cat "$W/bad.json")"
+[ "$(python3 -S "$W/why.py" "$W/bad.json" | tr -d '\r')" = "w_root|-|-|-|unknown" ] || fail "unwritable reason file: $(cat "$W/bad.json")"
 # `cache prune` takes the reason with its checkout, and one left without a checkout.
 C_WHY="$W/cache_w_link_pure/git/checkouts"
 [ -f "$C_WHY/$NATREV.why" ] || fail "no reason file for w_link_pure"
@@ -1731,7 +1759,7 @@ put_off() { # put_off <git's error> <what is left alone>
   done
   grep -q fetch "$W/git_sends.log" || fail "nothing was fetched: this tests nothing"
   [ "$(grep -c ls-remote "$W/git_sends.log")" = 1 ] || fail "asked again after: $1"
-  WANT=$(python3 -c 'import hashlib, sys; print(hashlib.sha256(sys.argv[1].encode()).hexdigest())' "$2")
+  WANT=$(python3 -S -c 'import hashlib, sys; print(hashlib.sha256(sys.argv[1].encode()).hexdigest())' "$2")
   [ "$(ls "$C_OLD/git/replan")" = "$WANT" ] || fail "expected only $2 to be left alone after: $1"
 }
 put_off "Operation too slow. Less than 1000 bytes/sec transferred the last 30 seconds" https://git.invalid
@@ -1829,7 +1857,7 @@ SPDUAL="$C_DUAL/git/sparse/$DUALREV"
 [ -f "$SPDUAL/packages/ext1/.gitattributes" ] || fail "dual d1 missing ext1/.gitattributes"
 python3 -c 'import sys; b=open(sys.argv[1],"rb").read(); assert b==b"#pragma once\r\n#define EXT_VAL 100\r\n", repr(b)' "$SPDUAL/packages/ext1/e1.h" \
   || fail "dual d1 ignored ext1/.gitattributes eol=crlf"
-DUAL_META_BEFORE=$(python3 -c 'import hashlib,os,stat,sys
+DUAL_META_BEFORE=$(python3 -S -c 'import hashlib,os,stat,sys
 for p in sys.argv[1:]:
   st=os.stat(p)
   print(p, st.st_ino, stat.S_IMODE(st.st_mode), hashlib.sha256(open(p,"rb").read()).hexdigest())
@@ -1863,7 +1891,7 @@ OUT=$(PION_CACHE_DIR="$C_DUAL" "$PIONC" run --locked --offline "$W/app_d2")
 [ -f "$SPDUAL/packages/ext2/.gitattributes" ] || fail "dual d2 missing ext2/.gitattributes"
 python3 -c 'import sys; b=open(sys.argv[1],"rb").read(); assert b==b"#pragma once\r\n#define EXT_VAL 200\r\n", repr(b)' "$SPDUAL/packages/ext2/e2.h" \
   || fail "dual d2 ignored ext2/.gitattributes eol=crlf"
-DUAL_META_AFTER=$(python3 -c 'import hashlib,os,stat,sys
+DUAL_META_AFTER=$(python3 -S -c 'import hashlib,os,stat,sys
 for p in sys.argv[1:]:
   st=os.stat(p)
   assert (st.st_mode & 0o222) == 0, f"expected read-only mode on {p}, got {oct(st.st_mode)}"
@@ -2113,7 +2141,7 @@ cat > "$PR_REPO/packages/p/pion.toml" <<'TOML'
 name = "p"
 version = "0.1.0"
 TOML
-python3 - "$PR_REPO/packages/p/blob.dat" <<'PY'
+python3 -S - "$PR_REPO/packages/p/blob.dat" <<'PY'
 import sys
 open(sys.argv[1], "wb").write(b"X" * 32768)
 PY
@@ -2166,7 +2194,7 @@ PION_CACHE_DIR="$C_PR" "$PIONC" fetch --locked --json "$W/pr_app1_full" >/dev/nu
 [ -d "$C_PR/git/sparse/$PR1" ] || fail "expected sparse/$PR1 before supersede prune"
 [ -d "$C_PR/git/checkouts/$PR1" ] || fail "expected checkouts/$PR1 before supersede prune"
 ST_JSON=$(PION_CACHE_DIR="$C_PR" "$PIONC" cache stats --json)
-python3 - "$ST_JSON" <<'PY'
+python3 -S - "$ST_JSON" <<'PY'
 import json, sys
 d = json.loads(sys.argv[1])
 assert d["ok"] is True
@@ -2174,7 +2202,7 @@ assert d["git_checkouts"]["bytes"] > 30000, d
 assert d["git_sparse"]["bytes"] > 30000, d
 PY
 SUP_JSON=$(PION_CACHE_DIR="$C_PR" PION_GIT_PRUNE_GRACE_MS=0 "$PIONC" cache prune --json)
-python3 - "$SUP_JSON" <<'PY'
+python3 -S - "$SUP_JSON" <<'PY'
 import json, sys
 d = json.loads(sys.argv[1])
 assert d["ok"] is True and d["git_evicted"] == 1, d
@@ -2194,9 +2222,9 @@ printf '2000\n' > "$C_LRU/git/sparse/$PR2.used"
 printf '3000\n' > "$C_LRU/git/sparse/$PR3.used"
 # Refresh PR1 via fetch with PION_GIT_LRU_TOUCH_MS=0 -> PR2 becomes oldest!
 PION_CACHE_DIR="$C_LRU" PION_GIT_LRU_TOUCH_MS=0 "$PIONC" fetch --locked --json "$W/pr_app1" >/dev/null
-FLOCK_INO_BEFORE=$(python3 -c 'import os,sys; print(os.stat(sys.argv[1]).st_ino)' "$C_LRU/git/sparse/$PR2.flock")
+FLOCK_INO_BEFORE=$(python3 -S -c 'import os,sys; print(os.stat(sys.argv[1]).st_ino)' "$C_LRU/git/sparse/$PR2.flock")
 LRU_JSON=$(PION_CACHE_DIR="$C_LRU" PION_GIT_CACHE_MAX_KB=75 PION_GIT_PRUNE_GRACE_MS=0 "$PIONC" cache prune --json)
-python3 - "$LRU_JSON" <<'PY'
+python3 -S - "$LRU_JSON" <<'PY'
 import json, sys
 d = json.loads(sys.argv[1])
 assert d["ok"] is True and d["git_evicted"] == 1, d
@@ -2205,7 +2233,7 @@ PY
 [ -d "$C_LRU/git/sparse/$PR1" ] || fail "refreshed PR1 should survive LRU prune"
 [ ! -e "$C_LRU/git/sparse/$PR2" ] || fail "oldest PR2 should be evicted by LRU prune"
 [ -d "$C_LRU/git/sparse/$PR3" ] || fail "newest PR3 should survive LRU prune"
-FLOCK_INO_AFTER=$(python3 -c 'import os,sys; print(os.stat(sys.argv[1]).st_ino)' "$C_LRU/git/sparse/$PR2.flock")
+FLOCK_INO_AFTER=$(python3 -S -c 'import os,sys; print(os.stat(sys.argv[1]).st_ino)' "$C_LRU/git/sparse/$PR2.flock")
 [ "$FLOCK_INO_BEFORE" = "$FLOCK_INO_AFTER" ] || fail "PR2.flock inode changed during prune!"
 ls "$C_LRU/git/repos-v2/"*.git >/dev/null 2>&1 || fail "bare repos-v2 must not be deleted by prune"
 
@@ -2213,7 +2241,7 @@ ls "$C_LRU/git/repos-v2/"*.git >/dev/null 2>&1 || fail "bare repos-v2 must not b
 READY_FIFO="$W/peer_ready.fifo"
 STOP_FIFO="$W/peer_stop.fifo"
 mkfifo "$READY_FIFO" "$STOP_FIFO"
-python3 - "$C_LRU/git/pins" "$PR3" "$READY_FIFO" "$STOP_FIFO" <<'PY' &
+python3 -S - "$C_LRU/git/pins" "$PR3" "$READY_FIFO" "$STOP_FIFO" <<'PY' &
 import fcntl, os, sys
 pins_dir, rev, ready_fifo, stop_fifo = sys.argv[1:5]
 os.makedirs(pins_dir, exist_ok=True)
@@ -2232,7 +2260,7 @@ PY
 PEER_PID=$!
 read -r _ < "$READY_FIFO"
 PIN_JSON=$(PION_CACHE_DIR="$C_LRU" PION_GIT_PRUNE_GRACE_MS=0 "$PIONC" cache prune --git-max-mb 0 --json)
-python3 - "$PIN_JSON" <<'PY'
+python3 -S - "$PIN_JSON" <<'PY'
 import json, sys
 d = json.loads(sys.argv[1])
 assert d["ok"] is True and d["git_evicted"] == 1 and d["git_after_bytes"] > 0, d
@@ -2246,7 +2274,7 @@ for rdir in "$C_LRU/git/repos-v2/"*.git; do
   git --git-dir "$rdir" gc --quiet --prune=now
 done
 DEAD_JSON=$(PION_CACHE_DIR="$C_LRU" PION_GIT_PRUNE_GRACE_MS=0 "$PIONC" cache prune --git-max-mb 0 --json)
-python3 - "$DEAD_JSON" <<'PY'
+python3 -S - "$DEAD_JSON" <<'PY'
 import json, sys
 d = json.loads(sys.argv[1])
 assert d["ok"] is True and d["git_evicted"] == 1 and d["git_after_bytes"] == 0, d
@@ -2260,7 +2288,7 @@ OUT=$(PION_CACHE_DIR="$C_LRU" "$PIONC" run --locked --offline "$W/pr_app3")
 # Simulate pre-PR #396 repos-v2 (no [gc] config, no refs/pion/keep/*) -> cache prune must auto-harden before eviction so subsequent git gc + --offline still works!
 for rdir in "$C_LRU/git/repos-v2/"*.git; do
   rm -rf "$rdir/refs/pion"
-  python3 - "$rdir/config" <<'PY'
+  python3 -S - "$rdir/config" <<'PY'
 import sys
 p = sys.argv[1]
 txt = open(p).read()
@@ -2282,7 +2310,7 @@ OUT=$(PION_CACHE_DIR="$C_LRU" "$PIONC" run --locked --offline "$W/pr_app3")
 FC_READY="$W/fc_ready.fifo"
 FC_STOP="$W/fc_stop.fifo"
 mkfifo "$FC_READY" "$FC_STOP"
-python3 - "$C_LRU/git/pins" "$FC_READY" "$FC_STOP" <<'PY' &
+python3 -S - "$C_LRU/git/pins" "$FC_READY" "$FC_STOP" <<'PY' &
 import fcntl, os, sys
 pins_dir, ready_fifo, stop_fifo = sys.argv[1:4]
 os.makedirs(pins_dir, exist_ok=True)
@@ -2301,7 +2329,7 @@ PY
 FC_PID=$!
 read -r _ < "$FC_READY"
 FC_JSON=$(PION_CACHE_DIR="$C_LRU" PION_GIT_PRUNE_GRACE_MS=0 "$PIONC" cache prune --git-max-mb 0 --json)
-python3 - "$FC_JSON" <<'PY'
+python3 -S - "$FC_JSON" <<'PY'
 import json, sys
 d = json.loads(sys.argv[1])
 assert d["ok"] is True and d["git_evicted"] == 0 and d["git_after_bytes"] > 0, d
@@ -2312,7 +2340,7 @@ wait "$FC_PID"
 
 # 4. Default 60s grace window protects freshly-created checkouts (incl. legacy pionc without pins)
 GRACE_JSON=$(PION_CACHE_DIR="$C_LRU" "$PIONC" cache prune --git-max-mb 0 --json)
-python3 - "$GRACE_JSON" <<'PY'
+python3 -S - "$GRACE_JSON" <<'PY'
 import json, sys
 d = json.loads(sys.argv[1])
 assert d["ok"] is True and d["git_evicted"] == 0 and d["git_after_bytes"] > 0, d
@@ -2321,7 +2349,7 @@ PY
 
 # 4b. Huge --git-max-mb must clamp cleanly without Int64 overflow (P2-1)
 BIG_JSON=$(PION_CACHE_DIR="$C_LRU" PION_GIT_PRUNE_GRACE_MS=0 "$PIONC" cache prune --git-max-mb 9000000000000 --json)
-python3 - "$BIG_JSON" <<'PY'
+python3 -S - "$BIG_JSON" <<'PY'
 import json, sys
 d = json.loads(sys.argv[1])
 assert d["ok"] is True and d["git_evicted"] == 0 and d["git_max_bytes"] > 0, d
@@ -2344,7 +2372,7 @@ printf '1\n' > "$C_LRU/git/sparse/${PR1}.ro"
 printf 'stale-pin-tmp\n' > "$C_LRU/git/pins/99_1.pin.tmp.1"
 ln -s "$MUST_KEEP" "$C_LRU/git/sparse/not_a_rev_symlink"
 ORPH_JSON=$(PION_CACHE_DIR="$C_LRU" PION_GIT_PRUNE_GRACE_MS=0 "$PIONC" cache prune --git-max-mb 0 --json)
-python3 - "$ORPH_JSON" <<'PY'
+python3 -S - "$ORPH_JSON" <<'PY'
 import json, sys
 d = json.loads(sys.argv[1])
 assert d["ok"] is True and d["orphans_removed"] >= 5, d
@@ -2676,7 +2704,7 @@ chmod a-w "$OLD6"
 ln "$OLD6" "$G6/reader"
 OUT=$(PION_GIT_CACHE_DIR="$GC6F" "$PIONC" run --locked "$G6/partial_full")
 [ "$OUT" = 61 ] || fail "g6 D3: full repair expected 61, got $OUT"
-python3 - "$OLD6" "$G6/reader" "$FC6F" <<'PY'
+python3 -S - "$OLD6" "$G6/reader" "$FC6F" <<'PY'
 import os, sys
 old, reader, root = sys.argv[1:]
 assert os.path.samefile(old, reader)
@@ -2814,7 +2842,7 @@ SP7="$C7R/git/sparse/$R6V1"
 FC7="$C7R/git/checkouts/$R6V1"
 mkdir -p "$C7R/git/sparse" "$FC7/libs"
 cp -R "$SP6" "$SP7"
-python3 -c 'import sys; sys.stdout.buffer.write(sys.stdin.buffer.read().replace(b"\n", b"\r\n"))' < "$SP6.ro" > "$SP7.ro"
+python3 -S -c 'import sys; sys.stdout.buffer.write(sys.stdin.buffer.read().replace(b"\n", b"\r\n"))' < "$SP6.ro" > "$SP7.ro"
 cp -R "$SP6/libs/l6a" "$FC7/libs/"
 cp "$SP6/pion.toml" "$FC7/pion.toml"
 printf '1\n' > "$FC7.ro"
@@ -2895,7 +2923,7 @@ grep -qx 'sub:libs/l6a' "$C6F/git/sparse/$R6V1.ro" || fail "g6 F: concurrent sea
 SPA="$C6A/git/sparse/$R6V1"
 chmod -R u+w "$SPA"
 rm -rf "$SPA" "$SPA.ro"
-python3 - "$C6A/git/repos-v2" <<'PY'
+python3 -S - "$C6A/git/repos-v2" <<'PY'
 import os, sys
 n_files = 0
 for root, _dirs, files in os.walk(sys.argv[1]):
@@ -3026,7 +3054,7 @@ done
 $G init -q --object-format=sha256 "$R6R"
 $G -C "$R6R" add .
 $G -C "$R6R" commit -q -m reg
-G6_BIG_ENV=$(python3 -c 'print("x" * (112 * 1024))')
+G6_BIG_ENV=$(python3 -S -c 'print("x" * (112 * 1024))')
 J_OUT=$( (ulimit -s 512 && G6_BIG_ENV="$G6_BIG_ENV" PION_CACHE_DIR="$G6/cache_j" "$PIONC" search --json --registry "$R6R" r6p511) )
 jcheck "$J_OUT" 'd["count"] == 1 and d["packages"][0]["name"] == "r6p511" and d["format"] == "index"' "g6 J: 512-entry SHA-256 index, 512 KiB stack, 112 KiB environment"
 

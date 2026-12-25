@@ -69,7 +69,7 @@ bin_key() {
 # segment past the Mach-O load-command header byte-identical.
 same_bin() {
   if [ "$(uname -s)" = "Darwin" ]; then
-    python3 - "$TMP_DIR/$1/app" "$TMP_DIR/$2/app" <<'PY'
+    python3 -S - "$TMP_DIR/$1/app" "$TMP_DIR/$2/app" <<'PY'
 import struct, sys
 
 def macho_sig(path):

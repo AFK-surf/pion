@@ -53,7 +53,7 @@ while IFS= read -r pkg; do
   fi
 done < "$ROOT_DIR/tests/lean/extract-pkgs.txt"
 
-python3 -I - "$ROOT_DIR" "$GEN" "$LOCK" "$MODE" <<'PYEOF'
+python3 -SI - "$ROOT_DIR" "$GEN" "$LOCK" "$MODE" <<'PYEOF'
 import hashlib, os, sys
 
 root, gen, lock, mode = sys.argv[1:5]

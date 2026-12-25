@@ -30,7 +30,7 @@ run_std_units() {
   PKG_JSON=$("$PIONC" test --json "$@") || _unit_rc=$?
   printf 'pionc_win test --json%s -> %s\n' "$_unit_roots" "$PKG_JSON"
   [ "$_unit_rc" -eq 0 ] || return "$_unit_rc"
-  printf '%s' "$PKG_JSON" | python3 -c '
+  printf '%s' "$PKG_JSON" | python3 -S -c '
 import json, sys
 from itertools import groupby
 

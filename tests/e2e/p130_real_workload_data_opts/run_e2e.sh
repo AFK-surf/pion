@@ -47,7 +47,7 @@ TMP_DIR=$(mktemp -d)
 trap 'rm -rf "$TMP_DIR"' EXIT
 GEN="$TMP_DIR/gen"
 mkdir -p "$GEN"
-python3 -E "$DIR/gen.py" "$GEN"
+python3 -SE "$DIR/gen.py" "$GEN"
 RUN_WASM=1
 HOST_CHECKS=1
 if [ "$(uname -s)" = Darwin ]; then
@@ -120,7 +120,7 @@ for PROG in "$@"; do
         build $FLAG -o "$BASE" "$SRC"
       else
         build $FLAG --emit-ssa "$BASE.ssa" -o "$BASE" "$SRC"
-        python3 -E "$DIR/check.py" ssa "$PROG" "$BASE.ssa" "$GEN"
+        python3 -SE "$DIR/check.py" ssa "$PROG" "$BASE.ssa" "$GEN"
       fi
       "$BASE" > "$BASE.out" 2> "$BASE.err"
       same_output "$PROG $MODE native" "$EXP" "$BASE.out"
@@ -129,7 +129,7 @@ for PROG in "$@"; do
     if [ "$RUN_WASM" = 1 ]; then
       (export PION_NO_WASM_OPT=1; build $FLAG --target wasm32 -o "$BASE.wasm" "$SRC")
       case "$PROG" in
-        sparse | sparsecap) python3 -E "$DIR/check.py" wasm "$PROG" "$BASE.wasm" "$GEN" ;;
+        sparse | sparsecap) python3 -SE "$DIR/check.py" wasm "$PROG" "$BASE.wasm" "$GEN" ;;
       esac
       node "$WASM_RT" "$BASE.wasm" > "$BASE.wout" 2> "$BASE.werr"
       same_output "$PROG $MODE Wasm32" "$EXP" "$BASE.wout"

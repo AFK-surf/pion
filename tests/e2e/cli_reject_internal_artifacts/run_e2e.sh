@@ -79,17 +79,12 @@ expect_reject_json() {
   rc=$?
   set -e
   [ "$rc" -ne 0 ] || fail "\`pionc $* $f\` exited 0"
-  python3 - "$TMP_DIR/out" "$f" "$CODE" <<'PY' || fail "\`pionc $* $f\` bad JSON error"
-import json, sys
-lines = [l for l in open(sys.argv[1]).read().splitlines() if l.strip()]
-assert len(lines) == 1, lines
-o = json.loads(lines[0])
-assert o["ok"] is False and o["code"] == sys.argv[3], o
-assert o["error"].startswith("`" + sys.argv[2] + "` is a compiler-internal artefact"), o
-PY
+  cp "$TMP_DIR/out" "$TMP_DIR/json_$N"
+  printf '%s\t%s\t%s\t%s\n' "$TMP_DIR/json_$N" "$f" "$CODE" "$*" >> "$TMP_DIR/json_checks.tsv"
   N=$((N + 1))
 }
 
+: > "$TMP_DIR/json_checks.tsv"
 for f in plain.pionstub UPPER.PIONSTUB forged.pionstub plain.pionsig mixed.PionSig plain.pionstub. plain.pionsig/; do
   expect_reject "$f" check
   expect_reject "$f" check --fix
@@ -118,6 +113,17 @@ for f in plain.pionstub UPPER.PIONSTUB forged.pionstub plain.pionsig mixed.PionS
   expect_reject_json "$f" bench --json --iters 1 --samples 1
   expect_reject_json "$f" extract-lean --json --out "$TMP_DIR/lean"
 done
+python3 -S - "$TMP_DIR/json_checks.tsv" <<'PY' || fail "bad JSON error"
+import json, sys
+with open(sys.argv[1], "r", encoding="utf-8") as fh:
+    rows = [line.rstrip("\n").split("\t", 3) for line in fh if line.strip()]
+for out_path, f, code, args in rows:
+    lines = [l for l in open(out_path, encoding="utf-8").read().splitlines() if l.strip()]
+    assert len(lines) == 1, (f, args, lines)
+    o = json.loads(lines[0])
+    assert o["ok"] is False and o["code"] == code, (f, args, o)
+    assert o["error"].startswith("`" + f + "` is a compiler-internal artefact"), (f, args, o)
+PY
 # A rejected input among valid ones still fails the whole command.
 set +e
 "$PIONC" check ok.pion forged.pionstub > /dev/null 2> "$TMP_DIR/err"
