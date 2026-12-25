@@ -2171,6 +2171,11 @@ A runtime built as one object (`pionc`'s MSVC runtime object) compiles them into
   Ranges of 4 to 16 bytes take one or two word operations in `libpionrt_simd.a`, and shorter ones go by byte;
   Wasm32 and the QBE SSA fallback go by byte below 8.
   No kernel needs the x86-64 `popcnt` instruction.
+- `simd_count_ones_u64(words : FixedArray[UInt64], start : Int, end : Int) -> Int64` (`pion_simd_count_ones_u64`): the number of set bits in `words[start .. end)`, equal to the sum of `words[i].count_ones()`.
+  The bounds count elements, not bytes, and a bad range panics as below.
+  Native x86-64 uses the `popcnt` instruction where the CPU check that selects AVX2 passes (every CPU with AVX2 has it) and SSE2 arithmetic elsewhere, so the minimum CPU stays the same;
+  ARM64 uses NEON `cnt`, Wasm32 `i64.popcnt`, and the QBE SSA fallback the scalar arithmetic of `count_ones`, two words at a time.
+  Below about 8 words the fallback costs more than `count_ones` in a loop.
 - `simd_find_range_bytes(hay, start : Int, end : Int, needle, needle_start : Int, needle_end : Int) -> Int` (`pion_simd_find_range_bytes`): `simd_find_bytes` with the needle `needle[needle_start .. needle_end)`, so a caller that searches for part of a buffer creates no object for it.
   Result, algorithm and worst case are those of `simd_find_bytes`;
   `hay` and `needle` each take the operand types of the comparisons above, at the same cost, and may be the same object.

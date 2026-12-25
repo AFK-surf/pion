@@ -6,7 +6,7 @@
  * `simd_find_byte_{bytes,str}` / `simd_find_any{2,3,4}_{bytes,str}` /
  * `simd_find_ascii_special2_{bytes,str}` / `simd_find_{bytes,str}` /
  * `simd_find_range_bytes` / `simd_{mismatch,cmp}_bytes` /
- * `simd_count_chars_bytes` (including every other SIMD caller) link +0 B of
+ * `simd_count_chars_bytes` / `simd_count_ones_u64` (including every other SIMD caller) link +0 B of
  * this code.
  *
  * Contract (SPEC.md §4.2), identical on every backend (this file, the Native
@@ -33,7 +33,9 @@
  *     `b`: the length of the common prefix, and -1 / 0 / 1 for the unsigned
  *     lexicographic order (a proper prefix is smaller);
  *   - `count_chars` is the number of bytes outside `0x80 .. 0xBF` in
- *     `[start, end)`, whatever the bytes are.
+ *     `[start, end)`, whatever the bytes are;
+ *   - `count_ones_u64` is the number of set bits in the elements `[start, end)`
+ *     of a `FixedArray[UInt64]`, as 64 bits.
  */
 #include "pion_rt.h"
 
@@ -84,7 +86,8 @@ static inline uint32_t pion_sb_ctz64(uint64_t x) {
 
 /*
  * Vector level used by the kernels: -1 = detect on first call, 0 = scalar,
- * 1 = 16-byte SSE2 / NEON, 2 = 32-byte AVX2 (x86_64 with AVX2 only).
+ * 1 = 16-byte SSE2 / NEON, 2 = 32-byte AVX2 (x86_64 with AVX2 only; every such
+ * CPU has `popcnt` too).
  * `runtime/test_simd.c` lowers it to run every path on one machine.
  */
 #if defined(PION_SB_AVX2_RUNTIME)
@@ -944,6 +947,73 @@ PION_SB_NOINLINE static int64_t pion_sb_chars_long(const uint8_t *p, int64_t n) 
     int64_t c = 0;
     for (; n > 16; p += 8, n -= 8) c += 8 - pion_sb_cont8(pion_sb_le64(p));
     return c + pion_sb_chars_short(p, n);
+}
+
+/* ---- set bits of 64-bit words --------------------------------------------- */
+
+#if defined(PION_SB_AVX2_RUNTIME)
+__attribute__((target("popcnt"))) static int64_t pion_sb_ones_popcnt(const uint64_t *p, int64_t n) {
+    int64_t c = 0;
+    for (; n >= 4; p += 4, n -= 4) {
+        c += __builtin_popcountll(p[0]) + __builtin_popcountll(p[1]) + __builtin_popcountll(p[2]) + __builtin_popcountll(p[3]);
+    }
+    for (; n > 0; p++, n--) c += __builtin_popcountll(*p);
+    return c;
+}
+#endif
+
+int64_t pion_simd_count_ones_u64(void *words, int32_t start, int32_t end) {
+    const PionArray *a = (const PionArray *)words;
+    if (__builtin_expect(!a, 0)) pion_panic_oob(start, 0);
+    if (__builtin_expect(start < 0 || start > a->len, 0)) pion_panic_oob(start, a->len);
+    if (__builtin_expect(end < start || end > a->len, 0)) pion_panic_oob(end, a->len);
+    if (start == end) return 0;
+    const uint64_t *p = (const uint64_t *)a->data + start;
+    int64_t n = (int64_t)end - start, c = 0;
+    int32_t lv = pion_sb_level();
+#if defined(PION_SB_AVX2_RUNTIME)
+    if (lv >= 2) return pion_sb_ones_popcnt(p, n);
+#endif
+    /* A byte of the sum gains at most 8 per block: 31 blocks fit. */
+#if defined(PION_SB_SSE2)
+    const __m128i m1 = _mm_set1_epi8(0x55), m2 = _mm_set1_epi8(0x33), m4 = _mm_set1_epi8(0x0F);
+    while (lv >= 1 && n >= 2) {
+        int64_t k = n >> 1;
+        if (k > 31) k = 31;
+        n -= k * 2;
+        __m128i s = _mm_setzero_si128();
+        do {
+            __m128i v = _mm_loadu_si128((const __m128i *)p);
+            v = _mm_sub_epi8(v, _mm_and_si128(_mm_srli_epi16(v, 1), m1));
+            v = _mm_add_epi8(_mm_and_si128(v, m2), _mm_and_si128(_mm_srli_epi16(v, 2), m2));
+            s = _mm_add_epi8(s, _mm_and_si128(_mm_add_epi8(v, _mm_srli_epi16(v, 4)), m4));
+            p += 2;
+        } while (--k);
+        s = _mm_sad_epu8(s, _mm_setzero_si128());
+        c += _mm_cvtsi128_si64(_mm_add_epi64(s, _mm_unpackhi_epi64(s, s)));
+    }
+#elif defined(PION_SB_NEON)
+    while (lv >= 1 && n >= 2) {
+        int64_t k = n >> 1;
+        if (k > 31) k = 31;
+        n -= k * 2;
+        uint8x16_t s = vdupq_n_u8(0);
+        do {
+            s = vaddq_u8(s, vcntq_u8(vreinterpretq_u8_u64(vld1q_u64(p))));
+            p += 2;
+        } while (--k);
+        c += vaddlvq_u8(s);
+    }
+#endif
+    (void)lv;
+    for (; n > 0; p++, n--) {
+        uint64_t x = *p;
+        x -= (x >> 1) & 0x5555555555555555ull;
+        x = (x & 0x3333333333333333ull) + ((x >> 2) & 0x3333333333333333ull);
+        x = (x + (x >> 4)) & 0x0F0F0F0F0F0F0F0Full;
+        c += (int64_t)((x * 0x0101010101010101ull) >> 56);
+    }
+    return c;
 }
 
 /* ---- entry points ------------------------------------------------------- */

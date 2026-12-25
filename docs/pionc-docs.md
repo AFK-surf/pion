@@ -188,11 +188,11 @@ Non-owning parent/callback link. `upgrade() -> Option[T]`, `is_alive() -> Bool`,
 Use `fixed_array_data_ptr(a)`, n floats (negative traps). IEEE, no FMA, NaN `0x7fc00000`. In-place allowed; partial overlap runs forward.
 
 ### simd_crc32 | simd,crc32,crc32c,simd_crc32_ieee_bytes,simd_crc32_ieee_imm_bytes,simd_crc32c_bytes,simd_crc32c_imm_bytes | §4.2 | CRC-32 (IEEE, Castagnoli)
-`simd_crc32_ieee_bytes` (`0xEDB88320U`) and `simd_crc32c_bytes` (`0x82F63B78U`) update a UInt over `[start,end)`. Start at `0U`, pass the result on. `_imm_bytes` takes ImmBytes.
+`simd_crc32_ieee_bytes` (`0xEDB88320U`) and `simd_crc32c_bytes` (`0x82F63B78U`) update a UInt over `[start,end)`. Start at `0U`, chain. `_imm_bytes` takes ImmBytes.
 
-### simd_find | simd,simd_find_byte_bytes,simd_find_byte_str,simd_find_any2_bytes,simd_find_any2_str,simd_find_any3_bytes,simd_find_any3_str,simd_find_any4_bytes,simd_find_any4_str,simd_find_ascii_special2_bytes,simd_find_ascii_special2_str,simd_find_bytes,simd_find_str,simd_mismatch_bytes,simd_cmp_bytes,simd_count_chars_bytes,simd_find_range_bytes,memchr,memmem,memcmp,find | §4.2 | SIMD byte search, compare
-`simd_find_*_{bytes,str}(data, start, end, ...)`: first match in `[start,end)` or -1. `byte`, `any2/3/4`: any given byte, `ascii_special2` also <32 or >=128. `simd_find_{bytes,str}(..., needle)`: substring, empty matches at start.
-`simd_mismatch_bytes(a, a0, a1, b, b0, b1)`: common prefix length; `simd_cmp_bytes`: unsigned order -1/0/1; `simd_find_range_bytes`: first `b` range in `a` or -1; `simd_count_chars_bytes(a, a0, a1)`: UTF-8 characters. Take any bytes, String or view.
+### simd_find | simd,simd_find_byte_bytes,simd_find_byte_str,simd_find_any2_bytes,simd_find_any2_str,simd_find_any3_bytes,simd_find_any3_str,simd_find_any4_bytes,simd_find_any4_str,simd_find_ascii_special2_bytes,simd_find_ascii_special2_str,simd_find_bytes,simd_find_str,simd_mismatch_bytes,simd_cmp_bytes,simd_count_chars_bytes,simd_find_range_bytes,simd_count_ones_u64,memchr,memmem,memcmp,find | §4.2 | SIMD byte search, compare
+`simd_find_*_{bytes,str}(data, start, end, ...)`: first in `[start,end)` or -1. `byte`, `any2/3/4`: any given byte, `ascii_special2` also <32 or >=128. `simd_find_{bytes,str}(..., needle)`: substring, empty at start.
+`simd_mismatch_bytes(a, a0, a1, b, b0, b1)`: common prefix; `simd_cmp_bytes`: unsigned order -1/0/1; `simd_find_range_bytes`: find `b` in `a`; `simd_count_chars_bytes(a, a0, a1)`: UTF-8 chars. Any bytes, String or view. `simd_count_ones_u64(w, a, b)`: set bits.
 Bad ranges panic. `_bytes` takes ImmBytes.
 
 

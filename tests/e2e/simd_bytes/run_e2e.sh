@@ -2,7 +2,7 @@
 # End-to-end verification for the byte / substring search primitives
 # `simd_find_byte_{bytes,str}`, `simd_find_any2_{bytes,str}`, `simd_find_{bytes,str}`
 # and the range primitives `simd_{mismatch,cmp}_bytes`, `simd_count_chars_bytes` and
-# `simd_find_range_bytes` (SPEC.md §4.2). Verifies:
+# `simd_find_range_bytes`, and the bit count `simd_count_ones_u64` (SPEC.md §4.2). Verifies:
 #   1. `sb.pion` (every result checked against a plain Pion loop: lengths
 #      0..257, three alignments, 2- / 4- / 256-letter alphabets, both byte
 #      extremes, needles of 0..64 bytes, periodic inputs that hand over to
@@ -71,6 +71,10 @@ for f in $SYMS; do
     exit 1
   fi
 done
+if ! grep -Eq '^function l \$pion_simd_count_ones_u64\(' "$TMP_DIR/cas_scalar/ssa/"*.ssa 2>/dev/null; then
+  echo "FAIL: PION_RT_SIMD_LIB=0 build did not emit scalar pion_simd_count_ones_u64 fallback" >&2
+  exit 1
+fi
 
 cat > "$TMP_DIR/plain.pion" <<'EOF'
 fn main(world : World) -> Unit {
@@ -169,7 +173,7 @@ if command -v node >/dev/null 2>&1; then
 fi
 
 echo "=== 2. Bad ranges fail closed ==="
-for expr in 'simd_find_bytes(b, 3, 11, Bytes::new(2))' 'simd_crc32_ieee_bytes(0U, b, 3, 11)' 'simd_crc32_ieee_imm_bytes(0U, b.to_imm(), 3, 11)' 'simd_crc32c_bytes(0U, b, 3, 11)' 'simd_crc32c_imm_bytes(0U, b.to_imm(), 3, 11)' 'simd_mismatch_bytes(b, 0, 10, b.to_imm(), 3, 11)' 'simd_cmp_bytes(b.view(0, 10), 3, 11, "abc", 9, 9)' 'simd_find_range_bytes(b, 3, 11, b, 0, 0)' 'simd_find_range_bytes(b, 0, 2, "0123456789", 3, 11)' 'simd_count_chars_bytes(b, 3, 11)' 'simd_count_chars_bytes("0123456789", 11, 9)' 'simd_count_chars_bytes(b.view(0, 10), 0, 11)'; do
+for expr in 'simd_find_bytes(b, 3, 11, Bytes::new(2))' 'simd_crc32_ieee_bytes(0U, b, 3, 11)' 'simd_crc32_ieee_imm_bytes(0U, b.to_imm(), 3, 11)' 'simd_crc32c_bytes(0U, b, 3, 11)' 'simd_crc32c_imm_bytes(0U, b.to_imm(), 3, 11)' 'simd_mismatch_bytes(b, 0, 10, b.to_imm(), 3, 11)' 'simd_cmp_bytes(b.view(0, 10), 3, 11, "abc", 9, 9)' 'simd_find_range_bytes(b, 3, 11, b, 0, 0)' 'simd_find_range_bytes(b, 0, 2, "0123456789", 3, 11)' 'simd_count_chars_bytes(b, 3, 11)' 'simd_count_chars_bytes("0123456789", 11, 9)' 'simd_count_chars_bytes(b.view(0, 10), 0, 11)' 'simd_count_ones_u64(FixedArray::make(10, 1UL), 3, 11)' 'simd_count_ones_u64(FixedArray::make(10, 1UL), 11, 9)'; do
 cat > "$TMP_DIR/sb_oob.pion" <<EOF
 fn main(world : World) -> Unit {
   let b = Bytes::new(10)
@@ -205,13 +209,17 @@ fn cmp_all(a : Bytes, i : ImmBytes, s : String, v : BytesView, w : StrView) -> I
     simd_find_range_bytes(a, 0, 26, s, 3, 5) + simd_find_range_bytes(i, 0, 26, v, 0, 5) + simd_find_range_bytes(w, 0, 26, a.view(3, 6), 1, 2)
 }
 
+fn ones_of(a : FixedArray[UInt64], s : Int) -> Int64 { simd_count_ones_u64(a, s, a.length()) }
+
 bench "cmp_all" {
   let s = "abcdefghijklmnopqrstuvwxyz"
   let a = s.to_bytes()
   let i = a.to_imm()
   let v = a.view(0, 26)
   let w = s.view(0, 26)
+  let ones : FixedArray[UInt64] = FixedArray::make(40, 3UL)
   bench_loop {
+    if black_box(ones_of(ones, 1)) != 78L { panic("ones_of") }
     let r = black_box(cmp_all(a, i, s, v, w))
     if r != 96 { panic("cmp_all: got " + r.to_string()) }
   }
@@ -261,6 +269,11 @@ pub extern "C" fn run_count(end : Int) -> Int {
     r = r * 3 + simd_count_chars_bytes(b, s, end) + simd_count_chars_bytes(b, s, s + s)
   }
   r
+}
+
+pub extern "C" fn run_ones(end : Int) -> Int {
+  let a : FixedArray[UInt64] = FixedArray::make(9, 0xF000000000000001UL)
+  simd_count_ones_u64(a, 2, end).to_int()
 }
 
 pub extern "C" fn run_find(mode : Int) -> Int {
@@ -435,6 +448,10 @@ for (const p of mods) {
   let countTrap = false;
   try { inst.exports.run_count(text.length + 1); } catch (e) { countTrap = e instanceof WebAssembly.RuntimeError; }
   if (!countTrap) throw new Error(p + ': bad simd_count_chars_bytes range did not trap');
+  if (inst.exports.run_ones(9) !== 35) throw new Error(p + ': run_ones(9) = ' + inst.exports.run_ones(9));
+  let onesTrap = false;
+  try { inst.exports.run_ones(10); } catch (e) { onesTrap = e instanceof WebAssembly.RuntimeError; }
+  if (!onesTrap) throw new Error(p + ': bad simd_count_ones_u64 range did not trap');
   const r0 = inst.exports.run_find(0);
   if (r0 !== expect) throw new Error(p + ': run_find(0) = ' + r0 + ', want ' + expect);
   let trapped = false;

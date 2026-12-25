@@ -555,6 +555,7 @@ int32_t  pion_simd_find_str(void *hay, int32_t start, int32_t end, void *needle)
 int32_t  pion_simd_mismatch_bytes(void *a, int32_t a_start, int32_t a_end, void *b, int32_t b_start, int32_t b_end);
 int32_t  pion_simd_cmp_bytes(void *a, int32_t a_start, int32_t a_end, void *b, int32_t b_start, int32_t b_end);
 int32_t  pion_simd_count_chars_bytes(void *b, int32_t start, int32_t end);
+int64_t  pion_simd_count_ones_u64(void *words, int32_t start, int32_t end);
 int32_t  pion_simd_find_range_bytes(void *hay, int32_t start, int32_t end, void *needle, int32_t needle_start, int32_t needle_end);
 
 int32_t  pion_rt_budget_counters(int64_t *out, int32_t count);

@@ -439,6 +439,7 @@ void pion_simd_lerp_f32(void *dst, void *a, void *b, void *w, int32_t n) { (void
 int32_t pion_simd_find_byte_bytes(void *b, int32_t start, int32_t end, int32_t byte) { (void)b; (void)start; (void)end; (void)byte; return -1; }
 int32_t pion_simd_cmp_bytes(void *a, int32_t as, int32_t ae, void *b, int32_t bs, int32_t be) { (void)a; (void)as; (void)ae; (void)b; (void)bs; (void)be; return 0; }
 int32_t pion_simd_count_chars_bytes(void *b, int32_t start, int32_t end) { (void)b; (void)start; (void)end; return 0; }
+int64_t pion_simd_count_ones_u64(void *a, int32_t start, int32_t end) { (void)a; (void)start; (void)end; return 0; }
 int32_t pion_simd_find_range_bytes(void *h, int32_t hs, int32_t he, void *n, int32_t ns, int32_t ne) { (void)h; (void)hs; (void)he; (void)n; (void)ns; (void)ne; return 0; }
 uint32_t pion_simd_crc32_ieee_bytes(uint32_t crc, void *b, int32_t start, int32_t end) { (void)b; (void)start; (void)end; return crc; }
 uint32_t pion_simd_crc32c_bytes(uint32_t crc, void *b, int32_t start, int32_t end) { (void)b; (void)start; (void)end; return crc; }
