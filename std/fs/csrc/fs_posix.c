@@ -2408,3 +2408,46 @@ int32_t pion_fs_dir_hard_link(int64_t h, const char *name, int64_t dst, const ch
     set_errno_err(err, cap, "linkat failed", errno);
     return -1;
 }
+
+/* ---- owner-only permissions -------------------------------------------- */
+
+static int32_t check_stat_owner_only(const struct stat *st, char *err_buf, int32_t err_cap) {
+    if (st->st_uid != geteuid()) {
+        set_err(err_buf, err_cap, PION_IOERR_PERMISSION_DENIED, "owner is not the current user");
+        return -1;
+    }
+    if ((st->st_mode & 0077) != 0) {
+        char msg[128];
+        snprintf(msg, sizeof(msg), "permissions are too open (0%03o)", (unsigned)(st->st_mode & 0777));
+        set_err(err_buf, err_cap, PION_IOERR_PERMISSION_DENIED, msg);
+        return -1;
+    }
+    return 0;
+}
+
+int32_t pion_fs_std_fcheck_owner_only(int64_t h, char *err_buf, int32_t err_cap) {
+    if (h < 0) {
+        set_err(err_buf, err_cap, PION_IOERR_INVALID_INPUT, "file_check_owner_only: file is closed");
+        return -1;
+    }
+    struct stat st;
+    if (fstat((int)h, &st) != 0) {
+        set_errno_err(err_buf, err_cap, "fstat failed", errno);
+        return -1;
+    }
+    return check_stat_owner_only(&st, err_buf, err_cap);
+}
+
+int32_t pion_fs_std_check_owner_only(const char *path, int32_t len, char *err_buf, int32_t err_cap) {
+    if (!check_path(path, len, err_buf, err_cap)) return -1;
+    struct stat st;
+    if (lstat(path, &st) != 0) {
+        set_errno_err(err_buf, err_cap, "lstat failed", errno);
+        return -1;
+    }
+    if (S_ISLNK(st.st_mode)) {
+        set_err(err_buf, err_cap, PION_IOERR_FILESYSTEM_LOOP, "check_owner_only refused a symlink");
+        return -1;
+    }
+    return check_stat_owner_only(&st, err_buf, err_cap);
+}

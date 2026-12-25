@@ -40,6 +40,20 @@ extern "C" fn c_test_path_ns(path : Ptr) -> Int = "pion_fs_test_path_ns"
 
 extern "C" fn c_test_delete_pending_vs_denied(dir : Ptr) -> Int = "pion_fs_test_delete_pending_vs_denied"
 
+extern "C" fn c_test_grant_users_read(path : Ptr) -> Int = "pion_fs_test_grant_users_read"
+
+extern "C" fn c_test_set_null_dacl(path : Ptr) -> Int = "pion_fs_test_set_null_dacl"
+
+extern "C" fn c_test_unprotect_dacl(path : Ptr) -> Int = "pion_fs_test_unprotect_dacl"
+
+extern "C" fn c_test_other_user_read_check(
+  parent_dir : Ptr,
+  public_file : Ptr,
+  priv_file : Ptr,
+  priv_dir_file : Ptr,
+  loosened_file : Ptr,
+) -> Int = "pion_fs_test_other_user_read_check"
+
 fn check(cond : Bool, what : String) -> Unit {
   assert(cond, what)
 }
@@ -5020,4 +5034,71 @@ test "MapView: concurrent pin_map, load_u32, unpin_map and unmap interleaving" (
       i = i + 1
     }
   })
+}
+
+test "owner-only permissions create private DACLs and reject widened access" (w : World) {
+  let root = w_root(w, "owner-only")
+  let pub_file = join(root, "public.txt")
+  let pub_opts = OpenOptions::{ ..open_options(), write: true, create_new: true, mode: 438 }
+  let pf = must(open(w, pub_file, pub_opts), "create public file")
+  must(write_str(w, pf, "public"), "write public")
+  must(close(w, pf), "close public")
+  let priv_file = join(root, "secret.txt")
+  let priv_opts = OpenOptions::{ ..open_options(), write: true, create_new: true, mode: 384 }
+  let sf = must(open(w, priv_file, priv_opts), "create 0600 file")
+  must(write_str(w, sf, "secret"), "write secret")
+  must(file_check_owner_only(w, sf), "open 0600 handle is owner-only")
+  must(close(w, sf), "close secret")
+  must(check_owner_only(w, priv_file), "0600 path is owner-only")
+  let priv_dir = join(root, "secret-dir")
+  check(must(create_dir_mode(w, priv_dir, 448), "create 0700 dir"), "created 0700 dir")
+  must(check_owner_only(w, priv_dir), "0700 dir is owner-only")
+  let inside_file = join(priv_dir, "inherited.txt")
+  let inf = must(open(w, inside_file, priv_opts), "create file inside 0700 dir")
+  must(write_str(w, inf, "inside"), "write inside")
+  must(close(w, inf), "close inside")
+  must(check_owner_only(w, inside_file), "file inside 0700 dir is owner-only")
+  // Hardening an existing file with set_permissions(0600) passes check_owner_only.
+  let hardened = join(root, "hardened.txt")
+  w_write(w, hardened, "hardened")
+  must(set_permissions(w, hardened, 384), "set_permissions 0600")
+  must(check_owner_only(w, hardened), "hardened file is owner-only")
+  if is_windows() {
+    // Widened DACL (Users read) must be rejected and readable by another standard user.
+    let loosened = join(root, "loosened.txt")
+    let lf = must(open(w, loosened, priv_opts), "create loosened file")
+    must(write_str(w, lf, "widened"), "write loosened")
+    must(close(w, lf), "close loosened")
+    must(check_owner_only(w, loosened), "initially owner-only")
+    check(unsafe { c_test_grant_users_read(loosened.as_cstr()) } == 0, "grant Users read")
+    let _ = must_kind(check_owner_only(w, loosened), ioerr::ErrorKind::PermissionDenied, "widened Users ACE")
+    let nul = join(root, "null-dacl.txt")
+    let nf = must(open(w, nul, priv_opts), "create null-dacl file")
+    must(write_str(w, nf, "null"), "write null")
+    must(close(w, nf), "close null")
+    check(unsafe { c_test_set_null_dacl(nul.as_cstr()) } == 0, "set NULL DACL")
+    let _ = must_kind(check_owner_only(w, nul), ioerr::ErrorKind::PermissionDenied, "NULL DACL")
+    let unprot = join(root, "unprotected.txt")
+    let uf = must(open(w, unprot, priv_opts), "create unprotected file")
+    must(write_str(w, uf, "unprot"), "write unprot")
+    must(close(w, uf), "close unprot")
+    check(unsafe { c_test_unprotect_dacl(unprot.as_cstr()) } == 0, "clear SE_DACL_PROTECTED")
+    let _ = must_kind(check_owner_only(w, unprot), ioerr::ErrorKind::PermissionDenied, "unprotected DACL")
+    let rc = unsafe {
+      c_test_other_user_read_check(root.as_cstr(), pub_file.as_cstr(), priv_file.as_cstr(), inside_file.as_cstr(), loosened.as_cstr())
+    }
+    check(rc == 0 || rc == 1, "second-user read check rc=" + rc.to_string())
+  } else {
+    let wide = join(root, "wide.txt")
+    let wf = must(open(w, wide, priv_opts), "create wide file")
+    must(write_str(w, wf, "wide"), "write wide")
+    must(close(w, wf), "close wide")
+    must(set_permissions(w, wide, 420), "chmod 0644")
+    let _ = must_kind(check_owner_only(w, wide), ioerr::ErrorKind::PermissionDenied, "0644 rejected")
+    let link = join(root, "link-secret")
+    if mklink(priv_file, link) {
+      let _ = must_kind(check_owner_only(w, link), ioerr::ErrorKind::FilesystemLoop, "symlink rejected")
+    }
+  }
+  must(remove_all(w, root), "cleanup")
 }

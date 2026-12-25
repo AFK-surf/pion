@@ -33,6 +33,7 @@
 #include <wchar.h>
 
 #include "pion_ioerr.h"
+#include "pion_win_sddl.h"
 #include "fs_scratch.h"
 #include "fs_list.h"
 #include "fs_path_ns.h"
@@ -417,17 +418,34 @@ static int64_t open_wide(WCHAR *wp, HANDLE parent, int32_t flags, int32_t mode, 
      * (both 0x100000 in mingw-w64's winbase.h), which on a file asks for its
      * data not to be recalled from remote storage. */
     if (pion_fs_path_is_pipe((const uint16_t *)wp)) attrs |= SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION;
+    PSECURITY_DESCRIPTOR owner_sd = NULL;
+    SECURITY_ATTRIBUTES sa;
+    LPSECURITY_ATTRIBUTES lpsa = NULL;
+    if ((flags & (FS_O_CREATE | FS_O_CREATE_NEW)) && mode >= 0 && mode <= 07777 && (mode & 077) == 0) {
+        DWORD se = 0;
+        if (!pion_win_sddl_alloc_sd(0, &owner_sd, &se)) {
+            free(wp);
+            set_win_err(err_buf, err_cap, "owner-only security descriptor failed", se);
+            return -1;
+        }
+        memset(&sa, 0, sizeof(sa));
+        sa.nLength = sizeof(sa);
+        sa.lpSecurityDescriptor = owner_sd;
+        sa.bInheritHandle = FALSE;
+        lpsa = &sa;
+    }
     FsRtlGetLastNtStatusFn get_ntstatus = resolve_rtl_last_ntstatus();
     HANDLE h = INVALID_HANDLE_VALUE;
     DWORD e = 0;
     char denied[FS_DENIED_CTX_CAP];
     for (int attempt = 0;; attempt++) {
         h = CreateFileW(wp, access, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                        NULL, disp, attrs, NULL);
+                        lpsa, disp, attrs, NULL);
         if (h != INVALID_HANDLE_VALUE) break;
         e = GetLastError();
         if (e != ERROR_ACCESS_DENIED || !retry_denied(get_ntstatus, 1, attempt, "CreateFileW failed", denied)) break;
     }
+    if (owner_sd) LocalFree(owner_sd);
     if (h == INVALID_HANDLE_VALUE) {
         if ((flags & FS_O_NOFOLLOW) && !(flags & FS_O_CREATE_NEW) &&
             e == ERROR_ACCESS_DENIED && denied_reparse(wp, flags)) {
@@ -1020,8 +1038,24 @@ int32_t pion_fs_std_mkdir_mode(const char *path, int32_t len, int32_t mode, char
         set_err(err_buf, err_cap, PION_IOERR_INVALID_INPUT, "mode must be within 0..0o7777");
         return -1;
     }
+    PSECURITY_DESCRIPTOR owner_sd = NULL;
+    SECURITY_ATTRIBUTES sa;
+    LPSECURITY_ATTRIBUTES lpsa = NULL;
+    if ((mode & 077) == 0) {
+        DWORD se = 0;
+        if (!pion_win_sddl_alloc_sd(1, &owner_sd, &se)) {
+            free(wp);
+            set_win_err(err_buf, err_cap, "owner-only security descriptor failed", se);
+            return -1;
+        }
+        memset(&sa, 0, sizeof(sa));
+        sa.nLength = sizeof(sa);
+        sa.lpSecurityDescriptor = owner_sd;
+        sa.bInheritHandle = FALSE;
+        lpsa = &sa;
+    }
     int32_t rc = 0;
-    if (!CreateDirectoryW(wp, NULL)) {
+    if (!CreateDirectoryW(wp, lpsa)) {
         DWORD e = GetLastError();
         if (e == ERROR_ALREADY_EXISTS && wpath_target_is_dir(wp)) {
             rc = 1;
@@ -1031,6 +1065,7 @@ int32_t pion_fs_std_mkdir_mode(const char *path, int32_t len, int32_t mode, char
             rc = -1;
         }
     }
+    if (owner_sd) LocalFree(owner_sd);
     free(wp);
     return rc;
 }
@@ -2228,10 +2263,10 @@ int32_t pion_fs_std_symlink(const char *target, int32_t tlen, const char *link, 
 
 /* ---- permissions, links, atomic writes, tree copy ----------------------- */
 
-/* POSIX mode -> the read-only attribute (the only permission Windows keeps
- * per file): no owner write bit (`0o200`) sets FILE_ATTRIBUTE_READONLY, an
- * owner write bit clears it; every other bit is ignored. Follows a final
- * link, as chmod(2) does. */
+/* POSIX mode -> Windows read-only attribute (from owner write bit `0o200`)
+ * and, when no group/other bits are set (`(mode & 0o077) == 0`), a protected
+ * owner-only DACL (`D:P(A;;GA;;;<UserSid>)(A;;GA;;;SY)` for files, with `OICI`
+ * for directories). Follows a final link, as chmod(2) does. */
 int32_t pion_fs_std_chmod(const char *path, int32_t len, int32_t mode, char *err_buf, int32_t err_cap) {
     WCHAR *wp = wpath(path, len, err_buf, err_cap);
     if (!wp) return -1;
@@ -2240,7 +2275,9 @@ int32_t pion_fs_std_chmod(const char *path, int32_t len, int32_t mode, char *err
         set_err(err_buf, err_cap, PION_IOERR_INVALID_INPUT, "mode must be within 0..0o7777");
         return -1;
     }
-    HANDLE h = CreateFileW(wp, FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES,
+    int want_private = (mode & 077) == 0;
+    DWORD access = FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES | (want_private ? (READ_CONTROL | WRITE_DAC) : 0);
+    HANDLE h = CreateFileW(wp, access,
                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
                            FILE_FLAG_BACKUP_SEMANTICS, NULL);
     if (h == INVALID_HANDLE_VALUE) {
@@ -2258,8 +2295,15 @@ int32_t pion_fs_std_chmod(const char *path, int32_t len, int32_t mode, char *err
         rc = -1;
     } else {
         DWORD a = bi.FileAttributes;
+        if (want_private) {
+            DWORD se = 0;
+            if (!pion_win_sddl_apply_handle(h, (a & FILE_ATTRIBUTE_DIRECTORY) != 0, &se)) {
+                set_win_err(err_buf, err_cap, "set owner-only DACL failed", se);
+                rc = -1;
+            }
+        }
         DWORD na = (mode & 0200) ? (a & ~(DWORD)FILE_ATTRIBUTE_READONLY) : (a | FILE_ATTRIBUTE_READONLY);
-        if (na != a) {
+        if (rc == 0 && na != a) {
             if (na == 0) na = FILE_ATTRIBUTE_NORMAL;
             FILE_BASIC_INFO nb;
             memset(&nb, 0, sizeof nb); /* zero times: leave them unchanged */
@@ -2270,6 +2314,59 @@ int32_t pion_fs_std_chmod(const char *path, int32_t len, int32_t mode, char *err
             }
         }
     }
+    CloseHandle(h);
+    return rc;
+}
+
+/* ---- owner-only permissions -------------------------------------------- */
+
+int32_t pion_fs_std_fcheck_owner_only(int64_t h, char *err_buf, int32_t err_cap) {
+    if (h < 0) {
+        set_err(err_buf, err_cap, PION_IOERR_INVALID_INPUT, "file_check_owner_only: file is closed");
+        return -1;
+    }
+    int ok = 0;
+    char why[256];
+    DWORD e = 0;
+    if (!pion_win_sddl_check_handle(to_handle(h), &ok, why, sizeof(why), &e)) {
+        set_win_err(err_buf, err_cap, "check_owner_only failed", e);
+        return -1;
+    }
+    if (!ok) {
+        set_err(err_buf, err_cap, PION_IOERR_PERMISSION_DENIED, why);
+        return -1;
+    }
+    return 0;
+}
+
+int32_t pion_fs_std_check_owner_only(const char *path, int32_t len, char *err_buf, int32_t err_cap) {
+    WCHAR *wp = wpath(path, len, err_buf, err_cap);
+    if (!wp) return -1;
+    HANDLE h = CreateFileW(wp, READ_CONTROL | FILE_READ_ATTRIBUTES,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           NULL, OPEN_EXISTING,
+                           FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    if (h == INVALID_HANDLE_VALUE) {
+        DWORD e = GetLastError();
+        set_win_err(err_buf, err_cap, "check_owner_only open failed", e);
+        fix_below_file(err_buf, err_cap, wp, e);
+        free(wp);
+        return -1;
+    }
+    free(wp);
+    FILE_ATTRIBUTE_TAG_INFO ti;
+    if (!GetFileInformationByHandleEx(h, FileAttributeTagInfo, &ti, sizeof ti)) {
+        DWORD e = GetLastError();
+        CloseHandle(h);
+        set_win_err(err_buf, err_cap, "check_owner_only attributes failed", e);
+        return -1;
+    }
+    if (ti.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) {
+        CloseHandle(h);
+        set_err(err_buf, err_cap, PION_IOERR_FILESYSTEM_LOOP, "check_owner_only refused a reparse point");
+        return -1;
+    }
+    int32_t rc = pion_fs_std_fcheck_owner_only((int64_t)(uintptr_t)h & INT64_MAX, err_buf, err_cap);
     CloseHandle(h);
     return rc;
 }
@@ -3229,11 +3326,27 @@ int32_t pion_fs_dir_set_permissions(int64_t h, int64_t mode, char *err, int32_t 
 }
 
 int32_t pion_fs_dir_create_dir(int64_t h, const char *name, int64_t mode, char *err, int32_t cap) {
-    (void)mode;
     WCHAR *wp = child_path(dir_ptr(h), name, err, cap);
     if (!wp) return -1;
-    BOOL ok = CreateDirectoryW(wp, NULL);
+    PSECURITY_DESCRIPTOR owner_sd = NULL;
+    SECURITY_ATTRIBUTES sa;
+    LPSECURITY_ATTRIBUTES lpsa = NULL;
+    if (mode >= 0 && mode <= 07777 && (mode & 077) == 0) {
+        DWORD se = 0;
+        if (!pion_win_sddl_alloc_sd(1, &owner_sd, &se)) {
+            free(wp);
+            set_win_err(err, cap, "owner-only security descriptor failed", se);
+            return -1;
+        }
+        memset(&sa, 0, sizeof(sa));
+        sa.nLength = sizeof(sa);
+        sa.lpSecurityDescriptor = owner_sd;
+        sa.bInheritHandle = FALSE;
+        lpsa = &sa;
+    }
+    BOOL ok = CreateDirectoryW(wp, lpsa);
     if (!ok) set_win_err(err, cap, "create directory failed", GetLastError());
+    if (owner_sd) LocalFree(owner_sd);
     free(wp);
     return ok ? 0 : -1;
 }

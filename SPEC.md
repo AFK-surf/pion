@@ -6149,7 +6149,7 @@ each has `*_test.pion` tests and is `pionc fmt --check` clean.
     Every other failure is the `Err` that `stat` / `lstat` returns, with the same message.
   - Directories: `create_dir(w, path) -> Result[Bool, IoError]` creates one level (`mkdir(path, MODE_DIR)` / `CreateDirectoryW`): `Ok(true)` created by this call, `Ok(false)` something — directory, file or link — already exists there (`EEXIST` / `ERROR_ALREADY_EXISTS`;
     the `pion_fs_mkdir_excl_status` contract), `Err` otherwise (missing parent, permission, ...).
-    `create_dir_mode(w, path, mode : Int) -> Result[Bool, IoError]` validates `mode` in `0..=0o7777` (else `InvalidInput`) and creates one directory with that mode in a single `mkdir(path, mode)` call (Windows validates `mode` and calls `CreateDirectoryW`): `Ok(true)` created, `Ok(false)` a directory already exists there, `AlreadyExists` when a non-directory occupies `path`.
+    `create_dir_mode(w, path, mode : Int) -> Result[Bool, IoError]` validates `mode` in `0..=0o7777` (else `InvalidInput`) and creates one directory with that mode in a single `mkdir(path, mode)` call (Windows validates `mode` and calls `CreateDirectoryW`, setting a protected inheritable owner-only DACL when `(mode & 0o077) == 0`): `Ok(true)` created, `Ok(false)` a directory already exists there, `AlreadyExists` when a non-directory occupies `path`.
     `remove_dir(w, path)` removes an empty directory (`rmdir`;
     Windows opens the entry with `FILE_FLAG_OPEN_REPARSE_POINT` and deletes it through the handle, read-only included). `remove_file(w, path)` removes a file or a symlink, never its target (`unlink`;
     Windows deletes through a handle with `FileDispositionInfoEx` `DELETE | POSIX_SEMANTICS | IGNORE_READONLY_ATTRIBUTE` — the name goes away at once even while others hold the file open — falling back on older systems to clearing `FILE_ATTRIBUTE_READONLY` and `FileDispositionInfo`;
@@ -6194,15 +6194,22 @@ each has `*_test.pion` tests and is `pionc fmt --check` clean.
     `Ok` when `path` already is a directory or a symlink to one (the filesystem root included);
     an existing non-directory at `path` or on the way is `NotADirectory`;
     a dangling symlink in the way is `AlreadyExists` (its target is not created). When a `create_dir` finds the name taken (`Ok(false)`) the entry is `stat`ed again and a directory counts as created, so processes creating overlapping trees concurrently all succeed (`std/fs/e2e`: two processes racing over one 30×30 tree). Components are not normalized by `std/fs`: POSIX resolves `x/../y` on disk (creating `x`, then `y`), while Windows folds `..` lexically (`GetFullPathNameW`), creating only `y`.
-  - `set_permissions(w, path, mode : Int) -> Result[Unit, IoError]` (Go `os.Chmod`, Rust `fs::set_permissions`) follows a final symlink, as `chmod(2)` does (there is no portable way to change a link's own mode). `mode` outside `0..=0o7777` is `InvalidInput`. POSIX: `chmod(path, mode)` (the kernel may drop bits it does not allow, e.g. setgid for a non-member). Windows keeps only the read-only attribute (`CreateFileW(FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES)` on the target + `SetFileInformationByHandle(FileBasicInfo)`, timestamps untouched):
+  - `set_permissions(w, path, mode : Int) -> Result[Unit, IoError]` (Go `os.Chmod`, Rust `fs::set_permissions`) follows a final symlink, as `chmod(2)` does (there is no portable way to change a link's own mode). `mode` outside `0..=0o7777` is `InvalidInput`. POSIX: `chmod(path, mode)` (the kernel may drop bits it does not allow, e.g. setgid for a non-member). Windows keeps the read-only attribute (`CreateFileW(FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES)` on the target + `SetFileInformationByHandle(FileBasicInfo)`, timestamps untouched) and, when `(mode & 0o077) == 0`, also requests `READ_CONTROL | WRITE_DAC` and applies a protected owner-only DACL (`D:P(A;;GA;;;<UserSid>)(A;;GA;;;SY)` for files, `OICI` for directories):
 
     | POSIX bits in `mode` | Windows result | `stat(...).mode` afterwards |
     |---|---|---|
     | owner write `0o200` set (e.g. `0o644`, `0o600`, `0o755`, `0o200`) | `FILE_ATTRIBUTE_READONLY` cleared | `0o666` (`0o777` for a directory) |
     | owner write `0o200` clear (e.g. `0o444`, `0o555`, `0o400`, `0`) | `FILE_ATTRIBUTE_READONLY` set | `0o444` (`0o555` for a directory) |
-    | every other bit: group / other, execute, setuid / setgid / sticky | ignored | — |
+    | group / other bits all clear (`(mode & 0o077) == 0`) | protected owner-only DACL applied | — |
+    | every other bit: execute, setuid / setgid / sticky | ignored | — |
 
     Making a file executable (`0o755`) is therefore a no-op on Windows beyond clearing read-only: executability there comes from the name (`stat(...).is_exec`). A read-only directory attribute does not stop Windows from creating or deleting entries in it.
+  - `check_owner_only(w, path) -> Result[Unit, IoError]` and `file_check_owner_only(w, f : File) -> Result[Unit, IoError]` verify that an entry or open handle is accessible only to the current user, returning `PermissionDenied` otherwise.
+    `check_owner_only` does not follow a final symlink or junction (returning `FilesystemLoop` for a link).
+    POSIX requires `st_uid == geteuid()` and `(st_mode & 0o077) == 0`.
+    Windows reads the owner and DACL from the open handle (`GetSecurityInfo`).
+    It requires `SE_DACL_PRESENT`, a non-NULL `SE_DACL_PROTECTED` DACL, and an owner matching `TokenUser` (or `TokenOwner` when elevated).
+    The DACL must contain at least one non-inherit-only allow ACE for `TokenUser` and no allow ACE for any principal besides `TokenUser` and `LocalSystem` (unknown ACE types fail closed).
   - `set_times(w, path, atime_ms : Int64, mtime_ms : Int64) -> Result[Unit, IoError]` sets access and modification timestamps in Unix epoch milliseconds (aligned with `Metadata.mtime_ms`;
     negative timestamps before 1970 use floor division so `tv_nsec` stays in `0..999_999_999`), following a final symlink: POSIX `utimensat(AT_FDCWD, path, ts, 0)`;
     Windows `CreateFileW(FILE_WRITE_ATTRIBUTES, FILE_FLAG_BACKUP_SEMANTICS)` + `SetFileTime` (works for both files and directories;

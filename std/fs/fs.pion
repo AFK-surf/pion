@@ -153,6 +153,10 @@ extern "C" fn c_fs_lock_owner_range(
 
 extern "C" fn c_fs_chmod(path : Ptr, len : Int, mode : Int, err_buf : Ptr, err_cap : Int) -> Int = "pion_fs_std_chmod"
 
+extern "C" fn c_fs_check_owner_only(path : Ptr, len : Int, err_buf : Ptr, err_cap : Int) -> Int = "pion_fs_std_check_owner_only"
+
+extern "C" fn c_fs_fcheck_owner_only(h : Int64, err_buf : Ptr, err_cap : Int) -> Int = "pion_fs_std_fcheck_owner_only"
+
 extern "C" fn c_fs_readlink(path : Ptr, len : Int, err_buf : Ptr, err_cap : Int) -> Ptr = "pion_fs_std_readlink"
 
 extern "C" fn c_fs_atomic_create(
@@ -994,6 +998,28 @@ pub fn file_set_permissions(w : World, f : File, mode : Int) -> Result[Unit, ioe
   unsafe { ok_unit(with_file(f, fn(h) { unsafe { c_fs_fchmod(h, mode, err_buf, ERR_BUF_CAP) } }), err_buf) }
 }
 
+/// Checks that `path` (without following a final symlink or junction) is
+/// accessible only to the current user (POSIX: owned by `geteuid()` and
+/// `(mode & 0o077) == 0`; Windows: owned by the current user or token owner,
+/// protected non-NULL DACL granting access only to the current user and
+/// LocalSystem). Returns `PermissionDenied` when access is wider.
+pub fn check_owner_only(w : World, path : String) -> Result[Unit, ioerr::IoError] {
+  let _ = w
+  let err_buf = new_err_buf()
+  match (unsafe { ok_unit((unsafe { c_fs_check_owner_only(path.as_cstr(), path.length(), err_buf, ERR_BUF_CAP) }), err_buf) }) {
+    Ok(_) => Ok(())
+    Err(e) => Err(ctx(e, ": " + path))
+  }
+}
+
+/// Checks that the open handle `f` is accessible only to the current user
+/// (same rules as `check_owner_only`, without re-opening the path).
+pub fn file_check_owner_only(w : World, f : File) -> Result[Unit, ioerr::IoError] {
+  let _ = w
+  let err_buf = new_err_buf()
+  unsafe { ok_unit(with_file(f, fn(h) { unsafe { c_fs_fcheck_owner_only(h, err_buf, ERR_BUF_CAP) } }), err_buf) }
+}
+
 /// Syncs a directory on POSIX. Windows only checks that it is a directory.
 pub fn sync_dir(w : World, path : String) -> Result[Unit, ioerr::IoError] {
   let _ = w
@@ -1250,8 +1276,9 @@ fn create_dir_impl(path : String, mode : Int) -> Result[Bool, ioerr::IoError] {
 /// range) in a single `mkdir(path, mode)` call (no post-create `chmod` race).
 /// Returns `Ok(true)` when created, `Ok(false)` when a directory already
 /// exists at `path`, and `AlreadyExists` when a non-directory (file or
-/// dangling link) occupies `path`. Windows validates `mode` and creates the
-/// directory with `CreateDirectoryW`.
+/// dangling link) occupies `path`. On Windows, validates `mode` and creates
+/// the directory with `CreateDirectoryW`; when `(mode & 0o077) == 0`, sets a
+/// protected inheritable owner-only DACL at creation time.
 pub fn create_dir_mode(w : World, path : String, mode : Int) -> Result[Bool, ioerr::IoError] {
   let _ = w
   create_dir_mode_impl(path, mode)
