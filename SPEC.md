@@ -3940,15 +3940,16 @@ A self-contained, offline quick reference for agents writing Pion, compiled into
       A compiler that does not answer prints one `note:` on stderr and none of its objects is cached.
       A run asks once for each set of flags, and not at all when every object is a hit.
       The specs and configuration files it says it read are content-hashed dependencies.
-    - **Flags** are a list of known ones that name no input beyond the depfile (`-I`, `-isystem`, `-iquote`, `-include`, `-imacros`, `-D`, `-U`, `-O`, `-g`, `-std=`, `-W<warning>`, `-m`, `-f` other than plugins, profiles, modules and values with a path, `-Wa,` options, `-arch`, `-target` and the like, and the same for `cl.exe`).
+    - **Flags** are a list of known ones that name no input beyond the depfile (`-I`, `-isystem`, `-iquote`, `-include`, `-imacros`, `-D`, `-U`, `-O`, `-g`, `-std=`, `-W<warning>`, `-m`, `-f` other than plugins, profiles, modules and values with a path, `-Wa,` options, `-arch`, `-target` and the like, and the same for `cl.exe`;
+      `clang-cl` takes header directories and macros as `/I` and `/D`, not as `/clang:-I` or `/clang:-D`).
       Any other flag of the caller's (`@file`, `-idirafter`, `-iprefix`, `-B`, `-Wp,`, `-Xclang`, `--sysroot`, long spellings such as `--include-directory`) means no caching, and so do the variables `COMPILER_PATH`, `GCC_EXEC_PREFIX`, `CCC_OVERRIDE_OPTIONS` and, for `cl.exe` and `clang-cl`, `CL` / `_CL_`.
     - **`__has_include`** in the source, in a header that is not the compiler's own, or behind a macro that stands for it (`#define M __has_include`, `#define M(x) __has_include(x)`, also from `-D`):
       a literal name is looked up in every search directory; where it exists it is a content-hashed dependency, where it does not (or is no regular file) it is in `absent:`.
       The literal names that the compiler's own headers ask for (libstdc++ looks for TBB) are recorded the same way.
-      A name that is not a literal, `__has_include_next`, `__has_embed` and a name put together with `##` mean no caching, and so do `#embed`, `#pragma GCC dependency`, `include_alias` and a trigraph backslash.
+      A name that is not a literal, `__has_include_next`, `__has_embed` and a name put together with `##` (a macro such as glibc's `__CONCAT` may hold the `##`, so a first piece in a directive is enough: `__ha`, or `_` or `__` when another directive has `_ha` or `has`) mean no caching, and so do `#embed`, `#pragma GCC dependency`, `include_alias` and a trigraph backslash.
       This reads bytes, not tokens, so the language standard and inactive branches do not matter.
-    - **Assembly**: only when one of these files has the word `asm`, `.inc` in either case or `incbin`, or is assembly itself, the compiler preprocesses the source once more (`-E -P`, `/EP`) and the strings of every `asm` are joined and read.
-      `.inc`, `incbin`, `.macro`, `.irp`, `.altmacro`, a backslash left in the assembler text, an operand inside a directive's name (`.%c0ncbin`), an escape that spells a letter such a directive needs, or an `asm` that is not only string literals mean no caching.
+    - **Assembly**: only when one of these files has the word `asm`, `.inc` in either case or `incbin`, or is assembly itself, the compiler preprocesses the source once more (`-E -P`, `/EP`) and the strings of every `asm` are joined and read, their escapes resolved the way compilers do (`\i` is an `i`).
+      `.inc`, `incbin`, `.macro`, `.irp`, `.altmacro`, a backslash left in the assembler text, an operand or a choice inside a directive's name (`.%c0ncbin`, `.{i|i}ncbin`), or an `asm` that is not only string literals mean no caching.
     - **Precompiled headers**: GCC lists neither a `.gch` nor the header it stands for, so one that exists for an included header means no caching, and so does an `#include` of a macro whose header is on the list of `-M` but not in the depfile.
       The line `*.gch` in `absent:` says that no path of the manifest had a `.gch` beside it.
     - **Lines of `absent:`**: a path is absent when it does not exist or is a directory (`<header>.gch/` counts as there).
