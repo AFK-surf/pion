@@ -12,6 +12,33 @@ let CALL_HEAD : String =
   #|fn np() -> Pair { Pair::{ a: nb(), b: nb(), xs: [] } }
   #|let GI : Bag = nb()
   #|let KEEP : Array[Bag] = []
+  #|#thread_local
+  #|let TL_KEEP : Array[Bag] = []
+  #|struct BoxB { x : Bag }
+  #|let KEEP_ARR : Array[Array[Bag]] = []
+  #|let KEEP_BOX : Array[BoxB] = []
+  #|let KEEP_TUP : Array[(Bag, Int)] = []
+  #|let KEEP_OPT : Array[Option[Bag]] = []
+  #|let KEEP_EN : Array[En] = []
+  #|let KEEP_NEST : Array[Array[Array[Bag]]] = []
+  #|let KEEP_MAP : Array[Map[Int, Bag]] = []
+  #|fn stash_tl(b : Bag) -> Unit { TL_KEEP.push(b) }
+  #|fn stash_arr(ts : Array[Bag]) -> Unit { KEEP_ARR.push(ts) }
+  #|fn stash_box(b : BoxB) -> Unit { KEEP_BOX.push(b) }
+  #|fn stash_tup(p : (Bag, Int)) -> Unit { KEEP_TUP.push(p) }
+  #|fn stash_opt(o : Option[Bag]) -> Unit { KEEP_OPT.push(o) }
+  #|fn stash_en(e : En) -> Unit { KEEP_EN.push(e) }
+  #|fn stash_nest(tts : Array[Array[Bag]]) -> Unit { KEEP_NEST.push(tts) }
+  #|fn stash_map(mp : Map[Int, Bag]) -> Unit { KEEP_MAP.push(mp) }
+  #|fn stash_imm(ts : ImmArray[Bag]) -> Unit { if ts.length() > 0 { KEEP.push(ts[0]) } }
+  #|fn set_box(b : BoxB, m : Map[String, Int]) -> Unit { b.x.m = m }
+  #|fn set_tup(p : (Bag, Int), m : Map[String, Int]) -> Unit { p.0.m = m }
+  #|fn set_opt(o : Option[Bag], m : Map[String, Int]) -> Unit { match o { Some(b) => b.m = m; None => () } }
+  #|fn set_en(e : En, m : Map[String, Int]) -> Unit { match e { Two2(b, _) => b.m = m; No => () } }
+  #|fn set_nest(tts : Array[Array[Bag]], m : Map[String, Int]) -> Unit { for ts in tts { for t in ts { t.m = m } } }
+  #|fn set_map(mp : Map[Int, Bag], m : Map[String, Int]) -> Unit { match mp.get(0) { Some(b) => b.m = m; None => () } }
+  #|fn set_imm(ts : ImmArray[Bag], m : Map[String, Int]) -> Unit { if ts.length() > 0 { ts[0].m = m } }
+  #|fn Bag::reg_mut(mut self : Bag) -> Unit { KEEP.push(self) }
   #|fn put(b : Bag, m : Map[String, Int]) -> Unit { b.m = m }
   #|fn app(b : Bag, f : (Bag) -> Unit) -> Unit { f(b) }
   #|fn mix(p : Pair) -> Unit { p.b.m = p.a.m }
@@ -210,13 +237,126 @@ test "lock regions: an object that a call may have kept is outside the lock from
   assert(ds.length() == 1 && json.contains("KEEP") && json.contains("could keep it past the lock"), json)
   // The same when the function is a dependency's.
   let dep = check_source_files_with_imports("dep", ["lib.pion"], [
-    "pub struct Bag { pub mut m : Map[String, Int] }\nlet KEEP : Array[Bag] = []\npub fn keep_g(b : Bag) -> Unit { KEEP.push(b) }\npub fn count(b : Bag) -> Int { b.m.length() }\n",
+    "pub struct Bag { pub mut m : Map[String, Int] }\nlet KEEP : Array[Bag] = []\n#thread_local\nlet TL_KEEP : Array[Bag] = []\npub fn keep_g(b : Bag) -> Unit { KEEP.push(b) }\npub fn keep_wrap(b : Bag) -> Unit { keep_g(b) }\npub fn keep_tl(b : Bag) -> Unit { TL_KEEP.push(b) }\npub fn Bag::reg(self : Bag) -> Unit { KEEP.push(self) }\npub fn count(b : Bag) -> Int { b.m.length() }\n",
   ], [], true)
   assert(dep.diagnostics.length() == 0, check_result_to_json(dep.diagnostics))
-  let cr = check_source_files_with_imports("app", ["lib.pion"], [
-    "import \"dep\"\npub fn q(g : Mutex[dep::Bag]) -> Unit { g.with_lock(fn(v) { let t = dep::Bag::{ m: Map::new() }; dep::keep_g(t); t.m = v.m }) }\n",
+  for body in [
+    "dep::keep_g(t); t.m = v.m",
+    "dep::keep_wrap(t); t.m = v.m",
+    "dep::keep_tl(t); t.m = v.m",
+    "t.reg(); t.m = v.m",
+  ] {
+    let cr = check_source_files_with_imports("app", ["lib.pion"], [
+      "import \"dep\"\npub fn q(g : Mutex[dep::Bag]) -> Unit { g.with_lock(fn(v) { let t = dep::Bag::{ m: Map::new() }; " + body + " }) }\n",
+    ], [ImportedPkg::{ name: "dep", tc: dep.tc }], true)
+    assert(cr.diagnostics.length() == 1 && cr.diagnostics[0].code == "E_NOT_SEND", body + "\n" + check_result_to_json(cr.diagnostics))
+  }
+  let ok_dep = check_source_files_with_imports("app", ["lib.pion"], [
+    "import \"dep\"\npub fn q(g : Mutex[dep::Bag]) -> Unit { g.with_lock(fn(v) { let t = dep::Bag::{ m: Map::new() }; ignore(dep::count(t)); t.m = v.m }) }\n",
   ], [ImportedPkg::{ name: "dep", tc: dep.tc }], true)
-  assert(cr.diagnostics.length() == 1 && cr.diagnostics[0].code == "E_NOT_SEND", check_result_to_json(cr.diagnostics))
+  assert(ok_dep.diagnostics.length() == 0, check_result_to_json(ok_dep.diagnostics))
+}
+
+///|
+test "lock regions: retained object through containers, method receivers and parts" {
+  call_rejects([
+    "let t = nb(); fb.g(t); t.m = v.a.m",
+    "let t = nb(); stash_tl(t); t.m = v.a.m",
+    "let mut t = nb(); t.reg_mut(); t.m = v.a.m",
+    "let t = np(); stash(t.a); t.a.m = v.a.m",
+    "let t = np(); t.a.reg(); t.a.m = v.a.m",
+    "let t = nb(); let b = BoxB::{ x: t }; set_box(b, v.a.m); os.push(t)",
+    "let t = nb(); let b = BoxB::{ x: t }; stash_box(b); t.m = v.a.m",
+    "let t = nb(); let p = (t, 0); set_tup(p, v.a.m); os.push(t)",
+    "let t = nb(); let p = (t, 0); stash_tup(p); t.m = v.a.m",
+    "let t = nb(); let o2 : Option[Bag] = Some(t); set_opt(o2, v.a.m); os.push(t)",
+    "let t = nb(); let o2 : Option[Bag] = Some(t); stash_opt(o2); t.m = v.a.m",
+    "let t = nb(); let e = En::Two2(t, nb()); set_en(e, v.a.m); os.push(t)",
+    "let t = nb(); let e = En::Two2(t, nb()); stash_en(e); t.m = v.a.m",
+    "let t = nb(); let ts : Array[Bag] = []; ts.push(t); setall(ts, v.a.m); os.push(t)",
+    "let t = nb(); let ts : Array[Bag] = []; ts.push(t); stash_arr(ts); t.m = v.a.m",
+    "let ts : Array[Bag] = []; stash_arr(ts); let t = nb(); ts.push(t); t.m = v.a.m",
+    "let t = nb(); let tts = [[t]]; set_nest(tts, v.a.m); os.push(t)",
+    "let t = nb(); let tts = [[t]]; stash_nest(tts); t.m = v.a.m",
+    "let t = nb(); let mp : Map[Int, Bag] = Map::new(); mp.set(0, t); set_map(mp, v.a.m); os.push(t)",
+    "let t = nb(); let mp : Map[Int, Bag] = Map::new(); mp.set(0, t); stash_map(mp); t.m = v.a.m",
+    "let t = nb(); let ts = [t].to_imm(); set_imm(ts, v.a.m); os.push(t)",
+    "let t = nb(); let ts = [t].to_imm(); stash_imm(ts); t.m = v.a.m",
+    "let t = nb(); let ts = FixedArray::make(1, t); ts[0].m = v.a.m; os.push(t)",
+    "let t = nb(); let r : Result[Bag, Int] = Ok(t); match r { Ok(b) => b.m = v.a.m; Err(_) => () }; os.push(t)",
+    "let t = nb(); let mut k = fn() -> Bag { nb() }; for i in 0..<2 { ignore(i); let res = k(); TL_KEEP.push(res); k = fn() -> Bag { t } }; t.m = v.a.m",
+    "let t = nb(); let mut k = fn() -> Bag { nb() }; let step = fn() -> Unit { let res = k(); TL_KEEP.push(res) }; step(); k = fn() -> Bag { t }; step(); t.m = v.a.m",
+    "let t = nb(); let mut k = fn(_i : Int) -> Bag { nb() }; for i in 0..<2 { ignore(i); let res = FixedArray::makei(1, k); TL_KEEP.push(res[0]); k = fn(_j : Int) -> Bag { t } }; t.m = v.a.m",
+  ])
+  // Escaped disjoint argument must not skip linking closure-stored external values into fresh targets.
+  let p02 =
+    #|struct Bag1 { mut m1 : Map[String, Int] }
+    #|struct Bag2 { mut m2 : Map[Int, Int], mut xs2 : Array[Map[Int, Int]], mut kids2 : Array[Bag2] }
+    #|struct Dummy { mut d : Map[Byte, Byte] }
+    #|#thread_local
+    #|let TB_D : Array[Dummy] = []
+    #|fn nb2() -> Bag2 { Bag2::{ m2: Map::new(), xs2: [], kids2: [] } }
+    #|fn nd() -> Dummy { Dummy::{ d: Map::new() } }
+    #|struct Pad { mut p : Map[Byte, Int] }
+    #|enum MyEnum { Init(Pad); Hold(Bag2) }
+    #|struct BoxEnum { mut e : MyEnum, mut toks : Array[Map[Bool, Int]] }
+    #|struct BagBox { mut tok : Map[Bool, Int], mut boxes : Array[BoxEnum] }
+    #|struct Holder { mut arr : Array[String], mut xs : Array[Map[Int, Int]], mut kids : Array[Holder] }
+    #|struct WrapArr { mut arr : Array[String] }
+    #|fn nh() -> Holder { Holder::{ arr: [], xs: [], kids: [] } }
+    #|fn app2_disjoint(a : Bag2, b : Dummy, f : (Bag2) -> Unit) -> Unit { ignore(b); f(a) }
+    #|fn app2_h(a : Holder, b : Dummy, f : (Holder) -> Unit) -> Unit { ignore(b); f(a) }
+    #|fn make_and_store(bx : BoxEnum, b : Dummy, f : (Bag2) -> Unit) -> Unit { ignore(b); let x = nb2(); f(x); bx.e = MyEnum::Hold(x) }
+    #|pub fn q_esc(g1 : Mutex[Bag1], g2 : Mutex[Bag2], o2 : Bag2, os_d : Array[Dummy]) -> Unit {
+    #|  g1.with_lock(fn(v1) { ignore(v1); let c = fn(b : Bag2) { b.m2 = o2.m2 }; g2.with_lock(fn(v2) { let t = nb2(); let dm = nd(); os_d.push(dm); app2_disjoint(t, dm, c); t.xs2.push(v2.m2); v2.kids2.push(t) }) })
+    #|}
+    #|pub fn q_tl(g1 : Mutex[Bag1], g2 : Mutex[Bag2], o2 : Bag2) -> Unit {
+    #|  g1.with_lock(fn(v1) { ignore(v1); let c = fn(b : Bag2) { b.m2 = o2.m2 }; g2.with_lock(fn(v2) { let t = nb2(); let dm = nd(); TB_D.push(dm); app2_disjoint(t, dm, c); t.xs2.push(v2.m2); v2.kids2.push(t) }) })
+    #|}
+    #|pub fn q_outer(g1 : Mutex[Bag1], g2 : Mutex[Bag2], o2 : Bag2, o_d : Dummy) -> Unit {
+    #|  g1.with_lock(fn(v1) { ignore(v1); let c = fn(b : Bag2) { b.m2 = o2.m2 }; g2.with_lock(fn(v2) { let t = nb2(); app2_disjoint(t, o_d, c); t.xs2.push(v2.m2); v2.kids2.push(t) }) })
+    #|}
+    #|pub fn q_detached_fresh(g1 : Mutex[Bag1], g2 : Mutex[Holder], base : Array[String], out : Array[Array[String]], os_d : Array[Dummy]) -> Unit {
+    #|  g1.with_lock(fn(v1) { ignore(v1); let snap = base.copy(); out.push(snap); let c = fn(h : Holder) { h.arr = snap }; g2.with_lock(fn(v2) { let t = nh(); let dm = nd(); os_d.push(dm); app2_h(t, dm, c); v2.kids.push(t) }) })
+    #|}
+    #|pub fn q_detached_owner(g1 : Mutex[Bag1], g2 : Mutex[Holder], base : Array[String], out : Array[Array[String]], o_d : Dummy) -> Unit {
+    #|  g1.with_lock(fn(v1) { ignore(v1); let snap = base.copy(); out.push(snap); let c = fn(h : Holder) { h.arr = snap }; g2.with_lock(fn(v2) { app2_h(v2, o_d, c) }) })
+    #|}
+    #|pub fn q_detached_indirect_cap(g1 : Mutex[Bag1], g2 : Mutex[Holder], base : Array[String], out_h : Holder, o_d : Dummy) -> Unit {
+    #|  g1.with_lock(fn(v1) { ignore(v1); let w = WrapArr::{ arr: base.copy() }; let c = fn(h : Holder) { h.arr = w.arr }; c(out_h); g2.with_lock(fn(v2) { app2_h(v2, o_d, c) }) })
+    #|}
+    #|pub fn q_literal_enum(g1 : Mutex[Bag1], g2 : Mutex[BagBox], o2 : Bag2, os_d : Array[Dummy]) -> Unit {
+    #|  g1.with_lock(fn(v1) { ignore(v1); let c = fn(b : Bag2) { b.m2 = o2.m2 }; g2.with_lock(fn(v2) { let t = BoxEnum::{ e: MyEnum::Init(Pad::{ p: Map::new() }), toks: [] }; let dm = nd(); os_d.push(dm); make_and_store(t, dm, c); t.toks.push(v2.tok); v2.boxes.push(t) }) })
+    #|}
+  let (ok2, json2, ds2) = check_one(p02)
+  assert(!ok2 && ds2.length() >= 7, json2)
+  for d in ds2 { assert(d.code == "E_NOT_SEND", json2) }
+  // Nested lock release refreshes MgAskSupply span to the closure's debt store line once replay adds it.
+  let p23 =
+    #|struct Bag1 { mut m1 : Map[String, Int] }
+    #|struct Bag2 { mut m2 : Map[Int, Int] }
+    #|#thread_local let TB1 : Array[Bag1] = []
+    #|fn supply1(k : (Bag1) -> Unit) -> Unit { k(TB1[0]) }
+    #|pub fn q_supply_span(g1 : Mutex[Bag1], g2 : Mutex[Bag2]) -> Unit {
+    #|  g1.with_lock(fn(v1) {
+    #|    let mut step : (Bag1) -> Unit = fn(_b : Bag1) {}
+    #|    let c = fn(b : Bag1) {
+    #|      b.m1 = Map::new()
+    #|      step(b)
+    #|    }
+    #|    for _i in 0..<2 {
+    #|      g2.with_lock(fn(v2) {
+    #|        ignore(v2.m2.length())
+    #|        supply1(c)
+    #|      })
+    #|      step = fn(x : Bag1) {
+    #|        x.m1 = v1.m1
+    #|      }
+    #|    }
+    #|  })
+    #|}
+  let (ok3, json3, ds3) = check_one(p23)
+  assert(!ok3 && ds3.length() == 2 && ds3[0].code == "E_NOT_SEND" && ds3[1].code == "E_NOT_SEND" && ds3[1].line == 18 && ds3[1].col == 18, json3)
 }
 
 ///|

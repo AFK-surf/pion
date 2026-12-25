@@ -3707,16 +3707,28 @@ fn mg_propagate_origins(
 }
 
 ///|
-/// A call in a `Mutex` callback that gets part of the guarded value.
+/// Why a call in a `Mutex` callback must not reach top-level state of some type.
+enum MgLockAskKind {
+  /// An argument holding part of the guarded value could be kept there.
+  MgAskKeep
+  /// A closure parameter supplied by the call could be taken from there.
+  MgAskSupply
+  /// The call's result, into which part of the guarded value is stored, could come from there.
+  MgAskResult
+}
+
+///|
+struct MgLockAsk {
+  ty : Ty
+  at : Span
+  kind : MgLockAskKind
+}
+
+///|
+/// A call in a `Mutex` callback that must be checked against top-level state.
 struct MgLockCall {
   call : Expr
-  /// The types of those arguments.
-  tys : Array[Ty]
-  /// Types of the closure parameters that the call supplies and the closure stores into (or
-  /// keeps), and where: top-level state must not supply them.
-  taken : Array[(Ty, Span)]
-  /// Type of its result, if part of the guarded value is stored in that.
-  mut made : Option[Ty]
+  mut asks : Array[MgLockAsk]
   /// Arguments (`mg_arg_bit`; a receiver is the first) that may bring a function value
   /// the callee can call with them. A closure literal has been checked by itself.
   fn_args : Int
@@ -3930,32 +3942,35 @@ fn mg_oblig_param_tys(tc : TypeChecker, tm : String, targ : Ty) -> Array[Ty] {
 ///|
 fn mg_report_lock_call(
   tc : TypeChecker, sp : Span, t : Ty, origin : String, via : Map[String, String], key : String, inst~ : String = "",
-  supplies~ : Bool = false, made~ : Bool = false,
+  kind~ : MgLockAskKind = MgAskKeep,
 ) -> Unit {
   let state = if origin == "" { "`#thread_local` state" } else { mg_format_any_thread_origin(tc, origin) }
-  let what = if made {
-    "cannot store part of a value guarded by a `Mutex` in what this call returns: it may come from "
-  } else if supplies {
-    "cannot store part of a value guarded by a `Mutex` in a closure parameter that a call may take from "
-  } else if inst == "" {
-    "cannot pass part of a value guarded by a `Mutex` to a function that reaches "
-  } else {
-    "cannot use this type here: `" + inst + "` passes part of a value guarded by a `Mutex` to its trait method, which reaches "
+  let (what, fix) = match kind {
+    MgAskResult => (
+      "cannot store part of a value guarded by a `Mutex` in what this call returns: it may come from " + state,
+      "store only Send data in the result, or call a function that makes a new object and does not reach such state",
+    )
+    MgAskSupply => (
+      "cannot store part of a value guarded by a `Mutex` in a closure parameter that a call may take from " + state,
+      "store only Send data in the parameter, or call a function that does not take objects from such state",
+    )
+    MgAskKeep => (
+      (if inst == "" {
+        "cannot pass part of a value guarded by a `Mutex` to a function that reaches "
+      } else {
+        "cannot use this type here: `" + inst + "` passes part of a value guarded by a `Mutex` to its trait method, which reaches "
+      }) + state + ", which could keep it past the lock",
+      "pass only Send data from the guarded value, or guard that state with a `Mutex` too",
+    )
   }
   tc_err(
     tc,
     sp,
     "E_NOT_SEND",
-    what + state + (if supplies || made { "" } else { ", which could keep it past the lock" }) + mg_chain_suffix(tc, via, key),
+    what + mg_chain_suffix(tc, via, key),
     "Send, or a function that does not reach such state",
     ty_to_string(t),
-    if made {
-      "store only Send data in the result, or call a function that makes a new object and does not reach such state"
-    } else if supplies {
-      "store only Send data in the parameter, or call a function that does not take objects from such state"
-    } else {
-      "pass only Send data from the guarded value, or guard that state with a `Mutex` too"
-    },
+    fix,
   )
 }
 
@@ -4715,27 +4730,28 @@ fn tc_check_mut_globals_concurrency(
   let roots = [paths, tls_paths]
   for i in 0..lock_calls.length() {
     let key = "lock:" + i.to_string()
-    match mg_lock_escape(tc, key, lock_calls[i].tys, roots, rev_edges, impl_by_key, method_by_key, pub_nodes) {
-      Some((t, origin, via)) => mg_report_lock_call(tc, expr_span(lock_calls[i].call), t, origin, via, key)
-      None => {
-        for want in lock_calls[i].taken {
-          let (t, at) = want
-          match mg_lock_escape(tc, key, [t], roots, rev_edges, impl_by_key, method_by_key, pub_nodes) {
-            Some((_, origin, via)) => {
-              mg_report_lock_call(tc, at, t, origin, via, key, supplies=true)
-              break
-            }
-            None => ()
-          }
+    let mut kept_err = false
+    for ask in lock_calls[i].asks {
+      if !(ask.kind is MgAskKeep) { continue }
+      match mg_lock_escape(tc, key, [ask.ty], roots, rev_edges, impl_by_key, method_by_key, pub_nodes) {
+        Some((_, origin, via)) => {
+          mg_report_lock_call(tc, ask.at, ask.ty, origin, via, key, kind=MgAskKeep)
+          kept_err = true
+          break
         }
-        match lock_calls[i].made {
-          Some(t) =>
-            match mg_lock_escape(tc, key, [t], roots, rev_edges, impl_by_key, method_by_key, pub_nodes) {
-              Some((_, origin, via)) => mg_report_lock_call(tc, expr_span(lock_calls[i].call), t, origin, via, key, made=true)
-              None => ()
-            }
-          None => ()
+        None => ()
+      }
+    }
+    if kept_err { continue }
+    let mut sup_err = false
+    for ask in lock_calls[i].asks {
+      if ask.kind is MgAskKeep || (sup_err && ask.kind is MgAskSupply) { continue }
+      match mg_lock_escape(tc, key, [ask.ty], roots, rev_edges, impl_by_key, method_by_key, pub_nodes) {
+        Some((_, origin, via)) => {
+          mg_report_lock_call(tc, ask.at, ask.ty, origin, via, key, kind=ask.kind)
+          if ask.kind is MgAskSupply { sup_err = true }
         }
+        None => ()
       }
     }
   }
