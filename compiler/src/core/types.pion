@@ -603,7 +603,14 @@ pub struct EnvScopes {
 }
 
 ///|
-pub struct Env {
+pub struct MoveFixCand {
+  diag_idx : Int
+  span : Span
+  name : String
+}
+
+///|
+struct Env {
   mut in_unsafe : Bool
   mut unsafe_guard_kind : String
   mut unsafe_guard_span : Span
@@ -658,11 +665,17 @@ pub struct Env {
   mut last_expr_send_clo : Bool
   mut last_expr_pure_send_clo : Bool
   mut children_all_fresh : Bool
+  mut children_all_lit_fresh : Bool
   mut pat_bind_fresh : Bool
   /// `is_weak` of what the three fields above say (only with `track_verify_alias`).
   mut last_expr_weak : Bool
   mut children_weak : Bool
   mut pat_bind_weak : Bool
+  /// Whether the `EIdent` just checked was uniquely owned (or a Send closure) before losing uniqueness.
+  mut last_ident_move_ok : Bool
+  mut last_ident_move_sc : Bool
+  /// Missing-`move` `E_NOT_SEND` sites recorded in the current declaration body.
+  mut move_fix_cands : Option[Array[MoveFixCand]]
   /// Lazily allocated unique-after-call tracking state (stays `None` unless needed).
   mut uc : Option[UcTrack]
   mut branch_depth : Int
@@ -1405,10 +1418,14 @@ fn env_new(ret_ty : Ty, type_params : Array[String]) -> Env {
     last_expr_send_clo: false,
     last_expr_pure_send_clo: false,
     children_all_fresh: true,
+    children_all_lit_fresh: true,
     pat_bind_fresh: false,
     last_expr_weak: false,
     children_weak: false,
     pat_bind_weak: false,
+    last_ident_move_ok: false,
+    last_ident_move_sc: false,
+    move_fix_cands: None,
     uc: None,
     branch_depth: 0,
     uniq_repeat_depth: 0,
@@ -1477,10 +1494,14 @@ fn env_new_pooled(
     last_expr_send_clo: false,
     last_expr_pure_send_clo: false,
     children_all_fresh: true,
+    children_all_lit_fresh: true,
     pat_bind_fresh: false,
     last_expr_weak: false,
     children_weak: false,
     pat_bind_weak: false,
+    last_ident_move_ok: false,
+    last_ident_move_sc: false,
+    move_fix_cands: None,
     uc: None,
     branch_depth: 0,
     uniq_repeat_depth: 0,
@@ -10086,13 +10107,14 @@ fn check_method_call(
           }
           let defaulted = elem is TInt && tc_chan_defaulted(tc, env, obj)
           let aty = check_expr(tc, env, arg, Some(if defaulted { TError } else { elem }))
+          let arg_ty_ok = ty_compat(elem, aty)
           if defaulted {
             if !ty_contains_never(aty) && !ty_compat(TInt, aty) {
               tc_channel_annotation(tc, expr_span(arg), aty)
             } else if aty is TError {
               tc_refine_fn_values(tc, env, arg, TInt, "in the value sent over a channel of `Int`")
             }
-          } else if !ty_compat(elem, aty) {
+          } else if !arg_ty_ok {
             tc_err(
               tc,
               expr_span(arg),
@@ -10132,6 +10154,9 @@ fn check_method_call(
                 "convert to a `Send` type (e.g. `ImmBytes`/`ImmArray`), wrap in `Mutex::new(...)`, or move a freshly created unaliased local",
               ),
             )
+            if (defaulted || arg_ty_ok) && !(aty is TError) {
+              tc_note_missing_move(tc, env, arg, allow_send_clo=true)
+            }
           }
         }
         return if method_name == "try_send" { TResult(TBool, TUnit) } else { TBool }

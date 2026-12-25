@@ -5033,6 +5033,7 @@ fn tc_check_mut_globals_concurrency(
     return
   }
 
+  let mg_d0 = tc.diagnostics.length()
   if tainted.length() > 0 {
     mg_check_boundary_decls(pkg, tc, check_file, paths)
   }
@@ -5041,6 +5042,48 @@ fn tc_check_mut_globals_concurrency(
   }
   if lk_paths.origins.length() > 0 {
     mg_check_boundary_decls(pkg, tc, check_file, lk_paths)
+  }
+  if tc.diagnostics.length() > mg_d0 {
+    let mut di = 0
+    while di < mg_d0 {
+      let d = tc.diagnostics[di]
+      if d.code == "E_NOT_SEND" && d.edits.length() == 1 &&
+        d.edits[0].applicability == "machine" && d.edits[0].replacement == "move " {
+        let ed = d.edits[0]
+        let mut hit = false
+        let mut mi = mg_d0
+        while mi < tc.diagnostics.length() {
+          let md = tc.diagnostics[mi]
+          if md.file == ed.file && md.line == ed.line && md.col == ed.col {
+            hit = true
+            break
+          }
+          mi = mi + 1
+        }
+        if hit {
+          let marker = ": write `move "
+          let mut cut = -1
+          let mut k = 0
+          while k + marker.length() <= d.message.length() {
+            if slice_str(d.message, k, k + marker.length()) == marker { cut = k; break }
+            k = k + 1
+          }
+          let restored_msg = if cut >= 0 {
+            let head = slice_str(d.message, 0, cut)
+            if starts_with_str(head, "cannot send ") { head } else { head + ": value may be aliased" }
+          } else {
+            d.message
+          }
+          tc.diagnostics[di] = Diagnostic::{
+            ..d,
+            message: restored_msg,
+            fixit: "pass a freshly created value or transfer an unaliased local with `move`",
+            edits: [],
+          }
+        }
+      }
+      di = di + 1
+    }
   }
 }
 

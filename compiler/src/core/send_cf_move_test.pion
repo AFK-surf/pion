@@ -1,0 +1,507 @@
+///|
+fn cf_check(src : String) -> (Array[Diagnostic], String) {
+  let pr = parse_source("cf.pion", src)
+  assert_eq(pr.diagnostics.length(), 0)
+  let pkg = Package::{ name: "cf", files: [pr.file] }
+  let cr = check_package(pkg)
+  (cr.diagnostics, check_result_to_json(cr.diagnostics))
+}
+
+///|
+fn cf_expect_ok(label : String, src : String) -> Unit {
+  let (ds, js) = cf_check(src)
+  assert_true(ds.length() == 0, label + ": expected 0 diagnostics, got " + js)
+}
+
+///|
+fn cf_expect_not_send(label : String, src : String) -> Array[Diagnostic] {
+  let (ds, js) = cf_check(src)
+  let mut has = false
+  for d in ds {
+    if d.code == "E_NOT_SEND" { has = true }
+  }
+  assert_true(has, label + ": expected E_NOT_SEND, got " + js)
+  ds
+}
+
+///|
+fn cf_expect_move_machine_edit(label : String, src : String, var_name : String) -> Unit {
+  let (ds, js) = cf_check(src)
+  assert_true(ds.length() == 1 && ds[0].code == "E_NOT_SEND", label + ": expected single E_NOT_SEND, got " + js)
+  assert_true(str_contains(ds[0].message, "move " + var_name), label + ": message missing move hint: " + ds[0].message)
+  assert_true(str_contains(ds[0].fixit, "move " + var_name), label + ": fixit missing move hint: " + ds[0].fixit)
+  assert_true(
+    ds[0].edits.length() == 1 &&
+    ds[0].edits[0].applicability == "machine" &&
+    ds[0].edits[0].replacement == "move ",
+    label + ": expected single machine edit inserting `move `, got " + js,
+  )
+  assert_true(str_contains(js, "\"applicability\":\"machine\""), label + ": JSON missing machine applicability: " + js)
+  let patched = apply_edits(src, "cf.pion", all_edits(ds))
+  let (ds2, js2) = cf_check(patched)
+  assert_true(ds2.length() == 0, label + ": patched code failed to check:\n" + patched + "\n" + js2)
+}
+
+///|
+fn cf_expect_no_machine_edit(label : String, src : String) -> Unit {
+  let (ds, js) = cf_check(src)
+  let mut has = false
+  for d in ds {
+    if d.code == "E_NOT_SEND" { has = true }
+    for e in d.edits {
+      assert_true(e.applicability != "machine", label + ": unexpected machine edit: " + js)
+    }
+  }
+  assert_true(has, label + ": expected E_NOT_SEND, got " + js)
+}
+
+///|
+test "C: Send literal components preserve freshness inline and in functions" {
+  let base =
+    "struct State {\n  mu : Mutex[Int]\n  ch : Channel[Int]\n  at : AtomicInt\n  buf : Array[Int]\n}\n" +
+    "enum Wrap {\n  Item(Mutex[Int], Array[Int])\n}\n" +
+    "fn take_state(move s : State) -> Unit { let _ = s }\n" +
+    "fn make_state(m : Mutex[Int], ch : Channel[Int], at : AtomicInt) -> State {\n" +
+    "  State::{ mu: m, ch: ch, at: at, buf: [1, 2] }\n" +
+    "}\n" +
+    "fn make_tuple(m : Mutex[Int]) -> (Mutex[Int], Array[Int]) { (m, [1]) }\n" +
+    "fn make_arr(m : Mutex[Int]) -> Array[Mutex[Int]] { [m] }\n" +
+    "fn make_wrap(m : Mutex[Int]) -> Wrap { Wrap::Item(m, [1]) }\n" +
+    "fn make_dot_wrap(m : Mutex[Int]) -> Wrap { .Item(m, [1]) }\n" +
+    "pub fn ok(m : Mutex[Int], ch : Channel[Int], at : AtomicInt) -> Unit {\n" +
+    "  let s1 = State::{ mu: m, ch: ch, at: at, buf: [1, 2] }\n" +
+    "  let _ = Mutex::new(move s1)\n" +
+    "  let s2 = make_state(m, ch, at)\n" +
+    "  take_state(move s2)\n" +
+    "  let s2b = make_state(m, ch, at)\n" +
+    "  let _ = Mutex::new(move s2b)\n" +
+    "  let t1 = (m, [1])\n" +
+    "  let _ = Mutex::new(move t1)\n" +
+    "  let t2 = make_tuple(m)\n" +
+    "  let _ = Mutex::new(move t2)\n" +
+    "  let a1 = [m]\n" +
+    "  let _ = Mutex::new(move a1)\n" +
+    "  let a2 = make_arr(m)\n" +
+    "  let _ = Mutex::new(move a2)\n" +
+    "  let w1 = Wrap::Item(m, [1])\n" +
+    "  let _ = Mutex::new(move w1)\n" +
+    "  let w2 = make_wrap(m)\n" +
+    "  let _ = Mutex::new(move w2)\n" +
+    "  let w3 : Wrap = .Item(m, [1])\n" +
+    "  let _ = Mutex::new(move w3)\n" +
+    "  let w4 = make_dot_wrap(m)\n" +
+    "  let _ = Mutex::new(move w4)\n" +
+    "}\n"
+  cf_expect_ok("C positive struct/tuple/array/enum", base)
+
+  // Generic T : Send is allowed as a Send component.
+  let gen_send =
+    "struct BoxS[T] { v : T; buf : Array[Int] }\n" +
+    "pub fn ok_gen[T : Send](x : T) -> Mutex[BoxS[T]] {\n" +
+    "  let b = BoxS::{ v: x, buf: [1] }\n" +
+    "  Mutex::new(move b)\n" +
+    "}\n"
+  cf_expect_ok("C positive T : Send", gen_send)
+}
+
+///|
+test "C: negative true-aliasing, Ptr, Strong, unconstrained T, and #verify strictness" {
+  // 1. Sibling aliased Array (inline vs function)
+  let sib_hdr = "struct State { mu : Mutex[Int]; buf : Array[Int] }\n"
+  let _ = cf_expect_not_send(
+    "C neg sibling array inline",
+    sib_hdr + "pub fn f(m : Mutex[Int], a : Array[Int]) -> Unit {\n  let s = State::{ mu: m, buf: a }\n  let _ = Mutex::new(move s)\n}\n",
+  )
+  let _ = cf_expect_not_send(
+    "C neg sibling array fn",
+    sib_hdr + "fn mk(m : Mutex[Int], a : Array[Int]) -> State { State::{ mu: m, buf: a } }\n" +
+    "pub fn f(m : Mutex[Int], a : Array[Int]) -> Unit {\n  let s = mk(m, a)\n  let _ = Mutex::new(move s)\n}\n",
+  )
+
+  // 2. Inner mutable shared struct (inline vs function)
+  let mut_hdr = "struct Inner { mut n : Int }\nstruct Outer { inner : Inner; buf : Array[Int] }\n"
+  let _ = cf_expect_not_send(
+    "C neg inner mut struct inline",
+    mut_hdr + "pub fn f(x : Inner) -> Unit {\n  let o = Outer::{ inner: x, buf: [1] }\n  let _ = Mutex::new(move o)\n}\n",
+  )
+  let _ = cf_expect_not_send(
+    "C neg inner mut struct fn",
+    mut_hdr + "fn mk(x : Inner) -> Outer { Outer::{ inner: x, buf: [1] } }\n" +
+    "pub fn f(x : Inner) -> Unit {\n  let o = mk(x)\n  let _ = Mutex::new(move o)\n}\n",
+  )
+
+  // 3. Outer stored away / aliased
+  let _ = cf_expect_not_send(
+    "C neg outer aliased",
+    sib_hdr + "pub fn f(m : Mutex[Int]) -> Unit {\n  let s = State::{ mu: m, buf: [1] }\n  let keep = s\n  let _ = Mutex::new(move s)\n  let _ = keep.buf.length()\n}\n",
+  )
+
+  // 4. Mutex containing Strong (inline vs function)
+  let str_hdr = "struct Node { v : Int }\nstruct Hold { mu : Mutex[Strong[Node]]; buf : Array[Int] }\n"
+  let _ = cf_expect_not_send(
+    "C neg Mutex[Strong] inline",
+    str_hdr + "pub fn f(m : Mutex[Strong[Node]]) -> Unit {\n  let h = Hold::{ mu: m, buf: [1] }\n  let _ = Mutex::new(move h)\n}\n",
+  )
+  let _ = cf_expect_not_send(
+    "C neg Mutex[Strong] fn",
+    str_hdr + "fn mk(m : Mutex[Strong[Node]]) -> Hold { Hold::{ mu: m, buf: [1] } }\n" +
+    "pub fn f(m : Mutex[Strong[Node]]) -> Unit {\n  let h = mk(m)\n  let _ = Mutex::new(move h)\n}\n",
+  )
+
+  // 5. Struct containing Ptr (inline vs function)
+  let ptr_hdr = "struct Raw { p : Ptr }\nstruct WithRaw { r : Raw; buf : Array[Int] }\n"
+  let _ = cf_expect_not_send(
+    "C neg Ptr struct inline",
+    ptr_hdr + "pub fn f(r : Raw) -> Unit {\n  let w = WithRaw::{ r: r, buf: [1] }\n  let _ = Mutex::new(move w)\n}\n",
+  )
+  let _ = cf_expect_not_send(
+    "C neg Ptr struct fn",
+    ptr_hdr + "fn mk(r : Raw) -> WithRaw { WithRaw::{ r: r, buf: [1] } }\n" +
+    "pub fn f(r : Raw) -> Unit {\n  let w = mk(r)\n  let _ = Mutex::new(move w)\n}\n",
+  )
+
+  // 6. Unconstrained generic T and Mutex[T] (inline vs function), contrasted with T : Send inline
+  let gen_hdr = "struct BoxG[T] { v : T; buf : Array[Int] }\nstruct BoxM[T] { mu : Mutex[T]; buf : Array[Int] }\n"
+  cf_expect_ok(
+    "C pos T : Send inline",
+    gen_hdr +
+    "pub fn f[T : Send](x : T, m : Mutex[T]) -> Unit {\n" +
+    "  let b1 = BoxG::{ v: x, buf: [1] }\n  let _ = Mutex::new(move b1)\n" +
+    "  let m1 = BoxM::{ mu: m, buf: [1] }\n  let _ = Mutex::new(move m1)\n" +
+    "}\n",
+  )
+  let _ = cf_expect_not_send(
+    "C neg unconstrained T inline",
+    gen_hdr + "pub fn f[T](x : T) -> Unit {\n  let b = BoxG::{ v: x, buf: [1] }\n  let _ = Mutex::new(move b)\n}\n",
+  )
+  let _ = cf_expect_not_send(
+    "C neg unconstrained T fn",
+    gen_hdr + "fn mk[T](x : T) -> BoxG[T] { BoxG::{ v: x, buf: [1] } }\n" +
+    "pub fn f[T](x : T) -> Unit {\n  let b = mk(x)\n  let _ = Mutex::new(move b)\n}\n",
+  )
+  let _ = cf_expect_not_send(
+    "C neg unconstrained Mutex[T] inline",
+    gen_hdr + "pub fn f[T](m : Mutex[T]) -> Unit {\n  let b = BoxM::{ mu: m, buf: [1] }\n  let _ = Mutex::new(move b)\n}\n",
+  )
+  let _ = cf_expect_not_send(
+    "C neg unconstrained Mutex[T] fn",
+    gen_hdr + "fn mk[T](m : Mutex[T]) -> BoxM[T] { BoxM::{ mu: m, buf: [1] } }\n" +
+    "pub fn f[T](m : Mutex[T]) -> Unit {\n  let b = mk(m)\n  let _ = Mutex::new(move b)\n}\n",
+  )
+
+  // 7. #verify strict path stays unrelaxed (Mutex component does not prove disjointness)
+  let verify_src =
+    "struct Pair { mu : Mutex[Int]; mut n : Int }\n" +
+    "#verify\n" +
+    "fn touch(mut a : Pair, mut b : Pair) -> Int { a.n + b.n }\n" +
+    "pub fn caller(m : Mutex[Int]) -> Int {\n" +
+    "  let p1 = Pair::{ mu: m, n: 1 }\n" +
+    "  let p2 = Pair::{ mu: m, n: 2 }\n" +
+    "  touch(mut p1, mut p2)\n" +
+    "}\n"
+  let (vds, vjs) = cf_check(verify_src)
+  let mut has_va = false
+  for d in vds {
+    if d.code == "E_VERIFY_ALIASING" { has_va = true }
+  }
+  assert_true(has_va, "C neg #verify strict path must still reject: " + vjs)
+}
+
+///|
+test "F: if let propagates freshness and uniqueness, and rejects aliased cases" {
+  let ok_src =
+    "fn make_opt() -> Option[Array[Int]] { Some([1, 2]) }\n" +
+    "fn make_res() -> Result[Array[Int], String] { Ok([3, 4]) }\n" +
+    "fn via_if_let() -> Array[Int] {\n" +
+    "  if let Some(x) = make_opt() { x } else { [] }\n" +
+    "}\n" +
+    "pub fn f() -> Unit {\n" +
+    "  if let Some(x) = make_opt() {\n" +
+    "    let _ = Mutex::new(move x)\n" +
+    "  }\n" +
+    "  if let Ok(y) = make_res() {\n" +
+    "    let _ = Mutex::new(move y)\n" +
+    "  }\n" +
+    "  let r : Result[Array[Int], String] = Ok([5])\n" +
+    "  if let Ok(z) = move r {\n" +
+    "    let _ = Mutex::new(move z)\n" +
+    "  }\n" +
+    "  let v = if let Some(x) = make_opt() { x } else { [] }\n" +
+    "  let _ = Mutex::new(move v)\n" +
+    "  let w = via_if_let()\n" +
+    "  let _ = Mutex::new(move w)\n" +
+    "  if let Some(q) = make_opt() && q.length() > 0 {\n" +
+    "    let _ = Mutex::new(move q)\n" +
+    "  }\n" +
+    "}\n"
+  cf_expect_ok("F positive if let", ok_src)
+
+  // Negative 1: scrutinee already aliased
+  let _ = cf_expect_not_send(
+    "F neg scrutinee aliased",
+    "pub fn f() -> Unit {\n  let r : Result[Array[Int], String] = Ok([1])\n  let keep = r\n  if let Ok(x) = move r {\n    let _ = Mutex::new(move x)\n  }\n  let _ = keep\n}\n",
+  )
+
+  // Negative 2: original value not moved and still used after if let
+  let _ = cf_expect_not_send(
+    "F neg scrutinee used after without move",
+    "pub fn f() -> Unit {\n  let r : Result[Array[Int], String] = Ok([1])\n  if let Ok(x) = r {\n    let _ = Mutex::new(move x)\n  }\n  let _ = r\n}\n",
+  )
+
+  // Negative 3: Ok(ext) where ext is an external alias (inline and via function)
+  let _ = cf_expect_not_send(
+    "F neg Ok payload from external alias inline",
+    "pub fn f(ext : Array[Int]) -> Unit {\n  let r : Result[Array[Int], String] = Ok(ext)\n  if let Ok(x) = move r {\n    let _ = Mutex::new(move x)\n  }\n}\n",
+  )
+  let _ = cf_expect_not_send(
+    "F neg Ok payload from external alias fn",
+    "fn wrap_ok(a : Array[Int]) -> Result[Array[Int], String] { Ok(a) }\n" +
+    "pub fn f(ext : Array[Int]) -> Unit {\n  if let Ok(x) = wrap_ok(ext) {\n    let _ = Mutex::new(move x)\n  }\n}\n",
+  )
+}
+
+///|
+test "move edits: machine edit when unique and unused afterwards, never when used or aliased" {
+  // Positive 1: Ok(k) => Mutex::new(k)
+  cf_expect_move_machine_edit(
+    "move edit Ok(k) => Mutex::new(k)",
+    "fn mk() -> Result[Array[Int], String] { Ok([1, 2]) }\n" +
+    "pub fn f() -> Unit {\n" +
+    "  match mk() {\n" +
+    "    Ok(k) => { let _ = Mutex::new(k) }\n" +
+    "    Err(_) => ()\n" +
+    "  }\n" +
+    "}\n",
+    "k",
+  )
+
+  // Positive 2: m.set(x)
+  cf_expect_move_machine_edit(
+    "move edit m.set(x)",
+    "pub fn f(m : Mutex[Array[Int]]) -> Unit {\n" +
+    "  let x = [1, 2]\n" +
+    "  m.set(x)\n" +
+    "}\n",
+    "x",
+  )
+
+  // Positive 3: ch.send(x) with NO `move`/`spawn`/`Mutex` anywhere in the file
+  cf_expect_move_machine_edit(
+    "move edit ch.send(x) without move keyword in file",
+    "pub fn f(ch : Channel[Array[Int]]) -> Unit {\n" +
+    "  let x = [1, 2]\n" +
+    "  let _ = ch.send(x)\n" +
+    "}\n",
+    "x",
+  )
+
+  // Positive 4: move parameter
+  cf_expect_move_machine_edit(
+    "move edit move param",
+    "fn consume(move a : Array[Int]) -> Unit { let _ = Mutex::new(move a) }\n" +
+    "pub fn f() -> Unit {\n" +
+    "  let x = [1, 2]\n" +
+    "  consume(x)\n" +
+    "}\n",
+    "x",
+  )
+
+  // Positive 5: if let + missing move
+  cf_expect_move_machine_edit(
+    "move edit if let",
+    "fn mk() -> Option[Array[Int]] { Some([1]) }\n" +
+    "pub fn f() -> Unit {\n" +
+    "  if let Some(k) = mk() {\n" +
+    "    let _ = Mutex::new(k)\n" +
+    "  }\n" +
+    "}\n",
+    "k",
+  )
+
+  // Negative 1: variable used after m.set(x)
+  cf_expect_no_machine_edit(
+    "move edit neg used after m.set",
+    "pub fn f(m : Mutex[Array[Int]]) -> Int {\n  let x = [1, 2]\n  m.set(x)\n  x.length()\n}\n",
+  )
+
+  // Negative 2: variable used after ch.send(x)
+  cf_expect_no_machine_edit(
+    "move edit neg used after ch.send",
+    "pub fn f(ch : Channel[Array[Int]]) -> Int {\n  let x = [1, 2]\n  let _ = ch.send(x)\n  x.length()\n}\n",
+  )
+
+  // Negative 3: variable used after move param call
+  cf_expect_no_machine_edit(
+    "move edit neg used after move param",
+    "fn consume(move a : Array[Int]) -> Unit { let _ = Mutex::new(move a) }\n" +
+    "pub fn f() -> Int {\n  let x = [1, 2]\n  consume(x)\n  x.length()\n}\n",
+  )
+
+  // Negative 4: variable already aliased
+  cf_expect_no_machine_edit(
+    "move edit neg aliased",
+    "pub fn f(m : Mutex[Array[Int]]) -> Unit {\n  let x = [1, 2]\n  let y = x\n  m.set(x)\n  let _ = y.length()\n}\n",
+  )
+
+  // Negative 5: variable stored away in container
+  cf_expect_no_machine_edit(
+    "move edit neg stored away",
+    "pub fn f(m : Mutex[Array[Int]]) -> Unit {\n  let x = [1, 2]\n  let bag : Array[Array[Int]] = []\n  bag.push(x)\n  m.set(x)\n  let _ = bag.length()\n}\n",
+  )
+
+  // Negative 6: non-move parameter (may be aliased by caller)
+  cf_expect_no_machine_edit(
+    "move edit neg param",
+    "pub fn f(m : Mutex[Array[Int]], x : Array[Int]) -> Unit {\n  m.set(x)\n}\n",
+  )
+
+  // Negative 7: variable declared outside loop, used in loop
+  cf_expect_no_machine_edit(
+    "move edit neg loop outer",
+    "pub fn f(m : Mutex[Array[Int]]) -> Unit {\n  let x = [1, 2]\n  for _ in 0..2 {\n    m.set(x)\n  }\n}\n",
+  )
+
+  // Negative 8: variable captured by later closure
+  cf_expect_no_machine_edit(
+    "move edit neg captured by closure",
+    "pub fn f(m : Mutex[Array[Int]]) -> Int {\n  let x = [1, 2]\n  m.set(x)\n  let g = fn() -> Int { x.length() }\n  g()\n}\n",
+  )
+
+  // Negative 9: variable borrowed by a view
+  cf_expect_no_machine_edit(
+    "move edit neg borrowed by view",
+    "pub fn f(m : Mutex[Bytes]) -> Int {\n  let b = Bytes::new(4)\n  let v = b.as_view()\n  m.set(b)\n  v.length()\n}\n",
+  )
+
+  // Negative 10 (P1-4): #thread_local / mutable global taint must not emit machine move edit
+  cf_expect_no_machine_edit(
+    "move edit neg thread_local taint",
+    "#thread_local let TL_BUF : Array[Int] = [1, 2]\n" +
+    "pub fn f() -> Unit {\n  let g = fn(_ : Int) -> Array[Int] { TL_BUF }\n  let xs = FixedArray::makei(1, move g)\n  let _ = Mutex::new(xs)\n}\n",
+  )
+  cf_expect_no_machine_edit(
+    "move edit neg mut global taint",
+    "let G_BUF : Array[Int] = [1]\n" +
+    "fn mk_touching_global() -> Array[Int] { G_BUF.push(1); [1, 2] }\n" +
+    "pub fn f() -> Unit {\n  let xs = mk_touching_global()\n  let _ = Mutex::new(xs)\n}\n",
+  )
+
+  // Negative 11 (P1-5): Send closure declared outside loop / closure or sent twice
+  cf_expect_no_machine_edit(
+    "move edit neg send closure outside loop with break",
+    "pub fn f(ch : Channel[() -> Int]) -> Unit {\n  let cb = fn() -> Int { 1 }\n  for _ in 0..2 {\n    let _ = ch.send(cb)\n    break\n  }\n}\n",
+  )
+  cf_expect_no_machine_edit(
+    "move edit neg send closure outside inner closure",
+    "pub fn f(ch : Channel[() -> Int]) -> Unit {\n  let cb = fn() -> Int { 1 }\n  let cl = fn() -> Unit { let _ = ch.send(cb) }\n  cl()\n  cl()\n}\n",
+  )
+  cf_expect_no_machine_edit(
+    "move edit neg send closure sent twice",
+    "pub fn f(ch : Channel[() -> Int]) -> Unit {\n  let cb = fn() -> Int { 1 }\n  let _ = ch.send(cb)\n  let _ = ch.send(cb)\n}\n",
+  )
+}
+
+///|
+test "C+F review regressions: P0-1 sibling asks, P1-2 pure cross class, P1-3 verify/move-param, SGuard" {
+  // P0-1: Send component must not clear sibling deferred :w asks in struct literal or enum ctor.
+  let p0_hdr =
+    "struct Inner { buf : Array[Int] }\n" +
+    "struct State { mu : Mutex[Int]; inner : Inner }\n" +
+    "enum Packet { Item(Channel[Int], Inner) }\n" +
+    "fn wrap_shared(a : Array[Int]) -> Inner { Inner::{ buf: a } }\n" +
+    "fn make_fresh_inner() -> Inner { Inner::{ buf: [1, 2] } }\n" +
+    "fn get_mu_deferred(m : Mutex[Int]) -> Mutex[Int] { m }\n"
+  let _ = cf_expect_not_send(
+    "P0-1 struct lit Send before deferred :w call",
+    p0_hdr +
+    "pub fn f(m : Mutex[Int], shared : Array[Int]) -> Unit {\n" +
+    "  let s = State::{ mu: m, inner: wrap_shared(shared) }\n" +
+    "  let _ = Mutex::new(move s)\n}\n",
+  )
+  let _ = cf_expect_not_send(
+    "P0-1 struct lit Send after deferred :w call",
+    p0_hdr +
+    "pub fn f(m : Mutex[Int], shared : Array[Int]) -> Unit {\n" +
+    "  let s = State::{ inner: wrap_shared(shared), mu: m }\n" +
+    "  let _ = Mutex::new(move s)\n}\n",
+  )
+  let _ = cf_expect_not_send(
+    "P0-1 enum ctor Send with deferred :w call",
+    p0_hdr +
+    "pub fn f(ch : Channel[Int], shared : Array[Int], out : Channel[Packet]) -> Unit {\n" +
+    "  let pkt = Packet::Item(ch, wrap_shared(shared))\n" +
+    "  let _ = out.send(move pkt)\n}\n",
+  )
+  cf_expect_ok(
+    "P0-1 positive dual: Send part + truly fresh deferred call & deferred Send getter",
+    p0_hdr +
+    "pub fn ok(m : Mutex[Int]) -> Unit {\n" +
+    "  let s1 = State::{ mu: m, inner: make_fresh_inner() }\n" +
+    "  let _ = Mutex::new(move s1)\n" +
+    "  let s2 = State::{ mu: get_mu_deferred(m), inner: make_fresh_inner() }\n" +
+    "  let _ = Mutex::new(move s2)\n}\n",
+  )
+
+  // P1-2: side-effect-free ty_cross_class rejects unconstrained phantom T and avoids polluting single-thread generics.
+  let p1_2_hdr =
+    "struct Node { v : Int }\n" +
+    "struct PhantomMu[T] { mu : Mutex[Int] }\n" +
+    "struct BoxPhantom[T] { p : PhantomMu[T]; buf : Array[Int] }\n"
+  let _ = cf_expect_not_send(
+    "P1-2 unconstrained phantom T inline rejected",
+    p1_2_hdr +
+    "pub fn f[T](p : PhantomMu[T]) -> Unit {\n" +
+    "  let b = BoxPhantom::{ p: p, buf: [1] }\n" +
+    "  let _ = Mutex::new(move b)\n}\n",
+  )
+  cf_expect_ok(
+    "P1-2 single-thread generic with local move not polluted by PhantomMu",
+    p1_2_hdr +
+    "fn harmless_local_move[T](p : PhantomMu[T]) -> Int {\n" +
+    "  let x = [1, 2]\n  let y = move x\n  let _ = p\n  y.length()\n}\n" +
+    "pub fn caller(m : Mutex[Int]) -> Int {\n" +
+    "  let p1 : PhantomMu[Strong[Node]] = PhantomMu::{ mu: m }\n" +
+    "  let p2 : PhantomMu[() -> Int] = PhantomMu::{ mu: m }\n" +
+    "  harmless_local_move(p1) + harmless_local_move(p2)\n}\n",
+  )
+
+  // P1-3a: package with #verify still allows inline Class C in normal functions while #verify rejects aliasing.
+  cf_expect_ok(
+    "P1-3a #verify coexistence allows inline Class C in normal functions",
+    "struct Pair { mu : Mutex[Int]; mut n : Int }\n" +
+    "struct Flat { mu : Mutex[Int]; buf : Array[Int] }\n" +
+    "enum Wrap { Item(Mutex[Int], Array[Int]) }\n" +
+    "#verify\nfn id_n(x : Int) -> Int { x }\n" +
+    "pub fn ok(m : Mutex[Int]) -> Int {\n" +
+    "  let f1 = Flat::{ mu: m, buf: [1, 2] }\n" +
+    "  let _ = Mutex::new(move f1)\n" +
+    "  let t1 = (m, [1, 2])\n" +
+    "  let _ = Mutex::new(move t1)\n" +
+    "  let w1 = Wrap::Item(m, [1, 2])\n" +
+    "  let _ = Mutex::new(move w1)\n" +
+    "  id_n(1)\n}\n",
+  )
+
+  // P1-3b: move parameter containing Mutex/Channel retains uniqueness inside callee.
+  cf_expect_ok(
+    "P1-3b move param containing Mutex/Channel stays unique",
+    "struct FlatState { mu : Mutex[Int]; ch : Channel[Int]; buf : Array[Int] }\n" +
+    "pub fn take_and_box(move s : FlatState) -> Mutex[FlatState] {\n" +
+    "  Mutex::new(move s)\n}\n",
+  )
+
+  // SGuard: cond borrowing r before else_body must invalidate r's uniqueness in else_body.
+  let _ = cf_expect_not_send(
+    "SGuard cond leak invalidates else_body move",
+    "pub fn f() -> Unit {\n" +
+    "  let keep : Array[Array[Int]] = []\n" +
+    "  for _ in 0..1 {\n" +
+    "    let r : Result[Array[Int], String] = Ok([1, 2])\n" +
+    "    guard r is Ok(x) && { keep.push(x); false } else {\n" +
+    "      let _ = Mutex::new(move r)\n" +
+    "      break\n" +
+    "    }\n" +
+    "  }\n" +
+    "  let _ = keep.length()\n}\n",
+  )
+}
