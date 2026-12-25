@@ -53,13 +53,13 @@ def same(*args, rc=0):
     return json.loads(want.stdout)
 
 
-def tool_fails(says, *args):
-    """What a C compiler or the linker says is in the report as under --json, and once on the terminal."""
+def tool_fails(says, *args, **overrides):
+    """What a C compiler, QBE or the linker says is in the report as under --json, and once on the terminal."""
     def plain(b):  # names of temporary files
         return re.sub(rb"[0-9a-fA-F]{6,}|[0-9]+", b"N", b)
-    want, text = test("--json", *args, rc=1), test(*args, rc=1)
+    want, text = test("--json", *args, rc=1, **overrides), test(*args, rc=1, **overrides)
     report.unlink(missing_ok=True)
-    p = test("--report", report, *args, rc=1)
+    p = test("--report", report, *args, rc=1, **overrides)
     assert says in json.loads(want.stdout)["error"] and says in json.loads(report.read_text())["error"], (want, report.read_text())
     assert plain(report.read_bytes()) == plain(marked(want.stdout)), (report.read_bytes(), want.stdout)
     assert p.stdout == text.stdout and plain(p.stderr) == plain(text.stderr), (p.stderr, text.stderr)
@@ -143,12 +143,16 @@ with tempfile.TemporaryDirectory() as tmp:
     tool_fails("c_one_says", with_c("c_one", a=a + "\n#error c_one_says"))
     tool_fails("c_two_says", with_c("c_two", a=a, b=b + "\n#error c_two_says"))
     tool_fails("c_two_says", "--jobs", "1", root / "c_two")
+    qbe = root / "bad_qbe"
+    qbe.write_text("#!/bin/sh\necho qbe_says >&2\nexit 1\n")
+    qbe.chmod(0o755)
+    tool_fails("qbe_says", package("qbe", f'test "one" {{ {OK} }}\n'), PION_QBE=str(qbe))
     # Past what an error message keeps, the terminal still has all of it.
     many_errors = "\n".join(f"#warning filler number {i} of a long output" for i in range(300))
     p = test("--report", report, with_c("c_long", a=a + "\n" + many_errors + "\n#error c_long_end"), rc=1)
     assert b"filler number 299 " in p.stderr and b"c_long_end" in p.stderr, p.stderr[-2000:]
     assert "output truncated" in json.loads(report.read_text())["error"], report.read_text()
-    print("--report has what a failing C compiler or linker says OK")
+    print("--report has what a failing C compiler, QBE or linker says OK")
 
     for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGKILL):
         killed(sig)
@@ -180,6 +184,13 @@ with tempfile.TemporaryDirectory() as tmp:
     for flags in (["--report"], ["--report", "-"], ["--report="], ["--report", "--json"]):
         p = test(*flags, rc=1)
         assert b"--report requires" in p.stdout + p.stderr, (flags, p)
+
+    # Not there yet, but the next run would read it. Without a lockfile, too.
+    for path in (marks / "pion.lock", marks / "extra.pion", marks / "Extra.PION", marks / "sub" / "pion.toml"):
+        p = test("--report", path, marks, rc=1)
+        assert b"has the name of a source file, manifest or lockfile" in p.stderr and not path.exists() and not marker.exists(), (path, p)
+    test(marks)
+    marker.unlink()
 
     # An existing file is replaced only when it is a report: an input that no
     # build has found yet, here because of the type error, looks like any other.
@@ -222,6 +233,16 @@ test "last" {{ {last} }}
         assert line in p.stdout and p.stderr.count(b"test report not written") == 1, p
         assert not list(report.iterdir()) and not [f for f in root.iterdir() if ".tmp" in f.name], list(root.iterdir())
         report.rmdir()
+
+    # Someone else's file appears at the path meanwhile: it stays.
+    taken = package("taken", f'''test "take" (w : World) {{ let _ = fs_write(w, {json.dumps(str(report))}, "mine") }}
+test "last" {{ {OK} }}
+''')
+    for flags in ([], ["--json"]):
+        report.unlink(missing_ok=True)
+        p = test("--report", report, *flags, taken, rc=5)
+        assert b"something else was created at" in p.stderr and report.read_text() == "mine", p
+    report.unlink()
 
     # Tests still start while other packages are being built; --events is what ends that.
     many = workspace("many", **{f"m{i}": f'test "t{i}" {{ {OK} }}\n' for i in range(4)})

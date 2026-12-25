@@ -2875,7 +2875,7 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
   When a test fails or exits `0` early in a shared batch but passes in Phase 3 isolation, `pionc test` prints a `warning:` diagnostic to stderr in deterministic job/test order (naming the test, failure kind / prior-test count, and isolated rerun duration) so shared mutable global state or early exits are surfaced immediately.
   The warning then lists the tests that ran before it in that batch process, in execution order (`; batch prior: [a, b]`; over 16, the first 8, `... (+K more)` and the last 8),
   and what the batch run printed when it failed (`; batch error: <line>`, at most 512 bytes): the last non-empty stderr line of the batch process (a panic's `pion panic at <file>:<line>: <msg>`;
-  otherwise a sanitizer's `SUMMARY:` line among the last 4 KiB comes first), else `exit status N` or `killed by signal N (exit status 128+N)`;
+  where that line is a sanitizer's `==<pid>==ABORTING`, the last `SUMMARY:` line of a sanitizer among the last 4 KiB instead), else `exit status N` or `killed by signal N (exit status 128+N)`;
   an early `exit(0)` is `exited 0 without returning`, followed by `: <line>` when stderr had one (the bare form is left out of the warning, which already says it).
   The batch process's stderr goes to an unlinked temporary file whose last 4 KiB the runner reads after it exits (stdout stays unbounded on the pipe).
   For a batch that failed at exit, where no single test is to blame, one warning names the package and all tests of the batch (`; batch: [a, b]`, shortened the same way) with the batch error, whatever the reruns gave,
@@ -2949,6 +2949,7 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
     That includes the excerpt of what a failing tool printed ("Failing toolchain steps under `--json`"): a text run then takes the tool's stdout and stderr through a pipe and passes all of it on to its own stderr, and its `error:` line stays without the excerpt.
   - With `--json` stdout and the file hold the same document, with `--no-run` the file holds the build-only document, and with `--events` both files are written.
   - The path is refused before anything is loaded (exit `1`, nothing written) when it exists and is not an earlier report (a regular file that starts with `{"pion_test_report":1,`), so no input is ever replaced;
+    when its name is `pion.toml`, `pion.lock` or ends in `.pion` (even when absent);
     when it is a directory or inside the active CAS directory;
     and when it is the `--output`, `--events`, `--write-reach` or `--affected-from` file.
     An earlier report is then removed, still before anything is loaded, and the run exits `1` if it cannot be.
