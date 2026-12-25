@@ -55,7 +55,12 @@ def same(*args, rc=0):
 
 def tool_fails(says, *args, **overrides):
     """What a C compiler, QBE or the linker says is in the report as under --json, and once on the terminal."""
-    def plain(b):  # names of temporary files
+    def plain(b):  # names of temporary files and cached vs staged cstub objects
+        b = re.sub(
+            rb"cstub_stage\.tmp\.[^/\\]+[/\\]+obj_[0-9]+\.o|cstub_[0-9a-fA-F]+\.o",
+            b"cstub.o",
+            b,
+        )
         return re.sub(rb"[0-9a-fA-F]{6,}|[0-9]+", b"N", b)
     want, text = test("--json", *args, rc=1, **overrides), test(*args, rc=1, **overrides)
     report.unlink(missing_ok=True)
