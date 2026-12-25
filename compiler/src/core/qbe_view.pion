@@ -5,15 +5,8 @@
 /// Loads a view's `(owner, data pointer, length)` from `+0`, `+8` and `+16`.
 fn pir_view_parts(g : QbeGen, obj_val : String) -> (String, String, String) {
   let owner = qbe_tmp(g)
-  let pp = qbe_tmp(g)
-  let bptr = qbe_tmp(g)
-  let lp = qbe_tmp(g)
-  let blen = qbe_tmp(g)
   qbe_emit(g, owner + " =l loadl " + obj_val)
-  qbe_emit(g, pp + " =l add " + obj_val + ", 8")
-  qbe_emit(g, bptr + " =l loadl " + pp)
-  qbe_emit(g, lp + " =l add " + obj_val + ", 16")
-  qbe_emit(g, blen + " =l loadl " + lp)
+  let (bptr, blen) = pir_view_load_ptr_len(g, obj_val)
   (owner, bptr, blen)
 }
 
@@ -28,16 +21,9 @@ fn pir_emit_view_trim(g : QbeGen, obj_val : String) -> QbeVal {
 fn pir_emit_view_index_of_byte(g : QbeGen, obj_val : String, breg : String) -> QbeVal {
   let bw = qbe_tmp(g)
   let bmask = qbe_tmp(g)
-  let pp = qbe_tmp(g)
-  let vp = qbe_tmp(g)
-  let lp = qbe_tmp(g)
-  let vl = qbe_tmp(g)
   qbe_emit(g, bw + " =w copy " + breg)
   qbe_emit(g, bmask + " =w and " + bw + ", 255")
-  qbe_emit(g, pp + " =l add " + obj_val + ", 8")
-  qbe_emit(g, vp + " =l loadl " + pp)
-  qbe_emit(g, lp + " =l add " + obj_val + ", 16")
-  qbe_emit(g, vl + " =l loadl " + lp)
+  let (vp, vl) = pir_view_load_ptr_len(g, obj_val)
   let res_w = if !g.target_wasm {
     let is0 = qbe_tmp(g)
     let l_call = qbe_lbl(g, "svmc_call")
@@ -109,15 +95,32 @@ fn pir_emit_view_index_of_byte(g : QbeGen, obj_val : String, breg : String) -> Q
 
 ///|
 fn pir_view_load_ptr_len(g : QbeGen, obj_val : String) -> (String, String) {
-  let pp = qbe_tmp(g)
+  let pp = pir_off_ptr(g, obj_val, 8)
   let vp = qbe_tmp(g)
-  let lp = qbe_tmp(g)
-  let vl = qbe_tmp(g)
-  qbe_emit(g, pp + " =l add " + obj_val + ", 8")
   qbe_emit(g, vp + " =l loadl " + pp)
-  qbe_emit(g, lp + " =l add " + obj_val + ", 16")
+  let lp = pir_off_ptr(g, obj_val, 16)
+  let vl = qbe_tmp(g)
   qbe_emit(g, vl + " =l loadl " + lp)
   (vp, vl)
+}
+
+///|
+fn pir_bytes_load_len_ptr(g : QbeGen, obj_val : String) -> (String, String) {
+  let blen = qbe_tmp(g)
+  qbe_emit(g, blen + " =l loadl " + obj_val)
+  let dp_p = pir_off_ptr(g, obj_val, 16)
+  let bptr = qbe_tmp(g)
+  qbe_emit(g, bptr + " =l loadl " + dp_p)
+  (blen, bptr)
+}
+
+///|
+fn pir_emit_pack_res_unit_err_w(g : QbeGen, rw : String) -> String {
+  let (u, neg, r) = (qbe_tmp(g), qbe_tmp(g), qbe_tmp(g))
+  qbe_emit(g, u + " =l extuw " + rw)
+  qbe_emit(g, neg + " =l csltw " + rw + ", 0")
+  qbe_emit(g, r + " =l add " + u + ", " + neg)
+  r
 }
 
 ///|
@@ -181,6 +184,24 @@ fn pir_view_emit_byte_at(
   } else {
     qval(bw, TInt)
   }
+}
+
+///|
+fn qbe_emit_clamp_l(g : QbeGen, vreg : String, cmp_op : String, bound : String, clamp_val : String, pfx : String) -> String {
+  let c = qbe_tmp(g)
+  let lt = qbe_lbl(g, pfx + "_t")
+  let lf = qbe_lbl(g, pfx + "_f")
+  let lm = qbe_lbl(g, pfx + "_m")
+  qbe_emit(g, c + " =w " + cmp_op + " " + vreg + ", " + bound)
+  qbe_emit_term(g, "jnz " + c + ", " + lt + ", " + lf)
+  qbe_emit_lbl(g, lt)
+  qbe_emit_term(g, "jmp " + lm)
+  qbe_emit_lbl(g, lf)
+  qbe_emit_term(g, "jmp " + lm)
+  qbe_emit_lbl(g, lm)
+  let r = qbe_tmp(g)
+  qbe_emit(g, r + " =l phi " + lt + " " + clamp_val + ", " + lf + " " + vreg)
+  r
 }
 
 ///|
@@ -403,15 +424,11 @@ fn pir_emit_view_conc_builtin(
           _ => qbe_emit_deep_freeze(g, vl, elem)
         }
         let rw = qbe_tmp(g)
-        let r = qbe_tmp(g)
         if m == "try_send" {
-          let (u, neg) = (qbe_tmp(g), qbe_tmp(g))
           qbe_emit(g, rw + " =w call $pion_chan_try_send(l " + obj_val + ", l " + vl + ")")
-          qbe_emit(g, u + " =l extuw " + rw)
-          qbe_emit(g, neg + " =l csltw " + rw + ", 0")
-          qbe_emit(g, r + " =l add " + u + ", " + neg)
-          qval(r, TResult(TBool, TUnit))
+          qval(pir_emit_pack_res_unit_err_w(g, rw), TResult(TBool, TUnit))
         } else {
+          let r = qbe_tmp(g)
           qbe_emit(g, rw + " =w call $pion_chan_send(l " + obj_val + ", l " + vl + ")")
           qbe_emit(g, r + " =l extuw " + rw)
           qval(r, TBool)
@@ -437,12 +454,8 @@ fn pir_emit_view_conc_builtin(
         let dst_l = qbe_as_l(g, qval(arg_vals[1], arg_tys[1]))
         let max_l = qbe_as_l(g, qval(arg_vals[2], arg_tys[2]))
         let rc_w = qbe_tmp(g)
-        let (u, neg, r) = (qbe_tmp(g), qbe_tmp(g), qbe_tmp(g))
         qbe_emit(g, rc_w + " =w call $pion_chan_try_drain(l " + obj_val + ", l " + dst_l + ", l " + max_l + ")")
-        qbe_emit(g, u + " =l extuw " + rc_w)
-        qbe_emit(g, neg + " =l csltw " + rc_w + ", 0")
-        qbe_emit(g, r + " =l add " + u + ", " + neg)
-        qval(r, TResult(TInt, TUnit))
+        qval(pir_emit_pack_res_unit_err_w(g, rc_w), TResult(TInt, TUnit))
       } else if m == "try_recv" || m == "recv_timeout" {
         let ms_l = if m == "recv_timeout" {
           qbe_as_l(g, qval(arg_vals[1], arg_tys[1]))
@@ -971,22 +984,12 @@ fn pir_emit_view_conc_builtin(
     let is_imm_b = starts_with_str(bname, "Pion.ImmBytes.")
     let m = slice_str(bname, if is_imm_b { 14 } else { 11 }, bname.length())
     if m == "as_view" {
-      let blen = qbe_tmp(g)
-      let dp_p = qbe_tmp(g)
-      let bptr = qbe_tmp(g)
-      qbe_emit(g, blen + " =l loadl " + obj_val)
-      qbe_emit(g, dp_p + " =l add " + obj_val + ", 16")
-      qbe_emit(g, bptr + " =l loadl " + dp_p)
+      let (blen, bptr) = pir_bytes_load_len_ptr(g, obj_val)
       qval(qbe_emit_view_alloc(g, obj_val, bptr, blen), if is_imm_b { TImmBytesView } else { TBytesView })
     } else if m == "view" {
       let al = qbe_as_l(g, qval(arg_vals[1], arg_tys[1]))
       let bl = qbe_as_l(g, qval(arg_vals[2], arg_tys[2]))
-      let blen = qbe_tmp(g)
-      let dp_p = qbe_tmp(g)
-      let bptr = qbe_tmp(g)
-      qbe_emit(g, blen + " =l loadl " + obj_val)
-      qbe_emit(g, dp_p + " =l add " + obj_val + ", 16")
-      qbe_emit(g, bptr + " =l loadl " + dp_p)
+      let (blen, bptr) = pir_bytes_load_len_ptr(g, obj_val)
       qval(qbe_emit_view_slice(g, obj_val, bptr, blen, al, bl), if is_imm_b { TImmBytesView } else { TBytesView })
     } else if m == "slice" {
       let al = qbe_as_l(g, qval(arg_vals[1], arg_tys[1]))
@@ -999,65 +1002,16 @@ fn pir_emit_view_conc_builtin(
       let bl = qbe_as_l(g, qval(arg_vals[2], arg_tys[2]))
       let blen = qbe_tmp(g)
       qbe_emit(g, blen + " =l loadl " + obj_val)
-      let c1 = qbe_tmp(g)
-      let l1t = qbe_lbl(g, "bs2s_sn_t")
-      let l1f = qbe_lbl(g, "bs2s_sn_f")
-      let l1m = qbe_lbl(g, "bs2s_sn_m")
-      qbe_emit(g, c1 + " =w csltl " + al + ", 0")
-      qbe_emit_term(g, "jnz " + c1 + ", " + l1t + ", " + l1f)
-      qbe_emit_lbl(g, l1t)
-      qbe_emit_term(g, "jmp " + l1m)
-      qbe_emit_lbl(g, l1f)
-      qbe_emit_term(g, "jmp " + l1m)
-      qbe_emit_lbl(g, l1m)
-      let s1 = qbe_tmp(g)
-      qbe_emit(g, s1 + " =l phi " + l1t + " 0, " + l1f + " " + al)
-      let c2 = qbe_tmp(g)
-      let l2t = qbe_lbl(g, "bs2s_sh_t")
-      let l2f = qbe_lbl(g, "bs2s_sh_f")
-      let l2m = qbe_lbl(g, "bs2s_sh_m")
-      qbe_emit(g, c2 + " =w csgtl " + s1 + ", " + blen)
-      qbe_emit_term(g, "jnz " + c2 + ", " + l2t + ", " + l2f)
-      qbe_emit_lbl(g, l2t)
-      qbe_emit_term(g, "jmp " + l2m)
-      qbe_emit_lbl(g, l2f)
-      qbe_emit_term(g, "jmp " + l2m)
-      qbe_emit_lbl(g, l2m)
-      let s = qbe_tmp(g)
-      qbe_emit(g, s + " =l phi " + l2t + " " + blen + ", " + l2f + " " + s1)
-      let c3 = qbe_tmp(g)
-      let l3t = qbe_lbl(g, "bs2s_el_t")
-      let l3f = qbe_lbl(g, "bs2s_el_f")
-      let l3m = qbe_lbl(g, "bs2s_el_m")
-      qbe_emit(g, c3 + " =w csltl " + bl + ", " + s)
-      qbe_emit_term(g, "jnz " + c3 + ", " + l3t + ", " + l3f)
-      qbe_emit_lbl(g, l3t)
-      qbe_emit_term(g, "jmp " + l3m)
-      qbe_emit_lbl(g, l3f)
-      qbe_emit_term(g, "jmp " + l3m)
-      qbe_emit_lbl(g, l3m)
-      let e1 = qbe_tmp(g)
-      qbe_emit(g, e1 + " =l phi " + l3t + " " + s + ", " + l3f + " " + bl)
-      let c4 = qbe_tmp(g)
-      let l4t = qbe_lbl(g, "bs2s_eh_t")
-      let l4f = qbe_lbl(g, "bs2s_eh_f")
-      let l4m = qbe_lbl(g, "bs2s_eh_m")
-      qbe_emit(g, c4 + " =w csgtl " + e1 + ", " + blen)
-      qbe_emit_term(g, "jnz " + c4 + ", " + l4t + ", " + l4f)
-      qbe_emit_lbl(g, l4t)
-      qbe_emit_term(g, "jmp " + l4m)
-      qbe_emit_lbl(g, l4f)
-      qbe_emit_term(g, "jmp " + l4m)
-      qbe_emit_lbl(g, l4m)
-      let e = qbe_tmp(g)
-      qbe_emit(g, e + " =l phi " + l4t + " " + blen + ", " + l4f + " " + e1)
+      let s1 = qbe_emit_clamp_l(g, al, "csltl", "0", "0", "bs2s_sn")
+      let s = qbe_emit_clamp_l(g, s1, "csgtl", blen, blen, "bs2s_sh")
+      let e1 = qbe_emit_clamp_l(g, bl, "csltl", s, s, "bs2s_el")
+      let e = qbe_emit_clamp_l(g, e1, "csgtl", blen, blen, "bs2s_eh")
       let n = qbe_tmp(g)
-      let dp_p = qbe_tmp(g)
+      qbe_emit(g, n + " =l sub " + e + ", " + s)
+      let dp_p = pir_off_ptr(g, obj_val, 16)
       let dp = qbe_tmp(g)
       let src_p = qbe_tmp(g)
       let r = qbe_tmp(g)
-      qbe_emit(g, n + " =l sub " + e + ", " + s)
-      qbe_emit(g, dp_p + " =l add " + obj_val + ", 16")
       qbe_emit(g, dp + " =l loadl " + dp_p)
       qbe_emit(g, src_p + " =l add " + dp + ", " + s)
       qbe_emit(g, r + " =l call $pion_str_from_cstr(l " + src_p + ", l " + n + ")")
@@ -1075,12 +1029,7 @@ fn pir_emit_view_conc_builtin(
       let soff = qbe_as_l(g, qval(arg_vals[2], arg_tys[2]))
       let doff = qbe_as_l(g, qval(arg_vals[3], arg_tys[3]))
       let blen = qbe_as_l(g, qval(arg_vals[4], arg_tys[4]))
-      let slen = qbe_tmp(g)
-      let sdp_p = qbe_tmp(g)
-      let sdp = qbe_tmp(g)
-      qbe_emit(g, slen + " =l loadl " + obj_val)
-      qbe_emit(g, sdp_p + " =l add " + obj_val + ", 16")
-      qbe_emit(g, sdp + " =l loadl " + sdp_p)
+      let (slen, sdp) = pir_bytes_load_len_ptr(g, obj_val)
       qbe_emit(
         g,
         "call $pion_bytes_blit(l " +

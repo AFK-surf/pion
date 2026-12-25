@@ -2717,36 +2717,11 @@ fn qbe_emit_fn_decl(g : QbeGen, fd : FnDecl, out : StringBuilder) -> Unit {
 }
 
 ///|
-fn qbe_emit_one_wasm_import_directive(
-  einfo : ExternFnInfo,
-  seen : Map[String, Bool],
-  out : StringBuilder,
-) -> Unit {
-  let ed = einfo.decl
-  if ed.has_body || ed.wasm_import_mod.length() == 0 {
-    return
-  }
-  if seen.contains(ed.c_symbol) {
-    return
-  }
-  seen.set(ed.c_symbol, true)
-  let eff_name = if ed.wasm_import_name.length() > 0 {
-    ed.wasm_import_name
-  } else {
-    ed.c_symbol
-  }
-  out.write_string("# pion_wasm_import $")
-  out.write_string(ed.c_symbol)
-  out.write_char(' ')
-  out.write_string(json_quote(ed.wasm_import_mod))
-  out.write_char(' ')
-  out.write_string(json_quote(eff_name))
+fn qbe_write_wasm_sig(out : StringBuilder, einfo : ExternFnInfo) -> Unit {
   out.write_string(" (")
   let mut pi = 0
   while pi < einfo.param_tys.length() {
-    if pi > 0 {
-      out.write_char(',')
-    }
+    if pi > 0 { out.write_char(',') }
     out.write_string(qbe_c_abi_ty(einfo.param_tys[pi]))
     pi = pi + 1
   }
@@ -2755,6 +2730,27 @@ fn qbe_emit_one_wasm_import_directive(
     TUnit => out.write_char('v')
     _ => out.write_string(qbe_c_abi_ty(einfo.ret_ty))
   }
+}
+
+///|
+fn qbe_emit_one_wasm_import_directive(
+  einfo : ExternFnInfo,
+  seen : Map[String, Bool],
+  out : StringBuilder,
+) -> Unit {
+  let ed = einfo.decl
+  if ed.has_body || ed.wasm_import_mod.length() == 0 || seen.contains(ed.c_symbol) {
+    return
+  }
+  seen.set(ed.c_symbol, true)
+  let eff_name = if ed.wasm_import_name.length() > 0 { ed.wasm_import_name } else { ed.c_symbol }
+  out.write_string("# pion_wasm_import $")
+  out.write_string(ed.c_symbol)
+  out.write_char(' ')
+  out.write_string(json_quote(ed.wasm_import_mod))
+  out.write_char(' ')
+  out.write_string(json_quote(eff_name))
+  qbe_write_wasm_sig(out, einfo)
   out.write_char('\n')
 }
 
@@ -2771,24 +2767,9 @@ fn qbe_emit_one_wasm_extern_sig_directive(
   let sb = StringBuilder()
   sb.write_string("# pion_wasm_extern $")
   sb.write_string(ed.c_symbol)
-  sb.write_string(" (")
-  let mut pi = 0
-  while pi < einfo.param_tys.length() {
-    if pi > 0 {
-      sb.write_char(',')
-    }
-    sb.write_string(qbe_c_abi_ty(einfo.param_tys[pi]))
-    pi = pi + 1
-  }
-  sb.write_string(") -> ")
-  match einfo.ret_ty {
-    TUnit => sb.write_char('v')
-    _ => sb.write_string(qbe_c_abi_ty(einfo.ret_ty))
-  }
+  qbe_write_wasm_sig(sb, einfo)
   let line = sb.to_string()
-  if seen.contains(line) {
-    return
-  }
+  if seen.contains(line) { return }
   seen.set(line, true)
   out.write_string(line)
   out.write_char('\n')
@@ -3675,6 +3656,47 @@ fn qbe_write_wide_tp_mask(out : StringBuilder, spec : QbeWideDynOpsSpec, freeze 
 }
 
 ///|
+fn qbe_group_slot_chunks(slots : Array[Int]) -> (Array[Int], Array[Int64], Array[Array[Int]]) {
+  let chunk_ids : Array[Int] = []
+  let chunk_masks : Array[Int64] = []
+  let chunk_slots : Array[Array[Int]] = []
+  for s in slots {
+    let cid = s / 63
+    let bmask = 1L << (s % 63)
+    let mut found = -1
+    let mut ci = 0
+    while ci < chunk_ids.length() {
+      if chunk_ids[ci] == cid { found = ci; break }
+      ci = ci + 1
+    }
+    if found >= 0 {
+      if (chunk_masks[found] & bmask) == 0L {
+        chunk_masks[found] = chunk_masks[found] | bmask
+        chunk_slots[found].push(s)
+      }
+    } else {
+      chunk_ids.push(cid)
+      chunk_masks.push(bmask)
+      chunk_slots.push([s])
+    }
+  }
+  (chunk_ids, chunk_masks, chunk_slots)
+}
+
+///|
+fn qbe_emit_slot_freeze_body(out : StringBuilder, slots : Array[Int], pfx : String) -> Unit {
+  let mut i = 0
+  while i < slots.length() {
+    let slot_idx = slots[i]
+    let id = if pfx == "s" { i.to_string() } else { slot_idx.to_string() }
+    out.write_string("    %" + pfx + "a" + id + " =l add %p, " + (slot_idx * 8).to_string() + "\n")
+    out.write_string("    %" + pfx + "v" + id + " =l loadl %" + pfx + "a" + id + "\n")
+    out.write_string("    call $pion_rc_freeze(l %" + pfx + "v" + id + ")\n")
+    i = i + 1
+  }
+}
+
+///|
 fn qbe_emit_helper_drops(g : QbeGen, out : StringBuilder) -> Unit {
   if g.need_drop_opt_obj {
     qbe_write_tag_drop_fn(g, out, "opt_obj", "drop(Option)", 1)
@@ -3761,16 +3783,7 @@ fn qbe_emit_helper_drops(g : QbeGen, out : StringBuilder) -> Unit {
     out.write_string("function $pion_freeze_slots_")
     out.write_string(key)
     out.write_string("(l %p) {\n@start\n")
-    let mut si = 0
-    while si < slots.length() {
-      let slot_idx = slots[si]
-      let off = slot_idx * 8
-      let ss = slot_idx.to_string()
-      out.write_string("    %a" + ss + " =l add %p, " + off.to_string() + "\n")
-      out.write_string("    %v" + ss + " =l loadl %a" + ss + "\n")
-      out.write_string("    call $pion_rc_freeze(l %v" + ss + ")\n")
-      si = si + 1
-    }
+    qbe_emit_slot_freeze_body(out, slots, "")
     out.write_string("    ret\n}\n\n")
     out.write_string(
       "data $pion_ops_slots_" +
@@ -3802,15 +3815,7 @@ fn qbe_emit_helper_drops(g : QbeGen, out : StringBuilder) -> Unit {
     // Freeze helper & ops table (Native only; Wasm32 uses direct $pion_drop_wide_<id>).
     if !g.target_wasm {
       out.write_string("function " + fsym + "(l %p) {\n@start\n")
-      let mut ssi = 0
-      while ssi < spec.static_slots.length() {
-        let off = spec.static_slots[ssi] * 8
-        let ss = ssi.to_string()
-        out.write_string("    %sa" + ss + " =l add %p, " + off.to_string() + "\n")
-        out.write_string("    %sv" + ss + " =l loadl %sa" + ss + "\n")
-        out.write_string("    call $pion_rc_freeze(l %sv" + ss + ")\n")
-        ssi = ssi + 1
-      }
+      qbe_emit_slot_freeze_body(out, spec.static_slots, "s")
       qbe_write_wide_tp_mask(out, spec, true)
       out.write_string("    ret\n}\n\n")
       out.write_string("data " + osym + " = align 8 { l " + dsym + ", l " + fsym + " }\n\n")
@@ -3835,41 +3840,10 @@ fn qbe_emit_rc_inc_mask_for_slots(
   if slots.length() == 0 {
     return
   }
-  let chunk_ids : Array[Int] = []
-  let chunk_masks : Array[Int64] = []
-  let chunk_counts : Array[Int] = []
-  let chunk_first_slot : Array[Int] = []
-  let mut i = 0
-  while i < slots.length() {
-    let s = slots[i]
-    let cid = s / 63
-    let bit = s % 63
-    let bmask = 1L << bit
-    let mut found = -1
-    let mut ci = 0
-    while ci < chunk_ids.length() {
-      if chunk_ids[ci] == cid {
-        found = ci
-        break
-      }
-      ci = ci + 1
-    }
-    if found >= 0 {
-      if (chunk_masks[found] & bmask) == 0L {
-        chunk_masks[found] = chunk_masks[found] | bmask
-        chunk_counts[found] = chunk_counts[found] + 1
-      }
-    } else {
-      chunk_ids.push(cid)
-      chunk_masks.push(bmask)
-      chunk_counts.push(1)
-      chunk_first_slot.push(s)
-    }
-    i = i + 1
-  }
+  let (chunk_ids, chunk_masks, chunk_slots) = qbe_group_slot_chunks(slots)
   let mut ci = 0
   while ci < chunk_ids.length() {
-    if chunk_counts[ci] >= 2 {
+    if chunk_slots[ci].length() >= 2 {
       let cid = chunk_ids[ci]
       let cp = if cid == 0 {
         base_reg
@@ -3884,7 +3858,7 @@ fn qbe_emit_rc_inc_mask_for_slots(
         chunk_masks[ci].to_string() + ")",
       )
     } else {
-      let s0 = chunk_first_slot[ci]
+      let s0 = chunk_slots[ci][0]
       let v0 = if slot_vals[s0].length() > 0 {
         slot_vals[s0]
       } else {
@@ -3937,36 +3911,7 @@ fn qbe_emit_slot_drop_body(
     }
     return
   }
-  let chunk_ids : Array[Int] = []
-  let chunk_masks : Array[Int64] = []
-  let chunk_slots : Array[Array[Int]] = []
-  let mut si = 0
-  while si < slots.length() {
-    let slot_idx = slots[si]
-    let cid = slot_idx / 63
-    let bit = slot_idx % 63
-    let bmask = 1L << bit
-    let mut found = -1
-    let mut ci = 0
-    while ci < chunk_ids.length() {
-      if chunk_ids[ci] == cid {
-        found = ci
-        break
-      }
-      ci = ci + 1
-    }
-    if found >= 0 {
-      if (chunk_masks[found] & bmask) == 0L {
-        chunk_masks[found] = chunk_masks[found] | bmask
-        chunk_slots[found].push(slot_idx)
-      }
-    } else {
-      chunk_ids.push(cid)
-      chunk_masks.push(bmask)
-      chunk_slots.push([slot_idx])
-    }
-    si = si + 1
-  }
+  let (chunk_ids, chunk_masks, chunk_slots) = qbe_group_slot_chunks(slots)
   let mut ci = 0
   while ci < chunk_ids.length() {
     let cslots = chunk_slots[ci]
@@ -4987,6 +4932,102 @@ fn qbe_try_static_const_data_rhs(g : QbeGen, cd : ConstDecl, cty : Ty) -> String
 }
 
 ///|
+fn qbe_const_elem_lit(g : QbeGen, elem : Expr, elem_ty : Ty) -> String {
+  match elem_ty {
+    TEnum(_, _) => {
+      let v = tc_unit_enum_lit_abi_val(g.tc, elem_ty, elem)
+      if v < 1 { "" } else { "l " + v.to_string() }
+    }
+    TInt =>
+      match elem {
+        EInt(raw, _) => "w " + qbe_parse_int64_lit(raw).to_int().to_string()
+        EUnary("-", EInt(raw, _), _) => "w " + (0L - qbe_parse_int64_lit(raw)).to_int().to_string()
+        _ => ""
+      }
+    TUInt =>
+      match elem {
+        EUInt(raw, _) | EInt(raw, _) => "w " + qbe_parse_int64_lit(raw).to_int().to_string()
+        _ => ""
+      }
+    TChar =>
+      match elem {
+        EChar(raw, _) => "w " + qbe_parse_char_lit(raw).to_string()
+        _ => ""
+      }
+    TInt64 =>
+      match elem {
+        EInt64(raw, _) | EInt(raw, _) => "l " + qbe_parse_int64_lit(raw).to_string()
+        EUnary("-", EInt64(raw, _), _) | EUnary("-", EInt(raw, _), _) =>
+          "l " + (0L - qbe_parse_int64_lit(raw)).to_string()
+        _ => ""
+      }
+    TUInt64 =>
+      match elem {
+        EUInt64(raw, _) | EInt64(raw, _) | EInt(raw, _) => "l " + qbe_parse_int64_lit(raw).to_string()
+        _ => ""
+      }
+    TDouble =>
+      match elem {
+        EDouble(raw, _) => "d d_" + qbe_clean_float_lit(raw)
+        EUnary("-", EDouble(raw, _), _) => {
+          let c = qbe_clean_float_lit(raw)
+          if c.starts_with("-") { "" } else { "d d_-" + c }
+        }
+        ECall(EPath("Double", "from_bits", _), args, _) if args.length() == 1 =>
+          match args[0] {
+            EInt64(raw, _) | EUInt64(raw, _) | EInt(raw, _) => "l " + qbe_parse_int64_lit(raw).to_string()
+            EUnary("-", EInt64(raw, _), _) | EUnary("-", EInt(raw, _), _) =>
+              "l " + (0L - qbe_parse_int64_lit(raw)).to_string()
+            _ => ""
+          }
+        _ => ""
+      }
+    TFloat =>
+      match elem {
+        EFloat(raw, _) | EDouble(raw, _) => "s s_" + qbe_clean_float_lit(raw)
+        EUnary("-", EFloat(raw, _), _) | EUnary("-", EDouble(raw, _), _) => {
+          let c = qbe_clean_float_lit(raw)
+          if c.starts_with("-") { "" } else { "s s_-" + c }
+        }
+        ECall(EPath(fq, "from_bits", _), args, _) if (fq == "Float" || fq == "Float32") && args.length() == 1 =>
+          match args[0] {
+            EUInt(raw, _) | EInt(raw, _) => "w " + (qbe_parse_int64_lit(raw) & 4294967295L).to_string()
+            EUnary("-", EInt(raw, _), _) => "w " + ((0L - qbe_parse_int64_lit(raw)) & 4294967295L).to_string()
+            _ => ""
+          }
+        _ => ""
+      }
+    TByte =>
+      match elem {
+        EByte(raw, _) => "b " + (qbe_parse_char_lit(raw) & 255).to_string()
+        EInt(raw, _) => "b " + (qbe_parse_int64_lit(raw) & 255L).to_int().to_string()
+        EMethodCall(EInt(raw, _), "to_byte", args, _) if args.length() == 0 => {
+          let v = qbe_parse_int64_lit(raw)
+          if v < 0L || v > 255L { "" } else { "b " + v.to_int().to_string() }
+        }
+        _ => ""
+      }
+    TInt8 =>
+      match elem {
+        EInt(raw, _) => "b " + (qbe_parse_int64_lit(raw) & 255L).to_int().to_string()
+        EUnary("-", EInt(raw, _), _) => "b " + ((0L - qbe_parse_int64_lit(raw)) & 255L).to_int().to_string()
+        _ => ""
+      }
+    TBool =>
+      match elem {
+        EBool(b, _) => if b { "b 1" } else { "b 0" }
+        _ => ""
+      }
+    TString =>
+      match elem {
+        EString(s, _) => "l $pion_str_" + qbe_intern_string(g, s) + "_hdr + 24"
+        _ => ""
+      }
+    _ => ""
+  }
+}
+
+///|
 /// Materializes a top-level `const ImmArray[scalar/String]` (`[...]`,
 /// `[...].to_imm()`, `ImmArray::new()`, or `ImmArray::from_array([...])`) as a
 /// static immortal `PionHeader + PionArray` descriptor (`flags = FROZEN | IMMORTAL |
@@ -5025,210 +5066,13 @@ fn qbe_try_static_const_imm_array_rhs(g : QbeGen, cd : ConstDecl, elem_ty : Ty, 
     None => return ""
   }
   let n_elems = elems.length()
-  let mut align_str = ""
   let mut elem_is_obj = "0"
-  let mut stride_str = ""
   let mut is_rodata = true
-  let words = StringBuilder()
-  let mut ci = 0
-  while ci < n_elems {
-    if qbe_lookup_try_into_conv(g, expr_span(elems[ci])) is Some(_) {
-      return ""
-    }
-    ci = ci + 1
-  }
-  match elem_ty {
-    TEnum(_, _) if tc_is_unboxed_unit_enum(g.tc, elem_ty) => {
-      align_str = "8"
-      stride_str = "0"
-      let mut first = true
-      for e in elems {
-        let v = tc_unit_enum_lit_abi_val(g.tc, elem_ty, e)
-        if v < 1 { return "" }
-        if !first { words.write_string(", ") }
-        words.write_string("l " + v.to_string())
-        first = false
-      }
-    }
-    TInt => {
-      align_str = "4"
-      stride_str = "4"
-      let mut i = 0
-      while i < n_elems {
-        let word = match elems[i] {
-          EInt(raw, _) => qbe_parse_int64_lit(raw).to_int()
-          EUnary("-", EInt(raw, _), _) => (0L - qbe_parse_int64_lit(raw)).to_int()
-          _ => return ""
-        }
-        if i > 0 { words.write_string(", ") }
-        words.write_string("w ")
-        words.write_string(word.to_string())
-        i = i + 1
-      }
-    }
-    TUInt => {
-      align_str = "4"
-      stride_str = "4"
-      let mut i = 0
-      while i < n_elems {
-        let word = match elems[i] {
-          EUInt(raw, _) | EInt(raw, _) => qbe_parse_int64_lit(raw).to_int()
-          _ => return ""
-        }
-        if i > 0 { words.write_string(", ") }
-        words.write_string("w ")
-        words.write_string(word.to_string())
-        i = i + 1
-      }
-    }
-    TChar => {
-      align_str = "4"
-      stride_str = "4"
-      let mut i = 0
-      while i < n_elems {
-        let word = match elems[i] {
-          EChar(raw, _) => qbe_parse_char_lit(raw)
-          _ => return ""
-        }
-        if i > 0 { words.write_string(", ") }
-        words.write_string("w ")
-        words.write_string(word.to_string())
-        i = i + 1
-      }
-    }
-    TInt64 => {
-      align_str = "8"
-      stride_str = "0"
-      let mut i = 0
-      while i < n_elems {
-        let v = match elems[i] {
-          EInt64(raw, _) | EInt(raw, _) => qbe_parse_int64_lit(raw)
-          EUnary("-", EInt64(raw, _), _) | EUnary("-", EInt(raw, _), _) =>
-            0L - qbe_parse_int64_lit(raw)
-          _ => return ""
-        }
-        if i > 0 { words.write_string(", ") }
-        words.write_string("l ")
-        words.write_string(v.to_string())
-        i = i + 1
-      }
-    }
-    TUInt64 => {
-      align_str = "8"
-      stride_str = "0"
-      let mut i = 0
-      while i < n_elems {
-        let v = match elems[i] {
-          EUInt64(raw, _) | EInt64(raw, _) | EInt(raw, _) => qbe_parse_int64_lit(raw)
-          _ => return ""
-        }
-        if i > 0 { words.write_string(", ") }
-        words.write_string("l ")
-        words.write_string(v.to_string())
-        i = i + 1
-      }
-    }
-    TDouble => {
-      align_str = "8"
-      stride_str = "0"
-      let mut i = 0
-      while i < n_elems {
-        let lit = match elems[i] {
-          EDouble(raw, _) => "d d_" + qbe_clean_float_lit(raw)
-          EUnary("-", EDouble(raw, _), _) => {
-            let c = qbe_clean_float_lit(raw)
-            if c.starts_with("-") { return "" } else { "d d_-" + c }
-          }
-          ECall(EPath("Double", "from_bits", _), args, _) if args.length() == 1 =>
-            match args[0] {
-              EInt64(raw, _) | EUInt64(raw, _) | EInt(raw, _) => "l " + qbe_parse_int64_lit(raw).to_string()
-              EUnary("-", EInt64(raw, _), _) | EUnary("-", EInt(raw, _), _) =>
-                "l " + (0L - qbe_parse_int64_lit(raw)).to_string()
-              _ => return ""
-            }
-          _ => return ""
-        }
-        if i > 0 { words.write_string(", ") }
-        words.write_string(lit)
-        i = i + 1
-      }
-    }
-    TFloat => {
-      align_str = "4"
-      stride_str = "4"
-      let mut i = 0
-      while i < n_elems {
-        let lit = match elems[i] {
-          EFloat(raw, _) | EDouble(raw, _) => "s s_" + qbe_clean_float_lit(raw)
-          EUnary("-", EFloat(raw, _), _) | EUnary("-", EDouble(raw, _), _) => {
-            let c = qbe_clean_float_lit(raw)
-            if c.starts_with("-") { return "" } else { "s s_-" + c }
-          }
-          ECall(EPath(fq, "from_bits", _), args, _) if (fq == "Float" || fq == "Float32") && args.length() == 1 =>
-            match args[0] {
-              EUInt(raw, _) | EInt(raw, _) => "w " + (qbe_parse_int64_lit(raw) & 4294967295L).to_string()
-              EUnary("-", EInt(raw, _), _) => "w " + ((0L - qbe_parse_int64_lit(raw)) & 4294967295L).to_string()
-              _ => return ""
-            }
-          _ => return ""
-        }
-        if i > 0 { words.write_string(", ") }
-        words.write_string(lit)
-        i = i + 1
-      }
-    }
-    TByte => {
-      align_str = "1"
-      stride_str = "1"
-      let mut i = 0
-      while i < n_elems {
-        let bv = match elems[i] {
-          EByte(raw, _) => qbe_parse_char_lit(raw) & 255
-          EInt(raw, _) => (qbe_parse_int64_lit(raw) & 255L).to_int()
-          EMethodCall(EInt(raw, _), "to_byte", args, _) if args.length() == 0 => {
-            let v = qbe_parse_int64_lit(raw)
-            if v < 0L || v > 255L { return "" }
-            v.to_int()
-          }
-          _ => return ""
-        }
-        if i > 0 { words.write_string(", ") }
-        words.write_string("b ")
-        words.write_string(bv.to_string())
-        i = i + 1
-      }
-    }
-    TInt8 => {
-      align_str = "1"
-      stride_str = "1"
-      let mut i = 0
-      while i < n_elems {
-        let bv = match elems[i] {
-          EInt(raw, _) => (qbe_parse_int64_lit(raw) & 255L).to_int()
-          EUnary("-", EInt(raw, _), _) => ((0L - qbe_parse_int64_lit(raw)) & 255L).to_int()
-          _ => return ""
-        }
-        if i > 0 { words.write_string(", ") }
-        words.write_string("b ")
-        words.write_string(bv.to_string())
-        i = i + 1
-      }
-    }
-    TBool => {
-      align_str = "1"
-      stride_str = "1"
-      let mut i = 0
-      while i < n_elems {
-        let bv = match elems[i] {
-          EBool(b, _) => if b { 1 } else { 0 }
-          _ => return ""
-        }
-        if i > 0 { words.write_string(", ") }
-        words.write_string("b ")
-        words.write_string(bv.to_string())
-        i = i + 1
-      }
-    }
+  let (align_str, stride_str) = match elem_ty {
+    TEnum(_, _) if tc_is_unboxed_unit_enum(g.tc, elem_ty) => ("8", "0")
+    TInt | TUInt | TChar | TFloat => ("4", "4")
+    TInt64 | TUInt64 | TDouble => ("8", "0")
+    TByte | TInt8 | TBool => ("1", "1")
     TString => {
       // A mutable `!Send` global (`pub` `FixedArray[String]`) stays a plain object of
       // the thread holding tid 1 (#597): a frozen static header would freeze every
@@ -5236,34 +5080,28 @@ fn qbe_try_static_const_imm_array_rhs(g : QbeGen, cd : ConstDecl, elem_ty : Ty, 
       if fixed && cd.is_pub && mg_const_class(g.tc, cd, g.target_wasm) == 2 {
         return ""
       }
-      let mut vi = 0
-      while vi < n_elems {
-        match elems[vi] {
-          EString(_, _) => ()
-          _ => return ""
-        }
-        vi = vi + 1
+      for el in elems {
+        if !(el is EString(_, _)) { return "" }
       }
-      align_str = "8"
       elem_is_obj = "1"
-      stride_str = "0"
       is_rodata = false
-      let mut i = 0
-      while i < n_elems {
-        match elems[i] {
-          EString(s, _) => {
-            let sid = qbe_intern_string(g, s)
-            if i > 0 { words.write_string(", ") }
-            words.write_string("l $pion_str_")
-            words.write_string(sid.to_string())
-            words.write_string("_hdr + 24")
-          }
-          _ => return ""
-        }
-        i = i + 1
-      }
+      ("8", "0")
     }
     _ => return ""
+  }
+  for el in elems {
+    if qbe_lookup_try_into_conv(g, expr_span(el)) is Some(_) {
+      return ""
+    }
+  }
+  let words = StringBuilder()
+  let mut i = 0
+  while i < n_elems {
+    let lit = qbe_const_elem_lit(g, elems[i], elem_ty)
+    if lit == "" { return "" }
+    if i > 0 { words.write_string(", ") }
+    words.write_string(lit)
+    i = i + 1
   }
   let words_s = words.to_string()
   let sym = "$" + qbe_imm_data_sym(
@@ -5543,88 +5381,56 @@ fn qbe_const_exprs_all_pure(g : QbeGen, exprs : Array[Expr], depth : Int) -> Boo
 /// Conservatively returns true only when evaluating a top-level constant
 /// initializer cannot panic/trap, perform IO, mutate external state, or loop.
 fn qbe_const_expr_is_pure_d(g : QbeGen, expr : Expr, depth : Int) -> Bool {
-  if depth > 48 {
-    return false
-  }
-  match expr {
-    EInt(_, _)
-    | EInt64(_, _)
-    | EUInt(_, _)
-    | EUInt64(_, _)
-    | EDouble(_, _)
-    | EFloat(_, _)
-    | EBool(_, _)
-    | EByte(_, _)
-    | EChar(_, _)
-    | EString(_, _)
-    | EUnit(_)
-    | EClosure(_, _, _, _) => true
-    // Reading a `#thread_local` runs its initializer on first use.
-    EIdent(n, _) => !g.tc.thread_local_consts.contains(n)
-    EPath(q, n, _) =>
-      match resolve_pkg_for_lookup(g.tc, q, false) {
-        Some(ip) => !ip.tc.thread_local_consts.contains(n)
-        None => true
-      }
-    EMove(inner, _) | ENamedArg(_, _, inner, _) | EField(inner, _, _) =>
-      qbe_const_expr_is_pure_d(g, inner, depth + 1)
-    EDotVariant(_, args, sp) =>
-      qbe_const_exprs_all_pure(g, args, depth) &&
-      !qbe_fw_call_has_into_conv(g.tc, sp, args.length())
-    ETuple(args, _) | EArrayLit(args, _) =>
-      qbe_const_exprs_all_pure(g, args, depth)
-    EStructLit(_, spread, fields, _) => {
-      match spread {
-        Some(se) =>
-          if !qbe_const_expr_is_pure_d(g, se, depth + 1) {
-            return false
+  !qbe_ast_any_expr(
+    expr,
+    depth,
+    48,
+    true,
+    fn(e, d) {
+      match e {
+        EInt(_, _) | EInt64(_, _) | EUInt(_, _) | EUInt64(_, _) | EDouble(_, _) | EFloat(_, _)
+        | EBool(_, _) | EByte(_, _) | EChar(_, _) | EString(_, _) | EUnit(_) | EClosure(_, _, _, _) => -1
+        // Reading a `#thread_local` runs its initializer on first use.
+        EIdent(n, _) => if g.tc.thread_local_consts.contains(n) { 1 } else { -1 }
+        EPath(q, n, _) =>
+          match resolve_pkg_for_lookup(g.tc, q, false) {
+            Some(ip) if ip.tc.thread_local_consts.contains(n) => 1
+            _ => -1
           }
-        None => ()
-      }
-      let mut fi = 0
-      while fi < fields.length() {
-        if !qbe_const_expr_is_pure_d(g, fields[fi].value, depth + 1) {
-          return false
-        }
-        fi = fi + 1
-      }
-      true
-    }
-    EUnary(op, inner, _) =>
-      if (op == "-" || op == "!" || op == "~") && qbe_const_expr_is_pure_d(g, inner, depth + 1) {
-        if op == "!" {
-          true
-        } else {
-          match qbe_peek_expr_ty(g, inner) {
-            Some(t) => qbe_const_ty_is_builtin_pure_op(t)
-            None => false
+        EMove(_, _) | ENamedArg(_, _, _, _) | EField(_, _, _) | ETuple(_, _) | EArrayLit(_, _)
+        | EStructLit(_, _, _, _) => 0
+        EDotVariant(_, args, sp) =>
+          if qbe_fw_call_has_into_conv(g.tc, sp, args.length()) { 1 } else { 0 }
+        EUnary(op, inner, _) =>
+          if op == "!" { 0 }
+          else if op != "-" && op != "~" { 1 }
+          else {
+            match qbe_peek_expr_ty(g, inner) {
+              Some(t) if qbe_const_ty_is_builtin_pure_op(t) => 0
+              _ => 1
+            }
           }
-        }
-      } else {
-        false
-      }
-    EBinary(op, l, r, _) =>
-      if op != "/" && op != "%" && op != "<<" && op != ">>" &&
-        qbe_const_expr_is_pure_d(g, l, depth + 1) &&
-        qbe_const_expr_is_pure_d(g, r, depth + 1) {
-        if op == "&&" || op == "||" {
-          true
-        } else {
-          match (qbe_peek_expr_ty(g, l), qbe_peek_expr_ty(g, r)) {
-            (Some(lt), Some(rt)) =>
-              qbe_const_ty_is_builtin_pure_op(lt) && qbe_const_ty_is_builtin_pure_op(rt)
-            _ => false
+        EBinary(op, l, r, _) =>
+          if op == "/" || op == "%" || op == "<<" || op == ">>" { 1 }
+          else if op == "&&" || op == "||" { 0 }
+          else {
+            match (qbe_peek_expr_ty(g, l), qbe_peek_expr_ty(g, r)) {
+              (Some(lt), Some(rt)) if qbe_const_ty_is_builtin_pure_op(lt) && qbe_const_ty_is_builtin_pure_op(rt) => 0
+              _ => 1
+            }
           }
+        ECall(_, args, sp) => {
+          if qbe_fw_call_has_into_conv(g.tc, sp, args.length()) ||
+            !rm_contains_base(g.tc.resolved_method_calls, qbe_span_base(g, g.tc, sp), RM_TAG_CTOR) {
+            return 1
+          }
+          if qbe_const_exprs_all_pure(g, args, d) { -1 } else { 1 }
         }
-      } else {
-        false
+        _ => 1
       }
-    ECall(_, args, sp) =>
-      qbe_const_exprs_all_pure(g, args, depth) &&
-      !qbe_fw_call_has_into_conv(g.tc, sp, args.length()) &&
-      rm_contains_base(g.tc.resolved_method_calls, qbe_span_base(g, g.tc, sp), RM_TAG_CTOR)
-    _ => false
-  }
+    },
+    fn(_, _) { 1 },
+  )
 }
 
 ///|
@@ -7415,11 +7221,7 @@ pub fn emit_qbe_test_package_target_release_opts(
     out.write_string("    %has_args =w csgtl %argc_l, 1\n")
     out.write_string("    jnz %has_args, @check_tok_arg, @fail\n")
     out.write_string("@check_tok_arg\n")
-    out.write_string("    %arg1_chk =l call $pion_world_argv(l %w, l 1)\n")
-    out.write_string("    %idx1_chk =l call $pion_str_to_int(l %arg1_chk, l %ok_slot)\n")
-    out.write_string("    call $pion_rc_dec(l %arg1_chk)\n")
-    out.write_string("    %ok1_chk =w loadw %ok_slot\n")
-    out.write_string("    jnz %ok1_chk, @check_tok_neg2, @fail\n")
+    qbe_write_argv_to_int(out, "1", "%arg1_chk", "%idx1_chk", "%ok1_chk", "@check_tok_neg2")
     out.write_string("@check_tok_neg2\n")
     out.write_string("    %is_neg2 =w ceql %idx1_chk, -2\n")
     if emit_native_timed {
@@ -7460,11 +7262,7 @@ pub fn emit_qbe_test_package_target_release_opts(
     out.write_string("@loop_body\n")
     out.write_string("    %ai_next =l add %ai, 1\n")
     out.write_string("    storel %ai_next, %ai_slot\n")
-    out.write_string("    %argi =l call $pion_world_argv(l %w, l %ai)\n")
-    out.write_string("    %idx =l call $pion_str_to_int(l %argi, l %ok_slot)\n")
-    out.write_string("    call $pion_rc_dec(l %argi)\n")
-    out.write_string("    %ok =w loadw %ok_slot\n")
-    out.write_string("    jnz %ok, @check_neg1, @fail\n")
+    qbe_write_argv_to_int(out, "%ai", "%argi", "%idx", "%ok", "@check_neg1")
     out.write_string("@check_neg1\n")
     out.write_string("    %is_neg1 =w ceql %idx, -1\n")
     out.write_string("    jnz %is_neg1, @check_all_argc, @dispatch_0\n")
@@ -7682,8 +7480,7 @@ pub fn emit_qbe_benches_target(
   out.write_string("    jnz %has_a1, @chk_cmd, @fail\n")
   out.write_string("@chk_cmd\n")
   out.write_string("    %arg1 =l call $pion_world_argv(l %w, l 1)\n")
-  out.write_string("    %s_list =l add $pion_str_" + sid_list.to_string() + "_hdr, 24\n")
-  out.write_string("    %is_list =w call $pion_str_eq(l %arg1, l %s_list)\n")
+  qbe_write_argv_eq_str(out, "%arg1", "%s_list", sid_list.to_string(), "%is_list")
   out.write_string("    jnz %is_list, @do_list, @chk_run\n")
   out.write_string("@do_list\n")
   out.write_string("    call $pion_rc_dec(l %arg1)\n")
@@ -7697,25 +7494,16 @@ pub fn emit_qbe_benches_target(
   }
   out.write_string("    jmp @done\n")
   out.write_string("@chk_run\n")
-  out.write_string("    %s_run =l add $pion_str_" + sid_run.to_string() + "_hdr, 24\n")
-  out.write_string("    %is_run =w call $pion_str_eq(l %arg1, l %s_run)\n")
+  qbe_write_argv_eq_str(out, "%arg1", "%s_run", sid_run.to_string(), "%is_run")
   out.write_string("    call $pion_rc_dec(l %arg1)\n")
   out.write_string("    jnz %is_run, @parse_run, @fail\n")
   out.write_string("@parse_run\n")
   out.write_string("    %has_rargs =w csgtl %argc_l, 3\n")
   out.write_string("    jnz %has_rargs, @parse_idx, @fail\n")
   out.write_string("@parse_idx\n")
-  out.write_string("    %arg2 =l call $pion_world_argv(l %w, l 2)\n")
-  out.write_string("    %idx =l call $pion_str_to_int(l %arg2, l %ok_slot)\n")
-  out.write_string("    call $pion_rc_dec(l %arg2)\n")
-  out.write_string("    %ok2 =w loadw %ok_slot\n")
-  out.write_string("    jnz %ok2, @parse_iters, @fail\n")
+  qbe_write_argv_to_int(out, "2", "%arg2", "%idx", "%ok2", "@parse_iters")
   out.write_string("@parse_iters\n")
-  out.write_string("    %arg3 =l call $pion_world_argv(l %w, l 3)\n")
-  out.write_string("    %iters =l call $pion_str_to_int(l %arg3, l %ok_slot)\n")
-  out.write_string("    call $pion_rc_dec(l %arg3)\n")
-  out.write_string("    %ok3 =w loadw %ok_slot\n")
-  out.write_string("    jnz %ok3, @chk_iters_nn, @fail\n")
+  qbe_write_argv_to_int(out, "3", "%arg3", "%iters", "%ok3", "@chk_iters_nn")
   out.write_string("@chk_iters_nn\n")
   out.write_string("    %iters_ok =w csgtl %iters, -1\n")
   out.write_string("    jnz %iters_ok, @parse_pw, @fail\n")
@@ -7725,8 +7513,7 @@ pub fn emit_qbe_benches_target(
   out.write_string("    jnz %has_pw, @chk_pw, @dispatch\n")
   out.write_string("@chk_pw\n")
   out.write_string("    %arg4 =l call $pion_world_argv(l %w, l 4)\n")
-  out.write_string("    %s_pw =l add $pion_str_" + sid_prof.to_string() + "_hdr, 24\n")
-  out.write_string("    %is_pw =w call $pion_str_eq(l %arg4, l %s_pw)\n")
+  qbe_write_argv_eq_str(out, "%arg4", "%s_pw", sid_prof.to_string(), "%is_pw")
   out.write_string("    call $pion_rc_dec(l %arg4)\n")
   out.write_string("    jnz %is_pw, @set_pw, @fail\n")
   out.write_string("@set_pw\n")
@@ -7787,19 +7574,51 @@ pub fn format_test_report_json(
 }
 
 ///|
-pub fn format_test_report_json_with_outputs(
+fn qbe_write_argv_to_int(
+  out : StringBuilder,
+  idx_s : String,
+  arg_r : String,
+  val_r : String,
+  ok_r : String,
+  next_lbl : String,
+) -> Unit {
+  out.write_string("    " + arg_r + " =l call $pion_world_argv(l %w, l " + idx_s + ")\n")
+  out.write_string("    " + val_r + " =l call $pion_str_to_int(l " + arg_r + ", l %ok_slot)\n")
+  out.write_string("    call $pion_rc_dec(l " + arg_r + ")\n")
+  out.write_string("    " + ok_r + " =w loadw %ok_slot\n")
+  out.write_string("    jnz " + ok_r + ", " + next_lbl + ", @fail\n")
+}
+
+///|
+fn qbe_write_argv_eq_str(
+  out : StringBuilder,
+  arg_r : String,
+  str_r : String,
+  sid : String,
+  eq_r : String,
+) -> Unit {
+  out.write_string("    " + str_r + " =l add $pion_str_" + sid + "_hdr, 24\n")
+  out.write_string("    " + eq_r + " =w call $pion_str_eq(l " + arg_r + ", l " + str_r + ")\n")
+}
+
+///|
+fn format_test_report_json_inner(
   names : Array[String],
   passed_flags : Array[Bool],
   outputs : Array[String],
+  durs_us : Array[Int64],
+  build_ms : Int64,
+  run_ms : Int64,
+  with_timings : Bool,
 ) -> String {
   let mut passed = 0
   let mut failed = 0
+  let mut tests_us : Int64 = 0L
   let mut i = 0
   while i < names.length() && i < passed_flags.length() {
-    if passed_flags[i] {
-      passed = passed + 1
-    } else {
-      failed = failed + 1
+    if passed_flags[i] { passed = passed + 1 } else { failed = failed + 1 }
+    if with_timings && i < durs_us.length() && durs_us[i] > 0L {
+      tests_us = tests_us + durs_us[i]
     }
     i = i + 1
   }
@@ -7813,9 +7632,7 @@ pub fn format_test_report_json_with_outputs(
   sb.write_string(",\"tests\":[")
   i = 0
   while i < names.length() && i < passed_flags.length() {
-    if i > 0 {
-      sb.write_string(",")
-    }
+    if i > 0 { sb.write_string(",") }
     sb.write_string("{\"name\":")
     sb.write_string(json_quote(names[i]))
     sb.write_string(",\"ok\":")
@@ -7824,11 +7641,39 @@ pub fn format_test_report_json_with_outputs(
       sb.write_string(",\"output\":")
       sb.write_string(json_quote(outputs[i]))
     }
+    if with_timings {
+      let d = if i < durs_us.length() && durs_us[i] > 0L { durs_us[i] } else { 0L }
+      sb.write_string(",\"duration_us\":")
+      sb.write_string(d.to_string())
+      sb.write_string(",\"duration_ms\":")
+      sb.write_string((d / 1000L).to_string())
+    }
     sb.write_string("}")
     i = i + 1
   }
-  sb.write_string("]}")
+  if with_timings {
+    let bms = if build_ms > 0L { build_ms } else { 0L }
+    let rms = if run_ms > 0L { run_ms } else { 0L }
+    sb.write_string("],\"timings\":{\"build_ms\":")
+    sb.write_string(bms.to_string())
+    sb.write_string(",\"run_ms\":")
+    sb.write_string(rms.to_string())
+    sb.write_string(",\"tests_us\":")
+    sb.write_string(tests_us.to_string())
+    sb.write_string("}}")
+  } else {
+    sb.write_string("]}")
+  }
   sb.to_string()
+}
+
+///|
+pub fn format_test_report_json_with_outputs(
+  names : Array[String],
+  passed_flags : Array[Bool],
+  outputs : Array[String],
+) -> String {
+  format_test_report_json_inner(names, passed_flags, outputs, [], 0L, 0L, false)
 }
 
 ///|
@@ -7840,59 +7685,7 @@ pub fn format_test_report_json_with_outputs_timings(
   build_ms : Int64,
   run_ms : Int64,
 ) -> String {
-  let mut passed = 0
-  let mut failed = 0
-  let mut tests_us : Int64 = 0L
-  let mut i = 0
-  while i < names.length() && i < passed_flags.length() {
-    if passed_flags[i] {
-      passed = passed + 1
-    } else {
-      failed = failed + 1
-    }
-    let d = if i < durs_us.length() && durs_us[i] > 0L { durs_us[i] } else { 0L }
-    tests_us = tests_us + d
-    i = i + 1
-  }
-  let sb = StringBuilder()
-  sb.write_string("{\"ok\":")
-  sb.write_string(if failed == 0 { "true" } else { "false" })
-  sb.write_string(",\"passed\":")
-  sb.write_string(passed.to_string())
-  sb.write_string(",\"failed\":")
-  sb.write_string(failed.to_string())
-  sb.write_string(",\"tests\":[")
-  i = 0
-  while i < names.length() && i < passed_flags.length() {
-    if i > 0 {
-      sb.write_string(",")
-    }
-    let d = if i < durs_us.length() && durs_us[i] > 0L { durs_us[i] } else { 0L }
-    sb.write_string("{\"name\":")
-    sb.write_string(json_quote(names[i]))
-    sb.write_string(",\"ok\":")
-    sb.write_string(if passed_flags[i] { "true" } else { "false" })
-    if !passed_flags[i] && i < outputs.length() && outputs[i].length() > 0 {
-      sb.write_string(",\"output\":")
-      sb.write_string(json_quote(outputs[i]))
-    }
-    sb.write_string(",\"duration_us\":")
-    sb.write_string(d.to_string())
-    sb.write_string(",\"duration_ms\":")
-    sb.write_string((d / 1000L).to_string())
-    sb.write_string("}")
-    i = i + 1
-  }
-  let bms = if build_ms > 0L { build_ms } else { 0L }
-  let rms = if run_ms > 0L { run_ms } else { 0L }
-  sb.write_string("],\"timings\":{\"build_ms\":")
-  sb.write_string(bms.to_string())
-  sb.write_string(",\"run_ms\":")
-  sb.write_string(rms.to_string())
-  sb.write_string(",\"tests_us\":")
-  sb.write_string(tests_us.to_string())
-  sb.write_string("}}")
-  sb.to_string()
+  format_test_report_json_inner(names, passed_flags, outputs, durs_us, build_ms, run_ms, true)
 }
 
 ///|
