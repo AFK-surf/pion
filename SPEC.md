@@ -3255,7 +3255,7 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
   accumulates non-overlapping edits in memory across up to 3 rounds with full production + test verification on every round,
   aborts with 0 disk writes (`fixed: 0, files: []`) if any round produces `E_*` or detects read-set drift across rounds,
   acquires the CAS-directory exclusive commit lock (`$PION_CACHE_DIR/lint-fix.lock`, failing closed if the lock cannot be acquired), verifies the full read set (selected files, manifests, `pion.lock`,
-  loaded dependencies, load-time directory snapshots including nested `src/pion.toml` / `tests/pion.toml` presence,
+  loaded dependencies, the content of `include_str`/`include_bytes` files, load-time directory snapshots including nested `src/pion.toml` / `tests/pion.toml` presence,
   and per-file package ownership re-checked under the lock) is unchanged on disk before committing atomically, and checks rollback results on partial failure.
   Re-running `--fix` on a clean/fixed package is strictly idempotent (`fixed: 0`).
 - **Mandatory `L_*` diagnostic codes**:
@@ -3365,16 +3365,18 @@ Function-value conversions, function signatures, `#![forbid_unsafe]` files and `
 Unlike plain `--fix`, it goes on past errors it cannot fix.
 Every site that can be wrapped is wrapped, also in a file, package or dependency graph with other errors.
 Errors in files it may not write (external dependencies, symlinks) are only listed.
-A syntax error in a file checked for the selected target, a package graph that does not load, or a source file or manifest that cannot be read still aborts with 0 disk writes.
-A missing `include_str` file is an ordinary error: it is listed, and the rest is wrapped.
+Anything that leaves the program partly unread still aborts with 0 disk writes: a package graph that does not load, or a source file, manifest or `include_str`/`include_bytes` file that is missing, cannot be read or cannot be parsed or embedded.
+That covers dependencies and the production files `[targets]` leaves out of the selected target, and for the selected packages their left-out test files too.
 Production files are edited from the check without test files, and test files from the check with them.
 Rounds go on while each leaves fewer operations to wrap than the one before.
-Before writing, the errors after the edits are compared with those before them, counted per file, code and message.
+Before writing, the errors after the edits are compared with those before them, counted per file, line, code and message (the edits add and remove no line).
 If any count grew, nothing is written and `error` names the first added error.
 An older error that the checker withheld because the same call also lacked an unsafe context is not an added one: it is listed with the rest.
+Neither is an error about a wrapped operation that moved from the operation's line to the line its block starts on.
 The output is that of `--fix`: `fixed` is the number of blocks added and `diagnostics` holds the errors left to fix by hand, never `L_WRAP_UNSAFE`, so `ok` is true and the exit code `0` only when none remain.
 Without `--json`, a line on stderr also gives both counts.
 Running it again reports `fixed: 0` and the same errors.
+Without a manifest, a file named by several targets (`a.pion ./a.pion`) is checked and edited once.
 
 `pionc audit [--json] [--workspace] [--include-tests] [--include-deps] [--locked] [--offline] [--target <target>] [path]` reports unsafe operations and trust boundaries for the selected active packages.
 By default it audits production files in the selected package or workspace default members.

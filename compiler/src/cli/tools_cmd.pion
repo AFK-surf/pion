@@ -6247,9 +6247,20 @@ fn drv_run_check_fix_cmd(
 }
 
 ///|
+/// The compile-time builtin requests of one check, and the digest of the files
+/// and values they resolved to.
+struct DrvLintEmbeds {
+  env : DrvEmbedEnv
+  reqs : Array[EmbedReq]
+  digest : String
+  errors : Int
+}
+
+///|
 struct DrvLintEval {
-  /// Errors stopped the run. Under `--wrap-unsafe` only syntax and package graph
-  /// errors do; the other ones are in `diagnostics` beside `L_WRAP_UNSAFE`.
+  /// Errors stopped the run. Under `--wrap-unsafe` only syntax errors, package
+  /// graph errors and embedded files that cannot be read do; the other ones are
+  /// in `diagnostics` beside `L_WRAP_UNSAFE`.
   has_errors : Bool
   diagnostics : Array[Diagnostic]
   /// Under `--wrap-unsafe`, the operations still to wrap, nested ones included.
@@ -6272,6 +6283,8 @@ struct DrvLintEval {
   /// Files confirmed absent during load (e.g. missing `pion.lock` or nested
   /// `src/pion.toml` / `tests/pion.toml`), verified still absent before commit.
   absent_paths : Array[String]
+  /// Resolved compile-time builtin requests, resolved again before commit.
+  embeds : Array[DrvLintEmbeds]
   /// Snapshot of sorted `.pion` / `pion.toml` filenames in each scanned directory.
   dir_snapshots : Map[String, String]
   /// Ordered list of scanned source directories.
@@ -6591,6 +6604,7 @@ fn drv_lint_collect_extra_import_files(
   disk_snapshots : Map[String, String],
   scanned_dirs : Array[String],
   dir_snapshots : Map[String, String],
+  broken~ : Option[Array[Diagnostic]] = None,
 ) -> Result[DrvLintExtraFiles, String] {
   let out : Array[SourceFile] = []
   let mut incomplete = false
@@ -6642,10 +6656,14 @@ fn drv_lint_collect_extra_import_files(
               let pr = parse_source(fpath, mem_txt)
               if pr.diagnostics.length() > 0 {
                 incomplete = true
+                if broken is Some(diags) { drv_push_diags(diags, pr.diagnostics) }
               }
               out.push(pr.file)
             }
-            Err(_) => incomplete = true
+            Err(msg) => {
+              if broken is Some(_) { return Err("failed to read " + fpath + ": " + msg) }
+              incomplete = true
+            }
           }
         }
       }
@@ -6737,6 +6755,92 @@ fn drv_lint_dep_has_inactive_derive_provider(
     ri = ri + 1
   }
   false
+}
+
+///|
+/// The syntax errors of a package's `[targets]` production files that are not
+/// built for `active_target` (`--wrap-unsafe`; the tests a selected package
+/// leaves out are read by `drv_lint_collect_extra_import_files`).
+fn drv_lint_inactive_syntax_errors(
+  world : World,
+  node : PkgNodeInput,
+  active_target : String,
+  read_paths : Array[String],
+  disk_snapshots : Map[String, String],
+  out : Array[Diagnostic],
+) -> Result[Unit, String] {
+  for rel in node.target_rules.keys() {
+    if drv_is_test_source_file(rel) || manifest_target_file_active(node.target_rules, rel, active_target) { continue }
+    let fpath = drv_join_path(node.dir, rel)
+    match fs_read(world, fpath) {
+      Ok(text) => {
+        drv_lint_record_read(read_paths, disk_snapshots, fpath, text)
+        drv_push_diags(out, parse_source(fpath, text).diagnostics)
+      }
+      Err(msg) => return Err("failed to read " + fpath + ": " + msg)
+    }
+  }
+  Ok(())
+}
+
+///|
+fn drv_lint_canon_file(world : World, path : String) -> String {
+  match drv_canon_out_path(world, path) {
+    Ok(real) => drv_normalize_path(real)
+    Err(_) => drv_normalize_path(drv_abs_path(world, path))
+  }
+}
+
+///|
+/// Drops a target that names a file already listed under another path
+/// (`a.pion ./a.pion`), which would be checked and edited twice. Of a file and
+/// a symlink to it the file stays, since only that may be written.
+fn drv_lint_dedup_files(world : World, paths : Array[String], sources : Array[String], seen : Map[String, Bool]) -> (Array[String], Array[String]) {
+  let out_paths : Array[String] = []
+  let out_sources : Array[String] = []
+  let at : Map[String, Int] = Map([])
+  let mut i = 0
+  while i < paths.length() && i < sources.length() {
+    let real = drv_lint_canon_file(world, paths[i])
+    match at.get(real) {
+      Some(j) =>
+        if drv_lstat_kind(out_paths[j]) != 1 && drv_lstat_kind(paths[i]) == 1 {
+          out_paths[j] = paths[i]
+          out_sources[j] = sources[i]
+        }
+      None => if !seen.contains(real) {
+        at.set(real, out_paths.length())
+        out_paths.push(paths[i])
+        out_sources.push(sources[i])
+      }
+    }
+    i = i + 1
+  }
+  for real in at.keys() { seen.set(real, true) }
+  (out_paths, out_sources)
+}
+
+///|
+fn drv_lint_note_embeds(embeds : Array[DrvLintEmbeds], env : DrvEmbedEnv, reqs : Array[EmbedReq], res : EmbedResolved) -> Unit {
+  if res.reqs_text.length() == 0 { return }
+  for e in embeds {
+    if e.env.root == env.root && e.digest == res.digest && e.errors == res.diags.length() && drv_embed_reqs_text(e.env, e.reqs) == res.reqs_text { return }
+  }
+  embeds.push(DrvLintEmbeds::{ env, reqs, digest: res.digest, errors: res.diags.length() })
+}
+
+///|
+/// Whether an error leaves the program partly unread, so that `--wrap-unsafe`
+/// must not write: a syntax error, or an embedded file that cannot be read.
+fn drv_lint_is_unread(diags : Array[Diagnostic], paths : Array[String], sources : Array[String]) -> Bool {
+  for d in diags {
+    match d.code {
+      "E_EMBED_NOT_FOUND" | "E_EMBED_NOT_FILE" | "E_EMBED_ESCAPE" | "E_EMBED_PATH" | "E_EMBED_TOO_LARGE"
+      | "E_EMBED_INVALID_UTF8" => return true
+      _ => ()
+    }
+  }
+  drv_lint_has_syntax_error(diags, paths, sources)
 }
 
 ///|
@@ -6898,11 +7002,11 @@ fn drv_lint_eval(
   all_workspace~ : Bool = false,
   enabled_rules~ : Array[String] = [],
   wrap_unsafe~ : Bool = false,
-  mask_unsafe_errs~ : Bool = false,
+  assume_wrapped~ : Bool = false,
   audit~ : Option[DrvAuditOptions] = None,
   unlisted_out~ : Array[DrvUnlisted] = [],
 ) -> Result[DrvLintEval, String] {
-  let audit_only = audit is Some(_) || mask_unsafe_errs
+  let audit_only = audit is Some(_)
   let collect_unsafe_sites = audit_only || wrap_unsafe
   let allowed_files : Map[String, Bool] = Map([])
   let owned_pkg_dir : Map[String, String] = Map([])
@@ -6915,6 +7019,7 @@ fn drv_lint_eval(
   let absent_paths : Array[String] = []
   let dir_snapshots : Map[String, String] = Map([])
   let scanned_dirs : Array[String] = []
+  let embeds : Array[DrvLintEmbeds] = []
   if targets.length() > 1 {
     let mut ti = 0
     while ti < targets.length() {
@@ -7028,6 +7133,7 @@ fn drv_lint_eval(
             disk_snapshots: disk_snapshots,
             read_paths: read_paths,
             absent_paths: absent_paths,
+            embeds: embeds,
             dir_snapshots: dir_snapshots,
             scanned_dirs: scanned_dirs,
           })
@@ -7062,8 +7168,9 @@ fn drv_lint_eval(
         }
         let sig_hashes : Map[String, String] = Map([])
         let err_diags : Array[Diagnostic] = []
-        // `--wrap-unsafe` goes on past type errors, never past a syntax error.
-        let mut has_syntax_err = false
+        // `--wrap-unsafe` goes on past type errors, never past a file it could
+        // not read as written.
+        let mut unread = false
         let checked_pkgs : Array[DrvLintCheckedPkg] = []
         let mut total_selected_files = 0
 
@@ -7095,6 +7202,16 @@ fn drv_lint_eval(
             )
           }
           pkg_has_target_derive[k] = has_target_derive
+          if wrap_unsafe {
+            let n_errs = err_diags.length()
+            match drv_lint_inactive_syntax_errors(world, node, active_target, read_paths, disk_snapshots, err_diags) {
+              Err(msg) => {
+                drv_cas_pin_close(world, lint_pin)
+                return Err(msg)
+              }
+              Ok(_) => if err_diags.length() > n_errs { unread = true }
+            }
+          }
           let mut any_dep_err = false
           let mut di = 0
           while di < deps_k.length() {
@@ -7154,6 +7271,10 @@ fn drv_lint_eval(
                   sig_hashes.set(node.name, drv_effective_sig_hash(sig_text, node, sig_hashes))
                   stub_paths[k] = stub_path
                   cas_hit = true
+                  let env = drv_embed_env_node(world, node)
+                  if drv_embed_parse_reqs(env, l_pre.reqs_text, node.paths) is Some(reqs) {
+                    drv_lint_note_embeds(embeds, env, reqs, l_pre)
+                  }
                 }
                 Err(_) => ()
               }
@@ -7181,6 +7302,7 @@ fn drv_lint_eval(
                 )
               })
               loaded_imported[k] = Some(ImportedPkg::{ name: node.name, tc: cr.tc })
+              drv_lint_note_embeds(embeds, drv_embed_env_node(world, node), cr.tc.embed_reqs, l_res)
               let (e_key, e_diags) = if cr.diagnostics.length() > 0 {
                 (key, cr.diagnostics)
               } else {
@@ -7195,8 +7317,8 @@ fn drv_lint_eval(
               if e_diags.length() > 0 {
                 drv_push_diags(err_diags, e_diags)
                 pkg_has_err[k] = true
-                if wrap_unsafe && drv_lint_has_syntax_error(e_diags, node.paths, node.sources) {
-                  has_syntax_err = true
+                if wrap_unsafe && drv_lint_is_unread(e_diags, node.paths, node.sources) {
+                  unread = true
                 }
               } else {
                 let pionsig = emit_pionsig_tc(cr.pkg, cr.tc)
@@ -7296,7 +7418,7 @@ fn drv_lint_eval(
               manifest_apply_no_io(manifest_apply_verify(prod_mem_sources, node.verify_enabled), node.no_io_enabled),
               node.unsafe_policy,
             )
-            let (cr_prod, _) = drv_tc(world, Some(fn() { drv_embed_env_node(world, node) }), None, fn() {
+            let (cr_prod, prod_res) = drv_tc(world, Some(fn() { drv_embed_env_node(world, node) }), None, fn() {
               check_source_files_with_imports_mapped(
                 node.name,
                 all_prod_paths,
@@ -7306,16 +7428,17 @@ fn drv_lint_eval(
                 node.deps,
                 true,
                 true,
-                collect_unsafe_sites=collect_unsafe_sites, audit_only=audit_only,
+                collect_unsafe_sites=collect_unsafe_sites, audit_only=audit_only, assume_wrapped=assume_wrapped,
               )
             })
             loaded_imported[k] = Some(ImportedPkg::{ name: node.name, tc: cr_prod.tc })
+            drv_lint_note_embeds(embeds, drv_embed_env_node(world, node), cr_prod.tc.embed_reqs, prod_res)
             let prod_diags = cr_prod.diagnostics
             if prod_diags.length() > 0 {
               drv_push_diags(err_diags, prod_diags)
               pkg_has_err[k] = true
-              if wrap_unsafe && drv_lint_has_syntax_error(prod_diags, all_prod_paths, prod_check_sources) {
-                has_syntax_err = true
+              if wrap_unsafe && drv_lint_is_unread(prod_diags, all_prod_paths, prod_check_sources) {
+                unread = true
               }
               // The tests are checked together with the sources, so errors of
               // the sources would come back once more: say they were left out.
@@ -7447,7 +7570,7 @@ fn drv_lint_eval(
                   )
                 }
                 // (`*_test.pion` files resolve their requests like the rest.)
-                let (cr_t, _) = drv_tc(world, Some(fn() { drv_embed_env_node(world, node) }), None, fn() {
+                let (cr_t, t_res) = drv_tc(world, Some(fn() { drv_embed_env_node(world, node) }), None, fn() {
                   check_source_files_with_imports_mapped(
                     node.name,
                     all_paths,
@@ -7457,9 +7580,10 @@ fn drv_lint_eval(
                     tview.deps,
                     true,
                     true,
-                    collect_unsafe_sites=collect_unsafe_sites, audit_only=audit_only,
+                    collect_unsafe_sites=collect_unsafe_sites, audit_only=audit_only, assume_wrapped=assume_wrapped,
                   )
                 })
+                drv_lint_note_embeds(embeds, drv_embed_env_node(world, node), cr_t.tc.embed_reqs, t_res)
                 cr_t
               } else {
                 cr_prod
@@ -7468,8 +7592,8 @@ fn drv_lint_eval(
                 drv_push_diags(err_diags, cr_view.diagnostics)
                 pkg_has_err[k] = true
                 if wrap_unsafe && has_tests &&
-                  drv_lint_has_syntax_error(cr_view.diagnostics, all_paths, all_check_sources) {
-                  has_syntax_err = true
+                  drv_lint_is_unread(cr_view.diagnostics, all_paths, all_check_sources) {
+                  unread = true
                 }
               }
               if cr_view.diagnostics.length() > 0 && !wrap_unsafe {
@@ -7477,6 +7601,7 @@ fn drv_lint_eval(
               } else if audit is Some(opts) {
                 opts.reports.push(audit_package(cr_view.pkg, cr_view.tc, declared_name=node.declared_name, sources=raw_map))
               } else {
+                let inactive_errs : Array[Diagnostic] = []
                 let extra = match drv_lint_collect_extra_import_files(
                   world,
                   node.dir,
@@ -7489,12 +7614,17 @@ fn drv_lint_eval(
                   disk_snapshots,
                   scanned_dirs,
                   dir_snapshots,
+                  broken=if wrap_unsafe { Some(inactive_errs) } else { None },
                 ) {
                   Err(msg) => {
                     drv_cas_pin_close(world, lint_pin)
                     return Err(msg)
                   }
                   Ok(v) => v
+                }
+                if inactive_errs.length() > 0 {
+                  drv_push_diags(err_diags, inactive_errs)
+                  unread = true
                 }
                 let mut efi = 0
                 while efi < extra.files.length() {
@@ -7543,7 +7673,7 @@ fn drv_lint_eval(
         }
         drv_cas_post_run_evict(world, cache_dir, lint_pin, [])
         // Fail fast before running lint on any package if any `E_*` exists.
-        if err_diags.length() > 0 && (!wrap_unsafe || has_syntax_err) {
+        if err_diags.length() > 0 && (!wrap_unsafe || unread) {
           return Ok(DrvLintEval::{
             warnings: lint_warnings,
             wrap_sites: wrap_sites,
@@ -7559,6 +7689,7 @@ fn drv_lint_eval(
             disk_snapshots: disk_snapshots,
             read_paths: read_paths,
             absent_paths: absent_paths,
+            embeds: embeds,
             dir_snapshots: dir_snapshots,
             scanned_dirs: scanned_dirs,
           })
@@ -7698,6 +7829,7 @@ fn drv_lint_eval(
           disk_snapshots: disk_snapshots,
           read_paths: read_paths,
           absent_paths: absent_paths,
+          embeds: embeds,
           dir_snapshots: dir_snapshots,
           scanned_dirs: scanned_dirs,
         })
@@ -7718,6 +7850,9 @@ fn drv_lint_eval(
     Err(msg) => return Err(msg)
     Ok(v) => v
   }
+  let seen_files : Map[String, Bool] = Map([])
+  let (raw_paths, raw_sources) = drv_lint_dedup_files(world, raw_loaded.paths, raw_loaded.sources, seen_files)
+  let raw_loaded = DrvLoaded::{ pkg_name: raw_loaded.pkg_name, paths: raw_paths, sources: raw_sources }
   let loaded = if audit is Some(opts) && !opts.include_tests && fs_is_dir(world, targets[0]) {
     let paths : Array[String] = []
     let sources : Array[String] = []
@@ -7738,7 +7873,7 @@ fn drv_lint_eval(
   let (extra_test_paths, extra_test_sources) = if wrap_unsafe || (audit is Some(opts) && opts.include_tests) || enabled_rules.contains("L_DEBUG_ASSERT_IN_TEST") {
     match drv_lint_collect_standalone_extra_tests(world, targets, scanned_dirs, dir_snapshots) {
       Err(e) => return Err(e)
-      Ok(pair) => pair
+      Ok((paths, sources)) => drv_lint_dedup_files(world, paths, sources, seen_files)
     }
   } else {
     (empty_extra_paths, empty_extra_sources)
@@ -7796,8 +7931,9 @@ fn drv_lint_eval(
     i = i + 1
   }
   let lint_diags : Array[Diagnostic] = []
+  let bare_env = drv_embed_env_manifestless(world, targets, false, Map([]), false)
   if loaded.paths.length() > 0 {
-    let (cr, _) = drv_tc(world, Some(fn() { drv_embed_env_manifestless(world, targets, false, Map([]), false) }), None, fn() {
+    let (cr, res) = drv_tc(world, Some(fn() { bare_env }), None, fn() {
       check_source_files_with_imports_mapped(
         loaded.pkg_name,
         loaded.paths,
@@ -7807,11 +7943,12 @@ fn drv_lint_eval(
         [],
         false,
         true,
-        collect_unsafe_sites=collect_unsafe_sites, audit_only=audit_only,
+        collect_unsafe_sites=collect_unsafe_sites, audit_only=audit_only, assume_wrapped=assume_wrapped,
       )
     })
+    drv_lint_note_embeds(embeds, bare_env, cr.tc.embed_reqs, res)
     if cr.diagnostics.length() > 0 &&
-      (!wrap_unsafe || drv_lint_has_syntax_error(cr.diagnostics, loaded.paths, mem_sources)) {
+      (!wrap_unsafe || drv_lint_is_unread(cr.diagnostics, loaded.paths, mem_sources)) {
       if audit is Some(opts) && has_extra_tests {
         let skipped : Array[String] = []
         for fp in extra_test_paths { if !loaded.paths.contains(fp) { skipped.push(fp) } }
@@ -7832,6 +7969,7 @@ fn drv_lint_eval(
         disk_snapshots: disk_snapshots,
         read_paths: read_paths,
         absent_paths: absent_paths,
+        embeds: embeds,
         dir_snapshots: dir_snapshots,
         scanned_dirs: scanned_dirs,
       })
@@ -7859,7 +7997,7 @@ fn drv_lint_eval(
     }
   }
   if has_extra_tests {
-    let (cr_view, _) = drv_tc(world, Some(fn() { drv_embed_env_manifestless(world, targets, false, Map([]), false) }), None, fn() {
+    let (cr_view, res) = drv_tc(world, Some(fn() { bare_env }), None, fn() {
       check_source_files_with_imports_mapped(
         loaded.pkg_name,
         view_paths,
@@ -7869,11 +8007,12 @@ fn drv_lint_eval(
         [],
         false,
         true,
-        collect_unsafe_sites=collect_unsafe_sites, audit_only=audit_only,
+        collect_unsafe_sites=collect_unsafe_sites, audit_only=audit_only, assume_wrapped=assume_wrapped,
       )
     })
+    drv_lint_note_embeds(embeds, bare_env, cr_view.tc.embed_reqs, res)
     if cr_view.diagnostics.length() > 0 &&
-      (!wrap_unsafe || drv_lint_has_syntax_error(cr_view.diagnostics, view_paths, view_sources)) {
+      (!wrap_unsafe || drv_lint_is_unread(cr_view.diagnostics, view_paths, view_sources)) {
       return Ok(DrvLintEval::{
         warnings: lint_warnings,
         wrap_sites: wrap_sites,
@@ -7889,6 +8028,7 @@ fn drv_lint_eval(
         disk_snapshots: disk_snapshots,
         read_paths: read_paths,
         absent_paths: absent_paths,
+        embeds: embeds,
         dir_snapshots: dir_snapshots,
         scanned_dirs: scanned_dirs,
       })
@@ -7921,6 +8061,7 @@ fn drv_lint_eval(
     disk_snapshots: disk_snapshots,
     read_paths: read_paths,
     absent_paths: absent_paths,
+    embeds: embeds,
     dir_snapshots: dir_snapshots,
     scanned_dirs: scanned_dirs,
   })
@@ -8093,10 +8234,10 @@ fn drv_lint_merge_read_set(
 }
 
 ///|
-/// Identity of an error across the edits of `--wrap-unsafe`. They stay within a
-/// line, so a message that quotes a line number keeps its text; columns move.
-fn drv_lint_error_key(d : Diagnostic) -> String {
-  d.file + "\n" + d.code + "\n" + d.message
+/// Identity of an error across the edits of `--wrap-unsafe`: they add no line
+/// and remove none, so only its column moves.
+fn drv_lint_error_key(d : Diagnostic, line : Int) -> String {
+  d.file + "\n" + line.to_string() + "\n" + d.code + "\n" + d.message
 }
 
 ///|
@@ -8105,7 +8246,7 @@ fn drv_lint_count_errors(diags : Array[Diagnostic], counts : Map[String, Int]) -
   let seen : Map[String, Int] = Map([])
   for d in diags {
     if !drv_starts_with(d.code, "L_") {
-      let key = drv_lint_error_key(d)
+      let key = drv_lint_error_key(d, d.line)
       let n = seen.get(key).unwrap_or(0) + 1
       seen.set(key, n)
       if n > counts.get(key).unwrap_or(0) {
@@ -8116,18 +8257,37 @@ fn drv_lint_count_errors(diags : Array[Diagnostic], counts : Map[String, Int]) -
 }
 
 ///|
-/// The first error of `diags` beyond the occurrences `counts` allows.
-fn drv_lint_new_error(diags : Array[Diagnostic], counts : Map[String, Int]) -> Option[Diagnostic] {
-  let seen : Map[String, Int] = Map([])
+/// The first error of `diags` beyond the occurrences `counts` allows. An error
+/// about an operation written on several lines (`x\n.f()`) is at the operation
+/// before the edit and at its block, on an earlier line, after it: `moved` maps
+/// such a block's `file\nline` to the lines of its operations, and an error
+/// there may stand for one that is gone from one of them.
+fn drv_lint_new_error(diags : Array[Diagnostic], counts : Map[String, Int], moved : Map[String, Array[Int]]) -> Option[Diagnostic] {
+  let used : Map[String, Int] = Map([])
   for d in diags {
     if !drv_starts_with(d.code, "L_") {
-      let key = drv_lint_error_key(d)
-      let n = seen.get(key).unwrap_or(0) + 1
-      seen.set(key, n)
-      if n > counts.get(key).unwrap_or(0) {
-        return Some(d)
+      let key = drv_lint_error_key(d, d.line)
+      used.set(key, used.get(key).unwrap_or(0) + 1)
+    }
+  }
+  let seen : Map[String, Int] = Map([])
+  for d in diags {
+    if drv_starts_with(d.code, "L_") { continue }
+    let key = drv_lint_error_key(d, d.line)
+    let n = seen.get(key).unwrap_or(0) + 1
+    seen.set(key, n)
+    if n <= counts.get(key).unwrap_or(0) { continue }
+    let mut known = false
+    for line in moved.get(d.file + "\n" + d.line.to_string()).unwrap_or([]) {
+      let was = drv_lint_error_key(d, line)
+      let taken = used.get(was).unwrap_or(0)
+      if taken < counts.get(was).unwrap_or(0) {
+        used.set(was, taken + 1)
+        known = true
+        break
       }
     }
+    if !known { return Some(d) }
   }
   None
 }
@@ -8162,6 +8322,8 @@ fn drv_run_lint_fix_cmd(
   // argument of a wrapped call needs the next round, so rounds go on while each
   // leaves fewer sites than the one before.
   let errors_before : Map[String, Int] = Map([])
+  let moved : Map[String, Array[Int]] = Map([])
+  let embeds : Array[DrvLintEmbeds] = []
   let mut settled : Option[DrvLintEval] = None
   let mut sites_left = 0
   while wrap_unsafe || round < 3 {
@@ -8194,6 +8356,7 @@ fn drv_run_lint_fix_cmd(
       Err(msg) => return drv_lint_fix_fail(world, as_json, msg)
       Ok(_) => ()
     }
+    for e in ev.embeds { embeds.push(e) }
     if ev.has_errors && total_applied > 0 && wrap_unsafe {
       settled = Some(ev)
       break
@@ -8226,6 +8389,13 @@ fn drv_run_lint_fix_cmd(
             e.applicability == "machine" &&
             ev.allowed_files.contains(e.file) {
             raw_edits.push(e)
+            if wrap_unsafe && d.line != e.line {
+              let block = e.file + "\n" + e.line.to_string()
+              match moved.get(block) {
+                Some(lines) => lines.push(d.line)
+                None => moved.set(block, [d.line])
+              }
+            }
             if !drv_str_arr_contains(files, e.file) {
               files.push(e.file)
             }
@@ -8357,7 +8527,8 @@ fn drv_run_lint_fix_cmd(
     Err(msg) => return drv_lint_fix_fail(world, as_json, msg)
     Ok(_) => ()
   }
-  if wrap_unsafe && total_applied > 0 && drv_lint_new_error(final_ev.diagnostics, errors_before) is Some(_) {
+  for e in final_ev.embeds { embeds.push(e) }
+  if wrap_unsafe && total_applied > 0 && drv_lint_new_error(final_ev.diagnostics, errors_before, moved) is Some(_) {
     // The checker withholds some errors of a call that already has one, so a
     // missing `unsafe` can hide an older error. Count those as present before.
     let masked_ev = match drv_lint_eval(
@@ -8369,13 +8540,13 @@ fn drv_run_lint_fix_cmd(
       Map([]),
       all_workspace=all_workspace,
       wrap_unsafe=true,
-      mask_unsafe_errs=true,
+      assume_wrapped=true,
     ) {
       Err(msg) => return drv_lint_fix_fail(world, as_json, msg)
       Ok(v) => v
     }
     drv_lint_count_errors(masked_ev.diagnostics, errors_before)
-    if drv_lint_new_error(final_ev.diagnostics, errors_before) is Some(d) {
+    if drv_lint_new_error(final_ev.diagnostics, errors_before, moved) is Some(d) {
       return drv_lint_fix_fail(
         world,
         as_json,
@@ -8435,6 +8606,23 @@ fn drv_run_lint_fix_cmd(
         )
       }
       ri = ri + 1
+    }
+    // 1.5. The files embedded at compile time must still resolve to the same content.
+    let same : Map[String, Bool] = Map([])
+    for e in embeds {
+      let key = e.env.root + "\n" + drv_embed_reqs_text(e.env, e.reqs) + "\n" + e.digest
+      if same.contains(key) { continue }
+      same.set(key, true)
+      let now = drv_embed_resolve(world, e.env, e.reqs)
+      if now.diags.length() != e.errors || now.digest != e.digest {
+        drv_lint_fix_unlock(lock_h)
+        return drv_lint_fix_fail(
+          world,
+          as_json,
+          "embedded file changed on disk during `pionc lint --fix`: " +
+          (if now.diags.length() > e.errors { now.diags[0].message } else { "in package " + e.env.root }),
+        )
+      }
     }
     // 2. Verify previously absent lockfiles are still absent.
     ri = 0

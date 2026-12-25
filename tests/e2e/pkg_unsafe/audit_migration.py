@@ -1,10 +1,12 @@
 """Exercise the audit and migration commands against a real workspace."""
 
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+import time
 
 
 def main(pionc):
@@ -433,6 +435,215 @@ def partial_wrap(pionc):
         assert sources(root) == before
 
 
+def safe_writes(pionc):
+    """What `--wrap-unsafe` must not write, count twice or leave out."""
+
+    pionc = os.path.abspath(pionc)
+    raw = "unsafe fn raw(x : Int) -> Int { x }\n"
+    use = "fn f() -> Int { raw(1) }\n"
+    wrapped = "fn f() -> Int { unsafe { raw(1) } }\n"
+
+    def wrap(files, manifest="", targets=None, flags=(), setup=None):
+        """Runs on package `p` (or bare files), returning its new sources too."""
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            if manifest is not None:
+                files = {"pion.toml": '[package]\nname = "p"\n' + manifest, **files}
+            for rel, text in files.items():
+                (root / rel).parent.mkdir(parents=True, exist_ok=True)
+                (root / rel).write_text(text)
+            if setup:
+                setup(root)
+            result = subprocess.run(
+                [pionc, "lint", "--fix", "--wrap-unsafe", "--json", *flags, *(targets or ["."])],
+                cwd=root, capture_output=True, text=True)
+            report = json.loads(result.stdout)
+            assert (result.returncode == 0) == report["ok"], report
+            return report, {rel: (root / rel).read_text() for rel in files}
+
+    def codes(report):
+        return [(d["line"], d["code"]) for d in report["diagnostics"]]
+
+    def untouched(files, code, **kw):
+        report, after = wrap(files, **kw)
+        assert not report["ok"] and report["fixed"] == 0 and report["files"] == [], report
+        assert code in {d["code"] for d in report["diagnostics"]}, report
+        assert {rel: after[rel] for rel in files} == files, after
+
+    # A block around an argument does not make the receiver look aliased, and an
+    # older error never makes room for the same one on another line.
+    send = "fn f(c : Channel[Array[Int]]) -> Unit {{\n  let xs = [1]\n  {}\n  let _ = c.send(move xs)\n  ()\n}}\n"
+    for before, after in (
+        ("xs.push(raw(2))", "xs.push(unsafe { raw(2) })"),
+        ("let _ = xs[raw(0)]", "let _ = xs[unsafe { raw(0) }]"),
+    ):
+        report, out = wrap({"src/a.pion": raw + send.format(before)})
+        assert report["ok"] and report["fixed"] == 1, report
+        assert out["src/a.pion"] == raw + send.format(after), out
+    param = "fn g(move xs : Array[Int], n : Int = {}, c : Channel[Array[Int]]) -> Unit {{ let _ = c.send(move xs); let _ = n }}\n"
+    report, _ = wrap({"src/a.pion": raw + param.format("unsafe { raw(1) }") + use})
+    assert report["ok"] and report["fixed"] == 1, report
+    report, out = wrap({"src/a.pion": (
+        'extern "C" fn c_abs(x : Int) -> Int = "abs"\n'
+        "unsafe fn pick(x : Int) -> (Int) -> Int { fn(y : Int) -> Int { x + y } }\n"
+        "fn f(c : Channel[Array[(Int) -> Int]]) -> Unit {\n"
+        "  let xs : Array[(Int) -> Int] = []\n"
+        "  xs.push(pick(1))\n"
+        "  let _ = c.send(move xs)\n"
+        "  ()\n"
+        "}\n"
+        "fn g(c : Channel[Array[(Int) -> Int]]) -> Unit {\n"
+        "  let xs = [c_abs]\n"
+        "  let _ = xs\n"
+        "  let _ = c.send(move xs)\n"
+        "  ()\n"
+        "}\n")})
+    assert report["fixed"] == 1 and codes(report) == [(10, "E_UNSAFE_FN_VALUE"), (12, "E_NOT_SEND")], report
+    assert "  xs.push(unsafe { pick(1) })\n" in out["src/a.pion"], out
+
+    # An error about an operation on its own line is at the start of the block
+    # after the edit: the same error, not an added one.
+    lines = "fn take(s : String) -> Int {{ 1 }}\nfn s(x : String) -> Int {{\n  take({})\n}}\n"
+    report, out = wrap({"src/a.pion": lines.format("x\n    .as_cstr()")})
+    assert report["fixed"] == 1 and codes(report) == [(3, "E_TYPE_MISMATCH")], report
+    assert out["src/a.pion"] == lines.format("unsafe { x\n    .as_cstr() }"), out
+
+    # `#verify` is a property of the body, not of its name.
+    report, out = wrap({"src/a.pion": raw + (
+        "struct S { x : Int }\n"
+        "trait T1 { fn run(self) -> Int }\n"
+        "trait T2 { fn run(self) -> Int }\n"
+        "impl T1 for S {\n"
+        "  #verify\n"
+        "  fn run(self) -> Int { raw(self.x) }\n"
+        "}\n"
+        "impl T2 for S {\n"
+        "  fn run(self) -> Int { raw(self.x) }\n"
+        "}\n"
+        "fn S::run(self : S) -> Int { raw(self.x) }\n")})
+    assert report["fixed"] == 2, report
+    assert codes(report) == [(7, "E_UNSAFE_REQUIRED"), (7, "E_VERIFY_UNSUPPORTED")], report
+    assert out["src/a.pion"].count("unsafe { raw(self.x) }") == 2, out
+
+    # A file of another target is read too: in the package and in a dependency.
+    here = {"src/a.pion": raw + use}
+    broken = "fn broken( -> Int { 0 }\n"
+    other = '[targets]\n"src/b.pion" = ["wasm32"]\n'
+    native = {"flags": ("--target", "amd64_sysv")}
+    untouched({**here, "src/b.pion": broken}, "E_PARSE", manifest=other, **native)
+    untouched({**here, "src/b_test.pion": broken}, "E_PARSE", manifest=other.replace("b.pion", "b_test.pion"), **native)
+    untouched({"src/a.pion": raw + use + "fn g() -> Int { \"s\" }\n", "src/b.pion": broken}, "E_PARSE",
+              manifest=other, **native)
+    dep = {"d/pion.toml": '[package]\nname = "d"\n' + other, "d/src/a.pion": "pub fn d() -> Int { 0 }\n"}
+    path_dep = '[dependencies]\nd = { path = "d" }\n'
+    untouched({**here, **dep, "d/src/b.pion": broken}, "E_PARSE", manifest=path_dep, **native)
+    good = {**here, **dep, "d/src/b.pion": "pub fn e() -> Int { 0 }\n"}
+    report, _ = wrap(good, manifest=path_dep, **native)
+    assert report["ok"] and report["fixed"] == 1, report
+    if os.name != "nt" and os.geteuid() != 0:
+        def lock(rel):
+            return lambda root: (root / rel).chmod(0o000)
+
+        for rel, files, manifest in (
+            ("src/b.pion", {**here, "src/b.pion": use}, other), ("d/src/b.pion", good, path_dep)):
+            with TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                for name, text in {**files, "pion.toml": '[package]\nname = "p"\n' + manifest}.items():
+                    (root / name).parent.mkdir(parents=True, exist_ok=True)
+                    (root / name).write_text(text)
+                lock(rel)(root)
+                result = subprocess.run(
+                    [pionc, "lint", "--fix", "--wrap-unsafe", "--json", *native["flags"], root],
+                    capture_output=True, text=True)
+                report = json.loads(result.stdout)
+                assert result.returncode != 0 and report["fixed"] == 0, report
+                assert "failed to read" in report["error"] and "b.pion" in report["error"], report
+                assert (root / "src/a.pion").read_text() == raw + use
+
+    # An embedded file that cannot be read stops the run, a missing version does not.
+    embed = 'let DATA : String = include_str("data.txt")\n'
+    untouched({"src/a.pion": embed + raw + use}, "E_EMBED_NOT_FOUND")
+    untouched({"a.pion": embed + raw + use}, "E_EMBED_NOT_FOUND", manifest=None)
+    untouched({"src/a.pion": embed.replace("data.txt", "dir") + raw + use}, "E_EMBED_NOT_FILE",
+              setup=lambda root: (root / "src/dir").mkdir())
+    untouched({**here, "d/pion.toml": '[package]\nname = "d"\n', "d/src/a.pion": embed}, "E_EMBED_NOT_FOUND",
+              manifest=path_dep)
+    report, _ = wrap({"src/a.pion": embed + raw + use, "src/data.txt": "x"})
+    assert report["ok"] and report["fixed"] == 1, report
+    report, _ = wrap({"a.pion": "let V : String = pkg_version()\n" + embed + raw + use, "data.txt": "x"}, manifest=None)
+    assert report["fixed"] == 1 and codes(report) == [(1, "E_EMBED_NO_VERSION")], report
+
+    # One file named twice is checked and edited once.
+    bare = {"a.pion": raw + use}
+    for targets in (["a.pion", "./a.pion"], [".", "a.pion"], ["a.pion", "."]):
+        report, out = wrap(bare, manifest=None, targets=targets)
+        assert report["ok"] and report["fixed"] == 1 and len(report["files"]) == 1, (targets, report)
+        assert out["a.pion"] == raw + wrapped, out
+    if os.name != "nt":
+        for targets in (["link.pion", "a.pion"], ["a.pion", "link.pion"]):
+            report, out = wrap(bare, manifest=None, targets=targets,
+                               setup=lambda root: (root / "link.pion").symlink_to("a.pion"))
+            assert report["ok"] and report["fixed"] == 1 and report["files"] == ["a.pion"], (targets, report)
+            assert out["a.pion"] == raw + wrapped, out
+
+
+def embed_race(pionc):
+    """An embedded file that changes before the commit stops the write."""
+    import fcntl
+
+    def holds(pid, path):
+        try:
+            return any(os.path.realpath(f"/proc/{pid}/fd/{fd}") == path for fd in os.listdir(f"/proc/{pid}/fd"))
+        except OSError:
+            return False
+
+    source = (
+        'let DATA : String = include_str("data.txt")\n'
+        "unsafe fn raw(x : Int) -> Int { x }\n"
+        "fn f() -> Int { raw(1) }\n")
+    for owner, after in (("p", "new"), ("p", None), ("p", "old"), ("d", "new"), ("d", "old")):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            for name, text in (("p", source if owner == "p" else source.split("\n", 1)[1]),
+                               ("d", 'pub let DATA : String = include_str("data.txt")\n')):
+                (root / name / "src").mkdir(parents=True)
+                (root / name / "src/a.pion").write_text(text)
+                (root / name / "src/data.txt").write_text("old")
+                (root / name / "pion.toml").write_text(f'[package]\nname = "{name}"\n')
+            (root / "p/pion.toml").write_text('[package]\nname = "p"\n[dependencies]\nd = { path = "../d" }\n')
+            before = (root / "p/src/a.pion").read_text()
+            cache = root / "cache"
+            cache.mkdir()
+            env = {**os.environ, "PION_CACHE_DIR": str(cache)}
+            # `d` is then a cache hit, whose files are only known from its record.
+            subprocess.run([pionc, "check", "--json", root / "d"], env=env, check=True, capture_output=True)
+            lock_path = str(cache / "lint-fix.lock")
+            with open(lock_path, "w") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                proc = subprocess.Popen([pionc, "lint", "--fix", "--wrap-unsafe", "--json", root / "p"],
+                                        env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                deadline = time.monotonic() + 30
+                while not holds(proc.pid, lock_path):
+                    assert proc.poll() is None and time.monotonic() < deadline, proc.communicate()
+                    time.sleep(0.005)
+                data = root / owner / "src/data.txt"
+                data.unlink()
+                if after is not None:
+                    data.write_text(after)
+                fcntl.flock(lock, fcntl.LOCK_UN)
+                out, err = proc.communicate(timeout=30)
+            report = json.loads(out)
+            text = (root / "p/src/a.pion").read_text()
+            if after == "old":
+                assert report["ok"] and report["fixed"] == 1 and text != before, (owner, after, report, err)
+            else:
+                assert not report["ok"] and report["fixed"] == 0 and text == before, (owner, after, report, err)
+                assert "embedded file changed on disk" in report["error"], report
+
+
 if __name__ == "__main__":
     main(sys.argv[1])
     partial_wrap(sys.argv[1])
+    safe_writes(sys.argv[1])
+    if sys.platform == "linux":
+        embed_race(sys.argv[1])
