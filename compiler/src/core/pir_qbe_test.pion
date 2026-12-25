@@ -2696,6 +2696,60 @@ fn p51_array_score_exec(a : Array[Int], b : Array[Int], n : Int) -> Int {
 }
 
 ///|
+struct TailRow {
+  n : Int
+}
+
+///|
+fn TailRow::count(self : TailRow, n : Int, acc : Int64) -> Int64 {
+  if n <= 0 { acc } else { self.count(n - 1, acc + self.n.to_int64()) }
+}
+
+///|
+fn TailRow::total(self : TailRow, n : Int) -> Int64 {
+  if n <= 0 { 0L } else { n.to_int64() + self.total(n - 1) }
+}
+
+///|
+test "a method that calls itself last is a loop, as a function is" {
+  // No stack holds this many calls of `total`, which adds after its call.
+  let row = TailRow::{ n: 2 }
+  assert_eq(row.count(5000000, 1L), 10000001L)
+  assert_eq(row.total(5000000), 12500002500000L)
+  let src =
+    #|struct Row { n : Int; next : Option[Row] }
+    #|struct Cell { mut next : Option[Cell]; v : Int }
+    #|pub fn Row::count(self : Row, n : Int, acc : Int64) -> Int64 {
+    #|  if n <= 0 { acc } else { self.count(n - 1, acc + self.n.to_int64()) }
+    #|}
+    #|pub fn Row::total(self : Row, n : Int) -> Int64 {
+    #|  if n <= 0 { 0L } else { n.to_int64() + self.total(n - 1) }
+    #|}
+    #|pub fn Row::last(self : Row, seen : Int) -> Int {
+    #|  match self.next { Some(r) => r.last(seen + 1); None => seen + self.n }
+    #|}
+    #|pub fn Cell::unlink(self : Cell, acc : Int) -> Int {
+    #|  match self.next {
+    #|    Some(c) => {
+    #|      self.next = None
+    #|      c.unlink(acc + self.v)
+    #|    }
+    #|    None => acc + self.v
+    #|  }
+    #|}
+  let cr = check_source_files_full("tail_m", ["tail_m.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  for release in [false, true] {
+    let ssa = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, release, "").ssa
+    let calls = fn(name : String) -> Int { p58_count_substr(ssa, "call $pion_m_" + name + "(") }
+    assert_true(ssa.contains("function l $pion_m_Row__total("), ssa)
+    assert_eq((calls("Row__count"), calls("Row__total"), calls("Row__last")), (0, 0, 0))
+    // `c` has to live to the end of the call, which nothing else holds.
+    assert_true(calls("Cell__unlink") == 1, ssa)
+  }
+}
+
+///|
 test "pir_p5_1_self_recursion_and_tco_trma" {
   // 1. Runtime verification: mutable-field unlink must NOT UAF, 2-param RC swap,
   //    non-tail self-recursion (`fib`), `__tco_a_0` name collision, and
