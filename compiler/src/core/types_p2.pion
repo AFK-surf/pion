@@ -1197,6 +1197,11 @@ fn tc_err(
     )
     return
   }
+  let lost = if code == "E_NOT_SEND" && message.ends_with(": value may be aliased") && !fixit.contains(" may be reachable elsewhere: ") {
+    tc_lost_reason(tc)
+  } else {
+    ""
+  }
   tc.diagnostics.push(
     diag_new(
       span,
@@ -1204,7 +1209,7 @@ fn tc_err(
       tc_display_diag_str(tc, message),
       tc_display_diag_str(tc, expected),
       tc_display_diag_str(tc, found),
-      tc_display_diag_str(tc, fixit),
+      tc_display_diag_str(tc, fixit + lost),
     ),
   )
 }
@@ -4732,7 +4737,17 @@ fn tc_not_send_reason(tc : TypeChecker, ty : Ty, handles~ : Bool = false) -> Str
 ///|
 fn tc_not_send_hint(tc : TypeChecker, ty : Ty, base_fixit : String, handles~ : Bool = false) -> String {
   let reason = tc_not_send_reason(tc, ty, handles=handles)
-  if reason == "" { base_fixit } else { base_fixit + " (not Send: " + reason + ")" }
+  let hint = if reason == "" { base_fixit } else { base_fixit + " (not Send: " + reason + ")" }
+  if handles { hint } else { hint + tc_lost_reason(tc) }
+}
+
+///|
+/// What an error about a value others may reach says of where it went.
+fn tc_lost_reason(tc : TypeChecker) -> String {
+  match tc.uniq_lost {
+    Some((name, lost)) => "; " + (if name == "" { "the value" } else { "`" + name + "`" }) + " may be reachable elsewhere: " + uc_lost_text(tc, lost)
+    None => ""
+  }
 }
 
 ///|
@@ -6410,6 +6425,20 @@ fn bind_pattern(
       env_define_line(env, name, scrut_ty, false, psp.line)
       if env.track_unique && env.pat_bind_fresh {
         env_set_fresh(env, name, env.pat_bind_weak)
+        match env.uc {
+          Some(ut) if ut.pat_bind_asks is Some(_) =>
+            if env_lookup(env, name) is Some(nb) { uc_bind_asks(env, nb, ut.pat_bind_asks) }
+          _ => ()
+        }
+      } else if env.track_unique {
+        match env.uc {
+          Some(ut) =>
+            match (ut.pat_bind_lost, env.sc.vars.get(name)) {
+              (Some(l), Some(slot)) => ut.lost.set(slot, l)
+              _ => ()
+            }
+          None => ()
+        }
       }
       if env.in_verify || env.record_pir_tys {
         tc.expr_tys.set(span_idx_intern_base(tc.span_idx, psp), scrut_ty)
@@ -7119,6 +7148,7 @@ fn check_stmts_ex(
               if env_binding_depth(env, tn) >= env_depth(env) - 1 {
                 match env_lookup(env, tn) {
                   Some(tb) => {
+                    uc_settle(tc, env, tb)
                     tail_weak = tb.is_weak
                     tb.is_unique
                   }
@@ -9691,6 +9721,7 @@ fn check_let(
       if init_fresh {
         env_set_fresh(env, name, init_weak)
       }
+      match env.uc { Some(ut) => uc_let_apply(env, ut, name, init_fresh); None => () }
       if init_send_clo && !is_mut {
         env_set_send_clo(env, name, true)
       }
@@ -10251,6 +10282,7 @@ fn check_stmt(
                 region_bind_expr(tc, env, names[ni], init, part=true)
                 if env.track_unique && tuple_elem_fresh {
                   env_set_fresh(env, names[ni], init_weak)
+                  match env.uc { Some(ut) => uc_let_apply(env, ut, names[ni], true); None => () }
                 }
                 if tc.record_types {
                   qt_record_binding(tc, env, sp, "let_tuple", ni, names[ni], elem_tys[ni])
@@ -10323,7 +10355,9 @@ fn check_stmt(
               if env.track_unique {
                 let r_fresh = env.last_expr_fresh
                 b.is_weak = env.last_expr_weak || b.is_weak && env.branch_depth != 0
-                b.is_unique = if !b.is_escaped && env.branch_depth == 0 && env.uniq_repeat_depth == b.repeat_depth {
+                let overwrite = !b.is_escaped && env.branch_depth == 0 && env.uniq_repeat_depth == b.repeat_depth
+                match env.uc { Some(ut) => uc_assign_apply(env, ut, name, b, r_fresh, overwrite); None => () }
+                b.is_unique = if overwrite {
                   r_fresh
                 } else {
                   !b.is_escaped && b.is_unique && r_fresh

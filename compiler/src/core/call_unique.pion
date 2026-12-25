@@ -1,0 +1,2396 @@
+///|
+// =============================================================================
+// Is a value still owned by one name after a call it was passed to?
+// =============================================================================
+//
+// `move`, `Mutex::new`, `Channel::send` and `spawn` take a non-`Send` value only
+// while nothing else reaches it. A call is never judged better than its body
+// written in place would be: what the body does not prove counts as shared.
+//
+// For a value `x` passed to `f`, the facts of `fn_facts.pion` say whether `f`
+// keeps `x`, returns it, or puts something shared into it (`u<index>`).
+//
+// A value that holds a `Ptr` needs more: C can make a second pointer from it
+// (a statement of a database) that works on the same object. Such a pointer
+// must have nowhere to go, so none of these may be able to hold one:
+//   - the result of `f`;
+//   - any place `f` can write to through one of its parameters;
+//   - what a callback parameter of `f` is given, or can hand back to write to;
+//   - a top-level `let` that `f`, or anything it calls, can write to (`g`).
+// The first three are read from the signature, the last from the bodies.
+//
+// `extern "C"` functions are trusted with the `Ptr` of a handle: the object
+// belongs to C. The address of a `Bytes` or an array is another matter: nothing
+// in the declaration says that C lets go of it, so it counts as kept.
+
+///|
+/// A function or method whose body can be read; `ip` is its package, `None` for
+/// this one, and `key` its key there.
+struct UcCallee {
+  ip : Option[ImportedPkg]
+  key : String
+  fi : FnInfo
+}
+
+///|
+/// A fact that must hold for a binding to be still unique, looked up only when
+/// the binding is about to reach another thread. It names the function as it was
+/// resolved at the call.
+struct UniqAsk {
+  cal : UcCallee
+  kind : String
+  line : Int
+}
+
+///|
+fn uc_method_key(tc : TypeChecker, rm : String) -> Option[UcCallee] {
+  let (p, rest) = qual_pair(rm)
+  if has_qual_sep(rest) {
+    match lookup_imported_pkg_transitive(tc, p) {
+      Some(ip) =>
+        match ip.tc.methods.get(rest) {
+          Some(fi) if !fi.is_imported => return Some(UcCallee::{ ip: Some(ip), key: rest, fi: fi })
+          _ => ()
+        }
+      None => ()
+    }
+  }
+  match tc.methods.get(rm) {
+    Some(fi) if !fi.is_imported => Some(UcCallee::{ ip: None, key: rm, fi: fi })
+    _ => None
+  }
+}
+
+///|
+fn uc_method(tc : TypeChecker, rty : Ty, m : String) -> Option[UcCallee] {
+  match rty {
+    TStruct(n, _) | TEnum(n, _) => uc_method_key(tc, n + "::" + m)
+    _ => None
+  }
+}
+
+///|
+/// The function `q::m` calls. `q` is not a type parameter.
+fn uc_path(tc : TypeChecker, q : String, m : String) -> Option[UcCallee] {
+  let (alias_name, sub) = qual_pair(q)
+  let (pkg, key) = if alias_name != "" { (alias_name, sub + "::" + m) } else { (q, m) }
+  match resolve_pkg_for_lookup(tc, pkg, false) {
+    Some(ip) =>
+      match (if alias_name != "" { ip.tc.methods.get(key) } else { ip.tc.fns.get(key) }) {
+        Some(fi) if !fi.is_imported => Some(UcCallee::{ ip: Some(ip), key: key, fi: fi })
+        _ => None
+      }
+    None => uc_method_key(tc, q + "::" + m)
+  }
+}
+
+///|
+fn uc_fn(tc : TypeChecker, n : String) -> Option[UcCallee] {
+  match tc.fns.get(n) { Some(fi) if !fi.is_imported => Some(UcCallee::{ ip: None, key: n, fi: fi }); _ => None }
+}
+
+///|
+fn uc_owner(tc : TypeChecker, cal : UcCallee) -> TypeChecker {
+  match cal.ip { Some(ip) => ip.tc; None => tc }
+}
+
+///|
+fn uc_name(tc : TypeChecker, cal : UcCallee) -> String {
+  match cal.ip { Some(ip) => tc_display_diag_str(tc, ip.name + "::" + cal.key); None => cal.key }
+}
+
+///|
+/// Fact `kind` of `cal`. Bodies of another package are not inspected: only what
+/// its signature settles, the package-level `*:g` header (no top-level `let`
+/// holding `Ptr`), or an existing `// @pion-fresh` mark for `w`, holds.
+fn uc_holds(tc : TypeChecker, cal : UcCallee, kind : String) -> Bool {
+  let name = cal.key + ":" + kind
+  let ip = match cal.ip { Some(ip) => ip; None => return fact_holds(tc, name) }
+  if kind == "g" {
+    if uc_takes_no_ptr(ip.tc, cal.fi) { return true }
+    if (if ip.tc.from_stub { ip.tc.stub_fresh.contains(EVERY_FN + ":g") } else { uc_pkg_quiet(ip.tc) }) && !uc_brings_code(ip.tc, cal.fi) {
+      return true
+    }
+  }
+  if kind == "w" && cal.fi.decl.type_params.length() == 0 &&
+    (if ip.tc.from_stub { ip.tc.stub_fresh.contains(cal.key) } else { fn_returns_verify_fresh(ip.tc, cal.key) }) {
+    return true
+  }
+  false
+}
+
+///|
+/// The result type of `cal` as this package names it; `None` when it depends on
+/// type parameters.
+fn uc_ret_ty(cal : UcCallee) -> Option[Ty] {
+  if ty_has_tparam(cal.fi.ret_ty) { return None }
+  match cal.ip {
+    Some(ip) => Some(qualify_imported_ty(ip.name, cal.fi.ret_ty))
+    None => Some(cal.fi.ret_ty)
+  }
+}
+
+///|
+/// Index of the parameter argument `ai` is passed to, `-1` when unclear.
+/// `off` is 1 for a method call: `args` leave the receiver out.
+fn uc_slot(params : Array[Param], off : Int, args : Array[Expr], ai : Int) -> Int {
+  let r = resolve_call_args_impl(None, params, off, args, "", span_empty())
+  for m in r.missing { if m { return -1 } }
+  let mut pk = 0
+  while pk < r.raw_idx.length() {
+    if r.raw_idx[pk] == ai { return pk + off }
+    pk = pk + 1
+  }
+  -1
+}
+
+///|
+// ---- Types --------------------------------------------------------------------
+
+///|
+/// `mode == 0`: can hold a `Ptr`; `1`: has a writable place for a `Ptr`; `2`: as
+/// another parameter, can receive a `Ptr` or supply a `Ptr` out-argument.
+fn uc_ptr_ty(tc : TypeChecker, t : Ty, mode : Int, visiting : Array[String]) -> Bool {
+  match t {
+    TInt | TInt64 | TUInt | TUInt64 | TDouble | TFloat | TBool | TByte | TInt8 | TChar | TString | TStrView
+    | TBytes | TBytesView | TImmBytes | TImmBytesView | TStringBuilder | TUnit | TWorld | TAtomicInt | TNever => false
+    TPtr => mode != 1
+    TArray(e) | TFixedArray(e) | TChannel(e) | TMutex(e) => uc_ptr_ty(tc, e, 0, visiting)
+    TMap(k, v) => uc_ptr_ty(tc, k, 0, visiting) || uc_ptr_ty(tc, v, 0, visiting)
+    TImmArray(e) | TOption(e) => uc_ptr_ty(tc, e, mode, visiting)
+    TResult(a, b) => uc_ptr_ty(tc, a, mode, visiting) || uc_ptr_ty(tc, b, mode, visiting)
+    TTuple(es) => {
+      for e in es { if uc_ptr_ty(tc, e, mode, visiting) { return true } }
+      false
+    }
+    TFn(ps, r) => {
+      if mode == 0 { return true }
+      for p in ps { if uc_ptr_ty(tc, p, 0, visiting) { return true } }
+      uc_ptr_ty(tc, r, mode, visiting)
+    }
+    TStruct(name, args) | TEnum(name, args) => {
+      // Answered once for each type without arguments. A question met on the way
+      // to another may lean on that one's.
+      if mode != 2 && args.length() == 0 {
+        let kept = if mode == 1 { tc.fn_facts.takes_ptr } else { tc.fn_facts.holds_ptr }
+        match kept.get(name) { Some(b) => return b; None => () }
+      }
+      let outer = visiting.length() == 0
+      let b = uc_named_ptr_ty(tc, t, name, args, mode, visiting)
+      if outer && mode != 2 && args.length() == 0 {
+        (if mode == 1 { tc.fn_facts.takes_ptr } else { tc.fn_facts.holds_ptr }).set(name, b)
+      }
+      b
+    }
+    _ => true
+  }
+}
+
+///|
+fn uc_named_ptr_ty(tc : TypeChecker, t : Ty, name : String, args : Array[Ty], mode : Int, visiting : Array[String]) -> Bool {
+  let key = mode.to_string() + ":" + ty_to_string(t)
+  if str_arr_contains(visiting, key) { return false }
+  if visiting.length() > 64 { return true }
+  visiting.push(key)
+  if t is TStruct(_, _) {
+    match tc_lookup_struct_info(tc, name) {
+      Some(si) => {
+        let subst = make_subst(si.decl.type_params, args)
+        let mut i = 0
+        while i < si.field_tys.length() {
+          let fm = if mode == 1 && si.field_muts[i] { 0 } else { mode }
+          if uc_ptr_ty(tc, subst_ty(si.field_tys[i], subst), fm, visiting) { return true }
+          i = i + 1
+        }
+        false
+      }
+      None => true
+    }
+  } else {
+    match tc_lookup_enum_info_qualified(tc, name) {
+      Some(ei) => {
+        let subst = make_subst(ei.decl.type_params, args)
+        for v in ei.variants {
+          for ft in v.field_tys { if uc_ptr_ty(tc, subst_ty(ft, subst), mode, visiting) { return true } }
+        }
+        false
+      }
+      None => true
+    }
+  }
+}
+
+///|
+fn uc_holds_ptr(tc : TypeChecker, t : Ty) -> Bool {
+  uc_ptr_ty(tc, t, 0, [])
+}
+
+///|
+/// Whether a value of type `t` lets whoever has it store a `Ptr` somewhere.
+fn uc_takes_ptr(tc : TypeChecker, t : Ty) -> Bool {
+  uc_ptr_ty(tc, t, 1, [])
+}
+
+///|
+/// A name that is not a parameter may be bound in one block and stand for a
+/// top-level `let` or a function in another.
+fn uc_is_param(fd : FnDecl, n : String) -> Bool {
+  for p in fd.params { if p.name == n { return true } }
+  false
+}
+
+///|
+/// Whether `==` on `t` runs no code but the compiler's.
+fn uc_eq_is_builtin(tc : TypeChecker, t : Ty, visiting : Array[String]) -> Bool {
+  match t {
+    TOption(e) | TArray(e) | TFixedArray(e) | TImmArray(e) => uc_eq_is_builtin(tc, e, visiting)
+    TResult(a, b) => uc_eq_is_builtin(tc, a, visiting) && uc_eq_is_builtin(tc, b, visiting)
+    TTuple(es) => {
+      for e in es { if !uc_eq_is_builtin(tc, e, visiting) { return false } }
+      true
+    }
+    TStruct(name, args) | TEnum(name, args) => {
+      let key = ty_to_string(t)
+      if str_arr_contains(visiting, key) { return true }
+      visiting.push(key)
+      match t {
+        TStruct(_, _) =>
+          match tc_lookup_struct_info(tc, name) {
+            Some(si) if si.decl.derive_eq => {
+              let subst = make_subst(si.decl.type_params, args)
+              for ft in si.field_tys { if !uc_eq_is_builtin(tc, subst_ty(ft, subst), visiting) { return false } }
+              true
+            }
+            _ => false
+          }
+        _ =>
+          match tc_lookup_enum_info_qualified(tc, name) {
+            Some(ei) if ei.decl.derive_eq => {
+              let subst = make_subst(ei.decl.type_params, args)
+              for v in ei.variants {
+                for ft in v.field_tys { if !uc_eq_is_builtin(tc, subst_ty(ft, subst), visiting) { return false } }
+              }
+              true
+            }
+            _ => false
+          }
+      }
+    }
+    _ => uniq_ty_builtin_eq(t)
+  }
+}
+
+///|
+// ---- Types of the expressions of a body not checked yet -----------------------
+
+///|
+enum UcDef {
+  /// A `let` without a type.
+  UcLet(Expr)
+  /// `for x in e`.
+  UcElem(Expr)
+  /// A pattern matched against the expression.
+  UcPat(Expr, Pattern)
+}
+
+///|
+/// A name a body binds.
+struct UcName {
+  mut count : Int
+  mut ty : Option[Ty]
+  mut def : Option[UcDef]
+  /// What its `let` starts as.
+  mut init : Option[Expr]
+  mut is_mut : Bool
+  mut reassigned : Bool
+  /// How many names were bound before it.
+  order : Int
+}
+
+///|
+/// What a body binds, whatever the scope: a name bound twice has no known type.
+/// The body is scanned when the first name is looked up.
+struct UcBody {
+  fi : FnInfo
+  names : Map[String, UcName]
+  mut scanned : Bool
+  /// Names bound from here on are out of sight: a name used in its own
+  /// definition is another one. So a type does not depend on what was asked first.
+  mut limit : Int
+}
+
+///|
+/// The checker keeps the bodies: one that held the checker would never let go of it.
+struct UcTypes {
+  tc : TypeChecker
+  b : UcBody
+}
+
+///|
+fn uc_bind(t : UcTypes, n : String, ty : Option[Ty], def : Option[UcDef], init : Option[Expr], is_mut : Bool) -> Unit {
+  match t.b.names.get(n) {
+    Some(x) => { x.count = x.count + 1; if is_mut { x.is_mut = true } }
+    None => {
+      let clash = !uc_is_param(t.b.fi.decl, n) &&
+        (t.tc.consts.contains(n) || t.tc.fns.contains(n) || t.tc.extern_fns.contains(n))
+      t.b.names.set(n, UcName::{
+        count: if clash { 2 } else { 1 },
+        ty: ty, def: def, init: init, is_mut: is_mut, reassigned: false, order: t.b.names.length(),
+      })
+    }
+  }
+}
+
+///|
+fn uc_mark_reassigned(t : UcTypes, e : Expr) -> Unit {
+  match e {
+    EIdent(n, _) => match t.b.names.get(n) { Some(x) => x.reassigned = true; None => () }
+    _ => ()
+  }
+}
+
+///|
+fn uc_type_exprs(tc : TypeChecker, tps : Array[String], es : Array[TypeExpr]) -> Option[Array[Ty]] {
+  let out : Array[Ty] = []
+  for x in es { match uc_type_expr(tc, tps, x) { Some(v) => out.push(v); None => return None } }
+  Some(out)
+}
+
+///|
+fn uc_type_expr(tc : TypeChecker, tps : Array[String], te : TypeExpr) -> Option[Ty] {
+  match te {
+    TyMissing(_) => None
+    TyDynTrait(n, _) => Some(TDynTrait(n))
+    TyTuple(es, _) => match uc_type_exprs(tc, tps, es) { Some(out) => Some(TTuple(out)); None => None }
+    TyFn(ps, r, _) => match (uc_type_exprs(tc, tps, ps), uc_type_expr(tc, tps, r)) { (Some(ptys), Some(rty)) => Some(TFn(ptys, rty)); _ => None }
+    TyName(name, args, _) => {
+      if str_arr_contains(tps, name) { return if args.length() == 0 { Some(TParam(name)) } else { None } }
+      if args.length() == 0 { match resolve_builtin_scalar_type(name) { Some(ty) => return Some(ty); None => () } }
+      let ra = match uc_type_exprs(tc, tps, args) { Some(xs) => xs; None => return None }
+      if ra.length() == 1 {
+        let a0 = ra[0]
+        match name {
+          "Array" => return Some(TArray(a0)); "FixedArray" => return Some(TFixedArray(a0))
+          "ImmArray" => return Some(TImmArray(a0)); "Option" => return Some(TOption(a0))
+          "Channel" => return Some(TChannel(a0)); "Mutex" => return Some(TMutex(a0))
+          "Strong" => return Some(TStrong(a0)); "Weak" => return Some(TWeak(a0)); _ => ()
+        }
+      } else if ra.length() == 2 {
+        if name == "Result" { return Some(TResult(ra[0], ra[1])) } else if name == "Map" { return Some(TMap(ra[0], ra[1])) }
+      }
+      let (q, sn) = qual_pair(name)
+      if q == "" {
+        if tc.structs.contains(sn) { Some(TStruct(sn, ra)) } else if tc.enums.contains(sn) { Some(TEnum(sn, ra)) } else { None }
+      } else {
+        match resolve_pkg_for_lookup(tc, q, false) {
+          Some(ip) if ip.tc.structs.contains(sn) => Some(TStruct(ip.name + "::" + sn, ra))
+          Some(ip) if ip.tc.enums.contains(sn) => Some(TEnum(ip.name + "::" + sn, ra))
+          _ => None
+        }
+      }
+    }
+  }
+}
+
+///|
+fn uc_bind_pat(t : UcTypes, scrut : Expr, p : Pattern) -> Unit {
+  match p {
+    PVariant(_, _, subs, _, _) if subs.length() == 0 => ()
+    _ => { let ns : Array[String] = []; mg_pat_collect_names(p, ns); for n in ns { uc_bind(t, n, None, Some(UcPat(scrut, p)), None, false) } }
+  }
+}
+
+///|
+fn uc_types(tc : TypeChecker, fi : FnInfo) -> UcTypes {
+  let key = stub_fn_key(fi.decl)
+  let body = match tc.fn_facts.types.get(key) {
+    Some(b) => b
+    None => { let b = UcBody::{ fi: fi, names: Map([]), scanned: false, limit: 0 }; tc.fn_facts.types.set(key, b); b }
+  }
+  UcTypes::{ tc: tc, b: body }
+}
+
+///|
+fn uc_bound(t : UcTypes, n : String) -> Option[UcName] {
+  if !t.b.scanned {
+    t.b.scanned = true
+    let fi = t.b.fi
+    let mut i = 0
+    while i < fi.decl.params.length() {
+      uc_bind(t, fi.decl.params[i].name, if i < fi.param_tys.length() { Some(fi.param_tys[i]) } else { None }, None, None, fi.decl.params[i].is_mut)
+      match fi.decl.params[i].default_expr { Some(e) => uc_scan(t, e); None => () }
+      i = i + 1
+    }
+    uc_scan_stmts(t, fi.decl.body)
+    t.b.limit = t.b.names.length()
+  }
+  t.b.names.get(n)
+}
+
+///|
+/// What `n` is bound to, when that happens once.
+fn uc_once(t : UcTypes, n : String) -> Option[UcName] {
+  match uc_bound(t, n) { Some(x) if x.count == 1 => Some(x); _ => None }
+}
+
+///|
+fn uc_scan_all(t : UcTypes, es : Array[Expr]) -> Unit {
+  for e in es { uc_scan(t, e) }
+}
+
+///|
+fn uc_scan(t : UcTypes, e : Expr) -> Unit {
+  match e {
+    EMove(x, _) | EUnary(_, x, _) | EField(x, _, _) | EAs(x, _, _) | ETry(x, _) | ENamedArg(_, _, x, _) => uc_scan(t, x)
+    EMutArg(x, _) => { uc_mark_reassigned(t, x); uc_scan(t, x) }
+    EIs(x, p, _) => { uc_scan(t, x); uc_bind_pat(t, x, p) }
+    EBinary(_, l, r, _) | EIndex(l, r, _) | EScope(l, r, _) | ESpawn(l, r, _) => { uc_scan(t, l); uc_scan(t, r) }
+    ECall(c, args, _) | EMethodCall(c, _, args, _) => { uc_scan(t, c); uc_scan_all(t, args) }
+    EDotVariant(_, es, _) | EArrayLit(es, _) | ETuple(es, _) | EInterp(es, _) => uc_scan_all(t, es)
+    EStructLit(_, base, fields, _) => {
+      match base { Some(b) => uc_scan(t, b); None => () }
+      for f in fields { uc_scan(t, f.value) }
+    }
+    EBlock(stmts, _) => uc_scan_stmts(t, stmts)
+    EIf(c, yes, no, _) => {
+      uc_scan(t, c)
+      uc_scan_stmts(t, yes)
+      match no { Some(x) => uc_scan(t, x); None => () }
+    }
+    EMatch(x, arms, _) => {
+      uc_scan(t, x)
+      for arm in arms {
+        uc_bind_pat(t, x, arm.pat)
+        match arm.guard_expr { Some(g) => uc_scan(t, g); None => () }
+        uc_scan(t, arm.body)
+      }
+    }
+    EClosure(params, _, body, _) => {
+      for p in params { uc_bind(t, p.name, None, None, None, p.is_mut) }
+      uc_scan_stmts(t, body)
+    }
+    EInt(_, _) | EInt64(_, _) | EUInt(_, _) | EUInt64(_, _) | EDouble(_, _) | EFloat(_, _) | EBool(_, _)
+    | EByte(_, _) | EChar(_, _) | EString(_, _) | EIdent(_, _) | EPath(_, _, _) | EUnit(_) => ()
+  }
+}
+
+///|
+fn uc_scan_stmts(t : UcTypes, stmts : Array[Stmt]) -> Unit {
+  for s in stmts { uc_scan_stmt(t, s) }
+}
+
+///|
+fn uc_scan_stmt(t : UcTypes, s : Stmt) -> Unit {
+  match s {
+    SLet(n, is_mut, te, x, _) => {
+      uc_scan(t, x)
+      let ty = uc_type_expr(t.tc, t.b.fi.decl.type_params, te)
+      uc_bind(t, n, ty, if ty is None { Some(UcLet(x)) } else { None }, Some(x), is_mut)
+    }
+    SLetTuple(ns, _, x, _) => { uc_scan(t, x); for n in ns { uc_bind(t, n, None, None, None, false) } }
+    SAssign(l, r, _) | SCompoundAssign(_, l, r, _) => { uc_mark_reassigned(t, l); uc_scan(t, l); uc_scan(t, r) }
+    SDebugAssert(l, r, _) => { uc_scan(t, l); uc_scan(t, r) }
+    SGuard(c, body, _) | SWhile(c, body, _) => { uc_scan(t, c); uc_scan_stmts(t, body) }
+    SBenchLoop(body, _) => uc_scan_stmts(t, body)
+    SFor(init, c, step, body, _) => {
+      uc_scan_stmt(t, init)
+      uc_scan(t, c)
+      uc_scan_stmt(t, step)
+      uc_scan_stmts(t, body)
+    }
+    SForRange(n, a, b, _, body, _) => {
+      uc_scan(t, a)
+      uc_scan(t, b)
+      uc_bind(t, n, Some(TInt), None, None, false)
+      uc_scan_stmts(t, body)
+    }
+    SForIn(i, n, x, body, _) => {
+      uc_scan(t, x)
+      uc_bind(t, i, Some(TInt), None, None, false)
+      uc_bind(t, n, None, Some(UcElem(x)), None, false)
+      uc_scan_stmts(t, body)
+    }
+    SReturn(Some(x), _) | SExpr(x, _) => uc_scan(t, x)
+    SReturn(None, _) | SBreak(_) | SContinue(_) => ()
+  }
+}
+
+///|
+fn uc_elem_ty(t : Ty) -> Option[Ty] {
+  match t {
+    TArray(e) | TFixedArray(e) | TImmArray(e) => Some(e)
+    TBytes | TImmBytes | TBytesView | TImmBytesView => Some(TByte)
+    TMap(_, v) => Some(v)
+    _ => None
+  }
+}
+
+///|
+/// Type of the name `n` pattern `p` binds when matched against a `ty`.
+fn uc_pat_ty(tc : TypeChecker, p : Pattern, ty : Ty, n : String) -> Option[Ty] {
+  match p {
+    PIdent(x, _) => if x == n { Some(ty) } else { None }
+    PVariant(_, v, subs, _, _) =>
+      match agg_variant_tys(tc, ty, v) {
+        Some(ts) if ts.length() == subs.length() => uc_pats_ty(tc, subs, ts, n)
+        _ => None
+      }
+    PTuple(subs, _) =>
+      match ty {
+        TTuple(ts) if ts.length() == subs.length() => uc_pats_ty(tc, subs, ts, n)
+        _ => None
+      }
+    _ => None
+  }
+}
+
+///|
+fn uc_pats_ty(tc : TypeChecker, subs : Array[Pattern], ts : Array[Ty], n : String) -> Option[Ty] {
+  let mut i = 0
+  while i < subs.length() {
+    match uc_pat_ty(tc, subs[i], ts[i], n) { Some(t) => return Some(t); None => () }
+    i = i + 1
+  }
+  None
+}
+
+///|
+fn uc_name_ty(t : UcTypes, n : String) -> Option[Ty] {
+  let b = match uc_once(t, n) { Some(b) if b.order < t.b.limit => b; _ => return None }
+  if b.ty is Some(_) { return b.ty }
+  let def = match b.def { Some(d) => d; None => return None }
+  b.def = None
+  let limit = t.b.limit
+  t.b.limit = b.order
+  b.ty = match def {
+    UcLet(x) => uc_ty(t, x)
+    UcElem(x) => match uc_ty(t, x) { Some(c) => uc_elem_ty(c); None => None }
+    UcPat(x, p) => match uc_ty(t, x) { Some(c) => uc_pat_ty(t.tc, p, c, n); None => None }
+  }
+  t.b.limit = limit
+  b.ty
+}
+
+
+///|
+/// Type of `e` as far as it can be read off without checking the body.
+fn uc_ty(t : UcTypes, e : Expr) -> Option[Ty] {
+  let tc = t.tc
+  match e {
+    EInt(_, _) => Some(TInt)
+    EInt64(_, _) => Some(TInt64)
+    EUInt(_, _) => Some(TUInt)
+    EUInt64(_, _) => Some(TUInt64)
+    EDouble(_, _) => Some(TDouble)
+    EFloat(_, _) => Some(TFloat)
+    EBool(_, _) | EIs(_, _, _) => Some(TBool)
+    EByte(_, _) => Some(TByte)
+    EChar(_, _) => Some(TChar)
+    EString(_, _) | EInterp(_, _) => Some(TString)
+    EUnit(_) => Some(TUnit)
+    EIdent(n, _) => if uc_bound(t, n) is Some(_) { uc_name_ty(t, n) } else { tc.consts.get(n) }
+    EPath(q, m, _) =>
+      match resolve_pkg_for_lookup(tc, q, false) {
+        Some(ip) => match ip.tc.consts.get(m) { Some(c) => Some(qualify_imported_ty(ip.name, c)); None => None }
+        None => None
+      }
+    EMove(x, _) | ENamedArg(_, _, x, _) | EMutArg(x, _) => uc_ty(t, x)
+    EUnary(op, x, _) => if op == "!" { Some(TBool) } else { uc_ty(t, x) }
+    EBinary(op, l, _, _) =>
+      if op == "==" || op == "!=" || op == "<" || op == "<=" || op == ">" || op == ">=" || op == "&&" || op == "||" {
+        Some(TBool)
+      } else {
+        uc_ty(t, l)
+      }
+    EField(x, f, _) => match uc_ty(t, x) { Some(TStruct(sn, targs)) => agg_field_ty(tc, sn, targs, f); _ => None }
+    EIndex(x, _, _) => match uc_ty(t, x) { Some(c) => uc_elem_ty(c); None => None }
+    ETry(x, _) => match uc_ty(t, x) { Some(TResult(a, _)) | Some(TOption(a)) => Some(a); _ => None }
+    EStructLit(sn, _, _, _) => {
+      let (q, name) = qual_pair(sn)
+      if q == "" {
+        match tc.structs.get(sn) { Some(si) if si.decl.type_params.length() == 0 => Some(TStruct(sn, [])); _ => None }
+      } else {
+        match resolve_pkg_for_lookup(tc, q, false) {
+          Some(ip) =>
+            match ip.tc.structs.get(name) {
+              Some(si) if si.decl.type_params.length() == 0 => Some(TStruct(ip.name + "::" + name, []))
+              _ => None
+            }
+          None => None
+        }
+      }
+    }
+    ECall(c, _, _) =>
+      match c {
+        EIdent(n, _) =>
+          if uc_bound(t, n) is Some(_) {
+            match uc_name_ty(t, n) { Some(TFn(_, r)) => Some(r); _ => None }
+          } else {
+            match uc_fn(tc, n) {
+              Some(cal) => uc_ret_ty(cal)
+              None =>
+                match tc.extern_fns.get(n) {
+                  Some(ei) => Some(ei.ret_ty)
+                  None => match rt_prim_info(n) { Some(p) => Some(p.ret_ty); None => if n == "StringBuilder" { Some(TStringBuilder) } else if n == "ptr_addr" { Some(TInt64) } else { None } }
+                }
+            }
+          }
+        EPath(q, m, _) =>
+          if (q == "Bytes" || q == "StringBuilder" || q == "AtomicInt") && (m == "new" || m == "with_capacity") && !tc_is_imported_pkg_alias(tc, q) {
+            Some(if q == "Bytes" { TBytes } else if q == "AtomicInt" { TAtomicInt } else { TStringBuilder })
+          } else {
+            match uc_path(tc, q, m) {
+              Some(cal) => uc_ret_ty(cal)
+              None => uc_extern_ret(tc, q, m)
+            }
+          }
+        _ => None
+      }
+    EMethodCall(x, m, _, _) =>
+      match uc_ty(t, x) {
+        Some(rty) => match uc_method(tc, rty, m) { Some(cal) => uc_ret_ty(cal); None => uc_builtin_ret(rty, m) }
+        None => None
+      }
+    EBlock(stmts, _) => match agg_tail(stmts) { Some(x) => uc_ty(t, x); None => None }
+    EIf(_, yes, Some(_), _) => match agg_tail(yes) { Some(x) => uc_ty(t, x); None => None }
+    _ => None
+  }
+}
+
+///|
+fn uc_extern_ret(tc : TypeChecker, q : String, m : String) -> Option[Ty] {
+  match resolve_pkg_for_lookup(tc, q, false) {
+    Some(ip) =>
+      match ip.tc.extern_fns.get(m) { Some(ei) => Some(qualify_imported_ty(ip.name, ei.ret_ty)); None => None }
+    None => None
+  }
+}
+
+///|
+/// Result types of the built-in methods worth telling apart.
+fn uc_builtin_ret(rty : Ty, m : String) -> Option[Ty] {
+  if !tc_builtin_method_names(rty).contains(m) && !is_bytes_read_method(m) { return None }
+  match m {
+    "length" | "index_of" | "code_unit_at" | "load" | "fetch_add" => Some(TInt)
+    "is_empty" | "contains" | "starts_with" | "ends_with" | "is_some" | "is_none" | "is_ok" | "is_err" => Some(TBool)
+    "to_string" | "trim" | "join" => Some(TString)
+    "to_int" => Some(TInt)
+    "to_int64" => Some(TInt64)
+    "to_byte" => Some(TByte)
+    "to_double" => Some(TDouble)
+    "clear" | "push" | "set" | "insert" | "truncate" | "reverse" | "swap" | "sort" | "fill" | "store" | "reset" | "extend" => Some(TUnit)
+    "to_imm" | "take_imm" =>
+      match rty { TBytes => Some(TImmBytes); TArray(e) | TFixedArray(e) => Some(TImmArray(e)); _ => None }
+    "copy" => Some(rty)
+    "slice" | "concat" => Some(rty)
+    "get" => match rty { TMap(_, v) => Some(TOption(v)); TStrong(x) => Some(x); _ => None }
+    "keys" => match rty { TMap(k, _) => Some(TArray(k)); _ => None }
+    _ => if rty is TBytes { bytes_read_ret_ty(m) } else { None }
+  }
+}
+
+///|
+// ---- `u<index>`: does the body let go of a parameter? --------------------------
+
+///|
+/// Follows one parameter, or one local, `x` through a body. `taint` are the names
+/// that may reach a part of `x` other than one safe to share between threads.
+struct UcFlow {
+  tc : TypeChecker
+  t : UcTypes
+  x : String
+  /// `x` is a handle: C owns what its `Ptr` points to.
+  handle : Bool
+  taint : Map[String, Bool]
+  mut grew : Bool
+  /// Why `x` may be reachable elsewhere, `""` when it is not.
+  mut why : String
+  /// The callee to blame, when the reason is in its body.
+  mut via : Option[(UcCallee, String)]
+  mut c_param : String
+  /// A `return` hands out a part of `x`.
+  mut out : Bool
+}
+
+///|
+fn uf_new(tc : TypeChecker, t : UcTypes, x : String, handle : Bool) -> UcFlow {
+  UcFlow::{ tc: tc, t: t, x: x, handle: handle, taint: Map([(x, true)]), grew: false, why: "", via: None, c_param: "", out: false }
+}
+
+///|
+fn uf_fail(c : UcFlow, why : String) -> Bool {
+  if c.why == "" { c.why = why }
+  false
+}
+
+///|
+fn uf_mark(c : UcFlow, n : String) -> Unit {
+  if !c.taint.contains(n) { c.taint.set(n, true); c.grew = true }
+}
+
+///|
+/// A value of `e` shares nothing that one thread may write while another reads.
+fn uf_sendable(c : UcFlow, e : Expr) -> Bool {
+  match uc_ty(c.t, e) { Some(t) => ty_is_pure_immut_send(c.tc, t); None => false }
+}
+
+///|
+fn uf_root(e : Expr) -> String {
+  match e {
+    EIdent(n, _) => n
+    EField(x, _, _) | EIndex(x, _, _) | EMutArg(x, _) | ENamedArg(_, _, x, _) | EMove(x, _) => uf_root(x)
+    _ => ""
+  }
+}
+
+fn uf_fresh_sub(c : UcFlow, e : Expr) -> Bool {
+  match e {
+    ENamedArg(_, _, x, _) | EMove(x, _) => uf_fresh_sub(c, x)
+    _ => uf_is_literal(c, e) || uf_sendable(c, e)
+  }
+}
+
+fn uf_fresh_all(c : UcFlow, es : Array[Expr]) -> Bool {
+  for x in es { if !uf_fresh_sub(c, x) { return false } }
+  true
+}
+
+///|
+fn uf_is_literal(c : UcFlow, e : Expr) -> Bool {
+  match e {
+    ENamedArg(_, _, x, _) | EMove(x, _) => uf_is_literal(c, x)
+    EArrayLit(es, _) | ETuple(es, _) => uf_fresh_all(c, es)
+    EStructLit(_, None, fields, _) => { for f in fields { if !uf_fresh_sub(c, f.value) { return false } }; true }
+    ECall(EIdent(n, _), args, _) => (n == "Map" || n == "StringBuilder") && !c.tc.fns.contains(n) && uf_fresh_all(c, args)
+    ECall(EPath(q, m, _), args, _) =>
+      (m == "new" || m == "with_capacity") && (q == "Array" || q == "Bytes" || q == "Map" || q == "StringBuilder") &&
+        !tc_is_imported_pkg_alias(c.tc, q) && uf_fresh_all(c, args)
+    _ => false
+  }
+}
+
+///|
+/// Part of `x` is stored in `place`: fine only for a container this body made.
+fn uf_store(c : UcFlow, place : Expr) -> Unit {
+  let n = match place { EIdent(n, _) => n; EField(EIdent(n, _), _, _) => n; _ => "" }
+  let own = n != "" && !c.tc.consts.contains(n) && (match uc_once(c.t, n) {
+    Some(b) if !b.is_mut && !b.reassigned => match b.init { Some(init) => uf_is_literal(c, init); None => false }
+    _ => false
+  })
+  if own { uf_mark(c, n); return }
+  let root = uf_root(place)
+  let _ = uf_fail(c, if root != "" && (uc_bound(c.t, root) is None || c.tc.consts.contains(root)) {
+    "stores it in the top-level `" + root + "`"
+  } else if root != "" {
+    "stores it in `" + root + "`"
+  } else {
+    "stores it"
+  })
+}
+
+///|
+fn uf_all(c : UcFlow, es : Array[Expr]) -> Bool {
+  let mut any = false
+  for e in es { if uf(c, e) { any = true } }
+  any
+}
+
+///|
+/// Walks a body part; the result is whether its value may reach a part of `x`.
+fn uf(c : UcFlow, e : Expr) -> Bool {
+  if c.why != "" { return false }
+  let tc = c.tc
+  match e {
+    EIdent(n, _) => c.taint.contains(n) && !uf_sendable(c, e)
+    EField(x, _, _) => uf(c, x) && !uf_sendable(c, e)
+    EIndex(x, i, _) => {
+      let _ = uf(c, i)
+      uf(c, x) && !uf_sendable(c, e)
+    }
+    EMove(x, _) | ENamedArg(_, _, x, _) | EAs(x, _, _) => uf(c, x)
+    EMutArg(x, _) => uf(c, x) && uf_fail(c, "passes it as a `mut` argument")
+    EUnary(_, x, _) => { let _ = uf(c, x); false }
+    EBinary(op, l, r, _) => {
+      let a = uf(c, l)
+      let b = uf(c, r)
+      if (a || b) && (op == "==" || op == "!=") {
+        let known = match uc_ty(c.t, l) { Some(t) => Some(t); None => uc_ty(c.t, r) }
+        if !(known is Some(t) && uc_eq_is_builtin(tc, t, [])) { return uf_fail(c, "compares it with a user-defined `==`") }
+      }
+      false
+    }
+    EIs(x, p, _) => {
+      if uf(c, x) { uf_mark_pat(c, p) }
+      false
+    }
+    ETry(x, _) => {
+      let v = uf(c, x)
+      if v { c.out = true }
+      v
+    }
+    EArrayLit(es, _) | ETuple(es, _) | EDotVariant(_, es, _) => uf_all(c, es)
+    EInterp(es, _) => { let _ = uf_all(c, es); false }
+    EStructLit(_, base, fields, _) => {
+      let mut any = match base { Some(b) => uf(c, b); None => false }
+      for f in fields { if uf(c, f.value) { any = true } }
+      any
+    }
+    EBlock(stmts, _) => uf_block(c, stmts)
+    EIf(cond, yes, no, _) => {
+      let _ = uf(c, cond)
+      let a = uf_block(c, yes)
+      let b = match no { Some(x) => uf(c, x); None => false }
+      a || b
+    }
+    EMatch(x, arms, _) => {
+      let t = uf(c, x)
+      let mut any = false
+      for arm in arms {
+        if t { uf_mark_pat(c, arm.pat) }
+        match arm.guard_expr { Some(g) => { let _ = uf(c, g) }; None => () }
+        if uf(c, arm.body) { any = true }
+      }
+      any
+    }
+    EClosure(_, _, body, _) => {
+      // What it returns, its caller has: whoever holds the closure holds `x`.
+      let out = c.out
+      let _ = uf_block(c, body)
+      c.out = out
+      let names : Array[String] = c.taint.keys()
+      flat_stmts_mention_any(body, names)
+    }
+    EScope(w, f, _) => { let _ = uf(c, w); uf(c, f) }
+    ESpawn(s, f, _) => {
+      let _ = uf(c, s)
+      if uf(c, f) { return uf_fail(c, "hands it to another thread") }
+      false
+    }
+    ECall(callee, args, _) => uf_call(c, callee, args)
+    EMethodCall(obj, m, args, _) => uf_method(c, e, obj, m, args)
+    _ => false
+  }
+}
+
+///|
+fn uf_mark_pat(c : UcFlow, p : Pattern) -> Unit {
+  let ns : Array[String] = []
+  mg_pat_collect_names(p, ns)
+  for n in ns { uf_mark(c, n) }
+}
+
+///|
+/// `any`: whether some argument may reach `x`. Every such one must be let go of.
+fn uf_user(c : UcFlow, cal : UcCallee, off : Int, args : Array[Expr], hot : Array[Bool]) -> Bool {
+  let mut ai = 0
+  while ai < args.length() {
+    if hot[ai] && !uf_lets_go(c, cal, uc_slot(cal.fi.decl.params, off, args, ai)) { return false }
+    ai = ai + 1
+  }
+  false
+}
+
+///|
+fn uf_lets_go(c : UcFlow, cal : UcCallee, slot : Int) -> Bool {
+  // The body of a function that takes a handle may give its `Ptr` to C.
+  if !c.handle && slot >= 0 && slot < cal.fi.param_tys.length() && uniq_ty_is_opaque_ptr_handle(uc_owner(c.tc, cal), cal.fi.param_tys[slot]) {
+    return uf_fail(c, "passes its address to `" + uc_name(c.tc, cal) + "`")
+  }
+  let kind = "u" + slot.to_string()
+  if slot < 0 || slot >= 63 || !uc_holds(c.tc, cal, kind) {
+    if c.why == "" {
+      c.why = "passes it to `" + uc_name(c.tc, cal) + "`"
+      if slot >= 0 && slot < 63 { c.via = Some((cal, kind)) }
+    }
+    return false
+  }
+  true
+}
+
+///|
+fn uc_c_text(name : String, param : String) -> String {
+  "passes its address to parameter `" + param + "` of the C function `" + name +
+    "`, and nothing in the declaration of a C function says that C lets go of an address"
+}
+
+///|
+/// `ei` is called with parts of `x`.
+fn uf_extern(c : UcFlow, ei : ExternFnInfo, name : String, args : Array[Expr], hot : Array[Bool]) -> Bool {
+  if ei.decl.has_body { return uf_fail(c, "passes it to `" + name + "`") }
+  if c.handle { return false }
+  let mut ai = 0
+  while ai < args.length() {
+    if hot[ai] {
+      let slot = uc_slot(ei.decl.params, 0, args, ai)
+      if slot < 0 || slot >= ei.decl.params.length() { return uf_fail(c, "passes its address to the C function `" + name + "`") }
+      if c.why == "" { c.c_param = ei.decl.name + "." + ei.decl.params[slot].name }
+      return uf_fail(c, uc_c_text(name, ei.decl.params[slot].name))
+    }
+    ai = ai + 1
+  }
+  false
+}
+
+///|
+fn uf_call(c : UcFlow, callee : Expr, args : Array[Expr]) -> Bool {
+  let tc = c.tc
+  let hot : Array[Bool] = []
+  let mut any = false
+  for a in args { let h = uf(c, a); hot.push(h); if h { any = true } }
+  match callee {
+    EIdent(n, _) => {
+      if uc_bound(c.t, n) is Some(_) {
+        if any { return uf_fail(c, "passes it to the function value `" + n + "`") }
+        if c.taint.contains(n) { return uf_fail(c, "calls a function it holds") }
+        return false
+      }
+      if !any { return false }
+      match uc_fn(tc, n) { Some(cal) => return uf_user(c, cal, 0, args, hot); None => () }
+      match tc.extern_fns.get(n) { Some(ei) => return uf_extern(c, ei, n, args, hot); None => () }
+      if tc.fns.contains(n) || tc.consts.contains(n) { return uf_fail(c, "passes it to `" + n + "`") }
+      if n == "bytes_data_ptr" || n == "array_data_ptr" || n == "fixed_array_data_ptr" { return true }
+      if n == "ptr_is_null" || n == "ptr_addr" || n == "panic" || uc_builtin_borrows(n) { return false }
+      match rt_prim_info(n) {
+        Some(p) => {
+          if !c.handle { return uf_fail(c, "gives its address to `" + n + "`") }
+          if n == "ptr_offset" { return true }
+          let mut ai = 1
+          while ai < hot.length() { if hot[ai] { return uf_fail(c, "writes its pointer to memory with `" + n + "`") }; ai = ai + 1 }
+          return n != "ptr_read_ptr" && p.ret_ty is TPtr
+        }
+        None => ()
+      }
+      if tc.variant_to_enum.contains(n) || n == "Some" || n == "Ok" || n == "Err" || n == "Map" { return true }
+      uf_fail(c, "passes it to `" + n + "`")
+    }
+    EPath(q, m, _) => {
+      if !any { return false }
+      if path_is_variant_ctor(tc, q, m, false) { return true }
+      match uc_path(tc, q, m) { Some(cal) => return uf_user(c, cal, 0, args, hot); None => () }
+      match resolve_pkg_for_lookup(tc, q, false) {
+        Some(ip) =>
+          match ip.tc.extern_fns.get(m) {
+            Some(ei) => return uf_extern(c, ei, m, args, hot)
+            None => return uf_fail(c, "passes it to `" + q + "::" + m + "`")
+          }
+        None => ()
+      }
+      if mg_is_builtin_ty_name(q) { return true }
+      uf_fail(c, "passes it to `" + q + "::" + m + "`")
+    }
+    _ => {
+      let f = uf(c, callee)
+      if any || f { return uf_fail(c, if any { "passes it to a function value" } else { "calls a function it holds" }) }
+      false
+    }
+  }
+}
+
+///|
+fn uf_method(c : UcFlow, e : Expr, obj : Expr, m : String, args : Array[Expr]) -> Bool {
+  let tc = c.tc
+  let recv = uf(c, obj)
+  let hot : Array[Bool] = []
+  let mut any = false
+  for a in args { let h = uf(c, a); hot.push(h); if h { any = true } }
+  // Whether something is put into a part of `x` is asked even when the walk
+  // found the receiver itself harmless to share.
+  if !recv && !any { return false }
+  let rty = match uc_ty(c.t, obj) {
+    Some(t) => t
+    None => return uf_fail(c, "calls `." + m + "()` on a value whose type is not clear before the body is checked")
+  }
+  match uc_method(tc, rty, m) {
+    Some(cal) => {
+      if recv && !uf_lets_go(c, cal, 0) { return false }
+      return uf_user(c, cal, 1, args, hot)
+    }
+    None => ()
+  }
+  if !tc_builtin_method_names(rty).contains(m) && !(rty is TBytes && (is_bytes_read_method(m) || is_bytes_write_method(m))) {
+    return uf_fail(c, "calls `." + m + "()`, which is not looked into")
+  }
+  if m == "contains" || m == "index_of" || m == "sort" || rty is TMap(_, _) {
+    let et = match rty { TMap(k, _) => Some(k); _ => uc_elem_ty(rty) }
+    if et is Some(t) && !uc_eq_is_builtin(tc, t, []) { return uf_fail(c, "compares it with a user-defined `==`") }
+  }
+  if recv {
+    // Something of another owner's may go into `x`.
+    let mut ai = 0
+    while ai < args.length() {
+      if !hot[ai] && !uf_plain_arg(c, args[ai]) { return uf_fail(c, "puts a value into it that may be shared") }
+      ai = ai + 1
+    }
+  }
+  if any && !(m == "contains" || m == "index_of") { uf_store(c, obj) }
+  (recv || any) && !uf_sendable(c, e) && !method_copies_flat_ty(tc, rty, m)
+}
+
+///|
+/// The result of `m` is a copy that shares nothing with its receiver.
+fn method_copies_flat_ty(tc : TypeChecker, rty : Ty, m : String) -> Bool {
+  method_copies_flat(rty, m) && (match rty {
+    TArray(e) | TFixedArray(e) | TImmArray(e) | TMap(_, e) => ty_is_pure_immut_send(tc, e)
+    _ => true
+  })
+}
+
+///|
+/// Putting `e` into `x` shares nothing: safe to share, or made for the purpose.
+fn uf_plain_arg(c : UcFlow, e : Expr) -> Bool {
+  match e {
+    ENamedArg(_, _, x, _) => uf_plain_arg(c, x)
+    EArrayLit(es, _) => {
+      for x in es { if !uf_plain_arg(c, x) { return false } }
+      true
+    }
+    // A callback runs on `x` while the caller waits; its body was walked.
+    EClosure(_, _, _, _) => false
+    ECall(EPath(q, m, _), args, _) if (m == "new" || m == "with_capacity") && (q == "Bytes" || q == "Array" || q == "StringBuilder") =>
+      !tc_is_imported_pkg_alias(c.tc, q) && args.length() <= 1
+    _ => uf_sendable(c, e)
+  }
+}
+
+///|
+fn uf_block(c : UcFlow, stmts : Array[Stmt]) -> Bool {
+  let mut i = 0
+  while i < stmts.length() {
+    match stmts[i] {
+      SExpr(x, _) => { let v = uf(c, x); if i + 1 == stmts.length() { return v } }
+      s => uf_stmt(c, s)
+    }
+    i = i + 1
+  }
+  false
+}
+
+///|
+fn uf_stmt(c : UcFlow, s : Stmt) -> Unit {
+  if c.why != "" { return }
+  match s {
+    SLet(n, _, _, x, _) => if uf(c, x) { uf_mark(c, n) }
+    SLetTuple(ns, _, x, _) => if uf(c, x) { for n in ns { uf_mark(c, n) } }
+    SAssign(l, r, _) => {
+      let v = uf(c, r)
+      match l {
+        EIdent(n, _) if uc_bound(c.t, n) is Some(_) =>
+          if n == c.x { let _ = uf_fail(c, "assigns to it") } else if v { uf_mark(c, n) }
+        _ => {
+          let into_x = uf_place(c, l)
+          if v { uf_store(c, l) }
+          if into_x && !v && !uf_plain_arg(c, r) { let _ = uf_fail(c, "puts a value into it that may be shared") }
+        }
+      }
+    }
+    SCompoundAssign(_, l, r, _) => { let _ = uf_place(c, l); let _ = uf(c, r) }
+    SDebugAssert(a, b, _) => { let _ = uf(c, a); let _ = uf(c, b) }
+    SGuard(cond, body, _) | SWhile(cond, body, _) => { let _ = uf(c, cond); let _ = uf_block(c, body) }
+    SBenchLoop(body, _) => { let _ = uf_block(c, body) }
+    SFor(init, cond, step, body, _) => {
+      uf_stmt(c, init)
+      let _ = uf(c, cond)
+      let _ = uf_block(c, body)
+      uf_stmt(c, step)
+    }
+    SForRange(_, a, b, _, body, _) => { let _ = uf(c, a); let _ = uf(c, b); let _ = uf_block(c, body) }
+    SForIn(_, n, x, body, _) => {
+      if uf(c, x) { uf_mark(c, n) }
+      let _ = uf_block(c, body)
+    }
+    SReturn(Some(x), _) => if uf(c, x) { c.out = true }
+    SExpr(x, _) => { let _ = uf(c, x) }
+    SReturn(None, _) | SBreak(_) | SContinue(_) => ()
+  }
+}
+
+///|
+/// Walks the indices of an assigned place; whether it is inside `x`.
+fn uf_place(c : UcFlow, e : Expr) -> Bool {
+  match e {
+    EIdent(n, _) => c.taint.contains(n)
+    EField(x, _, _) => uf_place(c, x)
+    EIndex(x, i, _) => { let _ = uf(c, i); uf_place(c, x) }
+    _ => uf(c, e)
+  }
+}
+
+///|
+/// Repeats the walk until no more names turn out to reach `x`.
+fn uf_run(c : UcFlow, stmts : Array[Stmt]) -> Bool {
+  let mut v = false
+  c.grew = true
+  while c.grew && c.why == "" {
+    c.grew = false
+    v = uf_block(c, stmts)
+  }
+  v
+}
+
+///|
+/// Function values can keep and share anything: a value holding one is not
+/// followed into a call.
+let UC_HAS_FN : String = "has it as a parameter that holds function values, which are not looked into"
+
+///|
+/// A type parameter stands for what the caller has, who looks at that type.
+fn uc_has_fn(tc : TypeChecker, t : Ty) -> Bool {
+  match t {
+    TInt | TInt64 | TUInt | TUInt64 | TInt8 | TFloat | TDouble | TBool | TByte | TChar | TString | TUnit | TNever | TPtr
+    | TBytes | TBytesView | TImmBytes | TImmBytesView | TStringBuilder | TWorld | TScope | TAtomicInt => false
+    TFn(_, _) | TDynTrait(_) => true
+    TStruct(name, args) | TEnum(name, args) if args.length() == 0 =>
+      match tc.fn_facts.has_fn.get(name) {
+        Some(b) => b
+        None => {
+          let b = ty_has_fn_ty(tc, t, [])
+          tc.fn_facts.has_fn.set(name, b)
+          b
+        }
+      }
+    TArray(e) | TFixedArray(e) | TImmArray(e) | TOption(e) | TChannel(e) | TMutex(e) | TStrong(e) | TWeak(e) =>
+      uc_has_fn(tc, e)
+    TResult(a, b) | TMap(a, b) => uc_has_fn(tc, a) || uc_has_fn(tc, b)
+    _ => ty_has_fn_ty(tc, t, []) && !(ty_has_tparam(t) && v_l0_ok_mode(tc, 3, t, true))
+  }
+}
+
+
+///|
+/// Follows parameter `i` of `fi`; `why` is empty when the body lets go of it.
+fn uc_param_flow(tc : TypeChecker, fi : FnInfo, i : Int) -> UcFlow {
+  let ty = fi.param_tys[i]
+  if uc_has_fn(tc, ty) {
+    let c = uf_new(tc, uc_types(tc, fi), fi.decl.params[i].name, false)
+    let _ = uf_fail(c, UC_HAS_FN)
+    return c
+  }
+  let c = uf_new(tc, uc_types(tc, fi), fi.decl.params[i].name, uniq_ty_is_opaque_ptr_handle(tc, ty))
+  let p = fi.decl.params[i]
+  if p.is_mut || p.is_into || p.is_move || p.default_expr is Some(_) || uc_once(c.t, p.name) is None {
+    let _ = uf_fail(c, if p.is_move { "takes it over" } else { "has it as a parameter that is not looked into" })
+    return c
+  }
+  for q in fi.decl.params {
+    match q.default_expr {
+      Some(de) if flat_expr_mentions_any(de, [p.name]) => { let _ = uf_fail(c, "uses it in a default argument"); return c }
+      _ => ()
+    }
+  }
+  let v = uf_run(c, fi.decl.body)
+  if c.why == "" && (v || c.out) && !ty_is_pure_immut_send(tc, fi.ret_ty) { let _ = uf_fail(c, "returns it, or a part of it") }
+  c
+}
+
+///|
+/// Built-in functions that only read or fill the buffers they are given.
+fn uc_builtin_borrows(n : String) -> Bool {
+  n == "fs_write_bytes" || n == "fs_write_atomic_bytes" || n == "bytes_copy_to_ptr" || n == "simd_dot_i8_bytes" ||
+    n == "simd_matvec_i8_bytes_f32" || n == "simd_crc32_ieee_bytes" || n == "simd_crc32_ieee_imm_bytes" ||
+    n == "simd_crc32c_bytes" || n == "simd_crc32c_imm_bytes" || n == "simd_find_byte_bytes" || n == "simd_find_byte_str" ||
+    n == "simd_find_any2_bytes" || n == "simd_find_any2_str" || n == "simd_find_any3_bytes" || n == "simd_find_any3_str" ||
+    n == "simd_find_any4_bytes" || n == "simd_find_any4_str" || n == "simd_find_ascii_special2_bytes" ||
+    n == "simd_find_ascii_special2_str" || n == "simd_find_bytes" || n == "simd_find_str" ||
+    rt_prim_takes_byte_ranges(n) || n == "physical_equal" || n == "ignore"
+}
+
+///|
+// ---- `g`: can the function write a `Ptr` to a top-level `let`? ------------------
+
+///|
+/// Walks the body of `fd`. `why` is empty when neither it nor what it calls can
+/// put a `Ptr` where a top-level `let` reaches it, nor make a number of one.
+struct UcWrites {
+  tc : TypeChecker
+  t : UcTypes
+  fd : FnDecl
+  mut why : String
+  mut via : Option[(UcCallee, String)]
+}
+
+///|
+fn ug_fail(c : UcWrites, why : String) -> Unit {
+  if c.why == "" { c.why = why }
+}
+
+///|
+/// The top-level `let` that `e` names, with its type.
+fn ug_global(c : UcWrites, e : Expr) -> Option[(String, Ty)] {
+  match e {
+    EIdent(n, _) =>
+      match c.tc.consts.get(n) {
+        Some(t) if !uc_is_param(c.fd, n) => Some((n, t))
+        _ => None
+      }
+    EPath(q, m, _) =>
+      match resolve_pkg_for_lookup(c.tc, q, false) {
+        Some(ip) => match ip.tc.consts.get(m) { Some(t) => Some((q + "::" + m, qualify_imported_ty(ip.name, t))); None => None }
+        None => None
+      }
+    _ => None
+  }
+}
+
+///|
+/// Methods that hand out a part of a container and change nothing.
+fn uc_reads_part(rty : Ty, m : String) -> Bool {
+  match rty {
+    TArray(_) | TFixedArray(_) | TImmArray(_) | TMap(_, _) =>
+      m == "length" || m == "is_empty" || m == "get" || m == "contains" || m == "keys" || m == "index_of"
+    TOption(_) => m == "is_some" || m == "is_none"
+    TResult(_, _) => m == "is_ok" || m == "is_err"
+    TChannel(_) => m == "length" || m == "is_closed"
+    _ => false
+  }
+}
+
+///|
+/// Whether the place `e` can start at a top-level `let`.
+fn ug_from_global(c : UcWrites, e : Expr) -> Bool {
+  let mut x = e
+  while true {
+    match x {
+      EField(y, _, _) | EIndex(y, _, _) | EMethodCall(y, _, _, _) => x = y
+      EIdent(n, _) => return c.tc.consts.contains(n)
+      EPath(_, _, _) => return true
+      _ => return false
+    }
+  }
+  false
+}
+
+///|
+/// Type of a place inside a top-level `let` read by fields, indices and the
+/// methods above, and the name it starts at. The indices on the way are walked.
+fn ug_place(c : UcWrites, e : Expr) -> Option[(String, Option[Ty])] {
+  if !ug_from_global(c, e) { return None }
+  match e {
+    EIdent(_, _) | EPath(_, _, _) => match ug_global(c, e) { Some((n, t)) => Some((n, Some(t))); None => None }
+    EField(x, f, _) =>
+      match ug_place(c, x) {
+        Some((n, Some(TStruct(sn, targs)))) => Some((n, agg_field_ty(c.tc, sn, targs, f)))
+        Some((n, _)) => Some((n, None))
+        None => None
+      }
+    EIndex(x, i, _) =>
+      match ug_place(c, x) {
+        Some((n, Some(t))) => { ug(c, i); Some((n, uc_elem_ty(t))) }
+        Some((n, None)) => Some((n, None))
+        None => None
+      }
+    EMethodCall(x, m, args, _) =>
+      match ug_place(c, x) {
+        Some((n, Some(t))) =>
+          if uc_reads_part(t, m) {
+            for a in args { ug(c, a) }
+            Some((n, uc_builtin_ret(t, m)))
+          } else if ug_harmless(c.tc, t) {
+            None
+          } else {
+            Some((n, None))
+          }
+        Some((n, None)) => Some((n, None))
+        None => None
+      }
+    _ => None
+  }
+}
+
+///|
+/// Having a value of type `t` from a top-level `let` gives no way to put a `Ptr`
+/// into that `let`, nor to run a function kept there.
+fn ug_harmless(tc : TypeChecker, t : Ty) -> Bool {
+  !uc_holds_ptr(tc, t) || (!uc_takes_ptr(tc, t) && !ty_has_fn_ty(tc, t, []))
+}
+
+///|
+fn ug_all(c : UcWrites, es : Array[Expr]) -> Unit {
+  for e in es { ug(c, e) }
+}
+
+///|
+fn ug_callee(c : UcWrites, cal : UcCallee) -> Unit {
+  if c.why == "" && !uc_holds(c.tc, cal, "g") {
+    c.why = "calls `" + uc_name(c.tc, cal) + "`"
+    c.via = Some((cal, "g"))
+  }
+}
+
+///|
+/// The type of the method call `e`, walked on the way: a long chain is typed once.
+fn ug_method(c : UcWrites, x : Expr, m : String, args : Array[Expr]) -> Option[Ty] {
+  let tc = c.tc
+  let known = match x {
+    EMethodCall(y, k, xs, _) if !ug_from_global(c, x) => ug_method(c, y, k, xs)
+    _ => { ug(c, x); if c.why == "" { uc_ty(c.t, x) } else { None } }
+  }
+  ug_all(c, args)
+  if c.why != "" { return None }
+  match known {
+    Some(rty) =>
+      match uc_method(tc, rty, m) {
+        Some(cal) => { ug_callee(c, cal); uc_ret_ty(cal) }
+        None => { ug_builtin_method(c, rty, m); uc_builtin_ret(rty, m) }
+      }
+    None => { ug_fail(c, "calls `." + m + "()` on a value whose type is not clear before the body is checked"); None }
+  }
+}
+
+///|
+fn ug(c : UcWrites, e : Expr) -> Unit {
+  if c.why != "" { return }
+  let tc = c.tc
+  match ug_place(c, e) {
+    Some((n, t)) => {
+      if !(t is Some(x) && ug_harmless(tc, x)) { ug_fail(c, "can write to the top-level `" + n + "`") }
+      return
+    }
+    None => ()
+  }
+  match e {
+    EIdent(n, _) =>
+      if tc.fns.contains(n) && !uc_is_param(c.fd, n) {
+        match uc_fn(tc, n) { Some(cal) => ug_callee(c, cal); None => ug_fail(c, "calls `" + n + "`") }
+      }
+    EPath(q, m, _) => ug_path(c, q, m)
+    EMove(x, _) | EUnary(_, x, _) | EField(x, _, _) | ENamedArg(_, _, x, _) | EMutArg(x, _) | EIs(x, _, _) => ug(c, x)
+    EAs(x, _, _) => {
+      ug(c, x)
+      if !(uc_ty(c.t, x) is Some(t) && !(t is TPtr)) { ug_fail(c, "makes a number from a pointer with `as`") }
+    }
+    ETry(x, _) => {
+      ug(c, x)
+      ug_into(c)
+    }
+    EBinary(op, l, r, _) => {
+      let compares = op == "==" || op == "!="
+      ug(c, if compares { ug_addr_of(c, l) } else { l })
+      ug(c, if compares { ug_addr_of(c, r) } else { r })
+      if op == "==" || op == "!=" { ug_eq(c, l, r) }
+    }
+    EIndex(l, r, _) => {
+      ug(c, l)
+      ug(c, r)
+      if uc_ty(c.t, l) is Some(TMap(k, _)) && !uc_eq_is_builtin(tc, k, []) { ug_fail(c, "looks up a key with a user-defined `==`") }
+    }
+    EScope(l, r, _) | ESpawn(l, r, _) => { ug(c, l); ug(c, r) }
+    EDotVariant(_, es, _) | EArrayLit(es, _) | ETuple(es, _) | EInterp(es, _) => ug_all(c, es)
+    EStructLit(_, base, fields, _) => {
+      match base { Some(b) => ug(c, b); None => () }
+      for f in fields { ug(c, f.value) }
+    }
+    EBlock(stmts, _) | EClosure(_, _, stmts, _) => ug_stmts(c, stmts)
+    EIf(cond, yes, no, _) => {
+      ug(c, cond)
+      ug_stmts(c, yes)
+      match no { Some(x) => ug(c, x); None => () }
+    }
+    EMatch(x, arms, _) => {
+      ug(c, x)
+      for arm in arms {
+        match arm.guard_expr { Some(g) => ug(c, g); None => () }
+        ug(c, arm.body)
+      }
+    }
+    ECall(callee, args, _) => {
+      match callee {
+        // C calls it, on whatever it was given: the author of the binding answers for that.
+        EIdent("c_fn_ptr", _) if !tc.fns.contains("c_fn_ptr") => return
+        EIdent(n, _) if !tc.fns.contains(n) && !tc.consts.contains(n) =>
+          match tc.extern_fns.get(n) {
+            Some(ei) => if ei.decl.has_body { ug_fail(c, "calls `" + n + "`") } else { ug_c_args(c, n, args) }
+            None =>
+              if n == "ptr_write_ptr" && !(args.length() > 0 && ug_is_cell(c, args[0])) {
+                ug_fail(c, "writes a pointer to memory with `ptr_write_ptr`")
+              } else if n == "ptr_addr" {
+                ug_fail(c, "makes a number from a pointer with `ptr_addr`")
+              }
+          }
+        EPath(_, n, _) => { ug(c, callee); ug_c_args(c, n, args) }
+        _ => ug(c, callee)
+      }
+      ug_all(c, args)
+    }
+    EMethodCall(x, m, args, _) => { let _ = ug_method(c, x, m, args) }
+    _ => ()
+  }
+}
+
+///|
+/// `p` of `ptr_addr(p)`, which a comparison does not keep; else `e`.
+fn ug_addr_of(c : UcWrites, e : Expr) -> Expr {
+  match e {
+    ECall(EIdent("ptr_addr", _), args, _) if args.length() == 1 && !c.tc.fns.contains("ptr_addr") => args[0]
+    _ => e
+  }
+}
+
+///|
+/// Memory the function got itself.
+fn ug_is_cell(c : UcWrites, e : Expr) -> Bool {
+  match e {
+    EIdent(n, _) =>
+      !c.tc.consts.contains(n) && (match uc_once(c.t, n) {
+        Some(b) if !b.is_mut && !b.reassigned =>
+          match b.init { Some(ECall(EIdent("ptr_alloc", _), _, _)) => true; _ => false }
+        _ => false
+      })
+    _ => false
+  }
+}
+
+fn ug_buf_local(c : UcWrites, e : Expr, d : Int) -> Bool {
+  if d > 8 || ug_from_global(c, e) { return false }
+  match e {
+    ENamedArg(_, _, x, _) | EMove(x, _) => ug_buf_local(c, x, d + 1)
+    EIdent(n, _) => uc_is_param(c.fd, n) || match uc_once(c.t, n) {
+      Some(b) if !b.is_mut && !b.reassigned => match b.init { Some(init) => ug_buf_local(c, init, d + 1); None => false }
+      _ => false
+    }
+    _ => true
+  }
+}
+
+///|
+fn ug_c_args(c : UcWrites, name : String, args : Array[Expr]) -> Unit {
+  if args.length() < 2 { return }
+  let mut ptrs = 0; let mut kept = ""
+  for a in args {
+    let x = match a { ENamedArg(_, _, x, _) => x; x => x }
+    let made = ug_is_cell(c, x) || match x {
+      ECall(EIdent(n, _), ds, _) if !c.tc.fns.contains(n) =>
+        n == "ptr_null" || n == "c_fn_ptr" || ((n == "bytes_data_ptr" || n == "array_data_ptr" || n == "fixed_array_data_ptr") && ds.length() == 1 && ug_buf_local(c, ds[0], 0))
+      _ => false
+    }
+    if !made && (match uc_ty(c.t, x) { Some(t) => t is TPtr; None => true }) { ptrs = ptrs + 1 }
+    match ug_place(c, x) { Some((n, Some(TPtr))) => kept = n; _ => () }
+  }
+  if ptrs > 1 { ug_fail(c, if kept != "" { "gives the C function `" + name + "` the top-level `" + kept + "` together with another pointer" } else { "gives the C function `" + name + "` more than one pointer" }) }
+}
+
+///|
+fn ug_path(c : UcWrites, q : String, m : String) -> Unit {
+  let tc = c.tc
+  if path_is_variant_ctor(tc, q, m, false) { return }
+  match uc_path(tc, q, m) { Some(cal) => return ug_callee(c, cal); None => () }
+  match resolve_pkg_for_lookup(tc, q, false) {
+    Some(ip) =>
+      match ip.tc.extern_fns.get(m) {
+        Some(ei) => if ei.decl.has_body { ug_fail(c, "calls `" + q + "::" + m + "`") }
+        None => ug_fail(c, "calls `" + q + "::" + m + "`")
+      }
+    None => if !mg_is_builtin_ty_name(q) { ug_fail(c, "calls `" + q + "::" + m + "`") }
+  }
+}
+
+///|
+fn ug_builtin_method(c : UcWrites, rty : Ty, m : String) -> Unit {
+  let known = tc_builtin_method_names(rty).contains(m) || (rty is TBytes && (is_bytes_read_method(m) || is_bytes_write_method(m)))
+  if !known { return ug_fail(c, "calls `." + m + "()`, which is not looked into") }
+  let key = match rty {
+    TMap(k, _) => Some(k)
+    TArray(e) | TFixedArray(e) | TImmArray(e) if m == "contains" || m == "index_of" || m == "sort" => Some(e)
+    _ => None
+  }
+  if key is Some(k) && !uc_eq_is_builtin(c.tc, k, []) { ug_fail(c, "calls a user-defined `==`") }
+}
+
+///|
+fn ug_eq(c : UcWrites, l : Expr, r : Expr) -> Unit {
+  let known = match uc_ty(c.t, l) { Some(t) => Some(t); None => uc_ty(c.t, r) }
+  if !(known is Some(t) && uc_eq_is_builtin(c.tc, t, [])) { ug_fail(c, "compares values whose `==` may be user-defined") }
+}
+
+///|
+fn ug_into(c : UcWrites) -> Unit {
+  if tc_has_impure_into_fn(c.tc) { ug_fail(c, "may convert an error with a user-defined function") }
+}
+
+///|
+fn ug_stmts(c : UcWrites, stmts : Array[Stmt]) -> Unit {
+  for s in stmts { ug_stmt(c, s) }
+}
+
+///|
+/// Something is stored into place `l`.
+fn ug_store(c : UcWrites, l : Expr) -> Unit {
+  match ug_place(c, l) {
+    Some((n, t)) =>
+      if !(t is Some(x) && !uc_holds_ptr(c.tc, x)) { ug_fail(c, "writes to the top-level `" + n + "`") }
+    None => match l { EIdent(_, _) => (); _ => ug(c, l) }
+  }
+}
+
+///|
+fn ug_stmt(c : UcWrites, s : Stmt) -> Unit {
+  if c.why != "" { return }
+  match s {
+    SLet(_, _, _, x, _) | SLetTuple(_, _, x, _) | SExpr(x, _) | SReturn(Some(x), _) => ug(c, x)
+    SAssign(l, r, _) | SCompoundAssign(_, l, r, _) => { ug_store(c, l); ug(c, r) }
+    SDebugAssert(l, r, _) => { ug(c, l); ug(c, r) }
+    SGuard(cond, body, _) | SWhile(cond, body, _) => { ug(c, cond); ug_stmts(c, body) }
+    SBenchLoop(body, _) => ug_stmts(c, body)
+    SFor(init, cond, step, body, _) => {
+      ug_stmt(c, init)
+      ug(c, cond)
+      ug_stmt(c, step)
+      ug_stmts(c, body)
+    }
+    SForRange(_, a, b, _, body, _) => { ug(c, a); ug(c, b); ug_stmts(c, body) }
+    SForIn(_, _, x, body, _) => {
+      match ug_place(c, x) {
+        Some((n, t)) =>
+          if !(t is Some(ct) && (match uc_elem_ty(ct) { Some(et) => ug_harmless(c.tc, et); None => false })) {
+            ug_fail(c, "can write to the top-level `" + n + "`")
+          }
+        None => ug(c, x)
+      }
+      ug_stmts(c, body)
+    }
+    SReturn(None, _) | SBreak(_) | SContinue(_) => ()
+  }
+}
+
+///|
+/// No `Ptr` the caller has gets into `fi`, nor does a place to write one to come
+/// out: whatever the body does, it does not store the caller's.
+fn uc_takes_no_ptr(tc : TypeChecker, fi : FnInfo) -> Bool {
+  for p in fi.decl.params { if p.is_into { return false } }
+  for t in fi.param_tys { if uc_holds_ptr(tc, t) { return false } }
+  ug_harmless(tc, fi.ret_ty)
+}
+
+///|
+fn uc_writes(tc : TypeChecker, fi : FnInfo) -> UcWrites {
+  let c = UcWrites::{ tc: tc, t: uc_types(tc, fi), fd: fi.decl, why: "", via: None }
+  for p in fi.decl.params {
+    if p.is_into { ug_into(c) }
+    match p.default_expr { Some(de) => ug(c, de); None => () }
+  }
+  ug_stmts(c, fi.decl.body)
+  c
+}
+
+///|
+// ---- At a call ------------------------------------------------------------------
+
+///|
+/// Why a pointer made from parameter `slot` of `cal` could end up somewhere, by
+/// the signature; `""` when it could not.
+fn uc_sig_why(tc : TypeChecker, cal : UcCallee, slot : Int) -> String {
+  let ctc = uc_owner(tc, cal)
+  let fi = cal.fi
+  if uc_holds_ptr(ctc, fi.ret_ty) {
+    return "it returns a `" + ty_to_string(fi.ret_ty) + "`, which can hold a pointer made from it"
+  }
+  let mut i = 0
+  while i < fi.param_tys.length() {
+    let t = fi.param_tys[i]
+    if (if i == slot { !(t is TParam(_) || t is TPtr) && uc_takes_ptr(ctc, t) } else { uc_ptr_ty(ctc, t, 2, []) }) {
+      return "a pointer made from it can be stored through parameter `" + fi.decl.params[i].name + " : " + ty_to_string(t) + "`"
+    }
+    i = i + 1
+  }
+  ""
+}
+
+///|
+/// Why a binding is no longer known to be the only owner.
+enum UniqLost {
+  LostText(String)
+  /// The fact did not hold; the text is worked out only for an error.
+  LostAsk(UniqAsk)
+}
+
+///|
+/// What is called at `callee`, as far as its body can be looked at.
+enum UcSite {
+  UsUser(UcCallee)
+  UsC(ExternFnInfo, String)
+  UsBuiltin(String)
+  UsOther(String)
+}
+
+///|
+fn uc_site(tc : TypeChecker, env : Env, callee : Expr) -> UcSite {
+  // The default arguments of an imported function name that package's symbols.
+  if env.in_default_arg || tc.in_imported_default_arg { return UsOther("a function in a default argument") }
+  match callee {
+    EIdent(n, _) => {
+      if env_lookup(env, n) is Some(_) { return UsOther("the function value `" + n + "`") }
+      match uc_fn(tc, n) { Some(cal) => return UsUser(cal); None => () }
+      match tc.extern_fns.get(n) {
+        Some(ei) if !ei.decl.has_body => UsC(ei, n)
+        Some(_) => UsOther("`" + n + "`")
+        None => if tc.fns.contains(n) || tc.consts.contains(n) { UsOther("`" + n + "`") } else { UsBuiltin(n) }
+      }
+    }
+    EPath(q, m, _) => {
+      if str_arr_contains(env.type_params, q) { return UsOther("`" + q + "::" + m + "`") }
+      if path_is_variant_ctor(tc, q, m, false) { return UsBuiltin(m) }
+      match uc_path(tc, q, m) { Some(cal) => return UsUser(cal); None => () }
+      match resolve_pkg_for_lookup(tc, q, false) {
+        Some(ip) =>
+          match ip.tc.extern_fns.get(m) {
+            Some(ei) if !ei.decl.has_body => UsC(ei, m)
+            _ => UsOther("`" + q + "::" + m + "`")
+          }
+        None => if mg_is_builtin_ty_name(q) { UsBuiltin(m) } else { UsOther("`" + q + "::" + m + "`") }
+      }
+    }
+    _ => UsOther("a function value")
+  }
+}
+
+///|
+/// Side-table on `Env` for unique-after-call asks and loss reasons. Allocated
+/// lazily only in tracked bodies that record an ask or loss, so ordinary
+/// functions pay zero per-binding or per-expression cost.
+struct UcTrack {
+  mut has_asks : Bool
+  asks : Map[Int, Array[UniqAsk]]
+  lost : Map[Int, UniqLost]
+  mut last_lost : Option[UniqLost]
+  mut pat_bind_lost : Option[UniqLost]
+  mut last_asks : Option[Array[UniqAsk]]
+  mut children_asks : Option[Array[UniqAsk]]
+  mut pat_bind_asks : Option[Array[UniqAsk]]
+  expr_stack : Array[Option[Array[UniqAsk]]]
+  if_stack : Array[Option[Array[UniqAsk]]]
+  match_scrut_lost : Array[Option[UniqLost]]
+  match_scrut_asks : Array[Option[Array[UniqAsk]]]
+  match_all_asks : Array[Option[Array[UniqAsk]]]
+  match_saved_pbl : Array[Option[UniqLost]]
+  match_saved_pba : Array[Option[Array[UniqAsk]]]
+}
+
+///|
+fn uc_track(env : Env) -> UcTrack {
+  match env.uc {
+    Some(ut) => ut
+    None => {
+      let ut = UcTrack::{
+        has_asks: false, asks: Map([]), lost: Map([]), last_lost: None, pat_bind_lost: None,
+        last_asks: None, children_asks: None, pat_bind_asks: None, expr_stack: [], if_stack: [],
+        match_scrut_lost: [], match_scrut_asks: [], match_all_asks: [], match_saved_pbl: [], match_saved_pba: [],
+      }
+      env.uc = Some(ut)
+      ut
+    }
+  }
+}
+
+///|
+fn uc_let_apply(env : Env, ut : UcTrack, name : String, init_fresh : Bool) -> Unit {
+  if init_fresh {
+    if ut.last_asks is Some(_) && env_lookup(env, name) is Some(nb) {
+      uc_bind_asks(env, nb, ut.last_asks)
+    }
+  } else if ut.last_lost is Some(l) {
+    match env.sc.vars.get(name) { Some(slot) => ut.lost.set(slot, l); None => () }
+  }
+}
+
+///|
+fn uc_assign_apply(env : Env, ut : UcTrack, name : String, b : VarBinding, r_fresh : Bool, overwrite : Bool) -> Unit {
+  let r_asks = ut.last_asks
+  let r_lost = ut.last_lost
+  if overwrite {
+    uc_clear_asks(env, name)
+    if r_fresh { uc_bind_asks(env, b, r_asks) }
+    match (r_lost, env.sc.vars.get(name)) {
+      (Some(l), Some(slot)) => ut.lost.set(slot, l)
+      (None, Some(slot)) => ut.lost.remove(slot)
+      _ => ()
+    }
+  } else if !b.is_escaped && b.is_unique && r_fresh {
+    uc_bind_asks(env, b, r_asks)
+  }
+}
+
+///|
+fn uc_if_finish(ut : UcTrack, pushed : Bool, both_fresh : Bool, else_never : Bool) -> Unit {
+  let then_asks = if pushed { ut.if_stack.pop().unwrap_or(None) } else { None }
+  let else_asks = if else_never { None } else { ut.last_asks }
+  ut.last_asks = if both_fresh { uc_add_asks(then_asks, else_asks) } else { None }
+}
+
+///|
+fn uc_match_push_scrut(ut : UcTrack) -> Unit {
+  ut.match_scrut_lost.push(ut.last_lost)
+  ut.match_scrut_asks.push(ut.last_asks)
+}
+
+///|
+fn uc_match_arm_enter(ut : UcTrack, has_scrut : Bool) -> Unit {
+  ut.match_saved_pbl.push(ut.pat_bind_lost)
+  ut.match_saved_pba.push(ut.pat_bind_asks)
+  if has_scrut {
+    ut.pat_bind_lost = ut.match_scrut_lost[ut.match_scrut_lost.length() - 1]
+    ut.pat_bind_asks = ut.match_scrut_asks[ut.match_scrut_asks.length() - 1]
+  } else {
+    ut.pat_bind_lost = None
+    ut.pat_bind_asks = None
+  }
+}
+
+///|
+fn uc_match_arm_leave_bind(ut : UcTrack) -> Unit {
+  ut.pat_bind_lost = ut.match_saved_pbl.pop().unwrap_or(None)
+  ut.pat_bind_asks = ut.match_saved_pba.pop().unwrap_or(None)
+}
+
+///|
+fn uc_match_arm_collect(ut : UcTrack, has_all : Bool) -> Bool {
+  if !has_all {
+    ut.match_all_asks.push(ut.last_asks)
+    true
+  } else {
+    let idx = ut.match_all_asks.length() - 1
+    ut.match_all_asks[idx] = uc_add_asks(ut.match_all_asks[idx], ut.last_asks)
+    true
+  }
+}
+
+///|
+fn uc_match_exit(ut : UcTrack, has_scrut : Bool, has_all : Bool, all_arms_fresh : Bool) -> Unit {
+  if has_scrut {
+    let _ = ut.match_scrut_lost.pop()
+    let _ = ut.match_scrut_asks.pop()
+  }
+  let all = if has_all { ut.match_all_asks.pop().unwrap_or(None) } else { None }
+  ut.last_asks = if all_arms_fresh { all } else { None }
+}
+
+///|
+fn uc_slot_of(env : Env, b : VarBinding) -> Int {
+  env.sc.vars.get(b.name).unwrap_or(-1)
+}
+
+///|
+fn uc_clear_asks(env : Env, name : String) -> Unit {
+  match (env.uc, env.sc.vars.get(name)) { (Some(ut), Some(slot)) => { ut.asks.remove(slot); ut.lost.remove(slot) }; _ => () }
+}
+
+///|
+fn uc_lose(env : Env, b : VarBinding, why : String) -> Bool {
+  let slot = uc_slot_of(env, b)
+  if slot >= 0 { uc_track(env).lost.set(slot, LostText(why)) }
+  false
+}
+
+///|
+fn uc_ask(env : Env, b : VarBinding, a : UniqAsk) -> Unit {
+  let slot = uc_slot_of(env, b)
+  if slot < 0 { return }
+  let ut = uc_track(env)
+  ut.has_asks = true
+  match ut.asks.get(slot) {
+    Some(xs) => {
+      if uc_asked(xs, a) { return }
+      if env.branch_depth == 0 {
+        xs.push(a)
+      } else {
+        // A new array: a branch keeps the one it started with.
+        let next = xs.copy()
+        next.push(a)
+        ut.asks.set(slot, next)
+      }
+    }
+    None => ut.asks.set(slot, [a])
+  }
+}
+
+///|
+fn uc_asked(asks : Array[UniqAsk], a : UniqAsk) -> Bool {
+  for x in asks { if x.kind == a.kind && x.cal.key == a.cal.key && uc_same_pkg(x.cal, a.cal) { return true } }
+  false
+}
+
+///|
+fn uc_same_pkg(x : UcCallee, y : UcCallee) -> Bool {
+  match (x.ip, y.ip) {
+    (None, None) => true
+    (Some(p), Some(q)) => p.name == q.name
+    _ => false
+  }
+}
+
+///|
+/// `b`, unique before, was passed to parameter `slot` of `cal`: whether it is
+/// unique still, as long as the facts now asked for it hold.
+fn uc_keeps(tc : TypeChecker, env : Env, b : VarBinding, cal : UcCallee, slot : Int, line : Int) -> Bool {
+  if slot < 0 || slot >= 63 || slot >= cal.fi.param_tys.length() || slot >= cal.fi.decl.params.length() {
+    return uc_lose(env, b, "it is passed to `" + uc_name(tc, cal) + "`")
+  }
+  let p = cal.fi.decl.params[slot]
+  if p.is_mut || p.is_into || p.is_move { return uc_lose(env, b, "it is passed to `" + uc_name(tc, cal) + "`, which takes it over") }
+  if uc_has_fn(uc_owner(tc, cal), cal.fi.param_tys[slot]) || uc_has_fn(tc, b.ty) { return uc_lose(env, b, "it is passed to `" + uc_name(tc, cal) + "`, which " + UC_HAS_FN) }
+  let handle = uniq_ty_is_opaque_ptr_handle(tc, b.ty)
+  if handle || uc_holds_ptr(tc, b.ty) {
+    let why = uc_sig_why(tc, cal, slot)
+    if why != "" { return uc_lose(env, b, "it is passed to `" + uc_name(tc, cal) + "`: " + why) }
+    uc_ask(env, b, UniqAsk::{ cal: cal, kind: "g", line: line })
+  }
+  if !handle { uc_ask(env, b, UniqAsk::{ cal: cal, kind: "u" + slot.to_string(), line: line }) }
+  true
+}
+
+///|
+/// An argument of a C function that is no place to write a pointer to: `Send`
+/// data, or an address made for the call.
+fn uc_c_arg_ok(tc : TypeChecker, env : Env, e : Expr) -> Bool {
+  match e {
+    ENamedArg(_, _, x, _) => uc_c_arg_ok(tc, env, x)
+    ECall(EIdent(n, _), ds, _) if env_lookup(env, n) is None && !tc.fns.contains(n) =>
+      n == "ptr_null" || n == "c_fn_ptr" || ((n == "bytes_data_ptr" || n == "array_data_ptr" || n == "fixed_array_data_ptr") && ds.length() == 1 && match ds[0] {
+        EIdent(bn, _) => env_lookup(env, bn) is Some(_)
+        EField(x, _, _) | EIndex(x, _, _) => { let rn = uf_root(x); rn != "" && env_lookup(env, rn) is Some(_) }
+        EPath(_, _, _) => false
+        _ => true
+      })
+    _ => expr_is_known_pure_send(tc, env, e)
+  }
+}
+
+///|
+/// The local argument `e` is, or whose `Ptr` it is (`h.p`).
+fn uc_arg_name(tc : TypeChecker, env : Env, e : Expr, only_unique~ : Bool = true) -> String {
+  match e {
+    ENamedArg(_, _, x, _) => uc_arg_name(tc, env, x, only_unique=only_unique)
+    EIdent(n, _) => n
+    EField(EIdent(n, _), f, _) =>
+      match env_lookup(env, n) {
+        Some(b) if (!only_unique || b.is_unique) && uc_is_handle_ptr(tc, b.ty, f) => n
+        _ => ""
+      }
+    _ => flat_direct_arg_name(e)
+  }
+}
+
+///|
+fn uc_is_handle_ptr(tc : TypeChecker, t : Ty, f : String) -> Bool {
+  match t {
+    TStruct(sn, targs) => uniq_ty_is_opaque_ptr_handle(tc, t) && agg_field_ty(tc, sn, targs, f) is Some(TPtr)
+    _ => false
+  }
+}
+
+///|
+/// Argument `idx` of the call is the local `b`, or the `Ptr` of the handle `b`
+/// when `field`; whether `b` is unique still.
+fn uc_call_keeps(
+  tc : TypeChecker, env : Env, callee : Expr, args : Array[Expr], idx : Int, b : VarBinding, ret_ty : Ty, field~ : Bool,
+) -> Bool {
+  if ty_is_pure_immut_send(tc, b.ty) { return false }
+  let line = expr_span(callee).line
+  match uc_site(tc, env, callee) {
+    UsUser(cal) =>
+      if field {
+        uc_lose(env, b, "its pointer is passed to `" + uc_name(tc, cal) + "`")
+      } else {
+        uc_keeps(tc, env, b, cal, uc_slot(cal.fi.decl.params, 0, args, idx), line)
+      }
+    UsC(ei, name) => {
+      if !uniq_ty_is_opaque_ptr_handle(tc, b.ty) { return uc_lose(env, b, "it is passed to the C function `" + name + "`") }
+      if uc_holds_ptr(tc, ret_ty) { return uc_lose(env, b, "the C function `" + name + "` makes a pointer from it") }
+      let mut i = 0
+      while i < args.length() {
+        if i != idx && !uc_c_arg_ok(tc, env, args[i]) {
+          let slot = uc_slot(ei.decl.params, 0, args, i)
+          return uc_lose(env, b, "the C function `" + name + "` can write a pointer made from it through " +
+            (if slot >= 0 { "parameter `" + ei.decl.params[slot].name + "`" } else { "another argument" }))
+        }
+        i = i + 1
+      }
+      true
+    }
+    UsBuiltin(n) => field && n == "ptr_is_null"
+    UsOther(what) => uc_lose(env, b, "it is passed to " + what)
+  }
+}
+
+///|
+/// The user method `recv.m()` calls, `None` for a built-in or trait method.
+fn uc_method_at(tc : TypeChecker, env : Env, rty : Ty, m : String) -> Option[UcCallee] {
+  if env.in_default_arg || tc.in_imported_default_arg { None } else { uc_method(tc, rty, m) }
+}
+
+///|
+/// Whether calling `cal` gives a value nothing else can write to, whatever its
+/// arguments are.
+fn uc_returns_fresh(tc : TypeChecker, cal : UcCallee) -> Bool {
+  uc_holds(tc, cal, "w")
+}
+
+///|
+/// Records, for an error, that the result of `cal` is not proven new.
+fn uc_result_lost(tc : TypeChecker, env : Env, cal : UcCallee, line : Int) -> Bool {
+  let lost = LostAsk(UniqAsk::{ cal: cal, kind: "w", line: line })
+  uc_track(env).last_lost = Some(lost)
+  tc.uniq_lost = Some(("", lost))
+  false
+}
+
+///|
+/// Merges two optional lists of deferred `UniqAsk`s without allocating when both
+/// are `None` or one is `None`.
+fn uc_add_asks(dst : Option[Array[UniqAsk]], src : Option[Array[UniqAsk]]) -> Option[Array[UniqAsk]] {
+  match (dst, src) {
+    (None, x) | (x, None) => x
+    (Some(a), Some(b)) => {
+      let out = a.copy()
+      for x in b { if !uc_asked(out, x) { out.push(x) } }
+      Some(out)
+    }
+  }
+}
+
+///|
+/// Attaches deferred expression asks to a newly-fresh binding.
+fn uc_bind_asks(env : Env, b : VarBinding, asks : Option[Array[UniqAsk]]) -> Unit {
+  match asks {
+    Some(xs) => { for x in xs { uc_ask(env, b, x) } }
+    None => ()
+  }
+}
+
+///|
+/// Evaluates any deferred `w` asks on the expression just checked, updating
+/// `env.last_expr_fresh`, `ut.last_asks`, `ut.last_lost`, and `tc.uniq_lost`.
+fn uc_settle_expr(tc : TypeChecker, env : Env) -> Bool {
+  let ut = match env.uc { Some(ut) => ut; None => return env.last_expr_fresh }
+  match ut.last_asks {
+    None => env.last_expr_fresh
+    Some(xs) => {
+      ut.last_asks = None
+      if !env.last_expr_fresh { return false }
+      for a in xs {
+        if !uc_holds(tc, a.cal, a.kind) {
+          env.last_expr_fresh = false
+          let lost = LostAsk(a)
+          ut.last_lost = Some(lost)
+          tc.uniq_lost = Some(("", lost))
+          return false
+        }
+      }
+      true
+    }
+  }
+}
+
+///|
+/// Defers checking `cal:w` for same-package calls until the value actually
+/// reaches a thread boundary (or is stored into a unique container). Cross-package
+/// `w` is an O(1) stub lookup and is settled immediately.
+fn uc_defer_fresh(tc : TypeChecker, env : Env, cal : UcCallee, line : Int) -> Bool {
+  if cal.ip is Some(_) {
+    uc_returns_fresh(tc, cal) || uc_result_lost(tc, env, cal, line)
+  } else {
+    // O(1) shape pre-filter: if `cal:w` cannot possibly hold, return false now
+    // so the caller's binding does not stay `is_unique = true` across branches.
+    let fi = cal.fi
+    let rty = fi.ret_ty
+    if ty_has_tparam(rty) { return uc_result_lost(tc, env, cal, line) }
+    if !ty_is_flat_verify_unique(tc, rty) &&
+      !(agg_tail(fi.decl.body) is Some(tail) && agg_shape_may_build(fi.decl, tail, true)) {
+      return uc_result_lost(tc, env, cal, line)
+    }
+    let ut = uc_track(env)
+    ut.has_asks = true
+    ut.last_asks = Some([UniqAsk::{ cal: cal, kind: "w", line: line }])
+    true
+  }
+}
+
+///|
+/// Whether the function called directly gives a new value whatever its arguments.
+fn uc_call_fresh(tc : TypeChecker, env : Env, callee : Expr) -> Bool {
+  match uc_site(tc, env, callee) {
+    UsUser(cal) => uc_defer_fresh(tc, env, cal, expr_span(callee).line)
+    _ => false
+  }
+}
+
+///|
+/// The handle `args[idx]` is not in the result of the call, nor is its `Ptr`: a
+/// pointer C made from it is another object.
+fn uc_result_apart(
+  tc : TypeChecker, env : Env, callee : Expr, args : Array[Expr], idx : Int, ty : Ty, ret_ty : Ty,
+) -> Bool {
+  if !uc_holds_ptr(tc, ret_ty) { return true }
+  match uc_site(tc, env, callee) {
+    UsUser(cal) => {
+      let slot = uc_slot(cal.fi.decl.params, 0, args, idx)
+      slot >= 0 && slot < 63 && uc_holds(tc, cal, "u" + slot.to_string())
+    }
+    UsC(_, _) => true
+    _ => !ty_to_string(ret_ty).contains(ty_to_string(ty))
+  }
+}
+
+///|
+/// Argument `idx` is the only one that mentions `name`.
+fn uc_arg_once(args : Array[Expr], idx : Int, name : String) -> Bool {
+  let mut i = 0
+  while i < args.length() {
+    if i != idx && uniq_expr_mentions_ident(args[i], name) { return false }
+    i = i + 1
+  }
+  true
+}
+
+///|
+fn uc_lost_of(env : Env, b : VarBinding) -> Option[(String, UniqLost)] {
+  match env.uc {
+    Some(ut) =>
+      match ut.lost.get(uc_slot_of(env, b)) {
+        Some(l) => Some((b.name, l))
+        None => None
+      }
+    None => None
+  }
+}
+
+///|
+/// Looks up what was asked when `b` was passed around: it is about to reach
+/// another thread.
+fn uc_settle(tc : TypeChecker, env : Env, b : VarBinding) -> Unit {
+  if !b.is_unique { return }
+  let ut = match env.uc { Some(ut) => ut; None => return }
+  let slot = uc_slot_of(env, b)
+  match ut.asks.get(slot) {
+    Some(xs) => { for a in xs { if !uc_holds(tc, a.cal, a.kind) { b.is_unique = false; ut.lost.set(slot, LostAsk(a)); return } } }
+    None => ()
+  }
+}
+
+///|
+fn uc_note_new() -> UcNote {
+  UcNote::{ why: "", via: None, c_param: "" }
+}
+
+///|
+/// Why a proof failed, and the callee whose body has the reason.
+struct UcNote {
+  mut why : String
+  mut via : Option[(UcCallee, String)]
+  /// `<fn>.<parameter>` of the C function given an address.
+  mut c_param : String
+}
+
+///|
+fn agg_note(c : AggFresh, why : String, via : Option[(UcCallee, String)]) -> Bool {
+  if c.note.why == "" { c.note.why = why; c.note.via = via }
+  false
+}
+
+///|
+/// Nothing evaluated beside the value keeps, or shares, what moved into it.
+fn agg_rest_lets_go(c : AggFresh, t : UcTypes) -> Bool {
+  let stmts : Array[Stmt] = []
+  for x in c.rest { stmts.push(SExpr(x, expr_span(x))) }
+  for n in c.moves.keys() { if flat_stmts_mention_any(stmts, [n]) && !agg_lets_go(c, t, stmts, n) { return false } }
+  true
+}
+
+///|
+fn agg_lets_go(c : AggFresh, t : UcTypes, stmts : Array[Stmt], n : String) -> Bool {
+  let f = uf_new(c.tc, t, n, false)
+  let _ = uf_run(f, stmts)
+  if f.why == "" { return true }
+  if c.note.why == "" { c.note.c_param = f.c_param }
+  agg_note(c, "its body " + f.why, f.via)
+}
+
+///|
+fn agg_callee_fresh(c : AggFresh, cal : UcCallee, ty : Ty) -> Bool {
+  if !(uc_ret_ty(cal) is Some(rt) && ty_to_string(rt) == ty_to_string(ty)) { return false }
+  uc_returns_fresh(c.tc, cal) || agg_note(c, "it returns the result of `" + uc_name(c.tc, cal) + "`", Some((cal, "w")))
+}
+
+///|
+fn fresh_marks_at(path : String, text : String) -> Array[String] {
+  if !path.ends_with(".pionstub") { return [] }
+  let out : Array[String] = []
+  let n = text.length()
+  let mut pos = 0
+  while pos < n && lex_eq_at(text, pos, "// @pion-") {
+    let mut eol = pos
+    while eol < n && text.code_unit_at(eol) != 10 { eol = eol + 1 }
+    let line_end = if eol > pos && text.code_unit_at(eol - 1) == 13 { eol - 1 } else { eol }
+    if lex_eq_at(text, pos, FRESH_MARK) {
+      let key = slice_str(text, pos + FRESH_MARK.length(), line_end)
+      if feff_fn_key_ok(key) { out.push(key) }
+    } else if lex_eq_at(text, pos, THREAD_MARK) {
+      if slice_str(text, pos + THREAD_MARK.length(), line_end) == EVERY_FN + " g" {
+        out.push(EVERY_FN + ":g")
+      }
+    }
+    pos = if eol < n { eol + 1 } else { n }
+  }
+  out
+}
+
+///|
+/// Sorted `// @pion-fresh` lines and optional package-level `// @pion-fact * g`
+/// line of `pkg`. A package read from its own stub keeps the lines it was loaded
+/// with: its bodies are placeholders.
+fn fresh_mark_lines(pkg : Package, tc_opt : Option[TypeChecker]) -> String {
+  let keys : Array[String] = []
+  let mut quiet = false
+  match tc_opt {
+    Some(tc) if !tc.from_stub => {
+      quiet = uc_pkg_quiet(tc)
+      let seen : Map[String, Bool] = Map([])
+      for f in pkg.files {
+        for d in f.decls {
+          match d {
+            DFn(fd) if fd.is_pub && fd.type_params.length() == 0 => {
+              let k = stub_fn_key(fd)
+              if !seen.contains(k) {
+                seen.set(k, true)
+                if fn_returns_verify_fresh(tc, k) { keys.push(k) }
+              }
+            }
+            _ => ()
+          }
+        }
+      }
+      sig_sort_strs_fast(keys)
+    }
+    _ =>
+      if pkg.files.length() == 1 {
+        for k in pkg.files[0].stub_fresh_fns {
+          if k == EVERY_FN + ":g" { quiet = true } else { keys.push(k) }
+        }
+      }
+  }
+  let sb = StringBuilder()
+  for k in keys { sb.write_string(FRESH_MARK + k + "\n") }
+  if quiet { sb.write_string(THREAD_MARK + EVERY_FN + " g\n") }
+  sb.to_string()
+}
+
+///|
+/// Fact `w` of `fi`: `None` when it holds, else why not.
+fn uc_fn_fresh_why(tc : TypeChecker, fi : FnInfo) -> Option[UcNote] {
+  let note = uc_note_new()
+  let ty = fi.ret_ty
+  if ty_has_tparam(ty) { return Some(note) }
+  let params = fn_known_param_tys(fi)
+  let flat = ty_is_flat_verify_unique(tc, ty) && flat_body_returns_fresh(tc, fi.decl, params, ty)
+  // Most bodies fail on the shape of what they return: before the walk.
+  if !flat && !(agg_tail(fi.decl.body) is Some(tail) && agg_shape_may_build(fi.decl, tail, true)) { return Some(note) }
+  if (flat ||
+    agg_fn_returns_fresh(tc, fi.decl, params, ty, Some(uc_types(tc, fi)), note)) && !fn_hides_callee(tc, fi.decl) {
+    None
+  } else {
+    Some(note)
+  }
+}
+
+///|
+/// Why fact `kind` of `cal` does not hold, down to the function whose body has
+/// the reason.
+fn uc_explain(tc : TypeChecker, cal : UcCallee, kind : String, seen : Array[String]) -> String {
+  let ctc = uc_owner(tc, cal)
+  if cal.ip is None && tc.unit_stub_fns.contains(cal.key) {
+    // The whole package is checked again, with this body.
+    tc.fn_facts.missing = true
+    return ""
+  }
+  if cal.ip is Some(_) {
+    return ""
+  }
+  let (why, via) = if kind == "g" {
+    let c = uc_writes(ctc, cal.fi)
+    (c.why, c.via)
+  } else if kind == "w" {
+    match uc_fn_fresh_why(ctc, cal.fi) { Some(n) => (n.why, n.via); None => ("", None) }
+  } else {
+    match slice_str(kind, 1, kind.length()).to_int() {
+      Some(i) if i < cal.fi.param_tys.length() => {
+        let c = uc_param_flow(ctc, cal.fi, i)
+        (c.why, c.via)
+      }
+      _ => ("", None)
+    }
+  }
+  match via {
+    Some((next, k)) if why != "" && seen.length() < 8 && !seen.contains(next.key + ":" + k) => {
+      seen.push(next.key + ":" + k)
+      let more = uc_explain(ctc, next, k, seen)
+      if more == "" { why } else { why + ", which " + more }
+    }
+    _ => why
+  }
+}
+
+///|
+/// The reason as it reads after "`name` may be reachable elsewhere: ".
+fn uc_lost_text(tc : TypeChecker, lost : UniqLost) -> String {
+  match lost {
+    LostText(s) => s
+    LostAsk(a) => {
+      let f = "`" + uc_name(tc, a.cal) + "`"
+      let at = if a.line > 0 { " on line " + a.line.to_string() } else { "" }
+      if a.cal.ip is Some(_) {
+        if a.kind == "w" {
+          return "it is the result of " + f + at + ", which is in another package so its body is not checked here; wrap the call or copy the value before moving it across threads"
+        } else if a.kind == "g" {
+          return "it is passed to " + f + at + ", which is in another package (whose body is not checked here and whose package may hold a `Ptr` in top-level state or run caller-supplied code); move the handle into a `Mutex` before calling it, or wrap the operation in the same package"
+        } else {
+          return "it is passed to " + f + at + ", which is in another package so how it uses this value is not checked here; move it into a `Mutex` before calling it, pass a copy, or call a helper in the same package"
+        }
+      }
+      let why = uc_explain(tc, a.cal, a.kind, [a.cal.key + ":" + a.kind])
+      if a.kind == "w" {
+        "it is the result of " + f + at + (if why == "" { ", whose body does not prove it new" } else { ": " + why })
+      } else if a.kind == "g" {
+        "it is passed to " + f + at + ", which can store a pointer or an address made from it" + (if why == "" { "" } else { ": " + f + " " + why })
+      } else {
+        "it is passed to " + f + at + (if why == "" { ", whose body does not prove that it lets go of it" } else { ", which " + why })
+      }
+    }
+  }
+}
+
+///|
+/// The parameter of a C function that keeps `kind` of `cal` from holding, `""`
+/// for another reason.
+fn uc_c_param(tc : TypeChecker, cal : UcCallee, kind : String) -> String {
+  if cal.ip is Some(_) { return "" }
+  match tc.fn_facts.c_params.get(cal.key + ":" + kind) { Some(c) => c; None => "" }
+}
+
+///|
+fn uc_note_c(tc : TypeChecker, name : String, c_param : String, via : Option[(UcCallee, String)]) -> Unit {
+  let c = match via { Some((cal, kind)) => uc_c_param(tc, cal, kind); None => c_param }
+  if c != "" { tc.fn_facts.c_params.set(name, c) }
+}
+
+fn uc_can_stash_unsafe(tc : TypeChecker, t : Ty, visiting : Array[String]) -> Bool {
+  match t {
+    TInt | TInt64 | TUInt | TUInt64 | TDouble | TFloat | TBool | TByte | TInt8 | TChar | TString | TStrView
+    | TImmBytes | TImmBytesView | TUnit | TWorld | TNever => false
+    TImmArray(e) | TOption(e) => uc_can_stash_unsafe(tc, e, visiting)
+    TResult(a, b) => uc_can_stash_unsafe(tc, a, visiting) || uc_can_stash_unsafe(tc, b, visiting)
+    TTuple(es) => { for e in es { if uc_can_stash_unsafe(tc, e, visiting) { return true } }; false }
+    TStruct(name, args) => {
+      let key = ty_to_string(t)
+      if str_arr_contains(visiting, key) { return false } else if visiting.length() > 64 { return true }
+      visiting.push(key)
+      match tc_lookup_struct_info(tc, name) {
+        Some(si) => {
+          let subst = make_subst(si.decl.type_params, args)
+          for i in 0..<si.field_tys.length() { if si.field_muts[i] || uc_can_stash_unsafe(tc, subst_ty(si.field_tys[i], subst), visiting) { return true } }
+          false
+        }
+        None => true
+      }
+    }
+    TEnum(name, args) => {
+      let key = ty_to_string(t)
+      if str_arr_contains(visiting, key) { return false } else if visiting.length() > 64 { return true }
+      visiting.push(key)
+      match tc_lookup_enum_info_qualified(tc, name) {
+        Some(ei) => {
+          let subst = make_subst(ei.decl.type_params, args)
+          for v in ei.variants { for ft in v.field_tys { if uc_can_stash_unsafe(tc, subst_ty(ft, subst), visiting) { return true } } }
+          false
+        }
+        None => true
+      }
+    }
+    _ => true
+  }
+}
+
+///|
+/// Whether no top-level `let` of the package, or of any it uses, has a place a
+/// `Ptr` could be written to: then no function without open caller-supplied code
+/// can store a `Ptr` in top-level state (`*:g`).
+fn uc_pkg_quiet(tc : TypeChecker) -> Bool {
+  if tc.fn_facts.quiet == 0 {
+    let mut quiet = true
+    let has_unsafe = !tc.fn_facts.pkg_forbid_unsafe
+    for n in tc.consts.keys() {
+      match tc.consts.get(n) {
+        Some(t) if (if has_unsafe { uc_can_stash_unsafe(tc, t, []) } else { uc_takes_ptr(tc, t) }) => { quiet = false; break }
+        _ => ()
+      }
+    }
+    if quiet {
+      for n in tc.imported_pkgs.keys() {
+        match tc.imported_pkgs.get(n) {
+          Some(ip) if !(if ip.tc.from_stub { ip.tc.stub_fresh.contains(EVERY_FN + ":g") } else { uc_pkg_quiet(ip.tc) }) => { quiet = false; break }
+          _ => ()
+        }
+      }
+    }
+    tc.fn_facts.quiet = if quiet { 1 } else { 2 }
+  }
+  tc.fn_facts.quiet == 1
+}
+
+///|
+/// Whether `fi` can run code its caller chose other than through the function
+/// values it is given: a trait method of a type parameter or of a `dyn`, or a
+/// conversion.
+fn uc_brings_code(tc : TypeChecker, fi : FnInfo) -> Bool {
+  for p in fi.decl.params { if p.is_into { return true } }
+  for t in fi.param_tys { if uc_ty_open(tc, t, []) { return true } }
+  false
+}
+
+///|
+fn uc_tys_open(tc : TypeChecker, ts : Array[Ty], visiting : Array[String]) -> Bool {
+  for t in ts { if uc_ty_open(tc, t, visiting) { return true } }
+  false
+}
+
+///|
+fn uc_ty_open(tc : TypeChecker, t : Ty, visiting : Array[String]) -> Bool {
+  match t {
+    TDynTrait(_) | TParam(_) | TError => true
+    TArray(e) | TFixedArray(e) | TImmArray(e) | TOption(e) | TChannel(e) | TMutex(e) | TStrong(e) | TWeak(e) => uc_ty_open(tc, e, visiting)
+    TResult(a, b) | TMap(a, b) => uc_ty_open(tc, a, visiting) || uc_ty_open(tc, b, visiting)
+    TTuple(es) => uc_tys_open(tc, es, visiting)
+    TFn(ps, r) => uc_tys_open(tc, ps, visiting) || uc_ty_open(tc, r, visiting)
+    TStruct(name, args) | TEnum(name, args) => {
+      if uc_tys_open(tc, args, visiting) { return true }
+      match tc.fn_facts.open.get(name) { Some(b) => return b; None => () }
+      if str_arr_contains(visiting, name) { return false }
+      let outer = visiting.length() == 0
+      let b = uc_named_open(tc, t, name, args, visiting)
+      if outer && args.length() == 0 { tc.fn_facts.open.set(name, b) }
+      b
+    }
+    _ => false
+  }
+}
+
+///|
+fn uc_named_open(tc : TypeChecker, t : Ty, name : String, args : Array[Ty], visiting : Array[String]) -> Bool {
+  visiting.push(name)
+  if t is TStruct(_, _) {
+    match tc_lookup_struct_info(tc, name) {
+      Some(si) => {
+        let subst = make_subst(si.decl.type_params, args)
+        for ft in si.field_tys { if uc_ty_open(tc, subst_ty(ft, subst), visiting) { return true } }
+        false
+      }
+      None => true
+    }
+  } else {
+    match tc_lookup_enum_info_qualified(tc, name) {
+      Some(ei) => {
+        let subst = make_subst(ei.decl.type_params, args)
+        for v in ei.variants { for ft in v.field_tys { if uc_ty_open(tc, subst_ty(ft, subst), visiting) { return true } } }
+        false
+      }
+      None => true
+    }
+  }
+}

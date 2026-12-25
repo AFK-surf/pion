@@ -98,6 +98,37 @@ This spec is the **single source of truth** shared by `runtime/`, `vendor/qbe/`,
      - Capturing a non-`Send` variable in `spawn` or sending a non-`Send` value over `Channel[T]` is a compile-time error (`E_NOT_SEND`).
      - A `let` without a type is judged by the type its later uses give it (`let xs = []; xs.push(v)`, `let mut x = Ok(1); x = Err(e)`), from the `let` on, as if that type were written there:
        whether it may cross a thread, is uniquely owned, or may leave or enter a lock callback does not depend on writing the type.
+     - **Unique ownership after a call.** A local `x` passed to a function or method (as an argument or as the receiver) is still uniquely owned afterwards only when the body proves it, and a call is never judged more leniently than its body written in place:
+       the callee must not keep `x` or a non-`Send` part of it (a top-level or `#thread_local` `let`, another parameter, a closure that is kept), must not return it, and must not put a value into it that something else may reach.
+       What is not proved counts as shared: function values, a value holding one passed to a call, `dyn Trait` and trait methods, functions that call each other, bodied `extern "C" fn`s, parameters after the 63rd, and functions in another package.
+       Bodies of other packages are not inspected: only what the signature settles, the package-level `// @pion-fact * g` header (the package and its imports have no top-level `let` that can hold a `Ptr`, nor any mutable or `Ptr`-bearing top-level `let` unless `#![forbid_unsafe]` is set, for calls without open caller-supplied code), or `// @pion-fresh` for a fresh return value, holds.
+       Calls that prove it leave `x` uniquely owned in structs, containers and methods alike within the same package.
+       The body is looked at only when `x` later reaches a thread boundary, for the function as it was resolved at the call.
+       - A **handle** is a `Ptr`, or an immutable `struct` whose fields are `Ptr` or `Send`, at least one being a `Ptr`: the object behind it belongs to C.
+         Its `Ptr` field may be passed to an `extern "C" fn` and compared or tested for null, in place or in a function, without giving up unique ownership.
+         C may answer with a pointer that shares the object's state (a statement of a database), so a call given a handle must also leave no place where a pointer made from it could stay.
+         None of these may be able to hold a `Ptr`: the result;
+         anything the callee can write to through a parameter, the receiver included (another parameter that holds a `Ptr` counts);
+         what a callback parameter is given, and what it returns to be written to;
+         a top-level or `#thread_local` `let` that the callee, or anything it calls, can write to (reading one, or taking a handle out of one to use it, does not count).
+         `Ptr`, function values, `dyn Trait`, an unconstrained type parameter, `Strong`, `Weak`, `Scope` and every type containing one of them can hold a `Ptr`; `World` cannot.
+       - The result of a call is uniquely owned when the body only returns new values, for methods with a non-`Send` receiver, through `Result` and `Option` taken apart with `match` or `?`, and through functions that hand on such a result.
+         A free function that makes a handle from a handle (`fn accept(l : Listener) -> Conn`) returns a uniquely owned one unless the result contains the argument or its `Ptr`;
+         the method form (`db.prepare()`) does not.
+       - The address of a `Bytes` or an array (`bytes_data_ptr`, `array_data_ptr`, `fixed_array_data_ptr`) given to an `extern "C" fn` counts as kept by C.
+       - The error says where the value may be reachable from: the result, the parameter, the top-level `let` or the parameter of the C function, with the calls that lead to it.
+       - **What the author of a handle type answers for**, since the compiler does not see into C: C does not keep the pointer for a callback or a thread of its own;
+         it does not return the same object twice as if it were new;
+         a callback that C runs does not wrap the pointer in a second handle;
+         and handles made from one another that share state are not used from two threads.
+         `c_fn_ptr(cb)` given to C is not taken for a call of `cb`.
+       - **A handle that must stay on its thread** says so with a field that never crosses one: `struct Stmt { p : Ptr; db : Strong[Db] }` keeps the database alive as well, and `struct Stmt { p : Ptr; stay : Weak[Int] }`, built with `stay: Weak::empty()`, holds nothing.
+         `Mutex::new`, `Channel::send`, `spawn` and `move` parameters then refuse it, inside other types too.
+       - **Declare a C handle as `Ptr`, not as an integer.** An `Int64` that holds an address is `Send` like any number, and nothing here applies to it.
+       - **Known to be unsafe**, accepted today although two threads can end up with one object:
+         a function that makes a buffer whose address C keeps, called with only new values, `Send` values or handles (`fn make() -> Bytes { let b = Bytes::new(8); ignore(c_keep(bytes_data_ptr(b))); b }` and then `Mutex::new(make())`);
+         the address of a buffer kept in Pion data by such a function (`fn make() -> (Bytes, Ptr) { let b = Bytes::new(8); (b, bytes_data_ptr(b)) }`, then `let (b, p) = make()` and `Mutex::new(move b)` while `p` stays in use);
+         and, more generally, a direct call of a function or method whose receiver and arguments are all new or `Send`, or of a free function given handles besides: its result counts as new without a look at its body.
      - **Mutable top-level `!Send` globals across threads**: accessing a mutable or escaping `!Send` top-level `let` binding from `spawn` — whether directly,
        through a helper function/method/trait `impl` (including custom `Eq` `==`/`!=` and omitted default-parameter expressions), via a top-level function value (`spawn(s, work)`),
        via a local or top-level closure (even with `move`), or across packages (persisted in `.pionsig` and `.pionstub` via `// @pion-mut-global <key>`) — or shipping a `!Send` value/closure retaining such access over `Channel::send` or `Mutex::new`,
@@ -4716,15 +4747,16 @@ A self-contained, offline quick reference for agents writing Pion, compiled into
     Only when a package's `const` initializers actually require function-body dependency analysis (`summarize_file_sigs_try_lite` returns `None`) does Tier 2 lazily materialize full per-function `#fdep` signatures in `.fsig` alongside `.fsigh` (`sha256(.fsig)`, or `sha256(.sig)` for non-lite units).
     In a package of two or more units, `.peff` holds the unit's type-checked PIR release effects (`#feff` rows of its genuinely checked non-generic, non-placeholder function bodies that the syntactic `#feff` summary would accept, with their exact same-package callees), behind a `peff3` header binding the compiler fingerprint, package, unit index and path, source hash and the declaration-environment `sigs_hash`, and closed by a SHA-256 of the body;
     each effect row must be in the canonical `#feff` encoding with a unique key, unique `name` or `Type::name` callee keys, at most 12 written fields and no `F`/`E`/`C` flag or noescape mask;
-    `#fact` rows, then `#asked` rows, each kind strictly increasing by function key, hold what the checks behind `E_VERIFY_ALIASING` read from function bodies (below);
+    `#fact` rows, then `#asked` rows, each kind strictly increasing by function key, hold what the checks behind `E_VERIFY_ALIASING` and unique ownership after a call (§1) read from function bodies (below);
     an optional single `#mg B`, `#mg D` or `#mg BD` row records a checked thread boundary (`spawn`, `Channel.send`, `Mutex.new`, `Mutex.set` or `Mutex.unlock`), a declaration always in class 2, or both.
     A final optional suffix of `// @pion-mut-global <name>` rows lists strictly increasing identifiers of private lookup candidates written or escaped in this unit alone.
     A `.peff` record that fails any check is ignored and recomputed by checking that unit.
     The union of the suffixes determines private table ownership, and the digest covers the distribution across files even when several units write the same table.
     The diagnostic `#mg` row affects neither function effects nor object keys.
     What a check needs to know of a function's body it asks when it needs it, one fact at a time: whether the result is fresh (`r=2`;
-    `1` is good enough to be stored behind a lock, `0` not proved), whether the call keeps no reference to parameter `n` (`k`), returns none (`a`) and puts nothing reachable elsewhere into it (`i`), whether a `#verify` function reaches only such functions (`p`).
-    `#fact <fn>|r=2|k=?1|a=?1|i=?1|p=?|r<g:r,h:k0;k1<h:a2` answers it in the unit of the function, one digit per parameter, `?` or a missing digit where nobody asked;
+    `1` is good enough to be stored behind a lock, `0` not proved), whether the call keeps no reference to parameter `n` (`k`), returns none (`a`) and puts nothing reachable elsewhere into it (`i`), whether a `#verify` function reaches only such functions (`p`);
+    for unique ownership after a call (§1), whether the function writes no pointer it was given to a top-level `let` (`g`), also turns no `Ptr` into a number (`n`), returns a new value (`w`) and lets go of parameter `n` in all three ways at once (`u`), which unlike `k`, `a` and `i` follows `Send` parts, `match` and methods.
+    `#fact <fn>|r=2|k=?1|a=?1|i=?1|p=?|g=?|n=?|w=?|u=?1|r<g:r,h:k0;k1<h:a2` answers it in the unit of the function, one digit per parameter, `?` or a missing digit where nobody asked;
     its last field lists for each answered kind the facts the answer rests on, a proved one on proved ones and one not proved on ones not proved.
     `#asked <fn>|r=2` records in the asking unit an answer about a function of another unit that its check read, or that one of its own answers read without resting on it.
     Functions that call each other start from "not proved" and are evaluated again while an answer they read turns to proved, so the answers do not depend on the order of the questions.

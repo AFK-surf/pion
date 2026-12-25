@@ -3057,7 +3057,7 @@ fn check_move_arg(tc : TypeChecker, env : Env, e : Expr, p : Param, formal : Ty,
   // The callee may run a function parameter on several threads, so owning its
   // captures is not enough: they must all be `Send`.
   let is_fn = formal is TFn(_, _)
-  if env.last_expr_send_clo || (!is_fn && env.last_expr_fresh) { return }
+  if env.last_expr_send_clo || (!is_fn && uc_settle_expr(tc, env)) { return }
   tc_err(
     tc,
     expr_span(e),
@@ -5137,6 +5137,7 @@ fn make_default_arg_env(
     last_expr_weak: false,
     children_weak: false,
     pat_bind_weak: false,
+    uc: None,
     branch_depth: 0,
     uniq_repeat_depth: 0,
     loop_preserved_unique: Map([]),
@@ -10863,10 +10864,24 @@ fn expr_is_known_pure_send(tc : TypeChecker, env : Env, e : Expr) -> Bool {
 }
 
 ///|
-fn uniq_snapshot_active(env : Env) -> Option[(Array[VarBinding], Array[Bool])] {
+/// The unique bindings before a branch, which of them some branch gave up, and
+/// what is to be asked for them: at the start, and in any branch.
+struct UniqSnap {
+  bs : Array[VarBinding]
+  slots : Array[Int]
+  inv : Array[Bool]
+  asks : Array[Option[Array[UniqAsk]]]
+  all : Array[Option[Array[UniqAsk]]]
+}
+
+///|
+fn uniq_snapshot_active(env : Env) -> Option[UniqSnap] {
   if !env.track_unique { return None }
   let bs : Array[VarBinding] = []
   let inv : Array[Bool] = []
+  let has_ut = match env.uc { Some(ut) => ut.asks.length() > 0; None => false }
+  let slots : Array[Int] = []
+  let asks : Array[Option[Array[UniqAsk]]] = []
   let binds = env.sc.binds
   let mut si = 0
   while si < binds.length() {
@@ -10874,22 +10889,57 @@ fn uniq_snapshot_active(env : Env) -> Option[(Array[VarBinding], Array[Bool])] {
     if b.is_unique {
       bs.push(b)
       inv.push(false)
+      slots.push(si)
+      if has_ut {
+        asks.push(match env.uc { Some(ut) => ut.asks.get(si); None => None })
+      }
     }
     si = si + 1
   }
-  if bs.length() == 0 { None } else { Some((bs, inv)) }
+  if bs.length() == 0 {
+    None
+  } else {
+    Some(UniqSnap::{ bs: bs, slots: slots, inv: inv, asks: asks, all: if has_ut { asks.copy() } else { [] } })
+  }
 }
 
 ///|
-fn uniq_branch_record_and_restore(snapshot : Option[(Array[VarBinding], Array[Bool])], restore : Bool) -> Unit {
-  let (bs, inv) = match snapshot {
+fn uniq_branch_record_and_restore(env : Env, snapshot : Option[UniqSnap], restore : Bool) -> Unit {
+  let s = match snapshot {
     Some(value) => value
     None => return
   }
+  let (bs, inv) = (s.bs, s.inv)
+  let ut_opt = match env.uc { Some(ut) if ut.asks.length() > 0 => Some(ut); _ => None }
   let mut i = 0
   while i < bs.length() {
     if !bs[i].is_unique {
       inv[i] = true
+    }
+    match ut_opt {
+      Some(ut) => {
+        let slot = s.slots[i]
+        match ut.asks.get(slot) {
+          Some(now) => {
+            let base = if i < s.asks.length() { s.asks[i] } else { None }
+            let base_len = match base { Some(xs) => xs.length(); None => 0 }
+            if now.length() != base_len {
+              while s.all.length() < bs.length() { s.all.push(None) }
+              let all = match s.all[i] { Some(xs) => xs.copy(); None => [] }
+              for a in now { if !uc_asked(all, a) { all.push(a) } }
+              s.all[i] = Some(all)
+              if restore {
+                match base {
+                  Some(xs) => ut.asks.set(slot, xs)
+                  None => ut.asks.remove(slot)
+                }
+              }
+            }
+          }
+          None => ()
+        }
+      }
+      None => ()
     }
     if restore {
       bs[i].is_unique = true
@@ -10899,15 +10949,24 @@ fn uniq_branch_record_and_restore(snapshot : Option[(Array[VarBinding], Array[Bo
 }
 
 ///|
-fn uniq_branch_commit(snapshot : Option[(Array[VarBinding], Array[Bool])]) -> Unit {
-  let (bs, inv) = match snapshot {
+fn uniq_branch_commit(env : Env, snapshot : Option[UniqSnap]) -> Unit {
+  let s = match snapshot {
     Some(value) => value
     None => return
   }
+  let (bs, inv) = (s.bs, s.inv)
+  let has_all = s.all.length() > 0 && env.uc is Some(_)
   let mut i = 0
   while i < bs.length() {
     if inv[i] {
       bs[i].is_unique = false
+    }
+    if has_all && i < s.all.length() {
+      let base_len = if i < s.asks.length() { match s.asks[i] { Some(xs) => xs.length(); None => 0 } } else { 0 }
+      match s.all[i] {
+        Some(xs) if xs.length() != base_len => uc_track(env).asks.set(s.slots[i], xs)
+        _ => ()
+      }
     }
     i = i + 1
   }
@@ -10925,6 +10984,15 @@ fn uniq_save_ident(env : Env, e : Expr) -> (String, Bool) {
         None => ("", false)
       }
     _ => ("", false)
+  }
+}
+
+///|
+/// A side of `==`: a local, or the `Ptr` of a handle.
+fn uniq_save_eq(tc : TypeChecker, env : Env, e : Expr) -> (String, Bool) {
+  match e {
+    EField(x, _, _) if uc_arg_name(tc, env, e) != "" => uniq_save_ident(env, x)
+    _ => uniq_save_ident(env, e)
   }
 }
 
@@ -10949,7 +11017,8 @@ fn uniq_invalidate_place(env : Env, e : Expr) -> Unit {
 /// The value just checked was stored into `place`.
 fn uniq_note_stored(env : Env, place : Expr) -> Unit {
   if !env.track_unique { return }
-  if !env.last_expr_fresh { uniq_invalidate_place(env, place) }
+  let has_asks = match env.uc { Some(ut) => ut.last_asks is Some(_); None => false }
+  if !env.last_expr_fresh || has_asks { uniq_invalidate_place(env, place) }
   if env.last_expr_weak {
     match env_lookup(env, alias_borrow_root(place)) {
       Some(b) => b.is_weak = true
@@ -10961,7 +11030,11 @@ fn uniq_note_stored(env : Env, place : Expr) -> Unit {
 ///|
 /// The local a place starts at, and whether it is unique now.
 fn uniq_save_root(env : Env, e : Expr, root : String) -> (String, Bool) {
-  if !env.track_verify_alias { return uniq_save_ident(env, e) }
+  if !env.track_verify_alias {
+    let mut x = e
+    while x is EField(inner, _, _) { x = inner }
+    return uniq_save_ident(env, x)
+  }
   match env_lookup(env, root) {
     Some(b) => (root, b.is_unique)
     None => (root, false)
@@ -11036,6 +11109,9 @@ fn uniq_method_preserves_recv(
   ret_ty : Ty,
   last_arg_fresh : Bool,
   last_arg_pure_send_clo : Bool,
+  b : VarBinding,
+  line : Int,
+  m_cal : Option[UcCallee],
 ) -> Bool {
   // Fail-closed: only built-in runtime methods (exact names handled by check_method_call)
   // that execute zero user code (no user traits/callbacks) and cannot alias the receiver
@@ -11126,18 +11202,11 @@ fn uniq_method_preserves_recv(
     }
     _ => ()
   }
-  // Opaque immutable-Ptr OS/FFI handles (no mutable fields, no RC buffers) called with pure-Send args.
-  if !uniq_ty_is_opaque_ptr_handle(tc, rty) || !ty_is_pure_immut_send(tc, ret_ty) {
-    return false
+  if ty_is_pure_immut_send(tc, rty) { return false }
+  match m_cal {
+    Some(cal) => uc_keeps(tc, env, b, cal, 0, line)
+    None => uc_lose(env, b, "its method `" + mname + "` is called, whose body is not known here")
   }
-  let mut i = 0
-  while i < args.length() {
-    if !expr_is_known_pure_send(tc, env, args[i]) {
-      return false
-    }
-    i = i + 1
-  }
-  true
 }
 
 ///|
@@ -12391,7 +12460,7 @@ fn fn_returns_verify_fresh(tc : TypeChecker, name : String) -> Bool {
 fn fn_body_returns_fresh(tc : TypeChecker, info : FnInfo) -> Bool {
   let params = fn_known_param_tys(info)
   ((ty_is_flat_verify_unique(tc, info.ret_ty) && flat_body_returns_fresh(tc, info.decl, params, info.ret_ty)) ||
-    agg_fn_returns_fresh(tc, info.decl, params, info.ret_ty)) && !fn_hides_callee(tc, info.decl)
+    agg_fn_returns_fresh(tc, info.decl, params, info.ret_ty, None, uc_note_new())) && !fn_hides_callee(tc, info.decl)
 }
 
 ///|
@@ -12490,7 +12559,6 @@ fn uniq_call_preserves_arg(
   arg_idx : Int,
   arg_ty : Ty,
   ret_ty : Ty,
-  strict~ : Bool = false,
 ) -> Bool {
   match callee {
     EIdent(cname, _) if env_lookup(env, cname) is None =>
@@ -12507,44 +12575,15 @@ fn uniq_call_preserves_arg(
       }
     _ => ()
   }
-  if strict {
-    match callee {
-      EIdent(n, _) if env_lookup(env, n) is Some(_) || tc.fns.contains(n) || tc.extern_fns.contains(n) ||
-        tc.consts.contains(n) => return false
-      _ => ()
-    }
-  }
   match callee {
-    EIdent(cname, _) =>
-      if cname == "fs_write_bytes" ||
-        cname == "fs_write_atomic_bytes" ||
-        cname == "bytes_copy_to_ptr" ||
-        cname == "simd_dot_i8_bytes" ||
-        cname == "simd_matvec_i8_bytes_f32" ||
-        cname == "simd_crc32_ieee_bytes" ||
-        cname == "simd_crc32_ieee_imm_bytes" ||
-        cname == "simd_crc32c_bytes" ||
-        cname == "simd_crc32c_imm_bytes" ||
-        cname == "simd_find_byte_bytes" ||
-        cname == "simd_find_byte_str" ||
-        cname == "simd_find_any2_bytes" ||
-        cname == "simd_find_any2_str" ||
-        cname == "simd_find_any3_bytes" ||
-        cname == "simd_find_any3_str" ||
-        cname == "simd_find_any4_bytes" ||
-        cname == "simd_find_any4_str" ||
-        cname == "simd_find_ascii_special2_bytes" ||
-        cname == "simd_find_ascii_special2_str" ||
-        cname == "simd_find_bytes" ||
-        cname == "simd_find_str" ||
-        rt_prim_takes_byte_ranges(cname) ||
-        cname == "physical_equal" ||
-        cname == "ignore" {
-        return true
-      }
+    EIdent(n, _) => {
+      if env_lookup(env, n) is Some(_) || tc.fns.contains(n) || tc.extern_fns.contains(n) || tc.consts.contains(n) { return false }
+      if uc_builtin_borrows(n) { return true }
+    }
     _ => ()
   }
-  if !uniq_ty_is_opaque_ptr_handle(tc, arg_ty) {
+  // Of what is called, only built-in functions are judged by their types.
+  if !uniq_ty_is_opaque_ptr_handle(tc, arg_ty) || !(uc_site(tc, env, callee) is UsBuiltin(_)) {
     return false
   }
   let ret_ok = ty_is_pure_immut_send(tc, ret_ty) ||
@@ -12656,7 +12695,6 @@ fn uniq_call_returns_fresh(
   if ret_is_fn {
     return false
   }
-  let ret_s = ty_to_string(ret_ty)
   let mut i = 0
   while i < args.length() {
     let a = match args[i] {
@@ -12668,8 +12706,7 @@ fn uniq_call_returns_fresh(
         EIdent(an, _) =>
           match env_lookup(env, an) {
             Some(b) => {
-              let bs = ty_to_string(b.ty)
-              if !uniq_ty_is_opaque_ptr_handle(tc, b.ty) || ret_s.contains(bs) {
+              if !uniq_ty_is_opaque_ptr_handle(tc, b.ty) || !uc_result_apart(tc, env, callee, args, i, b.ty, ret_ty) {
                 return false
               }
             }
@@ -12802,16 +12839,31 @@ fn check_expr_slow(
   let mut u_saved_r_u = false
   let mut u_call_idxs : Option[Array[Int]] = None
   let u_parent_children_fresh = env.children_all_fresh
+  let mut u_uc_pushed = false
   let u_parent_weak = env.children_weak
   // What only the rules for threads take for unowned.
   let mut u_weak = false
   if env.track_unique {
     env.children_all_fresh = true
+    match env.uc {
+      Some(ut) if ut.has_asks => {
+        ut.expr_stack.push(ut.children_asks)
+        ut.children_asks = None
+        u_uc_pushed = true
+      }
+      _ => ()
+    }
     env.children_weak = false
+    match expr {
+      ECall(_, _, _) | EMethodCall(_, _, _, _) | ESpawn(_, _, _) => tc.uniq_lost = None
+      _ => ()
+    }
     match expr {
       EMove(EIdent(mn, _), _) =>
         match env_lookup(env, mn) {
           Some(mb) => {
+            uc_settle(tc, env, mb)
+            if !mb.is_unique { tc.uniq_lost = uc_lost_of(env, mb) }
             u_weak = mb.is_weak
             u_move_was_u = mb.is_unique && mb.repeat_depth >= env.uniq_repeat_depth
             u_move_was_sc = mb.is_send_clo
@@ -12835,6 +12887,7 @@ fn check_expr_slow(
           match env_lookup(env, caps[ci].name) {
             Some(cb) => {
               cb.is_escaped = true
+              if caps[ci].is_moved { uc_settle(tc, env, cb) }
               let cap_send = !cb.is_mut && (is_send_ty(tc, cb.ty, []) || cb.is_send_clo)
               let cap_pure_send = !cb.is_mut && ty_is_pure_immut_send(tc, cb.ty)
               if !cap_pure_send {
@@ -12859,7 +12912,7 @@ fn check_expr_slow(
         }
       }
       EField(obj, _, _) => {
-        let (sn, su) = uniq_save_ident(env, obj)
+        let (sn, su) = uniq_save_root(env, obj, alias_borrow_root(obj))
         u_saved_name = sn
         u_saved_u = su
       }
@@ -12875,6 +12928,19 @@ fn check_expr_slow(
         if rn != "" && !uniq_exprs_mention_ident(args, rn) {
           u_saved_name = rn
           u_saved_u = pre
+        }
+        let mut mi = 0
+        while mi < args.length() {
+          let an = flat_direct_arg_name(args[mi])
+          if an != "" {
+            match env_lookup(env, an) {
+              Some(ab) if ab.is_unique && !ty_is_pure_immut_send(tc, ab.ty) &&
+                uc_arg_once(args, mi, an) && !uniq_expr_mentions_ident(obj, an) =>
+                match u_call_idxs { Some(idxs) => idxs.push(mi); None => u_call_idxs = Some([mi]) }
+              _ => ()
+            }
+          }
+          mi = mi + 1
         }
         if mname == "blit_to" && args.length() >= 1 {
           let dst_arg = match args[0] { ENamedArg(_, _, x, _) => x; x => x }
@@ -12896,40 +12962,39 @@ fn check_expr_slow(
       ECall(callee, args, _) => {
         let mut ai = 0
         while ai < args.length() {
-          let an = flat_direct_arg_name(args[ai])
-          if an != "" && !uniq_expr_mentions_ident(callee, an) {
-            let mut dup = false
-            let mut aj = 0
-            while aj < args.length() {
-              if aj != ai && uniq_expr_mentions_ident(args[aj], an) {
-                dup = true
-                break
-              }
-              aj = aj + 1
-            }
-            if !dup {
-              match env_lookup(env, an) {
-                Some(ab) =>
-                  if ab.is_unique {
-                    // The original ECall retains the names at these indices.
-                    match u_call_idxs {
-                      Some(idxs) => idxs.push(ai)
-                      None => u_call_idxs = Some([ai])
-                    }
+          let an = uc_arg_name(tc, env, args[ai])
+          if an != "" {
+            match env_lookup(env, an) {
+              Some(ab) if ab.is_unique && !ty_is_pure_immut_send(tc, ab.ty) && !uniq_expr_mentions_ident(callee, an) => {
+                let mut dup = false
+                let mut aj = 0
+                while aj < args.length() {
+                  if aj != ai && uniq_expr_mentions_ident(args[aj], an) {
+                    dup = true
+                    break
                   }
-                None => ()
+                  aj = aj + 1
+                }
+                if !dup {
+                  // The original ECall retains the names at these indices.
+                  match u_call_idxs {
+                    Some(idxs) => idxs.push(ai)
+                    None => u_call_idxs = Some([ai])
+                  }
+                }
               }
+              _ => ()
             }
           }
           ai = ai + 1
         }
       }
       EBinary(op, l, r, _) if op == "==" || op == "!=" => {
-        let (ln, lu) = uniq_save_ident(env, l)
-        let (rn, ru) = uniq_save_ident(env, r)
+        let (ln, lu) = uniq_save_eq(tc, env, l)
+        let (rn, ru) = uniq_save_eq(tc, env, r)
         if ln.length() > 0 && !uniq_expr_mentions_ident(r, ln) {
           match env_lookup(env, ln) {
-            Some(lb) if uniq_ty_builtin_eq(lb.ty) => {
+            Some(lb) if l is EField(_, _, _) || uniq_ty_builtin_eq(lb.ty) => {
               u_saved_name = ln
               u_saved_u = lu
             }
@@ -12938,7 +13003,7 @@ fn check_expr_slow(
         }
         if rn.length() > 0 && !uniq_expr_mentions_ident(l, rn) {
           match env_lookup(env, rn) {
-            Some(rb) if uniq_ty_builtin_eq(rb.ty) => {
+            Some(rb) if r is EField(_, _, _) || uniq_ty_builtin_eq(rb.ty) => {
               u_saved_r_name = rn
               u_saved_r_u = ru
             }
@@ -12957,10 +13022,21 @@ fn check_expr_slow(
   let ty = if tc.scope_live { tc_check_scope_value(tc, expr, ty) } else { ty }
   if env.track_unique {
     let u_children_fresh = env.children_all_fresh
+    let u_children_asks = match env.uc { Some(ut) => ut.children_asks; None => None }
     let u_last_child_fresh = env.last_expr_fresh
+    let u_last_child_asks = match env.uc { Some(ut) => ut.last_asks; None => None }
     let u_last_child_pure_sc = env.last_expr_pure_send_clo
     env.last_expr_send_clo = false
     env.last_expr_pure_send_clo = false
+    match env.uc {
+      Some(ut) => {
+        ut.last_asks = None
+        if !(expr is ETry(_, _) || expr is ENamedArg(_, _, _, _) || expr is EBlock(_, _) || expr is EIf(_, _, _, _) || expr is EMatch(_, _, _)) {
+          ut.last_lost = None
+        }
+      }
+      None => ()
+    }
     let mut u_nullary = false
     match expr {
       EIdent(name, _) => {
@@ -12968,7 +13044,10 @@ fn check_expr_slow(
           Some(b) => {
             env.last_expr_send_clo = b.is_send_clo
             match env.region_st {
-              Some(st) => st.ident_unique = b.is_unique
+              Some(st) => {
+                uc_settle(tc, env, b)
+                st.ident_unique = b.is_unique
+              }
               None => ()
             }
             b.is_unique = false
@@ -13010,15 +13089,23 @@ fn check_expr_slow(
         env.last_expr_fresh = send_e
       }
       EMethodCall(_, mname, args, _) => {
+        let mut u_m_cal_done = !(env.uniq_last_recv_ty is TStruct(_, _) || env.uniq_last_recv_ty is TEnum(_, _))
+        let mut u_m_cal : Option[UcCallee] = None
         if u_saved_name.length() > 0 && u_saved_u {
           match env_lookup(env, u_saved_name) {
-            Some(rb) =>
+            Some(rb) => {
+              if !u_m_cal_done {
+                u_m_cal_done = true
+                u_m_cal = uc_method_at(tc, env, env.uniq_last_recv_ty, mname)
+              }
               if uniq_method_preserves_recv(
-                tc, env, env.uniq_last_recv_ty, mname, args, ty, u_last_child_fresh, u_last_child_pure_sc,
+                tc, env, env.uniq_last_recv_ty, mname, args, ty, u_last_child_fresh, u_last_child_pure_sc, rb, expr_span(expr).line, u_m_cal,
               ) {
                 rb.is_unique = true
-                if env.children_weak { rb.is_weak = true }
+                if u_last_child_fresh && u_last_child_asks is Some(_) { uc_bind_asks(env, rb, u_last_child_asks) }
+                if env.children_weak || (!rb.is_weak && u_m_cal is Some(_)) { rb.is_weak = true }
               }
+            }
             None => ()
           }
         }
@@ -13036,12 +13123,46 @@ fn check_expr_slow(
           mname == "get" || mname == "first" || mname == "last" || mname == "pop" ||
           mname == "remove" || mname == "swap_remove" || mname == "lock"
         let copy_m = method_copies_flat(env.uniq_last_recv_ty, mname)
+        match u_call_idxs {
+          Some(idxs) => {
+            if !u_m_cal_done {
+              u_m_cal_done = true
+              u_m_cal = uc_method_at(tc, env, env.uniq_last_recv_ty, mname)
+            }
+            match u_m_cal {
+              Some(cal) => {
+                for idx in idxs {
+                  match env_lookup(env, flat_direct_arg_name(args[idx])) {
+                    Some(ab) if !ty_is_pure_immut_send(tc, ab.ty) &&
+                      uc_keeps(tc, env, ab, cal, uc_slot(cal.fi.decl.params, 1, args, idx), expr_span(expr).line) => {
+                      ab.is_unique = true
+                      ab.is_weak = true
+                    }
+                    _ => ()
+                  }
+                }
+              }
+              None => ()
+            }
+          }
+          None => ()
+        }
         env.last_expr_fresh = if ty_is_pure_immut_send(tc, ty) {
           true
         } else if (mname == "replace" || (mname == "replace_with" && env.mutex_takes)) && env.uniq_last_recv_ty is TMutex(_) {
           // The value taken out has no other owner left, but its parts may alias each other.
           u_weak = true
           true
+        } else if !(u_children_fresh && !non_fresh_m) && ({
+          if !u_m_cal_done {
+            u_m_cal_done = true
+            u_m_cal = uc_method_at(tc, env, env.uniq_last_recv_ty, mname)
+          }
+          u_m_cal is Some(_)
+        }) {
+          // With nothing shared going in, nothing shared is taken to come out.
+          u_weak = true
+          match u_m_cal { Some(cal) => uc_defer_fresh(tc, env, cal, expr_span(expr).line); None => false }
         } else if non_fresh_m {
           false
         } else if copy_m {
@@ -13056,6 +13177,7 @@ fn check_expr_slow(
           flat_copy
         } else {
           u_weak = true
+          if u_children_fresh && u_children_asks is Some(_) { uc_track(env).last_asks = u_children_asks }
           u_children_fresh
         }
       }
@@ -13063,17 +13185,17 @@ fn check_expr_slow(
         match u_call_idxs {
           Some(idxs) => {
             for idx in idxs {
-              let name = flat_direct_arg_name(args[idx])
-              if name != "" {
-                match env_lookup(env, name) {
-                  Some(ab) if uniq_call_preserves_arg(tc, env, callee, args, idx, ab.ty, ty) => {
+              let direct_name = flat_direct_arg_name(args[idx])
+              let direct = direct_name != ""
+              match env_lookup(env, if direct { direct_name } else { uc_arg_name(tc, env, args[idx], only_unique=false) }) {
+                Some(ab) =>
+                  if direct && uniq_call_preserves_arg(tc, env, callee, args, idx, ab.ty, ty) {
                     ab.is_unique = true
-                    if env.track_verify_alias && !uniq_call_preserves_arg(tc, env, callee, args, idx, ab.ty, ty, strict=true) {
-                      ab.is_weak = true
-                    }
+                  } else if uc_call_keeps(tc, env, callee, args, idx, ab, ty, field=!direct) {
+                    ab.is_unique = true
+                    ab.is_weak = true
                   }
-                  _ => ()
-                }
+                None => ()
               }
             }
           }
@@ -13084,7 +13206,12 @@ fn check_expr_slow(
           _ => alias_constructor(tc, env, callee)
         }
         env.last_expr_fresh = if is_ctor_call {
-          ty_is_pure_immut_send(tc, ty) || u_children_fresh
+          if ty_is_pure_immut_send(tc, ty) {
+            true
+          } else {
+            if u_children_fresh && u_children_asks is Some(_) { uc_track(env).last_asks = u_children_asks }
+            u_children_fresh
+          }
         } else {
           let strict_fresh = uniq_call_returns_fresh(tc, env, callee, args, ty, u_children_fresh, strict=true)
           u_weak = env.track_verify_alias && !strict_fresh && !(match callee {
@@ -13095,8 +13222,15 @@ fn check_expr_slow(
             // Nothing of the arguments is left in the result.
             env.children_weak = false
             true
+          } else if uniq_call_returns_fresh(tc, env, callee, args, ty, u_children_fresh) {
+            if u_children_fresh && u_children_asks is Some(_) && !ty_is_pure_immut_send(tc, ty) &&
+              !uniq_call_returns_fresh(tc, env, callee, args, ty, false) {
+              uc_track(env).last_asks = u_children_asks
+            }
+            true
           } else {
-            uniq_call_returns_fresh(tc, env, callee, args, ty, u_children_fresh)
+            u_weak = true
+            uc_call_fresh(tc, env, callee)
           }
         }
       }
@@ -13119,13 +13253,20 @@ fn check_expr_slow(
         env.last_expr_fresh = u_clo_all_owned
       }
       EArrayLit(_, _) | ETuple(_, _) | EStructLit(_, _, _, _) | EDotVariant(_, _, _)
-      | EUnary(_, _, _) | EAs(_, _, _) | ETry(_, _) | ENamedArg(_, _, _, _) =>
-        env.last_expr_fresh = ty_is_pure_immut_send(tc, ty) || u_children_fresh
+      | EUnary(_, _, _) | EAs(_, _, _) | ETry(_, _) | ENamedArg(_, _, _, _) => {
+        if ty_is_pure_immut_send(tc, ty) {
+          env.last_expr_fresh = true
+        } else {
+          if u_children_fresh && u_children_asks is Some(_) { uc_track(env).last_asks = u_children_asks }
+          env.last_expr_fresh = u_children_fresh
+        }
+      }
       EMutArg(place, _) => {
         uniq_invalidate_place(env, place)
         env.last_expr_fresh = ty_is_pure_immut_send(tc, ty)
       }
-      EBlock(_, _) | EIf(_, _, _, _) | EMatch(_, _, _) => ()
+      EBlock(_, _) | EIf(_, _, _, _) | EMatch(_, _, _) =>
+        if u_last_child_asks is Some(_) { uc_track(env).last_asks = u_last_child_asks }
       EPath(q, m, _) => {
         let named = (ty is TFn(_, _)) && expr_is_named_thread_fn(tc, q, m)
         env.last_expr_send_clo = named
@@ -13139,6 +13280,13 @@ fn check_expr_slow(
       _ => env.last_expr_fresh = ty_is_pure_immut_send(tc, ty)
     }
     env.children_all_fresh = u_parent_children_fresh && env.last_expr_fresh
+    match env.uc {
+      Some(ut) if ut.has_asks => {
+        let parent_asks = if u_uc_pushed { ut.expr_stack.pop().unwrap_or(None) } else { None }
+        ut.children_asks = if env.children_all_fresh { uc_add_asks(parent_asks, ut.last_asks) } else { None }
+      }
+      _ => ()
+    }
     if env.track_verify_alias {
       env.last_expr_weak = (u_weak || (if expr is EBlock(_, _) || expr is EIf(_, _, _, _) || expr is EMatch(_, _, _) {
         env.last_expr_weak
