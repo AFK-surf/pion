@@ -712,27 +712,40 @@ def half(raw, total):
             sys.exit("client ended after %d of %d bytes" % (got, total))
         got = check(b, got)
 
-def pump(s, total, recv_total):
+def nwrite(sock):
+    if sys.platform != "darwin":
+        return -1
+    try:
+        return sock.getsockopt(socket.SOL_SOCKET, 0x1024)
+    except OSError:
+        return -1
+
+def pump(s, total, recv_total, info=None):
     sent = got = 0
-    while sent < total or got < recv_total:
-        moved = False
-        if got < recv_total:
-            try:
-                b = s.recv(65536)
-                if not b:
-                    sys.exit("client ended after %d of %d bytes" % (got, recv_total))
-                got = check(b, got)
-                moved = True
-            except (ssl.SSLWantReadError, ssl.SSLWantWriteError):
-                pass
-        if sent < total:
-            try:
-                sent += s.send(memoryview(piece)[sent % len(piece):][:16384])
-                moved = True
-            except (ssl.SSLWantReadError, ssl.SSLWantWriteError):
-                pass
-        if not moved and not any(select.select([s] if got < recv_total else [], [s] if sent < total else [], [], 30)):
-            sys.exit("stalled for 30 s: sent %d of %d, received %d of %d" % (sent, total, got, recv_total))
+    try:
+        while sent < total or got < recv_total:
+            moved = False
+            if got < recv_total:
+                try:
+                    b = s.recv(65536)
+                    if not b:
+                        sys.exit("client ended after %d of %d bytes" % (got, recv_total))
+                    got = check(b, got)
+                    moved = True
+                except (ssl.SSLWantReadError, ssl.SSLWantWriteError):
+                    pass
+            if sent < total:
+                try:
+                    sent += s.send(memoryview(piece)[sent % len(piece):][:16384])
+                    moved = True
+                except (ssl.SSLWantReadError, ssl.SSLWantWriteError):
+                    pass
+            if not moved and not any(select.select([s] if got < recv_total else [], [s] if sent < total else [], [], 30)):
+                sys.exit("stalled for 30 s: sent %d of %d, received %d of %d" % (sent, total, got, recv_total))
+    finally:
+        if info is not None:
+            info["sent"] = sent
+            info["got"] = got
 
 jobs = [("both", int(os.environ.get("DUPLEX_PIECES", "1024"))), ("half", 256), ("close", 1), ("close", 256)]
 if sys.platform == "darwin":
@@ -760,6 +773,7 @@ for mode, pieces, *how in jobs:
     t0 = time.monotonic()
     child = subprocess.Popen([exe, "duplex", str(srv.getsockname()[1]), mode, str(pieces)], env=env, stdin=subprocess.PIPE)
     lost = None
+    info = None
     try:
         raw = srv.accept()[0]
         raw.settimeout(30)
@@ -773,20 +787,27 @@ for mode, pieces, *how in jobs:
             elif how:
                 early(raw, child, mode, *how)
             else:
+                info = {"ver": "", "cipher": None, "sent": 0, "got": 0, "nwrite_pre": -1, "nwrite_post": -1, "unwrap": "before_unwrap"}
                 s = ctx.wrap_socket(raw, server_side=True)
                 settled(s)
+                info["ver"] = s.version()
+                info["cipher"] = s.cipher()
                 s.setblocking(False)
-                pump(s, total, total if mode == "both" else 0)
+                pump(s, total, total if mode == "both" else 0, info)
+                info["nwrite_pre"] = nwrite(s)
                 while True:  # sends close_notify; the client's is not waited for
                     try:
                         s.unwrap()
+                        info["unwrap"] = "ok"
                     except ssl.SSLWantWriteError:
                         if select.select([], [s], [], 30)[1]:
                             continue
+                        info["unwrap"] = "want_write_timeout"
                         sys.exit("no room for close_notify in 30 s")
                     except ssl.SSLWantReadError:
-                        pass
+                        info["unwrap"] = "want_read"
                     break
+                info["nwrite_post"] = nwrite(s)
                 s.close()
         except OSError as e:
             lost = e
@@ -794,6 +815,12 @@ for mode, pieces, *how in jobs:
             raw.close()
             child.stdin.close()
         if child.wait(timeout=60) or lost:
+            if info is not None:
+                print(
+                    "peer diag: %s py=%s ssl=%s ver=%s cipher=%s sent=%d got=%d nwrite_pre=%d nwrite_post=%d unwrap=%s lost=%r"
+                    % (what, sys.version.split()[0], ssl.OPENSSL_VERSION, info["ver"], info["cipher"],
+                       info["sent"], info["got"], info["nwrite_pre"], info["nwrite_post"], info["unwrap"], lost),
+                    flush=True)
             sys.exit("FAIL: std/tls duplex %s, %d bytes" % (what, total))
     finally:
         if child.poll() is None:

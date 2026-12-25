@@ -1244,7 +1244,11 @@ fn duplex_write(world : World, c : tls::TlsConn, piece : Bytes, pieces : Int) ->
 ///   late   as `early`, read only when the reset has long arrived.
 ///   cut    as `early`, without close_notify: the end must not look clean.
 ///   torn   as `cut`, with only half of the answer.
+extern "C" fn c_diag_enable() -> Unit = "tls_e2e_diag_enable"
+extern "C" fn c_diag_dump(code : Int) -> Unit = "tls_e2e_diag_dump"
+
 fn duplex(world : World, port : Int, mode : String, pieces : Int) -> Result[Unit, String] {
+  unsafe { c_diag_enable() }
   let cfg = tls::TlsConfig::{ ..tls::tls_config_default(), connect_timeout_ms: 10000, write_timeout_ms: 10000 }
   let fd = tcp_connect(world, "127.0.0.1", port)
   if fd < 0 {
@@ -1255,7 +1259,13 @@ fn duplex(world : World, port : Int, mode : String, pieces : Int) -> Result[Unit
   let t0 = clock_monotonic_us()
   let early = mode == "early" || mode == "late" || mode == "cut" || mode == "torn"
   if mode == "both" {
-    duplex_write(world, c, piece, pieces)?
+    match duplex_write(world, c, piece, pieces) {
+      Ok(_) => ()
+      Err(e) => {
+        unsafe { c_diag_dump(0) }
+        return Err(e)
+      }
+    }
   }
   if early {
     duplex_write(world, c, piece, 1)?
@@ -1284,18 +1294,35 @@ fn duplex(world : World, port : Int, mode : String, pieces : Int) -> Result[Unit
       return Err("torn: only " + got.to_string() + " bytes read")
     }
   } else {
-    duplex_read(world, c, piece, if early { 3 } else if mode == "half" { 1 } else { pieces })?
+    match duplex_read(world, c, piece, if early { 3 } else if mode == "half" { 1 } else { pieces }) {
+      Ok(_) => ()
+      Err(e) => {
+        unsafe { c_diag_dump(1) }
+        return Err(e)
+      }
+    }
   }
   match tls::tls_read_bytes_result(world, c, 64, 10000) {
     tls::TlsReadResult::Eof => if mode == "cut" || mode == "torn" {
+      unsafe { c_diag_dump(2) }
       return Err(mode + ": clean end of stream after a reset")
     }
     tls::TlsReadResult::Error(e) => if mode != "cut" && mode != "torn" {
+      unsafe { c_diag_dump(3) }
       return Err(mode + ": no clean end of stream: " + e)
     }
-    tls::TlsReadResult::Data(b) => return Err(mode + ": " + b.length().to_string() + " bytes after the last one")
-    tls::TlsReadResult::Timeout => return Err(mode + ": no end of stream for 10 s after the last byte")
-    tls::TlsReadResult::Woken => return Err(mode + ": read unexpectedly woken")
+    tls::TlsReadResult::Data(b) => {
+      unsafe { c_diag_dump(4) }
+      return Err(mode + ": " + b.length().to_string() + " bytes after the last one")
+    }
+    tls::TlsReadResult::Timeout => {
+      unsafe { c_diag_dump(5) }
+      return Err(mode + ": no end of stream for 10 s after the last byte")
+    }
+    tls::TlsReadResult::Woken => {
+      unsafe { c_diag_dump(6) }
+      return Err(mode + ": read unexpectedly woken")
+    }
   }
   if mode == "half" {
     duplex_write(world, c, piece, pieces)?

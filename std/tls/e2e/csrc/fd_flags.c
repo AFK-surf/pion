@@ -35,6 +35,16 @@ void pion_tls_test_close_limits(int32_t stall_ms, int32_t max_waiting, int32_t a
 void tls_e2e_close_limits(int32_t stall_ms, int32_t max_waiting, int32_t answer_ms) {
   pion_tls_test_close_limits(stall_ms, max_waiting, answer_ms);
 }
+
+/* Opt-in per-process diagnostics dumped only when `duplex` fails. */
+void pion_tls_test_diag_enable(void);
+void pion_tls_test_diag_dump(int32_t code);
+void tls_e2e_diag_enable(void) {
+  pion_tls_test_diag_enable();
+}
+void tls_e2e_diag_dump(int32_t code) {
+  pion_tls_test_diag_dump(code);
+}
 #else
 int32_t tls_e2e_close_limit(int32_t ms) {
   (void)ms;
@@ -45,5 +55,10 @@ void tls_e2e_close_limits(int32_t stall_ms, int32_t max_waiting, int32_t answer_
   (void)stall_ms;
   (void)max_waiting;
   (void)answer_ms;
+}
+
+void tls_e2e_diag_enable(void) {}
+void tls_e2e_diag_dump(int32_t code) {
+  (void)code;
 }
 #endif
