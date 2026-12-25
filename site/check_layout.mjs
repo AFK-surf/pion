@@ -294,9 +294,11 @@ const moves = async () => {
   await p.size(1440);
   await p.open('?lang=en');
   const said = "[...document.querySelectorAll('.lane b')].map((b) => b.textContent).join()";
-  const end = await p.ev(said);
+  // (as the page is served: the race may be seen, and run, as soon as the page opens)
+  const end = await p.ev("fetch(location.href).then((r) => r.text()).then((t) => [...new DOMParser().parseFromString(t, 'text/html').querySelectorAll('.lane b')].map((b) => b.textContent).join())");
   await p.ev("document.getElementById('race').scrollIntoView({ block: 'center', behavior: 'instant' })");
   await p.until(`${said} !== ${JSON.stringify(end)}`, 'the race does not start when it is seen');
+  await p.ev("document.getElementById('race-again').click()");
   const t0 = Date.now();
   await p.until(`${said} === ${JSON.stringify(end)}`, 'the race does not end on its measured times');
   const longest = Math.max(...JSON.parse(await p.ev("document.getElementById('race').dataset.race")));
