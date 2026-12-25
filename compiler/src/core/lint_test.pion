@@ -2017,3 +2017,43 @@ test "lint wrap unsafe merges nested sites and parenthesizes brace heads" {
   let (none, _) = lint_wrap_unsafe(strict.pkg, strict.tc, Map([(path, fixed)]))
   assert_eq(none.length(), 0)
 }
+
+///|
+test "lint wrap unsafe skips verify bodies by site and names the operation" {
+  let path = "sites.pion"
+  let src =
+    #|unsafe fn raw(x : Int) -> Int { x }
+    #|struct S { x : Int }
+    #|trait A { run(self : Self) -> Int }
+    #|trait B { run(self : Self) -> Int }
+    #|impl A for S {
+    #|  #verify
+    #|  fn run(self : S) -> Int { raw(self.x) }
+    #|}
+    #|impl B for S {
+    #|  fn run(self : S) -> Int { raw(self.x) }
+    #|}
+    #|fn lines(s : String) -> Ptr {
+    #|  s
+    #|    .as_cstr()
+    #|}
+  let checked = check_source_files_with_imports_mapped("sites", [path], [src], [], [], [], false, false, collect_unsafe_sites=true)
+  let (edits, sites) = lint_wrap_unsafe(checked.pkg, checked.tc, Map([(path, src)]))
+  lt_assert(sites == 2 && edits.length() == 2, sites.to_string() + check_result_to_json(edits) + check_result_to_json(checked.diagnostics))
+  assert_eq(edits[0].line, 10)
+  // The checker's position of the operation, not the start of its edit.
+  assert_eq(edits[1].line, 14)
+  assert_eq(edits[1].edits[0].line, 13)
+  // Taken as wrapped, only what an unsafe block can guard stops being an error.
+  let codes = fn(assume_wrapped : Bool) -> Array[String] {
+    let cr = check_source_files_with_imports_mapped("sites", [path], [
+      src + "\nfn sig(p : Ptr) -> Ptr { p }\nextern \"C\" fn c_abs(x : Int) -> Int = \"abs\"\nfn value() -> (Int) -> Int { c_abs }\n",
+    ], [], [], [], false, false, assume_wrapped=assume_wrapped)
+    let out : Array[String] = []
+    for d in cr.diagnostics { out.push(d.line.to_string() + " " + d.code) }
+    out.sort()
+    out
+  }
+  lt_assert(codes(false).join(",").contains("10 E_UNSAFE_REQUIRED"), codes(false).join(","))
+  lt_assert(codes(true).join(",") == "16 E_UNSAFE_REQUIRED,18 E_UNSAFE_FN_VALUE,7 E_UNSAFE_REQUIRED,7 E_VERIFY_UNSUPPORTED", codes(true).join(","))
+}

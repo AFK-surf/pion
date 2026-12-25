@@ -4496,44 +4496,27 @@ pub fn lint_source_files_with_imports(
 
 ///|
 /// `#![forbid_unsafe]` files and `#verify` bodies reject an unsafe block too, so
-/// their operations are left to be moved out by hand.
+/// their operations are left to be moved out by hand. Each diagnostic is at the
+/// operation the checker reported; its edit may start on an earlier line.
 pub fn lint_wrap_unsafe(pkg : Package, tc : TypeChecker, sources : Map[String, String]) -> (Array[Diagnostic], Int) {
-  let no_block : Map[String, Bool] = Map([])
+  let forbid : Map[String, Bool] = Map([])
   for f in pkg.files {
-    if f.forbid_unsafe {
-      no_block.set(f.path, true)
-    }
-    for decl in f.decls {
-      match decl {
-        DFn(fd) if fd.is_verify => {
-          let name = if fd.receiver_type != "" { fd.receiver_type + "::" + fd.name } else { fd.name }
-          no_block.set(f.path + "\n" + name, true)
-        }
-        DImpl(id) => {
-          for md in id.methods {
-            if md.is_verify {
-              no_block.set(f.path + "\n" + id.target_type + "::" + md.name, true)
-            }
-          }
-        }
-        _ => ()
-      }
-    }
+    if f.forbid_unsafe { forbid.set(f.path, true) }
   }
-  let by_file : Map[String, Map[Int64, Bool]] = Map([])
+  let by_file : Map[String, Map[Int64, Span]] = Map([])
   for op in tc.unsafe_sites {
     let sp = op.span
-    if no_block.contains(sp.file) || no_block.contains(sp.file + "\n" + op.enclosing) { continue }
+    if op.in_verify || forbid.contains(sp.file) { continue }
     if !op.covered && op.kind != "function_value" && op.kind != "pointer_param" && sources.contains(sp.file) {
       let wanted = match by_file.get(sp.file) {
         Some(wanted) => wanted
         None => {
-          let wanted : Map[Int64, Bool] = Map([])
+          let wanted : Map[Int64, Span] = Map([])
           by_file.set(sp.file, wanted)
           wanted
         }
       }
-      wanted.set(stub_loc_key(sp.line, sp.col), true)
+      wanted.set(stub_loc_key(sp.line, sp.col), sp)
     }
   }
   let out : Array[Diagnostic] = []
@@ -4568,7 +4551,7 @@ pub fn lint_wrap_unsafe(pkg : Package, tc : TypeChecker, sources : Map[String, S
       let replacement = if r.braces { "{ " + body + " }" } else if r.parenthesize { "(" + body + ")" } else { body }
       let edit = text_edit_replace(file, lo.line, lo.col, hi.line, hi.col, replacement, "machine")
       out.push(lint_diag_with_edit(
-        span_new(file, lo.line, lo.col), "L_WRAP_UNSAFE",
+        wanted.get(key).unwrap_or(span_new(file, lo.line, lo.col)), "L_WRAP_UNSAFE",
         "operation requires a lexical unsafe context", "unsafe context", "unguarded operation",
         "wrap the expression in an unsafe block", Some(edit),
       ))
