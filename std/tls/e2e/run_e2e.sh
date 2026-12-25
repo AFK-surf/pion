@@ -13,12 +13,22 @@ set -eu
 PIONC="$1"
 PYTHON="${PYTHON:-python3}"
 if [ -z "${TLS_VERSIONS:-}" ]; then
-  if "$PYTHON" -c 'import ssl, sys; sys.exit(0 if ssl.HAS_TLSv1_3 else 1)' 2>/dev/null; then
-    TLS_VERSIONS="1.3 1.2"
-  elif [ "${GITHUB_ACTIONS:-}" = true ]; then
+  _tls_probe="$("$PYTHON" -c 'import ssl; print("1.3 1.2" if ssl.HAS_TLSv1_3 else "1.2"); print("server: " + ssl.OPENSSL_VERSION)' 2>/dev/null || true)"
+  _cr="$(printf '\r')"
+  TLS_VERSIONS="${_tls_probe%%
+*}"
+  TLS_VERSIONS="${TLS_VERSIONS%"$_cr"}"
+  SERVER_OPENSSL="${_tls_probe#*
+}"
+  SERVER_OPENSSL="${SERVER_OPENSSL%"$_cr"}"
+  if [ "$TLS_VERSIONS" = "1.2" ] && [ "${GITHUB_ACTIONS:-}" = true ]; then
     echo "FAIL: $PYTHON has no TLS 1.3, so CI would only test TLS 1.2" >&2
     exit 1
-  else
+  elif [ -z "$TLS_VERSIONS" ]; then
+    if [ "${GITHUB_ACTIONS:-}" = true ]; then
+      echo "FAIL: $PYTHON failed to import ssl" >&2
+      exit 1
+    fi
     TLS_VERSIONS="1.2"
   fi
 fi
@@ -269,7 +279,15 @@ print("server: done, handshake_failures=%d badchunk_waited=%s" % (handshake_fail
 sys.exit(0 if (handshake_failures == 2 and not badchunk_waited) else 1)
 PYEOF
 
-echo "server: $("$PYTHON" -c 'import ssl; print(ssl.OPENSSL_VERSION)')"
+if [ -n "${SERVER_OPENSSL:-}" ]; then
+  echo "$SERVER_OPENSSL"
+else
+  echo "server: $("$PYTHON" -c 'import ssl; print(ssl.OPENSSL_VERSION)')"
+fi
+CERT_ENV_VAL="$TMP/cert.pem"
+if command -v cygpath >/dev/null 2>&1; then
+  CERT_ENV_VAL="$(cygpath -w "$TMP/cert.pem")"
+fi
 # Use Python's pipes on Windows as well as Unix. One process owns both
 # children, including the case where the client fails before its first dial.
 cat > "$TMP/round.py" <<'PYEOF'
@@ -287,12 +305,8 @@ def interrupted(signum, frame):
 
 root = os.path.dirname(os.path.abspath(__file__))
 cert = os.path.join(root, "cert.pem")
-version, client = sys.argv[1], sys.argv[2:]
+cert_env, version, client = sys.argv[1], sys.argv[2], sys.argv[3:]
 env = os.environ.copy()
-if sys.platform in ("msys", "cygwin"):
-    cert_env = subprocess.check_output(["cygpath", "-w", cert], text=True).strip()
-else:
-    cert_env = cert
 env["SIMCTL_CHILD_SSL_CERT_FILE" if client[0] == "xcrun" else "SSL_CERT_FILE"] = cert_env
 server = child = None
 signals = [signal.SIGINT, signal.SIGTERM]
@@ -336,7 +350,7 @@ round() {
   # while the server is blocked in accept.
   cancelled=0
   trap 'cancelled=1' HUP INT TERM
-  "$PYTHON" "$TMP/round.py" "$@" &
+  "$PYTHON" "$TMP/round.py" "$CERT_ENV_VAL" "$@" &
   round_pid=$!
   trap 'stop_round' HUP INT TERM
   if [ "$cancelled" = 1 ]; then stop_round; fi
@@ -362,9 +376,11 @@ coexist() {
 # (no `json` package compiled/loaded in the dependency graph), and confirm that
 # depending on std/tls or std/http alongside an external `json` package checks
 # cleanly without any split-identity diagnostic note.
+# Inherit the outer PION_CACHE_DIR warmed by `pionc build -o "$TMP/tls_e2e"`
+# above so std/tls and std/http hit cache; PION_CAS_TRACE still verifies
+# `pkg=http ` is present and `pkg=json ` is absent for each standalone probe.
 COEX="$work"
-export PION_CACHE_DIR="$COEX/cas"
-mkdir -p "$COEX/ext_json" "$COEX/app_tls" "$COEX/app_http" "$COEX/app_tls_only" "$COEX/app_http_only" "$COEX/cas"
+mkdir -p "$COEX/ext_json" "$COEX/app_tls" "$COEX/app_http" "$COEX/app_tls_only" "$COEX/app_http_only"
 TLS_DIR="$(CDPATH= cd -- "$HERE/.." && pwd)"
 HTTP_DIR="$(CDPATH= cd -- "$HERE/../../http" && pwd)"
 if command -v cygpath >/dev/null 2>&1; then
@@ -514,8 +530,34 @@ done
 # Server immediate tls_close after writing 8 MiB must deliver all bytes to an
 # OpenSSL client (with slow reads) without truncating queued TLS records, small
 # closes must not stall, and close against a silent peer must stay bounded.
-# Uses a separate RSA-2048 certificate so this check is independent of EC key
-# handling in platform server backends. (Skipped where tls_listen is unsupported.)
+# Windows Schannel is client-only (tls_win.c: pion_tls_listen_ex returns
+# unsupported), so skip RSA-2048 keygen and Python server startup while still
+# verifying `tls_e2e serverclose` reports a negative port and exits 0.
+case "$(uname -s)" in
+  MINGW*|MSYS*|CYGWIN*)
+    _sc_rc=0
+    _sc_err="$TMP/serverclose.err"
+    _sc_out="$("$TMP/tls_e2e" serverclose "$TMP/cert.pem" "$TMP/key.pem" 0 2>"$_sc_err")" || _sc_rc=$?
+    _sc_line="${_sc_out%%
+*}"
+    _sc_cr="$(printf '\r')"
+    _sc_line="${_sc_line%"$_sc_cr"}"
+    _sc_bad=1
+    case "$_sc_line" in
+      -[1-9]*)
+        case "${_sc_line#-}" in
+          *[!0-9]*) _sc_bad=1 ;;
+          *) _sc_bad=0 ;;
+        esac
+        ;;
+    esac
+    if [ "$_sc_bad" -ne 0 ] || [ "$_sc_rc" -ne 0 ]; then
+      echo "FAIL: std/tls serverclose unsupported check failed (rc=$_sc_rc, line='$_sc_line'): $(cat "$_sc_err" 2>/dev/null || true)" >&2
+      exit 1
+    fi
+    echo "std/tls serverclose: skipped (no TLS server on this platform)"
+    ;;
+  *)
 openssl req -x509 -newkey rsa:2048 -nodes -days 1 \
   -config "$TMP/req.cnf" \
   -keyout "$TMP/serverclose_key.pem" -out "$TMP/serverclose_cert.pem" 2>/dev/null
@@ -593,6 +635,8 @@ finally:
         proc.kill()
         proc.wait(timeout=5)
 PYEOF
+    ;;
+esac
 
 # macOS: the frameworks are opened on first use, never linked (`csrc/tls_macos.c`):
 # the only dynamic dependency is libSystem, and a framework table that cannot be
@@ -622,7 +666,7 @@ duplex() {
 # client can stall.
 cat > "$work/peer.py" <<'PYEOF'
 import os, select, socket, ssl, struct, subprocess, sys, time
-exe, cert, key = sys.argv[1:]
+exe, cert, key, cert_env = sys.argv[1:5]
 piece = bytes((i * 31 + i // 251) % 256 for i in range(65521))
 versions = [ssl.TLSVersion.TLSv1_3] * ssl.HAS_TLSv1_3 + [ssl.TLSVersion.TLSv1_2]
 ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
@@ -631,9 +675,7 @@ ctx.load_cert_chain(cert, key)
 srv = socket.create_server(("127.0.0.1", 0))
 srv.settimeout(30)
 env = os.environ.copy()
-env["SSL_CERT_FILE"] = cert
-if sys.platform in ("msys", "cygwin"):
-    env["SSL_CERT_FILE"] = subprocess.check_output(["cygpath", "-w", cert], text=True).strip()
+env["SSL_CERT_FILE"] = cert_env
 
 def settled(s):  # what the connection really runs, not what was asked for
     if s.version() != s.context.maximum_version.name.replace("_", "."):
@@ -830,7 +872,7 @@ for mode, pieces, *how in jobs:
 for version, names in done.items():
     print("[SUMMARY] std/tls duplex ok, negotiated %s: %s" % (version, "; ".join(names)))
 PYEOF
-"$PYTHON" "$work/peer.py" "$TMP/tls_e2e" "$TMP/cert.pem" "$TMP/key.pem"
+"$PYTHON" "$work/peer.py" "$TMP/tls_e2e" "$TMP/cert.pem" "$TMP/key.pem" "$CERT_ENV_VAL"
 }
 
 sendclose() {
@@ -841,12 +883,10 @@ sendclose() {
 # peer that never reads must not hold the close up either.
 cat > "$work/peer.py" <<'PYEOF'
 import os, socket, ssl, subprocess, sys, threading, time
-exe, cert, key = sys.argv[1:]
+exe, cert, key, cert_env = sys.argv[1:5]
 piece = bytes((i * 31 + i // 251) % 256 for i in range(65521))
 env = os.environ.copy()
-env["SSL_CERT_FILE"] = cert
-if sys.platform in ("msys", "cygwin"):
-    env["SSL_CERT_FILE"] = subprocess.check_output(["cygpath", "-w", cert], text=True).strip()
+env["SSL_CERT_FILE"] = cert_env
 
 mac = sys.platform == "darwin"
 windows = sys.platform in ("msys", "cygwin", "win32")
@@ -1052,7 +1092,7 @@ for version in versions:  # `serve` checked what each connection negotiated
     print("[SUMMARY] std/tls sendclose ok, negotiated %s: %s" % (version.name.replace("_", "."), "; ".join(names)))
 print("std/tls sendclose: %d connections, %.2f s" % (sum(j[3] for j in work), time.monotonic() - t0))
 PYEOF
-"$PYTHON" "$work/peer.py" "$TMP/tls_e2e" "$TMP/cert.pem" "$TMP/key.pem"
+"$PYTHON" "$work/peer.py" "$TMP/tls_e2e" "$TMP/cert.pem" "$TMP/key.pem" "$CERT_ENV_VAL"
 }
 
 lateclose() {

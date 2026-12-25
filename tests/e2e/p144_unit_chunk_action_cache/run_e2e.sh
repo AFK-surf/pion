@@ -84,6 +84,14 @@ strip_cr() {
   tr -d '\r'
 }
 CR="$(printf '\r')"
+count_o_into() {
+  _co_n=0
+  for _co_f in "$2"/*.o; do
+    [ -e "$_co_f" ] || continue
+    _co_n=$((_co_n + 1))
+  done
+  eval "$1=\$_co_n"
+}
 
 TMP_DIR="$(mktemp -d)"
 FIX_DIR="$TMP_DIR"
@@ -448,7 +456,8 @@ PION
 gen 11 > "$TMP_DIR/app/gen.pion"
 
 nobj() {
-  ls -1 "$OBJ" | grep -c '\.o$' || true
+  count_o_into _no_cnt "$OBJ"
+  printf '%s\n' "$_no_cnt"
 }
 
 # Both builds read the same immutable sources. The unsplit reference has
@@ -725,12 +734,14 @@ esac
 
 # Verify actual worker dispatch on `--jobs 4` (2 parallel large deps),
 # exact byte-for-byte parity of ALL `.objs` manifests AND ALL `.o` objects
-# between `--jobs 4` and `--jobs 1`.
-WS_CHUNKS="$(python3 -S - "$WS_CAS4/obj" "$WS_CAS1/obj" "$WS_METRICS" "$TMP_DIR" <<'PY'
+# between `--jobs 4` and `--jobs 1`, unmangled `$` C ABI symbols, and capture
+# `big_a`'s normal-build manifest before 6c — all in one Python process.
+python3 -S - "$WS_CAS4/obj" "$WS_CAS1/obj" "$WS_METRICS" "$TMP_DIR" "$DOLLAR_LOCAL_SYM" <<'PY' > "$TMP_DIR/p144_s6.out"
 import hashlib, json, os, sys
+sys.stdout.reconfigure(newline="\n")
 sys.path.insert(0, sys.argv[4])
-from objs_helper import parse_objs_v2
-o4, o1, mpath = sys.argv[1], sys.argv[2], sys.argv[3]
+from objs_helper import keys_of, parse_objs_v2
+o4, o1, mpath, _, lsym_s = sys.argv[1:6]
 rows = [json.loads(line) for line in open(mpath) if line.strip()]
 dispatched = sum(r.get("dag_worker_dispatched", 0) for r in rows)
 assert dispatched >= 1, f"expected >= 1 dispatched workspace pkg worker, got {rows}"
@@ -753,63 +764,50 @@ for mf in m4:
 o4_all = sorted(f for f in os.listdir(o4) if f.endswith(".o"))
 o1_all = sorted(f for f in os.listdir(o1) if f.endswith(".o"))
 assert o4_all == o1_all and len(o4_all) == total_chunks + 1, f"expected {total_chunks+1} .o files, got j4={len(o4_all)} j1={len(o1_all)}"
-for of in o4_all:
-    h4 = hashlib.sha256(open(os.path.join(o4, of), "rb").read()).hexdigest()
-    h1 = hashlib.sha256(open(os.path.join(o1, of), "rb").read()).hexdigest()
-    assert h4 == h1, f"object bytes differ between j4 and j1 for {of}"
-print(min_chunks)
-PY
-)"
-WS_N1="$(ls -1 "$WS_CAS4/obj" | grep -c '\.o$' || true)"
-echo "ws cold: $WS_OUT4, $WS_N1 objects (2 split deps, >= $WS_CHUNKS chunks each + 1 app)"
-
-# Verify unmangled `$` C ABI symbols directly inside the split chunk objects.
-python3 -S - "$WS_CAS4/obj" "$DOLLAR_LOCAL_SYM" <<'PY'
-import os, sys
-obj = sys.argv[1]
-lsym = sys.argv[2].encode("ascii")
+lsym = lsym_s.encode("ascii")
 want_stable = b"stable$" + lsym
 want_ext = b"ext$" + lsym
 found_stable = False
 found_ext = False
-for f in os.listdir(obj):
-    if not f.endswith(".o"):
-        continue
-    data = open(os.path.join(obj, f), "rb").read()
-    assert b"stable$pion_pkg_u" not in data, f"mangled export symbol in {f}"
-    assert b"ext$pion_pkg_u" not in data, f"mangled import symbol in {f}"
-    if want_stable in data:
+stable_objs = set()
+for of in o4_all:
+    d4 = open(os.path.join(o4, of), "rb").read()
+    d1 = open(os.path.join(o1, of), "rb").read()
+    assert hashlib.sha256(d4).hexdigest() == hashlib.sha256(d1).hexdigest(), f"object bytes differ between j4 and j1 for {of}"
+    assert b"stable$pion_pkg_u" not in d4, f"mangled export symbol in {of}"
+    assert b"ext$pion_pkg_u" not in d4, f"mangled import symbol in {of}"
+    if want_stable in d4:
         found_stable = True
-    if want_ext in data:
+        stable_objs.add(of[:-2])
+    if want_ext in d4:
         found_ext = True
 assert found_stable and found_ext, f"expected unmangled dollar symbols (stable={found_stable}, ext={found_ext})"
+prev_man = ""
+for m in m4:
+    if any(k in stable_objs for k in keys_of(os.path.join(o4, m))):
+        prev_man = m
+        break
+assert prev_man, "could not find big_a manifest holding stable$ symbol"
+print(min_chunks)
+print(len(o4_all))
+print(prev_man)
 PY
+WS_CHUNKS=""; WS_N1=""; PREV_BIG_A_MAN=""
+{ IFS= read -r WS_CHUNKS || true; IFS= read -r WS_N1 || true; IFS= read -r PREV_BIG_A_MAN || true; } < "$TMP_DIR/p144_s6.out"
+WS_CHUNKS="${WS_CHUNKS%"$CR"}"; WS_N1="${WS_N1%"$CR"}"; PREV_BIG_A_MAN="${PREV_BIG_A_MAN%"$CR"}"
+echo "ws cold: $WS_OUT4, $WS_N1 objects (2 split deps, >= $WS_CHUNKS chunks each + 1 app)"
 
 # 6b. Warm workspace rebuild reuses 100% with ZERO QBE invocations.
 PION_CAS_TRACE=1 PION_CACHE_DIR="$WS_CAS4" "$PIONC" build --jobs 4 -o "$TMP_DIR/ws_app4_warm" "$WS_DIR/app" 2>"$TMP_DIR/ws_warm.trace"
-[ "$("$TMP_DIR/ws_app4_warm" | strip_cr)" = "$WS_OUT4" ] || fail "ws warm rebuild output changed"
-WS_N_WARM="$(ls -1 "$WS_CAS4/obj" | grep -c '\.o$' || true)"
+WS_OUT_WARM="$("$TMP_DIR/ws_app4_warm")"
+WS_OUT_WARM="${WS_OUT_WARM%"$CR"}"
+[ "$WS_OUT_WARM" = "$WS_OUT4" ] || fail "ws warm rebuild output changed"
+count_o_into WS_N_WARM "$WS_CAS4/obj"
 [ "$WS_N_WARM" = "$WS_N1" ] || fail "ws warm rebuild created objects ($WS_N1 -> $WS_N_WARM)"
 if grep -q ' MISS ' "$TMP_DIR/ws_warm.trace"; then
   cat "$TMP_DIR/ws_warm.trace" >&2
   fail "ws warm rebuild had unexpected CAS MISS"
 fi
-# Capture big_a's normal-build manifest before 6c (SIMD-free packages share
-# `K0` across linked builds and `--emit-staticlib`).
-PREV_BIG_A_MAN="$(python3 -S - "$WS_CAS4/obj" "$TMP_DIR" "$DOLLAR_LOCAL_SYM" <<'PY'
-import os, sys
-sys.path.insert(0, sys.argv[2])
-from objs_helper import keys_of
-obj = sys.argv[1]
-needle = b"stable$" + sys.argv[3].encode("ascii")
-for m in sorted(f for f in os.listdir(obj) if f.endswith(".objs")):
-    for k in keys_of(os.path.join(obj, m)):
-        if needle in open(os.path.join(obj, k + ".o"), "rb").read():
-            print(m)
-            sys.exit(0)
-sys.exit(1)
-PY
-)"
 
 # 6c. `--emit-staticlib -> --emit-obj -> --emit-staticlib` in a shared CAS must
 #     produce byte-identical multi-member archives (CAS key isolation).
@@ -869,7 +867,9 @@ PY
 # 6d. Warm cache + `PION_KEEP_NATIVE_SSA=1` must populate `ssa/*.ssa` and leave
 #     zero `*.ssa.tmp.*` files inside `obj/`.
 PION_KEEP_NATIVE_SSA=1 PION_CACHE_DIR="$WS_CAS4" "$PIONC" build --jobs 4 -o "$TMP_DIR/ws_keep_ssa" "$WS_DIR/app"
-[ "$("$TMP_DIR/ws_keep_ssa" | strip_cr)" = "$WS_OUT4" ] || fail "keep_native_ssa build output changed"
+WS_OUT_KEEP="$("$TMP_DIR/ws_keep_ssa")"
+WS_OUT_KEEP="${WS_OUT_KEEP%"$CR"}"
+[ "$WS_OUT_KEEP" = "$WS_OUT4" ] || fail "keep_native_ssa build output changed"
 python3 -S - "$WS_CAS4" <<'PY'
 import os, sys
 cas = sys.argv[1]

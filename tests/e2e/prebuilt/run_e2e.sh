@@ -84,15 +84,13 @@ case "$(uname -s)" in
     ln -s "$SHIP" "$P/lib/libzv.so"
     ;;
 esac
-tar -czf "$TMP_DIR/full.tgz" -C "$P" include lib licenses
-# As release archives come: everything in one directory.
+# Archives (full.tgz, stat.tgz, flat.tgz) are built in one Python call below.
 S="$W/st/zv-1.2"
 mkdir -p "$S/include" "$S/licenses"
 cp "$P/include/zv.h" "$S/include/"
 echo "static licence" > "$S/licenses/Z.txt"
 $CC -c -fPIC -DVAL=9 -o "$W/z.o" "$W/z.c" 2> /dev/null || $CC -c -DVAL=9 -o "$W/z.o" "$W/z.c"
 (cd "$W" && { ar rcs "$S/libzv.a" z.o 2> /dev/null || llvm-ar rcs "$S/libzv.a" z.o; })
-tar -czf "$TMP_DIR/stat.tgz" -C "$W/st" zv-1.2
 sha() {
   if command -v sha256sum >/dev/null 2>&1; then
     _sh_line="$(sha256sum "$1")"
@@ -100,6 +98,23 @@ sha() {
     _sh_line="$(shasum -a 256 "$1")"
   fi
   printf '%s\n' "${_sh_line%% *}"
+}
+tar_sha_into() { # <out_var> <archive> <base_dir> <entries...>
+  _ts_out="$1"; _ts_arc="$2"; _ts_dir="$3"; shift 3
+  _ts_h="$(python3 -S - "$_ts_arc" "$_ts_dir" "$@" <<'PY'
+import hashlib, os, sys, tarfile
+arc, base, names = sys.argv[1], sys.argv[2], sys.argv[3:]
+with tarfile.open(arc, "w:gz") as t:
+    for name in names:
+        t.add(os.path.join(base, name), arcname=name)
+h = hashlib.sha256()
+with open(arc, "rb") as f:
+    for chunk in iter(lambda: f.read(65536), b""):
+        h.update(chunk)
+print(h.hexdigest())
+PY
+)"
+  eval "$_ts_out=\$_ts_h"
 }
 # Shell-builtin file read / directory checks (avoid MSYS2 forks on Windows).
 first_line() { _fl=""; IFS= read -r _fl < "$1" || true; printf '%s\n' "${_fl%$CR}"; }
@@ -146,12 +161,52 @@ sha_into() {
   fi
   eval "$1=\${_sh_line%% *}"
 }
+list_tree_into() { # <out_var> <root_dir> <subdirs...> (pure shell, no find/sort, non-recursive)
+  _lt_var="$1"; _lt_root="$2"; shift 2
+  _lt_nl='
+'
+  _lt_out=""
+  _lt_q=""
+  for _lt_s in "$@"; do
+    _lt_q="${_lt_q:+$_lt_q$_lt_nl}$_lt_root/$_lt_s"
+  done
+  while [ -n "$_lt_q" ]; do
+    _lt_d="${_lt_q%%"$_lt_nl"*}"
+    if [ "$_lt_d" = "$_lt_q" ]; then _lt_q=""; else _lt_q="${_lt_q#*"$_lt_nl"}"; fi
+    _lt_out="${_lt_out:+$_lt_out$_lt_nl}${_lt_d#"$_lt_root"/}"
+    for _lt_e in "$_lt_d"/* "$_lt_d"/.[!.]* "$_lt_d"/..?*; do
+      [ -e "$_lt_e" ] || [ -L "$_lt_e" ] || continue
+      if [ -d "$_lt_e" ] && [ ! -L "$_lt_e" ]; then
+        _lt_q="${_lt_q:+$_lt_q$_lt_nl}$_lt_e"
+      else
+        _lt_out="${_lt_out:+$_lt_out$_lt_nl}${_lt_e#"$_lt_root"/}"
+      fi
+    done
+  done
+  eval "$_lt_var=\$_lt_out"
+}
 file_is() { cmp -s "$1" "$2"; }
-FULL="$(sha "$TMP_DIR/full.tgz")"
-STAT="$(sha "$TMP_DIR/stat.tgz")"
-# Nothing but the one file.
-tar -czf "$TMP_DIR/flat.tgz" -C "$S" libzv.a
-FLAT="$(sha "$TMP_DIR/flat.tgz")"
+_init_shas="$(python3 -S - "$TMP_DIR" "$P" "$W/st" "$S" <<'PY'
+import hashlib, os, sys, tarfile
+tmp, p_dir, st_dir, s_dir = sys.argv[1:5]
+def pack(arc, base, names):
+    with tarfile.open(arc, "w:gz") as t:
+        for name in names:
+            t.add(os.path.join(base, name), arcname=name)
+    h = hashlib.sha256()
+    with open(arc, "rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+print(pack(os.path.join(tmp, "full.tgz"), p_dir, ["include", "lib", "licenses"]))
+print(pack(os.path.join(tmp, "stat.tgz"), st_dir, ["zv-1.2"]))
+print(pack(os.path.join(tmp, "flat.tgz"), s_dir, ["libzv.a"]))
+PY
+)"
+{ IFS= read -r FULL; IFS= read -r STAT; IFS= read -r FLAT; } <<EOF
+$_init_shas
+EOF
+FULL="${FULL%$CR}"; STAT="${STAT%$CR}"; FLAT="${FLAT%$CR}"
 
 # --- zl: its own bundled copy (value 1) unless a prebuilt is linked ---
 lib_toml() { # <prebuilt sections>: zl's manifest
@@ -272,11 +327,12 @@ echo "[2/6] build, run and test"
 lib_toml "$LIBS
 $(section full "$HOST" full.tgz "$FULL")"
 choose full
-before="$(cd "$W" && find app zl | sort)"
+list_tree_into before "$W" app zl
 [ "$("$PIONC" run "$W/app" 2> /dev/null)" = 1007 ] || fail "run"
 "$PIONC" test "$W/app" > "$W/log" 2>&1 || { cat "$W/log" >&2; fail "test"; }
 "$PIONC" bench --iters 1 --samples 1 "$W/app" > "$W/log" 2>&1 || { cat "$W/log" >&2; fail "bench"; }
-[ "$(cd "$W" && find app zl | sort)" = "$before" ] || fail "run / test wrote into a source directory"
+list_tree_into after "$W" app zl
+[ "$after" = "$before" ] || fail "run / test wrote into a source directory"
 "$PIONC" build "$W/app" -o "$W/out/ship/app" 2> /dev/null || fail "build -o"
 mv "$W/out/ship" "$W/out/moved"
 mv "$PION_CACHE_DIR" "$PION_CACHE_DIR.away"
@@ -290,8 +346,7 @@ first_line_eq "$W/out/moved/licenses/zl/Z.txt" "the licence" &&
 mkdir -p "$W/both"
 cp -R "$P/include" "$P/lib" "$P/licenses" "$W/both/"
 (cd "$W/both/lib" && { ar rcs libzv.a "$W/z.o" 2> /dev/null || llvm-ar rcs libzv.a "$W/z.o"; })
-tar -czf "$TMP_DIR/both.tgz" -C "$W/both" include lib licenses
-BOTH="$(sha "$TMP_DIR/both.tgz")"
+tar_sha_into BOTH "$TMP_DIR/both.tgz" "$W/both" include lib licenses
 lib_toml "$LIBS
 $(section still "$HOST" both.tgz "$BOTH" lib/libzv.a)
 $(section moving "$HOST" both.tgz "$BOTH")"
@@ -324,8 +379,7 @@ done
 cp -R "$W/both" "$W/next"
 printf next >> "$W/next/lib/$SHIP"
 echo "the next licence" > "$W/next/licenses/Z.txt"
-tar -czf "$TMP_DIR/next.tgz" -C "$W/next" include lib licenses
-sha_into NEXT_SHA "$TMP_DIR/next.tgz"
+tar_sha_into NEXT_SHA "$TMP_DIR/next.tgz" "$W/next" include lib licenses
 lib_toml "$LIBS
 $(section moving "$HOST" next.tgz "$NEXT_SHA")"
 if err="$("$PIONC" build "$W/app" -o "$T/app" 2>&1)"; then fail "another library over a changed one: built"; fi
@@ -526,9 +580,9 @@ has "$(affected)" "nothing changed" '"passed":0'
 cp "$TMP_DIR/stat.tgz" "$TMP_DIR/keep.tgz"
 $CC -c -fPIC -DVAL=11 -o "$W/z.o" "$W/z.c" 2> /dev/null || $CC -c -DVAL=11 -o "$W/z.o" "$W/z.c"
 (cd "$W" && { ar rcs "$S/libzv.a" z.o 2> /dev/null || llvm-ar rcs "$S/libzv.a" z.o; })
-tar -czf "$TMP_DIR/stat.tgz" -C "$W/st" zv-1.2
+tar_sha_into STAT_11 "$TMP_DIR/stat.tgz" "$W/st" zv-1.2
 lib_toml "$LIBS
-$(section stat "$HOST" stat.tgz "$(sha "$TMP_DIR/stat.tgz")" zv-1.2/libzv.a)"
+$(section stat "$HOST" stat.tgz "$STAT_11" zv-1.2/libzv.a)"
 has "$(affected)" "only sha256 changed" '"passed":1'
 mv "$TMP_DIR/keep.tgz" "$TMP_DIR/stat.tgz"
 
