@@ -3333,6 +3333,10 @@ typedef struct PendingConnNode {
  * other backends. The system takes every connection for the program otherwise.
  * It holds 128 more itself, and resets what comes after those. */
 #define MAC_LISTEN_BACKLOG 128
+/* Headroom above MAC_LISTEN_BACKLOG for connections Network.framework already
+ * dispatched before a queued limit update runs, so normal bursts are not reset
+ * while the worst case (4 active + 160 queued + 128 kernel) stays under 300. */
+#define MAC_LISTEN_HARD_CAP (MAC_LISTEN_BACKLOG + 32)
 
 typedef struct {
   PionTlsListenerRef ref; /* first: see tls_listener_reg.h */
@@ -3523,7 +3527,7 @@ int64_t pion_tls_listen_ex(
 
   nw_listener_set_new_connection_handler(l->listener, ^(nw_connection_t new_conn) {
     pthread_mutex_lock(&l->mu);
-    if (l->closed || l->cancelled || l->failed) {
+    if (l->closed || l->cancelled || l->failed || l->queued >= MAC_LISTEN_HARD_CAP) {
       pthread_mutex_unlock(&l->mu);
       nw_connection_cancel(new_conn);
       return;
@@ -3594,6 +3598,12 @@ int64_t pion_tls_listen(
   return pion_tls_listen_ex(host, port, cert_pem, key_pem, NULL, out_fd, out_port, err_buf, err_cap);
 }
 
+static void retain_listener(PionMacListener *l) {
+  pthread_mutex_lock(&g_pion_tls_listeners_mu);
+  l->ref.users++;
+  pthread_mutex_unlock(&g_pion_tls_listeners_mu);
+}
+
 static void free_listener(PionMacListener *l) {
   if (l->listener) {
     nw_release(l->listener);
@@ -3624,8 +3634,26 @@ static void *accept_on(PionMacListener *l, char *sni_buf, int32_t sni_cap, char 
     l->tail = NULL;
   }
   l->queued--;
-  nw_listener_set_new_connection_limit(l->listener, (uint32_t)(l->queued < MAC_LISTEN_BACKLOG ? MAC_LISTEN_BACKLOG - l->queued : 0));
   pthread_mutex_unlock(&l->mu);
+
+  /* Serialize limit updates onto l->queue so pending new_connection_handler
+   * invocations run first and the update reads the latest l->queued instead of
+   * missing in-flight connections already delivered to l->queue. Retain `ref`
+   * outside l->mu because g_pion_tls_listeners_mu is a leaf lock. */
+  if (l->queue) {
+    retain_listener(l);
+    dispatch_async(l->queue, ^{
+      pthread_mutex_lock(&l->mu);
+      if (!l->closed && !l->cancelled && !l->failed && l->listener) {
+        nw_listener_set_new_connection_limit(
+            l->listener, (uint32_t)(l->queued < MAC_LISTEN_BACKLOG ? MAC_LISTEN_BACKLOG - l->queued : 0));
+      }
+      pthread_mutex_unlock(&l->mu);
+      if (pion_tls_listener_release(&l->ref)) {
+        free_listener(l);
+      }
+    });
+  }
 
   nw_connection_t raw_conn = node->conn;
   PionMacFrState *fr = node->fr;
