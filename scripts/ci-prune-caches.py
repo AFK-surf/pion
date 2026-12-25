@@ -27,6 +27,8 @@ QBE_PRODUCER = QBE + "${{ hashFiles('vendor/qbe/**', 'scripts/build-qbe.sh', 'sc
 QBE_KEY = re.compile(re.escape(QBE) + "(" + HEX + r")-[0-9a-f]{16}")
 QBE_WIN_X64 = "qbe-windows-x86_64-v1-"
 QBE_WIN_X64_PRODUCER = QBE_WIN_X64 + "${{ hashFiles('vendor/qbe/**', 'scripts/build-qbe.sh', 'scripts/win-arch.sh') }}-"
+# Windows hashes other bytes in another order: its job takes the prefix `changes` hashed.
+QBE_WIN_X64_OUTPUT = "${{ needs.changes.outputs.qbe_windows_x86_64_prefix }}"
 QBE_WIN_X64_KEY = re.compile(re.escape(QBE_WIN_X64) + "(" + HEX + r")-[0-9a-f]{16}")
 QBE_LINUX = "qbe-linux-x86_64-v1-"
 QBE_LINUX_KEY = re.compile(re.escape(QBE_LINUX) + "(" + HEX + r")-[0-9a-f]{16}")
@@ -84,7 +86,7 @@ def production_keys():
     require(qbe_save is not None, "unknown macOS QBE producer")
     qbe_win_save = re.search(
         r"uses: actions/cache/save@[0-9a-f]+\b(?:(?!\n      - ).)*?\n\s+with:.*?\n\s+key:\s*"
-        + re.escape(QBE_WIN_X64_PRODUCER + "${{ steps.qbe_key.outputs.h }}"),
+        + re.escape(QBE_WIN_X64_OUTPUT + "${{ steps.qbe_key.outputs.h }}"),
         ci, re.S)
     require(qbe_win_save is not None, "unknown Windows QBE producer")
     for producer in QBE_SAN_PRODUCERS:

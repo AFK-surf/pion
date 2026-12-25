@@ -89,6 +89,20 @@ class Protection(unittest.TestCase):
             self.execute()
         self.assertFalse(self.fake.deleted)
 
+    def test_windows_qbe_producer(self):
+        # The Windows save must use the prefix `changes` hashed, never its own hashFiles.
+        git = p.git
+        ref = p.QBE_WIN_X64_OUTPUT + "${{ steps.qbe_key.outputs.h }}"
+        ci = git("show", "HEAD:.github/workflows/ci.yml").decode()
+        self.assertEqual(ci.count("key: " + ref), 2)
+        for old, new in ((ref, p.QBE_WIN_X64_PRODUCER + "${{ steps.qbe_key.outputs.h }}"),
+                         ("            " + p.QBE_WIN_X64_PRODUCER + "\n", "")):
+            bad = ci.replace(old, new)
+            self.assertNotEqual(bad, ci)
+            with patch.object(p, "git", side_effect=lambda *a: bad.encode() if a[-1].endswith("/ci.yml") else git(*a)), \
+                    self.assertRaises(ValueError):
+                p.production_keys()
+
     def test_pages(self):
         rows = [entry(i, "unknown") for i in range(1, 103)]
         data = listing(rows)
