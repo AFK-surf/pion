@@ -29,9 +29,11 @@ WARM = os.path.join(TMP, "warm")
 
 HEAD = """pub struct Big { pub a : Int, pub b : Int, pub c : Int, pub d : Int, pub name : String }
 pub val struct Pair { pub x : Int, pub y : Int }
+pub val struct Wide { pub p : Int64, pub q : Int64, pub r : Int64, pub s : Int64, pub t : Int }
 pub trait Shown { fn shown(self : Self) -> String }
 impl Shown for Big { fn shown(self : Big) -> String { self.name } }
 pub fn big(n : Int) -> Big { Big::{ a: n, b: n + 1, c: n, d: 2, name: "b" + n.to_string() } }
+pub fn wide(n : Int) -> Wide { Wide::{ p: 1L, q: 2L, r: 3L, s: 4L, t: n } }
 fn Big::sum(self : Big) -> Int { let mut s = 0; for i in 0..<self.d { s = s + self.b * i }; s }
 """
 
@@ -53,6 +55,10 @@ struct Own{i} { b : Big, n : Int }
 impl Shown for Own{i} { fn shown(self : Own{i}) -> String { <shown> } }
 fn cross{i}(b : Big) -> Int { let mut s = b.a; <cross> }
 fn Big::m{i}(self : Big) -> Int { <method> }
+fn copy{i}(v : Wide, n : Int) -> Wide { let mut i = n; while i > 9 { i = i / 3 }; <copy> }
+fn some{i}(v : Wide, n : Int) -> Option[Wide] { let mut i = n; while i > 9 { i = i / 3 }; <some> }
+#verify
+fn proved{i}(n : Int) -> Int { <proved> }
 pub fn sink{i}(b : Big, out : Array[Big]) -> Int { let c = big(1); <sink> }
 pub fn[T : Eq] same{i}(a : T, b : T) -> Int { if a == b { <same> } else { 2 } }
 pub fn small{i}(n : Int) -> Int { <small> }
@@ -64,7 +70,8 @@ pub fn user{i}(n : Int) -> Int {
   let mut s = K{j} + T{k}[1] + calls{j}(n, fn(q) { q + n }) + gen{l}(n, 2).length() + p.x + p.y
   for q in 0..<xs.length() { s = s + xs[q] + takes{k}(xs, 0) }
   s + text{j}(n).length() + views{l}(b, n) + sets{j}(n) + b.m{k}() + sink{l}(big(n), out) + out.length() + same{j}(n, 3) + gen{j}("s", n).length() +
-    Own{k}::{ b, n }.shown().length() + cross{l}(b)
+    Own{k}::{ b, n }.shown().length() + cross{l}(b) +
+    copy{j}(wide(n), n).t + (match some{k}(wide(n), n) { Some(v) => v.t; None => 0 }) + proved{l}(n % 9)
 }
 """
 FORMS = {
@@ -85,6 +92,12 @@ FORMS = {
     # On either side of the length up to which a body is lowered for the analyses.
     "cross": ["s = s * 3 + 1; " * n + end for n in (14, 15, 16) for end in ("s + b.sum()", "KEPT.push(b); s")],
     "same": ["1", "low{j}(1)", "loops{k}(1)", "hidden{i}(1)"],
+    # A wide value comes back by a copy of the parameter itself, or by another way.
+    "copy": ["v", "Wide::{ ..v, t: i }", "copy_more{j}(v)", "WIDE.push(v); v", "if i > 3 { v } else { wide(i) }"],
+    "some": ["Some(v)", "if i > 3 { None } else { Some(v) }", "WIDE.push(v); Some(v)", "let c = copy_more{j}(v); if c.t > 3 { Some(wide(i)) } else { None }"],
+    "proved": ["n * 2", "n * 3 + {i}", "proved_more{j}(n)", "let mut s = 0; for q in 0..<4 { s = s + q * n }; s"],
+    "locks": ["low{j}(n)", "proved{k}(n % 9)", "n + {i}", "let xs = [n, low{j}(n)]; xs[1]"],
+    "holds": ["let _ = total.update(fn(t) { t + got })", "let t = total.lock(); total.unlock(t + got)", "let _ = total.update(fn(t) { t + low{k}(got) })"],
     "long": ["v9 + b.m{j}()", "KEPT.push(b); v9", "v9 + b.sum()", "v9 + views{j}(b, 1)"],
     "tall": ["v9 + self.a", "KEPT.push(self); v9", "v9 + self.m{j}()", "v9 + long{j}(self)"],
     "small": ["n + 1", "low{j}(n)", "n + K{j}", "loops{j}(n)"],
@@ -92,6 +105,18 @@ FORMS = {
 TAIL = """fn takes_more{i}(xs : Array[Int]) -> Int { xs.length() }
 fn pair_of{i}(n : Int) -> Pair { Pair::{ x: n + 2, y: n } }
 fn hidden{i}(n : Int) -> Int { n * {i} }
+fn copy_more{i}(v : Wide) -> Wide { v }
+#verify
+fn proved_more{i}(n : Int) -> Int { n - {i} }
+"""
+# Threads and a lock, in a few files: one that has them is checked at every build.
+LOCKS = """pub fn locks{i}(w : World, n : Int) -> Int {
+  let total = Mutex::new(0)
+  scope(w, fn(s : Scope) -> Unit {
+    for _ in 0..<3 { spawn(s, fn() -> Unit { let got = { <locks> }; <holds> }) }
+  })
+  total.lock()
+}
 """
 LONG = """fn long{i}(b : Big) -> Int {
 <lines>  <long>
@@ -117,10 +142,14 @@ def write(path, text):
         f.write(text)
 
 
+def has_locks(i):
+    return i % 9 == 2
+
+
 def source(pkg, i, forms, blank):
     # Long bodies, which the analyses of a package take as they were written.
     lines = "".join(f"  let v{n} = b.a + {n}\n" for n in range(70 if i % 4 == 1 else 20))
-    text = "\n" * blank + FILE + TAIL + LONG.replace("<lines>", lines, 1).replace("<lines>", lines.replace("b.a", "self.a")) + (UPPER if pkg == "mid" else "")
+    text = "\n" * blank + FILE + TAIL + LONG.replace("<lines>", lines, 1).replace("<lines>", lines.replace("b.a", "self.a")) + (UPPER if pkg == "mid" else "") + (LOCKS if has_locks(i) else "")
     text = re.sub(r"<(\w+)>", lambda m: FORMS[m[1]][forms[m[1]]], text)
     near = {"i": i, "j": (i + 3) % FILES, "k": (i + 11) % FILES, "l": (i + 17) % FILES}
     return re.sub(r"\{([ijkl])\}", lambda m: str(near[m[1]]), text)
@@ -209,7 +238,7 @@ def main():
     for name, deps in (("lib", ()), ("mid", ("lib",)), ("side", ()), ("other", ()), ("app", ("lib", "mid", "side", "other"))):
         manifest(name, *deps)
     for p in ("lib", "mid"):
-        write(os.path.join(src, p, "src", "head.pion"), ('import "lib"\n' if p == "mid" else "") + HEAD + "let KEPT : Array[Big] = []\n")
+        write(os.path.join(src, p, "src", "head.pion"), ('import "lib"\n' if p == "mid" else "") + HEAD + "let KEPT : Array[Big] = []\nlet WIDE : Array[Wide] = []\n")
         for i in range(FILES):
             write(os.path.join(src, p, "src", f"f{i:02}.pion"), ('import "lib"\n' if p == "mid" else "") + source(p, i, state[p, i], 0))
     pad = "// Work enough for a worker of its own.\n" * 80
@@ -217,6 +246,7 @@ def main():
     for p in small:
         write(os.path.join(src, p, "src", "a.pion"), f"pub fn more(n : Int) -> Int {{ n + 1 }}\n{pad}")
     calls = "\n".join(f"  s = s + lib::user{i}(s % 7) + mid::user{i}(s % 5) + mid::below{i}(s % 3)" for i in range(FILES))
+    calls += "".join(f"\n  s = s + lib::locks{i}(w, s % 7) + mid::locks{i}(w, s % 5)" for i in range(FILES) if has_locks(i))
     write(os.path.join(src, "app", "src", "main.pion"),
           f'import "lib"\nimport "mid"\nimport "side"\nimport "other"\n\nfn main(w : World) -> Unit {{\n  let mut s = side::more(1) + other::more(2)\n{calls}\n  io_println(w, s.to_string())\n}}\n')
     said, err = build(src, WARM, os.path.join(TMP, "warm_out"), 4)
@@ -234,7 +264,7 @@ def main():
                     blanks[at] += 1
                     what.append(f"{at[0]}/f{at[1]:02} a blank line")
                 else:
-                    slot = rng.choice(list(FORMS))
+                    slot = rng.choice([s for s in FORMS if has_locks(at[1]) or s not in ("locks", "holds")])
                     state[at][slot] = (state[at][slot] + rng.randrange(1, len(FORMS[slot]))) % len(FORMS[slot])
                     what.append(f"{at[0]}/f{at[1]:02} {slot} `{FORMS[slot][state[at][slot]]}`")
                 write(os.path.join(src, at[0], "src", f"f{at[1]:02}.pion"),

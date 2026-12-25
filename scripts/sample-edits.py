@@ -2,10 +2,11 @@
 """How much a body edit of a random function rebuilds.
 
 Builds a copy of a project cold, then edits the body of one function at a
-time, builds, and puts the function back. It prints the edits after which the
-compiler checked or compiled a whole package again, and the median cost of
-the others. The same seed draws the same functions, so two compilers can be
-compared on them.
+time, builds, and puts the function back. Every edit is built from a copy of
+the same warm cache, so none pays for what the ones before it left there. It
+prints the edits after which the compiler checked or compiled a whole package
+again, and the median cost of the others. The same seed draws the same
+functions, so two compilers can be compared on them.
 
     python3 scripts/sample-edits.py --pionc out/pionc2 --count 30 --seed 1 \\
         PROJECT -- compiler/src/core compiler/src/cli
@@ -82,7 +83,27 @@ class Builder:
         self.command = [*self.prefix, pionc, "build", "--release", "--jobs", "1", "--diag-compile=" + self.report,
                         "-o", os.path.join(work, "out"), *args]
         self.project = project
-        self.env = dict(os.environ, PION_CACHE_DIR=os.path.join(work, "cas"), PION_CAS_TRACE="1")
+        self.cache = os.path.join(work, "cas")
+        self.warm = os.path.join(work, "warm")
+        self.env = dict(os.environ, PION_CACHE_DIR=self.cache, PION_CAS_TRACE="1")
+
+    def keep(self):
+        """The cache as it is now is what `rewind` brings back."""
+        os.rename(self.cache, self.warm)
+
+    def rewind(self):
+        """Back to the warm cache. Its copied files are new to the compiler, which
+        hashes them again: a build of the unchanged project pays for that."""
+        if os.path.exists(self.cache):
+            shutil.rmtree(self.cache)
+        clone = ["-Rpc"] if sys.platform == "darwin" else ["-a", "--reflink=auto"]
+        if subprocess.run(["cp", *clone, self.warm, self.cache], capture_output=True).returncode:
+            # Not a volume that can clone.
+            shutil.rmtree(self.cache, ignore_errors=True)
+            subprocess.run(["cp", "-Rp", self.warm, self.cache], check=True)
+        same = self.build()
+        if isinstance(same, str):
+            sys.exit("the unchanged project does not build from the copied cache:\n" + same)
 
     def build(self):
         """(cost, packages missed, packages rebuilt whole, units made), or the error text of a failed build."""
@@ -132,9 +153,11 @@ def main():
             sys.exit("the project does not build:\n" + cold)
         b.build()
         same = b.build()
+        b.keep()
         print(f"{len(every)} functions, seed {a.seed}; cold {cold[0]:.0f}, unchanged {same[0]:.0f} {b.unit}", flush=True)
         whole, rest, failed = [], [], []
         for path, name in sample:
+            b.rewind()
             full = os.path.join(project, path)
             with open(full, encoding="utf-8") as f:
                 text = f.read()
@@ -156,7 +179,6 @@ def main():
             (whole if packages else rest).append((cost, where))
             made = "  units " + ", ".join(sorted(units)) if units else ""
             print(f"  {cost:8.0f}  {where}{made}" + ("  WHOLE " + " ".join(sorted(packages)) if packages else ""), flush=True)
-            b.build()
         print(f"whole package again: {len(whole)} of {len(sample)}")
         for cost, where in sorted(whole, reverse=True):
             print(f"  {cost:8.0f}  {where}")
