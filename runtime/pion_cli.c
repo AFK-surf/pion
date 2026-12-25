@@ -3474,7 +3474,9 @@ char *pion_fs_readlink(const char *path) {
  * stderr's tail appended (see `PION_CLI_ERR_TAIL`), 7 is 2 without the
  * limit, and 0 inherits
  * stdout and returns NULL. `*exit_code_out` is the exit code,
- * 128 + signal, or 127 when the child could not be started (then NULL). */
+ * 128 + signal, or 127 when the child could not be started (returning
+ * `<argv[0]>: <strerror>\n` in each mode's format for stderr-capturing modes
+ * 2, 4, 5, 6 and 7, or NULL for modes 0, 1 and 3). */
 #if !defined(__linux__) && !defined(__APPLE__)
 static pthread_mutex_t g_cli_exec_env_mu = PTHREAD_MUTEX_INITIALIZER;
 #endif
@@ -3566,6 +3568,75 @@ static int64_t pion_cli_mono_ms(void) {
     return (int64_t)ts.tv_sec * 1000 + (int64_t)(ts.tv_nsec / 1000000);
 }
 
+static const char *pion_cli_strerror_msg(int err, char *buf, size_t cap) {
+#if defined(__GLIBC__) && defined(_GNU_SOURCE)
+    const char *m = strerror_r(err, buf, cap);
+    if (m && m[0]) return m;
+#else
+    if (strerror_r(err, buf, cap) == 0 && buf[0]) return buf;
+#endif
+    snprintf(buf, cap, "errno %d", err);
+    return buf;
+}
+
+static uint8_t *pion_cli_spawn_err_buf(const char *prog, int err, int32_t capture, int echo, int64_t *out_len) {
+    if (out_len) *out_len = 0;
+    if (capture != 2 && capture != 4 && capture != 5 && capture != 7) return NULL;
+    char errbuf[128];
+    const char *emsg = pion_cli_strerror_msg(err > 0 ? err : EIO, errbuf, sizeof(errbuf));
+    const char *p = prog ? prog : "";
+    size_t plen = strlen(p);
+    size_t elen = strlen(emsg);
+    /* Format as "<prog>: <emsg>\n", keeping ": <emsg>\n" intact when capped. */
+    size_t suffix_len = 2 + elen + 1;
+    size_t max_len = capture == 5 ? (size_t)PION_CLI_ERR_TAIL
+                   : capture == 2 ? (size_t)PION_CLI_CAPTURE2_MAX
+                   : (size_t)-1;
+    if (plen > max_len || max_len - plen < suffix_len) {
+        size_t keep = max_len > suffix_len ? max_len - suffix_len : 0;
+        while (keep > 0 && ((unsigned char)p[keep] & 0xC0) == 0x80) keep--;
+        plen = keep;
+    }
+    size_t mlen = plen + suffix_len;
+    if (mlen > max_len) {
+        size_t trim = mlen - max_len;
+        if (trim >= elen) return NULL;
+        elen -= trim;
+        suffix_len = 2 + elen + 1;
+        mlen = plen + suffix_len;
+    }
+    uint8_t *msg = (uint8_t *)malloc(mlen);
+    if (!msg) return NULL;
+    if (plen > 0) memcpy(msg, p, plen);
+    msg[plen] = ':';
+    msg[plen + 1] = ' ';
+    if (elen > 0) memcpy(msg + plen + 2, emsg, elen);
+    msg[plen + 2 + elen] = '\n';
+    if (capture == 4) {
+        PionCliCap4 c4;
+        memset(&c4, 0, sizeof(c4));
+        int ok4 = pion_cli_cap4_feed(&c4, msg, mlen);
+        free(msg);
+        if (!ok4) return NULL;
+        size_t len = 0;
+        uint8_t *res = pion_cli_cap4_finish(&c4, &len);
+        if (out_len) *out_len = (int64_t)len;
+        return res;
+    }
+    if (capture == 5) {
+        size_t len = 0, cap = mlen + 4;
+        uint8_t *res = (uint8_t *)malloc(cap);
+        if (!res) { free(msg); return NULL; }
+        res = pion_cli_err_tail_append(res, &len, &cap, msg, mlen);
+        free(msg);
+        if (res && out_len) *out_len = (int64_t)len;
+        return res;
+    }
+    if (echo) pion_cli_echo_stderr(msg, mlen);
+    if (out_len) *out_len = (int64_t)mlen;
+    return msg;
+}
+
 static uint8_t *pion_cli_exec_core_posix(const char *argv_blob, int64_t argv_len, const char *env_blob, int64_t env_len,
                                          const char *stdin_data, int64_t stdin_len, int use_stdin_pipe,
                                          int32_t capture, int64_t timeout_ms, int32_t *exit_code_out, int64_t *out_len) {
@@ -3635,6 +3706,8 @@ static uint8_t *pion_cli_exec_core_posix(const char *argv_blob, int64_t argv_len
     pthread_mutex_lock(&g_cli_exec_env_mu);
 #endif
     int prc = 0;
+    int frc = 0;
+    int spawn_err = 0;
     if (use_stdin_pipe) {
 #ifdef __linux__
         prc = pipe2(in_pfd, O_CLOEXEC);
@@ -3645,6 +3718,7 @@ static uint8_t *pion_cli_exec_core_posix(const char *argv_blob, int64_t argv_len
             (void)fcntl(in_pfd[1], F_SETFD, FD_CLOEXEC);
         }
 #endif
+        if (prc != 0) spawn_err = errno != 0 ? errno : EIO;
     }
     int err_fd = -1;
     if (prc == 0 && capture == 5) err_fd = pion_cli_err_tmpfile();
@@ -3658,9 +3732,11 @@ static uint8_t *pion_cli_exec_core_posix(const char *argv_blob, int64_t argv_len
             (void)fcntl(pfd[1], F_SETFD, FD_CLOEXEC);
         }
 #endif
+        if (prc != 0) spawn_err = errno != 0 ? errno : EIO;
     }
+    const char *prog = argv[0];
     if (prc == 0) {
-        int frc = use_stdin_pipe
+        frc = use_stdin_pipe
             ? posix_spawn_file_actions_adddup2(&fa, in_pfd[0], STDIN_FILENO)
             : posix_spawn_file_actions_addopen(&fa, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
         short sflags = 0;
@@ -3684,7 +3760,12 @@ static uint8_t *pion_cli_exec_core_posix(const char *argv_blob, int64_t argv_len
             frc = posix_spawn_file_actions_addopen(&fa, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
         }
         if (frc == 0 && capture == 5 && err_fd >= 0) frc = posix_spawn_file_actions_adddup2(&fa, err_fd, STDERR_FILENO);
-        if (frc == 0) rc = posix_spawnp(&pid, argv[0], &fa, &attr, argv, envp);
+        if (frc == 0) {
+            rc = posix_spawnp(&pid, prog, &fa, &attr, argv, envp);
+            if (rc != 0) spawn_err = rc;
+        } else {
+            spawn_err = frc;
+        }
     }
 #if !defined(__linux__) && !defined(__APPLE__)
     pthread_mutex_unlock(&g_cli_exec_env_mu);
@@ -3696,11 +3777,11 @@ static uint8_t *pion_cli_exec_core_posix(const char *argv_blob, int64_t argv_len
     free(edits);
     if (in_pfd[0] >= 0) close(in_pfd[0]);
     if (pfd[1] >= 0) close(pfd[1]);
-    if (prc != 0 || rc != 0) {
+    if (prc != 0 || frc != 0 || rc != 0) {
         if (in_pfd[1] >= 0) close(in_pfd[1]);
         if (pfd[0] >= 0) close(pfd[0]);
         if (err_fd >= 0) close(err_fd);
-        return NULL;
+        return pion_cli_spawn_err_buf(prog, spawn_err, capture, echo, out_len);
     }
     int has_timeout = (timeout_ms > 0);
     int64_t deadline_ms = has_timeout ? (pion_cli_mono_ms() + timeout_ms) : 0;
