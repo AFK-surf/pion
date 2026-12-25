@@ -6944,6 +6944,87 @@ static void test_fs_lstat_kind(void) {
         assert(pion_cli_mem_contains("include_", 7, "include_") == 0);
         assert(pion_cli_mem_contains("__include-_", 11, "include_") == 0);
         assert(pion_cli_mem_contains(NULL, 0, "a") == 0 && pion_cli_mem_contains("a", 1, "") == 0);
+        assert(pion_cli_mem_has_nul_sym("\0a\0", 3, "a") == 1);
+        assert(pion_cli_mem_has_nul_sym("x\0__errno_location\0y", 20, "__errno_location") == 1);
+        assert(pion_cli_mem_has_nul_sym("x\0__errno_location\0y", 20, "__errno") == 0);
+        assert(pion_cli_mem_has_nul_sym("z\0\0x\0__errno\0", 13, "__errno") == 1);
+        assert(pion_cli_mem_has_nul_sym("__errno\0", 8, "__errno") == 0);
+        assert(pion_cli_mem_has_nul_sym("\0__errno", 8, "__errno") == 0);
+        assert(pion_cli_mem_has_nul_sym(NULL, 0, "a") == 0 && pion_cli_mem_has_nul_sym("\0a\0", 3, "") == 0);
+        assert(pion_cli_mem_has_nul_sym("\0ab\0", 3, "ab") == 0 && pion_cli_mem_has_nul_sym("\0", 1, "a") == 0);
+        /* pion_cli_qbe_src_id: chunk boundary, adjacent tags, duplicates, invalid/missing */
+        {
+            extern char *pion_cli_qbe_src_id(const char *path);
+            static const char h1[65] = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+            static const char h2[65] = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+            static const char qtag[] = "\nPION-QBE-SRC-ID:";
+            char qpath[640];
+            snprintf(qpath, sizeof(qpath), "%s/qbe_src_id.bin", croot);
+            const size_t qlen = 131072;
+            char *qbuf = (char *)malloc(qlen);
+            assert(qbuf);
+            /* exact 82-byte marker at offset 0 */
+            size_t ml = sizeof(qtag) - 1 + 65;
+            memcpy(qbuf, qtag, sizeof(qtag) - 1);
+            memcpy(qbuf + sizeof(qtag) - 1, h1, 64);
+            qbuf[ml - 1] = '\n';
+            f = fopen(qpath, "wb"); assert(f && fwrite(qbuf, 1, ml, f) == ml); fclose(f);
+            char *qid = pion_cli_qbe_src_id(qpath);
+            assert(qid && strcmp(qid, h1) == 0);
+            free(qid);
+            /* straddling 64 KiB boundary at three offsets */
+            const size_t offs[3] = { 65536 - 81, 65536 - 40, 65536 - 1 };
+            for (size_t k = 0; k < 3; k++) {
+                memset(qbuf, 'X', qlen);
+                memcpy(qbuf + offs[k], qtag, sizeof(qtag) - 1);
+                memcpy(qbuf + offs[k] + sizeof(qtag) - 1, h1, 64);
+                qbuf[offs[k] + ml - 1] = '\n';
+                f = fopen(qpath, "wb"); assert(f && fwrite(qbuf, 1, qlen, f) == qlen); fclose(f);
+                qid = pion_cli_qbe_src_id(qpath);
+                assert(qid && strcmp(qid, h1) == 0);
+                free(qid);
+            }
+            /* adjacent markers sharing '\n': identical accepted, distinct rejected */
+            memset(qbuf, 'Q', qlen);
+            memcpy(qbuf + 65500, qtag, sizeof(qtag) - 1);
+            memcpy(qbuf + 65500 + sizeof(qtag) - 1, h1, 64);
+            memcpy(qbuf + 65500 + ml - 1, qtag, sizeof(qtag) - 1);
+            memcpy(qbuf + 65500 + ml - 1 + sizeof(qtag) - 1, h1, 64);
+            qbuf[65500 + 2 * (ml - 1)] = '\n';
+            f = fopen(qpath, "wb"); assert(f && fwrite(qbuf, 1, qlen, f) == qlen); fclose(f);
+            qid = pion_cli_qbe_src_id(qpath);
+            assert(qid && strcmp(qid, h1) == 0);
+            free(qid);
+            memcpy(qbuf + 65500 + ml - 1 + sizeof(qtag) - 1, h2, 64);
+            f = fopen(qpath, "wb"); assert(f && fwrite(qbuf, 1, qlen, f) == qlen); fclose(f);
+            assert(pion_cli_qbe_src_id(qpath) == NULL);
+            /* distinct markers in separate chunks -> NULL */
+            memset(qbuf, 0, qlen);
+            memcpy(qbuf + 100, qtag, sizeof(qtag) - 1);
+            memcpy(qbuf + 100 + sizeof(qtag) - 1, h1, 64);
+            qbuf[100 + ml - 1] = '\n';
+            memcpy(qbuf + 90000, qtag, sizeof(qtag) - 1);
+            memcpy(qbuf + 90000 + sizeof(qtag) - 1, h2, 64);
+            qbuf[90000 + ml - 1] = '\n';
+            f = fopen(qpath, "wb"); assert(f && fwrite(qbuf, 1, qlen, f) == qlen); fclose(f);
+            assert(pion_cli_qbe_src_id(qpath) == NULL);
+            /* missing trailing newline, uppercase hex, absent, empty/missing/dir */
+            memset(qbuf, 0, 200);
+            memcpy(qbuf, qtag, sizeof(qtag) - 1);
+            memcpy(qbuf + sizeof(qtag) - 1, h1, 64);
+            qbuf[ml - 1] = 'x';
+            f = fopen(qpath, "wb"); assert(f && fwrite(qbuf, 1, 200, f) == 200); fclose(f);
+            assert(pion_cli_qbe_src_id(qpath) == NULL);
+            qbuf[sizeof(qtag) - 1] = 'A';
+            qbuf[ml - 1] = '\n';
+            f = fopen(qpath, "wb"); assert(f && fwrite(qbuf, 1, 200, f) == 200); fclose(f);
+            assert(pion_cli_qbe_src_id(qpath) == NULL);
+            free(qbuf);
+            remove(qpath);
+            assert(pion_cli_qbe_src_id(qpath) == NULL);
+            assert(pion_cli_qbe_src_id("") == NULL && pion_cli_qbe_src_id(NULL) == NULL);
+            assert(pion_cli_qbe_src_id(croot) == NULL);
+        }
         /* pion_cli_embed_read_with_fp: regular + embedded NUL + racy window + FIFO */
         {
             static const char emb_bin[7] = { 'a', 0, 'b', (char)0x80, (char)0xff, 'c', 'd' };
