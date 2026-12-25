@@ -3,6 +3,7 @@ import glob
 import os
 import random
 import re
+import shutil
 import subprocess
 import sys
 
@@ -118,6 +119,21 @@ def main():
                 few += 1
     if few < 8:
         sys.exit(f"FAIL (seed {SEED}): only {few} edits of a body spared the check of other files")
+    # Edits that are undone, all in other units: each costs what it does in a cache that has not seen the others.
+    shutil.copytree(os.path.join(TMP, "warm"), os.path.join(TMP, "before"))
+    costs = []
+    for step in range(12):
+        i = step * FILES // 12
+        path = os.path.join(LIB, "src", f"f{i:02}.pion")
+        write(path, source(i, v[i][:6] + [v[i][6] + 1] + v[i][7:]))
+        if step in (0, 8, 11):
+            shutil.copytree(os.path.join(TMP, "before"), os.path.join(TMP, f"alone{step}"))
+            alone = build(f"alone{step}", "alone_out", 4)[1]
+        costs.append(build("warm", "warm_out", 4)[1])
+        if step in (0, 8, 11) and costs[-1] != alone:
+            sys.exit(f"FAIL (seed {SEED}): after {step} undone edits another made {costs[-1]} units, and {alone} without them")
+        write(path, source(i, v[i]))
+    print(f"  12 undone edits: {costs} units")
     print(f"PASS pkg_units_incremental: 13 edits, {spared} units spared")
 
 

@@ -4695,7 +4695,8 @@ A self-contained, offline quick reference for agents writing Pion, compiled into
     `<files>` are the numbers of the files whose bodies decided the answer and `<constants>` the constants whose values did;
     a question about a body names it `<file> <name>`, or `<file> <trait> <name>` in an impl;
     it is the same for every `--jobs`, and for a build that took units from an earlier one.
-    A build reads the record that spares it the most units.
+    A build reads the record that spares it the most units, of equals the one with the most files as they are now, then the oldest.
+    When it adds a record it writes that one next, so that the sources which edits go out from and come back to keep theirs.
     After the `F` lines a record that a check of part of the files can go on from (below) has one `D<digest of the options, the interfaces of the packages below, the declarations and the initializers>`, one `T<digest of what generic bodies ask of their type arguments>`, one `O<order in which constants are initialized>`, one `S` line for each file and one for the package on what the `.pionstub` marks follow from, one `G` line for each file on what the initialization order follows from, and `N<how many of these lines there are, with the E lines>`;
     at its end it has `E<file number> <row>` lines: the `#mg` and `#fact` rows of `.peff`, `#edges` with what each function of the file calls or names, and `#embed` for a file with compile-time file builtins.
     A record that lacks a line, and a unit whose line or questions are not of this form, spare nothing.
