@@ -2737,7 +2737,7 @@ fi
 
 # E.5: Fault injection — SIGKILL 1 fork worker (no deadlock) & SIGKILL all fork workers (no SIGPIPE)
 python3 -S - "$PIONC" "$TMP_DIR" <<'PY'
-import json, os, platform, select, signal, subprocess, sys, time
+import json, os, platform, re, select, signal, subprocess, sys, time
 from contextlib import ExitStack
 
 pionc, tmp_dir = sys.argv[1:3]
@@ -2775,10 +2775,11 @@ write_pkg("fl_core", [], 40)
 mids = [f"fl_m{i}" for i in range(16)]
 for m in mids:
     write_pkg(m, ["fl_core"], 160)
-# One mid has 48 files, so it is emitted as groups of files.
+# One mid has 48 files, so it is emitted as groups of files that call each other.
 for i in range(47):
+    more = f" + stripe_{i + 17}(x)" if i < 30 else ""
     with open(os.path.join(ws, mids[0], "src", f"stripe_{i}.pion"), "w") as f:
-        f.write(f"pub fn stripe_{i}(x : Int) -> Int {{ x + {i} }}\n")
+        f.write(f"pub fn stripe_{i}(x : Int) -> Int {{ x + {i}{more} }}\n")
 adir = os.path.join(ws, "fl_app")
 os.makedirs(os.path.join(adir, "src"), exist_ok=True)
 with open(os.path.join(adir, "pion.toml"), "w") as f:
@@ -2803,6 +2804,13 @@ subprocess.run([pionc, "build", "--release", "--jobs", "1", "-o", ref_bin, adir]
                env=dict(base_env, PION_CACHE_DIR=cas_ref), check=True)
 ref_bytes = open(ref_bin, "rb").read()
 
+def pkg_records(root):
+    d = os.path.join(root, "usig")
+    return {name: open(os.path.join(d, name), "rb").read() for name in os.listdir(d) if name.endswith(".rec")}
+ref_records = pkg_records(cas_ref)
+if [len(re.findall(rb"\nQIfn:fl_m0\w*::stripe_", r)) >= 8 for r in ref_records.values()] != [True]:
+    raise SystemExit(f"FAIL [E.5]: no record of what the groups asked: {ref_records}")
+
 def direct_children(ppid):
     out = subprocess.check_output(["ps", "-eo", "pid=,ppid="], text=True)
     res = []
@@ -2819,11 +2827,12 @@ modes = ["kill_one", "kill_all"]
 if direct:
     modes.append("kill_slice")
     metrics = os.path.join(tmp_dir, "fl_slice.jsonl")
+    cas_slice = os.path.join(tmp_dir, "cas_fl_slice")
     parallel = os.path.join(tmp_dir, "fl_slice")
     os.mkdir(parallel)
     binary = os.path.join(parallel, "app")
     subprocess.run([pionc, "build", "--release", "--jobs", "4", "-o", binary, adir],
-                   env=dict(base_env, PION_CACHE_DIR=os.path.join(tmp_dir, "cas_fl_slice"),
+                   env=dict(base_env, PION_CACHE_DIR=cas_slice,
                             PION_WS_QBE_OVERLAP_MIN_BYTES="1", PION_SCALE_METRICS_OUT=metrics),
                    timeout=30, check=True)
     with open(metrics) as f:
@@ -2832,6 +2841,8 @@ if direct:
         raise SystemExit("FAIL [E.5-slice]: missing QBE overlap")
     if open(binary, "rb").read() != ref_bytes:
         raise SystemExit("FAIL [E.5-slice]: --jobs 1/4 binary mismatch")
+    if pkg_records(cas_slice) != ref_records:
+        raise SystemExit("FAIL [E.5-slice]: --jobs 1/4 package record mismatch")
 
 for mode in modes:
     cas = os.path.join(tmp_dir, f"cas_fl_{mode}")
@@ -2900,6 +2911,8 @@ for mode in modes:
         raise SystemExit(f"FAIL [E.5-{mode}]: rc={proc.returncode} (killed={killed})\n{out}\n{err}")
     if open(out_bin, "rb").read() != ref_bytes:
         raise SystemExit(f"FAIL [E.5-{mode}]: output binary differs from --jobs 1 reference after recovery")
+    if pkg_records(cas) != ref_records:
+        raise SystemExit(f"FAIL [E.5-{mode}]: package record differs from --jobs 1 reference after recovery")
     if mode == "kill_slice":
         for sub in ("ws_stage", "ssa_tmp"):
             root = os.path.join(cas, sub)

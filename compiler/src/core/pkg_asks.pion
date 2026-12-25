@@ -1,0 +1,355 @@
+// ---------------------------------------------------------------------------
+// What a unit of `pkg_groups.pion` learns about the rest of its package.
+//
+// Declarations are the same for every unit. Beyond them a unit may depend on
+// functions of other files through these questions alone:
+//   I  whether a function can be inlined, and its normalized body
+//   N  which closure parameters do not escape, A  which aggregate ones
+//   O  what a call may release, M  whether it may write certain arrays
+//   T  whether it returns literal strings only
+//   S  whether its result slot may be null
+//   B  a body lowered here for any other reason
+//   G  a generic: its body and those of the generics it reaches
+//   C  the value of a constant
+//   P  the order in which constants are initialized (it follows from bodies)
+// The judge, a generator of its own, answers from scratch: no answer rests on
+// what was asked before, so all processes and orders agree. An answer names the
+// files it read. While those stay the same, so does the answer.
+// ---------------------------------------------------------------------------
+
+///|
+/// `files` are the source files whose bodies decided `digest`, `consts` the
+/// constants whose value did.
+struct PkgAnswer {
+  digest : String
+  files : Array[Int]
+  consts : Array[String]
+}
+
+///|
+/// Answers for all units of one process.
+struct PkgJudge {
+  g : QbeGen
+  scratch : PkgAsks
+  files : Map[String, Int]
+  answers : Map[String, PkgAnswer]
+  masks : Map[String, Int64]
+  effs : Map[String, Array[String]]
+  cands : Map[String, Option[PirInlineCand]]
+  /// Digest of each body written so far, by the position of its function.
+  bodies : Map[String, String]
+  /// `pkg_ask_line` of each question written so far.
+  lines : Map[String, String]
+}
+
+///|
+/// The side of one generator: a unit asks `judge`; the judge itself has none
+/// and collects what it reads.
+struct PkgAsks {
+  judge : Option[PkgJudge]
+  /// Paths of the unit's own files: their functions are no question.
+  own : Map[String, Bool]
+  asked : Map[String, Bool]
+  /// `asked` in order.
+  order : Array[String]
+  files : Map[String, Bool]
+  consts : Map[String, Bool]
+  /// Bodies that went into an inline candidate.
+  bodies : Array[FnDecl]
+}
+
+///|
+fn pkg_asks_new(judge : Option[PkgJudge]) -> PkgAsks {
+  PkgAsks::{
+    judge, own: Map([]), asked: Map([]), order: [], files: Map([]), consts: Map([]), bodies: [],
+  }
+}
+
+///|
+fn pkg_judge_new(g : QbeGen, pkg : Package) -> PkgJudge {
+  let scratch = pkg_asks_new(None)
+  pir_get_lg(g).asks = Some(scratch)
+  let files : Map[String, Int] = Map([])
+  for i, f in pkg.files { files.set(f.path, i) }
+  PkgJudge::{ g, scratch, files, answers: Map([]), masks: Map([]), effs: Map([]), cands: Map([]), bodies: Map([]), lines: Map([]) }
+}
+
+///|
+/// The asking side of a unit, when `fd` of package `cpkg` is not its own.
+fn pkg_asks_for(g : QbeGen, lg : LG, cpkg : String, fd : FnDecl) -> Option[PkgAsks] {
+  match lg.asks {
+    Some(a) if a.judge is Some(_) && cpkg == g.tc.pkg_name && !a.own.contains(fd.span.file) => Some(a)
+    _ => None
+  }
+}
+
+///|
+fn pkg_asks_note(a : PkgAsks, q : String) -> Unit {
+  if !a.asked.contains(q) {
+    a.asked.set(q, true)
+    a.order.push(q)
+  }
+}
+
+///|
+/// `eval`'s answer to `q`, from the judge's generator with nothing remembered.
+fn pkg_ask[T](
+  a : PkgAsks, q : String, known : (PkgJudge) -> Map[String, T],
+  eval : (QbeGen, LG) -> T, show : (PkgJudge, T) -> String,
+) -> T {
+  pkg_asks_note(a, q)
+  let j = match a.judge { Some(j) => j; None => panic("ICE: the judge asks " + q) }
+  if known(j).get(q) is Some(v) { return v }
+  let lg = pir_get_lg(j.g)
+  pkg_judge_forget(j, lg)
+  let v = eval(j.g, lg)
+  let files : Array[Int] = []
+  for path in j.scratch.files.keys() { files.push(j.files.get(path).unwrap_or(-1)) }
+  files.sort()
+  let consts = j.scratch.consts.keys()
+  consts.sort()
+  j.answers.set(q, PkgAnswer::{ digest: show(j, v), files, consts })
+  known(j).set(q, v)
+  v
+}
+
+///|
+/// Lowered bodies stay: they follow from one function alone.
+fn pkg_judge_forget(j : PkgJudge, lg : LG) -> Unit {
+  let g = j.g
+  if g.own_rel.length() > 0 { g.own_rel.clear() }
+  if g.no_arr_mut_cache.length() > 0 { g.no_arr_mut_cache.clear() }
+  if g.immortal_str_ret_cache.length() > 0 { g.immortal_str_ret_cache.clear() }
+  g.no_arr_mut_tent.clear()
+  if lg.pir_inline_cand_cache.length() > 0 { lg.pir_inline_cand_cache.clear() }
+  if lg.pir_noescape_cache.length() > 0 { lg.pir_noescape_cache.clear() }
+  if lg.pir_agg_noescape_cache.length() > 0 { lg.pir_agg_noescape_cache.clear() }
+  let s = j.scratch
+  if s.files.length() > 0 { s.files.clear() }
+  if s.consts.length() > 0 { s.consts.clear() }
+  s.bodies.clear()
+}
+
+///|
+/// The judge looked `fd` up: its answer may rest on that body.
+fn pkg_asks_read(g : QbeGen, lg : LG, cpkg : String, fd : FnDecl) -> Unit {
+  match lg.asks {
+    Some(a) if a.judge is None && cpkg == g.tc.pkg_name => a.files.set(fd.span.file, true)
+    _ => ()
+  }
+}
+
+///|
+fn pkg_ask_mask(a : PkgAsks, q : String, eval : (QbeGen, LG) -> Int64) -> Int64 {
+  pkg_ask(a, q, fn(j) { j.masks }, eval, fn(_, m) { m.to_string() })
+}
+
+///|
+fn pkg_ask_bool(a : PkgAsks, q : String, eval : (QbeGen, LG) -> Bool) -> Bool {
+  pkg_ask_mask(a, q, fn(g, lg) { if eval(g, lg) { 1L } else { 0L } }) != 0L
+}
+
+///|
+fn pkg_ask_no_arr_mut(a : PkgAsks, key : String, req_kind : Int, mut_field : String, bk : Int, ety : Ty) -> Bool {
+  let sb = StringBuilder()
+  sb.write_string("M" + key + " " + req_kind.to_string() + " " + mut_field + " " + bk.to_string() + " ")
+  if bk != 0 { ty_code_write(sb, ety) }
+  pkg_ask_bool(a, sb.to_string(), fn(g, lg) {
+    pir_fn_no_arr_mut_vis(g, lg, key, req_kind, mut_field, [], [0, 256, 0], bk, ety)
+  })
+}
+
+///|
+fn pkg_ask_effects(a : PkgAsks, key : String) -> Array[String] {
+  pkg_ask(a, "O" + key, fn(j) { j.effs }, fn(g, lg) { borrow_oi_rel(g, lg, key) }, fn(_, eff) { eff.join(",") })
+}
+
+///|
+/// The digest covers every body spliced into the candidate, its own included.
+/// A `#verify` caller (`IV|`) takes bodies whose arithmetic it checks, which no
+/// other caller may.
+fn pkg_ask_inline_cand(a : PkgAsks, key : String, verify : Bool) -> Option[PirInlineCand] {
+  pkg_ask(a, (if verify { "IV|" } else { "I" }) + key, fn(j) { j.cands }, fn(g, lg) {
+    g.in_verify = verify
+    let ctx = PirInlineCtx::{
+      g, lg, caller_cost: 0, next_id: 0, budget_used: 0, stack: [], self_fn_key: "", used_init: false,
+      root_body: LBlock::{ stmts: [], tail: None }, root_params: [], root_extra: [], used_names: Map([]),
+    }
+    let cand = pir_get_inline_cand_in(ctx, key, [], Map([]))
+    g.in_verify = false
+    cand
+  }, fn(j, cand) { if cand is None { "-" } else { pkg_bodies_digest(j, j.scratch.bodies) } })
+}
+
+///|
+/// The judge accepted `fd` as an inline candidate.
+fn pkg_asks_inlined(g : QbeGen, lg : LG, cpkg : String, fd : FnDecl) -> Unit {
+  match lg.asks {
+    Some(a) if a.judge is None && cpkg == g.tc.pkg_name => a.bodies.push(fd)
+    _ => ()
+  }
+}
+
+///|
+fn pkg_bodies_digest(j : PkgJudge, fds : Array[FnDecl]) -> String {
+  let all : Array[String] = []
+  for fd in fds {
+    let k = span_key(fd.span)
+    all.push(match j.bodies.get(k) {
+      Some(d) => d
+      None => {
+        let d = pkg_body_digest(fd)
+        j.bodies.set(k, d)
+        d
+      }
+    })
+  }
+  if all.length() == 1 { all[0] } else { slice_str(cas_sha256_hex(all.join(" ")), 0, 32) }
+}
+
+///|
+/// A body as `generic_body_digest` writes it: with the lines that code
+/// generation can read, and no others.
+fn pkg_body_digest(fd : FnDecl) -> String {
+  let sb = StringBuilder()
+  let loc = StubLocCtx::{
+    ..stub_loc_disabled(), enabled: true, generic_symbol_lines: true, cur_file: "@unit",
+    last_raw_file: fd.span.file, last_san_file: "@unit", verify: fd.is_verify || fd.is_verify_opaque,
+  }
+  sb.write_string(stub_fn_key(fd) + "\n")
+  if fd.type_params.length() > 0 { stub_write_loc(sb, loc, fd.span) }
+  stub_write_stmts_loc(sb, loc, fd.body)
+  slice_str(cas_sha256_hex(sb.to_string()), 0, 32)
+}
+
+///|
+/// A unit names or lowers `fd` of `cpkg`.
+fn pkg_asks_body(lg : LG, cpkg : String, fd : FnDecl) -> Unit {
+  let a = match lg.asks { Some(a) if a.judge is Some(_) => a; _ => return }
+  let j = match a.judge { Some(j) => j; None => return }
+  if cpkg != "" && cpkg != j.g.tc.pkg_name { return }
+  let generic = fd.type_params.length() > 0
+  if !generic && a.own.contains(fd.span.file) { return }
+  let at = j.files.get(fd.span.file).unwrap_or(-1).to_string()
+  let q = (if generic { "G" } else { "B" }) + at + " " + stub_fn_key(fd)
+  if generic && a.asked.contains(q) { return }
+  pkg_asks_note(a, q)
+  if j.answers.contains(q) { return }
+  let bodies = if generic { pkg_generic_reach(j, fd) } else { [fd] }
+  let files : Array[Int] = []
+  for b in bodies {
+    let i = j.files.get(b.span.file).unwrap_or(-1)
+    if !files.contains(i) { files.push(i) }
+  }
+  files.sort()
+  j.answers.set(q, PkgAnswer::{ digest: pkg_bodies_digest(j, bodies), files, consts: [] })
+}
+
+///|
+/// `fd` and the generics of this package it calls or mentions, transitively.
+/// Imported ones follow from the interfaces, and load their bodies on demand.
+fn pkg_generic_reach(j : PkgJudge, fd : FnDecl) -> Array[FnDecl] {
+  let tc = j.g.tc
+  let out : Array[FnDecl] = []
+  let seen : Map[String, Bool] = Map([])
+  let add = fn(f : FnDecl) -> Unit {
+    let k = span_key(f.span)
+    if f.type_params.length() > 0 && j.files.contains(f.span.file) && !seen.contains(k) {
+      seen.set(k, true)
+      out.push(f)
+    }
+  }
+  add(fd)
+  let named = fn(item : String) -> Unit {
+    if tc.fns.get(item) is Some(fi) { add(fi.decl) }
+    if tc.methods.get(item) is Some(fi) { add(fi.decl) }
+  }
+  let mut i = 0
+  while i < out.length() {
+    let _ = qbe_ast_any_stmts(out[i].body, 0, -1, false, fn(e, _) {
+      match e {
+        EIdent(n, _) => named(n)
+        EPath(q, n, _) => named(q + "::" + n)
+        ECall(_, _, sp) | EMethodCall(_, _, _, sp) => {
+          if tc_call_target_get(tc, sp) is Some(t) {
+            let (pkg, item) = qual_pair(t)
+            if pkg == "" || pkg == tc.pkg_name { named(item) }
+          }
+          if rm_get(tc.resolved_method_calls, sp, RM_TAG_BARE) is Some(m) {
+            let (pkg, item) = qual_pair(m)
+            if pkg == "" || pkg == tc.pkg_name { named(item) }
+          }
+        }
+        _ => ()
+      }
+      0
+    }, fn(_, _) { 0 })
+    i = i + 1
+  }
+  out
+}
+
+///|
+fn pkg_asks_const(g : QbeGen, cpkg : String, cname : String) -> Unit {
+  if cpkg != g.tc.pkg_name { return }
+  match pir_get_lg(g).asks {
+    Some(a) => if a.judge is None { a.consts.set(cname, true) } else { pkg_asks_note(a, "C" + cname) }
+    None => ()
+  }
+}
+
+///|
+/// What generated code knows of a constant without reading it.
+fn pkg_const_digest(g : QbeGen, name : String) -> String {
+  let class = mg_const_class_of(g.tc, name).to_string()
+  if g.const_int_vals.get(name) is Some(v) { return class + "i" + v.to_string() }
+  if g.const_u32_vals.get(name) is Some(v) { return class + "u" + v.to_string() }
+  if g.const_i64_vals.get(name) is Some(v) { return class + "l" + v.to_string() }
+  if g.const_u64_vals.get(name) is Some(v) { return class + "g" + v.to_string() }
+  if g.const_f32_bits.get(name) is Some(v) { return class + "f" + v.to_string() }
+  if g.const_f32_lits.get(name) is Some(v) { return class + "F" + v }
+  if g.const_f64_bits.get(name) is Some(v) { return class + "d" + v.to_string() }
+  if g.const_f64_lits.get(name) is Some(v) { return class + "D" + v }
+  if g.const_bool_vals.get(name) is Some(v) { return class + (if v { "t" } else { "n" }) }
+  class
+}
+
+///|
+/// One line `<question>\t<digest>\t<files>\t<constants>` per question of a unit.
+fn pkg_asks_lines(a : PkgAsks) -> Array[String] {
+  let out : Array[String] = []
+  let j = match a.judge { Some(j) => j; None => return out }
+  for q in a.order {
+    out.push(match j.lines.get(q) {
+      Some(line) => line
+      None => {
+        let line = pkg_ask_line(j, q)
+        j.lines.set(q, line)
+        line
+      }
+    })
+  }
+  out
+}
+
+///|
+fn pkg_ask_line(j : PkgJudge, q : String) -> String {
+  let sb = StringBuilder()
+  sb.write_string(q)
+  sb.write_char('\t')
+  if q.starts_with("C") {
+    sb.write_string(pkg_const_digest(j.g, slice_str(q, 1, q.length())) + "\t\t")
+  } else if q == "P" {
+    sb.write_string(slice_str(cas_sha256_hex(j.g.tc.const_init_order.join(" ")), 0, 32) + "\t\t")
+  } else if j.answers.get(q) is Some(r) {
+    sb.write_string(r.digest)
+    sb.write_char('\t')
+    for i, f in r.files {
+      if i > 0 { sb.write_char(',') }
+      sb.write_string(f.to_string())
+    }
+    sb.write_char('\t')
+    sb.write_string(r.consts.join(","))
+  }
+  sb.to_string()
+}
