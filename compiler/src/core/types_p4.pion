@@ -2047,39 +2047,34 @@ fn check_call_expr(
           Some(TFixedArray(e)) => Some(e)
           _ => None
         }
-        if args.length() >= 1 {
-          let lty = check_expr(tc, env, args[0], Some(TInt))
-          if !ty_compat(TInt, lty) {
-            tc_err(
-              tc,
-              expr_span(args[0]),
-              "E_TYPE_MISMATCH",
-              "`FixedArray::makei` length must be `Int`",
-              "Int",
-              ty_to_string(lty),
-              "pass an `Int` length",
-            )
-          }
+        if !tc_builtin_arity(tc, env, "FixedArray::makei", args, sp, 2, "FixedArray::makei(n, f)") {
+          return TFixedArray(exp_elem.unwrap_or(TError))
+        }
+        let lty = check_expr(tc, env, args[0], Some(TInt))
+        if !ty_compat(TInt, lty) {
+          tc_err(
+            tc,
+            expr_span(args[0]),
+            "E_TYPE_MISMATCH",
+            "`FixedArray::makei` length must be `Int`",
+            "Int",
+            ty_to_string(lty),
+            "pass an `Int` length",
+          )
         }
         let exp_fn : Option[Ty] = match exp_elem {
           Some(e) => Some(TFn([TInt], e))
           None => None
         }
-        let ety = if args.length() >= 2 {
-          let fty = check_expr(tc, env, args[1], exp_fn)
-          match fty {
-            TFn(_, rt) => rt
-            _ =>
-              match exp_elem {
-                Some(e) => e
-                None => TError
-              }
-          }
-        } else {
-          match exp_elem {
-            Some(e) => e
-            None => TError
-          }
+        let fty = check_expr(tc, env, args[1], exp_fn)
+        // The caller compares the element type with what it expects.
+        let _ = tc_callback_ok(
+          tc, args[1], TFn([TInt], TError), fty, "`FixedArray::makei` expects a function from an index to its element",
+          "pass `fn(i : Int) -> T { ... }`",
+        )
+        let ety = match fty {
+          TFn(_, rt) => rt
+          _ => exp_elem.unwrap_or(TError)
         }
         return TFixedArray(ety)
       }
@@ -4408,7 +4403,7 @@ fn check_scope_expr(
   if env.in_no_io {
     tc_no_io_call_err(tc, env, sp, "scope")
     env.next_scope_callback = f_expr is EClosure(_, _, _, _)
-    let _ = check_expr(tc, env, f_expr, Some(TFn([TScope], TUnit)))
+    check_scope_callback(tc, env, f_expr)
     return TUnit
   }
   let wty = check_expr(tc, env, w_expr, Some(TWorld))
@@ -4425,10 +4420,37 @@ fn check_scope_expr(
   }
   env.next_clo_once = true
   env.next_scope_callback = f_expr is EClosure(_, _, _, _)
-  let _ = check_expr(tc, env, f_expr, Some(TFn([TScope], TUnit)))
+  check_scope_callback(tc, env, f_expr)
   env.next_clo_once = false
   env.next_scope_callback = false
   TUnit
+}
+
+///|
+fn check_scope_callback(tc : TypeChecker, env : Env, f_expr : Expr) -> Unit {
+  let want = TFn([TScope], TUnit)
+  let fty = check_expr(tc, env, f_expr, Some(want))
+  let _ = tc_callback_ok(
+    tc, f_expr, want, fty, "`scope` expects a function that takes the `Scope` and returns `Unit`",
+    "pass `fn(s : Scope) -> Unit { ... }`",
+  )
+}
+
+///|
+/// A callback that a built-in calls (`scope`, `spawn`, `Mutex::with_lock`, `FixedArray::makei`)
+/// must have the signature of that call, which is generated without another check: a wrong one
+/// would read registers nobody set. Reports a mismatch at the callback; a `TError` return in
+/// `want` accepts any result.
+fn tc_callback_ok(tc : TypeChecker, f : Expr, want : Ty, found : Ty, msg : String, fixit : String) -> Bool {
+  let ok = ty_compat(want, found)
+  if !ok {
+    let exp = match want {
+      TFn(ps, TError) if ps.length() == 1 => "(" + ty_to_string(ps[0]) + ") -> R"
+      _ => ty_to_string(want)
+    }
+    tc_err(tc, expr_span(f), "E_TYPE_MISMATCH", msg, exp, ty_to_string(found), fixit)
+  }
+  ok
 }
 
 ///|
@@ -4650,9 +4672,14 @@ fn check_spawn_expr(
     (EIdent(name, _), EClosure(_, _, _, _)) => name
     _ => ""
   }
-  let _ = check_expr(tc, env, f_expr, Some(TFn([], TUnit)))
+  let want = TFn([], TUnit)
+  let fty = check_expr(tc, env, f_expr, Some(want))
   env.next_spawn_scope = ""
   env.next_clo_once = false
+  let _ = tc_callback_ok(
+    tc, f_expr, want, fty, "`spawn` expects a function that takes no arguments and returns `Unit`",
+    "pass `fn() -> Unit { ... }`; it can capture values from outside, such as the `World`",
+  )
   TUnit
 }
 

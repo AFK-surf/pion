@@ -17,6 +17,14 @@ Common causes include a function body returning a different type than its declar
 
 `E_TYPE_MISMATCH` is also emitted for non-regular polymorphic recursion whose type arguments grow unboundedly inside a recursive generic call cycle (for example, passing `Array[T]` or `Option[T]` for `T` along a cycle). There is no automatic edit for this case; break the growth cycle by keeping type parameters unchanged or permuted across recursive calls, erasing/boxing the recursive representation with a non-growing type, or converting the recursion to an explicit loop.
 
+`E_TYPE_MISMATCH` is also emitted when the function passed to `scope`, `spawn`, `Mutex::with_lock` or `FixedArray::makei` does not have the parameters or the result the built-in calls it with. There is no automatic edit, because a removed parameter may be used in the body. Write instead:
+
+- `spawn(s, fn(w2 : World) -> Unit { ... })`: remove the parameter and use the `World` from outside (`fn() -> Unit { io_println(w, ...) }`); a task receives nothing from `spawn`.
+- `spawn(s, f)` where `f` takes arguments or returns a value: wrap the call, `fn() -> Unit { let _ = f(x) }`, and send a result back through a `Channel` or `Mutex`.
+- `scope(w, fn() { ... })`: take the scope, `fn(s : Scope) -> Unit { ... }` (`_s` when unused).
+- `m.with_lock(fn() { ... })`: take the guarded value, `fn(v : T) { ... }` (`_v` when unused).
+- `FixedArray::makei(n, fn() { ... })`: take the index, `fn(i : Int) -> T { ... }` (`_i` when unused).
+
 `E_TYPE_MISMATCH` is also emitted when `Array::contains`, `Array::index_of`, `FixedArray::contains`, `FixedArray::index_of`, `ImmArray::contains`, or `ImmArray::index_of` is called on a non-`Eq` element type (such as a struct or payload enum without `#derive(Eq)` / `impl Eq`, a function type, or a `Map`). There is no automatic edit because value equality semantics are user-defined; add `#derive(Eq)` or `impl Eq` on your type, or write an explicit loop comparing the desired fields or matching variants.
 
 ```pion before

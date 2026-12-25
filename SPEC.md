@@ -1024,6 +1024,9 @@ bench "bench name" {
   - `pionc fmt` formats Pion-JSX (nested tags, fragments, self-closing tags, multi-line attributes) deterministically and idempotently without disturbing `<` / `>` / `..<` / `=>` / `->` operators.
 - Concurrency (Pion native):
   - `scope(world, fn(s : Scope) -> Unit { spawn(s, fn() -> Unit { ... }) })`
+    - The callback of `scope` has type `(Scope) -> Unit` and the task of `spawn` has type `() -> Unit`.
+      A function with other parameters or another result, or a value that is not a function, is `E_TYPE_MISMATCH` at the callback, whether it is a closure literal, a named function or a local.
+      As in any `() -> Unit` position, a closure without a declared result type may end in a value, which is discarded.
     - `spawn` requires a named function or a closure whose captures can be checked for `Send` or unique ownership.
       Computed function values such as those obtained by indexing an array or reading a struct field are rejected with `E_NOT_SEND` if the frontend cannot establish that they are safe to transfer.
       Top-level function values with opaque initializers are conservatively treated as mutable shared state.
@@ -1064,6 +1067,7 @@ bench "bench name" {
       Arity is checked (`E_ARITY_MISMATCH`): `send` and `try_send` each take exactly 1 argument and `try_drain` 2 (`dst` must be `Array[T]` of the channel's element type and `max` an `Int`, else `E_TYPE_MISMATCH`);
       `recv` / `try_recv` / `close` take none (`E_TYPE_MISMATCH`, like other zero-argument built-ins).
   - `Mutex::new(v)`, `m.with_lock(fn(v : T) -> R { ... })` / `m.lock()` + `m.set(v)` + `m.unlock()` / `m.unlock(v)`, `m.update(fn(v : T) -> T { ... })`, `m.replace_with(fn(v : T) -> (T, R) { ... })`, `m.replace(v)`
+    - The callback of `with_lock` takes exactly the guarded value: another parameter count or parameter type, or a value that is not a function, is `E_TYPE_MISMATCH` at the callback, as for `update` and `replace_with`.
     - `Mutex::new(v)`, `m.set(v)`, `m.replace(v)` and `m.unlock(v)` accept `Send` values or a freshly constructed or explicitly moved uniquely owned value.
       A plain local binding of a mutable payload could retain an alias after the store and requires an explicit `move` when uniqueness is established.
       An unconstrained type parameter gets no exemption.
@@ -1193,7 +1197,7 @@ bench "bench name" {
   - `FixedArray[T]` is a distinct fixed-length type that adds zero bytes of runtime code.
     On 64-bit native targets it shares the heap layout of `Array[T]`: a 32-byte `PionArray` header whose data pointer addresses inline storage for small arrays or a separate heap buffer for larger arrays.
     For a known length, prefer `Array::make(n, init)` or `FixedArray::make(n, init)` with indexed writes over `Array::with_capacity(n)` with repeated `push` calls.
-    - Fixed-array operations: `FixedArray::make(len, init)`, `FixedArray::makei(len, f)`, `FixedArray::from_array(a)`, `[...]` when expected type is `FixedArray[T]`, indexing `a[i]` / `a[i] = v` / compound assign, `length()`, `contains(v)`, `index_of(v) -> Option[Int]`, `fill(v)`, `copy()`, `blit_to(dst, len~, src_offset~=0, dst_offset~=0)`, `for [i,] x in a`, and `array_data_ptr(a)` / `fixed_array_data_ptr(a)`
+    - Fixed-array operations: `FixedArray::make(len, init)`, `FixedArray::makei(len, f)` with `f : (Int) -> T` (another argument count is `E_ARITY_MISMATCH`, another kind of `f` `E_TYPE_MISMATCH`), `FixedArray::from_array(a)`, `[...]` when expected type is `FixedArray[T]`, indexing `a[i]` / `a[i] = v` / compound assign, `length()`, `contains(v)`, `index_of(v) -> Option[Int]`, `fill(v)`, `copy()`, `blit_to(dst, len~, src_offset~=0, dst_offset~=0)`, `for [i,] x in a`, and `array_data_ptr(a)` / `fixed_array_data_ptr(a)`
   - `ImmArray[T]` (shallowly immutable `Send` sequence type backed by `PionArray`, distinct from `Array[T]` / `FixedArray[T]`, 0-byte runtime): `ImmArray::new()`, `ImmArray::make(n, val)`, `ImmArray::from_array(a)` / `a.to_imm()` (on `Array[T]` and `FixedArray[T]`;
     allocates an independent backing buffer via `pion_arr_copy` with RC retain so subsequent mutation of `a` never aliases `ImmArray`;
     note immutability is shallow: slots and length cannot be mutated through `ImmArray`, while if `T` itself is a mutable type such as `Array[Int]`, `from_array`/`to_imm` share element references and `ImmArray[T]` is `!Send` so it cannot cross threads), `a.take_imm()` (on `Array[T]`;
