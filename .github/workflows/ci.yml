@@ -699,9 +699,10 @@ jobs:
           command -v clang >/dev/null 2>&1 || MISSING="$MISSING clang"
           if ! ld.lld --version >/dev/null 2>&1; then
             # The runner image ships a versioned lld-NN (/usr/bin/ld.lld-NN) without the
-            # unversioned links the 5 KB `lld` metapackage adds; link the newest working
-            # one into a runner-temp PATH entry instead of paying apt-get update +
-            # install (~15 s) for those links. Anything unusable falls back to apt-get.
+            # unversioned links the 5 KB `lld` metapackage adds, and Rust's preinstalled
+            # rust-lld (whose libLLVM startup is >2x faster than Ubuntu's lld-18 on ARM64).
+            # Prefer rust-lld for ld.lld when usable, keeping lld-NN links for companion tools
+            # (lld, lld-link, wasm-ld) and as fallback. Anything unusable falls back to apt-get.
             LLD_VER=""
             for p in /usr/bin/ld.lld-*; do
               v=${p##*/ld.lld-}
@@ -709,19 +710,53 @@ jobs:
               [ -f "$p" ] && [ -x "$p" ] || continue
               if [ -z "$LLD_VER" ] || [ "$v" -gt "$LLD_VER" ]; then LLD_VER=$v; fi
             done
-            if [ -n "$LLD_VER" ]; then
+            RUST_LLD=""
+            if command -v rustc >/dev/null 2>&1; then
+              _rs=$(rustc --print sysroot 2>/dev/null || true)
+              if [ -n "$_rs" ]; then
+                for p in "$_rs"/lib/rustlib/*/bin/rust-lld; do
+                  [ -f "$p" ] && [ -x "$p" ] && { RUST_LLD=$p; break; }
+                done
+              fi
+            fi
+            if [ -z "$RUST_LLD" ]; then
+              for p in "${RUSTUP_HOME:-/nonexistent}"/toolchains/*/lib/rustlib/*/bin/rust-lld \
+                       /etc/skel/.rustup/toolchains/*/lib/rustlib/*/bin/rust-lld; do
+                [ -f "$p" ] && [ -x "$p" ] && { RUST_LLD=$p; break; }
+              done
+            fi
+            if [ -n "$LLD_VER" ] || [ -n "$RUST_LLD" ]; then
               LLD_DIR="${RUNNER_TEMP:-/tmp}/pion-lld-bin"
               mkdir -p "$LLD_DIR" || true
-              for t in ld.lld lld lld-link wasm-ld; do
-                if { [ "$t" = ld.lld ] || ! command -v "$t" >/dev/null 2>&1; } &&
-                   [ -f "/usr/bin/$t-$LLD_VER" ] && [ -x "/usr/bin/$t-$LLD_VER" ]; then
-                  ln -sf "/usr/bin/$t-$LLD_VER" "$LLD_DIR/$t" || true
-                fi
-              done
+              if [ -n "$LLD_VER" ]; then
+                for t in ld.lld lld lld-link wasm-ld; do
+                  if { [ "$t" = ld.lld ] || ! command -v "$t" >/dev/null 2>&1; } &&
+                     [ -f "/usr/bin/$t-$LLD_VER" ] && [ -x "/usr/bin/$t-$LLD_VER" ]; then
+                    ln -sf "/usr/bin/$t-$LLD_VER" "$LLD_DIR/$t" || true
+                  fi
+                done
+              fi
+              LLD_PICK=""
+              if [ -n "$RUST_LLD" ]; then
+                ln -sf "$RUST_LLD" "$LLD_DIR/ld.lld" || true
+                _lld_ver_out="$("$LLD_DIR/ld.lld" --version 2>/dev/null || true)"
+                case "$_lld_ver_out" in
+                  *'LLD '*)
+                    LLD_PICK="rust-lld ($RUST_LLD)"
+                    ;;
+                  *)
+                    if [ -n "$LLD_VER" ] && [ -f "/usr/bin/ld.lld-$LLD_VER" ] && [ -x "/usr/bin/ld.lld-$LLD_VER" ]; then
+                      ln -sf "/usr/bin/ld.lld-$LLD_VER" "$LLD_DIR/ld.lld" || true
+                    else
+                      rm -f "$LLD_DIR/ld.lld"
+                    fi
+                    ;;
+                esac
+              fi
               if (PATH="$LLD_DIR:$PATH"; ld.lld --version) >/dev/null 2>&1; then
                 PATH="$LLD_DIR:$PATH"
                 echo "$LLD_DIR" >> "${GITHUB_PATH:-/dev/null}"
-                echo "Reusing preinstalled lld-$LLD_VER for ld.lld (skipping apt-get)"
+                echo "Reusing preinstalled ${LLD_PICK:-lld-$LLD_VER} for ld.lld (skipping apt-get)"
               else
                 rm -rf "$LLD_DIR"
               fi
@@ -915,9 +950,10 @@ jobs:
           command -v clang >/dev/null 2>&1 || MISSING="$MISSING clang"
           if ! ld.lld --version >/dev/null 2>&1; then
             # The runner image ships a versioned lld-NN (/usr/bin/ld.lld-NN) without the
-            # unversioned links the 5 KB `lld` metapackage adds; link the newest working
-            # one into a runner-temp PATH entry instead of paying apt-get update +
-            # install (~15 s) for those links. Anything unusable falls back to apt-get.
+            # unversioned links the 5 KB `lld` metapackage adds, and Rust's preinstalled
+            # rust-lld (whose libLLVM startup is >2x faster than Ubuntu's lld-18 on ARM64).
+            # Prefer rust-lld for ld.lld when usable, keeping lld-NN links for companion tools
+            # (lld, lld-link, wasm-ld) and as fallback. Anything unusable falls back to apt-get.
             LLD_VER=""
             for p in /usr/bin/ld.lld-*; do
               v=${p##*/ld.lld-}
@@ -925,19 +961,53 @@ jobs:
               [ -f "$p" ] && [ -x "$p" ] || continue
               if [ -z "$LLD_VER" ] || [ "$v" -gt "$LLD_VER" ]; then LLD_VER=$v; fi
             done
-            if [ -n "$LLD_VER" ]; then
+            RUST_LLD=""
+            if command -v rustc >/dev/null 2>&1; then
+              _rs=$(rustc --print sysroot 2>/dev/null || true)
+              if [ -n "$_rs" ]; then
+                for p in "$_rs"/lib/rustlib/*/bin/rust-lld; do
+                  [ -f "$p" ] && [ -x "$p" ] && { RUST_LLD=$p; break; }
+                done
+              fi
+            fi
+            if [ -z "$RUST_LLD" ]; then
+              for p in "${RUSTUP_HOME:-/nonexistent}"/toolchains/*/lib/rustlib/*/bin/rust-lld \
+                       /etc/skel/.rustup/toolchains/*/lib/rustlib/*/bin/rust-lld; do
+                [ -f "$p" ] && [ -x "$p" ] && { RUST_LLD=$p; break; }
+              done
+            fi
+            if [ -n "$LLD_VER" ] || [ -n "$RUST_LLD" ]; then
               LLD_DIR="${RUNNER_TEMP:-/tmp}/pion-lld-bin"
               mkdir -p "$LLD_DIR" || true
-              for t in ld.lld lld lld-link wasm-ld; do
-                if { [ "$t" = ld.lld ] || ! command -v "$t" >/dev/null 2>&1; } &&
-                   [ -f "/usr/bin/$t-$LLD_VER" ] && [ -x "/usr/bin/$t-$LLD_VER" ]; then
-                  ln -sf "/usr/bin/$t-$LLD_VER" "$LLD_DIR/$t" || true
-                fi
-              done
+              if [ -n "$LLD_VER" ]; then
+                for t in ld.lld lld lld-link wasm-ld; do
+                  if { [ "$t" = ld.lld ] || ! command -v "$t" >/dev/null 2>&1; } &&
+                     [ -f "/usr/bin/$t-$LLD_VER" ] && [ -x "/usr/bin/$t-$LLD_VER" ]; then
+                    ln -sf "/usr/bin/$t-$LLD_VER" "$LLD_DIR/$t" || true
+                  fi
+                done
+              fi
+              LLD_PICK=""
+              if [ -n "$RUST_LLD" ]; then
+                ln -sf "$RUST_LLD" "$LLD_DIR/ld.lld" || true
+                _lld_ver_out="$("$LLD_DIR/ld.lld" --version 2>/dev/null || true)"
+                case "$_lld_ver_out" in
+                  *'LLD '*)
+                    LLD_PICK="rust-lld ($RUST_LLD)"
+                    ;;
+                  *)
+                    if [ -n "$LLD_VER" ] && [ -f "/usr/bin/ld.lld-$LLD_VER" ] && [ -x "/usr/bin/ld.lld-$LLD_VER" ]; then
+                      ln -sf "/usr/bin/ld.lld-$LLD_VER" "$LLD_DIR/ld.lld" || true
+                    else
+                      rm -f "$LLD_DIR/ld.lld"
+                    fi
+                    ;;
+                esac
+              fi
               if (PATH="$LLD_DIR:$PATH"; ld.lld --version) >/dev/null 2>&1; then
                 PATH="$LLD_DIR:$PATH"
                 echo "$LLD_DIR" >> "${GITHUB_PATH:-/dev/null}"
-                echo "Reusing preinstalled lld-$LLD_VER for ld.lld (skipping apt-get)"
+                echo "Reusing preinstalled ${LLD_PICK:-lld-$LLD_VER} for ld.lld (skipping apt-get)"
               else
                 rm -rf "$LLD_DIR"
               fi
