@@ -15094,3 +15094,618 @@ test "boxed Ok of a constant or a Bool is a static object" {
     assert_true(!ssa.contains("pion_enum_b_ok_7_hdr"), ssa)
   }
 }
+
+///|
+enum UnboxErr {
+  Corrupt
+  Io(String)
+}
+
+///|
+fn unbox_dyn_str(a : String, b : String) -> String { a + b }
+
+///|
+fn unbox_checked[T](r : Result[T, String]) -> Result[T, UnboxErr] {
+  match r {
+    Ok(v) => Ok(v)
+    Err(_) => Err(UnboxErr::Corrupt)
+  }
+}
+
+///|
+fn unbox_read_pair(k : Int) -> Result[(UInt64, Int), String] {
+  if k < 0 { Err(unbox_dyn_str("bad_", "pair")) } else { Ok((k.to_int64().to_uint64(), k + 1)) }
+}
+
+///|
+fn unbox_read_pair_fast(k : Int) -> Result[(UInt64, Int), UnboxErr] {
+  if k < -100 { return Err(UnboxErr::Io(unbox_dyn_str("io_", "fast"))) }
+  if k >= 0 && k < 128 { return Ok((k.to_int64().to_uint64(), k + 1)) }
+  unbox_checked(unbox_read_pair(k))
+}
+
+///|
+fn unbox_local_len(k : Int) -> Result[Int, String] {
+  if k == 99 { Err(unbox_dyn_str("bad_", "len")) } else { Ok(k + 3) }
+}
+
+///|
+fn unbox_nested_match_sum(k : Int, s : String) -> Int {
+  let r : Result[Int, UnboxErr] = match k {
+    0 => match s.length() {
+      0 => Err(UnboxErr::Io(unbox_dyn_str(s, "_z")))
+      _ => Ok(s.length())
+    }
+    1 => if s == "e" { Err(UnboxErr::Io(unbox_dyn_str(s, "_e"))) } else { Ok(11) }
+    _ => Ok(k)
+  }
+  match r { Ok(n) => n; Err(UnboxErr::Corrupt) => -1; Err(UnboxErr::Io(m)) => -m.length() }
+}
+
+///|
+fn unbox_cell_like(k : Int, leaf : Bool) -> Result[UInt64, UnboxErr] {
+  let (a, b) = unbox_checked(unbox_read_pair(k))?
+  let c = if leaf {
+    let (_, d) = unbox_checked(unbox_read_pair(b))?
+    d
+  } else {
+    b
+  }
+  let loc = unbox_checked(unbox_local_len(c))?
+  Ok(a + loc.to_int64().to_uint64())
+}
+
+///|
+fn unbox_loop_early(n : Int, stop_at : Int) -> Result[UInt64, UnboxErr] {
+  let mut acc = 0UL
+  let mut i = 0
+  while i < n {
+    let (v, nx) = unbox_read_pair_fast(if i == stop_at { -5 } else { i })?
+    if i == 2 { i = i + 1; continue }
+    let r = unbox_nested_match_sum(i % 3, if i % 2 == 0 { "e" } else { "ok" })
+    acc = acc + v + nx.to_int64().to_uint64() + r.to_int64().to_uint64()
+    if i == 5 { break }
+    i = i + 1
+  }
+  Ok(acc)
+}
+
+///|
+fn unbox_loop_if_match(n : Int, s : String) -> Result[Int, UnboxErr] {
+  let mut acc = 0
+  let mut i = 0
+  while i < n {
+    let idx = i
+    i = i + 1
+    let step : Result[Int, UnboxErr] = if idx % 2 == 0 {
+      match s.length() {
+        0 => Err(UnboxErr::Io(unbox_dyn_str(s, "_lim")))
+        k => Ok(k + idx)
+      }
+    } else {
+      match idx % 3 {
+        0 => Err(UnboxErr::Corrupt)
+        _ => Ok(idx * 2)
+      }
+    }
+    match step {
+      Ok(v) => acc = acc + v
+      Err(UnboxErr::Corrupt) => continue
+      Err(UnboxErr::Io(m)) => if idx == 4 { return Err(UnboxErr::Io(m)) } else { acc = acc - m.length() }
+    }
+  }
+  Ok(acc)
+}
+
+///|
+test "result_unbox_match_and_wide_branch_ssa_and_wasm" {
+  let src =
+    #|enum SErr { Corrupt; Io(String) }
+    #|fn checked[T](r : Result[T, String]) -> Result[T, SErr] {
+    #|  match r { Ok(v) => Ok(v); Err(_) => Err(SErr::Corrupt) }
+    #|}
+    #|fn read_pair(k : Int) -> Result[(UInt64, Int), String] {
+    #|  if k < 0 { return Err("bad_" + "rv") }
+    #|  let mut acc = k.to_int64().to_uint64()
+    #|  let mut j = 0
+    #|  while j < (k & 3) {
+    #|    acc = acc + j.to_int64().to_uint64()
+    #|    j = j + 1
+    #|  }
+    #|  Ok((acc, k + 1))
+    #|}
+    #|fn local_len(k : Int) -> Result[Int, String] {
+    #|  if k == 99 { Err("bad_" + "lp") } else { Ok(k + 3) }
+    #|}
+    #|fn read_pair_fast(k : Int) -> Result[(UInt64, Int), SErr] {
+    #|  if k < -100 { return Err(SErr::Io("io_" + "err")) }
+    #|  if k >= 0 && k < 128 { return Ok((k.to_int64().to_uint64(), k + 1)) }
+    #|  checked(read_pair(k))
+    #|}
+    #|pub fn cell_like(k : Int, leaf : Bool) -> Result[UInt64, SErr] {
+    #|  let (a, b) = checked(read_pair(k))?
+    #|  let c = if leaf {
+    #|    let (_, d) = checked(read_pair(b))?
+    #|    d
+    #|  } else { b }
+    #|  let loc = checked(local_len(c))?
+    #|  Ok(a + loc.to_int64().to_uint64())
+    #|}
+    #|pub fn loop_fast(n : Int) -> Result[UInt64, SErr] {
+    #|  let mut acc = 0UL
+    #|  for i in 0..<n {
+    #|    let (v, nx) = read_pair_fast(i)?
+    #|    let loc = checked(local_len(nx))?
+    #|    acc = acc + v + loc.to_int64().to_uint64()
+    #|  }
+    #|  Ok(acc)
+    #|}
+    #|pub fn loop_if_match(n : Int, s : String) -> Int {
+    #|  let mut acc = 0
+    #|  for i in 0..<n {
+    #|    let r : Result[Int, SErr] = if i % 2 == 0 {
+    #|      match s.length() { 0 => Err(SErr::Io(s + "_z")); k => Ok(k + i) }
+    #|    } else {
+    #|      match i % 3 { 0 => Err(SErr::Corrupt); _ => Ok(i) }
+    #|    }
+    #|    match r { Ok(v) => acc = acc + v; Err(SErr::Corrupt) => continue; Err(SErr::Io(m)) => acc = acc - m.length() }
+    #|  }
+    #|  acc
+    #|}
+    #|pub fn nested_sum(k : Int, s : String) -> Int {
+    #|  let r : Result[Int, SErr] = match k {
+    #|    0 => match s.length() { 0 => Err(SErr::Io(s + "_a")); _ => Ok(1) }
+    #|    1 => if s == "e" { Err(SErr::Io(s + "_b")) } else { Ok(2) }
+    #|    _ => Ok(k)
+    #|  }
+    #|  match r { Ok(x) => x; Err(SErr::Corrupt) => -1; Err(SErr::Io(m)) => -m.length() }
+    #|}
+    #|pub fn esc_ret(k : Int) -> Result[(UInt64, Int), SErr] { read_pair_fast(k) }
+    #|pub fn esc_push(out : Array[Result[(UInt64, Int), SErr]], k : Int) -> Unit {
+    #|  let r = read_pair_fast(k)
+    #|  out.push(r)
+    #|}
+    #|pub fn esc_clo(k : Int) -> () -> Result[(UInt64, Int), SErr] {
+    #|  let r = read_pair_fast(k)
+    #|  fn() { r }
+    #|}
+  qbe_set_pir_enabled(true)
+  let cr = check_source_files_full("res_unbox", ["res_unbox.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  for target in ["amd64_sysv", "arm64_apple", "wasm32"] {
+    let ssa = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, target).ssa
+    let f_cell = pir_test_extract_fn_ssa(ssa, "_fn_cell_like(")
+    let f_loop = pir_test_extract_fn_ssa(ssa, "_fn_loop_fast(")
+    let f_lim = pir_test_extract_fn_ssa(ssa, "_fn_loop_if_match(")
+    let f_nest = pir_test_extract_fn_ssa(ssa, "_fn_nested_sum(")
+    assert_true(f_cell.length() > 0 && f_loop.length() > 0 && f_lim.length() > 0 && f_nest.length() > 0, target + " missing fns")
+    if target != "wasm32" {
+      for bad in ["wide_tup2", "$pion_box2_m0025", "$pion_box2_m0005", "$pion_box2_m0004"] {
+        assert_true(!f_cell.contains(bad), target + " cell_like kept " + bad + ":\n" + f_cell)
+        assert_true(!f_loop.contains(bad), target + " loop_fast kept " + bad + ":\n" + f_loop)
+      }
+      assert_true(!f_lim.contains("$pion_box2_m0005") && !f_lim.contains("$pion_box2_m0025"), target + " loop_if_match boxed:\n" + f_lim)
+      assert_true(!f_nest.contains("$pion_box2_m0005") && !f_nest.contains("$pion_box2_m0025"), target + " nested_sum boxed:\n" + f_nest)
+      // Outermost-only release (Guardrail 1): single stack slot; disjoint return/continue edges each emit one nullable release.
+      let na = irct_count(f_nest, "alloc8 16")
+      let la = irct_count(f_lim, "alloc8 16")
+      let nd = irct_count(f_nest, "call $pion_rc_dec(")
+      let ld = irct_count(f_lim, "call $pion_rc_dec(")
+      let ns = irct_count(f_nest, "\n@sres_do_")
+      let ls = irct_count(f_lim, "\n@sres_do_")
+      assert_true(na == 1 && la == 1 && nd == 3 && ld == 2 && ns == 3 && ls == 2,
+        target + " counts na=" + na.to_string() + " la=" + la.to_string() + " nd=" + nd.to_string() + " ld=" + ld.to_string() + " ns=" + ns.to_string() + " ls=" + ls.to_string() + "\nNEST:\n" + f_nest + "\nLIM:\n" + f_lim)
+    }
+    // Escaping return, container store, and closure capture must still box safely.
+    let f_push = pir_test_extract_fn_ssa(ssa, "_fn_esc_push(")
+    let f_clo = pir_test_extract_fn_ssa(ssa, "_fn_esc_clo(")
+    if target != "wasm32" {
+      assert_true(f_push.contains("$pion_box2_m0025") || f_push.contains("wide_tup2"), target + " esc_push must box:\n" + f_push)
+      assert_true(f_clo.contains("$pion_box2_m0025") || f_clo.contains("wide_tup2"), target + " esc_clo must box:\n" + f_clo)
+    }
+  }
+}
+
+///|
+test "result_unbox_loop_rc_and_early_exit_live_exec" {
+  assert_eq(match unbox_cell_like(10, true) { Ok(v) => v.to_int(); Err(_) => -1 }, 25)
+  assert_eq(match unbox_cell_like(10, false) { Ok(v) => v.to_int(); Err(_) => -1 }, 24)
+  assert_true(unbox_cell_like(-1, true) is Err(UnboxErr::Corrupt), "first err")
+  assert_true(match unbox_read_pair_fast(-200) { Err(UnboxErr::Io(m)) => m == "io_fast"; _ => false }, "rc err fast")
+  assert_eq(match unbox_read_pair_fast(5) { Ok((a, b)) => a.to_int() + b; Err(_) => -1 }, 11)
+  assert_eq(match unbox_read_pair_fast(200) { Ok((a, b)) => a.to_int() + b; Err(_) => -1 }, 401)
+  assert_true(unbox_read_pair_fast(-1) is Err(UnboxErr::Corrupt), "slow err")
+  assert_eq(unbox_nested_match_sum(0, ""), -2)
+  assert_eq(unbox_nested_match_sum(0, "abc"), 3)
+  assert_eq(unbox_nested_match_sum(1, "e"), -3)
+  assert_eq(unbox_nested_match_sum(1, "ok"), 11)
+  assert_eq(unbox_nested_match_sum(7, "x"), 7)
+  assert_true(unbox_loop_early(8, 4) is Err(UnboxErr::Corrupt), "loop ? early exit")
+  assert_true(match unbox_loop_early(8, 99) { Ok(v) => v > 0UL; Err(_) => false }, "loop break/continue")
+  assert_true(match unbox_loop_if_match(6, "") { Err(UnboxErr::Io(m)) => m == "_lim"; _ => false }, "loop if-match err return")
+  assert_eq(match unbox_loop_if_match(6, "ab") { Ok(v) => v; Err(_) => -1 }, 2 + 2 + 4 + 6 + 10)
+  let saved : Array[Result[(UInt64, Int), UnboxErr]] = []
+  let mut i = 0
+  while i < 32 {
+    let r = unbox_read_pair_fast(if i % 4 == 0 { -200 } else if i % 3 == 0 { 200 } else { i })
+    saved.push(r)
+    let _ = unbox_nested_match_sum(i % 3, if i % 2 == 0 { "e" } else { "" })
+    let _ = unbox_cell_like(i, i % 2 == 0)
+    i = i + 1
+  }
+  assert_eq(saved.length(), 32)
+  assert_true(match saved[0] { Err(UnboxErr::Io(m)) => m == "io_fast"; _ => false }, "saved rc err intact")
+  assert_eq(match saved[1] { Ok((a, b)) => a.to_int() + b; Err(_) => -1 }, 3)
+  assert_eq(match saved[3] { Ok((a, b)) => a.to_int() + b; Err(_) => -1 }, 401)
+}
+
+///|
+struct UnboxRunFailed {
+  msg : String
+  code : Int
+}
+
+///|
+fn unbox_run_inner(ok : Bool, k : Int) -> Result[Int, UnboxRunFailed] {
+  if ok { Ok(k) } else { Err(UnboxRunFailed::{ msg: "fail_" + k.to_string(), code: k }) }
+}
+
+///|
+fn unbox_esc_if_match(op : Int, cached : Bool, ok : Bool, k : Int, out : Array[Result[(Int, Int64), UnboxRunFailed]]) -> Result[(Int, Int64), UnboxRunFailed] {
+  let ran : Result[(Int, Int64), UnboxRunFailed] = if op == 0 {
+    let r = if cached {
+      match unbox_run_inner(ok, k) {
+        Ok(_) => Ok((0, 0L))
+        Err(f) => Err(f)
+      }
+    } else {
+      match unbox_run_inner(ok, k + 1) {
+        Ok(_) => Ok((0, 0L))
+        Err(e) => Err(UnboxRunFailed::{ msg: e.msg, code: e.code })
+      }
+    }
+    let _ = match r { Ok(_) => 0; Err(f) => f.code }
+    r
+  } else {
+    Ok((k, k.to_int64()))
+  }
+  out.push(ran)
+  ran
+}
+
+///|
+test "result_unbox_escaping_if_nested_match_forward" {
+  let src =
+    #|struct F { msg : String; code : Int }
+    #|fn inner(ok : Bool, k : Int) -> Result[Int, F] {
+    #|  if ok { Ok(k) } else { Err(F::{ msg: "f_" + k.to_string(), code: k }) }
+    #|}
+    #|pub fn esc_if_match(op : Int, cached : Bool, ok : Bool, k : Int, out : Array[Result[(Int, Int64), F]]) -> Int {
+    #|  let ran : Result[(Int, Int64), F] = if op == 0 {
+    #|    let r = if cached {
+    #|      match inner(ok, k) { Ok(_) => Ok((0, 0L)); Err(f) => Err(f) }
+    #|    } else {
+    #|      match inner(ok, k + 1) { Ok(_) => Ok((0, 0L)); Err(e) => Err(F::{ msg: e.msg, code: e.code }) }
+    #|    }
+    #|    let _ = match r { Ok(_) => 0; Err(f) => f.code }
+    #|    r
+    #|  } else {
+    #|    Ok((k, k.to_int64()))
+    #|  }
+    #|  out.push(ran)
+    #|  match ran { Ok((n, _)) => n; Err(f) => f.code }
+    #|}
+  qbe_set_pir_enabled(true)
+  let cr = check_source_files_full("res_esc_fwd", ["res_esc_fwd.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let ssa = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "amd64_sysv").ssa
+  let f = pir_test_extract_fn_ssa(ssa, "_fn_esc_if_match(")
+  assert_true(f.length() > 0 && irct_count(f, "$pion_box2_m0025") >= 4,
+    "inner escaping matches must box instead of returning stack sums:\n" + f)
+  let saved : Array[Result[(Int, Int64), UnboxRunFailed]] = []
+  let mut i = 0
+  while i < 128 {
+    let cached = i % 2 == 0
+    let ok = i % 3 != 0
+    let res = unbox_esc_if_match(0, cached, ok, i, saved)
+    if ok {
+      assert_true(match res { Ok((0, 0L)) => true; _ => false }, "ok intact")
+    } else {
+      let want = if cached { i } else { i + 1 }
+      assert_true(match res { Err(f) => f.code == want && f.msg == "fail_" + want.to_string(); _ => false }, "err intact")
+    }
+    i = i + 1
+  }
+  assert_eq(saved.length(), 128)
+  assert_true(match saved[0] { Err(f) => f.code == 0 && f.msg == "fail_0"; _ => false }, "saved[0] err intact")
+  assert_true(match saved[1] { Ok((0, 0L)) => true; _ => false }, "saved[1] ok intact")
+}
+
+///|
+enum R2UnboxE {
+  Corrupt
+  Io(String)
+}
+
+///|
+enum R2UnboxK {
+  A
+  B
+  C
+  D
+  F
+}
+
+///|
+enum R2UnboxBig {
+  V0(Int); V1(Int); V2(Int); V3(Int); V4(Int); V5(Int); V6(Int); V7(Int); V8(Int); V9(Int)
+  V10(Int); V11(Int); V12(Int); V13(Int); V14(Int); V15(Int); V16(Int); V17(Int); V18(Int); V19(Int)
+  V20(Int); V21(Int); V22(Int); V23(Int); V24(Int); V25(Int); V26(Int); V27(Int); V28(Int); V29(Int)
+  V30(Int); V31(Int); V32(Int); V33(Int); V34(Int); V35(Int); V36(Int); V37(Int); V38(Int); V39(Int)
+  V40(Int); V41(Int); V42(Int); V43(Int); V44(Int); V45(Int); V46(Int); V47(Int); V48(Int); V49(Int)
+  V50(Int); V51(Int); V52(Int); V53(Int); V54(Int); V55(Int); V56(Int); V57(Int); V58(Int); V59(Int)
+  V60(Int); V61(Int); V62(Int); V63(Int); V64(Int); V65(Int)
+}
+
+///|
+fn r2_unbox_mk(k : Int) -> Result[(Int, Int64), R2UnboxE] {
+  if k < 0 { return Err(R2UnboxE::Io("neg_" + k.to_string())) }
+  if k > 1000 { return Err(R2UnboxE::Corrupt) }
+  Ok((k, (k * 7).to_int64()))
+}
+
+///|
+fn r2_unbox_show(r : Result[(Int, Int64), R2UnboxE]) -> String {
+  match r {
+    Ok((a, b)) => "ok " + a.to_string() + " " + b.to_string()
+    Err(R2UnboxE::Corrupt) => "corrupt"
+    Err(R2UnboxE::Io(s)) => "io " + s
+  }
+}
+
+///|
+fn r2_unbox_churn(n : Int) -> Int {
+  let mut t = 0
+  let mut i = 0
+  while i < n { let s = "x" + i.to_string(); t = t + s.length(); i = i + 1 }
+  t
+}
+
+///|
+fn r2_unbox_t3(c : Bool, k : Int, out : Array[Result[(Int, Int64), R2UnboxE]]) -> Result[Int, R2UnboxE] {
+  let r : Result[(Int, Int64), R2UnboxE] = if c {
+    let t = r2_unbox_mk(k)?
+    Ok(t)
+  } else {
+    Ok((k, 9L))
+  }
+  out.push(r)
+  Ok(k)
+}
+
+///|
+fn r2_unbox_t3b(c : Bool, k : Int, out : Array[Result[(Int, Int64), R2UnboxE]]) -> Result[Int, R2UnboxE] {
+  let r : Result[(Int, Int64), R2UnboxE] = if c {
+    let t = r2_unbox_mk(k)?
+    let tmp = Ok(t)
+    tmp
+  } else {
+    Ok((k, 9L))
+  }
+  out.push(r)
+  Ok(k)
+}
+
+///|
+fn r2_unbox_t3b_noesc(c : Bool, k : Int) -> Result[Int, R2UnboxE] {
+  let r : Result[(Int, Int64), R2UnboxE] = if c {
+    let t = r2_unbox_mk(k)?
+    let tmp = Ok(t)
+    tmp
+  } else {
+    Ok((k, 9L))
+  }
+  match r {
+    Ok((x, y)) => Ok(x + y.to_int())
+    Err(e) => Err(e)
+  }
+}
+
+///|
+fn r2_unbox_v1(a : Option[Int], b : Option[String], k : Int) -> Int {
+  let r : Result[(Int, Int64), R2UnboxE] = match (a, b) {
+    (Some(z), None) => match r2_unbox_mk(k + z) { Ok(v) => Ok(v); Err(e) => Err(e) }
+    (None, Some(s)) => Err(R2UnboxE::Io(s + k.to_string()))
+    _ => Ok((1, 2L))
+  }
+  match r { Ok((x, y)) => x + y.to_int(); Err(R2UnboxE::Corrupt) => -1; Err(R2UnboxE::Io(m)) => -m.length() }
+}
+
+///|
+fn r2_unbox_v1b(a : Option[Int], b : Option[String], k : Int) -> Int {
+  let pair = (a, b)
+  let r : Result[(Int, Int64), R2UnboxE] = match pair {
+    (Some(z), None) => match r2_unbox_mk(k + z) { Ok(v) => Ok(v); Err(e) => Err(e) }
+    (None, Some(s)) => Err(R2UnboxE::Io(s + k.to_string()))
+    _ => Ok((1, 2L))
+  }
+  match r { Ok((x, y)) => x + y.to_int(); Err(R2UnboxE::Corrupt) => -1; Err(R2UnboxE::Io(m)) => -m.length() }
+}
+
+///|
+fn r2_unbox_v3(a : Option[Int], b : Option[String], k : Int) -> Int {
+  let r : Result[(Int, Int64), R2UnboxE] = match (a, b) {
+    (Some(z), None) => { let t = match r2_unbox_mk(k + z) { Ok(v) => v; Err(_) => return -9 }; Ok(t) }
+    (None, Some(s)) => Err(R2UnboxE::Io(s + k.to_string()))
+    _ => Ok((1, 2L))
+  }
+  match r { Ok((x, y)) => x + y.to_int(); Err(R2UnboxE::Corrupt) => -1; Err(R2UnboxE::Io(m)) => -m.length() }
+}
+
+///|
+fn r2_unbox_pick(i : Int) -> R2UnboxK {
+  if i == 0 { R2UnboxK::A } else if i == 1 { R2UnboxK::B } else if i == 2 { R2UnboxK::C } else if i == 3 { R2UnboxK::D } else { R2UnboxK::F }
+}
+
+///|
+fn r2_unbox_v2(u : R2UnboxK, k : Int, log : Array[Int]) -> Int {
+  let r : Result[(Int, Int64), R2UnboxE] = match u {
+    R2UnboxK::A => { log.push(k); match r2_unbox_mk(k) { Ok(v) => Ok(v); Err(e) => Err(e) } }
+    R2UnboxK::B => { log.push(k + 1); Err(R2UnboxE::Io("s" + k.to_string())) }
+    R2UnboxK::C => { let t = match r2_unbox_mk(k) { Ok(v) => v; Err(_) => return -9 }; Ok(t) }
+    R2UnboxK::D => { log.push(3); Err(R2UnboxE::Corrupt) }
+    R2UnboxK::F => Ok((k + 2, 3L))
+  }
+  match r { Ok((x, y)) => x + y.to_int(); Err(R2UnboxE::Corrupt) => -1; Err(R2UnboxE::Io(m)) => -m.length() }
+}
+
+///|
+fn r2_unbox_v4(u : R2UnboxK, k : Int, log : Array[Int]) -> Int {
+  let r : Result[(Int, Int64), R2UnboxE] = match u {
+    R2UnboxK::A => { log.push(k); match r2_unbox_mk(k) { Ok(v) => Ok(v); Err(e) => Err(e) } }
+    R2UnboxK::B => { log.push(k + 1); Err(R2UnboxE::Io("s" + k.to_string())) }
+    R2UnboxK::C => Ok((k + 1, 2L))
+    R2UnboxK::D => { log.push(3); Err(R2UnboxE::Corrupt) }
+    R2UnboxK::F => Ok((k + 2, 3L))
+  }
+  match r { Ok((x, y)) => x + y.to_int(); Err(R2UnboxE::Corrupt) => -1; Err(R2UnboxE::Io(m)) => -m.length() }
+}
+
+///|
+fn r2_unbox_u3(b : R2UnboxBig) -> Int {
+  let r : Result[(Int, Int64), R2UnboxE] = match b {
+    R2UnboxBig::V0(k) => match r2_unbox_mk(k) { Ok(v) => Ok(v); Err(e) => Err(e) }
+    R2UnboxBig::V1(k) => { let t = match r2_unbox_mk(k) { Ok(v) => v; Err(_) => return -9 }; Ok(t) }
+    R2UnboxBig::V2(k) => Ok((k + 2, 6L)); R2UnboxBig::V3(k) => Ok((k + 3, 9L))
+    R2UnboxBig::V4(k) => Ok((k + 4, 12L)); R2UnboxBig::V5(k) => Ok((k + 5, 15L))
+    R2UnboxBig::V6(k) => Ok((k + 6, 18L)); R2UnboxBig::V7(k) => Ok((k + 7, 21L))
+    R2UnboxBig::V8(k) => Ok((k + 8, 24L)); R2UnboxBig::V9(k) => Ok((k + 9, 27L))
+    R2UnboxBig::V10(k) => Ok((k + 10, 30L)); R2UnboxBig::V11(k) => Ok((k + 11, 33L))
+    R2UnboxBig::V12(k) => Ok((k + 12, 36L)); R2UnboxBig::V13(k) => Ok((k + 13, 39L))
+    R2UnboxBig::V14(k) => Ok((k + 14, 42L)); R2UnboxBig::V15(k) => Ok((k + 15, 45L))
+    R2UnboxBig::V16(k) => Ok((k + 16, 48L)); R2UnboxBig::V17(k) => Ok((k + 17, 51L))
+    R2UnboxBig::V18(k) => Ok((k + 18, 54L)); R2UnboxBig::V19(k) => Ok((k + 19, 57L))
+    R2UnboxBig::V20(k) => Ok((k + 20, 60L)); R2UnboxBig::V21(k) => Ok((k + 21, 63L))
+    R2UnboxBig::V22(k) => Ok((k + 22, 66L)); R2UnboxBig::V23(k) => Ok((k + 23, 69L))
+    R2UnboxBig::V24(k) => Ok((k + 24, 72L)); R2UnboxBig::V25(k) => Ok((k + 25, 75L))
+    R2UnboxBig::V26(k) => Ok((k + 26, 78L)); R2UnboxBig::V27(k) => Ok((k + 27, 81L))
+    R2UnboxBig::V28(k) => Ok((k + 28, 84L)); R2UnboxBig::V29(k) => Ok((k + 29, 87L))
+    R2UnboxBig::V30(k) => Ok((k + 30, 90L)); R2UnboxBig::V31(k) => Ok((k + 31, 93L))
+    R2UnboxBig::V32(k) => Ok((k + 32, 96L)); R2UnboxBig::V33(k) => Ok((k + 33, 99L))
+    R2UnboxBig::V34(k) => Ok((k + 34, 102L)); R2UnboxBig::V35(k) => Ok((k + 35, 105L))
+    R2UnboxBig::V36(k) => Ok((k + 36, 108L)); R2UnboxBig::V37(k) => Ok((k + 37, 111L))
+    R2UnboxBig::V38(k) => Ok((k + 38, 114L)); R2UnboxBig::V39(k) => Ok((k + 39, 117L))
+    R2UnboxBig::V40(k) => Ok((k + 40, 120L)); R2UnboxBig::V41(k) => Ok((k + 41, 123L))
+    R2UnboxBig::V42(k) => Ok((k + 42, 126L)); R2UnboxBig::V43(k) => Ok((k + 43, 129L))
+    R2UnboxBig::V44(k) => Ok((k + 44, 132L)); R2UnboxBig::V45(k) => Ok((k + 45, 135L))
+    R2UnboxBig::V46(k) => Ok((k + 46, 138L)); R2UnboxBig::V47(k) => Ok((k + 47, 141L))
+    R2UnboxBig::V48(k) => Ok((k + 48, 144L)); R2UnboxBig::V49(k) => Ok((k + 49, 147L))
+    R2UnboxBig::V50(k) => Ok((k + 50, 150L)); R2UnboxBig::V51(k) => Ok((k + 51, 153L))
+    R2UnboxBig::V52(k) => Ok((k + 52, 156L)); R2UnboxBig::V53(k) => Ok((k + 53, 159L))
+    R2UnboxBig::V54(k) => Ok((k + 54, 162L)); R2UnboxBig::V55(k) => Ok((k + 55, 165L))
+    R2UnboxBig::V56(k) => Ok((k + 56, 168L)); R2UnboxBig::V57(k) => Ok((k + 57, 171L))
+    R2UnboxBig::V58(k) => Ok((k + 58, 174L)); R2UnboxBig::V59(k) => Ok((k + 59, 177L))
+    R2UnboxBig::V60(k) => Ok((k + 60, 180L)); R2UnboxBig::V61(k) => Ok((k + 61, 183L))
+    R2UnboxBig::V62(k) => Ok((k + 62, 186L)); R2UnboxBig::V63(k) => Ok((k + 63, 189L))
+    R2UnboxBig::V64(k) => Ok((k + 64, 192L)); R2UnboxBig::V65(k) => Ok((k + 65, 195L))
+  }
+  match r { Ok((x, y)) => x + y.to_int(); Err(R2UnboxE::Corrupt) => -1; Err(R2UnboxE::Io(m)) => -m.length() }
+}
+
+///|
+test "result_unbox_r2_p0_regressions" {
+  let src =
+    #|enum E { Corrupt; Io(String) }
+    #|fn mk(k : Int) -> Result[(Int, Int64), E] {
+    #|  if k < 0 { return Err(E::Io("neg_" + k.to_string())) }
+    #|  Ok((k, (k * 7).to_int64()))
+    #|}
+    #|pub fn t3(c : Bool, k : Int, out : Array[Result[(Int, Int64), E]]) -> Result[Int, E] {
+    #|  let r : Result[(Int, Int64), E] = if c { let t = mk(k)?; Ok(t) } else { Ok((k, 9L)) }
+    #|  out.push(r)
+    #|  Ok(k)
+    #|}
+    #|pub fn t3b(c : Bool, k : Int, out : Array[Result[(Int, Int64), E]]) -> Result[Int, E] {
+    #|  let r : Result[(Int, Int64), E] = if c { let t = mk(k)?; let tmp = Ok(t); tmp } else { Ok((k, 9L)) }
+    #|  out.push(r)
+    #|  Ok(k)
+    #|}
+  qbe_set_pir_enabled(true)
+  let cr = check_source_files_full("res_r2_p0", ["res_r2_p0.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let ssa = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "amd64_sysv").ssa
+  for fn_name in ["_fn_t3(", "_fn_t3b("] {
+    let f = pir_test_extract_fn_ssa(ssa, fn_name)
+    assert_true(f.length() > 0 && irct_count(f, "$pion_box2_m0025") >= 2 &&
+      irct_count(f, "$pion_box2_m0004") >= 2 && f.contains("alloc8 16"),
+      fn_name + " must narrow mk and box escaping Ok(t):\n" + f)
+  }
+  let out3 : Array[Result[(Int, Int64), R2UnboxE]] = []
+  let out3b : Array[Result[(Int, Int64), R2UnboxE]] = []
+  let mut i = 0
+  while i < 6 {
+    let _ = r2_unbox_t3(i % 3 != 2, 100 + i, out3)
+    let _ = r2_unbox_churn(20)
+    assert_true(match r2_unbox_t3(true, -3, out3) { Err(R2UnboxE::Io(m)) => m == "neg_-3"; _ => false },
+      "t3 must propagate Io(\"neg_-3\") error payload")
+    let _ = r2_unbox_t3b(i % 3 != 2, 100 + i, out3b)
+    let _ = r2_unbox_churn(20)
+    assert_true(match r2_unbox_t3b(true, -3, out3b) { Err(R2UnboxE::Io(m)) => m == "neg_-3"; _ => false },
+      "t3b must propagate Io(\"neg_-3\") error payload")
+    assert_eq(match r2_unbox_t3b_noesc(i % 3 != 2, 100 + i) { Ok(v) => v; Err(_) => -1 },
+      if i % 3 != 2 { (100 + i) * 8 } else { 109 + i })
+    assert_true(match r2_unbox_t3b_noesc(true, -3) { Err(R2UnboxE::Io(m)) => m == "neg_-3"; _ => false },
+      "t3b_noesc must preserve Io(\"neg_-3\") error payload")
+    i = i + 1
+  }
+  assert_eq(out3.length(), 6)
+  assert_eq(r2_unbox_show(out3[0]), "ok 100 700")
+  assert_eq(r2_unbox_show(out3[1]), "ok 101 707")
+  assert_eq(r2_unbox_show(out3[2]), "ok 102 9")
+  assert_eq(r2_unbox_show(out3[3]), "ok 103 721")
+  assert_eq(r2_unbox_show(out3[4]), "ok 104 728")
+  assert_eq(r2_unbox_show(out3[5]), "ok 105 9")
+  assert_eq(out3b.length(), 6)
+  assert_eq(r2_unbox_show(out3b[0]), "ok 100 700")
+  assert_eq(r2_unbox_show(out3b[1]), "ok 101 707")
+  assert_eq(r2_unbox_show(out3b[2]), "ok 102 9")
+  assert_eq(r2_unbox_show(out3b[3]), "ok 103 721")
+  assert_eq(r2_unbox_show(out3b[4]), "ok 104 728")
+  assert_eq(r2_unbox_show(out3b[5]), "ok 105 9")
+  i = 0
+  while i < 4 {
+    assert_eq(r2_unbox_v1(Some(1), None, 10 + i), (11 + i) * 8)
+    assert_eq(r2_unbox_v1(Some(0), None, -5), -6)
+    assert_eq(r2_unbox_v1(None, Some("s"), 2 + i), -2)
+    assert_eq(r2_unbox_v1(None, None, 0), 3)
+    assert_eq(r2_unbox_v1b(Some(1), None, 10 + i), (11 + i) * 8)
+    assert_eq(r2_unbox_v1b(Some(0), None, -5), -6)
+    assert_eq(r2_unbox_v1b(None, Some("s"), 2 + i), -2)
+    assert_eq(r2_unbox_v1b(None, None, 0), 3)
+    assert_eq(r2_unbox_v3(Some(1), None, 10 + i), (11 + i) * 8)
+    assert_eq(r2_unbox_v3(Some(0), None, -5), -9)
+    assert_eq(r2_unbox_v3(None, Some("s"), 2 + i), -2)
+    assert_eq(r2_unbox_v3(None, None, 0), 3)
+    let log2 : Array[Int] = []
+    assert_eq(r2_unbox_v2(r2_unbox_pick(0), 10 + i, log2), (10 + i) * 8)
+    assert_eq(r2_unbox_v2(r2_unbox_pick(0), -5, log2), -6)
+    assert_eq(r2_unbox_v2(r2_unbox_pick(1), 2 + i, log2), -2)
+    assert_eq(r2_unbox_v2(r2_unbox_pick(2), i, log2), i * 8)
+    assert_eq(r2_unbox_v2(r2_unbox_pick(3), 0, log2), -1)
+    assert_eq(r2_unbox_v2(r2_unbox_pick(4), 0, log2), 5)
+    assert_eq(log2.length(), 4)
+    let log4 : Array[Int] = []
+    assert_eq(r2_unbox_v4(r2_unbox_pick(0), 10 + i, log4), (10 + i) * 8)
+    assert_eq(r2_unbox_v4(r2_unbox_pick(0), -5, log4), -6)
+    assert_eq(r2_unbox_v4(r2_unbox_pick(1), 2 + i, log4), -2)
+    assert_eq(r2_unbox_v4(r2_unbox_pick(2), i, log4), i + 3)
+    assert_eq(r2_unbox_v4(r2_unbox_pick(3), 0, log4), -1)
+    assert_eq(r2_unbox_v4(r2_unbox_pick(4), 0, log4), 5)
+    assert_eq(log4.length(), 4)
+    assert_eq(r2_unbox_u3(R2UnboxBig::V0(10 + i)), (10 + i) * 8)
+    assert_eq(r2_unbox_u3(R2UnboxBig::V0(-5)), -6)
+    assert_eq(r2_unbox_u3(R2UnboxBig::V1(i)), i * 8)
+    assert_eq(r2_unbox_u3(R2UnboxBig::V5(i)), i + 20)
+    i = i + 1
+  }
+}
