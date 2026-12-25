@@ -217,7 +217,7 @@ fillalias(Fn *fn)
 				sz = abs(rsval(i->arg[0]));
 				store((i-1)->arg[1], sz, fn);
 			}
-			if (isstore(i->op))
+			if (isstore(i->op) || isvstore(i->op))
 				store(i->arg[1], storesz(i), fn);
 		}
 		if (b->jmp.type != Jretc)

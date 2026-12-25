@@ -80,7 +80,9 @@ static struct {
 	{ Oswap,   Ka, "fmov %?, %0\n\tfmov\t%0, %1\n\tfmov\t%1, %?" },
 	{ Ostoreb, Kw, "strb %W0, %M1" },
 	{ Ostoreh, Kw, "strh %W0, %M1" },
+	{ Ostorevh, Kw, "strh %W0, %M1" },
 	{ Ostorew, Kw, "str %W0, %M1" },
+	{ Ostorevw, Kw, "str %W0, %M1" },
 	{ Ostorel, Kw, "str %L0, %M1" },
 	{ Ostores, Kw, "str %S0, %M1" },
 	{ Ostored, Kw, "str %D0, %M1" },
@@ -88,9 +90,11 @@ static struct {
 	{ Oloadub, Ki, "ldrb %W=, %M0" },
 	{ Oloadsh, Ki, "ldrsh %=, %M0" },
 	{ Oloaduh, Ki, "ldrh %W=, %M0" },
+	{ Oloadvuh, Ki, "ldrh %W=, %M0" },
 	{ Oloadsw, Kw, "ldr %=, %M0" },
 	{ Oloadsw, Kl, "ldrsw %=, %M0" },
 	{ Oloaduw, Ki, "ldr %W=, %M0" },
+	{ Oloadvuw, Ki, "ldr %W=, %M0" },
 	{ Oload,   Ka, "ldr %=, %M0" },
 	{ Oextsb,  Ki, "sxtb %=, %W0" },
 	{ Oextub,  Ki, "uxtb %W=, %W0" },
@@ -559,8 +563,13 @@ emitins(Ins *i, E *e)
 
 	switch (i->op) {
 	default:
-		if (isload(i->op))
+		if (isload(i->op) || isvload(i->op))
 			fixarg(&i->arg[0], loadsz(i), IP1, e);
+		if (isvstore(i->op)) {
+			t = (T.apple || T.windows) ? -1 : R18;
+			if (fixarg(&i->arg[1], storesz(i), t, e))
+				fixarg(&i->arg[1], storesz(i), req(i->arg[0], TMP(IP1)) ? IP0 : IP1, e);
+		}
 		if (isstore(i->op)) {
 			/* x18 is the platform register on Apple and
 			 * the TEB pointer on Windows: never written. */
@@ -1047,6 +1056,7 @@ arm64_w32_mask(const Ins *i, uint32_t mask)
 	if ((i->cls == Kw && i->op != Oaddr && i->op != Osalloc
 		&& !(i->op == Ocopy && rtype(i->arg[0]) == RCon))
 	|| i->op == Oloadub || i->op == Oloaduh || i->op == Oloaduw
+	|| i->op == Oloadvuh || i->op == Oloadvuw
 	|| i->op == Oextub || i->op == Oextuh || i->op == Oextuw)
 		return mask | bit;
 	return mask & ~bit;

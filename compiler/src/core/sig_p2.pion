@@ -4621,6 +4621,7 @@ pub struct XpkgPubSyms {
   pub_consts : Map[String, Bool]
   priv_nonscalar_consts : Map[String, Bool]
   inline_priv_fns : Map[String, Bool]
+  xpkg_callees : Map[String, Bool]
   has_pub_opt_res : Bool
 }
 
@@ -4644,6 +4645,8 @@ pub fn xpkg_pub_syms_from_pkg(pkg : Package) -> XpkgPubSyms {
   let pub_consts : Map[String, Bool] = Map([])
   let priv_nonscalar_consts : Map[String, Bool] = Map([])
   let inline_priv_fns : Map[String, Bool] = Map([])
+  let xpkg_callees : Map[String, Bool] = Map([])
+  let exp_int = pkg_exports_internals(pkg, true)
   let mut has_pub_opt_res = false
   let mut fi = 0
   while fi < pkg.files.length() {
@@ -4683,6 +4686,8 @@ pub fn xpkg_pub_syms_from_pkg(pkg : Package) -> XpkgPubSyms {
             }
           } else if fd.is_pub && fd.type_params.length() == 0 {
             pub_fns.set(fd.name, true)
+          } else if exp_int && !fd.is_pub && !xpkg_callees.contains(fd.name) && xpkg_is_priv_never_fn(fd) {
+            xpkg_callees.set(fd.name, false)
           }
         }
         DImpl(id) => {
@@ -4692,6 +4697,7 @@ pub fn xpkg_pub_syms_from_pkg(pkg : Package) -> XpkgPubSyms {
             mi = mi + 1
           }
         }
+        DExternFn(ed) => if !ed.has_body && ed.vararg_from < 0 && qbe_relaxed_map_op(ed.c_symbol) != "" { xpkg_callees.set(ed.name, true) }
         DConst(cd) => {
           if xpkg_table_decl(cd) { tables.set(cd.name, true) }
           if cd.is_pub {
@@ -4721,6 +4727,7 @@ pub fn xpkg_pub_syms_from_pkg(pkg : Package) -> XpkgPubSyms {
     pub_consts: pub_consts,
     priv_nonscalar_consts: priv_nonscalar_consts,
     inline_priv_fns: inline_priv_fns,
+    xpkg_callees: xpkg_callees,
     has_pub_opt_res: has_pub_opt_res,
   }
   let view = XpkgSymView::{ pkg_syms: Some(syms), tc: None }
@@ -5014,6 +5021,22 @@ fn xpkg_table_helper(fd : FnDecl) -> Bool {
 }
 
 ///|
+fn xpkg_is_priv_never_fn(fd : FnDecl) -> Bool {
+  !fd.is_pub && fd.receiver_type == "" && fd.type_params.length() == 0 && !params_have_mut(fd.params) && fd.ret_ty is TyName("Never", _, _)
+}
+
+///|
+fn xpkg_sym_ext_or_never(view : XpkgSymView, name : String) -> Int {
+  match view.pkg_syms {
+    Some(s) => match s.xpkg_callees.get(name) { Some(true) => 2; Some(false) => 1; None => 0 }
+    None => match view.tc {
+      Some(tc) => if (match tc.extern_fns.get(name) { Some(e) => !e.decl.has_body && e.decl.vararg_from < 0 && qbe_relaxed_map_op(e.decl.c_symbol) != ""; None => false }) { 2 } else if tc.exports_internals && (match tc.fns.get(name) { Some(fi) => xpkg_is_priv_never_fn(fi.decl); None => false }) { 1 } else { 0 }
+      None => 0
+    }
+  }
+}
+
+///|
 fn xpkg_sym_is_inline_priv_fn(view : XpkgSymView, name : String) -> Bool {
   match view.pkg_syms {
     Some(s) => s.inline_priv_fns.contains(name)
@@ -5161,6 +5184,7 @@ fn xpkg_expr_link_safe_ex(
           xpkg_is_builtin_fn(cn) ||
           xpkg_sym_is_pub_fn(view, cn) ||
           xpkg_sym_is_pub_variant(view, cn) ||
+          xpkg_sym_ext_or_never(view, cn) > 0 ||
           (allow_priv_fns && xpkg_sym_is_inline_priv_fn(view, cn))
         EPath(q, m, _) =>
           xpkg_is_builtin_type_qual(q) ||
@@ -5535,18 +5559,22 @@ fn xpkg_fn_is_inlinable_view(view : XpkgSymView, fd : FnDecl) -> Bool {
     Some(tc) => xpkg_fn_inline_cost_tc(tc, fd, self_key, is_opt_res)
     None => qbe_stmts_inline_cost_in(fd.body, self_key, false, allow_loops)
   }
-  if cost < 0 || cost > max_cost {
-    return false
-  }
-  // Retain public scalar dependencies only for actual table readers. Merely
-  // sharing a package with a table must not retain unrelated function bodies.
   let tables = match view.pkg_syms {
     Some(s) => s.tables
     None => match view.tc { Some(tc) => tc.xpkg_tables; None => return false }
   }
+  if cost < 0 { return false }
+  let ext_ok = cost > max_cost && !is_opt_res && !is_pub_struct_ret && cost <= 64
+  if cost > max_cost && !ext_ok { return false }
+  let refs : Array[String] = []
+  if ext_ok || tables.length() > 0 { stub_collect_refs_stmts(fd.body, refs, []) }
+  if ext_ok {
+    let mut has_ext = false
+    for n in refs { if xpkg_sym_ext_or_never(view, n) == 2 { has_ext = true; break } }
+    if !has_ext { return false }
+  }
+  // Retain public scalar dependencies only for actual table readers.
   if tables.length() > 0 {
-    let refs : Array[String] = []
-    stub_collect_refs_stmts(fd.body, refs, [])
     let mut reads_table = false
     for n in refs { if tables.contains(n) { reads_table = true; break } }
     if reads_table {

@@ -46,8 +46,8 @@ loadsz(Ins *l)
 {
 	switch (l->op) {
 	case Oloadsb: case Oloadub: return 1;
-	case Oloadsh: case Oloaduh: return 2;
-	case Oloadsw: case Oloaduw: return 4;
+	case Oloadsh: case Oloaduh: case Oloadvuh: return 2;
+	case Oloadsw: case Oloaduw: case Oloadvuw: return 4;
 	case Oload: return KWIDE(l->cls) ? 8 : 4;
 	}
 	die("unreachable");
@@ -58,8 +58,8 @@ storesz(Ins *s)
 {
 	switch (s->op) {
 	case Ostoreb: return 1;
-	case Ostoreh: return 2;
-	case Ostorew: case Ostores: return 4;
+	case Ostoreh: case Ostorevh: return 2;
+	case Ostorew: case Ostorevw: case Ostores: return 4;
 	case Ostorel: case Ostored: return 8;
 	}
 	die("unreachable");
@@ -265,7 +265,7 @@ def(Slice sl, bits msk, Blk *b, Ins *i, Loc *il)
 	while (i > b->ins) {
 		--i;
 		if (killsl(i->to, sl)
-		|| (i->op == Ocall && escapes(sl.ref, curf)))
+		|| ((i->op == Ocall || isvstore(i->op) || isvload(i->op)) && escapes(sl.ref, curf)))
 			goto Load;
 		ld = isload(i->op);
 		if (ld) {

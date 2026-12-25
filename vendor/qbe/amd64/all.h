@@ -92,7 +92,7 @@ amd64_table_word(const Blk *b)
 		switch (i->op) {
 		case Onop: case Odbgloc:
 			continue;
-		case Oloaduw: case Oloadub: case Oloaduh:
+		case Oloaduw: case Oloadvuw: case Oloadub: case Oloaduh: case Oloadvuh:
 		case Oextuw: case Oextub: case Oextuh:
 			if (req(i->to, idx))
 				return 1;
@@ -159,7 +159,9 @@ amd64_w32_update(const Ins *i, uint32_t mask)
 	switch (i->op) {
 	case Oloadub:
 	case Oloaduh:
+	case Oloadvuh:
 	case Oloaduw:
+	case Oloadvuw:
 	case Oextub:
 	case Oextuh:
 	case Oextuw:

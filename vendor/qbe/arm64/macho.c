@@ -1134,8 +1134,13 @@ me_emitins(Ins *i, ME *e)
 	uint32_t sf = is64 ? 1u : 0u;
 	uint32_t ftype = (k == Kd) ? 1u : 0u;
 
-	if (isload(i->op))
+	if (isload(i->op) || isvload(i->op))
 		me_fixarg(&i->arg[0], loadsz(i), IP1, e);
+	if (isvstore(i->op)) {
+		int t = (T.apple || T.windows) ? -1 : R18;
+		if (me_fixarg(&i->arg[1], storesz(i), t, e))
+			me_fixarg(&i->arg[1], storesz(i), req(i->arg[0], TMP(IP1)) ? IP0 : IP1, e);
+	}
 	if (isstore(i->op)) {
 		int t = (T.apple || T.windows) ? -1 : R18;
 		if (me_fixarg(&i->arg[1], storesz(i), t, e)) {
@@ -1444,8 +1449,8 @@ me_emitins(Ins *i, ME *e)
 		break;
 
 	case Ostoreb: me_emit_mem(0x39000000u, 0x38206800u, rtype(i->arg[0]) == RCon ? 31u : greg(i->arg[0].val), 1, i->arg[1], e); break;
-	case Ostoreh: me_emit_mem(0x79000000u, 0x78206800u, rtype(i->arg[0]) == RCon ? 31u : greg(i->arg[0].val), 2, i->arg[1], e); break;
-	case Ostorew: me_emit_mem(0xb9000000u, 0xb8206800u, rtype(i->arg[0]) == RCon ? 31u : greg(i->arg[0].val), 4, i->arg[1], e); break;
+	case Ostoreh: case Ostorevh: me_emit_mem(0x79000000u, 0x78206800u, rtype(i->arg[0]) == RCon ? 31u : greg(i->arg[0].val), 2, i->arg[1], e); break;
+	case Ostorew: case Ostorevw: me_emit_mem(0xb9000000u, 0xb8206800u, rtype(i->arg[0]) == RCon ? 31u : greg(i->arg[0].val), 4, i->arg[1], e); break;
 	case Ostorel: me_emit_mem(0xf9000000u, 0xf8206800u, rtype(i->arg[0]) == RCon ? 31u : greg(i->arg[0].val), 8, i->arg[1], e); break;
 	case Ostores: me_emit_mem(0xbd000000u, 0xbc206800u, freg(i->arg[0].val), 4, i->arg[1], e); break;
 	case Ostored: me_emit_mem(0xfd000000u, 0xfc206800u, freg(i->arg[0].val), 8, i->arg[1], e); break;
@@ -1466,6 +1471,7 @@ me_emitins(Ins *i, ME *e)
 			me_emit_mem(0x79c00000u, 0x78e06800u, greg(i->to.val), 2, i->arg[0], e);
 		break;
 	case Oloaduh:
+	case Oloadvuh:
 		me_emit_mem(0x79400000u, 0x78606800u, greg(i->to.val), 2, i->arg[0], e);
 		break;
 	case Oloadsw:
@@ -1475,6 +1481,7 @@ me_emitins(Ins *i, ME *e)
 			me_emit_mem(0xb9400000u, 0xb8606800u, greg(i->to.val), 4, i->arg[0], e);
 		break;
 	case Oloaduw:
+	case Oloadvuw:
 		me_emit_mem(0xb9400000u, 0xb8606800u, greg(i->to.val), 4, i->arg[0], e);
 		break;
 	case Oload:
