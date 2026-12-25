@@ -2149,8 +2149,8 @@ A runtime built as one object (`pionc`'s MSVC runtime object) compiles them into
 - Start with `0U` and pass the previous result unchanged for each subsequent slice (ASCII `123456789` gives `0xCBF43926U`).
   The checked slice `[start,end)` follows `simd_find_byte_bytes` bounds and panic rules, returning `crc` unchanged for an empty slice.
   Native links `pion_simd_crc32.o` on demand (PCLMULQDQ + SSE4.1, ARM CRC32 or slicing-by-8).
-  Wasm32 injects a lazy-initialized 8 KiB `.bss` slicing-by-8 scalar table (`+0 B` initialized data, zero extra imports).
-  Native without the SIMD archive uses the same scalar algorithm and 8 KiB `.bss` table: the first call with a non-empty slice fills it.
+  Wasm32 injects a lazy-initialized 16 KiB `.bss` slicing-by-16 scalar table (`+0 B` initialized data, zero extra imports).
+  Native without the SIMD archive uses the same scalar algorithm and 16 KiB `.bss` table: the first call with a non-empty slice fills it.
   Any threads may make that call together, C threads included: each one that finds the table not yet marked full fills all of it with the same values, then marks it with a release store that later calls load with acquire, so no call waits for another.
   A program has one table per polynomial, however many of its packages use the primitive.
 
@@ -2160,8 +2160,8 @@ A runtime built as one object (`pionc`'s MSVC runtime object) compiles them into
 - Start with `0U` and pass the previous result unchanged for each subsequent slice (ASCII `123456789` gives `0xE3069283U`).
   The checked slice `[start,end)` follows `simd_find_byte_bytes` bounds and panic rules, returning `crc` unchanged for an empty slice.
   Native links `pion_simd_crc32c.o` on demand (SSE4.2 `crc32q`/`crc32b`, ARM CRC32C or slicing-by-8).
-  Wasm32 injects a lazy-initialized 8 KiB `.bss` slicing-by-8 scalar table (`+0 B` initialized data, zero extra imports, sharing the table initializer with IEEE CRC-32 when both appear in one module).
-  Native without the SIMD archive uses the same algorithm with a table of its own, filled by the same rule and the same shared initializer.
+  Wasm32 injects a lazy-initialized 16 KiB `.bss` slicing-by-16 scalar table (`+0 B` initialized data, zero extra imports, sharing the table initializer and loop helper with IEEE CRC-32 when both appear in one module).
+  Native without the SIMD archive uses the same algorithm with a table of its own, filled by the same rule and sharing the same initializer and loop helper.
 
 **Byte / Substring Search, Range Comparison and Character Count Primitives (same on-demand zero-`libpionrt.a`-bloat lowering: separate `pion_simd_bytes.o` member (`runtime/pion_simd_bytes.c`) inside `libpionrt_simd.a` — `+0 B` in `libpionrt.a` and `+0 B` in binaries that do not call them — with x86_64 SSE2 16-byte + runtime-detected AVX2 32-byte, ARM64 NEON 16-byte and C11 scalar kernels, plus file-local scalar QBE SSA fallbacks (`memchr` / `memcmp`) on Native; on Wasm32 the same SSA is injected once per module as a Wave P2 runtime template whose inner loops are fixed-width `+simd128` (`i8x16.eq` + `i8x16.bitmask`, no `relaxed-simd`) internal functions with 0 host imports, emitted only when the module calls a primitive):**
 - `simd_find_byte_bytes(b : Bytes, start : Int, end : Int, byte : Int) -> Int` (`pion_simd_find_byte_bytes`) and `simd_find_byte_str(s : String, start : Int, end : Int, byte : Int) -> Int` (`pion_simd_find_byte_str`): the leftmost index in `[start, end)` holding `byte & 0xFF`, else `-1`.

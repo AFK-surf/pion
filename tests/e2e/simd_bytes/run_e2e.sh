@@ -537,7 +537,7 @@ while [ "$i" -lt 40 ]; do
   i=$((i + 1))
 done
 if command -v nm >/dev/null 2>&1; then
-  N="$(nm "$TMP_DIR/crc_mt_c" | grep -Ec '__pion_rtw2_crc32c?_tbl8$')"
+  N="$(nm "$TMP_DIR/crc_mt_c" | grep -Ec '__pion_rtw2_crc32c?_tbl16$')"
   [ "$N" = 2 ] || { echo "FAIL: two packages that use both CRCs link $N tables, want 2" >&2; exit 1; }
 fi
 echo "PASS: 8 C threads share the first CRC call (40 processes); one table per polynomial in the program"
