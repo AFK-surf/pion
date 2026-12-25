@@ -1,0 +1,67 @@
+///|
+test "drv_wasm_opt_err_hint matches only SIGSEGV exit 139" {
+  let hint = " (hint: Binaryen wasm-opt crashed with SIGSEGV; upgrade to Binaryen >= version_133, retry with BINARYEN_CORES=1, or pass --no-wasm-opt)"
+  assert_eq(drv_wasm_opt_err_hint("exit 139"), hint)
+  assert_eq(drv_wasm_opt_err_hint("exit 139: "), hint)
+  assert_eq(drv_wasm_opt_err_hint("exit 139: Segmentation fault\n"), hint)
+  assert_eq(drv_wasm_opt_err_hint(""), "")
+  assert_eq(drv_wasm_opt_err_hint("exit 0: "), "")
+  assert_eq(drv_wasm_opt_err_hint("exit 0: exit 139: "), "")
+  assert_eq(drv_wasm_opt_err_hint("exit 1: Segmentation fault"), "")
+  assert_eq(drv_wasm_opt_err_hint("exit 1: exit 139: "), "")
+  assert_eq(drv_wasm_opt_err_hint("exit 137: "), "")
+  assert_eq(drv_wasm_opt_err_hint("exit 1390: "), "")
+  assert_eq(drv_wasm_opt_err_hint("wasm-opt binary does not support --enable-simd"), "")
+}
+
+///|
+test "drv_exec_wasm_opt appends SIGSEGV hint on exit 139 without probing --help" (w : World) {
+  if (unsafe { c_cli_is_windows() }) != 0 { return }
+  let d = match drv_mktemp_dir_near(w, drv_temp_dir(w) + "/wasm-opt-hint") {
+    Ok(v) => v
+    Err(e) => panic(e)
+  }
+  let raw = d + "/in.wasm"
+  let out = d + "/out.wasm"
+  let segv_sh = d + "/wopt_segv.sh"
+  let err1_sh = d + "/wopt_err1.sh"
+  let fb_segv_sh = d + "/wopt_fb_segv.sh"
+  let help_mark = segv_sh + ".help"
+  if fs_write(w, raw, "") is Err(e) {
+    drv_rm_rf(w, d)
+    panic("cannot write raw fixture: " + e)
+  }
+  let segv_body = "#!/bin/sh\nif [ \"${1:-}\" = \"--help\" ]; then\n  printf 'help\\n' >> \"" + help_mark + "\"\n  exit 0\nfi\nprintf 'simulated segv\\n'\nexit 139\n"
+  let err1_body = "#!/bin/sh\nif [ \"${1:-}\" = \"--help\" ]; then\n  printf '%s\\n' '--one-caller-inline-max-function-size' '--skip-pass'\n  exit 0\nfi\nprintf 'bad option\\n'\nexit 1\n"
+  let fb_segv_body = "#!/bin/sh\nif [ \"${1:-}\" = \"--help\" ]; then\n  printf '%s\\n' '--one-caller-inline-max-function-size'\n  exit 0\nfi\nfor a in \"$@\"; do\n  if [ \"$a\" = \"--skip-pass=memory-packing\" ]; then\n    printf 'unknown option\\n'\n    exit 1\n  fi\ndone\nprintf 'fallback segv\\n'\nexit 139\n"
+  if fs_write(w, segv_sh, segv_body) is Err(e) ||
+  fs_write(w, err1_sh, err1_body) is Err(e) ||
+  fs_write(w, fb_segv_sh, fb_segv_body) is Err(e) {
+    drv_rm_rf(w, d)
+    panic("cannot write mock wasm-opt scripts")
+  }
+  let (rc_chmod, out_chmod) = drv_exec_env(["chmod", "755", segv_sh, err1_sh, fb_segv_sh], "", 2)
+  if rc_chmod != 0 {
+    drv_rm_rf(w, d)
+    panic("chmod failed: " + out_chmod)
+  }
+  let hint = " (hint: Binaryen wasm-opt crashed with SIGSEGV; upgrade to Binaryen >= version_133, retry with BINARYEN_CORES=1, or pass --no-wasm-opt)"
+  let r_segv = drv_exec_wasm_opt(w, segv_sh, false, false, raw, out)
+  let help_probed = fs_exists(w, help_mark)
+  let r_err1 = drv_exec_wasm_opt(w, err1_sh, false, false, raw, out)
+  let r_fb = drv_exec_wasm_opt(w, fb_segv_sh, false, false, raw, out)
+  drv_rm_rf(w, d)
+  match r_segv {
+    Ok(_) => panic("expected Err for exit 139 mock wasm-opt")
+    Err(msg) => assert_eq(msg, "exit 139: simulated segv\n" + hint)
+  }
+  assert_true(!help_probed, "SIGSEGV path must not probe wasm-opt --help")
+  match r_err1 {
+    Ok(_) => panic("expected Err for exit 1 mock wasm-opt")
+    Err(msg) => assert_eq(msg, "exit 1: bad option\n")
+  }
+  match r_fb {
+    Ok(_) => panic("expected Err for fallback exit 139 mock wasm-opt")
+    Err(msg) => assert_eq(msg, "exit 139: fallback segv\n" + hint)
+  }
+}
