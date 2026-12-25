@@ -27,6 +27,7 @@ fn qbe_is_sbytes_sym(sym : String) -> Bool {
   sym == "pion_simd_mismatch_bytes" ||
   sym == "pion_simd_cmp_bytes" ||
   sym == "pion_simd_count_chars_bytes" ||
+  sym == "pion_simd_count_ones_u64" ||
   sym == "pion_simd_find_byte_bytes" ||
   sym == "pion_simd_find_byte_str" ||
   sym == "pion_simd_find_any2_bytes" ||
@@ -51,6 +52,9 @@ fn sb_pieces(sym : String, native : Bool) -> Array[String] {
     if native {
       out.push("__pion_rtw2_crc32_tbl8_init")
     }
+    return out
+  }
+  if sym == "pion_simd_count_ones_u64" {
     return out
   }
   if sym == "pion_simd_mismatch_bytes" || sym == "pion_simd_cmp_bytes" {
@@ -130,6 +134,9 @@ fn simd_bytes_ssa_template(sym : String) -> String {
   }
   if sym == "pion_simd_crc32c_bytes" {
     return simd_crc32c_wasm_ssa() + sb_chk_ssa()
+  }
+  if sym == "pion_simd_count_ones_u64" {
+    return simd_count_ones_ssa(false) + sb_chk_ssa()
   }
   let pieces = sb_pieces(sym, false)
   let sb = StringBuilder()
@@ -326,6 +333,118 @@ fn sb_entry_count_chars_ssa() -> String {
 }
 
 ///|
+/// Set bits of the words `[start, end)` of a `FixedArray[UInt64]` (`len` at 0,
+/// `data` at 24; `sb_chk` answers `obj + 8`). Wasm32 has a `popcnt`
+/// instruction. Native adds the bits up inside each byte, two words at a time
+/// for up to 30 words (a byte of the sum gains at most 8 per word), then adds the
+/// bytes; an odd word goes first, paired with 0.
+fn simd_count_ones_ssa(native : Bool) -> String {
+  let head =
+    #|function l $pion_simd_count_ones_u64(l %a, w %start, w %end) {
+    #|@start
+    #|    %o =l call $__pion_rtw2_sb_chk(l %a, w %start, w %end, w 1)
+    #|    %dp =l add %o, 16
+    #|    %d =l loadl %dp
+    #|    %s64 =l extsw %start
+    #|    %e64 =l extsw %end
+    #|    %s8 =l shl %s64, 3
+    #|    %e8 =l shl %e64, 3
+    #|    %p =l add %d, %s8
+    #|    %e =l add %d, %e8
+    #|
+  let body =
+    if native {
+      #|@block
+      #|    %q =l phi @start %p, @sum %q3
+      #|    %c =l phi @start 0, @sum %c1
+      #|    %left =l sub %e, %q
+      #|    %some =w cnel %left, 0
+      #|    jnz %some, @more, @done
+      #|@more
+      #|    %odd8 =l and %left, 8
+      #|    %odd =w copy %odd8
+      #|    jnz %odd, @one, @lim
+      #|@one
+      #|    %x0 =l loadl %q
+      #|    %q1 =l add %q, 8
+      #|    jmp @add
+      #|@lim
+      #|    %far =l add %q, 240
+      #|    %big =w cugtl %left, 240
+      #|    jnz %big, @first, @short
+      #|@short
+      #|@first
+      #|    %stop0 =l phi @lim %far, @short %e
+      #|@pair
+      #|    %q2 =l phi @first %q, @add %q3
+      #|    %t0 =l phi @first 0, @add %t1
+      #|    %stop1 =l phi @first %stop0, @add %stop
+      #|    %x1 =l loadl %q2
+      #|    %yp =l add %q2, 8
+      #|    %y1 =l loadl %yp
+      #|    %q16 =l add %q2, 16
+      #|@add
+      #|    %x =l phi @one %x0, @pair %x1
+      #|    %y =l phi @one 0, @pair %y1
+      #|    %t =l phi @one 0, @pair %t0
+      #|    %q3 =l phi @one %q1, @pair %q16
+      #|    %stop =l phi @one %q1, @pair %stop1
+      #|    %a1 =l shr %x, 1
+      #|    %a2 =l and %a1, 6148914691236517205
+      #|    %a3 =l sub %x, %a2
+      #|    %a4 =l shr %a3, 2
+      #|    %a5 =l and %a4, 3689348814741910323
+      #|    %a6 =l and %a3, 3689348814741910323
+      #|    %a7 =l add %a5, %a6
+      #|    %b1 =l shr %y, 1
+      #|    %b2 =l and %b1, 6148914691236517205
+      #|    %b3 =l sub %y, %b2
+      #|    %b4 =l shr %b3, 2
+      #|    %b5 =l and %b4, 3689348814741910323
+      #|    %b6 =l and %b3, 3689348814741910323
+      #|    %b7 =l add %b5, %b6
+      #|    %n1 =l add %a7, %b7
+      #|    %n2 =l and %n1, 1085102592571150095
+      #|    %n3 =l shr %n1, 4
+      #|    %n4 =l and %n3, 1085102592571150095
+      #|    %n5 =l add %n2, %n4
+      #|    %t1 =l add %t, %n5
+      #|    %go =w cultl %q3, %stop
+      #|    jnz %go, @pair, @sum
+      #|@sum
+      #|    %h1 =l and %t1, 71777214294589695
+      #|    %h2 =l shr %t1, 8
+      #|    %h3 =l and %h2, 71777214294589695
+      #|    %h4 =l add %h1, %h3
+      #|    %h5 =l mul %h4, 281479271743489
+      #|    %k =l shr %h5, 48
+      #|    %c1 =l add %c, %k
+      #|    jmp @block
+      #|
+    } else {
+      #|@loop
+      #|    %q =l phi @start %p, @word %q1
+      #|    %c =l phi @start 0, @word %c1
+      #|    %more =w cultl %q, %e
+      #|    jnz %more, @word, @done
+      #|@word
+      #|    %x =l loadl %q
+      #|    %k =l popcnt %x
+      #|    %c1 =l add %c, %k
+      #|    %q1 =l add %q, 8
+      #|    jmp @loop
+      #|
+    }
+  let tail =
+    #|@done
+    #|    ret %c
+    #|}
+    #|
+    #|
+  head + body + tail
+}
+
+///|
 fn sb_piece_ssa(name : String) -> String {
   if name == "__pion_rtw2_crc32_tbl8_init" {
     simd_crc32_tbl8_init_ssa()
@@ -341,6 +460,8 @@ fn sb_piece_ssa(name : String) -> String {
     sbv_mm_native_ssa()
   } else if name == "pion_simd_count_chars_bytes" {
     sb_entry_count_chars_ssa()
+  } else if name == "pion_simd_count_ones_u64" {
+    simd_count_ones_ssa(true)
   } else if name == "__pion_rtw2_sbv_cc" {
     sbv_cc_native_ssa()
   } else if name == "pion_simd_find_byte_bytes" {
