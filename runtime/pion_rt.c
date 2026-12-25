@@ -747,7 +747,7 @@ PION_HOT uint64_t pion_cur_tid(void) {
 #endif
 #define PION_SLAB_REMOTE_BATCH 32u
 
-/* Per-thread medium cache: 16 blocks per tier at 4K..16K, 4 at 32K..128K, 2 at 256K.
+/* Per-thread medium cache: 16 blocks per tier at 4K..32K, 4 at 64K..128K, 2 at 256K.
  * SLAB and MED_CACHE are mutually exclusive, so both can use the same class bits. */
 #define PION_FLAG_MED_CACHE     ((uint16_t)512u)
 #define PION_FLAG_MED_CLS_SHIFT 4u
@@ -1513,7 +1513,7 @@ static PION_NOINLINE PION_COLD PION_MINSIZE PION_SEC_TRIM uint64_t pion_slab_put
  * pion_slab_unhide() hands its slots out again. */
 #if defined(__APPLE__) && defined(MADV_FREE_REUSABLE)
 #define PION_SLAB_MADV_FREE MADV_FREE_REUSABLE
-#elif defined(__APPLE__)
+#elif defined(__APPLE__) || (defined(__ANDROID__) && defined(MADV_FREE))
 #define PION_SLAB_MADV_FREE MADV_FREE
 #elif !defined(_WIN32)
 #define PION_SLAB_MADV_FREE MADV_DONTNEED
@@ -1534,6 +1534,8 @@ static PION_COLD PION_MINSIZE PION_SEC_TRIM void pion_vm_release(void *addr, siz
 #ifdef _WIN32
     (void)advice;
     (void)VirtualAlloc(addr, len, MEM_RESET, PAGE_READWRITE);
+#elif defined(__ANDROID__) && defined(MADV_FREE)
+    if (madvise(addr, len, advice) != 0) (void)madvise(addr, len, MADV_DONTNEED);
 #else
     (void)madvise(addr, len, advice);
 #endif
@@ -2121,7 +2123,8 @@ static PION_COLD PION_MINSIZE void pion_med_free(void *ptr, uint32_t mcls, int i
     atomic_fetch_sub_explicit(&g_med_live, PION_LIVE_BIG_ONE + ((uint64_t)1 << mcls), memory_order_relaxed);
     if (__builtin_expect(!atomic_load_explicit(&g_pion_mt, memory_order_relaxed) || !is_frozen, 1)) {
         PionSlabTLS *s = pion_slab_cur_checked();
-        uint8_t max_c = (mcls < 3u) ? 16u : ((mcls < 6u) ? 4u : 2u);
+        /* Reuse the 16-slot tier for 32 KiB (512 KiB, matching 128K/256K): 0 branch cost, +0 B (ST med cap 1856 -> 2240 KiB); pion_rt_trim drains it. */
+        uint8_t max_c = (mcls < 4u) ? 16u : ((mcls < 6u) ? 4u : 2u);
         if (__builtin_expect(s != NULL, 1)) {
             uint8_t cnt = atomic_load_explicit(&s->med_count[mcls], memory_order_relaxed);
             if (__builtin_expect(cnt < max_c, 1)) {

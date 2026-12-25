@@ -3870,8 +3870,8 @@ static void test_med_cache_and_mt_frozen(void) {
     const size_t n_tiers = sizeof(tiers) / sizeof(tiers[0]);
     for (size_t t = 0; t < n_tiers; t++) {
         uint32_t psz = tiers[t];
-        /* Allocate > tier cap (16 for 4K..16K, 4 for 32K/64K) to exercise hit + overflow free() */
-        int cnt = (t < 3) ? 20 : 8;
+        /* Allocate > tier cap (16 for 4K..32K, 4 for 64K) to exercise hit + overflow free() */
+        int cnt = (t < 4) ? 20 : 8;
         void *ptrs[20];
         for (int i = 0; i < cnt; i++) {
             ptrs[i] = pion_alloc_uninit(psz, PION_TAG_STRUCT, NULL);
@@ -12912,6 +12912,38 @@ static void test_st_frozen_array_med_trim_drop(void) {
     printf("[PASS] st_frozen_array_med_trim_drop (ST trim + frozen Array[Bytes(16384)] drop)\n");
 }
 
+static void test_st_med32k_cache_cap(void) {
+#if PION_TEST_LS_SLAB
+    /* Allocating and freeing 20 exact 32 KiB medium blocks (mcls = 3,
+     * PION_MED_BASE_BYTES << 3) must retain exactly 16 in TLS med_free
+     * (overflowing the other 4), and pion_rt_trim() must drain them to 0. */
+    const uint32_t total = 32768u;
+    const uint32_t payload = total - (uint32_t)sizeof(PionHeader);
+    void *ptrs[20];
+    int64_t st[7] = {0};
+
+    pion_rt_trim();
+    for (int i = 0; i < 20; i++) {
+        ptrs[i] = pion_alloc_uninit(payload, PION_TAG_STRUCT, NULL);
+        ((uint8_t *)ptrs[i])[0] = (uint8_t)i;
+        ((uint8_t *)ptrs[i])[payload - 1] = (uint8_t)(i ^ 0xFF);
+    }
+    for (int i = 0; i < 20; i++) {
+        assert(((uint8_t *)ptrs[i])[0] == (uint8_t)i);
+        assert(((uint8_t *)ptrs[i])[payload - 1] == (uint8_t)(i ^ 0xFF));
+        pion_rc_dec(ptrs[i]);
+    }
+    pion_rt_allocator_stats(st, 7);
+    assert(st[4] == (int64_t)(16u * total));
+    pion_rt_trim();
+    pion_rt_allocator_stats(st, 7);
+    assert(st[4] == 0);
+    printf("[PASS] st_med32k_cache_cap (16/20 x 32 KiB retained in TLS, drained by trim)\n");
+#else
+    printf("[SKIP] st_med32k_cache_cap (non-slab build)\n");
+#endif
+}
+
 /* ============================================================================
  * TP Cache: ST -> MT transition, 80-thread concurrent overflow (>64 slots),
  * multi-round thread churn (TCB reuse), and pion_cur_tid() during exit drops.
@@ -15681,7 +15713,7 @@ static void test_slab_subpage_reclaim(void) {
 #endif
     double drop = res_before > res_base && res_after >= 0
         ? 100.0 * (double)(res_before - res_after) / (double)(res_before - res_base) : -1.0;
-#if defined(__linux__)
+#if defined(__linux__) && !defined(__ANDROID__)
     /* 15 of 16 granules on a 4 KiB host come back (93.75%), minus each
      * class's still-active bump page. */
     if (sub) assert(drop > 70.0);
@@ -16557,6 +16589,7 @@ int main(int argc, char **argv) {
     test_cli_bounded_line_io();
     test_st_slab_parent_first_reuse();
     test_st_frozen_array_med_trim_drop();
+    test_st_med32k_cache_cap();
 
     test_st_deferred_immortal_setup();
     test_st_frozen_slab_recycle();
