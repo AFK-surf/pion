@@ -789,7 +789,7 @@ sh "$ROOT_DIR/tests/e2e/p_w2b_const_jtbl/run_e2e.sh" "$PIONC2"  # shard 0
 sh "$ROOT_DIR/tests/e2e/p146_fp_round_native_wasm/run_e2e.sh" "$PIONC2"  # shard 1
 # Wave I2: *_data_ptr static E_TEMP_DATA_PTR guard + slot pinning (dev + release + ASan/LSan).
 sh "$ROOT_DIR/tests/e2e/p91_data_ptr_safety/run_e2e.sh" "$PIONC2"  # shard 0
-# Site: SSG, page, scene and Wasm32 ABI. Chrome layout runs in site.yml and the daily backstop.
+# Site: SSG and page check. Chrome layout runs in site.yml and the daily backstop.
 SITE_SKIP_LAYOUT=1 sh "$ROOT_DIR/site/run_e2e.sh" "$PIONC2"  # shard 2
 # P33-B: multi-package incremental CAS for `pionc check` (.pionsig/.pionstub) & `pionc build --target wasm32` (.ssa/.wasm).
 sh "$ROOT_DIR/tests/e2e/p33b_incremental_cas/run_e2e.sh" "$PIONC2"  # shard 1
