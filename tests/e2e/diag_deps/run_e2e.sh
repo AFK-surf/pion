@@ -110,95 +110,81 @@ for f in ("bad_macho_two_macos", "bad_macho_build_and_min"):
     deps_case(1, lambda d: d["code"] == "E_DIAG_DEPS_FORMAT", os.path.join(tmp, f))
 # --allow-system compares the whole DT_NEEDED string: a path is not a system library.
 deps_case(1, lambda d: d["violations"] == [{"kind": "not_allowed", "subject": "/tmp/evil/libc.so.6", "detail": "not in --allow / --allow-system"}], os.path.join(tmp, "elf_needed_path"), "--allow-system")
-PYEOF
-set +e
-out="$("$PIONC" diag deps --json "$TMP_DIR/truncated")"
-rc=$?
-set -e
-[ "$rc" = 1 ] && printf '%s' "$out" | grep -q '"code":"E_DIAG_DEPS_FORMAT"' || fail "truncated: rc=$rc $out"
-out="$("$PIONC" diag deps --json --max-glibc two "$E" || true)"
-printf '%s' "$out" | grep -q '"code":"E_DIAG_DEPS_USAGE"' || fail "bad --max-glibc: $out"
-TXT_ERR="$("$PIONC" diag deps --max-glibc 2.17 "$E" 2>&1 >/dev/null || true)"
-printf '%s' "$TXT_ERR" | grep -q '^error\[E_DIAG_DEPS_GATE\]: glibc_too_new: GLIBC_2.28' || fail "text gate: $TXT_ERR"
-echo "[PASS] diag deps: ELF64 / PE32+ x64+ARM64 / Mach-O parsing and gates"
 
-# Malformed inputs (review regressions): a format error, never a panic, and
-# never a gate passed on input that could not be read.
-for f in bad_macho_short_dylib bad_macho_sizeofcmds bad_pe_opt0.exe bad_pe_opt2.exe bad_elf_verneednum bad_elf_interp bad_pe_dirs_past_opt.exe \
-  bad_elf_verneednum0 bad_elf_verneednum_missing bad_elf_vn_next bad_elf_vna_next bad_elf_two_interp bad_elf_empty_interp \
-  bad_elf_strsz bad_elf_dup_strtab bad_pe_sec_eof.exe bad_pe_empty_dll.exe; do
-  set +e
-  OUT="$("$PIONC" diag deps --json --allow-system --max-glibc 2.28 "$TMP_DIR/$f" 2>&1)"
-  RC=$?
-  set -e
-  [ "$RC" = 1 ] && printf '%s' "$OUT" | grep -q '"code":"E_DIAG_DEPS_FORMAT"' || fail "malformed $f: rc=$RC $OUT"
-done
-for f in bad_pe_opt0.exe bad_pe_opt2.exe bad_pe_sec_eof.exe bad_pe_strtab.exe bad_pe_imagebase.exe; do
-  set +e
-  OUT="$("$PIONC" diag native-size --json "$TMP_DIR/$f" 2>&1)"
-  RC=$?
-  set -e
-  [ "$RC" = 1 ] && printf '%s' "$OUT" | grep -q '"ok":false' || fail "native-size malformed $f: rc=$RC $OUT"
-done
-# The size gate only passes executables it can read; --diff needs symbols.
-for args in "--max-bytes 1000 $TMP_DIR/not_a_binary.txt" "--max-bytes 100000 --diff $TMP_DIR/no_such_old $TMP_DIR/elf_static" "--diff $TMP_DIR/no_such_old $TMP_DIR/pe_x64.exe"; do
-  set +e
-  # shellcheck disable=SC2086
-  OUT="$("$PIONC" diag native-size --json $args 2>&1)"
-  RC=$?
-  set -e
-  [ "$RC" = 1 ] && printf '%s' "$OUT" | grep -q '"ok":false' || fail "native-size $args: rc=$RC $OUT"
-done
+# Text-mode usage / gate errors, malformed inputs, and --max-bytes / --diff checks.
+r_trunc = subprocess.run([pionc, "diag", "deps", "--json", os.path.join(tmp, "truncated")], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+assert r_trunc.returncode == 1 and '"code":"E_DIAG_DEPS_FORMAT"' in r_trunc.stdout, (r_trunc.returncode, r_trunc.stdout)
+r_badg = subprocess.run([pionc, "diag", "deps", "--json", "--max-glibc", "two", E], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+assert '"code":"E_DIAG_DEPS_USAGE"' in r_badg.stdout, r_badg.stdout
+r_txt = subprocess.run([pionc, "diag", "deps", "--max-glibc", "2.17", E], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+assert "error[E_DIAG_DEPS_GATE]: glibc_too_new: GLIBC_2.28" in r_txt.stderr, r_txt.stderr
+print("[PASS] diag deps: ELF64 / PE32+ x64+ARM64 / Mach-O parsing and gates", flush=True)
+
+bad_deps = [
+    "bad_macho_short_dylib", "bad_macho_sizeofcmds", "bad_pe_opt0.exe", "bad_pe_opt2.exe",
+    "bad_elf_verneednum", "bad_elf_interp", "bad_pe_dirs_past_opt.exe", "bad_elf_verneednum0",
+    "bad_elf_verneednum_missing", "bad_elf_vn_next", "bad_elf_vna_next", "bad_elf_two_interp",
+    "bad_elf_empty_interp", "bad_elf_strsz", "bad_elf_dup_strtab", "bad_pe_sec_eof.exe",
+    "bad_pe_empty_dll.exe",
+]
+for f in bad_deps:
+    r = subprocess.run([pionc, "diag", "deps", "--json", "--allow-system", "--max-glibc", "2.28", os.path.join(tmp, f)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    assert r.returncode == 1 and '"code":"E_DIAG_DEPS_FORMAT"' in r.stdout, (f, r.returncode, r.stdout)
+for f in ("bad_pe_opt0.exe", "bad_pe_opt2.exe", "bad_pe_sec_eof.exe", "bad_pe_strtab.exe", "bad_pe_imagebase.exe"):
+    r = subprocess.run([pionc, "diag", "native-size", "--json", os.path.join(tmp, f)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    assert r.returncode == 1 and '"ok":false' in r.stdout, (f, r.returncode, r.stdout)
+for args in (
+    ["--max-bytes", "1000", os.path.join(tmp, "not_a_binary.txt")],
+    ["--max-bytes", "100000", "--diff", os.path.join(tmp, "no_such_old"), os.path.join(tmp, "elf_static")],
+    ["--diff", os.path.join(tmp, "no_such_old"), os.path.join(tmp, "pe_x64.exe")],
+):
+    r = subprocess.run([pionc, "diag", "native-size", "--json", *args], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    assert r.returncode == 1 and '"ok":false' in r.stdout, (args, r.returncode, r.stdout)
+PYEOF
 # Structural mutations of real executables against readelf (Linux hosts with
 # readelf and a C compiler; a spread sample here, every variant locally).
 python3 -S "$HERE/diff_readelf.py" "$PIONC" "$TMP_DIR/diffre" "${PION_DIAG_DIFF_N:-400}" || fail "diag deps vs readelf"
 python3 -S "$HERE/diff_objdump_pe.py" "$PIONC" "$TMP_DIR/diffpe" "$TMP_DIR/pe_x64.exe" || fail "diag deps vs objdump (PE)"
 echo "[PASS] malformed ELF / Mach-O / PE inputs fail closed"
 
-NS="$("$PIONC" diag native-size --json "$TMP_DIR/pe_x64.exe")"
-printf '%s' "$NS" | python3 -S -c '
-import json, sys
-d = json.load(sys.stdin)
+python3 -S - "$PIONC" "$TMP_DIR" <<'PYEOF' || fail "diag native-size PE / --max-bytes checks"
+import json, os, subprocess, sys
+
+pionc, tmp = sys.argv[1], sys.argv[2]
+pe = os.path.join(tmp, "pe_x64.exe")
+r = subprocess.run([pionc, "diag", "native-size", "--json", pe], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, check=True)
+d = json.loads(r.stdout)
 assert d["ok"] and d["format"] == "pe32+" and d["symbol_bounds"] == "next_symbol", d
 assert d["text_bytes"] == 256 and d["attributed_code_bytes"] == 256, d
 assert [(s["name"], s["bytes"]) for s in d["top_symbols"]] == [("aux_fn", 128), ("helper_function_long_name", 64), ("main", 64)], d
-' || fail "native-size PE: $NS"
-printf '%s' "$NS" | grep -q '"analysis":"full"' || fail "native-size PE analysis kind: $NS"
+assert d.get("analysis") == "full", d
 # A PE without a COFF symbol table (every Zig link): sections only, partial, with the reason.
-NS2="$("$PIONC" diag native-size --json "$TMP_DIR/pe_nosym.exe")" || fail "native-size PE without symbols: $NS2"
-printf '%s' "$NS2" | python3 -S -c '
-import json, sys
-d = json.load(sys.stdin)
-assert d["ok"] and d["analysis"] == "partial" and "COFF symbol table" in d["reason"] and d["packages"] == [] and d["text_bytes"] == 256, d
-' || fail "native-size PE without symbols: $NS2"
+r2 = subprocess.run([pionc, "diag", "native-size", "--json", os.path.join(tmp, "pe_nosym.exe")], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, check=True)
+d2 = json.loads(r2.stdout)
+assert d2["ok"] and d2["analysis"] == "partial" and "COFF symbol table" in d2["reason"] and d2["packages"] == [] and d2["text_bytes"] == 256, d2
 # Failures carry a stable code: an unreadable file vs an executable without symbols.
-OUT="$("$PIONC" diag native-size --json "$TMP_DIR/not_a_binary.txt" 2>&1 || true)"
-printf '%s' "$OUT" | grep -q '"code":"E_DIAG_NATIVE_FORMAT"' || fail "native-size non-binary code: $OUT"
-OUT="$("$PIONC" diag native-size --json "$TMP_DIR/elf_static" 2>&1 || true)"
-printf '%s' "$OUT" | grep -q '"code":"E_DIAG_NATIVE_NO_SYMBOLS"' || fail "native-size stripped code: $OUT"
-OUT="$("$PIONC" diag native-size --json --top x "$TMP_DIR/pe_x64.exe" 2>&1 || true)"
-printf '%s' "$OUT" | grep -q '"code":"E_DIAG_NATIVE_USAGE"' || fail "native-size usage code: $OUT"
-echo "[PASS] diag native-size reads PE32+ sections and COFF symbols"
+for args, code in (
+    ([os.path.join(tmp, "not_a_binary.txt")], "E_DIAG_NATIVE_FORMAT"),
+    ([os.path.join(tmp, "elf_static")], "E_DIAG_NATIVE_NO_SYMBOLS"),
+    (["--top", "x", pe], "E_DIAG_NATIVE_USAGE"),
+):
+    rf = subprocess.run([pionc, "diag", "native-size", "--json", *args], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    assert f'"code":"{code}"' in rf.stdout, (args, rf.stdout)
+print("[PASS] diag native-size reads PE32+ sections and COFF symbols", flush=True)
 
 # Size budget (`--max-bytes`), with and without a symbol table.
-PE_SIZE="$(wc -c < "$TMP_DIR/pe_x64.exe" | tr -d ' ')"
-"$PIONC" diag native-size --json --max-bytes "$PE_SIZE" "$TMP_DIR/pe_x64.exe" | grep -q "^{\"ok\":true,\"max_bytes\":$PE_SIZE,\"format\":\"pe32+\"" || fail "--max-bytes at the limit"
-set +e
-OUT="$("$PIONC" diag native-size --json --max-bytes "$((PE_SIZE - 1))" "$TMP_DIR/pe_x64.exe")"
-RC=$?
-OUT2="$("$PIONC" diag native-size --json --max-bytes 10 "$TMP_DIR/elf_static")"
-RC2=$?
-ERR3="$("$PIONC" diag native-size --max-bytes 10 "$TMP_DIR/pe_x64.exe" 2>&1 >/dev/null)"
-RC3=$?
-set -e
-[ "$RC" = 1 ] && printf '%s' "$OUT" | grep -q '^{"ok":false,"code":"E_DIAG_SIZE_BUDGET"' || fail "--max-bytes over budget: rc=$RC $OUT"
-[ "$RC2" = 1 ] && printf '%s' "$OUT2" | python3 -S -c '
-import json, sys
-d = json.load(sys.stdin)
-assert d["ok"] is False and d["code"] == "E_DIAG_SIZE_BUDGET" and d["analysis"] == "unavailable" and d["max_bytes"] == 10 and d["total_bytes"] > 10, d
-' || fail "--max-bytes on a stripped ELF: rc=$RC2 $OUT2"
-[ "$RC3" = 1 ] && printf '%s' "$ERR3" | grep -q "^error\[E_DIAG_SIZE_BUDGET\]: .* is $PE_SIZE bytes, over --max-bytes 10" || fail "--max-bytes text: $ERR3"
-echo "[PASS] diag native-size --max-bytes gate (symbols present and stripped)"
+pe_size = os.path.getsize(pe)
+rok = subprocess.run([pionc, "diag", "native-size", "--json", "--max-bytes", str(pe_size), pe], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, check=True)
+assert rok.stdout.startswith(f'{{"ok":true,"max_bytes":{pe_size},"format":"pe32+"'), rok.stdout
+r_over = subprocess.run([pionc, "diag", "native-size", "--json", "--max-bytes", str(pe_size - 1), pe], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+assert r_over.returncode == 1 and r_over.stdout.startswith('{"ok":false,"code":"E_DIAG_SIZE_BUDGET"'), (r_over.returncode, r_over.stdout)
+r_strip = subprocess.run([pionc, "diag", "native-size", "--json", "--max-bytes", "10", os.path.join(tmp, "elf_static")], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+ds = json.loads(r_strip.stdout)
+assert r_strip.returncode == 1 and ds["ok"] is False and ds["code"] == "E_DIAG_SIZE_BUDGET" and ds["analysis"] == "unavailable" and ds["max_bytes"] == 10 and ds["total_bytes"] > 10, ds
+r_txt = subprocess.run([pionc, "diag", "native-size", "--max-bytes", "10", pe], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+assert r_txt.returncode == 1 and r_txt.stderr.startswith(f"error[E_DIAG_SIZE_BUDGET]: ") and f"is {pe_size} bytes, over --max-bytes 10" in r_txt.stderr, (r_txt.returncode, r_txt.stderr)
+print("[PASS] diag native-size --max-bytes gate (symbols present and stripped)", flush=True)
+PYEOF
 
 python3 -S "$HERE/mutate.py" "$PIONC" "$FIXTURES" || fail "diag mutation test"
 }

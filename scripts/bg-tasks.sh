@@ -5,6 +5,9 @@
 #
 #   bg_task <id> <label> <cmd...>   start a step; log $TMP_DIR/<id>.log
 #   bg_task_low <id> <label> ...    the same at below-normal priority (Windows)
+#   bg_task_count                   set BG_TASK_COUNT (no subshell)
+#   bg_task_wait_any                wait for any running step (no polling),
+#                                   print its log and [BG_TIME], exit 1 on fail
 #   bg_task_join <id>               join one step; exit 1 if it failed
 #   bg_task_join_all                join every remaining step, in launch order
 #   bg_task_running <id>            true while <id> is registered
@@ -181,6 +184,79 @@ BJEOF
     echo "FAIL: $_bj_label" >&2
     exit 1
   fi
+}
+# bg_task_count: sets BG_TASK_COUNT to the number of registered steps (no subshell).
+bg_task_count() {
+  BG_TASK_COUNT=0
+  while IFS="$TAB" read -r _bc_i _bc_p _bc_l; do
+    if [ -n "$_bc_i" ]; then
+      BG_TASK_COUNT=$((BG_TASK_COUNT + 1))
+    fi
+  done <<BCEOF
+$BG_TASKS
+BCEOF
+}
+# bg_task_wait_any: wait for any registered step without polling, print its
+# log and [BG_TIME], and exit 1 if it failed. Uses Bash 5.1+ `wait -n -p`
+# (preserving exact exit status); falls back to joining the oldest step.
+bg_task_wait_any() {
+  [ -n "$BG_TASKS" ] || return 0
+  case "${BASH_VERSION:-}" in
+    5.[1-9]* | [6-9]* | [1-9][0-9]*)
+      _wa_pids=""
+      while IFS="$TAB" read -r _wa_i _wa_p _wa_l; do
+        if [ -n "$_wa_p" ]; then
+          _wa_pids="${_wa_pids:+$_wa_pids }$_wa_p"
+        fi
+      done <<WAEOF
+$BG_TASKS
+WAEOF
+      [ -n "$_wa_pids" ] || return 0
+      _wa_pid=""
+      _wa_rc=0
+      eval 'wait -n -p _wa_pid $_wa_pids || _wa_rc=$?'
+      if [ -z "$_wa_pid" ]; then
+        echo "FAIL: bg_task_wait_any: wait -n -p returned no PID (rc=$_wa_rc)" >&2
+        exit 1
+      fi
+      _wa_id=""
+      _wa_label=""
+      while IFS="$TAB" read -r _wa_i _wa_p _wa_l; do
+        if [ "$_wa_p" = "$_wa_pid" ]; then
+          _wa_id="$_wa_i"
+          _wa_label="$_wa_l"
+          break
+        fi
+      done <<WAEOF2
+$BG_TASKS
+WAEOF2
+      if [ -z "$_wa_id" ]; then
+        echo "FAIL: bg_task_wait_any: unknown PID $_wa_pid (rc=$_wa_rc)" >&2
+        exit 1
+      fi
+      if [ "${PION_BG_INHERIT_PG:-0}" != "1" ]; then
+        case "$_bg_system" in
+          MINGW* | MSYS* | CYGWIN*) ;;
+          *)
+            if kill -0 -"$_wa_pid" 2>/dev/null; then
+              echo "[WARN] bg_task_wait_any: reaping straggler process(es) in pgid $_wa_pid" >&2
+              bg_kill "$_wa_pid"
+            fi
+            ;;
+        esac
+      fi
+      cat "$TMP_DIR/$_wa_id.log"
+      bg_tasks_remove "$_wa_id"
+      bg_time_report "$_wa_label" "$TMP_DIR/$_wa_id.log"
+      if [ "$_wa_rc" -ne 0 ]; then
+        echo "FAIL: $_wa_label" >&2
+        exit 1
+      fi
+      ;;
+    *)
+      bg_task_join "${BG_TASKS%%"$TAB"*}"
+      ;;
+  esac
 }
 bg_task_join_all() {
   while [ -n "$BG_TASKS" ]; do

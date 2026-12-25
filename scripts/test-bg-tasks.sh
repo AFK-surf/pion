@@ -16,21 +16,53 @@ fail() {
   echo "FAIL: test-bg-tasks.sh: $*" >&2
   exit 1
 }
-# Use the same clock in the parent and the three test harnesses.
+# Use the same clock in the parent and the three test harnesses (in-process on
+# Bash 5+ MSYS2 to avoid hundreds of `date` forks during wait_for polling).
 cat > "$WORK/clock.sh" <<'EOF'
-case "$(date +%s%3N 2>/dev/null)" in
-  ""|*[!0-9]*) now_ms() { python3 -c 'import time; print(int(time.time()*1000))'; } ;;
-  *) now_ms() { date +%s%3N; } ;;
+_clk_mode=""
+case "${EPOCHREALTIME:-}" in
+  [0-9]*[.,][0-9][0-9][0-9][0-9][0-9][0-9]) _clk_mode=bash ;;
+  *)
+    case "$(date +%s%3N 2>/dev/null)" in
+      "" | *[!0-9]*) _clk_mode=py ;;
+      *) _clk_mode=date ;;
+    esac
+    ;;
 esac
+now_ms() {
+  case "$_clk_mode" in
+    bash)
+      _nm=${EPOCHREALTIME}
+      _nm_f=${_nm#*[.,]}
+      echo "${_nm%[.,]*}${_nm_f%???}"
+      ;;
+    date) date +%s%3N ;;
+    *) python3 -S -c 'import time; print(int(time.time()*1000))' ;;
+  esac
+}
+now_ms_var() {
+  case "$_clk_mode" in
+    bash)
+      _nm=${EPOCHREALTIME}
+      _nm_f=${_nm#*[.,]}
+      REPLY="${_nm%[.,]*}${_nm_f%???}"
+      ;;
+    date) REPLY="$(date +%s%3N)" ;;
+    *) REPLY="$(python3 -S -c 'import time; print(int(time.time()*1000))')" ;;
+  esac
+}
 EOF
 . "$WORK/clock.sh"
 
 # wait_for <seconds> <command...>: poll a condition (a bounded wait for an
 # external process, not test synchronisation between our own steps).
 wait_for() {
-  _wf_end=$(( $(now_ms) + $1 * 1000 ))
+  now_ms_var
+  _wf_end=$((REPLY + $1 * 1000))
   shift
-  while [ "$(now_ms)" -lt "$_wf_end" ]; do
+  while :; do
+    now_ms_var
+    [ "$REPLY" -lt "$_wf_end" ] || break
     "$@" && return 0
     sleep 0.25
   done
@@ -298,3 +330,47 @@ esac
 [ "$RC" -eq "$LONG_RC" ] || fail "case 4: long argument: rc=$RC, expected $LONG_RC: $OUT"
 case "$OUT" in *"$LONG_WANT"*) ;; *) fail "case 4: long argument: output lacks '$LONG_WANT': $OUT" ;; esac
 echo "[PASS] bg-tasks: a step receives its arguments byte for byte, or fails"
+
+# 5. bg_task_count and bg_task_wait_any drain running steps without polling,
+#    preserving exit status and registry state.
+mkdir -p "$WORK/t5"
+cat > "$WORK/t5.sh" <<'EOF'
+set -eu
+. "$WORK/prelude.sh"
+bg_task_count
+[ "$BG_TASK_COUNT" -eq 0 ] || { echo "expected count 0, got $BG_TASK_COUNT" >&2; exit 1; }
+bg_task s1 "wait-any slow" sh -c 'sleep 1; echo S1-OUT'
+bg_task s2 "wait-any fast" sh -c 'echo S2-OUT'
+bg_task_count
+[ "$BG_TASK_COUNT" -eq 2 ] || { echo "expected count 2, got $BG_TASK_COUNT" >&2; exit 1; }
+bg_task_wait_any
+bg_task_count
+[ "$BG_TASK_COUNT" -eq 1 ] || { echo "expected count 1, got $BG_TASK_COUNT" >&2; exit 1; }
+bg_task_wait_any
+bg_task_count
+[ "$BG_TASK_COUNT" -eq 0 ] || { echo "expected count 0 after drain, got $BG_TASK_COUNT" >&2; exit 1; }
+[ ! -s "$TMP_DIR/bg_tasks.tsv" ] || { echo "bg_tasks.tsv not empty after wait_any drain" >&2; exit 1; }
+echo T5-OK
+EOF
+OUT="$(WORK="$WORK" ROOT_DIR="$ROOT_DIR" TMP_DIR="$WORK/t5" sh "$WORK/t5.sh" 2>&1)" || fail "case 5a failed: $OUT"
+for want in "S1-OUT" "S2-OUT" "[BG_TIME] wait-any fast:" "[BG_TIME] wait-any slow:" "T5-OK"; do
+  case "$OUT" in *"$want"*) ;; *) fail "case 5a output lacks '$want': $OUT" ;; esac
+done
+mkdir -p "$WORK/t5b"
+cat > "$WORK/t5b.sh" <<'EOF'
+set -eu
+. "$WORK/prelude.sh"
+bg_task ok "wait-any ok" sh -c 'sleep 1; echo OK-OUT'
+bg_task bad "wait-any bad" sh -c 'echo BAD-WAIT; exit 7'
+bg_task_wait_any
+bg_task_wait_any
+echo UNREACHABLE-5B
+EOF
+RC=0
+OUT="$(WORK="$WORK" ROOT_DIR="$ROOT_DIR" TMP_DIR="$WORK/t5b" sh "$WORK/t5b.sh" 2>&1)" || RC=$?
+[ "$RC" -ne 0 ] || fail "case 5b: failing wait_any exited 0: $OUT"
+case "$OUT" in *UNREACHABLE-5B*) fail "case 5b: continued after failure" ;; esac
+for want in "BAD-WAIT" "FAIL: wait-any bad" "[BG_TIME] wait-any bad:"; do
+  case "$OUT" in *"$want"*) ;; *) fail "case 5b output lacks '$want': $OUT" ;; esac
+done
+echo "[PASS] bg-tasks: bg_task_count and bg_task_wait_any drain steps and fail closed"

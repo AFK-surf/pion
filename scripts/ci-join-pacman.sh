@@ -33,16 +33,40 @@ alive() {
   fi
 }
 
-T0=$(date +%s)
+read_trimmed() {
+  _rt_v=""
+  IFS= read -r _rt_v < "$1" || true
+  _rt_v="${_rt_v%"$(printf '\r')"}"
+  while :; do
+    case "$_rt_v" in
+      " "* | "	"*) _rt_v="${_rt_v#?}" ;;
+      *" " | *"	") _rt_v="${_rt_v%?}" ;;
+      *) break ;;
+    esac
+  done
+  REPLY="$_rt_v"
+}
+now_sec() {
+  if [ -n "${EPOCHSECONDS:-}" ]; then
+    REPLY="$EPOCHSECONDS"
+  else
+    REPLY="$(date +%s)"
+  fi
+}
+
+now_sec
+T0="$REPLY"
 [ -f "$DIR/pacman.pid" ] || fail "background pacman: no $DIR/pacman.pid (never started)"
-PAC_PID="$(tr -d '\r\n ' < "$DIR/pacman.pid")"
-# Light polling (a file test every 0.5 s; the process check and date every 4th round, ~2 s)
+read_trimmed "$DIR/pacman.pid"
+PAC_PID="$REPLY"
+# Light polling (a file test every 0.5 s; the process check every 4th round, ~2 s)
 # so the wait does not spawn Windows processes against pacman's unpacking.
 N=0
 while [ ! -f "$DIR/pacman.rc" ]; do
   N=$((N + 1))
   if [ $((N % 4)) = 0 ]; then
-    if [ $(( $(date +%s) - T0 )) -ge "$TIMEOUT_S" ]; then
+    now_sec
+    if [ $((REPLY - T0)) -ge "$TIMEOUT_S" ]; then
       fail "background pacman still running after $TIMEOUT_S s"
     fi
     if ! alive "$PAC_PID"; then
@@ -52,8 +76,10 @@ while [ ! -f "$DIR/pacman.rc" ]; do
   fi
   sleep 0.5
 done
-PAC_RC="$(tr -d '\r\n ' < "$DIR/pacman.rc")"
-echo "background pacman: rc=$PAC_RC, waited $(( $(date +%s) - T0 ))s $WHERE"
+read_trimmed "$DIR/pacman.rc"
+PAC_RC="$REPLY"
+now_sec
+echo "background pacman: rc=$PAC_RC, waited $((REPLY - T0))s $WHERE"
 [ "$PAC_RC" = 0 ] || fail "background pacman exited $PAC_RC"
 for tool in $TOOLS; do
   command -v "$tool" >/dev/null 2>&1 && continue

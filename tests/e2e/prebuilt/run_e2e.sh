@@ -93,11 +93,44 @@ echo "static licence" > "$S/licenses/Z.txt"
 $CC -c -fPIC -DVAL=9 -o "$W/z.o" "$W/z.c" 2> /dev/null || $CC -c -DVAL=9 -o "$W/z.o" "$W/z.c"
 (cd "$W" && { ar rcs "$S/libzv.a" z.o 2> /dev/null || llvm-ar rcs "$S/libzv.a" z.o; })
 tar -czf "$TMP_DIR/stat.tgz" -C "$W/st" zv-1.2
-sha() { { sha256sum "$1" 2> /dev/null || shasum -a 256 "$1"; } | cut -d' ' -f1; }
+sha() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    _sh_line="$(sha256sum "$1")"
+  else
+    _sh_line="$(shasum -a 256 "$1")"
+  fi
+  printf '%s\n' "${_sh_line%% *}"
+}
+# Shell-builtin file read / directory checks (avoid MSYS2 forks on Windows).
+first_line() { _fl=""; IFS= read -r _fl < "$1" || true; printf '%s\n' "${_fl%$CR}"; }
+CR="$(printf '\r')"
+count_dir() {
+  _cd_n=0
+  for _cd_f in "$1"/*; do
+    [ -e "$_cd_f" ] || [ -L "$_cd_f" ] || continue
+    _cd_n=$((_cd_n + 1))
+  done
+  printf '%s\n' "$_cd_n"
+}
+count_match() {
+  _cm_n=0
+  for _cm_f in "$1"/*"$2"*; do
+    [ -e "$_cm_f" ] || [ -L "$_cm_f" ] || continue
+    _cm_n=$((_cm_n + 1))
+  done
+  printf '%s\n' "$_cm_n"
+}
+dir_names() {
+  for _dn_f in "$1"/*; do
+    [ -e "$_dn_f" ] || [ -L "$_dn_f" ] || continue
+    printf '%s\n' "${_dn_f##*/}"
+  done
+}
 FULL="$(sha "$TMP_DIR/full.tgz")"
 STAT="$(sha "$TMP_DIR/stat.tgz")"
 # Nothing but the one file.
 tar -czf "$TMP_DIR/flat.tgz" -C "$S" libzv.a
+FLAT="$(sha "$TMP_DIR/flat.tgz")"
 
 # --- zl: its own bundled copy (value 1) unless a prebuilt is linked ---
 lib_toml() { # <prebuilt sections>: zl's manifest
@@ -188,7 +221,7 @@ out plain
 lib_toml "$(section full "$HOST" full.tgz "$FULL")"
 out section
 same_linked_image "$W/out/plain/app" "$W/out/section/app" || fail "an unselected prebuilt changed the program"
-[ "$(ls "$W/out/section")" = "$(ls "$W/out/plain")" ] || fail "an unselected prebuilt placed files"
+[ "$(dir_names "$W/out/section")" = "$(dir_names "$W/out/plain")" ] || fail "an unselected prebuilt placed files"
 choose none
 lib_toml "$(section default "$HOST" full.tgz "$FULL")"
 out none
@@ -202,7 +235,7 @@ LIBS='libs = ["zv"]'
 lib_toml "$LIBS
 cc_flags = [\"-I../pk/include\"]
 $(section default "$HOST" full.tgz "$FULL")
-$(section flat "$HOST" flat.tgz "$(sha "$TMP_DIR/flat.tgz")" libzv.a)"
+$(section flat "$HOST" flat.tgz "$FLAT" libzv.a)"
 # The first download: the user's options for `tar` do not reach it.
 [ "$(TAR_OPTIONS=--strip-components=1 TAR_READER_OPTIONS=hdrcharset=nosuch "$PIONC" run "$W/app" 2> "$W/log")" = 1007 ] || { cat "$W/log" >&2; fail "\`default\` is not used by itself, or TAR_OPTIONS or TAR_READER_OPTIONS counts"; }
 app_toml "
@@ -226,7 +259,7 @@ mv "$W/out/ship" "$W/out/moved"
 mv "$PION_CACHE_DIR" "$PION_CACHE_DIR.away"
 [ "$("$W/out/moved/app")" = 1007 ] || fail "the program does not run from another directory without the cache"
 mv "$PION_CACHE_DIR.away" "$PION_CACHE_DIR"
-[ "$(ls "$W/out/moved" | grep -c zv)" = 1 ] || fail "placed files: $(ls "$W/out/moved")"
+[ "$(count_match "$W/out/moved" zv)" = 1 ] || fail "placed files: $(dir_names "$W/out/moved")"
 [ "$(cat "$W/out/moved/licenses/zl/Z.txt" "$W/out/moved/licenses/zl/more/SOURCE.txt")" = "the licence
 where the source is" ] || fail "the licences are not beside the program"
 # One archive, first for its static library, then for the dynamic one.
@@ -268,8 +301,9 @@ cp -R "$W/both" "$W/next"
 printf next >> "$W/next/lib/$SHIP"
 echo "the next licence" > "$W/next/licenses/Z.txt"
 tar -czf "$TMP_DIR/next.tgz" -C "$W/next" include lib licenses
+NEXT_SHA="$(sha "$TMP_DIR/next.tgz")"
 lib_toml "$LIBS
-$(section moving "$HOST" next.tgz "$(sha "$TMP_DIR/next.tgz")")"
+$(section moving "$HOST" next.tgz "$NEXT_SHA")"
 if err="$("$PIONC" build "$W/app" -o "$T/app" 2>&1)"; then fail "another library over a changed one: built"; fi
 has "$err" "another library over a changed one" 'error[E_PREBUILT_FETCH]' "$SHIP" "changed since"
 [ "$(sha "$T/$SHIP")" = "$MINE" ] || fail "a changed library was replaced by another"
@@ -278,7 +312,7 @@ rm "$T/$SHIP"
 A="$T"
 [ $WIN = 1 ] || { A="$W/out/alias"; ln -s turn "$A"; }
 turn "the next version" "$A"
-[ "$(cat "$T/licenses/zl/Z.txt")" = "the next licence" ] && [ "$(sha "$T/$SHIP")" = "$(sha "$W/next/lib/$SHIP")" ] || fail "the next version was not placed"
+[ "$(first_line "$T/licenses/zl/Z.txt")" = "the next licence" ] && [ "$(sha "$T/$SHIP")" = "$(sha "$W/next/lib/$SHIP")" ] || fail "the next version was not placed"
 # Another program there with another version: the first one keeps its own, also
 # when it was gone while the other was built, and nothing had to be copied for it.
 rm "$T/app"
@@ -314,7 +348,7 @@ V="$W/out/fail"
 turn "the first version" "$V"
 OLD="$(sha "$V/$SHIP")"
 NEXT="$LIBS
-$(section moving "$HOST" next.tgz "$(sha "$TMP_DIR/next.tgz")")"
+$(section moving "$HOST" next.tgz "$NEXT_SHA")"
 lib_toml "$NEXT"
 app_toml '
 [link]
@@ -323,7 +357,7 @@ libs = ["zv_nosuch"]
 prebuilt = "moving"'
 if err="$("$PIONC" build "$W/app" -o "$V/app" 2>&1)"; then fail "a link without a library: built"; fi
 has "$err" "a link without a library" zv_nosuch
-[ "$(sha "$V/$SHIP")" = "$OLD" ] && [ "$(cat "$V/licenses/zl/Z.txt")" = "the licence" ] || fail "a failed link replaced the library"
+[ "$(sha "$V/$SHIP")" = "$OLD" ] && [ "$(first_line "$V/licenses/zl/Z.txt")" = "the licence" ] || fail "a failed link replaced the library"
 # A program that no longer uses it is not in the way of another version.
 lib_toml "$LIBS
 $(section moving "$HOST" both.tgz "$BOTH")"
@@ -435,7 +469,7 @@ mkdir -p "$W/out/js"
 echo '[{"package":"old"}]' > "$W/out/js/app-$HOST.prebuilt.json"
 json="$("$PIONC" build --json "$W/app" -o "$W/out/js/app" 2> /dev/null)" || fail "build --json: $json"
 has "$json" "build --json" '"prebuilt":[{"package":"zl","name":"full","kind":"prebuilt binary"' "\"sha256\":\"$FULL\"" "$SHIP\"," 'Z.txt"' 'SOURCE.txt"]'
-[ "$(ls "$W/out/js" | wc -l | tr -d ' ')" = 3 ] || fail "build --json left files: $(ls "$W/out/js")"
+[ "$(count_dir "$W/out/js")" = 3 ] || fail "build --json left files: $(dir_names "$W/out/js")"
 
 if [ "$(uname -s)" = Darwin ]; then
   # In a bundle: code beside the program, the licences in the resources.
@@ -455,8 +489,8 @@ $(section stat "$HOST" stat.tgz "$STAT" zv-1.2/libzv.a)"
 choose stat
 "$PIONC" build "$W/app" -o "$W/out/obj/app" 2> /dev/null || fail "objects"
 [ "$("$W/out/obj/app")" = 1009 ] || fail "objects: value"
-[ "$(ls "$W/out/obj" | grep -c zv || :)" = 0 ] || fail "objects placed a file"
-[ "$(cat "$W/out/obj/licenses/zl/Z.txt")" = "static licence" ] || fail "objects: the licence is not beside the program"
+[ "$(count_match "$W/out/obj" zv)" = 0 ] || fail "objects placed a file"
+[ "$(first_line "$W/out/obj/licenses/zl/Z.txt")" = "static licence" ] || fail "objects: the licence is not beside the program"
 # Another package under the same address: only `sha256` changes in the library.
 # (With a dynamic library every test runs each time, as with any other.)
 "$PIONC" test --write-reach "$W/reach" "$W/app" > "$W/log" 2>&1 || { cat "$W/log" >&2; fail "test --write-reach"; }
@@ -684,7 +718,7 @@ for p in $BY; do
 done
 refused "a library of the user" 'error[E_PREBUILT_FETCH]' "$SHIP" "did not put there"
 for p in $BY; do
-  [ "$(cat "$W/$p/$SHIP")" = mine ] || fail "the user's own library was replaced ($p)"
+  [ "$(first_line "$W/$p/$SHIP")" = mine ] || fail "the user's own library was replaced ($p)"
   rm "$W/$p/$SHIP"
 done
 if [ $WIN = 0 ]; then
