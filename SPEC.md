@@ -2798,7 +2798,7 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
   Option values, search terms after `search --` and program arguments after a `run` input, evaluation or `--` retain their meaning.
 - **Coded driver errors**: a driver error whose message starts with a stable code (`E_XXX: ...`, e.g. `E_STD_NOT_FOUND`, `E_PROFILE_STRIPPED`) is printed as `{"ok":false,"code":"E_XXX","error":"..."}` (the message without the prefix) under `--json` and as `error[E_XXX]: ...` on stderr otherwise, by every command that reports it (`check`, `lint`, `test`, `doc`, `bench`, `add`, `build`, `run`, `fetch`, ...).
 - **Source path inputs**: `.pionstub` and `.pionsig` are compiler-internal CAS artefacts (§6);
-  their file suffix unlocks stub-only behaviour (`from_stub`, the `// @pion-feff` / `// @pion-mut-global` / `// @pion-pure` / `// @pion-fresh` / `// @pion-pos` / `// @pion-no-runtime-init` header lines), so they are never accepted as user source.
+  their file suffix unlocks stub-only behaviour (`from_stub`, the `// @pion-feff` / `// @pion-mut-global` / `// @pion-pure` / `// @pion-fresh` / `// @pion-pos` / `// @pion-no-runtime-init` / `// @pion-names` / `// @pion-hidden` header lines), so they are never accepted as user source.
   Every path argument of `check`, `lint`, `query`, `emit-sig`, `build`, `run`, `fmt`, `test`, `doc`, `bench` and `extract-lean` ending in `.pionstub` or `.pionsig` (ASCII case-insensitively, ignoring trailing `/`, `\`, `.` and spaces) fails with `E_INTERNAL_ARTIFACT_INPUT` (exit `1`;
   `{"ok":false,"code":"E_INTERNAL_ARTIFACT_INPUT","error":"..."}` under `--json`, `error[E_INTERNAL_ARTIFACT_INPUT]: ...` otherwise) before anything is read, parsed or type-checked;
   program arguments after the `run` target are not paths and are not checked.
@@ -4420,17 +4420,16 @@ A self-contained, offline quick reference for agents writing Pion, compiled into
   a default whose stub parses to another number of nodes than recorded gets no position rather than a wrong one.
   An importer reads them only when it reports an error, so `pionc check` gives the same positions and `edits` whether a dependency was loaded from its stub or its sources, and never loads one from its sources again for that.
   They follow the same `.pionstub`-only parsing and round-trip rules, and `drv_stub_hash` hashes the stub without them: an edit that only moves declarations writes the package's own stub again and keeps every importer's keys.
-  A final optional `// @pion-diagnostic-bytes N` header counts the bytes after a separate `// private diagnostics` line at the end of the declaration body.
-  The suffix holds only name-only private free functions and top-level bindings (including their `#thread_local` attributes) that are unreachable from retained declarations.
-  The compiler keeps them in the parsed stub for `E_PRIVATE_SYMBOL` diagnostics.
-  Unchecked packages and packages exporting internals never use this suffix.
-  Private inherent methods and names matching local or re-exported enum constructors remain in the body because private lookup can take precedence over a trait method, callable field or constructor.
-  A private binding that shares a name with a function (including an extern function) and a private function that shares a name with a binding also stay in the body.
+  Last, private functions, methods and top-level bindings that no retained declaration reaches are names on at most two lines: `f:<function>`, `f:<Type>::<method>`, `u:` for an unsafe function, `l:<binding>`, `t:` for a `#thread_local` one, separated by spaces.
+  An importer enters them as private `fn() -> Unit` functions and `Unit` bindings, for `E_PRIVATE_SYMBOL` diagnostics.
+  `// @pion-hidden` holds those that only such a diagnostic depends on, and `drv_stub_hash` leaves the line out; `// @pion-names` holds those that can also hide another name, and is hashed.
+  In unchecked packages and packages exporting internals all are on the hashed line.
+  Private inherent methods and names matching local or re-exported enum constructors are on it because private lookup can take precedence over a trait method, callable field or constructor.
+  So are a private binding that shares a name with a function (including an extern function) and a private function that shares a name with a binding.
   Value lookup prefers the binding and call lookup prefers the function.
   The checked `.pionsig` records these lookup dependencies as sorted `// @pion-shadow fn:[Receiver::]name`, `// @pion-shadow let:name` or `// @pion-shadow extern:name` comments, ignored by the API reader.
   This includes private extern declarations without bodies when they shadow a binding or constructor.
-  `stub_codegen_text` excludes the diagnostic header and suffix only after checking the length, delimiter and declaration syntax.
-  An invalid boundary or suffix keeps the entire stub in the key.
+  `stub_codegen_text`, the text `drv_stub_hash` hashes, leaves out whole header lines only, by their mark: of the two lines of names `// @pion-hidden`, never `// @pion-names`.
   Setting `PION_STRICT_STUB=1` turns any `.pionstub` round-trip parse failure or unexpected empty stub on a package with `>= 4` non-generic functions into a hard `E_INTERNAL_STUB` error instead of falling back to an empty stub,
   and so does a stub that does not type-check as dependents load it (the package's own imports, `.pionstub` path), which without it every dependent would silently drop for the package's source;
   `PION_STRICT_STUB=1` checks freshly emitted stubs without altering normal CAS keys, so gate runs should use a fresh `PION_CACHE_DIR`.
@@ -4443,7 +4442,7 @@ A self-contained, offline quick reference for agents writing Pion, compiled into
   A `--profile` build's importers always read their upstreams' sources (`.syms` and sample sites need every function's and statement's position), and their keys hash those sources (`drv_stub_hash`).
 - **Cross-Package Incremental Isolation**: `pionc check` CAS keys depend on upstream packages' `.pionsig` SHA-256 hashes including lookup shadow names (never upstream function bodies or `.pionstub` `// @pion-feff` lines),
   while downstream codegen CAS keys (Native `.o` and multi-package `--target wasm32` `.ssa`/`.wasm`) also incorporate upstream `.pionstub` content hashes (`drv_stub_hash`,
-  which leaves out the lint-only `// @pion-pure` lines, the check-only `// @pion-fresh` lines, the `// @pion-pos` lines and validated diagnostic suffixes) so body edits that leave `pub` signatures, inlined bodies,
+  which leaves out the lint-only `// @pion-pure` lines, the check-only `// @pion-fresh` lines, the `// @pion-pos` lines and the `// @pion-hidden` line) so body edits that leave `pub` signatures, inlined bodies,
   and resolved `// @pion-feff` summaries unchanged still yield 100% CAS hit, whereas edits that flip an exported function's resolved `#feff` summary automatically invalidate downstream codegen without spurious `pionc check` misses.
 - **Incremental `pionc check` & Multi-Package `wasm32` CAS**:
   - `pionc check [--jobs <n>] [--package <name>|-p <name>]... [--exclude <name>]... [path...]` and `pionc check --fix` cache clean packages' `.pionsig` and `.pionstub` in `$PION_CACHE_DIR/sig/` keyed by `(pkg_sources, upstream_.pionsig_hashes, "check", self_fp)` (using only the running `pionc` binary fingerprint without probing `qbe`/`libpionrt.a`). Packages that emit diagnostics or depend on an errored upstream are never cached.

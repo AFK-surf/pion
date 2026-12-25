@@ -1,0 +1,110 @@
+///|
+/// Private declarations of a package that its importers cannot use, by name only:
+/// `f:<function>`, `f:<Type>::<method>`, `u:` when unsafe, `l:<let>`, `t:` when it is
+/// `#thread_local`. An importer needs them to say `E_PRIVATE_SYMBOL`. These here can
+/// also hide another name, so what importers generate depends on them.
+let NAMES_MARK : String = "// @pion-names "
+
+///|
+/// The names nothing but a diagnostic depends on (`stub_codegen_text` drops them).
+let HIDDEN_MARK : String = "// @pion-hidden "
+
+///|
+/// The `// @pion-` lines at the top of a stub.
+struct StubHead {
+  feff : Array[String]
+  mut_globals : Array[String]
+  pure : Array[String]
+  fresh : Array[String]
+  derive_imports : Array[String]
+  names : Array[String]
+  hidden : Array[String]
+  mut no_init : Bool
+  mut unit : Bool
+}
+
+///|
+/// Reads them in one pass. A comment in a source file claims nothing: other
+/// files than a `.pionstub` can only say that they are a unit's stub.
+fn stub_head_at(path : String, text : String) -> StubHead {
+  let h = StubHead::{ feff: [], mut_globals: [], pure: [], fresh: [], derive_imports: [], names: [], hidden: [], no_init: false, unit: false }
+  let stub = path.ends_with(".pionstub")
+  let n = text.length()
+  let mut pos = 0
+  while pos < n && lex_eq_at(text, pos, "// @pion-") {
+    let k = text.view(pos, n).index_of_byte(b'\n')
+    let next = if k < 0 { n } else { pos + k + 1 }
+    let mut end = if k < 0 { n } else { pos + k }
+    if text.code_unit_at(end - 1) == 13 { end = end - 1 }
+    if lex_eq_at(text, pos, UNIT_STUB_MARK) { h.unit = true }
+    if stub { stub_head_line(h, text, pos, end) }
+    pos = next
+  }
+  h
+}
+
+///|
+fn stub_head_line(h : StubHead, text : String, pos : Int, end : Int) -> Unit {
+  let item = fn(mark : String) -> String { slice_str(text, pos + mark.length(), end) }
+  if lex_eq_at(text, pos, POS_MARK) {
+    ()
+  } else if lex_eq_at(text, pos, FEFF_MARK) {
+    h.feff.push("#feff " + item(FEFF_MARK))
+  } else if lex_eq_at(text, pos, PURE_MARK) {
+    if item(PURE_MARK) != "" { h.pure.push(item(PURE_MARK)) }
+  } else if lex_eq_at(text, pos, MUT_GLOBAL_MARK) {
+    if item(MUT_GLOBAL_MARK) != "" { h.mut_globals.push(item(MUT_GLOBAL_MARK)) }
+  } else if lex_eq_at(text, pos, FRESH_MARK) {
+    if feff_fn_key_ok(item(FRESH_MARK)) { h.fresh.push(item(FRESH_MARK)) }
+  } else if lex_eq_at(text, pos, THREAD_MARK) {
+    if item(THREAD_MARK) == EVERY_FN + " g" { h.fresh.push(EVERY_FN + ":g") }
+  } else if lex_eq_at(text, pos, DERIVE_IMPORTS_MARK) {
+    if item(DERIVE_IMPORTS_MARK) != "" { h.derive_imports.push(item(DERIVE_IMPORTS_MARK)) }
+  } else if lex_eq_at(text, pos, NAMES_MARK) {
+    h.names.extend(item(NAMES_MARK).split(" "))
+  } else if lex_eq_at(text, pos, HIDDEN_MARK) {
+    h.hidden.extend(item(HIDDEN_MARK).split(" "))
+  } else if slice_str(text, pos, end) == NO_RUNTIME_INIT_MARK {
+    h.no_init = true
+  }
+}
+
+///|
+/// Adds a name to a line to be written.
+fn stub_names_add(sb : StringBuilder, kind : String, name : String) -> Unit {
+  if sb.length() > 0 { sb.write_string(" ") }
+  sb.write_string(kind)
+  sb.write_string(name)
+}
+
+///|
+/// Enters the names of `f` as the private `fn() -> Unit` or `Unit` they stand for,
+/// without a declaration to parse and check.
+fn stub_names_enter(tc : TypeChecker, f : SourceFile) -> Unit {
+  let span = span_new(f.path, 0, 0)
+  let unit = TyName("Unit", [], span)
+  for names in [f.stub_names, f.stub_hidden] {
+    for item in names {
+      if item.length() < 3 || item.code_unit_at(1) != 58 { continue }
+      let kind = item.code_unit_at(0)
+      let key = slice_str(item, 2, item.length())
+      if kind == 108 || kind == 116 {
+        tc.consts.set(key, TUnit)
+        tc.const_pub.set(key, false)
+        if kind == 116 { tc.thread_local_consts.set(key, true) }
+        continue
+      }
+      let cut = key.index_of("::")
+      let decl = FnDecl::{
+        is_unsafe: kind == 117, is_pub: false, no_io: false, is_into: false, is_verify: false, is_verify_opaque: false,
+        receiver_type: if cut < 0 { "" } else { slice_str(key, 0, cut) }, name: if cut < 0 { key } else { slice_str(key, cut + 2, key.length()) },
+        type_params: [], type_bounds: [], params: [], ret_ty: unit, body: [], span: span, lparen_span: span,
+      }
+      let info = FnInfo::{ decl, param_tys: [], ret_ty: TUnit, is_imported: false, last_named_or_default_idx: -1, has_default: false }
+      if cut < 0 { tc.fns.set(key, info) } else {
+        if !tc.methods.contains(key) { tc.method_names.push(key) }
+        tc.methods.set(key, info)
+      }
+    }
+  }
+}

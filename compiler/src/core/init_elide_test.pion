@@ -257,18 +257,30 @@ test "stub: only checked, unreachable private names leave the codegen key" {
   let src =
     #|pub fn api(x : Int) -> Int { x + 1 }
     #|fn log_it(w : World) -> Unit { io_println(w, "hit") }
+    #|unsafe fn raw() -> Unit { () }
     #|let hidden : Int = 42
     #|#thread_local
     #|let local_value : Int = 3
   let cr = ie_check("dep", "dep.pion", src, [])
   let stub = emit_pion_stub_ex_tc(cr.pkg, cr.tc, "", "")
   let code = stub_codegen_text(stub)
-  assert_true(stub.contains(STUB_DIAG_MARK) && stub.contains("fn log_it()"), stub)
+  assert_true(stub.contains(HIDDEN_MARK + "f:log_it u:raw l:hidden t:local_value\n") && !stub.contains(NAMES_MARK), stub)
   assert_true(!code.contains("log_it") && !code.contains("hidden") && !code.contains("local_value"), code)
   assert_true(code.contains("fn api") && code.contains(NO_RUNTIME_INIT_MARK), code)
-  assert_true(!emit_pion_stub(cr.pkg).contains(STUB_DIAG_MARK), "unchecked stub")
+  let unchecked = emit_pion_stub(cr.pkg)
+  assert_true(unchecked.contains(NAMES_MARK) && !unchecked.contains(HIDDEN_MARK), unchecked)
   let parsed = ie_check("dep", "dep.pionstub", stub, [])
   assert_true(parsed.tc.fns.contains("log_it") && parsed.tc.consts.contains("hidden"), stub)
+  assert_true(parsed.tc.thread_local_consts.contains("local_value") && !parsed.tc.thread_local_consts.contains("hidden"), stub)
+  assert_true(emit_pion_stub_ex_tc(parsed.pkg, parsed.tc, "", "").contains(HIDDEN_MARK + "f:log_it u:raw l:hidden t:local_value\n"), "from a stub")
+  let is_unsafe = fn(name : String) -> Bool { match parsed.tc.fns.get(name) { Some(f) => f.decl.is_unsafe; None => panic(name) } }
+  assert_true(is_unsafe("raw") && !is_unsafe("log_it"), stub)
+  assert_true(parsed.tc.const_pub.get("hidden") == Some(false), stub)
+  let method = ie_check("dep", "dep.pionstub", NAMES_MARK + "f:T::m f:one\n" + NAMES_MARK + "f:T::m f:other\npub struct T { }\n", [])
+  assert_true(method.tc.fns.contains("one") && method.tc.fns.contains("other") && method.tc.methods.contains("T::m") && method.tc.method_names.join(" ") == "T::m" && !method.tc.fns.contains("m"), "a method")
+  // Items that name nothing.
+  let bare = ie_check("dep", "dep.pionstub", NAMES_MARK + "\n" + HIDDEN_MARK + "f: l fabc\n", [])
+  assert_true(!bare.tc.fns.contains("bc") && !bare.tc.fns.contains("") && !bare.tc.consts.contains(""), "no name")
   let generic =
     #|pub fn id[T](x : T) -> T { x }
     #|fn a() -> Int { 1 }
@@ -277,36 +289,29 @@ test "stub: only checked, unreachable private names leave the codegen key" {
     #|fn d() -> Int { 4 }
   let g = ie_check("dep", "dep.pion", generic, [])
   let full = emit_pion_stub_ex_tc(g.pkg, g.tc, "", "")
-  assert_true(full.contains("fn a(") && !full.contains(STUB_DIAG_MARK), full)
+  assert_true(full.contains(NAMES_MARK + "f:a f:b f:c f:d\n") && !full.contains(HIDDEN_MARK), full)
 }
 
 ///|
-test "stub: invalid diagnostic boundaries and declarations keep the entire stub" {
-  let tail = "fn helper() -> Unit { panic() }\n"
-  let mark = STUB_DIAG_MARK + tail.length().to_string() + "\n"
-  let section = STUB_DIAG_START + tail
-  assert_eq(stub_codegen_text(mark + section), "")
-  assert_eq(stub_codegen_text(mark + tail + section), tail)
-  assert_eq(stub_codegen_text(tail + mark + section), tail + mark + section)
-  let pure = PURE_MARK + "helper|P\n"
-  for bad in [
-    mark + mark + section,
-    mark + tail,
-    mark + section + " ",
-    STUB_DIAG_MARK + "0\n" + section,
-    STUB_DIAG_MARK + "9999999999999999999999999999999\n" + section,
-    STUB_DIAG_MARK + "01\n" + section,
-    mark + "x" + section,
-  ] {
-    assert_eq(stub_codegen_text(pure + bad), pure + bad)
+test "stub: the header is read in one pass, and only in a stub" {
+  let marks = [FEFF_MARK + "f 0", PURE_MARK + "f|P", MUT_GLOBAL_MARK + "c:g", FRESH_MARK + "f", FRESH_MARK + "f g", THREAD_MARK + "* g", THREAD_MARK + "f g",
+    NO_RUNTIME_INIT_MARK, DERIVE_IMPORTS_MARK + "T|a", POS_MARK + "0 f:f@1:2", NAMES_MARK + "f:T::m l:x", HIDDEN_MARK + "u:h", UNIT_STUB_MARK]
+  for eol in ["\n", "\r\n"] {
+    let text = marks.join(eol) + eol + "pub fn f() -> Unit { panic() }\n" + PURE_MARK + "late|P\n"
+    let h = stub_head_at("a.pionstub", text)
+    assert_eq(h.feff.join(";"), "#feff f 0")
+    assert_eq(h.pure.join(";"), "f|P")
+    assert_eq(h.mut_globals.join(";"), "c:g")
+    assert_eq(h.fresh.join(";"), "f;*:g")
+    assert_eq(h.derive_imports.join(";"), "T|a")
+    assert_eq(h.names.join(";") + "/" + h.hidden.join(";"), "f:T::m;l:x/u:h")
+    assert_true(h.no_init && h.unit, text)
+    let src = stub_head_at("a.pion", text)
+    assert_eq(src.feff.length() + src.pure.length() + src.mut_globals.length() + src.fresh.length() + src.derive_imports.length() + src.names.length() + src.hidden.length(), 0)
+    assert_true(!src.no_init && src.unit, text)
   }
-  for bad in [
-    "", "fn T::m() -> Unit { panic() }\n", "pub " + tail, "#thread_local\n" + tail,
-    "let 2 : Unit = panic()\n", "let x : Int = panic()\n", tail + "fn ",
-  ] {
-    let stub = STUB_DIAG_MARK + bad.length().to_string() + "\n" + STUB_DIAG_START + bad
-    assert_eq(stub_codegen_text(stub), stub)
-  }
+  assert_true(stub_head_at("a.pionstub", NO_RUNTIME_INIT_MARK).no_init, "no newline at the end")
+  assert_eq(stub_codegen_text(NAMES_MARK + "f:a\n" + HIDDEN_MARK + "f:b\npub fn f"), NAMES_MARK + "f:a\npub fn f")
 }
 
 ///|
@@ -320,7 +325,7 @@ test "stub: reserve re-exported enum constructors and preserve default helpers" 
     #|pub fn api(x~ : Int = seed()) -> Int { x }
   let dep = ie_check("dep", "dep.pion", src, [imported_pkg_new("owner", owner.tc)])
   let code = stub_codegen_text(emit_pion_stub_ex_tc(dep.pkg, dep.tc, "", ""))
-  assert_true(code.contains("fn Pick(") && code.contains("fn seed("), code)
+  assert_true(code.contains(NAMES_MARK + "f:Pick\n") && code.contains("fn seed("), code)
   let sig = emit_pionsig_tc(dep.pkg, dep.tc)
   assert_true(sig.contains(SHADOW_MARK + "fn:Pick\n") && !sig.contains(SHADOW_MARK + "fn:seed"), sig)
   assert_true(parse_pionsig(sig) is Ok(_), sig)
@@ -336,13 +341,13 @@ test "stub: distinguish private functions, externs and bindings in lookup keys" 
   let base = ie_check("dep", "dep.pion", src, [])
   let base_sig = emit_pionsig_tc(base.pkg, base.tc)
   let edits = [
-    ("let foo : Int = 1", "let:foo", "let foo : Unit"),
-    ("let bar : Int = 1", "let:bar", "let bar : Unit"),
-    ("fn cb(x : Int) -> Int { x }", "fn:cb", "fn cb()"),
+    ("let foo : Int = 1", "let:foo", "l:foo"),
+    ("let bar : Int = 1", "let:bar", "l:bar"),
+    ("fn cb(x : Int) -> Int { x }", "fn:cb", "f:cb"),
     ("extern \"C\" fn cb(x : Int) -> Int", "extern:cb", "extern \"C\" fn cb("),
     ("extern \"C\" fn Pick(x : Int) -> Int", "extern:Pick", "extern \"C\" fn Pick("),
-    ("fn Pick(x : Int) -> Int { x }", "fn:Pick", "fn Pick()"),
-    ("let Pick : Int = 1", "let:Pick", "let Pick : Unit"),
+    ("fn Pick(x : Int) -> Int { x }", "fn:Pick", "f:Pick"),
+    ("let Pick : Int = 1", "let:Pick", "l:Pick"),
   ]
   for edit in edits {
     let (decl, key, fragment) = edit

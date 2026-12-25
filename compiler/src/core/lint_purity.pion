@@ -62,37 +62,6 @@ let PUR_UNSEEN : Int = -1
 let PUR_MAX_DEPTH : Int = 64
 
 ///|
-fn pure_marks_at(path : String, text : String) -> Array[String] {
-  if !path.ends_with(".pionstub") || !lex_eq_at(text, 0, "// @pion-") {
-    return []
-  }
-  let out : Array[String] = []
-  let n = text.length()
-  let mut pos = 0
-  while pos < n {
-    let mut eol = pos
-    while eol < n && text.code_unit_at(eol) != 10 {
-      eol = eol + 1
-    }
-    let line_end = if eol > pos && text.code_unit_at(eol - 1) == 13 { eol - 1 } else { eol }
-    if lex_eq_at(text, pos, HANDLE_MARK) || lex_eq_at(text, pos, FEFF_MARK) || lex_eq_at(text, pos, MUT_GLOBAL_MARK) {
-      pos = if eol < n { eol + 1 } else { n }
-      continue
-    }
-    if lex_eq_at(text, pos, PURE_MARK) {
-      let item = slice_str(text, pos + PURE_MARK.length(), line_end)
-      if item.length() > 0 {
-        out.push(item)
-      }
-      pos = if eol < n { eol + 1 } else { n }
-      continue
-    }
-    break
-  }
-  out
-}
-
-///|
 /// `<fn key>|<flags>` lines -> fn key -> `PUR_P` / `PUR_R` bits.
 fn parse_pure_marks(lines : Array[String]) -> Map[String, Int] {
   let out : Map[String, Int] = Map([])
@@ -1461,46 +1430,13 @@ pub fn lint_is_dead_value(tc : TypeChecker, scopes : Array[Map[String, Int]], e 
 }
 
 ///|
-let STUB_DIAG_MARK : String = "// @pion-diagnostic-bytes "
-
-///|
-let STUB_DIAG_START : String = "// private diagnostics\n"
-
-///|
-/// Only the two name-only forms written by emit_file_stub_with_syms.
-/// Never search for panic bodies: retained declarations can look identical.
-fn stub_valid_diag_tail(s : String, start : Int) -> Bool {
-  let n = s.length()
-  let mut i = start
-  while i < n {
-    let is_fn = lex_eq_at(s, i, "fn ")
-    if is_fn {
-      i = i + 3
-    } else {
-      if lex_eq_at(s, i, "#thread_local\n") { i = i + "#thread_local\n".length() }
-      if !lex_eq_at(s, i, "let ") { return false }
-      i = i + 4
-    }
-    if i >= n || !is_ident_start(s.code_unit_at(i)) { return false }
-    while i < n && is_ident_part(s.code_unit_at(i)) { i = i + 1 }
-    let suffix = if is_fn { "() -> Unit { panic() }\n" } else { " : Unit = panic()\n" }
-    if !lex_eq_at(s, i, suffix) { return false }
-    i = i + suffix.length()
-  }
-  i == n && i > start
-}
-
-///|
-/// Codegen ignores lint purity, source positions and a validated diagnostic
-/// suffix only.
-/// The final header line counts bytes after a separate line delimiter.
-/// Check both ends before dropping anything, including the header itself.
+/// Codegen ignores lint purity, source positions and the private names that
+/// only a diagnostic tells.
 pub fn stub_codegen_text(stub : String) -> String {
   if !lex_eq_at(stub, 0, "// @pion-") { return stub }
   let sb = StringBuilder()
   let n = stub.length()
   let mut pos = 0
-  let mut end = n
   let mut dropped = false
   while pos < n && lex_eq_at(stub, pos, "// @pion-") {
     let mut eol = pos
@@ -1509,20 +1445,7 @@ pub fn stub_codegen_text(stub : String) -> String {
     }
     let next = if eol < n { eol + 1 } else { n }
     if lex_eq_at(stub, pos, PURE_MARK) || lex_eq_at(stub, pos, FRESH_MARK) ||
-      lex_eq_at(stub, pos, POS_MARK) {
-      dropped = true
-    } else if lex_eq_at(stub, pos, STUB_DIAG_MARK) {
-      let raw = slice_str(stub, pos + STUB_DIAG_MARK.length(), eol)
-      let size = match raw.to_int() {
-        Some(v) if v > 0 && v <= n && v.to_string() == raw => v
-        _ => return stub
-      }
-      end = n - size - STUB_DIAG_START.length()
-      if end < next || lex_eq_at(stub, next, "// @pion-") ||
-        stub.code_unit_at(end - 1) != 10 || !lex_eq_at(stub, end, STUB_DIAG_START) ||
-        !stub_valid_diag_tail(stub, n - size) {
-        return stub
-      }
+      lex_eq_at(stub, pos, POS_MARK) || lex_eq_at(stub, pos, HIDDEN_MARK) {
       dropped = true
     } else {
       sb.write_string(slice_str(stub, pos, next))
@@ -1530,6 +1453,6 @@ pub fn stub_codegen_text(stub : String) -> String {
     pos = next
   }
   if !dropped { return stub }
-  sb.write_string(slice_str(stub, pos, end))
+  sb.write_string(slice_str(stub, pos, n))
   sb.to_string()
 }
