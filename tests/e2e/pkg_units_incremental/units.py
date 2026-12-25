@@ -11,6 +11,8 @@ PIONC, TMP = sys.argv[1:]
 SEED = int(os.environ.get("PION_UNITS_SEED", "20261225"))
 FILES = 72
 JOBS = (1, 4, 2, 8)
+# A unit is cut into slices by the lines of its functions: comments make one long.
+LONG = "  //\n" * 800
 LIB = os.path.join(TMP, "lib")
 
 
@@ -26,7 +28,9 @@ def source(i, v):
     return f"""{blank}let K{i} : Int = {v[4]}
 let T{i} : Array[Int] = made{i}(3)
 fn made{i}(n : Int) -> Array[Int] {{ let mut i = n; while i > 9 {{ i = i / 2 }}; [i, {v[5]}] }}
-fn small{i}(n : Int) -> Int {{ n * {v[6] + 2} + 1 }}
+fn small{i}(n : Int) -> Int {{
+{LONG}  n * {v[6] + 2} + 1
+}}
 fn each{i}(n : Int, f : (Int) -> Int) -> Int {{ let mut i = n; while i > 9 {{ i = i / 3 }}; {keep} }}
 fn reads{i}(xs : Array[Int], n : Int) -> Int {{ let mut i = n; while i > 9 {{ i = i / 3 }}; {push}i + xs.length() }}
 fn twice{i}[T](x : T, n : Int) -> Array[T] {{ let mut i = n; while i > 9 {{ i = i / 3 }}; {panics}[x, x] }}
@@ -46,8 +50,16 @@ def write(path, text):
         f.write(text)
 
 
+SLICES = []
+
+
+def packs(cache):
+    return sorted(glob.glob(os.path.join(TMP, cache, "ssa", "*.pack")))
+
+
 def build(cache, out, jobs):
-    """(the program's bytes, units made of the package, units, files checked)"""
+    """(the program's bytes, units made of the package, units, files checked)
+    SLICES gets how many slices were made, and how many there are in the units made."""
     env = dict(os.environ, PION_CACHE_DIR=os.path.join(TMP, cache))
     out = os.path.join(TMP, out)
     done = subprocess.run([PIONC, "build", "--release", "--jobs", str(jobs), "-o", out, "app"],
@@ -57,6 +69,8 @@ def build(cache, out, jobs):
     units = re.search(r"^\[cas\] units=\S+ made=(\d+)/(\d+)", done.stderr, re.M)
     if not units:
         sys.exit(f"FAIL: no line of units made\n{done.stderr}")
+    for made, count in re.findall(r"^\[cas\] slices=\S+ made=(\d+)/(\d+)", done.stderr, re.M):
+        SLICES.append((int(made), int(count)))
     with open(out, "rb") as f:
         checked = re.search(r"^\[cas\] checked=\S+ files=(\d+)/", done.stderr, re.M)
         return f.read(), int(units[1]), int(units[2]), int(checked[1]) if checked else FILES
@@ -93,6 +107,9 @@ def main():
     _, made, count, _ = build("warm", "warm_out", 4)
     if made != count:
         sys.exit(f"FAIL: an empty cache spared {count - made} of {count} units")
+    if len(SLICES) < 3 or len(packs("warm")) != len(SLICES) or any(m != n or n < 3 for m, n in SLICES):
+        sys.exit(f"FAIL: units cut into slices from an empty cache: {SLICES}, {len(packs('warm'))} packs")
+    cut = []
     spared = few = 0
     for step in range(13):
         i = rng.randrange(FILES)
@@ -101,7 +118,10 @@ def main():
         v[i][kind] += 1
         write(os.path.join(LIB, "src", f"f{i:02}.pion"), source(i, v[i]))
         jobs = JOBS[step % len(JOBS)]
+        SLICES.clear()
         warm, made, count, checked = build("warm", "warm_out", jobs)
+        if kind < 7:
+            cut += SLICES
         cold, _, _, _ = build(f"cold{step}", "cold_out", 4)
         at = f"(seed {SEED}, edit {step} of kind {kind} in f{i:02}, --jobs {jobs})"
         if warm != cold:
@@ -117,6 +137,27 @@ def main():
             spared += count - made
             if checked < FILES:
                 few += 1
+    made, count = (sum(n) for n in zip(*cut))
+    if made * 2 > count:
+        sys.exit(f"FAIL (seed {SEED}): edits of a body made {made} of {count} slices of the units they reach")
+    print(f"  edits of a body: {made} of {count} slices of the units they reach")
+    # Damaged packs give nothing, not a wrong program.
+    for n, path in enumerate(packs("warm")):
+        with open(path, "r+b") as f:
+            size = os.path.getsize(path)
+            f.seek(size * (n + 1) // 8)
+            was = f.read(1)
+            f.seek(-1, 1)
+            f.write(b"1" if was != b"1" else b"2")
+    for i in range(0, FILES, 9):
+        v[i][6] += 1
+        write(os.path.join(LIB, "src", f"f{i:02}.pion"), source(i, v[i]))
+    SLICES.clear()
+    warm = build("warm", "warm_out", 4)[0]
+    if any(m != n for m, n in SLICES):
+        sys.exit(f"FAIL (seed {SEED}): slices taken from damaged packs: {SLICES}")
+    if warm != build("damaged", "cold_out", 4)[0]:
+        sys.exit(f"FAIL (seed {SEED}): another program after damaged packs")
     if few < 8:
         sys.exit(f"FAIL (seed {SEED}): only {few} edits of a body spared the check of other files")
     # Edits that are undone, all in other units: each costs what it does in a cache that has not seen the others.

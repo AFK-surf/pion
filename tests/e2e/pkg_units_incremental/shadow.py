@@ -94,7 +94,7 @@ FORMS = {
     "same": ["1", "low{j}(1)", "loops{k}(1)", "hidden{i}(1)"],
     # A wide value comes back by a copy of the parameter itself, or by another way.
     "copy": ["v", "Wide::{ ..v, t: i }", "copy_more{j}(v)", "WIDE.push(v); v", "if i > 3 { v } else { wide(i) }"],
-    "some": ["Some(v)", "if i > 3 { None } else { Some(v) }", "WIDE.push(v); Some(v)", "let c = copy_more{j}(v); if c.t > 3 { Some(wide(i)) } else { None }"],
+    "some": ["Some(v)", "Some(copy_more{j}(v))", "if i > 3 { None } else { Some(v) }", "WIDE.push(v); Some(v)", "let c = copy_more{j}(v); if c.t > 3 { Some(wide(i)) } else { None }"],
     "proved": ["n * 2", "n * 3 + {i}", "proved_more{j}(n)", "let mut s = 0; for q in 0..<4 { s = s + q * n }; s"],
     "locks": ["low{j}(n)", "proved{k}(n % 9)", "n + {i}", "let xs = [n, low{j}(n)]; xs[1]"],
     "holds": ["let _ = total.update(fn(t) { t + got })", "let t = total.lock(); total.unlock(t + got)", "let _ = total.update(fn(t) { t + low{k}(got) })"],
@@ -142,6 +142,10 @@ def write(path, text):
         f.write(text)
 
 
+# A unit is cut into slices by the lines of its functions: comments make these long.
+WEIGHT = "  //\n" * 350
+
+
 def has_locks(i):
     return i % 9 == 2
 
@@ -150,6 +154,11 @@ def source(pkg, i, forms, blank):
     # Long bodies, which the analyses of a package take as they were written.
     lines = "".join(f"  let v{n} = b.a + {n}\n" for n in range(70 if i % 4 == 1 else 20))
     text = "\n" * blank + FILE + TAIL + LONG.replace("<lines>", lines, 1).replace("<lines>", lines.replace("b.a", "self.a")) + (UPPER if pkg == "mid" else "") + (LOCKS if has_locks(i) else "")
+    for name in ("user", "small"):
+        text = re.sub(r"(pub fn %s\{i\}\([^{\n]*\{)" % name, lambda m: m[1] + "\n" + WEIGHT, text)
+    if i % 3 == 1:
+        # A function on the line on which another ends, or on that of its attribute.
+        text = re.sub(r"\n(fn (?:loops|calls|views|gen|cross|some)\{)", r"; \1", text).replace("#verify\n", "#verify ")
     text = re.sub(r"<(\w+)>", lambda m: FORMS[m[1]][forms[m[1]]], text)
     near = {"i": i, "j": (i + 3) % FILES, "k": (i + 11) % FILES, "l": (i + 17) % FILES}
     return re.sub(r"\{([ijkl])\}", lambda m: str(near[m[1]]), text)
@@ -165,7 +174,7 @@ def build(tree, cache, out, jobs):
     done = subprocess.run([PIONC, "build", "--release", "--jobs", str(jobs), "-o", out, "app"], cwd=tree, env=env, capture_output=True, text=True)
     if done.returncode:
         return None, done.stdout + done.stderr
-    return re.findall(r"^\[cas\] (?:units|checked)=.*", done.stderr, re.M), ""
+    return re.findall(r"^\[cas\] (?:units|checked|slices)=.*", done.stderr, re.M), ""
 
 
 def records(cache):
@@ -252,7 +261,7 @@ def main():
     said, err = build(src, WARM, os.path.join(TMP, "warm_out"), 4)
     if said is None:
         sys.exit(f"FAIL: the first build: {err[:2000]}")
-    whole = taken = units = 0
+    whole = taken = units = spared = slices = 0
     fails = []
     with ThreadPoolExecutor(max(1, min(6, (os.cpu_count() or 2) // 2))) as pool:
         waiting = []
@@ -281,6 +290,9 @@ def main():
             for m in re.finditer(r"units=\S+ made=(\d+)/(\d+)", " ".join(said)):
                 units += int(m[2])
                 taken += int(m[2]) - int(m[1])
+            for m in re.finditer(r"slices=\S+ made=(\d+)/(\d+)", " ".join(said)):
+                slices += int(m[2])
+                spared += int(m[2]) - int(m[1])
             whole += len(re.findall("whole:", " ".join(said)))
             shutil.copytree(src, os.path.join(TMP, f"tree{step}"))
             with open(os.path.join(TMP, "warm_out"), "rb") as f:
@@ -293,7 +305,9 @@ def main():
             compared += warm.get("compared", 0)
     if fails:
         sys.exit("FAIL shadow:\n" + "\n".join(fails[:10]) + f"\n{len(fails)} of {EDITS} edits")
-    print(f"PASS shadow: {EDITS} edits (seed {SEED}), {taken} of {units} units taken from earlier builds, {whole} whole checks, "
+    if not spared:
+        sys.exit("FAIL shadow: no slice was taken from an earlier build")
+    print(f"PASS shadow: {EDITS} edits (seed {SEED}), {taken} of {units} units taken from earlier builds, {spared} of {slices} slices of the others, {whole} whole checks, "
           f"{compared} entries compared, 0 differ")
 
 
